@@ -1,0 +1,281 @@
+/// Shared game-agnostic manifest schema (`game.toml`), multi-version middleware
+/// catalog, canonical DLL mapping, DLL routing policy, forward tables, Wine
+/// export parser, and unified runtime knob registry for Apple Silicon Port Factory.
+namespace port_manifest
+
+/// Convert ASCII uppercase letters (`A`..=`Z`) to lowercase, leaving all other UTF-8 bytes intact.
+pub fn to_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let has_upper = for i in 0..n {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_upper { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Convert ASCII lowercase letters (`a`..=`z`) to uppercase, leaving all other UTF-8 bytes intact.
+pub fn to_ascii_upper(s: str) -> str {
+    let n = s.len()
+    let has_lower = for i in 0..n {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_lower { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Normalize a Windows DLL name (matches `pe_image::normalize_dll_name`):
+/// takes the basename after the last `\` or `/`, lowercases ASCII, appends `.dll`
+/// when no `.` is present, or trims a single trailing `.`.
+pub fn normalize_dll_name(name: str) -> str {
+    let n = name.len()
+    let start: u64 = 0
+    for i in 0..n {
+        let b = name.byte(i)
+        if b == '\\' || b == '/' {
+            start = i + 1
+        }
+    }
+    let base: view str = name[start..n]
+    let lower = to_ascii_lower(base.to_owned())
+    if !lower.contains(".") {
+        lower.push(".dll")
+        return lower
+    }
+    if lower.ends_with(".") {
+        let trimmed: view str = lower[..lower.len() - 1]
+        return trimmed.to_owned()
+    }
+    lower
+}
+
+/// Strip `prefix` from `s`, returning a borrowed view of the remainder.
+pub fn strip_prefix_view(s: str, prefix: str) -> Option<view str> from { s } {
+    if !s.starts_with(prefix) { return .None }
+    .Some(s[prefix.len()..s.len()])
+}
+
+/// Strip `suffix` from `s`, returning a borrowed view of the remainder.
+pub fn strip_suffix_view(s: str, suffix: str) -> Option<view str> from { s } {
+    if !s.ends_with(suffix) { return .None }
+    .Some(s[0..s.len() - suffix.len()])
+}
+
+/// Split `s` on the first occurrence of `sep`, returning `.None` if absent.
+pub fn split_once_opt(s: str, sep: str) -> Option<(view str, view str)> from { s } {
+    let .Some(idx) = std.text.find_sub_in(s, 0, s.len(), sep) else { return .None }
+    .Some((s[0..idx], s[idx + sep.len()..s.len()]))
+}
+
+/// Find the last byte equal to `needle` in `s[from..to]`.
+pub fn rfind_byte(s: str, from: u64, to: u64, needle: u8) -> Option<u64> requires from <= to && to <= s.len() {
+    let i = to
+    while i > from {
+        i -= 1
+        if s.byte(i) == needle { return .Some(i) }
+    }
+    .None
+}
+
+/// True when `s` is non-empty and consists strictly of ASCII decimal digits `0`..=`9`.
+pub fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// Parse a strict base-10 unsigned `u8` (no sign, whitespace, or underscores).
+pub fn parse_u8_strict(s: str) -> Option<u8> {
+    if !is_ascii_digits(s) { return .None }
+    try { .Some(std.num.parse_u8(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// Parse a strict base-10 unsigned `u16` (no sign, whitespace, or underscores).
+pub fn parse_u16_strict(s: str) -> Option<u16> {
+    if !is_ascii_digits(s) { return .None }
+    try { .Some(std.num.parse_u16(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// Parse a strict base-10 unsigned `u32` (no sign, whitespace, or underscores).
+pub fn parse_u32_strict(s: str) -> Option<u32> {
+    if !is_ascii_digits(s) { return .None }
+    try { .Some(std.num.parse_u32(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// Parse a strict base-10 unsigned `u64` (no sign, whitespace, or underscores).
+pub fn parse_u64_strict(s: str) -> Option<u64> {
+    if !is_ascii_digits(s) { return .None }
+    try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// Binary-search a newline-terminated TSV string sorted strictly ascending by column 0
+/// (bytes before the first `\t`, or the entire line when no `\t` is present).
+pub fn tsv_find_line_by_key(tsv: str, key: str) -> Option<view str> from { tsv } {
+    let lo: u64 = 0
+    let hi: u64 = tsv.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let ls = mid
+        while ls > lo && tsv.byte(ls - 1) != '\n' {
+            ls -= 1
+        }
+        let le = std.text.find_byte_in(tsv, mid, hi, '\n')
+        let tab = std.text.find_byte_in(tsv, ls, le, '\t')
+        let col0: view str = tsv[ls..tab]
+        match std.text.cmp(key, col0) {
+            .Less => hi = ls
+            .Greater => lo = if le < hi { le + 1 } else { hi }
+            .Equal => return .Some(tsv[ls..le])
+        }
+    }
+    .None
+}
+
+/// Binary-search a newline-terminated TSV string sorted strictly ascending by the prefix
+/// of column 0 before its final `-` byte (used by Windows v6 API-set revision lookup).
+pub fn tsv_find_line_by_dash_prefix(tsv: str, key: str) -> Option<view str> from { tsv } {
+    let lo: u64 = 0
+    let hi: u64 = tsv.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let ls = mid
+        while ls > lo && tsv.byte(ls - 1) != '\n' {
+            ls -= 1
+        }
+        let le = std.text.find_byte_in(tsv, mid, hi, '\n')
+        let tab = std.text.find_byte_in(tsv, ls, le, '\t')
+        let dash = rfind_byte(tsv, ls, tab, '-') ?? tab
+        let prefix: view str = tsv[ls..dash]
+        match std.text.cmp(key, prefix) {
+            .Less => hi = ls
+            .Greater => lo = if le < hi { le + 1 } else { hi }
+            .Equal => return .Some(tsv[ls..le])
+        }
+    }
+    .None
+}
+
+/// Read the next tab-delimited field from `line` starting at `at`, advancing `at` past the `\t`.
+pub fn tsv_next_field(line: str, mut at: u64) -> view str from { line } {
+    let n = line.len()
+    if at >= n {
+        at = n
+        return line[n..n]
+    }
+    let start = at
+    let tab = std.text.find_byte_in(line, start, n, '\t')
+    at = if tab < n { tab + 1 } else { n }
+    line[start..tab]
+}
+
+/// Iterate lines of `text` with Rust `str::lines` semantics (`\n` or `\r\n`, omitting one trailing newline).
+pub fn for_each_line(text: str, f: str -> ()) {
+    let n = text.len()
+    let pos: u64 = 0
+    while pos < n {
+        let nl = std.text.find_byte_in(text, pos, n, '\n')
+        let end = if nl > pos && text.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let line: view str = text[pos..end]
+        f(line.to_owned())
+        pos = if nl < n { nl + 1 } else { n }
+    }
+}
+
+/// Split a comma-separated string into owned items, returning `[]` when `s` is empty.
+pub fn split_csv_owned(s: str) -> Vec<str> {
+    if s.is_empty() { return [] }
+    let out: Vec<str> = []
+    let n = s.len()
+    let pos: u64 = 0
+    loop {
+        let comma = std.text.find_byte_in(s, pos, n, ',')
+        let item: view str = s[pos..comma]
+        out.push(item.to_owned())
+        if comma >= n { break }
+        pos = comma + 1
+    }
+    out
+}
+
+/// Return owned keys of a string-keyed `Map` sorted lexicographically (UTF-8 byte order).
+pub fn sorted_map_keys<V>(m: Map<str, V>) -> Vec<str> {
+    let kv = m.keys_view()
+    let out: Vec<str> = Vec.with_capacity(kv.len())
+    for k in kv {
+        out.push(k.clone())
+    }
+    out.sort()
+    out
+}
+
+/// Return owned elements of a `Set<str>` sorted lexicographically (UTF-8 byte order).
+pub fn sorted_set_items(s: Set<str>) -> Vec<str> {
+    let iv = s.items_view()
+    let out: Vec<str> = Vec.with_capacity(iv.len())
+    for item in iv {
+        out.push(item.clone())
+    }
+    out.sort()
+    out
+}
+
+/// True if `path` refers to a regular file (following symlinks via `stat`).
+pub fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is .File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// True if `path` refers to a directory (following symlinks via `stat`).
+pub fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Check if an ASCII/UTF-8 string slice contains a Unicode control character (`Cc`).
+pub fn contains_control_char(s: str) -> bool {
+    for cp in s.chars() {
+        let v: u32 = cp
+        if v <= 0x1F || (v >= 0x7F && v <= 0x9F) {
+            return true
+        }
+    }
+    false
+}

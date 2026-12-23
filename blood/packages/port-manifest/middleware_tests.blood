@@ -1,0 +1,98 @@
+namespace port_manifest.middleware
+
+test "middleware catalog counts and mode helpers" {
+    assert family_count() == 30
+    let cat = catalog()
+    assert cat.len() == 30
+    let total_versions: u64 = 0
+    for f in cat {
+        total_versions += f.versions.len()
+    }
+    assert total_versions == 51
+    assert DefaultDllMode.Builtin.as_str() == "builtin"
+    assert DefaultDllMode.Guest.as_str() == "guest"
+    assert DefaultDllMode.Disabled.as_str() == "disabled"
+    assert DefaultDllMode.Builtin.to_dll_route() == .Builtin { provider: .None }
+    assert DefaultDllMode.Guest.to_dll_route() == .Guest
+    assert DefaultDllMode.Disabled.to_dll_route() == .Disabled
+}
+
+test "middleware find family and versions" {
+    let .Some(physx) = find_family("PhysX") else { assert false; return }
+    assert physx.id == "physx"
+    assert find_version("physx", "auto") is .Some(v) && v.version == "3.4"
+    assert find_version("physx", "3.4") is .Some(v) && v.version_tag == .Some(0x0304_0200)
+    assert find_version("physx", "3") is .Some(v) && v.version == "3.4"
+    assert find_version("physx", "4") is .Some(v) && v.version == "4.1"
+    assert find_version("physx", "4.1") is .Some(v) && v.version_tag == .Some(0x0401_0200)
+    assert find_version("physx", "5") is .Some(v) && v.version == "5.x"
+    assert find_version("physx", "5.x") is .Some(v) && v.version_tag == .Some(0x0501_0000)
+    assert find_version("physx", "5.3") is .Some(v) && v.version == "5.x"
+
+    assert find_version("fmod", "1") is .Some(v) && v.version == "1.10"
+    assert find_version("fmod", "1.10") is .Some(v) && v.version_tag == .Some(0x0001_1000)
+    assert find_version("fmod", "2.00") is .Some(v) && v.version_tag == .Some(0x0002_0000)
+    assert find_version("fmod", "2.02") is .Some(v) && v.version_tag == .Some(0x0002_0200)
+    assert find_version("fmod", "2") is .Some(v) && v.version == "2.02"
+
+    for ver in ["9", "8", "7", "6", "5", "4"] {
+        let .Some(spec) = find_version("oodle", ver) else { assert false; break }
+        assert spec.version == ver
+        assert spec.dlls == ["oo2core_${ver}_win64.dll"]
+    }
+}
+
+priv fn find_detected(items: [DetectedMiddleware], id: str) -> Option<DetectedMiddleware> {
+    for d in items {
+        if d.family.id == id { return .Some(d.clone()) }
+    }
+    .None
+}
+
+test "detect middleware deduplicates and prefers specificity" {
+    let detected = detect_middleware_from_dlls([
+        "PhysX3_x64.dll",
+        "PxFoundation_x64.dll",
+        "oo2core_8_win64.dll",
+        "nvngx_dlss.dll",
+        "sl.interposer.dll",
+        "fmodstudio64.dll",
+        "binkw64.dll",
+    ])
+
+    let ids: Vec<str> = []
+    for d in detected { ids.push(d.family.id.clone()) }
+    assert ids == ["bink", "dlss", "fmod", "oodle", "physx"]
+
+    assert find_detected(detected, "bink") is .Some(d) && d.version.version == "1"
+    assert find_detected(detected, "dlss") is .Some(d) && d.version.version == "streamline"
+    assert find_detected(detected, "fmod") is .Some(d) && d.version.version == "2.02"
+    assert find_detected(detected, "oodle") is .Some(d) && d.version.version == "8"
+    assert find_detected(detected, "physx") is .Some(d)
+        && d.version.version == "3.4"
+        && d.matched_dlls == ["physx3_x64.dll", "pxfoundation_x64.dll"]
+
+    let dlss2 = detect_middleware_from_dlls(["nvngx_dlss.dll"])
+    assert dlss2.len() == 1 && dlss2[0].version.version == "2"
+
+    let dlss3 = detect_middleware_from_dlls(["nvngx_dlss.dll", "nvngx_dlssg.dll"])
+    assert dlss3.len() == 1 && dlss3[0].version.version == "3"
+
+    let toml = suggest_game_toml_middleware(detected)
+    assert toml.contains("[middleware.physx]")
+    assert toml.contains("version = \"3.4\"")
+    assert toml.contains("mode = \"guest\"")
+}
+
+test "middleware find by dll and family all dlls" {
+    let .Some((fam, spec)) = find_by_dll("C:\\Game\\PhysX3Cooking_x64.DLL") else {
+        assert false
+        return
+    }
+    assert fam.id == "physx"
+    assert spec.version == "3.4"
+    let all = family_all_dlls(fam)
+    assert all.len() == 8
+    assert all.contains("physx3_x64.dll")
+    assert all.contains("physx_64.dll")
+}

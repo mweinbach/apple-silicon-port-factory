@@ -1,0 +1,914 @@
+/// Unified environment-knob registry for Apple Silicon Port Factory.
+///
+/// Startup prefers a nonempty canonical environment value, then a legacy alias,
+/// then `game.toml`'s `[knobs]` entry, then the registered default.
+///
+/// Because Blood `0.0.19` forbids mutable globals and in-place mutation of
+/// process `std.sys.Env`, `apply_manifest_and_aliases` returns the resolved
+/// knobs together with the exact `env_updates` map (convertible to a
+/// `std.sys.EnvPatch` for `std.sys.Env.Overlay`) and `active_manifest_knobs`.
+namespace port_manifest.knobs
+
+/// Value category for a registered runtime knob.
+@derive(Eq, Show)
+pub enum KnobType {
+    Bool
+    U32
+    U64
+    I32
+    Usize
+    F64
+    String
+    Path
+    List
+    Enum(Vec<str>)
+}
+
+pub fn KnobType.as_str(kind: KnobType) -> str {
+    match kind {
+        .Bool => "bool"
+        .U32 => "u32"
+        .U64 => "u64"
+        .I32 => "i32"
+        .Usize => "usize"
+        .F64 => "f64"
+        .String => "string"
+        .Path => "path"
+        .List => "list"
+        .Enum(_) => "enum"
+    }
+}
+
+pub fn KnobType.enum_values(kind: KnobType) -> Option<Vec<str>> {
+    match kind {
+        .Enum(vals) => .Some(vals.clone())
+        _ => .None
+    }
+}
+
+/// Static declaration of one Port Factory runtime knob.
+@derive(Eq, Show)
+pub struct KnobSpec {
+    pub name: str
+    pub aliases: Vec<str>
+    pub kind: KnobType
+    pub default: str
+    pub description: str
+    pub affects_aot_key: bool
+    pub crates: Vec<str>
+}
+
+/// Provenance of a knob's effective value.
+@derive(Eq, Show)
+pub enum KnobSource {
+    Env
+    EnvAlias(str)
+    Manifest
+    Default
+}
+
+pub fn KnobSource.tag(src: KnobSource) -> str {
+    match src {
+        .Env => "env"
+        .EnvAlias(_) => "env_alias"
+        .Manifest => "game.toml"
+        .Default => "default"
+    }
+}
+
+pub fn KnobSource.display_label(src: KnobSource) -> str {
+    match src {
+        .Env => "env"
+        .EnvAlias(alias) => "env ($alias)"
+        .Manifest => "game.toml"
+        .Default => "default"
+    }
+}
+
+/// Resolved effective value and provenance for a registered knob.
+@derive(Eq, Show)
+pub struct ResolvedKnob {
+    pub spec: KnobSpec
+    pub value: str
+    pub source: KnobSource
+}
+
+/// Result of `apply_manifest_and_aliases`.
+pub struct AppliedKnobs {
+    pub resolved: Vec<ResolvedKnob>
+    pub env_updates: Map<str, str>
+    pub active_manifest_knobs: Map<str, str>
+}
+
+/// Convert `applied.env_updates` into a `std.sys.EnvPatch` for `std.sys.Env.Overlay`.
+pub fn AppliedKnobs.to_env_patch(applied: AppliedKnobs) -> std.sys.EnvPatch fails { std.Malformed } {
+    let patch = std.sys.EnvPatch.new()
+    let keys = port_manifest.sorted_map_keys(applied.env_updates)
+    for k in keys {
+        if applied.env_updates.get_view(k) is .Some(v) {
+            patch = std.sys.EnvPatch.set(move patch, k, v)?
+        }
+    }
+    patch
+}
+
+/// Error returned when a manifest contains unknown knobs or an invalid `PORT_UPSCALER`.
+@derive(Eq, Show)
+pub struct KnobError {
+    pub message: str
+}
+
+/// Number of registered runtime knobs.
+pub fn count() -> u64 {
+    KNOB_COUNT
+}
+
+priv fn parse_kind(kind_str: str, enum_str: str) -> KnobType {
+    match kind_str {
+        "Bool" => .Bool
+        "U32" => .U32
+        "U64" => .U64
+        "I32" => .I32
+        "Usize" => .Usize
+        "F64" => .F64
+        "String" => .String
+        "Path" => .Path
+        "List" => .List
+        "Enum" => .Enum(port_manifest.split_csv_owned(enum_str))
+        _ => .String
+    }
+}
+
+priv fn parse_knob_line(line: str) -> KnobSpec {
+    let at: u64 = 0
+    let name = port_manifest.tsv_next_field(line, mut at).to_owned()
+    let aliases_s = port_manifest.tsv_next_field(line, mut at)
+    let kind_s = port_manifest.tsv_next_field(line, mut at)
+    let enum_s = port_manifest.tsv_next_field(line, mut at)
+    let default = port_manifest.tsv_next_field(line, mut at).to_owned()
+    let aot_s = port_manifest.tsv_next_field(line, mut at)
+    let crates_s = port_manifest.tsv_next_field(line, mut at)
+    let description = port_manifest.tsv_next_field(line, mut at).to_owned()
+    KnobSpec {
+        name,
+        aliases: port_manifest.split_csv_owned(aliases_s),
+        kind: parse_kind(kind_s, enum_s),
+        default,
+        description,
+        affects_aot_key: aot_s == "1",
+        crates: port_manifest.split_csv_owned(crates_s),
+    }
+}
+
+/// Return all registered `KnobSpec` rows in sorted canonical-name order.
+pub fn all() -> Vec<KnobSpec> {
+    let out: Vec<KnobSpec> = Vec.with_capacity(KNOB_COUNT)
+    port_manifest.for_each_line(KNOBS_TSV) { line =>
+        out.push(parse_knob_line(line))
+    }
+    out
+}
+
+/// Visit every registered `KnobSpec` in sorted canonical-name order.
+pub fn for_each(f: KnobSpec -> ()) {
+    port_manifest.for_each_line(KNOBS_TSV) { line =>
+        let spec = parse_knob_line(line)
+        f(spec)
+    }
+}
+
+priv fn csv_contains_exact(csv: str, needle: str) -> bool {
+    if csv.is_empty() { return false }
+    let n = csv.len()
+    let pos: u64 = 0
+    loop {
+        let comma = std.text.find_byte_in(csv, pos, n, ',')
+        let item: view str = csv[pos..comma]
+        if item == needle { return true }
+        if comma >= n { return false }
+        pos = comma + 1
+    }
+}
+
+priv fn csv_contains_ci(csv: str, needle: str) -> bool {
+    if csv.is_empty() { return false }
+    let n = csv.len()
+    let pos: u64 = 0
+    loop {
+        let comma = std.text.find_byte_in(csv, pos, n, ',')
+        let item: view str = csv[pos..comma]
+        if std.text.eq_ignore_ascii_case(item, needle) { return true }
+        if comma >= n { return false }
+        pos = comma + 1
+    }
+}
+
+/// Look up a knob specification by canonical name or any registered alias.
+pub fn lookup(name_or_alias: str) -> Option<KnobSpec> {
+    let trimmed: view str = std.text.trim_view(name_or_alias)
+    if trimmed.is_empty() { return .None }
+    if port_manifest.tsv_find_line_by_key(KNOBS_TSV, trimmed) is .Some(line) {
+        return .Some(parse_knob_line(line))
+    }
+    let found: Option<KnobSpec> = .None
+    let n = KNOBS_TSV.len()
+    let pos: u64 = 0
+    while pos < n {
+        let nl = std.text.find_byte_in(KNOBS_TSV, pos, n, '\n')
+        let t1 = std.text.find_byte_in(KNOBS_TSV, pos, nl, '\t')
+        let t2 = std.text.find_byte_in(KNOBS_TSV, if t1 < nl { t1 + 1 } else { nl }, nl, '\t')
+        if t1 + 1 < t2 {
+            let aliases: view str = KNOBS_TSV[t1 + 1..t2]
+            if csv_contains_exact(aliases, trimmed) {
+                found = .Some(parse_knob_line(KNOBS_TSV[pos..nl]))
+                break
+            }
+        }
+        pos = if nl < n { nl + 1 } else { n }
+    }
+    found
+}
+
+/// Look up a knob specification case-insensitively by canonical name or alias.
+pub fn lookup_ignore_ascii_case(name_or_alias: str) -> Option<KnobSpec> {
+    if lookup(name_or_alias) is .Some(exact) {
+        return .Some(exact)
+    }
+    let trimmed: view str = std.text.trim_view(name_or_alias)
+    if trimmed.is_empty() { return .None }
+    let n = KNOBS_TSV.len()
+    let pos: u64 = 0
+    while pos < n {
+        let nl = std.text.find_byte_in(KNOBS_TSV, pos, n, '\n')
+        let t1 = std.text.find_byte_in(KNOBS_TSV, pos, nl, '\t')
+        let name: view str = KNOBS_TSV[pos..t1]
+        if std.text.eq_ignore_ascii_case(name, trimmed) {
+            return .Some(parse_knob_line(KNOBS_TSV[pos..nl]))
+        }
+        let t2 = std.text.find_byte_in(KNOBS_TSV, if t1 < nl { t1 + 1 } else { nl }, nl, '\t')
+        if t1 + 1 < t2 {
+            let aliases: view str = KNOBS_TSV[t1 + 1..t2]
+            if csv_contains_ci(aliases, trimmed) {
+                return .Some(parse_knob_line(KNOBS_TSV[pos..nl]))
+            }
+        }
+        pos = if nl < n { nl + 1 } else { n }
+    }
+    .None
+}
+
+priv fn find_manifest_value(spec: KnobSpec, manifest_knobs: Map<str, str>) -> Option<str> {
+    if manifest_knobs.get_view(spec.name) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    let keys = port_manifest.sorted_map_keys(manifest_knobs)
+    for k in keys {
+        if std.text.eq_ignore_ascii_case(k, spec.name) {
+            return manifest_knobs.get_cloned(k)
+        }
+    }
+    for alias in spec.aliases {
+        if manifest_knobs.get_view(alias) is .Some(v) {
+            return .Some(v.to_owned())
+        }
+        for k in keys {
+            if std.text.eq_ignore_ascii_case(k, alias) {
+                return manifest_knobs.get_cloned(k)
+            }
+        }
+    }
+    .None
+}
+
+/// Normalize boolean strings from `game.toml` into `"1"` / `"0"`.
+pub fn normalize_value_for_env(kind: KnobType, raw: str) -> str {
+    let trimmed = raw.trim()
+    if kind is .Bool {
+        match port_manifest.to_ascii_lower(trimmed) {
+            "true" | "yes" | "on" | "1" => return "1"
+            "false" | "no" | "off" | "0" => return "0"
+            _ => {}
+        }
+    }
+    trimmed
+}
+
+/// Resolve a single knob with precedence `env (canonical) > env (alias) > game.toml > default`.
+pub fn resolve_spec(
+    spec: KnobSpec,
+    manifest_knobs: Option<Map<str, str>>,
+) -> ResolvedKnob needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(spec.name) is .Some(v) {
+        return ResolvedKnob { spec: spec.clone(), value: move v, source: .Env }
+    }
+    for alias in spec.aliases {
+        if std.sys.Env.var_non_empty(alias) is .Some(v) {
+            return ResolvedKnob { spec: spec.clone(), value: move v, source: .EnvAlias(alias.clone()) }
+        }
+    }
+    if manifest_knobs is .Some(mk) {
+        if find_manifest_value(spec, mk) is .Some(v) {
+            let norm = normalize_value_for_env(spec.kind, v)
+            return ResolvedKnob { spec: spec.clone(), value: move norm, source: .Manifest }
+        }
+    }
+    ResolvedKnob { spec: spec.clone(), value: spec.default.clone(), source: .Default }
+}
+
+/// Resolve every registered knob against `std.sys.Env` and an optional `[knobs]` map.
+pub fn resolve_all(manifest_knobs: Option<Map<str, str>>) -> Vec<ResolvedKnob> needs { std.sys.Env } {
+    let out: Vec<ResolvedKnob> = Vec.with_capacity(KNOB_COUNT)
+    port_manifest.for_each_line(KNOBS_TSV) { line =>
+        let spec = parse_knob_line(line)
+        if std.sys.Env.var_non_empty(spec.name) is .Some(v) {
+            out.push(ResolvedKnob { spec: move spec, value: move v, source: .Env })
+            return
+        }
+        for alias in spec.aliases {
+            if std.sys.Env.var_non_empty(alias) is .Some(v) {
+                let a = alias.clone()
+                out.push(ResolvedKnob { spec: move spec, value: move v, source: .EnvAlias(move a) })
+                return
+            }
+        }
+        if manifest_knobs is .Some(mk) {
+            if find_manifest_value(spec, mk) is .Some(v) {
+                let norm = normalize_value_for_env(spec.kind, v)
+                out.push(ResolvedKnob { spec: move spec, value: move norm, source: .Manifest })
+                return
+            }
+        }
+        let def = spec.default.clone()
+        out.push(ResolvedKnob { spec: move spec, value: move def, source: .Default })
+    }
+    out
+}
+
+/// Return any keys in `manifest_knobs` (sorted) that do not match a registered knob name or alias.
+pub fn validate_manifest_knobs(manifest_knobs: Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let keys = port_manifest.sorted_map_keys(manifest_knobs)
+    for k in keys {
+        if lookup_ignore_ascii_case(k).is_none() {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+priv fn env_flag_enabled(raw: str) -> bool {
+    match port_manifest.to_ascii_lower(raw.trim()) {
+        "0" | "false" | "no" | "off" => false
+        _ => true
+    }
+}
+
+priv fn manifest_has_key_ci(knobs: Map<str, str>, names: [str]) -> bool {
+    for k in knobs.keys_view() {
+        for n in names {
+            if std.text.eq_ignore_ascii_case(k, n) { return true }
+        }
+    }
+    false
+}
+
+priv fn find_manifest_key_ci(knobs: Map<str, str>, names: [str]) -> Option<str> {
+    let keys = port_manifest.sorted_map_keys(knobs)
+    for name in names {
+        if knobs.get_view(name) is .Some(v) {
+            return .Some(v.to_owned())
+        }
+        for k in keys {
+            if std.text.eq_ignore_ascii_case(k, name) {
+                return knobs.get_cloned(k)
+            }
+        }
+    }
+    .None
+}
+
+priv fn trim_nonempty_opt(s: Option<str>) -> Option<str> {
+    let .Some(raw) = s else { return .None }
+    let t = raw.trim()
+    if t.is_empty() { .None } else { .Some(move t) }
+}
+
+/// Pure upscaler-mode resolver (no env side effects).
+pub fn resolve_upscaler_mode_from_inputs(
+    cli: Option<port_manifest.manifest.UpscalerMode>,
+    env_upscaler: Option<str>,
+    env_metalfx: Option<str>,
+    env_metalfx_temporal: Option<str>,
+    manifest: Option<port_manifest.manifest.GameManifest>,
+) -> port_manifest.manifest.UpscalerMode fails { KnobError } {
+    if cli is .Some(mode) { return mode }
+    if trim_nonempty_opt(env_upscaler) is .Some(raw) {
+        let .Some(mode) = port_manifest.manifest.UpscalerMode.parse(raw) else {
+            let q = std.text.fmt_quoted(raw)
+            fail KnobError { message: "invalid PORT_UPSCALER value $q (expected temporal, spatial, or off)" }
+        }
+        return mode
+    }
+    let env_mfx = trim_nonempty_opt(env_metalfx)
+    let env_tmfx = trim_nonempty_opt(env_metalfx_temporal)
+    if env_mfx.is_some() || env_tmfx.is_some() {
+        let mfx = match env_mfx { .Some(v) => env_flag_enabled(v), .None => true }
+        let tmfx = match env_tmfx { .Some(v) => env_flag_enabled(v), .None => true }
+        return port_manifest.manifest.UpscalerMode.from_legacy_flags(port_manifest.manifest.LegacyUpscalerFlags { metalfx: mfx, temporal: tmfx })
+    }
+    if manifest is .Some(m) {
+        if trim_nonempty_opt(find_manifest_key_ci(m.knobs, ["PORT_UPSCALER"])) is .Some(raw) {
+            let .Some(mode) = port_manifest.manifest.UpscalerMode.parse(raw) else {
+                let q = std.text.fmt_quoted(raw)
+                fail KnobError { message: "invalid game.toml [knobs] PORT_UPSCALER value $q (expected temporal, spatial, or off)" }
+            }
+            return mode
+        }
+        let mk_mfx = trim_nonempty_opt(find_manifest_key_ci(m.knobs, ["PORT_METALFX", "AW2_METALFX"]))
+        let mk_tmfx = trim_nonempty_opt(find_manifest_key_ci(m.knobs, ["PORT_METALFX_TEMPORAL", "AW2_METALFX_TEMPORAL"]))
+        if mk_mfx.is_some() || mk_tmfx.is_some() {
+            let mfx = match mk_mfx { .Some(v) => env_flag_enabled(v), .None => true }
+            let tmfx = match mk_tmfx { .Some(v) => env_flag_enabled(v), .None => true }
+            return port_manifest.manifest.UpscalerMode.from_legacy_flags(port_manifest.manifest.LegacyUpscalerFlags { metalfx: mfx, temporal: tmfx })
+        }
+        if m.upscaler is .Some(mode) { return mode }
+    }
+    .Temporal
+}
+
+/// Resolve the effective `UpscalerMode` from an optional CLI flag, `std.sys.Env`,
+/// and an optional `GameManifest`.
+pub fn resolve_upscaler_mode(
+    cli: Option<port_manifest.manifest.UpscalerMode>,
+    manifest: Option<port_manifest.manifest.GameManifest>,
+) -> port_manifest.manifest.UpscalerMode needs { std.sys.Env } fails { KnobError } {
+    let env_upscaler = std.sys.Env.var_non_empty("PORT_UPSCALER")
+    let env_metalfx: Option<str> = match std.sys.Env.var_non_empty("PORT_METALFX") {
+        .Some(v) => .Some(v)
+        .None => std.sys.Env.var_non_empty("AW2_METALFX")
+    }
+    let env_metalfx_temporal: Option<str> = match std.sys.Env.var_non_empty("PORT_METALFX_TEMPORAL") {
+        .Some(v) => .Some(v)
+        .None => std.sys.Env.var_non_empty("AW2_METALFX_TEMPORAL")
+    }
+    resolve_upscaler_mode_from_inputs(cli, env_upscaler, env_metalfx, env_metalfx_temporal, manifest)?
+}
+
+/// Merge `manifest.knobs` with structured `[cpu]` and `[runtime] upscaler` fields
+/// without overriding explicit `[knobs]` entries.
+pub fn effective_manifest_knobs(manifest: port_manifest.manifest.GameManifest) -> Map<str, str> {
+    let merged = manifest.knobs.clone()
+    if manifest.cpu.mode is .Some(mode) {
+        if !manifest_has_key_ci(merged, ["PORT_CPU_MODE"]) {
+            merged.insert("PORT_CPU_MODE", mode.to_toml_value())
+        }
+    }
+    if manifest.cpu.max_cores is .Some(max_cores) {
+        if !manifest_has_key_ci(merged, ["PORT_CPU_MAX_CORES"]) {
+            merged.insert("PORT_CPU_MAX_CORES", "$max_cores")
+        }
+    }
+    if manifest.upscaler is .Some(upscaler) {
+        let keys: [str; 5] = [
+            "PORT_UPSCALER",
+            "PORT_METALFX",
+            "AW2_METALFX",
+            "PORT_METALFX_TEMPORAL",
+            "AW2_METALFX_TEMPORAL",
+        ]
+        if !manifest_has_key_ci(merged, keys) {
+            merged.insert("PORT_UPSCALER", upscaler.to_toml_value())
+        }
+    }
+    merged
+}
+
+priv struct UpscalerResolution {
+    mode: port_manifest.manifest.UpscalerMode
+    source: KnobSource
+    unified_won: bool
+}
+
+priv fn resolve_upscaler_with_source(
+    manifest: Option<port_manifest.manifest.GameManifest>,
+) -> UpscalerResolution needs { std.sys.Env } fails { KnobError } {
+    if std.sys.Env.var_non_empty("PORT_UPSCALER") is .Some(raw) {
+        let .Some(mode) = port_manifest.manifest.UpscalerMode.parse(raw) else {
+            let q = std.text.fmt_quoted(raw)
+            fail KnobError { message: "invalid PORT_UPSCALER value $q (expected temporal, spatial, or off)" }
+        }
+        return UpscalerResolution { mode, source: .Env, unified_won: true }
+    }
+
+    let env_mfx: Option<(str, KnobSource)> = match std.sys.Env.var_non_empty("PORT_METALFX") {
+        .Some(v) => .Some((v, .Env))
+        .None => match std.sys.Env.var_non_empty("AW2_METALFX") {
+            .Some(v) => .Some((v, .EnvAlias("AW2_METALFX")))
+            .None => .None
+        }
+    }
+    let env_tmfx: Option<(str, KnobSource)> = match std.sys.Env.var_non_empty("PORT_METALFX_TEMPORAL") {
+        .Some(v) => .Some((v, .Env))
+        .None => match std.sys.Env.var_non_empty("AW2_METALFX_TEMPORAL") {
+            .Some(v) => .Some((v, .EnvAlias("AW2_METALFX_TEMPORAL")))
+            .None => .None
+        }
+    }
+    if env_mfx.is_some() || env_tmfx.is_some() {
+        let mfx = match env_mfx { .Some((v, _)) => env_flag_enabled(v), .None => true }
+        let tmfx = match env_tmfx { .Some((v, _)) => env_flag_enabled(v), .None => true }
+        let mode = port_manifest.manifest.UpscalerMode.from_legacy_flags(port_manifest.manifest.LegacyUpscalerFlags { metalfx: mfx, temporal: tmfx })
+        let src: KnobSource = if !mfx {
+            match env_mfx { .Some((_, s)) => s.clone(), .None => .Default }
+        } else if !tmfx {
+            match env_tmfx { .Some((_, s)) => s.clone(), .None => .Default }
+        } else {
+            match env_mfx {
+                .Some((_, s)) => s.clone()
+                .None => match env_tmfx { .Some((_, s)) => s.clone(), .None => .Default }
+            }
+        }
+        return UpscalerResolution { mode, source: move src, unified_won: false }
+    }
+
+    if manifest is .Some(m) {
+        if trim_nonempty_opt(find_manifest_key_ci(m.knobs, ["PORT_UPSCALER"])) is .Some(raw) {
+            let .Some(mode) = port_manifest.manifest.UpscalerMode.parse(raw) else {
+                let q = std.text.fmt_quoted(raw)
+                fail KnobError { message: "invalid game.toml [knobs] PORT_UPSCALER value $q (expected temporal, spatial, or off)" }
+            }
+            return UpscalerResolution { mode, source: .Manifest, unified_won: true }
+        }
+        let mk_mfx = trim_nonempty_opt(find_manifest_key_ci(m.knobs, ["PORT_METALFX", "AW2_METALFX"]))
+        let mk_tmfx = trim_nonempty_opt(find_manifest_key_ci(m.knobs, ["PORT_METALFX_TEMPORAL", "AW2_METALFX_TEMPORAL"]))
+        if mk_mfx.is_some() || mk_tmfx.is_some() {
+            let mfx = match mk_mfx { .Some(v) => env_flag_enabled(v), .None => true }
+            let tmfx = match mk_tmfx { .Some(v) => env_flag_enabled(v), .None => true }
+            return UpscalerResolution {
+                mode: port_manifest.manifest.UpscalerMode.from_legacy_flags(port_manifest.manifest.LegacyUpscalerFlags { metalfx: mfx, temporal: tmfx }),
+                source: .Manifest,
+                unified_won: false,
+            }
+        }
+        if m.upscaler is .Some(mode) {
+            return UpscalerResolution { mode, source: .Manifest, unified_won: true }
+        }
+    }
+
+    UpscalerResolution { mode: .Temporal, source: .Default, unified_won: false }
+}
+
+priv struct InnerResolution {
+    resolved: Vec<ResolvedKnob>
+    eff_knobs: Map<str, str>
+    upscaler: UpscalerResolution
+}
+
+priv fn resolve_all_for_manifest_inner(
+    manifest: Option<port_manifest.manifest.GameManifest>,
+) -> InnerResolution needs { std.sys.Env } fails { KnobError } {
+    if manifest is .Some(m) {
+        let unknown = validate_manifest_knobs(m.knobs)
+        if !unknown.is_empty() {
+            let joined = std.text.join(unknown, ", ")
+            fail KnobError { message: "unknown knob(s) in game.toml [knobs]: $joined (run `port-runner --knobs` to list registered knobs)" }
+        }
+    }
+
+    let upscaler = resolve_upscaler_with_source(manifest)?
+    let eff_knobs_opt: Option<Map<str, str>> = match manifest {
+        .Some(m) => .Some(effective_manifest_knobs(m))
+        .None => .None
+    }
+    let resolved = resolve_all(eff_knobs_opt)
+
+    if !(upscaler.source is .Default) {
+        let mfx_val = if upscaler.mode.metalfx_enabled() { "1" } else { "0" }
+        let tmfx_val = if upscaler.mode.temporal_enabled() { "1" } else { "0" }
+        for i in 0..resolved.len() {
+            let name = resolved[i].spec.name
+            if name == "PORT_UPSCALER" {
+                resolved[i].value = upscaler.mode.as_str()
+                resolved[i].source = upscaler.source.clone()
+            } else if name == "PORT_METALFX" {
+                if upscaler.unified_won || resolved[i].value != mfx_val {
+                    resolved[i].value = mfx_val.clone()
+                    resolved[i].source = upscaler.source.clone()
+                }
+            } else if name == "PORT_METALFX_TEMPORAL" {
+                if upscaler.unified_won || !upscaler.mode.metalfx_enabled() || resolved[i].value != tmfx_val {
+                    resolved[i].value = tmfx_val.clone()
+                    resolved[i].source = upscaler.source.clone()
+                }
+            }
+        }
+    }
+
+    InnerResolution {
+        resolved,
+        eff_knobs: eff_knobs_opt ?? Map.new(),
+        upscaler,
+    }
+}
+
+/// Resolve all registered knobs against `std.sys.Env` and an optional `GameManifest`.
+pub fn resolve_all_for_manifest(
+    manifest: Option<port_manifest.manifest.GameManifest>,
+) -> Vec<ResolvedKnob> needs { std.sys.Env } fails { KnobError } {
+    let inner = resolve_all_for_manifest_inner(manifest)?
+    inner.resolved
+}
+
+/// Validate `[knobs]`, compute resolved values, and collect the exact environment-variable
+/// writes that mirror canonical `PORT_*` names and legacy `AW2_*` aliases.
+pub fn apply_manifest_and_aliases(
+    manifest: Option<port_manifest.manifest.GameManifest>,
+) -> AppliedKnobs needs { std.sys.Env } fails { KnobError } {
+    let inner = resolve_all_for_manifest_inner(manifest)?
+    let updates: Map<str, str> = Map.new()
+
+    for entry in inner.resolved {
+        if entry.spec.name == "PORT_UPSCALER" && !inner.upscaler.unified_won {
+            continue
+        }
+        match entry.source {
+            .Env | .Manifest => {
+                updates.insert(entry.spec.name.clone(), entry.value.clone())
+                for alias in entry.spec.aliases {
+                    updates.insert(alias.clone(), entry.value.clone())
+                }
+            }
+            .EnvAlias(set_alias) => {
+                updates.insert(entry.spec.name.clone(), entry.value.clone())
+                for alias in entry.spec.aliases {
+                    if alias != set_alias {
+                        updates.insert(alias.clone(), entry.value.clone())
+                    }
+                }
+            }
+            .Default => {}
+        }
+    }
+
+    if inner.upscaler.unified_won && !(inner.upscaler.source is .Default) {
+        let mfx = if inner.upscaler.mode.metalfx_enabled() { "1" } else { "0" }
+        let tmfx = if inner.upscaler.mode.temporal_enabled() { "1" } else { "0" }
+        updates.insert("PORT_UPSCALER", inner.upscaler.mode.as_str())
+        updates.insert("PORT_METALFX", mfx.clone())
+        updates.insert("AW2_METALFX", move mfx)
+        updates.insert("PORT_METALFX_TEMPORAL", tmfx.clone())
+        updates.insert("AW2_METALFX_TEMPORAL", move tmfx)
+    }
+
+    AppliedKnobs {
+        resolved: inner.resolved,
+        env_updates: updates,
+        active_manifest_knobs: inner.eff_knobs,
+    }
+}
+
+/// Read the effective string value of a registered knob.
+pub fn get_str(name: str, active_manifest_knobs: Option<Map<str, str>>) -> str needs { std.sys.Env } {
+    let .Some(spec) = lookup(name) else {
+        return std.sys.Env.var(name) ?? ""
+    }
+    resolve_spec(spec, active_manifest_knobs).value
+}
+
+/// Read a registered boolean knob (`"1"`/`"true"`/`"yes"`/`"on"` => `true`).
+pub fn get_bool(name: str, active_manifest_knobs: Option<Map<str, str>>) -> bool needs { std.sys.Env } {
+    let v = get_str(name, active_manifest_knobs)
+    let t = v.trim()
+    if t.is_empty() { return false }
+    env_flag_enabled(t)
+}
+
+/// Read a registered `u32` knob, falling back to its parsed default or `0`.
+pub fn get_u32(name: str, active_manifest_knobs: Option<Map<str, str>>) -> u32 needs { std.sys.Env } {
+    let v = get_str(name, active_manifest_knobs)
+    if port_manifest.parse_u32_strict(v.trim()) is .Some(n) { return n }
+    if lookup(name) is .Some(spec) {
+        return port_manifest.parse_u32_strict(spec.default.trim()) ?? 0
+    }
+    0
+}
+
+/// Read a registered `u64` knob, falling back to its parsed default or `0`.
+pub fn get_u64(name: str, active_manifest_knobs: Option<Map<str, str>>) -> u64 needs { std.sys.Env } {
+    let v = get_str(name, active_manifest_knobs)
+    if port_manifest.parse_u64_strict(v.trim()) is .Some(n) { return n }
+    if lookup(name) is .Some(spec) {
+        return port_manifest.parse_u64_strict(spec.default.trim()) ?? 0
+    }
+    0
+}
+
+priv const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+
+priv fn fnv_mix_str(h: u64, s: str) -> u64 {
+    let sep: [u8; 1] = [0xFF]
+    let h1 = std.hash.fnv1a_from(h, s)
+    std.hash.fnv1a_from(h1, sep)
+}
+
+/// Compute the deterministic 64-bit FNV-1a hash over all `affects_aot_key` knobs,
+/// using `std.sys.Env` over `manifest_knobs`. Bit-exact with Rust `aot_key_hash_with`.
+pub fn aot_key_hash_with(manifest_knobs: Option<Map<str, str>>) -> u64 needs { std.sys.Env } {
+    let h = FNV_OFFSET
+    port_manifest.for_each_line(KNOBS_TSV) { line =>
+        let spec = parse_knob_line(line)
+        if !spec.affects_aot_key { return }
+        let resolved = resolve_spec(spec, manifest_knobs)
+        let norm = normalize_value_for_env(spec.kind, resolved.value)
+        h = fnv_mix_str(h, spec.name)
+        h = fnv_mix_str(h, norm)
+    }
+    h
+}
+
+/// Compute the deterministic 64-bit AOT key hash against `std.sys.Env` with no manifest layer.
+pub fn aot_key_hash() -> u64 needs { std.sys.Env } {
+    aot_key_hash_with(.None)
+}
+
+/// Pure variant of `aot_key_hash_with` reading environment variables from `env`.
+pub fn aot_key_hash_with_env(manifest_knobs: Option<Map<str, str>>, env: Map<str, str>) -> u64 {
+    let h = FNV_OFFSET
+    port_manifest.for_each_line(KNOBS_TSV) { line =>
+        let spec = parse_knob_line(line)
+        if !spec.affects_aot_key { return }
+        let raw_opt: Option<str> = .None
+        if env.get_view(spec.name) is .Some(v) && !v.is_empty() {
+            raw_opt = .Some(v.to_owned())
+        }
+        if raw_opt.is_none() {
+            for alias in spec.aliases {
+                if env.get_view(alias) is .Some(v) && !v.is_empty() {
+                    raw_opt = .Some(v.to_owned())
+                    break
+                }
+            }
+        }
+        if raw_opt.is_none() {
+            if manifest_knobs is .Some(mk) {
+                if find_manifest_value(spec, mk) is .Some(v) {
+                    raw_opt = .Some(normalize_value_for_env(spec.kind, v))
+                }
+            }
+        }
+        let val = raw_opt ?? spec.default.clone()
+        let norm = normalize_value_for_env(spec.kind, val)
+        h = fnv_mix_str(h, spec.name)
+        h = fnv_mix_str(h, norm)
+    }
+    h
+}
+
+/// Returns `true` when a knob name holds a credential/secret redacted from diagnostic output.
+pub fn is_sensitive_knob_name(name: str) -> bool {
+    let upper = port_manifest.to_ascii_upper(name)
+    upper.contains("API_KEY")
+        || upper.contains("SECRET")
+        || upper.contains("PASSWORD")
+        || upper.contains("TOKEN")
+}
+
+priv fn push_col(mut out: str, text: str, width: u64) {
+    std.text.push_pad_end(mut out, text, width, std.text.Char(' '))
+    out.push(" ")
+}
+
+/// Format resolved knobs as a human-readable aligned table for `port-runner --knobs`.
+pub fn format_table(resolved: [ResolvedKnob], manifest_path: Option<str>) -> str {
+    let env_count: u64 = 0
+    let manifest_count: u64 = 0
+    let aot_count: u64 = 0
+    for r in resolved {
+        if r.source is .Env | .EnvAlias(_) { env_count += 1 }
+        if r.source is .Manifest { manifest_count += 1 }
+        if r.spec.affects_aot_key { aot_count += 1 }
+    }
+    let out = "Port Factory Knob Registry (${resolved.len()} knobs; $env_count from env, $manifest_count from game.toml, $aot_count affect AOT key)\n"
+    match manifest_path {
+        .Some(p) => out.push("Manifest: $p\n")
+        .None => out.push("Manifest: (none)\n")
+    }
+    push_col(mut out, "NAME", 34)
+    push_col(mut out, "TYPE", 6)
+    push_col(mut out, "VALUE", 18)
+    push_col(mut out, "SOURCE", 24)
+    push_col(mut out, "AOT", 3)
+    push_col(mut out, "CRATES", 24)
+    out.push("DESCRIPTION\n")
+    for _ in 0..132 { out.push("-") }
+    out.push("\n")
+
+    for r in resolved {
+        let val_disp = if r.value.is_empty() {
+            "<unset>"
+        } else if is_sensitive_knob_name(r.spec.name) {
+            "<redacted>"
+        } else {
+            r.value.clone()
+        }
+        let src_disp = r.source.display_label()
+        let aot_disp = if r.spec.affects_aot_key { "yes" } else { "-" }
+        let crates_disp = std.text.join(r.spec.crates, ",")
+        let desc = if r.spec.aliases.is_empty() {
+            r.spec.description.clone()
+        } else {
+            let aj = std.text.join(r.spec.aliases, ", ")
+            "${r.spec.description} [aliases: $aj]"
+        }
+        push_col(mut out, r.spec.name, 34)
+        push_col(mut out, r.spec.kind.as_str(), 6)
+        push_col(mut out, val_disp, 18)
+        push_col(mut out, src_disp, 24)
+        push_col(mut out, aot_disp, 3)
+        push_col(mut out, crates_disp, 24)
+        out.push("$desc\n")
+    }
+    out
+}
+
+priv fn json_escape(s: str) -> str {
+    let out = "\""
+    for ch in s.chars() {
+        let cp: u32 = ch
+        if cp == '"' {
+            out.push("\\\"")
+        } else if cp == '\\' {
+            out.push("\\\\")
+        } else if cp == '\n' {
+            out.push("\\n")
+        } else if cp == '\r' {
+            out.push("\\r")
+        } else if cp == '\t' {
+            out.push("\\t")
+        } else if cp < 0x20 {
+            out.push("\\u")
+            std.text.push_hex_u64(mut out, cp.to_u64(), 4)
+        } else {
+            std.text.push_char(mut out, ch)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// Format resolved knobs as strict JSON for `port-runner --knobs --json`.
+pub fn format_json(resolved: [ResolvedKnob], manifest_path: Option<str>, aot_hash: u64) -> str {
+    let out = "{\n"
+    match manifest_path {
+        .Some(p) => out.push("  \"manifest\": ${json_escape(p)},\n")
+        .None => out.push("  \"manifest\": null,\n")
+    }
+    let hex = std.text.fmt_hex_u64(aot_hash, 16)
+    out.push("  \"aot_key_hash\": \"0x$hex\",\n")
+    out.push("  \"count\": ${resolved.len()},\n")
+    out.push("  \"knobs\": [\n")
+    for idx in 0..resolved.len() {
+        let r = resolved[idx]
+        out.push("    {\n")
+        out.push("      \"name\": ${json_escape(r.spec.name)},\n")
+        out.push("      \"aliases\": [")
+        for ai in 0..r.spec.aliases.len() {
+            if ai > 0 { out.push(", ") }
+            out.push(json_escape(r.spec.aliases[ai]))
+        }
+        out.push("],\n")
+        out.push("      \"type\": ${json_escape(r.spec.kind.as_str())},\n")
+        out.push("      \"default\": ${json_escape(r.spec.default)},\n")
+        let json_val = if !r.value.is_empty() && is_sensitive_knob_name(r.spec.name) {
+            "<redacted>"
+        } else {
+            r.value.clone()
+        }
+        out.push("      \"value\": ${json_escape(json_val)},\n")
+        out.push("      \"source\": ${json_escape(r.source.tag())},\n")
+        match r.source {
+            .EnvAlias(alias) => out.push("      \"source_detail\": ${json_escape(alias)},\n")
+            .Manifest => match manifest_path {
+                .Some(p) => out.push("      \"source_detail\": ${json_escape(p)},\n")
+                .None => out.push("      \"source_detail\": null,\n")
+            }
+            _ => out.push("      \"source_detail\": null,\n")
+        }
+        let aot_b = if r.spec.affects_aot_key { "true" } else { "false" }
+        out.push("      \"affects_aot_key\": $aot_b,\n")
+        out.push("      \"crates\": [")
+        for ci in 0..r.spec.crates.len() {
+            if ci > 0 { out.push(", ") }
+            out.push(json_escape(r.spec.crates[ci]))
+        }
+        out.push("],\n")
+        out.push("      \"description\": ${json_escape(r.spec.description)}\n")
+        if idx + 1 < resolved.len() {
+            out.push("    },\n")
+        } else {
+            out.push("    }\n")
+        }
+    }
+    out.push("  ]\n}\n")
+    out
+}

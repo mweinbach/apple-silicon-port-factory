@@ -1,0 +1,253 @@
+/// Parser and supplement resolver for `db/wine12_exports.tsv`.
+/// An explicit upstream stub has an exception payload, not a Win64 prototype.
+/// A forward names one exact export in a specific DLL.
+namespace port_manifest.wine
+
+/// Repository-relative path to the checked-in Wine 12 export TSV catalog.
+pub const FILE: str = "db/wine12_exports.tsv"
+
+priv const HEADER: str = "module\tsymbol\tordinal\troute\ttarget"
+
+/// Names whose presence is used to detect Wine. The normal Windows catalog
+/// excludes these; only the optional runtime feature adds the exact pairs.
+pub const EXTENSIONS: [(str, str); 15] = [
+    ("kernel32.dll", "wine_get_dos_file_name"),
+    ("kernel32.dll", "wine_get_unix_file_name"),
+    ("ntdll.dll", "__wine_ctrl_routine"),
+    ("ntdll.dll", "__wine_dbg_get_channel_flags"),
+    ("ntdll.dll", "__wine_dbg_header"),
+    ("ntdll.dll", "__wine_dbg_output"),
+    ("ntdll.dll", "__wine_dbg_strdup"),
+    ("ntdll.dll", "__wine_dbg_write"),
+    ("ntdll.dll", "__wine_unix_spawnvp"),
+    ("ntdll.dll", "wine_get_build_id"),
+    ("ntdll.dll", "wine_get_host_version"),
+    ("ntdll.dll", "wine_get_version"),
+    ("ntdll.dll", "wine_server_call"),
+    ("ntdll.dll", "wine_server_fd_to_handle"),
+    ("ntdll.dll", "wine_server_handle_to_fd"),
+]
+
+/// True if `name` carries a Wine-detection export prefix (`wine_` or `__wine_`).
+pub fn is_marker(name: str) -> bool {
+    name.starts_with("wine_") || name.starts_with("__wine_")
+}
+
+/// Dispatch behavior for a single parsed Wine export row.
+@derive(Eq, Show)
+pub enum Route {
+    Stub {
+        pub syscall: bool
+        pub name: Option<str>
+    }
+    Forward {
+        pub dll: str
+        pub name: str
+    }
+}
+
+/// One validated row from `db/wine12_exports.tsv`.
+@derive(Eq, Show)
+pub struct Row {
+    /// Filename used in the exception record.
+    pub module: str
+    /// Filename used by the provider registry.
+    pub dll: str
+    pub key: str
+    pub ordinal: Option<u16>
+    pub route: Route
+}
+
+/// Error returned when `db/wine12_exports.tsv` has a bad header, malformed row, or duplicate.
+@derive(Eq, Show)
+pub struct ParseError {
+    pub message: str
+}
+
+priv fn registry_name(module: str) -> str {
+    match module {
+        "vulkan-1.dll" => "vulkan_1.dll"
+        "windows.networking.dll" => "windows_networking.dll"
+        "windows.storage.dll" => "windows_storage.dll"
+        _ => module.clone()
+    }
+}
+
+priv fn valid_module(name: str) -> bool {
+    let .Some(stem) = port_manifest.strip_suffix_view(name, ".dll") else { return false }
+    if stem.is_empty() || stem.contains("..") { return false }
+    for i in 0..stem.len() {
+        let b = stem.byte(i)
+        let ok = std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_' || b == '-' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn valid_symbol(name: str) -> bool {
+    if name == "" || name == "-" || name == "=" || name == "@" {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 0x21 || b > 0x7E || b == '\\' || b == '"' || b == '#' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_line(line: str) -> Option<Row> {
+    let n = line.len()
+    let t1 = std.text.find_byte_in(line, 0, n, '\t')
+    if t1 == n { return .None }
+    let t2 = std.text.find_byte_in(line, t1 + 1, n, '\t')
+    if t2 == n { return .None }
+    let t3 = std.text.find_byte_in(line, t2 + 1, n, '\t')
+    if t3 == n { return .None }
+    let t4 = std.text.find_byte_in(line, t3 + 1, n, '\t')
+    if t4 == n { return .None }
+    let t5 = std.text.find_byte_in(line, t4 + 1, n, '\t')
+    if t5 != n { return .None }
+
+    let module: view str = line[0..t1]
+    let key: view str = line[t1 + 1..t2]
+    let slot: view str = line[t2 + 1..t3]
+    let kind: view str = line[t3 + 1..t4]
+    let target: view str = line[t4 + 1..n]
+
+    if !valid_module(module) { return .None }
+    let dll = registry_name(module.to_owned())
+    let ordinal: Option<u16> = if slot == "-" {
+        .None
+    } else {
+        if slot.starts_with("0") { return .None }
+        let .Some(ord) = port_manifest.parse_u16_strict(slot) else { return .None }
+        if ord == 0 { return .None }
+        .Some(ord)
+    }
+
+    let hidden = key.starts_with("#")
+    if hidden {
+        if ordinal.is_none() { return .None }
+        let rest: view str = key[1..key.len()]
+        if rest != slot { return .None }
+    } else if !valid_symbol(key) {
+        return .None
+    }
+
+    let route: Route = if kind == "stub" || kind == "syscall" {
+        let syscall = kind == "syscall"
+        if syscall && (hidden || (module != "ntdll.dll" && module != "win32u.dll")) {
+            return .None
+        }
+        let sname: Option<str> = if !hidden && target == "=" {
+            .Some(key.to_owned())
+        } else if hidden && target == "-" {
+            .None
+        } else if hidden && valid_symbol(target) {
+            .Some(target.to_owned())
+        } else {
+            return .None
+        }
+        .Stub { syscall, name: sname }
+    } else if valid_module(kind) {
+        let target_dll = registry_name(kind.to_owned())
+        if target_dll == dll { return .None }
+        let fname: view str = if target == "=" { key } else { target }
+        if !valid_symbol(fname) { return .None }
+        .Forward { dll: target_dll, name: fname.to_owned() }
+    } else {
+        return .None
+    }
+
+    .Some(Row {
+        module: module.to_owned(),
+        dll,
+        key: key.to_owned(),
+        ordinal,
+        route,
+    })
+}
+
+/// Parse and validate `db/wine12_exports.tsv`, rejecting bad headers, malformed rows,
+/// and duplicate `(dll, symbol)` or `(dll, ordinal)` entries.
+pub fn parse(input: str) -> Vec<Row> fails { ParseError } {
+    let n = input.len()
+    if n == 0 {
+        fail ParseError { message: "$FILE: bad header" }
+    }
+    let first_nl = std.text.find_byte_in(input, 0, n, '\n')
+    let first_end = if first_nl > 0 && input.byte(first_nl - 1) == '\r' { first_nl - 1 } else { first_nl }
+    let header: view str = input[0..first_end]
+    if header != HEADER {
+        fail ParseError { message: "$FILE: bad header" }
+    }
+
+    let symbols: Set<str> = Set.new()
+    let slots: Set<str> = Set.new()
+    let out: Vec<Row> = []
+    let pos = if first_nl < n { first_nl + 1 } else { n }
+    let line_no: u64 = 2
+    while pos < n {
+        let nl = std.text.find_byte_in(input, pos, n, '\n')
+        let end = if nl > pos && input.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let line: view str = input[pos..end]
+        let .Some(row) = parse_line(line) else {
+            fail ParseError { message: "$FILE:$line_no: malformed row" }
+        }
+        let sym_key = "${row.dll}\t${row.key}"
+        if !symbols.insert(move sym_key) {
+            fail ParseError { message: "$FILE:$line_no: duplicate name or slot" }
+        }
+        if row.ordinal is .Some(ord) {
+            let slot_key = "${row.dll}\t$ord"
+            if !slots.insert(move slot_key) {
+                fail ParseError { message: "$FILE:$line_no: duplicate name or slot" }
+            }
+        }
+        out.push(move row)
+        pos = if nl < n { nl + 1 } else { n }
+        line_no += 1
+    }
+    out
+}
+
+/// Build identical supplements for runtime addresses and catalog indices.
+/// Explicit implementations take priority; a hidden slot can also forward to
+/// another DLL's named stub.
+pub fn additions<T: std.Copy>(
+    rows: [Row],
+    native: (str, str) -> Option<T>,
+    stub: u64 -> T,
+) -> Vec<(Row, T)> {
+    let result: Vec<(Row, T)> = []
+    let stubs: Map<str, T> = Map.new()
+    let next: u64 = 0
+    for row in rows {
+        if row.route is .Stub { .. } {
+            let index = next
+            next += 1
+            if native(row.dll, row.key).is_none() {
+                let value = stub(index)
+                stubs.insert("${row.dll}\t${row.key}", value)
+                result.push((row.clone(), value))
+            }
+        }
+    }
+    for row in rows {
+        if row.route is .Forward { dll, name } {
+            if native(row.dll, row.key).is_some() {
+                continue
+            }
+            let target: Option<T> = match native(dll, name) {
+                .Some(v) => .Some(v)
+                .None => stubs.get_cloned("$dll\t$name")
+            }
+            if target is .Some(value) {
+                result.push((row.clone(), value))
+            }
+        }
+    }
+    result
+}

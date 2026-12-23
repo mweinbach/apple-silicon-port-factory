@@ -1,0 +1,1266 @@
+/// Declarative per-game target manifest (`game.toml`) parser, serializer, and discovery helpers.
+/// Zero external TOML dependencies.
+namespace port_manifest.manifest
+
+/// Version and routing override for one middleware family in `game.toml`.
+@derive(Eq, Show)
+pub struct MiddlewareSelection {
+    pub version: Option<str> = .None
+    pub mode: Option<port_manifest.dll_map.DllRoute> = .None
+}
+
+/// Guest CPU topology selection mode in `game.toml` (`[cpu] mode = ...`).
+@derive(Copy, Eq, Show)
+pub enum CpuMode {
+    All
+    PCores
+    Cap
+}
+
+pub fn CpuMode.parse(s: str) -> Option<CpuMode> {
+    match port_manifest.to_ascii_lower(s.trim()) {
+        "all" => .Some(.All)
+        "p_cores" | "p-cores" | "pcores" => .Some(.PCores)
+        "cap" => .Some(.Cap)
+        _ => .None
+    }
+}
+
+pub fn CpuMode.to_toml_value(mode: CpuMode) -> str {
+    match mode {
+        .All => "all"
+        .PCores => "p_cores"
+        .Cap => "cap"
+    }
+}
+
+/// Optional `[cpu]` topology settings in `game.toml`.
+@derive(Copy, Eq, Show)
+pub struct CpuManifestConfig {
+    pub mode: Option<CpuMode> = .None
+    pub max_cores: Option<u32> = .None
+}
+
+/// MetalFX upscaler execution mode (`[runtime] upscaler`, `--upscaler`, `PORT_UPSCALER`).
+@derive(Copy, Eq, Show)
+pub enum UpscalerMode {
+    Temporal
+    Spatial
+    Off
+}
+
+pub fn UpscalerMode.default_mode() -> UpscalerMode {
+    .Temporal
+}
+
+pub fn UpscalerMode.parse(s: str) -> Option<UpscalerMode> {
+    match port_manifest.to_ascii_lower(s.trim()) {
+        "temporal" => .Some(.Temporal)
+        "spatial" => .Some(.Spatial)
+        "off" => .Some(.Off)
+        _ => .None
+    }
+}
+
+pub fn UpscalerMode.as_str(mode: UpscalerMode) -> str {
+    match mode {
+        .Temporal => "temporal"
+        .Spatial => "spatial"
+        .Off => "off"
+    }
+}
+
+pub fn UpscalerMode.to_toml_value(mode: UpscalerMode) -> str {
+    mode.as_str()
+}
+
+pub fn UpscalerMode.metalfx_enabled(mode: UpscalerMode) -> bool {
+    !(mode is .Off)
+}
+
+pub fn UpscalerMode.temporal_enabled(mode: UpscalerMode) -> bool {
+    mode is .Temporal
+}
+
+/// Legacy boolean MetalFX flags (`PORT_METALFX`, `PORT_METALFX_TEMPORAL`).
+@derive(Copy, Eq, Show)
+pub struct LegacyUpscalerFlags {
+    pub metalfx: bool
+    pub temporal: bool
+}
+
+pub fn UpscalerMode.from_legacy_flags(flags: LegacyUpscalerFlags) -> UpscalerMode {
+    if !flags.metalfx {
+        .Off
+    } else if !flags.temporal {
+        .Spatial
+    } else {
+        .Temporal
+    }
+}
+
+/// Optional `[storage]` optimization settings in `game.toml`.
+@derive(Eq, Show)
+pub struct StorageManifestConfig {
+    pub keep_dlls: Vec<str> = []
+    pub archive_repacker: Option<str> = .None
+    pub archive_dir: Option<str> = .None
+}
+
+/// Per-parameter normalization when forwarding a Win64 integer/pointer register slot
+/// to the host Apple ARM64 / System V C ABI.
+@derive(Copy, Eq, Show)
+pub enum NativeIntNorm {
+    Wide
+    ZeroExt8
+    SignExt8
+    ZeroExt16
+    SignExt16
+    Bool
+}
+
+pub fn NativeIntNorm.normalize(norm: NativeIntNorm, raw: u64) -> u64 {
+    match norm {
+        .Wide => raw
+        .ZeroExt8 => raw.to_u8().to_u64()
+        .SignExt8 => raw.to_i8().to_i64().to_u64()
+        .ZeroExt16 => raw.to_u16().to_u64()
+        .SignExt16 => raw.to_i16().to_i64().to_u64()
+        .Bool => if raw.to_u8() != 0 { 1 } else { 0 }
+    }
+}
+
+pub fn NativeIntNorm.type_name(norm: NativeIntNorm) -> str {
+    match norm {
+        .Wide => "u64"
+        .ZeroExt8 => "u8"
+        .SignExt8 => "i8"
+        .ZeroExt16 => "u16"
+        .SignExt16 => "i16"
+        .Bool => "bool"
+    }
+}
+
+/// Calling-convention contract for a manifest-forwarded native host `.dylib` export.
+@derive(Eq, Show)
+pub enum NativeExportAbi {
+    IntPtr8 {
+        param_norms: [NativeIntNorm; 8]
+        signature: Option<str>
+    }
+    Unsupported(str)
+}
+
+pub fn NativeExportAbi.wide_intptr8() -> NativeExportAbi {
+    .IntPtr8 {
+        param_norms: [.Wide; 8],
+        signature: .None,
+    }
+}
+
+pub fn NativeExportAbi.parse(raw: str) -> NativeExportAbi {
+    let trimmed = raw.trim()
+    if trimmed.is_empty()
+        || std.text.eq_ignore_ascii_case(trimmed, "intptr8")
+        || std.text.eq_ignore_ascii_case(trimmed, "intptr")
+        || std.text.eq_ignore_ascii_case(trimmed, "int8")
+        || std.text.eq_ignore_ascii_case(trimmed, "int")
+    {
+        NativeExportAbi.wide_intptr8()
+    } else {
+        .Unsupported(trimmed)
+    }
+}
+
+/// One exported symbol binding inside `[native_modules."<guest.dll>"]`.
+@derive(Eq, Show)
+pub struct NativeExportSpec {
+    pub symbol: str
+    pub abi: NativeExportAbi
+}
+
+pub fn NativeExportSpec.intptr8(symbol: str) -> NativeExportSpec {
+    NativeExportSpec {
+        symbol: symbol.clone(),
+        abi: NativeExportAbi.wide_intptr8(),
+    }
+}
+
+priv fn classify_intptr_param(tok: str) -> Option<NativeIntNorm> {
+    let t = tok.trim()
+    if t.is_empty() { return .None }
+    if t.contains("*") { return .Some(.Wide) }
+    match t {
+        "BOOL" => return .Some(.Wide)
+        "bool" | "_Bool" => return .Some(.Bool)
+        "BOOLEAN" => return .Some(.ZeroExt8)
+        _ => {}
+    }
+    match port_manifest.to_ascii_lower(t) {
+        "i8" | "int8_t" | "signed char" | "schar" => .Some(.SignExt8)
+        "u8" | "uint8_t" | "unsigned char" | "byte" | "uchar" => .Some(.ZeroExt8)
+        "i16" | "int16_t" | "short" | "signed short" => .Some(.SignExt16)
+        "u16" | "uint16_t" | "unsigned short" | "word" | "ushort" => .Some(.ZeroExt16)
+        "i32"
+        | "u32"
+        | "i64"
+        | "u64"
+        | "isize"
+        | "usize"
+        | "int"
+        | "uint"
+        | "size_t"
+        | "ssize_t"
+        | "int32_t"
+        | "uint32_t"
+        | "int64_t"
+        | "uint64_t"
+        | "intptr_t"
+        | "uintptr_t"
+        | "ptr"
+        | "handle"
+        | "hresult"
+        | "dword"
+        | "qword" => .Some(.Wide)
+        _ => .None
+    }
+}
+
+priv fn is_intptr_ret_token(tok: str) -> bool {
+    let t = tok.trim()
+    std.text.eq_ignore_ascii_case(t, "void") || classify_intptr_param(t).is_some()
+}
+
+priv fn classify_c_signature(sig: str) -> NativeExportAbi {
+    let .Some(inner_and_ret) = port_manifest.strip_prefix_view(sig, "(") else {
+        return .Unsupported(sig.clone())
+    }
+    let .Some((params_raw, ret_raw)) = port_manifest.split_once_opt(inner_and_ret, ")") else {
+        return .Unsupported(sig.clone())
+    }
+    let params_trimmed: view str = std.text.trim_view(params_raw)
+    let params: Vec<str> = []
+    if !params_trimmed.is_empty() && !std.text.eq_ignore_ascii_case(params_trimmed, "void") {
+        let raw_parts = port_manifest.split_csv_owned(params_trimmed)
+        for p in raw_parts {
+            params.push(p.trim())
+        }
+    }
+    if params.len() > 8 {
+        return .Unsupported(sig.clone())
+    }
+    let param_norms: [NativeIntNorm; 8] = [.Wide; 8]
+    let has_narrow = false
+    for idx in 0..params.len() {
+        let .Some(norm) = classify_intptr_param(params[idx]) else {
+            return .Unsupported(sig.clone())
+        }
+        if !(norm is .Wide) { has_narrow = true }
+        param_norms[idx] = norm
+    }
+    let ret_trimmed: view str = std.text.trim_view(ret_raw)
+    if !ret_trimmed.is_empty() {
+        let .Some(after_arrow) = port_manifest.strip_prefix_view(ret_trimmed, "->") else {
+            return .Unsupported(sig.clone())
+        }
+        if !is_intptr_ret_token(std.text.trim_view(after_arrow)) {
+            return .Unsupported(sig.clone())
+        }
+    }
+    let signature: Option<str> = if has_narrow { .Some(sig.clone()) } else { .None }
+    .IntPtr8 { param_norms, signature }
+}
+
+pub fn NativeExportSpec.parse_target(raw: str) -> Option<NativeExportSpec> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let lparen = std.text.find_byte_in(trimmed, 0, trimmed.len(), '(')
+    if lparen < trimmed.len() {
+        let sym: view str = std.text.trim_view(trimmed[0..lparen])
+        if sym.is_empty() { return .None }
+        let sig = trimmed[lparen..trimmed.len()].trim()
+        return .Some(NativeExportSpec {
+            symbol: sym.to_owned(),
+            abi: classify_c_signature(sig),
+        })
+    }
+    if port_manifest.split_once_opt(trimmed, ":") is .Some((sym_part, abi_part)) {
+        let sym: view str = std.text.trim_view(sym_part)
+        if sym.is_empty() { return .None }
+        return .Some(NativeExportSpec {
+            symbol: sym.to_owned(),
+            abi: NativeExportAbi.parse(abi_part),
+        })
+    }
+    .Some(NativeExportSpec.intptr8(trimmed))
+}
+
+/// Declarative host-side native dynamic library binding for a guest DLL.
+pub struct NativeModuleSpec {
+    pub path: str = ""
+    pub exports: Map<str, NativeExportSpec> = Map.new()
+}
+
+priv fn map_eq<V: std.Eq>(a: Map<str, V>, b: Map<str, V>) -> bool {
+    if a.len() != b.len() { return false }
+    for k in a.keys_view() {
+        let .Some(av) = a.get_view(k) else { return false }
+        let .Some(bv) = b.get_view(k) else { return false }
+        if av != bv { return false }
+    }
+    true
+}
+
+impl std.Eq for NativeModuleSpec {
+    fn eq(a: NativeModuleSpec, b: NativeModuleSpec) -> bool {
+        a.path == b.path && map_eq(a.exports, b.exports)
+    }
+}
+
+/// Declarative per-game manifest loaded from `games/<id>/game.toml` or an `.app` bundle.
+pub struct GameManifest {
+    // [app]
+    pub id: Option<str> = .None
+    pub name: Option<str> = .None
+    pub exe: Option<str> = .None
+    pub win_dir: Option<str> = .None
+    pub log_name: Option<str> = .None
+    pub log_dir: Option<str> = .None
+    pub computer_name: Option<str> = .None
+    pub store: Option<str> = .None
+    pub app_id: Option<str> = .None
+    pub steam_app_id: Option<str> = .None
+
+    // [runtime]
+    pub builtin_overrides: Option<str> = .None
+    pub aot_dylibs: Option<str> = .None
+    pub aot_dir: Option<str> = .None
+    pub preferred_base_retry: Option<bool> = .None
+    pub v8_jitless: Option<bool> = .None
+    pub legacy_remedy_migration: Option<bool> = .None
+    pub upscaler: Option<UpscalerMode> = .None
+    pub args: Option<str> = .None
+    pub working_dir: Option<str> = .None
+    pub launch_env: Map<str, str> = Map.new()
+    pub bundled_plugins: Vec<str> = []
+    pub plugin_dirs: Vec<str> = []
+
+    // [dlls]
+    pub dlls: Map<str, port_manifest.dll_map.DllRoute> = Map.new()
+
+    // [native_modules."<guest.dll>"]
+    pub native_modules: Map<str, NativeModuleSpec> = Map.new()
+
+    // [middleware] & [middleware.<family>]
+    pub middleware: Map<str, MiddlewareSelection> = Map.new()
+
+    // [cpu]
+    pub cpu: CpuManifestConfig = CpuManifestConfig {}
+
+    // [storage]
+    pub storage: StorageManifestConfig = StorageManifestConfig {}
+
+    // [ios]
+    pub ios_seed_files: Vec<(str, str)> = []
+
+    // [knobs]
+    pub knobs: Map<str, str> = Map.new()
+}
+
+impl std.Eq for GameManifest {
+    fn eq(a: GameManifest, b: GameManifest) -> bool {
+        a.id == b.id
+            && a.name == b.name
+            && a.exe == b.exe
+            && a.win_dir == b.win_dir
+            && a.log_name == b.log_name
+            && a.log_dir == b.log_dir
+            && a.computer_name == b.computer_name
+            && a.store == b.store
+            && a.app_id == b.app_id
+            && a.steam_app_id == b.steam_app_id
+            && a.builtin_overrides == b.builtin_overrides
+            && a.aot_dylibs == b.aot_dylibs
+            && a.aot_dir == b.aot_dir
+            && a.preferred_base_retry == b.preferred_base_retry
+            && a.v8_jitless == b.v8_jitless
+            && a.legacy_remedy_migration == b.legacy_remedy_migration
+            && a.upscaler == b.upscaler
+            && a.args == b.args
+            && a.working_dir == b.working_dir
+            && map_eq(a.launch_env, b.launch_env)
+            && a.bundled_plugins == b.bundled_plugins
+            && a.plugin_dirs == b.plugin_dirs
+            && map_eq(a.dlls, b.dlls)
+            && map_eq(a.native_modules, b.native_modules)
+            && map_eq(a.middleware, b.middleware)
+            && a.cpu == b.cpu
+            && a.storage == b.storage
+            && a.ios_seed_files == b.ios_seed_files
+            && map_eq(a.knobs, b.knobs)
+    }
+}
+
+/// Construct an empty default `GameManifest`.
+pub fn GameManifest.new() -> GameManifest {
+    GameManifest {}
+}
+
+/// Load and parse a `game.toml` file from disk.
+pub fn GameManifest.load_file(path: str) -> GameManifest needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    GameManifest.parse(text)
+}
+
+/// Discover a manifest path from `explicit`, `$PORT_MANIFEST`, `<exe_dir>/game.toml`,
+/// or `<exe_dir>/../Resources/game.toml`.
+pub fn GameManifest.discover_path(
+    explicit: Option<str>,
+    exe_path: Option<str>,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if explicit is .Some(p) {
+        return if port_manifest.is_regular_file(p) { .Some(p.clone()) } else { .None }
+    }
+    if std.sys.Env.var_non_empty("PORT_MANIFEST") is .Some(p) {
+        if port_manifest.is_regular_file(p) {
+            return .Some(p)
+        }
+    }
+    if exe_path is .Some(exe) {
+        if std.path.parent_view(exe) is .Some(dir_v) {
+            let dir = dir_v.to_owned()
+            let rels: [str; 2] = ["game.toml", "../Resources/game.toml"]
+            for rel in rels {
+                let bundled = std.path.join(dir, rel)
+                if port_manifest.is_regular_file(bundled) {
+                    return .Some(bundled)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Resolve a default non-empty `Game` directory inside a self-contained `.app` bundle.
+pub fn GameManifest.bundled_game_dir(exe_path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(parent_v) = std.path.parent_view(exe_path) else { return .None }
+    let parent = parent_v.to_owned()
+    let rels: [str; 2] = ["Game", "../Resources/Game"]
+    for rel in rels {
+        let bundled = std.path.join(parent, rel)
+        if !port_manifest.is_directory(bundled) { continue }
+        let non_empty = try {
+            let entries = std.sys.Fs.list(bundled)?
+            entries.len() > 0
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if non_empty { return .Some(bundled) }
+    }
+    .None
+}
+
+/// Split `[runtime] args` into individual Windows CLI tokens (supports double quotes).
+pub fn GameManifest.split_args(m: GameManifest) -> Vec<str> {
+    let .Some(raw) = m.args else { return [] }
+    let out: Vec<str> = []
+    let cur = ""
+    let in_quotes = false
+    for ch in raw.chars() {
+        let cp: u32 = ch
+        if cp == '"' {
+            in_quotes = !in_quotes
+        } else if std.text.is_whitespace(ch) && !in_quotes {
+            if !cur.is_empty() {
+                out.push(move cur)
+                cur = ""
+            }
+        } else {
+            std.text.push_char(mut cur, ch)
+        }
+    }
+    if !cur.is_empty() {
+        out.push(move cur)
+    }
+    out
+}
+
+/// Build the effective `DllRoutingTable` for this manifest.
+pub fn GameManifest.routing_table(
+    m: GameManifest,
+    plugin_defaults: [(str, str)],
+    env_override: Option<str>,
+) -> port_manifest.dll_map.DllRoutingTable {
+    port_manifest.dll_map.DllRoutingTable.from_manifest(m, plugin_defaults, env_override)
+}
+
+/// Return the normalized set of DLLs that must be kept during storage optimization,
+/// merging `[storage].keep_dlls` with all `Guest` / `GuestOnly` DLLs from routing.
+pub fn GameManifest.effective_keep_dlls(m: GameManifest) -> Set<str> {
+    let raw = m.routing_table([], .None).guest_protected_dlls()
+    for dll in m.storage.keep_dlls {
+        let trimmed: view str = std.text.trim_view(dll)
+        if !trimmed.is_empty() {
+            let _ = raw.insert(port_manifest.normalize_dll_name(trimmed))
+        }
+    }
+    let sorted = port_manifest.sorted_set_items(raw)
+    let out: Set<str> = Set.with_capacity(sorted.len())
+    for d in move sorted {
+        let _ = out.insert(move d)
+    }
+    out
+}
+
+/// Query the declared version string for a middleware family, if any.
+pub fn GameManifest.middleware_version(m: GameManifest, family: str) -> Option<str> {
+    let key = port_manifest.to_ascii_lower(family.trim())
+    if m.middleware.get_view(key) is .Some(sel) {
+        return sel.version.clone()
+    }
+    .None
+}
+
+/// Dependency-free parser for `game.toml` manifests.
+pub fn GameManifest.parse(text: str) -> GameManifest {
+    let m = GameManifest.new()
+    let section = ""
+    let has_pending = false
+    let arr_sec = ""
+    let arr_key = ""
+    let arr_buf = ""
+
+    port_manifest.for_each_line(text) { raw_line =>
+        let stripped = strip_comment(raw_line)
+        let line: view str = std.text.trim_view(stripped)
+        if line.is_empty() { return }
+
+        if has_pending {
+            arr_buf.push(" ")
+            arr_buf.push(line)
+            if has_unquoted_byte(arr_buf, ']') {
+                apply_entry(mut m, arr_sec, arr_key, arr_buf)
+                has_pending = false
+                arr_sec = ""
+                arr_key = ""
+                arr_buf = ""
+            }
+            return
+        }
+
+        if port_manifest.strip_prefix_view(line, "[") is .Some(after_l) {
+            if port_manifest.strip_suffix_view(after_l, "]") is .Some(sec) {
+                section = normalize_section(sec)
+                return
+            }
+        }
+
+        let .Some((raw_key, raw_val)) = split_key_value(line) else { return }
+        let key = unquote(raw_key.trim())
+        let val_trimmed = raw_val.trim()
+
+        if val_trimmed.starts_with("[") && !has_unquoted_byte(val_trimmed, ']') {
+            has_pending = true
+            arr_sec = section.clone()
+            arr_key = move key
+            arr_buf = move val_trimmed
+            return
+        }
+
+        apply_entry(mut m, section, key, val_trimmed)
+    }
+
+    if has_pending {
+        apply_entry(mut m, arr_sec, arr_key, arr_buf)
+    }
+    m
+}
+
+priv fn apply_entry(mut m: GameManifest, section: str, raw_key: str, raw_val: str) {
+    if section == "launch_env" {
+        m.launch_env.insert(raw_key.clone(), unquote(raw_val))
+        return
+    }
+
+    if section == "knobs" {
+        let key: view str = std.text.trim_view(raw_key)
+        if !key.is_empty() {
+            let is_quoted = (raw_val.starts_with("\"") && raw_val.ends_with("\""))
+                || (raw_val.starts_with("'") && raw_val.ends_with("'"))
+            let val = if !is_quoted {
+                let tv: view str = std.text.trim_view(raw_val)
+                if tv == "true" {
+                    "1"
+                } else if tv == "false" {
+                    "0"
+                } else {
+                    tv.to_owned()
+                }
+            } else {
+                unquote(raw_val)
+            }
+            m.knobs.insert(key.to_owned(), move val)
+        }
+        return
+    }
+
+    if section == "dlls" {
+        let dll = port_manifest.normalize_dll_name(raw_key)
+        let val = unquote(raw_val)
+        if port_manifest.dll_map.DllRoute.parse(val) is .Some(route) {
+            m.dlls.insert(move dll, move route)
+        }
+        return
+    }
+
+    if port_manifest.strip_prefix_view(section, "native_modules.") is .Some(raw_dll) {
+        let dll_trimmed: view str = std.text.trim_view(raw_dll)
+        if dll_trimmed.is_empty() { return }
+        let dll = port_manifest.normalize_dll_name(dll_trimmed)
+        let spec = m.native_modules.get_cloned(dll) ?? NativeModuleSpec {}
+        let key_trimmed: view str = std.text.trim_view(raw_key)
+        if std.text.eq_ignore_ascii_case(key_trimmed, "path") {
+            spec.path = unquote(raw_val)
+        } else if std.text.eq_ignore_ascii_case(key_trimmed, "exports") {
+            let items = parse_string_list_value(raw_val)
+            for item in items {
+                let trimmed: view str = std.text.trim_view(item)
+                if trimmed.is_empty() { continue }
+                let guest_name = ""
+                let target_raw = ""
+                if port_manifest.split_once_opt(trimmed, "->") is .Some((lhs, rhs)) && !lhs.contains("(") {
+                    guest_name = lhs.trim()
+                    target_raw = rhs.trim()
+                } else {
+                    let cut = trimmed.len()
+                    for ci in 0..trimmed.len() {
+                        let b = trimmed.byte(ci)
+                        if b == '(' || b == ':' {
+                            cut = ci
+                            break
+                        }
+                    }
+                    let gv: view str = trimmed[0..cut]
+                    guest_name = gv.trim()
+                    target_raw = trimmed.to_owned()
+                }
+                if !guest_name.is_empty() {
+                    if NativeExportSpec.parse_target(target_raw) is .Some(exp) {
+                        spec.exports.insert(move guest_name, move exp)
+                    }
+                }
+            }
+        } else if port_manifest.strip_prefix_view(key_trimmed, "export.") is .Some(guest_sym) {
+            let g = unquote(guest_sym.trim())
+            let h = unquote(raw_val)
+            if !g.is_empty() {
+                if NativeExportSpec.parse_target(h) is .Some(exp) {
+                    spec.exports.insert(move g, move exp)
+                }
+            }
+        } else if port_manifest.strip_prefix_view(key_trimmed, "EXPORT.") is .Some(guest_sym) {
+            let g = unquote(guest_sym.trim())
+            let h = unquote(raw_val)
+            if !g.is_empty() {
+                if NativeExportSpec.parse_target(h) is .Some(exp) {
+                    spec.exports.insert(move g, move exp)
+                }
+            }
+        }
+        m.native_modules.insert(move dll, move spec)
+        return
+    }
+
+    if port_manifest.strip_prefix_view(section, "middleware.") is .Some(family) {
+        let fam_key = port_manifest.to_ascii_lower(family.trim())
+        if fam_key.is_empty() { return }
+        let key_lower = port_manifest.to_ascii_lower(raw_key.trim())
+        let val = unquote(raw_val)
+        let entry = m.middleware.get_cloned(fam_key) ?? MiddlewareSelection {}
+        if key_lower == "version" {
+            if !val.is_empty() { entry.version = .Some(move val) }
+        } else if key_lower == "mode" {
+            if port_manifest.dll_map.DllRoute.parse(val) is .Some(route) {
+                entry.mode = .Some(move route)
+            }
+        }
+        m.middleware.insert(move fam_key, move entry)
+        return
+    }
+
+    if section == "middleware" {
+        let key_lower = port_manifest.to_ascii_lower(raw_key.trim())
+        let val = unquote(raw_val)
+        if port_manifest.split_once_opt(key_lower, ".") is .Some((fam, field)) {
+            let fk = fam.trim()
+            let fl = field.trim()
+            let entry = m.middleware.get_cloned(fk) ?? MiddlewareSelection {}
+            if fl == "version" && !val.is_empty() {
+                entry.version = .Some(move val)
+            } else if fl == "mode" {
+                if port_manifest.dll_map.DllRoute.parse(val) is .Some(route) {
+                    entry.mode = .Some(move route)
+                }
+            }
+            m.middleware.insert(move fk, move entry)
+        } else if !key_lower.is_empty() {
+            let entry = m.middleware.get_cloned(key_lower) ?? MiddlewareSelection {}
+            apply_compact_middleware_value(mut entry, val)
+            m.middleware.insert(move key_lower, move entry)
+        }
+        return
+    }
+
+    let key = port_manifest.to_ascii_lower(raw_key.trim())
+    let qualified = if section.is_empty() { key } else { "$section.$key" }
+
+    if qualified == "storage.keep_dlls" {
+        m.storage.keep_dlls = parse_string_list_value(raw_val)
+        return
+    }
+    if qualified == "bundled_plugins" || qualified == "runtime.bundled_plugins" {
+        m.bundled_plugins = parse_string_list_value(raw_val)
+        return
+    }
+    if qualified == "plugin_dirs" || qualified == "runtime.plugin_dirs" {
+        m.plugin_dirs = parse_string_list_value(raw_val)
+        return
+    }
+
+    let val = unquote(raw_val)
+    match qualified {
+        "id" | "app.id" => m.id = .Some(move val)
+        "name" | "app.name" => m.name = .Some(move val)
+        "exe" | "app.exe" => m.exe = .Some(move val)
+        "win_dir" | "app.win_dir" => m.win_dir = .Some(move val)
+        "log_name" | "app.log_name" => m.log_name = .Some(move val)
+        "log_dir" | "app.log_dir" => m.log_dir = .Some(move val)
+        "computer_name" | "app.computer_name" => m.computer_name = .Some(move val)
+        "store" | "app.store" => m.store = .Some(move val)
+        "app_id" | "app.app_id" => m.app_id = .Some(move val)
+        "working_dir" | "runtime.working_dir" => m.working_dir = .Some(move val)
+        "steam_app_id" | "app.steam_app_id" => m.steam_app_id = .Some(move val)
+        "builtin_overrides" | "runtime.builtin_overrides" => m.builtin_overrides = .Some(move val)
+        "aot_dylibs" | "runtime.aot_dylibs" => m.aot_dylibs = .Some(move val)
+        "aot_dir" | "runtime.aot_dir" => m.aot_dir = .Some(move val)
+        "preferred_base_retry" | "runtime.preferred_base_retry" => {
+            m.preferred_base_retry = parse_bool(val)
+        }
+        "v8_jitless" | "runtime.v8_jitless" => m.v8_jitless = parse_bool(val)
+        "legacy_remedy_migration" | "runtime.legacy_remedy_migration" => {
+            m.legacy_remedy_migration = parse_bool(val)
+        }
+        "upscaler" | "runtime.upscaler" => {
+            if UpscalerMode.parse(val) is .Some(mode) {
+                m.upscaler = .Some(mode)
+            }
+        }
+        "args" | "runtime.args" | "game_args" | "runtime.game_args" => m.args = .Some(move val)
+        "cpu.mode" => {
+            if CpuMode.parse(val) is .Some(mode) {
+                m.cpu.mode = .Some(mode)
+            }
+        }
+        "cpu.max_cores" => {
+            if port_manifest.parse_u32_strict(std.text.trim_view(val)) is .Some(n) && n >= 1 {
+                m.cpu.max_cores = .Some(n)
+            }
+        }
+        "storage.archive_repacker" => m.storage.archive_repacker = .Some(move val)
+        "storage.archive_dir" => m.storage.archive_dir = .Some(move val)
+        "ios.seed_file" => {
+            if port_manifest.split_once_opt(val, "->") is .Some((src, dst)) {
+                let s: view str = std.text.trim_view(src)
+                let d: view str = std.text.trim_view(dst)
+                if !s.is_empty() && !d.is_empty() {
+                    m.ios_seed_files.push((s.to_owned(), d.to_owned()))
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn start_section(mut out: str, mut wrote: bool, header: str) {
+    if wrote { out.push("\n") }
+    out.push("[$header]\n")
+    wrote = true
+}
+
+/// Serialize this manifest into clean, deterministic TOML that round-trips through `GameManifest.parse`.
+pub fn GameManifest.to_toml(m: GameManifest) -> str {
+    let out = ""
+    let wrote = false
+
+    let has_app = m.id.is_some()
+        || m.name.is_some()
+        || m.exe.is_some()
+        || m.win_dir.is_some()
+        || m.log_name.is_some()
+        || m.log_dir.is_some()
+        || m.computer_name.is_some()
+        || m.store.is_some()
+        || m.app_id.is_some()
+        || m.steam_app_id.is_some()
+    if has_app {
+        start_section(mut out, mut wrote, "app")
+        push_opt_str(mut out, "id", m.id)
+        push_opt_str(mut out, "name", m.name)
+        push_opt_str(mut out, "exe", m.exe)
+        push_opt_str(mut out, "win_dir", m.win_dir)
+        push_opt_str(mut out, "log_name", m.log_name)
+        push_opt_str(mut out, "log_dir", m.log_dir)
+        push_opt_str(mut out, "computer_name", m.computer_name)
+        push_opt_str(mut out, "store", m.store)
+        push_opt_str(mut out, "app_id", m.app_id)
+        push_opt_str(mut out, "steam_app_id", m.steam_app_id)
+    }
+
+    let has_runtime = m.preferred_base_retry.is_some()
+        || m.v8_jitless.is_some()
+        || m.legacy_remedy_migration.is_some()
+        || m.upscaler.is_some()
+        || m.builtin_overrides.is_some()
+        || m.aot_dylibs.is_some()
+        || m.aot_dir.is_some()
+        || m.working_dir.is_some()
+        || m.args.is_some()
+        || !m.bundled_plugins.is_empty()
+        || !m.plugin_dirs.is_empty()
+    if has_runtime {
+        start_section(mut out, mut wrote, "runtime")
+        push_opt_bool(mut out, "preferred_base_retry", m.preferred_base_retry)
+        push_opt_bool(mut out, "v8_jitless", m.v8_jitless)
+        push_opt_bool(mut out, "legacy_remedy_migration", m.legacy_remedy_migration)
+        if m.upscaler is .Some(mode) {
+            push_opt_str(mut out, "upscaler", .Some(mode.to_toml_value()))
+        }
+        push_opt_str(mut out, "builtin_overrides", m.builtin_overrides)
+        push_opt_str(mut out, "aot_dylibs", m.aot_dylibs)
+        push_opt_str(mut out, "aot_dir", m.aot_dir)
+        push_opt_str(mut out, "working_dir", m.working_dir)
+        push_opt_str(mut out, "args", m.args)
+        push_string_array(mut out, "bundled_plugins", m.bundled_plugins)
+        push_string_array(mut out, "plugin_dirs", m.plugin_dirs)
+    }
+
+    let mw_keys = port_manifest.sorted_map_keys(m.middleware)
+    for family in mw_keys {
+        if m.middleware.get_view(family) is .Some(sel) {
+            if sel.version.is_none() && sel.mode.is_none() { continue }
+            start_section(mut out, mut wrote, "middleware.$family")
+            push_opt_str(mut out, "version", sel.version.clone())
+            if sel.mode is .Some(route) {
+                push_opt_str(mut out, "mode", .Some(route.to_toml_value()))
+            }
+        }
+    }
+
+    if !m.dlls.is_empty() {
+        start_section(mut out, mut wrote, "dlls")
+        let dll_keys = port_manifest.sorted_map_keys(m.dlls)
+        for dll in dll_keys {
+            if m.dlls.get_view(dll) is .Some(route) {
+                let ek = escape_toml_str(dll)
+                let ev = escape_toml_str(route.to_toml_value())
+                out.push("\"$ek\" = \"$ev\"\n")
+            }
+        }
+    }
+
+    let nm_keys = port_manifest.sorted_map_keys(m.native_modules)
+    for dll in nm_keys {
+        if m.native_modules.get_view(dll) is .Some(spec) {
+            if spec.path.is_empty() && spec.exports.is_empty() { continue }
+            let edll = escape_toml_str(dll)
+            start_section(mut out, mut wrote, "native_modules.\"$edll\"")
+            if !spec.path.is_empty() {
+                push_opt_str(mut out, "path", .Some(spec.path.clone()))
+            }
+            if !spec.exports.is_empty() {
+                let items: Vec<str> = []
+                let exp_keys = port_manifest.sorted_map_keys(spec.exports)
+                for guest in exp_keys {
+                    if spec.exports.get_view(guest) is .Some(exp) {
+                        let rendered = match exp.abi {
+                            .IntPtr8 { signature: .Some(sig), .. } => "$guest -> ${exp.symbol}$sig"
+                            .IntPtr8 { signature: .None, .. } => {
+                                if guest == exp.symbol {
+                                    guest.clone()
+                                } else {
+                                    "$guest -> ${exp.symbol}"
+                                }
+                            }
+                            .Unsupported(sig) => {
+                                if sig.starts_with("(") {
+                                    "$guest -> ${exp.symbol}$sig"
+                                } else {
+                                    "$guest -> ${exp.symbol} : $sig"
+                                }
+                            }
+                        }
+                        items.push(move rendered)
+                    }
+                }
+                push_string_array(mut out, "exports", items)
+            }
+        }
+    }
+
+    if m.cpu.mode.is_some() || m.cpu.max_cores.is_some() {
+        start_section(mut out, mut wrote, "cpu")
+        if m.cpu.mode is .Some(mode) {
+            push_opt_str(mut out, "mode", .Some(mode.to_toml_value()))
+        }
+        if m.cpu.max_cores is .Some(n) {
+            out.push("max_cores = $n\n")
+        }
+    }
+
+    let has_storage = m.storage.archive_repacker.is_some()
+        || m.storage.archive_dir.is_some()
+        || !m.storage.keep_dlls.is_empty()
+    if has_storage {
+        start_section(mut out, mut wrote, "storage")
+        push_opt_str(mut out, "archive_repacker", m.storage.archive_repacker)
+        push_opt_str(mut out, "archive_dir", m.storage.archive_dir)
+        push_string_array(mut out, "keep_dlls", m.storage.keep_dlls)
+    }
+
+    if !m.ios_seed_files.is_empty() {
+        start_section(mut out, mut wrote, "ios")
+        for pair in m.ios_seed_files {
+            push_opt_str(mut out, "seed_file", .Some("${pair.0} -> ${pair.1}"))
+        }
+    }
+
+    push_kv_section(mut out, mut wrote, "launch_env", m.launch_env)
+    push_kv_section(mut out, mut wrote, "knobs", m.knobs)
+    out
+}
+
+priv fn push_kv_section(mut out: str, mut wrote: bool, section: str, values: Map<str, str>) {
+    if values.is_empty() { return }
+    start_section(mut out, mut wrote, section)
+    let keys = port_manifest.sorted_map_keys(values)
+    for k in keys {
+        if values.get_view(k) is .Some(v) {
+            let bare_ok = !k.is_empty()
+            if bare_ok {
+                for i in 0..k.len() {
+                    let b = k.byte(i)
+                    if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' {
+                        bare_ok = false
+                        break
+                    }
+                }
+            }
+            let ev = escape_toml_str(v.to_owned())
+            if bare_ok {
+                out.push("$k = \"$ev\"\n")
+            } else {
+                let ek = escape_toml_str(k)
+                out.push("\"$ek\" = \"$ev\"\n")
+            }
+        }
+    }
+}
+
+priv fn apply_compact_middleware_value(mut entry: MiddlewareSelection, val: str) {
+    let trimmed: view str = std.text.trim_view(val)
+    if trimmed.is_empty() { return }
+    if port_manifest.dll_map.DllRoute.parse(trimmed) is .Some(route) {
+        entry.mode = .Some(move route)
+        return
+    }
+    if port_manifest.split_once_opt(trimmed, ":") is .Some((ver_raw, mode_raw)) {
+        let ver: view str = std.text.trim_view(ver_raw)
+        let mode_str: view str = std.text.trim_view(mode_raw)
+        if !ver.is_empty() {
+            entry.version = .Some(ver.to_owned())
+        }
+        if port_manifest.dll_map.DllRoute.parse(mode_str) is .Some(route) {
+            entry.mode = .Some(move route)
+        }
+    } else {
+        entry.version = .Some(trimmed.to_owned())
+    }
+}
+
+priv fn normalize_section(sec: str) -> str {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    for i in 0..sec.len() {
+        let b = sec.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if b == '\\' && in_double {
+            escaped = true
+            continue
+        }
+        if b == '"' && !in_single {
+            in_double = !in_double
+        } else if b == '\'' && !in_double {
+            in_single = !in_single
+        } else if b == '.' && !in_double && !in_single {
+            let seg: view str = sec[start..i]
+            parts.push(port_manifest.to_ascii_lower(unquote(seg.trim())))
+            start = i + 1
+        }
+    }
+    let tail: view str = sec[start..sec.len()]
+    parts.push(port_manifest.to_ascii_lower(unquote(tail.trim())))
+    std.text.join(parts, ".")
+}
+
+priv fn strip_comment(line: str) -> view str from { line } {
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if b == '\\' && in_double {
+            escaped = true
+            continue
+        }
+        if b == '"' && !in_single {
+            in_double = !in_double
+        } else if b == '\'' && !in_double {
+            in_single = !in_single
+        } else if b == '#' && !in_double && !in_single {
+            return line[0..i]
+        }
+    }
+    line[0..line.len()]
+}
+
+priv fn split_key_value(line: str) -> Option<(view str, view str)> from { line } {
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if b == '\\' && in_double {
+            escaped = true
+            continue
+        }
+        if b == '"' && !in_single {
+            in_double = !in_double
+        } else if b == '\'' && !in_double {
+            in_single = !in_single
+        } else if b == '=' && !in_double && !in_single {
+            return .Some((line[0..i], line[i + 1..line.len()]))
+        }
+    }
+    .None
+}
+
+priv fn has_unquoted_byte(s: str, needle: u8) -> bool {
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if b == '\\' && in_double {
+            escaped = true
+            continue
+        }
+        if b == '"' && !in_single {
+            in_double = !in_double
+        } else if b == '\'' && !in_double {
+            in_single = !in_single
+        } else if b == needle && !in_double && !in_single {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_string_array(raw: str) -> Vec<str> {
+    let trimmed: view str = std.text.trim_view(raw)
+    let after_l: view str = port_manifest.strip_prefix_view(trimmed, "[") ?? trimmed
+    let inner: view str = std.text.trim_view(after_l)
+
+    let end_idx = inner.len()
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    for i in 0..inner.len() {
+        let b = inner.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if b == '\\' && in_double {
+            escaped = true
+            continue
+        }
+        if b == '"' && !in_single {
+            in_double = !in_double
+        } else if b == '\'' && !in_double {
+            in_single = !in_single
+        } else if b == ']' && !in_double && !in_single {
+            end_idx = i
+            break
+        }
+    }
+    let body: view str = inner[0..end_idx]
+
+    let items: Vec<str> = []
+    let start: u64 = 0
+    in_double = false
+    in_single = false
+    escaped = false
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if b == '\\' && in_double {
+            escaped = true
+            continue
+        }
+        if b == '"' && !in_single {
+            in_double = !in_double
+        } else if b == '\'' && !in_double {
+            in_single = !in_single
+        } else if b == ',' && !in_double && !in_single {
+            let tok = body[start..i].trim()
+            if !tok.is_empty() {
+                items.push(unquote(tok))
+            }
+            start = i + 1
+        }
+    }
+    let tail = body[start..body.len()].trim()
+    if !tail.is_empty() {
+        items.push(unquote(tail))
+    }
+    items
+}
+
+priv fn unquote(v: str) -> str {
+    if port_manifest.strip_prefix_view(v, "\"") is .Some(after_l) {
+        if port_manifest.strip_suffix_view(after_l, "\"") is .Some(inner) {
+            let out = std.bytes.Bytes.with_capacity(inner.len())
+            let i: u64 = 0
+            let n = inner.len()
+            while i < n {
+                let b = inner.byte(i)
+                i += 1
+                if b == '\\' {
+                    if i < n {
+                        let nc = inner.byte(i)
+                        i += 1
+                        match nc {
+                            '\\' => out.push_byte('\\')
+                            '"' => out.push_byte('"')
+                            'n' => out.push_byte('\n')
+                            'r' => out.push_byte('\r')
+                            't' => out.push_byte('\t')
+                            _ => {
+                                out.push_byte('\\')
+                                out.push_byte(nc)
+                            }
+                        }
+                    } else {
+                        out.push_byte('\\')
+                    }
+                } else {
+                    out.push_byte(b)
+                }
+            }
+            return try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => v.clone() }
+        }
+    }
+    if port_manifest.strip_prefix_view(v, "'") is .Some(after_l) {
+        if port_manifest.strip_suffix_view(after_l, "'") is .Some(inner) {
+            return inner.to_owned()
+        }
+    }
+    v.clone()
+}
+
+priv fn escape_toml_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        match b {
+            '\\' => out.push_str("\\\\")
+            '"' => out.push_str("\\\"")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            _ => out.push_byte(b)
+        }
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn parse_string_list_value(raw_val: str) -> Vec<str> {
+    if raw_val.starts_with("[") {
+        parse_string_array(raw_val)
+    } else {
+        let val = unquote(raw_val)
+        let out: Vec<str> = []
+        let parts = val.split(",")
+        for p in parts {
+            let t = p.trim()
+            if !t.is_empty() {
+                out.push(move t)
+            }
+        }
+        out
+    }
+}
+
+priv fn push_string_array(mut out: str, key: str, items: Vec<str>) {
+    if items.is_empty() { return }
+    out.push("$key = [")
+    for idx in 0..items.len() {
+        if idx > 0 { out.push(", ") }
+        out.push("\"")
+        out.push(escape_toml_str(items[idx]))
+        out.push("\"")
+    }
+    out.push("]\n")
+}
+
+priv fn push_opt_str(mut out: str, key: str, val: Option<str>) {
+    if val is .Some(v) {
+        let ev = escape_toml_str(v)
+        out.push("$key = \"$ev\"\n")
+    }
+}
+
+priv fn push_opt_bool(mut out: str, key: str, val: Option<bool>) {
+    if val is .Some(v) {
+        out.push(if v { "$key = true\n" } else { "$key = false\n" })
+    }
+}
+
+priv fn parse_bool(s: str) -> Option<bool> {
+    match port_manifest.to_ascii_lower(s.trim()) {
+        "true" | "1" | "yes" => .Some(true)
+        "false" | "0" | "no" => .Some(false)
+        _ => .None
+    }
+}

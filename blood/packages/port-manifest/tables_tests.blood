@@ -1,0 +1,140 @@
+namespace port_manifest.api_sets
+
+test "api set revision lookup is unique and empty hosts stay absent" {
+    assert count() == 672
+    // Byte-exact FNV-1a parity against Rust APISET_ENTRIES.
+    assert std.hash.fnv1a(APISET_TSV) == 0xedabf24cb0027d0a
+    let all = entries()
+    assert all.len() == 672
+
+    let previous = ""
+    for pair in all {
+        let contract = pair.0
+        let host = pair.1
+        let .Some(dash) = port_manifest.rfind_byte(contract, 0, contract.len(), '-') else {
+            assert false
+            break
+        }
+        let prefix = contract[0..dash]
+        assert previous < prefix
+        previous = move prefix
+        let expected: Option<str> = if host.is_empty() { .None } else { .Some(host.clone()) }
+        assert host_for_normalized(contract) == expected
+        let bumped = "$previous-99.dll"
+        assert host_for_normalized(bumped) == expected
+        assert !host.starts_with("api-ms-") && !host.starts_with("ext-ms-")
+    }
+
+    let invalids: [str; 4] = [
+        "",
+        "ext-ms-win-gaming-xinput-l1-1-",
+        "ext-ms-win-gaming-xinput-l1-1-x",
+        "api-ms-missing-l1-1-0",
+    ]
+    for inv in invalids {
+        assert host_for_normalized(inv).is_none()
+    }
+}
+
+namespace port_manifest.crt_forwards
+
+test "crt legacy compatibility lookups do not expand with ucrt" {
+    assert msvcrt_compat_count() == 311
+    let compat = msvcrt_compat()
+    assert compat.len() == 311
+    for i in 1..compat.len() {
+        assert compat[i - 1] < compat[i]
+    }
+    for n in compat {
+        assert !n.starts_with("_o_")
+    }
+    assert provider("msvcrt.dll", "expm1") == .Some("ucrtbase.dll")
+    let blocked: [str; 4] = [
+        "_o_malloc",
+        "__CxxFrameHandler4",
+        "_except1",
+        "__conio_common_vcscanf",
+    ]
+    for n in blocked {
+        assert provider("msvcrt.dll", n).is_none()
+    }
+}
+
+test "crt forwards are explicit and versioned" {
+    assert shared_count() == 1598
+    let shared = shared_entries()
+    assert shared.len() == 1598
+    for i in 1..shared.len() {
+        assert shared[i - 1].0 < shared[i].0
+    }
+    for pair in shared {
+        assert !pair.0.starts_with("#") && pair.1 >= 1 && pair.1 <= 15
+    }
+    let dlls: [str; 4] = ["msvcr80.dll", "msvcr90.dll", "msvcr100.dll", "msvcr110.dll"]
+    for dll in dlls {
+        assert provider(dll, "malloc") == .Some(TARGET)
+        assert provider(dll, "Malloc").is_none()
+        assert provider(dll, "#1").is_none()
+        let listed = names(dll)
+        assert listed.len() > 0
+        for name in listed {
+            assert provider(dll, name) == .Some(TARGET)
+        }
+    }
+    assert provider(TARGET, "malloc").is_none()
+    assert provider("msvcr80.dll", "_amsg_exit").is_none()
+    assert provider("msvcr100.dll", "_amsg_exit") == .Some(TARGET)
+    assert names("msvcrt.dll").is_empty()
+    assert provider("msvcr80.dll", "__crtCapturePreviousContext").is_none()
+    assert provider("msvcr110.dll", "__crtCapturePreviousContext") == .Some(TARGET)
+    // Verify literal '$' in mangled C++ symbol survived raw-string embedding.
+    assert provider("msvcr80.dll", r"$I10_OUTPUT") == .Some(TARGET)
+    assert provider("msvcr90.dll", r"??0?$_SpinWait@$00@details@Concurrency@@QEAA@P6AXXZ@Z").is_none()
+    assert provider("msvcr100.dll", r"??0?$_SpinWait@$00@details@Concurrency@@QEAA@P6AXXZ@Z") == .Some(TARGET)
+    assert provider("msvcr110.dll", r"??0?$_SpinWait@$00@details@Concurrency@@QEAA@P6AXXZ@Z") == .Some(TARGET)
+    let has_dollar = false
+    for pair in shared {
+        if pair.0.contains("$") {
+            has_dollar = true
+            break
+        }
+    }
+    assert has_dollar
+}
+
+namespace port_manifest.d3dx_forwards
+
+test "d3dx forwards enforce counts sorting and sdk versions" {
+    assert d3dx9_count() == 327
+    assert d3dx10_count() == 175
+    assert d3dx11_count() == 43
+    assert d3dx9_count() + d3dx10_count() + d3dx11_count() == 545
+
+    assert provider("d3dx9_23.dll", "D3DXAssembleShader").is_none()
+    assert provider("d3dx9_24.dll", "D3DXAssembleShader") == .Some("d3dx9_43.dll")
+    assert provider("d3dx9_43.dll", "D3DXAssembleShader").is_none()
+    assert provider("d3dx9_25.dll", "D3DXComputeIMTFromSignal").is_none()
+    assert provider("d3dx9_26.dll", "D3DXComputeIMTFromSignal") == .Some("d3dx9_43.dll")
+    assert provider("d3dx9_36.dll", "D3DXCreateEffect").is_none()
+    assert provider("d3dx9_37.dll", "D3DXCreateEffect") == .Some("d3dx9_43.dll")
+
+    assert provider("d3dx10_32.dll", "D3DXMatrixShadow").is_none()
+    assert provider("d3dx10_33.dll", "D3DXMatrixShadow") == .Some("d3dx10_43.dll")
+    assert provider("d3dx10_43.dll", "D3DXMatrixShadow").is_none()
+
+    assert provider("d3dx11_41.dll", "D3DX11CompileFromFileA").is_none()
+    assert provider("d3dx11_42.dll", "D3DX11CompileFromFileA") == .Some("d3dx11_43.dll")
+    assert provider("d3dx11_43.dll", "D3DX11CompileFromFileA").is_none()
+    assert provider("d3dx9_4.dll", "D3DXAssembleShader").is_none()
+    assert provider("other_42.dll", "D3DX11CompileFromFileA").is_none()
+
+    let n9 = names("d3dx9_42.dll")
+    assert n9.len() == 327
+    for pair in n9 {
+        assert pair.0 == "d3dx9_43.dll"
+        assert provider("d3dx9_42.dll", pair.1) == .Some("d3dx9_43.dll")
+    }
+    assert names("d3dx10_42.dll").len() == 175
+    assert names("d3dx11_42.dll").len() == 43
+    assert names("d3dx11_43.dll").is_empty()
+}

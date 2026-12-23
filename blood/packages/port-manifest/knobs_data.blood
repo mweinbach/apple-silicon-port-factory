@@ -1,0 +1,530 @@
+// Verbatim knob registry extracted from crates/port-manifest/src/knobs.rs.
+// Columns: name\taliases\tkind\tenum_vals\tdefault\taffects_aot\tcrates\tdescription
+namespace port_manifest.knobs
+
+pub const KNOB_COUNT: u64 = 523
+
+priv const KNOBS_TSV: str = r#"DXC_BIN		Path			0	win32-rt	Override path to dxc CLI binary for runtime HLSL compilation.
+DXC_DYLIB		Path			0	port-loader,win32-rt	Override path to libdxcompiler.dylib for runtime HLSL compilation.
+METAL_IRCONVERTER_DYLIB		Path			0	d3d12-metal,d3d12-replay,dxil-metal,port-factory,port-loader,win32-rt	Override path to Apple Metal Shader Converter (libmetalirconverter.dylib).
+PORT_A64_ENCODINGS		Path			0	x86-runtime	Path to Arm A64 XML/JSON encoding catalog for offline emitter validation test.
+PORT_A64_MATCHES_OUT		Path			0	x86-runtime	Output path for matched A64 encoding report in emitter validation test.
+PORT_ACQUIRE_DEST		Path			0	port-factory	Default base download directory for tools/port-acquire game downloads.
+PORT_ACQUIRE_STORE		String		epic	0	port-factory	Default store backend selected by tools/port-acquire (e.g. epic, steam).
+PORT_ACTIVATE	AW2_ACTIVATE	Bool		0	0	win32-rt	Force macOS application foreground activation on window creation.
+PORT_AIR_NO_RES_HEAP	AW2_AIR_NO_RES_HEAP	Bool		0	0	d3d12-metal	Bypass SFI0 RESOURCE_HEAP_INDEXING opacity when metallib RBUF proves heap unused.
+PORT_AIR_TBUF_SPEC		Bool		1	0	d3d12-metal	Specialize air_tbuf software typed-buffer fallback helpers via Metal function constants for non-volatile descriptor ranges based on active view formats (0 disables).
+PORT_AK_FORCE_SSE	AW2_AK_FORCE_SSE	Bool		0	0	win32-rt	Force SSE mixer SIMD path in Wwise audio harness.
+PORT_AK_RECORD	AW2_AK_RECORD	Path			0	win32-rt	Output trace path to record live Wwise AK:: API calls.
+PORT_AK_REPLAY_OUT	AW2_AK_REPLAY_OUT	Path			0	win32-rt	Output WAV path for Wwise AK:: trace replay.
+PORT_AK_REPLAY_TAIL_FRAMES	AW2_AK_REPLAY_TAIL_FRAMES	U64		94	0	win32-rt	Extra tail frames rendered at end of Wwise trace replay.
+PORT_AK_REPLAY_TAP	AW2_AK_REPLAY_TAP	Path			0	win32-rt	Optional tap output path during Wwise trace replay.
+PORT_AK_SEED	AW2_AK_SEED	String		0x5eed	0	win32-rt	RNG seed (decimal or hex) used by Wwise audio oracle harness.
+PORT_AK_TRACE	AW2_AK_TRACE	Path			0	win32-rt	Input trace path for Wwise AK:: offline replay.
+PORT_AOT	AW2_DLL_AOT	U32		2	0	port-factory,port-loader,win32-rt,x86-runtime	AOT translation cache mode: 0=JIT only, 1=load caches, 2=load + background build.
+PORT_AOT_ALLOW		List			0	x86-runtime	Comma-separated guest VA ranges allowed to load from AOT caches.
+PORT_AOT_BG_DELAY	AW2_DLL_AOT_BG_DELAY	U32		60	0	x86-runtime	Seconds after first AOT activation before background rebuilds and sweeps run.
+PORT_AOT_BUILD	AW2_DLL_AOT_BUILD	String			0	port-loader,x86-runtime	Build .aot caches for listed module substrings (1/all for all mapped modules).
+PORT_AOT_CLOSURE	AW2_DLL_AOT_CLOSURE	U32		128	0	x86-runtime	Static CFG closure BFS depth per discovered root during AOT prewarming.
+PORT_AOT_DIR	AW2_DLL_AOT_DIR	Path			0	port-factory,port-loader,port-manifest,win32-rt,x86-runtime	Writable directory for relocatable ARM64 .aot block caches.
+PORT_AOT_DYLIB	AW2_AOT_DYLIB	Path			0	port-factory,port-loader,win32-rt	Comma-separated paths to precompiled native AOT dylibs to load.
+PORT_AOT_FALLBACK_DIR		Path			0	port-factory,port-loader,port-manifest,win32-rt,x86-runtime	Read-only fallback directory for bundled .aot caches (never written).
+PORT_AOT_GUARD	AW2_DLL_AOT_GUARD	Bool		1	0	port-factory,port-loader,x86-runtime	Enable AOT crash-loop guard (disables AOT for one run after rapid crash).
+PORT_AOT_GUARD_SECS	AW2_DLL_AOT_GUARD_SECS	U32		120	0	x86-runtime	Session duration threshold (seconds) for the AOT crash-loop guard.
+PORT_AOT_JUMPTABLES	AW2_DLL_AOT_JUMPTABLES	Bool		1	0	x86-runtime	Enable RIP-relative switch/jump-table discovery during AOT CFG closure.
+PORT_AOT_NO_COND_PATCH		Bool		0	0	x86-runtime	Disable direct conditional-branch patching between installed AOT blocks.
+PORT_AOT_NO_LINK		Bool		0	0	x86-runtime	Disable direct branch linking between installed AOT blocks.
+PORT_AOT_OPT		Bool		0	1	port-loader,x86-runtime	Optimize register runs and bounded direct-jump regions during AOT translation.
+PORT_AOT_PCMAP		Bool		0	0	x86-runtime,port-loader	Emit separate opt-in .pcmap sidecar files mapping native AOT PC spans to guest instruction RVAs.
+PORT_AOT_PDATA	AW2_DLL_AOT_PDATA	Bool		1	0	x86-runtime	Use PE .pdata RUNTIME_FUNCTION table for AOT root discovery.
+PORT_AOT_PROBE	AW2_DLL_AOT_PROBE	Bool		1	1	x86-runtime	Emit shared AOT probe-table lookup inside JIT lookup stubs.
+PORT_AOT_RELOC_ROOTS		Bool		1	0	x86-runtime	Harvest code roots from PE base relocations during AOT prewarming.
+PORT_AOT_REPLAY_REPORT		Bool		0	0	x86-runtime	Report replayed callback RVAs with emitted ARM64 entries during offline AOT prewarm.
+PORT_AOT_REVIVE	AW2_DLL_AOT_REVIVE	Bool		1	0	x86-runtime	Allow revalidated AOT blocks to be revived after code-page reprotection.
+PORT_AOT_SKIP		List			0	x86-runtime	Comma-separated guest VA ranges excluded from AOT cache installation.
+PORT_AOT_STRICT		Enum	off,report,fail	off	0	port-factory,x86-runtime	Strict AOT fallback accounting: 'report' logs & counts runtime JIT compiles, interpreter steps, and software-FP fallbacks with module+RVA; 'fail' aborts (exit 87) on the first fallback.
+PORT_AOT_THREADS	AW2_DLL_AOT_THREADS	U32		0	0	x86-runtime	Worker thread count for AOT prewarming/builds (0 = available parallelism).
+PORT_AOT_VERIFY	AW2_DLL_AOT_VERIFY	U32		0	0	x86-runtime	Re-translate and verify every loaded AOT block against the live JIT.
+PORT_ASLR_RETRY	AW2_ASLR_RETRY	U32		0	0	port-loader	Internal counter tracking ASLR preferred-base re-exec attempts.
+PORT_ASYNC_COMMIT		Bool		0	0	d3d12-metal,d3d12-replay,win32-rt	Opt-in offload of Direct-queue MTL4CommandQueue commits and fused events to an in-order worker thread.
+PORT_ASYNC_ML_COMMIT		Bool		1	0	d3d12-metal	Offload Direct-queue MTL4CommandQueue commits containing MetalFX/ML work to the lazy in-order commit worker while keeping non-ML commits inline.
+PORT_AUDIO	AW2_AUDIO	String			0	win32-rt	Audio routing mode ('native' routes hooked Wwise exports to wwise-audio).
+PORT_AUDIO_BACKEND	AW2_AUDIO_BACKEND	String		coreaudio	0	port-factory,port-loader,win32-rt	Audio output backend (coreaudio, null, etc.).
+PORT_AUDIO_CHANNELS	AW2_AUDIO_CHANNELS	U32		0	0	win32-rt	Override reported WASAPI mix format channel count (0 = device default).
+PORT_AUDIO_DEVICE	AW2_AUDIO_DEVICE	String			0	win32-rt	Substring match to select a specific CoreAudio output device.
+PORT_AUDIO_DEVICE_EVENTS	AW2_AUDIO_DEVICE_EVENTS	Bool		1	0	win32-rt	Watch CoreAudio device hotplug and default-device change events.
+PORT_AUDIO_HARNESS	AW2_AUDIO_HARNESS	Bool		0	0	port-loader	Run the standalone Wwise audio test harness instead of the game.
+PORT_AUDIO_HARNESS_BANK	AW2_AUDIO_HARNESS_BANK	String		play_gui_caseboard_hand_up	0	win32-rt	Default Wwise soundbank name loaded by audio harness.
+PORT_AUDIO_HARNESS_BANKS	AW2_AUDIO_HARNESS_BANKS	List			0	win32-rt	Comma-separated list of Wwise banks loaded by audio oracle harness.
+PORT_AUDIO_HARNESS_BYPASS_FX	AW2_AUDIO_HARNESS_BYPASS_FX	Bool		0	0	win32-rt	Bypass Wwise effect plugins during oracle harness rendering.
+PORT_AUDIO_HARNESS_DIR	AW2_AUDIO_HARNESS_DIR	Path			0	win32-rt	Base directory for audio harness input/output artifacts.
+PORT_AUDIO_HARNESS_DRAIN_FRAMES	AW2_AUDIO_HARNESS_DRAIN_FRAMES	U64		938	0	win32-rt	Maximum drain frames between oracle harness events.
+PORT_AUDIO_HARNESS_EVENT	AW2_AUDIO_HARNESS_EVENT	String			0	win32-rt	Wwise event name posted by the audio harness.
+PORT_AUDIO_HARNESS_EVENT_ID	AW2_AUDIO_HARNESS_EVENT_ID	String			0	win32-rt	Decimal or 0x-hex Wwise event ShortID posted by audio harness.
+PORT_AUDIO_HARNESS_EVENT_IDS	AW2_AUDIO_HARNESS_EVENT_IDS	String			0	win32-rt	Comma/space-separated Wwise event IDs (or @file) for oracle batch capture.
+PORT_AUDIO_HARNESS_MAX_FRAMES	AW2_AUDIO_HARNESS_MAX_FRAMES	U64		2813	0	win32-rt	Maximum audio frames rendered per event in oracle harness.
+PORT_AUDIO_HARNESS_MODE	AW2_AUDIO_HARNESS_MODE	String		realtime	0	win32-rt	Audio harness execution mode (realtime, oracle, replay, etc.).
+PORT_AUDIO_HARNESS_OUT	AW2_AUDIO_HARNESS_OUT	Path			0	win32-rt	Output directory for audio oracle per-event WAV captures.
+PORT_AUDIO_HARNESS_RELOAD	AW2_AUDIO_HARNESS_RELOAD	Bool		1	0	win32-rt	Reload Wwise banks between events in oracle harness.
+PORT_AUDIO_HARNESS_REPEAT_MS	AW2_AUDIO_HARNESS_REPEAT_MS	U64		700	0	win32-rt	Repeat interval in milliseconds in realtime audio harness.
+PORT_AUDIO_HARNESS_SECONDS	AW2_AUDIO_HARNESS_SECONDS	F64		4	0	win32-rt	Duration in seconds for realtime audio harness playback.
+PORT_AUDIO_HARNESS_STOP_AFTER	AW2_AUDIO_HARNESS_STOP_AFTER	U64			0	win32-rt	Frame index at which to issue StopPlayingID in oracle harness.
+PORT_AUDIO_HARNESS_STOP_CURVE	AW2_AUDIO_HARNESS_STOP_CURVE	I32		4	0	win32-rt	Wwise AkCurveInterpolation ID for StopPlayingID in oracle harness.
+PORT_AUDIO_HARNESS_STOP_MS	AW2_AUDIO_HARNESS_STOP_MS	I32		0	0	win32-rt	Fade-out duration in milliseconds for StopPlayingID in oracle harness.
+PORT_AUDIO_HARNESS_TAIL_FRAMES	AW2_AUDIO_HARNESS_TAIL_FRAMES	U64		0	0	win32-rt	Extra tail frames rendered after silence in oracle harness.
+PORT_AUDIO_HARNESS_TERM	AW2_AUDIO_HARNESS_TERM	Bool		1	0	win32-rt	Call AK::SoundEngine::Term on audio harness exit.
+PORT_AUDIO_HARNESS_WARMUP	AW2_AUDIO_HARNESS_WARMUP	String		first	0	win32-rt	Warm-up render mode in audio oracle harness.
+PORT_AUDIO_LOW_LATENCY	AW2_AUDIO_LOW_LATENCY	Bool		1	0	win32-rt	Size shared-mode WASAPI render buffers to the granted CoreAudio IO slice (0 = full 4096-frame worst-case buffer).
+PORT_AUDIO_MIN_BUFFER_FRAMES	AW2_AUDIO_MIN_BUFFER_FRAMES	U32		0	0	win32-rt	Minimum CoreAudio ring buffer floor in audio frames (0 = auto).
+PORT_AUDIO_RATE	AW2_AUDIO_RATE	U32		48000	0	win32-rt	Override reported WASAPI mix sample rate in Hz.
+PORT_AUDIO_RT	AW2_AUDIO_RT	Bool		1	0	win32-rt	Enable Mach real-time workgroup/thread scheduling for audio threads.
+PORT_AUDIO_SIMULATE_UNPLUG	AW2_AUDIO_SIMULATE_UNPLUG	String			0	win32-rt	Test knob: '<secs>[,<replug_secs>]' to simulate audio device unplug.
+PORT_AUDIO_TAP	AW2_AUDIO_TAP	Path			0	win32-rt	Base path to tap mixed WASAPI, Spatial Audio, XAudio2, and Bink2 audio output to WAV files.
+PORT_AUDIO_TEST_DEVICES	AW2_AUDIO_TEST_DEVICES	Bool		0	0	win32-rt	Gate hardware CoreAudio device enumeration tests.
+PORT_AUDIO_VERBOSE	AW2_AUDIO_VERBOSE	Bool		0	0	win32-rt,wwise-audio	Enable verbose logging in WASAPI/CoreAudio diagnostics and wwise-audio CLI.
+PORT_BANKS	AW2_BANKS	Path			0	wwise-audio	Directory containing Wwise .bnk files for wwise-audio tests.
+PORT_BARRIER_MASKS	AW2_BARRIER_MASKS	Bool		1	0	d3d12-metal	Track per-stage Metal 4 barrier masks on command lists.
+PORT_BARRIER_R2R_ELIDE	AW2_BARRIER_R2R_ELIDE	Bool		1	0	d3d12-metal	Elide redundant read-to-read resource transition barriers.
+PORT_BARRIER_TIGHT_STAGES	AW2_BARRIER_TIGHT_STAGES	Bool		1	0	d3d12-metal	Tighten Metal 4 barrier producer/consumer stage masks.
+PORT_BARRIER_TIGHT_V2	AW2_BARRIER_TIGHT_V2	Bool		0	0	d3d12-metal	Experimental v2 tight stage-mask barrier narrowing.
+PORT_BARRIER_UAV0_KEEP	AW2_BARRIER_UAV0_KEEP	Bool		0	0	d3d12-metal	Keep UAV-barrier-all transitions conservative across compute/graphics.
+PORT_BENCH_CHIP		String			0	port-factory	Override detected Apple Silicon chip key for `port-factory bench` baseline lookup.
+PORT_BLIT_LIST_NARROW_V2	AW2_BLIT_LIST_NARROW_V2	Bool		0	0	d3d12-metal	Experimental v2 narrowing of blit-list boundary barriers.
+PORT_BUILTIN_OVERRIDES	AW2_BUILTIN_OVERRIDES	String			0	port-factory,port-loader	Comma-separated builtin DLL routing overrides (0 disables all builtin overrides).
+PORT_BUNDLE_VERIFY_THREADS		Usize		0	0	port-factory	Upper bound on simultaneous bundle verification workers (0 uses available parallelism).
+PORT_CALLVA_PROF	AW2_CALLVA_PROF	Bool		0	0	x86-runtime	Enable guest call_va profiler.
+PORT_CALLVA_PROF_SECS	AW2_CALLVA_PROF_SECS	U64		30	0	x86-runtime	Seconds between call_va profiler summaries.
+PORT_CALL_PROF	AW2_CALL_PROF	Bool		0	0	x86-runtime	Enable legacy host-call profiler.
+PORT_CHILD_CMDLINE		String			0	port-loader,win32-rt	Internal Windows command line passed to a guest-spawned child process.
+PORT_CHILD_CWD		String			0	port-loader,win32-rt	Internal Windows working directory passed to a guest-spawned child process.
+PORT_CHILD_ENV		String			0	port-loader,win32-rt	Internal encoded Windows environment block passed to a guest-spawned child process.
+PORT_CHILD_EXE_WIN		String			0	port-loader,win32-rt	Internal Windows executable path passed to a guest-spawned child process.
+PORT_CHILD_LOG_STDERR		Bool		0	0	port-factory,port-loader	Echo runner log lines to stderr even in PORT_CHILD_STDIO=1 mode.
+PORT_CHILD_PROCESS		Bool		0	0	port-factory,port-loader,win32-rt,x86-runtime	Internal marker indicating a guest-spawned child runner process (disables disk AOT).
+PORT_CHILD_PROTECTED_NATIVE		String			0	port-loader,win32-rt	Internal encoded list of parent-protected native files and subtrees inherited by guest-spawned child processes.
+PORT_CHILD_STDIO		Bool		0	0	port-factory,port-loader,win32-rt	Internal marker keeping stdout/stderr pipes intact for guest-spawned child processes.
+PORT_CLEAR_CS_EXACT_SYNC	AW2_CLEAR_CS_EXACT_SYNC	Bool		1	0	d3d12-metal	Use exact sync when compute clears follow prior compute/render work.
+PORT_CLEAR_CS_TILE4	AW2_CLEAR_CS_TILE4	Bool		1	0	d3d12-metal	Use 4x-tiled compute clear kernel for large render targets/UAVs.
+PORT_CLEAR_ISOLATE_COALESCE	AW2_CLEAR_ISOLATE_COALESCE	Bool		1	0	d3d12-metal	Isolate standalone clear passes from unrelated Fragment obligations and coalesce multi-attachment clears.
+PORT_CLEAR_KEEP_DSV	AW2_CLEAR_KEEP_DSV	Bool		1	0	d3d12-metal	Keep deferred non-compute (DSV/RTV) clears across Barrier::Uav(0).
+PORT_CLEAR_KEEP_SMART	AW2_CLEAR_KEEP_SMART	Bool		1	0	d3d12-metal	Smartly preserve open render pass when clears do not conflict.
+PORT_CLEAR_OVERLAP_EXACT	AW2_CLEAR_OVERLAP_EXACT	Bool		1	0	d3d12-metal	Use exact resource tracking to overlap independent GPU clears.
+PORT_CLEAR_PASS_FOLD_V2	AW2_CLEAR_PASS_FOLD_V2	Bool		1	0	d3d12-metal	Defer layered RTV/DSV clears for pass folding/coalescing and cap standalone clear Fragment barriers.
+PORT_CLEAR_PRELIST_OVERLAP	AW2_CLEAR_PRELIST_OVERLAP	Bool		1	0	d3d12-metal	Widen ListStart compute barrier when pending clears exist so clears avoid a duplicate pre-list barrier.
+PORT_CLEAR_ZERO_QB_COALESCE	AW2_CLEAR_ZERO_QB_COALESCE	Bool		1	0	d3d12-metal	Eliminate unrelated Fragment queue barriers on clean non-aliased standalone clear passes.
+PORT_CODESIGN_IDENTITY		String		-	0	port-factory	macOS codesign signing identity for packaged .app bundles (e.g. Developer ID Application; '-' = ad-hoc).
+PORT_COMPACT_ICB		Bool		1	0	d3d12-metal	Use 3 compact ICB vertex-buffer slot tiers (6/14/30) to shrink ICB memory.
+PORT_CONTROL_DIR		Path			0	port-factory,port-loader	Directory for live-probe IPC command/telemetry files.
+PORT_COPY_QUEUE_LIGHT	AW2_COPY_QUEUE_LIGHT	Bool		1	0	d3d12-metal	Use lightweight synchronization for Copy command-queue submissions.
+PORT_CORECLR_PATH	AW2_CORECLR_PATH	Path			0	win32-rt	Override path to host libcoreclr.dylib for .NET hosting.
+PORT_CPU_MAX_CORES		U32		0	0	port-loader,port-manifest,win32-rt	Upper bound on guest logical CPUs for PORT_CPU_MODE=cap or [cpu] max_cores (0 = unset).
+PORT_CPU_MODE		Enum	all,p_cores,cap	all	0	port-loader,port-manifest,win32-rt	Guest CPU topology mode: all (P+E cores), p_cores (P-cores only), or cap (clamp to PORT_CPU_MAX_CORES).
+PORT_CPU_TS_RESOLVE		Bool		1	0	d3d12-metal	Resolve same-list staged TIMESTAMP queries targeting READBACK buffers on the CPU via MTL4CounterHeap::resolveCounterRange once witnessed complete on the GPU (default 1; set 0 to force GPU resolve).
+PORT_CRASH_DIR	AW2_CRASH_DIR	Path			0	port-factory,port-loader,win32-rt,x86-runtime	Override directory where crash reports and minidumps are written.
+PORT_CRASH_DISASM		Bool		0	0	win32-rt	Include x86-64/ARM64 disassembly around faulting PC in crash reports.
+PORT_CRASH_DISASM_ADDRS		List			0	win32-rt	Extra comma-separated hex addresses to disassemble on crash.
+PORT_CS_BIND_CACHE	AW2_CS_BIND_CACHE	Bool		1	0	d3d12-metal	Cache compute pipeline and argument-table bindings across dispatches.
+PORT_CS_BIND_INTRA_SAFE	AW2_CS_BIND_INTRA_SAFE	Bool		0	0	d3d12-metal	Preserve conservative intra-encoder compute bind state invalidation.
+PORT_CS_FAST_BIND_EXACT	AW2_CS_FAST_BIND_EXACT	Bool		0	0	d3d12-metal	Experimental exact fast-bind tracking for compute argument tables.
+PORT_CS_IMPLICIT_UAV_BARRIER		Bool		0	0	d3d12-metal	Insert intra-encoder Dispatch->Dispatch barriers when a compute dispatch overlaps an earlier un-barriered UAV access in the same open encoder (workaround for titles missing D3D12 UAV barriers).
+PORT_CS_INTRA_BARRIER_EXACT	AW2_CS_INTRA_BARRIER_EXACT	Bool		0	0	d3d12-metal	Experimental exact intra-compute barrier placement.
+PORT_CS_INTRA_BARRIER_V2	AW2_CS_INTRA_BARRIER_V2	Bool		1	0	d3d12-metal	Use exact v2 intra-compute barrier placement (narrowed WAR/UAV/handle-kind obligations).
+PORT_CS_MID_QB_DEFER_V3	AW2_CS_MID_QB_DEFER_V3	Bool		0	0	d3d12-metal	Experimental v3 mid-compute queue barrier deferral.
+PORT_CS_MID_QB_EXACT_V2	AW2_CS_MID_QB_EXACT_V2	Bool		0	0	d3d12-metal	Pair MSC compute reflection exactness with stage_gen mid-compute transition deferral.
+PORT_CS_MID_QB_RES_DEFER_V5	AW2_CS_MID_QB_RES_DEFER_V5	Bool		0	0	d3d12-metal	Experimental v5 per-resource mid-compute queue barrier deferral.
+PORT_CS_MID_QB_TOUCH_DEFER	AW2_CS_MID_QB_TOUCH_DEFER	Bool		0	0	d3d12-metal	Defer mid-compute queue barriers until touched resource is bound.
+PORT_CS_MID_QB_UNPOISON_V4	AW2_CS_MID_QB_UNPOISON_V4	Bool		0	0	d3d12-metal	Experimental v4 unpoisoning for deferred mid-compute queue barriers.
+PORT_CS_PSO_TG	AW2_CS_PSO_TG	Bool		1	0	d3d12-metal,d3d12-replay	Specialize MTL4ComputePipelineDescriptor with DXIL [numthreads] hints.
+PORT_CS_TO_PS_OVERLAP	AW2_CS_TO_PS_OVERLAP	Bool		0	0	d3d12-metal	Allow compute-to-pixel-shader overlap on disjoint resources.
+PORT_CS_TO_PS_OVERLAP_V2	AW2_CS_TO_PS_OVERLAP_V2	Bool		1	0	d3d12-metal	Allow v2 compute-to-pixel-shader overlap on proven disjoint resources.
+PORT_CS_UAV_PRODUCER_EXACT	AW2_CS_UAV_PRODUCER_EXACT	Bool		1	0	d3d12-metal	Track exact compute UAV producers for downstream barrier narrowing.
+PORT_CUBIN_DUMP_DIR		Path			0	d3d12-metal	Optional directory to dump translated PTX-to-MSL cubin compute shaders for offline inspection.
+PORT_CUBIN_NAX		Enum	,auto,0,1,off,on,false,true	auto	0	d3d12-metal	Lower PTX mma.sync.aligned.m16n8k16 FP16 operations to Metal Performance Primitives matmul2d: auto (default, enabled on Apple9+ Metal 4 GPUs — hits per-core Neural Accelerators on Apple10+ M5/A19/M6/A20 Pro+ and eliminates per-MMA simd_shuffle transposes on Apple9 M3/M4/A17/A18; simdgroup_half8x8 on Apple7-8), 1 (force MPP matmul2d), or 0 (force simdgroup_half8x8).
+PORT_CV_REQUEUE		Bool		1	0	win32-rt	Wait-morph infinite exclusive SleepConditionVariableSRW waiters directly onto the SRWLOCK queue on Wake*ConditionVariable (0 disables).
+PORT_D3D11		Bool		1	0	port-loader,win32-rt	Enable universal D3D11-on-Metal 4 runtime (0 disables).
+PORT_D3D12_DISPATCH_CAPTURE		Path			0	d3d12-metal,d3d12-replay	New file for one relocatable direct compute dispatch and its GPU images (macOS).
+PORT_D3D12_DISPATCH_GROUPS		String			0	d3d12-metal,d3d12-replay	Restrict direct dispatch capture to exact decimal group counts X,Y,Z before counting occurrences.
+PORT_D3D12_DISPATCH_INDEX		U64		0	0	d3d12-metal,d3d12-replay	Zero-based matching direct dispatch to capture in recording order.
+PORT_D3D12_DISPATCH_RECIPE		String			0	d3d12-metal,d3d12-replay	Restrict dispatch capture to this full 32-digit hexadecimal portable compute recipe key.
+PORT_D3D12_DISPATCH_TEXTURE_SUBSET		String			0	d3d12-metal,d3d12-replay	Capture selected absolute texture SRV registers as decimal space:first=register,... or space:first=none. Omitted registers require checked execution.
+PORT_D3D12_DISPATCH_TRIGGER		Path			0	d3d12-metal,d3d12-replay	Start counting matching direct dispatches when this regular file appears (macOS).
+PORT_D3D12_DSV_TRACE		Bool		0	0	d3d12-metal,win32-rt	Log depth/stencil view origins, recorded barriers and render pass actions when diagnosing native attachment refusals. Logs include process addresses.
+PORT_D3D12_TRACE	AW2_D3D12_TRACE	Path			0	d3d12-metal,win32-rt	Output path to record binary D3D12 call trace for d3d12-replay.
+PORT_D3D12_TRACE_INDEXED		List			0	d3d12-metal,win32-rt	With PORT_D3D12_DSV_TRACE, report the active pipeline and bindings for an exact five-argument DrawIndexedInstanced tuple. Logs include process addresses.
+PORT_D3D12_TRACE_RECIPES		List			0	d3d12-metal,win32-rt	Trace recording, queue admission and available Metal completion feedback for comma-separated 32-digit hexadecimal portable recipe keys. Logs include process addresses.
+PORT_D3D_CS	AW2_D3D_CS	Bool		1	0	win32-rt	Encode D3D12 command lists on dedicated worker thread (0 = inline).
+PORT_DEPOT_DOWNLOADER		Path			0	port-factory	Override path to DepotDownloader executable for Steam downloads.
+PORT_DESC_HEAP_CACHED	AW2_DESC_HEAP_CACHED	Bool		1	0	d3d12-metal	Allocate GPU descriptor heaps with CPU-cached storage mode (default on; =0 uses write-combined).
+PORT_DESC_TABLE_CS_FAST	AW2_DESC_TABLE_CS_FAST	Bool		0	0	d3d12-metal	Fast-path compute descriptor-table binding without full rescan.
+PORT_DESC_TABLE_RES_EXACT	AW2_DESC_TABLE_RES_EXACT	Bool		0	0	d3d12-metal	Track exact descriptor-table referenced resources for barrier elision.
+PORT_DIAG_GPU_NAN		U64		0	0	d3d12-metal	Check GPU render-target/buffer readbacks for NaNs every N frames.
+PORT_DIAG_HAZARD_AUDIT		U64		0	0	d3d12-metal	Single-frame runtime D3D12-to-Metal compute barrier and resource hazard audit on present frame N (0 = off).
+PORT_DIAG_HAZARD_AUDIT_LOG		Path			0	d3d12-metal	Optional output path for the single-frame PORT_DIAG_HAZARD_AUDIT pass trace and summary report.
+PORT_DIFF_LIMIT	AW2_DIFF_LIMIT	Usize		0	0	port-loader	Maximum number of functions to test during --diff-test (0 = unlimited).
+PORT_DIFF_ONLY	AW2_DIFF_ONLY	List			0	port-loader	Comma-separated function name substrings to filter --diff-test.
+PORT_DIFF_SHARDS	AW2_DIFF_SHARDS	Bool		0	0	port-loader	Include lifted shard functions during --diff-test.
+PORT_DIRECT_CALLS	AW2_DIRECT_CALLS	Bool		1	0	x86-runtime	Allow direct host-to-guest call routing optimizations.
+PORT_DISPLAY_RES		String			0	win32-rt	Force reported logical Win32 display resolution as WxH.
+PORT_DLL_CHKSTK	AW2_DLL_CHKSTK	Bool		1	0	x86-runtime	Intercept guest __chkstk probes in DLL route fast path.
+PORT_DLL_FWD	AW2_DLL_FWD	Bool		1	0	x86-runtime	Enable native DLL forwarder resolution.
+PORT_DLL_LIFT	AW2_DLL_LIFT	String			0	x86-runtime	Control statically lifted guest DLL activation.
+PORT_DLL_LIFT_COV	AW2_DLL_LIFT_COV	Bool		0	0	x86-runtime	Record coverage counts for statically lifted guest DLL functions.
+PORT_DLL_LIFT_SEL	AW2_DLL_LIFT_SEL	String			0	x86-runtime	Diagnostic per-entry selection filter for A/B bisection of lifted DLLs.
+PORT_DLL_NATIVE	AW2_DLL_NATIVE	Bool		1	0	port-loader	Enable native PE DLL loading and lifting hooks.
+PORT_DLL_PIN	AW2_DLL_PIN	Bool		1	0	x86-runtime	Attempt to map guest DLLs at their registered pinned base addresses.
+PORT_DLL_ROUTE	AW2_DLL_ROUTE	Bool		1	0	x86-runtime	Enable DLL import-stub fast routing (0 runs stubs as guest code).
+PORT_DLL_ROUTE_LOG	AW2_DLL_ROUTE_LOG	Bool		0	0	x86-runtime	Log DLL import-stub routing and dispatch decisions.
+PORT_DLL_STACK_POS	AW2_DLL_STACK_POS	Bool		1	0	x86-runtime	Optimize guest stack positioning on DLL route transitions.
+PORT_DLSS		Enum	,auto,0,1,off,on,false,true	auto	0	d3d12-metal,port-loader,win32-rt	DLSS Super Resolution backend when the game enables DLSS: auto (default, auto-discovers nvngx_dlss.dll in the game directory and uses native Metal DLSS 4.5 for 310.7+ M/L or hosts the real DLL via PTX-to-MSL cubin compute across versions, falling back to MetalFX), 1 (force real DLL/model), or 0 (force MetalFX).
+PORT_DLSS45		Bool		0	0	d3d12-metal,port-loader	Globally enable the native Metal DLSS 4.5 (rrlite preset M/L) backend for temporal upscaling (uses PORT_DLSS45_DLL, PORT_DLSS_DLL, or an auto-discovered 310.7+ nvngx_dlss.dll; set 0 to disable even under PORT_DLSS=auto).
+PORT_DLSS45_DLL	PORT_DLSS45_PATH	Path			0	d3d12-metal,d3d12-replay,port-loader,win32-rt	Path to NVIDIA's official public nvngx_dlss.dll (310.7+ / 310.9.16); rrlite preset M/L weights and constants are scanned dynamically.
+PORT_DLSS45_EXPOSURE		Enum	,auto,internal,game	auto	0	d3d12-metal	DLSS 4.5 HDR exposure mode: auto (default, honors 1x1 exposure texture / pre_exposure / exposure_scale when supplied, else internal auto-exposure), internal (strict NVIDIA rrlite M/L auto-exposure), or game.
+PORT_DLSS45_PRECISION		Enum	,auto,fast,half,exact	auto	0	d3d12-metal,port-loader	DLSS 4.5 matrix execution tier: auto (default, picks fast on Apple10+ Metal 4.1 else half on Metal 4.0+ / exact), fast (MPP FP8 E4M3), half (MPP FP16 across enc0/dec0 and all Swin layers), or exact (scalar K32 binary16 reference).
+PORT_DLSS45_PRESET		Enum	,auto,M,L	auto	0	d3d12-metal,port-loader	DLSS 4.5 rrlite model preset: auto (default, honors NGX/Streamline hints 12=L / 13=M else L at >=2.75x scale and M otherwise), M (folded), or L (unfolded).
+PORT_DLSS45_REACTIVE		Bool		1	0	d3d12-metal	Apply the game's reactive / current-color-bias mask (when supplied) to DLSS 4.5 temporal blend weights (0 = ignore, matching native NVIDIA rrlite M/L).
+PORT_DLSSD		Enum	,auto,0,1,off,on,false,true	auto	0	port-loader,win32-rt	DLSS Ray Reconstruction backend when the game enables DLSS-RR: auto (default, auto-discovers and hosts nvngx_dlssd.dll via PTX-to-MSL cubin compute, falling back to MTL4FXTemporalDenoisedScaler), 1 (force real DLL), or 0 (force MetalFX).
+PORT_DLSSD_DLL	PORT_DLSSD_PATH	Path			0	port-loader,win32-rt	Path to NVIDIA's nvngx_dlssd.dll for real DLSS Ray Reconstruction (implies PORT_DLSSD=1; auto-discovered from the game directory when unset).
+PORT_DLSSG		Enum	,auto,0,1,off,on,false,true	auto	0	port-loader,win32-rt	DLSS Frame Generation backend: auto (default, auto-discovers and hosts nvngx_dlssg.dll 310.x 2x-4x MFG via PTX-to-MSL cubin compute, falling back to MTL4FXFrameInterpolator), 1 (force real DLL), or 0 (force MetalFX).
+PORT_DLSSG_DLL	PORT_DLSSG_PATH	Path			0	d3d12-metal,d3d12-replay,port-loader,win32-rt	Path to NVIDIA's nvngx_dlssg.dll (310.x) for real DLSS Frame Generation (implies PORT_DLSSG=1; defaults to nvngx_dlssg.dll beside the game executable).
+PORT_DLSSG_MULTIPLIER		U32		0	0	port-loader,win32-rt	Override DLSS-G frame-rate multiplier (0 = follow game request, 2 = 2x / 1 generated, 3 = 3x / 2 generated, 4 = 4x / 3 generated).
+PORT_DLSSG_PACING		Bool		1	0	win32-rt	Pace generated and real frames evenly via presentAfterMinimumDuration when DLSS-G is active (0 presents back-to-back).
+PORT_DLSS_DLL	PORT_DLSS_PATH	Path			0	d3d12-metal,port-loader,win32-rt	Path to NVIDIA's nvngx_dlss.dll for real DLSS Super Resolution (implies PORT_DLSS=1; auto-discovered from the game directory when unset).
+PORT_DPI	AW2_DPI	U32		0	0	win32-rt	Override reported Win32 DPI (0 = host screen DPI).
+PORT_DXILCONV	AW2_DXILCONV	Path			0	d3d12-metal,dxil-metal,port-factory,port-loader,win32-rt	Override path to libdxilconv.dylib for FXC SM 4/5 -> DXIL conversion.
+PORT_EH_CHILD	AW2_EH_CHILD	String			0	win32-rt,x86-runtime	Internal child-test selector for SEH/FH4 unwinder subprocess tests.
+PORT_EI_DISPATCH_EXACT	AW2_EI_DISPATCH_EXACT	Bool		1	0	d3d12-metal	Use exact resource tracking for indirect DispatchIndirect barriers.
+PORT_EI_ICB	AW2_EI_ICB	Bool		1	0	d3d12-metal,port-loader	Execute D3D12 ExecuteIndirect via GPU Metal Indirect Command Buffers.
+PORT_EI_INPASS	AW2_EI_INPASS	Bool		1	0	d3d12-metal	Expand ExecuteIndirect ICBs inside the render pass vertex stage.
+PORT_EMPTY_ENC_ELIDE	AW2_EMPTY_ENC_ELIDE	Bool		1	0	d3d12-metal	Elide opening/closing empty Metal 4 command encoders.
+PORT_EMU_BADADDR	AW2_EMU_BADADDR	String			0	x86-runtime	Set to 'ignore' to suppress fatal halt on out-of-range guest memory access.
+PORT_EMU_CODECHECK	AW2_EMU_CODECHECK	Bool		0	0	x86-runtime	Hash guest code pages on block fill to detect self-modifying code.
+PORT_EMU_FAST	AW2_EMU_FAST	Bool		1	1	x86-runtime	Enable FastOp decoded-IR interpreter tier (0 = generic iced-x86 interpreter).
+PORT_EMU_INT3	AW2_EMU_INT3	String			0	x86-runtime	Set to 'return' to return instead of trapping on guest INT3 instructions.
+PORT_EMU_PROF	AW2_EMU_PROF	U32		0	1	x86-runtime	Enable x86-64 interpreter/JIT execution profiler verbosity level (0 = off).
+PORT_EMU_PROF_FROM_FRAME	AW2_EMU_PROF_FROM_FRAME	U64		0	0	x86-runtime	Frame number after which emu_prof starts recording samples.
+PORT_EMU_PROF_INTERVAL_S	AW2_EMU_PROF_INTERVAL_S	U64		10	0	win32-rt	Interval in seconds between periodic emu-prof log dumps.
+PORT_EMU_VERIFY	AW2_EMU_VERIFY	Bool		0	0	port-factory,x86-runtime	Run live differential verification comparing JIT output against interpreter.
+PORT_ENABLE_CUPS		Bool		0	0	win32-rt	Opt-in macOS CUPS printer discovery in winspool.drv (default off to avoid lpstat subprocesses in headless/test runs).
+PORT_ENABLE_NVAPI	AW2_ENABLE_NVAPI	Bool		0	0	win32-rt	Expose nvapi64.dll bridge instead of reporting unsupported (also enabled automatically when PORT_GPU_VENDOR=nvidia unless explicitly set to 0).
+PORT_ENC_STATS	AW2_ENC_STATS	Bool		0	0	d3d12-metal	Enable Metal 4 encoder and barrier counters logging.
+PORT_EXEC_MODE		Enum	auto,jit,static-aot,interp	auto	0	port-loader,x86-runtime	Executable codegen policy: auto, jit, static-aot, or interp.
+PORT_EXE_GUEST_LOG	AW2_EXE_GUEST_LOG	Bool		0	0	x86-runtime	Warn once per distinct main-exe IP that executes in guest mode.
+PORT_EXIT_CODE_FD		String			0	win32-rt	Internal pipe file descriptor carrying exact 32-bit Windows exit code to parent.
+PORT_EXIT_HOLD	AW2_EXIT_HOLD	U32		0	0	port-loader,win32-rt	Seconds to hold process alive before ExitProcess completes.
+PORT_F16_SATURATE		String			0	d3d12-metal	Override narrow-float (F16/RG11B10) overflow saturation sanitizer (1/f16/0).
+PORT_FACTORY_PORT		U32		7860	0	port-factory	HTTP listen port for the local Port Factory launcher UI.
+PORT_FACTORY_WORKSPACE		Path			0	port-factory	Workspace root path passed to the Port Factory launcher UI.
+PORT_FAIL_ON_UNIMPL_OP		Bool			0	port-loader,x86-runtime	Abort with exit code 86 on unimplemented x86-64 instructions (default on for CLI bring-up).
+PORT_FAST_BIND_PSO	AW2_FAST_BIND_PSO	Bool		1	0	d3d12-metal	Dirty-track MTL4ArgumentTable bindings and specialize internal compute PSOs.
+PORT_FAST_ENC_STATE	AW2_FAST_ENC_STATE	Bool		1	0	d3d12-metal	Cache active encoder pipeline/root/descriptor state to skip redundant binds.
+PORT_FENCE_ALL	AW2_FENCE_ALL	Bool		0	0	port-loader	Install memory/register fences around every replacement hook.
+PORT_FENCE_SIGNAL_COALESCE	AW2_FENCE_SIGNAL_COALESCE	Bool		1	0	d3d12-metal,win32-rt	Coalesce mid-frame Direct queue ID3D12CommandQueue::Signal calls.
+PORT_FFMPEG_LIB_DIR		Path			0	win32-rt	Directory containing FFmpeg shared libraries for MediaDecoders.
+PORT_FRAME_BREAKDOWN		Path			0	port-loader	Write unified per-frame CPU/JIT/bridge/GPU-pass/Present breakdown JSON (and companion .summary.txt) to this path.
+PORT_FRAME_BREAKDOWN_PC_HZ		U64		0	0	port-loader,x86-runtime	Optional CPU PC sampling frequency in Hz during PORT_FRAME_BREAKDOWN capture (0 = disabled).
+PORT_FRAME_BREAKDOWN_RANGE		String			0	port-loader	Optional frame capture window for PORT_FRAME_BREAKDOWN (e.g. '100..400' or '1500..'; default: all frames).
+PORT_FRAME_CSV		Path			0	win32-rt	Write per-frame Present timing CSV (frame, elapsed_ms, dt_ms, present_ms, sync, gpu_busy_ms, captured) to this path.
+PORT_FRAME_GEN		Enum	,0,off,false,no,1,1x,on,true,yes,2,2x,3,3x,4,4x	off	0	d3d12-metal,win32-rt,port-loader	Opt-in motion-assisted Frame Generation multiplier (off, 2x, 3x, 4x). Synthesizes real intermediate frames using temporal upscaler depth/motion guides; rendered and displayed FPS are always reported separately.
+PORT_FRAME_GEN_BACKEND		Enum	,auto,compute,gpu,warp,metalfx,mfx,apple	auto	0	d3d12-metal	Backend for PORT_FRAME_GEN (auto selects GPU-compute port_fg_* for 3x/4x and on macOS Apple9 compat, or MTL4FXFrameInterpolator elsewhere; metalfx caps 3x/4x to 2x).
+PORT_FRAME_GEN_CAPTURE_TRIPLETS		Bool		0	0	d3d12-metal	Diagnostic: when a frame capture fires on a frame with PORT_FRAME_GEN enabled, also queue sibling *_prev.png and *_fg{k}.png captures for visual inspection.
+PORT_FULLSCREEN	AW2_FULLSCREEN	Bool		0	0	win32-rt	Start in borderless fullscreen takeover mode on macOS.
+PORT_GAMEPAD	AW2_GAMEPAD	Bool		1	0	win32-rt	Enable Apple GameController XInput/DirectInput gamepad bridge.
+PORT_GAMES_DIR		Path			0	port-factory	Parent directory of managed Steam and Epic storefront installations.
+PORT_GAME_DIR	AW2_GAME_DIR	Path			0	d3d12-metal,dxil-metal,pe-image,port-factory,port-loader,win32-rt,wwise-audio	Host directory containing the target Windows game executable and DLLs.
+PORT_GAME_LAUNCHER		Path			0	port-factory	Prebuilt macOS game launcher.
+PORT_GFX_DESC_TABLE_EXACT	AW2_GFX_DESC_TABLE_EXACT	Bool		1	0	d3d12-metal	Use exact graphics descriptor-table tracking for hazard analysis.
+PORT_GFX_LAZY_ICB	AW2_GFX_LAZY_ICB	Bool		1	0	d3d12-metal	Compile graphics PSOs without ICB support until ExecuteIndirect actually uses them.
+PORT_GFX_NATIVE_SPEC		Bool		0	0	d3d12-metal	Enable lazy per-draw pf_spec_flags specialization for direct native DXIL vertex/pixel PSOs (set 1 to enable).
+PORT_GFX_OVERLAP_CAPPED	AW2_GFX_OVERLAP_CAPPED	Bool		0	0	d3d12-metal	Cap overlapping graphics passes to bound tile/memory pressure.
+PORT_GFX_OVERLAP_FRAG_CAP	AW2_GFX_OVERLAP_FRAG_CAP	Bool		0	0	d3d12-metal	Cap fragment-stage overlap across consecutive graphics encoders.
+PORT_GFX_TO_PS_OVERLAP	AW2_GFX_TO_PS_OVERLAP	Bool		0	0	d3d12-metal	Allow graphics-to-pixel-shader overlap on disjoint resources.
+PORT_GFX_TO_PS_OVERLAP_V2	AW2_GFX_TO_PS_OVERLAP_V2	Bool		0	0	d3d12-metal	Experimental v2 graphics-to-pixel-shader overlap.
+PORT_GL_PROGRAMMABLE		Enum	0,1	0	0	port-loader,win32-rt	Set 1 before WGL context creation to expose a subset of GLSL vertex, fragment and compute procedures on Metal. The default keeps software OpenGL 1.1.
+PORT_GPU_CAPTURE	AW2_GPU_CAPTURE	Path			0	metal-core	Output .gputrace path for programmatic Metal GPU frame capture.
+PORT_GPU_CAPTURE_AT	AW2_GPU_CAPTURE_AT	U64		600	0	metal-core	Frame index at which to start programmatic Metal GPU capture.
+PORT_GPU_CAPTURE_FRAMES	AW2_GPU_CAPTURE_FRAMES	U64		1	0	metal-core	Number of consecutive frames to include in Metal GPU capture.
+PORT_GPU_VENDOR		Enum	,apple,nvidia	apple	0	win32-rt	PCI GPU vendor identity reported to the guest via DXGI/DXCore/SetupAPI/registry: apple (default, 0x106B, driver 32.0.15.4000) or nvidia (0x10DE, driver 32.0.15.7216 / 572.16 matching nvapi64/slstub, for titles that gate DLSS/DLSS-RR behind an NVIDIA vendor ID).
+PORT_HEADLESS	AW2_HEADLESS	Bool		0	0	port-factory,port-loader,win32-rt	Disable AppKit windowing and run headless without GUI.
+PORT_HID	AW2_HID	Bool		1	0	win32-rt	Enable IOHIDManager DualSense/DS4 and SetupDi HID device enumeration.
+PORT_HITCH_CPU_REPORT	AW2_HITCH_CPU_REPORT	Bool		0	0	win32-rt	Enable periodic CPU hitch profiler summary reports.
+PORT_HITCH_CPU_REPORT_S	AW2_HITCH_CPU_REPORT_S	U64		5	0	win32-rt	Interval in seconds between periodic hitch CPU reports.
+PORT_HITCH_LOG	AW2_HITCH_LOG	Path			0	port-loader,win32-rt	File path for frame hitch and stall diagnostic logs.
+PORT_HITCH_MS	AW2_HITCH_MS	U64		50	0	win32-rt	Frame duration threshold in milliseconds to log a hitch.
+PORT_HITCH_OP_MS	AW2_HITCH_OP_MS	U64		20	0	win32-rt	Single operation threshold in milliseconds included in hitch traces.
+PORT_HLSL_COMPILER		Enum	auto,native	auto	0	win32-rt	Runtime HLSL compiler policy for D3DCompile*. Default auto uses the built-in pure-Rust SM 4/5 compiler with optional DXC fallback on macOS; set native to disable DXC fallback.
+PORT_HOOK_LINT	AW2_HOOK_LINT	Bool		0	0	port-loader	Run consistency lint checks on registered replacement hooks at load.
+PORT_HOOK_MAX_VA	AW2_HOOK_MAX_VA	String			0	port-loader	Upper guest VA bound (hex) for replacement hook bisection.
+PORT_HOOK_MIN_VA	AW2_HOOK_MIN_VA	String			0	port-loader	Lower guest VA bound (hex) for replacement hook bisection.
+PORT_HOOK_SHARDS	AW2_HOOK_SHARDS	Bool		1	0	port-loader	Enable compiled-in replacement shard hooks when active.
+PORT_HOOK_STATS	AW2_HOOK_STATS	Bool		0	0	port-loader	Count invocations per replacement hook.
+PORT_HOOK_STATS_FILE	AW2_HOOK_STATS_FILE	Path			0	port-loader	Output file path for periodic hook invocation statistics.
+PORT_HOSTFXR_PATH	AW2_HOSTFXR_PATH	Path			0	win32-rt	Override path to host libhostfxr.dylib for .NET hosting.
+PORT_IB_BINDLESS_WAR	AW2_IB_BINDLESS_WAR	Bool		0	0	d3d12-metal	Engine-specific bindless WAR intra-barrier shortcut (OFF by default).
+PORT_IB_EXACT_OBL	AW2_IB_EXACT_OBL	Bool		1	0	d3d12-metal	Use exact oblique/resource tracking for intra-encoder barriers.
+PORT_IB_SUBSTAGE_NARROW	AW2_IB_SUBSTAGE_NARROW	Bool		1	0	d3d12-metal	Narrow intra-encoder barriers using sub-stage producer/consumer sets.
+PORT_IB_TIGHT	AW2_IB_TIGHT	Bool		1	0	d3d12-metal	Narrow intra-pass/intra-encoder barriers based on tracked resource hazards.
+PORT_IB_UAV0_UNBOUNDED_EXACT	AW2_IB_UAV0_UNBOUNDED_EXACT	Bool		0	0	d3d12-metal	Experimental exact tracking for unbounded UAV0 intra-encoder barriers.
+PORT_ICB_BATCH	AW2_ICB_BATCH	Bool		1	0	d3d12-metal	Batch consecutive ExecuteIndirect draws into shared ICB runs.
+PORT_ICB_ENC_BARRIER_EXACT	AW2_ICB_ENC_BARRIER_EXACT	Bool		1	0	d3d12-metal	Use exact encoder barriers around ICB execution.
+PORT_ICB_FAST_V3	AW2_ICB_FAST_V3	Bool		1	0	d3d12-metal	Use fragment-aware vectorized ICB expansion with hoisted vertex barrier.
+PORT_ICB_PREPASS_COMPUTE	AW2_ICB_PREPASS_COMPUTE	Bool		0	0	d3d12-metal	Expand batched ICB draws in a compute pre-pass before opening render pass (default 1 on iOS).
+PORT_INPUT_SCRIPT	AW2_AUTO_PLAY_SCRIPT	Path			0	win32-rt	Comma-separated frame:action[:hold_frames] scripted keyboard/XInput events driven on swapchain Present (supports dual actions like '200:space:60', keyboard-only 'key_*', and gamepad-only 'pad_*').
+PORT_INTERP_ARM64		Bool		0	0	port-loader,x86-runtime	Enable the bounded ARM64 register interpreter for eligible FastOp bursts.
+PORT_INTERP_HW_TSO		Bool		0	0	x86-runtime	Request hardware x86 ordering for long transfers and packed transforms on entitled Apple Silicon Macs. Requires PORT_INTERP_LOOPS.
+PORT_INTERP_LOOPS		Bool		0	0	port-loader,x86-runtime	Run eligible interpreter loops and straight-line prefixes in bounded, statically compiled kernels.
+PORT_INTERP_LOOP_STATS		Bool		0	0	port-loader,x86-runtime	Report actual guest instruction counts per interpreter loop kernel at exit.
+PORT_IOS_GPU_BUDGET_CAP_MB		U64		0	0	d3d12-metal	Cap reported GPU memory budget on iOS in MiB (0 = auto).
+PORT_IOS_ICB_PASS_CAP		U32		65536	0	d3d12-metal	Maximum indirect commands per open Metal render pass on iOS before splitting.
+PORT_IOS_JETSAM_HEADROOM_MB		U64		0	0	d3d12-metal	Reserved Jetsam memory headroom on iOS in MiB (0 = auto).
+PORT_IOS_MOLTENVK		Path			0	port-factory	Prebuilt iOS MoltenVK library.
+PORT_IOS_NORMAL_QOS		Bool		0	0	win32-rt	Keep elevated threads at normal QoS on iOS to reduce thermal throttling.
+PORT_IOS_PRESSURE_SYNC		Bool		1	0	win32-rt	Enable emergency GPU drain when iOS Jetsam headroom is critical.
+PORT_IOS_PRESSURE_SYNC_MB		U64		512	0	win32-rt	Available memory threshold (MiB) triggering iOS GPU pressure drain.
+PORT_IOS_PSO_RESET_BATCH		U64		0	0	dxil-metal	Reset MTL4Compiler scratch after N cold PSO compiles (default 12 on iOS, 0 on macOS).
+PORT_IOS_STATICLIB		Path			0	port-factory	Prebuilt iOS port-loader archive.
+PORT_JIT	AW2_JIT	Bool		1	0	port-loader,x86-runtime	Enable x86-64 to ARM64 block JIT translator (0 = interpreter only).
+PORT_JIT_ALLOW		List			0	x86-runtime	Comma-separated guest VA ranges allowed to run in ARM64 JIT code.
+PORT_JIT_BENCH_DLL	AW2_JIT_BENCH_DLL	Path			0	x86-runtime	PE DLL path for the JIT benchmark suite.
+PORT_JIT_BENCH_MAX	AW2_JIT_BENCH_MAX	Usize		400	0	x86-runtime	Maximum blocks translated in the JIT benchmark.
+PORT_JIT_BENCH_OUT	AW2_JIT_BENCH_OUT	Path		/tmp/aw2_jit_bench	0	x86-runtime	Output directory for JIT benchmark artifacts.
+PORT_JIT_BENCH_RVAS	AW2_JIT_BENCH_RVAS	List			0	x86-runtime	Comma-separated hex RVAs for JIT benchmark roots.
+PORT_JIT_BENCH_TSO	AW2_JIT_BENCH_TSO	Bool		1	0	x86-runtime	Enable TSO mode during the JIT benchmark.
+PORT_JIT_BUDGET_BACKEDGE	AW2_JIT_BUDGET_BACKEDGE	Bool		1	1	x86-runtime	Check instruction budget only at backedges, RAS rets, and lookup stubs.
+PORT_JIT_BUDGET_LIGHT		Bool		1	1	port-loader,x86-runtime	Elide instruction-budget decrements on forward-only blocks.
+PORT_JIT_COV_DEPTH	AW2_JIT_COV_DEPTH	U32		128	0	x86-runtime	CFG closure depth for the JIT coverage test.
+PORT_JIT_COV_DLL	AW2_JIT_COV_DLL	Path			0	x86-runtime	PE DLL path for the JIT coverage test.
+PORT_JIT_COV_RVAS	AW2_JIT_COV_RVAS	List			0	x86-runtime	Comma-separated hex RVAs for the JIT coverage test.
+PORT_JIT_FAST_NAN		Bool		1	1	port-loader,x86-runtime	Use native IEEE-754 ARM64 FP NaN semantics without per-op x86 QNaN tiebreak.
+PORT_JIT_FLAGLAZY	AW2_JIT_FLAGLAZY	Bool		1	1	x86-runtime	Use lazy x86 flag materialization in ARM64 JIT blocks.
+PORT_JIT_FLAGS_DEAD_AT_CALL	AW2_JIT_FLAGS_DEAD_AT_CALL	U32		3	1	x86-runtime	Bitmask of x86 flag deadness at call (bit 0) and ret (bit 1).
+PORT_JIT_FUZZ_TRACE	AW2_JIT_FUZZ_TRACE	Path			0	x86-runtime	Trace output path for JIT randomized fuzz tests.
+PORT_JIT_HOSTCALL	AW2_JIT_HOSTCALL	Bool		1	1	x86-runtime	Invoke host functions directly from translated code via host_xfer stub.
+PORT_JIT_HOT	AW2_JIT_HOT	U32		2	0	x86-runtime	Block execution threshold before JIT translation triggers.
+PORT_JIT_HW_RANGE		Bool		1	1	x86-runtime	Rely on hardware MMU faults instead of software pointer range checks.
+PORT_JIT_IC		Bool		1	1	x86-runtime	Enable per-site 2-way polymorphic inline caches for indirect call/jmp/ret.
+PORT_JIT_LAST_BITS		Bool		0	1	x86-runtime	Maintain Cpu::last_bits for Win64 abi_gpr masking of DF_GAME_REPL hooks.
+PORT_JIT_LSE2_RECORD		Bool		0	0	x86-runtime	Record self-patched FEAT_LSE2 unaligned block RVAs to <cache>/lse2/ for subsequent static AOT builds.
+PORT_JIT_LSE2_TRAP		Bool		1	1	port-loader,x86-runtime	Rely on FEAT_LSE2 hardware + SIGBUS handler for unaligned TSO accesses.
+PORT_JIT_LZ_ONLY	AW2_JIT_LZ_ONLY	Usize			0	x86-runtime	Run only a single lazy-flag fuzz combo index.
+PORT_JIT_LZ_SEED	AW2_JIT_LZ_SEED	String			0	x86-runtime	Hex RNG seed override for lazy-flag JIT fuzz tests.
+PORT_JIT_MEMCHK	AW2_JIT_MEMCHK	U32		15	1	x86-runtime	Bitmask enabling cheaper guest memory range and alignment checks.
+PORT_JIT_OPT		U32		0	1	port-loader,x86-runtime	ARM64 backend bitmask. 1 atomics, 2 plain calls, 4 SIMD shuffles and indexed loads/stores, 8 indirect cache addressing.
+PORT_JIT_PLAINCALL	AW2_JIT_PLAINCALL	Bool		1	1	port-loader,x86-runtime	Inline direct calls to DF_PLAIN builtins in translated code.
+PORT_JIT_PROFILE	AW2_JIT_PROFILE	Bool		0	0	port-loader,x86-runtime	Record and dump translated block execution profiles for AOT building.
+PORT_JIT_PUSHPOP	AW2_JIT_PUSHPOP	Bool		1	1	x86-runtime	Emit plain pre/post-indexed push/pop and fused stp/ldp on guest stack.
+PORT_JIT_RAS	AW2_JIT_RAS	Bool		1	1	x86-runtime	Enable shadow return-address stack (RAS) for translated guest call/ret.
+PORT_JIT_RETLIT	AW2_JIT_RETLIT	Bool		1	1	x86-runtime	Load 64-bit code/import constants from per-block literal pools instead of movz/movk.
+PORT_JIT_RO_PLAIN	AW2_JIT_RO_PLAIN	Bool		1	1	x86-runtime	Emit plain ldr for reads from read-only non-executable PE sections.
+PORT_JIT_SKIP		List			0	x86-runtime	Comma-separated guest VA ranges forced onto the interpreter.
+PORT_JIT_STACK_TSO	AW2_JIT_STACK_TSO	Bool		0	1	x86-runtime	Enforce TSO ordering on guest stack-relative [rsp+disp] accesses.
+PORT_JIT_STATIC_GOT		Bool		0	1	port-loader,x86-runtime	Emit adrp+ldr GOT relocations for inline plain calls so static Mach-O .aot.o objects keep __TEXT read-only.
+PORT_JIT_STATIC_LSE2		Bool		0	0	port-loader	Opt into FEAT_LSE2 unaligned-trap codegen during --emit-static-o, keeping inline checks only for recorded <cache>/lse2/ blocks.
+PORT_JIT_STATS	AW2_JIT_STATS	U64		0	1	x86-runtime	Enable JIT/AOT runtime execution counters and periodic stats reporting.
+PORT_JIT_SX_ONLY	AW2_JIT_SX_ONLY	Usize			0	x86-runtime	Run only a single SIMD/SSE fuzz combo index.
+PORT_JIT_SX_SEED	AW2_JIT_SX_SEED	String			0	x86-runtime	Hex RNG seed override for SIMD/SSE JIT fuzz tests.
+PORT_JIT_THUNK_ELIDE	AW2_JIT_THUNK_ELIDE	U32		0	1	x86-runtime	Bitmask allowing guest callers to bypass registered host hook thunks.
+PORT_JIT_TSO		Bool		1	1	x86-runtime	Enforce x86 TSO memory ordering (ldapr/stlr) on non-atomic guest loads/stores.
+PORT_JIT_TSO_MEMCPY		Bool		1	1	x86-runtime	Enforce x86 TSO ordering on bulk string/memcpy ops (rep movs/stos/lods/scas/cmps) independently of scalar PORT_JIT_TSO.
+PORT_JIT_TSO_VEC		Bool		1	1	x86-runtime	Enforce x86 TSO barriers on 128/256-bit vector loads/stores independently of scalar PORT_JIT_TSO.
+PORT_JIT_VOLATILE_META		Bool		0	1	x86-runtime	Opt-in: use PE IMAGE_LOAD_CONFIG_DIRECTORY64.VolatileMetadataPointer to elide TSO ordering on compiler-certified non-volatile accesses (default off).
+PORT_JIT_XMMREG	AW2_JIT_XMMREG	Bool		1	1	x86-runtime	Keep hot XMM registers live in ARM64 NEON V-registers across instructions.
+PORT_JIT_XMM_PIN		Bool		1	1	x86-runtime	Pin low XMM registers in callee-saved ARM64 V-registers across block entries.
+PORT_JOB_MARK	AW2_JOB_MARK	String			0	x86-runtime	Optional marker tag written into job profiler logs.
+PORT_JOB_PROF	AW2_JOB_PROF	String			0	x86-runtime	Enable worker-thread job profiling output spec.
+PORT_JOB_PROF_KINDS	AW2_JOB_PROF_KINDS	String			0	x86-runtime	Filter job profiler to specific comma-separated job kinds.
+PORT_LATENCY_CRITICAL		Bool		1	0	win32-rt	Hold an NSProcessInfo latency-critical activity while running (0 disables).
+PORT_LEGACY_BARRIERS	AW2_LEGACY_BARRIERS	Bool		0	0	d3d12-metal	Use conservative legacy full-stage barriers instead of tracked stage masks.
+PORT_LEGENDARY		Path			0	port-factory	Override path to the legendary CLI binary used by tools/port-acquire (Epic backend).
+PORT_LEGENDARY_CONFIG		Path			0	port-factory	Override LEGENDARY_CONFIG_PATH directory used by tools/port-acquire (Epic backend).
+PORT_LIFT_TRAP_CHILD	AW2_LIFT_TRAP_CHILD	String			0	x86-runtime	Internal child-test selector for lifted-op trap subprocess tests.
+PORT_LIST_BARRIER_TIGHT	AW2_LIST_BARRIER_TIGHT	Bool		0	0	d3d12-metal	Tighten cross-list barrier stage masks at command-list boundaries.
+PORT_LIST_BOUNDARY_OVERLAP	AW2_LIST_BOUNDARY_OVERLAP	Bool		0	0	d3d12-metal	Allow independent work to overlap across command-list boundaries.
+PORT_LIST_START_RENDER_SPLIT	AW2_LIST_START_RENDER_SPLIT	Bool		0	0	d3d12-metal	Split render pass barriers conservatively at command-list start.
+PORT_LIST_START_SUBSTAGE	AW2_LIST_START_SUBSTAGE	Bool		1	0	d3d12-metal	Use sub-stage barrier masks at command-list start.
+PORT_LOCK_CURSOR	AW2_LOCK_CURSOR	Bool		0	0	win32-rt	Lock cursor inside the game window.
+PORT_LOCK_DISPLAY_MODE		String			0	win32-rt	Lock display mode policy (windowed, fullscreen, borderless, 0/off).
+PORT_LOCK_SPIN_US	AW2_LOCK_SPIN_US	U64		2	0	win32-rt	Maximum adaptive spin duration in microseconds for short-lived SRWLOCK and CRITICAL_SECTION acquisitions (0 disables spin).
+PORT_LOG_APPEND	AW2_LOG_APPEND	Bool		0	0	port-loader	Internal flag set across re-execs to append to the existing boot log.
+PORT_LOG_DIR	AW2_LOG_DIR	Path			0	port-factory,port-loader,win32-rt,x86-runtime	Override directory for boot and runtime log files.
+PORT_LSTACK_ARENA	AW2_LSTACK_ARENA	Bool		1	0	x86-runtime	Use pooled arena allocator for lifted-function guest shadow stacks.
+PORT_LSTACK_CHECK	AW2_LSTACK_CHECK	Bool		0	0	x86-runtime	Enable guard/canary checks on lifted-function shadow stack frames.
+PORT_MANIFEST		Path			0	port-factory,port-loader,port-manifest,win32-rt	Path to declarative game.toml manifest.
+PORT_MAX_DISPLAY_WIDTH	PORT_IOS_MAX_WIDTH	U32		0	0	win32-rt	Clamp reported display width in pixels (0 = unclamped).
+PORT_MAX_PSO_COMPILES		Usize		0	0	dxil-metal	Cap concurrent cold MTL4Compiler PSO compilation jobs (0 = auto).
+PORT_MEMDIAG	AW2_MEMDIAG	Bool		0	0	win32-rt	Enable verbose Win32 virtual memory allocation diagnostics.
+PORT_MESH_SHADERS	AW2_MESH_SHADERS	Bool		1	0	d3d12-metal,win32-rt	Expose D3D12_MESH_SHADER_TIER_1 support on Metal 4 (0 falls back to vertex pipelines).
+PORT_METAL41		Bool		0	0	d3d12-metal,dxil-metal,metal-core,port-factory,win32-rt	Master opt-in switch enabling all Metal 4.1 (macOS 27 / iOS 27 / MSL 4.1) optimizations unless individually overridden. 0 also pins run-time and offline MSL to 4.0.
+PORT_METAL41_BLOCK_READ		Bool		1	0	d3d12-metal,metal-core	Use MSL 4.1 multipixel block_read<2,1> and SIMD/release-atomic variants for internal clear/present/reactive/diag kernels (on unless 0 or PORT_METAL41=0).
+PORT_METAL41_CONTENTION_RELIEF		Enum	,auto,none		0	d3d12-metal,metal-core,vulkan-metal	Override Metal 4.1 MTL4ComputePipelineDescriptor.contentionRelief (auto or none).
+PORT_METAL41_DIRECTML_GPU		Bool		0	0	d3d12-metal,metal-core,win32-rt	Offload eligible DirectML GEMM operators onto Apple Silicon GPU matrix units via MSL 4.1 tensor_inline + mpp::tensor_ops::matmul2d (defaults to PORT_METAL41).
+PORT_METAL41_FORWARD_PROGRESS		Enum	,auto,weak,simdgroup_parallel		0	d3d12-metal,metal-core,vulkan-metal	Override Metal 4.1 MTL4ComputePipelineDescriptor.forwardProgressUsage (auto, weak, or simdgroup_parallel).
+PORT_METAL41_METALFX_OFFSETS		Bool		1	0	d3d12-metal,metal-core	Use macOS 27 MTL4FXTemporalScaler zero-copy content and output subrect offsets to avoid staging blits (on unless 0 or PORT_METAL41=0).
+PORT_METAL41_PERSISTENT_KERNEL		Bool		0	0	d3d12-metal,metal-core,vulkan-metal	Set Metal 4.1 MTL4ComputePipelineDescriptor.optimizeForPersistentKernel (ignored if forwardProgressUsage is weak).
+PORT_METAL41_RGB32_TBUF		Bool		0	0	d3d12-metal,metal-core,vulkan-metal	Enable macOS 27 read-only MTLPixelFormatRGB32* texture-buffer SRVs on Apple10+ GPUs (defaults to PORT_METAL41), and Vulkan RGB8/RGB16/RGB32 uniform texel buffers (on unless 0).
+PORT_METAL41_RTZ_FP		Bool		0	0	dxil-metal,d3d12-metal	Enable MSL 4.1 round-toward-zero narrowing float conversions (-fmetal-rtz-fp-conversion / MTLFloatingPointConversionRoundingModeTowardZero; defaults to PORT_METAL41).
+PORT_METAL41_SPIRV		Bool			0	dxil-metal	Offline MSL language: unset uses -std=metal4.1 for OS 27+ targets and metal4.0 below, 0 pins metal4.0. The legacy SPIR-V/WGSL CLI helpers use 4.1 only when this or PORT_METAL41 is set.
+PORT_METAL41_VIEW_MIN_LOD		Bool		0	0	d3d12-metal,metal-core,vulkan-metal,win32-rt	Use macOS 27 MTLTextureViewDescriptor.minLOD on Apple10+ for D3D12 ResourceMinLODClamp and D3D11 SetResourceMinLOD (defaults to PORT_METAL41), and VK_EXT_image_view_min_lod (on unless 0).
+PORT_METALFX	AW2_METALFX	Bool		1	0	d3d12-metal,port-loader	Enable Metal 4 MetalFX spatial upscaling (0 falls back to bilinear).
+PORT_METALFX_TEMPORAL	AW2_METALFX_TEMPORAL	Bool		1	0	d3d12-metal,port-loader	Enable Metal 4 MetalFX temporal upscaling.
+PORT_METAL_PIPELINE_EXPORT		Path			0	d3d12-metal,dxil-metal,port-factory	Build-only directory for Metal 4 pipeline descriptors and their input libraries.
+PORT_METAL_UTILITY_DIR		Path			0	port-loader	Local macOS utility library cache. Populate with --prewarm-shaders and require a matching entry during loose playback.
+PORT_METAL_UTILITY_EXPORT		Path			0	dxil-metal,port-factory,port-loader	Build-only directory for the portable runtime utility Metal library.
+PORT_MID_QB_STAGESYNC	AW2_MID_QB_STAGESYNC	Bool		1	0	d3d12-metal	Defer mid-queue-barrier stage sync until dependent consumer stage.
+PORT_MIN_PHYS_MEM_GB		U64		0	0	win32-rt	Floor on physical RAM (GiB) reported by GlobalMemoryStatusEx.
+PORT_MOLTENVK_DYLIB	MOLTENVK_DYLIB	Path			0	port-factory,port-loader,win32-rt	Override path to libMoltenVK.dylib (alias: MOLTENVK_DYLIB).
+PORT_MONO_PATH	AW2_MONO_PATH	Path			0	win32-rt	Override path to host Mono runtime dylib.
+PORT_MOUNTS	AW2_MOUNTS	List			0	port-loader	Semicolon-separated extra Windows=host directory mounts.
+PORT_MSC_COMPUTE_ACCESS	AW2_MSC_COMPUTE_ACCESS	Bool		0	0	d3d12-metal	Refine ComputeAccess slots/classes from MSC UsedResources/ResourceUsages JSON.
+PORT_MSC_STAGE_USAGE	AW2_MSC_STAGE_USAGE	Bool		0	0	d3d12-metal	Refine graphics/mesh/compute stage usage from MSC ResourceUsages JSON.
+PORT_NAN_BOUNDARY		Bool		0	0	port-factory,win32-rt	Check float arguments/outputs for NaN at native middleware call boundaries.
+PORT_NAN_TRACE		String			0	port-factory,x86-runtime	Configure universal NaN-birth, memory-watch, and host-boundary tracer.
+PORT_NATIVE_ADMISSION		Enum	,auto,strict,compute,cs,off,1,0,on,true,yes,false,no,none	auto	0	d3d12-metal	Submission-time native DXIL descriptor admission policy (auto probes unguarded compat pipelines once and re-enables compute projection admission after any compute view projection, strict always admits, compute admits all compute while bypassing unguarded compat graphics/mesh, off bypasses unguarded pipelines).
+PORT_NO_ACTIVATE	AW2_NO_ACTIVATE	Bool		0	0	port-factory,port-loader,win32-rt	Suppress macOS foreground activation when opening windows.
+PORT_NO_BASE_RETRY		Bool		0	0	port-loader,win32-rt	Disable preferred ImageBase ASLR re-exec retries.
+PORT_NR		Bool		0	0	d3d12-metal,port-loader	Enable opt-in post-upscale OpenDLSS-NR (DLSS 5 Neural Rendering) on Metal 4.1 (requires PORT_NR_MODEL).
+PORT_NR_AUTO_MASK		Bool		1	0	d3d12-metal	Enable OpenDLSS-NR auto-mask conditioning channels (1 = enabled, 0 = disabled).
+PORT_NR_COLOR_STRENGTH		F64		1.0	0	d3d12-metal	OpenDLSS-NR HDR composite chrominance blend strength in [0.0, 1.0].
+PORT_NR_INTENSITY		F64		1.0	0	d3d12-metal	OpenDLSS-NR output blend intensity against the source proxy in [0.0, 1.0].
+PORT_NR_LOCAL_STRUCTURE		F64		1.0	0	d3d12-metal	OpenDLSS-NR local structure conditioning strength in [0.0, 2.0].
+PORT_NR_LOCAL_TONE		F64		1.0	0	d3d12-metal	OpenDLSS-NR local tone conditioning strength in [0.0, 2.0].
+PORT_NR_MODEL		Path			0	d3d12-metal,port-loader	Directory containing a user-supplied OpenDLSS-NR manifest.json and model/ stage binaries.
+PORT_NR_PAPER_WHITE		F64		1.0	0	d3d12-metal	OpenDLSS-NR HDR scene-linear paper-white scale in [0.05, 10000.0].
+PORT_NR_PRECISION		Enum	,fast,int8,mxint8,exact	fast	0	d3d12-metal	OpenDLSS-NR matrix precision: fast (Metal 4.1 MPP FP8 E4M3), int8 (Metal 4.0+ int8->int32 for M5 NAX), mxint8 (Metal 4.1 27.3+ block-32 UE8M0 int8), or exact (Ada F13/F24 reference).
+PORT_NR_SKIN_STRUCTURE		F64		-1.0	0	d3d12-metal	OpenDLSS-NR skin structure conditioning strength (<0 follows PORT_NR_LOCAL_STRUCTURE).
+PORT_NR_STYLE		Enum	,off,natural,cinematic	off	0	d3d12-metal	OpenDLSS-NR CG2R style preset: off, natural, or cinematic.
+PORT_NR_TEMPORAL		Bool		1	0	d3d12-metal	Enable temporal history accumulation across frames in OpenDLSS-NR.
+PORT_NR_VERIFY		Bool		1	0	d3d12-metal	Verify SHA-256 stage digests when loading an OpenDLSS-NR model manifest.
+PORT_NUM_CPUS		U32		0	0	port-loader,win32-rt	Override logical CPU count reported to Windows (0 = follow PORT_CPU_MODE / host).
+PORT_OFFLINE		Bool		0	0	win32-rt	Force offline networking mode for directory/auth/HTTP middleware.
+PORT_PASS_TIMING	AW2_PASS_TIMING	Bool		0	0	d3d12-metal	Enable per-pass GPU timestamp profiling on Metal 4.
+PORT_PASS_TIMING_COMPUTE_BOUNDARIES		Bool		0	0	d3d12-metal	Set to 1 to bracket compute encoders with command-buffer timestamps during pass timing. Serializing diagnostic only.
+PORT_PASS_TIMING_MAX_SLICES		U32		1	0	d3d12-metal	Limit each command list to 1–8 timestamp slices from the shared pool when pass timing is enabled.
+PORT_PC_MAP		Bool		0	0	x86-runtime	Enable native PC range -> guest instruction RVA/form resolution during PC sampling.
+PORT_PC_SAMPLE	AW2_PC_SAMPLE	U64		0	0	x86-runtime	Guest PC sampling interval in microseconds (0 = disabled).
+PORT_PC_SAMPLE_DETAIL		Bool		0	0	x86-runtime	Emit per-stub-offset and per-block-instruction detail rows in PC-sample reports.
+PORT_PC_SAMPLE_REPORT_S	AW2_PC_SAMPLE_REPORT_S	U64		10	0	x86-runtime	Interval in seconds between PC-sample hotspot reports.
+PORT_PERF_LOG	PORT_IOS_PERF_LOG	Path			0	win32-rt	Path to write periodic frame-time and memory performance CSV/log.
+PORT_PIPELINE_TRACE	AW2_PIPELINE_TRACE	Bool		0	0	d3d12-metal,port-loader	Capture opt-in GPU pipeline variant inputs and request/ready/first-use lifecycle events.
+PORT_PNG_SELFTEST	AW2_PNG_SELFTEST	Path			0	d3d12-metal	Write a synthetic PNG self-test image to this path.
+PORT_PRECISE_SLEEP	AW2_PRECISE_SLEEP	Bool		0	0	win32-rt	Force mach_wait_until for short Win32 Sleep calls (unset = follow timeBeginPeriod, 0 = force off, 1 = force on).
+PORT_PRECISE_TIMESTAMPS	AW2_PRECISE_TIMESTAMPS	Bool		0	0	d3d12-metal	Request Precise MTL4TimestampGranularity (may split encoders).
+PORT_PRESENT_BLIT_NARROW	AW2_PRESENT_BLIT_NARROW	Bool		1	0	d3d12-metal	Use Blit->Blit barrier on dedicated swapchain staging/present queues.
+PORT_PRESENT_CAPTURE	AW2_PRESENT_CAPTURE	Path			0	d3d12-metal	Base path to dump presented swapchain frames as PNG images.
+PORT_PRESENT_CAPTURE_AT	AW2_PRESENT_CAPTURE_AT	List		1	0	d3d12-metal	Comma-separated frame indices or ranges to capture with PORT_PRESENT_CAPTURE.
+PORT_PRESENT_CAPTURE_MAX_IN_FLIGHT	AW2_PRESENT_CAPTURE_MAX_IN_FLIGHT	U64		16	0	d3d12-metal	Maximum simultaneous in-flight PNG capture jobs for PORT_PRESENT_CAPTURE (1..=128; default 16 on macOS, 8 on iOS, scaling byte cap up to 1 GiB).
+PORT_PRESENT_OFF_MAIN	AW2_PRESENT_OFF_MAIN	Bool		0	0	d3d12-metal	Offload swapchain backbuffer-to-staging blit onto a dedicated queue (default off: run narrow Fragment|Blit copy on q0 to avoid dual-queue MetalFX/sq arbitration).
+PORT_PREWARM_MSL_CACHE_MIB		Usize		0	0	port-factory,port-loader	Extra memory for reusing identical generated DXBC/DXIL Metal libraries during strict in-process offline prewarm (1–1024 MiB, 0 disables reuse).
+PORT_PREWARM_SHADERS		String		auto	0	port-loader	Cold-device shader/PSO auto-prewarm mode: auto, 1/force, or 0/off.
+PORT_PREWARM_SHADER_THREADS		Usize		0	0	d3d12-metal,port-factory,port-loader	Parallel worker count for cold-device shader/PSO prewarming (0 = auto).
+PORT_PREWARM_TRACE	AW2_PREWARM_TRACE	Bool		0	0	dxil-metal	Enable verbose per-shader trace output in dxil-metal prewarm CLI.
+PORT_PROBE	AW2_PROBE	String			0	port-loader	Comma-separated guest VAs or hook names to install diagnostic probes on.
+PORT_PSO_CACHE	AW2_PSO_CACHE	Path			0	d3d12-metal,d3d12-replay,dxil-metal,port-factory,port-loader,vulkan-metal,win32-rt	Writable Tier-2 MTL4Archive PSO cache directory (0/off disables).
+PORT_PSO_HYDRATE		Bool		1	0	d3d12-metal,port-loader	Background archive-only warm PSO hydration into memory on macOS warm launches (0/off disables).
+PORT_PSO_MANIFEST	AW2_PSO_MANIFEST	Path			0	d3d12-metal,d3d12-replay,dxil-metal,metal-core,port-factory,port-loader,win32-rt	Writable directory for portable pipeline recipes (records.p2m and blobs). Set 0 or off to disable recording.
+PORT_PSO_MANIFEST_FALLBACK		Path			0	d3d12-metal,d3d12-replay,dxil-metal,metal-core,port-factory,port-loader,port-manifest,win32-rt	Additional read-only pipeline recipe directory. Unset it to exclude this input even when automatic cache discovery is disabled.
+PORT_PSO_MAX_ARCHIVES	AW2_PSO_MAX_ARCHIVES	Usize		16	0	dxil-metal,port-loader	Maximum number of rotated MTL4Archive files kept in Tier-2 PSO cache.
+PORT_PS_SRV_CLASS_EXACT	AW2_PS_SRV_CLASS_EXACT	Bool		1	0	d3d12-metal	Classify pixel-shader SRVs by resource class for tighter barriers.
+PORT_PS_TO_CS_HK_OVERLAP	AW2_PS_TO_CS_HK_OVERLAP	Bool		0	0	d3d12-metal	Allow pixel-to-compute overlap using SM 6.6 handle-kind proofs.
+PORT_PS_TO_CS_OVERLAP	AW2_PS_TO_CS_OVERLAP	Bool		0	0	d3d12-metal	Allow pixel-shader-to-compute overlap on disjoint resources.
+PORT_PS_TO_CS_OVERLAP_V2	AW2_PS_TO_CS_OVERLAP_V2	Bool		0	0	d3d12-metal	Experimental v2 pixel-shader-to-compute overlap.
+PORT_QPC_ISB	AW2_QPC_ISB	Bool		0	0	win32-rt	Emit ISB barrier around QueryPerformanceCounter timer reads.
+PORT_QUEUE_START_STAGE_EXACT	AW2_QUEUE_START_STAGE_EXACT	Bool		1	0	d3d12-metal	Use exact producer stage mask at command-queue start boundaries.
+PORT_RAW_MOUSE	AW2_RAW_MOUSE	String		auto	0	win32-rt	Raw mouse input backend mode (auto, gcmouse, nsevent, off).
+PORT_RAYTRACING	AW2_RAYTRACING	Bool		1	0	d3d12-metal,port-loader,win32-rt	Expose DXR ray tracing tier support (up to 1.1) on Metal 4 when supported.
+PORT_REFRESH_HZ	AW2_REFRESH_HZ	U32		0	0	win32-rt	Override reported display refresh rate in Hz (0 = host display rate).
+PORT_REGISTRY_TSV	AW2_REGISTRY_TSV	Path			0	port-factory,port-loader,win32-rt	Path to additional Windows registry key/value TSV file to import.
+PORT_RENDER_DOM_EXACT	AW2_RENDER_DOM_EXACT	Bool		1	0	d3d12-metal	Use exact render-pass domain tracking for cross-pass hazards.
+PORT_RENDER_SPLIT_STAGE_SYNC	AW2_RENDER_SPLIT_STAGE_SYNC	Bool		1	0	d3d12-metal	Use exact stage sync when splitting a render pass.
+PORT_REPORT_JSON		Path			0	port-loader	Path to write a structured JSON boot report on port-runner exit.
+PORT_REQUIRED_SHADER_NAMESPACE		String			0	d3d12-metal,dxil-metal,port-factory,port-loader,win32-rt	Internal launcher check. Require a verified shader inventory with this exact namespace.
+PORT_RETINA	AW2_RETINA	Bool		1	0	win32-rt	Use native Retina backing pixels (0 maps 1 Win32 pixel = 1 macOS point).
+PORT_REUSE_ICB	PORT_IOS_REUSE_ICB	Bool		0	0	d3d12-metal	Reuse IcbRing and GPU scratch across closed render passes (default 1 on iOS).
+PORT_RO_DSV_DONTCARE	AW2_RO_DSV_DONTCARE	Bool		1	0	d3d12-metal	Use DontCare store action for read-only depth/stencil attachments.
+PORT_RP_DISCARD	AW2_RP_DISCARD	Bool		0	0	d3d12-metal	Allow DiscardResource to convert render-pass loads/stores to DontCare.
+PORT_RP_KEEP_WRITE	AW2_RP_KEEP_WRITE	Bool		1	0	d3d12-metal	Keep render pass open across non-conflicting write transitions.
+PORT_RP_KEEP_WRITE_EXACT	AW2_RP_KEEP_WRITE_EXACT	Bool		1	0	d3d12-metal	Use exact resource write sets when keeping render passes open.
+PORT_RP_SPLIT_EXACT_KEEP	AW2_RP_SPLIT_EXACT_KEEP	Bool		1	0	d3d12-metal	Preserve exact attachment load/store actions across split render passes.
+PORT_RUNNER		Path			0	port-factory,port-loader	Override path to host port-runner binary used by port-factory.
+PORT_RUNNER_EXE		Path			0	win32-rt	Override path to port-runner executable used when spawning Windows child processes.
+PORT_RUNTIME_SDK		Path			0	port-factory	Verified standalone Runtime directory.
+PORT_SCREENSHOT	AW2_SCREENSHOT	Path			0	win32-rt	Save a window screenshot PNG to this path after startup delay.
+PORT_SCREENSHOT_DELAY_MS	AW2_SCREENSHOT_DELAY_MS	U64		3000	0	win32-rt	Delay in milliseconds after window show before capturing PORT_SCREENSHOT.
+PORT_SEM_CASCADE	AW2_SEM_CASCADE	Bool		1	0	win32-rt	Use cascading single-waiter wakeup for Win32 semaphores.
+PORT_SHADERD	AW2_SHADERD	Path			0	d3d12-metal,dxil-metal,port-factory,port-loader,win32-rt	Override path to out-of-process dxil-metald shader compiler worker.
+PORT_SHADERD_TIMEOUT_SECS	AW2_SHADERD_TIMEOUT_SECS	F64		60	0	dxil-metal	Per-shader timeout in seconds for dxil-metald worker requests (0 = none).
+PORT_SHADERD_WORKERS	AW2_SHADERD_WORKERS	Usize			0	dxil-metal,port-factory	Maximum dxil-metald workers. Unset uses available parallelism. An explicit zero limits the pool to one.
+PORT_SHADER_BACKEND	AW2_SHADER_BACKEND	Enum	auto,inprocess,helper,cache-only	auto	0	d3d12-metal,d3d12-replay,dxil-metal,port-factory,port-loader,win32-rt	Execution mode. Choose auto, inprocess, helper (dxil-metald) or cache-only. Cache-only fails on misses and is automatic on iOS and in sealed bundles.
+PORT_SHADER_CACHE	AW2_SHADER_CACHE	Path			0	d3d12-metal,d3d12-replay,dxil-metal,port-factory,port-loader,port-manifest,vulkan-metal,win32-rt	Writable Tier-1 shader cache root for .aw2s libraries and metadata. Set 0 or off to disable disk caching.
+PORT_SHADER_CACHE_FALLBACK		Path			0	d3d12-metal,d3d12-replay,dxil-metal,metal-core,port-factory,port-loader,port-manifest,win32-rt	Read-only Tier-1 shader cache root. Set 0, off or none to disable discovery outside sealed bundles. Explicit manifest paths remain separate.
+PORT_SHADER_CACHE_MEM_MB		U64		512	0	dxil-metal,d3d12-metal	In-memory shader cache budget in MiB (default 512 macOS, 32 iOS).
+PORT_SHADER_COMPILER		Enum	msc,native,prefer-native	native	0	d3d12-metal,d3d12-replay,dxil-metal,port-factory,port-loader,vulkan-metal,win32-rt	Direct3D compiler policy. Use native (default), msc (reference) or prefer-native (opt in to MSC fallback on macOS). Leave unset to inherit a sealed policy.
+PORT_SHADER_FINGERPRINT	AW2_SHADER_FINGERPRINT	String			0	d3d12-metal,d3d12-replay,dxil-metal,metal-core,port-factory,port-loader,win32-rt	Select an exact precompiled shader namespace for cache-only lookup. It must match any explicit compiler policy. Sealed bundles supply their own namespace.
+PORT_SHADER_IMMUTABLE_OPT	AW2_SHADER_IMMUTABLE_OPT	Bool		1	0	d3d12-metal,d3d12-replay	Specialize Metal 4 PSO descriptors (disable validation/reflection/linking, fast math).
+PORT_SHADER_LINEAR		Enum	0,1	0	0	d3d12-metal	Set 1 before startup to compare the MSC linear layout on eligible direct compute dispatches on macOS. Disabled for cache-only execution and export.
+PORT_SHADER_MANIFEST	AW2_SHADER_MANIFEST	Path			0	d3d12-metal,d3d12-replay,dxil-metal,metal-core,port-factory,port-loader,win32-rt	Writable Tier-1 request directory containing records.aw2m and input blobs. Set 0 or off to disable recording.
+PORT_SHADER_MANIFEST_FALLBACK		Path			0	d3d12-metal,d3d12-replay,dxil-metal,port-factory,port-loader,port-manifest	Additional read-only Tier-1 request directory containing records.aw2m. Unset it to exclude this explicit input.
+PORT_SHADER_PROFILE		Enum	,strict,compat,auto,debug-faults,debug_faults	strict	0	d3d12-metal,d3d12-replay,dxil-metal,metal-core,port-factory,port-loader	Native DXIL translation profile: strict (default exact reference semantics), compat/auto (MSC-parity fast math, hardware filtering, auto admission, probed Metal 4.1), or debug-faults.
+PORT_SHADER_PSO_OPT_V2	AW2_SHADER_PSO_OPT_V2	Bool		0	0	d3d12-metal	Refine SM 6.6 pipeline usage from MSC reflection and elide dead TBDR blend reads.
+PORT_SHADER_SELECTION		Path			0	d3d12-metal,d3d12-replay,dxil-metal,port-factory,port-loader,win32-rt	Optional port-shader-selection-v1 file for the exact prefer-native build. Listed recipes require native. Unlisted recipes use MSC. Unset allows all eligible recipes.
+PORT_SHADER_TARGET		String			0	d3d12-metal,d3d12-replay,dxil-metal,port-factory,port-loader,win32-rt	Metal build platform and minimum OS (macos-X.Y, ios-X.Y or ios-simulator-X.Y). Native defaults to macos-27.0. Mixed builds require macOS. Sealed playback uses the recorded target.
+PORT_SHADOW	AW2_SHADOW	String			0	x86-runtime	Shadow differential checker configuration string.
+PORT_SHADOW_TEST_DUMP	AW2_SHADOW_TEST_DUMP	Path			0	x86-runtime	Directory to dump shadow-checker test artifacts.
+PORT_SKIP_UNHANDLED_FILTER	AW2_SKIP_UNHANDLED_FILTER	Bool		0	0	win32-rt	Skip invoking registered SetUnhandledExceptionFilter callbacks.
+PORT_SM66_CS_STAGE_EXACT	AW2_SM66_CS_STAGE_EXACT	Bool		1	0	d3d12-metal	Use zero-salt MSC reflection for exact SM 6.6 compute shader resource usage.
+PORT_SM66_GFX_STAGE_EXACT	AW2_SM66_GFX_STAGE_EXACT	Bool		1	0	d3d12-metal	Use zero-salt MSC reflection for exact SM 6.5/6.6 graphics/mesh stage usage.
+PORT_SM66_HANDLE_KIND_EXACT	AW2_SM66_HANDLE_KIND_EXACT	Bool		0	0	d3d12-metal	Classify SM 6.6 bindless handles by exact SRV/UAV kind.
+PORT_SM66_HANDLE_KIND_V2	AW2_SM66_HANDLE_KIND_V2	Bool		1	0	d3d12-metal	Use zero-salt v2 SM 6.6 bindless handle kind classification.
+PORT_SPLIT_COMPUTE_EXACT	AW2_SPLIT_COMPUTE_EXACT	Bool		1	0	d3d12-metal	Use exact dependency tracking when splitting compute encoders.
+PORT_SPLIT_RES_SOFT_SYNC	AW2_SPLIT_RES_SOFT_SYNC	Bool		1	0	d3d12-metal	Use soft stage sync for split-barrier resource transitions.
+PORT_STAGESYNC_BARRIER_V2	AW2_STAGESYNC_BARRIER_V2	Bool		0	0	d3d12-metal	Experimental v2 stage-sync barrier placement.
+PORT_STALL_MS	AW2_STALL_MS	U64		2000	0	port-loader,win32-rt	Main/render thread stall threshold in milliseconds for stack dump.
+PORT_STEAMCLIENT_DYLIB		Path			0	win32-rt	Override path to Valve's native arm64 steamclient.dylib.
+PORT_STEAM_API_KEY		String			0	port-factory	Optional Steam Web API key for port-acquire --store steam list-owned (alternative to macOS Keychain; never logged).
+PORT_STEAM_BRANCH_PASSWORD		String			0	port-factory	Private beta password passed only to legacy custom download adapters.
+PORT_STEAM_HOME		Path			0	port-factory	Override Steam config/library root directory used by port-acquire --store steam.
+PORT_STEAM_NATIVE		Bool		1	0	win32-rt	Enable dynamic native Apple Silicon steamclient.dylib IPC bridge.
+PORT_STEAM_USER		String			0	port-factory	Optional default Steam account name for port-acquire --store steam (never a password).
+PORT_STEAM_WEB_API_KEY		String			0	port-factory	Optional GetOwnedGames key for store list-owned.
+PORT_STORE_DIR		Path			0	port-factory	Private store profiles and active account metadata.
+PORT_STRICT_HOST_THUNK		Bool		0	0	x86-runtime	Panic immediately when call_va8/call_va8_xmm/call_va8_caught refuses an unregistered host __TEXT target.
+PORT_STUB_BASELINE_JSON		Path			0	win32-rt	Path to a previous runtime stub summary JSON to diff against on exit.
+PORT_STUB_SUMMARY_JSON		Path			0	win32-rt	Path to write a ranked JSON summary of runtime stubs hit during execution.
+PORT_SUBMIT_COALESCE	AW2_SUBMIT_COALESCE	Bool		1	0	d3d12-metal,d3d12-replay,win32-rt	Elide 0-work command-buffer commits and redundant ExecuteCommandLists events.
+PORT_SUBRANGE_UAV_BARRIER	AW2_SUBRANGE_UAV_BARRIER	Bool		1	0	d3d12-metal	Track subresource/subrange UAV barriers instead of whole-resource barriers.
+PORT_SYMBOLS	AW2_SYMBOLS	Path			0	port-loader	Override path or disable (0) symbol table preloading for crash reports.
+PORT_SYNC_CLIPBOARD	AW2_SYNC_CLIPBOARD	Bool		1	0	win32-rt	Synchronize Win32 clipboard with macOS NSPasteboard.
+PORT_TEMPORAL_BACKEND		Enum	,auto,compute,taau,gpu,metalfx,mfx,ane	auto	0	d3d12-metal	Temporal upscaling backend (auto uses GPU-compute port_taau on macOS Apple9 under compat shader profiles to avoid the synchronous ANE preCommit stall and MetalFX Temporal elsewhere; compute forces port_taau; metalfx forces MetalFX Temporal).
+PORT_TEST_GAMEPAD	AW2_TEST_GAMEPAD	Bool		0	0	win32-rt	Gate interactive physical-gamepad integration test.
+PORT_TEST_GAMEPAD_SECS	AW2_TEST_GAMEPAD_SECS	U64		10	0	win32-rt	Duration in seconds for interactive physical-gamepad test.
+PORT_TEST_MOLTENVK		Bool		0	0	port-loader,win32-rt	Enable live MoltenVK Vulkan integration tests.
+PORT_TEST_ZLIB_DLL		Path			0	port-factory	Optional path to zlib1.dll for port-factory scaffold integration tests.
+PORT_TEXTURE_VIEW_POOL		Bool		1	0	d3d12-metal	Back shader-visible D3D12 texture and typed-buffer views with Metal 4 MTLTextureViewPool.
+PORT_TG_COALESCE		Bool		1	0	d3d12-metal	Enable compiler-proven native DXIL compute threadgroup coalescing (default 1; set 0 to disable).
+PORT_THREAD_PRIORITY	AW2_THREAD_PRIORITY	Bool		1	0	win32-rt	Apply Win32 thread priority to macOS pthread QoS mapping.
+PORT_TRACE_EAT	AW2_TRACE_EAT	Bool		0	0	x86-runtime	Trace export-address-table lookup and routing calls.
+PORT_UAV0_CLEAR_OVERLAP	AW2_UAV0_CLEAR_OVERLAP	Bool		1	0	d3d12-metal	Allow non-overlapping clears across UAV-all barriers.
+PORT_UPDATE_URL		String			0	port-factory	HTTPS URL of the ASPF release manifest.
+PORT_UPSCALER		Enum	temporal,spatial,off	temporal	0	d3d12-metal,port-loader,win32-rt	MetalFX upscaler mode: temporal (default, MTL4FXTemporalScaler), spatial (MTL4FXSpatialScaler / 1:1 blit copy, no temporal AA), or off (bilinear compute / 1:1 blit copy, MetalFX disabled).
+PORT_V8_JITLESS	AW2_V8_JITLESS	Bool		0	0	port-loader	Force embedded V8 engines into --jitless mode (no guest RWX JIT).
+PORT_V8_REGFILE	AW2_V8_REGFILE	Bool		1	0	x86-runtime	Enable DF_REGFILE builtin installation and routing for V8 lifts.
+PORT_VORBIS_FLOOR	AW2_VORBIS_FLOOR	Enum	ak,libvorbis	ak	0	wwise-audio	Wwise Vorbis floor synthesis mode: 'ak' or 'libvorbis'.
+PORT_VRAM_MB	AW2_VRAM_MB	U64		0	0	metal-core	Override reported dedicated GPU VRAM in MiB (0 = device default).
+PORT_VSYNC	AW2_VSYNC	Bool		1	0	d3d12-metal	Enable display-synced presentation (0/false/off disables VSync).
+PORT_VS_BUF_DEFER_EXACT	AW2_VS_BUF_DEFER_EXACT	Bool		1	0	d3d12-metal	Defer vertex-buffer transition barriers to exact vertex stage consumption.
+PORT_VULKAN_BACKEND		Enum	auto,native,moltenvk,none,off	auto	0	port-factory,port-loader,win32-rt	Select Vulkan backend for vulkan-1.dll: auto (built-in vulkan-metal unless PORT_VULKAN_DYLIB or a signed MoltenVK package is set), native (built-in vulkan-metal, zero MoltenVK), moltenvk (external ICD dylib), or none/off.
+PORT_VULKAN_DYLIB		Path			0	dxil-metal,port-factory,port-loader,win32-rt	Override path to Vulkan loader or MoltenVK dylib for vulkan-1.dll.
+PORT_VULKAN_MESH_STAGES		Bool		1	0	vulkan-metal	Run Vulkan geometry and tessellation pipelines as Metal 4 object and mesh functions inside the render pass (0 always uses the compute pre-passes).
+PORT_VULKAN_SEALED_STATS		Bool		0	0	d3d12-metal,dxil-metal,port-factory,vulkan-metal	Build the instrumented pipeline-statistics programs into sealed bundles and report pipelineStatisticsQuery when playing one back. Set it in game.toml so that the bundler and the player agree.
+PORT_VULKAN_SHADER_MODE		Enum	off,passthrough,spirv,spirv-required,mixed-msl,mixed-msl-required,direct-msl,direct-msl-required,capture,cache-only	off	0	dxil-metal,port-factory,port-loader,win32-rt	Select Vulkan passthrough, optimized SPIR-V, mixed or direct Metal source, portable capture, or cache-only playback. Required modes, capture and playback reject unsupported batches.
+PORT_VULKAN_SHADER_STORE		Path			0	dxil-metal,port-factory,port-loader,win32-rt	Vulkan capture output directory in capture mode or verified Metal library store directory in cache-only mode.
+PORT_WAIT_DEBUGGER	AW2_WAIT_DEBUGGER	U64		0	0	port-loader	Seconds to pause after PE mapping so tools/lldb.sh can attach by PID.
+PORT_WAIT_SPIN_US	AW2_WAIT_SPIN_US	U64		16	0	win32-rt	Maximum adaptive spin duration in microseconds before parking Win32 wait objects (0 disables spin).
+PORT_WAIT_TRACE		Bool		0	0	win32-rt	Enable bounded per-thread wait-to-wake causality tracing for hitch and stall attribution.
+PORT_WAIT_TRACE_OUT		Path			0	win32-rt	Write structured JSONL wait-to-wake hitch analysis records to this path (implies PORT_WAIT_TRACE=1).
+PORT_WAKE_STATS	AW2_WAKE_STATS	Bool		0	0	win32-rt	Log Win32 wait/wake contention statistics.
+PORT_WINDOW_SIZE	AW2_WINDOW_SIZE	String			0	win32-rt	Override initial Win32 window dimensions as WxH.
+PORT_WORKSPACE		Path			0	port-factory	Development workspace root.
+PORT_WPAD_URL	WPAD_URL	String			0	win32-rt	Override WPAD auto-proxy PAC URL returned by jsproxy.dll!DetectAutoProxyUrl.
+PORT_X86_VERIFY		Path			0	port-factory	Override path to x86_verify helper binary for port-factory verify-x86.
+TRANSLATOR_HOME	AW2_DRIVE_C	Path		~/Translator	0	d3d12-metal,dxil-metal,port-factory,port-loader,port-manifest,win32-rt	Virtual Windows C:\ root directory (alias: AW2_DRIVE_C).
+"#

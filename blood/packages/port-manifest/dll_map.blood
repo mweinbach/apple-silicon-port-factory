@@ -1,0 +1,578 @@
+/// Canonical Windows DLL name mapping and declarative DLL routing tables.
+namespace port_manifest.dll_map
+
+/// True when `symbol` is the canonical `#<decimal>` internal key matching `ordinal`.
+pub fn ordinal_only_key(symbol: str, ordinal: Option<u16>) -> bool {
+    let .Some(number) = port_manifest.strip_prefix_view(symbol, "#") else { return false }
+    let .Some(slot) = ordinal else { return false }
+    if slot == 0 || number.starts_with("0") || number.starts_with("+") {
+        return false
+    }
+    port_manifest.parse_u16_strict(number) == .Some(slot)
+}
+
+/// Map API-set and alias DLL names to the canonical builtin module name that implements them.
+/// Input may be any case, with or without directory components or a `.dll` suffix.
+pub fn canonical_dll(dll: str) -> str {
+    let n = port_manifest.normalize_dll_name(dll)
+    if n.starts_with("api-ms-win-crt-") { return "ucrtbase.dll" }
+    if n.starts_with("api-ms-win-security-dpapi-") || n.starts_with("api-ms-win-core-dpapi-") {
+        return "dpapi.dll"
+    }
+    if n.starts_with("api-ms-win-eventing-tdh-") { return "tdh.dll" }
+    if n.starts_with("api-ms-win-core-registry-")
+        || n.starts_with("api-ms-win-service-")
+        || n.starts_with("api-ms-win-eventing-")
+        || n.starts_with("api-ms-win-security-")
+    {
+        return "advapi32.dll"
+    }
+    if n.starts_with("api-ms-win-core-com-")
+        || n.starts_with("api-ms-win-core-winrt-")
+        || n == "iprop.dll"
+    {
+        return "ole32.dll"
+    }
+    if n.starts_with("api-ms-win-ro-typeresolution-") { return "wintypes.dll" }
+    if n.starts_with("api-ms-win-ro-metadata-") { return "rometadata.dll" }
+    if n.starts_with("api-ms-win-core-version-") { return "version.dll" }
+    if n.starts_with("api-ms-win-shcore-") || n.starts_with("api-ms-win-downlevel-shlwapi-l2-") {
+        return "shcore.dll"
+    }
+    if n.starts_with("api-ms-win-ntuser-") { return "user32.dll" }
+    if n.starts_with("api-ms-win-core-")
+        || n.starts_with("api-ms-win-appmodel-")
+        || n == "lz32.dll"
+    {
+        return "kernel32.dll"
+    }
+    if n.starts_with("ext-ms-win-security-credui-") { return "credui.dll" }
+    if n.starts_with("ext-ms-win-security-cryptui-") { return "cryptui.dll" }
+    if n.starts_with("ext-ms-win-profapi-") { return "profapi.dll" }
+    if n.starts_with("ext-ms-win-ntuser-uicontext-ext-") || n.starts_with("ext-ms-win-gdi-dc-") {
+        return "win32u.dll"
+    }
+    if n.starts_with("ext-ms-win-cluster-resutils-") { return "resutils.dll" }
+    if n.starts_with("ext-ms-win-wer-reporting-") || n.starts_with("ext-ms-win-wer-wct-") {
+        return "wer.dll"
+    }
+    if n.starts_with("ext-ms-win-dxcore-") { return "dxcore.dll" }
+    if n.starts_with("ext-ms-win-dx-d3dkmt-dxcore-") { return n }
+    if n.starts_with("api-ms-win-devices-config-") { return "setupapi.dll" }
+    if n.starts_with("ext-ms-") || n.starts_with("api-ms-") {
+        return match port_manifest.api_sets.host_for_normalized(n) {
+            .Some(host) => canonical_dll(host)
+            .None => n
+        }
+    }
+    if n.starts_with("oo2core_") && n.ends_with(".dll") {
+        return "oo2core_9_win64.dll"
+    }
+    match n {
+        "xaudio2_0.dll"
+        | "xaudio2_1.dll"
+        | "xaudio2_2.dll"
+        | "xaudio2_3.dll"
+        | "xaudio2_4.dll"
+        | "xaudio2_5.dll"
+        | "xaudio2_6.dll"
+        | "xaudio2_7.dll" => "xaudio2_9redist.dll"
+        "mediadecoders.windowsdesktop.dll" => "mediadecoders_windowsdesktop.dll"
+        "cohtml.windowsdesktop.dll" => "cohtml_windowsdesktop.dll"
+        "vulkan-1.dll" | "nvlowlatencyvk.dll" => "vulkan_1.dll"
+        "mono-2.0-bdwgc.dll" | "mono.dll" | "mono-2.0-sgen.dll" => "mono_2_0_bdwgc.dll"
+        "mscoreei.dll" => "mscoree.dll"
+        "clr.dll" => "coreclr.dll"
+        "steam_api.dll" => "steam_api64.dll"
+        "dstoragecore.dll" => "dstorage.dll"
+        "nvapi.dll" => "nvapi64.dll"
+        "_nvngx.dll" | "nvngx_dlssg.dll" | "nvngx_dlssd.dll" => "nvngx_dlss.dll"
+        "libxess_dx12.dll" => "libxess.dll"
+        "fmod64.dll" | "fmodstudio.dll" | "fmodstudio64.dll" => "fmod.dll"
+        "tbb12.dll" | "tbb.dll" => "tbbmalloc.dll"
+        "libzstd.dll" => "zstd.dll"
+        "ffx_fsr3_x64.dll" | "ffx_fsr2_api_x64.dll" | "amd_fidelityfx_dx12.dll" => {
+            "amd_fidelityfx_loader_dx12.dll"
+        }
+        "shfolder.dll" => "shell32.dll"
+        "sensapi.dll" => "winhttp.dll"
+        "wmi.dll" => "advapi32.dll"
+        "rsabase.dll" => "rsaenh.dll"
+        "bcryptprimitives.dll" => "bcrypt.dll"
+        "security.dll" => "secur32.dll"
+        "binkw64.dll" => "bink2w64.dll"
+        "ncryptsslp.dll" => "ncrypt.dll"
+        "x3daudio1_6.dll"
+        | "x3daudio1_5.dll"
+        | "x3daudio1_4.dll"
+        | "x3daudio1_3.dll"
+        | "x3daudio1_2.dll"
+        | "x3daudio1_1.dll"
+        | "x3daudio1_0.dll" => "x3daudio1_7.dll"
+        "xapofx1_4.dll" | "xapofx1_3.dll" | "xapofx1_2.dll" | "xapofx1_1.dll" => "xapofx1_5.dll"
+        "slwga.dll" => "slc.dll"
+        "xactengine2_0.dll"
+        | "xactengine2_1.dll"
+        | "xactengine2_2.dll"
+        | "xactengine2_3.dll"
+        | "xactengine2_4.dll"
+        | "xactengine2_5.dll"
+        | "xactengine2_6.dll"
+        | "xactengine2_7.dll"
+        | "xactengine2_8.dll"
+        | "xactengine2_9.dll"
+        | "xactengine2_10.dll"
+        | "xactengine3_0.dll"
+        | "xactengine3_1.dll"
+        | "xactengine3_2.dll"
+        | "xactengine3_3.dll"
+        | "xactengine3_4.dll"
+        | "xactengine3_5.dll"
+        | "xactengine3_6.dll" => "xactengine3_7.dll"
+        "vcomp.dll"
+        | "vcomp90.dll"
+        | "vcomp100.dll"
+        | "vcomp110.dll"
+        | "vcomp120.dll"
+        | "vcomp140d.dll" => "vcomp140.dll"
+        "msvcp140_1d.dll" => "msvcp140_1.dll"
+        "msvcp140_2d.dll" => "msvcp140_2.dll"
+        "msvcp140_atomic_waitd.dll" => "msvcp140_atomic_wait.dll"
+        "concrt140d.dll" => "concrt140.dll"
+        "dplay.dll" => "dplayx.dll"
+        "samcli.dll" | "logoncli.dll" => "netapi32.dll"
+        "iertutil.dll" => "urlmon.dll"
+        "bthprops.cpl" => "bluetoothapis.dll"
+        "d3d9on12.dll" => "d3d9.dll"
+        "msvideo.dll" => "msvfw32.dll"
+        "wmvcore2.dll" => "wmvcore.dll"
+        "bcp47mrm.dll" => "bcp47langs.dll"
+        "icuin.dll" | "icuuc.dll" => "icu.dll"
+        "sqlite3.dll" => "winsqlite3.dll"
+        "msado28.dll" | "msado60.dll" => "msado15.dll"
+        "wbemcore.dll" => "wbemprox.dll"
+        "vccorlib140d.dll" | "vccorlib140_app.dll" => "vccorlib140.dll"
+        "msvcr70.dll" | "msvcr71.dll" | "msvcrt40.dll" | "msvcrtd.dll" => "msvcrt.dll"
+        "msvcr120_clr0400.dll" => "msvcr120.dll"
+        "msvcrt20.dll" => "crtdll.dll"
+        "npcap.dll" => "wpcap.dll"
+        "jscript9.dll" | "chakracore.dll" => "chakra.dll"
+        "mshtml.tlb" => "mshtml.dll"
+        "winspool.drv" => "winspool_drv.dll"
+        "tzres.dll.mui" => "tzres.dll"
+        "twain_32.dll" => "twaindsm.dll"
+        "imaadp32.acm" => "imaadp32_acm.dll"
+        "msadp32.acm" => "msadp32_acm.dll"
+        "msg711.acm" => "msg711_acm.dll"
+        "msgsm32.acm" => "msgsm32_acm.dll"
+        "l3codeca.acm" => "l3codeca_acm.dll"
+        "l3codecx.ax" => "l3codecx_ax.dll"
+        "ksproxy.ax" => "ksproxy_ax.dll"
+        "windows.applicationmodel.dll" => "windows_applicationmodel.dll"
+        "windows.devices.bluetooth.dll" => "windows_devices_bluetooth.dll"
+        "windows.devices.enumeration.dll" => "windows_devices_enumeration.dll"
+        "windows.devices.radios.dll" => "windows_devices_radios.dll"
+        "windows.devices.usb.dll" => "windows_devices_usb.dll"
+        "windows.gaming.input.dll" => "windows_gaming_input.dll"
+        "windows.gaming.ui.gamebar.dll" => "windows_gaming_ui_gamebar.dll"
+        "windows.globalization.dll" => "windows_globalization.dll"
+        "windows.graphics.dll" => "windows_graphics.dll"
+        "windows.media.dll" => "windows_media.dll"
+        "windows.media.devices.dll" => "windows_media_devices.dll"
+        "windows.media.mediacontrol.dll" => "windows_media_mediacontrol.dll"
+        "windows.media.playback.backgroundmediaplayer.dll" => {
+            "windows_media_playback_backgroundmediaplayer.dll"
+        }
+        "windows.media.playback.mediaplayer.dll" => "windows_media_playback_mediaplayer.dll"
+        "windows.media.speech.dll" => "windows_media_speech.dll"
+        "windows.networking.dll" => "windows_networking.dll"
+        "windows.networking.connectivity.dll" => "windows_networking_connectivity.dll"
+        "windows.networking.hostname.dll" => "windows_networking_hostname.dll"
+        "windows.perception.stub.dll" => "windows_perception_stub.dll"
+        "windows.security.authentication.onlineid.dll" => {
+            "windows_security_authentication_onlineid.dll"
+        }
+        "windows.security.credentials.ui.userconsentverifier.dll" => {
+            "windows_security_credentials_ui_userconsentverifier.dll"
+        }
+        "windows.storage.dll" => "windows_storage.dll"
+        "windows.storage.applicationdata.dll" => "windows_storage_applicationdata.dll"
+        "windows.system.profile.systemid.dll" => "windows_system_profile_systemid.dll"
+        "windows.system.profile.systemmanufacturers.dll" => {
+            "windows_system_profile_systemmanufacturers.dll"
+        }
+        "windows.ui.dll" => "windows_ui.dll"
+        "windows.ui.core.textinput.dll" => "windows_ui_core_textinput.dll"
+        "windows.ui.xaml.dll" => "windows_ui_xaml.dll"
+        "windows.web.dll" => "windows_web.dll"
+        "twinapi.appcore.dll" => "twinapi_appcore.dll"
+        _ => n
+    }
+}
+
+/// Game-dir DLLs replaced by native ARM64 builtins by default (when a builtin exists).
+pub const DEFAULT_BUILTIN_OVERRIDES: [str; 38] = [
+    "d3d12.dll",
+    "d3d12core.dll",
+    "sl.interposer.dll",
+    "eossdk-win64-shipping.dll",
+    "steam_api64.dll",
+    "steam_api.dll",
+    "dstorage.dll",
+    "dstoragecore.dll",
+    "nvapi64.dll",
+    "nvapi.dll",
+    "amd_ags_x64.dll",
+    "nvngx_dlss.dll",
+    "_nvngx.dll",
+    "nvngx_dlssg.dll",
+    "nvngx_dlssd.dll",
+    "libxess.dll",
+    "libxess_dx12.dll",
+    "libxess_dx11.dll",
+    "bink2w64.dll",
+    "mediadecoders.windowsdesktop.dll",
+    "tbb12.dll",
+    "tbb.dll",
+    "tbbmalloc.dll",
+    "lz4.dll",
+    "gameinput.dll",
+    "mscoree.dll",
+    "hostfxr.dll",
+    "coreclr.dll",
+    "mono-2.0-bdwgc.dll",
+    "libcurl.dll",
+    "zlib1.dll",
+    "v8_zlib.dll",
+    "amd_fidelityfx_loader_dx12.dll",
+    "cohtml_icuuc.dll",
+    "xaudio2_9redist.dll",
+    "nri.dll",
+    "nvcloth_x64.dll",
+    "libprotobuf.dll",
+]
+
+priv const EXACT_STRIP: [str; 23] = [
+    "d3d12.dll",
+    "d3d12core.dll",
+    "d3d12sdklayers.dll",
+    "dxcompiler.dll",
+    "dxil.dll",
+    "dstorage.dll",
+    "dstoragecore.dll",
+    "nrd.dll",
+    "nri.dll",
+    "nv_cluster_builder.dll",
+    "nvapi64.dll",
+    "nvcuda.dll",
+    "opencl.dll",
+    "bink2w64.dll",
+    "eossdk-win64-shipping.dll",
+    "xaudio2_9redist.dll",
+    "libcurl.dll",
+    "libprotobuf.dll",
+    "zlib1.dll",
+    "v8_zlib.dll",
+    "nvcloth_x64.dll",
+    "apex_clothing_x64.dll",
+    "apexframework_x64.dll",
+]
+
+priv const PREFIX_STRIP: [str; 7] = [
+    "nvngx_",
+    "sl.",
+    "nvtoolsext",
+    "amd_fidelityfx_",
+    "amd_ags_",
+    "cchromaeditorlibrary",
+    "d3dcompiler_",
+]
+
+/// Routing directive for a single Windows DLL.
+@derive(Eq, Show)
+pub enum DllRoute {
+    /// Serve from a native ARM64 builtin (optionally redirecting to a specific provider DLL).
+    Builtin { provider: Option<str> }
+    /// Load the game-dir PE DLL via x86-runtime if present; fall back to builtin if absent.
+    Guest
+    /// Strictly require loading the game-dir PE DLL; never fall back to a builtin.
+    GuestOnly
+    /// Refuse to load this DLL (emulates module-not-found / disabled feature).
+    Disabled
+    /// Redirect lookup to another DLL name before resolving routing/canonical target.
+    Alias(str)
+}
+
+/// Parse a route string from `game.toml` or `PORT_BUILTIN_OVERRIDES`.
+pub fn DllRoute.parse(raw: str) -> Option<DllRoute> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    if port_manifest.split_once_opt(s, ":") is .Some((prefix, rest)) {
+        let target: view str = std.text.trim_view(rest)
+        if target.is_empty() { return .None }
+        if std.text.eq_ignore_ascii_case(prefix, "builtin") {
+            return .Some(.Builtin { provider: .Some(port_manifest.normalize_dll_name(target)) })
+        }
+        if std.text.eq_ignore_ascii_case(prefix, "alias") {
+            return .Some(.Alias(port_manifest.normalize_dll_name(target)))
+        }
+        return .None
+    }
+    match port_manifest.to_ascii_lower(s) {
+        "builtin" => .Some(.Builtin { provider: .None })
+        "guest" | "pe" | "jit" | "fallback" => .Some(.Guest)
+        "guest-only" | "strict-guest" => .Some(.GuestOnly)
+        "disabled" | "deny" | "block" => .Some(.Disabled)
+        _ => .None
+    }
+}
+
+/// Serialize this route back to its canonical TOML string representation.
+pub fn DllRoute.to_toml_value(r: DllRoute) -> str {
+    match r {
+        .Builtin { provider: .None } => "builtin"
+        .Builtin { provider: .Some(p) } => "builtin:$p"
+        .Guest => "guest"
+        .GuestOnly => "guest-only"
+        .Disabled => "disabled"
+        .Alias(target) => "alias:$target"
+    }
+}
+
+/// Resolved per-DLL routing policy across all configuration layers.
+pub struct DllRoutingTable {
+    priv routes: Map<str, DllRoute>
+    priv force_all_builtins: bool
+    priv disable_all_builtin_overrides: bool
+}
+
+/// Construct the default routing table seeded with `DEFAULT_BUILTIN_OVERRIDES`.
+pub fn DllRoutingTable.new() -> DllRoutingTable {
+    let routes: Map<str, DllRoute> = Map.new()
+    for dll in DEFAULT_BUILTIN_OVERRIDES {
+        routes.insert(dll.clone(), .Builtin { provider: .None })
+    }
+    DllRoutingTable {
+        routes,
+        force_all_builtins: false,
+        disable_all_builtin_overrides: false,
+    }
+}
+
+/// Construct a routing table from defaults plus a legacy `PORT_BUILTIN_OVERRIDES` CSV spec.
+pub fn DllRoutingTable.from_legacy_override_spec(extra: Option<str>) -> DllRoutingTable {
+    let table = DllRoutingTable.new()
+    if extra is .Some(spec) {
+        apply_override_spec(mut table, spec)
+    }
+    table
+}
+
+priv fn apply_override_spec(mut table: DllRoutingTable, spec: str) {
+    let trimmed = spec.trim()
+    if trimmed.is_empty() { return }
+    if trimmed == "0"
+        || std.text.eq_ignore_ascii_case(trimmed, "none")
+        || std.text.eq_ignore_ascii_case(trimmed, "false")
+    {
+        table.disable_all_builtin_overrides = true
+        table.force_all_builtins = false
+        table.routes.retain { _, r => !(r is .Builtin { .. }) }
+        return
+    }
+    if trimmed == "1" || std.text.eq_ignore_ascii_case(trimmed, "all") {
+        table.force_all_builtins = true
+        table.disable_all_builtin_overrides = false
+        table.routes.retain { _, r => !(r is .Guest | .GuestOnly) }
+        return
+    }
+    let parts = trimmed.split(",")
+    for raw_tok in parts {
+        let tok = raw_tok.trim()
+        if tok.is_empty() { continue }
+        if port_manifest.split_once_opt(tok, "=") is .Some((lhs, rhs)) {
+            let dll = port_manifest.normalize_dll_name(std.text.trim_view(lhs))
+            if DllRoute.parse(rhs) is .Some(route) {
+                table.routes.insert(move dll, move route)
+            }
+        } else if port_manifest.strip_prefix_view(tok, "-") is .Some(neg) {
+            let dll = port_manifest.normalize_dll_name(std.text.trim_view(neg))
+            table.routes.insert(move dll, .Guest)
+        } else if port_manifest.strip_prefix_view(tok, "!") is .Some(neg) {
+            let dll = port_manifest.normalize_dll_name(std.text.trim_view(neg))
+            table.routes.insert(move dll, .Guest)
+        } else {
+            let dll = port_manifest.normalize_dll_name(tok)
+            table.routes.insert(move dll, .Builtin { provider: .None })
+        }
+    }
+}
+
+/// Construct a routing table by layering configuration in strict precedence order:
+/// 1. `DEFAULT_BUILTIN_OVERRIDES`
+/// 2. `plugin_defaults`
+/// 3. `manifest.builtin_overrides`
+/// 4. `manifest.middleware` (entries with explicit `mode`)
+/// 5. `manifest.native_modules` (defaults to `Builtin`)
+/// 6. `manifest.dlls`
+/// 7. `env_override`
+pub fn DllRoutingTable.from_manifest(
+    manifest: port_manifest.manifest.GameManifest,
+    plugin_defaults: [(str, str)],
+    env_override: Option<str>,
+) -> DllRoutingTable {
+    let table = DllRoutingTable.new()
+
+    // Layer 1 (custom): plugin defaults
+    for pair in plugin_defaults {
+        if DllRoute.parse(pair.1) is .Some(route) {
+            table.routes.insert(port_manifest.normalize_dll_name(pair.0), move route)
+        }
+    }
+
+    // Layer 2: legacy manifest.builtin_overrides
+    if manifest.builtin_overrides is .Some(spec) {
+        apply_override_spec(mut table, spec)
+    }
+
+    // Layer 3: [middleware.*]
+    let mw_keys = port_manifest.sorted_map_keys(manifest.middleware)
+    for family_id in mw_keys {
+        if manifest.middleware.get_view(family_id) is .Some(sel) {
+            let .Some(route) = sel.mode else { continue }
+            let handled = false
+            if sel.version is .Some(ver) {
+                if port_manifest.middleware.find_version(family_id, ver) is .Some(spec) {
+                    for dll in spec.dlls {
+                        table.routes.insert(dll.clone(), route.clone())
+                    }
+                    handled = true
+                }
+            }
+            if !handled {
+                if port_manifest.middleware.find_family(family_id) is .Some(family) {
+                    let all_dlls = port_manifest.middleware.family_all_dlls(family)
+                    for dll in all_dlls.items_view() {
+                        table.routes.insert(dll.clone(), route.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    // Layer 3.5: [native_modules."<dll>"] defaults to Builtin routing
+    for dll in manifest.native_modules.keys_view() {
+        table.routes.insert(port_manifest.normalize_dll_name(dll), .Builtin { provider: .None })
+    }
+
+    // Layer 4: explicit per-DLL [dlls] overrides
+    for dll in manifest.dlls.keys_view() {
+        if manifest.dlls.get_view(dll) is .Some(route) {
+            table.routes.insert(port_manifest.normalize_dll_name(dll), route.to_owned())
+        }
+    }
+
+    // Layer 5 (highest): environment variable override
+    if env_override is .Some(spec) {
+        apply_override_spec(mut table, spec)
+    }
+
+    table
+}
+
+/// Look up the effective `DllRoute` for `dll_name`.
+pub fn DllRoutingTable.route(table: DllRoutingTable, dll_name: str) -> DllRoute {
+    let norm = port_manifest.normalize_dll_name(dll_name)
+    if table.routes.get_view(norm) is .Some(r) {
+        return r.to_owned()
+    }
+    if table.force_all_builtins {
+        return .Builtin { provider: .None }
+    }
+    .Guest
+}
+
+pub fn DllRoutingTable.is_builtin_override(table: DllRoutingTable, dll_name: str) -> bool {
+    table.route(dll_name) is .Builtin { .. }
+}
+
+pub fn DllRoutingTable.is_disabled(table: DllRoutingTable, dll_name: str) -> bool {
+    table.route(dll_name) is .Disabled
+}
+
+pub fn DllRoutingTable.is_guest_only(table: DllRoutingTable, dll_name: str) -> bool {
+    table.route(dll_name) is .GuestOnly
+}
+
+/// Resolve the canonical target DLL name, following up to 4 `Alias` hops and honoring
+/// `Builtin { provider: .Some(...) }` redirections.
+pub fn DllRoutingTable.resolve_target_dll(table: DllRoutingTable, dll_name: str) -> str {
+    let current = port_manifest.normalize_dll_name(dll_name)
+    for _ in 0..4 {
+        match table.routes.get_view(current) {
+            .Some(.Alias(target)) => current = target.clone()
+            .Some(.Builtin { provider: .Some(p) }) => return canonical_dll(p)
+            _ => break
+        }
+    }
+    if table.routes.get_view(current) is .Some(.Builtin { provider: .Some(p) }) {
+        return canonical_dll(p)
+    }
+    canonical_dll(current)
+}
+
+/// Return all DLLs explicitly routed `Guest` or `GuestOnly` in this table (sorted).
+pub fn DllRoutingTable.guest_protected_dlls(table: DllRoutingTable) -> Set<str> {
+    let raw: Set<str> = Set.new()
+    for k in table.routes.keys_view() {
+        if table.routes.get_view(k) is .Some(.Guest | .GuestOnly) {
+            let _ = raw.insert(k.clone())
+        }
+    }
+    let sorted = port_manifest.sorted_set_items(raw)
+    let out: Set<str> = Set.with_capacity(sorted.len())
+    for k in move sorted {
+        let _ = out.insert(move k)
+    }
+    out
+}
+
+/// Inspect a view of the explicit per-DLL routing map.
+pub fn DllRoutingTable.routes(table: DllRoutingTable) -> view Map<str, DllRoute> from { table } {
+    table.routes
+}
+
+pub fn DllRoutingTable.force_all_builtins(table: DllRoutingTable) -> bool {
+    table.force_all_builtins
+}
+
+pub fn DllRoutingTable.disable_all_builtin_overrides(table: DllRoutingTable) -> bool {
+    table.disable_all_builtin_overrides
+}
+
+/// Decide whether a PC `.dll` file can be safely stripped on Apple Silicon during
+/// bundle storage optimization.
+pub fn DllRoutingTable.should_strip_pc_dll(
+    table: DllRoutingTable,
+    file_name: str,
+    keep_dlls: Set<str>,
+) -> bool {
+    let lower = port_manifest.to_ascii_lower(file_name)
+    if !lower.ends_with(".dll") { return false }
+    if keep_dlls.contains(lower) { return false }
+    for k in keep_dlls.items_view() {
+        if std.text.eq_ignore_ascii_case(k, lower) { return false }
+    }
+    match table.routes.get_view(lower) {
+        .Some(.Guest | .GuestOnly) => return false
+        .Some(.Disabled) => return true
+        _ => {}
+    }
+    for exact in EXACT_STRIP {
+        if lower == exact { return true }
+    }
+    for prefix in PREFIX_STRIP {
+        if lower.starts_with(prefix) { return true }
+    }
+    false
+}

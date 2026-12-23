@@ -1,0 +1,94 @@
+/// Validation helpers for guest-only Windows launch environment entries.
+/// Runtime controls are supplied by the trusted launcher, never by a storefront.
+namespace port_manifest.launch_env
+
+priv fn allows_launch_key(key: str) -> bool {
+    let upper = port_manifest.to_ascii_upper(key)
+    if upper.is_empty() { return false }
+    for i in 0..upper.len() {
+        let c = upper.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' {
+            return false
+        }
+    }
+    if upper.starts_with("PORT_")
+        || upper.starts_with("AW2_")
+        || upper.starts_with("AW2ENV_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("LD_")
+        || upper.starts_with("METAL_")
+        || upper.starts_with("MOLTENVK_")
+        || upper.starts_with("VK_")
+    {
+        return false
+    }
+    match upper {
+        "TRANSLATOR_HOME"
+        | "HOME"
+        | "TMPDIR"
+        | "PATH"
+        | "STEAM_APPID"
+        | "STEAMAPPID"
+        | "STEAMGAMEID" => false
+        _ => true
+    }
+}
+
+/// True when a flag or environment variable name matches the credential/secret vocabulary.
+pub fn secret_name(name: str) -> bool {
+    let lower = port_manifest.to_ascii_lower(name)
+    let compact_buf = std.bytes.Bytes.with_capacity(lower.len())
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if b != '-' && b != '_' {
+            compact_buf.push_byte(b)
+        }
+    }
+    let compact = try { std.bytes.Bytes.into_str(move compact_buf)? } catch { std.Malformed { .. } => lower.clone() }
+    if compact.contains("auth")
+        || compact.contains("token")
+        || compact.contains("password")
+        || compact.contains("secret")
+        || compact.contains("cookie")
+        || compact.contains("credential")
+        || compact.contains("exchangecode")
+        || compact.contains("session")
+        || compact.contains("apikey")
+        || compact.contains("epicuserid")
+        || compact.contains("epicusername")
+        || compact.contains("epicaccountid")
+        || compact.contains("epicdisplayname")
+    {
+        return true
+    }
+    compact.ends_with("sid") || lower.starts_with("sid_")
+}
+
+priv fn count_dots(s: str) -> u64 {
+    let c: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '.' { c += 1 }
+    }
+    c
+}
+
+/// True when `(key, value)` is safe to persist/pass as a guest Windows launch environment entry.
+pub fn safe_env_entry(key: str, value: str) -> bool {
+    if !allows_launch_key(key) || secret_name(key) {
+        return false
+    }
+    if port_manifest.contains_control_char(value) {
+        return false
+    }
+    let parts = std.text.split_whitespace(value)
+    for part in parts {
+        let lower = port_manifest.to_ascii_lower(part)
+        if lower == "bearer"
+            || (lower.starts_with("eyj") && count_dots(part) == 2)
+            || secret_name(part)
+        {
+            return false
+        }
+    }
+    true
+}

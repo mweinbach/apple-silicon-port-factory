@@ -1,0 +1,142 @@
+namespace port_manifest.wine
+
+test "wine parses checked in wine12_exports tsv" {
+    assert FILE == "db/wine12_exports.tsv"
+    assert EXTENSIONS.len() == 15
+    for pair in EXTENSIONS {
+        assert is_marker(pair.1)
+    }
+    assert !is_marker("CreateFileW")
+
+    provide { std.sys.SystemFs } {
+        let raw = std.sys.Fs.read_text("../db/wine12_exports.tsv")?
+        let rows = parse(raw)?
+        assert rows.len() == 4585
+        assert rows[0] == Row {
+            module: "advapi32.dll",
+            dll: "advapi32.dll",
+            key: "CredProfileLoaded",
+            ordinal: .None,
+            route: .Stub { syscall: false, name: .Some("CredProfileLoaded") },
+        }
+        let stubs: u64 = 0
+        let syscalls: u64 = 0
+        let forwards: u64 = 0
+        for r in rows {
+            match r.route {
+                .Stub { syscall, .. } => {
+                    stubs += 1
+                    if syscall { syscalls += 1 }
+                }
+                .Forward { .. } => forwards += 1
+            }
+        }
+        assert stubs + forwards == 4585
+        assert stubs > 0
+        assert forwards > 0
+    }
+}
+
+test "wine parser rejects malformed rows and duplicates" {
+    assert (try parse("")).is_err()
+    assert (try parse("wrong\theader\n")).is_err()
+    let hdr = "module\tsymbol\tordinal\troute\ttarget\n"
+    assert (try parse("${hdr}BadCase.dll\tFoo\t-\tstub\t=\n")).is_err()
+    assert (try parse("${hdr}a.dll\tFoo\t0\tstub\t=\n")).is_err()
+    assert (try parse("${hdr}a.dll\tFoo\t01\tstub\t=\n")).is_err()
+    assert (try parse("${hdr}a.dll\t#5\t6\tstub\t-\n")).is_err()
+    assert (try parse("${hdr}kernel32.dll\tFoo\t-\tsyscall\t=\n")).is_err()
+    assert (try parse("${hdr}a.dll\tFoo\t-\ta.dll\t=\n")).is_err()
+    assert (try parse("${hdr}a.dll\tFoo\t-\tstub\t=\na.dll\tFoo\t-\tstub\t=\n")).is_err()
+    assert (try parse("${hdr}a.dll\tFoo\t7\tstub\t=\na.dll\tBar\t7\tstub\t=\n")).is_err()
+    assert (try parse("${hdr}a.dll\tFoo\t-\tstub\t=\textra\n")).is_err()
+
+    let ok_tsv = "${hdr}ntdll.dll\tNtDemo\t-\tsyscall\t=\nwindows.storage.dll\t#4\t4\tstub\t-\nkernel32.dll\tFwd\t-\tntdll.dll\tNtDemo\nkernel32.dll\tNative\t-\tstub\t=\n"
+    let rows = parse(ok_tsv)?
+    assert rows.len() == 4
+    assert rows[1].dll == "windows_storage.dll"
+    assert rows[1].route == .Stub { syscall: false, name: .None }
+
+    let added = additions(
+        rows,
+        { dll, key => if dll == "kernel32.dll" && key == "Native" { .Some(999u64) } else { .None } },
+        { idx => 100 + idx },
+    )
+    assert added.len() == 3
+    assert added[0].0.key == "NtDemo" && added[0].1 == 100
+    assert added[1].0.key == "#4" && added[1].1 == 101
+    assert added[2].0.key == "Fwd" && added[2].1 == 100
+}
+
+namespace port_manifest.launch_env
+
+test "launch env filters secrets and unsafe keys" {
+    assert secret_name("AUTH_TOKEN")
+    assert secret_name("epic-account-id")
+    assert secret_name("user_sid")
+    assert secret_name("sid_123")
+    assert secret_name("api_key")
+    assert !secret_name("GAME_LOCALE")
+
+    assert safe_env_entry("GAME_LOCALE", "en-US")
+    assert !safe_env_entry("", "x")
+    assert !safe_env_entry("BAD.KEY", "x")
+    assert !safe_env_entry("PORT_AOT", "1")
+    assert !safe_env_entry("AW2_FOO", "1")
+    assert !safe_env_entry("DYLD_INSERT_LIBRARIES", "/x.dylib")
+    assert !safe_env_entry("PATH", "/usr/bin")
+    assert !safe_env_entry("STEAM_APPID", "123")
+    assert !safe_env_entry("MY_SECRET", "123")
+    assert !safe_env_entry("FOO", "line1\nline2")
+    assert !safe_env_entry("FOO", "Bearer abc")
+    assert !safe_env_entry("FOO", "eyJhbGciOiJIUzI1NiJ9.payload.sig")
+    assert !safe_env_entry("FOO", "-authticket=123")
+}
+
+namespace port_manifest.bundle_paths
+
+priv fn lookup_pair(pairs: [(str, str)], key: str) -> Option<str> {
+    for p in pairs {
+        if p.0 == key { return .Some(p.1.clone()) }
+    }
+    .None
+}
+
+test "bundle paths parse bundle id and compute runtime paths" {
+    let plist = "<plist><dict><key>CFBundleIdentifier</key>\n  <string>com.example.Demo-App</string></dict></plist>"
+    assert parse_bundle_id(plist, "com.fallback") == "com.example.Demo-App"
+    assert parse_bundle_id("<plist></plist>", "com.fallback") == "com.fallback"
+    assert parse_bundle_id("<key>CFBundleIdentifier</key><string>..</string>", "com.fallback") == "com.fallback"
+    assert parse_bundle_id("<key>CFBundleIdentifier</key><string>nodot</string>", "com.fallback") == "com.fallback"
+    assert parse_bundle_id("<key>CFBundleIdentifier</key><string>bad/id</string>", "com.fallback") == "com.fallback"
+
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/Users/alice")
+        std.sys.Env.Test.set("AW2_SHADER_CACHE", "/var/cache/shaders")
+        std.sys.Fs.make_dir_all("/Game.app/Contents")?
+        std.sys.write_text("/Game.app/Contents/Info.plist", plist)?
+
+        let paths = runtime_paths("/Game.app/Contents", "com.fallback")
+        assert paths.len() == 10
+        assert lookup_pair(paths, "TRANSLATOR_HOME")
+            == .Some("/Users/alice/Library/Application Support/PortFactory/Containers/com.example.Demo-App/drive_c")
+        assert lookup_pair(paths, "AW2_DRIVE_C")
+            == .Some("/Users/alice/Library/Application Support/PortFactory/Containers/com.example.Demo-App/drive_c")
+        assert lookup_pair(paths, "PORT_SHADER_CACHE") == .Some("/var/cache/shaders")
+        assert lookup_pair(paths, "AW2_SHADER_CACHE") == .Some("/var/cache/shaders")
+        assert lookup_pair(paths, "PORT_AOT_FALLBACK_DIR") == .Some("/Game.app/Contents/Resources/AotCache")
+        assert lookup_pair(paths, "PORT_PSO_MANIFEST_FALLBACK") == .Some("/Game.app/Contents/Resources/ShaderCache/pso/pso_manifest")
+
+        std.sys.Fs.make_dir_all("/repo/target/release")?
+        std.sys.Fs.write("/repo/Cargo.toml", b"[workspace]\n")?
+        assert development_output_for_exe("/repo/target/release/runner") == .Some("/repo/out")
+        assert development_output_for_exe("/other/bin/runner").is_none()
+
+        // Relative HOME falls back to temp dir (via TMPDIR).
+        std.sys.Env.Test.set("HOME", "relative/home")
+        std.sys.Env.Test.set("TMPDIR", "/tmp/sandbox")
+        let rel_paths = runtime_paths_from_plist("/Game.app/Contents", "com.fallback", "")
+        assert lookup_pair(rel_paths, "TRANSLATOR_HOME")
+            == .Some("/tmp/sandbox/PortFactory/Containers/com.fallback/drive_c")
+    }
+}

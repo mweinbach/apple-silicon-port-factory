@@ -1,0 +1,326 @@
+/// Multi-version Windows game middleware catalog and DLL detection helpers.
+///
+/// Describes common middleware families shipped alongside Windows x86-64 games,
+/// their version-specific DLL filenames, canonical builtin mapping targets, and
+/// default execution policies (`Builtin`, `Guest`, or `Disabled`).
+namespace port_manifest.middleware
+
+/// Default loading policy for a middleware family when no manifest or env override is set.
+@derive(Copy, Eq, Show)
+pub enum DefaultDllMode {
+    /// Prefer the runtime's native ARM64 builtin implementation over a game-dir PE DLL.
+    Builtin
+    /// Prefer the game's own shipping PE DLL via x86-runtime (builtin acts as fallback only).
+    Guest
+    /// Block loading the DLL entirely unless explicitly re-enabled.
+    Disabled
+}
+
+pub fn DefaultDllMode.as_str(mode: DefaultDllMode) -> str {
+    match mode {
+        .Builtin => "builtin"
+        .Guest => "guest"
+        .Disabled => "disabled"
+    }
+}
+
+pub fn DefaultDllMode.to_dll_route(mode: DefaultDllMode) -> port_manifest.dll_map.DllRoute {
+    match mode {
+        .Builtin => .Builtin { provider: .None }
+        .Guest => .Guest
+        .Disabled => .Disabled
+    }
+}
+
+/// Specification for one major/minor version of a middleware family.
+@derive(Eq, Show)
+pub struct MiddlewareVersionSpec {
+    pub version: str
+    pub dlls: Vec<str>
+    pub canonical_builtins: Vec<(str, str)>
+    pub version_tag: Option<u32>
+    pub notes: str
+}
+
+/// Catalog entry for a middleware family (potentially spanning multiple ABI versions).
+@derive(Eq, Show)
+pub struct MiddlewareFamily {
+    pub id: str
+    pub display_name: str
+    pub default_mode: DefaultDllMode
+    pub default_version: str
+    pub versions: Vec<MiddlewareVersionSpec>
+}
+
+/// Result of detecting a middleware family from a list of imported or bundled DLLs.
+@derive(Eq, Show)
+pub struct DetectedMiddleware {
+    pub family: MiddlewareFamily
+    pub version: MiddlewareVersionSpec
+    pub matched_dlls: Vec<str>
+}
+
+/// Number of middleware families in the catalog.
+pub fn family_count() -> u64 {
+    FAMILY_COUNT
+}
+
+priv fn parse_mode(s: str) -> DefaultDllMode {
+    match s {
+        "Builtin" => .Builtin
+        "Disabled" => .Disabled
+        _ => .Guest
+    }
+}
+
+priv fn parse_pairs(s: str) -> Vec<(str, str)> {
+    if s.is_empty() { return [] }
+    let out: Vec<(str, str)> = []
+    let items = port_manifest.split_csv_owned(s)
+    for item in items {
+        if port_manifest.split_once_opt(item, "=") is .Some((a, b)) {
+            out.push((a.to_owned(), b.to_owned()))
+        }
+    }
+    out
+}
+
+/// Return the full multi-version middleware catalog in canonical order.
+pub fn catalog() -> Vec<MiddlewareFamily> {
+    let out: Vec<MiddlewareFamily> = Vec.with_capacity(FAMILY_COUNT)
+    port_manifest.for_each_line(CATALOG_TSV) { line =>
+        let at: u64 = 0
+        let tag = port_manifest.tsv_next_field(line, mut at)
+        if tag == "F" {
+            let id = port_manifest.tsv_next_field(line, mut at).to_owned()
+            let display_name = port_manifest.tsv_next_field(line, mut at).to_owned()
+            let mode_s = port_manifest.tsv_next_field(line, mut at)
+            let default_version = port_manifest.tsv_next_field(line, mut at).to_owned()
+            out.push(MiddlewareFamily {
+                id,
+                display_name,
+                default_mode: parse_mode(mode_s),
+                default_version,
+                versions: [],
+            })
+        } else if tag == "V" && out.len() > 0 {
+            let version = port_manifest.tsv_next_field(line, mut at).to_owned()
+            let dlls_s = port_manifest.tsv_next_field(line, mut at)
+            let cb_s = port_manifest.tsv_next_field(line, mut at)
+            let vtag_s = port_manifest.tsv_next_field(line, mut at)
+            let notes = port_manifest.tsv_next_field(line, mut at).to_owned()
+            let vtag: Option<u32> = if vtag_s.is_empty() { .None } else { port_manifest.parse_u32_strict(vtag_s) }
+            let last = out.len() - 1
+            out[last].versions.push(MiddlewareVersionSpec {
+                version,
+                dlls: port_manifest.split_csv_owned(dlls_s),
+                canonical_builtins: parse_pairs(cb_s),
+                version_tag: vtag,
+                notes,
+            })
+        }
+    }
+    out
+}
+
+/// Look up a middleware family by its ID (case-insensitive).
+pub fn find_family(id: str) -> Option<MiddlewareFamily> {
+    let trimmed = id.trim()
+    let cat = catalog()
+    for fam in cat {
+        if std.text.eq_ignore_ascii_case(fam.id, trimmed) {
+            return .Some(fam.clone())
+        }
+    }
+    .None
+}
+
+priv fn version_matches_prefix(spec_ver: str, ver_lower: str, dot_prefix: str) -> bool {
+    let sv = port_manifest.to_ascii_lower(spec_ver)
+    if sv.starts_with(dot_prefix) {
+        return true
+    }
+    if port_manifest.strip_suffix_view(sv, ".x") is .Some(wild_base) {
+        if ver_lower == wild_base || ver_lower.starts_with("$wild_base.") {
+            return true
+        }
+    }
+    ver_lower.starts_with("$sv.")
+}
+
+/// Look up a specific version within a middleware family.
+///
+/// Supports `"auto"` (or empty), exact case-insensitive matches, major-version
+/// prefix matches (preferring `family.default_version`), and `.x` wildcards.
+pub fn find_version(family_id: str, version: str) -> Option<MiddlewareVersionSpec> {
+    let .Some(family) = find_family(family_id) else { return .None }
+    let ver = version.trim()
+    if ver.is_empty() || std.text.eq_ignore_ascii_case(ver, "auto") {
+        for v in family.versions {
+            if std.text.eq_ignore_ascii_case(v.version, family.default_version) {
+                return .Some(v.clone())
+            }
+        }
+        return family.versions.get_cloned(0)
+    }
+
+    // 1. Exact case-insensitive match.
+    for v in family.versions {
+        if std.text.eq_ignore_ascii_case(v.version, ver) {
+            return .Some(v.clone())
+        }
+    }
+
+    let ver_lower = port_manifest.to_ascii_lower(ver)
+    let dot_prefix = "$ver_lower."
+
+    // 2. Prefer `default_version` if it matches the prefix.
+    for v in family.versions {
+        if std.text.eq_ignore_ascii_case(v.version, family.default_version)
+            && version_matches_prefix(v.version, ver_lower, dot_prefix)
+        {
+            return .Some(v.clone())
+        }
+    }
+
+    // 3. First version matching prefix/wildcard.
+    for v in family.versions {
+        if version_matches_prefix(v.version, ver_lower, dot_prefix) {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+/// Return all unique DLL filenames across all versions of `family`, sorted lexicographically.
+pub fn family_all_dlls(family: MiddlewareFamily) -> Set<str> {
+    let raw: Set<str> = Set.new()
+    for v in family.versions {
+        for dll in v.dlls {
+            let _ = raw.insert(dll.clone())
+        }
+    }
+    let sorted = port_manifest.sorted_set_items(raw)
+    let out: Set<str> = Set.with_capacity(sorted.len())
+    for dll in move sorted {
+        let _ = out.insert(move dll)
+    }
+    out
+}
+
+priv fn list_contains_str(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle { return true }
+    }
+    false
+}
+
+/// Look up the `(family, version)` owning `dll`.
+///
+/// Prefers the most specific version (fewest DLLs in its spec), breaking ties
+/// by `family.default_version` and then catalog order.
+pub fn find_by_dll(dll: str) -> Option<(MiddlewareFamily, MiddlewareVersionSpec)> {
+    let norm = port_manifest.normalize_dll_name(dll)
+    let cat = catalog()
+    for family in cat {
+        let best_idx: Option<u64> = .None
+        for i in 0..family.versions.len() {
+            if !list_contains_str(family.versions[i].dlls, norm) {
+                continue
+            }
+            match best_idx {
+                .None => best_idx = .Some(i)
+                .Some(pi) => {
+                    let prev_len = family.versions[pi].dlls.len()
+                    let cur_len = family.versions[i].dlls.len()
+                    if cur_len < prev_len {
+                        best_idx = .Some(i)
+                    } else if cur_len == prev_len
+                        && std.text.eq_ignore_ascii_case(family.versions[i].version, family.default_version)
+                        && !std.text.eq_ignore_ascii_case(family.versions[pi].version, family.default_version)
+                    {
+                        best_idx = .Some(i)
+                    }
+                }
+            }
+        }
+        if best_idx is .Some(bi) {
+            return .Some((family.clone(), family.versions[bi].clone()))
+        }
+    }
+    .None
+}
+
+/// Detect middleware families and their most specific matching versions from a slice
+/// of DLL filenames, returning results sorted deterministically by `family.id`.
+pub fn detect_middleware_from_dlls(dlls: [str]) -> Vec<DetectedMiddleware> {
+    let norm_set: Set<str> = Set.new()
+    for d in dlls {
+        let n = port_manifest.normalize_dll_name(d)
+        if !n.is_empty() {
+            let _ = norm_set.insert(move n)
+        }
+    }
+    let normalized = port_manifest.sorted_set_items(norm_set)
+    let cat = catalog()
+    let out: Vec<DetectedMiddleware> = []
+
+    for family in cat {
+        let best_idx: Option<u64> = .None
+        let best_matched: Vec<str> = []
+        for i in 0..family.versions.len() {
+            let matched: Vec<str> = []
+            for d in normalized {
+                if list_contains_str(family.versions[i].dlls, d) {
+                    matched.push(d.clone())
+                }
+            }
+            if matched.is_empty() { continue }
+            match best_idx {
+                .None => {
+                    best_idx = .Some(i)
+                    best_matched = move matched
+                }
+                .Some(pi) => {
+                    let better = if matched.len() != best_matched.len() {
+                        matched.len() > best_matched.len()
+                    } else if family.versions[i].dlls.len() != family.versions[pi].dlls.len() {
+                        family.versions[i].dlls.len() < family.versions[pi].dlls.len()
+                    } else {
+                        std.text.eq_ignore_ascii_case(family.versions[i].version, family.default_version)
+                            && !std.text.eq_ignore_ascii_case(family.versions[pi].version, family.default_version)
+                    }
+                    if better {
+                        best_idx = .Some(i)
+                        best_matched = move matched
+                    }
+                }
+            }
+        }
+        if best_idx is .Some(bi) {
+            out.push(DetectedMiddleware {
+                family: family.clone(),
+                version: family.versions[bi].clone(),
+                matched_dlls: move best_matched,
+            })
+        }
+    }
+
+    out.sort_by { a, b => std.text.cmp(a.family.id, b.family.id) }
+    out
+}
+
+/// Generate clean `[middleware.<family>]` TOML snippets for detected middleware.
+pub fn suggest_game_toml_middleware(detected: [DetectedMiddleware]) -> str {
+    let out = ""
+    for i in 0..detected.len() {
+        if i > 0 { out.push("\n") }
+        let item = detected[i]
+        let joined = std.text.join(item.matched_dlls, ", ")
+        out.push("# ${item.family.display_name} (matched: $joined)\n")
+        out.push("[middleware.${item.family.id}]\n")
+        out.push("version = \"${item.version.version}\"\n")
+        out.push("mode = \"${item.family.default_mode.as_str()}\"\n")
+    }
+    out
+}

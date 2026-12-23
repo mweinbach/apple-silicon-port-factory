@@ -1,0 +1,280 @@
+namespace port_manifest.manifest
+
+test "manifest parses all checked in repo game manifests" {
+    provide { std.sys.SystemFs } {
+        let aw2 = GameManifest.load_file("../games/alan-wake-2/game.toml")?
+        assert aw2.id == .Some("alan-wake-2")
+        assert aw2.name == .Some("Alan Wake 2")
+        assert aw2.exe == .Some("AlanWake2.exe")
+        assert aw2.win_dir == .Some("C:\\Games\\AlanWake2")
+        assert aw2.log_name == .Some("AlanWake2.log")
+        assert aw2.computer_name == .Some("AW2PORT")
+        assert aw2.preferred_base_retry == .Some(true)
+        assert aw2.v8_jitless == .Some(true)
+        assert aw2.legacy_remedy_migration == .Some(true)
+        assert aw2.split_args() == ["-epicuserid=Default-Epic-User"]
+        assert aw2.storage.archive_repacker == .Some("aw2-data")
+        assert aw2.storage.archive_dir == .Some("data_pack2")
+        assert aw2.storage.keep_dlls.contains("NRD.dll")
+        assert aw2.storage.keep_dlls.contains("PhysX3_x64.dll")
+        assert aw2.ios_seed_files == [("ios-renderer.ini", "AppData/Local/Remedy/AlanWake2/renderer.ini")]
+        let keep = aw2.effective_keep_dlls()
+        assert keep.contains("nrd.dll")
+        assert keep.contains("physx3_x64.dll")
+        assert keep.contains("pxfoundation_x64.dll")
+
+        let ow = GameManifest.load_file("../games/overwatch/game.toml")?
+        assert ow.id == .Some("overwatch")
+        assert ow.exe == .Some("Overwatch.exe")
+        assert ow.steam_app_id == .Some("2357570")
+        assert ow.preferred_base_retry == .Some(false)
+        assert ow.v8_jitless == .Some(false)
+        assert ow.legacy_remedy_migration == .Some(false)
+
+        let sm2 = GameManifest.load_file("../games/spider-man-2/game.toml")?
+        assert sm2.id == .Some("spider-man-2")
+        assert sm2.exe == .Some("Spider-Man2.exe")
+        assert sm2.v8_jitless == .Some(true)
+        assert sm2.knobs.len() == 6
+        assert sm2.knobs.get_cloned("PORT_D3D11") == .Some("0")
+        assert sm2.knobs.get_cloned("PORT_GPU_VENDOR") == .Some("nvidia")
+        assert sm2.knobs.get_cloned("PORT_CS_IMPLICIT_UAV_BARRIER") == .Some("1")
+        assert port_manifest.knobs.validate_manifest_knobs(sm2.knobs).is_empty()
+
+        let tpl = GameManifest.load_file("../games/_template/game.toml")?
+        assert tpl.id == .Some("my-game")
+        assert tpl.name == .Some("My Game")
+        assert tpl.exe == .Some("MyGame.exe")
+        assert tpl.win_dir == .Some("C:\\Games\\MyGame")
+
+        // Verify directory scan over ../games matches all 4 manifests and round-trips to_toml.
+        let entries = std.sys.Fs.list("../games")?
+        let checked: u64 = 0
+        for entry in entries {
+            let mp = std.path.join(std.path.join("../games", entry.name), "game.toml")
+            if !port_manifest.is_regular_file(mp) { continue }
+            let m = GameManifest.load_file(mp)?
+            if entry.name != "_template" {
+                assert m.id == .Some(entry.name.clone())
+                assert m.exe is .Some(e) && !e.is_empty()
+                if entry.name != "alan-wake-2" {
+                    assert m.legacy_remedy_migration != .Some(true)
+                }
+            }
+            assert port_manifest.knobs.validate_manifest_knobs(m.knobs).is_empty()
+            assert GameManifest.parse(m.to_toml()) == m
+            checked += 1
+        }
+        assert checked == 4
+    }
+}
+
+test "manifest parses multiline arrays and compact middleware" {
+    let src = r#"[app]
+id = "sample"
+name = "Sample Game"
+
+[middleware]
+physx = "4.1:guest"
+fmod = "1.10:builtin:fmod.dll"
+nrd = "guest-only"
+oodle = "8"
+
+[dlls]
+"custom_foo.dll" = "alias:bar.dll"
+nrd.dll = "guest"
+
+[storage]
+keep_dlls = [
+    "NRD.dll", # inline comment
+    "PhysX_64.dll",
+    'oo2core_8_win64.dll',
+]
+"#
+    let m = GameManifest.parse(src)
+    assert m.middleware_version("physx") == .Some("4.1")
+    assert m.middleware.get_cloned("physx") == .Some(MiddlewareSelection { version: .Some("4.1"), mode: .Some(.Guest) })
+    assert m.middleware_version("fmod") == .Some("1.10")
+    assert m.middleware.get_cloned("fmod") == .Some(MiddlewareSelection {
+        version: .Some("1.10"),
+        mode: .Some(.Builtin { provider: .Some("fmod.dll") }),
+    })
+    assert m.middleware_version("nrd").is_none()
+    assert m.middleware.get_cloned("nrd") == .Some(MiddlewareSelection { version: .None, mode: .Some(.GuestOnly) })
+    assert m.middleware_version("oodle") == .Some("8")
+    assert m.middleware.get_cloned("oodle") == .Some(MiddlewareSelection { version: .Some("8"), mode: .None })
+    assert m.dlls.get_cloned("custom_foo.dll") == .Some(.Alias("bar.dll"))
+    assert m.dlls.get_cloned("nrd.dll") == .Some(.Guest)
+    assert m.storage.keep_dlls == ["NRD.dll", "PhysX_64.dll", "oo2core_8_win64.dll"]
+
+    let eff = m.effective_keep_dlls()
+    assert eff.contains("physx_64.dll")
+    assert eff.contains("physxcommon_64.dll")
+    assert eff.contains("physxcooking_64.dll")
+    assert eff.contains("physxfoundation_64.dll")
+    assert eff.contains("nrd.dll")
+    assert eff.contains("oo2core_8_win64.dll")
+}
+
+test "manifest to_toml roundtrip and native export abi classification" {
+    let original = GameManifest.new()
+    original.id = .Some("roundtrip-test")
+    original.name = .Some("Roundtrip \"Game\"")
+    original.exe = .Some("Game.exe")
+    original.win_dir = .Some("C:\\Games\\Roundtrip")
+    original.log_name = .Some("Game.log")
+    original.log_dir = .Some("Logs/Game")
+    original.computer_name = .Some("WIN64PORT")
+    original.store = .Some("steam")
+    original.app_id = .Some("999999")
+    original.steam_app_id = .Some("999999")
+    original.working_dir = .Some("Binaries/Win64")
+    original.launch_env.insert("GameLocale", "en-US")
+    original.launch_env.insert("Game.Locale", "quoted")
+    original.builtin_overrides = .Some("-bink2w64.dll,steam_api64.dll")
+    original.aot_dylibs = .Some("foo.dylib")
+    original.aot_dir = .Some("aot-cache")
+    original.preferred_base_retry = .Some(true)
+    original.v8_jitless = .Some(false)
+    original.legacy_remedy_migration = .Some(false)
+    original.upscaler = .Some(.Spatial)
+    original.args = .Some("-lang \"en US\" -flag=1")
+    original.bundled_plugins = ["plugins/ext.pyd", "native/addon.node"]
+    original.plugin_dirs = ["plugins", "controls"]
+    original.cpu = CpuManifestConfig { mode: .Some(.Cap), max_cores: .Some(16) }
+    original.storage = StorageManifestConfig {
+        keep_dlls: ["NRD.dll", "PhysX3_x64.dll"],
+        archive_repacker: .Some("custom-repacker"),
+        archive_dir: .Some("paks"),
+    }
+    original.ios_seed_files = [("ios.ini", "AppData/Local/Test/ios.ini")]
+    original.knobs.insert("PORT_METALFX", "0")
+    original.knobs.insert("PORT_VRAM_MB", "8192")
+    original.dlls.insert("nrd.dll", .Guest)
+    original.dlls.insert("old_xinput.dll", .Alias("xinput1_4.dll"))
+    original.dlls.insert("custom_vid.dll", .Builtin { provider: .Some("bink2w64.dll") })
+    original.dlls.insert("telemetry.dll", .Disabled)
+    original.middleware.insert("physx", MiddlewareSelection { version: .Some("3.4"), mode: .Some(.GuestOnly) })
+    original.middleware.insert("fmod", MiddlewareSelection { version: .Some("2.02"), mode: .Some(.Guest) })
+
+    let nm = NativeModuleSpec { path: "native/libexample_host.dylib" }
+    nm.exports.insert("ExampleAdd", NativeExportSpec.intptr8("ExampleAdd"))
+    nm.exports.insert("ExampleFill", NativeExportSpec.intptr8("c_example_fill"))
+    let .Some(narrow) = NativeExportSpec.parse_target("c_narrow(i8, u16, bool) -> i32") else { assert false; return }
+    nm.exports.insert("ExampleNarrow", move narrow)
+    nm.exports.insert("ExampleFloat", NativeExportSpec {
+        symbol: "c_scale",
+        abi: .Unsupported("(u32, f32, f64) -> f64"),
+    })
+    original.native_modules.insert("example_host.dll", move nm)
+
+    let serialized = original.to_toml()
+    let reparsed = GameManifest.parse(serialized)
+    assert reparsed == original
+    assert reparsed.split_args() == ["-lang", "en US", "-flag=1"]
+
+    let routing = reparsed.routing_table([], .None)
+    assert routing.is_builtin_override("example_host.dll")
+
+    let bad_sigs: [str; 7] = [
+        "check(long) -> int",
+        "check(ulong) -> int",
+        "check(int) -> long",
+        "check(wchar) -> u16",
+        "check(wchar_t) -> u16",
+        "check(char) -> int",
+        "check(Bool) -> int",
+    ]
+    for sig in bad_sigs {
+        assert NativeExportSpec.parse_target(sig) is .Some(sp) && sp.abi is .Unsupported(_)
+    }
+
+    let .Some(win_bool) = NativeExportSpec.parse_target("check(BOOL, bool, _Bool, BOOLEAN) -> i32") else {
+        assert false
+        return
+    }
+    match win_bool.abi {
+        .IntPtr8 { param_norms, .. } => {
+            assert param_norms[0] == .Wide
+            assert param_norms[0].normalize(0x100) == 0x100
+            assert param_norms[1] == .Bool
+            assert param_norms[1].normalize(0x102) == 1
+            assert param_norms[1].normalize(0x100) == 0
+            assert param_norms[2] == .Bool
+            assert param_norms[3] == .ZeroExt8
+            assert param_norms[3].normalize(0xDEAD_0002) == 2
+        }
+        .Unsupported(_) => assert false
+    }
+    assert NativeIntNorm.SignExt8.normalize(0x80) == 0xFFFF_FFFF_FFFF_FF80
+    assert NativeIntNorm.SignExt16.normalize(0x8001) == 0xFFFF_FFFF_FFFF_8001
+    assert NativeIntNorm.ZeroExt16.normalize(0xDEAD_BEEF) == 0xBEEF
+    assert NativeExportSpec.parse_target("check(const wchar_t *, long *) -> i32") is .Some(sp)
+        && sp.abi is .IntPtr8 { .. }
+}
+
+test "manifest parses knobs section types" {
+    let src = "[app]\nid = \"knobs-test\"\n\n[knobs]\nPORT_METALFX = false\nPORT_JIT_RAS = true\nPORT_VRAM_MB = 8192\nPORT_AUDIO_RATE = \"48000\"\nAW2_DLL_AOT = \"1\"\n"
+    let m = GameManifest.parse(src)
+    assert m.knobs.get_cloned("PORT_METALFX") == .Some("0")
+    assert m.knobs.get_cloned("PORT_JIT_RAS") == .Some("1")
+    assert m.knobs.get_cloned("PORT_VRAM_MB") == .Some("8192")
+    assert m.knobs.get_cloned("PORT_AUDIO_RATE") == .Some("48000")
+    assert m.knobs.get_cloned("AW2_DLL_AOT") == .Some("1")
+    assert port_manifest.knobs.validate_manifest_knobs(m.knobs).is_empty()
+}
+
+test "manifest parses cpu section modes and max cores" {
+    let p_cores = GameManifest.parse("[app]\nid = \"cpu-pcores\"\n\n[cpu]\nmode = \"p_cores\"\nmax_cores = 16\n")
+    assert p_cores.cpu.mode == .Some(.PCores)
+    assert p_cores.cpu.max_cores == .Some(16)
+    assert GameManifest.parse(p_cores.to_toml()).cpu == p_cores.cpu
+
+    let all = GameManifest.parse("[cpu]\nmode = \"all\"\n")
+    assert all.cpu.mode == .Some(.All)
+    assert all.cpu.max_cores.is_none()
+
+    let cap = GameManifest.parse("[cpu]\nmode = \"cap\"\nmax_cores = 12\n")
+    assert cap.cpu.mode == .Some(.Cap)
+    assert cap.cpu.max_cores == .Some(12)
+
+    let bad = GameManifest.parse("[cpu]\nmode = \"bogus\"\nmax_cores = 0\n")
+    assert bad.cpu.mode.is_none()
+    assert bad.cpu.max_cores.is_none()
+}
+
+test "manifest parses runtime upscaler modes and roundtrips" {
+    let cases: [(str, UpscalerMode); 3] = [
+        ("temporal", .Temporal),
+        ("SPATIAL", .Spatial),
+        ("off", .Off),
+    ]
+    for c in cases {
+        let m = GameManifest.parse("[app]\nid = \"upscaler-test\"\n\n[runtime]\nupscaler = \"${c.0}\"\n")
+        assert m.upscaler == .Some(c.1)
+        assert GameManifest.parse(m.to_toml()).upscaler == .Some(c.1)
+    }
+    assert UpscalerMode.default_mode() == .Temporal
+    assert UpscalerMode.parse("invalid").is_none()
+    assert GameManifest.parse("[runtime]\nupscaler = \"bogus\"\n").upscaler.is_none()
+    assert UpscalerMode.from_legacy_flags(LegacyUpscalerFlags { metalfx: true, temporal: true }) == .Temporal
+    assert UpscalerMode.from_legacy_flags(LegacyUpscalerFlags { metalfx: true, temporal: false }) == .Spatial
+    assert UpscalerMode.from_legacy_flags(LegacyUpscalerFlags { metalfx: false, temporal: true }) == .Off
+    assert UpscalerMode.from_legacy_flags(LegacyUpscalerFlags { metalfx: false, temporal: false }) == .Off
+}
+
+test "manifest discover_path and bundled_game_dir with memfs" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/app/Contents/MacOS")?
+        std.sys.Fs.make_dir_all("/app/Contents/Resources/Game")?
+        std.sys.Fs.write("/app/Contents/Resources/game.toml", b"[app]\nid = \"demo\"\n")?
+        std.sys.Fs.write("/app/Contents/Resources/Game/data.bin", b"ok")?
+        assert GameManifest.discover_path(.None, .Some("/app/Contents/MacOS/runner"))
+            == .Some("/app/Contents/MacOS/../Resources/game.toml")
+        assert GameManifest.bundled_game_dir("/app/Contents/MacOS/runner")
+            == .Some("/app/Contents/MacOS/../Resources/Game")
+        std.sys.Env.Test.set("PORT_MANIFEST", "/app/Contents/Resources/game.toml")
+        assert GameManifest.discover_path(.None, .None) == .Some("/app/Contents/Resources/game.toml")
+        assert GameManifest.discover_path(.Some("/missing.toml"), .None).is_none()
+    }
+}

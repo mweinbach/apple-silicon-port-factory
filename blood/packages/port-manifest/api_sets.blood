@@ -1,0 +1,45 @@
+/// Shared Windows v6 API-set contract data for offline import resolution and
+/// the guest process environment block. Adapted from Wine 11.23
+/// `dlls/apisetschema/apisetschema.spec` and verified against Wine 12.0-rc2.
+/// Copyright the Wine project authors. LGPL-2.1-or-later.
+namespace port_manifest.api_sets
+
+/// Number of entries in the embedded Windows v6 API-set table.
+pub fn count() -> u64 {
+    ENTRY_COUNT
+}
+
+/// Visit every `(contract, host)` entry in sorted contract-prefix order.
+/// An empty `host` records an absent implementation in the namespace.
+pub fn for_each(f: (str, str) -> ()) {
+    port_manifest.for_each_line(APISET_TSV) { line =>
+        let tab = std.text.find_byte_in(line, 0, line.len(), '\t')
+        let contract: view str = line[0..tab]
+        let host: view str = if tab < line.len() { line[tab + 1..line.len()] } else { line[line.len()..line.len()] }
+        f(contract.to_owned(), host.to_owned())
+    }
+}
+
+/// Return all `(contract, host)` entries as an owned vector.
+pub fn entries() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(ENTRY_COUNT)
+    for_each { contract, host =>
+        out.push((contract.clone(), host.clone()))
+    }
+    out
+}
+
+/// Match normalized contract names as the v6 resolver does, ignoring only the
+/// final numeric revision. Empty hosts return `.None`.
+pub fn host_for_normalized(name: str) -> Option<str> {
+    let stem: view str = port_manifest.strip_suffix_view(name, ".dll") ?? name[0..name.len()]
+    let .Some(dash) = port_manifest.rfind_byte(stem, 0, stem.len(), '-') else { return .None }
+    let rev: view str = stem[dash + 1..stem.len()]
+    if !port_manifest.is_ascii_digits(rev) { return .None }
+    let key: view str = stem[0..dash]
+    let .Some(line) = port_manifest.tsv_find_line_by_dash_prefix(APISET_TSV, key) else { return .None }
+    let tab = std.text.find_byte_in(line, 0, line.len(), '\t')
+    if tab + 1 >= line.len() { return .None }
+    let host: view str = line[tab + 1..line.len()]
+    .Some(host.to_owned())
+}

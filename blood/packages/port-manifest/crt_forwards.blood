@@ -1,0 +1,88 @@
+/// Win64 forwards for MSVCRT and the Visual C++ 2005 through 2012 runtimes.
+///
+/// The versioned CRTs have different state, layouts, and entry points. Share
+/// reviewed calls from the Wine 12.0-rc2 `msvcr{80,90,100,110}.spec` files with
+/// the VC12 implementation (`msvcr120.dll`).
+namespace port_manifest.crt_forwards
+
+/// Target DLL implementing shared versioned CRT exports.
+pub const TARGET: str = "msvcr120.dll"
+
+priv fn version_bit(dll: str) -> u8 {
+    match dll {
+        "msvcr80.dll" => 0b0001
+        "msvcr90.dll" => 0b0010
+        "msvcr100.dll" => 0b0100
+        "msvcr110.dll" => 0b1000
+        _ => 0
+    }
+}
+
+/// Number of legacy `msvcrt.dll` -> `ucrtbase.dll` compatibility symbols.
+pub fn msvcrt_compat_count() -> u64 {
+    MSVCRT_COMPAT_COUNT
+}
+
+/// Number of shared `msvcr{80,90,100,110}` -> `msvcr120.dll` symbol rows.
+pub fn shared_count() -> u64 {
+    SHARED_COUNT
+}
+
+/// Return all legacy `msvcrt.dll` compatibility symbol names in sorted order.
+pub fn msvcrt_compat() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(MSVCRT_COMPAT_COUNT)
+    port_manifest.for_each_line(MSVCRT_COMPAT_TSV) { line =>
+        out.push(line.clone())
+    }
+    out
+}
+
+/// Return all `(symbol, version_mask)` rows of the shared VC8–VC11 table in sorted order.
+pub fn shared_entries() -> Vec<(str, u8)> {
+    let out: Vec<(str, u8)> = Vec.with_capacity(SHARED_COUNT)
+    port_manifest.for_each_line(SHARED_TSV) { line =>
+        let tab = std.text.find_byte_in(line, 0, line.len(), '\t')
+        let sym: view str = line[0..tab]
+        let mask_str: view str = if tab + 1 <= line.len() { line[tab + 1..line.len()] } else { line[0..0] }
+        let mask = port_manifest.parse_u8_strict(mask_str) ?? 0
+        out.push((sym.to_owned(), mask))
+    }
+    out
+}
+
+/// Resolve only reviewed name forwards, after the direct export lookup.
+pub fn provider(canonical_dll: str, name: str) -> Option<str> {
+    if canonical_dll == "msvcrt.dll" {
+        if port_manifest.tsv_find_line_by_key(MSVCRT_COMPAT_TSV, name).is_some() {
+            return .Some("ucrtbase.dll")
+        }
+        return .None
+    }
+    let bit = version_bit(canonical_dll)
+    if bit == 0 { return .None }
+    let .Some(line) = port_manifest.tsv_find_line_by_key(SHARED_TSV, name) else { return .None }
+    let tab = std.text.find_byte_in(line, 0, line.len(), '\t')
+    if tab + 1 >= line.len() { return .None }
+    let mask_str: view str = line[tab + 1..line.len()]
+    let mask = port_manifest.parse_u8_strict(mask_str) ?? 0
+    if (mask & bit) != 0 { .Some(TARGET) } else { .None }
+}
+
+/// Enumerate the forwarded export names for the loader's synthetic PE export directory.
+pub fn names(canonical_dll: str) -> Vec<str> {
+    let bit = version_bit(canonical_dll)
+    if bit == 0 { return [] }
+    let out: Vec<str> = []
+    port_manifest.for_each_line(SHARED_TSV) { line =>
+        let tab = std.text.find_byte_in(line, 0, line.len(), '\t')
+        if tab + 1 < line.len() {
+            let mask_str: view str = line[tab + 1..line.len()]
+            let mask = port_manifest.parse_u8_strict(mask_str) ?? 0
+            if (mask & bit) != 0 {
+                let sym: view str = line[0..tab]
+                out.push(sym.to_owned())
+            }
+        }
+    }
+    out
+}

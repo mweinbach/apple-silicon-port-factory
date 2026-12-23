@@ -1,0 +1,61 @@
+/// Name forwards for the standalone D3DX SDK releases.
+///
+/// Derived from Wine 12.0-rc2 `dlls/d3dx{9,10,11}_*/` (LGPL-2.1-or-later).
+/// Each table contains only names shared with the version 43 implementation,
+/// together with the first supported SDK.
+namespace port_manifest.d3dx_forwards
+
+/// Number of entries in the D3DX9 forward table.
+pub fn d3dx9_count() -> u64 { D3DX9_COUNT }
+
+/// Number of entries in the D3DX10 forward table.
+pub fn d3dx10_count() -> u64 { D3DX10_COUNT }
+
+/// Number of entries in the D3DX11 forward table.
+pub fn d3dx11_count() -> u64 { D3DX11_COUNT }
+
+priv fn target_table(dll: str) -> Option<(str, u8, str)> {
+    if !dll.starts_with("d3dx") { return .None }
+    let .Some(stem) = port_manifest.strip_suffix_view(dll, ".dll") else { return .None }
+    let .Some((family, suffix)) = port_manifest.split_once_opt(stem, "_") else { return .None }
+    if suffix.len() != 2 { return .None }
+    let .Some(sdk) = port_manifest.parse_u8_strict(suffix) else { return .None }
+    if family == "d3dx9" && sdk >= 24 && sdk <= 42 {
+        return .Some(("d3dx9_43.dll", sdk, D3DX9_TSV))
+    }
+    if family == "d3dx10" && sdk >= 33 && sdk <= 42 {
+        return .Some(("d3dx10_43.dll", sdk, D3DX10_TSV))
+    }
+    if family == "d3dx11" && sdk == 42 {
+        return .Some(("d3dx11_43.dll", sdk, D3DX11_TSV))
+    }
+    .None
+}
+
+/// Resolve a single import from a normalized DLL name.
+pub fn provider(dll: str, name: str) -> Option<str> {
+    let .Some((target, sdk, tsv)) = target_table(dll) else { return .None }
+    let .Some(line) = port_manifest.tsv_find_line_by_key(tsv, name) else { return .None }
+    let tab = std.text.find_byte_in(line, 0, line.len(), '\t')
+    if tab + 1 >= line.len() { return .None }
+    let first_str: view str = line[tab + 1..line.len()]
+    let .Some(first) = port_manifest.parse_u8_strict(first_str) else { return .None }
+    if sdk >= first { .Some(target) } else { .None }
+}
+
+/// Enumerate the `(target_dll, symbol)` forwards when building a synthetic PE export directory.
+pub fn names(dll: str) -> Vec<(str, str)> {
+    let .Some((target, sdk, tsv)) = target_table(dll) else { return [] }
+    let out: Vec<(str, str)> = []
+    port_manifest.for_each_line(tsv) { line =>
+        let tab = std.text.find_byte_in(line, 0, line.len(), '\t')
+        if tab + 1 < line.len() {
+            let first_str: view str = line[tab + 1..line.len()]
+            if port_manifest.parse_u8_strict(first_str) is .Some(first) && sdk >= first {
+                let sym: view str = line[0..tab]
+                out.push((target.clone(), sym.to_owned()))
+            }
+        }
+    }
+    out
+}

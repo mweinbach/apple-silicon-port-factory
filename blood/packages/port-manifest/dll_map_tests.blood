@@ -1,0 +1,353 @@
+namespace port_manifest.dll_map
+
+test "normalize dll name matches pe_image" {
+    assert port_manifest.normalize_dll_name("KERNEL32") == "kernel32.dll"
+    assert port_manifest.normalize_dll_name("C:\\Windows\\System32\\User32.DLL") == "user32.dll"
+    assert port_manifest.normalize_dll_name("/opt/bin/Foo.") == "foo"
+    assert port_manifest.normalize_dll_name("winspool.drv") == "winspool.drv"
+    assert port_manifest.normalize_dll_name("") == ".dll"
+}
+
+test "ordinal keys require matching slot and canonical decimal" {
+    assert ordinal_only_key("#179", .Some(179))
+    assert !ordinal_only_key("#179", .None)
+    assert !ordinal_only_key("#179", .Some(178))
+    assert !ordinal_only_key("#0", .Some(0))
+    let bad: [str; 6] = ["179", "#0179", "#+179", "#179x", "#", "#65536"]
+    for spelling in bad {
+        assert !ordinal_only_key(spelling, .Some(179))
+    }
+}
+
+test "canonical dll api sets and middleware parity" {
+    assert canonical_dll("api-ms-win-crt-runtime-l1-1-0.dll") == "ucrtbase.dll"
+    assert canonical_dll("api-ms-win-core-registry-l1-1-0.dll") == "advapi32.dll"
+    assert canonical_dll("api-ms-win-service-core-l1-1-0.dll") == "advapi32.dll"
+    assert canonical_dll("api-ms-win-eventing-provider-l1-1-0.dll") == "advapi32.dll"
+    assert canonical_dll("api-ms-win-security-base-l1-1-0.dll") == "advapi32.dll"
+    assert canonical_dll("api-ms-win-core-com-l1-1-0.dll") == "ole32.dll"
+    assert canonical_dll("api-ms-win-core-winrt-l1-1-0.dll") == "ole32.dll"
+    assert canonical_dll("api-ms-win-core-version-l1-1-0.dll") == "version.dll"
+    assert canonical_dll("api-ms-win-shcore-scaling-l1-1-1.dll") == "shcore.dll"
+    assert canonical_dll("api-ms-win-shcore-stream-l1-1-0") == "shcore.dll"
+    assert canonical_dll("SHCORE") == "shcore.dll"
+    assert canonical_dll("api-ms-win-downlevel-shlwapi-l2-1-0") == "shcore.dll"
+    assert canonical_dll("api-ms-win-core-synch-l1-2-0.dll") == "kernel32.dll"
+    assert canonical_dll("api-ms-win-appmodel-runtime-l1-1-0.dll") == "kernel32.dll"
+    assert canonical_dll("KernelBase.dll") == "kernelbase.dll"
+    assert canonical_dll("PSAPI.DLL") == "psapi.dll"
+    assert canonical_dll("ext-ms-win-ntuser-window-l1-1-0.dll") == "user32.dll"
+    assert canonical_dll("ext-ms-win-ntuser-window-l99-1-0.dll") == "ext-ms-win-ntuser-window-l99-1-0.dll"
+    assert canonical_dll("api-ms-win-devices-config-l1-1-1.dll") == "setupapi.dll"
+    assert canonical_dll("cfgmgr32.dll") == "cfgmgr32.dll"
+    assert canonical_dll("ext-ms-win-gaming-xinput-l1-1-0") == "xinputuap.dll"
+    assert canonical_dll("EXT-MS-WIN-GDI-GDIPLUS-L1-1-3.DLL") == "gdiplus.dll"
+    assert canonical_dll("ext-ms-win-dx-dinput8-l1-1-0") == "dinput8.dll"
+    assert canonical_dll("api-ms-win-mm-misc-l1-1-0") == "winmm.dll"
+    assert canonical_dll("api-ms-win-deprecated-apis-advapi-l1-1-0") == "api-ms-win-deprecated-apis-advapi-l1-1-0.dll"
+    assert canonical_dll("xinput1_3.dll") == "xinput1_3.dll"
+    assert canonical_dll("xinput9_1_0.dll") == "xinput9_1_0.dll"
+    assert canonical_dll("xaudio2_7.dll") == "xaudio2_9redist.dll"
+    for dll in ["xaudio2_8.dll", "xaudio2_9.dll", "wsock32.dll", "odbccu32.dll"] {
+        assert canonical_dll(port_manifest.to_ascii_upper(dll)) == dll
+    }
+    assert canonical_dll("MediaDecoders.WindowsDesktop.dll") == "mediadecoders_windowsdesktop.dll"
+    assert canonical_dll("cohtml.WindowsDesktop.dll") == "cohtml_windowsdesktop.dll"
+    assert canonical_dll("vulkan-1.dll") == "vulkan_1.dll"
+    assert canonical_dll("nvlowlatencyvk.dll") == "vulkan_1.dll"
+    assert canonical_dll("d3dcompiler_43.dll") == "d3dcompiler_43.dll"
+    assert canonical_dll("mono-2.0-bdwgc.dll") == "mono_2_0_bdwgc.dll"
+    assert canonical_dll("mscoreei.dll") == "mscoree.dll"
+    assert canonical_dll("clr.dll") == "coreclr.dll"
+    assert canonical_dll("steam_api.dll") == "steam_api64.dll"
+    assert canonical_dll("dstoragecore.dll") == "dstorage.dll"
+    assert canonical_dll("nvapi.dll") == "nvapi64.dll"
+    assert canonical_dll("_nvngx.dll") == "nvngx_dlss.dll"
+    assert canonical_dll("nvngx_dlssg.dll") == "nvngx_dlss.dll"
+    assert canonical_dll("libxess_dx12.dll") == "libxess.dll"
+    assert canonical_dll("fmodstudio64.dll") == "fmod.dll"
+    assert canonical_dll("oo2core_7_win64.dll") == "oo2core_9_win64.dll"
+    assert canonical_dll("tbb12.dll") == "tbbmalloc.dll"
+    assert canonical_dll("libzstd.dll") == "zstd.dll"
+    assert canonical_dll("ffx_fsr3_x64.dll") == "amd_fidelityfx_loader_dx12.dll"
+    assert canonical_dll("security.dll") == "secur32.dll"
+    assert canonical_dll("binkw64.dll") == "bink2w64.dll"
+    assert canonical_dll("api-ms-win-security-dpapi-l1-1-0.dll") == "dpapi.dll"
+    assert canonical_dll("api-ms-win-core-dpapi-l1-1-0.dll") == "dpapi.dll"
+    assert canonical_dll("ext-ms-win-security-credui-l1-1-0.dll") == "credui.dll"
+    assert canonical_dll("ext-ms-win-security-cryptui-l1-1-0.dll") == "cryptui.dll"
+    assert canonical_dll("ncryptsslp.dll") == "ncrypt.dll"
+    assert canonical_dll("slwga.dll") == "slc.dll"
+    for ver in 0u64..=6 {
+        assert canonical_dll("x3daudio1_$ver.dll") == "x3daudio1_7.dll"
+        assert canonical_dll("xactengine3_$ver.dll") == "xactengine3_7.dll"
+        assert canonical_dll("xaudio2_$ver.dll") == "xaudio2_9redist.dll"
+    }
+    for ver in 1u64..=4 {
+        assert canonical_dll("xapofx1_$ver.dll") == "xapofx1_5.dll"
+    }
+    for ver in 24u64..=42 {
+        assert canonical_dll("D3DX9_$ver") == "d3dx9_$ver.dll"
+    }
+    for ver in 33u64..=42 {
+        assert canonical_dll("d3dx10_$ver.dll") == "d3dx10_$ver.dll"
+        assert canonical_dll("D3DCompiler_$ver") == "d3dcompiler_$ver.dll"
+    }
+    for ver in 0u64..=10 {
+        assert canonical_dll("xactengine2_$ver.dll") == "xactengine3_7.dll"
+    }
+    for v in ["vcomp.dll", "vcomp90.dll", "vcomp100.dll", "vcomp110.dll", "vcomp120.dll", "vcomp140d.dll"] {
+        assert canonical_dll(v) == "vcomp140.dll"
+    }
+    assert canonical_dll("msvcp140_1d.dll") == "msvcp140_1.dll"
+    assert canonical_dll("msvcp140_2d.dll") == "msvcp140_2.dll"
+    assert canonical_dll("msvcp140_atomic_waitd.dll") == "msvcp140_atomic_wait.dll"
+    assert canonical_dll("concrt140d.dll") == "concrt140.dll"
+    assert canonical_dll("dplay.dll") == "dplayx.dll"
+    for net in ["samcli.dll", "logoncli.dll"] {
+        assert canonical_dll(net) == "netapi32.dll"
+    }
+    for msvcr in ["msvcr80.dll", "msvcr90.dll", "msvcr100.dll", "msvcr110.dll"] {
+        assert canonical_dll(msvcr) == msvcr
+    }
+    for msvcr in ["msvcr70.dll", "msvcr71.dll", "msvcrt40.dll", "msvcrtd.dll"] {
+        assert canonical_dll(msvcr) == "msvcrt.dll"
+    }
+    assert canonical_dll("msvcr120_clr0400.dll") == "msvcr120.dll"
+    assert canonical_dll("msvcrt20.dll") == "crtdll.dll"
+    assert canonical_dll("bthprops.cpl") == "bluetoothapis.dll"
+    assert canonical_dll("winspool.drv") == "winspool_drv.dll"
+    assert canonical_dll("mshtml.tlb") == "mshtml.dll"
+    assert canonical_dll("tzres.dll.mui") == "tzres.dll"
+    assert canonical_dll("twain_32.dll") == "twaindsm.dll"
+    assert canonical_dll("ext-ms-win-dxcore-l1-1-0.dll") == "dxcore.dll"
+    assert canonical_dll("ext-ms-win-dx-d3dkmt-dxcore-l1-1-0.dll") == "ext-ms-win-dx-d3dkmt-dxcore-l1-1-0.dll"
+    assert canonical_dll("ext-ms-win-dx-d3dkmt-dxcore-l1-1-5.dll") == "ext-ms-win-dx-d3dkmt-dxcore-l1-1-5.dll"
+    assert canonical_dll("api-ms-win-eventing-tdh-l1-1-0.dll") == "tdh.dll"
+    assert canonical_dll("api-ms-win-ro-typeresolution-l1-1-0.dll") == "wintypes.dll"
+    assert canonical_dll("api-ms-win-ro-metadata-l1-1-0.dll") == "rometadata.dll"
+    assert canonical_dll("ext-ms-win-cluster-resutils-l1-1-3.dll") == "resutils.dll"
+    assert canonical_dll("ext-ms-win-wer-reporting-l1-1-0.dll") == "wer.dll"
+    assert canonical_dll("ext-ms-win-wer-wct-l1-1-0.dll") == "wer.dll"
+    assert canonical_dll("ext-ms-win-ntuser-uicontext-ext-l1-1-0.dll") == "win32u.dll"
+    assert canonical_dll("ext-ms-win-gdi-dc-l1-2-0.dll") == "win32u.dll"
+    assert canonical_dll("ext-ms-win-profapi-basicprofile-l1-1-0.dll") == "profapi.dll"
+    assert canonical_dll("ext-ms-win-shell-comctl32-da-l1-1-0") == "comctl32.dll"
+    assert canonical_dll("ext-ms-win-wrp-sfc-l1-1-0") == "sfc.dll"
+    assert canonical_dll("windows.gaming.input.dll") == "windows_gaming_input.dll"
+    assert canonical_dll("windows.storage.dll") == "windows_storage.dll"
+    assert canonical_dll("twinapi.appcore.dll") == "twinapi_appcore.dll"
+    assert canonical_dll("ext-ms-win-shell-directory-l1-1-0.dll") == "windows_storage.dll"
+    for pair in [
+        ("imaadp32.acm", "imaadp32_acm.dll"),
+        ("msadp32.acm", "msadp32_acm.dll"),
+        ("msg711.acm", "msg711_acm.dll"),
+        ("msgsm32.acm", "msgsm32_acm.dll"),
+        ("l3codeca.acm", "l3codeca_acm.dll"),
+        ("l3codecx.ax", "l3codecx_ax.dll"),
+        ("ksproxy.ax", "ksproxy_ax.dll"),
+    ] {
+        assert canonical_dll(pair.0) == pair.1
+        assert canonical_dll(pair.1) == pair.1
+    }
+    assert canonical_dll("iertutil.dll") == "urlmon.dll"
+    assert canonical_dll("d3d9on12.dll") == "d3d9.dll"
+    assert canonical_dll("msvideo.dll") == "msvfw32.dll"
+    assert canonical_dll("wmvcore2.dll") == "wmvcore.dll"
+    assert canonical_dll("shfolder.dll") == "shell32.dll"
+    assert canonical_dll("lz32.dll") == "kernel32.dll"
+    assert canonical_dll("iprop.dll") == "ole32.dll"
+    assert canonical_dll("bcp47mrm.dll") == "bcp47langs.dll"
+    assert canonical_dll("rsabase.dll") == "rsaenh.dll"
+    assert canonical_dll("icuin.dll") == "icu.dll"
+    assert canonical_dll("icuuc.dll") == "icu.dll"
+    assert canonical_dll("sqlite3.dll") == "winsqlite3.dll"
+    assert canonical_dll("msado28.dll") == "msado15.dll"
+    assert canonical_dll("msado60.dll") == "msado15.dll"
+    assert canonical_dll("wmi.dll") == "advapi32.dll"
+    assert canonical_dll("wbemcore.dll") == "wbemprox.dll"
+    assert canonical_dll("vccorlib140d.dll") == "vccorlib140.dll"
+    assert canonical_dll("vccorlib140_app.dll") == "vccorlib140.dll"
+    assert canonical_dll("npcap.dll") == "wpcap.dll"
+    assert canonical_dll("jscript9.dll") == "chakra.dll"
+    assert canonical_dll("chakracore.dll") == "chakra.dll"
+    assert canonical_dll("sensapi.dll") == "winhttp.dll"
+    assert canonical_dll("bcryptprimitives.dll") == "bcrypt.dll"
+}
+
+test "dll route parse and roundtrip" {
+    let cases: [(str, DllRoute, str); 12] = [
+        ("builtin", .Builtin { provider: .None }, "builtin"),
+        ("builtin:Bink2W64.dll", .Builtin { provider: .Some("bink2w64.dll") }, "builtin:bink2w64.dll"),
+        ("guest", .Guest, "guest"),
+        ("pe", .Guest, "guest"),
+        ("jit", .Guest, "guest"),
+        ("fallback", .Guest, "guest"),
+        ("guest-only", .GuestOnly, "guest-only"),
+        ("strict-guest", .GuestOnly, "guest-only"),
+        ("disabled", .Disabled, "disabled"),
+        ("deny", .Disabled, "disabled"),
+        ("block", .Disabled, "disabled"),
+        ("alias:XAudio2_9Redist.dll", .Alias("xaudio2_9redist.dll"), "alias:xaudio2_9redist.dll"),
+    ]
+    for c in cases {
+        let .Some(parsed) = DllRoute.parse(c.0) else {
+            assert false
+            break
+        }
+        assert parsed == c.1
+        assert parsed.to_toml_value() == c.2
+        assert DllRoute.parse(parsed.to_toml_value()) == .Some(c.1.clone())
+    }
+    assert DllRoute.parse("").is_none()
+    assert DllRoute.parse("builtin:").is_none()
+    assert DllRoute.parse("alias:").is_none()
+    assert DllRoute.parse("unknown").is_none()
+}
+
+test "routing table precedence and features" {
+    let toml = r#"[runtime]
+builtin_overrides = "-bink2w64.dll,custom_legacy.dll"
+
+[middleware.physx]
+version = "3.4"
+mode = "guest-only"
+
+[middleware.xess]
+mode = "disabled"
+
+[dlls]
+"libxess.dll" = "builtin"
+"physx3_x64.dll" = "guest"
+"my_hop1.dll" = "alias:my_hop2.dll"
+"my_hop2.dll" = "alias:my_hop3.dll"
+"my_hop3.dll" = "builtin:d3dcompiler_46.dll"
+"#
+    let manifest = port_manifest.manifest.GameManifest.parse(toml)
+    let plugin_defaults: [(str, str); 2] = [
+        ("plugin_only.dll", "builtin"),
+        ("custom_legacy.dll", "disabled"),
+    ]
+
+    let t = DllRoutingTable.from_manifest(manifest, plugin_defaults, .None)
+    assert t.is_builtin_override("plugin_only.dll")
+    assert t.is_builtin_override("custom_legacy.dll")
+    assert !t.is_disabled("custom_legacy.dll")
+    assert !t.is_builtin_override("bink2w64.dll")
+    assert t.route("bink2w64.dll") == .Guest
+    assert t.is_guest_only("physx3common_x64.dll")
+    assert !t.is_guest_only("physx3_x64.dll")
+    assert t.route("physx3_x64.dll") == .Guest
+    assert t.is_builtin_override("libxess.dll")
+    assert t.is_disabled("libxess_dx12.dll")
+    assert t.is_disabled("libxess_dx11.dll")
+    assert t.resolve_target_dll("my_hop1.dll") == "d3dcompiler_46.dll"
+
+    let t_env = DllRoutingTable.from_manifest(
+        manifest,
+        plugin_defaults,
+        .Some("bink2w64.dll,libxess.dll=disabled,!custom_legacy.dll,my_alias.dll=alias:nvapi.dll"),
+    )
+    assert t_env.is_builtin_override("bink2w64.dll")
+    assert t_env.is_disabled("libxess.dll")
+    assert !t_env.is_builtin_override("custom_legacy.dll")
+    assert t_env.resolve_target_dll("my_alias.dll") == "nvapi64.dll"
+
+    let t_zero = DllRoutingTable.from_manifest(manifest, plugin_defaults, .Some("0"))
+    assert t_zero.disable_all_builtin_overrides()
+    assert !t_zero.is_builtin_override("steam_api64.dll")
+    assert !t_zero.is_builtin_override("libxess.dll")
+
+    let t_all = DllRoutingTable.from_manifest(manifest, plugin_defaults, .Some("all"))
+    assert t_all.force_all_builtins()
+    assert t_all.is_builtin_override("physx3_x64.dll")
+    assert t_all.is_builtin_override("anything_random.dll")
+}
+
+test "should strip pc dll parity and routing integration" {
+    let empty: Set<str> = Set.new()
+    let default_table = DllRoutingTable.new()
+    assert DEFAULT_BUILTIN_OVERRIDES.len() == 38
+    assert default_table.is_builtin_override("d3d12.dll")
+    assert default_table.is_builtin_override("d3d12core.dll")
+    assert default_table.should_strip_pc_dll("D3D12Core.dll", empty)
+    assert default_table.should_strip_pc_dll("nvngx_dlss.dll", empty)
+    assert default_table.should_strip_pc_dll("NRD.dll", empty)
+    assert !default_table.should_strip_pc_dll("PhysX3_x64.dll", empty)
+    assert !default_table.should_strip_pc_dll("readme.txt", empty)
+
+    let m = port_manifest.manifest.GameManifest.parse("[dlls]\n\"nrd.dll\" = \"guest\"\n\"custom_unused.dll\" = \"disabled\"\n")
+    let t = m.routing_table([], .None)
+    assert !t.should_strip_pc_dll("NRD.dll", empty)
+    assert t.should_strip_pc_dll("custom_unused.dll", empty)
+
+    let keep: Set<str> = Set.new()
+    let _ = keep.insert("d3d12core.dll")
+    let _ = keep.insert("custom_unused.dll")
+    assert !t.should_strip_pc_dll("D3D12Core.dll", keep)
+    assert !t.should_strip_pc_dll("custom_unused.dll", keep)
+}
+
+test "default builtin overrides never stub decompressors or physx" {
+    for dll in DEFAULT_BUILTIN_OVERRIDES {
+        let lc = port_manifest.to_ascii_lower(dll)
+        assert !lc.starts_with("oo2core")
+            && !lc.starts_with("zstd")
+            && !lc.starts_with("libzstd")
+            && !lc.starts_with("physx")
+            && lc != "nrd.dll"
+    }
+}
+
+test "canonical dll dotted winrt and legacy override spec" {
+    let dotted_pairs: [(str, str); 30] = [
+        ("windows.devices.bluetooth.dll", "windows_devices_bluetooth.dll"),
+        ("windows.devices.enumeration.dll", "windows_devices_enumeration.dll"),
+        ("windows.devices.radios.dll", "windows_devices_radios.dll"),
+        ("windows.devices.usb.dll", "windows_devices_usb.dll"),
+        ("windows.media.dll", "windows_media.dll"),
+        ("windows.media.devices.dll", "windows_media_devices.dll"),
+        ("windows.media.mediacontrol.dll", "windows_media_mediacontrol.dll"),
+        ("windows.media.playback.backgroundmediaplayer.dll", "windows_media_playback_backgroundmediaplayer.dll"),
+        ("windows.media.playback.mediaplayer.dll", "windows_media_playback_mediaplayer.dll"),
+        ("windows.media.speech.dll", "windows_media_speech.dll"),
+        ("windows.networking.dll", "windows_networking.dll"),
+        ("windows.networking.connectivity.dll", "windows_networking_connectivity.dll"),
+        ("windows.networking.hostname.dll", "windows_networking_hostname.dll"),
+        ("windows.security.authentication.onlineid.dll", "windows_security_authentication_onlineid.dll"),
+        ("windows.security.credentials.ui.userconsentverifier.dll", "windows_security_credentials_ui_userconsentverifier.dll"),
+        ("windows.web.dll", "windows_web.dll"),
+        ("windows.applicationmodel.dll", "windows_applicationmodel.dll"),
+        ("windows.gaming.input.dll", "windows_gaming_input.dll"),
+        ("windows.gaming.ui.gamebar.dll", "windows_gaming_ui_gamebar.dll"),
+        ("windows.globalization.dll", "windows_globalization.dll"),
+        ("windows.graphics.dll", "windows_graphics.dll"),
+        ("windows.storage.dll", "windows_storage.dll"),
+        ("windows.storage.applicationdata.dll", "windows_storage_applicationdata.dll"),
+        ("windows.system.profile.systemid.dll", "windows_system_profile_systemid.dll"),
+        ("windows.system.profile.systemmanufacturers.dll", "windows_system_profile_systemmanufacturers.dll"),
+        ("windows.ui.dll", "windows_ui.dll"),
+        ("windows.ui.core.textinput.dll", "windows_ui_core_textinput.dll"),
+        ("windows.ui.xaml.dll", "windows_ui_xaml.dll"),
+        ("windows.perception.stub.dll", "windows_perception_stub.dll"),
+        ("twinapi.appcore.dll", "twinapi_appcore.dll"),
+    ]
+    for p in dotted_pairs {
+        assert canonical_dll(p.0) == p.1
+        assert canonical_dll(p.1) == p.1
+    }
+    for own in [
+        "libxess.dll", "libxess_dx11.dll", "openal32.dll", "tbbmalloc.dll", "zstd.dll", "lz4.dll",
+        "physx3_x64.dll", "physx_64.dll", "d3dx9_43.dll", "d3dx10_43.dll", "d3dx11_43.dll",
+        "d3dx11_42.dll", "xinputuap.dll", "crtdll.dll", "msvcr120.dll", "msvcp120_app.dll",
+        "msvcr120_app.dll", "shlwapi.dll", "comctl32.dll", "wininet.dll", "userenv.dll",
+        "sspicli.dll", "sppc.dll", "threadpoolwinrt.dll", "shdocvw.dll", "mscorwks.dll",
+        "cryptdll.dll", "icmp.dll", "softpub.dll", "wintrust.dll", "netutils.dll", "sechost.dll",
+    ] {
+        assert canonical_dll(own) == own
+    }
+    let leg = DllRoutingTable.from_legacy_override_spec(.Some("-d3d12.dll,foo=disabled"))
+    assert !leg.is_builtin_override("d3d12.dll")
+    assert leg.is_disabled("foo.dll")
+    assert leg.routes().contains("foo.dll")
+}
