@@ -1,0 +1,896 @@
+namespace dxil_stages
+
+// Amplification (AS) and Mesh (MS) shader (DXIL SM 6.5+) MSL 4.0 lowering helpers.
+//
+// Targets Apple Metal 3/4 `[[object]]` and `[[mesh]]` shaders with explicit
+// `object_data` payload binding (`<= 16384` bytes), `mesh_grid_properties`,
+// and `metal::mesh<VertexOut, PrimOut, MAX_V, MAX_P, metal::topology::{line,triangle}>`.
+//
+// Limits enforced against Metal 4.0 and D3D12 SM 6.5:
+// - Object-to-mesh payload: `<= 16384` bytes (Metal 4 & D3D12 limit).
+// - `max_vertices`: `1..=256` (Metal 4 `metal::mesh` & D3D12 limit).
+// - `max_primitives`: `1..=512` (Metal 4 `metal::mesh` limit; D3D12 SM 6.5 caps
+//   at `256`, checked additionally by `MeshConfig.validate_dxil_limits`).
+// - Threadgroup total threads: `1..=1024` (Metal 4 limit; D3D12 SM 6.5 caps
+//   AS/MS at `128`, checked additionally by `validate_dxil_limits`).
+// - Child mesh threadgroups dispatched per object group: `<= 1024`.
+//
+// DXIL opcodes lowered:
+// - `dx.op.setMeshOutputCounts` (168)
+// - `dx.op.emitIndices` (169)
+// - `dx.op.getMeshPayload` (170)
+// - `dx.op.storeVertexOutput` (171)
+// - `dx.op.storePrimitiveOutput` (172)
+// - `dx.op.dispatchMesh` (173)
+
+/// Metal 3/4 (and D3D12 SM 6.5) maximum object-to-mesh payload length in bytes.
+pub const METAL_MAX_PAYLOAD_BYTES: u32 = 16384u32
+/// Metal 3/4 `metal::mesh` (and D3D12 SM 6.5) maximum output vertices per group.
+pub const METAL_MAX_MESH_VERTICES: u32 = 256u32
+/// Metal 3/4 `metal::mesh` maximum output primitives per group.
+pub const METAL_MAX_MESH_PRIMITIVES: u32 = 512u32
+/// D3D12 SM 6.5 maximum mesh shader output primitives per group.
+pub const DXIL_MAX_MESH_PRIMITIVES: u32 = 256u32
+/// Metal 3/4 maximum total threads per object or mesh threadgroup.
+pub const METAL_MAX_THREADGROUP_THREADS: u32 = 1024u32
+/// D3D12 SM 6.5 maximum total threads per amplification or mesh threadgroup.
+pub const DXIL_MAX_MESH_THREADS: u32 = 128u32
+/// Metal 3/4 maximum total child mesh threadgroups per object threadgroup.
+pub const METAL_MAX_OBJECT_CHILD_GROUPS: u32 = 1024u32
+
+/// Mesh shader output primitive topology.
+///
+/// DXIL SM 6.5 `DXIL::MeshOutputTopology` defines only `Line` (1) and
+/// `Triangle` (2); `Point` is rejected honestly with `StageError.Unsupported`
+/// by `MeshConfig.validate` (note that Metal 4 `metal::mesh` itself supports
+/// `metal::topology::point`, which `geometry.blood` uses for GS emulation).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MeshTopology {
+    Line
+    Triangle
+    Point
+}
+
+/// Decode a DXIL `MeshOutputTopology` raw integer (`1` = Line, `2` = Triangle).
+pub fn MeshTopology.from_dxil(raw: u32) -> MeshTopology fails { StageError } {
+    match raw {
+        1 => .Line
+        2 => .Triangle
+        _ => fail .Unsupported("DXIL mesh output topology $raw (only line=1 and triangle=2 are supported)")
+    }
+}
+
+/// Encode `t` as a DXIL `MeshOutputTopology` value (`0` for unsupported `Point`).
+pub fn MeshTopology.to_dxil(t: MeshTopology) -> u32 {
+    match t {
+        .Line => 1u32
+        .Triangle => 2u32
+        .Point => 0u32
+    }
+}
+
+/// Return the Metal `metal::topology::*` suffix for `t`.
+pub fn MeshTopology.msl_name(t: MeshTopology) -> str {
+    match t {
+        .Line => "line"
+        .Triangle => "triangle"
+        .Point => "point"
+    }
+}
+
+/// Return the number of vertex indices per emitted primitive (`2` or `3`).
+pub fn MeshTopology.indices_per_primitive(t: MeshTopology) -> u32 fails { StageError } {
+    match t {
+        .Line => 2u32
+        .Triangle => 3u32
+        .Point => fail .Unsupported("point topology is unsupported for DXIL SM 6.5+ mesh shaders")
+    }
+}
+
+/// Optional named field emitted inside an object-to-mesh payload struct.
+@derive(Eq, Hash, Show)
+pub struct PayloadField {
+    pub name: str
+    pub msl_type: str
+}
+
+/// Semantic class for a mesh shader per-vertex output attribute.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MeshVertexSemantic {
+    Position
+    Varying
+    Layer
+    Viewport
+}
+
+/// Semantic class for a mesh shader per-primitive output attribute.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MeshPrimitiveSemantic {
+    Varying
+    CullPrimitive
+    RenderTargetArrayIndex
+    ViewportArrayIndex
+    PrimitiveId
+    /// `SV_ShadingRate` (DXIL `SemanticKind::ShadingRate = 29`).
+    /// Metal 4.0 has no native per-primitive `[[shading_rate]]` attribute
+    /// (Metal VRS uses screen-space `MTLRasterizationRateMap`), so this is
+    /// mapped to `[[user(pf_sv_shadingrate_0)]]` for downstream inspection
+    /// rather than emitting an ignored attribute or claiming hardware VRS.
+    ShadingRate
+}
+
+/// Decode a DXIL `SemanticKind` and semantic spelling into `MeshPrimitiveSemantic`.
+pub fn MeshPrimitiveSemantic.from_dxil(kind: u32, name: str) -> MeshPrimitiveSemantic fails { StageError } {
+    let upper = std.text.ascii_upper_str(name)
+    match kind {
+        0 => {
+            if upper.starts_with("SV_") {
+                fail .Unsupported("unsupported mesh primitive semantic $upper")
+            }
+            .Varying
+        }
+        4 => .RenderTargetArrayIndex
+        5 => .ViewportArrayIndex
+        10 => .PrimitiveId
+        29 => .ShadingRate
+        30 => .CullPrimitive
+        _ => fail .Unsupported("unsupported mesh primitive semantic $upper (kind $kind)")
+    }
+}
+
+/// Return `true` when `sem` has no native Metal 4.0 per-primitive qualifier and
+/// is carried as a `[[user(...)]]` attribute.
+pub fn MeshPrimitiveSemantic.is_emulated(sem: MeshPrimitiveSemantic) -> bool {
+    sem == .ShadingRate
+}
+
+/// One per-vertex output field in a mesh shader's `VertexOut` struct.
+@derive(Eq, Show)
+pub struct MeshVertexAttr {
+    pub id: u32
+    pub name: str
+    pub index: u32 = 0u32
+    pub field: str = ""
+    pub semantic: MeshVertexSemantic = .Varying
+    pub component: dxil_parse.SignatureComponent = .Float
+    pub width: u32 = 4u32
+    pub interpolation: dxil_parse.InterpolationMode = .Undefined
+}
+
+/// Convert a validated `dxil_parse.SignatureField` into a `MeshVertexAttr`.
+pub fn MeshVertexAttr.from_signature_field(f: dxil_parse.SignatureField) -> MeshVertexAttr fails { StageError } {
+    let sem: MeshVertexSemantic = match f.semantic {
+        .Position => .Position
+        .Varying => .Varying
+        .Layer => .Layer
+        .Viewport => .Viewport
+        _ => fail .Unsupported("mesh vertex output semantic ${f.name}")
+    }
+    MeshVertexAttr {
+        id: f.id
+        name: f.name.clone()
+        index: f.index
+        field: signature_field_member(f)
+        semantic: sem
+        component: f.component
+        width: f.width
+        interpolation: f.interpolation
+    }
+}
+
+/// One per-primitive output field in a mesh shader's `PrimOut` struct.
+@derive(Eq, Show)
+pub struct MeshPrimitiveAttr {
+    pub id: u32
+    pub name: str
+    pub index: u32 = 0u32
+    pub field: str = ""
+    pub semantic: MeshPrimitiveSemantic = .Varying
+    pub component: dxil_parse.SignatureComponent = .Uint
+    pub width: u32 = 1u32
+}
+
+/// Configuration for a DXIL SM 6.5+ Amplification Shader (`[[object]]`).
+@derive(Eq, Show)
+pub struct AmplificationConfig {
+    pub entry_name: str = "port_amplification"
+    pub threadgroup_size: [u32; 3]
+    pub payload_bytes: u32
+    pub payload_type: str = "PFPayload"
+    pub payload_fields: Vec<PayloadField> = []
+    pub include_root_buffer: bool = false
+}
+
+/// Configuration for a DXIL SM 6.5+ Mesh Shader (`[[mesh]]`).
+@derive(Eq, Show)
+pub struct MeshConfig {
+    pub entry_name: str = "port_mesh"
+    pub threadgroup_size: [u32; 3]
+    pub max_vertices: u32
+    pub max_primitives: u32
+    pub topology: MeshTopology
+    pub payload_bytes: u32 = 0u32
+    pub payload_type: str = "PFPayload"
+    pub payload_fields: Vec<PayloadField> = []
+    pub vertex_type: str = "PFVertexOut"
+    pub primitive_type: str = "PFPrimOut"
+    pub vertex_outputs: Vec<MeshVertexAttr>
+    pub primitive_outputs: Vec<MeshPrimitiveAttr> = []
+    pub include_root_buffer: bool = false
+}
+
+priv fn validate_threadgroup_product(
+    dims: [u32; 3],
+    max_total: u32,
+    stage_label: str,
+) -> u32 fails { StageError } {
+    let x = dims[0]
+    let y = dims[1]
+    let z = dims[2]
+    if x == 0u32 || y == 0u32 || z == 0u32 {
+        fail .Invalid("$stage_label threadgroup_size [$x, $y, $z] must have non-zero dimensions")
+    }
+    let xy = x.to_u64() * y.to_u64()
+    if xy > max_total.to_u64() {
+        fail .Unsupported("$stage_label threadgroup_size [$x, $y, $z] exceeds limit of $max_total threads")
+    }
+    let total = xy * z.to_u64()
+    if total > max_total.to_u64() {
+        fail .Unsupported("$stage_label threadgroup_size [$x, $y, $z] ($total threads) exceeds limit of $max_total")
+    }
+    total.to_u32()
+}
+
+priv fn validate_payload(
+    payload_bytes: u32,
+    payload_type: str,
+    fields: [PayloadField],
+    stage_label: str,
+) fails { StageError } {
+    if payload_bytes > METAL_MAX_PAYLOAD_BYTES {
+        fail .Unsupported(
+            "$stage_label payload size $payload_bytes bytes exceeds Metal 4 limit of $METAL_MAX_PAYLOAD_BYTES bytes",
+        )
+    }
+    if payload_bytes == 0u32 {
+        if !fields.is_empty() {
+            fail .Invalid("$stage_label declares payload fields with payload_bytes == 0")
+        }
+        return
+    }
+    validate_msl_ident(payload_type, "payload struct")?
+    let seen: Set<str> = Set.new()
+    for f in fields {
+        validate_msl_ident(f.name, "payload field")?
+        validate_msl_expr(f.msl_type, "payload field type")?
+        if !seen.insert(f.name.clone()) {
+            fail .Invalid("duplicate $stage_label payload field ${f.name}")
+        }
+    }
+}
+
+priv fn ceil_div4(bytes: u32) -> u32 {
+    ((bytes.to_u64() + 3u64) / 4u64).to_u32()
+}
+
+/// Validate `cfg` against Metal 4.0 limits, returning total threads per threadgroup.
+pub fn AmplificationConfig.validate(cfg: AmplificationConfig) -> u32 fails { StageError } {
+    validate_msl_ident(cfg.entry_name, "amplification entry")?
+    let total = validate_threadgroup_product(cfg.threadgroup_size, METAL_MAX_THREADGROUP_THREADS, "amplification")?
+    validate_payload(cfg.payload_bytes, cfg.payload_type, cfg.payload_fields, "amplification")?
+    total
+}
+
+/// Validate `cfg` against both Metal 4.0 and strict D3D12 SM 6.5 limits (`<= 128` threads).
+pub fn AmplificationConfig.validate_dxil_limits(cfg: AmplificationConfig) -> u32 fails { StageError } {
+    let total = cfg.validate()?
+    if total > DXIL_MAX_MESH_THREADS {
+        fail .Invalid("amplification threadgroup size $total exceeds D3D12 SM 6.5 limit of $DXIL_MAX_MESH_THREADS")
+    }
+    total
+}
+
+/// Return the rounded-up 32-bit word count for `cfg.payload_bytes`.
+pub fn AmplificationConfig.payload_words(cfg: AmplificationConfig) -> u32 {
+    ceil_div4(cfg.payload_bytes)
+}
+
+/// Build `shader_types.StageInfo.Amplification` for `cfg`.
+pub fn AmplificationConfig.stage_info(cfg: AmplificationConfig) -> shader_types.StageInfo fails { StageError } {
+    let _ = cfg.validate()?
+    .Amplification {
+        threadgroup_size: cfg.threadgroup_size
+        max_payload_size_in_bytes: cfg.payload_bytes
+    }
+}
+
+priv fn mesh_vertex_attr_msl(a: MeshVertexAttr) -> str fails { StageError } {
+    match a.semantic {
+        .Position => "position"
+        .Layer => "render_target_array_index"
+        .Viewport => "viewport_array_index"
+        .Varying => varying_user_attr(a.name, a.index, a.interpolation, true)?
+    }
+}
+
+priv fn mesh_primitive_attr_msl(a: MeshPrimitiveAttr) -> str fails { StageError } {
+    match a.semantic {
+        .CullPrimitive => "primitive_culled"
+        .RenderTargetArrayIndex => "render_target_array_index"
+        .ViewportArrayIndex => "viewport_array_index"
+        .PrimitiveId => "primitive_id"
+        .ShadingRate => "user(pf_sv_shadingrate_0)"
+        .Varying => varying_user_attr(a.name, a.index, .Flat, false)?
+    }
+}
+
+priv fn validate_mesh_vertex_outputs(attrs: [MeshVertexAttr]) fails { StageError } {
+    if attrs.is_empty() {
+        fail .Invalid("mesh shader requires at least one vertex output attribute")
+    }
+    let fields: Set<str> = Set.new()
+    let ids: Set<u32> = Set.new()
+    let has_pos = false
+    for a in attrs {
+        let fname = resolve_field_name(a.field, a.id, 0u32)?
+        if !ids.insert(a.id) {
+            fail .Invalid("duplicate mesh vertex output id ${a.id}")
+        }
+        if !fields.insert(fname) {
+            fail .Invalid("duplicate mesh vertex output field ${a.field}")
+        }
+        validate_width(a.width, "mesh vertex output ${a.name}")?
+        match a.semantic {
+            .Position => {
+                if a.component != .Float || a.width != 4u32 || a.index != 0u32 {
+                    fail .Invalid("SV_Position must be float4 with semantic index 0")
+                }
+                if has_pos {
+                    fail .Invalid("duplicate SV_Position mesh vertex output")
+                }
+                has_pos = true
+            }
+            .Layer | .Viewport => {
+                if a.component != .Uint || a.width != 1u32 || a.index != 0u32 {
+                    fail .Invalid("${a.name} must be scalar uint with semantic index 0")
+                }
+            }
+            .Varying => {
+                let _ = varying_user_attr(a.name, a.index, a.interpolation, true)?
+            }
+        }
+    }
+    if !has_pos {
+        fail .Unsupported("raster mesh shader requires an SV_Position vertex output")
+    }
+}
+
+priv fn validate_mesh_primitive_outputs(attrs: [MeshPrimitiveAttr]) fails { StageError } {
+    let fields: Set<str> = Set.new()
+    let ids: Set<u32> = Set.new()
+    let sems: Set<str> = Set.new()
+    for a in attrs {
+        let fname = resolve_field_name(a.field, a.id, 0u32)?
+        if !ids.insert(a.id) {
+            fail .Invalid("duplicate mesh primitive output id ${a.id}")
+        }
+        if !fields.insert(fname) {
+            fail .Invalid("duplicate mesh primitive output field ${a.field}")
+        }
+        validate_width(a.width, "mesh primitive output ${a.name}")?
+        let msl_attr = mesh_primitive_attr_msl(a)?
+        if !sems.insert(msl_attr) {
+            fail .Invalid("duplicate mesh primitive attribute for ${a.name}${a.index}")
+        }
+        match a.semantic {
+            .CullPrimitive => {
+                if a.width != 1u32 || a.index != 0u32 || (a.component != .Uint && a.component != .Int) {
+                    fail .Invalid("SV_CullPrimitive must be scalar bool/uint with semantic index 0")
+                }
+            }
+            .RenderTargetArrayIndex | .ViewportArrayIndex | .PrimitiveId | .ShadingRate => {
+                if a.width != 1u32 || a.index != 0u32 || a.component != .Uint {
+                    fail .Invalid("${a.name} must be scalar uint with semantic index 0")
+                }
+            }
+            .Varying => {}
+        }
+    }
+}
+
+/// Validate `cfg` against Metal 4.0 limits, returning total threads per threadgroup.
+pub fn MeshConfig.validate(cfg: MeshConfig) -> u32 fails { StageError } {
+    validate_msl_ident(cfg.entry_name, "mesh entry")?
+    validate_msl_ident(cfg.vertex_type, "mesh vertex struct")?
+    if !cfg.primitive_outputs.is_empty() {
+        validate_msl_ident(cfg.primitive_type, "mesh primitive struct")?
+    }
+    let total = validate_threadgroup_product(cfg.threadgroup_size, METAL_MAX_THREADGROUP_THREADS, "mesh")?
+    if cfg.topology == .Point {
+        fail .Unsupported("point topology is unsupported for DXIL SM 6.5+ mesh shaders (use line or triangle)")
+    }
+    if cfg.max_vertices == 0u32 {
+        fail .Invalid("mesh max_vertices must be at least 1")
+    }
+    if cfg.max_vertices > METAL_MAX_MESH_VERTICES {
+        fail .Unsupported("mesh max_vertices ${cfg.max_vertices} exceeds Metal 4 limit of $METAL_MAX_MESH_VERTICES")
+    }
+    if cfg.max_primitives == 0u32 {
+        fail .Invalid("mesh max_primitives must be at least 1")
+    }
+    if cfg.max_primitives > METAL_MAX_MESH_PRIMITIVES {
+        fail .Unsupported("mesh max_primitives ${cfg.max_primitives} exceeds Metal 4 limit of $METAL_MAX_MESH_PRIMITIVES")
+    }
+    validate_payload(cfg.payload_bytes, cfg.payload_type, cfg.payload_fields, "mesh")?
+    validate_mesh_vertex_outputs(cfg.vertex_outputs)?
+    validate_mesh_primitive_outputs(cfg.primitive_outputs)?
+    total
+}
+
+/// Validate `cfg` against both Metal 4.0 and strict D3D12 SM 6.5 limits
+/// (`<= 128` threads and `<= 256` primitives).
+pub fn MeshConfig.validate_dxil_limits(cfg: MeshConfig) -> u32 fails { StageError } {
+    let total = cfg.validate()?
+    if total > DXIL_MAX_MESH_THREADS {
+        fail .Invalid("mesh threadgroup size $total exceeds D3D12 SM 6.5 limit of $DXIL_MAX_MESH_THREADS")
+    }
+    if cfg.max_primitives > DXIL_MAX_MESH_PRIMITIVES {
+        fail .Invalid("mesh max_primitives ${cfg.max_primitives} exceeds D3D12 SM 6.5 limit of $DXIL_MAX_MESH_PRIMITIVES")
+    }
+    total
+}
+
+/// Return the rounded-up 32-bit word count for `cfg.payload_bytes`.
+pub fn MeshConfig.payload_words(cfg: MeshConfig) -> u32 {
+    ceil_div4(cfg.payload_bytes)
+}
+
+/// Return `true` iff any primitive output uses `SV_ShadingRate`.
+pub fn MeshConfig.has_emulated_shading_rate(cfg: MeshConfig) -> bool {
+    for a in cfg.primitive_outputs {
+        if a.semantic.is_emulated() {
+            return true
+        }
+    }
+    false
+}
+
+/// Return non-fatal diagnostics for `cfg` (such as emulated `SV_ShadingRate`).
+pub fn MeshConfig.warnings(cfg: MeshConfig) -> Vec<str> {
+    let out: Vec<str> = []
+    if cfg.has_emulated_shading_rate() {
+        out.push("SV_ShadingRate has no per-primitive Metal 4.0 attribute; lowered to [[user(pf_sv_shadingrate_0)]]")
+    }
+    out
+}
+
+/// Build `shader_types.StageInfo.Mesh` for `cfg`.
+pub fn MeshConfig.stage_info(cfg: MeshConfig) -> shader_types.StageInfo fails { StageError } {
+    let _ = cfg.validate()?
+    .Mesh {
+        max_vertex_output_count: cfg.max_vertices
+        max_primitive_output_count: cfg.max_primitives
+        primitive_topology: cfg.topology.to_dxil()
+        max_payload_size_in_bytes: cfg.payload_bytes
+        threadgroup_size: cfg.threadgroup_size
+    }
+}
+
+// --- Struct & signature emission ---
+
+/// Emit the object-to-mesh payload struct declaration (empty string when `payload_bytes == 0`).
+pub fn emit_payload_struct(
+    payload_type: str,
+    payload_bytes: u32,
+    fields: [PayloadField],
+) -> str fails { StageError } {
+    validate_payload(payload_bytes, payload_type, fields, "payload")?
+    if payload_bytes == 0u32 {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("struct $payload_type {\n")
+    if fields.is_empty() {
+        let words = ceil_div4(payload_bytes)
+        out.push_str("  uint words[$words];\n")
+    } else {
+        for f in fields {
+            out.push_str("  ${f.msl_type} ${f.name};\n")
+        }
+    }
+    out.push_str("};\n")
+    out.push_str("static_assert(sizeof($payload_type) <= ${METAL_MAX_PAYLOAD_BYTES}u, \"Metal 4 payload limit\");\n")
+    bytes_to_str(move out)?
+}
+
+/// Emit the Metal 3/4 `[[object]]` shader function signature header (without trailing `{`).
+pub fn emit_amplification_signature(cfg: AmplificationConfig) -> str fails { StageError } {
+    let total = cfg.validate()?
+    let params: Vec<str> = []
+    if cfg.payload_bytes > 0u32 {
+        params.push("object_data ${cfg.payload_type}& payload [[payload]]")
+    }
+    params.push("mesh_grid_properties mgp")
+    if cfg.include_root_buffer {
+        params.push("constant uint* root [[buffer($ROOT_BUFFER_SLOT)]]")
+    }
+    params.push("uint3 group [[threadgroup_position_in_grid]]")
+    params.push("uint3 local_id [[thread_position_in_threadgroup]]")
+    params.push("uint tid [[thread_index_in_threadgroup]]")
+    "[[object, host_name(\"${cfg.entry_name}\"), max_total_threads_per_threadgroup($total)]]\nvoid pf_object_main(${join_comma(params)})"
+}
+
+/// Emit a complete, standalone MSL 4.0 translation unit for an amplification shader.
+pub fn emit_amplification_shader(cfg: AmplificationConfig, body_msl: str) -> str fails { StageError } {
+    let _ = cfg.validate()?
+    let out = std.bytes.Bytes.new()
+    out.push_str(MSL_HEADER)
+    out.push_str(emit_payload_struct(cfg.payload_type, cfg.payload_bytes, cfg.payload_fields)?)
+    out.push_str(emit_amplification_signature(cfg)?)
+    out.push_str(" {\n")
+    push_indented(mut out, body_msl, 1u64)
+    out.push_str("}\n")
+    bytes_to_str(move out)?
+}
+
+/// Emit the `VertexOut` and optional `PrimOut` structs for `cfg`.
+pub fn emit_mesh_structs(cfg: MeshConfig) -> str fails { StageError } {
+    let _ = cfg.validate()?
+    let out = std.bytes.Bytes.new()
+    out.push_str("struct ${cfg.vertex_type} {\n")
+    for a in cfg.vertex_outputs {
+        let fname = resolve_field_name(a.field, a.id, 0u32)?
+        let ty = vec_msl_type(a.component, a.width, false)?
+        let attr = mesh_vertex_attr_msl(a)?
+        out.push_str("  $ty $fname [[$attr]];\n")
+    }
+    out.push_str("};\n")
+    if !cfg.primitive_outputs.is_empty() {
+        out.push_str("struct ${cfg.primitive_type} {\n")
+        for a in cfg.primitive_outputs {
+            let fname = resolve_field_name(a.field, a.id, 0u32)?
+            let is_bool = a.semantic == .CullPrimitive
+            let ty = vec_msl_type(a.component, a.width, is_bool)?
+            let attr = mesh_primitive_attr_msl(a)?
+            out.push_str("  $ty $fname [[$attr]];\n")
+        }
+        out.push_str("};\n")
+    }
+    bytes_to_str(move out)?
+}
+
+/// Emit the Metal 3/4 `[[mesh]]` shader function signature header (without trailing `{`).
+pub fn emit_mesh_signature(cfg: MeshConfig) -> str fails { StageError } {
+    let total = cfg.validate()?
+    let prim_ty: str = if cfg.primitive_outputs.is_empty() {
+        "void"
+    } else {
+        cfg.primitive_type.clone()
+    }
+    let topo = cfg.topology.msl_name()
+    let params: Vec<str> = []
+    params.push(
+        "metal::mesh<${cfg.vertex_type}, $prim_ty, ${cfg.max_vertices}, ${cfg.max_primitives}, metal::topology::$topo> out_mesh",
+    )
+    if cfg.payload_bytes > 0u32 {
+        params.push("const object_data ${cfg.payload_type}& payload [[payload]]")
+    }
+    if cfg.include_root_buffer {
+        params.push("constant uint* root [[buffer($ROOT_BUFFER_SLOT)]]")
+    }
+    params.push("uint3 group [[threadgroup_position_in_grid]]")
+    params.push("uint3 local_id [[thread_position_in_threadgroup]]")
+    params.push("uint tid [[thread_index_in_threadgroup]]")
+    "[[mesh, host_name(\"${cfg.entry_name}\"), max_total_threads_per_threadgroup($total)]]\nvoid pf_mesh_main(${join_comma(params)})"
+}
+
+/// Emit a complete, standalone MSL 4.0 translation unit for a mesh shader.
+pub fn emit_mesh_shader(cfg: MeshConfig, body_msl: str) -> str fails { StageError } {
+    let _ = cfg.validate()?
+    let out = std.bytes.Bytes.new()
+    out.push_str(MSL_HEADER)
+    out.push_str(POS_F32_MSL)
+    out.push_str(emit_payload_struct(cfg.payload_type, cfg.payload_bytes, cfg.payload_fields)?)
+    out.push_str(emit_mesh_structs(cfg)?)
+    out.push_str(emit_mesh_signature(cfg)?)
+    out.push_str(" {\n")
+    push_indented(mut out, body_msl, 1u64)
+    out.push_str("}\n")
+    bytes_to_str(move out)?
+}
+
+// --- Intrinsic lowering helpers ---
+
+/// Validate a compile-time `DispatchMesh(gx, gy, gz)` grid against Metal 4's
+/// 1024-threadgroup-per-object limit. Any zero dimension yields `0` total
+/// groups (valid empty dispatch in D3D12/Metal).
+pub fn validate_dispatch_grid(gx: u32, gy: u32, gz: u32) -> u32 fails { StageError } {
+    if gx == 0u32 || gy == 0u32 || gz == 0u32 {
+        return 0u32
+    }
+    let limit = METAL_MAX_OBJECT_CHILD_GROUPS.to_u64()
+    if gx.to_u64() > limit || gy.to_u64() > limit || gz.to_u64() > limit {
+        fail .Unsupported("DispatchMesh grid ($gx, $gy, $gz) exceeds Metal 4 limit of $METAL_MAX_OBJECT_CHILD_GROUPS groups")
+    }
+    let xy = gx.to_u64() * gy.to_u64()
+    if xy > limit || xy * gz.to_u64() > limit {
+        fail .Unsupported("DispatchMesh grid ($gx, $gy, $gz) exceeds Metal 4 limit of $METAL_MAX_OBJECT_CHILD_GROUPS total groups")
+    }
+    (xy * gz.to_u64()).to_u32()
+}
+
+/// Lower `dx.op.dispatchMesh` (173) to `mgp.set_threadgroups_per_grid(...)`.
+///
+/// Normalizes any-zero dimension to `uint3(0u, 0u, 0u)`, clamps each axis to
+/// `max_child_groups` (defaulting to `METAL_MAX_OBJECT_CHILD_GROUPS` when
+/// `0` is passed; values `> METAL_MAX_OBJECT_CHILD_GROUPS` fail `Unsupported`),
+/// and guards with `if (tid == 0u)` when `guard_lane_zero` is `true`.
+pub fn lower_dispatch_mesh(
+    gx: str,
+    gy: str,
+    gz: str,
+    guard_lane_zero: bool,
+    max_child_groups: u32,
+) -> str fails { StageError } {
+    validate_msl_expr(gx, "dispatchMesh.gx")?
+    validate_msl_expr(gy, "dispatchMesh.gy")?
+    validate_msl_expr(gz, "dispatchMesh.gz")?
+    let cap: u32 = if max_child_groups == 0u32 { METAL_MAX_OBJECT_CHILD_GROUPS } else { max_child_groups }
+    if cap > METAL_MAX_OBJECT_CHILD_GROUPS {
+        fail .Unsupported("dispatchMesh cap $cap exceeds Metal 4 limit of $METAL_MAX_OBJECT_CHILD_GROUPS")
+    }
+    let core = "uint _pf_gx = min(uint($gx), ${cap}u); uint _pf_gy = (_pf_gx == 0u) ? 0u : min(uint($gy), ${cap}u / _pf_gx); uint _pf_gxy = _pf_gx * _pf_gy; uint _pf_gz = (_pf_gxy == 0u) ? 0u : min(uint($gz), ${cap}u / _pf_gxy); "
+    let call = "${core}mgp.set_threadgroups_per_grid((_pf_gz == 0u) ? uint3(0u) : uint3(_pf_gx, _pf_gy, _pf_gz));"
+    if guard_lane_zero {
+        "if (tid == 0u) { $call }"
+    } else {
+        "{ $call }"
+    }
+}
+
+/// Lower `dx.op.setMeshOutputCounts` (168) to a bounds-checked
+/// `out_mesh.set_primitive_count(p_cnt)`, clamped against both `MAX_V` and
+/// `MAX_P` (emitting `0u` primitives when `v_cnt == 0u`), and optionally guarded
+/// by `if (tid == 0u)` for threadgroup single-setter semantics.
+pub fn lower_set_mesh_output_counts(
+    cfg: MeshConfig,
+    vertex_count: str,
+    primitive_count: str,
+    guard_lane_zero: bool,
+) -> str fails { StageError } {
+    let _ = cfg.validate()?
+    validate_msl_expr(vertex_count, "setMeshOutputCounts.vertex_count")?
+    validate_msl_expr(primitive_count, "setMeshOutputCounts.primitive_count")?
+    let core = "uint _pf_vc = min(uint($vertex_count), ${cfg.max_vertices}u); uint _pf_pc = (_pf_vc == 0u) ? 0u : min(uint($primitive_count), ${cfg.max_primitives}u); out_mesh.set_primitive_count(_pf_pc);"
+    if guard_lane_zero {
+        "if (tid == 0u) { $core }"
+    } else {
+        "{ $core }"
+    }
+}
+
+/// Lower `dx.op.emitIndices` (169) to bounds-checked `out_mesh.set_index(...)`
+/// calls (`prim * N + k`, vertex index cast to `uchar` per `metal::mesh`).
+pub fn lower_emit_indices(
+    cfg: MeshConfig,
+    prim_idx: str,
+    i0: str,
+    i1: str,
+    i2: Option<str>,
+) -> str fails { StageError } {
+    let _ = cfg.validate()?
+    let n = cfg.topology.indices_per_primitive()?
+    validate_msl_expr(prim_idx, "emitIndices.primitiveIndex")?
+    validate_msl_expr(i0, "emitIndices.i0")?
+    validate_msl_expr(i1, "emitIndices.i1")?
+    let max_v = cfg.max_vertices
+    let max_p = cfg.max_primitives
+    match cfg.topology {
+        .Line => {
+            if i2.is_some() {
+                fail .Invalid("emitIndices for line topology must omit the third vertex index")
+            }
+            "if (uint($prim_idx) < ${max_p}u && uint($i0) < ${max_v}u && uint($i1) < ${max_v}u) { uint _pf_p = uint($prim_idx); out_mesh.set_index(_pf_p * ${n}u + 0u, uchar($i0)); out_mesh.set_index(_pf_p * ${n}u + 1u, uchar($i1)); }"
+        }
+        .Triangle => {
+            let .Some(idx2) = i2 else {
+                fail .Invalid("emitIndices for triangle topology requires three vertex indices")
+            }
+            validate_msl_expr(idx2, "emitIndices.i2")?
+            "if (uint($prim_idx) < ${max_p}u && uint($i0) < ${max_v}u && uint($i1) < ${max_v}u && uint($idx2) < ${max_v}u) { uint _pf_p = uint($prim_idx); out_mesh.set_index(_pf_p * ${n}u + 0u, uchar($i0)); out_mesh.set_index(_pf_p * ${n}u + 1u, uchar($i1)); out_mesh.set_index(_pf_p * ${n}u + 2u, uchar($idx2)); }"
+        }
+        .Point => fail .Unsupported("point topology is unsupported for DXIL SM 6.5+ mesh shaders")
+    }
+}
+
+/// Lower `dx.op.getMeshPayload` (170) to a named field read on `payload`.
+pub fn lower_get_mesh_payload_field(cfg: MeshConfig, field: str) -> str fails { StageError } {
+    let _ = cfg.validate()?
+    if cfg.payload_bytes == 0u32 {
+        fail .Invalid("getMeshPayload called on mesh shader without a payload")
+    }
+    validate_msl_ident(field, "payload field")?
+    if !cfg.payload_fields.is_empty() {
+        let found = for f in cfg.payload_fields {
+            if f.name == field {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            fail .Invalid("unknown mesh payload field \"$field\"")
+        }
+    }
+    "payload.$field"
+}
+
+/// Lower `dx.op.getMeshPayload` (170) to a 4-byte-aligned dword read `payload.words[k]`.
+pub fn lower_get_mesh_payload_word(cfg: MeshConfig, byte_offset: u32) -> str fails { StageError } {
+    let _ = cfg.validate()?
+    if cfg.payload_bytes == 0u32 {
+        fail .Invalid("getMeshPayload called on mesh shader without a payload")
+    }
+    if (byte_offset % 4u32) != 0u32 {
+        fail .Invalid("mesh payload byte_offset $byte_offset must be 4-byte aligned")
+    }
+    if byte_offset.to_u64() >= cfg.payload_bytes.to_u64() {
+        fail .Invalid("mesh payload byte_offset $byte_offset outside ${cfg.payload_bytes} bytes")
+    }
+    let word = byte_offset / 4u32
+    "payload.words[${word}u]"
+}
+
+priv fn find_mesh_vertex_attr(cfg: MeshConfig, attr_id: u32) -> MeshVertexAttr fails { StageError } {
+    for a in cfg.vertex_outputs {
+        if a.id == attr_id {
+            return a.clone()
+        }
+    }
+    fail .Invalid("unknown mesh vertex output id $attr_id")
+}
+
+priv fn find_mesh_primitive_attr(cfg: MeshConfig, attr_id: u32) -> MeshPrimitiveAttr fails { StageError } {
+    for a in cfg.primitive_outputs {
+        if a.id == attr_id {
+            return a.clone()
+        }
+    }
+    fail .Invalid("unknown mesh primitive output id $attr_id")
+}
+
+/// Lower `dx.op.storeVertexOutput` (171) to a bounds-checked write on `local_var`
+/// followed by `out_mesh.set_vertex(vid, local_var)`.
+pub fn lower_store_vertex_output(
+    cfg: MeshConfig,
+    attr_id: u32,
+    col: u32,
+    vid: str,
+    val: str,
+    local_var: str,
+) -> str fails { StageError } {
+    let _ = cfg.validate()?
+    validate_msl_expr(vid, "storeVertexOutput.vertexIndex")?
+    validate_msl_expr(val, "storeVertexOutput.value")?
+    validate_msl_ident(local_var, "vertex local")?
+    let a = find_mesh_vertex_attr(cfg, attr_id)?
+    let fname = resolve_field_name(a.field, a.id, 0u32)?
+    let lhs = lane_access(fname, col, a.width)?
+    let rhs: str = if a.semantic == .Position {
+        "pf_pos_f32($val)"
+    } else {
+        coerce_component_rhs(a.component, false, val)
+    }
+    "if (uint($vid) < ${cfg.max_vertices}u) { $local_var.$lhs = $rhs; out_mesh.set_vertex(uint($vid), $local_var); }"
+}
+
+/// Lower `dx.op.storePrimitiveOutput` (172) to a bounds-checked write on
+/// `local_var` followed by `out_mesh.set_primitive(pid, local_var)`.
+pub fn lower_store_primitive_output(
+    cfg: MeshConfig,
+    attr_id: u32,
+    col: u32,
+    pid: str,
+    val: str,
+    local_var: str,
+) -> str fails { StageError } {
+    let _ = cfg.validate()?
+    validate_msl_expr(pid, "storePrimitiveOutput.primitiveIndex")?
+    validate_msl_expr(val, "storePrimitiveOutput.value")?
+    validate_msl_ident(local_var, "primitive local")?
+    let a = find_mesh_primitive_attr(cfg, attr_id)?
+    let fname = resolve_field_name(a.field, a.id, 0u32)?
+    let is_bool = a.semantic == .CullPrimitive
+    let lhs = lane_access(fname, col, a.width)?
+    let rhs = coerce_component_rhs(a.component, is_bool, val)
+    "if (uint($pid) < ${cfg.max_primitives}u) { $local_var.$lhs = $rhs; out_mesh.set_primitive(uint($pid), $local_var); }"
+}
+
+/// Lower a `dxil_parse.Inst` carrying a mesh/amplification `dx.op` (168..=173)
+/// directly for `dxil_emit` integration.
+pub fn lower_mesh_ir_inst(
+    cfg: MeshConfig,
+    shader: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+) -> str fails { StageError } {
+    let .Dx { opcode, callee: _ } = inst.op else {
+        fail .Invalid("expected dx.op intrinsic in lower_mesh_ir_inst")
+    }
+    let a = inst.args
+    match opcode {
+        168 => {
+            if a.len() < 2u64 { fail .Invalid("setMeshOutputCounts expects 2 operands") }
+            lower_set_mesh_output_counts(cfg, ir_value_expr(shader, a[0])?, ir_value_expr(shader, a[1])?, true)?
+        }
+        169 => {
+            if a.len() < 4u64 { fail .Invalid("emitIndices expects 4 operands") }
+            let p = ir_value_expr(shader, a[0])?
+            let i0 = ir_value_expr(shader, a[1])?
+            let i1 = ir_value_expr(shader, a[2])?
+            let i2: Option<str> = if cfg.topology == .Triangle {
+                .Some(ir_value_expr(shader, a[3])?)
+            } else {
+                .None
+            }
+            lower_emit_indices(cfg, p, i0, i1, i2)?
+        }
+        170 => {
+            let _ = cfg.validate()?
+            if cfg.payload_bytes == 0u32 {
+                fail .Invalid("getMeshPayload called on mesh shader without a payload")
+            }
+            let .Some(rid) = inst.result else {
+                fail .Invalid("getMeshPayload must produce a result SSA value")
+            }
+            "const object_data ${cfg.payload_type}* v$rid = &payload;"
+        }
+        171 => {
+            if a.len() < 5u64 { fail .Invalid("storeVertexOutput expects 5 operands") }
+            let id = ir_const_u32(shader, a[0])?
+            let row = ir_const_u32(shader, a[1])?
+            if row != 0u32 { fail .Unsupported("non-zero row $row in storeVertexOutput") }
+            let col = ir_const_u32(shader, a[2])?
+            let val = ir_value_expr(shader, a[3])?
+            let vid = ir_value_expr(shader, a[4])?
+            lower_store_vertex_output(cfg, id, col, vid, val, "v")?
+        }
+        172 => {
+            if a.len() < 5u64 { fail .Invalid("storePrimitiveOutput expects 5 operands") }
+            let id = ir_const_u32(shader, a[0])?
+            let row = ir_const_u32(shader, a[1])?
+            if row != 0u32 { fail .Unsupported("non-zero row $row in storePrimitiveOutput") }
+            let col = ir_const_u32(shader, a[2])?
+            let val = ir_value_expr(shader, a[3])?
+            let pid = ir_value_expr(shader, a[4])?
+            lower_store_primitive_output(cfg, id, col, pid, val, "p")?
+        }
+        _ => fail .Unsupported("opcode $opcode is not a mesh shader intrinsic")
+    }
+}
+
+/// Lower a `dxil_parse.Inst` carrying `dx.op.dispatchMesh` (173) for an
+/// amplification shader.
+pub fn lower_amplification_ir_inst(
+    cfg: AmplificationConfig,
+    shader: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+) -> str fails { StageError } {
+    let _ = cfg.validate()?
+    let .Dx { opcode, callee: _ } = inst.op else {
+        fail .Invalid("expected dx.op intrinsic in lower_amplification_ir_inst")
+    }
+    if opcode != OP_DISPATCH_MESH {
+        fail .Unsupported("opcode $opcode is not an amplification shader intrinsic")
+    }
+    let a = inst.args
+    if a.len() < 3u64 {
+        fail .Invalid("dispatchMesh expects threadgroup counts (gx, gy, gz)")
+    }
+    lower_dispatch_mesh(
+        ir_value_expr(shader, a[0])?,
+        ir_value_expr(shader, a[1])?,
+        ir_value_expr(shader, a[2])?,
+        true,
+        METAL_MAX_OBJECT_CHILD_GROUPS,
+    )?
+}

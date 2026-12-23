@@ -1,0 +1,920 @@
+namespace dxil_stages
+
+// Unit tests and live `xcrun -sdk macosx metal -std=metal4.0` compilation
+// checks for `dxil_stages` (AS, MS, HS tri/quad, DS tri/quad, GS point/line/
+// triangle-strip + alternating winding, validation limits, NaN/0/negative
+// tessellation factor packing, DXIL IR lowering, and StageInfo reflection).
+
+priv fn push_ir_val(mut sh: dxil_parse.Shader, ty: dxil_parse.Ty, move data: dxil_parse.Data) -> u64 {
+    let id = sh.values.len()
+    sh.values.push(dxil_parse.Value { ty, data })
+    id
+}
+
+priv fn dx_inst(result: Option<u64>, opcode: u32, move args: Vec<u64>) -> dxil_parse.Inst {
+    dxil_parse.Inst {
+        loc: dxil_parse.Location { block: 0u64, instruction: 0u64 }
+        result
+        op: .Dx { opcode, callee: 0u64 }
+        args
+    }
+}
+
+priv fn sample_as_cfg() -> AmplificationConfig {
+    AmplificationConfig {
+        entry_name: "as_cull"
+        threadgroup_size: [32u32, 1u32, 1u32]
+        payload_bytes: 64u32
+        payload_type: "MeshPayload"
+        payload_fields: [
+            PayloadField { name: "meshlet_ids", msl_type: "uint" }
+            PayloadField { name: "count", msl_type: "uint" }
+        ]
+        include_root_buffer: true
+    }
+}
+
+priv fn sample_as_nopayload_cfg() -> AmplificationConfig {
+    AmplificationConfig {
+        entry_name: "as_empty"
+        threadgroup_size: [16u32, 2u32, 1u32]
+        payload_bytes: 0u32
+    }
+}
+
+priv fn sample_ms_line_cfg() -> MeshConfig {
+    MeshConfig {
+        entry_name: "ms_lines"
+        threadgroup_size: [32u32, 1u32, 1u32]
+        max_vertices: 64u32
+        max_primitives: 32u32
+        topology: .Line
+        payload_bytes: 16u32
+        vertex_outputs: [
+            MeshVertexAttr {
+                id: 0u32
+                name: "SV_Position"
+                field: "pos"
+                semantic: .Position
+                component: .Float
+                width: 4u32
+            }
+            MeshVertexAttr {
+                id: 1u32
+                name: "COLOR"
+                index: 0u32
+                field: "color"
+                semantic: .Varying
+                component: .Float
+                width: 4u32
+            }
+        ]
+    }
+}
+
+priv fn sample_ms_tri_cfg() -> MeshConfig {
+    MeshConfig {
+        entry_name: "ms_tris"
+        threadgroup_size: [64u32, 1u32, 1u32]
+        max_vertices: 128u32
+        max_primitives: 128u32
+        topology: .Triangle
+        payload_bytes: 32u32
+        payload_fields: [
+            PayloadField { name: "base_vertex", msl_type: "uint" }
+            PayloadField { name: "cull_mask", msl_type: "uint" }
+        ]
+        vertex_outputs: [
+            MeshVertexAttr {
+                id: 0u32
+                name: "SV_Position"
+                field: "pos"
+                semantic: .Position
+                component: .Float
+                width: 4u32
+            }
+            MeshVertexAttr {
+                id: 1u32
+                name: "TEXCOORD"
+                index: 0u32
+                field: "uv"
+                semantic: .Varying
+                component: .Float
+                width: 2u32
+                interpolation: .CenterPerspective
+            }
+        ]
+        primitive_outputs: [
+            MeshPrimitiveAttr {
+                id: 0u32
+                name: "SV_CullPrimitive"
+                field: "culled"
+                semantic: .CullPrimitive
+                component: .Uint
+                width: 1u32
+            }
+            MeshPrimitiveAttr {
+                id: 1u32
+                name: "SV_RenderTargetArrayIndex"
+                field: "rt_index"
+                semantic: .RenderTargetArrayIndex
+                component: .Uint
+                width: 1u32
+            }
+            MeshPrimitiveAttr {
+                id: 2u32
+                name: "SV_ViewportArrayIndex"
+                field: "vp_index"
+                semantic: .ViewportArrayIndex
+                component: .Uint
+                width: 1u32
+            }
+            MeshPrimitiveAttr {
+                id: 3u32
+                name: "SV_PrimitiveID"
+                field: "prim_id"
+                semantic: .PrimitiveId
+                component: .Uint
+                width: 1u32
+            }
+            MeshPrimitiveAttr {
+                id: 4u32
+                name: "SV_ShadingRate"
+                field: "shading_rate"
+                semantic: .ShadingRate
+                component: .Uint
+                width: 1u32
+            }
+        ]
+        include_root_buffer: true
+    }
+}
+
+priv fn sample_hs_tri_cfg() -> HullConfig {
+    HullConfig {
+        entry_name: "hs_tri"
+        domain: .Tri
+        partitioning: .FractionalOdd
+        output_topology: .TriangleCW
+        input_control_points: 3u32
+        output_control_points: 3u32
+        max_tess_factor: 64.0f32
+        input_attrs: [
+            TessAttr { id: 0u32, name: "POSITION", field: "pos", component: .Float, width: 4u32, register: 0u32 }
+        ]
+        output_attrs: [
+            TessAttr { id: 0u32, name: "POSITION", field: "pos", component: .Float, width: 4u32, register: 0u32 }
+        ]
+        patch_constants: [
+            TessAttr { id: 0u32, name: "CENTER", field: "center", component: .Float, width: 4u32, register: 0u32 }
+        ]
+    }
+}
+
+priv fn sample_hs_quad_cfg() -> HullConfig {
+    HullConfig {
+        entry_name: "hs_quad"
+        domain: .Quad
+        partitioning: .FractionalEven
+        output_topology: .TriangleCCW
+        input_control_points: 4u32
+        output_control_points: 4u32
+        max_tess_factor: 32.0f32
+        input_attrs: [
+            TessAttr { id: 0u32, name: "POSITION", field: "pos", component: .Float, width: 4u32, register: 0u32 }
+        ]
+        output_attrs: [
+            TessAttr { id: 0u32, name: "POSITION", field: "pos", component: .Float, width: 4u32, register: 0u32 }
+        ]
+        patch_constants: [
+            TessAttr { id: 0u32, name: "WEIGHT", field: "weight", component: .Float, width: 1u32, register: 0u32 }
+        ]
+    }
+}
+
+priv fn sample_ds_tri_cfg() -> DomainConfig {
+    DomainConfig {
+        entry_name: "ds_tri"
+        domain: .Tri
+        input_control_points: 3u32
+        input_attrs: [
+            TessAttr { id: 0u32, name: "POSITION", field: "pos", component: .Float, width: 4u32, register: 0u32 }
+        ]
+        patch_constants: [
+            TessAttr { id: 0u32, name: "CENTER", field: "center", component: .Float, width: 4u32, register: 0u32 }
+        ]
+        outputs: [
+            DomainOutputAttr {
+                id: 0u32
+                name: "SV_Position"
+                field: "pos"
+                semantic: .Position
+                component: .Float
+                width: 4u32
+            }
+            DomainOutputAttr {
+                id: 1u32
+                name: "TEXCOORD"
+                index: 0u32
+                field: "uv"
+                semantic: .Varying
+                component: .Float
+                width: 2u32
+            }
+        ]
+    }
+}
+
+priv fn sample_ds_quad_cfg() -> DomainConfig {
+    DomainConfig {
+        entry_name: "ds_quad"
+        domain: .Quad
+        input_control_points: 4u32
+        patch_constant_buffer_index: 3u32
+        include_root_buffer: true
+        input_attrs: [
+            TessAttr { id: 0u32, name: "POSITION", field: "pos", component: .Float, width: 4u32, register: 0u32 }
+            TessAttr { id: 1u32, name: "TEXCOORD", field: "uv", component: .Float, width: 2u32, register: 1u32 }
+        ]
+        patch_constants: [
+            TessAttr { id: 0u32, name: "WEIGHT", field: "weight", component: .Float, width: 1u32, register: 0u32 }
+        ]
+        outputs: [
+            DomainOutputAttr {
+                id: 0u32
+                name: "SV_Position"
+                field: "pos"
+                semantic: .Position
+                component: .Float
+                width: 4u32
+            }
+            DomainOutputAttr {
+                id: 1u32
+                name: "SV_RenderTargetArrayIndex"
+                field: "layer"
+                semantic: .Layer
+                component: .Uint
+                width: 1u32
+            }
+            DomainOutputAttr {
+                id: 2u32
+                name: "SV_ViewportArrayIndex"
+                field: "viewport"
+                semantic: .Viewport
+                component: .Uint
+                width: 1u32
+            }
+        ]
+    }
+}
+
+priv fn sample_gs_tri_strip_cfg() -> GsConfig {
+    GsConfig {
+        entry_name: "gs_tri_strip"
+        input_primitive: .Triangle
+        output_topology: .TriangleStrip
+        max_vertex_count: 8u32
+        instance_count: 2u32
+        stream_mask: 1u32
+        uses_view_id: true
+        include_root_buffer: true
+        inputs: [
+            GsInputAttr { id: 0u32, name: "SV_Position", field: "pos", component: .Float, width: 4u32 }
+        ]
+        outputs: [
+            GsOutputAttr {
+                id: 0u32
+                name: "SV_Position"
+                field: "pos"
+                semantic: .Position
+                component: .Float
+                width: 4u32
+                register: 0u32
+            }
+            GsOutputAttr {
+                id: 1u32
+                name: "SV_RenderTargetArrayIndex"
+                field: "layer"
+                semantic: .Layer
+                component: .Uint
+                width: 1u32
+                register: 1u32
+            }
+            GsOutputAttr {
+                id: 2u32
+                name: "SV_ViewportArrayIndex"
+                field: "viewport"
+                semantic: .Viewport
+                component: .Uint
+                width: 1u32
+                register: 2u32
+            }
+            GsOutputAttr {
+                id: 3u32
+                name: "SV_PrimitiveID"
+                field: "prim_id"
+                semantic: .PrimitiveId
+                component: .Uint
+                width: 1u32
+                register: 3u32
+            }
+        ]
+    }
+}
+
+priv fn sample_gs_line_strip_cfg() -> GsConfig {
+    GsConfig {
+        entry_name: "gs_line_strip"
+        input_primitive: .Line
+        output_topology: .LineStrip
+        max_vertex_count: 6u32
+        inputs: [
+            GsInputAttr { id: 0u32, name: "SV_Position", field: "pos", component: .Float, width: 4u32 }
+        ]
+        outputs: [
+            GsOutputAttr {
+                id: 0u32
+                name: "SV_Position"
+                field: "pos"
+                semantic: .Position
+                component: .Float
+                width: 4u32
+            }
+        ]
+    }
+}
+
+priv fn sample_gs_point_cfg() -> GsConfig {
+    GsConfig {
+        entry_name: "gs_point"
+        input_primitive: .Point
+        output_topology: .Point
+        max_vertex_count: 4u32
+        inputs: [
+            GsInputAttr { id: 0u32, name: "SV_Position", field: "pos", component: .Float, width: 4u32 }
+        ]
+        outputs: [
+            GsOutputAttr {
+                id: 0u32
+                name: "SV_Position"
+                field: "pos"
+                semantic: .Position
+                component: .Float
+                width: 4u32
+            }
+        ]
+    }
+}
+
+// --- Pure unit tests ---
+
+test "opcode registry and stage helpers match DXIL spec" {
+    assert is_stage_opcode(OP_LOAD_INPUT)
+    assert is_stage_opcode(OP_STORE_OUTPUT)
+    assert is_stage_opcode(OP_EMIT_STREAM)
+    assert is_stage_opcode(OP_CUT_STREAM)
+    assert is_stage_opcode(OP_EMIT_THEN_CUT_STREAM)
+    assert is_stage_opcode(OP_GS_INSTANCE_ID)
+    assert is_stage_opcode(OP_LOAD_OUTPUT_CONTROL_POINT)
+    assert is_stage_opcode(OP_LOAD_PATCH_CONSTANT)
+    assert is_stage_opcode(OP_DOMAIN_LOCATION)
+    assert is_stage_opcode(OP_STORE_PATCH_CONSTANT)
+    assert is_stage_opcode(OP_OUTPUT_CONTROL_POINT_ID)
+    assert is_stage_opcode(OP_PRIMITIVE_ID)
+    assert is_stage_opcode(OP_VIEW_ID)
+    assert is_stage_opcode(OP_SET_MESH_OUTPUT_COUNTS)
+    assert is_stage_opcode(OP_EMIT_INDICES)
+    assert is_stage_opcode(OP_GET_MESH_PAYLOAD)
+    assert is_stage_opcode(OP_STORE_VERTEX_OUTPUT)
+    assert is_stage_opcode(OP_STORE_PRIMITIVE_OUTPUT)
+    assert is_stage_opcode(OP_DISPATCH_MESH)
+    assert !is_stage_opcode(0u32)
+    assert !is_stage_opcode(82u32)
+
+    // Verify Microsoft DXIL.rst 103 vs 104 ordering explicitly.
+    assert opcode_name(103u32) == .Some("loadOutputControlPoint")
+    assert opcode_name(104u32) == .Some("loadPatchConstant")
+    assert opcode_name(173u32) == .Some("dispatchMesh")
+    assert opcode_name(999u32) == .None
+
+    let count: u32 = 0u32
+    for op in 0u32..300u32 {
+        if is_stage_opcode(op) {
+            count += 1u32
+        }
+    }
+    assert count == 19u32
+
+    assert is_extended_stage(.Amplification)
+    assert is_extended_stage(.Mesh)
+    assert is_extended_stage(.Hull)
+    assert is_extended_stage(.Domain)
+    assert is_extended_stage(.Geometry)
+    assert !is_extended_stage(.Vertex)
+    assert !is_extended_stage(.Fragment)
+    assert !is_extended_stage(.Compute)
+
+    assert stage_visibility(.Hull)? == 2u32
+    assert stage_visibility(.Domain)? == 3u32
+    assert stage_visibility(.Geometry)? == 4u32
+    assert stage_visibility(.Amplification)? == 6u32
+    assert stage_visibility(.Mesh)? == 7u32
+    assert (try stage_visibility(.Compute)) is .Err(.Unsupported(_))
+    assert default_stage_entry_name(.Mesh) == "port_mesh"
+    assert default_stage_entry_name(.Amplification) == "port_amplification"
+    assert default_stage_entry_name(.Hull) == "port_hull"
+    assert default_stage_entry_name(.Domain) == "port_domain"
+    assert default_stage_entry_name(.Geometry) == "port_geometry"
+}
+
+test "amplification shader signatures dispatchMesh and payload limits" {
+    let cfg = sample_as_cfg()
+    assert cfg.validate()? == 32u32
+    assert cfg.validate_dxil_limits()? == 32u32
+    assert cfg.payload_words() == 16u32
+
+    let sig = emit_amplification_signature(cfg)?
+    assert sig.contains("[[object, host_name(\"as_cull\"), max_total_threads_per_threadgroup(32)]]")
+    assert sig.contains("object_data MeshPayload& payload [[payload]]")
+    assert sig.contains("mesh_grid_properties mgp")
+    assert sig.contains("constant uint* root [[buffer(2)]]")
+
+    let disp = lower_dispatch_mesh("group.x + 1u", "1u", "1u", true, 0u32)?
+    assert disp.starts_with("if (tid == 0u)")
+    assert disp.contains("mgp.set_threadgroups_per_grid")
+    assert disp.contains("1024u")
+
+    let unguarded = lower_dispatch_mesh("4u", "2u", "1u", false, 64u32)?
+    assert unguarded.starts_with("{ ")
+    assert unguarded.contains("64u")
+
+    assert validate_dispatch_grid(0u32, 8u32, 1u32)? == 0u32
+    assert validate_dispatch_grid(32u32, 32u32, 1u32)? == 1024u32
+    assert (try validate_dispatch_grid(32u32, 33u32, 1u32)) is .Err(.Unsupported(_))
+    assert (try lower_dispatch_mesh("1u", "1u", "1u", true, 1025u32)) is .Err(.Unsupported(_))
+
+    // Exact boundary 16384 passes; 16385 returns StageError.Unsupported.
+    let at_max = AmplificationConfig { threadgroup_size: [1u32, 1u32, 1u32], payload_bytes: 16384u32 }
+    assert at_max.validate()? == 1u32
+    assert at_max.payload_words() == 4096u32
+    let over_max = AmplificationConfig { threadgroup_size: [1u32, 1u32, 1u32], payload_bytes: 16385u32 }
+    assert (try over_max.validate()) is .Err(.Unsupported(_))
+
+    // Zero threadgroup dimension -> Invalid; > 1024 -> Unsupported; > 128 fails DXIL limit.
+    let zero_tg = AmplificationConfig { threadgroup_size: [0u32, 1u32, 1u32], payload_bytes: 0u32 }
+    assert (try zero_tg.validate()) is .Err(.Invalid(_))
+    let huge_tg = AmplificationConfig { threadgroup_size: [32u32, 33u32, 1u32], payload_bytes: 0u32 }
+    assert (try huge_tg.validate()) is .Err(.Unsupported(_))
+    let sm65_tg = AmplificationConfig { threadgroup_size: [256u32, 1u32, 1u32], payload_bytes: 0u32 }
+    assert sm65_tg.validate()? == 256u32
+    assert (try sm65_tg.validate_dxil_limits()) is .Err(.Invalid(_))
+
+    let info = cfg.stage_info()?
+    assert info == shader_types.StageInfo.Amplification {
+        threadgroup_size: [32u32, 1u32, 1u32]
+        max_payload_size_in_bytes: 64u32
+    }
+}
+
+test "mesh shader line and triangle lowering and limit errors" {
+    let line_cfg = sample_ms_line_cfg()
+    let line_sig = emit_mesh_signature(line_cfg)?
+    assert line_sig.contains("metal::mesh<PFVertexOut, void, 64, 32, metal::topology::line> out_mesh")
+    assert line_sig.contains("const object_data PFPayload& payload [[payload]]")
+
+    let counts = lower_set_mesh_output_counts(line_cfg, "v_n", "p_n", true)?
+    assert counts.contains("if (tid == 0u)")
+    assert counts.contains("min(uint(v_n), 64u)")
+    assert counts.contains("min(uint(p_n), 32u)")
+    assert counts.contains("out_mesh.set_primitive_count")
+
+    let line_idx = lower_emit_indices(line_cfg, "tid", "tid * 2u", "tid * 2u + 1u", .None)?
+    assert line_idx.contains("_pf_p * 2u + 0u")
+    assert line_idx.contains("_pf_p * 2u + 1u")
+    assert (try lower_emit_indices(line_cfg, "0u", "0u", "1u", .Some("2u"))) is .Err(.Invalid(_))
+
+    assert lower_get_mesh_payload_word(line_cfg, 8u32)? == "payload.words[2u]"
+    assert (try lower_get_mesh_payload_word(line_cfg, 2u32)) is .Err(.Invalid(_))
+    assert (try lower_get_mesh_payload_word(line_cfg, 16u32)) is .Err(.Invalid(_))
+
+    let tri_cfg = sample_ms_tri_cfg()
+    let tri_structs = emit_mesh_structs(tri_cfg)?
+    assert tri_structs.contains("bool culled [[primitive_culled]];")
+    assert tri_structs.contains("uint rt_index [[render_target_array_index]];")
+    assert tri_structs.contains("uint vp_index [[viewport_array_index]];")
+    assert tri_structs.contains("uint prim_id [[primitive_id]];")
+    assert tri_structs.contains("uint shading_rate [[user(pf_sv_shadingrate_0)]];")
+    assert tri_cfg.has_emulated_shading_rate()
+    assert tri_cfg.warnings().len() == 1u64
+
+    assert lower_get_mesh_payload_field(tri_cfg, "base_vertex")? == "payload.base_vertex"
+    assert (try lower_get_mesh_payload_field(tri_cfg, "missing")) is .Err(.Invalid(_))
+
+    let sv = lower_store_vertex_output(tri_cfg, 0u32, 0u32, "tid", "1.0f", "v")?
+    assert sv.contains("v.pos[0] = pf_pos_f32(1.0f);")
+    assert sv.contains("out_mesh.set_vertex(uint(tid), v);")
+
+    let sp_cull = lower_store_primitive_output(tri_cfg, 0u32, 0u32, "tid", "1u", "p")?
+    assert sp_cull.contains("p.culled = bool(1u);")
+    assert sp_cull.contains("out_mesh.set_primitive(uint(tid), p);")
+
+    let tri_idx = lower_emit_indices(tri_cfg, "0u", "0u", "1u", .Some("2u"))?
+    assert tri_idx.contains("_pf_p * 3u + 2u")
+    assert (try lower_emit_indices(tri_cfg, "0u", "0u", "1u", .None)) is .Err(.Invalid(_))
+
+    // Reject exceeding Metal 4 limits and point topology with StageError.Unsupported.
+    let bad_v = MeshConfig { max_vertices: 257u32, ..sample_ms_tri_cfg() }
+    assert (try bad_v.validate()) is .Err(.Unsupported(_))
+    let bad_p = MeshConfig { max_primitives: 513u32, ..sample_ms_tri_cfg() }
+    assert (try bad_p.validate()) is .Err(.Unsupported(_))
+    let mid_p = MeshConfig { max_primitives: 300u32, ..sample_ms_tri_cfg() }
+    assert mid_p.validate()? == 64u32
+    assert (try mid_p.validate_dxil_limits()) is .Err(.Invalid(_))
+    let bad_pay = MeshConfig { payload_bytes: 16385u32, ..sample_ms_line_cfg() }
+    assert (try bad_pay.validate()) is .Err(.Unsupported(_))
+    let bad_pt = MeshConfig { topology: .Point, ..sample_ms_line_cfg() }
+    assert (try bad_pt.validate()) is .Err(.Unsupported(_))
+    let no_pos = MeshConfig {
+        vertex_outputs: [
+            MeshVertexAttr { id: 0u32, name: "TEXCOORD", field: "uv", semantic: .Varying, component: .Float, width: 2u32 }
+        ]
+        ..sample_ms_line_cfg()
+    }
+    assert (try no_pos.validate()) is .Err(.Unsupported(_))
+
+    let sig_field = dxil_parse.SignatureField {
+        id: 7u32
+        row: 0u32
+        name: "NORMAL"
+        index: 1u32
+        semantic: .Varying
+        component: .Float
+        width: 3u32
+        interpolation: .CenterPerspective
+        register: 1u32
+        mask: 7u32
+    }
+    let converted = MeshVertexAttr.from_signature_field(sig_field)?
+    assert converted.field == "s7_0"
+    assert converted.width == 3u32
+    let ms_info = tri_cfg.stage_info()?
+    assert ms_info is .Mesh { max_vertex_output_count: 128, max_primitive_output_count: 128, primitive_topology: 2, .. }
+
+    assert MeshTopology.from_dxil(1u32)? == .Line
+    assert MeshTopology.from_dxil(2u32)? == .Triangle
+    assert (try MeshTopology.from_dxil(3u32)) is .Err(.Unsupported(_))
+    assert MeshPrimitiveSemantic.from_dxil(29u32, "SV_ShadingRate")? == .ShadingRate
+    assert MeshPrimitiveSemantic.from_dxil(30u32, "SV_CullPrimitive")? == .CullPrimitive
+
+    // IR instruction bridge.
+    let sh = dxil_parse.Shader.new()
+    let c3 = push_ir_val(mut sh, dxil_parse.UINT, .Bits(3u64))
+    let c1 = push_ir_val(mut sh, dxil_parse.UINT, .Bits(1u64))
+    let c0 = push_ir_val(mut sh, dxil_parse.UINT, .Zero)
+    let c2 = push_ir_val(mut sh, dxil_parse.UINT, .Bits(2u64))
+    let pay_res = push_ir_val(mut sh, .Pointer { space: 0u32, scalar: .None }, .Result)
+    assert lower_mesh_ir_inst(tri_cfg, sh, dx_inst(.None, OP_SET_MESH_OUTPUT_COUNTS, [c3, c1]))?.contains("set_primitive_count")
+    assert lower_mesh_ir_inst(tri_cfg, sh, dx_inst(.None, OP_EMIT_INDICES, [c0, c0, c1, c2]))?.contains("set_index")
+    assert lower_mesh_ir_inst(tri_cfg, sh, dx_inst(.Some(pay_res), OP_GET_MESH_PAYLOAD, []))?.contains("&payload")
+    assert lower_amplification_ir_inst(sample_as_cfg(), sh, dx_inst(.None, OP_DISPATCH_MESH, [c1, c1, c1, c0]))?.contains("set_threadgroups_per_grid")
+}
+
+test "tessellation hull domain lowering validation and NaN factor packing" {
+    let hs_tri = sample_hs_tri_cfg()
+    hs_tri.validate()?
+    let hs_sig = emit_hull_signature(hs_tri)?
+    assert hs_sig.contains("device MTLTriangleTessellationFactorsHalf* factors")
+    assert hs_sig.contains("max_total_threads_per_threadgroup(3)")
+
+    let hs_quad = sample_hs_quad_cfg()
+    hs_quad.validate()?
+    assert emit_hull_signature(hs_quad)?.contains("device MTLQuadTessellationFactorsHalf* factors")
+
+    assert lower_hull_output_cp_id() == "cpid"
+    assert lower_tess_primitive_id() == "patch_id"
+    assert lower_hull_load_input(hs_tri, 0u32, 0u32, "cpid")? == "cp_in[patch_id * 3u + min(uint(cpid), 2u)].pos[0]"
+    assert lower_hull_load_output_cp(hs_tri, 0u32, 1u32, "0u")? == "tg_cp_out[min(uint(0u), 2u)].pos[1]"
+    assert lower_hull_store_patch_constant(hs_tri, 0u32, 0u32, "1.0f")? == "pc.center[0] = 1.0f;"
+    assert lower_hull_load_patch_constant(hs_tri, 0u32, 0u32)? == "pc.center[0]"
+
+    let ds_tri = sample_ds_tri_cfg()
+    let ds_tri_sig = emit_domain_signature(ds_tri)?
+    assert ds_tri_sig.contains("[[patch(triangle, 3), host_name(\"ds_tri\")]]")
+    assert ds_tri_sig.contains("vertex PFDomainOut pf_domain_main(float3 loc [[position_in_patch]]")
+    assert ds_tri_sig.contains("patch_control_point<PFDomainCPIn> cp [[stage_in]]")
+    assert ds_tri_sig.contains("uint patch_id [[patch_id]]")
+    assert lower_domain_location(.Tri, 2u32)? == "loc.z"
+    assert (try lower_domain_location(.Tri, 3u32)) is .Err(.Invalid(_))
+
+    let ds_quad = sample_ds_quad_cfg()
+    let ds_quad_sig = emit_domain_signature(ds_quad)?
+    assert ds_quad_sig.contains("[[patch(quad, 4), host_name(\"ds_quad\")]]")
+    assert ds_quad_sig.contains("float2 loc [[position_in_patch]]")
+    assert lower_domain_location(.Quad, 1u32)? == "loc.y"
+    assert (try lower_domain_location(.Quad, 2u32)) is .Err(.Invalid(_))
+
+    // StageError.Unsupported for IsoLine and control points > 32.
+    let iso_hs = HullConfig { domain: .IsoLine, ..sample_hs_tri_cfg() }
+    assert (try iso_hs.validate()) is .Err(.Unsupported(_))
+    let iso_ds = DomainConfig { domain: .IsoLine, ..sample_ds_tri_cfg() }
+    assert (try iso_ds.validate()) is .Err(.Unsupported(_))
+    let cp33_hs = HullConfig { input_control_points: 33u32, ..sample_hs_tri_cfg() }
+    assert (try cp33_hs.validate()) is .Err(.Unsupported(_))
+    let cp33_out_hs = HullConfig { output_control_points: 33u32, ..sample_hs_tri_cfg() }
+    assert (try cp33_out_hs.validate()) is .Err(.Unsupported(_))
+    let cp33_ds = DomainConfig { input_control_points: 33u32, ..sample_ds_tri_cfg() }
+    assert (try cp33_ds.validate()) is .Err(.Unsupported(_))
+    let line_tri = HullConfig { output_topology: .Line, ..sample_hs_tri_cfg() }
+    assert (try line_tri.validate()) is .Err(.Invalid(_))
+    let bad_ds_slot = DomainConfig { patch_constant_buffer_index: 2u32, ..sample_ds_quad_cfg() }
+    assert (try bad_ds_slot.validate()) is .Err(.Invalid(_))
+    let hs_info = hs_tri.stage_info()?
+    assert hs_info is .Hull { input_control_point_count: 3, output_control_point_count: 3, tessellation_type_half: true, .. }
+    let ds_info = ds_quad.stage_info()?
+    assert ds_info is .Domain { input_control_point_count: 4, tessellation_type_half: true, .. }
+
+    // NaN / negative / 0 -> 0.0h (0x0000) culling; tiny positive clamps up to min_factor.
+    let nan = std.f32.from_bits(0x7FC0_0000u32)
+    let neg_zero = std.f32.from_bits(0x8000_0000u32)
+    let pos_inf = std.f32.from_bits(0x7F80_0000u32)
+    assert f32_to_f16_bits(0.0f32) == 0x0000u16
+    assert f32_to_f16_bits(1.0f32) == 0x3C00u16
+    assert f32_to_f16_bits(2.0f32) == 0x4000u16
+    assert f32_to_f16_bits(63.0f32) == 0x53E0u16
+    assert f32_to_f16_bits(64.0f32) == 0x5400u16
+
+    assert sanitize_tess_factor(nan, .Integer, 64.0f32) == 0.0f32
+    assert sanitize_tess_factor(-3.0f32, .Integer, 64.0f32) == 0.0f32
+    assert sanitize_tess_factor(neg_zero, .Integer, 64.0f32) == 0.0f32
+    assert sanitize_tess_factor(0.0f32, .Integer, 64.0f32) == 0.0f32
+    assert sanitize_tess_factor(0.00001f32, .Integer, 64.0f32) == 1.0f32
+    assert sanitize_tess_factor(0.5f32, .FractionalEven, 64.0f32) == 2.0f32
+    assert sanitize_tess_factor(pos_inf, .FractionalOdd, 64.0f32) == 63.0f32
+    assert sanitize_tess_factor(pos_inf, .Integer, 64.0f32) == 64.0f32
+
+    let culled_tri = pack_tri_tess_factors([4.0f32, nan, 4.0f32], 8.0f32, .Integer, 64.0f32)
+    assert culled_tri.culled
+    assert culled_tri.edge_bits == [0u16, 0u16, 0u16]
+    assert culled_tri.inside_bits == 0u16
+
+    let live_tri = pack_tri_tess_factors([1.0f32, 2.0f32, 100.0f32], -1.0f32, .FractionalOdd, 64.0f32)
+    assert !live_tri.culled
+    assert live_tri.edge_bits == [0x3C00u16, 0x4000u16, 0x53E0u16]
+    // Per D3D11.3, inside factor <= 0 does not cull when all edges are positive.
+    assert live_tri.inside_bits == 0x3C00u16
+
+    let culled_quad = pack_quad_tess_factors([2.0f32, 2.0f32, -0.5f32, 2.0f32], [4.0f32, 4.0f32], .FractionalEven, 64.0f32)
+    assert culled_quad.culled
+    assert culled_quad.edge_bits == [0u16, 0u16, 0u16, 0u16]
+    assert culled_quad.inside_bits == [0u16, 0u16]
+
+    // Verify DXIL IR dispatch of 103 (LoadOutputControlPoint) vs 104 (LoadPatchConstant).
+    let sh = dxil_parse.Shader.new()
+    let c0 = push_ir_val(mut sh, dxil_parse.UINT, .Zero)
+    let r0 = push_ir_val(mut sh, dxil_parse.FLOAT, .Result)
+    let r1 = push_ir_val(mut sh, dxil_parse.FLOAT, .Result)
+    assert lower_hull_ir_inst(hs_tri, .PatchConstant, sh, dx_inst(.Some(r0), 103u32, [c0, c0, c0, c0]))?
+        == "v$r0 = tg_cp_out[min(uint(0u), 2u)].pos[0];"
+    assert lower_hull_ir_inst(hs_tri, .PatchConstant, sh, dx_inst(.Some(r1), 104u32, [c0, c0, c0]))?
+        == "v$r1 = pc.center[0];"
+    assert (try lower_hull_ir_inst(hs_tri, .ControlPoint, sh, dx_inst(.Some(r0), 103u32, [c0, c0, c0, c0]))) is .Err(.Invalid(_))
+    assert lower_domain_ir_inst(ds_tri, sh, dx_inst(.Some(r1), 104u32, [c0, c0, c0]))?
+        == "v$r1 = patch_const[patch_id].center[0];"
+    assert lower_domain_ir_inst(ds_tri, sh, dx_inst(.Some(r1), 105u32, [c0]))?
+        == "v$r1 = loc.x;"
+}
+
+test "geometry shader strip expansion alternating winding and limits" {
+    // TriangleStrip of 5 vertices -> 3 triangles with alternating winding & leading vertex in slot 0:
+    // k=0 (even): (0, 1, 2), k=1 (odd): (1, 3, 2), k=2 (even): (2, 3, 4).
+    let ev5: Vec<GsStreamEvent> = [.Emit, .Emit, .Emit, .Emit, .Emit]
+    assert expand_strip_indices(.TriangleStrip, ev5, 16u32) == [0u32, 1u32, 2u32, 1u32, 3u32, 2u32, 2u32, 3u32, 4u32]
+
+    // Cut resets strip parity and discards trailing short strips (< 3 verts).
+    let ev_cut: Vec<GsStreamEvent> = [
+        .Emit, .Emit, .Emit, .Emit, .Cut,
+        .Emit, .Emit, .Cut,
+        .Emit, .Emit, .Emit,
+    ]
+    assert expand_strip_indices(.TriangleStrip, ev_cut, 16u32) == [0u32, 1u32, 2u32, 1u32, 3u32, 2u32, 6u32, 7u32, 8u32]
+
+    // Extra emits past max_vertices are dropped.
+    assert expand_strip_indices(.TriangleStrip, ev5, 4u32) == [0u32, 1u32, 2u32, 1u32, 3u32, 2u32]
+
+    // LineStrip & Point expansion with cuts.
+    let ev_line: Vec<GsStreamEvent> = [.Emit, .Emit, .Emit, .Cut, .Emit, .Emit]
+    assert expand_strip_indices(.LineStrip, ev_line, 16u32) == [0u32, 1u32, 1u32, 2u32, 3u32, 4u32]
+    let ev_pt: Vec<GsStreamEvent> = [.Emit, .Cut, .Emit, .Emit]
+    assert expand_strip_indices(.Point, ev_pt, 16u32) == [0u32, 1u32, 2u32]
+
+    // Validation & StageError.Unsupported cases.
+    let gs = sample_gs_tri_strip_cfg()
+    gs.validate()?
+    assert gs.max_primitive_count() == 6u32
+    assert lower_emit_stream(gs, 0u32)? == "pf_gs_emit(out_mesh, pf_stream, cur_v, cur_p);"
+    assert lower_cut_stream(0u32)? == "pf_gs_cut(pf_stream);"
+    assert lower_emit_then_cut_stream(gs, 0u32)? == "pf_gs_emit(out_mesh, pf_stream, cur_v, cur_p); pf_gs_cut(pf_stream);"
+    assert lower_gs_instance_id() == "gs_instance_id"
+    assert lower_gs_primitive_id() == "primitive_id"
+    assert lower_gs_view_id(gs)? == "pf_view_id"
+
+    assert (try lower_emit_stream(gs, 1u32)) is .Err(.Unsupported(_))
+    assert (try lower_cut_stream(2u32)) is .Err(.Unsupported(_))
+    assert (try lower_emit_then_cut_stream(gs, 3u32)) is .Err(.Unsupported(_))
+
+    let multi_stream = GsConfig { stream_mask: 0b11u32, ..sample_gs_tri_strip_cfg() }
+    assert (try multi_stream.validate()) is .Err(.Unsupported(_))
+    let line_adj = GsConfig { input_primitive: .LineAdj, ..sample_gs_tri_strip_cfg() }
+    assert (try line_adj.validate()) is .Err(.Unsupported(_))
+    let tri_adj = GsConfig { input_primitive: .TriangleAdj, ..sample_gs_tri_strip_cfg() }
+    assert (try tri_adj.validate()) is .Err(.Unsupported(_))
+    let over_v = GsConfig {
+        max_vertex_count: 257u32
+        outputs: [
+            GsOutputAttr { id: 0u32, name: "SV_Position", field: "pos", semantic: .Position, component: .Float, width: 4u32 }
+        ]
+        input_primitive: .Point
+        output_topology: .Point
+    }
+    assert (try over_v.validate()) is .Err(.Unsupported(_))
+
+    // Construct from dxil_parse.GeometryState and exercise IR dispatch.
+    let parsed_gs = GsConfig.from_geometry_state(dxil_parse.GeometryState {
+        input: 3u32
+        max_vertices: 12u32
+        topology: 5u32
+        instances: 4u32
+    })?
+    assert parsed_gs.input_primitive == .Triangle
+    assert parsed_gs.output_topology == .TriangleStrip
+    assert parsed_gs.max_vertex_count == 12u32
+    assert parsed_gs.instance_count == 4u32
+
+    let gsh = dxil_parse.Shader.new()
+    let gc0 = push_ir_val(mut gsh, dxil_parse.UINT, .Zero)
+    let gr0 = push_ir_val(mut gsh, dxil_parse.UINT, .Result)
+    assert lower_gs_ir_inst(gs, gsh, dx_inst(.None, OP_EMIT_STREAM, [gc0]))?.contains("pf_gs_emit")
+    assert lower_gs_ir_inst(gs, gsh, dx_inst(.None, OP_CUT_STREAM, [gc0]))?.contains("pf_gs_cut")
+    assert lower_gs_ir_inst(gs, gsh, dx_inst(.None, OP_EMIT_THEN_CUT_STREAM, [gc0]))?.contains("pf_gs_cut")
+    assert lower_gs_ir_inst(gs, gsh, dx_inst(.Some(gr0), OP_GS_INSTANCE_ID, []))? == "v$gr0 = gs_instance_id;"
+    assert lower_gs_ir_inst(gs, gsh, dx_inst(.Some(gr0), OP_PRIMITIVE_ID, []))? == "v$gr0 = primitive_id;"
+    assert lower_gs_ir_inst(gs, gsh, dx_inst(.Some(gr0), OP_VIEW_ID, []))? == "v$gr0 = pf_view_id;"
+
+    let info = gs.stage_info()?
+    assert info is .Geometry { rt_array_index_record_id: 1, viewport_array_index_record_id: 2, instance_count: 2, .. }
+}
+
+// --- Live `xcrun -sdk macosx metal -std=metal4.0` compilation harness ---
+
+priv fn probe_xcrun_metal() -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var_non_empty("PORT_SKIP_METAL_COMPILE").is_some() {
+        return false
+    }
+    let cmd = std.sys.command("xcrun")
+    std.sys.arg(mut cmd, "-sdk")
+    std.sys.arg(mut cmd, "macosx")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "metal")
+    let .Ok(out) = try std.sys.Process.run_status(cmd) else {
+        return false
+    }
+    match out.status {
+        .Code { code } if code == 0u8 => {
+            let trimmed = out.stdout.trim()
+            if trimmed.is_empty() {
+                false
+            } else {
+                try { std.sys.Fs.exists(trimmed)? } catch { std.sys.IoError { .. } => false }
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn compile_metal4_stdin(msl: str) -> Result<(), str> needs { std.sys.Process } {
+    let cmd = std.sys.command("xcrun")
+    std.sys.arg(mut cmd, "-sdk")
+    std.sys.arg(mut cmd, "macosx")
+    std.sys.arg(mut cmd, "metal")
+    std.sys.arg(mut cmd, "-std=metal4.0")
+    std.sys.arg(mut cmd, "-x")
+    std.sys.arg(mut cmd, "metal")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "-")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "/dev/null")
+    let child = match (try std.sys.spawn_stdin(cmd)) {
+        .Ok(c) => move c
+        .Err(e) => return .Err("failed to spawn xcrun metal: ${std.text.show(e.kind)}")
+    }
+    let raw: [u8] = msl
+    match (try child.write_all(raw)) {
+        .Ok(()) => {}
+        .Err(e) => {
+            child.abort()
+            return .Err("failed writing MSL to stdin: ${std.text.show(e.kind)}")
+        }
+    }
+    child.close_stdin()
+    let out = match (try child.close()) {
+        .Ok(o) => move o
+        .Err(e) => return .Err("failed waiting on xcrun metal: ${std.text.show(e.kind)}")
+    }
+    match out.status {
+        .Code { code } if code == 0u8 => .Ok(())
+        .Code { code } => .Err("exit $code: ${out.stderr.trim()}")
+        .Signal { number } => .Err("terminated by signal $number")
+        .Unknown => .Err("unknown exit status")
+    }
+}
+
+priv fn assert_compiles_metal4(
+    label: str,
+    msl: str,
+    mut compiled: u64,
+) needs { std.sys.Process, std.r#test.Asserts } {
+    match compile_metal4_stdin(msl) {
+        .Ok(()) => {
+            compiled += 1u64
+        }
+        .Err(err) => {
+            std.r#test.fail_msg("metal4.0 compilation failed for $label: $err\n--- MSL ---\n$msl")
+        }
+    }
+}
+
+test "live metal4 compilation succeeds for all eleven stage kernels" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if !probe_xcrun_metal() {
+            dbg("dxil_stages_metal4_skipped=true")
+            return
+        }
+
+        // Negative sanity check proving invalid MSL is rejected by xcrun metal.
+        assert compile_metal4_stdin("this is not valid metal;").is_err()
+
+        let compiled: u64 = 0u64
+
+        // 1. AS with payload + dispatchMesh.
+        let as_cfg = sample_as_cfg()
+        let as_body = "if (tid == 0u) { payload.meshlet_ids = root[group.x]; payload.count = 1u; }\n${lower_dispatch_mesh("1u", "1u", "1u", true, 0u32)?}"
+        assert_compiles_metal4("as_with_payload", emit_amplification_shader(as_cfg, as_body)?, mut compiled)
+
+        // 2. AS without payload (0 bytes).
+        let as_np = sample_as_nopayload_cfg()
+        let as_np_body = lower_dispatch_mesh("0u", "1u", "1u", true, 0u32)?
+        assert_compiles_metal4("as_no_payload", emit_amplification_shader(as_np, as_np_body)?, mut compiled)
+
+        // 3. MS line topology.
+        let ms_line = sample_ms_line_cfg()
+        let ms_line_body = "PFVertexOut v = {};\n${lower_set_mesh_output_counts(ms_line, "2u", "1u", true)?}\n${lower_store_vertex_output(ms_line, 0u32, 0u32, "tid", "float(${lower_get_mesh_payload_word(ms_line, 0u32)?})", "v")?}\n${lower_emit_indices(ms_line, "0u", "0u", "1u", .None)?}"
+        assert_compiles_metal4("ms_line", emit_mesh_shader(ms_line, ms_line_body)?, mut compiled)
+
+        // 4. MS triangle topology with primitive outputs (incl. SV_CullPrimitive & SV_ShadingRate).
+        let ms_tri = sample_ms_tri_cfg()
+        let ms_tri_body = "PFVertexOut v = {};\nPFPrimOut p = {};\n${lower_set_mesh_output_counts(ms_tri, "3u", "1u", true)?}\n${lower_store_vertex_output(ms_tri, 0u32, 0u32, "tid", "float(${lower_get_mesh_payload_field(ms_tri, "base_vertex")?} + root[0])", "v")?}\n${lower_store_vertex_output(ms_tri, 1u32, 0u32, "tid", "0.5f", "v")?}\n${lower_store_primitive_output(ms_tri, 0u32, 0u32, "0u", "0u", "p")?}\n${lower_store_primitive_output(ms_tri, 1u32, 0u32, "0u", "0u", "p")?}\n${lower_store_primitive_output(ms_tri, 2u32, 0u32, "0u", "0u", "p")?}\n${lower_store_primitive_output(ms_tri, 3u32, 0u32, "0u", "0u", "p")?}\n${lower_store_primitive_output(ms_tri, 4u32, 0u32, "0u", "0u", "p")?}\n${lower_emit_indices(ms_tri, "0u", "0u", "1u", .Some("2u"))?}"
+        assert_compiles_metal4("ms_triangle", emit_mesh_shader(ms_tri, ms_tri_body)?, mut compiled)
+
+        // 5. HS triangle compute factor writer.
+        let hs_tri = sample_hs_tri_cfg()
+        let hs_tri_cp = lower_hull_store_output(hs_tri, 0u32, 0u32, lower_hull_load_input(hs_tri, 0u32, 0u32, lower_hull_output_cp_id())?)?
+        let hs_tri_f = TriFactorExprs { edges: ["_e", "4.0f", "4.0f"], inside: "4.0f" }
+        let hs_tri_pc = "${lower_hull_store_patch_constant(hs_tri, 0u32, 0u32, lower_hull_load_output_cp(hs_tri, 0u32, 0u32, "0u")?)?}\nfloat _e = ${lower_hull_load_patch_constant(hs_tri, 0u32, 0u32)?};\n${lower_pack_tri_factors("factors", lower_tess_primitive_id(), hs_tri_f)?}"
+        assert_compiles_metal4("hs_tri", emit_hull_shader(hs_tri, hs_tri_cp, hs_tri_pc)?, mut compiled)
+
+        // 6. HS quad compute factor writer.
+        let hs_quad = sample_hs_quad_cfg()
+        let hs_quad_cp = lower_hull_store_output(hs_quad, 0u32, 0u32, lower_hull_load_input(hs_quad, 0u32, 0u32, "cpid")?)?
+        let hs_quad_f = QuadFactorExprs { edges: ["2.0f", "2.0f", "2.0f", "2.0f"], inside: ["2.0f", "2.0f"] }
+        let hs_quad_pc = "${lower_hull_store_patch_constant(hs_quad, 0u32, 0u32, "2.0f")?}\n${lower_pack_quad_factors("factors", "patch_id", hs_quad_f)?}"
+        assert_compiles_metal4("hs_quad", emit_hull_shader(hs_quad, hs_quad_cp, hs_quad_pc)?, mut compiled)
+
+        // 7. DS triangle [[patch(triangle, 3)]] vertex.
+        let ds_tri = sample_ds_tri_cfg()
+        let ds_tri_body = "${lower_domain_store_output(ds_tri, 0u32, 0u32, "${lower_domain_load_input(ds_tri, 0u32, 0u32, "0u")?} * ${lower_domain_location(.Tri, 0u32)?} + ${lower_domain_load_patch_constant(ds_tri, 0u32, 0u32)?}")?}\n${lower_domain_store_output(ds_tri, 1u32, 0u32, lower_domain_location(.Tri, 1u32)?)?}\n${lower_domain_store_output(ds_tri, 1u32, 1u32, lower_domain_location(.Tri, 2u32)?)?}"
+        assert_compiles_metal4("ds_tri", emit_domain_shader(ds_tri, ds_tri_body)?, mut compiled)
+
+        // 8. DS quad [[patch(quad, 4)]] vertex.
+        let ds_quad = sample_ds_quad_cfg()
+        let ds_quad_body = "${lower_domain_store_output(ds_quad, 0u32, 0u32, "${lower_domain_load_input(ds_quad, 0u32, 0u32, "0u")?} * ${lower_domain_location(.Quad, 0u32)?} + ${lower_domain_load_patch_constant(ds_quad, 0u32, 0u32)?} + float(root[0])")?}\n${lower_domain_store_output(ds_quad, 1u32, 0u32, lower_tess_primitive_id())?}\n${lower_domain_store_output(ds_quad, 2u32, 0u32, "0u")?}"
+        assert_compiles_metal4("ds_quad", emit_domain_shader(ds_quad, ds_quad_body)?, mut compiled)
+
+        // 9. GS mesh-emulated triangle strip with cut, instances, primitive ID, and view ID.
+        let gs_tri = sample_gs_tri_strip_cfg()
+        let gs_tri_body = "${lower_gs_store_output(gs_tri, 0u32, 0u32, "${lower_gs_load_input(gs_tri, 0u32, 0u32, "0u")?} + float(root[0])")?}\n${lower_gs_store_output(gs_tri, 1u32, 0u32, lower_gs_instance_id())?}\n${lower_gs_store_output(gs_tri, 2u32, 0u32, lower_gs_view_id(gs_tri)?)?}\n${lower_gs_store_output(gs_tri, 3u32, 0u32, lower_gs_primitive_id())?}\n${lower_emit_stream(gs_tri, 0u32)?}\n${lower_emit_stream(gs_tri, 0u32)?}\n${lower_emit_then_cut_stream(gs_tri, 0u32)?}\n${lower_cut_stream(0u32)?}"
+        assert_compiles_metal4("gs_tri_strip", emit_gs_shader(gs_tri, gs_tri_body)?, mut compiled)
+
+        // 10. GS mesh-emulated line strip.
+        let gs_line = sample_gs_line_strip_cfg()
+        let gs_line_body = "${lower_gs_store_output(gs_line, 0u32, 0u32, lower_gs_load_input(gs_line, 0u32, 0u32, "0u")?)?}\n${lower_emit_stream(gs_line, 0u32)?}\n${lower_emit_then_cut_stream(gs_line, 0u32)?}"
+        assert_compiles_metal4("gs_line_strip", emit_gs_shader(gs_line, gs_line_body)?, mut compiled)
+
+        // 11. GS mesh-emulated point.
+        let gs_pt = sample_gs_point_cfg()
+        let gs_pt_body = "${lower_gs_store_output(gs_pt, 0u32, 0u32, lower_gs_load_input(gs_pt, 0u32, 0u32, "0u")?)?}\n${lower_emit_then_cut_stream(gs_pt, 0u32)?}"
+        assert_compiles_metal4("gs_point", emit_gs_shader(gs_pt, gs_pt_body)?, mut compiled)
+
+        dbg("dxil_stages_metal4_compiled=$compiled")
+        assert compiled == 11u64
+    }
+}

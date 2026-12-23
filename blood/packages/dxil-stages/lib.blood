@@ -1,0 +1,442 @@
+namespace dxil_stages
+
+// Shared facade, DXIL opcode constants (strictly matching Microsoft `DXIL.rst`
+// / `DxilConstants.h`), typed `StageError`, and MSL 4.0 formatting helpers for
+// Amplification (AS), Mesh (MS), Hull (HS), Domain (DS), and Geometry (GS)
+// stage lowering.
+//
+// Strictly pure (`caps: []`), zero FFI, zero C/ObjC sources, 100% game-agnostic.
+
+// --- DXIL intrinsic opcodes (`DXIL.rst` / `hlsl::DXIL::OpCode`) ---
+
+/// `dx.op.loadInput` (shared by HS, DS, and GS).
+pub const OP_LOAD_INPUT: u32 = 4u32
+/// `dx.op.storeOutput` (shared by HS, DS, and GS).
+pub const OP_STORE_OUTPUT: u32 = 5u32
+/// `dx.op.emitStream` (GS, SM 6.0+).
+pub const OP_EMIT_STREAM: u32 = 97u32
+/// `dx.op.cutStream` (GS, SM 6.0+).
+pub const OP_CUT_STREAM: u32 = 98u32
+/// `dx.op.emitThenCutStream` (GS, SM 6.0+).
+pub const OP_EMIT_THEN_CUT_STREAM: u32 = 99u32
+/// `dx.op.gsInstanceID` (GS, SM 6.0+).
+pub const OP_GS_INSTANCE_ID: u32 = 100u32
+/// `dx.op.loadOutputControlPoint` (HS patch-constant function, SM 6.0+).
+/// Per Microsoft `DXIL.rst`, opcode 103 is `LoadOutputControlPoint` and
+/// opcode 104 is `LoadPatchConstant`.
+pub const OP_LOAD_OUTPUT_CONTROL_POINT: u32 = 103u32
+/// `dx.op.loadPatchConstant` (HS/DS, SM 6.0+).
+/// Per Microsoft `DXIL.rst`, opcode 104 is `LoadPatchConstant` and
+/// opcode 103 is `LoadOutputControlPoint`.
+pub const OP_LOAD_PATCH_CONSTANT: u32 = 104u32
+/// `dx.op.domainLocation` (DS, SM 6.0+).
+pub const OP_DOMAIN_LOCATION: u32 = 105u32
+/// `dx.op.storePatchConstant` (HS patch-constant function, SM 6.0+).
+pub const OP_STORE_PATCH_CONSTANT: u32 = 106u32
+/// `dx.op.outputControlPointID` (HS control-point function, SM 6.0+).
+pub const OP_OUTPUT_CONTROL_POINT_ID: u32 = 107u32
+/// `dx.op.primitiveID` (HS, DS, and GS, SM 6.0+).
+pub const OP_PRIMITIVE_ID: u32 = 108u32
+/// `dx.op.viewID` (GS multiview, SM 6.1+).
+pub const OP_VIEW_ID: u32 = 138u32
+/// `dx.op.setMeshOutputCounts` (MS, SM 6.5+).
+pub const OP_SET_MESH_OUTPUT_COUNTS: u32 = 168u32
+/// `dx.op.emitIndices` (MS, SM 6.5+).
+pub const OP_EMIT_INDICES: u32 = 169u32
+/// `dx.op.getMeshPayload` (MS, SM 6.5+).
+pub const OP_GET_MESH_PAYLOAD: u32 = 170u32
+/// `dx.op.storeVertexOutput` (MS, SM 6.5+).
+pub const OP_STORE_VERTEX_OUTPUT: u32 = 171u32
+/// `dx.op.storePrimitiveOutput` (MS, SM 6.5+).
+pub const OP_STORE_PRIMITIVE_OUTPUT: u32 = 172u32
+/// `dx.op.dispatchMesh` (AS, SM 6.5+).
+pub const OP_DISPATCH_MESH: u32 = 173u32
+
+/// Return `true` iff `op` is a DXIL stage-lowering intrinsic handled by this package.
+pub fn is_stage_opcode(op: u32) -> bool {
+    match op {
+        4 | 5 | 97 | 98 | 99 | 100 | 103 | 104 | 105 | 106 | 107 | 108 | 138
+        | 168 | 169 | 170 | 171 | 172 | 173 => true
+        _ => false
+    }
+}
+
+/// Return the canonical `dx.op.*` base name for a supported stage opcode, or `.None`.
+pub fn opcode_name(op: u32) -> Option<str> {
+    match op {
+        4 => .Some("loadInput")
+        5 => .Some("storeOutput")
+        97 => .Some("emitStream")
+        98 => .Some("cutStream")
+        99 => .Some("emitThenCutStream")
+        100 => .Some("gsInstanceID")
+        103 => .Some("loadOutputControlPoint")
+        104 => .Some("loadPatchConstant")
+        105 => .Some("domainLocation")
+        106 => .Some("storePatchConstant")
+        107 => .Some("outputControlPointID")
+        108 => .Some("primitiveID")
+        138 => .Some("viewID")
+        168 => .Some("setMeshOutputCounts")
+        169 => .Some("emitIndices")
+        170 => .Some("getMeshPayload")
+        171 => .Some("storeVertexOutput")
+        172 => .Some("storePrimitiveOutput")
+        173 => .Some("dispatchMesh")
+        _ => .None
+    }
+}
+
+/// Return `true` iff `stage` is one of the five extended graphics stages lowered
+/// by `dxil_stages` (Amplification, Mesh, Hull, Domain, Geometry).
+pub fn is_extended_stage(stage: shader_types.ShaderStage) -> bool {
+    stage is .Amplification | .Mesh | .Hull | .Domain | .Geometry
+}
+
+/// Return the canonical Metal host-visible entry point name for `stage`,
+/// extending `dxil_bind.default_entry_name`.
+pub fn default_stage_entry_name(stage: shader_types.ShaderStage) -> str {
+    match stage {
+        .Amplification => "port_amplification"
+        .Mesh => "port_mesh"
+        .Hull => "port_hull"
+        .Domain => "port_domain"
+        .Geometry => "port_geometry"
+        .Compute => "port_compute"
+        .Vertex => "port_vertex"
+        .Fragment => "port_fragment"
+        _ => "port_shader"
+    }
+}
+
+/// Return `D3D12_SHADER_VISIBILITY` for an extended graphics stage
+/// (`2` = Hull, `3` = Domain, `4` = Geometry, `6` = Amplification, `7` = Mesh).
+pub fn stage_visibility(stage: shader_types.ShaderStage) -> u32 fails { StageError } {
+    match stage {
+        .Hull => 2u32
+        .Domain => 3u32
+        .Geometry => 4u32
+        .Amplification => 6u32
+        .Mesh => 7u32
+        _ => fail .Unsupported("stage ${stage.as_str()} is outside dxil_stages scope")
+    }
+}
+
+// --- Typed recoverable error ---
+
+/// Typed, recoverable error returned by `dxil_stages`, matching the `Invalid`
+/// vs `Unsupported` convention of `dxil_parse.DxilParseError`,
+/// `dxil_bind.BindError`, and `dxil_emit.EmitError`.
+@derive(Eq)
+pub enum StageError {
+    Invalid(str)
+    Unsupported(str)
+}
+
+/// Return `true` iff `e` is `StageError.Unsupported`.
+pub fn StageError.is_unsupported(e: StageError) -> bool {
+    e is .Unsupported(_)
+}
+
+/// Return `true` iff `e` is `StageError.Invalid`.
+pub fn StageError.is_invalid(e: StageError) -> bool {
+    e is .Invalid(_)
+}
+
+/// Return the inner diagnostic message of `e`.
+pub fn StageError.message(e: StageError) -> str {
+    match e {
+        .Invalid(s) => s.clone()
+        .Unsupported(s) => s.clone()
+    }
+}
+
+/// Prefix `e`'s diagnostic message with `where_label`, preserving its variant.
+pub fn StageError.at(e: StageError, where_label: str) -> StageError {
+    match e {
+        .Invalid(s) => .Invalid("$where_label: $s")
+        .Unsupported(s) => .Unsupported("$where_label: $s")
+    }
+}
+
+/// Format `e` for human-readable diagnostics.
+pub fn StageError.to_string(e: StageError) -> str {
+    match e {
+        .Invalid(s) => "invalid DXIL stage configuration: $s"
+        .Unsupported(s) => "unsupported DXIL stage feature: $s"
+    }
+}
+
+impl std.Show for StageError {
+    fn show(x: StageError, mut s: str) {
+        s.push(x.to_string())
+    }
+}
+
+/// Lift a `dxil_parse.DxilParseError` into `StageError`, preserving its kind.
+pub fn StageError.from_parse(e: dxil_parse.DxilParseError) -> StageError {
+    match e {
+        .Invalid(s) => .Invalid(s.clone())
+        .Unsupported(s) => .Unsupported(s.clone())
+    }
+}
+
+/// Lift a `dxil_bind.BindError` into `StageError`, preserving its kind.
+pub fn StageError.from_bind(e: dxil_bind.BindError) -> StageError {
+    match e {
+        .Invalid(s) => .Invalid(s.clone())
+        .Unsupported(s) => .Unsupported(s.clone())
+    }
+}
+
+// --- Shared MSL 4.0 preamble & helper snippets ---
+
+/// Standard MSL 4.0 header matching `dxil_emit/preamble.blood`.
+pub const MSL_HEADER: str = "#include <metal_stdlib>\nusing namespace metal;\n"
+
+/// D3D11/12 culls primitives whose `SV_Position` contains any `+/-Inf` lane;
+/// Apple Silicon rasterizes them. Replace exact `+/-Inf` bits with quiet NaN
+/// while leaving all finite and NaN lanes untouched (matching `dxil_emit`).
+pub const POS_F32_MSL: str = r#"inline float pf_pos_f32(float x) {
+    uint u = as_type<uint>(x);
+    return as_type<float>((u & 0x7fffffffu) == 0x7f800000u ? 0x7fc00000u : u);
+}
+"#
+
+/// Vector form of `pf_pos_f32` matching `dxil_emit/preamble.blood`.
+pub const POS_F32X4_MSL: str = r#"inline float4 pf_pos_f32x4(float4 p) {
+    uint4 u = as_type<uint4>(p);
+    return as_type<float4>(select(u, uint4(0x7fc00000u), (u & 0x7fffffffu) == 0x7f800000u));
+}
+"#
+
+/// Buffer slot for the top-level root argument buffer (`dxbc_core.ARGUMENT_BUFFER_BIND_POINT`).
+pub const ROOT_BUFFER_SLOT: u64 = dxbc_core.ARGUMENT_BUFFER_BIND_POINT
+/// Buffer slot for Hull/Domain patch-constant / shared data (`dxbc_core.ARGUMENT_BUFFER_HULL_DOMAIN_BIND_POINT`).
+pub const HULL_DOMAIN_BUFFER_SLOT: u64 = dxbc_core.ARGUMENT_BUFFER_HULL_DOMAIN_BIND_POINT
+/// Buffer slot for per-draw emulation uniforms such as `SV_ViewID` (`dxbc_core.ARGUMENT_BUFFER_UNIFORMS_BIND_POINT`).
+pub const UNIFORMS_BUFFER_SLOT: u64 = dxbc_core.ARGUMENT_BUFFER_UNIFORMS_BIND_POINT
+/// Buffer slot for packed vertex / control-point inputs (`dxbc_core.VERTEX_BUFFER_BIND_POINT`).
+pub const VERTEX_INPUT_BUFFER_SLOT: u64 = dxbc_core.VERTEX_BUFFER_BIND_POINT
+/// First Metal `[[attribute(N)]]` index for stage-in control points (`dxbc_core.STAGE_IN_ATTRIBUTE_START_INDEX`).
+pub const STAGE_IN_ATTR_BASE: u64 = dxbc_core.STAGE_IN_ATTRIBUTE_START_INDEX
+
+// --- Internal formatting, validation, and DXIL IR operand helpers ---
+
+priv fn bytes_to_str(move b: std.bytes.Bytes) -> str fails { StageError } {
+    try {
+        std.bytes.Bytes.into_str(move b)?
+    } catch {
+        std.Malformed { .. } => fail .Invalid("emitted MSL contains invalid UTF-8")
+    }
+}
+
+priv fn is_valid_msl_ident(name: str) -> bool {
+    let raw: [u8] = name
+    if raw.is_empty() {
+        return false
+    }
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        let ok = b == '_'
+            || (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (i > 0u64 && b >= '0' && b <= '9')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_msl_ident(name: str, label: str) fails { StageError } {
+    if !is_valid_msl_ident(name) {
+        fail .Invalid("invalid MSL $label identifier \"$name\"")
+    }
+}
+
+priv fn validate_msl_expr(expr: str, label: str) fails { StageError } {
+    let raw: [u8] = expr
+    if raw.is_empty() {
+        fail .Invalid("empty MSL expression for $label")
+    }
+    for b in raw {
+        if b == 0u8 || b == '\n' || b == '\r' {
+            fail .Invalid("MSL expression for $label contains NUL or newline")
+        }
+    }
+}
+
+priv fn resolve_field_name(explicit: str, id: u32, row: u32) -> str fails { StageError } {
+    let name: str = if explicit.is_empty() {
+        "s${id}_$row"
+    } else {
+        explicit.clone()
+    }
+    validate_msl_ident(name, "field")?
+    name
+}
+
+priv fn validate_width(width: u32, label: str) fails { StageError } {
+    if width < 1u32 || width > 4u32 {
+        fail .Invalid("$label width $width outside 1..=4")
+    }
+}
+
+priv fn scalar_msl_type(c: dxil_parse.SignatureComponent, is_bool: bool) -> str {
+    if is_bool {
+        return "bool"
+    }
+    match c {
+        .Float => "float"
+        .Int => "int"
+        .Uint => "uint"
+    }
+}
+
+priv fn vec_msl_type(
+    c: dxil_parse.SignatureComponent,
+    width: u32,
+    is_bool: bool,
+) -> str fails { StageError } {
+    validate_width(width, "signature")?
+    let base = scalar_msl_type(c, is_bool)
+    if width == 1u32 { base } else { "$base$width" }
+}
+
+priv fn lane_access(member: str, col: u32, width: u32) -> str fails { StageError } {
+    if col >= width {
+        fail .Invalid("column $col outside field $member of width $width")
+    }
+    if width == 1u32 { member.clone() } else { "$member[$col]" }
+}
+
+priv fn coerce_component_rhs(
+    c: dxil_parse.SignatureComponent,
+    is_bool: bool,
+    val: str,
+) -> str {
+    if is_bool {
+        return "bool($val)"
+    }
+    match c {
+        .Int => "as_type<int>($val)"
+        .Float | .Uint => val.clone()
+    }
+}
+
+priv fn varying_user_attr(
+    name: str,
+    index: u32,
+    interp: dxil_parse.InterpolationMode,
+    include_interp: bool,
+) -> str fails { StageError } {
+    let user = try {
+        dxil_bind.varying_user_name(name, index)?
+    } catch {
+        e => fail StageError.from_bind(e)
+    }
+    if !include_interp {
+        return "user($user)"
+    }
+    let q = dxil_bind.interpolation_msl_qualifier(interp)
+    if q.is_empty() { "user($user)" } else { "user($user), $q" }
+}
+
+priv fn join_comma(items: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..items.len() {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        out.push_str(items[i])
+    }
+    match (try std.bytes.Bytes.into_str(move out)) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+priv fn push_indented(mut out: std.bytes.Bytes, body: str, depth: u64) {
+    let raw: [u8] = body
+    let n = raw.len()
+    if n == 0u64 {
+        return
+    }
+    let start: u64 = 0u64
+    while start < n {
+        let end = start
+        while end < n && raw[end] != '\n' {
+            end += 1u64
+        }
+        let line_end = end
+        if line_end > start && raw[line_end - 1u64] == '\r' {
+            line_end -= 1u64
+        }
+        if line_end > start {
+            for _ in 0u64..depth {
+                out.push_str("  ")
+            }
+            for i in start..line_end {
+                out.push_byte(raw[i])
+            }
+        }
+        out.push_byte('\n')
+        start = if end < n { end + 1u64 } else { n }
+    }
+}
+
+/// Format an arbitrary `dxil_parse.Shader` value ID as an MSL expression matching
+/// `dxil_emit`'s `v<id>` SSA naming (for `Data.Result`) or typed scalar literal.
+priv fn ir_value_expr(shader: dxil_parse.Shader, id: u64) -> str fails { StageError } {
+    let v = try {
+        shader.value(id)?
+    } catch {
+        e => fail StageError.from_parse(e)
+    }
+    match v.data {
+        .Result => "v$id"
+        .Zero => match v.ty {
+            .Scalar(.Bool) => "false"
+            .Scalar(.F32) | .Scalar(.MinFloat) => "0.0f"
+            .Scalar(.U64) => "0ul"
+            _ => "0u"
+        }
+        .Bits(bits) => match v.ty {
+            .Scalar(.Bool) => if (bits & 1u64) != 0u64 { "true" } else { "false" }
+            .Scalar(.F32) | .Scalar(.MinFloat) => {
+                let lo = bits & 0xFFFF_FFFFu64
+                let hex: str = "0x"
+                std.text.push_hex_u64(mut hex, lo, 8u64)
+                "as_type<float>(${hex}u)"
+            }
+            .Scalar(.U64) => "${bits}ul"
+            _ => "${bits & 0xFFFF_FFFFu64}u"
+        }
+        .Undef => fail .Unsupported("live undef operand %$id")
+        _ => fail .Invalid("non-executable operand %$id")
+    }
+}
+
+priv fn ir_const_u32(shader: dxil_parse.Shader, id: u64) -> u32 fails { StageError } {
+    try {
+        shader.uint(id)?
+    } catch {
+        e => fail StageError.from_parse(e)
+    }
+}
+
+/// Validate a bounded index expression (`min(uint(expr), count - 1u)`).
+priv fn clamped_index_expr(expr: str, count: u32, label: str) -> str fails { StageError } {
+    validate_msl_expr(expr, label)?
+    if count == 0u32 {
+        fail .Invalid("$label bound count must be positive")
+    }
+    let last = count - 1u32
+    "min(uint($expr), ${last}u)"
+}
+
+/// Return the canonical `dxil_bind` member name for a `dxil_parse.SignatureField`.
+pub fn signature_field_member(f: dxil_parse.SignatureField) -> str {
+    dxil_bind.field_member_name(f)
+}

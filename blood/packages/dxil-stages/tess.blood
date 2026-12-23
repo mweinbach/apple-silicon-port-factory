@@ -1,0 +1,1198 @@
+namespace dxil_stages
+
+// Tessellation (Hull & Domain Shader, DXIL SM 6.0+) MSL 4.0 lowering helpers.
+//
+// Hull shaders lower to a compute kernel (`kernel void pf_hull_main`) with
+// `output_control_points` threads per patch threadgroup: threads execute the
+// control-point phase, synchronize via `threadgroup_barrier`, and lane 0 runs
+// the patch-constant phase to populate `PFPatchConst` and pack factors into
+// `MTLTriangleTessellationFactorsHalf` or `MTLQuadTessellationFactorsHalf`.
+//
+// Domain shaders lower to Apple Metal hardware post-tessellation vertex
+// shaders (`[[patch(triangle|quad, N)]] vertex`) receiving `position_in_patch`
+// (`float3` for `Tri`, `float2` for `Quad`), `patch_control_point<CPIn>`,
+// patch-constant buffer binding, and `uint patch_id [[patch_id]]`.
+//
+// Opcode numbers strictly follow Microsoft `DXIL.rst` / `DxilConstants.h`:
+// - `dx.op.loadInput` (4)
+// - `dx.op.storeOutput` (5)
+// - `dx.op.loadOutputControlPoint` (103)
+// - `dx.op.loadPatchConstant` (104)
+// - `dx.op.domainLocation` (105)
+// - `dx.op.storePatchConstant` (106)
+// - `dx.op.outputControlPointID` (107)
+// - `dx.op.primitiveID` (108)
+
+/// Maximum control points per patch supported by Metal 4 hardware tessellation
+/// and D3D11/12.
+pub const METAL_MAX_CONTROL_POINTS: u32 = 32u32
+/// Maximum tessellation factor under D3D11/12 and Metal 4.
+pub const METAL_MAX_TESS_FACTOR: f32 = 64.0f32
+/// Maximum `FractionalOdd` tessellation factor under D3D11.3 / Metal 4.
+pub const METAL_MAX_TESS_FACTOR_FRAC_ODD: f32 = 63.0f32
+/// Buffer slot for Hull shader output control points (disjoint from `dxbc_core` 0..=7).
+pub const HULL_OUTPUT_CP_BUFFER_SLOT: u64 = 8u64
+/// Buffer slot for Hull shader `MTL*TessellationFactorsHalf` output buffer.
+pub const HULL_FACTORS_BUFFER_SLOT: u64 = 9u64
+/// Maximum relative stage-in register index (`31 - STAGE_IN_ATTRIBUTE_START_INDEX`).
+pub const TESS_MAX_STAGE_IN_REGISTERS: u32 = 20u32
+
+/// DXIL tessellator domain (`DXIL::TessellatorDomain`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Domain {
+    IsoLine
+    Tri
+    Quad
+}
+
+/// Decode a DXIL `TessellatorDomain` raw integer (`1`=IsoLine, `2`=Tri, `3`=Quad).
+pub fn Domain.from_dxil(raw: u32) -> Domain fails { StageError } {
+    match raw {
+        1 => .IsoLine
+        2 => .Tri
+        3 => .Quad
+        _ => fail .Invalid("unknown DXIL tessellator domain $raw")
+    }
+}
+
+/// Encode `d` as a DXIL `TessellatorDomain` integer.
+pub fn Domain.to_dxil(d: Domain) -> u32 {
+    match d {
+        .IsoLine => 1u32
+        .Tri => 2u32
+        .Quad => 3u32
+    }
+}
+
+/// Return the Metal `[[patch(<name>, N)]]` keyword, rejecting `IsoLine` with
+/// `StageError.Unsupported`.
+pub fn Domain.msl_patch_name(d: Domain) -> str fails { StageError } {
+    match d {
+        .IsoLine => fail .Unsupported("IsoLine tessellation domain is unsupported by Metal hardware tessellation")
+        .Tri => "triangle"
+        .Quad => "quad"
+    }
+}
+
+/// Return the number of outer `SV_TessFactor` edges for `d`.
+pub fn Domain.edge_factor_count(d: Domain) -> u32 {
+    match d {
+        .IsoLine => 2u32
+        .Tri => 3u32
+        .Quad => 4u32
+    }
+}
+
+/// Return the number of `SV_InsideTessFactor` values for `d`.
+pub fn Domain.inside_factor_count(d: Domain) -> u32 {
+    match d {
+        .IsoLine => 0u32
+        .Tri => 1u32
+        .Quad => 2u32
+    }
+}
+
+/// Return the number of `SV_DomainLocation` components for `d` (`3` for `Tri`, `2` otherwise).
+pub fn Domain.location_components(d: Domain) -> u32 {
+    match d {
+        .Tri => 3u32
+        .IsoLine | .Quad => 2u32
+    }
+}
+
+/// Return the MSL `MTL*TessellationFactorsHalf` struct name for `d`.
+pub fn Domain.factor_struct_msl(d: Domain) -> str fails { StageError } {
+    match d {
+        .IsoLine => fail .Unsupported("IsoLine tessellation domain has no Metal hardware factor struct")
+        .Tri => "MTLTriangleTessellationFactorsHalf"
+        .Quad => "MTLQuadTessellationFactorsHalf"
+    }
+}
+
+/// DXIL tessellator partitioning mode (`DXIL::TessellatorPartitioning`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Partitioning {
+    Integer
+    Pow2
+    FractionalOdd
+    FractionalEven
+}
+
+/// Decode a DXIL `TessellatorPartitioning` integer (`1`..=`4`).
+pub fn Partitioning.from_dxil(raw: u32) -> Partitioning fails { StageError } {
+    match raw {
+        1 => .Integer
+        2 => .Pow2
+        3 => .FractionalOdd
+        4 => .FractionalEven
+        _ => fail .Invalid("unknown DXIL tessellator partitioning $raw")
+    }
+}
+
+/// Encode `p` as a DXIL `TessellatorPartitioning` integer.
+pub fn Partitioning.to_dxil(p: Partitioning) -> u32 {
+    match p {
+        .Integer => 1u32
+        .Pow2 => 2u32
+        .FractionalOdd => 3u32
+        .FractionalEven => 4u32
+    }
+}
+
+/// Return the corresponding `MTLTessellationPartitionMode` enumerator name.
+pub fn Partitioning.mtl_partition_mode_name(p: Partitioning) -> str {
+    match p {
+        .Integer => "MTLTessellationPartitionModeInteger"
+        .Pow2 => "MTLTessellationPartitionModePow2"
+        .FractionalOdd => "MTLTessellationPartitionModeFractionalOdd"
+        .FractionalEven => "MTLTessellationPartitionModeFractionalEven"
+    }
+}
+
+/// Minimum non-culled tessellation factor per D3D11.3 / Metal 4.
+pub fn Partitioning.min_factor(p: Partitioning) -> f32 {
+    match p {
+        .Integer | .Pow2 | .FractionalOdd => 1.0f32
+        .FractionalEven => 2.0f32
+    }
+}
+
+/// Maximum tessellation factor per D3D11.3 / Metal 4 (`63.0` for `FractionalOdd`).
+pub fn Partitioning.max_factor(p: Partitioning) -> f32 {
+    match p {
+        .FractionalOdd => METAL_MAX_TESS_FACTOR_FRAC_ODD
+        .Integer | .Pow2 | .FractionalEven => METAL_MAX_TESS_FACTOR
+    }
+}
+
+/// DXIL tessellator output topology (`DXIL::TessellatorOutputPrimitive`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OutputTopology {
+    Point
+    Line
+    TriangleCW
+    TriangleCCW
+}
+
+/// Decode a DXIL `TessellatorOutputPrimitive` integer (`1`..=`4`).
+pub fn OutputTopology.from_dxil(raw: u32) -> OutputTopology fails { StageError } {
+    match raw {
+        1 => .Point
+        2 => .Line
+        3 => .TriangleCW
+        4 => .TriangleCCW
+        _ => fail .Invalid("unknown DXIL tessellator output topology $raw")
+    }
+}
+
+/// Encode `t` as a DXIL `TessellatorOutputPrimitive` integer.
+pub fn OutputTopology.to_dxil(t: OutputTopology) -> u32 {
+    match t {
+        .Point => 1u32
+        .Line => 2u32
+        .TriangleCW => 3u32
+        .TriangleCCW => 4u32
+    }
+}
+
+/// Return the Metal `MTLWinding` label for triangle output topologies, or `.None`.
+pub fn OutputTopology.mtl_winding_name(t: OutputTopology) -> Option<str> {
+    match t {
+        .TriangleCW => .Some("MTLWindingClockwise")
+        .TriangleCCW => .Some("MTLWindingCounterClockwise")
+        .Point | .Line => .None
+    }
+}
+
+/// Control-point or patch-constant attribute shared between Hull and Domain configs.
+@derive(Eq, Show)
+pub struct TessAttr {
+    pub id: u32
+    pub name: str
+    pub index: u32 = 0u32
+    pub field: str = ""
+    pub component: dxil_parse.SignatureComponent = .Float
+    pub width: u32 = 4u32
+    pub register: u32 = 0u32
+}
+
+/// Semantic class for a Domain Shader output field.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DomainOutputSemantic {
+    Position
+    Varying
+    Layer
+    Viewport
+}
+
+/// One output field of a Domain Shader's post-tessellation vertex output struct.
+@derive(Eq, Show)
+pub struct DomainOutputAttr {
+    pub id: u32
+    pub name: str
+    pub index: u32 = 0u32
+    pub field: str = ""
+    pub semantic: DomainOutputSemantic = .Varying
+    pub component: dxil_parse.SignatureComponent = .Float
+    pub width: u32 = 4u32
+    pub interpolation: dxil_parse.InterpolationMode = .Undefined
+}
+
+/// Active execution phase when lowering a Hull Shader intrinsic.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum HullPhase {
+    ControlPoint
+    PatchConstant
+}
+
+/// Configuration for a DXIL SM 6.0+ Hull Shader lowered to a Metal compute kernel.
+@derive(Eq, Show)
+pub struct HullConfig {
+    pub entry_name: str = "port_hull"
+    pub patch_constant_name: str = "pf_patch_constant"
+    pub domain: Domain
+    pub partitioning: Partitioning = .Integer
+    pub output_topology: OutputTopology = .TriangleCW
+    pub input_control_points: u32
+    pub output_control_points: u32
+    /// Raw IEEE-754 `f32` maximum tessellation factor in `[1.0, 64.0]`.
+    pub max_tess_factor: f32 = 64.0f32
+    pub input_cp_type: str = "PFHullCPIn"
+    pub output_cp_type: str = "PFHullCPOut"
+    pub patch_const_type: str = "PFPatchConst"
+    pub input_attrs: Vec<TessAttr> = []
+    pub output_attrs: Vec<TessAttr> = []
+    pub patch_constants: Vec<TessAttr> = []
+    pub include_root_buffer: bool = false
+}
+
+/// Configuration for a DXIL SM 6.0+ Domain Shader (`[[patch(...)]] vertex`).
+@derive(Eq, Show)
+pub struct DomainConfig {
+    pub entry_name: str = "port_domain"
+    pub domain: Domain
+    pub input_control_points: u32
+    pub cp_in_type: str = "PFDomainCPIn"
+    pub patch_const_type: str = "PFPatchConst"
+    pub output_type: str = "PFDomainOut"
+    pub patch_constant_buffer_index: u32 = 3u32
+    pub input_attrs: Vec<TessAttr> = []
+    pub patch_constants: Vec<TessAttr> = []
+    pub outputs: Vec<DomainOutputAttr> = []
+    pub include_root_buffer: bool = false
+}
+
+/// Host-side packed `MTLTriangleTessellationFactorsHalf` bit representation.
+@derive(Copy, Eq, Hash, Show)
+pub struct TriTessFactorsHalf {
+    pub edge_bits: [u16; 3]
+    pub inside_bits: u16
+    pub culled: bool
+}
+
+/// Host-side packed `MTLQuadTessellationFactorsHalf` bit representation.
+@derive(Copy, Eq, Hash, Show)
+pub struct QuadTessFactorsHalf {
+    pub edge_bits: [u16; 4]
+    pub inside_bits: [u16; 2]
+    pub culled: bool
+}
+
+priv fn validate_control_point_count(n: u32, label: str) fails { StageError } {
+    if n == 0u32 {
+        fail .Invalid("$label must be at least 1")
+    }
+    if n > METAL_MAX_CONTROL_POINTS {
+        fail .Unsupported("$label ($n) exceeds Metal 4 hardware tessellation limit of $METAL_MAX_CONTROL_POINTS")
+    }
+}
+
+priv fn validate_tess_attrs(attrs: [TessAttr], check_stage_in: bool, label: str) fails { StageError } {
+    let ids: Set<u32> = Set.new()
+    let fields: Set<str> = Set.new()
+    let regs: Set<u32> = Set.new()
+    for a in attrs {
+        let fname = resolve_field_name(a.field, a.id, 0u32)?
+        if !ids.insert(a.id) {
+            fail .Invalid("duplicate $label attribute id ${a.id}")
+        }
+        if !fields.insert(fname) {
+            fail .Invalid("duplicate $label attribute field ${a.field}")
+        }
+        validate_width(a.width, "$label attribute ${a.name}")?
+        if check_stage_in {
+            if a.register >= TESS_MAX_STAGE_IN_REGISTERS {
+                fail .Unsupported(
+                    "$label attribute register ${a.register} exceeds Metal stage-in attribute budget (max ${TESS_MAX_STAGE_IN_REGISTERS - 1u32} above base $STAGE_IN_ATTR_BASE)",
+                )
+            }
+            if !regs.insert(a.register) {
+                fail .Invalid("duplicate $label stage-in register ${a.register}")
+            }
+        }
+    }
+}
+
+priv fn domain_output_attr_msl(a: DomainOutputAttr) -> str fails { StageError } {
+    match a.semantic {
+        .Position => "position"
+        .Layer => "render_target_array_index"
+        .Viewport => "viewport_array_index"
+        .Varying => varying_user_attr(a.name, a.index, a.interpolation, false)?
+    }
+}
+
+priv fn effective_max_tess_factor(partitioning: Partitioning, requested: f32) -> f32 {
+    let pmax = partitioning.max_factor()
+    let pmin = partitioning.min_factor()
+    if std.f32.is_nan(requested) || requested < pmin {
+        return pmin
+    }
+    if requested > pmax { pmax } else { requested }
+}
+
+/// Validate `cfg` against D3D11/12 and Metal 4 hardware tessellation limits.
+pub fn HullConfig.validate(cfg: HullConfig) fails { StageError } {
+    validate_msl_ident(cfg.entry_name, "hull entry")?
+    let _ = cfg.domain.msl_patch_name()?
+    validate_control_point_count(cfg.input_control_points, "hull input_control_points")?
+    validate_control_point_count(cfg.output_control_points, "hull output_control_points")?
+    if cfg.output_topology == .Line {
+        fail .Invalid("line tessellator output topology requires IsoLine domain")
+    }
+    if std.f32.is_nan(cfg.max_tess_factor)
+        || cfg.max_tess_factor < 1.0f32
+        || cfg.max_tess_factor > METAL_MAX_TESS_FACTOR
+    {
+        fail .Invalid("hull max_tess_factor must be finite and within [1.0, 64.0]")
+    }
+    validate_msl_ident(cfg.input_cp_type, "hull input cp struct")?
+    validate_msl_ident(cfg.output_cp_type, "hull output cp struct")?
+    validate_msl_ident(cfg.patch_const_type, "patch constant struct")?
+    validate_tess_attrs(cfg.input_attrs, false, "hull input")?
+    validate_tess_attrs(cfg.output_attrs, false, "hull output")?
+    validate_tess_attrs(cfg.patch_constants, false, "patch constant")?
+}
+
+priv fn struct_approx_bytes(attrs: [TessAttr]) -> u32 {
+    let total: u64 = 0u64
+    let max_align: u64 = 1u64
+    for a in attrs {
+        let align: u64 = match a.width {
+            1 => 4u64
+            2 => 8u64
+            _ => 16u64
+        }
+        if align > max_align {
+            max_align = align
+        }
+        let rem = total % align
+        if rem != 0u64 {
+            total += align - rem
+        }
+        total += align
+    }
+    let tail = total % max_align
+    if tail != 0u64 {
+        total += max_align - tail
+    }
+    total.to_u32()
+}
+
+/// Build `shader_types.StageInfo.Hull` for `cfg`.
+pub fn HullConfig.stage_info(cfg: HullConfig) -> shader_types.StageInfo fails { StageError } {
+    cfg.validate()?
+    .Hull {
+        max_patches_per_object_threadgroup: 1u32
+        max_object_threads_per_patch: cfg.output_control_points
+        patch_constants_size: struct_approx_bytes(cfg.patch_constants)
+        patch_constant_function: cfg.patch_constant_name.clone()
+        static_payload_size: 0u32
+        payload_size_per_patch: 0u32
+        input_control_point_count: cfg.input_control_points
+        output_control_point_count: cfg.output_control_points
+        output_control_point_size: struct_approx_bytes(cfg.output_attrs)
+        tessellator_domain: cfg.domain.to_dxil()
+        tessellator_partitioning: cfg.partitioning.to_dxil()
+        tessellator_output_primitive: cfg.output_topology.to_dxil()
+        tessellation_type_half: true
+        max_tessellation_factor_bits: std.f32.to_bits(cfg.max_tess_factor)
+    }
+}
+
+/// Validate `cfg` against D3D11/12 and Metal 4 hardware tessellation limits.
+pub fn DomainConfig.validate(cfg: DomainConfig) fails { StageError } {
+    validate_msl_ident(cfg.entry_name, "domain entry")?
+    let _ = cfg.domain.msl_patch_name()?
+    validate_control_point_count(cfg.input_control_points, "domain input_control_points")?
+    validate_msl_ident(cfg.cp_in_type, "domain input cp struct")?
+    validate_msl_ident(cfg.patch_const_type, "patch constant struct")?
+    validate_msl_ident(cfg.output_type, "domain output struct")?
+    if cfg.patch_constant_buffer_index >= 31u32 {
+        fail .Invalid("domain patch_constant_buffer_index ${cfg.patch_constant_buffer_index} outside 0..31")
+    }
+    if cfg.include_root_buffer
+        && !cfg.patch_constants.is_empty()
+        && cfg.patch_constant_buffer_index.to_u64() == ROOT_BUFFER_SLOT
+    {
+        fail .Invalid("domain patch_constant_buffer_index collides with root buffer slot $ROOT_BUFFER_SLOT")
+    }
+    validate_tess_attrs(cfg.input_attrs, true, "domain input")?
+    validate_tess_attrs(cfg.patch_constants, false, "domain patch constant")?
+    let ids: Set<u32> = Set.new()
+    let fields: Set<str> = Set.new()
+    let has_pos = false
+    for o in cfg.outputs {
+        let fname = resolve_field_name(o.field, o.id, 0u32)?
+        if !ids.insert(o.id) {
+            fail .Invalid("duplicate domain output id ${o.id}")
+        }
+        if !fields.insert(fname) {
+            fail .Invalid("duplicate domain output field ${o.field}")
+        }
+        validate_width(o.width, "domain output ${o.name}")?
+        match o.semantic {
+            .Position => {
+                if o.component != .Float || o.width != 4u32 || o.index != 0u32 {
+                    fail .Invalid("domain SV_Position must be float4 with semantic index 0")
+                }
+                if has_pos {
+                    fail .Invalid("duplicate domain SV_Position output")
+                }
+                has_pos = true
+            }
+            .Layer | .Viewport => {
+                if o.component != .Uint || o.width != 1u32 || o.index != 0u32 {
+                    fail .Invalid("domain ${o.name} must be scalar uint with semantic index 0")
+                }
+            }
+            .Varying => {
+                let _ = domain_output_attr_msl(o)?
+            }
+        }
+    }
+}
+
+/// Build `shader_types.StageInfo.Domain` for `cfg`.
+pub fn DomainConfig.stage_info(cfg: DomainConfig) -> shader_types.StageInfo fails { StageError } {
+    cfg.validate()?
+    .Domain {
+        tessellator_domain: cfg.domain.to_dxil()
+        max_input_prims_per_mesh_threadgroup: 0u32
+        input_control_point_count: cfg.input_control_points
+        input_control_point_size: struct_approx_bytes(cfg.input_attrs)
+        patch_constants_size: struct_approx_bytes(cfg.patch_constants)
+        tessellation_type_half: true
+    }
+}
+
+// --- IEEE-754 binary16 conversion & D3D11/12 factor sanitization ---
+
+/// Convert an IEEE-754 `f32` to `binary16` bits using round-to-nearest-even.
+pub fn f32_to_f16_bits(x: f32) -> u16 {
+    let b = std.f32.to_bits(x)
+    let sign = ((b >> 16u32) & 0x8000u32).to_u16()
+    let exp = (b >> 23u32) & 0xFFu32
+    let frac = b & 0x7F_FFFFu32
+    if exp == 0xFFu32 {
+        if frac == 0u32 {
+            return sign | 0x7C00u16
+        }
+        let payload = (frac >> 13u32).to_u16()
+        return sign | 0x7E00u16 | (if payload == 0u16 { 1u16 } else { payload })
+    }
+    if exp > 142u32 {
+        return sign | 0x7C00u16
+    }
+    if exp < 113u32 {
+        if exp < 102u32 {
+            return sign
+        }
+        let sig = frac | 0x80_0000u32
+        let shift = 126u32 - exp
+        let mant = sig >> shift
+        let half = 1u32 << (shift - 1u32)
+        let rem = sig & ((1u32 << shift) - 1u32)
+        let round: u32 = if rem > half || (rem == half && (mant & 1u32) != 0u32) { 1u32 } else { 0u32 }
+        return sign | (mant + round).to_u16()
+    }
+    let h_exp = exp - 112u32
+    let mant = frac >> 13u32
+    let rem = frac & 0x1FFFu32
+    let round: u32 = if rem > 0x1000u32 || (rem == 0x1000u32 && (mant & 1u32) != 0u32) { 1u32 } else { 0u32 }
+    let packed = (h_exp << 10u32) + mant + round
+    sign | packed.to_u16()
+}
+
+/// Sanitize a single edge tessellation factor per D3D11/12 & Metal 4:
+/// `NaN`, `-Inf`, negative values, and `+/-0.0` map to `+0.0` (culling the
+/// patch -> `half(0.0h)`). Positive values (including `+Inf`) clamp to
+/// `[partitioning.min_factor(), effective_max_tess_factor(partitioning, max_factor)]`,
+/// preventing tiny positive values from underflowing to `0.0h` and falsely culling.
+pub fn sanitize_tess_factor(raw: f32, partitioning: Partitioning, max_factor: f32) -> f32 {
+    if std.f32.is_nan(raw) || raw <= 0.0f32 {
+        return 0.0f32
+    }
+    let lo = partitioning.min_factor()
+    let hi = effective_max_tess_factor(partitioning, max_factor)
+    if raw < lo {
+        lo
+    } else if raw > hi {
+        hi
+    } else {
+        raw
+    }
+}
+
+/// Sanitize an inside tessellation factor for a non-culled patch (per D3D11.3,
+/// inside factors do not cull a patch when all edge factors are positive).
+pub fn sanitize_inside_tess_factor(raw: f32, partitioning: Partitioning, max_factor: f32) -> f32 {
+    let lo = partitioning.min_factor()
+    let hi = effective_max_tess_factor(partitioning, max_factor)
+    if std.f32.is_nan(raw) || raw < lo {
+        lo
+    } else if raw > hi {
+        hi
+    } else {
+        raw
+    }
+}
+
+/// Pack triangle tessellation factors into `MTLTriangleTessellationFactorsHalf`
+/// `binary16` bits. If any edge factor is `NaN` or `<= 0.0`, the entire patch
+/// is culled (`culled = true`, all factors set to `0x0000` = `half(0.0h)`).
+pub fn pack_tri_tess_factors(
+    edges: [f32; 3],
+    inside: f32,
+    partitioning: Partitioning,
+    max_factor: f32,
+) -> TriTessFactorsHalf {
+    let e0 = sanitize_tess_factor(edges[0], partitioning, max_factor)
+    let e1 = sanitize_tess_factor(edges[1], partitioning, max_factor)
+    let e2 = sanitize_tess_factor(edges[2], partitioning, max_factor)
+    if e0 == 0.0f32 || e1 == 0.0f32 || e2 == 0.0f32 {
+        return TriTessFactorsHalf { edge_bits: [0u16, 0u16, 0u16], inside_bits: 0u16, culled: true }
+    }
+    let ins = sanitize_inside_tess_factor(inside, partitioning, max_factor)
+    TriTessFactorsHalf {
+        edge_bits: [f32_to_f16_bits(e0), f32_to_f16_bits(e1), f32_to_f16_bits(e2)]
+        inside_bits: f32_to_f16_bits(ins)
+        culled: false
+    }
+}
+
+/// Pack quad tessellation factors into `MTLQuadTessellationFactorsHalf`
+/// `binary16` bits. If any edge factor is `NaN` or `<= 0.0`, the entire patch
+/// is culled (`culled = true`, all factors set to `0x0000` = `half(0.0h)`).
+pub fn pack_quad_tess_factors(
+    edges: [f32; 4],
+    inside: [f32; 2],
+    partitioning: Partitioning,
+    max_factor: f32,
+) -> QuadTessFactorsHalf {
+    let e0 = sanitize_tess_factor(edges[0], partitioning, max_factor)
+    let e1 = sanitize_tess_factor(edges[1], partitioning, max_factor)
+    let e2 = sanitize_tess_factor(edges[2], partitioning, max_factor)
+    let e3 = sanitize_tess_factor(edges[3], partitioning, max_factor)
+    if e0 == 0.0f32 || e1 == 0.0f32 || e2 == 0.0f32 || e3 == 0.0f32 {
+        return QuadTessFactorsHalf {
+            edge_bits: [0u16, 0u16, 0u16, 0u16]
+            inside_bits: [0u16, 0u16]
+            culled: true
+        }
+    }
+    let i0 = sanitize_inside_tess_factor(inside[0], partitioning, max_factor)
+    let i1 = sanitize_inside_tess_factor(inside[1], partitioning, max_factor)
+    QuadTessFactorsHalf {
+        edge_bits: [f32_to_f16_bits(e0), f32_to_f16_bits(e1), f32_to_f16_bits(e2), f32_to_f16_bits(e3)]
+        inside_bits: [f32_to_f16_bits(i0), f32_to_f16_bits(i1)]
+        culled: false
+    }
+}
+
+priv fn fmt_msl_f32_lit(v: f32) -> str {
+    let iv = v.to_u32_sat()
+    if !std.f32.is_nan(v) && v >= 0.0f32 && v <= 64.0f32 && iv.to_f32() == v {
+        return "${iv}.0f"
+    }
+    let hex: str = "0x"
+    std.text.push_hex_u64(mut hex, std.f32.to_bits(v).to_u64(), 8u64)
+    "as_type<float>(${hex}u)"
+}
+
+/// Emit MSL helper functions `pf_pack_edge_tess_factor` and
+/// `pf_pack_inside_tess_factor` honoring D3D11/12 NaN/negative/0 culling
+/// (`half(0.0h)`) and `[min_f, max_f]` clamping.
+pub fn emit_hull_factor_helpers(partitioning: Partitioning, max_factor: f32) -> str {
+    let lo = fmt_msl_f32_lit(partitioning.min_factor())
+    let hi = fmt_msl_f32_lit(effective_max_tess_factor(partitioning, max_factor))
+    let out = std.bytes.Bytes.new()
+    out.push_str("inline half pf_pack_edge_tess_factor(float x) {\n")
+    out.push_str("  if (!(x > 0.0f)) return half(0.0h);\n")
+    out.push_str("  float c = (x < $lo) ? $lo : ((x > $hi) ? $hi : x);\n")
+    out.push_str("  return half(c);\n")
+    out.push_str("}\n")
+    out.push_str("inline half pf_pack_inside_tess_factor(float x) {\n")
+    out.push_str("  if (!(x > $lo)) return half($lo);\n")
+    out.push_str("  return half((x > $hi) ? $hi : x);\n")
+    out.push_str("}\n")
+    match (try std.bytes.Bytes.into_str(move out)) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+/// MSL float expressions for a triangle patch's 3 edge and 1 inside factors.
+@derive(Eq, Show)
+pub struct TriFactorExprs {
+    pub edges: [str; 3]
+    pub inside: str
+}
+
+/// MSL float expressions for a quad patch's 4 edge and 2 inside factors.
+@derive(Eq, Show)
+pub struct QuadFactorExprs {
+    pub edges: [str; 4]
+    pub inside: [str; 2]
+}
+
+/// Lower packing of 3 edge + 1 inside tessellation factors into
+/// `MTLTriangleTessellationFactorsHalf` (`edgeTessellationFactor[3]`,
+/// `insideTessellationFactor`), writing `half(0.0h)` to all fields when any
+/// edge factor is `NaN`, negative, or `0`.
+pub fn lower_pack_tri_factors(
+    factors_var: str,
+    patch_id: str,
+    f: TriFactorExprs,
+) -> str fails { StageError } {
+    validate_msl_ident(factors_var, "factors buffer")?
+    validate_msl_expr(patch_id, "patch_id")?
+    validate_msl_expr(f.edges[0], "edge0")?
+    validate_msl_expr(f.edges[1], "edge1")?
+    validate_msl_expr(f.edges[2], "edge2")?
+    validate_msl_expr(f.inside, "inside")?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n")
+    out.push_str("  half _pf_e0 = pf_pack_edge_tess_factor(${f.edges[0]});\n")
+    out.push_str("  half _pf_e1 = pf_pack_edge_tess_factor(${f.edges[1]});\n")
+    out.push_str("  half _pf_e2 = pf_pack_edge_tess_factor(${f.edges[2]});\n")
+    out.push_str("  bool _pf_cull = (_pf_e0 == half(0.0h)) || (_pf_e1 == half(0.0h)) || (_pf_e2 == half(0.0h));\n")
+    out.push_str("  device MTLTriangleTessellationFactorsHalf& _pf_f = $factors_var[$patch_id];\n")
+    out.push_str("  _pf_f.edgeTessellationFactor[0] = _pf_cull ? half(0.0h) : _pf_e0;\n")
+    out.push_str("  _pf_f.edgeTessellationFactor[1] = _pf_cull ? half(0.0h) : _pf_e1;\n")
+    out.push_str("  _pf_f.edgeTessellationFactor[2] = _pf_cull ? half(0.0h) : _pf_e2;\n")
+    out.push_str("  _pf_f.insideTessellationFactor = _pf_cull ? half(0.0h) : pf_pack_inside_tess_factor(${f.inside});\n")
+    out.push_str("}")
+    bytes_to_str(move out)?
+}
+
+/// Lower packing of 4 edge + 2 inside tessellation factors into
+/// `MTLQuadTessellationFactorsHalf` (`edgeTessellationFactor[4]`,
+/// `insideTessellationFactor[2]`), writing `half(0.0h)` to all fields when any
+/// edge factor is `NaN`, negative, or `0`.
+pub fn lower_pack_quad_factors(
+    factors_var: str,
+    patch_id: str,
+    f: QuadFactorExprs,
+) -> str fails { StageError } {
+    validate_msl_ident(factors_var, "factors buffer")?
+    validate_msl_expr(patch_id, "patch_id")?
+    validate_msl_expr(f.edges[0], "edge0")?
+    validate_msl_expr(f.edges[1], "edge1")?
+    validate_msl_expr(f.edges[2], "edge2")?
+    validate_msl_expr(f.edges[3], "edge3")?
+    validate_msl_expr(f.inside[0], "inside0")?
+    validate_msl_expr(f.inside[1], "inside1")?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n")
+    out.push_str("  half _pf_e0 = pf_pack_edge_tess_factor(${f.edges[0]});\n")
+    out.push_str("  half _pf_e1 = pf_pack_edge_tess_factor(${f.edges[1]});\n")
+    out.push_str("  half _pf_e2 = pf_pack_edge_tess_factor(${f.edges[2]});\n")
+    out.push_str("  half _pf_e3 = pf_pack_edge_tess_factor(${f.edges[3]});\n")
+    out.push_str("  bool _pf_cull = (_pf_e0 == half(0.0h)) || (_pf_e1 == half(0.0h)) || (_pf_e2 == half(0.0h)) || (_pf_e3 == half(0.0h));\n")
+    out.push_str("  device MTLQuadTessellationFactorsHalf& _pf_f = $factors_var[$patch_id];\n")
+    out.push_str("  _pf_f.edgeTessellationFactor[0] = _pf_cull ? half(0.0h) : _pf_e0;\n")
+    out.push_str("  _pf_f.edgeTessellationFactor[1] = _pf_cull ? half(0.0h) : _pf_e1;\n")
+    out.push_str("  _pf_f.edgeTessellationFactor[2] = _pf_cull ? half(0.0h) : _pf_e2;\n")
+    out.push_str("  _pf_f.edgeTessellationFactor[3] = _pf_cull ? half(0.0h) : _pf_e3;\n")
+    out.push_str("  _pf_f.insideTessellationFactor[0] = _pf_cull ? half(0.0h) : pf_pack_inside_tess_factor(${f.inside[0]});\n")
+    out.push_str("  _pf_f.insideTessellationFactor[1] = _pf_cull ? half(0.0h) : pf_pack_inside_tess_factor(${f.inside[1]});\n")
+    out.push_str("}")
+    bytes_to_str(move out)?
+}
+
+// --- Hull & Domain struct, signature, and shader emission ---
+
+priv fn emit_plain_tess_struct(name: str, attrs: [TessAttr]) -> str fails { StageError } {
+    if attrs.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("struct $name {\n")
+    for a in attrs {
+        let fname = resolve_field_name(a.field, a.id, 0u32)?
+        let ty = vec_msl_type(a.component, a.width, false)?
+        out.push_str("  $ty $fname;\n")
+    }
+    out.push_str("};\n")
+    bytes_to_str(move out)?
+}
+
+/// Emit `input_cp_type`, `output_cp_type`, and `patch_const_type` structs for `cfg`.
+pub fn emit_hull_structs(cfg: HullConfig) -> str fails { StageError } {
+    cfg.validate()?
+    let out = std.bytes.Bytes.new()
+    out.push_str(emit_plain_tess_struct(cfg.input_cp_type, cfg.input_attrs)?)
+    out.push_str(emit_plain_tess_struct(cfg.output_cp_type, cfg.output_attrs)?)
+    out.push_str(emit_plain_tess_struct(cfg.patch_const_type, cfg.patch_constants)?)
+    bytes_to_str(move out)?
+}
+
+/// Emit the Metal compute kernel signature header for a Hull Shader (without `{`).
+pub fn emit_hull_signature(cfg: HullConfig) -> str fails { StageError } {
+    cfg.validate()?
+    let factor_ty = cfg.domain.factor_struct_msl()?
+    let params: Vec<str> = []
+    if cfg.include_root_buffer {
+        params.push("constant uint* root [[buffer($ROOT_BUFFER_SLOT)]]")
+    }
+    if !cfg.input_attrs.is_empty() {
+        params.push("device const ${cfg.input_cp_type}* cp_in [[buffer($VERTEX_INPUT_BUFFER_SLOT)]]")
+    }
+    if !cfg.output_attrs.is_empty() {
+        params.push("device ${cfg.output_cp_type}* cp_out [[buffer($HULL_OUTPUT_CP_BUFFER_SLOT)]]")
+    }
+    if !cfg.patch_constants.is_empty() {
+        params.push("device ${cfg.patch_const_type}* patch_const [[buffer($HULL_DOMAIN_BUFFER_SLOT)]]")
+    }
+    params.push("device $factor_ty* factors [[buffer($HULL_FACTORS_BUFFER_SLOT)]]")
+    params.push("uint patch_id [[threadgroup_position_in_grid]]")
+    params.push("uint cpid [[thread_index_in_threadgroup]]")
+    "[[host_name(\"${cfg.entry_name}\"), max_total_threads_per_threadgroup(${cfg.output_control_points})]]\nkernel void pf_hull_main(${join_comma(params)})"
+}
+
+/// Emit a complete, standalone MSL 4.0 compute kernel for a Hull Shader.
+pub fn emit_hull_shader(
+    cfg: HullConfig,
+    cp_body_msl: str,
+    pc_body_msl: str,
+) -> str fails { StageError } {
+    cfg.validate()?
+    let out = std.bytes.Bytes.new()
+    out.push_str(MSL_HEADER)
+    out.push_str(emit_hull_factor_helpers(cfg.partitioning, cfg.max_tess_factor))
+    out.push_str(emit_hull_structs(cfg)?)
+    out.push_str(emit_hull_signature(cfg)?)
+    out.push_str(" {\n")
+    let out_cp = cfg.output_control_points
+    if !cfg.output_attrs.is_empty() {
+        out.push_str("  threadgroup ${cfg.output_cp_type} tg_cp_out[$out_cp];\n")
+    }
+    out.push_str("  if (cpid < ${out_cp}u) {\n")
+    if !cfg.output_attrs.is_empty() {
+        out.push_str("    tg_cp_out[cpid] = {};\n")
+    }
+    push_indented(mut out, cp_body_msl, 2u64)
+    if !cfg.output_attrs.is_empty() {
+        out.push_str("    cp_out[patch_id * ${out_cp}u + cpid] = tg_cp_out[cpid];\n")
+    }
+    out.push_str("  }\n")
+    out.push_str("  threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+    out.push_str("  if (cpid == 0u) {\n")
+    if !cfg.patch_constants.is_empty() {
+        out.push_str("    ${cfg.patch_const_type} pc = {};\n")
+    }
+    push_indented(mut out, pc_body_msl, 2u64)
+    if !cfg.patch_constants.is_empty() {
+        out.push_str("    patch_const[patch_id] = pc;\n")
+    }
+    out.push_str("  }\n")
+    out.push_str("}\n")
+    bytes_to_str(move out)?
+}
+
+/// Emit `cp_in_type`, optional `patch_const_type`, and optional `output_type`
+/// structs for a Domain Shader.
+pub fn emit_domain_structs(cfg: DomainConfig) -> str fails { StageError } {
+    cfg.validate()?
+    let out = std.bytes.Bytes.new()
+    if !cfg.input_attrs.is_empty() {
+        out.push_str("struct ${cfg.cp_in_type} {\n")
+        for a in cfg.input_attrs {
+            let fname = resolve_field_name(a.field, a.id, 0u32)?
+            let ty = vec_msl_type(a.component, a.width, false)?
+            let attr_idx = STAGE_IN_ATTR_BASE + a.register.to_u64()
+            out.push_str("  $ty $fname [[attribute($attr_idx)]];\n")
+        }
+        out.push_str("};\n")
+    }
+    out.push_str(emit_plain_tess_struct(cfg.patch_const_type, cfg.patch_constants)?)
+    if !cfg.outputs.is_empty() {
+        out.push_str("struct ${cfg.output_type} {\n")
+        for o in cfg.outputs {
+            let fname = resolve_field_name(o.field, o.id, 0u32)?
+            let ty = vec_msl_type(o.component, o.width, false)?
+            let attr = domain_output_attr_msl(o)?
+            out.push_str("  $ty $fname [[$attr]];\n")
+        }
+        out.push_str("};\n")
+    }
+    bytes_to_str(move out)?
+}
+
+/// Emit the Metal `[[patch(triangle|quad, N)]] vertex` signature header (without `{`).
+pub fn emit_domain_signature(cfg: DomainConfig) -> str fails { StageError } {
+    cfg.validate()?
+    let patch_kw = cfg.domain.msl_patch_name()?
+    let loc_ty = if cfg.domain == .Tri { "float3" } else { "float2" }
+    let ret_ty: str = if cfg.outputs.is_empty() { "void" } else { cfg.output_type.clone() }
+    let params: Vec<str> = []
+    params.push("$loc_ty loc [[position_in_patch]]")
+    if !cfg.input_attrs.is_empty() {
+        params.push("patch_control_point<${cfg.cp_in_type}> cp [[stage_in]]")
+    }
+    if cfg.include_root_buffer {
+        params.push("constant uint* root [[buffer($ROOT_BUFFER_SLOT)]]")
+    }
+    if !cfg.patch_constants.is_empty() {
+        params.push("device const ${cfg.patch_const_type}* patch_const [[buffer(${cfg.patch_constant_buffer_index})]]")
+    }
+    params.push("uint patch_id [[patch_id]]")
+    "[[patch($patch_kw, ${cfg.input_control_points}), host_name(\"${cfg.entry_name}\")]]\nvertex $ret_ty pf_domain_main(${join_comma(params)})"
+}
+
+/// Emit a complete, standalone MSL 4.0 `[[patch(...)]] vertex` Domain Shader.
+pub fn emit_domain_shader(cfg: DomainConfig, body_msl: str) -> str fails { StageError } {
+    cfg.validate()?
+    let out = std.bytes.Bytes.new()
+    out.push_str(MSL_HEADER)
+    let pos_field: Option<str> = .None
+    for o in cfg.outputs {
+        if o.semantic == .Position {
+            pos_field = .Some(resolve_field_name(o.field, o.id, 0u32)?)
+            break
+        }
+    }
+    if pos_field.is_some() {
+        out.push_str(POS_F32X4_MSL)
+    }
+    out.push_str(emit_domain_structs(cfg)?)
+    out.push_str(emit_domain_signature(cfg)?)
+    out.push_str(" {\n")
+    if !cfg.outputs.is_empty() {
+        out.push_str("  ${cfg.output_type} out = {};\n")
+    }
+    push_indented(mut out, body_msl, 1u64)
+    if !cfg.outputs.is_empty() {
+        if pos_field is .Some(pf) {
+            out.push_str("  out.$pf = pf_pos_f32x4(out.$pf);\n")
+        }
+        out.push_str("  return out;\n")
+    }
+    out.push_str("}\n")
+    bytes_to_str(move out)?
+}
+
+// --- Hull & Domain intrinsic lowering helpers (`DXIL.rst` opcodes) ---
+
+priv fn find_tess_attr(attrs: [TessAttr], attr_id: u32, label: str) -> TessAttr fails { StageError } {
+    for a in attrs {
+        if a.id == attr_id {
+            return a.clone()
+        }
+    }
+    fail .Invalid("unknown $label attribute id $attr_id")
+}
+
+priv fn find_domain_output(cfg: DomainConfig, attr_id: u32) -> DomainOutputAttr fails { StageError } {
+    for o in cfg.outputs {
+        if o.id == attr_id {
+            return o.clone()
+        }
+    }
+    fail .Invalid("unknown domain output id $attr_id")
+}
+
+/// Lower `dx.op.loadInput` (4) in a Hull Shader using `patch_id` and bounded `cpid_expr`.
+pub fn lower_hull_load_input(
+    cfg: HullConfig,
+    attr_id: u32,
+    col: u32,
+    cpid_expr: str,
+) -> str fails { StageError } {
+    cfg.validate()?
+    let a = find_tess_attr(cfg.input_attrs, attr_id, "hull input")?
+    let fname = resolve_field_name(a.field, a.id, 0u32)?
+    let lane = lane_access(fname, col, a.width)?
+    let idx = clamped_index_expr(cpid_expr, cfg.input_control_points, "hull input cpid")?
+    "cp_in[patch_id * ${cfg.input_control_points}u + $idx].$lane"
+}
+
+/// Lower `dx.op.storeOutput` (5) in a Hull Shader control-point function.
+pub fn lower_hull_store_output(
+    cfg: HullConfig,
+    attr_id: u32,
+    col: u32,
+    val: str,
+) -> str fails { StageError } {
+    cfg.validate()?
+    validate_msl_expr(val, "hull storeOutput.value")?
+    let a = find_tess_attr(cfg.output_attrs, attr_id, "hull output")?
+    let fname = resolve_field_name(a.field, a.id, 0u32)?
+    let lane = lane_access(fname, col, a.width)?
+    let rhs = coerce_component_rhs(a.component, false, val)
+    "tg_cp_out[cpid].$lane = $rhs;"
+}
+
+/// Lower `dx.op.loadOutputControlPoint` (103 per `DXIL.rst`) in a Hull Shader
+/// patch-constant function.
+pub fn lower_hull_load_output_cp(
+    cfg: HullConfig,
+    attr_id: u32,
+    col: u32,
+    cpid_expr: str,
+) -> str fails { StageError } {
+    cfg.validate()?
+    let a = find_tess_attr(cfg.output_attrs, attr_id, "hull output")?
+    let fname = resolve_field_name(a.field, a.id, 0u32)?
+    let lane = lane_access(fname, col, a.width)?
+    let idx = clamped_index_expr(cpid_expr, cfg.output_control_points, "hull output cpid")?
+    "tg_cp_out[$idx].$lane"
+}
+
+/// Lower `dx.op.loadPatchConstant` (104 per `DXIL.rst`) in a Hull Shader
+/// patch-constant function.
+pub fn lower_hull_load_patch_constant(
+    cfg: HullConfig,
+    attr_id: u32,
+    col: u32,
+) -> str fails { StageError } {
+    cfg.validate()?
+    let a = find_tess_attr(cfg.patch_constants, attr_id, "patch constant")?
+    let fname = resolve_field_name(a.field, a.id, 0u32)?
+    let lane = lane_access(fname, col, a.width)?
+    "pc.$lane"
+}
+
+/// Lower `dx.op.storePatchConstant` (106 per `DXIL.rst`) in a Hull Shader
+/// patch-constant function.
+pub fn lower_hull_store_patch_constant(
+    cfg: HullConfig,
+    attr_id: u32,
+    col: u32,
+    val: str,
+) -> str fails { StageError } {
+    cfg.validate()?
+    validate_msl_expr(val, "storePatchConstant.value")?
+    let a = find_tess_attr(cfg.patch_constants, attr_id, "patch constant")?
+    let fname = resolve_field_name(a.field, a.id, 0u32)?
+    let lane = lane_access(fname, col, a.width)?
+    let rhs = coerce_component_rhs(a.component, false, val)
+    "pc.$lane = $rhs;"
+}
+
+/// Lower `dx.op.outputControlPointID` (107) in a Hull Shader control-point function.
+pub fn lower_hull_output_cp_id() -> str {
+    "cpid"
+}
+
+/// Lower `dx.op.primitiveID` (108) in a Hull or Domain Shader (`[[patch_id]]`).
+pub fn lower_tess_primitive_id() -> str {
+    "patch_id"
+}
+
+/// Lower `dx.op.domainLocation` (105) in a Domain Shader (`loc.{x,y,z}` for
+/// `Tri`, `loc.{x,y}` for `Quad`).
+pub fn lower_domain_location(domain: Domain, component: u32) -> str fails { StageError } {
+    let _ = domain.msl_patch_name()?
+    let count = domain.location_components()
+    if component >= count {
+        fail .Invalid("domainLocation component $component outside 0..$count for ${std.text.show(domain)}")
+    }
+    match component {
+        0 => "loc.x"
+        1 => "loc.y"
+        _ => "loc.z"
+    }
+}
+
+/// Lower `dx.op.loadInput` (4) in a Domain Shader (`patch_control_point<CPIn>`).
+pub fn lower_domain_load_input(
+    cfg: DomainConfig,
+    attr_id: u32,
+    col: u32,
+    cpid_expr: str,
+) -> str fails { StageError } {
+    cfg.validate()?
+    let a = find_tess_attr(cfg.input_attrs, attr_id, "domain input")?
+    let fname = resolve_field_name(a.field, a.id, 0u32)?
+    let lane = lane_access(fname, col, a.width)?
+    let idx = clamped_index_expr(cpid_expr, cfg.input_control_points, "domain input cpid")?
+    "cp[$idx].$lane"
+}
+
+/// Lower `dx.op.loadPatchConstant` (104 per `DXIL.rst`) in a Domain Shader.
+pub fn lower_domain_load_patch_constant(
+    cfg: DomainConfig,
+    attr_id: u32,
+    col: u32,
+) -> str fails { StageError } {
+    cfg.validate()?
+    let a = find_tess_attr(cfg.patch_constants, attr_id, "domain patch constant")?
+    let fname = resolve_field_name(a.field, a.id, 0u32)?
+    let lane = lane_access(fname, col, a.width)?
+    "patch_const[patch_id].$lane"
+}
+
+/// Lower `dx.op.storeOutput` (5) in a Domain Shader.
+pub fn lower_domain_store_output(
+    cfg: DomainConfig,
+    attr_id: u32,
+    col: u32,
+    val: str,
+) -> str fails { StageError } {
+    cfg.validate()?
+    validate_msl_expr(val, "domain storeOutput.value")?
+    let o = find_domain_output(cfg, attr_id)?
+    let fname = resolve_field_name(o.field, o.id, 0u32)?
+    let lane = lane_access(fname, col, o.width)?
+    let rhs = coerce_component_rhs(o.component, false, val)
+    "out.$lane = $rhs;"
+}
+
+priv fn ir_assign(inst: dxil_parse.Inst, expr: str, op_label: str) -> str fails { StageError } {
+    let .Some(rid) = inst.result else {
+        fail .Invalid("$op_label must produce an SSA result")
+    }
+    "v$rid = $expr;"
+}
+
+/// Lower a `dxil_parse.Inst` carrying a Hull Shader `dx.op` (4, 5, 103, 104,
+/// 106, 107, 108) directly for `dxil_emit` integration.
+pub fn lower_hull_ir_inst(
+    cfg: HullConfig,
+    phase: HullPhase,
+    shader: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+) -> str fails { StageError } {
+    cfg.validate()?
+    let .Dx { opcode, callee: _ } = inst.op else {
+        fail .Invalid("expected dx.op intrinsic in lower_hull_ir_inst")
+    }
+    let a = inst.args
+    match opcode {
+        4 => {
+            if a.len() < 4u64 { fail .Invalid("hull loadInput expects 4 operands") }
+            let id = ir_const_u32(shader, a[0])?
+            let row = ir_const_u32(shader, a[1])?
+            if row != 0u32 { fail .Unsupported("non-zero row $row in hull loadInput") }
+            let col = ir_const_u32(shader, a[2])?
+            let cpid = ir_value_expr(shader, a[3])?
+            ir_assign(inst, lower_hull_load_input(cfg, id, col, cpid)?, "loadInput")?
+        }
+        5 => {
+            if phase != .ControlPoint {
+                fail .Invalid("storeOutput is only valid in the hull control-point phase")
+            }
+            if a.len() < 4u64 { fail .Invalid("hull storeOutput expects 4 operands") }
+            let id = ir_const_u32(shader, a[0])?
+            let row = ir_const_u32(shader, a[1])?
+            if row != 0u32 { fail .Unsupported("non-zero row $row in hull storeOutput") }
+            let col = ir_const_u32(shader, a[2])?
+            let val = ir_value_expr(shader, a[3])?
+            lower_hull_store_output(cfg, id, col, val)?
+        }
+        103 => {
+            if phase != .PatchConstant {
+                fail .Invalid("loadOutputControlPoint (103) is only valid in the hull patch-constant phase")
+            }
+            if a.len() < 4u64 { fail .Invalid("loadOutputControlPoint expects 4 operands") }
+            let id = ir_const_u32(shader, a[0])?
+            let row = ir_const_u32(shader, a[1])?
+            if row != 0u32 { fail .Unsupported("non-zero row $row in loadOutputControlPoint") }
+            let col = ir_const_u32(shader, a[2])?
+            let cpid = ir_value_expr(shader, a[3])?
+            ir_assign(inst, lower_hull_load_output_cp(cfg, id, col, cpid)?, "loadOutputControlPoint")?
+        }
+        104 => {
+            if phase != .PatchConstant {
+                fail .Invalid("loadPatchConstant (104) is only valid in the hull patch-constant phase")
+            }
+            if a.len() < 3u64 { fail .Invalid("loadPatchConstant expects 3 operands") }
+            let id = ir_const_u32(shader, a[0])?
+            let row = ir_const_u32(shader, a[1])?
+            if row != 0u32 { fail .Unsupported("non-zero row $row in loadPatchConstant") }
+            let col = ir_const_u32(shader, a[2])?
+            ir_assign(inst, lower_hull_load_patch_constant(cfg, id, col)?, "loadPatchConstant")?
+        }
+        106 => {
+            if phase != .PatchConstant {
+                fail .Invalid("storePatchConstant (106) is only valid in the hull patch-constant phase")
+            }
+            if a.len() < 4u64 { fail .Invalid("storePatchConstant expects 4 operands") }
+            let id = ir_const_u32(shader, a[0])?
+            let row = ir_const_u32(shader, a[1])?
+            if row != 0u32 { fail .Unsupported("non-zero row $row in storePatchConstant") }
+            let col = ir_const_u32(shader, a[2])?
+            let val = ir_value_expr(shader, a[3])?
+            lower_hull_store_patch_constant(cfg, id, col, val)?
+        }
+        107 => {
+            if phase != .ControlPoint {
+                fail .Invalid("outputControlPointID (107) is only valid in the hull control-point phase")
+            }
+            ir_assign(inst, lower_hull_output_cp_id(), "outputControlPointID")?
+        }
+        108 => ir_assign(inst, lower_tess_primitive_id(), "primitiveID")?
+        _ => fail .Unsupported("opcode $opcode is not a hull shader intrinsic")
+    }
+}
+
+/// Lower a `dxil_parse.Inst` carrying a Domain Shader `dx.op` (4, 5, 104, 105,
+/// 108) directly for `dxil_emit` integration.
+pub fn lower_domain_ir_inst(
+    cfg: DomainConfig,
+    shader: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+) -> str fails { StageError } {
+    cfg.validate()?
+    let .Dx { opcode, callee: _ } = inst.op else {
+        fail .Invalid("expected dx.op intrinsic in lower_domain_ir_inst")
+    }
+    let a = inst.args
+    match opcode {
+        4 => {
+            if a.len() < 4u64 { fail .Invalid("domain loadInput expects 4 operands") }
+            let id = ir_const_u32(shader, a[0])?
+            let row = ir_const_u32(shader, a[1])?
+            if row != 0u32 { fail .Unsupported("non-zero row $row in domain loadInput") }
+            let col = ir_const_u32(shader, a[2])?
+            let cpid = ir_value_expr(shader, a[3])?
+            ir_assign(inst, lower_domain_load_input(cfg, id, col, cpid)?, "loadInput")?
+        }
+        5 => {
+            if a.len() < 4u64 { fail .Invalid("domain storeOutput expects 4 operands") }
+            let id = ir_const_u32(shader, a[0])?
+            let row = ir_const_u32(shader, a[1])?
+            if row != 0u32 { fail .Unsupported("non-zero row $row in domain storeOutput") }
+            let col = ir_const_u32(shader, a[2])?
+            let val = ir_value_expr(shader, a[3])?
+            lower_domain_store_output(cfg, id, col, val)?
+        }
+        104 => {
+            if a.len() < 3u64 { fail .Invalid("domain loadPatchConstant expects 3 operands") }
+            let id = ir_const_u32(shader, a[0])?
+            let row = ir_const_u32(shader, a[1])?
+            if row != 0u32 { fail .Unsupported("non-zero row $row in domain loadPatchConstant") }
+            let col = ir_const_u32(shader, a[2])?
+            ir_assign(inst, lower_domain_load_patch_constant(cfg, id, col)?, "loadPatchConstant")?
+        }
+        105 => {
+            if a.len() < 1u64 { fail .Invalid("domainLocation expects 1 operand") }
+            let comp = ir_const_u32(shader, a[0])?
+            ir_assign(inst, lower_domain_location(cfg.domain, comp)?, "domainLocation")?
+        }
+        108 => ir_assign(inst, lower_tess_primitive_id(), "primitiveID")?
+        _ => fail .Unsupported("opcode $opcode is not a domain shader intrinsic")
+    }
+}

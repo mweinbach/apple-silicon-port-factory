@@ -1,0 +1,767 @@
+namespace dxil_stages
+
+// Geometry Shader (DXIL SM 6.0+) MSL 4.0 mesh-shader-based emulation helpers.
+//
+// Each `(input_primitive, gs_instance_id)` invocation runs as a single-thread
+// Metal 4 `[[mesh, max_total_threads_per_threadgroup(1)]]` threadgroup taking
+// the packed input primitive in `object_data PFGsPayload` and emitting output
+// vertices, strip-decomposed primitive indices (with D3D12 alternating
+// triangle-strip winding and leading/provoking vertex preservation), and
+// `RestartStrip` / `cutStream` tracking into `metal::mesh`.
+//
+// DXIL opcodes lowered (`DXIL.rst` / `DxilConstants.h`):
+// - `dx.op.loadInput` (4)
+// - `dx.op.storeOutput` (5)
+// - `dx.op.emitStream` (97)
+// - `dx.op.cutStream` (98)
+// - `dx.op.emitThenCutStream` (99)
+// - `dx.op.gsInstanceID` (100)
+// - `dx.op.primitiveID` (108)
+// - `dx.op.viewID` (138)
+//
+// Multi-stream output (`stream_id > 0` / `stream_mask != 1`) and unmapped
+// adjacency input primitives (`LineAdj`, `TriangleAdj`) return honest
+// `StageError.Unsupported`.
+
+/// Maximum GS invocations per input primitive (`[instance(N)]`) under D3D11/12.
+pub const DXIL_MAX_GS_INSTANCES: u32 = 32u32
+/// Maximum total output vertices across all GS instances under D3D11/12.
+pub const DXIL_MAX_GS_TOTAL_VERTICES: u32 = 1024u32
+/// Maximum output scalar components per GS invocation (`components * maxvertexcount`).
+pub const DXIL_MAX_GS_OUTPUT_COMPONENTS: u32 = 1024u32
+/// Maximum output vertices per single-threadgroup Metal 4 `metal::mesh`.
+pub const METAL_MAX_GS_VERTICES: u32 = 256u32
+
+/// DXIL geometry shader input primitive topology (`DXIL::InputPrimitive`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum GsInputPrimitive {
+    Point
+    Line
+    Triangle
+    LineAdj
+    TriangleAdj
+}
+
+/// Decode a DXIL `InputPrimitive` integer (`1`=Point, `2`=Line, `3`=Triangle,
+/// `6`=LineAdj, `7`=TriangleAdj).
+pub fn GsInputPrimitive.from_dxil(raw: u32) -> GsInputPrimitive fails { StageError } {
+    match raw {
+        1 => .Point
+        2 => .Line
+        3 => .Triangle
+        6 => .LineAdj
+        7 => .TriangleAdj
+        _ => fail .Unsupported("unsupported DXIL geometry input primitive $raw")
+    }
+}
+
+/// Encode `p` as a DXIL `InputPrimitive` integer.
+pub fn GsInputPrimitive.to_dxil(p: GsInputPrimitive) -> u32 {
+    match p {
+        .Point => 1u32
+        .Line => 2u32
+        .Triangle => 3u32
+        .LineAdj => 6u32
+        .TriangleAdj => 7u32
+    }
+}
+
+/// Return the number of input vertices per primitive for `p`.
+pub fn GsInputPrimitive.vertex_count(p: GsInputPrimitive) -> u32 {
+    match p {
+        .Point => 1u32
+        .Line => 2u32
+        .Triangle => 3u32
+        .LineAdj => 4u32
+        .TriangleAdj => 6u32
+    }
+}
+
+/// Return `true` iff `p` carries adjacency vertices.
+pub fn GsInputPrimitive.is_adjacency(p: GsInputPrimitive) -> bool {
+    p is .LineAdj | .TriangleAdj
+}
+
+/// DXIL geometry shader output topology (`DXIL::PrimitiveTopology`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum GsOutputTopology {
+    Point
+    LineStrip
+    TriangleStrip
+}
+
+/// Decode a DXIL `PrimitiveTopology` integer (`1`=Point, `3`=LineStrip, `5`=TriangleStrip).
+pub fn GsOutputTopology.from_dxil(raw: u32) -> GsOutputTopology fails { StageError } {
+    match raw {
+        1 => .Point
+        3 => .LineStrip
+        5 => .TriangleStrip
+        _ => fail .Unsupported("unsupported DXIL geometry output topology $raw")
+    }
+}
+
+/// Encode `t` as a DXIL `PrimitiveTopology` integer.
+pub fn GsOutputTopology.to_dxil(t: GsOutputTopology) -> u32 {
+    match t {
+        .Point => 1u32
+        .LineStrip => 3u32
+        .TriangleStrip => 5u32
+    }
+}
+
+/// Return the Metal `metal::topology::*` suffix used for mesh emulation of `t`.
+pub fn GsOutputTopology.msl_topology(t: GsOutputTopology) -> str {
+    match t {
+        .Point => "point"
+        .LineStrip => "line"
+        .TriangleStrip => "triangle"
+    }
+}
+
+/// Return the vertex count of one emitted primitive (`1`, `2`, or `3`).
+pub fn GsOutputTopology.vertices_per_primitive(t: GsOutputTopology) -> u32 {
+    match t {
+        .Point => 1u32
+        .LineStrip => 2u32
+        .TriangleStrip => 3u32
+    }
+}
+
+/// Semantic class for a geometry shader output attribute.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum GsOutputSemantic {
+    Position
+    Varying
+    Layer
+    Viewport
+    PrimitiveId
+}
+
+/// One per-vertex input attribute carried in `PFGsPayload::vertices[]`.
+@derive(Eq, Show)
+pub struct GsInputAttr {
+    pub id: u32
+    pub name: str
+    pub index: u32 = 0u32
+    pub field: str = ""
+    pub component: dxil_parse.SignatureComponent = .Float
+    pub width: u32 = 4u32
+}
+
+/// One output attribute emitted by a geometry shader (routed to `PFGsVertexOut`
+/// or `PFGsPrimOut` according to `semantic`).
+@derive(Eq, Show)
+pub struct GsOutputAttr {
+    pub id: u32
+    pub name: str
+    pub index: u32 = 0u32
+    pub field: str = ""
+    pub semantic: GsOutputSemantic = .Varying
+    pub component: dxil_parse.SignatureComponent = .Float
+    pub width: u32 = 4u32
+    pub register: u32 = 0u32
+    pub interpolation: dxil_parse.InterpolationMode = .Undefined
+}
+
+/// Stream event consumed by the pure host-side strip-to-list expander.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum GsStreamEvent {
+    Emit
+    Cut
+}
+
+/// Configuration for a DXIL SM 6.0+ Geometry Shader lowered to Metal 4 `[[mesh]]`.
+@derive(Eq, Show)
+pub struct GsConfig {
+    pub entry_name: str = "port_geometry"
+    pub input_primitive: GsInputPrimitive
+    pub output_topology: GsOutputTopology
+    pub max_vertex_count: u32
+    pub instance_count: u32 = 1u32
+    pub stream_mask: u32 = 1u32
+    pub inputs: Vec<GsInputAttr> = []
+    pub outputs: Vec<GsOutputAttr> = []
+    pub uses_view_id: bool = false
+    pub include_root_buffer: bool = false
+}
+
+/// Construct a skeleton `GsConfig` from a parsed `dxil_parse.GeometryState`.
+pub fn GsConfig.from_geometry_state(state: dxil_parse.GeometryState) -> GsConfig fails { StageError } {
+    GsConfig {
+        input_primitive: GsInputPrimitive.from_dxil(state.input)?
+        output_topology: GsOutputTopology.from_dxil(state.topology)?
+        max_vertex_count: state.max_vertices
+        instance_count: state.instances
+        stream_mask: 1u32
+    }
+}
+
+priv fn gs_output_is_primitive(sem: GsOutputSemantic) -> bool {
+    sem is .Layer | .Viewport | .PrimitiveId
+}
+
+/// Return `true` iff `cfg` emits any per-primitive raster attributes.
+pub fn GsConfig.has_primitive_outputs(cfg: GsConfig) -> bool {
+    for o in cfg.outputs {
+        if gs_output_is_primitive(o.semantic) {
+            return true
+        }
+    }
+    false
+}
+
+/// Return the Metal `metal::mesh` `MAX_P` template argument for `cfg` (`>= 1`).
+pub fn GsConfig.max_primitive_count(cfg: GsConfig) -> u32 {
+    let w = cfg.output_topology.vertices_per_primitive()
+    if cfg.max_vertex_count < w {
+        1u32
+    } else {
+        cfg.max_vertex_count - (w - 1u32)
+    }
+}
+
+/// Validate `cfg` against D3D11/12 GS and Metal 4 `metal::mesh` limits.
+pub fn GsConfig.validate(cfg: GsConfig) fails { StageError } {
+    validate_msl_ident(cfg.entry_name, "geometry entry")?
+    if cfg.stream_mask == 0u32 {
+        fail .Invalid("geometry stream_mask must enable raster stream 0")
+    }
+    if (cfg.stream_mask & (~1u32)) != 0u32 {
+        fail .Unsupported(
+            "geometry multi-stream output (stream_mask ${cfg.stream_mask}) is unsupported; only stream 0 is supported",
+        )
+    }
+    if cfg.input_primitive.is_adjacency() {
+        fail .Unsupported(
+            "geometry adjacency input primitive ${std.text.show(cfg.input_primitive)} is not yet mapped",
+        )
+    }
+    if cfg.instance_count == 0u32 || cfg.instance_count > DXIL_MAX_GS_INSTANCES {
+        fail .Invalid("geometry instance_count ${cfg.instance_count} outside 1..=$DXIL_MAX_GS_INSTANCES")
+    }
+    if cfg.max_vertex_count == 0u32 || cfg.max_vertex_count > DXIL_MAX_GS_TOTAL_VERTICES {
+        fail .Invalid("geometry max_vertex_count ${cfg.max_vertex_count} outside 1..=$DXIL_MAX_GS_TOTAL_VERTICES")
+    }
+    if cfg.max_vertex_count.to_u64() * cfg.instance_count.to_u64() > DXIL_MAX_GS_TOTAL_VERTICES.to_u64() {
+        fail .Invalid(
+            "geometry instance_count (${cfg.instance_count}) * max_vertex_count (${cfg.max_vertex_count}) exceeds $DXIL_MAX_GS_TOTAL_VERTICES",
+        )
+    }
+    if cfg.max_vertex_count > METAL_MAX_GS_VERTICES {
+        fail .Unsupported(
+            "geometry max_vertex_count ${cfg.max_vertex_count} exceeds Metal 4 mesh limit of $METAL_MAX_GS_VERTICES",
+        )
+    }
+    let in_ids: Set<u32> = Set.new()
+    let in_fields: Set<str> = Set.new()
+    for a in cfg.inputs {
+        let fname = resolve_field_name(a.field, a.id, 0u32)?
+        if !in_ids.insert(a.id) {
+            fail .Invalid("duplicate geometry input id ${a.id}")
+        }
+        if !in_fields.insert(fname) {
+            fail .Invalid("duplicate geometry input field ${a.field}")
+        }
+        validate_width(a.width, "geometry input ${a.name}")?
+    }
+    let out_ids: Set<u32> = Set.new()
+    let out_fields: Set<str> = Set.new()
+    let has_pos = false
+    let comp_sum: u64 = 0u64
+    for o in cfg.outputs {
+        let fname = resolve_field_name(o.field, o.id, 0u32)?
+        if !out_ids.insert(o.id) {
+            fail .Invalid("duplicate geometry output id ${o.id}")
+        }
+        if !out_fields.insert(fname) {
+            fail .Invalid("duplicate geometry output field ${o.field}")
+        }
+        validate_width(o.width, "geometry output ${o.name}")?
+        comp_sum += o.width.to_u64()
+        match o.semantic {
+            .Position => {
+                if o.component != .Float || o.width != 4u32 || o.index != 0u32 {
+                    fail .Invalid("geometry SV_Position must be float4 with semantic index 0")
+                }
+                if has_pos {
+                    fail .Invalid("duplicate geometry SV_Position output")
+                }
+                has_pos = true
+            }
+            .Layer | .Viewport | .PrimitiveId => {
+                if o.component != .Uint || o.width != 1u32 || o.index != 0u32 {
+                    fail .Invalid("geometry ${o.name} must be scalar uint with semantic index 0")
+                }
+            }
+            .Varying => {
+                let _ = varying_user_attr(o.name, o.index, o.interpolation, false)?
+            }
+        }
+    }
+    if comp_sum * cfg.max_vertex_count.to_u64() > DXIL_MAX_GS_OUTPUT_COMPONENTS.to_u64() {
+        fail .Invalid(
+            "geometry output exceeds D3D12 limit of $DXIL_MAX_GS_OUTPUT_COMPONENTS scalar components per invocation",
+        )
+    }
+    if !has_pos {
+        fail .Unsupported("raster geometry shader requires an SV_Position output")
+    }
+}
+
+priv fn gs_payload_approx_bytes(cfg: GsConfig) -> u32 {
+    let per_v: u64 = 0u64
+    let max_align: u64 = 4u64
+    for a in cfg.inputs {
+        let align: u64 = match a.width {
+            1 => 4u64
+            2 => 8u64
+            _ => 16u64
+        }
+        if align > max_align {
+            max_align = align
+        }
+        let rem = per_v % align
+        if rem != 0u64 {
+            per_v += align - rem
+        }
+        per_v += align
+    }
+    let v_tail = per_v % max_align
+    if v_tail != 0u64 {
+        per_v += max_align - v_tail
+    }
+    let total = per_v * cfg.input_primitive.vertex_count().to_u64() + 4u64
+    let rem = total % max_align
+    (if rem == 0u64 { total } else { total + (max_align - rem) }).to_u32()
+}
+
+/// Build `shader_types.StageInfo.Geometry` for `cfg`.
+pub fn GsConfig.stage_info(cfg: GsConfig) -> shader_types.StageInfo fails { StageError } {
+    cfg.validate()?
+    let outputs: Vec<shader_types.VertexAttribute> = []
+    let rt_id: i32 = -1i32
+    let vp_id: i32 = -1i32
+    for i in 0u64..cfg.outputs.len() {
+        let o = cfg.outputs[i]
+        if o.semantic == .Layer {
+            rt_id = i.to_i32()
+        } else if o.semantic == .Viewport {
+            vp_id = i.to_i32()
+        }
+        outputs.push(shader_types.VertexAttribute {
+            name: "${o.name}${o.index}"
+            attribute_index: o.register.to_u8()
+        })
+    }
+    .Geometry {
+        outputs
+        is_passthrough: false
+        rt_array_index_record_id: rt_id
+        viewport_array_index_record_id: vp_id
+        input_primitive: cfg.input_primitive.to_dxil()
+        max_input_primitives_per_mesh_threadgroup: 1u32
+        max_payload_size_in_bytes: gs_payload_approx_bytes(cfg)
+        instance_count: cfg.instance_count
+    }
+}
+
+// --- Pure strip-to-list index expansion helper ---
+
+/// Expand a sequence of `Emit` and `Cut` (`RestartStrip`) events into a flat
+/// primitive-list index buffer for `topology`, capped at `max_vertices`.
+///
+/// For `TriangleStrip`, primitive `k` within the current strip (`first = k`
+/// relative to the strip start) uses `(first, first + 1, first + 2)` when
+/// `(k & 1) == 0` and `(first, first + 2, first + 1)` when `(k & 1) == 1`.
+/// This alternates winding order to preserve consistent front-face culling
+/// while keeping `first` in slot 0 as D3D12's leading (provoking) vertex.
+pub fn expand_strip_indices(
+    topology: GsOutputTopology,
+    events: [GsStreamEvent],
+    max_vertices: u32,
+) -> Vec<u32> {
+    let width = topology.vertices_per_primitive()
+    let indices: Vec<u32> = []
+    let vertices: u32 = 0u32
+    let strip: u32 = 0u32
+    for ev in events {
+        match ev {
+            .Cut => {
+                strip = 0u32
+            }
+            .Emit => {
+                if vertices >= max_vertices {
+                    continue
+                }
+                let idx = vertices
+                vertices += 1u32
+                strip += 1u32
+                if strip < width {
+                    continue
+                }
+                let first = idx + 1u32 - width
+                let k = strip - width
+                match topology {
+                    .Point => indices.push(first)
+                    .LineStrip => {
+                        indices.push(first)
+                        indices.push(idx)
+                    }
+                    .TriangleStrip => {
+                        indices.push(first)
+                        if (k & 1u32) == 0u32 {
+                            indices.push(first + 1u32)
+                            indices.push(first + 2u32)
+                        } else {
+                            indices.push(first + 2u32)
+                            indices.push(first + 1u32)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    indices
+}
+
+// --- MSL 4.0 struct, runtime, signature, and shader emission ---
+
+priv fn gs_output_attr_msl(o: GsOutputAttr) -> str fails { StageError } {
+    match o.semantic {
+        .Position => "position"
+        .Layer => "render_target_array_index"
+        .Viewport => "viewport_array_index"
+        .PrimitiveId => "primitive_id"
+        .Varying => varying_user_attr(o.name, o.index, o.interpolation, false)?
+    }
+}
+
+/// Emit `PFGsVertexIn`, `PFGsPayload`, `PFGsVertexOut`, optional `PFGsPrimOut`,
+/// `PFGsMesh` alias, and the `PFGsStream` / `pf_gs_emit` / `pf_gs_cut` runtime.
+pub fn emit_gs_runtime(cfg: GsConfig) -> str fails { StageError } {
+    cfg.validate()?
+    let has_prim = cfg.has_primitive_outputs()
+    let max_v = cfg.max_vertex_count
+    let max_p = cfg.max_primitive_count()
+    let width = cfg.output_topology.vertices_per_primitive()
+    let topo = cfg.output_topology.msl_topology()
+    let in_count = cfg.input_primitive.vertex_count()
+    let out = std.bytes.Bytes.new()
+
+    if !cfg.inputs.is_empty() {
+        out.push_str("struct PFGsVertexIn {\n")
+        for a in cfg.inputs {
+            let fname = resolve_field_name(a.field, a.id, 0u32)?
+            let ty = vec_msl_type(a.component, a.width, false)?
+            out.push_str("  $ty $fname;\n")
+        }
+        out.push_str("};\n")
+    }
+    out.push_str("struct PFGsPayload {\n")
+    if !cfg.inputs.is_empty() {
+        out.push_str("  PFGsVertexIn vertices[$in_count];\n")
+    }
+    out.push_str("  uint primitive_id;\n")
+    out.push_str("};\n")
+
+    let pos_field: Option<str> = .None
+    out.push_str("struct PFGsVertexOut {\n")
+    for o in cfg.outputs {
+        if !gs_output_is_primitive(o.semantic) {
+            let fname = resolve_field_name(o.field, o.id, 0u32)?
+            let ty = vec_msl_type(o.component, o.width, false)?
+            let attr = gs_output_attr_msl(o)?
+            if o.semantic == .Position {
+                pos_field = .Some(fname.clone())
+            }
+            out.push_str("  $ty $fname [[$attr]];\n")
+        }
+    }
+    if cfg.output_topology == .Point {
+        out.push_str("  float pf_point_size [[point_size]];\n")
+    }
+    out.push_str("};\n")
+
+    let prim_ty = if has_prim { "PFGsPrimOut" } else { "void" }
+    if has_prim {
+        out.push_str("struct PFGsPrimOut {\n")
+        for o in cfg.outputs {
+            if gs_output_is_primitive(o.semantic) {
+                let fname = resolve_field_name(o.field, o.id, 0u32)?
+                let ty = vec_msl_type(o.component, o.width, false)?
+                let attr = gs_output_attr_msl(o)?
+                out.push_str("  $ty $fname [[$attr]];\n")
+            }
+        }
+        out.push_str("};\n")
+    }
+
+    out.push_str("using PFGsMesh = metal::mesh<PFGsVertexOut, $prim_ty, $max_v, $max_p, metal::topology::$topo>;\n")
+    out.push_str("struct PFGsStream {\n  uint vertices;\n  uint strip;\n  uint primitives;\n")
+    if has_prim {
+        out.push_str("  PFGsPrimOut history[3];\n")
+    }
+    out.push_str("};\n")
+    out.push_str("inline void pf_gs_cut(thread PFGsStream& st) {\n  st.strip = 0u;\n}\n")
+
+    let emit_sig = if has_prim {
+        "inline void pf_gs_emit(PFGsMesh out_mesh, thread PFGsStream& st, thread const PFGsVertexOut& v_in, thread const PFGsPrimOut& p_in) {\n"
+    } else {
+        "inline void pf_gs_emit(PFGsMesh out_mesh, thread PFGsStream& st, thread const PFGsVertexOut& v_in) {\n"
+    }
+    out.push_str(emit_sig)
+    out.push_str("  if (st.vertices >= ${max_v}u) return;\n")
+    out.push_str("  uint idx = st.vertices++;\n")
+    out.push_str("  PFGsVertexOut v = v_in;\n")
+    if pos_field is .Some(pf) {
+        out.push_str("  v.$pf = pf_pos_f32x4(v.$pf);\n")
+    }
+    if cfg.output_topology == .Point {
+        out.push_str("  v.pf_point_size = 1.0f;\n")
+    }
+    out.push_str("  out_mesh.set_vertex(idx, v);\n")
+    if has_prim {
+        out.push_str("  st.history[idx % 3u] = p_in;\n")
+    }
+    out.push_str("  st.strip += 1u;\n")
+    out.push_str("  if (st.strip < ${width}u || st.primitives >= ${max_p}u) return;\n")
+    out.push_str("  uint first = idx + 1u - ${width}u;\n")
+    out.push_str("  uint p = st.primitives++;\n")
+    match cfg.output_topology {
+        .Point => {
+            out.push_str("  out_mesh.set_index(p, uchar(first));\n")
+        }
+        .LineStrip => {
+            out.push_str("  out_mesh.set_index(p * 2u + 0u, uchar(first));\n")
+            out.push_str("  out_mesh.set_index(p * 2u + 1u, uchar(idx));\n")
+        }
+        .TriangleStrip => {
+            out.push_str("  uint k = st.strip - 3u;\n")
+            out.push_str("  bool even = (k & 1u) == 0u;\n")
+            out.push_str("  out_mesh.set_index(p * 3u + 0u, uchar(first));\n")
+            out.push_str("  out_mesh.set_index(p * 3u + 1u, uchar(even ? (first + 1u) : (first + 2u)));\n")
+            out.push_str("  out_mesh.set_index(p * 3u + 2u, uchar(even ? (first + 2u) : (first + 1u)));\n")
+        }
+    }
+    if has_prim {
+        out.push_str("  out_mesh.set_primitive(p, st.history[first % 3u]);\n")
+    }
+    out.push_str("}\n")
+    bytes_to_str(move out)?
+}
+
+/// Emit the Metal 4 `[[mesh]]` entry signature header for a geometry shader (without `{`).
+pub fn emit_gs_signature(cfg: GsConfig) -> str fails { StageError } {
+    cfg.validate()?
+    let params: Vec<str> = []
+    params.push("PFGsMesh out_mesh")
+    params.push("const object_data PFGsPayload& payload [[payload]]")
+    if cfg.include_root_buffer {
+        params.push("constant uint* root [[buffer($ROOT_BUFFER_SLOT)]]")
+    }
+    if cfg.uses_view_id {
+        params.push("constant uint& pf_view_id [[buffer($UNIFORMS_BUFFER_SLOT)]]")
+    }
+    params.push("uint3 group [[threadgroup_position_in_grid]]")
+    "[[mesh, host_name(\"${cfg.entry_name}\"), max_total_threads_per_threadgroup(1)]]\nvoid pf_gs_main(${join_comma(params)})"
+}
+
+/// Emit a complete, standalone MSL 4.0 mesh-emulated geometry shader.
+pub fn emit_gs_shader(cfg: GsConfig, body_msl: str) -> str fails { StageError } {
+    cfg.validate()?
+    let out = std.bytes.Bytes.new()
+    out.push_str(MSL_HEADER)
+    out.push_str(POS_F32X4_MSL)
+    out.push_str(emit_gs_runtime(cfg)?)
+    out.push_str(emit_gs_signature(cfg)?)
+    out.push_str(" {\n")
+    out.push_str("  uint gs_instance_id = group.x;\n")
+    out.push_str("  if (gs_instance_id >= ${cfg.instance_count}u) {\n")
+    out.push_str("    out_mesh.set_primitive_count(0u);\n")
+    out.push_str("    return;\n")
+    out.push_str("  }\n")
+    out.push_str("  uint primitive_id = payload.primitive_id;\n")
+    out.push_str("  (void)primitive_id;\n")
+    out.push_str("  PFGsStream pf_stream = {};\n")
+    out.push_str("  PFGsVertexOut cur_v = {};\n")
+    if cfg.has_primitive_outputs() {
+        out.push_str("  PFGsPrimOut cur_p = {};\n")
+    }
+    push_indented(mut out, body_msl, 1u64)
+    out.push_str("  out_mesh.set_primitive_count(pf_stream.primitives);\n")
+    out.push_str("}\n")
+    bytes_to_str(move out)?
+}
+
+// --- GS intrinsic lowering helpers ---
+
+priv fn check_gs_stream_id(stream_id: u32, op_label: str) fails { StageError } {
+    if stream_id != 0u32 {
+        fail .Unsupported("$op_label on stream $stream_id is unsupported; only raster stream 0 is supported")
+    }
+}
+
+priv fn gs_emit_call(has_prim: bool) -> str {
+    if has_prim {
+        "pf_gs_emit(out_mesh, pf_stream, cur_v, cur_p);"
+    } else {
+        "pf_gs_emit(out_mesh, pf_stream, cur_v);"
+    }
+}
+
+/// Lower `dx.op.emitStream` (97); rejects `stream_id > 0` with `StageError.Unsupported`.
+pub fn lower_emit_stream(cfg: GsConfig, stream_id: u32) -> str fails { StageError } {
+    cfg.validate()?
+    check_gs_stream_id(stream_id, "emitStream")?
+    gs_emit_call(cfg.has_primitive_outputs())
+}
+
+/// Lower `dx.op.cutStream` (98); rejects `stream_id > 0` with `StageError.Unsupported`.
+pub fn lower_cut_stream(stream_id: u32) -> str fails { StageError } {
+    check_gs_stream_id(stream_id, "cutStream")?
+    "pf_gs_cut(pf_stream);"
+}
+
+/// Lower `dx.op.emitThenCutStream` (99); rejects `stream_id > 0` with `StageError.Unsupported`.
+pub fn lower_emit_then_cut_stream(cfg: GsConfig, stream_id: u32) -> str fails { StageError } {
+    cfg.validate()?
+    check_gs_stream_id(stream_id, "emitThenCutStream")?
+    "${gs_emit_call(cfg.has_primitive_outputs())} pf_gs_cut(pf_stream);"
+}
+
+/// Lower `dx.op.gsInstanceID` (100).
+pub fn lower_gs_instance_id() -> str {
+    "gs_instance_id"
+}
+
+/// Lower `dx.op.primitiveID` (108) in a geometry shader.
+pub fn lower_gs_primitive_id() -> str {
+    "primitive_id"
+}
+
+/// Lower `dx.op.viewID` (138) in a geometry shader (requires `cfg.uses_view_id`).
+pub fn lower_gs_view_id(cfg: GsConfig) -> str fails { StageError } {
+    cfg.validate()?
+    if !cfg.uses_view_id {
+        fail .Invalid("viewID (138) requires GsConfig.uses_view_id = true")
+    }
+    "pf_view_id"
+}
+
+/// Lower `dx.op.loadInput` (4) in a geometry shader from `payload.vertices[vertex_idx]`.
+pub fn lower_gs_load_input(
+    cfg: GsConfig,
+    attr_id: u32,
+    col: u32,
+    vertex_idx: str,
+) -> str fails { StageError } {
+    cfg.validate()?
+    let found: Option<GsInputAttr> = .None
+    for a in cfg.inputs {
+        if a.id == attr_id {
+            found = .Some(a.clone())
+            break
+        }
+    }
+    let .Some(attr) = found else {
+        fail .Invalid("unknown geometry input id $attr_id")
+    }
+    let fname = resolve_field_name(attr.field, attr.id, 0u32)?
+    let lane = lane_access(fname, col, attr.width)?
+    let idx = clamped_index_expr(vertex_idx, cfg.input_primitive.vertex_count(), "gs input vertex")?
+    "payload.vertices[$idx].$lane"
+}
+
+/// Lower `dx.op.storeOutput` (5) in a geometry shader into `cur_v` or `cur_p`.
+pub fn lower_gs_store_output(
+    cfg: GsConfig,
+    attr_id: u32,
+    col: u32,
+    val: str,
+) -> str fails { StageError } {
+    cfg.validate()?
+    validate_msl_expr(val, "gs storeOutput.value")?
+    let found: Option<GsOutputAttr> = .None
+    for o in cfg.outputs {
+        if o.id == attr_id {
+            found = .Some(o.clone())
+            break
+        }
+    }
+    let .Some(out_attr) = found else {
+        fail .Invalid("unknown geometry output id $attr_id")
+    }
+    let fname = resolve_field_name(out_attr.field, out_attr.id, 0u32)?
+    let lane = lane_access(fname, col, out_attr.width)?
+    let rhs = coerce_component_rhs(out_attr.component, false, val)
+    let target = if gs_output_is_primitive(out_attr.semantic) { "cur_p" } else { "cur_v" }
+    "$target.$lane = $rhs;"
+}
+
+/// Lower a `dxil_parse.Inst` carrying a geometry shader `dx.op` (4, 5, 97, 98,
+/// 99, 100, 108, 138) directly for `dxil_emit` integration.
+pub fn lower_gs_ir_inst(
+    cfg: GsConfig,
+    shader: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+) -> str fails { StageError } {
+    cfg.validate()?
+    let .Dx { opcode, callee: _ } = inst.op else {
+        fail .Invalid("expected dx.op intrinsic in lower_gs_ir_inst")
+    }
+    let a = inst.args
+    match opcode {
+        4 => {
+            if a.len() < 4u64 { fail .Invalid("gs loadInput expects 4 operands") }
+            let id = ir_const_u32(shader, a[0])?
+            let row = ir_const_u32(shader, a[1])?
+            if row != 0u32 { fail .Unsupported("non-zero row $row in gs loadInput") }
+            let col = ir_const_u32(shader, a[2])?
+            let vidx = ir_value_expr(shader, a[3])?
+            let .Some(rid) = inst.result else {
+                fail .Invalid("gs loadInput must produce an SSA result")
+            }
+            "v$rid = ${lower_gs_load_input(cfg, id, col, vidx)?};"
+        }
+        5 => {
+            if a.len() < 4u64 { fail .Invalid("gs storeOutput expects 4 operands") }
+            let id = ir_const_u32(shader, a[0])?
+            let row = ir_const_u32(shader, a[1])?
+            if row != 0u32 { fail .Unsupported("non-zero row $row in gs storeOutput") }
+            let col = ir_const_u32(shader, a[2])?
+            let val = ir_value_expr(shader, a[3])?
+            lower_gs_store_output(cfg, id, col, val)?
+        }
+        97 => {
+            if a.len() < 1u64 { fail .Invalid("emitStream expects 1 operand") }
+            lower_emit_stream(cfg, ir_const_u32(shader, a[0])?)?
+        }
+        98 => {
+            if a.len() < 1u64 { fail .Invalid("cutStream expects 1 operand") }
+            lower_cut_stream(ir_const_u32(shader, a[0])?)?
+        }
+        99 => {
+            if a.len() < 1u64 { fail .Invalid("emitThenCutStream expects 1 operand") }
+            lower_emit_then_cut_stream(cfg, ir_const_u32(shader, a[0])?)?
+        }
+        100 => {
+            let .Some(rid) = inst.result else {
+                fail .Invalid("gsInstanceID must produce an SSA result")
+            }
+            "v$rid = ${lower_gs_instance_id()};"
+        }
+        108 => {
+            let .Some(rid) = inst.result else {
+                fail .Invalid("primitiveID must produce an SSA result")
+            }
+            "v$rid = ${lower_gs_primitive_id()};"
+        }
+        138 => {
+            let .Some(rid) = inst.result else {
+                fail .Invalid("viewID must produce an SSA result")
+            }
+            "v$rid = ${lower_gs_view_id(cfg)?};"
+        }
+        _ => fail .Unsupported("opcode $opcode is not a geometry shader intrinsic")
+    }
+}
