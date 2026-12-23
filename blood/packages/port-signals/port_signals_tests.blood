@@ -196,6 +196,11 @@ priv fn test_outer_wrap_trap(ctx: u64) needs { port_guest_mem.GuestMemSys, Signa
     )
 }
 
+@c_fn("aspf_portsig_test_emulate_lse2")
+priv fn test_emulate_lse2(ss_regs: std.ffi.MutPtr<u64>, esr: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if port_guest_mem.sig_emulate_lse2_align(ss_regs, esr) { 1u64 } else { 0u64 }
+}
+
 priv shareable extern service TestSigSyms {
     @c_symbol("aspf_portsig_test_ok_u64") fn ok_u64() -> std.ffi.CFn<fn(u64) -> u64>
     @c_symbol("aspf_portsig_test_fault_read") fn fault_read() -> std.ffi.CFn<fn(u64) -> ()>
@@ -212,6 +217,229 @@ priv shareable extern service TestSigSyms {
     @c_symbol("aspf_portsig_test_call_host_xfer") fn call_host_xfer() -> std.ffi.CFn<fn(u64) -> ()>
     @c_symbol("aspf_portsig_test_inner_jump_outer") fn inner_jump_outer() -> std.ffi.CFn<fn(u64) -> ()>
     @c_symbol("aspf_portsig_test_outer_wrap_trap") fn outer_wrap_trap() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_portsig_test_emulate_lse2") fn emulate_lse2() -> std.ffi.CFn<fn(std.ffi.MutPtr<u64>, u32) -> u64>
+}
+
+priv fn emit_live_jit_snippets(jit: u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    port_guest_mem.jit_write_protect(false)
+    // +0x000: add x0, x0, #42; ret
+    port_guest_mem.wr_u32(jit + 0x000u64, 0x9100_A800u32)?
+    port_guest_mem.wr_u32(jit + 0x004u64, 0xD65F_03C0u32)?
+    // +0x010: movz x19,#0x1119; x20,#0x2220; x9,#0x3309; x14,#0x440e; ldr x1,[x0]; ret
+    port_guest_mem.wr_u32(jit + 0x010u64, 0xD282_2333u32)?
+    port_guest_mem.wr_u32(jit + 0x014u64, 0xD284_4414u32)?
+    port_guest_mem.wr_u32(jit + 0x018u64, 0xD286_6129u32)?
+    port_guest_mem.wr_u32(jit + 0x01Cu64, 0xD288_81CEu32)?
+    port_guest_mem.wr_u32(jit + 0x020u64, 0xF940_0001u32)?
+    port_guest_mem.wr_u32(jit + 0x024u64, 0xD65F_03C0u32)?
+    // +0x030: str x0, [x0]; ret
+    port_guest_mem.wr_u32(jit + 0x030u64, 0xF900_0000u32)?
+    port_guest_mem.wr_u32(jit + 0x034u64, 0xD65F_03C0u32)?
+    // +0x040: ldapur x0, [x0, #0]; ret
+    port_guest_mem.wr_u32(jit + 0x040u64, 0xD940_0000u32)?
+    port_guest_mem.wr_u32(jit + 0x044u64, 0xD65F_03C0u32)?
+    // +0x050: ldapur x0, [x0, #-4]; ret
+    port_guest_mem.wr_u32(jit + 0x050u64, 0xD95F_C000u32)?
+    port_guest_mem.wr_u32(jit + 0x054u64, 0xD65F_03C0u32)?
+    // +0x060: ldapur w0, [x0, #2]; ret
+    port_guest_mem.wr_u32(jit + 0x060u64, 0x9940_2000u32)?
+    port_guest_mem.wr_u32(jit + 0x064u64, 0xD65F_03C0u32)?
+    // +0x070: ldapurh w0, [x0, #-1]; ret
+    port_guest_mem.wr_u32(jit + 0x070u64, 0x595F_F000u32)?
+    port_guest_mem.wr_u32(jit + 0x074u64, 0xD65F_03C0u32)?
+    // +0x080: ldapr x0, [x0]; ret
+    port_guest_mem.wr_u32(jit + 0x080u64, 0xF8BF_C000u32)?
+    port_guest_mem.wr_u32(jit + 0x084u64, 0xD65F_03C0u32)?
+    // +0x090: ldapr w0, [x0]; ret
+    port_guest_mem.wr_u32(jit + 0x090u64, 0xB8BF_C000u32)?
+    port_guest_mem.wr_u32(jit + 0x094u64, 0xD65F_03C0u32)?
+    // +0x0A0: ldaprh w0, [x0]; ret
+    port_guest_mem.wr_u32(jit + 0x0A0u64, 0x78BF_C000u32)?
+    port_guest_mem.wr_u32(jit + 0x0A4u64, 0xD65F_03C0u32)?
+    // +0x0B0: ldapur xzr, [x0, #0]; mov x0, sp; ret (rt == 31 must not clobber SP)
+    port_guest_mem.wr_u32(jit + 0x0B0u64, 0xD940_001Fu32)?
+    port_guest_mem.wr_u32(jit + 0x0B4u64, 0x9100_03E0u32)?
+    port_guest_mem.wr_u32(jit + 0x0B8u64, 0xD65F_03C0u32)?
+    // +0x0C0: ldr x1, [x0]; stlur x1, [x0, #12]; movz x0, #7; ret
+    port_guest_mem.wr_u32(jit + 0x0C0u64, 0xF940_0001u32)?
+    port_guest_mem.wr_u32(jit + 0x0C4u64, 0xD900_C001u32)?
+    port_guest_mem.wr_u32(jit + 0x0C8u64, 0xD280_00E0u32)?
+    port_guest_mem.wr_u32(jit + 0x0CCu64, 0xD65F_03C0u32)?
+    // +0x0D0: ldr w1, [x0]; stlur w1, [x0, #14]; movz x0, #8; ret
+    port_guest_mem.wr_u32(jit + 0x0D0u64, 0xB940_0001u32)?
+    port_guest_mem.wr_u32(jit + 0x0D4u64, 0x9900_E001u32)?
+    port_guest_mem.wr_u32(jit + 0x0D8u64, 0xD280_0100u32)?
+    port_guest_mem.wr_u32(jit + 0x0DCu64, 0xD65F_03C0u32)?
+    // +0x0E0: ldr w1, [x0]; stlurh w1, [x0, #15]; movz x0, #9; ret
+    port_guest_mem.wr_u32(jit + 0x0E0u64, 0xB940_0001u32)?
+    port_guest_mem.wr_u32(jit + 0x0E4u64, 0x5900_F001u32)?
+    port_guest_mem.wr_u32(jit + 0x0E8u64, 0xD280_0120u32)?
+    port_guest_mem.wr_u32(jit + 0x0ECu64, 0xD65F_03C0u32)?
+    // +0x0F0: stlr xzr, [x0]; movz x0, #10; ret (rt == 31 stores zero, not SP)
+    port_guest_mem.wr_u32(jit + 0x0F0u64, 0xC89F_FC1Fu32)?
+    port_guest_mem.wr_u32(jit + 0x0F4u64, 0xD280_0140u32)?
+    port_guest_mem.wr_u32(jit + 0x0F8u64, 0xD65F_03C0u32)?
+    // +0x100: ldr x1, [x0]; add x2, x0, #12; stlr x1, [x2]; movz x0, #11; ret
+    port_guest_mem.wr_u32(jit + 0x100u64, 0xF940_0001u32)?
+    port_guest_mem.wr_u32(jit + 0x104u64, 0x9100_3002u32)?
+    port_guest_mem.wr_u32(jit + 0x108u64, 0xC89F_FC41u32)?
+    port_guest_mem.wr_u32(jit + 0x10Cu64, 0xD280_0160u32)?
+    port_guest_mem.wr_u32(jit + 0x110u64, 0xD65F_03C0u32)?
+    // +0x120: ldar x0, [x0]; ret (unhandled by LSE2 fixup -> Faulted with is_lse2_align)
+    port_guest_mem.wr_u32(jit + 0x120u64, 0xC8DF_FC00u32)?
+    port_guest_mem.wr_u32(jit + 0x124u64, 0xD65F_03C0u32)?
+    // +0x130: movz x1, #0x55; stlur x1, [x0, #0]; movz x0, #12; ret
+    port_guest_mem.wr_u32(jit + 0x130u64, 0xD280_0AA1u32)?
+    port_guest_mem.wr_u32(jit + 0x134u64, 0xD900_0001u32)?
+    port_guest_mem.wr_u32(jit + 0x138u64, 0xD280_0180u32)?
+    port_guest_mem.wr_u32(jit + 0x13Cu64, 0xD65F_03C0u32)?
+    // +0x140: sub sp,sp,#32; ldr x1,[x0]; stur x1,[sp,#12]; ldapur x0,[sp,#12]; add sp,sp,#32; ret
+    port_guest_mem.wr_u32(jit + 0x140u64, 0xD100_83FFu32)?
+    port_guest_mem.wr_u32(jit + 0x144u64, 0xF940_0001u32)?
+    port_guest_mem.wr_u32(jit + 0x148u64, 0xF800_C3E1u32)?
+    port_guest_mem.wr_u32(jit + 0x14Cu64, 0xD940_C3E0u32)?
+    port_guest_mem.wr_u32(jit + 0x150u64, 0x9100_83FFu32)?
+    port_guest_mem.wr_u32(jit + 0x154u64, 0xD65F_03C0u32)?
+    port_guest_mem.jit_write_protect(true)
+    port_guest_mem.jit_icache_invalidate(jit, 0x160u64)
+    port_guest_mem.dsb_isb()
+}
+
+priv fn call_emu_lse2(regs_buf: u64, esr: u32) -> u64 needs { port_guest_mem.GuestMemSys, TestSigSyms } fails { port_guest_mem.MemError } {
+    let ecf = port_guest_mem.CallFrame.zero()
+    ecf.gpr[0] = regs_buf
+    ecf.gpr[1] = esr.to_u64()
+    port_guest_mem.call_plain(TestSigSyms.emulate_lse2().raw(), mut ecf, false)?
+    ecf.gpr[0]
+}
+
+priv fn check_live_jit_and_lse2(
+    ps: u64,
+    rw_page: u64,
+    ro_page: u64,
+    none_page: u64,
+    pair: u64,
+    guard_boundary: u64,
+) needs { port_guest_mem.GuestMemSys, SignalSyms, TestSigSyms, std.test.Asserts } fails { port_guest_mem.MemError, SignalError } {
+    let jit = port_guest_mem.jit_alloc(ps)?
+    let regs_buf = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+    defer {
+        let _ = try port_guest_mem.jit_free(jit, ps)
+        let _ = try port_guest_mem.vm_free(regs_buf, ps)
+    }
+    emit_live_jit_snippets(jit)?
+
+    // Normal return.
+    assert call_jit_trapped(jit + 0x000u64, 100u64)? == .Returned { value: 142u64 }
+    assert active_trap_head() == 0u64
+
+    // Read fault into PROT_NONE page with full ss_regs[0..33] capture.
+    port_guest_mem.zero(regs_buf, JIT_REGS_SNAP_BYTES)?
+    let jit_none = none_page + 0x440u64
+    match call_jit_trapped_with_regs(jit + 0x010u64, jit_none, regs_buf)? {
+        .Returned { .. } => assert false
+        .Faulted { sig, fault_addr, esr, pc, is_write, is_lse2_align } => {
+            assert sig == SIGSEGV || sig == SIGBUS
+            assert fault_addr == jit_none
+            assert pc == jit + 0x020u64
+            assert !is_write && !is_lse2_align
+            assert decode_esr(esr).is_data_abort()
+        }
+    }
+    assert port_guest_mem.rd_u64(regs_buf + (0u64 * 8u64))? == jit_none
+    assert port_guest_mem.rd_u64(regs_buf + (9u64 * 8u64))? == 0x3309u64
+    assert port_guest_mem.rd_u64(regs_buf + (14u64 * 8u64))? == 0x440Eu64
+    assert port_guest_mem.rd_u64(regs_buf + (19u64 * 8u64))? == 0x1119u64
+    assert port_guest_mem.rd_u64(regs_buf + (20u64 * 8u64))? == 0x2220u64
+    assert port_guest_mem.rd_u64(regs_buf + (32u64 * 8u64))? == jit + 0x020u64
+    assert active_trap_head() == 0u64
+    install_altstack(0u64)?
+
+    // Unmapped low address (SIGSEGV specifically) + PROT_READ write fault (`is_write == true`).
+    match call_jit_trapped(jit + 0x010u64, 0x1000u64)? {
+        .Faulted { sig, fault_addr, is_write, .. } => {
+            assert sig == SIGSEGV && fault_addr == 0x1000u64 && !is_write
+        }
+        _ => assert false
+    }
+    match call_jit_trapped(jit + 0x030u64, ro_page + 0x80u64)? {
+        .Faulted { sig, fault_addr, is_write, is_lse2_align, .. } => {
+            assert (sig == SIGSEGV || sig == SIGBUS) && fault_addr == ro_page + 0x80u64 && is_write && !is_lse2_align
+        }
+        _ => assert false
+    }
+    install_altstack(0u64)?
+
+    // Live cross-16-byte-boundary LDAPUR/LDAPR/STLUR/STLR emulation.
+    let lbuf = rw_page + 0x200u64 // 16-byte aligned
+    port_guest_mem.zero(lbuf, 64u64)?
+    port_guest_mem.wr_u64(lbuf + 12u64, 0x1122_3344_5566_7788u64)?
+    assert call_jit_trapped(jit + 0x040u64, lbuf + 12u64)? == .Returned { value: 0x1122_3344_5566_7788u64 }
+    assert call_jit_trapped(jit + 0x050u64, lbuf + 16u64)? == .Returned { value: 0x1122_3344_5566_7788u64 }
+    assert call_jit_trapped(jit + 0x060u64, lbuf + 12u64)? == .Returned { value: 0x3344_5566u64 }
+    assert call_jit_trapped(jit + 0x070u64, lbuf + 16u64)? == .Returned { value: 0x4455u64 }
+    assert call_jit_trapped(jit + 0x080u64, lbuf + 12u64)? == .Returned { value: 0x1122_3344_5566_7788u64 }
+    assert call_jit_trapped(jit + 0x090u64, lbuf + 14u64)? == .Returned { value: 0x3344_5566u64 }
+    assert call_jit_trapped(jit + 0x0A0u64, lbuf + 15u64)? == .Returned { value: 0x4455u64 }
+    match call_jit_trapped(jit + 0x0B0u64, lbuf + 12u64)? {
+        .Returned { value } => assert value != 0u64 && (value & 15u64) == 0u64
+        _ => assert false
+    }
+
+    port_guest_mem.wr_u64(lbuf, 0xAABB_CCDD_EEFF_0011u64)?
+    assert call_jit_trapped(jit + 0x140u64, lbuf)? == .Returned { value: 0xAABB_CCDD_EEFF_0011u64 }
+    assert call_jit_trapped(jit + 0x0C0u64, lbuf)? == .Returned { value: 7u64 }
+    assert port_guest_mem.rd_u64(lbuf + 12u64)? == 0xAABB_CCDD_EEFF_0011u64
+
+    port_guest_mem.wr_u32(lbuf, 0xDEAD_BEEFu32)?
+    assert call_jit_trapped(jit + 0x0D0u64, lbuf)? == .Returned { value: 8u64 }
+    assert port_guest_mem.rd_u32(lbuf + 14u64)? == 0xDEAD_BEEFu32
+
+    port_guest_mem.wr_u16(lbuf, 0xCAFEu16)?
+    assert call_jit_trapped(jit + 0x0E0u64, lbuf)? == .Returned { value: 9u64 }
+    assert port_guest_mem.rd_u16(lbuf + 15u64)? == 0xCAFEu16
+
+    assert call_jit_trapped(jit + 0x0F0u64, lbuf + 12u64)? == .Returned { value: 10u64 }
+    assert port_guest_mem.rd_u64(lbuf + 12u64)? == 0u64
+
+    port_guest_mem.wr_u64(lbuf, 0x0102_0304_0506_0708u64)?
+    assert call_jit_trapped(jit + 0x100u64, lbuf)? == .Returned { value: 11u64 }
+    assert port_guest_mem.rd_u64(lbuf + 12u64)? == 0x0102_0304_0506_0708u64
+
+    // Non-LDAPR/LDAPUR/STLR/STLUR instruction (LDAR) crossing 16B returns `.Faulted` with `is_lse2_align`.
+    match call_jit_trapped(jit + 0x120u64, lbuf + 12u64)? {
+        .Faulted { sig, is_lse2_align, is_write, .. } => {
+            assert sig == SIGBUS && is_lse2_align && !is_write
+        }
+        _ => assert false
+    }
+
+    // Cross-page LDAPUR / STLUR into PROT_NONE and PROT_READ must fault cleanly without corrupting RW byte 0.
+    assert call_jit_trapped(jit + 0x040u64, guard_boundary - 4u64)? is .Faulted { .. }
+    port_guest_mem.wr_u8(guard_boundary - 4u64, 0x33u8)?
+    assert call_jit_trapped(jit + 0x130u64, guard_boundary - 4u64)? is .Faulted { .. }
+    assert port_guest_mem.rd_u8(guard_boundary - 4u64)? == 0x33u8
+    port_guest_mem.vm_protect(pair + ps, ps, port_guest_mem.PROT_READ)?
+    assert call_jit_trapped(jit + 0x130u64, guard_boundary - 4u64)? is .Faulted { .. }
+    assert port_guest_mem.rd_u8(guard_boundary - 4u64)? == 0x33u8
+    install_altstack(0u64)?
+
+    // Direct `sig_emulate_lse2_align` synthetic validation (null/bad ESR/bad WnR/bad PC/bad EA).
+    assert !port_guest_mem.sig_emulate_lse2_align(std.ffi.MutPtr.null(), (EC_DABT_LOW << 26u32) | 0x21u32)
+    port_guest_mem.zero(regs_buf, JIT_REGS_SNAP_BYTES)?
+    port_guest_mem.wr_u64(regs_buf + (0u64 * 8u64), lbuf + 12u64)?
+    port_guest_mem.wr_u64(regs_buf + (32u64 * 8u64), jit + 0x040u64)?
+    assert call_emu_lse2(regs_buf, (EC_BRK64 << 26u32) | 0x21u32)? == 0u64
+    assert call_emu_lse2(regs_buf, (EC_DABT_LOW << 26u32) | 0x0Fu32)? == 0u64
+    assert call_emu_lse2(regs_buf, (EC_DABT_LOW << 26u32) | ESR_WNR_BIT | 0x21u32)? == 0u64
+    assert call_emu_lse2(regs_buf, (EC_DABT_LOW << 26u32) | 0x21u32)? == 1u64
+    assert port_guest_mem.rd_u64(regs_buf + (0u64 * 8u64))? == 0x0102_0304_0506_0708u64
+    assert port_guest_mem.rd_u64(regs_buf + (32u64 * 8u64))? == jit + 0x044u64
+    port_guest_mem.wr_u64(regs_buf + (32u64 * 8u64), jit + 0x042u64)?
+    assert call_emu_lse2(regs_buf, (EC_DABT_LOW << 26u32) | 0x21u32)? == 0u64
+    port_guest_mem.wr_u64(regs_buf + (0u64 * 8u64), 0x100u64)?
+    port_guest_mem.wr_u64(regs_buf + (32u64 * 8u64), jit + 0x040u64)?
+    assert call_emu_lse2(regs_buf, (EC_DABT_LOW << 26u32) | 0x21u32)? == 0u64
 }
 
 // ---------------------------------------------------------------------------
@@ -297,6 +525,20 @@ test "arm64 esr decoding and ntstatus classification" {
     let dabt_aln: u32 = (EC_DABT_LOW << 26u32) | ESR_DABT_FNV_BIT | ESR_DABT_CM_BIT | ESR_WNR_BIT | FSC_ALIGNMENT
     let d3 = decode_esr(dabt_aln)
     assert d3.is_alignment_fault() && !d3.far_valid && d3.cache_maint && d3.write_not_read
+    assert esr_is_alignment_fault(dabt_aln)
+    assert esr_is_alignment_fault(0x21u32)
+    assert !esr_is_alignment_fault(dabt_rd)
+    assert !esr_is_alignment_fault(dabt_wr)
+    assert !esr_is_alignment_fault(0x20u32)
+    assert !esr_is_alignment_fault(0x5600_0080u32)
+    assert esr_is_write(dabt_wr)
+    assert esr_is_write(dabt_aln)
+    assert esr_is_write(1u32 << 6u32)
+    assert !esr_is_write(dabt_rd)
+    assert !esr_is_write(0u32)
+    assert !esr_is_write(0x5600_0080u32)
+    assert std.mem.size_of<JitTrapOutcome>() <= 64
+    assert JIT_REGS_SNAP_COUNT == 33u64 && JIT_REGS_SNAP_BYTES == 264u64
     assert classify_fault(SIGBUS, 0x1001u64, 0x2000u64, dabt_aln)
         == ClassifiedFault { ntstatus: EXCEPTION_DATATYPE_MISALIGNMENT, access_kind: .Write }
 
@@ -506,6 +748,10 @@ test "live signal install probes traps consecutive nested and altstack recovery"
         assert_sig_err(try with_fault_trap(std.u64.MAX - 15u64, SIG_MASK_MEMORY, TestSigSyms.fault_read(), none_page), .Overflow)
         assert_sig_err(try with_fault_trap(trap0, SIG_MASK_MEMORY, std.ffi.CFn.null(), none_page), .InvalidArgument)
         assert_sig_err(try with_fault_trap(trap0, SIG_MASK_MEMORY, TestSigSyms.fault_read(), none_page), .NotInstalled)
+        assert_sig_err(try call_jit_trapped(0u64, 0u64), .NullAddress)
+        assert_sig_err(try call_jit_trapped_with_regs(0x1000u64, 0u64, 3u64), .InvalidAlignment)
+        assert_sig_err(try call_jit_trapped_with_regs(0x1000u64, 0u64, std.u64.MAX - 7u64), .Overflow)
+        assert_sig_err(try call_jit_trapped(0x1000u64, 0u64), .NotInstalled)
 
         // Install altstack + signal handlers (both idempotent).
         install_altstack(0u64)?
@@ -876,9 +1122,19 @@ test "live signal install probes traps consecutive nested and altstack recovery"
             }
         }
 
+        // 11g. `call_jit_trapped` / `call_jit_trapped_with_regs` and live FEAT_LSE2
+        //      cross-16-byte `LDAPUR`/`STLUR`/`LDAPR`/`STLR` SIGBUS emulation.
+        if port_guest_mem.jit_probe_writable() {
+            check_live_jit_and_lse2(ps, rw_page, ro_page, none_page, pair, guard_boundary)?
+        }
+
         restore()?
         assert !is_installed()
         restore()?
         assert_sig_err(try with_fault_trap(trap0, SIG_MASK_MEMORY, TestSigSyms.fault_read(), none_page), .NotInstalled)
+        assert_sig_err(try call_jit_trapped(0u64, 0u64), .NullAddress)
+        assert_sig_err(try call_jit_trapped_with_regs(0x1000u64, 0u64, 3u64), .InvalidAlignment)
+        assert_sig_err(try call_jit_trapped_with_regs(0x1000u64, 0u64, std.u64.MAX - 7u64), .Overflow)
+        assert_sig_err(try call_jit_trapped(0x1000u64, 0u64), .NotInstalled)
     }
 }

@@ -98,6 +98,9 @@ void aspf_mem_write_from(uint64_t dst_addr, const uint8_t *src, uint64_t len);
 // Returns the calling thread's current C errno value.
 int32_t aspf_mem_last_errno(void);
 
+// Returns 64 bits of OS CSPRNG entropy (arc4random_buf on Darwin/BSD).
+uint64_t aspf_mem_random_u64(void);
+
 // ---------------------------------------------------------------------------
 // 2. Atomics on raw addresses (seq_cst by default; order: 0=relaxed,
 //    1=acquire, 2=release, 3=acq_rel, 4=seq_cst).
@@ -170,6 +173,12 @@ int32_t  aspf_mem_vm_protect_max(uint64_t addr, uint64_t len, uint32_t cur_prot,
 uint64_t aspf_mem_vm_find_gap(uint64_t min_addr, uint64_t max_addr, uint64_t len, uint64_t align);
 uint64_t aspf_mem_vm_remap_alias(uint64_t src_addr, uint64_t len, uint64_t dst_hint, uint32_t prot);
 int32_t  aspf_mem_vm_free(uint64_t addr, uint64_t len);
+// Probes whether [addr, addr + len) can be reserved with PROT_NONE without MAP_FIXED.
+// Immediately unmaps the probe reservation before returning 1 (exact match) or 0.
+int32_t  aspf_mem_can_reserve_exact(uint64_t addr, uint64_t len);
+// Re-executes the current process on macOS via execv with PORT_BASE_RETRY_ATTEMPT
+// set to next_attempt (capped at <= 16). Returns -1 on error (sets errno).
+int32_t  aspf_mem_reexec_self(uint32_t next_attempt);
 uint64_t aspf_mem_page_size(void);
 
 // Anonymous & file-backed shared/private VM mappings (for Win32 FileMapping).
@@ -227,6 +236,7 @@ uint64_t aspf_thr_self_id(void);
 // ---------------------------------------------------------------------------
 uint64_t aspf_asm_cntvct(void);
 uint64_t aspf_asm_cntvct_ordered(void);
+uint64_t aspf_asm_cntvctss(void);
 uint64_t aspf_asm_cntfrq(void);
 uint64_t aspf_asm_read_fpcr(void);
 void     aspf_asm_write_fpcr(uint64_t v);
@@ -296,6 +306,7 @@ int32_t aspf_asm_probe_ld8 (uint64_t addr, uint64_t *out_val);
 int32_t aspf_asm_probe_ld16(uint64_t addr, uint64_t *out_val);
 int32_t aspf_asm_probe_ld32(uint64_t addr, uint64_t *out_val);
 int32_t aspf_asm_probe_ld64(uint64_t addr, uint64_t *out_val);
+int32_t aspf_asm_probe_st8 (uint64_t addr, uint8_t val);
 
 // 128-bit CASPAL (requires 16-byte aligned addr; `.arch_extension lse`).
 void aspf_asm_caspal128(uint64_t addr, uint64_t *lo, uint64_t *hi, uint64_t rep_lo, uint64_t rep_hi);
@@ -316,6 +327,21 @@ int32_t aspf_sig_install_one(int32_t sig, aspf_sig_handler_fn handler); // singl
 int32_t aspf_sig_restore_one(int32_t sig);
 void    aspf_sig_restore_async(int32_t sig); // async-signal-safe restore for unhandled faults
 int32_t aspf_sig_probe_fixup(uint64_t *ss_regs); // async-signal-safe: returns 1 if pc was in probe range
+// Async-signal-safe FEAT_LSE2 alignment-fault emulation (Data Abort DFSC == 0x21)
+// for 16/32/64-bit LDAPR/STLR/LDAPUR/STLUR. Guards memory accesses via probe_ld/st,
+// increments ss_regs[32] by 4, and returns 1 on success (0 if unhandled/inaccessible).
+int32_t aspf_sig_emulate_lse2_align(uint64_t *ss_regs, uint32_t esr);
+// Invokes cb(frame_va, io_va, trap_thunk, jit_thunk) with a 16-byte-aligned
+// 512-byte stack scratch buffer valid for the duration of cb (zero heap alloc).
+typedef void (*aspf_sig_trap_frame_cb)(
+    uint64_t frame_va, uint64_t io_va, void (*trap_thunk)(uint64_t), uint64_t (*jit_thunk)(uint64_t)
+);
+void    aspf_sig_with_trap_frame(
+    aspf_sig_trap_frame_cb cb,
+    uint64_t *io,
+    void (*trap_thunk)(uint64_t),
+    uint64_t (*jit_thunk)(uint64_t)
+);
 int32_t aspf_sig_raise(int32_t sig);
 
 // ---------------------------------------------------------------------------

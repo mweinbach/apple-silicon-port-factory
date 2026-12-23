@@ -306,6 +306,30 @@ pub fn GuardOutcome.map<T, U>(move outcome: GuardOutcome<T>, f: T -> U) -> Guard
     }
 }
 
+/// Number of 64-bit host ARM64 registers written by `call_jit_trapped_with_regs`
+/// (`x0..x28`, `fp` (29), `lr` (30), `sp` (31), `pc` (32) on Darwin arm64).
+pub const JIT_REGS_SNAP_COUNT: u64 = 33
+
+/// Byte size of the `ss_regs[0..33]` snapshot buffer (`264` bytes, 8-byte aligned).
+pub const JIT_REGS_SNAP_BYTES: u64 = JIT_REGS_SNAP_COUNT * 8
+
+/// Outcome of invoking a JIT/AOT block via `call_jit_trapped` or
+/// `call_jit_trapped_with_regs`.
+@derive(Copy, Eq, Show)
+pub enum JitTrapOutcome {
+    /// The JIT block returned normally with `value` in `x0`.
+    Returned { value: u64 }
+    /// The JIT block exited via a trapped synchronous hardware signal.
+    Faulted {
+        sig: i32
+        fault_addr: u64
+        esr: u32
+        pc: u64
+        is_write: bool
+        is_lse2_align: bool
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ExceptionRecord conversion & diagnostic formatting (outside signal context)
 // ---------------------------------------------------------------------------

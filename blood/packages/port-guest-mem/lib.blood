@@ -259,6 +259,7 @@ pub shareable extern service GuestMemSys {
     fn read_into(src_addr: u64, @ptr mut dst: [u8], len: u64) = "aspf_mem_read_into"
     fn write_from(dst_addr: u64, @ptr src: [u8], len: u64) = "aspf_mem_write_from"
     fn last_errno() -> i32 = "aspf_mem_last_errno"
+    fn random_u64() -> u64 = "aspf_mem_random_u64"
 
     // 2. Atomics
     fn atomic_load_u8(addr: u64, order: u32) -> u8 = "aspf_mem_atomic_load_u8"
@@ -303,6 +304,8 @@ pub shareable extern service GuestMemSys {
     fn vm_find_gap(min_addr: u64, max_addr: u64, len: u64, align: u64) -> u64 = "aspf_mem_vm_find_gap"
     fn vm_remap_alias(src_addr: u64, len: u64, dst_hint: u64, prot: u32) -> u64 = "aspf_mem_vm_remap_alias"
     fn vm_free(addr: u64, len: u64) -> i32 = "aspf_mem_vm_free"
+    fn can_reserve_exact(addr: u64, len: u64) -> i32 = "aspf_mem_can_reserve_exact"
+    fn reexec_self(next_attempt: u32) -> i32 = "aspf_mem_reexec_self"
     fn page_size() -> u64 = "aspf_mem_page_size"
     fn shm_create(size: u64) -> i32 = "aspf_mem_shm_create"
     fn fd_dup(fd: i32) -> i32 = "aspf_mem_fd_dup"
@@ -336,6 +339,7 @@ pub shareable extern service GuestMemSys {
     // 6. ARM64 assembly primitives
     fn cntvct() -> u64 = "aspf_asm_cntvct"
     fn cntvct_ordered() -> u64 = "aspf_asm_cntvct_ordered"
+    fn cntvctss() -> u64 = "aspf_asm_cntvctss"
     fn cntfrq() -> u64 = "aspf_asm_cntfrq"
     fn read_fpcr() -> u64 = "aspf_asm_read_fpcr"
     fn write_fpcr(v: u64) = "aspf_asm_write_fpcr"
@@ -362,6 +366,7 @@ pub shareable extern service GuestMemSys {
     fn probe_ld16(addr: u64, mut out_val: u64) -> i32 = "aspf_asm_probe_ld16"
     fn probe_ld32(addr: u64, mut out_val: u64) -> i32 = "aspf_asm_probe_ld32"
     fn probe_ld64(addr: u64, mut out_val: u64) -> i32 = "aspf_asm_probe_ld64"
+    fn probe_st8(addr: u64, val: u8) -> i32 = "aspf_asm_probe_st8"
 
     fn caspal128(addr: u64, mut lo: u64, mut hi: u64, rep_lo: u64, rep_hi: u64) = "aspf_asm_caspal128"
 
@@ -372,6 +377,13 @@ pub shareable extern service GuestMemSys {
     fn sig_restore_one(sig: i32) -> i32 = "aspf_sig_restore_one"
     fn sig_restore_async(sig: i32) = "aspf_sig_restore_async"
     fn sig_probe_fixup(ss_regs: std.ffi.MutPtr<u64>) -> i32 = "aspf_sig_probe_fixup"
+    fn sig_emulate_lse2_align(ss_regs: std.ffi.MutPtr<u64>, esr: u32) -> i32 = "aspf_sig_emulate_lse2_align"
+    fn sig_with_trap_frame(
+        cb: std.ffi.CFn<fn(u64, u64, std.ffi.CFn<fn(u64) -> ()>, std.ffi.CFn<fn(u64) -> u64>) -> ()>,
+        @ptr mut io: [u64],
+        trap_thunk: std.ffi.CFn<fn(u64) -> ()>,
+        jit_thunk: std.ffi.CFn<fn(u64) -> u64>,
+    ) = "aspf_sig_with_trap_frame"
     fn sig_raise(sig: i32) -> i32 = "aspf_sig_raise"
 
     // 8. Static AOT descriptor registry
@@ -530,6 +542,11 @@ pub fn write_from(dst_addr: u64, src: [u8]) needs { GuestMemSys } fails { MemErr
     if n == 0 { return }
     check_addr(dst_addr)?
     GuestMemSys.write_from(dst_addr, src, n)
+}
+
+/// Return 64 bits of OS CSPRNG entropy (`arc4random_buf` on Darwin/BSD).
+pub fn random_u64() -> u64 needs { GuestMemSys } {
+    GuestMemSys.random_u64()
 }
 
 // ---------------------------------------------------------------------------
@@ -875,6 +892,21 @@ pub fn vm_free(addr: u64, len: u64) needs { GuestMemSys } fails { MemError } {
     check_rc(GuestMemSys.vm_free(addr, len))?
 }
 
+/// Return `true` iff `[addr, addr + len)` can currently be reserved with
+/// `PROT_NONE` without `MAP_FIXED` (immediately unmaps the probe reservation).
+pub fn can_reserve_exact(addr: u64, len: u64) -> bool needs { GuestMemSys } {
+    GuestMemSys.can_reserve_exact(addr, len) != 0
+}
+
+/// Re-execute the current macOS process via `execv` with `PORT_BASE_RETRY_ATTEMPT`
+/// set to `next_attempt` (capped at `<= 16`). Does not return on success.
+pub fn reexec_self(next_attempt: u32) needs { GuestMemSys } fails { MemError } {
+    if next_attempt > 16u32 { fail .InvalidArgument }
+    let _ = GuestMemSys.reexec_self(next_attempt)
+    let err = GuestMemSys.last_errno()
+    fail .Os { code: if err == 0i32 { 1i32 } else { err } }
+}
+
 pub fn page_size() -> u64 needs { GuestMemSys } {
     GuestMemSys.page_size()
 }
@@ -1075,6 +1107,12 @@ pub fn cntvct_ordered() -> u64 needs { GuestMemSys } {
     GuestMemSys.cntvct_ordered()
 }
 
+/// Read the self-synchronized virtual counter (`CNTVCTSS_EL0` when `CPU_FEAT_ECV`
+/// is present, falling back to `isb; cntvct_el0` otherwise).
+pub fn cntvctss() -> u64 needs { GuestMemSys } {
+    GuestMemSys.cntvctss()
+}
+
 pub fn cntfrq() -> u64 needs { GuestMemSys } {
     GuestMemSys.cntfrq()
 }
@@ -1242,6 +1280,14 @@ pub fn sig_restore_async(sig: i32) needs { GuestMemSys } {
 pub fn sig_probe_fixup(ss_regs: std.ffi.MutPtr<u64>) -> bool needs { GuestMemSys } {
     if ss_regs.is_null() { return false }
     GuestMemSys.sig_probe_fixup(ss_regs) != 0
+}
+
+/// Async-signal-safe `FEAT_LSE2` alignment-fault emulation (Data Abort
+/// `DFSC == 0x21`) for 16/32/64-bit `LDAPR`/`STLR`/`LDAPUR`/`STLUR`.
+/// Returns `true` if emulated (and `ss_regs[32]` was incremented by 4).
+pub fn sig_emulate_lse2_align(ss_regs: std.ffi.MutPtr<u64>, esr: u32) -> bool needs { GuestMemSys } {
+    if ss_regs.is_null() { return false }
+    GuestMemSys.sig_emulate_lse2_align(ss_regs, esr) != 0
 }
 
 pub fn sig_raise(sig: i32) needs { GuestMemSys } fails { MemError } {

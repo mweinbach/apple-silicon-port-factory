@@ -15,8 +15,35 @@ _aspf_asm_cntvct:
 .p2align 2
 _aspf_asm_cntvct_ordered:
     dsb ishld
+    b _aspf_asm_cntvctss
+
+// Self-synchronized virtual counter (CNTVCTSS_EL0 = S3_3_C14_C0_6) when
+// FEAT_ECV is cached, falling back to `isb; mrs x0, cntvct_el0` otherwise.
+// `_aspf_cpu_ecv_state`: 0 = unprobed, 1 = absent, 2 = present.
+.globl _aspf_asm_cntvctss
+.p2align 2
+_aspf_asm_cntvctss:
+    adrp x9, _aspf_cpu_ecv_state@PAGE
+    add x9, x9, _aspf_cpu_ecv_state@PAGEOFF
+    ldr w9, [x9]
+    cmp w9, #2
+    b.ne 1f
+    mrs x0, S3_3_C14_C0_6
+    ret
+1:
+    cbz w9, 2f
+3:
     isb
     mrs x0, cntvct_el0
+    ret
+2:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl _aspf_cpu_features
+    ldp x29, x30, [sp], #16
+    tst w0, #2
+    b.eq 3b
+    mrs x0, S3_3_C14_C0_6
     ret
 
 .globl _aspf_asm_cntfrq
@@ -403,6 +430,14 @@ _aspf_asm_probe_ld64:
     cbz x1, 3f
     str x3, [x1]
 3:
+    ret
+
+.globl _aspf_asm_probe_st8
+.p2align 2
+_aspf_asm_probe_st8:
+    mov x2, x0
+    mov x0, #0
+    strb w1, [x2]
     ret
 
 .p2align 2

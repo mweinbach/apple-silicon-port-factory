@@ -37,6 +37,7 @@
 #include <mach/vm_region.h>
 #include <mach/vm_statistics.h>
 #if TARGET_OS_OSX
+#include <crt_externs.h>
 #include <mach/mach_vm.h>
 #endif
 #include <sys/sysctl.h>
@@ -62,6 +63,7 @@ _Static_assert(offsetof(aspf_call_frame_t, xmm) == 0x40, "call_frame.xmm offset"
 _Static_assert(offsetof(aspf_call_frame_t, stack_args) == 0x80, "call_frame.stack_args offset");
 _Static_assert(_Alignof(aspf_anchor_t) == 16, "aspf_anchor_t align");
 _Static_assert(sizeof(aspf_anchor_t) >= 21u * sizeof(uint64_t), "aspf_anchor_t size");
+_Static_assert(ASPF_CPU_FEAT_ECV == 2u, "ASPF_CPU_FEAT_ECV bit matches arm64_trampoline.S");
 
 #if defined(__APPLE__) && defined(__aarch64__)
 _Static_assert(_Alignof(struct __darwin_arm_thread_state64) >= _Alignof(uint64_t), "ss align");
@@ -205,6 +207,36 @@ void aspf_mem_write_from(uint64_t dst_addr, const uint8_t *src, uint64_t len) {
 
 int32_t aspf_mem_last_errno(void) {
     return (int32_t)errno;
+}
+
+uint64_t aspf_mem_random_u64(void) {
+    uint64_t v = 0;
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || \
+    defined(__NetBSD__) || defined(__DragonFly__)
+    arc4random_buf(&v, sizeof(v));
+    return v;
+#else
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        size_t got = 0;
+        uint8_t *dst = (uint8_t *)&v;
+        while (got < sizeof(v)) {
+            ssize_t n = read(fd, dst + got, sizeof(v) - got);
+            if (n > 0) {
+                got += (size_t)n;
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        (void)close(fd);
+        if (got == sizeof(v)) {
+            return v;
+        }
+    }
+    abort();
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -1023,6 +1055,55 @@ int32_t aspf_mem_vm_free(uint64_t addr, uint64_t len) {
     return 0;
 }
 
+int32_t aspf_mem_can_reserve_exact(uint64_t addr, uint64_t len) {
+    if (addr == 0 || len == 0 || len > UINT64_MAX - addr) {
+        errno = EINVAL;
+        return 0;
+    }
+    uint64_t got = aspf_mem_vm_alloc(addr, len, ASPF_PROT_NONE, 0);
+    if (got == 0u) {
+        return 0;
+    }
+    int saved_errno = errno;
+    (void)munmap((void *)(uintptr_t)got, (size_t)len);
+    errno = saved_errno;
+    return (got == addr) ? 1 : 0;
+}
+
+int32_t aspf_mem_reexec_self(uint32_t next_attempt) {
+    if (next_attempt > 16u) {
+        errno = EINVAL;
+        return -1;
+    }
+#if defined(__APPLE__) && TARGET_OS_OSX
+    uint8_t exe_buf[4096];
+    uint64_t n = aspf_static_aot_exe_path(exe_buf, sizeof(exe_buf));
+    if (n == 0u || n >= sizeof(exe_buf)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    char ***argvp = _NSGetArgv();
+    if (argvp == NULL || *argvp == NULL || (*argvp)[0] == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    char num_buf[16];
+    int nn = snprintf(num_buf, sizeof(num_buf), "%u", (unsigned)next_attempt);
+    if (nn <= 0 || (size_t)nn >= sizeof(num_buf)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (setenv("PORT_BASE_RETRY_ATTEMPT", num_buf, 1) != 0) {
+        return -1;
+    }
+    (void)execv((const char *)exe_buf, *argvp);
+    return -1;
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
 uint64_t aspf_mem_page_size(void) {
     long ps = sysconf(_SC_PAGESIZE);
     return (ps > 0) ? (uint64_t)ps : 4096u;
@@ -1516,6 +1597,7 @@ void aspf_asm_asan_unpoison_stack_at(uint64_t base, uint64_t low_off, uint64_t h
 #if !(defined(__aarch64__) && defined(__APPLE__))
 uint64_t aspf_asm_cntvct(void) { return 0; }
 uint64_t aspf_asm_cntvct_ordered(void) { return 0; }
+uint64_t aspf_asm_cntvctss(void) { return 0; }
 uint64_t aspf_asm_cntfrq(void) { return 0; }
 uint64_t aspf_asm_read_fpcr(void) { return 0; }
 void     aspf_asm_write_fpcr(uint64_t v) { (void)v; }
@@ -1562,6 +1644,7 @@ int32_t aspf_asm_probe_ld8 (uint64_t addr, uint64_t *out_val) { uint64_t v = asp
 int32_t aspf_asm_probe_ld16(uint64_t addr, uint64_t *out_val) { uint64_t v = aspf_mem_rd_u16(addr); if (out_val != NULL) *out_val = v; return 0; }
 int32_t aspf_asm_probe_ld32(uint64_t addr, uint64_t *out_val) { uint64_t v = aspf_mem_rd_u32(addr); if (out_val != NULL) *out_val = v; return 0; }
 int32_t aspf_asm_probe_ld64(uint64_t addr, uint64_t *out_val) { uint64_t v = aspf_mem_rd_u64(addr); if (out_val != NULL) *out_val = v; return 0; }
+int32_t aspf_asm_probe_st8 (uint64_t addr, uint8_t val) { aspf_mem_wr_u8(addr, val); return 0; }
 void    aspf_asm_caspal128(uint64_t addr, uint64_t *lo, uint64_t *hi, uint64_t rep_lo, uint64_t rep_hi) {
     (void)aspf_mem_atomic_cas_u128(addr, lo, hi, rep_lo, rep_hi);
 }
@@ -1588,6 +1671,8 @@ void aspf_asm_call_plain_out2(
 
 static _Atomic uint32_t g_cpu_features = 0;
 static _Atomic uint32_t g_cpu_features_inited = 0;
+// Read by arm64_trampoline.S: 0 = unprobed, 1 = FEAT_ECV absent, 2 = FEAT_ECV present.
+__attribute__((visibility("hidden"))) _Atomic uint32_t aspf_cpu_ecv_state = 0;
 static pthread_once_t   g_cpu_features_once = PTHREAD_ONCE_INIT;
 
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -1609,6 +1694,11 @@ static void aspf_cpu_features_probe_once(void) {
     if (aspf_sysctl_flag("hw.optional.arm.FEAT_AES"))    bits |= ASPF_CPU_FEAT_AES;
     if (aspf_sysctl_flag("hw.optional.arm.FEAT_CRC32"))  bits |= ASPF_CPU_FEAT_CRC32;
 #endif
+    atomic_store_explicit(
+        &aspf_cpu_ecv_state,
+        ((bits & ASPF_CPU_FEAT_ECV) != 0u) ? 2u : 1u,
+        memory_order_release
+    );
     atomic_store_explicit(&g_cpu_features, bits, memory_order_release);
     atomic_store_explicit(&g_cpu_features_inited, 1u, memory_order_release);
 }
@@ -1995,6 +2085,139 @@ int32_t aspf_sig_probe_fixup(uint64_t *ss_regs) {
         return 1;
     }
     return 0;
+}
+
+int32_t aspf_sig_emulate_lse2_align(uint64_t *ss_regs, uint32_t esr) {
+#if defined(__aarch64__) && defined(__APPLE__)
+    if (ss_regs == NULL) {
+        return 0;
+    }
+    uint32_t ec = (esr >> 26u) & 0x3Fu;
+    uint32_t dfsc = esr & 0x3Fu;
+    if ((ec != 0x24u && ec != 0x25u) || dfsc != 0x21u) {
+        return 0;
+    }
+    uint64_t raw_pc = ss_regs[32];
+    uint64_t pc = raw_pc & 0x0000FFFFFFFFFFFFull;
+    if (pc < 0x10000ull || (pc & 3u) != 0u) {
+        return 0;
+    }
+    uint64_t insn_u64 = 0;
+    if (aspf_asm_probe_ld32(pc, &insn_u64) != 0) {
+        return 0;
+    }
+    uint32_t insn = (uint32_t)insn_u64;
+    uint32_t size = (insn >> 30u) & 3u;
+    if (size == 0u) {
+        return 0;
+    }
+    uint32_t bytes = 1u << size;
+    uint32_t rn = (insn >> 5u) & 31u;
+    uint32_t rt = insn & 31u;
+    int is_store = 0;
+    uint64_t disp = 0;
+    if ((insn & 0x3FFFFC00u) == 0x38BFC000u) {
+        // LDAPR{H,} Wt|Xt, [Xn|SP]
+        is_store = 0;
+    } else if ((insn & 0x3FFFFC00u) == 0x089FFC00u) {
+        // STLR{H,} Wt|Xt, [Xn|SP]
+        is_store = 1;
+    } else if ((insn & 0x3FE00C00u) == 0x19400000u) {
+        // LDAPUR{H,} Wt|Xt, [Xn|SP, #imm9]
+        is_store = 0;
+        uint32_t raw9 = (insn >> 12u) & 0x1FFu;
+        disp = ((raw9 & 0x100u) != 0u) ? ((uint64_t)raw9 | 0xFFFFFFFFFFFFFE00ull) : (uint64_t)raw9;
+    } else if ((insn & 0x3FE00C00u) == 0x19000000u) {
+        // STLUR{H,} Wt|Xt, [Xn|SP, #imm9]
+        is_store = 1;
+        uint32_t raw9 = (insn >> 12u) & 0x1FFu;
+        disp = ((raw9 & 0x100u) != 0u) ? ((uint64_t)raw9 | 0xFFFFFFFFFFFFFE00ull) : (uint64_t)raw9;
+    } else {
+        return 0;
+    }
+    int wnr = ((esr & (1u << 6u)) != 0u) ? 1 : 0;
+    if (wnr != is_store) {
+        return 0;
+    }
+    // rn == 31 selects SP (ss_regs[31]); x0..x30 live at ss_regs[0..30].
+    uint64_t ea = ss_regs[rn] + disp;
+    uint64_t ea_clean = ea & 0x0000FFFFFFFFFFFFull;
+    if (ea_clean < 0x10000ull || ea_clean > 0x00007FFFFFFFFFFFull - (uint64_t)bytes) {
+        return 0;
+    }
+    if (!is_store) {
+        uint64_t val = 0;
+        for (uint32_t i = 0; i < bytes; ++i) {
+            uint64_t b = 0;
+            if (aspf_asm_probe_ld8(ea + (uint64_t)i, &b) != 0) {
+                return 0;
+            }
+            val |= (b & 0xFFull) << (i * 8u);
+        }
+        atomic_thread_fence(memory_order_acquire);
+        // rt == 31 selects WZR/XZR (discard value; never overwrite SP).
+        if (rt < 31u) {
+            ss_regs[rt] = val;
+        }
+    } else {
+        // rt == 31 selects WZR/XZR (0), never SP (ss_regs[31]).
+        uint64_t val = (rt < 31u) ? ss_regs[rt] : 0ull;
+        uint8_t buf[8];
+        for (uint32_t i = 0; i < bytes; ++i) {
+            buf[i] = (uint8_t)((val >> (i * 8u)) & 0xFFull);
+        }
+        uint64_t last_ea = ea + (uint64_t)(bytes - 1u);
+        if (((ea_clean ^ (last_ea & 0x0000FFFFFFFFFFFFull)) & ~0xFFFull) != 0ull) {
+            // Crossing a 4 KiB page boundary: verify both pages are readable first,
+            // and roll back byte 0 if the upper page rejects writes (e.g. RW -> RO).
+            uint64_t orig0 = 0;
+            uint64_t dummy = 0;
+            if (aspf_asm_probe_ld8(ea, &orig0) != 0 ||
+                aspf_asm_probe_ld8(last_ea, &dummy) != 0) {
+                return 0;
+            }
+            atomic_thread_fence(memory_order_release);
+            if (aspf_asm_probe_st8(ea, buf[0]) != 0) {
+                return 0;
+            }
+            if (aspf_asm_probe_st8(last_ea, buf[bytes - 1u]) != 0) {
+                (void)aspf_asm_probe_st8(ea, (uint8_t)orig0);
+                return 0;
+            }
+            for (uint32_t i = 1u; i + 1u < bytes; ++i) {
+                if (aspf_asm_probe_st8(ea + (uint64_t)i, buf[i]) != 0) {
+                    return 0;
+                }
+            }
+        } else {
+            atomic_thread_fence(memory_order_release);
+            for (uint32_t i = 0; i < bytes; ++i) {
+                if (aspf_asm_probe_st8(ea + (uint64_t)i, buf[i]) != 0) {
+                    return 0;
+                }
+            }
+        }
+    }
+    ss_regs[32] = (raw_pc & 0xFFFF000000000000ull) | ((pc + 4ull) & 0x0000FFFFFFFFFFFFull);
+    return 1;
+#else
+    (void)ss_regs;
+    (void)esr;
+    return 0;
+#endif
+}
+
+void aspf_sig_with_trap_frame(
+    aspf_sig_trap_frame_cb cb,
+    uint64_t *io,
+    void (*trap_thunk)(uint64_t),
+    uint64_t (*jit_thunk)(uint64_t)
+) {
+    if (cb == NULL || io == NULL) {
+        return;
+    }
+    _Alignas(16) uint8_t frame[512];
+    cb((uint64_t)(uintptr_t)frame, (uint64_t)(uintptr_t)io, trap_thunk, jit_thunk);
 }
 
 int32_t aspf_sig_raise(int32_t sig) {

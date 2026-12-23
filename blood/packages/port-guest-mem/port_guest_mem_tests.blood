@@ -573,8 +573,14 @@ test "arm64 counter fpcr frinti capture nv and anchor jump" {
         assert freq > 0
         let t0 = cntvct()
         let t1 = cntvct_ordered()
+        let t2 = cntvctss()
+        let t3 = cntvctss()
+        let t4 = cntvct_ordered()
         assert t0 > 0
         assert t1 >= t0
+        assert t2 >= t1
+        assert t3 >= t2
+        assert t4 >= t3
 
         // FPCR rounding mode round-trip (RMode bits 23:22: 0=RN, 1=RP, 2=RM, 3=RZ)
         let orig_fpcr = read_fpcr()
@@ -1040,5 +1046,40 @@ test "static aot registry grows past 512 and host xfer dispatches" {
         hf.gpr[2] = 12u64
         call_plain(hx_addr, mut hf, false)?
         assert hf.gpr[0] == 42u64
+    }
+}
+
+test "csprng random u64 can reserve exact and reexec self cap" {
+    provide { GuestMemSys } {
+        // CSPRNG returns non-constant entropy (chance of 4 identical 64-bit draws is 2^-192).
+        let r0 = random_u64()
+        let r1 = random_u64()
+        let r2 = random_u64()
+        let r3 = random_u64()
+        assert r0 != r1 || r1 != r2 || r2 != r3
+        assert (r0 | r1 | r2 | r3) != 0u64
+
+        // can_reserve_exact: invalid args, occupied vs carved free hole, and idempotent unmap.
+        let ps = page_size()
+        assert !can_reserve_exact(0u64, ps)
+        assert !can_reserve_exact(ps, 0u64)
+        assert !can_reserve_exact(std.u64.MAX, ps)
+        let slab = vm_alloc(0u64, ps * 4u64, PROT_RW, false)?
+        vm_free(slab + ps, ps * 2u64)?
+        defer {
+            let _ = try vm_free(slab, ps)
+            let _ = try vm_free(slab + (ps * 3u64), ps)
+        }
+        assert !can_reserve_exact(slab, ps)
+        assert can_reserve_exact(slab + ps, ps * 2u64)
+        // Must have released its probe reservation so a second probe still succeeds.
+        assert can_reserve_exact(slab + ps, ps * 2u64)
+
+        // reexec_self enforces the <= 16 retry cap without calling execv.
+        assert GuestMemSys.reexec_self(17u32) == -1i32
+        assert GuestMemSys.last_errno() == 22i32
+        assert GuestMemSys.reexec_self(100u32) == -1i32
+        assert_err(try reexec_self(17u32), .InvalidArgument)
+        assert current_exe_path().is_some()
     }
 }
