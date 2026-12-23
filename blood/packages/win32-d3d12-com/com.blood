@@ -363,6 +363,9 @@ pub struct ResourceData {
     pub id: d3d12_resources.ResourceId
     pub heap_flags: u32
     pub initial_state: u32
+    /// `false` for externally owned resources (e.g. DXGI swapchain back buffers)
+    /// whose underlying `ResourceId` is released by the swapchain rather than COM `Release`.
+    pub owned: bool = true
 }
 
 @derive(Copy, Eq)
@@ -561,6 +564,7 @@ pub struct D3d12ComState {
     pub slots: Vec<ComSlot>
     pub free_slots: Vec<u32>
     pub va_to_slot: Map<u64, u32>
+    pub external_res_va: Map<u64, u64>
     pub backend: Option<D3d12Backend>
 }
 
@@ -751,6 +755,7 @@ pub fn D3d12ComState.new_at(
         slots: []
         free_slots: []
         va_to_slot: Map.new()
+        external_res_va: Map.new()
         backend: .None
     }
 }
@@ -794,6 +799,9 @@ pub fn default_device_caps() -> d3d12_types.DeviceCaps {
 }
 
 priv fn derive_adapter_luid(dev: d3d12_resources.D3d12Device) -> u64 {
+    if (try dev.core()) is .Ok(c) && c.registry_id != 0 {
+        return c.registry_id
+    }
     match (try dev.pci_device_id()) {
         .Ok(id) => if id == 0 { 1u64 } else { id.to_u64() }
         .Err(_) => 1u64
@@ -833,6 +841,39 @@ pub fn D3d12ComState.resource_id(st: D3d12ComState, res_va: u64) -> Option<d3d12
         }
         .None => .None
     }
+}
+
+/// Wrap an externally owned `ResourceId` (such as a DXGI swapchain back buffer)
+/// as a guest `ID3D12Resource*` with `owned = false`. Reuses any existing live
+/// wrapper for the same `ResourceId` (incrementing its COM refcount) to preserve
+/// COM object identity. Returns `0` on failure.
+pub fn D3d12ComState.wrap_external_resource(
+    mut st: D3d12ComState,
+    res_id: d3d12_resources.ResourceId,
+    initial_state: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || res_id.is_null() {
+        return 0
+    }
+    let key = res_id.to_raw()
+    if st.external_res_va.lookup(key) is .Some(existing) {
+        if st.resolve_handle(existing).is_some() {
+            let _ = com_add_ref(mut st, existing)
+            return existing
+        }
+        let _ = st.external_res_va.remove(key)
+    }
+    let payload = ComPayload.Resource(ResourceData {
+        id: res_id
+        heap_flags: 0
+        initial_state
+        owned: false
+    })
+    let .Some((_h, guest_va)) = com_alloc_object(mut st, st.device_va, st.device_handle, move payload) else {
+        return 0
+    }
+    st.external_res_va.insert(key, guest_va)
+    guest_va
 }
 
 /// Return the live `d3d12_cmdlist.QueueId` behind a guest `ID3D12CommandQueue*`.
@@ -1134,9 +1175,16 @@ priv fn com_finalize_payload(
             }
         }
         .Resource(r) => {
-            if take_backend(mut st) is .Some(be) {
-                ignore_res_cleanup(try be.dev.destroy_resource(r.id))
-                put_backend(mut st, move be)
+            if r.owned {
+                if take_backend(mut st) is .Some(be) {
+                    ignore_res_cleanup(try be.dev.destroy_resource(r.id))
+                    put_backend(mut st, move be)
+                }
+            } else {
+                let key = r.id.to_raw()
+                if st.external_res_va.lookup(key) is .Some(va) && va == guest_va {
+                    let _ = st.external_res_va.remove(key)
+                }
             }
         }
         .Heap(hp) => {
@@ -1640,6 +1688,8 @@ pub fn D3d12ComState.destroy(
     st.free_slots = move empty_free
     let empty_va: Map<u64, u32> = Map.new()
     st.va_to_slot = move empty_va
+    let empty_ext: Map<u64, u64> = Map.new()
+    st.external_res_va = move empty_ext
     st.device_va = 0
     st.device_handle = ComHandle.null()
     st.live_objects = 0

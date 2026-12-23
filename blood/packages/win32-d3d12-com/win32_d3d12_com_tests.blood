@@ -1016,3 +1016,48 @@ test "live gpu com query heaps command signatures stream pso and device4_9" {
         assert call_vtbl(mut st, cmd, 9, 0, 0, 0, rsp) == E_NOTIMPL.to_u64()
     }
 }
+
+test "live gpu com wrap external swapchain resource preserves identity and ownership" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let st = D3d12ComState.new()?
+        defer st.destroy()
+        let (base, len) = alloc_scratch(4)?
+        defer free_scratch(base, len)
+        let rsp = base + 0x100
+        let iid_va = base + 0x300
+        let out_va = base + 0x320
+        let dev = create_test_device(mut st, base, rsp)
+
+        let .Some(be) = std.mem.replace(mut st.backend, .None) else { assert false; return }
+        let sc_desc = d3d12_resources.SwapchainDesc {
+            width: 64
+            height: 64
+            format: 28
+            buffer_count: 2
+        }
+        let sc_id = be.dev.create_swapchain(.None, sc_desc)?
+        let bb0 = be.dev.swapchain_get_buffer(sc_id, 0)?
+        st.backend = .Some(move be)
+
+        let va1 = st.wrap_external_resource(bb0, d3d12_resources.STATE_COMMON)
+        let va2 = st.wrap_external_resource(bb0, d3d12_resources.STATE_COMMON)
+        assert va1 != 0 && va1 == va2
+        assert st.ref_count(va1) == 2
+        assert iid_id3d12_resource().write_guest(iid_va)
+        assert call_vtbl(mut st, va1, 0, iid_va, out_va, 0, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == va1
+        assert iid_id3d12_device().write_guest(iid_va)
+        assert call_vtbl(mut st, va1, 7, iid_va, out_va, 0, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == dev
+        assert call_vtbl(mut st, dev, 2, 0, 0, 0, rsp) == 1
+        assert call_vtbl(mut st, va1, 2, 0, 0, 0, rsp) == 2
+        assert call_vtbl(mut st, va1, 2, 0, 0, 0, rsp) == 1
+        assert call_vtbl(mut st, va1, 2, 0, 0, 0, rsp) == 0
+
+        // Underlying swapchain buffer must still be alive after COM Release.
+        let .Some(be2) = std.mem.replace(mut st.backend, .None) else { assert false; return }
+        assert (try be2.dev.get_resource(bb0)).is_ok()
+        be2.dev.destroy_swapchain(sc_id)?
+        st.backend = .Some(move be2)
+    }
+}

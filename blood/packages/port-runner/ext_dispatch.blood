@@ -90,9 +90,103 @@ priv fn take_lazy_opt<T: std.Portable + std.Storable>(
     }
 }
 
-priv struct DxgiBundle {
-    state: win32_dxgi.DxgiState
-    dev: d3d12_resources.D3d12Device
+priv fn open_shared_d3d12_com_state() -> Option<win32_d3d12_com.D3d12ComState> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Ok(st) = try win32_d3d12_com.D3d12ComState.new() else { return .None }
+    let .Ok(dev) = try d3d12_resources.D3d12Device.open_shared() else {
+        st.destroy()
+        return .None
+    }
+    let luid: u64 = match (try dev.core()) {
+        .Ok(c) => if c.registry_id == 0u64 { 1u64 } else { c.registry_id }
+        .Err(_) => 1u64
+    }
+    let mtl = match (try dev.mtl_device()) {
+        .Ok(m) => m
+        .Err(_) => {
+            dev.destroy()
+            st.destroy()
+            return .None
+        }
+    }
+    let psos = match (try d3d12_pipeline.PipelineStore.new(mtl)) {
+        .Ok(p) => move p
+        .Err(_) => {
+            dev.destroy()
+            st.destroy()
+            return .None
+        }
+    }
+    let cmd = d3d12_cmdlist.CmdRuntime.new()
+    st.backend = .Some(win32_d3d12_com.D3d12Backend {
+        dev: move dev
+        psos: move psos
+        cmd: move cmd
+        adapter_luid: luid
+        caps: win32_d3d12_com.default_device_caps()
+    })
+    st.external_backend = true
+    st.adapter_luid_override = luid
+    .Some(move st)
+}
+
+priv fn take_or_init_d3d12_com(
+    h: RunnerHandle,
+) -> Option<win32_d3d12_com.D3d12ComState> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    match take_lazy(h.ext.d3d12) {
+        .Ready(s) => .Some(move s)
+        .Init => {
+            let .Some(s) = open_shared_d3d12_com_state() else {
+                release_lazy_uninit(h.ext.d3d12)
+                return .None
+            }
+            .Some(move s)
+        }
+        .Busy => .None
+    }
+}
+
+priv fn close_d3d12_com_box(
+    move b: std.sync.Shared<std.sync.Mutex<Option<win32_d3d12_com.D3d12ComState>>>,
+) {
+    std.sync.Shared.release_mutex(move b)
+}
+
+/// Bridges `win32_dxgi` swapchain back-buffer wrapping and queue validation
+/// onto the shared `D3d12ComState` (whose `D3d12Backend` is temporarily borrowed
+/// by `win32_dxgi.dispatch_va`).
+priv layer RunnerDxgiResourceHook(
+    move d3d12_box: std.sync.Shared<std.sync.Mutex<Option<win32_d3d12_com.D3d12ComState>>>,
+): win32_dxgi.DxgiResourceHook needs { port_guest_mem.GuestMemSys } {
+    defer close_d3d12_com_box(move d3d12_box)
+
+    fn wrap_back_buffer(_swapchain_id: u64, _index: u32, res_id: u64) -> u64 {
+        let rid = d3d12_resources.ResourceId.from_raw(res_id)
+        if rid.is_null() {
+            return 0u64
+        }
+        std.sync.Shared.with_mutex(d3d12_box) { mut slot =>
+            let .Some(st) = std.mem.take(mut slot) else { return 0u64 }
+            let va = st.wrap_external_resource(rid, d3d12_resources.STATE_COMMON)
+            slot = .Some(move st)
+            va
+        }
+    }
+
+    fn resolve_queue_device(queue_va: u64) -> bool {
+        if queue_va == 0u64 {
+            return false
+        }
+        std.sync.Shared.with_mutex(d3d12_box) { mut slot =>
+            let .Some(st) = std.mem.take(mut slot) else { return false }
+            let ok = if st.resolve_handle(queue_va).is_some() {
+                st.queue_id(queue_va).is_some() || st.is_live_kind(queue_va, .Device)
+            } else {
+                true
+            }
+            slot = .Some(move st)
+            ok
+        }
+    }
 }
 
 priv struct PendingFenceWait {
@@ -375,7 +469,7 @@ priv linear struct ExtStates {
     xaudio2: std.sync.Shared<std.sync.Mutex<LazySlot<win32_xaudio2.XAudio2State>>>
     dsound: std.sync.Shared<std.sync.Mutex<LazySlot<win32_dsound.DSoundAlState>>>
     audio: std.sync.Shared<std.sync.Mutex<LazySlot<win32_audio.AudioState>>>
-    dxgi: std.sync.Shared<std.sync.Mutex<LazySlot<DxgiBundle>>>
+    dxgi: std.sync.Shared<std.sync.Mutex<LazySlot<win32_dxgi.DxgiState>>>
     d3d12: std.sync.Shared<std.sync.Mutex<LazySlot<win32_d3d12_com.D3d12ComState>>>
     d3d11: std.sync.Shared<std.sync.Mutex<LazySlot<win32_d3d11.D3d11State>>>
     vulkan: std.sync.Shared<std.sync.Mutex<LazySlot<win32_vulkan.VulkanBridgeState>>>
@@ -517,7 +611,23 @@ priv fn destroy_ext_states(
     if take_lazy_opt(e.d3d9) is .Some(st) { st.destroy() }
     if take_lazy_opt(e.vulkan) is .Some(st) { st.destroy() }
     if take_lazy_opt(e.d3d11) is .Some(st) { st.destroy() }
-    if take_lazy_opt(e.d3d12) is .Some(st) { st.destroy() }
+    let dxgi_opt = take_lazy_opt(e.dxgi)
+    let d3d12_opt = take_lazy_opt(e.d3d12)
+    match move dxgi_opt {
+        .Some(dxgi_st) => match move d3d12_opt {
+            .Some(d3d12_st) => {
+                if std.mem.replace(mut d3d12_st.backend, .None) is .Some(be) {
+                    dxgi_st.destroy_with_device(mut be.dev)
+                    d3d12_st.backend = .Some(move be)
+                } else {
+                    dxgi_st.destroy()
+                }
+                d3d12_st.destroy()
+            }
+            .None => dxgi_st.destroy()
+        }
+        .None => if move d3d12_opt is .Some(d3d12_st) { d3d12_st.destroy() }
+    }
     std.sync.Shared.with_mutex(e.fence_waits) { mut q =>
         let leftover = std.mem.replace(mut q.pending, [])
         for item in move leftover {
@@ -528,10 +638,6 @@ priv fn destroy_ext_states(
             q.wake_sem.release()
             q.wake_sem = port_metal4.Semaphore.null()
         }
-    }
-    if take_lazy_opt(e.dxgi) is .Some(b) {
-        b.state.destroy_with_device(mut b.dev)
-        b.dev.destroy()
     }
     if take_lazy_opt(e.audio) is .Some(st) { st.destroy() }
     if take_lazy_opt(e.dsound) is .Some(st) { st.destroy() }
@@ -1474,47 +1580,75 @@ priv fn dispatch_ext_target(
             finish_opt_u64(h, target, res)
         }
         .Dxgi(va) => {
-            let b = match take_lazy(h.ext.dxgi) {
-                .Ready(v) => move v
-                .Init => {
-                    let .Ok(dev) = try d3d12_resources.D3d12Device.open_shared() else {
-                        release_lazy_uninit(h.ext.dxgi)
-                        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "dxgi Metal 4 device unavailable" })
+            // Strict lock order: `dxgi` -> `d3d12` (`.D3d12` never acquires `dxgi`).
+            let dxgi_slot = take_lazy(h.ext.dxgi)
+            let dxgi_ready: Option<win32_dxgi.DxgiState> = match move dxgi_slot {
+                .Ready(s) => .Some(move s)
+                .Init => .None
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-dxgi" })
+            }
+            let .Some(d3d12_st) = take_or_init_d3d12_com(h) else {
+                match move dxgi_ready {
+                    .Some(s) => put_lazy(h.ext.dxgi, move s)
+                    .None => release_lazy_uninit(h.ext.dxgi)
+                }
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "dxgi/d3d12 shared Metal 4 device unavailable" })
+            }
+            let .Some(be) = std.mem.replace(mut d3d12_st.backend, .None) else {
+                put_lazy(h.ext.d3d12, move d3d12_st)
+                match move dxgi_ready {
+                    .Some(s) => put_lazy(h.ext.dxgi, move s)
+                    .None => release_lazy_uninit(h.ext.dxgi)
+                }
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "dxgi/d3d12 backend missing" })
+            }
+            let dxgi_st = match move dxgi_ready {
+                .Some(s) => move s
+                .None => {
+                    let adapter = (try win32_dxgi.AdapterInfo.from_device(be.dev)).ok()
+                        ?? win32_dxgi.AdapterInfo.default_headless()
+                    if adapter.adapter_luid != 0u64 {
+                        be.adapter_luid = adapter.adapter_luid
+                        d3d12_st.adapter_luid_override = adapter.adapter_luid
                     }
-                    let adapter = (try win32_dxgi.AdapterInfo.from_device(dev)).ok() ?? win32_dxgi.AdapterInfo.default_headless()
                     let .Ok(state) = try win32_dxgi.DxgiState.new(move adapter) else {
-                        dev.destroy()
+                        d3d12_st.backend = .Some(move be)
+                        put_lazy(h.ext.d3d12, move d3d12_st)
                         release_lazy_uninit(h.ext.dxgi)
                         return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "dxgi state init failed" })
                     }
-                    DxgiBundle { state: move state, dev: move dev }
+                    move state
                 }
-                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-dxgi" })
             }
             let args = win32_dxgi.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+            let d3d12_box: std.sync.Shared<std.sync.Mutex<Option<win32_d3d12_com.D3d12ComState>>> =
+                std.sync.Shared.new_mutex(.Some(move d3d12_st))
             let res = provide {
                 RunnerDxgiSurfaceHook(share_runner_handle(h)),
-                win32_dxgi.DxgiResourceHook.Standalone,
+                RunnerDxgiResourceHook(std.sync.Shared.share(d3d12_box)),
             } {
-                win32_dxgi.dispatch_va(mut b.state, mut b.dev, va, args)
+                win32_dxgi.dispatch_va(mut dxgi_st, mut be.dev, va, args)
             }
-            put_lazy(h.ext.dxgi, move b)
+            let back_st_opt = std.sync.Shared.with_mutex(d3d12_box) { mut slot => std.mem.take(mut slot) }
+            close_d3d12_com_box(move d3d12_box)
+            if move back_st_opt is .Some(back_st) {
+                back_st.backend = .Some(move be)
+                put_lazy(h.ext.d3d12, move back_st)
+            } else {
+                be.cmd.destroy()
+                be.psos.destroy()
+                be.dev.destroy()
+                release_lazy_uninit(h.ext.d3d12)
+            }
+            put_lazy(h.ext.dxgi, move dxgi_st)
             finish_opt_u64(h, target, res)
         }
         .D3d12(va) => {
             if va == win32_d3d12_com.com_slot_va(.Fence, 9u64) {
                 return dispatch_d3d12_set_event_on_completion(h, rcx, rdx, r8)
             }
-            let st = match take_lazy(h.ext.d3d12) {
-                .Ready(s) => move s
-                .Init => {
-                    let .Ok(s) = try win32_d3d12_com.D3d12ComState.new() else {
-                        release_lazy_uninit(h.ext.d3d12)
-                        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3d12 state init failed" })
-                    }
-                    move s
-                }
-                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-d3d12-com" })
+            let .Some(st) = take_or_init_d3d12_com(h) else {
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3d12 state init failed" })
             }
             let args = win32_d3d12_com.Win64Args.from_host_call_xmm(
                 rcx, rdx, r8, r9, rsp,
