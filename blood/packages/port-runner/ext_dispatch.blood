@@ -59,6 +59,11 @@ priv fn take_lazy_opt<T: std.Portable + std.Storable>(
     }
 }
 
+priv struct DxgiBundle {
+    state: win32_dxgi.DxgiState
+    dev: d3d12_resources.D3d12Device
+}
+
 priv linear struct ExtStates {
     shell_misc: std.sync.Shared<std.sync.Mutex<LazySlot<win32_shell_misc.ShellMiscState>>>
     msi: std.sync.Shared<std.sync.Mutex<LazySlot<win32_msi.MsiState>>>
@@ -85,6 +90,12 @@ priv linear struct ExtStates {
     xaudio2: std.sync.Shared<std.sync.Mutex<LazySlot<win32_xaudio2.XAudio2State>>>
     dsound: std.sync.Shared<std.sync.Mutex<LazySlot<win32_dsound.DSoundAlState>>>
     audio: std.sync.Shared<std.sync.Mutex<LazySlot<win32_audio.AudioState>>>
+    dxgi: std.sync.Shared<std.sync.Mutex<LazySlot<DxgiBundle>>>
+    d3d12: std.sync.Shared<std.sync.Mutex<LazySlot<win32_d3d12_com.D3d12ComState>>>
+    d3d11: std.sync.Shared<std.sync.Mutex<LazySlot<win32_d3d11.D3d11State>>>
+    vulkan: std.sync.Shared<std.sync.Mutex<LazySlot<win32_vulkan.VulkanBridgeState>>>
+    d3d9: std.sync.Shared<std.sync.Mutex<LazySlot<win32_d3d9.D3d9State>>>
+    opengl32: std.sync.Shared<std.sync.Mutex<LazySlot<win32_opengl32.OpenGl32State>>>
 }
 
 priv fn new_ext_states(
@@ -120,6 +131,12 @@ priv fn new_ext_states(
         xaudio2: std.sync.Shared.new_mutex(.Uninit)
         dsound: std.sync.Shared.new_mutex(.Uninit)
         audio: std.sync.Shared.new_mutex(.Uninit)
+        dxgi: std.sync.Shared.new_mutex(.Uninit)
+        d3d12: std.sync.Shared.new_mutex(.Uninit)
+        d3d11: std.sync.Shared.new_mutex(.Uninit)
+        vulkan: std.sync.Shared.new_mutex(.Uninit)
+        d3d9: std.sync.Shared.new_mutex(.Uninit)
+        opengl32: std.sync.Shared.new_mutex(.Uninit)
     }
 }
 
@@ -150,6 +167,12 @@ priv fn share_ext_states(e: ExtStates) -> ExtStates {
         xaudio2: std.sync.Shared.share(e.xaudio2)
         dsound: std.sync.Shared.share(e.dsound)
         audio: std.sync.Shared.share(e.audio)
+        dxgi: std.sync.Shared.share(e.dxgi)
+        d3d12: std.sync.Shared.share(e.d3d12)
+        d3d11: std.sync.Shared.share(e.d3d11)
+        vulkan: std.sync.Shared.share(e.vulkan)
+        d3d9: std.sync.Shared.share(e.d3d9)
+        opengl32: std.sync.Shared.share(e.opengl32)
     }
 }
 
@@ -158,8 +181,14 @@ priv fn close_ext_states(move e: ExtStates) {
         shell_misc, msi, bcrypt, vcomp, msvcp, crypt32, crypt_extra, cabinet,
         net, dbghelp, setupapi, system_misc, d2d, mf, d3dcompiler, bink2,
         d3dx, gpu_vendor, gdiplus, media_extra, input, dinput, xaudio2,
-        dsound, audio,
+        dsound, audio, dxgi, d3d12, d3d11, vulkan, d3d9, opengl32,
     } = e
+    std.sync.Shared.release_mutex(move opengl32)
+    std.sync.Shared.release_mutex(move d3d9)
+    std.sync.Shared.release_mutex(move vulkan)
+    std.sync.Shared.release_mutex(move d3d11)
+    std.sync.Shared.release_mutex(move d3d12)
+    std.sync.Shared.release_mutex(move dxgi)
     std.sync.Shared.release_mutex(move audio)
     std.sync.Shared.release_mutex(move dsound)
     std.sync.Shared.release_mutex(move xaudio2)
@@ -191,9 +220,19 @@ priv fn destroy_ext_states(
     e: ExtStates,
 ) needs {
     port_guest_mem.GuestMemSys,
+    port_metal4.Metal4Ffi,
     win32_bcrypt.BcryptAppleFfi,
     win32_audio.CoreAudioSys,
 } {
+    if take_lazy_opt(e.opengl32) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.d3d9) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.vulkan) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.d3d11) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.d3d12) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.dxgi) is .Some(b) {
+        b.state.destroy_with_device(mut b.dev)
+        b.dev.destroy()
+    }
     if take_lazy_opt(e.audio) is .Some(st) { st.destroy() }
     if take_lazy_opt(e.dsound) is .Some(st) { st.destroy() }
     if take_lazy_opt(e.xaudio2) is .Some(st) { st.destroy() }
@@ -998,6 +1037,120 @@ priv fn dispatch_ext_target(
             ]
             let res = win32_audio.dispatch_by_id(mut st, va, a)
             put_lazy(h.ext.audio, move st)
+            finish_opt_u64(h, target, res)
+        }
+        .Dxgi(va) => {
+            let b = match take_lazy(h.ext.dxgi) {
+                .Ready(v) => move v
+                .Init => {
+                    let .Ok(dev) = try d3d12_resources.D3d12Device.open_shared() else {
+                        release_lazy_uninit(h.ext.dxgi)
+                        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "dxgi Metal 4 device unavailable" })
+                    }
+                    let adapter = (try win32_dxgi.AdapterInfo.from_device(dev)).ok() ?? win32_dxgi.AdapterInfo.default_headless()
+                    let .Ok(state) = try win32_dxgi.DxgiState.new(move adapter) else {
+                        dev.destroy()
+                        release_lazy_uninit(h.ext.dxgi)
+                        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "dxgi state init failed" })
+                    }
+                    DxgiBundle { state: move state, dev: move dev }
+                }
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-dxgi" })
+            }
+            let args = win32_dxgi.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+            let res = provide {
+                win32_dxgi.DxgiSurfaceHook.Headless,
+                win32_dxgi.DxgiResourceHook.Standalone,
+            } {
+                win32_dxgi.dispatch_va(mut b.state, mut b.dev, va, args)
+            }
+            put_lazy(h.ext.dxgi, move b)
+            finish_opt_u64(h, target, res)
+        }
+        .D3d12(va) => {
+            let st = match take_lazy(h.ext.d3d12) {
+                .Ready(s) => move s
+                .Init => {
+                    let .Ok(s) = try win32_d3d12_com.D3d12ComState.new() else {
+                        release_lazy_uninit(h.ext.d3d12)
+                        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3d12 state init failed" })
+                    }
+                    move s
+                }
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-d3d12-com" })
+            }
+            let args = win32_d3d12_com.Win64Args.from_host_call_xmm(
+                rcx, rdx, r8, r9, rsp,
+                low_u32_bits(x0), low_u32_bits(x1), low_u32_bits(x2), low_u32_bits(x3),
+            )
+            let res = win32_d3d12_com.dispatch_va(mut st, va, args)
+            put_lazy(h.ext.d3d12, move st)
+            finish_opt_u64(h, target, res)
+        }
+        .D3d11(va) => {
+            let st = match take_lazy(h.ext.d3d11) {
+                .Ready(s) => move s
+                .Init => {
+                    let .Ok(s) = try win32_d3d11.D3d11State.new() else {
+                        release_lazy_uninit(h.ext.d3d11)
+                        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3d11 state init failed" })
+                    }
+                    move s
+                }
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-d3d11" })
+            }
+            let args = win32_d3d11.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+            let res = win32_d3d11.dispatch_va(mut st, va, args)
+            put_lazy(h.ext.d3d11, move st)
+            finish_opt_u64(h, target, res)
+        }
+        .Vulkan(va) => {
+            let st = match take_lazy(h.ext.vulkan) {
+                .Ready(s) => move s
+                .Init => win32_vulkan.VulkanBridgeState.new()
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-vulkan" })
+            }
+            let args = win32_vulkan.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+            let res = provide { win32_vulkan.Win32SurfaceHook.Headless } {
+                win32_vulkan.dispatch_va(mut st, va, args)
+            }
+            put_lazy(h.ext.vulkan, move st)
+            finish_opt_u64(h, target, res)
+        }
+        .D3d9(va) => {
+            let st = match take_lazy(h.ext.d3d9) {
+                .Ready(s) => move s
+                .Init => {
+                    let .Ok(s) = try win32_d3d9.D3d9State.new() else {
+                        release_lazy_uninit(h.ext.d3d9)
+                        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3d9 state init failed" })
+                    }
+                    move s
+                }
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-d3d9" })
+            }
+            let args = win32_d3d9.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+            let res = provide {
+                std.sys.Env.Empty,
+                sm13_metal.Sm13ArtifactStore.Unavailable,
+                win32_d3d9.D3d9PresentHook.Headless,
+            } {
+                win32_d3d9.dispatch_va(mut st, va, args)
+            }
+            put_lazy(h.ext.d3d9, move st)
+            finish_opt_u64(h, target, res)
+        }
+        .OpenGl32(va) => {
+            let st = match take_lazy(h.ext.opengl32) {
+                .Ready(s) => move s
+                .Init => win32_opengl32.OpenGl32State.new()
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-opengl32" })
+            }
+            let args = win32_opengl32.Win64Args.from_host_call_xmm(rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
+            let res = provide { win32_opengl32.WglPresentHook.Headless } {
+                win32_opengl32.dispatch_va(mut st, va, args)
+            }
+            put_lazy(h.ext.opengl32, move st)
             finish_opt_u64(h, target, res)
         }
         _ => finish_opt_u64(h, target, .None)

@@ -95,6 +95,7 @@ pub bundle RunnerHostServices = {
     win32_crypt32.Crypt32AppleFfi,
     win32_audio.CoreAudioSys,
     port_zlib.Zlib,
+    port_metal4.Metal4Ffi,
 }
 
 /// Non-recursive Win32 and execution service layers provided once per guest run.
@@ -597,6 +598,7 @@ priv fn destroy_runner_state(
     h: RunnerHandle,
 ) needs {
     port_guest_mem.GuestMemSys,
+    port_metal4.Metal4Ffi,
     std.sys.Fs,
     win32_ws2.Ws2Sys,
     win32_bcrypt.BcryptAppleFfi,
@@ -2007,10 +2009,18 @@ priv fn dispatch_kernel32_call(
         return .Continue { rax: 0u64 }
     }
     if id == win32_kernel32.EXP_SLEEP_CONDITION_VARIABLE_SRW {
-        return .Continue { rax: win32_kernel32.sleep_condition_variable_srw_unlocked(args.arg(0u64), args.arg(1u64), args.u32(2u64), args.u32(3u64)).to_u64() }
+        return match sleep_cv_srw_unlocked(h, args.arg(0u64), args.arg(1u64), args.u32(2u64), args.u32(3u64)) {
+            .Done(rc) => .Continue { rax: rc.to_u64() }
+            .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in SleepConditionVariableSRW" })
+            .Exiting => .Stop(.ThreadExit { code: 0u32 })
+        }
     }
     if id == win32_kernel32.EXP_SLEEP_CONDITION_VARIABLE_CS {
-        return .Continue { rax: win32_kernel32.sleep_condition_variable_cs_unlocked(args.arg(0u64), args.arg(1u64), args.u32(2u64)).to_u64() }
+        return match sleep_cv_cs_unlocked(h, args.arg(0u64), args.arg(1u64), args.u32(2u64)) {
+            .Done(rc) => .Continue { rax: rc.to_u64() }
+            .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in SleepConditionVariableCS" })
+            .Exiting => .Stop(.ThreadExit { code: 0u32 })
+        }
     }
     if id == win32_kernel32.EXP_WAIT_ON_ADDRESS {
         let tbl: u64 = if take_slot_mt(h, SLOT_K32, h.k32) is .Some(k32) {
@@ -2020,7 +2030,11 @@ priv fn dispatch_kernel32_call(
         } else {
             0u64
         }
-        return .Continue { rax: win32_kernel32.wait_on_address_with_table(tbl, args.arg(0u64), args.arg(1u64), args.arg(2u64), args.u32(3u64)).to_u64() }
+        return match wait_on_address_unlocked(h, tbl, args.arg(0u64), args.arg(1u64), args.arg(2u64), args.u32(3u64)) {
+            .Done(rc) => .Continue { rax: rc.to_u64() }
+            .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in WaitOnAddress" })
+            .Exiting => .Stop(.ThreadExit { code: 0u32 })
+        }
     }
 
     // 1b. Blocking wait/sleep & thread-handle exports (release `k32`/`nt` while waiting
@@ -2030,8 +2044,9 @@ priv fn dispatch_kernel32_call(
     {
         let alertable = if id == win32_kernel32.EXP_WAIT_FOR_SINGLE_OBJECT_EX { args.u32(2u64) } else { 0u32 }
         return match wait_single_unlocked(h, args.arg(0u64), args.u32(1u64), alertable) {
-            .Some(rc) => .Continue { rax: rc.to_u64() }
-            .None => .Stop(.ThreadExit { code: 0u32 })
+            .Done(rc) => .Continue { rax: rc.to_u64() }
+            .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in WaitForSingleObject" })
+            .Exiting => .Stop(.ThreadExit { code: 0u32 })
         }
     }
     if id == win32_kernel32.EXP_WAIT_FOR_MULTIPLE_OBJECTS
@@ -2039,15 +2054,17 @@ priv fn dispatch_kernel32_call(
     {
         let alertable = if id == win32_kernel32.EXP_WAIT_FOR_MULTIPLE_OBJECTS_EX { args.u32(4u64) } else { 0u32 }
         return match wait_multiple_unlocked(h, args.u32(0u64), args.arg(1u64), args.u32(2u64), args.u32(3u64), alertable) {
-            .Some(rc) => .Continue { rax: rc.to_u64() }
-            .None => .Stop(.ThreadExit { code: 0u32 })
+            .Done(rc) => .Continue { rax: rc.to_u64() }
+            .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in WaitForMultipleObjects" })
+            .Exiting => .Stop(.ThreadExit { code: 0u32 })
         }
     }
     if id == win32_kernel32.EXP_SLEEP || id == win32_kernel32.EXP_SLEEP_EX {
-        if !sleep_unlocked(h, args.u32(0u64)) {
-            return .Stop(.ThreadExit { code: 0u32 })
+        return match sleep_unlocked(h, args.u32(0u64)) {
+            .Done(rc) => .Continue { rax: rc.to_u64() }
+            .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in Sleep" })
+            .Exiting => .Stop(.ThreadExit { code: 0u32 })
         }
-        return .Continue { rax: 0u64 }
     }
     if id == win32_kernel32.EXP_GET_EXIT_CODE_THREAD && is_thread_handle(args.arg(0u64)) {
         return .Continue { rax: get_thread_exit_code(h, args.arg(0u64), args.arg(1u64)).to_u64() }

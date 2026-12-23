@@ -91,9 +91,19 @@ priv fn resolve_ext_dispatch_va(va: u64) -> Option<DispatchTarget> {
                 return .Some(.CryptExtra(va))
             }
         }
+        0xFFFF_4431_3100_0000u64 => {
+            if in_aligned_range(va, win32_d3d11.DISPATCH_BASE, win32_d3d11.DISPATCH_END, s) {
+                return .Some(.D3d11(va))
+            }
+        }
         0xFFFF_4432_4400_0000u64 => {
             if in_aligned_range(va, win32_d2d.DISPATCH_BASE, win32_d2d.DISPATCH_END, s) {
                 return .Some(.D2d(va))
+            }
+        }
+        0xFFFF_4433_3900_0000u64 => {
+            if in_aligned_range(va, win32_d3d9.DISPATCH_BASE, win32_d3d9.DISPATCH_END, s) {
+                return .Some(.D3d9(va))
             }
         }
         0xFFFF_4433_4300_0000u64 => {
@@ -101,6 +111,11 @@ priv fn resolve_ext_dispatch_va(va: u64) -> Option<DispatchTarget> {
                 || in_aligned_range(va, d3dcompiler_com_base(), d3dcompiler_com_end(), s)
             {
                 return .Some(.D3dCompiler(va))
+            }
+        }
+        0xFFFF_4433_4400_0000u64 => {
+            if in_aligned_range(va, win32_d3d12_com.DISPATCH_BASE, win32_d3d12_com.DISPATCH_END, s) {
+                return .Some(.D3d12(va))
             }
         }
         0xFFFF_4433_5800_0000u64 => {
@@ -172,6 +187,11 @@ priv fn resolve_ext_dispatch_va(va: u64) -> Option<DispatchTarget> {
                 return .Some(.Net(va))
             }
         }
+        0xFFFF_4F50_4700_0000u64 => {
+            if in_aligned_range(va, win32_opengl32.DISPATCH_BASE, win32_opengl32.DISPATCH_END, s) {
+                return .Some(.OpenGl32(va))
+            }
+        }
         0xFFFF_5345_5400_0000u64 => {
             if in_aligned_range(va, win32_setupapi.DISPATCH_BASE, win32_setupapi.DISPATCH_END, s) {
                 return .Some(.SetupApi(va))
@@ -195,6 +215,16 @@ priv fn resolve_ext_dispatch_va(va: u64) -> Option<DispatchTarget> {
         0xFFFF_5643_4D00_0000u64 => {
             if in_aligned_range(va, win32_vcomp.DISPATCH_BASE, win32_vcomp.DISPATCH_END, s) {
                 return .Some(.Vcomp(va))
+            }
+        }
+        0xFFFF_564B_3100_0000u64 => {
+            if in_aligned_range(va, win32_vulkan.DISPATCH_BASE, win32_vulkan.DISPATCH_END, s) {
+                return .Some(.Vulkan(va))
+            }
+        }
+        0xFFFF_5744_5800_0000u64 => {
+            if in_aligned_range(va, win32_dxgi.DISPATCH_BASE, win32_dxgi.DISPATCH_END, s) {
+                return .Some(.Dxgi(va))
             }
         }
         0xFFFF_5841_3200_0000u64 => {
@@ -346,6 +376,42 @@ priv fn ext_dispatch_target_label(target: DispatchTarget) -> str {
             }
             fmt_pkg_va("mmdevapi.dll", va)
         }
+        .Dxgi(va) => {
+            if band_slot(va, win32_dxgi.DISPATCH_BASE, win32_dxgi.DXGI_EXPORT_COUNT) is .Some(i) {
+                return "dxgi.dll!${win32_dxgi.DXGI_EXPORT_NAMES[i]}"
+            }
+            fmt_pkg_va("dxgi.com", va)
+        }
+        .D3d12(va) => {
+            if band_slot(va, win32_d3d12_com.DISPATCH_BASE, win32_d3d12_com.D3D12_EXPORT_COUNT) is .Some(i) {
+                return "d3d12.dll!${win32_d3d12_com.D3D12_EXPORT_NAMES[i]}"
+            }
+            fmt_pkg_va("d3d12.com", va)
+        }
+        .D3d11(va) => {
+            if band_slot(va, win32_d3d11.DISPATCH_BASE, win32_d3d11.D3D11_EXPORT_COUNT) is .Some(i) {
+                return "d3d11.dll!${win32_d3d11.D3D11_EXPORT_NAMES[i]}"
+            }
+            fmt_pkg_va("d3d11.com", va)
+        }
+        .Vulkan(va) => {
+            if band_slot(va, win32_vulkan.DISPATCH_BASE, win32_vulkan.VULKAN_EXPORT_COUNT) is .Some(i) {
+                return "vulkan-1.dll!${win32_vulkan.VULKAN_EXPORT_NAMES[i]}"
+            }
+            fmt_pkg_va("vulkan-1.dll", va)
+        }
+        .D3d9(va) => {
+            if band_slot(va, win32_d3d9.DISPATCH_BASE, win32_d3d9.D3D9_EXPORT_COUNT) is .Some(i) {
+                return "d3d9.dll!${win32_d3d9.D3D9_EXPORT_NAMES[i]}"
+            }
+            fmt_pkg_va("d3d9.com", va)
+        }
+        .OpenGl32(va) => {
+            if band_slot(va, win32_opengl32.DISPATCH_BASE, win32_opengl32.OPENGL32_EXPORT_COUNT) is .Some(i) {
+                return "opengl32.dll!${win32_opengl32.OPENGL32_EXPORT_NAMES[i]}"
+            }
+            fmt_pkg_va("opengl32.dll", va)
+        }
         _ => "<unknown>"
     }
 }
@@ -448,6 +514,18 @@ priv fn register_ext_builtin_bands(
     win32_dsound.register_exports(mut reg)
     // 33. win32-audio (mmdevapi + avrt)
     win32_audio.register_exports(mut reg)
+    // 34. win32-dxgi (dxgi)
+    win32_dxgi.register_exports(mut reg)
+    // 35. win32-d3d12-com (d3d12)
+    win32_d3d12_com.register_exports(mut reg)
+    // 36. win32-d3d11 (d3d11)
+    win32_d3d11.register_exports(mut reg)
+    // 37. win32-vulkan (vulkan-1)
+    win32_vulkan.register_exports(mut reg)
+    // 38. win32-d3d9 (d3d9)
+    win32_d3d9.register_exports(mut reg)
+    // 39. win32-opengl32 (opengl32)
+    win32_opengl32.register_exports(mut reg)
 }
 
 priv fn append_named_slice(
@@ -730,6 +808,19 @@ priv fn append_ext_mapper_exports(
             append_builtin_export(mut lists, exp.dll(), port_builtin_pe.ImageExport.code(exp.name(), va))
         }
     }
+
+    // 34. win32-dxgi
+    let _ = append_named_slice(mut lists, "dxgi.dll", win32_dxgi.DXGI_EXPORT_NAMES, win32_dxgi.DISPATCH_BASE, 0u64, s)
+    // 35. win32-d3d12-com
+    let _ = append_named_slice(mut lists, "d3d12.dll", win32_d3d12_com.D3D12_EXPORT_NAMES, win32_d3d12_com.DISPATCH_BASE, 0u64, s)
+    // 36. win32-d3d11
+    let _ = append_named_slice(mut lists, "d3d11.dll", win32_d3d11.D3D11_EXPORT_NAMES, win32_d3d11.DISPATCH_BASE, 0u64, s)
+    // 37. win32-vulkan
+    let _ = append_named_slice(mut lists, "vulkan-1.dll", win32_vulkan.VULKAN_EXPORT_NAMES, win32_vulkan.DISPATCH_BASE, 0u64, s)
+    // 38. win32-d3d9
+    let _ = append_named_slice(mut lists, "d3d9.dll", win32_d3d9.D3D9_EXPORT_NAMES, win32_d3d9.DISPATCH_BASE, 0u64, s)
+    // 39. win32-opengl32
+    let _ = append_named_slice(mut lists, "opengl32.dll", win32_opengl32.OPENGL32_EXPORT_NAMES, win32_opengl32.DISPATCH_BASE, 0u64, s)
 }
 
 priv fn push_ext_dispatch_vas(mut out: Vec<u64>) {
@@ -783,6 +874,12 @@ priv fn push_ext_dispatch_vas(mut out: Vec<u64>) {
     push_band_slots(mut out, win32_xaudio2.SUBMIX_VOICE_VTBL_DISPATCH_BASE, win32_xaudio2.IXAUDIO2_SUBMIX_VOICE_VTBL_SLOTS, s)
     push_aligned_range(mut out, win32_xaudio2.MASTERING_VOICE_VTBL_DISPATCH_BASE, win32_xaudio2.DISPATCH_END, s)
     push_aligned_range(mut out, win32_input.DISPATCH_BASE, input_dispatch_end(), s)
+    push_aligned_range(mut out, win32_dxgi.DISPATCH_BASE, win32_dxgi.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_d3d12_com.DISPATCH_BASE, win32_d3d12_com.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_d3d11.DISPATCH_BASE, win32_d3d11.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_vulkan.DISPATCH_BASE, win32_vulkan.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_d3d9.DISPATCH_BASE, win32_d3d9.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_opengl32.DISPATCH_BASE, win32_opengl32.DISPATCH_END, s)
 }
 
 /// True iff `dll` (case-insensitive) belongs to a wired builtin DLL.

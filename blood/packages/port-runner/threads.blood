@@ -15,6 +15,9 @@ priv const WAIT_TIMEOUT_U32: u32 = 258u32
 priv const WAIT_FAILED_U32: u32 = 0xFFFF_FFFFu32
 priv const INFINITE_MS: u32 = 0xFFFF_FFFFu32
 priv const STILL_ACTIVE_U32: u32 = 259u32
+priv const ERROR_TIMEOUT_U32: u32 = 1460u32
+priv const CV_LOCKMODE_SHARED: u32 = 1u32
+priv const WAIT_SLICE_MS: u32 = 25u32
 
 priv const SLOT_COUNT: u64 = 9u64
 priv const SLOT_NT: u64 = 0u64
@@ -269,30 +272,66 @@ priv fn resolve_wait_handle(h: RunnerHandle, raw_h: u64) -> Option<u64> {
     }
 }
 
+@derive(Copy, Eq)
+priv enum WaitAbort {
+    None
+    Exiting
+    Timeout
+}
+
+@derive(Copy, Eq)
+priv enum WaitResult {
+    Done(u32)
+    Exiting
+    Timeout
+}
+
+priv fn check_wait_abort(h: RunnerHandle) -> WaitAbort needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    std.sync.Shared.with_mutex(h.meta) { mut m =>
+        if !(m.limits.check(now_ns) is .None) {
+            m.process_exiting = true
+            return .Timeout
+        }
+        if m.process_exiting {
+            return .Exiting
+        }
+        .None
+    }
+}
+
+priv fn wait_abort_result(a: WaitAbort) -> WaitResult {
+    match a {
+        .Timeout => .Timeout
+        _ => .Exiting
+    }
+}
+
 priv fn wait_single_unlocked(
     h: RunnerHandle,
     raw_h: u64,
     timeout_ms: u32,
     alertable: u32,
-) -> Option<u32> needs { RunnerHostServices } {
+) -> WaitResult needs { RunnerHostServices } {
     let .Some(target_h) = resolve_wait_handle(h, raw_h) else {
         win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
-        return .Some(WAIT_FAILED_U32)
+        return .Done(WAIT_FAILED_U32)
     }
     let has_deadline = timeout_ms != INFINITE_MS
     let start_ns = if has_deadline && timeout_ms > 0u32 { std.sys.Clock.now() } else { 0u64 }
     let deadline_ns = std.u64.saturating_add(start_ns, std.u64.saturating_mul(timeout_ms.to_u64(), 1_000_000u64))
     let step_us: u64 = 100u64
     loop {
-        if is_process_exiting(h) {
-            return .None
+        let abort = check_wait_abort(h)
+        if !(abort is .None) {
+            return wait_abort_result(abort)
         }
         let .Some(k32) = take_slot_mt(h, SLOT_K32, h.k32) else {
-            return .Some(WAIT_FAILED_U32)
+            return .Done(WAIT_FAILED_U32)
         }
         let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
             put_slot_mt(h, SLOT_K32, h.k32, move k32)
-            return .Some(WAIT_FAILED_U32)
+            return .Done(WAIT_FAILED_U32)
         }
         let rc = provide { RunnerRuntimeClock } {
             win32_kernel32.wait_for_single_object_ex(mut k32, mut nt, target_h, 0u32, alertable)
@@ -300,13 +339,13 @@ priv fn wait_single_unlocked(
         put_slot_mt(h, SLOT_NT, h.nt, move nt)
         put_slot_mt(h, SLOT_K32, h.k32, move k32)
         if rc != WAIT_TIMEOUT_U32 || timeout_ms == 0u32 {
-            return .Some(rc)
+            return .Done(rc)
         }
         let sleep_ns = step_us * 1_000u64
         if has_deadline {
             let now = std.sys.Clock.now()
             if now >= deadline_ns {
-                return .Some(WAIT_TIMEOUT_U32)
+                return .Done(WAIT_TIMEOUT_U32)
             }
             sleep_ns = std.num.min(sleep_ns, deadline_ns - now)
         }
@@ -324,17 +363,17 @@ priv fn wait_multiple_unlocked(
     wait_all: u32,
     timeout_ms: u32,
     alertable: u32,
-) -> Option<u32> needs { RunnerHostServices } {
+) -> WaitResult needs { RunnerHostServices } {
     if count == 0u32 || count > 64u32 || handles_va == 0u64 {
         win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
-        return .Some(WAIT_FAILED_U32)
+        return .Done(WAIT_FAILED_U32)
     }
     let translated: Vec<u64> = Vec.with_capacity(count.to_u64())
     for i in 0u64..count.to_u64() {
         let raw_h = port_guest_mem.GuestMemSys.rd_u64(handles_va + i * 8u64)
         let .Some(th) = resolve_wait_handle(h, raw_h) else {
             win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
-            return .Some(WAIT_FAILED_U32)
+            return .Done(WAIT_FAILED_U32)
         }
         translated.push(th)
     }
@@ -343,15 +382,16 @@ priv fn wait_multiple_unlocked(
     let deadline_ns = std.u64.saturating_add(start_ns, std.u64.saturating_mul(timeout_ms.to_u64(), 1_000_000u64))
     let step_us: u64 = 100u64
     loop {
-        if is_process_exiting(h) {
-            return .None
+        let abort = check_wait_abort(h)
+        if !(abort is .None) {
+            return wait_abort_result(abort)
         }
         let .Some(k32) = take_slot_mt(h, SLOT_K32, h.k32) else {
-            return .Some(WAIT_FAILED_U32)
+            return .Done(WAIT_FAILED_U32)
         }
         let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
             put_slot_mt(h, SLOT_K32, h.k32, move k32)
-            return .Some(WAIT_FAILED_U32)
+            return .Done(WAIT_FAILED_U32)
         }
         let buf_va = std.sync.Shared.with_mutex(h.meta) { mut m =>
             if m.wait_buf_va == 0u64 {
@@ -365,7 +405,7 @@ priv fn wait_multiple_unlocked(
         if buf_va == 0u64 {
             put_slot_mt(h, SLOT_NT, h.nt, move nt)
             put_slot_mt(h, SLOT_K32, h.k32, move k32)
-            return .Some(WAIT_FAILED_U32)
+            return .Done(WAIT_FAILED_U32)
         }
         for i in 0u64..count.to_u64() {
             port_guest_mem.GuestMemSys.wr_u64(buf_va + i * 8u64, translated[i])
@@ -376,13 +416,13 @@ priv fn wait_multiple_unlocked(
         put_slot_mt(h, SLOT_NT, h.nt, move nt)
         put_slot_mt(h, SLOT_K32, h.k32, move k32)
         if rc != WAIT_TIMEOUT_U32 || timeout_ms == 0u32 {
-            return .Some(rc)
+            return .Done(rc)
         }
         let sleep_ns = step_us * 1_000u64
         if has_deadline {
             let now = std.sys.Clock.now()
             if now >= deadline_ns {
-                return .Some(WAIT_TIMEOUT_U32)
+                return .Done(WAIT_TIMEOUT_U32)
             }
             sleep_ns = std.num.min(sleep_ns, deadline_ns - now)
         }
@@ -396,27 +436,195 @@ priv fn wait_multiple_unlocked(
 priv fn sleep_unlocked(
     h: RunnerHandle,
     ms: u32,
-) -> bool needs { RunnerHostServices } {
+) -> WaitResult needs { RunnerHostServices } {
     if ms == 0u32 {
         let _ = win32_ntdll.nt_yield_execution()
-        return true
+        return .Done(0u32)
     }
     let start_ns = std.sys.Clock.now()
     let has_deadline = ms != INFINITE_MS
     let deadline_ns = std.u64.saturating_add(start_ns, std.u64.saturating_mul(ms.to_u64(), 1_000_000u64))
     loop {
-        if is_process_exiting(h) {
-            return false
+        let abort = check_wait_abort(h)
+        if !(abort is .None) {
+            return wait_abort_result(abort)
         }
         let slice_ns: u64 = 1_000_000u64
         if has_deadline {
             let now = std.sys.Clock.now()
             if now >= deadline_ns {
-                return true
+                return .Done(0u32)
             }
             slice_ns = std.num.min(slice_ns, deadline_ns - now)
         }
         sleep_brief_ns(slice_ns)
+    }
+}
+
+priv fn wait_cv_seq(
+    h: RunnerHandle,
+    cv_va: u64,
+    seq: u64,
+    timeout_ms: u32,
+) -> Option<bool> needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+    if timeout_ms == 0u32 {
+        return .Some(false)
+    }
+    let has_deadline = timeout_ms != INFINITE_MS
+    let start_ns = if has_deadline { std.sys.Clock.now() } else { 0u64 }
+    let deadline_ns = std.u64.saturating_add(start_ns, std.u64.saturating_mul(timeout_ms.to_u64(), 1_000_000u64))
+    let spins: u32 = 0u32
+    let step_ns: u64 = 150_000u64
+    loop {
+        let .Ok(cur) = (try port_guest_mem.atomic_load_u64(cv_va, .Acquire)) else {
+            return .Some(false)
+        }
+        if cur != seq {
+            return .Some(true)
+        }
+        if !(check_wait_abort(h) is .None) {
+            return .None
+        }
+        if has_deadline {
+            let now = std.sys.Clock.now()
+            if now >= deadline_ns {
+                return .Some(false)
+            }
+        }
+        if spins < 32u32 {
+            port_guest_mem.fence(.Acquire)
+            spins += 1u32
+        } else {
+            let sleep_ns = step_ns
+            if has_deadline {
+                let now = std.sys.Clock.now()
+                if now >= deadline_ns {
+                    return .Some(false)
+                }
+                sleep_ns = std.num.min(sleep_ns, deadline_ns - now)
+            }
+            sleep_brief_ns(sleep_ns)
+            if step_ns < 500_000u64 {
+                step_ns = std.num.min(step_ns * 2u64, 500_000u64)
+            }
+        }
+    }
+}
+
+priv fn sleep_cv_srw_unlocked(
+    h: RunnerHandle,
+    cv_va: u64,
+    srw_va: u64,
+    timeout_ms: u32,
+    flags: u32,
+) -> WaitResult needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+    if cv_va == 0u64 || srw_va == 0u64 || cv_va > std.u64.MAX - 8u64 || srw_va > std.u64.MAX - 8u64 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return .Done(0u32)
+    }
+    let shared = (flags & CV_LOCKMODE_SHARED) != 0u32
+    let .Ok(seq) = (try port_guest_mem.atomic_load_u64(cv_va, .Acquire)) else {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return .Done(0u32)
+    }
+    if shared {
+        win32_kernel32.release_srw_lock_shared(srw_va)
+    } else {
+        win32_kernel32.release_srw_lock_exclusive(srw_va)
+    }
+    let .Some(woke) = wait_cv_seq(h, cv_va, seq, timeout_ms) else {
+        return wait_abort_result(check_wait_abort(h))
+    }
+    loop {
+        let got = if shared {
+            win32_kernel32.try_acquire_srw_lock_shared(srw_va) != 0u32
+        } else {
+            win32_kernel32.try_acquire_srw_lock_exclusive(srw_va) != 0u32
+        }
+        if got { break }
+        let abort = check_wait_abort(h)
+        if !(abort is .None) {
+            return wait_abort_result(abort)
+        }
+        sleep_brief_ns(100_000u64)
+    }
+    if !woke {
+        win32_rt_base.tls_set_last_error(ERROR_TIMEOUT_U32)
+        return .Done(0u32)
+    }
+    .Done(1u32)
+}
+
+priv fn sleep_cv_cs_unlocked(
+    h: RunnerHandle,
+    cv_va: u64,
+    cs_va: u64,
+    timeout_ms: u32,
+) -> WaitResult needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+    if cv_va == 0u64 || cs_va == 0u64 || cv_va > std.u64.MAX - 8u64 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return .Done(0u32)
+    }
+    let .Ok(seq) = (try port_guest_mem.atomic_load_u64(cv_va, .Acquire)) else {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return .Done(0u32)
+    }
+    win32_kernel32.leave_critical_section(cs_va)
+    let .Some(woke) = wait_cv_seq(h, cv_va, seq, timeout_ms) else {
+        return wait_abort_result(check_wait_abort(h))
+    }
+    loop {
+        if win32_kernel32.try_enter_critical_section(cs_va) != 0u32 { break }
+        let abort = check_wait_abort(h)
+        if !(abort is .None) {
+            return wait_abort_result(abort)
+        }
+        sleep_brief_ns(100_000u64)
+    }
+    if !woke {
+        win32_rt_base.tls_set_last_error(ERROR_TIMEOUT_U32)
+        return .Done(0u32)
+    }
+    .Done(1u32)
+}
+
+priv fn wait_on_address_unlocked(
+    h: RunnerHandle,
+    tbl: u64,
+    address: u64,
+    compare_address: u64,
+    address_size: u64,
+    timeout_ms: u32,
+) -> WaitResult needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+    let has_deadline = timeout_ms != INFINITE_MS
+    let start_ns = if has_deadline && timeout_ms > 0u32 { std.sys.Clock.now() } else { 0u64 }
+    let deadline_ns = std.u64.saturating_add(start_ns, std.u64.saturating_mul(timeout_ms.to_u64(), 1_000_000u64))
+    loop {
+        let abort = check_wait_abort(h)
+        if !(abort is .None) {
+            return wait_abort_result(abort)
+        }
+        let slice_ms = WAIT_SLICE_MS
+        if timeout_ms == 0u32 {
+            slice_ms = 0u32
+        } else if has_deadline {
+            let now = std.sys.Clock.now()
+            if now >= deadline_ns {
+                win32_rt_base.tls_set_last_error(ERROR_TIMEOUT_U32)
+                return .Done(0u32)
+            }
+            let rem_ms = (deadline_ns - now + 999_999u64) / 1_000_000u64
+            if rem_ms < slice_ms.to_u64() {
+                slice_ms = rem_ms.to_u32()
+            }
+        }
+        let rc = win32_kernel32.wait_on_address_with_table(tbl, address, compare_address, address_size, slice_ms)
+        if rc != 0u32 || timeout_ms == 0u32 {
+            return .Done(rc)
+        }
+        if win32_rt_base.tls_get_last_error() != ERROR_TIMEOUT_U32 {
+            return .Done(0u32)
+        }
     }
 }
 

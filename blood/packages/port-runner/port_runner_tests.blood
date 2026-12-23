@@ -257,7 +257,7 @@ test "env drive-c precedence, mount parsing, and run limits" {
 // 2. Disjoint VA bands, DllRegistry registration (0 collisions), `_fmode`, forwards
 // ---------------------------------------------------------------------------
 
-test "dispatch VA bands are strictly disjoint with zero collisions and resolve all 33 packages" {
+test "dispatch VA bands are strictly disjoint with zero collisions and resolve all 39 packages" {
     let vas = all_dispatch_vas()
     let seen: Set<u64> = Set.new()
     for va in vas {
@@ -316,6 +316,12 @@ test "dispatch VA bands are strictly disjoint with zero collisions and resolve a
     assert reg.resolve_name("ntdll.dll", "RtlDecompressBuffer")? is .FnPtr(cab_va) && resolve_dispatch_va(cab_va) is .Some(.Cabinet(_))
     assert reg.resolve_name("lz32.dll", "LZClose")? is .FnPtr(lz_va) && resolve_dispatch_va(lz_va) is .Some(.Cabinet(_))
     assert reg.resolve_name("version.dll", "VerQueryValueW")? is .FnPtr(_)
+    assert reg.resolve_name("dxgi.dll", "CreateDXGIFactory1")? is .FnPtr(dxgi_va) && resolve_dispatch_va(dxgi_va) is .Some(.Dxgi(_))
+    assert reg.resolve_name("d3d12.dll", "D3D12CreateDevice")? is .FnPtr(d12_va) && resolve_dispatch_va(d12_va) is .Some(.D3d12(_))
+    assert reg.resolve_name("d3d11.dll", "D3D11CreateDevice")? is .FnPtr(d11_va) && resolve_dispatch_va(d11_va) is .Some(.D3d11(_))
+    assert reg.resolve_name("vulkan-1.dll", "vkEnumerateInstanceVersion")? is .FnPtr(vk_va) && resolve_dispatch_va(vk_va) is .Some(.Vulkan(_))
+    assert reg.resolve_name("d3d9.dll", "Direct3DCreate9")? is .FnPtr(d9_va) && resolve_dispatch_va(d9_va) is .Some(.D3d9(_))
+    assert reg.resolve_name("opengl32.dll", "glGetError")? is .FnPtr(gl_va) && resolve_dispatch_va(gl_va) is .Some(.OpenGl32(_))
 
     // Check `ExtensionThunks` has all 6 WSAID_* entries populated and distinct.
     assert sum.ws2_thunks.wsa_recv_msg != 0u64
@@ -394,6 +400,7 @@ test "synthetic PE32+ executes ExitProcess(42) and returns exit code 42" {
         win32_crypt32.Crypt32AppleFfi,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
     } {
         let tmp = std.r#test.TempDir.with_prefix("port-runner-exit42-")?
         defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
@@ -437,6 +444,7 @@ test "synthetic PE32+ calls ucrtbase!strlen then kernel32!ExitProcess" {
         win32_crypt32.Crypt32AppleFfi,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
     } {
         let tmp = std.r#test.TempDir.with_prefix("port-runner-strlen-")?
         defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
@@ -497,6 +505,7 @@ test "synthetic PE32+ ops-report --no-run and honest unimplemented import failur
         win32_crypt32.Crypt32AppleFfi,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
     } {
         let tmp = std.r#test.TempDir.with_prefix("port-runner-unimpl-")?
         defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
@@ -542,6 +551,7 @@ test "synthetic PE32+ hardware SIGSEGV is caught cleanly by port_signals fault t
         win32_crypt32.Crypt32AppleFfi,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
     } {
         let tmp = std.r#test.TempDir.with_prefix("port-runner-fault-")?
         defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
@@ -574,6 +584,7 @@ test "run_args handles help, version, usage error, report-json, and mapper share
         win32_crypt32.Crypt32AppleFfi,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
     } {
         let h = run_args(["--help"], RunnerEnv {})
         assert h.exit_code == EXIT_OK && h.stdout.contains("Usage: port-runner")
@@ -833,6 +844,7 @@ test "mid-burst SIGSEGV preserves exact faulting RIP, registers, and step count"
         win32_crypt32.Crypt32AppleFfi,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
     } {
         let tmp = std.r#test.TempDir.with_prefix("port-runner-midfault-")?
         defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
@@ -970,6 +982,7 @@ test "guest DLL loading stays strictly inside VFS and rejects symlinks, search_p
         win32_crypt32.Crypt32AppleFfi,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
     } {
         let tmp = std.r#test.TempDir.with_prefix("port-runner-vfsdll-")?
         defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
@@ -1096,6 +1109,7 @@ test "synthetic PE32+ XMM0 dispatch (sqrt and VarI4FromR8) works in interp and -
         win32_crypt32.Crypt32AppleFfi,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
     } {
         let tmp = std.r#test.TempDir.with_prefix("port-runner-xmm0-jit-")?
         defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
