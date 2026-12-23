@@ -125,7 +125,7 @@ cargo opsdb -- live-probe \
 ```sh
 cargo runner-build
 cargo factory-test -- --test-threads=1
-.agents/skills/audit-repo-hygiene/scripts/audit_repo_hygiene.sh --staged --doctor
+scripts/audit_repo_hygiene.sh --staged --doctor
 ```
 
 - Package as a self-contained macOS `.app` or iOS `.ipa` using `package-macos-and-ios` once playable.

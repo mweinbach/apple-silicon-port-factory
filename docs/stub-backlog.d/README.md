@@ -22,4 +22,4 @@ cargo opsdb -- stub-backlog --write
 
 Remember: **never add new `stub!()`, `failing!()`, or `win64_stubs!()` call sites**
 in `crates/` — document remaining gaps here instead so `cargo opsdb -- doctor`
-and `audit_repo_hygiene.sh` stay green.
+and `scripts/audit_repo_hygiene.sh` stay green.

@@ -10,7 +10,7 @@ Stay on `port-runner` (~15 s) and `aw2-core` (~15 s) rather than rebuilding full
 cargo runner-build
 cargo factory-test -- --test-threads=1
 cargo opsdb -- doctor
-.agents/skills/audit-repo-hygiene/scripts/audit_repo_hygiene.sh --staged
+scripts/audit_repo_hygiene.sh --staged
 ```
 
 ### Subsystem Gates

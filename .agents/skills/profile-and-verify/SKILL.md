@@ -47,7 +47,7 @@ cargo runner-build
 cargo factory-test -- --test-threads=1
 
 # 3. Repo hygiene, boundaries, LFS & canonical db/*.tsv drift gate
-.agents/skills/audit-repo-hygiene/scripts/audit_repo_hygiene.sh --staged --doctor
+scripts/audit_repo_hygiene.sh --staged --doctor
 ```
 
 Then run the subsystem-specific tests from [verification_matrix.md](./references/verification_matrix.md)

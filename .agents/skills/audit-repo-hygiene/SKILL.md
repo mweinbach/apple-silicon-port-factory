@@ -14,10 +14,10 @@ Run the bundled read-only audit script:
 
 ```sh
 # Audit all tracked files (fast, read-only)
-.agents/skills/audit-repo-hygiene/scripts/audit_repo_hygiene.sh
+scripts/audit_repo_hygiene.sh
 
 # Audit staged changes before committing + verify db/*.tsv sync via doctor
-.agents/skills/audit-repo-hygiene/scripts/audit_repo_hygiene.sh --staged --doctor
+scripts/audit_repo_hygiene.sh --staged --doctor
 ```
 
 ## Manual & Policy Checklist
