@@ -1,0 +1,997 @@
+namespace x86_audit
+
+// -----------------------------------------------------------------------------
+// Synthetic PE32+ fixture builder (self-contained, pure, zero external fixtures)
+// -----------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct SyntheticClrSpec {
+    enabled: bool = false
+    dir_size_override: Option<u32> = .None
+    cb: u32 = 72u32
+    flags: u32 = 0u32
+    with_bsjb: bool = true
+    with_rtr_dir: bool = false
+    with_rtr_magic: bool = false
+    with_vtable_fixups: bool = false
+}
+
+priv struct SyntheticPeSpec {
+    image_base: u64 = 0x1_4000_0000u64
+    is_dll: bool = false
+    dynamic_base: bool = true
+    rwx_text: bool = false
+    imports: Vec<(str, Vec<str>)> = []
+    delay_imports: Vec<(str, Vec<str>)> = []
+    exports: Vec<(str, u32)> = []
+    pdata: Vec<(u32, u32)> = []
+    tls_callbacks: Vec<u32> = []
+    clr: SyntheticClrSpec = SyntheticClrSpec {}
+    clr_version: str = "v4.0.30319"
+}
+
+priv fn build_synthetic_pe(code: [u8], spec: SyntheticPeSpec) -> Vec<u8> fails { port_bytes.BytesError } {
+    let text_rva: u32 = 0x1000
+    let text_raw_off: u64 = 0x200
+    let text_vsize = std.num.max(code.len(), 1).to_u32()
+    let text_raw_size = port_bytes.align_up_u64(std.num.max(code.len(), 1), 0x200)?
+    let text_span = port_bytes.align_up_u64(text_raw_size, 0x1000)?.to_u32()
+
+    let rdata_rva = text_rva + text_span
+    let rdata_raw_off = text_raw_off + text_raw_size
+    let rdata = std.bytes.Bytes.new()
+
+    // Regular imports (DataDirectory[1]).
+    let import_dir_rva: u32 = 0
+    let import_dir_size: u32 = 0
+    if !spec.imports.is_empty() {
+        import_dir_rva = rdata_rva
+        let desc_bytes = (spec.imports.len() + 1) * 20
+        rdata.resize(desc_bytes, 0)
+        import_dir_size = desc_bytes.to_u32()
+        for i in 0u64..spec.imports.len() {
+            let dll = spec.imports[i].0
+            let syms = spec.imports[i].1
+            while (rdata.len() % 8) != 0 { rdata.push_byte(0) }
+            let int_off = rdata.len()
+            let int_rva = rdata_rva + int_off.to_u32()
+            rdata.resize(rdata.len() + (syms.len() + 1) * 8, 0)
+            let iat_off = rdata.len()
+            let iat_rva = rdata_rva + iat_off.to_u32()
+            rdata.resize(rdata.len() + (syms.len() + 1) * 8, 0)
+            let name_rva = rdata_rva + rdata.len().to_u32()
+            rdata.push_str(dll)
+            rdata.push_byte(0)
+            for si in 0u64..syms.len() {
+                if (rdata.len() % 2) != 0 { rdata.push_byte(0) }
+                let ibn_rva = rdata_rva + rdata.len().to_u32()
+                rdata.push_u16_le(0)
+                rdata.push_str(syms[si])
+                rdata.push_byte(0)
+                rdata.put_u64_le(int_off + si * 8, ibn_rva.to_u64())
+                rdata.put_u64_le(iat_off + si * 8, ibn_rva.to_u64())
+            }
+            let d = i * 20
+            rdata.put_u32_le(d, int_rva)
+            rdata.put_u32_le(d + 12, name_rva)
+            rdata.put_u32_le(d + 16, iat_rva)
+        }
+    }
+
+    // Delay imports (DataDirectory[13], RVA-based attributes = 1).
+    let delay_dir_rva: u32 = 0
+    let delay_dir_size: u32 = 0
+    if !spec.delay_imports.is_empty() {
+        while (rdata.len() % 8) != 0 { rdata.push_byte(0) }
+        let base_off = rdata.len()
+        delay_dir_rva = rdata_rva + base_off.to_u32()
+        let desc_bytes = (spec.delay_imports.len() + 1) * 32
+        rdata.resize(base_off + desc_bytes, 0)
+        delay_dir_size = desc_bytes.to_u32()
+        for i in 0u64..spec.delay_imports.len() {
+            let dll = spec.delay_imports[i].0
+            let syms = spec.delay_imports[i].1
+            while (rdata.len() % 8) != 0 { rdata.push_byte(0) }
+            let int_off = rdata.len()
+            let int_rva = rdata_rva + int_off.to_u32()
+            rdata.resize(rdata.len() + (syms.len() + 1) * 8, 0)
+            let iat_off = rdata.len()
+            let iat_rva = rdata_rva + iat_off.to_u32()
+            rdata.resize(rdata.len() + (syms.len() + 1) * 8, 0)
+            let name_rva = rdata_rva + rdata.len().to_u32()
+            rdata.push_str(dll)
+            rdata.push_byte(0)
+            for si in 0u64..syms.len() {
+                if (rdata.len() % 2) != 0 { rdata.push_byte(0) }
+                let ibn_rva = rdata_rva + rdata.len().to_u32()
+                rdata.push_u16_le(0)
+                rdata.push_str(syms[si])
+                rdata.push_byte(0)
+                rdata.put_u64_le(int_off + si * 8, ibn_rva.to_u64())
+                rdata.put_u64_le(iat_off + si * 8, ibn_rva.to_u64())
+            }
+            let d = base_off + i * 32
+            rdata.put_u32_le(d, 1u32) // dlattrRva
+            rdata.put_u32_le(d + 4, name_rva)
+            rdata.put_u32_le(d + 12, iat_rva)
+            rdata.put_u32_le(d + 16, int_rva)
+        }
+    }
+
+    // Exports (DataDirectory[0]).
+    let export_dir_rva: u32 = 0
+    let export_dir_size: u32 = 0
+    if !spec.exports.is_empty() {
+        while (rdata.len() % 4) != 0 { rdata.push_byte(0) }
+        let exp_off = rdata.len()
+        export_dir_rva = rdata_rva + exp_off.to_u32()
+        rdata.resize(exp_off + 40, 0)
+        let n = spec.exports.len()
+        let eat_off = rdata.len()
+        rdata.resize(eat_off + n * 4, 0)
+        let npt_off = rdata.len()
+        rdata.resize(npt_off + n * 4, 0)
+        let eot_off = rdata.len()
+        rdata.resize(eot_off + n * 2, 0)
+        let dll_name_rva = rdata_rva + rdata.len().to_u32()
+        rdata.push_str("sample.dll")
+        rdata.push_byte(0)
+        for i in 0u64..n {
+            let sym_rva = rdata_rva + rdata.len().to_u32()
+            rdata.push_str(spec.exports[i].0)
+            rdata.push_byte(0)
+            rdata.put_u32_le(eat_off + i * 4, spec.exports[i].1)
+            rdata.put_u32_le(npt_off + i * 4, sym_rva)
+            rdata.put_u16_le(eot_off + i * 2, i.to_u16())
+        }
+        rdata.put_u32_le(exp_off + 12, dll_name_rva)
+        rdata.put_u32_le(exp_off + 16, 1)
+        rdata.put_u32_le(exp_off + 20, n.to_u32())
+        rdata.put_u32_le(exp_off + 24, n.to_u32())
+        rdata.put_u32_le(exp_off + 28, rdata_rva + eat_off.to_u32())
+        rdata.put_u32_le(exp_off + 32, rdata_rva + npt_off.to_u32())
+        rdata.put_u32_le(exp_off + 36, rdata_rva + eot_off.to_u32())
+        export_dir_size = (rdata.len() - exp_off).to_u32()
+    }
+
+    // TLS directory (DataDirectory[9]).
+    let tls_dir_rva: u32 = 0
+    let tls_dir_size: u32 = 0
+    if !spec.tls_callbacks.is_empty() {
+        while (rdata.len() % 8) != 0 { rdata.push_byte(0) }
+        let cb_off = rdata.len()
+        let cb_rva = rdata_rva + cb_off.to_u32()
+        for rva in spec.tls_callbacks {
+            rdata.push_u64_le(spec.image_base + rva.to_u64())
+        }
+        rdata.push_u64_le(0)
+        let tls_off = rdata.len()
+        tls_dir_rva = rdata_rva + tls_off.to_u32()
+        tls_dir_size = 40
+        rdata.resize(tls_off + 40, 0)
+        rdata.put_u64_le(tls_off + 24, spec.image_base + cb_rva.to_u64())
+    }
+
+    // CLR header + BSJB metadata + optional ReadyToRun header (DataDirectory[14]).
+    let clr_dir_rva: u32 = 0
+    let clr_dir_size: u32 = 0
+    if spec.clr.enabled {
+        while (rdata.len() % 8) != 0 { rdata.push_byte(0) }
+        let md_rva: u32 = 0
+        let md_size: u32 = 0
+        if spec.clr.with_bsjb {
+            let md_off = rdata.len()
+            md_rva = rdata_rva + md_off.to_u32()
+            rdata.push_u32_le(pe_image.consts.CLR_METADATA_SIGNATURE_BSJB)
+            rdata.push_u16_le(1)
+            rdata.push_u16_le(1)
+            rdata.push_u32_le(0)
+            let vbytes: [u8] = spec.clr_version
+            let vpadded = port_bytes.align_up_u64(vbytes.len() + 1, 4)?
+            rdata.push_u32_le(vpadded.to_u32())
+            rdata.push_bytes(vbytes)
+            for _ in vbytes.len()..vpadded { rdata.push_byte(0) }
+            rdata.push_u16_le(0) // flags
+            rdata.push_u16_le(2) // 2 streams: #~ and #Strings
+            rdata.push_u32_le(0x40)
+            rdata.push_u32_le(0x20)
+            rdata.push_bytes(b"#\x7E\0\0")
+            rdata.push_u32_le(0x60)
+            rdata.push_u32_le(0x20)
+            rdata.push_bytes(b"#Strings\0\0\0\0")
+            md_size = (rdata.len() - md_off).to_u32()
+        }
+        let rtr_rva: u32 = 0
+        let rtr_size: u32 = 0
+        if spec.clr.with_rtr_dir {
+            while (rdata.len() % 4) != 0 { rdata.push_byte(0) }
+            rtr_rva = rdata_rva + rdata.len().to_u32()
+            if spec.clr.with_rtr_magic {
+                rdata.push_bytes(b"RTR\0")
+            } else {
+                rdata.push_bytes(b"NGEN")
+            }
+            rdata.push_u16_le(8)
+            rdata.push_u16_le(0)
+            rdata.push_u32_le(0)
+            rdata.push_u32_le(0)
+            rtr_size = 16
+        }
+        while (rdata.len() % 8) != 0 { rdata.push_byte(0) }
+        let cor_off = rdata.len()
+        clr_dir_rva = rdata_rva + cor_off.to_u32()
+        clr_dir_size = spec.clr.dir_size_override ?? 72u32
+        rdata.resize(cor_off + 72, 0)
+        rdata.put_u32_le(cor_off, spec.clr.cb)
+        rdata.put_u16_le(cor_off + 4, 2)
+        rdata.put_u16_le(cor_off + 6, 5)
+        rdata.put_u32_le(cor_off + 8, md_rva)
+        rdata.put_u32_le(cor_off + 12, md_size)
+        rdata.put_u32_le(cor_off + 16, spec.clr.flags)
+        rdata.put_u32_le(cor_off + 20, 0x0600_0001)
+        if spec.clr.with_vtable_fixups {
+            rdata.put_u32_le(cor_off + 48, text_rva)
+            rdata.put_u32_le(cor_off + 52, 8)
+        }
+        if spec.clr.with_rtr_dir {
+            rdata.put_u32_le(cor_off + 64, rtr_rva)
+            rdata.put_u32_le(cor_off + 68, rtr_size)
+        }
+    }
+
+    let rdata_raw_size = port_bytes.align_up_u64(std.num.max(rdata.len(), 0x200), 0x200)?
+    let rdata_span = port_bytes.align_up_u64(rdata_raw_size, 0x1000)?.to_u32()
+
+    let has_pdata = !spec.pdata.is_empty()
+    let pdata_rva = rdata_rva + rdata_span
+    let pdata_raw_off = rdata_raw_off + rdata_raw_size
+    let pdata_buf = std.bytes.Bytes.new()
+    if has_pdata {
+        for rf in spec.pdata {
+            pdata_buf.push_u32_le(rf.0)
+            pdata_buf.push_u32_le(rf.1)
+            pdata_buf.push_u32_le(0)
+        }
+    }
+    let pdata_raw_size: u64 = if has_pdata {
+        port_bytes.align_up_u64(std.num.max(pdata_buf.len(), 0x200), 0x200)?
+    } else {
+        0
+    }
+    let pdata_span: u32 = if has_pdata {
+        port_bytes.align_up_u64(pdata_raw_size, 0x1000)?.to_u32()
+    } else {
+        0
+    }
+
+    let num_sections: u16 = if has_pdata { 3u16 } else { 2u16 }
+    let size_of_image = rdata_rva + rdata_span + pdata_span
+    let total_file_size = pdata_raw_off + pdata_raw_size
+
+    let buf = std.bytes.Bytes.zeroed(total_file_size)
+    let img = buf.slice_mut(0, total_file_size)
+    port_bytes.write_bytes(mut img, 0, b"MZ")?
+    let pe: u64 = 0x80
+    port_bytes.write_u32_le(mut img, 0x3C, pe.to_u32())?
+    port_bytes.write_u32_le(mut img, pe, 0x0000_4550u32)?
+    port_bytes.write_u16_le(mut img, pe + 4, pe_image.consts.IMAGE_FILE_MACHINE_AMD64)?
+    port_bytes.write_u16_le(mut img, pe + 6, num_sections)?
+    port_bytes.write_u16_le(mut img, pe + 20, 240u16)?
+    port_bytes.write_u16_le(mut img, pe + 22, if spec.is_dll { 0x2022u16 } else { 0x0022u16 })?
+
+    let opt = pe + 24
+    port_bytes.write_u16_le(mut img, opt, pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC)?
+    port_bytes.write_u32_le(mut img, opt + 16, text_rva)?
+    port_bytes.write_u64_le(mut img, opt + 24, spec.image_base)?
+    port_bytes.write_u32_le(mut img, opt + 32, 0x1000u32)?
+    port_bytes.write_u32_le(mut img, opt + 36, 0x200u32)?
+    port_bytes.write_u32_le(mut img, opt + 56, size_of_image)?
+    port_bytes.write_u32_le(mut img, opt + 60, 0x200u32)?
+    port_bytes.write_u16_le(mut img, opt + 68, 3u16)?
+    let dll_chars: u16 = if spec.dynamic_base {
+        pe_image.consts.IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE
+    } else {
+        0u16
+    }
+    port_bytes.write_u16_le(mut img, opt + 70, dll_chars)?
+    port_bytes.write_u32_le(mut img, opt + 108, 16u32)?
+
+    let dd = opt + 112
+    port_bytes.write_u32_le(mut img, dd + 0 * 8, export_dir_rva)?
+    port_bytes.write_u32_le(mut img, dd + 0 * 8 + 4, export_dir_size)?
+    port_bytes.write_u32_le(mut img, dd + 1 * 8, import_dir_rva)?
+    port_bytes.write_u32_le(mut img, dd + 1 * 8 + 4, import_dir_size)?
+    if has_pdata {
+        port_bytes.write_u32_le(mut img, dd + 3 * 8, pdata_rva)?
+        port_bytes.write_u32_le(mut img, dd + 3 * 8 + 4, pdata_buf.len().to_u32())?
+    }
+    port_bytes.write_u32_le(mut img, dd + 9 * 8, tls_dir_rva)?
+    port_bytes.write_u32_le(mut img, dd + 9 * 8 + 4, tls_dir_size)?
+    port_bytes.write_u32_le(mut img, dd + 13 * 8, delay_dir_rva)?
+    port_bytes.write_u32_le(mut img, dd + 13 * 8 + 4, delay_dir_size)?
+    port_bytes.write_u32_le(mut img, dd + 14 * 8, clr_dir_rva)?
+    port_bytes.write_u32_le(mut img, dd + 14 * 8 + 4, clr_dir_size)?
+
+    let s0 = opt + 240
+    port_bytes.write_bytes(mut img, s0, b".text")?
+    port_bytes.write_u32_le(mut img, s0 + 8, text_vsize)?
+    port_bytes.write_u32_le(mut img, s0 + 12, text_rva)?
+    port_bytes.write_u32_le(mut img, s0 + 16, text_raw_size.to_u32())?
+    port_bytes.write_u32_le(mut img, s0 + 20, text_raw_off.to_u32())?
+    port_bytes.write_u32_le(mut img, s0 + 36, if spec.rwx_text { 0xE000_0020u32 } else { 0x6000_0020u32 })?
+
+    let s1 = s0 + 40
+    port_bytes.write_bytes(mut img, s1, b".rdata")?
+    port_bytes.write_u32_le(mut img, s1 + 8, rdata_raw_size.to_u32())?
+    port_bytes.write_u32_le(mut img, s1 + 12, rdata_rva)?
+    port_bytes.write_u32_le(mut img, s1 + 16, rdata_raw_size.to_u32())?
+    port_bytes.write_u32_le(mut img, s1 + 20, rdata_raw_off.to_u32())?
+    port_bytes.write_u32_le(mut img, s1 + 36, 0x4000_0040u32)?
+
+    if has_pdata {
+        let s2 = s1 + 40
+        port_bytes.write_bytes(mut img, s2, b".pdata")?
+        port_bytes.write_u32_le(mut img, s2 + 8, pdata_buf.len().to_u32())?
+        port_bytes.write_u32_le(mut img, s2 + 12, pdata_rva)?
+        port_bytes.write_u32_le(mut img, s2 + 16, pdata_raw_size.to_u32())?
+        port_bytes.write_u32_le(mut img, s2 + 20, pdata_raw_off.to_u32())?
+        port_bytes.write_u32_le(mut img, s2 + 36, 0x4000_0040u32)?
+        port_bytes.write_bytes(mut img, pdata_raw_off, pdata_buf.view_of())?
+    }
+
+    port_bytes.write_bytes(mut img, text_raw_off, code)?
+    port_bytes.write_bytes(mut img, rdata_raw_off, rdata.view_of())?
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn slice_to_vec(src: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    b.push_bytes(src)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// -----------------------------------------------------------------------------
+// Custom test decoder demonstrating `InsnDecoder` pluggability for richer ISAs
+// -----------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq)
+priv struct TestExtendedDecoder {}
+
+priv fn make_test_insn(rip: u64, len: u8, mnemonic: x86_ir.Mnemonic) -> x86_ir.DecodedInsn {
+    x86_ir.DecodedInsn {
+        ip: rip
+        len
+        mnemonic
+        op_count: 0u8
+        ops: [x86_ir.Operand.none(); 5]
+        flow: .Next
+        cond: .None
+        flags: 0u32
+        op_size_bits: 0u16
+        addr_size_bits: 64u8
+        gpr_read_mask: 0u16
+        gpr_write_mask: 0u16
+        flag_read_mask: 0u8
+        flag_write_mask: 0u8
+        rounding_control: x86_ir.ROUNDING_NONE
+    }
+}
+
+impl InsnDecoder for TestExtendedDecoder {
+    fn backend_name(_dec: TestExtendedDecoder) -> str {
+        "test-extended"
+    }
+
+    fn decode_one(_dec: TestExtendedDecoder, bytes: [u8], rip: u64) -> x86_ir.DecodedInsn fails { DecodeFailure } {
+        if bytes.len() >= 2 && bytes[0] == 0xD9u8 && bytes[1] == 0xE8u8 {
+            return make_test_insn(rip, 2u8, .Fld1)
+        }
+        if bytes.len() >= 1 && bytes[0] == 0xFAu8 {
+            return make_test_insn(rip, 1u8, .Cli)
+        }
+        if bytes.len() >= 4 && bytes[0] == 0xF3u8 && bytes[1] == 0x0Fu8 && bytes[2] == 0xAEu8 && bytes[3] == 0xD0u8 {
+            return make_test_insn(rip, 4u8, .Wrfsbase)
+        }
+        if bytes.len() >= 3 && bytes[0] == 0x0Fu8 && bytes[1] == 0x01u8 && bytes[2] == 0xD0u8 {
+            return make_test_insn(rip, 3u8, .Xgetbv)
+        }
+        MiniDecoder.new().decode_one(bytes, rip)?
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 1. `dotnet` detection tests
+// -----------------------------------------------------------------------------
+
+test "dotnet detects native pure il mixed mode ready to run il2cpp mono and truncated" {
+    // Native PE32+.
+    let native_pe = build_synthetic_pe(b"\xC3", SyntheticPeSpec {})?
+    let nat = inspect_dotnet(native_pe)?
+    assert nat.kind == .Native
+    assert !nat.has_clr_header
+    assert nat.is_pe32_plus
+    assert nat.machine == pe_image.consts.IMAGE_FILE_MACHINE_AMD64
+
+    // Pure IL with BSJB metadata and strong-name flag.
+    let pure_spec = SyntheticPeSpec {
+        is_dll: true
+        clr: SyntheticClrSpec {
+            enabled: true
+            flags: pe_image.consts.COMIMAGE_FLAGS_ILONLY | pe_image.consts.COMIMAGE_FLAGS_STRONGNAMESIGNED
+            with_bsjb: true
+        }
+    }
+    let pure_pe = build_synthetic_pe(b"\xC3", pure_spec)?
+    let pure_info = inspect_dotnet(pure_pe)?
+    assert pure_info.kind == .PureIl
+    assert pure_info.has_clr_header
+    assert pure_info.is_il_only
+    assert pure_info.is_strong_name_signed
+    assert !pure_info.is_32bit_required
+    assert !pure_info.has_native_entrypoint
+    assert !pure_info.has_rtr_signature
+    assert pure_info.has_bsjb_metadata
+    assert pure_info.runtime_version == .Some("v4.0.30319")
+    assert pure_info.metadata_streams == ["#\x7E", "#Strings"]
+
+    // Mixed-mode: missing ILONLY.
+    let mixed_spec = SyntheticPeSpec {
+        is_dll: true
+        clr: SyntheticClrSpec { enabled: true, flags: 0u32, with_bsjb: true }
+    }
+    let mixed_pe = build_synthetic_pe(b"\xC3", mixed_spec)?
+    let mixed_info = inspect_dotnet(mixed_pe)?
+    assert mixed_info.kind == .MixedMode
+    assert !mixed_info.is_il_only
+
+    // Mixed-mode via COMIMAGE_FLAGS_NATIVE_ENTRYPOINT even when ILONLY is set.
+    let nep_spec = SyntheticPeSpec {
+        clr: SyntheticClrSpec {
+            enabled: true
+            flags: pe_image.consts.COMIMAGE_FLAGS_ILONLY | pe_image.consts.COMIMAGE_FLAGS_NATIVE_ENTRYPOINT
+        }
+    }
+    let nep_pe = build_synthetic_pe(b"\xC3", nep_spec)?
+    let nep_info = inspect_dotnet(nep_pe)?
+    assert nep_info.kind == .MixedMode
+    assert nep_info.has_native_entrypoint
+
+    // 32BITREQUIRED without vs with 32BITPREFERRED.
+    let req32_pe = build_synthetic_pe(b"\xC3", SyntheticPeSpec {
+        clr: SyntheticClrSpec {
+            enabled: true
+            flags: pe_image.consts.COMIMAGE_FLAGS_ILONLY | pe_image.consts.COMIMAGE_FLAGS_32BITREQUIRED
+        }
+    })?
+    let req32 = inspect_dotnet(req32_pe)?
+    assert req32.is_32bit_required && !req32.is_32bit_preferred
+
+    let pref32_pe = build_synthetic_pe(b"\xC3", SyntheticPeSpec {
+        clr: SyntheticClrSpec {
+            enabled: true
+            flags: pe_image.consts.COMIMAGE_FLAGS_ILONLY
+                | pe_image.consts.COMIMAGE_FLAGS_32BITREQUIRED
+                | pe_image.consts.COMIMAGE_FLAGS_32BITPREFERRED
+        }
+    })?
+    let pref32 = inspect_dotnet(pref32_pe)?
+    assert !pref32.is_32bit_required && pref32.is_32bit_preferred
+
+    // ReadyToRun with explicit `RTR\0` signature.
+    let rtr_pe = build_synthetic_pe(b"\xC3", SyntheticPeSpec {
+        is_dll: true
+        clr: SyntheticClrSpec {
+            enabled: true
+            flags: pe_image.consts.COMIMAGE_FLAGS_ILONLY | pe_image.consts.COMIMAGE_FLAGS_IL_LIBRARY
+            with_bsjb: true
+            with_rtr_dir: true
+            with_rtr_magic: true
+        }
+    })?
+    let rtr_info = inspect_dotnet(rtr_pe)?
+    assert rtr_info.kind == .ReadyToRun
+    assert rtr_info.has_managed_native_header
+    assert rtr_info.has_rtr_signature
+
+    // ManagedNativeHeader without `RTR\0` magic.
+    let ngen_pe = build_synthetic_pe(b"\xC3", SyntheticPeSpec {
+        is_dll: true
+        clr: SyntheticClrSpec {
+            enabled: true
+            flags: pe_image.consts.COMIMAGE_FLAGS_ILONLY
+            with_rtr_dir: true
+            with_rtr_magic: false
+        }
+    })?
+    let ngen_info = inspect_dotnet(ngen_pe)?
+    assert ngen_info.kind == .ReadyToRun
+    assert ngen_info.has_managed_native_header
+    assert !ngen_info.has_rtr_signature
+
+    // IL2CPP export detection & Mono import detection.
+    let il2_pe = build_synthetic_pe(b"\xC3", SyntheticPeSpec {
+        is_dll: true
+        exports: [("il2cpp_init", 0x1000)]
+    })?
+    let il2 = inspect_dotnet_named(il2_pe, "GameAssembly.dll")?
+    assert il2.kind == .Il2Cpp && il2.il2cpp_exports == 1
+
+    let mono_pe = build_synthetic_pe(b"\xC3", SyntheticPeSpec {
+        imports: [("mono-2.0-bdwgc.dll", ["mono_jit_init"])]
+    })?
+    let mono = inspect_dotnet_named(mono_pe, "app.exe")?
+    assert mono.kind == .Mono && mono.imports_mono
+
+    // Truncated CLR DataDirectory (size < 72).
+    let trunc_dir_pe = build_synthetic_pe(b"\xC3", SyntheticPeSpec {
+        clr: SyntheticClrSpec { enabled: true, dir_size_override: .Some(32u32) }
+    })?
+    assert (try inspect_dotnet(trunc_dir_pe)) is .Err(.TruncatedClrHeader { size: 32u32 })
+
+    // Truncated IMAGE_COR20_HEADER.cb (< 72).
+    let trunc_cb_pe = build_synthetic_pe(b"\xC3", SyntheticPeSpec {
+        clr: SyntheticClrSpec { enabled: true, cb: 48u32 }
+    })?
+    assert (try inspect_dotnet(trunc_cb_pe)) is .Err(.TruncatedClrHeader { size: 48u32 })
+
+    // Non-PE payload fails with AuditError.Pe; file truncated inside CLR header also fails.
+    assert (try inspect_dotnet(b"not a pe")) is .Err(.Pe(_))
+    assert (try inspect_dotnet(pure_pe.view_of()[0..pure_pe.len() - 0x1F0])) is .Err(.Pe(_))
+}
+
+// -----------------------------------------------------------------------------
+// 2. `anticheat` tests (read-only detection)
+// -----------------------------------------------------------------------------
+
+test "anticheat detects clean eac battleye blocking imports case insensitively and syscalls" {
+    assert lookup_win10_ssn_name(0x0019) == .Some("NtQueryInformationProcess")
+    assert lookup_win10_ssn_name(0x0050) == .Some("NtProtectVirtualMemory")
+    assert lookup_win10_ssn_name(0x9999).is_none()
+
+    assert shannon_entropy(b"") == 0.0
+    assert shannon_entropy(b"AAAAAAAAAAAAAAAA") == 0.0
+    let uniform = std.bytes.Bytes.with_capacity(256)
+    for i in 0u64..256 { uniform.push_byte(i.to_u8()) }
+    assert shannon_entropy(uniform.view_of()) > 7.99
+
+    // Clean PE.
+    let clean_pe = build_synthetic_pe(b"\x90\xC3", SyntheticPeSpec {
+        imports: [("kernel32.dll", ["ExitProcess"])]
+    })?
+    let clean = audit_anticheat_pe(clean_pe, "bin/clean.exe")?
+    assert clean.severity == .None
+    assert clean.verdict == "compatible_clean"
+    assert clean.findings.is_empty()
+    assert clean.decode_backend == "x86-decode-mini"
+    assert clean.decoded_insns == 2
+
+    // Case-insensitive EAC DLL import + filename + BattlEye import.
+    let eac_pe = build_synthetic_pe(b"\xC3", SyntheticPeSpec {
+        imports: [
+            ("EASYANTICHEAT_X64.DLL", ["CreateGameClient"]),
+            ("EasyAntiCheat_x64.dll", ["CreateGameClient"]),
+            ("BeClient_x64.dll", ["Init"]),
+        ]
+    })?
+    let eac = audit_anticheat_pe(eac_pe, "C:\\Game\\EASYANTICHEAT_EOS.DLL")?
+    assert eac.severity == .Advisory
+    // Duplicate EAC import DLL must be deduplicated cleanly.
+    let eac_import_hits: u64 = 0
+    let be_import_hits: u64 = 0
+    let eos_file_hits: u64 = 0
+    for f in eac.findings {
+        if f.kind == "import_dll" && f.indicator == "easyanticheat_x64.dll" { eac_import_hits += 1 }
+        if f.kind == "import_dll" && f.indicator == "beclient_x64.dll" { be_import_hits += 1 }
+        if f.kind == "dll_name" && f.indicator == "easyanticheat_eos.dll" { eos_file_hits += 1 }
+    }
+    assert eac_import_hits == 1
+    assert be_import_hits == 1
+    assert eos_file_hits == 1
+
+    // Kernel driver file + service import.
+    let be_drv = audit_anticheat_pe(clean_pe, "BattlEye/BEDaisy.sys")?
+    assert be_drv.severity == .KernelDriver
+
+    // Blocking NtLoadDriver + direct syscall stub (`mov r10, rcx; mov eax, 0x19; syscall; ret`).
+    let stub_code = b"\x4C\x8B\xD1\xB8\x19\x00\x00\x00\x0F\x05\xC3"
+    let blk_pe = build_synthetic_pe(stub_code, SyntheticPeSpec {
+        imports: [
+            ("ntdll.dll", ["NtLoadDriver"]),
+            ("kernel32.dll", ["IsDebuggerPresent"]),
+        ]
+    })?
+    let blk = audit_anticheat_pe(blk_pe, "loader.exe")?
+    assert blk.severity == .Blocking
+    assert blk.verdict == "blocked_kernel_anticheat"
+    assert blk.direct_syscalls == 1
+    assert blk.decoded_ssns == [(0x0019u32, 1u64)]
+    // Findings are sorted descending by severity.
+    assert blk.findings[0].severity == .Blocking
+}
+
+// -----------------------------------------------------------------------------
+// 3. `scanner` tests (decode honesty, VEX/unknown bytes, `.pdata` resync, `OpsIndex`)
+// -----------------------------------------------------------------------------
+
+test "scanner reports honest undecoded bytes resyncs at pdata and rolls up ops index" {
+    let idx = factory_catalogs.ops_db.OpsIndex.new()
+
+    // Function 0 [0x1000, 0x1009):
+    //   55              push rbp        (1)
+    //   48 89 E5        mov rbp, rsp    (3)
+    //   F3 0F 58 C1     addss xmm0,xmm1 (4)
+    //   C3              ret             (1)
+    // Function 1 [0x1009, 0x100C):
+    //   C5 F8 77        vzeroupper (VEX, unsupported by x86-decode-mini)
+    // Function 2 [0x100C, 0x100E):
+    //   D9 E8           fld1 (0xD9 unsupported; 0xE8 would look like CALL rel32 without `.pdata` boundary!)
+    // Function 3 [0x100E, 0x1011):
+    //   90              nop             (1)
+    //   CC              int3            (1)
+    //   C3              ret             (1)
+    let code = b"\x55\x48\x89\xE5\xF3\x0F\x58\xC1\xC3\xC5\xF8\x77\xD9\xE8\x90\xCC\xC3"
+    let pe = build_synthetic_pe(code, SyntheticPeSpec {
+        // Deliberately unsorted `.pdata` + an overlapping duplicate to test sort & clamp.
+        pdata: [
+            (0x100Eu32, 0x1011u32),
+            (0x1000u32, 0x1009u32),
+            (0x1004u32, 0x1009u32),
+            (0x1009u32, 0x100Cu32),
+            (0x100Cu32, 0x100Eu32),
+        ]
+    })?
+
+    let rep = scan_pe_with(MiniDecoder.new(), pe, idx, ScanOptions { top_n: 3 })?
+    assert rep.decode_backend == "x86-decode-mini"
+    assert rep.used_pdata
+    assert rep.total_bytes_scanned == code.len()
+    assert rep.decoded_bytes + rep.undecoded_bytes == rep.total_bytes_scanned
+    assert !rep.truncated_by_limit
+    // 0xC5 (VEX), 0xD9 (x87), and truncated 0xE8 inside 2-byte fn2 MUST fail decode honestly!
+    assert rep.unknown_opcodes >= 3
+    assert rep.undecoded_bytes >= 3
+    // Function 3 must have resynced cleanly at 0x100E (`nop`, `int3`, `ret`).
+    assert rep.mnemonic_count("push") == 1
+    assert rep.mnemonic_count("mov") == 1
+    assert rep.mnemonic_count("addss") == 1
+    assert rep.mnemonic_count("nop") == 1
+    assert rep.mnemonic_count("int3") == 1
+    assert rep.mnemonic_count("ret") == 2
+    assert rep.padding_insns == 2
+    assert rep.padding_bytes == 2
+    // `top_mnemonics` sorted desc by count then asc by mnemonic (`ret` has count 2 -> first).
+    assert rep.top_mnemonics.len() == 3
+    assert rep.top_mnemonics[0] == MnemonicCount { mnemonic: "ret", count: 2 }
+    // `OpsIndex` tier & category rollups.
+    assert rep.tier_count(.JitArm64) >= 6
+    assert rep.tier_count(.TrapOrBoundary) == 1
+    assert rep.category_count(.SimdFpScalar) == 1
+
+    // `max_bytes` cap stops scanning cleanly.
+    let capped = scan_pe_with(MiniDecoder.new(), pe, idx, ScanOptions { max_bytes: .Some(4u64) })?
+    assert capped.total_bytes_scanned == 4
+    assert capped.truncated_by_limit
+    assert capped.decoded_insns == 2 // `push rbp; mov rbp, rsp`
+
+    // Raw code bytes helper + LOCK classification.
+    let raw = scan_code_bytes(b"\xF0\x48\x0F\xC1\x08\x62\xC3", 0x1000)
+    assert raw.decode_backend == "x86-decode-mini"
+    assert raw.category_count(.GpAtomic) == 1
+    assert raw.undecoded_bytes == 1 // EVEX 0x62
+    assert raw.unknown_opcodes == 1
+    assert raw.decoded_insns == 2 // `lock xadd` + `ret`
+    // Executable-section fallback when `.pdata` is absent.
+    let no_pdata_pe = build_synthetic_pe(b"\x90\xC3", SyntheticPeSpec {})?
+    let fallback = scan_pe(no_pdata_pe, idx)?
+    assert !fallback.used_pdata
+    assert fallback.functions_count == 0
+    assert fallback.decoded_insns == 2
+    assert fallback.mnemonic_count("nop") == 1
+    assert fallback.mnemonic_count("ret") == 1
+}
+
+// -----------------------------------------------------------------------------
+// 4. `runtime_audit` tests
+// -----------------------------------------------------------------------------
+
+test "runtime audit detects rwx ldmxcsr x87 lock xadd cpuid syscall and caps sample rvas" {
+    // fn0 [0x1000, 0x1003): 0F AE 10          ldmxcsr [rax]
+    // fn1 [0x1003, 0x1006): 0F AE 18          stmxcsr [rax]
+    // fn2 [0x1006, 0x1008): D9 E8             fld1 (undecoded by MiniDecoder; decoded by TestExtendedDecoder)
+    // fn3 [0x1008, 0x100D): F0 48 0F C1 08    lock xadd [rax], rcx
+    // fn4 [0x100D, 0x100F): 0F A2             cpuid
+    // fn5 [0x100F, 0x1011): 0F 05             syscall
+    // fn6 [0x1011, 0x1013): 0F 31             rdtsc
+    // fn7 [0x1013, 0x1015): CD 2E             int 0x2e
+    // fn8 [0x1015, 0x1016): FA                cli (via TestExtendedDecoder)
+    // fn9 [0x1016, 0x101A): F3 0F AE D0       wrfsbase rax (via TestExtendedDecoder)
+    // fn10[0x101A, 0x101D): 0F 01 D0          xgetbv (via TestExtendedDecoder)
+    // fn11[0x101D, 0x101E): C3                ret
+    let code = b"\x0F\xAE\x10\x0F\xAE\x18\xD9\xE8\xF0\x48\x0F\xC1\x08\x0F\xA2\x0F\x05\x0F\x31\xCD\x2E\xFA\xF3\x0F\xAE\xD0\x0F\x01\xD0\xC3"
+    let pe = build_synthetic_pe(code, SyntheticPeSpec {
+        rwx_text: true
+        dynamic_base: false
+        imports: [("ucrtbase.dll", ["_controlfp_s"]), ("kernel32.dll", ["WaitOnAddress"])]
+        delay_imports: [("USER32.DLL", ["MessageBoxW"])]
+        tls_callbacks: [0x101Du32]
+        pdata: [
+            (0x1000u32, 0x1003u32),
+            (0x1003u32, 0x1006u32),
+            (0x1006u32, 0x1008u32),
+            (0x1008u32, 0x100Du32),
+            (0x100Du32, 0x100Fu32),
+            (0x100Fu32, 0x1011u32),
+            (0x1011u32, 0x1013u32),
+            (0x1013u32, 0x1015u32),
+            (0x1015u32, 0x1016u32),
+            (0x1016u32, 0x101Au32),
+            (0x101Au32, 0x101Du32),
+            (0x101Du32, 0x101Eu32),
+        ]
+    })?
+
+    // Default MiniDecoder pass: detects all supported hazards & reports undecoded bytes honestly.
+    let rep = audit_runtime_pe(pe, "hazard.dll")?
+    assert rep.decode_backend == "x86-decode-mini"
+    assert rep.max_severity == .Some(.High)
+    assert rep.rwx_sections == [".text"]
+    assert rep.tls_callback_rvas == [0x101Du32]
+    assert rep.delay_import_dlls == ["user32.dll"]
+    assert rep.has_pdata
+    assert !rep.has_dynamic_base
+    assert rep.notable_imports == ["kernel32.dll!WaitOnAddress", "ucrtbase.dll!_controlfp_s"]
+    assert rep.count_of(.RwxSection) == 1
+    assert rep.count_of(.TlsCallback) == 1
+    assert rep.count_of(.DelayImport) == 1
+    assert rep.count_of(.MissingDynamicBase) == 1
+    assert rep.count_of(.MissingPdata) == 0
+    assert rep.count_of(.MxcsrWrite) == 1
+    assert rep.count_of(.MxcsrRead) == 1
+    assert rep.count_of(.LockAtomic) == 1
+    assert rep.count_of(.CpuProbe) == 2 // cpuid + rdtsc
+    assert rep.count_of(.Syscall) == 1
+    assert rep.count_of(.SoftwareInterrupt) == 1
+    // `fld1`, `cli`, `wrfsbase`, `xgetbv` are NOT decoded by `x86-decode-mini`.
+    assert rep.count_of(.X87Fpu) == 0
+    assert rep.undecoded_bytes >= 3
+    assert rep.unknown_opcodes >= 3
+    if rep.find_hazard(.RwxSection) is .Some(hf) {
+        assert hf.severity == .High
+        assert hf.summary.contains("W^X")
+    } else {
+        assert false
+    }
+    if rep.find_hazard(.MxcsrWrite) is .Some(hf) {
+        assert hf.sample_rvas == [0x1000u32]
+    } else {
+        assert false
+    }
+
+    // Pluggable extended decoder pass: classifies `FLD1`, `CLI`, `WRFSBASE`, `XGETBV` when decoded.
+    let ext = audit_runtime_pe_with(TestExtendedDecoder {}, pe, "hazard.dll", 2)?
+    assert ext.decode_backend == "test-extended"
+    assert ext.undecoded_bytes == 0
+    assert ext.unknown_opcodes == 0
+    assert ext.count_of(.X87Fpu) == 1
+    assert ext.count_of(.Privileged) == 1
+    assert ext.count_of(.FsGsBase) == 1
+    assert ext.count_of(.CpuProbe) == 3 // cpuid + rdtsc + xgetbv
+    if ext.find_hazard(.CpuProbe) is .Some(cp) {
+        assert cp.sample_rvas.len() == 2 // capped by max_samples = 2
+    } else {
+        assert false
+    }
+    if ext.find_hazard(.X87Fpu) is .Some(xf) {
+        assert xf.sample_rvas == [0x1006u32]
+    } else {
+        assert false
+    }
+
+    // Missing `.pdata` is flagged when executable section exists without exception directory.
+    let no_pdata_pe = build_synthetic_pe(b"\xC3", SyntheticPeSpec {})?
+    let no_pdata = audit_runtime_pe(no_pdata_pe, "nopdata.exe")?
+    assert !no_pdata.has_pdata
+    assert no_pdata.count_of(.MissingPdata) == 1
+}
+
+// -----------------------------------------------------------------------------
+// 5. `coverage` tests (ISA zero-denom safety, overflow safety, AOT `.pdata` match)
+// -----------------------------------------------------------------------------
+
+test "coverage handles zero denominators custom ops index and aot pdata matching" {
+    let idx = factory_catalogs.ops_db.OpsIndex.new()
+
+    // Zero-denom safety: empty input, 100% undecoded input, trap-only input.
+    let empty_cov = compute_isa_coverage(scan_code_bytes(b"", 0), idx)
+    assert empty_cov.total_decoded_insns == 0
+    assert empty_cov.active_insns == 0
+    assert empty_cov.jit_coverage_bps == 0
+    assert empty_cov.mapped_coverage_bps == 0
+    assert empty_cov.jit_coverage_pct == 0.0
+    assert empty_cov.mapped_coverage_pct == 0.0
+
+    let unk_cov = compute_isa_coverage(scan_code_bytes(b"\x62\x62", 0), idx)
+    assert unk_cov.total_decoded_insns == 0
+    assert unk_cov.undecoded_bytes == 2
+    assert unk_cov.jit_coverage_bps == 0
+
+    let trap_cov = compute_isa_coverage(scan_code_bytes(b"\xCC\xCC", 0), idx)
+    assert trap_cov.total_decoded_insns == 2
+    assert trap_cov.trap_boundary_insns == 2
+    assert trap_cov.active_insns == 0
+    assert trap_cov.jit_coverage_bps == 0
+    assert trap_cov.mapped_coverage_bps == 10000
+
+    // Overflow-safe `ratio_bps`.
+    assert ratio_bps(0, 0) == 0
+    assert ratio_bps(5, 5) == 10000
+    assert ratio_bps(std.u64.MAX, std.u64.MAX) == 10000
+    assert ratio_bps(std.u64.MAX / 2, std.u64.MAX) >= 4999
+
+    // Custom empty `OpsIndex` surfaces every decoded mnemonic as unimplemented.
+    let empty_idx = factory_catalogs.ops_db.OpsIndex.from_records([])
+    let scan_some = scan_code_bytes(b"\x55\xC3\xC3", 0x1000)
+    let cov_unm = compute_isa_coverage(scan_some, empty_idx)
+    assert cov_unm.unmapped_insns == 3
+    assert cov_unm.jit_coverage_bps == 0
+    assert !cov_unm.unimplemented_mnemonics.is_empty()
+    let isa_txt = format_isa_coverage_text(cov_unm)
+    let isa_tsv = format_isa_coverage_tsv(cov_unm)
+    assert isa_txt.contains("ISA Coverage (x86-decode-mini)")
+    assert isa_tsv.starts_with("kind\tname\tcount\tshare_bps\tshare_pct\n")
+
+    // AOT coverage against a real round-tripped `aot_format.DecodedImage`.
+    let base: u64 = 0x1_4000_0000
+    let pe = build_synthetic_pe(b"\x90\xC3\x90\xC3\x90\x90\x90\xC3", SyntheticPeSpec {
+        image_base: base
+        pdata: [
+            (0x1000u32, 0x1002u32), // 2 bytes
+            (0x1002u32, 0x1004u32), // 2 bytes
+            (0x1004u32, 0x1008u32), // 4 bytes
+        ]
+    })?
+
+    let key = aot_format.AotKey {
+        image_hash: [0x11, 0x22]
+        image_base: base
+        image_size: 0x4000
+        codegen_hash: 1
+        knobs: 0
+    }
+    let aot_img = aot_format.Image.new()
+    aot_img.code = [aot_format.ARM64_NOP, aot_format.ARM64_NOP]
+    aot_img.blocks.push(aot_format.BlockEnt {
+        ip: base + 0x1004
+        code_off: aot_format.AOT_STUBS_BYTES.to_u32()
+        cold_off: aot_format.AOT_STUBS_BYTES.to_u32() + 4
+        words: 1
+        main: 1
+        guest: 4
+    })
+    let encoded = aot_format.encode("sample.exe", key, aot_img, 0)?
+    let decoded = aot_format.decode(encoded)?
+
+    let partial = compute_aot_coverage(pe, decoded)?
+    assert partial.image_base_matches
+    assert partial.total_functions == 3
+    assert partial.covered_functions == 1
+    assert partial.uncovered_total == 2
+    assert partial.total_pdata_bytes == 8
+    assert partial.covered_bytes == 4
+    assert partial.coverage_bps == 3333
+    assert partial.byte_coverage_bps == 5000
+    assert partial.uncovered_function_rvas == [0x1000u32, 0x1002u32]
+    assert !partial.uncovered_truncated
+
+    // Truncated uncovered list cap.
+    let capped = compute_aot_coverage_with_limit(pe, decoded, 1)?
+    assert capped.uncovered_function_rvas == [0x1000u32]
+    assert capped.uncovered_truncated
+    assert capped.uncovered_total == 2
+
+    let aot_txt = format_aot_coverage_text(capped)
+    let aot_tsv = format_aot_coverage_tsv(partial)
+    assert aot_txt.contains("AOT Coverage (sample.exe)")
+    assert aot_txt.contains("2 total")
+    assert aot_tsv.starts_with("aot_name\ttotal_functions\tcovered_functions\t")
+
+    // Zero-`.pdata` PE safely yields 0 bps without error.
+    let no_pdata = build_synthetic_pe(b"\xC3", SyntheticPeSpec { image_base: base })?
+    let zero_aot = compute_aot_coverage(no_pdata, decoded)?
+    assert zero_aot.total_functions == 0
+    assert zero_aot.coverage_bps == 0
+    assert zero_aot.byte_coverage_bps == 0
+}
+
+// -----------------------------------------------------------------------------
+// 6. Shared helpers, high-level `audit_pe_bytes`, and UTF-8 boundary safety
+// -----------------------------------------------------------------------------
+
+test "shared helpers handle utf8 boundaries utf16le and high level pe audit" {
+    assert decode_backend_name() == "x86-decode-mini"
+    assert (AuditError.TruncatedClrHeader { size: 12 }).to_string().contains("12 < 72")
+    assert (AuditError.Overflow { context: "test" }).to_string().contains("overflow")
+
+    assert basename_view("C:\\dir\\sub\\App.DLL") == "App.DLL"
+    assert basename_view("/a/b/c/") == "c"
+    assert read_bounded_utf8_lossy(b"v4.0\0extra", 0, 16)? == "v4.0"
+    assert read_bounded_utf16_le_lossy(b"H\0i\0\0\0!\0", 0, 16)? == "Hi"
+    // Multi-byte UTF-8 boundary safety: "a\u{00E9}b" is 4 bytes (`61 C3 A9 62`).
+    let s = "a\u{00E9}b"
+    assert truncate_utf8_view(s, 2) == "a"
+    assert truncate_utf8_view(s, 3) == "a\u{00E9}"
+
+    let idx = factory_catalogs.ops_db.OpsIndex.new()
+    let clean_pe = build_synthetic_pe(b"\x90\xC3", SyntheticPeSpec {
+        pdata: [(0x1000u32, 0x1002u32)]
+        imports: [("kernel32.dll", ["ExitProcess"])]
+    })?
+    let rep = audit_pe_bytes(clean_pe, "clean.exe", idx)?
+    assert rep.readiness == .Ready
+    assert rep.blockers.is_empty()
+
+    let blk_pe = build_synthetic_pe(b"\xC3", SyntheticPeSpec {
+        pdata: [(0x1000u32, 0x1001u32)]
+        imports: [("advapi32.dll", ["CreateServiceW"])]
+    })?
+    let blk = audit_pe_bytes(blk_pe, "drv.exe", idx)?
+    assert blk.readiness == .Blocked
+    assert !blk.blockers.is_empty()
+}
+
+// -----------------------------------------------------------------------------
+// 7. Directory walk tests (real host temp dir with cleanup + symlink loop guard)
+// -----------------------------------------------------------------------------
+
+test "directory audits walk temp tree skip symlink loops and clean up" {
+    let pure_dll = build_synthetic_pe(b"\x90\xC3", SyntheticPeSpec {
+        is_dll: true
+        pdata: [(0x1000u32, 0x1002u32)]
+        clr: SyntheticClrSpec {
+            enabled: true
+            flags: pe_image.consts.COMIMAGE_FLAGS_ILONLY
+            with_bsjb: true
+        }
+    })?
+    let hazard_exe = build_synthetic_pe(b"\x0F\xA2\xC3", SyntheticPeSpec {
+        rwx_text: true
+        pdata: [(0x1000u32, 0x1003u32)]
+    })?
+
+    provide { std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "x86_audit_walk_")?
+        let root = tmp.path()
+        let err_msg: Option<str> = try {
+            std.sys.Fs.make_dir_all(std.path.join(root, "bin"))?
+            std.sys.Fs.make_dir_all(std.path.join(root, "EasyAntiCheat"))?
+            std.sys.Fs.write(std.path.join(root, "bin/Managed.dll"), pure_dll)?
+            std.sys.write_text(std.path.join(root, "bin/Managed.runtimeconfig.json"), "{}")?
+            std.sys.Fs.write(std.path.join(root, "bin/broken.dll"), slice_to_vec(b"not a pe"))?
+            std.sys.Fs.write(std.path.join(root, "App.exe"), hazard_exe)?
+            std.sys.Fs.write(std.path.join(root, "EasyAntiCheat/EasyAntiCheat_EOS.sys"), slice_to_vec(b"stub"))?
+            std.sys.Fs.symlink(root, std.path.join(root, "bin/self_loop"))?
+
+            let dn = inspect_dotnet_dir(root)?
+            assert dn.binaries.len() == 2
+            assert dn.pure_il_count == 1
+            assert dn.native_count == 1
+            assert dn.skipped.len() == 1
+            assert dn.runtime_configs.len() == 1
+
+            let ac = audit_anticheat_dir(root)?
+            assert ac.severity == .KernelDriver
+            assert ac.findings.len() >= 2
+
+            let rt = audit_runtime_dir(root)?
+            assert rt.reports.len() == 2
+            assert rt.high_severity_binaries == 1
+            assert rt.skipped.is_empty()
+            .None
+        } catch {
+            std.sys.IoError { kind, .. } => .Some(io_kind_label(kind))
+            e => .Some(e.to_string())
+        }
+        tmp.close_quiet()
+        assert err_msg.is_none()
+    }
+}

@@ -1,0 +1,585 @@
+/// Pure static Windows x86-64 -> ARM64 runtime hazard scanner.
+///
+/// Mirrors the static `runtime-audit` pass of `crates/port-factory/src/diag_toolkit.rs`
+/// (skipping live-probe/LLDB/Rosetta execution) and adds PE structural checks
+/// (TLS callbacks, delay imports, missing `.pdata`, missing `DYNAMIC_BASE`) plus
+/// decoded instruction hazard checks (`MXCSR`, x87 FPU, `LOCK` atomics, `SYSCALL`/
+/// `SYSENTER`, `INT`, `CPUID`/`RDTSC`/`RDTSCP`/`XGETBV`, `RDFSBASE`/`WRFSBASE`/
+/// `RDGSBASE`/`WRGSBASE`, and privileged instructions).
+///
+/// Note on decoder coverage: `audit_runtime_pe` defaults to `MiniDecoder`
+/// (`x86-decode-mini`), which decodes baseline x86-64 + SSE/SSE2 (including
+/// `ldmxcsr`, `stmxcsr`, `lock xadd`, `cpuid`, `syscall`, `rdtsc`, `rdtscp`, `int`),
+/// and leaves x87 (`0xD8..=0xDF`), VEX/AVX, EVEX/AVX-512, and privileged opcodes
+/// undecoded. `undecoded_bytes` and `unknown_opcodes` record those honestly; pass
+/// a richer `InsnDecoder` to `audit_runtime_pe_with` to classify them when decoded.
+namespace x86_audit
+
+/// Default maximum number of example RVAs retained per `HazardKind`.
+pub const DEFAULT_MAX_SAMPLE_RVAS: u64 = 16
+
+priv const HAZARD_KIND_COUNT: u64 = 17
+
+/// Category of static runtime hazard detected in a PE32+ image.
+@repr(u8)
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum HazardKind {
+    /// Section with both `IMAGE_SCN_MEM_WRITE` and `IMAGE_SCN_MEM_EXECUTE` (W^X hazard).
+    RwxSection
+    /// Static TLS callback(s) registered in `IMAGE_TLS_DIRECTORY64.AddressOfCallBacks`.
+    TlsCallback
+    /// Delay-load import descriptors present in `IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT`.
+    DelayImport
+    /// Executable code present without `.pdata` (`IMAGE_DIRECTORY_ENTRY_EXCEPTION`) entries.
+    MissingPdata
+    /// `IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE` (ASLR) flag cleared.
+    MissingDynamicBase
+    /// `ldmxcsr` / `vldmxcsr` (FTZ/DAZ/rounding-mode mutation).
+    MxcsrWrite
+    /// `stmxcsr` / `vstmxcsr` (MXCSR control/status read).
+    MxcsrRead
+    /// x87 FPU instruction (`f*`, excluding `femms`/`fxsave*`/`fxrstor*`).
+    X87Fpu
+    /// `LOCK`-prefixed atomic read-modify-write instruction.
+    LockAtomic
+    /// Direct `syscall` or `sysenter` instruction.
+    Syscall
+    /// Software interrupt instruction (`int` / `int1`).
+    SoftwareInterrupt
+    /// CPU/timestamp probe (`cpuid`, `rdtsc`, `rdtscp`, `xgetbv`).
+    CpuProbe
+    /// User-mode segment-base read/write (`rdfsbase`, `wrfsbase`, `rdgsbase`, `wrgsbase`).
+    FsGsBase
+    /// Privileged or ring-0 / I/O instruction (`cli`, `sti`, `hlt`, `in`/`out`, MSR/DT, etc.).
+    Privileged
+    /// AVX 256->128 narrowing instruction.
+    AvxNarrow
+    /// Approximate FP reciprocal / rsqrt instruction (`rcp*`, `rsqrt*`).
+    ApproxFp
+    /// Counter-based branch (`loop`, `loope`, `loopne`, `jrcxz`, `jecxz`).
+    LoopBranch
+}
+
+pub fn HazardKind.as_str(k: HazardKind) -> str {
+    match k {
+        .RwxSection => "rwx_section"
+        .TlsCallback => "tls_callback"
+        .DelayImport => "delay_import"
+        .MissingPdata => "missing_pdata"
+        .MissingDynamicBase => "missing_dynamic_base"
+        .MxcsrWrite => "mxcsr_write"
+        .MxcsrRead => "mxcsr_read"
+        .X87Fpu => "x87_fpu"
+        .LockAtomic => "lock_atomic"
+        .Syscall => "syscall"
+        .SoftwareInterrupt => "software_interrupt"
+        .CpuProbe => "cpu_probe"
+        .FsGsBase => "fs_gs_base"
+        .Privileged => "privileged"
+        .AvxNarrow => "avx_narrow"
+        .ApproxFp => "approx_fp"
+        .LoopBranch => "loop_branch"
+    }
+}
+
+priv fn hazard_kind_idx(k: HazardKind) -> u64 {
+    match k {
+        .RwxSection => 0
+        .TlsCallback => 1
+        .DelayImport => 2
+        .MissingPdata => 3
+        .MissingDynamicBase => 4
+        .MxcsrWrite => 5
+        .MxcsrRead => 6
+        .X87Fpu => 7
+        .LockAtomic => 8
+        .Syscall => 9
+        .SoftwareInterrupt => 10
+        .CpuProbe => 11
+        .FsGsBase => 12
+        .Privileged => 13
+        .AvxNarrow => 14
+        .ApproxFp => 15
+        .LoopBranch => 16
+    }
+}
+
+priv fn idx_to_hazard_kind(i: u64) -> HazardKind {
+    match i {
+        0 => .RwxSection
+        1 => .TlsCallback
+        2 => .DelayImport
+        3 => .MissingPdata
+        4 => .MissingDynamicBase
+        5 => .MxcsrWrite
+        6 => .MxcsrRead
+        7 => .X87Fpu
+        8 => .LockAtomic
+        9 => .Syscall
+        10 => .SoftwareInterrupt
+        11 => .CpuProbe
+        12 => .FsGsBase
+        13 => .Privileged
+        14 => .AvxNarrow
+        15 => .ApproxFp
+        _ => .LoopBranch
+    }
+}
+
+/// Severity of a static runtime hazard (ordered lowest to highest).
+@repr(u8)
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum HazardSeverity {
+    Info
+    Low
+    Medium
+    High
+}
+
+pub fn HazardSeverity.rank(s: HazardSeverity) -> u8 {
+    match s {
+        .Info => 0u8
+        .Low => 1u8
+        .Medium => 2u8
+        .High => 3u8
+    }
+}
+
+pub fn HazardSeverity.as_str(s: HazardSeverity) -> str {
+    match s {
+        .Info => "info"
+        .Low => "low"
+        .Medium => "medium"
+        .High => "high"
+    }
+}
+
+priv fn severity_for_hazard(k: HazardKind) -> HazardSeverity {
+    match k {
+        .RwxSection | .Privileged | .Syscall => .High
+        .MxcsrWrite | .X87Fpu | .TlsCallback | .SoftwareInterrupt | .FsGsBase | .MissingDynamicBase => .Medium
+        .LockAtomic | .CpuProbe | .MxcsrRead | .DelayImport | .MissingPdata | .AvxNarrow | .ApproxFp | .LoopBranch => .Low
+    }
+}
+
+priv fn default_hazard_summary(k: HazardKind) -> str {
+    match k {
+        .RwxSection => "writable + executable section (W^X hazard)"
+        .TlsCallback => "static TLS callback(s) run before entry point"
+        .DelayImport => "delay-load import table present"
+        .MissingPdata => "executable section present without .pdata unwind entries"
+        .MissingDynamicBase => "DYNAMIC_BASE (ASLR) DLL characteristic not set"
+        .MxcsrWrite => "LDMXCSR/VLDMXCSR modifies FP control (FTZ/DAZ/rounding)"
+        .MxcsrRead => "STMXCSR/VSTMXCSR reads MXCSR control/status"
+        .X87Fpu => "x87 FPU instruction(s) detected"
+        .LockAtomic => "LOCK-prefixed atomic RMW instruction(s)"
+        .Syscall => "direct SYSCALL/SYSENTER instruction(s)"
+        .SoftwareInterrupt => "software interrupt (INT/INT1) instruction(s)"
+        .CpuProbe => "CPU/timestamp probe (CPUID/RDTSC/RDTSCP/XGETBV)"
+        .FsGsBase => "FS/GS base read/write (RDFSBASE/WRFSBASE/RDGSBASE/WRGSBASE)"
+        .Privileged => "privileged/ring-0 instruction(s) (CLI/STI/HLT/etc.)"
+        .AvxNarrow => "AVX 256->128 narrowing instruction(s)"
+        .ApproxFp => "approximate FP reciprocal/rsqrt instruction(s)"
+        .LoopBranch => "LOOP/LOOPE/LOOPNE/JRCXZ/JECXZ branch instruction(s)"
+    }
+}
+
+/// Aggregated finding for one `HazardKind` with exact total count and capped sample RVAs.
+@derive(Eq, Show)
+pub struct HazardFinding {
+    pub kind: HazardKind
+    pub severity: HazardSeverity
+    pub count: u64
+    pub sample_rvas: Vec<u32>
+    pub summary: str
+}
+
+/// Static runtime hazard audit report for a single PE32+ image.
+@derive(Eq, Show)
+pub struct RuntimeAuditReport {
+    pub filename: str
+    pub is_dll: bool
+    pub decode_backend: str
+    pub decoded_insns: u64
+    pub decoded_bytes: u64
+    pub undecoded_bytes: u64
+    pub unknown_opcodes: u64
+    pub rwx_sections: Vec<str>
+    pub tls_callback_rvas: Vec<u32>
+    pub delay_import_dlls: Vec<str>
+    pub notable_imports: Vec<str>
+    pub has_pdata: bool
+    pub has_dynamic_base: bool
+    pub max_severity: Option<HazardSeverity>
+    /// Present hazards sorted by severity descending, then kind ascending.
+    pub findings: Vec<HazardFinding>
+}
+
+/// Return the exact occurrence count for `kind` (`0` if absent).
+pub fn RuntimeAuditReport.count_of(r: RuntimeAuditReport, kind: HazardKind) -> u64 {
+    for f in r.findings {
+        if f.kind == kind {
+            return f.count
+        }
+    }
+    0u64
+}
+
+/// Look up the aggregated finding for `kind`, if present.
+pub fn RuntimeAuditReport.find_hazard(r: RuntimeAuditReport, kind: HazardKind) -> Option<view HazardFinding> from { r } {
+    for i in 0u64..r.findings.len() {
+        if r.findings[i].kind == kind {
+            return r.findings.get_view(i)
+        }
+    }
+    .None
+}
+
+/// Extract the `DecodeSummary` portion of a `RuntimeAuditReport`.
+pub fn RuntimeAuditReport.decode_summary(r: RuntimeAuditReport) -> DecodeSummary {
+    DecodeSummary {
+        decode_backend: r.decode_backend.clone()
+        decoded_insns: r.decoded_insns
+        decoded_bytes: r.decoded_bytes
+        undecoded_bytes: r.undecoded_bytes
+        unknown_opcodes: r.unknown_opcodes
+        total_bytes_scanned: std.u64.saturating_add(r.decoded_bytes, r.undecoded_bytes)
+        truncated_by_limit: false
+    }
+}
+
+/// Aggregated result of `audit_runtime_dir`.
+@derive(Eq, Show)
+pub struct RuntimeAuditDirReport {
+    pub dir: str
+    pub reports: Vec<RuntimeAuditReport>
+    pub skipped: Vec<(str, str)>
+    pub total_findings: u64
+    pub high_severity_binaries: u64
+}
+
+priv const NOTABLE_RUNTIME_IMPORTS: [str; 15] = [
+    "_controlfp",
+    "_controlfp_s",
+    "_control87",
+    "__control87_2",
+    "_set_controlfp",
+    "_clearfp",
+    "_statusfp",
+    "WaitOnAddress",
+    "WakeByAddressSingle",
+    "WakeByAddressAll",
+    "AddVectoredExceptionHandler",
+    "SetUnhandledExceptionFilter",
+    "SetThreadContext",
+    "GetThreadContext",
+    "FlushInstructionCache",
+]
+
+priv fn collect_notable_imports(dlls: [pe_image.ImportDll], mut notable: Set<str>) {
+    for imp in dlls {
+        let norm = pe_image.normalize_dll_name(imp.dll)
+        for e in imp.entries {
+            let .Name { name, .. } = e.name else { continue }
+            for sym in NOTABLE_RUNTIME_IMPORTS {
+                if std.text.eq_ignore_ascii_case(name, sym) {
+                    let _ = notable.insert("$norm!$name")
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn is_x87_mnemonic(mn: x86_ir.Mnemonic) -> bool {
+    match mn {
+        .Femms | .Fxsave | .Fxsave64 | .Fxrstor | .Fxrstor64 => false
+        _ => {
+            let name = mn.to_name()
+            !name.is_empty() && name.byte(0) == 'f'
+        }
+    }
+}
+
+priv fn is_privileged_mnemonic(mn: x86_ir.Mnemonic) -> bool {
+    match mn {
+        .Cli | .Sti | .Hlt
+        | .In | .Out | .Insb | .Insw | .Insd | .Outsb | .Outsw | .Outsd
+        | .Invlpg | .Rdmsr | .Wrmsr | .Lgdt | .Lidt | .Lmsw | .Ltr | .Lldt
+        | .Wbinvd | .Invd | .Sysret | .Sysexit | .Swapgs
+        | .Iret | .Iretd | .Iretq | .Clts | .Monitor | .Mwait | .Xsetbv => true
+        _ => false
+    }
+}
+
+priv fn classify_mnemonic_hazard(mn: x86_ir.Mnemonic) -> Option<HazardKind> {
+    match mn {
+        .Ldmxcsr | .Vldmxcsr => .Some(.MxcsrWrite)
+        .Stmxcsr | .Vstmxcsr => .Some(.MxcsrRead)
+        .Syscall | .Sysenter => .Some(.Syscall)
+        .Int | .Int1 => .Some(.SoftwareInterrupt)
+        .Cpuid | .Rdtsc | .Rdtscp | .Xgetbv => .Some(.CpuProbe)
+        .Rdfsbase | .Wrfsbase | .Rdgsbase | .Wrgsbase => .Some(.FsGsBase)
+        .Vcvtpd2dq | .Vcvttpd2dq | .Vcvtpd2ps | .Vcvtps2ph
+        | .Vmovmskps | .Vmovmskpd | .Vpmovmskb => .Some(.AvxNarrow)
+        .Rcpss | .Vrcpss | .Rcpps | .Vrcpps
+        | .Rsqrtss | .Vrsqrtss | .Rsqrtps | .Vrsqrtps => .Some(.ApproxFp)
+        .Loop | .Loope | .Loopne | .Jrcxz | .Jecxz => .Some(.LoopBranch)
+        _ => {
+            if is_x87_mnemonic(mn) {
+                .Some(.X87Fpu)
+            } else if is_privileged_mnemonic(mn) {
+                .Some(.Privileged)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv struct HazardBucket {
+    count: u64
+    samples: Vec<u32>
+}
+
+priv fn record_hazard(
+    mut buckets: Vec<HazardBucket>,
+    kind: HazardKind,
+    rva_opt: Option<u32>,
+    max_samples: u64,
+) {
+    let i = hazard_kind_idx(kind)
+    buckets[i].count = std.u64.saturating_add(buckets[i].count, 1)
+    if rva_opt is .Some(rva) && buckets[i].samples.len() < max_samples {
+        buckets[i].samples.push(rva)
+    }
+}
+
+/// Statically audit a PE32+ image for runtime hazards using `MiniDecoder` (completely pure).
+pub fn audit_runtime_pe(pe_bytes: [u8], filename: str) -> RuntimeAuditReport fails { AuditError } {
+    audit_runtime_pe_with(MiniDecoder.new(), pe_bytes, filename, DEFAULT_MAX_SAMPLE_RVAS)?
+}
+
+/// Statically audit a PE32+ image for runtime hazards using a caller-supplied
+/// `InsnDecoder` and per-hazard sample RVA cap.
+pub fn audit_runtime_pe_with<D: InsnDecoder>(
+    dec: D,
+    pe_bytes: [u8],
+    filename: str,
+    max_samples: u64,
+) -> RuntimeAuditReport fails { AuditError } {
+    let pe = parse_pe32_plus(pe_bytes)?
+    audit_runtime_parsed(dec, pe, filename, max_samples)
+}
+
+priv fn audit_runtime_parsed<D: InsnDecoder>(
+    dec: D,
+    pe: pe_image.Pe,
+    filename: str,
+    max_samples: u64,
+) -> RuntimeAuditReport {
+    let buckets: Vec<HazardBucket> = Vec.with_capacity(HAZARD_KIND_COUNT)
+    for _ in 0u64..HAZARD_KIND_COUNT {
+        buckets.push(HazardBucket { count: 0, samples: [] })
+    }
+
+    // 1. RWX sections (W^X hazard).
+    let rwx_sections: Vec<str> = []
+    for sec in pe.sections {
+        if sec.is_write() && sec.is_exec() {
+            rwx_sections.push(sec.name.clone())
+            record_hazard(mut buckets, .RwxSection, .Some(sec.rva), max_samples)
+        }
+    }
+    rwx_sections.sort()
+
+    // 2. Static TLS callbacks.
+    let tls_callback_rvas: Vec<u32> = []
+    let tls_unreadable = false
+    match (try pe.tls_callback_rvas()) {
+        .Ok(cbs) => {
+            for rva in cbs {
+                tls_callback_rvas.push(rva)
+                record_hazard(mut buckets, .TlsCallback, .Some(rva), max_samples)
+            }
+        }
+        .Err(_) => {
+            let tls_dir = pe.headers.dir(pe_image.consts.IMAGE_DIRECTORY_ENTRY_TLS)
+            if tls_dir.rva != 0u32 {
+                tls_unreadable = true
+                record_hazard(mut buckets, .TlsCallback, .Some(tls_dir.rva), max_samples)
+            }
+        }
+    }
+
+    // 3. Imports & delay imports.
+    let notable: Set<str> = Set.new()
+    if (try pe.imports()) is .Ok(imps) {
+        collect_notable_imports(imps, mut notable)
+    }
+    let delay_import_dlls: Vec<str> = []
+    let delay_unreadable = false
+    match (try pe.delay_imports()) {
+        .Ok(dimps) => {
+            collect_notable_imports(dimps, mut notable)
+            for imp in dimps {
+                delay_import_dlls.push(pe_image.normalize_dll_name(imp.dll))
+                record_hazard(mut buckets, .DelayImport, .None, max_samples)
+            }
+        }
+        .Err(_) => {
+            let dd = pe.headers.dir(pe_image.consts.IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT)
+            if dd.rva != 0u32 {
+                delay_unreadable = true
+                record_hazard(mut buckets, .DelayImport, .Some(dd.rva), max_samples)
+            }
+        }
+    }
+    delay_import_dlls.sort()
+    dedup_sorted_strs(mut delay_import_dlls)
+
+    // 4. `.pdata` presence & `DYNAMIC_BASE`.
+    let (ranges, used_pdata, raw_pdata_count) = collect_code_ranges(pe)
+    let has_pdata = raw_pdata_count > 0 && used_pdata
+    if !has_pdata && !ranges.is_empty() {
+        record_hazard(mut buckets, .MissingPdata, .None, max_samples)
+    }
+    let has_dynamic_base = (pe.headers.dll_characteristics & pe_image.consts.IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE) != 0u16
+    if !has_dynamic_base {
+        record_hazard(mut buckets, .MissingDynamicBase, .None, max_samples)
+    }
+
+    // 5. Decoded instruction hazards (cleanly resynced at each `.pdata` / section range).
+    let summary = DecodeSummary.for_backend(dec.backend_name())
+    let image_base = pe.headers.image_base
+    for r in ranges {
+        let req_len = (r.end_rva - r.begin_rva).to_u64()
+        let .Some(raw) = pe_clamped_slice(pe, r.begin_rva, req_len) else { continue }
+        if raw.is_empty() { continue }
+        let start_rip = std.u64.wrapping_add(image_base, r.begin_rva.to_u64())
+        let base_rva = r.begin_rva
+        decode_range_with(
+            dec,
+            raw,
+            start_rip,
+            mut summary,
+            { pos, step =>
+                if step is .Some(ins) {
+                    let ins_rva = std.u32.wrapping_add(base_rva, pos.to_u32())
+                    if ins.is_lock() {
+                        record_hazard(mut buckets, .LockAtomic, .Some(ins_rva), max_samples)
+                    }
+                    if classify_mnemonic_hazard(ins.mnemonic) is .Some(hk) {
+                        record_hazard(mut buckets, hk, .Some(ins_rva), max_samples)
+                    }
+                }
+            },
+        )
+    }
+
+    // Build sorted findings list (severity desc, kind index asc).
+    let findings: Vec<HazardFinding> = []
+    let max_severity: Option<HazardSeverity> = .None
+    for i in 0u64..HAZARD_KIND_COUNT {
+        let cnt = buckets[i].count
+        if cnt == 0 { continue }
+        let kind = idx_to_hazard_kind(i)
+        let sev = severity_for_hazard(kind)
+        if max_severity is .Some(cur) {
+            if sev.rank() > cur.rank() {
+                max_severity = .Some(sev)
+            }
+        } else {
+            max_severity = .Some(sev)
+        }
+        let msg = if kind is .RwxSection {
+            let names = std.text.join(rwx_sections, ", ")
+            "writable + executable section(s) [$names] (W^X hazard)"
+        } else if kind is .TlsCallback && tls_unreadable {
+            "static TLS directory present but callback array could not be parsed"
+        } else if kind is .DelayImport && delay_unreadable {
+            "delay-load import directory present (unreadable or legacy VA-based)"
+        } else {
+            default_hazard_summary(kind)
+        }
+        findings.push(HazardFinding {
+            kind
+            severity: sev
+            count: cnt
+            sample_rvas: buckets[i].samples.clone()
+            summary: move msg
+        })
+    }
+    findings.sort_by { a, b =>
+        let ra = a.severity.rank()
+        let rb = b.severity.rank()
+        if ra > rb { return .Less }
+        if ra < rb { return .Greater }
+        factory_catalogs.cmp_u64(hazard_kind_idx(a.kind), hazard_kind_idx(b.kind))
+    }
+
+    RuntimeAuditReport {
+        filename: filename.clone()
+        is_dll: pe.headers.is_dll()
+        decode_backend: summary.decode_backend
+        decoded_insns: summary.decoded_insns
+        decoded_bytes: summary.decoded_bytes
+        undecoded_bytes: summary.undecoded_bytes
+        unknown_opcodes: summary.unknown_opcodes
+        rwx_sections: move rwx_sections
+        tls_callback_rvas: move tls_callback_rvas
+        delay_import_dlls: move delay_import_dlls
+        notable_imports: port_manifest.sorted_set_items(notable)
+        has_pdata
+        has_dynamic_base
+        max_severity
+        findings: move findings
+    }
+}
+
+/// Recursively audit all valid PE32+ binaries under `dir` using
+/// `port_manifest.plugins.collect_x64_pe_files` (symlink-safe, depth-bounded).
+pub fn audit_runtime_dir(dir: str) -> RuntimeAuditDirReport needs { std.sys.Fs } fails { AuditError } {
+    if dir.is_empty() || path_contains_nul(dir) {
+        fail .InvalidPath { path: dir.clone(), reason: "empty or contains NUL byte" }
+    }
+    let files = try {
+        port_manifest.plugins.collect_x64_pe_files(dir, port_manifest.plugins.PeDiscoveryOptions {})?
+    } catch {
+        e => fail map_io_err(dir, "collect PE32+ files", e)
+    }
+    let reports: Vec<RuntimeAuditReport> = Vec.with_capacity(files.len())
+    let skipped: Vec<(str, str)> = []
+    let total_findings: u64 = 0
+    let high_severity_binaries: u64 = 0
+
+    for p in files {
+        let data = match (try read_file_bytes(p)) {
+            .Ok(b) => b
+            .Err(e) => {
+                skipped.push((p.clone(), e.to_string()))
+                continue
+            }
+        }
+        match (try audit_runtime_pe(data, p)) {
+            .Ok(rep) => {
+                total_findings = std.u64.saturating_add(total_findings, rep.findings.len())
+                if rep.max_severity is .Some(.High) {
+                    high_severity_binaries += 1
+                }
+                reports.push(move rep)
+            }
+            .Err(e) => {
+                skipped.push((p.clone(), e.to_string()))
+            }
+        }
+    }
+
+    RuntimeAuditDirReport {
+        dir: dir.clone()
+        reports: move reports
+        skipped: move skipped
+        total_findings
+        high_severity_binaries
+    }
+}

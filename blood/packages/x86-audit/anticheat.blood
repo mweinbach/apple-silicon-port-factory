@@ -1,0 +1,851 @@
+/// Strictly read-only static anti-cheat, anti-tamper, and packer compatibility audit.
+///
+/// Performs ONLY passive detection and compatibility reporting:
+/// - Known anti-cheat DLL, driver (`.sys`), service, and directory filename matching
+///   (ASCII case-insensitive)
+/// - PE import & delay-import classification (anti-debug, VEH/SEH, memory-unpack,
+///   kernel service/driver APIs, `.sys` module imports, and known anti-cheat DLLs)
+/// - Section Shannon entropy (`0.0..=8.0` bits/byte) and RWX section detection
+/// - Decoded instruction probes (`syscall`/`sysenter` + preceding `mov eax, <SSN>`,
+///   `ud2`, `int3`, `cpuid`, `rdtsc`/`rdtscp`, `xgetbv`, `gs:` segment reads, and
+///   `0x7FFE_0000..0x7FFE_1000` `KUSER_SHARED_DATA` references) via `InsnDecoder`,
+///   reporting `decode_backend` and undecoded bytes honestly
+///
+/// Contains ZERO bypass, evasion, or circumvention logic.
+namespace x86_audit
+
+/// Shannon entropy threshold (bits/byte) above which an executable section is
+/// flagged as likely packed or encrypted.
+pub const PACKED_ENTROPY_THRESHOLD: f64 = 7.25
+
+/// Known Windows 10 22H2 (Build 19045) x64 System Service Numbers (`SSNs`)
+/// from `crates/port-factory/src/anticheat.rs`.
+pub const KNOWN_WIN10_SSNS: [(u32, str); 42] = [
+    (0x0000, "NtAccessCheck"),
+    (0x0004, "NtWaitForSingleObject"),
+    (0x0006, "NtReadFile"),
+    (0x0007, "NtDeviceIoControlFile"),
+    (0x0008, "NtWriteFile"),
+    (0x0009, "NtRemoveIoCompletion"),
+    (0x000A, "NtReleaseSemaphore"),
+    (0x000D, "NtSetInformationThread"),
+    (0x000E, "NtSetEvent"),
+    (0x000F, "NtClose"),
+    (0x0012, "NtOpenKey"),
+    (0x0018, "NtAllocateVirtualMemory"),
+    (0x0019, "NtQueryInformationProcess"),
+    (0x001C, "NtSetInformationProcess"),
+    (0x001E, "NtFreeVirtualMemory"),
+    (0x0023, "NtQueryVirtualMemory"),
+    (0x0025, "NtQueryInformationThread"),
+    (0x0026, "NtOpenProcess"),
+    (0x0028, "NtMapViewOfSection"),
+    (0x002A, "NtUnmapViewOfSection"),
+    (0x002C, "NtTerminateProcess"),
+    (0x002E, "NtClearEvent"),
+    (0x0031, "NtQueryPerformanceCounter"),
+    (0x0033, "NtOpenFile"),
+    (0x0034, "NtDelayExecution"),
+    (0x0036, "NtQuerySystemInformation"),
+    (0x003A, "NtWriteVirtualMemory"),
+    (0x003C, "NtDuplicateObject"),
+    (0x003F, "NtReadVirtualMemory"),
+    (0x0043, "NtContinue"),
+    (0x0046, "NtYieldExecution"),
+    (0x0048, "NtCreateEvent"),
+    (0x0050, "NtProtectVirtualMemory"),
+    (0x0055, "NtCreateFile"),
+    (0x005B, "NtWaitForMultipleObjects"),
+    (0x00B5, "NtFlushInstructionCache"),
+    (0x00F2, "NtGetContextThread"),
+    (0x012E, "NtOpenThread"),
+    (0x0158, "NtQueryTimerResolution"),
+    (0x016E, "NtRaiseException"),
+    (0x018B, "NtSetContextThread"),
+    (0x01B2, "NtSetTimerResolution"),
+]
+
+/// Look up the Windows 10 22H2 x64 syscall name for `ssn`.
+pub fn lookup_win10_ssn_name(ssn: u32) -> Option<str> {
+    for pair in KNOWN_WIN10_SSNS {
+        if pair.0 == ssn {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+/// Severity of a static anti-cheat compatibility finding (ordered lowest to highest).
+@repr(u8)
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum AnticheatSeverity {
+    /// No anti-cheat or anti-tamper indicator detected.
+    None
+    /// User-mode anti-cheat component, anti-debug/VEH API, packed/RWX section, or direct syscall.
+    Advisory
+    /// Kernel-mode driver/service file or Ring-0 service-loader import (`.sys` / `CreateService`).
+    KernelDriver
+    /// Boot-start / hard-blocking kernel anti-cheat driver or `NtLoadDriver`/`ZwLoadDriver`.
+    Blocking
+}
+
+pub fn AnticheatSeverity.rank(s: AnticheatSeverity) -> u8 {
+    match s {
+        .None => 0u8
+        .Advisory => 1u8
+        .KernelDriver => 2u8
+        .Blocking => 3u8
+    }
+}
+
+pub fn AnticheatSeverity.as_str(s: AnticheatSeverity) -> str {
+    match s {
+        .None => "none"
+        .Advisory => "advisory"
+        .KernelDriver => "kernel_driver"
+        .Blocking => "blocking"
+    }
+}
+
+priv fn verdict_for_severity(s: AnticheatSeverity) -> str {
+    match s {
+        .None => "compatible_clean"
+        .Advisory => "compatible_advisory"
+        .KernelDriver => "requires_kernel_driver_fallback"
+        .Blocking => "blocked_kernel_anticheat"
+    }
+}
+
+priv fn max_ac_severity(a: AnticheatSeverity, b: AnticheatSeverity) -> AnticheatSeverity {
+    if b.rank() > a.rank() { b } else { a }
+}
+
+/// Single deduplicated anti-cheat or anti-tamper finding.
+@derive(Eq, Show)
+pub struct AnticheatFinding {
+    pub family: str
+    pub kind: str
+    pub severity: AnticheatSeverity
+    pub indicator: str
+    pub location: str
+    pub detail: str
+}
+
+/// Section entropy and permission record collected during anti-cheat auditing.
+pub struct SectionEntropyInfo {
+    pub name: str
+    pub virtual_size: u32
+    pub raw_size: u32
+    pub entropy: f64
+    pub is_exec: bool
+    pub is_write: bool
+}
+
+/// Read-only static anti-cheat compatibility report for one PE or directory tree.
+pub struct AnticheatReport {
+    pub target: str
+    pub severity: AnticheatSeverity
+    pub verdict: str
+    /// Sorted (severity descending, then family/kind/location/indicator ascending) and deduplicated.
+    pub findings: Vec<AnticheatFinding>
+    pub decode_backend: str
+    pub decoded_insns: u64
+    pub decoded_bytes: u64
+    pub undecoded_bytes: u64
+    pub unknown_opcodes: u64
+    pub direct_syscalls: u64
+    pub decoded_ssns: Vec<(u32, u64)>
+    pub ud2_count: u64
+    pub int3_count: u64
+    pub cpuid_count: u64
+    pub rdtsc_count: u64
+    pub xgetbv_count: u64
+    pub gs_teb_peb_reads: u64
+    pub kuser_shared_reads: u64
+    pub sections: Vec<SectionEntropyInfo>
+    pub skipped: Vec<(str, str)>
+}
+
+/// Compute Shannon entropy (`0.0..=8.0` bits/byte) of a byte slice.
+pub fn shannon_entropy(bytes: [u8]) -> f64 {
+    if bytes.is_empty() {
+        return 0.0
+    }
+    let counts: [u64; 256] = [0; 256]
+    for i in 0u64..bytes.len() {
+        counts[bytes[i].to_u64()] += 1
+    }
+    let len = bytes.len().to_f64()
+    let ent: f64 = 0.0
+    for i in 0u64..256 {
+        let c = counts[i]
+        if c > 0 {
+            let p = c.to_f64() / len
+            ent -= p * std.f64.log2(p)
+        }
+    }
+    if ent < 0.0 { 0.0 } else { ent }
+}
+
+priv struct NameSig {
+    family: str
+    kind: str
+    severity: AnticheatSeverity
+}
+
+/// Match a single file or directory basename (ASCII case-insensitive) against known
+/// anti-cheat DLLs, drivers, services, and directories.
+priv fn match_anticheat_name(lower: str, is_dir: bool) -> Option<NameSig> {
+    if is_dir {
+        return match lower {
+            "easyanticheat" | "easyanticheat_eos" => {
+                .Some(NameSig { family: "EasyAntiCheat", kind: "directory", severity: .Advisory })
+            }
+            "battleye" => {
+                .Some(NameSig { family: "BattlEye", kind: "directory", severity: .Advisory })
+            }
+            "gameguard" => {
+                .Some(NameSig { family: "nProtect GameGuard", kind: "directory", severity: .Advisory })
+            }
+            "xigncode" => {
+                .Some(NameSig { family: "XIGNCODE3", kind: "directory", severity: .Advisory })
+            }
+            "eaanticheat" => {
+                .Some(NameSig { family: "EA AntiCheat", kind: "directory", severity: .Advisory })
+            }
+            "anticheatexpert" => {
+                .Some(NameSig { family: "AntiCheatExpert", kind: "directory", severity: .Advisory })
+            }
+            "pb" => {
+                .Some(NameSig { family: "PunkBuster", kind: "directory", severity: .Advisory })
+            }
+            _ => .None
+        }
+    }
+    match lower {
+        "easyanticheat.sys" | "easyanticheat_eos.sys" => {
+            .Some(NameSig { family: "EasyAntiCheat", kind: "driver_file", severity: .KernelDriver })
+        }
+        "easyanticheat_x64.dll"
+        | "easyanticheat_x86.dll"
+        | "easyanticheat_eos.dll" => {
+            .Some(NameSig { family: "EasyAntiCheat", kind: "dll_name", severity: .Advisory })
+        }
+        "easyanticheat_eos_setup.exe"
+        | "easyanticheat_launcher.exe"
+        | "start_protected_game.exe" => {
+            .Some(NameSig { family: "EasyAntiCheat", kind: "service_file", severity: .Advisory })
+        }
+        "bedaisy.sys" => {
+            .Some(NameSig { family: "BattlEye", kind: "driver_file", severity: .KernelDriver })
+        }
+        "beclient.dll"
+        | "beclient_x64.dll"
+        | "beclient2.dll"
+        | "beclient2_x64.dll" => {
+            .Some(NameSig { family: "BattlEye", kind: "dll_name", severity: .Advisory })
+        }
+        "beservice.exe"
+        | "beservice_x64.exe"
+        | "belauncher.exe" => {
+            .Some(NameSig { family: "BattlEye", kind: "service_file", severity: .Advisory })
+        }
+        "vgk.sys" => {
+            .Some(NameSig { family: "Vanguard", kind: "driver_file", severity: .Blocking })
+        }
+        "vgc.exe" | "vgtray.exe" => {
+            .Some(NameSig { family: "Vanguard", kind: "service_file", severity: .Advisory })
+        }
+        "xhunter1.sys" => {
+            .Some(NameSig { family: "XIGNCODE3", kind: "driver_file", severity: .KernelDriver })
+        }
+        "x3.xem" | "xcorona.xem" | "xcorona_x64.xem" => {
+            .Some(NameSig { family: "XIGNCODE3", kind: "dll_name", severity: .Advisory })
+        }
+        "gamemon.des"
+        | "gamemon64.des"
+        | "npggnt.des"
+        | "npggnt64.des"
+        | "gameguard.des" => {
+            .Some(NameSig { family: "nProtect GameGuard", kind: "service_file", severity: .Advisory })
+        }
+        "denuvo-anti-cheat.sys" => {
+            .Some(NameSig { family: "Denuvo Anti-Cheat", kind: "driver_file", severity: .KernelDriver })
+        }
+        "denuvo-anti-cheat-runtime.dll" => {
+            .Some(NameSig { family: "Denuvo Anti-Cheat", kind: "dll_name", severity: .Advisory })
+        }
+        "denuvo-anti-cheat-update-service.exe" => {
+            .Some(NameSig { family: "Denuvo Anti-Cheat", kind: "service_file", severity: .Advisory })
+        }
+        "randgrid.sys" => {
+            .Some(NameSig { family: "RICOCHET", kind: "driver_file", severity: .Blocking })
+        }
+        "eaanticheat.sys" => {
+            .Some(NameSig { family: "EA AntiCheat", kind: "driver_file", severity: .Blocking })
+        }
+        "eaanticheat.gameservice.exe" | "eaanticheat.gameservicelauncher.exe" => {
+            .Some(NameSig { family: "EA AntiCheat", kind: "service_file", severity: .Advisory })
+        }
+        "faceit.sys" => {
+            .Some(NameSig { family: "FACEIT", kind: "driver_file", severity: .Blocking })
+        }
+        "ace-boot.sys" => {
+            .Some(NameSig { family: "AntiCheatExpert", kind: "driver_file", severity: .Blocking })
+        }
+        "ace-base.sys" | "ace-game.sys" => {
+            .Some(NameSig { family: "AntiCheatExpert", kind: "driver_file", severity: .KernelDriver })
+        }
+        "sguard64.exe" | "sguardsvc64.exe" => {
+            .Some(NameSig { family: "AntiCheatExpert", kind: "service_file", severity: .Advisory })
+        }
+        "pbcl.dll" => {
+            .Some(NameSig { family: "PunkBuster", kind: "dll_name", severity: .Advisory })
+        }
+        "pnkbstra.exe" | "pnkbstrb.exe" => {
+            .Some(NameSig { family: "PunkBuster", kind: "service_file", severity: .Advisory })
+        }
+        "mhyprot2.sys" | "mhyprot3.sys" | "hoyokprotect.sys" => {
+            .Some(NameSig { family: "Kernel Protect", kind: "driver_file", severity: .KernelDriver })
+        }
+        _ => .None
+    }
+}
+
+priv fn cmp_finding(a: AnticheatFinding, b: AnticheatFinding) -> Ordering {
+    let ra = a.severity.rank()
+    let rb = b.severity.rank()
+    if ra > rb { return .Less }
+    if ra < rb { return .Greater }
+    let c = std.text.cmp(a.family, b.family)
+    if !(c is .Equal) { return c }
+    let c2 = std.text.cmp(a.kind, b.kind)
+    if !(c2 is .Equal) { return c2 }
+    let c3 = std.text.cmp(a.location, b.location)
+    if !(c3 is .Equal) { return c3 }
+    let c4 = std.text.cmp(a.indicator, b.indicator)
+    if !(c4 is .Equal) { return c4 }
+    std.text.cmp(a.detail, b.detail)
+}
+
+priv fn sort_and_dedup_findings(mut xs: Vec<AnticheatFinding>) -> AnticheatSeverity {
+    xs.sort_by { a, b => cmp_finding(a, b) }
+    if xs.len() > 1 {
+        let write: u64 = 1
+        for read in 1u64..xs.len() {
+            let prev = xs[write - 1]
+            let cur = xs[read]
+            if cur.severity != prev.severity
+                || cur.family != prev.family
+                || cur.kind != prev.kind
+                || cur.location != prev.location
+                || cur.indicator != prev.indicator
+            {
+                if write != read {
+                    xs[write] = AnticheatFinding {
+                        family: cur.family.clone()
+                        kind: cur.kind.clone()
+                        severity: cur.severity
+                        indicator: cur.indicator.clone()
+                        location: cur.location.clone()
+                        detail: cur.detail.clone()
+                    }
+                }
+                write += 1
+            }
+        }
+        xs.truncate(write)
+    }
+    let worst: AnticheatSeverity = .None
+    for f in xs {
+        worst = max_ac_severity(worst, f.severity)
+    }
+    worst
+}
+
+priv fn check_anticheat_imports(
+    dlls: [pe_image.ImportDll],
+    location: str,
+    mut findings: Vec<AnticheatFinding>,
+) {
+    for imp in dlls {
+        let raw_base = port_manifest.to_ascii_lower(basename_view(imp.dll).to_owned())
+        let norm = pe_image.normalize_dll_name(imp.dll)
+        let matched = match_anticheat_name(raw_base, false)
+        if matched.is_none() && norm != raw_base {
+            matched = match_anticheat_name(norm, false)
+        }
+        if matched is .Some(sig) {
+            findings.push(AnticheatFinding {
+                family: sig.family
+                kind: "import_dll"
+                severity: sig.severity
+                indicator: norm.clone()
+                location: location.clone()
+                detail: "PE imports known anti-cheat module ${imp.dll}"
+            })
+        } else if raw_base.ends_with(".sys") {
+            findings.push(AnticheatFinding {
+                family: "Kernel Driver"
+                kind: "import_sys"
+                severity: .KernelDriver
+                indicator: raw_base.clone()
+                location: location.clone()
+                detail: "PE imports kernel module ${imp.dll}"
+            })
+        }
+
+        for ent in imp.entries {
+            let .Name { name, .. } = ent.name else { continue }
+            let sym_lower = port_manifest.to_ascii_lower(name)
+            match sym_lower {
+                "isdebuggerpresent"
+                | "checkremotedebuggerpresent"
+                | "outputdebugstringa"
+                | "outputdebugstringw"
+                | "ntqueryinformationprocess"
+                | "zwqueryinformationprocess"
+                | "ntquerysysteminformation"
+                | "zwquerysysteminformation"
+                | "ntsetinformationthread"
+                | "zwsetinformationthread"
+                | "ntgetcontextthread"
+                | "zwgetcontextthread"
+                | "ntsetcontextthread"
+                | "zwsetcontextthread"
+                | "getthreadcontext"
+                | "setthreadcontext" => {
+                    findings.push(AnticheatFinding {
+                        family: "Anti-Debug"
+                        kind: "import_api"
+                        severity: .Advisory
+                        indicator: "$norm!$sym_lower"
+                        location: location.clone()
+                        detail: "anti-debug / context inspection import ${imp.dll}!$name"
+                    })
+                }
+                "addvectoredexceptionhandler"
+                | "removevectoredexceptionhandler"
+                | "rtladdvectoredexceptionhandler"
+                | "setunhandledexceptionfilter"
+                | "raiseexception"
+                | "rtlcapturecontext"
+                | "rtlvirtualunwind" => {
+                    findings.push(AnticheatFinding {
+                        family: "VEH/SEH"
+                        kind: "import_api"
+                        severity: .Advisory
+                        indicator: "$norm!$sym_lower"
+                        location: location.clone()
+                        detail: "exception-handler import ${imp.dll}!$name"
+                    })
+                }
+                "virtualprotect"
+                | "virtualprotectex"
+                | "ntprotectvirtualmemory"
+                | "zwprotectvirtualmemory"
+                | "flushinstructioncache"
+                | "ntflushinstructioncache"
+                | "writeprocessmemory"
+                | "ntwritevirtualmemory" => {
+                    findings.push(AnticheatFinding {
+                        family: "Memory/Unpack"
+                        kind: "import_api"
+                        severity: .Advisory
+                        indicator: "$norm!$sym_lower"
+                        location: location.clone()
+                        detail: "runtime code-protection or memory-write import ${imp.dll}!$name"
+                    })
+                }
+                "openscmanagera"
+                | "openscmanagerw"
+                | "createservicea"
+                | "createservicew"
+                | "startservicea"
+                | "startservicew" => {
+                    findings.push(AnticheatFinding {
+                        family: "Kernel Service"
+                        kind: "import_api"
+                        severity: .KernelDriver
+                        indicator: "$norm!$sym_lower"
+                        location: location.clone()
+                        detail: "Windows service-control API import ${imp.dll}!$name"
+                    })
+                }
+                "ntloaddriver" | "zwloaddriver" => {
+                    findings.push(AnticheatFinding {
+                        family: "Kernel Driver"
+                        kind: "import_api"
+                        severity: .Blocking
+                        indicator: "$norm!$sym_lower"
+                        location: location.clone()
+                        detail: "direct kernel-driver load import ${imp.dll}!$name"
+                    })
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Audit raw PE32+ bytes (plus `filename`) for static anti-cheat indicators using `MiniDecoder`.
+pub fn audit_anticheat_pe(pe_bytes: [u8], filename: str) -> AnticheatReport fails { AuditError } {
+    audit_anticheat_pe_with(MiniDecoder.new(), pe_bytes, filename)?
+}
+
+/// Audit raw PE32+ bytes (plus `filename`) for static anti-cheat indicators using a custom `InsnDecoder`.
+pub fn audit_anticheat_pe_with<D: InsnDecoder>(
+    dec: D,
+    pe_bytes: [u8],
+    filename: str,
+) -> AnticheatReport fails { AuditError } {
+    let pe = parse_pe32_plus(pe_bytes)?
+    audit_anticheat_parsed(dec, pe, filename)
+}
+
+priv fn audit_anticheat_parsed<D: InsnDecoder>(
+    dec: D,
+    pe: pe_image.Pe,
+    filename: str,
+) -> AnticheatReport {
+    let findings: Vec<AnticheatFinding> = []
+    let base_lower = port_manifest.to_ascii_lower(basename_view(filename).to_owned())
+    if !base_lower.is_empty() {
+        if match_anticheat_name(base_lower, false) is .Some(sig) {
+            findings.push(AnticheatFinding {
+                family: sig.family
+                kind: sig.kind
+                severity: sig.severity
+                indicator: base_lower.clone()
+                location: filename.clone()
+                detail: "filename matches known anti-cheat component"
+            })
+        }
+    }
+
+    let summary = DecodeSummary.for_backend(dec.backend_name())
+    let sections: Vec<SectionEntropyInfo> = Vec.with_capacity(pe.sections.len())
+    let ssn_counts: Map<u32, u64> = Map.new()
+    let direct_syscalls: u64 = 0
+    let ud2_count: u64 = 0
+    let int3_count: u64 = 0
+    let cpuid_count: u64 = 0
+    let rdtsc_count: u64 = 0
+    let xgetbv_count: u64 = 0
+    let gs_teb_peb_reads: u64 = 0
+    let kuser_shared_reads: u64 = 0
+
+    let image_base = pe.headers.image_base
+    for sec in pe.sections {
+        let len = std.num.min(sec.raw_size, sec.mem_size()).to_u64()
+        let raw_opt = pe_clamped_slice(pe, sec.rva, len)
+        let ent = match raw_opt {
+            .Some(raw) => shannon_entropy(raw)
+            .None => 0.0
+        }
+        let is_exec = sec.is_exec() || (sec.characteristics & pe_image.consts.IMAGE_SCN_CNT_CODE) != 0u32
+        let is_write = sec.is_write()
+        if is_exec && is_write {
+            findings.push(AnticheatFinding {
+                family: "Packer/Tamper"
+                kind: "rwx_section"
+                severity: .Advisory
+                indicator: sec.name.clone()
+                location: filename.clone()
+                detail: "executable + writable (RWX) section ${sec.name}"
+            })
+        } else if is_exec && ent >= PACKED_ENTROPY_THRESHOLD {
+            let ent_str = std.text.fmt_f64_fixed_ties_even(ent, 2)
+            findings.push(AnticheatFinding {
+                family: "Packer/Tamper"
+                kind: "packed_section"
+                severity: .Advisory
+                indicator: sec.name.clone()
+                location: filename.clone()
+                detail: "high-entropy executable section ${sec.name} ($ent_str bits/byte)"
+            })
+        }
+        sections.push(SectionEntropyInfo {
+            name: sec.name.clone()
+            virtual_size: sec.mem_size()
+            raw_size: sec.raw_size
+            entropy: ent
+            is_exec
+            is_write
+        })
+
+        if !is_exec { continue }
+        let .Some(raw) = raw_opt else { continue }
+        if raw.is_empty() { continue }
+
+        let base_rip = std.u64.wrapping_add(image_base, sec.rva.to_u64())
+        let last_mov_eax: Option<u32> = .None
+        decode_range_with(
+            dec,
+            raw,
+            base_rip,
+            mut summary,
+            { _, step =>
+                if step is .None {
+                    last_mov_eax = .None
+                } else if step is .Some(ins) {
+                let saw_gs = false
+                for oi in 0u8..ins.op_count {
+                    let op = ins.op(oi)
+                    if op.kind == .Mem {
+                        if op.mem.seg == .GS {
+                            saw_gs = true
+                        }
+                        if !op.mem.is_ip_rel() {
+                            let disp_u = op.mem.disp.cast_unsigned()
+                            if disp_u >= 0x7FFE_0000u64 && disp_u < 0x7FFE_1000u64 {
+                                kuser_shared_reads += 1
+                            }
+                        }
+                    }
+                }
+                if saw_gs {
+                    gs_teb_peb_reads += 1
+                }
+                match ins.mnemonic {
+                    .Mov => {
+                        let o0 = ins.op(0u8)
+                        let o1 = ins.op(1u8)
+                        if ins.op_count == 2u8
+                            && o0.kind == .Reg
+                            && (o0.reg == .EAX || o0.reg == .RAX)
+                            && o1.kind == .Imm
+                            && o1.imm < 0x1000u64
+                        {
+                            last_mov_eax = .Some(o1.imm.to_u32())
+                        } else if ins.op_count == 2u8
+                            && o0.kind == .Reg
+                            && o1.kind == .Reg
+                            && o0.reg == .R10
+                            && o1.reg == .RCX
+                        {
+                            // Preserve `last_mov_eax` across `mov r10, rcx` in standard syscall stubs.
+                        } else {
+                            last_mov_eax = .None
+                        }
+                    }
+                    .Syscall | .Sysenter => {
+                        direct_syscalls += 1
+                        if last_mov_eax is .Some(ssn) {
+                            let prev = ssn_counts.get_cloned(ssn) ?? 0u64
+                            ssn_counts.insert(ssn, prev + 1u64)
+                        }
+                        last_mov_eax = .None
+                    }
+                    .Ud2 => {
+                        ud2_count += 1
+                        last_mov_eax = .None
+                    }
+                    .Int3 => {
+                        int3_count += 1
+                        last_mov_eax = .None
+                    }
+                    .Cpuid => {
+                        cpuid_count += 1
+                        last_mov_eax = .None
+                    }
+                    .Rdtsc | .Rdtscp => {
+                        rdtsc_count += 1
+                        last_mov_eax = .None
+                    }
+                    .Xgetbv => {
+                        xgetbv_count += 1
+                        last_mov_eax = .None
+                    }
+                    _ => last_mov_eax = .None
+                }
+                }
+            },
+        )
+    }
+
+    if direct_syscalls > 0 {
+        findings.push(AnticheatFinding {
+            family: "Direct Syscall"
+            kind: "direct_syscall"
+            severity: .Advisory
+            indicator: "syscall"
+            location: filename.clone()
+            detail: "$direct_syscalls direct syscall/sysenter instruction(s)"
+        })
+    }
+
+    if (try pe.imports()) is .Ok(imps) {
+        check_anticheat_imports(imps, filename, mut findings)
+    }
+    if (try pe.delay_imports()) is .Ok(dimps) {
+        check_anticheat_imports(dimps, filename, mut findings)
+    }
+
+    let decoded_ssns: Vec<(u32, u64)> = Vec.with_capacity(ssn_counts.len())
+    ssn_counts.for_each { k, v => decoded_ssns.push((k, v)) }
+    decoded_ssns.sort_by { a, b => cmp_u32(a.0, b.0) }
+
+    let severity = sort_and_dedup_findings(mut findings)
+    AnticheatReport {
+        target: filename.clone()
+        severity
+        verdict: verdict_for_severity(severity)
+        findings: move findings
+        decode_backend: summary.decode_backend
+        decoded_insns: summary.decoded_insns
+        decoded_bytes: summary.decoded_bytes
+        undecoded_bytes: summary.undecoded_bytes
+        unknown_opcodes: summary.unknown_opcodes
+        direct_syscalls
+        decoded_ssns: move decoded_ssns
+        ud2_count
+        int3_count
+        cpuid_count
+        rdtsc_count
+        xgetbv_count
+        gs_teb_peb_reads
+        kuser_shared_reads
+        sections: move sections
+        skipped: []
+    }
+}
+
+priv fn walk_anticheat_dir(
+    root: str,
+    rel_dir: str,
+    depth: u64,
+    mut findings: Vec<AnticheatFinding>,
+    mut pe_candidates: Vec<(str, str)>,
+) needs { std.sys.Fs } fails { AuditError } {
+    if depth > MAX_WALK_DEPTH { return }
+    let host_dir = if rel_dir.is_empty() { root.clone() } else { std.path.join(root, rel_dir) }
+    let entries = try { std.sys.Fs.list(host_dir)? } catch {
+        e => fail map_io_err(host_dir, "list directory", e)
+    }
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for ent in entries {
+        if ent.kind is .Symlink | .Other { continue }
+        let is_dir = ent.kind is .Dir
+        let rel = if rel_dir.is_empty() { ent.name.clone() } else { "$rel_dir/${ent.name}" }
+        let lower = port_manifest.to_ascii_lower(ent.name)
+        if match_anticheat_name(lower, is_dir) is .Some(sig) {
+            findings.push(AnticheatFinding {
+                family: sig.family
+                kind: sig.kind
+                severity: sig.severity
+                indicator: lower.clone()
+                location: rel.clone()
+                detail: if is_dir {
+                    "directory matches known anti-cheat component"
+                } else {
+                    "filename matches known anti-cheat component"
+                }
+            })
+        }
+        if is_dir {
+            walk_anticheat_dir(root, rel, depth + 1, mut findings, mut pe_candidates)?
+        } else if port_manifest.plugins.has_pe_extension(ent.name) || lower.ends_with(".sys") {
+            let full = std.path.join(host_dir, ent.name)
+            pe_candidates.push((full, rel))
+        }
+    }
+}
+
+/// Recursively audit `dir` (skipping symlinks) for known anti-cheat directories,
+/// filenames, and PE32+ static imports/sections/instructions.
+pub fn audit_anticheat_dir(dir: str) -> AnticheatReport needs { std.sys.Fs } fails { AuditError } {
+    if dir.is_empty() || path_contains_nul(dir) {
+        fail .InvalidPath { path: dir.clone(), reason: "empty or contains NUL byte" }
+    }
+    let findings: Vec<AnticheatFinding> = []
+    let pe_candidates: Vec<(str, str)> = []
+    if port_manifest.is_directory(dir) {
+        walk_anticheat_dir(dir, "", 0, mut findings, mut pe_candidates)?
+    }
+
+    let dec = MiniDecoder.new()
+    let skipped: Vec<(str, str)> = []
+    let decoded_insns: u64 = 0
+    let decoded_bytes: u64 = 0
+    let undecoded_bytes: u64 = 0
+    let unknown_opcodes: u64 = 0
+    let direct_syscalls: u64 = 0
+    let ud2_count: u64 = 0
+    let int3_count: u64 = 0
+    let cpuid_count: u64 = 0
+    let rdtsc_count: u64 = 0
+    let xgetbv_count: u64 = 0
+    let gs_teb_peb_reads: u64 = 0
+    let kuser_shared_reads: u64 = 0
+    let ssn_counts: Map<u32, u64> = Map.new()
+
+    for pair in pe_candidates {
+        let full = pair.0
+        let rel = pair.1
+        if port_manifest.plugins.probe_x64_pe_file(full).is_none() {
+            continue
+        }
+        let data = match (try read_file_bytes(full)) {
+            .Ok(b) => b
+            .Err(e) => {
+                skipped.push((rel.clone(), e.to_string()))
+                continue
+            }
+        }
+        match (try audit_anticheat_pe_with(dec, data, rel)) {
+            .Ok(sub) => {
+                decoded_insns = std.u64.saturating_add(decoded_insns, sub.decoded_insns)
+                decoded_bytes = std.u64.saturating_add(decoded_bytes, sub.decoded_bytes)
+                undecoded_bytes = std.u64.saturating_add(undecoded_bytes, sub.undecoded_bytes)
+                unknown_opcodes = std.u64.saturating_add(unknown_opcodes, sub.unknown_opcodes)
+                direct_syscalls = std.u64.saturating_add(direct_syscalls, sub.direct_syscalls)
+                ud2_count = std.u64.saturating_add(ud2_count, sub.ud2_count)
+                int3_count = std.u64.saturating_add(int3_count, sub.int3_count)
+                cpuid_count = std.u64.saturating_add(cpuid_count, sub.cpuid_count)
+                rdtsc_count = std.u64.saturating_add(rdtsc_count, sub.rdtsc_count)
+                xgetbv_count = std.u64.saturating_add(xgetbv_count, sub.xgetbv_count)
+                gs_teb_peb_reads = std.u64.saturating_add(gs_teb_peb_reads, sub.gs_teb_peb_reads)
+                kuser_shared_reads = std.u64.saturating_add(kuser_shared_reads, sub.kuser_shared_reads)
+                for sp in sub.decoded_ssns {
+                    let prev = ssn_counts.get_cloned(sp.0) ?? 0u64
+                    ssn_counts.insert(sp.0, std.u64.saturating_add(prev, sp.1))
+                }
+                for f in move sub.findings {
+                    findings.push(move f)
+                }
+            }
+            .Err(e) => {
+                skipped.push((rel.clone(), e.to_string()))
+            }
+        }
+    }
+
+    let decoded_ssns: Vec<(u32, u64)> = Vec.with_capacity(ssn_counts.len())
+    ssn_counts.for_each { k, v => decoded_ssns.push((k, v)) }
+    decoded_ssns.sort_by { a, b => cmp_u32(a.0, b.0) }
+
+    let severity = sort_and_dedup_findings(mut findings)
+    AnticheatReport {
+        target: dir.clone()
+        severity
+        verdict: verdict_for_severity(severity)
+        findings: move findings
+        decode_backend: dec.backend_name()
+        decoded_insns
+        decoded_bytes
+        undecoded_bytes
+        unknown_opcodes
+        direct_syscalls
+        decoded_ssns: move decoded_ssns
+        ud2_count
+        int3_count
+        cpuid_count
+        rdtsc_count
+        xgetbv_count
+        gs_teb_peb_reads
+        kuser_shared_reads
+        sections: []
+        skipped: move skipped
+    }
+}

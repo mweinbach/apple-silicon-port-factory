@@ -1,0 +1,502 @@
+/// Pure ECMA-335 / CLR / ReadyToRun / Mono / IL2CPP inspection for PE images.
+///
+/// Reuses `pe_image.inspect_clr_bytes`, `pe_image.Pe`, `pe_image.probe_pe_arch_bytes`,
+/// and `pe_image.consts` while enforcing strict spec checks (rejecting truncated
+/// `IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR` / `IMAGE_COR20_HEADER.cb < 72`, verifying
+/// `COMIMAGE_FLAGS_NATIVE_ENTRYPOINT`, and checking the ReadyToRun `"RTR\0"` signature).
+namespace x86_audit
+
+/// ReadyToRun `READYTORUN_HEADER.Signature` (`"RTR\0"` in little-endian).
+pub const READYTORUN_SIGNATURE: u32 = 0x0052_5452u32
+
+/// Hard upper bound on returned CLR runtime version string length in bytes.
+pub const MAX_CLR_VERSION_BYTES: u64 = 256
+
+/// Minimum size of `IMAGE_COR20_HEADER` per ECMA-335 II.25.3.3.
+pub const IMAGE_COR20_HEADER_SIZE: u32 = 72u32
+
+/// High-level managed/native runtime classification for a PE image.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum RuntimeKind {
+    /// Standard native PE binary with no CLR header or Mono/IL2CPP runtime markers.
+    Native
+    /// Pure CIL managed assembly (`COMIMAGE_FLAGS_ILONLY`, no native code/vtable fixups).
+    PureIl
+    /// Mixed-mode C++/CLI assembly (missing `ILONLY`, has `VTableFixups`, or `NATIVE_ENTRYPOINT`).
+    MixedMode
+    /// Managed assembly with a non-empty `ManagedNativeHeader` (ReadyToRun / NGen).
+    ReadyToRun
+    /// Unity IL2CPP AOT-compiled native binary (`il2cpp_*` exports or `GameAssembly.dll`).
+    Il2Cpp
+    /// Mono embedding runtime or host (`mono-*` / `mono.dll` / `mono_jit_*` exports).
+    Mono
+}
+
+pub fn RuntimeKind.as_str(kind: RuntimeKind) -> str {
+    match kind {
+        .Native => "Native"
+        .PureIl => "PureIl"
+        .MixedMode => "MixedMode"
+        .ReadyToRun => "ReadyToRun"
+        .Il2Cpp => "Il2Cpp"
+        .Mono => "Mono"
+    }
+}
+
+/// Pure inspection result for a single PE32 or PE32+ image.
+@derive(Eq, Show)
+pub struct DotnetInfo {
+    pub filename: str
+    pub kind: RuntimeKind
+    pub is_pe32_plus: bool
+    pub machine: u16
+    pub is_dll: bool
+    pub has_clr_header: bool
+    pub clr_cb: u32
+    pub clr_major_runtime: u16
+    pub clr_minor_runtime: u16
+    pub clr_flags: u32
+    pub is_il_only: bool
+    pub is_32bit_required: bool
+    pub is_32bit_preferred: bool
+    pub is_strong_name_signed: bool
+    pub has_native_entrypoint: bool
+    pub has_vtable_fixups: bool
+    pub has_managed_native_header: bool
+    /// True when `ManagedNativeHeader` begins with the 4-byte ReadyToRun `"RTR\0"` signature.
+    pub has_rtr_signature: bool
+    /// True when `IMAGE_COR20_HEADER.MetaData` resolved and parsed a valid `"BSJB"` root.
+    pub has_bsjb_metadata: bool
+    pub metadata_major: u16
+    pub metadata_minor: u16
+    /// Bounded, UTF-8-safe runtime version string from the `"BSJB"` root (e.g. `"v4.0.30319"`).
+    pub runtime_version: Option<str>
+    pub metadata_streams: Vec<str>
+    pub imports_mscoree: bool
+    pub imports_hostfxr: bool
+    pub imports_coreclr: bool
+    pub imports_mono: bool
+    pub il2cpp_exports: u64
+    pub clr_execution_mode: Option<pe_image.ClrExecutionMode>
+}
+
+/// Aggregated result of `inspect_dotnet_dir`.
+@derive(Eq, Show)
+pub struct DotnetDirReport {
+    pub dir: str
+    pub binaries: Vec<DotnetInfo>
+    pub runtime_configs: Vec<str>
+    pub global_metadata: Vec<str>
+    pub skipped: Vec<(str, str)>
+    pub native_count: u64
+    pub pure_il_count: u64
+    pub mixed_mode_count: u64
+    pub ready_to_run_count: u64
+    pub il2cpp_count: u64
+    pub mono_count: u64
+}
+
+@derive(Copy, Eq)
+priv struct DotnetImportFlags {
+    pub mscoree: bool = false
+    pub hostfxr: bool = false
+    pub coreclr: bool = false
+    pub mono: bool = false
+}
+
+priv fn scan_dotnet_imports(dlls: [pe_image.ImportDll], mut flags: DotnetImportFlags) {
+    for dll in dlls {
+        let d = port_manifest.to_ascii_lower(dll.dll)
+        if d.contains("mscoree") || d.contains("mscoreei") {
+            flags.mscoree = true
+        }
+        if d.contains("hostfxr") {
+            flags.hostfxr = true
+        }
+        if d.contains("coreclr") {
+            flags.coreclr = true
+        }
+        if d.contains("mono-2.0") || d == "mono.dll" || d.contains("monobdwgc") {
+            flags.mono = true
+        }
+    }
+}
+
+/// Check `IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR` on raw PE32 or PE32+ bytes so a non-zero
+/// directory with `size < 72` is reported explicitly as `AuditError.TruncatedClrHeader`
+/// (rather than silently treated as native).
+priv fn check_clr_dir_not_truncated(data: [u8]) fails { AuditError } {
+    if data.len() < 0x40 { return }
+    let .Ok(mz) = try port_bytes.read_u16_le(data, 0) else { return }
+    if mz != 0x5A4Du16 { return }
+    let .Ok(lfanew32) = try port_bytes.read_u32_le(data, 0x3C) else { return }
+    let lfanew = lfanew32.to_u64()
+    if lfanew < 0x40 || lfanew > data.len() || data.len() - lfanew < 26 { return }
+    let .Ok(sig) = try port_bytes.read_u32_le(data, lfanew) else { return }
+    if sig != 0x0000_4550u32 { return }
+    let .Ok(opt_size) = try port_bytes.read_u16_le(data, lfanew + 20) else { return }
+    let opt_off = lfanew + 24
+    let .Ok(magic) = try port_bytes.read_u16_le(data, opt_off) else { return }
+    let dd_rel: u64 = if magic == pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC {
+        112u64
+    } else if magic == pe_image.consts.IMAGE_NT_OPTIONAL_HDR32_MAGIC {
+        96u64
+    } else {
+        return
+    }
+    let clr_idx = pe_image.consts.IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR
+    let need_opt = dd_rel + (clr_idx + 1u64) * 8u64
+    if opt_size.to_u64() < dd_rel || opt_size.to_u64() < need_opt { return }
+    if data.len() - opt_off < need_opt { return }
+    let .Ok(nrva) = try port_bytes.read_u32_le(data, opt_off + dd_rel - 4u64) else { return }
+    if nrva.to_u64() <= clr_idx { return }
+    let dd_off = opt_off + dd_rel + clr_idx * 8u64
+    let .Ok(rva) = try port_bytes.read_u32_le(data, dd_off) else { return }
+    let .Ok(size) = try port_bytes.read_u32_le(data, dd_off + 4u64) else { return }
+    if rva != 0u32 && size < IMAGE_COR20_HEADER_SIZE {
+        fail .TruncatedClrHeader { size }
+    }
+}
+
+/// Check whether `rva` (with `size >= 4`) starts with `"RTR\0"` in `data`.
+/// Supports PE32+ via `pe_image.Pe` and PE32 via bounded raw section-table lookup.
+priv fn check_rtr_signature(pe_opt: Option<pe_image.Pe>, data: [u8], rva: u32, size: u32) -> bool {
+    if rva == 0u32 || size < 4u32 {
+        return false
+    }
+    if pe_opt is .Some(pe) {
+        let .Some(slice) = pe_clamped_slice(pe, rva, 4u64) else { return false }
+        if slice.len() < 4 { return false }
+        return (try port_bytes.read_u32_le(slice, 0)) == .Ok(READYTORUN_SIGNATURE)
+    }
+    // Bounded PE32 RVA-to-file-offset lookup for `ManagedNativeHeader`.
+    let .Some(off) = pe32_rva_to_offset(data, rva) else { return false }
+    if off > data.len() || data.len() - off < 4 { return false }
+    (try port_bytes.read_u32_le(data, off)) == .Ok(READYTORUN_SIGNATURE)
+}
+
+priv fn pe32_rva_to_offset(data: [u8], rva: u32) -> Option<u64> {
+    if data.len() < 0x40 { return .None }
+    let .Ok(lfanew32) = try port_bytes.read_u32_le(data, 0x3C) else { return .None }
+    let lfanew = lfanew32.to_u64()
+    if lfanew < 0x40 || lfanew > data.len() || data.len() - lfanew < 24 { return .None }
+    let .Ok(nsec) = try port_bytes.read_u16_le(data, lfanew + 6) else { return .None }
+    let .Ok(opt_size) = try port_bytes.read_u16_le(data, lfanew + 20) else { return .None }
+    let .Ok(sec_off) = try port_bytes.checked_add_u64(lfanew + 24, opt_size.to_u64()) else { return .None }
+    let .Ok(size_of_hdrs) = try port_bytes.read_u32_le(data, lfanew + 24 + 60) else { return .None }
+    if rva < size_of_hdrs {
+        let o = rva.to_u64()
+        return if o < data.len() { .Some(o) } else { .None }
+    }
+    let stride = pe_image.consts.IMAGE_SIZEOF_SECTION_HEADER
+    for i in 0u64..nsec.to_u64() {
+        let .Ok(sh) = try port_bytes.checked_add_u64(sec_off, i * stride) else { return .None }
+        if sh > data.len() || data.len() - sh < stride { return .None }
+        let .Ok(sec_rva) = try port_bytes.read_u32_le(data, sh + 12) else { return .None }
+        let .Ok(raw_size) = try port_bytes.read_u32_le(data, sh + 16) else { return .None }
+        let .Ok(raw_off) = try port_bytes.read_u32_le(data, sh + 20) else { return .None }
+        if rva >= sec_rva && (rva - sec_rva) < raw_size {
+            let .Ok(o) = try port_bytes.checked_add_u64(raw_off.to_u64(), (rva - sec_rva).to_u64()) else {
+                return .None
+            }
+            if o < data.len() { return .Some(o) }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Inspect a raw PE32 or PE32+ image for ECMA-335 CLR headers, ReadyToRun, Mono,
+/// and IL2CPP markers (completely pure; zero filesystem access).
+pub fn inspect_dotnet(pe_bytes: [u8]) -> DotnetInfo fails { AuditError } {
+    inspect_dotnet_named(pe_bytes, "")?
+}
+
+/// Inspect a raw PE32 or PE32+ image with an explicit `filename` (used for basename
+/// hints such as `GameAssembly.dll` or `mono-2.0-bdwgc.dll` when no CLR header exists).
+pub fn inspect_dotnet_named(pe_bytes: [u8], filename: str) -> DotnetInfo fails { AuditError } {
+    check_clr_dir_not_truncated(pe_bytes)?
+
+    let clr_opt = try {
+        pe_image.inspect_clr_bytes(pe_bytes)?
+    } catch {
+        e => {
+            match e {
+                .TruncatedClrHeader { len } => {
+                    let sz = if len > std.u32.MAX_U64 { std.u32.MAX } else { len.to_u32() }
+                    fail .TruncatedClrHeader { size: sz }
+                }
+                _ => fail .Pe(e)
+            }
+        }
+    }
+
+    let pe_opt: Option<pe_image.Pe> = match (try pe_image.Pe.parse(pe_bytes)) {
+        .Ok(pe) => .Some(pe)
+        .Err(_) => .None
+    }
+    let base_name = basename_view(filename).to_owned()
+    let lower_name = port_manifest.to_ascii_lower(base_name)
+
+    let is_pe32_plus = false
+    let machine: u16 = 0
+    let is_dll = false
+    match pe_image.probe_pe_arch_bytes(pe_bytes) {
+        .Amd64Pe32Plus => {
+            is_pe32_plus = true
+            machine = pe_image.consts.IMAGE_FILE_MACHINE_AMD64
+        }
+        .WrongArch(w) => {
+            is_pe32_plus = w.magic == pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC
+            machine = w.machine
+        }
+        .NotPe => {
+            if clr_opt is .Some(c) {
+                is_pe32_plus = c.is_pe32_plus
+                machine = c.machine
+                is_dll = c.is_dll
+            }
+        }
+    }
+
+    let flags = DotnetImportFlags {}
+    let il2cpp_exports: u64 = 0
+    if pe_opt is .Some(pe) {
+        is_pe32_plus = true
+        machine = pe.headers.machine
+        is_dll = pe.headers.is_dll()
+        if (try pe.imports()) is .Ok(imps) {
+            scan_dotnet_imports(imps, mut flags)
+        }
+        if (try pe.delay_imports()) is .Ok(dimps) {
+            scan_dotnet_imports(dimps, mut flags)
+        }
+        if (try pe.exports()) is .Ok(exps) {
+            for e in exps.entries {
+                if e.name is .Some(n) {
+                    if n.starts_with("il2cpp_") {
+                        il2cpp_exports += 1
+                    }
+                    if n.starts_with("mono_jit_") || n == "mono_domain_assembly_open" {
+                        flags.mono = true
+                    }
+                }
+            }
+        }
+    }
+
+    if clr_opt is .Some(clr) {
+        let h = clr.header
+        if h.cb < IMAGE_COR20_HEADER_SIZE {
+            fail .TruncatedClrHeader { size: h.cb }
+        }
+        is_dll = clr.is_dll
+        let is_il_only = h.is_il_only()
+        let is_32bit_required = h.is_32bit_required()
+        let is_32bit_preferred = h.is_32bit_preferred()
+        let is_strong_name_signed = h.is_strong_name_signed()
+        let has_native_entrypoint = (h.flags & pe_image.consts.COMIMAGE_FLAGS_NATIVE_ENTRYPOINT) != 0u32
+        let has_vtable_fixups = h.has_native_vtable_fixups()
+        let has_managed_native_header = h.is_ready_to_run()
+        let has_rtr_signature = check_rtr_signature(
+            pe_opt,
+            pe_bytes,
+            h.managed_native_header.rva,
+            h.managed_native_header.size,
+        )
+
+        let has_bsjb = false
+        let md_major: u16 = 0
+        let md_minor: u16 = 0
+        let runtime_version: Option<str> = .None
+        let metadata_streams: Vec<str> = []
+        if clr.metadata is .Some(m) {
+            has_bsjb = true
+            md_major = m.major_version
+            md_minor = m.minor_version
+            runtime_version = .Some(truncate_utf8_view(m.version_string, MAX_CLR_VERSION_BYTES).to_owned())
+            metadata_streams = m.streams.clone()
+        }
+
+        let kind: RuntimeKind = if has_managed_native_header || has_rtr_signature {
+            .ReadyToRun
+        } else if !is_il_only || has_vtable_fixups || has_native_entrypoint {
+            .MixedMode
+        } else {
+            .PureIl
+        }
+
+        return DotnetInfo {
+            filename: filename.clone()
+            kind
+            is_pe32_plus
+            machine
+            is_dll
+            has_clr_header: true
+            clr_cb: h.cb
+            clr_major_runtime: h.major_runtime_version
+            clr_minor_runtime: h.minor_runtime_version
+            clr_flags: h.flags
+            is_il_only
+            is_32bit_required
+            is_32bit_preferred
+            is_strong_name_signed
+            has_native_entrypoint
+            has_vtable_fixups
+            has_managed_native_header
+            has_rtr_signature
+            has_bsjb_metadata: has_bsjb
+            metadata_major: md_major
+            metadata_minor: md_minor
+            runtime_version: move runtime_version
+            metadata_streams: move metadata_streams
+            imports_mscoree: flags.mscoree
+            imports_hostfxr: flags.hostfxr
+            imports_coreclr: flags.coreclr
+            imports_mono: flags.mono
+            il2cpp_exports
+            clr_execution_mode: .Some(clr.mode)
+        }
+    }
+
+    let kind: RuntimeKind = if il2cpp_exports > 0 || lower_name == "gameassembly.dll" {
+        .Il2Cpp
+    } else if flags.mono
+        || lower_name.contains("mono-2.0")
+        || lower_name == "mono.dll"
+        || lower_name == "unityplayer.dll"
+    {
+        .Mono
+    } else {
+        .Native
+    }
+
+    DotnetInfo {
+        filename: filename.clone()
+        kind
+        is_pe32_plus
+        machine
+        is_dll
+        has_clr_header: false
+        clr_cb: 0
+        clr_major_runtime: 0
+        clr_minor_runtime: 0
+        clr_flags: 0
+        is_il_only: false
+        is_32bit_required: false
+        is_32bit_preferred: false
+        is_strong_name_signed: false
+        has_native_entrypoint: false
+        has_vtable_fixups: false
+        has_managed_native_header: false
+        has_rtr_signature: false
+        has_bsjb_metadata: false
+        metadata_major: 0
+        metadata_minor: 0
+        runtime_version: .None
+        metadata_streams: []
+        imports_mscoree: flags.mscoree
+        imports_hostfxr: flags.hostfxr
+        imports_coreclr: flags.coreclr
+        imports_mono: flags.mono
+        il2cpp_exports
+        clr_execution_mode: .None
+    }
+}
+
+priv fn walk_dotnet_dir(
+    dir: str,
+    depth: u64,
+    mut pe_files: Vec<str>,
+    mut runtime_configs: Vec<str>,
+    mut global_metadata: Vec<str>,
+) needs { std.sys.Fs } fails { AuditError } {
+    if depth > MAX_WALK_DEPTH { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        e => fail map_io_err(dir, "list directory", e)
+    }
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for ent in entries {
+        if ent.kind is .Symlink | .Other { continue }
+        let p = std.path.join(dir, ent.name)
+        if ent.kind is .Dir {
+            walk_dotnet_dir(p, depth + 1, mut pe_files, mut runtime_configs, mut global_metadata)?
+        } else {
+            let lower = port_manifest.to_ascii_lower(ent.name)
+            if lower.ends_with(".exe") || lower.ends_with(".dll") {
+                pe_files.push(move p)
+            } else if lower.ends_with(".runtimeconfig.json") {
+                runtime_configs.push(move p)
+            } else if lower == "global-metadata.dat" {
+                global_metadata.push(move p)
+            }
+        }
+    }
+}
+
+/// Recursively inspect `.exe`/`.dll` files under `dir` (skipping symlinks to avoid
+/// loops) and collect `.runtimeconfig.json` and `global-metadata.dat` artifacts.
+pub fn inspect_dotnet_dir(dir: str) -> DotnetDirReport needs { std.sys.Fs } fails { AuditError } {
+    if dir.is_empty() || path_contains_nul(dir) {
+        fail .InvalidPath { path: dir.clone(), reason: "empty or contains NUL byte" }
+    }
+    let pe_files: Vec<str> = []
+    let runtime_configs: Vec<str> = []
+    let global_metadata: Vec<str> = []
+    walk_dotnet_dir(dir, 0, mut pe_files, mut runtime_configs, mut global_metadata)?
+    pe_files.sort()
+    dedup_sorted_strs(mut pe_files)
+    runtime_configs.sort()
+    dedup_sorted_strs(mut runtime_configs)
+    global_metadata.sort()
+    dedup_sorted_strs(mut global_metadata)
+
+    let binaries: Vec<DotnetInfo> = Vec.with_capacity(pe_files.len())
+    let skipped: Vec<(str, str)> = []
+    let native_count: u64 = 0
+    let pure_il_count: u64 = 0
+    let mixed_mode_count: u64 = 0
+    let ready_to_run_count: u64 = 0
+    let il2cpp_count: u64 = 0
+    let mono_count: u64 = 0
+
+    for p in pe_files {
+        let data = match (try read_file_bytes(p)) {
+            .Ok(b) => b
+            .Err(e) => {
+                skipped.push((p.clone(), e.to_string()))
+                continue
+            }
+        }
+        match (try inspect_dotnet_named(data, p)) {
+            .Ok(info) => {
+                match info.kind {
+                    .Native => native_count += 1
+                    .PureIl => pure_il_count += 1
+                    .MixedMode => mixed_mode_count += 1
+                    .ReadyToRun => ready_to_run_count += 1
+                    .Il2Cpp => il2cpp_count += 1
+                    .Mono => mono_count += 1
+                }
+                binaries.push(move info)
+            }
+            .Err(e) => {
+                skipped.push((p.clone(), e.to_string()))
+            }
+        }
+    }
+
+    DotnetDirReport {
+        dir: dir.clone()
+        binaries: move binaries
+        runtime_configs: move runtime_configs
+        global_metadata: move global_metadata
+        skipped: move skipped
+        native_count
+        pure_il_count
+        mixed_mode_count
+        ready_to_run_count
+        il2cpp_count
+        mono_count
+    }
+}

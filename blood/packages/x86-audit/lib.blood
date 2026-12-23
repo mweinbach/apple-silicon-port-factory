@@ -1,0 +1,663 @@
+/// Pure-Blood, zero-FFI static x86-64 PE32+ audit toolkit (`x86_audit`).
+///
+/// Shared foundations live here:
+/// - `AuditError`: typed error union with `std.Show`
+/// - `InsnDecoder` + `MiniDecoder`: pluggable x86-64 decoder abstraction so a future
+///   full-ISA decoder (such as `x86-decode-zydis`) drops in without changing callers
+/// - `DecodeSummary` and `decode_range_with`: honest, bounded decode/resync loop
+/// - Shared overflow-checked range math, bounded ASCII/UTF-16LE/path helpers,
+///   PE executable code-range collection, and filesystem helpers (`needs { std.sys.Fs }`)
+/// - `PeAuditReport` and `audit_pe_bytes`: high-level single-PE audit aggregation
+namespace x86_audit
+
+/// Canonical backend identifier reported by `MiniDecoder` (`x86-decode-mini`).
+pub const DECODE_BACKEND_MINI: str = "x86-decode-mini"
+
+/// Maximum directory recursion depth used by `*_dir` helpers to bound traversal.
+pub const MAX_WALK_DEPTH: u64 = 16
+
+/// Return the default decoder backend name (`"x86-decode-mini"`).
+///
+/// Note: `x86-decode-mini` covers baseline 1-byte and `0x0F` 2-byte x86-64 plus
+/// core SSE/SSE2 instructions. It does NOT decode `0x0F 0x38`/`0x0F 0x3A`, x87
+/// (`0xD8..=0xDF`), VEX/AVX (`0xC4`/`0xC5`), or EVEX/AVX-512 (`0x62`). Callers
+/// always observe undecoded bytes honestly via `undecoded_bytes` and `unknown_opcodes`.
+pub fn decode_backend_name() -> str {
+    DECODE_BACKEND_MINI
+}
+
+// -----------------------------------------------------------------------------
+// Typed errors
+// -----------------------------------------------------------------------------
+
+/// Typed failure returned by `x86_audit` routines.
+@derive(Eq)
+pub enum AuditError {
+    /// Failure while parsing a PE or CLR structure via `pe_image`.
+    Pe(pe_image.PeError)
+    /// Bounds, alignment, encoding, or overflow failure via `port_bytes`.
+    Bytes(port_bytes.BytesError)
+    /// Failure while decoding or validating an `.aot` image via `aot_format`.
+    Aot(aot_format.AotError)
+    /// `IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR` or `IMAGE_COR20_HEADER.cb` is shorter than 72 bytes.
+    TruncatedClrHeader { size: u32 }
+    /// ECMA-335 CLR metadata root is truncated or lacks the `"BSJB"` signature.
+    InvalidClrMetadata { reason: str }
+    /// Integer overflow while computing a counter, RVA, or byte range.
+    Overflow { context: str }
+    /// Supplied path is empty, contains an embedded NUL byte, or is otherwise invalid.
+    InvalidPath { path: str, reason: str }
+    /// Filesystem I/O failure (`needs { std.sys.Fs }`).
+    Io { path: str, message: str }
+}
+
+/// Format an `AuditError` as a concise human-readable diagnostic string.
+pub fn AuditError.to_string(err: AuditError) -> str {
+    match err {
+        .Pe(e) => "PE error: ${e.to_string()}"
+        .Bytes(e) => {
+            let b = std.text.Builder.new()
+            b.push_str("bytes error: ")
+            b.push_show(e)
+            b.finish()
+        }
+        .Aot(e) => {
+            let b = std.text.Builder.new()
+            b.push_str("AOT error: ")
+            b.push_show(e)
+            b.finish()
+        }
+        .TruncatedClrHeader { size } => {
+            "truncated CLR header ($size < 72 bytes)"
+        }
+        .InvalidClrMetadata { reason } => {
+            "invalid CLR metadata: $reason"
+        }
+        .Overflow { context } => {
+            "integer overflow in $context"
+        }
+        .InvalidPath { path, reason } => {
+            "invalid path '$path': $reason"
+        }
+        .Io { path, message } => {
+            if path.is_empty() { "I/O error: $message" } else { "$path: $message" }
+        }
+    }
+}
+
+impl std.Show for AuditError {
+    fn show(x: AuditError, mut s: str) {
+        s.push(x.to_string())
+    }
+}
+
+priv fn io_kind_label(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid argument"
+        .NotEmpty => "directory not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "unexpected EOF"
+        .WouldBlock => "would block"
+        .Other { code } => "OS error $code"
+    }
+}
+
+priv fn map_io_err(path: str, action: str, err: std.sys.IoError) -> AuditError {
+    .Io { path: path.clone(), message: "$action: ${io_kind_label(err.kind)}" }
+}
+
+// -----------------------------------------------------------------------------
+// Pluggable x86-64 instruction decoder abstraction
+// -----------------------------------------------------------------------------
+
+/// Backend-independent failure category from `InsnDecoder.decode_one`.
+@derive(Copy, Eq, Hash, Show)
+pub enum DecodeFailure {
+    /// Input byte slice was empty.
+    Empty
+    /// Fewer bytes remained than the instruction requires.
+    Truncated
+    /// Instruction encoding exceeded the architectural 15-byte x86-64 limit.
+    TooLong
+    /// Opcode or prefix/escape combination is not implemented by this decoder backend.
+    UnsupportedOpcode { opcode: u8, opcode2: u8, has_0f: bool }
+    /// Encoding violated an architectural constraint (e.g. invalid `ModRM` or `LOCK`).
+    InvalidEncoding
+}
+
+/// Pluggable single-instruction x86-64 decoder interface.
+///
+/// Implementations borrow `Self` immutably and remain completely pure. A future
+/// full-ISA backend (such as `x86-decode-zydis`) implements this trait and plugs
+/// into `scan_code_bytes_with`, `scan_pe_with`, `audit_runtime_pe_with`,
+/// `audit_anticheat_pe_with`, and `audit_pe_bytes_with` with zero caller changes.
+pub trait InsnDecoder {
+    /// Short, stable backend identifier recorded on every audit report.
+    fn backend_name(dec: Self) -> str
+
+    /// Decode a single x86-64 instruction at `bytes[0]` located at virtual address `rip`.
+    fn decode_one(dec: Self, bytes: [u8], rip: u64) -> x86_ir.DecodedInsn fails { DecodeFailure }
+}
+
+/// Default `InsnDecoder` backed by pure-Blood `x86_decode_mini.decode`.
+@derive(Copy, Default, Eq, Show)
+pub struct MiniDecoder {}
+
+/// Construct the default `MiniDecoder`.
+pub fn MiniDecoder.new() -> MiniDecoder {
+    MiniDecoder {}
+}
+
+priv fn map_mini_decode_err(err: x86_decode_mini.DecodeError) -> DecodeFailure {
+    match err {
+        .Empty => .Empty
+        .Truncated { .. } => .Truncated
+        .TooLong { .. } => .TooLong
+        .UnsupportedOpcode { opcode, opcode2, has_0f, .. } => {
+            .UnsupportedOpcode { opcode, opcode2, has_0f }
+        }
+        .InvalidModRm { .. } | .InvalidLock { .. } => .InvalidEncoding
+    }
+}
+
+impl InsnDecoder for MiniDecoder {
+    fn backend_name(_dec: MiniDecoder) -> str {
+        DECODE_BACKEND_MINI
+    }
+
+    fn decode_one(_dec: MiniDecoder, bytes: [u8], rip: u64) -> x86_ir.DecodedInsn fails { DecodeFailure } {
+        let ins = try {
+            x86_decode_mini.decode(bytes, rip)?
+        } catch {
+            e => fail map_mini_decode_err(e)
+        }
+        if !ins.is_valid() {
+            fail .InvalidEncoding
+        }
+        ins
+    }
+}
+
+/// Honest accounting of decoded versus undecoded bytes produced by a scan pass.
+@derive(Eq, Show)
+pub struct DecodeSummary {
+    pub decode_backend: str = DECODE_BACKEND_MINI
+    pub decoded_insns: u64 = 0
+    pub decoded_bytes: u64 = 0
+    pub undecoded_bytes: u64 = 0
+    pub unknown_opcodes: u64 = 0
+    pub total_bytes_scanned: u64 = 0
+    pub truncated_by_limit: bool = false
+}
+
+/// Create a zeroed `DecodeSummary` labeled with `backend`.
+pub fn DecodeSummary.for_backend(backend: str) -> DecodeSummary {
+    DecodeSummary { decode_backend: backend.clone() }
+}
+
+/// Decode every instruction in a single contiguous byte slice `[base_rip, base_rip + bytes.len())`.
+///
+/// On decode failure (or if a custom decoder yields `len == 0`, `len > remaining`, or
+/// `!ins.is_valid()`), increments `unknown_opcodes` and `undecoded_bytes`, invokes
+/// `on_step(offset, .None)`, and advances by exactly 1 byte bounded by `bytes.len()`.
+/// Callers invoking this once per `.pdata` `RUNTIME_FUNCTION` (or executable section)
+/// resync cleanly at every range boundary.
+pub fn decode_range_with<D: InsnDecoder>(
+    dec: D,
+    bytes: [u8],
+    base_rip: u64,
+    mut summary: DecodeSummary,
+    on_step: (u64, Option<x86_ir.DecodedInsn>) -> (),
+) {
+    let total = bytes.len()
+    let pos: u64 = 0
+    while pos < total {
+        let rip = std.u64.wrapping_add(base_rip, pos)
+        let rem = total - pos
+        let win_len = std.num.min(rem, x86_decode_mini.MAX_INSN_LEN)
+        let window = bytes[pos..pos + win_len]
+        match (try dec.decode_one(window, rip)) {
+            .Ok(ins) => {
+                let ilen = ins.len.to_u64()
+                if ins.is_valid() && ilen > 0 && ilen <= rem {
+                    summary.decoded_insns = std.u64.saturating_add(summary.decoded_insns, 1)
+                    summary.decoded_bytes = std.u64.saturating_add(summary.decoded_bytes, ilen)
+                    on_step(pos, .Some(move ins))
+                    pos += ilen
+                } else {
+                    summary.unknown_opcodes = std.u64.saturating_add(summary.unknown_opcodes, 1)
+                    summary.undecoded_bytes = std.u64.saturating_add(summary.undecoded_bytes, 1)
+                    on_step(pos, .None)
+                    pos += 1
+                }
+            }
+            .Err(_) => {
+                summary.unknown_opcodes = std.u64.saturating_add(summary.unknown_opcodes, 1)
+                summary.undecoded_bytes = std.u64.saturating_add(summary.undecoded_bytes, 1)
+                on_step(pos, .None)
+                pos += 1
+            }
+        }
+    }
+    summary.total_bytes_scanned = std.u64.saturating_add(summary.total_bytes_scanned, total)
+}
+
+// -----------------------------------------------------------------------------
+// Overflow-checked range math and bounded text/path helpers
+// -----------------------------------------------------------------------------
+
+/// Checked `a + b` returning `AuditError.Overflow` on wrap.
+pub fn checked_add_u64(a: u64, b: u64, context: str) -> u64 fails { AuditError } {
+    try { port_bytes.checked_add_u64(a, b)? } catch {
+        _ => fail .Overflow { context: context.clone() }
+    }
+}
+
+/// Checked `a + b` for `u32` returning `AuditError.Overflow` on wrap.
+pub fn checked_add_u32(a: u32, b: u32, context: str) -> u32 fails { AuditError } {
+    try { port_bytes.checked_add_u32(a, b)? } catch {
+        _ => fail .Overflow { context: context.clone() }
+    }
+}
+
+/// Checked `[offset, offset + len)` against `total` via `port_bytes.checked_range`.
+pub fn checked_subrange(offset: u64, len: u64, total: u64) -> (u64, u64) fails { AuditError } {
+    try { port_bytes.checked_range(offset, len, total)? } catch {
+        e => fail .Bytes(e)
+    }
+}
+
+/// Compare two `u32` values ascending.
+pub fn cmp_u32(a: u32, b: u32) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Read up to `max_bytes` starting at `offset`, stopping before the first NUL byte,
+/// and decode lossily as UTF-8 (replacing invalid sequences with U+FFFD; never panics
+/// on UTF-8 boundaries).
+pub fn read_bounded_utf8_lossy(data: [u8], offset: u64, max_bytes: u64) -> str fails { AuditError } {
+    if offset > data.len() {
+        fail .Bytes(.OutOfBounds)
+    }
+    let avail = std.num.min(data.len() - offset, max_bytes)
+    let raw = data[offset..offset + avail]
+    let nul = std.bytes.find_byte(raw, 0, raw.len(), 0u8)
+    std.text.from_utf8_lossy(raw[0..nul])
+}
+
+/// Read up to `max_bytes` of NUL-terminated UTF-16LE starting at `offset`, stopping at
+/// the first `0x0000` code unit or the largest even byte count within `max_bytes`.
+/// Reuses `port_bytes.decode_utf16_le_lossy`.
+pub fn read_bounded_utf16_le_lossy(data: [u8], offset: u64, max_bytes: u64) -> str fails { AuditError } {
+    if offset > data.len() {
+        fail .Bytes(.OutOfBounds)
+    }
+    let avail = std.num.min(data.len() - offset, max_bytes)
+    let even = avail & (std.u64.MAX ^ 1u64)
+    let raw = data[offset..offset + even]
+    let end: u64 = 0
+    while end < even {
+        if std.bytes.load_u16_le(raw, end) == 0u16 {
+            break
+        }
+        end += 2
+    }
+    try { port_bytes.decode_utf16_le_lossy(raw[0..end])? } catch {
+        e => fail .Bytes(e)
+    }
+}
+
+/// Truncate a UTF-8 `str` to at most `max_bytes` bytes without splitting a scalar value.
+pub fn truncate_utf8_view(s: str, max_bytes: u64) -> view str from { s } {
+    if s.len() <= max_bytes {
+        return s[0..s.len()]
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    s[0..cut]
+}
+
+/// Return the ASCII-lowercased basename of `path`, handling both `/` and `\` separators
+/// (never slices mid-UTF-8 because `/` and `\` are single-byte ASCII).
+pub fn basename_view(path: str) -> view str from { path } {
+    let n = path.len()
+    let end = n
+    while end > 0 && (path.byte(end - 1) == '/' || path.byte(end - 1) == '\\') {
+        end -= 1
+    }
+    let start: u64 = 0
+    for i in 0u64..end {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            start = i + 1
+        }
+    }
+    path[start..end]
+}
+
+/// Return `true` when `s` contains an embedded NUL byte.
+pub fn path_contains_nul(s: str) -> bool {
+    std.text.find_byte_in(s, 0, s.len(), 0u8) < s.len()
+}
+
+/// Deduplicate an already-sorted `Vec<str>` in place.
+priv fn dedup_sorted_strs(mut xs: Vec<str>) {
+    if xs.len() <= 1 { return }
+    let write: u64 = 1
+    for read in 1u64..xs.len() {
+        if xs[read] != xs[write - 1] {
+            if write != read {
+                xs[write] = xs[read].clone()
+            }
+            write += 1
+        }
+    }
+    xs.truncate(write)
+}
+
+/// Read a file from `std.sys.Fs` as raw bytes, rejecting empty/NUL paths cleanly.
+priv fn read_file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { AuditError } {
+    if path.is_empty() || path_contains_nul(path) {
+        fail .InvalidPath { path: path.clone(), reason: "empty or contains NUL byte" }
+    }
+    try { std.sys.Fs.read(path)? } catch {
+        e => fail map_io_err(path, "read", e)
+    }
+}
+
+/// Parse a PE32+ file buffer, mapping `pe_image.PeError` into `AuditError.Pe`.
+priv fn parse_pe32_plus(pe_bytes: [u8]) -> pe_image.Pe from { pe_bytes } fails { AuditError } {
+    try { pe_image.Pe.parse(pe_bytes)? } catch {
+        e => fail .Pe(e)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Shared PE32+ code-range collection (`.pdata` preferred, exec-section fallback)
+// -----------------------------------------------------------------------------
+
+/// A sorted, non-overlapping RVA half-open range `[begin_rva, end_rva)` (`end_rva > begin_rva`).
+@derive(Copy, Eq, Show)
+pub struct CodeRange {
+    pub begin_rva: u32
+    pub end_rva: u32
+}
+
+/// Collect sorted, clamped, non-overlapping executable code ranges from `pe`.
+///
+/// Prefers `.pdata` `RUNTIME_FUNCTION` ranges (kept as separate entries so callers
+/// resync cleanly at each function boundary); falls back to executable sections
+/// (`IMAGE_SCN_MEM_EXECUTE`) when `.pdata` is absent or empty. Returns
+/// `(ranges, used_pdata, raw_pdata_count)`.
+pub fn collect_code_ranges(pe: pe_image.Pe) -> (Vec<CodeRange>, bool, u64) {
+    let pdata: Vec<pe_image.RuntimeFunction> = match (try pe.runtime_functions()) {
+        .Ok(v) => v
+        .Err(_) => []
+    }
+    let raw_pdata_count = pdata.len()
+    let raw: Vec<CodeRange> = []
+    let used_pdata = false
+
+    if !pdata.is_empty() {
+        raw.reserve(pdata.len())
+        for rf in pdata {
+            if rf.end_rva > rf.begin_rva {
+                let end = if pe.headers.size_of_image > 0 {
+                    std.num.min(rf.end_rva, pe.headers.size_of_image)
+                } else {
+                    rf.end_rva
+                }
+                if end > rf.begin_rva {
+                    raw.push(CodeRange { begin_rva: rf.begin_rva, end_rva: end })
+                }
+            }
+        }
+        used_pdata = !raw.is_empty()
+    }
+
+    if !used_pdata {
+        for sec in pe.sections {
+            if sec.is_exec() && sec.raw_size > 0 {
+                let span = std.num.min(sec.raw_size, sec.mem_size())
+                if span == 0 { continue }
+                let end = std.u32.saturating_add(sec.rva, span)
+                if pe.headers.size_of_image > 0 {
+                    end = std.num.min(end, pe.headers.size_of_image)
+                }
+                if end > sec.rva {
+                    raw.push(CodeRange { begin_rva: sec.rva, end_rva: end })
+                }
+            }
+        }
+    }
+
+    raw.sort_unstable_by { a, b =>
+        let c = cmp_u32(a.begin_rva, b.begin_rva)
+        factory_catalogs.then_cmp(c, cmp_u32(a.end_rva, b.end_rva))
+    }
+
+    // Clamp overlapping entries without merging distinct functions so decoders resync
+    // cleanly at every `.pdata` function start.
+    let out: Vec<CodeRange> = Vec.with_capacity(raw.len())
+    let last_end: u32 = 0
+    for r in raw {
+        let start = std.num.max(r.begin_rva, last_end)
+        if r.end_rva <= start { continue }
+        last_end = r.end_rva
+        out.push(CodeRange { begin_rva: start, end_rva: r.end_rva })
+    }
+    (out, used_pdata, raw_pdata_count)
+}
+
+/// Borrow the contiguous file-backed bytes for `[rva, rva + req_len)` inside `pe`,
+/// clamping safely to the owning section's `raw_size` and the backing buffer length.
+/// Returns `.None` when `rva` itself is unmapped or inside a zero-filled tail.
+priv fn pe_clamped_slice(pe: pe_image.Pe, rva: u32, req_len: u64) -> Option<[u8]> from { pe } {
+    if req_len == 0 {
+        return .Some(pe.data()[0..0])
+    }
+    let .Some(off) = pe.rva_to_offset(rva) else { return .None }
+    let data = pe.data()
+    if off >= data.len() { return .None }
+    let max_len = std.num.min(req_len, data.len() - off)
+    if pe.layout() is .File {
+        if rva < pe.headers.size_of_headers {
+            max_len = std.num.min(max_len, (pe.headers.size_of_headers - rva).to_u64())
+        } else if pe.section_for_rva(rva) is .Some(sec) {
+            let delta = rva - sec.rva
+            if delta >= sec.raw_size { return .None }
+            max_len = std.num.min(max_len, (sec.raw_size - delta).to_u64())
+        } else {
+            return .None
+        }
+    }
+    if max_len == 0 { return .None }
+    .Some(data[off..off + max_len])
+}
+
+/// Convert `x86_ir.DecodedInsn` into `factory_catalogs.ops_db.InstructionShape`
+/// so callers can classify decoded instructions via `OpsIndex.classify`.
+pub fn insn_to_shape(ins: x86_ir.DecodedInsn) -> factory_catalogs.ops_db.InstructionShape {
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    factory_catalogs.ops_db.InstructionShape {
+        mnemonic: ins.mnemonic.to_name()
+        has_lock_prefix: ins.is_lock()
+        op_count: ins.op_count
+        op0_is_mm: ins.op_count >= 1u8 && op0.kind == .Reg && op0.reg.is_mm()
+        op1_is_mm: ins.op_count >= 2u8 && op1.kind == .Reg && op1.reg.is_mm()
+        op0_kind: map_op_kind(op0.kind)
+        op1_kind: map_op_kind(op1.kind)
+    }
+}
+
+priv fn map_op_kind(k: x86_ir.OpKind) -> factory_catalogs.ops_db.OperandKind {
+    match k {
+        .Reg => .Register
+        .Mem => .Memory
+        .Imm => .Immediate
+        .None | .NearBranch | .FarBranch => .Other
+    }
+}
+
+/// Compute `floor(num * 10_000 / denom)` in basis points (`0..=10_000`) without `u64`
+/// overflow. Returns `0` when `denom == 0`.
+pub fn ratio_bps(num: u64, denom: u64) -> u32 {
+    if denom == 0 || num == 0 {
+        return 0u32
+    }
+    if num >= denom {
+        return 10000u32
+    }
+    if num <= std.u64.MAX / 10000u64 {
+        return ((num * 10000u64) / denom).to_u32()
+    }
+    let scaled = denom / 10000u64
+    if scaled == 0 {
+        return 10000u32
+    }
+    let q = num / scaled
+    if q > 10000u64 { 10000u32 } else { q.to_u32() }
+}
+
+/// Compute `num * 100.0 / denom`, returning `0.0` when `denom == 0`.
+pub fn ratio_pct(num: u64, denom: u64) -> f64 {
+    if denom == 0 || num == 0 {
+        return 0.0
+    }
+    let pct = (num.to_f64() * 100.0) / denom.to_f64()
+    if pct > 100.0 { 100.0 } else { pct }
+}
+
+// -----------------------------------------------------------------------------
+// High-level single-PE audit aggregation (pure subset of `audit_game.rs`)
+// -----------------------------------------------------------------------------
+
+/// Overall static readiness level for a single audited PE32+ binary.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum ReadinessLevel {
+    Ready
+    NeedsWork
+    Blocked
+}
+
+pub fn ReadinessLevel.as_str(level: ReadinessLevel) -> str {
+    match level {
+        .Ready => "READY"
+        .NeedsWork => "NEEDS_WORK"
+        .Blocked => "BLOCKED"
+    }
+}
+
+/// Summary of one detected middleware family (from `port_manifest.middleware`).
+@derive(Eq, Show)
+pub struct MiddlewareHit {
+    pub family_id: str
+    pub display_name: str
+    pub version: str
+    pub default_mode: str
+    pub matched_dlls: Vec<str>
+}
+
+/// Combined single-PE static audit report (`.NET`, anti-cheat, scan, ISA coverage,
+/// runtime hazards, and detected middleware — zero GPU/shader/subprocess work).
+pub struct PeAuditReport {
+    pub filename: str
+    pub readiness: ReadinessLevel
+    pub blockers: Vec<str>
+    pub dotnet: DotnetInfo
+    pub anticheat: AnticheatReport
+    pub scan: ScanReport
+    pub isa_coverage: IsaCoverageReport
+    pub runtime: RuntimeAuditReport
+    pub middleware: Vec<MiddlewareHit>
+}
+
+/// Run the combined pure static audit on a PE32+ buffer using `MiniDecoder`.
+pub fn audit_pe_bytes(
+    pe_bytes: [u8],
+    filename: str,
+    idx: factory_catalogs.ops_db.OpsIndex,
+) -> PeAuditReport fails { AuditError } {
+    audit_pe_bytes_with(MiniDecoder.new(), pe_bytes, filename, idx, ScanOptions {})?
+}
+
+/// Run the combined pure static audit on a PE32+ buffer using a custom `InsnDecoder`.
+pub fn audit_pe_bytes_with<D: InsnDecoder>(
+    dec: D,
+    pe_bytes: [u8],
+    filename: str,
+    idx: factory_catalogs.ops_db.OpsIndex,
+    opts: ScanOptions,
+) -> PeAuditReport fails { AuditError } {
+    let pe = parse_pe32_plus(pe_bytes)?
+    let dotnet = inspect_dotnet_named(pe_bytes, filename)?
+    let anticheat = audit_anticheat_parsed(dec, pe, filename)
+    let scan = scan_pe_parsed(dec, pe, idx, opts)
+    let isa_coverage = compute_isa_coverage(scan, idx)
+    let runtime = audit_runtime_parsed(dec, pe, filename, DEFAULT_MAX_SAMPLE_RVAS)
+
+    let dll_set: Set<str> = Set.new()
+    let base_name = basename_view(filename).to_owned()
+    if !base_name.is_empty() {
+        let _ = dll_set.insert(port_manifest.to_ascii_lower(base_name))
+    }
+    if (try pe.imports()) is .Ok(imps) {
+        for imp in imps {
+            let _ = dll_set.insert(port_manifest.normalize_dll_name(imp.dll))
+        }
+    }
+    if (try pe.delay_imports()) is .Ok(dimps) {
+        for imp in dimps {
+            let _ = dll_set.insert(port_manifest.normalize_dll_name(imp.dll))
+        }
+    }
+    let dll_list = port_manifest.sorted_set_items(dll_set)
+    let detected = port_manifest.middleware.detect_middleware_from_dlls(dll_list)
+    let middleware: Vec<MiddlewareHit> = Vec.with_capacity(detected.len())
+    for d in detected {
+        middleware.push(MiddlewareHit {
+            family_id: d.family.id.clone()
+            display_name: d.family.display_name.clone()
+            version: d.version.version.clone()
+            default_mode: d.family.default_mode.as_str()
+            matched_dlls: d.matched_dlls.clone()
+        })
+    }
+
+    let blockers: Vec<str> = []
+    if anticheat.severity is .Blocking {
+        blockers.push("blocking anti-cheat indicator detected")
+    } else if anticheat.severity is .KernelDriver {
+        blockers.push("kernel-mode anti-cheat driver or service dependency detected")
+    }
+    let readiness: ReadinessLevel = if !blockers.is_empty() {
+        .Blocked
+    } else if anticheat.severity is .Advisory
+        || isa_coverage.unmapped_insns > 0
+        || isa_coverage.generic_interp_insns > 0
+        || scan.undecoded_bytes > 0
+        || !runtime.findings.is_empty()
+    {
+        .NeedsWork
+    } else {
+        .Ready
+    }
+
+    PeAuditReport {
+        filename: filename.clone()
+        readiness
+        blockers: move blockers
+        dotnet: move dotnet
+        anticheat: move anticheat
+        scan: move scan
+        isa_coverage: move isa_coverage
+        runtime: move runtime
+        middleware: move middleware
+    }
+}

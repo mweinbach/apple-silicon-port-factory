@@ -1,0 +1,456 @@
+/// Pure ISA and AOT coverage reporting plus plain-text and TSV formatters.
+///
+/// Mirrors the pure static coverage rollups of `isa_coverage.rs` and
+/// `aot_coverage.rs`, reusing `pe_image`, `factory_catalogs.ops_db.OpsIndex`,
+/// and `aot_format.DecodedImage`.
+namespace x86_audit
+
+/// Default maximum number of uncovered `.pdata` function RVAs retained in `AotCoverageReport`.
+pub const DEFAULT_MAX_UNCOVERED_RVAS: u64 = 256
+
+/// ISA coverage entry for one `TranslationTier`.
+@derive(Copy, Eq, Show)
+pub struct TierCoverage {
+    pub tier: factory_catalogs.ops_db.TranslationTier
+    pub count: u64
+    /// Basis points (`0..=10_000`) relative to `total_decoded_insns` (`0` when denominator is `0`).
+    pub share_bps: u32
+    /// Percentage (`0.0..=100.0`) relative to `total_decoded_insns` (`0.0` when denominator is `0`).
+    pub share_pct: f64
+}
+
+/// ISA coverage entry for one `OpCategory`.
+@derive(Copy, Eq, Show)
+pub struct CategoryCoverage {
+    pub category: factory_catalogs.ops_db.OpCategory
+    pub count: u64
+    /// Basis points (`0..=10_000`) relative to `total_decoded_insns` (`0` when denominator is `0`).
+    pub share_bps: u32
+    /// Percentage (`0.0..=100.0`) relative to `total_decoded_insns` (`0.0` when denominator is `0`).
+    pub share_pct: f64
+}
+
+/// Static ISA coverage rollup derived from a `ScanReport` and `OpsIndex`.
+pub struct IsaCoverageReport {
+    pub decode_backend: str
+    pub total_decoded_insns: u64
+    /// `total_decoded_insns - trap_boundary_insns`.
+    pub active_insns: u64
+    pub jit_arm64_insns: u64
+    pub fast_interp_insns: u64
+    pub generic_interp_insns: u64
+    pub trap_boundary_insns: u64
+    pub unmapped_insns: u64
+    pub undecoded_bytes: u64
+    pub unknown_opcodes: u64
+    /// `jit_arm64_insns / active_insns` in basis points (`0` when `active_insns == 0`).
+    pub jit_coverage_bps: u32
+    pub jit_coverage_pct: f64
+    /// `(total_decoded_insns - unmapped_insns) / total_decoded_insns` in basis points (`0` when `0`).
+    pub mapped_coverage_bps: u32
+    pub mapped_coverage_pct: f64
+    /// All four `TranslationTier` buckets in canonical order.
+    pub by_tier: Vec<TierCoverage>
+    /// Non-zero `OpCategory` buckets sorted descending by count then ascending by name.
+    pub by_category: Vec<CategoryCoverage>
+    /// Unmapped and `GenericInterp` mnemonics sorted descending by count then ascending by name.
+    pub unimplemented_mnemonics: Vec<MnemonicCount>
+}
+
+/// Static `.pdata` function coverage comparing a PE32+ image against an `aot_format.DecodedImage`.
+pub struct AotCoverageReport {
+    pub aot_name: str
+    pub pe_image_base: u64
+    pub aot_image_base: u64
+    pub image_base_matches: bool
+    pub aot_blocks_count: u64
+    pub total_functions: u64
+    pub covered_functions: u64
+    pub uncovered_total: u64
+    pub total_pdata_bytes: u64
+    pub covered_bytes: u64
+    /// `covered_functions / total_functions` in basis points (`0` when `total_functions == 0`).
+    pub coverage_bps: u32
+    pub coverage_pct: f64
+    /// `covered_bytes / total_pdata_bytes` in basis points (`0` when `total_pdata_bytes == 0`).
+    pub byte_coverage_bps: u32
+    pub byte_coverage_pct: f64
+    /// Sorted (ascending) uncovered `.pdata` function entry RVAs, capped at `max_uncovered`.
+    pub uncovered_function_rvas: Vec<u32>
+    pub uncovered_truncated: bool
+}
+
+/// Compute per-tier, per-category, and unimplemented-mnemonic ISA coverage from `scan`
+/// using `idx` (completely pure; all zero denominators safely return `0` bps / `0.0%`).
+///
+/// When `scan.by_record` is populated, record IDs are looked up in `idx` first so
+/// operand-shape disambiguation (`LOCK`, MMX, `mov`, `imul`, `movsd`) performed during
+/// scanning is preserved while still honoring `idx`. Otherwise `scan.mnemonic_counts`
+/// is classified directly via `idx.classify`.
+pub fn compute_isa_coverage(
+    scan: ScanReport,
+    idx: factory_catalogs.ops_db.OpsIndex,
+) -> IsaCoverageReport {
+    let tier_counts: [u64; 4] = [0; 4]
+    let cat_counts: [u64; 24] = [0; 24]
+    let unmapped_insns: u64 = 0
+    let unimpl_map: Map<str, u64> = Map.new()
+
+    if !scan.by_record.is_empty() || !scan.unmapped_mnemonics.is_empty() {
+        for pair in scan.by_record {
+            let id = pair.0
+            let cnt = pair.1
+            if idx.id_index(id) is .Some(ri) {
+                let rec = idx.records[ri]
+                let ti = tier_to_idx(rec.tier)
+                tier_counts[ti] = std.u64.saturating_add(tier_counts[ti], cnt)
+                let ci = cat_to_idx(rec.category)
+                cat_counts[ci] = std.u64.saturating_add(cat_counts[ci], cnt)
+            } else {
+                unmapped_insns = std.u64.saturating_add(unmapped_insns, cnt)
+                let prev = unimpl_map.get_cloned_str(id) ?? 0u64
+                unimpl_map.insert(port_manifest.to_ascii_lower(id), std.u64.saturating_add(prev, cnt))
+            }
+        }
+        for um in scan.unmapped_mnemonics {
+            if idx.lookup_mnemonic(um.mnemonic) is .Some(rec) {
+                let ti = tier_to_idx(rec.tier)
+                tier_counts[ti] = std.u64.saturating_add(tier_counts[ti], um.count)
+                let ci = cat_to_idx(rec.category)
+                cat_counts[ci] = std.u64.saturating_add(cat_counts[ci], um.count)
+                if rec.tier is .GenericInterp {
+                    let prev = unimpl_map.get_cloned_str(um.mnemonic) ?? 0u64
+                    unimpl_map.insert(um.mnemonic.clone(), std.u64.saturating_add(prev, um.count))
+                }
+            } else {
+                unmapped_insns = std.u64.saturating_add(unmapped_insns, um.count)
+                let prev = unimpl_map.get_cloned_str(um.mnemonic) ?? 0u64
+                unimpl_map.insert(um.mnemonic.clone(), std.u64.saturating_add(prev, um.count))
+            }
+        }
+        for gm in scan.generic_interp_mnemonics {
+            if !unimpl_map.contains_str(gm.mnemonic) {
+                unimpl_map.insert(gm.mnemonic.clone(), gm.count)
+            }
+        }
+    } else {
+        for mc in scan.mnemonic_counts {
+            let shape = factory_catalogs.ops_db.InstructionShape { mnemonic: mc.mnemonic.clone() }
+            match idx.classify(shape) {
+                .Some(rec) => {
+                    let ti = tier_to_idx(rec.tier)
+                    tier_counts[ti] = std.u64.saturating_add(tier_counts[ti], mc.count)
+                    let ci = cat_to_idx(rec.category)
+                    cat_counts[ci] = std.u64.saturating_add(cat_counts[ci], mc.count)
+                    if rec.tier is .GenericInterp {
+                        let prev = unimpl_map.get_cloned_str(mc.mnemonic) ?? 0u64
+                        unimpl_map.insert(mc.mnemonic.clone(), std.u64.saturating_add(prev, mc.count))
+                    }
+                }
+                .None => {
+                    unmapped_insns = std.u64.saturating_add(unmapped_insns, mc.count)
+                    let prev = unimpl_map.get_cloned_str(mc.mnemonic) ?? 0u64
+                    unimpl_map.insert(mc.mnemonic.clone(), std.u64.saturating_add(prev, mc.count))
+                }
+            }
+        }
+    }
+
+    let jit_arm64_insns = tier_counts[0]
+    let fast_interp_insns = tier_counts[1]
+    let generic_interp_insns = tier_counts[2]
+    let trap_boundary_insns = tier_counts[3]
+    let mapped_insns = std.u64.saturating_add(
+        std.u64.saturating_add(jit_arm64_insns, fast_interp_insns),
+        std.u64.saturating_add(generic_interp_insns, trap_boundary_insns),
+    )
+    let total_decoded_insns = std.u64.saturating_add(mapped_insns, unmapped_insns)
+    let active_insns = std.u64.saturating_sub(total_decoded_insns, trap_boundary_insns)
+
+    let by_tier: Vec<TierCoverage> = Vec.with_capacity(4)
+    for i in 0u64..4 {
+        let c = tier_counts[i]
+        by_tier.push(TierCoverage {
+            tier: idx_to_tier(i)
+            count: c
+            share_bps: ratio_bps(c, total_decoded_insns)
+            share_pct: ratio_pct(c, total_decoded_insns)
+        })
+    }
+
+    let by_category: Vec<CategoryCoverage> = []
+    for i in 0u64..24 {
+        let c = cat_counts[i]
+        if c > 0 {
+            by_category.push(CategoryCoverage {
+                category: idx_to_cat(i)
+                count: c
+                share_bps: ratio_bps(c, total_decoded_insns)
+                share_pct: ratio_pct(c, total_decoded_insns)
+            })
+        }
+    }
+    by_category.sort_by { a, b =>
+        let by_cnt = factory_catalogs.cmp_u64(b.count, a.count)
+        factory_catalogs.then_cmp(by_cnt, std.text.cmp(a.category.as_str(), b.category.as_str()))
+    }
+
+    let unimplemented_mnemonics = sorted_mnemonic_counts(unimpl_map)
+
+    IsaCoverageReport {
+        decode_backend: scan.decode_backend.clone()
+        total_decoded_insns
+        active_insns
+        jit_arm64_insns
+        fast_interp_insns
+        generic_interp_insns
+        trap_boundary_insns
+        unmapped_insns
+        undecoded_bytes: scan.undecoded_bytes
+        unknown_opcodes: scan.unknown_opcodes
+        jit_coverage_bps: ratio_bps(jit_arm64_insns, active_insns)
+        jit_coverage_pct: ratio_pct(jit_arm64_insns, active_insns)
+        mapped_coverage_bps: ratio_bps(mapped_insns, total_decoded_insns)
+        mapped_coverage_pct: ratio_pct(mapped_insns, total_decoded_insns)
+        by_tier: move by_tier
+        by_category: move by_category
+        unimplemented_mnemonics: move unimplemented_mnemonics
+    }
+}
+
+/// Compare PE32+ `.pdata` `RUNTIME_FUNCTION` entry RVAs against `aot.image.blocks`
+/// (retaining up to `DEFAULT_MAX_UNCOVERED_RVAS` sorted uncovered function RVAs).
+pub fn compute_aot_coverage(
+    pe_bytes: [u8],
+    aot: aot_format.DecodedImage,
+) -> AotCoverageReport fails { AuditError } {
+    compute_aot_coverage_with_limit(pe_bytes, aot, DEFAULT_MAX_UNCOVERED_RVAS)?
+}
+
+/// Compare PE32+ `.pdata` `RUNTIME_FUNCTION` entry RVAs against `aot.image.blocks`
+/// with an explicit cap on `uncovered_function_rvas`.
+pub fn compute_aot_coverage_with_limit(
+    pe_bytes: [u8],
+    aot: aot_format.DecodedImage,
+    max_uncovered: u64,
+) -> AotCoverageReport fails { AuditError } {
+    let pe = parse_pe32_plus(pe_bytes)?
+    let pdata = try { pe.runtime_functions()? } catch { e => fail .Pe(e) }
+
+    // Collect valid `.pdata` entries, sorted ascending and clamped against overlaps
+    // so `total_pdata_bytes` never double-counts overlapping spans.
+    let funcs: Vec<CodeRange> = Vec.with_capacity(pdata.len())
+    for rf in pdata {
+        if rf.end_rva > rf.begin_rva {
+            funcs.push(CodeRange { begin_rva: rf.begin_rva, end_rva: rf.end_rva })
+        }
+    }
+    funcs.sort_unstable_by { a, b =>
+        let c = cmp_u32(a.begin_rva, b.begin_rva)
+        factory_catalogs.then_cmp(c, cmp_u32(a.end_rva, b.end_rva))
+    }
+
+    let block_rvas: Set<u32> = Set.with_capacity(aot.image.blocks.len())
+    let aot_base = aot.key.image_base
+    for b in aot.image.blocks {
+        if b.ip >= aot_base {
+            let rel = b.ip - aot_base
+            if rel <= std.u32.MAX_U64 {
+                let _ = block_rvas.insert(rel.to_u32())
+            }
+        }
+    }
+
+    let total_functions: u64 = 0
+    let covered_functions: u64 = 0
+    let total_pdata_bytes: u64 = 0
+    let covered_bytes: u64 = 0
+    let uncovered_function_rvas: Vec<u32> = []
+    let uncovered_truncated = false
+    let last_end: u32 = 0
+    let has_prev = false
+    let prev_begin: u32 = 0
+
+    for f in funcs {
+        if has_prev && f.begin_rva == prev_begin {
+            // Duplicate function entry at identical RVA: keep longest range via overlap clamp.
+            if f.end_rva > last_end {
+                let extra = (f.end_rva - last_end).to_u64()
+                total_pdata_bytes = checked_add_u64(total_pdata_bytes, extra, "total_pdata_bytes")?
+                if block_rvas.contains(f.begin_rva) {
+                    covered_bytes = checked_add_u64(covered_bytes, extra, "covered_bytes")?
+                }
+                last_end = f.end_rva
+            }
+            continue
+        }
+        has_prev = true
+        prev_begin = f.begin_rva
+        let byte_start = std.num.max(f.begin_rva, last_end)
+        let fn_bytes: u64 = if f.end_rva > byte_start { (f.end_rva - byte_start).to_u64() } else { 0u64 }
+        if f.end_rva > last_end {
+            last_end = f.end_rva
+        }
+        total_functions = checked_add_u64(total_functions, 1, "total_functions")?
+        total_pdata_bytes = checked_add_u64(total_pdata_bytes, fn_bytes, "total_pdata_bytes")?
+
+        if block_rvas.contains(f.begin_rva) {
+            covered_functions = checked_add_u64(covered_functions, 1, "covered_functions")?
+            covered_bytes = checked_add_u64(covered_bytes, fn_bytes, "covered_bytes")?
+        } else if uncovered_function_rvas.len() < max_uncovered {
+            uncovered_function_rvas.push(f.begin_rva)
+        } else {
+            uncovered_truncated = true
+        }
+    }
+
+    let uncovered_total = total_functions - covered_functions
+    AotCoverageReport {
+        aot_name: aot.name.clone()
+        pe_image_base: pe.headers.image_base
+        aot_image_base: aot_base
+        image_base_matches: aot_base == pe.headers.image_base
+        aot_blocks_count: aot.image.blocks.len()
+        total_functions
+        covered_functions
+        uncovered_total
+        total_pdata_bytes
+        covered_bytes
+        coverage_bps: ratio_bps(covered_functions, total_functions)
+        coverage_pct: ratio_pct(covered_functions, total_functions)
+        byte_coverage_bps: ratio_bps(covered_bytes, total_pdata_bytes)
+        byte_coverage_pct: ratio_pct(covered_bytes, total_pdata_bytes)
+        uncovered_function_rvas: move uncovered_function_rvas
+        uncovered_truncated
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Plain-text and TSV summary formatters
+// -----------------------------------------------------------------------------
+
+/// Format an `IsaCoverageReport` as a concise plain-text summary.
+pub fn format_isa_coverage_text(r: IsaCoverageReport) -> str {
+    let b = std.text.Builder.new()
+    b.push_line("=== ISA Coverage (${r.decode_backend}) ===")
+    b.push_line("  decoded_insns   : ${r.total_decoded_insns} (active=${r.active_insns}, trap=${r.trap_boundary_insns})")
+    b.push_str("  jit_arm64       : ${r.jit_arm64_insns} / ${r.active_insns} (")
+    factory_catalogs.push_f64_fixed_2(mut b, r.jit_coverage_pct)
+    b.push_line("%, ${r.jit_coverage_bps} bps)")
+    b.push_str("  mapped          : ")
+    b.push_u64(r.total_decoded_insns - r.unmapped_insns)
+    b.push_str(" / ${r.total_decoded_insns} (")
+    factory_catalogs.push_f64_fixed_2(mut b, r.mapped_coverage_pct)
+    b.push_line("%, ${r.mapped_coverage_bps} bps)")
+    b.push_line("  undecoded_bytes : ${r.undecoded_bytes} (unknown_opcodes=${r.unknown_opcodes})")
+    b.push_line("  tiers:")
+    for tc in r.by_tier {
+        b.push_str("    ")
+        factory_catalogs.push_pad_right(mut b, tc.tier.as_str(), 16)
+        factory_catalogs.push_u64_pad_left(mut b, tc.count, 10)
+        b.push_str(" (")
+        factory_catalogs.push_f64_fixed_2(mut b, tc.share_pct)
+        b.push_line("%)")
+    }
+    if !r.by_category.is_empty() {
+        b.push_line("  categories:")
+        for cc in r.by_category {
+            b.push_str("    ")
+            factory_catalogs.push_pad_right(mut b, cc.category.as_str(), 22)
+            factory_catalogs.push_u64_pad_left(mut b, cc.count, 10)
+            b.push_str(" (")
+            factory_catalogs.push_f64_fixed_2(mut b, cc.share_pct)
+            b.push_line("%)")
+        }
+    }
+    if !r.unimplemented_mnemonics.is_empty() {
+        b.push_str("  unimplemented   : ")
+        let limit = std.num.min(r.unimplemented_mnemonics.len(), 16)
+        for i in 0u64..limit {
+            if i > 0 { b.push_str(", ") }
+            let m = r.unimplemented_mnemonics[i]
+            b.push_str("${m.mnemonic}:${m.count}")
+        }
+        b.push_byte('\n')
+    }
+    b.finish()
+}
+
+/// Format an `IsaCoverageReport` tier & category breakdown as TSV.
+pub fn format_isa_coverage_tsv(r: IsaCoverageReport) -> str {
+    let b = std.text.Builder.new()
+    b.push_line("kind\tname\tcount\tshare_bps\tshare_pct")
+    for tc in r.by_tier {
+        b.push_str("tier\t")
+        b.push_str(tc.tier.as_str())
+        b.push_byte('\t')
+        b.push_u64(tc.count)
+        b.push_byte('\t')
+        b.push_u64(tc.share_bps.to_u64())
+        b.push_byte('\t')
+        factory_catalogs.push_f64_fixed_2(mut b, tc.share_pct)
+        b.push_byte('\n')
+    }
+    for cc in r.by_category {
+        b.push_str("category\t")
+        b.push_str(cc.category.as_str())
+        b.push_byte('\t')
+        b.push_u64(cc.count)
+        b.push_byte('\t')
+        b.push_u64(cc.share_bps.to_u64())
+        b.push_byte('\t')
+        factory_catalogs.push_f64_fixed_2(mut b, cc.share_pct)
+        b.push_byte('\n')
+    }
+    b.finish()
+}
+
+/// Format an `AotCoverageReport` as a concise plain-text summary.
+pub fn format_aot_coverage_text(r: AotCoverageReport) -> str {
+    let b = std.text.Builder.new()
+    b.push_line("=== AOT Coverage (${r.aot_name}) ===")
+    b.push_str("  functions       : ${r.covered_functions} / ${r.total_functions} (")
+    factory_catalogs.push_f64_fixed_2(mut b, r.coverage_pct)
+    b.push_line("%, ${r.coverage_bps} bps)")
+    b.push_str("  pdata_bytes     : ${r.covered_bytes} / ${r.total_pdata_bytes} (")
+    factory_catalogs.push_f64_fixed_2(mut b, r.byte_coverage_pct)
+    b.push_line("%, ${r.byte_coverage_bps} bps)")
+    b.push_line("  aot_blocks      : ${r.aot_blocks_count} (base_match=${r.image_base_matches})")
+    if !r.uncovered_function_rvas.is_empty() {
+        b.push_str("  uncovered_rvas  : ")
+        let limit = std.num.min(r.uncovered_function_rvas.len(), 16)
+        for i in 0u64..limit {
+            if i > 0 { b.push_str(", ") }
+            b.push_str("0x")
+            b.push_hex(r.uncovered_function_rvas[i].to_u64(), 1, .Lower)
+        }
+        if r.uncovered_truncated || r.uncovered_function_rvas.len() > limit {
+            b.push_str(" ... (${r.uncovered_total} total)")
+        }
+        b.push_byte('\n')
+    }
+    b.finish()
+}
+
+/// Format a single-row `AotCoverageReport` summary as TSV.
+pub fn format_aot_coverage_tsv(r: AotCoverageReport) -> str {
+    let b = std.text.Builder.new()
+    b.push_line("aot_name\ttotal_functions\tcovered_functions\tcoverage_bps\ttotal_pdata_bytes\tcovered_bytes\tbyte_coverage_bps\taot_blocks")
+    b.push_str(r.aot_name)
+    b.push_byte('\t')
+    b.push_u64(r.total_functions)
+    b.push_byte('\t')
+    b.push_u64(r.covered_functions)
+    b.push_byte('\t')
+    b.push_u64(r.coverage_bps.to_u64())
+    b.push_byte('\t')
+    b.push_u64(r.total_pdata_bytes)
+    b.push_byte('\t')
+    b.push_u64(r.covered_bytes)
+    b.push_byte('\t')
+    b.push_u64(r.byte_coverage_bps.to_u64())
+    b.push_byte('\t')
+    b.push_u64(r.aot_blocks_count)
+    b.push_byte('\n')
+    b.finish()
+}

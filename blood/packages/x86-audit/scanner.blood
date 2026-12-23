@@ -1,0 +1,494 @@
+/// Pure PE32+ and raw-byte x86-64 code scanner with `OpsIndex` classification.
+///
+/// Mirrors `crates/port-factory/src/scanner.rs`, reusing `pe_image`, `x86_ir`,
+/// `factory_catalogs.ops_db.OpsIndex`, and the pluggable `InsnDecoder` trait
+/// (defaulting to `MiniDecoder`).
+namespace x86_audit
+
+/// One entry in a sorted mnemonic histogram.
+@derive(Eq, Show)
+pub struct MnemonicCount {
+    pub mnemonic: str
+    pub count: u64
+}
+
+/// Instruction count rolled up to one `TranslationTier`.
+@derive(Copy, Eq, Show)
+pub struct TierCount {
+    pub tier: factory_catalogs.ops_db.TranslationTier
+    pub count: u64
+}
+
+/// Instruction count rolled up to one `OpCategory`.
+@derive(Copy, Eq, Show)
+pub struct CategoryCount {
+    pub category: factory_catalogs.ops_db.OpCategory
+    pub count: u64
+}
+
+/// Options controlling `scan_code_bytes_with` and `scan_pe_with`.
+@derive(Copy, Default, Eq, Show)
+pub struct ScanOptions {
+    /// Optional hard cap on total scanned code bytes across all ranges.
+    pub max_bytes: Option<u64> = .None
+    /// Maximum entries placed in `ScanReport.top_mnemonics` (`0` = keep all).
+    pub top_n: u64 = 32
+}
+
+/// Result of scanning a raw byte slice or PE32+ image.
+@derive(Eq, Show)
+pub struct ScanReport {
+    pub decode_backend: str
+    pub base_rip: u64
+    pub is_dll: bool
+    pub image_base: u64
+    pub size_of_image: u32
+    pub used_pdata: bool
+    pub functions_count: u64
+    pub ranges_scanned: u64
+    pub unread_ranges: u64
+    pub total_bytes_scanned: u64
+    pub truncated_by_limit: bool
+    pub decoded_insns: u64
+    pub decoded_bytes: u64
+    pub undecoded_bytes: u64
+    pub unknown_opcodes: u64
+    /// Single-byte `0xCC` (`int3`) and `0x90` (`nop`) alignment padding instructions
+    /// (also counted faithfully in `decoded_insns` and `mnemonic_counts`).
+    pub padding_insns: u64
+    pub padding_bytes: u64
+    /// Decoded instructions whose `OpsIndex.classify` returned `.None`.
+    pub unmapped_insns: u64
+    /// Full distinct mnemonic histogram, sorted descending by `count` then ascending by `mnemonic`.
+    pub mnemonic_counts: Vec<MnemonicCount>
+    /// Top-N prefix of `mnemonic_counts` (controlled by `ScanOptions.top_n`).
+    pub top_mnemonics: Vec<MnemonicCount>
+    /// Unmapped mnemonics, sorted descending by `count` then ascending by `mnemonic`.
+    pub unmapped_mnemonics: Vec<MnemonicCount>
+    /// Mnemonics routed to `TranslationTier.GenericInterp`, sorted desc count then asc mnemonic.
+    pub generic_interp_mnemonics: Vec<MnemonicCount>
+    /// Per-tier totals in canonical order (`JitArm64`, `FastInterp`, `GenericInterp`, `TrapOrBoundary`).
+    pub by_tier: Vec<TierCount>
+    /// Per-category totals (non-zero only), sorted descending by `count` then ascending by name.
+    pub by_category: Vec<CategoryCount>
+    /// Per-`OpRecord.id` totals, sorted descending by `count` then ascending by `id`.
+    pub by_record: Vec<(str, u64)>
+    /// Normalized imported DLL names (with ` (delay)` suffix for delay-loads) and entry counts.
+    pub imported_dlls: Vec<(str, u64)>
+    pub exports_count: u64
+}
+
+/// Extract the `DecodeSummary` portion of a `ScanReport`.
+pub fn ScanReport.decode_summary(r: ScanReport) -> DecodeSummary {
+    DecodeSummary {
+        decode_backend: r.decode_backend.clone()
+        decoded_insns: r.decoded_insns
+        decoded_bytes: r.decoded_bytes
+        undecoded_bytes: r.undecoded_bytes
+        unknown_opcodes: r.unknown_opcodes
+        total_bytes_scanned: r.total_bytes_scanned
+        truncated_by_limit: r.truncated_by_limit
+    }
+}
+
+/// Return the instruction count recorded for `tier`.
+pub fn ScanReport.tier_count(r: ScanReport, tier: factory_catalogs.ops_db.TranslationTier) -> u64 {
+    for tc in r.by_tier {
+        if tc.tier == tier {
+            return tc.count
+        }
+    }
+    0u64
+}
+
+/// Return the instruction count recorded for `category`.
+pub fn ScanReport.category_count(r: ScanReport, category: factory_catalogs.ops_db.OpCategory) -> u64 {
+    for cc in r.by_category {
+        if cc.category == category {
+            return cc.count
+        }
+    }
+    0u64
+}
+
+/// Return the count recorded for lowercase mnemonic `name`.
+pub fn ScanReport.mnemonic_count(r: ScanReport, name: str) -> u64 {
+    let key = port_manifest.to_ascii_lower(name)
+    for mc in r.mnemonic_counts {
+        if mc.mnemonic == key {
+            return mc.count
+        }
+    }
+    0u64
+}
+
+priv struct ScanAccum {
+    padding_insns: u64
+    padding_bytes: u64
+    unmapped_insns: u64
+    mn_map: Map<str, u64>
+    unmapped_map: Map<str, u64>
+    generic_map: Map<str, u64>
+    rec_map: Map<str, u64>
+    tier_counts: [u64; 4]
+    cat_counts: [u64; 24]
+}
+
+priv fn scan_accum_new() -> ScanAccum {
+    ScanAccum {
+        padding_insns: 0
+        padding_bytes: 0
+        unmapped_insns: 0
+        mn_map: Map.new()
+        unmapped_map: Map.new()
+        generic_map: Map.new()
+        rec_map: Map.new()
+        tier_counts: [0; 4]
+        cat_counts: [0; 24]
+    }
+}
+
+priv fn tier_to_idx(t: factory_catalogs.ops_db.TranslationTier) -> u64 {
+    match t {
+        .JitArm64 => 0
+        .FastInterp => 1
+        .GenericInterp => 2
+        .TrapOrBoundary => 3
+    }
+}
+
+priv fn idx_to_tier(i: u64) -> factory_catalogs.ops_db.TranslationTier {
+    match i {
+        0 => .JitArm64
+        1 => .FastInterp
+        2 => .GenericInterp
+        _ => .TrapOrBoundary
+    }
+}
+
+priv fn cat_to_idx(c: factory_catalogs.ops_db.OpCategory) -> u64 {
+    match c {
+        .GpMove => 0
+        .GpAlu => 1
+        .GpShiftRot => 2
+        .GpBit => 3
+        .GpMulDiv => 4
+        .GpStackCf => 5
+        .GpConditional => 6
+        .GpBmiAdxCrc => 7
+        .GpAtomic => 8
+        .GpString => 9
+        .GpFlagSys => 10
+        .SimdMove => 11
+        .SimdLogic => 12
+        .SimdShufPack => 13
+        .SimdShift => 14
+        .SimdIntAlu => 15
+        .SimdIntMulMinMax => 16
+        .SimdIntCmpMisc => 17
+        .SimdFpScalar => 18
+        .SimdFpPacked => 19
+        .SimdCvtComi => 20
+        .Avx256Lane => 21
+        .Fma3 => 22
+        .CryptoF16cStr => 23
+    }
+}
+
+priv fn idx_to_cat(i: u64) -> factory_catalogs.ops_db.OpCategory {
+    match i {
+        0 => .GpMove
+        1 => .GpAlu
+        2 => .GpShiftRot
+        3 => .GpBit
+        4 => .GpMulDiv
+        5 => .GpStackCf
+        6 => .GpConditional
+        7 => .GpBmiAdxCrc
+        8 => .GpAtomic
+        9 => .GpString
+        10 => .GpFlagSys
+        11 => .SimdMove
+        12 => .SimdLogic
+        13 => .SimdShufPack
+        14 => .SimdShift
+        15 => .SimdIntAlu
+        16 => .SimdIntMulMinMax
+        17 => .SimdIntCmpMisc
+        18 => .SimdFpScalar
+        19 => .SimdFpPacked
+        20 => .SimdCvtComi
+        21 => .Avx256Lane
+        22 => .Fma3
+        _ => .CryptoF16cStr
+    }
+}
+
+priv fn inc_str_count(mut m: Map<str, u64>, key: str) {
+    let prev = m.get_cloned_str(key) ?? 0u64
+    m.insert(key.clone(), std.u64.saturating_add(prev, 1))
+}
+
+priv fn record_decoded_insn(
+    mut acc: ScanAccum,
+    ins: x86_ir.DecodedInsn,
+    idx: factory_catalogs.ops_db.OpsIndex,
+) {
+    if ins.len == 1u8 && (ins.mnemonic == .Int3 || ins.mnemonic == .Nop) {
+        acc.padding_insns = std.u64.saturating_add(acc.padding_insns, 1)
+        acc.padding_bytes = std.u64.saturating_add(acc.padding_bytes, 1)
+    }
+    let shape = insn_to_shape(ins)
+    let mn = shape.mnemonic.clone()
+    inc_str_count(mut acc.mn_map, mn)
+
+    match idx.classify(shape) {
+        .Some(rec) => {
+            let ti = tier_to_idx(rec.tier)
+            acc.tier_counts[ti] = std.u64.saturating_add(acc.tier_counts[ti], 1)
+            let ci = cat_to_idx(rec.category)
+            acc.cat_counts[ci] = std.u64.saturating_add(acc.cat_counts[ci], 1)
+            inc_str_count(mut acc.rec_map, rec.id)
+            if rec.tier is .GenericInterp {
+                inc_str_count(mut acc.generic_map, mn)
+            }
+        }
+        .None => {
+            acc.unmapped_insns = std.u64.saturating_add(acc.unmapped_insns, 1)
+            inc_str_count(mut acc.unmapped_map, mn)
+        }
+    }
+}
+
+priv fn cmp_mnemonic_count(a: MnemonicCount, b: MnemonicCount) -> Ordering {
+    let by_cnt = factory_catalogs.cmp_u64(b.count, a.count)
+    factory_catalogs.then_cmp(by_cnt, std.text.cmp(a.mnemonic, b.mnemonic))
+}
+
+priv fn sorted_mnemonic_counts(m: Map<str, u64>) -> Vec<MnemonicCount> {
+    let out: Vec<MnemonicCount> = Vec.with_capacity(m.len())
+    m.for_each { k, v => out.push(MnemonicCount { mnemonic: k.clone(), count: v }) }
+    out.sort_by { a, b => cmp_mnemonic_count(a, b) }
+    out
+}
+
+priv fn finalize_scan(
+    summary: DecodeSummary,
+    acc: ScanAccum,
+    base_rip: u64,
+    is_dll: bool,
+    image_base: u64,
+    size_of_image: u32,
+    used_pdata: bool,
+    functions_count: u64,
+    ranges_scanned: u64,
+    unread_ranges: u64,
+    move imported_dlls: Vec<(str, u64)>,
+    exports_count: u64,
+    opts: ScanOptions,
+) -> ScanReport {
+    let mnemonic_counts = sorted_mnemonic_counts(acc.mn_map)
+    let top_len = if opts.top_n == 0 || opts.top_n >= mnemonic_counts.len() {
+        mnemonic_counts.len()
+    } else {
+        opts.top_n
+    }
+    let top_mnemonics: Vec<MnemonicCount> = Vec.with_capacity(top_len)
+    for i in 0u64..top_len {
+        let item = mnemonic_counts[i]
+        top_mnemonics.push(MnemonicCount { mnemonic: item.mnemonic.clone(), count: item.count })
+    }
+    let unmapped_mnemonics = sorted_mnemonic_counts(acc.unmapped_map)
+    let generic_interp_mnemonics = sorted_mnemonic_counts(acc.generic_map)
+
+    let by_tier: Vec<TierCount> = Vec.with_capacity(4)
+    for i in 0u64..4 {
+        by_tier.push(TierCount { tier: idx_to_tier(i), count: acc.tier_counts[i] })
+    }
+
+    let by_category: Vec<CategoryCount> = []
+    for i in 0u64..24 {
+        let c = acc.cat_counts[i]
+        if c > 0 {
+            by_category.push(CategoryCount { category: idx_to_cat(i), count: c })
+        }
+    }
+    by_category.sort_by { a, b =>
+        let by_cnt = factory_catalogs.cmp_u64(b.count, a.count)
+        factory_catalogs.then_cmp(by_cnt, std.text.cmp(a.category.as_str(), b.category.as_str()))
+    }
+
+    let by_record: Vec<(str, u64)> = Vec.with_capacity(acc.rec_map.len())
+    acc.rec_map.for_each { k, v => by_record.push((k.clone(), v)) }
+    by_record.sort_by { a, b =>
+        let by_cnt = factory_catalogs.cmp_u64(b.1, a.1)
+        factory_catalogs.then_cmp(by_cnt, std.text.cmp(a.0, b.0))
+    }
+
+    ScanReport {
+        decode_backend: summary.decode_backend.clone()
+        base_rip
+        is_dll
+        image_base
+        size_of_image
+        used_pdata
+        functions_count
+        ranges_scanned
+        unread_ranges
+        total_bytes_scanned: summary.total_bytes_scanned
+        truncated_by_limit: summary.truncated_by_limit
+        decoded_insns: summary.decoded_insns
+        decoded_bytes: summary.decoded_bytes
+        undecoded_bytes: summary.undecoded_bytes
+        unknown_opcodes: summary.unknown_opcodes
+        padding_insns: acc.padding_insns
+        padding_bytes: acc.padding_bytes
+        unmapped_insns: acc.unmapped_insns
+        mnemonic_counts: move mnemonic_counts
+        top_mnemonics: move top_mnemonics
+        unmapped_mnemonics: move unmapped_mnemonics
+        generic_interp_mnemonics: move generic_interp_mnemonics
+        by_tier: move by_tier
+        by_category: move by_category
+        by_record: move by_record
+        imported_dlls: move imported_dlls
+        exports_count
+    }
+}
+
+/// Scan raw x86-64 machine code bytes starting at `base_rip` using `MiniDecoder`
+/// and the canonical `OpsIndex` (completely pure).
+pub fn scan_code_bytes(bytes: [u8], base_rip: u64) -> ScanReport {
+    let idx = factory_catalogs.ops_db.OpsIndex.new()
+    scan_code_bytes_with(MiniDecoder.new(), bytes, base_rip, idx, ScanOptions {})
+}
+
+/// Scan raw x86-64 machine code bytes using a caller-supplied `InsnDecoder`,
+/// `OpsIndex`, and `ScanOptions` (completely pure).
+pub fn scan_code_bytes_with<D: InsnDecoder>(
+    dec: D,
+    bytes: [u8],
+    base_rip: u64,
+    idx: factory_catalogs.ops_db.OpsIndex,
+    opts: ScanOptions,
+) -> ScanReport {
+    let summary = DecodeSummary.for_backend(dec.backend_name())
+    let acc = scan_accum_new()
+    let slice = bytes
+    if opts.max_bytes is .Some(limit) && slice.len() > limit {
+        slice = bytes[0..limit]
+        summary.truncated_by_limit = true
+    }
+    let ranges_scanned: u64 = if slice.is_empty() { 0 } else { 1 }
+    decode_range_with(
+        dec,
+        slice,
+        base_rip,
+        mut summary,
+        { _, step =>
+            if step is .Some(ins) {
+                record_decoded_insn(mut acc, ins, idx)
+            }
+        },
+    )
+    finalize_scan(summary, acc, base_rip, false, base_rip, 0, false, 0, ranges_scanned, 0, [], 0, opts)
+}
+
+/// Scan a PE32+ image using `MiniDecoder` and `idx` (completely pure).
+pub fn scan_pe(
+    pe_bytes: [u8],
+    idx: factory_catalogs.ops_db.OpsIndex,
+) -> ScanReport fails { AuditError } {
+    scan_pe_with(MiniDecoder.new(), pe_bytes, idx, ScanOptions {})?
+}
+
+/// Scan a PE32+ image using a caller-supplied `InsnDecoder`, `OpsIndex`, and `ScanOptions`.
+pub fn scan_pe_with<D: InsnDecoder>(
+    dec: D,
+    pe_bytes: [u8],
+    idx: factory_catalogs.ops_db.OpsIndex,
+    opts: ScanOptions,
+) -> ScanReport fails { AuditError } {
+    let pe = parse_pe32_plus(pe_bytes)?
+    scan_pe_parsed(dec, pe, idx, opts)
+}
+
+priv fn scan_pe_parsed<D: InsnDecoder>(
+    dec: D,
+    pe: pe_image.Pe,
+    idx: factory_catalogs.ops_db.OpsIndex,
+    opts: ScanOptions,
+) -> ScanReport {
+    let image_base = pe.headers.image_base
+    let (ranges, used_pdata, raw_pdata_count) = collect_code_ranges(pe)
+
+    let imported_dlls: Vec<(str, u64)> = []
+    if (try pe.imports()) is .Ok(imps) {
+        for imp in imps {
+            imported_dlls.push((pe_image.normalize_dll_name(imp.dll), imp.entries.len()))
+        }
+    }
+    if (try pe.delay_imports()) is .Ok(dimps) {
+        for imp in dimps {
+            imported_dlls.push(("${pe_image.normalize_dll_name(imp.dll)} (delay)", imp.entries.len()))
+        }
+    }
+    let exports_count: u64 = match (try pe.exports()) {
+        .Ok(ex) => ex.entries.len()
+        .Err(_) => 0
+    }
+
+    let summary = DecodeSummary.for_backend(dec.backend_name())
+    let acc = scan_accum_new()
+    let ranges_scanned: u64 = 0
+    let unread_ranges: u64 = 0
+    for r in ranges {
+        if opts.max_bytes is .Some(limit) && summary.total_bytes_scanned >= limit {
+            summary.truncated_by_limit = true
+            break
+        }
+        let req_len = (r.end_rva - r.begin_rva).to_u64()
+        let .Some(raw) = pe_clamped_slice(pe, r.begin_rva, req_len) else {
+            unread_ranges += 1
+            continue
+        }
+        let slice = raw
+        if opts.max_bytes is .Some(limit) {
+            let rem = limit - summary.total_bytes_scanned
+            if slice.len() > rem {
+                slice = raw[0..rem]
+                summary.truncated_by_limit = true
+            }
+        }
+        if slice.is_empty() { continue }
+        ranges_scanned += 1
+        let start_rip = std.u64.wrapping_add(image_base, r.begin_rva.to_u64())
+        decode_range_with(
+            dec,
+            slice,
+            start_rip,
+            mut summary,
+            { _, step =>
+                if step is .Some(ins) {
+                    record_decoded_insn(mut acc, ins, idx)
+                }
+            },
+        )
+    }
+
+    finalize_scan(
+        summary,
+        acc,
+        image_base,
+        pe.headers.is_dll(),
+        image_base,
+        pe.headers.size_of_image,
+        used_pdata,
+        raw_pdata_count,
+        ranges_scanned,
+        unread_ranges,
+        move imported_dlls,
+        exports_count,
+        opts,
+    )
+}
