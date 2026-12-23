@@ -717,3 +717,301 @@ pub fn global_free(
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     free_fixed_process_heap(mut nt, h_mem)
 }
+
+// ---------------------------------------------------------------------------
+// Moveable & fixed `Global*` / `Local*` handles (shared process table)
+// ---------------------------------------------------------------------------
+
+priv const GM_MOVEABLE: u32 = 0x0002u32
+priv const GM_ZEROINIT: u32 = 0x0040u32
+priv const GM_MODIFY: u32 = 0x0080u32
+priv const GM_DISCARDED: u32 = 0x4000u32
+priv const GM_INVALID_HANDLE: u32 = 0x8000u32
+priv const GM_LOCKCOUNT_MAX: u32 = 0x00FFu32
+priv const GM_ERR_DISCARDED: u32 = 157u32
+priv const GM_ERR_NOT_LOCKED: u32 = 158u32
+priv const GM_ERR_LOCKED: u32 = 212u32
+priv const GM_PAYLOAD_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF
+
+@derive(Copy, Eq, Show)
+priv struct GlobalMemObj {
+    ptr: u64
+    size: u64
+    lock_count: u32
+    discarded: bool
+}
+
+priv fn tag_gm_handle(raw: u64) -> u64 {
+    HGLOBAL_HANDLE_TAG | (raw & GM_PAYLOAD_MASK)
+}
+
+priv fn untag_gm_handle(h: u64) -> Option<u64> {
+    if (h & TP_HANDLE_TAG_MASK) != HGLOBAL_HANDLE_TAG {
+        return .None
+    }
+    let raw = h & GM_PAYLOAD_MASK
+    if !win32_rt_base.is_valid_handle_bits(raw) {
+        return .None
+    }
+    .Some(raw)
+}
+
+pub fn global_alloc_ex(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    u_flags: u32,
+    u_bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if (u_flags & GM_MOVEABLE) == 0u32 {
+        return alloc_fixed_process_heap(mut nt, u_flags, u_bytes)
+    }
+    let heap_flags = if (u_flags & GM_ZEROINIT) != 0u32 {
+        win32_ntdll.HEAP_ZERO_MEMORY
+    } else {
+        0u32
+    }
+    let ptr: u64 = 0u64
+    let discarded = false
+    if u_bytes == 0u64 {
+        discarded = true
+    } else {
+        ptr = heap_alloc(mut nt, nt.process_heap_handle(), heap_flags, u_bytes)
+        if ptr == 0u64 {
+            return 0u64
+        }
+    }
+    let obj = GlobalMemObj { ptr, size: u_bytes, lock_count: 0u32, discarded }
+    let raw = match (try state.global_handles.insert(.Other, obj)) {
+        .Ok(r) => r
+        .Err(_) => {
+            if ptr != 0u64 {
+                let _ = heap_free(mut nt, nt.process_heap_handle(), 0u32, ptr)
+            }
+            set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+            return 0u64
+        }
+    }
+    let h = tag_gm_handle(raw)
+    if ptr != 0u64 {
+        state.global_ptr_to_handle.insert(ptr, h)
+    }
+    h
+}
+
+pub fn global_free_ex(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    h_mem: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if h_mem == 0u64 {
+        return 0u64
+    }
+    let .Some(raw) = untag_gm_handle(h_mem) else {
+        return free_fixed_process_heap(mut nt, h_mem)
+    }
+    let .Ok(.Destroyed { value: obj, .. }) = try state.global_handles.close(raw) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return h_mem
+    }
+    if obj.ptr != 0u64 {
+        let _ = state.global_ptr_to_handle.remove(obj.ptr)
+        let _ = heap_free(mut nt, nt.process_heap_handle(), 0u32, obj.ptr)
+    }
+    0u64
+}
+
+pub fn global_lock(
+    mut state: Kernel32State,
+    h_mem: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if h_mem == 0u64 {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let .Some(raw) = untag_gm_handle(h_mem) else {
+        return h_mem
+    }
+    let out_ptr: u64 = 0u64
+    let is_disc = false
+    let found = false
+    let _ = state.global_handles.get_mut(raw) { mut obj =>
+        found = true
+        if obj.discarded || obj.ptr == 0u64 {
+            is_disc = true
+        } else {
+            if obj.lock_count < GM_LOCKCOUNT_MAX {
+                obj.lock_count += 1u32
+            }
+            out_ptr = obj.ptr
+        }
+    }
+    if !found {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    if is_disc {
+        set_last_error_raw(GM_ERR_DISCARDED)
+        return 0u64
+    }
+    out_ptr
+}
+
+pub fn global_unlock(
+    mut state: Kernel32State,
+    h_mem: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if h_mem == 0u64 {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    let .Some(raw) = untag_gm_handle(h_mem) else {
+        set_last_error_raw(GM_ERR_NOT_LOCKED)
+        return 0u32
+    }
+    let was_zero = false
+    let still_locked = false
+    let found = false
+    let _ = state.global_handles.get_mut(raw) { mut obj =>
+        found = true
+        if obj.lock_count == 0u32 {
+            was_zero = true
+        } else {
+            obj.lock_count -= 1u32
+            still_locked = obj.lock_count > 0u32
+        }
+    }
+    if !found {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    if was_zero {
+        set_last_error_raw(GM_ERR_NOT_LOCKED)
+        return 0u32
+    }
+    if still_locked {
+        return 1u32
+    }
+    set_last_error_raw(0u32)
+    0u32
+}
+
+pub fn global_size(
+    state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_mem: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if h_mem == 0u64 {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let .Some(raw) = untag_gm_handle(h_mem) else {
+        let sz = heap_size(nt, nt.process_heap_handle(), 0u32, h_mem)
+        return if sz == std.u64.MAX { 0u64 } else { sz }
+    }
+    match state.global_handles.get(raw) {
+        .Some(obj) => if obj.discarded { 0u64 } else { obj.size }
+        .None => {
+            set_last_error_raw(ERROR_INVALID_HANDLE)
+            0u64
+        }
+    }
+}
+
+pub fn global_flags(
+    state: Kernel32State,
+    h_mem: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if h_mem == 0u64 {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return GM_INVALID_HANDLE
+    }
+    let .Some(raw) = untag_gm_handle(h_mem) else {
+        return 0u32
+    }
+    match state.global_handles.get(raw) {
+        .Some(obj) => {
+            let f = obj.lock_count & GM_LOCKCOUNT_MAX
+            if obj.discarded { f | GM_DISCARDED } else { f }
+        }
+        .None => {
+            set_last_error_raw(ERROR_INVALID_HANDLE)
+            GM_INVALID_HANDLE
+        }
+    }
+}
+
+pub fn global_handle(
+    state: Kernel32State,
+    p_mem: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if p_mem == 0u64 {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    match state.global_ptr_to_handle.get_cloned(p_mem) {
+        .Some(h) => h
+        .None => p_mem
+    }
+}
+
+pub fn global_realloc(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    h_mem: u64,
+    u_bytes: u64,
+    u_flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if h_mem == 0u64 {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let .Some(raw) = untag_gm_handle(h_mem) else {
+        if (u_flags & GM_MODIFY) != 0u32 {
+            return h_mem
+        }
+        let hf = if (u_flags & GM_ZEROINIT) != 0u32 { win32_ntdll.HEAP_ZERO_MEMORY } else { 0u32 }
+        return heap_re_alloc(mut nt, nt.process_heap_handle(), hf, h_mem, u_bytes)
+    }
+    if (u_flags & GM_MODIFY) != 0u32 {
+        return h_mem
+    }
+    let .Some(cur) = state.global_handles.get(raw) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    if u_bytes == 0u64 {
+        if cur.lock_count > 0u32 || (u_flags & GM_MOVEABLE) == 0u32 {
+            set_last_error_raw(GM_ERR_LOCKED)
+            return 0u64
+        }
+        if cur.ptr != 0u64 {
+            let _ = state.global_ptr_to_handle.remove(cur.ptr)
+            let _ = heap_free(mut nt, nt.process_heap_handle(), 0u32, cur.ptr)
+        }
+        let _ = state.global_handles.get_mut(raw) { mut obj =>
+            obj.ptr = 0u64
+            obj.size = 0u64
+            obj.discarded = true
+        }
+        return h_mem
+    }
+    let hf = if (u_flags & GM_ZEROINIT) != 0u32 { win32_ntdll.HEAP_ZERO_MEMORY } else { 0u32 }
+    let new_ptr: u64 = if cur.ptr == 0u64 || cur.discarded {
+        heap_alloc(mut nt, nt.process_heap_handle(), hf, u_bytes)
+    } else {
+        heap_re_alloc(mut nt, nt.process_heap_handle(), hf, cur.ptr, u_bytes)
+    }
+    if new_ptr == 0u64 {
+        return 0u64
+    }
+    if cur.ptr != 0u64 && cur.ptr != new_ptr {
+        let _ = state.global_ptr_to_handle.remove(cur.ptr)
+    }
+    state.global_ptr_to_handle.insert(new_ptr, h_mem)
+    let _ = state.global_handles.get_mut(raw) { mut obj =>
+        obj.ptr = new_ptr
+        obj.size = u_bytes
+        obj.discarded = false
+    }
+    h_mem
+}

@@ -137,6 +137,15 @@ int32_t  aspf_mem_vm_protect(uint64_t addr, uint64_t len, uint32_t prot);
 int32_t  aspf_mem_vm_free(uint64_t addr, uint64_t len);
 uint64_t aspf_mem_page_size(void);
 
+// Anonymous & file-backed shared/private VM mappings (for Win32 FileMapping).
+int32_t  aspf_mem_shm_create(uint64_t size);
+int32_t  aspf_mem_fd_dup(int32_t fd);
+int32_t  aspf_mem_fd_close(int32_t fd);
+int64_t  aspf_mem_fd_size(int32_t fd);
+int32_t  aspf_mem_fd_truncate(int32_t fd, uint64_t size);
+uint64_t aspf_mem_vm_map_fd(int32_t fd, uint64_t offset, uint64_t len, uint32_t prot, uint64_t hint, int32_t fixed, int32_t shared);
+int32_t  aspf_mem_vm_flush(uint64_t addr, uint64_t len);
+
 // ---------------------------------------------------------------------------
 // 4. Thread-local storage & mutable process-global slots.
 //    Fixed fast `_Thread_local` bank (32 slots) + dynamic pthread_key_* helpers

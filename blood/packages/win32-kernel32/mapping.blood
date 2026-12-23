@@ -1,0 +1,504 @@
+/// Clean-room Win32 file-mapping API (`CreateFileMapping{A,W}`, `OpenFileMapping{A,W}`,
+/// `MapViewOfFile`, `MapViewOfFileEx`, `UnmapViewOfFile`, `FlushViewOfFile`).
+///
+/// Backed by anonymous unlinked shared-memory fds (`port_guest_mem.shm_create`) for
+/// `INVALID_HANDLE_VALUE` or duplicated POSIX file descriptors (`port_guest_mem.fd_dup`)
+/// for open file handles, mapped with `mmap(MAP_SHARED | MAP_PRIVATE)` so multiple
+/// views of the same mapping at distinct addresses share live memory coherently and
+/// `VirtualQuery` reports `MEM_MAPPED` via `win32_ntdll.VmTable.register_mapped`.
+namespace win32_kernel32
+
+priv const FM_PAYLOAD_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF
+priv const FM_ALLOC_GRANULARITY: u64 = 65_536
+
+priv const FM_ACCESS_COPY: u32 = 0x0001u32
+priv const FM_ACCESS_WRITE: u32 = 0x0002u32
+priv const FM_ACCESS_READ: u32 = 0x0004u32
+priv const FM_ACCESS_EXECUTE: u32 = 0x0020u32
+
+priv const FM_PAGE_READONLY: u32 = 0x02u32
+priv const FM_PAGE_READWRITE: u32 = 0x04u32
+priv const FM_PAGE_WRITECOPY: u32 = 0x08u32
+priv const FM_PAGE_EXECUTE_READ: u32 = 0x20u32
+priv const FM_PAGE_EXECUTE_READWRITE: u32 = 0x40u32
+priv const FM_PAGE_EXECUTE_WRITECOPY: u32 = 0x80u32
+
+priv const FM_ERR_FILE_NOT_FOUND: u32 = 2u32
+priv const FM_ERR_ACCESS_DENIED: u32 = 5u32
+priv const FM_ERR_ALREADY_EXISTS: u32 = 183u32
+priv const FM_ERR_FILE_INVALID: u32 = 1006u32
+priv const FM_ERR_MAPPED_ALIGNMENT: u32 = 1132u32
+
+@derive(Eq, Show)
+priv struct FileMappingObj {
+    fd: i32
+    size: u64
+    protect: u32
+    writable: bool
+    name: Option<str>
+}
+
+priv fn tag_fm_handle(raw: u64) -> u64 {
+    FILE_MAP_HANDLE_TAG | (raw & FM_PAYLOAD_MASK)
+}
+
+priv fn untag_fm_handle(h: u64) -> Option<u64> {
+    if (h & TP_HANDLE_TAG_MASK) != FILE_MAP_HANDLE_TAG {
+        return .None
+    }
+    let raw = h & FM_PAYLOAD_MASK
+    if !win32_rt_base.is_valid_handle_bits(raw) {
+        return .None
+    }
+    .Some(raw)
+}
+
+/// Return `true` iff `h` carries `FILE_MAP_HANDLE_TAG` (`0x59 << 56`).
+pub fn is_file_mapping_handle(h: u64) -> bool {
+    (h & TP_HANDLE_TAG_MASK) == FILE_MAP_HANDLE_TAG
+}
+
+priv fn parse_mapping_protect(fl_protect: u32) -> Option<(u32, bool)> {
+    // Strip standard SEC_COMMIT (0x8000000) / SEC_RESERVE / SEC_NOCACHE / SEC_LARGE_PAGES bits.
+    let base = fl_protect & 0xFFu32
+    match base {
+        FM_PAGE_READONLY | FM_PAGE_EXECUTE_READ => .Some((base, false))
+        FM_PAGE_READWRITE | FM_PAGE_EXECUTE_READWRITE => .Some((base, true))
+        FM_PAGE_WRITECOPY | FM_PAGE_EXECUTE_WRITECOPY => .Some((base, false))
+        _ => .None
+    }
+}
+
+priv fn create_file_mapping_impl(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    fl_protect: u32,
+    max_size_high: u32,
+    max_size_low: u32,
+    name_opt: Option<str>,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((base_prot, writable)) = parse_mapping_protect(fl_protect) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let req_size = (max_size_high.to_u64() << 32) | max_size_low.to_u64()
+
+    // Check existing named mapping first (returns duplicated-fd handle + ERROR_ALREADY_EXISTS).
+    if name_opt is .Some(ref_name) && !ref_name.is_empty() {
+        if state.named_mappings.get_cloned_str(ref_name) is .Some(existing_h) {
+            if untag_fm_handle(existing_h) is .Some(eraw) {
+                if state.file_mappings.get(eraw) is .Some(eobj) {
+                    let dup_fd = match (try port_guest_mem.fd_dup(eobj.fd)) {
+                        .Ok(d) => d
+                        .Err(_) => {
+                            set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+                            return 0
+                        }
+                    }
+                    let obj = FileMappingObj {
+                        fd: dup_fd
+                        size: eobj.size
+                        protect: eobj.protect
+                        writable: eobj.writable
+                        name: .None
+                    }
+                    match (try state.file_mappings.insert(.Other, move obj)) {
+                        .Ok(raw) => {
+                            let h = tag_fm_handle(raw)
+                            state.file_mapping_fds.insert(h, dup_fd)
+                            set_last_error_raw(FM_ERR_ALREADY_EXISTS)
+                            return h
+                        }
+                        .Err(_) => {
+                            let _ = (try port_guest_mem.fd_close(dup_fd)).is_ok()
+                            set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+                            return 0
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let is_anon = h_file == std.u64.MAX || h_file == 0xFFFF_FFFFu64
+    let fd: i32 = -1i32
+    let size: u64 = 0u64
+    if is_anon {
+        if req_size == 0 {
+            set_last_error_raw(ERROR_INVALID_PARAMETER)
+            return 0
+        }
+        let host_ps = nt.vm.host_page_size()
+        let .Some(backing) = align_up64(req_size, host_ps) else {
+            set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+            return 0
+        }
+        match (try port_guest_mem.shm_create(backing)) {
+            .Ok(new_fd) => {
+                fd = new_fd
+                size = req_size
+            }
+            .Err(_) => {
+                set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+                return 0
+            }
+        }
+    } else {
+        if h_file == 0 {
+            set_last_error_raw(ERROR_INVALID_HANDLE)
+            return 0
+        }
+        let raw_fd: i32 = match nt.handles.get(h_file) {
+            .Some(.File(f)) if !f.is_dir => f.raw_fd
+            _ => {
+                set_last_error_raw(ERROR_INVALID_HANDLE)
+                return 0
+            }
+        }
+        let dup_fd = match (try port_guest_mem.fd_dup(raw_fd)) {
+            .Ok(d) => d
+            .Err(_) => {
+                set_last_error_raw(ERROR_INVALID_HANDLE)
+                return 0
+            }
+        }
+        let cur_sz = match (try port_guest_mem.fd_size(dup_fd)) {
+            .Ok(s) => s
+            .Err(_) => {
+                let _ = (try port_guest_mem.fd_close(dup_fd)).is_ok()
+                set_last_error_raw(FM_ERR_FILE_INVALID)
+                return 0
+            }
+        }
+        if req_size == 0 {
+            if cur_sz == 0 {
+                let _ = (try port_guest_mem.fd_close(dup_fd)).is_ok()
+                set_last_error_raw(FM_ERR_FILE_INVALID)
+                return 0
+            }
+            size = cur_sz
+        } else {
+            if req_size > cur_sz {
+                if !writable {
+                    let _ = (try port_guest_mem.fd_close(dup_fd)).is_ok()
+                    set_last_error_raw(FM_ERR_ACCESS_DENIED)
+                    return 0
+                }
+                if (try port_guest_mem.fd_truncate(dup_fd, req_size)) is .Err(_) {
+                    let _ = (try port_guest_mem.fd_close(dup_fd)).is_ok()
+                    set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+                    return 0
+                }
+            }
+            size = req_size
+        }
+        fd = dup_fd
+    }
+
+    let stored_name: Option<str> = match name_opt {
+        .Some(nm) if !nm.is_empty() => .Some(nm.clone())
+        _ => .None
+    }
+    let obj = FileMappingObj {
+        fd
+        size
+        protect: base_prot
+        writable
+        name: stored_name.clone()
+    }
+    let raw = match (try state.file_mappings.insert(.Other, move obj)) {
+        .Ok(r) => r
+        .Err(_) => {
+            let _ = (try port_guest_mem.fd_close(fd)).is_ok()
+            set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+            return 0
+        }
+    }
+    let h = tag_fm_handle(raw)
+    state.file_mapping_fds.insert(h, fd)
+    if stored_name is .Some(nm) {
+        state.named_mappings.insert(nm, h)
+    }
+    set_last_error_raw(0u32)
+    h
+}
+
+pub fn create_file_mapping_a(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    _lp_attrs: u64,
+    fl_protect: u32,
+    max_size_high: u32,
+    max_size_low: u32,
+    lp_name: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let name_opt: Option<str> = if lp_name == 0 {
+        .None
+    } else {
+        let .Some(s) = read_guest_cstr(lp_name, ERROR_INVALID_PARAMETER) else { return 0 }
+        .Some(s)
+    }
+    create_file_mapping_impl(mut state, nt, h_file, fl_protect, max_size_high, max_size_low, name_opt)
+}
+
+pub fn create_file_mapping_w(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    _lp_attrs: u64,
+    fl_protect: u32,
+    max_size_high: u32,
+    max_size_low: u32,
+    lp_name: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let name_opt: Option<str> = if lp_name == 0 {
+        .None
+    } else {
+        let .Some(s) = read_guest_wstr(lp_name, ERROR_INVALID_PARAMETER) else { return 0 }
+        .Some(s)
+    }
+    create_file_mapping_impl(mut state, nt, h_file, fl_protect, max_size_high, max_size_low, name_opt)
+}
+
+priv fn open_file_mapping_impl(
+    mut state: Kernel32State,
+    desired_access: u32,
+    name: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if name.is_empty() {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(existing_h) = state.named_mappings.get_cloned_str(name) else {
+        set_last_error_raw(FM_ERR_FILE_NOT_FOUND)
+        return 0
+    }
+    let .Some(eraw) = untag_fm_handle(existing_h) else {
+        set_last_error_raw(FM_ERR_FILE_NOT_FOUND)
+        return 0
+    }
+    let .Some(eobj) = state.file_mappings.get(eraw) else {
+        set_last_error_raw(FM_ERR_FILE_NOT_FOUND)
+        return 0
+    }
+    let want_write = (desired_access & FM_ACCESS_WRITE) != 0u32 && (desired_access & FM_ACCESS_COPY) == 0u32
+    if want_write && !eobj.writable {
+        set_last_error_raw(FM_ERR_ACCESS_DENIED)
+        return 0
+    }
+    let dup_fd = match (try port_guest_mem.fd_dup(eobj.fd)) {
+        .Ok(d) => d
+        .Err(_) => {
+            set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+            return 0
+        }
+    }
+    let obj = FileMappingObj {
+        fd: dup_fd
+        size: eobj.size
+        protect: eobj.protect
+        writable: eobj.writable && (desired_access & FM_ACCESS_WRITE) != 0u32
+        name: .None
+    }
+    match (try state.file_mappings.insert(.Other, move obj)) {
+        .Ok(raw) => {
+            let h = tag_fm_handle(raw)
+            state.file_mapping_fds.insert(h, dup_fd)
+            set_last_error_raw(0u32)
+            h
+        }
+        .Err(_) => {
+            let _ = (try port_guest_mem.fd_close(dup_fd)).is_ok()
+            set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+            0
+        }
+    }
+}
+
+pub fn open_file_mapping_a(
+    mut state: Kernel32State,
+    desired_access: u32,
+    _inherit: u32,
+    lp_name: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(name) = read_guest_cstr(lp_name, ERROR_INVALID_PARAMETER) else { return 0 }
+    open_file_mapping_impl(mut state, desired_access, name)
+}
+
+pub fn open_file_mapping_w(
+    mut state: Kernel32State,
+    desired_access: u32,
+    _inherit: u32,
+    lp_name: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(name) = read_guest_wstr(lp_name, ERROR_INVALID_PARAMETER) else { return 0 }
+    open_file_mapping_impl(mut state, desired_access, name)
+}
+
+/// Close a `FILE_MAP_HANDLE_TAG`-tagged file-mapping handle. Existing mapped views
+/// remain valid until unmapped via `UnmapViewOfFile` (matching Win32 and POSIX).
+pub fn close_file_mapping(
+    mut state: Kernel32State,
+    h_map: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = untag_fm_handle(h_map) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let .Ok(.Destroyed { value: obj, .. }) = try state.file_mappings.close(raw) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if obj.name is .Some(nm) {
+        if state.named_mappings.get_cloned_str(nm) is .Some(cur) && cur == h_map {
+            let _ = state.named_mappings.remove(nm)
+        }
+    }
+    let _ = state.file_mapping_fds.remove(h_map)
+    let _ = (try port_guest_mem.fd_close(obj.fd)).is_ok()
+    1
+}
+
+pub fn map_view_of_file_ex(
+    state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    h_map: u64,
+    desired_access: u32,
+    file_offset_high: u32,
+    file_offset_low: u32,
+    num_bytes: u64,
+    base_addr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = untag_fm_handle(h_map) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let .Some(obj) = state.file_mappings.get(raw) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let offset = (file_offset_high.to_u64() << 32) | file_offset_low.to_u64()
+    if (offset % FM_ALLOC_GRANULARITY) != 0 {
+        set_last_error_raw(FM_ERR_MAPPED_ALIGNMENT)
+        return 0
+    }
+    if offset >= obj.size {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let avail = obj.size - offset
+    let map_len = if num_bytes == 0 { avail } else { num_bytes }
+    if map_len == 0 || map_len > avail {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+
+    let is_copy = (desired_access & FM_ACCESS_COPY) != 0u32
+        || obj.protect == FM_PAGE_WRITECOPY
+        || obj.protect == FM_PAGE_EXECUTE_WRITECOPY
+    let is_write = (desired_access & FM_ACCESS_WRITE) != 0u32
+    let is_read = (desired_access & FM_ACCESS_READ) != 0u32 || is_write || is_copy
+    let is_exec = (desired_access & FM_ACCESS_EXECUTE) != 0u32
+    if is_write && !is_copy && !obj.writable {
+        set_last_error_raw(FM_ERR_ACCESS_DENIED)
+        return 0
+    }
+    // Never map RWX on host (W^X); keep logical Win32 protect accurate.
+    let host_prot: u32 = if is_write || is_copy {
+        port_guest_mem.PROT_RW
+    } else if is_read || is_exec {
+        port_guest_mem.PROT_READ
+    } else {
+        port_guest_mem.PROT_NONE
+    }
+    let win_prot: u32 = if is_copy {
+        if is_exec { FM_PAGE_EXECUTE_WRITECOPY } else { FM_PAGE_WRITECOPY }
+    } else if is_write {
+        if is_exec { FM_PAGE_EXECUTE_READWRITE } else { FM_PAGE_READWRITE }
+    } else if is_exec {
+        FM_PAGE_EXECUTE_READ
+    } else {
+        FM_PAGE_READONLY
+    }
+
+    let host_ps = nt.vm.host_page_size()
+    let .Some(host_len) = align_up64(map_len, host_ps) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let .Some(logical_len) = align_up64(map_len, win32_ntdll.GUEST_PAGE_SIZE) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    if base_addr != 0 && (base_addr % FM_ALLOC_GRANULARITY) != 0 {
+        set_last_error_raw(FM_ERR_MAPPED_ALIGNMENT)
+        return 0
+    }
+    let shared = !is_copy
+    let sharing = if shared { port_guest_mem.MapSharing.Shared } else { port_guest_mem.MapSharing.Private }
+    let va = match (try port_guest_mem.vm_map_fd(obj.fd, offset, host_len, host_prot, base_addr, base_addr != 0, sharing)) {
+        .Ok(p) => p
+        .Err(_) => {
+            set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+            return 0
+        }
+    }
+    if !nt.vm.register_mapped(va, logical_len, host_len, obj.protect, win_prot) {
+        let _ = (try port_guest_mem.vm_free(va, host_len)).is_ok()
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    set_last_error_raw(0u32)
+    va
+}
+
+pub fn map_view_of_file(
+    state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    h_map: u64,
+    desired_access: u32,
+    file_offset_high: u32,
+    file_offset_low: u32,
+    num_bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    map_view_of_file_ex(state, mut nt, h_map, desired_access, file_offset_high, file_offset_low, num_bytes, 0)
+}
+
+pub fn unmap_view_of_file(
+    mut nt: win32_ntdll.NtdllState,
+    base_addr: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if base_addr == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(host_len) = nt.vm.unregister_mapped(base_addr) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let _ = (try port_guest_mem.vm_free(base_addr, host_len)).is_ok()
+    1
+}
+
+pub fn flush_view_of_file(
+    nt: win32_ntdll.NtdllState,
+    base_addr: u64,
+    num_bytes: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if base_addr == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let host_ps = nt.vm.host_page_size()
+    let aligned = align_down64(base_addr, host_ps)
+    let span = if num_bytes == 0 { host_ps } else { num_bytes + (base_addr - aligned) }
+    match (try port_guest_mem.vm_flush(aligned, span)) {
+        .Ok(_) => 1
+        .Err(_) => {
+            set_last_error_raw(ERROR_INVALID_PARAMETER)
+            0
+        }
+    }
+}

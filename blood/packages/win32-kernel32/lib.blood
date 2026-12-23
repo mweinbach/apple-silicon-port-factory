@@ -180,6 +180,10 @@ pub const WRITE_WATCH_FAILED: u32 = 0xFFFF_FFFF
 /// kernel (`0x00`) and all other `win32-*` subsystem handles.
 pub const TP_HANDLE_TAG_MASK: u64 = 0xFF00_0000_0000_0000
 pub const TP_HANDLE_TAG: u64 = 0x5100_0000_0000_0000
+/// Top-byte tag (`'Y' << 56`) for `CreateFileMapping{A,W}` section handles.
+pub const FILE_MAP_HANDLE_TAG: u64 = 0x5900_0000_0000_0000
+/// Top-byte tag (`'Z' << 56`) for moveable `GlobalAlloc`/`LocalAlloc` (`HGLOBAL`/`HLOCAL`) handles.
+pub const HGLOBAL_HANDLE_TAG: u64 = 0x5A00_0000_0000_0000
 pub const TP_CALLBACK_ENVIRON_V1_SIZE: u64 = 64
 pub const TP_CALLBACK_ENVIRON_V3_SIZE: u64 = 72
 pub const TP_CALLBACK_PRIORITY_HIGH: u32 = 0
@@ -590,6 +594,16 @@ pub struct Kernel32State {
     /// Lazily-allocated internal `PROT_RW` scratch page for `win32_ntdll` out-params.
     priv scratch_va: u64
     priv scratch_len: u64
+    /// File-mapping objects (`'Y'`-tagged handles) backed by duplicated or anonymous POSIX fds.
+    priv file_mappings: win32_rt_base.HandleTable<FileMappingObj>
+    /// Live POSIX fds owned by `file_mappings` (keyed by tagged handle) for `destroy()`.
+    priv file_mapping_fds: Map<u64, i32>
+    /// Named file-mapping index (`name -> tagged handle`).
+    priv named_mappings: Map<str, u64>
+    /// Moveable `HGLOBAL`/`HLOCAL` objects (`'Z'`-tagged handles) backed by the process heap.
+    priv global_handles: win32_rt_base.HandleTable<GlobalMemObj>
+    /// Reverse lookup `heap_ptr -> tagged HGLOBAL` for `GlobalHandle`/`LocalHandle`.
+    priv global_ptr_to_handle: Map<u64, u64>
     priv destroyed: bool
 }
 
@@ -649,6 +663,11 @@ pub fn Kernel32State.new(move config: Kernel32Config) -> Kernel32State {
         env_blocks: Map.new()
         scratch_va: 0
         scratch_len: 0
+        file_mappings: win32_rt_base.HandleTable.with_capacity(8)
+        file_mapping_fds: Map.new()
+        named_mappings: Map.new()
+        global_handles: win32_rt_base.HandleTable.with_capacity(8)
+        global_ptr_to_handle: Map.new()
         destroyed: false
     }
 }
@@ -776,6 +795,16 @@ pub fn Kernel32State.destroy(
     state.unhandled_exception_filter = 0
     state.env.clear()
     state.pinned_modules.clear()
+    state.named_mappings.clear()
+    let fm_keys = state.file_mapping_fds.keys()
+    for h in fm_keys {
+        if state.file_mapping_fds.remove(h) is .Some(fd) {
+            let _ = (try port_guest_mem.fd_close(fd)).is_ok()
+        }
+    }
+    state.file_mappings = win32_rt_base.HandleTable.new()
+    state.global_ptr_to_handle.clear()
+    state.global_handles = win32_rt_base.HandleTable.new()
     if state.scratch_va != 0 {
         let _ = guest_vm_free(state.scratch_va, state.scratch_len)
         state.scratch_va = 0

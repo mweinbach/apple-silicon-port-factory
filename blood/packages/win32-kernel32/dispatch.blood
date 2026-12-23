@@ -251,12 +251,32 @@ pub const EXP_GET_FILE_INFORMATION_BY_HANDLE_EX: u32 = 225
 pub const EXP_SET_FILE_INFORMATION_BY_HANDLE: u32 = 226
 pub const EXP_GET_EXIT_CODE_THREAD: u32 = 227
 pub const EXP_RTL_PC_TO_FILE_HEADER: u32 = 228
+pub const EXP_CREATE_FILE_MAPPING_A: u32 = 229
+pub const EXP_CREATE_FILE_MAPPING_W: u32 = 230
+pub const EXP_OPEN_FILE_MAPPING_A: u32 = 231
+pub const EXP_OPEN_FILE_MAPPING_W: u32 = 232
+pub const EXP_MAP_VIEW_OF_FILE: u32 = 233
+pub const EXP_MAP_VIEW_OF_FILE_EX: u32 = 234
+pub const EXP_UNMAP_VIEW_OF_FILE: u32 = 235
+pub const EXP_FLUSH_VIEW_OF_FILE: u32 = 236
+pub const EXP_GLOBAL_REALLOC: u32 = 237
+pub const EXP_GLOBAL_LOCK: u32 = 238
+pub const EXP_GLOBAL_UNLOCK: u32 = 239
+pub const EXP_GLOBAL_SIZE: u32 = 240
+pub const EXP_GLOBAL_FLAGS: u32 = 241
+pub const EXP_GLOBAL_HANDLE: u32 = 242
+pub const EXP_LOCAL_REALLOC: u32 = 243
+pub const EXP_LOCAL_LOCK: u32 = 244
+pub const EXP_LOCAL_UNLOCK: u32 = 245
+pub const EXP_LOCAL_SIZE: u32 = 246
+pub const EXP_LOCAL_FLAGS: u32 = 247
+pub const EXP_LOCAL_HANDLE: u32 = 248
 
 /// Total number of distinct implemented `kernel32`/`kernelbase` exports.
-pub const KERNEL32_EXPORT_COUNT: u32 = 229
+pub const KERNEL32_EXPORT_COUNT: u32 = 249
 
 /// Canonical ordered export names indexed by export ID (`0..KERNEL32_EXPORT_COUNT`).
-pub const KERNEL32_EXPORT_NAMES: [str; 229] = [
+pub const KERNEL32_EXPORT_NAMES: [str; 249] = [
     "VirtualAlloc",
     "VirtualFree",
     "VirtualProtect",
@@ -486,6 +506,26 @@ pub const KERNEL32_EXPORT_NAMES: [str; 229] = [
     "SetFileInformationByHandle",
     "GetExitCodeThread",
     "RtlPcToFileHeader",
+    "CreateFileMappingA",
+    "CreateFileMappingW",
+    "OpenFileMappingA",
+    "OpenFileMappingW",
+    "MapViewOfFile",
+    "MapViewOfFileEx",
+    "UnmapViewOfFile",
+    "FlushViewOfFile",
+    "GlobalReAlloc",
+    "GlobalLock",
+    "GlobalUnlock",
+    "GlobalSize",
+    "GlobalFlags",
+    "GlobalHandle",
+    "LocalReAlloc",
+    "LocalLock",
+    "LocalUnlock",
+    "LocalSize",
+    "LocalFlags",
+    "LocalHandle",
 ]
 
 /// Look up the numeric export ID for a `kernel32`/`kernelbase` symbol name.
@@ -581,12 +621,19 @@ pub fn dispatch_kernel32_by_id(
         EXP_HEAP_FREE => ret32(heap_free(mut nt, args.arg(0), args.u32(1), args.arg(2)))
         EXP_HEAP_SIZE => .Return64(heap_size(nt, args.arg(0), args.u32(1), args.arg(2)))
         EXP_HEAP_VALIDATE => ret32(heap_validate(nt, args.arg(0), args.u32(1), args.arg(2)))
-        EXP_LOCAL_ALLOC => .Return64(local_alloc(mut nt, args.u32(0), args.arg(1)))
-        EXP_LOCAL_FREE => .Return64(local_free(mut nt, args.arg(0)))
-        EXP_GLOBAL_ALLOC => .Return64(global_alloc(mut nt, args.u32(0), args.arg(1)))
-        EXP_GLOBAL_FREE => .Return64(global_free(mut nt, args.arg(0)))
+        EXP_LOCAL_ALLOC => .Return64(global_alloc_ex(mut state, mut nt, args.u32(0), args.arg(1)))
+        EXP_LOCAL_FREE => .Return64(global_free_ex(mut state, mut nt, args.arg(0)))
+        EXP_GLOBAL_ALLOC => .Return64(global_alloc_ex(mut state, mut nt, args.u32(0), args.arg(1)))
+        EXP_GLOBAL_FREE => .Return64(global_free_ex(mut state, mut nt, args.arg(0)))
 
-        EXP_CLOSE_HANDLE => ret32(close_handle(mut nt, args.arg(0)))
+        EXP_CLOSE_HANDLE => {
+            let h = args.arg(0)
+            if is_file_mapping_handle(h) {
+                ret32(close_file_mapping(mut state, h))
+            } else {
+                ret32(close_handle(mut nt, h))
+            }
+        }
         EXP_DUPLICATE_HANDLE => ret32(duplicate_handle(
             mut nt, args.arg(0), args.arg(1), args.arg(2), args.arg(3),
             args.u32(4), args.u32(5), args.u32(6),
@@ -1073,6 +1120,34 @@ pub fn dispatch_kernel32_by_id(
         ))
         EXP_GET_EXIT_CODE_THREAD => ret32(get_exit_code_thread(args.arg(0), args.arg(1)))
         EXP_RTL_PC_TO_FILE_HEADER => .Return64(rtl_pc_to_file_header(args.arg(0), args.arg(1)))
+        EXP_CREATE_FILE_MAPPING_A => .Return64(create_file_mapping_a(
+            mut state, nt, args.arg(0), args.arg(1), args.u32(2), args.u32(3), args.u32(4), args.arg(5),
+        ))
+        EXP_CREATE_FILE_MAPPING_W => .Return64(create_file_mapping_w(
+            mut state, nt, args.arg(0), args.arg(1), args.u32(2), args.u32(3), args.u32(4), args.arg(5),
+        ))
+        EXP_OPEN_FILE_MAPPING_A => .Return64(open_file_mapping_a(
+            mut state, args.u32(0), args.u32(1), args.arg(2),
+        ))
+        EXP_OPEN_FILE_MAPPING_W => .Return64(open_file_mapping_w(
+            mut state, args.u32(0), args.u32(1), args.arg(2),
+        ))
+        EXP_MAP_VIEW_OF_FILE => .Return64(map_view_of_file(
+            state, mut nt, args.arg(0), args.u32(1), args.u32(2), args.u32(3), args.arg(4),
+        ))
+        EXP_MAP_VIEW_OF_FILE_EX => .Return64(map_view_of_file_ex(
+            state, mut nt, args.arg(0), args.u32(1), args.u32(2), args.u32(3), args.arg(4), args.arg(5),
+        ))
+        EXP_UNMAP_VIEW_OF_FILE => ret32(unmap_view_of_file(mut nt, args.arg(0)))
+        EXP_FLUSH_VIEW_OF_FILE => ret32(flush_view_of_file(nt, args.arg(0), args.arg(1)))
+        EXP_GLOBAL_REALLOC | EXP_LOCAL_REALLOC => .Return64(global_realloc(
+            mut state, mut nt, args.arg(0), args.arg(1), args.u32(2),
+        ))
+        EXP_GLOBAL_LOCK | EXP_LOCAL_LOCK => .Return64(global_lock(mut state, args.arg(0)))
+        EXP_GLOBAL_UNLOCK | EXP_LOCAL_UNLOCK => ret32(global_unlock(mut state, args.arg(0)))
+        EXP_GLOBAL_SIZE | EXP_LOCAL_SIZE => .Return64(global_size(state, nt, args.arg(0)))
+        EXP_GLOBAL_FLAGS | EXP_LOCAL_FLAGS => ret32(global_flags(state, args.arg(0)))
+        EXP_GLOBAL_HANDLE | EXP_LOCAL_HANDLE => .Return64(global_handle(state, args.arg(0)))
         _ => .Unimplemented
     }
 }

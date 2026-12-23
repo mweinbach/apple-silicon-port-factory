@@ -7,14 +7,17 @@
 #include "guest_mem.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #if !defined(__aarch64__) && !defined(__arm__) && !defined(__x86_64__) && !defined(__i386__)
@@ -571,6 +574,131 @@ int32_t aspf_mem_vm_free(uint64_t addr, uint64_t len) {
 uint64_t aspf_mem_page_size(void) {
     long ps = sysconf(_SC_PAGESIZE);
     return (ps > 0) ? (uint64_t)ps : 4096u;
+}
+
+int32_t aspf_mem_shm_create(uint64_t size) {
+    if (size == 0 || size > (uint64_t)INT64_MAX) {
+        return -EINVAL;
+    }
+    const char *dir = getenv("TMPDIR");
+    if (dir == NULL || dir[0] == '\0') {
+        dir = "/tmp";
+    }
+    char tmpl[512];
+    size_t dlen = strlen(dir);
+    while (dlen > 1 && dir[dlen - 1] == '/') {
+        dlen--;
+    }
+    int n = snprintf(tmpl, sizeof(tmpl), "%.*s/aspf-shm-XXXXXX", (int)dlen, dir);
+    if (n <= 0 || (size_t)n >= sizeof(tmpl)) {
+        n = snprintf(tmpl, sizeof(tmpl), "/tmp/aspf-shm-XXXXXX");
+        if (n <= 0 || (size_t)n >= sizeof(tmpl)) {
+            return -ENAMETOOLONG;
+        }
+    }
+    int fd = mkstemp(tmpl);
+    if (fd < 0) {
+        return -errno;
+    }
+    (void)unlink(tmpl);
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    if (ftruncate(fd, (off_t)size) != 0) {
+        int err = errno;
+        (void)close(fd);
+        return -err;
+    }
+    return (int32_t)fd;
+}
+
+int32_t aspf_mem_fd_dup(int32_t fd) {
+    if (fd < 0) {
+        return -EBADF;
+    }
+    int dupfd = fcntl((int)fd, F_DUPFD_CLOEXEC, 0);
+    if (dupfd < 0) {
+        return -errno;
+    }
+    return (int32_t)dupfd;
+}
+
+int32_t aspf_mem_fd_close(int32_t fd) {
+    if (fd < 0) {
+        return -EBADF;
+    }
+    if (close((int)fd) != 0) {
+        return -errno;
+    }
+    return 0;
+}
+
+int64_t aspf_mem_fd_size(int32_t fd) {
+    if (fd < 0) {
+        return -EBADF;
+    }
+    struct stat st;
+    if (fstat((int)fd, &st) != 0) {
+        return -errno;
+    }
+    if (st.st_size < 0) {
+        return 0;
+    }
+    return (int64_t)st.st_size;
+}
+
+int32_t aspf_mem_fd_truncate(int32_t fd, uint64_t size) {
+    if (fd < 0) {
+        return -EBADF;
+    }
+    if (size > (uint64_t)INT64_MAX) {
+        return -EINVAL;
+    }
+    if (ftruncate((int)fd, (off_t)size) != 0) {
+        return -errno;
+    }
+    return 0;
+}
+
+uint64_t aspf_mem_vm_map_fd(
+    int32_t fd,
+    uint64_t offset,
+    uint64_t len,
+    uint32_t prot,
+    uint64_t hint,
+    int32_t fixed,
+    int32_t shared
+) {
+    if (fd < 0 || len == 0 || offset > (uint64_t)INT64_MAX || (prot & ASPF_PROT_EXEC) != 0) {
+        errno = EINVAL;
+        return 0;
+    }
+    int mprot = PROT_NONE;
+    if (aspf_prot_to_posix(prot, &mprot) != 0) {
+        errno = EINVAL;
+        return 0;
+    }
+    int flags = (shared != 0) ? MAP_SHARED : MAP_PRIVATE;
+    if (fixed != 0) {
+        if (hint == 0) {
+            errno = EINVAL;
+            return 0;
+        }
+        flags |= MAP_FIXED;
+    }
+    void *p = mmap((void *)(uintptr_t)hint, (size_t)len, mprot, flags, (int)fd, (off_t)offset);
+    if (p == MAP_FAILED) {
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)p;
+}
+
+int32_t aspf_mem_vm_flush(uint64_t addr, uint64_t len) {
+    if (addr == 0 || len == 0) {
+        return -EINVAL;
+    }
+    if (msync((void *)(uintptr_t)addr, (size_t)len, MS_SYNC) != 0) {
+        return -errno;
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------------------

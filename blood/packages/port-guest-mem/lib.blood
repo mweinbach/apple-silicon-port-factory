@@ -279,6 +279,13 @@ pub shareable extern service GuestMemSys {
     fn vm_protect(addr: u64, len: u64, prot: u32) -> i32 = "aspf_mem_vm_protect"
     fn vm_free(addr: u64, len: u64) -> i32 = "aspf_mem_vm_free"
     fn page_size() -> u64 = "aspf_mem_page_size"
+    fn shm_create(size: u64) -> i32 = "aspf_mem_shm_create"
+    fn fd_dup(fd: i32) -> i32 = "aspf_mem_fd_dup"
+    fn fd_close(fd: i32) -> i32 = "aspf_mem_fd_close"
+    fn fd_size(fd: i32) -> i64 = "aspf_mem_fd_size"
+    fn fd_truncate(fd: i32, size: u64) -> i32 = "aspf_mem_fd_truncate"
+    fn vm_map_fd(fd: i32, offset: u64, len: u64, prot: u32, hint: u64, fixed: i32, shared: i32) -> u64 = "aspf_mem_vm_map_fd"
+    fn vm_flush(addr: u64, len: u64) -> i32 = "aspf_mem_vm_flush"
 
     // 4. TLS & globals
     fn tls_get(slot: u32) -> u64 = "aspf_tls_get"
@@ -748,6 +755,78 @@ pub fn vm_free(addr: u64, len: u64) needs { GuestMemSys } fails { MemError } {
 
 pub fn page_size() -> u64 needs { GuestMemSys } {
     GuestMemSys.page_size()
+}
+
+pub fn shm_create(size: u64) -> i32 needs { GuestMemSys } fails { MemError } {
+    if size == 0 { fail .InvalidLength }
+    let rc = GuestMemSys.shm_create(size)
+    if rc < 0 { check_rc(rc)? }
+    rc
+}
+
+pub fn fd_dup(fd: i32) -> i32 needs { GuestMemSys } fails { MemError } {
+    let rc = GuestMemSys.fd_dup(fd)
+    if rc < 0 { check_rc(rc)? }
+    rc
+}
+
+pub fn fd_close(fd: i32) needs { GuestMemSys } fails { MemError } {
+    check_rc(GuestMemSys.fd_close(fd))?
+}
+
+pub fn fd_size(fd: i32) -> u64 needs { GuestMemSys } fails { MemError } {
+    let rc = GuestMemSys.fd_size(fd)
+    if rc < 0i64 { check_rc(rc.to_i32())? }
+    rc.cast_unsigned()
+}
+
+pub fn fd_truncate(fd: i32, size: u64) needs { GuestMemSys } fails { MemError } {
+    check_rc(GuestMemSys.fd_truncate(fd, size))?
+}
+
+/// Memory-mapping sharing mode for `vm_map_fd`.
+@derive(Copy, Eq, Show)
+pub enum MapSharing {
+    Private
+    Shared
+}
+
+pub fn vm_map_fd(
+    fd: i32,
+    offset: u64,
+    len: u64,
+    prot: u32,
+    hint: u64,
+    fixed: bool,
+    sharing: MapSharing,
+) -> u64 needs { GuestMemSys } fails { MemError } {
+    if len == 0 { fail .InvalidLength }
+    check_prot(prot)?
+    if (prot & PROT_EXEC) != 0 { fail .InvalidProtection }
+    if fixed && hint == 0 { fail .NullAddress }
+    let shared_i32 = match sharing {
+        .Private => 0
+        .Shared => 1
+    }
+    let p = GuestMemSys.vm_map_fd(
+        fd,
+        offset,
+        len,
+        prot,
+        hint,
+        if fixed { 1 } else { 0 },
+        shared_i32,
+    )
+    if p == 0 {
+        fail .Os { code: GuestMemSys.last_errno() }
+    }
+    p
+}
+
+pub fn vm_flush(addr: u64, len: u64) needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    if len == 0 { fail .InvalidLength }
+    check_rc(GuestMemSys.vm_flush(addr, len))?
 }
 
 // ---------------------------------------------------------------------------

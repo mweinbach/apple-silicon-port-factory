@@ -149,6 +149,50 @@ pub fn VmTable.destroy(mut t: VmTable) needs { port_guest_mem.GuestMemSys } {
     t.committed_bytes = 0
 }
 
+/// Register an externally mapped `MEM_MAPPED` view so `NtQueryVirtualMemory` reports
+/// it accurately and `VmTable.destroy` unmaps it if still alive at teardown.
+pub fn VmTable.register_mapped(
+    mut t: VmTable,
+    base: u64,
+    size: u64,
+    host_len: u64,
+    alloc_protect: u32,
+    protect: u32,
+) -> bool {
+    if base == 0 || size == 0 || host_len == 0 {
+        return false
+    }
+    for i in 0..t.allocs.len() {
+        let a = t.allocs[i]
+        if ranges_overlap(base, host_len, a.base, a.host_len) {
+            return false
+        }
+    }
+    t.allocs.push(VmAllocation {
+        base
+        size
+        host_len
+        alloc_protect
+        mem_type: MEM_MAPPED
+        extents: [VmExtent { offset: 0, len: size, state: MEM_COMMIT, protect }]
+    })
+    true
+}
+
+/// Remove a previously registered `MEM_MAPPED` view at `base` and return its
+/// `host_len` for the caller to pass to `port_guest_mem.vm_free`.
+pub fn VmTable.unregister_mapped(mut t: VmTable, base: u64) -> Option<u64> {
+    let .Some(idx) = find_alloc_index_at_base(t, base) else { return .None }
+    if t.allocs[idx].mem_type != MEM_MAPPED {
+        return .None
+    }
+    let host_len = t.allocs[idx].host_len
+    if (try t.allocs.swap_remove(idx)).is_err() {
+        return .None
+    }
+    .Some(host_len)
+}
+
 priv fn find_alloc_index_containing(t: VmTable, addr: u64) -> Option<u64> {
     for i in 0..t.allocs.len() {
         let a = t.allocs[i]
