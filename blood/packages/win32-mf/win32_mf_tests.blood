@@ -1055,3 +1055,223 @@ test "vtable layouts context dispatch aligned 4k aliasing and propvariant round 
         free_scratch(mem)
     }
 }
+
+test "mf copy image handles contiguous strided negative stride overlap and nulls" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = MfState.new()
+        let mem = alloc_scratch()
+        let rsp = mem + 0x1000
+        defer {
+            st.destroy()
+            free_scratch(mem)
+        }
+
+        // Works without MFStartup; rejects null pointers and wrapping spans.
+        assert mf_copy_image(0, 4, mem + 1, 4, 4, 2) == E_POINTER
+        assert mf_copy_image(mem + 1, 4, 0, 4, 4, 2) == E_POINTER
+        assert mf_copy_image(mem + 1, 4, mem + 16, 4, 0, 4) == S_OK
+        assert mf_copy_image(mem + 1, 4, mem + 16, 4, 4, 0) == S_OK
+        assert mf_copy_image(std.u64.MAX - 2u64, 4, mem + 1, 4, 4, 2) == E_INVALIDARG
+        assert mf_copy_image(4u64, -16i32, mem + 64, 4, 4, 2) == E_INVALIDARG
+        assert mf_copy_image(mem + 64, 4, 8u64, std.i32.MIN, 4, 2) == E_INVALIDARG
+
+        // Contiguous fast path with unaligned +1 buffers.
+        let src = mem + 0x101
+        let dst = mem + 0x203
+        assert guest_write_bytes(src, [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+        assert guest_zero(dst, 16)
+        assert guest_wr_u64(rsp + 0x20, 4u64)
+        assert guest_wr_u64(rsp + 0x28, 3u64)
+        assert call_export_hr(mut st, "MFCopyImage", Win64Args.from_host_call(dst, 4, src, 4, rsp)) == S_OK
+        let got_contig = guest_read_bytes(dst, 12) ?? Vec.new()
+        assert got_contig.len() == 12 && got_contig[0] == 1u8 && got_contig[5] == 6u8 && got_contig[11] == 12u8
+
+        // Overlapping contiguous copy (memmove semantics: shift forward by 2 bytes).
+        assert mf_copy_image(src + 2, 4, src, 4, 4, 2) == S_OK
+        let got_ov = guest_read_bytes(src + 2, 8) ?? Vec.new()
+        assert got_ov[0] == 1u8 && got_ov[1] == 2u8 && got_ov[7] == 8u8
+
+        // Padded source stride (6) -> tighter destination stride (5), 3 rows of 3 bytes.
+        let psrc = mem + 0x301
+        let pdst = mem + 0x401
+        assert (try port_guest_mem.fill(pdst, 0xEEu8, 32)).is_ok()
+        assert guest_write_bytes(psrc + 0, [10u8, 11, 12, 0xAA, 0xAA, 0xAA])
+        assert guest_write_bytes(psrc + 6, [20u8, 21, 22, 0xAA, 0xAA, 0xAA])
+        assert guest_write_bytes(psrc + 12, [30u8, 31, 32, 0xAA, 0xAA, 0xAA])
+        assert mf_copy_image(pdst, 5, psrc, 6, 3, 3) == S_OK
+        let r_out = guest_read_bytes(pdst, 15) ?? Vec.new()
+        assert r_out[0] == 10u8 && r_out[2] == 12u8 && r_out[3] == 0xEEu8
+        assert r_out[5] == 20u8 && r_out[7] == 22u8 && r_out[8] == 0xEEu8
+        assert r_out[10] == 30u8 && r_out[12] == 32u8 && r_out[13] == 0xEEu8
+
+        // Negative bottom-up destination stride flips rows vertically (and dirty upper 32 bits in dispatch).
+        let flip = mem + 0x501
+        assert (try port_guest_mem.fill(flip, 0x77u8, 32)).is_ok()
+        assert guest_wr_u64(rsp + 0x20, 3u64)
+        assert guest_wr_u64(rsp + 0x28, 3u64)
+        let neg4_dirty = 0xDEAD_BEEF_0000_0000u64 | (-4i32).cast_unsigned().to_u64()
+        assert call_export_hr(
+            mut st,
+            "MFCopyImage",
+            Win64Args.from_host_call(flip + 8, neg4_dirty, psrc, 6, rsp),
+        ) == S_OK
+        let f_out = guest_read_bytes(flip, 12) ?? Vec.new()
+        assert f_out[0] == 30u8 && f_out[2] == 32u8 && f_out[3] == 0x77u8
+        assert f_out[4] == 20u8 && f_out[6] == 22u8
+        assert f_out[8] == 10u8 && f_out[10] == 12u8
+
+        // Negative source stride + zero destination/source broadcast check.
+        let unflip = mem + 0x601
+        assert mf_copy_image(unflip, 4, flip + 8, -4i32, 3, 3) == S_OK
+        assert guest_rd_u16(unflip) == .Some(0x0B0Au16)
+        assert guest_rd_u16(unflip + 8) == .Some(0x1F1Eu16)
+    }
+}
+
+test "mf stride image size buffer wrapper dxgi stubs and scheduled periodic work" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = MfState.new()
+        let mem = alloc_scratch()
+        let out = mem + 0x11
+        let guid_va = mem + 0x41
+        let rsp = mem + 0x1000
+        defer {
+            st.destroy()
+            free_scratch(mem)
+        }
+
+        assert MFPLAT_EXPORT_COUNT == 39u64
+        assert TOTAL_EXPORT_COUNT == 48u64
+        assert DISPATCH_BASE + TOTAL_EXPORT_COUNT * DISPATCH_STRIDE <= VTBL_ATTRIBUTES_BASE
+
+        // MFGetStrideForBitmapInfoHeader.
+        assert mf_get_stride_for_bitmap_info_header(D3DFMT_A8R8G8B8, 100, 0) == E_POINTER
+        assert mf_get_stride_for_bitmap_info_header(0x1234_5678u32, 100, out) == MF_E_INVALIDMEDIATYPE
+        assert mf_get_stride_for_bitmap_info_header(D3DFMT_A8R8G8B8, 100, out) == S_OK
+        assert guest_rd_u32(out) == .Some(400u32)
+        // RGB24 width 5 -> 15 bytes -> DWORD-aligned 16 bytes.
+        assert mf_get_stride_for_bitmap_info_header(D3DFMT_R8G8B8, 5, out) == S_OK
+        assert guest_rd_u32(out) == .Some(16u32)
+        assert mf_get_stride_for_bitmap_info_header(FOURCC_NV12, 1920, out) == S_OK
+        assert guest_rd_u32(out) == .Some(1920u32)
+        assert mf_get_stride_for_bitmap_info_header(FOURCC_YUY2, 3, out) == S_OK
+        assert guest_rd_u32(out) == .Some(8u32)
+        assert mf_get_stride_for_bitmap_info_header(D3DFMT_A32B32G32R32F, 0x2000_0000u32, out) == E_INVALIDARG
+
+        // MFCalculateImageSize.
+        assert mf_calculate_image_size(0, 64, 64, out) == E_POINTER
+        assert mf_calculate_image_size(guid_va, 64, 64, 0) == E_POINTER
+        assert guest_write_guid(guid_va, MF_VIDEO_FORMAT_H264)
+        assert mf_calculate_image_size(guid_va, 64, 64, out) == E_INVALIDARG
+        assert guest_write_guid(guid_va, MF_VIDEO_FORMAT_NV12)
+        assert mf_calculate_image_size(guid_va, 1920, 1080, out) == S_OK
+        assert guest_rd_u32(out) == .Some(3_110_400u32)
+        assert mf_calculate_image_size(guid_va, 64, 63, out) == E_INVALIDARG
+        assert guest_write_guid(guid_va, video_subtype_from_fourcc(D3DFMT_R8G8B8))
+        assert mf_calculate_image_size(guid_va, 5, 3, out) == S_OK
+        assert guest_rd_u32(out) == .Some(48u32)
+        assert guest_write_guid(guid_va, video_subtype_from_fourcc(FOURCC_P010))
+        assert mf_calculate_image_size(guid_va, 16, 4, out) == S_OK
+        assert guest_rd_u32(out) == .Some(192u32)
+
+        // DXGI buffer stubs zero *pp and return honest E_NOTIMPL.
+        assert guest_wr_u64(out, SENTINEL_PTR)
+        assert mf_create_dxgi_buffer(0, 0, out) == E_NOTIMPL
+        assert guest_rd_u64(out) == .Some(0u64)
+        assert guest_wr_u64(out, SENTINEL_PTR)
+        assert guest_wr_u64(rsp + 0x20, out)
+        assert call_export_hr(mut st, "MFCreateDXGISurfaceBuffer", Win64Args.from_host_call(0, 0, 0, 0, rsp)) == E_NOTIMPL
+        assert guest_rd_u64(out) == .Some(0u64)
+        assert mf_create_dxgi_buffer(0, 0, 0) == E_POINTER
+
+        // MFCreateMediaBufferWrapper lifecycle and parent refcount retention.
+        assert mf_create_media_buffer_wrapper(mut st, 0, 0, 0, out) == MF_E_PLATFORM_NOT_INITIALIZED
+        assert mf_startup(mut st, MF_VERSION, 0) == S_OK
+        let pp_parent = mem + 0x60
+        let pp_wrap = mem + 0x70
+        let pp_wrap2 = mem + 0x80
+        assert mf_create_memory_buffer(mut st, 32, pp_parent) == S_OK
+        let parent = guest_rd_u64(pp_parent) ?? 0u64
+        assert buf_lock(mut st, parent, out, 0, 0) == S_OK
+        let p_data = guest_rd_u64(out) ?? 0u64
+        assert guest_write_bytes(p_data, [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+        assert buf_set_current_length(mut st, parent, 10) == S_OK
+        assert buf_unlock(mut st, parent) == S_OK
+
+        // Reject out-of-bounds offset+length past parent.cur_len.
+        assert mf_create_media_buffer_wrapper(mut st, parent, 8, 3, pp_wrap) == E_INVALIDARG
+        assert mf_create_media_buffer_wrapper(mut st, parent, 3, 4, pp_wrap) == S_OK
+        let wrap = guest_rd_u64(pp_wrap) ?? 0u64
+        // Release parent before locking wrapper -> parent stays alive until wrapper releases.
+        assert com_release(mut st, parent) == 1u32
+        let pmax = mem + 0x90
+        let pcur = mem + 0x98
+        assert buf_lock(mut st, wrap, out, pmax, pcur) == S_OK
+        let w_data = guest_rd_u64(out) ?? 0u64
+        assert w_data == p_data + 3u64
+        assert guest_rd_u32(pmax) == .Some(4u32) && guest_rd_u32(pcur) == .Some(4u32)
+        let w_bytes = guest_read_bytes(w_data, 4) ?? Vec.new()
+        assert w_bytes[0] == 3u8 && w_bytes[3] == 6u8
+        assert buf_unlock(mut st, wrap) == S_OK
+        assert mf_create_media_buffer_wrapper(mut st, wrap, 1, 2, pp_wrap2) == S_OK
+        let wrap2 = guest_rd_u64(pp_wrap2) ?? 0u64
+        assert com_release(mut st, wrap) == 1u32
+        assert com_release(mut st, wrap2) == 0u32
+        assert st.live_object_count() == 0u32
+
+        // MFAllocateSerialWorkQueue locks parent private queue and cascades unlock.
+        let pq_base = mem + 0xA0
+        let pq_ser = mem + 0xA8
+        assert mf_allocate_serial_work_queue(mut st, 0x9999_0001u32, pq_ser) == MF_E_INVALID_WORKQUEUE
+        assert mf_allocate_work_queue_ex(mut st, MF_MULTITHREADED_WORKQUEUE, pq_base) == S_OK
+        let base_q = guest_rd_u32(pq_base) ?? 0u32
+        assert mf_allocate_serial_work_queue(mut st, base_q, pq_ser) == S_OK
+        let ser_q = guest_rd_u32(pq_ser) ?? 0u32
+        assert st.work_queue_count() == 2u64
+        assert mf_unlock_work_queue(mut st, base_q) == S_OK
+        assert st.work_queue_count() == 2u64
+        assert mf_unlock_work_queue(mut st, ser_q) == S_OK
+        assert st.work_queue_count() == 0u64
+
+        // MFPutWaitingWorkItem -> honest E_NOTIMPL after validation.
+        let pkey = mem + 0xB0
+        assert guest_wr_u64(pkey, SENTINEL_PTR)
+        assert mf_put_waiting_work_item(st, 0, 0, 0x1000, pkey) == E_INVALIDARG
+        assert guest_rd_u64(pkey) == .Some(0u64)
+        assert mf_put_waiting_work_item(st, 0x40, 0, 0x1000, pkey) == E_NOTIMPL
+
+        // MFScheduleWorkItem / MFCancelWorkItem.
+        assert mf_schedule_work_item(mut st, 0, 0, -50i64, pkey) == E_INVALIDARG
+        assert mf_schedule_work_item(mut st, 0x8000, 0x9000, -50i64, pkey) == S_OK
+        let skey = guest_rd_u64(pkey) ?? 0u64
+        assert skey != 0u64 && st.scheduled_work_item_count() == 1u64
+        assert mf_cancel_work_item(mut st, skey) == S_OK
+        assert st.scheduled_work_item_count() == 0u64
+        assert mf_cancel_work_item(mut st, skey) == MF_E_NOT_FOUND
+        assert mf_schedule_work_item(mut st, 0x8100, 0, 0i64, 0) == S_OK
+        let .Some(sitem) = st.pop_scheduled_work_item() else { assert false; return }
+        assert sitem.callback_va == 0x8100u64
+        assert com_release(mut st, sitem.result_va) == 0u32
+
+        // MFAddPeriodicCallback / MFRemovePeriodicCallback.
+        let pdw_key = mem + 0xC0
+        assert mf_add_periodic_callback(mut st, 0, 0, pdw_key) == E_INVALIDARG
+        assert mf_add_periodic_callback(mut st, 0xA000, 0xB000, pdw_key) == S_OK
+        let pck = guest_rd_u32(pdw_key) ?? 0u32
+        assert pck != 0u32 && st.periodic_callback_count() == 1u64
+        assert st.periodic_callback_info(pck).is_some()
+        assert mf_remove_periodic_callback(mut st, pck) == S_OK
+        assert st.periodic_callback_count() == 0u64
+        assert mf_remove_periodic_callback(mut st, pck) == MF_E_NOT_FOUND
+
+        // Every export in DllRegistry resolves uniquely and matches export_va.
+        let reg = win32_abi_core.DllRegistry.new()
+        register_exports(mut reg)
+        for i in 0u64..MFPLAT_EXPORT_COUNT {
+            let n = MFPLAT_EXPORT_NAMES[i]
+            let .Some(va) = export_va(n) else { assert false; return }
+            assert (try reg.resolve_name(DLL_MFPLAT, n)) == .Ok(.FnPtr(va))
+        }
+        assert st.live_object_count() == 0u32
+    }
+}

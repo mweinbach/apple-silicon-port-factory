@@ -606,6 +606,79 @@ pub fn get_file_version_info_a(
     version_info_impl(mut state, path, dw_len, lp_data)
 }
 
+/// `FILE_VER_GET_*` flags accepted by `GetFileVersionInfo{,Size}Ex{A,W}` (`winver.h`).
+pub const FILE_VER_GET_LOCALISED: u32 = 0x0000_0001
+pub const FILE_VER_GET_NEUTRAL: u32 = 0x0000_0002
+pub const FILE_VER_GET_PREFETCHED: u32 = 0x0000_0004
+priv const FILE_VER_GET_VALID_MASK: u32 =
+    FILE_VER_GET_LOCALISED | FILE_VER_GET_NEUTRAL | FILE_VER_GET_PREFETCHED
+
+/// `GetFileVersionInfoSizeExW(dwFlags, lpwstrFilename, lpdwHandle)`.
+pub fn get_file_version_info_size_ex_w(
+    state: ComShellState,
+    dw_flags: u32,
+    lpwstr_filename: u64,
+    lpdw_handle: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if lpdw_handle != 0 {
+        let _ = guest_wr_u32(lpdw_handle, 0)
+    }
+    if (dw_flags & (std.u32.MAX ^ FILE_VER_GET_VALID_MASK)) != 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    get_file_version_info_size_w(state, lpwstr_filename, lpdw_handle)
+}
+
+/// `GetFileVersionInfoSizeExA(dwFlags, lpwstrFilename, lpdwHandle)`.
+pub fn get_file_version_info_size_ex_a(
+    state: ComShellState,
+    dw_flags: u32,
+    lpstr_filename: u64,
+    lpdw_handle: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if lpdw_handle != 0 {
+        let _ = guest_wr_u32(lpdw_handle, 0)
+    }
+    if (dw_flags & (std.u32.MAX ^ FILE_VER_GET_VALID_MASK)) != 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    get_file_version_info_size_a(state, lpstr_filename, lpdw_handle)
+}
+
+/// `GetFileVersionInfoExW(dwFlags, lpwstrFilename, dwHandle, dwLen, lpData)`.
+pub fn get_file_version_info_ex_w(
+    mut state: ComShellState,
+    dw_flags: u32,
+    lpwstr_filename: u64,
+    dw_handle: u32,
+    dw_len: u32,
+    lp_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if (dw_flags & (std.u32.MAX ^ FILE_VER_GET_VALID_MASK)) != 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    get_file_version_info_w(mut state, lpwstr_filename, dw_handle, dw_len, lp_data)
+}
+
+/// `GetFileVersionInfoExA(dwFlags, lpstrFilename, dwHandle, dwLen, lpData)`.
+pub fn get_file_version_info_ex_a(
+    mut state: ComShellState,
+    dw_flags: u32,
+    lpstr_filename: u64,
+    dw_handle: u32,
+    dw_len: u32,
+    lp_data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if (dw_flags & (std.u32.MAX ^ FILE_VER_GET_VALID_MASK)) != 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    get_file_version_info_a(mut state, lpstr_filename, dw_handle, dw_len, lp_data)
+}
+
 priv fn read_guest_version_root(p_block: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
     let .Some(w_len16) = guest_rd_u16(p_block) else { return .None }
     let w_len = w_len16.to_u64()

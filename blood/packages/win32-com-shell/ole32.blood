@@ -558,3 +558,138 @@ pub fn prop_variant_clear(
     let _ = guest_zero(pvar, PROPVARIANT_SIZE)
     STG_E_INVALIDPARAMETER
 }
+
+// ---------------------------------------------------------------------------
+// Additional OLE32 / COMBASE exports
+// ---------------------------------------------------------------------------
+
+/// `DRAGDROP_E_NOTREGISTERED` (`0x8004_0100`, `winerror.h`).
+pub const DRAGDROP_E_NOTREGISTERED: i32 = -0x7FFB_FF00
+/// `DRAGDROP_E_INVALIDHWND` (`0x8004_0102`, `winerror.h`).
+pub const DRAGDROP_E_INVALIDHWND: i32 = -0x7FFB_FEFE
+/// `MEMCTX_TASK` (`1`, `wtypesbase.h`).
+pub const MEMCTX_TASK: u32 = 1
+
+/// `STGMEDIUM` byte size on Win64 (24 B) and `TYMED_*` discriminants.
+pub const STGMEDIUM_SIZE: u64 = 24
+pub const TYMED_NULL: u32 = 0
+pub const TYMED_HGLOBAL: u32 = 1
+pub const TYMED_FILE: u32 = 2
+
+/// `OleInitialize(pvReserved)` — initializes STA COM apartment on calling thread.
+pub fn ole_initialize(
+    mut state: ComShellState,
+    pv_reserved: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    co_initialize(mut state, pv_reserved)
+}
+
+/// `OleUninitialize()` — releases STA COM apartment on calling thread.
+pub fn ole_uninitialize(mut state: ComShellState) needs { port_guest_mem.GuestMemSys } {
+    co_uninitialize(mut state)
+}
+
+/// `CoLockObjectExternal(pUnk, fLock, fLastUnlockReleases)` — honest `E_NOTIMPL`
+/// (cannot invoke arbitrary guest `IUnknown::AddRef`/`Release` here).
+pub fn co_lock_object_external(
+    p_unk: u64,
+    _f_lock: i32,
+    _f_last_unlock_releases: i32,
+) -> i32 {
+    if p_unk == 0 {
+        return E_INVALIDARG
+    }
+    E_NOTIMPL
+}
+
+/// `CoSetProxyBlanket(...)` — honest `E_NOINTERFACE` (DCOM `IClientSecurity` unsupported).
+pub fn co_set_proxy_blanket(
+    p_proxy: u64,
+    _dw_authn_svc: u32,
+    _dw_authz_svc: u32,
+    _p_server_princ_name: u64,
+    _dw_authn_level: u32,
+    _dw_imp_level: u32,
+    _p_auth_info: u64,
+    _dw_capabilities: u32,
+) -> i32 {
+    if p_proxy == 0 {
+        return E_INVALIDARG
+    }
+    E_NOINTERFACE
+}
+
+/// `CreateStreamOnHGlobal(hGlobal, fDeleteOnRelease, ppstm)` — honest `E_NOTIMPL`
+/// (`win32_com_shell` does not dispatch `IStream` COM vtable tokens).
+pub fn create_stream_on_hglobal(
+    _h_global: u64,
+    _f_delete_on_release: i32,
+    ppstm: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppstm == 0 || !guest_wr_u64(ppstm, 0u64) {
+        return E_POINTER
+    }
+    E_NOTIMPL
+}
+
+/// `CoGetMalloc(dwMemContext, ppMalloc)` — honest `E_NOTIMPL`
+/// (`win32_com_shell` does not dispatch `IMalloc` COM vtable tokens).
+pub fn co_get_malloc(
+    dw_mem_context: u32,
+    pp_malloc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_malloc == 0 || !guest_wr_u64(pp_malloc, 0u64) {
+        return E_INVALIDARG
+    }
+    if dw_mem_context != MEMCTX_TASK {
+        return E_INVALIDARG
+    }
+    E_NOTIMPL
+}
+
+/// `RegisterDragDrop(hwnd, pDropTarget)` — validates inputs and returns honest `E_NOTIMPL`.
+pub fn register_drag_drop(state: ComShellState, hwnd: u64, p_drop_target: u64) -> i32 {
+    if p_drop_target == 0 {
+        return E_INVALIDARG
+    }
+    if hwnd == 0 {
+        return DRAGDROP_E_INVALIDHWND
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    E_NOTIMPL
+}
+
+/// `RevokeDragDrop(hwnd)` — returns `DRAGDROP_E_INVALIDHWND` for null or
+/// `DRAGDROP_E_NOTREGISTERED` (no drag-drop targets are registered).
+pub fn revoke_drag_drop(hwnd: u64) -> i32 {
+    if hwnd == 0 {
+        return DRAGDROP_E_INVALIDHWND
+    }
+    DRAGDROP_E_NOTREGISTERED
+}
+
+/// `ReleaseStgMedium(pmedium)` — frees heap-owned `TYMED_HGLOBAL`/`TYMED_FILE`
+/// payloads when `pUnkForRelease == NULL` and clears the `STGMEDIUM` fields.
+pub fn release_stg_medium(
+    mut state: ComShellState,
+    pmedium: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if pmedium == 0 || !is_valid_guest_span(pmedium, STGMEDIUM_SIZE) {
+        return
+    }
+    let tymed = guest_rd_u32(pmedium) ?? TYMED_NULL
+    if tymed == TYMED_NULL {
+        return
+    }
+    let p_unk_for_release = guest_rd_u64(pmedium + 16) ?? 0u64
+    if p_unk_for_release == 0 {
+        let payload = guest_rd_u64(pmedium + 8) ?? 0u64
+        if (tymed == TYMED_FILE || tymed == TYMED_HGLOBAL) && payload != 0 {
+            co_task_mem_free(mut state, payload)
+        }
+        let _ = guest_wr_u32(pmedium, TYMED_NULL)
+        let _ = guest_wr_u64(pmedium + 8, 0u64)
+    }
+}

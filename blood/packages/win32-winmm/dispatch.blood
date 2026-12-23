@@ -14,16 +14,37 @@ namespace win32_winmm
 /// Canonical DLL module name owning the WinMM timer exports.
 pub const WINMM_DLL: str = "winmm.dll"
 
-/// Number of WinMM timer exports implemented by this package.
-pub const WINMM_EXPORT_COUNT: u64 = 5
+/// Number of WinMM exports implemented by this package.
+pub const WINMM_EXPORT_COUNT: u64 = 26
 
 /// Exact Win32 export names registered under `winmm.dll`, in canonical dispatch order.
-pub const WINMM_EXPORT_NAMES: [str; 5] = [
+pub const WINMM_EXPORT_NAMES: [str; 26] = [
     "timeGetTime"
     "timeBeginPeriod"
     "timeEndPeriod"
     "timeGetDevCaps"
     "timeGetSystemTime"
+    "timeSetEvent"
+    "timeKillEvent"
+    "joyGetNumDevs"
+    "joyGetPos"
+    "joyGetPosEx"
+    "joyGetDevCapsA"
+    "joyGetDevCapsW"
+    "waveOutGetNumDevs"
+    "waveInGetNumDevs"
+    "mixerGetNumDevs"
+    "midiOutGetNumDevs"
+    "midiInGetNumDevs"
+    "auxGetNumDevs"
+    "mciSendCommandA"
+    "mciSendCommandW"
+    "mciSendStringA"
+    "mciSendStringW"
+    "PlaySoundA"
+    "PlaySoundW"
+    "sndPlaySoundA"
+    "sndPlaySoundW"
 ]
 
 /// Default tagged `FnPtr` base used by `register_exports` (high non-user address
@@ -36,7 +57,7 @@ pub const DISPATCH_STRIDE: u64 = 16
 /// Exclusive upper bound of the default dispatch token range.
 pub const DISPATCH_END: u64 = DISPATCH_BASE + (WINMM_EXPORT_COUNT * DISPATCH_STRIDE)
 
-/// Typed identifier for each WinMM timer export implemented by `win32_winmm`.
+/// Typed identifier for each WinMM export implemented by `win32_winmm`.
 @derive(Copy, Eq, Hash, Show)
 pub enum Export {
     TimeGetTime
@@ -44,6 +65,27 @@ pub enum Export {
     TimeEndPeriod
     TimeGetDevCaps
     TimeGetSystemTime
+    TimeSetEvent
+    TimeKillEvent
+    JoyGetNumDevs
+    JoyGetPos
+    JoyGetPosEx
+    JoyGetDevCapsA
+    JoyGetDevCapsW
+    WaveOutGetNumDevs
+    WaveInGetNumDevs
+    MixerGetNumDevs
+    MidiOutGetNumDevs
+    MidiInGetNumDevs
+    AuxGetNumDevs
+    MciSendCommandA
+    MciSendCommandW
+    MciSendStringA
+    MciSendStringW
+    PlaySoundA
+    PlaySoundW
+    SndPlaySoundA
+    SndPlaySoundW
 }
 
 /// Errors returned by `register_exports_at` when a caller-supplied target range is invalid.
@@ -65,6 +107,27 @@ pub fn Export.index(export: Export) -> u64 {
         .TimeEndPeriod => 2
         .TimeGetDevCaps => 3
         .TimeGetSystemTime => 4
+        .TimeSetEvent => 5
+        .TimeKillEvent => 6
+        .JoyGetNumDevs => 7
+        .JoyGetPos => 8
+        .JoyGetPosEx => 9
+        .JoyGetDevCapsA => 10
+        .JoyGetDevCapsW => 11
+        .WaveOutGetNumDevs => 12
+        .WaveInGetNumDevs => 13
+        .MixerGetNumDevs => 14
+        .MidiOutGetNumDevs => 15
+        .MidiInGetNumDevs => 16
+        .AuxGetNumDevs => 17
+        .MciSendCommandA => 18
+        .MciSendCommandW => 19
+        .MciSendStringA => 20
+        .MciSendStringW => 21
+        .PlaySoundA => 22
+        .PlaySoundW => 23
+        .SndPlaySoundA => 24
+        .SndPlaySoundW => 25
     }
 }
 
@@ -76,31 +139,44 @@ pub fn Export.from_index(idx: u64) -> Option<Export> {
         2 => .Some(.TimeEndPeriod)
         3 => .Some(.TimeGetDevCaps)
         4 => .Some(.TimeGetSystemTime)
+        5 => .Some(.TimeSetEvent)
+        6 => .Some(.TimeKillEvent)
+        7 => .Some(.JoyGetNumDevs)
+        8 => .Some(.JoyGetPos)
+        9 => .Some(.JoyGetPosEx)
+        10 => .Some(.JoyGetDevCapsA)
+        11 => .Some(.JoyGetDevCapsW)
+        12 => .Some(.WaveOutGetNumDevs)
+        13 => .Some(.WaveInGetNumDevs)
+        14 => .Some(.MixerGetNumDevs)
+        15 => .Some(.MidiOutGetNumDevs)
+        16 => .Some(.MidiInGetNumDevs)
+        17 => .Some(.AuxGetNumDevs)
+        18 => .Some(.MciSendCommandA)
+        19 => .Some(.MciSendCommandW)
+        20 => .Some(.MciSendStringA)
+        21 => .Some(.MciSendStringW)
+        22 => .Some(.PlaySoundA)
+        23 => .Some(.PlaySoundW)
+        24 => .Some(.SndPlaySoundA)
+        25 => .Some(.SndPlaySoundW)
         _ => .None
     }
 }
 
 /// Return the exact, case-sensitive Win32 export name of `export`.
 pub fn Export.name(export: Export) -> str {
-    match export {
-        .TimeGetTime => "timeGetTime"
-        .TimeBeginPeriod => "timeBeginPeriod"
-        .TimeEndPeriod => "timeEndPeriod"
-        .TimeGetDevCaps => "timeGetDevCaps"
-        .TimeGetSystemTime => "timeGetSystemTime"
-    }
+    WINMM_EXPORT_NAMES[export.index()]
 }
 
 /// Look up an `Export` by exact, case-sensitive Win32 export name.
 pub fn Export.from_name(name: str) -> Option<Export> {
-    match name {
-        "timeGetTime" => .Some(.TimeGetTime)
-        "timeBeginPeriod" => .Some(.TimeBeginPeriod)
-        "timeEndPeriod" => .Some(.TimeEndPeriod)
-        "timeGetDevCaps" => .Some(.TimeGetDevCaps)
-        "timeGetSystemTime" => .Some(.TimeGetSystemTime)
-        _ => .None
+    for i in 0..WINMM_EXPORT_COUNT {
+        if WINMM_EXPORT_NAMES[i] == name {
+            return Export.from_index(i)
+        }
     }
+    .None
 }
 
 /// Return the default synthetic `FnPtr` token assigned to `export` by `register_exports`.
@@ -170,11 +246,14 @@ priv fn low_u32(val: u64) -> u32 {
     (val & LOW_U32_MASK).to_u32()
 }
 
-priv fn dispatch_args2(
+priv fn dispatch_args5(
     mut state: WinmmState,
     export: Export,
     arg0: u64,
     arg1: u64,
+    arg2: u64,
+    arg3: u64,
+    arg4: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     let result: u32 = match export {
         .TimeGetTime => time_get_time(state)
@@ -182,23 +261,54 @@ priv fn dispatch_args2(
         .TimeEndPeriod => time_end_period(mut state, low_u32(arg0))
         .TimeGetDevCaps => time_get_dev_caps(arg0, low_u32(arg1))
         .TimeGetSystemTime => time_get_system_time(state, arg0, low_u32(arg1))
+        .TimeSetEvent => time_set_event(
+            mut state, low_u32(arg0), low_u32(arg1), arg2, arg3, low_u32(arg4),
+        )
+        .TimeKillEvent => time_kill_event(mut state, low_u32(arg0))
+        .JoyGetNumDevs => joy_get_num_devs()
+        .JoyGetPos => joy_get_pos(low_u32(arg0), arg1)
+        .JoyGetPosEx => joy_get_pos_ex(low_u32(arg0), arg1)
+        .JoyGetDevCapsA => joy_get_dev_caps_a(arg0, arg1, low_u32(arg2))
+        .JoyGetDevCapsW => joy_get_dev_caps_w(arg0, arg1, low_u32(arg2))
+        .WaveOutGetNumDevs => wave_out_get_num_devs()
+        .WaveInGetNumDevs => wave_in_get_num_devs()
+        .MixerGetNumDevs => mixer_get_num_devs()
+        .MidiOutGetNumDevs => midi_out_get_num_devs()
+        .MidiInGetNumDevs => midi_in_get_num_devs()
+        .AuxGetNumDevs => aux_get_num_devs()
+        .MciSendCommandA => mci_send_command_a(low_u32(arg0), low_u32(arg1), arg2, arg3)
+        .MciSendCommandW => mci_send_command_w(low_u32(arg0), low_u32(arg1), arg2, arg3)
+        .MciSendStringA => mci_send_string_a(arg0, arg1, low_u32(arg2), arg3)
+        .MciSendStringW => mci_send_string_w(arg0, arg1, low_u32(arg2), arg3)
+        .PlaySoundA => play_sound_a(arg0, arg1, low_u32(arg2))
+        .PlaySoundW => play_sound_w(arg0, arg1, low_u32(arg2))
+        .SndPlaySoundA => snd_play_sound_a(arg0, low_u32(arg1))
+        .SndPlaySoundW => snd_play_sound_w(arg0, low_u32(arg1))
     }
     result.to_u64()
 }
 
 /// Dispatch a resolved WinMM `export` with positional Win64 integer arguments
-/// `args` (`[rcx, rdx, ...]`). Missing trailing arguments default to `0`; 32-bit
-/// `UINT` parameters read only the low 32 bits (upper 32 bits are ignored per
-/// Win64 ABI). Returns the zero-extended 32-bit `DWORD` / `MMRESULT`.
+/// `args` (`[rcx, rdx, r8, r9, stack0, ...]`). Missing trailing arguments default
+/// to `0`; 32-bit `UINT` parameters read only the low 32 bits (upper 32 bits are
+/// ignored per Win64 ABI). Returns the zero-extended 32-bit `DWORD` / `MMRESULT`.
 pub fn dispatch_winmm_export(
     mut state: WinmmState,
     export: Export,
     args: [u64],
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
-    dispatch_args2(mut state, export, arg_u64(args, 0), arg_u64(args, 1))
+    dispatch_args5(
+        mut state,
+        export,
+        arg_u64(args, 0),
+        arg_u64(args, 1),
+        arg_u64(args, 2),
+        arg_u64(args, 3),
+        arg_u64(args, 4),
+    )
 }
 
-/// Dispatch a WinMM timer export by exact Win32 export `name`. Returns
+/// Dispatch a WinMM export by exact Win32 export `name`. Returns
 /// `.Some(ret)` when handled, or `.None` when `name` is not implemented here.
 pub fn dispatch_winmm(
     mut state: WinmmState,
@@ -208,10 +318,10 @@ pub fn dispatch_winmm(
     let .Some(export) = Export.from_name(name) else {
         return .None
     }
-    .Some(dispatch_args2(mut state, export, arg_u64(args, 0), arg_u64(args, 1)))
+    .Some(dispatch_winmm_export(mut state, export, args))
 }
 
-/// Dispatch a WinMM timer export by its default `register_exports` `FnPtr` token.
+/// Dispatch a WinMM export by its default `register_exports` `FnPtr` token.
 /// Returns `.Some(ret)` when `id` matches a WinMM token, or `.None` otherwise.
 pub fn dispatch_winmm_id(
     mut state: WinmmState,
@@ -221,13 +331,13 @@ pub fn dispatch_winmm_id(
     let .Some(export) = Export.from_id(id) else {
         return .None
     }
-    .Some(dispatch_args2(mut state, export, arg_u64(args, 0), arg_u64(args, 1)))
+    .Some(dispatch_winmm_export(mut state, export, args))
 }
 
-/// Dispatch a WinMM timer export by `name` directly against a `port_guest_mem.CallFrame`,
-/// reading positional arguments from `frame.gpr[0..2]` and writing the zero-extended
-/// return value into `frame.gpr[0]`. Returns `false` without modifying `frame` if
-/// `name` is not handled.
+/// Dispatch a WinMM export by `name` directly against a `port_guest_mem.CallFrame`,
+/// reading positional arguments from `frame.gpr[0..4]` and `frame.stack_args[0]`,
+/// and writing the zero-extended return value into `frame.gpr[0]`. Returns `false`
+/// without modifying `frame` if `name` is not handled.
 pub fn dispatch_winmm_frame(
     mut state: WinmmState,
     name: str,
@@ -238,6 +348,9 @@ pub fn dispatch_winmm_frame(
     }
     let a0 = frame.gpr[0]
     let a1 = frame.gpr[1]
-    frame.gpr[0] = dispatch_args2(mut state, export, a0, a1)
+    let a2 = frame.gpr[2]
+    let a3 = frame.gpr[3]
+    let a4 = frame.stack_args[0]
+    frame.gpr[0] = dispatch_args5(mut state, export, a0, a1, a2, a3, a4)
     true
 }

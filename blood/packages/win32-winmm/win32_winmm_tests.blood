@@ -52,7 +52,27 @@ test "winmm constants match Windows SDK values" {
     assert MMTIME_OFF_MS == 4
     assert TIME_MS == 0x0001
     assert WINMM_DLL == "winmm.dll"
-    assert WINMM_EXPORT_COUNT == 5
+    assert WINMM_EXPORT_COUNT == 26
+    assert MMSYSERR_BADDEVICEID == 2
+    assert MMSYSERR_NODRIVER == 6
+    assert MMSYSERR_NOTSUPPORTED == 8
+    assert MMSYSERR_INVALFLAG == 10
+    assert JOYERR_BASE == 160
+    assert JOYERR_NOERROR == 0
+    assert JOYERR_PARMS == 165
+    assert JOYERR_NOCANDO == 166
+    assert JOYERR_UNPLUGGED == 167
+    assert MCIERR_BASE == 256
+    assert MCIERR_INVALID_DEVICE_ID == 257
+    assert MCIERR_MISSING_COMMAND_STRING == 267
+    assert MCIERR_UNSUPPORTED_FUNCTION == 274
+    assert TIME_ONESHOT == 0x0000
+    assert TIME_PERIODIC == 0x0001
+    assert TIME_CALLBACK_FUNCTION == 0x0000
+    assert TIME_CALLBACK_EVENT_SET == 0x0010
+    assert TIME_CALLBACK_EVENT_PULSE == 0x0020
+    assert TIME_CALLBACK_TYPEMASK == 0x0030
+    assert TIME_KILL_SYNCHRONOUS == 0x0100
 }
 
 test "tick scaling handles sub-ms, 32-bit wrap, and zero freq" {
@@ -325,18 +345,20 @@ test "time_get_system_time handles unaligned buffer, oversize, and rejects inval
     }
 }
 
-test "register_exports binds five distinct winmm targets and api-set route" {
-    assert WINMM_EXPORT_NAMES.len() == 5
+test "register_exports binds distinct winmm targets and api-set route" {
+    assert WINMM_EXPORT_NAMES.len() == WINMM_EXPORT_COUNT
     assert WINMM_EXPORT_NAMES[0] == "timeGetTime"
     assert WINMM_EXPORT_NAMES[1] == "timeBeginPeriod"
     assert WINMM_EXPORT_NAMES[2] == "timeEndPeriod"
     assert WINMM_EXPORT_NAMES[3] == "timeGetDevCaps"
     assert WINMM_EXPORT_NAMES[4] == "timeGetSystemTime"
+    assert WINMM_EXPORT_NAMES[5] == "timeSetEvent"
+    assert WINMM_EXPORT_NAMES[6] == "timeKillEvent"
 
     let reg = win32_abi_core.DllRegistry.new()
     register_exports(mut reg)
     assert reg.dll_count() == 1
-    assert reg.builtin_count() == 5
+    assert reg.builtin_count() == WINMM_EXPORT_COUNT
 
     let seen: Set<u64> = Set.new()
     for i in 0..WINMM_EXPORT_COUNT {
@@ -360,12 +382,12 @@ test "register_exports binds five distinct winmm targets and api-set route" {
         assert reg.resolve_name("C:\\Windows\\System32\\WINMM.DLL", name)? == .FnPtr(expected_id)
         assert reg.resolve_name("api-ms-win-mm-time-l1-1-0.dll", name)? == .FnPtr(expected_id)
     }
-    assert seen.len() == 5
+    assert seen.len() == WINMM_EXPORT_COUNT
 
     // Case-sensitive names and unrelated exports/DLLs are not matched or registered.
     assert Export.from_name("timegettime").is_none()
-    assert Export.from_name("timeSetEvent").is_none()
-    assert Export.from_index(5).is_none()
+    assert Export.from_name("timeSetEventEx").is_none()
+    assert Export.from_index(WINMM_EXPORT_COUNT).is_none()
     assert Export.from_id(0).is_none()
     assert Export.from_id(DISPATCH_BASE - DISPATCH_STRIDE).is_none()
     assert Export.from_id(DISPATCH_BASE + 1).is_none()
@@ -373,7 +395,7 @@ test "register_exports binds five distinct winmm targets and api-set route" {
     assert Export.from_id(std.u64.MAX).is_none()
     assert_resolve_not_found(try reg.resolve_name("kernel32.dll", "timeGetTime"))
     assert_resolve_not_found(try reg.resolve_name("ntdll.dll", "timeGetTime"))
-    assert_resolve_not_found(try reg.resolve_name("winmm.dll", "timeSetEvent"))
+    assert_resolve_not_found(try reg.resolve_name("winmm.dll", "timeSetEventEx"))
 
     // Custom contiguous base registration and atomic failure on invalid ranges.
     let reg2 = win32_abi_core.DllRegistry.new()
@@ -384,7 +406,7 @@ test "register_exports binds five distinct winmm targets and api-set route" {
     assert reg2.builtin_count() == 0
 
     register_exports_at(mut reg2, 0x1000_0000, 32)?
-    assert reg2.builtin_count() == 5
+    assert reg2.builtin_count() == WINMM_EXPORT_COUNT
     for i in 0..WINMM_EXPORT_COUNT {
         assert reg2.resolve_name("winmm.dll", WINMM_EXPORT_NAMES[i])? == .FnPtr(0x1000_0000 + (i * 32))
     }
@@ -397,7 +419,7 @@ test "dispatch_winmm, dispatch_winmm_id, and dispatch_winmm_frame execute ABI" {
         let empty: [u64; 0] = []
 
         // Unknown export names and IDs return .None without mutating state.
-        assert dispatch_winmm(mut state, "timeSetEvent", empty).is_none()
+        assert dispatch_winmm(mut state, "timeSetEventEx", empty).is_none()
         assert dispatch_winmm(mut state, "timegettime", empty).is_none()
         assert dispatch_winmm_id(mut state, 0, empty).is_none()
         assert dispatch_winmm_id(mut state, DISPATCH_END, empty).is_none()
@@ -465,5 +487,128 @@ test "dispatch_winmm, dispatch_winmm_id, and dispatch_winmm_frame execute ABI" {
         assert state.active_min_period().is_none()
 
         port_guest_mem.vm_free(page, page_len)?
+    }
+}
+
+test "time_set_event and time_kill_event track oneshot periodic and callback modes" {
+    let state = WinmmState.with_clock(1000, 1000)
+    assert state.timer_count() == 0
+
+    // Invalid delay, null callback/event, unknown flags, and reserved callback mode 0x30.
+    assert time_set_event_at(mut state, 0, 0, 0x1000, 0, TIME_ONESHOT, 1000) == 0
+    assert time_set_event_at(mut state, TIME_PERIOD_MAX + 1, 0, 0x1000, 0, TIME_ONESHOT, 1000) == 0
+    assert time_set_event_at(mut state, 10, 0, 0, 0, TIME_ONESHOT, 1000) == 0
+    assert time_set_event_at(mut state, 10, 0, 0x1000, 0, 0x0030, 1000) == 0
+    assert time_set_event_at(mut state, 10, 0, 0x1000, 0, 0x0200, 1000) == 0
+    assert state.timer_count() == 0
+
+    // Valid one-shot function, periodic event-set, and one-shot event-pulse timers.
+    let id1 = time_set_event_at(mut state, 10, 1, 0x1_0000, 0xAA, TIME_ONESHOT | TIME_CALLBACK_FUNCTION, 1000)
+    let id2 = time_set_event_at(mut state, 25, 0, 0x40, 0, TIME_PERIODIC | TIME_CALLBACK_EVENT_SET | TIME_KILL_SYNCHRONOUS, 1000)
+    let id3 = time_set_event_at(mut state, 50, 2, 0x44, 0, TIME_ONESHOT | TIME_CALLBACK_EVENT_PULSE, 1000)
+    assert id1 != 0 && id2 != 0 && id3 != 0
+    assert id1 != id2 && id2 != id3 && id1 != id3
+    assert state.timer_count() == 3
+
+    let .Some(info2) = state.timer_info(id2) else { assert false; return }
+    assert info2.is_periodic()
+    assert info2.callback_type() == TIME_CALLBACK_EVENT_SET
+    assert info2.callback_or_event == 0x40
+    assert info2.next_due_ticks == 1025
+
+    // Poll before any timer is due.
+    assert state.poll_due_timers_at(1009).is_empty()
+    assert state.timer_count() == 3
+
+    // Poll at 1010 -> one-shot id1 fires and is removed.
+    let due1 = state.poll_due_timers_at(1010)
+    assert due1.len() == 1 && due1[0].id == id1 && due1[0].user_data == 0xAA
+    assert state.timer_count() == 2
+    assert state.timer_info(id1).is_none()
+
+    // Poll at 1030 -> periodic id2 fires and reschedules to 1055.
+    let due2 = state.poll_due_timers_at(1030)
+    assert due2.len() == 1 && due2[0].id == id2
+    assert state.timer_count() == 2
+    let .Some(info2b) = state.timer_info(id2) else { assert false; return }
+    assert info2b.next_due_ticks == 1055
+
+    // timeKillEvent cancels active timers and rejects 0 / unknown / double kill.
+    assert time_kill_event(mut state, 0) == MMSYSERR_INVALPARAM
+    assert time_kill_event(mut state, id1) == MMSYSERR_INVALPARAM
+    assert time_kill_event(mut state, id2) == TIMERR_NOERROR
+    assert time_kill_event(mut state, id2) == MMSYSERR_INVALPARAM
+    assert time_kill_event(mut state, id3) == TIMERR_NOERROR
+    assert state.timer_count() == 0
+}
+
+test "winmm device count joystick mci playsound and 5-arg dispatch" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = WinmmState.new()
+        let (page, page_len) = alloc_test_page()?
+        defer { let _ = (try port_guest_mem.vm_free(page, page_len)).is_ok() }
+        let empty: [u64; 0] = []
+
+        assert dispatch_winmm(mut state, "joyGetNumDevs", empty) == .Some(0)
+        assert dispatch_winmm(mut state, "waveOutGetNumDevs", empty) == .Some(0)
+        assert dispatch_winmm(mut state, "waveInGetNumDevs", empty) == .Some(0)
+        assert dispatch_winmm(mut state, "mixerGetNumDevs", empty) == .Some(0)
+        assert dispatch_winmm(mut state, "midiOutGetNumDevs", empty) == .Some(0)
+        assert dispatch_winmm(mut state, "midiInGetNumDevs", empty) == .Some(0)
+        assert dispatch_winmm(mut state, "auxGetNumDevs", empty) == .Some(0)
+
+        // Joystick validation and honest MMSYSERR_NODRIVER.
+        assert joy_get_pos(0, 0) == MMSYSERR_INVALPARAM
+        assert joy_get_pos(0, page + 1) == MMSYSERR_NODRIVER
+        assert joy_get_pos_ex(0, 0) == MMSYSERR_INVALPARAM
+        port_guest_mem.wr_u32(page + 1, 16)?
+        assert joy_get_pos_ex(0, page + 1) == JOYERR_PARMS
+        port_guest_mem.wr_u32(page + 1, JOYINFOEX_SIZE)?
+        assert joy_get_pos_ex(0, page + 1) == MMSYSERR_NODRIVER
+        assert joy_get_dev_caps_a(0, 0, 128) == MMSYSERR_INVALPARAM
+        assert joy_get_dev_caps_a(0, page + 1, 0) == MMSYSERR_INVALPARAM
+        assert joy_get_dev_caps_a(0, page + 1, 128) == MMSYSERR_NODRIVER
+        assert joy_get_dev_caps_w(0, page + 1, 128) == MMSYSERR_NODRIVER
+
+        // MCI validation, NUL-termination of return buffer, and honest unsupported error.
+        assert dispatch_winmm(mut state, "mciSendCommandA", [0, 0, 0, 0]) == .Some(MCIERR_UNSUPPORTED_FUNCTION.to_u64())
+        assert dispatch_winmm(mut state, "mciSendCommandW", [0, 0, 0, 0]) == .Some(MCIERR_UNSUPPORTED_FUNCTION.to_u64())
+        port_guest_mem.wr_u8(page + 1, 0x5Au8)?
+        assert dispatch_winmm(mut state, "mciSendStringA", [0, page + 1, 16, 0]) == .Some(MCIERR_MISSING_COMMAND_STRING.to_u64())
+        assert port_guest_mem.rd_u8(page + 1)? == 0u8
+        port_guest_mem.wr_u16(page + 3, 0x5A5Au16)?
+        assert dispatch_winmm(mut state, "mciSendStringW", [page + 64, page + 3, 16, 0]) == .Some(MCIERR_UNSUPPORTED_FUNCTION.to_u64())
+        assert port_guest_mem.rd_u16(page + 3)? == 0u16
+
+        // PlaySound / sndPlaySound return FALSE (0) honestly.
+        assert dispatch_winmm(mut state, "PlaySoundA", [page + 1, 0, 0]) == .Some(0)
+        assert dispatch_winmm(mut state, "PlaySoundW", [page + 1, 0, 0]) == .Some(0)
+        assert dispatch_winmm(mut state, "sndPlaySoundA", [page + 1, 0]) == .Some(0)
+        assert dispatch_winmm(mut state, "sndPlaySoundW", [page + 1, 0]) == .Some(0)
+
+        // 5-argument timeSetEvent via dispatch_winmm and CallFrame + timeKillEvent.
+        let .Some(tid_u64) = dispatch_winmm(
+            mut state,
+            "timeSetEvent",
+            [15, 1, 0x2_0000, 0x55, TIME_PERIODIC.to_u64()],
+        ) else { assert false; return }
+        assert tid_u64 != 0 && (tid_u64 >> 32) == 0
+        assert dispatch_winmm(mut state, "timeKillEvent", [tid_u64]) == .Some(TIMERR_NOERROR.to_u64())
+
+        // Missing 3rd..5th args safely return 0.
+        assert dispatch_winmm(mut state, "timeSetEvent", [15, 1]) == .Some(0)
+
+        let frame = port_guest_mem.CallFrame.zero()
+        frame.gpr[0] = 20
+        frame.gpr[1] = 0
+        frame.gpr[2] = 0x3_0000
+        frame.gpr[3] = 0x77
+        frame.stack_args[0] = (TIME_ONESHOT | TIME_CALLBACK_EVENT_SET).to_u64()
+        assert dispatch_winmm_frame(mut state, "timeSetEvent", mut frame)
+        let fid = frame.gpr[0].to_u32()
+        assert fid != 0
+        assert state.timer_info(fid).is_some()
+        assert time_kill_event(mut state, fid) == TIMERR_NOERROR
+        assert state.poll_due_timers().is_empty()
     }
 }

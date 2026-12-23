@@ -142,6 +142,8 @@ pub struct ComShellState {
     /// Tracks `(pBlock_va -> total_bytes)` written by `GetFileVersionInfo{A,W}`
     /// so `VerQueryValueA` only inspects trailing ANSI pools inside owned blocks.
     priv version_blocks: Map<u64, u64>
+    /// Explicit process AppUserModelID stored by `SetCurrentProcessExplicitAppUserModelID`.
+    priv app_user_model_id: Option<Vec<u16>>
     priv destroyed: bool
 }
 
@@ -166,6 +168,7 @@ pub fn ComShellState.new(
         bstr_ptrs: Set.new()
         rng_handles: win32_rt_base.HandleTable.with_capacity(16)
         version_blocks: Map.new()
+        app_user_model_id: .None
         destroyed: false
     }
 }
@@ -214,6 +217,7 @@ pub fn ComShellState.destroy(mut state: ComShellState) needs { port_guest_mem.Gu
     state.bstr_ptrs.clear()
     state.rng_handles = win32_rt_base.HandleTable.new()
     state.version_blocks.clear()
+    state.app_user_model_id = .None
     if (try state.heap.destroy()) is .Err(e) {
         set_last_error(e.win32_code())
     }

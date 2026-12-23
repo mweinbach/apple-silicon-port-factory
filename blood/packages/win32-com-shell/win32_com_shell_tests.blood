@@ -1071,8 +1071,18 @@ test "dispatch registration across eight dlls host call stack args and destroy" 
         let stride: u64 = 16
         let total = register_exports_table(mut reg, base, stride)?
         assert total == COM_SHELL_TOTAL_EXPORT_COUNT.to_u64()
-        assert total == 85
-        assert reg.builtin_count() == 91
+        assert COM_SHELL_UNIQUE_EXPORT_COUNT == 111
+        assert total == 128
+        assert reg.builtin_count() == 135
+        // Verify canonical oleaut32 ordinals (VariantInit = 8, VariantClear = 9).
+        assert reg.resolve(OLEAUT32_DLL, .Ordinal(2u16))?
+            == .FnPtr(base + EXP_SYS_ALLOC_STRING.to_u64() * stride)
+        assert reg.resolve(OLEAUT32_DLL, .Ordinal(6u16))?
+            == .FnPtr(base + EXP_SYS_FREE_STRING.to_u64() * stride)
+        assert reg.resolve(OLEAUT32_DLL, .Ordinal(8u16))?
+            == .FnPtr(base + EXP_VARIANT_INIT.to_u64() * stride)
+        assert reg.resolve(OLEAUT32_DLL, .Ordinal(9u16))?
+            == .FnPtr(base + EXP_VARIANT_CLEAR.to_u64() * stride)
         // bcryptprimitives.dll canonicalizes into bcrypt.dll (8 canonical DLLs, 9 source DLL names).
         assert reg.dll_count() == 8
 
@@ -1229,5 +1239,235 @@ test "var i4 from r8 rounds ties to even checks bounds and reads xmm0" {
         let args_ovf = Win64Args.from_host_call(0, out_va, 0, 0, 0).with_xmm0(std.f64.to_bits(2147483647.5f64))
         assert dispatch_com_shell(mut state, "VarI4FromR8", args_ovf)
             == .Return(hresult_to_u32(DISP_E_OVERFLOW))
+    }
+}
+
+test "shell execute fail closed special folders pidls drag icons and aumid" {
+    provide { port_guest_mem.GuestMemSys, BcryptRngSys, ComRegistry.Empty, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tls = save_tls()
+        let tmp = std.r#test.TempDir.with_prefix("win32_com_shell_p5b_")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let state = ComShellState.with_drive_c(root)?
+        let scratch = alloc_scratch(8192)
+        assert scratch != 0
+        defer {
+            free_scratch(scratch, 8192)
+            state.destroy()
+            restore_tls(tls)
+        }
+
+        let str_va = scratch + 1
+        let out_va = scratch + 513
+        let ptr_va = scratch + 1025
+        let attr_va = scratch + 1041
+        let sei_va = scratch + 1281
+        let shfo_va = scratch + 1537
+        let rsp = scratch + 2048
+
+        // ShellExecuteA / ShellExecuteW fail closed without spawning.
+        assert shell_execute_a(0, 0, 0, 0, 0, 1) == SE_ERR_FNF
+        put_cstr(str_va, "")
+        assert shell_execute_a(0, 0, str_va, 0, 0, 1) == SE_ERR_FNF
+        put_cstr(str_va, "https://example.invalid")
+        assert dispatch_com_shell(mut state, "ShellExecuteA", Win64Args.from_host_call(0, 0, str_va, 0, rsp))
+            == .Return64(SE_ERR_ACCESSDENIED)
+        assert win32_rt_base.tls_get_last_error() == ERROR_ACCESS_DENIED
+        put_wstr(str_va, "C:\\Windows\\notepad.exe")
+        assert shell_execute_w(0, 0, str_va, 0, 0, 1) == SE_ERR_ACCESSDENIED
+
+        // ShellExecuteExA / ShellExecuteExW validate cbSize and fail closed.
+        assert shell_execute_ex_a(0) == 0
+        assert guest_wr_u32(sei_va, 16)
+        assert shell_execute_ex_w(sei_va) == 0
+        assert guest_zero(sei_va, SHELLEXECUTEINFO_SIZE.to_u64())
+        assert guest_wr_u32(sei_va, SHELLEXECUTEINFO_SIZE)
+        assert guest_wr_u64(sei_va + 0x68, 0x9999)
+        assert shell_execute_ex_a(sei_va) == 0
+        assert guest_rd_u64(sei_va + 0x38) == .Some(SE_ERR_FNF)
+        assert guest_rd_u64(sei_va + 0x68) == .Some(0)
+        assert guest_wr_u64(sei_va + 0x18, str_va)
+        assert shell_execute_ex_w(sei_va) == 0
+        assert guest_rd_u64(sei_va + 0x38) == .Some(SE_ERR_ACCESSDENIED)
+
+        // SHGetSpecialFolderPathA/W and SHCreateDirectoryExA.
+        assert sh_get_special_folder_path_w(state, 0, out_va, CSIDL_WINDOWS.cast_signed(), 0) == 1
+        assert get_wstr(out_va) == "C:\\Windows"
+        assert sh_get_special_folder_path_a(state, 0, out_va, CSIDL_LOCAL_APPDATA.cast_signed(), 1) == 1
+        assert get_cstr(out_va) == "C:\\users\\user\\AppData\\Local"
+        assert sh_get_special_folder_path_a(state, 0, out_va, 0x7F, 0) == 0
+
+        put_cstr(str_va, "C:\\alpha\\beta")
+        assert sh_create_directory_ex_a(state, 0, str_va, 0) == ERROR_SUCCESS.cast_signed()
+        assert sh_create_directory_ex_a(state, 0, str_va, 0) == ERROR_ALREADY_EXISTS.cast_signed()
+        put_cstr(str_va, "relative\\dir")
+        assert sh_create_directory_ex_a(state, 0, str_va, 0) == ERROR_BAD_PATHNAME.cast_signed()
+
+        // PIDL helpers: SHGetSpecialFolderLocation, ILCreateFromPathW, SHParseDisplayName, ILFree.
+        assert sh_get_special_folder_location(mut state, 0, CSIDL_WINDOWS.cast_signed(), ptr_va) == S_OK
+        let pidl1 = guest_rd_u64(ptr_va) ?? 0
+        assert pidl1 != 0
+        let cb1 = (guest_rd_u16(pidl1) ?? 0u16).to_u64()
+        assert cb1 > 2 && guest_rd_u16(pidl1 + cb1) == .Some(0u16)
+        assert get_wstr(pidl1 + 2) == "C:\\Windows"
+        il_free(mut state, pidl1)
+
+        put_wstr(str_va, "C:\\alpha\\beta")
+        let pidl2 = il_create_from_path_w(mut state, str_va)
+        assert pidl2 != 0 && get_wstr(pidl2 + 2) == "C:\\alpha\\beta"
+        il_free(mut state, pidl2)
+        put_wstr(str_va, "C:\\does_not_exist")
+        assert il_create_from_path_w(mut state, str_va) == 0
+
+        put_wstr(str_va, "C:\\alpha\\beta")
+        assert guest_wr_u64(rsp + 0x20, attr_va)
+        assert dispatch_com_shell(
+            mut state,
+            "SHParseDisplayName",
+            Win64Args.from_host_call(str_va, 0, ptr_va, (SFGAO_FOLDER | SFGAO_FILESYSTEM).to_u64(), rsp),
+        ) == .Return(0)
+        let pidl3 = guest_rd_u64(ptr_va) ?? 0
+        assert pidl3 != 0
+        assert guest_rd_u32(attr_va) == .Some(SFGAO_FOLDER | SFGAO_FILESYSTEM)
+        il_free(mut state, pidl3)
+        put_wstr(str_va, "C:\\missing")
+        assert sh_parse_display_name(mut state, str_va, 0, ptr_va, SFGAO_FOLDER, attr_va)
+            == win32_abi_core.hresult_from_win32(ERROR_FILE_NOT_FOUND)
+
+        // SHFileOperationA/W validate and return honest ERROR_NOT_SUPPORTED.
+        assert sh_file_operation_a(0) == ERROR_INVALID_PARAMETER.cast_signed()
+        assert guest_zero(shfo_va, SHFILEOPSTRUCT_SIZE)
+        assert sh_file_operation_w(shfo_va) == ERROR_INVALID_PARAMETER.cast_signed()
+        assert guest_wr_u32(shfo_va + 0x08, 2) // FO_COPY
+        assert guest_wr_u64(shfo_va + 0x10, str_va)
+        assert sh_file_operation_a(shfo_va) == ERROR_NOT_SUPPORTED.cast_signed()
+        assert sh_file_operation_w(shfo_va) == ERROR_NOT_SUPPORTED.cast_signed()
+
+        // Drag-and-drop, icons, SHGetFileInfo, SHSetDefaultProperties.
+        drag_accept_files(0x100, 1)
+        assert drag_query_file_a(0x100, std.u32.MAX, 0, 0) == 0
+        assert guest_wr_u8(out_va, 0x41u8)
+        assert drag_query_file_a(0x100, 0, out_va, 8) == 0
+        assert guest_rd_u8(out_va) == .Some(0u8)
+        assert guest_wr_u16(out_va, 0x0041u16)
+        assert drag_query_file_w(0x100, 0, out_va, 8) == 0
+        assert guest_rd_u16(out_va) == .Some(0u16)
+        drag_finish(0x100)
+        assert extract_icon_a(0, str_va, 0) == 0
+        assert extract_icon_w(0, str_va, 0) == 0
+        assert extract_icon_ex_a(str_va, -1, 0, 0, 0) == 0
+        assert extract_icon_ex_w(str_va, 0, 0, 0, 1) == 0
+        assert guest_wr_u64(out_va, 0xDEAD_BEEF)
+        assert sh_get_file_info_a(str_va, 0, out_va, 16, 0) == 0
+        assert guest_rd_u64(out_va) == .Some(0)
+        assert sh_get_file_info_w(str_va, 0, out_va, 16, 0) == 0
+        assert sh_set_default_properties(0, 0, 0, 0) == E_NOTIMPL
+
+        // SetCurrentProcessExplicitAppUserModelID / GetCurrentProcessExplicitAppUserModelID.
+        assert get_current_process_explicit_app_user_model_id(mut state, 0) == E_POINTER
+        assert get_current_process_explicit_app_user_model_id(mut state, ptr_va) == E_FAIL
+        assert set_current_process_explicit_app_user_model_id(mut state, 0) == E_INVALIDARG
+        put_wstr(str_va, "")
+        assert set_current_process_explicit_app_user_model_id(mut state, str_va) == E_INVALIDARG
+        put_wstr(str_va, "bad space")
+        assert set_current_process_explicit_app_user_model_id(mut state, str_va) == E_INVALIDARG
+        put_wstr(str_va, "Example.Vendor.App.1")
+        assert set_current_process_explicit_app_user_model_id(mut state, str_va) == S_OK
+        assert get_current_process_explicit_app_user_model_id(mut state, ptr_va) == S_OK
+        let aumid_ptr = guest_rd_u64(ptr_va) ?? 0
+        assert aumid_ptr != 0 && get_wstr(aumid_ptr) == "Example.Vendor.App.1"
+        co_task_mem_free(mut state, aumid_ptr)
+
+        // CommandLineToArgvW empty -> DEFAULT_MODULE_IMAGE_PATH & quoted backslash edge case.
+        put_wstr(str_va, "")
+        let argv_va = command_line_to_argv_w(mut state, str_va, attr_va)
+        assert argv_va != 0 && guest_rd_u32(attr_va) == .Some(1u32)
+        assert get_wstr(guest_rd_u64(argv_va) ?? 0) == DEFAULT_MODULE_IMAGE_PATH
+        co_task_mem_free(mut state, argv_va)
+    }
+}
+
+test "ole32 additions and version ex info wrappers" {
+    provide { port_guest_mem.GuestMemSys, BcryptRngSys, ComRegistry.Empty, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tls = save_tls()
+        let tmp = std.r#test.TempDir.with_prefix("win32_com_shell_ole_ver_")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let ver_blob = build_sample_vs_version_info()
+        let good_pe = build_pe64_with_rsrc(.Some(ver_blob.clone()), .None)
+        std.sys.Fs.write(std.path.join(root, "mod.dll"), good_pe)?
+
+        let state = ComShellState.with_drive_c(root)?
+        let scratch = alloc_scratch(16384)
+        assert scratch != 0
+        defer {
+            free_scratch(scratch, 16384)
+            state.destroy()
+            restore_tls(tls)
+        }
+        let out_va = scratch + 1
+        let stg_va = scratch + 65
+        let name_va = scratch + 129
+        let blk_va = scratch + 1025
+        let rsp = scratch + 4096
+
+        assert DRAGDROP_E_NOTREGISTERED.cast_unsigned() == 0x8004_0100u32
+        assert DRAGDROP_E_INVALIDHWND.cast_unsigned() == 0x8004_0102u32
+
+        // OleInitialize / OleUninitialize mirror STA CoInitialize lifecycle.
+        assert ole_initialize(mut state, 1) == E_INVALIDARG
+        assert ole_initialize(mut state, 0) == S_OK
+        assert ole_initialize(mut state, 0) == S_FALSE
+        assert co_initialize_ex(mut state, 0, COINIT_MULTITHREADED) == RPC_E_CHANGED_MODE
+        ole_uninitialize(mut state)
+        ole_uninitialize(mut state)
+        assert state.active_apartment_count() == 0
+
+        assert co_lock_object_external(0, 1, 1) == E_INVALIDARG
+        assert co_lock_object_external(0x1000, 1, 1) == E_NOTIMPL
+        assert co_set_proxy_blanket(0, 0, 0, 0, 0, 0, 0, 0) == E_INVALIDARG
+        assert co_set_proxy_blanket(0x1000, 0, 0, 0, 0, 0, 0, 0) == E_NOINTERFACE
+        assert guest_wr_u64(out_va, 0xCAFE)
+        assert create_stream_on_hglobal(0, 1, out_va) == E_NOTIMPL
+        assert guest_rd_u64(out_va) == .Some(0)
+        assert create_stream_on_hglobal(0, 1, 0) == E_POINTER
+        assert guest_wr_u64(out_va, 0xCAFE)
+        assert co_get_malloc(2, out_va) == E_INVALIDARG
+        assert co_get_malloc(MEMCTX_TASK, out_va) == E_NOTIMPL
+        assert guest_rd_u64(out_va) == .Some(0)
+        assert register_drag_drop(state, 0x10, 0) == E_INVALIDARG
+        assert register_drag_drop(state, 0, 0x20) == DRAGDROP_E_INVALIDHWND
+        assert register_drag_drop(state, 0x10, 0x20) == E_NOTIMPL
+        assert revoke_drag_drop(0) == DRAGDROP_E_INVALIDHWND
+        assert revoke_drag_drop(0x10) == DRAGDROP_E_NOTREGISTERED
+
+        // ReleaseStgMedium frees TYMED_FILE owned by state.heap and clears fields.
+        let path_alloc = co_task_alloc_wstr(mut state, "C:\\tmp.dat")
+        assert path_alloc != 0
+        assert guest_zero(stg_va, STGMEDIUM_SIZE)
+        assert guest_wr_u32(stg_va, TYMED_FILE)
+        assert guest_wr_u64(stg_va + 8, path_alloc)
+        release_stg_medium(mut state, stg_va)
+        assert guest_rd_u32(stg_va) == .Some(TYMED_NULL)
+        assert guest_rd_u64(stg_va + 8) == .Some(0)
+
+        // GetFileVersionInfoSizeEx{A,W} and GetFileVersionInfoEx{A,W}.
+        put_wstr(name_va, "C:\\mod.dll")
+        assert get_file_version_info_size_ex_w(state, 0x80, name_va, out_va) == 0
+        assert win32_rt_base.tls_get_last_error() == ERROR_INVALID_PARAMETER
+        let sz_w = get_file_version_info_size_ex_w(state, FILE_VER_GET_NEUTRAL, name_va, out_va)
+        assert sz_w >= ver_blob.len().to_u32()
+        assert guest_wr_u64(rsp + 0x20, blk_va)
+        assert dispatch_com_shell(
+            mut state,
+            "GetFileVersionInfoExW",
+            Win64Args.from_host_call(FILE_VER_GET_NEUTRAL.to_u64(), name_va, 0, sz_w.to_u64(), rsp),
+        ) == .Return(1)
+
+        put_cstr(name_va, "C:\\mod.dll")
+        let sz_a = get_file_version_info_size_ex_a(state, FILE_VER_GET_LOCALISED, name_va, out_va)
+        assert sz_a == sz_w
+        assert get_file_version_info_ex_a(mut state, 0x100, name_va, 0, sz_a, blk_va) == 0
+        assert get_file_version_info_ex_a(mut state, FILE_VER_GET_LOCALISED, name_va, 0, sz_a, blk_va) == 1
     }
 }

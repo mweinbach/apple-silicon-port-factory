@@ -18,7 +18,7 @@ pub const DLL_MFREADWRITE: str = "mfreadwrite.dll"
 pub const DLL_MF: str = "mf.dll"
 
 /// Direct export counts per DLL (`mfplat.dll` also forwards `MFCreateSourceResolver` to `mf.dll`).
-pub const MFPLAT_EXPORT_COUNT: u64 = 27
+pub const MFPLAT_EXPORT_COUNT: u64 = 39
 pub const MFREADWRITE_EXPORT_COUNT: u64 = 4
 pub const MF_EXPORT_COUNT: u64 = 5
 pub const TOTAL_EXPORT_COUNT: u64 = MFPLAT_EXPORT_COUNT + MFREADWRITE_EXPORT_COUNT + MF_EXPORT_COUNT
@@ -26,8 +26,8 @@ pub const TOTAL_EXPORT_COUNT: u64 = MFPLAT_EXPORT_COUNT + MFREADWRITE_EXPORT_COU
 /// Byte offset from `rsp` to the 5th Win64 argument (`k = 0`) at host-call intercept.
 pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
 
-/// Exact case-sensitive `mfplat.dll` export names (slots `0..27`).
-pub const MFPLAT_EXPORT_NAMES: [str; 27] = [
+/// Exact case-sensitive `mfplat.dll` export names (slots `0..39`).
+pub const MFPLAT_EXPORT_NAMES: [str; 39] = [
     "MFStartup"
     "MFShutdown"
     "MFCreateAttributes"
@@ -55,9 +55,21 @@ pub const MFPLAT_EXPORT_NAMES: [str; 27] = [
     "MFCreateMediaTypeFromProperties"
     "MFLockPlatform"
     "MFUnlockPlatform"
+    "MFCopyImage"
+    "MFGetStrideForBitmapInfoHeader"
+    "MFCalculateImageSize"
+    "MFCreateMediaBufferWrapper"
+    "MFCreateDXGIBuffer"
+    "MFCreateDXGISurfaceBuffer"
+    "MFAllocateSerialWorkQueue"
+    "MFPutWaitingWorkItem"
+    "MFAddPeriodicCallback"
+    "MFRemovePeriodicCallback"
+    "MFScheduleWorkItem"
+    "MFCancelWorkItem"
 ]
 
-/// Exact case-sensitive `mfreadwrite.dll` export names (slots `27..31`).
+/// Exact case-sensitive `mfreadwrite.dll` export names (slots `39..43`).
 pub const MFREADWRITE_EXPORT_NAMES: [str; 4] = [
     "MFCreateSourceReaderFromURL"
     "MFCreateSourceReaderFromByteStream"
@@ -65,7 +77,7 @@ pub const MFREADWRITE_EXPORT_NAMES: [str; 4] = [
     "MFCreateSinkWriterFromURL"
 ]
 
-/// Exact case-sensitive `mf.dll` export names (slots `31..36`).
+/// Exact case-sensitive `mf.dll` export names (slots `43..48`).
 pub const MF_EXPORT_NAMES: [str; 5] = [
     "MFCreateSourceResolver"
     "MFCreateMediaSession"
@@ -120,7 +132,7 @@ pub fn is_dispatch_va(va: u64) -> bool {
     ((va - DISPATCH_BASE) % DISPATCH_STRIDE) == 0u64
 }
 
-/// Register all 36 Media Foundation exports across `mfplat.dll` (27 + forward
+/// Register all 48 Media Foundation exports across `mfplat.dll` (39 + forward
 /// for `MFCreateSourceResolver`), `mfreadwrite.dll` (4), and `mf.dll` (5) at
 /// `base + i * stride`. Validates the range atomically before mutating `reg`.
 pub fn register_exports_at(
@@ -527,15 +539,52 @@ priv fn dispatch_export_slot(
         24u32 => mf_create_media_type_from_properties(args.rcx, args.rdx)
         25u32 => mf_lock_platform(mut state)
         26u32 => mf_unlock_platform(mut state)
-        27u32 => mf_create_source_reader_from_url(args.rcx, args.rdx, args.r8)
-        28u32 => mf_create_source_reader_from_byte_stream(args.rcx, args.rdx, args.r8)
-        29u32 => mf_create_source_reader_from_media_source(args.rcx, args.rdx, args.r8)
-        30u32 => mf_create_sink_writer_from_url(args.rcx, args.rdx, args.r8, args.r9)
-        31u32 => mf_create_source_resolver(args.rcx)
-        32u32 => mf_create_media_session(args.rcx, args.rdx)
-        33u32 => mf_create_topology(args.rcx)
-        34u32 => mf_create_topology_node(low_u32(args.rcx), args.rdx)
-        35u32 => mf_create_audio_renderer_activate(args.rcx)
+        27u32 => mf_copy_image(
+            args.rcx,
+            low_u32(args.rdx).cast_signed(),
+            args.r8,
+            low_u32(args.r9).cast_signed(),
+            low_u32(read_stack_arg(args.rsp, 0)),
+            low_u32(read_stack_arg(args.rsp, 1)),
+        )
+        28u32 => mf_get_stride_for_bitmap_info_header(low_u32(args.rcx), low_u32(args.rdx), args.r8)
+        29u32 => mf_calculate_image_size(args.rcx, low_u32(args.rdx), low_u32(args.r8), args.r9)
+        30u32 => mf_create_media_buffer_wrapper(mut state, args.rcx, low_u32(args.rdx), low_u32(args.r8), args.r9)
+        31u32 => mf_create_dxgi_buffer(args.rcx, args.rdx, args.r8)
+        32u32 => mf_create_dxgi_surface_buffer(
+            args.rcx,
+            args.rdx,
+            low_u32(args.r8),
+            low_u32(args.r9),
+            read_stack_arg(args.rsp, 0),
+        )
+        33u32 => mf_allocate_serial_work_queue(mut state, low_u32(args.rcx), args.rdx)
+        34u32 => mf_put_waiting_work_item(
+            state,
+            args.rcx,
+            low_u32(args.rdx).cast_signed(),
+            args.r8,
+            args.r9,
+        )
+        35u32 => mf_add_periodic_callback(mut state, args.rcx, args.rdx, args.r8)
+        36u32 => mf_remove_periodic_callback(mut state, low_u32(args.rcx))
+        37u32 => mf_schedule_work_item(
+            mut state,
+            args.rcx,
+            args.rdx,
+            args.r8.cast_signed(),
+            args.r9,
+        )
+        38u32 => mf_cancel_work_item(mut state, args.rcx)
+        39u32 => mf_create_source_reader_from_url(args.rcx, args.rdx, args.r8)
+        40u32 => mf_create_source_reader_from_byte_stream(args.rcx, args.rdx, args.r8)
+        41u32 => mf_create_source_reader_from_media_source(args.rcx, args.rdx, args.r8)
+        42u32 => mf_create_sink_writer_from_url(args.rcx, args.rdx, args.r8, args.r9)
+        43u32 => mf_create_source_resolver(args.rcx)
+        44u32 => mf_create_media_session(args.rcx, args.rdx)
+        45u32 => mf_create_topology(args.rcx)
+        46u32 => mf_create_topology_node(low_u32(args.rcx), args.rdx)
+        47u32 => mf_create_audio_renderer_activate(args.rcx)
         _ => E_NOTIMPL
     }
     hresult_to_rax(hr)

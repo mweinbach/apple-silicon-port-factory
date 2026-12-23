@@ -543,6 +543,77 @@ pub const MF_VIDEO_FORMAT_NV12: port_bytes.Guid = port_bytes.Guid {
     data4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]
 }
 
+/// Standard `D3DFORMAT` numeric IDs and FourCC codes accepted by
+/// `MFGetStrideForBitmapInfoHeader` and `MFCalculateImageSize`.
+pub const D3DFMT_R8G8B8: u32 = 20
+pub const D3DFMT_A8R8G8B8: u32 = 21
+pub const D3DFMT_X8R8G8B8: u32 = 22
+pub const D3DFMT_R5G6B5: u32 = 23
+pub const D3DFMT_X1R5G5B5: u32 = 24
+pub const D3DFMT_A1R5G5B5: u32 = 25
+pub const D3DFMT_A2B10G10R10: u32 = 31
+pub const D3DFMT_A8B8G8R8: u32 = 32
+pub const D3DFMT_X8B8G8R8: u32 = 33
+pub const D3DFMT_A2R10G10B10: u32 = 35
+pub const D3DFMT_P8: u32 = 41
+pub const D3DFMT_L8: u32 = 50
+pub const D3DFMT_D16: u32 = 80
+pub const D3DFMT_L16: u32 = 81
+pub const D3DFMT_A16B16G16R16F: u32 = 113
+pub const D3DFMT_A32B32G32R32F: u32 = 116
+
+pub const FOURCC_NV12: u32 = 0x3231_564E
+pub const FOURCC_YV12: u32 = 0x3231_5659
+pub const FOURCC_I420: u32 = 0x3032_3449
+pub const FOURCC_IYUV: u32 = 0x5655_5949
+pub const FOURCC_NV11: u32 = 0x3131_564E
+pub const FOURCC_YUY2: u32 = 0x3259_5559
+pub const FOURCC_UYVY: u32 = 0x5956_5955
+pub const FOURCC_YVYU: u32 = 0x5559_5659
+pub const FOURCC_AYUV: u32 = 0x5655_5941
+pub const FOURCC_P010: u32 = 0x3031_3050
+pub const FOURCC_P016: u32 = 0x3631_3050
+pub const FOURCC_Y210: u32 = 0x3031_3259
+pub const FOURCC_Y216: u32 = 0x3631_3259
+pub const FOURCC_Y410: u32 = 0x3031_3459
+pub const FOURCC_Y416: u32 = 0x3631_3459
+pub const FOURCC_Y41P: u32 = 0x5031_3459
+pub const FOURCC_IMC1: u32 = 0x3143_4D49
+pub const FOURCC_IMC2: u32 = 0x3243_4D49
+pub const FOURCC_IMC3: u32 = 0x3343_4D49
+pub const FOURCC_IMC4: u32 = 0x3443_4D49
+pub const FOURCC_YVU9: u32 = 0x3955_5659
+
+/// Construct an `MFVideoFormat_*` GUID from a 32-bit `D3DFORMAT` or FourCC code
+/// under `MFVideoFormat_Base` (`{XXXXXXXX-0000-0010-8000-00AA00389B71}`).
+pub fn video_subtype_from_fourcc(fourcc: u32) -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: fourcc
+        data2: 0x0000
+        data3: 0x0010
+        data4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]
+    }
+}
+
+/// Extract the 32-bit `D3DFORMAT` / FourCC prefix if `g` lies in `MFVideoFormat_Base`.
+pub fn video_fourcc_from_subtype(g: port_bytes.Guid) -> Option<u32> {
+    if g.data2 != 0x0000u16 || g.data3 != 0x0010u16 {
+        return .None
+    }
+    if g.data4[0] != 0x80u8
+        || g.data4[1] != 0x00u8
+        || g.data4[2] != 0x00u8
+        || g.data4[3] != 0xAAu8
+        || g.data4[4] != 0x00u8
+        || g.data4[5] != 0x38u8
+        || g.data4[6] != 0x9Bu8
+        || g.data4[7] != 0x71u8
+    {
+        return .None
+    }
+    .Some(g.data1)
+}
+
 /// Construct an audio format subtype GUID from a 16-bit `WAVE_FORMAT_*` tag
 /// under `MFAudioFormat_Base` (`{0000XXXX-0000-0010-8000-00AA00389B71}`).
 pub fn audio_subtype_from_tag(tag: u16) -> port_bytes.Guid {
@@ -746,6 +817,12 @@ pub fn guest_wr_i64(va: u64, v: i64) -> bool needs { port_guest_mem.GuestMemSys 
 pub fn guest_zero(va: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
     if !check_guest_span(va, len) { return false }
     (try port_guest_mem.zero(va, len)).is_ok()
+}
+
+pub fn guest_move_bytes(dst: u64, src: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0 { return true }
+    if !check_guest_span(dst, len) || !check_guest_span(src, len) { return false }
+    (try port_guest_mem.move_bytes(dst, src, len)).is_ok()
 }
 
 pub fn guest_read_guid(va: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {

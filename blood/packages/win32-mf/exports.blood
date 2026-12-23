@@ -1,4 +1,4 @@
-/// Clean-room MIT/Apache-2.0 DLL export implementations for `mfplat.dll` (27),
+/// Clean-room MIT/Apache-2.0 DLL export implementations for `mfplat.dll` (39),
 /// `mfreadwrite.dll` (4), and `mf.dll` (5).
 ///
 /// Platform lifecycle note: `MFStartup` increments `MfState.startup_refcount`
@@ -309,7 +309,44 @@ pub fn mf_allocate_work_queue_ex(
     if !guest_wr_u32(pdw_queue_va, id) {
         return E_POINTER
     }
-    state.work_queues.insert(id, WorkQueueEntry { kind: work_queue_type, refcount: 1u32 })
+    state.work_queues.insert(id, WorkQueueEntry { kind: work_queue_type, refcount: 1u32, target_queue: 0u32 })
+    S_OK
+}
+
+/// `mfplat.dll!MFAllocateSerialWorkQueue(dwWorkQueue, pdwWorkQueue)`.
+///
+/// Allocates a private serialized work queue backed by `dwWorkQueue` (built-in
+/// or previously allocated private queue). Retains one lock on a private target
+/// queue until the serial queue is unlocked down to zero.
+pub fn mf_allocate_serial_work_queue(
+    mut state: MfState,
+    dw_target_queue: u32,
+    pdw_queue_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_u32(pdw_queue_va)
+    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if pdw_queue_va == 0 { return E_POINTER }
+    let target_is_private = if is_builtin_work_queue(dw_target_queue) {
+        false
+    } else if state.work_queues.lookup(dw_target_queue).is_some() {
+        true
+    } else {
+        return MF_E_INVALID_WORKQUEUE
+    }
+    let .Some(id) = alloc_work_queue_id(mut state, MFASYNC_CALLBACK_QUEUE_STANDARD) else {
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u32(pdw_queue_va, id) {
+        return E_POINTER
+    }
+    if target_is_private {
+        let _ = mf_lock_work_queue(mut state, dw_target_queue)
+    }
+    state.work_queues.insert(id, WorkQueueEntry {
+        kind: MF_STANDARD_WORKQUEUE
+        refcount: 1u32
+        target_queue: if target_is_private { dw_target_queue } else { 0u32 }
+    })
     S_OK
 }
 
@@ -323,7 +360,11 @@ pub fn mf_lock_work_queue(mut state: MfState, dw_queue: u32) -> i32 {
         return MF_E_INVALID_WORKQUEUE
     }
     let next = if entry.refcount == std.u32.MAX { std.u32.MAX } else { entry.refcount + 1u32 }
-    state.work_queues.insert(dw_queue, WorkQueueEntry { kind: entry.kind, refcount: next })
+    state.work_queues.insert(dw_queue, WorkQueueEntry {
+        kind: entry.kind
+        refcount: next
+        target_queue: entry.target_queue
+    })
     S_OK
 }
 
@@ -333,13 +374,24 @@ pub fn mf_unlock_work_queue(mut state: MfState, dw_queue: u32) -> i32 {
     if is_builtin_work_queue(dw_queue) {
         return S_OK
     }
-    let .Some(entry) = state.work_queues.lookup(dw_queue) else {
-        return MF_E_INVALID_WORKQUEUE
-    }
-    if entry.refcount <= 1u32 {
-        let _ = state.work_queues.remove(dw_queue)
-    } else {
-        state.work_queues.insert(dw_queue, WorkQueueEntry { kind: entry.kind, refcount: entry.refcount - 1u32 })
+    let cur_id = dw_queue
+    let first = true
+    while cur_id != 0u32 {
+        let .Some(entry) = state.work_queues.lookup(cur_id) else {
+            return if first { MF_E_INVALID_WORKQUEUE } else { S_OK }
+        }
+        first = false
+        if entry.refcount <= 1u32 {
+            let _ = state.work_queues.remove(cur_id)
+            cur_id = entry.target_queue
+        } else {
+            state.work_queues.insert(cur_id, WorkQueueEntry {
+                kind: entry.kind
+                refcount: entry.refcount - 1u32
+                target_queue: entry.target_queue
+            })
+            cur_id = 0u32
+        }
     }
     S_OK
 }
@@ -787,6 +839,465 @@ pub fn mf_create_media_type_from_properties(
     zero_out_ptr(pp_type_va)
     if pp_type_va == 0 { return E_POINTER }
     E_NOTIMPL
+}
+
+// ---------------------------------------------------------------------------
+// Image copy, stride/size helpers, buffer wrapper, DXGI buffers & scheduling
+// ---------------------------------------------------------------------------
+
+priv fn stride_magnitude(stride: i32) -> u64 {
+    let s64 = stride.to_i64()
+    if s64 < 0i64 { (-s64).cast_unsigned() } else { s64.cast_unsigned() }
+}
+
+priv fn validate_image_rows(base: u64, stride: i32, width: u64, lines: u64) -> bool {
+    if base == 0 {
+        return false
+    }
+    if width == 0 || lines == 0 {
+        return true
+    }
+    let abs_s = stride_magnitude(stride)
+    let .Ok(row_span) = (try port_bytes.checked_mul_u64(lines - 1u64, abs_s)) else {
+        return false
+    }
+    if stride >= 0i32 {
+        let .Ok(last_row) = (try port_bytes.checked_add_u64(base, row_span)) else {
+            return false
+        }
+        check_guest_span(last_row, width)
+    } else {
+        if row_span >= base {
+            return false
+        }
+        check_guest_span(base, width)
+    }
+}
+
+/// `mfplat.dll!MFCopyImage(pDest, lDestStride, pSrc, lSrcStride, dwWidthInBytes, dwLines)`.
+///
+/// Unaligned-safe row-by-row copy supporting positive (top-down), zero, and
+/// negative (bottom-up) signed 32-bit strides, with a single-transfer contiguous
+/// fast path when both strides are positive and equal to `dwWidthInBytes`.
+/// Validates the full row span for both buffers before writing any bytes.
+pub fn mf_copy_image(
+    p_dest: u64,
+    l_dest_stride: i32,
+    p_src: u64,
+    l_src_stride: i32,
+    dw_width_in_bytes: u32,
+    dw_lines: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_dest == 0 || p_src == 0 {
+        return E_POINTER
+    }
+    let width = dw_width_in_bytes.to_u64()
+    let lines = dw_lines.to_u64()
+    if width == 0u64 || lines == 0u64 {
+        return S_OK
+    }
+    if !validate_image_rows(p_dest, l_dest_stride, width, lines)
+        || !validate_image_rows(p_src, l_src_stride, width, lines)
+    {
+        return E_INVALIDARG
+    }
+    let dst_abs = stride_magnitude(l_dest_stride)
+    let src_abs = stride_magnitude(l_src_stride)
+    if l_dest_stride > 0i32 && l_src_stride > 0i32 && dst_abs == width && src_abs == width {
+        let .Ok(total) = (try port_bytes.checked_mul_u64(width, lines)) else {
+            return E_INVALIDARG
+        }
+        return if guest_move_bytes(p_dest, p_src, total) { S_OK } else { E_POINTER }
+    }
+    let dst_row = p_dest
+    let src_row = p_src
+    for r in 0u64..lines {
+        if !guest_move_bytes(dst_row, src_row, width) {
+            return E_POINTER
+        }
+        if r + 1u64 < lines {
+            dst_row = if l_dest_stride >= 0i32 { dst_row + dst_abs } else { dst_row - dst_abs }
+            src_row = if l_src_stride >= 0i32 { src_row + src_abs } else { src_row - src_abs }
+        }
+    }
+    S_OK
+}
+
+priv fn dword_align_u64(v: u64) -> Option<u64> {
+    (try port_bytes.align_up_u64(v, 4u64)).ok()
+}
+
+priv fn compute_min_stride(format: u32, width: u64) -> Option<u64> {
+    match format {
+        // DWORD-aligned uncompressed RGB / luminance formats (`D3DFORMAT`).
+        D3DFMT_P8 | D3DFMT_L8 => dword_align_u64(width)
+        D3DFMT_R5G6B5 | D3DFMT_X1R5G5B5 | D3DFMT_A1R5G5B5 | D3DFMT_D16 | D3DFMT_L16 => {
+            let .Ok(raw) = (try port_bytes.checked_mul_u64(width, 2u64)) else { return .None }
+            dword_align_u64(raw)
+        }
+        D3DFMT_R8G8B8 => {
+            let .Ok(raw) = (try port_bytes.checked_mul_u64(width, 3u64)) else { return .None }
+            dword_align_u64(raw)
+        }
+        D3DFMT_A8R8G8B8 | D3DFMT_X8R8G8B8 | D3DFMT_A2B10G10R10 | D3DFMT_A8B8G8R8
+        | D3DFMT_X8B8G8R8 | D3DFMT_A2R10G10B10 => {
+            (try port_bytes.checked_mul_u64(width, 4u64)).ok()
+        }
+        D3DFMT_A16B16G16R16F | FOURCC_Y416 => {
+            (try port_bytes.checked_mul_u64(width, 8u64)).ok()
+        }
+        D3DFMT_A32B32G32R32F => {
+            (try port_bytes.checked_mul_u64(width, 16u64)).ok()
+        }
+        // Planar YUV (8-bit luma plane stride = width).
+        FOURCC_NV12 | FOURCC_YV12 | FOURCC_I420 | FOURCC_IYUV | FOURCC_NV11
+        | FOURCC_IMC1 | FOURCC_IMC2 | FOURCC_IMC3 | FOURCC_IMC4 | FOURCC_YVU9 => .Some(width)
+        // Planar 10/16-bit 4:2:0 and packed 8-bit 4:2:2.
+        FOURCC_P010 | FOURCC_P016 => (try port_bytes.checked_mul_u64(width, 2u64)).ok()
+        FOURCC_YUY2 | FOURCC_UYVY | FOURCC_YVYU => {
+            let .Ok(raw) = (try port_bytes.checked_mul_u64(width, 2u64)) else { return .None }
+            dword_align_u64(raw)
+        }
+        // Packed 32-bit/pixel YUV (4:4:4 8/10-bit and 4:2:2 10/16-bit).
+        FOURCC_AYUV | FOURCC_Y210 | FOURCC_Y216 | FOURCC_Y410 => {
+            (try port_bytes.checked_mul_u64(width, 4u64)).ok()
+        }
+        // Packed 12-bpp 4:1:1 YUV.
+        FOURCC_Y41P => {
+            let .Ok(bits) = (try port_bytes.checked_mul_u64(width, 12u64)) else { return .None }
+            let .Ok(rounded) = (try port_bytes.checked_add_u64(bits, 31u64)) else { return .None }
+            .Some((rounded / 32u64) * 4u64)
+        }
+        _ => .None
+    }
+}
+
+priv fn is_known_image_format(format: u32) -> bool {
+    match format {
+        D3DFMT_R8G8B8 | D3DFMT_A8R8G8B8 | D3DFMT_X8R8G8B8 | D3DFMT_R5G6B5
+        | D3DFMT_X1R5G5B5 | D3DFMT_A1R5G5B5 | D3DFMT_A2B10G10R10 | D3DFMT_A8B8G8R8
+        | D3DFMT_X8B8G8R8 | D3DFMT_A2R10G10B10 | D3DFMT_P8 | D3DFMT_L8 | D3DFMT_D16
+        | D3DFMT_L16 | D3DFMT_A16B16G16R16F | D3DFMT_A32B32G32R32F
+        | FOURCC_NV12 | FOURCC_YV12 | FOURCC_I420 | FOURCC_IYUV | FOURCC_NV11
+        | FOURCC_YUY2 | FOURCC_UYVY | FOURCC_YVYU | FOURCC_AYUV | FOURCC_P010
+        | FOURCC_P016 | FOURCC_Y210 | FOURCC_Y216 | FOURCC_Y410 | FOURCC_Y416
+        | FOURCC_Y41P | FOURCC_IMC1 | FOURCC_IMC2 | FOURCC_IMC3 | FOURCC_IMC4
+        | FOURCC_YVU9 => true
+        _ => false
+    }
+}
+
+/// `mfplat.dll!MFGetStrideForBitmapInfoHeader(format, dwWidth, plStride)`.
+///
+/// Writes the positive minimum stride (in bytes) to `*plStride`. Returns
+/// `MF_E_INVALIDMEDIATYPE` for unrecognized formats, `E_POINTER` for a null
+/// output pointer, and `E_INVALIDARG` if the stride exceeds `i32.MAX`.
+pub fn mf_get_stride_for_bitmap_info_header(
+    format: u32,
+    dw_width: u32,
+    pl_stride_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_u32(pl_stride_va)
+    if pl_stride_va == 0 { return E_POINTER }
+    if !is_known_image_format(format) { return MF_E_INVALIDMEDIATYPE }
+    let .Some(stride) = compute_min_stride(format, dw_width.to_u64()) else { return E_INVALIDARG }
+    if stride > std.i32.MAX.to_u64() { return E_INVALIDARG }
+    if guest_wr_i32(pl_stride_va, stride.to_i32()) { S_OK } else { E_POINTER }
+}
+
+/// `mfplat.dll!MFCalculateImageSize(guidSubtype, unWidth, unHeight, pcbImageSize)`.
+///
+/// Computes the byte size of an uncompressed video frame under `MFVideoFormat_Base`.
+/// Returns `E_POINTER` on null pointers and `E_INVALIDARG` on compressed/unknown
+/// subtypes, invalid subsampled dimensions, or `u32` overflow.
+pub fn mf_calculate_image_size(
+    guid_subtype_va: u64,
+    un_width: u32,
+    un_height: u32,
+    pcb_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_u32(pcb_size_va)
+    if guid_subtype_va == 0 || pcb_size_va == 0 { return E_POINTER }
+    let .Some(subtype) = guest_read_guid(guid_subtype_va) else { return E_POINTER }
+    let .Some(format) = video_fourcc_from_subtype(subtype) else { return E_INVALIDARG }
+    if !is_known_image_format(format) { return E_INVALIDARG }
+    let w = un_width.to_u64()
+    let h = un_height.to_u64()
+    let .Some(stride) = compute_min_stride(format, w) else { return E_INVALIDARG }
+    let .Ok(plane0) = (try port_bytes.checked_mul_u64(stride, h)) else { return E_INVALIDARG }
+    let total_opt: Option<u64> = match format {
+        FOURCC_NV12 | FOURCC_YV12 | FOURCC_I420 | FOURCC_IYUV
+        | FOURCC_IMC2 | FOURCC_IMC4 | FOURCC_P010 | FOURCC_P016 => {
+            if (h & 1u64) != 0u64 {
+                return E_INVALIDARG
+            }
+            let .Ok(chroma) = (try port_bytes.checked_mul_u64(stride, h / 2u64)) else {
+                return E_INVALIDARG
+            }
+            (try port_bytes.checked_add_u64(plane0, chroma)).ok()
+        }
+        FOURCC_NV11 => {
+            if (w & 3u64) != 0u64 {
+                return E_INVALIDARG
+            }
+            let .Ok(chroma) = (try port_bytes.checked_mul_u64(w / 2u64, h)) else {
+                return E_INVALIDARG
+            }
+            (try port_bytes.checked_add_u64(plane0, chroma)).ok()
+        }
+        FOURCC_IMC1 | FOURCC_IMC3 => {
+            if (h & 1u64) != 0u64 {
+                return E_INVALIDARG
+            }
+            (try port_bytes.checked_mul_u64(plane0, 2u64)).ok()
+        }
+        FOURCC_YVU9 => {
+            if (w & 3u64) != 0u64 || (h & 3u64) != 0u64 {
+                return E_INVALIDARG
+            }
+            let chroma = (w / 4u64) * (h / 4u64) * 2u64
+            (try port_bytes.checked_add_u64(plane0, chroma)).ok()
+        }
+        _ => .Some(plane0)
+    }
+    let .Some(total) = total_opt else { return E_INVALIDARG }
+    if total > std.u32.MAX.to_u64() { return E_INVALIDARG }
+    if guest_wr_u32(pcb_size_va, total.to_u32()) { S_OK } else { E_POINTER }
+}
+
+/// `mfplat.dll!MFCreateMediaBufferWrapper(pBuffer, cbOffset, cbLength, ppBuffer)`.
+///
+/// Wraps a sub-range `[cbOffset, cbOffset + cbLength)` of an existing `MfState`-owned
+/// `IMFMediaBuffer`, retaining an `AddRef` on `pBuffer` until the wrapper is released.
+/// Per Microsoft Learn, `cbOffset + cbLength` must not exceed `pBuffer`'s current
+/// valid length (`GetCurrentLength`), and the wrapper starts with both `max_len`
+/// and `cur_len` equal to `cbLength`.
+pub fn mf_create_media_buffer_wrapper(
+    mut state: MfState,
+    parent_va: u64,
+    cb_offset: u32,
+    cb_length: u32,
+    pp_buf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_buf_va)
+    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if pp_buf_va == 0 { return E_POINTER }
+    if parent_va == 0 { return E_INVALIDARG }
+    let .Some(pslot) = resolve_kind(state, parent_va, .MediaBuffer) else { return E_INVALIDARG }
+    let parent = state.buffers[pslot.body_idx.to_u64()]
+    let .Ok(end_off) = (try port_bytes.checked_add_u64(cb_offset.to_u64(), cb_length.to_u64())) else {
+        return E_INVALIDARG
+    }
+    if end_off > parent.cur_len.to_u64() {
+        return E_INVALIDARG
+    }
+    let .Ok(view_va) = (try port_bytes.checked_add_u64(parent.data_va, cb_offset.to_u64())) else {
+        return E_INVALIDARG
+    }
+    let body = MediaBufferBody {
+        alive: true
+        raw_alloc_va: 0u64
+        parent_va
+        data_va: view_va
+        max_len: cb_length
+        cur_len: cb_length
+        lock_count: 0u32
+    }
+    let body_idx = match state.free_buffers.try_pop() {
+        .Some(idx) => {
+            state.buffers[idx.to_u64()] = body
+            idx
+        }
+        .None => {
+            let idx = state.buffers.len().to_u32()
+            state.buffers.push(body)
+            idx
+        }
+    }
+    let .Some((_, _, wrapper_va)) = alloc_com_slot(mut state, .MediaBuffer, 0u32, body_idx) else {
+        state.buffers[body_idx.to_u64()] = MediaBufferBody {
+            alive: false
+            raw_alloc_va: 0u64
+            parent_va: 0u64
+            data_va: 0u64
+            max_len: 0u32
+            cur_len: 0u32
+            lock_count: 0u32
+        }
+        state.free_buffers.push(body_idx)
+        return E_OUTOFMEMORY
+    }
+    maybe_add_ref(mut state, parent_va)
+    if !guest_wr_u64(pp_buf_va, wrapper_va) {
+        maybe_release(mut state, wrapper_va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+/// `mfplat.dll!MFCreateDXGIBuffer(riid, punkSurface, ppBufferObject)` -> `E_NOTIMPL`.
+pub fn mf_create_dxgi_buffer(
+    _riid_va: u64,
+    _punk_surface_va: u64,
+    pp_buf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_buf_va)
+    if pp_buf_va == 0 { return E_POINTER }
+    E_NOTIMPL
+}
+
+/// `mfplat.dll!MFCreateDXGISurfaceBuffer(riid, punkSurface, uSubresourceIndex, fBottomUpWhenLinear, ppBuffer)` -> `E_NOTIMPL`.
+pub fn mf_create_dxgi_surface_buffer(
+    _riid_va: u64,
+    _punk_surface_va: u64,
+    _subresource_idx: u32,
+    _bottom_up: u32,
+    pp_buf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_buf_va)
+    if pp_buf_va == 0 { return E_POINTER }
+    E_NOTIMPL
+}
+
+/// `mfplat.dll!MFPutWaitingWorkItem(hEvent, Priority, pResult, pKey)` -> `E_NOTIMPL`.
+///
+/// Honest unsupported: `win32_mf` has no kernel event-handle wait pump wired.
+pub fn mf_put_waiting_work_item(
+    state: MfState,
+    h_event: u64,
+    _priority: i32,
+    p_result_va: u64,
+    p_key_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(p_key_va)
+    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if h_event == 0 || p_result_va == 0 { return E_INVALIDARG }
+    E_NOTIMPL
+}
+
+@overflow(wrap)
+priv fn alloc_work_item_key(mut state: MfState) -> u64 {
+    let k = if state.next_work_item_key == 0u64 { 1u64 } else { state.next_work_item_key }
+    let next = k + 1u64
+    state.next_work_item_key = if next == 0u64 { 1u64 } else { next }
+    k
+}
+
+@overflow(wrap)
+priv fn alloc_periodic_key(mut state: MfState) -> Option<u32> {
+    let k = if state.next_periodic_key == 0u32 { 1u32 } else { state.next_periodic_key }
+    for _ in 0u64..4098u64 {
+        if k != 0u32 && state.periodic_callbacks.lookup(k).is_none() {
+            let next = k + 1u32
+            state.next_periodic_key = if next == 0u32 { 1u32 } else { next }
+            return .Some(k)
+        }
+        k = k + 1u32
+    }
+    .None
+}
+
+/// `mfplat.dll!MFScheduleWorkItem(pCallback, pState, Timeout, pKey)`.
+///
+/// Per Microsoft Learn, negative `Timeout` specifies a relative delay of
+/// `|Timeout|` milliseconds. Records a `ScheduledWorkItem` in `state` for an
+/// external execution pump (`MfState.pop_scheduled_work_item()`).
+pub fn mf_schedule_work_item(
+    mut state: MfState,
+    callback_va: u64,
+    state_va: u64,
+    timeout_ms: i64,
+    p_key_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(p_key_va)
+    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if callback_va == 0 { return E_INVALIDARG }
+    let now_hns = mf_get_system_time(mut state)
+    let delay_hns_u: u64 = if timeout_ms < 0i64 {
+        let abs_ms: u64 = if timeout_ms == std.i64.MIN {
+            0x8000_0000_0000_0000u64
+        } else {
+            (-timeout_ms).cast_unsigned()
+        }
+        std.u64.saturating_mul(abs_ms, 10_000u64)
+    } else {
+        0u64
+    }
+    let max_i64_u = std.i64.MAX.cast_unsigned()
+    let now_u = if now_hns < 0i64 { 0u64 } else { now_hns.cast_unsigned() }
+    let due_u = std.u64.saturating_add(now_u, delay_hns_u)
+    let due_hns = if due_u > max_i64_u { std.i64.MAX } else { due_u.cast_signed() }
+    let .Some(res_va) = create_async_result_obj(mut state, 0u64, callback_va, state_va) else {
+        return E_OUTOFMEMORY
+    }
+    let key = alloc_work_item_key(mut state)
+    if p_key_va != 0 && !guest_wr_u64(p_key_va, key) {
+        maybe_release(mut state, res_va)
+        return E_POINTER
+    }
+    state.scheduled_work_items.push(ScheduledWorkItem {
+        key
+        due_hns
+        callback_va
+        result_va: res_va
+    })
+    S_OK
+}
+
+/// `mfplat.dll!MFCancelWorkItem(Key)`.
+pub fn mf_cancel_work_item(
+    mut state: MfState,
+    key: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if key == 0u64 { return MF_E_NOT_FOUND }
+    let n = state.scheduled_work_items.len()
+    for i in 0u64..n {
+        if state.scheduled_work_items[i].key == key {
+            let item = state.scheduled_work_items[i]
+            let _ = try { state.scheduled_work_items.remove(i)? } catch { NotFound => item }
+            maybe_release(mut state, item.result_va)
+            return S_OK
+        }
+    }
+    MF_E_NOT_FOUND
+}
+
+/// `mfplat.dll!MFAddPeriodicCallback(Callback, pContext, pdwKey)`.
+///
+/// Tracks the callback registration in `state` for an external execution pump
+/// (`MfState.periodic_callback_info`). Retains one ref on MF-owned `pContext`.
+pub fn mf_add_periodic_callback(
+    mut state: MfState,
+    callback_va: u64,
+    context_va: u64,
+    pdw_key_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_u32(pdw_key_va)
+    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if callback_va == 0 { return E_INVALIDARG }
+    if state.periodic_callbacks.len() >= 4096u64 { return E_OUTOFMEMORY }
+    let .Some(key) = alloc_periodic_key(mut state) else { return E_OUTOFMEMORY }
+    if pdw_key_va != 0 && !guest_wr_u32(pdw_key_va, key) {
+        return E_POINTER
+    }
+    if context_va != 0 { maybe_add_ref(mut state, context_va) }
+    state.periodic_callbacks.insert(key, PeriodicCallback { key, callback_va, context_va })
+    S_OK
+}
+
+/// `mfplat.dll!MFRemovePeriodicCallback(dwKey)`.
+pub fn mf_remove_periodic_callback(
+    mut state: MfState,
+    dw_key: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !state.is_platform_active() { return MF_E_PLATFORM_NOT_INITIALIZED }
+    if dw_key == 0u32 { return MF_E_NOT_FOUND }
+    let .Some(entry) = state.periodic_callbacks.remove(dw_key) else {
+        return MF_E_NOT_FOUND
+    }
+    if entry.context_va != 0 { maybe_release(mut state, entry.context_va) }
+    S_OK
 }
 
 // ---------------------------------------------------------------------------

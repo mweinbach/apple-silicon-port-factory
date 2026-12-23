@@ -135,6 +135,25 @@ pub struct QueuedWorkItem {
     pub result_va: u64
 }
 
+/// Delayed work item recorded by `MFScheduleWorkItem` for an external execution
+/// pump (32 bytes, `Copy`). Callers popping an item own one ref on `result_va`.
+@derive(Copy, Eq, Show)
+pub struct ScheduledWorkItem {
+    pub key: u64
+    pub due_hns: i64
+    pub callback_va: u64
+    pub result_va: u64
+}
+
+/// Periodic callback registered via `MFAddPeriodicCallback` for an external
+/// execution pump (24 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct PeriodicCallback {
+    pub key: u32
+    pub callback_va: u64
+    pub context_va: u64
+}
+
 /// Registered media-type pair captured by `MFTRegisterLocal` (32 bytes).
 @derive(Copy, Eq, Show)
 pub struct MftTypeInfo {
@@ -205,6 +224,7 @@ priv fn AttrStore.empty() -> AttrStore {
 priv struct MediaBufferBody {
     alive: bool
     raw_alloc_va: u64
+    parent_va: u64
     data_va: u64
     max_len: u32
     cur_len: u32
@@ -215,6 +235,7 @@ priv fn MediaBufferBody.empty() -> MediaBufferBody {
     MediaBufferBody {
         alive: false
         raw_alloc_va: 0u64
+        parent_va: 0u64
         data_va: 0u64
         max_len: 0u32
         cur_len: 0u32
@@ -335,6 +356,7 @@ priv struct DxgiDevHandle {
 priv struct WorkQueueEntry {
     kind: u32
     refcount: u32
+    target_queue: u32
 }
 
 /// Owned, global-free Media Foundation runtime state (`> 64` B, non-`Copy`).
@@ -375,6 +397,10 @@ pub struct MfState {
     priv work_queues: Map<u32, WorkQueueEntry>
     priv next_work_queue_seq: u32
     priv pending_work_items: Vec<QueuedWorkItem>
+    priv scheduled_work_items: Vec<ScheduledWorkItem>
+    priv next_work_item_key: u64
+    priv periodic_callbacks: Map<u32, PeriodicCallback>
+    priv next_periodic_key: u32
     priv local_mfts: Vec<LocalMftRecord>
     priv next_reset_token: u32
     priv last_system_time: i64
@@ -417,6 +443,10 @@ pub fn MfState.new() -> MfState {
         work_queues: Map.new()
         next_work_queue_seq: 1u32
         pending_work_items: Vec.new()
+        scheduled_work_items: Vec.new()
+        next_work_item_key: 1u64
+        periodic_callbacks: Map.new()
+        next_periodic_key: 1u32
         local_mfts: Vec.new()
         next_reset_token: 1u32
         last_system_time: 0i64
@@ -472,6 +502,32 @@ pub fn MfState.pop_work_item(mut state: MfState) -> Option<QueuedWorkItem> {
 /// Return the number of local MFT records registered via `MFTRegisterLocal`.
 pub fn MfState.local_mft_count(state: MfState) -> u64 {
     state.local_mfts.len()
+}
+
+/// Return the number of scheduled work items registered via `MFScheduleWorkItem`.
+pub fn MfState.scheduled_work_item_count(state: MfState) -> u64 {
+    state.scheduled_work_items.len()
+}
+
+/// Pop the oldest scheduled work item (FIFO). Caller receives one owned ref on `result_va`.
+pub fn MfState.pop_scheduled_work_item(mut state: MfState) -> Option<ScheduledWorkItem> {
+    if state.scheduled_work_items.is_empty() {
+        return .None
+    }
+    let item = state.scheduled_work_items[0]
+    let _ = try { state.scheduled_work_items.remove(0)? } catch { NotFound => item }
+    .Some(item)
+}
+
+/// Return the number of active periodic callbacks registered via `MFAddPeriodicCallback`.
+pub fn MfState.periodic_callback_count(state: MfState) -> u64 {
+    state.periodic_callbacks.len()
+}
+
+/// Look up an active periodic callback by key.
+pub fn MfState.periodic_callback_info(state: MfState, key: u32) -> Option<PeriodicCallback> {
+    if key == 0u32 { return .None }
+    state.periodic_callbacks.lookup(key)
 }
 
 /// Return the number of currently quarantined retired COM header VAs.
@@ -554,6 +610,8 @@ pub fn MfState.destroy(mut state: MfState) needs { port_guest_mem.GuestMemSys } 
     state.dxgi_handles = win32_rt_base.HandleTable.new()
     state.work_queues.clear()
     state.pending_work_items.clear()
+    state.scheduled_work_items.clear()
+    state.periodic_callbacks.clear()
     state.local_mfts.clear()
     state.startup_refcount = 0u32
     state.platform_lock_count = 0u32
@@ -867,6 +925,7 @@ priv fn create_media_buffer_obj(
     let body = MediaBufferBody {
         alive: true
         raw_alloc_va: raw_va
+        parent_va: 0u64
         data_va
         max_len
         cur_len: 0u32
@@ -1221,6 +1280,9 @@ pub fn com_release(mut state: MfState, this_va: u64) -> u32 needs { port_guest_m
                 let b = state.buffers[body_idx.to_u64()]
                 state.buffers[body_idx.to_u64()] = MediaBufferBody.empty()
                 state.free_buffers.push(body_idx)
+                if b.parent_va != 0 {
+                    work.push(b.parent_va)
+                }
                 let _ = heap_free_bytes(mut state, b.raw_alloc_va)
             }
             .Sample => {

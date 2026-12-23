@@ -510,26 +510,10 @@ priv fn is_fully_qualified_win_path(path: str) -> bool {
     false
 }
 
-/// `SHCreateDirectoryExW(hwnd, pszPath, psa)`.
-///
-/// Per Microsoft Learn:
-/// - Requires a fully qualified Windows path (`ERROR_BAD_PATHNAME` otherwise).
-/// - Creates any missing intermediate directories through `state.vfs` + `std.sys.Fs`.
-/// - Returns `ERROR_SUCCESS` (`0`) when created, `ERROR_ALREADY_EXISTS` (`183`)
-///   when the directory already exists, and `ERROR_FILE_EXISTS` (`80`) when a
-///   non-directory entry occupies that path.
-pub fn sh_create_directory_ex_w(
+priv fn sh_create_directory_ex_str(
     state: ComShellState,
-    _hwnd: u64,
-    psz_path: u64,
-    _psa: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
-    if state.destroyed || psz_path == 0 {
-        return ERROR_BAD_PATHNAME.cast_signed()
-    }
-    let .Ok(path) = (try win32_rt_base.read_wstr_u16(psz_path, MAX_GUEST_WSTR_UNITS)) else {
-        return ERROR_BAD_PATHNAME.cast_signed()
-    }
+    path: str,
+) -> i32 needs { std.sys.Fs } {
     if path.is_empty() || !is_fully_qualified_win_path(path) {
         return ERROR_BAD_PATHNAME.cast_signed()
     }
@@ -559,4 +543,491 @@ pub fn sh_create_directory_ex_w(
         return code.cast_signed()
     }
     ERROR_SUCCESS.cast_signed()
+}
+
+/// `SHCreateDirectoryExW(hwnd, pszPath, psa)`.
+///
+/// Per Microsoft Learn:
+/// - Requires a fully qualified Windows path (`ERROR_BAD_PATHNAME` otherwise).
+/// - Creates any missing intermediate directories through `state.vfs` + `std.sys.Fs`.
+/// - Returns `ERROR_SUCCESS` (`0`) when created, `ERROR_ALREADY_EXISTS` (`183`)
+///   when the directory already exists, and `ERROR_FILE_EXISTS` (`80`) when a
+///   non-directory entry occupies that path.
+pub fn sh_create_directory_ex_w(
+    state: ComShellState,
+    _hwnd: u64,
+    psz_path: u64,
+    _psa: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if state.destroyed || psz_path == 0 {
+        return ERROR_BAD_PATHNAME.cast_signed()
+    }
+    let .Ok(path) = (try win32_rt_base.read_wstr_u16(psz_path, MAX_GUEST_WSTR_UNITS)) else {
+        return ERROR_BAD_PATHNAME.cast_signed()
+    }
+    sh_create_directory_ex_str(state, path)
+}
+
+/// `SHCreateDirectoryExA(hwnd, pszPath, psa)`.
+pub fn sh_create_directory_ex_a(
+    state: ComShellState,
+    _hwnd: u64,
+    psz_path: u64,
+    _psa: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if state.destroyed || psz_path == 0 {
+        return ERROR_BAD_PATHNAME.cast_signed()
+    }
+    let .Ok(path) = (try win32_rt_base.read_cstr_u8_lossy(psz_path, MAX_GUEST_CSTR_BYTES)) else {
+        return ERROR_BAD_PATHNAME.cast_signed()
+    }
+    sh_create_directory_ex_str(state, path)
+}
+
+// ---------------------------------------------------------------------------
+// ShellExecute, special folders, PIDLs, drag-and-drop, icons, and AppUserModelID
+// ---------------------------------------------------------------------------
+
+/// `ShellExecute` error code: file not found (`SE_ERR_FNF`, `shellapi.h`).
+pub const SE_ERR_FNF: u64 = 2
+/// `ShellExecute` error code: access denied (`SE_ERR_ACCESSDENIED`, `shellapi.h`).
+pub const SE_ERR_ACCESSDENIED: u64 = 5
+
+/// Minimum byte size of Win64 `SHELLEXECUTEINFOA` / `SHELLEXECUTEINFOW` (112 B).
+pub const SHELLEXECUTEINFO_SIZE: u32 = 112
+priv const SEI_OFF_LPFILE: u64 = 0x18
+priv const SEI_OFF_HINSTAPP: u64 = 0x38
+priv const SEI_OFF_HPROCESS: u64 = 0x68
+
+/// Byte size of Win64 `SHFILEOPSTRUCTA` / `SHFILEOPSTRUCTW` (56 B).
+pub const SHFILEOPSTRUCT_SIZE: u64 = 56
+priv const SHFO_OFF_WFUNC: u64 = 0x08
+priv const SHFO_OFF_PFROM: u64 = 0x10
+priv const SHFO_OFF_ABORTED: u64 = 0x24
+
+/// `SFGAO_FOLDER` (`0x2000_0000`, `shobjidl_core.h`).
+pub const SFGAO_FOLDER: u32 = 0x2000_0000
+/// `SFGAO_FILESYSTEM` (`0x4000_0000`, `shobjidl_core.h`).
+pub const SFGAO_FILESYSTEM: u32 = 0x4000_0000
+
+/// Maximum allowed length (in UTF-16 code units, excluding NUL) for an AppUserModelID.
+pub const MAX_APP_USER_MODEL_ID_LEN: u64 = 128
+
+/// `ShellExecuteA(hwnd, lpOperation, lpFile, lpParameters, lpDirectory, nShowCmd)`.
+///
+/// Validates inputs and fails closed without spawning arbitrary host commands
+/// or opening URLs: returns `SE_ERR_FNF` (`2`) for null/empty `lpFile` and
+/// `SE_ERR_ACCESSDENIED` (`5`) otherwise (setting `LastError` to `ERROR_ACCESS_DENIED`).
+pub fn shell_execute_a(
+    _hwnd: u64,
+    _lp_operation: u64,
+    lp_file: u64,
+    _lp_parameters: u64,
+    _lp_directory: u64,
+    _n_show_cmd: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if lp_file == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return SE_ERR_FNF
+    }
+    let .Ok(file) = (try win32_rt_base.read_cstr_u8_lossy(lp_file, MAX_GUEST_CSTR_BYTES)) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return SE_ERR_FNF
+    }
+    if file.is_empty() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return SE_ERR_FNF
+    }
+    set_last_error(ERROR_ACCESS_DENIED)
+    SE_ERR_ACCESSDENIED
+}
+
+/// `ShellExecuteW(hwnd, lpOperation, lpFile, lpParameters, lpDirectory, nShowCmd)`.
+///
+/// Fails closed without spawning arbitrary commands or opening URLs.
+pub fn shell_execute_w(
+    _hwnd: u64,
+    _lp_operation: u64,
+    lp_file: u64,
+    _lp_parameters: u64,
+    _lp_directory: u64,
+    _n_show_cmd: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if lp_file == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return SE_ERR_FNF
+    }
+    let .Ok(file) = (try win32_rt_base.read_wstr_u16(lp_file, MAX_GUEST_WSTR_UNITS)) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return SE_ERR_FNF
+    }
+    if file.is_empty() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return SE_ERR_FNF
+    }
+    set_last_error(ERROR_ACCESS_DENIED)
+    SE_ERR_ACCESSDENIED
+}
+
+priv fn shell_execute_ex_common(p_exec_info: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_exec_info == 0 || !is_valid_guest_span(p_exec_info, SHELLEXECUTEINFO_SIZE.to_u64()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(cb_size) = guest_rd_u32(p_exec_info) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if cb_size < SHELLEXECUTEINFO_SIZE {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let _ = guest_wr_u64(p_exec_info + SEI_OFF_HPROCESS, 0u64)
+    let lp_file = guest_rd_u64(p_exec_info + SEI_OFF_LPFILE) ?? 0u64
+    if lp_file == 0 {
+        let _ = guest_wr_u64(p_exec_info + SEI_OFF_HINSTAPP, SE_ERR_FNF)
+        set_last_error(ERROR_FILE_NOT_FOUND)
+        return 0
+    }
+    let _ = guest_wr_u64(p_exec_info + SEI_OFF_HINSTAPP, SE_ERR_ACCESSDENIED)
+    set_last_error(ERROR_ACCESS_DENIED)
+    0
+}
+
+/// `ShellExecuteExA(pExecInfo)` — validates Win64 `SHELLEXECUTEINFOA` and fails closed.
+pub fn shell_execute_ex_a(p_exec_info: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    shell_execute_ex_common(p_exec_info)
+}
+
+/// `ShellExecuteExW(pExecInfo)` — validates Win64 `SHELLEXECUTEINFOW` and fails closed.
+pub fn shell_execute_ex_w(p_exec_info: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    shell_execute_ex_common(p_exec_info)
+}
+
+/// `SHGetSpecialFolderPathW(hwnd, pszPath, csidl, fCreate)` -> `BOOL`.
+pub fn sh_get_special_folder_path_w(
+    state: ComShellState,
+    hwnd: u64,
+    psz_path: u64,
+    csidl: i32,
+    f_create: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let raw = csidl.cast_unsigned()
+    let eff = if f_create != 0 { (raw | CSIDL_FLAG_CREATE).cast_signed() } else { csidl }
+    if sh_get_folder_path_w(state, hwnd, eff, 0, SHGFP_TYPE_CURRENT, psz_path) == S_OK { 1 } else { 0 }
+}
+
+/// `SHGetSpecialFolderPathA(hwnd, pszPath, csidl, fCreate)` -> `BOOL`.
+pub fn sh_get_special_folder_path_a(
+    state: ComShellState,
+    hwnd: u64,
+    psz_path: u64,
+    csidl: i32,
+    f_create: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let raw = csidl.cast_unsigned()
+    let eff = if f_create != 0 { (raw | CSIDL_FLAG_CREATE).cast_signed() } else { csidl }
+    if sh_get_folder_path_a(state, hwnd, eff, 0, SHGFP_TYPE_CURRENT, psz_path) == S_OK { 1 } else { 0 }
+}
+
+/// Allocate a standard `ITEMIDLIST` (`SHITEMID { cb, utf16le_z }` + trailing `0u16`)
+/// via `CoTaskMemAlloc` so callers may free it with either `ILFree` or `CoTaskMemFree`.
+priv fn alloc_pidl_for_path(
+    mut state: ComShellState,
+    win_path: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let payload = win32_rt_base.utf8_to_utf16le_z(win_path)
+    let .Some(item_cb) = checked_add64(2, payload.len()) else { return 0 }
+    if item_cb > std.u16.MAX.to_u64() {
+        return 0
+    }
+    let .Some(total) = checked_add64(item_cb, 2) else { return 0 }
+    let ptr = co_task_mem_alloc(mut state, total)
+    if ptr == 0 {
+        return 0
+    }
+    if !guest_wr_u16(ptr, item_cb.to_u16())
+        || !guest_write_bytes(ptr + 2, payload.view_of())
+        || !guest_wr_u16(ptr + item_cb, 0u16)
+    {
+        co_task_mem_free(mut state, ptr)
+        return 0
+    }
+    ptr
+}
+
+/// `SHGetSpecialFolderLocation(hwnd, csidl, ppidl)` -> `HRESULT`.
+pub fn sh_get_special_folder_location(
+    mut state: ComShellState,
+    _hwnd: u64,
+    csidl: i32,
+    ppidl: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if ppidl == 0 || !guest_wr_u64(ppidl, 0u64) {
+        return E_INVALIDARG
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    let win_path = match resolve_csidl_path(state, csidl, SHGFP_TYPE_CURRENT) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let pidl = alloc_pidl_for_path(mut state, win_path)
+    if pidl == 0 {
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(ppidl, pidl) {
+        co_task_mem_free(mut state, pidl)
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+/// `SHParseDisplayName(pszName, pbc, ppidl, sfgaoIn, psfgaoOut)` -> `HRESULT`.
+pub fn sh_parse_display_name(
+    mut state: ComShellState,
+    psz_name: u64,
+    _pbc: u64,
+    ppidl: u64,
+    sfgao_in: u32,
+    psfgao_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if ppidl != 0 {
+        let _ = guest_wr_u64(ppidl, 0u64)
+    }
+    if psfgao_out != 0 {
+        let _ = guest_wr_u32(psfgao_out, 0u32)
+    }
+    if ppidl == 0 || psz_name == 0 {
+        return E_INVALIDARG
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    let .Ok(name) = (try win32_rt_base.read_wstr_u16(psz_name, MAX_GUEST_WSTR_UNITS)) else {
+        return E_INVALIDARG
+    }
+    if name.is_empty() {
+        return E_INVALIDARG
+    }
+    let .Some(st) = vfs_stat_win_path(state, name) else {
+        return win32_abi_core.hresult_from_win32(ERROR_FILE_NOT_FOUND)
+    }
+    let pidl = alloc_pidl_for_path(mut state, name)
+    if pidl == 0 {
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(ppidl, pidl) {
+        co_task_mem_free(mut state, pidl)
+        return E_INVALIDARG
+    }
+    if psfgao_out != 0 {
+        let attrs = if st.kind == .Dir { SFGAO_FOLDER | SFGAO_FILESYSTEM } else { SFGAO_FILESYSTEM }
+        let _ = guest_wr_u32(psfgao_out, sfgao_in & attrs)
+    }
+    S_OK
+}
+
+/// `ILCreateFromPathW(pszPath)` -> `PIDLIST_ABSOLUTE` (`0` if missing/invalid).
+pub fn il_create_from_path_w(
+    mut state: ComShellState,
+    psz_path: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if state.destroyed || psz_path == 0 {
+        return 0
+    }
+    let .Ok(path) = (try win32_rt_base.read_wstr_u16(psz_path, MAX_GUEST_WSTR_UNITS)) else {
+        return 0
+    }
+    if path.is_empty() || vfs_stat_win_path(state, path).is_none() {
+        return 0
+    }
+    alloc_pidl_for_path(mut state, path)
+}
+
+/// `ILFree(pidl)` — frees a PIDL allocated via `CoTaskMemAlloc`.
+pub fn il_free(mut state: ComShellState, pidl: u64) needs { port_guest_mem.GuestMemSys } {
+    co_task_mem_free(mut state, pidl)
+}
+
+priv fn sh_file_operation_common(lp_file_op: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lp_file_op == 0 || !is_valid_guest_span(lp_file_op, SHFILEOPSTRUCT_SIZE) {
+        return ERROR_INVALID_PARAMETER.cast_signed()
+    }
+    let _ = guest_wr_u32(lp_file_op + SHFO_OFF_ABORTED, 0u32)
+    let w_func = guest_rd_u32(lp_file_op + SHFO_OFF_WFUNC) ?? 0u32
+    let p_from = guest_rd_u64(lp_file_op + SHFO_OFF_PFROM) ?? 0u64
+    if w_func < 1u32 || w_func > 4u32 || p_from == 0 {
+        return ERROR_INVALID_PARAMETER.cast_signed()
+    }
+    ERROR_NOT_SUPPORTED.cast_signed()
+}
+
+/// `SHFileOperationA(lpFileOp)` — validates struct and returns honest `ERROR_NOT_SUPPORTED`.
+pub fn sh_file_operation_a(lp_file_op: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    sh_file_operation_common(lp_file_op)
+}
+
+/// `SHFileOperationW(lpFileOp)` — validates struct and returns honest `ERROR_NOT_SUPPORTED`.
+pub fn sh_file_operation_w(lp_file_op: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    sh_file_operation_common(lp_file_op)
+}
+
+/// `DragAcceptFiles(hWnd, fAccept)` — safe no-op.
+pub fn drag_accept_files(_hwnd: u64, _f_accept: i32) {}
+
+/// `DragQueryFileA(hDrop, iFile, lpszFile, cch)` — returns `0` (no active drop handles).
+pub fn drag_query_file_a(
+    _h_drop: u64,
+    i_file: u32,
+    lpsz_file: u64,
+    cch: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if i_file != std.u32.MAX && lpsz_file != 0 && cch > 0 {
+        let _ = guest_wr_u8(lpsz_file, 0u8)
+    }
+    0
+}
+
+/// `DragQueryFileW(hDrop, iFile, lpszFile, cch)` — returns `0` (no active drop handles).
+pub fn drag_query_file_w(
+    _h_drop: u64,
+    i_file: u32,
+    lpsz_file: u64,
+    cch: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if i_file != std.u32.MAX && lpsz_file != 0 && cch > 0 {
+        let _ = guest_wr_u16(lpsz_file, 0u16)
+    }
+    0
+}
+
+/// `DragFinish(hDrop)` — safe no-op.
+pub fn drag_finish(_h_drop: u64) {}
+
+/// `ExtractIconA(hInst, pszExeFileName, nIconIndex)` — returns `0` (no icons extracted).
+pub fn extract_icon_a(_h_inst: u64, _psz_exe: u64, _n_icon_index: u32) -> u64 { 0 }
+
+/// `ExtractIconW(hInst, pszExeFileName, nIconIndex)` — returns `0` (no icons extracted).
+pub fn extract_icon_w(_h_inst: u64, _psz_exe: u64, _n_icon_index: u32) -> u64 { 0 }
+
+/// `ExtractIconExA(lpszFile, nIconIndex, phiconLarge, phiconSmall, nIcons)` — returns `0`.
+pub fn extract_icon_ex_a(
+    _lpsz_file: u64,
+    _n_icon_index: i32,
+    _phicon_large: u64,
+    _phicon_small: u64,
+    _n_icons: u32,
+) -> u32 { 0 }
+
+/// `ExtractIconExW(lpszFile, nIconIndex, phiconLarge, phiconSmall, nIcons)` — returns `0`.
+pub fn extract_icon_ex_w(
+    _lpsz_file: u64,
+    _n_icon_index: i32,
+    _phicon_large: u64,
+    _phicon_small: u64,
+    _n_icons: u32,
+) -> u32 { 0 }
+
+priv fn sh_get_file_info_common(psfi: u64, cb_file_info: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if psfi != 0 && cb_file_info > 0 {
+        let to_zero = if cb_file_info.to_u64() > 4096 { 4096u64 } else { cb_file_info.to_u64() }
+        let _ = guest_zero(psfi, to_zero)
+    }
+    0
+}
+
+/// `SHGetFileInfoA(pszPath, dwFileAttributes, psfi, cbFileInfo, uFlags)` — honest failure (`0`).
+pub fn sh_get_file_info_a(
+    _psz_path: u64,
+    _dw_attrs: u32,
+    psfi: u64,
+    cb_file_info: u32,
+    _u_flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    sh_get_file_info_common(psfi, cb_file_info)
+}
+
+/// `SHGetFileInfoW(pszPath, dwFileAttributes, psfi, cbFileInfo, uFlags)` — honest failure (`0`).
+pub fn sh_get_file_info_w(
+    _psz_path: u64,
+    _dw_attrs: u32,
+    psfi: u64,
+    cb_file_info: u32,
+    _u_flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    sh_get_file_info_common(psfi, cb_file_info)
+}
+
+/// `SHSetDefaultProperties(hwnd, psi, dwFileOpFlags, pfops)` — honest `E_NOTIMPL`.
+pub fn sh_set_default_properties(
+    _hwnd: u64,
+    _psi: u64,
+    _dw_flags: u32,
+    _pfops: u64,
+) -> i32 {
+    E_NOTIMPL
+}
+
+/// `SetCurrentProcessExplicitAppUserModelID(AppID)` -> `HRESULT`.
+pub fn set_current_process_explicit_app_user_model_id(
+    mut state: ComShellState,
+    app_id: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return E_FAIL
+    }
+    if app_id == 0 {
+        return E_INVALIDARG
+    }
+    let .Some(units) = guest_read_wstr_units(app_id, MAX_APP_USER_MODEL_ID_LEN + 2) else {
+        return E_INVALIDARG
+    }
+    if units.is_empty() || units.len() > MAX_APP_USER_MODEL_ID_LEN {
+        return E_INVALIDARG
+    }
+    for u in units.view_of() {
+        if u == 0x0020u16 || u == 0x0009u16 || u == 0x000Au16 || u == 0x000Du16 {
+            return E_INVALIDARG
+        }
+    }
+    state.app_user_model_id = .Some(move units)
+    S_OK
+}
+
+/// `GetCurrentProcessExplicitAppUserModelID(AppID)` -> `HRESULT`.
+///
+/// Allocates the returned UTF-16LE string via `CoTaskMemAlloc` (caller frees
+/// with `CoTaskMemFree`). Returns `E_FAIL` with `*AppID = NULL` when unset.
+pub fn get_current_process_explicit_app_user_model_id(
+    mut state: ComShellState,
+    p_app_id: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_app_id == 0 || !guest_wr_u64(p_app_id, 0u64) {
+        return E_POINTER
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    let copy: Vec<u16> = if state.app_user_model_id is .Some(units) {
+        let v: Vec<u16> = Vec.with_capacity(units.len())
+        for u in units.view_of() {
+            v.push(u)
+        }
+        move v
+    } else {
+        return E_FAIL
+    }
+    let total_units = copy.len() + 1
+    let ptr = co_task_mem_alloc(mut state, total_units * 2)
+    if ptr == 0 {
+        return E_OUTOFMEMORY
+    }
+    if !guest_write_wstr_units_z(ptr, total_units, copy.view_of()) {
+        co_task_mem_free(mut state, ptr)
+        return E_POINTER
+    }
+    let _ = guest_wr_u64(p_app_id, ptr)
+    S_OK
 }

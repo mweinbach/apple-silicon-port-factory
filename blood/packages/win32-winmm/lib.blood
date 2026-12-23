@@ -1,5 +1,6 @@
 /// Clean-room MIT/Apache-2.0 implementation of the Win32 WinMM multimedia timer
-/// API (`timeapi.h` / `mmsyscom.h`).
+/// and legacy device/MCI/sound API (`timeapi.h`, `mmsyscom.h`, `joystickapi.h`,
+/// `mciapi.h`, `playsoundapi.h`).
 ///
 /// Implemented exports (registered under `winmm.dll` in `dispatch.blood`):
 /// - `timeGetTime`: wrapping 32-bit monotonic milliseconds since `WinmmState`
@@ -9,10 +10,22 @@
 /// - `timeGetDevCaps`: writes `TIMECAPS { wPeriodMin, wPeriodMax }` (8 bytes).
 /// - `timeGetSystemTime`: writes `MMTIME { wType = TIME_MS, u.ms }` (12-byte
 ///   validated buffer; populates `wType` at `+0` and `u.ms` at `+4`).
+/// - `timeSetEvent` / `timeKillEvent`: validated one-shot and periodic timer
+///   handle tracking (`TIME_CALLBACK_FUNCTION`, `TIME_CALLBACK_EVENT_SET`,
+///   `TIME_CALLBACK_EVENT_PULSE`, `TIME_KILL_SYNCHRONOUS`) with monotonic due-tick
+///   scheduling for external host pumping (`WinmmState.poll_due_timers` /
+///   `WinmmState.poll_due_timers_at`), since guest callback invocation and kernel
+///   event signaling require the host execution loop.
+/// - `joyGetNumDevs`, `joyGetPos`, `joyGetPosEx`, `joyGetDevCapsA/W`,
+///   `waveOutGetNumDevs`, `waveInGetNumDevs`, `mixerGetNumDevs`,
+///   `midiOutGetNumDevs`, `midiInGetNumDevs`, `auxGetNumDevs`,
+///   `mciSendCommandA/W`, `mciSendStringA/W`, `PlaySoundA/W`, `sndPlaySoundA/W`:
+///   honest zero-device / documented `MMSYSERR_*` / `JOYERR_*` / `MCIERR_*` /
+///   `FALSE` returns where WinMM hardware, MCI, or playback is not wired.
 ///
 /// All mutable state lives inside an owned `WinmmState` value — zero process
 /// globals and zero TLS slots are reserved by this package. All guest-memory
-/// writes use `port_guest_mem`'s unaligned-safe (`memcpy`-backed) helpers so
+/// accesses use `port_guest_mem`'s unaligned-safe (`memcpy`-backed) helpers so
 /// odd-aligned Win64 pointers never cause undefined behavior.
 namespace win32_winmm
 
@@ -32,8 +45,61 @@ pub const TIMERR_NOCANDO: u32 = 97
 
 /// Multimedia function succeeded (`MMSYSERR_NOERROR`, `mmsyscom.h`).
 pub const MMSYSERR_NOERROR: u32 = 0
+/// Specified device identifier is out of range (`MMSYSERR_BADDEVICEID`, `mmsyscom.h`).
+pub const MMSYSERR_BADDEVICEID: u32 = 2
+/// No device driver is present (`MMSYSERR_NODRIVER`, `mmsyscom.h`).
+pub const MMSYSERR_NODRIVER: u32 = 6
+/// Function is not supported (`MMSYSERR_NOTSUPPORTED`, `mmsyscom.h`).
+pub const MMSYSERR_NOTSUPPORTED: u32 = 8
+/// An invalid flag was passed (`MMSYSERR_INVALFLAG`, `mmsyscom.h`).
+pub const MMSYSERR_INVALFLAG: u32 = 10
 /// An invalid parameter or undersized/null buffer was supplied (`MMSYSERR_INVALPARAM`, `mmsyscom.h`).
 pub const MMSYSERR_INVALPARAM: u32 = 11
+
+/// Base offset for joystick error codes (`JOYERR_BASE`, `joystickapi.h`).
+pub const JOYERR_BASE: u32 = 160
+/// Joystick function succeeded (`JOYERR_NOERROR`, `joystickapi.h`).
+pub const JOYERR_NOERROR: u32 = 0
+/// Invalid joystick parameter (`JOYERR_PARMS`, `joystickapi.h`).
+pub const JOYERR_PARMS: u32 = 165
+/// Cannot complete joystick request (`JOYERR_NOCANDO`, `joystickapi.h`).
+pub const JOYERR_NOCANDO: u32 = 166
+/// Joystick is unplugged (`JOYERR_UNPLUGGED`, `joystickapi.h`).
+pub const JOYERR_UNPLUGGED: u32 = 167
+
+/// Base offset for MCI error codes (`MCIERR_BASE`, `mciapi.h`).
+pub const MCIERR_BASE: u32 = 256
+/// Invalid MCI device identifier (`MCIERR_INVALID_DEVICE_ID`, `mciapi.h`).
+pub const MCIERR_INVALID_DEVICE_ID: u32 = 257
+/// Missing MCI command string (`MCIERR_MISSING_COMMAND_STRING`, `mciapi.h`).
+pub const MCIERR_MISSING_COMMAND_STRING: u32 = 267
+/// Unsupported MCI command or function (`MCIERR_UNSUPPORTED_FUNCTION`, `mciapi.h`).
+pub const MCIERR_UNSUPPORTED_FUNCTION: u32 = 274
+
+/// `timeSetEvent` flag: event occurs once (`TIME_ONESHOT`, `timeapi.h`).
+pub const TIME_ONESHOT: u32 = 0x0000
+/// `timeSetEvent` flag: event occurs periodically (`TIME_PERIODIC`, `timeapi.h`).
+pub const TIME_PERIODIC: u32 = 0x0001
+/// `timeSetEvent` callback mode: invoke `LPTIMECALLBACK` (`TIME_CALLBACK_FUNCTION`).
+pub const TIME_CALLBACK_FUNCTION: u32 = 0x0000
+/// `timeSetEvent` callback mode: signal event via `SetEvent` (`TIME_CALLBACK_EVENT_SET`).
+pub const TIME_CALLBACK_EVENT_SET: u32 = 0x0010
+/// `timeSetEvent` callback mode: pulse event via `PulseEvent` (`TIME_CALLBACK_EVENT_PULSE`).
+pub const TIME_CALLBACK_EVENT_PULSE: u32 = 0x0020
+/// Mask selecting the `timeSetEvent` callback mode (`TIME_CALLBACK_TYPEMASK`).
+pub const TIME_CALLBACK_TYPEMASK: u32 = 0x0030
+/// Prevent callback invocation after `timeKillEvent` returns (`TIME_KILL_SYNCHRONOUS`).
+pub const TIME_KILL_SYNCHRONOUS: u32 = 0x0100
+
+priv const TIME_EVENT_VALID_MASK: u32 =
+    TIME_PERIODIC | TIME_CALLBACK_TYPEMASK | TIME_KILL_SYNCHRONOUS
+
+/// Byte size of the Win32 `JOYINFO` structure (`4 * UINT`).
+pub const JOYINFO_SIZE: u32 = 16
+/// Byte size of the Win32 `JOYINFOEX` structure (`13 * DWORD`).
+pub const JOYINFOEX_SIZE: u32 = 52
+/// Upper bound on concurrently active multimedia timer events per `WinmmState`.
+pub const MAX_ACTIVE_TIMERS: u64 = 4096
 
 /// Minimum supported multimedia timer period in milliseconds (`TIMECAPS.wPeriodMin`).
 pub const TIME_PERIOD_MIN: u32 = 1
@@ -65,12 +131,39 @@ priv const LOW_U32_MASK: u64 = 0xFFFF_FFFF
 // Owned timer state
 // ---------------------------------------------------------------------------
 
+/// Record describing a tracked multimedia timer event registered via `timeSetEvent`
+/// (48 bytes total, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct TimerEvent {
+    pub id: u32
+    pub delay_ms: u32
+    pub resolution_ms: u32
+    pub flags: u32
+    pub callback_or_event: u64
+    pub user_data: u64
+    pub created_ticks: u64
+    pub next_due_ticks: u64
+}
+
+/// Return `true` iff `ev` was registered with `TIME_PERIODIC`.
+pub fn TimerEvent.is_periodic(ev: TimerEvent) -> bool {
+    (ev.flags & TIME_PERIODIC) != 0
+}
+
+/// Return the callback mode bits (`TIME_CALLBACK_FUNCTION`, `TIME_CALLBACK_EVENT_SET`,
+/// or `TIME_CALLBACK_EVENT_PULSE`).
+pub fn TimerEvent.callback_type(ev: TimerEvent) -> u32 {
+    ev.flags & TIME_CALLBACK_TYPEMASK
+}
+
 /// Owned, global-free state backing WinMM multimedia timer calls for a single
 /// guest runtime instance.
 pub struct WinmmState {
     priv origin_ticks: u64
     priv freq_hz: u64
     priv period_counts: Map<u32, u64>
+    priv timers: Map<u32, TimerEvent>
+    priv next_timer_id: u32
 }
 
 /// Create a new `WinmmState` anchored at the current monotonic hardware counter
@@ -80,6 +173,8 @@ pub fn WinmmState.new() -> WinmmState needs { port_guest_mem.GuestMemSys } {
         origin_ticks: port_guest_mem.cntvct_ordered()
         freq_hz: port_guest_mem.cntfrq()
         period_counts: Map.new()
+        timers: Map.new()
+        next_timer_id: 1
     }
 }
 
@@ -90,6 +185,8 @@ pub fn WinmmState.with_clock(origin_ticks: u64, freq_hz: u64) -> WinmmState {
         origin_ticks
         freq_hz
         period_counts: Map.new()
+        timers: Map.new()
+        next_timer_id: 1
     }
 }
 
@@ -328,3 +425,329 @@ pub fn time_get_system_time(
     }
     TIMERR_NOERROR
 }
+
+// ---------------------------------------------------------------------------
+// Multimedia timer events (`timeSetEvent` / `timeKillEvent`)
+// ---------------------------------------------------------------------------
+
+priv fn ms_to_ticks(ms: u32, freq_hz: u64) -> u64 {
+    if freq_hz == 0 || ms == 0 {
+        return 0
+    }
+    let ms64 = ms.to_u64()
+    let whole_secs = ms64 / MS_PER_SEC
+    let rem_ms = ms64 % MS_PER_SEC
+    let wide_rem = std.u64.mul_wide(rem_ms, freq_hz)
+    let (rem_ticks, _): (u64, u64) = std.u64.div_rem_wide(wide_rem, MS_PER_SEC) catch {
+        std.DivByZero { .. } => (0, 0)
+        std.Overflow { .. } => (0, 0)
+    }
+    let sec_ticks = std.u64.checked_mul(whole_secs, freq_hz) catch {
+        std.Overflow { .. } => return std.u64.MAX
+    }
+    std.u64.checked_add(sec_ticks, rem_ticks) catch {
+        std.Overflow { .. } => std.u64.MAX
+    }
+}
+
+@overflow(wrap)
+priv fn add_ticks(base: u64, delta: u64) -> u64 {
+    base + delta
+}
+
+@overflow(wrap)
+priv fn is_tick_due(now_ticks: u64, due_ticks: u64) -> bool {
+    (now_ticks - due_ticks) < 0x8000_0000_0000_0000u64
+}
+
+@overflow(wrap)
+priv fn alloc_timer_id(mut state: WinmmState) -> Option<u32> {
+    if state.timers.len() >= MAX_ACTIVE_TIMERS {
+        return .None
+    }
+    let candidate = if state.next_timer_id == 0 { 1u32 } else { state.next_timer_id }
+    for _ in 0u64..(MAX_ACTIVE_TIMERS + 2) {
+        if candidate != 0 && state.timers.lookup(candidate).is_none() {
+            let next = candidate + 1u32
+            state.next_timer_id = if next == 0 { 1u32 } else { next }
+            return .Some(candidate)
+        }
+        candidate = candidate + 1u32
+    }
+    .None
+}
+
+/// Return the number of currently tracked active multimedia timer events.
+pub fn WinmmState.timer_count(state: WinmmState) -> u64 {
+    state.timers.len()
+}
+
+/// Look up an active multimedia timer event by its non-zero timer ID.
+pub fn WinmmState.timer_info(state: WinmmState, timer_id: u32) -> Option<TimerEvent> {
+    if timer_id == 0 {
+        return .None
+    }
+    state.timers.lookup(timer_id)
+}
+
+/// Deterministic pure form of `timeSetEvent` anchored at `now_ticks`.
+///
+/// Validates `uDelay` in `[TIME_PERIOD_MIN, TIME_PERIOD_MAX]`, non-zero `fptc`
+/// (callback VA or Win32 event handle), and `fuEvent` bits (rejecting unknown
+/// bits and invalid callback type `0x30`). Returns a non-zero timer ID on
+/// success, or `0` on invalid input or timer-table exhaustion.
+pub fn time_set_event_at(
+    mut state: WinmmState,
+    u_delay: u32,
+    u_resolution: u32,
+    fptc: u64,
+    dw_user: u64,
+    fu_event: u32,
+    now_ticks: u64,
+) -> u32 {
+    if !is_valid_period(u_delay) || fptc == 0 {
+        return 0
+    }
+    if (fu_event & (std.u32.MAX ^ TIME_EVENT_VALID_MASK)) != 0 {
+        return 0
+    }
+    let cb_type = fu_event & TIME_CALLBACK_TYPEMASK
+    if cb_type != TIME_CALLBACK_FUNCTION
+        && cb_type != TIME_CALLBACK_EVENT_SET
+        && cb_type != TIME_CALLBACK_EVENT_PULSE
+    {
+        return 0
+    }
+    let .Some(id) = alloc_timer_id(mut state) else {
+        return 0
+    }
+    let delta_ticks = ms_to_ticks(u_delay, state.freq_hz)
+    let ev = TimerEvent {
+        id
+        delay_ms: u_delay
+        resolution_ms: u_resolution
+        flags: fu_event
+        callback_or_event: fptc
+        user_data: dw_user
+        created_ticks: now_ticks
+        next_due_ticks: add_ticks(now_ticks, delta_ticks)
+    }
+    state.timers.insert(id, ev)
+    id
+}
+
+/// WinMM `timeSetEvent(uDelay, uResolution, fptc, dwUser, fuEvent)`.
+///
+/// Registers and tracks a one-shot or periodic timer event inside `state` for
+/// external host dispatch via `poll_due_timers` / `poll_due_timers_at`.
+/// Returns a non-zero timer identifier on success, or `0` on failure.
+pub fn time_set_event(
+    mut state: WinmmState,
+    u_delay: u32,
+    u_resolution: u32,
+    fptc: u64,
+    dw_user: u64,
+    fu_event: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let now = port_guest_mem.cntvct_ordered()
+    time_set_event_at(mut state, u_delay, u_resolution, fptc, dw_user, fu_event, now)
+}
+
+/// WinMM `timeKillEvent(uTimerID)`.
+///
+/// Cancels a previously registered timer event. Returns `TIMERR_NOERROR` (`0`)
+/// on success, or `MMSYSERR_INVALPARAM` (`11`) if `uTimerID` is `0` or does not
+/// identify an active timer.
+pub fn time_kill_event(mut state: WinmmState, u_timer_id: u32) -> u32 {
+    if u_timer_id == 0 {
+        return MMSYSERR_INVALPARAM
+    }
+    if state.timers.remove(u_timer_id).is_some() {
+        TIMERR_NOERROR
+    } else {
+        MMSYSERR_INVALPARAM
+    }
+}
+
+/// Collect all active timers due at `now_ticks`, removing fired `TIME_ONESHOT`
+/// timers and advancing `TIME_PERIODIC` timers to their next due tick.
+/// Returns `[]` when `state.freq_hz == 0`.
+pub fn WinmmState.poll_due_timers_at(mut state: WinmmState, now_ticks: u64) -> Vec<TimerEvent> {
+    let due: Vec<TimerEvent> = []
+    if state.freq_hz == 0 {
+        return due
+    }
+    let ids: Vec<u32> = []
+    for id in state.timers.keys_view() {
+        ids.push(id)
+    }
+    for id in ids {
+        let .Some(ev) = state.timers.lookup(id) else {
+            continue
+        }
+        if !is_tick_due(now_ticks, ev.next_due_ticks) {
+            continue
+        }
+        due.push(ev)
+        if ev.is_periodic() {
+            let step = ms_to_ticks(ev.delay_ms, state.freq_hz)
+            let next_due = if step == 0 {
+                now_ticks
+            } else {
+                add_ticks(now_ticks, step)
+            }
+            state.timers.insert(id, TimerEvent {
+                id: ev.id
+                delay_ms: ev.delay_ms
+                resolution_ms: ev.resolution_ms
+                flags: ev.flags
+                callback_or_event: ev.callback_or_event
+                user_data: ev.user_data
+                created_ticks: ev.created_ticks
+                next_due_ticks: next_due
+            })
+        } else {
+            let _ = state.timers.remove(id)
+        }
+    }
+    due
+}
+
+/// Collect all active timers due at the current monotonic hardware counter reading.
+pub fn WinmmState.poll_due_timers(mut state: WinmmState) -> Vec<TimerEvent> needs { port_guest_mem.GuestMemSys } {
+    state.poll_due_timers_at(port_guest_mem.cntvct_ordered())
+}
+
+// ---------------------------------------------------------------------------
+// Joystick, audio-device count, MCI, and PlaySound exports (honest defaults)
+// ---------------------------------------------------------------------------
+
+priv fn read_u32_unaligned(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u32(addr)).ok()
+}
+
+priv fn write_u8_unaligned(addr: u64, val: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.wr_u8(addr, val)).is_ok()
+}
+
+priv fn write_u16_unaligned(addr: u64, val: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.wr_u16(addr, val)).is_ok()
+}
+
+/// WinMM `joyGetNumDevs()` — returns `0` (no WinMM joystick devices attached).
+pub fn joy_get_num_devs() -> u32 { 0 }
+
+/// WinMM `joyGetPos(uJoyID, pji)`.
+pub fn joy_get_pos(_u_joy_id: u32, pji: u64) -> u32 {
+    if !is_valid_guest_range(pji, JOYINFO_SIZE.to_u64()) {
+        return MMSYSERR_INVALPARAM
+    }
+    MMSYSERR_NODRIVER
+}
+
+/// WinMM `joyGetPosEx(uJoyID, pji)`.
+pub fn joy_get_pos_ex(_u_joy_id: u32, pji: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_range(pji, JOYINFOEX_SIZE.to_u64()) {
+        return MMSYSERR_INVALPARAM
+    }
+    let .Some(dw_size) = read_u32_unaligned(pji) else {
+        return MMSYSERR_INVALPARAM
+    }
+    if dw_size < JOYINFOEX_SIZE {
+        return JOYERR_PARMS
+    }
+    MMSYSERR_NODRIVER
+}
+
+/// WinMM `joyGetDevCapsA(uJoyID, pjc, cbjc)`.
+pub fn joy_get_dev_caps_a(_u_joy_id: u64, pjc: u64, cbjc: u32) -> u32 {
+    if cbjc == 0 || !is_valid_guest_range(pjc, cbjc.to_u64()) {
+        return MMSYSERR_INVALPARAM
+    }
+    MMSYSERR_NODRIVER
+}
+
+/// WinMM `joyGetDevCapsW(uJoyID, pjc, cbjc)`.
+pub fn joy_get_dev_caps_w(_u_joy_id: u64, pjc: u64, cbjc: u32) -> u32 {
+    if cbjc == 0 || !is_valid_guest_range(pjc, cbjc.to_u64()) {
+        return MMSYSERR_INVALPARAM
+    }
+    MMSYSERR_NODRIVER
+}
+
+/// WinMM `waveOutGetNumDevs()` — returns `0` (no WinMM waveOut device wired).
+pub fn wave_out_get_num_devs() -> u32 { 0 }
+/// WinMM `waveInGetNumDevs()` — returns `0` (no WinMM waveIn device wired).
+pub fn wave_in_get_num_devs() -> u32 { 0 }
+/// WinMM `mixerGetNumDevs()` — returns `0` (no WinMM mixer device wired).
+pub fn mixer_get_num_devs() -> u32 { 0 }
+/// WinMM `midiOutGetNumDevs()` — returns `0` (no WinMM MIDI output device wired).
+pub fn midi_out_get_num_devs() -> u32 { 0 }
+/// WinMM `midiInGetNumDevs()` — returns `0` (no WinMM MIDI input device wired).
+pub fn midi_in_get_num_devs() -> u32 { 0 }
+/// WinMM `auxGetNumDevs()` — returns `0` (no WinMM auxiliary audio device wired).
+pub fn aux_get_num_devs() -> u32 { 0 }
+
+/// WinMM `mciSendCommandA(IDDevice, uMsg, fdwCommand, dwParam)` — honest unsupported.
+pub fn mci_send_command_a(
+    _id_device: u32,
+    _u_msg: u32,
+    _fdw_command: u64,
+    _dw_param: u64,
+) -> u32 {
+    MCIERR_UNSUPPORTED_FUNCTION
+}
+
+/// WinMM `mciSendCommandW(IDDevice, uMsg, fdwCommand, dwParam)` — honest unsupported.
+pub fn mci_send_command_w(
+    _id_device: u32,
+    _u_msg: u32,
+    _fdw_command: u64,
+    _dw_param: u64,
+) -> u32 {
+    MCIERR_UNSUPPORTED_FUNCTION
+}
+
+/// WinMM `mciSendStringA(lpszCommand, lpszReturnString, cchReturn, hwndCallback)`.
+pub fn mci_send_string_a(
+    lpsz_command: u64,
+    lpsz_return_string: u64,
+    cch_return: u32,
+    _hwnd_callback: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lpsz_return_string != 0 && cch_return > 0 {
+        let _ = write_u8_unaligned(lpsz_return_string, 0u8)
+    }
+    if lpsz_command == 0 {
+        return MCIERR_MISSING_COMMAND_STRING
+    }
+    MCIERR_UNSUPPORTED_FUNCTION
+}
+
+/// WinMM `mciSendStringW(lpszCommand, lpszReturnString, cchReturn, hwndCallback)`.
+pub fn mci_send_string_w(
+    lpsz_command: u64,
+    lpsz_return_string: u64,
+    cch_return: u32,
+    _hwnd_callback: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lpsz_return_string != 0 && cch_return > 0 && is_valid_guest_range(lpsz_return_string, 2) {
+        let _ = write_u16_unaligned(lpsz_return_string, 0u16)
+    }
+    if lpsz_command == 0 {
+        return MCIERR_MISSING_COMMAND_STRING
+    }
+    MCIERR_UNSUPPORTED_FUNCTION
+}
+
+/// WinMM `PlaySoundA(pszSound, hmod, fdwSound)` — returns `0` (`FALSE`, playback not wired).
+pub fn play_sound_a(_psz_sound: u64, _hmod: u64, _fdw_sound: u32) -> u32 { 0 }
+
+/// WinMM `PlaySoundW(pszSound, hmod, fdwSound)` — returns `0` (`FALSE`, playback not wired).
+pub fn play_sound_w(_psz_sound: u64, _hmod: u64, _fdw_sound: u32) -> u32 { 0 }
+
+/// WinMM `sndPlaySoundA(lpszSound, fuSound)` — returns `0` (`FALSE`, playback not wired).
+pub fn snd_play_sound_a(_lpsz_sound: u64, _fu_sound: u32) -> u32 { 0 }
+
+/// WinMM `sndPlaySoundW(lpszSound, fuSound)` — returns `0` (`FALSE`, playback not wired).
+pub fn snd_play_sound_w(_lpsz_sound: u64, _fu_sound: u32) -> u32 { 0 }
