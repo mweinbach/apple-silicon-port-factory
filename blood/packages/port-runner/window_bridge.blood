@@ -63,7 +63,7 @@ priv fn submit_win_cmd(
     let cmd_box: std.sync.Shared<std.sync.Mutex<Option<HostWinCmd>>> =
         std.sync.Shared.new_mutex(.Some(move cmd))
     let queued = std.sync.Shared.with_mutex(h.meta) { mut m =>
-        if !m.win_pump_active || m.process_exiting || m.destroying {
+        if !m.win_pump_active || is_process_exiting(h) || is_destroying(h) {
             return false
         }
         let got = std.sync.Shared.with_mutex(cmd_box) { mut b => std.mem.take(mut b) }
@@ -84,7 +84,7 @@ priv fn submit_win_cmd(
             if m.win_cmd_results.remove(id) is .Some(v) {
                 return .Some(v)
             }
-            if !m.win_pump_active || m.process_exiting || m.destroying {
+            if !m.win_pump_active || is_process_exiting(h) || is_destroying(h) {
                 return .Some(0u64)
             }
             .None

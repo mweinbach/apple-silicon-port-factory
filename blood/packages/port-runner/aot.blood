@@ -23,6 +23,7 @@ priv const SAOT_OFF_IMAGE_HASH0: u64 = 32u64
 priv const SAOT_OFF_IMAGE_HASH1: u64 = 40u64
 priv const SAOT_OFF_CODE_BASE: u64 = 48u64
 priv const SAOT_OFF_CODE_LEN: u64 = 56u64
+priv const SAOT_OFF_FLAGS: u64 = 68u64
 priv const SAOT_OFF_EMITTED_BLOCKS: u64 = 72u64
 priv const SAOT_OFF_ROUTE_COUNT: u64 = 76u64
 priv const SAOT_OFF_ENTRIES: u64 = 80u64
@@ -320,7 +321,8 @@ priv fn prewarm_mapped_modules(
 }
 
 /// Offline-emit relocatable ARM64 Mach-O `.aot.o` objects (v7 `StaticAotModuleDesc`,
-/// 136 bytes, `chain_entry_offset = DEFAULT_CHAIN_ENTRY_OFFSET`) for every
+/// 136 bytes; `chain_entry_offset` auto-selects `0` for pinned images and
+/// `DEFAULT_CHAIN_ENTRY_OFFSET` for unpinned images) for every
 /// non-builtin mapped module in `mapper` using live mapped, relocated PE bytes.
 priv fn emit_static_o_mapped_modules(
     mapper: port_mapper.ImageMapper,
@@ -590,6 +592,10 @@ priv fn try_read_static_aot_desc_blocks(
     }
     let code_base = port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_CODE_BASE)
     let code_len = port_guest_mem.GuestMemSys.rd_u32(desc + SAOT_OFF_CODE_LEN).to_u64()
+    let mod_flags = port_guest_mem.GuestMemSys.rd_u32(desc + SAOT_OFF_FLAGS)
+    // Gate pinned ABI strictly on `STATIC_AOT_MOD_IS_PINNED` (never `enter_off != 0`,
+    // because `PinnedStubBank.enter` sits at offset `0`).
+    let is_pinned = (mod_flags & factory_bundle.STATIC_AOT_MOD_IS_PINNED) != 0u32
     let nblocks = port_guest_mem.GuestMemSys.rd_u32(desc + SAOT_OFF_EMITTED_BLOCKS).to_u64()
     let nroutes = port_guest_mem.GuestMemSys.rd_u32(desc + SAOT_OFF_ROUTE_COUNT)
     let entries = port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_ENTRIES)
@@ -597,7 +603,8 @@ priv fn try_read_static_aot_desc_blocks(
     if code_base == 0u64 || entries == 0u64 || nblocks == 0u64 || got_count != 0u32 || nroutes != 0u32 {
         return .None
     }
-    let chain_off = factory_bundle.DEFAULT_CHAIN_ENTRY_OFFSET.to_u64()
+    let chain_off: u64 = if is_pinned { 0u64 } else { factory_bundle.DEFAULT_CHAIN_ENTRY_OFFSET.to_u64() }
+    let min_avail: u64 = if is_pinned { 4u64 } else { 16u64 }
     let items: Vec<(u64, x86_jit_exec.AotBlockEntry)> = Vec.with_capacity(nblocks)
     for bi in 0u64..nblocks {
         let eptr = entries + bi * SAOT_ENTRY_STRIDE
@@ -611,7 +618,7 @@ priv fn try_read_static_aot_desc_blocks(
             continue
         }
         let avail_bytes = code_len - coff
-        if avail_bytes < 16u64 {
+        if avail_bytes < min_avail {
             continue
         }
         let packed_guest = factory_bundle.decode_static_aot_entry_guest_bytes(flags)
@@ -633,6 +640,7 @@ priv fn try_read_static_aot_desc_blocks(
             chain_addr: if avail_bytes >= chain_off + 4u64 { host_addr + chain_off } else { host_addr }
             insn_count: insns
             guest_bytes: packed_guest
+            is_pinned
         }))
     }
     .Some(move items)
@@ -790,6 +798,9 @@ priv fn load_aot_for_runner_modules(
         // 1. Prefer statically linked / signed `libaot_*.dylib` descriptor (zero MAP_JIT;
         //    stays enabled even when `PORT_CHILD_PROCESS=1` disables disk AOT).
         if try_collect_static_aot_blocks(mod_name, key, cg128, mod_hooks.view_of()) is .Some(items) {
+            if !items.is_empty() && items[0].1.is_pinned {
+                h.aot_table.set_pinned(true)
+            }
             let added = h.aot_table.insert_batch(items.view_of())
             if added > 0u64 {
                 std.sync.Shared.with_mutex(h.aot_rt) { mut rt =>
@@ -824,6 +835,7 @@ priv fn load_aot_for_runner_modules(
         }
         let attached = false
         if loaded_opt is .Some(loaded) {
+            let loaded_pinned = loaded.is_pinned()
             let bc = loaded.block_count()
             let items: Vec<(u64, x86_jit_exec.AotBlockEntry)> = Vec.with_capacity(bc)
             for bi in 0u64..bc {
@@ -837,7 +849,11 @@ priv fn load_aot_for_runner_modules(
                     chain_addr: blk.chain_addr
                     insn_count: blk.insn_count
                     guest_bytes: blk.guest_bytes
+                    is_pinned: loaded_pinned
                 }))
+            }
+            if loaded_pinned && !items.is_empty() {
+                h.aot_table.set_pinned(true)
             }
             let added = h.aot_table.insert_batch(items.view_of())
             if added > 0u64 {

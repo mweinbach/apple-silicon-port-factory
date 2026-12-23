@@ -36,8 +36,7 @@ priv fn is_ws2_standalone_event(h_ev: u64) -> bool {
 /// Must be called WITHOUT holding `SLOT_K32` or `SLOT_NT` (canonical lock order
 /// is `SLOT_WS2` -> `SLOT_NT`).
 priv fn poll_ws2_event_selects(h: RunnerHandle) needs { RunnerHostServices, win32_ws2.EventSignaler } {
-    let active = std.sync.Shared.with_mutex(h.meta) { mut m => !m.wsa_events.is_empty() }
-    if !active {
+    if !has_wsa_events(h) {
         return
     }
     if try_take_slot_mt(h, SLOT_WS2, h.ws2) is .Some(ws) {
@@ -220,18 +219,21 @@ priv fn dispatch_ws2_call(
         let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else { return .Continue { rax: 0u64 } }
         let ok = win32_kernel32.close_handle(mut nt, rcx)
         put_slot_mt(h, SLOT_NT, h.nt, move nt)
+        if ok != 0u32 { notify_sync_change(h) }
         return .Continue { rax: ok.to_u64() }
     }
     if id == WS2_ID_WSA_SET_EVENT && !is_ws2_standalone_event(rcx) {
         let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else { return .Continue { rax: 0u64 } }
         let ok = win32_kernel32.set_event(nt, rcx)
         put_slot_mt(h, SLOT_NT, h.nt, move nt)
+        if ok != 0u32 { notify_sync_change(h) }
         return .Continue { rax: ok.to_u64() }
     }
     if id == WS2_ID_WSA_RESET_EVENT && !is_ws2_standalone_event(rcx) {
         let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else { return .Continue { rax: 0u64 } }
         let ok = win32_kernel32.reset_event(nt, rcx)
         put_slot_mt(h, SLOT_NT, h.nt, move nt)
+        if ok != 0u32 { notify_sync_change(h) }
         return .Continue { rax: ok.to_u64() }
     }
     if id == WS2_ID_WSA_WAIT_FOR_MULTIPLE_EVENTS {
@@ -289,17 +291,23 @@ priv fn dispatch_ws2_call(
     put_slot_mt(h, SLOT_WS2, h.ws2, move ws)
     if id == WS2_ID_WSA_EVENT_SELECT && res == .Some(0u64) {
         let mask = (r8 & 0xFFFF_FFFFu64).to_u32()
+        let added_watch = rdx != 0u64 && mask != 0u32
         std.sync.Shared.with_mutex(h.meta) { mut m =>
-            if rdx == 0u64 || mask == 0u32 {
+            if !added_watch {
                 let _ = m.wsa_events.remove(rcx)
             } else {
                 m.wsa_events.insert(rcx, (rdx, mask))
             }
+            set_wsa_events_count(h, m.wsa_events.len())
+        }
+        if added_watch {
+            notify_sync_change(h)
         }
     } else if id == WS2_ID_CLOSESOCKET && res == .Some(0u64) {
         std.sync.Shared.with_mutex(h.meta) { mut m =>
             let _ = m.wsa_events.remove(rcx)
             let _ = m.ws2_rcv_timeouts.remove(rcx)
+            set_wsa_events_count(h, m.wsa_events.len())
         }
     } else if id == WS2_ID_SETSOCKOPT && res == .Some(0u64) {
         let lvl = (rdx & 0xFFFF_FFFFu64).to_u32()
@@ -320,6 +328,7 @@ priv fn dispatch_ws2_call(
         if take_slot_mt(h, SLOT_NT, h.nt) is .Some(nt) {
             let _ = win32_kernel32.reset_event(nt, rdx)
             put_slot_mt(h, SLOT_NT, h.nt, move nt)
+            notify_sync_change(h)
         }
     }
     match res {

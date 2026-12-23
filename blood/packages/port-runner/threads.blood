@@ -11,6 +11,7 @@ priv const THREAD_HANDLE_PAYLOAD_MASK: u64 = 0x00FF_FFFF_FFFF_FFFFu64
 priv const DLL_THREAD_ATTACH: u32 = 2u32
 priv const DLL_THREAD_DETACH: u32 = 3u32
 priv const CREATE_SUSPENDED: u32 = 0x0000_0004u32
+priv const WAIT_ABANDONED_0_U32: u32 = 0x0000_0080u32
 priv const WAIT_TIMEOUT_U32: u32 = 258u32
 priv const WAIT_FAILED_U32: u32 = 0xFFFF_FFFFu32
 priv const INFINITE_MS: u32 = 0xFFFF_FFFFu32
@@ -18,6 +19,12 @@ priv const STILL_ACTIVE_U32: u32 = 259u32
 priv const ERROR_TIMEOUT_U32: u32 = 1460u32
 priv const CV_LOCKMODE_SHARED: u32 = 1u32
 priv const WAIT_SLICE_MS: u32 = 25u32
+priv const WAIT_FALLBACK_INIT_NS: u64 = 1_000_000u64
+priv const WAIT_FALLBACK_MAX_NS: u64 = 4_000_000u64
+priv const WAIT_POLL_INIT_NS: u64 = 100_000u64
+priv const WAIT_POLL_MAX_NS: u64 = 500_000u64
+priv const SLOT_WAIT_INIT_NS: u64 = 100_000u64
+priv const SLOT_WAIT_MAX_NS: u64 = 2_000_000u64
 
 priv const SLOT_COUNT: u64 = 9u64
 priv const SLOT_NT: u64 = 0u64
@@ -85,12 +92,362 @@ priv fn sleep_brief_ns(ns: u64) {
     wf.close()
 }
 
+/// Lock-free atomic state shared across all `RunnerHandle` clones so hot wait,
+/// slot ownership, exit, WSA-event, and per-burst CPU-count reads never lock `h.meta`.
+priv struct RunnerAtomics {
+    slot_owners: [std.sync.Atomic<u64>; 9]
+    slot_gen: [std.sync.Atomic<u64>; 9]
+    slot_waiters: [std.sync.Atomic<u64>; 9]
+    destroying: std.sync.Atomic<u64>
+    process_exiting: std.sync.Atomic<u64>
+    wsa_events_count: std.sync.Atomic<u64>
+    steps_used: std.sync.Atomic<u64>
+    sync_seq: std.sync.Atomic<u64>
+    sync_waiters: std.sync.Atomic<u64>
+    wait_scratch_va: std.sync.Atomic<u64>
+    cpu_count: u32
+    interp_loops: bool
+    max_steps: u64
+    has_deadline: bool
+    deadline_ns: u64
+}
+
+priv fn new_atomic_u64_9() -> [std.sync.Atomic<u64>; 9] {
+    [
+        std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64),
+    ]
+}
+
+priv fn new_runner_atomics(
+    cpu_count: u32,
+    interp_loops: bool,
+    limits: RunLimits,
+) -> std.sync.Shared<RunnerAtomics> {
+    let (has_dl, dl_ns): (bool, u64) = match limits.deadline_ns {
+        .Some(v) => (true, v)
+        .None => (false, 0u64)
+    }
+    std.sync.Shared.new(RunnerAtomics {
+        slot_owners: new_atomic_u64_9()
+        slot_gen: new_atomic_u64_9()
+        slot_waiters: new_atomic_u64_9()
+        destroying: std.sync.Atomic.new(0u64)
+        process_exiting: std.sync.Atomic.new(0u64)
+        wsa_events_count: std.sync.Atomic.new(0u64)
+        steps_used: std.sync.Atomic.new(limits.steps_used)
+        sync_seq: std.sync.Atomic.new(0u64)
+        sync_waiters: std.sync.Atomic.new(0u64)
+        wait_scratch_va: std.sync.Atomic.new(0u64)
+        cpu_count
+        interp_loops
+        max_steps: limits.max_steps
+        has_deadline: has_dl
+        deadline_ns: dl_ns
+    })
+}
+
+/// Per-slot epoch `WaitFlag` cells (strict leaf locks: never nest any other mutex
+/// while holding one of these cells).
+priv linear struct SlotWakes {
+    w0: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>>
+    w1: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>>
+    w2: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>>
+    w3: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>>
+    w4: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>>
+    w5: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>>
+    w6: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>>
+    w7: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>>
+    w8: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>>
+}
+
+priv fn new_wake_cell() -> std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>> {
+    let empty: Option<std.sync.Shared<std.sync.WaitFlag>> = .None
+    std.sync.Shared.new_mutex(move empty)
+}
+
+priv fn close_wait_flag_shared(move f: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with(move f) { move wf => wf.close() }
+}
+
+priv fn close_wait_flag_opt(move opt: Option<std.sync.Shared<std.sync.WaitFlag>>) {
+    match move opt {
+        .Some(f) => close_wait_flag_shared(move f)
+        .None => {}
+    }
+}
+
+priv fn close_wake_cell(
+    move cell: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>>,
+) {
+    std.sync.Shared.release_mutex_with(move cell) { move opt => close_wait_flag_opt(move opt) }
+}
+
+priv fn new_slot_wakes() -> SlotWakes {
+    SlotWakes {
+        w0: new_wake_cell()
+        w1: new_wake_cell()
+        w2: new_wake_cell()
+        w3: new_wake_cell()
+        w4: new_wake_cell()
+        w5: new_wake_cell()
+        w6: new_wake_cell()
+        w7: new_wake_cell()
+        w8: new_wake_cell()
+    }
+}
+
+priv fn share_slot_wakes(sw: SlotWakes) -> SlotWakes {
+    SlotWakes {
+        w0: std.sync.Shared.share(sw.w0)
+        w1: std.sync.Shared.share(sw.w1)
+        w2: std.sync.Shared.share(sw.w2)
+        w3: std.sync.Shared.share(sw.w3)
+        w4: std.sync.Shared.share(sw.w4)
+        w5: std.sync.Shared.share(sw.w5)
+        w6: std.sync.Shared.share(sw.w6)
+        w7: std.sync.Shared.share(sw.w7)
+        w8: std.sync.Shared.share(sw.w8)
+    }
+}
+
+priv fn close_slot_wakes(move sw: SlotWakes) {
+    let SlotWakes { w0, w1, w2, w3, w4, w5, w6, w7, w8 } = sw
+    close_wake_cell(move w8)
+    close_wake_cell(move w7)
+    close_wake_cell(move w6)
+    close_wake_cell(move w5)
+    close_wake_cell(move w4)
+    close_wake_cell(move w3)
+    close_wake_cell(move w2)
+    close_wake_cell(move w1)
+    close_wake_cell(move w0)
+}
+
+priv fn notify_wake_cell(
+    cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>>,
+) {
+    let old = std.sync.Shared.with_mutex(cell) { mut slot =>
+        std.mem.replace(mut slot, .None)
+    }
+    match move old {
+        .Some(f) => {
+            std.sync.Shared.with(f) { wf => wf.notify_all() }
+            close_wait_flag_shared(move f)
+        }
+        .None => {}
+    }
+}
+
+priv fn current_nt_tid_u64() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tid = port_guest_mem.thr_self_id()
+    if tid == 0u64 || tid == std.u64.MAX { 1u64 } else { tid }
+}
+
 priv fn is_process_exiting(h: RunnerHandle) -> bool {
-    std.sync.Shared.with_mutex(h.meta) { mut m => m.process_exiting }
+    std.sync.Shared.with(h.atomics) { a => a.process_exiting.load(.Acquire) != 0u64 }
 }
 
 priv fn mark_process_exiting(h: RunnerHandle) {
-    std.sync.Shared.with_mutex(h.meta) { mut m => m.process_exiting = true }
+    std.sync.Shared.with(h.atomics) { a => a.process_exiting.store(1u64, .SeqCst) }
+    notify_sync_change(h)
+}
+
+priv fn is_destroying(h: RunnerHandle) -> bool {
+    std.sync.Shared.with(h.atomics) { a => a.destroying.load(.Acquire) != 0u64 }
+}
+
+priv fn mark_destroying(h: RunnerHandle) {
+    std.sync.Shared.with(h.atomics) { a =>
+        a.destroying.store(1u64, .SeqCst)
+        a.process_exiting.store(1u64, .SeqCst)
+    }
+    notify_sync_change(h)
+    notify_all_slot_wakes(h)
+}
+
+priv fn runner_cpu_count(h: RunnerHandle) -> u32 {
+    std.sync.Shared.with(h.atomics) { a => a.cpu_count }
+}
+
+priv fn runner_interp_loops(h: RunnerHandle) -> bool {
+    std.sync.Shared.with(h.atomics) { a => a.interp_loops }
+}
+
+priv fn store_steps_used(h: RunnerHandle, total: u64) {
+    std.sync.Shared.with(h.atomics) { a => a.steps_used.store(total, .Release) }
+}
+
+priv fn load_slot_owner(h: RunnerHandle, slot_idx: u64) -> u64 {
+    std.sync.Shared.with(h.atomics) { a => a.slot_owners[slot_idx].load(.Acquire) }
+}
+
+priv fn store_slot_owner(h: RunnerHandle, slot_idx: u64, owner: u64) {
+    std.sync.Shared.with(h.atomics) { a => a.slot_owners[slot_idx].store(owner, .Release) }
+}
+
+priv fn load_slot_gen(h: RunnerHandle, slot_idx: u64) -> u64 {
+    std.sync.Shared.with(h.atomics) { a => a.slot_gen[slot_idx].load(.Acquire) }
+}
+
+priv fn has_wsa_events(h: RunnerHandle) -> bool {
+    std.sync.Shared.with(h.atomics) { a => a.wsa_events_count.load(.Acquire) != 0u64 }
+}
+
+priv fn set_wsa_events_count(h: RunnerHandle, count: u64) {
+    std.sync.Shared.with(h.atomics) { a => a.wsa_events_count.store(count, .Release) }
+}
+
+priv fn load_sync_seq(h: RunnerHandle) -> u64 {
+    std.sync.Shared.with(h.atomics) { a => a.sync_seq.load(.Acquire) }
+}
+
+/// Bump `sync_seq` and wake any waiters parked in `wait_sync_change`.
+/// Fast path when no waiter is parked performs zero mutex or kernel calls.
+priv fn notify_sync_change(h: RunnerHandle) {
+    let waiters = std.sync.Shared.with(h.atomics) { a =>
+        let _ = a.sync_seq.fetch_add(1u64, .SeqCst)
+        a.sync_waiters.load(.SeqCst)
+    }
+    if waiters != 0u64 {
+        notify_wake_cell(h.sync_wake)
+    }
+}
+
+priv fn wait_sync_change(h: RunnerHandle, seen_seq: u64, timeout_ns: u64) {
+    if timeout_ns == 0u64 || load_sync_seq(h) != seen_seq || is_process_exiting(h) {
+        return
+    }
+    std.sync.Shared.with(h.atomics) { a => let _ = a.sync_waiters.fetch_add(1u64, .SeqCst) }
+    defer std.sync.Shared.with(h.atomics) { a => let _ = a.sync_waiters.fetch_sub(1u64, .SeqCst) }
+    let flag_opt: Option<std.sync.Shared<std.sync.WaitFlag>> = std.sync.Shared.with_mutex(h.sync_wake) { mut slot =>
+        if load_sync_seq(h) != seen_seq || is_process_exiting(h) {
+            return .None
+        }
+        if slot is .Some(existing) {
+            return .Some(std.sync.Shared.share(existing))
+        }
+        let fresh = std.sync.Shared.new(std.sync.WaitFlag.new())
+        let cloned = std.sync.Shared.share(fresh)
+        let prev = std.mem.replace(mut slot, .Some(move fresh))
+        close_wait_flag_opt(move prev)
+        .Some(move cloned)
+    }
+    match move flag_opt {
+        .Some(f) => {
+            let _ = std.sync.Shared.with(f) { wf => wf.wait_timeout(timeout_ns) }
+            close_wait_flag_shared(move f)
+        }
+        .None => {}
+    }
+}
+
+priv fn notify_slot_wake(h: RunnerHandle, slot_idx: u64) {
+    let waiters = std.sync.Shared.with(h.atomics) { a =>
+        let _ = a.slot_gen[slot_idx].fetch_add(1u64, .SeqCst)
+        a.slot_waiters[slot_idx].load(.SeqCst)
+    }
+    if waiters == 0u64 {
+        return
+    }
+    match slot_idx {
+        0u64 => notify_wake_cell(h.slot_wakes.w0)
+        1u64 => notify_wake_cell(h.slot_wakes.w1)
+        2u64 => notify_wake_cell(h.slot_wakes.w2)
+        3u64 => notify_wake_cell(h.slot_wakes.w3)
+        4u64 => notify_wake_cell(h.slot_wakes.w4)
+        5u64 => notify_wake_cell(h.slot_wakes.w5)
+        6u64 => notify_wake_cell(h.slot_wakes.w6)
+        7u64 => notify_wake_cell(h.slot_wakes.w7)
+        _ => notify_wake_cell(h.slot_wakes.w8)
+    }
+}
+
+priv fn notify_all_slot_wakes(h: RunnerHandle) {
+    let i: u64 = 0u64
+    while i < SLOT_COUNT {
+        notify_slot_wake(h, i)
+        i += 1u64
+    }
+}
+
+priv fn acquire_slot_wake_flag(
+    h: RunnerHandle,
+    slot_idx: u64,
+    seen_gen: u64,
+    cell: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>>,
+) -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+    std.sync.Shared.with_mutex(cell) { mut slot =>
+        if load_slot_gen(h, slot_idx) != seen_gen || is_destroying(h) {
+            return .None
+        }
+        if slot is .Some(existing) {
+            return .Some(std.sync.Shared.share(existing))
+        }
+        let fresh = std.sync.Shared.new(std.sync.WaitFlag.new())
+        let cloned = std.sync.Shared.share(fresh)
+        let prev = std.mem.replace(mut slot, .Some(move fresh))
+        close_wait_flag_opt(move prev)
+        .Some(move cloned)
+    }
+}
+
+priv fn wait_slot_wake(h: RunnerHandle, slot_idx: u64, seen_gen: u64, timeout_ns: u64) {
+    if timeout_ns == 0u64 || load_slot_gen(h, slot_idx) != seen_gen || is_destroying(h) {
+        return
+    }
+    std.sync.Shared.with(h.atomics) { a => let _ = a.slot_waiters[slot_idx].fetch_add(1u64, .SeqCst) }
+    defer std.sync.Shared.with(h.atomics) { a => let _ = a.slot_waiters[slot_idx].fetch_sub(1u64, .SeqCst) }
+    let flag_opt: Option<std.sync.Shared<std.sync.WaitFlag>> = match slot_idx {
+        0u64 => acquire_slot_wake_flag(h, slot_idx, seen_gen, h.slot_wakes.w0)
+        1u64 => acquire_slot_wake_flag(h, slot_idx, seen_gen, h.slot_wakes.w1)
+        2u64 => acquire_slot_wake_flag(h, slot_idx, seen_gen, h.slot_wakes.w2)
+        3u64 => acquire_slot_wake_flag(h, slot_idx, seen_gen, h.slot_wakes.w3)
+        4u64 => acquire_slot_wake_flag(h, slot_idx, seen_gen, h.slot_wakes.w4)
+        5u64 => acquire_slot_wake_flag(h, slot_idx, seen_gen, h.slot_wakes.w5)
+        6u64 => acquire_slot_wake_flag(h, slot_idx, seen_gen, h.slot_wakes.w6)
+        7u64 => acquire_slot_wake_flag(h, slot_idx, seen_gen, h.slot_wakes.w7)
+        _ => acquire_slot_wake_flag(h, slot_idx, seen_gen, h.slot_wakes.w8)
+    }
+    match move flag_opt {
+        .Some(f) => {
+            let _ = std.sync.Shared.with(f) { wf => wf.wait_timeout(timeout_ns) }
+            close_wait_flag_shared(move f)
+        }
+        .None => {}
+    }
+}
+
+/// Lazily allocate (once per runner, freed by `destroy_runner_state` via `m.wait_buf_va`)
+/// a shared RW page whose `[0..8)` holds a permanent `0u64` zero-timeout `LARGE_INTEGER`
+/// and whose `[8..520)` holds translated handles while `h.nt` is locked.
+priv fn ensure_wait_scratch_va(h: RunnerHandle) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cached = std.sync.Shared.with(h.atomics) { a => a.wait_scratch_va.load(.Acquire) }
+    if cached != 0u64 {
+        return cached
+    }
+    let ps = host_page_bytes()
+    std.sync.Shared.with_mutex(h.meta) { mut m =>
+        if m.wait_buf_va == 0u64 {
+            if (try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)) is .Ok(va) {
+                port_guest_mem.GuestMemSys.wr_u64(va, 0u64)
+                m.wait_buf_va = va
+                m.wait_buf_len = ps
+            }
+        }
+        let va = m.wait_buf_va
+        if va != 0u64 {
+            std.sync.Shared.with(h.atomics) { a => a.wait_scratch_va.store(va, .Release) }
+        }
+        va
+    }
 }
 
 priv fn get_thread_frame(h: RunnerHandle) -> ThreadFrame needs { port_guest_mem.GuestMemSys } {
@@ -128,32 +485,23 @@ priv fn take_slot_mt<T: std.Portable + std.Storable>(
     slot_idx: u64,
     cell: view std.sync.Shared<std.sync.Mutex<Option<T>>>,
 ) -> Option<T> needs { port_guest_mem.GuestMemSys } {
-    let self_tid = port_guest_mem.thr_self_id()
-    let spins: u32 = 0u32
+    let self_tid = current_nt_tid_u64()
+    let backoff_ns = SLOT_WAIT_INIT_NS
     loop {
+        let gen = load_slot_gen(h, slot_idx)
         let got = std.sync.Shared.with_mutex(cell) { mut slot =>
             std.mem.take(mut slot)
         }
         if got is .Some(v) {
-            std.sync.Shared.with_mutex(h.meta) { mut m =>
-                m.slot_owners[slot_idx] = self_tid
-            }
+            store_slot_owner(h, slot_idx, self_tid)
             return .Some(move v)
         }
-        let (owner, destroying) = std.sync.Shared.with_mutex(h.meta) { mut m =>
-            (m.slot_owners[slot_idx], m.destroying)
-        }
-        if destroying || owner == self_tid {
+        if is_destroying(h) || load_slot_owner(h, slot_idx) == self_tid {
             return .None
         }
-        if spins < 32u32 {
-            port_guest_mem.fence(.SeqCst)
-            spins += 1u32
-        } else if spins < 64u32 {
-            let _ = win32_ntdll.nt_yield_execution()
-            spins += 1u32
-        } else {
-            sleep_brief_ns(50_000u64)
+        wait_slot_wake(h, slot_idx, gen, backoff_ns)
+        if backoff_ns < SLOT_WAIT_MAX_NS {
+            backoff_ns = std.num.min(backoff_ns * 2u64, SLOT_WAIT_MAX_NS)
         }
     }
 }
@@ -163,14 +511,12 @@ priv fn try_take_slot_mt<T: std.Portable + std.Storable>(
     slot_idx: u64,
     cell: view std.sync.Shared<std.sync.Mutex<Option<T>>>,
 ) -> Option<T> needs { port_guest_mem.GuestMemSys } {
-    let self_tid = port_guest_mem.thr_self_id()
+    let self_tid = current_nt_tid_u64()
     let got = std.sync.Shared.with_mutex(cell) { mut slot =>
         std.mem.take(mut slot)
     }
     if got is .Some(v) {
-        std.sync.Shared.with_mutex(h.meta) { mut m =>
-            m.slot_owners[slot_idx] = self_tid
-        }
+        store_slot_owner(h, slot_idx, self_tid)
         return .Some(move v)
     }
     .None
@@ -182,10 +528,9 @@ priv fn put_slot_mt<T: std.Portable + std.Storable>(
     cell: view std.sync.Shared<std.sync.Mutex<Option<T>>>,
     move val: T,
 ) {
-    std.sync.Shared.with_mutex(h.meta) { mut m =>
-        m.slot_owners[slot_idx] = 0u64
-    }
+    store_slot_owner(h, slot_idx, 0u64)
     put_slot(cell, move val)
+    notify_slot_wake(h, slot_idx)
 }
 
 priv fn close_and_drop_spawn_ch(move ch: std.sync.Channel<SpawnMsg>) {
@@ -316,17 +661,17 @@ priv enum WaitResult {
 }
 
 priv fn check_wait_abort(h: RunnerHandle) -> WaitAbort needs { std.sys.Clock } {
-    let now_ns = std.sys.Clock.now()
-    std.sync.Shared.with_mutex(h.meta) { mut m =>
-        if !(m.limits.check(now_ns) is .None) {
-            m.process_exiting = true
-            return .Timeout
-        }
-        if m.process_exiting {
-            return .Exiting
-        }
-        .None
+    let (steps, max_steps, has_dl, dl_ns) = std.sync.Shared.with(h.atomics) { a =>
+        (a.steps_used.load(.Acquire), a.max_steps, a.has_deadline, a.deadline_ns)
     }
+    if steps >= max_steps || (has_dl && std.sys.Clock.now() >= dl_ns) {
+        mark_process_exiting(h)
+        return .Timeout
+    }
+    if is_process_exiting(h) {
+        return .Exiting
+    }
+    .None
 }
 
 priv fn wait_abort_result(a: WaitAbort) -> WaitResult {
@@ -360,6 +705,248 @@ priv fn deliver_pending_apcs(
     delivered
 }
 
+@derive(Copy, Eq)
+priv enum ApcProbe {
+    None
+    Pending
+    SlotBusy
+}
+
+@derive(Copy, Eq)
+priv enum WaitProbe {
+    Ready(u32)
+    Busy
+    BusyTimer
+    NeedNtCall
+    NtError(i32)
+    SlotBusy
+}
+
+priv fn set_last_error_from_ntstatus(status: i32) needs { port_guest_mem.GuestMemSys } {
+    let dos = win32_ntdll.rtl_nt_status_to_dos_error(status)
+    win32_ntdll.rtl_set_last_win32_error(dos)
+}
+
+/// Borrow `h.k32` in place (zero `Kernel32State` move/copy, zero `h.meta` lock)
+/// to check whether `tid` has a pending user-mode APC.
+priv fn probe_current_thread_apc_once(h: RunnerHandle) -> ApcProbe needs { port_guest_mem.GuestMemSys } {
+    let tid = win32_kernel32.get_current_thread_id()
+    std.sync.Shared.with_mutex(h.k32) { mut slot =>
+        if slot is .Some(k32) {
+            if win32_kernel32.has_pending_apc(k32, tid) { .Pending } else { .None }
+        } else {
+            .SlotBusy
+        }
+    }
+}
+
+/// Borrow `h.k32` in place, waiting on `slot_wakes[SLOT_K32]` only if another
+/// thread temporarily took `SLOT_K32` out of its mutex. Returns `.None` on
+/// shutdown or same-thread re-entrancy.
+priv fn check_current_thread_apc_inplace(h: RunnerHandle) -> Option<bool> needs { port_guest_mem.GuestMemSys } {
+    let self_tid = current_nt_tid_u64()
+    let backoff_ns = SLOT_WAIT_INIT_NS
+    loop {
+        let gen = load_slot_gen(h, SLOT_K32)
+        match probe_current_thread_apc_once(h) {
+            .Pending => return .Some(true)
+            .None => return .Some(false)
+            .SlotBusy => {
+                if is_destroying(h) || load_slot_owner(h, SLOT_K32) == self_tid {
+                    return .None
+                }
+                wait_slot_wake(h, SLOT_K32, gen, backoff_ns)
+                if backoff_ns < SLOT_WAIT_MAX_NS {
+                    backoff_ns = std.num.min(backoff_ns * 2u64, SLOT_WAIT_MAX_NS)
+                }
+            }
+        }
+    }
+}
+
+/// Borrow `h.nt` in place (read-only on `NtdllState`; zero `std.mem.take` copy)
+/// to poll a single non-timer sync object (`Event`, `Mutant`, `Semaphore`).
+priv fn try_wait_single_borrowed(
+    h: RunnerHandle,
+    target_h: u64,
+    nt_tid: u64,
+) -> WaitProbe needs { port_guest_mem.GuestMemSys } {
+    std.sync.Shared.with_mutex(h.nt) { mut slot =>
+        if slot is .Some(nt) {
+            match nt.handles.get(target_h) {
+                .Some(.Event(ev)) => {
+                    if (try ev.try_wait()).ok() ?? false { .Ready(0u32) } else { .Busy }
+                }
+                .Some(.Mutant(mtx)) => match mtx.try_acquire_as(nt_tid) {
+                    .Object0(_) => .Ready(0u32)
+                    .Abandoned(_) => .Ready(WAIT_ABANDONED_0_U32)
+                    .Timeout => .Busy
+                    .Failed => .NtError(win32_ntdll.STATUS_INVALID_HANDLE)
+                }
+                .Some(.Semaphore(sem)) => {
+                    if (try sem.try_acquire()).ok() ?? false { .Ready(0u32) } else { .Busy }
+                }
+                .Some(.Timer(_)) => .NeedNtCall
+                .Some(.File(_)) | .Some(.Section(_)) => .NtError(win32_ntdll.STATUS_OBJECT_TYPE_MISMATCH)
+                .None => .NtError(win32_ntdll.STATUS_INVALID_HANDLE)
+            }
+        } else {
+            .SlotBusy
+        }
+    }
+}
+
+/// Fallback for timer handles using the pre-allocated zero-timeout VA inside `h.nt`
+/// (still avoids `h.k32`, `h.meta`, and `prepare_wait_timeout`).
+priv fn try_wait_single_nt_mut(
+    h: RunnerHandle,
+    target_h: u64,
+    alertable: u32,
+    zero_va: u64,
+) -> WaitProbe needs { RunnerHostServices } {
+    let al: u8 = if alertable != 0u32 { 1u8 } else { 0u8 }
+    std.sync.Shared.with_mutex(h.nt) { mut slot =>
+        let .Some(nt) = std.mem.take(mut slot) else { return .SlotBusy }
+        let st = provide { RunnerRuntimeClock } {
+            win32_ntdll.nt_wait_for_single_object(mut nt, target_h, al, zero_va)
+        }
+        slot = .Some(move nt)
+        if st < 0 {
+            .NtError(st)
+        } else if st == win32_ntdll.STATUS_TIMEOUT {
+            .BusyTimer
+        } else {
+            .Ready(st.cast_unsigned())
+        }
+    }
+}
+
+/// Borrow `h.nt` in place (read-only on `NtdllState`) for `WaitAny` over non-timer
+/// sync objects, matching `NtWaitForMultipleObjects` upfront handle validation.
+priv fn try_wait_multiple_any_borrowed(
+    h: RunnerHandle,
+    translated: [u64],
+    nt_tid: u64,
+) -> WaitProbe needs { port_guest_mem.GuestMemSys } {
+    std.sync.Shared.with_mutex(h.nt) { mut slot =>
+        if slot is .Some(nt) {
+            let n = translated.len()
+            for i in 0u64..n {
+                match nt.handles.get(translated[i]) {
+                    .Some(.Event(_)) | .Some(.Mutant(_)) | .Some(.Semaphore(_)) => {}
+                    .Some(.Timer(_)) => return .NeedNtCall
+                    .Some(.File(_)) | .Some(.Section(_)) => return .NtError(win32_ntdll.STATUS_OBJECT_TYPE_MISMATCH)
+                    .None => return .NtError(win32_ntdll.STATUS_INVALID_HANDLE)
+                }
+            }
+            for i in 0u64..n {
+                match nt.handles.get(translated[i]) {
+                    .Some(.Event(ev)) => {
+                        if (try ev.try_wait()).ok() ?? false {
+                            return .Ready(i.to_u32())
+                        }
+                    }
+                    .Some(.Mutant(mtx)) => match mtx.try_acquire_as(nt_tid) {
+                        .Object0(_) => return .Ready(i.to_u32())
+                        .Abandoned(_) => return .Ready(WAIT_ABANDONED_0_U32 + i.to_u32())
+                        .Timeout => {}
+                        .Failed => return .NtError(win32_ntdll.STATUS_INVALID_HANDLE)
+                    }
+                    .Some(.Semaphore(sem)) => {
+                        if (try sem.try_acquire()).ok() ?? false {
+                            return .Ready(i.to_u32())
+                        }
+                    }
+                    _ => return .NeedNtCall
+                }
+            }
+            .Busy
+        } else {
+            .SlotBusy
+        }
+    }
+}
+
+/// Fallback for `WaitAll` or timer-containing `WaitMultiple` using the pre-allocated
+/// zero-timeout VA at `scratch_va + 0` and handle array at `scratch_va + 8`.
+priv fn try_wait_multiple_nt_mut(
+    h: RunnerHandle,
+    translated: [u64],
+    wait_all: u32,
+    alertable: u32,
+    scratch_va: u64,
+) -> WaitProbe needs { RunnerHostServices } {
+    let al: u8 = if alertable != 0u32 { 1u8 } else { 0u8 }
+    let wait_type = if wait_all != 0u32 { win32_ntdll.WAIT_ALL } else { win32_ntdll.WAIT_ANY }
+    let buf_va = scratch_va + 8u64
+    let n = translated.len()
+    std.sync.Shared.with_mutex(h.nt) { mut slot =>
+        let .Some(nt) = std.mem.take(mut slot) else { return .SlotBusy }
+        let has_timer = false
+        for i in 0u64..n {
+            let th = translated[i]
+            if nt.handles.kind_of(th) == .Some(.Timer) {
+                has_timer = true
+            }
+            port_guest_mem.GuestMemSys.wr_u64(buf_va + i * 8u64, th)
+        }
+        let st = provide { RunnerRuntimeClock } {
+            win32_ntdll.nt_wait_for_multiple_objects(mut nt, n.to_u32(), buf_va, wait_type, al, scratch_va)
+        }
+        slot = .Some(move nt)
+        if st < 0 {
+            .NtError(st)
+        } else if st == win32_ntdll.STATUS_TIMEOUT {
+            if has_timer { .BusyTimer } else { .Busy }
+        } else {
+            .Ready(st.cast_unsigned())
+        }
+    }
+}
+
+/// Execute a non-blocking, read-borrowed `h.nt` sync-signaling export (`SetEvent`,
+/// `ResetEvent`, `PulseEvent`, `ReleaseMutex`, `ReleaseSemaphore`) without moving
+/// `NtdllState` out of its mutex. Returns `.None` on shutdown or self-re-entrancy.
+priv fn dispatch_k32_nt_sync_inplace(
+    h: RunnerHandle,
+    id: u32,
+    args: win32_ntdll.Win64Args,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    let self_tid = current_nt_tid_u64()
+    let backoff_ns = SLOT_WAIT_INIT_NS
+    loop {
+        let gen = load_slot_gen(h, SLOT_NT)
+        let res_opt: Option<u32> = std.sync.Shared.with_mutex(h.nt) { mut slot =>
+            if slot is .Some(nt) {
+                let v = if id == win32_kernel32.EXP_SET_EVENT {
+                    win32_kernel32.set_event(nt, args.arg(0u64))
+                } else if id == win32_kernel32.EXP_RESET_EVENT {
+                    win32_kernel32.reset_event(nt, args.arg(0u64))
+                } else if id == win32_kernel32.EXP_PULSE_EVENT {
+                    win32_kernel32.pulse_event(nt, args.arg(0u64))
+                } else if id == win32_kernel32.EXP_RELEASE_MUTEX {
+                    win32_kernel32.release_mutex(nt, args.arg(0u64))
+                } else {
+                    win32_kernel32.release_semaphore(nt, args.arg(0u64), args.i32(1u64), args.arg(2u64))
+                }
+                .Some(v)
+            } else {
+                .None
+            }
+        }
+        if res_opt is .Some(v) {
+            return .Some(v)
+        }
+        if is_destroying(h) || load_slot_owner(h, SLOT_NT) == self_tid {
+            return .None
+        }
+        wait_slot_wake(h, SLOT_NT, gen, backoff_ns)
+        if backoff_ns < SLOT_WAIT_MAX_NS {
+            backoff_ns = std.num.min(backoff_ns * 2u64, SLOT_WAIT_MAX_NS)
+        }
+    }
+}
+
 priv fn wait_single_unlocked(
     h: RunnerHandle,
     raw_h: u64,
@@ -370,32 +957,72 @@ priv fn wait_single_unlocked(
         win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
         return .Done(WAIT_FAILED_U32)
     }
+    let nt_tid = current_nt_tid_u64()
     let has_deadline = timeout_ms != INFINITE_MS
     let start_ns = if has_deadline && timeout_ms > 0u32 { std.sys.Clock.now() } else { 0u64 }
     let deadline_ns = std.u64.saturating_add(start_ns, std.u64.saturating_mul(timeout_ms.to_u64(), 1_000_000u64))
-    let step_us: u64 = 100u64
+    let step_ns = WAIT_FALLBACK_INIT_NS
+    let poll_step_ns = WAIT_POLL_INIT_NS
+    let slot_backoff_ns = SLOT_WAIT_INIT_NS
+    let scratch_va: u64 = 0u64
     loop {
         let abort = check_wait_abort(h)
         if !(abort is .None) {
             return wait_abort_result(abort)
         }
+        let seen_seq = load_sync_seq(h)
         poll_ws2_event_selects(h)
-        let .Some(k32) = take_slot_mt(h, SLOT_K32, h.k32) else {
-            return .Done(WAIT_FAILED_U32)
+        let apc_ready = if alertable != 0u32 {
+            let .Some(p) = check_current_thread_apc_inplace(h) else {
+                return .Done(WAIT_FAILED_U32)
+            }
+            p
+        } else {
+            false
         }
-        let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
-            put_slot_mt(h, SLOT_K32, h.k32, move k32)
-            return .Done(WAIT_FAILED_U32)
+        let nt_gen = load_slot_gen(h, SLOT_NT)
+        let probe = try_wait_single_borrowed(h, target_h, nt_tid)
+        if probe is .NeedNtCall {
+            if scratch_va == 0u64 {
+                scratch_va = ensure_wait_scratch_va(h)
+                if scratch_va == 0u64 {
+                    win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+                    return .Done(WAIT_FAILED_U32)
+                }
+            }
+            nt_gen = load_slot_gen(h, SLOT_NT)
+            probe = try_wait_single_nt_mut(h, target_h, alertable, scratch_va)
         }
-        let rc = provide { RunnerRuntimeClock } {
-            win32_kernel32.wait_for_single_object_ex(mut k32, mut nt, target_h, 0u32, alertable)
+        let is_timer = false
+        match probe {
+            .Ready(rc) => return .Done(rc)
+            .NtError(st) => {
+                set_last_error_from_ntstatus(st)
+                return .Done(WAIT_FAILED_U32)
+            }
+            .SlotBusy => {
+                if is_destroying(h) || load_slot_owner(h, SLOT_NT) == nt_tid {
+                    return .Done(WAIT_FAILED_U32)
+                }
+                wait_slot_wake(h, SLOT_NT, nt_gen, slot_backoff_ns)
+                if slot_backoff_ns < SLOT_WAIT_MAX_NS {
+                    slot_backoff_ns = std.num.min(slot_backoff_ns * 2u64, SLOT_WAIT_MAX_NS)
+                }
+                continue
+            }
+            .BusyTimer => is_timer = true
+            .Busy => {}
+            .NeedNtCall => {}
         }
-        put_slot_mt(h, SLOT_NT, h.nt, move nt)
-        put_slot_mt(h, SLOT_K32, h.k32, move k32)
-        if rc != WAIT_TIMEOUT_U32 || timeout_ms == 0u32 {
-            return .Done(rc)
+        slot_backoff_ns = SLOT_WAIT_INIT_NS
+        if apc_ready {
+            return .Done(win32_kernel32.WAIT_IO_COMPLETION)
         }
-        let sleep_ns = step_us * 1_000u64
+        if timeout_ms == 0u32 {
+            return .Done(WAIT_TIMEOUT_U32)
+        }
+        let need_short_poll = is_timer || has_wsa_events(h)
+        let sleep_ns = if need_short_poll { poll_step_ns } else { step_ns }
         if has_deadline {
             let now = std.sys.Clock.now()
             if now >= deadline_ns {
@@ -403,9 +1030,16 @@ priv fn wait_single_unlocked(
             }
             sleep_ns = std.num.min(sleep_ns, deadline_ns - now)
         }
-        sleep_brief_ns(sleep_ns)
-        if step_us < 500u64 {
-            step_us = std.num.min(step_us * 2u64, 500u64)
+        wait_sync_change(h, seen_seq, sleep_ns)
+        if load_sync_seq(h) != seen_seq {
+            step_ns = WAIT_FALLBACK_INIT_NS
+            poll_step_ns = WAIT_POLL_INIT_NS
+        } else if need_short_poll {
+            if poll_step_ns < WAIT_POLL_MAX_NS {
+                poll_step_ns = std.num.min(poll_step_ns * 2u64, WAIT_POLL_MAX_NS)
+            }
+        } else if step_ns < WAIT_FALLBACK_MAX_NS {
+            step_ns = std.num.min(step_ns * 2u64, WAIT_FALLBACK_MAX_NS)
         }
     }
 }
@@ -431,49 +1065,76 @@ priv fn wait_multiple_unlocked(
         }
         translated.push(th)
     }
+    let nt_tid = current_nt_tid_u64()
     let has_deadline = timeout_ms != INFINITE_MS
     let start_ns = if has_deadline && timeout_ms > 0u32 { std.sys.Clock.now() } else { 0u64 }
     let deadline_ns = std.u64.saturating_add(start_ns, std.u64.saturating_mul(timeout_ms.to_u64(), 1_000_000u64))
-    let step_us: u64 = 100u64
+    let step_ns = WAIT_FALLBACK_INIT_NS
+    let poll_step_ns = WAIT_POLL_INIT_NS
+    let slot_backoff_ns = SLOT_WAIT_INIT_NS
+    let scratch_va: u64 = 0u64
     loop {
         let abort = check_wait_abort(h)
         if !(abort is .None) {
             return wait_abort_result(abort)
         }
+        let seen_seq = load_sync_seq(h)
         poll_ws2_event_selects(h)
-        let .Some(k32) = take_slot_mt(h, SLOT_K32, h.k32) else {
-            return .Done(WAIT_FAILED_U32)
+        let apc_ready = if alertable != 0u32 {
+            let .Some(p) = check_current_thread_apc_inplace(h) else {
+                return .Done(WAIT_FAILED_U32)
+            }
+            p
+        } else {
+            false
         }
-        let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
-            put_slot_mt(h, SLOT_K32, h.k32, move k32)
-            return .Done(WAIT_FAILED_U32)
+        let nt_gen = load_slot_gen(h, SLOT_NT)
+        let probe: WaitProbe = if wait_all == 0u32 {
+            try_wait_multiple_any_borrowed(h, translated.view_of(), nt_tid)
+        } else {
+            .NeedNtCall
         }
-        let buf_va = std.sync.Shared.with_mutex(h.meta) { mut m =>
-            if m.wait_buf_va == 0u64 {
-                if (try port_guest_mem.vm_alloc(0u64, host_page_bytes(), port_guest_mem.PROT_RW, false)) is .Ok(va) {
-                    m.wait_buf_va = va
-                    m.wait_buf_len = host_page_bytes()
+        if probe is .NeedNtCall {
+            if scratch_va == 0u64 {
+                scratch_va = ensure_wait_scratch_va(h)
+                if scratch_va == 0u64 {
+                    win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+                    return .Done(WAIT_FAILED_U32)
                 }
             }
-            m.wait_buf_va
+            nt_gen = load_slot_gen(h, SLOT_NT)
+            probe = try_wait_multiple_nt_mut(h, translated.view_of(), wait_all, alertable, scratch_va)
         }
-        if buf_va == 0u64 {
-            put_slot_mt(h, SLOT_NT, h.nt, move nt)
-            put_slot_mt(h, SLOT_K32, h.k32, move k32)
-            return .Done(WAIT_FAILED_U32)
+        let is_timer = false
+        match probe {
+            .Ready(rc) => return .Done(rc)
+            .NtError(st) => {
+                set_last_error_from_ntstatus(st)
+                return .Done(WAIT_FAILED_U32)
+            }
+            .SlotBusy => {
+                if is_destroying(h) || load_slot_owner(h, SLOT_NT) == nt_tid {
+                    return .Done(WAIT_FAILED_U32)
+                }
+                wait_slot_wake(h, SLOT_NT, nt_gen, slot_backoff_ns)
+                if slot_backoff_ns < SLOT_WAIT_MAX_NS {
+                    slot_backoff_ns = std.num.min(slot_backoff_ns * 2u64, SLOT_WAIT_MAX_NS)
+                }
+                continue
+            }
+            .BusyTimer => is_timer = true
+            .Busy => {}
+            .NeedNtCall => {}
         }
-        for i in 0u64..count.to_u64() {
-            port_guest_mem.GuestMemSys.wr_u64(buf_va + i * 8u64, translated[i])
+        slot_backoff_ns = SLOT_WAIT_INIT_NS
+        if apc_ready {
+            return .Done(win32_kernel32.WAIT_IO_COMPLETION)
         }
-        let rc = provide { RunnerRuntimeClock } {
-            win32_kernel32.wait_for_multiple_objects_ex(mut k32, mut nt, count, buf_va, wait_all, 0u32, alertable)
+        if timeout_ms == 0u32 {
+            return .Done(WAIT_TIMEOUT_U32)
         }
-        put_slot_mt(h, SLOT_NT, h.nt, move nt)
-        put_slot_mt(h, SLOT_K32, h.k32, move k32)
-        if rc != WAIT_TIMEOUT_U32 || timeout_ms == 0u32 {
-            return .Done(rc)
-        }
-        let sleep_ns = step_us * 1_000u64
+        let need_short_poll = is_timer || has_wsa_events(h)
+        let sleep_ns = if need_short_poll { poll_step_ns } else { step_ns }
         if has_deadline {
             let now = std.sys.Clock.now()
             if now >= deadline_ns {
@@ -481,21 +1142,22 @@ priv fn wait_multiple_unlocked(
             }
             sleep_ns = std.num.min(sleep_ns, deadline_ns - now)
         }
-        sleep_brief_ns(sleep_ns)
-        if step_us < 500u64 {
-            step_us = std.num.min(step_us * 2u64, 500u64)
+        wait_sync_change(h, seen_seq, sleep_ns)
+        if load_sync_seq(h) != seen_seq {
+            step_ns = WAIT_FALLBACK_INIT_NS
+            poll_step_ns = WAIT_POLL_INIT_NS
+        } else if need_short_poll {
+            if poll_step_ns < WAIT_POLL_MAX_NS {
+                poll_step_ns = std.num.min(poll_step_ns * 2u64, WAIT_POLL_MAX_NS)
+            }
+        } else if step_ns < WAIT_FALLBACK_MAX_NS {
+            step_ns = std.num.min(step_ns * 2u64, WAIT_FALLBACK_MAX_NS)
         }
     }
 }
 
 priv fn has_current_thread_apc(h: RunnerHandle) -> bool needs { RunnerHostServices } {
-    let tid = win32_kernel32.get_current_thread_id()
-    if take_slot_mt(h, SLOT_K32, h.k32) is .Some(k32) {
-        let pending = win32_kernel32.has_pending_apc(k32, tid)
-        put_slot_mt(h, SLOT_K32, h.k32, move k32)
-        return pending
-    }
-    false
+    check_current_thread_apc_inplace(h) ?? false
 }
 
 priv fn sleep_unlocked(
@@ -518,10 +1180,11 @@ priv fn sleep_unlocked(
         if !(abort is .None) {
             return wait_abort_result(abort)
         }
+        let seen_seq = load_sync_seq(h)
         if alertable != 0u32 && has_current_thread_apc(h) {
             return .Done(win32_kernel32.WAIT_IO_COMPLETION)
         }
-        let slice_ns: u64 = 1_000_000u64
+        let slice_ns: u64 = WAIT_FALLBACK_MAX_NS
         if has_deadline {
             let now = std.sys.Clock.now()
             if now >= deadline_ns {
@@ -529,7 +1192,7 @@ priv fn sleep_unlocked(
             }
             slice_ns = std.num.min(slice_ns, deadline_ns - now)
         }
-        sleep_brief_ns(slice_ns)
+        wait_sync_change(h, seen_seq, slice_ns)
     }
 }
 
@@ -719,10 +1382,11 @@ priv fn dec_inflight(mut m: Map<u64, u64>, key: u64) {
 priv fn wait_tp_work_inflight(h: RunnerHandle, pwk: u64) {
     if pwk == 0u64 { return }
     loop {
-        let (cnt, exiting) = std.sync.Shared.with_mutex(h.meta) { mut m =>
-            (m.tp_work_inflight.get_cloned(pwk) ?? 0u64, m.process_exiting)
+        if is_process_exiting(h) { return }
+        let cnt = std.sync.Shared.with_mutex(h.meta) { mut m =>
+            m.tp_work_inflight.get_cloned(pwk) ?? 0u64
         }
-        if cnt == 0u64 || exiting { return }
+        if cnt == 0u64 { return }
         sleep_brief_ns(150_000u64)
     }
 }
@@ -730,10 +1394,11 @@ priv fn wait_tp_work_inflight(h: RunnerHandle, pwk: u64) {
 priv fn wait_tp_group_inflight(h: RunnerHandle, group: u64) {
     if group == 0u64 { return }
     loop {
-        let (cnt, exiting) = std.sync.Shared.with_mutex(h.meta) { mut m =>
-            (m.tp_group_inflight.get_cloned(group) ?? 0u64, m.process_exiting)
+        if is_process_exiting(h) { return }
+        let cnt = std.sync.Shared.with_mutex(h.meta) { mut m =>
+            m.tp_group_inflight.get_cloned(group) ?? 0u64
         }
-        if cnt == 0u64 || exiting { return }
+        if cnt == 0u64 { return }
         sleep_brief_ns(150_000u64)
     }
 }
@@ -920,7 +1585,7 @@ priv fn set_thread_sync_done(h: RunnerHandle, handle: u64, status: u8) {
 }
 
 priv fn open_guest_thread(h: RunnerHandle, tid: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
-    if tid == win32_kernel32.get_current_thread_id() || tid == 1u32 {
+    if tid == win32_kernel32.get_current_thread_id() {
         return win32_kernel32.CURRENT_THREAD_HANDLE
     }
     let found = std.sync.Shared.with_mutex(h.meta) { mut m =>
@@ -984,6 +1649,7 @@ priv fn close_thread_handle(h: RunnerHandle, th: u64) -> u32 needs { RunnerHostS
             let _ = win32_ntdll.nt_close(mut nt, de)
             if re != 0u64 { let _ = win32_ntdll.nt_close(mut nt, re) }
             put_slot_mt(h, SLOT_NT, h.nt, move nt)
+            notify_sync_change(h)
         }
     }
     1u32
@@ -1038,6 +1704,7 @@ priv fn resume_guest_thread(h: RunnerHandle, th: u64) -> u32 needs { RunnerHostS
         if take_slot_mt(h, SLOT_NT, h.nt) is .Some(nt) {
             let _ = win32_ntdll.nt_set_event(nt, resume_ev, 0u64)
             put_slot_mt(h, SLOT_NT, h.nt, move nt)
+            notify_sync_change(h)
         }
     }
     prev
@@ -1340,6 +2007,7 @@ priv fn finish_guest_thread(
             if exited_tid is .Some(t) {
                 win32_kernel32.unregister_snapshot_thread(mut k32, t)
                 win32_kernel32.clear_thread_apcs(mut k32, t)
+                win32_kernel32.clear_thread_priority(mut k32, t)
             }
             put_slot_mt(h, SLOT_K32, h.k32, move k32)
         }
@@ -1351,6 +2019,7 @@ priv fn finish_guest_thread(
             if re != 0u64 { let _ = win32_ntdll.nt_close(mut nt, re) }
         }
         put_slot_mt(h, SLOT_NT, h.nt, move nt)
+        notify_sync_change(h)
     }
 }
 

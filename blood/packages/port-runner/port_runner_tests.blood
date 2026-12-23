@@ -1967,3 +1967,305 @@ test "wave 3 CLI flags, removable mount prefix, CPU topology, PE32 skip, AOT str
         assert strike_out.stderr.contains("disabling disk AOT")
     }
 }
+
+priv fn make_test_runner_handle(
+    root: str,
+    cpu_count: u32,
+    interp_loops: bool,
+    limits: RunLimits,
+) -> (RunnerHandle, std.sync.Channel<SpawnMsg>) needs {
+    port_guest_mem.GuestMemSys,
+} fails {
+    win32_ntdll.NtdllError,
+    win32_crt.CrtError,
+    win32_com_shell.ComShellError,
+    port_mapper.MapperError,
+} {
+    let vfs_cfg = win32_rt_base.VfsConfig.new(root, "C:\\Game", .None)
+    let nt_cfg = win32_ntdll.NtdllConfig {
+        vfs: vfs_cfg
+        processor_count: cpu_count
+        physical_memory_bytes: win32_ntdll.DEFAULT_PHYSICAL_MEMORY_BYTES
+        initial_sync_bytes: win32_ntdll.DEFAULT_SYNC_REGION_BYTES
+        command_line: "C:\\Game\\test.exe"
+    }
+    let nt_state = win32_ntdll.NtdllState.new(move nt_cfg)?
+    let k32_state = win32_kernel32.Kernel32State.new(win32_kernel32.Kernel32Config.new("C:\\Game\\test.exe"))
+    let crt_state = win32_crt.CrtState.new(win32_crt.CrtConfig.new(["C:\\Game\\test.exe"], []))?
+    let com_state = win32_com_shell.ComShellState.new(win32_com_shell.ComShellConfig {
+        vfs: win32_rt_base.VfsConfig.new(root, "C:\\Game", .None)
+        module_image_path: "C:\\Game\\test.exe"
+    })?
+    let mcfg = port_mapper.MapperConfig.default()
+    mcfg.preload_core_builtins = false
+    let routing = port_manifest.manifest.GameManifest.new().routing_table([], .None)
+    let mapper = port_mapper.ImageMapper.new(move mcfg, move routing, win32_abi_core.DllRegistry.new())?
+    let meta = make_empty_meta(0u64, 0u64, 0u64, "C:\\Game", [], false, true, true, false, limits)
+    let spawn_ch: std.sync.Channel<SpawnMsg> = std.sync.Channel.new(0u64)
+    let spawn_tx = spawn_ch.sink()
+    let handle = RunnerHandle {
+        nt: std.sync.Shared.new_mutex(.Some(move nt_state))
+        k32: std.sync.Shared.new_mutex(.Some(move k32_state))
+        crt: std.sync.Shared.new_mutex(.Some(move crt_state))
+        crt_files: std.sync.Shared.new_mutex(new_crt_file_table())
+        winmm: std.sync.Shared.new_mutex(.Some(win32_winmm.WinmmState.new()))
+        uga: std.sync.Shared.new_mutex(.Some(win32_user_gdi_advapi.UserGdiAdvapiState.new()))
+        ws2: std.sync.Shared.new_mutex(.Some(win32_ws2.Ws2State.new()))
+        reg_state: std.sync.Shared.new_mutex(.Some(win32_registry.RegistryState.new()))
+        com: std.sync.Shared.new_mutex(.Some(move com_state))
+        ext: new_ext_states(.None)
+        jit_engines: std.sync.Shared.new_mutex(Map.new())
+        aot_table: x86_jit_exec.AotCodeTable.new()
+        aot_rt: std.sync.Shared.new_mutex(new_aot_runtime(false, false, false, 0u8, 0u8, false, false, false, Set.new(), .None, .None, .None))
+        mapper: std.sync.Shared.new_mutex(.Some(move mapper))
+        meta: std.sync.Shared.new_mutex(move meta)
+        atomics: new_runner_atomics(cpu_count, interp_loops, limits)
+        sync_wake: new_wake_cell()
+        slot_wakes: new_slot_wakes()
+        last_code_gen: std.sync.Shared.new_atomic(win32_ntdll.code_gen())
+        tls_alloc_mask_lo: std.sync.Shared.new_atomic(0u64)
+        spawn_tx: move spawn_tx
+    }
+    (move handle, move spawn_ch)
+}
+
+priv fn wait_event_worker_helper(
+    move h: RunnerHandle,
+    ev: u64,
+    move ready: std.sync.Shared<std.sync.Atomic<u64>>,
+    move done_ok: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { RunnerHostServices } {
+    defer close_runner_handle(move h)
+    defer std.sync.Shared.release_atomic(move ready)
+    defer std.sync.Shared.release_atomic(move done_ok)
+    provide { RunnerEventSignaler(share_runner_handle(h)) } {
+        std.sync.Shared.with(ready) { a => let _ = a.fetch_add(1u64, .SeqCst) }
+        if wait_single_unlocked(h, ev, 5_000u32, 0u32) == .Done(0u32) {
+            std.sync.Shared.with(done_ok) { a => let _ = a.fetch_add(1u64, .SeqCst) }
+        }
+    }
+}
+
+test "pinned static AOT v7 descriptor gates on STATIC_AOT_MOD_IS_PINNED with enter_off 0 and 4-byte blocks" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = port_guest_mem.vm_alloc(0u64, 0x4000u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 0x4000u64)).is_ok() }
+        let desc = page
+        let entries = page + 0x1000u64
+        let name_va = page + 0x2000u64
+        write_bounded_cstr(name_va, "pin.dll", 64u64)
+        let fake_code_base: u64 = 0xDEAD_0000_0000u64
+        let key = aot_format.AotKey.new(
+            [1u64, 2u64],
+            0x1_4000_0000u64,
+            0x2000u64,
+            0xABCDu64,
+            aot_format.KNOB_BIT_XMM_PIN,
+        )
+        port_guest_mem.GuestMemSys.zero(desc, factory_bundle.STATIC_AOT_DESC_SIZE)
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_MAGIC, factory_bundle.STATIC_AOT_DESC_MAGIC)
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_VERSION, factory_bundle.STATIC_AOT_DESC_VERSION)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_KNOBS, key.knobs)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_IMAGE_BASE, key.image_base)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_IMAGE_SIZE, key.image_size)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_IMAGE_HASH0, key.image_hash[0])
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_IMAGE_HASH1, key.image_hash[1])
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_CODE_BASE, fake_code_base)
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_CODE_LEN, 4u32)
+        // Leave enter_off == 0 (word 0 of PinnedStubBank) and set STATIC_AOT_MOD_IS_PINNED.
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_FLAGS, factory_bundle.STATIC_AOT_MOD_IS_PINNED)
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_EMITTED_BLOCKS, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_ENTRIES, entries)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_MODULE_NAME, name_va)
+        port_guest_mem.GuestMemSys.wr_u64(desc + factory_bundle.OFF_CODEGEN_HASH_LO, key.codegen_hash)
+        port_guest_mem.GuestMemSys.wr_u64(desc + factory_bundle.OFF_CODEGEN_HASH_HI, 0x99u64)
+
+        let f0 = (4u32 << factory_bundle.STATIC_AOT_ENTRY_GUEST_BYTES_SHIFT)
+            | (1u32 << factory_bundle.STATIC_AOT_ENTRY_INSNS_SHIFT)
+        port_guest_mem.GuestMemSys.wr_u32(entries + 0u64, 0x1000u32)
+        port_guest_mem.GuestMemSys.wr_u32(entries + 4u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(entries + 8u64, f0)
+
+        let .Some(items) = try_read_static_aot_desc_blocks(desc, "pin.dll", key, 0x99u64, []) else {
+            assert false
+            return
+        }
+        assert items.len() == 1u64
+        assert items[0].1.is_pinned
+        assert items[0].1.host_addr == fake_code_base
+        assert items[0].1.chain_addr == fake_code_base
+
+        // Clearing STATIC_AOT_MOD_IS_PINNED restores the 16-byte minimum so the 4-byte block is skipped.
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_FLAGS, 0u32)
+        let .Some(unpinned_items) = try_read_static_aot_desc_blocks(desc, "pin.dll", key, 0x99u64, []) else {
+            assert false
+            return
+        }
+        assert unpinned_items.is_empty()
+    }
+}
+
+test "maybe_reexec_preferred_base gates on opt-in, low range, static_exe_base, and retry cap" {
+    provide { port_guest_mem.GuestMemSys, OutputSink.Discard } {
+        let (pe_bytes, _) = build_synthetic_pe([0xC3u8], [], [])
+        assert maybe_reexec_preferred_base(pe_bytes.view_of(), false, .None, RunnerEnv { allow_base_reexec: true }, false).is_none()
+        assert maybe_reexec_preferred_base(pe_bytes.view_of(), true, .None, RunnerEnv { allow_base_reexec: false }, false).is_none()
+        assert maybe_reexec_preferred_base(pe_bytes.view_of(), true, .None, RunnerEnv { allow_base_reexec: true, no_base_retry: true }, false).is_none()
+        assert maybe_reexec_preferred_base(pe_bytes.view_of(), true, .Some(0x1_4000_0000u64), RunnerEnv { allow_base_reexec: true }, false).is_none()
+        // At 16 attempts, never re-execs even when the preferred window is occupied.
+        assert maybe_reexec_preferred_base(
+            pe_bytes.view_of(),
+            true,
+            .None,
+            RunnerEnv { allow_base_reexec: true, base_retry_attempt: PREFERRED_BASE_RETRY_MAX_ATTEMPTS },
+            false,
+        ).is_none()
+        // ImageBase >= 0x1_7F00_0000 is outside the low ASLR retry window.
+        let hi_pe = pe_bytes.clone()
+        wr64(mut hi_pe, 0x98u64 + 24u64, 0x1_8000_0000u64)
+        assert maybe_reexec_preferred_base(hi_pe.view_of(), true, .None, RunnerEnv { allow_base_reexec: true }, false).is_none()
+    }
+}
+
+test "wait_single_unlocked concurrent wakeup, slot handoff, open_guest_thread, and finish priority clear" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        OutputSink.Discard,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-convoy-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let now = std.sys.Clock.now()
+        let lim = RunLimits.new(.Some(1_000_000u64), .None, now)
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 32u32, true, lim)?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        assert runner_cpu_count(h) == 32u32
+        assert runner_interp_loops(h)
+
+        // Verify pinned JIT options default (pin_regs=true, lse2_tso=false) and fast-loop opt-in.
+        let pin_opts = x86_aot_cache.runner_aot_jit_opts()
+        assert pin_opts.pin_regs && !pin_opts.lse2_tso
+        let jst = make_runner_jit_state(false, 64u32)
+        provide { x86_jit_exec.JitRunnerLive(move jst) } {
+            let eng = make_runner_jit_engine(h, 0u64, 64u64)?
+            assert eng.is_fast_loops_enabled()
+            let _ = (try eng.destroy_jit()).is_ok()
+        }
+
+        // `open_guest_thread` must NOT return CURRENT_THREAD_HANDLE for tid == 1 when caller TID differs.
+        let cur_tid = win32_kernel32.get_current_thread_id()
+        assert open_guest_thread(h, cur_tid) == win32_kernel32.CURRENT_THREAD_HANDLE
+        if cur_tid != 1u32 {
+            assert open_guest_thread(h, 1u32) == 0u64
+        }
+
+        // Create a manual-reset event + a synthetic thread entry with a non-zero priority.
+        let .Some(k32) = take_slot_mt(h, SLOT_K32, h.k32) else { assert false; return }
+        let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
+            put_slot_mt(h, SLOT_K32, h.k32, move k32)
+            assert false
+            return
+        }
+        let ev = win32_kernel32.create_event_w(mut k32, mut nt, 0u64, 1u32, 0u32, 0u64)
+        let ev2 = win32_kernel32.create_event_w(mut k32, mut nt, 0u64, 1u32, 1u32, 0u64)
+        let done_ev = win32_kernel32.create_event_w(mut k32, mut nt, 0u64, 1u32, 0u32, 0u64)
+        let synth_th = THREAD_HANDLE_TAG | 0x42u64
+        let synth_tid: u32 = 999u32
+        win32_kernel32.register_thread_handle_tid(mut k32, synth_th, synth_tid)
+        assert win32_kernel32.set_thread_priority(mut k32, synth_th, 2i32) == 1u32
+        assert win32_kernel32.get_thread_priority(k32, synth_th) == 2i32
+        put_slot_mt(h, SLOT_NT, h.nt, move nt)
+        put_slot_mt(h, SLOT_K32, h.k32, move k32)
+
+        std.sync.Shared.with_mutex(h.meta) { mut m =>
+            m.threads.insert(synth_th, GuestThreadInfo {
+                done_event: done_ev
+                resume_event: 0u64
+                tid: synth_tid
+                suspend_count: 0u32
+                refcount: 1u32
+                exited: false
+                exit_code: STILL_ACTIVE_U32
+                closed: false
+                sync_done: 1u8
+            })
+        }
+        finish_guest_thread(h, synth_th, done_ev, 7u32)
+        // Re-check priority cleared back to default (0) even while `synth_th` stays open (refcount=1).
+        let .Some(k32_chk) = take_slot_mt(h, SLOT_K32, h.k32) else { assert false; return }
+        assert win32_kernel32.get_thread_priority(k32_chk, synth_th) == 0i32
+        put_slot_mt(h, SLOT_K32, h.k32, move k32_chk)
+
+        provide { RunnerEventSignaler(share_runner_handle(h)) } {
+            // Immediate timeout and `done_ev` already signaled.
+            assert wait_single_unlocked(h, ev, 0u32, 0u32) == .Done(WAIT_TIMEOUT_U32)
+            assert wait_single_unlocked(h, done_ev, 0u32, 0u32) == .Done(0u32)
+
+            // WaitAny (borrowed) and WaitAll (scratch page).
+            let hpage = port_guest_mem.vm_alloc(0u64, 0x1000u64, port_guest_mem.PROT_RW, false)?
+            defer { let _ = (try port_guest_mem.vm_free(hpage, 0x1000u64)).is_ok() }
+            port_guest_mem.GuestMemSys.wr_u64(hpage, ev)
+            port_guest_mem.GuestMemSys.wr_u64(hpage + 8u64, ev2)
+            assert wait_multiple_unlocked(h, 2u32, hpage, 0u32, 0u32, 0u32) == .Done(1u32)
+            assert wait_multiple_unlocked(h, 2u32, hpage, 1u32, 0u32, 0u32) == .Done(WAIT_TIMEOUT_U32)
+
+            // Same-thread re-entrancy when `SLOT_NT` is already taken fails fast (no deadlock).
+            let .Some(nt_held) = take_slot_mt(h, SLOT_NT, h.nt) else { assert false; return }
+            assert wait_single_unlocked(h, ev, 50u32, 0u32) == .Done(WAIT_FAILED_U32)
+            put_slot_mt(h, SLOT_NT, h.nt, move nt_held)
+        }
+
+        // 16 concurrent waiters wake cleanly after SLOT_NT is temporarily held and `ev` is signaled.
+        let n_waiters: u64 = 16u64
+        let ready = std.sync.Shared.new_atomic(0u64)
+        let done_ok = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move ready)
+        defer std.sync.Shared.release_atomic(move done_ok)
+        let h_mu = std.sync.Mutex.new(share_runner_handle(h))
+        defer close_runner_handle_mutex(move h_mu)
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0u64..n_waiters {
+                let t = fork {
+                    let wh = h_mu.with { inner => share_runner_handle(inner) }
+                    let r_sh = std.sync.Shared.share(ready)
+                    let d_sh = std.sync.Shared.share(done_ok)
+                    wait_event_worker_helper(move wh, ev, move r_sh, move d_sh)
+                }
+                tasks.push_linear(move t)
+            }
+            while (std.sync.Shared.with(ready) { a => a.load(.Acquire) }) < n_waiters {
+                sleep_brief_ns(100_000u64)
+            }
+            // Hold `SLOT_NT` briefly while waiters are active to exercise `.SlotBusy` handoff.
+            let .Some(nt_tmp) = take_slot_mt(h, SLOT_NT, h.nt) else { assert false; return }
+            sleep_brief_ns(2_000_000u64)
+            put_slot_mt(h, SLOT_NT, h.nt, move nt_tmp)
+            // Signal event and wake all parked waiters.
+            let .Some(nt_sig) = take_slot_mt(h, SLOT_NT, h.nt) else { assert false; return }
+            let _ = win32_kernel32.set_event(nt_sig, ev)
+            put_slot_mt(h, SLOT_NT, h.nt, move nt_sig)
+            notify_sync_change(h)
+            tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        }
+        assert std.sync.Shared.with(done_ok) { a => a.load(.Acquire) } == n_waiters
+    }
+}

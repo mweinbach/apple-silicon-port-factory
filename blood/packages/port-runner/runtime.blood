@@ -754,10 +754,7 @@ priv struct SharedMeta {
     // Tracked atexit callbacks so `exit`/`_cexit` can invoke them without holding `CrtState`.
     crt_atexit: Vec<u64>
     crt_atexit_ran: bool
-    // Multithreading & async threadpool state.
-    slot_owners: [u64; 9]
-    destroying: bool
-    process_exiting: bool
+    // Multithreading & async threadpool state (hot flags/owners/counts live in `RunnerAtomics`).
     thread_frames: Map<u64, ThreadFrame>
     eh_raise_ctx_vas: Map<u64, Vec<u64>>
     eh_unwind_pages: Map<u64, (u64, u64)>
@@ -779,7 +776,6 @@ priv struct SharedMeta {
     next_win_cmd_id: u64
     wsa_events: Map<u64, (u64, u32)>
     ws2_rcv_timeouts: Map<u64, u32>
-    cpu_count: u32
     steam_app_id: Option<u32>
     steam_env: Vec<(str, str)>
     fiber_contexts: Map<u64, FiberRegState>
@@ -823,6 +819,9 @@ priv linear struct RunnerHandle {
     aot_rt: std.sync.Shared<std.sync.Mutex<AotRuntime>>
     mapper: std.sync.Shared<std.sync.Mutex<Option<port_mapper.ImageMapper>>>
     meta: std.sync.Shared<std.sync.Mutex<SharedMeta>>
+    atomics: std.sync.Shared<RunnerAtomics>
+    sync_wake: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<std.sync.WaitFlag>>>>
+    slot_wakes: SlotWakes
     last_code_gen: std.sync.Shared<std.sync.Atomic<u64>>
     tls_alloc_mask_lo: std.sync.Shared<std.sync.Atomic<u64>>
     spawn_tx: std.sync.Sink<SpawnMsg>
@@ -845,6 +844,9 @@ priv fn RunnerHandle.share(h: RunnerHandle) -> RunnerHandle {
         aot_rt: std.sync.Shared.share(h.aot_rt)
         mapper: std.sync.Shared.share(h.mapper)
         meta: std.sync.Shared.share(h.meta)
+        atomics: std.sync.Shared.share(h.atomics)
+        sync_wake: std.sync.Shared.share(h.sync_wake)
+        slot_wakes: share_slot_wakes(h.slot_wakes)
         last_code_gen: std.sync.Shared.share(h.last_code_gen)
         tls_alloc_mask_lo: std.sync.Shared.share(h.tls_alloc_mask_lo)
         spawn_tx: std.sync.Sink.share(h.spawn_tx)
@@ -852,10 +854,13 @@ priv fn RunnerHandle.share(h: RunnerHandle) -> RunnerHandle {
 }
 
 priv fn RunnerHandle.close(move h: RunnerHandle) {
-    let RunnerHandle { nt, k32, crt, crt_files, winmm, uga, ws2, reg_state, com, ext, jit_engines, aot_table, aot_rt, mapper, meta, last_code_gen, tls_alloc_mask_lo, spawn_tx } = h
+    let RunnerHandle { nt, k32, crt, crt_files, winmm, uga, ws2, reg_state, com, ext, jit_engines, aot_table, aot_rt, mapper, meta, atomics, sync_wake, slot_wakes, last_code_gen, tls_alloc_mask_lo, spawn_tx } = h
     std.sync.Sink.release(move spawn_tx)
     std.sync.Shared.release_atomic(move tls_alloc_mask_lo)
     std.sync.Shared.release_atomic(move last_code_gen)
+    close_slot_wakes(move slot_wakes)
+    close_wake_cell(move sync_wake)
+    std.sync.Shared.release(move atomics)
     std.sync.Shared.release_mutex(move jit_engines)
     aot_table.destroy()
     std.sync.Shared.release_mutex(move aot_rt)
@@ -896,11 +901,8 @@ priv fn destroy_runner_state(
     win32_steam.SteamBridgeSys,
     win32_audio.CoreAudioSys,
 } {
-    // 0. Mark destroying so no helper spins on taken slots.
-    std.sync.Shared.with_mutex(h.meta) { mut m =>
-        m.destroying = true
-        m.process_exiting = true
-    }
+    // 0. Mark destroying and wake all waiters so no helper stays parked on taken slots.
+    mark_destroying(h)
     // 1. Ws2 first so async recvmsg pthreads join while Event slabs are still mapped.
     std.sync.Shared.with_mutex(h.ws2) { mut slot =>
         if std.mem.take(mut slot) is .Some(st) {
@@ -1010,11 +1012,24 @@ priv fn put_slot<T: std.Portable + std.Storable>(
     cell: view std.sync.Shared<std.sync.Mutex<Option<T>>>,
     move val: T,
 ) {
-    let box_val = std.sync.Shared.new_mutex(Option<T>.Some(move val))
+    let staged = std.sync.Mutex.new(Option<T>.Some(move val))
     std.sync.Shared.with_mutex(cell) { mut slot =>
-        slot = std.sync.Shared.with_mutex(box_val) { mut src => std.mem.take(mut src) }
+        slot = staged.with { mut src => std.mem.take(mut src) }
     }
-    std.sync.Shared.release_mutex(move box_val)
+    let _ = std.sync.Mutex.into_inner(move staged)
+}
+
+priv fn record_runner_steps_locked(h: RunnerHandle, mut m: SharedMeta, steps: u64) {
+    if steps == 0u64 { return }
+    m.limits.record_steps(steps)
+    store_steps_used(h, m.limits.steps_used)
+}
+
+priv fn record_runner_steps(h: RunnerHandle, steps: u64) {
+    if steps == 0u64 { return }
+    std.sync.Shared.with_mutex(h.meta) { mut m =>
+        record_runner_steps_locked(h, mut m, steps)
+    }
 }
 
 priv fn meta_is_verbose(h: RunnerHandle) -> bool {
@@ -1886,6 +1901,7 @@ priv layer RunnerEventSignaler(
                 let _ = win32_ntdll.nt_set_event(nt, h_event, 0u64)
             }
         }
+        notify_sync_change(h)
     }
 
     fn event_state_slot(h_event: u64) -> u64 {
@@ -1937,18 +1953,20 @@ priv layer RunnerModuleInfoHooks(
 
     fn add_ref(module_handle: u64) -> bool {
         std.sync.Shared.with_mutex(h.mapper) { mut slot =>
-            if slot is .Some(m) {
-                for i in 0u64..m.state.modules.len() {
-                    if m.state.modules[i].base == module_handle {
-                        let cur = m.state.modules[i].ref_count
-                        if !m.state.modules[i].pinned && cur != port_mapper.PINNED_REF_COUNT {
-                            m.state.modules[i].ref_count = std.num.min(cur + 1u32, port_mapper.PINNED_REF_COUNT - 1u32)
-                        }
-                        return true
+            let .Some(m) = std.mem.take(mut slot) else { return false }
+            let found = for i in 0u64..m.state.modules.len() {
+                if m.state.modules[i].base == module_handle {
+                    let cur = m.state.modules[i].ref_count
+                    if !m.state.modules[i].pinned && cur != port_mapper.PINNED_REF_COUNT {
+                        m.state.modules[i].ref_count = std.num.min(cur + 1u32, port_mapper.PINNED_REF_COUNT - 1u32)
                     }
+                    break true
                 }
+            } else {
+                false
             }
-            false
+            slot = .Some(move m)
+            found
         }
     }
 }
@@ -2254,8 +2272,9 @@ priv fn run_pending_init_entries(
                         maybe_apply_v8_jitless(h, mut cpu, ent.module_index, ent.base)
                     }
                     std.sync.Shared.with_mutex(h.mapper) { mut slot =>
-                        if slot is .Some(m) {
+                        if std.mem.take(mut slot) is .Some(m) {
                             let _ = (try m.mark_module_initialized(ent.module_index)).is_ok()
+                            slot = .Some(move m)
                         }
                     }
                 }
@@ -2438,16 +2457,19 @@ priv layer RunnerLoaderHooks(
             _ => eff_norm.clone()
         }
         let existing: Option<u64> = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
-            let .Some(m) = slot else { return .None }
+            let .Some(m) = std.mem.take(mut slot) else { return .None }
             let idx_opt: Option<u64> = match m.find_module_index(lookup_name) {
                 .Some(i) => .Some(i)
                 .None => m.find_module_index(base_name)
             }
-            if idx_opt is .Some(idx) {
+            let out: Option<u64> = if idx_opt is .Some(idx) {
                 bump_module_ref_count(mut m.state.modules[idx])
-                return .Some(m.state.modules[idx].base)
+                .Some(m.state.modules[idx].base)
+            } else {
+                .None
             }
-            .None
+            slot = .Some(move m)
+            out
         }
         if existing is .Some(b) {
             return b
@@ -2648,7 +2670,8 @@ priv layer RunnerLoaderHooks(
 
     fn unload_dll(module_handle: u64) fails { win32_ntdll.LoaderError } {
         let info_opt: Option<(u64, u32, str, str, bool, u64)> = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
-            let .Some(m) = slot else { return .None }
+            let .Some(m) = std.mem.take(mut slot) else { return .None }
+            let out: Option<(u64, u32, str, str, bool, u64)> = .None
             for i in 0u64..m.state.modules.len() {
                 if m.state.modules[i].base == module_handle {
                     let base_va = m.state.modules[i].base
@@ -2671,10 +2694,12 @@ priv layer RunnerLoaderHooks(
                             should_detach = true
                         }
                     }
-                    return .Some((base_va, sz_img, full_p, mod_n, should_detach, entry))
+                    out = .Some((base_va, sz_img, full_p, mod_n, should_detach, entry))
+                    break
                 }
             }
-            .None
+            slot = .Some(move m)
+            out
         }
         let .Some(info) = move info_opt else {
             fail .DllNotFound
@@ -2910,6 +2935,18 @@ priv fn dispatch_ntdll_call(
     }
     let outcome = win32_ntdll.dispatch_ntdll_by_id(mut nt, id, args)
     put_slot_mt(h, SLOT_NT, h.nt, move nt)
+    if id == win32_ntdll.EXP_NT_SET_EVENT
+        || id == win32_ntdll.EXP_NT_RESET_EVENT
+        || id == win32_ntdll.EXP_NT_CLEAR_EVENT
+        || id == win32_ntdll.EXP_NT_PULSE_EVENT
+        || id == win32_ntdll.EXP_NT_RELEASE_MUTANT
+        || id == win32_ntdll.EXP_NT_RELEASE_SEMAPHORE
+        || id == win32_ntdll.EXP_NT_SET_TIMER
+        || id == win32_ntdll.EXP_NT_CANCEL_TIMER
+        || id == win32_ntdll.EXP_NT_CLOSE
+    {
+        notify_sync_change(h)
+    }
     match outcome {
         .Return(v) => .Continue { rax: v.to_u64() }
         .Return64(v) => .Continue { rax: v }
@@ -3482,24 +3519,22 @@ priv fn dispatch_kernel32_call(
         || id == win32_kernel32.EXP_PULSE_EVENT
         || id == win32_kernel32.EXP_RELEASE_MUTEX
         || id == win32_kernel32.EXP_RELEASE_SEMAPHORE
-        || id == win32_kernel32.EXP_CLOSE_HANDLE
+    {
+        let .Some(rc) = dispatch_k32_nt_sync_inplace(h, id, args) else {
+            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 nt-op #$id" })
+        }
+        notify_sync_change(h)
+        return .Continue { rax: rc.to_u64() }
+    }
+    if id == win32_kernel32.EXP_CLOSE_HANDLE
         || id == win32_kernel32.EXP_EXIT_PROCESS
         || id == win32_kernel32.EXP_TERMINATE_PROCESS
     {
         let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
             return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 nt-op #$id" })
         }
-        let res: DispatchAction = if id == win32_kernel32.EXP_SET_EVENT {
-            .Continue { rax: win32_kernel32.set_event(nt, args.arg(0u64)).to_u64() }
-        } else if id == win32_kernel32.EXP_RESET_EVENT {
-            .Continue { rax: win32_kernel32.reset_event(nt, args.arg(0u64)).to_u64() }
-        } else if id == win32_kernel32.EXP_PULSE_EVENT {
-            .Continue { rax: win32_kernel32.pulse_event(nt, args.arg(0u64)).to_u64() }
-        } else if id == win32_kernel32.EXP_RELEASE_MUTEX {
-            .Continue { rax: win32_kernel32.release_mutex(nt, args.arg(0u64)).to_u64() }
-        } else if id == win32_kernel32.EXP_RELEASE_SEMAPHORE {
-            .Continue { rax: win32_kernel32.release_semaphore(nt, args.arg(0u64), args.i32(1u64), args.arg(2u64)).to_u64() }
-        } else if id == win32_kernel32.EXP_CLOSE_HANDLE {
+        let closed_nt = false
+        let res: DispatchAction = if id == win32_kernel32.EXP_CLOSE_HANDLE {
             let hobj = args.arg(0u64)
             if win32_kernel32.is_k32_owned_handle(hobj) {
                 put_slot_mt(h, SLOT_NT, h.nt, move nt)
@@ -3510,6 +3545,7 @@ priv fn dispatch_kernel32_call(
                 put_slot_mt(h, SLOT_K32, h.k32, move k32)
                 return .Continue { rax: ok }
             }
+            closed_nt = true
             .Continue { rax: win32_kernel32.close_handle(mut nt, hobj).to_u64() }
         } else if id == win32_kernel32.EXP_EXIT_PROCESS {
             let code = args.u32(0u64)
@@ -3528,6 +3564,9 @@ priv fn dispatch_kernel32_call(
             }
         }
         put_slot_mt(h, SLOT_NT, h.nt, move nt)
+        if closed_nt {
+            notify_sync_change(h)
+        }
         return res
     }
 
@@ -3717,6 +3756,13 @@ priv fn dispatch_kernel32_call(
     }
     put_slot_mt(h, SLOT_NT, h.nt, move nt)
     put_slot_mt(h, SLOT_K32, h.k32, move k32)
+    if id == win32_kernel32.EXP_QUEUE_USER_APC
+        || id == win32_kernel32.EXP_SIGNAL_OBJECT_AND_WAIT
+        || id == win32_kernel32.EXP_SET_WAITABLE_TIMER
+        || id == win32_kernel32.EXP_CANCEL_WAITABLE_TIMER
+    {
+        notify_sync_change(h)
+    }
     if id == win32_kernel32.EXP_TLS_SET_VALUE {
         if outcome is .Return64(ok) && ok != 0u64 {
             let cur_teb = win32_rt_base.tls_get_teb()
@@ -4821,14 +4867,14 @@ priv fn take_jit_engine(h: RunnerHandle) -> Option<RunnerJitSlot> needs { port_g
 
 priv fn put_jit_slot(h: RunnerHandle, move slot: RunnerJitSlot) needs { port_guest_mem.GuestMemSys } {
     let tid = current_jit_tid()
-    let box_slot = std.sync.Shared.new_mutex(Option<RunnerJitSlot>.Some(move slot))
+    let staged = std.sync.Mutex.new(Option<RunnerJitSlot>.Some(move slot))
     std.sync.Shared.with_mutex(h.jit_engines) { mut tbl =>
-        let got = std.sync.Shared.with_mutex(box_slot) { mut b => std.mem.take(mut b) }
+        let got = staged.with { mut b => std.mem.take(mut b) }
         if got is .Some(s) {
             tbl.insert(tid, move s)
         }
     }
-    std.sync.Shared.release_mutex(move box_slot)
+    let _ = std.sync.Mutex.into_inner(move staged)
 }
 
 priv fn put_jit_engine(h: RunnerHandle, move eng: x86_exec.ExecEngine) needs { port_guest_mem.GuestMemSys } {
@@ -4850,7 +4896,7 @@ priv fn make_runner_jit_state(
     ic_cap: u32,
 ) -> x86_jit_exec.JitExecState needs { port_guest_mem.GuestMemSys } {
     let run_cfg = x86_jit.JitRunConfig.default()
-    run_cfg.opts = x86_jit.JitOptions.new_tuned()
+    run_cfg.opts = x86_aot_cache.runner_aot_jit_opts()
     let has_afp = (port_guest_mem.cpu_features() & port_guest_mem.CPU_FEAT_AFP) != 0u32
     let cfg = x86_jit_exec.JitExecConfig {
         run: run_cfg
@@ -4871,8 +4917,9 @@ priv fn make_runner_jit_engine(
     decode_cap: u64,
 ) -> x86_exec.ExecEngine needs { port_guest_mem.GuestMemSys, x86_exec.JitRunner } fails { x86_exec.ExecError } {
     let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+    eng.enable_fast_loops(runner_interp_loops(h))
     eng.cache = x86_exec.DecodeCache.with_capacity(decode_cap)
-    let cpu_count = std.sync.Shared.with_mutex(h.meta) { mut m => m.cpu_count }
+    let cpu_count = runner_cpu_count(h)
     let eng_ictx = x86_interp.InterpCtx.with_segments(teb_va, 0u64)
     eng_ictx.tso = true
     eng_ictx.features = runner_cpuid_features()
@@ -5716,7 +5763,7 @@ priv fn run_guest_call_jit(
     defer {
         if pending_steps > 0u64 || pending_calls > 0u64 {
             std.sync.Shared.with_mutex(h.meta) { mut m =>
-                if pending_steps > 0u64 { m.limits.record_steps(pending_steps) }
+                if pending_steps > 0u64 { record_runner_steps_locked(h, mut m, pending_steps) }
                 m.host_calls += pending_calls
             }
         }
@@ -5888,15 +5935,15 @@ priv fn run_guest_call_jit(
                     return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "jit error: $msg" })
                 }
                 .Ok(.Returned { rax, steps, .. }) => {
-                    std.sync.Shared.with_mutex(h.meta) { mut m => m.limits.record_steps(steps) }
+                    record_runner_steps(h, steps)
                     return .Returned { rax }
                 }
                 .Ok(.StepLimit { steps, .. }) => {
-                    std.sync.Shared.with_mutex(h.meta) { mut m => m.limits.record_steps(steps) }
+                    record_runner_steps(h, steps)
                     continue
                 }
                 .Ok(.Exited { code, steps }) => {
-                    std.sync.Shared.with_mutex(h.meta) { mut m => m.limits.record_steps(steps) }
+                    record_runner_steps(h, steps)
                     if code == JIT_HOST_CALL_STOP_CODE && hc_opt is .Some(hc) {
                         if std.mem.take(mut held_slot) is .Some(s) {
                             put_jit_slot(h, move s)
@@ -5909,7 +5956,7 @@ priv fn run_guest_call_jit(
                     return .Stopped(.Exit { code, reason: "jit_exit($code)" })
                 }
                 .Ok(.Unimplemented { rip, mnemonic, steps }) => {
-                    std.sync.Shared.with_mutex(h.meta) { mut m => m.limits.record_steps(steps) }
+                    record_runner_steps(h, steps)
                     if is_fastfail_at_rip(rip, mnemonic) {
                         release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
                         let ff_args: [u64; 15] = [0u64; 15]
@@ -5931,32 +5978,32 @@ priv fn run_guest_call_jit(
                     return .Stopped(.Fault { exit_code: EXIT_UNIMPL, reason: "UNIMPL_OP $mn_name at $sym" })
                 }
                 .Ok(.DecodeError { rip, err, steps }) => {
-                    std.sync.Shared.with_mutex(h.meta) { mut m => m.limits.record_steps(steps) }
+                    record_runner_steps(h, steps)
                     let msg = format_decode_err_value(rip, err)
                     emit_stderr_line("UNIMPL_OP $msg")
                     return .Stopped(.Fault { exit_code: EXIT_UNIMPL, reason: "UNIMPL_OP $msg" })
                 }
                 .Ok(.Syscall { num, rip, steps, .. }) => {
-                    std.sync.Shared.with_mutex(h.meta) { mut m => m.limits.record_steps(steps) }
+                    record_runner_steps(h, steps)
                     let sym = symbolize_addr(h, rip)
                     let num_hex = win32_abi_core.format_hex_u64(num)
                     emit_stderr_line("UNIMPLEMENTED syscall num=$num_hex rip=$sym")
                     return .Stopped(.Fault { exit_code: EXIT_UNIMPL, reason: "UNIMPLEMENTED syscall $num_hex" })
                 }
                 .Ok(.Breakpoint { rip, steps }) => {
-                    std.sync.Shared.with_mutex(h.meta) { mut m => m.limits.record_steps(steps) }
+                    record_runner_steps(h, steps)
                     let sym = symbolize_addr(h, rip)
                     emit_stderr_line("FAULT EXCEPTION_BREAKPOINT rip=$sym")
                     return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_BREAKPOINT at $sym" })
                 }
                 .Ok(.Ud2 { rip, steps }) => {
-                    std.sync.Shared.with_mutex(h.meta) { mut m => m.limits.record_steps(steps) }
+                    record_runner_steps(h, steps)
                     let sym = symbolize_addr(h, rip)
                     emit_stderr_line("FAULT EXCEPTION_ILLEGAL_INSTRUCTION (ud2) rip=$sym")
                     return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_ILLEGAL_INSTRUCTION at $sym" })
                 }
                 .Ok(.Fault { status, addr, rip, steps }) => {
-                    std.sync.Shared.with_mutex(h.meta) { mut m => m.limits.record_steps(steps) }
+                    record_runner_steps(h, steps)
                     let sym = symbolize_addr(h, rip)
                     let st_hex = win32_abi_core.format_hex_u64(status.to_u64())
                     let addr_hex = win32_abi_core.format_hex_u64(addr)
@@ -5964,13 +6011,13 @@ priv fn run_guest_call_jit(
                     return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "FAULT $st_hex at $sym" })
                 }
                 .Ok(.Unwound { code, steps }) => {
-                    std.sync.Shared.with_mutex(h.meta) { mut m => m.limits.record_steps(steps) }
+                    record_runner_steps(h, steps)
                     return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "unwound($code)" })
                 }
             }
         }
 
-        let jit_cpu_count = std.sync.Shared.with_mutex(h.meta) { mut m => m.cpu_count }
+        let jit_cpu_count = runner_cpu_count(h)
         let ictx = x86_interp.InterpCtx.with_segments(teb, 0u64).with_return_sentinel(sentinel)
         ictx.tso = true
         ictx.features = runner_cpuid_features()
@@ -6050,7 +6097,7 @@ priv fn run_guest_call_jit(
                             }
                             if pending_calls >= 4096u64 || stats.steps >= rem {
                                 std.sync.Shared.with_mutex(h.meta) { mut m =>
-                                    m.limits.record_steps(pending_steps)
+                                    record_runner_steps_locked(h, mut m, pending_steps)
                                     m.host_calls += pending_calls
                                 }
                                 pending_steps = 0u64
@@ -6077,7 +6124,7 @@ priv fn run_guest_call_jit(
             }
             if pending_steps > 0u64 || pending_calls > 0u64 {
                 std.sync.Shared.with_mutex(h.meta) { mut m =>
-                    if pending_steps > 0u64 { m.limits.record_steps(pending_steps) }
+                    if pending_steps > 0u64 { record_runner_steps_locked(h, mut m, pending_steps) }
                     m.host_calls += pending_calls
                 }
                 pending_steps = 0u64
@@ -6088,7 +6135,7 @@ priv fn run_guest_call_jit(
 
         match burst {
             .NullRip { stats } => {
-                std.sync.Shared.with_mutex(h.meta) { mut m => m.limits.record_steps(stats.steps) }
+                record_runner_steps(h, stats.steps)
                 release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
                 let ea: [u64; 15] = [0u64; 15]
                 ea[0] = 8u64 // EXCEPTION_EXECUTE_FAULT
@@ -6101,13 +6148,13 @@ priv fn run_guest_call_jit(
                 return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_ACCESS_VIOLATION at 0x0" })
             }
             .DecodeErr { rip, err, stats } => {
-                std.sync.Shared.with_mutex(h.meta) { mut m => m.limits.record_steps(stats.steps) }
+                record_runner_steps(h, stats.steps)
                 let msg = format_decode_err_value(rip, err)
                 emit_stderr_line("UNIMPL_OP $msg")
                 return .Stopped(.Fault { exit_code: EXIT_UNIMPL, reason: "UNIMPL_OP $msg" })
             }
             .MemFault { rip, err, stats } => {
-                std.sync.Shared.with_mutex(h.meta) { mut m => m.limits.record_steps(stats.steps) }
+                record_runner_steps(h, stats.steps)
                 let sym = symbolize_addr(h, rip)
                 let rax_h = win32_abi_core.format_hex_u64(cpu.gpr[x86_cpu.GPR_RAX])
                 let rcx_h = win32_abi_core.format_hex_u64(cpu.gpr[x86_cpu.GPR_RCX])
@@ -6117,13 +6164,13 @@ priv fn run_guest_call_jit(
                 return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_ACCESS_VIOLATION at $sym" })
             }
             .Error { err, stats } => {
-                std.sync.Shared.with_mutex(h.meta) { mut m => m.limits.record_steps(stats.steps) }
+                record_runner_steps(h, stats.steps)
                 let msg = err.to_string()
                 emit_stderr_line("error: JIT burst failed: $msg")
                 return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "jit error: $msg" })
             }
             .Stopped { stop, call_rip, stats } => {
-                std.sync.Shared.with_mutex(h.meta) { mut m => m.limits.record_steps(stats.steps) }
+                record_runner_steps(h, stats.steps)
                 match stop {
                     .Step | .StepLimit => continue
                     .Returned => {
@@ -6655,7 +6702,7 @@ priv fn run_guest_call(
     let consec_faults: u32 = 0u32
     defer {
         if pending_steps > 0u64 {
-            std.sync.Shared.with_mutex(h.meta) { mut m => m.limits.record_steps(pending_steps) }
+            record_runner_steps(h, pending_steps)
         }
         if attached_x87 && cpu.jx.x87_state == coproc_x87 {
             cpu.jx.x87_state = 0u64
@@ -6684,9 +6731,9 @@ priv fn run_guest_call(
         // hook buffer publication, and KUSER refresh decision into 1 `h.meta` lock.
         let (exiting, burst_cap, tripped, hook_ptr, hook_len, kuser_refresh) = std.sync.Shared.with_mutex(h.meta) { mut m =>
             if flush_steps > 0u64 {
-                m.limits.record_steps(flush_steps)
+                record_runner_steps_locked(h, mut m, flush_steps)
             }
-            if is_worker && m.process_exiting {
+            if is_worker && is_process_exiting(h) {
                 return (true, 0u64, LimitTripped.None, 0u64, 0u64, Option<(u64, u64)>.None)
             }
             match m.thread_frames.get_cloned(os_tid) {
@@ -6732,7 +6779,7 @@ priv fn run_guest_call(
             }
         }
 
-        let burst_cpu_count = std.sync.Shared.with_mutex(h.meta) { mut m => m.cpu_count }
+        let burst_cpu_count = runner_cpu_count(h)
         let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
         port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_MODE, PKT_MODE_BURST)
         port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_GS_BASE, teb)
@@ -7035,9 +7082,6 @@ priv fn make_empty_meta(
         unimpl_logged: Set.new()
         crt_atexit: []
         crt_atexit_ran: false
-        slot_owners: [0u64; 9]
-        destroying: false
-        process_exiting: false
         thread_frames: Map.new()
         eh_raise_ctx_vas: Map.new()
         eh_unwind_pages: Map.new()
@@ -7059,7 +7103,6 @@ priv fn make_empty_meta(
         next_win_cmd_id: 1u64
         wsa_events: Map.new()
         ws2_rcv_timeouts: Map.new()
-        cpu_count: win32_ntdll.DEFAULT_PROCESSOR_COUNT
         steam_app_id: .None
         steam_env: []
         fiber_contexts: Map.new()
@@ -7171,6 +7214,58 @@ priv fn execute_mapped_guest(
             .Fault { exit_code, reason } => (exit_code, reason)
             .Unwind { .. } => (EXIT_FAULT, "unhandled unwind")
             .None => (EXIT_OK, "ok")
+        }
+    }
+}
+
+priv const PREFERRED_BASE_RETRY_MIN: u64 = 0x1_0000_0000u64
+priv const PREFERRED_BASE_RETRY_LIMIT: u64 = 0x1_7F00_0000u64
+priv const PREFERRED_BASE_RETRY_MAX_ATTEMPTS: u32 = 16u32
+
+/// Re-execute the standalone runner (up to 16 attempts via `PORT_BASE_RETRY_ATTEMPT`)
+/// when the manifest sets `preferred_base_retry = true`, the PE32+ preferred window
+/// lies below `0x1_7F00_0000`, and an exact `PROT_NONE` probe fails.
+priv fn maybe_reexec_preferred_base(
+    pe_bytes: [u8],
+    want_retry: bool,
+    static_exe_base: Option<u64>,
+    env: RunnerEnv,
+    verbose: bool,
+) -> Option<RunOutput> needs { port_guest_mem.GuestMemSys, OutputSink } {
+    if !want_retry || !env.allow_base_reexec || env.no_base_retry {
+        return .None
+    }
+    if static_exe_base is .Some(b) && b != 0u64 {
+        return .None
+    }
+    let .Ok(pe) = try pe_image.Pe.parse(pe_bytes) else {
+        return .None
+    }
+    let pref_base = pe.headers.image_base
+    let pref_size = pe.headers.size_of_image.to_u64()
+    if pref_base < PREFERRED_BASE_RETRY_MIN
+        || pref_base >= PREFERRED_BASE_RETRY_LIMIT
+        || pref_size == 0u64
+        || pref_size > PREFERRED_BASE_RETRY_LIMIT - pref_base
+    {
+        return .None
+    }
+    if port_guest_mem.can_reserve_exact(pref_base, pref_size) {
+        return .None
+    }
+    let base_hex = win32_abi_core.format_hex_u64(pref_base)
+    let size_hex = win32_abi_core.format_hex_u64(pref_size)
+    if env.base_retry_attempt >= PREFERRED_BASE_RETRY_MAX_ATTEMPTS {
+        emit_stderr_line("warning: preferred base $base_hex+$size_hex still occupied after $PREFERRED_BASE_RETRY_MAX_ATTEMPTS ASLR retries; continuing with relocated base")
+        return .None
+    }
+    let next = env.base_retry_attempt + 1u32
+    log_verbose(verbose, "preferred base $base_hex+$size_hex occupied; re-execing ($next/$PREFERRED_BASE_RETRY_MAX_ATTEMPTS)")
+    match (try port_guest_mem.reexec_self(next)) {
+        .Ok(_) => .Some(RunOutput.with_code(EXIT_ERROR, "preferred base re-exec returned"))
+        .Err(e) => {
+            emit_stderr_line("error: preferred base re-exec failed: $e")
+            .Some(RunOutput.with_code(EXIT_ERROR, "preferred base re-exec failed"))
         }
     }
 }
@@ -7382,6 +7477,15 @@ pub fn run_config(
         emit_stderr_line("warning: skipping non-PE32+ image '$pe_path' (magic=$mag_h, machine=$mach_h)")
         emit_stdout("SKIPPED: PE32 (32-bit) image ($pe_path)\n")
         return RunOutput.with_code(EXIT_OK, "skipped non-PE32+")
+    }
+    let want_base_retry = match target_opt {
+        .Some(t) => t.manifest.preferred_base_retry ?? false
+        .None => false
+    }
+    if !(cfg.no_run && cfg.ops_report) {
+        if maybe_reexec_preferred_base(pe_bytes.view_of(), want_base_retry, cfg.static_exe_base, env, verbose) is .Some(out) {
+            return out
+        }
     }
     if !offline_aot_mode {
         materialize_core_system32_pes(drive_c, verbose)
@@ -7764,7 +7868,6 @@ pub fn run_config(
     meta.aot_enabled = aot_enabled
     meta.aot_only = aot_only
     meta.aot_mode = aot_mode
-    meta.cpu_count = eff_cpus
     meta.steam_app_id = match target_opt {
         .Some(t) => match t.manifest.steam_app_id {
             .Some(raw) => {
@@ -7844,6 +7947,9 @@ pub fn run_config(
         aot_rt: std.sync.Shared.new_mutex(move aot_rt_init)
         mapper: std.sync.Shared.new_mutex(.Some(move mapper))
         meta: std.sync.Shared.new_mutex(move meta)
+        atomics: new_runner_atomics(eff_cpus, env.interp_loops, limits)
+        sync_wake: new_wake_cell()
+        slot_wakes: new_slot_wakes()
         last_code_gen: std.sync.Shared.new_atomic(win32_ntdll.code_gen())
         tls_alloc_mask_lo: std.sync.Shared.new_atomic(0u64)
         spawn_tx: move spawn_tx
