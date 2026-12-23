@@ -1,0 +1,852 @@
+/// Shared PSO recipe manifest writer (`records.p2m` + `blobs/`), directory
+/// discovery, per-game manifest scoping, prewarmed-ledger helpers, and the
+/// backend-neutral hook registry for portable graphics APIs (`sm13-metal`,
+/// `opengl-metal`, `vulkan-metal`).
+namespace metal_core.recipes
+
+/// Re-exported filename (`"records.p2m"`).
+pub const RECORDS_FILE: str = pso_manifest.RECORDS_FILE
+
+// Note: reuse `pso_manifest.ExpectedCacheKey` and `pso_manifest.PsoRecipe` directly.
+
+priv const MAX_RECORDS_BYTES: u64 = 256u64 << 20
+priv const MAX_BLOB_BYTES: u64 = 128u64 << 20
+
+// ---------------------------------------------------------------------------
+// Portable backend hook registry (SM1-3, OpenGL, Vulkan)
+// ---------------------------------------------------------------------------
+
+/// Registration record for `sm13-metal` portable PSO replay hooks.
+/// Because Blood `0.0.19` rejects storing `fn` pointers inside cross-thread
+/// `Shared`/`Mutex` globals, effectful replay dispatch uses `Sm13RecipeHooks`
+/// services while `Sm13Hooks` records process-wide registration metadata.
+@derive(Copy, Eq, Show)
+pub struct Sm13Hooks {
+    pub abi_version: u32
+    pub replay_tag: u64
+}
+
+/// Registration record for `opengl-metal` portable PSO replay hooks.
+@derive(Copy, Eq, Show)
+pub struct OpenGlHooks {
+    pub abi_version: u32
+    pub replay_tag: u64
+}
+
+/// Registration record for `vulkan-metal` portable PSO replay hooks.
+@derive(Copy, Eq, Show)
+pub struct VulkanHooks {
+    pub abi_version: u32
+    pub replay_tag: u64
+}
+
+/// Scoped Blood service interface for `sm13-metal` recipe key/replay hooks.
+pub service Sm13RecipeHooks default Sm13RecipeHooks.Unregistered {
+    fn expected_key(recipe: pso_manifest.Sm13Recipe, key: shader_types.Hash128) -> shader_types.Hash128 fails { metal_core.CoreError }
+    fn replay(cache: metal_core.pipeline.PipelineCache, recipe: pso_manifest.Sm13Recipe, key: shader_types.Hash128) fails { metal_core.CoreError }
+    fn replay_stage(shader: shader_types.CompiledShader) fails { metal_core.CoreError }
+}
+
+pub layer Sm13RecipeHooks.Unregistered: Sm13RecipeHooks {
+    fn expected_key(_recipe: pso_manifest.Sm13Recipe, _key: shader_types.Hash128) -> shader_types.Hash128 fails { metal_core.CoreError } {
+        fail .NotRegistered { message: "sm13-metal PSO hooks are not registered" }
+    }
+    fn replay(_cache: metal_core.pipeline.PipelineCache, _recipe: pso_manifest.Sm13Recipe, _key: shader_types.Hash128) fails { metal_core.CoreError } {
+        fail .NotRegistered { message: "sm13-metal PSO hooks are not registered" }
+    }
+    fn replay_stage(_shader: shader_types.CompiledShader) fails { metal_core.CoreError } {
+        fail .NotRegistered { message: "sm13-metal PSO hooks are not registered" }
+    }
+}
+
+/// Scoped Blood service interface for `opengl-metal` recipe key/replay hooks.
+pub service OpenGlRecipeHooks default OpenGlRecipeHooks.Unregistered {
+    fn pipeline_key(stages: [shader_types.CompiledShader]) -> shader_types.Hash128 fails { metal_core.CoreError }
+    fn replay(cache: metal_core.pipeline.PipelineCache, recipe: pso_manifest.OpenGlRecipe, stages: [shader_types.CompiledShader]) fails { metal_core.CoreError }
+}
+
+pub layer OpenGlRecipeHooks.Unregistered: OpenGlRecipeHooks {
+    fn pipeline_key(_stages: [shader_types.CompiledShader]) -> shader_types.Hash128 fails { metal_core.CoreError } {
+        fail .NotRegistered { message: "opengl-metal PSO hooks are not registered" }
+    }
+    fn replay(_cache: metal_core.pipeline.PipelineCache, _recipe: pso_manifest.OpenGlRecipe, _stages: [shader_types.CompiledShader]) fails { metal_core.CoreError } {
+        fail .NotRegistered { message: "opengl-metal PSO hooks are not registered" }
+    }
+}
+
+/// Scoped Blood service interface for `vulkan-metal` recipe key/replay hooks.
+pub service VulkanRecipeHooks default VulkanRecipeHooks.Unregistered {
+    fn expected_key(recipe: pso_manifest.VulkanRecipe, stages: [shader_types.CompiledShader]) -> Vec<pso_manifest.ExpectedCacheKey> fails { metal_core.CoreError }
+    fn replay(cache: metal_core.pipeline.PipelineCache, recipe: pso_manifest.VulkanRecipe, stages: [shader_types.CompiledShader]) fails { metal_core.CoreError }
+}
+
+pub layer VulkanRecipeHooks.Unregistered: VulkanRecipeHooks {
+    fn expected_key(_recipe: pso_manifest.VulkanRecipe, _stages: [shader_types.CompiledShader]) -> Vec<pso_manifest.ExpectedCacheKey> fails { metal_core.CoreError } {
+        fail .NotRegistered { message: "vulkan-metal PSO hooks are not registered" }
+    }
+    fn replay(_cache: metal_core.pipeline.PipelineCache, _recipe: pso_manifest.VulkanRecipe, _stages: [shader_types.CompiledShader]) fails { metal_core.CoreError } {
+        fail .NotRegistered { message: "vulkan-metal PSO hooks are not registered" }
+    }
+}
+
+struct RecipesGlobalsInner {
+    sm13: Option<Sm13Hooks>
+    opengl: Option<OpenGlHooks>
+    vulkan: Option<VulkanHooks>
+    auto_scoped_pso: bool
+    auto_scoped_shader: bool
+    scoped_pso_dir: Option<str>
+    scoped_shader_dir: Option<str>
+    writer_initialized: bool
+    writer: Option<RecipeWriter>
+}
+
+priv fn recipes_globals() -> Shared<Mutex<RecipesGlobalsInner>> needs { port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let opt = metal_core.get_or_init_shared_slot<Mutex<RecipesGlobalsInner>>(
+        metal_core.SLOT_RECIPES,
+        { => Shared.new_mutex(RecipesGlobalsInner {
+            sm13: .None
+            opengl: .None
+            vulkan: .None
+            auto_scoped_pso: false
+            auto_scoped_shader: false
+            scoped_pso_dir: .None
+            scoped_shader_dir: .None
+            writer_initialized: false
+            writer: .None
+        }) },
+        { move s => Shared.release_mutex(move s) },
+    )
+    match opt {
+        .Some(s) => s
+        .None => fail .Failed { message: "failed to allocate recipes globals slot" }
+    }
+}
+
+pub fn register_sm13_hooks(hooks: Sm13Hooks) needs { port_guest_mem.GuestMemSys } {
+    if (try recipes_globals()) is .Ok(g) {
+        Shared.with_mutex(g) { mut inn =>
+            if inn.sm13.is_none() { inn.sm13 = .Some(hooks) }
+        }
+        Shared.release_mutex(move g)
+    }
+}
+
+pub fn sm13_hooks() -> Sm13Hooks needs { port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let g = recipes_globals()?
+    defer Shared.release_mutex(move g)
+    let opt = Shared.with_mutex(g) { mut inn => inn.sm13 }
+    match opt {
+        .Some(h) => h
+        .None => fail .NotRegistered { message: "sm13-metal PSO hooks are not registered" }
+    }
+}
+
+pub fn register_opengl_hooks(hooks: OpenGlHooks) needs { port_guest_mem.GuestMemSys } {
+    if (try recipes_globals()) is .Ok(g) {
+        Shared.with_mutex(g) { mut inn =>
+            if inn.opengl.is_none() { inn.opengl = .Some(hooks) }
+        }
+        Shared.release_mutex(move g)
+    }
+}
+
+pub fn opengl_hooks() -> OpenGlHooks needs { port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let g = recipes_globals()?
+    defer Shared.release_mutex(move g)
+    let opt = Shared.with_mutex(g) { mut inn => inn.opengl }
+    match opt {
+        .Some(h) => h
+        .None => fail .NotRegistered { message: "opengl-metal PSO hooks are not registered" }
+    }
+}
+
+pub fn register_vulkan_hooks(hooks: VulkanHooks) needs { port_guest_mem.GuestMemSys } {
+    if (try recipes_globals()) is .Ok(g) {
+        Shared.with_mutex(g) { mut inn =>
+            if inn.vulkan.is_none() { inn.vulkan = .Some(hooks) }
+        }
+        Shared.release_mutex(move g)
+    }
+}
+
+pub fn vulkan_hooks() -> VulkanHooks needs { port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let g = recipes_globals()?
+    defer Shared.release_mutex(move g)
+    let opt = Shared.with_mutex(g) { mut inn => inn.vulkan }
+    match opt {
+        .Some(h) => h
+        .None => fail .NotRegistered { message: "vulkan-metal PSO hooks are not registered" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Manifest discovery & per-game scoping
+// ---------------------------------------------------------------------------
+
+/// Result of `scope_default_manifests_for_app_id`, including the `EnvPatch` to
+/// overlay into `std.sys.Env.Overlay` because Blood `std.sys.Env` is read-only.
+pub struct ScopedManifestEnv {
+    pub pso_manifest_dir: Option<str>
+    pub shader_manifest_dir: Option<str>
+    pub auto_scoped_pso: bool
+    pub auto_scoped_shader: bool
+    pub env_patch: std.sys.EnvPatch
+}
+
+pub fn auto_scoped_pso_manifest() -> bool needs { port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_RECIPES)
+    let .Some(g) = metal_core.clone_shared_box<Mutex<RecipesGlobalsInner>>(raw) else { return false }
+    defer Shared.release_mutex(move g)
+    Shared.with_mutex(g) { mut inn => inn.auto_scoped_pso }
+}
+
+pub fn auto_scoped_shader_manifest() -> bool needs { port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_RECIPES)
+    let .Some(g) = metal_core.clone_shared_box<Mutex<RecipesGlobalsInner>>(raw) else { return false }
+    defer Shared.release_mutex(move g)
+    Shared.with_mutex(g) { mut inn => inn.auto_scoped_shader }
+}
+
+priv fn patch_set_quiet(move p: std.sys.EnvPatch, key: str, value: str) -> std.sys.EnvPatch {
+    match (try std.sys.EnvPatch.set(move p, key, value)) {
+        .Ok(next) => next
+        .Err(_) => std.sys.EnvPatch.new()
+    }
+}
+
+/// Compute per-game manifest paths for `app_id` when explicit `PORT_*_MANIFEST`
+/// variables are unset, record them in process state (honored by `discover_dirs`
+/// and `RecipeWriter.from_env`), and return an `EnvPatch` for child/overlay scopes.
+pub fn scope_default_manifests_for_app_id(
+    app_id: str,
+) -> ScopedManifestEnv needs { port_guest_mem.GuestMemSys, std.sys.Env } {
+    let trimmed = app_id.trim()
+    let patch = std.sys.EnvPatch.new()
+    if trimmed.is_empty() {
+        return ScopedManifestEnv {
+            pso_manifest_dir: .None
+            shader_manifest_dir: .None
+            auto_scoped_pso: auto_scoped_pso_manifest()
+            auto_scoped_shader: auto_scoped_shader_manifest()
+            env_patch: patch
+        }
+    }
+    let pso_dir: Option<str> = .None
+    let shader_dir: Option<str> = .None
+    let auto_pso = false
+    let auto_shader = false
+
+    let has_pso_env = std.sys.Env.var(pso_manifest.ENV_PSO_MANIFEST).is_some()
+        || std.sys.Env.var(pso_manifest.ENV_PSO_MANIFEST_LEGACY).is_some()
+    if !has_pso_env {
+        if metal_core.pipeline.config_from_env().dir is .Some(pso_root) {
+            let per_game = pso_manifest.per_game_manifest_dir(pso_root, trimmed)
+            patch = patch_set_quiet(move patch, pso_manifest.ENV_PSO_MANIFEST, per_game)
+            patch = patch_set_quiet(move patch, pso_manifest.ENV_PSO_MANIFEST_LEGACY, per_game)
+            pso_dir = .Some(per_game)
+            auto_pso = true
+        }
+    }
+    let has_shader_env = std.sys.Env.var(pso_manifest.ENV_SHADER_MANIFEST).is_some()
+        || std.sys.Env.var(pso_manifest.ENV_SHADER_MANIFEST_LEGACY).is_some()
+    if !has_shader_env {
+        let shader_cfg = shader_types.CacheConfig.resolve_env(
+            std.sys.Env.var(shader_types.ENV_SHADER_CACHE),
+            std.sys.Env.var(shader_types.ENV_SHADER_CACHE_LEGACY),
+            std.sys.Env.var(shader_types.ENV_TRANSLATOR_HOME),
+            std.sys.Env.var(shader_types.ENV_DRIVE_C_LEGACY),
+            std.sys.Env.var("HOME"),
+            std.sys.Env.var(shader_types.ENV_SHADER_CACHE_MEM_MB),
+            false,
+        )
+        if shader_cfg.disk_dir is .Some(shader_root) {
+            let per_game = pso_manifest.per_game_shader_manifest_dir(shader_root, trimmed)
+            patch = patch_set_quiet(move patch, pso_manifest.ENV_SHADER_MANIFEST, per_game)
+            patch = patch_set_quiet(move patch, pso_manifest.ENV_SHADER_MANIFEST_LEGACY, per_game)
+            shader_dir = .Some(per_game)
+            auto_shader = true
+        }
+    }
+    if (try recipes_globals()) is .Ok(g) {
+        Shared.with_mutex(g) { mut inn =>
+            inn.auto_scoped_pso = auto_pso
+            inn.auto_scoped_shader = auto_shader
+            inn.scoped_pso_dir = pso_dir.clone()
+            inn.scoped_shader_dir = shader_dir.clone()
+        }
+        Shared.release_mutex(move g)
+    }
+    ScopedManifestEnv {
+        pso_manifest_dir: pso_dir
+        shader_manifest_dir: shader_dir
+        auto_scoped_pso: auto_pso
+        auto_scoped_shader: auto_shader
+        env_patch: patch
+    }
+}
+
+/// Reset per-game auto-scoping overrides (for unit tests).
+pub fn reset_scoped_manifests() needs { port_guest_mem.GuestMemSys } {
+    if (try recipes_globals()) is .Ok(g) {
+        Shared.with_mutex(g) { mut inn =>
+            inn.auto_scoped_pso = false
+            inn.auto_scoped_shader = false
+            inn.scoped_pso_dir = .None
+            inn.scoped_shader_dir = .None
+        }
+        Shared.release_mutex(move g)
+    }
+}
+
+priv fn push_if_valid_manifest_dir(mut out: Vec<str>, dir: str) needs { std.sys.Fs } {
+    if metal_core.is_regular_file(std.path.join(dir, RECORDS_FILE)) && !metal_core.vec_contains_str(out, dir) {
+        out.push(dir.clone())
+    }
+}
+
+priv fn effective_pso_manifest_env() -> Option<str> needs { port_guest_mem.GuestMemSys, std.sys.Env } {
+    let env_val = metal_core.env_var_pair(pso_manifest.ENV_PSO_MANIFEST, pso_manifest.ENV_PSO_MANIFEST_LEGACY)
+    if env_val.is_some() { return env_val }
+    let raw = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_RECIPES)
+    let .Some(g) = metal_core.clone_shared_box<Mutex<RecipesGlobalsInner>>(raw) else { return .None }
+    defer Shared.release_mutex(move g)
+    Shared.with_mutex(g) { mut inn => inn.scoped_pso_dir.clone() }
+}
+
+priv fn is_manifest_disabled(v: str) -> bool {
+    v.is_empty() || v == "0" || std.text.eq_ignore_ascii_case(v, "off")
+}
+
+/// Discover read-only bundled/fallback PSO manifest directories.
+pub fn discover_fallback_dirs() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    if std.sys.Env.var(pso_manifest.ENV_PSO_MANIFEST_FALLBACK) is .Some(v) && !v.is_empty() {
+        push_if_valid_manifest_dir(mut out, v)
+    }
+    if std.sys.Env.var(pso_manifest.ENV_SHADER_CACHE_FALLBACK) is .Some(v) && !v.is_empty() {
+        if shader_types.is_fallback_disabled(v) {
+            return out
+        }
+        push_if_valid_manifest_dir(mut out, std.path.join(v, "pso/pso_manifest"))
+    }
+    if std.sys.Env.arg(0) is .Some(exe) {
+        if (try std.path.parent(exe)) is .Ok(parent) {
+            push_if_valid_manifest_dir(mut out, std.path.join(parent, "ShaderCache/pso/pso_manifest"))
+            push_if_valid_manifest_dir(mut out, std.path.normalize(std.path.join(parent, "../Resources/ShaderCache/pso/pso_manifest")))
+        }
+    }
+    out
+}
+
+/// Discover existing PSO manifest directories in priority order.
+pub fn discover_dirs() -> Vec<str> needs { port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    match effective_pso_manifest_env() {
+        .Some(v) => {
+            if is_manifest_disabled(v) { return out }
+            push_if_valid_manifest_dir(mut out, v)
+        }
+        .None => {
+            if metal_core.pipeline.config_from_env().dir is .Some(d) {
+                push_if_valid_manifest_dir(mut out, std.path.join(d, "pso_manifest"))
+                let multi = std.path.join(d, "pso_manifests")
+                if (try std.sys.Fs.list(multi)) is .Ok(entries) {
+                    let subs: Vec<str> = []
+                    for i in 0u64..entries.len() {
+                        if entries[i].kind is .Dir {
+                            subs.push(std.path.join(multi, entries[i].name))
+                        }
+                    }
+                    subs.sort_by { a, b => std.text.cmp(a, b) }
+                    for i in 0u64..subs.len() {
+                        push_if_valid_manifest_dir(mut out, subs[i])
+                    }
+                }
+            }
+        }
+    }
+    let fallbacks = discover_fallback_dirs()
+    for i in 0u64..fallbacks.len() {
+        push_if_valid_manifest_dir(mut out, fallbacks[i])
+    }
+    out
+}
+
+/// Discover PSO manifest directories eligible for automatic warm-launch selective repair.
+pub fn discover_warm_launch_pso_dirs() -> Vec<str> needs { port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    match effective_pso_manifest_env() {
+        .Some(v) => {
+            if is_manifest_disabled(v) { return out }
+            push_if_valid_manifest_dir(mut out, v)
+        }
+        .None => {
+            if metal_core.pipeline.config_from_env().dir is .Some(d) {
+                push_if_valid_manifest_dir(mut out, std.path.join(d, "pso_manifest"))
+            }
+        }
+    }
+    let fallbacks = discover_fallback_dirs()
+    for i in 0u64..fallbacks.len() {
+        push_if_valid_manifest_dir(mut out, fallbacks[i])
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Prewarmed ledger helpers
+// ---------------------------------------------------------------------------
+
+/// Namespace-scoped prewarmed ledger key (delegates to `pso_manifest.ledger_key`).
+pub fn ledger_key(digest: shader_types.Hash128, ns: str) -> shader_types.Hash128 {
+    pso_manifest.ledger_key(digest, ns)
+}
+
+/// Compute the active prewarmed ledger key for `digest` using `PORT_SHADER_COMPILER`
+/// and optional `converter_fingerprint`.
+pub fn active_ledger_key(
+    digest: shader_types.Hash128,
+    converter_fingerprint: Option<str>,
+) -> shader_types.Hash128 needs { std.sys.Env } fails { metal_core.CoreError } {
+    let policy = try {
+        shader_types.CompilerPolicy.from_env_value(std.sys.Env.var(shader_types.ENV_SHADER_COMPILER))?
+    } catch {
+        e => fail metal_core.err_from_shader(e)
+    }
+    let env_fp = metal_core.env_var_pair(shader_types.ENV_SHADER_FINGERPRINT, shader_types.ENV_SHADER_FINGERPRINT_LEGACY)
+    if policy == .Msc && env_fp.is_none() {
+        return digest
+    }
+    let ns = if converter_fingerprint is .Some(fp) {
+        fp.clone()
+    } else if env_fp is .Some(fp) {
+        fp
+    } else {
+        fail .Unavailable { message: "converter fingerprint required for non-MSC prewarmed ledger key" }
+    }
+    ledger_key(digest, ns)
+}
+
+pub fn is_prewarmed(
+    cache: metal_core.pipeline.PipelineCache,
+    digest: shader_types.Hash128,
+    converter_fingerprint: Option<str>,
+) -> bool needs { std.sys.Env } {
+    match (try active_ledger_key(digest, converter_fingerprint)) {
+        .Ok(key) => cache.is_manifest_prewarmed(key)
+        .Err(_) => false
+    }
+}
+
+pub fn mark_prewarmed(
+    cache: metal_core.pipeline.PipelineCache,
+    digest: shader_types.Hash128,
+    converter_fingerprint: Option<str>,
+) needs { std.sys.Env, std.sys.Fs } fails { metal_core.CoreError } {
+    let key = active_ledger_key(digest, converter_fingerprint)?
+    cache.mark_manifest_prewarmed(key)?
+}
+
+// ---------------------------------------------------------------------------
+// Shared append-only recipe writer
+// ---------------------------------------------------------------------------
+
+/// Compute the deterministic content digest of `dir/records.p2m`.
+pub fn manifest_dir_digest(dir: str) -> shader_types.Hash128 needs { std.sys.Fs } fails { metal_core.CoreError } {
+    let path = std.path.join(dir, RECORDS_FILE)
+    let raw = try { std.sys.Fs.read_regular_bounded_nofollow(path, MAX_RECORDS_BYTES)? } catch {
+        e => fail metal_core.err_from_io(e)
+    }
+    let parsed = pso_manifest.parse_records(raw.view_of())
+    pso_manifest.compute_entries_digest(parsed.entries)
+}
+
+/// Write `bytes` atomically to `path` only if `path` does not already exist.
+pub fn write_atomic_once(path: str, bytes: [u8]) needs { std.sys.Fs } fails { metal_core.CoreError } {
+    if metal_core.is_regular_file(path) {
+        return
+    }
+    if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            e => fail metal_core.err_from_io(e)
+        }
+    }
+    try { std.sys.Fs.write_atomic(path, bytes)? } catch {
+        e => fail metal_core.err_from_io(e)
+    }
+}
+
+struct RecipeWriterInner {
+    dir: str
+    fallback_dirs: Vec<str>
+    seen: Set<shader_types.Hash128>
+    initial_own_digest: shader_types.Hash128
+    own_keys: Set<shader_types.Hash128>
+    appended_in_session: u64
+    recorded_with_nonzero_tbuf: bool
+    stored_blobs: Set<shader_types.Hash128>
+    clean_tail: bool
+}
+
+/// Append-only, deduplicated writer for GPU/OS-independent PSO recipes shared
+/// across D3D12, Vulkan, OpenGL, and SM 1-3.
+@derive(Copy, Eq)
+pub struct RecipeWriter {
+    priv state_box: u64
+}
+
+priv fn lock_writer(w: RecipeWriter) -> Shared<Mutex<RecipeWriterInner>> fails { metal_core.CoreError } {
+    match metal_core.clone_shared_box<Mutex<RecipeWriterInner>>(w.state_box) {
+        .Some(s) => s
+        .None => fail .Unavailable { message: "RecipeWriter is closed" }
+    }
+}
+
+pub fn RecipeWriter.open(dir: str) -> RecipeWriter needs { std.sys.Fs } fails { metal_core.CoreError } {
+    RecipeWriter.open_with_fallbacks(dir, [])?
+}
+
+pub fn RecipeWriter.open_with_fallbacks(
+    dir: str,
+    fallback_dirs: Vec<str>,
+) -> RecipeWriter needs { std.sys.Fs } fails { metal_core.CoreError } {
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        e => fail metal_core.err_from_io(e)
+    }
+    let path = std.path.join(dir, RECORDS_FILE)
+    let existing: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+        e => {
+            if e.kind is .NotFound {
+                []
+            } else {
+                fail metal_core.err_from_io(e)
+            }
+        }
+    }
+    let parsed = pso_manifest.parse_records(existing)
+    // Verify `records.p2m` is creatable and writable in append mode upfront.
+    let probe_fd = try { std.sys.Fs.open(path, .Append)? } catch {
+        e => fail metal_core.err_from_io(e)
+    }
+    std.sys.Fs.close_quiet(move probe_fd)
+
+    let seen: Set<shader_types.Hash128> = Set.new()
+    let own_keys: Set<shader_types.Hash128> = Set.new()
+    let stored_blobs: Set<shader_types.Hash128> = Set.new()
+    for i in 0u64..parsed.entries.len() {
+        let e = parsed.entries[i]
+        let _ = seen.insert(e.key)
+        let _ = own_keys.insert(e.key)
+        let hashes = e.recipe.blob_hashes()
+        for hi in 0u64..hashes.len() {
+            let _ = stored_blobs.insert(hashes[hi])
+        }
+    }
+    let initial_own_digest = pso_manifest.compute_entries_digest(parsed.entries)
+    let active_fallbacks: Vec<str> = []
+    for i in 0u64..fallback_dirs.len() {
+        let fb = fallback_dirs[i]
+        if fb == dir { continue }
+        let fb_path = std.path.join(fb, RECORDS_FILE)
+        if (try std.sys.Fs.read_regular_bounded_nofollow(fb_path, MAX_RECORDS_BYTES)) is .Ok(raw) {
+            let m = pso_manifest.PortablePsoManifest.from_bytes(fb, raw.view_of())
+            for ei in 0u64..m.entries.len() {
+                let _ = seen.insert(m.entries[ei].key)
+            }
+            active_fallbacks.push(fb.clone())
+        }
+    }
+    let inner = RecipeWriterInner {
+        dir: dir.clone()
+        fallback_dirs: active_fallbacks
+        seen: seen
+        initial_own_digest: initial_own_digest
+        own_keys: own_keys
+        appended_in_session: 0
+        recorded_with_nonzero_tbuf: false
+        stored_blobs: stored_blobs
+        clean_tail: parsed.clean_tail
+    }
+    let shared = Shared.new_mutex(move inner)
+    let raw = match std.hot.try_box_new_shared<Shared<Mutex<RecipeWriterInner>>>(move shared) {
+        .Ok(h) => h
+        .Err(unconsumed) => {
+            Shared.release_mutex(move unconsumed)
+            fail .Failed { message: "failed to allocate RecipeWriter state slot" }
+        }
+    }
+    RecipeWriter { state_box: raw }
+}
+
+pub fn RecipeWriter.from_env() -> Option<RecipeWriter> needs { port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } {
+    let dir: str = match effective_pso_manifest_env() {
+        .Some(v) => {
+            if is_manifest_disabled(v) { return .None }
+            v
+        }
+        .None => {
+            let .Some(root) = metal_core.pipeline.config_from_env().dir else { return .None }
+            std.path.join(root, "pso_manifest")
+        }
+    }
+    match (try RecipeWriter.open_with_fallbacks(dir, discover_fallback_dirs())) {
+        .Ok(w) => .Some(w)
+        .Err(_) => .None
+    }
+}
+
+/// Release an owned `RecipeWriter` (do not call on the singleton returned by `global_writer()`).
+pub fn RecipeWriter.close(move w: RecipeWriter) {
+    if w.state_box != 0 {
+        if std.hot.try_box_into_inner<Shared<Mutex<RecipeWriterInner>>>(w.state_box) is .Some(s) {
+            Shared.release_mutex(move s)
+        }
+    }
+}
+
+pub fn RecipeWriter.dir(w: RecipeWriter) -> str {
+    let .Some(s) = metal_core.clone_shared_box<Mutex<RecipeWriterInner>>(w.state_box) else { return "" }
+    defer Shared.release_mutex(move s)
+    Shared.with_mutex(s) { mut inn => inn.dir.clone() }
+}
+
+pub fn RecipeWriter.len(w: RecipeWriter) -> u64 {
+    let .Some(s) = metal_core.clone_shared_box<Mutex<RecipeWriterInner>>(w.state_box) else { return 0 }
+    defer Shared.release_mutex(move s)
+    Shared.with_mutex(s) { mut inn => inn.seen.len() }
+}
+
+pub fn RecipeWriter.is_empty(w: RecipeWriter) -> bool {
+    w.len() == 0
+}
+
+pub fn RecipeWriter.clean_tail(w: RecipeWriter) -> bool {
+    let .Some(s) = metal_core.clone_shared_box<Mutex<RecipeWriterInner>>(w.state_box) else { return false }
+    defer Shared.release_mutex(move s)
+    Shared.with_mutex(s) { mut inn => inn.clean_tail }
+}
+
+pub fn RecipeWriter.has_seen(w: RecipeWriter, key: shader_types.Hash128) -> bool {
+    let .Some(s) = metal_core.clone_shared_box<Mutex<RecipeWriterInner>>(w.state_box) else { return false }
+    defer Shared.release_mutex(move s)
+    Shared.with_mutex(s) { mut inn => inn.seen.contains(key) }
+}
+
+pub fn RecipeWriter.has_stored_blob(w: RecipeWriter, h: shader_types.Hash128) -> bool {
+    let .Some(s) = metal_core.clone_shared_box<Mutex<RecipeWriterInner>>(w.state_box) else { return false }
+    defer Shared.release_mutex(move s)
+    Shared.with_mutex(s) { mut inn => inn.stored_blobs.contains(h) }
+}
+
+pub fn RecipeWriter.appended_in_session(w: RecipeWriter) -> u64 {
+    let .Some(s) = metal_core.clone_shared_box<Mutex<RecipeWriterInner>>(w.state_box) else { return 0 }
+    defer Shared.release_mutex(move s)
+    Shared.with_mutex(s) { mut inn => inn.appended_in_session }
+}
+
+pub fn RecipeWriter.ensure_blob_with_hash(
+    w: RecipeWriter,
+    h: shader_types.Hash128,
+    bytes: [u8],
+) needs { std.sys.Fs } fails { metal_core.CoreError } {
+    let s = lock_writer(w)?
+    defer Shared.release_mutex(move s)
+    let (already, dst): (bool, str) = Shared.with_mutex(s) { mut inn =>
+        (inn.stored_blobs.contains(h), pso_manifest.blob_path(inn.dir, h))
+    }
+    if already { return }
+    write_atomic_once(dst, bytes)?
+    Shared.with_mutex(s) { mut inn => let _ = inn.stored_blobs.insert(h) }
+}
+
+pub fn RecipeWriter.ensure_blob_from_fallbacks(
+    w: RecipeWriter,
+    h: shader_types.Hash128,
+) needs { std.sys.Fs } fails { metal_core.CoreError } {
+    let s = lock_writer(w)?
+    defer Shared.release_mutex(move s)
+    let (already, own_dir, fallbacks): (bool, str, Vec<str>) = Shared.with_mutex(s) { mut inn =>
+        (inn.stored_blobs.contains(h), inn.dir.clone(), inn.fallback_dirs.clone())
+    }
+    if already { return }
+    let dst = pso_manifest.blob_path(own_dir, h)
+    if metal_core.is_regular_file(dst) {
+        Shared.with_mutex(s) { mut inn => let _ = inn.stored_blobs.insert(h) }
+        return
+    }
+    for i in 0u64..fallbacks.len() {
+        let src = pso_manifest.blob_path(fallbacks[i], h)
+        if (try std.sys.Fs.read_regular_bounded_nofollow(src, MAX_BLOB_BYTES)) is .Ok(raw) {
+            let view = raw.view_of()
+            if shader_types.hash128(view) == h {
+                write_atomic_once(dst, view)?
+                Shared.with_mutex(s) { mut inn => let _ = inn.stored_blobs.insert(h) }
+                return
+            }
+        }
+    }
+    fail .Io { message: "missing blob ${h.to_hex()} in $own_dir and fallback manifests" }
+}
+
+priv fn append_encoded_locked(
+    mut inn: RecipeWriterInner,
+    key: shader_types.Hash128,
+    rec: [u8],
+    taint_ledger: bool,
+) -> bool needs { std.sys.Fs } fails { metal_core.CoreError } {
+    if inn.seen.contains(key) {
+        return false
+    }
+    let path = std.path.join(inn.dir, RECORDS_FILE)
+    let wr: Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, rec)?
+    }
+    if wr is .Err(e) {
+        fail metal_core.err_from_io(e)
+    }
+    let _ = inn.seen.insert(key)
+    if taint_ledger {
+        inn.recorded_with_nonzero_tbuf = true
+    }
+    let _ = inn.own_keys.insert(key)
+    inn.appended_in_session += 1
+    true
+}
+
+/// Append a pre-encoded recipe payload if `key` has not yet been seen.
+/// Returns `true` iff newly written.
+pub fn RecipeWriter.append_encoded_record(
+    w: RecipeWriter,
+    key: shader_types.Hash128,
+    payload: [u8],
+    taint_ledger: bool,
+) -> bool needs { std.sys.Fs } fails { metal_core.CoreError } {
+    let rec = pso_manifest.encode_framed_payload(payload)
+    let s = lock_writer(w)?
+    defer Shared.release_mutex(move s)
+    let res: Result<bool, metal_core.CoreError> = Shared.with_mutex(s) { mut inn =>
+        try { append_encoded_locked(mut inn, key, rec, taint_ledger)? }
+    }
+    res?
+}
+
+/// Record a `PsoRecipe` (encoding with `pso_manifest.encode_recipe` and keying by `hash128`).
+pub fn RecipeWriter.record_recipe(
+    w: RecipeWriter,
+    recipe: pso_manifest.PsoRecipe,
+    taint_ledger: bool,
+) -> bool needs { std.sys.Fs } fails { metal_core.CoreError } {
+    let payload = pso_manifest.encode_recipe(recipe)
+    let key = shader_types.hash128(payload)
+    w.append_encoded_record(key, payload, taint_ledger)?
+}
+
+pub fn RecipeWriter.record_sm13(
+    w: RecipeWriter,
+    key: shader_types.Hash128,
+    payload: [u8],
+    vs_hash: shader_types.Hash128,
+    vs_bytes: [u8],
+    ps_hash: shader_types.Hash128,
+    ps_bytes: [u8],
+) -> bool needs { std.sys.Fs } fails { metal_core.CoreError } {
+    if w.has_seen(key) { return false }
+    w.ensure_blob_with_hash(vs_hash, vs_bytes)?
+    w.ensure_blob_with_hash(ps_hash, ps_bytes)?
+    w.append_encoded_record(key, payload, false)?
+}
+
+pub fn RecipeWriter.record_opengl(
+    w: RecipeWriter,
+    stages: [shader_types.CompiledShader],
+    sources: [str],
+) -> bool needs { std.sys.Fs } fails { metal_core.CoreError } {
+    if stages.len() != sources.len() {
+        fail .InvalidArgument { message: "record_opengl: stages and sources length mismatch" }
+    }
+    let inputs: Vec<shader_types.OpenGlStageInput> = Vec.with_capacity(stages.len())
+    for i in 0u64..stages.len() {
+        let meta = try { stages[i].opengl_metadata()? } catch {
+            e => fail metal_core.err_from_shader(e)
+        }
+        inputs.push(shader_types.OpenGlStageInput { stage: stages[i].stage, metadata: meta })
+    }
+    let linked = try { pso_manifest.OpenGlRecipe.from_metadata(inputs)? } catch {
+        e => fail metal_core.err_from_manifest(e)
+    }
+    let payload = pso_manifest.encode_recipe(.OpenGl { state: Box.new(linked.recipe) })
+    let key = shader_types.hash128(payload)
+    if w.has_seen(key) { return false }
+    for i in 0u64..sources.len() {
+        let raw: [u8] = sources[i]
+        w.ensure_blob_with_hash(shader_types.hash128(raw), raw)?
+    }
+    w.append_encoded_record(key, payload, false)?
+}
+
+pub fn RecipeWriter.record_vulkan(
+    w: RecipeWriter,
+    state: pso_manifest.VulkanRecipe,
+    blob_hashes: [shader_types.Hash128],
+    blob_bytes: [Vec<u8>],
+) -> bool needs { std.sys.Fs } fails { metal_core.CoreError } {
+    if blob_hashes.len() != blob_bytes.len() {
+        fail .InvalidArgument { message: "record_vulkan: blob hashes and bytes length mismatch" }
+    }
+    let payload = pso_manifest.encode_recipe(.Vulkan { state: Box.new(state.clone()) })
+    let key = shader_types.hash128(payload)
+    if w.has_seen(key) { return false }
+    for i in 0u64..blob_hashes.len() {
+        w.ensure_blob_with_hash(blob_hashes[i], blob_bytes[i])?
+    }
+    w.append_encoded_record(key, payload, false)?
+}
+
+/// Process-wide PSO manifest writer (`.None` when disabled or unwritable).
+pub fn global_writer() -> Option<RecipeWriter> needs { port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } {
+    let .Ok(g) = try recipes_globals() else { return .None }
+    defer Shared.release_mutex(move g)
+    Shared.with_mutex(g) { mut inn =>
+        if !inn.writer_initialized {
+            inn.writer = RecipeWriter.from_env()
+            inn.writer_initialized = true
+        }
+        inn.writer
+    }
+}
+
+/// Called after a clean final `PipelineCache.flush` at process exit to advance
+/// `prewarmed_manifests.txt` when safe.
+pub fn note_session_flushed(
+    cache: metal_core.pipeline.PipelineCache,
+    converter_fingerprint: Option<str>,
+) needs { port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } fails { metal_core.CoreError } {
+    let raw = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_RECIPES)
+    let .Some(g) = metal_core.clone_shared_box<Mutex<RecipesGlobalsInner>>(raw) else { return }
+    defer Shared.release_mutex(move g)
+    let writer_opt = Shared.with_mutex(g) { mut inn => inn.writer }
+    let .Some(w) = writer_opt else { return }
+    let .Some(ws) = metal_core.clone_shared_box<Mutex<RecipeWriterInner>>(w.state_box) else { return }
+    defer Shared.release_mutex(move ws)
+    let (should_check, own_dir, initial_digest, expected_digest): (bool, str, shader_types.Hash128, shader_types.Hash128) = Shared.with_mutex(ws) { mut inn =>
+        if inn.appended_in_session == 0 || inn.recorded_with_nonzero_tbuf {
+            (false, "", shader_types.Hash128.zero(), shader_types.Hash128.zero())
+        } else {
+            let keys = inn.own_keys.items_view()
+            (true, inn.dir.clone(), inn.initial_own_digest, pso_manifest.compute_keys_digest(keys))
+        }
+    }
+    if !should_check || expected_digest.is_zero() { return }
+    if !initial_digest.is_zero() && !is_prewarmed(cache, initial_digest, converter_fingerprint) {
+        return
+    }
+    if is_prewarmed(cache, expected_digest, converter_fingerprint) {
+        return
+    }
+    if (try manifest_dir_digest(own_dir)) is .Ok(disk_digest) && disk_digest == expected_digest {
+        mark_prewarmed(cache, expected_digest, converter_fingerprint)?
+    }
+}

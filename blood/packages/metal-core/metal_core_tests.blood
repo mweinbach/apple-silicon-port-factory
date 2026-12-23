@@ -1,0 +1,824 @@
+/// Unit and live-GPU smoke tests for `metal_core`.
+///
+/// Covers all 13 Rust unit tests from `crates/metal-core/src/{device,sync,lifecycle,m41}.rs`
+/// plus live-GPU tests for `Device`, `run_sync_resident`, `StagedResidency`, `SharedEvent`,
+/// `PooledUploadRing`, `lifecycle` tracked commit/shutdown, `gpucapture`, `m41`,
+/// `PipelineCache` (compile, archive hit, archive-only, flush, inspect), and `RecipeWriter`.
+namespace metal_core
+
+priv fn require_device() -> metal_core.device.Device needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let .Some(dev) = metal_core.device() else {
+        fail .Unavailable { message: "no Metal 4 GPU device available on host" }
+    }
+    dev
+}
+
+// ---------------------------------------------------------------------------
+// 1. Device telemetry & AppleGpuProfile (Rust tests 1, 2, 8)
+// ---------------------------------------------------------------------------
+
+test "process phys footprint nonzero on darwin" {
+    provide { port_metal4.Metal4Ffi } {
+        let fp = metal_core.device.process_phys_footprint()
+        assert fp > 0
+        let snap = metal_core.device.process_vm_snapshot()
+        assert snap.phys_footprint > 0
+        assert metal_core.device.physical_memory() > 0
+        let _headroom = metal_core.device.available_headroom_bytes()
+        metal_core.device.release_malloc_pressure()
+    }
+}
+
+test "thermal state in valid range" {
+    provide { port_metal4.Metal4Ffi } {
+        let st = metal_core.device.thermal_state()
+        assert st >= 0 && st <= 3
+    }
+}
+
+test "apple gpu profile matches generations and tiles" {
+    let a7 = metal_core.device.AppleGpuProfile.for_family(7, 8, 16u64 << 30, false)
+    assert !a7.dynamic_caching && !a7.hardware_ray_tracing && !a7.sampler_minmax
+    assert a7.max_mesh_grid_total == 1024 && a7.max_mesh_grid_dim == 1024
+    assert a7.preferred_mesh_workgroup_size == 32
+    assert a7.max_ray_recursion_depth == 3
+    assert a7.util_tg_1d == 128
+    assert a7.geom_expand_tg == 64
+    assert a7.ray_tile_2d[0] == 8 && a7.ray_tile_2d[1] == 4
+    assert a7.tess_inline_scratch_budget == (4u64 << 20)
+
+    let a9 = metal_core.device.AppleGpuProfile.for_family(9, 60, 128u64 << 30, false)
+    assert a9.dynamic_caching && a9.hardware_ray_tracing && !a9.sampler_minmax
+    assert a9.max_mesh_grid_total == 1_048_575 && a9.max_mesh_grid_dim == 65_535
+    assert a9.preferred_mesh_workgroup_size == 64
+    assert a9.max_ray_recursion_depth == 8
+    assert a9.util_tg_1d == 256
+    assert a9.geom_expand_tg == 128
+    assert a9.ray_tile_2d[0] == 8 && a9.ray_tile_2d[1] == 8
+    assert a9.tess_inline_scratch_budget == (16u64 << 20)
+
+    let a9_ios = metal_core.device.AppleGpuProfile.for_family(9, 0, 4u64 << 30, true)
+    assert a9_ios.tess_inline_scratch_budget == (4u64 << 20)
+
+    let a10 = metal_core.device.AppleGpuProfile.for_family(10, 16, 64u64 << 30, false)
+    assert a10.sampler_minmax && a10.rgb32_texture_buffers
+    assert a10.preferred_mesh_workgroup_size == 128
+    assert a10.geom_expand_tg == 256
+    assert a10.ray_tile_2d[0] == 16 && a10.ray_tile_2d[1] == 8
+    assert a10.tess_inline_scratch_budget == (32u64 << 20)
+
+    assert a9.util_tg_for(1, 1024) == 32
+    assert a9.util_tg_for(33, 1024) == 64
+    assert a9.util_tg_for(10_000, 1024) == 256
+    assert a9.util_tg_for(10_000, 192) == 192
+    assert a9.geom_expand_tg_for(5, 1024) == 5
+    assert a9.geom_expand_tg_for(500, 1024) == 128
+    assert a9.ray_tile_for((2, 1, 1), 1024) == (2u32, 1u32, 1u32)
+    assert a9.ray_tile_for((100, 1, 1), 1024) == (64u32, 1u32, 1u32)
+    assert a9.ray_tile_for((19, 13, 1), 1024) == (8u32, 8u32, 1u32)
+    assert a9.ray_tile_for((19, 13, 1), 32) == (4u32, 8u32, 1u32)
+    assert a9.ray_tile_for((32, 2, 1), 1024) == (32u32, 2u32, 1u32)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Staged residency (Rust tests 3, 4, 5, 6, 7)
+// ---------------------------------------------------------------------------
+
+test "residency pending removals stay retained until commit and flush at cap" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = require_device()?
+        dev.commit_residency()
+
+        let b = port_metal4.Buffer.new(dev.dev, 4096, port_metal4.RESOURCE_STORAGE_SHARED, "res-test")?
+        let alloc = b.handle()
+        dev.add_resident(alloc)
+        dev.commit_residency()
+        assert dev.residency.contains(alloc)
+        dev.remove_resident(alloc)
+        port_metal4.release(alloc)
+
+        let st = dev.residency_snapshot()
+        assert st.add_seq == st.committed_add_seq
+        assert st.staged_op_seq > st.committed_op_seq
+        assert st.removal_count == 1
+        assert st.removal_bytes >= 4096
+
+        let (_, _, commits_before) = metal_core.device.residency_counts()
+        dev.with_committed_residency() {
+            let inner_st = dev.residency_snapshot()
+            assert inner_st.removal_count == 1
+        }
+        let (_, _, commits_after) = metal_core.device.residency_counts()
+        assert commits_after == commits_before
+
+        dev.commit_residency()
+        let st2 = dev.residency_snapshot()
+        assert st2.add_seq == st2.committed_add_seq
+        assert st2.op_seq == st2.committed_op_seq
+        assert st2.removal_count == 0
+        assert st2.removal_bytes == 0
+        assert st2.pending_ops == 0
+
+        for _ in 0u64..metal_core.device.PENDING_REMOVAL_MAX_COUNT {
+            let tmp = port_metal4.Buffer.new(dev.dev, 4096, port_metal4.RESOURCE_STORAGE_SHARED, "cap")?
+            let a = tmp.handle()
+            dev.add_resident(a)
+            dev.remove_resident(a)
+            port_metal4.release(a)
+        }
+        let st3 = dev.residency_snapshot()
+        assert st3.add_seq == st3.committed_add_seq
+        assert st3.op_seq == st3.committed_op_seq
+        assert st3.removal_count == 0
+        assert st3.removal_bytes == 0
+        assert st3.pending_ops == 0
+    }
+}
+
+priv fn hold_residency_read_worker(
+    dev: metal_core.device.Device,
+    move in_commit: Shared<std.sync.Barrier>,
+    move release_commit: Shared<std.sync.Barrier>,
+) -> bool {
+    let _ = dev.with_residency_read_lock(false) {
+        let _ = Shared.with(in_commit) { b => b.wait() }
+        let _ = Shared.with(release_commit) { b => b.wait() }
+    }
+    Shared.release(move in_commit)
+    Shared.release(move release_commit)
+    dev.residency_snapshot().removal_cap_hit
+}
+
+test "residency staging never blocks behind inflight commit or convoys readers" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.tasks.PoolTasks } {
+        let dev = require_device()?
+        dev.commit_residency()
+
+        let in_commit = Shared.new(std.sync.Barrier.new(2))
+        let release_commit = Shared.new(std.sync.Barrier.new(2))
+        defer Shared.release(move in_commit)
+        defer Shared.release(move release_commit)
+        let kept = port_metal4.Buffer.new(dev.dev, 4096, port_metal4.RESOURCE_STORAGE_SHARED, "kept")?
+        let kept_alloc = kept.handle()
+
+        scope {
+            let worker = fork {
+                let d_bg = dev.clone()
+                let in_bg = in_commit.share()
+                let rel_bg = release_commit.share()
+                hold_residency_read_worker(d_bg, move in_bg, move rel_bg)
+            }
+
+            let _ = Shared.with(in_commit) { b => b.wait() }
+
+            let t0 = std.sync.wait_clock_ns()
+            let ans = dev.with_committed_residency() { 42u32 }
+            assert ans == 42u32
+            assert std.u64.saturating_sub(std.sync.wait_clock_ns(), t0) < 200_000_000
+
+            let t1 = std.sync.wait_clock_ns()
+            dev.add_resident(kept_alloc)
+            let staged_ok = true
+            for _ in 0u64..metal_core.device.PENDING_REMOVAL_MAX_COUNT {
+                if (try port_metal4.Buffer.new(dev.dev, 4096, port_metal4.RESOURCE_STORAGE_SHARED, "cap-bg")) is .Ok(tmp) {
+                    let a = tmp.handle()
+                    dev.add_resident(a)
+                    dev.remove_resident(a)
+                    port_metal4.release(a)
+                } else {
+                    staged_ok = false
+                }
+            }
+            assert staged_ok
+            assert std.u64.saturating_sub(std.sync.wait_clock_ns(), t1) < 200_000_000
+            assert dev.residency_snapshot().removal_cap_hit
+
+            let _ = Shared.with(release_commit) { b => b.wait() }
+            let saw_cap_on_exit = worker.join_ok()
+            assert saw_cap_on_exit
+            // `with_committed_residency` drains any deferred removal cap on exit.
+            dev.drain_deferred_removal_cap()
+
+            let st = dev.residency_snapshot()
+            assert st.pending_ops == 0
+            assert st.removal_count == 0
+            assert !st.removal_cap_hit
+            assert dev.residency.contains(kept_alloc)
+
+            dev.remove_resident(kept_alloc)
+            dev.commit_residency()
+            assert !dev.residency.contains(kept_alloc)
+            port_metal4.release(kept_alloc)
+        }
+    }
+}
+
+test "residency fifo order preserves remove then readd and add then remove" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = require_device()?
+        dev.commit_residency()
+
+        let b1 = port_metal4.Buffer.new(dev.dev, 4096, port_metal4.RESOURCE_STORAGE_SHARED, "fifo1")?
+        defer port_metal4.release(b1.handle())
+        let a1 = b1.handle()
+        dev.add_resident(a1)
+        dev.commit_residency()
+        assert dev.residency.contains(a1)
+
+        dev.remove_resident(a1)
+        dev.add_resident(a1)
+        dev.with_committed_residency() {
+            assert dev.residency.contains(a1)
+        }
+
+        let b2 = port_metal4.Buffer.new(dev.dev, 4096, port_metal4.RESOURCE_STORAGE_SHARED, "fifo2")?
+        defer port_metal4.release(b2.handle())
+        let a2 = b2.handle()
+        dev.add_resident(a2)
+        dev.remove_resident(a2)
+        dev.commit_residency()
+        assert !dev.residency.contains(a2)
+
+        dev.remove_resident(a1)
+        dev.commit_residency()
+        assert !dev.residency.contains(a1)
+    }
+}
+
+test "residency writer exit drains concurrent capped removals" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = require_device()?
+        dev.commit_residency()
+
+        let _ = dev.with_residency_write_lock() {
+            let t0 = std.sync.wait_clock_ns()
+            for _ in 0u64..metal_core.device.PENDING_REMOVAL_MAX_COUNT {
+                if (try port_metal4.Buffer.new(dev.dev, 4096, port_metal4.RESOURCE_STORAGE_SHARED, "wr")) is .Ok(tmp) {
+                    let a = tmp.handle()
+                    dev.add_resident(a)
+                    dev.remove_resident(a)
+                    port_metal4.release(a)
+                }
+            }
+            assert std.u64.saturating_sub(std.sync.wait_clock_ns(), t0) < 200_000_000
+            assert dev.residency_snapshot().removal_cap_hit
+        }
+        dev.drain_deferred_removal_cap()
+
+        let st = dev.residency_snapshot()
+        assert st.pending_ops == 0
+        assert st.removal_count == 0
+        assert st.removal_bytes == 0
+        assert !st.removal_cap_hit
+        assert st.op_seq == st.committed_op_seq
+    }
+}
+
+priv fn ml_hold_worker(
+    dev: metal_core.device.Device,
+    move entered: Shared<std.sync.WaitFlag>,
+    move release: Shared<std.sync.WaitFlag>,
+) {
+    let _ = dev.with_residency_read_lock(true) {
+        Shared.with(entered) { f => f.notify_all() }
+        let _ = Shared.with(release) { f => f.wait_timeout(5_000_000_000) }
+    }
+    Shared.release(move entered)
+    Shared.release(move release)
+}
+
+priv fn ml_observer_release_worker(
+    dev: metal_core.device.Device,
+    move release: Shared<std.sync.WaitFlag>,
+) -> (bool, bool) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(15))
+    let still_pending = dev.has_pending_residency_add()
+    let reader_ok = dev.can_try_read_residency()
+    Shared.with(release) { f => f.notify_all() }
+    Shared.release(move release)
+    (still_pending, reader_ok)
+}
+
+test "residency ml guard defers add commit without blocking concurrent readers" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let dev = require_device()?
+        dev.commit_residency()
+        let buf = port_metal4.Buffer.new(dev.dev, 256, port_metal4.RESOURCE_STORAGE_SHARED, "ml")?
+        defer port_metal4.release(buf.handle())
+        let alloc = buf.handle()
+
+        let entered = Shared.new(std.sync.WaitFlag.new())
+        let release = Shared.new(std.sync.WaitFlag.new())
+
+        scope {
+            let ml_task = fork {
+                let d1 = dev.clone()
+                let e1 = entered.share()
+                let r1 = release.share()
+                ml_hold_worker(d1, move e1, move r1)
+            }
+
+            assert (Shared.with(entered) { f => f.wait_timeout(5_000_000_000) })
+            assert dev.residency_ml_commit_active()
+            dev.add_resident(alloc)
+            assert dev.has_pending_residency_add()
+
+            let observer_task = fork {
+                let d2 = dev.clone()
+                let r2 = release.share()
+                ml_observer_release_worker(d2, move r2)
+            }
+
+            // Main thread holds `Metal4Ffi` and blocks in `commit_residency_adds`
+            // until `observer_task` verifies deferral and releases the ML guard.
+            dev.commit_residency_adds()
+
+            let (still_pending, reader_ok) = observer_task.join_ok()
+            ml_task.join_ok()
+            assert still_pending
+            assert reader_ok
+        }
+        Shared.release(move entered)
+        Shared.release(move release)
+
+        assert !dev.residency_ml_commit_active()
+        assert !dev.has_pending_residency_add()
+        dev.remove_resident(alloc)
+        dev.commit_residency()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Lifecycle gate (Rust test 9 + shutdown & live tracked commit smoke)
+// ---------------------------------------------------------------------------
+
+priv fn lifecycle_wait_worker(
+    move done_tx: Shared<std.sync.WaitFlag>,
+) needs { port_guest_mem.GuestMemSys } {
+    metal_core.lifecycle.enter() {
+        metal_core.lifecycle.presented()
+        Shared.with(done_tx) { f => f.notify_all() }
+    }
+    Shared.release(move done_tx)
+}
+
+priv fn lifecycle_end_worker() needs { port_guest_mem.GuestMemSys } {
+    metal_core.lifecycle.end_flight_atomic()
+}
+
+test "lifecycle pauses submission until foreground and drains" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.tasks.PoolTasks } {
+        metal_core.lifecycle.reset_shutdown()
+        metal_core.lifecycle.set_active(false)
+        let done = Shared.new(std.sync.WaitFlag.new())
+        scope {
+            let worker = fork {
+                let d1 = done.share()
+                lifecycle_wait_worker(move d1)
+            }
+            assert !(Shared.with(done) { f => f.wait_timeout(20_000_000) })
+            metal_core.lifecycle.set_active(true)
+            worker.join_ok()
+        }
+        Shared.release(move done)
+        assert metal_core.lifecycle.has_frame()
+
+        metal_core.lifecycle.begin_flight()
+        scope {
+            let comp = fork { lifecycle_end_worker() }
+            assert metal_core.lifecycle.drain()
+            comp.join_ok()
+        }
+
+        // Shutdown gate unblocks `acquire_gate_or_shutdown` honestly.
+        metal_core.lifecycle.request_shutdown()
+        assert metal_core.lifecycle.is_shutdown()
+        match (try metal_core.lifecycle.acquire_gate_or_shutdown()) {
+            .Ok(g) => {
+                g.release()
+                assert false
+            }
+            .Err(_) => {}
+        }
+        metal_core.lifecycle.reset_shutdown()
+        metal_core.lifecycle.set_active(true)
+
+        // Live-GPU tracked commit smoke.
+        let dev = require_device()?
+        let q = port_metal4.CommandQueue.new(dev.dev)?
+        defer port_metal4.release(q.handle())
+        let alloc = port_metal4.CommandAllocator.new(dev.dev)?
+        defer port_metal4.release(alloc.handle())
+        let cb = port_metal4.CommandBuffer.new(dev.dev)?
+        defer port_metal4.release(cb.handle())
+        cb.begin(alloc)
+        cb.end()
+        metal_core.lifecycle.commit_tracked(q, [cb])
+        assert metal_core.lifecycle.drain()
+        assert metal_core.lifecycle.in_flight_count() == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. SharedEvent & USER_INTERACTIVE listener (Rust tests 10, 11)
+// ---------------------------------------------------------------------------
+
+test "shared event listener fires on user interactive queue via pure c atomic" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let ev = metal_core.sync.SharedEvent.new(0)?
+        defer ev.close()
+
+        let epoch_before = metal_core.sync.global_event_epoch()
+        let sem = port_metal4.Semaphore.create(0)?
+        defer sem.release()
+        let armed = port_metal4.AtomicSlot.new(1)?
+        defer armed.free()
+
+        let listener = metal_core.sync.shared_listener()?
+        ev.notify_atomic_with_listener(listener, 1, armed, sem)
+        ev.signal_cpu(1)
+        assert sem.wait_ns(5_000_000_000)? == .Signaled
+        assert ev.cached_completed() == 1
+        assert metal_core.sync.global_event_epoch() > epoch_before
+        assert armed.load() == 0
+
+        // Also test `arm_waiter` on a subsequent value.
+        let .Some(waiter) = ev.arm_waiter(2)? else {
+            assert false
+            return
+        }
+        ev.signal_cpu(2)
+        assert waiter.wait_ms(5000)? == .Signaled
+        waiter.close()
+        assert ev.arm_waiter(2)?.is_none()
+    }
+}
+
+test "signal gpu advances completed on poll without wait" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = require_device()?
+        let queue = port_metal4.CommandQueue.new(dev.dev)?
+        defer port_metal4.release(queue.handle())
+        let ev = metal_core.sync.SharedEvent.new_on(dev.dev, 0, port_metal4.AtomicSlot.null())?
+        defer ev.close()
+
+        ev.signal_gpu(queue, 1)
+        assert ev.emitted_value() == 1
+        let deadline = std.sync.wait_clock_ns() + 5_000_000_000
+        while ev.completed() < 1 {
+            assert std.sync.wait_clock_ns() < deadline
+        }
+        assert ev.wait_cpu(1, 100)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Metal 4.1 feature switches & probes (Rust tests 12, 13 + live probes)
+// ---------------------------------------------------------------------------
+
+test "m41 master and sub knobs override cleanly" {
+    provide { port_guest_mem.GuestMemSys, std.sys.Env.Test } {
+        metal_core.m41.reset_env_cache()
+        assert !metal_core.m41.master_enabled()
+        assert !metal_core.m41.view_min_lod_enabled()
+        assert metal_core.m41.block_read_kernels_enabled()
+        assert metal_core.m41.metalfx_offsets_enabled()
+        assert !metal_core.m41.rgb32_texture_buffer_enabled()
+        assert !metal_core.m41.directml_gpu_enabled()
+        assert metal_core.m41.ComputeSchedulingOpts.from_env().cache_key_salt().is_zero()
+
+        std.sys.Env.Test.set("PORT_METAL41", "1")
+        metal_core.m41.reset_env_cache()
+        assert metal_core.m41.master_enabled()
+        assert metal_core.m41.view_min_lod_enabled()
+        assert metal_core.m41.block_read_kernels_enabled()
+        assert metal_core.m41.metalfx_offsets_enabled()
+        assert metal_core.m41.rgb32_texture_buffer_enabled()
+        assert metal_core.m41.directml_gpu_enabled()
+
+        std.sys.Env.Test.set("PORT_METAL41_BLOCK_READ", "0")
+        metal_core.m41.reset_env_cache()
+        assert !metal_core.m41.block_read_kernels_enabled()
+        assert metal_core.m41.view_min_lod_enabled()
+
+        std.sys.Env.Test.set("PORT_METAL41", "0")
+        std.sys.Env.Test.set("PORT_METAL41_VIEW_MIN_LOD", "1")
+        metal_core.m41.reset_env_cache()
+        assert !metal_core.m41.master_enabled()
+        assert metal_core.m41.view_min_lod_enabled()
+        assert !metal_core.m41.metalfx_offsets_enabled()
+
+        // Weak + Persistent must auto-clear persistent flag per Metal 4.1 contract.
+        std.sys.Env.Test.set("PORT_METAL41_FORWARD_PROGRESS", "weak")
+        std.sys.Env.Test.set("PORT_METAL41_PERSISTENT_KERNEL", "1")
+        metal_core.m41.reset_env_cache()
+        let s = metal_core.m41.ComputeSchedulingOpts.from_env()
+        assert s.forward_progress == .Some(.Weak)
+        assert !s.optimize_for_persistent_kernel
+        assert !s.cache_key_salt().is_zero()
+
+        std.sys.Env.Test.set("PORT_METAL41_FORWARD_PROGRESS", "simdgroup_parallel")
+        std.sys.Env.Test.set("PORT_METAL41_CONTENTION_RELIEF", "none")
+        metal_core.m41.reset_env_cache()
+        let s2 = metal_core.m41.ComputeSchedulingOpts.from_env()
+        assert s2.forward_progress == .Some(.SimdGroupParallel)
+        assert s2.contention_relief == .Some(.None)
+        assert s2.optimize_for_persistent_kernel
+        assert s2.cache_key_salt() != s.cache_key_salt()
+
+        metal_core.m41.reset_env_cache()
+    }
+}
+
+test "m41 resolve with probe enables in compat and respects overrides" {
+    provide { port_guest_mem.GuestMemSys, std.sys.Env.Test } {
+        std.sys.Env.Test.set("PORT_SHADER_PROFILE", "strict")
+        metal_core.m41.reset_env_cache()
+        assert !metal_core.m41.resolve_with_probe("PORT_METAL41_VIEW_MIN_LOD", true)
+        assert !metal_core.m41.resolve_with_probe("PORT_METAL41_VIEW_MIN_LOD", false)
+        std.sys.Env.Test.set("PORT_METAL41_VIEW_MIN_LOD", "1")
+        metal_core.m41.reset_env_cache()
+        assert metal_core.m41.resolve_with_probe("PORT_METAL41_VIEW_MIN_LOD", false)
+        std.sys.Env.Test.unset("PORT_METAL41_VIEW_MIN_LOD")
+
+        std.sys.Env.Test.set("PORT_SHADER_PROFILE", "auto")
+        metal_core.m41.reset_env_cache()
+        assert metal_core.m41.resolve_with_probe("PORT_METAL41_VIEW_MIN_LOD", true)
+        assert !metal_core.m41.resolve_with_probe("PORT_METAL41_VIEW_MIN_LOD", false)
+        std.sys.Env.Test.set("PORT_METAL41", "0")
+        metal_core.m41.reset_env_cache()
+        assert !metal_core.m41.resolve_with_probe("PORT_METAL41_VIEW_MIN_LOD", true)
+        std.sys.Env.Test.set("PORT_METAL41_VIEW_MIN_LOD", "1")
+        metal_core.m41.reset_env_cache()
+        assert metal_core.m41.resolve_with_probe("PORT_METAL41_VIEW_MIN_LOD", true)
+        std.sys.Env.Test.unset("PORT_METAL41")
+        std.sys.Env.Test.set("PORT_METAL41_VIEW_MIN_LOD", "0")
+        metal_core.m41.reset_env_cache()
+        assert !metal_core.m41.resolve_with_probe("PORT_METAL41_VIEW_MIN_LOD", true)
+
+        metal_core.m41.reset_env_cache()
+    }
+}
+
+test "m41 resolve view min lod and live runtime probes" {
+    assert metal_core.m41.resolve_view_min_lod((2, 4), std.f32.NAN) == 0.0f32
+    assert metal_core.m41.resolve_view_min_lod((2, 4), 1.5f32) == 0.0f32
+    assert metal_core.m41.resolve_view_min_lod((2, 4), 2.0f32) == 0.0f32
+    assert metal_core.m41.resolve_view_min_lod((2, 4), 3.5f32) == 3.5f32
+    assert metal_core.m41.resolve_view_min_lod((2, 4), 9.0f32) == 6.0f32
+    assert metal_core.m41.resolve_view_min_lod((2, 0), 3.0f32) == 0.0f32
+    assert metal_core.m41.parse_bool_knob("1")
+    assert !metal_core.m41.parse_bool_knob("off")
+
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env.Test } {
+        metal_core.m41.reset_env_cache()
+        let dev = require_device()?
+        let _msl41 = metal_core.m41.runtime_supports_msl41()
+        let _rtz = metal_core.m41.supports_rtz_fp_conversion()
+        let _min_lod = metal_core.m41.view_min_lod_selector_available()
+        let _caps = metal_core.m41.compute_scheduling_caps()
+        let _dev_min_lod = dev.supports_texture_view_min_lod()
+        let _dev_rgb32 = dev.supports_rgb32_texture_buffer()
+
+        let lib = metal_core.m41.library_from_source(
+            dev.dev,
+            "#include <metal_stdlib>\nkernel void m41_smoke() {}\n",
+            metal_core.m41.SourceCompileOpts {},
+        )?
+        port_metal4.release(lib.handle())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. PooledUploadRing, Device.run_sync_resident, gpucapture, pipeline, recipes
+// ---------------------------------------------------------------------------
+
+test "pooled upload ring allocates aligns recycles and trims" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = require_device()?
+        let _ = metal_core.upload.trim_pool(dev)
+        dev.commit_residency()
+
+        let ring = metal_core.upload.PooledUploadRing.empty()
+        let s1 = ring.alloc_bytes(dev, [0xAAu8, 0xBBu8], 16)?
+        assert s1.offset == 0
+        assert s1.gpu_address != 0
+        let out1: [u8; 4] = [0xFFu8; 4]
+        s1.buf.read(0, mut out1)?
+        assert out1[0] == 0xAAu8 && out1[1] == 0xBBu8 && out1[2] == 0u8 && out1[3] == 0u8
+
+        let s2 = ring.alloc_zeroed(dev, 8, 64)?
+        assert s2.offset == 64
+        let addr3 = ring.alloc_addr(dev, [1u8, 2u8, 3u8, 4u8], 256)?
+        assert (addr3 & 255) == 0
+
+        let detached = ring.take_chunks()
+        assert ring.cursor() == 0
+        detached.close()
+        let (cnt, bytes) = metal_core.upload.pool_stats()
+        assert cnt == 1 && bytes >= metal_core.upload.DEFAULT_CHUNK_BYTES
+
+        ring.reset_sync()
+        ring.close()
+        let evicted = metal_core.upload.trim_pool(dev)
+        assert evicted == 1
+        dev.commit_residency()
+    }
+}
+
+test "device open close reported vram and run sync resident smoke" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env.Test } {
+        let d = metal_core.device.Device.open_default()?
+        assert !d.name.is_empty()
+        assert d.metal4
+        assert d.apple_gpu_family >= 7
+        assert d.gpu_core_count > 0
+        assert d.unified_memory
+        assert d.supports_sample_count(1)
+        let _prog = d.supports_programmable_sample_positions()
+        let _rog = d.supports_raster_order_groups()
+        let _nax = d.has_neural_accelerators()
+        let _fp8 = d.has_native_fp8_nax()
+
+        metal_core.device.reset_vram_override_cache()
+        std.sys.Env.Test.set("PORT_VRAM_MB", "8192")
+        assert d.reported_vram() == (8192u64 << 20)
+        metal_core.device.reset_vram_override_cache()
+        std.sys.Env.Test.unset("PORT_VRAM_MB")
+        let default_vram = d.reported_vram()
+        assert default_vram >= metal_core.device.MIN_REPORTED_VRAM
+        assert default_vram <= metal_core.device.MAX_REPORTED_VRAM
+        assert d.reported_vram_with_override(.None, true) == metal_core.device.MIN_REPORTED_VRAM
+
+        d.run_sync_resident("smoke") { _cb => () }?
+        d.close()
+    }
+}
+
+test "gpucapture config parsing labels and state machine" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env.Test, std.sys.MemFs } {
+        metal_core.gpucapture.reset_cache()
+        assert !metal_core.gpucapture.enabled()
+        assert metal_core.gpucapture.pipeline_label("", "cs", 0x1234).is_none()
+        assert metal_core.gpucapture.pre_device_init().is_none()
+        assert metal_core.gpucapture.on_present(1) == .Unconfigured
+        assert !metal_core.gpucapture.is_capturing()
+
+        std.sys.Env.Test.set("PORT_GPU_CAPTURE", "/nonexistent/trace.gputrace")
+        std.sys.Env.Test.set("PORT_GPU_CAPTURE_AT", "1")
+        std.sys.Env.Test.set("PORT_GPU_CAPTURE_FRAMES", "3")
+        metal_core.gpucapture.reset_cache()
+        assert metal_core.gpucapture.enabled()
+        let .Some(cfg) = metal_core.gpucapture.config() else {
+            assert false
+            return
+        }
+        assert cfg.at == 2
+        assert cfg.frames == 3
+        assert metal_core.gpucapture.pre_device_init() == .Some(("MTL_CAPTURE_ENABLED", "1"))
+        assert metal_core.gpucapture.pipeline_label("", "cs", 0xAB) == .Some("cs 00000000000000ab")
+        assert metal_core.gpucapture.pipeline_label("given", "cs", 0xAB).is_none()
+        assert metal_core.gpucapture.on_present(10) == .MissedWindow { present: 10, at: 2 }
+        assert metal_core.gpucapture.state() == .Done
+        metal_core.gpucapture.reset_cache()
+    }
+}
+
+test "pipeline cache compile flush reload archive only and inspect" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let tmp = std.r#test.TempDir.with_prefix("metal_core_pso_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dev = require_device()?
+
+        let cfg = pso_manifest.PipelineCacheConfig {
+            dir: .Some(tmp.path())
+            max_archives: 8
+            flush_on_drop: false
+        }
+        let cache = metal_core.pipeline.PipelineCache.open(dev.dev, cfg)?
+        assert cache.is_cold_device()
+        assert !cache.device_identity_str().is_empty()
+
+        let msl = "#include <metal_stdlib>\nusing namespace metal;\nkernel void pso_smoke(device uint *out [[buffer(0)]]) { out[0] = 7u; }\n"
+        let lib = cache.library_from_source("pso_smoke", msl)?
+        defer port_metal4.release(lib.handle())
+
+        let key = shader_types.Hash128.from_parts(0x1111u64, 0x2222u64)
+        let desc = metal_core.pipeline.ComputePipelineDesc {
+            compute: metal_core.pipeline.function_descriptor(lib, "pso_smoke")
+            label: "pso_smoke"
+        }
+
+        // Archive-only miss must not increment failures or mark dirty.
+        let miss = metal_core.pipeline.run_archive_only() {
+            try cache.compute_pipeline(.Some(key), desc)
+        }
+        assert miss is .Err(.ArchiveMiss { .. })
+        assert cache.stats().failures == 0
+        assert cache.flush()?.is_none()
+
+        // Cold compile -> memory hit -> flush.
+        let (p1, m1) = cache.compute_pipeline_with_meta(.Some(key), desc)?
+        assert m1.outcome == .Compiled
+        port_metal4.release(p1.handle())
+
+        let (p2, m2) = cache.compute_pipeline_with_meta(.Some(key), desc)?
+        assert m2.outcome == .MemoryHit
+        port_metal4.release(p2.handle())
+
+        assert cache.flush_if_dirty_compiles(5)?.is_none()
+        let flushed = cache.flush()?
+        assert flushed.is_some()
+
+        let digest = shader_types.Hash128.from_parts(0xCAFEu64, 0xBABEu64)
+        assert !cache.is_manifest_prewarmed(digest)
+        cache.mark_manifest_prewarmed(digest)?
+        assert cache.is_manifest_prewarmed(digest)
+        cache.close()
+
+        // Inspect offline and reopen -> archive hit without compiler.
+        let summary = metal_core.pipeline.inspect_device_cache(dev.dev, tmp.path())?
+        assert summary.archive_files == 1
+        assert summary.index_files == 1
+        assert summary.indexed_keys == 1
+        assert summary.total_archive_bytes > 0
+        assert summary.prewarmed_manifest_digests.len() == 1
+
+        let cache2 = metal_core.pipeline.PipelineCache.open(dev.dev, cfg)?
+        assert cache2.loaded_archive_count() == 1
+        assert cache2.has_indexed_compute_key(key)
+        assert !cache2.has_indexed_render_key(key)
+        assert cache2.is_manifest_prewarmed(digest)
+
+        let (p3, m3) = metal_core.pipeline.run_archive_only() {
+            cache2.compute_pipeline_with_meta(.Some(key), desc)?
+        }?
+        assert m3.outcome == .ArchiveHit
+        port_metal4.release(p3.handle())
+        cache2.close()
+    }
+}
+
+test "recipe writer deduplicates persists blobs discovers and registers hooks" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, port_guest_mem.GuestMemSys } {
+        let tmp = std.r#test.TempDir.with_prefix("metal_core_rec_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let fb_dir = std.path.join(tmp.path(), "fb")
+        let fb = metal_core.recipes.RecipeWriter.open(fb_dir)?
+        let blob_data: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+        let blob_hash = shader_types.hash128(blob_data)
+        fb.ensure_blob_with_hash(blob_hash, blob_data)?
+        let r_fb = pso_manifest.PsoRecipe.Compute {
+            rs_hash: blob_hash
+            cs_hash: blob_hash
+            pin_tg: false
+            immut_opt: true
+        }
+        assert fb.record_recipe(r_fb, false)?
+        fb.close()
+
+        let own_dir = std.path.join(tmp.path(), "own")
+        let w = metal_core.recipes.RecipeWriter.open_with_fallbacks(own_dir, [fb_dir.clone()])?
+        assert w.clean_tail()
+        assert w.len() == 1
+        // Fallback record is deduplicated.
+        let r_fb2 = pso_manifest.PsoRecipe.Compute {
+            rs_hash: blob_hash
+            cs_hash: blob_hash
+            pin_tg: false
+            immut_opt: true
+        }
+        assert !w.record_recipe(r_fb2, false)?
+        w.ensure_blob_from_fallbacks(blob_hash)?
+        assert w.has_stored_blob(blob_hash)
+
+        let r_new = pso_manifest.PsoRecipe.Compute {
+            rs_hash: shader_types.Hash128.from_u64(99)
+            cs_hash: blob_hash
+            pin_tg: true
+            immut_opt: false
+        }
+        assert w.record_recipe(r_new, false)?
+        assert w.appended_in_session() == 1
+        assert w.len() == 2
+        w.close()
+
+        let d = metal_core.recipes.manifest_dir_digest(own_dir)?
+        assert !d.is_zero()
+
+        // Hook registry.
+        assert (try metal_core.recipes.sm13_hooks()).is_err()
+        assert (try metal_core.recipes.vulkan_hooks()).is_err()
+        metal_core.recipes.register_opengl_hooks(metal_core.recipes.OpenGlHooks {
+            abi_version: 1
+            replay_tag: 7
+        })
+        let glh = metal_core.recipes.opengl_hooks()?
+        assert glh.abi_version == 1 && glh.replay_tag == 7
+
+        // Ledger key delegation.
+        assert metal_core.recipes.ledger_key(shader_types.Hash128.zero(), "ir30").is_zero()
+        assert metal_core.recipes.ledger_key(d, "ir30") == d
+    }
+}

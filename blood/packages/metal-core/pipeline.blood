@@ -1,0 +1,1157 @@
+/// Metal 4 `PipelineCache` (`MTL4Compiler` + `MTL4Archive` + `MTL4PipelineDataSetSerializer`)
+/// and content-addressed `MTLLibrary` helpers shared across all graphics backends.
+namespace metal_core.pipeline
+
+priv const MAX_SIDECAR_BYTES: u64 = 64u64 << 20
+priv const MAX_LEDGER_BYTES: u64 = 16u64 << 20
+
+/// Reference to a named function inside an `MTLLibrary` (Blood equivalent of
+/// `MTL4LibraryFunctionDescriptor`).
+@derive(Eq)
+pub struct FunctionRef {
+    pub library: port_metal4.Library
+    pub name: str
+}
+
+pub fn function_descriptor(lib: port_metal4.Library, name: str) -> FunctionRef {
+    FunctionRef { library: lib, name: name.clone() }
+}
+
+/// Compute pipeline creation descriptor forwarded to `port_metal4.ComputePipeline.new`.
+@derive(Eq)
+pub struct ComputePipelineDesc {
+    pub compute: FunctionRef
+    pub scheduling: metal_core.m41.ComputeSchedulingOpts = metal_core.m41.ComputeSchedulingOpts {}
+    pub label: str = ""
+}
+
+/// Render pipeline creation descriptor forwarded to `port_metal4.RenderPipeline.new`.
+@derive(Eq)
+pub struct RenderPipelineDesc {
+    pub vs: FunctionRef
+    pub fs: Option<FunctionRef> = .None
+    pub attrs: Vec<port_metal4.VertexAttrDesc> = []
+    pub layouts: Vec<port_metal4.VertexLayoutDesc> = []
+    pub colors: Vec<port_metal4.ColorAttachmentDesc> = []
+    pub depth_format: u32 = port_metal4.PIXEL_FORMAT_INVALID
+    pub topology_class: u32 = port_metal4.TOPOLOGY_TRIANGLE
+    pub sample_count: u32 = 1
+    pub label: str = ""
+}
+
+/// Options for compiling MSL source via `PipelineCache.library_from_source_with_compile_opts`.
+@derive(Copy, Eq, Show, Default)
+pub struct SourceCompileOptions {
+    pub fast_math: bool = false
+    pub rtz_fp_conversion: bool = false
+}
+
+/// Pipeline handle reference: distinguishes a borrowed handle from an owned
+/// retained handle requiring `release` after lazy re-specialization.
+@derive(Copy, Eq)
+pub enum PsoRef<T> {
+    Borrowed(T)
+    Owned(T)
+}
+
+/// Extract the underlying handle value from `r`.
+pub fn PsoRef.get<T: Copy>(move r: PsoRef<T>) -> T {
+    match r {
+        .Borrowed(v) => v
+        .Owned(v) => v
+    }
+}
+
+/// Release a `PsoRef<port_metal4.MtlHandle>` if `.Owned`.
+pub fn release_pso_ref(r: PsoRef<port_metal4.MtlHandle>) needs { port_metal4.Metal4Ffi } {
+    if r is .Owned(h) {
+        port_metal4.release(h)
+    }
+}
+
+/// Format host OS version as `"major.minor.patch"` from `port_metal4.os_version()`.
+/// Note: `port_metal4` exposes numeric `(major, minor, patch)` rather than the full
+/// `NSProcessInfo.operatingSystemVersionString` build identifier.
+pub fn device_os_version_string() -> str needs { port_metal4.Metal4Ffi } {
+    let v = port_metal4.os_version()
+    "${v.x}.${v.y}.${v.z}"
+}
+
+/// Format canonical `<device name> | <os version>` identity string.
+pub fn device_identity(dev: port_metal4.Device) -> str needs { port_metal4.Metal4Ffi } {
+    pso_manifest.device_identity(dev.name(), device_os_version_string())
+}
+
+/// Format canonical `<sanitized-gpu>-<16-hex-xxh64>` subdirectory name.
+pub fn device_dir_name(dev: port_metal4.Device) -> str needs { port_metal4.Metal4Ffi } {
+    pso_manifest.device_dir_name(dev.name(), device_os_version_string())
+}
+
+/// Resolve `PipelineCacheConfig` from `std.sys.Env` using `shader_types` and `pso_manifest`.
+pub fn config_from_env() -> pso_manifest.PipelineCacheConfig needs { std.sys.Env } {
+    let shader_cfg = shader_types.CacheConfig.resolve_env(
+        std.sys.Env.var(shader_types.ENV_SHADER_CACHE),
+        std.sys.Env.var(shader_types.ENV_SHADER_CACHE_LEGACY),
+        std.sys.Env.var(shader_types.ENV_TRANSLATOR_HOME),
+        std.sys.Env.var(shader_types.ENV_DRIVE_C_LEGACY),
+        std.sys.Env.var("HOME"),
+        std.sys.Env.var(shader_types.ENV_SHADER_CACHE_MEM_MB),
+        false,
+    )
+    pso_manifest.PipelineCacheConfig.resolve_env(
+        std.sys.Env.var(pso_manifest.ENV_PSO_CACHE),
+        std.sys.Env.var(pso_manifest.ENV_PSO_CACHE_LEGACY),
+        shader_cfg.disk_dir,
+        std.sys.Env.var(pso_manifest.ENV_PSO_MAX_ARCHIVES),
+        std.sys.Env.var(pso_manifest.ENV_PSO_MAX_ARCHIVES_LEGACY),
+        false,
+    )
+}
+
+/// True while executing inside `run_archive_only` on the current OS thread.
+pub fn is_archive_only_mode() -> bool needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.tls_get(metal_core.TLS_SLOT_ARCHIVE_ONLY) != 0
+}
+
+priv fn restore_archive_only_tls(prev: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.tls_set(metal_core.TLS_SLOT_ARCHIVE_ONLY, prev)
+}
+
+/// Execute `f` in thread-local archive-only mode: `compute_pipeline` and
+/// `render_pipeline` only satisfy requests from in-memory dedup or loaded
+/// `MTL4Archive`s, failing with `CoreError.ArchiveMiss` on miss without invoking
+/// `MTL4Compiler`, incrementing failure counters, or marking the cache dirty.
+pub fn run_archive_only<R>(
+    f: () -> R from { f } fails E,
+) -> R needs { port_guest_mem.GuestMemSys } fails E {
+    let prev = port_guest_mem.GuestMemSys.tls_get(metal_core.TLS_SLOT_ARCHIVE_ONLY)
+    port_guest_mem.GuestMemSys.tls_set(metal_core.TLS_SLOT_ARCHIVE_ONLY, 1)
+    defer restore_archive_only_tls(prev)
+    f()?
+}
+
+// ---------------------------------------------------------------------------
+// `PipelineCache` implementation
+// ---------------------------------------------------------------------------
+
+priv struct LoadedArchive {
+    archive: port_metal4.Archive
+    path: str
+    file_name: str
+    index: Option<pso_manifest.ArchiveIndex>
+}
+
+struct PipelineCacheInner {
+    dev: port_metal4.Device
+    compiler: port_metal4.Compiler
+    serializer: port_metal4.PipelineSerializer
+    archives: Vec<LoadedArchive>
+    compute_mem: Map<shader_types.Hash128, port_metal4.ComputePipeline>
+    render_mem: Map<shader_types.Hash128, port_metal4.RenderPipeline>
+    serializer_keys: Set<pso_manifest.ExpectedCacheKey>
+    serializer_has_unkeyed: bool
+    prewarmed: Set<shader_types.Hash128>
+    root_dir: Option<str>
+    device_dir: Option<str>
+    device_id: str
+    max_archives: u64
+    dirty: bool
+    compiles_since_flush: u64
+    stats: shader_types.PipelineCacheStats
+    post_batch_slot: port_metal4.AtomicSlot
+}
+
+/// Shared handle to a Tier-2 Metal 4 pipeline cache (`MTL4Compiler` + `MTL4Archive`s).
+@derive(Copy, Eq)
+pub struct PipelineCache {
+    priv state_box: u64
+}
+
+priv fn read_sidecar_index(archive_path: str) -> Option<pso_manifest.ArchiveIndex> needs { std.sys.Fs } {
+    let archive_stat = match (try std.sys.Fs.lstat(archive_path)) {
+        .Ok(st) => st
+        .Err(_) => return .None
+    }
+    if !(archive_stat.kind is .File) || archive_stat.len == 0 {
+        return .None
+    }
+    let idx = pso_manifest.idx_path(archive_path)
+    let raw = match (try std.sys.Fs.read_regular_bounded_nofollow(idx, MAX_SIDECAR_BYTES)) {
+        .Ok(b) => b
+        .Err(_) => return .None
+    }
+    match (try pso_manifest.decode_archive_index(raw.view_of(), archive_stat.len)) {
+        .Ok(parsed) => .Some(parsed)
+        .Err(_) => .None
+    }
+}
+
+priv fn read_prewarmed_set(device_dir: str) -> Set<shader_types.Hash128> needs { std.sys.Fs } {
+    let out: Set<shader_types.Hash128> = Set.new()
+    let path = std.path.join(device_dir, pso_manifest.PREWARMED_MANIFESTS_FILE)
+    let raw = match (try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_LEDGER_BYTES)) {
+        .Ok(b) => b
+        .Err(_) => return out
+    }
+    let text = match (try std.text.from_utf8_slice(raw.view_of())) {
+        .Ok(s) => s
+        .Err(_) => return out
+    }
+    let digests = pso_manifest.parse_prewarmed_manifests(text)
+    for i in 0u64..digests.len() {
+        let _ = out.insert(digests[i])
+    }
+    out
+}
+
+priv fn make_compiler_pair(
+    dev: port_metal4.Device,
+    with_serializer: bool,
+) -> (port_metal4.Compiler, port_metal4.PipelineSerializer) needs { port_metal4.Metal4Ffi } fails { metal_core.CoreError } {
+    if !with_serializer {
+        let comp = try { port_metal4.Compiler.new(dev)? } catch {
+            e => fail metal_core.err_from_metal(e)
+        }
+        return (comp, port_metal4.PipelineSerializer.null())
+    }
+    let ser = try { port_metal4.PipelineSerializer.new(dev, port_metal4.SERIALIZER_CAPTURE_BINARIES)? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+    let comp = try { port_metal4.Compiler.new_with_serializer(dev, ser, "port-metal4-pso-cache")? } catch {
+        e => {
+            port_metal4.release(ser.handle())
+            fail metal_core.err_from_metal(e)
+        }
+    }
+    (comp, ser)
+}
+
+priv fn release_cache_inner_handles(inner: PipelineCacheInner) needs { port_metal4.Metal4Ffi } {
+    let ck = inner.compute_mem.keys_view()
+    for i in 0u64..ck.len() {
+        if inner.compute_mem.lookup(ck[i]) is .Some(p) {
+            port_metal4.release(p.handle())
+        }
+    }
+    let rk = inner.render_mem.keys_view()
+    for i in 0u64..rk.len() {
+        if inner.render_mem.lookup(rk[i]) is .Some(p) {
+            port_metal4.release(p.handle())
+        }
+    }
+    for i in 0u64..inner.archives.len() {
+        port_metal4.release(inner.archives[i].archive.handle())
+    }
+    port_metal4.release(inner.compiler.handle())
+    port_metal4.release(inner.serializer.handle())
+    port_metal4.release(inner.dev.handle())
+}
+
+/// Open a `PipelineCache` on `dev` using `config` (`config.dir == .None` runs memory-only).
+pub fn PipelineCache.open(
+    dev: port_metal4.Device,
+    config: pso_manifest.PipelineCacheConfig,
+) -> PipelineCache needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+
+    let dev_id = device_identity(dev)
+    let archives: Vec<LoadedArchive> = []
+    let prewarmed: Set<shader_types.Hash128> = Set.new()
+    let stats = shader_types.PipelineCacheStats.zero()
+    let device_dir: Option<str> = .None
+    if config.dir is .Some(root) {
+        let ddir = std.path.join(root, device_dir_name(dev))
+        try { std.sys.Fs.make_dir_all(ddir)? } catch {
+            e => fail metal_core.err_from_io(e)
+        }
+        if (try std.sys.Fs.list(ddir)) is .Ok(entries) {
+            let names: Vec<str> = []
+            for i in 0u64..entries.len() {
+                let name = entries[i].name
+                if !name.starts_with(pso_manifest.TMP_PREFIX)
+                    && name.ends_with(".${pso_manifest.ARCHIVE_EXT}")
+                    && entries[i].kind is .File
+                {
+                    names.push(name.clone())
+                }
+            }
+            names.sort_by { a, b => std.text.cmp(a, b) }
+            for i in 0u64..names.len() {
+                let fname = names[i]
+                let fpath = std.path.join(ddir, fname)
+                match (try port_metal4.Archive.open(dev, fpath)) {
+                    .Ok(arc) => {
+                        let idx = read_sidecar_index(fpath)
+                        archives.push(LoadedArchive {
+                            archive: arc
+                            path: fpath
+                            file_name: fname.clone()
+                            index: idx
+                        })
+                        stats.archives_loaded += 1
+                    }
+                    .Err(_) => {
+                        stats.archives_rejected += 1
+                    }
+                }
+            }
+        }
+        prewarmed = read_prewarmed_set(ddir)
+        device_dir = .Some(ddir)
+    }
+    let (compiler, serializer) = make_compiler_pair(dev, device_dir.is_some())?
+    let retained_dev = port_metal4.Device.from_handle(port_metal4.retain(dev.handle()))
+    let inner = PipelineCacheInner {
+        dev: retained_dev
+        compiler: compiler
+        serializer: serializer
+        archives: archives
+        compute_mem: Map.new()
+        render_mem: Map.new()
+        serializer_keys: Set.new()
+        serializer_has_unkeyed: false
+        prewarmed: prewarmed
+        root_dir: config.dir.clone()
+        device_dir: device_dir
+        device_id: dev_id
+        max_archives: config.max_archives
+        dirty: false
+        compiles_since_flush: 0
+        stats: stats
+        post_batch_slot: port_metal4.AtomicSlot.null()
+    }
+    let shared = Shared.new_mutex(move inner)
+    let raw = match std.hot.try_box_new_shared<Shared<Mutex<PipelineCacheInner>>>(move shared) {
+        .Ok(h) => h
+        .Err(unconsumed) => {
+            Shared.release_mutex_with(move unconsumed) { move inn => release_cache_inner_handles(inn) }
+            fail .Failed { message: "failed to allocate PipelineCache state slot" }
+        }
+    }
+    PipelineCache { state_box: raw }
+}
+
+/// Open a `PipelineCache` on `dev` using `config_from_env()`.
+pub fn PipelineCache.from_env(
+    dev: port_metal4.Device,
+) -> PipelineCache needs { port_metal4.Metal4Ffi, std.sys.Env, std.sys.Fs } fails { metal_core.CoreError } {
+    let cfg = config_from_env()
+    PipelineCache.open(dev, cfg)?
+}
+
+/// Release an owned `PipelineCache` (do not call on the singleton returned by `pso_cache()`).
+pub fn PipelineCache.close(move c: PipelineCache) needs { port_metal4.Metal4Ffi } {
+    if c.state_box != 0 {
+        if std.hot.try_box_into_inner<Shared<Mutex<PipelineCacheInner>>>(c.state_box) is .Some(s) {
+            Shared.release_mutex_with(move s) { move inn => release_cache_inner_handles(inn) }
+        }
+    }
+}
+
+priv fn lock_cache(c: PipelineCache) -> Shared<Mutex<PipelineCacheInner>> fails { metal_core.CoreError } {
+    match metal_core.clone_shared_box<Mutex<PipelineCacheInner>>(c.state_box) {
+        .Some(s) => s
+        .None => fail .Unavailable { message: "PipelineCache is closed" }
+    }
+}
+
+pub fn PipelineCache.compiler(c: PipelineCache) -> port_metal4.Compiler {
+    let .Some(s) = metal_core.clone_shared_box<Mutex<PipelineCacheInner>>(c.state_box) else {
+        return port_metal4.Compiler.null()
+    }
+    defer Shared.release_mutex(move s)
+    Shared.with_mutex(s) { mut inn => inn.compiler }
+}
+
+/// Attach an atomic counter slot incremented after each mid-frame PSO batch flush.
+pub fn PipelineCache.set_post_batch_slot(c: PipelineCache, slot: port_metal4.AtomicSlot) {
+    let .Some(s) = metal_core.clone_shared_box<Mutex<PipelineCacheInner>>(c.state_box) else { return }
+    defer Shared.release_mutex(move s)
+    Shared.with_mutex(s) { mut inn => inn.post_batch_slot = slot }
+}
+
+pub fn PipelineCache.dir(c: PipelineCache) -> Option<str> {
+    let .Some(s) = metal_core.clone_shared_box<Mutex<PipelineCacheInner>>(c.state_box) else { return .None }
+    defer Shared.release_mutex(move s)
+    Shared.with_mutex(s) { mut inn => inn.device_dir.clone() }
+}
+
+pub fn PipelineCache.root_dir(c: PipelineCache) -> Option<str> {
+    let .Some(s) = metal_core.clone_shared_box<Mutex<PipelineCacheInner>>(c.state_box) else { return .None }
+    defer Shared.release_mutex(move s)
+    Shared.with_mutex(s) { mut inn => inn.root_dir.clone() }
+}
+
+pub fn PipelineCache.device_identity_str(c: PipelineCache) -> str {
+    let .Some(s) = metal_core.clone_shared_box<Mutex<PipelineCacheInner>>(c.state_box) else { return "" }
+    defer Shared.release_mutex(move s)
+    Shared.with_mutex(s) { mut inn => inn.device_id.clone() }
+}
+
+pub fn PipelineCache.is_cold_device(c: PipelineCache) -> bool {
+    c.loaded_archive_count() == 0
+}
+
+pub fn PipelineCache.loaded_archive_count(c: PipelineCache) -> u64 {
+    let .Some(s) = metal_core.clone_shared_box<Mutex<PipelineCacheInner>>(c.state_box) else { return 0 }
+    defer Shared.release_mutex(move s)
+    Shared.with_mutex(s) { mut inn => inn.archives.len() }
+}
+
+pub fn PipelineCache.indexed_key_count(c: PipelineCache) -> u64 {
+    let .Some(s) = metal_core.clone_shared_box<Mutex<PipelineCacheInner>>(c.state_box) else { return 0 }
+    defer Shared.release_mutex(move s)
+    Shared.with_mutex(s) { mut inn =>
+        let uniq: Set<pso_manifest.ExpectedCacheKey> = Set.new()
+        for i in 0u64..inn.archives.len() {
+            if inn.archives[i].index is .Some(idx) {
+                for j in 0u64..idx.keys.len() {
+                    let _ = uniq.insert(idx.keys[j])
+                }
+            }
+        }
+        uniq.len()
+    }
+}
+
+pub fn PipelineCache.unindexed_archive_count(c: PipelineCache) -> u64 {
+    let .Some(s) = metal_core.clone_shared_box<Mutex<PipelineCacheInner>>(c.state_box) else { return 0 }
+    defer Shared.release_mutex(move s)
+    Shared.with_mutex(s) { mut inn =>
+        let n: u64 = 0
+        for i in 0u64..inn.archives.len() {
+            if inn.archives[i].index.is_none() {
+                n += 1
+            }
+        }
+        n
+    }
+}
+
+priv fn has_indexed_key(c: PipelineCache, needle: pso_manifest.ExpectedCacheKey) -> bool {
+    let .Some(s) = metal_core.clone_shared_box<Mutex<PipelineCacheInner>>(c.state_box) else { return false }
+    defer Shared.release_mutex(move s)
+    Shared.with_mutex(s) { mut inn =>
+        for i in 0u64..inn.archives.len() {
+            if inn.archives[i].index is .Some(idx) && idx.contains(needle) {
+                return true
+            }
+        }
+        false
+    }
+}
+
+pub fn PipelineCache.has_indexed_compute_key(c: PipelineCache, key: shader_types.Hash128) -> bool {
+    has_indexed_key(c, .Compute { key: key })
+}
+
+pub fn PipelineCache.has_indexed_render_key(c: PipelineCache, key: shader_types.Hash128) -> bool {
+    has_indexed_key(c, .Render { key: key })
+}
+
+pub fn PipelineCache.is_manifest_prewarmed(c: PipelineCache, digest: shader_types.Hash128) -> bool {
+    if digest.is_zero() { return false }
+    let .Some(s) = metal_core.clone_shared_box<Mutex<PipelineCacheInner>>(c.state_box) else { return false }
+    defer Shared.release_mutex(move s)
+    Shared.with_mutex(s) { mut inn => inn.prewarmed.contains(digest) }
+}
+
+priv fn write_prewarmed_file_locked(ddir: str, digest: shader_types.Hash128) needs { std.sys.Fs } fails { metal_core.CoreError } {
+    let lock_path = std.path.join(ddir, pso_manifest.DIR_LOCK_FILE)
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.with_lock(lock_path, .Exclusive) {
+            let merged = read_prewarmed_set(ddir)
+            let _ = merged.insert(digest)
+            let items = merged.items_view()
+            let encoded = pso_manifest.encode_prewarmed_manifests(items)
+            let dst = std.path.join(ddir, pso_manifest.PREWARMED_MANIFESTS_FILE)
+            let raw: [u8] = encoded
+            std.sys.Fs.write_durable(dst, raw, .Ordered)?
+        }?
+    }
+    if res is .Err(e) {
+        fail metal_core.err_from_io(e)
+    }
+}
+
+/// Record `digest` in `prewarmed_manifests.txt` (durably, under `.pso_cache.lock`).
+pub fn PipelineCache.mark_manifest_prewarmed(
+    c: PipelineCache,
+    digest: shader_types.Hash128,
+) needs { std.sys.Fs } fails { metal_core.CoreError } {
+    if digest.is_zero() { return }
+    let s = lock_cache(c)?
+    defer Shared.release_mutex(move s)
+    let res: Result<(), metal_core.CoreError> = Shared.with_mutex(s) { mut inn =>
+        let _ = inn.prewarmed.insert(digest)
+        match inn.device_dir {
+            .Some(ddir) => try { write_prewarmed_file_locked(ddir, digest)? }
+            .None => .Ok(())
+        }
+    }
+    res?
+}
+
+pub fn PipelineCache.stats(c: PipelineCache) -> shader_types.PipelineCacheStats {
+    let .Some(s) = metal_core.clone_shared_box<Mutex<PipelineCacheInner>>(c.state_box) else {
+        return shader_types.PipelineCacheStats.zero()
+    }
+    defer Shared.release_mutex(move s)
+    Shared.with_mutex(s) { mut inn => inn.stats.clone() }
+}
+
+/// Compile MSL source into an `MTLLibrary` using this cache's `MTL4Compiler`.
+pub fn PipelineCache.library_from_source_with_compile_opts(
+    c: PipelineCache,
+    name: str,
+    source: str,
+    opts: SourceCompileOptions,
+) -> port_metal4.Library needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env } fails { metal_core.CoreError } {
+    let s = lock_cache(c)?
+    defer Shared.release_mutex(move s)
+    let compiler = Shared.with_mutex(s) { mut inn => inn.compiler }
+    let lang = metal_core.m41.preferred_runtime_language_version()
+    let math_mode = if opts.fast_math { port_metal4.MATH_MODE_FAST } else { port_metal4.MATH_MODE_SAFE }
+    let rtz = opts.rtz_fp_conversion && port_metal4.supports_rtz_fp_conversion()
+    try { compiler.library_from_source(name, source, lang, math_mode, rtz)? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+}
+
+pub fn PipelineCache.library_from_source_with_opts(
+    c: PipelineCache,
+    name: str,
+    source: str,
+    fast_math: bool,
+) -> port_metal4.Library needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env } fails { metal_core.CoreError } {
+    c.library_from_source_with_compile_opts(name, source, SourceCompileOptions { fast_math: fast_math, rtz_fp_conversion: false })?
+}
+
+pub fn PipelineCache.library_from_source(
+    c: PipelineCache,
+    name: str,
+    source: str,
+) -> port_metal4.Library needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env } fails { metal_core.CoreError } {
+    c.library_from_source_with_opts(name, source, false)?
+}
+
+priv fn should_probe_archive(arc: LoadedArchive, expected: Option<pso_manifest.ExpectedCacheKey>) -> bool {
+    let .Some(needle) = expected else { return true }
+    let .Some(idx) = arc.index else { return true }
+    idx.contains(needle)
+}
+
+priv fn compute_pipeline_locked(
+    mut inn: PipelineCacheInner,
+    key: Option<shader_types.Hash128>,
+    desc: ComputePipelineDesc,
+    sched: metal_core.m41.ResolvedComputeScheduling,
+    archive_only: bool,
+) -> (port_metal4.ComputePipeline, shader_types.CacheBuildMeta) needs { port_metal4.Metal4Ffi } fails { metal_core.CoreError } {
+    if key is .Some(k) && inn.compute_mem.lookup(k) is .Some(cached) {
+        inn.stats.memory_hits += 1
+        let retained = port_metal4.ComputePipeline.from_handle(port_metal4.retain(cached.handle()))
+        return (retained, shader_types.CacheBuildMeta { outcome: .MemoryHit, lookup_ns: 0, wait_ns: 0, compile_ns: 0 })
+    }
+    let expected: Option<pso_manifest.ExpectedCacheKey> = match key {
+        .Some(k) => .Some(.Compute { key: k })
+        .None => .None
+    }
+    let t_lookup = std.sync.wait_clock_ns()
+    for i in 0u64..inn.archives.len() {
+        if !should_probe_archive(inn.archives[i], expected) {
+            continue
+        }
+        let hit = try port_metal4.ComputePipeline.new(
+            port_metal4.Compiler.null(),
+            inn.archives[i].archive,
+            port_metal4.PipelineSerializer.null(),
+            desc.compute.library,
+            desc.compute.name,
+            sched.contention_relief,
+            sched.forward_progress,
+            sched.persistent_kernel,
+            desc.label,
+        )
+        if hit is .Ok(pso) {
+            let lookup_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t_lookup)
+            inn.stats.archive_hits += 1
+            inn.stats.lookup_nanos += lookup_ns
+            if key is .Some(k) {
+                let stored = port_metal4.ComputePipeline.from_handle(port_metal4.retain(pso.handle()))
+                inn.compute_mem.insert(k, stored)
+            }
+            return (pso, shader_types.CacheBuildMeta { outcome: .ArchiveHit, lookup_ns: lookup_ns, wait_ns: 0, compile_ns: 0 })
+        }
+    }
+    let lookup_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t_lookup)
+    inn.stats.lookup_nanos += lookup_ns
+    if archive_only {
+        fail .ArchiveMiss { message: "compute pipeline ${desc.compute.name} missed loaded MTL4 archives in archive-only mode" }
+    }
+    let t_compile = std.sync.wait_clock_ns()
+    let built = try port_metal4.ComputePipeline.new(
+        inn.compiler,
+        port_metal4.Archive.null(),
+        inn.serializer,
+        desc.compute.library,
+        desc.compute.name,
+        sched.contention_relief,
+        sched.forward_progress,
+        sched.persistent_kernel,
+        desc.label,
+    )
+    let compile_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t_compile)
+    match built {
+        .Ok(pso) => {
+            inn.stats.compiles += 1
+            inn.stats.compile_nanos += compile_ns
+            inn.dirty = true
+            inn.compiles_since_flush += 1
+            match key {
+                .Some(k) => {
+                    let stored = port_metal4.ComputePipeline.from_handle(port_metal4.retain(pso.handle()))
+                    inn.compute_mem.insert(k, stored)
+                    let _ = inn.serializer_keys.insert(.Compute { key: k })
+                }
+                .None => inn.serializer_has_unkeyed = true
+            }
+            (pso, shader_types.CacheBuildMeta { outcome: .Compiled, lookup_ns: lookup_ns, wait_ns: 0, compile_ns: compile_ns })
+        }
+        .Err(e) => {
+            inn.stats.failures += 1
+            fail metal_core.err_from_metal(e)
+        }
+    }
+}
+
+/// Look up or compile a compute pipeline state, returning a retained handle and
+/// cache outcome timing metadata.
+pub fn PipelineCache.compute_pipeline_with_meta(
+    c: PipelineCache,
+    key: Option<shader_types.Hash128>,
+    desc: ComputePipelineDesc,
+) -> (port_metal4.ComputePipeline, shader_types.CacheBuildMeta) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let s = lock_cache(c)?
+    defer Shared.release_mutex(move s)
+    let sched = desc.scheduling.resolve_for_host()
+    let archive_only = is_archive_only_mode()
+    let res: Result<(port_metal4.ComputePipeline, shader_types.CacheBuildMeta), metal_core.CoreError> = Shared.with_mutex(s) { mut inn =>
+        try { compute_pipeline_locked(mut inn, key, desc, sched, archive_only)? }
+    }
+    res?
+}
+
+pub fn PipelineCache.compute_pipeline(
+    c: PipelineCache,
+    key: Option<shader_types.Hash128>,
+    desc: ComputePipelineDesc,
+) -> port_metal4.ComputePipeline needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let (pso, _) = c.compute_pipeline_with_meta(key, desc)?
+    pso
+}
+
+priv fn render_pipeline_locked(
+    mut inn: PipelineCacheInner,
+    key: Option<shader_types.Hash128>,
+    desc: RenderPipelineDesc,
+    archive_only: bool,
+) -> (port_metal4.RenderPipeline, shader_types.CacheBuildMeta) needs { port_metal4.Metal4Ffi } fails { metal_core.CoreError } {
+    let expected: Option<pso_manifest.ExpectedCacheKey> = match key {
+        .Some(k) => .Some(.Render { key: k })
+        .None => .None
+    }
+    let (fs_lib, fs_name): (port_metal4.Library, str) = match desc.fs {
+        .Some(f) => (f.library, f.name.clone())
+        .None => (port_metal4.Library.null(), "")
+    }
+    if key is .Some(k) && inn.render_mem.lookup(k) is .Some(cached) {
+        inn.stats.memory_hits += 1
+        let retained = port_metal4.RenderPipeline.from_handle(port_metal4.retain(cached.handle()))
+        return (retained, shader_types.CacheBuildMeta { outcome: .MemoryHit, lookup_ns: 0, wait_ns: 0, compile_ns: 0 })
+    }
+    let t_lookup = std.sync.wait_clock_ns()
+    for i in 0u64..inn.archives.len() {
+        if !should_probe_archive(inn.archives[i], expected) {
+            continue
+        }
+        let hit = try port_metal4.RenderPipeline.new(
+            port_metal4.Compiler.null(),
+            inn.archives[i].archive,
+            port_metal4.PipelineSerializer.null(),
+            desc.vs.library, desc.vs.name,
+            fs_lib, fs_name,
+            desc.attrs, desc.layouts, desc.colors,
+            desc.depth_format, desc.topology_class, desc.sample_count,
+            desc.label,
+        )
+        if hit is .Ok(pso) {
+            let lookup_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t_lookup)
+            inn.stats.archive_hits += 1
+            inn.stats.lookup_nanos += lookup_ns
+            if key is .Some(k) {
+                let stored = port_metal4.RenderPipeline.from_handle(port_metal4.retain(pso.handle()))
+                inn.render_mem.insert(k, stored)
+            }
+            return (pso, shader_types.CacheBuildMeta { outcome: .ArchiveHit, lookup_ns: lookup_ns, wait_ns: 0, compile_ns: 0 })
+        }
+    }
+    let lookup_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t_lookup)
+    inn.stats.lookup_nanos += lookup_ns
+    if archive_only {
+        fail .ArchiveMiss { message: "render pipeline ${desc.vs.name} missed loaded MTL4 archives in archive-only mode" }
+    }
+    let t_compile = std.sync.wait_clock_ns()
+    let built = try port_metal4.RenderPipeline.new(
+        inn.compiler,
+        port_metal4.Archive.null(),
+        inn.serializer,
+        desc.vs.library, desc.vs.name,
+        fs_lib, fs_name,
+        desc.attrs, desc.layouts, desc.colors,
+        desc.depth_format, desc.topology_class, desc.sample_count,
+        desc.label,
+    )
+    let compile_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t_compile)
+    match built {
+        .Ok(pso) => {
+            inn.stats.compiles += 1
+            inn.stats.compile_nanos += compile_ns
+            inn.dirty = true
+            inn.compiles_since_flush += 1
+            match key {
+                .Some(k) => {
+                    let stored = port_metal4.RenderPipeline.from_handle(port_metal4.retain(pso.handle()))
+                    inn.render_mem.insert(k, stored)
+                    let _ = inn.serializer_keys.insert(.Render { key: k })
+                }
+                .None => inn.serializer_has_unkeyed = true
+            }
+            (pso, shader_types.CacheBuildMeta { outcome: .Compiled, lookup_ns: lookup_ns, wait_ns: 0, compile_ns: compile_ns })
+        }
+        .Err(e) => {
+            inn.stats.failures += 1
+            fail metal_core.err_from_metal(e)
+        }
+    }
+}
+
+/// Look up or compile a render pipeline state, returning a retained handle and
+/// cache outcome timing metadata.
+pub fn PipelineCache.render_pipeline_with_meta(
+    c: PipelineCache,
+    key: Option<shader_types.Hash128>,
+    desc: RenderPipelineDesc,
+) -> (port_metal4.RenderPipeline, shader_types.CacheBuildMeta) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let s = lock_cache(c)?
+    defer Shared.release_mutex(move s)
+    let archive_only = is_archive_only_mode()
+    let res: Result<(port_metal4.RenderPipeline, shader_types.CacheBuildMeta), metal_core.CoreError> = Shared.with_mutex(s) { mut inn =>
+        try { render_pipeline_locked(mut inn, key, desc, archive_only)? }
+    }
+    res?
+}
+
+pub fn PipelineCache.render_pipeline(
+    c: PipelineCache,
+    key: Option<shader_types.Hash128>,
+    desc: RenderPipelineDesc,
+) -> port_metal4.RenderPipeline needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let (pso, _) = c.render_pipeline_with_meta(key, desc)?
+    pso
+}
+
+priv struct PublishPaths {
+    lock_path: str
+    tmp_path: str
+    dst_path: str
+    idx_dst: str
+}
+
+priv fn publish_archive_locked(
+    paths: PublishPaths,
+    idx_bytes: [u8],
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.with_lock(paths.lock_path, .Exclusive) {
+        std.sys.Fs.rename(paths.tmp_path, paths.dst_path)?
+        std.sys.Fs.write_durable(paths.idx_dst, idx_bytes, .Ordered)?
+    }?
+}
+
+priv fn remove_tmp_best_effort(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove(path)) is .Err(e) {
+        // Temp file may already be gone or uncreated when cleaning up a failed flush.
+        let _ = e.kind
+    }
+}
+
+priv fn flush_incremental_locked(
+    mut inn: PipelineCacheInner,
+) -> Option<str> needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
+    if !inn.dirty || inn.serializer.is_null() {
+        return .None
+    }
+    let .Some(ddir) = inn.device_dir else { return .None }
+    let pid = std.os.current_pid()
+    let seq = std.sync.next_unique_id()
+    let base_name = "cache-p$pid-$seq.${pso_manifest.ARCHIVE_EXT}"
+    let tmp_name = "${pso_manifest.TMP_PREFIX}p$pid-$seq-$base_name"
+    let tmp_path = std.path.join(ddir, tmp_name)
+    let dst_path = std.path.join(ddir, base_name)
+
+    if (try inn.serializer.write_to_path(tmp_path)) is .Err(e) {
+        remove_tmp_best_effort(tmp_path)
+        fail metal_core.err_from_metal(e)
+    }
+    let archive_len = match (try std.sys.Fs.stat(tmp_path)) {
+        .Ok(st) => st.len
+        .Err(e) => {
+            remove_tmp_best_effort(tmp_path)
+            fail metal_core.err_from_io(e)
+        }
+    }
+    if archive_len == 0 {
+        remove_tmp_best_effort(tmp_path)
+        inn.dirty = false
+        inn.compiles_since_flush = 0
+        return .None
+    }
+    let keys_view = inn.serializer_keys.items_view()
+    let idx_bytes = pso_manifest.encode_archive_index(archive_len, keys_view, inn.serializer_has_unkeyed)
+    let paths = PublishPaths {
+        lock_path: std.path.join(ddir, pso_manifest.DIR_LOCK_FILE)
+        tmp_path: tmp_path.clone()
+        dst_path: dst_path.clone()
+        idx_dst: pso_manifest.idx_path(dst_path)
+    }
+    let pub_res: Result<(), std.sys.IoError> = try {
+        publish_archive_locked(paths, idx_bytes)?
+    }
+    if pub_res is .Err(e) {
+        remove_tmp_best_effort(tmp_path)
+        fail metal_core.err_from_io(e)
+    }
+    // Swap in a fresh serializer + compiler so subsequent flushes contain only new misses.
+    let (new_comp, new_ser) = make_compiler_pair(inn.dev, true)?
+    port_metal4.release(inn.compiler.handle())
+    port_metal4.release(inn.serializer.handle())
+    inn.compiler = new_comp
+    inn.serializer = new_ser
+    let empty_keys: Set<pso_manifest.ExpectedCacheKey> = Set.new()
+    inn.serializer_keys = empty_keys
+    inn.serializer_has_unkeyed = false
+    inn.dirty = false
+    inn.compiles_since_flush = 0
+    inn.stats.archives_written += 1
+
+    if !inn.post_batch_slot.is_null() {
+        let _ = inn.post_batch_slot.fetch_add(1)
+    }
+    if (try port_metal4.Archive.open(inn.dev, dst_path)) is .Ok(arc) {
+        let parsed_idx: Option<pso_manifest.ArchiveIndex> = match (try pso_manifest.decode_archive_index(idx_bytes, archive_len)) {
+            .Ok(ix) => .Some(ix)
+            .Err(_) => .None
+        }
+        inn.archives.push(LoadedArchive {
+            archive: arc
+            path: dst_path.clone()
+            file_name: base_name
+            index: parsed_idx
+        })
+        inn.stats.archives_loaded += 1
+    }
+    .Some(dst_path)
+}
+
+/// Flush newly compiled pipelines to a new `.mtl4a` archive plus `M4IX` v2 `.idx`
+/// sidecar under `.pso_cache.lock`, and swap in a fresh compiler/serializer pair.
+pub fn PipelineCache.flush_incremental(
+    c: PipelineCache,
+) -> Option<str> needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
+    let s = lock_cache(c)?
+    defer Shared.release_mutex(move s)
+    let res: Result<Option<str>, metal_core.CoreError> = Shared.with_mutex(s) { mut inn =>
+        try { flush_incremental_locked(mut inn)? }
+    }
+    res?
+}
+
+/// Flush newly compiled pipelines only when at least `min_compiles` cold compiles
+/// have accumulated since the last flush.
+pub fn PipelineCache.flush_if_dirty_compiles(
+    c: PipelineCache,
+    min_compiles: u64,
+) -> Option<str> needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
+    let s = lock_cache(c)?
+    let enough = Shared.with_mutex(s) { mut inn => inn.dirty && inn.compiles_since_flush >= min_compiles }
+    Shared.release_mutex(move s)
+    if !enough { return .None }
+    c.flush_incremental()?
+}
+
+/// Final flush at process exit.
+pub fn PipelineCache.flush(
+    c: PipelineCache,
+) -> Option<str> needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
+    c.flush_incremental()?
+}
+
+/// Offline inspection of a device's Tier-2 `MTL4Archive` directory (no compiler
+/// created and no archives loaded into Metal).
+pub fn inspect_device_cache(
+    dev: port_metal4.Device,
+    root_dir: str,
+) -> pso_manifest.DeviceCacheSummary needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
+    let id = device_identity(dev)
+    let ddir = std.path.join(root_dir, device_dir_name(dev))
+    let summary = pso_manifest.DeviceCacheSummary.empty(id, ddir)
+    if !metal_core.is_directory(ddir) {
+        return summary
+    }
+    let entries = try { std.sys.Fs.list(ddir)? } catch {
+        e => fail metal_core.err_from_io(e)
+    }
+    let uniq: Set<pso_manifest.ExpectedCacheKey> = Set.new()
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if name.starts_with(pso_manifest.TMP_PREFIX) || !(entries[i].kind is .File) {
+            continue
+        }
+        if name.ends_with(".${pso_manifest.ARCHIVE_EXT}") {
+            let fpath = std.path.join(ddir, name)
+            if (try std.sys.Fs.lstat(fpath)) is .Ok(st) && st.kind is .File {
+                summary.archive_files += 1
+                summary.total_archive_bytes += st.len
+                if read_sidecar_index(fpath) is .Some(idx) {
+                    summary.index_files += 1
+                    for j in 0u64..idx.keys.len() {
+                        let _ = uniq.insert(idx.keys[j])
+                    }
+                }
+            }
+        }
+    }
+    summary.indexed_keys = uniq.len()
+    let pre = read_prewarmed_set(ddir)
+    let items = pre.items_view()
+    let digests: Vec<shader_types.Hash128> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        digests.push(items[i])
+    }
+    digests.sort_unstable()
+    summary.prewarmed_manifest_digests = digests
+    summary
+}
+
+// ---------------------------------------------------------------------------
+// Process-wide singleton & shared exact-library cache
+// ---------------------------------------------------------------------------
+
+struct PipelineGlobalsInner {
+    cache_initialized: bool
+    cache: Option<PipelineCache>
+    cache_error: Option<str>
+    ios_post_batch_slot: port_metal4.AtomicSlot
+    exact_libs: Map<shader_types.ExactLibraryKey, port_metal4.Library>
+}
+
+priv fn pipeline_globals() -> Shared<Mutex<PipelineGlobalsInner>> needs { port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let opt = metal_core.get_or_init_shared_slot<Mutex<PipelineGlobalsInner>>(
+        metal_core.SLOT_PIPELINE,
+        { => Shared.new_mutex(PipelineGlobalsInner {
+            cache_initialized: false
+            cache: .None
+            cache_error: .None
+            ios_post_batch_slot: port_metal4.AtomicSlot.null()
+            exact_libs: Map.new()
+        }) },
+        { move s => Shared.release_mutex(move s) },
+    )
+    match opt {
+        .Some(s) => s
+        .None => fail .Failed { message: "failed to allocate pipeline globals slot" }
+    }
+}
+
+/// Register an optional atomic counter slot incremented after iOS mid-frame PSO
+/// batch flushes (first wins).
+pub fn register_ios_post_batch_slot(slot: port_metal4.AtomicSlot) needs { port_guest_mem.GuestMemSys } {
+    if (try pipeline_globals()) is .Ok(g) {
+        Shared.with_mutex(g) { mut inn =>
+            if inn.ios_post_batch_slot.is_null() {
+                inn.ios_post_batch_slot = slot
+            }
+        }
+        Shared.release_mutex(move g)
+    }
+}
+
+/// Evict and release all cached content-addressed `MTLLibrary` handles.
+pub fn trim_library_cache() -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_PIPELINE)
+    let .Some(g) = metal_core.clone_shared_box<Mutex<PipelineGlobalsInner>>(raw) else { return 0 }
+    defer Shared.release_mutex(move g)
+    let libs: Vec<port_metal4.Library> = Shared.with_mutex(g) { mut inn =>
+        let kv = inn.exact_libs.keys_view()
+        let out: Vec<port_metal4.Library> = Vec.with_capacity(kv.len())
+        for i in 0u64..kv.len() {
+            if inn.exact_libs.lookup(kv[i]) is .Some(lib) {
+                out.push(lib)
+            }
+        }
+        let empty: Map<shader_types.ExactLibraryKey, port_metal4.Library> = Map.new()
+        inn.exact_libs = empty
+        out
+    }
+    for i in 0u64..libs.len() {
+        port_metal4.release(libs[i].handle())
+    }
+    libs.len()
+}
+
+priv fn pso_cache_locked(
+    mut inn: PipelineGlobalsInner,
+) -> PipelineCache needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } fails { metal_core.CoreError } {
+    if inn.cache_initialized {
+        if inn.cache is .Some(c) { return c }
+        let msg = inn.cache_error.clone() ?? "PSO cache unavailable"
+        fail .Failed { message: msg }
+    }
+    let .Some(d) = metal_core.device.device() else {
+        inn.cache_initialized = true
+        inn.cache_error = .Some("PSO cache: no device")
+        fail .Unavailable { message: "PSO cache: no device" }
+    }
+    match (try PipelineCache.from_env(d.dev)) {
+        .Ok(c) => {
+            if !inn.ios_post_batch_slot.is_null() {
+                c.set_post_batch_slot(inn.ios_post_batch_slot)
+            }
+            inn.cache_initialized = true
+            inn.cache = .Some(c)
+            c
+        }
+        .Err(e) => {
+            let msg = "PSO cache: ${e.message()}"
+            inn.cache_initialized = true
+            inn.cache_error = .Some(msg.clone())
+            fail .Failed { message: msg }
+        }
+    }
+}
+
+/// Return the process-wide `PipelineCache`, initializing it lazily from `std.sys.Env`.
+pub fn pso_cache() -> PipelineCache needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } fails { metal_core.CoreError } {
+    let g = pipeline_globals()?
+    defer Shared.release_mutex(move g)
+    let res: Result<PipelineCache, metal_core.CoreError> = Shared.with_mutex(g) { mut inn =>
+        try { pso_cache_locked(mut inn)? }
+    }
+    res?
+}
+
+/// Return the already-initialized process-wide `PipelineCache` without lazily creating it.
+pub fn pso_cache_if_initialized() -> Option<PipelineCache> needs { port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_PIPELINE)
+    let .Some(g) = metal_core.clone_shared_box<Mutex<PipelineGlobalsInner>>(raw) else { return .None }
+    defer Shared.release_mutex(move g)
+    Shared.with_mutex(g) { mut inn => inn.cache }
+}
+
+/// Flush newly compiled pipelines mid-session to an incremental on-disk archive.
+pub fn flush_pso_cache() -> Option<str> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } fails { metal_core.CoreError } {
+    let c = pso_cache()?
+    c.flush_incremental()?
+}
+
+/// Flush newly compiled pipelines if at least `min_compiles` accumulated since last flush.
+pub fn flush_pso_cache_if_burst(min_compiles: u64) -> Option<str> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs } fails { metal_core.CoreError } {
+    let .Some(c) = pso_cache_if_initialized() else { return .None }
+    c.flush_if_dirty_compiles(min_compiles)?
+}
+
+/// Final flush at process exit without lazily initializing Metal.
+pub fn flush_pso_cache_if_initialized() -> Option<str> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs } fails { metal_core.CoreError } {
+    let .Some(c) = pso_cache_if_initialized() else { return .None }
+    c.flush()?
+}
+
+/// Snapshot Tier-2 PSO cache stats if initialized.
+pub fn pso_cache_stats_if_initialized() -> Option<shader_types.PipelineCacheStats> needs { port_guest_mem.GuestMemSys } {
+    if pso_cache_if_initialized() is .Some(c) {
+        .Some(c.stats())
+    } else {
+        .None
+    }
+}
+
+/// Combined Tier-1 + Tier-2 shader report snapshot without lazily initializing either subsystem.
+pub fn shader_report_stats_if_initialized(
+    tier1: Option<shader_types.ShaderPipelineStats>,
+) -> shader_types.ShaderReportStats needs { port_guest_mem.GuestMemSys } {
+    shader_types.ShaderReportStats.from_snapshots(tier1, pso_cache_stats_if_initialized())
+}
+
+/// Load a retained `MTLLibrary` directly from `shader.metallib`, cached by
+/// `(shader.key, hash128(shader.metallib), dev.registry_id())`.
+/// Caller must release the returned handle via `port_metal4.release`.
+pub fn exact_library_on(
+    dev: port_metal4.Device,
+    shader: shader_types.CompiledShader,
+    label: str,
+) -> port_metal4.Library needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+
+    let cache_key = shader.exact_library_key(dev.registry_id())
+    let g = pipeline_globals()?
+    defer Shared.release_mutex(move g)
+    let hit: Option<port_metal4.Library> = Shared.with_mutex(g) { mut inn =>
+        if inn.exact_libs.lookup(cache_key) is .Some(lib) {
+            .Some(port_metal4.Library.from_handle(port_metal4.retain(lib.handle())))
+        } else {
+            .None
+        }
+    }
+    if hit is .Some(lib) {
+        return lib
+    }
+    let compiled = try { port_metal4.Library.from_data(dev, shader.metallib)? } catch {
+        e => {
+            let msg = metal_core.err_from_metal(e).message()
+            fail .Metal { message: "$label library ${shader.key.to_hex()}: $msg" }
+        }
+    }
+    Shared.with_mutex(g) { mut inn =>
+        if inn.exact_libs.lookup(cache_key) is .Some(existing) {
+            port_metal4.release(compiled.handle())
+            port_metal4.Library.from_handle(port_metal4.retain(existing.handle()))
+        } else {
+            let stored = port_metal4.Library.from_handle(port_metal4.retain(compiled.handle()))
+            inn.exact_libs.insert(cache_key, stored)
+            compiled
+        }
+    }
+}
+
+/// Convenience wrapper around `exact_library_on` using the shared Metal 4 device.
+pub fn exact_library(
+    shader: shader_types.CompiledShader,
+    label: str,
+) -> port_metal4.Library needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let .Some(d) = metal_core.device.device() else {
+        fail .Unavailable { message: "$label requires a Metal 4 device" }
+    }
+    exact_library_on(d.dev, shader, label)?
+}
+
+/// Compile an MSL source string into a `MTLLibrary` using the process-wide `MTL4Compiler`.
+pub fn library_from_source_with_opts(
+    name: str,
+    source: str,
+    fast_math: bool,
+) -> port_metal4.Library needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } fails { metal_core.CoreError } {
+    let c = pso_cache()?
+    c.library_from_source_with_opts(name, source, fast_math)?
+}

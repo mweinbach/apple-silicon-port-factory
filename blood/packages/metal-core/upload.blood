@@ -1,0 +1,364 @@
+/// Pooled, device-resident `MTLBuffer` bump-upload ring shared across backends
+/// (`vulkan-metal`, `sm13-metal`, `opengl-metal`).
+///
+/// Chunks are allocated with `RESOURCE_STORAGE_SHARED | RESOURCE_HAZARD_UNTRACKED`,
+/// registered once in `Device.residency`, and returned to a bounded global pool
+/// via `PooledUploadRing.recycle` / `close` after GPU completion.
+namespace metal_core.upload
+
+/// Minimum allocation size for a single pooled upload chunk (256 KiB).
+pub const DEFAULT_CHUNK_BYTES: u64 = 256 * 1024
+
+/// Maximum retained idle upload-pool bytes on macOS (64 MiB).
+pub const POOL_BUDGET_BYTES: u64 = 64u64 << 20
+
+@derive(Copy, Eq)
+priv struct PoolChunk {
+    buf: port_metal4.Buffer
+    cap: u64
+}
+
+struct ChunkPool {
+    chunks: Vec<PoolChunk>
+    total_bytes: u64
+}
+
+priv fn chunk_pool() -> Option<Shared<Mutex<ChunkPool>>> needs { port_guest_mem.GuestMemSys } {
+    metal_core.get_or_init_shared_slot<Mutex<ChunkPool>>(
+        metal_core.SLOT_UPLOAD_POOL,
+        { => Shared.new_mutex(ChunkPool { chunks: [], total_bytes: 0 }) },
+        { move s => Shared.release_mutex(move s) },
+    )
+}
+
+/// Evict all idle pooled upload chunks (called on memory pressure or shutdown).
+/// Returns the number of chunks evicted.
+pub fn trim_pool(dev: metal_core.device.Device) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_UPLOAD_POOL)
+    let .Some(pool) = metal_core.clone_shared_box<Mutex<ChunkPool>>(raw) else { return 0 }
+    defer Shared.release_mutex(move pool)
+    let drained: Vec<PoolChunk> = Shared.with_mutex(pool) { mut p =>
+        p.total_bytes = 0
+        let empty: Vec<PoolChunk> = []
+        std.mem.replace(mut p.chunks, move empty)
+    }
+    let n = drained.len()
+    for i in 0u64..n {
+        let h = drained[i].buf.handle()
+        dev.remove_resident(h)
+        port_metal4.release(h)
+    }
+    n
+}
+
+/// Return `(idle_chunk_count, idle_total_bytes)` currently held in the global pool.
+pub fn pool_stats() -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_UPLOAD_POOL)
+    let .Some(pool) = metal_core.clone_shared_box<Mutex<ChunkPool>>(raw) else { return (0, 0) }
+    defer Shared.release_mutex(move pool)
+    Shared.with_mutex(pool) { mut p => (p.chunks.len(), p.total_bytes) }
+}
+
+priv fn next_pow2_u64(v: u64) -> u64 fails { metal_core.CoreError } {
+    let n = std.num.max(v, 1)
+    if (n & (n - 1)) == 0 { return n }
+    if n > (1u64 << 63) {
+        fail .InvalidArgument { message: "upload alignment overflows u64" }
+    }
+    let p: u64 = 1
+    while p < n {
+        p <<= 1
+    }
+    p
+}
+
+priv fn acquire_chunk(
+    dev: metal_core.device.Device,
+    min_bytes: u64,
+) -> PoolChunk needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let want = std.num.max(min_bytes, DEFAULT_CHUNK_BYTES)
+    let max_fit = std.num.max(std.u64.saturating_mul(want, 4), 1u64 << 20)
+    if chunk_pool() is .Some(pool) {
+        let found: Option<PoolChunk> = Shared.with_mutex(pool) { mut p =>
+            let best_idx: Option<u64> = .None
+            let best_cap: u64 = std.u64.MAX
+            for i in 0u64..p.chunks.len() {
+                let c = p.chunks[i]
+                if c.cap >= want && c.cap <= max_fit && c.cap < best_cap {
+                    best_idx = .Some(i)
+                    best_cap = c.cap
+                }
+            }
+            if best_idx is .Some(i) {
+                match (try p.chunks.swap_remove(i)) {
+                    .Ok(c) => {
+                        p.total_bytes = std.u64.saturating_sub(p.total_bytes, c.cap)
+                        .Some(c)
+                    }
+                    .Err(_) => .None
+                }
+            } else {
+                .None
+            }
+        }
+        Shared.release_mutex(move pool)
+        if found is .Some(c) {
+            return c
+        }
+    }
+    let opts = port_metal4.RESOURCE_STORAGE_SHARED | port_metal4.RESOURCE_HAZARD_UNTRACKED
+    let buf = try { port_metal4.Buffer.new(dev.dev, want, opts, "port-upload-chunk")? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+    let cap = buf.length()
+    dev.add_resident(buf.handle())
+    PoolChunk { buf: buf, cap: cap }
+}
+
+priv fn release_chunk(
+    dev: metal_core.device.Device,
+    chunk: PoolChunk,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if chunk.cap > POOL_BUDGET_BYTES / 2 {
+        let h = chunk.buf.handle()
+        dev.remove_resident(h)
+        port_metal4.release(h)
+        return
+    }
+    let .Some(pool) = chunk_pool() else {
+        let h = chunk.buf.handle()
+        dev.remove_resident(h)
+        port_metal4.release(h)
+        return
+    }
+    let evicted: Vec<PoolChunk> = Shared.with_mutex(pool) { mut p =>
+        p.total_bytes = std.u64.saturating_add(p.total_bytes, chunk.cap)
+        p.chunks.push(chunk)
+        let drop_list: Vec<PoolChunk> = []
+        let drop_n: u64 = 0
+        while p.total_bytes > POOL_BUDGET_BYTES && drop_n < p.chunks.len() {
+            let c = p.chunks[drop_n]
+            p.total_bytes = std.u64.saturating_sub(p.total_bytes, c.cap)
+            drop_list.push(c)
+            drop_n += 1
+        }
+        if drop_n > 0 {
+            let kept = p.chunks.slice(drop_n, p.chunks.len())
+            p.chunks = kept
+        }
+        drop_list
+    }
+    Shared.release_mutex(move pool)
+    for i in 0u64..evicted.len() {
+        let h = evicted[i].buf.handle()
+        dev.remove_resident(h)
+        port_metal4.release(h)
+    }
+}
+
+/// One sub-allocation inside a `PooledUploadRing`.
+/// `buf` is borrowed from the ring's active chunk (retain explicitly if it must
+/// outlive `recycle()`, `close()`, or `reset_sync()`).
+@derive(Copy, Eq)
+pub struct UploadSlice {
+    pub buf: port_metal4.Buffer
+    pub offset: u64
+    pub gpu_address: u64
+}
+
+/// Owned bump allocator returning sub-slices of pooled, device-resident `MTLBuffer`s.
+///
+/// Call `recycle(mut r)` or `close(move r)` once the referencing GPU work completes
+/// to return chunks to the global pool.
+pub struct PooledUploadRing {
+    priv dev: Option<metal_core.device.Device>
+    priv cur_chunk: Option<PoolChunk>
+    priv cur_pos: u64
+    priv used: Vec<PoolChunk>
+}
+
+pub fn PooledUploadRing.new(dev: metal_core.device.Device) -> PooledUploadRing {
+    PooledUploadRing {
+        dev: .Some(dev.clone())
+        cur_chunk: .None
+        cur_pos: 0
+        used: []
+    }
+}
+
+pub fn PooledUploadRing.empty() -> PooledUploadRing {
+    PooledUploadRing {
+        dev: .None
+        cur_chunk: .None
+        cur_pos: 0
+        used: []
+    }
+}
+
+priv fn align_up(value: u64, align: u64) -> u64 fails { metal_core.CoreError } {
+    try { port_bytes.align_up_u64(value, align)? } catch {
+        _ => fail .OutOfBounds
+    }
+}
+
+priv fn reserve(
+    mut r: PooledUploadRing,
+    dev: metal_core.device.Device,
+    len: u64,
+    align_req: u64,
+) -> (u64, u64, u64, port_metal4.Buffer) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    if r.dev.is_none() {
+        r.dev = .Some(dev.clone())
+    }
+    let align = next_pow2_u64(align_req)?
+    let need = std.num.max(len, 4)
+    let fits = match r.cur_chunk {
+        .Some(c) => {
+            match (try port_bytes.align_up_u64(r.cur_pos, align)) {
+                .Ok(off) => {
+                    match (try port_bytes.checked_add_u64(off, need)) {
+                        .Ok(end) => end <= c.cap
+                        .Err(_) => false
+                    }
+                }
+                .Err(_) => false
+            }
+        }
+        .None => false
+    }
+    if !fits {
+        if r.cur_chunk is .Some(old) {
+            r.used.push(old)
+            r.cur_chunk = .None
+            r.cur_pos = 0
+        }
+        let fresh = acquire_chunk(dev, need)?
+        r.cur_chunk = .Some(fresh)
+        r.cur_pos = 0
+    }
+    let .Some(chunk) = r.cur_chunk else {
+        fail .Failed { message: "upload ring missing active chunk" }
+    }
+    let off = align_up(r.cur_pos, align)?
+    let end = try { port_bytes.checked_add_u64(off, need)? } catch {
+        _ => fail .OutOfBounds
+    }
+    r.cur_pos = end
+    let base_ptr = chunk.buf.contents()
+    if base_ptr == 0 {
+        fail .Failed { message: "upload chunk has null CPU contents pointer" }
+    }
+    let ptr = metal_core.wrapping_add_u64(base_ptr, off)
+    let va = metal_core.wrapping_add_u64(chunk.buf.gpu_address(), off)
+    (ptr, off, va, chunk.buf)
+}
+
+/// Allocate aligned space in the ring, copy `bytes` (zero-padding to at least 4 bytes),
+/// and return the backing buffer, byte offset, and GPU virtual address.
+pub fn PooledUploadRing.alloc_bytes(
+    mut r: PooledUploadRing,
+    dev: metal_core.device.Device,
+    bytes: [u8],
+    align: u64,
+) -> UploadSlice needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let need = std.num.max(bytes.len(), 4)
+    let (ptr, off, va, buf) = reserve(mut r, dev, need, align)?
+    if !bytes.is_empty() {
+        try { buf.write(off, bytes)? } catch {
+            e => fail metal_core.err_from_metal(e)
+        }
+    }
+    if bytes.len() < need {
+        let pad_addr = metal_core.wrapping_add_u64(ptr, bytes.len())
+        try { port_guest_mem.zero(pad_addr, need - bytes.len())? } catch {
+            e => fail metal_core.err_from_mem(e)
+        }
+    }
+    UploadSlice { buf: buf, offset: off, gpu_address: va }
+}
+
+/// Like `alloc_bytes`, returning only the GPU virtual address.
+pub fn PooledUploadRing.alloc_addr(
+    mut r: PooledUploadRing,
+    dev: metal_core.device.Device,
+    bytes: [u8],
+    align: u64,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let slice = r.alloc_bytes(dev, bytes, align)?
+    slice.gpu_address
+}
+
+/// Allocate `max(len, 4)` zero-initialized, aligned bytes in the ring.
+pub fn PooledUploadRing.alloc_zeroed(
+    mut r: PooledUploadRing,
+    dev: metal_core.device.Device,
+    len: u64,
+    align: u64,
+) -> UploadSlice needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let need = std.num.max(len, 4)
+    let (ptr, off, va, buf) = reserve(mut r, dev, need, align)?
+    try { port_guest_mem.zero(ptr, need)? } catch {
+        e => fail metal_core.err_from_mem(e)
+    }
+    UploadSlice { buf: buf, offset: off, gpu_address: va }
+}
+
+/// Detach all currently held chunks into a fresh `PooledUploadRing` (for keeping
+/// alive across an in-flight flush while continuing to allocate in `r`).
+pub fn PooledUploadRing.take_chunks(mut r: PooledUploadRing) -> PooledUploadRing {
+    let empty: Vec<PoolChunk> = []
+    let used = std.mem.replace(mut r.used, move empty)
+    let cur = r.cur_chunk
+    let pos = r.cur_pos
+    r.cur_chunk = .None
+    r.cur_pos = 0
+    PooledUploadRing {
+        dev: r.dev.clone()
+        cur_chunk: cur
+        cur_pos: pos
+        used: used
+    }
+}
+
+/// Reset write cursor for synchronous reuse, returning completed overflow chunks to the pool.
+pub fn PooledUploadRing.reset_sync(mut r: PooledUploadRing) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let empty: Vec<PoolChunk> = []
+    let used = std.mem.replace(mut r.used, move empty)
+    if r.dev is .Some(dev) {
+        for i in 0u64..used.len() {
+            release_chunk(dev, used[i])
+        }
+    }
+    r.cur_pos = 0
+}
+
+/// Return all currently held chunks to the global pool, leaving `r` empty.
+pub fn PooledUploadRing.recycle(mut r: PooledUploadRing) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let empty: Vec<PoolChunk> = []
+    let used = std.mem.replace(mut r.used, move empty)
+    let cur = r.cur_chunk
+    r.cur_chunk = .None
+    r.cur_pos = 0
+    let .Some(dev) = r.dev else { return }
+    if cur is .Some(c) {
+        release_chunk(dev, c)
+    }
+    for i in 0u64..used.len() {
+        release_chunk(dev, used[i])
+    }
+}
+
+/// Consuming alias for `recycle`.
+pub fn PooledUploadRing.close(move r: PooledUploadRing) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    r.recycle()
+}
+
+/// Number of full chunks currently queued in `used` (excluding the active cursor chunk).
+pub fn PooledUploadRing.used_chunk_count(r: PooledUploadRing) -> u64 {
+    r.used.len()
+}
+
+/// Current byte offset within the active chunk (`0` when no chunk is held).
+pub fn PooledUploadRing.cursor(r: PooledUploadRing) -> u64 {
+    r.cur_pos
+}

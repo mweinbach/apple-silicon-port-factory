@@ -1,0 +1,399 @@
+/// Shared Metal 4 runtime primitives for all graphics API backends
+/// (`d3d12-metal`, `vulkan-metal`, `opengl-metal`, and `sm13-metal`).
+///
+/// Sub-namespaces mirror `crates/metal-core`:
+/// - `metal_core.device`: single `MTLDevice`, batched device-wide `MTLResidencySet`,
+///   `AppleGpuProfile`, synchronous command-buffer submission, and Darwin telemetry.
+/// - `metal_core.lifecycle`: foreground/background submission gate, shutdown gate,
+///   and in-flight commit drain.
+/// - `metal_core.sync`: pure-C atomic listener-backed `MTLSharedEvent` wrapper and
+///   shared `USER_INTERACTIVE` listener.
+/// - `metal_core.upload`: pooled, device-resident `MTLBuffer` bump-upload ring.
+/// - `metal_core.pipeline`: Metal 4 `PipelineCache` (`MTL4Compiler` + `MTL4Archive`)
+///   and content-addressed `MTLLibrary` cache.
+/// - `metal_core.m41`: Metal 4.1 feature switches (`PORT_METAL41*`) and probes.
+/// - `metal_core.gpucapture`: programmatic `.gputrace` capture (`PORT_GPU_CAPTURE`).
+/// - `metal_core.recipes`: deduplicated `records.p2m` writer, manifest discovery,
+///   prewarmed-ledger helpers, and portable backend hook registry.
+namespace metal_core
+
+// ---------------------------------------------------------------------------
+// Reserved `port_guest_mem` process-global atomic slots (16..31) & TLS slot
+// ---------------------------------------------------------------------------
+
+/// Process-global slot: `Device` singleton state (`0`=uninit, `1`=init, `2`=none, `3`=ready).
+pub const SLOT_DEVICE_STATE: u32 = 16
+/// Process-global slot: `std.hot` handle to `Shared<DeviceState>` for the singleton device.
+pub const SLOT_DEVICE_BOX: u32 = 17
+/// Process-global slot: `std.hot` handle to `Shared<DeviceMeta>` for the singleton device.
+pub const SLOT_DEVICE_META: u32 = 18
+/// Process-global slot: `std.hot` handle to `Shared<ResidencyGlobals>`.
+pub const SLOT_RES_GLOBALS: u32 = 19
+/// Process-global slot: `PORT_VRAM_MB` / `AW2_VRAM_MB` cache (`0`=uninit, `1`=none, `>=2`=mb+2).
+pub const SLOT_VRAM_OVERRIDE: u32 = 20
+/// Process-global slot: `port_metal4.AtomicSlot` address for `ANY_EVENT_COMPLETED_EPOCH`.
+pub const SLOT_EVENT_EPOCH_ADDR: u32 = 21
+/// Process-global slot: retained `port_metal4.SharedEventListener` handle bits.
+pub const SLOT_SHARED_LISTENER: u32 = 22
+/// Process-global slot: `std.hot` handle to `Shared<Mutex<RetiredSlots>>`.
+pub const SLOT_SYNC_RETIRED: u32 = 23
+/// Process-global slot: `std.hot` handle to `Shared<Mutex<ChunkPool>>`.
+pub const SLOT_UPLOAD_POOL: u32 = 24
+/// Process-global slot: `std.hot` handle to `Shared<LifecycleState>`.
+pub const SLOT_LIFECYCLE_STATE: u32 = 25
+/// Process-global slot: `port_metal4.AtomicSlot` address for lifecycle in-flight count.
+pub const SLOT_LIFECYCLE_INFLIGHT_ADDR: u32 = 26
+/// Process-global slot: `port_metal4.Semaphore` raw bits for lifecycle drain wakeups.
+pub const SLOT_LIFECYCLE_SEM: u32 = 27
+/// Process-global slot: bit-packed `PORT_METAL41*` and `PORT_SHADER_PROFILE` env cache.
+pub const SLOT_M41_CACHE: u32 = 28
+/// Process-global slot: `std.hot` handle to `Shared<GpuCaptureGlobals>`.
+pub const SLOT_GPUCAPTURE: u32 = 29
+/// Process-global slot: `std.hot` handle to `Shared<PipelineGlobals>`.
+pub const SLOT_PIPELINE: u32 = 30
+/// Process-global slot: `std.hot` handle to `Shared<RecipesGlobals>`.
+pub const SLOT_RECIPES: u32 = 31
+
+/// Fast `_Thread_local` slot used by `metal_core.pipeline.run_archive_only`.
+pub const TLS_SLOT_ARCHIVE_ONLY: u32 = 16
+
+// ---------------------------------------------------------------------------
+// Unified error type
+// ---------------------------------------------------------------------------
+
+/// Typed error returned by `metal_core` runtime operations.
+@derive(Eq, Show)
+pub enum CoreError {
+    Unavailable { message: str }
+    InvalidArgument { message: str }
+    OutOfBounds
+    Io { message: str }
+    Metal { message: str }
+    Manifest { message: str }
+    Shader { message: str }
+    Mem { message: str }
+    NotRegistered { message: str }
+    ArchiveMiss { message: str }
+    AlreadyExists { message: str }
+    Failed { message: str }
+}
+
+pub fn CoreError.message(e: CoreError) -> str {
+    match e {
+        .Unavailable { message } => message.clone()
+        .InvalidArgument { message } => message.clone()
+        .OutOfBounds => "out of bounds"
+        .Io { message } => message.clone()
+        .Metal { message } => message.clone()
+        .Manifest { message } => message.clone()
+        .Shader { message } => message.clone()
+        .Mem { message } => message.clone()
+        .NotRegistered { message } => message.clone()
+        .ArchiveMiss { message } => message.clone()
+        .AlreadyExists { message } => message.clone()
+        .Failed { message } => message.clone()
+    }
+}
+
+pub fn err_from_metal(e: port_metal4.MetalError) -> CoreError {
+    match e {
+        .Unavailable { message } => .Unavailable { message: message.clone() }
+        .InvalidArgument { message } => .InvalidArgument { message: message.clone() }
+        .OutOfBounds => .OutOfBounds
+        .Failed { message } => .Metal { message: message.clone() }
+    }
+}
+
+pub fn err_from_io(e: std.sys.IoError) -> CoreError {
+    let kind_msg = e.kind.message()
+    if e.path.is_empty() {
+        .Io { message: kind_msg }
+    } else {
+        .Io { message: "${e.path}: $kind_msg" }
+    }
+}
+
+pub fn err_from_manifest(e: pso_manifest.ManifestError) -> CoreError {
+    .Manifest { message: e.message() }
+}
+
+pub fn err_from_shader(e: shader_types.ShaderError) -> CoreError {
+    .Shader { message: e.message() }
+}
+
+pub fn err_from_mem(e: port_guest_mem.MemError) -> CoreError {
+    .Mem { message: std.text.show(e) }
+}
+
+// ---------------------------------------------------------------------------
+// Top-level convenience wrappers mirroring `crates/metal-core/src/lib.rs`
+// ---------------------------------------------------------------------------
+
+// Note: Blood 0.0.19 `type` requires a `where` refinement predicate, so callers
+// name `metal_core.device.Device` and `metal_core.device.AppleGpuProfile` directly.
+
+/// Return the system default Metal 4 device, or `.None` if unavailable.
+pub fn device() -> Option<metal_core.device.Device> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    metal_core.device.device()
+}
+
+// ---------------------------------------------------------------------------
+// Shared concurrency primitives (`NotifyEpoch`, `RwLock`, `std.hot` helpers)
+// ---------------------------------------------------------------------------
+
+/// Resettable broadcast notification primitive built on two `std.sync.Semaphore`s
+/// and two atomics (non-linear, zero heap allocations, `Portable + Shareable`).
+///
+/// Exact invariant under `gate`: `waiters + wake_sem_permits == active_waiters`.
+/// Callers MUST call `snapshot()` BEFORE checking their predicate, then pass
+/// that generation to `wait_timeout(gen, timeout_ns)` / `wait(gen)`.
+pub struct NotifyEpoch {
+    priv gate: std.sync.Semaphore
+    priv gen: Atomic<u64>
+    priv waiters: Atomic<u64>
+    priv wake_sem: std.sync.Semaphore
+}
+
+pub fn NotifyEpoch.new() -> NotifyEpoch {
+    NotifyEpoch {
+        gate: std.sync.Semaphore.new(1)
+        gen: Atomic.new(0u64)
+        waiters: Atomic.new(0u64)
+        wake_sem: std.sync.Semaphore.new(0)
+    }
+}
+
+/// Capture the current generation token before checking a wait predicate.
+pub fn NotifyEpoch.snapshot(n: NotifyEpoch) -> u64 {
+    n.gen.load(.SeqCst)
+}
+
+/// Advance the generation and wake every thread currently parked in `wait*`.
+pub fn NotifyEpoch.notify_all(n: NotifyEpoch) {
+    n.gate.acquire(1)
+    let _ = n.gen.fetch_add(1, .SeqCst)
+    let w = n.waiters.swap(0, .AcqRel)
+    if w > 0 {
+        n.wake_sem.release(w)
+    }
+    n.gate.release(1)
+}
+
+/// Wait until the generation differs from `seen_gen` or `timeout_ns` elapses.
+/// Returns `true` if woken (or `gen` already changed), `false` on timeout.
+pub fn NotifyEpoch.wait_timeout(n: NotifyEpoch, seen_gen: u64, timeout_ns: u64) -> bool {
+    n.gate.acquire(1)
+    if n.gen.load(.Acquire) != seen_gen {
+        n.gate.release(1)
+        return true
+    }
+    let _ = n.waiters.fetch_add(1, .AcqRel)
+    n.gate.release(1)
+    if n.wake_sem.acquire_timeout(1, std.time.nanos(timeout_ns)) {
+        return true
+    }
+    n.gate.acquire(1)
+    let w = n.waiters.load(.Acquire)
+    if w > 0 {
+        n.waiters.store(w - 1, .Release)
+    } else {
+        let _ = n.wake_sem.try_acquire(1)
+    }
+    let changed = n.gen.load(.Acquire) != seen_gen
+    n.gate.release(1)
+    changed
+}
+
+/// Wait until the generation differs from `seen_gen` (may wake spuriously; re-check predicate).
+pub fn NotifyEpoch.wait(n: NotifyEpoch, seen_gen: u64) {
+    let chunk_ns: u64 = 60_000_000_000
+    while !n.wait_timeout(seen_gen, chunk_ns) {}
+}
+
+priv const RW_MAX_READERS: u64 = 1u64 << 30
+
+/// Reader-friendly read-write lock backed by two `std.sync.Semaphore`s.
+/// Concurrent readers never convoy behind one another; writers serialize on
+/// `write_sem` and then atomically acquire all `RW_MAX_READERS` permits.
+pub struct RwLock {
+    priv write_sem: std.sync.Semaphore
+    priv readers_sem: std.sync.Semaphore
+}
+
+pub fn RwLock.new() -> RwLock {
+    RwLock {
+        write_sem: std.sync.Semaphore.new(1)
+        readers_sem: std.sync.Semaphore.new(RW_MAX_READERS)
+    }
+}
+
+pub fn RwLock.read_lock(rw: RwLock) {
+    rw.readers_sem.acquire(1)
+}
+
+pub fn RwLock.try_read_lock(rw: RwLock) -> bool {
+    rw.readers_sem.try_acquire(1)
+}
+
+pub fn RwLock.read_unlock(rw: RwLock) {
+    rw.readers_sem.release(1)
+}
+
+pub fn RwLock.write_lock(rw: RwLock) {
+    rw.write_sem.acquire(1)
+    rw.readers_sem.acquire(RW_MAX_READERS)
+}
+
+pub fn RwLock.try_write_lock(rw: RwLock) -> bool {
+    if !rw.write_sem.try_acquire(1) {
+        return false
+    }
+    if !rw.readers_sem.try_acquire(RW_MAX_READERS) {
+        rw.write_sem.release(1)
+        return false
+    }
+    true
+}
+
+pub fn RwLock.write_unlock(rw: RwLock) {
+    rw.readers_sem.release(RW_MAX_READERS)
+    rw.write_sem.release(1)
+}
+
+/// Clone a `Shared<T>` stored inside a cross-thread `std.hot` box handle.
+/// Spins briefly on transient `.Busy` contention and returns `.None` if `raw`
+/// is zero, stale, or invalid.
+pub fn clone_shared_box<T: ?Discard + std.Portable + std.Shareable + std.Storable>(
+    raw: u64
+) -> Option<Shared<T>> {
+    if raw == 0 { return .None }
+    let key = std.hot.box_key<Shared<T>>()
+    loop {
+        match std.hot.try_box_lease(raw, key) {
+            .Claimed { value } => {
+                let (lease, cell) = value
+                let cloned = Shared.share(cell)
+                std.hot.box_restore(move lease, move cell)
+                return .Some(move cloned)
+            }
+            .Busy => {}
+            .Invalid => return .None
+        }
+    }
+}
+
+/// Lazily publish a `Shared<T>` inside `port_guest_mem` global `slot` and return a
+/// cloned `Shared<T>`. If another thread wins the CAS race, `drop_loser` cleans up
+/// the discarded instance.
+pub fn get_or_init_shared_slot<T: ?Discard + std.Portable + std.Shareable + std.Storable>(
+    slot: u32,
+    init: () -> Shared<T> from { init },
+    drop_loser: (move Shared<T>) -> () from { drop_loser },
+) -> Option<Shared<T>> needs { port_guest_mem.GuestMemSys } {
+    let existing = port_guest_mem.GuestMemSys.global_load(slot)
+    if existing != 0 {
+        return clone_shared_box<T>(existing)
+    }
+    let fresh = init()
+    let boxed = std.hot.try_box_new_shared<Shared<T>>(move fresh)
+    let raw = match boxed {
+        .Ok(h) => h
+        .Err(unconsumed) => {
+            drop_loser(move unconsumed)
+            return .None
+        }
+    }
+    let expected: u64 = 0
+    if port_guest_mem.GuestMemSys.global_cas(slot, mut expected, raw) != 0 {
+        return clone_shared_box<T>(raw)
+    }
+    if std.hot.try_box_into_inner<Shared<T>>(raw) is .Some(loser) {
+        drop_loser(move loser)
+    }
+    clone_shared_box<T>(expected)
+}
+
+/// Atomically store `max(*a, v)` and return the previous value.
+pub fn atomic_fetch_max_u64(a: Atomic<u64>, v: u64) -> u64 {
+    let cur = a.load(.Acquire)
+    while cur < v {
+        let (prev, ok) = a.compare_exchange(cur, v, .AcqRel, .Acquire)
+        if ok { return prev }
+        cur = prev
+    }
+    cur
+}
+
+/// Read an 8-byte-aligned `port_metal4.AtomicSlot` via C11 `_Atomic uint64_t` `fetch_umax`.
+pub fn slot_fetch_max(slot: port_metal4.AtomicSlot, v: u64, order: port_guest_mem.Ordering) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.atomic_rmw_u64(slot.addr(), port_guest_mem.RmwOp.UMax.to_u32(), v, order.to_u32())
+}
+
+/// Compare-and-swap on an 8-byte-aligned `port_metal4.AtomicSlot`, returning `true` if exchanged.
+pub fn slot_cas(
+    slot: port_metal4.AtomicSlot,
+    expected: u64,
+    desired: u64,
+    ok_ord: port_guest_mem.Ordering,
+    fail_ord: port_guest_mem.Ordering,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let exp = expected
+    port_guest_mem.GuestMemSys.atomic_cas_u64(slot.addr(), mut exp, desired, ok_ord.to_u32(), fail_ord.to_u32()) != 0
+}
+
+/// Wrapping `u64` addition helper for GPU virtual addresses.
+@overflow(wrap)
+pub fn wrapping_add_u64(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+/// Read the first present environment variable from `(primary, legacy)`.
+pub fn env_var_pair(primary: str, legacy: str) -> Option<str> needs { std.sys.Env } {
+    let p = std.sys.Env.var(primary)
+    if p is .Some(_) { return p }
+    std.sys.Env.var(legacy)
+}
+
+/// Read a non-empty environment variable from `(primary, legacy)`.
+pub fn env_var_nonempty_pair(primary: str, legacy: str) -> Option<str> needs { std.sys.Env } {
+    if env_var_pair(primary, legacy) is .Some(v) && !v.is_empty() {
+        return .Some(v)
+    }
+    .None
+}
+
+/// Parse an unsigned 64-bit integer from a trimmed string, returning `.None` on failure.
+pub fn parse_u64_opt(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    try { .Some(std.num.parse_u64(t)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+/// Return `true` iff `path` refers to an existing regular file.
+pub fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(path)?.kind is .File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Return `true` iff `path` refers to an existing directory.
+pub fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(path)?.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Return `true` iff a string slice list already contains `needle`.
+pub fn vec_contains_str(xs: [str], needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}

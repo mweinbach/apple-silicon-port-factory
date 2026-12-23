@@ -1,0 +1,343 @@
+/// Foreground/background submission gate, shutdown gate, and in-flight commit
+/// drain shared across Metal 4 command queues.
+///
+/// Never hold the submission gate while waiting for GPU completion: in-flight
+/// counts are tracked independently via a `port_metal4.AtomicSlot` and
+/// `port_metal4.Semaphore` updated directly by `MTL4CommitFeedback` in C.
+namespace metal_core.lifecycle
+
+/// Default drain timeout matching `crates/metal-core/src/lifecycle.rs`.
+pub const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 500
+
+struct LifecycleState {
+    active: Atomic<u32>
+    presented: Atomic<u32>
+    shutdown: Atomic<u32>
+    drain_waiters: Atomic<u64>
+    gate: std.sync.Semaphore
+    resume: metal_core.NotifyEpoch
+}
+
+/// Linear guard proving the caller holds the foreground submission gate.
+/// Release promptly after committing (`SubmissionGuard.release(move g)`).
+pub linear struct SubmissionGuard {
+    priv state: Shared<LifecycleState>
+}
+
+priv fn drop_lifecycle_state(move s: Shared<LifecycleState>) {
+    Shared.release(move s)
+}
+
+priv fn lifecycle_state() -> Shared<LifecycleState> needs { port_guest_mem.GuestMemSys } {
+    let opt = metal_core.get_or_init_shared_slot<LifecycleState>(
+        metal_core.SLOT_LIFECYCLE_STATE,
+        { => Shared.new(LifecycleState {
+            active: Atomic.new(0u32)
+            presented: Atomic.new(0u32)
+            shutdown: Atomic.new(0u32)
+            drain_waiters: Atomic.new(0u64)
+            gate: std.sync.Semaphore.new(1)
+            resume: metal_core.NotifyEpoch.new()
+        }) },
+        { move s => drop_lifecycle_state(move s) },
+    )
+    match opt {
+        .Some(s) => s
+        .None => Shared.new(LifecycleState {
+            active: Atomic.new(0u32)
+            presented: Atomic.new(0u32)
+            shutdown: Atomic.new(0u32)
+            drain_waiters: Atomic.new(0u64)
+            gate: std.sync.Semaphore.new(1)
+            resume: metal_core.NotifyEpoch.new()
+        })
+    }
+}
+
+/// Return (lazily allocating) the process-wide `AtomicSlot` holding the in-flight
+/// Metal 4 commit count. Pass this to `port_metal4.CommandQueue.commit`.
+pub fn in_flight_slot() -> port_metal4.AtomicSlot needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let addr = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_LIFECYCLE_INFLIGHT_ADDR)
+    if addr != 0 {
+        return port_metal4.AtomicSlot.from_addr(addr)
+    }
+    let created = match (try port_metal4.AtomicSlot.new(0)) {
+        .Ok(s) => s
+        .Err(_) => return port_metal4.AtomicSlot.null()
+    }
+    let exp: u64 = 0
+    if port_guest_mem.GuestMemSys.global_cas(metal_core.SLOT_LIFECYCLE_INFLIGHT_ADDR, mut exp, created.addr()) != 0 {
+        return created
+    }
+    created.free()
+    port_metal4.AtomicSlot.from_addr(exp)
+}
+
+/// Return (lazily allocating) the process-wide `Semaphore` signaled by
+/// `MTL4CommitFeedback` handlers to wake `drain()`.
+pub fn drain_semaphore() -> port_metal4.Semaphore needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let bits = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_LIFECYCLE_SEM)
+    if bits != 0 {
+        return port_metal4.Semaphore.from_bits(bits)
+    }
+    let created = match (try port_metal4.Semaphore.create(0)) {
+        .Ok(s) => s
+        .Err(_) => return port_metal4.Semaphore.null()
+    }
+    let exp: u64 = 0
+    if port_guest_mem.GuestMemSys.global_cas(metal_core.SLOT_LIFECYCLE_SEM, mut exp, created.bits()) != 0 {
+        return created
+    }
+    created.release()
+    port_metal4.Semaphore.from_bits(exp)
+}
+
+/// Transition the foreground/background submission gate.
+/// When moving to `false`, waits until any active `enter()` holder exits.
+/// When moving to `true`, wakes all blocked submission callers.
+pub fn set_active(active: bool) needs { port_guest_mem.GuestMemSys } {
+    let cell = lifecycle_state()
+    defer drop_lifecycle_state(move cell)
+    Shared.with(cell) { st =>
+        st.gate.acquire(1)
+        st.active.store(if active { 1u32 } else { 0u32 }, .Release)
+        st.gate.release(1)
+        if active {
+            st.resume.notify_all()
+        }
+    }
+}
+
+/// True when the submission gate is currently active (foreground).
+pub fn is_active() -> bool needs { port_guest_mem.GuestMemSys } {
+    let cell = lifecycle_state()
+    defer drop_lifecycle_state(move cell)
+    Shared.with(cell) { st => st.active.load(.Acquire) != 0 }
+}
+
+/// Mark the process lifecycle gate as shutting down, deactivate new submissions,
+/// and wake all waiters blocked in `acquire_gate_or_shutdown`.
+pub fn request_shutdown() needs { port_guest_mem.GuestMemSys } {
+    let cell = lifecycle_state()
+    defer drop_lifecycle_state(move cell)
+    Shared.with(cell) { st =>
+        st.gate.acquire(1)
+        st.shutdown.store(1u32, .Release)
+        st.active.store(0u32, .Release)
+        st.gate.release(1)
+        st.resume.notify_all()
+    }
+}
+
+/// Clear the shutdown flag (primarily for test isolation).
+pub fn reset_shutdown() needs { port_guest_mem.GuestMemSys } {
+    let cell = lifecycle_state()
+    defer drop_lifecycle_state(move cell)
+    Shared.with(cell) { st => st.shutdown.store(0u32, .Release) }
+}
+
+/// True after `request_shutdown()` has been called.
+pub fn is_shutdown() -> bool needs { port_guest_mem.GuestMemSys } {
+    let cell = lifecycle_state()
+    defer drop_lifecycle_state(move cell)
+    Shared.with(cell) { st => st.shutdown.load(.Acquire) != 0 }
+}
+
+/// Block until `active` is `true`, then return a `SubmissionGuard` holding the gate.
+pub fn acquire_gate() -> SubmissionGuard needs { port_guest_mem.GuestMemSys } {
+    let cell = lifecycle_state()
+    loop {
+        let gen = Shared.with(cell) { st => st.resume.snapshot() }
+        let acquired = Shared.with(cell) { st =>
+            st.gate.acquire(1)
+            if st.active.load(.Acquire) != 0 {
+                true
+            } else {
+                st.gate.release(1)
+                false
+            }
+        }
+        if acquired {
+            return SubmissionGuard { state: move cell }
+        }
+        Shared.with(cell) { st => st.resume.wait(gen) }
+        continue
+    }
+}
+
+/// Block until `active` is `true`, or fail with `CoreError.Unavailable` if shut down.
+pub fn acquire_gate_or_shutdown() -> SubmissionGuard needs { port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let cell = lifecycle_state()
+    loop {
+        let gen = Shared.with(cell) { st => st.resume.snapshot() }
+        let status: u32 = Shared.with(cell) { st =>
+            st.gate.acquire(1)
+            if st.shutdown.load(.Acquire) != 0 {
+                st.gate.release(1)
+                2u32
+            } else if st.active.load(.Acquire) != 0 {
+                1u32
+            } else {
+                st.gate.release(1)
+                0u32
+            }
+        }
+        if status == 1 {
+            return SubmissionGuard { state: move cell }
+        }
+        if status == 2 {
+            drop_lifecycle_state(move cell)
+            fail .Unavailable { message: "lifecycle gate is shutting down" }
+        }
+        Shared.with(cell) { st => st.resume.wait(gen) }
+        continue
+    }
+}
+
+/// Release a held `SubmissionGuard`.
+pub fn SubmissionGuard.release(move g: SubmissionGuard) {
+    let SubmissionGuard { state } = g
+    Shared.with(state) { st => st.gate.release(1) }
+    drop_lifecycle_state(move state)
+}
+
+/// Block until foreground (`active == true`), run `f` under the submission gate, and release.
+pub fn enter<R>(f: () -> R from { f } fails E) -> R needs { port_guest_mem.GuestMemSys } fails E {
+    let guard = acquire_gate()
+    defer guard.release()
+    f()?
+}
+
+/// Record that at least one frame has been presented.
+pub fn presented() needs { port_guest_mem.GuestMemSys } {
+    let cell = lifecycle_state()
+    defer drop_lifecycle_state(move cell)
+    Shared.with(cell) { st => st.presented.store(1u32, .Release) }
+}
+
+/// True once `presented()` has been called.
+pub fn has_frame() -> bool needs { port_guest_mem.GuestMemSys } {
+    let cell = lifecycle_state()
+    defer drop_lifecycle_state(move cell)
+    Shared.with(cell) { st => st.presented.load(.Acquire) != 0 }
+}
+
+/// Increment the in-flight commit count prior to submitting a tracked commit.
+pub fn begin_flight() needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let slot = in_flight_slot()
+    if !slot.is_null() {
+        let _ = slot.fetch_add(1)
+    }
+}
+
+/// Decrement the in-flight commit count and wake `drain()` when it reaches zero.
+pub fn end_flight() needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let slot = in_flight_slot()
+    if slot.is_null() { return }
+    let prev = port_guest_mem.GuestMemSys.atomic_rmw_u64(
+        slot.addr(),
+        port_guest_mem.RmwOp.Sub.to_u32(),
+        1,
+        port_guest_mem.Ordering.SeqCst.to_u32(),
+    )
+    if prev == 1 {
+        let cell = lifecycle_state()
+        let waiters = Shared.with(cell) { st => st.drain_waiters.load(.SeqCst) }
+        drop_lifecycle_state(move cell)
+        if waiters > 0 {
+            let sem = drain_semaphore()
+            let _ = sem.signal()
+        }
+    }
+}
+
+/// Decrement the in-flight commit count using only `GuestMemSys` (usable inside
+/// `fork` workers without `Metal4Ffi`; `drain_timeout_ms` observes zero within 2 ms).
+pub fn end_flight_atomic() needs { port_guest_mem.GuestMemSys } {
+    let addr = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_LIFECYCLE_INFLIGHT_ADDR)
+    if addr == 0 { return }
+    let _ = port_guest_mem.GuestMemSys.atomic_rmw_u64(
+        addr,
+        port_guest_mem.RmwOp.Sub.to_u32(),
+        1,
+        port_guest_mem.Ordering.SeqCst.to_u32(),
+    )
+}
+
+/// Current number of tracked in-flight GPU commits.
+pub fn in_flight_count() -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let addr = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_LIFECYCLE_INFLIGHT_ADDR)
+    if addr == 0 { return 0 }
+    port_metal4.AtomicSlot.from_addr(addr).load()
+}
+
+/// Submit `cbs` on `q` under the foreground submission gate with automatic pure-C
+/// `MTL4CommitFeedback` in-flight tracking and drain notification.
+pub fn commit_tracked(
+    q: port_metal4.CommandQueue,
+    cbs: [port_metal4.CommandBuffer],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if cbs.is_empty() { return }
+    let guard = acquire_gate()
+    defer guard.release()
+    let slot = in_flight_slot()
+    let sem = drain_semaphore()
+    let _ = slot.fetch_add(1)
+    q.commit(cbs, slot, sem)
+}
+
+/// Wait up to `timeout_ms` milliseconds for all tracked in-flight commits to finish.
+/// Returns `true` if `in_flight_count() == 0` before the deadline.
+pub fn drain_timeout_ms(timeout_ms: u64) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let slot = in_flight_slot()
+    if slot.is_null() || slot.load() == 0 {
+        return true
+    }
+    let sem = drain_semaphore()
+    if sem.is_null() {
+        return slot.load() == 0
+    }
+    let cell = lifecycle_state()
+    defer drop_lifecycle_state(move cell)
+    let _ = Shared.with(cell) { st => st.drain_waiters.fetch_add(1, .SeqCst) }
+    let start = std.sync.wait_clock_ns()
+    let budget_ns: u64 = if timeout_ms >= std.u64.MAX / 1_000_000 {
+        std.u64.MAX
+    } else {
+        timeout_ms * 1_000_000
+    }
+    let deadline = std.u64.saturating_add(start, budget_ns)
+    loop {
+        if slot.load() == 0 {
+            let rem = Shared.with(cell) { st => st.drain_waiters.fetch_sub(1, .SeqCst) }
+            if rem > 1 {
+                let _ = sem.signal()
+            }
+            return true
+        }
+        let now = std.sync.wait_clock_ns()
+        if now >= deadline {
+            let _ = Shared.with(cell) { st => st.drain_waiters.fetch_sub(1, .Relaxed) }
+            return slot.load() == 0
+        }
+        let wait_ns = std.num.min(deadline - now, 2_000_000u64)
+        match (try sem.wait_ns(wait_ns)) {
+            .Ok(_) => {}
+            .Err(_) => {
+                let _ = Shared.with(cell) { st => st.drain_waiters.fetch_sub(1, .Relaxed) }
+                return slot.load() == 0
+            }
+        }
+    }
+}
+
+/// Wait up to `DEFAULT_DRAIN_TIMEOUT_MS` (500 ms) for all in-flight commits to finish.
+pub fn drain() -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    drain_timeout_ms(DEFAULT_DRAIN_TIMEOUT_MS)
+}
+
+/// Request shutdown and drain in-flight commits up to `timeout_ms`.
+pub fn shutdown_and_drain(timeout_ms: u64) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    request_shutdown()
+    drain_timeout_ms(timeout_ms)
+}

@@ -1,0 +1,1267 @@
+/// Shared Metal 4 device singleton, batched device-wide `MTLResidencySet`,
+/// synchronous single-command-buffer submission helper, `AppleGpuProfile`, and
+/// Darwin memory/thermal helpers used across all graphics API backends.
+namespace metal_core.device
+
+/// Floor of the reported VRAM budget (~5.375 GiB, satisfying desktop startup gates).
+pub const MIN_REPORTED_VRAM: u64 = 0x1_5800_0000
+
+/// Ceiling of the reported VRAM budget (48 GiB).
+pub const MAX_REPORTED_VRAM: u64 = 48u64 << 30
+
+/// Maximum allocations buffered in staged removals before `remove_resident`
+/// eagerly commits `Device.residency` (when uncontended).
+pub const PENDING_REMOVAL_MAX_COUNT: u64 = 64
+
+/// Maximum bytes buffered in staged removals before `remove_resident` eagerly commits.
+pub const PENDING_REMOVAL_MAX_BYTES: u64 = 32u64 << 20
+
+/// `MTLGPUFamilyApple11` (`1011`, macOS 27 / iOS 27 SDK; M6 / A20+).
+pub const MTL_GPU_FAMILY_APPLE11: u32 = port_metal4.GPU_FAMILY_APPLE11
+
+/// Optional atomic-counter hooks incremented on residency additions, removals,
+/// and commits (mirrors `ResidencyHooks` without storing non-portable closures).
+/// Pass `port_metal4.AtomicSlot.null()` for any unused slot.
+@derive(Copy, Eq)
+pub struct ResidencyHooks {
+    pub on_add_slot: port_metal4.AtomicSlot
+    pub on_remove_slot: port_metal4.AtomicSlot
+    pub on_commit_slot: port_metal4.AtomicSlot
+}
+
+pub fn ResidencyHooks.none() -> ResidencyHooks {
+    ResidencyHooks {
+        on_add_slot: port_metal4.AtomicSlot.null()
+        on_remove_slot: port_metal4.AtomicSlot.null()
+        on_commit_slot: port_metal4.AtomicSlot.null()
+    }
+}
+
+@derive(Copy)
+struct ResidencyGlobals {
+    adds: u64
+    removes: u64
+    commits: u64
+    hooks: Option<ResidencyHooks>
+}
+
+priv fn new_res_globals() -> ResidencyGlobals {
+    ResidencyGlobals { adds: 0, removes: 0, commits: 0, hooks: .None }
+}
+
+priv fn res_globals() -> Shared<Mutex<ResidencyGlobals>> needs { port_guest_mem.GuestMemSys } {
+    let opt = metal_core.get_or_init_shared_slot<Mutex<ResidencyGlobals>>(
+        metal_core.SLOT_RES_GLOBALS,
+        { => Shared.new_mutex(new_res_globals()) },
+        { move s => Shared.release_mutex(move s) },
+    )
+    match opt {
+        .Some(s) => s
+        .None => Shared.new_mutex(new_res_globals())
+    }
+}
+
+priv fn bump_hook_slot(slot: port_metal4.AtomicSlot) needs { port_guest_mem.GuestMemSys } {
+    if !slot.is_null() {
+        let _ = port_guest_mem.GuestMemSys.atomic_rmw_u64(
+            slot.addr(),
+            port_guest_mem.RmwOp.Add.to_u32(),
+            1,
+            port_guest_mem.Ordering.Relaxed.to_u32(),
+        )
+    }
+}
+
+/// Register optional process-wide residency telemetry counter slots (first wins).
+pub fn register_residency_hooks(hooks: ResidencyHooks) needs { port_guest_mem.GuestMemSys } {
+    let g = res_globals()
+    defer Shared.release_mutex(move g)
+    Shared.with_mutex(g) { mut rg =>
+        if rg.hooks.is_none() {
+            rg.hooks = .Some(hooks)
+        }
+    }
+}
+
+/// Process-wide `(adds, removes, commits)` counters for the shared residency set.
+pub fn residency_counts() -> (u64, u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let g = res_globals()
+    defer Shared.release_mutex(move g)
+    Shared.with_mutex(g) { mut rg =>
+        (rg.adds, rg.removes, rg.commits)
+    }
+}
+
+priv fn record_res_add() needs { port_guest_mem.GuestMemSys } {
+    let g = res_globals()
+    defer Shared.release_mutex(move g)
+    let hook = Shared.with_mutex(g) { mut rg =>
+        rg.adds += 1
+        rg.hooks
+    }
+    if hook is .Some(h) {
+        bump_hook_slot(h.on_add_slot)
+    }
+}
+
+priv fn record_res_remove() needs { port_guest_mem.GuestMemSys } {
+    let g = res_globals()
+    defer Shared.release_mutex(move g)
+    let hook = Shared.with_mutex(g) { mut rg =>
+        rg.removes += 1
+        rg.hooks
+    }
+    if hook is .Some(h) {
+        bump_hook_slot(h.on_remove_slot)
+    }
+}
+
+priv fn record_res_commit() needs { port_guest_mem.GuestMemSys } {
+    let g = res_globals()
+    defer Shared.release_mutex(move g)
+    let hook = Shared.with_mutex(g) { mut rg =>
+        rg.commits += 1
+        rg.hooks
+    }
+    if hook is .Some(h) {
+        bump_hook_slot(h.on_commit_slot)
+    }
+}
+
+/// One staged mutation queued for the batched `MTLResidencySet`.
+/// Both variants retain their allocation until after `commit()` completes.
+@derive(Copy, Eq)
+pub enum StagedResidencyOp {
+    Add(port_metal4.MtlHandle)
+    Remove(port_metal4.MtlHandle)
+}
+
+/// Ordered residency mutations staged without blocking behind in-flight commits.
+pub struct StagedResidency {
+    pub ops: Vec<StagedResidencyOp>
+    pub add_seq: u64
+    pub op_seq: u64
+    pub removal_count: u64
+    pub removal_bytes: u64
+}
+
+pub fn StagedResidency.empty() -> StagedResidency {
+    StagedResidency {
+        ops: []
+        add_seq: 0
+        op_seq: 0
+        removal_count: 0
+        removal_bytes: 0
+    }
+}
+
+/// Point-in-time snapshot of a `Device`'s staged residency counters (for diagnostics and tests).
+@derive(Eq, Show)
+pub struct ResidencySnapshot {
+    pub pending_ops: u64
+    pub add_seq: u64
+    pub op_seq: u64
+    pub staged_add_seq: u64
+    pub committed_add_seq: u64
+    pub staged_op_seq: u64
+    pub committed_op_seq: u64
+    pub removal_count: u64
+    pub removal_bytes: u64
+    pub removal_cap_hit: bool
+}
+
+/// Highest recognized Apple Silicon GPU family supported by `dev`
+/// (`7` = M1, `8` = M2, `9` = M3/M4, `10` = M5, `11` = M6+, `6` = A13, `0` = unknown).
+pub fn detect_apple_gpu_family(dev: port_metal4.Device) -> u32 needs { port_metal4.Metal4Ffi } {
+    if dev.supports_family(MTL_GPU_FAMILY_APPLE11) {
+        11
+    } else if dev.supports_family(port_metal4.GPU_FAMILY_APPLE10) {
+        10
+    } else if dev.supports_family(port_metal4.GPU_FAMILY_APPLE9) {
+        9
+    } else if dev.supports_family(port_metal4.GPU_FAMILY_APPLE8) {
+        8
+    } else if dev.supports_family(port_metal4.GPU_FAMILY_APPLE7) {
+        7
+    } else if dev.supports_family(port_metal4.GPU_FAMILY_APPLE6) {
+        6
+    } else {
+        0
+    }
+}
+
+/// Per-Apple-Silicon-GPU-generation tuning profile shared across Metal 4 backends.
+@derive(Copy, Eq, Show)
+pub struct AppleGpuProfile {
+    pub family: u32
+    pub gpu_core_count: u32
+    pub simd_width: u32
+    pub dynamic_caching: bool
+    pub hardware_ray_tracing: bool
+    pub sampler_minmax: bool
+    pub rgb32_texture_buffers: bool
+    pub max_mesh_grid_total: u32
+    pub max_mesh_grid_dim: u32
+    pub preferred_task_workgroup_size: u32
+    pub preferred_mesh_workgroup_size: u32
+    pub util_tg_1d: u32
+    pub geom_expand_tg: u32
+    pub ray_tile_2d: [u32; 2]
+    pub max_ray_recursion_depth: u32
+    pub tess_inline_scratch_budget: u64
+}
+
+pub fn AppleGpuProfile.for_family(
+    family: u32,
+    gpu_core_count: u32,
+    recommended_working_set: u64,
+    is_ios: bool,
+) -> AppleGpuProfile {
+    let dynamic_caching = family >= 9
+    let hardware_ray_tracing = family >= 9
+    let sampler_minmax = family >= 10
+    let rgb32_texture_buffers = family >= 10
+    let (max_mesh_grid_total, max_mesh_grid_dim): (u32, u32) = if family >= 9 {
+        (1_048_575, 65_535)
+    } else {
+        (1024, 1024)
+    }
+    let preferred_wg: u32 = if family >= 10 {
+        128
+    } else if family >= 9 {
+        64
+    } else {
+        32
+    }
+    let util_tg_1d: u32 = if family >= 9 { 256 } else { 128 }
+    let geom_expand_tg: u32 = if family >= 10 {
+        256
+    } else if family >= 9 {
+        128
+    } else {
+        64
+    }
+    let ray_tile_2d: [u32; 2] = if family >= 10 {
+        [16, 8]
+    } else if family >= 9 {
+        [8, 8]
+    } else {
+        [8, 4]
+    }
+    let max_ray_recursion_depth: u32 = if family >= 9 { 8 } else { 3 }
+    let base_budget: u64 = if family >= 10 {
+        if is_ios { 8u64 << 20 } else { 32u64 << 20 }
+    } else if family >= 9 && !is_ios {
+        16u64 << 20
+    } else {
+        4u64 << 20
+    }
+    let ws_cap: u64 = if recommended_working_set > 0 {
+        std.num.max(recommended_working_set / 64, 1u64 << 20)
+    } else {
+        base_budget
+    }
+    AppleGpuProfile {
+        family: family
+        gpu_core_count: gpu_core_count
+        simd_width: 32
+        dynamic_caching: dynamic_caching
+        hardware_ray_tracing: hardware_ray_tracing
+        sampler_minmax: sampler_minmax
+        rgb32_texture_buffers: rgb32_texture_buffers
+        max_mesh_grid_total: max_mesh_grid_total
+        max_mesh_grid_dim: max_mesh_grid_dim
+        preferred_task_workgroup_size: preferred_wg
+        preferred_mesh_workgroup_size: preferred_wg
+        util_tg_1d: util_tg_1d
+        geom_expand_tg: geom_expand_tg
+        ray_tile_2d: ray_tile_2d
+        max_ray_recursion_depth: max_ray_recursion_depth
+        tess_inline_scratch_budget: std.num.min(base_budget, ws_cap)
+    }
+}
+
+priv fn sat_mul_u32(a: u32, b: u32) -> u32 {
+    let prod = a.to_u64() * b.to_u64()
+    if prod > std.u32.MAX.to_u64() { std.u32.MAX } else { prod.to_u32() }
+}
+
+/// SIMD-aligned (`% 32 == 0` when `pso_max_tg >= 32`) 1D threadgroup width for
+/// bounded `dispatchThreadgroups` utility kernels.
+pub fn AppleGpuProfile.util_tg_for(p: AppleGpuProfile, threads: u32, pso_max_tg: u64) -> u64 {
+    let cap = std.num.min(p.util_tg_1d.to_u64(), std.num.max(pso_max_tg, 1))
+    if cap < 32 {
+        return std.num.clamp(threads.to_u64(), 1, cap)
+    }
+    let aligned_cap = cap & (std.u64.MAX ^ 31)
+    let n = std.num.max(threads.to_u64(), 1)
+    if n <= 32 {
+        32
+    } else {
+        let rounded = std.u64.saturating_add(n, 31) & (std.u64.MAX ^ 31)
+        std.num.max(std.num.min(rounded, aligned_cap), 32)
+    }
+}
+
+/// Threadgroup width for non-uniform `dispatchThreads` geometry expansion.
+pub fn AppleGpuProfile.geom_expand_tg_for(p: AppleGpuProfile, threads: u32, pso_max_tg: u64) -> u64 {
+    let cap = std.num.min(p.geom_expand_tg.to_u64(), std.num.max(pso_max_tg, 1))
+    let aligned_cap = if cap >= 32 { cap & (std.u64.MAX ^ 31) } else { cap }
+    std.num.clamp(threads.to_u64(), 1, std.num.max(aligned_cap, 1))
+}
+
+/// Coherent 2D threadgroup tile for `dispatchThreads` ray tracing grids.
+pub fn AppleGpuProfile.ray_tile_for(p: AppleGpuProfile, dims: (u32, u32, u32), pso_max_tg: u64) -> (u32, u32, u32) {
+    let gx = std.num.max(dims.0, 1u32)
+    let gy = std.num.max(dims.1, 1u32)
+    let gz = std.num.max(dims.2, 1u32)
+    let max_t = std.num.min(std.num.max(pso_max_tg, 1), std.u32.MAX.to_u64()).to_u32()
+    if gy == 1 && gz == 1 {
+        let budget = std.num.max(std.num.min(p.ray_tile_2d[0] * p.ray_tile_2d[1], max_t), 1u32)
+        return (std.num.min(gx, budget), 1u32, 1u32)
+    }
+    let tx = std.num.max(p.ray_tile_2d[0], 1u32)
+    let ty = std.num.max(p.ray_tile_2d[1], 1u32)
+    while sat_mul_u32(tx, ty) > max_t && (tx > 1 || ty > 1) {
+        if tx >= ty && tx > 1 {
+            tx = std.num.max(tx / 2, 1u32)
+        } else {
+            ty = std.num.max(ty / 2, 1u32)
+        }
+    }
+    while ty > gy && ty > 1 {
+        let ny = std.num.max(ty / 2, 1u32)
+        if tx < gx && sat_mul_u32(sat_mul_u32(tx, 2u32), ny) <= max_t {
+            tx *= 2
+        }
+        ty = ny
+    }
+    (std.num.max(std.num.min(tx, gx), 1u32), std.num.max(std.num.min(ty, gy), 1u32), 1u32)
+}
+
+@derive(Copy, Eq)
+priv struct SyncRunner {
+    queue: port_metal4.CommandQueue
+    alloc: port_metal4.CommandAllocator
+    cb: port_metal4.CommandBuffer
+}
+
+struct DeviceState {
+    residency: port_metal4.ResidencySet
+    // Lock ordering: always acquire `metal_lock` before `staging_box`.
+    staging_box: u64
+    metal_lock: metal_core.RwLock
+    committed_seq: Atomic<u64>
+    staged_add_seq: Atomic<u64>
+    committed_add_seq: Atomic<u64>
+    staged_op_seq: Atomic<u64>
+    committed_op_seq: Atomic<u64>
+    removal_cap_hit: Atomic<u32>
+    ml_active: Atomic<u64>
+    ml_wait_gate: std.sync.Semaphore
+    ml_wait_cv: metal_core.NotifyEpoch
+    sync_runner_gate: std.sync.Semaphore
+    runner_queue: Atomic<u64>
+    runner_alloc: Atomic<u64>
+    runner_cb: Atomic<u64>
+}
+
+priv fn new_device_state(residency: port_metal4.ResidencySet) -> Option<Shared<DeviceState>> {
+    let staging = Shared.new_mutex(StagedResidency.empty())
+    let staging_box = match std.hot.try_box_new_shared<Shared<Mutex<StagedResidency>>>(move staging) {
+        .Ok(h) => h
+        .Err(unconsumed) => {
+            Shared.release_mutex(move unconsumed)
+            return .None
+        }
+    }
+    let ds = DeviceState {
+        residency: residency
+        staging_box: staging_box
+        metal_lock: metal_core.RwLock.new()
+        committed_seq: Atomic.new(0u64)
+        staged_add_seq: Atomic.new(0u64)
+        committed_add_seq: Atomic.new(0u64)
+        staged_op_seq: Atomic.new(0u64)
+        committed_op_seq: Atomic.new(0u64)
+        removal_cap_hit: Atomic.new(0u32)
+        ml_active: Atomic.new(0u64)
+        ml_wait_gate: std.sync.Semaphore.new(1)
+        ml_wait_cv: metal_core.NotifyEpoch.new()
+        sync_runner_gate: std.sync.Semaphore.new(1)
+        runner_queue: Atomic.new(0u64)
+        runner_alloc: Atomic.new(0u64)
+        runner_cb: Atomic.new(0u64)
+    }
+    .Some(Shared.new(move ds))
+}
+
+priv fn release_staging_box_ffi(staging_box: u64) needs { port_metal4.Metal4Ffi } {
+    if staging_box == 0 { return }
+    if std.hot.try_box_into_inner<Shared<Mutex<StagedResidency>>>(staging_box) is .Some(st_cell) {
+        let ops: Vec<StagedResidencyOp> = Shared.with_mutex(st_cell) { mut st =>
+            let empty: Vec<StagedResidencyOp> = []
+            std.mem.replace(mut st.ops, move empty)
+        }
+        Shared.release_mutex(move st_cell)
+        release_staged_ops(ops)
+    }
+}
+
+priv fn destroy_device_state_resources(move s: Shared<DeviceState>) needs { port_metal4.Metal4Ffi } {
+    let (staging_box, q_bits, a_bits, cb_bits) = Shared.with(s) { ds =>
+        (
+            ds.staging_box,
+            ds.runner_queue.swap(0u64, .AcqRel),
+            ds.runner_alloc.swap(0u64, .AcqRel),
+            ds.runner_cb.swap(0u64, .AcqRel),
+        )
+    }
+    release_staging_box_ffi(staging_box)
+    if cb_bits != 0 { port_metal4.release(port_metal4.MtlHandle.from_bits(cb_bits)) }
+    if a_bits != 0 { port_metal4.release(port_metal4.MtlHandle.from_bits(a_bits)) }
+    if q_bits != 0 { port_metal4.release(port_metal4.MtlHandle.from_bits(q_bits)) }
+    Shared.release(move s)
+}
+
+priv fn release_staged_ops(ops: Vec<StagedResidencyOp>) needs { port_metal4.Metal4Ffi } {
+    for i in 0u64..ops.len() {
+        match ops[i] {
+            .Add(h) => port_metal4.release(h)
+            .Remove(h) => port_metal4.release(h)
+        }
+    }
+}
+
+/// Thread-safe handle to a shared Metal 4 device (`MTLDevice` + batched `MTLResidencySet`).
+///
+/// The singleton returned by `device()` stays valid for the lifetime of the process.
+/// Isolated instances opened with `Device.open_default()` own their Metal handles and
+/// must be released via `Device.close(move d)`.
+@derive(Eq)
+pub struct Device {
+    pub dev: port_metal4.Device
+    pub name: str
+    pub registry_id: u64
+    pub unified_memory: bool
+    pub recommended_working_set: u64
+    pub metal4: bool
+    /// Highest recognized Apple GPU family (`7`=M1, `8`=M2, `9`=M3/M4, `10`=M5, `11`=M6+).
+    pub apple_gpu_family: u32
+    /// True on Apple GPU Family 10+ (per-core GPU Neural Accelerators / NAX).
+    pub apple10: bool
+    /// True on Apple GPU Family 11+ (native double-rate plain FP8 NAX throughput).
+    pub apple11: bool
+    /// True when the GPU supports hardware fragment Raster Order Groups.
+    pub raster_order_groups: bool
+    /// True when the GPU supports fixed-function color blending on 32-bit float attachments.
+    pub float32_blend: bool
+    /// True when Apple Metal GPU Shader Validation is active for this process.
+    pub shader_validation: bool
+    /// Physical GPU core count (`0` when unavailable).
+    pub gpu_core_count: u32
+    /// Per-generation tuning parameters derived from `apple_gpu_family` and memory.
+    pub profile: AppleGpuProfile
+    /// Device-wide residency set shared across all backends.
+    pub residency: port_metal4.ResidencySet
+    priv state_box: u64
+}
+
+/// Open a fresh, isolated Metal 4 `Device` and `MTLResidencySet` (close with `Device.close`).
+pub fn Device.open_default() -> Device needs { port_metal4.Metal4Ffi } fails { metal_core.CoreError } {
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+
+    let dev = try { port_metal4.create_default_device()? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+    let metal4 = dev.supports_metal4()
+    let name = dev.name()
+    if !metal4 {
+        port_metal4.release(dev.handle())
+        fail .Unavailable { message: "$name: Metal 4 not supported; no GPU backend available" }
+    }
+    let apple_gpu_family = detect_apple_gpu_family(dev)
+    let apple10 = apple_gpu_family >= 10
+    let apple11 = apple_gpu_family >= 11
+    let raster_order_groups = dev.supports_raster_order_groups()
+    let float32_blend = dev.supports_family(port_metal4.GPU_FAMILY_MAC2)
+    let residency = try {
+        port_metal4.ResidencySet.new(dev, 1024, "port metal4 device residency")?
+    } catch {
+        e => {
+            port_metal4.release(dev.handle())
+            fail metal_core.err_from_metal(e)
+        }
+    }
+    let shader_validation = dev.is_shader_validation_active()
+    let registry_id = dev.registry_id()
+    let recommended_working_set = dev.recommended_working_set()
+    let gpu_core_count = port_metal4.gpu_core_count(registry_id)
+    let profile = AppleGpuProfile.for_family(apple_gpu_family, gpu_core_count, recommended_working_set, false)
+    let .Some(state) = new_device_state(residency) else {
+        port_metal4.release(residency.handle())
+        port_metal4.release(dev.handle())
+        fail .Failed { message: "failed to allocate shared residency staging slot" }
+    }
+    let state_box = match std.hot.try_box_new_shared<Shared<DeviceState>>(move state) {
+        .Ok(h) => h
+        .Err(unconsumed) => {
+            destroy_device_state_resources(move unconsumed)
+            port_metal4.release(residency.handle())
+            port_metal4.release(dev.handle())
+            fail .Failed { message: "failed to allocate shared device state slot" }
+        }
+    }
+    Device {
+        dev: dev
+        name: name
+        registry_id: registry_id
+        unified_memory: dev.has_unified_memory()
+        recommended_working_set: recommended_working_set
+        metal4: metal4
+        apple_gpu_family: apple_gpu_family
+        apple10: apple10
+        apple11: apple11
+        raster_order_groups: raster_order_groups
+        float32_blend: float32_blend
+        shader_validation: shader_validation
+        gpu_core_count: gpu_core_count
+        profile: profile
+        residency: residency
+        state_box: state_box
+    }
+}
+
+/// Release an isolated `Device` opened via `Device.open_default()`.
+/// Do not call on the process-wide singleton returned by `device()`.
+pub fn Device.close(move d: Device) needs { port_metal4.Metal4Ffi } {
+    if d.state_box != 0 {
+        if std.hot.try_box_into_inner<Shared<DeviceState>>(d.state_box) is .Some(st) {
+            destroy_device_state_resources(move st)
+        }
+    }
+    port_metal4.release(d.residency.handle())
+    port_metal4.release(d.dev.handle())
+}
+
+/// Return a shallow handle to the system default Metal 4 device, or `.None`
+/// when no Metal 4 GPU is available.
+pub fn device() -> Option<Device> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    loop {
+        let state = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_DEVICE_STATE)
+        if state == 3 {
+            let meta_box = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_DEVICE_META)
+            let .Some(meta) = metal_core.clone_shared_box<Device>(meta_box) else { return .None }
+            let out = Shared.with(meta) { m => m.clone() }
+            Shared.release(move meta)
+            return .Some(out)
+        }
+        if state == 2 {
+            return .None
+        }
+        if state == 0 {
+            let expected: u64 = 0
+            if port_guest_mem.GuestMemSys.global_cas(metal_core.SLOT_DEVICE_STATE, mut expected, 1) != 0 {
+                let opened = try Device.open_default()
+                match opened {
+                    .Ok(d) => {
+                        let copy = d.clone()
+                        let boxed = std.hot.try_box_new_shared<Shared<Device>>(Shared.new(move copy))
+                        match boxed {
+                            .Ok(meta_raw) => {
+                                port_guest_mem.GuestMemSys.global_store(metal_core.SLOT_DEVICE_BOX, d.state_box)
+                                port_guest_mem.GuestMemSys.global_store(metal_core.SLOT_DEVICE_META, meta_raw)
+                                port_guest_mem.GuestMemSys.global_store(metal_core.SLOT_DEVICE_STATE, 3)
+                                return .Some(d)
+                            }
+                            .Err(unconsumed) => {
+                                Shared.release(move unconsumed)
+                                Device.close(move d)
+                                port_guest_mem.GuestMemSys.global_store(metal_core.SLOT_DEVICE_STATE, 2)
+                                return .None
+                            }
+                        }
+                    }
+                    .Err(_) => {
+                        port_guest_mem.GuestMemSys.global_store(metal_core.SLOT_DEVICE_STATE, 2)
+                        return .None
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// True when Apple Metal Shader Validation is active on the default device.
+pub fn shader_validation_enabled() -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if device() is .Some(d) { d.shader_validation } else { false }
+}
+
+/// True when the GPU includes per-core Neural Accelerators (`Apple10`+ on Metal 4).
+pub fn Device.has_neural_accelerators(d: Device) -> bool {
+    d.apple10 && d.metal4
+}
+
+/// True on `Apple11`+ where the GPU Neural Accelerators provide native double-rate FP8.
+pub fn Device.has_native_fp8_nax(d: Device) -> bool {
+    d.apple11 && d.metal4
+}
+
+/// Compute reported VRAM budget in bytes given an optional override in MiB.
+pub fn Device.reported_vram_with_override(d: Device, override_mb: Option<u64>, is_ios: bool) -> u64 {
+    if override_mb is .Some(mb) {
+        let max_mb = std.u64.MAX >> 20
+        return std.num.min(mb, max_mb) << 20
+    }
+    if is_ios {
+        return MIN_REPORTED_VRAM
+    }
+    std.num.clamp(d.recommended_working_set, MIN_REPORTED_VRAM, MAX_REPORTED_VRAM)
+}
+
+/// Reported dedicated VRAM / device-local heap budget in bytes: honors
+/// `PORT_VRAM_MB` / `AW2_VRAM_MB` (cached once), else clamps `recommended_working_set`
+/// to `[MIN_REPORTED_VRAM, MAX_REPORTED_VRAM]`.
+pub fn Device.reported_vram(d: Device) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Env } {
+    let cached = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_VRAM_OVERRIDE)
+    let override_mb: Option<u64> = if cached == 0 {
+        let parsed: Option<u64> = match metal_core.env_var_pair("PORT_VRAM_MB", "AW2_VRAM_MB") {
+            .Some(v) => metal_core.parse_u64_opt(v)
+            .None => .None
+        }
+        let enc: u64 = match parsed {
+            .None => 1
+            .Some(mb) => if mb >= std.u64.MAX - 2 { std.u64.MAX } else { mb + 2 }
+        }
+        let exp: u64 = 0
+        let _ = port_guest_mem.GuestMemSys.global_cas(metal_core.SLOT_VRAM_OVERRIDE, mut exp, enc)
+        parsed
+    } else if cached == 1 {
+        .None
+    } else {
+        .Some(cached - 2)
+    }
+    d.reported_vram_with_override(override_mb, false)
+}
+
+/// Reset the cached `PORT_VRAM_MB` override (for unit tests).
+pub fn reset_vram_override_cache() needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.global_store(metal_core.SLOT_VRAM_OVERRIDE, 0)
+}
+
+pub fn Device.supports_sample_count(d: Device, samples: u32) -> bool needs { port_metal4.Metal4Ffi } {
+    d.dev.supports_sample_count(samples)
+}
+
+pub fn Device.supports_programmable_sample_positions(d: Device) -> bool needs { port_metal4.Metal4Ffi } {
+    d.dev.supports_prog_sample_pos()
+}
+
+pub fn Device.supports_raster_order_groups(d: Device) -> bool {
+    d.raster_order_groups
+}
+
+/// Hardware `MTLTextureViewDescriptor.minLOD` (`Apple10`+, Metal 4.1), subject to
+/// `PORT_METAL41_VIEW_MIN_LOD`.
+pub fn Device.supports_texture_view_min_lod(d: Device) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env } {
+    metal_core.m41.supports_texture_view_min_lod(d)
+}
+
+/// Read-only three-component texture buffers (`Apple10`+, Metal 4.1), subject to
+/// `PORT_METAL41_RGB32_TBUF`.
+pub fn Device.supports_rgb32_texture_buffer(d: Device) -> bool needs { port_guest_mem.GuestMemSys, std.sys.Env } {
+    metal_core.m41.supports_rgb32_texture_buffer(d)
+}
+
+// ---------------------------------------------------------------------------
+// Batched device-wide residency staging
+// ---------------------------------------------------------------------------
+
+priv fn drain_staging_box(
+    staging_box: u64,
+    adds_only: bool,
+    cur_committed: u64,
+) -> (Vec<StagedResidencyOp>, u64, u64, bool) {
+    let .Some(st_cell) = metal_core.clone_shared_box<Mutex<StagedResidency>>(staging_box) else {
+        return ([], 0u64, 0u64, false)
+    }
+    defer Shared.release_mutex(move st_cell)
+    Shared.with_mutex(st_cell) { mut st =>
+        if adds_only && st.add_seq <= cur_committed {
+            ([], 0u64, 0u64, false)
+        } else if st.ops.is_empty() {
+            ([], 0u64, 0u64, true)
+        } else {
+            let empty: Vec<StagedResidencyOp> = []
+            let taken = std.mem.replace(mut st.ops, move empty)
+            let add_seq = st.add_seq
+            let op_seq = st.op_seq
+            st.removal_count = 0
+            st.removal_bytes = 0
+            (taken, add_seq, op_seq, true)
+        }
+    }
+}
+
+priv fn flush_staged_with_write_guard(
+    ds: DeviceState,
+    adds_only: bool,
+) -> Vec<StagedResidencyOp> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let cur_committed = ds.committed_seq.load(.Acquire)
+    let (ops, drained_add_seq, drained_op_seq, clear_cap) = drain_staging_box(ds.staging_box, adds_only, cur_committed)
+    if clear_cap {
+        ds.removal_cap_hit.store(0u32, .Release)
+    }
+    if ops.is_empty() {
+        return ops
+    }
+    let i: u64 = 0
+    let batch: [port_metal4.MtlHandle; 64] = [port_metal4.MtlHandle.null(); 64]
+    while i < ops.len() {
+        let is_add = ops[i] is .Add(_)
+        let n: u64 = 0
+        while i + n < ops.len() && n < 64 {
+            match ops[i + n] {
+                .Add(a) => {
+                    if !is_add { break }
+                    batch[n] = a
+                    n += 1
+                }
+                .Remove(a) => {
+                    if is_add { break }
+                    batch[n] = a
+                    n += 1
+                }
+            }
+        }
+        if n == 1 {
+            if is_add {
+                ds.residency.add(batch[0])
+            } else {
+                ds.residency.remove(batch[0])
+            }
+        } else if n > 1 {
+            if is_add {
+                ds.residency.add_batch(batch[0..n])
+            } else {
+                ds.residency.remove_batch(batch[0..n])
+            }
+        }
+        i += n
+    }
+    ds.residency.commit()
+    record_res_commit()
+    ds.committed_seq.store(drained_add_seq, .Release)
+    ds.committed_add_seq.store(drained_add_seq, .Release)
+    ds.committed_op_seq.store(drained_op_seq, .Release)
+    ops
+}
+
+priv fn try_commit_residency_once_ds(ds: DeviceState) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if !ds.metal_lock.try_write_lock() {
+        return false
+    }
+    let drained = flush_staged_with_write_guard(ds, false)
+    ds.metal_lock.write_unlock()
+    release_staged_ops(drained)
+    true
+}
+
+priv fn drain_deferred_removal_cap_ds(ds: DeviceState) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    std.sync.fence(.SeqCst)
+    while ds.removal_cap_hit.load(.Acquire) != 0 {
+        if !try_commit_residency_once_ds(ds) {
+            break
+        }
+        std.sync.fence(.SeqCst)
+    }
+}
+
+priv fn try_commit_residency_ds(ds: DeviceState) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if !try_commit_residency_once_ds(ds) {
+        return false
+    }
+    drain_deferred_removal_cap_ds(ds)
+    true
+}
+
+priv fn has_pending_add_ds(ds: DeviceState) -> bool {
+    ds.staged_add_seq.load(.Acquire) > ds.committed_add_seq.load(.Acquire)
+}
+
+priv fn commit_residency_adds_ds(ds: DeviceState) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if !has_pending_add_ds(ds) {
+        return
+    }
+    if ds.ml_active.load(.Acquire) > 0 {
+        loop {
+            let gen = ds.ml_wait_cv.snapshot()
+            ds.ml_wait_gate.acquire(1)
+            let cnt = ds.ml_active.load(.Acquire)
+            ds.ml_wait_gate.release(1)
+            if cnt == 0 || !has_pending_add_ds(ds) {
+                break
+            }
+            ds.ml_wait_cv.wait(gen)
+        }
+        if !has_pending_add_ds(ds) {
+            return
+        }
+    }
+    ds.metal_lock.write_lock()
+    let drained = flush_staged_with_write_guard(ds, true)
+    ds.metal_lock.write_unlock()
+    release_staged_ops(drained)
+    drain_deferred_removal_cap_ds(ds)
+}
+
+priv fn stage_add_ds(ds: DeviceState, retained: port_metal4.MtlHandle) {
+    let .Some(st_cell) = metal_core.clone_shared_box<Mutex<StagedResidency>>(ds.staging_box) else { return }
+    defer Shared.release_mutex(move st_cell)
+    let (add_seq, op_seq) = Shared.with_mutex(st_cell) { mut st =>
+        st.ops.push(.Add(retained))
+        st.add_seq += 1
+        st.op_seq += 1
+        (st.add_seq, st.op_seq)
+    }
+    ds.staged_add_seq.store(add_seq, .Release)
+    ds.staged_op_seq.store(op_seq, .Release)
+}
+
+/// Stage an allocation addition without blocking behind in-flight commits.
+pub fn Device.add_resident(d: Device, a: port_metal4.MtlHandle) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(cell) = metal_core.clone_shared_box<DeviceState>(d.state_box) else { return }
+    defer Shared.release(move cell)
+    let retained = port_metal4.retain(a)
+    Shared.with(cell) { ds => stage_add_ds(ds, retained) }
+    record_res_add()
+}
+
+priv fn stage_remove_ds(ds: DeviceState, retained: port_metal4.MtlHandle, bytes: u64) -> bool {
+    let .Some(st_cell) = metal_core.clone_shared_box<Mutex<StagedResidency>>(ds.staging_box) else { return false }
+    defer Shared.release_mutex(move st_cell)
+    let (op_seq, hit) = Shared.with_mutex(st_cell) { mut st =>
+        st.ops.push(.Remove(retained))
+        st.op_seq += 1
+        st.removal_count += 1
+        st.removal_bytes = std.u64.saturating_add(st.removal_bytes, bytes)
+        (st.op_seq, st.removal_count >= PENDING_REMOVAL_MAX_COUNT || st.removal_bytes >= PENDING_REMOVAL_MAX_BYTES)
+    }
+    ds.staged_op_seq.store(op_seq, .Release)
+    hit
+}
+
+/// Stage an allocation removal, keeping it retained until after the next commit.
+/// Eagerly commits (when uncontended) once pending removals hit `PENDING_REMOVAL_MAX_COUNT`
+/// or `PENDING_REMOVAL_MAX_BYTES`.
+pub fn Device.remove_resident(d: Device, a: port_metal4.MtlHandle) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(cell) = metal_core.clone_shared_box<DeviceState>(d.state_box) else { return }
+    defer Shared.release(move cell)
+    let retained = port_metal4.retain(a)
+    let bytes = port_metal4.allocation_size(a)
+    let hit_cap = Shared.with(cell) { ds => stage_remove_ds(ds, retained, bytes) }
+    record_res_remove()
+    if hit_cap {
+        Shared.with(cell) { ds =>
+            if !try_commit_residency_ds(ds) {
+                ds.removal_cap_hit.store(1u32, .SeqCst)
+                std.sync.fence(.SeqCst)
+                let _ = try_commit_residency_ds(ds)
+            }
+        }
+    }
+}
+
+/// Attach the device-wide residency set to `q` without racing concurrent commits.
+pub fn Device.attach_residency(d: Device, q: port_metal4.CommandQueue) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(cell) = metal_core.clone_shared_box<DeviceState>(d.state_box) else { return }
+    defer Shared.release(move cell)
+    Shared.with(cell) { ds =>
+        ds.metal_lock.read_lock()
+        q.add_residency(ds.residency)
+        ds.metal_lock.read_unlock()
+        drain_deferred_removal_cap_ds(ds)
+    }
+}
+
+/// Commit all pending residency additions and removals.
+pub fn Device.commit_residency(d: Device) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(cell) = metal_core.clone_shared_box<DeviceState>(d.state_box) else { return }
+    defer Shared.release(move cell)
+    Shared.with(cell) { ds =>
+        let need = ds.staged_op_seq.load(.Acquire)
+        if ds.committed_op_seq.load(.Acquire) >= need {
+            return
+        }
+        ds.metal_lock.write_lock()
+        let drained = flush_staged_with_write_guard(ds, false)
+        ds.metal_lock.write_unlock()
+        release_staged_ops(drained)
+        drain_deferred_removal_cap_ds(ds)
+    }
+}
+
+/// Commit pending residency additions (skipping removal-only queues and deferring while
+/// an ML commit holds the read lock).
+pub fn Device.commit_residency_adds(d: Device) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(cell) = metal_core.clone_shared_box<DeviceState>(d.state_box) else { return }
+    defer Shared.release(move cell)
+    Shared.with(cell) { ds => commit_residency_adds_ds(ds) }
+}
+
+/// True when at least one staged residency addition has not yet been committed.
+pub fn Device.has_pending_residency_add(d: Device) -> bool {
+    let .Some(cell) = metal_core.clone_shared_box<DeviceState>(d.state_box) else { return false }
+    defer Shared.release(move cell)
+    Shared.with(cell) { ds => has_pending_add_ds(ds) }
+}
+
+/// True while a long-running ML commit currently holds the shared residency read lock.
+pub fn Device.residency_ml_commit_active(d: Device) -> bool {
+    let .Some(cell) = metal_core.clone_shared_box<DeviceState>(d.state_box) else { return false }
+    defer Shared.release(move cell)
+    Shared.with(cell) { ds => ds.ml_active.load(.Acquire) > 0 }
+}
+
+priv fn exit_ml_guard(ds: DeviceState, is_ml: bool) {
+    if !is_ml { return }
+    ds.ml_wait_gate.acquire(1)
+    let rem = ds.ml_active.fetch_sub(1, .AcqRel) - 1
+    ds.ml_wait_gate.release(1)
+    if rem == 0 {
+        ds.ml_wait_cv.notify_all()
+    }
+}
+
+priv fn enter_committed_read_ds(ds: DeviceState, is_ml: bool) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let need = ds.staged_add_seq.load(.Acquire)
+    loop {
+        if ds.committed_add_seq.load(.Acquire) < need {
+            commit_residency_adds_ds(ds)
+        }
+        ds.metal_lock.read_lock()
+        if ds.committed_seq.load(.Acquire) >= need {
+            if is_ml {
+                ds.ml_wait_gate.acquire(1)
+                let _ = ds.ml_active.fetch_add(1, .AcqRel)
+                ds.ml_wait_gate.release(1)
+            }
+            return
+        }
+        ds.metal_lock.read_unlock()
+        commit_residency_adds_ds(ds)
+    }
+}
+
+priv fn exit_committed_read_ds(ds: DeviceState, is_ml: bool) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ds.metal_lock.read_unlock()
+    exit_ml_guard(ds, is_ml)
+    drain_deferred_removal_cap_ds(ds)
+}
+
+priv fn release_committed_read(move cell: Shared<DeviceState>, is_ml: bool) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    Shared.with(cell) { ds => exit_committed_read_ds(ds, is_ml) }
+    Shared.release(move cell)
+}
+
+/// Ensure all residency additions staged prior to this call are committed, then
+/// execute `f` while holding a shared read lock on the residency set.
+pub fn Device.with_committed_residency_mode<R>(
+    d: Device,
+    is_ml: bool,
+    f: () -> R from { f } fails E,
+) -> R needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails E {
+    let .Some(cell) = metal_core.clone_shared_box<DeviceState>(d.state_box) else {
+        return f()?
+    }
+    Shared.with(cell) { ds => enter_committed_read_ds(ds, is_ml) }
+    defer release_committed_read(move cell, is_ml)
+    f()?
+}
+
+/// Equivalent to `with_committed_residency_mode(false, f)`.
+pub fn Device.with_committed_residency<R>(
+    d: Device,
+    f: () -> R from { f } fails E,
+) -> R needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails E {
+    d.with_committed_residency_mode(false, f)?
+}
+
+priv fn snapshot_ds(ds: DeviceState) -> ResidencySnapshot {
+    let (pending_ops, add_seq, op_seq, removal_count, removal_bytes) =
+        if metal_core.clone_shared_box<Mutex<StagedResidency>>(ds.staging_box) is .Some(st_cell) {
+            let tup = Shared.with_mutex(st_cell) { mut st =>
+                (st.ops.len(), st.add_seq, st.op_seq, st.removal_count, st.removal_bytes)
+            }
+            Shared.release_mutex(move st_cell)
+            tup
+        } else {
+            (0u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    ResidencySnapshot {
+        pending_ops: pending_ops
+        add_seq: add_seq
+        op_seq: op_seq
+        staged_add_seq: ds.staged_add_seq.load(.Acquire)
+        committed_add_seq: ds.committed_add_seq.load(.Acquire)
+        staged_op_seq: ds.staged_op_seq.load(.Acquire)
+        committed_op_seq: ds.committed_op_seq.load(.Acquire)
+        removal_count: removal_count
+        removal_bytes: removal_bytes
+        removal_cap_hit: ds.removal_cap_hit.load(.Acquire) != 0
+    }
+}
+
+/// Snapshot staged residency staging/commit sequence counters.
+pub fn Device.residency_snapshot(d: Device) -> ResidencySnapshot {
+    let .Some(cell) = metal_core.clone_shared_box<DeviceState>(d.state_box) else {
+        return ResidencySnapshot {
+            pending_ops: 0, add_seq: 0, op_seq: 0,
+            staged_add_seq: 0, committed_add_seq: 0,
+            staged_op_seq: 0, committed_op_seq: 0,
+            removal_count: 0, removal_bytes: 0, removal_cap_hit: false,
+        }
+    }
+    defer Shared.release(move cell)
+    Shared.with(cell) { ds => snapshot_ds(ds) }
+}
+
+/// Drain any deferred removal-cap commit once the residency write lock is free.
+pub fn Device.drain_deferred_removal_cap(d: Device) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(cell) = metal_core.clone_shared_box<DeviceState>(d.state_box) else { return }
+    defer Shared.release(move cell)
+    Shared.with(cell) { ds => drain_deferred_removal_cap_ds(ds) }
+}
+
+/// Run `f` while holding the exclusive residency write lock (used for concurrency tests).
+pub fn Device.with_residency_write_lock<R>(d: Device, f: () -> R from { f }) -> Option<R> {
+    let .Some(cell) = metal_core.clone_shared_box<DeviceState>(d.state_box) else { return .None }
+    defer Shared.release(move cell)
+    Shared.with(cell) { ds => ds.metal_lock.write_lock() }
+    let v = f()
+    Shared.with(cell) { ds => ds.metal_lock.write_unlock() }
+    .Some(v)
+}
+
+/// Run `f` while holding the shared residency read lock without issuing Metal
+/// commits (requires no `Metal4Ffi`; if `is_ml` is `true`, marks an active ML
+/// commit and wakes deferred add-committers on exit). Callers that need pending
+/// adds committed first or deferred removal-cap draining on exit should use
+/// `with_committed_residency_mode`.
+pub fn Device.with_residency_read_lock<R>(d: Device, is_ml: bool, f: () -> R from { f }) -> Option<R> {
+    let .Some(cell) = metal_core.clone_shared_box<DeviceState>(d.state_box) else { return .None }
+    defer Shared.release(move cell)
+    Shared.with(cell) { ds =>
+        ds.metal_lock.read_lock()
+        if is_ml {
+            ds.ml_wait_gate.acquire(1)
+            let _ = ds.ml_active.fetch_add(1, .AcqRel)
+            ds.ml_wait_gate.release(1)
+        }
+    }
+    let v = f()
+    Shared.with(cell) { ds =>
+        ds.metal_lock.read_unlock()
+        exit_ml_guard(ds, is_ml)
+    }
+    .Some(v)
+}
+
+/// Attempt to acquire and immediately release the shared residency read lock without blocking.
+pub fn Device.can_try_read_residency(d: Device) -> bool {
+    let .Some(cell) = metal_core.clone_shared_box<DeviceState>(d.state_box) else { return false }
+    defer Shared.release(move cell)
+    Shared.with(cell) { ds =>
+        if ds.metal_lock.try_read_lock() {
+            ds.metal_lock.read_unlock()
+            true
+        } else {
+            false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synchronous single-command-buffer submission
+// ---------------------------------------------------------------------------
+
+priv fn get_sync_runner_ds(ds: DeviceState) -> Option<SyncRunner> {
+    let q = ds.runner_queue.load(.Acquire)
+    if q == 0 { return .None }
+    .Some(SyncRunner {
+        queue: port_metal4.CommandQueue.from_handle(port_metal4.MtlHandle.from_bits(q))
+        alloc: port_metal4.CommandAllocator.from_handle(port_metal4.MtlHandle.from_bits(ds.runner_alloc.load(.Acquire)))
+        cb: port_metal4.CommandBuffer.from_handle(port_metal4.MtlHandle.from_bits(ds.runner_cb.load(.Acquire)))
+    })
+}
+
+priv fn set_sync_runner_ds(ds: DeviceState, runner: SyncRunner) {
+    ds.runner_alloc.store(runner.alloc.handle().bits(), .Release)
+    ds.runner_cb.store(runner.cb.handle().bits(), .Release)
+    ds.runner_queue.store(runner.queue.handle().bits(), .Release)
+}
+
+priv fn release_sync_runner_gate(move cell: Shared<DeviceState>) {
+    Shared.with(cell) { ds => ds.sync_runner_gate.release(1) }
+    Shared.release(move cell)
+}
+
+priv fn encode_command_buffer(
+    cb: port_metal4.CommandBuffer,
+    encode: (port_metal4.CommandBuffer) -> () from { encode } fails E,
+) needs { port_metal4.Metal4Ffi } fails E {
+    defer cb.end()
+    encode(cb)?
+}
+
+priv fn prepare_sync_runner(
+    d: Device,
+    cell: Shared<DeviceState>,
+) -> SyncRunner needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let existing = Shared.with(cell) { ds => get_sync_runner_ds(ds) }
+    let runner = match existing {
+        .Some(r) => r
+        .None => {
+            let queue = try { port_metal4.CommandQueue.new(d.dev)? } catch {
+                e => fail metal_core.err_from_metal(e)
+            }
+            d.attach_residency(queue)
+            let alloc = try { port_metal4.CommandAllocator.new(d.dev)? } catch {
+                e => {
+                    port_metal4.release(queue.handle())
+                    fail metal_core.err_from_metal(e)
+                }
+            }
+            let cb = try { port_metal4.CommandBuffer.new(d.dev)? } catch {
+                e => {
+                    port_metal4.release(alloc.handle())
+                    port_metal4.release(queue.handle())
+                    fail metal_core.err_from_metal(e)
+                }
+            }
+            let created = SyncRunner { queue: queue, alloc: alloc, cb: cb }
+            Shared.with(cell) { ds => set_sync_runner_ds(ds, created) }
+            created
+        }
+    }
+    runner.alloc.reset()
+    if d.shader_validation {
+        if (try port_metal4.CommandBuffer.new(d.dev)) is .Ok(fresh) {
+            port_metal4.release(runner.cb.handle())
+            runner.cb = fresh
+            Shared.with(cell) { ds => set_sync_runner_ds(ds, runner) }
+        }
+    }
+    runner
+}
+
+priv fn run_sync_inner(
+    d: Device,
+    residency: Option<port_metal4.ResidencySet>,
+    label: str,
+    encode: (port_metal4.CommandBuffer) -> () from { encode } fails E,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError, E } {
+    if residency is .Some(r) {
+        r.commit()
+    }
+    let .Some(cell) = metal_core.clone_shared_box<DeviceState>(d.state_box) else {
+        fail .Unavailable { message: "$label: device state closed" }
+    }
+    Shared.with(cell) { ds => ds.sync_runner_gate.acquire(1) }
+    let runner = match (try prepare_sync_runner(d, cell)) {
+        .Ok(r) => r
+        .Err(e) => {
+            release_sync_runner_gate(move cell)
+            fail e
+        }
+    }
+    defer release_sync_runner_gate(move cell)
+    let cb = runner.cb
+    cb.begin(runner.alloc)
+    if residency is .Some(r) {
+        cb.use_residency(r)
+    }
+    encode_command_buffer(cb, encode)?
+    let cbs: [port_metal4.CommandBuffer; 1] = [cb]
+    let commit_res: Result<(), port_metal4.MetalError> = if residency.is_some() {
+        try { runner.queue.commit_sync(cbs)? }
+    } else {
+        d.with_committed_residency() { try { runner.queue.commit_sync(cbs)? } }
+    }
+    if commit_res is .Err(e) {
+        let msg = metal_core.err_from_metal(e).message()
+        fail .Metal { message: "$label GPU execution failed: $msg" }
+    }
+}
+
+/// Commit `residency`, record a single Metal 4 command buffer via `encode`,
+/// submit it, and wait for `MTL4CommitFeedback`.
+pub fn Device.run_sync(
+    d: Device,
+    residency: port_metal4.ResidencySet,
+    label: str,
+    encode: (port_metal4.CommandBuffer) -> () from { encode } fails E,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError, E } {
+    run_sync_inner(d, .Some(residency), label, encode)?
+}
+
+/// Like `Device.run_sync`, using the shared device-wide `Device.residency` set.
+pub fn Device.run_sync_resident(
+    d: Device,
+    label: str,
+    encode: (port_metal4.CommandBuffer) -> () from { encode } fails E,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError, E } {
+    run_sync_inner(d, .None, label, encode)?
+}
+
+// ---------------------------------------------------------------------------
+// Darwin memory & thermal telemetry
+// ---------------------------------------------------------------------------
+
+/// Mach `task_vm_info` breakdown used by `process_phys_footprint` and memory logging.
+@derive(Copy, Eq, Show, Default)
+pub struct VmSnapshot {
+    pub phys_footprint: u64 = 0
+    pub internal: u64 = 0
+    pub compressed: u64 = 0
+    pub device: u64 = 0
+}
+
+pub fn process_vm_snapshot() -> VmSnapshot needs { port_metal4.Metal4Ffi } {
+    match (try port_metal4.vm_snapshot()) {
+        .Ok(raw) => VmSnapshot {
+            phys_footprint: raw.phys_footprint
+            internal: raw.internal
+            compressed: raw.compressed
+            device: raw.device
+        }
+        .Err(_) => VmSnapshot {}
+    }
+}
+
+/// Current process physical memory footprint in bytes (`task_vm_info.phys_footprint`).
+pub fn process_phys_footprint() -> u64 needs { port_metal4.Metal4Ffi } {
+    process_vm_snapshot().phys_footprint
+}
+
+/// Remaining bytes before iOS Jetsam terminates this process (`.None` on macOS).
+pub fn available_headroom_bytes() -> Option<u64> needs { port_metal4.Metal4Ffi } {
+    let bytes = port_metal4.available_headroom()
+    if bytes == 0 { .None } else { .Some(bytes) }
+}
+
+/// Return freed libmalloc magazines back to XNU under memory pressure.
+pub fn release_malloc_pressure() needs { port_metal4.Metal4Ffi } {
+    port_metal4.release_malloc_pressure()
+}
+
+/// Current Darwin thermal state (`0`=Nominal, `1`=Fair, `2`=Serious, `3`=Critical, `-1`=err).
+pub fn thermal_state() -> i32 needs { port_metal4.Metal4Ffi } {
+    port_metal4.thermal_state()
+}
+
+/// Physical RAM in bytes (`hw.memsize`).
+pub fn physical_memory() -> u64 needs { port_metal4.Metal4Ffi } {
+    port_metal4.physical_memory()
+}

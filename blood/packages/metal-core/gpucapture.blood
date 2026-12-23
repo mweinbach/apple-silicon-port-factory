@@ -1,0 +1,228 @@
+/// Programmatic Metal GPU capture of frames (diagnostics only).
+///
+/// `PORT_GPU_CAPTURE` (legacy alias `AW2_GPU_CAPTURE`) sets the output `.gputrace`
+/// path; `PORT_GPU_CAPTURE_AT` (default `600`, minimum `2`) sets the 1-based start
+/// present index; `PORT_GPU_CAPTURE_FRAMES` (default `1`, minimum `1`) sets how
+/// many consecutive frames to capture. One-shot and device-scoped.
+namespace metal_core.gpucapture
+
+pub const ENV_GPU_CAPTURE: str = "PORT_GPU_CAPTURE"
+pub const ENV_GPU_CAPTURE_LEGACY: str = "AW2_GPU_CAPTURE"
+pub const ENV_GPU_CAPTURE_AT: str = "PORT_GPU_CAPTURE_AT"
+pub const ENV_GPU_CAPTURE_AT_LEGACY: str = "AW2_GPU_CAPTURE_AT"
+pub const ENV_GPU_CAPTURE_FRAMES: str = "PORT_GPU_CAPTURE_FRAMES"
+pub const ENV_GPU_CAPTURE_FRAMES_LEGACY: str = "AW2_GPU_CAPTURE_FRAMES"
+pub const ENV_MTL_CAPTURE_ENABLED: str = "MTL_CAPTURE_ENABLED"
+
+/// Parsed programmatic capture window configuration.
+@derive(Eq, Show)
+pub struct CaptureConfig {
+    pub path: str
+    pub at: u64
+    pub frames: u64
+}
+
+/// One-shot capture state machine phase.
+@derive(Copy, Eq, Show)
+pub enum CaptureState {
+    Idle
+    Running
+    Done
+}
+
+/// Outcome returned by `on_present`.
+@derive(Eq, Show)
+pub enum PresentAction {
+    Unconfigured
+    Noop
+    Started { path: str, at: u64, frames: u64 }
+    Stopped { path: str, frames: u64 }
+    MissedWindow { present: u64, at: u64 }
+    Failed { message: str }
+}
+
+priv const STATE_IDLE: u32 = 0
+priv const STATE_RUNNING: u32 = 1
+priv const STATE_DONE: u32 = 2
+
+struct CaptureConfigCell {
+    initialized: bool
+    config: Option<CaptureConfig>
+    state: u32
+}
+
+priv fn capture_globals() -> Shared<Mutex<CaptureConfigCell>> needs { port_guest_mem.GuestMemSys } {
+    let opt = metal_core.get_or_init_shared_slot<Mutex<CaptureConfigCell>>(
+        metal_core.SLOT_GPUCAPTURE,
+        { => Shared.new_mutex(CaptureConfigCell { initialized: false, config: .None, state: STATE_IDLE }) },
+        { move s => Shared.release_mutex(move s) },
+    )
+    match opt {
+        .Some(s) => s
+        .None => Shared.new_mutex(CaptureConfigCell { initialized: false, config: .None, state: STATE_IDLE })
+    }
+}
+
+priv fn env_u64_pair(primary: str, legacy: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    match metal_core.env_var_pair(primary, legacy) {
+        .Some(v) => metal_core.parse_u64_opt(v) ?? fallback
+        .None => fallback
+    }
+}
+
+/// Parse capture configuration directly from `std.sys.Env` without caching.
+pub fn parse_config_from_env() -> Option<CaptureConfig> needs { std.sys.Env } {
+    let .Some(path) = metal_core.env_var_nonempty_pair(ENV_GPU_CAPTURE, ENV_GPU_CAPTURE_LEGACY) else {
+        return .None
+    }
+    let at = std.num.max(env_u64_pair(ENV_GPU_CAPTURE_AT, ENV_GPU_CAPTURE_AT_LEGACY, 600), 2)
+    let frames = std.num.max(env_u64_pair(ENV_GPU_CAPTURE_FRAMES, ENV_GPU_CAPTURE_FRAMES_LEGACY, 1), 1)
+    .Some(CaptureConfig { path: path, at: at, frames: frames })
+}
+
+/// Return the cached capture configuration (read once from `std.sys.Env`).
+pub fn config() -> Option<CaptureConfig> needs { port_guest_mem.GuestMemSys, std.sys.Env } {
+    let cell = capture_globals()
+    defer Shared.release_mutex(move cell)
+    Shared.with_mutex(cell) { mut c =>
+        if !c.initialized {
+            c.config = parse_config_from_env()
+            c.initialized = true
+        }
+        c.config.clone()
+    }
+}
+
+/// Reset cached capture config and state machine back to `Idle` (for unit tests).
+pub fn reset_cache() needs { port_guest_mem.GuestMemSys } {
+    let cell = capture_globals()
+    defer Shared.release_mutex(move cell)
+    Shared.with_mutex(cell) { mut c =>
+        c.initialized = false
+        c.config = .None
+        c.state = STATE_IDLE
+    }
+}
+
+/// True when a capture path is configured.
+pub fn enabled() -> bool needs { port_guest_mem.GuestMemSys, std.sys.Env } {
+    config().is_some()
+}
+
+/// Current state machine phase.
+pub fn state() -> CaptureState needs { port_guest_mem.GuestMemSys } {
+    let cell = capture_globals()
+    defer Shared.release_mutex(move cell)
+    let raw = Shared.with_mutex(cell) { mut c => c.state }
+    if raw == STATE_RUNNING {
+        .Running
+    } else if raw == STATE_DONE {
+        .Done
+    } else {
+        .Idle
+    }
+}
+
+/// Check whether `MTL_CAPTURE_ENABLED=1` should be set before calling
+/// `MTLCreateSystemDefaultDevice`. Because Blood `0.0.19` keeps `std.sys.Env`
+/// read-only and `port_metal4` does not expose `setenv`, returns `.Some(("MTL_CAPTURE_ENABLED", "1"))`
+/// for the caller/launcher to apply when `enabled()` and the variable is unset.
+pub fn pre_device_init() -> Option<(str, str)> needs { port_guest_mem.GuestMemSys, std.sys.Env } {
+    if enabled() && std.sys.Env.var(ENV_MTL_CAPTURE_ENABLED).is_none() {
+        return .Some((ENV_MTL_CAPTURE_ENABLED, "1"))
+    }
+    .None
+}
+
+/// True when `MTLCaptureManager` supports `GPUTraceDocument` on this process.
+pub fn supports_trace() -> bool needs { port_metal4.Metal4Ffi } {
+    port_metal4.capture_supports_trace()
+}
+
+/// True while a Metal GPU capture is actively recording.
+pub fn is_capturing() -> bool needs { port_metal4.Metal4Ffi } {
+    port_metal4.capture_is_capturing()
+}
+
+/// Start a device-scoped `.gputrace` capture writing to `path`.
+/// Refuses honestly when `GPUTraceDocument` is unsupported or `path` already exists.
+pub fn start_capture(
+    dev: port_metal4.Device,
+    path: str,
+) needs { port_metal4.Metal4Ffi, std.sys.Fs } fails { metal_core.CoreError } {
+    if path.is_empty() {
+        fail .InvalidArgument { message: "gpu capture: output path must be non-empty" }
+    }
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+    if !port_metal4.capture_supports_trace() {
+        fail .Unavailable {
+            message: "gpu capture: GPUTraceDocument unsupported (launch with MTL_CAPTURE_ENABLED=1, or MetalCaptureEnabled=true in Info.plist)"
+        }
+    }
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        e => fail metal_core.err_from_io(e)
+    }
+    if exists {
+        fail .AlreadyExists { message: "gpu capture: $path already exists; Metal will not overwrite it" }
+    }
+    try { port_metal4.capture_start(dev, path)? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+}
+
+/// Stop the active Metal GPU capture (no-op if not capturing).
+pub fn stop_capture() needs { port_metal4.Metal4Ffi } {
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+    port_metal4.capture_stop()
+}
+
+/// Called after 1-based present number `n` has been committed. Starts capture
+/// after present `at - 1` and stops after present `at + frames - 1`.
+pub fn on_present(n: u64) -> PresentAction needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } {
+    let .Some(c) = config() else { return .Unconfigured }
+    let cell = capture_globals()
+    defer Shared.release_mutex(move cell)
+    let cur = Shared.with_mutex(cell) { mut g => g.state }
+    if cur == STATE_IDLE && n == c.at - 1 {
+        let .Some(d) = metal_core.device.device() else {
+            Shared.with_mutex(cell) { mut g => g.state = STATE_DONE }
+            return .Failed { message: "gpu capture: no Metal device" }
+        }
+        match (try start_capture(d.dev, c.path)) {
+            .Ok(_) => {
+                Shared.with_mutex(cell) { mut g => g.state = STATE_RUNNING }
+                .Started { path: c.path, at: c.at, frames: c.frames }
+            }
+            .Err(e) => {
+                Shared.with_mutex(cell) { mut g => g.state = STATE_DONE }
+                .Failed { message: e.message() }
+            }
+        }
+    } else if cur == STATE_IDLE && n >= c.at {
+        Shared.with_mutex(cell) { mut g => g.state = STATE_DONE }
+        .MissedWindow { present: n, at: c.at }
+    } else if cur == STATE_RUNNING && n >= c.at + c.frames - 1 {
+        Shared.with_mutex(cell) { mut g => g.state = STATE_DONE }
+        stop_capture()
+        .Stopped { path: c.path, frames: c.frames }
+    } else {
+        .Noop
+    }
+}
+
+/// Pure helper computing a pipeline label when capture is active and `given` is empty.
+pub fn pipeline_label_for(given: str, kind: str, key: u64, capture_enabled: bool) -> Option<str> {
+    if given.is_empty() && capture_enabled {
+        let hex = std.text.fmt_hex_u64(key, 16)
+        .Some("$kind $hex")
+    } else {
+        .None
+    }
+}
+
+/// Label for a pipeline when capture is configured and no explicit label was given.
+pub fn pipeline_label(given: str, kind: str, key: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, std.sys.Env } {
+    pipeline_label_for(given, kind, key, enabled())
+}
