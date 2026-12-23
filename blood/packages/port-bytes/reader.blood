@@ -1,0 +1,228 @@
+namespace port_bytes
+
+/// Zero-allocation, bounds-checked sequential cursor over a borrowed byte slice.
+/// Every failing operation leaves `pos` unchanged.
+@derive(Copy)
+pub struct Reader {
+    priv data: [u8]
+    priv cursor: u64
+}
+
+pub fn Reader.new(data: [u8]) -> Reader from { data } {
+    Reader { data, cursor: 0 }
+}
+
+pub fn Reader.pos(r: Reader) -> u64 {
+    r.cursor
+}
+
+pub fn Reader.len(r: Reader) -> u64 {
+    r.data.len()
+}
+
+pub fn Reader.remaining(r: Reader) -> u64 {
+    r.data.len() - r.cursor
+}
+
+pub fn Reader.is_empty(r: Reader) -> bool {
+    r.cursor == r.data.len()
+}
+
+pub fn Reader.rest(r: Reader) -> [u8] from { r } {
+    r.data[r.cursor..r.data.len()]
+}
+
+pub fn Reader.seek(mut r: Reader, offset: u64) fails { BytesError } {
+    if offset > r.data.len() { fail .OutOfBounds }
+    r.cursor = offset
+}
+
+pub fn Reader.skip(mut r: Reader, count: u64) fails { BytesError } {
+    if count > r.data.len() - r.cursor { fail .UnexpectedEof }
+    r.cursor += count
+}
+
+/// Borrow the next `count` bytes and advance `r` past them.
+/// Finish using the returned slice before calling further methods on `r`.
+pub fn Reader.take(mut r: Reader, count: u64) -> [u8] from { r } fails { BytesError } {
+    if count > r.data.len() - r.cursor { fail .UnexpectedEof }
+    let start = r.cursor
+    let end = start + count
+    r.cursor = end
+    r.data[start..end]
+}
+
+/// Return a sub-reader spanning the next `count` bytes and advance `r` past them.
+/// Finish using the returned sub-reader before calling further methods on `r`.
+pub fn Reader.sub(mut r: Reader, count: u64) -> Reader from { r } fails { BytesError } {
+    let slice = r.take(count)?
+    Reader.new(slice)
+}
+
+pub fn Reader.peek_u8(r: Reader) -> u8 fails { BytesError } {
+    if r.data.len() - r.cursor < 1 { fail .UnexpectedEof }
+    r.data[r.cursor]
+}
+
+pub fn Reader.peek_u32_le(r: Reader) -> u32 fails { BytesError } {
+    if r.data.len() - r.cursor < 4 { fail .UnexpectedEof }
+    std.bytes.load_u32_le(r.data, r.cursor)
+}
+
+pub fn Reader.u8(mut r: Reader) -> u8 fails { BytesError } {
+    if r.data.len() - r.cursor < 1 { fail .UnexpectedEof }
+    let v = r.data[r.cursor]
+    r.cursor += 1
+    v
+}
+
+pub fn Reader.i8(mut r: Reader) -> i8 fails { BytesError } {
+    r.u8()?.to_i8()
+}
+
+pub fn Reader.u16_le(mut r: Reader) -> u16 fails { BytesError } {
+    if r.data.len() - r.cursor < 2 { fail .UnexpectedEof }
+    let v = std.bytes.load_u16_le(r.data, r.cursor)
+    r.cursor += 2
+    v
+}
+
+pub fn Reader.u16_be(mut r: Reader) -> u16 fails { BytesError } {
+    if r.data.len() - r.cursor < 2 { fail .UnexpectedEof }
+    let v = std.bytes.load_u16_be(r.data, r.cursor)
+    r.cursor += 2
+    v
+}
+
+pub fn Reader.i16_le(mut r: Reader) -> i16 fails { BytesError } {
+    r.u16_le()?.to_i16()
+}
+
+pub fn Reader.i16_be(mut r: Reader) -> i16 fails { BytesError } {
+    r.u16_be()?.to_i16()
+}
+
+pub fn Reader.u32_le(mut r: Reader) -> u32 fails { BytesError } {
+    if r.data.len() - r.cursor < 4 { fail .UnexpectedEof }
+    let v = std.bytes.load_u32_le(r.data, r.cursor)
+    r.cursor += 4
+    v
+}
+
+pub fn Reader.u32_be(mut r: Reader) -> u32 fails { BytesError } {
+    if r.data.len() - r.cursor < 4 { fail .UnexpectedEof }
+    let v = std.bytes.load_u32_be(r.data, r.cursor)
+    r.cursor += 4
+    v
+}
+
+pub fn Reader.i32_le(mut r: Reader) -> i32 fails { BytesError } {
+    r.u32_le()?.to_i32()
+}
+
+pub fn Reader.i32_be(mut r: Reader) -> i32 fails { BytesError } {
+    r.u32_be()?.to_i32()
+}
+
+pub fn Reader.u64_le(mut r: Reader) -> u64 fails { BytesError } {
+    if r.data.len() - r.cursor < 8 { fail .UnexpectedEof }
+    let v = std.bytes.load_u64_le(r.data, r.cursor)
+    r.cursor += 8
+    v
+}
+
+pub fn Reader.u64_be(mut r: Reader) -> u64 fails { BytesError } {
+    if r.data.len() - r.cursor < 8 { fail .UnexpectedEof }
+    let v = std.bytes.load_u64_be(r.data, r.cursor)
+    r.cursor += 8
+    v
+}
+
+pub fn Reader.i64_le(mut r: Reader) -> i64 fails { BytesError } {
+    r.u64_le()?.to_i64()
+}
+
+pub fn Reader.i64_be(mut r: Reader) -> i64 fails { BytesError } {
+    r.u64_be()?.to_i64()
+}
+
+pub fn Reader.f32_le(mut r: Reader) -> f32 fails { BytesError } {
+    std.f32.from_bits(r.u32_le()?)
+}
+
+pub fn Reader.f32_be(mut r: Reader) -> f32 fails { BytesError } {
+    std.f32.from_bits(r.u32_be()?)
+}
+
+pub fn Reader.f64_le(mut r: Reader) -> f64 fails { BytesError } {
+    std.f64.from_bits(r.u64_le()?)
+}
+
+pub fn Reader.f64_be(mut r: Reader) -> f64 fails { BytesError } {
+    std.f64.from_bits(r.u64_be()?)
+}
+
+pub fn Reader.fourcc(mut r: Reader) -> FourCc fails { BytesError } {
+    if r.data.len() - r.cursor < 4 { fail .UnexpectedEof }
+    let p = r.cursor
+    let tag = FourCc.from_bytes([r.data[p], r.data[p + 1], r.data[p + 2], r.data[p + 3]])
+    r.cursor = p + 4
+    tag
+}
+
+pub fn Reader.guid_le(mut r: Reader) -> Guid fails { BytesError } {
+    if r.data.len() - r.cursor < 16 { fail .UnexpectedEof }
+    let p = r.cursor
+    let g = Guid.from_le_slice(r.data[p..p + 16])?
+    r.cursor = p + 16
+    g
+}
+
+/// Read a NUL-terminated UTF-8 string and advance past the NUL byte.
+pub fn Reader.cstr(mut r: Reader) -> str fails { BytesError } {
+    let raw = read_cstr_bytes(r.data, r.cursor)?
+    let text = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => fail .InvalidUtf8 }
+    r.cursor += raw.len() + 1
+    text
+}
+
+/// Read a NUL-terminated string (replacing invalid UTF-8 with U+FFFD) and advance past the NUL byte.
+pub fn Reader.cstr_lossy(mut r: Reader) -> str fails { BytesError } {
+    let raw = read_cstr_bytes(r.data, r.cursor)?
+    let text = std.text.from_utf8_lossy(raw)
+    r.cursor += raw.len() + 1
+    text
+}
+
+/// Read `byte_len` bytes as a strict UTF-16LE string and advance past them.
+/// Fails with `UnexpectedEof` if fewer bytes remain or `byte_len` is odd, or `InvalidUtf16`.
+pub fn Reader.utf16_le(mut r: Reader, byte_len: u64) -> str fails { BytesError } {
+    if byte_len > r.data.len() - r.cursor { fail .UnexpectedEof }
+    let text = decode_utf16_le(r.data[r.cursor..r.cursor + byte_len])?
+    r.cursor += byte_len
+    text
+}
+
+/// Read `byte_len` bytes as a lossy UTF-16LE string (unpaired surrogates -> U+FFFD).
+pub fn Reader.utf16_le_lossy(mut r: Reader, byte_len: u64) -> str fails { BytesError } {
+    if byte_len > r.data.len() - r.cursor { fail .UnexpectedEof }
+    let text = decode_utf16_le_lossy(r.data[r.cursor..r.cursor + byte_len])?
+    r.cursor += byte_len
+    text
+}
+
+/// Read a NUL-terminated UTF-16LE string strictly and advance past the `0x0000` terminator.
+pub fn Reader.utf16_le_cstr(mut r: Reader) -> str fails { BytesError } {
+    let nul = find_utf16_le_nul(r.data, r.cursor)?
+    let text = decode_utf16_le(r.data[r.cursor..nul])?
+    r.cursor = nul + 2
+    text
+}
+
+/// Read a NUL-terminated UTF-16LE string lossily and advance past the `0x0000` terminator.
+pub fn Reader.utf16_le_cstr_lossy(mut r: Reader) -> str fails { BytesError } {
+    let nul = find_utf16_le_nul(r.data, r.cursor)?
+    let text = decode_utf16_le_lossy(r.data[r.cursor..nul])?
+    r.cursor = nul + 2
+    text
+}

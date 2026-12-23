@@ -1,0 +1,402 @@
+namespace port_bytes
+
+priv fn assert_err<T>(res: Result<T, BytesError>, expected: BytesError) needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+test "checked arithmetic and ranges" {
+    assert checked_add_u64(10, 20)? == 30
+    assert checked_add_u64(std.u64.MAX, 0)? == std.u64.MAX
+    assert_err(try checked_add_u64(std.u64.MAX, 1), .Overflow)
+
+    assert checked_sub_u64(20, 10)? == 10
+    assert checked_sub_u64(5, 5)? == 0
+    assert_err(try checked_sub_u64(4, 5), .Overflow)
+
+    assert checked_mul_u64(7, 9)? == 63
+    assert checked_mul_u64(std.u64.MAX, 0)? == 0
+    assert_err(try checked_mul_u64(std.u64.MAX, 2), .Overflow)
+
+    assert checked_add_u32(100u32, 23u32)? == 123u32
+    assert_err(try checked_add_u32(std.u32.MAX, 1u32), .Overflow)
+    assert checked_mul_u32(1000u32, 1000u32)? == 1_000_000u32
+    assert_err(try checked_mul_u32(std.u32.MAX, 2u32), .Overflow)
+
+    let (s0, e0) = checked_range(0, 0, 0)?
+    assert s0 == 0 && e0 == 0
+    let (s1, e1) = checked_range(4, 4, 8)?
+    assert s1 == 4 && e1 == 8
+    let (s2, e2) = checked_range(8, 0, 8)?
+    assert s2 == 8 && e2 == 8
+    assert_err(try checked_range(5, 4, 8), .OutOfBounds)
+    assert_err(try checked_range(9, 0, 8), .OutOfBounds)
+    assert_err(try checked_range(std.u64.MAX, 1, std.u64.MAX), .Overflow)
+}
+
+test "alignment helpers and overflow boundaries" {
+    assert is_aligned_u64(0, 1)
+    assert is_aligned_u64(0, 4096)
+    assert is_aligned_u64(16, 8)
+    assert !is_aligned_u64(15, 8)
+    assert !is_aligned_u64(0, 0)
+    assert !is_aligned_u64(6, 3)
+
+    assert align_up_u64(0, 1)? == 0
+    assert align_up_u64(std.u64.MAX, 1)? == std.u64.MAX
+    assert align_up_u64(0, 16)? == 0
+    assert align_up_u64(1, 16)? == 16
+    assert align_up_u64(16, 16)? == 16
+    assert align_up_u64(17, 16)? == 32
+    let top_aligned = std.u64.MAX - 15
+    assert align_up_u64(top_aligned, 16)? == top_aligned
+    assert_err(try align_up_u64(std.u64.MAX, 2), .Overflow)
+    assert_err(try align_up_u64(top_aligned + 1, 16), .Overflow)
+    assert_err(try align_up_u64(0, 0), .InvalidAlignment)
+    assert_err(try align_up_u64(8, 6), .InvalidAlignment)
+
+    assert align_up_u32(0u32, 4u32)? == 0u32
+    assert align_up_u32(5u32, 4u32)? == 8u32
+    assert align_up_u32(std.u32.MAX, 1u32)? == std.u32.MAX
+    assert_err(try align_up_u32(std.u32.MAX, 2u32), .Overflow)
+    assert_err(try align_up_u32(4u32, 0u32), .InvalidAlignment)
+    assert_err(try align_up_u32(4u32, 3u32), .InvalidAlignment)
+}
+
+test "unaligned odd-offset slice reads and writes" {
+    let buf: [u8; 40] = [0xAA; 40]
+    write_u8(mut buf, 0, 0xFFu8)?
+    write_u16_le(mut buf, 1, 0x1234u16)?
+    write_u16_be(mut buf, 3, 0x8001u16)?
+    write_u32_le(mut buf, 5, 0xDEAD_BEEFu32)?
+    write_u32_be(mut buf, 9, 0x0102_0304u32)?
+    write_u64_le(mut buf, 13, 0x0123_4567_89AB_CDEFu64)?
+    write_u64_be(mut buf, 21, 0xFEDC_BA98_7654_3210u64)?
+    write_f32_le(mut buf, 29, -3.25f32)?
+    write_f32_be(mut buf, 33, 6.5f32)?
+
+    assert read_u8(buf, 0)? == 0xFFu8
+    assert read_i8(buf, 0)? == -1i8
+    assert read_u16_le(buf, 1)? == 0x1234u16
+    assert buf[1] == 0x34u8 && buf[2] == 0x12u8
+    assert read_u16_be(buf, 3)? == 0x8001u16
+    assert buf[3] == 0x80u8 && buf[4] == 0x01u8
+    assert read_i16_be(buf, 3)? == -32767i16
+    assert read_u32_le(buf, 5)? == 0xDEAD_BEEFu32
+    assert read_i32_le(buf, 5)? == 0xDEAD_BEEFu32.to_i32()
+    assert read_u32_be(buf, 9)? == 0x0102_0304u32
+    assert read_i32_be(buf, 9)? == 0x0102_0304i32
+    assert read_u64_le(buf, 13)? == 0x0123_4567_89AB_CDEFu64
+    assert read_i64_le(buf, 13)? == 0x0123_4567_89AB_CDEFi64
+    assert read_u64_be(buf, 21)? == 0xFEDC_BA98_7654_3210u64
+    assert read_i64_be(buf, 21)? < 0i64
+    assert std.f32.to_bits(read_f32_le(buf, 29)?) == std.f32.to_bits(-3.25f32)
+    assert std.f32.to_bits(read_f32_be(buf, 33)?) == std.f32.to_bits(6.5f32)
+
+    // Test f64 at odd offset 7
+    let fbuf: [u8; 24] = [0; 24]
+    write_f64_le(mut fbuf, 7, 123.5f64)?
+    write_f64_be(mut fbuf, 15, -0.125f64)?
+    assert std.f64.to_bits(read_f64_le(fbuf, 7)?) == std.f64.to_bits(123.5f64)
+    assert std.f64.to_bits(read_f64_be(fbuf, 15)?) == std.f64.to_bits(-0.125f64)
+
+    // Test write_bytes and signed extremes
+    let seg: [u8; 3] = [1, 2, 3]
+    write_bytes(mut fbuf, 1, seg)?
+    assert fbuf[1] == 1 && fbuf[2] == 2 && fbuf[3] == 3
+    write_u16_le(mut fbuf, 0, 0x8000u16)?
+    assert read_i16_le(fbuf, 0)? == std.i16.MIN
+}
+
+test "slice bounds and empty slice errors" {
+    let empty: [u8; 0] = []
+    assert read_slice(empty, 0, 0)?.len() == 0
+    assert_err(try read_u8(empty, 0), .OutOfBounds)
+    assert_err(try read_u16_le(empty, 0), .OutOfBounds)
+    assert_err(try read_u32_le(empty, 0), .OutOfBounds)
+    assert_err(try read_u64_le(empty, 0), .OutOfBounds)
+    assert_err(try read_u32_le(empty, std.u64.MAX), .Overflow)
+
+    let small: [u8; 3] = [1, 2, 3]
+    assert_err(try write_u32_le(mut small, 0, 0u32), .OutOfBounds)
+    assert_err(try write_u16_le(mut small, 2, 0u16), .OutOfBounds)
+    assert_err(try write_bytes(mut small, 1, [9u8, 8, 7]), .OutOfBounds)
+    assert_err(try write_u16_be(mut small, std.u64.MAX, 0u16), .Overflow)
+    write_bytes(mut small, 3, [])?
+    assert small[0] == 1 && small[1] == 2 && small[2] == 3
+}
+
+test "append writers produce expected bytes" {
+    let out = std.bytes.Bytes.new()
+    append_u8(mut out, 0x7Fu8)
+    append_u16_le(mut out, 0x0102u16)
+    append_u16_be(mut out, 0x0102u16)
+    append_u32_le(mut out, 0x1122_3344u32)
+    append_u32_be(mut out, 0x1122_3344u32)
+    append_u64_le(mut out, 0x0102_0304_0506_0708u64)
+    append_u64_be(mut out, 0x0102_0304_0506_0708u64)
+    append_f32_le(mut out, 1.5f32)
+    append_f32_be(mut out, -2.5f32)
+    append_f64_le(mut out, 42.25f64)
+    append_f64_be(mut out, -42.25f64)
+
+    let v = out.view_of()
+    let r = Reader.new(v)
+    assert r.u8()? == 0x7Fu8
+    assert r.u16_le()? == 0x0102u16
+    assert r.u16_be()? == 0x0102u16
+    assert r.u32_le()? == 0x1122_3344u32
+    assert r.u32_be()? == 0x1122_3344u32
+    assert r.u64_le()? == 0x0102_0304_0506_0708u64
+    assert r.u64_be()? == 0x0102_0304_0506_0708u64
+    assert std.f32.to_bits(r.f32_le()?) == std.f32.to_bits(1.5f32)
+    assert std.f32.to_bits(r.f32_be()?) == std.f32.to_bits(-2.5f32)
+    assert std.f64.to_bits(r.f64_le()?) == std.f64.to_bits(42.25f64)
+    assert std.f64.to_bits(r.f64_be()?) == std.f64.to_bits(-42.25f64)
+    assert r.is_empty()
+}
+
+test "reader cursor seeks peeks sub and preserves pos on failure" {
+    let data: [u8; 10] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A]
+    let r = Reader.new(data)
+    assert r.pos() == 0 && r.len() == 10 && r.remaining() == 10 && !r.is_empty()
+    assert r.peek_u8()? == 0x01
+    assert r.peek_u32_le()? == 0x0403_0201u32
+    assert r.pos() == 0
+
+    let first = r.take(3)?
+    assert first.len() == 3 && first[0] == 1 && first[2] == 3
+    let sub = r.sub(4)?
+    assert sub.u32_le()? == 0x0706_0504u32
+    assert sub.is_empty()
+    assert_err(try sub.u8(), .UnexpectedEof)
+    assert r.pos() == 7 && r.remaining() == 3
+
+    // Failing read leaves pos at 7
+    assert_err(try r.u32_le(), .UnexpectedEof)
+    assert_err(try r.skip(4), .UnexpectedEof)
+    assert_err(try r.take(4), .UnexpectedEof)
+    assert r.pos() == 7
+
+    assert r.rest().len() == 3
+    let second = r.take(1)?
+    assert second[0] == 0x08
+    r.seek(2)?
+    assert r.u16_le()? == 0x0403u16
+    assert_err(try r.seek(11), .OutOfBounds)
+    assert r.pos() == 4
+
+    r.skip(6)?
+    assert r.is_empty()
+    assert_err(try r.peek_u8(), .UnexpectedEof)
+    assert_err(try r.peek_u32_le(), .UnexpectedEof)
+
+    // Empty slice reader
+    let empty: [u8; 0] = []
+    let er = Reader.new(empty)
+    assert er.is_empty() && er.len() == 0 && er.remaining() == 0
+    assert er.take(0)?.len() == 0
+    assert_err(try er.u8(), .UnexpectedEof)
+}
+
+test "cstr strict and lossy reading" {
+    let buf: [u8; 12] = [0x41, 0x42, 0x00, 0x00, 0xC3, 0xA9, 0x00, 0xFF, 0x61, 0x00, 0x78, 0x79]
+    let r = Reader.new(buf)
+    assert r.cstr()? == "AB"
+    assert r.pos() == 3
+    assert r.cstr()? == ""
+    assert r.pos() == 4
+    assert r.cstr()? == "é"
+    assert r.pos() == 7
+
+    // Invalid UTF-8 keeps cursor unchanged on strict cstr
+    assert_err(try r.cstr(), .InvalidUtf8)
+    assert r.pos() == 7
+    assert r.cstr_lossy()? == "\u{FFFD}a"
+    assert r.pos() == 10
+
+    // Missing NUL keeps cursor unchanged
+    assert_err(try r.cstr(), .UnexpectedEof)
+    assert_err(try r.cstr_lossy(), .UnexpectedEof)
+    assert r.pos() == 10
+
+    assert_err(try read_cstr(buf, 12), .UnexpectedEof)
+    assert_err(try read_cstr(buf, 13), .OutOfBounds)
+    assert read_cstr_lossy(buf, 7)? == "\u{FFFD}a"
+}
+
+test "reader signed integers and eof" {
+    let out = std.bytes.Bytes.new()
+    append_u8(mut out, 0x80u8)
+    append_u16_le(mut out, 0xFFFEu16)
+    append_u16_be(mut out, 0x8000u16)
+    append_u32_le(mut out, 0xFFFF_FF9Cu32)
+    append_u32_be(mut out, 0x8000_0000u32)
+    append_u64_le(mut out, 0xFFFF_FFFF_FFFF_FFFFu64)
+    append_u64_be(mut out, 0x8000_0000_0000_0000u64)
+
+    let r = Reader.new(out.view_of())
+    assert r.i8()? == std.i8.MIN
+    assert r.i16_le()? == -2i16
+    assert r.i16_be()? == std.i16.MIN
+    assert r.i32_le()? == -100i32
+    assert r.i32_be()? == std.i32.MIN
+    assert r.i64_le()? == -1i64
+    assert r.i64_be()? == std.i64.MIN
+    assert r.is_empty()
+    assert_err(try r.i8(), .UnexpectedEof)
+    assert_err(try r.i16_le(), .UnexpectedEof)
+    assert_err(try r.i32_le(), .UnexpectedEof)
+    assert_err(try r.i64_le(), .UnexpectedEof)
+}
+
+test "utf16 le strict lossy surrogates and roundtrip" {
+    assert decode_utf16_le([])? == ""
+    assert_err(try decode_utf16_le([0x41u8]), .UnexpectedEof)
+
+    // Encode BMP + 2-byte + 3-byte + supplementary (U+1F600 -> D83D DE00)
+    let encoded = std.bytes.Bytes.new()
+    encode_utf16_le_into("Hi é 中 😀", mut encoded)
+    assert decode_utf16_le(encoded.view_of())? == "Hi é 中 😀"
+
+    // Odd offset inside a larger buffer (unaligned)
+    let padded: [u8; 13] = [
+        0x99,
+        0x3D, 0xD8, 0x00, 0xDE, // U+1F600
+        0x41, 0x00,             // 'A'
+        0x00, 0x00,             // NUL
+        0x42, 0x00,             // 'B' (unterminated)
+        0x43, 0x00,             // 'C'
+    ]
+    assert read_utf16_le_cstr(padded, 1)? == "😀A"
+    let r = Reader.new(padded)
+    r.skip(1)?
+    assert r.utf16_le_cstr()? == "😀A"
+    assert r.pos() == 9
+    assert_err(try r.utf16_le_cstr(), .UnexpectedEof)
+    assert r.pos() == 9
+    assert r.utf16_le(4)? == "BC"
+    assert r.is_empty()
+
+    // Unpaired high surrogate at end, high followed by ASCII, and lone low surrogate
+    let lone_hi: [u8; 2] = [0x3D, 0xD8]
+    let hi_ascii: [u8; 4] = [0x3D, 0xD8, 0x41, 0x00]
+    let lone_lo: [u8; 2] = [0x00, 0xDC]
+    assert_err(try decode_utf16_le(lone_hi), .InvalidUtf16)
+    assert_err(try decode_utf16_le(hi_ascii), .InvalidUtf16)
+    assert_err(try decode_utf16_le(lone_lo), .InvalidUtf16)
+    assert decode_utf16_le_lossy(lone_hi)? == "\u{FFFD}"
+    assert decode_utf16_le_lossy(hi_ascii)? == "\u{FFFD}A"
+    assert decode_utf16_le_lossy(lone_lo)? == "\u{FFFD}"
+    assert_err(try decode_utf16_le_lossy([0x00u8, 0x41, 0x00]), .UnexpectedEof)
+
+    // Reader preserves pos on odd byte_len or invalid surrogate
+    let r2 = Reader.new(hi_ascii)
+    assert_err(try r2.utf16_le(3), .UnexpectedEof)
+    assert r2.pos() == 0
+    assert_err(try r2.utf16_le(4), .InvalidUtf16)
+    assert r2.pos() == 0
+    assert r2.utf16_le_lossy(4)? == "\u{FFFD}A"
+    assert r2.pos() == 4
+
+    // Lossy UTF-16LE C-string, out-of-bounds offset, and odd trailing byte
+    let lossy_cstr: [u8; 6] = [0x3D, 0xD8, 0x41, 0x00, 0x00, 0x00]
+    assert read_utf16_le_cstr_lossy(lossy_cstr, 0)? == "\u{FFFD}A"
+    let r3 = Reader.new(lossy_cstr)
+    assert r3.utf16_le_cstr_lossy()? == "\u{FFFD}A"
+    assert r3.is_empty()
+    assert_err(try read_utf16_le_cstr(lossy_cstr, 0), .InvalidUtf16)
+    assert_err(try read_utf16_le_cstr(lossy_cstr, 7), .OutOfBounds)
+    assert_err(try read_utf16_le_cstr([0x41u8, 0x00, 0x42], 0), .UnexpectedEof)
+}
+
+test "guid mixed endian roundtrip and parsing" {
+    let raw: [u8; 16] = [
+        0x33, 0x22, 0x11, 0x00,
+        0x55, 0x44,
+        0x77, 0x66,
+        0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+    ]
+    let g = Guid.from_le_bytes(raw)
+    assert g.data1 == 0x0011_2233u32
+    assert g.data2 == 0x4455u16
+    assert g.data3 == 0x6677u16
+    assert g.to_string() == "00112233-4455-6677-8899-aabbccddeeff"
+    let rt = g.to_le_bytes()
+    for i in 0u64..16u64 { assert rt[i] == raw[i] }
+
+    // Canonical Windows IID_ID3D12Device
+    let d3d = Guid.parse("189819F1-1DB6-4B57-BE54-1821339B85F7")?
+    assert d3d.to_string() == "189819f1-1db6-4b57-be54-1821339b85f7"
+    let d3d_bytes = d3d.to_le_bytes()
+    assert d3d_bytes[0] == 0xF1 && d3d_bytes[3] == 0x18
+    assert d3d_bytes[4] == 0xB6 && d3d_bytes[5] == 0x1D
+    assert d3d_bytes[6] == 0x57 && d3d_bytes[7] == 0x4B
+    assert d3d_bytes[8] == 0xBE && d3d_bytes[15] == 0xF7
+
+    assert Guid.parse("{00112233-4455-6677-8899-AABBCCDDEEFF}")? == g
+    assert Guid.parse("00112233445566778899aabbccddeeff")? == g
+    assert Guid.parse("{00112233445566778899aabbccddeeff}")? == g
+    assert Guid.parse("00000000-0000-0000-0000-000000000000")? == Guid.nil()
+
+    // Odd offset read_guid_le & Reader.guid_le
+    let padded: [u8; 19] = [
+        0x77,
+        0x33, 0x22, 0x11, 0x00, 0x55, 0x44, 0x77, 0x66,
+        0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+        0x88, 0x99,
+    ]
+    assert read_guid_le(padded, 1)? == g
+    let r = Reader.new(padded)
+    r.skip(1)?
+    assert r.guid_le()? == g
+    assert r.pos() == 17
+    assert_err(try r.guid_le(), .UnexpectedEof)
+    assert r.pos() == 17
+
+    // Invalid forms
+    assert_err(try Guid.parse(""), .InvalidGuid)
+    assert_err(try Guid.parse("{00112233-4455-6677-8899-aabbccddeeff"), .InvalidGuid)
+    assert_err(try Guid.parse("00112233-4455-6677-8899-aabbccddeeff}"), .InvalidGuid)
+    assert_err(try Guid.parse("00112233_4455-6677-8899-aabbccddeeff"), .InvalidGuid)
+    assert_err(try Guid.parse("00112233-4455-6677-8899-aabbccddeezz"), .InvalidGuid)
+    assert_err(try Guid.parse("00112233-4455-6677-8899-aabbccddeef"), .InvalidGuid)
+    assert_err(try Guid.from_le_slice([0u8; 15]), .UnexpectedEof)
+    assert_err(try Guid.from_le_slice([0u8; 17]), .OutOfBounds)
+}
+
+test "fourcc conversions equality and reader" {
+    let kb2v = FourCc.from_bytes([0x4B, 0x42, 0x32, 0x76]) // "KB2v"
+    assert kb2v.to_u32_le() == 0x7632_424Bu32
+    assert FourCc.from_u32_le(0x7632_424Bu32) == kb2v
+    assert FourCc.from_u32_le(0x7632_424Bu32).eq(kb2v)
+    let raw = kb2v.as_bytes()
+    assert raw[0] == 0x4B && raw[1] == 0x42 && raw[2] == 0x32 && raw[3] == 0x76
+
+    let dxbc = FourCc.from_slice([0x44u8, 0x58, 0x42, 0x43])?
+    assert dxbc != kb2v
+    assert_err(try FourCc.from_slice([0u8; 3]), .UnexpectedEof)
+    assert_err(try FourCc.from_slice([0u8; 5]), .OutOfBounds)
+
+    let padded: [u8; 6] = [0x00, 0x50, 0x45, 0x00, 0x00, 0xFF] // "PE\0\0" at offset 1
+    let pe = read_fourcc(padded, 1)?
+    assert pe.to_u32_le() == 0x0000_4550u32
+    let r = Reader.new(padded)
+    r.skip(1)?
+    assert r.fourcc()? == pe
+    assert r.pos() == 5
+    assert_err(try r.fourcc(), .UnexpectedEof)
+    assert r.pos() == 5
+
+    // Verify Map/Hash/Eq for FourCc and Guid, plus Show for Guid
+    let fm: Map<FourCc, u64> = Map.new()
+    fm.insert(kb2v, 1)
+    fm.insert(dxbc, 2)
+    assert fm.get(kb2v)? == 1 && fm.get(dxbc)? == 2
+    let gm: Map<Guid, u64> = Map.new()
+    gm.insert(Guid.nil(), 9)
+    assert gm.get(Guid.nil())? == 9
+    assert std.text.show(Guid.nil()) == "00000000-0000-0000-0000-000000000000"
+}

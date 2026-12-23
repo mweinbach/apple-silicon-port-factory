@@ -1,0 +1,334 @@
+namespace port_bytes
+
+/// Return a borrowed subslice `data[offset..offset + len]`, or `Overflow` / `OutOfBounds`.
+pub fn read_slice(data: [u8], offset: u64, len: u64) -> [u8] from { data } fails { BytesError } {
+    let (start, end) = checked_range(offset, len, data.len())?
+    data[start..end]
+}
+
+pub fn read_u8(data: [u8], offset: u64) -> u8 fails { BytesError } {
+    let _ = checked_range(offset, 1, data.len())?
+    data[offset]
+}
+
+pub fn read_i8(data: [u8], offset: u64) -> i8 fails { BytesError } {
+    read_u8(data, offset)?.to_i8()
+}
+
+pub fn read_u16_le(data: [u8], offset: u64) -> u16 fails { BytesError } {
+    let _ = checked_range(offset, 2, data.len())?
+    std.bytes.load_u16_le(data, offset)
+}
+
+pub fn read_u16_be(data: [u8], offset: u64) -> u16 fails { BytesError } {
+    let _ = checked_range(offset, 2, data.len())?
+    std.bytes.load_u16_be(data, offset)
+}
+
+pub fn read_i16_le(data: [u8], offset: u64) -> i16 fails { BytesError } {
+    read_u16_le(data, offset)?.to_i16()
+}
+
+pub fn read_i16_be(data: [u8], offset: u64) -> i16 fails { BytesError } {
+    read_u16_be(data, offset)?.to_i16()
+}
+
+pub fn read_u32_le(data: [u8], offset: u64) -> u32 fails { BytesError } {
+    let _ = checked_range(offset, 4, data.len())?
+    std.bytes.load_u32_le(data, offset)
+}
+
+pub fn read_u32_be(data: [u8], offset: u64) -> u32 fails { BytesError } {
+    let _ = checked_range(offset, 4, data.len())?
+    std.bytes.load_u32_be(data, offset)
+}
+
+pub fn read_i32_le(data: [u8], offset: u64) -> i32 fails { BytesError } {
+    read_u32_le(data, offset)?.to_i32()
+}
+
+pub fn read_i32_be(data: [u8], offset: u64) -> i32 fails { BytesError } {
+    read_u32_be(data, offset)?.to_i32()
+}
+
+pub fn read_u64_le(data: [u8], offset: u64) -> u64 fails { BytesError } {
+    let _ = checked_range(offset, 8, data.len())?
+    std.bytes.load_u64_le(data, offset)
+}
+
+pub fn read_u64_be(data: [u8], offset: u64) -> u64 fails { BytesError } {
+    let _ = checked_range(offset, 8, data.len())?
+    std.bytes.load_u64_be(data, offset)
+}
+
+pub fn read_i64_le(data: [u8], offset: u64) -> i64 fails { BytesError } {
+    read_u64_le(data, offset)?.to_i64()
+}
+
+pub fn read_i64_be(data: [u8], offset: u64) -> i64 fails { BytesError } {
+    read_u64_be(data, offset)?.to_i64()
+}
+
+pub fn read_f32_le(data: [u8], offset: u64) -> f32 fails { BytesError } {
+    std.f32.from_bits(read_u32_le(data, offset)?)
+}
+
+pub fn read_f32_be(data: [u8], offset: u64) -> f32 fails { BytesError } {
+    std.f32.from_bits(read_u32_be(data, offset)?)
+}
+
+pub fn read_f64_le(data: [u8], offset: u64) -> f64 fails { BytesError } {
+    std.f64.from_bits(read_u64_le(data, offset)?)
+}
+
+pub fn read_f64_be(data: [u8], offset: u64) -> f64 fails { BytesError } {
+    std.f64.from_bits(read_u64_be(data, offset)?)
+}
+
+pub fn read_fourcc(data: [u8], offset: u64) -> FourCc fails { BytesError } {
+    let _ = checked_range(offset, 4, data.len())?
+    FourCc.from_bytes([data[offset], data[offset + 1], data[offset + 2], data[offset + 3]])
+}
+
+pub fn read_guid_le(data: [u8], offset: u64) -> Guid fails { BytesError } {
+    let s = read_slice(data, offset, 16)?
+    Guid.from_le_slice(s)?
+}
+
+/// Return the slice before the first NUL byte starting at `offset` (excluding the NUL).
+/// Fails with `OutOfBounds` if `offset > data.len()`, or `UnexpectedEof` if unterminated.
+pub fn read_cstr_bytes(data: [u8], offset: u64) -> [u8] from { data } fails { BytesError } {
+    if offset > data.len() { fail .OutOfBounds }
+    let nul = std.bytes.find_byte(data, offset, data.len(), 0u8)
+    if nul == data.len() { fail .UnexpectedEof }
+    data[offset..nul]
+}
+
+/// Read a NUL-terminated UTF-8 string starting at `offset`.
+pub fn read_cstr(data: [u8], offset: u64) -> str fails { BytesError } {
+    let raw = read_cstr_bytes(data, offset)?
+    try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => fail .InvalidUtf8 }
+}
+
+/// Read a NUL-terminated string starting at `offset`, replacing invalid UTF-8 sequences with U+FFFD.
+pub fn read_cstr_lossy(data: [u8], offset: u64) -> str fails { BytesError } {
+    let raw = read_cstr_bytes(data, offset)?
+    std.text.from_utf8_lossy(raw)
+}
+
+/// Encode a valid Unicode scalar value (not a surrogate, `<= 0x10FFFF`) as UTF-8 into `out`.
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn decode_utf16_le_impl(bytes: [u8], lossy: bool) -> str fails { BytesError } {
+    if (bytes.len() & 1) != 0 { fail .UnexpectedEof }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() >> 1)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let unit = std.bytes.load_u16_le(bytes, i)
+        if unit >= 0xD800u16 && unit <= 0xDBFFu16 {
+            let paired = false
+            if i + 2 < bytes.len() {
+                let low = std.bytes.load_u16_le(bytes, i + 2)
+                if low >= 0xDC00u16 && low <= 0xDFFFu16 {
+                    let hi_bits = (unit - 0xD800u16).to_u32() << 10
+                    let lo_bits = (low - 0xDC00u16).to_u32()
+                    push_utf8_scalar(mut out, 0x1_0000u32 + hi_bits + lo_bits)
+                    i += 4
+                    paired = true
+                }
+            }
+            if !paired {
+                if lossy {
+                    push_utf8_scalar(mut out, 0xFFFDu32)
+                    i += 2
+                } else {
+                    fail .InvalidUtf16
+                }
+            }
+        } else if unit >= 0xDC00u16 && unit <= 0xDFFFu16 {
+            if lossy {
+                push_utf8_scalar(mut out, 0xFFFDu32)
+                i += 2
+            } else {
+                fail .InvalidUtf16
+            }
+        } else {
+            push_utf8_scalar(mut out, unit.to_u32())
+            i += 2
+        }
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => fail .InvalidUtf8 }
+}
+
+/// Decode a UTF-16LE byte slice strictly.
+/// Fails with `UnexpectedEof` if `bytes.len()` is odd, or `InvalidUtf16` on an unpaired surrogate.
+pub fn decode_utf16_le(bytes: [u8]) -> str fails { BytesError } {
+    decode_utf16_le_impl(bytes, false)?
+}
+
+/// Decode a UTF-16LE byte slice, replacing unpaired surrogates with U+FFFD.
+/// Still fails with `UnexpectedEof` if `bytes.len()` is odd (truncated trailing code unit).
+pub fn decode_utf16_le_lossy(bytes: [u8]) -> str fails { BytesError } {
+    decode_utf16_le_impl(bytes, true)?
+}
+
+/// Find the byte index of the first `0x0000` UTF-16LE code unit at or after `offset`.
+priv fn find_utf16_le_nul(data: [u8], offset: u64) -> u64 fails { BytesError } {
+    if offset > data.len() { fail .OutOfBounds }
+    let i = offset
+    while data.len() - i >= 2 {
+        if std.bytes.load_u16_le(data, i) == 0u16 {
+            return i
+        }
+        i += 2
+    }
+    fail .UnexpectedEof
+}
+
+/// Read a NUL-terminated UTF-16LE string starting at `offset` (strict surrogate validation).
+pub fn read_utf16_le_cstr(data: [u8], offset: u64) -> str fails { BytesError } {
+    let nul = find_utf16_le_nul(data, offset)?
+    decode_utf16_le(data[offset..nul])?
+}
+
+/// Read a NUL-terminated UTF-16LE string starting at `offset`, replacing unpaired surrogates
+/// with U+FFFD. Fails with `OutOfBounds` if `offset > data.len()` or `UnexpectedEof` if missing NUL.
+pub fn read_utf16_le_cstr_lossy(data: [u8], offset: u64) -> str fails { BytesError } {
+    let nul = find_utf16_le_nul(data, offset)?
+    decode_utf16_le_lossy(data[offset..nul])?
+}
+
+/// Append `text` encoded as UTF-16LE code units (without a trailing NUL) to `out`.
+pub fn encode_utf16_le_into(text: str, mut out: std.bytes.Bytes) {
+    for cp in text.chars() {
+        if cp <= 0xFFFFu32 {
+            out.push_u16_le(cp.to_u16())
+        } else {
+            let adj = cp - 0x1_0000u32
+            out.push_u16_le((0xD800u32 + (adj >> 10)).to_u16())
+            out.push_u16_le((0xDC00u32 + (adj & 0x3FFu32)).to_u16())
+        }
+    }
+}
+
+// --- Append writers (onto std.bytes.Bytes) ---
+
+pub fn append_u8(mut out: std.bytes.Bytes, value: u8) {
+    out.push_byte(value)
+}
+
+pub fn append_u16_le(mut out: std.bytes.Bytes, value: u16) {
+    out.push_u16_le(value)
+}
+
+pub fn append_u16_be(mut out: std.bytes.Bytes, value: u16) {
+    out.push_u16_be(value)
+}
+
+pub fn append_u32_le(mut out: std.bytes.Bytes, value: u32) {
+    out.push_u32_le(value)
+}
+
+pub fn append_u32_be(mut out: std.bytes.Bytes, value: u32) {
+    out.push_u32_be(value)
+}
+
+pub fn append_u64_le(mut out: std.bytes.Bytes, value: u64) {
+    out.push_u64_le(value)
+}
+
+pub fn append_u64_be(mut out: std.bytes.Bytes, value: u64) {
+    out.push_u64_be(value)
+}
+
+pub fn append_f32_le(mut out: std.bytes.Bytes, value: f32) {
+    out.push_u32_le(std.f32.to_bits(value))
+}
+
+pub fn append_f32_be(mut out: std.bytes.Bytes, value: f32) {
+    out.push_u32_be(std.f32.to_bits(value))
+}
+
+pub fn append_f64_le(mut out: std.bytes.Bytes, value: f64) {
+    out.push_u64_le(std.f64.to_bits(value))
+}
+
+pub fn append_f64_be(mut out: std.bytes.Bytes, value: f64) {
+    out.push_u64_be(std.f64.to_bits(value))
+}
+
+// --- Bounds-checked in-place slice writers ---
+
+pub fn write_u8(mut dst: [u8], offset: u64, value: u8) fails { BytesError } {
+    let _ = checked_range(offset, 1, dst.len())?
+    dst[offset] = value
+}
+
+pub fn write_u16_le(mut dst: [u8], offset: u64, value: u16) fails { BytesError } {
+    let _ = checked_range(offset, 2, dst.len())?
+    std.bytes.store_u16_le_slice(mut dst, offset, value)
+}
+
+pub fn write_u16_be(mut dst: [u8], offset: u64, value: u16) fails { BytesError } {
+    let _ = checked_range(offset, 2, dst.len())?
+    std.bytes.store_u16_be_slice(mut dst, offset, value)
+}
+
+pub fn write_u32_le(mut dst: [u8], offset: u64, value: u32) fails { BytesError } {
+    let _ = checked_range(offset, 4, dst.len())?
+    std.bytes.store_u32_le_slice(mut dst, offset, value)
+}
+
+pub fn write_u32_be(mut dst: [u8], offset: u64, value: u32) fails { BytesError } {
+    let _ = checked_range(offset, 4, dst.len())?
+    std.bytes.store_u32_be_slice(mut dst, offset, value)
+}
+
+pub fn write_u64_le(mut dst: [u8], offset: u64, value: u64) fails { BytesError } {
+    let _ = checked_range(offset, 8, dst.len())?
+    std.bytes.store_u64_le_slice(mut dst, offset, value)
+}
+
+pub fn write_u64_be(mut dst: [u8], offset: u64, value: u64) fails { BytesError } {
+    let _ = checked_range(offset, 8, dst.len())?
+    std.bytes.store_u64_be_slice(mut dst, offset, value)
+}
+
+pub fn write_f32_le(mut dst: [u8], offset: u64, value: f32) fails { BytesError } {
+    write_u32_le(mut dst, offset, std.f32.to_bits(value))?
+}
+
+pub fn write_f32_be(mut dst: [u8], offset: u64, value: f32) fails { BytesError } {
+    write_u32_be(mut dst, offset, std.f32.to_bits(value))?
+}
+
+pub fn write_f64_le(mut dst: [u8], offset: u64, value: f64) fails { BytesError } {
+    write_u64_le(mut dst, offset, std.f64.to_bits(value))?
+}
+
+pub fn write_f64_be(mut dst: [u8], offset: u64, value: f64) fails { BytesError } {
+    write_u64_be(mut dst, offset, std.f64.to_bits(value))?
+}
+
+pub fn write_bytes(mut dst: [u8], offset: u64, src: [u8]) fails { BytesError } {
+    let (start, _) = checked_range(offset, src.len(), dst.len())?
+    for i in 0u64..src.len() {
+        dst[start + i] = src[i]
+    }
+}

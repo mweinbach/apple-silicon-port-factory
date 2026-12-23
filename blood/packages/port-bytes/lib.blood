@@ -1,0 +1,77 @@
+namespace port_bytes
+
+/// Error returned by bounds-checked binary parsing, formatting, and arithmetic helpers.
+@derive(Copy, Eq, Show)
+pub enum BytesError {
+    UnexpectedEof
+    InvalidUtf8
+    InvalidUtf16
+    InvalidGuid
+    InvalidAlignment
+    OutOfBounds
+    Overflow
+}
+
+/// Add two `u64` values, failing with `BytesError.Overflow` on wrap.
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { BytesError } {
+    try { std.u64.checked_add(a, b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+/// Subtract two `u64` values, failing with `BytesError.Overflow` on underflow.
+pub fn checked_sub_u64(a: u64, b: u64) -> u64 fails { BytesError } {
+    try { std.u64.checked_sub(a, b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+/// Multiply two `u64` values, failing with `BytesError.Overflow` on wrap.
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { BytesError } {
+    try { std.u64.checked_mul(a, b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+/// Add two `u32` values, failing with `BytesError.Overflow` on wrap.
+pub fn checked_add_u32(a: u32, b: u32) -> u32 fails { BytesError } {
+    try { std.u32.checked_add(a, b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+/// Multiply two `u32` values, failing with `BytesError.Overflow` on wrap.
+pub fn checked_mul_u32(a: u32, b: u32) -> u32 fails { BytesError } {
+    try { std.u32.checked_mul(a, b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+/// Validate `[offset, offset + len)` against `total`, returning `(offset, offset + len)`.
+/// Fails with `BytesError.Overflow` if `offset + len` wraps `u64`, or `BytesError.OutOfBounds`
+/// if the end exceeds `total`.
+pub fn checked_range(offset: u64, len: u64, total: u64) -> (u64, u64) fails { BytesError } {
+    let end = checked_add_u64(offset, len)?
+    if end > total { fail .OutOfBounds }
+    (offset, end)
+}
+
+/// Return `true` iff `align` is a non-zero power of two and `value` is a multiple of `align`.
+pub fn is_aligned_u64(value: u64, align: u64) -> bool {
+    if align == 0 { return false }
+    let mask = align - 1
+    if (align & mask) != 0 { return false }
+    (value & mask) == 0
+}
+
+/// Round `value` up to the next multiple of power-of-two `align`.
+/// Fails with `BytesError.InvalidAlignment` if `align` is zero or not a power of two,
+/// or `BytesError.Overflow` if the rounded result exceeds `u64.MAX`.
+pub fn align_up_u64(value: u64, align: u64) -> u64 fails { BytesError } {
+    if align == 0 { fail .InvalidAlignment }
+    let mask = align - 1
+    if (align & mask) != 0 { fail .InvalidAlignment }
+    let bumped = checked_add_u64(value, mask)?
+    bumped & (std.u64.MAX ^ mask)
+}
+
+/// Round `value` up to the next multiple of power-of-two `align`.
+/// Fails with `BytesError.InvalidAlignment` if `align` is zero or not a power of two,
+/// or `BytesError.Overflow` if the rounded result exceeds `u32.MAX`.
+pub fn align_up_u32(value: u32, align: u32) -> u32 fails { BytesError } {
+    if align == 0u32 { fail .InvalidAlignment }
+    let mask = align - 1u32
+    if (align & mask) != 0u32 { fail .InvalidAlignment }
+    let bumped = checked_add_u32(value, mask)?
+    bumped & (std.u32.MAX ^ mask)
+}
