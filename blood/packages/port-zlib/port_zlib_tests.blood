@@ -538,6 +538,66 @@ test "invalid null handles fail cleanly and release is safe" {
     }
 }
 
+test "compress bound overflow forged stale and cross-kind handles" {
+    provide { std.Unsafe } {
+        provide { Zlib } {
+            // compressBound wrap-around near u64.MAX returns 0 cleanly.
+            assert compress_bound(std.u64.MAX) == 0
+            assert compress_bound(std.u64.MAX - 1000) == 0
+
+            // Zero-length raw checksum calls preserve the running seed.
+            let empty: Vec<u8> = []
+            assert Zlib.crc32(0x1234u32, empty, 0u32) == 0x1234u32
+            assert Zlib.adler32(0x1234u32, empty, 0u32) == 0x1234u32
+
+            let in_buf: Vec<u8> = [1, 2, 3, 4]
+            let out_buf: Vec<u8> = [0, 0, 0, 0]
+            let consumed: u32 = 0
+            let written: u32 = 0
+            let adler: u32 = 0
+            let tin: u64 = 0
+            let tout: u64 = 0
+
+            // Forged, misaligned, and out-of-range handles fail safely without dereferencing.
+            let forged: [u64; 5] = [1, 0x1234, 0x0000_0001_FFFF_FFFE, 0x0000_0001_FFFF_FFFF, std.u64.MAX]
+            for h in forged {
+                assert Zlib.deflate_free(h) == Z_STREAM_ERROR
+                assert Zlib.inflate_free(h) == Z_STREAM_ERROR
+                assert Zlib.stream_stats(h, mut tin, mut tout, mut adler) == Z_STREAM_ERROR
+                assert Zlib.deflate_step(h, in_buf, 4, mut consumed, mut out_buf, 4, mut written, 0, mut adler) == Z_STREAM_ERROR
+                assert Zlib.inflate_step(h, in_buf, 4, mut consumed, mut out_buf, 4, mut written, 0, mut adler) == Z_STREAM_ERROR
+            }
+
+            // Stale handles stay rejected after close and across slot reuse (generation bump),
+            // and cross-kind handles are rejected without closing the live stream.
+            let d1 = Deflater.new(6, WINDOW_BITS_ZLIB)?
+            let d1_raw = d1.into_raw()
+            assert Zlib.inflate_free(d1_raw) == Z_STREAM_ERROR
+            assert Zlib.inflate_reset_keep(d1_raw) == Z_STREAM_ERROR
+            Deflater.from_raw(d1_raw).close()?
+            assert Zlib.deflate_free(d1_raw) == Z_STREAM_ERROR
+            assert Zlib.stream_stats(d1_raw, mut tin, mut tout, mut adler) == Z_STREAM_ERROR
+            let d2 = Deflater.new(6, WINDOW_BITS_ZLIB)?
+            let d2_raw = d2.into_raw()
+            assert d2_raw != d1_raw
+            assert Zlib.deflate_free(d1_raw) == Z_STREAM_ERROR
+            Deflater.from_raw(d2_raw).close()?
+
+            let i1 = Inflater.new(WINDOW_BITS_ZLIB)?
+            let i1_raw = i1.into_raw()
+            assert Zlib.deflate_free(i1_raw) == Z_STREAM_ERROR
+            assert Zlib.deflate_reset(i1_raw) == Z_STREAM_ERROR
+            Inflater.from_raw(i1_raw).close()?
+            assert Zlib.inflate_free(i1_raw) == Z_STREAM_ERROR
+            let i2 = Inflater.new(WINDOW_BITS_ZLIB)?
+            let i2_raw = i2.into_raw()
+            assert i2_raw != i1_raw
+            assert Zlib.inflate_free(i1_raw) == Z_STREAM_ERROR
+            Inflater.from_raw(i2_raw).close()?
+        }
+    }
+}
+
 test "cross-check std.compress and std.hash.crc32 parity" {
     provide { Zlib } {
         let payload = make_pattern(3500, 42)

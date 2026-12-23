@@ -898,3 +898,127 @@ test "minifat and difat strict corruption checks" {
     let b0 = Buffer.new()
     assert b0.is_empty() && b0.len() == 0
 }
+
+priv fn write_test_dir_entry(
+    mut buf: [u8],
+    id: u64,
+    name: str,
+    obj_type: u8,
+    left: u32,
+    right: u32,
+    child: u32,
+) fails { CfbError } {
+    let off = 512 + id * DIR_ENTRY_SIZE
+    let n = name.len()
+    for i in 0u64..n {
+        wr_u16(mut buf, off + i * 2, name.byte(i).to_u16())?
+    }
+    wr_u16(mut buf, off + n * 2, 0)?
+    wr_u16(mut buf, off + 64, ((n + 1) * 2).to_u16())?
+    buf[off + 66] = obj_type
+    buf[off + 67] = COLOR_BLACK
+    wr_u32(mut buf, off + 68, left)?
+    wr_u32(mut buf, off + 72, right)?
+    wr_u32(mut buf, off + 76, child)?
+    if obj_type == OBJ_STORAGE {
+        wr_u32(mut buf, off + 116, 0)?
+    } else {
+        wr_u32(mut buf, off + 116, ENDOFCHAIN)?
+    }
+    wr_u32(mut buf, off + 120, 0)?
+}
+
+priv fn make_deep_v3_cfb(storage_count: u64, sibling_count: u64) -> Vec<u8> fails { CfbError } {
+    let total_entries = 1 + storage_count + sibling_count
+    let dir_sectors = (total_entries + 3) / 4
+    let fat_sectors: u64 = 1
+    while fat_sectors * 128 < dir_sectors + fat_sectors {
+        fat_sectors += 1
+    }
+    let total_sectors = dir_sectors + fat_sectors
+    let buf = Vec.zeroed_u8((1 + total_sectors) * 512)
+    let m = buf.view_of_mut()
+    for i in 0u64..8u64 {
+        m[i] = MAGIC[i]
+    }
+    wr_u16(mut m, 24, 0x003E)?
+    wr_u16(mut m, 26, 3)?
+    wr_u16(mut m, 28, 0xFFFE)?
+    wr_u16(mut m, 30, 9)?
+    wr_u16(mut m, 32, MINI_SECTOR_SHIFT)?
+    wr_u32(mut m, 40, 0)?
+    wr_u32(mut m, 44, fat_sectors.to_u32())?
+    wr_u32(mut m, 48, 0)?
+    wr_u32(mut m, 56, MINI_STREAM_CUTOFF.to_u32())?
+    wr_u32(mut m, 60, ENDOFCHAIN)?
+    wr_u32(mut m, 64, 0)?
+    wr_u32(mut m, 68, ENDOFCHAIN)?
+    wr_u32(mut m, 72, 0)?
+    for i in 0u64..HEADER_DIFAT_ENTRIES {
+        let v = if i < fat_sectors { (dir_sectors + i).to_u32() } else { FREESECT }
+        wr_u32(mut m, 76 + i * 4, v)?
+    }
+
+    let fat_base = (1 + dir_sectors) * 512
+    for i in 0u64..(fat_sectors * 128) {
+        let v = if i < dir_sectors {
+            if i + 1 < dir_sectors { (i + 1).to_u32() } else { ENDOFCHAIN }
+        } else if i < total_sectors {
+            FATSECT
+        } else {
+            FREESECT
+        }
+        wr_u32(mut m, fat_base + i * 4, v)?
+    }
+
+    let root_child = if total_entries > 1 { 1u32 } else { NOSTREAM }
+    write_test_dir_entry(mut m, 0, ROOT_DIR_NAME, OBJ_ROOT, NOSTREAM, NOSTREAM, root_child)?
+    for i in 0u64..storage_count {
+        let id = 1 + i
+        let child = if id + 1 < total_entries { (id + 1).to_u32() } else { NOSTREAM }
+        write_test_dir_entry(mut m, id, "D${1000 + i}", OBJ_STORAGE, NOSTREAM, NOSTREAM, child)?
+    }
+    for j in 0u64..sibling_count {
+        let id = 1 + storage_count + j
+        let right = if j + 1 < sibling_count { (id + 1).to_u32() } else { NOSTREAM }
+        write_test_dir_entry(mut m, id, "S${1000 + j}", OBJ_STREAM, NOSTREAM, right, NOSTREAM)?
+    }
+    buf
+}
+
+test "write stream issuer id rejects cross file handles and combined recursion budget holds" {
+    let cf1 = CompoundFile.create(Buffer.new())?
+    let cf2 = CompoundFile.create(Buffer.new())?
+    let ws1 = cf1.create_new_stream("One")?
+    let ws2 = cf2.create_new_stream("One")?
+    assert ws1 != ws2
+    assert_err(try ws1.write(mut cf2, b"x"), .StaleWriteStream)
+    assert_err(try ws2.write(mut cf1, b"x"), .StaleWriteStream)
+    assert ws1.write(mut cf1, b"ok")? == 2
+    assert ws2.write(mut cf2, b"hi")? == 2
+
+    // Combined storage + sibling depth shares MAX_TREE_DEPTH = 512.
+    let ok_combined = make_deep_v3_cfb(256, 255)?
+    let _ = CompoundFile.open_strict(Slice.new(ok_combined))?
+    let over_combined = make_deep_v3_cfb(256, 256)?
+    assert_open_err(over_combined, true, .TreeDepthExceeded)
+
+    let ok_sib = make_deep_v3_cfb(0, 511)?
+    let _ = CompoundFile.open_strict(Slice.new(ok_sib))?
+    let over_sib = make_deep_v3_cfb(0, 512)?
+    assert_open_err(over_sib, true, .TreeDepthExceeded)
+
+    let ok_stor = make_deep_v3_cfb(511, 0)?
+    let _ = CompoundFile.open_strict(Slice.new(ok_stor))?
+    let over_stor = make_deep_v3_cfb(512, 0)?
+    assert_open_err(over_stor, true, .TreeDepthExceeded)
+
+    // Buffer.write_image truncates trailing bytes when overwriting with a shorter image.
+    let buf = Buffer.new()
+    buf.write_image(b"0123456789abcdef")?
+    assert buf.len() == 16
+    buf.write_image(b"wxyz")?
+    assert_bytes_eq(buf.as_bytes(), b"wxyz")
+    buf.write_image([])?
+    assert buf.is_empty()
+}

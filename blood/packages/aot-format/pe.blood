@@ -1,17 +1,6 @@
 namespace aot_format
 
 priv const PE_MIN_HEADER_BYTES: u64 = 0x400
-priv const PE_DOS_MAGIC: u16 = 0x5A4D
-priv const PE_NT_MAGIC: u32 = 0x0000_4550
-priv const PE_MACHINE_AMD64: u16 = 0x8664
-priv const PE_OPT_MAGIC_PE32_PLUS: u16 = 0x020B
-priv const PE_SECTION_BYTES: u64 = 40
-priv const PE_SCN_CNT_CODE: u32 = 0x0000_0020
-priv const PE_SCN_CNT_INIT_DATA: u32 = 0x0000_0040
-priv const PE_SCN_MEM_DISCARDABLE: u32 = 0x0200_0000
-priv const PE_SCN_MEM_EXECUTE: u32 = 0x2000_0000
-priv const PE_SCN_MEM_READ: u32 = 0x4000_0000
-priv const PE_SCN_MEM_WRITE: u32 = 0x8000_0000
 priv const REGION_DOMAIN_LE: u64 = 0x3130_4E4F_4947_4552 // "REGION01" LE
 priv const AOTRAM_DOMAIN_LE: u64 = 0x3130_4D41_5254_4F41 // "AOTRAM01" LE
 
@@ -30,37 +19,16 @@ pub enum ImageHashMode {
 /// (`COFF.Machine == 0x8664`, `OptionalHeader.Magic == 0x020B`).
 /// Pure slice equivalent of `format.rs::validate_mapped_pe32_plus`.
 pub fn validate_pe32_plus(image: [u8]) fails { AotError } {
-    let size = image.len()
-    if size < PE_MIN_HEADER_BYTES { fail .InvalidPe }
-    let mz = try { port_bytes.read_u16_le(image, 0)? } catch { _ => fail .InvalidPe }
-    if mz != PE_DOS_MAGIC { fail .InvalidPe }
-    let nt = (try { port_bytes.read_u32_le(image, 0x3C)? } catch { _ => fail .InvalidPe }).to_u64()
-    let opt = try { port_bytes.checked_add_u64(nt, 24)? } catch { _ => fail .InvalidPe }
-    let opt_magic_end = try { port_bytes.checked_add_u64(opt, 2)? } catch { _ => fail .InvalidPe }
-    if opt_magic_end > size { fail .InvalidPe }
-    let sig = try { port_bytes.read_u32_le(image, nt)? } catch { _ => fail .InvalidPe }
-    if sig != PE_NT_MAGIC { fail .InvalidPe }
-    let machine = try { port_bytes.read_u16_le(image, nt + 4)? } catch { _ => fail .InvalidPe }
-    let size_of_opt = try { port_bytes.read_u16_le(image, nt + 20)? } catch { _ => fail .InvalidPe }
-    if size_of_opt < 2u16 { fail .InvalidPe }
-    let magic = try { port_bytes.read_u16_le(image, opt)? } catch { _ => fail .InvalidPe }
-    if magic != PE_OPT_MAGIC_PE32_PLUS || machine != PE_MACHINE_AMD64 {
-        fail .InvalidPe
-    }
+    if image.len() < PE_MIN_HEADER_BYTES { fail .InvalidPe }
+    if pe_image.probe_pe_arch_bytes(image) != .Amd64Pe32Plus { fail .InvalidPe }
 }
 
-priv fn parse_section_table(image: [u8]) -> Option<(u64, u64, u64, u64)> {
+priv fn parse_mapped_pe(image: [u8]) -> Option<pe_image.Pe> from { image } {
     if (try validate_pe32_plus(image)).is_err() { return .None }
-    let size = image.len()
-    let nt = std.bytes.load_u32_le(image, 0x3C).to_u64()
-    let opt = nt + 24
-    let nsec = std.bytes.load_u16_le(image, nt + 6).to_u64()
-    let size_of_opt = std.bytes.load_u16_le(image, nt + 20).to_u64()
-    if size_of_opt > size - opt { return .None }
-    let table = opt + size_of_opt
-    let table_bytes = nsec * PE_SECTION_BYTES
-    if table_bytes > size - table { return .None }
-    .Some((opt, nsec, table, table + table_bytes))
+    match (try pe_image.Pe.parse_mapped(image)) {
+        .Ok(pe) => .Some(pe)
+        .Err(_) => .None
+    }
 }
 
 priv fn cmp_u64_pair(a: (u64, u64), b: (u64, u64)) -> Ordering {
@@ -73,28 +41,31 @@ priv fn cmp_u64_pair(a: (u64, u64), b: (u64, u64)) -> Ordering {
 
 priv fn code_sections(image: [u8], immutable: bool) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
-    let .Some((_, nsec, table, _)) = parse_section_table(image) else { return out }
+    let .Some(pe) = parse_mapped_pe(image) else { return out }
     let size = image.len()
     let extents: Vec<(u64, u64)> = []
-    let req_mask = PE_SCN_MEM_EXECUTE | PE_SCN_MEM_READ | PE_SCN_MEM_WRITE | PE_SCN_MEM_DISCARDABLE
-    let req_val = PE_SCN_MEM_EXECUTE | PE_SCN_MEM_READ
-    for i in 0u64..nsec {
-        let e = table + i * PE_SECTION_BYTES
-        let vsize = std.bytes.load_u32_le(image, e + 8).to_u64()
-        let va = std.bytes.load_u32_le(image, e + 12).to_u64()
+    let req_mask = pe_image.consts.IMAGE_SCN_MEM_EXECUTE
+        | pe_image.consts.IMAGE_SCN_MEM_READ
+        | pe_image.consts.IMAGE_SCN_MEM_WRITE
+        | pe_image.consts.IMAGE_SCN_MEM_DISCARDABLE
+    let req_val = pe_image.consts.IMAGE_SCN_MEM_EXECUTE | pe_image.consts.IMAGE_SCN_MEM_READ
+    let code_mask = pe_image.consts.IMAGE_SCN_MEM_EXECUTE | pe_image.consts.IMAGE_SCN_CNT_CODE
+    for i in 0u64..pe.sections.len() {
+        let sec = pe.sections[i]
+        let vsize = sec.virtual_size.to_u64()
+        let va = sec.rva.to_u64()
         if immutable {
-            let raw_size = std.bytes.load_u32_le(image, e + 16).to_u64()
-            let mapped = std.num.max(vsize, raw_size)
+            let mapped = std.num.max(vsize, sec.raw_size.to_u64())
             let ext_end = std.num.min(std.u64.saturating_add(va, mapped), size)
             if va < ext_end {
                 extents.push((va, ext_end))
             }
         }
-        let ch = std.bytes.load_u32_le(image, e + 36)
+        let ch = sec.characteristics
         if immutable && (ch & req_mask) != req_val {
             continue
         }
-        if (ch & (PE_SCN_MEM_EXECUTE | PE_SCN_CNT_CODE)) == 0u32 || vsize == 0 {
+        if (ch & code_mask) == 0u32 || vsize == 0 {
             continue
         }
         let end = std.num.min(std.u64.saturating_add(va, vsize), size)
@@ -125,27 +96,28 @@ pub fn region_text(image: [u8], aot_opt: bool) -> Vec<(u64, u64)> {
     if aot_opt { code_sections(image, true) } else { [] }
 }
 
-priv fn private_section_floor(image: [u8], opt: u64, table: u64, table_end: u64) -> Option<u64> {
-    if table < opt || table - opt < 112 { return .None }
+priv fn private_section_floor(image: [u8], pe: pe_image.Pe) -> Option<u64> {
     let size = image.len()
-    let headers = std.bytes.load_u32_le(image, opt + 60).to_u64()
+    let nt = std.bytes.load_u32_le(image, 0x3C).to_u64()
+    let opt = nt + 24
+    let size_of_opt = std.bytes.load_u16_le(image, nt + 20).to_u64()
+    if size_of_opt < 112 { return .None }
+    let table_end = opt + size_of_opt + pe.sections.len() * pe_image.consts.IMAGE_SIZEOF_SECTION_HEADER
+    let headers = pe.headers.size_of_headers.to_u64()
     let dirs = std.bytes.load_u32_le(image, opt + 108).to_u64()
-    if headers < table_end || headers > size || dirs > (table - opt - 112) / 8 {
+    if headers < table_end || headers > size || dirs > (size_of_opt - 112) / 8 {
         return .None
     }
-    if dirs > 10 {
-        let cfg = opt + 112 + 10 * 8
-        let rva = std.bytes.load_u32_le(image, cfg).to_u64()
-        let len = std.bytes.load_u32_le(image, cfg + 4).to_u64()
+    if dirs > pe_image.consts.IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG {
+        let cfg = pe.headers.dir(pe_image.consts.IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)
+        let rva = cfg.rva.to_u64()
+        let len = cfg.size.to_u64()
         if rva != 0 || len != 0 {
             if rva == 0 || len < 4 || rva > size || len > size - rva { return .None }
             let used = std.bytes.load_u32_le(image, rva).to_u64()
             if used < 4 || used > len { return .None }
             if used > 0x100 {
-                if used < 0x108
-                    || std.bytes.load_u32_le(image, rva + 0x100) != 0u32
-                    || std.bytes.load_u32_le(image, rva + 0x104) != 0u32
-                {
+                if used < 0x108 || std.bytes.load_u64_le(image, rva + 0x100) != 0u64 {
                     return .None
                 }
             }
@@ -156,22 +128,27 @@ priv fn private_section_floor(image: [u8], opt: u64, table: u64, table_end: u64)
 
 priv fn initialized_sections(image: [u8], private_only: bool) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
-    let .Some((opt, nsec, table, table_end)) = parse_section_table(image) else { return out }
+    let .Some(pe) = parse_mapped_pe(image) else { return out }
     let size = image.len()
     let floor = if private_only {
-        let .Some(f) = private_section_floor(image, opt, table, table_end) else { return out }
+        let .Some(f) = private_section_floor(image, pe) else { return out }
         f
     } else {
         PE_MIN_HEADER_BYTES
     }
-    let bad_mask = PE_SCN_MEM_EXECUTE | PE_SCN_CNT_CODE | PE_SCN_MEM_DISCARDABLE
-    let rw_init = PE_SCN_MEM_READ | PE_SCN_MEM_WRITE | PE_SCN_CNT_INIT_DATA
-    for i in 0u64..nsec {
-        let e = table + i * PE_SECTION_BYTES
-        let vsize = std.bytes.load_u32_le(image, e + 8).to_u64()
-        let va = std.bytes.load_u32_le(image, e + 12).to_u64()
-        let ch = std.bytes.load_u32_le(image, e + 36)
-        if (ch & bad_mask) != 0u32 || (ch & PE_SCN_CNT_INIT_DATA) == 0u32 || vsize == 0 {
+    let bad_mask = pe_image.consts.IMAGE_SCN_MEM_EXECUTE
+        | pe_image.consts.IMAGE_SCN_CNT_CODE
+        | pe_image.consts.IMAGE_SCN_MEM_DISCARDABLE
+    let init_flag = pe_image.consts.IMAGE_SCN_CNT_INITIALIZED_DATA
+    let rw_init = pe_image.consts.IMAGE_SCN_MEM_READ
+        | pe_image.consts.IMAGE_SCN_MEM_WRITE
+        | init_flag
+    for i in 0u64..pe.sections.len() {
+        let sec = pe.sections[i]
+        let vsize = sec.virtual_size.to_u64()
+        let va = sec.rva.to_u64()
+        let ch = sec.characteristics
+        if (ch & bad_mask) != 0u32 || (ch & init_flag) == 0u32 || vsize == 0 {
             continue
         }
         if private_only {

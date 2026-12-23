@@ -632,6 +632,7 @@ pub fn Inflater.step(
     check_handle(i.raw)?
     let in_len = clamp_u32(input.len())
     let out_len = clamp_u32(output.len())
+    let eff_flush = if in_len.to_u64() < input.len() { Flush.NoFlush.to_i32() } else { flush.to_i32() }
     let consumed: u32 = 0
     let written: u32 = 0
     let adler: u32 = 0
@@ -639,7 +640,7 @@ pub fn Inflater.step(
         i.raw,
         input, in_len, mut consumed,
         mut output, out_len, mut written,
-        flush.to_i32(), mut adler
+        eff_flush, mut adler
     )
     map_step_result(rc, consumed, written, adler)?
 }
@@ -669,10 +670,7 @@ pub fn Inflater.release(move i: Inflater) needs { Zlib } {
 // One-shot streaming helpers
 // ---------------------------------------------------------------------------
 
-/// Compress all of `src` using the given `level` and `window_bits`.
-pub fn deflate_all(src: [u8], level: i32, window_bits: i32) -> Vec<u8> needs { Zlib } fails { ZlibError } {
-    let def = Deflater.new(level, window_bits)?
-    defer def.close()?
+priv fn deflate_all_loop(mut def: Deflater, src: [u8]) -> Vec<u8> needs { Zlib } fails { ZlibError } {
     let out = std.bytes.Bytes.new()
     let scratch = std.bytes.Bytes.zeroed(STREAM_SCRATCH_LEN)
     let in_off: u64 = 0
@@ -697,6 +695,22 @@ pub fn deflate_all(src: [u8], level: i32, window_bits: i32) -> Vec<u8> needs { Z
         }
     }
     std.bytes.Bytes.into_vec(move out)
+}
+
+/// Compress all of `src` using the given `level` and `window_bits`.
+pub fn deflate_all(src: [u8], level: i32, window_bits: i32) -> Vec<u8> needs { Zlib } fails { ZlibError } {
+    let def = Deflater.new(level, window_bits)?
+    let out = match (try deflate_all_loop(mut def, src)) {
+        .Ok(v) => v
+        .Err(e) => {
+            // Release without propagating deflateEnd's Z_DATA_ERROR so the original
+            // streaming failure is never masked.
+            def.release()
+            fail e
+        }
+    }
+    def.close()?
+    out
 }
 
 /// Decompress `src` into a fixed-size destination slice `dst`, returning the

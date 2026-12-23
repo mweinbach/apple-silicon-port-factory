@@ -11,6 +11,15 @@ priv fn assert_err<T>(res: Result<T, MemError>, expected: MemError) needs { std.
 // Callbacks used by thread, TLS, anchor, call-frame, bridge, and signal tests
 // ---------------------------------------------------------------------------
 
+@c_fn("aspf_thr_test_altstack_worker")
+priv fn test_altstack_worker(out_addr: u64) needs { GuestMemSys } {
+    let rc1 = GuestMemSys.thr_install_altstack(65_536)
+    let rc2 = GuestMemSys.thr_install_altstack(65_536)
+    let rc3 = GuestMemSys.thr_install_altstack(131_072)
+    GuestMemSys.wr_u64(out_addr, (rc1 | rc2 | rc3).to_u64())
+    GuestMemSys.atomic_store_u64(out_addr + 8, 1, 2)
+}
+
 @c_fn("aspf_thr_test_tls_worker")
 priv fn test_tls_worker(out_addr: u64) needs { GuestMemSys } {
     let before = GuestMemSys.tls_get(3)
@@ -111,6 +120,7 @@ priv fn test_sig_probe(
 }
 
 priv extern service TestCbSyms {
+    @c_symbol("aspf_thr_test_altstack_worker") fn altstack_worker() -> std.ffi.CFn<fn(u64) -> ()>
     @c_symbol("aspf_thr_test_tls_worker") fn tls_worker() -> std.ffi.CFn<fn(u64) -> ()>
     @c_symbol("aspf_thr_test_detached_worker") fn detached_worker() -> std.ffi.CFn<fn(u64) -> ()>
     @c_symbol("aspf_thr_test_misaligned_adder") fn misaligned_adder() -> std.ffi.CFn<fn(u64) -> ()>
@@ -671,6 +681,21 @@ test "guarded probes and signal safe sigaction delivery" {
         assert_err(try probe_ld64(none_page + 5), .Fault)
         sig_install(.None)?
         assert global_load(62)? == 4
+
+        // Worker-thread altstack install, idempotency, resize, and exit destructor cleanup.
+        let abuf = mem + 64
+        wr_u64(abuf, 99)?
+        atomic_store_u64(abuf + 8, 0, .SeqCst)?
+        let ath = thr_spawn(0, false, TestCbSyms.altstack_worker(), abuf)?
+        thr_join(ath)?
+        assert atomic_load_u64(abuf + 8, .Acquire)? == 1
+        assert rd_u64(abuf)? == 0
+
+        // check_rc handles i32.MIN without trapping on negation overflow.
+        check_rc(0)?
+        assert_err(try check_rc(-2), .Os { code: 2 })
+        assert_err(try check_rc(5), .Os { code: 5 })
+        assert_err(try check_rc(std.i32.MIN), .Os { code: std.i32.MIN })
 
         vm_free(none_page, ps)?
         vm_free(mem, ps)?

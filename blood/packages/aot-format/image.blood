@@ -218,6 +218,16 @@ priv fn bank_end_in(banks: [u32], end: u64, bi: u64) -> u64 {
     }
 }
 
+priv fn validate_stubs_in(stubs: AotStubOffs) fails { AotError } {
+    let max_words = AOT_STUBS_BYTES / CODE_WORD_BYTES
+    for i in 0u64..STUB_COUNT {
+        let off = stubs.offsets[i]
+        if off != STUB_ABSENT && off.to_u64() >= max_words {
+            fail .OutOfBounds
+        }
+    }
+}
+
 priv fn validate_banks_in(banks: [u32], end: u64) fails { AotError } {
     let n = banks.len()
     if n == 0 {
@@ -317,12 +327,17 @@ pub fn Image.bank_end(img: Image, bank_idx: u64) -> u64 {
 /// Open a new 16-byte-aligned stub bank at the current end of `img.code`, reserving
 /// `AOT_STUBS_BYTES + slab_bytes` of `ARM64_NOP` placeholder words.
 /// `slab_bytes` must be 16-byte aligned; returns the new bank's region byte offset.
+/// Fails with `AotError.InvalidBankLayout` if `img.code` has already been released
+/// via `release_code_heap` (or `decode_for_runtime`) with `code.len() < code_words_len`.
 pub fn Image.start_new_bank(mut img: Image, slab_bytes: u64) -> u64 fails { AotError } {
     if !port_bytes.is_aligned_u64(slab_bytes, 16) {
         fail .InvalidAlignment
     }
+    if img.code.len() < img.code_words_len {
+        fail .InvalidBankLayout
+    }
     let pad_words = (4 - (img.code.len() & 3)) & 3
-    let cur_words = std.num.max(img.code.len() + pad_words, img.code_words_len)
+    let cur_words = img.code.len() + pad_words
     let cur_bytes = try { port_bytes.checked_mul_u64(cur_words, CODE_WORD_BYTES)? } catch { _ => fail .Overflow }
     let bank_off = try { port_bytes.checked_add_u64(AOT_STUBS_BYTES, cur_bytes)? } catch { _ => fail .Overflow }
     if bank_off > std.u32.MAX.to_u64() || (bank_off & 15) != 0 {
@@ -447,6 +462,7 @@ pub fn Image.validate(img: Image) fails { AotError } {
         fail .Overflow
     }
     let banks = img.stub_banks_view()
+    validate_stubs_in(img.stubs)?
     validate_banks_in(banks, end)?
     let nl = img.links.len()
     let nr = img.relocs.len()

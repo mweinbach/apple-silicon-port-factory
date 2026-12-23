@@ -19,6 +19,7 @@
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
+#include <dlfcn.h>
 #include <libkern/OSCacheControl.h>
 #include <sys/ucontext.h>
 #endif
@@ -42,6 +43,7 @@ _Static_assert(_Alignof(aspf_anchor_t) == 16, "aspf_anchor_t align");
 _Static_assert(sizeof(aspf_anchor_t) >= 21u * sizeof(uint64_t), "aspf_anchor_t size");
 
 #if defined(__APPLE__) && defined(__aarch64__)
+_Static_assert(_Alignof(struct __darwin_arm_thread_state64) >= _Alignof(uint64_t), "ss align");
 _Static_assert(offsetof(struct __darwin_arm_thread_state64, __x) == 0, "ss.__x offset");
 _Static_assert(offsetof(struct __darwin_arm_thread_state64, __fp) == 29u * 8u, "ss.__fp offset");
 _Static_assert(offsetof(struct __darwin_arm_thread_state64, __lr) == 30u * 8u, "ss.__lr offset");
@@ -751,6 +753,26 @@ void aspf_asm_set_bridge_dispatch(aspf_bridge_dispatch_fn fn) {
     atomic_store_explicit(&aspf_bridge_dispatch_ptr, (uintptr_t)fn, memory_order_release);
 }
 
+#if defined(__aarch64__) && defined(__APPLE__)
+// Resolved once on first anchor_enter so anchor_jump remains async-signal-safe
+// and links cleanly without AddressSanitizer (Mach-O ld64 rejects unresolved
+// .weak_reference symbols without -undefined dynamic_lookup).
+__attribute__((visibility("hidden"))) _Atomic uintptr_t aspf_asm_asan_no_return_ptr = 0;
+__attribute__((visibility("hidden"))) _Atomic uint32_t  aspf_asm_asan_inited = 0;
+static pthread_once_t g_aspf_asan_once = PTHREAD_ONCE_INIT;
+
+static void aspf_asm_asan_resolve_once(void) {
+    void *sym = dlsym(RTLD_DEFAULT, "__asan_handle_no_return");
+    atomic_store_explicit(&aspf_asm_asan_no_return_ptr, (uintptr_t)sym, memory_order_release);
+    atomic_store_explicit(&aspf_asm_asan_inited, 1u, memory_order_release);
+}
+
+__attribute__((visibility("hidden"))) void aspf_asm_asan_init(void);
+__attribute__((visibility("hidden"))) void aspf_asm_asan_init(void) {
+    (void)pthread_once(&g_aspf_asan_once, aspf_asm_asan_resolve_once);
+}
+#endif
+
 #if !(defined(__aarch64__) && defined(__APPLE__))
 uint64_t aspf_asm_cntvct(void) { return 0; }
 uint64_t aspf_asm_cntvct_ordered(void) { return 0; }
@@ -782,10 +804,10 @@ void    aspf_asm_probe_bounds(uint64_t *out_begin, uint64_t *out_end) {
     if (out_begin != NULL) *out_begin = 0;
     if (out_end != NULL) *out_end = 0;
 }
-int32_t aspf_asm_probe_ld8 (uint64_t addr, uint64_t *out_val) { *out_val = aspf_mem_rd_u8(addr); return 0; }
-int32_t aspf_asm_probe_ld16(uint64_t addr, uint64_t *out_val) { *out_val = aspf_mem_rd_u16(addr); return 0; }
-int32_t aspf_asm_probe_ld32(uint64_t addr, uint64_t *out_val) { *out_val = aspf_mem_rd_u32(addr); return 0; }
-int32_t aspf_asm_probe_ld64(uint64_t addr, uint64_t *out_val) { *out_val = aspf_mem_rd_u64(addr); return 0; }
+int32_t aspf_asm_probe_ld8 (uint64_t addr, uint64_t *out_val) { uint64_t v = aspf_mem_rd_u8(addr);  if (out_val != NULL) *out_val = v; return 0; }
+int32_t aspf_asm_probe_ld16(uint64_t addr, uint64_t *out_val) { uint64_t v = aspf_mem_rd_u16(addr); if (out_val != NULL) *out_val = v; return 0; }
+int32_t aspf_asm_probe_ld32(uint64_t addr, uint64_t *out_val) { uint64_t v = aspf_mem_rd_u32(addr); if (out_val != NULL) *out_val = v; return 0; }
+int32_t aspf_asm_probe_ld64(uint64_t addr, uint64_t *out_val) { uint64_t v = aspf_mem_rd_u64(addr); if (out_val != NULL) *out_val = v; return 0; }
 void    aspf_asm_caspal128(uint64_t addr, uint64_t *lo, uint64_t *hi, uint64_t rep_lo, uint64_t rep_hi) {
     (void)aspf_mem_atomic_cas_u128(addr, lo, hi, rep_lo, rep_hi);
 }
@@ -800,13 +822,59 @@ void    aspf_asm_caspal128(uint64_t addr, uint64_t *lo, uint64_t *hi, uint64_t r
 #define ASPF_MAX_SIG 64
 #endif
 
-static _Thread_local void  *g_altstack_base = NULL;
-static _Thread_local size_t g_altstack_len  = 0;
+struct aspf_altstack_rec {
+    void *base;
+    size_t len;
+};
+
+static pthread_once_t g_altstack_key_once = PTHREAD_ONCE_INIT;
+static pthread_key_t  g_altstack_key;
+static int            g_altstack_key_rc = 0;
+
+static void aspf_altstack_dtor(void *ptr) {
+    struct aspf_altstack_rec *rec = (struct aspf_altstack_rec *)ptr;
+    if (rec == NULL) {
+        return;
+    }
+    if (rec->base != NULL) {
+        stack_t cur = {0};
+        int cur_rc = sigaltstack(NULL, &cur);
+        if (cur_rc == 0 && (cur.ss_flags & SS_ONSTACK) != 0) {
+            free(rec);
+            return;
+        }
+        if (cur_rc == 0 && cur.ss_sp == rec->base && (cur.ss_flags & SS_DISABLE) == 0) {
+            stack_t dis = {0};
+            dis.ss_flags = SS_DISABLE;
+            (void)sigaltstack(&dis, NULL);
+        }
+        (void)munmap(rec->base, rec->len);
+    }
+    free(rec);
+}
+
+static void aspf_altstack_key_init(void) {
+    g_altstack_key_rc = pthread_key_create(&g_altstack_key, aspf_altstack_dtor);
+}
 
 static pthread_mutex_t       g_sig_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uintptr_t     g_sig_handlers[ASPF_MAX_SIG];
 static struct sigaction      g_sig_prev[ASPF_MAX_SIG];
+// 0 = empty, 1 = g_sig_prev[sig] valid, 2 = restorer copying g_sig_prev[sig].
 static _Atomic uint32_t      g_sig_has_prev[ASPF_MAX_SIG];
+
+static int aspf_sig_block_one(int32_t sig, sigset_t *prev_mask) {
+    sigset_t mask;
+    (void)sigemptyset(&mask);
+    (void)sigaddset(&mask, (int)sig);
+    return pthread_sigmask(SIG_BLOCK, &mask, prev_mask) == 0;
+}
+
+static void aspf_sig_unblock_restore(int masked, const sigset_t *prev_mask) {
+    if (masked) {
+        (void)pthread_sigmask(SIG_SETMASK, prev_mask, NULL);
+    }
+}
 
 static void aspf_sig_trampoline(int sig, siginfo_t *info, void *uctx) {
     if (sig <= 0 || sig >= ASPF_MAX_SIG) {
@@ -823,15 +891,21 @@ static void aspf_sig_trampoline(int sig, siginfo_t *info, void *uctx) {
     uint8_t *ns_regs = NULL;
 
 #if defined(__APPLE__) && defined(__aarch64__)
-    (void)info;
+    int have_far = 0;
     if (uctx != NULL) {
         ucontext_t *uc = (ucontext_t *)uctx;
         if (uc->uc_mcontext != NULL) {
-            fault_addr = uc->uc_mcontext->__es.__far;
             esr = uc->uc_mcontext->__es.__esr;
-            ss_regs = &uc->uc_mcontext->__ss.__x[0];
+            ss_regs = (uint64_t *)&uc->uc_mcontext->__ss;
             ns_regs = (uint8_t *)&uc->uc_mcontext->__ns.__v[0];
+            if (sig == SIGSEGV || sig == SIGBUS) {
+                fault_addr = uc->uc_mcontext->__es.__far;
+                have_far = 1;
+            }
         }
+    }
+    if (!have_far && info != NULL) {
+        fault_addr = (uint64_t)(uintptr_t)info->si_addr;
     }
 #else
     if (info != NULL) {
@@ -843,34 +917,60 @@ static void aspf_sig_trampoline(int sig, siginfo_t *info, void *uctx) {
 }
 
 int32_t aspf_thr_install_altstack(uint64_t bytes) {
+    (void)pthread_once(&g_altstack_key_once, aspf_altstack_key_init);
+    if (g_altstack_key_rc != 0) {
+        return -g_altstack_key_rc;
+    }
     size_t sz = (bytes == 0) ? (2u * 1024u * 1024u) : (size_t)bytes;
-    stack_t cur;
-    if (sigaltstack(NULL, &cur) == 0 && (cur.ss_flags & SS_ONSTACK) != 0) {
+    stack_t cur = {0};
+    if (sigaltstack(NULL, &cur) != 0) {
+        return -errno;
+    }
+    if ((cur.ss_flags & SS_ONSTACK) != 0) {
         return -EPERM;
     }
-    if (g_altstack_base != NULL && g_altstack_len >= sz &&
-        cur.ss_sp == g_altstack_base && (cur.ss_flags & SS_DISABLE) == 0) {
+    struct aspf_altstack_rec *rec = (struct aspf_altstack_rec *)pthread_getspecific(g_altstack_key);
+    if (rec != NULL && rec->base != NULL && rec->len >= sz &&
+        cur.ss_sp == rec->base && (cur.ss_flags & SS_DISABLE) == 0) {
         return 0;
     }
     void *mem = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (mem == MAP_FAILED) {
         return -errno;
     }
-    stack_t ss;
-    memset(&ss, 0, sizeof(ss));
+    int created_rec = 0;
+    if (rec == NULL) {
+        rec = (struct aspf_altstack_rec *)calloc(1u, sizeof(*rec));
+        if (rec == NULL) {
+            (void)munmap(mem, sz);
+            return -ENOMEM;
+        }
+        int krc = pthread_setspecific(g_altstack_key, rec);
+        if (krc != 0) {
+            free(rec);
+            (void)munmap(mem, sz);
+            return -krc;
+        }
+        created_rec = 1;
+    }
+    stack_t ss = {0};
     ss.ss_sp = mem;
     ss.ss_size = sz;
     ss.ss_flags = 0;
     if (sigaltstack(&ss, NULL) != 0) {
         int err = errno;
+        if (created_rec) {
+            (void)pthread_setspecific(g_altstack_key, NULL);
+            free(rec);
+        }
         (void)munmap(mem, sz);
         return -err;
     }
-    if (g_altstack_base != NULL) {
-        (void)munmap(g_altstack_base, g_altstack_len);
+    if (rec->base != NULL) {
+        (void)munmap(rec->base, rec->len);
     }
-    g_altstack_base = mem;
-    g_altstack_len = sz;
+    rec->base = mem;
+    rec->len = sz;
     return 0;
 }
 
@@ -888,21 +988,36 @@ static int32_t aspf_sig_restore_one_locked(int32_t sig) {
     if (!aspf_sig_valid(sig)) {
         return -EINVAL;
     }
-    if (atomic_load_explicit(&g_sig_has_prev[sig], memory_order_acquire) != 0) {
-        if (sigaction((int)sig, &g_sig_prev[sig], NULL) != 0) {
-            return -errno;
+    sigset_t prev_mask;
+    int masked = aspf_sig_block_one(sig, &prev_mask);
+    uint32_t expected = 1u;
+    if (atomic_compare_exchange_strong_explicit(
+            &g_sig_has_prev[sig], &expected, 2u,
+            memory_order_acq_rel, memory_order_acquire)) {
+        struct sigaction prev = g_sig_prev[sig];
+        if (sigaction((int)sig, &prev, NULL) != 0) {
+            int err = errno;
+            atomic_store_explicit(&g_sig_has_prev[sig], 1u, memory_order_release);
+            aspf_sig_unblock_restore(masked, &prev_mask);
+            return -err;
         }
         atomic_store_explicit(&g_sig_has_prev[sig], 0u, memory_order_release);
     } else {
+        while (expected == 2u) {
+            expected = atomic_load_explicit(&g_sig_has_prev[sig], memory_order_acquire);
+        }
         struct sigaction dfl;
         memset(&dfl, 0, sizeof(dfl));
         dfl.sa_handler = SIG_DFL;
         (void)sigemptyset(&dfl.sa_mask);
         if (sigaction((int)sig, &dfl, NULL) != 0) {
-            return -errno;
+            int err = errno;
+            aspf_sig_unblock_restore(masked, &prev_mask);
+            return -err;
         }
     }
     atomic_store_explicit(&g_sig_handlers[sig], 0u, memory_order_release);
+    aspf_sig_unblock_restore(masked, &prev_mask);
     return 0;
 }
 
@@ -913,8 +1028,27 @@ static int32_t aspf_sig_install_one_locked(int32_t sig, aspf_sig_handler_fn hand
     if (handler == NULL) {
         return aspf_sig_restore_one_locked(sig);
     }
-    uintptr_t prev_fn = atomic_load_explicit(&g_sig_handlers[sig], memory_order_relaxed);
-    uint32_t had_prev = atomic_load_explicit(&g_sig_has_prev[sig], memory_order_relaxed);
+    sigset_t prev_mask;
+    int masked = aspf_sig_block_one(sig, &prev_mask);
+
+    uint32_t state = atomic_load_explicit(&g_sig_has_prev[sig], memory_order_acquire);
+    while (state == 2u) {
+        state = atomic_load_explicit(&g_sig_has_prev[sig], memory_order_acquire);
+    }
+    uint32_t had_prev = (state == 1u) ? 1u : 0u;
+    uintptr_t prev_fn = atomic_load_explicit(&g_sig_handlers[sig], memory_order_acquire);
+
+    if (!had_prev) {
+        struct sigaction old;
+        memset(&old, 0, sizeof(old));
+        if (sigaction((int)sig, NULL, &old) != 0) {
+            int err = errno;
+            aspf_sig_unblock_restore(masked, &prev_mask);
+            return -err;
+        }
+        g_sig_prev[sig] = old;
+        atomic_store_explicit(&g_sig_has_prev[sig], 1u, memory_order_release);
+    }
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -922,18 +1056,20 @@ static int32_t aspf_sig_install_one_locked(int32_t sig, aspf_sig_handler_fn hand
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
     (void)sigemptyset(&sa.sa_mask);
 
-    struct sigaction old;
-    memset(&old, 0, sizeof(old));
     atomic_store_explicit(&g_sig_handlers[sig], (uintptr_t)handler, memory_order_release);
-    if (sigaction((int)sig, &sa, had_prev ? NULL : &old) != 0) {
+    if (sigaction((int)sig, &sa, NULL) != 0) {
         int err = errno;
         atomic_store_explicit(&g_sig_handlers[sig], prev_fn, memory_order_release);
+        if (!had_prev) {
+            uint32_t expected = 1u;
+            (void)atomic_compare_exchange_strong_explicit(
+                &g_sig_has_prev[sig], &expected, 0u,
+                memory_order_acq_rel, memory_order_acquire);
+        }
+        aspf_sig_unblock_restore(masked, &prev_mask);
         return -err;
     }
-    if (!had_prev) {
-        g_sig_prev[sig] = old;
-        atomic_store_explicit(&g_sig_has_prev[sig], 1u, memory_order_release);
-    }
+    aspf_sig_unblock_restore(masked, &prev_mask);
     return 0;
 }
 
@@ -975,8 +1111,15 @@ void aspf_sig_restore_async(int32_t sig) {
     if (!aspf_sig_valid(sig)) {
         return;
     }
-    if (atomic_load_explicit(&g_sig_has_prev[sig], memory_order_acquire) != 0) {
-        (void)sigaction((int)sig, &g_sig_prev[sig], NULL);
+    sigset_t prev_mask;
+    int masked = aspf_sig_block_one(sig, &prev_mask);
+    uint32_t expected = 1u;
+    if (atomic_compare_exchange_strong_explicit(
+            &g_sig_has_prev[sig], &expected, 2u,
+            memory_order_acq_rel, memory_order_acquire)) {
+        struct sigaction prev = g_sig_prev[sig];
+        atomic_store_explicit(&g_sig_has_prev[sig], 0u, memory_order_release);
+        (void)sigaction((int)sig, &prev, NULL);
     } else {
         struct sigaction dfl;
         memset(&dfl, 0, sizeof(dfl));
@@ -984,6 +1127,8 @@ void aspf_sig_restore_async(int32_t sig) {
         (void)sigemptyset(&dfl.sa_mask);
         (void)sigaction((int)sig, &dfl, NULL);
     }
+    atomic_store_explicit(&g_sig_handlers[sig], 0u, memory_order_release);
+    aspf_sig_unblock_restore(masked, &prev_mask);
 }
 
 int32_t aspf_sig_probe_fixup(uint64_t *ss_regs) {

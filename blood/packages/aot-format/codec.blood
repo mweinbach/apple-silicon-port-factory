@@ -1,6 +1,8 @@
 namespace aot_format
 
-priv const RELOC_FLAGS_ALLOWED_MASK: u32 = 0x7FF
+// Defined bits in the encoded reloc flags word: bit 0 (`bail`) and bits 8..=10
+// (`kind` `0..=RELOC_XINPUT_STATE` plus `RELOC_GOT_FLAG`). Bits 1..=7 and 11..=31 are reserved.
+priv const RELOC_FLAGS_ALLOWED_MASK: u32 = 0x701
 
 /// Result of decoding a `.aot` cache image.
 pub struct DecodedImage {
@@ -247,6 +249,7 @@ priv fn decode_impl(bytes: [u8], copy_code: bool) -> DecodedImage fails { AotErr
     if H128.checksum64(body) != expected_sum {
         fail .BadChecksum
     }
+    validate_stubs_in(stubs)?
 
     let banks = stub_banks.view_of()
     let blocks: Vec<BlockEnt> = Vec.with_capacity(nb)

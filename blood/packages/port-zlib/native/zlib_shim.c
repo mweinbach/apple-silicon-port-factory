@@ -2,6 +2,8 @@
 #include "zlib_shim.h"
 
 #include <limits.h>
+#include <pthread.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <zlib.h>
@@ -11,36 +13,155 @@ enum {
     ASPF_Z_MAGIC_DEFLATE = 0x5A444546u
 };
 
+#define ASPF_Z_FREE_END UINT32_MAX
+
 typedef struct {
     uint32_t magic;
+    pthread_mutex_t mu;
+    uint32_t refs;
+    uint8_t ended;
     z_stream strm;
     gz_header gz;
     Bytef *gz_name;
     Bytef *gz_comment;
 } aspf_z_stream_t;
 
+typedef struct {
+    aspf_z_stream_t *ptr;
+    uint32_t gen;
+    uint32_t next_free;
+} aspf_z_slot_t;
+
 static const uint8_t aspf_z_empty_byte = 0;
 
-static aspf_z_stream_t *aspf_z_check(uint64_t handle, uint32_t expected_magic) {
-    if (handle == 0) {
+/*
+ * Generational handle table mapping non-zero `(gen << 32) | idx` (`gen != 0`,
+ * `idx < UINT32_MAX`) to heap-allocated `aspf_z_stream_t *`. Forged, stale,
+ * misaligned, or already-freed handles are rejected without ever dereferencing
+ * raw user integers or relying on dead-store-eliminated magic wipes.
+ *
+ * Lock ordering: `g_z_table_mu` (protects table metadata and `s->refs`) and
+ * `s->mu` (serializes operations on one stream) are never held simultaneously.
+ */
+static pthread_mutex_t g_z_table_mu = PTHREAD_MUTEX_INITIALIZER;
+static aspf_z_slot_t *g_z_slots = NULL;
+static size_t g_z_cap = 0;
+static uint32_t g_z_free_head = ASPF_Z_FREE_END;
+
+static uint64_t aspf_z_table_insert(aspf_z_stream_t *s) {
+    pthread_mutex_lock(&g_z_table_mu);
+    if (g_z_free_head == ASPF_Z_FREE_END) {
+        if (g_z_cap >= (size_t)UINT32_MAX) {
+            pthread_mutex_unlock(&g_z_table_mu);
+            return 0u;
+        }
+        size_t new_cap = (g_z_cap == 0u)
+            ? 16u
+            : ((g_z_cap > (size_t)UINT32_MAX / 2u) ? (size_t)UINT32_MAX : g_z_cap * 2u);
+        if (new_cap > SIZE_MAX / sizeof(aspf_z_slot_t)) {
+            pthread_mutex_unlock(&g_z_table_mu);
+            return 0u;
+        }
+        aspf_z_slot_t *grown = (aspf_z_slot_t *)realloc(g_z_slots, new_cap * sizeof(aspf_z_slot_t));
+        if (grown == NULL) {
+            pthread_mutex_unlock(&g_z_table_mu);
+            return 0u;
+        }
+        for (size_t i = g_z_cap; i < new_cap; ++i) {
+            grown[i].ptr = NULL;
+            grown[i].gen = 1u;
+            grown[i].next_free = (i + 1u < new_cap) ? (uint32_t)(i + 1u) : ASPF_Z_FREE_END;
+        }
+        g_z_slots = grown;
+        g_z_free_head = (uint32_t)g_z_cap;
+        g_z_cap = new_cap;
+    }
+    uint32_t idx = g_z_free_head;
+    g_z_free_head = g_z_slots[idx].next_free;
+    g_z_slots[idx].next_free = ASPF_Z_FREE_END;
+    g_z_slots[idx].ptr = s;
+    uint32_t gen = g_z_slots[idx].gen;
+    if (gen == 0u) {
+        gen = 1u;
+        g_z_slots[idx].gen = gen;
+    }
+    pthread_mutex_unlock(&g_z_table_mu);
+    return ((uint64_t)gen << 32) | (uint64_t)idx;
+}
+
+static void aspf_z_unref(aspf_z_stream_t *s) {
+    pthread_mutex_lock(&g_z_table_mu);
+    uint32_t rem = --s->refs;
+    pthread_mutex_unlock(&g_z_table_mu);
+    if (rem == 0u) {
+        (void)pthread_mutex_destroy(&s->mu);
+        free(s);
+    }
+}
+
+static aspf_z_stream_t *aspf_z_acquire(uint64_t handle, uint32_t expected_magic) {
+    uint32_t gen = (uint32_t)(handle >> 32);
+    uint32_t idx = (uint32_t)(handle & 0xFFFFFFFFu);
+    if (gen == 0u) {
         return NULL;
     }
-    aspf_z_stream_t *s = (aspf_z_stream_t *)(uintptr_t)handle;
-    if (s->magic != expected_magic) {
+    pthread_mutex_lock(&g_z_table_mu);
+    aspf_z_stream_t *s = NULL;
+    if ((size_t)idx < g_z_cap
+        && g_z_slots[idx].gen == gen
+        && g_z_slots[idx].ptr != NULL) {
+        aspf_z_stream_t *cand = g_z_slots[idx].ptr;
+        if ((expected_magic == 0u || cand->magic == expected_magic) && cand->refs < UINT32_MAX) {
+            cand->refs += 1u;
+            s = cand;
+        }
+    }
+    pthread_mutex_unlock(&g_z_table_mu);
+    if (s == NULL) {
+        return NULL;
+    }
+    pthread_mutex_lock(&s->mu);
+    if (s->ended != 0u) {
+        pthread_mutex_unlock(&s->mu);
+        aspf_z_unref(s);
         return NULL;
     }
     return s;
 }
 
-static aspf_z_stream_t *aspf_z_check_any(uint64_t handle) {
-    if (handle == 0) {
+static aspf_z_stream_t *aspf_z_detach(uint64_t handle, uint32_t expected_magic) {
+    uint32_t gen = (uint32_t)(handle >> 32);
+    uint32_t idx = (uint32_t)(handle & 0xFFFFFFFFu);
+    if (gen == 0u) {
         return NULL;
     }
-    aspf_z_stream_t *s = (aspf_z_stream_t *)(uintptr_t)handle;
-    if (s->magic != ASPF_Z_MAGIC_INFLATE && s->magic != ASPF_Z_MAGIC_DEFLATE) {
+    pthread_mutex_lock(&g_z_table_mu);
+    aspf_z_stream_t *s = NULL;
+    if ((size_t)idx < g_z_cap
+        && g_z_slots[idx].gen == gen
+        && g_z_slots[idx].ptr != NULL
+        && (expected_magic == 0u || g_z_slots[idx].ptr->magic == expected_magic)) {
+        s = g_z_slots[idx].ptr;
+        g_z_slots[idx].ptr = NULL;
+        uint32_t next_gen = g_z_slots[idx].gen + 1u;
+        if (next_gen == 0u) {
+            next_gen = 1u;
+        }
+        g_z_slots[idx].gen = next_gen;
+        g_z_slots[idx].next_free = g_z_free_head;
+        g_z_free_head = idx;
+    }
+    pthread_mutex_unlock(&g_z_table_mu);
+    if (s == NULL) {
         return NULL;
     }
+    pthread_mutex_lock(&s->mu);
     return s;
+}
+
+static void aspf_z_release(aspf_z_stream_t *s) {
+    pthread_mutex_unlock(&s->mu);
+    aspf_z_unref(s);
 }
 
 static int aspf_z_dup_cstr(const char *src, Bytef **out_copy) {
@@ -70,7 +191,11 @@ uint64_t aspf_z_compress_bound(uint64_t src_len) {
     if (src_len > (uint64_t)ULONG_MAX) {
         return 0;
     }
-    return (uint64_t)compressBound((uLong)src_len);
+    uLong bound = compressBound((uLong)src_len);
+    if (bound < (uLong)src_len) {
+        return 0;
+    }
+    return (uint64_t)bound;
 }
 
 int32_t aspf_z_compress2(
@@ -119,21 +244,21 @@ int32_t aspf_z_uncompress(
 }
 
 uint32_t aspf_z_crc32(uint32_t crc, const uint8_t *buf, uint32_t len) {
-    if (buf == NULL) {
-        return (uint32_t)crc32(0L, Z_NULL, 0);
-    }
     if (len == 0) {
         return crc;
+    }
+    if (buf == NULL) {
+        return (uint32_t)crc32(0L, Z_NULL, 0);
     }
     return (uint32_t)crc32((uLong)crc, (const Bytef *)buf, (uInt)len);
 }
 
 uint32_t aspf_z_adler32(uint32_t adler, const uint8_t *buf, uint32_t len) {
-    if (buf == NULL) {
-        return (uint32_t)adler32(0L, Z_NULL, 0);
-    }
     if (len == 0) {
         return adler;
+    }
+    if (buf == NULL) {
+        return (uint32_t)adler32(0L, Z_NULL, 0);
     }
     return (uint32_t)adler32((uLong)adler, (const Bytef *)buf, (uInt)len);
 }
@@ -153,44 +278,69 @@ uint64_t aspf_z_inflate_new(int32_t window_bits, int32_t *out_rc) {
         }
         return 0;
     }
-    int rc = inflateInit2(&s->strm, (int)window_bits);
-    if (out_rc != NULL) {
-        *out_rc = (int32_t)rc;
-    }
-    if (rc != Z_OK) {
+    if (pthread_mutex_init(&s->mu, NULL) != 0) {
         free(s);
+        if (out_rc != NULL) {
+            *out_rc = Z_MEM_ERROR;
+        }
+        return 0;
+    }
+    int rc = inflateInit2(&s->strm, (int)window_bits);
+    if (rc != Z_OK) {
+        (void)pthread_mutex_destroy(&s->mu);
+        free(s);
+        if (out_rc != NULL) {
+            *out_rc = (int32_t)rc;
+        }
         return 0;
     }
     s->magic = ASPF_Z_MAGIC_INFLATE;
-    return (uint64_t)(uintptr_t)s;
+    s->refs = 1u;
+    uint64_t handle = aspf_z_table_insert(s);
+    if (handle == 0u) {
+        (void)inflateEnd(&s->strm);
+        (void)pthread_mutex_destroy(&s->mu);
+        free(s);
+        if (out_rc != NULL) {
+            *out_rc = Z_MEM_ERROR;
+        }
+        return 0;
+    }
+    return handle;
 }
 
 int32_t aspf_z_inflate_set_dict(uint64_t strm, const uint8_t *dict, uint32_t len) {
-    aspf_z_stream_t *s = aspf_z_check(strm, ASPF_Z_MAGIC_INFLATE);
+    aspf_z_stream_t *s = aspf_z_acquire(strm, ASPF_Z_MAGIC_INFLATE);
     if (s == NULL) {
         return Z_STREAM_ERROR;
     }
-    if (len > 0 && dict == NULL) {
-        return Z_STREAM_ERROR;
+    int32_t rc = Z_STREAM_ERROR;
+    if (len == 0 || dict != NULL) {
+        const Bytef *ptr = (len == 0) ? (const Bytef *)&aspf_z_empty_byte : (const Bytef *)dict;
+        rc = (int32_t)inflateSetDictionary(&s->strm, ptr, (uInt)len);
     }
-    const Bytef *ptr = (len == 0) ? (const Bytef *)&aspf_z_empty_byte : (const Bytef *)dict;
-    return (int32_t)inflateSetDictionary(&s->strm, ptr, (uInt)len);
+    aspf_z_release(s);
+    return rc;
 }
 
 int32_t aspf_z_inflate_reset(uint64_t strm, int32_t window_bits) {
-    aspf_z_stream_t *s = aspf_z_check(strm, ASPF_Z_MAGIC_INFLATE);
+    aspf_z_stream_t *s = aspf_z_acquire(strm, ASPF_Z_MAGIC_INFLATE);
     if (s == NULL) {
         return Z_STREAM_ERROR;
     }
-    return (int32_t)inflateReset2(&s->strm, (int)window_bits);
+    int32_t rc = (int32_t)inflateReset2(&s->strm, (int)window_bits);
+    aspf_z_release(s);
+    return rc;
 }
 
 int32_t aspf_z_inflate_reset_keep(uint64_t strm) {
-    aspf_z_stream_t *s = aspf_z_check(strm, ASPF_Z_MAGIC_INFLATE);
+    aspf_z_stream_t *s = aspf_z_acquire(strm, ASPF_Z_MAGIC_INFLATE);
     if (s == NULL) {
         return Z_STREAM_ERROR;
     }
-    return (int32_t)inflateReset(&s->strm);
+    int32_t rc = (int32_t)inflateReset(&s->strm);
+    aspf_z_release(s);
+    return rc;
 }
 
 int32_t aspf_z_inflate_step(
@@ -208,11 +358,12 @@ int32_t aspf_z_inflate_step(
     if (out_adler != NULL) {
         *out_adler = 0;
     }
-    aspf_z_stream_t *s = aspf_z_check(strm, ASPF_Z_MAGIC_INFLATE);
+    aspf_z_stream_t *s = aspf_z_acquire(strm, ASPF_Z_MAGIC_INFLATE);
     if (s == NULL) {
         return Z_STREAM_ERROR;
     }
     if ((in_len > 0 && in_buf == NULL) || (out_len > 0 && out_buf == NULL)) {
+        aspf_z_release(s);
         return Z_STREAM_ERROR;
     }
     uint8_t dummy_out = 0;
@@ -236,17 +387,18 @@ int32_t aspf_z_inflate_step(
     s->strm.avail_in = 0;
     s->strm.next_out = Z_NULL;
     s->strm.avail_out = 0;
+    aspf_z_release(s);
     return (int32_t)rc;
 }
 
 int32_t aspf_z_inflate_free(uint64_t strm) {
-    aspf_z_stream_t *s = aspf_z_check(strm, ASPF_Z_MAGIC_INFLATE);
+    aspf_z_stream_t *s = aspf_z_detach(strm, ASPF_Z_MAGIC_INFLATE);
     if (s == NULL) {
         return Z_STREAM_ERROR;
     }
     int rc = inflateEnd(&s->strm);
-    s->magic = 0;
-    free(s);
+    s->ended = 1u;
+    aspf_z_release(s);
     return (int32_t)rc;
 }
 
@@ -264,38 +416,59 @@ uint64_t aspf_z_deflate_new(
         }
         return 0;
     }
+    if (pthread_mutex_init(&s->mu, NULL) != 0) {
+        free(s);
+        if (out_rc != NULL) {
+            *out_rc = Z_MEM_ERROR;
+        }
+        return 0;
+    }
     int rc = deflateInit2(
         &s->strm, (int)level, Z_DEFLATED,
         (int)window_bits, (int)mem_level, (int)strategy
     );
-    if (out_rc != NULL) {
-        *out_rc = (int32_t)rc;
-    }
     if (rc != Z_OK) {
+        (void)pthread_mutex_destroy(&s->mu);
         free(s);
+        if (out_rc != NULL) {
+            *out_rc = (int32_t)rc;
+        }
         return 0;
     }
     s->magic = ASPF_Z_MAGIC_DEFLATE;
-    return (uint64_t)(uintptr_t)s;
+    s->refs = 1u;
+    uint64_t handle = aspf_z_table_insert(s);
+    if (handle == 0u) {
+        (void)deflateEnd(&s->strm);
+        (void)pthread_mutex_destroy(&s->mu);
+        free(s);
+        if (out_rc != NULL) {
+            *out_rc = Z_MEM_ERROR;
+        }
+        return 0;
+    }
+    return handle;
 }
 
 int32_t aspf_z_deflate_set_dict(uint64_t strm, const uint8_t *dict, uint32_t len) {
-    aspf_z_stream_t *s = aspf_z_check(strm, ASPF_Z_MAGIC_DEFLATE);
+    aspf_z_stream_t *s = aspf_z_acquire(strm, ASPF_Z_MAGIC_DEFLATE);
     if (s == NULL) {
         return Z_STREAM_ERROR;
     }
-    if (len > 0 && dict == NULL) {
-        return Z_STREAM_ERROR;
+    int32_t rc = Z_STREAM_ERROR;
+    if (len == 0 || dict != NULL) {
+        const Bytef *ptr = (len == 0) ? (const Bytef *)&aspf_z_empty_byte : (const Bytef *)dict;
+        rc = (int32_t)deflateSetDictionary(&s->strm, ptr, (uInt)len);
     }
-    const Bytef *ptr = (len == 0) ? (const Bytef *)&aspf_z_empty_byte : (const Bytef *)dict;
-    return (int32_t)deflateSetDictionary(&s->strm, ptr, (uInt)len);
+    aspf_z_release(s);
+    return rc;
 }
 
 int32_t aspf_z_deflate_set_gzip_header(
     uint64_t strm, int32_t text, uint32_t mtime, int32_t os,
     const char *name_z, const char *comment_z
 ) {
-    aspf_z_stream_t *s = aspf_z_check(strm, ASPF_Z_MAGIC_DEFLATE);
+    aspf_z_stream_t *s = aspf_z_acquire(strm, ASPF_Z_MAGIC_DEFLATE);
     if (s == NULL) {
         return Z_STREAM_ERROR;
     }
@@ -304,6 +477,7 @@ int32_t aspf_z_deflate_set_gzip_header(
     if (!aspf_z_dup_cstr(name_z, &new_name) || !aspf_z_dup_cstr(comment_z, &new_comment)) {
         free(new_name);
         free(new_comment);
+        aspf_z_release(s);
         return Z_MEM_ERROR;
     }
 
@@ -320,17 +494,19 @@ int32_t aspf_z_deflate_set_gzip_header(
         s->gz = prev_gz;
         free(new_name);
         free(new_comment);
+        aspf_z_release(s);
         return (int32_t)rc;
     }
     free(s->gz_name);
     free(s->gz_comment);
     s->gz_name = new_name;
     s->gz_comment = new_comment;
+    aspf_z_release(s);
     return Z_OK;
 }
 
 int32_t aspf_z_deflate_clear_gzip_header(uint64_t strm) {
-    aspf_z_stream_t *s = aspf_z_check(strm, ASPF_Z_MAGIC_DEFLATE);
+    aspf_z_stream_t *s = aspf_z_acquire(strm, ASPF_Z_MAGIC_DEFLATE);
     if (s == NULL) {
         return Z_STREAM_ERROR;
     }
@@ -338,6 +514,7 @@ int32_t aspf_z_deflate_clear_gzip_header(uint64_t strm) {
     if (rc == Z_OK) {
         aspf_z_clear_gz_owned(s);
     }
+    aspf_z_release(s);
     return (int32_t)rc;
 }
 
@@ -348,11 +525,12 @@ int32_t aspf_z_deflate_params(
     if (out_written != NULL) {
         *out_written = 0;
     }
-    aspf_z_stream_t *s = aspf_z_check(strm, ASPF_Z_MAGIC_DEFLATE);
+    aspf_z_stream_t *s = aspf_z_acquire(strm, ASPF_Z_MAGIC_DEFLATE);
     if (s == NULL) {
         return Z_STREAM_ERROR;
     }
     if (out_len > 0 && out_buf == NULL) {
+        aspf_z_release(s);
         return Z_STREAM_ERROR;
     }
     uint8_t dummy_out = 0;
@@ -370,11 +548,12 @@ int32_t aspf_z_deflate_params(
     s->strm.avail_in = 0;
     s->strm.next_out = Z_NULL;
     s->strm.avail_out = 0;
+    aspf_z_release(s);
     return (int32_t)rc;
 }
 
 int32_t aspf_z_deflate_reset(uint64_t strm) {
-    aspf_z_stream_t *s = aspf_z_check(strm, ASPF_Z_MAGIC_DEFLATE);
+    aspf_z_stream_t *s = aspf_z_acquire(strm, ASPF_Z_MAGIC_DEFLATE);
     if (s == NULL) {
         return Z_STREAM_ERROR;
     }
@@ -382,6 +561,7 @@ int32_t aspf_z_deflate_reset(uint64_t strm) {
     if (rc == Z_OK) {
         aspf_z_clear_gz_owned(s);
     }
+    aspf_z_release(s);
     return (int32_t)rc;
 }
 
@@ -400,11 +580,12 @@ int32_t aspf_z_deflate_step(
     if (out_adler != NULL) {
         *out_adler = 0;
     }
-    aspf_z_stream_t *s = aspf_z_check(strm, ASPF_Z_MAGIC_DEFLATE);
+    aspf_z_stream_t *s = aspf_z_acquire(strm, ASPF_Z_MAGIC_DEFLATE);
     if (s == NULL) {
         return Z_STREAM_ERROR;
     }
     if ((in_len > 0 && in_buf == NULL) || (out_len > 0 && out_buf == NULL)) {
+        aspf_z_release(s);
         return Z_STREAM_ERROR;
     }
     uint8_t dummy_out = 0;
@@ -428,11 +609,12 @@ int32_t aspf_z_deflate_step(
     s->strm.avail_in = 0;
     s->strm.next_out = Z_NULL;
     s->strm.avail_out = 0;
+    aspf_z_release(s);
     return (int32_t)rc;
 }
 
 int32_t aspf_z_deflate_free(uint64_t strm) {
-    aspf_z_stream_t *s = aspf_z_check(strm, ASPF_Z_MAGIC_DEFLATE);
+    aspf_z_stream_t *s = aspf_z_detach(strm, ASPF_Z_MAGIC_DEFLATE);
     if (s == NULL) {
         return Z_STREAM_ERROR;
     }
@@ -440,8 +622,8 @@ int32_t aspf_z_deflate_free(uint64_t strm) {
     // (for example, when freeing a stream before Z_STREAM_END).
     int rc = deflateEnd(&s->strm);
     aspf_z_clear_gz_owned(s);
-    s->magic = 0;
-    free(s);
+    s->ended = 1u;
+    aspf_z_release(s);
     return (int32_t)rc;
 }
 
@@ -460,7 +642,7 @@ int32_t aspf_z_stream_stats(
     if (out_adler != NULL) {
         *out_adler = 0;
     }
-    aspf_z_stream_t *s = aspf_z_check_any(strm);
+    aspf_z_stream_t *s = aspf_z_acquire(strm, 0u);
     if (s == NULL) {
         return Z_STREAM_ERROR;
     }
@@ -473,5 +655,6 @@ int32_t aspf_z_stream_stats(
     if (out_adler != NULL) {
         *out_adler = (uint32_t)s->strm.adler;
     }
+    aspf_z_release(s);
     return Z_OK;
 }

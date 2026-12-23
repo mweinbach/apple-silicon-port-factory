@@ -71,6 +71,14 @@ _aspf_asm_anchor_enter:
     stp d14, d15, [x0, #152]
     stp x29, x30, [sp, #-16]!
     mov x29, sp
+    adrp x9, _aspf_asm_asan_inited@PAGE
+    add x9, x9, _aspf_asm_asan_inited@PAGEOFF
+    ldar w9, [x9]
+    cbnz w9, 1f
+    stp x1, x2, [sp, #-16]!
+    bl _aspf_asm_asan_init
+    ldp x1, x2, [sp], #16
+1:
     mov x0, x2
     blr x1
     ldp x29, x30, [sp], #16
@@ -84,6 +92,24 @@ _aspf_asm_anchor_jump:
     cbnz x1, 1f
     mov x1, #1
 1:
+    // Unpoison abandoned ASan stack frames before restoring the anchor SP.
+    // Resolved once in anchor_enter (0 when running without AddressSanitizer).
+    adrp x9, _aspf_asm_asan_no_return_ptr@PAGE
+    add x9, x9, _aspf_asm_asan_no_return_ptr@PAGEOFF
+    ldar x9, [x9]
+    cbz x9, 2f
+    // x19/x20/x29 are overwritten from the anchor immediately afterward; preserve
+    // (anchor, value) in x19/x20 and establish a clean zero-terminated frame record
+    // in case the caller clobbered x29 before jumping.
+    mov x19, x0
+    mov x20, x1
+    stp xzr, xzr, [sp, #-16]!
+    mov x29, sp
+    blr x9
+    add sp, sp, #16
+    mov x0, x19
+    mov x1, x20
+2:
     ldp x19, x20, [x0, #0]
     ldp x21, x22, [x0, #16]
     ldp x23, x24, [x0, #32]

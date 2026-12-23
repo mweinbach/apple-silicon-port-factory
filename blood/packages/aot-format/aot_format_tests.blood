@@ -617,14 +617,36 @@ test "decode and validate reject bad bank block link and reloc invariants" {
     rel3.relocs[0] = RelocEnt { slot_off: 4096u32, kind: 8u8, bail: false, va: 1, src: 0 }
     assert_aot_err(try decode(encode("m", key, rel3, 0u32)?), .InvalidReloc)
 
-    // Reserved high bits in encoded reloc flags word -> InvalidReloc
-    let raw = encode("m.dll", key, make_oracle_v9_image(key), 0u32)?
+    // Reserved bits in encoded reloc flags word (bits 1..=7 and 11..=31) -> InvalidReloc
+    let bad_fl_bits: [u32; 3] = [0x0002u32, 0x0080u32, 0x0800u32]
     let reloc_fl_off = 177 + BLOCK_RECORD_BYTES + LINK_RECORD_BYTES + 4
-    put_u32(mut raw, reloc_fl_off, 0x0800u32)
-    let raw_len = raw.len()
-    let sum = H128.checksum64(raw.view_of()[0..raw_len - 8])
-    put_u64(mut raw, raw_len - 8, sum)
-    assert_aot_err(try decode(raw), .InvalidReloc)
+    for bit in bad_fl_bits {
+        let raw = encode("m.dll", key, make_oracle_v9_image(key), 0u32)?
+        put_u32(mut raw, reloc_fl_off, bit | (RELOC_XINPUT_STATE.to_u32() << 8))
+        let raw_len = raw.len()
+        let sum = H128.checksum64(raw.view_of()[0..raw_len - 8])
+        put_u64(mut raw, raw_len - 8, sum)
+        assert_aot_err(try decode(raw), .InvalidReloc)
+    }
+
+    // Stub word offsets must lie inside AOT_STUBS_BYTES (or be STUB_ABSENT).
+    let max_stub_word = (AOT_STUBS_BYTES / CODE_WORD_BYTES).to_u32()
+    let stub_ok = make_oracle_v9_image(key)
+    stub_ok.stubs.offsets[0] = max_stub_word - 1u32
+    stub_ok.stubs.offsets[1] = STUB_ABSENT
+    assert stub_ok.is_valid()
+    let _ = decode(encode("m.dll", key, stub_ok, 0u32)?)?
+    let stub_oob = make_oracle_v9_image(key)
+    stub_oob.stubs.offsets[0] = max_stub_word
+    assert_aot_err(try stub_oob.validate(), .OutOfBounds)
+    assert_aot_err(try decode(encode("m.dll", key, stub_oob, 0u32)?), .OutOfBounds)
+
+    // start_new_bank refuses to mutate after release_code_heap drops a non-empty code buffer.
+    let rel_img = make_oracle_v9_image(key)
+    rel_img.release_code_heap()
+    let banks_before = rel_img.stub_banks.len()
+    assert_aot_err(try rel_img.start_new_bank(0), .InvalidBankLayout)
+    assert rel_img.code.is_empty() && rel_img.stub_banks.len() == banks_before
 }
 
 test "block at offset unsorted flag word to off and reloc split" {

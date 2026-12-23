@@ -30,10 +30,13 @@ static void aspf_vt_set_err(int32_t *out_err, int32_t *out_osstatus, int32_t err
 #include <pthread.h>
 
 enum {
-    ASPF_VT_MAGIC_ACTIVE   = 0x56544541u, /* 'VTEA' */
-    ASPF_VT_MAGIC_FINISHED = 0x56544546u, /* 'VTEF' */
-    ASPF_VT_MAGIC_FAILED   = 0x56544558u  /* 'VTEX' */
+    ASPF_VT_STATE_ACTIVE    = 1u,
+    ASPF_VT_STATE_FINISHING = 2u,
+    ASPF_VT_STATE_FINISHED  = 3u,
+    ASPF_VT_STATE_FAILED    = 4u
 };
+
+#define ASPF_VT_FREE_END UINT32_MAX
 
 typedef struct {
     uint64_t offset;
@@ -42,7 +45,10 @@ typedef struct {
 } aspf_vt_frame_meta_t;
 
 typedef struct {
-    uint32_t magic;
+    pthread_mutex_t api_mu;
+    uint32_t refs;
+    uint32_t state;
+    uint8_t destroyed;
     uint32_t src_w;
     uint32_t src_h;
     uint64_t y_bytes;
@@ -72,16 +78,153 @@ typedef struct {
     size_t frame_cap;
 } aspf_vt_encoder_t;
 
-static aspf_vt_encoder_t *aspf_vt_from_handle(uint64_t handle) {
-    if (handle == 0u) {
+typedef struct {
+    aspf_vt_encoder_t *ptr;
+    uint32_t gen;
+    uint32_t next_free;
+} aspf_vt_slot_t;
+
+/*
+ * Generational handle table mapping non-zero `(gen << 32) | idx` (`gen != 0`,
+ * `idx < UINT32_MAX`) to heap-allocated `aspf_vt_encoder_t *`. Forged, stale,
+ * misaligned, or freed handles are rejected without dereferencing raw integers.
+ *
+ * Lock discipline: `g_vt_table_mu` protects only the slot table and `s->refs`
+ * and is never held alongside `s->api_mu`, `s->mu`, or any VideoToolbox call.
+ * `aspf_vt_output_callback` takes only `s->mu`, and session teardown in
+ * finish/destroy runs with zero locks held so callbacks cannot deadlock.
+ */
+static pthread_mutex_t g_vt_table_mu = PTHREAD_MUTEX_INITIALIZER;
+static aspf_vt_slot_t *g_vt_slots = NULL;
+static size_t g_vt_cap = 0u;
+static uint32_t g_vt_free_head = ASPF_VT_FREE_END;
+
+static void aspf_vt_free_encoder(aspf_vt_encoder_t *s) {
+    if (s == NULL) {
+        return;
+    }
+    if (s->session != NULL) {
+        VTCompressionSessionRef session = s->session;
+        s->session = NULL;
+        (void)VTCompressionSessionCompleteFrames(session, kCMTimeInvalid);
+        VTCompressionSessionInvalidate(session);
+        CFRelease(session);
+    }
+    (void)pthread_mutex_destroy(&s->mu);
+    (void)pthread_mutex_destroy(&s->api_mu);
+    free(s->vps);
+    free(s->sps);
+    free(s->pps);
+    free(s->payload);
+    free(s->frames);
+    free(s);
+}
+
+static uint64_t aspf_vt_table_insert(aspf_vt_encoder_t *s) {
+    pthread_mutex_lock(&g_vt_table_mu);
+    if (g_vt_free_head == ASPF_VT_FREE_END) {
+        if (g_vt_cap >= (size_t)UINT32_MAX) {
+            pthread_mutex_unlock(&g_vt_table_mu);
+            return 0u;
+        }
+        size_t new_cap = (g_vt_cap == 0u)
+            ? 16u
+            : ((g_vt_cap > (size_t)UINT32_MAX / 2u) ? (size_t)UINT32_MAX : g_vt_cap * 2u);
+        if (new_cap > SIZE_MAX / sizeof(aspf_vt_slot_t)) {
+            pthread_mutex_unlock(&g_vt_table_mu);
+            return 0u;
+        }
+        aspf_vt_slot_t *grown = (aspf_vt_slot_t *)realloc(g_vt_slots, new_cap * sizeof(aspf_vt_slot_t));
+        if (grown == NULL) {
+            pthread_mutex_unlock(&g_vt_table_mu);
+            return 0u;
+        }
+        for (size_t i = g_vt_cap; i < new_cap; ++i) {
+            grown[i].ptr = NULL;
+            grown[i].gen = 1u;
+            grown[i].next_free = (i + 1u < new_cap) ? (uint32_t)(i + 1u) : ASPF_VT_FREE_END;
+        }
+        g_vt_slots = grown;
+        g_vt_free_head = (uint32_t)g_vt_cap;
+        g_vt_cap = new_cap;
+    }
+    uint32_t idx = g_vt_free_head;
+    g_vt_free_head = g_vt_slots[idx].next_free;
+    g_vt_slots[idx].next_free = ASPF_VT_FREE_END;
+    g_vt_slots[idx].ptr = s;
+    uint32_t gen = g_vt_slots[idx].gen;
+    if (gen == 0u) {
+        gen = 1u;
+        g_vt_slots[idx].gen = gen;
+    }
+    pthread_mutex_unlock(&g_vt_table_mu);
+    return ((uint64_t)gen << 32) | (uint64_t)idx;
+}
+
+static void aspf_vt_unref(aspf_vt_encoder_t *s) {
+    pthread_mutex_lock(&g_vt_table_mu);
+    uint32_t rem = --s->refs;
+    pthread_mutex_unlock(&g_vt_table_mu);
+    if (rem == 0u) {
+        aspf_vt_free_encoder(s);
+    }
+}
+
+static aspf_vt_encoder_t *aspf_vt_acquire(uint64_t handle) {
+    uint32_t gen = (uint32_t)(handle >> 32);
+    uint32_t idx = (uint32_t)(handle & 0xFFFFFFFFu);
+    if (gen == 0u) {
         return NULL;
     }
-    aspf_vt_encoder_t *s = (aspf_vt_encoder_t *)(uintptr_t)handle;
-    if (s->magic != ASPF_VT_MAGIC_ACTIVE
-        && s->magic != ASPF_VT_MAGIC_FINISHED
-        && s->magic != ASPF_VT_MAGIC_FAILED) {
+    pthread_mutex_lock(&g_vt_table_mu);
+    aspf_vt_encoder_t *s = NULL;
+    if ((size_t)idx < g_vt_cap
+        && g_vt_slots[idx].gen == gen
+        && g_vt_slots[idx].ptr != NULL
+        && g_vt_slots[idx].ptr->refs < UINT32_MAX) {
+        s = g_vt_slots[idx].ptr;
+        s->refs += 1u;
+    }
+    pthread_mutex_unlock(&g_vt_table_mu);
+    if (s == NULL) {
         return NULL;
     }
+    pthread_mutex_lock(&s->api_mu);
+    if (s->destroyed != 0u) {
+        pthread_mutex_unlock(&s->api_mu);
+        aspf_vt_unref(s);
+        return NULL;
+    }
+    return s;
+}
+
+static void aspf_vt_release(aspf_vt_encoder_t *s) {
+    pthread_mutex_unlock(&s->api_mu);
+    aspf_vt_unref(s);
+}
+
+static aspf_vt_encoder_t *aspf_vt_detach(uint64_t handle) {
+    uint32_t gen = (uint32_t)(handle >> 32);
+    uint32_t idx = (uint32_t)(handle & 0xFFFFFFFFu);
+    if (gen == 0u) {
+        return NULL;
+    }
+    pthread_mutex_lock(&g_vt_table_mu);
+    aspf_vt_encoder_t *s = NULL;
+    if ((size_t)idx < g_vt_cap
+        && g_vt_slots[idx].gen == gen
+        && g_vt_slots[idx].ptr != NULL) {
+        s = g_vt_slots[idx].ptr;
+        g_vt_slots[idx].ptr = NULL;
+        uint32_t next_gen = g_vt_slots[idx].gen + 1u;
+        if (next_gen == 0u) {
+            next_gen = 1u;
+        }
+        g_vt_slots[idx].gen = next_gen;
+        g_vt_slots[idx].next_free = g_vt_free_head;
+        g_vt_free_head = idx;
+    }
+    pthread_mutex_unlock(&g_vt_table_mu);
     return s;
 }
 
@@ -446,13 +589,21 @@ uint64_t aspf_vt_hevc_create(
         aspf_vt_set_err(out_err, out_osstatus, ASPF_VT_ERR_MUTEX_INIT, (int32_t)mrc);
         return 0u;
     }
+    int amrc = pthread_mutex_init(&s->api_mu, NULL);
+    if (amrc != 0) {
+        (void)pthread_mutex_destroy(&s->mu);
+        free(s);
+        aspf_vt_set_err(out_err, out_osstatus, ASPF_VT_ERR_MUTEX_INIT, (int32_t)amrc);
+        return 0u;
+    }
 
     uint32_t safe_fps_num = (fps_num < 1u) ? 1u : fps_num;
     uint32_t safe_fps_den = (fps_den < 1u) ? 1u : fps_den;
     int32_t timescale = (safe_fps_num > (uint32_t)INT32_MAX) ? INT32_MAX : (int32_t)safe_fps_num;
     int64_t step = (int64_t)safe_fps_den;
 
-    s->magic = ASPF_VT_MAGIC_ACTIVE;
+    s->refs = 1u;
+    s->state = ASPF_VT_STATE_ACTIVE;
     s->src_w = src_w;
     s->src_h = src_h;
     s->y_bytes = y_bytes;
@@ -479,7 +630,7 @@ uint64_t aspf_vt_hevc_create(
             &kCFTypeDictionaryValueCallBacks
         );
         if (encoder_spec == NULL) {
-            aspf_vt_hevc_destroy((uint64_t)(uintptr_t)s);
+            aspf_vt_free_encoder(s);
             aspf_vt_set_err(out_err, out_osstatus, ASPF_VT_ERR_OOM, 0);
             return 0u;
         }
@@ -508,7 +659,7 @@ uint64_t aspf_vt_hevc_create(
             VTCompressionSessionInvalidate(raw_session);
             CFRelease(raw_session);
         }
-        aspf_vt_hevc_destroy((uint64_t)(uintptr_t)s);
+        aspf_vt_free_encoder(s);
         aspf_vt_set_err(out_err, out_osstatus, ASPF_VT_ERR_SESSION_CREATE, (int32_t)rc);
         return 0u;
     }
@@ -530,7 +681,7 @@ uint64_t aspf_vt_hevc_create(
         || !aspf_vt_set_i32(s->session, kVTCompressionPropertyKey_MaxKeyFrameInterval, (int32_t)gop, out_err, out_osstatus)
         || !aspf_vt_set_i32(s->session, kVTCompressionPropertyKey_AverageBitRate, (int32_t)bps64, out_err, out_osstatus)
         || !aspf_vt_set_f64(s->session, kVTCompressionPropertyKey_ExpectedFrameRate, fps, out_err, out_osstatus)) {
-        aspf_vt_hevc_destroy((uint64_t)(uintptr_t)s);
+        aspf_vt_free_encoder(s);
         return 0u;
     }
 
@@ -546,7 +697,7 @@ uint64_t aspf_vt_hevc_create(
             &kCFTypeDictionaryValueCallBacks
         );
         if (dict == NULL) {
-            aspf_vt_hevc_destroy((uint64_t)(uintptr_t)s);
+            aspf_vt_free_encoder(s);
             aspf_vt_set_err(out_err, out_osstatus, ASPF_VT_ERR_OOM, 0);
             return 0u;
         }
@@ -555,23 +706,29 @@ uint64_t aspf_vt_hevc_create(
         );
         CFRelease(dict);
         if (!ok) {
-            aspf_vt_hevc_destroy((uint64_t)(uintptr_t)s);
+            aspf_vt_free_encoder(s);
             return 0u;
         }
     }
 
     OSStatus prep = VTCompressionSessionPrepareToEncodeFrames(s->session);
     if (prep != noErr) {
-        aspf_vt_hevc_destroy((uint64_t)(uintptr_t)s);
+        aspf_vt_free_encoder(s);
         aspf_vt_set_err(out_err, out_osstatus, ASPF_VT_ERR_PREPARE_FAILED, (int32_t)prep);
         return 0u;
     }
 
-    return (uint64_t)(uintptr_t)s;
+    uint64_t handle = aspf_vt_table_insert(s);
+    if (handle == 0u) {
+        aspf_vt_free_encoder(s);
+        aspf_vt_set_err(out_err, out_osstatus, ASPF_VT_ERR_OOM, 0);
+        return 0u;
+    }
+    return handle;
 }
 
-int32_t aspf_vt_hevc_encode_planes(
-    uint64_t handle,
+static int32_t aspf_vt_encode_planes_locked(
+    aspf_vt_encoder_t *s,
     const uint8_t *y_plane,
     uint64_t y_len,
     const uint8_t *cb_plane,
@@ -580,14 +737,7 @@ int32_t aspf_vt_hevc_encode_planes(
     uint64_t cr_len,
     int32_t *out_osstatus
 ) {
-    if (out_osstatus != NULL) {
-        *out_osstatus = 0;
-    }
-    aspf_vt_encoder_t *s = aspf_vt_from_handle(handle);
-    if (s == NULL) {
-        return ASPF_VT_ERR_INVALID_HANDLE;
-    }
-    if (s->magic != ASPF_VT_MAGIC_ACTIVE || s->session == NULL) {
+    if (s->state != ASPF_VT_STATE_ACTIVE || s->session == NULL) {
         return ASPF_VT_ERR_INVALID_STATE;
     }
     if (y_len != s->y_bytes) {
@@ -668,6 +818,30 @@ int32_t aspf_vt_hevc_encode_planes(
     return ASPF_VT_OK;
 }
 
+int32_t aspf_vt_hevc_encode_planes(
+    uint64_t handle,
+    const uint8_t *y_plane,
+    uint64_t y_len,
+    const uint8_t *cb_plane,
+    uint64_t cb_len,
+    const uint8_t *cr_plane,
+    uint64_t cr_len,
+    int32_t *out_osstatus
+) {
+    if (out_osstatus != NULL) {
+        *out_osstatus = 0;
+    }
+    aspf_vt_encoder_t *s = aspf_vt_acquire(handle);
+    if (s == NULL) {
+        return ASPF_VT_ERR_INVALID_HANDLE;
+    }
+    int32_t rc = aspf_vt_encode_planes_locked(
+        s, y_plane, y_len, cb_plane, cb_len, cr_plane, cr_len, out_osstatus
+    );
+    aspf_vt_release(s);
+    return rc;
+}
+
 int32_t aspf_vt_hevc_encode_frame(
     uint64_t handle,
     const uint8_t *yuv420p,
@@ -677,25 +851,27 @@ int32_t aspf_vt_hevc_encode_frame(
     if (out_osstatus != NULL) {
         *out_osstatus = 0;
     }
-    aspf_vt_encoder_t *s = aspf_vt_from_handle(handle);
+    aspf_vt_encoder_t *s = aspf_vt_acquire(handle);
     if (s == NULL) {
         return ASPF_VT_ERR_INVALID_HANDLE;
     }
-    if (s->magic != ASPF_VT_MAGIC_ACTIVE || s->session == NULL) {
-        return ASPF_VT_ERR_INVALID_STATE;
+    int32_t rc = ASPF_VT_OK;
+    if (s->state != ASPF_VT_STATE_ACTIVE || s->session == NULL) {
+        rc = ASPF_VT_ERR_INVALID_STATE;
+    } else if (yuv_len != s->expected_frame_bytes) {
+        rc = ASPF_VT_ERR_INVALID_FRAME_SIZE;
+    } else if (yuv420p == NULL) {
+        rc = ASPF_VT_ERR_INVALID_ARG;
+    } else {
+        const uint8_t *y_ptr = yuv420p;
+        const uint8_t *cb_ptr = yuv420p + (size_t)s->y_bytes;
+        const uint8_t *cr_ptr = cb_ptr + (size_t)s->uv_bytes;
+        rc = aspf_vt_encode_planes_locked(
+            s, y_ptr, s->y_bytes, cb_ptr, s->uv_bytes, cr_ptr, s->uv_bytes, out_osstatus
+        );
     }
-    if (yuv_len != s->expected_frame_bytes) {
-        return ASPF_VT_ERR_INVALID_FRAME_SIZE;
-    }
-    if (yuv420p == NULL) {
-        return ASPF_VT_ERR_INVALID_ARG;
-    }
-    const uint8_t *y_ptr = yuv420p;
-    const uint8_t *cb_ptr = yuv420p + (size_t)s->y_bytes;
-    const uint8_t *cr_ptr = cb_ptr + (size_t)s->uv_bytes;
-    return aspf_vt_hevc_encode_planes(
-        handle, y_ptr, s->y_bytes, cb_ptr, s->uv_bytes, cr_ptr, s->uv_bytes, out_osstatus
-    );
+    aspf_vt_release(s);
+    return rc;
 }
 
 int32_t aspf_vt_hevc_finish(
@@ -712,20 +888,25 @@ int32_t aspf_vt_hevc_finish(
     if (out_pps_len != NULL) { *out_pps_len = 0u; }
     if (out_osstatus != NULL) { *out_osstatus = 0; }
 
-    aspf_vt_encoder_t *s = aspf_vt_from_handle(handle);
+    aspf_vt_encoder_t *s = aspf_vt_acquire(handle);
     if (s == NULL) {
         return ASPF_VT_ERR_INVALID_HANDLE;
     }
-    if (s->magic != ASPF_VT_MAGIC_ACTIVE || s->session == NULL) {
+    if (s->state != ASPF_VT_STATE_ACTIVE || s->session == NULL) {
+        aspf_vt_release(s);
         return ASPF_VT_ERR_INVALID_STATE;
     }
 
     VTCompressionSessionRef session = s->session;
     s->session = NULL;
+    s->state = ASPF_VT_STATE_FINISHING;
+    pthread_mutex_unlock(&s->api_mu);
+
     OSStatus complete_rc = VTCompressionSessionCompleteFrames(session, kCMTimeInvalid);
     VTCompressionSessionInvalidate(session);
     CFRelease(session);
 
+    pthread_mutex_lock(&s->api_mu);
     pthread_mutex_lock(&s->mu);
     int32_t cb_err = s->cb_err;
     int32_t cb_osstatus = s->cb_osstatus;
@@ -735,39 +916,37 @@ int32_t aspf_vt_hevc_finish(
     uint32_t pps_len = s->pps_len;
     pthread_mutex_unlock(&s->mu);
 
+    int32_t status = ASPF_VT_OK;
     if (complete_rc != noErr) {
-        s->magic = ASPF_VT_MAGIC_FAILED;
+        s->state = ASPF_VT_STATE_FAILED;
         if (out_osstatus != NULL) {
             *out_osstatus = (int32_t)complete_rc;
         }
-        return ASPF_VT_ERR_COMPLETE_FAILED;
-    }
-    if (cb_err != ASPF_VT_OK) {
-        s->magic = ASPF_VT_MAGIC_FAILED;
+        status = ASPF_VT_ERR_COMPLETE_FAILED;
+    } else if (cb_err != ASPF_VT_OK) {
+        s->state = ASPF_VT_STATE_FAILED;
         if (out_osstatus != NULL) {
             *out_osstatus = cb_osstatus;
         }
-        return cb_err;
+        status = cb_err;
+    } else if (frame_count == 0u) {
+        s->state = ASPF_VT_STATE_FAILED;
+        status = ASPF_VT_ERR_EMPTY_STREAM;
+    } else if (frame_count > (size_t)UINT32_MAX) {
+        s->state = ASPF_VT_STATE_FAILED;
+        status = ASPF_VT_ERR_OVERFLOW;
+    } else if (vps_len == 0u || sps_len == 0u || pps_len == 0u) {
+        s->state = ASPF_VT_STATE_FAILED;
+        status = ASPF_VT_ERR_MISSING_PARAM_SETS;
+    } else {
+        s->state = ASPF_VT_STATE_FINISHED;
+        if (out_frame_count != NULL) { *out_frame_count = (uint32_t)frame_count; }
+        if (out_vps_len != NULL) { *out_vps_len = vps_len; }
+        if (out_sps_len != NULL) { *out_sps_len = sps_len; }
+        if (out_pps_len != NULL) { *out_pps_len = pps_len; }
     }
-    if (frame_count == 0u) {
-        s->magic = ASPF_VT_MAGIC_FAILED;
-        return ASPF_VT_ERR_EMPTY_STREAM;
-    }
-    if (frame_count > (size_t)UINT32_MAX) {
-        s->magic = ASPF_VT_MAGIC_FAILED;
-        return ASPF_VT_ERR_OVERFLOW;
-    }
-    if (vps_len == 0u || sps_len == 0u || pps_len == 0u) {
-        s->magic = ASPF_VT_MAGIC_FAILED;
-        return ASPF_VT_ERR_MISSING_PARAM_SETS;
-    }
-
-    s->magic = ASPF_VT_MAGIC_FINISHED;
-    if (out_frame_count != NULL) { *out_frame_count = (uint32_t)frame_count; }
-    if (out_vps_len != NULL) { *out_vps_len = vps_len; }
-    if (out_sps_len != NULL) { *out_sps_len = sps_len; }
-    if (out_pps_len != NULL) { *out_pps_len = pps_len; }
-    return ASPF_VT_OK;
+    aspf_vt_release(s);
+    return status;
 }
 
 int32_t aspf_vt_hevc_copy_param_sets(
@@ -779,23 +958,24 @@ int32_t aspf_vt_hevc_copy_param_sets(
     uint8_t *pps_dst,
     uint32_t pps_len
 ) {
-    aspf_vt_encoder_t *s = aspf_vt_from_handle(handle);
+    aspf_vt_encoder_t *s = aspf_vt_acquire(handle);
     if (s == NULL) {
         return ASPF_VT_ERR_INVALID_HANDLE;
     }
-    if (s->magic != ASPF_VT_MAGIC_FINISHED) {
-        return ASPF_VT_ERR_INVALID_STATE;
+    int32_t rc = ASPF_VT_OK;
+    if (s->state != ASPF_VT_STATE_FINISHED) {
+        rc = ASPF_VT_ERR_INVALID_STATE;
+    } else if (vps_len != s->vps_len || sps_len != s->sps_len || pps_len != s->pps_len) {
+        rc = ASPF_VT_ERR_BUFFER_SIZE_MISMATCH;
+    } else if (vps_dst == NULL || sps_dst == NULL || pps_dst == NULL) {
+        rc = ASPF_VT_ERR_INVALID_ARG;
+    } else {
+        memcpy(vps_dst, s->vps, (size_t)s->vps_len);
+        memcpy(sps_dst, s->sps, (size_t)s->sps_len);
+        memcpy(pps_dst, s->pps, (size_t)s->pps_len);
     }
-    if (vps_len != s->vps_len || sps_len != s->sps_len || pps_len != s->pps_len) {
-        return ASPF_VT_ERR_BUFFER_SIZE_MISMATCH;
-    }
-    if (vps_dst == NULL || sps_dst == NULL || pps_dst == NULL) {
-        return ASPF_VT_ERR_INVALID_ARG;
-    }
-    memcpy(vps_dst, s->vps, (size_t)s->vps_len);
-    memcpy(sps_dst, s->sps, (size_t)s->sps_len);
-    memcpy(pps_dst, s->pps, (size_t)s->pps_len);
-    return ASPF_VT_OK;
+    aspf_vt_release(s);
+    return rc;
 }
 
 int32_t aspf_vt_hevc_get_frame_info(
@@ -806,23 +986,25 @@ int32_t aspf_vt_hevc_get_frame_info(
 ) {
     if (out_len != NULL) { *out_len = 0u; }
     if (out_is_keyframe != NULL) { *out_is_keyframe = 0u; }
-    aspf_vt_encoder_t *s = aspf_vt_from_handle(handle);
+    aspf_vt_encoder_t *s = aspf_vt_acquire(handle);
     if (s == NULL) {
         return ASPF_VT_ERR_INVALID_HANDLE;
     }
-    if (s->magic != ASPF_VT_MAGIC_FINISHED) {
-        return ASPF_VT_ERR_INVALID_STATE;
+    int32_t rc = ASPF_VT_OK;
+    if (s->state != ASPF_VT_STATE_FINISHED) {
+        rc = ASPF_VT_ERR_INVALID_STATE;
+    } else if ((size_t)index >= s->frame_count) {
+        rc = ASPF_VT_ERR_INDEX_OUT_OF_RANGE;
+    } else {
+        if (out_len != NULL) {
+            *out_len = s->frames[index].len;
+        }
+        if (out_is_keyframe != NULL) {
+            *out_is_keyframe = (uint32_t)s->frames[index].is_keyframe;
+        }
     }
-    if ((size_t)index >= s->frame_count) {
-        return ASPF_VT_ERR_INDEX_OUT_OF_RANGE;
-    }
-    if (out_len != NULL) {
-        *out_len = s->frames[index].len;
-    }
-    if (out_is_keyframe != NULL) {
-        *out_is_keyframe = (uint32_t)s->frames[index].is_keyframe;
-    }
-    return ASPF_VT_OK;
+    aspf_vt_release(s);
+    return rc;
 }
 
 int32_t aspf_vt_hevc_copy_frame(
@@ -831,49 +1013,49 @@ int32_t aspf_vt_hevc_copy_frame(
     uint8_t *dst,
     uint64_t dst_len
 ) {
-    aspf_vt_encoder_t *s = aspf_vt_from_handle(handle);
+    aspf_vt_encoder_t *s = aspf_vt_acquire(handle);
     if (s == NULL) {
         return ASPF_VT_ERR_INVALID_HANDLE;
     }
-    if (s->magic != ASPF_VT_MAGIC_FINISHED) {
-        return ASPF_VT_ERR_INVALID_STATE;
-    }
-    if ((size_t)index >= s->frame_count) {
-        return ASPF_VT_ERR_INDEX_OUT_OF_RANGE;
-    }
-    aspf_vt_frame_meta_t meta = s->frames[index];
-    if (dst_len != meta.len) {
-        return ASPF_VT_ERR_BUFFER_SIZE_MISMATCH;
-    }
-    if (meta.len > 0u) {
-        if (dst == NULL) {
-            return ASPF_VT_ERR_INVALID_ARG;
+    int32_t rc = ASPF_VT_OK;
+    if (s->state != ASPF_VT_STATE_FINISHED) {
+        rc = ASPF_VT_ERR_INVALID_STATE;
+    } else if ((size_t)index >= s->frame_count) {
+        rc = ASPF_VT_ERR_INDEX_OUT_OF_RANGE;
+    } else {
+        aspf_vt_frame_meta_t meta = s->frames[index];
+        if (dst_len != meta.len) {
+            rc = ASPF_VT_ERR_BUFFER_SIZE_MISMATCH;
+        } else if (meta.len > 0u) {
+            if (dst == NULL) {
+                rc = ASPF_VT_ERR_INVALID_ARG;
+            } else {
+                memcpy(dst, s->payload + (size_t)meta.offset, (size_t)meta.len);
+            }
         }
-        memcpy(dst, s->payload + (size_t)meta.offset, (size_t)meta.len);
     }
-    return ASPF_VT_OK;
+    aspf_vt_release(s);
+    return rc;
 }
 
 void aspf_vt_hevc_destroy(uint64_t handle) {
-    aspf_vt_encoder_t *s = aspf_vt_from_handle(handle);
+    aspf_vt_encoder_t *s = aspf_vt_detach(handle);
     if (s == NULL) {
         return;
     }
-    if (s->session != NULL) {
-        VTCompressionSessionRef session = s->session;
-        s->session = NULL;
+    pthread_mutex_lock(&s->api_mu);
+    VTCompressionSessionRef session = s->session;
+    s->session = NULL;
+    s->state = ASPF_VT_STATE_FAILED;
+    s->destroyed = 1u;
+    pthread_mutex_unlock(&s->api_mu);
+
+    if (session != NULL) {
         (void)VTCompressionSessionCompleteFrames(session, kCMTimeInvalid);
         VTCompressionSessionInvalidate(session);
         CFRelease(session);
     }
-    (void)pthread_mutex_destroy(&s->mu);
-    free(s->vps);
-    free(s->sps);
-    free(s->pps);
-    free(s->payload);
-    free(s->frames);
-    s->magic = 0u;
-    free(s);
+    aspf_vt_unref(s);
 }
 
 #else /* !ASPF_VT_AVAILABLE */

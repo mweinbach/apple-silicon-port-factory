@@ -16,7 +16,7 @@ pub trait ReadAt {
 /// Whole-image write backend for creating or flushing a `CompoundFile`.
 pub trait WriteAll {
     /// Write the full serialized container image starting at byte offset `0`.
-    /// Existing bytes at `0..data.len()` are overwritten; the backend grows if needed.
+    /// Existing contents are replaced; implementations grow or truncate to match `data.len()`.
     fn write_image(mut s: Self, data: [u8]) fails { CfbError }
 
     /// Flush any buffered writes to the underlying sink.
@@ -77,6 +77,8 @@ impl WriteAll for Buffer {
     fn write_image(mut b: Buffer, data: [u8]) fails { CfbError } {
         if data.len() > b.data.len() {
             b.data.resize_u8(data.len(), 0)
+        } else if data.len() < b.data.len() {
+            b.data.truncate(data.len())
         }
         if data.len() > 0 {
             b.data.copy_from_slice(0, data, 0, data.len())

@@ -66,6 +66,7 @@ pub struct CompoundFile<F> {
     priv num_mini_sectors: u64
     priv min_sectors: u64
     priv next_generation: u64
+    priv issuer_id: u64
     priv dirty: bool
 }
 
@@ -92,6 +93,7 @@ pub struct Stream<F> {
 pub struct WriteStream {
     priv entry_id: u64
     priv generation: u64
+    priv issuer_id: u64
 }
 
 // --- Low-level sector and chain helpers ---
@@ -381,12 +383,12 @@ priv fn walk_siblings(
 priv fn build_storage(
     mut ctx: ParseCtx,
     child_root: u32,
-    storage_depth: u64,
+    depth: u64,
 ) -> Vec<u64> fails { CfbError } {
-    if storage_depth >= MAX_TREE_DEPTH { fail .TreeDepthExceeded }
+    if depth >= MAX_TREE_DEPTH { fail .TreeDepthExceeded }
     let children: Vec<u64> = []
     let prev_idx: Option<u64> = .None
-    walk_siblings(mut ctx, child_root, false, 0, mut prev_idx, mut children)?
+    walk_siblings(mut ctx, child_root, false, depth + 1, mut prev_idx, mut children)?
     if !ctx.strict {
         sort_raw_indices(ctx.raw, mut children)
         for i in 1..children.len() {
@@ -412,7 +414,7 @@ priv fn build_storage(
             if ctx.strict && (size != 0 || start_sector != 0) {
                 fail .InvalidDirectoryEntry
             }
-            let sub = build_storage(mut ctx, child, storage_depth + 1)?
+            let sub = build_storage(mut ctx, child, depth + 1)?
             let node = Node {
                 name
                 obj_type
@@ -684,6 +686,7 @@ priv fn open_inner<F: ReadAt>(move inner: F, strict: bool) -> CompoundFile<F> fa
         num_mini_sectors
         min_sectors: num_sectors
         next_generation: 2
+        issuer_id: std.sync.next_unique_id()
         dirty: false
     }
 }
@@ -841,7 +844,7 @@ priv fn create_stream_inner<F>(
             .None => {}
         }
         cf.dirty = true
-        return WriteStream { entry_id: existing, generation: gen }
+        return WriteStream { entry_id: existing, generation: gen, issuer_id: cf.issuer_id }
     }
     let buf: Vec<u8> = []
     if initial.len() > 0 { buf.push_bytes(initial) }
@@ -857,7 +860,7 @@ priv fn create_stream_inner<F>(
     let (id, gen) = alloc_slot(mut cf, move node)?
     add_child_id(mut cf.entries, parent, id)
     cf.dirty = true
-    WriteStream { entry_id: id, generation: gen }
+    WriteStream { entry_id: id, generation: gen, issuer_id: cf.issuer_id }
 }
 
 priv fn append_to_write_stream<F>(
@@ -865,6 +868,7 @@ priv fn append_to_write_stream<F>(
     ws: WriteStream,
     data: [u8],
 ) -> u64 fails { CfbError } {
+    if ws.issuer_id != cf.issuer_id { fail .StaleWriteStream }
     if ws.entry_id >= cf.entries.len() { fail .StaleWriteStream }
     if cf.entries[ws.entry_id].generation != ws.generation { fail .StaleWriteStream }
     let .Some(existing) = cf.entries[ws.entry_id].node else { fail .StaleWriteStream }
@@ -1252,6 +1256,7 @@ pub fn CompoundFile.create_with_version<F: WriteAll>(
         num_mini_sectors: 0
         min_sectors: 0
         next_generation: 2
+        issuer_id: std.sync.next_unique_id()
         dirty: true
     }
     write_serialized(mut cf)?
