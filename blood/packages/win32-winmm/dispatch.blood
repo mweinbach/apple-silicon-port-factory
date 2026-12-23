@@ -1,0 +1,243 @@
+/// Export registry registration and Win64 argument dispatch helpers for `winmm.dll`.
+///
+/// Keeps `win32_winmm` decoupled from `port-runner`'s concrete trampoline table:
+/// - `register_exports` binds the five timer exports on `winmm.dll` using
+///   distinct, non-zero, 16-byte-aligned synthetic `FnPtr` tokens (so synthetic
+///   builtin PE builders never deduplicate distinct exports onto one thunk).
+/// - `register_exports_at` binds the same five exports to a caller-supplied
+///   contiguous `[base, base + 4 * stride]` thunk range (validated atomically).
+/// - `dispatch_winmm`, `dispatch_winmm_id`, `dispatch_winmm_export`, and
+///   `dispatch_winmm_frame` execute the matching operation with Win64 low-32-bit
+///   `UINT` truncation and zero-extended 64-bit return values.
+namespace win32_winmm
+
+/// Canonical DLL module name owning the WinMM timer exports.
+pub const WINMM_DLL: str = "winmm.dll"
+
+/// Number of WinMM timer exports implemented by this package.
+pub const WINMM_EXPORT_COUNT: u64 = 5
+
+/// Exact Win32 export names registered under `winmm.dll`, in canonical dispatch order.
+pub const WINMM_EXPORT_NAMES: [str; 5] = [
+    "timeGetTime"
+    "timeBeginPeriod"
+    "timeEndPeriod"
+    "timeGetDevCaps"
+    "timeGetSystemTime"
+]
+
+/// Default tagged `FnPtr` base used by `register_exports` (high non-user address
+/// tagged with ASCII `"WMM"` so it stays distinct from valid user-space pointers).
+pub const DISPATCH_BASE: u64 = 0xFFFF_574D_4D00_0000
+
+/// Byte stride between adjacent default dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Exclusive upper bound of the default dispatch token range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (WINMM_EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Typed identifier for each WinMM timer export implemented by `win32_winmm`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Export {
+    TimeGetTime
+    TimeBeginPeriod
+    TimeEndPeriod
+    TimeGetDevCaps
+    TimeGetSystemTime
+}
+
+/// Errors returned by `register_exports_at` when a caller-supplied target range is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    /// `base` was `0`.
+    NullBase
+    /// `stride` was `0` (would collapse all five exports onto one address).
+    ZeroStride
+    /// `base + (WINMM_EXPORT_COUNT - 1) * stride` overflowed `u64`.
+    AddressOverflow
+}
+
+/// Return the zero-based index (`0..WINMM_EXPORT_COUNT`) of `export` in `WINMM_EXPORT_NAMES`.
+pub fn Export.index(export: Export) -> u64 {
+    match export {
+        .TimeGetTime => 0
+        .TimeBeginPeriod => 1
+        .TimeEndPeriod => 2
+        .TimeGetDevCaps => 3
+        .TimeGetSystemTime => 4
+    }
+}
+
+/// Resolve a zero-based index (`0..WINMM_EXPORT_COUNT`) back to an `Export`.
+pub fn Export.from_index(idx: u64) -> Option<Export> {
+    match idx {
+        0 => .Some(.TimeGetTime)
+        1 => .Some(.TimeBeginPeriod)
+        2 => .Some(.TimeEndPeriod)
+        3 => .Some(.TimeGetDevCaps)
+        4 => .Some(.TimeGetSystemTime)
+        _ => .None
+    }
+}
+
+/// Return the exact, case-sensitive Win32 export name of `export`.
+pub fn Export.name(export: Export) -> str {
+    match export {
+        .TimeGetTime => "timeGetTime"
+        .TimeBeginPeriod => "timeBeginPeriod"
+        .TimeEndPeriod => "timeEndPeriod"
+        .TimeGetDevCaps => "timeGetDevCaps"
+        .TimeGetSystemTime => "timeGetSystemTime"
+    }
+}
+
+/// Look up an `Export` by exact, case-sensitive Win32 export name.
+pub fn Export.from_name(name: str) -> Option<Export> {
+    match name {
+        "timeGetTime" => .Some(.TimeGetTime)
+        "timeBeginPeriod" => .Some(.TimeBeginPeriod)
+        "timeEndPeriod" => .Some(.TimeEndPeriod)
+        "timeGetDevCaps" => .Some(.TimeGetDevCaps)
+        "timeGetSystemTime" => .Some(.TimeGetSystemTime)
+        _ => .None
+    }
+}
+
+/// Return the default synthetic `FnPtr` token assigned to `export` by `register_exports`.
+pub fn Export.id(export: Export) -> u64 {
+    DISPATCH_BASE + (export.index() * DISPATCH_STRIDE)
+}
+
+/// Decode a default synthetic `FnPtr` token back to its `Export`, if it lies on
+/// a `DISPATCH_STRIDE`-aligned slot within `[DISPATCH_BASE, DISPATCH_END)`.
+pub fn Export.from_id(id: u64) -> Option<Export> {
+    if id < DISPATCH_BASE || id >= DISPATCH_END {
+        return .None
+    }
+    let offset = id - DISPATCH_BASE
+    if (offset % DISPATCH_STRIDE) != 0 {
+        return .None
+    }
+    Export.from_index(offset / DISPATCH_STRIDE)
+}
+
+/// Register all five WinMM timer exports on `winmm.dll` in `reg` using their
+/// default tagged `FnPtr` tokens (`Export.id`).
+///
+/// `win32_abi_core.DllRegistry` routes `api-ms-win-mm-time-l1-1-0.dll` and
+/// mixed-case `WINMM.DLL` paths to `winmm.dll` automatically. Does not touch
+/// `kernel32.dll` or `ntdll.dll`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    for i in 0..WINMM_EXPORT_COUNT {
+        let name = WINMM_EXPORT_NAMES[i]
+        let target = DISPATCH_BASE + (i * DISPATCH_STRIDE)
+        reg.register_export(WINMM_DLL, .Name(name.clone()), .FnPtr(target))
+    }
+}
+
+/// Register all five WinMM timer exports on `winmm.dll` in `reg` pointing at
+/// `base + i * stride` for `i` in `0..WINMM_EXPORT_COUNT` (in `WINMM_EXPORT_NAMES`
+/// order). Validates the entire range before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0 {
+        fail .NullBase
+    }
+    if stride == 0 {
+        fail .ZeroStride
+    }
+    let span = std.u64.checked_mul(WINMM_EXPORT_COUNT - 1, stride) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    let _ = std.u64.checked_add(base, span) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    for i in 0..WINMM_EXPORT_COUNT {
+        let name = WINMM_EXPORT_NAMES[i]
+        let target = base + (i * stride)
+        reg.register_export(WINMM_DLL, .Name(name.clone()), .FnPtr(target))
+    }
+}
+
+priv fn arg_u64(args: [u64], idx: u64) -> u64 {
+    if idx < args.len() { args[idx] } else { 0 }
+}
+
+priv fn low_u32(val: u64) -> u32 {
+    (val & LOW_U32_MASK).to_u32()
+}
+
+priv fn dispatch_args2(
+    mut state: WinmmState,
+    export: Export,
+    arg0: u64,
+    arg1: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let result: u32 = match export {
+        .TimeGetTime => time_get_time(state)
+        .TimeBeginPeriod => time_begin_period(mut state, low_u32(arg0))
+        .TimeEndPeriod => time_end_period(mut state, low_u32(arg0))
+        .TimeGetDevCaps => time_get_dev_caps(arg0, low_u32(arg1))
+        .TimeGetSystemTime => time_get_system_time(state, arg0, low_u32(arg1))
+    }
+    result.to_u64()
+}
+
+/// Dispatch a resolved WinMM `export` with positional Win64 integer arguments
+/// `args` (`[rcx, rdx, ...]`). Missing trailing arguments default to `0`; 32-bit
+/// `UINT` parameters read only the low 32 bits (upper 32 bits are ignored per
+/// Win64 ABI). Returns the zero-extended 32-bit `DWORD` / `MMRESULT`.
+pub fn dispatch_winmm_export(
+    mut state: WinmmState,
+    export: Export,
+    args: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    dispatch_args2(mut state, export, arg_u64(args, 0), arg_u64(args, 1))
+}
+
+/// Dispatch a WinMM timer export by exact Win32 export `name`. Returns
+/// `.Some(ret)` when handled, or `.None` when `name` is not implemented here.
+pub fn dispatch_winmm(
+    mut state: WinmmState,
+    name: str,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(export) = Export.from_name(name) else {
+        return .None
+    }
+    .Some(dispatch_args2(mut state, export, arg_u64(args, 0), arg_u64(args, 1)))
+}
+
+/// Dispatch a WinMM timer export by its default `register_exports` `FnPtr` token.
+/// Returns `.Some(ret)` when `id` matches a WinMM token, or `.None` otherwise.
+pub fn dispatch_winmm_id(
+    mut state: WinmmState,
+    id: u64,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(export) = Export.from_id(id) else {
+        return .None
+    }
+    .Some(dispatch_args2(mut state, export, arg_u64(args, 0), arg_u64(args, 1)))
+}
+
+/// Dispatch a WinMM timer export by `name` directly against a `port_guest_mem.CallFrame`,
+/// reading positional arguments from `frame.gpr[0..2]` and writing the zero-extended
+/// return value into `frame.gpr[0]`. Returns `false` without modifying `frame` if
+/// `name` is not handled.
+pub fn dispatch_winmm_frame(
+    mut state: WinmmState,
+    name: str,
+    mut frame: port_guest_mem.CallFrame,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(export) = Export.from_name(name) else {
+        return false
+    }
+    let a0 = frame.gpr[0]
+    let a1 = frame.gpr[1]
+    frame.gpr[0] = dispatch_args2(mut state, export, a0, a1)
+    true
+}

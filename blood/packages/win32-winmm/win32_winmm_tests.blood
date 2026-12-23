@@ -1,0 +1,469 @@
+/// Unit and host-integration tests for `win32_winmm`.
+namespace win32_winmm
+
+priv fn alloc_test_page() -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let len = if ps == 0 { 4096 } else { ps }
+    let base = port_guest_mem.vm_alloc(0, len, port_guest_mem.PROT_RW, false)?
+    (base, len)
+}
+
+priv fn assert_all_bytes(addr: u64, len: u64, expected: u8) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    for i in 0..len {
+        assert port_guest_mem.rd_u8(addr + i)? == expected
+    }
+}
+
+@overflow(wrap)
+priv fn ticks_elapsed(start: u64, now: u64) -> u64 {
+    now - start
+}
+
+priv fn assert_register_err(res: Result<(), RegisterError>, expected: RegisterError) {
+    match res {
+        .Ok(_) => assert false
+        .Err(err) => assert err == expected
+    }
+}
+
+priv fn assert_resolve_not_found(
+    res: Result<win32_abi_core.ExportTarget, win32_abi_core.ResolveError>,
+) {
+    match res {
+        .Ok(_) => assert false
+        .Err(err) => assert err == .NotFound
+    }
+}
+
+test "winmm constants match Windows SDK values" {
+    assert ABI_VERSION == 1
+    assert TIMERR_NOERROR == 0
+    assert TIMERR_BASE == 96
+    assert TIMERR_NOCANDO == 97
+    assert MMSYSERR_NOERROR == 0
+    assert MMSYSERR_INVALPARAM == 11
+    assert TIME_PERIOD_MIN == 1
+    assert TIME_PERIOD_MAX == 1_000_000
+    assert TIMECAPS_SIZE == 8
+    assert TIMECAPS_OFF_PERIOD_MIN == 0
+    assert TIMECAPS_OFF_PERIOD_MAX == 4
+    assert MMTIME_SIZE == 12
+    assert MMTIME_OFF_TYPE == 0
+    assert MMTIME_OFF_MS == 4
+    assert TIME_MS == 0x0001
+    assert WINMM_DLL == "winmm.dll"
+    assert WINMM_EXPORT_COUNT == 5
+}
+
+test "tick scaling handles sub-ms, 32-bit wrap, and zero freq" {
+    let f24: u64 = 24_000_000
+    let f1g: u64 = 1_000_000_000
+
+    assert time_get_time_from_ticks(0, f24) == 0
+    assert time_get_time_from_ticks(123_456, 0) == 0
+    assert time_get_time_from_ticks(std.u64.MAX, 0) == 0
+    assert time_get_time_from_ticks(23_999, f24) == 0
+    assert time_get_time_from_ticks(24_000, f24) == 1
+    assert time_get_time_from_ticks(f24, f24) == 1000
+    assert time_get_time_from_ticks(1, 500) == 2
+    assert time_get_time_from_ticks(1, 300) == 3
+    assert time_get_time_from_ticks(3, 300) == 10
+
+    // Rollover across 2^32 ms (~49.71 days) at 24 MHz.
+    let u32_mod: u64 = 0x1_0000_0000
+    let before_wrap = time_get_time_from_ticks((u32_mod - 1) * 24_000, f24)
+    let at_wrap = time_get_time_from_ticks(u32_mod * 24_000, f24)
+    let after_wrap = time_get_time_from_ticks((u32_mod + 7) * 24_000, f24)
+    assert before_wrap == 0xFFFF_FFFF
+    assert at_wrap == 0
+    assert after_wrap == 7
+    assert elapsed_ms(before_wrap, at_wrap) == 1
+    assert elapsed_ms(before_wrap, after_wrap) == 8
+    assert elapsed_ms(at_wrap, before_wrap) == 0xFFFF_FFFF
+
+    // Multiple rollovers at 1 GHz.
+    assert time_get_time_from_ticks(((2 * u32_mod) + 42) * 1_000_000, f1g) == 42
+}
+
+test "tick scaling does not overflow at huge deltas or frequencies" {
+    assert time_get_time_from_ticks(std.u64.MAX, 24_000_000) == 0xF87D_9C54
+    assert time_get_time_from_ticks(std.u64.MAX, 1_000_000_000) == 0xF7A0_B5ED
+    assert time_get_time_from_ticks(std.u64.MAX, 10_000_000) == 0xBAC7_10CB
+    assert time_get_time_from_ticks(std.u64.MAX, 1_000) == 0xFFFF_FFFF
+    assert time_get_time_from_ticks(std.u64.MAX, 1) == 0xFFFF_FC18
+
+    // Frequencies above `u64.MAX / 1000` exercise the wide-remainder branch.
+    assert time_get_time_from_ticks(std.u64.MAX, std.u64.MAX) == 1000
+    assert time_get_time_from_ticks(std.u64.MAX - 1, std.u64.MAX) == 999
+    assert time_get_time_from_ticks(std.u64.MAX / 2, std.u64.MAX) == 499
+    assert time_get_time_from_ticks((std.u64.MAX / 1000) + 1, std.u64.MAX) == 1
+    let half_hi: u64 = 0x8000_0000_0000_0000
+    assert time_get_time_from_ticks(half_hi, half_hi + 1) == 999
+
+    // Wrapping 64-bit hardware counter subtraction in `time_get_time_at`.
+    let state = WinmmState.with_clock(std.u64.MAX - 999, 24_000_000)
+    assert state.origin_ticks() == std.u64.MAX - 999
+    assert state.freq_hz() == 24_000_000
+    assert time_get_time_at(state, std.u64.MAX) == 0
+    assert time_get_time_at(state, 23_000) == 1
+    assert time_get_time_at(state, 47_000) == 2
+}
+
+test "time_get_time advances monotonically across WaitFlag sleep" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = WinmmState.new()
+        let freq = state.freq_hz()
+        assert freq > 0
+
+        let t0 = time_get_time(state)
+        let t1 = time_get_time(state)
+        assert elapsed_ms(t0, t1) < 1_000
+
+        // Sleep at least 15 ms using WaitFlag (loop guards against early wakeup).
+        let target_ticks = ((freq / 1000) * 15) + 1
+        let start_ticks = port_guest_mem.cntvct_ordered()
+        let sleep_ns: u64 = 15_000_000
+        let flag = std.sync.WaitFlag.new()
+        let iters: u32 = 0
+        while ticks_elapsed(start_ticks, port_guest_mem.cntvct_ordered()) < target_ticks && iters < 32 {
+            let _ = flag.wait_timeout(sleep_ns)
+            iters += 1
+        }
+        flag.close()
+
+        let t2 = time_get_time(state)
+        let dt = elapsed_ms(t1, t2)
+        assert dt >= 15
+        assert dt < 10_000
+    }
+}
+
+test "time_begin_period and time_end_period refcounting and validation" {
+    let state = WinmmState.with_clock(0, 24_000_000)
+    assert state.active_min_period().is_none()
+    assert state.active_period_count() == 0
+    assert state.total_period_refs() == 0
+    assert state.period_refcount(1) == 0
+
+    // Invalid bounds and unmatched ends.
+    for bad in [0u32, TIME_PERIOD_MAX + 1, 2_000_000, std.u32.MAX] {
+        assert time_begin_period(mut state, bad) == TIMERR_NOCANDO
+        assert time_end_period(mut state, bad) == TIMERR_NOCANDO
+        assert state.period_refcount(bad) == 0
+    }
+    assert time_end_period(mut state, TIME_PERIOD_MIN) == TIMERR_NOCANDO
+    assert time_end_period(mut state, TIME_PERIOD_MAX) == TIMERR_NOCANDO
+    assert state.active_min_period().is_none()
+
+    // Nested refcounting across multiple periods, including inclusive bounds.
+    assert time_begin_period(mut state, TIME_PERIOD_MAX) == TIMERR_NOERROR
+    assert state.active_min_period() == .Some(TIME_PERIOD_MAX)
+    assert time_begin_period(mut state, 16) == TIMERR_NOERROR
+    assert state.active_min_period() == .Some(16)
+    assert time_begin_period(mut state, 4) == TIMERR_NOERROR
+    assert time_begin_period(mut state, 4) == TIMERR_NOERROR
+    assert state.active_min_period() == .Some(4)
+    assert state.period_refcount(4) == 2
+    assert time_begin_period(mut state, TIME_PERIOD_MIN) == TIMERR_NOERROR
+    assert state.active_min_period() == .Some(TIME_PERIOD_MIN)
+    assert state.active_period_count() == 4
+    assert state.total_period_refs() == 5
+
+    // Unmatched end for an untouched valid period leaves state intact.
+    assert time_end_period(mut state, 2) == TIMERR_NOCANDO
+    assert state.active_min_period() == .Some(1)
+    assert state.total_period_refs() == 5
+
+    // Release 1 ms once -> drops back to 4 ms; second release is unmatched.
+    assert time_end_period(mut state, 1) == TIMERR_NOERROR
+    assert state.period_refcount(1) == 0
+    assert state.active_period_count() == 3
+    assert state.active_min_period() == .Some(4)
+    assert time_end_period(mut state, 1) == TIMERR_NOCANDO
+
+    // Release one of two 4 ms refs -> 4 ms remains active.
+    assert time_end_period(mut state, 4) == TIMERR_NOERROR
+    assert state.period_refcount(4) == 1
+    assert state.active_min_period() == .Some(4)
+
+    // Release 16 ms out of LIFO order -> 4 ms remains active.
+    assert time_end_period(mut state, 16) == TIMERR_NOERROR
+    assert state.period_refcount(16) == 0
+    assert state.active_period_count() == 2
+    assert state.active_min_period() == .Some(4)
+
+    // Release final 4 ms ref -> rises to TIME_PERIOD_MAX.
+    assert time_end_period(mut state, 4) == TIMERR_NOERROR
+    assert state.period_refcount(4) == 0
+    assert state.active_period_count() == 1
+    assert state.active_min_period() == .Some(TIME_PERIOD_MAX)
+
+    // Release TIME_PERIOD_MAX -> completely empty.
+    assert time_end_period(mut state, TIME_PERIOD_MAX) == TIMERR_NOERROR
+    assert state.active_min_period().is_none()
+    assert state.active_period_count() == 0
+    assert state.total_period_refs() == 0
+    assert time_end_period(mut state, TIME_PERIOD_MAX) == TIMERR_NOCANDO
+
+    // Owned instances stay isolated (no shared globals).
+    let other = WinmmState.with_clock(0, 24_000_000)
+    assert time_begin_period(mut state, 5) == TIMERR_NOERROR
+    assert state.active_min_period() == .Some(5)
+    assert other.active_min_period().is_none()
+    assert time_end_period(mut other, 5) == TIMERR_NOCANDO
+}
+
+test "time_begin_period rejects refcount overflow and saturates total" {
+    let state = WinmmState.with_clock(0, 24_000_000)
+    state.period_counts.insert(1, std.u64.MAX)
+    assert time_begin_period(mut state, 1) == TIMERR_NOCANDO
+    assert state.period_refcount(1) == std.u64.MAX
+    assert state.total_period_refs() == std.u64.MAX
+
+    assert time_begin_period(mut state, 2) == TIMERR_NOERROR
+    assert state.total_period_refs() == std.u64.MAX
+
+    assert time_end_period(mut state, 1) == TIMERR_NOERROR
+    assert state.period_refcount(1) == std.u64.MAX - 1
+    assert state.total_period_refs() == std.u64.MAX
+    assert time_end_period(mut state, 2) == TIMERR_NOERROR
+    assert state.total_period_refs() == std.u64.MAX - 1
+}
+
+test "time_get_dev_caps handles unaligned buffer, oversize, and rejects invalid" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, page_len) = alloc_test_page()?
+
+        // Null and wrapping addresses.
+        assert time_get_dev_caps(0, TIMECAPS_SIZE) == TIMERR_NOCANDO
+        assert time_get_dev_caps(0, 0) == TIMERR_NOCANDO
+        assert time_get_dev_caps(std.u64.MAX, TIMECAPS_SIZE) == TIMERR_NOCANDO
+        assert time_get_dev_caps(std.u64.MAX - 6, TIMECAPS_SIZE) == TIMERR_NOCANDO
+
+        // Short buffer sizes must fail without touching memory.
+        port_guest_mem.fill(page, 0xA5, 32)?
+        for short in [0u32, 1, 2, 4, 7] {
+            assert time_get_dev_caps(page + 1, short) == TIMERR_NOCANDO
+        }
+        assert_all_bytes(page, 32, 0xA5)?
+
+        // Odd +1 unaligned write of exact TIMECAPS_SIZE (8 bytes).
+        assert time_get_dev_caps(page + 1, TIMECAPS_SIZE) == TIMERR_NOERROR
+        assert port_guest_mem.rd_u8(page)? == 0xA5
+        assert port_guest_mem.rd_u32(page + 1)? == TIME_PERIOD_MIN
+        assert port_guest_mem.rd_u32(page + 5)? == TIME_PERIOD_MAX
+        // Exact little-endian encoding: 1 = 01 00 00 00, 1_000_000 (0x000F4240) = 40 42 0F 00.
+        assert port_guest_mem.rd_u8(page + 1)? == 0x01
+        assert port_guest_mem.rd_u8(page + 2)? == 0x00
+        assert port_guest_mem.rd_u8(page + 3)? == 0x00
+        assert port_guest_mem.rd_u8(page + 4)? == 0x00
+        assert port_guest_mem.rd_u8(page + 5)? == 0x40
+        assert port_guest_mem.rd_u8(page + 6)? == 0x42
+        assert port_guest_mem.rd_u8(page + 7)? == 0x0F
+        assert port_guest_mem.rd_u8(page + 8)? == 0x00
+        assert_all_bytes(page + 9, 23, 0xA5)?
+
+        // Larger cb_tc (>= TIMECAPS_SIZE) succeeds at odd +3 without overwriting tail.
+        port_guest_mem.fill(page, 0xA5, 32)?
+        assert time_get_dev_caps(page + 3, 24) == TIMERR_NOERROR
+        assert_all_bytes(page, 3, 0xA5)?
+        assert port_guest_mem.rd_u32(page + 3)? == TIME_PERIOD_MIN
+        assert port_guest_mem.rd_u32(page + 7)? == TIME_PERIOD_MAX
+        assert_all_bytes(page + 11, 21, 0xA5)?
+
+        port_guest_mem.vm_free(page, page_len)?
+    }
+}
+
+test "time_get_system_time handles unaligned buffer, oversize, and rejects invalid" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = WinmmState.new()
+        let (page, page_len) = alloc_test_page()?
+
+        // Null and wrapping addresses.
+        assert time_get_system_time(state, 0, MMTIME_SIZE) == MMSYSERR_INVALPARAM
+        assert time_get_system_time(state, 0, 0) == MMSYSERR_INVALPARAM
+        assert time_get_system_time(state, std.u64.MAX, MMTIME_SIZE) == MMSYSERR_INVALPARAM
+        assert time_get_system_time(state, std.u64.MAX - 10, MMTIME_SIZE) == MMSYSERR_INVALPARAM
+
+        // Short buffer sizes must fail without touching memory.
+        port_guest_mem.fill(page, 0x5A, 32)?
+        for short in [0u32, 1, 4, 8, 11] {
+            assert time_get_system_time(state, page + 1, short) == MMSYSERR_INVALPARAM
+        }
+        assert_all_bytes(page, 32, 0x5A)?
+
+        // Odd +1 unaligned write of exact MMTIME_SIZE (12 bytes); incoming wType is overwritten.
+        port_guest_mem.wr_u32(page + 1, 0xDEAD_BEEF)?
+        let before = time_get_time(state)
+        assert time_get_system_time(state, page + 1, MMTIME_SIZE) == TIMERR_NOERROR
+        let after = time_get_time(state)
+
+        let w_type = port_guest_mem.rd_u32(page + 1)?
+        let ms = port_guest_mem.rd_u32(page + 5)?
+        assert w_type == TIME_MS
+        assert port_guest_mem.rd_u8(page + 1)? == 0x01
+        assert port_guest_mem.rd_u8(page + 2)? == 0x00
+        assert port_guest_mem.rd_u8(page + 3)? == 0x00
+        assert port_guest_mem.rd_u8(page + 4)? == 0x00
+        assert elapsed_ms(before, ms) <= elapsed_ms(before, after)
+        assert elapsed_ms(before, after) < 10_000
+        // Guard byte before + trailing union bytes [8..12) + guard bytes after stay untouched.
+        assert port_guest_mem.rd_u8(page)? == 0x5A
+        assert_all_bytes(page + 9, 23, 0x5A)?
+
+        // Oversize buffer with zero-frequency deterministic clock writes { TIME_MS, 0 }.
+        let zero_state = WinmmState.with_clock(0, 0)
+        port_guest_mem.fill(page, 0x5A, 32)?
+        assert time_get_system_time(zero_state, page + 3, 32) == TIMERR_NOERROR
+        assert_all_bytes(page, 3, 0x5A)?
+        assert port_guest_mem.rd_u32(page + 3)? == TIME_MS
+        assert port_guest_mem.rd_u32(page + 7)? == 0
+        assert_all_bytes(page + 11, 21, 0x5A)?
+
+        port_guest_mem.vm_free(page, page_len)?
+    }
+}
+
+test "register_exports binds five distinct winmm targets and api-set route" {
+    assert WINMM_EXPORT_NAMES.len() == 5
+    assert WINMM_EXPORT_NAMES[0] == "timeGetTime"
+    assert WINMM_EXPORT_NAMES[1] == "timeBeginPeriod"
+    assert WINMM_EXPORT_NAMES[2] == "timeEndPeriod"
+    assert WINMM_EXPORT_NAMES[3] == "timeGetDevCaps"
+    assert WINMM_EXPORT_NAMES[4] == "timeGetSystemTime"
+
+    let reg = win32_abi_core.DllRegistry.new()
+    register_exports(mut reg)
+    assert reg.dll_count() == 1
+    assert reg.builtin_count() == 5
+
+    let seen: Set<u64> = Set.new()
+    for i in 0..WINMM_EXPORT_COUNT {
+        let name = WINMM_EXPORT_NAMES[i]
+        let .Some(exp) = Export.from_name(name) else {
+            assert false
+            return
+        }
+        assert exp.index() == i
+        assert exp.name() == name
+        assert Export.from_index(i) == .Some(exp)
+
+        let expected_id = exp.id()
+        assert expected_id != 0
+        assert (expected_id % DISPATCH_STRIDE) == 0
+        assert Export.from_id(expected_id) == .Some(exp)
+        assert seen.insert(expected_id)
+
+        assert reg.resolve_name("winmm.dll", name)? == .FnPtr(expected_id)
+        assert reg.resolve_name("WINMM", name)? == .FnPtr(expected_id)
+        assert reg.resolve_name("C:\\Windows\\System32\\WINMM.DLL", name)? == .FnPtr(expected_id)
+        assert reg.resolve_name("api-ms-win-mm-time-l1-1-0.dll", name)? == .FnPtr(expected_id)
+    }
+    assert seen.len() == 5
+
+    // Case-sensitive names and unrelated exports/DLLs are not matched or registered.
+    assert Export.from_name("timegettime").is_none()
+    assert Export.from_name("timeSetEvent").is_none()
+    assert Export.from_index(5).is_none()
+    assert Export.from_id(0).is_none()
+    assert Export.from_id(DISPATCH_BASE - DISPATCH_STRIDE).is_none()
+    assert Export.from_id(DISPATCH_BASE + 1).is_none()
+    assert Export.from_id(DISPATCH_END).is_none()
+    assert Export.from_id(std.u64.MAX).is_none()
+    assert_resolve_not_found(try reg.resolve_name("kernel32.dll", "timeGetTime"))
+    assert_resolve_not_found(try reg.resolve_name("ntdll.dll", "timeGetTime"))
+    assert_resolve_not_found(try reg.resolve_name("winmm.dll", "timeSetEvent"))
+
+    // Custom contiguous base registration and atomic failure on invalid ranges.
+    let reg2 = win32_abi_core.DllRegistry.new()
+    assert_register_err(try register_exports_at(mut reg2, 0, 16), .NullBase)
+    assert_register_err(try register_exports_at(mut reg2, 0x1000, 0), .ZeroStride)
+    assert_register_err(try register_exports_at(mut reg2, std.u64.MAX - 15, 16), .AddressOverflow)
+    assert_register_err(try register_exports_at(mut reg2, 0x1000, std.u64.MAX), .AddressOverflow)
+    assert reg2.builtin_count() == 0
+
+    register_exports_at(mut reg2, 0x1000_0000, 32)?
+    assert reg2.builtin_count() == 5
+    for i in 0..WINMM_EXPORT_COUNT {
+        assert reg2.resolve_name("winmm.dll", WINMM_EXPORT_NAMES[i])? == .FnPtr(0x1000_0000 + (i * 32))
+    }
+}
+
+test "dispatch_winmm, dispatch_winmm_id, and dispatch_winmm_frame execute ABI" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = WinmmState.new()
+        let (page, page_len) = alloc_test_page()?
+        let empty: [u64; 0] = []
+
+        // Unknown export names and IDs return .None without mutating state.
+        assert dispatch_winmm(mut state, "timeSetEvent", empty).is_none()
+        assert dispatch_winmm(mut state, "timegettime", empty).is_none()
+        assert dispatch_winmm_id(mut state, 0, empty).is_none()
+        assert dispatch_winmm_id(mut state, DISPATCH_END, empty).is_none()
+
+        // timeGetTime by name, ID, and direct Export.
+        let before = time_get_time(state)
+        let .Some(got_name) = dispatch_winmm(mut state, "timeGetTime", empty) else {
+            assert false
+            return
+        }
+        let .Some(got_id) = dispatch_winmm_id(mut state, Export.TimeGetTime.id(), empty) else {
+            assert false
+            return
+        }
+        let got_exp = dispatch_winmm_export(mut state, .TimeGetTime, empty)
+        let after = time_get_time(state)
+        assert (got_name >> 32) == 0
+        assert (got_id >> 32) == 0
+        assert (got_exp >> 32) == 0
+        assert elapsed_ms(before, got_name.to_u32()) <= elapsed_ms(before, after)
+        assert elapsed_ms(before, got_id.to_u32()) <= elapsed_ms(before, after)
+        assert elapsed_ms(before, got_exp.to_u32()) <= elapsed_ms(before, after)
+
+        // Win64 UINT truncation: upper 32 bits of RCX/RDX are ignored.
+        let dirty_period: u64 = 0xDEAD_BEEF_0000_0002
+        assert dispatch_winmm(mut state, "timeBeginPeriod", [dirty_period]) == .Some(TIMERR_NOERROR.to_u64())
+        assert state.active_min_period() == .Some(2)
+        // Missing argument defaults to 0 -> TIMERR_NOCANDO.
+        assert dispatch_winmm(mut state, "timeBeginPeriod", empty) == .Some(TIMERR_NOCANDO.to_u64())
+        assert dispatch_winmm_id(mut state, Export.TimeEndPeriod.id(), [0x1234_5678_0000_0002]) == .Some(TIMERR_NOERROR.to_u64())
+        assert state.active_min_period().is_none()
+
+        // timeGetDevCaps and timeGetSystemTime via dispatch on odd +1 buffers with dirty upper bits.
+        port_guest_mem.fill(page, 0xCC, 32)?
+        let dirty_tc_sz: u64 = 0xFFFF_0000_0000_0008
+        assert dispatch_winmm(mut state, "timeGetDevCaps", [page + 1, dirty_tc_sz]) == .Some(TIMERR_NOERROR.to_u64())
+        assert port_guest_mem.rd_u32(page + 1)? == TIME_PERIOD_MIN
+        assert port_guest_mem.rd_u32(page + 5)? == TIME_PERIOD_MAX
+        // Short args slice defaults cb_tc to 0 -> TIMERR_NOCANDO.
+        assert dispatch_winmm(mut state, "timeGetDevCaps", [page + 1]) == .Some(TIMERR_NOCANDO.to_u64())
+
+        port_guest_mem.fill(page, 0xCC, 32)?
+        let dirty_mmt_sz: u64 = 0xCAFE_BABE_0000_000C
+        assert dispatch_winmm_id(mut state, Export.TimeGetSystemTime.id(), [page + 1, dirty_mmt_sz]) == .Some(TIMERR_NOERROR.to_u64())
+        assert port_guest_mem.rd_u32(page + 1)? == TIME_MS
+        assert port_guest_mem.rd_u8(page + 9)? == 0xCC
+        assert dispatch_winmm(mut state, "timeGetSystemTime", [page + 1]) == .Some(MMSYSERR_INVALPARAM.to_u64())
+
+        // CallFrame dispatch updates gpr[0] only on match and preserves gpr[1..8].
+        let frame = port_guest_mem.CallFrame.zero()
+        frame.gpr[0] = 0x9999_0000_0000_0003
+        frame.gpr[1] = 0x1111_2222_3333_4444
+        assert !dispatch_winmm_frame(mut state, "unknownExport", mut frame)
+        assert frame.gpr[0] == 0x9999_0000_0000_0003
+        assert frame.gpr[1] == 0x1111_2222_3333_4444
+
+        assert dispatch_winmm_frame(mut state, "timeBeginPeriod", mut frame)
+        assert frame.gpr[0] == TIMERR_NOERROR.to_u64()
+        assert frame.gpr[1] == 0x1111_2222_3333_4444
+        assert state.active_min_period() == .Some(3)
+
+        frame.gpr[0] = 3
+        assert dispatch_winmm_frame(mut state, "timeEndPeriod", mut frame)
+        assert frame.gpr[0] == TIMERR_NOERROR.to_u64()
+        assert state.active_min_period().is_none()
+
+        port_guest_mem.vm_free(page, page_len)?
+    }
+}

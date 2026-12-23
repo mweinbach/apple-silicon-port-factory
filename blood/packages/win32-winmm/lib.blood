@@ -1,0 +1,330 @@
+/// Clean-room MIT/Apache-2.0 implementation of the Win32 WinMM multimedia timer
+/// API (`timeapi.h` / `mmsyscom.h`).
+///
+/// Implemented exports (registered under `winmm.dll` in `dispatch.blood`):
+/// - `timeGetTime`: wrapping 32-bit monotonic milliseconds since `WinmmState`
+///   creation (rolls over every 2^32 ms, ~49.71 days).
+/// - `timeBeginPeriod` / `timeEndPeriod`: per-period reference-counted timer
+///   resolution requests in `[TIME_PERIOD_MIN, TIME_PERIOD_MAX]` (`1..=1_000_000` ms).
+/// - `timeGetDevCaps`: writes `TIMECAPS { wPeriodMin, wPeriodMax }` (8 bytes).
+/// - `timeGetSystemTime`: writes `MMTIME { wType = TIME_MS, u.ms }` (12-byte
+///   validated buffer; populates `wType` at `+0` and `u.ms` at `+4`).
+///
+/// All mutable state lives inside an owned `WinmmState` value — zero process
+/// globals and zero TLS slots are reserved by this package. All guest-memory
+/// writes use `port_guest_mem`'s unaligned-safe (`memcpy`-backed) helpers so
+/// odd-aligned Win64 pointers never cause undefined behavior.
+namespace win32_winmm
+
+/// Package contract version for `win32_winmm`.
+pub const ABI_VERSION: u32 = 1
+
+// ---------------------------------------------------------------------------
+// WinMM status codes, period bounds, and structure layout constants
+// ---------------------------------------------------------------------------
+
+/// Timer function succeeded (`TIMERR_NOERROR`, `timeapi.h`).
+pub const TIMERR_NOERROR: u32 = 0
+/// Base offset for multimedia timer error codes (`TIMERR_BASE`, `timeapi.h`).
+pub const TIMERR_BASE: u32 = 96
+/// Requested resolution is out of range, unmatched, or request could not be completed (`TIMERR_NOCANDO`).
+pub const TIMERR_NOCANDO: u32 = 97
+
+/// Multimedia function succeeded (`MMSYSERR_NOERROR`, `mmsyscom.h`).
+pub const MMSYSERR_NOERROR: u32 = 0
+/// An invalid parameter or undersized/null buffer was supplied (`MMSYSERR_INVALPARAM`, `mmsyscom.h`).
+pub const MMSYSERR_INVALPARAM: u32 = 11
+
+/// Minimum supported multimedia timer period in milliseconds (`TIMECAPS.wPeriodMin`).
+pub const TIME_PERIOD_MIN: u32 = 1
+/// Maximum supported multimedia timer period in milliseconds (`TIMECAPS.wPeriodMax`).
+pub const TIME_PERIOD_MAX: u32 = 1_000_000
+
+/// Byte size of the Win32 `TIMECAPS` structure (`wPeriodMin: UINT`, `wPeriodMax: UINT`).
+pub const TIMECAPS_SIZE: u32 = 8
+/// Byte offset of `TIMECAPS.wPeriodMin`.
+pub const TIMECAPS_OFF_PERIOD_MIN: u64 = 0
+/// Byte offset of `TIMECAPS.wPeriodMax`.
+pub const TIMECAPS_OFF_PERIOD_MAX: u64 = 4
+
+/// Byte size of the Win32 `MMTIME` structure (`pshpack1`: `wType: UINT` + 8-byte union).
+pub const MMTIME_SIZE: u32 = 12
+/// Byte offset of `MMTIME.wType`.
+pub const MMTIME_OFF_TYPE: u64 = 0
+/// Byte offset of `MMTIME.u.ms`.
+pub const MMTIME_OFF_MS: u64 = 4
+
+/// `MMTIME.wType` discriminant for time reported in milliseconds (`TIME_MS`, `mmsyscom.h`).
+pub const TIME_MS: u32 = 0x0001
+
+priv const MS_PER_SEC: u64 = 1000
+priv const MAX_DIRECT_REM: u64 = std.u64.MAX / MS_PER_SEC
+priv const LOW_U32_MASK: u64 = 0xFFFF_FFFF
+
+// ---------------------------------------------------------------------------
+// Owned timer state
+// ---------------------------------------------------------------------------
+
+/// Owned, global-free state backing WinMM multimedia timer calls for a single
+/// guest runtime instance.
+pub struct WinmmState {
+    priv origin_ticks: u64
+    priv freq_hz: u64
+    priv period_counts: Map<u32, u64>
+}
+
+/// Create a new `WinmmState` anchored at the current monotonic hardware counter
+/// (`cntvct_el0`) and counter frequency (`cntfrq_el0`).
+pub fn WinmmState.new() -> WinmmState needs { port_guest_mem.GuestMemSys } {
+    WinmmState {
+        origin_ticks: port_guest_mem.cntvct_ordered()
+        freq_hz: port_guest_mem.cntfrq()
+        period_counts: Map.new()
+    }
+}
+
+/// Create a `WinmmState` with an explicit starting tick count and frequency (Hz).
+/// Pure constructor intended for deterministic tests and replay harnesses.
+pub fn WinmmState.with_clock(origin_ticks: u64, freq_hz: u64) -> WinmmState {
+    WinmmState {
+        origin_ticks
+        freq_hz
+        period_counts: Map.new()
+    }
+}
+
+/// Return the starting monotonic tick count recorded when `state` was created.
+pub fn WinmmState.origin_ticks(state: WinmmState) -> u64 {
+    state.origin_ticks
+}
+
+/// Return the counter frequency in ticks per second (Hz) used by `state`.
+pub fn WinmmState.freq_hz(state: WinmmState) -> u64 {
+    state.freq_hz
+}
+
+/// Return the smallest currently active timer resolution (in ms) requested via
+/// unmatched `time_begin_period` calls, or `.None` if no period is active.
+pub fn WinmmState.active_min_period(state: WinmmState) -> Option<u32> {
+    let best: Option<u32> = .None
+    for period in state.period_counts.keys_view() {
+        best = match best {
+            .None => .Some(period)
+            .Some(cur) => if period < cur { .Some(period) } else { .Some(cur) }
+        }
+    }
+    best
+}
+
+/// Return the number of active unmatched `time_begin_period` calls for `period`
+/// (`0` when inactive or out of range).
+pub fn WinmmState.period_refcount(state: WinmmState, period: u32) -> u64 {
+    state.period_counts.lookup(period) ?? 0
+}
+
+/// Return the number of distinct timer periods with at least one active request.
+pub fn WinmmState.active_period_count(state: WinmmState) -> u64 {
+    state.period_counts.len()
+}
+
+/// Return the total count of active unmatched `time_begin_period` requests
+/// across all periods, saturating at `std.u64.MAX`.
+pub fn WinmmState.total_period_refs(state: WinmmState) -> u64 {
+    let total: u64 = 0
+    for count in state.period_counts.values_view() {
+        total = std.u64.checked_add(total, count) catch {
+            std.Overflow { .. } => return std.u64.MAX
+        }
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// Monotonic millisecond scaling & queries
+// ---------------------------------------------------------------------------
+
+/// Compute `floor(rem_ticks * 1000 / freq)` where `rem_ticks < freq` and `freq > 0`.
+/// Uses direct `u64` arithmetic whenever `rem_ticks <= std.u64.MAX / 1000` (all
+/// frequencies up to ~18.4 PHz), and falls back to `std.u64.mul_wide` +
+/// `std.u64.div_rem_wide` for ultra-high synthetic frequencies so the remainder
+/// product can never overflow `u64`.
+priv fn scale_remainder_ms(rem_ticks: u64, freq: u64) -> u64 {
+    if rem_ticks <= MAX_DIRECT_REM {
+        return (rem_ticks * MS_PER_SEC) / freq
+    }
+    // Since `rem_ticks < freq`, `rem_ticks * 1000 < 1000 * freq < 2^64 * freq`,
+    // so the wide quotient is strictly less than 1000 and never overflows `u64`.
+    let wide = std.u64.mul_wide(rem_ticks, MS_PER_SEC)
+    let (quot, _): (u64, u64) = std.u64.div_rem_wide(wide, freq) catch {
+        std.DivByZero { .. } => (0, 0)
+        std.Overflow { .. } => (0, 0)
+    }
+    quot
+}
+
+/// Convert an elapsed tick count `delta` at frequency `freq` Hz into wrapping
+/// 32-bit milliseconds (`floor(delta * 1000 / freq) mod 2^32`).
+///
+/// Decomposes `delta` as `(delta / freq) * 1000 + floor((delta % freq) * 1000 / freq)`
+/// so arbitrarily large uptimes (up to `std.u64.MAX` ticks) never overflow `u64`
+/// before division. Because `2^32` divides `2^64`, wrapping `u64` multiplication
+/// preserves exact modulo-`2^32` semantics. Returns `0` when `freq == 0`.
+@overflow(wrap)
+pub fn time_get_time_from_ticks(delta: u64, freq: u64) -> u32 {
+    if freq == 0 {
+        return 0
+    }
+    let whole_secs = delta / freq
+    let rem_ticks = delta % freq
+    let rem_ms = scale_remainder_ms(rem_ticks, freq)
+    let total_ms = (whole_secs * MS_PER_SEC) + rem_ms
+    (total_ms & LOW_U32_MASK).to_u32()
+}
+
+/// Pure form of `time_get_time` evaluated at an explicit `now_ticks` reading.
+/// Uses wrapping 64-bit subtraction `now_ticks - state.origin_ticks` so counter
+/// rollover past `std.u64.MAX` stays continuous.
+@overflow(wrap)
+pub fn time_get_time_at(state: WinmmState, now_ticks: u64) -> u32 {
+    let delta = now_ticks - state.origin_ticks
+    time_get_time_from_ticks(delta, state.freq_hz)
+}
+
+/// WinMM `timeGetTime`: return elapsed monotonic milliseconds since `state`'s
+/// origin, wrapping cleanly modulo `2^32`.
+///
+/// Uses `port_guest_mem.cntvct_ordered()` so hardware counter reads cannot be
+/// speculatively reordered ahead of preceding sleeps or synchronization.
+pub fn time_get_time(state: WinmmState) -> u32 needs { port_guest_mem.GuestMemSys } {
+    time_get_time_at(state, port_guest_mem.cntvct_ordered())
+}
+
+/// Compute the wrapping unsigned 32-bit difference `later - earlier` in ms,
+/// matching the standard Windows `(DWORD)(t2 - t1)` rollover-safe delta.
+@overflow(wrap)
+pub fn elapsed_ms(earlier: u32, later: u32) -> u32 {
+    later - earlier
+}
+
+// ---------------------------------------------------------------------------
+// Timer resolution reference counting
+// ---------------------------------------------------------------------------
+
+priv fn is_valid_period(period: u32) -> bool {
+    period >= TIME_PERIOD_MIN && period <= TIME_PERIOD_MAX
+}
+
+/// WinMM `timeBeginPeriod`: request a minimum timer resolution of `period` ms.
+///
+/// Returns `TIMERR_NOERROR` on success, or `TIMERR_NOCANDO` if `period` lies
+/// outside `[TIME_PERIOD_MIN, TIME_PERIOD_MAX]` or if the per-period reference
+/// count would overflow `u64`.
+pub fn time_begin_period(mut state: WinmmState, period: u32) -> u32 {
+    if !is_valid_period(period) {
+        return TIMERR_NOCANDO
+    }
+    let current: u64 = state.period_counts.lookup(period) ?? 0
+    let next = std.u64.checked_add(current, 1) catch {
+        std.Overflow { .. } => return TIMERR_NOCANDO
+    }
+    state.period_counts.insert(period, next)
+    TIMERR_NOERROR
+}
+
+/// WinMM `timeEndPeriod`: release a prior matching `time_begin_period(period)`.
+///
+/// Returns `TIMERR_NOERROR` on success (removing the entry once its refcount
+/// reaches zero), or `TIMERR_NOCANDO` if `period` is out of range or has no
+/// active matching request.
+pub fn time_end_period(mut state: WinmmState, period: u32) -> u32 {
+    if !is_valid_period(period) {
+        return TIMERR_NOCANDO
+    }
+    let .Some(current) = state.period_counts.lookup(period) else {
+        return TIMERR_NOCANDO
+    }
+    if current == 0 {
+        let _ = state.period_counts.remove(period)
+        return TIMERR_NOCANDO
+    }
+    if current == 1 {
+        let _ = state.period_counts.remove(period)
+    } else {
+        state.period_counts.insert(period, current - 1)
+    }
+    TIMERR_NOERROR
+}
+
+// ---------------------------------------------------------------------------
+// Guest-memory capability and system-time queries
+// ---------------------------------------------------------------------------
+
+/// Return `true` iff `[addr, addr + size)` is non-null and does not wrap `u64`.
+priv fn is_valid_guest_range(addr: u64, size: u64) -> bool {
+    if addr == 0 {
+        return false
+    }
+    if size == 0 {
+        return true
+    }
+    let end = try std.u64.checked_add(addr, size - 1)
+    end.is_ok()
+}
+
+priv fn write_u32_unaligned(addr: u64, val: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    try {
+        port_guest_mem.wr_u32(addr, val)?
+        true
+    } catch {
+        port_guest_mem.MemError.NullAddress
+        | port_guest_mem.MemError.InvalidLength
+        | port_guest_mem.MemError.InvalidProtection
+        | port_guest_mem.MemError.InvalidSlot
+        | port_guest_mem.MemError.InvalidArgument
+        | port_guest_mem.MemError.Unsupported
+        | port_guest_mem.MemError.Fault
+        | port_guest_mem.MemError.Os { .. } => false
+    }
+}
+
+/// WinMM `timeGetDevCaps`: populate `TIMECAPS { wPeriodMin, wPeriodMax }` at
+/// guest virtual address `out_va` using unaligned-safe writes.
+///
+/// Returns `TIMERR_NOERROR` on success, or `TIMERR_NOCANDO` if `out_va` is null,
+/// the 8-byte range wraps `u64`, or `cb_tc < TIMECAPS_SIZE`.
+pub fn time_get_dev_caps(out_va: u64, cb_tc: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if cb_tc < TIMECAPS_SIZE || !is_valid_guest_range(out_va, TIMECAPS_SIZE.to_u64()) {
+        return TIMERR_NOCANDO
+    }
+    if !write_u32_unaligned(out_va + TIMECAPS_OFF_PERIOD_MIN, TIME_PERIOD_MIN)
+        || !write_u32_unaligned(out_va + TIMECAPS_OFF_PERIOD_MAX, TIME_PERIOD_MAX)
+    {
+        return TIMERR_NOCANDO
+    }
+    TIMERR_NOERROR
+}
+
+/// WinMM `timeGetSystemTime`: populate `MMTIME { wType = TIME_MS, u.ms }` at
+/// guest virtual address `out_va` using unaligned-safe writes.
+///
+/// Per the WinMM contract, the caller's incoming `wType` is ignored and the time
+/// is always returned in milliseconds; trailing union bytes `[8..12)` are left
+/// untouched while still validating the full 12-byte `MMTIME` size and range.
+/// Returns `TIMERR_NOERROR` on success, or `MMSYSERR_INVALPARAM` if `out_va` is
+/// null, the 12-byte range wraps `u64`, or `cb_mmt < MMTIME_SIZE`.
+pub fn time_get_system_time(
+    state: WinmmState,
+    out_va: u64,
+    cb_mmt: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if cb_mmt < MMTIME_SIZE || !is_valid_guest_range(out_va, MMTIME_SIZE.to_u64()) {
+        return MMSYSERR_INVALPARAM
+    }
+    let ms = time_get_time(state)
+    if !write_u32_unaligned(out_va + MMTIME_OFF_TYPE, TIME_MS)
+        || !write_u32_unaligned(out_va + MMTIME_OFF_MS, ms)
+    {
+        return MMSYSERR_INVALPARAM
+    }
+    TIMERR_NOERROR
+}
