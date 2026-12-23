@@ -1,0 +1,1041 @@
+/// DXR 1.1 acceleration structures & Shader Binding Table (SBT) layout,
+/// mesh / amplification shader pipeline descriptors, and MetalFX descriptors
+/// (spatial live-backed via `d3d12_resources` / `d3d12_cmdlist`; temporal,
+/// temporal denoised, and frame interpolation honestly returning
+/// `ExtrasError.UnsupportedBridge("port_metal4::<exact_missing_op>")`).
+namespace d3d12_extras
+
+// ---------------------------------------------------------------------------
+// Bridge selector names (`ExtrasError.UnsupportedBridge`)
+// ---------------------------------------------------------------------------
+
+pub const BRIDGE_SUPPORTS_RAYTRACING: str = "port_metal4::Device.supports_raytracing"
+pub const BRIDGE_SUPPORTS_RAYTRACING_FROM_RENDER: str = "port_metal4::Device.supports_raytracing_from_render"
+pub const BRIDGE_AS_SIZES: str = "port_metal4::Device.acceleration_structure_sizes"
+pub const BRIDGE_AS_NEW: str = "port_metal4::AccelerationStructure.new"
+pub const BRIDGE_BUILD_AS: str = "port_metal4::ComputeEncoder.build_acceleration_structure"
+pub const BRIDGE_REFIT_AS: str = "port_metal4::ComputeEncoder.refit_acceleration_structure"
+pub const BRIDGE_COPY_AS: str = "port_metal4::ComputeEncoder.copy_acceleration_structure"
+pub const BRIDGE_WRITE_COMPACTED_AS_SIZE: str = "port_metal4::ComputeEncoder.write_compacted_acceleration_structure_size"
+pub const BRIDGE_VFT_NEW: str = "port_metal4::VisibleFunctionTable.new"
+pub const BRIDGE_IFT_NEW: str = "port_metal4::IntersectionFunctionTable.new"
+pub const BRIDGE_DISPATCH_RAYS: str = "port_metal4::ComputeEncoder.dispatch_rays"
+
+pub const BRIDGE_MESH_PSO_NEW: str = "port_metal4::MeshRenderPipeline.new"
+pub const BRIDGE_DRAW_MESH: str = "port_metal4::RenderEncoder.draw_mesh_threadgroups"
+pub const BRIDGE_DRAW_MESH_INDIRECT: str = "port_metal4::RenderEncoder.draw_mesh_threadgroups_indirect"
+
+pub const BRIDGE_SUPPORTS_TEMPORAL_SCALER: str = "port_metal4::supports_temporal_scaler"
+pub const BRIDGE_TEMPORAL_SCALER_NEW: str = "port_metal4::TemporalScaler.new"
+pub const BRIDGE_TEMPORAL_SCALER_ENCODE: str = "port_metal4::TemporalScaler.encode"
+pub const BRIDGE_SUPPORTS_TEMPORAL_DENOISED_SCALER: str = "port_metal4::supports_temporal_denoised_scaler"
+pub const BRIDGE_TEMPORAL_DENOISED_SCALER_NEW: str = "port_metal4::TemporalDenoisedScaler.new"
+pub const BRIDGE_TEMPORAL_DENOISED_SCALER_ENCODE: str = "port_metal4::TemporalDenoisedScaler.encode"
+pub const BRIDGE_SUPPORTS_FRAME_INTERPOLATOR: str = "port_metal4::supports_frame_interpolator"
+pub const BRIDGE_FRAME_INTERPOLATOR_NEW: str = "port_metal4::FrameInterpolator.new"
+pub const BRIDGE_FRAME_INTERPOLATOR_ENCODE: str = "port_metal4::FrameInterpolator.encode"
+
+// ---------------------------------------------------------------------------
+// 1. DXR 1.1 constants & alignments
+// ---------------------------------------------------------------------------
+
+pub const RT_TYPE_TOP_LEVEL: u32 = 0
+pub const RT_TYPE_BOTTOM_LEVEL: u32 = 1
+
+pub const RT_ELEMENTS_LAYOUT_ARRAY: u32 = 0
+pub const RT_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS: u32 = 1
+
+pub const RT_BUILD_FLAG_NONE: u32 = 0x0
+pub const RT_BUILD_FLAG_ALLOW_UPDATE: u32 = 0x1
+pub const RT_BUILD_FLAG_ALLOW_COMPACTION: u32 = 0x2
+pub const RT_BUILD_FLAG_PREFER_FAST_TRACE: u32 = 0x4
+pub const RT_BUILD_FLAG_PREFER_FAST_BUILD: u32 = 0x8
+pub const RT_BUILD_FLAG_MINIMIZE_MEMORY: u32 = 0x10
+pub const RT_BUILD_FLAG_PERFORM_UPDATE: u32 = 0x20
+pub const RT_BUILD_FLAG_KNOWN_MASK: u32 = 0x3F
+
+pub const RT_GEOMETRY_TRIANGLES: u32 = 0
+pub const RT_GEOMETRY_PROCEDURAL_AABBS: u32 = 1
+
+pub const RT_GEOMETRY_FLAG_NONE: u32 = 0x0
+pub const RT_GEOMETRY_FLAG_OPAQUE: u32 = 0x1
+pub const RT_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT: u32 = 0x2
+pub const RT_GEOMETRY_FLAG_KNOWN_MASK: u32 = 0x3
+
+pub const RT_INSTANCE_FLAG_NONE: u8 = 0x0
+pub const RT_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE: u8 = 0x1
+pub const RT_INSTANCE_FLAG_TRIANGLE_FRONT_CCW: u8 = 0x2
+pub const RT_INSTANCE_FLAG_FORCE_OPAQUE: u8 = 0x4
+pub const RT_INSTANCE_FLAG_FORCE_NON_OPAQUE: u8 = 0x8
+pub const RT_INSTANCE_FLAG_KNOWN_MASK: u8 = 0x0F
+
+pub const RT_AS_BYTE_ALIGNMENT: u64 = 256
+pub const RT_INSTANCE_DESC_BYTE_ALIGNMENT: u64 = 16
+pub const RT_INSTANCE_DESC_PTR_ALIGNMENT: u64 = 8
+pub const RT_INSTANCE_DESC_SIZE: u64 = 64
+pub const RT_TRANSFORM_3X4_BYTE_ALIGNMENT: u64 = 16
+pub const RT_AABB_BYTE_ALIGNMENT: u64 = 8
+pub const RT_AABB_SIZE: u64 = 24
+pub const RT_GEOMETRY_DESC_SIZE: u64 = 56
+pub const RT_HEADER_SIZE: u64 = 64
+pub const RT_METAL_INSTANCE_STRIDE: u64 = 72
+
+pub const RT_SHADER_IDENTIFIER_SIZE: u64 = 32
+pub const RT_SHADER_RECORD_BYTE_ALIGNMENT: u64 = 32
+pub const RT_SHADER_TABLE_BYTE_ALIGNMENT: u64 = 64
+pub const RT_MAX_RAY_GENERATION_THREADS: u64 = 1u64 << 30
+pub const RT_MAX_ATTRIBUTE_SIZE: u32 = 32
+pub const RT_MAX_TRACE_RECURSION_DEPTH: u32 = 31
+
+pub const RT_MAX_INSTANCE_ID: u32 = 0x00FF_FFFF
+pub const RT_MAX_INSTANCE_CONTRIBUTION: u32 = 0x00FF_FFFF
+
+/// `D3D12_RAYTRACING_INSTANCE_DESC` (exact 64-byte wire layout, align 8):
+/// - bytes `0..48`: 3x4 row-major float affine transform (`12` x `f32`)
+/// - bytes `48..52`: `InstanceID : 24` (bits 0..23) | `InstanceMask : 8` (bits 24..31)
+/// - bytes `52..56`: `InstanceContributionToHitGroupIndex : 24` | `Flags : 8`
+/// - bytes `56..64`: `AccelerationStructure` (`u64` GPU VA, 256-byte aligned)
+@repr(C, nopad)
+@derive(Copy, Show)
+pub struct RaytracingInstanceDesc {
+    pub transform: [f32; 12]
+    pub id_mask: u32
+    pub contribution_flags: u32
+    pub acceleration_structure: u64
+}
+
+/// 3x4 row-major identity transform matrix.
+pub fn rt_identity_transform() -> [f32; 12] {
+    [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+    ]
+}
+
+/// Construct a validated 64-byte `RaytracingInstanceDesc` without silently
+/// truncating 24-bit fields.
+pub fn RaytracingInstanceDesc.new(
+    transform: [f32; 12],
+    instance_id: u32,
+    instance_mask: u8,
+    contribution: u32,
+    flags: u8,
+    acceleration_structure: u64,
+) -> RaytracingInstanceDesc fails { ExtrasError } {
+    if instance_id > RT_MAX_INSTANCE_ID {
+        fail .InvalidArg { message: "InstanceID ($instance_id) exceeds 24-bit maximum ($RT_MAX_INSTANCE_ID)" }
+    }
+    if contribution > RT_MAX_INSTANCE_CONTRIBUTION {
+        fail .InvalidArg {
+            message: "InstanceContributionToHitGroupIndex ($contribution) exceeds 24-bit maximum ($RT_MAX_INSTANCE_CONTRIBUTION)"
+        }
+    }
+    let id_mask = instance_id | (instance_mask.to_u32() << 24)
+    let contribution_flags = contribution | (flags.to_u32() << 24)
+    let d = RaytracingInstanceDesc {
+        transform
+        id_mask
+        contribution_flags
+        acceleration_structure
+    }
+    d.validate()?
+    d
+}
+
+/// Extract the 24-bit `InstanceID`.
+pub fn RaytracingInstanceDesc.instance_id(d: RaytracingInstanceDesc) -> u32 {
+    d.id_mask & RT_MAX_INSTANCE_ID
+}
+
+/// Extract the 8-bit `InstanceMask`.
+pub fn RaytracingInstanceDesc.instance_mask(d: RaytracingInstanceDesc) -> u8 {
+    ((d.id_mask >> 24) & 0xFFu32).to_u8()
+}
+
+/// Extract the 24-bit `InstanceContributionToHitGroupIndex`.
+pub fn RaytracingInstanceDesc.contribution(d: RaytracingInstanceDesc) -> u32 {
+    d.contribution_flags & RT_MAX_INSTANCE_CONTRIBUTION
+}
+
+/// Extract the 8-bit `Flags`.
+pub fn RaytracingInstanceDesc.flags(d: RaytracingInstanceDesc) -> u8 {
+    ((d.contribution_flags >> 24) & 0xFFu32).to_u8()
+}
+
+/// Validate `D3D12_RAYTRACING_INSTANCE_DESC` flags and BLAS GPU VA alignment.
+pub fn RaytracingInstanceDesc.validate(d: RaytracingInstanceDesc) fails { ExtrasError } {
+    let flags = d.flags()
+    if (flags & (0xFFu8 ^ RT_INSTANCE_FLAG_KNOWN_MASK)) != 0u8 {
+        fail .InvalidArg { message: "unknown D3D12_RAYTRACING_INSTANCE_FLAGS bits in $flags" }
+    }
+    let both_opaque = RT_INSTANCE_FLAG_FORCE_OPAQUE | RT_INSTANCE_FLAG_FORCE_NON_OPAQUE
+    if (flags & both_opaque) == both_opaque {
+        fail .InvalidArg { message: "FORCE_OPAQUE and FORCE_NON_OPAQUE cannot both be set" }
+    }
+    if d.acceleration_structure != 0u64 && (d.acceleration_structure % RT_AS_BYTE_ALIGNMENT) != 0u64 {
+        fail .InvalidArg {
+            message: "instance AccelerationStructure VA (${d.acceleration_structure}) must be $RT_AS_BYTE_ALIGNMENT-byte aligned"
+        }
+    }
+}
+
+/// Pack `d` into its exact 64-byte little-endian D3D12 wire representation
+/// (bit-preserving for floats; zero unaligned pointer loads/stores).
+pub fn RaytracingInstanceDesc.pack(d: RaytracingInstanceDesc) -> [u8; 64] {
+    let out: [u8; 64] = [0; 64]
+    for i in 0u64..12u64 {
+        std.bytes.store_u32_le_slice(mut out, i * 4u64, std.f32.to_bits(d.transform[i]))
+    }
+    std.bytes.store_u32_le_slice(mut out, 48u64, d.id_mask)
+    std.bytes.store_u32_le_slice(mut out, 52u64, d.contribution_flags)
+    std.bytes.store_u64_le_slice(mut out, 56u64, d.acceleration_structure)
+    out
+}
+
+/// Unpack a 64-byte little-endian `D3D12_RAYTRACING_INSTANCE_DESC` from `data[offset..]`.
+/// Preserves raw wire bits without failing on unknown flags; call `.validate()`
+/// to enforce D3D12 flag and alignment rules.
+pub fn RaytracingInstanceDesc.unpack(data: [u8], offset: u64) -> RaytracingInstanceDesc fails { ExtrasError } {
+    let _ = checked_range_u64(offset, RT_INSTANCE_DESC_SIZE, data.len(), "RaytracingInstanceDesc")?
+    let tf: [f32; 12] = [0.0f32; 12]
+    for i in 0u64..12u64 {
+        tf[i] = std.f32.from_bits(std.bytes.load_u32_le(data, offset + i * 4u64))
+    }
+    RaytracingInstanceDesc {
+        transform: tf
+        id_mask: std.bytes.load_u32_le(data, offset + 48u64)
+        contribution_flags: std.bytes.load_u32_le(data, offset + 52u64)
+        acceleration_structure: std.bytes.load_u64_le(data, offset + 56u64)
+    }
+}
+
+/// `D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC` (48 bytes).
+@repr(C, nopad)
+@derive(Copy, Eq, Hash, Show)
+pub struct RaytracingTrianglesDesc {
+    pub transform_3x4: u64 = 0
+    pub index_format: u32 = 0
+    pub vertex_format: u32 = 0
+    pub index_count: u32 = 0
+    pub vertex_count: u32 = 0
+    pub index_buffer: u64 = 0
+    pub vertex_buffer_start: u64 = 0
+    pub vertex_buffer_stride: u64 = 0
+}
+
+/// `D3D12_RAYTRACING_GEOMETRY_AABBS_DESC` (24 bytes).
+@repr(C, nopad)
+@derive(Copy, Eq, Hash, Show)
+pub struct RaytracingAabbsDesc {
+    pub aabb_count: u64 = 0
+    pub start: u64 = 0
+    pub stride: u64 = 0
+}
+
+/// One BLAS geometry entry (`Triangles` or `Aabbs`, 56 bytes).
+@derive(Copy, Eq, Hash, Show)
+pub enum RaytracingGeometry {
+    Triangles { flags: u32, desc: RaytracingTrianglesDesc }
+    Aabbs { flags: u32, desc: RaytracingAabbsDesc }
+}
+
+/// `DXGI_FORMAT` -> `(element_bytes, component_alignment)` for DXR BLAS vertices.
+pub fn rt_vertex_format_layout(dxgi: u32) -> Option<(u64, u64)> {
+    match dxgi {
+        6u32 => .Some((12u64, 4u64))  // R32G32B32_FLOAT
+        16u32 => .Some((8u64, 4u64))  // R32G32_FLOAT
+        10u32 => .Some((8u64, 2u64))  // R16G16B16A16_FLOAT
+        34u32 => .Some((4u64, 2u64))  // R16G16_FLOAT
+        13u32 => .Some((8u64, 2u64))  // R16G16B16A16_SNORM
+        37u32 => .Some((4u64, 2u64))  // R16G16_SNORM
+        11u32 => .Some((8u64, 2u64))  // R16G16B16A16_UNORM
+        35u32 => .Some((4u64, 2u64))  // R16G16_UNORM
+        24u32 => .Some((4u64, 4u64))  // R10G10B10A2_UNORM
+        28u32 => .Some((4u64, 1u64))  // R8G8B8A8_UNORM
+        49u32 => .Some((2u64, 1u64))  // R8G8_UNORM
+        31u32 => .Some((4u64, 1u64))  // R8G8B8A8_SNORM
+        51u32 => .Some((2u64, 1u64))  // R8G8_SNORM
+        _ => .None
+    }
+}
+
+pub fn RaytracingGeometry.validate(g: RaytracingGeometry, with_buffers: bool) fails { ExtrasError } {
+    match g {
+        .Triangles { flags, desc } => {
+            if (flags & (std.u32.MAX ^ RT_GEOMETRY_FLAG_KNOWN_MASK)) != 0u32 {
+                fail .InvalidArg { message: "unknown D3D12_RAYTRACING_GEOMETRY_FLAGS $flags" }
+            }
+            let .Some((elem_bytes, comp_align)) = rt_vertex_format_layout(desc.vertex_format) else {
+                fail .InvalidArg { message: "unsupported DXR triangle vertex format ${desc.vertex_format}" }
+            }
+            if desc.index_format == 0u32 {
+                if desc.index_count != 0u32 || (with_buffers && desc.index_buffer != 0u64) {
+                    fail .InvalidArg { message: "non-indexed DXR geometry requires index_count == 0 and index_buffer == 0" }
+                }
+                if (desc.vertex_count % 3u32) != 0u32 {
+                    fail .InvalidArg { message: "non-indexed DXR vertex_count (${desc.vertex_count}) must be a multiple of 3" }
+                }
+            } else {
+                let .Some(ifmt) = d3d12_types.index_format(desc.index_format) else {
+                    fail .InvalidArg { message: "unsupported DXR index format ${desc.index_format} (expected R16_UINT=57 or R32_UINT=42)" }
+                }
+                if (desc.index_count % 3u32) != 0u32 {
+                    fail .InvalidArg { message: "indexed DXR index_count (${desc.index_count}) must be a multiple of 3" }
+                }
+                if with_buffers && desc.index_count > 0u32 {
+                    if desc.index_buffer == 0u64 {
+                        fail .InvalidArg { message: "indexed DXR geometry with index_count > 0 requires index_buffer != 0" }
+                    }
+                    if (desc.index_buffer % ifmt.size.to_u64()) != 0u64 {
+                        fail .InvalidArg { message: "DXR index_buffer VA must be ${ifmt.size}-byte aligned" }
+                    }
+                    let _ = checked_mul_u64(desc.index_count.to_u64(), ifmt.size.to_u64(), "DXR index buffer bytes")?
+                }
+            }
+            if with_buffers && desc.transform_3x4 != 0u64 && (desc.transform_3x4 % RT_TRANSFORM_3X4_BYTE_ALIGNMENT) != 0u64 {
+                fail .InvalidArg { message: "DXR transform_3x4 VA must be $RT_TRANSFORM_3X4_BYTE_ALIGNMENT-byte aligned" }
+            }
+            if with_buffers && desc.vertex_count > 0u32 {
+                if desc.vertex_buffer_start == 0u64 {
+                    fail .InvalidArg { message: "DXR geometry with vertex_count > 0 requires vertex_buffer_start != 0" }
+                }
+                if desc.vertex_buffer_stride < elem_bytes {
+                    fail .InvalidArg {
+                        message: "DXR vertex_buffer_stride (${desc.vertex_buffer_stride}) < vertex element size ($elem_bytes)"
+                    }
+                }
+                if (desc.vertex_buffer_stride % comp_align) != 0u64 || (desc.vertex_buffer_start % comp_align) != 0u64 {
+                    fail .InvalidArg { message: "DXR vertex buffer address/stride must be $comp_align-byte aligned" }
+                }
+                let _ = checked_mul_u64((desc.vertex_count - 1u32).to_u64(), desc.vertex_buffer_stride, "DXR vertex buffer span")?
+            }
+        }
+        .Aabbs { flags, desc } => {
+            if (flags & (std.u32.MAX ^ RT_GEOMETRY_FLAG_KNOWN_MASK)) != 0u32 {
+                fail .InvalidArg { message: "unknown D3D12_RAYTRACING_GEOMETRY_FLAGS $flags" }
+            }
+            if with_buffers && desc.aabb_count > 0u64 {
+                if desc.start == 0u64 || (desc.start % RT_AABB_BYTE_ALIGNMENT) != 0u64 {
+                    fail .InvalidArg { message: "DXR AABB start VA must be non-zero and $RT_AABB_BYTE_ALIGNMENT-byte aligned" }
+                }
+                if desc.stride < RT_AABB_SIZE || (desc.stride % RT_AABB_BYTE_ALIGNMENT) != 0u64 {
+                    fail .InvalidArg { message: "DXR AABB stride (${desc.stride}) must be >= $RT_AABB_SIZE and 8-byte aligned" }
+                }
+                let _ = checked_mul_u64(desc.aabb_count, desc.stride, "DXR AABB buffer span")?
+            }
+        }
+    }
+}
+
+/// `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS` (non-`Copy`).
+@derive(Eq, Hash, Show)
+pub enum RaytracingBuildInputs {
+    TopLevel {
+        flags: u32
+        instance_count: u32
+        instance_descs_va: u64
+        array_of_pointers: bool
+    }
+    BottomLevel {
+        flags: u32
+        geometries: Vec<RaytracingGeometry>
+    }
+}
+
+pub fn validate_rt_build_flags(flags: u32) fails { ExtrasError } {
+    if (flags & (std.u32.MAX ^ RT_BUILD_FLAG_KNOWN_MASK)) != 0u32 {
+        fail .InvalidArg { message: "unknown D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS $flags" }
+    }
+    let fast_both = RT_BUILD_FLAG_PREFER_FAST_TRACE | RT_BUILD_FLAG_PREFER_FAST_BUILD
+    if (flags & fast_both) == fast_both {
+        fail .InvalidArg { message: "PREFER_FAST_TRACE and PREFER_FAST_BUILD cannot both be set" }
+    }
+    if (flags & RT_BUILD_FLAG_PERFORM_UPDATE) != 0u32 && (flags & RT_BUILD_FLAG_ALLOW_UPDATE) == 0u32 {
+        fail .InvalidArg { message: "PERFORM_UPDATE requires ALLOW_UPDATE" }
+    }
+}
+
+pub fn RaytracingBuildInputs.flags(inp: RaytracingBuildInputs) -> u32 {
+    match inp {
+        .TopLevel { flags, .. } | .BottomLevel { flags, .. } => flags
+    }
+}
+
+pub fn RaytracingBuildInputs.validate(inp: RaytracingBuildInputs, with_buffers: bool) fails { ExtrasError } {
+    validate_rt_build_flags(inp.flags())?
+    match inp {
+        .TopLevel { instance_count, instance_descs_va, array_of_pointers, .. } => {
+            let _ = rt_result_header_size(instance_count)?
+            let _ = rt_metal_instance_scratch_bytes(instance_count)?
+            if with_buffers && instance_count > 0u32 {
+                if instance_descs_va == 0u64 {
+                    fail .InvalidArg { message: "TLAS build with instance_count > 0 requires instance_descs_va != 0" }
+                }
+                let align = if array_of_pointers { RT_INSTANCE_DESC_PTR_ALIGNMENT } else { RT_INSTANCE_DESC_BYTE_ALIGNMENT }
+                if (instance_descs_va % align) != 0u64 {
+                    fail .InvalidArg { message: "TLAS instance_descs_va ($instance_descs_va) must be $align-byte aligned" }
+                }
+            }
+        }
+        .BottomLevel { geometries, .. } => {
+            for i in 0u64..geometries.len() {
+                geometries[i].validate(with_buffers)?
+            }
+        }
+    }
+}
+
+/// `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC` (non-`Copy`).
+@derive(Eq, Hash, Show)
+pub struct RaytracingBuildDesc {
+    pub dest_va: u64
+    pub inputs: RaytracingBuildInputs
+    pub source_va: u64 = 0
+    pub scratch_va: u64
+}
+
+pub fn RaytracingBuildDesc.validate(d: RaytracingBuildDesc) fails { ExtrasError } {
+    if d.dest_va == 0u64 || (d.dest_va % RT_AS_BYTE_ALIGNMENT) != 0u64 {
+        fail .InvalidArg { message: "dest_va must be non-zero and $RT_AS_BYTE_ALIGNMENT-byte aligned" }
+    }
+    if d.scratch_va == 0u64 || (d.scratch_va % RT_AS_BYTE_ALIGNMENT) != 0u64 {
+        fail .InvalidArg { message: "scratch_va must be non-zero and $RT_AS_BYTE_ALIGNMENT-byte aligned" }
+    }
+    let is_update = (d.inputs.flags() & RT_BUILD_FLAG_PERFORM_UPDATE) != 0u32
+    if is_update {
+        if d.source_va == 0u64 || (d.source_va % RT_AS_BYTE_ALIGNMENT) != 0u64 {
+            fail .InvalidArg { message: "PERFORM_UPDATE requires non-zero $RT_AS_BYTE_ALIGNMENT-byte aligned source_va" }
+        }
+    } else if d.source_va != 0u64 && (d.source_va % RT_AS_BYTE_ALIGNMENT) != 0u64 {
+        fail .InvalidArg { message: "source_va must be $RT_AS_BYTE_ALIGNMENT-byte aligned" }
+    }
+    d.inputs.validate(true)?
+}
+
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO` (24 bytes).
+@repr(C, nopad)
+@derive(Copy, Eq, Hash, Show)
+pub struct RaytracingPrebuildInfo {
+    pub result_data_max_size_in_bytes: u64 = 0
+    pub scratch_data_size_in_bytes: u64 = 0
+    pub update_scratch_data_size_in_bytes: u64 = 0
+}
+
+/// Deterministic D3D12-side GPU header + per-instance contribution table size,
+/// aligned up to 256 bytes (`RT_AS_BYTE_ALIGNMENT`).
+pub fn rt_result_header_size(instance_count: u32) -> u64 fails { ExtrasError } {
+    let contrib = checked_mul_u64(instance_count.to_u64(), 4u64, "RT instance contribution bytes")?
+    let raw = checked_add_u64(RT_HEADER_SIZE, contrib, "RT header + contributions")?
+    align_up_u64(raw, RT_AS_BYTE_ALIGNMENT, "RT result header alignment")?
+}
+
+/// Scratch bytes needed for converted 72-byte Metal indirect instance descs,
+/// aligned up to 256 bytes.
+pub fn rt_metal_instance_scratch_bytes(instance_count: u32) -> u64 fails { ExtrasError } {
+    let raw = checked_mul_u64(instance_count.to_u64(), RT_METAL_INSTANCE_STRIDE, "RT Metal instance scratch")?
+    align_up_u64(raw, RT_AS_BYTE_ALIGNMENT, "RT Metal instance scratch alignment")?
+}
+
+// ---------------------------------------------------------------------------
+// Shader Binding Table (SBT) layout & `DispatchRays` validation
+// ---------------------------------------------------------------------------
+
+/// `D3D12_GPU_VIRTUAL_ADDRESS_RANGE` (16 bytes).
+@repr(C, nopad)
+@derive(Copy, Eq, Hash, Show)
+pub struct ShaderRecordRange {
+    pub start_address: u64 = 0
+    pub size_in_bytes: u64 = 0
+}
+
+/// `D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE` (24 bytes).
+@repr(C, nopad)
+@derive(Copy, Eq, Hash, Show)
+pub struct ShaderTableRange {
+    pub start_address: u64 = 0
+    pub size_in_bytes: u64 = 0
+    pub stride_in_bytes: u64 = 0
+}
+
+/// `D3D12_DISPATCH_RAYS_DESC` (non-`Copy`, > 64 bytes).
+@derive(Eq, Hash, Show)
+pub struct DispatchRaysDesc {
+    pub ray_generation: ShaderRecordRange = ShaderRecordRange {}
+    pub miss_shader_table: ShaderTableRange = ShaderTableRange {}
+    pub hit_group_table: ShaderTableRange = ShaderTableRange {}
+    pub callable_shader_table: ShaderTableRange = ShaderTableRange {}
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub depth: u32 = 0
+}
+
+/// Compute the aligned SBT record stride (`align_up(32 + local_root_args_bytes, 32)`).
+pub fn sbt_aligned_record_stride(local_root_args_bytes: u64) -> u64 fails { ExtrasError } {
+    let raw = checked_add_u64(RT_SHADER_IDENTIFIER_SIZE, local_root_args_bytes, "SBT record size")?
+    align_up_u64(raw, RT_SHADER_RECORD_BYTE_ALIGNMENT, "SBT record stride alignment")?
+}
+
+/// Align an SBT sub-table byte offset up to `RT_SHADER_TABLE_BYTE_ALIGNMENT` (64 B).
+pub fn sbt_aligned_table_offset(offset: u64) -> u64 fails { ExtrasError } {
+    align_up_u64(offset, RT_SHADER_TABLE_BYTE_ALIGNMENT, "SBT table offset alignment")?
+}
+
+/// Computed offsets & total size of a contiguous SBT buffer (non-`Copy`).
+@derive(Eq, Hash, Show)
+pub struct SbtBufferLayout {
+    pub raygen_offset: u64
+    pub raygen_size: u64
+    pub miss_offset: u64
+    pub miss_stride: u64
+    pub miss_size: u64
+    pub hit_group_offset: u64
+    pub hit_group_stride: u64
+    pub hit_group_size: u64
+    pub callable_offset: u64
+    pub callable_stride: u64
+    pub callable_size: u64
+    pub total_size: u64
+}
+
+/// Build an aligned contiguous SBT buffer layout (64-byte table starts,
+/// 32-byte record strides).
+pub fn build_sbt_layout(
+    raygen_local_bytes: u64,
+    miss_count: u32,
+    miss_local_bytes: u64,
+    hit_group_count: u32,
+    hit_group_local_bytes: u64,
+    callable_count: u32,
+    callable_local_bytes: u64,
+) -> SbtBufferLayout fails { ExtrasError } {
+    let raygen_offset: u64 = 0u64
+    let raygen_size = sbt_aligned_record_stride(raygen_local_bytes)?
+
+    let miss_offset = sbt_aligned_table_offset(raygen_size)?
+    let miss_stride = if miss_count > 0u32 { sbt_aligned_record_stride(miss_local_bytes)? } else { 0u64 }
+    let miss_size = checked_mul_u64(miss_count.to_u64(), miss_stride, "SBT miss table size")?
+
+    let hit_group_offset = sbt_aligned_table_offset(checked_add_u64(miss_offset, miss_size, "SBT hit offset")?)?
+    let hit_group_stride = if hit_group_count > 0u32 { sbt_aligned_record_stride(hit_group_local_bytes)? } else { 0u64 }
+    let hit_group_size = checked_mul_u64(hit_group_count.to_u64(), hit_group_stride, "SBT hit table size")?
+
+    let callable_offset = sbt_aligned_table_offset(checked_add_u64(hit_group_offset, hit_group_size, "SBT callable offset")?)?
+    let callable_stride = if callable_count > 0u32 { sbt_aligned_record_stride(callable_local_bytes)? } else { 0u64 }
+    let callable_size = checked_mul_u64(callable_count.to_u64(), callable_stride, "SBT callable table size")?
+
+    let total_size = checked_add_u64(callable_offset, callable_size, "SBT total size")?
+    SbtBufferLayout {
+        raygen_offset
+        raygen_size
+        miss_offset
+        miss_stride
+        miss_size
+        hit_group_offset
+        hit_group_stride
+        hit_group_size
+        callable_offset
+        callable_stride
+        callable_size
+        total_size
+    }
+}
+
+/// Bind `layout` to a 64-byte-aligned base GPU VA and produce a `DispatchRaysDesc`.
+pub fn SbtBufferLayout.to_dispatch_rays(
+    l: SbtBufferLayout,
+    base_va: u64,
+    width: u32,
+    height: u32,
+    depth: u32,
+) -> DispatchRaysDesc fails { ExtrasError } {
+    if base_va == 0u64 || (base_va % RT_SHADER_TABLE_BYTE_ALIGNMENT) != 0u64 {
+        fail .InvalidArg { message: "SBT base_va must be non-zero and $RT_SHADER_TABLE_BYTE_ALIGNMENT-byte aligned" }
+    }
+    let _ = checked_add_u64(base_va, l.total_size, "SBT address range")?
+    let desc = DispatchRaysDesc {
+        ray_generation: ShaderRecordRange { start_address: base_va + l.raygen_offset, size_in_bytes: l.raygen_size }
+        miss_shader_table: if l.miss_size > 0u64 {
+            ShaderTableRange { start_address: base_va + l.miss_offset, size_in_bytes: l.miss_size, stride_in_bytes: l.miss_stride }
+        } else { ShaderTableRange {} }
+        hit_group_table: if l.hit_group_size > 0u64 {
+            ShaderTableRange { start_address: base_va + l.hit_group_offset, size_in_bytes: l.hit_group_size, stride_in_bytes: l.hit_group_stride }
+        } else { ShaderTableRange {} }
+        callable_shader_table: if l.callable_size > 0u64 {
+            ShaderTableRange { start_address: base_va + l.callable_offset, size_in_bytes: l.callable_size, stride_in_bytes: l.callable_stride }
+        } else { ShaderTableRange {} }
+        width
+        height
+        depth
+    }
+    desc.validate()?
+    desc
+}
+
+pub fn validate_shader_table(name: str, t: ShaderTableRange) fails { ExtrasError } {
+    if t.size_in_bytes == 0u64 {
+        if t.start_address != 0u64 || t.stride_in_bytes != 0u64 {
+            fail .InvalidArg { message: "$name has size_in_bytes == 0 but non-zero start_address or stride" }
+        }
+        return
+    }
+    if t.start_address == 0u64 || (t.start_address % RT_SHADER_TABLE_BYTE_ALIGNMENT) != 0u64 {
+        fail .InvalidArg { message: "$name start_address must be non-zero and $RT_SHADER_TABLE_BYTE_ALIGNMENT-byte aligned" }
+    }
+    if t.size_in_bytes < RT_SHADER_IDENTIFIER_SIZE {
+        fail .InvalidArg { message: "$name size_in_bytes (${t.size_in_bytes}) < shader identifier size ($RT_SHADER_IDENTIFIER_SIZE)" }
+    }
+    let _ = checked_add_u64(t.start_address, t.size_in_bytes, "$name VA range")?
+    if t.stride_in_bytes != 0u64 {
+        if t.stride_in_bytes < RT_SHADER_RECORD_BYTE_ALIGNMENT || (t.stride_in_bytes % RT_SHADER_RECORD_BYTE_ALIGNMENT) != 0u64 {
+            fail .InvalidArg {
+                message: "$name stride_in_bytes (${t.stride_in_bytes}) must be a multiple of $RT_SHADER_RECORD_BYTE_ALIGNMENT (or 0)"
+            }
+        }
+        if t.size_in_bytes < t.stride_in_bytes {
+            fail .InvalidArg { message: "$name size_in_bytes (${t.size_in_bytes}) < stride_in_bytes (${t.stride_in_bytes})" }
+        }
+    }
+}
+
+pub fn DispatchRaysDesc.validate(d: DispatchRaysDesc) fails { ExtrasError } {
+    if d.ray_generation.start_address == 0u64 || (d.ray_generation.start_address % RT_SHADER_TABLE_BYTE_ALIGNMENT) != 0u64 {
+        fail .InvalidArg {
+            message: "ray_generation start_address must be non-zero and $RT_SHADER_TABLE_BYTE_ALIGNMENT-byte aligned"
+        }
+    }
+    if d.ray_generation.size_in_bytes < RT_SHADER_IDENTIFIER_SIZE {
+        fail .InvalidArg {
+            message: "ray_generation size_in_bytes (${d.ray_generation.size_in_bytes}) < $RT_SHADER_IDENTIFIER_SIZE"
+        }
+    }
+    let _ = checked_add_u64(d.ray_generation.start_address, d.ray_generation.size_in_bytes, "ray_generation VA range")?
+    validate_shader_table("miss_shader_table", d.miss_shader_table)?
+    validate_shader_table("hit_group_table", d.hit_group_table)?
+    validate_shader_table("callable_shader_table", d.callable_shader_table)?
+    let xy = checked_mul_u64(d.width.to_u64(), d.height.to_u64(), "DispatchRays thread count")?
+    let xyz = checked_mul_u64(xy, d.depth.to_u64(), "DispatchRays thread count")?
+    if xyz > RT_MAX_RAY_GENERATION_THREADS {
+        fail .InvalidArg { message: "DispatchRays total threads ($xyz) exceeds D3D12 limit ($RT_MAX_RAY_GENERATION_THREADS)" }
+    }
+}
+
+/// Honest DXR bridge entrypoints (validate first, then report exact missing selector).
+pub fn supports_raytracing() -> bool fails { ExtrasError } {
+    fail .UnsupportedBridge(BRIDGE_SUPPORTS_RAYTRACING)
+}
+
+pub fn supports_raytracing_from_render() -> bool fails { ExtrasError } {
+    fail .UnsupportedBridge(BRIDGE_SUPPORTS_RAYTRACING_FROM_RENDER)
+}
+
+pub fn get_raytracing_prebuild_info(inputs: RaytracingBuildInputs) -> RaytracingPrebuildInfo fails { ExtrasError } {
+    inputs.validate(false)?
+    fail .UnsupportedBridge(BRIDGE_AS_SIZES)
+}
+
+pub fn build_raytracing_acceleration_structure(desc: RaytracingBuildDesc) fails { ExtrasError } {
+    desc.validate()?
+    fail .UnsupportedBridge(BRIDGE_BUILD_AS)
+}
+
+pub fn dispatch_rays(desc: DispatchRaysDesc) fails { ExtrasError } {
+    desc.validate()?
+    fail .UnsupportedBridge(BRIDGE_DISPATCH_RAYS)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Mesh / Amplification shaders (`AS + MS + PS`, `DispatchMesh`)
+// ---------------------------------------------------------------------------
+
+pub const MESH_MAX_DISPATCH_DIM: u32 = 65535
+pub const MESH_MAX_DISPATCH_GROUPS: u64 = 1u64 << 22
+pub const MESH_MAX_PAYLOAD_BYTES: u32 = 16384
+pub const MESH_MAX_METAL_GRID_PER_OBJECT_TG: u32 = 1024
+pub const MESH_MAX_THREADS_PER_GROUP: u32 = 128
+pub const MESH_MAX_OUTPUT_VERTICES: u32 = 256
+pub const MESH_MAX_OUTPUT_PRIMITIVES: u32 = 256
+pub const MESH_MAX_RENDER_TARGETS: u64 = 8
+
+/// `D3D12` amplification + mesh + pixel pipeline state descriptor (non-`Copy`).
+pub struct MeshPipelineDesc {
+    pub amplification: Option<d3d12_pipeline.ShaderSource> = .None
+    pub mesh: d3d12_pipeline.ShaderSource
+    pub pixel: Option<d3d12_pipeline.ShaderSource> = .None
+    pub object_threads: Option<[u32; 3]> = .None
+    pub mesh_threads: [u32; 3] = [1u32, 1u32, 1u32]
+    pub payload_bytes: u32 = 0
+    pub max_output_vertices: u32 = 0
+    pub max_output_primitives: u32 = 0
+    pub max_mesh_grid_per_object_tg: u32 = 0
+    pub rtv_formats: Vec<u32> = []
+    pub dsv_format: u32 = 0
+    pub sample_count: u32 = 1
+    pub sample_mask: u32 = 0xFFFF_FFFF
+    pub topology_type: u32 = d3d12_types.TOPO_TYPE_TRIANGLE
+    pub blend: d3d12_pipeline.BlendDesc = d3d12_pipeline.BlendDesc.default()
+    pub rasterizer: d3d12_pipeline.RasterizerDesc = d3d12_pipeline.RasterizerDesc.default()
+    pub depth_stencil: d3d12_pipeline.D3dDepthStencilDesc = d3d12_pipeline.D3dDepthStencilDesc.default()
+    pub support_icb: bool = false
+    pub label: str = ""
+}
+
+priv fn validate_mesh_tg(stage: str, tg: [u32; 3]) fails { ExtrasError } {
+    if tg[0] == 0u32 || tg[1] == 0u32 || tg[2] == 0u32 {
+        fail .InvalidArg { message: "$stage threadgroup dimensions must be non-zero (got [${tg[0]}, ${tg[1]}, ${tg[2]}])" }
+    }
+    let xy = checked_mul_u64(tg[0].to_u64(), tg[1].to_u64(), "$stage threadgroup size")?
+    let total = checked_mul_u64(xy, tg[2].to_u64(), "$stage threadgroup size")?
+    if total > MESH_MAX_THREADS_PER_GROUP.to_u64() {
+        fail .InvalidArg { message: "$stage threadgroup total threads ($total) exceeds D3D12 limit ($MESH_MAX_THREADS_PER_GROUP)" }
+    }
+}
+
+pub fn MeshPipelineDesc.validate(d: MeshPipelineDesc) fails { ExtrasError } {
+    if d.mesh.is_empty() {
+        fail .InvalidArg { message: "mesh pipeline requires a non-empty mesh shader" }
+    }
+    match d.amplification {
+        .Some(amp) => {
+            if amp.is_empty() {
+                fail .InvalidArg { message: "mesh pipeline amplification shader is empty" }
+            }
+            if d.payload_bytes > MESH_MAX_PAYLOAD_BYTES {
+                fail .InvalidArg { message: "mesh payload_bytes (${d.payload_bytes}) exceeds $MESH_MAX_PAYLOAD_BYTES" }
+            }
+            if d.object_threads is .Some(ot) {
+                validate_mesh_tg("amplification", ot)?
+            }
+            if d.max_mesh_grid_per_object_tg > MESH_MAX_METAL_GRID_PER_OBJECT_TG {
+                fail .InvalidArg {
+                    message: "max_mesh_grid_per_object_tg (${d.max_mesh_grid_per_object_tg}) exceeds Metal limit ($MESH_MAX_METAL_GRID_PER_OBJECT_TG)"
+                }
+            }
+        }
+        .None => {
+            if d.payload_bytes != 0u32 {
+                fail .InvalidArg { message: "payload_bytes must be 0 when no amplification shader is provided" }
+            }
+            if d.object_threads.is_some() {
+                fail .InvalidArg { message: "object_threads must be None when no amplification shader is provided" }
+            }
+        }
+    }
+    if d.pixel is .Some(ps) && ps.is_empty() {
+        fail .InvalidArg { message: "mesh pipeline pixel shader is empty" }
+    }
+    validate_mesh_tg("mesh", d.mesh_threads)?
+    if d.max_output_vertices > MESH_MAX_OUTPUT_VERTICES {
+        fail .InvalidArg { message: "max_output_vertices (${d.max_output_vertices}) exceeds $MESH_MAX_OUTPUT_VERTICES" }
+    }
+    if d.max_output_primitives > MESH_MAX_OUTPUT_PRIMITIVES {
+        fail .InvalidArg { message: "max_output_primitives (${d.max_output_primitives}) exceeds $MESH_MAX_OUTPUT_PRIMITIVES" }
+    }
+    if d.rtv_formats.len() > MESH_MAX_RENDER_TARGETS {
+        fail .InvalidArg { message: "mesh pipeline rtv_formats count (${d.rtv_formats.len()}) exceeds $MESH_MAX_RENDER_TARGETS" }
+    }
+    for i in 0u64..d.rtv_formats.len() {
+        let fmt = d.rtv_formats[i]
+        if fmt != 0u32 && !d3d12_types.is_render_target_format(fmt) {
+            fail .InvalidArg { message: "mesh pipeline RTV[$i] format $fmt (${d3d12_types.format_name(fmt)}) is not a valid render-target format" }
+        }
+    }
+    if d.dsv_format != 0u32 && !d3d12_types.format_info(d.dsv_format).is_depth_stencil() {
+        fail .InvalidArg { message: "mesh pipeline DSV format ${d.dsv_format} is not a depth-stencil format" }
+    }
+    if !(d.sample_count is 1u32 | 2u32 | 4u32 | 8u32) {
+        fail .InvalidArg { message: "mesh pipeline sample_count (${d.sample_count}) must be 1, 2, 4, or 8" }
+    }
+    if !(d.topology_type is d3d12_types.TOPO_TYPE_POINT | d3d12_types.TOPO_TYPE_LINE | d3d12_types.TOPO_TYPE_TRIANGLE) {
+        fail .InvalidArg { message: "mesh pipeline topology_type (${d.topology_type}) must be Point, Line, or Triangle" }
+    }
+    let _ = try { d3d12_pipeline.translate_blend_state(d.blend)? } catch { e => fail err_from_pipeline(e) }
+    let a2c = d.blend.alpha_to_coverage_enable != 0i32
+    let _ = try { d3d12_pipeline.translate_raster_state(d.rasterizer, a2c)? } catch { e => fail err_from_pipeline(e) }
+    let _ = try { d3d12_pipeline.translate_depth_stencil(d.depth_stencil)? } catch { e => fail err_from_pipeline(e) }
+}
+
+/// `ID3D12GraphicsCommandList6::DispatchMesh` grid descriptor (12 bytes).
+@repr(C, nopad)
+@derive(Copy, Eq, Hash, Show)
+pub struct DispatchMeshDesc {
+    pub thread_group_count_x: u32 = 0
+    pub thread_group_count_y: u32 = 0
+    pub thread_group_count_z: u32 = 0
+}
+
+pub fn DispatchMeshDesc.validate(d: DispatchMeshDesc) fails { ExtrasError } {
+    if d.thread_group_count_x > MESH_MAX_DISPATCH_DIM
+        || d.thread_group_count_y > MESH_MAX_DISPATCH_DIM
+        || d.thread_group_count_z > MESH_MAX_DISPATCH_DIM
+    {
+        fail .InvalidArg { message: "DispatchMesh dimension exceeds $MESH_MAX_DISPATCH_DIM" }
+    }
+    let xy = checked_mul_u64(d.thread_group_count_x.to_u64(), d.thread_group_count_y.to_u64(), "DispatchMesh groups")?
+    let total = checked_mul_u64(xy, d.thread_group_count_z.to_u64(), "DispatchMesh groups")?
+    if total > MESH_MAX_DISPATCH_GROUPS {
+        fail .InvalidArg { message: "DispatchMesh total threadgroups ($total) exceeds $MESH_MAX_DISPATCH_GROUPS" }
+    }
+}
+
+pub fn create_mesh_pipeline(desc: MeshPipelineDesc) fails { ExtrasError } {
+    desc.validate()?
+    fail .UnsupportedBridge(BRIDGE_MESH_PSO_NEW)
+}
+
+pub fn dispatch_mesh(desc: DispatchMeshDesc) fails { ExtrasError } {
+    desc.validate()?
+    fail .UnsupportedBridge(BRIDGE_DRAW_MESH)
+}
+
+// ---------------------------------------------------------------------------
+// 3. MetalFX: live spatial delegation + temporal / denoised / frame-interp
+// ---------------------------------------------------------------------------
+
+/// Live: query `MTL4FXSpatialScaler` support via `d3d12_resources` / `port_metal4`.
+pub fn supports_spatial_scaler(
+    dev: d3d12_resources.D3d12Device,
+) -> bool needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    try { dev.supports_spatial_scaler()? } catch { e => fail err_from_resource(e) }
+}
+
+/// Live: create an `MTL4FXSpatialScaler` via `d3d12_resources` / `port_metal4`.
+pub fn create_spatial_scaler(
+    mut dev: d3d12_resources.D3d12Device,
+    desc: d3d12_resources.SpatialScalerDesc,
+) -> d3d12_resources.ScalerId needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    try { dev.create_spatial_scaler(desc)? } catch { e => fail err_from_resource(e) }
+}
+
+/// Live: encode an `MTL4FXSpatialScaler` pass via `d3d12_cmdlist` / `port_metal4`.
+pub fn encode_spatial_scaler(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    mut dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    scaler_id: d3d12_resources.ScalerId,
+    color: d3d12_resources.ResourceId,
+    output: d3d12_resources.ResourceId,
+    fence: port_metal4.Fence,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    try { rt.execute_spatial_scaler(mut dev, cmd_id, scaler_id, color, output, fence)? } catch {
+        e => fail err_from_cmd(e)
+    }
+}
+
+priv const PI_F32: f32 = 3.14159265f32
+
+/// `MTL4FXTemporalScalerDescriptor` (52 bytes, `Copy`).
+@derive(Copy, Show)
+pub struct TemporalScalerDesc {
+    pub input_width: u32
+    pub input_height: u32
+    pub output_width: u32
+    pub output_height: u32
+    pub color_format: u32
+    pub depth_format: u32
+    pub motion_format: u32
+    pub output_format: u32
+    pub reactive_mask_format: u32 = 0
+    pub min_scale: f32 = 1.0f32
+    pub max_scale: f32 = 1.0f32
+    pub auto_exposure: bool = false
+    pub dynamic_resolution: bool = false
+    pub output_resolution_motion_vectors: bool = false
+    pub jittered_motion_vectors: bool = false
+    pub requires_srgb_conversions: bool = false
+}
+
+pub fn TemporalScalerDesc.validate(d: TemporalScalerDesc) fails { ExtrasError } {
+    if d.input_width == 0u32 || d.input_height == 0u32 || d.output_width == 0u32 || d.output_height == 0u32 {
+        fail .InvalidArg { message: "temporal scaler dimensions must be non-zero" }
+    }
+    if d.output_width < d.input_width || d.output_height < d.input_height {
+        fail .InvalidArg { message: "temporal scaler output dimensions must be >= input dimensions" }
+    }
+    if d.color_format == port_metal4.PIXEL_FORMAT_INVALID
+        || d.depth_format == port_metal4.PIXEL_FORMAT_INVALID
+        || d.motion_format == port_metal4.PIXEL_FORMAT_INVALID
+        || d.output_format == port_metal4.PIXEL_FORMAT_INVALID
+    {
+        fail .InvalidArg { message: "temporal scaler requires valid non-zero Metal pixel formats for color, depth, motion, and output" }
+    }
+    if !std.f32.is_finite(d.min_scale) || !std.f32.is_finite(d.max_scale) {
+        fail .InvalidArg { message: "temporal scaler min_scale and max_scale must be finite" }
+    }
+    if d.dynamic_resolution {
+        if d.min_scale < 1.0f32 || d.max_scale < d.min_scale {
+            fail .InvalidArg { message: "dynamic-resolution temporal scaler requires 1.0 <= min_scale <= max_scale" }
+        }
+    } else if d.min_scale <= 0.0f32 || d.max_scale < d.min_scale {
+        fail .InvalidArg { message: "temporal scaler requires 0.0 < min_scale <= max_scale" }
+    }
+}
+
+/// Per-frame parameters for `MTL4FXTemporalScaler` encode (32 bytes).
+@derive(Copy, Show)
+pub struct TemporalEncodeParams {
+    pub content_width: u32
+    pub content_height: u32
+    pub jitter_offset_x: f32 = 0.0f32
+    pub jitter_offset_y: f32 = 0.0f32
+    pub motion_vector_scale_x: f32 = 1.0f32
+    pub motion_vector_scale_y: f32 = 1.0f32
+    pub pre_exposure: f32 = 1.0f32
+    pub reset: bool = false
+    pub depth_reversed: bool = false
+}
+
+pub fn TemporalEncodeParams.validate(p: TemporalEncodeParams, max_w: u32, max_h: u32) fails { ExtrasError } {
+    if p.content_width == 0u32 || p.content_height == 0u32 || p.content_width > max_w || p.content_height > max_h {
+        fail .OutOfBounds {
+            message: "temporal scaler content ${p.content_width}x${p.content_height} out of bounds for ${max_w}x${max_h}"
+        }
+    }
+    if !std.f32.is_finite(p.jitter_offset_x)
+        || !std.f32.is_finite(p.jitter_offset_y)
+        || !std.f32.is_finite(p.motion_vector_scale_x)
+        || !std.f32.is_finite(p.motion_vector_scale_y)
+    {
+        fail .InvalidArg { message: "temporal scaler jitter and motion_vector_scale must be finite" }
+    }
+    if !std.f32.is_finite(p.pre_exposure) || p.pre_exposure <= 0.0f32 {
+        fail .InvalidArg { message: "temporal scaler pre_exposure must be finite and > 0" }
+    }
+}
+
+/// `MTL4FXTemporalDenoisedScalerDescriptor` (non-`Copy`, > 64 bytes).
+@derive(Show)
+pub struct TemporalDenoisedScalerDesc {
+    pub base: TemporalScalerDesc
+    pub diffuse_albedo_format: u32 = 0
+    pub specular_albedo_format: u32 = 0
+    pub normal_format: u32 = 0
+    pub roughness_format: u32 = 0
+    pub specular_hit_distance_format: u32 = 0
+    pub denoise_strength_mask_format: u32 = 0
+    pub transparency_overlay_format: u32 = 0
+}
+
+pub fn TemporalDenoisedScalerDesc.validate(d: TemporalDenoisedScalerDesc) fails { ExtrasError } {
+    d.base.validate()?
+    if d.diffuse_albedo_format == port_metal4.PIXEL_FORMAT_INVALID
+        && d.specular_albedo_format == port_metal4.PIXEL_FORMAT_INVALID
+        && d.normal_format == port_metal4.PIXEL_FORMAT_INVALID
+        && d.roughness_format == port_metal4.PIXEL_FORMAT_INVALID
+    {
+        fail .InvalidArg { message: "temporal denoised scaler requires at least one guide AOV pixel format (albedo, normal, or roughness)" }
+    }
+}
+
+/// `MTL4FXFrameInterpolatorDescriptor` (40 bytes, `Copy`).
+@derive(Copy, Eq, Hash, Show)
+pub struct FrameInterpolatorDesc {
+    pub input_width: u32
+    pub input_height: u32
+    pub output_width: u32
+    pub output_height: u32
+    pub color_format: u32
+    pub depth_format: u32
+    pub motion_format: u32
+    pub output_format: u32
+    pub ui_texture_format: u32 = 0
+    pub enable_distortion: bool = false
+    pub internal_history: bool = false
+}
+
+pub fn FrameInterpolatorDesc.validate(d: FrameInterpolatorDesc) fails { ExtrasError } {
+    if d.input_width == 0u32 || d.input_height == 0u32 || d.output_width == 0u32 || d.output_height == 0u32 {
+        fail .InvalidArg { message: "frame interpolator dimensions must be non-zero" }
+    }
+    if d.output_width < d.input_width || d.output_height < d.input_height {
+        fail .InvalidArg { message: "frame interpolator output dimensions must be >= input dimensions" }
+    }
+    if d.color_format == port_metal4.PIXEL_FORMAT_INVALID
+        || d.depth_format == port_metal4.PIXEL_FORMAT_INVALID
+        || d.motion_format == port_metal4.PIXEL_FORMAT_INVALID
+        || d.output_format == port_metal4.PIXEL_FORMAT_INVALID
+    {
+        fail .InvalidArg { message: "frame interpolator requires valid non-zero Metal pixel formats for color, depth, motion, and output" }
+    }
+}
+
+/// Per-frame parameters for `MTL4FXFrameInterpolator` encode (36 bytes).
+@derive(Copy, Show)
+pub struct FrameInterpolateParams {
+    pub delta_time: f32
+    pub near_plane: f32
+    pub far_plane: f32
+    pub field_of_view_y_rad: f32
+    pub jitter_offset_x: f32 = 0.0f32
+    pub jitter_offset_y: f32 = 0.0f32
+    pub motion_vector_scale_x: f32 = 1.0f32
+    pub motion_vector_scale_y: f32 = 1.0f32
+    pub should_reset_history: bool = false
+}
+
+pub fn FrameInterpolateParams.validate(p: FrameInterpolateParams) fails { ExtrasError } {
+    if !std.f32.is_finite(p.delta_time) || p.delta_time <= 0.0f32 {
+        fail .InvalidArg { message: "frame interpolator delta_time must be finite and > 0" }
+    }
+    if !std.f32.is_finite(p.near_plane) || !std.f32.is_finite(p.far_plane)
+        || p.near_plane <= 0.0f32 || p.far_plane <= 0.0f32 || p.near_plane == p.far_plane
+    {
+        fail .InvalidArg { message: "frame interpolator requires distinct, finite, positive near_plane and far_plane" }
+    }
+    if !std.f32.is_finite(p.field_of_view_y_rad) || p.field_of_view_y_rad <= 0.0f32 || p.field_of_view_y_rad >= PI_F32 {
+        fail .InvalidArg { message: "frame interpolator field_of_view_y_rad must be in (0, pi)" }
+    }
+    if !std.f32.is_finite(p.jitter_offset_x)
+        || !std.f32.is_finite(p.jitter_offset_y)
+        || !std.f32.is_finite(p.motion_vector_scale_x)
+        || !std.f32.is_finite(p.motion_vector_scale_y)
+    {
+        fail .InvalidArg { message: "frame interpolator jitter and motion_vector_scale must be finite" }
+    }
+}
+
+/// Honest unbacked MetalFX entrypoints (validate first, then report exact missing selector).
+pub fn supports_temporal_scaler() -> bool fails { ExtrasError } {
+    fail .UnsupportedBridge(BRIDGE_SUPPORTS_TEMPORAL_SCALER)
+}
+
+pub fn create_temporal_scaler(desc: TemporalScalerDesc) fails { ExtrasError } {
+    desc.validate()?
+    fail .UnsupportedBridge(BRIDGE_TEMPORAL_SCALER_NEW)
+}
+
+pub fn encode_temporal_scaler(desc: TemporalScalerDesc, params: TemporalEncodeParams) fails { ExtrasError } {
+    desc.validate()?
+    params.validate(desc.input_width, desc.input_height)?
+    fail .UnsupportedBridge(BRIDGE_TEMPORAL_SCALER_ENCODE)
+}
+
+pub fn supports_temporal_denoised_scaler() -> bool fails { ExtrasError } {
+    fail .UnsupportedBridge(BRIDGE_SUPPORTS_TEMPORAL_DENOISED_SCALER)
+}
+
+pub fn create_temporal_denoised_scaler(desc: TemporalDenoisedScalerDesc) fails { ExtrasError } {
+    desc.validate()?
+    fail .UnsupportedBridge(BRIDGE_TEMPORAL_DENOISED_SCALER_NEW)
+}
+
+pub fn encode_temporal_denoised_scaler(desc: TemporalDenoisedScalerDesc, params: TemporalEncodeParams) fails { ExtrasError } {
+    desc.validate()?
+    params.validate(desc.base.input_width, desc.base.input_height)?
+    fail .UnsupportedBridge(BRIDGE_TEMPORAL_DENOISED_SCALER_ENCODE)
+}
+
+pub fn supports_frame_interpolator() -> bool fails { ExtrasError } {
+    fail .UnsupportedBridge(BRIDGE_SUPPORTS_FRAME_INTERPOLATOR)
+}
+
+pub fn create_frame_interpolator(desc: FrameInterpolatorDesc) fails { ExtrasError } {
+    desc.validate()?
+    fail .UnsupportedBridge(BRIDGE_FRAME_INTERPOLATOR_NEW)
+}
+
+pub fn encode_frame_interpolator(desc: FrameInterpolatorDesc, params: FrameInterpolateParams) fails { ExtrasError } {
+    desc.validate()?
+    params.validate()?
+    fail .UnsupportedBridge(BRIDGE_FRAME_INTERPOLATOR_ENCODE)
+}

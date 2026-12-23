@@ -1,0 +1,621 @@
+/// Pure, lightweight GPU pass-timing collector and frame-statistics formatter.
+///
+/// Zero FFI, zero global/TLS state, zero game names, and zero fabricated
+/// timings or tick frequencies (when `tick_frequency_hz == 0`, millisecond
+/// conversions return `.None` / JSON `null` and text formatting reports raw
+/// ticks only).
+namespace d3d12_extras
+
+/// High-level GPU pass category.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PassKind {
+    Render
+    Compute
+    Copy
+    Present
+}
+
+pub fn PassKind.as_str(k: PassKind) -> str {
+    match k {
+        .Render => "render"
+        .Compute => "compute"
+        .Copy => "copy"
+        .Present => "present"
+    }
+}
+
+/// One completed pass interval recorded in a `PassTimingCollector` (non-`Copy`).
+@derive(Eq, Hash, Show)
+pub struct PassRecord {
+    pub name: str
+    pub kind: PassKind
+    pub start_tick: u64
+    pub end_tick: u64
+    pub duration_ticks: u64
+    pub draw_count: u32
+    pub dispatch_count: u32
+    pub barrier_count: u32
+}
+
+pub fn PassRecord.duplicate(r: PassRecord) -> PassRecord {
+    PassRecord {
+        name: r.name.clone()
+        kind: r.kind
+        start_tick: r.start_tick
+        end_tick: r.end_tick
+        duration_ticks: r.duration_ticks
+        draw_count: r.draw_count
+        dispatch_count: r.dispatch_count
+        barrier_count: r.barrier_count
+    }
+}
+
+priv struct ActivePass {
+    name: str
+    kind: PassKind
+    start_tick: u64
+    draw_count: u32
+    dispatch_count: u32
+    barrier_count: u32
+}
+
+/// Aggregated timing and command counts for one `(name, kind)` hotspot.
+@derive(Eq, Hash, Show)
+pub struct PassHotspot {
+    pub name: str
+    pub kind: PassKind
+    pub call_count: u64
+    pub total_ticks: u64
+    pub min_ticks: u64
+    pub max_ticks: u64
+    pub total_draws: u64
+    pub total_dispatches: u64
+    pub total_barriers: u64
+}
+
+/// Aggregated statistics for a single `PassKind` (48 bytes).
+@derive(Copy, Eq, Hash, Show)
+pub struct PassKindStats {
+    pub kind: PassKind
+    pub pass_count: u64
+    pub total_ticks: u64
+    pub draw_count: u64
+    pub dispatch_count: u64
+    pub barrier_count: u64
+}
+
+/// Whole-frame timing summary (non-`Copy`, > 64 bytes).
+@derive(Eq, Hash, Show)
+pub struct FrameTimingSummary {
+    pub frame_index: u64
+    pub tick_frequency_hz: u64
+    pub pass_count: u64
+    pub has_active_pass: bool
+    pub total_pass_ticks: u64
+    pub busy_ticks: u64
+    pub idle_gap_ticks: u64
+    pub min_start_tick: u64
+    pub max_end_tick: u64
+    pub total_draws: u64
+    pub total_dispatches: u64
+    pub total_barriers: u64
+}
+
+/// Convert `ticks` to milliseconds using `frequency_hz`, returning `.None` when
+/// `frequency_hz == 0` instead of fabricating a clock rate.
+pub fn ticks_to_ms(ticks: u64, frequency_hz: u64) -> Option<f64> {
+    if frequency_hz == 0u64 { return .None }
+    .Some((ticks.to_f64() * 1000.0) / frequency_hz.to_f64())
+}
+
+/// Owned, deterministic pass-timing recorder for a single frame (non-`Copy`).
+pub struct PassTimingCollector {
+    priv enabled: bool
+    priv frame_index: u64
+    priv tick_frequency_hz: u64
+    priv active: Option<ActivePass>
+    priv records: Vec<PassRecord>
+}
+
+/// Create an enabled `PassTimingCollector` for `frame_index`.
+/// Pass `tick_frequency_hz = 0` when hardware timestamp frequency is unknown.
+pub fn PassTimingCollector.new(frame_index: u64, tick_frequency_hz: u64) -> PassTimingCollector {
+    PassTimingCollector {
+        enabled: true
+        frame_index
+        tick_frequency_hz
+        active: .None
+        records: []
+    }
+}
+
+/// Create a disabled `PassTimingCollector` (no-op until `set_enabled(true)`).
+pub fn PassTimingCollector.new_disabled(frame_index: u64, tick_frequency_hz: u64) -> PassTimingCollector {
+    PassTimingCollector {
+        enabled: false
+        frame_index
+        tick_frequency_hz
+        active: .None
+        records: []
+    }
+}
+
+pub fn PassTimingCollector.is_enabled(c: PassTimingCollector) -> bool { c.enabled }
+pub fn PassTimingCollector.set_enabled(mut c: PassTimingCollector, enabled: bool) { c.enabled = enabled }
+pub fn PassTimingCollector.frame_index(c: PassTimingCollector) -> u64 { c.frame_index }
+pub fn PassTimingCollector.tick_frequency_hz(c: PassTimingCollector) -> u64 { c.tick_frequency_hz }
+pub fn PassTimingCollector.set_tick_frequency_hz(mut c: PassTimingCollector, hz: u64) { c.tick_frequency_hz = hz }
+pub fn PassTimingCollector.has_active_pass(c: PassTimingCollector) -> bool { c.active.is_some() }
+pub fn PassTimingCollector.pass_count(c: PassTimingCollector) -> u64 { c.records.len() }
+
+/// Borrow all completed `PassRecord`s in recorded order.
+pub fn PassTimingCollector.passes(c: PassTimingCollector) -> [PassRecord] from { c } {
+    c.records.view_of()
+}
+
+/// Clear all recorded passes and any active pass, advancing to `next_frame_index`.
+pub fn PassTimingCollector.reset(mut c: PassTimingCollector, next_frame_index: u64) {
+    c.frame_index = next_frame_index
+    c.active = .None
+    let empty: Vec<PassRecord> = []
+    c.records = empty
+}
+
+/// Begin timing a pass. Rejects empty names and overlapping `begin_pass` calls.
+pub fn PassTimingCollector.begin_pass(
+    mut c: PassTimingCollector,
+    name: str,
+    kind: PassKind,
+    start_tick: u64,
+) fails { ExtrasError } {
+    if !c.enabled { return }
+    if name.is_empty() {
+        fail .InvalidArg { message: "pass name must be non-empty" }
+    }
+    if c.active.is_some() {
+        fail .InvalidCall { message: "begin_pass('$name') called while another pass is still active" }
+    }
+    c.active = .Some(ActivePass {
+        name: name.clone()
+        kind
+        start_tick
+        draw_count: 0u32
+        dispatch_count: 0u32
+        barrier_count: 0u32
+    })
+}
+
+/// Increment the active pass's draw counter (saturating; no-op when disabled or idle).
+pub fn PassTimingCollector.record_draws(mut c: PassTimingCollector, count: u32) {
+    if !c.enabled { return }
+    let empty: Option<ActivePass> = .None
+    if std.mem.replace(mut c.active, move empty) is .Some(ap) {
+        ap.draw_count = std.u32.saturating_add(ap.draw_count, count)
+        c.active = .Some(move ap)
+    }
+}
+
+/// Increment the active pass's dispatch counter (saturating; no-op when disabled or idle).
+pub fn PassTimingCollector.record_dispatches(mut c: PassTimingCollector, count: u32) {
+    if !c.enabled { return }
+    let empty: Option<ActivePass> = .None
+    if std.mem.replace(mut c.active, move empty) is .Some(ap) {
+        ap.dispatch_count = std.u32.saturating_add(ap.dispatch_count, count)
+        c.active = .Some(move ap)
+    }
+}
+
+/// Increment the active pass's barrier counter (saturating; no-op when disabled or idle).
+pub fn PassTimingCollector.record_barriers(mut c: PassTimingCollector, count: u32) {
+    if !c.enabled { return }
+    let empty: Option<ActivePass> = .None
+    if std.mem.replace(mut c.active, move empty) is .Some(ap) {
+        ap.barrier_count = std.u32.saturating_add(ap.barrier_count, count)
+        c.active = .Some(move ap)
+    }
+}
+
+/// End the active pass at `end_tick`. Rejects unmatched calls and `end_tick < start_tick`.
+pub fn PassTimingCollector.end_pass(mut c: PassTimingCollector, end_tick: u64) fails { ExtrasError } {
+    if !c.enabled { return }
+    let empty: Option<ActivePass> = .None
+    let .Some(ap) = std.mem.replace(mut c.active, move empty) else {
+        fail .InvalidCall { message: "end_pass called with no active pass" }
+    }
+    if end_tick < ap.start_tick {
+        let start = ap.start_tick
+        c.active = .Some(move ap)
+        fail .InvalidArg { message: "end_pass tick ($end_tick) is earlier than start_tick ($start)" }
+    }
+    c.records.push(PassRecord {
+        name: ap.name
+        kind: ap.kind
+        start_tick: ap.start_tick
+        end_tick
+        duration_ticks: end_tick - ap.start_tick
+        draw_count: ap.draw_count
+        dispatch_count: ap.dispatch_count
+        barrier_count: ap.barrier_count
+    })
+}
+
+/// Record a complete pass interval directly without `begin_pass` / `end_pass`.
+pub fn PassTimingCollector.record_pass(
+    mut c: PassTimingCollector,
+    name: str,
+    kind: PassKind,
+    start_tick: u64,
+    end_tick: u64,
+    draw_count: u32,
+    dispatch_count: u32,
+    barrier_count: u32,
+) fails { ExtrasError } {
+    if !c.enabled { return }
+    if name.is_empty() {
+        fail .InvalidArg { message: "pass name must be non-empty" }
+    }
+    if end_tick < start_tick {
+        fail .InvalidArg { message: "record_pass end_tick ($end_tick) is earlier than start_tick ($start_tick)" }
+    }
+    c.records.push(PassRecord {
+        name: name.clone()
+        kind
+        start_tick
+        end_tick
+        duration_ticks: end_tick - start_tick
+        draw_count
+        dispatch_count
+        barrier_count
+    })
+}
+
+@derive(Copy, Eq, Ord)
+priv struct TickInterval {
+    start: u64
+    end: u64
+}
+
+/// Compute aggregate frame statistics (including overlap-merged GPU busy ticks
+/// and inter-interval idle gap ticks).
+pub fn PassTimingCollector.summary(c: PassTimingCollector) -> FrameTimingSummary {
+    let n = c.records.len()
+    if n == 0u64 {
+        return FrameTimingSummary {
+            frame_index: c.frame_index
+            tick_frequency_hz: c.tick_frequency_hz
+            pass_count: 0u64
+            has_active_pass: c.active.is_some()
+            total_pass_ticks: 0u64
+            busy_ticks: 0u64
+            idle_gap_ticks: 0u64
+            min_start_tick: 0u64
+            max_end_tick: 0u64
+            total_draws: 0u64
+            total_dispatches: 0u64
+            total_barriers: 0u64
+        }
+    }
+    let total_ticks: u64 = 0u64
+    let draws: u64 = 0u64
+    let dispatches: u64 = 0u64
+    let barriers: u64 = 0u64
+    let min_start = c.records[0].start_tick
+    let max_end = c.records[0].end_tick
+    let intervals: Vec<TickInterval> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let r = c.records[i]
+        total_ticks = std.u64.saturating_add(total_ticks, r.duration_ticks)
+        draws += r.draw_count.to_u64()
+        dispatches += r.dispatch_count.to_u64()
+        barriers += r.barrier_count.to_u64()
+        if r.start_tick < min_start { min_start = r.start_tick }
+        if r.end_tick > max_end { max_end = r.end_tick }
+        intervals.push(TickInterval { start: r.start_tick, end: r.end_tick })
+    }
+    intervals.sort()
+    let cur_start = intervals[0].start
+    let cur_end = intervals[0].end
+    let busy: u64 = 0u64
+    let idle: u64 = 0u64
+    for i in 1u64..intervals.len() {
+        let iv = intervals[i]
+        if iv.start <= cur_end {
+            if iv.end > cur_end { cur_end = iv.end }
+        } else {
+            busy = std.u64.saturating_add(busy, cur_end - cur_start)
+            idle = std.u64.saturating_add(idle, iv.start - cur_end)
+            cur_start = iv.start
+            cur_end = iv.end
+        }
+    }
+    busy = std.u64.saturating_add(busy, cur_end - cur_start)
+
+    FrameTimingSummary {
+        frame_index: c.frame_index
+        tick_frequency_hz: c.tick_frequency_hz
+        pass_count: n
+        has_active_pass: c.active.is_some()
+        total_pass_ticks: total_ticks
+        busy_ticks: busy
+        idle_gap_ticks: idle
+        min_start_tick: min_start
+        max_end_tick: max_end
+        total_draws: draws
+        total_dispatches: dispatches
+        total_barriers: barriers
+    }
+}
+
+priv fn kind_index(k: PassKind) -> u64 {
+    match k {
+        .Render => 0u64
+        .Compute => 1u64
+        .Copy => 2u64
+        .Present => 3u64
+    }
+}
+
+/// Return per-kind totals ordered `[Render, Compute, Copy, Present]`.
+pub fn PassTimingCollector.kind_stats(c: PassTimingCollector) -> Vec<PassKindStats> {
+    let out: Vec<PassKindStats> = [
+        PassKindStats { kind: .Render, pass_count: 0u64, total_ticks: 0u64, draw_count: 0u64, dispatch_count: 0u64, barrier_count: 0u64 }
+        PassKindStats { kind: .Compute, pass_count: 0u64, total_ticks: 0u64, draw_count: 0u64, dispatch_count: 0u64, barrier_count: 0u64 }
+        PassKindStats { kind: .Copy, pass_count: 0u64, total_ticks: 0u64, draw_count: 0u64, dispatch_count: 0u64, barrier_count: 0u64 }
+        PassKindStats { kind: .Present, pass_count: 0u64, total_ticks: 0u64, draw_count: 0u64, dispatch_count: 0u64, barrier_count: 0u64 }
+    ]
+    for i in 0u64..c.records.len() {
+        let r = c.records[i]
+        let ki = kind_index(r.kind)
+        out[ki].pass_count += 1u64
+        out[ki].total_ticks = std.u64.saturating_add(out[ki].total_ticks, r.duration_ticks)
+        out[ki].draw_count += r.draw_count.to_u64()
+        out[ki].dispatch_count += r.dispatch_count.to_u64()
+        out[ki].barrier_count += r.barrier_count.to_u64()
+    }
+    out
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_str(a: str, b: str) -> std.Ordering {
+    let na = a.len()
+    let nb = b.len()
+    let n = std.num.min(na, nb)
+    let ba: [u8] = std.bytes.of_str(a)
+    let bb: [u8] = std.bytes.of_str(b)
+    for i in 0u64..n {
+        if ba[i] < bb[i] { return .Less }
+        if ba[i] > bb[i] { return .Greater }
+    }
+    cmp_u64(na, nb)
+}
+
+priv fn cmp_hotspot(a: PassHotspot, b: PassHotspot) -> std.Ordering {
+    // Descending by total_ticks, then ascending by name, then ascending by kind.
+    let ct = cmp_u64(b.total_ticks, a.total_ticks)
+    if ct != .Equal { return ct }
+    let cn = cmp_str(a.name, b.name)
+    if cn != .Equal { return cn }
+    cmp_u64(kind_index(a.kind), kind_index(b.kind))
+}
+
+priv fn cmp_pass_record(a: PassRecord, b: PassRecord) -> std.Ordering {
+    // Descending by duration_ticks, then ascending by start_tick, name, kind.
+    let cd = cmp_u64(b.duration_ticks, a.duration_ticks)
+    if cd != .Equal { return cd }
+    let cs = cmp_u64(a.start_tick, b.start_tick)
+    if cs != .Equal { return cs }
+    let cn = cmp_str(a.name, b.name)
+    if cn != .Equal { return cn }
+    cmp_u64(kind_index(a.kind), kind_index(b.kind))
+}
+
+/// Aggregate recorded passes by `(name, kind)` and sort descending by
+/// `total_ticks` (tie-breaking deterministically by `name`, then `kind`).
+pub fn PassTimingCollector.hotspots(c: PassTimingCollector) -> Vec<PassHotspot> {
+    let index_by_key: Map<str, u64> = Map.new()
+    let out: Vec<PassHotspot> = []
+    for i in 0u64..c.records.len() {
+        let r = c.records[i]
+        let key = "${kind_index(r.kind)}:${r.name}"
+        if index_by_key.lookup(key) is .Some(idx) {
+            out[idx].call_count += 1u64
+            out[idx].total_ticks = std.u64.saturating_add(out[idx].total_ticks, r.duration_ticks)
+            if r.duration_ticks < out[idx].min_ticks { out[idx].min_ticks = r.duration_ticks }
+            if r.duration_ticks > out[idx].max_ticks { out[idx].max_ticks = r.duration_ticks }
+            out[idx].total_draws += r.draw_count.to_u64()
+            out[idx].total_dispatches += r.dispatch_count.to_u64()
+            out[idx].total_barriers += r.barrier_count.to_u64()
+        } else {
+            let idx = out.len()
+            index_by_key.insert(key, idx)
+            out.push(PassHotspot {
+                name: r.name.clone()
+                kind: r.kind
+                call_count: 1u64
+                total_ticks: r.duration_ticks
+                min_ticks: r.duration_ticks
+                max_ticks: r.duration_ticks
+                total_draws: r.draw_count.to_u64()
+                total_dispatches: r.dispatch_count.to_u64()
+                total_barriers: r.barrier_count.to_u64()
+            })
+        }
+    }
+    out.sort_by(|a, b| cmp_hotspot(a, b))
+    out
+}
+
+/// Return individual `PassRecord` copies sorted descending by `duration_ticks`.
+pub fn PassTimingCollector.sorted_passes(c: PassTimingCollector) -> Vec<PassRecord> {
+    let out: Vec<PassRecord> = Vec.with_capacity(c.records.len())
+    for i in 0u64..c.records.len() {
+        out.push(c.records[i].duplicate())
+    }
+    out.sort_by(|a, b| cmp_pass_record(a, b))
+    out
+}
+
+priv fn push_ticks_and_opt_ms(mut b: std.text.Builder, ticks: u64, freq_hz: u64) {
+    b.push_u64(ticks)
+    b.push_str(" ticks")
+    if freq_hz > 0u64 {
+        // Fixed 3-decimal integer-rounded microseconds/milliseconds formatting (no NaN/exp).
+        let whole_ms = (ticks.to_f64() * 1000.0) / freq_hz.to_f64()
+        let raw = whole_ms * 1000.0 + 0.5
+        let scaled = if !std.f64.is_finite(raw) || raw >= 18446744073709549568.0 {
+            std.u64.MAX
+        } else if raw <= 0.0 {
+            0u64
+        } else {
+            raw.to_u64()
+        }
+        let int_part = scaled / 1000u64
+        let frac_part = scaled % 1000u64
+        b.push_str(" (")
+        b.push_u64(int_part)
+        b.push_byte('.')
+        if frac_part < 100u64 { b.push_byte('0') }
+        if frac_part < 10u64 { b.push_byte('0') }
+        b.push_u64(frac_part)
+        b.push_str(" ms)")
+    }
+}
+
+/// Format a deterministic plain-text frame summary and sorted hotspot table.
+/// Pass `max_hotspots = 0` to include every hotspot.
+pub fn PassTimingCollector.format_text(c: PassTimingCollector, max_hotspots: u64) -> str {
+    let sum = c.summary()
+    let hs = c.hotspots()
+    let b = std.text.Builder.with_capacity(256u64 + hs.len() * 64u64)
+    b.push_str("frame=")
+    b.push_u64(sum.frame_index)
+    b.push_str(" passes=")
+    b.push_u64(sum.pass_count)
+    b.push_str(" total=")
+    push_ticks_and_opt_ms(mut b, sum.total_pass_ticks, sum.tick_frequency_hz)
+    b.push_str(" busy=")
+    push_ticks_and_opt_ms(mut b, sum.busy_ticks, sum.tick_frequency_hz)
+    b.push_str(" idle=")
+    push_ticks_and_opt_ms(mut b, sum.idle_gap_ticks, sum.tick_frequency_hz)
+    b.push_str(" draws=")
+    b.push_u64(sum.total_draws)
+    b.push_str(" dispatches=")
+    b.push_u64(sum.total_dispatches)
+    b.push_str(" barriers=")
+    b.push_u64(sum.total_barriers)
+    b.push_byte('\n')
+
+    let limit = if max_hotspots == 0u64 || max_hotspots > hs.len() { hs.len() } else { max_hotspots }
+    for i in 0u64..limit {
+        let h = hs[i]
+        b.push_str("  #")
+        b.push_u64(i + 1u64)
+        b.push_str(" [")
+        b.push_str(h.kind.as_str())
+        b.push_str("] ")
+        b.push_str(h.name)
+        b.push_str(": ")
+        push_ticks_and_opt_ms(mut b, h.total_ticks, sum.tick_frequency_hz)
+        b.push_str(" calls=")
+        b.push_u64(h.call_count)
+        b.push_str(" draws=")
+        b.push_u64(h.total_draws)
+        b.push_str(" dispatches=")
+        b.push_u64(h.total_dispatches)
+        b.push_str(" barriers=")
+        b.push_u64(h.total_barriers)
+        b.push_byte('\n')
+    }
+    b.finish()
+}
+
+priv fn write_opt_ms(mut w: std.json.Writer, key: str, ticks: u64, freq_hz: u64) {
+    match ticks_to_ms(ticks, freq_hz) {
+        .Some(ms) if std.f64.is_finite(ms) => w.field_f64(key, ms)
+        _ => w.field_null(key)
+    }
+}
+
+/// Serialize the frame summary, sorted hotspots, and recorded passes to valid
+/// RFC 8259 JSON via `std.json.Writer`.
+pub fn PassTimingCollector.format_json(c: PassTimingCollector) -> str {
+    let sum = c.summary()
+    let hs = c.hotspots()
+    let ks = c.kind_stats()
+    let w = std.json.Writer.with_capacity(512u64 + (hs.len() + c.records.len()) * 128u64)
+    w.begin_object()
+    w.field_u64("frame_index", sum.frame_index)
+    w.field_u64("tick_frequency_hz", sum.tick_frequency_hz)
+    w.field_u64("pass_count", sum.pass_count)
+    w.field_bool("has_active_pass", sum.has_active_pass)
+    w.field_u64("total_pass_ticks", sum.total_pass_ticks)
+    write_opt_ms(mut w, "total_pass_ms", sum.total_pass_ticks, sum.tick_frequency_hz)
+    w.field_u64("busy_ticks", sum.busy_ticks)
+    write_opt_ms(mut w, "busy_ms", sum.busy_ticks, sum.tick_frequency_hz)
+    w.field_u64("idle_gap_ticks", sum.idle_gap_ticks)
+    write_opt_ms(mut w, "idle_gap_ms", sum.idle_gap_ticks, sum.tick_frequency_hz)
+    w.field_u64("min_start_tick", sum.min_start_tick)
+    w.field_u64("max_end_tick", sum.max_end_tick)
+    w.field_u64("total_draws", sum.total_draws)
+    w.field_u64("total_dispatches", sum.total_dispatches)
+    w.field_u64("total_barriers", sum.total_barriers)
+
+    w.key("by_kind")
+    w.begin_array()
+    for i in 0u64..ks.len() {
+        let s = ks[i]
+        w.begin_object()
+        w.field_str("kind", s.kind.as_str())
+        w.field_u64("pass_count", s.pass_count)
+        w.field_u64("total_ticks", s.total_ticks)
+        write_opt_ms(mut w, "total_ms", s.total_ticks, sum.tick_frequency_hz)
+        w.field_u64("draws", s.draw_count)
+        w.field_u64("dispatches", s.dispatch_count)
+        w.field_u64("barriers", s.barrier_count)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("hotspots")
+    w.begin_array()
+    for i in 0u64..hs.len() {
+        let h = hs[i]
+        w.begin_object()
+        w.field_str("name", h.name)
+        w.field_str("kind", h.kind.as_str())
+        w.field_u64("call_count", h.call_count)
+        w.field_u64("total_ticks", h.total_ticks)
+        write_opt_ms(mut w, "total_ms", h.total_ticks, sum.tick_frequency_hz)
+        w.field_u64("min_ticks", h.min_ticks)
+        w.field_u64("max_ticks", h.max_ticks)
+        w.field_u64("draws", h.total_draws)
+        w.field_u64("dispatches", h.total_dispatches)
+        w.field_u64("barriers", h.total_barriers)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("passes")
+    w.begin_array()
+    for i in 0u64..c.records.len() {
+        let r = c.records[i]
+        w.begin_object()
+        w.field_str("name", r.name)
+        w.field_str("kind", r.kind.as_str())
+        w.field_u64("start_tick", r.start_tick)
+        w.field_u64("end_tick", r.end_tick)
+        w.field_u64("duration_ticks", r.duration_ticks)
+        write_opt_ms(mut w, "duration_ms", r.duration_ticks, sum.tick_frequency_hz)
+        w.field_u64("draws", r.draw_count.to_u64())
+        w.field_u64("dispatches", r.dispatch_count.to_u64())
+        w.field_u64("barriers", r.barrier_count.to_u64())
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+

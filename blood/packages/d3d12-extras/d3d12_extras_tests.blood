@@ -1,0 +1,1320 @@
+/// Unit and live Metal 4 GPU tests for `d3d12_extras`.
+///
+/// Covers command-signature validation, live CPU-expanded `ExecuteIndirect`
+/// (compute dispatch with count-buffer clamping + incrementing constants, and
+/// graphics `DrawIndexed` with VBV + IBV + root constants), query heap
+/// validation + live Metal 4 occlusion / binary-occlusion queries + honest
+/// `UnsupportedBridge` checks for timestamps and pipeline statistics, pass
+/// timing ordering & text/JSON formatting, hazard auditor checks (legacy +
+/// Enhanced Barriers, split barriers, UAV RAW/WAW/WAR, subresource isolation,
+/// read-only write, uninitialized read, simultaneous aliasing), and DXR 1.1 /
+/// mesh / MetalFX descriptors & validation (plus live spatial-scaler probe).
+namespace d3d12_extras
+
+// ---------------------------------------------------------------------------
+// Shared test helpers
+// ---------------------------------------------------------------------------
+
+priv fn open_test_context() -> (d3d12_resources.D3d12Device, d3d12_pipeline.PipelineStore, d3d12_cmdlist.CmdRuntime)
+    needs { port_metal4.Metal4Ffi }
+    fails { ExtrasError }
+{
+    let dev = try { d3d12_resources.D3d12Device.open()? } catch { e => fail err_from_resource(e) }
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    let psos = try { d3d12_pipeline.PipelineStore.new(mtl)? } catch { e => fail err_from_pipeline(e) }
+    (dev, psos, d3d12_cmdlist.CmdRuntime.new())
+}
+
+priv fn pack_u32s(vals: [u32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    for i in 0u64..vals.len() {
+        b.push_u32_le(vals[i])
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn pack_u16s(vals: [u16]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 2u64)
+    for i in 0u64..vals.len() {
+        b.push_u16_le(vals[i])
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn pack_f32s(vals: [f32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    for i in 0u64..vals.len() {
+        b.push_u32_le(std.f32.to_bits(vals[i]))
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mk_upload_buf(
+    mut dev: d3d12_resources.D3d12Device,
+    data: [u8],
+    label: str,
+) -> (d3d12_resources.ResourceId, u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let desc = d3d12_resources.buffer_desc(data.len(), d3d12_types.RESOURCE_FLAG_NONE)
+    let id = try {
+        dev.create_committed_resource(
+            d3d12_resources.heap_props_upload(),
+            d3d12_resources.HEAP_FLAG_NONE,
+            desc,
+            d3d12_resources.STATE_GENERIC_READ,
+            .None,
+            label,
+        )?
+    } catch { e => fail err_from_resource(e) }
+    try { dev.write_buffer(id, 0u64, data)? } catch { e => fail err_from_resource(e) }
+    let va = try { dev.get_resource(id)?.gpu_virtual_address() } catch { e => fail err_from_resource(e) }
+    (id, va)
+}
+
+priv fn mk_readback_buf(
+    mut dev: d3d12_resources.D3d12Device,
+    size: u64,
+    label: str,
+) -> d3d12_resources.ResourceId needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let desc = d3d12_resources.buffer_desc(size, d3d12_types.RESOURCE_FLAG_NONE)
+    try {
+        dev.create_committed_resource(
+            d3d12_resources.heap_props_readback(),
+            d3d12_resources.HEAP_FLAG_NONE,
+            desc,
+            d3d12_resources.STATE_COPY_DEST,
+            .None,
+            label,
+        )?
+    } catch { e => fail err_from_resource(e) }
+}
+
+priv fn mk_default_buf(
+    mut dev: d3d12_resources.D3d12Device,
+    size: u64,
+    flags: u32,
+    initial_state: u32,
+    label: str,
+) -> (d3d12_resources.ResourceId, u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let desc = d3d12_resources.buffer_desc(size, flags)
+    let id = try {
+        dev.create_committed_resource(
+            d3d12_resources.heap_props_default(),
+            d3d12_resources.HEAP_FLAG_NONE,
+            desc,
+            initial_state,
+            .None,
+            label,
+        )?
+    } catch { e => fail err_from_resource(e) }
+    let va = try { dev.get_resource(id)?.gpu_virtual_address() } catch { e => fail err_from_resource(e) }
+    (id, va)
+}
+
+priv fn read_u32s(
+    dev: d3d12_resources.D3d12Device,
+    id: d3d12_resources.ResourceId,
+    count: u64,
+) -> Vec<u32> needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let raw = make_zero_vec(count * 4u64)
+    try { dev.read_buffer(id, 0u64, mut raw)? } catch { e => fail err_from_resource(e) }
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        out.push(std.bytes.load_u32_le(raw.view_of(), i * 4u64))
+    }
+    out
+}
+
+priv fn read_u64s(
+    dev: d3d12_resources.D3d12Device,
+    id: d3d12_resources.ResourceId,
+    count: u64,
+) -> Vec<u64> needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let raw = make_zero_vec(count * 8u64)
+    try { dev.read_buffer(id, 0u64, mut raw)? } catch { e => fail err_from_resource(e) }
+    let out: Vec<u64> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        out.push(std.bytes.load_u64_le(raw.view_of(), i * 8u64))
+    }
+    out
+}
+
+priv fn rgba_at(buf: [u8], row_pitch: u32, x: u32, y: u32) -> (u8, u8, u8, u8) {
+    let off = y.to_u64() * row_pitch.to_u64() + x.to_u64() * 4u64
+    (buf[off], buf[off + 1u64], buf[off + 2u64], buf[off + 3u64])
+}
+
+priv fn is_bridge_err<T>(res: Result<T, ExtrasError>, expected_op: str) -> bool {
+    match res {
+        .Err(.UnsupportedBridge(op)) => op == expected_op
+        _ => false
+    }
+}
+
+priv fn push_indirect_dispatch_cmd(
+    mut buf: std.bytes.Bytes,
+    base_slot: u32,
+    tag: u32,
+    uav_va: u64,
+    gx: u32,
+) {
+    buf.push_u32_le(base_slot)
+    buf.push_u32_le(tag)
+    buf.push_u64_le(uav_va)
+    buf.push_u32_le(gx)
+    buf.push_u32_le(1u32)
+    buf.push_u32_le(1u32)
+    buf.push_u32_le(0u32) // pad to 32 B
+}
+
+priv fn push_indirect_draw_cmd(
+    mut cmds: std.bytes.Bytes,
+    r: f32,
+    g: f32,
+    b: f32,
+    vb_va: u64,
+    ib_va: u64,
+    inst: u32,
+) {
+    cmds.push_u32_le(std.f32.to_bits(r))
+    cmds.push_u32_le(std.f32.to_bits(g))
+    cmds.push_u32_le(std.f32.to_bits(b))
+    cmds.push_u32_le(std.f32.to_bits(1.0f32))
+    cmds.push_u64_le(vb_va)
+    cmds.push_u32_le(64u32)
+    cmds.push_u32_le(16u32)
+    cmds.push_u64_le(ib_va)
+    cmds.push_u32_le(12u32)
+    cmds.push_u32_le(57u32) // DXGI_FORMAT_R16_UINT
+    cmds.push_u32_le(6u32)
+    cmds.push_u32_le(inst)
+    cmds.push_u32_le(0u32)
+    cmds.push_u32_le(0u32)
+    cmds.push_u32_le(0u32)
+}
+
+priv fn find_substr(haystack: str, needle: str) -> Option<u64> {
+    let hb = std.bytes.of_str(haystack)
+    let nb = std.bytes.of_str(needle)
+    if nb.is_empty() { return .Some(0u64) }
+    if nb.len() > hb.len() { return .None }
+    let limit = hb.len() - nb.len() + 1u64
+    for i in 0u64..limit {
+        let matched = true
+        for j in 0u64..nb.len() {
+            if hb[i + j] != nb[j] {
+                matched = false
+                break
+            }
+        }
+        if matched { return .Some(i) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 1. ABI sizes, errors, and bridge selector inventory
+// ---------------------------------------------------------------------------
+
+test "abi sizes error hresults and bridge selector inventory" {
+    assert std.mem.size_of<DrawArguments>() == 16u64
+    assert std.mem.size_of<DrawIndexedArguments>() == 20u64
+    assert std.mem.size_of<DispatchArguments>() == 12u64
+    assert std.mem.size_of<RaytracingInstanceDesc>() == 64u64
+    assert std.mem.size_of<RaytracingTrianglesDesc>() == 48u64
+    assert std.mem.size_of<RaytracingAabbsDesc>() == 24u64
+    assert std.mem.size_of<RaytracingPrebuildInfo>() == 24u64
+    assert std.mem.size_of<ShaderRecordRange>() == 16u64
+    assert std.mem.size_of<ShaderTableRange>() == 24u64
+    assert std.mem.size_of<DispatchMeshDesc>() == 12u64
+    assert std.mem.size_of<QueryHeapDesc>() <= 64u64
+    assert std.mem.size_of<PassKindStats>() <= 64u64
+    assert std.mem.size_of<TemporalScalerDesc>() <= 64u64
+    assert std.mem.size_of<FrameInterpolatorDesc>() <= 64u64
+
+    let ub = ExtrasError.UnsupportedBridge("port_metal4::Test.op")
+    assert ub.to_hresult() == E_NOTIMPL
+    assert ub.bridge_op() == .Some("port_metal4::Test.op")
+    assert (ExtrasError.InvalidArg { message: "x" }).to_hresult() == E_INVALIDARG
+    assert (ExtrasError.InvalidCall { message: "x" }).to_hresult() == DXGI_ERROR_INVALID_CALL
+    assert (ExtrasError.Unsupported { message: "x" }).to_hresult() == DXGI_ERROR_UNSUPPORTED
+
+    assert !supports_native_indirect()
+    assert !supports_indirect_command_buffers()
+    assert (try create_indirect_command_buffer(0u32)) is .Err(.InvalidArg { .. })
+    assert is_bridge_err(try create_indirect_command_buffer(8u32), BRIDGE_ICB_NEW)
+
+    let inv = bridge_selector_inventory()
+    let seen: Set<str> = Set.new()
+    let live_n: u64 = 0u64
+    let miss_n: u64 = 0u64
+    for i in 0u64..inv.len() {
+        assert seen.insert(inv[i].selector.clone())
+        match inv[i].status {
+            .Live => live_n += 1u64
+            .UnsupportedBridge => miss_n += 1u64
+        }
+    }
+    assert live_n >= 10u64
+    assert miss_n >= 20u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. Command signature validation & wire codecs
+// ---------------------------------------------------------------------------
+
+test "command signature validation valid and invalid layouts" {
+    // Simple Draw with trailing padding.
+    let s_draw = CommandSignature.validate(CommandSignatureDesc {
+        byte_stride: 32u32
+        arguments: [IndirectArgumentDesc.of(.Draw)]
+    })?
+    assert s_draw.terminal == .Draw
+    assert s_draw.min_byte_stride == 16u32
+    assert s_draw.terminal_offset == 0u32
+    assert !s_draw.modifies_root_args
+
+    // Full graphics sequence: Constant(2) + CBV + SRV + UAV + VBV(0) + IBV + DrawIndexed.
+    let s_full = CommandSignature.validate(CommandSignatureDesc {
+        byte_stride: 84u32
+        arguments: [
+            IndirectArgumentDesc.of(.Constant { root_parameter_index: 0u32, dest_offset_in_32bit_values: 0u32, num_32bit_values: 2u32 }),
+            IndirectArgumentDesc.of(.IncrementingConstant { root_parameter_index: 0u32, dest_offset_in_32bit_values: 2u32 }),
+            IndirectArgumentDesc.of(.ConstantBufferView { root_parameter_index: 1u32 }),
+            IndirectArgumentDesc.of(.ShaderResourceView { root_parameter_index: 2u32 }),
+            IndirectArgumentDesc.of(.UnorderedAccessView { root_parameter_index: 3u32 }),
+            IndirectArgumentDesc.of(.VertexBufferView { slot: 0u32 }),
+            IndirectArgumentDesc.of(.IndexBufferView),
+            IndirectArgumentDesc.of(.DrawIndexed),
+        ]
+    })?
+    assert s_full.min_byte_stride == 84u32
+    assert s_full.terminal == .DrawIndexed
+    assert s_full.terminal_offset == 64u32
+    assert s_full.modifies_root_args
+
+    // Explicit non-overlapping offsets (out-of-order byte placement allowed, terminal stays last).
+    let s_explicit = CommandSignature.validate(CommandSignatureDesc {
+        byte_stride: 32u32
+        arguments: [
+            IndirectArgumentDesc.at(.Constant { root_parameter_index: 0u32, dest_offset_in_32bit_values: 0u32, num_32bit_values: 1u32 }, 16u32),
+            IndirectArgumentDesc.at(.Dispatch, 0u32),
+        ]
+    })?
+    assert s_explicit.terminal_offset == 0u32
+    assert s_explicit.min_byte_stride == 20u32
+
+    // Raw decode.
+    let raw_desc = CommandSignatureDesc.from_raw(
+        16u32,
+        [
+            RawIndirectArgument { raw_type: INDIRECT_ARG_CONSTANT, words: [0u32, 0u32, 1u32] },
+            RawIndirectArgument { raw_type: INDIRECT_ARG_DISPATCH, words: [0u32, 0u32, 0u32] },
+        ],
+        0u32,
+    )?
+    let s_raw = CommandSignature.validate(raw_desc)?
+    assert s_raw.terminal == .Dispatch && s_raw.terminal_offset == 4u32
+    assert (try CommandSignatureDesc.from_raw(12u32, [RawIndirectArgument { raw_type: 99u32, words: [0u32, 0u32, 0u32] }], 0u32)) is .Err(.InvalidArg { .. })
+
+    // Invalid: node_mask, empty, zero stride, unaligned stride, stride too small.
+    assert (try CommandSignature.validate(CommandSignatureDesc { byte_stride: 16u32, arguments: [IndirectArgumentDesc.of(.Draw)], node_mask: 2u32 })) is .Err(.InvalidArg { .. })
+    assert (try CommandSignature.validate(CommandSignatureDesc { byte_stride: 16u32, arguments: [] })) is .Err(.InvalidArg { .. })
+    assert (try CommandSignature.validate(CommandSignatureDesc { byte_stride: 0u32, arguments: [IndirectArgumentDesc.of(.Draw)] })) is .Err(.InvalidArg { .. })
+    assert (try CommandSignature.validate(CommandSignatureDesc { byte_stride: 18u32, arguments: [IndirectArgumentDesc.of(.Draw)] })) is .Err(.InvalidArg { .. })
+    assert (try CommandSignature.validate(CommandSignatureDesc { byte_stride: 12u32, arguments: [IndirectArgumentDesc.of(.Draw)] })) is .Err(.InvalidArg { .. })
+    assert (try CommandSignature.validate(CommandSignatureDesc { byte_stride: 16u32, arguments: [IndirectArgumentDesc.of(.DrawIndexed)] })) is .Err(.InvalidArg { .. })
+
+    // Invalid: missing terminal, multiple terminals, terminal not last.
+    assert (try CommandSignature.validate(CommandSignatureDesc { byte_stride: 16u32, arguments: [IndirectArgumentDesc.of(.VertexBufferView { slot: 0u32 })] })) is .Err(.InvalidArg { .. })
+    assert (try CommandSignature.validate(CommandSignatureDesc { byte_stride: 32u32, arguments: [IndirectArgumentDesc.of(.Draw), IndirectArgumentDesc.of(.Dispatch)] })) is .Err(.InvalidArg { .. })
+    assert (try CommandSignature.validate(CommandSignatureDesc { byte_stride: 32u32, arguments: [IndirectArgumentDesc.of(.Draw), IndirectArgumentDesc.of(.IndexBufferView)] })) is .Err(.InvalidArg { .. })
+
+    // Invalid: overlapping explicit byte offsets & unaligned explicit byte offset.
+    assert (try CommandSignature.validate(CommandSignatureDesc {
+        byte_stride: 32u32
+        arguments: [
+            IndirectArgumentDesc.at(.ConstantBufferView { root_parameter_index: 0u32 }, 4u32),
+            IndirectArgumentDesc.at(.Dispatch, 8u32),
+        ]
+    })) is .Err(.InvalidArg { .. })
+    assert (try CommandSignature.validate(CommandSignatureDesc {
+        byte_stride: 32u32
+        arguments: [
+            IndirectArgumentDesc.at(.Dispatch, 2u32),
+        ]
+    })) is .Err(.InvalidArg { .. })
+
+    // Invalid: duplicate VBV slot, out-of-range VBV slot, duplicate IBV, IA with Dispatch.
+    assert (try CommandSignature.validate(CommandSignatureDesc {
+        byte_stride: 64u32
+        arguments: [
+            IndirectArgumentDesc.of(.VertexBufferView { slot: 1u32 }),
+            IndirectArgumentDesc.of(.VertexBufferView { slot: 1u32 }),
+            IndirectArgumentDesc.of(.Draw),
+        ]
+    })) is .Err(.InvalidArg { .. })
+    assert (try CommandSignature.validate(CommandSignatureDesc {
+        byte_stride: 64u32
+        arguments: [
+            IndirectArgumentDesc.of(.VertexBufferView { slot: d3d12_cmdlist.MAX_IA_VERTEX_SLOTS }),
+            IndirectArgumentDesc.of(.Draw),
+        ]
+    })) is .Err(.OutOfBounds { .. })
+    assert (try CommandSignature.validate(CommandSignatureDesc {
+        byte_stride: 64u32
+        arguments: [
+            IndirectArgumentDesc.of(.IndexBufferView),
+            IndirectArgumentDesc.of(.IndexBufferView),
+            IndirectArgumentDesc.of(.DrawIndexed),
+        ]
+    })) is .Err(.InvalidArg { .. })
+    assert (try CommandSignature.validate(CommandSignatureDesc {
+        byte_stride: 32u32
+        arguments: [
+            IndirectArgumentDesc.of(.VertexBufferView { slot: 0u32 }),
+            IndirectArgumentDesc.of(.Dispatch),
+        ]
+    })) is .Err(.InvalidArg { .. })
+    assert (try CommandSignature.validate(CommandSignatureDesc {
+        byte_stride: 32u32
+        arguments: [
+            IndirectArgumentDesc.of(.VertexBufferView { slot: 0u32 }),
+            IndirectArgumentDesc.of(.DispatchMesh),
+        ]
+    })) is .Err(.InvalidArg { .. })
+
+    // Invalid: overlapping root constants, zero num_32bit_values, duplicate root desc.
+    assert (try CommandSignature.validate(CommandSignatureDesc {
+        byte_stride: 32u32
+        arguments: [
+            IndirectArgumentDesc.of(.Constant { root_parameter_index: 0u32, dest_offset_in_32bit_values: 0u32, num_32bit_values: 0u32 }),
+            IndirectArgumentDesc.of(.Dispatch),
+        ]
+    })) is .Err(.InvalidArg { .. })
+    assert (try CommandSignature.validate(CommandSignatureDesc {
+        byte_stride: 32u32
+        arguments: [
+            IndirectArgumentDesc.of(.Constant { root_parameter_index: 0u32, dest_offset_in_32bit_values: 1u32, num_32bit_values: 2u32 }),
+            IndirectArgumentDesc.of(.IncrementingConstant { root_parameter_index: 0u32, dest_offset_in_32bit_values: 2u32 }),
+            IndirectArgumentDesc.of(.Dispatch),
+        ]
+    })) is .Err(.InvalidArg { .. })
+    assert (try CommandSignature.validate(CommandSignatureDesc {
+        byte_stride: 32u32
+        arguments: [
+            IndirectArgumentDesc.of(.ShaderResourceView { root_parameter_index: 0u32 }),
+            IndirectArgumentDesc.of(.ShaderResourceView { root_parameter_index: 0u32 }),
+            IndirectArgumentDesc.of(.Dispatch),
+        ]
+    })) is .Err(.InvalidArg { .. })
+
+    // Root-signature matching rules.
+    let rs = dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: 0u32
+        parameters: [
+            dxbc_core.RootParameter {
+                visibility: d3d12_pipeline.VISIBILITY_ALL
+                kind: .Constants { shader_register: 0u32, register_space: 0u32, num_32bit_values: 4u32 }
+            },
+            dxbc_core.RootParameter {
+                visibility: d3d12_pipeline.VISIBILITY_ALL
+                kind: .Descriptor(.Uav, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 0u32, flags: 0u32 })
+            },
+        ]
+        static_samplers: []
+    }
+    let no_root = CommandSignatureDesc { byte_stride: 12u32, arguments: [IndirectArgumentDesc.of(.Dispatch)] }
+    let _ = CommandSignature.create(no_root, .None)?
+    assert (try CommandSignature.create(no_root, .Some(rs.clone()))) is .Err(.InvalidArg { .. })
+
+    let with_root = CommandSignatureDesc {
+        byte_stride: 24u32
+        arguments: [
+            IndirectArgumentDesc.of(.Constant { root_parameter_index: 0u32, dest_offset_in_32bit_values: 0u32, num_32bit_values: 1u32 }),
+            IndirectArgumentDesc.of(.UnorderedAccessView { root_parameter_index: 1u32 }),
+            IndirectArgumentDesc.of(.Dispatch),
+        ]
+    }
+    assert (try CommandSignature.create(with_root, .None)) is .Err(.InvalidArg { .. })
+    let _ = CommandSignature.create(with_root, .Some(rs.clone()))?
+
+    let wrong_kind = CommandSignatureDesc {
+        byte_stride: 20u32
+        arguments: [
+            IndirectArgumentDesc.of(.ShaderResourceView { root_parameter_index: 1u32 }),
+            IndirectArgumentDesc.of(.Dispatch),
+        ]
+    }
+    assert (try CommandSignature.create(wrong_kind, .Some(rs.clone()))) is .Err(.InvalidArg { .. })
+
+    let oob_const = CommandSignatureDesc {
+        byte_stride: 20u32
+        arguments: [
+            IndirectArgumentDesc.of(.Constant { root_parameter_index: 0u32, dest_offset_in_32bit_values: 3u32, num_32bit_values: 2u32 }),
+            IndirectArgumentDesc.of(.Dispatch),
+        ]
+    }
+    assert (try CommandSignature.create(oob_const, .Some(rs))) is .Err(.OutOfBounds { .. })
+
+    // Wire codec round-trips (including negative base_vertex).
+    let di = DrawIndexedArguments { index_count_per_instance: 36u32, instance_count: 4u32, start_index_location: 6u32, base_vertex_location: -12, start_instance_location: 2u32 }
+    let di_bytes = di.encode()
+    assert DrawIndexedArguments.decode(di_bytes, 0u64)? == di
+    let dr = DrawArguments { vertex_count_per_instance: 3u32, instance_count: 2u32, start_vertex_location: 1u32, start_instance_location: 5u32 }
+    assert DrawArguments.decode(dr.encode(), 0u64)? == dr
+    let dp = DispatchArguments { thread_group_count_x: 2u32, thread_group_count_y: 3u32, thread_group_count_z: 1u32 }
+    assert DispatchArguments.decode(dp.encode(), 0u64)? == dp
+}
+
+// ---------------------------------------------------------------------------
+// 3. Live Metal 4 ExecuteIndirect (compute dispatch + count clamping + root args)
+// ---------------------------------------------------------------------------
+
+test "live metal4 execute indirect compute dispatch with count clamp" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = open_test_context()?
+        defer {
+            rt.destroy()
+            psos.destroy()
+            dev.destroy()
+        }
+
+        let rs_desc = dxbc_core.RootSignatureDesc {
+            version: .V1_1
+            flags: 0u32
+            parameters: [
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .Constants { shader_register: 0u32, register_space: 0u32, num_32bit_values: 4u32 }
+                },
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .Descriptor(.Uav, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 0u32, flags: 0u32 })
+                },
+            ]
+            static_samplers: []
+        }
+        let rs_id = try { psos.create_root_signature(rs_desc)? } catch { e => fail err_from_pipeline(e) }
+
+        let msl = """
+#include <metal_stdlib>
+using namespace metal;
+struct Root {
+    uint base_slot;
+    uint tag;
+    uint cmd_idx;
+    uint pad;
+    device uint *out;
+};
+kernel void cs_indirect_fill(constant Root &r [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    r.out[r.base_slot + tid] = r.tag * 1000u + r.cmd_idx * 100u + tid;
+}
+"""
+        let cpso = try {
+            psos.create_compute_pso(d3d12_pipeline.ComputePipelineDesc {
+                shader: .Msl { source: msl, entry: "cs_indirect_fill" }
+                root_signature: .Some(rs_desc)
+                threadgroup_size: .Some([4u32, 1u32, 1u32])
+                label: "d3d12-extras-cs-indirect"
+            })?
+        } catch { e => fail err_from_pipeline(e) }
+
+        let sig = CommandSignature.create_with_store(
+            psos,
+            CommandSignatureDesc {
+                byte_stride: 32u32
+                arguments: [
+                    IndirectArgumentDesc.of(.Constant { root_parameter_index: 0u32, dest_offset_in_32bit_values: 0u32, num_32bit_values: 2u32 }),
+                    IndirectArgumentDesc.of(.IncrementingConstant { root_parameter_index: 0u32, dest_offset_in_32bit_values: 2u32 }),
+                    IndirectArgumentDesc.of(.UnorderedAccessView { root_parameter_index: 1u32 }),
+                    IndirectArgumentDesc.of(.Dispatch),
+                ]
+            },
+            .Some(rs_id),
+        )?
+
+        // 16 u32 output buffer (64 B), initialized to 0 via upload copy.
+        let (zero_up, _) = mk_upload_buf(mut dev, make_zero_vec(64u64).view_of(), "extras-zero-up")?
+        let (uav_id, uav_va) = mk_default_buf(mut dev, 64u64, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, d3d12_resources.STATE_COPY_DEST, "extras-uav")?
+        let rb_id = mk_readback_buf(mut dev, 64u64, "extras-rb")?
+
+        // 3 commands * 32 B = 96 B; count buffer holds 2 so command 2 must NOT run.
+        let arg_buf = std.bytes.Bytes.with_capacity(96u64)
+        push_indirect_dispatch_cmd(mut arg_buf, 0u32, 7u32, uav_va, 1u32) // writes slots 0..4 with 7000..7003
+        push_indirect_dispatch_cmd(mut arg_buf, 4u32, 9u32, uav_va, 1u32) // writes slots 4..8 with 9100..9103
+        push_indirect_dispatch_cmd(mut arg_buf, 8u32, 5u32, uav_va, 1u32) // skipped by count_buffer == 2
+        let (args_id, _) = mk_upload_buf(mut dev, arg_buf.view_of(), "extras-args")?
+        let (cnt2_id, _) = mk_upload_buf(mut dev, pack_u32s([2u32]).view_of(), "extras-cnt2")?
+        let (cnt99_id, _) = mk_upload_buf(mut dev, pack_u32s([99u32]).view_of(), "extras-cnt99")?
+
+        // Private (non-CPU-accessible) argument buffer must report honest UnsupportedBridge.
+        let (priv_args_id, _) = mk_default_buf(mut dev, 64u64, d3d12_types.RESOURCE_FLAG_NONE, d3d12_resources.STATE_INDIRECT_ARGUMENT, "extras-priv-args")?
+
+        let q = try { rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: d3d12_cmdlist.CMD_LIST_TYPE_COMPUTE }, "extras-cq")? } catch { e => fail err_from_cmd(e) }
+        let alloc = try { rt.create_command_allocator(dev, .Compute)? } catch { e => fail err_from_cmd(e) }
+        let cmd = try { rt.create_command_list(dev, .Compute, alloc, .None)? } catch { e => fail err_from_cmd(e) }
+
+        // Check unaligned offset, private buffer, and unsupported terminal errors.
+        assert (try execute_indirect(mut rt, dev, psos, cmd, sig, 1u32, args_id, 2u64, .None)) is .Err(.InvalidArg { .. })
+        assert is_bridge_err(try execute_indirect(mut rt, dev, psos, cmd, sig, 1u32, priv_args_id, 0u64, .None), BRIDGE_DISPATCH_INDIRECT)
+        let sig_mesh = CommandSignature.validate(CommandSignatureDesc { byte_stride: 12u32, arguments: [IndirectArgumentDesc.of(.DispatchMesh)] })?
+        assert is_bridge_err(try execute_indirect(mut rt, dev, psos, cmd, sig_mesh, 1u32, args_id, 0u64, .None), BRIDGE_DRAW_MESH)
+        let sig_rays = CommandSignature.validate(CommandSignatureDesc { byte_stride: 104u32, arguments: [IndirectArgumentDesc.of(.DispatchRays)] })?
+        assert is_bridge_err(try execute_indirect(mut rt, dev, psos, cmd, sig_rays, 1u32, args_id, 0u64, .None), BRIDGE_DISPATCH_RAYS)
+
+        try {
+            rt.copy_buffer_region(dev, cmd, uav_id, 0u64, zero_up, 0u64, 64u64)?
+            rt.resource_barrier(mut dev, cmd, [
+                d3d12_cmdlist.ResourceBarrier.transition_all(uav_id, d3d12_resources.STATE_COPY_DEST, d3d12_resources.STATE_UNORDERED_ACCESS),
+            ])?
+            rt.set_compute_root_signature(psos, cmd, rs_id)?
+            rt.set_pipeline_state_compute(cmd, cpso)?
+        } catch { e => fail err_from_cmd(e) }
+
+        let rep = execute_indirect(
+            mut rt, dev, psos, cmd, sig, 3u32, args_id, 0u64,
+            .Some(IndirectCountBuffer { resource: cnt2_id, byte_offset: 0u64 }),
+        )?
+        assert rep.commands_requested == 2u32
+        assert rep.commands_executed == 2u32
+        assert rep.commands_skipped_empty == 0u32
+        assert !rep.used_native_indirect
+
+        // Also execute 1 command starting at offset 64 B with count=99 clamped to max=1.
+        let rep2 = execute_indirect(
+            mut rt, dev, psos, cmd, sig, 1u32, args_id, 64u64,
+            .Some(IndirectCountBuffer { resource: cnt99_id, byte_offset: 0u64 }),
+        )?
+        assert rep2.commands_requested == 1u32 && rep2.commands_executed == 1u32
+
+        try {
+            rt.resource_barrier(mut dev, cmd, [
+                d3d12_cmdlist.ResourceBarrier.transition_all(uav_id, d3d12_resources.STATE_UNORDERED_ACCESS, d3d12_resources.STATE_COPY_SOURCE),
+            ])?
+            rt.copy_buffer_region(dev, cmd, rb_id, 0u64, uav_id, 0u64, 64u64)?
+            rt.close_command_list(dev, cmd)?
+            rt.execute_command_lists(mut dev, q, [cmd])?
+            rt.queue_wait_idle(dev, q)?
+        } catch { e => fail err_from_cmd(e) }
+
+        let got = read_u32s(dev, rb_id, 16u64)?
+        for i in 0u64..4u64 {
+            assert got[i] == 7000u32 + i.to_u32()
+            assert got[4u64 + i] == 9100u32 + i.to_u32()
+            assert got[8u64 + i] == 5000u32 + i.to_u32()
+            assert got[12u64 + i] == 0u32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Live Metal 4 ExecuteIndirect (graphics DrawIndexed with VBV + IBV + const)
+// ---------------------------------------------------------------------------
+
+test "live metal4 execute indirect graphics draw indexed vbv ibv" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = open_test_context()?
+        defer {
+            rt.destroy()
+            psos.destroy()
+            dev.destroy()
+        }
+
+        let rs_desc = dxbc_core.RootSignatureDesc {
+            version: .V1_1
+            flags: dxbc_core.RS_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+            parameters: [
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .Constants { shader_register: 0u32, register_space: 0u32, num_32bit_values: 4u32 }
+                },
+            ]
+            static_samplers: []
+        }
+        let rs_id = try { psos.create_root_signature(rs_desc)? } catch { e => fail err_from_pipeline(e) }
+
+        let msl = """
+#include <metal_stdlib>
+using namespace metal;
+struct Root { float4 color; };
+struct VIn { float4 pos [[attribute(0)]]; };
+struct VOut { float4 pos [[position]]; };
+vertex VOut vs_ind(VIn in [[stage_in]]) {
+    VOut o; o.pos = in.pos; return o;
+}
+fragment float4 ps_ind(constant Root &r [[buffer(2)]]) {
+    return r.color;
+}
+"""
+        let f4_fmt = d3d12_types.vertex_format(2u32) ?? 31u32
+        let il = try {
+            d3d12_pipeline.InputLayout.from_raw(
+                [port_metal4.VertexAttrDesc { index: 0u32, format: f4_fmt, offset: 0u32, buffer_index: d3d12_pipeline.vertex_buffer_index(0u32) }],
+                [port_metal4.VertexLayoutDescV2 { buffer_index: d3d12_pipeline.vertex_buffer_index(0u32), stride: 16u32, step_function: port_metal4.VERTEX_STEP_PER_VERTEX, step_rate: 1u32 }],
+            )?
+        } catch { e => fail err_from_pipeline(e) }
+        let gpso = try {
+            psos.create_graphics_pso(d3d12_pipeline.GraphicsPipelineDesc {
+                vs: .Msl { source: msl.clone(), entry: "vs_ind" }
+                ps: .Some(.Msl { source: msl, entry: "ps_ind" })
+                root_signature: .Some(rs_desc)
+                rasterizer_override: .Some(d3d12_pipeline.RasterState { cull_mode: port_metal4.CULL_NONE })
+                raw_input_layout: .Some(il)
+                rtv_formats: [28u32]
+                label: "extras-gfx-ind"
+            })?
+        } catch { e => fail err_from_pipeline(e) }
+
+        // Left half quad vs right half quad in NDC.
+        let left_vb = pack_f32s([
+            -1.0f32, -1.0f32, 0.0f32, 1.0f32,
+             0.0f32, -1.0f32, 0.0f32, 1.0f32,
+             0.0f32,  1.0f32, 0.0f32, 1.0f32,
+            -1.0f32,  1.0f32, 0.0f32, 1.0f32,
+        ])
+        let right_vb = pack_f32s([
+             0.0f32, -1.0f32, 0.0f32, 1.0f32,
+             1.0f32, -1.0f32, 0.0f32, 1.0f32,
+             1.0f32,  1.0f32, 0.0f32, 1.0f32,
+             0.0f32,  1.0f32, 0.0f32, 1.0f32,
+        ])
+        let ib_bytes = pack_u16s([0u16, 1u16, 2u16, 0u16, 2u16, 3u16])
+        let (_, lvb_va) = mk_upload_buf(mut dev, left_vb.view_of(), "extras-lvb")?
+        let (_, rvb_va) = mk_upload_buf(mut dev, right_vb.view_of(), "extras-rvb")?
+        let (_, ib_va) = mk_upload_buf(mut dev, ib_bytes.view_of(), "extras-ib")?
+
+        let sig = CommandSignature.create_with_store(
+            psos,
+            CommandSignatureDesc {
+                byte_stride: 68u32
+                arguments: [
+                    IndirectArgumentDesc.of(.Constant { root_parameter_index: 0u32, dest_offset_in_32bit_values: 0u32, num_32bit_values: 4u32 }),
+                    IndirectArgumentDesc.of(.VertexBufferView { slot: 0u32 }),
+                    IndirectArgumentDesc.of(.IndexBufferView),
+                    IndirectArgumentDesc.of(.DrawIndexed),
+                ]
+            },
+            .Some(rs_id),
+        )?
+
+        let cmds = std.bytes.Bytes.with_capacity(136u64)
+        push_indirect_draw_cmd(mut cmds, 1.0f32, 0.0f32, 0.0f32, lvb_va, ib_va, 1u32) // left = red
+        push_indirect_draw_cmd(mut cmds, 0.0f32, 1.0f32, 0.0f32, rvb_va, ib_va, 1u32) // right = green
+
+        let rt_desc = d3d12_resources.texture_2d_desc(28u32, 4u32, 4u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        let rt_id = try { dev.create_committed_resource(d3d12_resources.heap_props_default(), 0u32, rt_desc, d3d12_resources.STATE_RENDER_TARGET, .None, "extras-rt")? } catch { e => fail err_from_resource(e) }
+        let rtv_heap = try { dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: d3d12_resources.DESC_HEAP_TYPE_RTV, num_descriptors: 1u32 }, "extras-rtvh")? } catch { e => fail err_from_resource(e) }
+        let rtv_cpu = try { dev.get_desc_heap(rtv_heap)?.cpu_handle(0u32)? } catch { e => fail err_from_resource(e) }
+        try { dev.create_rtv(.Some(rt_id), .None, rtv_cpu)? } catch { e => fail err_from_resource(e) }
+        let (layouts, total_bytes) = try { d3d12_resources.get_copyable_footprints(rt_desc, 0u32, 1u32, 0u64)? } catch { e => fail err_from_resource(e) }
+        let fp = layouts[0].footprint
+        let rb_id = mk_readback_buf(mut dev, total_bytes, "extras-gfx-rb")?
+
+        let q = try { rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: d3d12_cmdlist.CMD_LIST_TYPE_DIRECT }, "extras-dq")? } catch { e => fail err_from_cmd(e) }
+        let alloc = try { rt.create_command_allocator(dev, .Direct)? } catch { e => fail err_from_cmd(e) }
+        let cmd = try { rt.create_command_list(dev, .Direct, alloc, .None)? } catch { e => fail err_from_cmd(e) }
+
+        try {
+            rt.om_set_render_targets(dev, cmd, [rtv_cpu], .None)?
+            rt.clear_render_target_view(dev, cmd, rtv_cpu, [0.0f32, 0.0f32, 1.0f32, 1.0f32], [])?
+            rt.set_graphics_root_signature(psos, cmd, rs_id)?
+            rt.set_pipeline_state_graphics(cmd, gpso)?
+            rt.ia_set_primitive_topology(cmd, d3d12_types.TOPO_TRIANGLELIST)?
+            rt.rs_set_viewports(cmd, [d3d12_types.Viewport { x: 0.0f32, y: 0.0f32, w: 4.0f32, h: 4.0f32, min_depth: 0.0f32, max_depth: 1.0f32 }])?
+            rt.rs_set_scissor_rects(cmd, [d3d12_types.Rect { left: 0, top: 0, right: 4, bottom: 4 }])?
+        } catch { e => fail err_from_cmd(e) }
+
+        let rep = execute_indirect_from_slice(mut rt, dev, psos, cmd, sig, 2u32, cmds.view_of(), .None)?
+        assert rep.commands_executed == 2u32 && rep.commands_skipped_empty == 0u32
+
+        try {
+            rt.resource_barrier(mut dev, cmd, [
+                d3d12_cmdlist.ResourceBarrier.transition_all(rt_id, d3d12_resources.STATE_RENDER_TARGET, d3d12_resources.STATE_COPY_SOURCE),
+            ])?
+            rt.copy_texture_region(
+                dev, cmd,
+                d3d12_cmdlist.TextureCopyLocation.footprint(rb_id, fp), 0u32, 0u32, 0u32,
+                d3d12_cmdlist.TextureCopyLocation.subresource(rt_id, 0u32), .None,
+            )?
+            rt.close_command_list(dev, cmd)?
+            rt.execute_command_lists(mut dev, q, [cmd])?
+            rt.queue_wait_idle(dev, q)?
+        } catch { e => fail err_from_cmd(e) }
+
+        let px = make_zero_vec(total_bytes)
+        try { dev.read_buffer(rb_id, 0u64, mut px)? } catch { e => fail err_from_resource(e) }
+        assert rgba_at(px.view_of(), fp.row_pitch, 0u32, 2u32) == (255u8, 0u8, 0u8, 255u8)
+        assert rgba_at(px.view_of(), fp.row_pitch, 3u32, 2u32) == (0u8, 255u8, 0u8, 255u8)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Query heap validation (pure) + live Metal 4 occlusion & binary occlusion
+// ---------------------------------------------------------------------------
+
+test "query heap validation bounds pairing alignment and stats codecs" {
+    assert (try QueryHeapDesc.validate(QueryHeapDesc { heap_type: .Occlusion, count: 0u32 })) is .Err(.InvalidArg { .. })
+    assert (try QueryHeapDesc.validate(QueryHeapDesc { heap_type: .Timestamp, count: 4u32, node_mask: 2u32 })) is .Err(.InvalidArg { .. })
+    assert QueryHeapDesc.validate(QueryHeapDesc { heap_type: .PipelineStatistics, count: 2u32 })? == 176u64
+    assert QueryHeapDesc.validate(QueryHeapDesc { heap_type: .PipelineStatistics1, count: 2u32 })? == 224u64
+
+    // Chunking boundary (AGX 15-bit slot wrap guard at 32,768).
+    let l0 = visibility_location(32_767u32)
+    let l1 = visibility_location(32_768u32)
+    assert l0.chunk_index == 0u32 && l0.local_index == 32_767u32 && l0.byte_offset == 32_767u64 * 8u64
+    assert l1.chunk_index == 1u32 && l1.local_index == 0u32 && l1.byte_offset == 0u64
+    assert visibility_chunk_count(32_768u32) == 1u32
+    assert visibility_chunk_count(32_769u32) == 2u32
+
+    // Occlusion pairing & mismatches.
+    let oh = QueryHeap.new_tracker(QueryHeapDesc { heap_type: .Occlusion, count: 4u32 })?
+    assert (try oh.validate_end(.Occlusion, 0u32)) is .Err(.InvalidCall { .. })
+    assert (try oh.validate_begin(.Timestamp, 0u32)) is .Err(.InvalidArg { .. })
+    assert (try oh.validate_begin(.Occlusion, 4u32)) is .Err(.OutOfBounds { .. })
+    oh.validate_begin(.Occlusion, 1u32)?
+    assert (try oh.validate_begin(.Occlusion, 2u32)) is .Err(.InvalidCall { .. })
+    assert (try oh.validate_end(.Occlusion, 2u32)) is .Err(.InvalidCall { .. })
+    assert (try oh.validate_end(.BinaryOcclusion, 1u32)) is .Err(.InvalidCall { .. })
+    assert (try oh.validate_resolve(.Occlusion, 0u32, 2u32, 0u64, 64u64)) is .Err(.InvalidCall { .. })
+    oh.validate_end(.Occlusion, 1u32)?
+
+    // Resolve alignment, bounds, overflow, and empty range.
+    assert oh.validate_resolve(.BinaryOcclusion, 1u32, 2u32, 8u64, 24u64)? == 16u64
+    assert oh.validate_resolve(.Occlusion, 4u32, 0u32, 8u64, 8u64)? == 0u64
+    assert (try oh.validate_resolve(.Occlusion, 0u32, 1u32, 4u64, 64u64)) is .Err(.InvalidArg { .. })
+    assert (try oh.validate_resolve(.Occlusion, 3u32, 2u32, 0u64, 64u64)) is .Err(.OutOfBounds { .. })
+    assert (try oh.validate_resolve(.Occlusion, std.u32.MAX, 1u32, 0u64, 64u64)) is .Err(.Overflow { .. })
+    assert (try oh.validate_resolve(.Occlusion, 0u32, 2u32, std.u64.MAX - 7u64, std.u64.MAX)) is .Err(.Overflow { .. })
+    assert (try oh.validate_resolve(.Occlusion, 0u32, 2u32, 0u64, 15u64)) is .Err(.OutOfBounds { .. })
+
+    // Timestamp forbids BeginQuery and allows EndQuery-only.
+    let th = QueryHeap.new_tracker(QueryHeapDesc { heap_type: .Timestamp, count: 2u32 })?
+    assert (try th.validate_begin(.Timestamp, 0u32)) is .Err(.InvalidCall { .. })
+    th.validate_end(.Timestamp, 0u32)?
+
+    // PipelineStatistics & PipelineStatistics1 codecs.
+    let ps0 = PipelineStatisticsData {
+        ia_vertices: 30u64, ia_primitives: 10u64, vs_invocations: 30u64,
+        ps_invocations: 400u64, cs_invocations: 64u64
+    }
+    let ps0_raw = ps0.encode_le()
+    assert PipelineStatisticsData.decode_le(ps0_raw, 0u64)? == ps0
+    let ps1 = PipelineStatisticsData1 {
+        base: ps0, as_invocations: 4u64, ms_invocations: 16u64, ms_primitives: 32u64
+    }
+    let ps1_raw = ps1.encode_le()
+    assert PipelineStatisticsData1.decode_le(ps1_raw, 0u64)? == ps1
+    assert (try PipelineStatisticsData.decode_le(ps0_raw, 8u64)) is .Err(.OutOfBounds { .. })
+}
+
+test "live metal4 occlusion queries and honest unbacked query types" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = open_test_context()?
+        let qh = QueryHeap.create(mut dev, QueryHeapDesc { heap_type: .Occlusion, count: 4u32 }, "extras-occl-qh")?
+        let th = QueryHeap.create(mut dev, QueryHeapDesc { heap_type: .Timestamp, count: 4u32 }, "extras-ts-qh")?
+        let ph = QueryHeap.create(mut dev, QueryHeapDesc { heap_type: .PipelineStatistics, count: 2u32 }, "extras-ps-qh")?
+        defer {
+            ph.destroy(mut dev)
+            th.destroy(mut dev)
+            qh.destroy(mut dev)
+            rt.destroy()
+            psos.destroy()
+            dev.destroy()
+        }
+
+        // Timestamp frequency probe is live on Metal 4 (macOS 26+).
+        let freq = timestamp_frequency(dev)?
+        assert freq > 0u64
+
+        assert qh.is_gpu_backed()
+        assert !th.is_gpu_backed() && th.missing_bridge_op() == .Some(BRIDGE_COUNTER_HEAP_NEW)
+        assert !ph.is_gpu_backed() && ph.missing_bridge_op() == .Some(BRIDGE_PIPELINE_STATISTICS)
+        assert is_bridge_err(try QueryHeap.create_strict(mut dev, QueryHeapDesc { heap_type: .Timestamp, count: 2u32 }, "strict-ts"), BRIDGE_COUNTER_HEAP_NEW)
+        assert is_bridge_err(try QueryHeap.create_strict(mut dev, QueryHeapDesc { heap_type: .PipelineStatistics, count: 2u32 }, "strict-ps"), BRIDGE_PIPELINE_STATISTICS)
+
+        // Build a minimal vertex-ID render pipeline (no vertex buffer needed).
+        let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+        let msl = """
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 vs_vis(uint vid [[vertex_id]], uint iid [[instance_id]]) {
+    if (iid == 0u) {
+        const float2 pts[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+        return float4(pts[vid], 0.0, 1.0);
+    }
+    return float4(5.0, 5.0, 0.0, 1.0); // completely outside clip volume
+}
+fragment float4 ps_vis() { return float4(1.0); }
+"""
+        let pso_id = try {
+            psos.create_graphics_pso(d3d12_pipeline.GraphicsPipelineDesc {
+                vs: .Msl { source: msl.clone(), entry: "vs_vis" }
+                ps: .Some(.Msl { source: msl, entry: "ps_vis" })
+                rasterizer_override: .Some(d3d12_pipeline.RasterState { cull_mode: port_metal4.CULL_NONE })
+                rtv_formats: [28u32]
+                label: "extras-vis-pso"
+            })?
+        } catch { e => fail err_from_pipeline(e) }
+        let mtl_pso = psos.get_graphics_handle(pso_id) ?? port_metal4.RenderPipeline.null()
+        assert !mtl_pso.is_null()
+
+        let rt_desc = d3d12_resources.texture_2d_desc(28u32, 4u32, 4u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        let rt_id = try { dev.create_committed_resource(d3d12_resources.heap_props_default(), 0u32, rt_desc, d3d12_resources.STATE_RENDER_TARGET, .None, "extras-vis-rt")? } catch { e => fail err_from_resource(e) }
+        let rt_tex = try { dev.get_resource(rt_id)?.mtl_texture() ?? port_metal4.Texture.null() } catch { e => fail err_from_resource(e) }
+        let dst_id = mk_readback_buf(mut dev, 32u64, "extras-vis-dst")?
+        let dst_buf = try { dev.get_resource(dst_id)?.mtl_buffer() ?? port_metal4.Buffer.null() } catch { e => fail err_from_resource(e) }
+
+        try { dev.commit_residency()? } catch { e => fail err_from_resource(e) }
+        let mq = try { port_metal4.CommandQueue.new(mtl)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(mq.handle())
+        try { dev.attach_residency(mq)? } catch { e => fail err_from_resource(e) }
+        let malloc = try { port_metal4.CommandAllocator.new(mtl)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(malloc.handle())
+        let mcb = try { port_metal4.CommandBuffer.new(mtl)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(mcb.handle())
+
+        mcb.begin(malloc)
+        let ce0 = try { mcb.compute_encoder()? } catch { e => fail err_from_metal(e) }
+        qh.reset_range_on_compute_encoder(dev, ce0, 0u32, 4u32)?
+        port_metal4.encoder_barrier_after_stages(ce0.handle(), port_metal4.STAGE_BLIT, port_metal4.STAGE_FRAGMENT, port_metal4.VISIBILITY_DEVICE)
+        ce0.end()
+        port_metal4.release(ce0.handle())
+
+        let rp = qh.render_pass_desc(dev, 0u32, port_metal4.VISIBILITY_TYPE_RESET)?
+        let colors: Vec<port_metal4.RenderPassColorDescV2> = [port_metal4.RenderPassColorDescV2.clear_store(rt_tex, 0.0, 0.0, 0.0, 1.0)]
+        let re = try { mcb.render_encoder_v2(colors.view_of(), .None, .None, .Some(rp), [], "extras-vis-pass")? } catch { e => fail err_from_metal(e) }
+        port_metal4.encoder_barrier_after_queue_stages(re.handle(), port_metal4.STAGE_BLIT, port_metal4.STAGE_FRAGMENT, port_metal4.VISIBILITY_DEVICE)
+        re.set_pso(mtl_pso)
+        re.set_cull_winding(port_metal4.CULL_NONE, port_metal4.WINDING_CLOCKWISE)
+        re.set_viewport(0.0, 0.0, 4.0, 4.0, 0.0, 1.0)
+        re.set_scissor(0u32, 0u32, 4u32, 4u32)
+
+        // Query 0: Occlusion, fullscreen -> 16 samples.
+        qh.begin_query_on_render_encoder(re, .Occlusion, 0u32, 0u32)?
+        re.draw_instanced(port_metal4.PRIMITIVE_TRIANGLE, 0u32, 3u32, 1u32, 0u32)
+        qh.end_query_on_render_encoder(re, .Occlusion, 0u32)?
+
+        // Query 1: Occlusion, off-screen -> 0 samples.
+        qh.begin_query_on_render_encoder(re, .Occlusion, 1u32, 0u32)?
+        re.draw_instanced(port_metal4.PRIMITIVE_TRIANGLE, 0u32, 3u32, 1u32, 1u32)
+        qh.end_query_on_render_encoder(re, .Occlusion, 1u32)?
+
+        // Query 2: BinaryOcclusion, fullscreen -> normalized to 1.
+        qh.begin_query_on_render_encoder(re, .BinaryOcclusion, 2u32, 0u32)?
+        re.draw_instanced(port_metal4.PRIMITIVE_TRIANGLE, 0u32, 3u32, 1u32, 0u32)
+        qh.end_query_on_render_encoder(re, .BinaryOcclusion, 2u32)?
+
+        // Query 3: BinaryOcclusion, off-screen -> normalized to 0.
+        qh.begin_query_on_render_encoder(re, .BinaryOcclusion, 3u32, 0u32)?
+        re.draw_instanced(port_metal4.PRIMITIVE_TRIANGLE, 0u32, 3u32, 1u32, 1u32)
+        qh.end_query_on_render_encoder(re, .BinaryOcclusion, 3u32)?
+
+        port_metal4.encoder_barrier_after_stages(re.handle(), port_metal4.STAGE_FRAGMENT, port_metal4.STAGE_BLIT | port_metal4.STAGE_DISPATCH, port_metal4.VISIBILITY_DEVICE)
+        re.end()
+        port_metal4.release(re.handle())
+
+        let ce1 = try { mcb.compute_encoder()? } catch { e => fail err_from_metal(e) }
+        port_metal4.encoder_barrier_after_queue_stages(ce1.handle(), port_metal4.STAGE_FRAGMENT, port_metal4.STAGE_BLIT | port_metal4.STAGE_DISPATCH, port_metal4.VISIBILITY_DEVICE)
+        qh.resolve_on_compute_encoder(dev, ce1, .Occlusion, 0u32, 2u32, dst_buf, 0u64)?
+        qh.resolve_on_compute_encoder(dev, ce1, .BinaryOcclusion, 2u32, 2u32, dst_buf, 16u64)?
+        ce1.end()
+        port_metal4.release(ce1.handle())
+        mcb.end()
+        try { mq.commit_sync([mcb])? } catch { e => fail err_from_metal(e) }
+
+        let resolved = read_u64s(dev, dst_id, 4u64)?
+        assert resolved[0] == 16u64
+        assert resolved[1] == 0u64
+        assert resolved[2] == 1u64
+        assert resolved[3] == 0u64
+
+        let cpu_bin = qh.read_occlusion_u64(dev, .BinaryOcclusion, 2u32, 2u32)?
+        assert cpu_bin[0] == 1u64 && cpu_bin[1] == 0u64
+
+        // Test live CmdRuntime resolve_query_data for Occlusion + honest UnsupportedBridge for others.
+        let dq = try { rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: d3d12_cmdlist.CMD_LIST_TYPE_DIRECT }, "extras-q-dq")? } catch { e => fail err_from_cmd(e) }
+        let dalloc = try { rt.create_command_allocator(dev, .Direct)? } catch { e => fail err_from_cmd(e) }
+        let dcmd = try { rt.create_command_list(dev, .Direct, dalloc, .None)? } catch { e => fail err_from_cmd(e) }
+        let dst2 = mk_readback_buf(mut dev, 16u64, "extras-vis-dst2")?
+
+        assert is_bridge_err(try begin_query(qh, rt, dcmd, .Occlusion, 0u32), BRIDGE_CMDLIST_VISIBILITY_BUF)
+        assert is_bridge_err(try end_query(th, rt, dcmd, .Timestamp, 0u32), BRIDGE_WRITE_TIMESTAMP)
+        assert is_bridge_err(try resolve_query_data(th, mut rt, dev, dcmd, .Timestamp, 0u32, 2u32, dst2, 0u64), BRIDGE_RESOLVE_COUNTER_HEAP)
+        assert is_bridge_err(try begin_query(ph, rt, dcmd, .PipelineStatistics, 0u32), BRIDGE_PIPELINE_STATISTICS)
+        assert (try resolve_query_data(th, mut rt, dev, dcmd, .Timestamp, 0u32, 1u32, dst2, 4u64)) is .Err(.InvalidArg { .. })
+
+        resolve_query_data(qh, mut rt, dev, dcmd, .Occlusion, 0u32, 2u32, dst2, 0u64)?
+        try {
+            rt.close_command_list(dev, dcmd)?
+            rt.execute_command_lists(mut dev, dq, [dcmd])?
+            rt.queue_wait_idle(dev, dq)?
+        } catch { e => fail err_from_cmd(e) }
+        let resolved2 = read_u64s(dev, dst2, 2u64)?
+        assert resolved2[0] == 16u64 && resolved2[1] == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Pass timing collector: ordering, overlap/gap, and text/JSON formatting
+// ---------------------------------------------------------------------------
+
+test "pass timing ordering overlap summary and formatting" {
+    let pt = PassTimingCollector.new(7u64, 0u64)
+    assert pt.is_enabled() && !pt.has_active_pass()
+    assert ticks_to_ms(1000u64, 0u64) == .None
+    assert (try pt.begin_pass("", .Render, 0u64)) is .Err(.InvalidArg { .. })
+    assert (try pt.end_pass(10u64)) is .Err(.InvalidCall { .. })
+
+    pt.begin_pass("shadow_map", .Render, 100u64)?
+    pt.record_draws(12u32)
+    pt.record_barriers(1u32)
+    assert (try pt.begin_pass("nested", .Compute, 110u64)) is .Err(.InvalidCall { .. })
+    assert (try pt.end_pass(90u64)) is .Err(.InvalidArg { .. })
+    pt.end_pass(350u64)? // 250 ticks
+
+    // Overlaps [300, 500) -> merged [100, 500) = 400 busy ticks.
+    pt.record_pass("gbuffer\"main\"", .Render, 300u64, 500u64, 20u32, 0u32, 2u32)? // 200 ticks
+    // Gap [500, 600) = 100 idle ticks.
+    pt.record_pass("shadow_map", .Render, 600u64, 700u64, 4u32, 0u32, 0u32)? // +100 -> 350 total
+    pt.record_pass("lighting", .Compute, 700u64, 1050u64, 0u32, 8u32, 3u32)? // 350 ticks (ties shadow_map; 'l' < 's')
+    pt.record_pass("upload", .Copy, 1050u64, 1100u64, 0u32, 0u32, 1u32)? // 50 ticks
+    pt.record_pass("swap", .Present, 1100u64, 1120u64, 0u32, 0u32, 0u32)? // 20 ticks
+
+    let sum = pt.summary()
+    assert sum.frame_index == 7u64
+    assert sum.pass_count == 6u64
+    assert sum.total_pass_ticks == 970u64
+    assert sum.busy_ticks == 920u64
+    assert sum.idle_gap_ticks == 100u64
+    assert sum.min_start_tick == 100u64 && sum.max_end_tick == 1120u64
+    assert sum.total_draws == 36u64 && sum.total_dispatches == 8u64 && sum.total_barriers == 7u64
+
+    let hs = pt.hotspots()
+    assert hs.len() == 5u64
+    assert hs[0].name == "lighting" && hs[0].total_ticks == 350u64
+    assert hs[1].name == "shadow_map" && hs[1].total_ticks == 350u64 && hs[1].call_count == 2u64
+    assert hs[1].min_ticks == 100u64 && hs[1].max_ticks == 250u64
+    assert hs[2].name == "gbuffer\"main\"" && hs[2].total_ticks == 200u64
+    assert hs[3].name == "upload" && hs[3].total_ticks == 50u64
+    assert hs[4].name == "swap" && hs[4].total_ticks == 20u64
+
+    let txt_no_freq = pt.format_text(0u64)
+    assert find_substr(txt_no_freq, " ms)").is_none()
+    let pos_l = find_substr(txt_no_freq, "lighting") ?? 99999u64
+    let pos_s = find_substr(txt_no_freq, "shadow_map") ?? 99999u64
+    assert pos_l < pos_s
+
+    let json_no_freq = pt.format_json()
+    let doc_ok = try std.json.Doc.parse(json_no_freq)
+    assert doc_ok.is_ok()
+    assert find_substr(json_no_freq, "\"total_pass_ms\":null").is_some()
+
+    // With explicit 1 MHz frequency, ms values appear.
+    pt.set_tick_frequency_hz(1_000_000u64)
+    assert ticks_to_ms(1000u64, 1_000_000u64) == .Some(1.0)
+    assert find_substr(pt.format_text(2u64), "0.350 ms)").is_some()
+    let doc2_ok = try std.json.Doc.parse(pt.format_json())
+    assert doc2_ok.is_ok()
+
+    // Disabled collector records nothing.
+    let dis = PassTimingCollector.new_disabled(1u64, 0u64)
+    assert !dis.is_enabled()
+    dis.record_pass("ignored", .Compute, 0u64, 100u64, 0u32, 1u32, 0u32)?
+    assert dis.pass_count() == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 7. Hazard auditor: OFF-by-default, legacy + enhanced barriers, UAV hazards
+// ---------------------------------------------------------------------------
+
+test "hazard auditor transitions splits uav hazards and isolation" {
+    // OFF by default: ignores everything until enabled.
+    let off = HazardAuditor.new()
+    assert !off.is_enabled()
+    off.record_barrier("noop", AuditBarrier.transition(1u64, 0u32, STATE_COMMON, STATE_RENDER_TARGET))
+    assert off.hazard_count() == 0u64
+
+    let a = HazardAuditor.new_enabled()
+    assert a.is_enabled()
+    assert (try a.register_resource(ResourceAuditDesc { resource: 1u64, subresource_count: 0u32 })) is .Err(.InvalidArg { .. })
+
+    // 2-subresource texture starting Common (uninitialized).
+    a.register_resource(ResourceAuditDesc { resource: 10u64, subresource_count: 2u32, initial_state: STATE_COMMON, initialized: false })?
+    // Read-only buffer starting GenericRead (initialized).
+    a.register_resource(ResourceAuditDesc { resource: 20u64, subresource_count: 1u32, initial_state: STATE_GENERIC_READ, initialized: true, read_only: true })?
+    // Two placed resources sharing alias_group 7.
+    a.register_resource(ResourceAuditDesc { resource: 30u64, subresource_count: 1u32, initial_state: STATE_UNORDERED_ACCESS, initialized: true, alias_group: 7u64 })?
+    a.register_resource(ResourceAuditDesc { resource: 31u64, subresource_count: 1u32, initial_state: STATE_PIXEL_SHADER_RESOURCE, initialized: true, alias_group: 7u64 })?
+
+    // Valid transition on subresource 0 only; subresource 1 remains Common.
+    a.record_barrier("to_rt", AuditBarrier.transition(10u64, 0u32, STATE_COMMON, STATE_RENDER_TARGET))
+    assert a.subresource_state(10u64, 0u32) is .Some(s0) && s0.state == STATE_RENDER_TARGET
+    assert a.subresource_state(10u64, 1u32) is .Some(s1) && s1.state == STATE_COMMON
+    a.record_operation("draw_rt", [ResourceAccess.new(10u64, 0u32, .RenderTargetWrite)])
+
+    // Valid split barrier: RenderTarget -> PixelShaderResource on subresource 0.
+    a.record_barrier("split_b", AuditBarrier.transition_split(10u64, 0u32, STATE_RENDER_TARGET, STATE_PIXEL_SHADER_RESOURCE, BARRIER_FLAG_BEGIN_ONLY))
+    // Subresource 1 is unaffected by subresource 0's pending split barrier.
+    a.record_barrier("sub1_uav", AuditBarrier.transition(10u64, 1u32, STATE_COMMON, STATE_UNORDERED_ACCESS))
+    a.record_barrier("split_e", AuditBarrier.transition_split(10u64, 0u32, STATE_RENDER_TARGET, STATE_PIXEL_SHADER_RESOURCE, BARRIER_FLAG_END_ONLY))
+    a.record_operation("sample_s0", [ResourceAccess.new(10u64, 0u32, .ShaderResourceRead)])
+    // Present == Common.
+    a.record_barrier("to_present", AuditBarrier.transition(10u64, 0u32, STATE_PIXEL_SHADER_RESOURCE, STATE_PRESENT))
+    assert a.hazard_count() == 0u64
+
+    // UAV RAW / WAW / WAR hazards on subresource 1.
+    a.record_operation("uav_r0", [ResourceAccess.new(10u64, 1u32, .UavWrite)]) // initializes sub1 + sets dirty write
+    a.record_operation("uav_raw", [ResourceAccess.new(10u64, 1u32, .UavRead)]) // RAW
+    assert a.count_kind(.MissingUavBarrierRaw) == 1u64
+    a.record_operation("uav_rr", [ResourceAccess.new(10u64, 1u32, .UavRead)]) // read-after-read (still dirty write though -> RAW)
+    a.record_barrier("uav_sync1", AuditBarrier.uav(.Some(10u64)))
+    let raw_before = a.count_kind(.MissingUavBarrierRaw)
+    a.record_operation("uav_r1", [ResourceAccess.new(10u64, 1u32, .UavRead)])
+    a.record_operation("uav_r2", [ResourceAccess.new(10u64, 1u32, .UavRead)]) // clean read-read
+    assert a.count_kind(.MissingUavBarrierRaw) == raw_before
+    a.record_operation("uav_war", [ResourceAccess.new(10u64, 1u32, .UavWrite)]) // WAR
+    assert a.count_kind(.MissingUavBarrierWar) == 1u64
+    // Redundant UAV -> UAV Transition does NOT act as a UAV barrier in D3D12.
+    a.record_barrier("uav_noop_tr", AuditBarrier.transition(10u64, 1u32, STATE_UNORDERED_ACCESS, STATE_UNORDERED_ACCESS))
+    a.record_operation("uav_waw", [ResourceAccess.new(10u64, 1u32, .UavWrite)]) // WAW
+    assert a.count_kind(.MissingUavBarrierWaw) == 1u64
+
+    // Global UAV barrier clears dirty bits.
+    a.record_barrier("uav_global", AuditBarrier.uav(.None))
+    let waw_before = a.count_kind(.MissingUavBarrierWaw)
+    a.record_operation("uav_clean_w", [ResourceAccess.new(10u64, 1u32, .UavWrite)])
+    assert a.count_kind(.MissingUavBarrierWaw) == waw_before
+
+    // Mismatched state_before on Transition.
+    a.record_barrier("bad_before", AuditBarrier.transition(10u64, 0u32, STATE_COPY_DEST, STATE_COPY_SOURCE))
+    assert a.count_kind(.TransitionStateMismatch) == 1u64
+
+    // Split barrier errors: double-begin, access during split, unmatched end, unclosed.
+    a.record_barrier("sb_ok", AuditBarrier.transition_split(10u64, 0u32, STATE_COMMON, STATE_COPY_DEST, BARRIER_FLAG_BEGIN_ONLY))
+    a.record_barrier("sb_dup", AuditBarrier.transition_split(10u64, 0u32, STATE_COMMON, STATE_COPY_DEST, BARRIER_FLAG_BEGIN_ONLY))
+    assert a.count_kind(.SplitBarrierDoubleBegin) == 1u64
+    a.record_operation("access_mid_split", [ResourceAccess.new(10u64, 0u32, .PresentRead)])
+    assert a.count_kind(.AccessDuringSplitBarrier) == 1u64
+    a.record_barrier("sb_bad_end", AuditBarrier.transition_split(10u64, 0u32, STATE_COMMON, STATE_COPY_SOURCE, BARRIER_FLAG_END_ONLY))
+    a.record_barrier("sb_unmatched", AuditBarrier.transition_split(10u64, 1u32, STATE_UNORDERED_ACCESS, STATE_COPY_SOURCE, BARRIER_FLAG_END_ONLY))
+    assert a.count_kind(.SplitBarrierUnmatchedEnd) == 2u64
+
+    // Write to read-only resource.
+    a.record_operation("write_ro", [ResourceAccess.new(20u64, 0u32, .CopyWrite)])
+    assert a.count_kind(.WriteToReadOnlyState) == 1u64
+
+    // Read uninitialized via Enhanced Barrier discard + layout mismatch.
+    a.record_enhanced_barrier("eb_bad", .Texture {
+        resource: 10u64, subresource: 1u32,
+        sync_before: SYNC_COMPUTE_SHADING, sync_after: SYNC_PIXEL_SHADING,
+        access_before: ACCESS_UNORDERED_ACCESS, access_after: ACCESS_SHADER_RESOURCE,
+        layout_before: .RenderTarget, layout_after: .ShaderResource, discard: true
+    })
+    assert a.count_kind(.EnhancedLayoutMismatch) == 1u64
+    a.record_operation("read_discarded", [ResourceAccess.new(10u64, 1u32, .ShaderResourceRead)])
+    assert a.count_kind(.ReadUninitialized) == 1u64
+
+    // Simultaneous read+write aliasing (same subresource AND same alias_group).
+    a.record_operation("alias_same", [
+        ResourceAccess.new(30u64, 0u32, .UavWrite),
+        ResourceAccess.new(30u64, 0u32, .UavRead),
+    ])
+    a.record_barrier("alias_uav_clr", AuditBarrier.uav(.Some(30u64)))
+    a.record_operation("alias_placed", [
+        ResourceAccess.new(30u64, 0u32, .UavWrite),
+        ResourceAccess.new(31u64, 0u32, .ShaderResourceRead),
+    ])
+    assert a.count_kind(.SimultaneousReadWriteAliasing) == 2u64
+
+    // Finalize catches unclosed split barrier on (10, 0).
+    a.finalize("end_frame")
+    assert a.count_kind(.SplitBarrierUnclosed) == 1u64
+
+    // Text and JSON reports.
+    assert find_substr(a.format_text(), "split_barrier_unclosed").is_some()
+    let jdoc = try std.json.Doc.parse(a.format_json())
+    assert jdoc.is_ok()
+
+    // Cmdlist barrier adapter smoke check.
+    let rid = d3d12_resources.ResourceId.from_raw(30u64)
+    a.record_cmdlist_barriers("cmd_uav", [d3d12_cmdlist.ResourceBarrier.uav(.Some(rid))])
+    assert a.subresource_state(30u64, 0u32) is .Some(s30) && !s30.uav_dirty_write
+}
+
+// ---------------------------------------------------------------------------
+// 8. DXR 1.1 instance desc bitfields, SBT alignment, mesh & MetalFX descriptors
+// ---------------------------------------------------------------------------
+
+test "dxr instance desc exact 64 byte bitfields and sbt layout" {
+    let tf: [f32; 12] = [
+        1.0f32, 2.0f32, 3.0f32, 4.0f32,
+        5.0f32, 6.0f32, 7.0f32, 8.0f32,
+        9.0f32, 10.0f32, 11.0f32, 12.0f32,
+    ]
+    let inst = RaytracingInstanceDesc.new(tf, 0x12_3456u32, 0xABu8, 0x65_4321u32, 0x05u8, 0x0000_0001_0000_1200u64)?
+    assert inst.instance_id() == 0x12_3456u32
+    assert inst.instance_mask() == 0xABu8
+    assert inst.contribution() == 0x65_4321u32
+    assert inst.flags() == 0x05u8
+
+    let packed = inst.pack()
+    // Exact little-endian 24/8 bitfield bytes at 48..56.
+    assert packed[48] == 0x56u8 && packed[49] == 0x34u8 && packed[50] == 0x12u8 && packed[51] == 0xABu8
+    assert packed[52] == 0x21u8 && packed[53] == 0x43u8 && packed[54] == 0x65u8 && packed[55] == 0x05u8
+    assert std.bytes.load_u64_le(packed, 56u64) == 0x0000_0001_0000_1200u64
+
+    let unpacked = RaytracingInstanceDesc.unpack(packed, 0u64)?
+    assert unpacked.instance_id() == 0x12_3456u32
+    assert unpacked.instance_mask() == 0xABu8
+    assert unpacked.contribution() == 0x65_4321u32
+    assert unpacked.flags() == 0x05u8
+    assert unpacked.acceleration_structure == 0x0000_0001_0000_1200u64
+    for i in 0u64..12u64 {
+        assert std.f32.to_bits(unpacked.transform[i]) == std.f32.to_bits(tf[i])
+    }
+
+    // Max 24-bit values & zero-truncation rejection.
+    let max_inst = RaytracingInstanceDesc.new(rt_identity_transform(), 0x00FF_FFFFu32, 0xFFu8, 0x00FF_FFFFu32, 0x0Bu8, 0x100u64)?
+    assert max_inst.instance_id() == 0x00FF_FFFFu32 && max_inst.contribution() == 0x00FF_FFFFu32
+    assert (try RaytracingInstanceDesc.new(rt_identity_transform(), 0x0100_0000u32, 0u8, 0u32, 0u8, 0x100u64)) is .Err(.InvalidArg { .. })
+    assert (try RaytracingInstanceDesc.new(rt_identity_transform(), 0u32, 0u8, 0x0100_0000u32, 0u8, 0x100u64)) is .Err(.InvalidArg { .. })
+    assert (try RaytracingInstanceDesc.new(rt_identity_transform(), 0u32, 0u8, 0u32, 0x10u8, 0x100u64)) is .Err(.InvalidArg { .. })
+    assert (try RaytracingInstanceDesc.new(rt_identity_transform(), 0u32, 0u8, 0u32, RT_INSTANCE_FLAG_FORCE_OPAQUE | RT_INSTANCE_FLAG_FORCE_NON_OPAQUE, 0x100u64)) is .Err(.InvalidArg { .. })
+    assert (try RaytracingInstanceDesc.new(rt_identity_transform(), 0u32, 0u8, 0u32, 0u8, 0x180u64)) is .Err(.InvalidArg { .. })
+
+    // BLAS / TLAS build descriptor validation + honest UnsupportedBridge.
+    let tri = RaytracingGeometry.Triangles {
+        flags: RT_GEOMETRY_FLAG_OPAQUE
+        desc: RaytracingTrianglesDesc {
+            vertex_format: 6u32, index_format: 57u32, index_count: 3u32, vertex_count: 3u32,
+            index_buffer: 0x1000u64, vertex_buffer_start: 0x2000u64, vertex_buffer_stride: 12u64
+        }
+    }
+    let blas_in = RaytracingBuildInputs.BottomLevel { flags: RT_BUILD_FLAG_PREFER_FAST_TRACE, geometries: [tri] }
+    assert is_bridge_err(try get_raytracing_prebuild_info(blas_in), BRIDGE_AS_SIZES)
+    assert is_bridge_err(try build_raytracing_acceleration_structure(RaytracingBuildDesc { dest_va: 0x1000u64, inputs: blas_in.clone(), scratch_va: 0x2000u64 }), BRIDGE_BUILD_AS)
+    assert (try build_raytracing_acceleration_structure(RaytracingBuildDesc { dest_va: 0x1080u64, inputs: blas_in, scratch_va: 0x2000u64 })) is .Err(.InvalidArg { .. })
+    assert (try validate_rt_build_flags(RT_BUILD_FLAG_PREFER_FAST_TRACE | RT_BUILD_FLAG_PREFER_FAST_BUILD)) is .Err(.InvalidArg { .. })
+    assert (try validate_rt_build_flags(RT_BUILD_FLAG_PERFORM_UPDATE)) is .Err(.InvalidArg { .. })
+    let bad_tri = RaytracingGeometry.Triangles { flags: 0u32, desc: RaytracingTrianglesDesc { vertex_format: 6u32, vertex_count: 4u32 } }
+    assert (try bad_tri.validate(false)) is .Err(.InvalidArg { .. })
+    assert rt_result_header_size(4u32)? == 256u64
+    assert rt_metal_instance_scratch_bytes(4u32)? == 512u64
+
+    // SBT alignment: 32 B record stride, 64 B table alignment.
+    assert sbt_aligned_record_stride(0u64)? == 32u64
+    assert sbt_aligned_record_stride(1u64)? == 64u64
+    assert sbt_aligned_record_stride(32u64)? == 64u64
+    assert sbt_aligned_table_offset(32u64)? == 64u64
+    assert sbt_aligned_table_offset(64u64)? == 64u64
+    assert sbt_aligned_table_offset(65u64)? == 128u64
+
+    let sbt = build_sbt_layout(0u64, 2u32, 8u64, 3u32, 0u64, 0u32, 0u64)?
+    assert sbt.raygen_offset == 0u64 && sbt.raygen_size == 32u64
+    assert sbt.miss_offset == 64u64 && sbt.miss_stride == 64u64 && sbt.miss_size == 128u64
+    assert sbt.hit_group_offset == 192u64 && sbt.hit_group_stride == 32u64 && sbt.hit_group_size == 96u64
+    assert sbt.callable_size == 0u64 && sbt.total_size == 320u64
+
+    let dr = sbt.to_dispatch_rays(0x1000u64, 16u32, 16u32, 1u32)?
+    assert is_bridge_err(try dispatch_rays(dr), BRIDGE_DISPATCH_RAYS)
+    assert is_bridge_err(try supports_raytracing(), BRIDGE_SUPPORTS_RAYTRACING)
+    assert (try sbt.to_dispatch_rays(0x1020u64, 1u32, 1u32, 1u32)) is .Err(.InvalidArg { .. })
+    assert (try validate_shader_table("bad_stride", ShaderTableRange { start_address: 0x1000u64, size_in_bytes: 48u64, stride_in_bytes: 48u64 })) is .Err(.InvalidArg { .. })
+    validate_shader_table("single_zero_stride", ShaderTableRange { start_address: 0x1000u64, size_in_bytes: 32u64, stride_in_bytes: 0u64 })?
+    validate_shader_table("empty_opt", ShaderTableRange {})?
+}
+
+test "mesh pipeline and metalfx descriptor validation and live spatial probe" {
+    let dummy_ms = d3d12_pipeline.ShaderSource.Msl { source: "mesh void ms() {}", entry: "ms" }
+    let dummy_as = d3d12_pipeline.ShaderSource.Msl { source: "object void as() {}", entry: "as" }
+    let dummy_ps = d3d12_pipeline.ShaderSource.Msl { source: "fragment float4 ps() { return 0; }", entry: "ps" }
+    let ok_mesh = MeshPipelineDesc {
+        amplification: .Some(dummy_as)
+        mesh: dummy_ms.clone()
+        pixel: .Some(dummy_ps)
+        object_threads: .Some([32u32, 1u32, 1u32])
+        mesh_threads: [64u32, 2u32, 1u32]
+        payload_bytes: 4096u32
+        max_output_vertices: 64u32
+        max_output_primitives: 126u32
+        rtv_formats: [28u32]
+        dsv_format: 40u32 // DXGI_FORMAT_D32_FLOAT
+        sample_count: 1u32
+    }
+    assert is_bridge_err(try create_mesh_pipeline(ok_mesh), BRIDGE_MESH_PSO_NEW)
+
+    assert (try (MeshPipelineDesc { mesh: .Msl { source: "", entry: "ms" } }).validate()) is .Err(.InvalidArg { .. })
+    assert (try (MeshPipelineDesc { mesh: dummy_ms.clone(), payload_bytes: 16u32 }).validate()) is .Err(.InvalidArg { .. })
+    assert (try (MeshPipelineDesc { mesh: dummy_ms.clone(), mesh_threads: [129u32, 1u32, 1u32] }).validate()) is .Err(.InvalidArg { .. })
+    assert (try (MeshPipelineDesc { mesh: dummy_ms.clone(), rtv_formats: [28u32, 28u32, 28u32, 28u32, 28u32, 28u32, 28u32, 28u32, 28u32] }).validate()) is .Err(.InvalidArg { .. })
+    assert (try (MeshPipelineDesc { mesh: dummy_ms.clone(), dsv_format: 28u32 }).validate()) is .Err(.InvalidArg { .. })
+    assert (try (MeshPipelineDesc { mesh: dummy_ms, sample_count: 3u32 }).validate()) is .Err(.InvalidArg { .. })
+
+    assert is_bridge_err(try dispatch_mesh(DispatchMeshDesc { thread_group_count_x: 16u32, thread_group_count_y: 8u32, thread_group_count_z: 1u32 }), BRIDGE_DRAW_MESH)
+    assert (try (DispatchMeshDesc { thread_group_count_x: 65536u32, thread_group_count_y: 1u32, thread_group_count_z: 1u32 }).validate()) is .Err(.InvalidArg { .. })
+    assert (try (DispatchMeshDesc { thread_group_count_x: 4096u32, thread_group_count_y: 2048u32, thread_group_count_z: 1u32 }).validate()) is .Err(.InvalidArg { .. })
+
+    // Temporal MetalFX, denoised, and frame-interpolator validation + UnsupportedBridge.
+    let td = TemporalScalerDesc {
+        input_width: 1280u32, input_height: 720u32,
+        output_width: 2560u32, output_height: 1440u32,
+        color_format: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT,
+        depth_format: port_metal4.PIXEL_FORMAT_DEPTH32_FLOAT,
+        motion_format: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT,
+        output_format: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT,
+        dynamic_resolution: true, min_scale: 1.0f32, max_scale: 2.0f32,
+    }
+    let tp = TemporalEncodeParams { content_width: 1280u32, content_height: 720u32, jitter_offset_x: 0.25f32, jitter_offset_y: -0.25f32 }
+    assert is_bridge_err(try supports_temporal_scaler(), BRIDGE_SUPPORTS_TEMPORAL_SCALER)
+    assert is_bridge_err(try create_temporal_scaler(td), BRIDGE_TEMPORAL_SCALER_NEW)
+    assert is_bridge_err(try encode_temporal_scaler(td, tp), BRIDGE_TEMPORAL_SCALER_ENCODE)
+    assert (try (TemporalScalerDesc {
+        input_width: 1280u32, input_height: 720u32, output_width: 640u32, output_height: 720u32,
+        color_format: 115u32, depth_format: 252u32, motion_format: 115u32, output_format: 115u32,
+    }).validate()) is .Err(.InvalidArg { .. })
+    assert (try (TemporalEncodeParams { content_width: 1280u32, content_height: 720u32, pre_exposure: 0.0f32 }).validate(1280u32, 720u32)) is .Err(.InvalidArg { .. })
+
+    let bad_den = TemporalDenoisedScalerDesc { base: td }
+    assert (try bad_den.validate()) is .Err(.InvalidArg { .. })
+    let ok_den = TemporalDenoisedScalerDesc { base: td, diffuse_albedo_format: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT }
+    assert is_bridge_err(try create_temporal_denoised_scaler(ok_den), BRIDGE_TEMPORAL_DENOISED_SCALER_NEW)
+
+    let fi = FrameInterpolatorDesc {
+        input_width: 1280u32, input_height: 720u32, output_width: 2560u32, output_height: 1440u32,
+        color_format: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT,
+        depth_format: port_metal4.PIXEL_FORMAT_DEPTH32_FLOAT,
+        motion_format: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT,
+        output_format: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT,
+    }
+    let fp = FrameInterpolateParams { delta_time: 0.016f32, near_plane: 0.1f32, far_plane: 1000.0f32, field_of_view_y_rad: 1.0f32 }
+    assert is_bridge_err(try supports_frame_interpolator(), BRIDGE_SUPPORTS_FRAME_INTERPOLATOR)
+    assert is_bridge_err(try create_frame_interpolator(fi), BRIDGE_FRAME_INTERPOLATOR_NEW)
+    assert is_bridge_err(try encode_frame_interpolator(fi, fp), BRIDGE_FRAME_INTERPOLATOR_ENCODE)
+    assert (try (FrameInterpolateParams { delta_time: 0.016f32, near_plane: 1.0f32, far_plane: 1.0f32, field_of_view_y_rad: 1.0f32 }).validate()) is .Err(.InvalidArg { .. })
+    assert (try (FrameInterpolateParams { delta_time: 0.016f32, near_plane: 0.1f32, far_plane: 10.0f32, field_of_view_y_rad: 4.0f32 }).validate()) is .Err(.InvalidArg { .. })
+
+    // Live spatial-scaler delegation check.
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = try { d3d12_resources.D3d12Device.open()? } catch { e => fail err_from_resource(e) }
+        defer dev.destroy()
+        if supports_spatial_scaler(dev)? {
+            let sid = create_spatial_scaler(mut dev, d3d12_resources.SpatialScalerDesc {
+                input_width: 64u32, input_height: 64u32,
+                output_width: 128u32, output_height: 128u32,
+                color_format: port_metal4.PIXEL_FORMAT_RGBA8_UNORM,
+                output_format: port_metal4.PIXEL_FORMAT_RGBA8_UNORM,
+                color_mode: .Perceptual,
+            })?
+            try { dev.destroy_spatial_scaler(sid)? } catch { e => fail err_from_resource(e) }
+        }
+    }
+}

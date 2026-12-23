@@ -1,0 +1,1089 @@
+/// D3D12 query heaps (`Occlusion`, `BinaryOcclusion`, `Timestamp`,
+/// `CopyQueueTimestamp`, `PipelineStatistics`, `PipelineStatistics1`) and
+/// `ResolveQueryData`.
+///
+/// Backing status against `port_metal4` v2:
+/// - `Occlusion` and `BinaryOcclusion` (on `QueryHeapType.Occlusion`): **LIVE**
+///   via chunked shared visibility-result buffers (`MAX_VISIBILITY_CHUNK_ENTRIES`
+///   = 32,768 = 256 KiB per chunk to avoid Apple AGX's 15-bit hardware slot
+///   wrap-around), `RenderPassDesc.visibility_result_buf`,
+///   `RenderEncoder.set_visibility_mode`, `ComputeEncoder.copy_buffer`,
+///   `ComputeEncoder.fill_buffer`, and a lazily compiled GPU normalization
+///   kernel that clamps `BinaryOcclusion` results strictly to `0` or `1`.
+/// - `timestamp_frequency`: **LIVE** via `port_metal4.Device.timestamp_frequency`.
+/// - `Timestamp`, `CopyQueueTimestamp`, `PipelineStatistics`, and
+///   `PipelineStatistics1`: `port_metal4` v2 does not yet expose
+///   `MTL4CounterHeap`, `writeTimestamp`, or `resolveCounterHeap`. All
+///   validation runs first; valid GPU execution requests return honest
+///   `ExtrasError.UnsupportedBridge(...)` and never fabricate timestamps or
+///   counts.
+namespace d3d12_extras
+
+// ---------------------------------------------------------------------------
+// Raw D3D12 query constants & alignments
+// ---------------------------------------------------------------------------
+
+pub const QUERY_HEAP_TYPE_OCCLUSION: u32 = 0
+pub const QUERY_HEAP_TYPE_TIMESTAMP: u32 = 1
+pub const QUERY_HEAP_TYPE_PIPELINE_STATISTICS: u32 = 2
+pub const QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP: u32 = 5
+pub const QUERY_HEAP_TYPE_PIPELINE_STATISTICS1: u32 = 7
+
+pub const QUERY_TYPE_OCCLUSION: u32 = 0
+pub const QUERY_TYPE_BINARY_OCCLUSION: u32 = 1
+pub const QUERY_TYPE_TIMESTAMP: u32 = 2
+pub const QUERY_TYPE_PIPELINE_STATISTICS: u32 = 3
+pub const QUERY_TYPE_PIPELINE_STATISTICS1: u32 = 10
+
+/// `D3D12` required alignment of `AlignedDestinationBufferOffset` (bytes).
+pub const QUERY_RESULT_ALIGN: u64 = 8
+pub const OCCLUSION_RESULT_BYTES: u64 = 8
+pub const TIMESTAMP_RESULT_BYTES: u64 = 8
+pub const PIPELINE_STATISTICS_BYTES: u64 = 88
+pub const PIPELINE_STATISTICS1_BYTES: u64 = 112
+
+/// Maximum entries per visibility-result buffer chunk (`32,768 * 8 = 256 KiB`),
+/// keeping `setVisibilityResultMode:offset:` within Apple AGX's 15-bit slot
+/// index limit without wrap-around.
+pub const MAX_VISIBILITY_CHUNK_ENTRIES: u32 = 32_768
+
+/// Bridge selector names returned in `ExtrasError.UnsupportedBridge`.
+pub const BRIDGE_CMDLIST_VISIBILITY_BUF: str = "d3d12_cmdlist::RenderPass.visibility_result_buf"
+pub const BRIDGE_COUNTER_HEAP_NEW: str = "port_metal4::CounterHeap.new"
+pub const BRIDGE_WRITE_TIMESTAMP: str = "port_metal4::CommandBuffer.write_timestamp"
+pub const BRIDGE_RESOLVE_COUNTER_HEAP: str = "port_metal4::CommandBuffer.resolve_counter_heap"
+pub const BRIDGE_PIPELINE_STATISTICS: str = "port_metal4::CounterHeap.pipeline_statistics"
+
+priv const BINARY_OCCL_NORM_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void normalize_binary_occlusion(
+    const device ulong *src [[buffer(0)]],
+    device ulong *dst [[buffer(1)]],
+    uint tid [[thread_position_in_grid]]) {
+    dst[tid] = src[tid] != 0ul ? 1ul : 0ul;
+}
+"""
+
+// ---------------------------------------------------------------------------
+// Enums & descriptors
+// ---------------------------------------------------------------------------
+
+/// `D3D12_QUERY_HEAP_TYPE`.
+@derive(Copy, Eq, Hash, Show)
+pub enum QueryHeapType {
+    Occlusion
+    Timestamp
+    PipelineStatistics
+    CopyQueueTimestamp
+    PipelineStatistics1
+}
+
+pub fn QueryHeapType.from_raw(raw: u32) -> QueryHeapType fails { ExtrasError } {
+    match raw {
+        QUERY_HEAP_TYPE_OCCLUSION => .Occlusion
+        QUERY_HEAP_TYPE_TIMESTAMP => .Timestamp
+        QUERY_HEAP_TYPE_PIPELINE_STATISTICS => .PipelineStatistics
+        QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP => .CopyQueueTimestamp
+        QUERY_HEAP_TYPE_PIPELINE_STATISTICS1 => .PipelineStatistics1
+        other => fail .InvalidArg { message: "unknown or unsupported D3D12_QUERY_HEAP_TYPE $other" }
+    }
+}
+
+pub fn QueryHeapType.to_raw(t: QueryHeapType) -> u32 {
+    match t {
+        .Occlusion => QUERY_HEAP_TYPE_OCCLUSION
+        .Timestamp => QUERY_HEAP_TYPE_TIMESTAMP
+        .PipelineStatistics => QUERY_HEAP_TYPE_PIPELINE_STATISTICS
+        .CopyQueueTimestamp => QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP
+        .PipelineStatistics1 => QUERY_HEAP_TYPE_PIPELINE_STATISTICS1
+    }
+}
+
+pub fn QueryHeapType.entry_size_bytes(t: QueryHeapType) -> u64 {
+    match t {
+        .Occlusion => OCCLUSION_RESULT_BYTES
+        .Timestamp | .CopyQueueTimestamp => TIMESTAMP_RESULT_BYTES
+        .PipelineStatistics => PIPELINE_STATISTICS_BYTES
+        .PipelineStatistics1 => PIPELINE_STATISTICS1_BYTES
+    }
+}
+
+pub fn QueryHeapType.accepts_query(ht: QueryHeapType, qt: QueryType) -> bool {
+    match (ht, qt) {
+        (.Occlusion, .Occlusion) | (.Occlusion, .BinaryOcclusion) => true
+        (.Timestamp, .Timestamp) | (.CopyQueueTimestamp, .Timestamp) => true
+        (.PipelineStatistics, .PipelineStatistics) => true
+        (.PipelineStatistics1, .PipelineStatistics1) => true
+        _ => false
+    }
+}
+
+/// `D3D12_QUERY_TYPE`.
+@derive(Copy, Eq, Hash, Show)
+pub enum QueryType {
+    Occlusion
+    BinaryOcclusion
+    Timestamp
+    PipelineStatistics
+    PipelineStatistics1
+}
+
+pub fn QueryType.from_raw(raw: u32) -> QueryType fails { ExtrasError } {
+    match raw {
+        QUERY_TYPE_OCCLUSION => .Occlusion
+        QUERY_TYPE_BINARY_OCCLUSION => .BinaryOcclusion
+        QUERY_TYPE_TIMESTAMP => .Timestamp
+        QUERY_TYPE_PIPELINE_STATISTICS => .PipelineStatistics
+        QUERY_TYPE_PIPELINE_STATISTICS1 => .PipelineStatistics1
+        other => fail .InvalidArg { message: "unknown or unsupported D3D12_QUERY_TYPE $other" }
+    }
+}
+
+pub fn QueryType.to_raw(t: QueryType) -> u32 {
+    match t {
+        .Occlusion => QUERY_TYPE_OCCLUSION
+        .BinaryOcclusion => QUERY_TYPE_BINARY_OCCLUSION
+        .Timestamp => QUERY_TYPE_TIMESTAMP
+        .PipelineStatistics => QUERY_TYPE_PIPELINE_STATISTICS
+        .PipelineStatistics1 => QUERY_TYPE_PIPELINE_STATISTICS1
+    }
+}
+
+pub fn QueryType.result_size_bytes(t: QueryType) -> u64 {
+    match t {
+        .Occlusion | .BinaryOcclusion => OCCLUSION_RESULT_BYTES
+        .Timestamp => TIMESTAMP_RESULT_BYTES
+        .PipelineStatistics => PIPELINE_STATISTICS_BYTES
+        .PipelineStatistics1 => PIPELINE_STATISTICS1_BYTES
+    }
+}
+
+/// Per D3D12, `Timestamp` queries only use `EndQuery` (never `BeginQuery`).
+pub fn QueryType.requires_begin(t: QueryType) -> bool {
+    !(t is .Timestamp)
+}
+
+/// `D3D12_QUERY_HEAP_DESC` (12 bytes).
+@derive(Copy, Eq, Hash, Show)
+pub struct QueryHeapDesc {
+    pub heap_type: QueryHeapType
+    pub count: u32
+    pub node_mask: u32 = 0
+}
+
+/// Validate `desc` and return total logical resolved byte capacity.
+pub fn QueryHeapDesc.validate(desc: QueryHeapDesc) -> u64 fails { ExtrasError } {
+    if desc.count == 0u32 {
+        fail .InvalidArg { message: "query heap count must be non-zero" }
+    }
+    if desc.node_mask > 1u32 {
+        fail .InvalidArg { message: "query heap node_mask must be 0 or 1 (got ${desc.node_mask})" }
+    }
+    checked_mul_u64(desc.count.to_u64(), desc.heap_type.entry_size_bytes(), "query heap byte size")?
+}
+
+/// `D3D12_QUERY_DATA_PIPELINE_STATISTICS` (88 bytes = 11 x `u64`, non-`Copy`).
+@derive(Eq, Hash, Show)
+pub struct PipelineStatisticsData {
+    pub ia_vertices: u64 = 0
+    pub ia_primitives: u64 = 0
+    pub vs_invocations: u64 = 0
+    pub gs_invocations: u64 = 0
+    pub gs_primitives: u64 = 0
+    pub c_invocations: u64 = 0
+    pub c_primitives: u64 = 0
+    pub ps_invocations: u64 = 0
+    pub hs_invocations: u64 = 0
+    pub ds_invocations: u64 = 0
+    pub cs_invocations: u64 = 0
+}
+
+pub fn PipelineStatisticsData.zero() -> PipelineStatisticsData { PipelineStatisticsData {} }
+
+pub fn PipelineStatisticsData.encode_le(d: PipelineStatisticsData) -> [u8; 88] {
+    let out: [u8; 88] = [0; 88]
+    std.bytes.store_u64_le_slice(mut out, 0u64, d.ia_vertices)
+    std.bytes.store_u64_le_slice(mut out, 8u64, d.ia_primitives)
+    std.bytes.store_u64_le_slice(mut out, 16u64, d.vs_invocations)
+    std.bytes.store_u64_le_slice(mut out, 24u64, d.gs_invocations)
+    std.bytes.store_u64_le_slice(mut out, 32u64, d.gs_primitives)
+    std.bytes.store_u64_le_slice(mut out, 40u64, d.c_invocations)
+    std.bytes.store_u64_le_slice(mut out, 48u64, d.c_primitives)
+    std.bytes.store_u64_le_slice(mut out, 56u64, d.ps_invocations)
+    std.bytes.store_u64_le_slice(mut out, 64u64, d.hs_invocations)
+    std.bytes.store_u64_le_slice(mut out, 72u64, d.ds_invocations)
+    std.bytes.store_u64_le_slice(mut out, 80u64, d.cs_invocations)
+    out
+}
+
+pub fn PipelineStatisticsData.decode_le(data: [u8], offset: u64) -> PipelineStatisticsData fails { ExtrasError } {
+    let _ = checked_range_u64(offset, PIPELINE_STATISTICS_BYTES, data.len(), "PipelineStatisticsData")?
+    PipelineStatisticsData {
+        ia_vertices: std.bytes.load_u64_le(data, offset + 0u64)
+        ia_primitives: std.bytes.load_u64_le(data, offset + 8u64)
+        vs_invocations: std.bytes.load_u64_le(data, offset + 16u64)
+        gs_invocations: std.bytes.load_u64_le(data, offset + 24u64)
+        gs_primitives: std.bytes.load_u64_le(data, offset + 32u64)
+        c_invocations: std.bytes.load_u64_le(data, offset + 40u64)
+        c_primitives: std.bytes.load_u64_le(data, offset + 48u64)
+        ps_invocations: std.bytes.load_u64_le(data, offset + 56u64)
+        hs_invocations: std.bytes.load_u64_le(data, offset + 64u64)
+        ds_invocations: std.bytes.load_u64_le(data, offset + 72u64)
+        cs_invocations: std.bytes.load_u64_le(data, offset + 80u64)
+    }
+}
+
+/// `D3D12_QUERY_DATA_PIPELINE_STATISTICS1` (112 bytes = 14 x `u64`, non-`Copy`).
+@derive(Eq, Hash, Show)
+pub struct PipelineStatisticsData1 {
+    pub base: PipelineStatisticsData = PipelineStatisticsData {}
+    pub as_invocations: u64 = 0
+    pub ms_invocations: u64 = 0
+    pub ms_primitives: u64 = 0
+}
+
+pub fn PipelineStatisticsData1.zero() -> PipelineStatisticsData1 { PipelineStatisticsData1 {} }
+
+pub fn PipelineStatisticsData1.encode_le(d: PipelineStatisticsData1) -> [u8; 112] {
+    let out: [u8; 112] = [0; 112]
+    let head = d.base.encode_le()
+    for i in 0u64..88u64 {
+        out[i] = head[i]
+    }
+    std.bytes.store_u64_le_slice(mut out, 88u64, d.as_invocations)
+    std.bytes.store_u64_le_slice(mut out, 96u64, d.ms_invocations)
+    std.bytes.store_u64_le_slice(mut out, 104u64, d.ms_primitives)
+    out
+}
+
+pub fn PipelineStatisticsData1.decode_le(data: [u8], offset: u64) -> PipelineStatisticsData1 fails { ExtrasError } {
+    let _ = checked_range_u64(offset, PIPELINE_STATISTICS1_BYTES, data.len(), "PipelineStatisticsData1")?
+    let base = PipelineStatisticsData.decode_le(data, offset)?
+    PipelineStatisticsData1 {
+        base
+        as_invocations: std.bytes.load_u64_le(data, offset + 88u64)
+        ms_invocations: std.bytes.load_u64_le(data, offset + 96u64)
+        ms_primitives: std.bytes.load_u64_le(data, offset + 104u64)
+    }
+}
+
+/// GPU backing mode for a `QueryHeap`.
+@derive(Copy, Eq, Hash, Show)
+pub enum QueryBacking {
+    VisibilityBuffers
+    UnsupportedBridge
+}
+
+/// Currently bracketed query (`BeginQuery` issued without matching `EndQuery`).
+@derive(Copy, Eq, Hash, Show)
+pub struct ActiveQuery {
+    pub query_type: QueryType
+    pub index: u32
+}
+
+/// Resolved `(chunk_index, byte_offset)` within an occlusion query heap's
+/// chunked visibility-result buffers.
+@derive(Copy, Eq, Hash, Show)
+pub struct VisibilityLocation {
+    pub chunk_index: u32
+    pub local_index: u32
+    pub byte_offset: u64
+}
+
+/// Compute `(chunk_index, local_index, byte_offset)` for occlusion query `index`.
+pub fn visibility_location(index: u32) -> VisibilityLocation {
+    let chunk_index = index / MAX_VISIBILITY_CHUNK_ENTRIES
+    let local_index = index % MAX_VISIBILITY_CHUNK_ENTRIES
+    VisibilityLocation {
+        chunk_index
+        local_index
+        byte_offset: local_index.to_u64() * OCCLUSION_RESULT_BYTES
+    }
+}
+
+/// Live Metal buffer reference for one occlusion query slot.
+@derive(Copy, Eq)
+pub struct QueryVisibilitySlice {
+    pub chunk_index: u32
+    pub resource: d3d12_resources.ResourceId
+    pub buffer: port_metal4.Buffer
+    pub byte_offset: u64
+}
+
+/// Compute how many visibility chunks are needed for `count` occlusion queries.
+pub fn visibility_chunk_count(count: u32) -> u32 {
+    if count == 0u32 { return 0u32 }
+    (count - 1u32) / MAX_VISIBILITY_CHUNK_ENTRIES + 1u32
+}
+
+/// Query the device's GPU timestamp counter frequency in Hz (`0` if unavailable).
+pub fn timestamp_frequency(
+    dev: d3d12_resources.D3d12Device,
+) -> u64 needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    mtl.timestamp_frequency()
+}
+
+priv fn missing_create_op_for(ht: QueryHeapType) -> Option<str> {
+    match ht {
+        .Occlusion => .None
+        .Timestamp | .CopyQueueTimestamp => .Some(BRIDGE_COUNTER_HEAP_NEW)
+        .PipelineStatistics | .PipelineStatistics1 => .Some(BRIDGE_PIPELINE_STATISTICS)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// QueryHeap
+// ---------------------------------------------------------------------------
+
+/// Owned D3D12 query heap (non-`Copy`). Call `QueryHeap.destroy` (idempotent)
+/// to release visibility buffers and any lazily compiled normalization pipeline.
+pub struct QueryHeap {
+    priv desc: QueryHeapDesc
+    priv backing: QueryBacking
+    priv missing_op: Option<str>
+    priv vis_chunks: Vec<d3d12_resources.ResourceId>
+    priv vis_chunk_lens: Vec<u32>
+    priv active: Option<ActiveQuery>
+    priv norm_lib: port_metal4.Library
+    priv norm_pso: port_metal4.ComputePipeline
+    priv norm_table: port_metal4.ArgumentTable
+    priv last_destroy_error: Option<str>
+    priv destroyed: bool
+}
+
+/// Create a pure, unbacked `QueryHeap` tracker (no Metal allocations) for
+/// descriptor and begin/end/resolve validation.
+pub fn QueryHeap.new_tracker(desc: QueryHeapDesc) -> QueryHeap fails { ExtrasError } {
+    let _ = desc.validate()?
+    let missing = missing_create_op_for(desc.heap_type)
+    QueryHeap {
+        desc
+        backing: .UnsupportedBridge
+        missing_op: missing
+        vis_chunks: []
+        vis_chunk_lens: []
+        active: .None
+        norm_lib: port_metal4.Library.null()
+        norm_pso: port_metal4.ComputePipeline.null()
+        norm_table: port_metal4.ArgumentTable.null()
+        last_destroy_error: .None
+        destroyed: false
+    }
+}
+
+/// Create a `QueryHeap` on `dev`.
+///
+/// `Occlusion` heaps allocate live chunked shared visibility-result buffers
+/// (`is_gpu_backed() == true`). `Timestamp`, `CopyQueueTimestamp`,
+/// `PipelineStatistics`, and `PipelineStatistics1` validate cleanly and return
+/// an honestly unbacked heap (`is_gpu_backed() == false`) whose GPU operations
+/// fail with `ExtrasError.UnsupportedBridge(...)`. Use `QueryHeap.create_strict`
+/// to fail immediately at creation time for unbacked heap types.
+pub fn QueryHeap.create(
+    mut dev: d3d12_resources.D3d12Device,
+    desc: QueryHeapDesc,
+    label: str,
+) -> QueryHeap needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let _ = desc.validate()?
+    let _ = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    if desc.heap_type != .Occlusion {
+        return QueryHeap.new_tracker(desc)?
+    }
+
+    let n_chunks = visibility_chunk_count(desc.count)
+    let chunks: Vec<d3d12_resources.ResourceId> = Vec.with_capacity(n_chunks.to_u64())
+    let chunk_lens: Vec<u32> = Vec.with_capacity(n_chunks.to_u64())
+    let base_lbl = non_empty_label(label, "d3d12-occlusion-query-heap")
+    let remaining = desc.count
+    if n_chunks == 1u32 {
+        let bytes = desc.count.to_u64() * OCCLUSION_RESULT_BYTES
+        let bdesc = d3d12_resources.buffer_desc(bytes, d3d12_types.RESOURCE_FLAG_NONE)
+        let rid = try {
+            dev.create_committed_resource(
+                d3d12_resources.heap_props_readback(),
+                d3d12_resources.HEAP_FLAG_NONE,
+                bdesc,
+                d3d12_resources.STATE_COPY_SOURCE,
+                .None,
+                base_lbl,
+            )?
+        } catch { e => fail err_from_resource(e) }
+        chunks.push(rid)
+        chunk_lens.push(desc.count)
+    } else {
+        for ci in 0u32..n_chunks {
+            let entries = std.num.min(remaining, MAX_VISIBILITY_CHUNK_ENTRIES)
+            remaining -= entries
+            let bytes = entries.to_u64() * OCCLUSION_RESULT_BYTES
+            let bdesc = d3d12_resources.buffer_desc(bytes, d3d12_types.RESOURCE_FLAG_NONE)
+            let clbl = "${base_lbl}-chunk-$ci"
+            let res = try dev.create_committed_resource(
+                d3d12_resources.heap_props_readback(),
+                d3d12_resources.HEAP_FLAG_NONE,
+                bdesc,
+                d3d12_resources.STATE_COPY_SOURCE,
+                .None,
+                clbl,
+            )
+            match res {
+                .Ok(rid) => {
+                    chunks.push(rid)
+                    chunk_lens.push(entries)
+                }
+                .Err(e) => {
+                    let cleanup_err = release_vis_chunks(mut dev, chunks.view_of())
+                    let _ = cleanup_err
+                    fail err_from_resource(e)
+                }
+            }
+        }
+    }
+
+    QueryHeap {
+        desc
+        backing: .VisibilityBuffers
+        missing_op: .None
+        vis_chunks: chunks
+        vis_chunk_lens: chunk_lens
+        active: .None
+        norm_lib: port_metal4.Library.null()
+        norm_pso: port_metal4.ComputePipeline.null()
+        norm_table: port_metal4.ArgumentTable.null()
+        last_destroy_error: .None
+        destroyed: false
+    }
+}
+
+/// Same as `QueryHeap.create`, except returns `ExtrasError.UnsupportedBridge`
+/// immediately when `desc.heap_type` has no live `port_metal4` backing.
+pub fn QueryHeap.create_strict(
+    mut dev: d3d12_resources.D3d12Device,
+    desc: QueryHeapDesc,
+    label: str,
+) -> QueryHeap needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let _ = desc.validate()?
+    if missing_create_op_for(desc.heap_type) is .Some(op) {
+        fail .UnsupportedBridge(op)
+    }
+    QueryHeap.create(mut dev, desc, label)?
+}
+
+priv fn release_vis_chunks(
+    mut dev: d3d12_resources.D3d12Device,
+    chunks: [d3d12_resources.ResourceId],
+) -> Option<str> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if dev.is_destroyed() { return .None }
+    let first_err: Option<str> = .None
+    for i in 0u64..chunks.len() {
+        let err_opt: Option<str> = try {
+            dev.destroy_resource(chunks[i])?
+            .None
+        } catch {
+            e => .Some(e.message())
+        }
+        if first_err.is_none() && err_opt is .Some(msg) {
+            first_err = .Some(msg)
+        }
+    }
+    first_err
+}
+
+/// Release all GPU resources owned by `h` (idempotent).
+pub fn QueryHeap.destroy(
+    mut h: QueryHeap,
+    mut dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if h.destroyed { return }
+    h.destroyed = true
+    h.active = .None
+    h.last_destroy_error = release_vis_chunks(mut dev, h.vis_chunks.view_of())
+    let empty_ids: Vec<d3d12_resources.ResourceId> = []
+    let empty_lens: Vec<u32> = []
+    h.vis_chunks = empty_ids
+    h.vis_chunk_lens = empty_lens
+    if !h.norm_table.is_null() {
+        port_metal4.release(h.norm_table.handle())
+        h.norm_table = port_metal4.ArgumentTable.null()
+    }
+    if !h.norm_pso.is_null() {
+        port_metal4.release(h.norm_pso.handle())
+        h.norm_pso = port_metal4.ComputePipeline.null()
+    }
+    if !h.norm_lib.is_null() {
+        port_metal4.release(h.norm_lib.handle())
+        h.norm_lib = port_metal4.Library.null()
+    }
+}
+
+pub fn QueryHeap.desc(h: QueryHeap) -> QueryHeapDesc { h.desc }
+pub fn QueryHeap.count(h: QueryHeap) -> u32 { h.desc.count }
+pub fn QueryHeap.heap_type(h: QueryHeap) -> QueryHeapType { h.desc.heap_type }
+pub fn QueryHeap.backing(h: QueryHeap) -> QueryBacking { h.backing }
+pub fn QueryHeap.is_gpu_backed(h: QueryHeap) -> bool { h.backing == .VisibilityBuffers && !h.destroyed }
+pub fn QueryHeap.is_destroyed(h: QueryHeap) -> bool { h.destroyed }
+pub fn QueryHeap.last_destroy_error(h: QueryHeap) -> Option<str> {
+    match h.last_destroy_error {
+        .Some(msg) => .Some(msg.clone())
+        .None => .None
+    }
+}
+pub fn QueryHeap.active_query(h: QueryHeap) -> Option<ActiveQuery> { h.active }
+pub fn QueryHeap.chunk_count(h: QueryHeap) -> u32 { h.vis_chunks.len().to_u32() }
+
+pub fn QueryHeap.missing_bridge_op(h: QueryHeap) -> Option<str> {
+    match h.missing_op {
+        .Some(op) => .Some(op.clone())
+        .None => .None
+    }
+}
+
+priv fn QueryHeap.require_alive(h: QueryHeap) fails { ExtrasError } {
+    if h.destroyed {
+        fail .InvalidCall { message: "QueryHeap has been destroyed" }
+    }
+}
+
+/// Return the backing visibility buffer slice for occlusion query `index`.
+pub fn QueryHeap.visibility_slice(
+    h: QueryHeap,
+    dev: d3d12_resources.D3d12Device,
+    index: u32,
+) -> QueryVisibilitySlice fails { ExtrasError } {
+    h.require_alive()?
+    if h.desc.heap_type != .Occlusion || h.backing != .VisibilityBuffers {
+        fail .InvalidCall { message: "query heap is not backed by visibility-result buffers" }
+    }
+    if index >= h.desc.count {
+        fail .OutOfBounds { message: "query index $index >= heap count ${h.desc.count}" }
+    }
+    let loc = visibility_location(index)
+    let rid = h.vis_chunks[loc.chunk_index.to_u64()]
+    let buf = try {
+        let .Some(b) = dev.get_resource(rid)?.mtl_buffer() else {
+            fail d3d12_resources.D3d12Error.Failed { message: "visibility chunk resource is not a buffer" }
+        }
+        b
+    } catch { e => fail err_from_resource(e) }
+    QueryVisibilitySlice {
+        chunk_index: loc.chunk_index
+        resource: rid
+        buffer: buf
+        byte_offset: loc.byte_offset
+    }
+}
+
+/// Build a `port_metal4.RenderPassDesc` with `visibility_result_buf` attached
+/// to `chunk_index` and `visibility_result_type` set to `VISIBILITY_TYPE_RESET`
+/// or `VISIBILITY_TYPE_ACCUMULATE`.
+pub fn QueryHeap.render_pass_desc(
+    h: QueryHeap,
+    dev: d3d12_resources.D3d12Device,
+    chunk_index: u32,
+    result_type: u32,
+) -> port_metal4.RenderPassDesc fails { ExtrasError } {
+    h.require_alive()?
+    if h.desc.heap_type != .Occlusion || h.backing != .VisibilityBuffers {
+        fail .InvalidCall { message: "query heap is not backed by visibility-result buffers" }
+    }
+    if chunk_index.to_u64() >= h.vis_chunks.len() {
+        fail .OutOfBounds { message: "visibility chunk index $chunk_index >= ${h.vis_chunks.len()}" }
+    }
+    if result_type != port_metal4.VISIBILITY_TYPE_RESET && result_type != port_metal4.VISIBILITY_TYPE_ACCUMULATE {
+        fail .InvalidArg { message: "invalid MTLVisibilityResultType $result_type (expected 0=Reset or 1=Accumulate)" }
+    }
+    let rid = h.vis_chunks[chunk_index.to_u64()]
+    let buf = try {
+        let .Some(b) = dev.get_resource(rid)?.mtl_buffer() else {
+            fail d3d12_resources.D3d12Error.Failed { message: "visibility chunk resource is not a buffer" }
+        }
+        b
+    } catch { e => fail err_from_resource(e) }
+    let rp = port_metal4.RenderPassDesc.defaults()
+    rp.visibility_result_buf = buf
+    rp.visibility_result_type = result_type
+    rp
+}
+
+// ---------------------------------------------------------------------------
+// Pure bounds / pairing / alignment validation
+// ---------------------------------------------------------------------------
+
+priv fn QueryHeap.check_begin(h: QueryHeap, query_type: QueryType, index: u32) fails { ExtrasError } {
+    h.require_alive()?
+    if !h.desc.heap_type.accepts_query(query_type) {
+        fail .InvalidArg {
+            message: "query type ${std.text.show(query_type)} is incompatible with heap type ${std.text.show(h.desc.heap_type)}"
+        }
+    }
+    if !query_type.requires_begin() {
+        fail .InvalidCall { message: "BeginQuery is invalid for ${std.text.show(query_type)}; call EndQuery only" }
+    }
+    if index >= h.desc.count {
+        fail .OutOfBounds { message: "BeginQuery index $index >= heap count ${h.desc.count}" }
+    }
+    if h.active is .Some(cur) {
+        fail .InvalidCall {
+            message: "BeginQuery($index) called while ${std.text.show(cur.query_type)} query ${cur.index} is still active"
+        }
+    }
+}
+
+priv fn QueryHeap.check_end(h: QueryHeap, query_type: QueryType, index: u32) fails { ExtrasError } {
+    h.require_alive()?
+    if !h.desc.heap_type.accepts_query(query_type) {
+        fail .InvalidArg {
+            message: "query type ${std.text.show(query_type)} is incompatible with heap type ${std.text.show(h.desc.heap_type)}"
+        }
+    }
+    if index >= h.desc.count {
+        fail .OutOfBounds { message: "EndQuery index $index >= heap count ${h.desc.count}" }
+    }
+    if query_type.requires_begin() {
+        let .Some(cur) = h.active else {
+            fail .InvalidCall { message: "EndQuery(${std.text.show(query_type)}, $index) called without a matching BeginQuery" }
+        }
+        if cur.query_type != query_type || cur.index != index {
+            fail .InvalidCall {
+                message: "EndQuery(${std.text.show(query_type)}, $index) does not match active BeginQuery(${std.text.show(cur.query_type)}, ${cur.index})"
+            }
+        }
+    }
+}
+
+/// Validate a `BeginQuery` call and advance the tracker's active slot.
+pub fn QueryHeap.validate_begin(mut h: QueryHeap, query_type: QueryType, index: u32) fails { ExtrasError } {
+    h.check_begin(query_type, index)?
+    h.active = .Some(ActiveQuery { query_type, index })
+}
+
+/// Validate an `EndQuery` call and clear the tracker's active slot.
+pub fn QueryHeap.validate_end(mut h: QueryHeap, query_type: QueryType, index: u32) fails { ExtrasError } {
+    h.check_end(query_type, index)?
+    if query_type.requires_begin() {
+        h.active = .None
+    }
+}
+
+/// Validate `ResolveQueryData` bounds, alignment (`8` B), active-query overlap,
+/// and overflow, returning the total byte span to write.
+pub fn QueryHeap.validate_resolve(
+    h: QueryHeap,
+    query_type: QueryType,
+    start_index: u32,
+    num_queries: u32,
+    dst_offset: u64,
+    dst_size: u64,
+) -> u64 fails { ExtrasError } {
+    h.require_alive()?
+    if !h.desc.heap_type.accepts_query(query_type) {
+        fail .InvalidArg {
+            message: "query type ${std.text.show(query_type)} is incompatible with heap type ${std.text.show(h.desc.heap_type)}"
+        }
+    }
+    if (dst_offset % QUERY_RESULT_ALIGN) != 0u64 {
+        fail .InvalidArg { message: "ResolveQueryData destination offset ($dst_offset) must be 8-byte aligned" }
+    }
+    let end_index = checked_add_u32(start_index, num_queries, "ResolveQueryData query index range")?
+    if end_index > h.desc.count {
+        fail .OutOfBounds {
+            message: "ResolveQueryData range [$start_index, $end_index) exceeds heap count ${h.desc.count}"
+        }
+    }
+    let total_bytes = checked_mul_u64(
+        num_queries.to_u64(),
+        query_type.result_size_bytes(),
+        "ResolveQueryData byte length",
+    )?
+    let _ = checked_range_u64(dst_offset, total_bytes, dst_size, "ResolveQueryData destination buffer")?
+    if h.active is .Some(cur) {
+        if cur.index >= start_index && cur.index < end_index {
+            fail .InvalidCall { message: "cannot resolve query ${cur.index} while it is still active" }
+        }
+    }
+    total_bytes
+}
+
+// ---------------------------------------------------------------------------
+// Live Metal 4 encoder operations (occlusion / binary occlusion)
+// ---------------------------------------------------------------------------
+
+/// Begin an `Occlusion` or `BinaryOcclusion` query directly on a
+/// `port_metal4.RenderEncoder` whose render pass was created with
+/// `h.render_pass_desc(dev, bound_chunk_index, ...)`.
+pub fn QueryHeap.begin_query_on_render_encoder(
+    mut h: QueryHeap,
+    enc: port_metal4.RenderEncoder,
+    query_type: QueryType,
+    index: u32,
+    bound_chunk_index: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    h.check_begin(query_type, index)?
+    match query_type {
+        .PipelineStatistics | .PipelineStatistics1 => fail .UnsupportedBridge(BRIDGE_PIPELINE_STATISTICS)
+        .Timestamp => fail .UnsupportedBridge(BRIDGE_WRITE_TIMESTAMP)
+        .Occlusion | .BinaryOcclusion => {}
+    }
+    if h.backing != .VisibilityBuffers {
+        fail .InvalidCall { message: "occlusion QueryHeap has no GPU visibility buffers (created with new_tracker)" }
+    }
+    if enc.is_null() {
+        fail .InvalidArg { message: "RenderEncoder handle is null" }
+    }
+    let loc = visibility_location(index)
+    if loc.chunk_index != bound_chunk_index {
+        fail .InvalidCall {
+            message: "query index $index resides in visibility chunk ${loc.chunk_index}, not bound chunk $bound_chunk_index"
+        }
+    }
+    let mode = if query_type == .BinaryOcclusion {
+        port_metal4.VISIBILITY_MODE_BOOLEAN
+    } else {
+        port_metal4.VISIBILITY_MODE_COUNTING
+    }
+    enc.set_visibility_mode(mode, loc.byte_offset)
+    h.active = .Some(ActiveQuery { query_type, index })
+}
+
+/// End an active `Occlusion` or `BinaryOcclusion` query on `enc`.
+pub fn QueryHeap.end_query_on_render_encoder(
+    mut h: QueryHeap,
+    enc: port_metal4.RenderEncoder,
+    query_type: QueryType,
+    index: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    h.check_end(query_type, index)?
+    match query_type {
+        .Timestamp => fail .UnsupportedBridge(BRIDGE_WRITE_TIMESTAMP)
+        .PipelineStatistics | .PipelineStatistics1 => fail .UnsupportedBridge(BRIDGE_PIPELINE_STATISTICS)
+        .Occlusion | .BinaryOcclusion => {}
+    }
+    if h.backing != .VisibilityBuffers {
+        fail .InvalidCall { message: "occlusion QueryHeap has no GPU visibility buffers" }
+    }
+    if enc.is_null() {
+        fail .InvalidArg { message: "RenderEncoder handle is null" }
+    }
+    enc.set_visibility_mode(port_metal4.VISIBILITY_MODE_DISABLED, 0u64)
+    h.active = .None
+}
+
+/// Zero-fill occlusion query slots `[start_index, start_index + num_queries)` on
+/// `enc` using `ComputeEncoder.fill_buffer`.
+pub fn QueryHeap.reset_range_on_compute_encoder(
+    h: QueryHeap,
+    dev: d3d12_resources.D3d12Device,
+    enc: port_metal4.ComputeEncoder,
+    start_index: u32,
+    num_queries: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    h.require_alive()?
+    if h.desc.heap_type != .Occlusion || h.backing != .VisibilityBuffers {
+        fail .InvalidCall { message: "reset_range_on_compute_encoder requires a GPU-backed Occlusion QueryHeap" }
+    }
+    let end_index = checked_add_u32(start_index, num_queries, "query reset range")?
+    if end_index > h.desc.count {
+        fail .OutOfBounds { message: "query reset range [$start_index, $end_index) exceeds heap count ${h.desc.count}" }
+    }
+    if num_queries == 0u32 { return }
+    if enc.is_null() {
+        fail .InvalidArg { message: "ComputeEncoder handle is null" }
+    }
+    let cur = start_index
+    while cur < end_index {
+        let loc = visibility_location(cur)
+        let chunk_cap = h.vis_chunk_lens[loc.chunk_index.to_u64()]
+        let seg = std.num.min(end_index - cur, chunk_cap - loc.local_index)
+        let rid = h.vis_chunks[loc.chunk_index.to_u64()]
+        let buf = try {
+            let .Some(b) = dev.get_resource(rid)?.mtl_buffer() else {
+                fail d3d12_resources.D3d12Error.Failed { message: "visibility chunk resource is not a buffer" }
+            }
+            b
+        } catch { e => fail err_from_resource(e) }
+        try { enc.fill_buffer(buf, loc.byte_offset, seg.to_u64() * OCCLUSION_RESULT_BYTES, 0u8)? } catch {
+            e => fail err_from_metal(e)
+        }
+        cur += seg
+    }
+}
+
+priv fn QueryHeap.ensure_binary_norm_pipeline(
+    mut h: QueryHeap,
+    mtl: port_metal4.Device,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if !h.norm_pso.is_null() { return }
+    let comp = try { port_metal4.Compiler.new(mtl)? } catch { e => fail err_from_metal(e) }
+    defer port_metal4.release(comp.handle())
+    let lang = if port_metal4.runtime_supports_msl41() {
+        port_metal4.LANG_VERSION_4_1
+    } else {
+        port_metal4.LANG_VERSION_4_0
+    }
+    let lib = try {
+        port_metal4.Library.from_source(mtl, BINARY_OCCL_NORM_MSL, lang, port_metal4.MATH_MODE_SAFE, false)?
+    } catch { e => fail err_from_metal(e) }
+    errdefer port_metal4.release(lib.handle())
+    let pso = try {
+        port_metal4.ComputePipeline.new(
+            comp,
+            port_metal4.Archive.null(),
+            port_metal4.PipelineSerializer.null(),
+            lib,
+            "normalize_binary_occlusion",
+            port_metal4.CONTENTION_RELIEF_UNSET,
+            port_metal4.FORWARD_PROGRESS_UNSET,
+            false,
+            "d3d12-binary-occlusion-normalize",
+        )?
+    } catch { e => fail err_from_metal(e) }
+    errdefer port_metal4.release(pso.handle())
+    let tbl = try { port_metal4.ArgumentTable.new(mtl, 2u32, 0u32, 0u32, true)? } catch {
+        e => fail err_from_metal(e)
+    }
+    h.norm_lib = lib
+    h.norm_pso = pso
+    h.norm_table = tbl
+}
+
+/// Resolve `Occlusion` (raw `u64` sample counts) or `BinaryOcclusion` (strictly
+/// normalized `0u64` / `1u64` via Metal 4 compute shader) onto `enc`.
+///
+/// Callers must emit an explicit Metal 4 barrier (`STAGE_FRAGMENT` ->
+/// `STAGE_BLIT | STAGE_DISPATCH`) after the render pass that wrote visibility
+/// results before resolving them. For `BinaryOcclusion`, `dst_buf` must be
+/// distinct from the heap's backing chunks and resident on the executing queue.
+pub fn QueryHeap.resolve_on_compute_encoder(
+    mut h: QueryHeap,
+    dev: d3d12_resources.D3d12Device,
+    enc: port_metal4.ComputeEncoder,
+    query_type: QueryType,
+    start_index: u32,
+    num_queries: u32,
+    dst_buf: port_metal4.Buffer,
+    dst_offset: u64,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if dst_buf.is_null() {
+        fail .InvalidArg { message: "ResolveQueryData destination buffer handle is null" }
+    }
+    let _ = h.validate_resolve(query_type, start_index, num_queries, dst_offset, dst_buf.length())?
+    match query_type {
+        .Timestamp => fail .UnsupportedBridge(BRIDGE_RESOLVE_COUNTER_HEAP)
+        .PipelineStatistics | .PipelineStatistics1 => fail .UnsupportedBridge(BRIDGE_PIPELINE_STATISTICS)
+        .Occlusion | .BinaryOcclusion => {}
+    }
+    if h.backing != .VisibilityBuffers {
+        fail .InvalidCall { message: "occlusion QueryHeap has no GPU visibility buffers" }
+    }
+    if num_queries == 0u32 { return }
+    if enc.is_null() {
+        fail .InvalidArg { message: "ComputeEncoder handle is null" }
+    }
+
+    let end_index = start_index + num_queries
+    let cur = start_index
+    let cur_dst = dst_offset
+    if query_type == .BinaryOcclusion {
+        let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+        h.ensure_binary_norm_pipeline(mtl)?
+        let dst_va_base = dst_buf.gpu_address()
+        if dst_va_base == 0u64 {
+            fail .InvalidArg { message: "destination buffer has null GPU address" }
+        }
+        enc.set_pso(h.norm_pso)
+        while cur < end_index {
+            let loc = visibility_location(cur)
+            let chunk_cap = h.vis_chunk_lens[loc.chunk_index.to_u64()]
+            let seg = std.num.min(end_index - cur, chunk_cap - loc.local_index)
+            let rid = h.vis_chunks[loc.chunk_index.to_u64()]
+            let src_buf = try {
+                let .Some(b) = dev.get_resource(rid)?.mtl_buffer() else {
+                    fail d3d12_resources.D3d12Error.Failed { message: "visibility chunk resource is not a buffer" }
+                }
+                b
+            } catch { e => fail err_from_resource(e) }
+            let src_addr = checked_add_u64(src_buf.gpu_address(), loc.byte_offset, "binary occlusion src VA")?
+            let dst_addr = checked_add_u64(dst_va_base, cur_dst, "binary occlusion dst VA")?
+            h.norm_table.set_address(src_addr, 0u32)
+            h.norm_table.set_address(dst_addr, 1u32)
+            enc.set_arg_table(h.norm_table)
+            let tg_x = std.num.min(seg, 64u32)
+            enc.dispatch_threads(seg, 1u32, 1u32, tg_x, 1u32, 1u32)
+            cur += seg
+            cur_dst += seg.to_u64() * OCCLUSION_RESULT_BYTES
+        }
+        return
+    }
+
+    while cur < end_index {
+        let loc = visibility_location(cur)
+        let chunk_cap = h.vis_chunk_lens[loc.chunk_index.to_u64()]
+        let seg = std.num.min(end_index - cur, chunk_cap - loc.local_index)
+        let rid = h.vis_chunks[loc.chunk_index.to_u64()]
+        let src_buf = try {
+            let .Some(b) = dev.get_resource(rid)?.mtl_buffer() else {
+                fail d3d12_resources.D3d12Error.Failed { message: "visibility chunk resource is not a buffer" }
+            }
+            b
+        } catch { e => fail err_from_resource(e) }
+        let bytes = seg.to_u64() * OCCLUSION_RESULT_BYTES
+        try { enc.copy_buffer(src_buf, loc.byte_offset, dst_buf, cur_dst, bytes)? } catch {
+            e => fail err_from_metal(e)
+        }
+        cur += seg
+        cur_dst += bytes
+    }
+}
+
+/// CPU-read resolved `Occlusion` or normalized `BinaryOcclusion` values from
+/// the heap's shared visibility chunks (call only after GPU work completes).
+pub fn QueryHeap.read_occlusion_u64(
+    h: QueryHeap,
+    dev: d3d12_resources.D3d12Device,
+    query_type: QueryType,
+    start_index: u32,
+    num_queries: u32,
+) -> Vec<u64> needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if !(query_type is .Occlusion | .BinaryOcclusion) {
+        fail .InvalidArg { message: "read_occlusion_u64 requires Occlusion or BinaryOcclusion query type" }
+    }
+    let _ = h.validate_resolve(query_type, start_index, num_queries, 0u64, std.u64.MAX)?
+    if h.backing != .VisibilityBuffers {
+        fail .InvalidCall { message: "occlusion QueryHeap has no GPU visibility buffers" }
+    }
+    let out: Vec<u64> = Vec.with_capacity(num_queries.to_u64())
+    let end_index = start_index + num_queries
+    let cur = start_index
+    while cur < end_index {
+        let loc = visibility_location(cur)
+        let chunk_cap = h.vis_chunk_lens[loc.chunk_index.to_u64()]
+        let seg = std.num.min(end_index - cur, chunk_cap - loc.local_index)
+        let rid = h.vis_chunks[loc.chunk_index.to_u64()]
+        let raw = make_zero_vec(seg.to_u64() * OCCLUSION_RESULT_BYTES)
+        try { dev.read_buffer(rid, loc.byte_offset, mut raw)? } catch { e => fail err_from_resource(e) }
+        for i in 0u64..seg.to_u64() {
+            let v = std.bytes.load_u64_le(raw.view_of(), i * OCCLUSION_RESULT_BYTES)
+            if query_type == .BinaryOcclusion {
+                out.push(if v != 0u64 { 1u64 } else { 0u64 })
+            } else {
+                out.push(v)
+            }
+        }
+        cur += seg
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// `d3d12_cmdlist` entrypoints (`BeginQuery` / `EndQuery` / `ResolveQueryData`)
+// ---------------------------------------------------------------------------
+
+/// `ID3D12GraphicsCommandList::BeginQuery`.
+///
+/// Validates command-list state, compatibility, and bounds first, then returns
+/// honest `ExtrasError.UnsupportedBridge(...)`:
+/// - `Occlusion` / `BinaryOcclusion`: `d3d12_cmdlist::RenderPass.visibility_result_buf`
+///   (use `begin_query_on_render_encoder` with `port_metal4.RenderEncoder` for live execution).
+/// - `PipelineStatistics` / `PipelineStatistics1`: `port_metal4::CounterHeap.pipeline_statistics`.
+pub fn begin_query(
+    h: QueryHeap,
+    rt: d3d12_cmdlist.CmdRuntime,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    query_type: QueryType,
+    index: u32,
+) fails { ExtrasError } {
+    let info = try { rt.cmdlist_info(cmd_id)? } catch { e => fail err_from_cmd(e) }
+    if info.status != .Open {
+        fail .InvalidCall { message: "BeginQuery requires an open command list" }
+    }
+    h.check_begin(query_type, index)?
+    match query_type {
+        .Occlusion | .BinaryOcclusion => fail .UnsupportedBridge(BRIDGE_CMDLIST_VISIBILITY_BUF)
+        .Timestamp => fail .UnsupportedBridge(BRIDGE_WRITE_TIMESTAMP)
+        .PipelineStatistics | .PipelineStatistics1 => fail .UnsupportedBridge(BRIDGE_PIPELINE_STATISTICS)
+    }
+}
+
+/// `ID3D12GraphicsCommandList::EndQuery`.
+///
+/// Validates command-list state, compatibility, and bounds first, then returns
+/// honest `ExtrasError.UnsupportedBridge(...)` (never fabricates timestamps or
+/// query results).
+pub fn end_query(
+    h: QueryHeap,
+    rt: d3d12_cmdlist.CmdRuntime,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    query_type: QueryType,
+    index: u32,
+) fails { ExtrasError } {
+    let info = try { rt.cmdlist_info(cmd_id)? } catch { e => fail err_from_cmd(e) }
+    if info.status != .Open {
+        fail .InvalidCall { message: "EndQuery requires an open command list" }
+    }
+    h.check_end(query_type, index)?
+    match query_type {
+        .Occlusion | .BinaryOcclusion => fail .UnsupportedBridge(BRIDGE_CMDLIST_VISIBILITY_BUF)
+        .Timestamp => fail .UnsupportedBridge(BRIDGE_WRITE_TIMESTAMP)
+        .PipelineStatistics | .PipelineStatistics1 => fail .UnsupportedBridge(BRIDGE_PIPELINE_STATISTICS)
+    }
+}
+
+/// `ID3D12GraphicsCommandList::ResolveQueryData`.
+///
+/// Executes **live** on Metal 4 for `Occlusion` queries via
+/// `CmdRuntime.copy_buffer_region` (crossing 32,768-entry chunk boundaries
+/// cleanly). For `BinaryOcclusion` GPU `0`/`1` normalization, call
+/// `QueryHeap.resolve_on_compute_encoder`. For `Timestamp` and
+/// `PipelineStatistics*`, returns honest `ExtrasError.UnsupportedBridge(...)`.
+pub fn resolve_query_data(
+    h: QueryHeap,
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    query_type: QueryType,
+    start_index: u32,
+    num_queries: u32,
+    dst_resource: d3d12_resources.ResourceId,
+    aligned_dst_offset: u64,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let info = try { rt.cmdlist_info(cmd_id)? } catch { e => fail err_from_cmd(e) }
+    if info.status != .Open {
+        fail .InvalidCall { message: "ResolveQueryData requires an open command list" }
+    }
+    let dst_width = try {
+        let r = dev.get_resource(dst_resource)?
+        if r.mtl_buffer().is_none() {
+            fail d3d12_resources.D3d12Error.InvalidArg { message: "ResolveQueryData destination must be a buffer" }
+        }
+        r.desc().width
+    } catch { e => fail err_from_resource(e) }
+    let _ = h.validate_resolve(query_type, start_index, num_queries, aligned_dst_offset, dst_width)?
+    match query_type {
+        .Timestamp => fail .UnsupportedBridge(BRIDGE_RESOLVE_COUNTER_HEAP)
+        .PipelineStatistics | .PipelineStatistics1 => fail .UnsupportedBridge(BRIDGE_PIPELINE_STATISTICS)
+        .BinaryOcclusion => fail .InvalidCall {
+            message: "BinaryOcclusion requires GPU 0/1 normalization; use QueryHeap.resolve_on_compute_encoder"
+        }
+        .Occlusion => {}
+    }
+    if h.backing != .VisibilityBuffers {
+        fail .InvalidCall { message: "occlusion QueryHeap has no GPU visibility buffers" }
+    }
+    if num_queries == 0u32 { return }
+    let end_index = start_index + num_queries
+    let cur = start_index
+    let cur_dst = aligned_dst_offset
+    while cur < end_index {
+        let loc = visibility_location(cur)
+        let chunk_cap = h.vis_chunk_lens[loc.chunk_index.to_u64()]
+        let seg = std.num.min(end_index - cur, chunk_cap - loc.local_index)
+        let src_rid = h.vis_chunks[loc.chunk_index.to_u64()]
+        let bytes = seg.to_u64() * OCCLUSION_RESULT_BYTES
+        try {
+            rt.copy_buffer_region(dev, cmd_id, dst_resource, cur_dst, src_rid, loc.byte_offset, bytes)?
+        } catch { e => fail err_from_cmd(e) }
+        cur += seg
+        cur_dst += bytes
+    }
+}

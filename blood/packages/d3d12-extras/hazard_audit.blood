@@ -1,0 +1,1287 @@
+/// Pure, deterministic, OFF-by-default GPU resource-state and hazard auditor
+/// covering D3D12 legacy resource barriers (`Transition`, `Aliasing`, `Uav`,
+/// including `BEGIN_ONLY` / `END_ONLY` split barriers) and D3D12 Enhanced
+/// Barriers (`Global`, `Buffer`, `Texture` with `layout_before` / `layout_after`
+/// and `discard`).
+///
+/// Zero FFI, zero global/TLS state (all tracking lives inside `HazardAuditor`),
+/// and zero fake passes. `HazardAuditor.new()` starts disabled; callers opt in
+/// via `enable()` / `set_enabled(true)` / `HazardAuditor.new_enabled()`.
+namespace d3d12_extras
+
+// ---------------------------------------------------------------------------
+// D3D12 resource states & barrier flags (reusing `d3d12_resources` / `cmdlist`)
+// ---------------------------------------------------------------------------
+
+pub const ALL_SUBRESOURCES: u32 = d3d12_resources.RESOURCE_BARRIER_ALL_SUBRESOURCES
+pub const BARRIER_FLAG_NONE: u32 = d3d12_cmdlist.BARRIER_FLAG_NONE
+pub const BARRIER_FLAG_BEGIN_ONLY: u32 = d3d12_cmdlist.BARRIER_FLAG_BEGIN_ONLY
+pub const BARRIER_FLAG_END_ONLY: u32 = d3d12_cmdlist.BARRIER_FLAG_END_ONLY
+
+pub const STATE_COMMON: u32 = d3d12_resources.STATE_COMMON
+pub const STATE_VERTEX_AND_CONSTANT_BUFFER: u32 = d3d12_resources.STATE_VERTEX_AND_CONSTANT_BUFFER
+pub const STATE_INDEX_BUFFER: u32 = d3d12_resources.STATE_INDEX_BUFFER
+pub const STATE_RENDER_TARGET: u32 = d3d12_resources.STATE_RENDER_TARGET
+pub const STATE_UNORDERED_ACCESS: u32 = d3d12_resources.STATE_UNORDERED_ACCESS
+pub const STATE_DEPTH_WRITE: u32 = d3d12_resources.STATE_DEPTH_WRITE
+pub const STATE_DEPTH_READ: u32 = d3d12_resources.STATE_DEPTH_READ
+pub const STATE_NON_PIXEL_SHADER_RESOURCE: u32 = d3d12_resources.STATE_NON_PIXEL_SHADER_RESOURCE
+pub const STATE_PIXEL_SHADER_RESOURCE: u32 = d3d12_resources.STATE_PIXEL_SHADER_RESOURCE
+pub const STATE_ALL_SHADER_RESOURCE: u32 = d3d12_resources.STATE_ALL_SHADER_RESOURCE
+pub const STATE_STREAM_OUT: u32 = d3d12_resources.STATE_STREAM_OUT
+pub const STATE_INDIRECT_ARGUMENT: u32 = d3d12_resources.STATE_INDIRECT_ARGUMENT
+pub const STATE_COPY_DEST: u32 = d3d12_resources.STATE_COPY_DEST
+pub const STATE_COPY_SOURCE: u32 = d3d12_resources.STATE_COPY_SOURCE
+pub const STATE_RESOLVE_DEST: u32 = d3d12_resources.STATE_RESOLVE_DEST
+pub const STATE_RESOLVE_SOURCE: u32 = d3d12_resources.STATE_RESOLVE_SOURCE
+pub const STATE_RAYTRACING_ACCELERATION_STRUCTURE: u32 = d3d12_resources.STATE_RAYTRACING_ACCELERATION_STRUCTURE
+pub const STATE_GENERIC_READ: u32 = d3d12_resources.STATE_GENERIC_READ
+pub const STATE_PRESENT: u32 = d3d12_resources.STATE_PRESENT
+
+priv const STATE_READ_ONLY_MASK: u32 =
+    STATE_VERTEX_AND_CONSTANT_BUFFER
+    | STATE_INDEX_BUFFER
+    | STATE_DEPTH_READ
+    | STATE_NON_PIXEL_SHADER_RESOURCE
+    | STATE_PIXEL_SHADER_RESOURCE
+    | STATE_INDIRECT_ARGUMENT
+    | STATE_COPY_SOURCE
+    | STATE_RESOLVE_SOURCE
+
+priv const STATE_WRITE_MASK: u32 =
+    STATE_RENDER_TARGET
+    | STATE_UNORDERED_ACCESS
+    | STATE_DEPTH_WRITE
+    | STATE_STREAM_OUT
+    | STATE_COPY_DEST
+    | STATE_RESOLVE_DEST
+
+/// Named single-state D3D12 resource state enum.
+@derive(Copy, Eq, Hash, Show)
+pub enum ResourceState {
+    Common
+    VertexAndConstantBuffer
+    IndexBuffer
+    RenderTarget
+    UnorderedAccess
+    DepthWrite
+    DepthRead
+    PixelShaderResource
+    NonPixelShaderResource
+    CopyDest
+    CopySource
+    ResolveDest
+    ResolveSource
+    Present
+    IndirectArgument
+    StreamOut
+    RaytracingAccelerationStructure
+}
+
+pub fn ResourceState.to_bits(s: ResourceState) -> u32 {
+    match s {
+        .Common => STATE_COMMON
+        .VertexAndConstantBuffer => STATE_VERTEX_AND_CONSTANT_BUFFER
+        .IndexBuffer => STATE_INDEX_BUFFER
+        .RenderTarget => STATE_RENDER_TARGET
+        .UnorderedAccess => STATE_UNORDERED_ACCESS
+        .DepthWrite => STATE_DEPTH_WRITE
+        .DepthRead => STATE_DEPTH_READ
+        .PixelShaderResource => STATE_PIXEL_SHADER_RESOURCE
+        .NonPixelShaderResource => STATE_NON_PIXEL_SHADER_RESOURCE
+        .CopyDest => STATE_COPY_DEST
+        .CopySource => STATE_COPY_SOURCE
+        .ResolveDest => STATE_RESOLVE_DEST
+        .ResolveSource => STATE_RESOLVE_SOURCE
+        .Present => STATE_PRESENT
+        .IndirectArgument => STATE_INDIRECT_ARGUMENT
+        .StreamOut => STATE_STREAM_OUT
+        .RaytracingAccelerationStructure => STATE_RAYTRACING_ACCELERATION_STRUCTURE
+    }
+}
+
+/// Return `true` iff `state` is non-zero and contains only read-only bits.
+pub fn is_read_only_state(state: u32) -> bool {
+    state != 0u32 && (state & STATE_WRITE_MASK) == 0u32 && (state & STATE_READ_ONLY_MASK) != 0u32
+}
+
+/// Format a `D3D12_RESOURCE_STATES` bitmask into a deterministic human-readable name.
+pub fn format_state_mask(state: u32) -> str {
+    if state == STATE_COMMON { return "Common" }
+    if state == STATE_GENERIC_READ { return "GenericRead" }
+    let b = std.text.Builder.new()
+    let first = true
+    let bits: [(u32, str); 15] = [
+        (STATE_VERTEX_AND_CONSTANT_BUFFER, "VertexAndConstantBuffer"),
+        (STATE_INDEX_BUFFER, "IndexBuffer"),
+        (STATE_RENDER_TARGET, "RenderTarget"),
+        (STATE_UNORDERED_ACCESS, "UnorderedAccess"),
+        (STATE_DEPTH_WRITE, "DepthWrite"),
+        (STATE_DEPTH_READ, "DepthRead"),
+        (STATE_NON_PIXEL_SHADER_RESOURCE, "NonPixelShaderResource"),
+        (STATE_PIXEL_SHADER_RESOURCE, "PixelShaderResource"),
+        (STATE_STREAM_OUT, "StreamOut"),
+        (STATE_INDIRECT_ARGUMENT, "IndirectArgument"),
+        (STATE_COPY_DEST, "CopyDest"),
+        (STATE_COPY_SOURCE, "CopySource"),
+        (STATE_RESOLVE_DEST, "ResolveDest"),
+        (STATE_RESOLVE_SOURCE, "ResolveSource"),
+        (STATE_RAYTRACING_ACCELERATION_STRUCTURE, "RaytracingAccelerationStructure"),
+    ]
+    for i in 0u64..bits.len() {
+        let (mask, name) = bits[i]
+        if (state & mask) != 0u32 {
+            if !first { b.push_byte('|') }
+            b.push_str(name)
+            first = false
+        }
+    }
+    let known: u32 =
+        STATE_READ_ONLY_MASK | STATE_WRITE_MASK | STATE_RAYTRACING_ACCELERATION_STRUCTURE
+    let unknown = state & (std.u32.MAX ^ known)
+    if unknown != 0u32 {
+        if !first { b.push_byte('|') }
+        b.push_str("0x")
+        b.push_hex(unknown.to_u64(), 1u64, .Lower)
+    }
+    b.finish()
+}
+
+// ---------------------------------------------------------------------------
+// D3D12 Enhanced Barriers (`D3D12_BARRIER_SYNC`, `ACCESS`, `LAYOUT`)
+// ---------------------------------------------------------------------------
+
+pub const SYNC_NONE: u32 = 0x0
+pub const SYNC_ALL: u32 = 0x1
+pub const SYNC_DRAW: u32 = 0x2
+pub const SYNC_INDEX_INPUT: u32 = 0x4
+pub const SYNC_VERTEX_SHADING: u32 = 0x8
+pub const SYNC_PIXEL_SHADING: u32 = 0x10
+pub const SYNC_DEPTH_STENCIL: u32 = 0x20
+pub const SYNC_RENDER_TARGET: u32 = 0x40
+pub const SYNC_COMPUTE_SHADING: u32 = 0x80
+pub const SYNC_RAYTRACING: u32 = 0x100
+pub const SYNC_COPY: u32 = 0x200
+pub const SYNC_RESOLVE: u32 = 0x400
+pub const SYNC_EXECUTE_INDIRECT: u32 = 0x800
+pub const SYNC_ALL_SHADING: u32 = 0x2000
+pub const SYNC_NON_PIXEL_SHADING: u32 = 0x4000
+pub const SYNC_BUILD_RAYTRACING_AS: u32 = 0x80_0000
+pub const SYNC_COPY_RAYTRACING_AS: u32 = 0x100_0000
+pub const SYNC_SPLIT: u32 = 0x8000_0000
+
+pub const ACCESS_COMMON: u32 = 0x0
+pub const ACCESS_VERTEX_BUFFER: u32 = 0x1
+pub const ACCESS_CONSTANT_BUFFER: u32 = 0x2
+pub const ACCESS_INDEX_BUFFER: u32 = 0x4
+pub const ACCESS_RENDER_TARGET: u32 = 0x8
+pub const ACCESS_UNORDERED_ACCESS: u32 = 0x10
+pub const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20
+pub const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40
+pub const ACCESS_SHADER_RESOURCE: u32 = 0x80
+pub const ACCESS_STREAM_OUTPUT: u32 = 0x100
+pub const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200
+pub const ACCESS_COPY_DEST: u32 = 0x800
+pub const ACCESS_COPY_SOURCE: u32 = 0x1000
+pub const ACCESS_RESOLVE_DEST: u32 = 0x2000
+pub const ACCESS_RESOLVE_SOURCE: u32 = 0x4000
+pub const ACCESS_RAYTRACING_AS_READ: u32 = 0x8000
+pub const ACCESS_RAYTRACING_AS_WRITE: u32 = 0x1_0000
+pub const ACCESS_NO_ACCESS: u32 = 0x8000_0000
+
+/// `D3D12_BARRIER_LAYOUT`.
+@derive(Copy, Eq, Hash, Show)
+pub enum BarrierLayout {
+    Undefined
+    Common
+    Present
+    GenericRead
+    RenderTarget
+    UnorderedAccess
+    DepthStencilWrite
+    DepthStencilRead
+    ShaderResource
+    CopySource
+    CopyDest
+    ResolveSource
+    ResolveDest
+}
+
+pub fn BarrierLayout.to_legacy_state(l: BarrierLayout) -> Option<u32> {
+    match l {
+        .Undefined => .None
+        .Common | .Present => .Some(STATE_COMMON)
+        .GenericRead => .Some(STATE_GENERIC_READ)
+        .RenderTarget => .Some(STATE_RENDER_TARGET)
+        .UnorderedAccess => .Some(STATE_UNORDERED_ACCESS)
+        .DepthStencilWrite => .Some(STATE_DEPTH_WRITE)
+        .DepthStencilRead => .Some(STATE_DEPTH_READ)
+        .ShaderResource => .Some(STATE_ALL_SHADER_RESOURCE)
+        .CopySource => .Some(STATE_COPY_SOURCE)
+        .CopyDest => .Some(STATE_COPY_DEST)
+        .ResolveSource => .Some(STATE_RESOLVE_SOURCE)
+        .ResolveDest => .Some(STATE_RESOLVE_DEST)
+    }
+}
+
+/// Legacy `D3D12_RESOURCE_BARRIER` addressed by raw `u64` resource key.
+@derive(Copy, Eq, Hash, Show)
+pub enum AuditBarrier {
+    Transition {
+        resource: u64
+        subresource: u32
+        before: u32
+        after: u32
+        flags: u32
+    }
+    Aliasing {
+        before: Option<u64>
+        after: Option<u64>
+    }
+    Uav {
+        resource: Option<u64>
+    }
+}
+
+pub fn AuditBarrier.transition(resource: u64, subresource: u32, before: u32, after: u32) -> AuditBarrier {
+    .Transition { resource, subresource, before, after, flags: BARRIER_FLAG_NONE }
+}
+
+pub fn AuditBarrier.transition_split(
+    resource: u64,
+    subresource: u32,
+    before: u32,
+    after: u32,
+    flags: u32,
+) -> AuditBarrier {
+    .Transition { resource, subresource, before, after, flags }
+}
+
+pub fn AuditBarrier.uav(resource: Option<u64>) -> AuditBarrier { .Uav { resource } }
+pub fn AuditBarrier.aliasing(before: Option<u64>, after: Option<u64>) -> AuditBarrier { .Aliasing { before, after } }
+
+/// Convert a `d3d12_cmdlist.ResourceBarrier` to an `AuditBarrier`.
+pub fn AuditBarrier.from_cmdlist(b: d3d12_cmdlist.ResourceBarrier) -> AuditBarrier {
+    match b {
+        .Transition { resource, subresource, before, after, flags } =>
+            .Transition { resource: resource.to_raw(), subresource, before, after, flags }
+        .Aliasing { before, after } => {
+            let bo: Option<u64> = match before { .Some(r) if !r.is_null() => .Some(r.to_raw()), _ => .None }
+            let ao: Option<u64> = match after { .Some(r) if !r.is_null() => .Some(r.to_raw()), _ => .None }
+            .Aliasing { before: bo, after: ao }
+        }
+        .Uav { resource } => {
+            let ro: Option<u64> = match resource { .Some(r) if !r.is_null() => .Some(r.to_raw()), _ => .None }
+            .Uav { resource: ro }
+        }
+    }
+}
+
+/// D3D12 Enhanced Barrier (`Global`, `Buffer`, or `Texture`).
+@derive(Copy, Eq, Hash, Show)
+pub enum EnhancedBarrier {
+    Global {
+        sync_before: u32
+        sync_after: u32
+        access_before: u32
+        access_after: u32
+    }
+    Buffer {
+        resource: u64
+        sync_before: u32
+        sync_after: u32
+        access_before: u32
+        access_after: u32
+        offset: u64
+        size: u64
+    }
+    Texture {
+        resource: u64
+        subresource: u32
+        sync_before: u32
+        sync_after: u32
+        access_before: u32
+        access_after: u32
+        layout_before: BarrierLayout
+        layout_after: BarrierLayout
+        discard: bool
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resource registration & access descriptors
+// ---------------------------------------------------------------------------
+
+/// Registration metadata for one audited GPU resource (32 bytes).
+@derive(Copy, Eq, Hash, Show)
+pub struct ResourceAuditDesc {
+    pub resource: u64
+    pub subresource_count: u32 = 1
+    pub initial_state: u32 = STATE_COMMON
+    pub is_undefined: bool = false
+    pub initialized: bool = true
+    pub read_only: bool = false
+    /// Non-zero groups distinct placed resources sharing overlapping heap memory.
+    pub alias_group: u64 = 0
+}
+
+/// Read or write usage of a resource subresource in a single GPU operation.
+@derive(Copy, Eq, Hash, Show)
+pub enum AccessKind {
+    VertexOrConstantRead
+    IndexRead
+    ShaderResourceRead
+    DepthRead
+    CopyRead
+    ResolveRead
+    IndirectArgumentRead
+    PresentRead
+    UavRead
+    UavWrite
+    RenderTargetWrite
+    DepthWrite
+    CopyWrite
+    ResolveWrite
+    StreamOutWrite
+    AccelStructRead
+    AccelStructWrite
+}
+
+pub fn AccessKind.is_write(k: AccessKind) -> bool {
+    k is .UavWrite
+        | .RenderTargetWrite
+        | .DepthWrite
+        | .CopyWrite
+        | .ResolveWrite
+        | .StreamOutWrite
+        | .AccelStructWrite
+}
+
+pub fn AccessKind.is_uav(k: AccessKind) -> bool {
+    k is .UavRead | .UavWrite
+}
+
+pub fn AccessKind.expected_state(k: AccessKind) -> u32 {
+    match k {
+        .VertexOrConstantRead => STATE_VERTEX_AND_CONSTANT_BUFFER
+        .IndexRead => STATE_INDEX_BUFFER
+        .ShaderResourceRead => STATE_ALL_SHADER_RESOURCE
+        .DepthRead => STATE_DEPTH_READ
+        .CopyRead => STATE_COPY_SOURCE
+        .ResolveRead => STATE_RESOLVE_SOURCE
+        .IndirectArgumentRead => STATE_INDIRECT_ARGUMENT
+        .PresentRead => STATE_PRESENT
+        .UavRead | .UavWrite => STATE_UNORDERED_ACCESS
+        .RenderTargetWrite => STATE_RENDER_TARGET
+        .DepthWrite => STATE_DEPTH_WRITE
+        .CopyWrite => STATE_COPY_DEST
+        .ResolveWrite => STATE_RESOLVE_DEST
+        .StreamOutWrite => STATE_STREAM_OUT
+        .AccelStructRead | .AccelStructWrite => STATE_RAYTRACING_ACCELERATION_STRUCTURE
+    }
+}
+
+priv fn state_allows_access(state: u32, access: AccessKind) -> bool {
+    match access {
+        .PresentRead => state == STATE_COMMON
+        .ShaderResourceRead => (state & STATE_ALL_SHADER_RESOURCE) != 0u32
+        .DepthRead => (state & (STATE_DEPTH_READ | STATE_DEPTH_WRITE)) != 0u32
+        .VertexOrConstantRead => (state & STATE_VERTEX_AND_CONSTANT_BUFFER) != 0u32
+        .IndexRead => (state & STATE_INDEX_BUFFER) != 0u32
+        .CopyRead => (state & STATE_COPY_SOURCE) != 0u32
+        .ResolveRead => (state & STATE_RESOLVE_SOURCE) != 0u32
+        .IndirectArgumentRead => (state & STATE_INDIRECT_ARGUMENT) != 0u32
+        .UavRead | .UavWrite => state == STATE_UNORDERED_ACCESS
+        .RenderTargetWrite => state == STATE_RENDER_TARGET
+        .DepthWrite => state == STATE_DEPTH_WRITE
+        .CopyWrite => state == STATE_COPY_DEST
+        .ResolveWrite => state == STATE_RESOLVE_DEST
+        .StreamOutWrite => state == STATE_STREAM_OUT
+        .AccelStructRead | .AccelStructWrite => state == STATE_RAYTRACING_ACCELERATION_STRUCTURE
+    }
+}
+
+/// One `(resource, subresource, access)` binding in an audited GPU operation.
+@derive(Copy, Eq, Hash, Show)
+pub struct ResourceAccess {
+    pub resource: u64
+    pub subresource: u32
+    pub access: AccessKind
+}
+
+pub fn ResourceAccess.new(resource: u64, subresource: u32, access: AccessKind) -> ResourceAccess {
+    ResourceAccess { resource, subresource, access }
+}
+
+// ---------------------------------------------------------------------------
+// Hazard records
+// ---------------------------------------------------------------------------
+
+/// Classification of a detected barrier or resource-usage hazard.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum HazardKind {
+    TransitionStateMismatch
+    EnhancedLayoutMismatch
+    MissingUavBarrierRaw
+    MissingUavBarrierWaw
+    MissingUavBarrierWar
+    SplitBarrierDoubleBegin
+    SplitBarrierUnmatchedEnd
+    SplitBarrierUnclosed
+    AccessDuringSplitBarrier
+    WriteToReadOnlyState
+    WriteInIncompatibleState
+    ReadUninitialized
+    ReadInIncompatibleState
+    SimultaneousReadWriteAliasing
+    InvalidBarrier
+    UnregisteredResource
+}
+
+pub fn HazardKind.as_str(k: HazardKind) -> str {
+    match k {
+        .TransitionStateMismatch => "transition_state_mismatch"
+        .EnhancedLayoutMismatch => "enhanced_layout_mismatch"
+        .MissingUavBarrierRaw => "missing_uav_barrier_raw"
+        .MissingUavBarrierWaw => "missing_uav_barrier_waw"
+        .MissingUavBarrierWar => "missing_uav_barrier_war"
+        .SplitBarrierDoubleBegin => "split_barrier_double_begin"
+        .SplitBarrierUnmatchedEnd => "split_barrier_unmatched_end"
+        .SplitBarrierUnclosed => "split_barrier_unclosed"
+        .AccessDuringSplitBarrier => "access_during_split_barrier"
+        .WriteToReadOnlyState => "write_to_read_only_state"
+        .WriteInIncompatibleState => "write_in_incompatible_state"
+        .ReadUninitialized => "read_uninitialized"
+        .ReadInIncompatibleState => "read_in_incompatible_state"
+        .SimultaneousReadWriteAliasing => "simultaneous_read_write_aliasing"
+        .InvalidBarrier => "invalid_barrier"
+        .UnregisteredResource => "unregistered_resource"
+    }
+}
+
+/// Exact recorded hazard diagnostic (non-`Copy`).
+@derive(Eq, Hash, Show)
+pub struct Hazard {
+    pub step: u64
+    pub kind: HazardKind
+    pub resource: u64
+    pub subresource: u32
+    pub expected_state: u32
+    pub actual_state: u32
+    pub operation: str
+    pub message: str
+}
+
+/// Read-only audit counters (40 bytes).
+@derive(Copy, Eq, Hash, Show)
+pub struct HazardAuditStats {
+    pub enabled: bool
+    pub tracked_resources: u64
+    pub steps: u64
+    pub hazard_count: u64
+    pub redundant_transitions: u64
+    pub open_split_barriers: u64
+}
+
+// ---------------------------------------------------------------------------
+// Internal per-subresource tracking
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct SubresourceSlot {
+    state: u32
+    is_undefined: bool
+    initialized: bool
+    uav_dirty_write: bool
+    uav_dirty_read: bool
+    split_pending: bool
+    split_before: u32
+    split_after: u32
+}
+
+priv struct TrackedResource {
+    read_only: bool
+    alias_group: u64
+    subresources: Vec<SubresourceSlot>
+}
+
+/// Public snapshot of one tracked subresource's current state (32 bytes).
+@derive(Copy, Eq, Hash, Show)
+pub struct SubresourceSnapshot {
+    pub state: u32
+    pub is_undefined: bool
+    pub initialized: bool
+    pub uav_dirty_write: bool
+    pub uav_dirty_read: bool
+    pub split_pending: bool
+    pub split_before: u32
+    pub split_after: u32
+}
+
+/// Deterministic, OFF-by-default GPU resource-state and hazard auditor.
+pub struct HazardAuditor {
+    priv enabled: bool
+    priv step: u64
+    priv redundant_transitions: u64
+    priv resources: Map<u64, TrackedResource>
+    priv hazards: Vec<Hazard>
+}
+
+/// Create a new `HazardAuditor` in its default **OFF** (disabled) state.
+pub fn HazardAuditor.new() -> HazardAuditor {
+    HazardAuditor {
+        enabled: false
+        step: 0u64
+        redundant_transitions: 0u64
+        resources: Map.new()
+        hazards: []
+    }
+}
+
+/// Create a new `HazardAuditor` already enabled.
+pub fn HazardAuditor.new_enabled() -> HazardAuditor {
+    let a = HazardAuditor.new()
+    a.enabled = true
+    a
+}
+
+pub fn HazardAuditor.is_enabled(a: HazardAuditor) -> bool { a.enabled }
+pub fn HazardAuditor.enable(mut a: HazardAuditor) { a.enabled = true }
+pub fn HazardAuditor.disable(mut a: HazardAuditor) { a.enabled = false }
+pub fn HazardAuditor.set_enabled(mut a: HazardAuditor, enabled: bool) { a.enabled = enabled }
+
+/// Borrow all recorded `Hazard` entries in deterministic detection order.
+pub fn HazardAuditor.hazards(a: HazardAuditor) -> [Hazard] from { a } {
+    a.hazards.view_of()
+}
+
+pub fn HazardAuditor.hazard_count(a: HazardAuditor) -> u64 { a.hazards.len() }
+pub fn HazardAuditor.has_hazards(a: HazardAuditor) -> bool { !a.hazards.is_empty() }
+
+/// Count hazards matching `kind`.
+pub fn HazardAuditor.count_kind(a: HazardAuditor, kind: HazardKind) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..a.hazards.len() {
+        if a.hazards[i].kind == kind { n += 1u64 }
+    }
+    n
+}
+
+/// Reset all tracked resources, hazards, and counters while preserving `enabled`.
+pub fn HazardAuditor.reset(mut a: HazardAuditor) {
+    a.step = 0u64
+    a.redundant_transitions = 0u64
+    let empty_map: Map<u64, TrackedResource> = Map.new()
+    let empty_vec: Vec<Hazard> = []
+    a.resources = empty_map
+    a.hazards = empty_vec
+}
+
+/// Clear recorded hazards only (keep tracked resource states).
+pub fn HazardAuditor.clear_hazards(mut a: HazardAuditor) {
+    let empty_vec: Vec<Hazard> = []
+    a.hazards = empty_vec
+}
+
+/// Return current audit statistics.
+pub fn HazardAuditor.stats(a: HazardAuditor) -> HazardAuditStats {
+    let open_splits: u64 = 0u64
+    let keys = a.resources.keys_view()
+    for i in 0u64..keys.len() {
+        if a.resources.lookup(keys[i]) is .Some(tr) {
+            for s in 0u64..tr.subresources.len() {
+                if tr.subresources[s].split_pending {
+                    open_splits += 1u64
+                }
+            }
+        }
+    }
+    HazardAuditStats {
+        enabled: a.enabled
+        tracked_resources: a.resources.len()
+        steps: a.step
+        hazard_count: a.hazards.len()
+        redundant_transitions: a.redundant_transitions
+        open_split_barriers: open_splits
+    }
+}
+
+/// Register a resource and initialize all of its subresources.
+/// No-op when `a` is disabled. Rejects `subresource_count == 0` when enabled.
+pub fn HazardAuditor.register_resource(
+    mut a: HazardAuditor,
+    desc: ResourceAuditDesc,
+) fails { ExtrasError } {
+    if !a.enabled { return }
+    if desc.subresource_count == 0u32 {
+        fail .InvalidArg { message: "audited resource subresource_count must be non-zero" }
+    }
+    let subs: Vec<SubresourceSlot> = Vec.with_capacity(desc.subresource_count.to_u64())
+    for _ in 0u32..desc.subresource_count {
+        subs.push(SubresourceSlot {
+            state: desc.initial_state
+            is_undefined: desc.is_undefined
+            initialized: desc.initialized && !desc.is_undefined
+            uav_dirty_write: false
+            uav_dirty_read: false
+            split_pending: false
+            split_before: 0u32
+            split_after: 0u32
+        })
+    }
+    a.resources.insert(desc.resource, TrackedResource {
+        read_only: desc.read_only
+        alias_group: desc.alias_group
+        subresources: subs
+    })
+}
+
+/// Remove a resource from tracking (no-op when disabled or absent).
+pub fn HazardAuditor.unregister_resource(mut a: HazardAuditor, resource: u64) {
+    if !a.enabled { return }
+    let _ = a.resources.remove(resource)
+}
+
+/// Inspect the tracked state of `(resource, subresource)`.
+pub fn HazardAuditor.subresource_state(
+    a: HazardAuditor,
+    resource: u64,
+    subresource: u32,
+) -> Option<SubresourceSnapshot> {
+    let .Some(tr) = a.resources.lookup(resource) else { return .None }
+    let idx = subresource.to_u64()
+    if idx >= tr.subresources.len() { return .None }
+    let s = tr.subresources[idx]
+    .Some(SubresourceSnapshot {
+        state: s.state
+        is_undefined: s.is_undefined
+        initialized: s.initialized
+        uav_dirty_write: s.uav_dirty_write
+        uav_dirty_read: s.uav_dirty_read
+        split_pending: s.split_pending
+        split_before: s.split_before
+        split_after: s.split_after
+    })
+}
+
+priv fn HazardAuditor.push_hazard(
+    mut a: HazardAuditor,
+    kind: HazardKind,
+    resource: u64,
+    subresource: u32,
+    expected_state: u32,
+    actual_state: u32,
+    operation: str,
+    message: str,
+) {
+    a.hazards.push(Hazard {
+        step: a.step
+        kind
+        resource
+        subresource
+        expected_state
+        actual_state
+        operation: operation.clone()
+        message: message.clone()
+    })
+}
+
+priv fn sorted_resource_keys(resources: Map<u64, TrackedResource>) -> Vec<u64> {
+    let kv = resources.keys_view()
+    let out: Vec<u64> = Vec.with_capacity(kv.len())
+    for i in 0u64..kv.len() {
+        out.push(kv[i])
+    }
+    out.sort_u64()
+    out
+}
+
+priv fn resolve_subresource_range(
+    count: u64,
+    subresource: u32,
+) -> Option<(u64, u64)> {
+    if subresource == ALL_SUBRESOURCES {
+        .Some((0u64, count))
+    } else {
+        let idx = subresource.to_u64()
+        if idx >= count { .None } else { .Some((idx, idx + 1u64)) }
+    }
+}
+
+priv fn HazardAuditor.clear_uav_dirty_for_resource(mut a: HazardAuditor, resource: u64, subresource: u32) {
+    let .Some(tr) = a.resources.remove(resource) else { return }
+    if resolve_subresource_range(tr.subresources.len(), subresource) is .Some((lo, hi)) {
+        for s in lo..hi {
+            tr.subresources[s].uav_dirty_write = false
+            tr.subresources[s].uav_dirty_read = false
+        }
+    }
+    a.resources.insert(resource, move tr)
+}
+
+priv fn HazardAuditor.clear_uav_dirty_all(mut a: HazardAuditor) {
+    let keys = sorted_resource_keys(a.resources)
+    for i in 0u64..keys.len() {
+        a.clear_uav_dirty_for_resource(keys[i], ALL_SUBRESOURCES)
+    }
+}
+
+priv fn HazardAuditor.mark_resource_undefined(mut a: HazardAuditor, resource: u64) {
+    let .Some(tr) = a.resources.remove(resource) else { return }
+    for slot in mut tr.subresources {
+        slot.is_undefined = true
+        slot.initialized = false
+        slot.uav_dirty_write = false
+        slot.uav_dirty_read = false
+        slot.split_pending = false
+    }
+    a.resources.insert(resource, move tr)
+}
+
+// ---------------------------------------------------------------------------
+// Legacy barrier auditing
+// ---------------------------------------------------------------------------
+
+/// Record a batch of `d3d12_cmdlist.ResourceBarrier` items (no-op when disabled).
+pub fn HazardAuditor.record_cmdlist_barriers(
+    mut a: HazardAuditor,
+    operation: str,
+    barriers: [d3d12_cmdlist.ResourceBarrier],
+) {
+    if !a.enabled { return }
+    for i in 0u64..barriers.len() {
+        a.record_barrier(operation, AuditBarrier.from_cmdlist(barriers[i]))
+    }
+}
+
+/// Record a single legacy `AuditBarrier` (no-op when disabled).
+pub fn HazardAuditor.record_barrier(
+    mut a: HazardAuditor,
+    operation: str,
+    barrier: AuditBarrier,
+) {
+    if !a.enabled { return }
+    a.step += 1u64
+    match barrier {
+        .Transition { resource, subresource, before, after, flags } => {
+            if flags > BARRIER_FLAG_END_ONLY {
+                a.push_hazard(
+                    .InvalidBarrier, resource, subresource, before, 0u32, operation,
+                    "invalid D3D12_RESOURCE_BARRIER_FLAGS $flags on Transition barrier",
+                )
+                return
+            }
+            let .Some(tr) = a.resources.remove(resource) else {
+                a.push_hazard(
+                    .UnregisteredResource, resource, subresource, before, 0u32, operation,
+                    "Transition barrier references unregistered resource $resource",
+                )
+                return
+            }
+            let .Some((lo, hi)) = resolve_subresource_range(tr.subresources.len(), subresource) else {
+                let cnt = tr.subresources.len()
+                a.resources.insert(resource, move tr)
+                a.push_hazard(
+                    .InvalidBarrier, resource, subresource, before, 0u32, operation,
+                    "Transition barrier subresource $subresource >= resource subresource_count $cnt",
+                )
+                return
+            }
+
+            for s in lo..hi {
+                let sub = s.to_u32()
+                let slot = tr.subresources[s]
+                if flags == BARRIER_FLAG_BEGIN_ONLY {
+                    if slot.split_pending {
+                        a.push_hazard(
+                            .SplitBarrierDoubleBegin, resource, sub, before, slot.state, operation,
+                            "BEGIN_ONLY split barrier while split ${format_state_mask(slot.split_before)} -> ${format_state_mask(slot.split_after)} is already pending",
+                        )
+                    } else if slot.state != before {
+                        a.push_hazard(
+                            .TransitionStateMismatch, resource, sub, before, slot.state, operation,
+                            "BEGIN_ONLY split barrier expected ${format_state_mask(before)}, found ${format_state_mask(slot.state)}",
+                        )
+                    } else if before == after {
+                        a.push_hazard(
+                            .InvalidBarrier, resource, sub, before, after, operation,
+                            "BEGIN_ONLY split barrier has identical before and after state ${format_state_mask(before)}",
+                        )
+                    } else {
+                        slot.split_pending = true
+                        slot.split_before = before
+                        slot.split_after = after
+                        slot.uav_dirty_write = false
+                        slot.uav_dirty_read = false
+                    }
+                } else if flags == BARRIER_FLAG_END_ONLY {
+                    if !slot.split_pending {
+                        a.push_hazard(
+                            .SplitBarrierUnmatchedEnd, resource, sub, before, slot.state, operation,
+                            "END_ONLY split barrier (${format_state_mask(before)} -> ${format_state_mask(after)}) has no matching BEGIN_ONLY",
+                        )
+                    } else if slot.split_before != before || slot.split_after != after {
+                        a.push_hazard(
+                            .SplitBarrierUnmatchedEnd, resource, sub, slot.split_after, after, operation,
+                            "END_ONLY split barrier (${format_state_mask(before)} -> ${format_state_mask(after)}) mismatches pending (${format_state_mask(slot.split_before)} -> ${format_state_mask(slot.split_after)})",
+                        )
+                    } else {
+                        slot.split_pending = false
+                        slot.split_before = 0u32
+                        slot.split_after = 0u32
+                        slot.state = after
+                        slot.uav_dirty_write = false
+                        slot.uav_dirty_read = false
+                    }
+                } else {
+                    if slot.split_pending {
+                        a.push_hazard(
+                            .SplitBarrierDoubleBegin, resource, sub, before, slot.state, operation,
+                            "full Transition barrier issued while a split barrier is still pending",
+                        )
+                        slot.split_pending = false
+                    }
+                    if slot.state != before {
+                        a.push_hazard(
+                            .TransitionStateMismatch, resource, sub, before, slot.state, operation,
+                            "Transition expected state_before=${format_state_mask(before)}, actual=${format_state_mask(slot.state)}",
+                        )
+                    } else if before == after {
+                        // Per D3D12, a same-state Transition (including UAV -> UAV) is
+                        // redundant and does NOT act as a UAV ordering barrier.
+                        a.redundant_transitions += 1u64
+                    } else {
+                        slot.state = after
+                        slot.uav_dirty_write = false
+                        slot.uav_dirty_read = false
+                    }
+                }
+                tr.subresources[s] = slot
+            }
+            a.resources.insert(resource, move tr)
+        }
+        .Uav { resource } => {
+            match resource {
+                .None => a.clear_uav_dirty_all()
+                .Some(rid) => {
+                    if !a.resources.contains(rid) {
+                        a.push_hazard(
+                            .UnregisteredResource, rid, ALL_SUBRESOURCES, STATE_UNORDERED_ACCESS, 0u32, operation,
+                            "UAV barrier references unregistered resource $rid",
+                        )
+                        return
+                    }
+                    a.clear_uav_dirty_for_resource(rid, ALL_SUBRESOURCES)
+                }
+            }
+        }
+        .Aliasing { before, after } => {
+            if before is .Some(bid) {
+                if !a.resources.contains(bid) {
+                    a.push_hazard(
+                        .UnregisteredResource, bid, ALL_SUBRESOURCES, 0u32, 0u32, operation,
+                        "Aliasing barrier references unregistered before resource $bid",
+                    )
+                } else {
+                    a.clear_uav_dirty_for_resource(bid, ALL_SUBRESOURCES)
+                }
+            } else {
+                a.clear_uav_dirty_all()
+            }
+            if after is .Some(aid) {
+                if !a.resources.contains(aid) {
+                    a.push_hazard(
+                        .UnregisteredResource, aid, ALL_SUBRESOURCES, 0u32, 0u32, operation,
+                        "Aliasing barrier references unregistered after resource $aid",
+                    )
+                } else {
+                    let same = match before { .Some(bid) => bid == aid, .None => false }
+                    if !same {
+                        a.mark_resource_undefined(aid)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Enhanced Barrier auditing
+// ---------------------------------------------------------------------------
+
+priv fn syncs_uav_access(sync_before: u32, access_before: u32) -> bool {
+    if sync_before == SYNC_NONE || sync_before == SYNC_SPLIT { return false }
+    access_before == ACCESS_COMMON || (access_before & ACCESS_UNORDERED_ACCESS) != 0u32
+}
+
+/// Record a single D3D12 Enhanced Barrier (no-op when disabled).
+pub fn HazardAuditor.record_enhanced_barrier(
+    mut a: HazardAuditor,
+    operation: str,
+    barrier: EnhancedBarrier,
+) {
+    if !a.enabled { return }
+    a.step += 1u64
+    match barrier {
+        .Global { sync_before, access_before, .. } => {
+            if syncs_uav_access(sync_before, access_before) {
+                a.clear_uav_dirty_all()
+            }
+        }
+        .Buffer { resource, sync_before, access_before, .. } => {
+            if !a.resources.contains(resource) {
+                a.push_hazard(
+                    .UnregisteredResource, resource, 0u32, 0u32, 0u32, operation,
+                    "Enhanced buffer barrier references unregistered resource $resource",
+                )
+                return
+            }
+            if syncs_uav_access(sync_before, access_before) {
+                a.clear_uav_dirty_for_resource(resource, ALL_SUBRESOURCES)
+            }
+        }
+        .Texture { resource, subresource, sync_before, sync_after, access_before, layout_before, layout_after, discard, .. } => {
+            let .Some(tr) = a.resources.remove(resource) else {
+                a.push_hazard(
+                    .UnregisteredResource, resource, subresource, 0u32, 0u32, operation,
+                    "Enhanced texture barrier references unregistered resource $resource",
+                )
+                return
+            }
+            let .Some((lo, hi)) = resolve_subresource_range(tr.subresources.len(), subresource) else {
+                let cnt = tr.subresources.len()
+                a.resources.insert(resource, move tr)
+                a.push_hazard(
+                    .InvalidBarrier, resource, subresource, 0u32, 0u32, operation,
+                    "Enhanced texture barrier subresource $subresource >= resource subresource_count $cnt",
+                )
+                return
+            }
+            let is_begin = sync_after == SYNC_SPLIT
+            let is_end = sync_before == SYNC_SPLIT
+            if is_begin && is_end {
+                a.resources.insert(resource, move tr)
+                a.push_hazard(
+                    .InvalidBarrier, resource, subresource, 0u32, 0u32, operation,
+                    "Enhanced texture barrier cannot set both sync_before and sync_after to SYNC_SPLIT",
+                )
+                return
+            }
+            let clears_uav = syncs_uav_access(sync_before, access_before) || (layout_before != layout_after && !is_begin)
+            for s in lo..hi {
+                let sub = s.to_u32()
+                let slot = tr.subresources[s]
+                if layout_after == .Undefined {
+                    a.push_hazard(
+                        .InvalidBarrier, resource, sub, 0u32, slot.state, operation,
+                        "Enhanced texture barrier layout_after cannot be Undefined",
+                    )
+                } else {
+                    if layout_before.to_legacy_state() is .Some(exp) {
+                        if !slot.is_undefined && slot.state != exp {
+                            a.push_hazard(
+                                .EnhancedLayoutMismatch, resource, sub, exp, slot.state, operation,
+                                "Enhanced texture barrier expected layout ${std.text.show(layout_before)} (${format_state_mask(exp)}), actual=${format_state_mask(slot.state)}",
+                            )
+                        }
+                    }
+                    if is_begin {
+                        if slot.split_pending {
+                            a.push_hazard(
+                                .SplitBarrierDoubleBegin, resource, sub, 0u32, slot.state, operation,
+                                "Enhanced split texture barrier begin while another split barrier is pending",
+                            )
+                        } else {
+                            slot.split_pending = true
+                            slot.split_before = layout_before.to_legacy_state() ?? slot.state
+                            slot.split_after = layout_after.to_legacy_state() ?? STATE_COMMON
+                        }
+                    } else if is_end {
+                        if !slot.split_pending {
+                            a.push_hazard(
+                                .SplitBarrierUnmatchedEnd, resource, sub, 0u32, slot.state, operation,
+                                "Enhanced split texture barrier end with no matching begin",
+                            )
+                        } else {
+                            slot.split_pending = false
+                            slot.state = layout_after.to_legacy_state() ?? STATE_COMMON
+                            slot.is_undefined = false
+                        }
+                    } else {
+                        slot.state = layout_after.to_legacy_state() ?? STATE_COMMON
+                        slot.is_undefined = false
+                    }
+                    if discard {
+                        slot.is_undefined = true
+                        slot.initialized = false
+                    }
+                    if clears_uav || is_end {
+                        slot.uav_dirty_write = false
+                        slot.uav_dirty_read = false
+                    }
+                }
+                tr.subresources[s] = slot
+            }
+            a.resources.insert(resource, move tr)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operation access auditing (draw / dispatch / copy)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct ExpandedAccess {
+    resource: u64
+    subresource: u32
+    alias_group: u64
+    read_only: bool
+    access: AccessKind
+}
+
+/// Audit all resource reads and writes performed simultaneously by a single GPU
+/// operation (draw, dispatch, clear, or copy). No-op when disabled.
+pub fn HazardAuditor.record_operation(
+    mut a: HazardAuditor,
+    operation: str,
+    accesses: [ResourceAccess],
+) {
+    if !a.enabled { return }
+    a.step += 1u64
+
+    // 1. Expand `ALL_SUBRESOURCES` and validate registration / subresource bounds.
+    let expanded: Vec<ExpandedAccess> = Vec.with_capacity(accesses.len())
+    for i in 0u64..accesses.len() {
+        let ac = accesses[i]
+        let .Some(tr) = a.resources.lookup(ac.resource) else {
+            a.push_hazard(
+                .UnregisteredResource, ac.resource, ac.subresource, ac.access.expected_state(), 0u32, operation,
+                "operation '$operation' accesses unregistered resource ${ac.resource}",
+            )
+            continue
+        }
+        let .Some((lo, hi)) = resolve_subresource_range(tr.subresources.len(), ac.subresource) else {
+            let cnt = tr.subresources.len()
+            a.push_hazard(
+                .InvalidBarrier, ac.resource, ac.subresource, ac.access.expected_state(), 0u32, operation,
+                "operation '$operation' accesses out-of-bounds subresource ${ac.subresource} >= $cnt",
+            )
+            continue
+        }
+        let ro = tr.read_only
+        let ag = tr.alias_group
+        for s in lo..hi {
+            expanded.push(ExpandedAccess {
+                resource: ac.resource
+                subresource: s.to_u32()
+                alias_group: ag
+                read_only: ro
+                access: ac.access
+            })
+        }
+    }
+
+    // 2. Detect simultaneous write+read or write+write aliasing within the same operation.
+    for i in 0u64..expanded.len() {
+        let ei = expanded[i]
+        for j in (i + 1u64)..expanded.len() {
+            let ej = expanded[j]
+            let same_sub = ei.resource == ej.resource && ei.subresource == ej.subresource
+            let same_alias = ei.alias_group != 0u64 && ei.alias_group == ej.alias_group && ei.resource != ej.resource
+            if (same_sub || same_alias) && (ei.access.is_write() || ej.access.is_write()) {
+                let reason = if same_alias {
+                    "simultaneous access to aliased resources ${ei.resource} and ${ej.resource} (alias_group=${ei.alias_group})"
+                } else {
+                    "simultaneous ${std.text.show(ei.access)} and ${std.text.show(ej.access)} on resource ${ei.resource} subresource ${ei.subresource}"
+                }
+                a.push_hazard(
+                    .SimultaneousReadWriteAliasing,
+                    ei.resource,
+                    ei.subresource,
+                    ei.access.expected_state(),
+                    ej.access.expected_state(),
+                    operation,
+                    reason,
+                )
+            }
+        }
+    }
+
+    // 3. Validate each access against pre-operation subresource state.
+    for i in 0u64..expanded.len() {
+        let e = expanded[i]
+        let .Some(tr) = a.resources.lookup(e.resource) else { continue }
+        let slot = tr.subresources[e.subresource.to_u64()]
+        if slot.split_pending {
+            a.push_hazard(
+                .AccessDuringSplitBarrier, e.resource, e.subresource, e.access.expected_state(), slot.state, operation,
+                "${std.text.show(e.access)} while split barrier (${format_state_mask(slot.split_before)} -> ${format_state_mask(slot.split_after)}) is pending",
+            )
+        }
+        if e.access.is_write() {
+            if e.read_only || is_read_only_state(slot.state) {
+                a.push_hazard(
+                    .WriteToReadOnlyState, e.resource, e.subresource, e.access.expected_state(), slot.state, operation,
+                    "${std.text.show(e.access)} on read-only resource/state (${format_state_mask(slot.state)})",
+                )
+            } else if !state_allows_access(slot.state, e.access) {
+                a.push_hazard(
+                    .WriteInIncompatibleState, e.resource, e.subresource, e.access.expected_state(), slot.state, operation,
+                    "${std.text.show(e.access)} requires ${format_state_mask(e.access.expected_state())}, actual=${format_state_mask(slot.state)}",
+                )
+            }
+            if e.access == .UavWrite {
+                if slot.uav_dirty_write {
+                    a.push_hazard(
+                        .MissingUavBarrierWaw, e.resource, e.subresource, STATE_UNORDERED_ACCESS, slot.state, operation,
+                        "back-to-back UAV write (WAW) without an intervening UAV barrier",
+                    )
+                }
+                if slot.uav_dirty_read {
+                    a.push_hazard(
+                        .MissingUavBarrierWar, e.resource, e.subresource, STATE_UNORDERED_ACCESS, slot.state, operation,
+                        "UAV write after UAV read (WAR) without an intervening UAV barrier",
+                    )
+                }
+            }
+        } else {
+            if slot.is_undefined || !slot.initialized {
+                a.push_hazard(
+                    .ReadUninitialized, e.resource, e.subresource, e.access.expected_state(), slot.state, operation,
+                    "${std.text.show(e.access)} reads uninitialized or undefined subresource",
+                )
+            }
+            if !state_allows_access(slot.state, e.access) {
+                a.push_hazard(
+                    .ReadInIncompatibleState, e.resource, e.subresource, e.access.expected_state(), slot.state, operation,
+                    "${std.text.show(e.access)} requires ${format_state_mask(e.access.expected_state())}, actual=${format_state_mask(slot.state)}",
+                )
+            }
+            if e.access == .UavRead && slot.uav_dirty_write {
+                a.push_hazard(
+                    .MissingUavBarrierRaw, e.resource, e.subresource, STATE_UNORDERED_ACCESS, slot.state, operation,
+                    "UAV read after UAV write (RAW) without an intervening UAV barrier",
+                )
+            }
+        }
+    }
+
+    // 4. Commit post-operation dirty / initialized flags.
+    for i in 0u64..expanded.len() {
+        let e = expanded[i]
+        let .Some(tr) = a.resources.remove(e.resource) else { continue }
+        let idx = e.subresource.to_u64()
+        if idx < tr.subresources.len() {
+            let slot = tr.subresources[idx]
+            if e.access.is_write() {
+                slot.initialized = true
+                slot.is_undefined = false
+                if e.access == .UavWrite {
+                    slot.uav_dirty_write = true
+                }
+            } else if e.access == .UavRead {
+                slot.uav_dirty_read = true
+            }
+            tr.subresources[idx] = slot
+        }
+        a.resources.insert(e.resource, move tr)
+    }
+}
+
+/// Emit `SplitBarrierUnclosed` hazards for any remaining pending split barriers
+/// in deterministic `(resource, subresource)` order (no-op when disabled).
+pub fn HazardAuditor.finalize(mut a: HazardAuditor, operation: str) {
+    if !a.enabled { return }
+    a.step += 1u64
+    let keys = sorted_resource_keys(a.resources)
+    for i in 0u64..keys.len() {
+        let rid = keys[i]
+        let .Some(tr) = a.resources.lookup(rid) else { continue }
+        let pending: Vec<(u32, u32, u32, u32)> = []
+        for s in 0u64..tr.subresources.len() {
+            let slot = tr.subresources[s]
+            if slot.split_pending {
+                pending.push((s.to_u32(), slot.state, slot.split_before, slot.split_after))
+            }
+        }
+        for p in 0u64..pending.len() {
+            let (sub, cur, sb, sa) = pending[p]
+            a.push_hazard(
+                .SplitBarrierUnclosed, rid, sub, sa, cur, operation,
+                "split barrier (${format_state_mask(sb)} -> ${format_state_mask(sa)}) was never ended",
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic text & JSON formatting
+// ---------------------------------------------------------------------------
+
+/// Format recorded hazards as deterministic plain text.
+pub fn HazardAuditor.format_text(a: HazardAuditor) -> str {
+    let st = a.stats()
+    let b = std.text.Builder.with_capacity(128u64 + a.hazards.len() * 96u64)
+    b.push_str("hazard_audit enabled=")
+    b.push_bool(st.enabled)
+    b.push_str(" resources=")
+    b.push_u64(st.tracked_resources)
+    b.push_str(" steps=")
+    b.push_u64(st.steps)
+    b.push_str(" hazards=")
+    b.push_u64(st.hazard_count)
+    b.push_str(" open_splits=")
+    b.push_u64(st.open_split_barriers)
+    b.push_str(" redundant_transitions=")
+    b.push_u64(st.redundant_transitions)
+    b.push_byte('\n')
+    for i in 0u64..a.hazards.len() {
+        let h = a.hazards[i]
+        b.push_str("  [step ")
+        b.push_u64(h.step)
+        b.push_str("] ")
+        b.push_str(h.kind.as_str())
+        b.push_str(" res=")
+        b.push_u64(h.resource)
+        b.push_str(" sub=")
+        b.push_u64(h.subresource.to_u64())
+        b.push_str(" op=")
+        b.push_str(h.operation)
+        b.push_str(": ")
+        b.push_str(h.message)
+        b.push_byte('\n')
+    }
+    b.finish()
+}
+
+/// Format recorded hazards as valid RFC 8259 JSON via `std.json.Writer`.
+pub fn HazardAuditor.format_json(a: HazardAuditor) -> str {
+    let st = a.stats()
+    let w = std.json.Writer.with_capacity(256u64 + a.hazards.len() * 144u64)
+    w.begin_object()
+    w.field_bool("enabled", st.enabled)
+    w.field_u64("tracked_resources", st.tracked_resources)
+    w.field_u64("steps", st.steps)
+    w.field_u64("hazard_count", st.hazard_count)
+    w.field_u64("open_split_barriers", st.open_split_barriers)
+    w.field_u64("redundant_transitions", st.redundant_transitions)
+    w.key("hazards")
+    w.begin_array()
+    for i in 0u64..a.hazards.len() {
+        let h = a.hazards[i]
+        w.begin_object()
+        w.field_u64("step", h.step)
+        w.field_str("kind", h.kind.as_str())
+        w.field_u64("resource", h.resource)
+        w.field_u64("subresource", h.subresource.to_u64())
+        w.field_u64("expected_state", h.expected_state.to_u64())
+        w.field_u64("actual_state", h.actual_state.to_u64())
+        w.field_str("operation", h.operation)
+        w.field_str("message", h.message)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}

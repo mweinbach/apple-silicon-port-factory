@@ -1,0 +1,289 @@
+/// Game-agnostic D3D12 extras layered over `d3d12_cmdlist`, `d3d12_pipeline`,
+/// `d3d12_resources`, `d3d12_types`, `dxbc_core`, `port_bytes`, and
+/// `port_metal4` v2.
+///
+/// Modules in this namespace:
+/// - `indirect.blood`: command signatures, validation, and live CPU-expanded
+///   `ExecuteIndirect` execution (with honest `UnsupportedBridge` for missing
+///   native GPU-indirect / ICB / `DispatchMesh` / `DispatchRays` selectors).
+/// - `query.blood`: `QueryHeap` (occlusion, binary occlusion, timestamp,
+///   copy-queue timestamp, pipeline statistics), live visibility-result buffer
+///   execution via `port_metal4` (chunked at 32,768 entries for AGX 15-bit slot
+///   safety), and honest `UnsupportedBridge` for missing counter-heap selectors.
+/// - `passtiming.blood`: pure, zero-fabrication pass-timing collector, hotspot
+///   aggregation, and text / RFC 8259 JSON formatting.
+/// - `hazard_audit.blood`: pure, deterministic, OFF-by-default per-subresource
+///   state tracker and hazard auditor for legacy and Enhanced Barriers.
+/// - `rt_mesh_fx.blood`: DXR 1.1 acceleration-structure, 64-byte instance desc,
+///   and SBT descriptors/validation; AS+MS+PS mesh pipeline validation; and
+///   MetalFX spatial (live) plus temporal / denoised / frame-interpolator
+///   descriptors and validation.
+namespace d3d12_extras
+
+/// Public package ABI version.
+pub const ABI_VERSION: u32 = 1
+
+// ---------------------------------------------------------------------------
+// Standard Win32 / DXGI / D3D12 HRESULT status codes
+// ---------------------------------------------------------------------------
+
+pub const S_OK: u32 = d3d12_resources.S_OK
+pub const E_NOTIMPL: u32 = d3d12_resources.E_NOTIMPL
+pub const E_FAIL: u32 = d3d12_resources.E_FAIL
+pub const E_OUTOFMEMORY: u32 = d3d12_resources.E_OUTOFMEMORY
+pub const E_INVALIDARG: u32 = d3d12_resources.E_INVALIDARG
+pub const DXGI_ERROR_INVALID_CALL: u32 = d3d12_resources.DXGI_ERROR_INVALID_CALL
+pub const DXGI_ERROR_UNSUPPORTED: u32 = d3d12_resources.DXGI_ERROR_UNSUPPORTED
+
+// ---------------------------------------------------------------------------
+// Typed error & HRESULT mapping
+// ---------------------------------------------------------------------------
+
+/// Typed, recoverable error returned by `d3d12_extras` operations.
+///
+/// Missing `port_metal4` (or upstream Blood bridge) primitives always surface
+/// as `UnsupportedBridge("<exact_missing_op>")` and never fabricate GPU work,
+/// timestamps, or query counts.
+@derive(Eq)
+pub enum ExtrasError {
+    InvalidArg { message: str }
+    InvalidCall { message: str }
+    OutOfBounds { message: str }
+    Overflow { message: str }
+    StaleHandle { kind: str, raw: u64 }
+    OutOfMemory { message: str }
+    UnsupportedBridge(str)
+    Unsupported { message: str }
+    Failed { message: str }
+}
+
+/// Construct an `ExtrasError.UnsupportedBridge` naming the exact missing op.
+pub fn ExtrasError.unsupported_bridge(op: str) -> ExtrasError {
+    .UnsupportedBridge(op.clone())
+}
+
+/// Return the missing bridge selector name if `e` is `UnsupportedBridge`.
+pub fn ExtrasError.bridge_op(e: ExtrasError) -> Option<str> {
+    match e {
+        .UnsupportedBridge(op) => .Some(op.clone())
+        _ => .None
+    }
+}
+
+/// Map `e` to its standard D3D12 / DXGI / Win32 `HRESULT`.
+pub fn ExtrasError.to_hresult(e: ExtrasError) -> u32 {
+    match e {
+        .InvalidArg { .. } => E_INVALIDARG
+        .InvalidCall { .. } => DXGI_ERROR_INVALID_CALL
+        .OutOfBounds { .. } => E_INVALIDARG
+        .Overflow { .. } => E_INVALIDARG
+        .StaleHandle { .. } => E_INVALIDARG
+        .OutOfMemory { .. } => E_OUTOFMEMORY
+        .UnsupportedBridge(_) => E_NOTIMPL
+        .Unsupported { .. } => DXGI_ERROR_UNSUPPORTED
+        .Failed { .. } => E_FAIL
+    }
+}
+
+/// Return a human-readable diagnostic message for `e`.
+pub fn ExtrasError.message(e: ExtrasError) -> str {
+    match e {
+        .InvalidArg { message } => "invalid argument: $message"
+        .InvalidCall { message } => "invalid call: $message"
+        .OutOfBounds { message } => "out of bounds: $message"
+        .Overflow { message } => "arithmetic overflow: $message"
+        .StaleHandle { kind, raw } => "stale or null $kind handle ($raw)"
+        .OutOfMemory { message } => "out of memory: $message"
+        .UnsupportedBridge(op) => "unsupported bridge primitive: $op"
+        .Unsupported { message } => "unsupported: $message"
+        .Failed { message } => "failed: $message"
+    }
+}
+
+impl std.Show for ExtrasError {
+    fn show(x: ExtrasError, mut s: str) {
+        s.push(x.message())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal error conversions & checked arithmetic
+// ---------------------------------------------------------------------------
+
+fn err_from_bytes(e: port_bytes.BytesError, ctx: str) -> ExtrasError {
+    match e {
+        .Overflow => .Overflow { message: "$ctx: integer overflow" }
+        .OutOfBounds | .UnexpectedEof => .OutOfBounds { message: "$ctx: out of bounds" }
+        .InvalidAlignment => .InvalidArg { message: "$ctx: invalid alignment" }
+        _ => .InvalidArg { message: "$ctx: ${std.text.show(e)}" }
+    }
+}
+
+fn err_from_metal(e: port_metal4.MetalError) -> ExtrasError {
+    match e {
+        .Unavailable { message } => .Unsupported { message: message.clone() }
+        .InvalidArgument { message } => .InvalidArg { message: message.clone() }
+        .OutOfBounds => .OutOfBounds { message: "Metal operation out of bounds" }
+        .Failed { message } => .Failed { message: message.clone() }
+    }
+}
+
+fn err_from_resource(e: d3d12_resources.D3d12Error) -> ExtrasError {
+    match e {
+        .InvalidArg { message } | .InvalidPointer { message } => .InvalidArg { message: message.clone() }
+        .InvalidCall { message } => .InvalidCall { message: message.clone() }
+        .OutOfBounds { message } => .OutOfBounds { message: message.clone() }
+        .Overflow { message } => .Overflow { message: message.clone() }
+        .StaleHandle { kind, raw } => .StaleHandle { kind: kind.clone(), raw }
+        .OutOfMemory { message } => .OutOfMemory { message: message.clone() }
+        .Unsupported { message } | .NotImplemented { message } => .Unsupported { message: message.clone() }
+        _ => .Failed { message: e.message() }
+    }
+}
+
+fn err_from_pipeline(e: d3d12_pipeline.PipelineError) -> ExtrasError {
+    match e {
+        .InvalidArgument { message } | .InvalidHandle { message } | .RootSignature { message } =>
+            .InvalidArg { message: message.clone() }
+        .OutOfBounds { message } => .OutOfBounds { message: message.clone() }
+        .Overflow { message } => .Overflow { message: message.clone() }
+        .OutOfMemory { message } => .OutOfMemory { message: message.clone() }
+        .Unsupported { message } | .Unavailable { message } | .NotImplemented { message } =>
+            .Unsupported { message: message.clone() }
+        _ => .Failed { message: e.message() }
+    }
+}
+
+fn err_from_cmd(e: d3d12_cmdlist.CmdError) -> ExtrasError {
+    match e {
+        .InvalidArg { message } | .InvalidPointer { message } => .InvalidArg { message: message.clone() }
+        .InvalidCall { message } => .InvalidCall { message: message.clone() }
+        .OutOfBounds { message } => .OutOfBounds { message: message.clone() }
+        .Overflow { message } => .Overflow { message: message.clone() }
+        .StaleHandle { kind, raw } => .StaleHandle { kind: kind.clone(), raw }
+        .OutOfMemory { message } => .OutOfMemory { message: message.clone() }
+        .Unsupported { message } | .NotImplemented { message } => .Unsupported { message: message.clone() }
+        _ => .Failed { message: e.message() }
+    }
+}
+
+fn checked_add_u32(a: u32, b: u32, ctx: str) -> u32 fails { ExtrasError } {
+    try { port_bytes.checked_add_u32(a, b)? } catch { e => fail err_from_bytes(e, ctx) }
+}
+
+fn checked_mul_u32(a: u32, b: u32, ctx: str) -> u32 fails { ExtrasError } {
+    try { port_bytes.checked_mul_u32(a, b)? } catch { e => fail err_from_bytes(e, ctx) }
+}
+
+fn checked_add_u64(a: u64, b: u64, ctx: str) -> u64 fails { ExtrasError } {
+    try { port_bytes.checked_add_u64(a, b)? } catch { e => fail err_from_bytes(e, ctx) }
+}
+
+fn checked_mul_u64(a: u64, b: u64, ctx: str) -> u64 fails { ExtrasError } {
+    try { port_bytes.checked_mul_u64(a, b)? } catch { e => fail err_from_bytes(e, ctx) }
+}
+
+fn checked_range_u64(offset: u64, len: u64, total: u64, ctx: str) -> (u64, u64) fails { ExtrasError } {
+    try { port_bytes.checked_range(offset, len, total)? } catch { e => fail err_from_bytes(e, ctx) }
+}
+
+fn align_up_u64(v: u64, align: u64, ctx: str) -> u64 fails { ExtrasError } {
+    try { port_bytes.align_up_u64(v, align)? } catch { e => fail err_from_bytes(e, ctx) }
+}
+
+fn non_empty_label(label: str, fallback: str) -> str {
+    if label.is_empty() { fallback.clone() } else { label.clone() }
+}
+
+fn make_zero_vec(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        out.push(0u8)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Bridge capability inventory (live-backed vs missing `port_metal4` selectors)
+// ---------------------------------------------------------------------------
+
+/// Backing status of a bridge operation required by `d3d12_extras`.
+@derive(Copy, Eq, Hash, Show)
+pub enum BridgeStatus {
+    /// Directly backed by `port_metal4` v2 (and/or `d3d12-{resources,cmdlist}`).
+    Live
+    /// Absent from the current bridge; callers receive `ExtrasError.UnsupportedBridge`.
+    UnsupportedBridge
+}
+
+/// One entry in the `d3d12_extras` bridge-selector inventory.
+@derive(Eq, Show)
+pub struct BridgeSelector {
+    pub area: str
+    pub selector: str
+    pub status: BridgeStatus
+    pub detail: str
+}
+
+/// Return the exact list of live-backed and missing bridge selectors for
+/// `d3d12_extras` against `port_metal4` v2 (useful for planning `port-metal4` v3).
+pub fn bridge_selector_inventory() -> Vec<BridgeSelector> {
+    [
+        // --- Indirect execution ---
+        BridgeSelector { area: "indirect", selector: "port_metal4::RenderEncoder.draw_instanced", status: .Live, detail: "CPU-expanded ExecuteIndirect Draw via d3d12_cmdlist" }
+        BridgeSelector { area: "indirect", selector: "port_metal4::RenderEncoder.draw_indexed_instanced", status: .Live, detail: "CPU-expanded ExecuteIndirect DrawIndexed via d3d12_cmdlist" }
+        BridgeSelector { area: "indirect", selector: "port_metal4::ComputeEncoder.dispatch_threadgroups", status: .Live, detail: "CPU-expanded ExecuteIndirect Dispatch via d3d12_cmdlist" }
+        BridgeSelector { area: "indirect", selector: "port_metal4::ArgumentTable.set_address_stride", status: .Live, detail: "Per-command VBV updates during CPU-expanded ExecuteIndirect" }
+        BridgeSelector { area: "indirect", selector: "port_metal4::Buffer.read", status: .Live, detail: "Reads CPU-accessible argument and count buffers" }
+        BridgeSelector { area: "indirect", selector: "port_metal4::RenderEncoder.draw_primitives_indirect", status: .UnsupportedBridge, detail: "GPU-driven Draw from private MTLBuffer" }
+        BridgeSelector { area: "indirect", selector: "port_metal4::RenderEncoder.draw_indexed_primitives_indirect", status: .UnsupportedBridge, detail: "GPU-driven DrawIndexed from private MTLBuffer" }
+        BridgeSelector { area: "indirect", selector: "port_metal4::ComputeEncoder.dispatch_threadgroups_indirect", status: .UnsupportedBridge, detail: "GPU-driven Dispatch from private MTLBuffer" }
+        BridgeSelector { area: "indirect", selector: "port_metal4::IndirectCommandBuffer.new", status: .UnsupportedBridge, detail: "MTLIndirectCommandBuffer allocation" }
+        BridgeSelector { area: "indirect", selector: "port_metal4::IndirectCommandBuffer.reset_with_range", status: .UnsupportedBridge, detail: "MTLIndirectCommandBuffer range reset" }
+        BridgeSelector { area: "indirect", selector: "port_metal4::RenderEncoder.execute_commands_in_buffer", status: .UnsupportedBridge, detail: "Render-encoder ICB execution" }
+        BridgeSelector { area: "indirect", selector: "port_metal4::ComputeEncoder.execute_commands_in_buffer", status: .UnsupportedBridge, detail: "Compute-encoder ICB execution" }
+        // --- Queries ---
+        BridgeSelector { area: "query", selector: "port_metal4::Device.timestamp_frequency", status: .Live, detail: "GPU timestamp frequency in Hz" }
+        BridgeSelector { area: "query", selector: "port_metal4::RenderPassDesc.visibility_result_buf", status: .Live, detail: "MTL4RenderPassDescriptor.visibilityResultBuffer" }
+        BridgeSelector { area: "query", selector: "port_metal4::RenderEncoder.set_visibility_mode", status: .Live, detail: "Counting and boolean occlusion queries on MTL4RenderCommandEncoder" }
+        BridgeSelector { area: "query", selector: "port_metal4::ComputeEncoder.copy_buffer", status: .Live, detail: "Occlusion query resolve copy" }
+        BridgeSelector { area: "query", selector: "port_metal4::ComputeEncoder.fill_buffer", status: .Live, detail: "Occlusion query slot reset" }
+        BridgeSelector { area: "query", selector: "port_metal4::ComputeEncoder.dispatch_threads", status: .Live, detail: "GPU 0/1 normalization for BinaryOcclusion resolves" }
+        BridgeSelector { area: "query", selector: "d3d12_cmdlist::RenderPass.visibility_result_buf", status: .UnsupportedBridge, detail: "CmdListId render pass does not yet attach visibility_result_buf; use RenderEncoder path" }
+        BridgeSelector { area: "query", selector: "port_metal4::CounterHeap.new", status: .UnsupportedBridge, detail: "MTL4CounterHeap allocation for timestamp queries" }
+        BridgeSelector { area: "query", selector: "port_metal4::CommandBuffer.write_timestamp", status: .UnsupportedBridge, detail: "Command-buffer GPU timestamp write" }
+        BridgeSelector { area: "query", selector: "port_metal4::CommandEncoder.write_timestamp", status: .UnsupportedBridge, detail: "Encoder-granularity GPU timestamp write" }
+        BridgeSelector { area: "query", selector: "port_metal4::CommandBuffer.resolve_counter_heap", status: .UnsupportedBridge, detail: "GPU-side MTL4CounterHeap resolve to buffer" }
+        BridgeSelector { area: "query", selector: "port_metal4::CounterHeap.resolve_range_cpu", status: .UnsupportedBridge, detail: "CPU-side MTL4CounterHeap range resolve" }
+        BridgeSelector { area: "query", selector: "port_metal4::CounterHeap.pipeline_statistics", status: .UnsupportedBridge, detail: "Hardware pipeline-statistics counters" }
+        // --- DXR 1.1 ---
+        BridgeSelector { area: "rt", selector: "port_metal4::Device.supports_raytracing", status: .UnsupportedBridge, detail: "MTLDevice.supportsRaytracing probe" }
+        BridgeSelector { area: "rt", selector: "port_metal4::Device.supports_raytracing_from_render", status: .UnsupportedBridge, detail: "MTLDevice.supportsRaytracingFromRender probe" }
+        BridgeSelector { area: "rt", selector: "port_metal4::Device.acceleration_structure_sizes", status: .UnsupportedBridge, detail: "MTLDevice accelerationStructureSizesWithDescriptor" }
+        BridgeSelector { area: "rt", selector: "port_metal4::AccelerationStructure.new", status: .UnsupportedBridge, detail: "MTLAccelerationStructure allocation" }
+        BridgeSelector { area: "rt", selector: "port_metal4::ComputeEncoder.build_acceleration_structure", status: .UnsupportedBridge, detail: "MTL4ComputeCommandEncoder buildAccelerationStructure" }
+        BridgeSelector { area: "rt", selector: "port_metal4::ComputeEncoder.refit_acceleration_structure", status: .UnsupportedBridge, detail: "MTL4ComputeCommandEncoder refitAccelerationStructure" }
+        BridgeSelector { area: "rt", selector: "port_metal4::ComputeEncoder.copy_acceleration_structure", status: .UnsupportedBridge, detail: "MTL4ComputeCommandEncoder copyAccelerationStructure" }
+        BridgeSelector { area: "rt", selector: "port_metal4::ComputeEncoder.write_compacted_acceleration_structure_size", status: .UnsupportedBridge, detail: "Compacted AS postbuild size write" }
+        BridgeSelector { area: "rt", selector: "port_metal4::VisibleFunctionTable.new", status: .UnsupportedBridge, detail: "MTLVisibleFunctionTable allocation" }
+        BridgeSelector { area: "rt", selector: "port_metal4::IntersectionFunctionTable.new", status: .UnsupportedBridge, detail: "MTLIntersectionFunctionTable allocation" }
+        BridgeSelector { area: "rt", selector: "port_metal4::ComputeEncoder.dispatch_rays", status: .UnsupportedBridge, detail: "DispatchRays traversal and function-table execution" }
+        // --- Mesh / Amplification ---
+        BridgeSelector { area: "mesh", selector: "port_metal4::MeshRenderPipeline.new", status: .UnsupportedBridge, detail: "MTL4MeshRenderPipelineDescriptor compilation" }
+        BridgeSelector { area: "mesh", selector: "port_metal4::RenderEncoder.draw_mesh_threadgroups", status: .UnsupportedBridge, detail: "MTL4RenderCommandEncoder drawMeshThreadgroups" }
+        BridgeSelector { area: "mesh", selector: "port_metal4::RenderEncoder.draw_mesh_threadgroups_indirect", status: .UnsupportedBridge, detail: "Indirect drawMeshThreadgroupsWithIndirectBuffer" }
+        // --- MetalFX ---
+        BridgeSelector { area: "metalfx", selector: "port_metal4::supports_spatial_scaler", status: .Live, detail: "MTL4FXSpatialScaler device support probe" }
+        BridgeSelector { area: "metalfx", selector: "port_metal4::SpatialScaler.new", status: .Live, detail: "MTL4FXSpatialScaler creation via d3d12_resources" }
+        BridgeSelector { area: "metalfx", selector: "port_metal4::SpatialScaler.encode", status: .Live, detail: "MTL4FXSpatialScaler encoding via d3d12_cmdlist" }
+        BridgeSelector { area: "metalfx", selector: "port_metal4::supports_temporal_scaler", status: .UnsupportedBridge, detail: "MTL4FXTemporalScaler support probe" }
+        BridgeSelector { area: "metalfx", selector: "port_metal4::TemporalScaler.new", status: .UnsupportedBridge, detail: "MTL4FXTemporalScaler creation" }
+        BridgeSelector { area: "metalfx", selector: "port_metal4::TemporalScaler.encode", status: .UnsupportedBridge, detail: "MTL4FXTemporalScaler encoding" }
+        BridgeSelector { area: "metalfx", selector: "port_metal4::supports_temporal_denoised_scaler", status: .UnsupportedBridge, detail: "MTL4FXTemporalDenoisedScaler support probe" }
+        BridgeSelector { area: "metalfx", selector: "port_metal4::TemporalDenoisedScaler.new", status: .UnsupportedBridge, detail: "MTL4FXTemporalDenoisedScaler creation" }
+        BridgeSelector { area: "metalfx", selector: "port_metal4::TemporalDenoisedScaler.encode", status: .UnsupportedBridge, detail: "MTL4FXTemporalDenoisedScaler encoding" }
+        BridgeSelector { area: "metalfx", selector: "port_metal4::supports_frame_interpolator", status: .UnsupportedBridge, detail: "MTL4FXFrameInterpolator support probe" }
+        BridgeSelector { area: "metalfx", selector: "port_metal4::FrameInterpolator.new", status: .UnsupportedBridge, detail: "MTL4FXFrameInterpolator creation" }
+        BridgeSelector { area: "metalfx", selector: "port_metal4::FrameInterpolator.encode", status: .UnsupportedBridge, detail: "MTL4FXFrameInterpolator encoding" }
+    ]
+}
