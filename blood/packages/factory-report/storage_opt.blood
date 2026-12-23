@@ -1,0 +1,857 @@
+/// Read-only directory size & `.bk2` / duplicate-asset / cache / DDS mip-cap
+/// storage estimator (`factory_report`).
+///
+/// Mirrors the read-only estimation rules of `crates/port-factory/src/storage_opt.rs`
+/// and `storage_opt/estimate.rs` without ever rewriting, deleting, or transcoding
+/// files on disk. Uses `std.sys.Fs.lstat` and `.ReadNonBlockNoFollow` throughout so
+/// symlinks (including escaping links and self-loops) are never followed, bounds
+/// walk depth and total entries, and keeps unmeasured `.bk2` transcode savings at
+/// zero unless the caller explicitly configures `bink_savings_pct`.
+namespace factory_report
+
+/// Default per-file byte limit for full-file `hash128` duplicate detection (4 MiB).
+pub const DEFAULT_MAX_DUPLICATE_HASH_BYTES: u64 = 4u64 << 20
+
+/// Default maximum candidate entries retained in `StorageEstimate.candidates`.
+pub const DEFAULT_MAX_STORAGE_CANDIDATES: u64 = 256
+
+/// Preset storage estimation profile (mirrors `storage_opt::StorageOptProfile`).
+@derive(Copy, Eq, Hash, Show)
+pub enum StorageOptProfile {
+    None
+    Lossless
+    High
+    Compact
+}
+
+/// Parse a `StorageOptProfile` from an ASCII case-insensitive string.
+pub fn StorageOptProfile.parse(raw: str) -> Option<StorageOptProfile> {
+    let t = port_manifest.to_ascii_lower(trim_ascii_str(raw))
+    if t == "none" || t == "off" || t == "false" || t == "full" { return .Some(.None) }
+    if t == "lossless" || t == "trim" { return .Some(.Lossless) }
+    if t == "high" || t == "balanced" || t == "2k" { return .Some(.High) }
+    if t == "compact" || t == "mobile" || t == "1k" { return .Some(.Compact) }
+    .None
+}
+
+/// Return the canonical lowercase wire label for `p`.
+pub fn StorageOptProfile.as_str(p: StorageOptProfile) -> str {
+    match p {
+        .None => "none"
+        .Lossless => "lossless"
+        .High => "high"
+        .Compact => "compact"
+    }
+}
+
+/// Options controlling `estimate_storage`.
+@derive(Eq, Show)
+pub struct StorageEstimateOptions {
+    pub profile: StorageOptProfile = .None
+    pub max_depth: u64 = DEFAULT_MAX_WALK_DEPTH
+    pub max_entries: u64 = DEFAULT_MAX_WALK_ENTRIES
+    pub max_tex_dim: u32 = 0
+    pub strip_unused_dlls: bool = false
+    pub keep_lang: Option<str> = .None
+    pub detect_duplicates: bool = true
+    pub max_duplicate_hash_bytes: u64 = DEFAULT_MAX_DUPLICATE_HASH_BYTES
+    pub max_candidates: u64 = DEFAULT_MAX_STORAGE_CANDIDATES
+    /// Optional assumed percentage (`0..=95`) of `.bk2` bytes saved by HEVC transcoding.
+    /// Defaults to `0` (unmeasured conversion savings are never fabricated).
+    pub bink_savings_pct: u8 = 0
+}
+
+/// Construct default options matching `profile`.
+pub fn StorageEstimateOptions.from_profile(profile: StorageOptProfile) -> StorageEstimateOptions {
+    match profile {
+        .None => StorageEstimateOptions { profile }
+        .Lossless => StorageEstimateOptions {
+            profile
+            strip_unused_dlls: true
+            keep_lang: .Some("en")
+        }
+        .High => StorageEstimateOptions {
+            profile
+            max_tex_dim: 2048
+            strip_unused_dlls: true
+            keep_lang: .Some("en")
+        }
+        .Compact => StorageEstimateOptions {
+            profile
+            max_tex_dim: 1024
+            strip_unused_dlls: true
+            keep_lang: .Some("en")
+        }
+    }
+}
+
+/// Classification of a single `StorageCandidate`.
+@derive(Copy, Eq, Hash, Show)
+pub enum CandidateKind {
+    BinkVideo
+    DuplicateAsset
+    CacheFile
+    DdsMipCap
+    UnusedDll
+    RedistInstaller
+    UnusedLocale
+    OpaqueArchive
+}
+
+/// Return the canonical lowercase wire label for `k`.
+pub fn CandidateKind.as_str(k: CandidateKind) -> str {
+    match k {
+        .BinkVideo => "bink_video"
+        .DuplicateAsset => "duplicate_asset"
+        .CacheFile => "cache_file"
+        .DdsMipCap => "dds_mip_cap"
+        .UnusedDll => "unused_dll"
+        .RedistInstaller => "redist_installer"
+        .UnusedLocale => "unused_locale"
+        .OpaqueArchive => "opaque_archive"
+    }
+}
+
+/// One discovered storage optimization or reclaim candidate.
+@derive(Eq, Show)
+pub struct StorageCandidate {
+    pub kind: CandidateKind
+    pub rel_path: str
+    pub size_bytes: u64
+    pub estimated_savings_bytes: u64
+    pub reason: str
+}
+
+/// Pure result of planning lossless top-mip slicing on a 2D DDS header.
+@derive(Copy, Eq, Show)
+pub struct DdsMipPlan {
+    pub orig_width: u32
+    pub orig_height: u32
+    pub new_width: u32
+    pub new_height: u32
+    pub orig_mips: u32
+    pub new_mips: u32
+    pub mips_dropped: u32
+    pub bytes_dropped: u64
+}
+
+/// Read-only storage estimation summary for a directory tree.
+///
+/// Invariant: `total_bytes == bink_bytes + cache_bytes + other_bytes` (modulo
+/// `u64` saturation) and `estimated_savings_bytes <= total_bytes`.
+@derive(Eq, Show)
+pub struct StorageEstimate {
+    pub root: str
+    pub total_bytes: u64
+    pub bink_bytes: u64
+    pub bink_count: u64
+    pub cache_bytes: u64
+    pub cache_count: u64
+    pub duplicate_bytes: u64
+    pub duplicate_count: u64
+    pub dds_savings_bytes: u64
+    pub stripped_dll_bytes: u64
+    pub other_bytes: u64
+    pub file_count: u64
+    pub dir_count: u64
+    pub symlinks_skipped: u64
+    pub depth_limited_dirs: u64
+    pub pe_virtual_image_bytes: u64
+    pub truncated: bool
+    pub estimated_savings_bytes: u64
+    pub candidates: Vec<StorageCandidate>
+    pub notes: Vec<str>
+}
+
+// ---------------------------------------------------------------------------
+// Pure file & header classifiers
+// ---------------------------------------------------------------------------
+
+/// True when `header` starts with a Bink 2 (`KB2a`..`KB2z`) fourCC.
+pub fn is_bink2_header(header: [u8]) -> bool {
+    header.len() >= 4
+        && header[0] == 'K'
+        && header[1] == 'B'
+        && header[2] == '2'
+        && header[3] >= 'a'
+        && header[3] <= 'z'
+}
+
+/// True when `header` is already a `KB2v` hardware-HEVC Bink 2 stream.
+pub fn is_bink2_hevc_header(header: [u8]) -> bool {
+    header.len() >= 4
+        && header[0] == 'K'
+        && header[1] == 'B'
+        && header[2] == '2'
+        && header[3] == 'v'
+}
+
+/// True when `ext` (lowercased, without leading dot) is a known packed archive container.
+pub fn is_opaque_archive_ext(ext: str) -> bool {
+    ext == "pak"
+        || ext == "ucas"
+        || ext == "utoc"
+        || ext == "assets"
+        || ext == "vpk"
+        || ext == "rmdblob"
+        || ext == "rmdtoc"
+        || ext == "ba2"
+        || ext == "bsa"
+        || ext == "bundle"
+        || ext == "pck"
+        || ext == "arc"
+        || ext == "zip"
+        || ext == "cpk"
+}
+
+/// True when `rel_path` / `ext` identifies a derived translator or runtime cache file.
+pub fn is_cache_file(rel_path: str, ext: str) -> bool {
+    if ext == "aw2s" || ext == "aw2e" || ext == "aot" || ext == "pcmap" || ext == "tmp" || ext == "cache" {
+        return true
+    }
+    let parts = split_byte_str(rel_path, '/')
+    if parts.len() > 1 {
+        for i in 0u64..(parts.len() - 1) {
+            let seg = port_manifest.to_ascii_lower(parts[i])
+            if seg == "shadercache"
+                || seg == "shader_cache"
+                || seg == "psocache"
+                || seg == "pso_cache"
+                || seg == "aotcache"
+                || seg == "aot_cache"
+                || seg == "cache"
+                || seg == "caches"
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// True when `rel_path` is a Windows redistributable installer safe to omit on macOS/iOS.
+pub fn is_macos_installer(rel_path: str) -> bool {
+    let base = port_manifest.to_ascii_lower(path_basename(rel_path))
+    if base == "vc_redist.x64.exe"
+        || base == "vc_redist.x86.exe"
+        || base == "vcredist_x64.exe"
+        || base == "vcredist_x86.exe"
+        || base == "dxsetup.exe"
+    {
+        return true
+    }
+    let parts = split_byte_str(rel_path, '/')
+    let in_redist = for i in 0u64..parts.len() {
+        if std.text.eq_ignore_ascii_case(parts[i], "_CommonRedist") {
+            break true
+        }
+    } else {
+        false
+    }
+    if !in_redist { return false }
+    let ext = path_extension_lower(rel_path)
+    ext == "exe" || ext == "msi" || ext == "msu" || ext == "cab" || ext == "msp"
+}
+
+priv fn lang_primary_subtag(raw: str) -> str {
+    let b: [u8] = raw
+    let end: u64 = 0
+    while end < b.len() && b[end] != '-' && b[end] != '_' {
+        end += 1
+    }
+    port_manifest.to_ascii_lower(safe_bytes_to_str(b, 0, end) ?? "")
+}
+
+priv fn is_pruned_locale_file(rel_path: str, ext: str, keep_lang: str) -> bool {
+    if ext != "locres" && ext != "mo" { return false }
+    let want = lang_primary_subtag(keep_lang)
+    if want.is_empty() { return false }
+    let parts = split_byte_str(rel_path, '/')
+    if parts.len() < 3 { return false }
+    for i in 0u64..(parts.len() - 2) {
+        if std.text.eq_ignore_ascii_case(parts[i], "localization")
+            || std.text.eq_ignore_ascii_case(parts[i], "locale")
+        {
+            let code = lang_primary_subtag(parts[i + 1])
+            let cb: [u8] = code
+            if cb.len() == 2 && is_ascii_alpha(cb[0]) && is_ascii_alpha(cb[1]) {
+                return code != want
+            }
+        }
+    }
+    false
+}
+
+priv fn is_protected_compressor_dll(lower_name: str) -> bool {
+    lower_name.ends_with(".dll")
+        && (lower_name.starts_with("oo2core_") || lower_name.contains("zstd") || lower_name.contains("lz4"))
+}
+
+priv fn dds_format_metrics(bytes: [u8]) -> Option<(u64, bool, u64)> {
+    if bytes.len() < 128 || !shader_types.slice_eq(bytes[0..4], b"DDS ") {
+        return .None
+    }
+    let .Ok(pf_flags) = try port_bytes.read_u32_le(bytes, 80) else { return .None }
+    let .Ok(rgb_bits) = try port_bytes.read_u32_le(bytes, 88) else { return .None }
+    let fourcc = bytes[84..88]
+    if (pf_flags & 0x4u32) != 0u32 {
+        if shader_types.slice_eq(fourcc, b"DX10") {
+            if bytes.len() < 148 { return .None }
+            let .Ok(dxgi) = try port_bytes.read_u32_le(bytes, 128) else { return .None }
+            let .Ok(rdim) = try port_bytes.read_u32_le(bytes, 132) else { return .None }
+            let .Ok(misc) = try port_bytes.read_u32_le(bytes, 136) else { return .None }
+            let .Ok(arr) = try port_bytes.read_u32_le(bytes, 140) else { return .None }
+            if rdim != 3u32 || (misc & 0x4u32) != 0u32 || arr != 1u32 {
+                return .None
+            }
+            if dxgi == 70 || dxgi == 71 || dxgi == 72 || dxgi == 79 || dxgi == 80 || dxgi == 81 {
+                return .Some((148, true, 8))
+            }
+            if (dxgi >= 73 && dxgi <= 78) || (dxgi >= 82 && dxgi <= 84) || (dxgi >= 94 && dxgi <= 99) {
+                return .Some((148, true, 16))
+            }
+            if dxgi >= 60 && dxgi <= 65 { return .Some((148, false, 1)) }
+            if dxgi >= 48 && dxgi <= 59 { return .Some((148, false, 2)) }
+            if (dxgi >= 23 && dxgi <= 43) || dxgi == 87 || dxgi == 88 || dxgi == 90 || dxgi == 91 || dxgi == 93 {
+                return .Some((148, false, 4))
+            }
+            if dxgi >= 9 && dxgi <= 14 { return .Some((148, false, 8)) }
+            if dxgi >= 1 && dxgi <= 4 { return .Some((148, false, 16)) }
+            return .None
+        }
+        if shader_types.slice_eq(fourcc, b"DXT1")
+            || shader_types.slice_eq(fourcc, b"BC4U")
+            || shader_types.slice_eq(fourcc, b"BC4S")
+            || shader_types.slice_eq(fourcc, b"ATI1")
+        {
+            return .Some((128, true, 8))
+        }
+        if shader_types.slice_eq(fourcc, b"DXT2")
+            || shader_types.slice_eq(fourcc, b"DXT3")
+            || shader_types.slice_eq(fourcc, b"DXT4")
+            || shader_types.slice_eq(fourcc, b"DXT5")
+            || shader_types.slice_eq(fourcc, b"BC5U")
+            || shader_types.slice_eq(fourcc, b"BC5S")
+            || shader_types.slice_eq(fourcc, b"ATI2")
+        {
+            return .Some((128, true, 16))
+        }
+        return .None
+    }
+    if rgb_bits >= 8u32 && rgb_bits <= 128u32 && (rgb_bits % 8u32) == 0u32 {
+        return .Some((128, false, (rgb_bits / 8u32).to_u64()))
+    }
+    .None
+}
+
+priv fn checked_mip_bytes(w: u32, h: u32, is_bc: bool, bpe: u64) -> Option<u64> {
+    if is_bc {
+        let bw = ((w.to_u64() + 3) / 4)
+        let bh = ((h.to_u64() + 3) / 4)
+        let bw1 = if bw == 0 { 1 } else { bw }
+        let bh1 = if bh == 0 { 1 } else { bh }
+        let .Ok(blocks) = try port_bytes.checked_mul_u64(bw1, bh1) else { return .None }
+        (try port_bytes.checked_mul_u64(blocks, bpe)).ok()
+    } else {
+        let .Ok(pitch) = try port_bytes.checked_mul_u64(w.to_u64(), bpe) else { return .None }
+        (try port_bytes.checked_mul_u64(pitch, h.to_u64())).ok()
+    }
+}
+
+/// Purely compute how many top mip levels and bytes can be dropped losslessly
+/// from a standard single-slice 2D DDS texture (DX10 or legacy DXT/RGB) to keep
+/// `max(width, height) <= max_dim`. Uses checked `u64` arithmetic via `port_bytes`.
+pub fn plan_dds_mip_cap(header: [u8], file_len: u64, max_dim: u32) -> Option<DdsMipPlan> {
+    if max_dim == 0u32 || header.len() < 128 || !shader_types.slice_eq(header[0..4], b"DDS ") {
+        return .None
+    }
+    let .Ok(orig_height) = try port_bytes.read_u32_le(header, 12) else { return .None }
+    let .Ok(orig_width) = try port_bytes.read_u32_le(header, 16) else { return .None }
+    let .Ok(depth) = try port_bytes.read_u32_le(header, 24) else { return .None }
+    let .Ok(orig_mips) = try port_bytes.read_u32_le(header, 28) else { return .None }
+    let .Ok(caps2) = try port_bytes.read_u32_le(header, 112) else { return .None }
+    let orig_max = if orig_width >= orig_height { orig_width } else { orig_height }
+    if orig_mips <= 1u32 || orig_width == 0u32 || orig_height == 0u32 || orig_max <= max_dim {
+        return .None
+    }
+    if (caps2 & 0x200u32) != 0u32 || (caps2 & 0x20_0000u32) != 0u32 || depth > 1u32 {
+        return .None
+    }
+    let .Some((hdr_len, is_bc, bpe)) = dds_format_metrics(header) else { return .None }
+    if file_len < hdr_len { return .None }
+    let payload_len = file_len - hdr_len
+
+    let w = orig_width
+    let h = orig_height
+    let rem_mips = orig_mips
+    let mips_dropped: u32 = 0
+    let bytes_dropped: u64 = 0
+
+    while (if w >= h { w } else { h }) > max_dim && rem_mips > 1u32 {
+        let next_w = if w / 2u32 == 0u32 { 1u32 } else { w / 2u32 }
+        let next_h = if h / 2u32 == 0u32 { 1u32 } else { h / 2u32 }
+        if is_bc && (next_w < 4u32 || next_h < 4u32) {
+            break
+        }
+        let .Some(mip_sz) = checked_mip_bytes(w, h, is_bc, bpe) else { return .None }
+        let .Ok(next_dropped) = try port_bytes.checked_add_u64(bytes_dropped, mip_sz) else { return .None }
+        bytes_dropped = next_dropped
+        w = next_w
+        h = next_h
+        rem_mips -= 1u32
+        mips_dropped += 1u32
+    }
+    if mips_dropped == 0u32 || bytes_dropped == 0 {
+        return .None
+    }
+    let .Some(new_top_sz) = checked_mip_bytes(w, h, is_bc, bpe) else { return .None }
+    let .Ok(needed) = try port_bytes.checked_add_u64(bytes_dropped, new_top_sz) else { return .None }
+    if needed > payload_len {
+        return .None
+    }
+    .Some(DdsMipPlan {
+        orig_width
+        orig_height
+        new_width: w
+        new_height: h
+        orig_mips
+        new_mips: rem_mips
+        mips_dropped
+        bytes_dropped
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Directory walker & duplicate estimator (strictly read-only, no-follow)
+// ---------------------------------------------------------------------------
+
+priv struct WalkItem {
+    full: str
+    rel: str
+    depth: u64
+}
+
+priv struct DupEntry {
+    full: str
+    rel: str
+}
+
+priv struct SizeBucket {
+    size: u64
+    files: Vec<DupEntry>
+}
+
+priv fn sort_candidates(mut cands: Vec<StorageCandidate>) {
+    cands.sort_by { a, b =>
+        cmp_u64_desc(a.estimated_savings_bytes, b.estimated_savings_bytes)
+            .then(cmp_u64_desc(a.size_bytes, b.size_bytes))
+            .then(std.text.cmp(a.rel_path, b.rel_path))
+    }
+}
+
+priv fn bink_estimated_savings(size: u64, pct_raw: u8) -> u64 {
+    let pct: u64 = if pct_raw > 95u8 { 95u64 } else { pct_raw.to_u64() }
+    if pct == 0 || size == 0 { return 0 }
+    // Avoid overflow on huge `size` by dividing first when near `u64::MAX`.
+    if size <= std.u64.MAX / pct {
+        (size * pct) / 100
+    } else {
+        (size / 100) * pct
+    }
+}
+
+/// Walk `root` read-only without following symlinks (bounded by `opts.max_depth`
+/// and `opts.max_entries`) and compute a `StorageEstimate`.
+///
+/// Optionally pass a `routing` table and `keep_dlls` set derived from `game.toml`
+/// when `opts.strip_unused_dlls` is enabled.
+pub fn estimate_storage_with_routing(
+    root: str,
+    opts: StorageEstimateOptions,
+    routing: port_manifest.dll_map.DllRoutingTable,
+    keep_dlls: Set<str>,
+) -> StorageEstimate needs { std.sys.Fs } fails { ReportError } {
+    let clean_root = sanitize_read_path(root)?
+    let root_st = match lstat_nofollow(clean_root) {
+        .Some(s) => s
+        .None => fail .NotFound { path: clean_root }
+    }
+    if root_st.kind is .Symlink {
+        fail .SymlinkRejected { path: clean_root }
+    }
+    if !(root_st.kind is .Dir) {
+        fail .InvalidPath { path: clean_root, reason: "expected a directory" }
+    }
+
+    let est = StorageEstimate {
+        root: clean_root.clone()
+        total_bytes: 0
+        bink_bytes: 0
+        bink_count: 0
+        cache_bytes: 0
+        cache_count: 0
+        duplicate_bytes: 0
+        duplicate_count: 0
+        dds_savings_bytes: 0
+        stripped_dll_bytes: 0
+        other_bytes: 0
+        file_count: 0
+        dir_count: 0
+        symlinks_skipped: 0
+        depth_limited_dirs: 0
+        pe_virtual_image_bytes: 0
+        truncated: false
+        estimated_savings_bytes: 0
+        candidates: []
+        notes: []
+    }
+
+    let stack: Vec<WalkItem> = [WalkItem { full: clean_root, rel: "", depth: 0 }]
+    let visited: u64 = 0
+    let bucket_idx: Map<u64, u64> = Map.new()
+    let buckets: Vec<SizeBucket> = []
+
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let cur_full = stack[last].full.clone()
+        let cur_rel = stack[last].rel.clone()
+        let cur_depth = stack[last].depth
+        stack.truncate(last)
+
+        let entries = match (try std.sys.Fs.list(cur_full)) {
+            .Ok(es) => es
+            .Err(e) => {
+                if est.notes.len() < 32 {
+                    est.notes.push("skipped unreadable dir '$cur_full': ${shader_cache.io_kind_str(e.kind)}")
+                }
+                continue
+            }
+        }
+        // Sort descending so LIFO pop visits children in ascending lexicographical order.
+        let names: Vec<str> = Vec.with_capacity(entries.len())
+        for i in 0u64..entries.len() {
+            names.push(entries[i].name.clone())
+        }
+        names.sort_by { a, b => std.text.cmp(b, a) }
+
+        for i in 0u64..names.len() {
+            if visited >= opts.max_entries {
+                est.truncated = true
+                break
+            }
+            let name = names[i]
+            if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") || has_control_or_nul(name) {
+                continue
+            }
+            visited += 1
+            let child_full = shader_types.join_path(cur_full, name)
+            let child_rel = join_rel_path(cur_rel, name)
+            let .Some(st) = lstat_nofollow(child_full) else {
+                if est.notes.len() < 32 {
+                    est.notes.push("skipped unstatable entry: $child_rel")
+                }
+                continue
+            }
+            if st.kind is .Symlink {
+                est.symlinks_skipped += 1
+                continue
+            }
+            if st.kind is .Dir {
+                est.dir_count += 1
+                if cur_depth >= opts.max_depth {
+                    est.depth_limited_dirs += 1
+                    if est.notes.len() < 32 {
+                        est.notes.push("depth limit (${opts.max_depth}) reached at: $child_rel")
+                    }
+                } else {
+                    stack.push(WalkItem { full: child_full, rel: child_rel, depth: cur_depth + 1 })
+                }
+                continue
+            }
+            if !(st.kind is .File) {
+                continue
+            }
+            est.file_count += 1
+            let size = st.len
+            est.total_bytes = factory_json.sat_add_u64(est.total_bytes, size)
+            let ext = path_extension_lower(name)
+            let lower_name = port_manifest.to_ascii_lower(name)
+
+            if ext == "bk2" {
+                est.bink_count += 1
+                est.bink_bytes = factory_json.sat_add_u64(est.bink_bytes, size)
+                let hdr = read_prefix_nofollow(child_full, 4)
+                let already_hevc = is_bink2_hevc_header(hdr)
+                let savings = if already_hevc { 0 } else { bink_estimated_savings(size, opts.bink_savings_pct) }
+                if savings > 0 {
+                    est.estimated_savings_bytes = factory_json.sat_add_u64(est.estimated_savings_bytes, savings)
+                }
+                let reason = if already_hevc {
+                    "already KB2v hardware-HEVC"
+                } else if is_bink2_header(hdr) {
+                    if savings > 0 { "Bink 2 video (assumed ${opts.bink_savings_pct}% HEVC savings)" } else { "Bink 2 video candidate for HEVC transcode (unmeasured)" }
+                } else {
+                    "unrecognized .bk2 header"
+                }
+                est.candidates.push(StorageCandidate {
+                    kind: .BinkVideo
+                    rel_path: child_rel
+                    size_bytes: size
+                    estimated_savings_bytes: savings
+                    reason
+                })
+                continue
+            }
+
+            if is_cache_file(child_rel, ext) {
+                est.cache_count += 1
+                est.cache_bytes = factory_json.sat_add_u64(est.cache_bytes, size)
+                est.estimated_savings_bytes = factory_json.sat_add_u64(est.estimated_savings_bytes, size)
+                est.candidates.push(StorageCandidate {
+                    kind: .CacheFile
+                    rel_path: child_rel
+                    size_bytes: size
+                    estimated_savings_bytes: size
+                    reason: "derived cache artifact (reclaimable)"
+                })
+                continue
+            }
+
+            est.other_bytes = factory_json.sat_add_u64(est.other_bytes, size)
+            let eligible_for_dup = true
+
+            if opts.strip_unused_dlls && is_macos_installer(child_rel) {
+                est.stripped_dll_bytes = factory_json.sat_add_u64(est.stripped_dll_bytes, size)
+                est.estimated_savings_bytes = factory_json.sat_add_u64(est.estimated_savings_bytes, size)
+                est.candidates.push(StorageCandidate {
+                    kind: .RedistInstaller
+                    rel_path: child_rel.clone()
+                    size_bytes: size
+                    estimated_savings_bytes: size
+                    reason: "Windows redistributable installer"
+                })
+                eligible_for_dup = false
+            } else if opts.strip_unused_dlls
+                && ext == "dll"
+                && !is_protected_compressor_dll(lower_name)
+                && !keep_dlls.contains(lower_name)
+                && routing.should_strip_pc_dll(name, keep_dlls)
+            {
+                est.stripped_dll_bytes = factory_json.sat_add_u64(est.stripped_dll_bytes, size)
+                est.estimated_savings_bytes = factory_json.sat_add_u64(est.estimated_savings_bytes, size)
+                est.candidates.push(StorageCandidate {
+                    kind: .UnusedDll
+                    rel_path: child_rel.clone()
+                    size_bytes: size
+                    estimated_savings_bytes: size
+                    reason: "unused or builtin-overridden PC DLL"
+                })
+                eligible_for_dup = false
+            } else if opts.keep_lang is .Some(kl) && is_pruned_locale_file(child_rel, ext, kl) {
+                est.estimated_savings_bytes = factory_json.sat_add_u64(est.estimated_savings_bytes, size)
+                est.candidates.push(StorageCandidate {
+                    kind: .UnusedLocale
+                    rel_path: child_rel.clone()
+                    size_bytes: size
+                    estimated_savings_bytes: size
+                    reason: "locale file outside keep_lang=$kl"
+                })
+                eligible_for_dup = false
+            } else if ext == "dds" && opts.max_tex_dim > 0u32 {
+                let hdr = read_prefix_nofollow(child_full, 148)
+                if plan_dds_mip_cap(hdr, size, opts.max_tex_dim) is .Some(plan) {
+                    est.dds_savings_bytes = factory_json.sat_add_u64(est.dds_savings_bytes, plan.bytes_dropped)
+                    est.estimated_savings_bytes = factory_json.sat_add_u64(est.estimated_savings_bytes, plan.bytes_dropped)
+                    est.candidates.push(StorageCandidate {
+                        kind: .DdsMipCap
+                        rel_path: child_rel.clone()
+                        size_bytes: size
+                        estimated_savings_bytes: plan.bytes_dropped
+                        reason: "DDS ${plan.orig_width}x${plan.orig_height} -> ${plan.new_width}x${plan.new_height} (drop ${plan.mips_dropped} mip)"
+                    })
+                    eligible_for_dup = false
+                }
+            } else if is_opaque_archive_ext(ext) {
+                est.candidates.push(StorageCandidate {
+                    kind: .OpaqueArchive
+                    rel_path: child_rel.clone()
+                    size_bytes: size
+                    estimated_savings_bytes: 0
+                    reason: "packed archive (not unpacked; unmeasured)"
+                })
+            }
+
+            if (ext == "exe" || ext == "dll") && eligible_for_dup {
+                if port_manifest.plugins.probe_x64_pe_file(child_full) is .Some(pe) {
+                    est.pe_virtual_image_bytes = factory_json.sat_add_u64(est.pe_virtual_image_bytes, pe.size_of_image.to_u64())
+                }
+            }
+
+            if opts.detect_duplicates && eligible_for_dup && size > 0 && size <= opts.max_duplicate_hash_bytes {
+                match bucket_idx.get_cloned(size) {
+                    .Some(slot) => buckets[slot].files.push(DupEntry { full: child_full, rel: child_rel })
+                    .None => {
+                        let slot = buckets.len()
+                        buckets.push(SizeBucket { size, files: [DupEntry { full: child_full, rel: child_rel }] })
+                        bucket_idx.insert(size, slot)
+                    }
+                }
+            }
+        }
+        if est.truncated {
+            break
+        }
+    }
+
+    if est.truncated && est.notes.len() < 32 {
+        est.notes.push("entry limit (${opts.max_entries}) reached; totals are partial")
+    }
+
+    // Duplicate-asset detection across equal-size buckets using 128-bit `shader_types.hash128`.
+    for bi in 0u64..buckets.len() {
+        let bsize = buckets[bi].size
+        if buckets[bi].files.len() < 2 { continue }
+        buckets[bi].files.sort_by { a, b => std.text.cmp(a.rel, b.rel) }
+        let seen_first: Map<shader_types.Hash128, str> = Map.new()
+        for fi in 0u64..buckets[bi].files.len() {
+            let entry = buckets[bi].files[fi]
+            let .Ok(raw) = try read_bytes_bounded_nofollow(entry.full, opts.max_duplicate_hash_bytes) else {
+                continue
+            }
+            if raw.len() != bsize { continue }
+            let digest = shader_types.hash128(raw)
+            match seen_first.get_cloned(digest) {
+                .Some(orig_rel) => {
+                    est.duplicate_count += 1
+                    est.duplicate_bytes = factory_json.sat_add_u64(est.duplicate_bytes, bsize)
+                    est.estimated_savings_bytes = factory_json.sat_add_u64(est.estimated_savings_bytes, bsize)
+                    est.candidates.push(StorageCandidate {
+                        kind: .DuplicateAsset
+                        rel_path: entry.rel.clone()
+                        size_bytes: bsize
+                        estimated_savings_bytes: bsize
+                        reason: "duplicate of $orig_rel"
+                    })
+                }
+                .None => seen_first.insert(digest, entry.rel.clone())
+            }
+        }
+    }
+
+    if est.estimated_savings_bytes > est.total_bytes {
+        est.estimated_savings_bytes = est.total_bytes
+    }
+
+    sort_candidates(mut est.candidates)
+    if opts.max_candidates > 0 && est.candidates.len() > opts.max_candidates {
+        est.candidates.truncate(opts.max_candidates)
+    }
+    est
+}
+
+/// Walk `root` read-only with default DLL routing (no `game.toml` overrides).
+pub fn estimate_storage(
+    root: str,
+    opts: StorageEstimateOptions,
+) -> StorageEstimate needs { std.sys.Fs } fails { ReportError } {
+    let routing = port_manifest.dll_map.DllRoutingTable.new()
+    let keep: Set<str> = Set.new()
+    estimate_storage_with_routing(root, opts, routing, keep)?
+}
+
+/// Walk `root` read-only with default `StorageEstimateOptions`.
+pub fn estimate_storage_default(
+    root: str,
+) -> StorageEstimate needs { std.sys.Fs } fails { ReportError } {
+    estimate_storage(root, StorageEstimateOptions {})?
+}
+
+/// Format `e` as a concise human-readable text summary.
+pub fn format_storage_estimate_text(e: StorageEstimate) -> str {
+    let out = std.text.Builder.with_capacity(512)
+    out.push_line("=== Storage Estimate ===")
+    out.push_line("Root    : ${e.root}")
+    out.push_line(
+        "Total   : ${fmt_bytes_human(e.total_bytes)} (${e.total_bytes} B) across ${e.file_count} files, ${e.dir_count} dirs"
+    )
+    out.push_line(
+        "Buckets : bink=${fmt_bytes_human(e.bink_bytes)} (${e.bink_count} files) | cache=${fmt_bytes_human(e.cache_bytes)} (${e.cache_count} files) | other=${fmt_bytes_human(e.other_bytes)}"
+    )
+    let pct = safe_pct_f64(e.estimated_savings_bytes.to_f64(), e.total_bytes.to_f64())
+    out.push_line(
+        "Savings : ${fmt_bytes_human(e.estimated_savings_bytes)} (${fmt_f64(pct, 1u8)}%) [cache=${fmt_bytes_human(e.cache_bytes)}, duplicates=${fmt_bytes_human(e.duplicate_bytes)} (${e.duplicate_count}), dds_mips=${fmt_bytes_human(e.dds_savings_bytes)}, stripped=${fmt_bytes_human(e.stripped_dll_bytes)}]"
+    )
+    if e.symlinks_skipped > 0 || e.depth_limited_dirs > 0 || e.truncated {
+        out.push_line(
+            "Safety  : symlinks_skipped=${e.symlinks_skipped} depth_limited_dirs=${e.depth_limited_dirs} truncated=${e.truncated}"
+        )
+    }
+    if !e.candidates.is_empty() {
+        out.push_line("Candidates (${e.candidates.len()}):")
+        for i in 0u64..e.candidates.len() {
+            let c = e.candidates[i]
+            out.push_line(
+                "  [${c.kind.as_str()}] ${c.rel_path}: size=${fmt_bytes_human(c.size_bytes)} save=${fmt_bytes_human(c.estimated_savings_bytes)} — ${c.reason}"
+            )
+        }
+    }
+    for i in 0u64..e.notes.len() {
+        out.push_line("note: ${e.notes[i]}")
+    }
+    out.finish()
+}
+
+/// Write `e` into `w` as strict RFC 8259 JSON.
+pub fn write_storage_estimate_json(mut w: std.json.Writer, e: StorageEstimate) {
+    w.begin_object()
+    w.field_str("root", e.root)
+    w.field_u64("total_bytes", e.total_bytes)
+    w.field_u64("bink_bytes", e.bink_bytes)
+    w.field_u64("bink_count", e.bink_count)
+    w.field_u64("cache_bytes", e.cache_bytes)
+    w.field_u64("cache_count", e.cache_count)
+    w.field_u64("duplicate_bytes", e.duplicate_bytes)
+    w.field_u64("duplicate_count", e.duplicate_count)
+    w.field_u64("dds_savings_bytes", e.dds_savings_bytes)
+    w.field_u64("stripped_dll_bytes", e.stripped_dll_bytes)
+    w.field_u64("other_bytes", e.other_bytes)
+    w.field_u64("file_count", e.file_count)
+    w.field_u64("dir_count", e.dir_count)
+    w.field_u64("symlinks_skipped", e.symlinks_skipped)
+    w.field_u64("depth_limited_dirs", e.depth_limited_dirs)
+    w.field_u64("pe_virtual_image_bytes", e.pe_virtual_image_bytes)
+    w.field_bool("truncated", e.truncated)
+    w.field_u64("estimated_savings_bytes", e.estimated_savings_bytes)
+    w.key("candidates")
+    w.begin_array()
+    for i in 0u64..e.candidates.len() {
+        let c = e.candidates[i]
+        w.begin_object()
+        w.field_str("kind", c.kind.as_str())
+        w.field_str("rel_path", c.rel_path)
+        w.field_u64("size_bytes", c.size_bytes)
+        w.field_u64("estimated_savings_bytes", c.estimated_savings_bytes)
+        w.field_str("reason", c.reason)
+        w.end_object()
+    }
+    w.end_array()
+    factory_json.write_str_array(mut w, "notes", e.notes)
+    w.end_object()
+}
+
+/// Serialize `e` to compact strict RFC 8259 JSON.
+pub fn format_storage_estimate_json(e: StorageEstimate) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    write_storage_estimate_json(mut w, e)
+    w.finish()
+}
+
+/// Serialize `e` to 2-space pretty-printed strict RFC 8259 JSON.
+pub fn format_storage_estimate_json_pretty(e: StorageEstimate) -> str {
+    factory_json.pretty_from_compact(format_storage_estimate_json(e))
+}
+
+/// Serialize `e` wrapped in a `factory_json` `schema_version: 1` envelope (`command: "estimate-storage"`).
+pub fn storage_estimate_envelope_json(e: StorageEstimate) -> str fails { ReportError } {
+    wrap_envelope_json("estimate-storage", format_storage_estimate_json(e))?
+}

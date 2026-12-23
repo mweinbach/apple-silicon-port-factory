@@ -1,0 +1,824 @@
+/// Pure, `MemFs`, and `TempDir` test suite for `factory_report`.
+///
+/// Uses strictly synthetic paths, generic labels, and zero game-specific names.
+namespace factory_report
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.is_finite(a) && std.f64.is_finite(b) && std.f64.abs(a - b) <= eps
+}
+
+/// Build a minimal valid 64-bit executable `MTLB` container with one exported `(name, kind)`.
+priv fn make_test_mtlb(
+    platform: shader_types.ApplePlatform,
+    major: u16,
+    minor: u16,
+    fn_name: str,
+    fn_kind: u8,
+) -> Vec<u8> {
+    let name_bytes: [u8] = fn_name
+    let rec_body = std.bytes.Bytes.new()
+    rec_body.push_bytes(b"NAME")
+    port_bytes.append_u16_le(mut rec_body, (name_bytes.len() + 1).to_u16())
+    rec_body.push_bytes(name_bytes)
+    rec_body.push_byte(0u8)
+    rec_body.push_bytes(b"TYPE")
+    port_bytes.append_u16_le(mut rec_body, 1u16)
+    rec_body.push_byte(fn_kind)
+    rec_body.push_bytes(b"ENDT")
+    let rec_size = (rec_body.len() + 4).to_u32()
+
+    let fn_list = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut fn_list, 1u32)
+    port_bytes.append_u32_le(mut fn_list, rec_size)
+    fn_list.push_bytes(rec_body.view_of())
+
+    let sec0_off: u64 = 88
+    let sec0_size: u64 = fn_list.len() - 4
+    let sec1_off: u64 = sec0_off + fn_list.len()
+    let sec3_off: u64 = sec1_off
+    let sec3_size: u64 = 4
+    let total_size: u64 = sec3_off + sec3_size
+
+    let out = std.bytes.Bytes.with_capacity(total_size)
+    out.push_bytes(b"MTLB")
+    out.push_bytes([0u8, 0u8, 4u8, 0u8, 0u8, 0u8])
+    out.push_byte(0u8)
+    out.push_byte(platform.mtlb_tag())
+    port_bytes.append_u16_le(mut out, major)
+    port_bytes.append_u16_le(mut out, minor)
+    port_bytes.append_u64_le(mut out, total_size)
+    port_bytes.append_u64_le(mut out, sec0_off)
+    port_bytes.append_u64_le(mut out, sec0_size)
+    port_bytes.append_u64_le(mut out, sec1_off)
+    port_bytes.append_u64_le(mut out, 0u64)
+    port_bytes.append_u64_le(mut out, sec1_off)
+    port_bytes.append_u64_le(mut out, 0u64)
+    port_bytes.append_u64_le(mut out, sec3_off)
+    port_bytes.append_u64_le(mut out, sec3_size)
+    out.push_bytes(fn_list.view_of())
+    out.push_bytes([0x42u8, 0x43u8, 0xC0u8, 0xDEu8])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_test_shader(
+    key: shader_types.Hash128,
+    producer: shader_types.ShaderProducer,
+    fn_name: str,
+) -> shader_types.CompiledShader {
+    shader_types.CompiledShader {
+        producer
+        native_bindings: .None
+        metallib: make_test_mtlb(.MacOS, 15u16, 0u16, fn_name, 2u8)
+        function_name: fn_name.clone()
+        stage: .Compute
+        reflection: shader_types.ShaderReflection {
+            stage: .Compute
+            function_name: fn_name.clone()
+            resources: []
+            needs_function_constants: false
+            function_constants: []
+            info: .Compute { threadgroup_size: [8u32, 8u32, 1u32] }
+            json: "{}"
+        }
+        key
+    }
+}
+
+priv fn make_test_dds_dx10(
+    width: u32,
+    height: u32,
+    mips: u32,
+    dxgi: u32,
+    bpe: u32,
+    caps2: u32,
+    payload_extra: u64,
+) -> Vec<u8> {
+    let total = 148 + payload_extra
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_bytes(b"DDS ")
+    port_bytes.append_u32_le(mut out, 124u32)
+    port_bytes.append_u32_le(mut out, 0x000A_1007u32)
+    port_bytes.append_u32_le(mut out, height)
+    port_bytes.append_u32_le(mut out, width)
+    let bw = (width + 3u32) / 4u32
+    let bh = (height + 3u32) / 4u32
+    port_bytes.append_u32_le(mut out, bw * bh * bpe)
+    port_bytes.append_u32_le(mut out, 1u32) // depth
+    port_bytes.append_u32_le(mut out, mips)
+    // reserved1[11] = 44 bytes (offsets 32..76)
+    for _ in 0u64..44u64 { out.push_byte(0u8) }
+    port_bytes.append_u32_le(mut out, 32u32) // pf.size
+    port_bytes.append_u32_le(mut out, 0x4u32) // DDPF_FOURCC
+    out.push_bytes(b"DX10")
+    // rgb bits + masks = 20 bytes (offsets 88..108)
+    for _ in 0u64..20u64 { out.push_byte(0u8) }
+    port_bytes.append_u32_le(mut out, 0x0040_1008u32) // caps
+    port_bytes.append_u32_le(mut out, caps2)
+    // caps3, caps4, reserved2 = 12 bytes (offsets 116..128)
+    for _ in 0u64..12u64 { out.push_byte(0u8) }
+    port_bytes.append_u32_le(mut out, dxgi)
+    port_bytes.append_u32_le(mut out, 3u32) // Texture2D
+    port_bytes.append_u32_le(mut out, 0u32) // miscFlag
+    port_bytes.append_u32_le(mut out, 1u32) // arraySize
+    port_bytes.append_u32_le(mut out, 0u32) // miscFlags2
+    for _ in 0u64..payload_extra { out.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_test_trace() -> Vec<u8> {
+    let w = trace_format.Writer.new()
+    let barriers64: Vec<u8> = []
+    for _ in 0u64..64u64 { barriers64.push(0u8) }
+    let ok1 = try w.write(.DrawInstanced { list: 1, vertex_count: 3, instance_count: 1, start_vertex: 0, start_instance: 0 }, 0u16, 100)
+    assert ok1.is_ok()
+    let ok2 = try w.write(.DrawIndexedInstanced { list: 1, index_count: 6, instance_count: 1, start_index: 0, base_vertex: 0i32, start_instance: 0 }, 0u16, 200)
+    assert ok2.is_ok()
+    let ok3 = try w.write(.Dispatch { list: 1, x: 4, y: 4, z: 1 }, 1u16, 300)
+    assert ok3.is_ok()
+    let ok4 = try w.write(.ResourceBarrier { list: 1, barriers: barriers64.view_of() }, 0u16, 400)
+    assert ok4.is_ok()
+    let ok5 = try w.write(.Present { swapchain: 2, sync_interval: 1, flags: 0 }, 0u16, 500)
+    assert ok5.is_ok()
+    trace_format.Writer.into_vec(move w)
+}
+
+// ---------------------------------------------------------------------------
+// 1. StatsSummary, Severity, ReportError, and UTF-8-byte-safe helpers
+// ---------------------------------------------------------------------------
+
+test "stats summary handles empty single unsorted nan inf and strict json" {
+    let empty_arr: [f64] = []
+    let e = compute_stats(empty_arr)
+    assert e.count == 0
+    assert e.min == 0.0 && e.max == 0.0 && e.mean == 0.0 && e.sum == 0.0
+    assert e.p50 == 0.0 && e.p90 == 0.0 && e.p95 == 0.0 && e.p99 == 0.0
+
+    let one = compute_stats([42.5])
+    assert one.count == 1
+    assert approx_eq(one.min, 42.5, 1e-12)
+    assert approx_eq(one.max, 42.5, 1e-12)
+    assert approx_eq(one.mean, 42.5, 1e-12)
+    assert approx_eq(one.p50, 42.5, 1e-12)
+    assert approx_eq(one.p95, 42.5, 1e-12)
+    assert approx_eq(one.p99, 42.5, 1e-12)
+    assert approx_eq(one.sum, 42.5, 1e-12)
+
+    // Unsorted 1..=10 mixed with NaN, +Inf, -Inf, and -0.0.
+    let mixed: [f64] = [
+        9.0, std.f64.NAN, 2.0, std.f64.INFINITY, 10.0, 1.0,
+        std.f64.NEG_INFINITY, 5.0, 8.0, 3.0, 7.0, 4.0, 6.0,
+    ]
+    let s = compute_stats(mixed)
+    assert s.count == 10
+    assert approx_eq(s.min, 1.0, 1e-12)
+    assert approx_eq(s.max, 10.0, 1e-12)
+    assert approx_eq(s.sum, 55.0, 1e-12)
+    assert approx_eq(s.mean, 5.5, 1e-12)
+    assert approx_eq(s.p50, 5.5, 1e-12)
+    assert approx_eq(s.p90, 9.1, 1e-9)
+    assert approx_eq(s.p95, 9.55, 1e-9)
+    assert approx_eq(s.p99, 9.91, 1e-9)
+
+    // All non-finite input yields empty summary.
+    let bad = compute_stats([std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY])
+    assert bad.count == 0 && bad.sum == 0.0
+
+    // Percentile bounds & clamping.
+    let sorted: [f64] = [10.0, 20.0, 30.0]
+    assert approx_eq(percentile_sorted(sorted, -5.0), 10.0, 1e-12)
+    assert approx_eq(percentile_sorted(sorted, 150.0), 30.0, 1e-12)
+    assert percentile_sorted(sorted, std.f64.NAN) == 0.0
+    assert percentile_sorted(empty_arr, 50.0) == 0.0
+
+    // Guarded division.
+    assert safe_div_f64(10.0, 0.0) == 0.0
+    assert safe_div_f64(std.f64.NAN, 2.0) == 0.0
+    assert safe_div_f64(10.0, std.f64.INFINITY) == 0.0
+    assert approx_eq(safe_div_f64(10.0, 4.0), 2.5, 1e-12)
+
+    // Strict JSON float check rejects NaN and Inf.
+    let bad_stats = StatsSummary.empty()
+    bad_stats.mean = std.f64.NAN
+    let w = std.json.Writer.new()
+    assert (try write_stats_json(mut w, bad_stats)) is .Err(.NonFiniteFloat { .. })
+    assert (try check_finite(std.f64.INFINITY, "fps")) is .Err(.NonFiniteFloat { .. })
+
+    // Severity ordering & parsing.
+    assert Severity.parse("fatal") == .Some(.Critical)
+    assert Severity.parse("WARN") == .Some(.Warning)
+    assert Severity.parse("nope").is_none()
+    assert Severity.cmp_desc(.Critical, .Error) is .Less
+    assert Severity.cmp_desc(.Error, .Warning) is .Less
+    assert Severity.cmp_desc(.Warning, .Info) is .Less
+
+    let err_msg = std.text.show(ReportError.NonFiniteFloat { field: "p95" })
+    assert err_msg.contains("p95")
+}
+
+test "utf8 byte safe string helpers never trap on multibyte boundaries" {
+    // 'A' (1B), 'é' (2B: 0xC3 0xA9), '中' (3B: 0xE4 0xB8 0xAD), '🚀' (4B: 0xF0 0x9F 0x9A 0x80)
+    let s = "Aé中🚀Z"
+    assert s.len() == 11
+    assert safe_slice_opt(s, 0, 1) == .Some("A")
+    assert safe_slice_opt(s, 0, 2).is_none() // inside 'é'
+    assert safe_slice_opt(s, 0, 3) == .Some("Aé")
+    assert safe_slice_opt(s, 3, 5).is_none() // inside '中'
+    assert safe_slice_opt(s, 3, 6) == .Some("中")
+    assert safe_slice_opt(s, 6, 8).is_none() // inside '🚀'
+    assert safe_slice_opt(s, 6, 10) == .Some("🚀")
+    assert safe_slice_str(s, 2, 7) == ""
+    assert safe_slice_opt(s, 0, 99).is_none()
+
+    assert safe_truncate_bytes(s, 4) == "Aé"
+    assert safe_truncate_bytes(s, 6) == "Aé中"
+    assert safe_truncate_bytes(s, 9) == "Aé中"
+    assert safe_truncate_ellipsis(s, 6) == "Aé..."
+    assert safe_truncate_ellipsis(s, 2) == "A"
+
+    let ansi = "\x1b[31mERROR\x1b[0m café 🚀"
+    assert strip_ansi_escapes(ansi) == "ERROR café 🚀"
+
+    let lines = split_lines_safe("one\r\ntwo\nthree\n")
+    assert lines == ["one", "two", "three"]
+    assert split_lines_safe("").is_empty()
+
+    assert parse_u64_strict("123") == .Some(123)
+    assert parse_u64_strict("-1").is_none()
+    assert parse_i64_strict("-42") == .Some(-42i64)
+    assert parse_hex_u64("0x1aF0") == .Some(0x1AF0)
+    assert parse_f64_finite("NaN").is_none()
+    assert parse_f64_finite("inf").is_none()
+    assert parse_f64_finite("  16.667 ") is .Some(v) && approx_eq(v, 16.667, 1e-9)
+}
+
+// ---------------------------------------------------------------------------
+// 2. frame_report parsing, hitches, rollups, diff, and JSON
+// ---------------------------------------------------------------------------
+
+test "frame report parses text log classifies hitches rolls up passes and formats json" {
+    let lb = std.text.Builder.new()
+    lb.push_line("# synthetic timing log")
+    lb.push_line("target: app.exe")
+    lb.push_line("limiter: gpu_bound")
+    lb.push_line("[0.100 INFO perf] frame=1 dt=10.0ms present=0.5ms gpu_busy=8.0ms")
+    lb.push_line("pass ShadowMap: 2.0ms")
+    lb.push_line("pass=Lighting dur_ms=4.5 draws=12 dispatches=2 kind=render")
+    lb.push_line("frame=2 dt_ms=20.0 present_ms=1.0 gpu_busy_ms=17.0")
+    lb.push_line("pass ShadowMap: 2.5ms")
+    lb.push_line("pass=Lighting dur_ms=5.0 draws=14 dispatches=2 kind=render")
+    lb.push_line("frame 3: dt=40.0ms present=1.5ms gpu_busy=36.0ms")
+    lb.push_line("GPU pass [影Pass] 1.5 ms")
+    lb.push_line("frame=4 dt=60.0ms present=2.0ms gpu_busy=55.0ms")
+    lb.push_line("unrelated noise line with emoji 🚀")
+    let log = lb.finish()
+
+    let rep = parse_frame_report_log(log, DEFAULT_HITCH_60FPS_MS)
+    assert rep.target == "app.exe"
+    assert rep.limiter == "gpu_bound"
+    assert rep.frame_stats.count == 4
+    assert approx_eq(rep.frame_stats.sum, 130.0, 1e-9)
+    assert approx_eq(rep.frame_stats.mean, 32.5, 1e-9)
+    assert approx_eq(rep.fps, 4000.0 / 130.0, 1e-6)
+    assert rep.hitches.minor_count == 1
+    assert rep.hitches.major_count == 1
+    assert rep.hitches.severe_count == 1
+    assert rep.hitches.total_hitches == 3
+    assert approx_eq(rep.hitches.hitch_rate_pct, 75.0, 1e-9)
+    assert rep.hitches.worst_frame == .Some(4)
+    assert approx_eq(rep.hitches.worst_dt_ms, 60.0, 1e-9)
+
+    // Rollup sorted descending by total_ms: Lighting (9.5) > ShadowMap (4.5) > 影Pass (1.5).
+    assert rep.passes.len() == 3
+    assert rep.passes[0].name == "Lighting"
+    assert approx_eq(rep.passes[0].total_ms, 9.5, 1e-9)
+    assert rep.passes[0].draws == 26 && rep.passes[0].dispatches == 4
+    assert rep.passes[1].name == "ShadowMap"
+    assert approx_eq(rep.passes[1].total_ms, 4.5, 1e-9)
+    assert rep.passes[2].name == "影Pass"
+    assert approx_eq(rep.passes[2].total_ms, 1.5, 1e-9)
+
+    // Text + strict JSON output parses cleanly.
+    let txt = format_frame_report_text(rep, 10)
+    assert txt.contains("app.exe") && txt.contains("Lighting") && txt.contains("影Pass")
+    let js = format_frame_report_json(rep)?
+    let parsed = factory_json.parse_json(js)?
+    assert parsed.get("target") is .Some(tv) && tv.as_str() == .Some("app.exe")
+    let env = frame_report_envelope_json(rep)?
+    assert env.contains("\"command\": \"frame-report\"")
+
+    // Injecting NaN fails strict JSON serialization.
+    let poisoned = build_frame_report("x", "", [], [], 16.667, 0, 0)
+    poisoned.fps = std.f64.NAN
+    assert (try format_frame_report_json(poisoned)) is .Err(.NonFiniteFloat { .. })
+
+    // Empty log yields zero fps with no division trap.
+    let empty_rep = parse_frame_report_log("", DEFAULT_HITCH_MS)
+    assert empty_rep.frame_stats.count == 0 && empty_rep.fps == 0.0 && empty_rep.hitches.hitch_rate_pct == 0.0
+}
+
+test "frame report parses breakdown json and diffs regressions and improvements" {
+    let base_json = "{\"target\":{\"exe\":\"sample.exe\"},\"limiter\":{\"primary\":\"cpu\"},\"window\":{\"frame_count\":2,\"fps\":100.0},\"present_pacing\":{\"dt_ms\":{\"mean\":10.0}},\"gpu_passes\":{\"top_shaders\":[{\"tag\":\"GBuffer\",\"kind\":\"render\",\"dur_ms\":4.0,\"draws\":10,\"dispatches\":0},{\"tag\":\"OldPass\",\"kind\":\"compute\",\"dur_ms\":1.0,\"draws\":0,\"dispatches\":4}]},\"correlated_frames\":[{\"frame\":1,\"dt_ms\":10.0,\"gpu_busy_ms\":8.0},{\"frame\":2,\"dt_ms\":10.0,\"gpu_busy_ms\":8.0}]}"
+    let base = parse_frame_report(base_json, DEFAULT_HITCH_MS)?
+    assert base.target == "sample.exe" && base.frame_stats.count == 2
+    assert approx_eq(base.fps, 100.0, 1e-9)
+
+    let cand_slow = build_frame_report(
+        "sample.exe",
+        "gpu",
+        [
+            FrameSample { frame: 1, dt_ms: 20.0, gpu_busy_ms: .Some(18.0) },
+            FrameSample { frame: 2, dt_ms: 20.0, gpu_busy_ms: .Some(18.0) },
+        ],
+        [
+            PassSample { name: "GBuffer", kind: "render", dur_ms: 6.0 },
+            PassSample { name: "NewPass", kind: "compute", dur_ms: 2.0 },
+        ],
+        DEFAULT_HITCH_MS,
+        2,
+        0,
+    )
+    let diff_reg = diff_frame_reports(base, cand_slow, 5.0)
+    assert diff_reg.overall == .Regressed
+    assert diff_reg.regressions > 0
+    assert diff_reg.hitch_delta == 2i64
+    // Zero-baseline hitch_rate_pct (0 -> 100) must report delta_pct = .None honestly.
+    let saw_hitch_none = false
+    for i in 0u64..diff_reg.metrics.len() {
+        if diff_reg.metrics[i].metric == "hitch_rate_pct" {
+            assert diff_reg.metrics[i].delta_pct.is_none()
+            assert diff_reg.metrics[i].status == .Regressed
+            saw_hitch_none = true
+        }
+    }
+    assert saw_hitch_none
+    // Added and removed passes appear cleanly.
+    let saw_added = false
+    let saw_removed = false
+    for i in 0u64..diff_reg.passes.len() {
+        if diff_reg.passes[i].name == "NewPass" && diff_reg.passes[i].status == .Added { saw_added = true }
+        if diff_reg.passes[i].name == "OldPass" && diff_reg.passes[i].status == .Removed { saw_removed = true }
+    }
+    assert saw_added && saw_removed
+    let diff_js = format_frame_diff_json(diff_reg)?
+    assert (try factory_json.parse_json(diff_js)).is_ok()
+    assert format_frame_diff_text(diff_reg, 0).contains("regressed")
+
+    // Improvement case.
+    let cand_fast = build_frame_report(
+        "sample.exe",
+        "cpu",
+        [
+            FrameSample { frame: 1, dt_ms: 5.0, gpu_busy_ms: .Some(4.0) },
+            FrameSample { frame: 2, dt_ms: 5.0, gpu_busy_ms: .Some(4.0) },
+        ],
+        [
+            PassSample { name: "GBuffer", kind: "render", dur_ms: 2.0 },
+            PassSample { name: "OldPass", kind: "compute", dur_ms: 1.0 },
+        ],
+        DEFAULT_HITCH_MS,
+        2,
+        0,
+    )
+    let diff_imp = diff_frame_reports(base, cand_fast, 5.0)
+    assert diff_imp.overall == .Improved && diff_imp.regressions == 0 && diff_imp.improvements > 0
+
+    // MemFs symlink rejection for `load_frame_report`.
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/logs")?
+        std.sys.Fs.write("/logs/real.log", [0x66u8])?
+        std.sys.Fs.symlink("/logs/real.log", "/logs/link.log")?
+        assert (try load_frame_report("/logs/link.log", DEFAULT_HITCH_MS)) is .Err(.SymlinkRejected { .. })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. boot_triage classification, deduplication, UTF-8 safety, and DB lookup
+// ---------------------------------------------------------------------------
+
+test "boot triage classifies realistic log deduplicates sorts and handles utf8" {
+    let lb = std.text.Builder.new()
+    lb.push_line("\x1b[32m[0.01 INFO loader] LoadLibrary(\"kernel32.dll\") ok — привет мир\x1b[0m")
+    lb.push_line("[0.02 INFO d3d12] Metal API Validation Enabled")
+    lb.push_line("[0.03 INFO d3d12] D3D12CreateDevice succeeded")
+    lb.push_line("[0.04 INFO shader] ShaderCache initialized 日本語テスト🚀")
+    lb.push_line("[0.05 WARN loader] LoadLibrary(\"missing_ext.dll\") failed")
+    lb.push_line("[0.06 WARN loader] GetProcAddress(user32.dll, \"OptionalProc\") -> NULL")
+    lb.push_line("[0.07 ERROR trap] UNIMPLEMENTED KERNEL32.DLL!FakeFutureApi called from app.exe+0x1234")
+    lb.push_line("[0.08 ERROR trap] UNIMPLEMENTED kernel32.dll!FakeFutureApi called from app.exe+0x5678")
+    lb.push_line("[0.09 ERROR emu] emu: UNIMPLEMENTED mnemonic VPMADD52LUQ at app.exe+0x2000")
+    lb.push_line("[0.10 ERROR shader] Shader compilation failed: unsupported instruction")
+    lb.push_line("[0.11 ERROR ac] EasyAntiCheat service initialization failed")
+    lb.push_line("[0.12 ERROR metal] MTLDebugRenderCommandEncoder failed assertion")
+    lb.push_line("[0.13 ERROR watchdog] watchdog timer expired: timed out")
+    lb.push_line("[0.14 ERROR crash] SIGSEGV at 0x0 (STATUS_ACCESS_VIOLATION)")
+    lb.push_line("[0.15 ERROR crash] STATUS_ACCESS_VIOLATION (0xc0000005)")
+    let log = lb.finish()
+
+    let rep = triage_boot_log(log, .Some(139i32))
+    assert rep.total_lines == 15
+    assert rep.stage == .ShaderCompile
+    assert rep.exit_code == .Some(139i32)
+
+    // `UNIMPLEMENTED mnemonic` must NOT leak into `unique_unimpl_exports`.
+    assert rep.unique_unimpl_exports == ["kernel32.dll!FakeFutureApi"]
+    assert rep.unique_unimpl_ops == ["VPMADD52LUQ"]
+
+    // Check deduplication & sorting invariant (desc severity, desc count, asc key).
+    let found_export = false
+    let found_dll = false
+    let found_op = false
+    let found_shader = false
+    let found_ac = false
+    let found_gpu = false
+    let found_timeout = false
+    let found_av = false
+    let found_exit = false
+    for i in 0u64..rep.blockers.len() {
+        let b = rep.blockers[i]
+        if i > 0 {
+            let prev = rep.blockers[i - 1]
+            let ord = Severity.cmp_desc(prev.severity, b.severity)
+                .then(cmp_u64_desc(prev.count, b.count))
+                .then(std.text.cmp(prev.key, b.key))
+            assert !(ord is .Greater)
+        }
+        if b.kind == .MissingExport && b.key == "kernel32.dll!FakeFutureApi" {
+            assert b.count == 2 && b.first_line == 7 && b.severity == .Critical
+            found_export = true
+        }
+        if b.kind == .MissingDll && b.key == "missing_ext.dll" { found_dll = true }
+        if b.kind == .UnimplementedOpcode && b.key == "VPMADD52LUQ" { found_op = true }
+        if b.kind == .ShaderFailure { found_shader = true }
+        if b.kind == .AntiCheat && b.key == "EasyAntiCheat" { found_ac = true }
+        if b.kind == .GpuFault && b.key == "METAL_VALIDATION" {
+            // Benign line 2 must NOT have been counted.
+            assert b.count == 1 && b.first_line == 12
+            found_gpu = true
+        }
+        if b.kind == .Timeout { found_timeout = true }
+        if b.kind == .AccessViolation {
+            assert b.count == 2 && b.severity == .Critical
+            found_av = true
+        }
+        if b.kind == .NonZeroExit && b.key == "exit_code=139" { found_exit = true }
+    }
+    assert found_export && found_dll && found_op && found_shader && found_ac && found_gpu && found_timeout && found_av && found_exit
+
+    // Clean exit advances stage to `Exited`; FirstPresent preserved when no exit.
+    assert triage_boot_log("CreateWindowExW\nfirst present reached\n", .None).stage == .FirstPresent
+    assert triage_boot_log("CreateWindowExW\nfirst present reached\n", .Some(0i32)).stage == .Exited
+
+    // Cross-reference against a synthetic `Win32Database`.
+    let db = factory_catalogs.win32_db.Win32Database.from_entries([
+        factory_catalogs.win32_db.Win32ApiEntry {
+            dll: "kernel32.dll"
+            symbol: "FakeFutureApi"
+            ordinal: .None
+            category: .CoreOs
+            impl_kind: .Stub
+            rust_path: "win32_rt::fake"
+            source_file: "kernel32.rs"
+        },
+    ])
+    let with_db = triage_boot_log_with_db("UNIMPLEMENTED kernel32.dll!FakeFutureApi\n", .None, db)
+    assert with_db.blockers.len() == 1
+    assert with_db.blockers[0].hint is .Some(h) && h.contains("win32_db=stub")
+
+    // Text and JSON serialization.
+    assert format_triage_report_text(rep).contains("FakeFutureApi")
+    let js = format_triage_report_json(rep)
+    assert (try factory_json.parse_json(js)).is_ok()
+    assert triage_report_envelope_json(rep)?.contains("\"command\": \"boot-triage\"")
+}
+
+// ---------------------------------------------------------------------------
+// 4. gpu_audit on synthetic shader_cache, selection, index, and trace_format
+// ---------------------------------------------------------------------------
+
+test "gpu audit scans shader cache groups failures checks trace and matches capture fixture" {
+    let k1 = shader_types.hash128(b"shader-one")
+    let k2 = shader_types.hash128(b"shader-two")
+    let kf1 = shader_types.hash128(b"fail-one")
+    let kf2 = shader_types.hash128(b"fail-two")
+    let kbad = shader_types.hash128(b"corrupt-one")
+    let klink = shader_types.hash128(b"link-one")
+    let ns_digest = shader_types.hash128(b"test-toolchain").to_hex()
+    let ns = "pf2-native-$ns_digest"
+    let trace_bytes = make_test_trace()
+
+    provide { std.sys.MemFs } {
+        let root = "/cache"
+        std.sys.Fs.make_dir_all(root)?
+        let cfg = shader_types.CacheConfig { disk_dir: .Some(root.clone()), memory_limit_bytes: 16u64 << 20 }
+        let cache = shader_cache.ShaderCache.new(cfg, ns)?
+        cache.store(make_test_shader(k1, .NativeDxil, "cs_main"))?
+        cache.store(make_test_shader(k2, .Naga, "cs_other"))?
+        let _ = cache.record_failure_if_deterministic(
+            kf1,
+            .Unsupported { message: "block 3 instruction 17 at 0x12345678 hash 0123456789abcdef0123456789abcdef" },
+        )?
+        let _ = cache.record_failure_if_deterministic(
+            kf2,
+            .Unsupported { message: "block 99 instruction 4 at 0xdeadbeef hash fedcba9876543210fedcba9876543210" },
+        )?
+        // Write a corrupt `.aw2s` entry and a symlinked `.aw2s` entry.
+        let bad_dir = "$root/$ns/${kbad.shard_prefix()}"
+        std.sys.Fs.make_dir_all(bad_dir)?
+        std.sys.Fs.write("$bad_dir/${kbad.to_hex()}.aw2s", [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])?
+        let link_dir = "$root/$ns/${klink.shard_prefix()}"
+        std.sys.Fs.make_dir_all(link_dir)?
+        std.sys.Fs.symlink("$bad_dir/${kbad.to_hex()}.aw2s", "$link_dir/${klink.to_hex()}.aw2s")?
+
+        let rep = audit_shader_cache_dir(root, DEFAULT_AUDIT_MAX_SAMPLES)?
+        assert rep.namespaces_scanned == [ns.clone()]
+        assert rep.shader_entries == 3 // 2 valid + 1 corrupt (symlink skipped)
+        assert rep.failure_entries == 2
+        assert rep.deterministic_failures == 2
+        assert rep.corrupt_count == 1
+        assert rep.corrupt_entries.len() == 1
+        assert rep.corrupt_entries[0].rel_path.contains(kbad.to_hex())
+        assert rep.producer_counts.len() == 2
+        // Both failures normalize to a single group of count 2.
+        assert rep.failure_groups.len() == 1
+        assert rep.failure_groups[0].category == "unsupported"
+        assert rep.failure_groups[0].count == 2
+        assert rep.failure_groups[0].message.contains("block <n> instruction <n>")
+        assert rep.failure_groups[0].message.contains("0x<hex>")
+        assert rep.failure_groups[0].message.contains("<hash>")
+
+        // Symlinked cache root is rejected.
+        std.sys.Fs.symlink(root, "/cache_link")?
+        assert (try audit_shader_cache_dir("/cache_link", 4)) is .Err(.SymlinkRejected { .. })
+
+        // Valid and mismatched `port-shader-selection-v1`.
+        let mixed_ns = "pf2-mixed-$ns_digest"
+        let sel_text = "port-shader-selection-v1\ncompiler $mixed_ns\nnative ${k1.to_hex()}\n"
+        std.sys.write_text("/sel.txt", sel_text)?
+        let sel_ok = audit_shader_selection_file("/sel.txt", .Some(.PreferNative), .Some(mixed_ns.clone()))?
+        assert sel_ok.valid && sel_ok.recipe_count == 1
+        let sel_bad = audit_shader_selection_file("/sel.txt", .Some(.Native), .Some(mixed_ns))?
+        assert !sel_bad.valid
+
+        // Valid `precompiled.tsv` v2 index referencing the `.aw2s` file.
+        let bundle_root = "/precompiled"
+        let rel_aw2s = "$ns/${k1.shard_prefix()}/${k1.to_hex()}.aw2s"
+        let aw2s_bytes = shader_cache.read_regular_bytes("$root/$rel_aw2s", shader_cache.MAX_CACHE_ENTRY_BYTES)?
+        std.sys.Fs.make_dir_all("$bundle_root/$ns/${k1.shard_prefix()}")?
+        std.sys.Fs.write("$bundle_root/$rel_aw2s", aw2s_bytes)?
+        let toml_hash = shader_types.hash128(b"name = \"sample\"\n").to_hex()
+        let aw2s_hash = shader_types.hash128(aw2s_bytes).to_hex()
+        let tsv = "port-precompiled-v2\t$ns\t15.0.0\t9\tfalse\t1\t0\t$toml_hash\tnative\tmacos\n$aw2s_hash\t${aw2s_bytes.len()}\t$rel_aw2s\tnative-dxil\n"
+        std.sys.write_text("$bundle_root/precompiled.tsv", tsv)?
+        let pi = audit_precompile_index(bundle_root, true, .Some(.MacOS))?
+        assert pi.valid && pi.entry_count == 1 && pi.verified_files == 1
+
+        // Synthetic `AW2DTRC\0` trace file audit.
+        std.sys.Fs.write("/sample.trc", trace_bytes)?
+        let ta = audit_trace_file("/sample.trc")?
+        assert ta.records == 5 && ta.draws == 2 && ta.dispatches == 1
+        assert ta.barrier_calls == 1 && ta.barriers == 2 && ta.presents == 1 && ta.frames == 1
+        assert ta.threads == 2 && ta.decode_errors == 0 && !ta.truncated
+        rep.add_trace(ta)
+        assert rep.total_draws == 2 && rep.total_barriers == 2 && rep.total_presents == 1
+
+        assert (try audit_trace_bytes("bad.trc", b"NOTTRACE")) is .Err(.Trace { .. })
+
+        assert format_gpu_audit_text(rep).contains("native-dxil")
+        let js = format_gpu_audit_json(rep)
+        assert (try factory_json.parse_json(js)).is_ok()
+        assert gpu_audit_envelope_json(rep)?.contains("\"command\": \"gpu-audit\"")
+    }
+
+    // Match `factory_json`'s `shader-capture-inspect.json` fixture structurally.
+    provide { std.sys.SystemFs } {
+        let fix_raw = std.sys.Fs.read_text("../macos/ASPF/Tests/ASPFTests/Fixtures/shader-capture-inspect.json")?
+        let env = factory_json.parse_shader_capture_inspect_envelope(fix_raw)?
+        let .Some(data) = env.data else {
+            assert false
+            return
+        }
+        let emitted = format_shader_capture_inspect_json(data)
+        let orig_val = factory_json.parse_json(fix_raw)?
+        let emit_val = factory_json.parse_json(emitted)?
+        assert factory_json.json_diff(orig_val, emit_val, "$").is_none()
+        let txt = format_shader_capture_inspect(data)
+        assert txt.contains("Standalone requests: 0") && txt.contains("/tmp/sample/cache")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. storage_opt estimator, DDS mip cap, duplicates, depth bound, and symlinks
+// ---------------------------------------------------------------------------
+
+test "storage opt plans dds mip caps and estimates directory in memfs" {
+    // 2048x2048 BC7 (DXGI 98, 16 B/block): mip0 = 512*512*16 = 4_194_304, mip1 = 1_048_576.
+    let dds_hdr = make_test_dds_dx10(2048u32, 2048u32, 4u32, 98u32, 16u32, 0u32, 0)
+    let fake_file_len: u64 = 148 + 4_194_304 + 1_048_576 + 262_144 + 65_536
+    let plan = plan_dds_mip_cap(dds_hdr, fake_file_len, 1024u32)
+    assert plan is .Some(p)
+        && p.orig_width == 2048u32
+        && p.new_width == 1024u32
+        && p.mips_dropped == 1u32
+        && p.bytes_dropped == 4_194_304
+    // Cubemap and truncated file rejected.
+    let cube_hdr = make_test_dds_dx10(2048u32, 2048u32, 4u32, 98u32, 16u32, 0x200u32, 0)
+    assert plan_dds_mip_cap(cube_hdr, fake_file_len, 1024u32).is_none()
+    assert plan_dds_mip_cap(dds_hdr, 200, 1024u32).is_none()
+    assert plan_dds_mip_cap(dds_hdr, fake_file_len, 4096u32).is_none()
+
+    assert is_bink2_header(b"KB2i") && !is_bink2_hevc_header(b"KB2i")
+    assert is_bink2_header(b"KB2v") && is_bink2_hevc_header(b"KB2v")
+    assert is_macos_installer("vc_redist.x64.exe")
+    assert is_macos_installer("_CommonRedist/DirectX/Jun2010/setup.cab")
+    assert !is_macos_installer("app.exe")
+
+    provide { std.sys.MemFs } {
+        let root = "/app"
+        std.sys.Fs.make_dir_all("$root/ShaderCache")?
+        std.sys.Fs.make_dir_all("$root/Localization/en")?
+        std.sys.Fs.make_dir_all("$root/Localization/fr")?
+        std.sys.Fs.make_dir_all("$root/a/b/c")?
+        std.sys.Fs.make_dir_all("/outside")?
+
+        let bk2: Vec<u8> = ['K', 'B', '2', 'i', 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] // 10 B
+        let dup_data: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8] // 8 B
+        let cache_data: Vec<u8> = [9u8, 9u8, 9u8, 9u8, 9u8] // 5 B
+        let outside_secret: Vec<u8> = []
+        for _ in 0u64..1000u64 { outside_secret.push(0xAAu8) }
+
+        std.sys.Fs.write("$root/intro.bk2", bk2)?
+        std.sys.Fs.write("$root/ShaderCache/entry.bin", cache_data)?
+        std.sys.Fs.write("$root/asset_a.bin", dup_data)?
+        std.sys.Fs.write("$root/asset_b.bin", dup_data)?
+        std.sys.Fs.write("$root/vc_redist.x64.exe", [0u8, 1u8, 2u8, 3u8])?
+        std.sys.Fs.write("$root/Localization/en/ui.locres", [1u8, 2u8])?
+        std.sys.Fs.write("$root/Localization/fr/ui.locres", [1u8, 2u8, 3u8])?
+        std.sys.Fs.write("$root/a/b/c/deep.bin", [7u8, 7u8, 7u8, 7u8, 7u8, 7u8])?
+        std.sys.Fs.write("/outside/secret.bin", outside_secret)?
+        std.sys.Fs.symlink("/outside/secret.bin", "$root/escape_file.bin")?
+        std.sys.Fs.symlink("/outside", "$root/escape_dir")?
+        std.sys.Fs.symlink(root, "$root/self_loop")?
+        std.sys.Fs.symlink(root, "/app_link")?
+
+        let opts = StorageEstimateOptions.from_profile(.Lossless)
+        opts.max_depth = 2 // skips `a/b/c` (depth 2 -> 3)
+        let est = estimate_storage(root, opts)?
+        // Counted files: intro.bk2 (10) + entry.bin (5) + asset_a (8) + asset_b (8)
+        // + vc_redist (4) + en/ui (2) + fr/ui (3) = 40 B.
+        assert est.total_bytes == 40
+        assert est.bink_bytes == 10 && est.bink_count == 1
+        assert est.cache_bytes == 5 && est.cache_count == 1
+        assert est.other_bytes == 25
+        assert est.total_bytes == est.bink_bytes + est.cache_bytes + est.other_bytes
+        assert est.duplicate_count == 1 && est.duplicate_bytes == 8
+        assert est.stripped_dll_bytes == 4
+        // Savings: cache (5) + duplicate (8) + redist (4) + fr locale (3) = 20 B (bk2 = 0 by default).
+        assert est.estimated_savings_bytes == 20
+        assert est.symlinks_skipped == 3
+        assert est.depth_limited_dirs == 1
+
+        // Opt-in `bink_savings_pct = 40` adds 4 B.
+        let opts2 = StorageEstimateOptions.from_profile(.Lossless)
+        opts2.max_depth = 2
+        opts2.bink_savings_pct = 40u8
+        let est2 = estimate_storage(root, opts2)?
+        assert est2.estimated_savings_bytes == 24
+
+        // Symlinked root & traversal rejected.
+        assert (try estimate_storage("/app_link", StorageEstimateOptions {})) is .Err(.SymlinkRejected { .. })
+        assert (try estimate_storage("/app/../outside", StorageEstimateOptions {})) is .Err(.PathTraversal { .. })
+
+        assert format_storage_estimate_text(est).contains("intro.bk2")
+        let js = format_storage_estimate_json(est)
+        assert (try factory_json.parse_json(js)).is_ok()
+        assert storage_estimate_envelope_json(est)?.contains("\"command\": \"estimate-storage\"")
+    }
+}
+
+test "storage opt rejects real os symlink escapes and cleans up tempdir" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "factory_report_storage_")?
+        let base = tmp.path()
+        let root = std.path.join(base, "payload")
+        let outside = std.path.join(base, "outside")
+        let run_res = try {
+            std.sys.Fs.make_dir_all(root)?
+            std.sys.Fs.make_dir_all(outside)?
+            std.sys.Fs.write(std.path.join(root, "keep.bin"), [1u8, 2u8, 3u8, 4u8])?
+            std.sys.Fs.write(std.path.join(outside, "huge.bin"), [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])?
+            std.sys.Fs.symlink(std.path.join(outside, "huge.bin"), std.path.join(root, "escape.bin"))?
+            std.sys.Fs.symlink(outside, std.path.join(root, "escape_dir"))?
+            std.sys.Fs.symlink(root, std.path.join(root, "loop"))?
+            match (try estimate_storage_default(root)) {
+                .Ok(est) => {
+                    assert est.total_bytes == 4
+                    assert est.file_count == 1
+                    assert est.symlinks_skipped == 3
+                }
+                .Err(_) => assert false
+            }
+            let link_root = std.path.join(base, "root_link")
+            std.sys.Fs.symlink(root, link_root)?
+            assert (try estimate_storage_default(link_root)) is .Err(.SymlinkRejected { .. })
+        }
+        tmp.close_quiet()
+        run_res?
+    }
+}
+
+test "edge cases cover stats overflow csv frame report delay load triage and compact storage" {
+    // Overflowing sum in `compute_stats` remains finite and avoids Inf/NaN.
+    let huge = compute_stats([std.f64.MAX, std.f64.MAX])
+    assert huge.count == 2 && std.f64.is_finite(huge.mean) && std.f64.is_finite(huge.sum)
+    assert classify_hitch(16.667, DEFAULT_HITCH_60FPS_MS) == .Minor
+    assert classify_hitch(33.333, DEFAULT_HITCH_60FPS_MS) == .Major
+    assert classify_hitch(50.0, DEFAULT_HITCH_60FPS_MS) == .Severe
+    assert classify_hitch(16.0, 8.0) == .Major
+
+    // CSV rows and aggregate-only `--frame-breakdown` JSON.
+    let csv = "frame,1,10.0,0.5,8.0,5.0\npass,Post,1.25,compute,0,3\nframe=2 12.5ms\n"
+    let csv_rep = parse_frame_report_log_default(csv)
+    assert csv_rep.frame_stats.count == 2 && csv_rep.passes.len() == 1 && csv_rep.passes[0].name == "Post"
+    let agg_json = "{\"window\":{\"frame_count\":10,\"fps\":60.0},\"present_pacing\":{\"dt_ms\":{\"mean\":16.6,\"p50\":16.0,\"p95\":19.0,\"p99\":21.0,\"max\":22.0},\"hitches_25ms\":0,\"hitches_50ms\":0},\"gpu_passes\":{\"by_kind\":[{\"kind\":\"compute\",\"dur_ms\":6.0}]}}"
+    let agg = parse_frame_report_json(agg_json, DEFAULT_HITCH_MS)?
+    assert agg.frame_stats.count == 10 && approx_eq(agg.fps, 60.0, 1e-9) && agg.passes.len() == 1
+    assert diff_frame_reports(agg, agg, 5.0).overall == .Unchanged
+
+    // Boot triage edge cases: empty log, delay-load codes, COM trap, exit 86, DXGI device removed, fatal startup.
+    let empty_tr = triage_boot_log("", .None)
+    assert empty_tr.stage == .PreInit && empty_tr.blockers.is_empty()
+    let tr_buf = std.text.Builder.new()
+    tr_buf.push_line("UNIMPLEMENTED ID3D12Device::CreateReservedResource (COM method)")
+    tr_buf.push_line("0xc06d007e delayload module not found: helper_mod.dll")
+    tr_buf.push_line("0xc06d007f delayload proc not found: \"MissingFn\"")
+    tr_buf.push_line("DXGI_ERROR_DEVICE_REMOVED")
+    tr_buf.push_line("port-runner fatal startup error: invalid manifest")
+    tr_buf.push_line("thread 'main' panicked at runtime.rs:10:1: boom")
+    let tr2 = triage_boot_log(tr_buf.finish(), .Some(86i32))
+    assert tr2.unique_unimpl_exports.contains("ID3D12Device::CreateReservedResource")
+    assert tr2.unique_unimpl_exports.contains("MissingFn")
+    let saw_removed = for i in 0u64..tr2.blockers.len() {
+        if tr2.blockers[i].kind == .GpuFault && tr2.blockers[i].key == "DXGI_ERROR_DEVICE_REMOVED" {
+            break true
+        }
+    } else {
+        false
+    }
+    assert saw_removed
+
+    // Populated `format_shader_capture_inspect` output.
+    let by_kind: Map<str, u64> = Map.new()
+    by_kind.insert("dxil", 3)
+    let by_var: Map<str, u64> = Map.new()
+    by_var.insert("compute", 2)
+    let issues: Map<str, factory_json.CaptureIssue> = Map.new()
+    issues.insert("fp64_unsupported", factory_json.CaptureIssue { count: 1, sample_hashes: ["abcd"] })
+    let cap_rep = factory_json.ShaderCaptureInspectReport {
+        standalone_requests: 3
+        standalone_by_kind: by_kind
+        pso_recipes: 2
+        recipes_by_variant: by_var
+        ios_supported: 1
+        ios_unsupported: 1
+        missing_blobs: 0
+        corrupt_blobs: 0
+        corrupt_records: 0
+        gpu_families: ["apple9"]
+        os_targets: ["macos-15.0"]
+        issues
+        sources: factory_json.CaptureSources { shaders: ["/s"], pipelines: ["/p"] }
+    }
+    let cap_txt = format_shader_capture_inspect(cap_rep)
+    assert cap_txt.contains("dxil: 3") && cap_txt.contains("fp64_unsupported") && cap_txt.contains("apple9")
+
+    // MemFs: KB2v gets 0 savings even with bink_savings_pct, oo2core is kept, .pak is opaque, max_entries truncates.
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/edge")?
+        std.sys.Fs.write("/edge/hevc.bk2", ['K', 'B', '2', 'v', 0u8, 0u8, 0u8, 0u8])?
+        std.sys.Fs.write("/edge/oo2core_9_win64.dll", [1u8, 2u8, 3u8])?
+        std.sys.Fs.write("/edge/pack.pak", [4u8, 5u8])?
+        let dds_small = make_test_dds_dx10(8u32, 8u32, 2u32, 98u32, 16u32, 0u32, 80) // mip0=64B, mip1=16B
+        std.sys.Fs.write("/edge/tex.dds", dds_small)?
+        let o = StorageEstimateOptions.from_profile(.Compact)
+        o.max_tex_dim = 4u32
+        o.bink_savings_pct = 50u8
+        let e = estimate_storage("/edge", o)?
+        assert e.bink_count == 1 && e.dds_savings_bytes == 64 && e.stripped_dll_bytes == 0
+        assert e.estimated_savings_bytes == 64
+        let o_trunc = StorageEstimateOptions { max_entries: 1 }
+        let e_trunc = estimate_storage("/edge", o_trunc)?
+        assert e_trunc.truncated
+
+        // Single-namespace shader cache dir audited directly (with shard subdir) & missing precompiled index.
+        let ns_root = "/single_ns"
+        let k = shader_types.hash128(b"direct")
+        let cfg = shader_types.CacheConfig { disk_dir: .Some(ns_root.clone()), memory_limit_bytes: 0 }
+        let ns_name = "pf2-native-${k.to_hex()}"
+        let sc = shader_cache.ShaderCache.new(cfg, ns_name)?
+        sc.store(make_test_shader(k, .NativeDxil, "main_cs"))?
+        let direct_rep = audit_shader_cache_dir("$ns_root/$ns_name", 4)?
+        assert direct_rep.shader_entries == 1 && direct_rep.namespaces_scanned == [ns_name]
+        let missing_idx = audit_precompile_index("/edge", false, .None)?
+        assert !missing_idx.valid && missing_idx.error.is_some()
+    }
+}

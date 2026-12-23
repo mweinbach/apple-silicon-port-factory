@@ -1,0 +1,981 @@
+/// Pure GPU, shader-cache, selection/precompile-index, and `AW2DTRC\0` trace
+/// auditor (`factory_report`).
+///
+/// Reuses `shader_cache`, `shader_types`, `trace_format`, and `factory_json`
+/// directly — zero duplicate wire decoders, zero subprocesses, zero Metal
+/// execution, and zero `cubin` parsing. All filesystem helpers declare
+/// `needs { std.sys.Fs }` and avoid following symlinks.
+namespace factory_report
+
+/// Default cap on sample shader keys retained per aggregated `.aw2e` failure group.
+pub const DEFAULT_AUDIT_MAX_SAMPLES: u64 = 8
+
+/// Count of verified shader cache entries attributed to a single producer.
+@derive(Copy, Eq, Show)
+pub struct ProducerAuditCount {
+    pub producer: shader_types.ShaderProducer
+    pub count: u64
+}
+
+/// Aggregated deterministic `.aw2e` compilation failure group.
+@derive(Eq, Show)
+pub struct FailureGroup {
+    pub category: str
+    pub message: str
+    pub count: u64
+    pub sample_keys: Vec<str>
+}
+
+/// Corrupt or structurally invalid shader cache file discovered during a scan.
+@derive(Eq, Show)
+pub struct CorruptCacheEntry {
+    pub ns: str
+    pub rel_path: str
+    pub kind: str
+    pub size_bytes: u64
+    pub reason: str
+}
+
+/// Audit result for a single `port-shader-selection-v1` approval file.
+@derive(Eq, Show)
+pub struct SelectionAudit {
+    pub path: str
+    pub compiler: str
+    pub fingerprint: str
+    pub recipe_count: u64
+    pub valid: bool
+    pub error: Option<str>
+}
+
+/// Audit result for a single sealed `precompiled.tsv` shader index directory.
+@derive(Eq, Show)
+pub struct PrecompileIndexAudit {
+    pub root: str
+    pub version: str
+    pub policy: str
+    pub platform: str
+    pub minimum_os: str
+    pub entry_count: u64
+    pub verified_files: u64
+    pub verified_bytes: u64
+    pub valid: bool
+    pub error: Option<str>
+}
+
+/// Audit result for a single binary `AW2DTRC\0` D3D12 command trace.
+@derive(Eq, Show)
+pub struct TraceAudit {
+    pub label: str
+    pub bytes: u64
+    pub records: u64
+    pub frames: u64
+    pub presents: u64
+    pub draws: u64
+    pub dispatches: u64
+    pub indirect: u64
+    pub barriers: u64
+    pub barrier_calls: u64
+    pub threads: u64
+    pub duration_ns: u64
+    pub created: u64
+    pub released: u64
+    pub upload_bytes: u64
+    pub decode_errors: u64
+    pub truncated: bool
+}
+
+/// Combined GPU artifact audit summary across shader caches, selections,
+/// precompile indices, and `AW2DTRC\0` traces.
+@derive(Eq, Show)
+pub struct GpuAuditReport {
+    pub namespaces_scanned: Vec<str>
+    pub shader_entries: u64
+    pub failure_entries: u64
+    pub deterministic_failures: u64
+    pub metallib_entries: u64
+    pub corrupt_count: u64
+    pub cache_total_bytes: u64
+    pub producer_counts: Vec<ProducerAuditCount>
+    pub failure_groups: Vec<FailureGroup>
+    pub corrupt_entries: Vec<CorruptCacheEntry>
+    pub selections: Vec<SelectionAudit>
+    pub precompile_indices: Vec<PrecompileIndexAudit>
+    pub traces: Vec<TraceAudit>
+    pub total_draws: u64
+    pub total_dispatches: u64
+    pub total_indirect: u64
+    pub total_barriers: u64
+    pub total_presents: u64
+    pub notes: Vec<str>
+}
+
+/// Construct an empty `GpuAuditReport`.
+pub fn GpuAuditReport.empty() -> GpuAuditReport {
+    GpuAuditReport {
+        namespaces_scanned: []
+        shader_entries: 0
+        failure_entries: 0
+        deterministic_failures: 0
+        metallib_entries: 0
+        corrupt_count: 0
+        cache_total_bytes: 0
+        producer_counts: []
+        failure_groups: []
+        corrupt_entries: []
+        selections: []
+        precompile_indices: []
+        traces: []
+        total_draws: 0
+        total_dispatches: 0
+        total_indirect: 0
+        total_barriers: 0
+        total_presents: 0
+        notes: []
+    }
+}
+
+priv fn cache_entry_kind_str(kind: shader_cache.CacheEntryKind) -> str {
+    match kind {
+        .Shader => "shader"
+        .Failure => "failure"
+        .Metallib => "metallib"
+    }
+}
+
+priv fn shader_error_category(err: shader_types.ShaderError) -> str {
+    match err {
+        .Convert { .. } => "convert"
+        .InvalidInput { .. } => "invalid_input"
+        .Unsupported { .. } => "unsupported"
+        .StageMismatch { .. } => "stage_mismatch"
+        .Load { .. } => "load"
+        .Io { .. } => "io"
+        .Helper { .. } => "helper"
+        .Metal { .. } => "metal"
+    }
+}
+
+priv fn precompile_version_str(v: shader_cache.PrecompileIndexVersion) -> str {
+    match v {
+        .V1 => "v1"
+        .V2 => "v2"
+    }
+}
+
+/// Normalize `block N instruction M` coordinates, long `0x...` hex literals,
+/// and 16+ char hex hashes in a shader failure message so related `.aw2e`
+/// diagnostics aggregate cleanly (strictly UTF-8-byte-safe, zero `str[a..b]`).
+pub fn normalize_shader_error(raw: str) -> str {
+    let lines = split_lines_safe(raw)
+    let first_line = if lines.is_empty() { trim_ascii_str(raw) } else { trim_ascii_str(lines[0]) }
+    let bytes: [u8] = first_line
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(if n < 192 { n } else { 192 })
+    let i: u64 = 0
+    while i < n && out.len() < 180 {
+        if bytes_match_at(bytes, i, b"block ") {
+            let p1 = i + 6
+            let d1 = p1
+            while d1 < n && is_ascii_digit(bytes[d1]) { d1 += 1 }
+            if d1 > p1 && bytes_match_at(bytes, d1, b" instruction ") {
+                let p2 = d1 + 13
+                let d2 = p2
+                while d2 < n && is_ascii_digit(bytes[d2]) { d2 += 1 }
+                if d2 > p2 {
+                    out.push_bytes(b"block <n> instruction <n>")
+                    i = d2
+                    continue
+                }
+            }
+        }
+        if i + 2 < n && bytes[i] == '0' && (bytes[i + 1] == 'x' || bytes[i + 1] == 'X') && is_ascii_hexdigit(bytes[i + 2]) {
+            let j = i + 2
+            while j < n && is_ascii_hexdigit(bytes[j]) { j += 1 }
+            if j - (i + 2) >= 6 {
+                out.push_bytes(b"0x<hex>")
+            } else {
+                out.push_bytes(bytes[i..j])
+            }
+            i = j
+            continue
+        }
+        if is_ascii_hexdigit(bytes[i]) && (i == 0 || !is_ascii_alnum(bytes[i - 1])) {
+            let j = i
+            while j < n && is_ascii_hexdigit(bytes[j]) { j += 1 }
+            if j - i >= 16 && (j == n || !is_ascii_alnum(bytes[j])) {
+                out.push_bytes(b"<hash>")
+                i = j
+                continue
+            }
+        }
+        let b = bytes[i]
+        if b < 0x80u8 {
+            out.push_byte(b)
+            i += 1
+        } else {
+            // Copy one complete UTF-8 scalar (first_line is valid UTF-8).
+            let seq_end = i + 1
+            while seq_end < n && (bytes[seq_end] & 0xC0u8) == 0x80u8 {
+                seq_end += 1
+            }
+            if out.len() + (seq_end - i) > 180 {
+                break
+            }
+            out.push_bytes(bytes[i..seq_end])
+            i = seq_end
+        }
+    }
+    if i < n {
+        out.push_bytes(b"...")
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { .. } => safe_truncate_ellipsis(first_line, 180)
+    }
+}
+
+priv fn add_producer_count(mut counts: Vec<ProducerAuditCount>, producer: shader_types.ShaderProducer, delta: u64) {
+    if delta == 0 { return }
+    for i in 0u64..counts.len() {
+        if counts[i].producer == producer {
+            counts[i].count = factory_json.sat_add_u64(counts[i].count, delta)
+            return
+        }
+    }
+    counts.push(ProducerAuditCount { producer, count: delta })
+}
+
+priv fn sort_audit_producers(mut counts: Vec<ProducerAuditCount>) {
+    counts.sort_by { a, b =>
+        let ta = a.producer.to_tag()
+        let tb = b.producer.to_tag()
+        if ta < tb { .Less } else if ta > tb { .Greater } else { .Equal }
+    }
+}
+
+priv fn record_failure_group(
+    mut groups: Vec<FailureGroup>,
+    category: str,
+    message: str,
+    sample_key: str,
+    max_samples: u64,
+) {
+    for i in 0u64..groups.len() {
+        if groups[i].category == category && groups[i].message == message {
+            groups[i].count += 1
+            if max_samples > 0 && groups[i].sample_keys.len() < max_samples && !sample_key.is_empty() {
+                if !groups[i].sample_keys.contains(sample_key) {
+                    groups[i].sample_keys.push(sample_key.clone())
+                }
+            }
+            return
+        }
+    }
+    let samples: Vec<str> = []
+    if max_samples > 0 && !sample_key.is_empty() {
+        samples.push(sample_key.clone())
+    }
+    groups.push(FailureGroup {
+        category: category.clone()
+        message: message.clone()
+        count: 1
+        sample_keys: samples
+    })
+}
+
+priv fn merge_failure_group(mut groups: Vec<FailureGroup>, incoming: FailureGroup, max_samples: u64) {
+    for i in 0u64..groups.len() {
+        if groups[i].category == incoming.category && groups[i].message == incoming.message {
+            groups[i].count = factory_json.sat_add_u64(groups[i].count, incoming.count)
+            for s in incoming.sample_keys {
+                if max_samples > 0 && groups[i].sample_keys.len() >= max_samples { break }
+                if !groups[i].sample_keys.contains(s) {
+                    groups[i].sample_keys.push(s.clone())
+                }
+            }
+            return
+        }
+    }
+    groups.push(incoming.clone())
+}
+
+priv fn sort_failure_groups(mut groups: Vec<FailureGroup>) {
+    groups.sort_by { a, b =>
+        cmp_u64_desc(a.count, b.count)
+            .then(std.text.cmp(a.category, b.category))
+            .then(std.text.cmp(a.message, b.message))
+    }
+}
+
+priv fn sort_corrupt_entries(mut entries: Vec<CorruptCacheEntry>) {
+    entries.sort_by { a, b =>
+        std.text.cmp(a.ns, b.ns).then(std.text.cmp(a.rel_path, b.rel_path))
+    }
+}
+
+/// Merge `other` into `dst`, keeping totals, producer counts, failure groups,
+/// and corrupt entries deterministically sorted.
+pub fn GpuAuditReport.merge(mut dst: GpuAuditReport, other: GpuAuditReport, max_samples: u64) {
+    for i in 0u64..other.namespaces_scanned.len() {
+        let ns = other.namespaces_scanned[i]
+        if !dst.namespaces_scanned.contains(ns) {
+            dst.namespaces_scanned.push(ns.clone())
+        }
+    }
+    dst.namespaces_scanned.sort()
+    dst.shader_entries = factory_json.sat_add_u64(dst.shader_entries, other.shader_entries)
+    dst.failure_entries = factory_json.sat_add_u64(dst.failure_entries, other.failure_entries)
+    dst.deterministic_failures = factory_json.sat_add_u64(dst.deterministic_failures, other.deterministic_failures)
+    dst.metallib_entries = factory_json.sat_add_u64(dst.metallib_entries, other.metallib_entries)
+    dst.corrupt_count = factory_json.sat_add_u64(dst.corrupt_count, other.corrupt_count)
+    dst.cache_total_bytes = factory_json.sat_add_u64(dst.cache_total_bytes, other.cache_total_bytes)
+    for i in 0u64..other.producer_counts.len() {
+        add_producer_count(mut dst.producer_counts, other.producer_counts[i].producer, other.producer_counts[i].count)
+    }
+    sort_audit_producers(mut dst.producer_counts)
+    for i in 0u64..other.failure_groups.len() {
+        merge_failure_group(mut dst.failure_groups, other.failure_groups[i], max_samples)
+    }
+    sort_failure_groups(mut dst.failure_groups)
+    for i in 0u64..other.corrupt_entries.len() {
+        dst.corrupt_entries.push(other.corrupt_entries[i].clone())
+    }
+    sort_corrupt_entries(mut dst.corrupt_entries)
+    for i in 0u64..other.selections.len() {
+        dst.selections.push(other.selections[i].clone())
+    }
+    for i in 0u64..other.precompile_indices.len() {
+        dst.precompile_indices.push(other.precompile_indices[i].clone())
+    }
+    for i in 0u64..other.traces.len() {
+        let t = other.traces[i]
+        dst.total_draws = factory_json.sat_add_u64(dst.total_draws, t.draws)
+        dst.total_dispatches = factory_json.sat_add_u64(dst.total_dispatches, t.dispatches)
+        dst.total_indirect = factory_json.sat_add_u64(dst.total_indirect, t.indirect)
+        dst.total_barriers = factory_json.sat_add_u64(dst.total_barriers, t.barriers)
+        dst.total_presents = factory_json.sat_add_u64(dst.total_presents, t.presents)
+        dst.traces.push(t.clone())
+    }
+    for i in 0u64..other.notes.len() {
+        dst.notes.push(other.notes[i].clone())
+    }
+}
+
+/// Audit a single Tier-1 shader cache namespace `<cache_root>/<ns>` using
+/// `shader_cache.ShaderCache.scan(true)` and grouping valid deterministic `.aw2e`
+/// failure entries via `shader_cache.decode_aw2e`.
+pub fn audit_shader_cache_namespace(
+    cache_root: str,
+    ns: str,
+    max_samples: u64,
+) -> GpuAuditReport needs { std.sys.Fs } fails { ReportError } {
+    let clean_root = sanitize_read_path(cache_root)?
+    if lstat_nofollow(clean_root) is .Some(st) {
+        if st.kind is .Symlink {
+            fail .SymlinkRejected { path: clean_root }
+        }
+        if !(st.kind is .Dir) {
+            fail .InvalidPath { path: clean_root, reason: "shader cache root is not a directory" }
+        }
+    } else {
+        fail .NotFound { path: clean_root }
+    }
+    let ns_dir = shader_types.join_path(clean_root, ns)
+    if lstat_nofollow(ns_dir) is .Some(nst) && nst.kind is .Symlink {
+        fail .SymlinkRejected { path: ns_dir }
+    }
+    let cfg = shader_types.CacheConfig {
+        disk_dir: .Some(clean_root)
+        memory_limit_bytes: 0
+    }
+    let cache = try {
+        shader_cache.ShaderCache.new(cfg, ns)?
+    } catch {
+        e => fail map_cache_err(e)
+    }
+    let scan = try {
+        cache.scan(true)?
+    } catch {
+        e => fail map_cache_err(e)
+    }
+    let rep = GpuAuditReport.empty()
+    rep.namespaces_scanned.push(ns.clone())
+    rep.shader_entries = scan.shader_entries
+    rep.failure_entries = scan.failure_entries
+    rep.metallib_entries = scan.metallib_entries
+    rep.corrupt_count = scan.corrupt_entries
+    rep.cache_total_bytes = scan.total_bytes
+    for i in 0u64..scan.producer_counts.len() {
+        add_producer_count(mut rep.producer_counts, scan.producer_counts[i].producer, scan.producer_counts[i].count)
+    }
+    sort_audit_producers(mut rep.producer_counts)
+
+    for i in 0u64..scan.entries.len() {
+        let ent = scan.entries[i]
+        if !ent.valid {
+            rep.corrupt_entries.push(CorruptCacheEntry {
+                ns: ns.clone()
+                rel_path: ent.rel_path.clone()
+                kind: cache_entry_kind_str(ent.kind)
+                size_bytes: ent.size_bytes
+                reason: if ent.error is .Some(em) { em.clone() } else { "corrupt cache entry" }
+            })
+            continue
+        }
+        if ent.kind == .Failure {
+            let .Some(key) = ent.key else { continue }
+            let full = shader_types.join_path(ns_dir, ent.rel_path)
+            let .Ok(raw) = try shader_cache.read_regular_bytes(full, shader_cache.MAX_FAILURE_ENTRY_BYTES) else {
+                continue
+            }
+            match (try shader_cache.decode_aw2e(raw, key)) {
+                .Ok(se) => {
+                    let is_det = shader_cache.is_deterministic_error(se)
+                    if is_det {
+                        rep.deterministic_failures += 1
+                    }
+                    let cat = shader_error_category(se)
+                    let msg = normalize_shader_error(se.message())
+                    record_failure_group(mut rep.failure_groups, cat, msg, key.to_hex(), max_samples)
+                }
+                .Err(de) => {
+                    rep.corrupt_count += 1
+                    rep.corrupt_entries.push(CorruptCacheEntry {
+                        ns: ns.clone()
+                        rel_path: ent.rel_path.clone()
+                        kind: "failure"
+                        size_bytes: ent.size_bytes
+                        reason: de.message()
+                    })
+                }
+            }
+        }
+    }
+    sort_failure_groups(mut rep.failure_groups)
+    sort_corrupt_entries(mut rep.corrupt_entries)
+    rep
+}
+
+/// Audit a shader cache directory (either a root containing namespace subdirectories
+/// or a single namespace directory containing 2-hex-digit shard folders).
+pub fn audit_shader_cache_dir(
+    dir: str,
+    max_samples: u64,
+) -> GpuAuditReport needs { std.sys.Fs } fails { ReportError } {
+    let clean = sanitize_read_path(dir)?
+    let st = match lstat_nofollow(clean) {
+        .Some(s) => s
+        .None => fail .NotFound { path: clean }
+    }
+    if st.kind is .Symlink {
+        fail .SymlinkRejected { path: clean }
+    }
+    if !(st.kind is .Dir) {
+        fail .InvalidPath { path: clean, reason: "shader cache path is not a directory" }
+    }
+    let children = try {
+        std.sys.Fs.list(clean)?
+    } catch {
+        e => fail map_io_err(clean, "list", e)
+    }
+    let looks_like_ns = for i in 0u64..children.len() {
+        let ch = children[i]
+        if ch.kind == .Dir && shader_cache.is_shard_dir_name(ch.name) {
+            break true
+        }
+    } else {
+        false
+    }
+    if looks_like_ns {
+        if rfind_byte_str(clean, '/') is .Some(slash) {
+            let parent = if slash == 0 { "/" } else { safe_slice_str(clean, 0, slash) }
+            let ns = safe_slice_from(clean, slash + 1)
+            if !ns.is_empty() && ns != "." && ns != ".." {
+                return audit_shader_cache_namespace(parent, ns, max_samples)?
+            }
+        } else {
+            return audit_shader_cache_namespace(".", clean, max_samples)?
+        }
+    }
+
+    let subdirs: Vec<str> = []
+    let combined = GpuAuditReport.empty()
+    for i in 0u64..children.len() {
+        let ch = children[i]
+        if ch.name.is_empty() || ch.name == "." || ch.name == ".." || ch.name.starts_with(".") {
+            continue
+        }
+        let child_path = shader_types.join_path(clean, ch.name)
+        match lstat_nofollow(child_path) {
+            .Some(cst) if cst.kind is .Symlink => {
+                combined.notes.push("skipped symlinked entry: $child_path")
+            }
+            .Some(cst) if cst.kind is .Dir => subdirs.push(ch.name.clone())
+            _ => {}
+        }
+    }
+    subdirs.sort()
+    for i in 0u64..subdirs.len() {
+        let sub = audit_shader_cache_namespace(clean, subdirs[i], max_samples)?
+        combined.merge(sub, max_samples)
+    }
+    combined
+}
+
+/// Purely parse and validate a `port-shader-selection-v1` document (reusing `shader_cache`).
+pub fn audit_shader_selection_text(
+    label: str,
+    text: str,
+    expected_policy: Option<shader_types.CompilerPolicy>,
+    expected_ns: Option<str>,
+) -> SelectionAudit {
+    let sel = match (try shader_cache.parse_shader_selection(text)) {
+        .Ok(s) => s
+        .Err(e) => {
+            return SelectionAudit {
+                path: label.clone()
+                compiler: ""
+                fingerprint: ""
+                recipe_count: 0
+                valid: false
+                error: .Some(e.message())
+            }
+        }
+    }
+    if expected_policy is .Some(pol) && expected_ns is .Some(ns) {
+        if (try shader_cache.verify_shader_selection(sel, pol, ns)) is .Err(e) {
+            return SelectionAudit {
+                path: label.clone()
+                compiler: sel.compiler.clone()
+                fingerprint: sel.fingerprint()
+                recipe_count: sel.recipes.len()
+                valid: false
+                error: .Some(e.message())
+            }
+        }
+    }
+    SelectionAudit {
+        path: label.clone()
+        compiler: sel.compiler.clone()
+        fingerprint: sel.fingerprint()
+        recipe_count: sel.recipes.len()
+        valid: true
+        error: .None
+    }
+}
+
+/// Read a `port-shader-selection-v1` file via bounded no-follow read and audit it.
+pub fn audit_shader_selection_file(
+    path: str,
+    expected_policy: Option<shader_types.CompilerPolicy>,
+    expected_ns: Option<str>,
+) -> SelectionAudit needs { std.sys.Fs } fails { ReportError } {
+    let text = read_text_bounded_nofollow(path, shader_cache.MAX_SELECTION_BYTES)?
+    audit_shader_selection_text(path, text, expected_policy, expected_ns)
+}
+
+/// Load (and optionally hash-verify) a sealed `precompiled.tsv` index under `root`.
+pub fn audit_precompile_index(
+    root: str,
+    verify_files: bool,
+    expected_platform: Option<shader_types.ApplePlatform>,
+) -> PrecompileIndexAudit needs { std.sys.Fs } fails { ReportError } {
+    let clean = sanitize_read_path(root)?
+    let st = match lstat_nofollow(clean) {
+        .Some(s) => s
+        .None => fail .NotFound { path: clean }
+    }
+    if st.kind is .Symlink {
+        fail .SymlinkRejected { path: clean }
+    }
+    if !(st.kind is .Dir) {
+        fail .InvalidPath { path: clean, reason: "precompile index root is not a directory" }
+    }
+    let idx = match (try shader_cache.PrecompileIndex.load(clean)) {
+        .Ok(v) => v
+        .Err(e) => {
+            return PrecompileIndexAudit {
+                root: clean
+                version: ""
+                policy: ""
+                platform: ""
+                minimum_os: ""
+                entry_count: 0
+                verified_files: 0
+                verified_bytes: 0
+                valid: false
+                error: .Some(e.message())
+            }
+        }
+    }
+    let ver_s = precompile_version_str(idx.version)
+    let pol_s = idx.policy.as_str()
+    let plat_s = idx.platform.as_str()
+    let min_os = idx.minimum_os.clone()
+    let entries = idx.entries.len()
+    if !verify_files {
+        return PrecompileIndexAudit {
+            root: clean
+            version: ver_s
+            policy: pol_s
+            platform: plat_s
+            minimum_os: min_os
+            entry_count: entries
+            verified_files: 0
+            verified_bytes: 0
+            valid: true
+            error: .None
+        }
+    }
+    match (try idx.verify_files(expected_platform)) {
+        .Ok(verified) => PrecompileIndexAudit {
+            root: clean
+            version: ver_s
+            policy: pol_s
+            platform: plat_s
+            minimum_os: min_os
+            entry_count: entries
+            verified_files: verified.verified_files
+            verified_bytes: verified.total_bytes
+            valid: true
+            error: .None
+        }
+        .Err(e) => PrecompileIndexAudit {
+            root: clean
+            version: ver_s
+            policy: pol_s
+            platform: plat_s
+            minimum_os: min_os
+            entry_count: entries
+            verified_files: 0
+            verified_bytes: 0
+            valid: false
+            error: .Some(e.message())
+        }
+    }
+}
+
+priv fn count_trace_barriers(data: [u8]) -> u64 {
+    let .Ok(reader) = try trace_format.Reader.new(data) else { return 0 }
+    let total: u64 = 0
+    loop {
+        match (try reader.next()) {
+            .Ok(.None) => break
+            .Ok(.Some(rec)) => {
+                if rec.call is .ResourceBarrier { barriers, .. } {
+                    total = factory_json.sat_add_u64(total, barriers.len() / 32)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    total
+}
+
+/// Purely audit an in-memory `AW2DTRC\0` D3D12 binary trace via `trace_format.stats`.
+pub fn audit_trace_bytes(label: str, data: [u8]) -> TraceAudit fails { ReportError } {
+    let st = try {
+        trace_format.stats(data, .None)?
+    } catch {
+        e => fail map_trace_err(e)
+    }
+    let barrier_calls = st.per_op.get_cloned("ResourceBarrier") ?? 0
+    let barriers = if barrier_calls > 0 { count_trace_barriers(data) } else { 0 }
+    TraceAudit {
+        label: label.clone()
+        bytes: st.bytes
+        records: st.records
+        frames: st.frames
+        presents: st.frames
+        draws: st.draws
+        dispatches: st.dispatches
+        indirect: st.indirect
+        barriers
+        barrier_calls
+        threads: st.threads.len()
+        duration_ns: st.duration_ns
+        created: st.created
+        released: st.released
+        upload_bytes: st.upload_bytes
+        decode_errors: st.decode_errors.len()
+        truncated: st.truncated
+    }
+}
+
+/// Read an `AW2DTRC\0` trace file via bounded no-follow read and audit it.
+pub fn audit_trace_file(path: str) -> TraceAudit needs { std.sys.Fs } fails { ReportError } {
+    let data = read_bytes_bounded_nofollow(path, MAX_TRACE_BYTES)?
+    audit_trace_bytes(path, data)?
+}
+
+/// Append a `TraceAudit` to `rep` and update aggregate draw/dispatch/barrier/present totals.
+pub fn GpuAuditReport.add_trace(mut rep: GpuAuditReport, t: TraceAudit) {
+    rep.total_draws = factory_json.sat_add_u64(rep.total_draws, t.draws)
+    rep.total_dispatches = factory_json.sat_add_u64(rep.total_dispatches, t.dispatches)
+    rep.total_indirect = factory_json.sat_add_u64(rep.total_indirect, t.indirect)
+    rep.total_barriers = factory_json.sat_add_u64(rep.total_barriers, t.barriers)
+    rep.total_presents = factory_json.sat_add_u64(rep.total_presents, t.presents)
+    rep.traces.push(t.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Text & strict RFC 8259 JSON formatters
+// ---------------------------------------------------------------------------
+
+/// Format `r` as a concise multi-line text summary.
+pub fn format_gpu_audit_text(r: GpuAuditReport) -> str {
+    let out = std.text.Builder.with_capacity(512)
+    out.push_line("=== GPU Audit Report ===")
+    out.push_line(
+        "Cache   : namespaces=${r.namespaces_scanned.len()} shaders=${r.shader_entries} failures=${r.failure_entries} (deterministic=${r.deterministic_failures}) metallibs=${r.metallib_entries} corrupt=${r.corrupt_count} size=${fmt_bytes_human(r.cache_total_bytes)}"
+    )
+    if !r.producer_counts.is_empty() {
+        out.push_line("Producers:")
+        for i in 0u64..r.producer_counts.len() {
+            let pc = r.producer_counts[i]
+            out.push_line("  ${pc.producer.as_str()}: ${pc.count}")
+        }
+    }
+    if !r.failure_groups.is_empty() {
+        out.push_line("Failure groups (${r.failure_groups.len()}):")
+        for i in 0u64..r.failure_groups.len() {
+            let fg = r.failure_groups[i]
+            out.push_line("  x${fg.count} [${fg.category}] ${fg.message}")
+            for s in fg.sample_keys {
+                out.push_line("    - $s")
+            }
+        }
+    }
+    if !r.corrupt_entries.is_empty() {
+        out.push_line("Corrupt entries (${r.corrupt_entries.len()}):")
+        for i in 0u64..r.corrupt_entries.len() {
+            let ce = r.corrupt_entries[i]
+            out.push_line("  ${ce.ns}/${ce.rel_path} (${ce.kind}, ${ce.size_bytes} B): ${ce.reason}")
+        }
+    }
+    if !r.selections.is_empty() {
+        out.push_line("Selections (${r.selections.len()}):")
+        for i in 0u64..r.selections.len() {
+            let sel = r.selections[i]
+            let tag = if sel.valid { "ok" } else { "invalid" }
+            out.push_line("  [$tag] ${sel.path} compiler=${sel.compiler} recipes=${sel.recipe_count}")
+            if sel.error is .Some(err) {
+                out.push_line("    error: $err")
+            }
+        }
+    }
+    if !r.precompile_indices.is_empty() {
+        out.push_line("Precompile indices (${r.precompile_indices.len()}):")
+        for i in 0u64..r.precompile_indices.len() {
+            let pi = r.precompile_indices[i]
+            let tag = if pi.valid { "ok" } else { "invalid" }
+            out.push_line("  [$tag] ${pi.root} ${pi.version} ${pi.policy} ${pi.platform} entries=${pi.entry_count} verified=${pi.verified_files}")
+            if pi.error is .Some(err) {
+                out.push_line("    error: $err")
+            }
+        }
+    }
+    if !r.traces.is_empty() {
+        out.push_line(
+            "Traces  : count=${r.traces.len()} presents=${r.total_presents} draws=${r.total_draws} dispatches=${r.total_dispatches} indirect=${r.total_indirect} barriers=${r.total_barriers}"
+        )
+        for i in 0u64..r.traces.len() {
+            let t = r.traces[i]
+            let trunc = if t.truncated { " [TRUNCATED]" } else { "" }
+            out.push_line(
+                "  ${t.label}: ${t.records} records, ${t.presents} presents, ${t.draws} draws, ${t.dispatches} dispatches, ${t.barriers} barriers (${t.barrier_calls} calls), ${t.threads} threads, ${t.decode_errors} decode_errors$trunc"
+            )
+        }
+    }
+    for i in 0u64..r.notes.len() {
+        out.push_line("note: ${r.notes[i]}")
+    }
+    out.finish()
+}
+
+/// Write `r` into `w` as strict RFC 8259 JSON.
+pub fn write_gpu_audit_json(mut w: std.json.Writer, r: GpuAuditReport) {
+    w.begin_object()
+    factory_json.write_str_array(mut w, "namespaces_scanned", r.namespaces_scanned)
+    w.field_u64("shader_entries", r.shader_entries)
+    w.field_u64("failure_entries", r.failure_entries)
+    w.field_u64("deterministic_failures", r.deterministic_failures)
+    w.field_u64("metallib_entries", r.metallib_entries)
+    w.field_u64("corrupt_count", r.corrupt_count)
+    w.field_u64("cache_total_bytes", r.cache_total_bytes)
+    w.key("producer_counts")
+    w.begin_object()
+    for i in 0u64..r.producer_counts.len() {
+        w.field_u64(r.producer_counts[i].producer.as_str(), r.producer_counts[i].count)
+    }
+    w.end_object()
+    w.key("failure_groups")
+    w.begin_array()
+    for i in 0u64..r.failure_groups.len() {
+        let fg = r.failure_groups[i]
+        w.begin_object()
+        w.field_str("category", fg.category)
+        w.field_str("message", fg.message)
+        w.field_u64("count", fg.count)
+        factory_json.write_str_array(mut w, "sample_keys", fg.sample_keys)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("corrupt_entries")
+    w.begin_array()
+    for i in 0u64..r.corrupt_entries.len() {
+        let ce = r.corrupt_entries[i]
+        w.begin_object()
+        w.field_str("namespace", ce.ns)
+        w.field_str("rel_path", ce.rel_path)
+        w.field_str("kind", ce.kind)
+        w.field_u64("size_bytes", ce.size_bytes)
+        w.field_str("reason", ce.reason)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("selections")
+    w.begin_array()
+    for i in 0u64..r.selections.len() {
+        let sel = r.selections[i]
+        w.begin_object()
+        w.field_str("path", sel.path)
+        w.field_str("compiler", sel.compiler)
+        w.field_str("fingerprint", sel.fingerprint)
+        w.field_u64("recipe_count", sel.recipe_count)
+        w.field_bool("valid", sel.valid)
+        factory_json.write_nullable_str(mut w, "error", sel.error)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("precompile_indices")
+    w.begin_array()
+    for i in 0u64..r.precompile_indices.len() {
+        let pi = r.precompile_indices[i]
+        w.begin_object()
+        w.field_str("root", pi.root)
+        w.field_str("version", pi.version)
+        w.field_str("policy", pi.policy)
+        w.field_str("platform", pi.platform)
+        w.field_str("minimum_os", pi.minimum_os)
+        w.field_u64("entry_count", pi.entry_count)
+        w.field_u64("verified_files", pi.verified_files)
+        w.field_u64("verified_bytes", pi.verified_bytes)
+        w.field_bool("valid", pi.valid)
+        factory_json.write_nullable_str(mut w, "error", pi.error)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("traces")
+    w.begin_array()
+    for i in 0u64..r.traces.len() {
+        let t = r.traces[i]
+        w.begin_object()
+        w.field_str("label", t.label)
+        w.field_u64("bytes", t.bytes)
+        w.field_u64("records", t.records)
+        w.field_u64("frames", t.frames)
+        w.field_u64("presents", t.presents)
+        w.field_u64("draws", t.draws)
+        w.field_u64("dispatches", t.dispatches)
+        w.field_u64("indirect", t.indirect)
+        w.field_u64("barriers", t.barriers)
+        w.field_u64("barrier_calls", t.barrier_calls)
+        w.field_u64("threads", t.threads)
+        w.field_u64("duration_ns", t.duration_ns)
+        w.field_u64("created", t.created)
+        w.field_u64("released", t.released)
+        w.field_u64("upload_bytes", t.upload_bytes)
+        w.field_u64("decode_errors", t.decode_errors)
+        w.field_bool("truncated", t.truncated)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_u64("total_draws", r.total_draws)
+    w.field_u64("total_dispatches", r.total_dispatches)
+    w.field_u64("total_indirect", r.total_indirect)
+    w.field_u64("total_barriers", r.total_barriers)
+    w.field_u64("total_presents", r.total_presents)
+    factory_json.write_str_array(mut w, "notes", r.notes)
+    w.end_object()
+}
+
+/// Serialize `r` to compact strict RFC 8259 JSON.
+pub fn format_gpu_audit_json(r: GpuAuditReport) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    write_gpu_audit_json(mut w, r)
+    w.finish()
+}
+
+/// Serialize `r` to 2-space pretty-printed strict RFC 8259 JSON.
+pub fn format_gpu_audit_json_pretty(r: GpuAuditReport) -> str {
+    factory_json.pretty_from_compact(format_gpu_audit_json(r))
+}
+
+/// Serialize `r` wrapped in a `factory_json` `schema_version: 1` envelope (`command: "gpu-audit"`).
+pub fn gpu_audit_envelope_json(r: GpuAuditReport) -> str fails { ReportError } {
+    wrap_envelope_json("gpu-audit", format_gpu_audit_json(r))?
+}
+
+/// Format a `factory_json.ShaderCaptureInspectReport` (matching the
+/// `shader-capture-inspect.json` contract fixture) as readable text.
+pub fn format_shader_capture_inspect(r: factory_json.ShaderCaptureInspectReport) -> str {
+    let out = std.text.Builder.with_capacity(512)
+    out.push_line("=== Shader Capture Inspect ===")
+    out.push_line("Standalone requests: ${r.standalone_requests}")
+    let kind_keys = port_manifest.sorted_map_keys(r.standalone_by_kind)
+    for k in kind_keys {
+        let cnt = r.standalone_by_kind.get_cloned(k) ?? 0
+        out.push_line("  $k: $cnt")
+    }
+    out.push_line("PSO recipes        : ${r.pso_recipes}")
+    let var_keys = port_manifest.sorted_map_keys(r.recipes_by_variant)
+    for k in var_keys {
+        let cnt = r.recipes_by_variant.get_cloned(k) ?? 0
+        out.push_line("  $k: $cnt")
+    }
+    out.push_line("iOS compatibility  : supported=${r.ios_supported} unsupported=${r.ios_unsupported}")
+    out.push_line("Integrity          : missing_blobs=${r.missing_blobs} corrupt_blobs=${r.corrupt_blobs} corrupt_records=${r.corrupt_records}")
+    if !r.gpu_families.is_empty() {
+        out.push_line("GPU families       : ${std.text.join(r.gpu_families, ", ")}")
+    }
+    if !r.os_targets.is_empty() {
+        out.push_line("OS targets         : ${std.text.join(r.os_targets, ", ")}")
+    }
+    let issue_keys = port_manifest.sorted_map_keys(r.issues)
+    if !issue_keys.is_empty() {
+        out.push_line("Issues (${issue_keys.len()}):")
+        for k in issue_keys {
+            if r.issues.get_view(k) is .Some(iss) {
+                out.push_line("  x${iss.count}: $k")
+                for h in iss.sample_hashes {
+                    out.push_line("    - $h")
+                }
+            }
+        }
+    }
+    if !r.sources.shaders.is_empty() {
+        out.push_line("Shader sources     : ${std.text.join(r.sources.shaders, ", ")}")
+    }
+    if !r.sources.pipelines.is_empty() {
+        out.push_line("Pipeline sources   : ${std.text.join(r.sources.pipelines, ", ")}")
+    }
+    out.finish()
+}
+
+/// Serialize `r` as the canonical `shader-capture-inspect` JSON envelope matching
+/// `factory_json.write_shader_capture_inspect` and the Swift UI fixture.
+pub fn format_shader_capture_inspect_json(r: factory_json.ShaderCaptureInspectReport) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_u64("schema_version", factory_json.SCHEMA_VERSION.to_u64())
+    w.field_str("command", "shader-capture-inspect")
+    w.field_bool("ok", true)
+    w.field_i64("exit_code", factory_json.exit_codes.OK.to_i64())
+    w.key("data")
+    factory_json.write_shader_capture_inspect(mut w, r)
+    w.field_null("error")
+    w.end_object()
+    factory_json.pretty_from_compact(w.finish())
+}

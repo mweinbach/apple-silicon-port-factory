@@ -1,0 +1,1123 @@
+/// Pure-Blood, zero-FFI frame-report, boot-triage, GPU/shader audit, and
+/// storage estimation library (`factory_report`).
+///
+/// Core invariants:
+/// - Zero `str[a..b]` indexing anywhere in this package: every substring and
+///   truncation slices raw `[u8]` after verifying UTF-8 character boundaries
+///   via `is_char_boundary` / `floor_char_boundary` and `std.text.from_utf8_slice`.
+/// - Every division and percentile denominator is guarded against `0`.
+/// - Every floating-point value emitted to strict JSON is checked with
+///   `factory_json.require_finite_f64` (never emits `NaN` or `Infinity`).
+/// - All filesystem helpers declare `needs { std.sys.Fs }`, validate paths
+///   against NUL, control bytes, and `..` traversal, bound reads, and refuse
+///   to follow symlinks.
+namespace factory_report
+
+/// Maximum byte size accepted when reading a text log or JSON frame report (64 MiB).
+pub const MAX_LOG_BYTES: u64 = 64u64 << 20
+
+/// Maximum byte size accepted when reading a binary `AW2DTRC\0` trace file (256 MiB).
+pub const MAX_TRACE_BYTES: u64 = 256u64 << 20
+
+/// Default maximum directory traversal depth for storage estimation.
+pub const DEFAULT_MAX_WALK_DEPTH: u64 = 32
+
+/// Default maximum filesystem entries inspected during storage estimation.
+pub const DEFAULT_MAX_WALK_ENTRIES: u64 = 250_000
+
+/// Default maximum UTF-8 byte length kept for a single retained log sample line.
+pub const DEFAULT_SAMPLE_MAX_BYTES: u64 = 240
+
+/// Typed error returned by `factory_report` parsers, formatters, and file helpers.
+@derive(Eq)
+pub enum ReportError {
+    InvalidInput { message: str }
+    ParseError { line: u64, message: str }
+    InvalidJson { message: str }
+    NonFiniteFloat { field: str }
+    InvalidUtf8 { path: str, message: str }
+    InvalidPath { path: str, reason: str }
+    PathTraversal { path: str, reason: str }
+    SymlinkRejected { path: str }
+    LimitExceeded { context: str, actual: u64, limit: u64 }
+    Cache { message: str }
+    Trace { message: str }
+    NotFound { path: str }
+    Io { path: str, message: str }
+}
+
+/// Format a `ReportError` as a single-line human-readable diagnostic string.
+pub fn ReportError.to_string(err: ReportError) -> str {
+    match err {
+        .InvalidInput { message } => "invalid input: $message"
+        .ParseError { line, message } => {
+            if line == 0 { "parse error: $message" } else { "parse error at line $line: $message" }
+        }
+        .InvalidJson { message } => "invalid JSON: $message"
+        .NonFiniteFloat { field } => {
+            if field.is_empty() {
+                "non-finite floating-point value is not valid RFC 8259 JSON"
+            } else {
+                "field '$field': non-finite floating-point value is not valid RFC 8259 JSON"
+            }
+        }
+        .InvalidUtf8 { path, message } => {
+            if path.is_empty() { "invalid UTF-8: $message" } else { "$path: invalid UTF-8: $message" }
+        }
+        .InvalidPath { path, reason } => "invalid path '$path': $reason"
+        .PathTraversal { path, reason } => "path traversal rejected '$path': $reason"
+        .SymlinkRejected { path } => "symlink rejected '$path'"
+        .LimitExceeded { context, actual, limit } => "$context limit exceeded ($actual > $limit)"
+        .Cache { message } => "shader cache error: $message"
+        .Trace { message } => "trace error: $message"
+        .NotFound { path } => "not found: '$path'"
+        .Io { path, message } => {
+            if path.is_empty() { "I/O error: $message" } else { "$path: $message" }
+        }
+    }
+}
+
+impl std.Show for ReportError {
+    fn show(x: ReportError, mut s: str) {
+        s.push(x.to_string())
+    }
+}
+
+/// Map a `std.sys.IoError` into `ReportError.NotFound` or `ReportError.Io`.
+pub fn map_io_err(path: str, action: str, err: std.sys.IoError) -> ReportError {
+    let label = if err.path.is_empty() { path } else { err.path }
+    if err.kind is .NotFound {
+        return .NotFound { path: label.clone() }
+    }
+    let detail = shader_cache.io_kind_str(err.kind)
+    .Io { path: label.clone(), message: "$action: $detail" }
+}
+
+/// Map a `factory_json.JsonError` into `ReportError`.
+pub fn map_json_err(err: factory_json.JsonError) -> ReportError {
+    if err.kind is .NonFiniteFloat {
+        let f = if err.field is .Some(name) { name.clone() } else { "" }
+        return .NonFiniteFloat { field: f }
+    }
+    .InvalidJson { message: err.format() }
+}
+
+/// Map a `shader_cache.CacheError` into `ReportError`.
+pub fn map_cache_err(err: shader_cache.CacheError) -> ReportError {
+    match err {
+        .NotFound { path, .. } => .NotFound { path: path.clone() }
+        .PathTraversal { path, message } => .PathTraversal { path: path.clone(), reason: message.clone() }
+        _ => .Cache { message: err.message() }
+    }
+}
+
+/// Map a `trace_format.TraceError` into `ReportError.Trace`.
+pub fn map_trace_err(err: trace_format.TraceError) -> ReportError {
+    .Trace { message: err.message() }
+}
+
+/// Severity level shared across boot-triage blockers and report diagnostics.
+@derive(Copy, Eq, Hash, Show)
+pub enum Severity {
+    Info
+    Warning
+    Error
+    Critical
+}
+
+/// Numeric severity rank (`0 = Info`, `1 = Warning`, `2 = Error`, `3 = Critical`).
+pub fn Severity.rank(s: Severity) -> u8 {
+    match s {
+        .Info => 0u8
+        .Warning => 1u8
+        .Error => 2u8
+        .Critical => 3u8
+    }
+}
+
+/// Compare two `Severity` values in descending severity order (`Critical` first).
+pub fn Severity.cmp_desc(a: Severity, b: Severity) -> Ordering {
+    let ra = a.rank()
+    let rb = b.rank()
+    if ra > rb { .Less } else if ra < rb { .Greater } else { .Equal }
+}
+
+/// Return the more severe of `a` and `b`.
+pub fn Severity.max(a: Severity, b: Severity) -> Severity {
+    if a.rank() >= b.rank() { a } else { b }
+}
+
+/// Return the canonical lowercase wire label for `s`.
+pub fn Severity.as_str(s: Severity) -> str {
+    match s {
+        .Info => "info"
+        .Warning => "warning"
+        .Error => "error"
+        .Critical => "critical"
+    }
+}
+
+/// Return the compact uppercase display tag for `s`.
+pub fn Severity.tag(s: Severity) -> str {
+    match s {
+        .Info => "INFO"
+        .Warning => "WARN"
+        .Error => "ERROR"
+        .Critical => "CRIT"
+    }
+}
+
+/// Parse a `Severity` from an ASCII case-insensitive string.
+pub fn Severity.parse(raw: str) -> Option<Severity> {
+    let t = port_manifest.to_ascii_lower(trim_ascii_str(raw))
+    if t == "info" { return .Some(.Info) }
+    if t == "warn" || t == "warning" { return .Some(.Warning) }
+    if t == "error" || t == "err" { return .Some(.Error) }
+    if t == "crit" || t == "critical" || t == "fatal" { return .Some(.Critical) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// ASCII byte predicates and comparison helpers
+// ---------------------------------------------------------------------------
+
+/// True when `b` is an ASCII whitespace byte (`' '`, `'\t'`, `'\r'`, `'\n'`, VT, FF).
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+/// True when `b` is an ASCII decimal digit (`0`..=`9`).
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// True when `b` is an ASCII letter (`A`..=`Z` or `a`..=`z`).
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+/// True when `b` is an ASCII alphanumeric byte.
+pub fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+/// True when `b` is an ASCII hexadecimal digit (`0`..=`9`, `a`..=`f`, `A`..=`F`).
+pub fn is_ascii_hexdigit(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Lowercase a single ASCII uppercase byte (`A`..=`Z` -> `a`..=`z`).
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// Compare two `u64` values ascending.
+pub fn cmp_u64_asc(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Compare two `u64` values descending.
+pub fn cmp_u64_desc(a: u64, b: u64) -> Ordering {
+    if a > b { .Less } else if a < b { .Greater } else { .Equal }
+}
+
+/// Total ascending comparison for `f64` (finite and infinite ordered naturally; `NaN` last).
+pub fn cmp_f64_asc(a: f64, b: f64) -> Ordering {
+    let an = std.f64.is_nan(a)
+    let bn = std.f64.is_nan(b)
+    if an && bn { return .Equal }
+    if an { return .Greater }
+    if bn { return .Less }
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Total descending comparison for `f64` (`NaN` last).
+pub fn cmp_f64_desc(a: f64, b: f64) -> Ordering {
+    let an = std.f64.is_nan(a)
+    let bn = std.f64.is_nan(b)
+    if an && bn { return .Equal }
+    if an { return .Greater }
+    if bn { return .Less }
+    if a > b { .Less } else if a < b { .Greater } else { .Equal }
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8-byte-safe string slicing, scanning, and number parsing (zero str[a..b])
+// ---------------------------------------------------------------------------
+
+/// Decode `raw[from..to]` as an owned UTF-8 `str`, returning `.None` if the
+/// range is out of bounds or not valid UTF-8.
+pub fn safe_bytes_to_str(raw: [u8], from: u64, to: u64) -> Option<str> {
+    if from > to || to > raw.len() {
+        return .None
+    }
+    if from == to {
+        return .Some("")
+    }
+    try {
+        .Some(std.text.from_utf8_slice(raw[from..to])?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+/// Copy `s` bytes in `[from..to]` into an owned `str`, returning `.None` when
+/// indices are out of bounds or do not fall on UTF-8 character boundaries.
+pub fn safe_slice_opt(s: str, from: u64, to: u64) -> Option<str> {
+    let n = s.len()
+    if from > to || to > n {
+        return .None
+    }
+    if !s.is_char_boundary(from) || !s.is_char_boundary(to) {
+        return .None
+    }
+    let raw: [u8] = s
+    safe_bytes_to_str(raw, from, to)
+}
+
+/// Copy `s` bytes in `[from..to]` into an owned `str`, returning `""` on any
+/// out-of-range index or mid-codepoint boundary.
+pub fn safe_slice_str(s: str, from: u64, to: u64) -> str {
+    safe_slice_opt(s, from, to) ?? ""
+}
+
+/// Copy `s` bytes from `from` through the end, returning `""` if out of range
+/// or not on a UTF-8 character boundary.
+pub fn safe_slice_from(s: str, from: u64) -> str {
+    safe_slice_opt(s, from, s.len()) ?? ""
+}
+
+/// Truncate `s` to at most `max_bytes` UTF-8 bytes without splitting a scalar value.
+pub fn safe_truncate_bytes(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    safe_slice_str(s, 0, cut)
+}
+
+/// Truncate `s` to at most `max_bytes` UTF-8 bytes, appending `"..."` when
+/// bytes were dropped (and `max_bytes >= 3`).
+pub fn safe_truncate_ellipsis(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    if max_bytes < 3 {
+        return safe_truncate_bytes(s, max_bytes)
+    }
+    let prefix = safe_truncate_bytes(s, max_bytes - 3)
+    "$prefix..."
+}
+
+/// Split `s` into owned lines matching `str::lines` semantics (`\n` or `\r\n`,
+/// omitting a single trailing newline), scanning raw UTF-8 bytes only.
+pub fn split_lines_safe(s: str) -> Vec<str> {
+    let raw: [u8] = s
+    let n = raw.len()
+    let out: Vec<str> = []
+    let pos: u64 = 0
+    while pos < n {
+        let nl = std.bytes.find_byte(raw, pos, n, '\n')
+        let end = if nl > pos && raw[nl - 1] == '\r' { nl - 1 } else { nl }
+        out.push(safe_bytes_to_str(raw, pos, end) ?? "")
+        pos = if nl < n { nl + 1 } else { n }
+    }
+    out
+}
+
+/// Trim leading and trailing ASCII whitespace using raw byte scanning.
+pub fn trim_ascii_str(s: str) -> str {
+    let raw: [u8] = s
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && is_ascii_ws(raw[start]) {
+        start += 1
+    }
+    while end > start && is_ascii_ws(raw[end - 1]) {
+        end -= 1
+    }
+    if start == 0 && end == raw.len() {
+        return s.clone()
+    }
+    safe_bytes_to_str(raw, start, end) ?? ""
+}
+
+/// Strip leading ASCII whitespace using raw byte scanning.
+pub fn trim_start_ascii_str(s: str) -> str {
+    let raw: [u8] = s
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && is_ascii_ws(raw[start]) {
+        start += 1
+    }
+    if start == 0 { return s.clone() }
+    safe_bytes_to_str(raw, start, end) ?? ""
+}
+
+/// Strip leading and trailing occurrences of ASCII byte `ch` from `s`.
+pub fn trim_ascii_byte_str(s: str, ch: u8) -> str {
+    if ch >= 128u8 { return s.clone() }
+    let raw: [u8] = s
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && raw[start] == ch {
+        start += 1
+    }
+    while end > start && raw[end - 1] == ch {
+        end -= 1
+    }
+    safe_bytes_to_str(raw, start, end) ?? ""
+}
+
+/// True when `haystack[at..]` begins with `needle` (exact byte match).
+pub fn bytes_match_at(haystack: [u8], at: u64, needle: [u8]) -> bool {
+    let nl = needle.len()
+    if at > haystack.len() || nl > haystack.len() - at {
+        return false
+    }
+    for i in 0u64..nl {
+        if haystack[at + i] != needle[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `haystack[at..]` begins with `needle` under ASCII case-insensitive comparison.
+pub fn bytes_match_ascii_ci_at(haystack: [u8], at: u64, needle: [u8]) -> bool {
+    let nl = needle.len()
+    if at > haystack.len() || nl > haystack.len() - at {
+        return false
+    }
+    for i in 0u64..nl {
+        if ascii_lower_byte(haystack[at + i]) != ascii_lower_byte(needle[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Find the first byte index `>= from` where `needle` occurs in `haystack`.
+pub fn find_sub_from_bytes(haystack: [u8], needle: [u8], from: u64) -> Option<u64> {
+    let hl = haystack.len()
+    let nl = needle.len()
+    if nl == 0 {
+        return if from <= hl { .Some(from) } else { .None }
+    }
+    if from > hl || nl > hl - from {
+        return .None
+    }
+    let last = hl - nl
+    let first = needle[0]
+    let i = from
+    while i <= last {
+        if haystack[i] == first && bytes_match_at(haystack, i, needle) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Find the first byte index `>= from` where `needle` occurs in `s` (exact UTF-8 bytes).
+pub fn find_sub_str(s: str, needle: str, from: u64) -> Option<u64> {
+    let hb: [u8] = s
+    let nb: [u8] = needle
+    find_sub_from_bytes(hb, nb, from)
+}
+
+/// Find the first byte index `>= from` where `needle` occurs in `s` (ASCII case-insensitive).
+pub fn find_sub_ascii_ci(s: str, needle: str, from: u64) -> Option<u64> {
+    let hb: [u8] = s
+    let nb: [u8] = needle
+    let hl = hb.len()
+    let nl = nb.len()
+    if nl == 0 {
+        return if from <= hl { .Some(from) } else { .None }
+    }
+    if from > hl || nl > hl - from {
+        return .None
+    }
+    let last = hl - nl
+    let first = ascii_lower_byte(nb[0])
+    let i = from
+    while i <= last {
+        if ascii_lower_byte(hb[i]) == first && bytes_match_ascii_ci_at(hb, i, nb) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Find the last occurrence of `needle` inside `s` (exact UTF-8 bytes).
+pub fn rfind_sub_str(s: str, needle: str) -> Option<u64> {
+    let hb: [u8] = s
+    let nb: [u8] = needle
+    let hl = hb.len()
+    let nl = nb.len()
+    if nl == 0 { return .Some(hl) }
+    if nl > hl { return .None }
+    let i = hl - nl
+    loop {
+        if bytes_match_at(hb, i, nb) {
+            return .Some(i)
+        }
+        if i == 0 { break }
+        i -= 1
+    }
+    .None
+}
+
+/// Find the first index `>= from` of single ASCII byte `needle` in `s`.
+pub fn find_byte_from_str(s: str, needle: u8, from: u64) -> Option<u64> {
+    let raw: [u8] = s
+    if from >= raw.len() { return .None }
+    let idx = std.bytes.find_byte(raw, from, raw.len(), needle)
+    if idx < raw.len() { .Some(idx) } else { .None }
+}
+
+/// Find the last index of single byte `needle` in `s`.
+pub fn rfind_byte_str(s: str, needle: u8) -> Option<u64> {
+    let raw: [u8] = s
+    std.bytes.rfind_byte(raw, needle)
+}
+
+/// True when `s` starts with `prefix` under ASCII case-insensitive comparison.
+pub fn starts_with_ascii_ci(s: str, prefix: str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    bytes_match_ascii_ci_at(sb, 0, pb)
+}
+
+/// True when `s` ends with `suffix` under ASCII case-insensitive comparison.
+pub fn ends_with_ascii_ci(s: str, suffix: str) -> bool {
+    let sb: [u8] = s
+    let xb: [u8] = suffix
+    if xb.len() > sb.len() { return false }
+    bytes_match_ascii_ci_at(sb, sb.len() - xb.len(), xb)
+}
+
+/// True when `s` contains `needle` under ASCII case-insensitive comparison.
+pub fn contains_ascii_ci(s: str, needle: str) -> bool {
+    find_sub_ascii_ci(s, needle, 0).is_some()
+}
+
+/// Strip an exact `prefix` from `s`, returning the owned remainder.
+pub fn strip_prefix_str(s: str, prefix: str) -> Option<str> {
+    if !s.starts_with(prefix) { return .None }
+    safe_slice_opt(s, prefix.len(), s.len())
+}
+
+/// Strip an exact `suffix` from `s`, returning the owned prefix.
+pub fn strip_suffix_str(s: str, suffix: str) -> Option<str> {
+    if !s.ends_with(suffix) { return .None }
+    safe_slice_opt(s, 0, s.len() - suffix.len())
+}
+
+/// Strip an ASCII case-insensitive `prefix` from `s`, returning the owned remainder.
+pub fn strip_prefix_ascii_ci(s: str, prefix: str) -> Option<str> {
+    if !starts_with_ascii_ci(s, prefix) { return .None }
+    safe_slice_opt(s, prefix.len(), s.len())
+}
+
+/// Split `s` on the first occurrence of `sep` into two owned strings.
+pub fn split_once_str(s: str, sep: str) -> Option<(str, str)> {
+    let .Some(idx) = find_sub_str(s, sep, 0) else { return .None }
+    let .Some(lhs) = safe_slice_opt(s, 0, idx) else { return .None }
+    let .Some(rhs) = safe_slice_opt(s, idx + sep.len(), s.len()) else { return .None }
+    .Some((lhs, rhs))
+}
+
+/// Split `s` on the last occurrence of `sep` into two owned strings.
+pub fn rsplit_once_str(s: str, sep: str) -> Option<(str, str)> {
+    let .Some(idx) = rfind_sub_str(s, sep) else { return .None }
+    let .Some(lhs) = safe_slice_opt(s, 0, idx) else { return .None }
+    let .Some(rhs) = safe_slice_opt(s, idx + sep.len(), s.len()) else { return .None }
+    .Some((lhs, rhs))
+}
+
+/// Split `s` on single ASCII byte `sep`, preserving empty segments.
+pub fn split_byte_str(s: str, sep: u8) -> Vec<str> {
+    let raw: [u8] = s
+    let n = raw.len()
+    let out: Vec<str> = []
+    if sep >= 128u8 {
+        out.push(s.clone())
+        return out
+    }
+    let pos: u64 = 0
+    loop {
+        let hit = std.bytes.find_byte(raw, pos, n, sep)
+        out.push(safe_bytes_to_str(raw, pos, hit) ?? "")
+        if hit >= n { break }
+        pos = hit + 1
+    }
+    out
+}
+
+/// Split `s` on runs of ASCII whitespace into non-empty owned tokens.
+pub fn split_ascii_ws(s: str) -> Vec<str> {
+    let raw: [u8] = s
+    let n = raw.len()
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_ws(raw[i]) { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && !is_ascii_ws(raw[i]) { i += 1 }
+        out.push(safe_bytes_to_str(raw, start, i) ?? "")
+    }
+    out
+}
+
+/// Strip ANSI CSI escape sequences (`ESC [ ... [@-~]`) while preserving UTF-8 bytes verbatim.
+pub fn strip_ansi_escapes(s: str) -> str {
+    let raw: [u8] = s
+    let n = raw.len()
+    if std.bytes.find_byte(raw, 0, n, 0x1Bu8) >= n {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if raw[i] == 0x1Bu8 && i + 1 < n && raw[i + 1] == '[' {
+            i += 2
+            while i < n {
+                let b = raw[i]
+                i += 1
+                if b >= 0x40u8 && b <= 0x7Eu8 {
+                    break
+                }
+            }
+        } else {
+            out.push_byte(raw[i])
+            i += 1
+        }
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Parse a strict unsigned base-10 `u64` (digits only).
+pub fn parse_u64_strict(s: str) -> Option<u64> {
+    port_manifest.parse_u64_strict(s)
+}
+
+/// Parse a strict signed base-10 `i64` (optional leading `-`, digits only).
+pub fn parse_i64_strict(s: str) -> Option<i64> {
+    let raw: [u8] = s
+    let n = raw.len()
+    if n == 0 { return .None }
+    let start: u64 = if raw[0] == '-' { 1 } else { 0 }
+    if start == n { return .None }
+    for i in start..n {
+        if !is_ascii_digit(raw[i]) { return .None }
+    }
+    try {
+        .Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+/// Parse an unsigned hexadecimal `u64` (optional `0x`/`0X` prefix, ASCII hex digits only).
+pub fn parse_hex_u64(s: str) -> Option<u64> {
+    let t = trim_ascii_str(s)
+    let body = if strip_prefix_str(t, "0x") is .Some(r) {
+        r
+    } else if strip_prefix_str(t, "0X") is .Some(r) {
+        r
+    } else {
+        t
+    }
+    let raw: [u8] = body
+    if raw.is_empty() || raw.len() > 16 { return .None }
+    for i in 0u64..raw.len() {
+        if !is_ascii_hexdigit(raw[i]) { return .None }
+    }
+    try {
+        .Some(std.num.parse_u64_radix(body, 16u8)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+/// Parse a finite decimal `f64` from `s` (trims ASCII whitespace; rejects `NaN` and `±Infinity`).
+pub fn parse_f64_finite(s: str) -> Option<f64> {
+    let t = trim_ascii_str(s)
+    if t.is_empty() { return .None }
+    let val = try {
+        std.num.parse_f64(t)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    if !std.f64.is_finite(val) {
+        return .None
+    }
+    .Some(if val == 0.0 { 0.0 } else { val })
+}
+
+/// Scan a decimal floating-point token starting at byte offset `from` in `s`,
+/// returning `(value, end_offset)` when `value` is finite.
+pub fn parse_f64_prefix(s: str, from: u64) -> Option<(f64, u64)> {
+    let raw: [u8] = s
+    let n = raw.len()
+    let i = from
+    if i >= n { return .None }
+    if raw[i] == '+' || raw[i] == '-' {
+        i += 1
+    }
+    let saw_digit = false
+    while i < n && is_ascii_digit(raw[i]) {
+        saw_digit = true
+        i += 1
+    }
+    if i < n && raw[i] == '.' {
+        i += 1
+        while i < n && is_ascii_digit(raw[i]) {
+            saw_digit = true
+            i += 1
+        }
+    }
+    if !saw_digit { return .None }
+    if i < n && (raw[i] == 'e' || raw[i] == 'E') {
+        let exp_start = i
+        i += 1
+        if i < n && (raw[i] == '+' || raw[i] == '-') {
+            i += 1
+        }
+        let saw_exp = false
+        while i < n && is_ascii_digit(raw[i]) {
+            saw_exp = true
+            i += 1
+        }
+        if !saw_exp {
+            i = exp_start
+        }
+    }
+    let tok = safe_bytes_to_str(raw, from, i) ?? ""
+    let .Some(v) = parse_f64_finite(tok) else { return .None }
+    .Some((v, i))
+}
+
+/// Normalize `-0.0` to `0.0` and replace non-finite floats with `0.0`.
+pub fn sanitize_finite(x: f64) -> f64 {
+    if !std.f64.is_finite(x) || x == 0.0 { 0.0 } else { x }
+}
+
+/// Validate that `x` is finite (`ReportError.NonFiniteFloat` otherwise) and normalize `-0.0`.
+pub fn check_finite(x: f64, field: str) -> f64 fails { ReportError } {
+    let v = try {
+        factory_json.require_finite_f64(x, field)?
+    } catch {
+        e => fail map_json_err(e)
+    }
+    if v == 0.0 { 0.0 } else { v }
+}
+
+/// Guarded floating-point division returning `0.0` on zero denominator or non-finite inputs/output.
+pub fn safe_div_f64(num: f64, den: f64) -> f64 {
+    if !std.f64.is_finite(num) || !std.f64.is_finite(den) || den == 0.0 {
+        return 0.0
+    }
+    sanitize_finite(num / den)
+}
+
+/// Guarded percentage calculation `num * 100.0 / den` (returns `0.0` when `den == 0.0`).
+pub fn safe_pct_f64(num: f64, den: f64) -> f64 {
+    if !std.f64.is_finite(num) || !std.f64.is_finite(den) || den == 0.0 {
+        return 0.0
+    }
+    sanitize_finite((num / den) * 100.0)
+}
+
+/// Format an `f64` for human-readable text using ties-to-even rounding (never traps on NaN/Inf).
+pub fn fmt_f64(x: f64, decimals: u8) -> str {
+    if std.f64.is_nan(x) { return "nan" }
+    if std.f64.is_infinite(x) { return if x < 0.0 { "-inf" } else { "inf" } }
+    let v = if x == 0.0 { 0.0 } else { x }
+    let d: u8 = if decimals > 18u8 { 18u8 } else { decimals }
+    let out: str = ""
+    std.text.push_f64_ties_even(mut out, v, d)
+    out
+}
+
+/// Format a signed floating-point delta with an explicit `+` sign for non-negative values.
+pub fn fmt_signed_f64(x: f64, decimals: u8) -> str {
+    let s = fmt_f64(x, decimals)
+    if std.f64.is_finite(x) && x > 0.0 { "+$s" } else { s }
+}
+
+/// Format a byte count using binary IEC units (`B`, `KiB`, `MiB`, `GiB`, `TiB`).
+pub fn fmt_bytes_human(bytes: u64) -> str {
+    let kib: u64 = 1024
+    let mib: u64 = 1024 * 1024
+    let gib: u64 = 1024 * 1024 * 1024
+    let tib: u64 = 1024 * 1024 * 1024 * 1024
+    if bytes < kib {
+        "$bytes B"
+    } else if bytes < mib {
+        "${fmt_f64(bytes.to_f64() / kib.to_f64(), 2u8)} KiB"
+    } else if bytes < gib {
+        "${fmt_f64(bytes.to_f64() / mib.to_f64(), 2u8)} MiB"
+    } else if bytes < tib {
+        "${fmt_f64(bytes.to_f64() / gib.to_f64(), 2u8)} GiB"
+    } else {
+        "${fmt_f64(bytes.to_f64() / tib.to_f64(), 2u8)} TiB"
+    }
+}
+
+/// Write `"key": x` to `w`, rejecting non-finite floats with `ReportError.NonFiniteFloat`.
+pub fn write_field_f64_strict(mut w: std.json.Writer, key: str, x: f64) fails { ReportError } {
+    let v = check_finite(x, key)?
+    w.field_f64(key, v)
+}
+
+/// Write `"key": x` or `"key": null` to `w`, rejecting non-finite `.Some` floats.
+pub fn write_field_opt_f64_strict(mut w: std.json.Writer, key: str, opt: Option<f64>) fails { ReportError } {
+    match opt {
+        .Some(x) => write_field_f64_strict(mut w, key, x)?
+        .None => w.field_null(key)
+    }
+}
+
+/// Write `"key": x` or `"key": null` for an optional signed `i32`.
+pub fn write_field_opt_i32(mut w: std.json.Writer, key: str, opt: Option<i32>) {
+    match opt {
+        .Some(v) => w.field_i64(key, v.to_i64())
+        .None => w.field_null(key)
+    }
+}
+
+/// Wrap an already-serialized compact JSON payload in a canonical `factory_json`
+/// `schema_version: 1` success envelope (strictly re-parsed to guarantee validity).
+pub fn wrap_envelope_json(command: str, data_json: str) -> str fails { ReportError } {
+    let val = try {
+        factory_json.parse_json(data_json)?
+    } catch {
+        e => fail map_json_err(e)
+    }
+    factory_json.JsonEnvelope.ok(command, move val).to_json_pretty()
+}
+
+// ---------------------------------------------------------------------------
+// Path validation and safe read-only `std.sys.Fs` helpers
+// ---------------------------------------------------------------------------
+
+/// True when `s` contains NUL (`0x00`) or any ASCII control byte (`< 0x20` or `0x7F`).
+pub fn has_control_or_nul(s: str) -> bool {
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `path` contains a `..` component (splitting on `/` or `\`).
+pub fn has_traversal_segment(path: str) -> bool {
+    let raw: [u8] = path
+    let n = raw.len()
+    let start: u64 = 0
+    while start <= n {
+        let end = start
+        while end < n && raw[end] != '/' && raw[end] != '\\' {
+            end += 1
+        }
+        if end - start == 2 && raw[start] == '.' && raw[start + 1] == '.' {
+            return true
+        }
+        if end == n { break }
+        start = end + 1
+    }
+    false
+}
+
+/// Validate a POSIX path for read-only access (non-empty, no NUL/control bytes,
+/// no `..` traversal) and strip redundant trailing `/` bytes (preserving `"/"`).
+pub fn sanitize_read_path(path: str) -> str fails { ReportError } {
+    if path.is_empty() {
+        fail .InvalidPath { path: "", reason: "path is empty" }
+    }
+    if has_control_or_nul(path) {
+        fail .InvalidPath { path: path.clone(), reason: "path contains NUL or control byte" }
+    }
+    if has_traversal_segment(path) {
+        fail .PathTraversal { path: path.clone(), reason: "path contains '..' segment" }
+    }
+    let raw: [u8] = path
+    let end = raw.len()
+    while end > 1 && raw[end - 1] == '/' {
+        end -= 1
+    }
+    safe_bytes_to_str(raw, 0, end) ?? path.clone()
+}
+
+/// Return the filename component of `path` after the last `/` or `\`.
+pub fn path_basename(path: str) -> str {
+    let raw: [u8] = path
+    let n = raw.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if raw[i] == '/' || raw[i] == '\\' {
+            return safe_bytes_to_str(raw, i + 1, n) ?? ""
+        }
+    }
+    path.clone()
+}
+
+/// Return the ASCII-lowercased extension of `path` without the leading dot
+/// (returns `""` for dotless names or hidden dotfiles like `.gitignore`).
+pub fn path_extension_lower(path: str) -> str {
+    let base = path_basename(path)
+    let .Some(dot) = rfind_byte_str(base, '.') else { return "" }
+    if dot == 0 || dot + 1 >= base.len() {
+        return ""
+    }
+    port_manifest.to_ascii_lower(safe_slice_from(base, dot + 1))
+}
+
+/// Join `parent` and `child` with `/` for display-relative paths (omitting `/` if `parent` is empty).
+pub fn join_rel_path(parent: str, child: str) -> str {
+    if parent.is_empty() { child.clone() } else { "$parent/$child" }
+}
+
+/// Perform `std.sys.Fs.lstat` without following a trailing symlink (`.None` on error).
+pub fn lstat_nofollow(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => .Some(st)
+        .Err(_) => .None
+    }
+}
+
+/// Read a regular, non-symlink file bounded to `max_bytes`.
+pub fn read_bytes_bounded_nofollow(
+    path: str,
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { ReportError } {
+    let clean = sanitize_read_path(path)?
+    let st = try {
+        std.sys.Fs.lstat(clean)?
+    } catch {
+        e => fail map_io_err(clean, "lstat", e)
+    }
+    if st.kind is .Symlink {
+        fail .SymlinkRejected { path: clean }
+    }
+    if st.kind is .Dir {
+        fail .Io { path: clean, message: "read: is a directory" }
+    }
+    if !(st.kind is .File) {
+        fail .Io { path: clean, message: "read: not a regular file" }
+    }
+    if st.len > max_bytes {
+        fail .LimitExceeded { context: "file size ($clean)", actual: st.len, limit: max_bytes }
+    }
+    let buf = try {
+        std.sys.Fs.read_regular_bounded_nofollow(clean, max_bytes)?
+    } catch {
+        e => fail map_io_err(clean, "read", e)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Read a regular, non-symlink UTF-8 text file bounded to `max_bytes`.
+pub fn read_text_bounded_nofollow(
+    path: str,
+    max_bytes: u64,
+) -> str needs { std.sys.Fs } fails { ReportError } {
+    let raw = read_bytes_bounded_nofollow(path, max_bytes)?
+    try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { path: path.clone(), message: "file is not valid UTF-8" }
+    }
+}
+
+/// Read up to `max_bytes` from the start of a regular non-symlink file without
+/// reading the entire file (returns `[]` on error, symlink, or non-regular file).
+pub fn read_prefix_nofollow(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } {
+    if max_bytes == 0 { return [] }
+    let .Some(st) = lstat_nofollow(path) else { return [] }
+    if !(st.kind is .File) || st.len == 0 { return [] }
+    let target = if st.len < max_bytes { st.len } else { max_bytes }
+    let .Ok(fd) = try std.sys.Fs.open(path, .ReadNonBlockNoFollow) else { return [] }
+    let buf = std.bytes.Bytes.with_capacity(target)
+    let ok = true
+    if (try std.sys.Fs.stat_fd(fd)) is .Ok(fst) && fst.kind is .File {
+        let off: u64 = 0
+        while off < target {
+            let rem = target - off
+            let .Ok(got) = try std.sys.Fs.read_at(fd, off, rem, mut buf) else {
+                ok = false
+                break
+            }
+            if got == 0 { break }
+            off += got
+        }
+    } else {
+        ok = false
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !ok { return [] }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+// ---------------------------------------------------------------------------
+// Exact sorted percentile and summary statistics
+// ---------------------------------------------------------------------------
+
+/// Summary statistics computed over finite `f64` samples.
+@derive(Show)
+pub struct StatsSummary {
+    pub count: u64
+    pub min: f64
+    pub max: f64
+    pub mean: f64
+    pub p50: f64
+    pub p90: f64
+    pub p95: f64
+    pub p99: f64
+    pub sum: f64
+}
+
+/// Construct an empty (all-zero) `StatsSummary`.
+pub fn StatsSummary.empty() -> StatsSummary {
+    StatsSummary {
+        count: 0
+        min: 0.0
+        max: 0.0
+        mean: 0.0
+        p50: 0.0
+        p90: 0.0
+        p95: 0.0
+        p99: 0.0
+        sum: 0.0
+    }
+}
+
+/// Compute the linear-interpolated (R-7 / NIST) `pct`-th percentile (`0.0..=100.0`)
+/// from an ascending slice of finite `f64` values. Returns `0.0` for empty input.
+pub fn percentile_sorted(sorted: [f64], pct: f64) -> f64 {
+    let n = sorted.len()
+    if n == 0 || !std.f64.is_finite(pct) {
+        return 0.0
+    }
+    if n == 1 {
+        return sanitize_finite(sorted[0])
+    }
+    let clamped = if pct <= 0.0 {
+        0.0
+    } else if pct >= 100.0 {
+        100.0
+    } else {
+        pct
+    }
+    let pos = (clamped / 100.0) * (n - 1).to_f64()
+    let lo_f = std.f64.floor(pos)
+    let lo: u64 = if lo_f <= 0.0 {
+        0
+    } else if lo_f >= (n - 1).to_f64() {
+        n - 1
+    } else {
+        lo_f.to_u64()
+    }
+    let hi: u64 = if lo + 1 < n { lo + 1 } else { lo }
+    if lo == hi {
+        return sanitize_finite(sorted[lo])
+    }
+    let frac = pos - lo.to_f64()
+    let a = sorted[lo]
+    let b = sorted[hi]
+    let diff = b - a
+    if std.f64.is_finite(diff) {
+        sanitize_finite(a + frac * diff)
+    } else {
+        sanitize_finite(a * (1.0 - frac) + b * frac)
+    }
+}
+
+/// Compute `StatsSummary` over `samples`, dropping any `NaN` or `±Infinity` entries
+/// and normalizing `-0.0` to `0.0`. Returns `StatsSummary.empty()` when no finite
+/// samples remain.
+pub fn compute_stats(samples: [f64]) -> StatsSummary {
+    let finite: Vec<f64> = Vec.with_capacity(samples.len())
+    for i in 0u64..samples.len() {
+        let x = samples[i]
+        if std.f64.is_finite(x) {
+            finite.push(if x == 0.0 { 0.0 } else { x })
+        }
+    }
+    let n = finite.len()
+    if n == 0 {
+        return StatsSummary.empty()
+    }
+    finite.sort_by { a, b => cmp_f64_asc(a, b) }
+    // Neumaier compensated sum for accuracy across differing magnitudes.
+    let sum: f64 = 0.0
+    let comp: f64 = 0.0
+    let running_mean: f64 = 0.0
+    for i in 0u64..n {
+        let x = finite[i]
+        let t = sum + x
+        if std.f64.abs(sum) >= std.f64.abs(x) {
+            comp += (sum - t) + x
+        } else {
+            comp += (x - t) + sum
+        }
+        sum = t
+        let k = (i + 1).to_f64()
+        let delta = x - running_mean
+        if std.f64.is_finite(delta) {
+            running_mean += delta / k
+        } else {
+            running_mean += x / k - running_mean / k
+        }
+    }
+    let total = sum + comp
+    let final_sum = if std.f64.is_finite(total) {
+        if total == 0.0 { 0.0 } else { total }
+    } else if total < 0.0 {
+        std.f64.MIN
+    } else {
+        std.f64.MAX
+    }
+    let mean = if std.f64.is_finite(total) {
+        safe_div_f64(total, n.to_f64())
+    } else {
+        sanitize_finite(running_mean)
+    }
+    let view_sorted = finite.view_of()
+    StatsSummary {
+        count: n
+        min: finite[0]
+        max: finite[n - 1]
+        mean
+        p50: percentile_sorted(view_sorted, 50.0)
+        p90: percentile_sorted(view_sorted, 90.0)
+        p95: percentile_sorted(view_sorted, 95.0)
+        p99: percentile_sorted(view_sorted, 99.0)
+        sum: final_sum
+    }
+}
+
+/// Write `s` as a strict RFC 8259 JSON object, failing if any float is non-finite.
+pub fn write_stats_json(mut w: std.json.Writer, s: StatsSummary) fails { ReportError } {
+    w.begin_object()
+    w.field_u64("count", s.count)
+    write_field_f64_strict(mut w, "min", s.min)?
+    write_field_f64_strict(mut w, "max", s.max)?
+    write_field_f64_strict(mut w, "mean", s.mean)?
+    write_field_f64_strict(mut w, "p50", s.p50)?
+    write_field_f64_strict(mut w, "p90", s.p90)?
+    write_field_f64_strict(mut w, "p95", s.p95)?
+    write_field_f64_strict(mut w, "p99", s.p99)?
+    write_field_f64_strict(mut w, "sum", s.sum)?
+    w.end_object()
+}

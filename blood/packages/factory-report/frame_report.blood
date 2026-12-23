@@ -1,0 +1,1329 @@
+/// Pure frame-timing and GPU-pass breakdown report parser, hitch classifier,
+/// per-pass rollup, baseline-vs-candidate diff, and text / strict RFC 8259 JSON
+/// formatters (`factory_report`).
+///
+/// Supports both plain-text frame/pass timing logs and `port-runner
+/// --frame-breakdown` JSON documents (via `factory_json`). All divisions and
+/// percentiles are guarded against zero denominators, all string slicing is
+/// UTF-8-byte-safe, and JSON serialization rejects non-finite floats.
+namespace factory_report
+
+/// Default minor hitch threshold corresponding to a 60 Hz frame budget (ms).
+pub const DEFAULT_HITCH_60FPS_MS: f64 = 16.667
+
+/// Default major hitch threshold corresponding to a 30 Hz frame budget (ms).
+pub const DEFAULT_HITCH_30FPS_MS: f64 = 33.333
+
+/// Default configurable hitch threshold (ms) used when no explicit value is provided.
+pub const DEFAULT_HITCH_MS: f64 = 16.667
+
+/// Default percentage delta threshold used by `diff_frame_reports`.
+pub const DEFAULT_REGRESSION_PCT: f64 = 5.0
+
+/// Default maximum GPU passes rendered in `format_frame_report_text`.
+pub const DEFAULT_TOP_PASSES: u64 = 16
+
+/// Classification of a single frame's hitch severity relative to configured budgets.
+@derive(Copy, Eq, Hash, Show)
+pub enum HitchSeverity {
+    None
+    Minor
+    Major
+    Severe
+}
+
+/// Return the canonical lowercase wire label for `h`.
+pub fn HitchSeverity.as_str(h: HitchSeverity) -> str {
+    match h {
+        .None => "none"
+        .Minor => "minor"
+        .Major => "major"
+        .Severe => "severe"
+    }
+}
+
+/// Effective `(minor, major, severe)` hitch thresholds in milliseconds derived
+/// from a caller-supplied `hitch_ms` (falling back to `DEFAULT_HITCH_MS` when `<= 0` or non-finite).
+pub fn resolve_hitch_thresholds(hitch_ms: f64) -> (f64, f64, f64) {
+    let minor = if std.f64.is_finite(hitch_ms) && hitch_ms > 0.0 {
+        hitch_ms
+    } else {
+        DEFAULT_HITCH_MS
+    }
+    if std.f64.abs(minor - DEFAULT_HITCH_60FPS_MS) < 1e-6 {
+        return (DEFAULT_HITCH_60FPS_MS, DEFAULT_HITCH_30FPS_MS, 50.0)
+    }
+    let doubled = minor * 2.0
+    let major = if std.f64.is_finite(doubled) { doubled } else { std.f64.MAX }
+    let tripled = minor * 3.0
+    let severe = if std.f64.is_finite(tripled) { tripled } else { std.f64.MAX }
+    (minor, major, severe)
+}
+
+/// Classify a single frame delta `dt_ms` against `hitch_ms`.
+pub fn classify_hitch(dt_ms: f64, hitch_ms: f64) -> HitchSeverity {
+    if !std.f64.is_finite(dt_ms) {
+        return .None
+    }
+    let (minor, major, severe) = resolve_hitch_thresholds(hitch_ms)
+    if dt_ms >= severe {
+        .Severe
+    } else if dt_ms >= major {
+        .Major
+    } else if dt_ms >= minor {
+        .Minor
+    } else {
+        .None
+    }
+}
+
+/// One parsed or supplied per-frame timing record.
+@derive(Show)
+pub struct FrameSample {
+    pub frame: u64
+    pub dt_ms: f64
+    pub present_ms: Option<f64> = .None
+    pub gpu_busy_ms: Option<f64> = .None
+    pub cpu_ms: Option<f64> = .None
+    pub hitch: HitchSeverity = .None
+}
+
+/// One parsed or supplied GPU pass timing sample.
+@derive(Show)
+pub struct PassSample {
+    pub frame: Option<u64> = .None
+    pub name: str
+    pub kind: str = "gpu"
+    pub dur_ms: f64
+    pub draws: u64 = 0
+    pub dispatches: u64 = 0
+}
+
+/// Aggregated statistics for a single GPU pass name across a report window.
+@derive(Show)
+pub struct PassRollup {
+    pub name: str
+    pub kind: str
+    pub count: u64
+    pub total_ms: f64
+    pub mean_ms: f64
+    pub p50_ms: f64
+    pub p95_ms: f64
+    pub p99_ms: f64
+    pub max_ms: f64
+    pub share_pct: f64
+    pub draws: u64
+    pub dispatches: u64
+}
+
+/// Aggregate hitch statistics for a `FrameReport`.
+@derive(Show)
+pub struct HitchSummary {
+    pub threshold_ms: f64
+    pub major_threshold_ms: f64
+    pub severe_threshold_ms: f64
+    pub minor_count: u64
+    pub major_count: u64
+    pub severe_count: u64
+    pub total_hitches: u64
+    pub hitch_rate_pct: f64
+    pub worst_frame: Option<u64>
+    pub worst_dt_ms: f64
+}
+
+/// Parsed and summarized frame-timing and GPU-pass breakdown report.
+@derive(Show)
+pub struct FrameReport {
+    pub target: str
+    pub limiter: str
+    pub fps: f64
+    pub frame_stats: StatsSummary
+    pub present_stats: StatsSummary
+    pub gpu_busy_stats: StatsSummary
+    pub hitches: HitchSummary
+    pub frames: Vec<FrameSample>
+    pub passes: Vec<PassRollup>
+    pub parsed_lines: u64
+    pub skipped_lines: u64
+}
+
+/// Comparison verdict for a metric, GPU pass, or whole-report diff.
+@derive(Copy, Eq, Hash, Show)
+pub enum DiffStatus {
+    Improved
+    Unchanged
+    Regressed
+    Added
+    Removed
+}
+
+/// Return the canonical lowercase wire label for `s`.
+pub fn DiffStatus.as_str(s: DiffStatus) -> str {
+    match s {
+        .Improved => "improved"
+        .Unchanged => "unchanged"
+        .Regressed => "regressed"
+        .Added => "added"
+        .Removed => "removed"
+    }
+}
+
+priv fn diff_status_sort_rank(s: DiffStatus) -> u8 {
+    match s {
+        .Regressed => 0u8
+        .Added => 1u8
+        .Improved => 2u8
+        .Removed => 3u8
+        .Unchanged => 4u8
+    }
+}
+
+/// Comparison of a single scalar metric between baseline and candidate reports.
+@derive(Show)
+pub struct MetricDelta {
+    pub metric: str
+    pub baseline: f64
+    pub candidate: f64
+    pub delta: f64
+    /// Percentage change `(candidate - baseline) / |baseline| * 100`, or `.None`
+    /// when `baseline == 0.0` and `candidate != 0.0`.
+    pub delta_pct: Option<f64>
+    pub status: DiffStatus
+}
+
+/// Comparison of a single GPU pass between baseline and candidate reports.
+@derive(Show)
+pub struct PassDiff {
+    pub name: str
+    pub baseline_total_ms: f64
+    pub candidate_total_ms: f64
+    pub delta_total_ms: f64
+    pub delta_pct: Option<f64>
+    pub baseline_p95_ms: f64
+    pub candidate_p95_ms: f64
+    pub delta_p95_ms: f64
+    pub status: DiffStatus
+}
+
+/// Structured baseline-vs-candidate frame report comparison.
+@derive(Show)
+pub struct FrameReportDiff {
+    pub regression_pct: f64
+    pub overall: DiffStatus
+    pub metrics: Vec<MetricDelta>
+    pub passes: Vec<PassDiff>
+    pub regressions: u64
+    pub improvements: u64
+    pub hitch_delta: i64
+}
+
+priv struct PassAccum {
+    name: str
+    kind: str
+    durs: Vec<f64>
+    draws: u64
+    dispatches: u64
+}
+
+/// Roll up raw `PassSample` records by pass name, dropping non-finite durations,
+/// sorted descending by `total_ms`, then descending `p95_ms`, then ascending `name`.
+pub fn rollup_passes(samples: [PassSample]) -> Vec<PassRollup> {
+    let idx_by_name: Map<str, u64> = Map.new()
+    let accs: Vec<PassAccum> = []
+    let grand_total: f64 = 0.0
+    for i in 0u64..samples.len() {
+        let s = samples[i]
+        if s.name.is_empty() || !std.f64.is_finite(s.dur_ms) || s.dur_ms < 0.0 {
+            continue
+        }
+        let dur = sanitize_finite(s.dur_ms)
+        grand_total = sanitize_finite(grand_total + dur)
+        let .Some(slot) = idx_by_name.get_cloned(s.name) else {
+            let new_idx = accs.len()
+            let key = s.name.clone()
+            let durs: Vec<f64> = [dur]
+            let kind = if s.kind.is_empty() { "gpu" } else { s.kind.clone() }
+            accs.push(PassAccum {
+                name: s.name.clone()
+                kind
+                durs
+                draws: s.draws
+                dispatches: s.dispatches
+            })
+            idx_by_name.insert(move key, new_idx)
+            continue
+        }
+        accs[slot].durs.push(dur)
+        accs[slot].draws = factory_json.sat_add_u64(accs[slot].draws, s.draws)
+        accs[slot].dispatches = factory_json.sat_add_u64(accs[slot].dispatches, s.dispatches)
+    }
+    let out: Vec<PassRollup> = Vec.with_capacity(accs.len())
+    for i in 0u64..accs.len() {
+        let st = compute_stats(accs[i].durs)
+        out.push(PassRollup {
+            name: accs[i].name.clone()
+            kind: accs[i].kind.clone()
+            count: st.count
+            total_ms: st.sum
+            mean_ms: st.mean
+            p50_ms: st.p50
+            p95_ms: st.p95
+            p99_ms: st.p99
+            max_ms: st.max
+            share_pct: safe_pct_f64(st.sum, grand_total)
+            draws: accs[i].draws
+            dispatches: accs[i].dispatches
+        })
+    }
+    sort_passes_by_total(mut out)
+    out
+}
+
+/// Sort `passes` in place descending by `total_ms`, then descending `p95_ms`, then ascending `name`.
+pub fn sort_passes_by_total(mut passes: Vec<PassRollup>) {
+    passes.sort_by { a, b =>
+        cmp_f64_desc(a.total_ms, b.total_ms)
+            .then(cmp_f64_desc(a.p95_ms, b.p95_ms))
+            .then(std.text.cmp(a.name, b.name))
+    }
+}
+
+/// Sort `passes` in place descending by `p95_ms`, then descending `total_ms`, then ascending `name`.
+pub fn sort_passes_by_p95(mut passes: Vec<PassRollup>) {
+    passes.sort_by { a, b =>
+        cmp_f64_desc(a.p95_ms, b.p95_ms)
+            .then(cmp_f64_desc(a.total_ms, b.total_ms))
+            .then(std.text.cmp(a.name, b.name))
+    }
+}
+
+priv fn sanitize_opt_nonneg(opt: Option<f64>) -> Option<f64> {
+    let .Some(v) = opt else { return .None }
+    if std.f64.is_finite(v) && v >= 0.0 {
+        .Some(if v == 0.0 { 0.0 } else { v })
+    } else {
+        .None
+    }
+}
+
+/// Construct a `FrameReport` directly from structured frame and pass samples.
+pub fn build_frame_report(
+    target: str,
+    limiter: str,
+    raw_frames: [FrameSample],
+    raw_passes: [PassSample],
+    hitch_ms: f64,
+    parsed_lines: u64,
+    skipped_lines: u64,
+) -> FrameReport {
+    let (minor_th, major_th, severe_th) = resolve_hitch_thresholds(hitch_ms)
+    let frames: Vec<FrameSample> = Vec.with_capacity(raw_frames.len())
+    let dts: Vec<f64> = Vec.with_capacity(raw_frames.len())
+    let presents: Vec<f64> = []
+    let gpu_busies: Vec<f64> = []
+    let minor_count: u64 = 0
+    let major_count: u64 = 0
+    let severe_count: u64 = 0
+    let worst_frame: Option<u64> = .None
+    let worst_dt_ms: f64 = 0.0
+
+    for i in 0u64..raw_frames.len() {
+        let f = raw_frames[i]
+        if !std.f64.is_finite(f.dt_ms) || f.dt_ms < 0.0 {
+            continue
+        }
+        let dt = sanitize_finite(f.dt_ms)
+        let pres = sanitize_opt_nonneg(f.present_ms)
+        let gpu = sanitize_opt_nonneg(f.gpu_busy_ms)
+        let cpu = sanitize_opt_nonneg(f.cpu_ms)
+        let hitch = classify_hitch(dt, minor_th)
+        match hitch {
+            .None => {}
+            .Minor => minor_count += 1
+            .Major => major_count += 1
+            .Severe => severe_count += 1
+        }
+        if worst_frame.is_none() || dt > worst_dt_ms {
+            worst_frame = .Some(f.frame)
+            worst_dt_ms = dt
+        }
+        dts.push(dt)
+        if pres is .Some(pv) { presents.push(pv) }
+        if gpu is .Some(gv) { gpu_busies.push(gv) }
+        frames.push(FrameSample {
+            frame: f.frame
+            dt_ms: dt
+            present_ms: pres
+            gpu_busy_ms: gpu
+            cpu_ms: cpu
+            hitch
+        })
+    }
+
+    let frame_stats = compute_stats(dts)
+    let present_stats = compute_stats(presents)
+    let gpu_busy_stats = compute_stats(gpu_busies)
+    let total_hitches = minor_count + major_count + severe_count
+    let hitch_rate_pct = safe_pct_f64(total_hitches.to_f64(), frame_stats.count.to_f64())
+    let fps = safe_div_f64(frame_stats.count.to_f64() * 1000.0, frame_stats.sum)
+    let passes = rollup_passes(raw_passes)
+
+    FrameReport {
+        target: target.clone()
+        limiter: limiter.clone()
+        fps
+        frame_stats
+        present_stats
+        gpu_busy_stats
+        hitches: HitchSummary {
+            threshold_ms: minor_th
+            major_threshold_ms: major_th
+            severe_threshold_ms: severe_th
+            minor_count
+            major_count
+            severe_count
+            total_hitches
+            hitch_rate_pct
+            worst_frame
+            worst_dt_ms
+        }
+        frames
+        passes
+        parsed_lines
+        skipped_lines
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text log parser helpers (UTF-8-byte-safe, zero str[a..b])
+// ---------------------------------------------------------------------------
+
+priv fn is_key_boundary(raw: [u8], pos: u64) -> bool {
+    if pos == 0 { return true }
+    let prev = raw[pos - 1]
+    !is_ascii_alnum(prev) && prev != '_' && prev != '-'
+}
+
+priv fn find_kv_f64(line: str, key: str) -> Option<f64> {
+    let raw: [u8] = line
+    let n = raw.len()
+    let kl = key.len()
+    let search_from: u64 = 0
+    while search_from < n {
+        let .Some(hit) = find_sub_ascii_ci(line, key, search_from) else { return .None }
+        if !is_key_boundary(raw, hit) {
+            search_from = hit + 1
+            continue
+        }
+        let p = hit + kl
+        while p < n && (raw[p] == ' ' || raw[p] == '\t') { p += 1 }
+        if p < n && (raw[p] == '=' || raw[p] == ':') {
+            p += 1
+            while p < n && (raw[p] == ' ' || raw[p] == '\t') { p += 1 }
+            if parse_f64_prefix(line, p) is .Some((v, _)) {
+                return .Some(v)
+            }
+        }
+        search_from = hit + 1
+    }
+    .None
+}
+
+priv fn find_kv_u64(line: str, key: str) -> Option<u64> {
+    let .Some(v) = find_kv_f64(line, key) else { return .None }
+    if !std.f64.is_finite(v) || v < 0.0 || v > 9_007_199_254_740_992.0 {
+        return .None
+    }
+    if std.f64.floor(v) != v {
+        return .None
+    }
+    .Some(v.to_u64())
+}
+
+priv fn find_kv_token(line: str, key: str) -> Option<str> {
+    let raw: [u8] = line
+    let n = raw.len()
+    let kl = key.len()
+    let search_from: u64 = 0
+    while search_from < n {
+        let .Some(hit) = find_sub_ascii_ci(line, key, search_from) else { return .None }
+        if !is_key_boundary(raw, hit) {
+            search_from = hit + 1
+            continue
+        }
+        let p = hit + kl
+        while p < n && (raw[p] == ' ' || raw[p] == '\t') { p += 1 }
+        if p < n && (raw[p] == '=' || raw[p] == ':') {
+            p += 1
+            while p < n && (raw[p] == ' ' || raw[p] == '\t') { p += 1 }
+            if p >= n { return .None }
+            if raw[p] == '"' {
+                let start = p + 1
+                let end = std.bytes.find_byte(raw, start, n, '"')
+                return safe_bytes_to_str(raw, start, end)
+            }
+            let start = p
+            while p < n && !is_ascii_ws(raw[p]) && raw[p] != ',' && raw[p] != ';' && raw[p] != ')' && raw[p] != ']' {
+                p += 1
+            }
+            if p > start {
+                return safe_bytes_to_str(raw, start, p)
+            }
+        }
+        search_from = hit + 1
+    }
+    .None
+}
+
+priv fn find_first_ms_number(line: str, from: u64) -> Option<f64> {
+    let raw: [u8] = line
+    let n = raw.len()
+    let i = from
+    while i < n {
+        if is_ascii_digit(raw[i]) && (i == 0 || !is_ascii_alnum(raw[i - 1])) {
+            if parse_f64_prefix(line, i) is .Some((v, end)) {
+                let p = end
+                while p < n && (raw[p] == ' ' || raw[p] == '\t') { p += 1 }
+                if bytes_match_ascii_ci_at(raw, p, b"ms") {
+                    let after = p + 2
+                    if after >= n || !is_ascii_alpha(raw[after]) {
+                        return .Some(v)
+                    }
+                }
+                i = end
+                continue
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn extract_frame_number(line: str) -> Option<u64> {
+    if find_kv_u64(line, "frame") is .Some(n) { return .Some(n) }
+    let raw: [u8] = line
+    let n = raw.len()
+    let search_from: u64 = 0
+    while search_from < n {
+        let .Some(hit) = find_sub_ascii_ci(line, "frame", search_from) else { return .None }
+        if !is_key_boundary(raw, hit) {
+            search_from = hit + 1
+            continue
+        }
+        let p = hit + 5
+        if p < n && (raw[p] == ' ' || raw[p] == '\t' || raw[p] == '#') {
+            while p < n && (raw[p] == ' ' || raw[p] == '\t' || raw[p] == '#') { p += 1 }
+            let start = p
+            while p < n && is_ascii_digit(raw[p]) { p += 1 }
+            if p > start {
+                let tok = safe_bytes_to_str(raw, start, p) ?? ""
+                if parse_u64_strict(tok) is .Some(num) {
+                    return .Some(num)
+                }
+            }
+        }
+        search_from = hit + 1
+    }
+    .None
+}
+
+priv fn parse_csv_record(
+    line: str,
+    next_frame: u64,
+    mut frames: Vec<FrameSample>,
+    mut passes: Vec<PassSample>,
+) -> Option<u64> {
+    let cols = split_byte_str(line, ',')
+    if cols.len() < 3 { return .None }
+    let tag = port_manifest.to_ascii_lower(trim_ascii_str(cols[0]))
+    if tag == "frame" {
+        let .Some(fnum) = parse_u64_strict(trim_ascii_str(cols[1])) else { return .None }
+        let .Some(dt) = parse_f64_finite(cols[2]) else { return .None }
+        if dt < 0.0 { return .None }
+        let pres: Option<f64> = if cols.len() >= 4 { parse_f64_finite(cols[3]) } else { .None }
+        let gpu: Option<f64> = if cols.len() >= 5 { parse_f64_finite(cols[4]) } else { .None }
+        let cpu: Option<f64> = if cols.len() >= 6 { parse_f64_finite(cols[5]) } else { .None }
+        frames.push(FrameSample {
+            frame: fnum
+            dt_ms: dt
+            present_ms: pres
+            gpu_busy_ms: gpu
+            cpu_ms: cpu
+        })
+        return .Some(if fnum + 1 > next_frame { fnum + 1 } else { next_frame })
+    }
+    if tag == "pass" {
+        let name = trim_ascii_str(cols[1])
+        let .Some(dur) = parse_f64_finite(cols[2]) else { return .None }
+        if name.is_empty() || dur < 0.0 { return .None }
+        let kind = if cols.len() >= 4 && !trim_ascii_str(cols[3]).is_empty() {
+            trim_ascii_str(cols[3])
+        } else {
+            "gpu"
+        }
+        let draws = if cols.len() >= 5 { parse_u64_strict(trim_ascii_str(cols[4])) ?? 0 } else { 0 }
+        let dispatches = if cols.len() >= 6 { parse_u64_strict(trim_ascii_str(cols[5])) ?? 0 } else { 0 }
+        passes.push(PassSample {
+            frame: .None
+            name
+            kind
+            dur_ms: dur
+            draws
+            dispatches
+        })
+        return .Some(next_frame)
+    }
+    .None
+}
+
+priv fn parse_pass_line(line: str, current_frame: Option<u64>) -> Option<PassSample> {
+    let raw: [u8] = line
+    let n = raw.len()
+    let name: str = ""
+    let val_search_from: u64 = 0
+
+    // Form 1: `pass=<name> ...` or `pass:<name> ...`
+    if find_kv_token(line, "pass") is .Some(tok) {
+        name = trim_ascii_byte_str(tok, ':')
+        val_search_from = (find_sub_ascii_ci(line, "pass", 0) ?? 0) + 4
+    } else if find_sub_ascii_ci(line, "gpu pass", 0) is .Some(gp) {
+        // Form 2: `GPU pass [Name] 4.2 ms` or `GPU pass Name: 4.2ms`
+        let p = gp + 8
+        while p < n && is_ascii_ws(raw[p]) { p += 1 }
+        if p < n && raw[p] == '[' {
+            let start = p + 1
+            let close = std.bytes.find_byte(raw, start, n, ']')
+            if close < n {
+                name = trim_ascii_str(safe_bytes_to_str(raw, start, close) ?? "")
+                val_search_from = close + 1
+            }
+        } else {
+            let start = p
+            while p < n && !is_ascii_ws(raw[p]) && raw[p] != ':' { p += 1 }
+            name = trim_ascii_str(safe_bytes_to_str(raw, start, p) ?? "")
+            val_search_from = p
+        }
+    } else {
+        // Form 3: `pass <Name>: 3.45ms` or `pass <Name> 3.45ms`
+        let search_from: u64 = 0
+        while search_from < n {
+            let .Some(hit) = find_sub_ascii_ci(line, "pass", search_from) else { break }
+            if is_key_boundary(raw, hit) && hit + 4 < n && (raw[hit + 4] == ' ' || raw[hit + 4] == '\t') {
+                let p = hit + 4
+                while p < n && (raw[p] == ' ' || raw[p] == '\t') { p += 1 }
+                if p < n && raw[p] == '[' {
+                    let start = p + 1
+                    let close = std.bytes.find_byte(raw, start, n, ']')
+                    if close < n {
+                        name = trim_ascii_str(safe_bytes_to_str(raw, start, close) ?? "")
+                        val_search_from = close + 1
+                        break
+                    }
+                } else {
+                    let start = p
+                    while p < n && !is_ascii_ws(raw[p]) && raw[p] != ':' && raw[p] != '=' { p += 1 }
+                    name = trim_ascii_str(safe_bytes_to_str(raw, start, p) ?? "")
+                    val_search_from = p
+                    break
+                }
+            }
+            search_from = hit + 1
+        }
+    }
+    if name.is_empty() { return .None }
+
+    let dur_opt: Option<f64> = if find_kv_f64(line, "dur_ms") is .Some(v) {
+        .Some(v)
+    } else if find_kv_f64(line, "dur") is .Some(v) {
+        .Some(v)
+    } else if find_kv_f64(line, "time_ms") is .Some(v) {
+        .Some(v)
+    } else if find_kv_f64(line, "ms") is .Some(v) {
+        .Some(v)
+    } else if find_first_ms_number(line, val_search_from) is .Some(v) {
+        .Some(v)
+    } else {
+        .None
+    }
+    let .Some(dur) = dur_opt else { return .None }
+    if !std.f64.is_finite(dur) || dur < 0.0 { return .None }
+
+    let kind = find_kv_token(line, "kind") ?? "gpu"
+    let draws = find_kv_u64(line, "draws") ?? 0
+    let dispatches = find_kv_u64(line, "dispatches") ?? (find_kv_u64(line, "disp") ?? 0)
+    let fr: Option<u64> = if extract_frame_number(line) is .Some(fnm) { .Some(fnm) } else { current_frame }
+    .Some(PassSample {
+        frame: fr
+        name
+        kind
+        dur_ms: dur
+        draws
+        dispatches
+    })
+}
+
+/// Strip an optional `[ts LEVEL target] ` prefix from a log line for timing extraction.
+priv fn strip_leading_log_bracket(line: str) -> str {
+    let raw: [u8] = line
+    if raw.is_empty() || raw[0] != '[' { return line.clone() }
+    let close = std.bytes.find_byte(raw, 1, raw.len(), ']')
+    if close >= raw.len() { return line.clone() }
+    let header = safe_bytes_to_str(raw, 1, close) ?? ""
+    let toks = split_ascii_ws(header)
+    if toks.len() >= 2 && (toks[1] == "INFO" || toks[1] == "WARN" || toks[1] == "ERROR" || toks[1] == "DEBUG" || toks[1] == "TRACE" || toks[toks.len() - 1] == "boot") {
+        return trim_start_ascii_str(safe_slice_from(line, close + 1))
+    }
+    line.clone()
+}
+
+/// Parse a plain-text frame & GPU-pass timing log using the given `hitch_ms` threshold.
+pub fn parse_frame_report_log(text: str, hitch_ms: f64) -> FrameReport {
+    let lines = split_lines_safe(text)
+    let target: str = ""
+    let limiter: str = ""
+    let frames: Vec<FrameSample> = []
+    let passes: Vec<PassSample> = []
+    let parsed_lines: u64 = 0
+    let skipped_lines: u64 = 0
+    let next_frame: u64 = 0
+    let last_frame: Option<u64> = .None
+
+    for i in 0u64..lines.len() {
+        let clean = trim_ascii_str(strip_ansi_escapes(lines[i]))
+        if clean.is_empty() || clean.starts_with("#") {
+            continue
+        }
+        let body = strip_leading_log_bracket(clean)
+        if target.is_empty() {
+            if strip_prefix_ascii_ci(body, "target:") is .Some(t) {
+                target = trim_ascii_str(t)
+                continue
+            }
+        }
+        if limiter.is_empty() {
+            if strip_prefix_ascii_ci(body, "limiter:") is .Some(l) {
+                limiter = trim_ascii_str(l)
+                continue
+            }
+        }
+        if parse_csv_record(body, next_frame, mut frames, mut passes) is .Some(nf) {
+            next_frame = nf
+            if !frames.is_empty() {
+                last_frame = .Some(frames[frames.len() - 1].frame)
+            }
+            parsed_lines += 1
+            continue
+        }
+        let dt_opt: Option<f64> = if find_kv_f64(body, "dt_ms") is .Some(v) {
+            .Some(v)
+        } else if find_kv_f64(body, "dt") is .Some(v) {
+            .Some(v)
+        } else if find_kv_f64(body, "frametime_ms") is .Some(v) {
+            .Some(v)
+        } else if find_kv_f64(body, "frame_time_ms") is .Some(v) {
+            .Some(v)
+        } else if find_kv_f64(body, "frame_time") is .Some(v) {
+            .Some(v)
+        } else {
+            .None
+        }
+        if dt_opt is .Some(dt) && std.f64.is_finite(dt) && dt >= 0.0 {
+            let fnum = extract_frame_number(body) ?? next_frame
+            let pres: Option<f64> = if find_kv_f64(body, "present_ms") is .Some(v) { .Some(v) } else { find_kv_f64(body, "present") }
+            let gpu: Option<f64> = if find_kv_f64(body, "gpu_busy_ms") is .Some(v) { .Some(v) } else { find_kv_f64(body, "gpu_busy") }
+            let cpu: Option<f64> = if find_kv_f64(body, "cpu_ms") is .Some(v) { .Some(v) } else { find_kv_f64(body, "cpu") }
+            frames.push(FrameSample {
+                frame: fnum
+                dt_ms: dt
+                present_ms: pres
+                gpu_busy_ms: gpu
+                cpu_ms: cpu
+            })
+            next_frame = fnum + 1
+            last_frame = .Some(fnum)
+            parsed_lines += 1
+            continue
+        }
+        if parse_pass_line(body, last_frame) is .Some(ps) {
+            passes.push(ps)
+            parsed_lines += 1
+            continue
+        }
+        // Fallback: `frame=N 16.4ms` without an explicit `dt=` key.
+        if extract_frame_number(body) is .Some(fnum) {
+            let after_frame = (find_sub_ascii_ci(body, "frame", 0) ?? 0) + 5
+            if find_first_ms_number(body, after_frame) is .Some(dt) && dt >= 0.0 {
+                frames.push(FrameSample { frame: fnum, dt_ms: dt })
+                next_frame = fnum + 1
+                last_frame = .Some(fnum)
+                parsed_lines += 1
+                continue
+            }
+        }
+        skipped_lines += 1
+    }
+    build_frame_report(target, limiter, frames, passes, hitch_ms, parsed_lines, skipped_lines)
+}
+
+/// Parse a plain-text frame & GPU-pass timing log with `DEFAULT_HITCH_MS` (`16.667` ms).
+pub fn parse_frame_report_log_default(text: str) -> FrameReport {
+    parse_frame_report_log(text, DEFAULT_HITCH_MS)
+}
+
+// ---------------------------------------------------------------------------
+// `--frame-breakdown` JSON parser (reusing `factory_json`)
+// ---------------------------------------------------------------------------
+
+priv fn j_str(v: factory_json.JsonValue, key: str) -> str {
+    if v.get(key) is .Some(field) {
+        if field.as_str() is .Some(s) {
+            return s.to_owned()
+        }
+    }
+    ""
+}
+
+priv fn j_u64(v: factory_json.JsonValue, key: str) -> Option<u64> {
+    if v.get(key) is .Some(field) {
+        return field.as_u64()
+    }
+    .None
+}
+
+priv fn j_f64_nonneg(v: factory_json.JsonValue, key: str) -> Option<f64> {
+    if v.get(key) is .Some(field) {
+        if field.as_f64() is .Some(x) && std.f64.is_finite(x) && x >= 0.0 {
+            return .Some(if x == 0.0 { 0.0 } else { x })
+        }
+    }
+    .None
+}
+
+priv fn f64_nonneg_to_u64_sat(x: f64) -> u64 {
+    if !std.f64.is_finite(x) || x <= 0.0 { return 0 }
+    let max_exact: f64 = 18_446_744_073_709_549_568.0
+    if x >= max_exact { return std.u64.MAX }
+    std.f64.floor(x).to_u64()
+}
+
+/// Parse a `port-runner --frame-breakdown` JSON document into a `FrameReport`.
+/// Uses `correlated_frames` when populated, or synthesizes a summary from
+/// `window` / `present_pacing` when only aggregates are present.
+pub fn parse_frame_report_json(raw: str, hitch_ms: f64) -> FrameReport fails { ReportError } {
+    let doc = try {
+        factory_json.parse_json(raw)?
+    } catch {
+        e => fail map_json_err(e)
+    }
+    if !(doc is .Object { .. }) {
+        fail .InvalidInput { message: "frame breakdown JSON root must be an object" }
+    }
+    let has_window = doc.get("window").is_some()
+    let has_pacing = doc.get("present_pacing").is_some()
+    let has_frames = doc.get("correlated_frames").is_some()
+    if !has_window && !has_pacing && !has_frames {
+        fail .InvalidInput { message: "missing 'window', 'present_pacing', or 'correlated_frames' in frame breakdown JSON" }
+    }
+    let target = if doc.get("target") is .Some(t) { j_str(t, "exe") } else { "" }
+    let limiter = if doc.get("limiter") is .Some(l) { j_str(l, "primary") } else { "" }
+
+    let frames: Vec<FrameSample> = []
+    if doc.get("correlated_frames") is .Some(cfs) && cfs.as_array() is .Some(arr) {
+        for i in 0u64..arr.len() {
+            let item = arr[i]
+            let .Some(dt) = j_f64_nonneg(item, "dt_ms") else { continue }
+            let fnum = j_u64(item, "frame") ?? i
+            frames.push(FrameSample {
+                frame: fnum
+                dt_ms: dt
+                present_ms: j_f64_nonneg(item, "present_ms")
+                gpu_busy_ms: j_f64_nonneg(item, "gpu_busy_ms")
+                cpu_ms: j_f64_nonneg(item, "cpu_ms")
+            })
+        }
+    }
+
+    let passes: Vec<PassSample> = []
+    if doc.get("gpu_passes") is .Some(gp) {
+        if gp.get("top_shaders") is .Some(ts) && ts.as_array() is .Some(arr) {
+            for i in 0u64..arr.len() {
+                let sh = arr[i]
+                let .Some(dur) = j_f64_nonneg(sh, "dur_ms") else { continue }
+                let tag = j_str(sh, "tag")
+                let name = if !tag.is_empty() {
+                    tag
+                } else {
+                    let sk = j_str(sh, "shader_key")
+                    if !sk.is_empty() { sk } else { j_str(sh, "group_key") }
+                }
+                if name.is_empty() { continue }
+                let kind = j_str(sh, "kind")
+                let draws = f64_nonneg_to_u64_sat(j_f64_nonneg(sh, "draws") ?? 0.0)
+                let dispatches = f64_nonneg_to_u64_sat(j_f64_nonneg(sh, "dispatches") ?? 0.0)
+                passes.push(PassSample {
+                    frame: .None
+                    name
+                    kind: if kind.is_empty() { "gpu" } else { kind }
+                    dur_ms: dur
+                    draws
+                    dispatches
+                })
+            }
+        } else if gp.get("by_kind") is .Some(bk) && bk.as_array() is .Some(arr) {
+            for i in 0u64..arr.len() {
+                let item = arr[i]
+                let .Some(dur) = j_f64_nonneg(item, "dur_ms") else { continue }
+                let kind = j_str(item, "kind")
+                if kind.is_empty() { continue }
+                passes.push(PassSample {
+                    frame: .None
+                    name: kind.clone()
+                    kind
+                    dur_ms: dur
+                })
+            }
+        }
+    }
+
+    let report = build_frame_report(target, limiter, frames, passes, hitch_ms, frames.len() + passes.len(), 0)
+
+    // When `correlated_frames` is absent, populate aggregate pacing/window fields if provided.
+    if report.frame_stats.count == 0 {
+        let win_count = if doc.get("window") is .Some(w) { j_u64(w, "frame_count") ?? 0 } else { 0 }
+        if doc.get("window") is .Some(w) && j_f64_nonneg(w, "fps") is .Some(wf) {
+            report.fps = wf
+        }
+        if doc.get("present_pacing") is .Some(pp) {
+            if pp.get("dt_ms") is .Some(dt_obj) {
+                let mean = j_f64_nonneg(dt_obj, "mean") ?? 0.0
+                report.frame_stats = StatsSummary {
+                    count: win_count
+                    min: j_f64_nonneg(dt_obj, "min") ?? 0.0
+                    max: j_f64_nonneg(dt_obj, "max") ?? 0.0
+                    mean
+                    p50: j_f64_nonneg(dt_obj, "p50") ?? 0.0
+                    p90: j_f64_nonneg(dt_obj, "p90") ?? 0.0
+                    p95: j_f64_nonneg(dt_obj, "p95") ?? 0.0
+                    p99: j_f64_nonneg(dt_obj, "p99") ?? 0.0
+                    sum: sanitize_finite(mean * win_count.to_f64())
+                }
+            }
+            if pp.get("present_ms") is .Some(po) {
+                report.present_stats.mean = j_f64_nonneg(po, "mean") ?? 0.0
+                report.present_stats.max = j_f64_nonneg(po, "max") ?? 0.0
+                report.present_stats.count = win_count
+            }
+            if pp.get("gpu_busy_ms") is .Some(go) {
+                report.gpu_busy_stats.mean = j_f64_nonneg(go, "mean") ?? 0.0
+                report.gpu_busy_stats.max = j_f64_nonneg(go, "max") ?? 0.0
+                report.gpu_busy_stats.count = win_count
+            }
+            let h25 = j_u64(pp, "hitches_25ms") ?? 0
+            let h50 = j_u64(pp, "hitches_50ms") ?? 0
+            report.hitches.major_count = factory_json.sat_sub_u64(h25, h50)
+            report.hitches.severe_count = h50
+            report.hitches.total_hitches = h25
+            report.hitches.hitch_rate_pct = safe_pct_f64(h25.to_f64(), win_count.to_f64())
+            report.hitches.worst_dt_ms = report.frame_stats.max
+        }
+    }
+    report
+}
+
+/// Auto-detect and parse either a `--frame-breakdown` JSON payload (leading `{`)
+/// or a plain-text frame timing log.
+pub fn parse_frame_report(raw: str, hitch_ms: f64) -> FrameReport fails { ReportError } {
+    let trimmed = trim_start_ascii_str(raw)
+    if trimmed.starts_with("{") {
+        parse_frame_report_json(raw, hitch_ms)?
+    } else {
+        parse_frame_report_log(raw, hitch_ms)
+    }
+}
+
+/// Load and parse a frame report file (JSON or text log) via bounded no-follow read.
+pub fn load_frame_report(path: str, hitch_ms: f64) -> FrameReport needs { std.sys.Fs } fails { ReportError } {
+    let raw = read_text_bounded_nofollow(path, MAX_LOG_BYTES)?
+    parse_frame_report(raw, hitch_ms)?
+}
+
+// ---------------------------------------------------------------------------
+// Baseline vs. candidate comparison diff
+// ---------------------------------------------------------------------------
+
+priv fn compare_scalar(
+    metric: str,
+    baseline: f64,
+    candidate: f64,
+    regression_pct: f64,
+    higher_is_better: bool,
+) -> MetricDelta {
+    let b = sanitize_finite(baseline)
+    let c = sanitize_finite(candidate)
+    let delta = sanitize_finite(c - b)
+    let delta_pct: Option<f64> = if b == 0.0 {
+        if c == 0.0 { .Some(0.0) } else { .None }
+    } else {
+        .Some(sanitize_finite((delta / std.f64.abs(b)) * 100.0))
+    }
+    let status: DiffStatus = match delta_pct {
+        .Some(pct) => {
+            if std.f64.abs(pct) < regression_pct {
+                .Unchanged
+            } else if higher_is_better {
+                if pct > 0.0 { .Improved } else { .Regressed }
+            } else {
+                if pct > 0.0 { .Regressed } else { .Improved }
+            }
+        }
+        .None => {
+            if higher_is_better {
+                if delta > 0.0 { .Improved } else { .Regressed }
+            } else {
+                if delta > 0.0 { .Regressed } else { .Improved }
+            }
+        }
+    }
+    MetricDelta {
+        metric: metric.clone()
+        baseline: b
+        candidate: c
+        delta
+        delta_pct
+        status
+    }
+}
+
+priv fn signed_diff_u64(after: u64, before: u64) -> i64 {
+    let max_i = std.i64.MAX.to_u64()
+    if after >= before {
+        let d = after - before
+        if d > max_i { std.i64.MAX } else { d.to_i64() }
+    } else {
+        let d = before - after
+        if d > max_i { std.i64.MIN } else { 0i64 - d.to_i64() }
+    }
+}
+
+/// Compare a `cand` frame report against a `base` report, flagging metrics and
+/// GPU passes whose change meets or exceeds `|regression_pct|%`.
+pub fn diff_frame_reports(base: FrameReport, cand: FrameReport, regression_pct: f64) -> FrameReportDiff {
+    let thresh = std.f64.abs(sanitize_finite(regression_pct))
+    let metrics: Vec<MetricDelta> = [
+        compare_scalar("fps", base.fps, cand.fps, thresh, true),
+        compare_scalar("dt_mean_ms", base.frame_stats.mean, cand.frame_stats.mean, thresh, false),
+        compare_scalar("dt_p50_ms", base.frame_stats.p50, cand.frame_stats.p50, thresh, false),
+        compare_scalar("dt_p95_ms", base.frame_stats.p95, cand.frame_stats.p95, thresh, false),
+        compare_scalar("dt_p99_ms", base.frame_stats.p99, cand.frame_stats.p99, thresh, false),
+        compare_scalar("dt_max_ms", base.frame_stats.max, cand.frame_stats.max, thresh, false),
+        compare_scalar("gpu_busy_mean_ms", base.gpu_busy_stats.mean, cand.gpu_busy_stats.mean, thresh, false),
+        compare_scalar("hitch_rate_pct", base.hitches.hitch_rate_pct, cand.hitches.hitch_rate_pct, thresh, false),
+    ]
+
+    let regressions: u64 = 0
+    let improvements: u64 = 0
+    for i in 0u64..metrics.len() {
+        match metrics[i].status {
+            .Regressed => regressions += 1
+            .Improved => improvements += 1
+            _ => {}
+        }
+    }
+
+    let base_idx: Map<str, u64> = Map.with_capacity(base.passes.len())
+    for i in 0u64..base.passes.len() {
+        base_idx.insert(base.passes[i].name.clone(), i)
+    }
+    let cand_idx: Map<str, u64> = Map.with_capacity(cand.passes.len())
+    for i in 0u64..cand.passes.len() {
+        cand_idx.insert(cand.passes[i].name.clone(), i)
+    }
+    let names_set: Set<str> = Set.new()
+    for i in 0u64..base.passes.len() { let _ = names_set.insert(base.passes[i].name.clone()) }
+    for i in 0u64..cand.passes.len() { let _ = names_set.insert(cand.passes[i].name.clone()) }
+    let names = port_manifest.sorted_set_items(names_set)
+
+    let pass_diffs: Vec<PassDiff> = Vec.with_capacity(names.len())
+    for i in 0u64..names.len() {
+        let name = names[i]
+        let bi = base_idx.get_cloned(name)
+        let ci = cand_idx.get_cloned(name)
+        match bi {
+            .Some(b_slot) => match ci {
+                .Some(c_slot) => {
+                    let bp = base.passes[b_slot]
+                    let cp = cand.passes[c_slot]
+                    let md = compare_scalar(name, bp.total_ms, cp.total_ms, thresh, false)
+                    match md.status {
+                        .Regressed => regressions += 1
+                        .Improved => improvements += 1
+                        _ => {}
+                    }
+                    pass_diffs.push(PassDiff {
+                        name: name.clone()
+                        baseline_total_ms: md.baseline
+                        candidate_total_ms: md.candidate
+                        delta_total_ms: md.delta
+                        delta_pct: md.delta_pct
+                        baseline_p95_ms: sanitize_finite(bp.p95_ms)
+                        candidate_p95_ms: sanitize_finite(cp.p95_ms)
+                        delta_p95_ms: sanitize_finite(cp.p95_ms - bp.p95_ms)
+                        status: md.status
+                    })
+                }
+                .None => {
+                    let bp = base.passes[b_slot]
+                    pass_diffs.push(PassDiff {
+                        name: name.clone()
+                        baseline_total_ms: sanitize_finite(bp.total_ms)
+                        candidate_total_ms: 0.0
+                        delta_total_ms: sanitize_finite(0.0 - bp.total_ms)
+                        delta_pct: if bp.total_ms == 0.0 { .Some(0.0) } else { .Some(-100.0) }
+                        baseline_p95_ms: sanitize_finite(bp.p95_ms)
+                        candidate_p95_ms: 0.0
+                        delta_p95_ms: sanitize_finite(0.0 - bp.p95_ms)
+                        status: .Removed
+                    })
+                }
+            }
+            .None => if ci is .Some(c_slot) {
+                let cp = cand.passes[c_slot]
+                pass_diffs.push(PassDiff {
+                    name: name.clone()
+                    baseline_total_ms: 0.0
+                    candidate_total_ms: sanitize_finite(cp.total_ms)
+                    delta_total_ms: sanitize_finite(cp.total_ms)
+                    delta_pct: if cp.total_ms == 0.0 { .Some(0.0) } else { .None }
+                    baseline_p95_ms: 0.0
+                    candidate_p95_ms: sanitize_finite(cp.p95_ms)
+                    delta_p95_ms: sanitize_finite(cp.p95_ms)
+                    status: .Added
+                })
+            }
+        }
+    }
+
+    pass_diffs.sort_by { a, b =>
+        let ra = diff_status_sort_rank(a.status)
+        let rb = diff_status_sort_rank(b.status)
+        let rc: Ordering = if ra < rb { .Less } else if ra > rb { .Greater } else { .Equal }
+        rc.then(cmp_f64_desc(std.f64.abs(a.delta_total_ms), std.f64.abs(b.delta_total_ms)))
+            .then(std.text.cmp(a.name, b.name))
+    }
+
+    let overall: DiffStatus = if regressions > 0 {
+        .Regressed
+    } else if improvements > 0 {
+        .Improved
+    } else {
+        .Unchanged
+    }
+
+    FrameReportDiff {
+        regression_pct: thresh
+        overall
+        metrics
+        passes: pass_diffs
+        regressions
+        improvements
+        hitch_delta: signed_diff_u64(cand.hitches.total_hitches, base.hitches.total_hitches)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text and strict RFC 8259 JSON formatters
+// ---------------------------------------------------------------------------
+
+/// Format a `FrameReport` as a concise multi-line text summary.
+/// Pass `top_passes == 0` to print all GPU passes.
+pub fn format_frame_report_text(r: FrameReport, top_passes: u64) -> str {
+    let out = std.text.Builder.with_capacity(512)
+    out.push_line("=== Frame Report ===")
+    if !r.target.is_empty() {
+        out.push_line("Target : ${r.target}")
+    }
+    if !r.limiter.is_empty() {
+        out.push_line("Limiter: ${r.limiter}")
+    }
+    out.push_line("Frames : ${r.frame_stats.count} | FPS: ${fmt_f64(r.fps, 2u8)}")
+    out.push_line(
+        "dt_ms  : mean=${fmt_f64(r.frame_stats.mean, 3u8)} p50=${fmt_f64(r.frame_stats.p50, 3u8)} p90=${fmt_f64(r.frame_stats.p90, 3u8)} p95=${fmt_f64(r.frame_stats.p95, 3u8)} p99=${fmt_f64(r.frame_stats.p99, 3u8)} min=${fmt_f64(r.frame_stats.min, 3u8)} max=${fmt_f64(r.frame_stats.max, 3u8)}"
+    )
+    if r.present_stats.count > 0 || r.gpu_busy_stats.count > 0 {
+        out.push_line(
+            "Timing : present mean=${fmt_f64(r.present_stats.mean, 3u8)} max=${fmt_f64(r.present_stats.max, 3u8)} ms | gpu_busy mean=${fmt_f64(r.gpu_busy_stats.mean, 3u8)} max=${fmt_f64(r.gpu_busy_stats.max, 3u8)} ms"
+        )
+    }
+    let worst_s = match r.hitches.worst_frame {
+        .Some(f) => "frame #$f (${fmt_f64(r.hitches.worst_dt_ms, 3u8)} ms)"
+        .None => "none"
+    }
+    out.push_line(
+        "Hitches: ${r.hitches.total_hitches} (${fmt_f64(r.hitches.hitch_rate_pct, 2u8)}%) [minor>=${fmt_f64(r.hitches.threshold_ms, 3u8)}ms: ${r.hitches.minor_count}, major>=${fmt_f64(r.hitches.major_threshold_ms, 3u8)}ms: ${r.hitches.major_count}, severe>=${fmt_f64(r.hitches.severe_threshold_ms, 3u8)}ms: ${r.hitches.severe_count}] worst=$worst_s"
+    )
+    if !r.passes.is_empty() {
+        let shown = if top_passes == 0 || top_passes > r.passes.len() { r.passes.len() } else { top_passes }
+        out.push_line("Passes ($shown of ${r.passes.len()}, sorted by total_ms):")
+        for i in 0u64..shown {
+            let p = r.passes[i]
+            out.push_line(
+                "  ${p.name} [${p.kind}] total=${fmt_f64(p.total_ms, 3u8)}ms (${fmt_f64(p.share_pct, 1u8)}%) mean=${fmt_f64(p.mean_ms, 3u8)}ms p50=${fmt_f64(p.p50_ms, 3u8)}ms p95=${fmt_f64(p.p95_ms, 3u8)}ms p99=${fmt_f64(p.p99_ms, 3u8)}ms n=${p.count} draws=${p.draws} disp=${p.dispatches}"
+            )
+        }
+    }
+    out.finish()
+}
+
+/// Write `r` into `w` as strict RFC 8259 JSON, failing if any `f64` is non-finite.
+pub fn write_frame_report_json(mut w: std.json.Writer, r: FrameReport) fails { ReportError } {
+    w.begin_object()
+    w.field_str("target", r.target)
+    w.field_str("limiter", r.limiter)
+    write_field_f64_strict(mut w, "fps", r.fps)?
+    w.key("frame_stats")
+    write_stats_json(mut w, r.frame_stats)?
+    w.key("present_stats")
+    write_stats_json(mut w, r.present_stats)?
+    w.key("gpu_busy_stats")
+    write_stats_json(mut w, r.gpu_busy_stats)?
+    w.key("hitches")
+    w.begin_object()
+    write_field_f64_strict(mut w, "threshold_ms", r.hitches.threshold_ms)?
+    write_field_f64_strict(mut w, "major_threshold_ms", r.hitches.major_threshold_ms)?
+    write_field_f64_strict(mut w, "severe_threshold_ms", r.hitches.severe_threshold_ms)?
+    w.field_u64("minor_count", r.hitches.minor_count)
+    w.field_u64("major_count", r.hitches.major_count)
+    w.field_u64("severe_count", r.hitches.severe_count)
+    w.field_u64("total_hitches", r.hitches.total_hitches)
+    write_field_f64_strict(mut w, "hitch_rate_pct", r.hitches.hitch_rate_pct)?
+    factory_json.write_nullable_u64(mut w, "worst_frame", r.hitches.worst_frame)
+    write_field_f64_strict(mut w, "worst_dt_ms", r.hitches.worst_dt_ms)?
+    w.end_object()
+    w.key("passes")
+    w.begin_array()
+    for i in 0u64..r.passes.len() {
+        let p = r.passes[i]
+        w.begin_object()
+        w.field_str("name", p.name)
+        w.field_str("kind", p.kind)
+        w.field_u64("count", p.count)
+        write_field_f64_strict(mut w, "total_ms", p.total_ms)?
+        write_field_f64_strict(mut w, "mean_ms", p.mean_ms)?
+        write_field_f64_strict(mut w, "p50_ms", p.p50_ms)?
+        write_field_f64_strict(mut w, "p95_ms", p.p95_ms)?
+        write_field_f64_strict(mut w, "p99_ms", p.p99_ms)?
+        write_field_f64_strict(mut w, "max_ms", p.max_ms)?
+        write_field_f64_strict(mut w, "share_pct", p.share_pct)?
+        w.field_u64("draws", p.draws)
+        w.field_u64("dispatches", p.dispatches)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_u64("frame_samples", r.frames.len())
+    w.field_u64("parsed_lines", r.parsed_lines)
+    w.field_u64("skipped_lines", r.skipped_lines)
+    w.end_object()
+}
+
+/// Serialize `r` to compact strict RFC 8259 JSON.
+pub fn format_frame_report_json(r: FrameReport) -> str fails { ReportError } {
+    let w = std.json.Writer.with_capacity(512)
+    write_frame_report_json(mut w, r)?
+    w.finish()
+}
+
+/// Serialize `r` to 2-space pretty-printed strict RFC 8259 JSON.
+pub fn format_frame_report_json_pretty(r: FrameReport) -> str fails { ReportError } {
+    factory_json.pretty_from_compact(format_frame_report_json(r)?)
+}
+
+/// Serialize `r` wrapped in a `factory_json` `schema_version: 1` envelope (`command: "frame-report"`).
+pub fn frame_report_envelope_json(r: FrameReport) -> str fails { ReportError } {
+    wrap_envelope_json("frame-report", format_frame_report_json(r)?)?
+}
+
+priv fn fmt_opt_pct(opt: Option<f64>) -> str {
+    match opt {
+        .Some(p) => "${fmt_signed_f64(p, 2u8)}%"
+        .None => "n/a"
+    }
+}
+
+/// Format a `FrameReportDiff` as a concise multi-line text summary.
+pub fn format_frame_diff_text(d: FrameReportDiff, top_passes: u64) -> str {
+    let out = std.text.Builder.with_capacity(512)
+    out.push_line(
+        "=== Frame Report Diff [${d.overall.as_str()}] (threshold=${fmt_f64(d.regression_pct, 2u8)}%, regressions=${d.regressions}, improvements=${d.improvements}, hitch_delta=${d.hitch_delta}) ==="
+    )
+    for i in 0u64..d.metrics.len() {
+        let m = d.metrics[i]
+        out.push_line(
+            "  [${m.status.as_str()}] ${m.metric}: ${fmt_f64(m.baseline, 3u8)} -> ${fmt_f64(m.candidate, 3u8)} (${fmt_signed_f64(m.delta, 3u8)}, ${fmt_opt_pct(m.delta_pct)})"
+        )
+    }
+    if !d.passes.is_empty() {
+        let shown = if top_passes == 0 || top_passes > d.passes.len() { d.passes.len() } else { top_passes }
+        out.push_line("Passes ($shown of ${d.passes.len()}):")
+        for i in 0u64..shown {
+            let p = d.passes[i]
+            out.push_line(
+                "  [${p.status.as_str()}] ${p.name}: total ${fmt_f64(p.baseline_total_ms, 3u8)} -> ${fmt_f64(p.candidate_total_ms, 3u8)} ms (${fmt_signed_f64(p.delta_total_ms, 3u8)} ms, ${fmt_opt_pct(p.delta_pct)}) | p95 ${fmt_f64(p.baseline_p95_ms, 3u8)} -> ${fmt_f64(p.candidate_p95_ms, 3u8)} ms"
+            )
+        }
+    }
+    out.finish()
+}
+
+/// Write `d` into `w` as strict RFC 8259 JSON, failing if any `f64` is non-finite.
+pub fn write_frame_diff_json(mut w: std.json.Writer, d: FrameReportDiff) fails { ReportError } {
+    w.begin_object()
+    write_field_f64_strict(mut w, "regression_pct", d.regression_pct)?
+    w.field_str("overall", d.overall.as_str())
+    w.field_u64("regressions", d.regressions)
+    w.field_u64("improvements", d.improvements)
+    w.field_i64("hitch_delta", d.hitch_delta)
+    w.key("metrics")
+    w.begin_array()
+    for i in 0u64..d.metrics.len() {
+        let m = d.metrics[i]
+        w.begin_object()
+        w.field_str("metric", m.metric)
+        write_field_f64_strict(mut w, "baseline", m.baseline)?
+        write_field_f64_strict(mut w, "candidate", m.candidate)?
+        write_field_f64_strict(mut w, "delta", m.delta)?
+        write_field_opt_f64_strict(mut w, "delta_pct", m.delta_pct)?
+        w.field_str("status", m.status.as_str())
+        w.end_object()
+    }
+    w.end_array()
+    w.key("passes")
+    w.begin_array()
+    for i in 0u64..d.passes.len() {
+        let p = d.passes[i]
+        w.begin_object()
+        w.field_str("name", p.name)
+        write_field_f64_strict(mut w, "baseline_total_ms", p.baseline_total_ms)?
+        write_field_f64_strict(mut w, "candidate_total_ms", p.candidate_total_ms)?
+        write_field_f64_strict(mut w, "delta_total_ms", p.delta_total_ms)?
+        write_field_opt_f64_strict(mut w, "delta_pct", p.delta_pct)?
+        write_field_f64_strict(mut w, "baseline_p95_ms", p.baseline_p95_ms)?
+        write_field_f64_strict(mut w, "candidate_p95_ms", p.candidate_p95_ms)?
+        write_field_f64_strict(mut w, "delta_p95_ms", p.delta_p95_ms)?
+        w.field_str("status", p.status.as_str())
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// Serialize `d` to compact strict RFC 8259 JSON.
+pub fn format_frame_diff_json(d: FrameReportDiff) -> str fails { ReportError } {
+    let w = std.json.Writer.with_capacity(512)
+    write_frame_diff_json(mut w, d)?
+    w.finish()
+}
+
+/// Serialize `d` to 2-space pretty-printed strict RFC 8259 JSON.
+pub fn format_frame_diff_json_pretty(d: FrameReportDiff) -> str fails { ReportError } {
+    factory_json.pretty_from_compact(format_frame_diff_json(d)?)
+}

@@ -1,0 +1,911 @@
+/// Pure, strictly game-agnostic boot-log parser and prioritized blocker
+/// classifier (`factory_report`).
+///
+/// Mirrors the log classification patterns of `crates/port-factory/src/boot_triage.rs`
+/// with UTF-8-byte-safe scanning (zero `str[a..b]` slicing), optional ANSI escape
+/// stripping, cross-referencing against `port_manifest` and `factory_catalogs`,
+/// deterministic deduplication, and sorting by descending severity, descending
+/// count, and ascending key.
+namespace factory_report
+
+/// Category of a classified boot blocker.
+@derive(Copy, Eq, Hash, Show)
+pub enum BlockerKind {
+    MissingExport
+    MissingDll
+    UnimplementedOpcode
+    ShaderFailure
+    GpuFault
+    AccessViolation
+    UnhandledException
+    AntiCheat
+    Timeout
+    NonZeroExit
+    Unknown
+}
+
+/// Return the canonical lowercase wire label for `k`.
+pub fn BlockerKind.as_str(k: BlockerKind) -> str {
+    match k {
+        .MissingExport => "missing_export"
+        .MissingDll => "missing_dll"
+        .UnimplementedOpcode => "unimplemented_opcode"
+        .ShaderFailure => "shader_failure"
+        .GpuFault => "gpu_fault"
+        .AccessViolation => "access_violation"
+        .UnhandledException => "unhandled_exception"
+        .AntiCheat => "anti_cheat"
+        .Timeout => "timeout"
+        .NonZeroExit => "non_zero_exit"
+        .Unknown => "unknown"
+    }
+}
+
+/// Deduplicated boot blocker entry emitted by `triage_boot_log`.
+@derive(Eq, Show)
+pub struct Blocker {
+    pub kind: BlockerKind
+    pub severity: Severity
+    pub key: str
+    pub count: u64
+    pub first_line: u64
+    pub sample: str
+    pub hint: Option<str> = .None
+}
+
+/// Furthest boot lifecycle milestone reached by a run.
+///
+/// Clean exits (`exit_code == .Some(0)` or an explicit clean-exit line) advance
+/// to `Exited`; abnormal exits keep the last milestone reached before failure so
+/// callers immediately see where the boot stalled or crashed.
+@derive(Copy, Eq, Hash, Show)
+pub enum BootStage {
+    PreInit
+    DllLoad
+    DeviceInit
+    ShaderCompile
+    WindowCreate
+    FirstPresent
+    Exited
+}
+
+/// Numeric lifecycle order (`0 = PreInit` .. `6 = Exited`).
+pub fn BootStage.rank(s: BootStage) -> u8 {
+    match s {
+        .PreInit => 0u8
+        .DllLoad => 1u8
+        .DeviceInit => 2u8
+        .ShaderCompile => 3u8
+        .WindowCreate => 4u8
+        .FirstPresent => 5u8
+        .Exited => 6u8
+    }
+}
+
+/// Return the canonical lowercase wire label for `s`.
+pub fn BootStage.as_str(s: BootStage) -> str {
+    match s {
+        .PreInit => "pre_init"
+        .DllLoad => "dll_load"
+        .DeviceInit => "device_init"
+        .ShaderCompile => "shader_compile"
+        .WindowCreate => "window_create"
+        .FirstPresent => "first_present"
+        .Exited => "exited"
+    }
+}
+
+priv fn advance_stage(cur: BootStage, next: BootStage) -> BootStage {
+    if next.rank() > cur.rank() { next } else { cur }
+}
+
+/// Prioritized, deduplicated summary produced by `triage_boot_log`.
+@derive(Eq, Show)
+pub struct TriageReport {
+    pub stage: BootStage
+    pub exit_code: Option<i32>
+    pub total_lines: u64
+    pub blockers: Vec<Blocker>
+    pub unique_unimpl_exports: Vec<str>
+    pub unique_unimpl_ops: Vec<str>
+}
+
+priv struct ParsedLogLine {
+    line_no: u64
+    level: str
+    target: str
+    msg: str
+    raw: str
+}
+
+priv fn parse_log_header(line_no: u64, raw: str) -> ParsedLogLine {
+    let bytes: [u8] = raw
+    if !bytes.is_empty() && bytes[0] == '[' {
+        let close = std.bytes.find_byte(bytes, 1, bytes.len(), ']')
+        if close < bytes.len() {
+            let header = safe_bytes_to_str(bytes, 1, close) ?? ""
+            let toks = split_ascii_ws(header)
+            let msg = trim_start_ascii_str(safe_slice_from(raw, close + 1))
+            if toks.len() >= 3
+                && (toks[1] == "ERROR" || toks[1] == "WARN" || toks[1] == "INFO" || toks[1] == "DEBUG" || toks[1] == "TRACE")
+            {
+                return ParsedLogLine {
+                    line_no
+                    level: toks[1].clone()
+                    target: toks[2].clone()
+                    msg
+                    raw: raw.clone()
+                }
+            }
+            if toks.len() >= 3 && toks[toks.len() - 1] == "boot" {
+                return ParsedLogLine {
+                    line_no
+                    level: "BOOT"
+                    target: "boot"
+                    msg
+                    raw: raw.clone()
+                }
+            }
+        }
+    }
+    ParsedLogLine {
+        line_no
+        level: ""
+        target: ""
+        msg: raw.clone()
+        raw: raw.clone()
+    }
+}
+
+priv fn has_word_ascii_ci(haystack: str, word: str) -> bool {
+    let hb: [u8] = haystack
+    let n = hb.len()
+    let wl = word.len()
+    if wl == 0 { return false }
+    let pos: u64 = 0
+    while pos < n {
+        let .Some(hit) = find_sub_ascii_ci(haystack, word, pos) else { return false }
+        let left_ok = hit == 0 || !is_ascii_alnum(hb[hit - 1])
+        let right = hit + wl
+        let right_ok = right >= n || !is_ascii_alnum(hb[right])
+        if left_ok && right_ok {
+            return true
+        }
+        pos = hit + 1
+    }
+    false
+}
+
+priv fn has_failure_word(msg: str) -> bool {
+    contains_ascii_ci(msg, "error")
+        || contains_ascii_ci(msg, "failed")
+        || contains_ascii_ci(msg, "failure")
+        || contains_ascii_ci(msg, "assertion")
+        || contains_ascii_ci(msg, "abort")
+        || contains_ascii_ci(msg, "invalid")
+        || contains_ascii_ci(msg, "violation")
+        || contains_ascii_ci(msg, "fatal")
+        || contains_ascii_ci(msg, "fault")
+}
+
+priv fn trim_token_punct(tok: str) -> str {
+    let raw: [u8] = tok
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && (raw[start] == '"' || raw[start] == '\'' || raw[start] == '(' || raw[start] == '[' || raw[start] == '`') {
+        start += 1
+    }
+    while end > start {
+        let b = raw[end - 1]
+        if b == '"' || b == '\'' || b == ')' || b == ']' || b == ',' || b == ';' || b == ':' || b == '.' || b == '`' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    safe_bytes_to_str(raw, start, end) ?? ""
+}
+
+priv fn extract_first_quoted(s: str, from: u64) -> Option<str> {
+    let raw: [u8] = s
+    let n = raw.len()
+    let q1 = std.bytes.find_byte(raw, if from > n { n } else { from }, n, '"')
+    if q1 + 1 >= n { return .None }
+    let q2 = std.bytes.find_byte(raw, q1 + 1, n, '"')
+    if q2 >= n || q2 == q1 + 1 { return .None }
+    safe_bytes_to_str(raw, q1 + 1, q2)
+}
+
+priv fn extract_first_dll_token(s: str) -> Option<str> {
+    let toks = split_ascii_ws(s)
+    for i in 0u64..toks.len() {
+        let cleaned = trim_token_punct(toks[i])
+        if ends_with_ascii_ci(cleaned, ".dll") && cleaned.len() > 4 {
+            return .Some(port_manifest.normalize_dll_name(cleaned))
+        }
+    }
+    .None
+}
+
+priv fn cut_before(s: str, marker: str) -> str {
+    match find_sub_str(s, marker, 0) {
+        .Some(idx) => trim_ascii_str(safe_slice_str(s, 0, idx))
+        .None => trim_ascii_str(s)
+    }
+}
+
+priv fn observe_stage(cur: BootStage, msg: str) -> BootStage {
+    let s = cur
+    if contains_ascii_ci(msg, "loadlibrary")
+        || contains_ascii_ci(msg, "ldrloaddll")
+        || contains_ascii_ci(msg, "loading dll")
+        || contains_ascii_ci(msg, "imports resolved")
+        || contains_ascii_ci(msg, ".dll")
+    {
+        s = advance_stage(s, .DllLoad)
+    }
+    if contains_ascii_ci(msg, "d3d12createdevice")
+        || contains_ascii_ci(msg, "d3d11createdevice")
+        || contains_ascii_ci(msg, "createdxgifactory")
+        || contains_ascii_ci(msg, "vkcreateinstance")
+        || contains_ascii_ci(msg, "vkcreatedevice")
+        || contains_ascii_ci(msg, "mtlcreatesystemdefaultdevice")
+        || contains_ascii_ci(msg, "createcommandqueue")
+        || (contains_ascii_ci(msg, "metal 4") && !contains_ascii_ci(msg, "not supported"))
+    {
+        s = advance_stage(s, .DeviceInit)
+    }
+    if contains_ascii_ci(msg, "shadercache")
+        || contains_ascii_ci(msg, "shader cache")
+        || contains_ascii_ci(msg, "shader compil")
+        || contains_ascii_ci(msg, "compiling shader")
+        || contains_ascii_ci(msg, "creategraphicspipelinestate")
+        || contains_ascii_ci(msg, "createcomputepipelinestate")
+        || contains_ascii_ci(msg, "createpipelinestate")
+        || contains_ascii_ci(msg, "pso cache")
+    {
+        s = advance_stage(s, .ShaderCompile)
+    }
+    if contains_ascii_ci(msg, "createwindowex")
+        || contains_ascii_ci(msg, "createwindow")
+        || contains_ascii_ci(msg, "createswapchain")
+        || contains_ascii_ci(msg, "registerclass")
+        || contains_ascii_ci(msg, "window created")
+    {
+        s = advance_stage(s, .WindowCreate)
+    }
+    if contains_ascii_ci(msg, "first present")
+        || contains_ascii_ci(msg, "present(")
+        || contains_ascii_ci(msg, "presented frame")
+        || contains_ascii_ci(msg, "present #1")
+        || contains_ascii_ci(msg, "reached --max-frames")
+    {
+        s = advance_stage(s, .FirstPresent)
+    }
+    s
+}
+
+priv fn build_export_hint(
+    dll: str,
+    sym: str,
+    win32_db: Option<view factory_catalogs.win32_db.Win32Database>,
+) -> Option<str> {
+    let norm = port_manifest.normalize_dll_name(dll)
+    let canon = port_manifest.dll_map.canonical_dll(norm)
+    let cat = factory_catalogs.win32_db.Win32Category.for_dll(canon).as_str()
+    let out = std.text.Builder.with_capacity(96)
+    out.push_str("category=")
+    out.push_str(cat)
+    if canon != norm {
+        out.push_str(" canonical=")
+        out.push_str(canon)
+    }
+    if port_manifest.middleware.find_by_dll(norm) is .Some((fam, ver)) {
+        out.push_str(" middleware=")
+        out.push_str(fam.id)
+        out.push_byte('@')
+        out.push_str(ver.version)
+    }
+    if win32_db is .Some(db) {
+        let name_query: pe_image.ImportName = .Name { hint: 0u16, name: sym.clone() }
+        match db.resolve(norm, name_query) {
+            .Some(entry) => {
+                out.push_str(" win32_db=")
+                out.push_str(entry.impl_kind.as_str())
+                if !entry.source_file.is_empty() {
+                    out.push_str(" (")
+                    out.push_str(entry.source_file)
+                    out.push_byte(')')
+                }
+            }
+            .None => out.push_str(" win32_db=missing")
+        }
+    }
+    .Some(out.finish())
+}
+
+priv fn build_dll_hint(dll: str) -> Option<str> {
+    let norm = port_manifest.normalize_dll_name(dll)
+    let canon = port_manifest.dll_map.canonical_dll(norm)
+    let cat = factory_catalogs.win32_db.Win32Category.for_dll(canon).as_str()
+    let out = std.text.Builder.with_capacity(64)
+    out.push_str("category=")
+    out.push_str(cat)
+    if canon != norm {
+        out.push_str(" canonical=")
+        out.push_str(canon)
+    }
+    if port_manifest.middleware.find_by_dll(norm) is .Some((fam, ver)) {
+        out.push_str(" middleware=")
+        out.push_str(fam.id)
+        out.push_byte('@')
+        out.push_str(ver.version)
+    }
+    .Some(out.finish())
+}
+
+priv fn build_op_hint(mnemonic: str) -> Option<str> {
+    let matches = factory_catalogs.ops_db.lookup_by_mnemonic(mnemonic)
+    if matches.is_empty() {
+        return .Some("ops_db=unlisted")
+    }
+    let first = matches[0]
+    .Some("ops_db=${first.id} tier=${first.tier.as_str()} category=${first.category.as_str()}")
+}
+
+priv fn record_blocker(
+    mut blockers: Vec<Blocker>,
+    mut index: Map<str, u64>,
+    kind: BlockerKind,
+    severity: Severity,
+    key: str,
+    line_no: u64,
+    raw_line: str,
+    move hint: Option<str>,
+) {
+    let map_key = "${kind.as_str()}:$key"
+    if index.get_cloned(map_key) is .Some(slot) {
+        blockers[slot].count += 1
+        blockers[slot].severity = Severity.max(blockers[slot].severity, severity)
+        if blockers[slot].hint.is_none() && hint.is_some() {
+            blockers[slot].hint = hint
+        }
+        return
+    }
+    let slot = blockers.len()
+    blockers.push(Blocker {
+        kind
+        severity
+        key: key.clone()
+        count: 1
+        first_line: line_no
+        sample: safe_truncate_ellipsis(trim_ascii_str(raw_line), DEFAULT_SAMPLE_MAX_BYTES)
+        hint
+    })
+    index.insert(move map_key, slot)
+}
+
+priv fn parse_proc_not_found(msg: str) -> Option<(str, str)> {
+    if !msg.contains("-> NULL") { return .None }
+    let start: u64 = if find_sub_str(msg, "GetProcAddress(", 0) is .Some(p) {
+        p + 15
+    } else if find_sub_str(msg, "LdrGetProcedureAddress(", 0) is .Some(p) {
+        p + 23
+    } else {
+        return .None
+    }
+    let .Some(close) = find_byte_from_str(msg, ')', start) else { return .None }
+    let inside = safe_slice_str(msg, start, close)
+    let .Some((raw_mod, raw_proc)) = split_once_str(inside, ",") else { return .None }
+    let dll = port_manifest.normalize_dll_name(trim_token_punct(trim_ascii_str(raw_mod)))
+    let sym = trim_token_punct(trim_ascii_str(raw_proc))
+    if dll.is_empty() || sym.is_empty() { return .None }
+    .Some((dll, sym))
+}
+
+priv fn extract_unimpl_opcode(msg: str) -> Option<str> {
+    let after: str = if find_sub_str(msg, "UNIMPLEMENTED mnemonic ", 0) is .Some(p) {
+        safe_slice_from(msg, p + 23)
+    } else if find_sub_ascii_ci(msg, "unimplemented opcode ", 0) is .Some(p) {
+        safe_slice_from(msg, p + 21)
+    } else if find_sub_ascii_ci(msg, "unsupported opcode ", 0) is .Some(p) {
+        safe_slice_from(msg, p + 19)
+    } else if find_sub_ascii_ci(msg, "unsupported instruction ", 0) is .Some(p) {
+        safe_slice_from(msg, p + 24)
+    } else {
+        return .None
+    }
+    let toks = split_ascii_ws(after)
+    if toks.is_empty() { return .None }
+    let mn = trim_token_punct(toks[0])
+    if mn.is_empty() { return .None }
+    .Some(port_manifest.to_ascii_upper(mn))
+}
+
+priv fn detect_anticheat(msg: str) -> Option<(str, Severity)> {
+    let fatal_ctx = has_failure_word(msg)
+        || contains_ascii_ci(msg, "blocked")
+        || contains_ascii_ci(msg, "unsupported")
+        || contains_ascii_ci(msg, "kernel")
+        || contains_ascii_ci(msg, "driver")
+        || contains_ascii_ci(msg, "service")
+        || contains_ascii_ci(msg, "detected")
+        || contains_ascii_ci(msg, "rejected")
+    let sev: Severity = if fatal_ctx { .Critical } else { .Warning }
+    if contains_ascii_ci(msg, "easyanticheat") || contains_ascii_ci(msg, "eac_launcher") || contains_ascii_ci(msg, "eac service") {
+        return .Some(("EasyAntiCheat", sev))
+    }
+    if contains_ascii_ci(msg, "battleye") || contains_ascii_ci(msg, "beservice") || contains_ascii_ci(msg, "bedaisy") {
+        return .Some(("BattlEye", sev))
+    }
+    if contains_ascii_ci(msg, "vgk.sys") || (has_word_ascii_ci(msg, "vanguard") && fatal_ctx) {
+        return .Some(("Vanguard", sev))
+    }
+    if contains_ascii_ci(msg, "gameguard") || contains_ascii_ci(msg, "nprotect") {
+        return .Some(("GameGuard", sev))
+    }
+    if contains_ascii_ci(msg, "xigncode") {
+        return .Some(("XIGNCODE", sev))
+    }
+    if contains_ascii_ci(msg, "denuvo anti-cheat") {
+        return .Some(("DenuvoAntiCheat", sev))
+    }
+    if (contains_ascii_ci(msg, "anti-cheat") || contains_ascii_ci(msg, "anticheat")) && (fatal_ctx || contains_ascii_ci(msg, "init")) {
+        return .Some(("anti-cheat", sev))
+    }
+    .None
+}
+
+priv fn detect_gpu_fault(msg: str) -> Option<(str, Severity)> {
+    let failure = has_failure_word(msg)
+    // Ignore informational startup banners when validation layers are turned on.
+    if (contains_ascii_ci(msg, "validation enabled") || contains_ascii_ci(msg, "validation: enabled")) && !failure {
+        return .None
+    }
+    if contains_ascii_ci(msg, "dxgi_error_device_removed") || contains_ascii_ci(msg, "0x887a0005") {
+        return .Some(("DXGI_ERROR_DEVICE_REMOVED", .Critical))
+    }
+    if contains_ascii_ci(msg, "dxgi_error_device_hung") || contains_ascii_ci(msg, "0x887a0006") {
+        return .Some(("DXGI_ERROR_DEVICE_HUNG", .Critical))
+    }
+    if contains_ascii_ci(msg, "dxgi_error_device_reset") || contains_ascii_ci(msg, "0x887a0007") {
+        return .Some(("DXGI_ERROR_DEVICE_RESET", .Critical))
+    }
+    if msg.contains("command buffer was aborted") {
+        return .Some(("MTL_COMMAND_BUFFER_ABORTED", .Critical))
+    }
+    if msg.contains("Metal 4 not supported") {
+        return .Some(("METAL4_UNSUPPORTED", .Critical))
+    }
+    if msg.contains("MTLReportFailure") {
+        return .Some(("MTLReportFailure", .Critical))
+    }
+    if contains_ascii_ci(msg, "gpu fault") || contains_ascii_ci(msg, "gpu hang") || (contains_ascii_ci(msg, "iogpu") && failure) {
+        return .Some(("GPU_FAULT", .Critical))
+    }
+    if msg.contains("MTLDebug")
+        || msg.contains("MTL4Debug")
+        || msg.contains("MTLGPUDebug")
+        || (msg.contains("Metal API Validation") && failure)
+        || msg.contains("validateWithDevice")
+        || msg.contains("validateCommonDrawErrors")
+        || msg.contains("validateVertexFunction")
+        || msg.contains("validateFragmentFunction")
+        || ((msg.contains("failed assertion") || msg.contains("Validation Error")) && (msg.contains("MTL") || msg.contains("Metal") || msg.contains("AGX")))
+    {
+        return .Some(("METAL_VALIDATION", .Error))
+    }
+    .None
+}
+
+priv fn detect_shader_failure(msg: str) -> Option<str> {
+    if (contains_ascii_ci(msg, "shader compil") || contains_ascii_ci(msg, "tier-1 shader")) && has_failure_word(msg) {
+        return .Some("shader_compile_failure")
+    }
+    if contains_ascii_ci(msg, "shader conversion failed") || contains_ascii_ci(msg, "shader load failed") || msg.contains("IRError") {
+        return .Some("shader_translation_failure")
+    }
+    if (contains_ascii_ci(msg, "pso creation failed")
+        || contains_ascii_ci(msg, "pso compile failed")
+        || ((contains_ascii_ci(msg, "creategraphicspipelinestate")
+            || contains_ascii_ci(msg, "createcomputepipelinestate")
+            || contains_ascii_ci(msg, "createpipelinestate")
+            || contains_ascii_ci(msg, "newcomputepipelinestate")
+            || contains_ascii_ci(msg, "newrenderpipelinestate"))
+            && (has_failure_word(msg) || contains_ascii_ci(msg, "0x800") || contains_ascii_ci(msg, "0x887"))))
+    {
+        return .Some("pso_compile_failure")
+    }
+    if (has_word_ascii_ci(msg, "dxil") || has_word_ascii_ci(msg, "dxbc") || contains_ascii_ci(msg, "spir-v") || has_word_ascii_ci(msg, "msl"))
+        && (contains_ascii_ci(msg, "compile failed") || contains_ascii_ci(msg, "conversion failed") || contains_ascii_ci(msg, "unsupported shader") || contains_ascii_ci(msg, "invalid shader") || contains_ascii_ci(msg, "shader error"))
+    {
+        return .Some("shader_backend_error")
+    }
+    .None
+}
+
+priv fn detect_access_violation(msg: str) -> Option<str> {
+    if contains_ascii_ci(msg, "status_access_violation")
+        || contains_ascii_ci(msg, "exception_access_violation")
+        || contains_ascii_ci(msg, "0xc0000005")
+    {
+        return .Some("STATUS_ACCESS_VIOLATION")
+    }
+    if has_word_ascii_ci(msg, "sigsegv") || contains_ascii_ci(msg, "segmentation fault") || contains_ascii_ci(msg, "exc_bad_access") {
+        return .Some("SIGSEGV")
+    }
+    if has_word_ascii_ci(msg, "sigbus") || contains_ascii_ci(msg, "bus error") {
+        return .Some("SIGBUS")
+    }
+    if has_word_ascii_ci(msg, "sigill") || contains_ascii_ci(msg, "exc_bad_instruction") {
+        return .Some("SIGILL")
+    }
+    if contains_ascii_ci(msg, "status_stack_overflow") || contains_ascii_ci(msg, "0xc00000fd") {
+        return .Some("STATUS_STACK_OVERFLOW")
+    }
+    .None
+}
+
+priv fn detect_unhandled_exception(msg: str) -> Option<str> {
+    if msg.starts_with("PANIC on thread ") || (msg.starts_with("thread '") && msg.contains(" panicked at ")) || msg.starts_with("fatal runtime error:") {
+        return .Some("HOST_PANIC")
+    }
+    if has_word_ascii_ci(msg, "sigabrt")
+        || msg.contains("Abort trap: 6")
+        || msg.contains("libc++abi: terminating")
+        || msg.contains("Terminating app due to uncaught exception")
+        || msg.starts_with("Assertion failed:")
+    {
+        return .Some("SIGABRT")
+    }
+    if contains_ascii_ci(msg, "status_illegal_instruction") || contains_ascii_ci(msg, "0xc000001d") {
+        return .Some("STATUS_ILLEGAL_INSTRUCTION")
+    }
+    if contains_ascii_ci(msg, "status_integer_divide_by_zero") || contains_ascii_ci(msg, "0xc0000094") {
+        return .Some("STATUS_INTEGER_DIVIDE_BY_ZERO")
+    }
+    if contains_ascii_ci(msg, "status_privileged_instruction") || contains_ascii_ci(msg, "0xc0000096") {
+        return .Some("STATUS_PRIVILEGED_INSTRUCTION")
+    }
+    if contains_ascii_ci(msg, "status_assertion_failure") || contains_ascii_ci(msg, "0xc0000420") {
+        return .Some("STATUS_ASSERTION_FAILURE")
+    }
+    if contains_ascii_ci(msg, "0xc0000409") || msg.starts_with("FAST FAIL ") || contains_ascii_ci(msg, "__fastfail") {
+        return .Some("STATUS_STACK_BUFFER_OVERRUN")
+    }
+    if (msg.starts_with("UNHANDLED ") || msg.starts_with("emu: UNHANDLED guest "))
+        && !contains_ascii_ci(msg, "0xc06d007e")
+        && !contains_ascii_ci(msg, "0xc06d007f")
+    {
+        return .Some("UNHANDLED_EXCEPTION")
+    }
+    if msg.contains("CRASH REPORT:")
+        && !contains_ascii_ci(msg, "unimplemented import ")
+        && !contains_ascii_ci(msg, "unimplemented x86")
+        && !contains_ascii_ci(msg, "stall")
+        && !contains_ascii_ci(msg, "hang")
+    {
+        return .Some("CRASH_REPORT")
+    }
+    .None
+}
+
+priv fn detect_timeout(msg: str) -> Option<(str, Severity)> {
+    if contains_ascii_ci(msg, "timed out") || contains_ascii_ci(msg, "deadline_exceeded") || contains_ascii_ci(msg, "etimedout") || has_word_ascii_ci(msg, "sigalrm") {
+        return .Some(("timeout", .Critical))
+    }
+    if contains_ascii_ci(msg, "watchdog")
+        && (contains_ascii_ci(msg, "expired") || contains_ascii_ci(msg, "triggered") || contains_ascii_ci(msg, "fired") || contains_ascii_ci(msg, "kill") || contains_ascii_ci(msg, "timeout"))
+    {
+        return .Some(("watchdog_timeout", .Critical))
+    }
+    if contains_ascii_ci(msg, "stall detected") || contains_ascii_ci(msg, "hang detected") {
+        return .Some(("boot_stall", .Critical))
+    }
+    if has_word_ascii_ci(msg, "timeout") && has_failure_word(msg) {
+        return .Some(("timeout", .Error))
+    }
+    .None
+}
+
+priv fn exit_code_hint(code: i32) -> Option<str> {
+    match code {
+        86 => .Some("EXIT_UNIMPL_OP (unimplemented x86-64 opcode)")
+        124 => .Some("process killed after timeout")
+        132 => .Some("SIGILL (signal 4)")
+        134 => .Some("SIGABRT (signal 6)")
+        137 => .Some("SIGKILL (signal 9)")
+        138 => .Some("SIGBUS (signal 10)")
+        139 => .Some("SIGSEGV (signal 11)")
+        _ => .None
+    }
+}
+
+priv fn triage_boot_log_impl(
+    log_text: str,
+    exit_code: Option<i32>,
+    win32_db: Option<view factory_catalogs.win32_db.Win32Database>,
+) -> TriageReport {
+    let lines = split_lines_safe(log_text)
+    let blockers: Vec<Blocker> = []
+    let index: Map<str, u64> = Map.new()
+    let unimpl_exports: Set<str> = Set.new()
+    let unimpl_ops: Set<str> = Set.new()
+    let stage: BootStage = .PreInit
+    let saw_clean_exit = false
+
+    for i in 0u64..lines.len() {
+        let line_no = i + 1
+        let stripped = strip_ansi_escapes(lines[i])
+        let trimmed = trim_ascii_str(stripped)
+        if trimmed.is_empty() {
+            continue
+        }
+        let pl = parse_log_header(line_no, trimmed)
+        let msg = pl.msg
+        stage = observe_stage(stage, msg)
+        if contains_ascii_ci(msg, "clean exit") || contains_ascii_ci(msg, "exited cleanly") || contains_ascii_ci(msg, "exitprocess(0)") {
+            saw_clean_exit = true
+        }
+
+        // 1. Unimplemented x86-64 opcode (checked before `UNIMPLEMENTED ` export trap).
+        if extract_unimpl_opcode(msg) is .Some(mn) {
+            let is_fatal = contains_ascii_ci(msg, "aborting")
+                || contains_ascii_ci(msg, "exit 86")
+                || contains_ascii_ci(msg, "fatal")
+                || exit_code == .Some(86i32)
+            let sev: Severity = if is_fatal { .Critical } else { .Error }
+            let _ = unimpl_ops.insert(mn.clone())
+            record_blocker(mut blockers, mut index, .UnimplementedOpcode, sev, mn, line_no, trimmed, build_op_hint(mn))
+            continue
+        }
+
+        // 2. Static `UNIMPLEMENTED dll!name` or COM method trap.
+        if find_sub_str(msg, "UNIMPLEMENTED ", 0) is .Some(pos) && !msg.contains("UNIMPLEMENTED mnemonic ") {
+            let after = trim_ascii_str(safe_slice_from(msg, pos + 14))
+            let head = cut_before(cut_before(cut_before(after, " called from "), " (imported by "), " (COM method)")
+            if split_once_str(head, "!") is .Some((raw_dll, raw_sym)) {
+                let dll = port_manifest.normalize_dll_name(trim_token_punct(trim_ascii_str(raw_dll)))
+                let sym = trim_token_punct(trim_ascii_str(raw_sym))
+                if !dll.is_empty() && !sym.is_empty() {
+                    let key = "$dll!$sym"
+                    let _ = unimpl_exports.insert(key.clone())
+                    record_blocker(mut blockers, mut index, .MissingExport, .Critical, key, line_no, trimmed, build_export_hint(dll, sym, win32_db))
+                    continue
+                }
+            }
+            let head_tok = trim_token_punct(head)
+            if !head_tok.is_empty() {
+                let _ = unimpl_exports.insert(head_tok.clone())
+                record_blocker(mut blockers, mut index, .MissingExport, .Critical, head_tok, line_no, trimmed, .None)
+                continue
+            }
+        }
+
+        // 3. Delay-load procedure/module not found & entry-point/DLL-not-found status codes.
+        if pl.level != "DEBUG" {
+            if contains_ascii_ci(msg, "0xc06d007f") || contains_ascii_ci(msg, "delayload proc not found") || contains_ascii_ci(msg, "status_entrypoint_not_found") || contains_ascii_ci(msg, "0xc0000139") {
+                let key = if extract_first_quoted(msg, 0) is .Some(q) { q } else { "STATUS_ENTRYPOINT_NOT_FOUND" }
+                let _ = unimpl_exports.insert(key.clone())
+                record_blocker(mut blockers, mut index, .MissingExport, .Critical, key, line_no, trimmed, .None)
+                continue
+            }
+            if contains_ascii_ci(msg, "0xc06d007e") || contains_ascii_ci(msg, "delayload module not found") || contains_ascii_ci(msg, "status_dll_not_found") || contains_ascii_ci(msg, "0xc0000135") {
+                let key = if extract_first_dll_token(msg) is .Some(d) {
+                    d
+                } else if extract_first_quoted(msg, 0) is .Some(q) {
+                    port_manifest.normalize_dll_name(q)
+                } else {
+                    "STATUS_DLL_NOT_FOUND"
+                }
+                record_blocker(mut blockers, mut index, .MissingDll, .Critical, key, line_no, trimmed, build_dll_hint(key))
+                continue
+            }
+        }
+
+        // 4. Dynamic `GetProcAddress` / `LdrGetProcedureAddress` -> NULL probe.
+        if parse_proc_not_found(msg) is .Some((dll, sym)) {
+            let key = "$dll!$sym"
+            record_blocker(mut blockers, mut index, .MissingExport, .Warning, key, line_no, trimmed, build_export_hint(dll, sym, win32_db))
+            continue
+        }
+
+        // 5. Missing DLL (`LoadLibrary*` failure or explicit missing-DLL error).
+        if ((contains_ascii_ci(msg, "loadlibrary") || contains_ascii_ci(msg, "ldrloaddll"))
+            && (contains_ascii_ci(msg, "failed") || msg.contains("-> NULL") || contains_ascii_ci(msg, "not found")))
+            || contains_ascii_ci(msg, "missing dll")
+            || contains_ascii_ci(msg, "cannot find dll")
+            || contains_ascii_ci(msg, "failed to load dll")
+        {
+            let dll_opt: Option<str> = if extract_first_quoted(msg, 0) is .Some(q) {
+                .Some(port_manifest.normalize_dll_name(q))
+            } else {
+                extract_first_dll_token(msg)
+            }
+            let key = dll_opt ?? "unknown.dll"
+            record_blocker(mut blockers, mut index, .MissingDll, .Error, key, line_no, trimmed, build_dll_hint(key))
+            continue
+        }
+
+        // 6. Anti-cheat middleware / kernel driver blockers.
+        if detect_anticheat(msg) is .Some((ac_key, ac_sev)) {
+            record_blocker(mut blockers, mut index, .AntiCheat, ac_sev, ac_key, line_no, trimmed, .Some("kernel anti-cheat drivers cannot run natively"))
+            continue
+        }
+
+        // 7. GPU fault / Metal validation error.
+        if detect_gpu_fault(msg) is .Some((gpu_key, gpu_sev)) {
+            record_blocker(mut blockers, mut index, .GpuFault, gpu_sev, gpu_key, line_no, trimmed, .None)
+            continue
+        }
+
+        // 8. Shader / PSO compilation failure.
+        if detect_shader_failure(msg) is .Some(sh_key) {
+            record_blocker(mut blockers, mut index, .ShaderFailure, .Error, sh_key, line_no, trimmed, .None)
+            continue
+        }
+
+        // 9. Access violation / fatal memory or illegal-instruction signal.
+        if detect_access_violation(msg) is .Some(av_key) {
+            record_blocker(mut blockers, mut index, .AccessViolation, .Critical, av_key, line_no, trimmed, .None)
+            continue
+        }
+
+        // 10. Unhandled exception / abort / host panic.
+        if detect_unhandled_exception(msg) is .Some(ex_key) {
+            record_blocker(mut blockers, mut index, .UnhandledException, .Critical, ex_key, line_no, trimmed, .None)
+            continue
+        }
+
+        // 11. Timeout / watchdog / stall.
+        if detect_timeout(msg) is .Some((to_key, to_sev)) {
+            record_blocker(mut blockers, mut index, .Timeout, to_sev, to_key, line_no, trimmed, .None)
+            continue
+        }
+
+        // 12. Explicit fatal startup error fallback.
+        if contains_ascii_ci(msg, "fatal startup error") {
+            record_blocker(mut blockers, mut index, .Unknown, .Critical, "fatal_startup_error", line_no, trimmed, .None)
+        }
+    }
+
+    // Reconcile exit code.
+    match exit_code {
+        .Some(0i32) => stage = .Exited
+        .Some(code) => {
+            let has_severe = false
+            let has_av = false
+            let has_to = false
+            for i in 0u64..blockers.len() {
+                if blockers[i].severity is .Critical | .Error { has_severe = true }
+                if blockers[i].kind is .AccessViolation { has_av = true }
+                if blockers[i].kind is .Timeout { has_to = true }
+            }
+            if code == 139i32 && !has_av {
+                record_blocker(mut blockers, mut index, .AccessViolation, .Critical, "SIGSEGV", lines.len(), "process exited with code 139 (SIGSEGV)", .None)
+                has_severe = true
+            } else if code == 124i32 && !has_to {
+                record_blocker(mut blockers, mut index, .Timeout, .Critical, "timeout", lines.len(), "process exited with code 124 (timeout)", .None)
+                has_severe = true
+            }
+            let exit_sev: Severity = if has_severe { .Warning } else { .Error }
+            record_blocker(mut blockers, mut index, .NonZeroExit, exit_sev, "exit_code=$code", lines.len(), "process exited with status $code", exit_code_hint(code))
+        }
+        .None => if saw_clean_exit { stage = .Exited }
+    }
+
+    // Deterministic sort: descending severity, descending count, ascending key, ascending kind.
+    blockers.sort_by { a, b =>
+        Severity.cmp_desc(a.severity, b.severity)
+            .then(cmp_u64_desc(a.count, b.count))
+            .then(std.text.cmp(a.key, b.key))
+            .then(std.text.cmp(a.kind.as_str(), b.kind.as_str()))
+    }
+
+    TriageReport {
+        stage
+        exit_code
+        total_lines: lines.len()
+        blockers
+        unique_unimpl_exports: port_manifest.sorted_set_items(unimpl_exports)
+        unique_unimpl_ops: port_manifest.sorted_set_items(unimpl_ops)
+    }
+}
+
+/// Classify a boot log and optional exit code into a prioritized `TriageReport`.
+pub fn triage_boot_log(log_text: str, exit_code: Option<i32>) -> TriageReport {
+    triage_boot_log_impl(log_text, exit_code, .None)
+}
+
+/// Classify a boot log while cross-referencing `UNIMPLEMENTED dll!name` and
+/// `GetProcAddress -> NULL` entries against a loaded `Win32Database`.
+pub fn triage_boot_log_with_db(
+    log_text: str,
+    exit_code: Option<i32>,
+    win32_db: factory_catalogs.win32_db.Win32Database,
+) -> TriageReport {
+    triage_boot_log_impl(log_text, exit_code, .Some(win32_db))
+}
+
+/// Read a UTF-8 boot log file via bounded no-follow read and triage it.
+pub fn triage_boot_log_file(
+    path: str,
+    exit_code: Option<i32>,
+) -> TriageReport needs { std.sys.Fs } fails { ReportError } {
+    let text = read_text_bounded_nofollow(path, MAX_LOG_BYTES)?
+    triage_boot_log(text, exit_code)
+}
+
+/// Format `r` as a concise human-readable text report.
+pub fn format_triage_report_text(r: TriageReport) -> str {
+    let out = std.text.Builder.with_capacity(512)
+    let exit_s = match r.exit_code {
+        .Some(c) => "$c"
+        .None => "none"
+    }
+    out.push_line("=== Boot Triage Report ===")
+    out.push_line("Stage   : ${r.stage.as_str()} | exit_code=$exit_s | lines=${r.total_lines}")
+    out.push_line(
+        "Blockers: ${r.blockers.len()} | unimpl_exports=${r.unique_unimpl_exports.len()} | unimpl_ops=${r.unique_unimpl_ops.len()}"
+    )
+    if r.blockers.is_empty() {
+        out.push_line("  (no blockers detected)")
+    } else {
+        for i in 0u64..r.blockers.len() {
+            let b = r.blockers[i]
+            out.push_line(
+                "  [${b.severity.tag()}] ${b.kind.as_str()} ${b.key} x${b.count} (line ${b.first_line})"
+            )
+            if !b.sample.is_empty() {
+                out.push_line("    sample: ${b.sample}")
+            }
+            if b.hint is .Some(h) {
+                out.push_line("    hint  : $h")
+            }
+        }
+    }
+    out.finish()
+}
+
+/// Write `r` into `w` as strict RFC 8259 JSON.
+pub fn write_triage_report_json(mut w: std.json.Writer, r: TriageReport) {
+    w.begin_object()
+    w.field_str("stage", r.stage.as_str())
+    write_field_opt_i32(mut w, "exit_code", r.exit_code)
+    w.field_u64("total_lines", r.total_lines)
+    w.key("blockers")
+    w.begin_array()
+    for i in 0u64..r.blockers.len() {
+        let b = r.blockers[i]
+        w.begin_object()
+        w.field_str("kind", b.kind.as_str())
+        w.field_str("severity", b.severity.as_str())
+        w.field_str("key", b.key)
+        w.field_u64("count", b.count)
+        w.field_u64("first_line", b.first_line)
+        w.field_str("sample", b.sample)
+        factory_json.write_nullable_str(mut w, "hint", b.hint)
+        w.end_object()
+    }
+    w.end_array()
+    factory_json.write_str_array(mut w, "unique_unimpl_exports", r.unique_unimpl_exports)
+    factory_json.write_str_array(mut w, "unique_unimpl_ops", r.unique_unimpl_ops)
+    w.end_object()
+}
+
+/// Serialize `r` to compact strict RFC 8259 JSON.
+pub fn format_triage_report_json(r: TriageReport) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    write_triage_report_json(mut w, r)
+    w.finish()
+}
+
+/// Serialize `r` to 2-space pretty-printed strict RFC 8259 JSON.
+pub fn format_triage_report_json_pretty(r: TriageReport) -> str {
+    factory_json.pretty_from_compact(format_triage_report_json(r))
+}
+
+/// Serialize `r` wrapped in a `factory_json` `schema_version: 1` envelope (`command: "boot-triage"`).
+pub fn triage_report_envelope_json(r: TriageReport) -> str fails { ReportError } {
+    wrap_envelope_json("boot-triage", format_triage_report_json(r))?
+}
