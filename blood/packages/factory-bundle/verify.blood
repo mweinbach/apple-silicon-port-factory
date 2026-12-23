@@ -1,0 +1,623 @@
+/// Offline macOS and iOS `.app` bundle verifier (`needs { std.sys.Fs }`).
+///
+/// Replaces `crates/port-factory/src/steam_library/verify.rs`'s `plutil`/`otool`/`lipo`/`vtool`
+/// subprocess calls with direct `factory_doctor.plist_xml`, `macho`, `pe_image`, and
+/// `port_manifest` inspection — zero FFI, zero subprocess execution.
+namespace factory_bundle
+
+/// Optional toggles controlling `verify_bundle_with_options`.
+@derive(Copy, Eq, Show)
+pub struct VerifyOptions {
+    /// Enforce macOS TCC privacy usage-description hygiene on `Info.plist`.
+    pub check_privacy_keys: bool = false
+    /// Walk the bundle without following symlinks and fail on dangling/escaping symlinks.
+    pub check_symlinks: bool = true
+}
+
+/// One diagnostic finding emitted by `verify_bundle`.
+@derive(Eq)
+pub struct VerifyCheck {
+    pub name: str
+    pub severity: Severity
+    pub detail: str
+}
+
+/// Complete offline verification report for a `.app` bundle.
+@derive(Eq)
+pub struct VerifyReport {
+    pub app_path: str
+    pub platform: Platform
+    pub checks: Vec<VerifyCheck> = []
+}
+
+/// True iff zero checks in `report` have `Severity.Error`.
+pub fn VerifyReport.passed(report: VerifyReport) -> bool {
+    for c in report.checks {
+        if c.severity is .Error { return false }
+    }
+    true
+}
+
+/// Count of checks with `Severity.Error`.
+pub fn VerifyReport.error_count(report: VerifyReport) -> u64 {
+    let n: u64 = 0
+    for c in report.checks {
+        if c.severity is .Error { n += 1 }
+    }
+    n
+}
+
+/// Count of checks with `Severity.Warning`.
+pub fn VerifyReport.warning_count(report: VerifyReport) -> u64 {
+    let n: u64 = 0
+    for c in report.checks {
+        if c.severity is .Warning { n += 1 }
+    }
+    n
+}
+
+/// Count of checks with `Severity.Ok`.
+pub fn VerifyReport.ok_count(report: VerifyReport) -> u64 {
+    let n: u64 = 0
+    for c in report.checks {
+        if c.severity is .Ok { n += 1 }
+    }
+    n
+}
+
+/// Format `report` as a human-readable multi-line summary.
+pub fn VerifyReport.to_string(report: VerifyReport) -> str {
+    let b = std.text.Builder.new()
+    b.push_line("=== Bundle Verification: ${report.app_path} (${report.platform.as_str()}) ===")
+    for c in report.checks {
+        b.push_line("  [${c.severity.tag()}] ${c.name}: ${c.detail}")
+    }
+    let errs = report.error_count()
+    let warns = report.warning_count()
+    if errs == 0 {
+        b.push_line("Result: PASSED (${report.checks.len()} check(s), $warns warning(s))")
+    } else {
+        b.push_line("Result: FAILED ($errs error(s), $warns warning(s))")
+    }
+    b.finish()
+}
+
+priv fn push_check(mut checks: Vec<VerifyCheck>, name: str, severity: Severity, detail: str) {
+    checks.push(VerifyCheck { name: name.clone(), severity, detail: detail.clone() })
+}
+
+priv fn resolve_or_normalize(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => std.path.normalize(path)
+    }
+}
+
+priv fn expand_at_path(raw: str, loader_dir: str, exec_dir: str) -> Option<str> {
+    if raw == "@loader_path" {
+        return .Some(std.path.normalize(loader_dir))
+    }
+    if raw == "@executable_path" {
+        return .Some(std.path.normalize(exec_dir))
+    }
+    if port_manifest.strip_prefix_view(raw, "@loader_path/") is .Some(rel) {
+        if rel.is_empty() || factory_doctor.contains_nul(rel) { return .None }
+        let rel_owned = rel.to_owned()
+        return .Some(std.path.normalize(std.path.join(loader_dir, rel_owned)))
+    }
+    if port_manifest.strip_prefix_view(raw, "@executable_path/") is .Some(rel) {
+        if rel.is_empty() || factory_doctor.contains_nul(rel) { return .None }
+        let rel_owned = rel.to_owned()
+        return .Some(std.path.normalize(std.path.join(exec_dir, rel_owned)))
+    }
+    .None
+}
+
+priv fn is_regular_file_within(candidate: str, app_norm: str, app_canon: str) -> bool needs { std.sys.Fs } {
+    let norm = std.path.normalize(candidate)
+    if !is_path_within(app_norm, norm) { return false }
+    let ok_stat = port_manifest.is_regular_file(norm)
+    if !ok_stat { return false }
+    match (try std.sys.Fs.resolve(norm)) {
+        .Ok(resolved) => is_path_within(app_canon, resolved)
+        .Err(_) => is_path_within(app_canon, norm)
+    }
+}
+
+priv struct LoadedImage {
+    pub path: str
+    pub loader_dir: str
+    pub info: MachoInfo
+}
+
+priv fn verify_layout(
+    app_norm: str,
+    platform: Platform,
+    mut checks: Vec<VerifyCheck>,
+) needs { std.sys.Fs } {
+    let contents = if platform.is_ios_family() { app_norm.clone() } else { std.path.join(app_norm, "Contents") }
+    let frameworks = std.path.join(contents, "Frameworks")
+    let info_plist = std.path.join(contents, "Info.plist")
+
+    let missing: Vec<str> = []
+    if !platform.is_ios_family() {
+        let req_dirs = [contents.clone(), std.path.join(contents, "MacOS"), frameworks.clone(), std.path.join(contents, "Resources")]
+        for d in req_dirs {
+            if !(factory_doctor.lstat_kind(d) is .Some(.Dir)) {
+                missing.push(d.clone())
+            }
+        }
+        let pkg_info = std.path.join(contents, "PkgInfo")
+        if !(factory_doctor.lstat_kind(pkg_info) is .Some(.File)) {
+            missing.push(pkg_info)
+        } else {
+            match (try read_file_bytes(pkg_info)) {
+                .Ok(bytes) => {
+                    if !factory_doctor.bytes_eq(bytes.view_of(), PKG_INFO_BYTES) {
+                        push_check(mut checks, "pkg_info", .Warning, "Contents/PkgInfo does not equal standard 'APPL????' bytes")
+                    } else {
+                        push_check(mut checks, "pkg_info", .Ok, "Contents/PkgInfo equals 'APPL????'")
+                    }
+                }
+                .Err(e) => push_check(mut checks, "pkg_info", .Error, e.to_string())
+            }
+        }
+    } else {
+        if !(factory_doctor.lstat_kind(frameworks) is .Some(.Dir)) {
+            missing.push(frameworks)
+        }
+    }
+    if !(factory_doctor.lstat_kind(info_plist) is .Some(.File)) {
+        missing.push(info_plist)
+    }
+
+    if missing.is_empty() {
+        push_check(mut checks, "layout", .Ok, "all required ${platform.as_str()} bundle entries present")
+    } else {
+        push_check(mut checks, "layout", .Error, "missing required bundle entry/entries: ${std.text.join(missing, ", ")}")
+    }
+}
+
+priv fn required_plist_str(dict: factory_doctor.plist_xml.PlistDict, key: str, mut issues: Vec<str>) -> Option<str> {
+    match dict.get(key) {
+        .None => {
+            issues.push("missing required key '$key'")
+            .None
+        }
+        .Some(v) => match v.as_str() {
+            .None => {
+                issues.push("key '$key' must be a <string>")
+                .None
+            }
+            .Some(s) => {
+                if std.text.trim_view(s).is_empty() {
+                    issues.push("key '$key' must not be empty")
+                    .None
+                } else {
+                    .Some(s.to_owned())
+                }
+            }
+        }
+    }
+}
+
+priv fn verify_game_manifest(resources_dir: str, mut checks: Vec<VerifyCheck>) needs { std.sys.Fs } {
+    let manifest_path = std.path.join(resources_dir, "game.toml")
+    let kind = factory_doctor.lstat_kind(manifest_path)
+    match kind {
+        .None => return
+        .Some(.File) => {}
+        .Some(_) => {
+            push_check(mut checks, "game_manifest", .Error, "embedded game.toml is not a regular file")
+            return
+        }
+    }
+    let text = match (try read_file_text(manifest_path)) {
+        .Ok(t) => t
+        .Err(e) => {
+            push_check(mut checks, "game_manifest", .Error, e.to_string())
+            return
+        }
+    }
+    if std.text.trim_view(text).is_empty() {
+        push_check(mut checks, "game_manifest", .Error, "embedded game.toml is empty")
+        return
+    }
+    let manifest = port_manifest.manifest.GameManifest.parse(text)
+    let issues: Vec<str> = []
+    let warnings: Vec<str> = []
+
+    if manifest.exe is .Some(exe_rel) {
+        if !is_safe_relative_path(exe_rel) {
+            issues.push("unsafe exe path '$exe_rel'")
+        } else {
+            let game_dir = std.path.join(resources_dir, "Game")
+            if port_manifest.is_directory(game_dir) {
+                let exe_norm = exe_rel.replace("\\", "/")
+                let exe_path = std.path.join(game_dir, exe_norm)
+                match factory_doctor.lstat_kind(exe_path) {
+                    .Some(.File) => {
+                        match (try read_file_bytes(exe_path)) {
+                            .Ok(bytes) => {
+                                let pe_ok = (try pe_image.Pe.parse(bytes.view_of())).is_ok()
+                                if !pe_ok {
+                                    issues.push("Game/$exe_norm is not a valid PE32+ executable")
+                                }
+                            }
+                            .Err(e) => issues.push(e.to_string())
+                        }
+                    }
+                    .Some(_) => issues.push("Game/$exe_norm is not a regular file")
+                    .None => warnings.push("declared exe Game/$exe_norm is not present inside bundle")
+                }
+            }
+        }
+    }
+    if manifest.working_dir is .Some(wd) {
+        if wd != "." && !is_safe_relative_path(wd) {
+            issues.push("unsafe working_dir '$wd'")
+        }
+    }
+    if manifest.aot_dir is .Some(ad) {
+        if !is_safe_relative_path(ad) {
+            issues.push("unsafe aot_dir '$ad'")
+        }
+    }
+    for p in manifest.bundled_plugins {
+        if !is_safe_relative_path(p) {
+            issues.push("unsafe bundled_plugins entry '$p'")
+        }
+    }
+    for p in manifest.plugin_dirs {
+        if !is_safe_relative_path(p) {
+            issues.push("unsafe plugin_dirs entry '$p'")
+        }
+    }
+    if manifest.id is .None && manifest.name is .None && manifest.exe is .None {
+        warnings.push("game.toml defines none of id, name, or exe")
+    }
+    if manifest.steam_app_id is .Some(sid) && std.text.eq_ignore_ascii_case(std.text.trim_view(sid), "custom") {
+        warnings.push("game.toml has placeholder steam_app_id=\"custom\"")
+    }
+
+    if !issues.is_empty() {
+        push_check(mut checks, "game_manifest", .Error, std.text.join(issues, "; "))
+    } else if !warnings.is_empty() {
+        push_check(mut checks, "game_manifest", .Warning, std.text.join(warnings, "; "))
+    } else {
+        push_check(mut checks, "game_manifest", .Ok, "valid embedded game.toml")
+    }
+}
+
+priv fn verify_symlinks(app_norm: str, app_canon: str, mut checks: Vec<VerifyCheck>) needs { std.sys.Fs } {
+    let bad: Vec<str> = []
+    let stack: Vec<str> = [app_norm.clone()]
+    while !stack.is_empty() {
+        let dir = try { stack.pop()? } catch { NotFound { .. } => break }
+        let entries = match (try list_dir_entries(dir)) {
+            .Ok(es) => es
+            .Err(_) => continue
+        }
+        for entry in entries {
+            let full = std.path.join(dir, entry.name)
+            match factory_doctor.lstat_kind(full) {
+                .Some(.Symlink) => {
+                    let ok = match (try std.sys.Fs.resolve(full)) {
+                        .Ok(resolved) => is_path_within(app_canon, resolved)
+                        .Err(_) => false
+                    }
+                    if !ok {
+                        bad.push(full)
+                    }
+                }
+                .Some(.Dir) => stack.push(move full)
+                _ => {}
+            }
+        }
+    }
+    if bad.is_empty() {
+        push_check(mut checks, "external_symlinks", .Ok, "zero dangling or escaping symlinks")
+    } else {
+        bad.sort()
+        push_check(mut checks, "external_symlinks", .Error, "${bad.len()} symlink(s) escape bundle or dangle: ${std.text.join(bad, ", ")}")
+    }
+}
+
+priv fn verify_dylib_hygiene(
+    images: [LoadedImage],
+    exec_dir: str,
+    app_norm: str,
+    app_canon: str,
+    runner_rpaths: [str],
+    mut checks: Vec<VerifyCheck>,
+) needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    let warnings: Vec<str> = []
+
+    for img in images {
+        let img_label = basename_view(img.path).to_owned()
+        let search_rpaths: Vec<str> = []
+        for rp in img.info.rpaths {
+            match expand_at_path(rp, img.loader_dir, exec_dir) {
+                .Some(expanded) => {
+                    if is_path_within(app_norm, expanded) {
+                        search_rpaths.push(move expanded)
+                    } else {
+                        errors.push("$img_label: LC_RPATH '$rp' escapes bundle")
+                    }
+                }
+                .None => {
+                    errors.push("$img_label: non-bundle-relative LC_RPATH '$rp'")
+                }
+            }
+        }
+        if img.info.is_dylib() {
+            for rrp in runner_rpaths {
+                search_rpaths.push(rrp.clone())
+            }
+        }
+
+        for dep in img.info.dylib_commands {
+            if dep.kind is .Id { continue }
+            let is_weak = dep.kind is .Weak
+            match classify_dylib_path(dep.name) {
+                .System => {}
+                .External => {
+                    errors.push("$img_label: non-system external dylib '${dep.name}'")
+                }
+                .Relative => {
+                    if port_manifest.strip_prefix_view(dep.name, "@rpath/") is .Some(rel) {
+                        if rel.is_empty() || factory_doctor.contains_nul(rel) {
+                            errors.push("$img_label: invalid @rpath dependency '${dep.name}'")
+                            continue
+                        }
+                        let rel_owned = rel.to_owned()
+                        let found = for base in search_rpaths {
+                            let cand = std.path.join(base, rel_owned)
+                            if is_regular_file_within(cand, app_norm, app_canon) {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if !found {
+                            let msg = "$img_label: unresolved dependency '${dep.name}'"
+                            if is_weak { warnings.push(msg) } else { errors.push(msg) }
+                        }
+                    } else {
+                        match expand_at_path(dep.name, img.loader_dir, exec_dir) {
+                            .None => errors.push("$img_label: invalid relative dylib '${dep.name}'")
+                            .Some(expanded) => {
+                                if !is_path_within(app_norm, expanded) {
+                                    errors.push("$img_label: dependency '${dep.name}' escapes bundle")
+                                } else if !is_regular_file_within(expanded, app_norm, app_canon) {
+                                    let msg = "$img_label: missing dependency '${dep.name}'"
+                                    if is_weak { warnings.push(msg) } else { errors.push(msg) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        push_check(mut checks, "dylib_hygiene", .Error, std.text.join(errors, "; "))
+    } else if !warnings.is_empty() {
+        push_check(mut checks, "dylib_hygiene", .Warning, std.text.join(warnings, "; "))
+    } else {
+        push_check(mut checks, "dylib_hygiene", .Ok, "${images.len()} ARM64 Mach-O image(s) verified clean")
+    }
+}
+
+/// Verify a `.app` bundle offline using default options (`VerifyOptions {}`).
+pub fn verify_bundle(app_root: str, platform: Platform) -> VerifyReport needs { std.sys.Fs } {
+    verify_bundle_with_options(app_root, platform, VerifyOptions {})
+}
+
+/// Verify a `.app` bundle offline against `platform` and `opts`.
+pub fn verify_bundle_with_options(
+    app_root: str,
+    platform: Platform,
+    opts: VerifyOptions,
+) -> VerifyReport needs { std.sys.Fs } {
+    let checks: Vec<VerifyCheck> = []
+    if app_root.is_empty() || factory_doctor.contains_nul(app_root) {
+        push_check(mut checks, "bundle_root", .Error, "app_root is empty or contains NUL byte")
+        return VerifyReport { app_path: app_root.clone(), platform, checks }
+    }
+    let app_norm = strip_trailing_slashes(std.path.normalize(app_root))
+    match factory_doctor.lstat_kind(app_norm) {
+        .Some(.Dir) => push_check(mut checks, "bundle_root", .Ok, app_norm)
+        .Some(.Symlink) => {
+            push_check(mut checks, "bundle_root", .Error, "bundle root must not be a symlink: $app_norm")
+            return VerifyReport { app_path: app_root.clone(), platform, checks }
+        }
+        _ => {
+            push_check(mut checks, "bundle_root", .Error, "not a directory: $app_norm")
+            return VerifyReport { app_path: app_root.clone(), platform, checks }
+        }
+    }
+    let app_canon = strip_trailing_slashes(resolve_or_normalize(app_norm))
+
+    // 1. Required layout entries.
+    verify_layout(app_norm, platform, mut checks)
+
+    let contents = if platform.is_ios_family() { app_norm.clone() } else { std.path.join(app_norm, "Contents") }
+    let exec_dir = if platform.is_ios_family() { app_norm.clone() } else { std.path.join(contents, "MacOS") }
+    let frameworks_dir = std.path.join(contents, "Frameworks")
+    let resources_dir = if platform.is_ios_family() { app_norm.clone() } else { std.path.join(contents, "Resources") }
+    let plist_path = std.path.join(contents, "Info.plist")
+
+    // 2. Info.plist parse & required keys.
+    let exec_name: Option<str> = .None
+    let expected_static_aot: Option<str> = .None
+    if factory_doctor.lstat_kind(plist_path) is .Some(.File) {
+        match (try read_file_text(plist_path)) {
+            .Err(e) => push_check(mut checks, "info_plist", .Error, e.to_string())
+            .Ok(xml) => match (try factory_doctor.plist_xml.parse_xml(xml)) {
+                .Err(e) => push_check(mut checks, "info_plist", .Error, e.to_string())
+                .Ok(val) => match val.as_dict() {
+                    .None => push_check(mut checks, "info_plist", .Error, "Info.plist root must be a <dict>")
+                    .Some(dict) => {
+                        let plist_issues: Vec<str> = []
+                        let exe_opt = required_plist_str(dict, "CFBundleExecutable", mut plist_issues)
+                        let bid_opt = required_plist_str(dict, "CFBundleIdentifier", mut plist_issues)
+                        let _ = required_plist_str(dict, "CFBundleVersion", mut plist_issues)
+                        let pkg_opt = required_plist_str(dict, "CFBundlePackageType", mut plist_issues)
+
+                        if exe_opt is .Some(ref_exe) {
+                            if !is_safe_single_name(ref_exe) {
+                                plist_issues.push("CFBundleExecutable '$ref_exe' is not a safe single filename")
+                            } else {
+                                exec_name = .Some(ref_exe.clone())
+                            }
+                        }
+                        if bid_opt is .Some(bid) && !is_valid_bundle_id(bid) {
+                            plist_issues.push("CFBundleIdentifier '$bid' has invalid syntax")
+                        }
+                        if pkg_opt is .Some(pkg) && pkg != "APPL" {
+                            plist_issues.push("CFBundlePackageType must be 'APPL' (got '$pkg')")
+                        }
+                        if dict.get(STATIC_AOT_PLIST_KEY) is .Some(sv) {
+                            if sv.as_str() is .Some(s) {
+                                expected_static_aot = .Some(s.to_owned())
+                            }
+                        }
+                        if plist_issues.is_empty() {
+                            let label = exec_name ?? "<unknown>"
+                            push_check(mut checks, "info_plist", .Ok, "valid XML plist (CFBundleExecutable=$label)")
+                        } else {
+                            push_check(mut checks, "info_plist", .Error, std.text.join(plist_issues, "; "))
+                        }
+                        if opts.check_privacy_keys && (platform is .MacOs) {
+                            let pissues = audit_info_plist_privacy_keys(dict)
+                            if pissues.is_empty() {
+                                push_check(mut checks, "privacy_usage_descriptions", .Ok, "privacy usage descriptions compliant")
+                            } else {
+                                push_check(mut checks, "privacy_usage_descriptions", .Error, std.text.join(pissues, "; "))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        push_check(mut checks, "info_plist", .Error, "missing Info.plist at $plist_path")
+    }
+
+    // 3. Executable presence, ARM64 Mach-O slice, filetype, and LC_BUILD_VERSION platform.
+    let images: Vec<LoadedImage> = []
+    let runner_rpaths: Vec<str> = []
+    let main_exec_bytes: Option<Vec<u8>> = .None
+    match exec_name {
+        .None => push_check(mut checks, "executable", .Error, "cannot verify executable without valid CFBundleExecutable")
+        .Some(name) => {
+            let exe_path = std.path.join(exec_dir, name)
+            match factory_doctor.lstat_kind(exe_path) {
+                .Some(.File) => {
+                    match (try read_file_bytes(exe_path)) {
+                        .Err(e) => push_check(mut checks, "executable", .Error, e.to_string())
+                        .Ok(bytes) => {
+                            match (try inspect_arm64_image(bytes.view_of())) {
+                                .Err(e) => push_check(mut checks, "executable", .Error, "$name: ${e.to_string()}")
+                                .Ok(info) => {
+                                    let exe_issues: Vec<str> = []
+                                    if !info.is_executable() {
+                                        exe_issues.push("filetype is ${info.filetype}, expected MH_EXECUTE (2)")
+                                    }
+                                    if !info.build_versions.is_empty() {
+                                        let want_plat = platform.macho_platform_id()
+                                        let matched = for bv in info.build_versions {
+                                            if bv.platform == want_plat {
+                                                break true
+                                            }
+                                        } else {
+                                            false
+                                        }
+                                        if !matched {
+                                            let got = macho_platform_name(info.build_versions[0].platform)
+                                            exe_issues.push("LC_BUILD_VERSION platform is $got, expected ${macho_platform_name(want_plat)}")
+                                        }
+                                    }
+                                    if exe_issues.is_empty() {
+                                        push_check(mut checks, "executable", .Ok, "$name is a valid ARM64 Mach-O executable")
+                                    } else {
+                                        push_check(mut checks, "executable", .Error, "$name: ${std.text.join(exe_issues, "; ")}")
+                                    }
+                                    for rp in info.rpaths {
+                                        if expand_at_path(rp, exec_dir, exec_dir) is .Some(exp) && is_path_within(app_norm, exp) {
+                                            runner_rpaths.push(move exp)
+                                        }
+                                    }
+                                    images.push(LoadedImage { path: exe_path, loader_dir: exec_dir.clone(), info: move info })
+                                    main_exec_bytes = .Some(move bytes)
+                                }
+                            }
+                        }
+                    }
+                }
+                .Some(.Symlink) => push_check(mut checks, "executable", .Error, "executable '$name' must be a regular file, not a symlink")
+                _ => push_check(mut checks, "executable", .Error, "missing executable at $exe_path")
+            }
+        }
+    }
+
+    // 4. Optional Frameworks/* ARM64 Mach-O loading + dylib hygiene check.
+    let fw_errors: Vec<str> = []
+    if factory_doctor.lstat_kind(frameworks_dir) is .Some(.Dir) {
+        if (try list_dir_entries(frameworks_dir)) is .Ok(entries) {
+            let names: Vec<str> = []
+            for e in entries {
+                names.push(e.name.clone())
+            }
+            names.sort()
+            for fname in names {
+                let fpath = std.path.join(frameworks_dir, fname)
+                if !(factory_doctor.lstat_kind(fpath) is .Some(.File)) { continue }
+                match (try read_file_bytes(fpath)) {
+                    .Err(e) => fw_errors.push(e.to_string())
+                    .Ok(bytes) => match (try inspect_arm64_image(bytes.view_of())) {
+                        .Err(e) => fw_errors.push("Frameworks/$fname: ${e.to_string()}")
+                        .Ok(info) => images.push(LoadedImage { path: move fpath, loader_dir: frameworks_dir.clone(), info: move info })
+                    }
+                }
+            }
+        }
+    }
+    if !fw_errors.is_empty() {
+        push_check(mut checks, "frameworks", .Error, std.text.join(fw_errors, "; "))
+    }
+    if !images.is_empty() {
+        verify_dylib_hygiene(images.view_of(), exec_dir, app_norm, app_canon, runner_rpaths.view_of(), mut checks)
+    }
+
+    // 5. Optional static AOT module count verification when declared in Info.plist.
+    if expected_static_aot is .Some(raw_exp) {
+        match port_manifest.parse_u64_strict(std.text.trim_view(raw_exp)) {
+            .None => push_check(mut checks, "static_aot", .Error, "invalid $STATIC_AOT_PLIST_KEY value '$raw_exp'")
+            .Some(exp) => match main_exec_bytes {
+                .None => push_check(mut checks, "static_aot", .Error, "cannot verify static AOT modules without executable")
+                .Some(bytes) => match (try linked_static_aot_module_ids(bytes.view_of())) {
+                    .Err(e) => push_check(mut checks, "static_aot", .Error, e.to_string())
+                    .Ok(ids) => match (try check_static_aot_count(ids.len(), exp)) {
+                        .Err(e) => push_check(mut checks, "static_aot", .Error, e.to_string())
+                        .Ok(_) => push_check(mut checks, "static_aot", .Ok, "${ids.len()} paired static AOT module(s) verified")
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Symlink containment audit.
+    if opts.check_symlinks {
+        verify_symlinks(app_norm, app_canon, mut checks)
+    }
+
+    // 7. Optional embedded `game.toml` validation via `port_manifest`.
+    verify_game_manifest(resources_dir, mut checks)
+
+    VerifyReport { app_path: app_root.clone(), platform, checks }
+}

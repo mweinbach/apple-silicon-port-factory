@@ -1,0 +1,817 @@
+/// Pure Mach-O 64-bit (`MH_MAGIC_64`) and universal fat (`FAT_MAGIC` / `FAT_MAGIC_64`)
+/// binary inspector per `<mach-o/loader.h>`, `<mach-o/fat.h>`, `<mach-o/nlist.h>`,
+/// and `<mach-o/arm64/reloc.h>`.
+///
+/// Replaces `crates/port-factory/src/steam_library/macho.rs`'s `otool`/`lipo`/`vtool`
+/// subprocess calls with direct, overflow-checked, bounds-validated binary parsing
+/// built on `port_bytes`.
+namespace factory_bundle
+
+// --- Mach-O header & fat constants ---
+
+pub const MH_MAGIC_64: u32 = 0xFEED_FACFu32
+pub const MH_CIGAM_64: u32 = 0xCFFA_EDFEu32
+pub const MH_MAGIC: u32 = 0xFEED_FACEu32
+pub const MH_CIGAM: u32 = 0xCEFA_EDFEu32
+
+pub const FAT_MAGIC: u32 = 0xCAFE_BABEu32
+pub const FAT_CIGAM: u32 = 0xBEBA_FECAu32
+pub const FAT_MAGIC_64: u32 = 0xCAFE_BABFu32
+pub const FAT_CIGAM_64: u32 = 0xBFBA_FECAu32
+
+pub const MACH_HEADER_64_SIZE: u64 = 32
+pub const FAT_HEADER_SIZE: u64 = 8
+pub const FAT_ARCH_SIZE: u64 = 20
+pub const FAT_ARCH_64_SIZE: u64 = 32
+pub const SEGMENT_COMMAND_64_SIZE: u64 = 72
+pub const SECTION_64_SIZE: u64 = 80
+pub const NLIST_64_SIZE: u64 = 16
+pub const RELOC_INFO_SIZE: u64 = 8
+
+pub const CPU_ARCH_ABI64: u32 = 0x0100_0000u32
+pub const CPU_TYPE_X86_64: u32 = 0x0100_0007u32
+pub const CPU_TYPE_ARM64: u32 = 0x0100_000Cu32
+
+pub const CPU_SUBTYPE_MASK: u32 = 0xFF00_0000u32
+pub const CPU_SUBTYPE_ARM64_ALL: u32 = 0u32
+pub const CPU_SUBTYPE_ARM64_V8: u32 = 1u32
+pub const CPU_SUBTYPE_ARM64E: u32 = 2u32
+
+pub const MH_OBJECT: u32 = 1u32
+pub const MH_EXECUTE: u32 = 2u32
+pub const MH_DYLIB: u32 = 6u32
+pub const MH_DYLINKER: u32 = 7u32
+pub const MH_BUNDLE: u32 = 8u32
+
+pub const LC_REQ_DYLD: u32 = 0x8000_0000u32
+pub const LC_SYMTAB: u32 = 0x02u32
+pub const LC_DYSYMTAB: u32 = 0x0Bu32
+pub const LC_LOAD_DYLIB: u32 = 0x0Cu32
+pub const LC_ID_DYLIB: u32 = 0x0Du32
+pub const LC_LOAD_WEAK_DYLIB: u32 = 0x8000_0018u32
+pub const LC_SEGMENT_64: u32 = 0x19u32
+pub const LC_UUID: u32 = 0x1Bu32
+pub const LC_RPATH: u32 = 0x8000_001Cu32
+pub const LC_CODE_SIGNATURE: u32 = 0x1Du32
+pub const LC_REEXPORT_DYLIB: u32 = 0x8000_001Fu32
+pub const LC_BUILD_VERSION: u32 = 0x32u32
+
+pub const PLATFORM_MACOS: u32 = 1u32
+pub const PLATFORM_IOS: u32 = 2u32
+pub const PLATFORM_TVOS: u32 = 3u32
+pub const PLATFORM_WATCHOS: u32 = 4u32
+pub const PLATFORM_MACCATALYST: u32 = 6u32
+pub const PLATFORM_IOSSIMULATOR: u32 = 7u32
+
+pub const SECTION_TYPE_MASK: u32 = 0x0000_00FFu32
+pub const S_REGULAR: u32 = 0x00u32
+pub const S_ZEROFILL: u32 = 0x01u32
+pub const S_MOD_INIT_FUNC_POINTERS: u32 = 0x09u32
+pub const S_GB_ZEROFILL: u32 = 0x0Cu32
+pub const S_THREAD_LOCAL_ZEROFILL: u32 = 0x12u32
+pub const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000u32
+pub const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x0000_0400u32
+
+pub const N_TYPE_MASK: u8 = 0x0Eu8
+pub const N_EXT: u8 = 0x01u8
+pub const N_UNDF: u8 = 0x00u8
+pub const N_SECT: u8 = 0x0Eu8
+
+pub const ARM64_RELOC_UNSIGNED: u8 = 0u8
+pub const ARM64_RELOC_SUBTRACTOR: u8 = 1u8
+pub const ARM64_RELOC_BRANCH26: u8 = 2u8
+pub const ARM64_RELOC_PAGE21: u8 = 3u8
+pub const ARM64_RELOC_PAGEOFF12: u8 = 4u8
+pub const ARM64_RELOC_GOT_LOAD_PAGE21: u8 = 5u8
+pub const ARM64_RELOC_GOT_LOAD_PAGEOFF12: u8 = 6u8
+
+priv const MAX_FAT_ARCHS: u32 = 256u32
+priv const MAX_FAT_ALIGN_LOG2: u32 = 30u32
+
+// --- Data types ---
+
+/// One architecture slice inside a universal Mach-O fat archive.
+@derive(Copy, Eq, Show)
+pub struct FatSlice {
+    pub cputype: u32
+    pub cpusubtype: u32
+    pub offset: u64
+    pub size: u64
+    pub align: u32
+}
+
+/// Kind of Mach-O dylib load command.
+@derive(Copy, Eq, Hash, Show)
+pub enum DylibKind {
+    Id
+    Load
+    Weak
+    Reexport
+}
+
+/// Parsed `dylib_command` (`LC_ID_DYLIB`, `LC_LOAD_DYLIB`, `LC_LOAD_WEAK_DYLIB`, `LC_REEXPORT_DYLIB`).
+@derive(Eq)
+pub struct DylibCommand {
+    pub kind: DylibKind
+    pub name: str
+    pub timestamp: u32
+    pub current_version: u32
+    pub compatibility_version: u32
+}
+
+/// `(offset, size)` payload range in a `linkedit_data_command` (e.g. `LC_CODE_SIGNATURE`).
+@derive(Copy, Eq, Show)
+pub struct LinkeditRange {
+    pub dataoff: u32
+    pub datasize: u32
+}
+
+/// One tool entry inside `LC_BUILD_VERSION`.
+@derive(Copy, Eq, Show)
+pub struct BuildToolVersion {
+    pub tool: u32
+    pub version: u32
+}
+
+/// Parsed `LC_BUILD_VERSION` load command.
+@derive(Eq)
+pub struct BuildVersion {
+    pub platform: u32
+    pub minos: u32
+    pub sdk: u32
+    pub tools: Vec<BuildToolVersion> = []
+}
+
+/// Parsed `LC_SYMTAB` metadata.
+@derive(Copy, Eq, Show)
+pub struct SymtabInfo {
+    pub symoff: u32
+    pub nsyms: u32
+    pub stroff: u32
+    pub strsize: u32
+}
+
+/// Parsed `LC_DYSYMTAB` symbol partition ranges.
+@derive(Copy, Eq, Show)
+pub struct DysymtabInfo {
+    pub ilocalsym: u32
+    pub nlocalsym: u32
+    pub iextdefsym: u32
+    pub nextdefsym: u32
+    pub iundefsym: u32
+    pub nundefsym: u32
+}
+
+/// Parsed `section_64` descriptor inside an `LC_SEGMENT_64` command.
+@derive(Eq)
+pub struct SectionInfo {
+    pub sectname: str
+    pub segname: str
+    pub addr: u64
+    pub size: u64
+    pub offset: u32
+    pub align: u32
+    pub reloff: u32
+    pub nreloc: u32
+    pub flags: u32
+}
+
+/// Decoded `nlist_64` symbol table entry.
+@derive(Eq)
+pub struct MachoSymbol {
+    pub name: str
+    pub n_type: u8
+    pub n_sect: u8
+    pub n_desc: u16
+    pub n_value: u64
+}
+
+/// Decoded 8-byte Mach-O `relocation_info` entry.
+@derive(Copy, Eq, Show)
+pub struct MachoReloc {
+    pub address: i32
+    pub symbolnum: u32
+    pub pcrel: bool
+    pub length: u8
+    pub is_extern: bool
+    pub rtype: u8
+}
+
+/// Summary of a parsed 64-bit little-endian Mach-O image (`MH_MAGIC_64`).
+@derive(Eq)
+pub struct MachoInfo {
+    pub cputype: u32
+    pub cpusubtype: u32
+    pub filetype: u32
+    pub ncmds: u32
+    pub sizeofcmds: u32
+    pub flags: u32
+    pub id_dylib: Option<str> = .None
+    pub load_dylibs: Vec<str> = []
+    pub weak_dylibs: Vec<str> = []
+    pub reexport_dylibs: Vec<str> = []
+    pub dylib_commands: Vec<DylibCommand> = []
+    pub rpaths: Vec<str> = []
+    pub uuid: Option<[u8; 16]> = .None
+    pub code_signature: Option<LinkeditRange> = .None
+    pub build_versions: Vec<BuildVersion> = []
+    pub symtab: Option<SymtabInfo> = .None
+    pub dysymtab: Option<DysymtabInfo> = .None
+    pub segments: Vec<str> = []
+    pub sections: Vec<SectionInfo> = []
+}
+
+/// True iff `info` targets `CPU_TYPE_ARM64`.
+pub fn MachoInfo.is_arm64(info: MachoInfo) -> bool {
+    info.cputype == CPU_TYPE_ARM64
+}
+
+/// True iff `info` is a relocatable object (`MH_OBJECT`).
+pub fn MachoInfo.is_object(info: MachoInfo) -> bool {
+    info.filetype == MH_OBJECT
+}
+
+/// True iff `info` is an executable (`MH_EXECUTE`).
+pub fn MachoInfo.is_executable(info: MachoInfo) -> bool {
+    info.filetype == MH_EXECUTE
+}
+
+/// True iff `info` is a dynamic library (`MH_DYLIB`).
+pub fn MachoInfo.is_dylib(info: MachoInfo) -> bool {
+    info.filetype == MH_DYLIB
+}
+
+/// Return all non-`LC_ID_DYLIB` dylib paths (`load`, `weak`, and `reexport`).
+pub fn MachoInfo.all_dep_dylibs(info: MachoInfo) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in info.dylib_commands {
+        if !(d.kind is .Id) {
+            out.push(d.name.clone())
+        }
+    }
+    out
+}
+
+/// True iff `data` begins with a 64-bit Mach-O or universal fat magic word.
+pub fn is_macho_magic(data: [u8]) -> bool {
+    if data.len() < 4 { return false }
+    let le = std.bytes.load_u32_le(data, 0)
+    if le == MH_MAGIC_64 || le == MH_CIGAM_64 || le == MH_MAGIC || le == MH_CIGAM {
+        return true
+    }
+    let be = std.bytes.load_u32_be(data, 0)
+    be == FAT_MAGIC || be == FAT_MAGIC_64
+}
+
+/// Format a 16-byte Mach-O UUID as standard uppercase hyphenated RFC 4122 text.
+pub fn format_uuid(uuid: [u8; 16]) -> str {
+    let b = std.text.Builder.with_capacity(36)
+    for i in 0u64..16u64 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            b.push_byte('-')
+        }
+        b.push_hex(uuid[i].to_u64(), 2, .Upper)
+    }
+    b.finish()
+}
+
+/// Human-readable label for common `LC_BUILD_VERSION` platform IDs.
+pub fn macho_platform_name(id: u32) -> str {
+    if id == PLATFORM_MACOS {
+        "macOS"
+    } else if id == PLATFORM_IOS {
+        "iOS"
+    } else if id == PLATFORM_TVOS {
+        "tvOS"
+    } else if id == PLATFORM_WATCHOS {
+        "watchOS"
+    } else if id == PLATFORM_MACCATALYST {
+        "MacCatalyst"
+    } else if id == PLATFORM_IOSSIMULATOR {
+        "iOS-Simulator"
+    } else {
+        "platform($id)"
+    }
+}
+
+priv fn macho_err(offset: u64, msg: str) -> BundleError {
+    BundleError.InvalidMacho { offset, message: msg.clone() }
+}
+
+priv fn checked_add(a: u64, b: u64, offset: u64) -> u64 fails { BundleError } {
+    try { port_bytes.checked_add_u64(a, b)? } catch { e => fail map_bytes_err_macho(offset, e) }
+}
+
+priv fn checked_mul(a: u64, b: u64, offset: u64) -> u64 fails { BundleError } {
+    try { port_bytes.checked_mul_u64(a, b)? } catch { e => fail map_bytes_err_macho(offset, e) }
+}
+
+priv fn check_bounds(data_len: u64, off: u64, len: u64, ctx_off: u64) fails { BundleError } {
+    let _ = try { port_bytes.checked_range(off, len, data_len)? } catch { e => fail map_bytes_err_macho(ctx_off, e) }
+}
+
+priv fn read_fixed_name16(data: [u8], off: u64) -> str fails { BundleError } {
+    let slice = try { port_bytes.read_slice(data, off, 16)? } catch { e => fail map_bytes_err_macho(off, e) }
+    let nul = std.bytes.find_byte(slice, 0, 16, 0u8)
+    let raw = slice[0..nul]
+    try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => fail macho_err(off, "invalid UTF-8 in 16-byte Mach-O name")
+    }
+}
+
+priv fn read_lc_string(
+    data: [u8],
+    cmd_start: u64,
+    cmd_size: u64,
+    min_off: u32,
+    str_off: u32,
+) -> str fails { BundleError } {
+    if str_off < min_off || str_off.to_u64() >= cmd_size {
+        fail macho_err(cmd_start, "lc_str offset $str_off outside load command")
+    }
+    let abs_start = checked_add(cmd_start, str_off.to_u64(), cmd_start)?
+    let abs_end = checked_add(cmd_start, cmd_size, cmd_start)?
+    let nul = std.bytes.find_byte(data, abs_start, abs_end, 0u8)
+    if nul == abs_end {
+        fail macho_err(cmd_start, "unterminated lc_str inside load command")
+    }
+    try {
+        std.text.from_utf8_slice(data[abs_start..nul])?
+    } catch {
+        std.Malformed { .. } => fail macho_err(cmd_start, "invalid UTF-8 in lc_str")
+    }
+}
+
+priv fn is_zerofill_section(flags: u32) -> bool {
+    let stype = flags & SECTION_TYPE_MASK
+    stype == S_ZEROFILL || stype == S_GB_ZEROFILL || stype == S_THREAD_LOCAL_ZEROFILL
+}
+
+// --- Universal fat inspection ---
+
+/// Parse a big-endian universal Mach-O fat binary (`FAT_MAGIC` or `FAT_MAGIC_64`).
+/// Validates `nfat_arch`, slice alignment, bounds (overflow-checked), header non-aliasing,
+/// and pairwise non-overlap.
+pub fn inspect_fat(data: [u8]) -> Vec<FatSlice> fails { BundleError } {
+    let total = data.len()
+    if total < FAT_HEADER_SIZE {
+        fail macho_err(0, "truncated fat header")
+    }
+    let magic = std.bytes.load_u32_be(data, 0)
+    let is_64 = if magic == FAT_MAGIC {
+        false
+    } else if magic == FAT_MAGIC_64 {
+        true
+    } else {
+        fail macho_err(0, "not a universal fat binary")
+    }
+    let nfat = std.bytes.load_u32_be(data, 4)
+    if nfat == 0u32 {
+        fail macho_err(4, "fat binary declares zero architectures")
+    }
+    if nfat > MAX_FAT_ARCHS {
+        fail macho_err(4, "fat binary architecture count $nfat exceeds limit ($MAX_FAT_ARCHS)")
+    }
+    let entry_size = if is_64 { FAT_ARCH_64_SIZE } else { FAT_ARCH_SIZE }
+    let table_bytes = checked_mul(nfat.to_u64(), entry_size, 4)?
+    let header_end = checked_add(FAT_HEADER_SIZE, table_bytes, 4)?
+    if header_end > total {
+        fail macho_err(4, "truncated fat_arch table")
+    }
+
+    let slices: Vec<FatSlice> = Vec.with_capacity(nfat.to_u64())
+    for i in 0..nfat.to_u64() {
+        let off = FAT_HEADER_SIZE + i * entry_size
+        let cputype = std.bytes.load_u32_be(data, off)
+        let cpusubtype = std.bytes.load_u32_be(data, off + 4)
+        let slice_off: u64 = if is_64 {
+            std.bytes.load_u64_be(data, off + 8)
+        } else {
+            std.bytes.load_u32_be(data, off + 8).to_u64()
+        }
+        let slice_size: u64 = if is_64 {
+            std.bytes.load_u64_be(data, off + 16)
+        } else {
+            std.bytes.load_u32_be(data, off + 12).to_u64()
+        }
+        let align: u32 = if is_64 {
+            std.bytes.load_u32_be(data, off + 24)
+        } else {
+            std.bytes.load_u32_be(data, off + 16)
+        }
+        if is_64 {
+            let reserved = std.bytes.load_u32_be(data, off + 28)
+            if reserved != 0u32 {
+                fail macho_err(off + 28, "fat_arch_64 reserved field must be zero")
+            }
+        }
+        if align > MAX_FAT_ALIGN_LOG2 {
+            fail macho_err(off, "fat slice alignment 2^$align exceeds limit")
+        }
+        if slice_size == 0 {
+            fail macho_err(off, "fat slice has zero size")
+        }
+        if slice_off < header_end {
+            fail macho_err(off, "fat slice overlaps fat header")
+        }
+        let align_bytes = 1u64 << align.to_u64()
+        if (slice_off & (align_bytes - 1)) != 0 {
+            fail macho_err(off, "fat slice offset $slice_off is not aligned to 2^$align")
+        }
+        check_bounds(total, slice_off, slice_size, off)?
+        slices.push(FatSlice { cputype, cpusubtype, offset: slice_off, size: slice_size, align })
+    }
+
+    // Verify slices do not overlap each other (sort a copy by offset).
+    let sorted: Vec<FatSlice> = Vec.with_capacity(slices.len())
+    for s in slices {
+        sorted.push(s)
+    }
+    sorted.sort_by { a, b =>
+        if a.offset < b.offset {
+            .Less
+        } else if a.offset > b.offset {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    for i in 1..sorted.len() {
+        let prev = sorted[i - 1]
+        let cur = sorted[i]
+        let prev_end = checked_add(prev.offset, prev.size, 0)?
+        if prev_end > cur.offset {
+            fail macho_err(cur.offset, "overlapping fat slices")
+        }
+    }
+    slices
+}
+
+/// Select the preferred ARM64 slice from `slices` (preferring standard `arm64` / `arm64v8`
+/// over `arm64e`, falling back to `arm64e` if it is the only `CPU_TYPE_ARM64` slice).
+pub fn pick_arm64_slice(slices: [FatSlice]) -> Option<FatSlice> {
+    let fallback: Option<FatSlice> = .None
+    for s in slices {
+        if s.cputype != CPU_TYPE_ARM64 { continue }
+        let base_sub = s.cpusubtype & (std.u32.MAX ^ CPU_SUBTYPE_MASK)
+        if base_sub == CPU_SUBTYPE_ARM64_ALL {
+            return .Some(s)
+        }
+        if fallback is .None {
+            fallback = .Some(s)
+        } else if base_sub == CPU_SUBTYPE_ARM64_V8 {
+            if fallback is .Some(prev) {
+                let prev_sub = prev.cpusubtype & (std.u32.MAX ^ CPU_SUBTYPE_MASK)
+                if prev_sub != CPU_SUBTYPE_ARM64_V8 {
+                    fallback = .Some(s)
+                }
+            }
+        }
+    }
+    fallback
+}
+
+// --- Thin 64-bit Mach-O inspection ---
+
+/// Parse a little-endian 64-bit Mach-O image (`MH_MAGIC_64`) with strict overflow-checked
+/// validation of every `cmdsize`, segment, section, string offset, and linkedit table.
+pub fn inspect_macho(data: [u8]) -> MachoInfo fails { BundleError } {
+    let total = data.len()
+    if total < MACH_HEADER_64_SIZE {
+        fail macho_err(0, "truncated mach_header_64")
+    }
+    let magic = std.bytes.load_u32_le(data, 0)
+    if magic != MH_MAGIC_64 {
+        if magic == MH_CIGAM_64 {
+            fail BundleError.Unsupported { message: "big-endian Mach-O 64-bit is not supported" }
+        }
+        if magic == MH_MAGIC || magic == MH_CIGAM {
+            fail BundleError.Unsupported { message: "32-bit Mach-O is not supported" }
+        }
+        fail macho_err(0, "invalid Mach-O 64-bit magic")
+    }
+    let cputype = std.bytes.load_u32_le(data, 4)
+    let cpusubtype = std.bytes.load_u32_le(data, 8)
+    let filetype = std.bytes.load_u32_le(data, 12)
+    let ncmds = std.bytes.load_u32_le(data, 16)
+    let sizeofcmds = std.bytes.load_u32_le(data, 20)
+    let flags = std.bytes.load_u32_le(data, 24)
+    let reserved = std.bytes.load_u32_le(data, 28)
+    if reserved != 0u32 {
+        fail macho_err(28, "mach_header_64 reserved field must be zero")
+    }
+
+    let cmds_size = sizeofcmds.to_u64()
+    let cmds_end = checked_add(MACH_HEADER_64_SIZE, cmds_size, 20)?
+    if cmds_end > total {
+        fail macho_err(20, "sizeofcmds ($sizeofcmds) exceeds file size ($total)")
+    }
+    let min_cmds_bytes = checked_mul(ncmds.to_u64(), 8, 16)?
+    if min_cmds_bytes > cmds_size {
+        fail macho_err(16, "ncmds ($ncmds) exceeds sizeofcmds ($sizeofcmds)")
+    }
+
+    let info = MachoInfo {
+        cputype
+        cpusubtype
+        filetype
+        ncmds
+        sizeofcmds
+        flags
+    }
+
+    let pos = MACH_HEADER_64_SIZE
+    for _ in 0..ncmds.to_u64() {
+        let rem = cmds_end - pos
+        if rem < 8 {
+            fail macho_err(pos, "truncated load_command header")
+        }
+        let cmd = std.bytes.load_u32_le(data, pos)
+        let cmdsize = std.bytes.load_u32_le(data, pos + 4)
+        let csz = cmdsize.to_u64()
+        if csz < 8 {
+            fail macho_err(pos + 4, "load command cmdsize $cmdsize is smaller than 8")
+        }
+        if (csz & 7) != 0 {
+            fail macho_err(pos + 4, "load command cmdsize $cmdsize is not 8-byte aligned")
+        }
+        if csz > rem {
+            fail macho_err(pos + 4, "load command cmdsize $cmdsize overflows sizeofcmds")
+        }
+
+        if cmd == LC_SEGMENT_64 {
+            if csz < SEGMENT_COMMAND_64_SIZE {
+                fail macho_err(pos, "LC_SEGMENT_64 too small ($cmdsize)")
+            }
+            let segname = read_fixed_name16(data, pos + 8)?
+            let fileoff = std.bytes.load_u64_le(data, pos + 40)
+            let filesize = std.bytes.load_u64_le(data, pos + 48)
+            let nsects = std.bytes.load_u32_le(data, pos + 64)
+            let sects_bytes = checked_mul(nsects.to_u64(), SECTION_64_SIZE, pos + 64)?
+            let expected_csz = checked_add(SEGMENT_COMMAND_64_SIZE, sects_bytes, pos + 64)?
+            if expected_csz != csz {
+                fail macho_err(pos + 64, "LC_SEGMENT_64 nsects ($nsects) does not match cmdsize ($cmdsize)")
+            }
+            if filesize > 0 {
+                check_bounds(total, fileoff, filesize, pos + 40)?
+            }
+            info.segments.push(move segname)
+            for si in 0..nsects.to_u64() {
+                let sp = pos + SEGMENT_COMMAND_64_SIZE + si * SECTION_64_SIZE
+                let sectname = read_fixed_name16(data, sp)?
+                let s_segname = read_fixed_name16(data, sp + 16)?
+                let addr = std.bytes.load_u64_le(data, sp + 32)
+                let size = std.bytes.load_u64_le(data, sp + 40)
+                let offset = std.bytes.load_u32_le(data, sp + 48)
+                let align = std.bytes.load_u32_le(data, sp + 52)
+                let reloff = std.bytes.load_u32_le(data, sp + 56)
+                let nreloc = std.bytes.load_u32_le(data, sp + 60)
+                let sflags = std.bytes.load_u32_le(data, sp + 64)
+                if !is_zerofill_section(sflags) && size > 0 && offset > 0u32 {
+                    check_bounds(total, offset.to_u64(), size, sp + 48)?
+                }
+                if nreloc > 0u32 {
+                    let rbytes = checked_mul(nreloc.to_u64(), RELOC_INFO_SIZE, sp + 60)?
+                    check_bounds(total, reloff.to_u64(), rbytes, sp + 56)?
+                }
+                info.sections.push(SectionInfo {
+                    sectname
+                    segname: s_segname
+                    addr
+                    size
+                    offset
+                    align
+                    reloff
+                    nreloc
+                    flags: sflags
+                })
+            }
+        } else if cmd == LC_ID_DYLIB || cmd == LC_LOAD_DYLIB || cmd == LC_LOAD_WEAK_DYLIB || cmd == LC_REEXPORT_DYLIB {
+            if csz < 24 {
+                fail macho_err(pos, "dylib load command too small ($cmdsize)")
+            }
+            let name_off = std.bytes.load_u32_le(data, pos + 8)
+            let timestamp = std.bytes.load_u32_le(data, pos + 12)
+            let current_version = std.bytes.load_u32_le(data, pos + 16)
+            let compatibility_version = std.bytes.load_u32_le(data, pos + 20)
+            let name = read_lc_string(data, pos, csz, 24u32, name_off)?
+            let kind: DylibKind = if cmd == LC_ID_DYLIB {
+                .Id
+            } else if cmd == LC_LOAD_DYLIB {
+                .Load
+            } else if cmd == LC_LOAD_WEAK_DYLIB {
+                .Weak
+            } else {
+                .Reexport
+            }
+            match kind {
+                .Id => info.id_dylib = .Some(name.clone())
+                .Load => info.load_dylibs.push(name.clone())
+                .Weak => info.weak_dylibs.push(name.clone())
+                .Reexport => info.reexport_dylibs.push(name.clone())
+            }
+            info.dylib_commands.push(DylibCommand {
+                kind
+                name
+                timestamp
+                current_version
+                compatibility_version
+            })
+        } else if cmd == LC_RPATH {
+            if csz < 12 {
+                fail macho_err(pos, "LC_RPATH too small ($cmdsize)")
+            }
+            let path_off = std.bytes.load_u32_le(data, pos + 8)
+            let rpath = read_lc_string(data, pos, csz, 12u32, path_off)?
+            info.rpaths.push(move rpath)
+        } else if cmd == LC_UUID {
+            if csz != 24 {
+                fail macho_err(pos, "LC_UUID must be 24 bytes (got $cmdsize)")
+            }
+            let bytes = [0u8; 16]
+            for bi in 0u64..16u64 {
+                bytes[bi] = data[pos + 8 + bi]
+            }
+            info.uuid = .Some(bytes)
+        } else if cmd == LC_CODE_SIGNATURE {
+            if csz != 16 {
+                fail macho_err(pos, "LC_CODE_SIGNATURE must be 16 bytes (got $cmdsize)")
+            }
+            let dataoff = std.bytes.load_u32_le(data, pos + 8)
+            let datasize = std.bytes.load_u32_le(data, pos + 12)
+            if datasize > 0u32 {
+                check_bounds(total, dataoff.to_u64(), datasize.to_u64(), pos + 8)?
+            }
+            info.code_signature = .Some(LinkeditRange { dataoff, datasize })
+        } else if cmd == LC_BUILD_VERSION {
+            if csz < 24 {
+                fail macho_err(pos, "LC_BUILD_VERSION too small ($cmdsize)")
+            }
+            let platform = std.bytes.load_u32_le(data, pos + 8)
+            let minos = std.bytes.load_u32_le(data, pos + 12)
+            let sdk = std.bytes.load_u32_le(data, pos + 16)
+            let ntools = std.bytes.load_u32_le(data, pos + 20)
+            let tools_bytes = checked_mul(ntools.to_u64(), 8, pos + 20)?
+            let expected_bv = checked_add(24, tools_bytes, pos + 20)?
+            if expected_bv != csz {
+                fail macho_err(pos + 20, "LC_BUILD_VERSION ntools ($ntools) does not match cmdsize ($cmdsize)")
+            }
+            let tools: Vec<BuildToolVersion> = Vec.with_capacity(ntools.to_u64())
+            for ti in 0..ntools.to_u64() {
+                let tp = pos + 24 + ti * 8
+                tools.push(BuildToolVersion {
+                    tool: std.bytes.load_u32_le(data, tp)
+                    version: std.bytes.load_u32_le(data, tp + 4)
+                })
+            }
+            info.build_versions.push(BuildVersion { platform, minos, sdk, tools })
+        } else if cmd == LC_SYMTAB {
+            if csz != 24 {
+                fail macho_err(pos, "LC_SYMTAB must be 24 bytes (got $cmdsize)")
+            }
+            let symoff = std.bytes.load_u32_le(data, pos + 8)
+            let nsyms = std.bytes.load_u32_le(data, pos + 12)
+            let stroff = std.bytes.load_u32_le(data, pos + 16)
+            let strsize = std.bytes.load_u32_le(data, pos + 20)
+            if nsyms > 0u32 {
+                let sbytes = checked_mul(nsyms.to_u64(), NLIST_64_SIZE, pos + 12)?
+                check_bounds(total, symoff.to_u64(), sbytes, pos + 8)?
+            }
+            if strsize > 0u32 {
+                check_bounds(total, stroff.to_u64(), strsize.to_u64(), pos + 16)?
+            }
+            info.symtab = .Some(SymtabInfo { symoff, nsyms, stroff, strsize })
+        } else if cmd == LC_DYSYMTAB {
+            if csz != 80 {
+                fail macho_err(pos, "LC_DYSYMTAB must be 80 bytes (got $cmdsize)")
+            }
+            info.dysymtab = .Some(DysymtabInfo {
+                ilocalsym: std.bytes.load_u32_le(data, pos + 8)
+                nlocalsym: std.bytes.load_u32_le(data, pos + 12)
+                iextdefsym: std.bytes.load_u32_le(data, pos + 16)
+                nextdefsym: std.bytes.load_u32_le(data, pos + 20)
+                iundefsym: std.bytes.load_u32_le(data, pos + 24)
+                nundefsym: std.bytes.load_u32_le(data, pos + 28)
+            })
+        }
+
+        pos = checked_add(pos, csz, pos)?
+    }
+
+    if pos != cmds_end {
+        fail macho_err(pos, "load commands ended before sizeofcmds")
+    }
+
+    if info.symtab is .Some(st) && info.dysymtab is .Some(dst) {
+        let ns = st.nsyms.to_u64()
+        let _ = try { port_bytes.checked_range(dst.ilocalsym.to_u64(), dst.nlocalsym.to_u64(), ns)? } catch { e => fail map_bytes_err_macho(0, e) }
+        let _ = try { port_bytes.checked_range(dst.iextdefsym.to_u64(), dst.nextdefsym.to_u64(), ns)? } catch { e => fail map_bytes_err_macho(0, e) }
+        let _ = try { port_bytes.checked_range(dst.iundefsym.to_u64(), dst.nundefsym.to_u64(), ns)? } catch { e => fail map_bytes_err_macho(0, e) }
+    }
+
+    info
+}
+
+/// Return the ARM64 thin-image byte slice from either a thin `MH_MAGIC_64` or a
+/// universal fat binary (`FAT_MAGIC` / `FAT_MAGIC_64`).
+pub fn extract_arm64_slice(data: [u8]) -> [u8] from { data } fails { BundleError } {
+    if data.len() < 4 {
+        fail macho_err(0, "truncated Mach-O image")
+    }
+    let be = std.bytes.load_u32_be(data, 0)
+    if be == FAT_MAGIC || be == FAT_MAGIC_64 {
+        let slices = inspect_fat(data)?
+        let .Some(arm) = pick_arm64_slice(slices.view_of()) else {
+            fail macho_err(0, "universal fat binary has no arm64 slice")
+        }
+        let end = checked_add(arm.offset, arm.size, arm.offset)?
+        if end > data.len() {
+            fail macho_err(arm.offset, "arm64 fat slice exceeds file size")
+        }
+        return data[arm.offset..end]
+    }
+    data
+}
+
+/// Inspect the ARM64 `MH_MAGIC_64` image inside either a thin or universal fat binary.
+pub fn inspect_arm64_image(data: [u8]) -> MachoInfo fails { BundleError } {
+    let slice = extract_arm64_slice(data)?
+    let info = inspect_macho(slice)?
+    if !info.is_arm64() {
+        fail macho_err(4, "Mach-O image is not arm64 (cputype=${info.cputype})")
+    }
+    info
+}
+
+/// Decode all `nlist_64` symbols from `data` using `info.symtab`.
+/// Returns an empty vector when no `LC_SYMTAB` command is present.
+pub fn read_symbols(data: [u8], info: MachoInfo) -> Vec<MachoSymbol> fails { BundleError } {
+    let .Some(st) = info.symtab else { return [] }
+    let total = data.len()
+    let sym_base = st.symoff.to_u64()
+    let nsyms = st.nsyms.to_u64()
+    let str_base = st.stroff.to_u64()
+    let str_size = st.strsize.to_u64()
+    if nsyms > 0 {
+        let sbytes = checked_mul(nsyms, NLIST_64_SIZE, sym_base)?
+        check_bounds(total, sym_base, sbytes, sym_base)?
+    }
+    if str_size > 0 {
+        check_bounds(total, str_base, str_size, str_base)?
+    }
+    let str_end = checked_add(str_base, str_size, str_base)?
+    let out: Vec<MachoSymbol> = Vec.with_capacity(nsyms)
+    for i in 0..nsyms {
+        let p = sym_base + i * NLIST_64_SIZE
+        let strx = std.bytes.load_u32_le(data, p).to_u64()
+        let n_type = data[p + 4]
+        let n_sect = data[p + 5]
+        let n_desc = std.bytes.load_u16_le(data, p + 6)
+        let n_value = std.bytes.load_u64_le(data, p + 8)
+        let name: str = if strx == 0 {
+            ""
+        } else {
+            if strx >= str_size {
+                fail macho_err(p, "symbol n_strx ($strx) exceeds strsize ($str_size)")
+            }
+            let sstart = str_base + strx
+            let nul = std.bytes.find_byte(data, sstart, str_end, 0u8)
+            if nul == str_end {
+                fail macho_err(p, "unterminated symbol name in string table")
+            }
+            try {
+                std.text.from_utf8_slice(data[sstart..nul])?
+            } catch {
+                std.Malformed { .. } => fail macho_err(p, "invalid UTF-8 in symbol name")
+            }
+        }
+        out.push(MachoSymbol { name, n_type, n_sect, n_desc, n_value })
+    }
+    out
+}
+
+/// Decode all 8-byte `relocation_info` entries for `sec` from `data`.
+pub fn read_section_relocs(data: [u8], sec: SectionInfo) -> Vec<MachoReloc> fails { BundleError } {
+    let n = sec.nreloc.to_u64()
+    if n == 0 { return [] }
+    let base = sec.reloff.to_u64()
+    let rbytes = checked_mul(n, RELOC_INFO_SIZE, base)?
+    check_bounds(data.len(), base, rbytes, base)?
+    let out: Vec<MachoReloc> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p = base + i * RELOC_INFO_SIZE
+        let address = std.bytes.load_u32_le(data, p).to_i32()
+        let word = std.bytes.load_u32_le(data, p + 4)
+        out.push(MachoReloc {
+            address
+            symbolnum: word & 0x00FF_FFFFu32
+            pcrel: ((word >> 24) & 1u32) != 0u32
+            length: ((word >> 25) & 3u32).to_u8()
+            is_extern: ((word >> 27) & 1u32) != 0u32
+            rtype: ((word >> 28) & 0xFu32).to_u8()
+        })
+    }
+    out
+}

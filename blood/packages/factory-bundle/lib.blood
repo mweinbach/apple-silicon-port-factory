@@ -1,0 +1,517 @@
+/// Shared errors, platform/severity types, pure `CommandSpec` records,
+/// XML 1.0 escaping, and UTF-8-byte-safe string/path helpers for `factory_bundle`.
+///
+/// Files in `namespace factory_bundle`:
+/// - `lib.blood`: `BundleError`, `CommandSpec`, `Platform`, `Severity`, XML/path/version helpers
+/// - `vdf.blood`: Valve KeyValues (`.vdf`/`.acf`) parser, serializer, `libraryfolders` & `.acf`
+/// - `macho.blood`: Mach-O 64-bit (`MH_MAGIC_64`) and universal fat (`FAT_MAGIC`/`FAT_MAGIC_64`)
+///   inspection, symbol table & relocation readers
+/// - `static_aot.blood`: relocatable ARM64 `MH_OBJECT` (`.aot.o`) emitter (matching the
+///   `StaticAotModuleDesc` v6 runtime ABI) plus static AOT inventory/PE base checks
+/// - `bundle.blood`: `Info.plist`/entitlements rendering (via `factory_doctor.plist_xml`),
+///   `BundleLayout`, `BundlePlan`, `codesign` & `install_name_tool` rewrite planners
+/// - `verify.blood`: offline `.app` bundle verifier (`needs { std.sys.Fs }`)
+/// - `discovery.blood`: Steam library folder and `appmanifest_*.acf` scanner (`needs { std.sys.Fs }`)
+///
+/// POSIX ustar/PAX archive support is already exported by `factory_doctor.ustar` and
+/// is intentionally reused rather than duplicated in this package.
+namespace factory_bundle
+
+/// Typed error returned across `factory_bundle` parsers, emitters, planners, and scanners.
+@derive(Eq)
+pub enum BundleError {
+    Io { path: str, message: str }
+    InvalidVdf { line: u64, message: str }
+    InvalidMacho { offset: u64, message: str }
+    InvalidPlist { message: str }
+    InvalidAot { message: str }
+    InvalidPath { path: str, reason: str }
+    PathTraversal { path: str, reason: str }
+    InvalidConfig { message: str }
+    Overflow { context: str }
+    Unsupported { message: str }
+    NotFound { item: str }
+}
+
+/// Format a `BundleError` as a human-readable diagnostic string.
+pub fn BundleError.to_string(err: BundleError) -> str {
+    match err {
+        .Io { path, message } => {
+            if path.is_empty() { "I/O error: $message" } else { "$path: $message" }
+        }
+        .InvalidVdf { line, message } => {
+            if line == 0 { "invalid VDF: $message" } else { "invalid VDF at line $line: $message" }
+        }
+        .InvalidMacho { offset, message } => "invalid Mach-O at offset $offset: $message"
+        .InvalidPlist { message } => "invalid plist XML: $message"
+        .InvalidAot { message } => "invalid static AOT input: $message"
+        .InvalidPath { path, reason } => "invalid path '$path': $reason"
+        .PathTraversal { path, reason } => "path traversal rejected '$path': $reason"
+        .InvalidConfig { message } => "invalid bundle configuration: $message"
+        .Overflow { context } => "integer overflow: $context"
+        .Unsupported { message } => "unsupported: $message"
+        .NotFound { item } => "not found: $item"
+    }
+}
+
+impl std.Show for BundleError {
+    fn show(x: BundleError, mut s: str) {
+        s.push(x.to_string())
+    }
+}
+
+/// Pure description of an external command to be executed by a higher-level CLI layer.
+/// `factory_bundle` never spawns subprocesses.
+@derive(Eq)
+pub struct CommandSpec {
+    pub program: str
+    pub args: Vec<str> = []
+    pub cwd: Option<str> = .None
+}
+
+/// Construct a `CommandSpec` without an explicit working directory.
+pub fn CommandSpec.new(move program: str, move args: Vec<str>) -> CommandSpec {
+    CommandSpec { program, args, cwd: .None }
+}
+
+/// Construct a `CommandSpec` with an explicit working directory.
+pub fn CommandSpec.with_cwd(move program: str, move args: Vec<str>, move cwd: str) -> CommandSpec {
+    CommandSpec { program, args, cwd: .Some(cwd) }
+}
+
+/// Format a `CommandSpec` for display/logging (not shell-evaluated).
+pub fn CommandSpec.to_display_string(cmd: CommandSpec) -> str {
+    let b = std.text.Builder.new()
+    if cmd.cwd is .Some(dir) {
+        b.push_str("(cd ")
+        push_shell_quoted(mut b, dir)
+        b.push_str(") ")
+    }
+    push_shell_quoted(mut b, cmd.program)
+    for arg in cmd.args {
+        b.push_byte(' ')
+        push_shell_quoted(mut b, arg)
+    }
+    b.finish()
+}
+
+impl std.Show for CommandSpec {
+    fn show(x: CommandSpec, mut s: str) {
+        s.push(x.to_display_string())
+    }
+}
+
+priv fn needs_display_quoting(s: str) -> bool {
+    if s.is_empty() { return true }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let safe = std.text.is_ascii_alnum(b)
+            || b == '_' || b == '-' || b == '.' || b == '/' || b == ':' || b == '@' || b == '=' || b == '+'
+        if !safe { return true }
+    }
+    false
+}
+
+priv fn push_shell_quoted(mut b: std.text.Builder, s: str) {
+    if !needs_display_quoting(s) {
+        b.push_str(s)
+        return
+    }
+    b.push_byte('\'')
+    let n = s.len()
+    let pos: u64 = 0
+    while pos < n {
+        let q = std.text.find_byte_in(s, pos, n, '\'')
+        b.push_str(s[pos..q])
+        if q >= n { break }
+        b.push_str("'\\''")
+        pos = q + 1
+    }
+    b.push_byte('\'')
+}
+
+/// Target Apple platform for Mach-O objects, bundle layouts, plists, and verification.
+@derive(Copy, Eq, Hash, Show)
+pub enum Platform {
+    MacOs
+    IOs
+    IOsSimulator
+}
+
+/// Parse a CLI-style platform name (`macos`, `ios`, `ios-sim`, and common Apple aliases).
+pub fn Platform.parse(raw: str) -> Option<Platform> {
+    let trimmed = std.text.trim_view(raw)
+    if std.text.eq_ignore_ascii_case(trimmed, "macos")
+        || std.text.eq_ignore_ascii_case(trimmed, "darwin")
+        || std.text.eq_ignore_ascii_case(trimmed, "osx")
+    {
+        return .Some(.MacOs)
+    }
+    if std.text.eq_ignore_ascii_case(trimmed, "ios")
+        || std.text.eq_ignore_ascii_case(trimmed, "iphoneos")
+        || std.text.eq_ignore_ascii_case(trimmed, "ipados")
+    {
+        return .Some(.IOs)
+    }
+    if std.text.eq_ignore_ascii_case(trimmed, "ios-sim")
+        || std.text.eq_ignore_ascii_case(trimmed, "iossim")
+        || std.text.eq_ignore_ascii_case(trimmed, "iphonesimulator")
+        || std.text.eq_ignore_ascii_case(trimmed, "simulator")
+        || std.text.eq_ignore_ascii_case(trimmed, "sim")
+    {
+        return .Some(.IOsSimulator)
+    }
+    .None
+}
+
+/// Canonical lowercase slug matching `static_macho.rs`.
+pub fn Platform.as_str(p: Platform) -> str {
+    match p {
+        .MacOs => "macos"
+        .IOs => "ios"
+        .IOsSimulator => "ios-sim"
+    }
+}
+
+/// Mach-O `PLATFORM_*` identifier encoded in `LC_BUILD_VERSION`.
+pub fn Platform.macho_platform_id(p: Platform) -> u32 {
+    match p {
+        .MacOs => PLATFORM_MACOS
+        .IOs => PLATFORM_IOS
+        .IOsSimulator => PLATFORM_IOSSIMULATOR
+    }
+}
+
+/// Map a Mach-O `LC_BUILD_VERSION` `platform` identifier back to `Platform`.
+pub fn Platform.from_macho_platform_id(id: u32) -> Option<Platform> {
+    if id == PLATFORM_MACOS {
+        .Some(.MacOs)
+    } else if id == PLATFORM_IOS {
+        .Some(.IOs)
+    } else if id == PLATFORM_IOSSIMULATOR {
+        .Some(.IOsSimulator)
+    } else {
+        .None
+    }
+}
+
+/// True for `IOs` and `IOsSimulator` (flat `.app` bundle layout).
+pub fn Platform.is_ios_family(p: Platform) -> bool {
+    match p {
+        .MacOs => false
+        .IOs => true
+        .IOsSimulator => true
+    }
+}
+
+/// Diagnostic severity for verification checks and discovery diagnostics.
+@derive(Copy, Eq, Hash, Show)
+pub enum Severity {
+    Ok
+    Warning
+    Error
+}
+
+/// Short uppercase diagnostic label (`"OK"`, `"WARN"`, `"ERROR"`).
+pub fn Severity.tag(s: Severity) -> str {
+    match s {
+        .Ok => "OK"
+        .Warning => "WARN"
+        .Error => "ERROR"
+    }
+}
+
+// --- XML 1.0 escaping (reusing `factory_doctor.plist_xml.is_valid_xml_char`) ---
+
+/// Append `s` escaped for XML 1.0 text/attribute data into `out`.
+/// Fails with `BundleError.InvalidPlist` if `s` contains an illegal XML 1.0 character.
+pub fn xml_escape_into(mut out: std.text.Builder, s: str) fails { BundleError } {
+    for cp in s.chars() {
+        if !factory_doctor.plist_xml.is_valid_xml_char(cp) {
+            let code: u32 = cp
+            fail BundleError.InvalidPlist { message: "illegal XML 1.0 character U+$code" }
+        }
+        match cp {
+            0x26u32 => out.push_str("&amp;")
+            0x3Cu32 => out.push_str("&lt;")
+            0x3Eu32 => out.push_str("&gt;")
+            0x22u32 => out.push_str("&quot;")
+            0x27u32 => out.push_str("&apos;")
+            0x0Du32 => out.push_str("&#xD;")
+            _ => {
+                let _ = out.push_scalar(cp)
+            }
+        }
+    }
+}
+
+/// Escape `s` for XML 1.0 character/attribute data.
+/// Fails with `BundleError.InvalidPlist` if `s` contains an illegal XML 1.0 character.
+pub fn xml_escape(s: str) -> str fails { BundleError } {
+    let out = std.text.Builder.with_capacity(s.len())
+    xml_escape_into(mut out, s)?
+    out.finish()
+}
+
+// --- UTF-8-byte-safe string and path helpers ---
+
+/// Return `s[start..end]` only when the bounds are valid and both lie on UTF-8 boundaries.
+pub fn safe_slice(s: str, start: u64, end: u64) -> Option<view str> from { s } {
+    let n = s.len()
+    if start > end || end > n { return .None }
+    if !s.is_char_boundary(start) || !s.is_char_boundary(end) { return .None }
+    .Some(s[start..end])
+}
+
+/// True iff `path` begins with a Windows drive prefix such as `C:\`, `C:/`, or `C:`.
+pub fn has_windows_drive_prefix(path: str) -> bool {
+    path.len() >= 2 && std.text.is_ascii_alpha(path.byte(0)) && path.byte(1) == ':'
+}
+
+/// True iff any `/` or `\` separated path component of `path` is exactly `".."`.
+/// Filenames such as `"foo..bar.exe"`, `"..hidden"`, and `"file.."` return `false`.
+pub fn has_traversal_component(path: str) -> bool {
+    let n = path.len()
+    let pos: u64 = 0
+    while pos < n {
+        let start = pos
+        while pos < n && path.byte(pos) != '/' && path.byte(pos) != '\\' {
+            pos += 1
+        }
+        if pos - start == 2 && path.byte(start) == '.' && path.byte(start + 1) == '.' {
+            return true
+        }
+        if pos < n {
+            pos += 1
+        }
+    }
+    false
+}
+
+/// True iff `path` is a non-empty relative path without NUL bytes, leading `/` or `\`,
+/// Windows drive prefixes, or any `".."` traversal component.
+pub fn is_safe_relative_path(path: str) -> bool {
+    if path.is_empty() || factory_doctor.contains_nul(path) { return false }
+    let first = path.byte(0)
+    if first == '/' || first == '\\' { return false }
+    if has_windows_drive_prefix(path) { return false }
+    !has_traversal_component(path)
+}
+
+/// Validate `path` as a safe relative path and return a forward-slash-normalized copy
+/// (without resolving away traversal; any `".."` component fails with `PathTraversal`).
+pub fn validate_safe_relative_path(path: str) -> str fails { BundleError } {
+    if path.is_empty() {
+        fail BundleError.InvalidPath { path: path.clone(), reason: "path is empty" }
+    }
+    if factory_doctor.contains_nul(path) {
+        fail BundleError.InvalidPath { path: path.clone(), reason: "contains NUL byte" }
+    }
+    let first = path.byte(0)
+    if first == '/' || first == '\\' {
+        fail BundleError.PathTraversal { path: path.clone(), reason: "absolute path is not allowed" }
+    }
+    if has_windows_drive_prefix(path) {
+        fail BundleError.PathTraversal { path: path.clone(), reason: "drive-prefixed path is not allowed" }
+    }
+    if has_traversal_component(path) {
+        fail BundleError.PathTraversal { path: path.clone(), reason: "contains '..' path component" }
+    }
+    path.replace("\\", "/")
+}
+
+/// True iff `name` is a single safe path segment (non-empty, no NUL, not `.` or `..`,
+/// and containing neither `/` nor `\`).
+pub fn is_safe_single_name(name: str) -> bool {
+    if name.is_empty() || factory_doctor.contains_nul(name) { return false }
+    if name == "." || name == ".." { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' { return false }
+    }
+    true
+}
+
+/// Validate `name` as a single safe path segment.
+pub fn validate_safe_single_name(name: str) fails { BundleError } {
+    if name.is_empty() {
+        fail BundleError.InvalidPath { path: name.clone(), reason: "name is empty" }
+    }
+    if factory_doctor.contains_nul(name) {
+        fail BundleError.InvalidPath { path: name.clone(), reason: "contains NUL byte" }
+    }
+    if name == "." {
+        fail BundleError.InvalidPath { path: name.clone(), reason: "'.' is not a valid filename" }
+    }
+    if name == ".." {
+        fail BundleError.PathTraversal { path: name.clone(), reason: "'..' is not a valid filename" }
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' {
+            fail BundleError.PathTraversal { path: name.clone(), reason: "must not contain path separator" }
+        }
+    }
+}
+
+/// Return the trailing segment of `path` after the last `/` or `\` (ignoring trailing
+/// separators except a bare `"/"`). Never slices inside multibyte UTF-8.
+pub fn basename_view(path: str) -> view str from { path } {
+    let end = path.len()
+    while end > 0 && (path.byte(end - 1) == '/' || path.byte(end - 1) == '\\') {
+        end -= 1
+    }
+    if end == 0 {
+        return path[0..0]
+    }
+    let i = end
+    while i > 0 && path.byte(i - 1) != '/' && path.byte(i - 1) != '\\' {
+        i -= 1
+    }
+    path[i..end]
+}
+
+/// Return the POSIX parent directory of `path`, or `.None` when `path` has none.
+pub fn dirname_view(path: str) -> Option<view str> from { path } {
+    std.path.parent_view(path)
+}
+
+/// True iff normalized POSIX path `candidate` equals `root` or lies strictly beneath it
+/// on a path-component boundary (so `/a/app2` is NOT within `/a/app`).
+pub fn is_path_within(root: str, candidate: str) -> bool {
+    let r = strip_trailing_slashes(std.path.normalize(root))
+    let c = strip_trailing_slashes(std.path.normalize(candidate))
+    if r == c { return true }
+    if r == "/" {
+        return !c.is_empty() && c.byte(0) == '/'
+    }
+    if c.len() <= r.len() { return false }
+    c.starts_with(r) && c.byte(r.len()) == '/'
+}
+
+priv fn strip_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 1 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == s.len() { s.clone() } else { s[0..end].clone() }
+}
+
+// --- Version helpers ---
+
+/// Parse `"major[.minor[.patch]]"` into packed `(major << 16) | (minor << 8) | patch`.
+/// Requires 1..=3 non-empty ASCII-digit parts with `major <= 65535`, `minor <= 255`, `patch <= 255`.
+pub fn parse_dotted_version_u32(raw: str) -> Option<u32> {
+    let s = std.text.trim_view(raw).to_owned()
+    if s.is_empty() { return .None }
+    let parts = s.split(".")
+    let n = parts.len()
+    if n == 0 || n > 3 { return .None }
+    let .Some(major) = port_manifest.parse_u16_strict(parts[0]) else { return .None }
+    let minor: u8 = if n >= 2 {
+        let .Some(m) = port_manifest.parse_u8_strict(parts[1]) else { return .None }
+        m
+    } else {
+        0u8
+    }
+    let patch: u8 = if n >= 3 {
+        let .Some(p) = port_manifest.parse_u8_strict(parts[2]) else { return .None }
+        p
+    } else {
+        0u8
+    }
+    .Some((major.to_u32() << 16) | (minor.to_u32() << 8) | patch.to_u32())
+}
+
+/// Format a Mach-O packed `(major << 16) | (minor << 8) | patch` version as `"major.minor.patch"`.
+pub fn format_packed_version_u32(packed: u32) -> str {
+    let major = (packed >> 16) & 0xFFFFu32
+    let minor = (packed >> 8) & 0xFFu32
+    let patch = packed & 0xFFu32
+    "$major.$minor.$patch"
+}
+
+/// True iff `raw` is a valid Apple `CFBundleVersion` (1..=3 dot-separated ASCII-digit integers).
+pub fn is_valid_bundle_version(raw: str) -> bool {
+    let s = std.text.trim_view(raw).to_owned()
+    if s.is_empty() { return false }
+    let parts = s.split(".")
+    if parts.len() == 0 || parts.len() > 3 { return false }
+    for part in parts {
+        if !port_manifest.is_ascii_digits(part) { return false }
+    }
+    true
+}
+
+/// Return trimmed `raw` when it is a valid `CFBundleVersion`, else `"1"`.
+pub fn normalize_bundle_version(raw: str) -> str {
+    let s = std.text.trim_view(raw)
+    if is_valid_bundle_version(s) { s.to_owned() } else { "1" }
+}
+
+// --- Internal error mapping & I/O helpers ---
+
+priv fn map_io_err(path: str, action: str, err: std.sys.IoError) -> BundleError {
+    BundleError.Io { path: path.clone(), message: "$action: ${factory_doctor.io_kind_str(err.kind)}" }
+}
+
+priv fn map_bytes_err_macho(offset: u64, err: port_bytes.BytesError) -> BundleError {
+    let label = match err {
+        .UnexpectedEof => "unexpected EOF"
+        .InvalidUtf8 => "invalid UTF-8"
+        .InvalidUtf16 => "invalid UTF-16"
+        .InvalidGuid => "invalid GUID"
+        .InvalidAlignment => "invalid alignment"
+        .OutOfBounds => "out of bounds"
+        .Overflow => "integer overflow"
+    }
+    BundleError.InvalidMacho { offset, message: label }
+}
+
+priv fn map_doctor_err_plist(err: factory_doctor.DoctorError) -> BundleError {
+    BundleError.InvalidPlist { message: err.to_string() }
+}
+
+priv fn map_aot_err(err: aot_format.AotError) -> BundleError {
+    let b = std.text.Builder.new()
+    b.push_show(err)
+    BundleError.InvalidAot { message: b.finish() }
+}
+
+priv fn read_file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { BundleError } {
+    if factory_doctor.contains_nul(path) {
+        fail BundleError.InvalidPath { path: path.clone(), reason: "contains NUL byte" }
+    }
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail map_io_err(path, "read", e)
+    }
+}
+
+priv fn read_file_text(path: str) -> str needs { std.sys.Fs } fails { BundleError } {
+    if factory_doctor.contains_nul(path) {
+        fail BundleError.InvalidPath { path: path.clone(), reason: "contains NUL byte" }
+    }
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail BundleError.Io { path: path.clone(), message: "read: ${factory_doctor.io_kind_str(kind)}" }
+        }
+        std.Malformed { .. } => {
+            fail BundleError.Io { path: path.clone(), message: "read: invalid UTF-8" }
+        }
+    }
+}
+
+priv fn list_dir_entries(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { BundleError } {
+    if factory_doctor.contains_nul(dir) {
+        fail BundleError.InvalidPath { path: dir.clone(), reason: "contains NUL byte" }
+    }
+    try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        e => fail map_io_err(dir, "list directory", e)
+    }
+}

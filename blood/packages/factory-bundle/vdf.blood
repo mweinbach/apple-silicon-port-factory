@@ -1,0 +1,649 @@
+/// Strict, UTF-8-safe Valve KeyValues text VDF (`.vdf` / `.acf`) parser, serializer,
+/// and `libraryfolders.vdf` / `appmanifest_*.acf` decoders.
+///
+/// Spec-first improvements over `crates/port-factory/src/steam_library/vdf.rs`:
+/// - Returns typed `BundleError.InvalidVdf` on unterminated strings, trailing `\`,
+///   embedded NUL bytes, stray `}`, unclosed `{`, or keys without values (instead of
+///   silently swallowing errors).
+/// - Iterative stack parser with a strict nesting-depth cap (`VDF_MAX_DEPTH = 64`).
+/// - Handles multibyte UTF-8 (including emoji) safely inside keys, values, comments,
+///   and after `\` escapes without splitting UTF-8 code points or panicking.
+/// - Preserves unknown `\X` escapes literally (matching Valve KeyValues behavior).
+/// - Skips an optional leading UTF-8 BOM and stops unquoted tokens before `//`.
+/// - Validates `AppManifest.install_dir` rejects absolute paths, drive prefixes,
+///   NUL bytes, and `..` traversal components (while allowing names like `foo..bar`).
+namespace factory_bundle
+
+/// Default maximum `{ ... }` nesting depth accepted by `parse_vdf`.
+pub const VDF_MAX_DEPTH: u64 = 64
+
+/// Ordered list of `(key, value)` entries in a Valve KeyValues object (or document root).
+pub struct VdfNode {
+    pub entries: Vec<(str, VdfValue)> = []
+}
+
+/// Value stored in a Valve KeyValues entry: either a string leaf or a nested object.
+pub enum VdfValue {
+    Str(str)
+    Obj(VdfNode)
+}
+
+/// Construct an empty `VdfNode`.
+pub fn VdfNode.new() -> VdfNode {
+    VdfNode { entries: [] }
+}
+
+/// Number of direct entries in `node`.
+pub fn VdfNode.len(node: VdfNode) -> u64 {
+    node.entries.len()
+}
+
+/// True iff `node` has zero entries.
+pub fn VdfNode.is_empty(node: VdfNode) -> bool {
+    node.entries.is_empty()
+}
+
+/// Append `(key, value)` to `node`, preserving insertion order.
+pub fn VdfNode.push(mut node: VdfNode, move key: str, move value: VdfValue) {
+    node.entries.push((move key, move value))
+}
+
+/// Case-insensitive (ASCII) lookup of the first matching entry in `node`.
+pub fn VdfNode.get_ci(node: VdfNode, key: str) -> Option<view VdfValue> from { node } {
+    for i in 0..node.entries.len() {
+        if std.text.eq_ignore_ascii_case(node.entries[i].0, key) {
+            if node.entries.get_view(i) is .Some(pair) {
+                return .Some(pair.1)
+            }
+        }
+    }
+    .None
+}
+
+/// Case-insensitive (ASCII) string lookup in `node`.
+pub fn VdfNode.get_str(node: VdfNode, key: str) -> Option<view str> from { node } {
+    match node.get_ci(key) {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+}
+
+/// Case-insensitive (ASCII) nested-object lookup in `node`.
+pub fn VdfNode.get_obj(node: VdfNode, key: str) -> Option<view VdfNode> from { node } {
+    match node.get_ci(key) {
+        .Some(v) => v.as_obj()
+        .None => .None
+    }
+}
+
+/// Deep case-insensitive (ASCII) path lookup starting at `node`.
+pub fn VdfNode.get_path(node: VdfNode, path: [str]) -> Option<view VdfValue> from { node } {
+    if path.is_empty() { return .None }
+    let cur = node.get_ci(path[0])
+    for i in 1..path.len() {
+        cur = match cur {
+            .Some(v) => v.get_ci(path[i])
+            .None => return .None
+        }
+    }
+    cur
+}
+
+/// Structural equality for `VdfNode`.
+pub fn VdfNode.equals(a: VdfNode, b: VdfNode) -> bool {
+    if a.entries.len() != b.entries.len() { return false }
+    for i in 0..a.entries.len() {
+        if a.entries[i].0 != b.entries[i].0 { return false }
+        if !a.entries[i].1.equals(b.entries[i].1) { return false }
+    }
+    true
+}
+
+/// Borrow the string payload when `v` is `VdfValue.Str`.
+pub fn VdfValue.as_str(v: VdfValue) -> Option<view str> from { v } {
+    match v {
+        .Str(s) => .Some(s)
+        .Obj(_) => .None
+    }
+}
+
+/// Borrow the nested object when `v` is `VdfValue.Obj`.
+pub fn VdfValue.as_obj(v: VdfValue) -> Option<view VdfNode> from { v } {
+    match v {
+        .Obj(n) => .Some(n)
+        .Str(_) => .None
+    }
+}
+
+/// Case-insensitive (ASCII) lookup when `v` is `VdfValue.Obj`.
+pub fn VdfValue.get_ci(v: VdfValue, key: str) -> Option<view VdfValue> from { v } {
+    match v.as_obj() {
+        .Some(n) => n.get_ci(key)
+        .None => .None
+    }
+}
+
+/// Case-insensitive (ASCII) string lookup when `v` is `VdfValue.Obj`.
+pub fn VdfValue.get_str(v: VdfValue, key: str) -> Option<view str> from { v } {
+    match v.get_ci(key) {
+        .Some(inner) => inner.as_str()
+        .None => .None
+    }
+}
+
+/// Case-insensitive (ASCII) nested-object lookup when `v` is `VdfValue.Obj`.
+pub fn VdfValue.get_obj(v: VdfValue, key: str) -> Option<view VdfNode> from { v } {
+    match v.get_ci(key) {
+        .Some(inner) => inner.as_obj()
+        .None => .None
+    }
+}
+
+/// Structural equality for `VdfValue`.
+pub fn VdfValue.equals(a: VdfValue, b: VdfValue) -> bool {
+    match (a, b) {
+        (.Str(x), .Str(y)) => x == y
+        (.Obj(x), .Obj(y)) => x.equals(y)
+        _ => false
+    }
+}
+
+/// Free-function case-insensitive lookup on `VdfNode`.
+pub fn get_ci(node: VdfNode, key: str) -> Option<view VdfValue> from { node } {
+    node.get_ci(key)
+}
+
+/// Free-function case-insensitive string lookup on `VdfNode`.
+pub fn get_str(node: VdfNode, key: str) -> Option<view str> from { node } {
+    node.get_str(key)
+}
+
+/// Free-function case-insensitive nested-object lookup on `VdfNode`.
+pub fn get_obj(node: VdfNode, key: str) -> Option<view VdfNode> from { node } {
+    node.get_obj(key)
+}
+
+// --- Lexer & iterative parser ---
+
+priv enum VdfTokKind {
+    LBrace
+    RBrace
+    Text(str)
+}
+
+priv struct VdfTok {
+    pub line: u64
+    pub kind: VdfTokKind
+}
+
+priv fn is_vdf_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+priv fn vdf_err(line: u64, msg: str) -> BundleError {
+    BundleError.InvalidVdf { line, message: msg.clone() }
+}
+
+priv fn utf8_seq_len(lead: u8) -> u64 {
+    if lead < 0x80u8 {
+        1
+    } else if (lead & 0xE0u8) == 0xC0u8 {
+        2
+    } else if (lead & 0xF0u8) == 0xE0u8 {
+        3
+    } else {
+        4
+    }
+}
+
+priv fn tokenize_vdf(input: str) -> Vec<VdfTok> fails { BundleError } {
+    let n = input.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    // Skip optional UTF-8 BOM (EF BB BF).
+    if n >= 3 && input.byte(0) == 0xEFu8 && input.byte(1) == 0xBBu8 && input.byte(2) == 0xBFu8 {
+        i = 3
+    }
+    let out: Vec<VdfTok> = []
+    while i < n {
+        let b = input.byte(i)
+        if b == 0u8 {
+            fail vdf_err(line, "unexpected NUL byte")
+        }
+        if is_vdf_ws(b) {
+            if b == '\n' { line += 1 }
+            i += 1
+            continue
+        }
+        if b == '/' && i + 1 < n && input.byte(i + 1) == '/' {
+            i += 2
+            while i < n && input.byte(i) != '\n' {
+                if input.byte(i) == 0u8 {
+                    fail vdf_err(line, "unexpected NUL byte in comment")
+                }
+                i += 1
+            }
+            continue
+        }
+        if b == '{' {
+            out.push(VdfTok { line, kind: .LBrace })
+            i += 1
+            continue
+        }
+        if b == '}' {
+            out.push(VdfTok { line, kind: .RBrace })
+            i += 1
+            continue
+        }
+        if b == '"' {
+            let start_line = line
+            i += 1
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while i < n {
+                let c = input.byte(i)
+                if c == 0u8 {
+                    fail vdf_err(line, "unexpected NUL byte in string literal")
+                }
+                if c == '\\' {
+                    if i + 1 >= n {
+                        fail vdf_err(line, "unterminated escape sequence in string literal")
+                    }
+                    let esc = input.byte(i + 1)
+                    if esc == 0u8 {
+                        fail vdf_err(line, "unexpected NUL byte in escape sequence")
+                    }
+                    match esc {
+                        'n' => {
+                            buf.push_byte('\n')
+                            i += 2
+                        }
+                        'r' => {
+                            buf.push_byte('\r')
+                            i += 2
+                        }
+                        't' => {
+                            buf.push_byte('\t')
+                            i += 2
+                        }
+                        '\\' => {
+                            buf.push_byte('\\')
+                            i += 2
+                        }
+                        '"' => {
+                            buf.push_byte('"')
+                            i += 2
+                        }
+                        _ => {
+                            // Preserve unknown escapes literally without splitting UTF-8 scalars.
+                            buf.push_byte('\\')
+                            let seq = utf8_seq_len(esc)
+                            let end = if i + 1 + seq <= n { i + 1 + seq } else { n }
+                            for k in (i + 1)..end {
+                                let kb = input.byte(k)
+                                if kb == '\n' { line += 1 }
+                                buf.push_byte(kb)
+                            }
+                            i = end
+                        }
+                    }
+                    continue
+                }
+                if c == '"' {
+                    i += 1
+                    closed = true
+                    break
+                }
+                if c == '\n' {
+                    line += 1
+                }
+                if c < 0x80u8 {
+                    buf.push_byte(c)
+                    i += 1
+                } else {
+                    let seq = utf8_seq_len(c)
+                    let end = if i + seq <= n { i + seq } else { n }
+                    for k in i..end {
+                        buf.push_byte(input.byte(k))
+                    }
+                    i = end
+                }
+            }
+            if !closed {
+                fail vdf_err(start_line, "unterminated quoted string")
+            }
+            let text = try {
+                std.bytes.Bytes.into_str(move buf)?
+            } catch {
+                std.Malformed { .. } => fail vdf_err(start_line, "invalid UTF-8 in quoted string")
+            }
+            out.push(VdfTok { line: start_line, kind: .Text(move text) })
+            continue
+        }
+        // Unquoted token: ends at whitespace, `{`, `}`, `"`, `//`, or EOF.
+        let tok_line = line
+        let start = i
+        while i < n {
+            let c = input.byte(i)
+            if c == 0u8 {
+                fail vdf_err(line, "unexpected NUL byte")
+            }
+            if is_vdf_ws(c) || c == '{' || c == '}' || c == '"' {
+                break
+            }
+            if c == '/' && i + 1 < n && input.byte(i + 1) == '/' {
+                break
+            }
+            if c < 0x80u8 {
+                i += 1
+            } else {
+                let seq = utf8_seq_len(c)
+                i = if i + seq <= n { i + seq } else { n }
+            }
+        }
+        let .Some(tok_view) = safe_slice(input, start, i) else {
+            fail vdf_err(tok_line, "invalid UTF-8 boundary in token")
+        }
+        out.push(VdfTok { line: tok_line, kind: .Text(tok_view.to_owned()) })
+    }
+    out
+}
+
+priv struct OpenVdfFrame {
+    pub key: str
+    pub open_line: u64
+    pub entries: Vec<(str, VdfValue)>
+}
+
+/// Parse a Valve KeyValues text VDF document using the default depth cap (`VDF_MAX_DEPTH = 64`).
+pub fn parse_vdf(input: str) -> VdfNode fails { BundleError } {
+    parse_vdf_with_max_depth(input, VDF_MAX_DEPTH)?
+}
+
+/// Parse a Valve KeyValues text VDF document, rejecting `{ ... }` nesting deeper than `max_depth`.
+pub fn parse_vdf_with_max_depth(input: str, max_depth: u64) -> VdfNode fails { BundleError } {
+    let tokens = tokenize_vdf(input)?
+    let n = tokens.len()
+    let pos: u64 = 0
+    let cur_entries: Vec<(str, VdfValue)> = []
+    let stack: Vec<OpenVdfFrame> = []
+
+    while pos < n {
+        let tok_line = tokens[pos].line
+        match tokens[pos].kind {
+            .RBrace => {
+                let frame = try {
+                    stack.pop()?
+                } catch {
+                    NotFound { .. } => fail vdf_err(tok_line, "unexpected '}'")
+                }
+                let finished = VdfNode { entries: std.mem.take(mut cur_entries) }
+                cur_entries = frame.entries
+                cur_entries.push((frame.key, .Obj(move finished)))
+                pos += 1
+            }
+            .LBrace => {
+                fail vdf_err(tok_line, "unexpected '{' without preceding key")
+            }
+            .Text(key) => {
+                let key_owned = key.clone()
+                pos += 1
+                if pos >= n {
+                    fail vdf_err(tok_line, "missing value for key '$key_owned'")
+                }
+                let val_line = tokens[pos].line
+                match tokens[pos].kind {
+                    .LBrace => {
+                        let next_depth = stack.len() + 1
+                        if next_depth > max_depth {
+                            fail vdf_err(val_line, "nesting depth exceeds limit ($max_depth)")
+                        }
+                        let parent_entries = std.mem.take(mut cur_entries)
+                        stack.push(OpenVdfFrame {
+                            key: move key_owned
+                            open_line: val_line
+                            entries: move parent_entries
+                        })
+                        pos += 1
+                    }
+                    .Text(val) => {
+                        cur_entries.push((move key_owned, .Str(val.clone())))
+                        pos += 1
+                    }
+                    .RBrace => {
+                        fail vdf_err(val_line, "missing value for key '$key_owned' before '}'")
+                    }
+                }
+            }
+        }
+    }
+
+    if !stack.is_empty() {
+        let top = stack[stack.len() - 1]
+        fail vdf_err(top.open_line, "unclosed '{' for key '${top.key}'")
+    }
+
+    VdfNode { entries: move cur_entries }
+}
+
+// --- Serializer ---
+
+priv fn push_vdf_quoted(mut out: std.text.Builder, s: str) {
+    out.push_byte('"')
+    let n = s.len()
+    let pos: u64 = 0
+    while pos < n {
+        let run_start = pos
+        while pos < n {
+            let b = s.byte(pos)
+            if b == '"' || b == '\\' || b == '\n' || b == '\r' || b == '\t' {
+                break
+            }
+            pos += 1
+        }
+        if pos > run_start {
+            out.push_str(s[run_start..pos])
+        }
+        if pos < n {
+            match s.byte(pos) {
+                '"' => out.push_str("\\\"")
+                '\\' => out.push_str("\\\\")
+                '\n' => out.push_str("\\n")
+                '\r' => out.push_str("\\r")
+                '\t' => out.push_str("\\t")
+                _ => {}
+            }
+            pos += 1
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn push_tabs(mut out: std.text.Builder, depth: u64) {
+    for _ in 0..depth {
+        out.push_byte('\t')
+    }
+}
+
+priv fn write_vdf_node(mut out: std.text.Builder, node: VdfNode, depth: u64) {
+    for i in 0..node.entries.len() {
+        let key = node.entries[i].0
+        match node.entries[i].1 {
+            .Str(val) => {
+                push_tabs(mut out, depth)
+                push_vdf_quoted(mut out, key)
+                out.push_str("\t\t")
+                push_vdf_quoted(mut out, val)
+                out.push_byte('\n')
+            }
+            .Obj(child) => {
+                push_tabs(mut out, depth)
+                push_vdf_quoted(mut out, key)
+                out.push_byte('\n')
+                push_tabs(mut out, depth)
+                out.push_line("{")
+                write_vdf_node(mut out, child, depth + 1)
+                push_tabs(mut out, depth)
+                out.push_line("}")
+            }
+        }
+    }
+}
+
+/// Serialize a `VdfNode` back into canonical tab-indented Valve KeyValues text.
+pub fn serialize_vdf(node: VdfNode) -> str {
+    let out = std.text.Builder.new()
+    write_vdf_node(mut out, node, 0)
+    out.finish()
+}
+
+/// Serialize `node` as Valve KeyValues text.
+pub fn VdfNode.to_vdf_string(node: VdfNode) -> str {
+    serialize_vdf(node)
+}
+
+// --- Steam `libraryfolders.vdf` & `appmanifest_*.acf` decoders ---
+
+/// One entry parsed from Steam's `libraryfolders.vdf`.
+@derive(Eq)
+pub struct LibraryFolder {
+    pub index: u32
+    pub path: str
+    pub label: str = ""
+    pub content_id: str = ""
+    pub app_ids: Vec<str> = []
+}
+
+/// Parse Steam's `libraryfolders.vdf` (supporting both modern object entries with `path`
+/// and legacy string entries `"1" "/path"`), returning entries sorted by `index`.
+pub fn parse_library_folders(input: str) -> Vec<LibraryFolder> fails { BundleError } {
+    let root = parse_vdf(input)?
+    let .Some(lf) = root.get_obj("libraryfolders") else {
+        fail vdf_err(0, "missing 'libraryfolders' root object")
+    }
+    let out: Vec<LibraryFolder> = []
+    for i in 0..lf.entries.len() {
+        let key = lf.entries[i].0
+        let .Some(idx) = port_manifest.parse_u32_strict(key) else {
+            continue
+        }
+        match lf.entries[i].1 {
+            .Str(raw_path) => {
+                if raw_path.is_empty() {
+                    fail vdf_err(0, "library folder '$key' has empty path")
+                }
+                out.push(LibraryFolder { index: idx, path: raw_path.clone() })
+            }
+            .Obj(sub) => {
+                let .Some(p_view) = sub.get_str("path") else {
+                    fail vdf_err(0, "library folder '$key' is missing 'path'")
+                }
+                if p_view.is_empty() {
+                    fail vdf_err(0, "library folder '$key' has empty 'path'")
+                }
+                let label = match sub.get_str("label") {
+                    .Some(v) => v.to_owned()
+                    .None => ""
+                }
+                let content_id = match sub.get_str("contentid") {
+                    .Some(v) => v.to_owned()
+                    .None => ""
+                }
+                let app_ids: Vec<str> = []
+                if sub.get_obj("apps") is .Some(apps_node) {
+                    for j in 0..apps_node.entries.len() {
+                        app_ids.push(apps_node.entries[j].0.clone())
+                    }
+                    app_ids.sort()
+                }
+                out.push(LibraryFolder {
+                    index: idx
+                    path: p_view.to_owned()
+                    label
+                    content_id
+                    app_ids
+                })
+            }
+        }
+    }
+    out.sort_by { a, b =>
+        if a.index < b.index {
+            .Less
+        } else if a.index > b.index {
+            .Greater
+        } else {
+            std.text.cmp(a.path, b.path)
+        }
+    }
+    out
+}
+
+/// Parsed fields of a Steam `appmanifest_<appid>.acf` file.
+@derive(Eq)
+pub struct AppManifest {
+    pub app_id: str
+    pub name: str
+    pub install_dir: str
+    pub size_on_disk: u64 = 0
+    pub build_id: str = ""
+    pub state_flags: u64 = 0
+    pub launcher_path: str = ""
+}
+
+priv fn parse_optional_u64_field(node: VdfNode, key: str) -> u64 fails { BundleError } {
+    match node.get_str(key) {
+        .None => 0
+        .Some(v) => {
+            let trimmed = std.text.trim_view(v)
+            if trimmed.is_empty() { return 0 }
+            let .Some(parsed) = port_manifest.parse_u64_strict(trimmed) else {
+                fail vdf_err(0, "field '$key' is not a valid unsigned integer: '$v'")
+            }
+            parsed
+        }
+    }
+}
+
+/// Parse a Steam `appmanifest_<appid>.acf` document.
+/// Validates `appid` is numeric, `installdir` is non-empty and free of path traversal
+/// (`..` components, leading separators, Windows drive prefixes, or NUL bytes).
+pub fn parse_app_manifest(input: str) -> AppManifest fails { BundleError } {
+    let root = parse_vdf(input)?
+    let .Some(state) = root.get_obj("AppState") else {
+        fail vdf_err(0, "missing 'AppState' root object")
+    }
+    let .Some(app_id_view) = state.get_str("appid") else {
+        fail vdf_err(0, "AppState missing required 'appid'")
+    }
+    let app_id = std.text.trim_view(app_id_view).to_owned()
+    if !port_manifest.is_ascii_digits(app_id) {
+        fail vdf_err(0, "AppState 'appid' must be non-empty ASCII digits: '$app_id'")
+    }
+    let .Some(name_view) = state.get_str("name") else {
+        fail vdf_err(0, "AppState missing required 'name'")
+    }
+    let .Some(install_view) = state.get_str("installdir") else {
+        fail vdf_err(0, "AppState missing required 'installdir'")
+    }
+    let install_raw = install_view.to_owned()
+    let install_dir = validate_safe_relative_path(install_raw)?
+    let size_on_disk = parse_optional_u64_field(state, "SizeOnDisk")?
+    let state_flags = parse_optional_u64_field(state, "StateFlags")?
+    let build_id = match state.get_str("buildid") {
+        .Some(v) => v.to_owned()
+        .None => ""
+    }
+    let launcher_path = match state.get_str("LauncherPath") {
+        .Some(v) => v.to_owned()
+        .None => ""
+    }
+    AppManifest {
+        app_id
+        name: name_view.to_owned()
+        install_dir
+        size_on_disk
+        build_id
+        state_flags
+        launcher_path
+    }
+}

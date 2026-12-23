@@ -1,0 +1,843 @@
+/// Pure macOS and iOS `.app` bundle layout, `Info.plist`/entitlements rendering
+/// (via `factory_doctor.plist_xml`), identifier sanitization, `BundlePlan` assembly,
+/// signing `CommandSpec` builders, and Mach-O dylib install-name rewrite planning.
+///
+/// Never spawns `install_name_tool` or `codesign`; all external mutations are returned
+/// as pure `CommandSpec` records for a higher-level CLI layer to execute.
+///
+/// Spec-first improvements over `crates/port-factory/src/bundle_common.rs` and
+/// `macos_bundle.rs`:
+/// - `render_info_plist` and `render_entitlements_plist` serialize through
+///   `factory_doctor.plist_xml.PlistValue.to_xml_string`, escaping every key and value
+///   (including `CFBundleIdentifier` and `LSMinimumSystemVersion`) and rejecting illegal
+///   XML 1.0 control characters, guaranteeing exact round-trip parsing.
+/// - `extract_plist_string` parses the XML plist AST instead of scanning raw substrings
+///   (avoiding cross-tag skips and properly unescaping XML entities).
+/// - `classify_dylib_path` rejects `..` traversal inside `/usr/lib/` or `/System/Library/`
+///   prefixes (classifying `/usr/lib/../opt/foo.dylib` as `External`).
+namespace factory_bundle
+
+/// Standard 8-byte `Contents/PkgInfo` payload for Apple application bundles.
+pub const PKG_INFO_BYTES: [u8; 8] = b"APPL????"
+
+/// Default macOS deployment target matching `dxil-metal::compiler::DEFAULT_MIN_MACOS`.
+pub const DEFAULT_MIN_MACOS: str = "27.0.0"
+
+/// Default iOS / iOS Simulator deployment target.
+pub const DEFAULT_MIN_IOS: str = "26.0"
+
+/// Hardened Runtime entitlement permitting `MAP_JIT` executable pages.
+pub const ENTITLEMENT_ALLOW_JIT: str = "com.apple.security.cs.allow-jit"
+
+/// Hardened Runtime entitlement disabling library validation (only when explicitly opted in).
+pub const ENTITLEMENT_DISABLE_LIBRARY_VALIDATION: str = "com.apple.security.cs.disable-library-validation"
+
+/// Default bundle-ID reverse-DNS prefix.
+pub const DEFAULT_BUNDLE_ID_PREFIX: str = "com.portfactory"
+
+// --- Sanitizers & identifiers ---
+
+/// Sanitize a display title for safe use as a `.app` directory or filename stem
+/// (ASCII alphanumeric, space, `-`, `_`, trimmed; falls back to `"ConvertedApp"`).
+pub fn sanitize_app_name(name: str) -> str {
+    let b = std.text.Builder.with_capacity(name.len())
+    for i in 0..name.len() {
+        let ch = name.byte(i)
+        if ch < 128u8 && (std.text.is_ascii_alnum(ch) || ch == ' ' || ch == '-' || ch == '_') {
+            b.push_byte(ch)
+        }
+    }
+    let clean = std.text.trim_view(b.finish()).to_owned()
+    if clean.is_empty() || clean == "." || clean == ".." {
+        "ConvertedApp"
+    } else {
+        clean
+    }
+}
+
+priv fn sanitize_id_label(raw: str) -> str {
+    let b = std.text.Builder.with_capacity(raw.len())
+    let prev_dash = false
+    for i in 0..raw.len() {
+        let ch = raw.byte(i)
+        if std.text.is_ascii_alnum(ch) {
+            let lo = factory_doctor.ascii_lower_byte(ch)
+            if lo < 128u8 {
+                b.push_byte(lo)
+            }
+            prev_dash = false
+        } else if !prev_dash && !b.is_empty() {
+            b.push_byte('-')
+            prev_dash = true
+        }
+    }
+    let s = b.finish()
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '-' {
+        end -= 1
+    }
+    if end == 0 { "" } else { s[0..end].clone() }
+}
+
+/// Sanitize an arbitrary string into a valid lowercase reverse-DNS `CFBundleIdentifier`
+/// (dot-separated non-empty `[a-z0-9-]` labels, no leading/trailing `.` or `-`, at least
+/// two labels; prefixes `com.portfactory.` when `raw` produces only one label).
+pub fn sanitize_bundle_id(raw: str) -> str {
+    let parts = raw.split(".")
+    let labels: Vec<str> = []
+    for part in parts {
+        let cleaned = sanitize_id_label(part)
+        if !cleaned.is_empty() {
+            labels.push(move cleaned)
+        }
+    }
+    if labels.is_empty() {
+        return "$DEFAULT_BUNDLE_ID_PREFIX.app"
+    }
+    if labels.len() == 1 {
+        return "$DEFAULT_BUNDLE_ID_PREFIX.${labels[0]}"
+    }
+    std.text.join(labels, ".")
+}
+
+/// Build a canonical `com.portfactory.<store>.<id>` identifier matching `build_plan.rs`.
+pub fn build_bundle_identifier(store: Option<str>, id: Option<str>, fallback: str) -> str {
+    let store_clean = match store {
+        .Some(s) => sanitize_id_label(s)
+        .None => ""
+    }
+    let id_clean = match id {
+        .Some(s) => sanitize_id_label(s)
+        .None => ""
+    }
+    let store_seg = if store_clean.is_empty() { "standalone" } else { store_clean }
+    let id_seg = if id_clean.is_empty() || id_clean == "custom" {
+        let fb = sanitize_id_label(fallback)
+        if fb.is_empty() { "app" } else { fb }
+    } else {
+        id_clean
+    }
+    "$DEFAULT_BUNDLE_ID_PREFIX.$store_seg.$id_seg"
+}
+
+/// True iff `id` is a syntactically valid Apple `CFBundleIdentifier` (`[A-Za-z0-9.-]`,
+/// at least two non-empty dot-separated labels, no `..`, no leading/trailing `.`).
+pub fn is_valid_bundle_id(id: str) -> bool {
+    if id.is_empty() || factory_doctor.contains_nul(id) { return false }
+    if id.byte(0) == '.' || id.byte(id.len() - 1) == '.' { return false }
+    let dots: u64 = 0
+    let prev_dot = false
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if b == '.' {
+            if prev_dot { return false }
+            prev_dot = true
+            dots += 1
+        } else if std.text.is_ascii_alnum(b) || b == '-' {
+            prev_dot = false
+        } else {
+            return false
+        }
+    }
+    dots >= 1
+}
+
+// --- `Info.plist` & entitlements rendering (reusing `factory_doctor.plist_xml`) ---
+
+/// Configuration used to render a macOS or iOS `Info.plist` XML 1.0 document.
+pub struct InfoPlistConfig {
+    pub platform: Platform = .MacOs
+    pub display_name: str
+    pub executable: str
+    pub bundle_id: str
+    pub version: str = "1"
+    pub short_version: str = "1.0"
+    /// Empty uses `DEFAULT_MIN_MACOS` on macOS or `DEFAULT_MIN_IOS` on iOS/iOS Simulator.
+    pub min_os_version: str = ""
+    pub icon_file: str = "AppIcon"
+    pub category: str = "public.app-category.games"
+    pub development_region: str = "en"
+    pub removable_volumes_usage: Option<str> = .None
+    pub high_resolution_capable: bool = true
+    pub static_aot_modules: Option<u64> = .None
+    pub extra_strings: Vec<(str, str)> = []
+}
+
+priv fn plist_str_array(items: [str]) -> factory_doctor.plist_xml.PlistValue {
+    let out: Vec<factory_doctor.plist_xml.PlistValue> = Vec.with_capacity(items.len())
+    for item in items {
+        out.push(.String(item.clone()))
+    }
+    .Array(move out)
+}
+
+/// Build the `PlistDict` for `cfg` after validating required fields.
+pub fn build_info_plist_dict(cfg: InfoPlistConfig) -> factory_doctor.plist_xml.PlistDict fails { BundleError } {
+    if std.text.trim_view(cfg.display_name).is_empty() {
+        fail BundleError.InvalidConfig { message: "InfoPlistConfig.display_name must not be empty" }
+    }
+    validate_safe_single_name(cfg.executable)?
+    if !is_valid_bundle_id(cfg.bundle_id) {
+        fail BundleError.InvalidConfig { message: "invalid CFBundleIdentifier '${cfg.bundle_id}'" }
+    }
+
+    let version = normalize_bundle_version(cfg.version)
+    let short_ver = if std.text.trim_view(cfg.short_version).is_empty() { "1.0" } else { cfg.short_version.clone() }
+    let min_os = if !std.text.trim_view(cfg.min_os_version).is_empty() {
+        std.text.trim_view(cfg.min_os_version).to_owned()
+    } else if cfg.platform.is_ios_family() {
+        DEFAULT_MIN_IOS
+    } else {
+        DEFAULT_MIN_MACOS
+    }
+    let dev_region = if cfg.development_region.is_empty() { "en" } else { cfg.development_region.clone() }
+
+    let d = factory_doctor.plist_xml.PlistDict.new()
+    d.insert("CFBundleDevelopmentRegion", .String(dev_region))
+    d.insert("CFBundleDisplayName", .String(cfg.display_name.clone()))
+    d.insert("CFBundleExecutable", .String(cfg.executable.clone()))
+    d.insert("CFBundleIdentifier", .String(cfg.bundle_id.clone()))
+    d.insert("CFBundleInfoDictionaryVersion", .String("6.0"))
+    d.insert("CFBundleName", .String(cfg.display_name.clone()))
+    d.insert("CFBundlePackageType", .String("APPL"))
+    d.insert("CFBundleShortVersionString", .String(short_ver))
+    d.insert("CFBundleVersion", .String(version))
+
+    if cfg.platform.is_ios_family() {
+        let is_device = cfg.platform is .IOs
+        let supported = if is_device { ["iPhoneOS"] } else { ["iPhoneSimulator"] }
+        let dt_plat = if is_device { "iphoneos" } else { "iphonesimulator" }
+        d.insert("CFBundleSupportedPlatforms", plist_str_array(supported))
+        d.insert("DTPlatformName", .String(dt_plat))
+        d.insert("LSRequiresIPhoneOS", .Boolean(true))
+        d.insert("MinimumOSVersion", .String(min_os))
+
+        let families: Vec<factory_doctor.plist_xml.PlistValue> = [.Integer(1i64), .Integer(2i64)]
+        d.insert("UIDeviceFamily", .Array(move families))
+        d.insert("UIRequiredDeviceCapabilities", plist_str_array(["arm64", "metal"]))
+        d.insert("UILaunchScreen", .Dictionary(factory_doctor.plist_xml.PlistDict.new()))
+
+        let scene_cfg = factory_doctor.plist_xml.PlistDict.new()
+        scene_cfg.insert("UISceneConfigurationName", .String("Default Configuration"))
+        let scene_list: Vec<factory_doctor.plist_xml.PlistValue> = [.Dictionary(move scene_cfg)]
+        let scene_roles = factory_doctor.plist_xml.PlistDict.new()
+        scene_roles.insert("UIWindowSceneSessionRoleApplication", .Array(move scene_list))
+        let scene_manifest = factory_doctor.plist_xml.PlistDict.new()
+        scene_manifest.insert("UIApplicationSupportsMultipleScenes", .Boolean(false))
+        scene_manifest.insert("UISceneConfigurations", .Dictionary(move scene_roles))
+        d.insert("UIApplicationSceneManifest", .Dictionary(move scene_manifest))
+
+        d.insert("UIStatusBarHidden", .Boolean(true))
+        d.insert("UIViewControllerBasedStatusBarAppearance", .Boolean(true))
+        d.insert("UIApplicationSupportsIndirectInputEvents", .Boolean(true))
+        d.insert("GCSupportsControllerUserInteraction", .Boolean(true))
+        d.insert("LSSupportsGameMode", .Boolean(true))
+        d.insert("GCSupportsGameMode", .Boolean(true))
+        d.insert("CADisableMinimumFrameDurationOnPhone", .Boolean(true))
+        d.insert("UISupportedInterfaceOrientations", plist_str_array([
+            "UIInterfaceOrientationLandscapeLeft",
+            "UIInterfaceOrientationLandscapeRight",
+        ]))
+        d.insert("UISupportedInterfaceOrientations~ipad", plist_str_array([
+            "UIInterfaceOrientationPortrait",
+            "UIInterfaceOrientationPortraitUpsideDown",
+            "UIInterfaceOrientationLandscapeLeft",
+            "UIInterfaceOrientationLandscapeRight",
+        ]))
+    } else {
+        if !cfg.icon_file.is_empty() {
+            d.insert("CFBundleIconFile", .String(cfg.icon_file.clone()))
+        }
+        if !cfg.category.is_empty() {
+            d.insert("LSApplicationCategoryType", .String(cfg.category.clone()))
+        }
+        d.insert("LSMinimumSystemVersion", .String(min_os))
+        d.insert("NSHighResolutionCapable", .Boolean(cfg.high_resolution_capable))
+        let usage = match cfg.removable_volumes_usage {
+            .Some(u) => u.clone()
+            .None => "${cfg.display_name} needs access to the external drive where the app bundle and application files are stored in order to load assets, shaders, and precompiled code."
+        }
+        d.insert("NSRemovableVolumesUsageDescription", .String(move usage))
+    }
+
+    if cfg.static_aot_modules is .Some(count) {
+        d.insert(STATIC_AOT_PLIST_KEY.clone(), .String("$count"))
+    }
+    for pair in cfg.extra_strings {
+        d.insert(pair.0.clone(), .String(pair.1.clone()))
+    }
+    d
+}
+
+/// Render a strict XML 1.0 `Info.plist` for macOS, iOS, or iOS Simulator.
+pub fn render_info_plist(cfg: InfoPlistConfig) -> str fails { BundleError } {
+    let dict = build_info_plist_dict(cfg)?
+    let val = factory_doctor.plist_xml.PlistValue.Dictionary(move dict)
+    try {
+        val.to_xml_string()?
+    } catch {
+        e => fail map_doctor_err_plist(e)
+    }
+}
+
+/// Configuration for rendering an Apple entitlements XML 1.0 plist.
+pub struct EntitlementsConfig {
+    pub allow_jit: bool = true
+    pub disable_library_validation: bool = false
+    pub extra_bools: Vec<(str, bool)> = []
+    pub extra_strings: Vec<(str, str)> = []
+}
+
+/// Render a strict XML 1.0 entitlements plist via `factory_doctor.plist_xml`.
+pub fn render_entitlements_plist(cfg: EntitlementsConfig) -> str fails { BundleError } {
+    let d = factory_doctor.plist_xml.PlistDict.new()
+    if cfg.allow_jit {
+        d.insert(ENTITLEMENT_ALLOW_JIT.clone(), .Boolean(true))
+    }
+    if cfg.disable_library_validation {
+        d.insert(ENTITLEMENT_DISABLE_LIBRARY_VALIDATION.clone(), .Boolean(true))
+    }
+    for pair in cfg.extra_bools {
+        d.insert(pair.0.clone(), .Boolean(pair.1))
+    }
+    for pair in cfg.extra_strings {
+        d.insert(pair.0.clone(), .String(pair.1.clone()))
+    }
+    let val = factory_doctor.plist_xml.PlistValue.Dictionary(move d)
+    try {
+        val.to_xml_string()?
+    } catch {
+        e => fail map_doctor_err_plist(e)
+    }
+}
+
+/// Parse an XML plist strictly and return the top-level string value for `key`, if present.
+pub fn extract_plist_string(plist_xml: str, key: str) -> Option<str> {
+    let .Ok(val) = (try factory_doctor.plist_xml.parse_xml(plist_xml)) else { return .None }
+    let .Some(dict) = val.as_dict() else { return .None }
+    let .Some(entry) = dict.get(key) else { return .None }
+    match entry.as_str() {
+        .Some(s) => .Some(s.to_owned())
+        .None => .None
+    }
+}
+
+/// Broad or unused macOS TCC privacy keys rejected by `audit_info_plist_privacy_keys`.
+pub const FORBIDDEN_PLIST_PRIVACY_KEYS: [str; 13] = [
+    "NSSystemAdministrationUsageDescription",
+    "NSAppleEventsUsageDescription",
+    "NSAppDataUsageDescription",
+    "NSCameraUsageDescription",
+    "NSMicrophoneUsageDescription",
+    "NSDocumentsFolderUsageDescription",
+    "NSDesktopFolderUsageDescription",
+    "NSDownloadsFolderUsageDescription",
+    "NSContactsUsageDescription",
+    "NSCalendarsUsageDescription",
+    "NSRemindersUsageDescription",
+    "NSPhotoLibraryUsageDescription",
+    "NSLocationUsageDescription",
+]
+
+priv fn is_forbidden_privacy_key(key: str) -> bool {
+    if key == "NSLocationAlwaysUsageDescription"
+        || key == "NSLocationWhenInUseUsageDescription"
+        || key == "NSLocationAlwaysAndWhenInUseUsageDescription"
+    {
+        return true
+    }
+    for forbidden in FORBIDDEN_PLIST_PRIVACY_KEYS {
+        if key == forbidden { return true }
+    }
+    false
+}
+
+/// Audit a parsed macOS `Info.plist` dictionary for privacy usage-description hygiene.
+pub fn audit_info_plist_privacy_keys(dict: factory_doctor.plist_xml.PlistDict) -> Vec<str> {
+    let issues: Vec<str> = []
+    match dict.get("NSRemovableVolumesUsageDescription") {
+        .None => issues.push("missing NSRemovableVolumesUsageDescription in Contents/Info.plist")
+        .Some(v) => match v.as_str() {
+            .None => issues.push("NSRemovableVolumesUsageDescription must be a <string>")
+            .Some(desc) => {
+                let trimmed = std.text.trim_view(desc).to_owned()
+                let lower = port_manifest.to_ascii_lower(trimmed)
+                let is_placeholder = trimmed.len() < 12
+                    || lower == "todo"
+                    || lower == "tbd"
+                    || lower == "fixme"
+                    || lower == "placeholder"
+                    || lower == "example"
+                    || lower == "..."
+                    || lower.starts_with("todo:")
+                    || lower.contains("placeholder")
+                if is_placeholder {
+                    issues.push("NSRemovableVolumesUsageDescription is empty or placeholder")
+                }
+            }
+        }
+    }
+    let forbidden: Vec<str> = []
+    for i in 0..dict.entries.len() {
+        let k = dict.entries[i].0
+        if is_forbidden_privacy_key(k) {
+            forbidden.push(k.clone())
+        }
+    }
+    if !forbidden.is_empty() {
+        forbidden.sort()
+        factory_doctor.dedup_sorted_strs(mut forbidden)
+        issues.push("forbidden broad/unused privacy plist key(s): ${std.text.join(forbidden, ", ")}")
+    }
+    issues
+}
+
+// --- Signing options & `codesign` `CommandSpec` builders ---
+
+/// Pure code-signing configuration for macOS/iOS bundles (`"-"` denotes ad-hoc signing).
+@derive(Eq)
+pub struct SignOptions {
+    pub identity: str
+    pub hardened_runtime: bool
+    pub timestamp: bool
+}
+
+/// Derive honest signing flags from a resolved signing identity (matching `MacOsSignOptions`).
+pub fn SignOptions.for_identity(identity: str) -> SignOptions {
+    let trimmed = std.text.trim_view(identity)
+    let is_adhoc = trimmed.is_empty() || trimmed == "-"
+    let is_dev_id = !is_adhoc && trimmed.contains("Developer ID")
+    SignOptions {
+        identity: if is_adhoc { "-" } else { trimmed.to_owned() }
+        hardened_runtime: !is_adhoc
+        timestamp: is_dev_id
+    }
+}
+
+/// True iff `opts` selects ad-hoc signing (`"-"`).
+pub fn SignOptions.is_ad_hoc(opts: SignOptions) -> bool {
+    opts.identity == "-"
+}
+
+/// Build a pure `codesign` `CommandSpec` for `target` without executing it.
+pub fn codesign_command(
+    target: str,
+    opts: SignOptions,
+    entitlements_path: Option<str>,
+    is_executable: bool,
+) -> CommandSpec {
+    let args: Vec<str> = ["--force", "--sign", opts.identity.clone()]
+    if is_executable && opts.hardened_runtime {
+        args.push("--options")
+        args.push("runtime")
+    }
+    if opts.timestamp {
+        args.push("--timestamp")
+    }
+    if is_executable {
+        if entitlements_path is .Some(ent) && !ent.is_empty() {
+            args.push("--entitlements")
+            args.push(ent.clone())
+        }
+    }
+    args.push(target.clone())
+    CommandSpec.new("codesign", move args)
+}
+
+/// Build a pure `codesign --verify --deep --strict <target>` `CommandSpec`.
+pub fn codesign_verify_command(target: str) -> CommandSpec {
+    CommandSpec.new("codesign", ["--verify", "--deep", "--strict", target.clone()])
+}
+
+// --- Bundle layout, dylib rewrite planner, and `BundlePlan` ---
+
+/// Canonical paths inside a macOS (`Contents/{MacOS,Frameworks,Resources,...}`) or
+/// flat iOS (`<Name>.app/{<bin>,Frameworks,Info.plist}`) application bundle.
+@derive(Eq)
+pub struct BundleLayout {
+    pub platform: Platform
+    pub app_root: str
+    pub contents_dir: str
+    pub executable_dir: str
+    pub executable_name: str
+    pub executable_path: str
+    pub frameworks_dir: str
+    pub resources_dir: str
+    pub info_plist_path: str
+    pub pkg_info_path: Option<str>
+}
+
+/// Compute the `BundleLayout` for `app_root`, `executable_name`, and `platform`.
+pub fn BundleLayout.for_app(
+    app_root: str,
+    executable_name: str,
+    platform: Platform,
+) -> BundleLayout fails { BundleError } {
+    if app_root.is_empty() || factory_doctor.contains_nul(app_root) {
+        fail BundleError.InvalidPath { path: app_root.clone(), reason: "app_root is empty or contains NUL" }
+    }
+    validate_safe_single_name(executable_name)?
+    let root = strip_trailing_slashes(app_root)
+    if platform.is_ios_family() {
+        BundleLayout {
+            platform
+            app_root: root.clone()
+            contents_dir: root.clone()
+            executable_dir: root.clone()
+            executable_name: executable_name.clone()
+            executable_path: std.path.join(root, executable_name)
+            frameworks_dir: std.path.join(root, "Frameworks")
+            resources_dir: root.clone()
+            info_plist_path: std.path.join(root, "Info.plist")
+            pkg_info_path: .None
+        }
+    } else {
+        let contents = std.path.join(root, "Contents")
+        let macos = std.path.join(contents, "MacOS")
+        let frameworks = std.path.join(contents, "Frameworks")
+        let resources = std.path.join(contents, "Resources")
+        BundleLayout {
+            platform
+            app_root: root
+            contents_dir: contents.clone()
+            executable_dir: macos.clone()
+            executable_name: executable_name.clone()
+            executable_path: std.path.join(macos, executable_name)
+            frameworks_dir: frameworks
+            resources_dir: resources
+            info_plist_path: std.path.join(contents, "Info.plist")
+            pkg_info_path: .Some(std.path.join(contents, "PkgInfo"))
+        }
+    }
+}
+
+/// Required directories for `layout` (in parent-before-child creation order).
+pub fn BundleLayout.required_dirs(layout: BundleLayout) -> Vec<str> {
+    if layout.platform.is_ios_family() {
+        [layout.app_root.clone(), layout.frameworks_dir.clone()]
+    } else {
+        [
+            layout.app_root.clone(),
+            layout.contents_dir.clone(),
+            layout.executable_dir.clone(),
+            layout.frameworks_dir.clone(),
+            layout.resources_dir.clone(),
+        ]
+    }
+}
+
+/// Required generated metadata files for `layout`.
+pub fn BundleLayout.required_files(layout: BundleLayout) -> Vec<str> {
+    let out: Vec<str> = [layout.info_plist_path.clone()]
+    if layout.pkg_info_path is .Some(pkg) {
+        out.push(pkg.clone())
+    }
+    out
+}
+
+/// Expected `@executable_path`-relative `LC_RPATH` pointing at the bundle's `Frameworks/` dir.
+pub fn expected_frameworks_rpath(platform: Platform) -> str {
+    if platform.is_ios_family() {
+        "@executable_path/Frameworks"
+    } else {
+        "@executable_path/../Frameworks"
+    }
+}
+
+/// Pure file-copy operation inside a `BundlePlan`.
+@derive(Eq)
+pub struct CopySpec {
+    pub src: str
+    pub dst: str
+    pub executable: bool = false
+}
+
+/// Pure symlink creation operation inside a `BundlePlan`.
+@derive(Eq)
+pub struct SymlinkSpec {
+    pub target: str
+    pub link_path: str
+}
+
+/// Pure generated-file payload inside a `BundlePlan`.
+@derive(Eq)
+pub struct GeneratedFile {
+    pub path: str
+    pub bytes: Vec<u8>
+}
+
+/// Classification of a Mach-O `LC_LOAD*_DYLIB` path for bundle portability.
+@derive(Copy, Eq, Hash, Show)
+pub enum DylibClassification {
+    /// Apple OS library under `/usr/lib/` or `/System/Library/` (no `..` traversal).
+    System
+    /// Already bundle/loader-relative (`@rpath/`, `@executable_path/`, `@loader_path/`).
+    Relative
+    /// Stray absolute (e.g. Homebrew `/opt/homebrew/...`), traversal, or bare relative path.
+    External
+}
+
+/// Classify a dylib install name.
+pub fn classify_dylib_path(path: str) -> DylibClassification {
+    if (path.starts_with("/usr/lib/") || path.starts_with("/System/Library/"))
+        && !has_traversal_component(path)
+    {
+        return .System
+    }
+    if path.starts_with("@rpath/")
+        || path.starts_with("@executable_path/")
+        || path.starts_with("@loader_path/")
+    {
+        return .Relative
+    }
+    .External
+}
+
+/// One planned `install_name_tool -change` rewrite for an external dylib dependency.
+@derive(Eq)
+pub struct DylibRewriteEntry {
+    pub old_name: str
+    pub new_name: str
+    pub stage_src: Option<str>
+    pub stage_dst: str
+    pub kind: DylibKind
+}
+
+/// Complete install-name rewrite plan for one staged Mach-O binary or dylib.
+@derive(Eq)
+pub struct DylibRewritePlan {
+    pub target_binary: str
+    pub new_id: Option<str>
+    pub rewrites: Vec<DylibRewriteEntry> = []
+    pub copies: Vec<CopySpec> = []
+    pub commands: Vec<CommandSpec> = []
+}
+
+/// Inspect `macho`'s `LC_ID_DYLIB` and `LC_LOAD*_DYLIB` entries and produce the pure
+/// `CopySpec` + `install_name_tool` `CommandSpec` plan to stage external dependencies into
+/// `layout.frameworks_dir` and rewrite their references.
+pub fn plan_dylib_rewrites(
+    target_binary: str,
+    macho: MachoInfo,
+    layout: BundleLayout,
+    is_dylib_in_frameworks: bool,
+) -> DylibRewritePlan fails { BundleError } {
+    let target_base = basename_view(target_binary).to_owned()
+    validate_safe_single_name(target_base)?
+
+    let new_id: Option<str> = .None
+    let tool_args: Vec<str> = []
+    if is_dylib_in_frameworks {
+        let desired_id = "@rpath/$target_base"
+        let matches = match macho.id_dylib {
+            .Some(cur) => cur == desired_id
+            .None => false
+        }
+        if !matches {
+            tool_args.push("-id")
+            tool_args.push(desired_id.clone())
+            new_id = .Some(move desired_id)
+        }
+    }
+
+    let rewrites: Vec<DylibRewriteEntry> = []
+    let copies: Vec<CopySpec> = []
+    let seen_deps: Set<str> = Set.new()
+    let seen_copies: Set<str> = Set.new()
+    let added_rpath_dep = false
+
+    for dep in macho.dylib_commands {
+        if dep.kind is .Id { continue }
+        if !seen_deps.insert(dep.name.clone()) { continue }
+        match classify_dylib_path(dep.name) {
+            .System => {}
+            .Relative => {}
+            .External => {
+                let dep_base = basename_view(dep.name).to_owned()
+                if !is_safe_single_name(dep_base) {
+                    fail BundleError.InvalidPath {
+                        path: dep.name.clone()
+                        reason: "cannot derive safe dylib filename"
+                    }
+                }
+                let stage_dst = std.path.join(layout.frameworks_dir, dep_base)
+                let new_name = if is_dylib_in_frameworks {
+                    "@loader_path/$dep_base"
+                } else {
+                    added_rpath_dep = true
+                    "@rpath/$dep_base"
+                }
+                let stage_src: Option<str> = if dep.name.starts_with("/") {
+                    if dep.name != stage_dst && seen_copies.insert(stage_dst.clone()) {
+                        copies.push(CopySpec {
+                            src: dep.name.clone()
+                            dst: stage_dst.clone()
+                            executable: true
+                        })
+                    }
+                    .Some(dep.name.clone())
+                } else {
+                    .None
+                }
+                tool_args.push("-change")
+                tool_args.push(dep.name.clone())
+                tool_args.push(new_name.clone())
+                rewrites.push(DylibRewriteEntry {
+                    old_name: dep.name.clone()
+                    new_name
+                    stage_src
+                    stage_dst
+                    kind: dep.kind
+                })
+            }
+        }
+    }
+
+    let commands: Vec<CommandSpec> = []
+    if !tool_args.is_empty() {
+        tool_args.push(target_binary.clone())
+        commands.push(CommandSpec.new("install_name_tool", move tool_args))
+    }
+
+    if !is_dylib_in_frameworks && added_rpath_dep {
+        let wanted_rpath = expected_frameworks_rpath(layout.platform)
+        if !macho.rpaths.contains(wanted_rpath) {
+            commands.push(CommandSpec.new("install_name_tool", ["-add_rpath", wanted_rpath, target_binary.clone()]))
+        }
+    }
+
+    DylibRewritePlan {
+        target_binary: target_binary.clone()
+        new_id
+        rewrites
+        copies
+        commands
+    }
+}
+
+/// Declarative input describing a macOS or iOS `.app` bundle to assemble.
+pub struct BundlePlanInput {
+    pub output_dir: str
+    pub executable_src: str
+    pub info: InfoPlistConfig
+    /// Optional explicit `.app` directory stem (defaults to `sanitize_app_name(info.display_name)`).
+    pub app_name: Option<str> = .None
+    pub sign: Option<SignOptions> = .None
+    pub entitlements_path: Option<str> = .None
+    pub extra_copies: Vec<CopySpec> = []
+    pub extra_symlinks: Vec<SymlinkSpec> = []
+    pub dylib_rewrites: Vec<DylibRewritePlan> = []
+    pub include_pkg_info: bool = true
+}
+
+/// Complete, pure assembly plan for a `.app` bundle (no filesystem or process side effects).
+@derive(Eq)
+pub struct BundlePlan {
+    pub layout: BundleLayout
+    pub directories: Vec<str> = []
+    pub copies: Vec<CopySpec> = []
+    pub symlinks: Vec<SymlinkSpec> = []
+    pub generated_files: Vec<GeneratedFile> = []
+    pub commands: Vec<CommandSpec> = []
+}
+
+/// Build a `BundlePlan` including layout directories, executable & staged dylib copies,
+/// generated `Info.plist` (and `PkgInfo` on macOS), `install_name_tool` commands, and
+/// inside-out `codesign` commands (staged frameworks first without entitlements, then the
+/// outer `.app` bundle once — never double-signing `CFBundleExecutable`).
+pub fn plan_bundle(input: BundlePlanInput) -> BundlePlan fails { BundleError } {
+    if input.output_dir.is_empty() || factory_doctor.contains_nul(input.output_dir) {
+        fail BundleError.InvalidPath { path: input.output_dir.clone(), reason: "output_dir is empty or contains NUL" }
+    }
+    if input.executable_src.is_empty() || factory_doctor.contains_nul(input.executable_src) {
+        fail BundleError.InvalidPath { path: input.executable_src.clone(), reason: "executable_src is empty or contains NUL" }
+    }
+    let stem = match input.app_name {
+        .Some(custom) => sanitize_app_name(custom)
+        .None => sanitize_app_name(input.info.display_name)
+    }
+    let app_root = std.path.join(input.output_dir, "$stem.app")
+    let layout = BundleLayout.for_app(app_root, input.info.executable, input.info.platform)?
+    let plist_xml = render_info_plist(input.info)?
+
+    let directories = layout.required_dirs()
+    let copies: Vec<CopySpec> = [
+        CopySpec {
+            src: input.executable_src.clone()
+            dst: layout.executable_path.clone()
+            executable: true
+        }
+    ]
+    let seen_dst: Set<str> = Set.new()
+    let _ = seen_dst.insert(layout.executable_path.clone())
+    let framework_targets: Vec<str> = []
+
+    for plan in input.dylib_rewrites {
+        for c in plan.copies {
+            if seen_dst.insert(c.dst.clone()) {
+                if is_path_within(layout.frameworks_dir, c.dst) && c.dst != layout.frameworks_dir {
+                    framework_targets.push(c.dst.clone())
+                }
+                copies.push(CopySpec { src: c.src.clone(), dst: c.dst.clone(), executable: c.executable })
+            }
+        }
+    }
+    for c in input.extra_copies {
+        if seen_dst.insert(c.dst.clone()) {
+            if is_path_within(layout.frameworks_dir, c.dst) && c.dst != layout.frameworks_dir {
+                framework_targets.push(c.dst.clone())
+            }
+            copies.push(CopySpec { src: c.src.clone(), dst: c.dst.clone(), executable: c.executable })
+        }
+    }
+
+    let symlinks: Vec<SymlinkSpec> = []
+    for s in input.extra_symlinks {
+        symlinks.push(SymlinkSpec { target: s.target.clone(), link_path: s.link_path.clone() })
+    }
+
+    let generated_files: Vec<GeneratedFile> = [
+        GeneratedFile { path: layout.info_plist_path.clone(), bytes: std.bytes.of_str(plist_xml) }
+    ]
+    if input.include_pkg_info {
+        if layout.pkg_info_path is .Some(pkg_path) {
+            generated_files.push(GeneratedFile {
+                path: pkg_path.clone()
+                bytes: factory_doctor.slice_to_vec(PKG_INFO_BYTES)
+            })
+        }
+    }
+
+    let commands: Vec<CommandSpec> = []
+    for plan in input.dylib_rewrites {
+        for cmd in plan.commands {
+            let args_copy: Vec<str> = []
+            for a in cmd.args {
+                args_copy.push(a.clone())
+            }
+            let cwd_copy: Option<str> = match cmd.cwd {
+                .Some(c) => .Some(c.clone())
+                .None => .None
+            }
+            commands.push(CommandSpec { program: cmd.program.clone(), args: move args_copy, cwd: move cwd_copy })
+        }
+    }
+
+    if input.sign is .Some(sign_opts) {
+        framework_targets.sort()
+        factory_doctor.dedup_sorted_strs(mut framework_targets)
+        for fw in framework_targets {
+            commands.push(codesign_command(fw, sign_opts, .None, false))
+        }
+        commands.push(codesign_command(layout.app_root, sign_opts, input.entitlements_path, true))
+    }
+
+    BundlePlan {
+        layout
+        directories
+        copies
+        symlinks
+        generated_files
+        commands
+    }
+}

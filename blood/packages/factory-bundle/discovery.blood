@@ -1,0 +1,308 @@
+/// Steam library folder and `appmanifest_*.acf` scanner (`needs { std.sys.Fs }`).
+///
+/// Strictly game-agnostic (contains zero hardcoded game catalogs, personal paths, or
+/// Steam64 IDs). Skips malformed `.acf` manifests cleanly as structured diagnostics
+/// instead of aborting the scan, and rejects `installdir` values containing `..`
+/// traversal components, leading path separators, drive prefixes, or NUL bytes
+/// (while allowing filenames/folders like `foo..bar.exe` or `app..v2`).
+namespace factory_bundle
+
+/// Non-fatal diagnostic recorded while scanning a Steam library or `steamapps/` directory.
+@derive(Eq)
+pub struct DiscoveryDiagnostic {
+    pub path: str
+    pub severity: Severity
+    pub message: str
+}
+
+/// One discovered Steam app from a valid `appmanifest_<appid>.acf` file.
+@derive(Eq)
+pub struct InstalledApp {
+    pub app_id: str
+    pub name: str
+    pub install_dir: str
+    pub install_path: str
+    pub manifest_path: str
+    pub steamapps_dir: str
+    pub size_on_disk: u64 = 0
+    pub build_id: str = ""
+    pub state_flags: u64 = 0
+    pub launcher_path: str = ""
+    pub install_exists: bool = false
+}
+
+/// Output of `scan_steamapps_dir` or `scan_library_folders`.
+@derive(Eq)
+pub struct DiscoveryResult {
+    pub library_dirs: Vec<str> = []
+    pub apps: Vec<InstalledApp> = []
+    pub diagnostics: Vec<DiscoveryDiagnostic> = []
+}
+
+/// Resolve a `path` entry from `libraryfolders.vdf` relative to `steam_root`.
+/// Handles POSIX absolute paths, Windows drive paths mapped inside a `drive_c` ancestor
+/// (rejecting `..` traversal components), and safe relative paths.
+pub fn resolve_library_folder_path(steam_root: str, raw_path: str) -> str fails { BundleError } {
+    if raw_path.is_empty() || factory_doctor.contains_nul(raw_path) {
+        fail BundleError.InvalidPath { path: raw_path.clone(), reason: "library folder path is empty or contains NUL" }
+    }
+    if raw_path.byte(0) == '/' {
+        return strip_trailing_slashes(std.path.normalize(raw_path))
+    }
+    if raw_path.len() >= 3 && has_windows_drive_prefix(raw_path)
+        && (raw_path.byte(2) == '\\' || raw_path.byte(2) == '/')
+    {
+        let tail_start: u64 = 2
+        while tail_start < raw_path.len() && (raw_path.byte(tail_start) == '\\' || raw_path.byte(tail_start) == '/') {
+            tail_start += 1
+        }
+        let rel_raw = raw_path[tail_start..raw_path.len()].clone()
+        let rel_clean = if rel_raw.is_empty() { "" } else { validate_safe_relative_path(rel_raw)? }
+        let cur = strip_trailing_slashes(steam_root)
+        loop {
+            if basename_view(cur) == "drive_c" {
+                return if rel_clean.is_empty() {
+                    cur
+                } else {
+                    strip_trailing_slashes(std.path.normalize(std.path.join(cur, rel_clean)))
+                }
+            }
+            let .Some(parent_v) = std.path.parent_view(cur) else { break }
+            let parent = parent_v.to_owned()
+            if parent == cur { break }
+            cur = parent
+        }
+        fail BundleError.InvalidPath {
+            path: raw_path.clone()
+            reason: "Windows library path has no enclosing 'drive_c' ancestor"
+        }
+    }
+    let rel = validate_safe_relative_path(raw_path)?
+    strip_trailing_slashes(std.path.normalize(std.path.join(steam_root, rel)))
+}
+
+priv fn cmp_installed_app(a: InstalledApp, b: InstalledApp) -> Ordering {
+    let a_num = port_manifest.parse_u64_strict(a.app_id)
+    let b_num = port_manifest.parse_u64_strict(b.app_id)
+    match (a_num, b_num) {
+        (.Some(x), .Some(y)) if x < y => return .Less
+        (.Some(x), .Some(y)) if x > y => return .Greater
+        _ => {}
+    }
+    match std.text.cmp(a.app_id, b.app_id) {
+        .Equal => {}
+        other => return other
+    }
+    // Prefer an entry whose install directory exists on disk when deduplicating.
+    if a.install_exists && !b.install_exists { return .Less }
+    if !a.install_exists && b.install_exists { return .Greater }
+    match std.text.cmp(a.name, b.name) {
+        .Equal => std.text.cmp(a.manifest_path, b.manifest_path)
+        other => other
+    }
+}
+
+priv fn sort_and_dedup_apps(mut apps: Vec<InstalledApp>, mut diagnostics: Vec<DiscoveryDiagnostic>) {
+    apps.sort_by { a, b => cmp_installed_app(a, b) }
+    if apps.len() <= 1 { return }
+    let write: u64 = 1
+    for read in 1..apps.len() {
+        if apps[read].app_id == apps[write - 1].app_id {
+            diagnostics.push(DiscoveryDiagnostic {
+                path: apps[read].manifest_path.clone()
+                severity: .Warning
+                message: "duplicate app_id '${apps[read].app_id}' (keeping '${apps[write - 1].manifest_path}')"
+            })
+            continue
+        }
+        if write != read {
+            apps.swap(write, read)
+        }
+        write += 1
+    }
+    apps.truncate(write)
+}
+
+/// Scan a single `steamapps/` directory for `appmanifest_*.acf` files.
+/// Returns sorted, deduplicated `InstalledApp`s and records unreadable/malformed manifests
+/// or `installdir` traversal attempts as diagnostics without failing the whole scan.
+pub fn scan_steamapps_dir(dir: str) -> DiscoveryResult needs { std.sys.Fs } {
+    let apps: Vec<InstalledApp> = []
+    let diagnostics: Vec<DiscoveryDiagnostic> = []
+    let norm_dir = strip_trailing_slashes(std.path.normalize(dir))
+
+    let entries = match (try list_dir_entries(norm_dir)) {
+        .Ok(es) => es
+        .Err(e) => {
+            diagnostics.push(DiscoveryDiagnostic {
+                path: norm_dir
+                severity: .Error
+                message: e.to_string()
+            })
+            return DiscoveryResult { library_dirs: [], apps, diagnostics }
+        }
+    }
+
+    let names: Vec<str> = Vec.with_capacity(entries.len())
+    for e in entries {
+        names.push(e.name.clone())
+    }
+    names.sort()
+
+    let common_dir = std.path.join(norm_dir, "common")
+    for fname in names {
+        if !fname.starts_with("appmanifest_") || !fname.ends_with(".acf") || fname.len() <= 16 {
+            continue
+        }
+        let manifest_path = std.path.join(norm_dir, fname)
+        match factory_doctor.lstat_kind(manifest_path) {
+            .Some(.File) => {}
+            .Some(_) => {
+                diagnostics.push(DiscoveryDiagnostic {
+                    path: manifest_path
+                    severity: .Warning
+                    message: "skipping non-regular manifest entry"
+                })
+                continue
+            }
+            .None => {
+                diagnostics.push(DiscoveryDiagnostic {
+                    path: manifest_path
+                    severity: .Error
+                    message: "unable to stat manifest entry"
+                })
+                continue
+            }
+        }
+        let text = match (try read_file_text(manifest_path)) {
+            .Ok(t) => t
+            .Err(e) => {
+                diagnostics.push(DiscoveryDiagnostic {
+                    path: manifest_path
+                    severity: .Error
+                    message: e.to_string()
+                })
+                continue
+            }
+        }
+        let parsed = match (try parse_app_manifest(text)) {
+            .Ok(m) => m
+            .Err(e) => {
+                diagnostics.push(DiscoveryDiagnostic {
+                    path: manifest_path
+                    severity: .Error
+                    message: e.to_string()
+                })
+                continue
+            }
+        }
+        let expected_fname = "appmanifest_${parsed.app_id}.acf"
+        if fname != expected_fname {
+            diagnostics.push(DiscoveryDiagnostic {
+                path: manifest_path.clone()
+                severity: .Warning
+                message: "filename '$fname' does not match AppState appid '${parsed.app_id}'"
+            })
+        }
+        let install_path = std.path.join(common_dir, parsed.install_dir)
+        let install_exists = factory_doctor.lstat_kind(install_path) is .Some(.Dir)
+        apps.push(InstalledApp {
+            app_id: parsed.app_id
+            name: parsed.name
+            install_dir: parsed.install_dir
+            install_path
+            manifest_path
+            steamapps_dir: norm_dir.clone()
+            size_on_disk: parsed.size_on_disk
+            build_id: parsed.build_id
+            state_flags: parsed.state_flags
+            launcher_path: parsed.launcher_path
+            install_exists
+        })
+    }
+
+    sort_and_dedup_apps(mut apps, mut diagnostics)
+    DiscoveryResult {
+        library_dirs: [norm_dir]
+        apps
+        diagnostics
+    }
+}
+
+/// Read and parse `vdf_path` (`libraryfolders.vdf`) and scan every referenced `<folder>/steamapps`
+/// directory. Deduplicates library folders (by canonical resolved path when available) and
+/// returns sorted, deduplicated `InstalledApp`s with per-manifest/per-folder diagnostics.
+pub fn scan_library_folders(vdf_path: str) -> DiscoveryResult needs { std.sys.Fs } fails { BundleError } {
+    let text = read_file_text(vdf_path)?
+    let folders = parse_library_folders(text)?
+
+    let steam_root: str = match std.path.parent_view(vdf_path) {
+        .None => "."
+        .Some(parent_v) => {
+            let parent = strip_trailing_slashes(parent_v.to_owned())
+            let base = basename_view(parent)
+            if std.text.eq_ignore_ascii_case(base, "config") || std.text.eq_ignore_ascii_case(base, "steamapps") {
+                match std.path.parent_view(parent) {
+                    .Some(gp) => strip_trailing_slashes(gp.to_owned())
+                    .None => parent
+                }
+            } else {
+                parent
+            }
+        }
+    }
+
+    let diagnostics: Vec<DiscoveryDiagnostic> = []
+    let seen_canon: Set<str> = Set.new()
+    let library_dirs: Vec<str> = []
+
+    for folder in folders {
+        let resolved_root = match (try resolve_library_folder_path(steam_root, folder.path)) {
+            .Ok(p) => p
+            .Err(e) => {
+                diagnostics.push(DiscoveryDiagnostic {
+                    path: folder.path.clone()
+                    severity: .Error
+                    message: e.to_string()
+                })
+                continue
+            }
+        }
+        let steamapps = strip_trailing_slashes(std.path.normalize(std.path.join(resolved_root, "steamapps")))
+        let dedup_key = strip_trailing_slashes(resolve_or_normalize(steamapps))
+        if seen_canon.insert(move dedup_key) {
+            library_dirs.push(move steamapps)
+        }
+    }
+    library_dirs.sort()
+
+    let apps: Vec<InstalledApp> = []
+    for sa_dir in library_dirs {
+        let sub = scan_steamapps_dir(sa_dir)
+        for app in sub.apps {
+            apps.push(InstalledApp {
+                app_id: app.app_id.clone()
+                name: app.name.clone()
+                install_dir: app.install_dir.clone()
+                install_path: app.install_path.clone()
+                manifest_path: app.manifest_path.clone()
+                steamapps_dir: app.steamapps_dir.clone()
+                size_on_disk: app.size_on_disk
+                build_id: app.build_id.clone()
+                state_flags: app.state_flags
+                launcher_path: app.launcher_path.clone()
+                install_exists: app.install_exists
+            })
+        }
+        for diag in sub.diagnostics {
+            diagnostics.push(DiscoveryDiagnostic {
+                path: diag.path.clone()
+                severity: diag.severity
+                message: diag.message.clone()
+            })
+        }
+    }
+
+    sort_and_dedup_apps(mut apps, mut diagnostics)
+    DiscoveryResult { library_dirs, apps, diagnostics }
+}

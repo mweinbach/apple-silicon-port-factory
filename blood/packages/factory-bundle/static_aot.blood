@@ -1,0 +1,1072 @@
+/// Pure relocatable ARM64 Mach-O object (`.aot.o`) emitter and static AOT inventory checks.
+///
+/// Mirrors the `StaticAotModuleDesc` v6 ABI of `crates/x86-runtime/src/emu/static_macho.rs`
+/// (`MH_OBJECT`, `LC_SEGMENT_64`, `LC_BUILD_VERSION`, `LC_SYMTAB`, `LC_DYSYMTAB`, `nlist_64`,
+/// string table, and ARM64 relocations including `ARM64_RELOC_BRANCH26`, `PAGE21`,
+/// `PAGEOFF12`, `GOT_LOAD_PAGE21`, `GOT_LOAD_PAGEOFF12`, and `UNSIGNED`) together with
+/// `crates/port-factory/src/static_aot.rs` (`emitted_static_aot_objects`, descriptor/init
+/// symbol pairing, `preferred_macos_exe_base_for_pe`, and `mark_plist_static_aot`).
+///
+/// Spec-first improvements over Rust:
+/// - All layout/alignment arithmetic uses `port_bytes` checked helpers (no unchecked `align_up`).
+/// - Validates `aot_format.Image` upfront and bounds-checks every explicit relocation site.
+/// - `linked_static_aot_module_ids` reads Mach-O `nlist_64` directly instead of spawning `xcrun nm`.
+/// - `mark_plist_static_aot` parses and re-serializes via `factory_doctor.plist_xml` instead of
+///   raw string replacement of the first `<dict>`.
+///
+/// Note: `emit_static_stubs_with_veneer` (the JIT stub machine-code assembler) is deferred to
+/// the `x86-runtime` port; callers may supply pre-assembled per-bank stub words and veneer/branch
+/// offsets via `StaticAotEmitOptions` (defaulting to `ARM64_NOP` placeholder stub banks).
+namespace factory_bundle
+
+// --- Static AOT runtime descriptor ABI (`exec_mem.rs`) ---
+
+pub const STATIC_AOT_DESC_MAGIC: u32 = 0x5341_4F54u32
+pub const STATIC_AOT_DESC_VERSION: u32 = 6u32
+pub const STATIC_AOT_DESC_BYTES: u64 = 120
+pub const STATIC_AOT_MOD_HAS_RAS: u32 = 1u32 << 0
+pub const STATIC_AOT_MOD_HAS_XMM_PIN: u32 = 1u32 << 1
+pub const STATIC_AOT_MOD_HAS_AOT_PROBE: u32 = 1u32 << 2
+pub const STATIC_AOT_MOD_HAS_ROUTE_CHECKS: u32 = 1u32 << 3
+pub const STATIC_AOT_MOD_HAS_LSE2_RELOCS: u32 = 1u32 << 4
+pub const STATIC_AOT_LSE2_TAIL_MAGIC: u32 = 0x4C53_4532u32
+pub const STATIC_AOT_FLAG_HOST_CALLABLE: u32 = 1u32 << 0
+
+/// `Info.plist` key recording the count of statically linked AOT modules.
+pub const STATIC_AOT_PLIST_KEY: str = "PortStaticAOTModules"
+
+/// High 64 KiB-aligned guest EXE base used for large, DIR64-relocatable macOS static-AOT builds.
+pub const HIGH_MACOS_EXE_BASE: str = "0x8140000000"
+
+priv const HIGH_MACOS_EXE_MIN_IMAGE_BYTES: u32 = 32u32 * 1024u32 * 1024u32
+priv const LOW_WINDOWS_EXE_BASE_LIMIT: u64 = 0x1_8000_0000u64
+priv const IMAGE_FILE_LARGE_ADDRESS_AWARE: u16 = 0x0020u16
+
+priv const STATIC_AOT_CODE_ALIGN: u64 = 128
+priv const STATIC_AOT_CODE_ALIGN_LOG2: u32 = 7u32
+priv const VM_PROT_RWX: u32 = 7u32
+priv const N_UNDF_EXT: u8 = 0x01u8
+priv const N_SECT_LOCAL: u8 = 0x0Eu8
+priv const N_SECT_EXT: u8 = 0x0Fu8
+
+priv const ARM64_ADRP_X0: u32 = 0x9000_0000u32
+priv const ARM64_ADD_X0_X0_IMM0: u32 = 0x9100_0000u32
+priv const ARM64_ADRP_X16: u32 = 0x9000_0010u32
+priv const ARM64_LDR_X16_X16_IMM0: u32 = 0xF940_0210u32
+priv const ARM64_BR_X16: u32 = 0xD61F_0200u32
+
+priv const MAX_RELOC_SYMS: u64 = 1u64 << 24
+
+/// Options controlling `emit_static_aot_object` and `emit_static_aot_object_from_aot_bytes`.
+pub struct StaticAotEmitOptions {
+    pub platform: Platform = .IOs
+    /// Packed `(major << 16) | (minor << 8) | patch` minimum OS version (`0` uses platform default).
+    pub minos: u32 = 0u32
+    /// When `.Some(h)`, requires `key.codegen_hash == h`.
+    pub expected_codegen_hash: Option<u64> = .None
+    /// Optional pre-assembled stub-bank words (each bank up to `AOT_STUBS_BYTES / 4` words).
+    pub stub_banks_code: Vec<Vec<u32>> = []
+    /// Region byte offsets of `adrp x16; ldr x16` veneers to `_port_static_aot_host_xfer`.
+    pub host_xfer_veneers: Vec<u32> = []
+    /// Optional region byte offsets of `bl 0` sites to `_port_static_aot_host_xfer` (`BRANCH26`).
+    pub host_xfer_branches: Vec<u32> = []
+}
+
+/// Summary returned after emitting a relocatable ARM64 `.aot.o` Mach-O object.
+@derive(Eq)
+pub struct StaticAotReport {
+    pub module_name: str
+    pub symbol_id: str
+    pub platform: Platform
+    pub image_base: u64
+    pub image_size: u64
+    pub total_blocks: u64
+    pub emitted_blocks: u64
+    pub skipped_reloc_blocks: u64
+    pub linked_direct: u64
+    pub linked_cond: u64
+    pub got_count: u64
+    pub text_bytes: u64
+    pub object_bytes: u64
+}
+
+/// Default packed minimum OS version encoded in `LC_BUILD_VERSION` when `minos == 0`.
+pub fn default_static_aot_minos(platform: Platform) -> u32 {
+    match platform {
+        .MacOs => 14u32 << 16
+        .IOs => 26u32 << 16
+        .IOsSimulator => 26u32 << 16
+    }
+}
+
+/// Parse an iOS deployment target string requiring `major >= 26`.
+pub fn parse_ios_minos(version: str) -> Option<u32> {
+    let .Some(packed) = parse_dotted_version_u32(version) else { return .None }
+    if (packed >> 16) < 26u32 { return .None }
+    .Some(packed)
+}
+
+/// Deterministic, C-identifier-safe suffix derived from `module_name` and `image_hash`.
+pub fn sanitize_symbol_id(module_name: str, image_hash: [u64; 2]) -> str {
+    let base = basename_view(module_name)
+    let stem = std.text.Builder.with_capacity(base.len())
+    let prev_underscore = false
+    for i in 0..base.len() {
+        let b = base.byte(i)
+        if std.text.is_ascii_alnum(b) {
+            let lo = factory_doctor.ascii_lower_byte(b)
+            if lo < 128u8 {
+                stem.push_byte(lo)
+            }
+            prev_underscore = false
+        } else if !prev_underscore && !stem.is_empty() {
+            stem.push_byte('_')
+            prev_underscore = true
+        }
+    }
+    let raw_stem = stem.finish()
+    let end = raw_stem.len()
+    while end > 0 && raw_stem.byte(end - 1) == '_' {
+        end -= 1
+    }
+    let prefix = if end == 0 { "mod" } else { raw_stem[0..end].clone() }
+    let h = (image_hash[0] ^ image_hash[1].rotate_left(13)) & 0xFFFF_FFFFu64
+    let out = std.text.Builder.with_capacity(prefix.len() + 9)
+    out.push_str(prefix)
+    out.push_byte('_')
+    out.push_hex(h, 8, .Lower)
+    out.finish()
+}
+
+// --- Internal layout helpers ---
+
+@derive(Copy)
+priv struct EmitReloc {
+    pub address: u32
+    pub sym_idx: u32
+    pub pcrel: bool
+    pub length: u32
+    pub is_extern: bool
+    pub rtype: u8
+}
+
+priv fn push_reloc(mut out: std.bytes.Bytes, r: EmitReloc) {
+    port_bytes.append_u32_le(mut out, r.address)
+    let pcrel_bit: u32 = if r.pcrel { 1u32 } else { 0u32 }
+    let ext_bit: u32 = if r.is_extern { 1u32 } else { 0u32 }
+    let info = (r.sym_idx & 0x00FF_FFFFu32)
+        | (pcrel_bit << 24)
+        | ((r.length & 3u32) << 25)
+        | (ext_bit << 27)
+        | ((r.rtype.to_u32() & 0xFu32) << 28)
+    port_bytes.append_u32_le(mut out, info)
+}
+
+priv struct EmitSym {
+    pub name: str
+    pub n_type: u8
+    pub n_sect: u8
+    pub n_desc: u16
+    pub n_value: u64
+}
+
+@derive(Copy, Eq)
+priv struct StaticAotEntry {
+    pub rva: u32
+    pub code_offset: u32
+    pub flags: u32
+}
+
+@derive(Copy, Eq, Hash)
+priv struct GotKey {
+    pub kind: u8
+    pub bail: u8
+    pub va: u64
+    pub src: u64
+}
+
+priv fn aot_add(a: u64, b: u64, ctx: str) -> u64 fails { BundleError } {
+    try { port_bytes.checked_add_u64(a, b)? } catch { _ => fail BundleError.Overflow { context: ctx.clone() } }
+}
+
+priv fn aot_mul(a: u64, b: u64, ctx: str) -> u64 fails { BundleError } {
+    try { port_bytes.checked_mul_u64(a, b)? } catch { _ => fail BundleError.Overflow { context: ctx.clone() } }
+}
+
+priv fn aot_align(v: u64, align: u64, ctx: str) -> u64 fails { BundleError } {
+    try { port_bytes.align_up_u64(v, align)? } catch { _ => fail BundleError.Overflow { context: ctx.clone() } }
+}
+
+priv fn push_u32_checked(v: u64, ctx: str) -> u32 fails { BundleError } {
+    if v > std.u32.MAX.to_u64() {
+        fail BundleError.Overflow { context: ctx.clone() }
+    }
+    v.to_u32()
+}
+
+priv fn push_pad16(mut out: std.bytes.Bytes, s: str) {
+    let n = std.num.min(s.len(), 16u64)
+    for i in 0..n {
+        out.push_byte(s.byte(i))
+    }
+    for _ in n..16u64 {
+        out.push_byte(0u8)
+    }
+}
+
+priv fn signed_delta_to_u32(delta_words: i64) -> u32 {
+    if delta_words >= 0i64 {
+        (delta_words.to_u64() & 0xFFFF_FFFFu64).to_u32()
+    } else {
+        let mag = ((-delta_words).to_u64() & 0xFFFF_FFFFu64).to_u32()
+        std.u32.wrapping_sub(0u32, mag)
+    }
+}
+
+priv fn emit_section_hdr(
+    mut out: std.bytes.Bytes,
+    sectname: str,
+    segname: str,
+    addr: u64,
+    size: u64,
+    seg_fileoff: u64,
+    align_log2: u32,
+    reloff: u64,
+    nreloc: u64,
+    flags: u32,
+) fails { BundleError } {
+    push_pad16(mut out, sectname)
+    push_pad16(mut out, segname)
+    port_bytes.append_u64_le(mut out, addr)
+    port_bytes.append_u64_le(mut out, size)
+    port_bytes.append_u32_le(mut out, push_u32_checked(aot_add(seg_fileoff, addr, "section offset")?, "section offset")?)
+    port_bytes.append_u32_le(mut out, align_log2)
+    let r_off = if nreloc > 0 { push_u32_checked(reloff, "section reloff")? } else { 0u32 }
+    port_bytes.append_u32_le(mut out, r_off)
+    port_bytes.append_u32_le(mut out, push_u32_checked(nreloc, "section nreloc")?)
+    port_bytes.append_u32_le(mut out, flags)
+    port_bytes.append_u32_le(mut out, 0u32)
+    port_bytes.append_u32_le(mut out, 0u32)
+    port_bytes.append_u32_le(mut out, 0u32)
+}
+
+/// Emit a relocatable ARM64 `MH_OBJECT` (`.aot.o`) Mach-O image from a decoded `aot_format.Image`.
+pub fn emit_static_aot_object(
+    module_name: str,
+    key: aot_format.AotKey,
+    img: aot_format.Image,
+    opts: StaticAotEmitOptions,
+) -> (Vec<u8>, StaticAotReport) fails { BundleError } {
+    if module_name.is_empty() || factory_doctor.contains_nul(module_name) {
+        fail BundleError.InvalidAot { message: "module_name must be non-empty and free of NUL bytes" }
+    }
+    if opts.expected_codegen_hash is .Some(expected) && key.codegen_hash != expected {
+        fail BundleError.InvalidAot {
+            message: "$module_name: codegen_hash mismatch (expected $expected, got ${key.codegen_hash})"
+        }
+    }
+    try { img.validate()? } catch { e => fail map_aot_err(e) }
+    if img.blocks.is_empty() {
+        fail BundleError.InvalidAot { message: "$module_name: .aot image contains zero translated blocks" }
+    }
+    if img.code.len() < img.code_words_len {
+        fail BundleError.InvalidAot { message: "$module_name: code buffer was released; full code words are required" }
+    }
+
+    let stubs_words = aot_format.AOT_STUBS_BYTES / 4
+    let code_words = aot_add(stubs_words, img.code.len(), "code_words")?
+    let code_len = aot_mul(code_words, 4, "code_len")?
+    let code_len_u32 = push_u32_checked(code_len, "code_len")?
+
+    // 1. Assemble contiguous stub banks + hot/cold ARM64 machine code.
+    let code_buf: Vec<u32> = Vec.with_capacity(code_words)
+    for _ in 0..stubs_words {
+        code_buf.push(aot_format.ARM64_NOP)
+    }
+    for w in img.code {
+        code_buf.push(w)
+    }
+    let banks = img.stub_banks_view()
+    let bank_count = img.bank_count()
+    for bi in 0..bank_count {
+        let bank_off = if banks.is_empty() { 0u32 } else { banks[bi] }
+        let bank_w = (bank_off.to_u64()) / 4
+        if bi < opts.stub_banks_code.len() {
+            let supplied = opts.stub_banks_code[bi]
+            if supplied.len() > stubs_words {
+                fail BundleError.InvalidAot {
+                    message: "$module_name: supplied stub bank $bi exceeds $stubs_words words"
+                }
+            }
+            for wi in 0..supplied.len() {
+                code_buf[bank_w + wi] = supplied[wi]
+            }
+        }
+    }
+
+    // Validate caller-supplied host_xfer relocation offsets.
+    for vo in opts.host_xfer_veneers {
+        let off = vo.to_u64()
+        if (off & 3) != 0 || aot_add(off, 8, "veneer")? > code_len {
+            fail BundleError.InvalidAot { message: "$module_name: invalid host_xfer veneer offset $vo" }
+        }
+    }
+    for bo in opts.host_xfer_branches {
+        let off = bo.to_u64()
+        if (off & 3) != 0 || aot_add(off, 4, "branch26")? > code_len {
+            fail BundleError.InvalidAot { message: "$module_name: invalid host_xfer branch offset $bo" }
+        }
+    }
+
+    // 2. Collect blocks eligible for read-only signed __TEXT (skipping legacy literal-pool relocs).
+    let total_blocks = img.blocks.len()
+    let skipped_reloc_blocks: u64 = 0
+    let live_targets: Map<u64, u32> = Map.new()
+    let entries: Vec<StaticAotEntry> = Vec.with_capacity(total_blocks)
+    let got_map: Map<GotKey, u64> = Map.new()
+    let got_entries: Vec<GotKey> = []
+    let got_reloc_sites: Vec<(u32, u64)> = []
+
+    for b in img.blocks {
+        let relocs = try { img.relocs_of(b)? } catch { e => fail map_aot_err(e) }
+        let has_legacy = for r in relocs {
+            if (r.kind & aot_format.RELOC_GOT_FLAG) == 0u8 {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_legacy {
+            skipped_reloc_blocks += 1
+            continue
+        }
+        let rva_u64 = std.u64.wrapping_sub(b.ip, key.image_base)
+        if rva_u64 > std.u32.MAX.to_u64() {
+            skipped_reloc_blocks += 1
+            continue
+        }
+        for r in relocs {
+            let off = r.slot_off.to_u64()
+            if (off & 3) != 0 || aot_add(off, 8, "got reloc")? > code_len {
+                fail BundleError.InvalidAot { message: "$module_name: out-of-bounds static GOT reloc at $off" }
+            }
+            let w0 = code_buf[off / 4]
+            let w1 = code_buf[off / 4 + 1]
+            if (w0 & 0x9F00_0000u32) != 0x9000_0000u32 || (w1 & 0xFFC0_0000u32) != 0xF940_0000u32 {
+                fail BundleError.InvalidAot {
+                    message: "$module_name: static GOT reloc at $off does not target an adrp+ldr pair"
+                }
+            }
+            let base_kind = r.kind & (0xFFu8 ^ aot_format.RELOC_GOT_FLAG)
+            let bail: u8 = if r.bail { 1u8 } else { 0u8 }
+            let is_global = base_kind == aot_format.RELOC_QPC_STATE || base_kind == aot_format.RELOC_XINPUT_STATE
+            let key_va = if is_global || r.src != 0 { 0u64 } else { r.va }
+            let key_src = if is_global { 0u64 } else { r.src }
+            let gk = GotKey { kind: base_kind, bail, va: key_va, src: key_src }
+            let gi: u64 = match got_map.lookup(gk) {
+                .Some(idx) => idx
+                .None => {
+                    let idx = got_entries.len()
+                    got_entries.push(gk)
+                    got_map.insert(gk, idx)
+                    idx
+                }
+            }
+            got_reloc_sites.push((r.slot_off, gi))
+        }
+        let entry_flags: u32 = if b.host_entry { STATIC_AOT_FLAG_HOST_CALLABLE } else { 0u32 }
+        entries.push(StaticAotEntry { rva: rva_u64.to_u32(), code_offset: b.code_off, flags: entry_flags })
+        if !b.host_entry {
+            live_targets.insert(b.ip, b.code_off)
+        }
+    }
+
+    if entries.is_empty() {
+        fail BundleError.InvalidAot {
+            message: "$module_name: all $total_blocks block(s) require runtime literal relocations; re-prewarm for static GOT emission"
+        }
+    }
+
+    entries.sort_by { a, b =>
+        if a.rva < b.rva {
+            .Less
+        } else if a.rva > b.rva {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let write_e: u64 = 1
+    for read_e in 1..entries.len() {
+        if entries[read_e].rva != entries[write_e - 1].rva {
+            entries[write_e] = entries[read_e]
+            write_e += 1
+        }
+    }
+    entries.truncate(write_e)
+    let emitted_blocks = entries.len()
+
+    let host_entries: Set<u64> = Set.new()
+    for e in entries {
+        if (e.flags & STATIC_AOT_FLAG_HOST_CALLABLE) != 0u32 {
+            let _ = host_entries.insert(std.u64.wrapping_add(key.image_base, e.rva.to_u64()))
+        }
+    }
+    let extra_routes: Map<u64, bool> = Map.new()
+
+    // 3. Offline intra-module direct link & conditional-branch resolution.
+    let linked_direct: u64 = 0
+    let linked_cond: u64 = 0
+    for b in img.blocks {
+        let relocs = try { img.relocs_of(b)? } catch { e => fail map_aot_err(e) }
+        let skip = std.u64.wrapping_sub(b.ip, key.image_base) > std.u32.MAX.to_u64()
+        if !skip {
+            for r in relocs {
+                if (r.kind & aot_format.RELOC_GOT_FLAG) == 0u8 {
+                    skip = true
+                    break
+                }
+            }
+        }
+        if skip { continue }
+
+        let assumes = try { img.assume_of(b)? } catch { e => fail map_aot_err(e) }
+        for pair in assumes {
+            let ip = pair.0
+            let host = pair.1
+            if live_targets.contains(ip) {
+                if host {
+                    fail BundleError.InvalidAot { message: "$module_name: inconsistent static dispatch assumption at $ip" }
+                }
+            } else if host_entries.contains(ip) {
+                if !host {
+                    fail BundleError.InvalidAot { message: "$module_name: inconsistent static dispatch assumption at $ip" }
+                }
+            } else {
+                match extra_routes.lookup(ip) {
+                    .Some(prev) if prev != host => {
+                        fail BundleError.InvalidAot { message: "$module_name: inconsistent static dispatch assumption at $ip" }
+                    }
+                    .Some(_) => {}
+                    .None => extra_routes.insert(ip, host)
+                }
+            }
+        }
+
+        let links = try { img.links_of(b)? } catch { e => fail map_aot_err(e) }
+        for l in links {
+            let .Some(target_off) = live_targets.lookup(l.target) else { continue }
+            let delta = target_off.to_u64().to_i64() - l.site_off.to_u64().to_i64()
+            let limit = 128i64 << 20
+            if delta < -limit || delta >= limit { continue }
+            let site_w = l.site_off.to_u64() / 4
+            let old = code_buf[site_w]
+            if target_off == std.u32.wrapping_add(l.site_off, 4u32) && (old & 0xFC00_0000u32) == 0x1400_0000u32 {
+                code_buf[site_w] = aot_format.ARM64_NOP
+            } else {
+                let link_bit = if old == aot_format.ARM64_NOP { 0u32 } else { old & 0x8000_0000u32 }
+                let imm26 = signed_delta_to_u32(delta / 4i64) & 0x03FF_FFFFu32
+                code_buf[site_w] = 0x1400_0000u32 | link_bit | imm26
+            }
+            linked_direct += 1
+
+            if l.cond_off != aot_format.NO_COND_OFF {
+                let cond_delta_words = (target_off.to_u64().to_i64() - l.cond_off.to_u64().to_i64()) / 4i64
+                let clim = 1i64 << 18
+                if cond_delta_words >= -clim && cond_delta_words < clim {
+                    let cw = l.cond_off.to_u64() / 4
+                    let old_c = code_buf[cw]
+                    if (old_c & 0xFF00_0010u32) == 0x5400_0000u32 || (old_c & 0x7E00_0000u32) == 0x3400_0000u32 {
+                        let imm19 = signed_delta_to_u32(cond_delta_words) & 0x7_FFFFu32
+                        code_buf[cw] = (old_c & 0xFF00_001Fu32) | (imm19 << 5)
+                        linked_cond += 1
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Section 1: `(__TEXT, __text)` — 32-byte constructor thunk.
+    let sec1 = std.bytes.Bytes.with_capacity(32)
+    port_bytes.append_u32_le(mut sec1, ARM64_ADRP_X0)
+    port_bytes.append_u32_le(mut sec1, ARM64_ADD_X0_X0_IMM0)
+    port_bytes.append_u32_le(mut sec1, ARM64_ADRP_X16)
+    port_bytes.append_u32_le(mut sec1, ARM64_LDR_X16_X16_IMM0)
+    port_bytes.append_u32_le(mut sec1, ARM64_BR_X16)
+    port_bytes.append_u32_le(mut sec1, aot_format.ARM64_NOP)
+    port_bytes.append_u32_le(mut sec1, aot_format.ARM64_NOP)
+    port_bytes.append_u32_le(mut sec1, aot_format.ARM64_NOP)
+
+    // 5. Section 3: `(__TEXT, __const)` — sorted entries, extra routes, module name, GOT entries, optional LSE2 tail.
+    let sec3 = std.bytes.Bytes.new()
+    for e in entries {
+        port_bytes.append_u32_le(mut sec3, e.rva)
+        port_bytes.append_u32_le(mut sec3, e.code_offset)
+        port_bytes.append_u32_le(mut sec3, e.flags)
+    }
+    let route_keys: Vec<u64> = []
+    for rk in extra_routes.keys_view() {
+        route_keys.push(rk)
+    }
+    route_keys.sort()
+    let route_count = push_u32_checked(route_keys.len(), "route_count")?
+    for rk in route_keys {
+        let host = extra_routes.lookup(rk) ?? false
+        port_bytes.append_u64_le(mut sec3, rk)
+        port_bytes.append_u32_le(mut sec3, if host { 1u32 } else { 0u32 })
+    }
+    let name_off_in_sec3 = sec3.len()
+    sec3.push_str(module_name)
+    sec3.push_byte(0u8)
+
+    let aligned_after_name = aot_align(sec3.len(), 8, "sec3 after name")?
+    let has_got = !got_entries.is_empty()
+    let got_entries_off_in_sec3: u64 = if has_got {
+        sec3.resize(aligned_after_name, 0u8)
+        let off = sec3.len()
+        for g in got_entries {
+            sec3.push_byte(g.kind)
+            sec3.push_byte(g.bail)
+            for _ in 0u64..6u64 {
+                sec3.push_byte(0u8)
+            }
+            port_bytes.append_u64_le(mut sec3, g.va)
+            port_bytes.append_u64_le(mut sec3, g.src)
+        }
+        off
+    } else {
+        0
+    }
+
+    let lse2_clone = (opts.platform is .MacOs) && ((key.knobs >> 33) & 1) != 0
+    let lse2_tail_off: u32 = if lse2_clone {
+        if !has_got {
+            sec3.resize(aligned_after_name, 0u8)
+        }
+        let inline_slab: u32 = if bank_count > 1 {
+            let slab = aot_format.AOT_STATIC_LSE2_SLAB
+            let all_nop = true
+            for bi in 1..bank_count {
+                let bo = banks[bi].to_u64()
+                let s = (bo + aot_format.AOT_STUBS_BYTES) / 4
+                let e = std.u64.saturating_add(s, slab / 4)
+                if e > code_buf.len() {
+                    all_nop = false
+                    break
+                }
+                for wi in s..e {
+                    if code_buf[wi] != aot_format.ARM64_NOP {
+                        all_nop = false
+                        break
+                    }
+                }
+                if !all_nop { break }
+            }
+            if all_nop { slab.to_u32() } else { 0u32 }
+        } else {
+            0u32
+        }
+        let adrp_offs: Vec<u32> = []
+        for vo in opts.host_xfer_veneers {
+            adrp_offs.push(vo)
+        }
+        for pair in got_reloc_sites {
+            adrp_offs.push(pair.0)
+        }
+        adrp_offs.sort()
+        if adrp_offs.len() > 1 {
+            let w: u64 = 1
+            for r in 1..adrp_offs.len() {
+                if adrp_offs[r] != adrp_offs[w - 1] {
+                    adrp_offs[w] = adrp_offs[r]
+                    w += 1
+                }
+            }
+            adrp_offs.truncate(w)
+        }
+        let off = push_u32_checked(sec3.len(), "lse2_tail_off")?
+        port_bytes.append_u32_le(mut sec3, push_u32_checked(bank_count, "bank_count")?)
+        port_bytes.append_u32_le(mut sec3, push_u32_checked(adrp_offs.len(), "adrp_offs")?)
+        port_bytes.append_u32_le(mut sec3, inline_slab)
+        port_bytes.append_u32_le(mut sec3, STATIC_AOT_LSE2_TAIL_MAGIC)
+        for bi in 0..bank_count {
+            let bo = if banks.is_empty() { 0u32 } else { banks[bi] }
+            port_bytes.append_u32_le(mut sec3, bo)
+        }
+        for site in adrp_offs {
+            port_bytes.append_u32_le(mut sec3, site)
+        }
+        off
+    } else {
+        0u32
+    }
+
+    // 6. Section 4: `(__DATA, __const)` — 120-byte `StaticAotModuleDesc`.
+    let enter_off = std.u32.saturating_mul(img.stubs.offsets[0], 4u32)
+    let lookup_rip_off = std.u32.saturating_mul(img.stubs.offsets[2], 4u32)
+    let mod_flags = STATIC_AOT_MOD_HAS_ROUTE_CHECKS
+    if (key.knobs & 1) != 0 && img.stubs.offsets[6] != aot_format.STUB_ABSENT {
+        mod_flags |= STATIC_AOT_MOD_HAS_RAS
+    }
+    if ((key.knobs >> 30) & 1) != 0 {
+        mod_flags |= STATIC_AOT_MOD_HAS_XMM_PIN
+    }
+    if ((key.knobs >> 27) & 1) != 0 {
+        mod_flags |= STATIC_AOT_MOD_HAS_AOT_PROBE
+    }
+    if lse2_clone {
+        mod_flags |= STATIC_AOT_MOD_HAS_LSE2_RELOCS
+    }
+
+    let sec4 = std.bytes.Bytes.with_capacity(STATIC_AOT_DESC_BYTES)
+    port_bytes.append_u32_le(mut sec4, STATIC_AOT_DESC_MAGIC) // 0
+    port_bytes.append_u32_le(mut sec4, STATIC_AOT_DESC_VERSION) // 4
+    port_bytes.append_u64_le(mut sec4, key.knobs) // 8
+    port_bytes.append_u64_le(mut sec4, key.image_base) // 16
+    port_bytes.append_u64_le(mut sec4, key.image_size) // 24
+    port_bytes.append_u64_le(mut sec4, key.image_hash[0]) // 32
+    port_bytes.append_u64_le(mut sec4, key.image_hash[1]) // 40
+    port_bytes.append_u64_le(mut sec4, 0u64) // 48: code_base (relocated)
+    port_bytes.append_u32_le(mut sec4, code_len_u32) // 56
+    port_bytes.append_u32_le(mut sec4, enter_off) // 60
+    port_bytes.append_u32_le(mut sec4, lookup_rip_off) // 64
+    port_bytes.append_u32_le(mut sec4, mod_flags) // 68
+    port_bytes.append_u32_le(mut sec4, push_u32_checked(emitted_blocks, "emitted_blocks")?) // 72
+    port_bytes.append_u32_le(mut sec4, route_count) // 76
+    port_bytes.append_u64_le(mut sec4, 0u64) // 80: entries (relocated)
+    port_bytes.append_u64_le(mut sec4, 0u64) // 88: module_name (relocated)
+    port_bytes.append_u64_le(mut sec4, 0u64) // 96: got_slots (relocated if has_got)
+    port_bytes.append_u64_le(mut sec4, 0u64) // 104: got_entries (relocated if has_got)
+    port_bytes.append_u32_le(mut sec4, push_u32_checked(got_entries.len(), "got_count")?) // 112
+    port_bytes.append_u32_le(mut sec4, lse2_tail_off) // 116
+
+    // 7. Compute virtual layout and file offsets.
+    let nsects: u64 = if has_got { 6 } else { 5 }
+    let seg_cmd_size = aot_add(SEGMENT_COMMAND_64_SIZE, aot_mul(nsects, SECTION_64_SIZE, "seg_cmd_size")?, "seg_cmd_size")?
+    let sizeofcmds = aot_add(seg_cmd_size, 24u64 + 24u64 + 80u64, "sizeofcmds")?
+    let seg_fileoff = aot_align(aot_add(MACH_HEADER_64_SIZE, sizeofcmds, "seg_fileoff")?, STATIC_AOT_CODE_ALIGN, "seg_fileoff")?
+
+    let s1_addr: u64 = 0
+    let s1_size = sec1.len()
+    let s2_addr = aot_align(aot_add(s1_addr, s1_size, "s2_addr")?, STATIC_AOT_CODE_ALIGN, "s2_addr")?
+    let s2_size = code_len
+    let s3_addr = aot_align(aot_add(s2_addr, s2_size, "s3_addr")?, 8, "s3_addr")?
+    let s3_size = sec3.len()
+    let s4_addr = aot_align(aot_add(s3_addr, s3_size, "s4_addr")?, 8, "s4_addr")?
+    let s4_size = sec4.len()
+    let s5_addr = aot_align(aot_add(s4_addr, s4_size, "s5_addr")?, 8, "s5_addr")?
+    let s5_size: u64 = 8
+    let s6_addr = aot_align(aot_add(s5_addr, s5_size, "s6_addr")?, 8, "s6_addr")?
+    let s6_size = aot_mul(got_entries.len(), 8, "s6_size")?
+    let seg_vmsize = if has_got { aot_add(s6_addr, s6_size, "seg_vmsize")? } else { aot_add(s5_addr, s5_size, "seg_vmsize")? }
+
+    // 8. Build symbol table ordered (local, extdef, undef) per LC_DYSYMTAB.
+    let sym_id = sanitize_symbol_id(module_name, key.image_hash)
+    let syms: Vec<EmitSym> = []
+
+    let sym_code = syms.len().to_u32()
+    syms.push(EmitSym { name: "_saot_code_$sym_id", n_type: N_SECT_LOCAL, n_sect: 2u8, n_desc: 0u16, n_value: s2_addr })
+    let sym_entries = syms.len().to_u32()
+    syms.push(EmitSym { name: "_saot_entries_$sym_id", n_type: N_SECT_LOCAL, n_sect: 3u8, n_desc: 0u16, n_value: s3_addr })
+    let sym_name = syms.len().to_u32()
+    syms.push(EmitSym { name: "_saot_name_$sym_id", n_type: N_SECT_LOCAL, n_sect: 3u8, n_desc: 0u16, n_value: s3_addr + name_off_in_sec3 })
+
+    let sym_got_entries: Option<u32> = .None
+    let sym_got_base: Option<u32> = .None
+    let sym_got_slots: Vec<u32> = []
+    if has_got {
+        let ge = push_u32_checked(syms.len(), "sym_got_entries")?
+        syms.push(EmitSym { name: "_saot_gote_$sym_id", n_type: N_SECT_LOCAL, n_sect: 3u8, n_desc: 0u16, n_value: s3_addr + got_entries_off_in_sec3 })
+        let gb = push_u32_checked(syms.len(), "sym_got_base")?
+        syms.push(EmitSym { name: "_saot_got_$sym_id", n_type: N_SECT_LOCAL, n_sect: 6u8, n_desc: 0u16, n_value: s6_addr })
+        for gi in 0..got_entries.len() {
+            let si = push_u32_checked(syms.len(), "sym_got_slot")?
+            syms.push(EmitSym { name: "_sg_$gi", n_type: N_SECT_LOCAL, n_sect: 6u8, n_desc: 0u16, n_value: s6_addr + gi * 8 })
+            sym_got_slots.push(si)
+        }
+        sym_got_entries = .Some(ge)
+        sym_got_base = .Some(gb)
+    }
+    let nlocalsym = push_u32_checked(syms.len(), "nlocalsym")?
+
+    let iextdefsym = push_u32_checked(syms.len(), "iextdefsym")?
+    let sym_init = iextdefsym
+    syms.push(EmitSym { name: "_port_static_aot_init_$sym_id", n_type: N_SECT_EXT, n_sect: 1u8, n_desc: 0u16, n_value: s1_addr })
+    let sym_desc = push_u32_checked(syms.len(), "sym_desc")?
+    syms.push(EmitSym { name: "_port_static_aot_desc_$sym_id", n_type: N_SECT_EXT, n_sect: 4u8, n_desc: 0u16, n_value: s4_addr })
+    let nextdefsym = push_u32_checked(syms.len(), "nextdefsym")? - iextdefsym
+
+    let iundefsym = push_u32_checked(syms.len(), "iundefsym")?
+    let sym_register_desc = iundefsym
+    syms.push(EmitSym { name: "_port_static_aot_register_desc", n_type: N_UNDF_EXT, n_sect: 0u8, n_desc: 0u16, n_value: 0u64 })
+    let need_host_xfer = !opts.host_xfer_veneers.is_empty() || !opts.host_xfer_branches.is_empty()
+    let sym_host_xfer: Option<u32> = if need_host_xfer {
+        let idx = push_u32_checked(syms.len(), "sym_host_xfer")?
+        syms.push(EmitSym { name: "_port_static_aot_host_xfer", n_type: N_UNDF_EXT, n_sect: 0u8, n_desc: 0u16, n_value: 0u64 })
+        .Some(idx)
+    } else {
+        .None
+    }
+    if syms.len() >= MAX_RELOC_SYMS {
+        fail BundleError.Overflow { context: "$module_name: symbol count exceeds 24-bit Mach-O reloc index" }
+    }
+    let nundefsym = push_u32_checked(syms.len(), "nundefsym")? - iundefsym
+
+    // 9. Per-section relocations.
+    let s1_relocs: Vec<EmitReloc> = [
+        EmitReloc { address: 0u32, sym_idx: sym_desc, pcrel: true, length: 2u32, is_extern: true, rtype: ARM64_RELOC_PAGE21 },
+        EmitReloc { address: 4u32, sym_idx: sym_desc, pcrel: false, length: 2u32, is_extern: true, rtype: ARM64_RELOC_PAGEOFF12 },
+        EmitReloc { address: 8u32, sym_idx: sym_register_desc, pcrel: true, length: 2u32, is_extern: true, rtype: ARM64_RELOC_GOT_LOAD_PAGE21 },
+        EmitReloc { address: 12u32, sym_idx: sym_register_desc, pcrel: false, length: 2u32, is_extern: true, rtype: ARM64_RELOC_GOT_LOAD_PAGEOFF12 },
+    ]
+
+    let s2_relocs: Vec<EmitReloc> = []
+    if sym_host_xfer is .Some(hx) {
+        for vo in opts.host_xfer_veneers {
+            s2_relocs.push(EmitReloc { address: vo, sym_idx: hx, pcrel: true, length: 2u32, is_extern: true, rtype: ARM64_RELOC_GOT_LOAD_PAGE21 })
+            s2_relocs.push(EmitReloc { address: vo + 4u32, sym_idx: hx, pcrel: false, length: 2u32, is_extern: true, rtype: ARM64_RELOC_GOT_LOAD_PAGEOFF12 })
+        }
+        for bo in opts.host_xfer_branches {
+            s2_relocs.push(EmitReloc { address: bo, sym_idx: hx, pcrel: true, length: 2u32, is_extern: true, rtype: ARM64_RELOC_BRANCH26 })
+        }
+    }
+    for pair in got_reloc_sites {
+        let gsym = sym_got_slots[pair.1]
+        s2_relocs.push(EmitReloc { address: pair.0, sym_idx: gsym, pcrel: true, length: 2u32, is_extern: true, rtype: ARM64_RELOC_PAGE21 })
+        s2_relocs.push(EmitReloc { address: pair.0 + 4u32, sym_idx: gsym, pcrel: false, length: 2u32, is_extern: true, rtype: ARM64_RELOC_PAGEOFF12 })
+    }
+
+    let s4_relocs: Vec<EmitReloc> = [
+        EmitReloc { address: 48u32, sym_idx: sym_code, pcrel: false, length: 3u32, is_extern: true, rtype: ARM64_RELOC_UNSIGNED },
+        EmitReloc { address: 80u32, sym_idx: sym_entries, pcrel: false, length: 3u32, is_extern: true, rtype: ARM64_RELOC_UNSIGNED },
+        EmitReloc { address: 88u32, sym_idx: sym_name, pcrel: false, length: 3u32, is_extern: true, rtype: ARM64_RELOC_UNSIGNED },
+    ]
+    if sym_got_base is .Some(gb) && sym_got_entries is .Some(ge) {
+        s4_relocs.push(EmitReloc { address: 96u32, sym_idx: gb, pcrel: false, length: 3u32, is_extern: true, rtype: ARM64_RELOC_UNSIGNED })
+        s4_relocs.push(EmitReloc { address: 104u32, sym_idx: ge, pcrel: false, length: 3u32, is_extern: true, rtype: ARM64_RELOC_UNSIGNED })
+    }
+
+    let s5_relocs: Vec<EmitReloc> = [
+        EmitReloc { address: 0u32, sym_idx: sym_init, pcrel: false, length: 3u32, is_extern: true, rtype: ARM64_RELOC_UNSIGNED },
+    ]
+
+    // 10. Compute relocation, symbol, and string table offsets.
+    let seg_end = aot_add(seg_fileoff, seg_vmsize, "seg_end")?
+    let reloc_base = aot_align(seg_end, 8, "reloc_base")?
+    let s1_reloff = reloc_base
+    let s2_reloff = aot_add(s1_reloff, aot_mul(s1_relocs.len(), RELOC_INFO_SIZE, "s1_relocs")?, "s2_reloff")?
+    let s4_reloff = aot_add(s2_reloff, aot_mul(s2_relocs.len(), RELOC_INFO_SIZE, "s2_relocs")?, "s4_reloff")?
+    let s5_reloff = aot_add(s4_reloff, aot_mul(s4_relocs.len(), RELOC_INFO_SIZE, "s4_relocs")?, "s5_reloff")?
+    let symoff = aot_align(aot_add(s5_reloff, aot_mul(s5_relocs.len(), RELOC_INFO_SIZE, "s5_relocs")?, "symoff")?, 8, "symoff")?
+
+    let strtab = std.bytes.Bytes.new()
+    strtab.push_byte(0u8)
+    let sym_strx: Vec<u32> = Vec.with_capacity(syms.len())
+    for s in syms {
+        sym_strx.push(push_u32_checked(strtab.len(), "strx")?)
+        strtab.push_str(s.name)
+        strtab.push_byte(0u8)
+    }
+    let aligned_strtab = aot_align(strtab.len(), 8, "strtab")?
+    strtab.resize(aligned_strtab, 0u8)
+
+    let symtab_bytes = aot_mul(syms.len(), NLIST_64_SIZE, "symtab_bytes")?
+    let stroff = aot_add(symoff, symtab_bytes, "stroff")?
+    let total_size = aot_add(stroff, strtab.len(), "total_size")?
+    let _ = push_u32_checked(total_size, "Mach-O object size exceeds 32-bit file offset")?
+
+    let minos = if opts.minos != 0u32 { opts.minos } else { default_static_aot_minos(opts.platform) }
+
+    // 11. Serialize complete Mach-O `MH_OBJECT`.
+    let out = std.bytes.Bytes.with_capacity(total_size)
+    port_bytes.append_u32_le(mut out, MH_MAGIC_64)
+    port_bytes.append_u32_le(mut out, CPU_TYPE_ARM64)
+    port_bytes.append_u32_le(mut out, CPU_SUBTYPE_ARM64_ALL)
+    port_bytes.append_u32_le(mut out, MH_OBJECT)
+    port_bytes.append_u32_le(mut out, 4u32)
+    port_bytes.append_u32_le(mut out, push_u32_checked(sizeofcmds, "sizeofcmds")?)
+    port_bytes.append_u32_le(mut out, 0u32) // flags: intentionally omit MH_SUBSECTIONS_VIA_SYMBOLS
+    port_bytes.append_u32_le(mut out, 0u32) // reserved
+
+    // LC_SEGMENT_64 (unnamed segment covering all sections)
+    port_bytes.append_u32_le(mut out, LC_SEGMENT_64)
+    port_bytes.append_u32_le(mut out, push_u32_checked(seg_cmd_size, "seg_cmd_size")?)
+    push_pad16(mut out, "")
+    port_bytes.append_u64_le(mut out, 0u64) // vmaddr
+    port_bytes.append_u64_le(mut out, seg_vmsize)
+    port_bytes.append_u64_le(mut out, seg_fileoff)
+    port_bytes.append_u64_le(mut out, seg_vmsize)
+    port_bytes.append_u32_le(mut out, VM_PROT_RWX)
+    port_bytes.append_u32_le(mut out, VM_PROT_RWX)
+    port_bytes.append_u32_le(mut out, push_u32_checked(nsects, "nsects")?)
+    port_bytes.append_u32_le(mut out, 0u32) // flags
+
+    emit_section_hdr(mut out, "__text", "__TEXT", s1_addr, s1_size, seg_fileoff, 4u32, s1_reloff, s1_relocs.len(), S_REGULAR | S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)?
+    emit_section_hdr(mut out, "__saot_code", "__TEXT", s2_addr, s2_size, seg_fileoff, STATIC_AOT_CODE_ALIGN_LOG2, s2_reloff, s2_relocs.len(), S_REGULAR)?
+    emit_section_hdr(mut out, "__const", "__TEXT", s3_addr, s3_size, seg_fileoff, 3u32, 0u64, 0u64, S_REGULAR)?
+    emit_section_hdr(mut out, "__const", "__DATA", s4_addr, s4_size, seg_fileoff, 3u32, s4_reloff, s4_relocs.len(), S_REGULAR)?
+    emit_section_hdr(mut out, "__mod_init_func", "__DATA", s5_addr, s5_size, seg_fileoff, 3u32, s5_reloff, s5_relocs.len(), S_MOD_INIT_FUNC_POINTERS)?
+    if has_got {
+        emit_section_hdr(mut out, "__saot_got", "__DATA", s6_addr, s6_size, seg_fileoff, 3u32, 0u64, 0u64, S_REGULAR)?
+    }
+
+    // LC_BUILD_VERSION
+    port_bytes.append_u32_le(mut out, LC_BUILD_VERSION)
+    port_bytes.append_u32_le(mut out, 24u32)
+    port_bytes.append_u32_le(mut out, opts.platform.macho_platform_id())
+    port_bytes.append_u32_le(mut out, minos)
+    port_bytes.append_u32_le(mut out, minos)
+    port_bytes.append_u32_le(mut out, 0u32)
+
+    // LC_SYMTAB
+    port_bytes.append_u32_le(mut out, LC_SYMTAB)
+    port_bytes.append_u32_le(mut out, 24u32)
+    port_bytes.append_u32_le(mut out, push_u32_checked(symoff, "symoff")?)
+    port_bytes.append_u32_le(mut out, push_u32_checked(syms.len(), "nsyms")?)
+    port_bytes.append_u32_le(mut out, push_u32_checked(stroff, "stroff")?)
+    port_bytes.append_u32_le(mut out, push_u32_checked(strtab.len(), "strsize")?)
+
+    // LC_DYSYMTAB
+    port_bytes.append_u32_le(mut out, LC_DYSYMTAB)
+    port_bytes.append_u32_le(mut out, 80u32)
+    port_bytes.append_u32_le(mut out, 0u32)
+    port_bytes.append_u32_le(mut out, nlocalsym)
+    port_bytes.append_u32_le(mut out, iextdefsym)
+    port_bytes.append_u32_le(mut out, nextdefsym)
+    port_bytes.append_u32_le(mut out, iundefsym)
+    port_bytes.append_u32_le(mut out, nundefsym)
+    for _ in 0u64..12u64 {
+        port_bytes.append_u32_le(mut out, 0u32)
+    }
+
+    // Section payloads
+    out.resize(seg_fileoff, 0u8)
+    out.push_bytes(sec1.view_of())
+    out.resize(seg_fileoff + s2_addr, 0u8)
+    for w in code_buf {
+        port_bytes.append_u32_le(mut out, w)
+    }
+    out.resize(seg_fileoff + s3_addr, 0u8)
+    out.push_bytes(sec3.view_of())
+    out.resize(seg_fileoff + s4_addr, 0u8)
+    out.push_bytes(sec4.view_of())
+    out.resize(seg_fileoff + s5_addr + s5_size, 0u8)
+    if has_got {
+        out.resize(seg_fileoff + s6_addr + s6_size, 0u8)
+    }
+
+    // Relocation tables
+    out.resize(reloc_base, 0u8)
+    for r in s1_relocs {
+        push_reloc(mut out, r)
+    }
+    for r in s2_relocs {
+        push_reloc(mut out, r)
+    }
+    for r in s4_relocs {
+        push_reloc(mut out, r)
+    }
+    for r in s5_relocs {
+        push_reloc(mut out, r)
+    }
+
+    // nlist_64 table & string table
+    out.resize(symoff, 0u8)
+    for i in 0..syms.len() {
+        let s = syms[i]
+        port_bytes.append_u32_le(mut out, sym_strx[i])
+        out.push_byte(s.n_type)
+        out.push_byte(s.n_sect)
+        port_bytes.append_u16_le(mut out, s.n_desc)
+        port_bytes.append_u64_le(mut out, s.n_value)
+    }
+    out.push_bytes(strtab.view_of())
+
+    let object_bytes = out.len()
+    let report = StaticAotReport {
+        module_name: module_name.clone()
+        symbol_id: sym_id
+        platform: opts.platform
+        image_base: key.image_base
+        image_size: key.image_size
+        total_blocks
+        emitted_blocks
+        skipped_reloc_blocks
+        linked_direct
+        linked_cond
+        got_count: got_entries.len()
+        text_bytes: s2_size
+        object_bytes
+    }
+    (std.bytes.Bytes.into_vec(move out), report)
+}
+
+/// Decode raw `.aot` cache bytes (v5–v9) via `aot_format.decode` and emit an ARM64 `.aot.o`.
+pub fn emit_static_aot_object_from_aot_bytes(
+    aot_bytes: [u8],
+    opts: StaticAotEmitOptions,
+) -> (Vec<u8>, StaticAotReport) fails { BundleError } {
+    let decoded = try { aot_format.decode(aot_bytes)? } catch { e => fail map_aot_err(e) }
+    emit_static_aot_object(decoded.name, decoded.key, decoded.image, opts)?
+}
+
+// --- Static AOT inventory & PE base helpers (`crates/port-factory/src/static_aot.rs`) ---
+
+/// Return `HIGH_MACOS_EXE_BASE` when `pe` is a large (`>= 32 MiB`), low-based (`< 0x1_8000_0000`),
+/// large-address-aware, `DYNAMIC_BASE`, non-DLL PE32+ executable whose base relocations are all
+/// `IMAGE_REL_BASED_DIR64` (and at least one relocation is present).
+pub fn preferred_macos_exe_base_for_pe(pe: pe_image.Pe) -> Option<str> {
+    let h = pe.headers
+    if h.is_dll()
+        || h.size_of_image < HIGH_MACOS_EXE_MIN_IMAGE_BYTES
+        || h.image_base >= LOW_WINDOWS_EXE_BASE_LIMIT
+        || h.relocs_stripped()
+        || (h.characteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE) == 0u16
+        || (h.dll_characteristics & pe_image.consts.IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE) == 0u16
+    {
+        return .None
+    }
+    let saw_any = false
+    let .Ok(all_dir64) = (try {
+        pe.try_for_each_relocation { r =>
+            saw_any = true
+            r.kind == pe_image.consts.IMAGE_REL_BASED_DIR64
+        }?
+    }) else {
+        return .None
+    }
+    if saw_any && all_dir64 {
+        .Some(HIGH_MACOS_EXE_BASE)
+    } else {
+        .None
+    }
+}
+
+/// Convenience wrapper over `preferred_macos_exe_base_for_pe` accepting raw PE32+ bytes.
+pub fn preferred_macos_exe_base_for_bytes(data: [u8]) -> Option<str> {
+    let .Ok(pe) = (try pe_image.Pe.parse(data)) else { return .None }
+    preferred_macos_exe_base_for_pe(pe)
+}
+
+/// List non-empty `.aot.o` regular files inside `dir`, verifying that an object matching the
+/// sanitized primary executable basename (`<stem>.aot.o`, ASCII case-insensitive) was produced.
+pub fn emitted_static_aot_objects(dir: str, primary_exe: str) -> Vec<str> needs { std.sys.Fs } fails { BundleError } {
+    let base = basename_view(primary_exe)
+    if base.is_empty() {
+        fail BundleError.InvalidPath { path: primary_exe.clone(), reason: "missing primary executable name" }
+    }
+    let stem_b = std.text.Builder.with_capacity(base.len())
+    for cp in base.chars() {
+        if cp < 128u32 {
+            let b = cp.to_u8()
+            if std.text.is_ascii_alnum(b) || b == '.' || b == '-' {
+                stem_b.push_byte(b)
+            } else {
+                stem_b.push_byte('_')
+            }
+        } else {
+            stem_b.push_byte('_')
+        }
+    }
+    let stem = stem_b.finish()
+    let required = "$stem.aot.o"
+    let entries = list_dir_entries(dir)?
+    let found = false
+    let objects: Vec<str> = []
+    for entry in entries {
+        if !entry.name.ends_with(".aot.o") { continue }
+        let full = std.path.join(dir, entry.name)
+        let st = try {
+            std.sys.Fs.lstat(full)?
+        } catch {
+            e => fail map_io_err(full, "lstat", e)
+        }
+        if !(st.kind is .File) || st.len == 0 {
+            fail BundleError.InvalidAot { message: "invalid or empty static AOT object '${entry.name}'" }
+        }
+        if std.text.eq_ignore_ascii_case(entry.name, required) {
+            found = true
+        }
+        objects.push(move full)
+    }
+    if !found {
+        fail BundleError.NotFound { item: "static AOT object for $stem" }
+    }
+    objects.sort()
+    objects
+}
+
+/// Validate that `symbols` contain unique, non-empty, paired `_port_static_aot_desc_<id>` and
+/// `_port_static_aot_init_<id>` entries, returning the sorted module IDs.
+pub fn static_aot_module_ids_from_symbols(symbols: [str]) -> Vec<str> fails { BundleError } {
+    let descriptors: Set<str> = Set.new()
+    let initializers: Set<str> = Set.new()
+    for sym in symbols {
+        if port_manifest.strip_prefix_view(sym, "_port_static_aot_desc_") is .Some(id_v) {
+            let id = id_v.to_owned()
+            if id.is_empty() || !descriptors.insert(move id) {
+                fail BundleError.InvalidAot { message: "duplicate or empty static AOT descriptor '$sym'" }
+            }
+        } else if port_manifest.strip_prefix_view(sym, "_port_static_aot_init_") is .Some(id_v) {
+            let id = id_v.to_owned()
+            if id.is_empty() || !initializers.insert(move id) {
+                fail BundleError.InvalidAot { message: "duplicate or empty static AOT initializer '$sym'" }
+            }
+        }
+    }
+    let desc_sorted = port_manifest.sorted_set_items(descriptors)
+    let init_sorted = port_manifest.sorted_set_items(initializers)
+    if desc_sorted != init_sorted {
+        fail BundleError.InvalidAot { message: "unpaired static AOT descriptors and initializers" }
+    }
+    desc_sorted
+}
+
+/// Inspect an ARM64 Mach-O (thin or fat) binary's exported defined symbols and return its sorted,
+/// paired static AOT module IDs (pure binary inspection; never spawns `xcrun nm`).
+pub fn linked_static_aot_module_ids(macho_bytes: [u8]) -> Vec<str> fails { BundleError } {
+    let slice = extract_arm64_slice(macho_bytes)?
+    let info = inspect_macho(slice)?
+    if !info.is_arm64() {
+        fail macho_err(4, "Mach-O image is not arm64")
+    }
+    let syms = read_symbols(slice, info)?
+    let names: Vec<str> = []
+    for s in syms {
+        let is_ext_defined = (s.n_type & N_EXT) != 0u8 && (s.n_type & N_TYPE_MASK) == N_SECT
+        if is_ext_defined {
+            names.push(s.name.clone())
+        }
+    }
+    static_aot_module_ids_from_symbols(names.view_of())?
+}
+
+/// Require `expected > 0 && actual == expected` linked static AOT modules.
+pub fn check_static_aot_count(actual: u64, expected: u64) fails { BundleError } {
+    if expected == 0 || actual != expected {
+        fail BundleError.InvalidAot {
+            message: "expected $expected static AOT module(s), found $actual"
+        }
+    }
+}
+
+/// Insert/update `PortStaticAOTModules` in an Apple XML 1.0 plist using `factory_doctor.plist_xml`.
+pub fn mark_plist_static_aot(plist_xml: str, count: u64) -> str fails { BundleError } {
+    let val = try {
+        factory_doctor.plist_xml.parse_xml(plist_xml)?
+    } catch {
+        e => fail map_doctor_err_plist(e)
+    }
+    let dict = match val {
+        .Dictionary(d) => d
+        _ => fail BundleError.InvalidPlist { message: "Info.plist root must be a <dict>" }
+    }
+    let mut_dict = dict
+    mut_dict.insert(STATIC_AOT_PLIST_KEY.clone(), .String("$count"))
+    let wrapped = factory_doctor.plist_xml.PlistValue.Dictionary(move mut_dict)
+    try {
+        wrapped.to_xml_string()?
+    } catch {
+        e => fail map_doctor_err_plist(e)
+    }
+}
