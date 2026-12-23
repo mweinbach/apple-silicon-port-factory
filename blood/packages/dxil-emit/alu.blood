@@ -1,0 +1,636 @@
+namespace dxil_emit
+
+// Scalar ALU, bitwise, shifts, exact IEEE-754 ordered/unordered `fcmp`, `icmp`,
+// casts, `select`, `extractvalue`, bit-exact constants, and `dx.op.*` math and
+// bit intrinsics.
+//
+// Note on `dxil_parse.Op`: LLVM vector ops are already expanded to scalar SSA
+// during import (`dxil_parse.decode_vector`), and `dxil_parse.Op` only exposes
+// `Extract(u32)` (no `InsertValue` variant exists in the verified DXIL SSA IR).
+
+priv fn msl_type(ty: dxil_parse.Ty) -> str fails { EmitError } {
+    msl_type_for(ty, false)?
+}
+
+priv fn msl_type_for(ty: dxil_parse.Ty, native_half: bool) -> str fails { EmitError } {
+    match ty {
+        .Scalar(.Bool) => "bool"
+        .Scalar(.U8) | .Scalar(.U32) => "uint"
+        .Scalar(.U64) | .Scalar(.F64) => "ulong"
+        .Scalar(.F32) => "float"
+        .Scalar(.MinFloat) => if native_half { "half" } else { "float" }
+        .Pointer { .. } => "uint"
+        .CompareExchange | .SplitDouble => "uint2"
+        .Resource(.F32) | .CBuffer(.F32) => "float4"
+        .Resource(.U32) | .CBuffer(.U32) | .Dimensions | .Mask => "uint4"
+        other => fail .Unsupported("MSL value type ${std.text.show(other)}")
+    }
+}
+
+/// Format a bit-exact MSL literal for `ty` and raw `bits` so `-0.0`, `NaN`,
+/// `+/-Inf`, and subnormals never lose precision in decimal round-trips.
+priv fn literal_for(ty: dxil_parse.Ty, bits: u64, native_half: bool) -> str fails { EmitError } {
+    if ty == dxil_parse.ULONG || ty == dxil_parse.DOUBLE {
+        return fmt_hex_u64_lit(bits)
+    }
+    if bits > std.u32.MAX.to_u64() {
+        fail .Invalid("32-bit literal exceeds u32")
+    }
+    let b32 = bits.to_u32()
+    match ty {
+        .Scalar(.Bool) => if b32 != 0u32 { "true" } else { "false" }
+        .Scalar(.U8) => "${b32 & 0xFFu32}u"
+        .Scalar(.U32) => "${b32}u"
+        .Scalar(.F32) => "as_type<float>(${fmt_hex_u32_lit(b32)})"
+        .Scalar(.MinFloat) => {
+            let f = "as_type<float>(${fmt_hex_u32_lit(b32)})"
+            if native_half { "half($f)" } else { f }
+        }
+        other => fail .Unsupported("literal for ${std.text.show(other)}")
+    }
+}
+
+priv fn value_for(shader: dxil_parse.Shader, id: u64, native_half: bool) -> str fails { EmitError } {
+    let v = shader_value(shader, id)?
+    match v.data {
+        .Address { base: _, bytes } => "${bytes}u"
+        .Result => "v$id"
+        .Zero => literal_for(v.ty, 0u64, native_half)?
+        .Bits(x) => literal_for(v.ty, x, native_half)?
+        .Undef => fail .Unsupported("live undef operand %$id")
+        .Packed(_) => fail .Unsupported("live packed constant %$id")
+        _ => fail .Invalid("non-executable operand %$id")
+    }
+}
+
+priv fn value_str(shader: dxil_parse.Shader, id: u64) -> str fails { EmitError } {
+    value_for(shader, id, false)?
+}
+
+priv fn emit_binary(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+    ty: dxil_parse.Ty,
+    code: u32,
+    mut st: EmitState,
+) fails { EmitError } {
+    if inst.args.len() != 2u64 {
+        fail .Invalid("binary instruction expects 2 operands")
+    }
+    let nh = st.native_half
+    let x = value_for(shader, inst.args[0], nh)?
+    let y = value_for(shader, inst.args[1], nh)?
+    if ty == dxil_parse.DOUBLE {
+        if code == 2u32 {
+            st.flags.need_binary64 = true
+            emit_assign(mut out, inst, "pf_dmul($x, $y)")?
+            return
+        }
+        fail .Unsupported("f64 binary opcode $code")
+    }
+    if ty == dxil_parse.FLOAT || ty == dxil_parse.MIN_FLOAT {
+        let expr: str = match code {
+            0 => "($x + $y)"
+            1 => "($x - $y)"
+            2 => "($x * $y)"
+            4 => "($x / $y)"
+            6 => "fmod($x, $y)"
+            _ => fail .Unsupported("floating binary opcode $code")
+        }
+        emit_assign(mut out, inst, expr)?
+        return
+    }
+    if ty == dxil_parse.BOOL {
+        let expr: str = match code {
+            10 => "($x && $y)"
+            11 => "($x || $y)"
+            12 => "($x != $y)"
+            _ => fail .Unsupported("boolean binary opcode $code")
+        }
+        emit_assign(mut out, inst, expr)?
+        return
+    }
+    if ty == dxil_parse.UINT {
+        let expr: str = match code {
+            0 => "($x + $y)"
+            1 => "($x - $y)"
+            2 => "($x * $y)"
+            3 => {
+                st.flags.need_div32 = true
+                "pf_udiv32($x, $y)"
+            }
+            4 => {
+                st.flags.need_div32 = true
+                "pf_sdiv32($x, $y)"
+            }
+            5 => {
+                st.flags.need_div32 = true
+                "pf_urem32($x, $y)"
+            }
+            6 => {
+                st.flags.need_div32 = true
+                "pf_srem32($x, $y)"
+            }
+            7 => "($x << ($y & 31u))"
+            8 => "($x >> ($y & 31u))"
+            9 => "as_type<uint>(as_type<int>($x) >> as_type<int>($y & 31u))"
+            10 => "($x & $y)"
+            11 => "($x | $y)"
+            12 => "($x ^ $y)"
+            _ => fail .Unsupported("i32 binary opcode $code")
+        }
+        emit_assign(mut out, inst, expr)?
+        return
+    }
+    if ty == dxil_parse.ULONG {
+        let expr: str = match code {
+            0 => "($x + $y)"
+            1 => "($x - $y)"
+            2 => "($x * $y)"
+            3 => {
+                st.flags.need_div64 = true
+                "pf_udiv64($x, $y)"
+            }
+            4 => {
+                st.flags.need_div64 = true
+                "pf_sdiv64($x, $y)"
+            }
+            5 => {
+                st.flags.need_div64 = true
+                "pf_urem64($x, $y)"
+            }
+            6 => {
+                st.flags.need_div64 = true
+                "pf_srem64($x, $y)"
+            }
+            7 => "($x << ($y & 63ul))"
+            8 => "($x >> ($y & 63ul))"
+            9 => "as_type<ulong>(as_type<long>($x) >> as_type<long>($y & 63ul))"
+            10 => "($x & $y)"
+            11 => "($x | $y)"
+            12 => "($x ^ $y)"
+            _ => fail .Unsupported("i64 binary opcode $code")
+        }
+        emit_assign(mut out, inst, expr)?
+        return
+    }
+    fail .Unsupported("binary opcode $code on ${std.text.show(ty)}")
+}
+
+priv fn emit_cast(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+    ty: dxil_parse.Ty,
+    code: u32,
+    fast: bool,
+    mut st: EmitState,
+) fails { EmitError } {
+    if inst.args.len() != 1u64 {
+        fail .Invalid("cast instruction expects 1 operand")
+    }
+    let nh = st.native_half
+    let src = shader_ty(shader, inst.args[0])?
+    let x = value_for(shader, inst.args[0], nh)?
+    let expr: str = match code {
+        0 => {
+            if ty == dxil_parse.UINT {
+                "uint($x)"
+            } else if ty == dxil_parse.BYTE {
+                "(uint($x) & 0xffu)"
+            } else if ty == dxil_parse.BOOL {
+                if src == dxil_parse.ULONG {
+                    "(($x & 1ul) != 0ul)"
+                } else {
+                    "(($x & 1u) != 0u)"
+                }
+            } else {
+                fail .Unsupported("trunc from ${std.text.show(src)} to ${std.text.show(ty)}")
+            }
+        }
+        1 => {
+            if ty == dxil_parse.ULONG {
+                "ulong($x)"
+            } else if ty == dxil_parse.UINT {
+                "uint($x)"
+            } else {
+                fail .Unsupported("zext from ${std.text.show(src)} to ${std.text.show(ty)}")
+            }
+        }
+        2 => {
+            if src == dxil_parse.BOOL && ty == dxil_parse.UINT {
+                "(0u - uint($x))"
+            } else if src == dxil_parse.BOOL && ty == dxil_parse.ULONG {
+                "(0ul - ulong($x))"
+            } else if src == dxil_parse.UINT && ty == dxil_parse.ULONG {
+                "as_type<ulong>(long(as_type<int>($x)))"
+            } else {
+                fail .Unsupported("sext from ${std.text.show(src)} to ${std.text.show(ty)}")
+            }
+        }
+        3 => {
+            let fx = if src == dxil_parse.MIN_FLOAT && nh { "float($x)" } else { x }
+            if ty == dxil_parse.UINT && src != dxil_parse.DOUBLE {
+                if fast {
+                    "uint($fx)"
+                } else {
+                    st.flags.need_ftou32 = true
+                    "pf_ftou($fx)"
+                }
+            } else if ty == dxil_parse.ULONG && src != dxil_parse.DOUBLE {
+                st.flags.need_ftou64 = true
+                "pf_ftou64($fx)"
+            } else {
+                fail .Unsupported("fptoui from ${std.text.show(src)} to ${std.text.show(ty)}")
+            }
+        }
+        4 => {
+            let fx = if src == dxil_parse.MIN_FLOAT && nh { "float($x)" } else { x }
+            if ty == dxil_parse.UINT && src != dxil_parse.DOUBLE {
+                if fast {
+                    "as_type<uint>(int($fx))"
+                } else {
+                    st.flags.need_ftoi32 = true
+                    "pf_ftoi($fx)"
+                }
+            } else if ty == dxil_parse.ULONG && src != dxil_parse.DOUBLE {
+                st.flags.need_ftoi64 = true
+                "pf_ftoi64($fx)"
+            } else {
+                fail .Unsupported("fptosi from ${std.text.show(src)} to ${std.text.show(ty)}")
+            }
+        }
+        5 => {
+            if ty == dxil_parse.FLOAT {
+                "float($x)"
+            } else if ty == dxil_parse.MIN_FLOAT {
+                if nh { "half(float($x))" } else { "float($x)" }
+            } else {
+                fail .Unsupported("uitofp from ${std.text.show(src)} to ${std.text.show(ty)}")
+            }
+        }
+        6 => {
+            let signed_f: str = if src == dxil_parse.UINT {
+                "float(as_type<int>($x))"
+            } else if src == dxil_parse.ULONG {
+                "float(as_type<long>($x))"
+            } else if src == dxil_parse.BOOL {
+                "float(as_type<int>(0u - uint($x)))"
+            } else {
+                fail .Unsupported("sitofp from ${std.text.show(src)} to ${std.text.show(ty)}")
+            }
+            if ty == dxil_parse.FLOAT {
+                signed_f
+            } else if ty == dxil_parse.MIN_FLOAT {
+                if nh { "half($signed_f)" } else { signed_f }
+            } else {
+                fail .Unsupported("sitofp from ${std.text.show(src)} to ${std.text.show(ty)}")
+            }
+        }
+        7 => {
+            if src == dxil_parse.FLOAT && ty == dxil_parse.MIN_FLOAT {
+                if nh { "half($x)" } else { x }
+            } else if src == dxil_parse.DOUBLE && ty == dxil_parse.FLOAT {
+                st.flags.need_binary64 = true
+                "pf_dtof($x)"
+            } else {
+                fail .Unsupported("fptrunc from ${std.text.show(src)} to ${std.text.show(ty)}")
+            }
+        }
+        8 => {
+            if src == dxil_parse.MIN_FLOAT && ty == dxil_parse.FLOAT {
+                if nh { "float($x)" } else { x }
+            } else if src == dxil_parse.FLOAT && ty == dxil_parse.DOUBLE {
+                st.flags.need_binary64 = true
+                "pf_ftod($x)"
+            } else {
+                fail .Unsupported("fpext from ${std.text.show(src)} to ${std.text.show(ty)}")
+            }
+        }
+        11 => {
+            let same_32 = (src == dxil_parse.FLOAT && ty == dxil_parse.UINT)
+                || (src == dxil_parse.UINT && ty == dxil_parse.FLOAT)
+            let same_64 = (src == dxil_parse.DOUBLE && ty == dxil_parse.ULONG)
+                || (src == dxil_parse.ULONG && ty == dxil_parse.DOUBLE)
+            if same_32 {
+                "as_type<${msl_type(ty)?}>($x)"
+            } else if same_64 {
+                x
+            } else {
+                fail .Unsupported("bitcast from ${std.text.show(src)} to ${std.text.show(ty)}")
+            }
+        }
+        _ => fail .Unsupported("cast opcode $code")
+    }
+    emit_assign(mut out, inst, expr)?
+}
+
+priv fn cmp_rel_symbol(pred: u32) -> str fails { EmitError } {
+    match (pred - 2u32) % 4u32 {
+        0 => ">"
+        1 => ">="
+        2 => "<"
+        3 => "<="
+        _ => fail .Invalid("comparison predicate $pred")
+    }
+}
+
+priv fn emit_compare(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+    pred: u32,
+    flags: u32,
+    fast: bool,
+    native_half: bool,
+) fails { EmitError } {
+    if inst.args.len() != 2u64 {
+        fail .Invalid("compare instruction expects 2 operands")
+    }
+    let op_ty = shader_ty(shader, inst.args[0])?
+    let x = value_for(shader, inst.args[0], native_half)?
+    let y = value_for(shader, inst.args[1], native_half)?
+    if pred <= 15u32 {
+        if op_ty == dxil_parse.DOUBLE {
+            fail .Unsupported("f64 comparison predicate $pred")
+        }
+        if op_ty != dxil_parse.FLOAT && op_ty != dxil_parse.MIN_FLOAT {
+            fail .Invalid("fcmp on non-float type ${std.text.show(op_ty)}")
+        }
+        // Only drop explicit NaN guards when `fast` (bit 0) or `nnan` (bit 1) is set.
+        let drop_nan = fast && (flags & 3u32) != 0u32
+        let uno = "(isnan($x) || isnan($y))"
+        let expr: str = match pred {
+            0 => "false"
+            1 => "($x == $y)"
+            2 | 3 | 4 | 5 => "($x ${cmp_rel_symbol(pred)?} $y)"
+            6 => if drop_nan { "($x != $y)" } else { "(!$uno && $x != $y)" }
+            7 => "!$uno"
+            8 => uno
+            9 => if drop_nan { "($x == $y)" } else { "($uno || $x == $y)" }
+            10 | 11 | 12 | 13 => "($uno || $x ${cmp_rel_symbol(pred)?} $y)"
+            14 => "($x != $y)"
+            15 => "true"
+            _ => fail .Unsupported("fcmp predicate $pred")
+        }
+        emit_assign(mut out, inst, expr)?
+        return
+    }
+    if pred >= 32u32 && pred <= 41u32 {
+        let expr: str = match pred {
+            32 => "($x == $y)"
+            33 => "($x != $y)"
+            34 | 35 | 36 | 37 => "($x ${cmp_rel_symbol(pred)?} $y)"
+            38 | 39 | 40 | 41 => {
+                let sym = cmp_rel_symbol(pred)?
+                if op_ty == dxil_parse.ULONG {
+                    "(as_type<long>($x) $sym as_type<long>($y))"
+                } else {
+                    "(as_type<int>($x) $sym as_type<int>($y))"
+                }
+            }
+            _ => fail .Unsupported("icmp predicate $pred")
+        }
+        emit_assign(mut out, inst, expr)?
+        return
+    }
+    fail .Unsupported("comparison predicate $pred")
+}
+
+priv fn emit_select(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+    native_half: bool,
+) fails { EmitError } {
+    if inst.args.len() != 3u64 {
+        fail .Invalid("select expects 3 operands")
+    }
+    let cond = value_for(shader, inst.args[0], native_half)?
+    let yes = value_for(shader, inst.args[1], native_half)?
+    let no = value_for(shader, inst.args[2], native_half)?
+    emit_assign(mut out, inst, "($cond ? $yes : $no)")?
+}
+
+priv fn emit_extract(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+    index: u32,
+    native_half: bool,
+) fails { EmitError } {
+    if inst.args.len() != 1u64 {
+        fail .Invalid("extractvalue expects 1 operand")
+    }
+    let src_ty = shader_ty(shader, inst.args[0])?
+    let src = value_for(shader, inst.args[0], native_half)?
+    match src_ty {
+        .CompareExchange => {
+            if index == 0u32 {
+                emit_assign(mut out, inst, "$src.x")?
+            } else if index == 1u32 {
+                emit_assign(mut out, inst, "($src.y != 0u)")?
+            } else {
+                fail .Invalid("cmpxchg extract index $index out of range")
+            }
+        }
+        .SplitDouble => {
+            if index >= 2u32 {
+                fail .Invalid("splitDouble extract index $index out of range")
+            }
+            emit_assign(mut out, inst, "$src[$index]")?
+        }
+        .Resource(_) => {
+            if index >= 4u32 {
+                fail .Unsupported("tiled/sparse residency status (lane $index)")
+            }
+            emit_assign(mut out, inst, "$src[$index]")?
+        }
+        .CBuffer(_) | .Dimensions => {
+            if index >= 4u32 {
+                fail .Invalid("aggregate extract index $index out of range")
+            }
+            emit_assign(mut out, inst, "$src[$index]")?
+        }
+        .Mask => fail .Unsupported("excluded feature: wave mask extraction")
+        other => fail .Unsupported("extractvalue on ${std.text.show(other)}")
+    }
+}
+
+priv fn is_math_opcode(op: u32) -> bool {
+    (op >= 6u32 && op <= 40u32)
+        || op == 46u32
+        || op == 48u32
+        || op == 49u32
+        || op == 51u32
+        || op == 52u32
+        || op == 53u32
+        || op == 54u32
+        || op == 55u32
+        || op == 56u32
+        || op == 130u32
+        || op == 131u32
+}
+
+priv fn trig_or_exp_name(op: u32, fast: bool) -> str {
+    let prefix = if fast { "fast::" } else { "precise::" }
+    let base: str = match op {
+        12 => "cos"
+        13 => "sin"
+        14 => "tan"
+        15 => "acos"
+        16 => "asin"
+        17 => "atan"
+        18 => "cosh"
+        19 => "sinh"
+        20 => "tanh"
+        21 => "exp2"
+        23 => "log2"
+        24 => "sqrt"
+        _ => "rsqrt"
+    }
+    "$prefix$base"
+}
+
+priv fn emit_math(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+    op: u32,
+    cfg: dxil_bind.StageEmitConfig,
+    fast: bool,
+    mut st: EmitState,
+) fails { EmitError } {
+    let a = inst.args
+    let .Some(sig) = dxil_parse.math_signature(op) else {
+        fail .Unsupported("math intrinsic opcode $op")
+    }
+    if a.len() != sig.params.len() {
+        fail .Invalid("math intrinsic opcode $op expects ${sig.params.len()} operands, got ${a.len()}")
+    }
+    let args: Vec<str> = Vec.with_capacity(a.len())
+    for id in a {
+        args.push(value_for(shader, id, st.native_half)?)
+    }
+    let expr: str = match op {
+        6 => "fabs(${args[0]})"
+        7 => {
+            if fast {
+                "saturate(${args[0]})"
+            } else {
+                st.flags.need_saturate = true
+                "pf_saturate(${args[0]})"
+            }
+        }
+        8 => "isnan(${args[0]})"
+        9 => "isinf(${args[0]})"
+        10 => "isfinite(${args[0]})"
+        11 => "isnormal(${args[0]})"
+        12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 23 | 24 | 25 => {
+            "${trig_or_exp_name(op, fast)}(${args[0]})"
+        }
+        22 => {
+            if fast {
+                "fract(${args[0]})"
+            } else {
+                st.flags.need_fract = true
+                "pf_fract(${args[0]})"
+            }
+        }
+        26 => "rint(${args[0]})"
+        27 => "floor(${args[0]})"
+        28 => "ceil(${args[0]})"
+        29 => "trunc(${args[0]})"
+        30 => "reverse_bits(${args[0]})"
+        31 => "popcount(${args[0]})"
+        32 => "(${args[0]} == 0u ? ~0u : ctz(${args[0]}))"
+        33 => {
+            st.flags.need_first_hi = true
+            "pf_first_hi(${args[0]})"
+        }
+        34 => {
+            st.flags.need_first_hi = true
+            "pf_first_hi(as_type<int>(${args[0]}) < 0 ? ~${args[0]} : ${args[0]})"
+        }
+        35 => {
+            if fast {
+                "fmax(${args[0]}, ${args[1]})"
+            } else {
+                st.flags.need_min_max = true
+                "pf_max(${args[0]}, ${args[1]})"
+            }
+        }
+        36 => {
+            if fast {
+                "fmin(${args[0]}, ${args[1]})"
+            } else {
+                st.flags.need_min_max = true
+                "pf_min(${args[0]}, ${args[1]})"
+            }
+        }
+        37 => "as_type<uint>(max(as_type<int>(${args[0]}), as_type<int>(${args[1]})))"
+        38 => "as_type<uint>(min(as_type<int>(${args[0]}), as_type<int>(${args[1]})))"
+        39 => "max(${args[0]}, ${args[1]})"
+        40 => "min(${args[0]}, ${args[1]})"
+        46 => {
+            if fast {
+                "fma(${args[0]}, ${args[1]}, ${args[2]})"
+            } else {
+                "((${args[0]} * ${args[1]}) + ${args[2]})"
+            }
+        }
+        48 | 49 => "((${args[0]} * ${args[1]}) + ${args[2]})"
+        51 => {
+            st.flags.need_bitfields = true
+            "pf_extract(${args[0]}, ${args[1]}, ${args[2]}, true)"
+        }
+        52 => {
+            st.flags.need_bitfields = true
+            "pf_extract(${args[0]}, ${args[1]}, ${args[2]}, false)"
+        }
+        53 => {
+            st.flags.need_bitfields = true
+            "pf_insert(${args[0]}, ${args[1]}, ${args[2]}, ${args[3]})"
+        }
+        54 | 55 | 56 => {
+            let n = args.len() / 2u64
+            if fast {
+                let lhs: Vec<str> = Vec.with_capacity(n)
+                let rhs: Vec<str> = Vec.with_capacity(n)
+                for k in 0u64..n {
+                    lhs.push(args[k].clone())
+                    rhs.push(args[n + k].clone())
+                }
+                "dot(float$n(${join_comma(lhs)}), float$n(${join_comma(rhs)}))"
+            } else {
+                let terms = std.bytes.Bytes.new()
+                for k in 0u64..n {
+                    if k > 0u64 {
+                        terms.push_str(" + ")
+                    }
+                    terms.push_str("(${args[k]} * ${args[n + k]})")
+                }
+                bytes_to_str(move terms)?
+            }
+        }
+        130 => {
+            if fast && cfg.rtz_half_pack {
+                "uint(as_type<ushort>(half(${args[0]})))"
+            } else {
+                st.flags.need_pack_half = true
+                "pf_pack_half(${args[0]})"
+            }
+        }
+        131 => {
+            if fast {
+                "float(as_type<half>(ushort(${args[0]})))"
+            } else {
+                st.flags.need_unpack_half = true
+                "pf_unpack_half(${args[0]})"
+            }
+        }
+        _ => fail .Unsupported("math intrinsic opcode $op")
+    }
+    emit_assign(mut out, inst, expr)?
+}

@@ -1,0 +1,146 @@
+namespace dxil_emit
+
+// Read-only integration test sweeping all 392 tracked `.dxil` fixtures under
+// `../crates/dxil-metal/tests/fixtures/` (85) and `../crates/dxil-metal/src/` (307)
+// through `translate_unoptimized(data, default_config())`.
+//
+// Verifies 0 traps, 0 `Invalid` errors, non-empty MSL 4 output on every `Ok`
+// fixture, and exact deterministic outcome counts across all categories.
+
+priv fn collect_dxil_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    for entry in entries {
+        let path = std.path.join(dir, entry.name)
+        if entry.kind == .Dir {
+            collect_dxil_files(path, mut out)?
+        } else if entry.name.ends_with(".dxil") {
+            out.push(move path)
+        }
+    }
+}
+
+test "translates all 392 tracked dxil fixtures with zero traps and zero invalid errors" {
+    provide { std.sys.SystemFs } {
+        let files: Vec<str> = []
+        collect_dxil_files("../crates/dxil-metal/tests/fixtures", mut files)?
+        collect_dxil_files("../crates/dxil-metal/src", mut files)?
+        files.sort()
+        assert files.len() == 392u64
+
+        let cfg = default_config()
+        let ok_count: u64 = 0u64
+        let unsup_count: u64 = 0u64
+        let inv_count: u64 = 0u64
+        let unsup_stage: u64 = 0u64
+        let unsup_wave: u64 = 0u64
+        let unsup_undef_phi: u64 = 0u64
+        let unsup_no_pos_vs: u64 = 0u64
+        let unsup_sm68_bar: u64 = 0u64
+        let unsup_sm_gt_66: u64 = 0u64
+        let unsup_rov: u64 = 0u64
+        let unsup_f64_bin: u64 = 0u64
+        let unsup_inc_rt: u64 = 0u64
+        let unsup_cmp_gather: u64 = 0u64
+        let unsup_parse_other: u64 = 0u64
+        let unsup_unclassified: u64 = 0u64
+
+        for path in files {
+            let data = std.sys.Fs.read(path)?
+            match (try translate_unoptimized(data, cfg)) {
+                .Ok(emitted) => {
+                    assert !emitted.msl.is_empty()
+                    assert emitted.msl.contains("#include <metal_stdlib>")
+                    assert emitted.msl.contains("using namespace metal;")
+                    assert !emitted.entry_name.is_empty()
+                    ok_count += 1u64
+                }
+                .Err(.Unsupported(msg)) => {
+                    unsup_count += 1u64
+                    if msg.contains("excluded stage:") || msg.contains("shader stage ") {
+                        unsup_stage += 1u64
+                    } else if msg.contains("excluded feature: wave")
+                        || msg.contains("WaveOpsIncludeHelperLanes")
+                        || msg.contains("WaveSize ")
+                    {
+                        unsup_wave += 1u64
+                    } else if msg.contains("unrefined undef PHI") {
+                        unsup_undef_phi += 1u64
+                    } else if msg == "raster vertex entry needs SV_Position" {
+                        unsup_no_pos_vs += 1u64
+                    } else if msg.contains("SM 6.8 extended barrier") {
+                        unsup_sm68_bar += 1u64
+                    } else if msg.contains("supported: SM 6.0-6.6") {
+                        unsup_sm_gt_66 += 1u64
+                    } else if msg.contains("excluded feature: raster_order") {
+                        unsup_rov += 1u64
+                    } else if msg.contains("on Scalar(F64)") {
+                        unsup_f64_bin += 1u64
+                    } else if msg.contains("incomplete SV_TARGET") {
+                        unsup_inc_rt += 1u64
+                    } else if msg.contains("comparison gather") {
+                        unsup_cmp_gather += 1u64
+                    } else if msg.contains("256-byte counter UAV")
+                        || msg.contains("shader flags 0x400000000")
+                        || msg == "shader flags 0x1000"
+                        || msg.contains("storage type 0, expected 32-bit words")
+                    {
+                        unsup_parse_other += 1u64
+                    } else {
+                        unsup_unclassified += 1u64
+                    }
+                }
+                .Err(.Invalid(_)) => {
+                    inv_count += 1u64
+                }
+            }
+        }
+        assert ok_count == 295u64
+        assert unsup_count == 97u64
+        assert inv_count == 0u64
+        assert unsup_stage == 34u64
+        assert unsup_wave == 31u64
+        assert unsup_undef_phi == 12u64
+        assert unsup_no_pos_vs == 7u64
+        assert unsup_sm68_bar == 4u64
+        assert unsup_sm_gt_66 == 1u64
+        assert unsup_rov == 1u64
+        assert unsup_f64_bin == 1u64
+        assert unsup_inc_rt == 1u64
+        assert unsup_cmp_gather == 1u64
+        assert unsup_parse_other == 4u64
+        assert unsup_unclassified == 0u64
+
+        // Verify `translate_unoptimized_with_root` requires an explicit root signature for resources.
+        let disp = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/dispatch_axis.cs.dxil")?
+        let opts = shader_types.CompileOptions.default()
+        let tgt = shader_types.MetalTarget.macos(26u16, 0u16)
+        let no_rs = try translate_unoptimized_with_root(disp, .None, opts, .Strict, tgt, false)
+        assert no_rs is .Err(.Unsupported(_))
+        let sh = dxil_parse.parse_container(disp)?
+        let rs = dxil_bind.covering_root_signature(sh, 0u32)?
+        let with_rs = translate_unoptimized_with_root(disp, .Some(rs), opts, .Strict, tgt, false)?
+        assert with_rs.stage == .Compute
+        assert with_rs.entry_name == "port_compute"
+        assert with_rs.reflection.function_name == "port_compute"
+
+        // Verify fragment fixture reflection & entry name override.
+        let ps_bytes = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/native_graphics.ps.dxil")?
+        let ps_cfg = default_config()
+        ps_cfg.function_name = "my_ps"
+        ps_cfg.int_rt_mask = 1u8
+        let ps_em = translate_unoptimized(ps_bytes, ps_cfg)?
+        assert ps_em.stage == .Fragment
+        assert ps_em.entry_name == "my_ps"
+        assert ps_em.msl.contains("[[host_name(\"my_ps\")]]")
+        assert ps_em.msl.contains("as_type<uint>(")
+
+        // Verify `EmitError` `Show` / helpers.
+        let err_u = EmitError.Unsupported("demo").at("ctx")
+        assert err_u.is_unsupported()
+        assert !err_u.is_invalid()
+        assert std.text.show(err_u).contains("ctx: demo")
+        let err_i = EmitError.Invalid("bad")
+        assert err_i.is_invalid()
+        assert std.text.show(err_i).contains("bad")
+    }
+}

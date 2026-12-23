@@ -1,0 +1,1039 @@
+namespace dxil_emit
+
+// Pure unit tests for `dxil_emit` (zero host capabilities required).
+// Covers ALU, bit-exact float constants, NaN-exact `fcmp`, `saturate`, safe
+// integer div/rem & masked shifts, half packing/unpacking, bitfields, `f64`,
+// `MinFloat`, `fast_math` / `!dx.precise` / `rtz_half_pack`, parallel PHI cycle
+// swap, structured/scoped/block-selector CFG tiers, `OptHints`, AS0/AS3/alloca
+// storage, shared/UAV 32-bit atomics, barriers, CBV/raw/structured buffers,
+// UAV counters, textures, typed buffers, CS/VS/PS stage interfaces, `eval*`,
+// and honest `EmitError.Unsupported` rejection of every excluded stage/feature.
+
+priv fn push_val(mut sh: dxil_parse.Shader, ty: dxil_parse.Ty, move data: dxil_parse.Data) -> u64 {
+    let id = sh.values.len()
+    sh.values.push(dxil_parse.Value { ty, data })
+    id
+}
+
+priv fn make_profile(kind: dxbc_core.ProgramKind, major: u8, minor: u8) -> dxbc_core.ProgramInfo {
+    dxbc_core.ProgramInfo {
+        kind
+        major
+        minor
+        dxil_version: 0x100u32 | minor.to_u32()
+    }
+}
+
+priv fn make_cs(minor: u8, threads: [u32; 3]) -> dxil_parse.Shader {
+    let sh = dxil_parse.Shader.new()
+    sh.entry = "main"
+    sh.threads = threads
+    sh.wave = dxil_parse.WaveContext {
+        profile: .Some(make_profile(.Compute, 6u8, minor))
+        size: .None
+        declared: false
+    }
+    sh.blocks.push(dxil_parse.Block.empty())
+    sh
+}
+
+priv fn make_res(
+    class: dxbc_core.DescriptorRangeType,
+    id: u32,
+    space: u32,
+    register: u32,
+    upper: Option<u32>,
+    kind: dxil_parse.ResourceKind,
+    name: str,
+) -> dxil_parse.Resource {
+    dxil_parse.Resource {
+        class
+        id
+        space
+        register
+        upper
+        kind
+        comparison_sampler: false
+        raster_ordered: false
+        globally_coherent: false
+        counter: false
+        name: name.clone()
+    }
+}
+
+priv fn make_sig(
+    id: u32,
+    name: str,
+    index: u32,
+    semantic: dxil_parse.SignatureSemantic,
+    component: dxil_parse.SignatureComponent,
+    width: u32,
+    interpolation: dxil_parse.InterpolationMode,
+    register: u32,
+    mask: u32,
+) -> dxil_parse.SignatureField {
+    dxil_parse.SignatureField {
+        id
+        row: 0u32
+        name: name.clone()
+        index
+        semantic
+        component
+        width
+        interpolation
+        register
+        mask
+    }
+}
+
+priv fn loc(b: u64, i: u64) -> dxil_parse.Location {
+    dxil_parse.Location { block: b, instruction: i }
+}
+
+priv fn inst_of(
+    b: u64,
+    i: u64,
+    result: Option<u64>,
+    move op: dxil_parse.Op,
+    move args: Vec<u64>,
+) -> dxil_parse.Inst {
+    dxil_parse.Inst { loc: loc(b, i), result, op, args }
+}
+
+priv fn plan_and_emit(
+    sh: dxil_parse.Shader,
+    hints: dxil_bind.OptHints,
+) -> EmittedShader fails { EmitError } {
+    let flags: u32 = dxbc_core.RS_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+        | dxbc_core.RS_SAMPLER_HEAP_DIRECTLY_INDEXED
+    let rs_opt: Option<dxbc_core.RootSignatureDesc> = if sh.resources.is_empty() && sh.shader_flags == 0u64 {
+        .None
+    } else {
+        let rs = try { dxil_bind.covering_root_signature(sh, flags)? } catch { e => fail EmitError.from_bind(e) }
+        .Some(rs)
+    }
+    let plan = try {
+        dxil_bind.plan_shader(sh, rs_opt, shader_types.CompileOptions.default())?
+    } catch {
+        e => fail EmitError.from_bind(e)
+    }
+    let cfg = plan.config.clone()
+    emit_shader(sh, plan, hints, cfg)?
+}
+
+priv fn make_manual_plan(
+    stage: shader_types.ShaderStage,
+    sh: dxil_parse.Shader,
+    move access: Vec<dxil_bind.ResourceAccess>,
+    move handles: Map<u64, u64>,
+) -> dxil_bind.BindingPlan {
+    let mem = dxil_bind.MemoryLayout.empty()
+    let cfg = default_config()
+    cfg.function_name = dxil_bind.default_entry_name(stage)
+    let info: shader_types.StageInfo = if stage == .Compute {
+        .Compute { threadgroup_size: sh.threads }
+    } else {
+        .None
+    }
+    let refl = shader_types.ShaderReflection {
+        stage
+        function_name: cfg.function_name.clone()
+        resources: []
+        needs_function_constants: false
+        function_constants: []
+        info
+        json: ""
+    }
+    dxil_bind.BindingPlan {
+        stage
+        visibility: if stage == .Compute { 0u32 } else if stage == .Vertex { 1u32 } else { 5u32 }
+        root: dxil_bind.RootArgumentLayout.empty()
+        access
+        handles
+        counter_handles: Set.new()
+        arrays: []
+        load_lanes: Map.new()
+        order: [0u64]
+        undef_phi_edges: []
+        memory: mem
+        uav_ordering: dxil_bind.UavOrdering.none()
+        pixel_outputs: .None
+        config: cfg
+        reflection: refl
+        locations: []
+        hints: dxil_bind.OptHints.empty()
+    }
+}
+
+priv fn table_access(
+    class: dxbc_core.DescriptorRangeType,
+    kind: dxil_parse.ResourceKind,
+    index: u32,
+) -> dxil_bind.ResourceAccess {
+    let r = make_res(class, 0u32, 0u32, index, .Some(index), kind, "r")
+    dxil_bind.ResourceAccess.declared(r, .Table { offset: 0u32, index }, 0u32, .Some(1u32))
+}
+
+test "emits ALU, bit-exact floats, NaN fcmp, saturate, div/rem, shifts, half, bitfields, and f64" {
+    let sh = make_cs(6u8, [8u32, 4u32, 2u32])
+    let c_neg0 = push_val(mut sh, dxil_parse.FLOAT, .Bits(0x8000_0000u64))
+    let c_nan = push_val(mut sh, dxil_parse.FLOAT, .Bits(0x7fc0_0000u64))
+    let c_inf = push_val(mut sh, dxil_parse.FLOAT, .Bits(0x7f80_0000u64))
+    let c_sub = push_val(mut sh, dxil_parse.FLOAT, .Bits(0x0000_0001u64))
+    let c_u32_7 = push_val(mut sh, dxil_parse.UINT, .Bits(7u64))
+    let c_u32_3 = push_val(mut sh, dxil_parse.UINT, .Bits(3u64))
+    let c_u32_0 = push_val(mut sh, dxil_parse.UINT, .Zero)
+    let c_u64_5 = push_val(mut sh, dxil_parse.ULONG, .Bits(5u64))
+    let c_u64_2 = push_val(mut sh, dxil_parse.ULONG, .Bits(2u64))
+    let fn_u_f32 = push_val(mut sh, .Other, .Function("dx.op.unary.f32"))
+    let fn_b_f32 = push_val(mut sh, .Other, .Function("dx.op.binary.f32"))
+    let fn_u_i32 = push_val(mut sh, .Other, .Function("dx.op.unary.i32"))
+    let fn_ub_i32 = push_val(mut sh, .Other, .Function("dx.op.unaryBits.i32"))
+    let fn_t_i32 = push_val(mut sh, .Other, .Function("dx.op.tertiary.i32"))
+    let fn_q_i32 = push_val(mut sh, .Other, .Function("dx.op.quaternary.i32"))
+    let fn_f2h = push_val(mut sh, .Other, .Function("dx.op.legacyF32ToF16"))
+    let fn_h2f = push_val(mut sh, .Other, .Function("dx.op.legacyF16ToF32"))
+    let fn_mkd = push_val(mut sh, .Other, .Function("dx.op.makeDouble.f64"))
+    let fn_spd = push_val(mut sh, .Other, .Function("dx.op.splitDouble.f64"))
+    let fn_dot2 = push_val(mut sh, .Other, .Function("dx.op.dot2.f32"))
+
+    let r_one = push_val(mut sh, dxil_parse.BOOL, .Result)
+    let r_ueq = push_val(mut sh, dxil_parse.BOOL, .Result)
+    let r_ord = push_val(mut sh, dxil_parse.BOOL, .Result)
+    let r_uno = push_val(mut sh, dxil_parse.BOOL, .Result)
+    let r_sat = push_val(mut sh, dxil_parse.FLOAT, .Result)
+    let r_frc = push_val(mut sh, dxil_parse.FLOAT, .Result)
+    let r_max = push_val(mut sh, dxil_parse.FLOAT, .Result)
+    let r_sdiv = push_val(mut sh, dxil_parse.UINT, .Result)
+    let r_ashr = push_val(mut sh, dxil_parse.UINT, .Result)
+    let r_udiv64 = push_val(mut sh, dxil_parse.ULONG, .Result)
+    let r_shl64 = push_val(mut sh, dxil_parse.ULONG, .Result)
+    let r_ftoi = push_val(mut sh, dxil_parse.UINT, .Result)
+    let r_ftou = push_val(mut sh, dxil_parse.UINT, .Result)
+    let r_rev = push_val(mut sh, dxil_parse.UINT, .Result)
+    let r_pop = push_val(mut sh, dxil_parse.UINT, .Result)
+    let r_fblo = push_val(mut sh, dxil_parse.UINT, .Result)
+    let r_fbhi = push_val(mut sh, dxil_parse.UINT, .Result)
+    let r_fbshi = push_val(mut sh, dxil_parse.UINT, .Result)
+    let r_ibfe = push_val(mut sh, dxil_parse.UINT, .Result)
+    let r_bfi = push_val(mut sh, dxil_parse.UINT, .Result)
+    let r_h = push_val(mut sh, dxil_parse.UINT, .Result)
+    let r_f = push_val(mut sh, dxil_parse.FLOAT, .Result)
+    let r_d = push_val(mut sh, dxil_parse.DOUBLE, .Result)
+    let r_sp = push_val(mut sh, .SplitDouble, .Result)
+    let r_sp0 = push_val(mut sh, dxil_parse.UINT, .Result)
+    let r_dot = push_val(mut sh, dxil_parse.FLOAT, .Result)
+    let r_dmul = push_val(mut sh, dxil_parse.DOUBLE, .Result)
+
+    sh.blocks[0] = dxil_parse.Block {
+        code: [
+            inst_of(0, 0, .Some(r_one), .Compare { predicate: 6u32, flags: 0u32 }, [c_neg0, c_nan]),
+            inst_of(0, 1, .Some(r_ueq), .Compare { predicate: 9u32, flags: 0u32 }, [c_inf, c_sub]),
+            inst_of(0, 2, .Some(r_ord), .Compare { predicate: 7u32, flags: 0u32 }, [c_neg0, c_nan]),
+            inst_of(0, 3, .Some(r_uno), .Compare { predicate: 8u32, flags: 0u32 }, [c_neg0, c_nan]),
+            inst_of(0, 4, .Some(r_sat), .Dx { opcode: 7u32, callee: fn_u_f32 }, [c_neg0]),
+            inst_of(0, 5, .Some(r_frc), .Dx { opcode: 22u32, callee: fn_u_f32 }, [c_inf]),
+            inst_of(0, 6, .Some(r_max), .Dx { opcode: 35u32, callee: fn_b_f32 }, [c_neg0, c_sub]),
+            inst_of(0, 7, .Some(r_sdiv), .Binary { code: 4u32, flags: 0u32 }, [c_u32_7, c_u32_0]),
+            inst_of(0, 8, .Some(r_ashr), .Binary { code: 9u32, flags: 0u32 }, [c_u32_7, c_u32_3]),
+            inst_of(0, 9, .Some(r_udiv64), .Binary { code: 3u32, flags: 0u32 }, [c_u64_5, c_u64_2]),
+            inst_of(0, 10, .Some(r_shl64), .Binary { code: 7u32, flags: 0u32 }, [c_u64_5, c_u64_2]),
+            inst_of(0, 11, .Some(r_ftoi), .Cast(4u32), [c_inf]),
+            inst_of(0, 12, .Some(r_ftou), .Cast(3u32), [c_neg0]),
+            inst_of(0, 13, .Some(r_rev), .Dx { opcode: 30u32, callee: fn_u_i32 }, [c_u32_7]),
+            inst_of(0, 14, .Some(r_pop), .Dx { opcode: 31u32, callee: fn_ub_i32 }, [c_u32_7]),
+            inst_of(0, 15, .Some(r_fblo), .Dx { opcode: 32u32, callee: fn_ub_i32 }, [c_u32_7]),
+            inst_of(0, 16, .Some(r_fbhi), .Dx { opcode: 33u32, callee: fn_ub_i32 }, [c_u32_7]),
+            inst_of(0, 17, .Some(r_fbshi), .Dx { opcode: 34u32, callee: fn_ub_i32 }, [c_u32_7]),
+            inst_of(0, 18, .Some(r_ibfe), .Dx { opcode: 51u32, callee: fn_t_i32 }, [c_u32_3, c_u32_0, c_u32_7]),
+            inst_of(0, 19, .Some(r_bfi), .Dx { opcode: 53u32, callee: fn_q_i32 }, [c_u32_3, c_u32_0, c_u32_7, c_u32_0]),
+            inst_of(0, 20, .Some(r_h), .Dx { opcode: 130u32, callee: fn_f2h }, [c_sub]),
+            inst_of(0, 21, .Some(r_f), .Dx { opcode: 131u32, callee: fn_h2f }, [r_h]),
+            inst_of(0, 22, .Some(r_d), .Dx { opcode: 101u32, callee: fn_mkd }, [c_u32_7, c_u32_3]),
+            inst_of(0, 23, .Some(r_dmul), .Binary { code: 2u32, flags: 0u32 }, [r_d, r_d]),
+            inst_of(0, 24, .Some(r_sp), .Dx { opcode: 102u32, callee: fn_spd }, [r_dmul]),
+            inst_of(0, 25, .Some(r_sp0), .Extract(0u32), [r_sp]),
+            inst_of(0, 26, .Some(r_dot), .Dx { opcode: 54u32, callee: fn_dot2 }, [c_sub, c_sub, c_sub, c_sub]),
+        ]
+        exit: .Return
+    }
+
+    let emitted = plan_and_emit(sh, dxil_bind.OptHints.empty())?
+    assert emitted.stage == .Compute
+    assert emitted.numthreads == [8u32, 4u32, 2u32]
+    assert emitted.msl.contains("#include <metal_stdlib>")
+    assert emitted.msl.contains("using namespace metal;")
+    assert emitted.msl.contains("#pragma clang fp contract(off)")
+    assert emitted.msl.contains("max_total_threads_per_threadgroup(64)")
+    assert emitted.msl.contains("as_type<float>(0x80000000u)")
+    assert emitted.msl.contains("as_type<float>(0x7fc00000u)")
+    assert emitted.msl.contains("as_type<float>(0x7f800000u)")
+    assert emitted.msl.contains("as_type<float>(0x00000001u)")
+    assert emitted.msl.contains("!(isnan(")
+    assert emitted.msl.contains("pf_saturate(")
+    assert emitted.msl.contains("pf_fract(")
+    assert emitted.msl.contains("pf_max(")
+    assert emitted.msl.contains("pf_sdiv32(")
+    assert emitted.msl.contains("pf_udiv64(")
+    assert emitted.msl.contains("& 31u")
+    assert emitted.msl.contains("& 63ul")
+    assert emitted.msl.contains("pf_ftoi(")
+    assert emitted.msl.contains("pf_ftou(")
+    assert emitted.msl.contains("reverse_bits(")
+    assert emitted.msl.contains("popcount(")
+    assert emitted.msl.contains("ctz(")
+    assert emitted.msl.contains("pf_first_hi(")
+    assert emitted.msl.contains("pf_extract(")
+    assert emitted.msl.contains("pf_insert(")
+    assert emitted.msl.contains("pf_pack_half(")
+    assert emitted.msl.contains("pf_unpack_half(")
+    assert emitted.msl.contains("pf_dmul(")
+    assert emitted.msl.contains("v$r_sp[0]")
+    assert emitted.msl.contains("static_assert(sizeof(PFBuffer) == 24")
+    // Unused helpers stay omitted.
+    assert !emitted.msl.contains("namespace pf_tb")
+    assert !emitted.msl.contains("pf_gather_coord")
+    assert !emitted.msl.contains("pf_pos_f32x4")
+    assert !emitted.msl.contains("PFCounter")
+}
+
+test "honors fast_math, native_min_float, rtz_half_pack, and precise veto" {
+    let sh = make_cs(6u8, [1u32, 1u32, 1u32])
+    let c_f = push_val(mut sh, dxil_parse.FLOAT, .Bits(0x3f80_0000u64))
+    let c_h = push_val(mut sh, dxil_parse.MIN_FLOAT, .Bits(0x3f80_0000u64))
+    let fn_fmad = push_val(mut sh, .Other, .Function("dx.op.tertiary.f32"))
+    let fn_f2h = push_val(mut sh, .Other, .Function("dx.op.legacyF32ToF16"))
+    let r_fast_mad = push_val(mut sh, dxil_parse.FLOAT, .Result)
+    let r_prec_mad = push_val(mut sh, dxil_parse.FLOAT, .Result)
+    let r_hadd = push_val(mut sh, dxil_parse.MIN_FLOAT, .Result)
+    let r_pack = push_val(mut sh, dxil_parse.UINT, .Result)
+    let _ = sh.precise.insert(loc(0, 1))
+    sh.blocks[0] = dxil_parse.Block {
+        code: [
+            inst_of(0, 0, .Some(r_fast_mad), .Dx { opcode: 46u32, callee: fn_fmad }, [c_f, c_f, c_f]),
+            inst_of(0, 1, .Some(r_prec_mad), .Dx { opcode: 46u32, callee: fn_fmad }, [c_f, c_f, c_f]),
+            inst_of(0, 2, .Some(r_hadd), .Binary { code: 0u32, flags: 1u32 }, [c_h, c_h]),
+            inst_of(0, 3, .Some(r_pack), .Dx { opcode: 130u32, callee: fn_f2h }, [r_fast_mad]),
+        ]
+        exit: .Return
+    }
+    let opts = shader_types.CompileOptions.default()
+    let plan = dxil_bind.plan_shader_with_profile(
+        sh,
+        .None,
+        opts,
+        .Compat,
+        shader_types.MetalTarget.macos(26u16, 0u16),
+        true,
+    )?
+    let cfg = plan.config.clone()
+    assert cfg.fast_math
+    assert cfg.native_min_float
+    assert cfg.rtz_half_pack
+    let emitted = emit_shader(sh, plan, dxil_bind.OptHints.empty(), cfg)?
+    assert !emitted.msl.contains("#pragma clang fp contract(off)")
+    assert emitted.msl.contains("#pragma clang fp contract(fast)")
+    assert emitted.msl.contains("half v$r_hadd;")
+    assert emitted.msl.contains("fma(")
+    assert emitted.msl.contains("uint(as_type<ushort>(half(")
+    assert emitted.msl.contains("#pragma METAL fp math_mode(safe)")
+}
+
+test "emits parallel PHI cycle swap in structured loop and refines undef PHI edges" {
+    let sh = make_cs(6u8, [1u32, 1u32, 1u32])
+    let c0 = push_val(mut sh, dxil_parse.UINT, .Zero)
+    let c1 = push_val(mut sh, dxil_parse.UINT, .Bits(1u64))
+    let c_true = push_val(mut sh, dxil_parse.BOOL, .Bits(1u64))
+    let phi_a = push_val(mut sh, dxil_parse.UINT, .Result)
+    let phi_b = push_val(mut sh, dxil_parse.UINT, .Result)
+    sh.blocks = [
+        dxil_parse.Block { code: [], exit: .Jump(1u64) },
+        dxil_parse.Block {
+            code: [
+                inst_of(1, 0, .Some(phi_a), .Phi([0u64, 1u64]), [c0, phi_b]),
+                inst_of(1, 1, .Some(phi_b), .Phi([0u64, 1u64]), [c1, phi_a]),
+            ]
+            exit: .Branch { cond: c_true, yes: 1u64, no: 2u64 }
+        },
+        dxil_parse.Block { code: [], exit: .Return },
+    ]
+    let emitted = plan_and_emit(sh, dxil_bind.OptHints.empty())?
+    assert emitted.msl.contains("while (true) {")
+    let snap_a = emitted.msl.find("const auto next$phi_a = v$phi_b;")?
+    let snap_b = emitted.msl.find("const auto next$phi_b = v$phi_a;")?
+    let assign_a = emitted.msl.find("v$phi_a = next$phi_a;")?
+    let assign_b = emitted.msl.find("v$phi_b = next$phi_b;")?
+    // Both snapshots must appear strictly before both assignments.
+    let back_assign_a = emitted.msl.find_from("v$phi_a = next$phi_a;", snap_a)?
+    let back_assign_b = emitted.msl.find_from("v$phi_b = next$phi_b;", snap_b)?
+    assert snap_a < back_assign_a
+    assert snap_b < back_assign_a
+    assert snap_a < back_assign_b
+    assert snap_b < back_assign_b
+    assert assign_a < assign_b
+
+    // Unrefined undef PHI edge is rejected honestly; OptHints refinement supplies exact bits.
+    let sh2 = make_cs(6u8, [1u32, 1u32, 1u32])
+    let cc = push_val(mut sh2, dxil_parse.BOOL, .Bits(1u64))
+    let cu = push_val(mut sh2, dxil_parse.UINT, .Undef)
+    let ck = push_val(mut sh2, dxil_parse.UINT, .Bits(42u64))
+    let pv = push_val(mut sh2, dxil_parse.UINT, .Result)
+    sh2.blocks = [
+        dxil_parse.Block { code: [], exit: .Branch { cond: cc, yes: 1u64, no: 2u64 } },
+        dxil_parse.Block { code: [], exit: .Jump(3u64) },
+        dxil_parse.Block { code: [], exit: .Jump(3u64) },
+        dxil_parse.Block {
+            code: [inst_of(3, 0, .Some(pv), .Phi([1u64, 2u64]), [cu, ck])]
+            exit: .Return
+        },
+    ]
+    let unref = try plan_and_emit(sh2, dxil_bind.OptHints.empty())
+    assert unref is .Err(.Unsupported(_))
+    let hints = dxil_bind.OptHints.empty()
+    hints.record_refinement(dxil_bind.PhiRefinement {
+        entry: "main"
+        block: 3u64
+        instruction: 0u64
+        phi: pv
+        predecessor: 1u64
+        scalar: .U32
+        bits: 99u64
+        reason: "unit test refinement"
+    })
+    let ref_ok = plan_and_emit(sh2, hints)?
+    assert ref_ok.msl.contains("const auto next$pv = 99u;")
+}
+
+test "emits switch, scoped multi-exit loop, and block-selector fallback for irreducible CFG" {
+    // Switch with two cases sharing default.
+    let sh_sw = make_cs(6u8, [1u32, 1u32, 1u32])
+    let sel = push_val(mut sh_sw, dxil_parse.UINT, .Zero)
+    sh_sw.blocks = [
+        dxil_parse.Block {
+            code: []
+            exit: .Switch {
+                selector: sel
+                default_target: 2u64
+                cases: [
+                    dxil_parse.SwitchCase { value: 0u32, target: 1u64 },
+                    dxil_parse.SwitchCase { value: 1u32, target: 2u64 },
+                ]
+            }
+        },
+        dxil_parse.Block { code: [], exit: .Return },
+        dxil_parse.Block { code: [], exit: .Return },
+    ]
+    let sw_em = plan_and_emit(sh_sw, dxil_bind.OptHints.empty())?
+    assert sw_em.msl.contains("switch (0u)")
+    assert sw_em.msl.contains("case 1u:")
+    assert sw_em.msl.contains("default:")
+
+    // Multi-exit natural loop -> Scoped schedule.
+    let sh_me = make_cs(6u8, [1u32, 1u32, 1u32])
+    let cond = push_val(mut sh_me, dxil_parse.BOOL, .Bits(1u64))
+    sh_me.blocks = [
+        dxil_parse.Block { code: [], exit: .Jump(1u64) },
+        dxil_parse.Block { code: [], exit: .Branch { cond, yes: 2u64, no: 3u64 } },
+        dxil_parse.Block { code: [], exit: .Branch { cond, yes: 1u64, no: 4u64 } },
+        dxil_parse.Block { code: [], exit: .Return },
+        dxil_parse.Block { code: [], exit: .Return },
+    ]
+    let me_em = plan_and_emit(sh_me, dxil_bind.OptHints.empty())?
+    assert me_em.msl.contains("uint _bb = 0u;")
+    assert me_em.msl.contains("do {")
+    assert me_em.msl.contains("} while (_bb == 1u);")
+
+    // Irreducible CFG: 0 -> {1, 2}, 1 -> {2, 3}, 2 -> {1, 3}.
+    let sh_irr = make_cs(6u8, [1u32, 1u32, 1u32])
+    let ic = push_val(mut sh_irr, dxil_parse.BOOL, .Bits(1u64))
+    sh_irr.blocks = [
+        dxil_parse.Block { code: [], exit: .Branch { cond: ic, yes: 1u64, no: 2u64 } },
+        dxil_parse.Block { code: [], exit: .Branch { cond: ic, yes: 2u64, no: 3u64 } },
+        dxil_parse.Block { code: [], exit: .Branch { cond: ic, yes: 1u64, no: 3u64 } },
+        dxil_parse.Block { code: [], exit: .Return },
+    ]
+    let irr_em = plan_and_emit(sh_irr, dxil_bind.OptHints.empty())?
+    assert irr_em.msl.contains("uint _bb = 0u;")
+    assert irr_em.msl.contains("while (true) {")
+    assert irr_em.msl.contains("switch (_bb) {")
+    assert irr_em.msl.contains("case 1u: {")
+    assert irr_em.msl.contains("case 2u: {")
+}
+
+test "emits AS0 constant table, AS3 TGSM atomics, scalar_locals alloca, barrier, buffers, and counters" {
+    let sh = make_cs(6u8, [16u32, 1u32, 1u32])
+    let cb = make_res(.Cbv, 0u32, 0u32, 0u32, .Some(0u32), .ConstantBuffer { bytes: 32u32 }, "cb0")
+    let sb = make_res(.Srv, 0u32, 0u32, 0u32, .Some(0u32), .Structured { stride: 16u32 }, "t0")
+    let uav = make_res(.Uav, 0u32, 0u32, 0u32, .Some(0u32), .Structured { stride: 16u32 }, "u0")
+    uav.counter = true
+    sh.resources = [cb, sb, uav]
+
+    let g_const = push_val(mut sh, .Pointer { space: 0u32, scalar: .Some(.U32) }, .Address { base: 0u64, bytes: 0u32 })
+    let g_tgsm = push_val(mut sh, .Pointer { space: 3u32, scalar: .Some(.U32) }, .Address { base: 1u64, bytes: 0u32 })
+    sh.globals.insert(g_const, dxil_parse.Global { name: "lut", words: 2u32, initial: .Some([0x11u32, 0x22u32]) })
+    sh.globals.insert(g_tgsm, dxil_parse.Global { name: "smem", words: 4u32, initial: .None })
+
+    let fn_ch = push_val(mut sh, .Other, .Function("dx.op.createHandle"))
+    let fn_cb = push_val(mut sh, .Other, .Function("dx.op.cbufferLoadLegacy.i32"))
+    let fn_rld = push_val(mut sh, .Other, .Function("dx.op.rawBufferLoad.i32"))
+    let fn_rst = push_val(mut sh, .Other, .Function("dx.op.rawBufferStore.i32"))
+    let fn_cnt = push_val(mut sh, .Other, .Function("dx.op.bufferUpdateCounter"))
+    let fn_bar = push_val(mut sh, .Other, .Function("dx.op.barrier"))
+    let fn_atm = push_val(mut sh, .Other, .Function("dx.op.atomicBinOp.i32"))
+    let fn_tid = push_val(mut sh, .Other, .Function("dx.op.threadId.i32"))
+
+    let b0 = push_val(mut sh, dxil_parse.BYTE, .Bits(0u64))
+    let b1 = push_val(mut sh, dxil_parse.BYTE, .Bits(1u64))
+    let b2 = push_val(mut sh, dxil_parse.BYTE, .Bits(2u64))
+    let b15 = push_val(mut sh, dxil_parse.BYTE, .Bits(15u64))
+    let u0 = push_val(mut sh, dxil_parse.UINT, .Zero)
+    let u1 = push_val(mut sh, dxil_parse.UINT, .Bits(1u64))
+    let u4 = push_val(mut sh, dxil_parse.UINT, .Bits(4u64))
+    let u9 = push_val(mut sh, dxil_parse.UINT, .Bits(9u64))
+    let u2 = push_val(mut sh, dxil_parse.UINT, .Bits(2u64))
+    let u_undef = push_val(mut sh, dxil_parse.UINT, .Undef)
+    let bf = push_val(mut sh, dxil_parse.BOOL, .Zero)
+
+    let v_tid = push_val(mut sh, dxil_parse.UINT, .Result)
+    let p_loc = push_val(mut sh, .Pointer { space: 0u32, scalar: .Some(.U32) }, .Result)
+    let p_loc1 = push_val(mut sh, .Pointer { space: 0u32, scalar: .Some(.U32) }, .Result)
+    let v_lut = push_val(mut sh, dxil_parse.UINT, .Result)
+    let v_lload = push_val(mut sh, dxil_parse.UINT, .Result)
+    let v_satm = push_val(mut sh, dxil_parse.UINT, .Result)
+    let v_cx = push_val(mut sh, .CompareExchange, .Result)
+    let v_cx1 = push_val(mut sh, dxil_parse.BOOL, .Result)
+    let h_cb = push_val(mut sh, .Handle, .Result)
+    let h_sb = push_val(mut sh, .Handle, .Result)
+    let h_uav = push_val(mut sh, .Handle, .Result)
+    let v_cb = push_val(mut sh, .CBuffer(.U32), .Result)
+    let v_cbx = push_val(mut sh, dxil_parse.UINT, .Result)
+    let v_sb = push_val(mut sh, .Resource(.U32), .Result)
+    let v_sb0 = push_val(mut sh, dxil_parse.UINT, .Result)
+    let v_cnt = push_val(mut sh, dxil_parse.UINT, .Result)
+    let v_uatm = push_val(mut sh, dxil_parse.UINT, .Result)
+    let v_omit = push_val(mut sh, dxil_parse.UINT, .Result)
+
+    sh.blocks[0] = dxil_parse.Block {
+        code: [
+            inst_of(0, 0, .Some(v_tid), .Dx { opcode: 93u32, callee: fn_tid }, [u0]),
+            inst_of(0, 1, .Some(p_loc), .Memory(.Alloca { words: 2u32 }), []),
+            inst_of(0, 2, .Some(p_loc1), .Memory(.Offset { bytes: 4u32, strides: [] }), [p_loc]),
+            inst_of(0, 3, .Some(v_lut), .Memory(.Load), [g_const]),
+            inst_of(0, 4, .None, .Memory(.Store), [p_loc, v_lut]),
+            inst_of(0, 5, .None, .Memory(.Store), [p_loc1, u4]),
+            inst_of(0, 6, .Some(v_lload), .Memory(.Load), [p_loc1]),
+            inst_of(0, 7, .Some(v_satm), .Memory(.Atomic(dxil_parse.SharedAtomic { op: .Add, order: .AcqRel, failure: .None })), [g_tgsm, u1]),
+            inst_of(0, 8, .Some(v_cx), .Memory(.Atomic(dxil_parse.SharedAtomic { op: .CompareExchange, order: .Monotonic, failure: .Some(.Monotonic) })), [g_tgsm, u0, u1]),
+            inst_of(0, 9, .Some(v_cx1), .Extract(1u32), [v_cx]),
+            inst_of(0, 10, .None, .Dx { opcode: 80u32, callee: fn_bar }, [u9]),
+            inst_of(0, 11, .None, .Dx { opcode: 80u32, callee: fn_bar }, [u2]),
+            inst_of(0, 12, .Some(h_cb), .Dx { opcode: 57u32, callee: fn_ch }, [b2, u0, u0, bf]),
+            inst_of(0, 13, .Some(h_sb), .Dx { opcode: 57u32, callee: fn_ch }, [b0, u0, u0, bf]),
+            inst_of(0, 14, .Some(h_uav), .Dx { opcode: 57u32, callee: fn_ch }, [b1, u0, u0, bf]),
+            inst_of(0, 15, .Some(v_cb), .Dx { opcode: 59u32, callee: fn_cb }, [h_cb, u0]),
+            inst_of(0, 16, .Some(v_cbx), .Extract(0u32), [v_cb]),
+            inst_of(0, 17, .Some(v_sb), .Dx { opcode: 139u32, callee: fn_rld }, [h_sb, v_tid, v_cbx, b15, u4]),
+            inst_of(0, 18, .Some(v_sb0), .Extract(0u32), [v_sb]),
+            inst_of(0, 19, .None, .Dx { opcode: 140u32, callee: fn_rst }, [h_uav, v_tid, u0, v_sb0, u_undef, u_undef, u_undef, b1, u4]),
+            inst_of(0, 20, .Some(v_cnt), .Dx { opcode: 70u32, callee: fn_cnt }, [h_uav, b1]),
+            inst_of(0, 21, .Some(v_uatm), .Dx { opcode: 78u32, callee: fn_atm }, [h_uav, u0, v_tid, u0, u_undef, v_cnt]),
+            inst_of(0, 22, .Some(v_omit), .Binary { code: 0u32, flags: 0u32 }, [u1, u1]),
+        ]
+        exit: .Return
+    }
+
+    let hints = dxil_bind.OptHints.empty()
+    hints.narrow_load_lanes(v_cb, 1u32)
+    hints.narrow_load_lanes(v_sb, 1u32)
+    let _ = hints.omitted_values.insert(v_omit)
+    let _ = hints.discarded_atomics.insert(v_uatm)
+    hints.scalar_locals.insert(p_loc, 2u32)
+
+    let emitted = plan_and_emit(sh, hints)?
+    assert emitted.msl.contains("namespace pf_lut_c_port_compute")
+    assert emitted.msl.contains("constant uint pf_mem0[] = {0x00000011u,0x00000022u,};")
+    assert emitted.msl.contains("threadgroup atomic_uint pf_mem1[4];")
+    assert emitted.msl.contains("uint pf_mem${p_loc}_0 = 0u;")
+    assert emitted.msl.contains("uint pf_mem${p_loc}_1 = 0u;")
+    assert emitted.msl.contains("atomic_fetch_add_explicit(")
+    assert emitted.msl.contains("atomic_compare_exchange_weak_explicit(")
+    assert emitted.msl.contains("threadgroup_barrier(mem_flags::mem_threadgroup, thread_scope_threadgroup);")
+    assert emitted.msl.contains("atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_texture, memory_order_seq_cst, thread_scope_device);")
+    assert emitted.msl.contains("PFCounter")
+    assert emitted.msl.contains("slot.counter.atomic_fetch_add(")
+    // Discarded atomic still runs, but without declaring `v$v_uatm`.
+    assert !emitted.msl.contains("uint v$v_uatm;")
+    // Omitted value is neither declared nor emitted.
+    assert !emitted.msl.contains("v$v_omit")
+    // Narrowed CBV load only writes lane 0, not lane 1.
+    assert emitted.msl.contains("v$v_cb[0] =")
+    assert !emitted.msl.contains("v$v_cb[1] =")
+    // Dynamic structured field offset is guarded against stride (16).
+    assert emitted.msl.contains("<= 16ul")
+    // Aliasing buffer uses relaxed atomic load/store helper.
+    assert emitted.msl.contains("pf_atomic_store(")
+    assert emitted.msl.contains("v$v_cx.y != 0u")
+}
+
+test "emits textures, typed buffers, depth compare, gather, calculateLOD, and terminal_writes" {
+    let sh = make_cs(6u8, [4u32, 1u32, 1u32])
+    let h_t2d = push_val(mut sh, .Handle, .Result)
+    let h_u2d = push_val(mut sh, .Handle, .Result)
+    let h_dep = push_val(mut sh, .Handle, .Result)
+    let h_smp = push_val(mut sh, .Handle, .Result)
+    let h_csmp = push_val(mut sh, .Handle, .Result)
+    let h_tb = push_val(mut sh, .Handle, .Result)
+    let h_utb = push_val(mut sh, .Handle, .Result)
+    let f0 = push_val(mut sh, dxil_parse.FLOAT, .Zero)
+    let f1 = push_val(mut sh, dxil_parse.FLOAT, .Bits(0x3f80_0000u64))
+    let u0 = push_val(mut sh, dxil_parse.UINT, .Zero)
+    let u1 = push_val(mut sh, dxil_parse.UINT, .Bits(1u64))
+    let b15 = push_val(mut sh, dxil_parse.BYTE, .Bits(15u64))
+    let uu = push_val(mut sh, dxil_parse.UINT, .Undef)
+    let fu = push_val(mut sh, dxil_parse.FLOAT, .Undef)
+    let fn_any = push_val(mut sh, .Other, .Function("dx.op.any"))
+
+    let r_sl = push_val(mut sh, .Resource(.F32), .Result)
+    let r_cmp = push_val(mut sh, .Resource(.F32), .Result)
+    let r_gat = push_val(mut sh, .Resource(.F32), .Result)
+    let r_gcmp = push_val(mut sh, .Resource(.F32), .Result)
+    let r_tld = push_val(mut sh, .Resource(.F32), .Result)
+    let r_dim = push_val(mut sh, .Dimensions, .Result)
+    let r_tbld = push_val(mut sh, .Resource(.F32), .Result)
+    let r_tbdim = push_val(mut sh, .Dimensions, .Result)
+
+    sh.blocks[0] = dxil_parse.Block {
+        code: [
+            inst_of(0, 0, .Some(r_sl), .Dx { opcode: 62u32, callee: fn_any }, [h_t2d, h_smp, f0, f0, fu, fu, uu, uu, uu, f1]),
+            inst_of(0, 1, .Some(r_cmp), .Dx { opcode: 65u32, callee: fn_any }, [h_dep, h_csmp, f0, f0, fu, fu, uu, uu, uu, f1]),
+            inst_of(0, 2, .Some(r_gat), .Dx { opcode: 73u32, callee: fn_any }, [h_t2d, h_smp, f0, f0, fu, fu, uu, uu, u1]),
+            inst_of(0, 3, .Some(r_gcmp), .Dx { opcode: 74u32, callee: fn_any }, [h_dep, h_csmp, f0, f0, fu, fu, uu, uu, u0, f1]),
+            inst_of(0, 4, .Some(r_tld), .Dx { opcode: 66u32, callee: fn_any }, [h_u2d, uu, u0, u0, uu, uu, uu, uu]),
+            inst_of(0, 5, .None, .Dx { opcode: 67u32, callee: fn_any }, [h_u2d, u0, u0, uu, f0, f1, f0, f1, b15]),
+            inst_of(0, 6, .None, .Dx { opcode: 67u32, callee: fn_any }, [h_u2d, u1, u0, uu, f0, f1, f0, f1, b15]),
+            inst_of(0, 7, .Some(r_dim), .Dx { opcode: 72u32, callee: fn_any }, [h_t2d, u0]),
+            inst_of(0, 8, .Some(r_tbld), .Dx { opcode: 68u32, callee: fn_any }, [h_tb, u0, uu]),
+            inst_of(0, 9, .None, .Dx { opcode: 69u32, callee: fn_any }, [h_utb, u0, uu, f0, f1, f0, f1, b15]),
+            inst_of(0, 10, .Some(r_tbdim), .Dx { opcode: 72u32, callee: fn_any }, [h_tb, uu]),
+        ]
+        exit: .Return
+    }
+
+    let a_t2d = table_access(.Srv, .Texture2d { component: 9u32 }, 0u32)
+    a_t2d.read = true
+    a_t2d.sampled = true
+    let a_u2d = table_access(.Uav, .Texture2d { component: 9u32 }, 1u32)
+    a_u2d.read = true
+    a_u2d.write = true
+    a_u2d.texel_load = true
+    let a_dep = table_access(.Srv, .Texture2d { component: 9u32 }, 2u32)
+    a_dep.read = true
+    a_dep.sampled = true
+    a_dep.comparison = true
+    let a_smp = table_access(.Sampler, .Sampler, 0u32)
+    a_smp.read = true
+    let a_csmp = table_access(.Sampler, .Sampler, 1u32)
+    a_csmp.read = true
+    a_csmp.comparison = true
+    let a_tb = table_access(.Srv, .TypedBuffer { component: 9u32 }, 3u32)
+    a_tb.read = true
+    a_tb.texel_load = true
+    let a_utb = table_access(.Uav, .TypedBuffer { component: 9u32 }, 4u32)
+    a_utb.write = true
+
+    let handles: Map<u64, u64> = Map.new()
+    handles.insert(h_t2d, 0u64)
+    handles.insert(h_u2d, 1u64)
+    handles.insert(h_dep, 2u64)
+    handles.insert(h_smp, 3u64)
+    handles.insert(h_csmp, 4u64)
+    handles.insert(h_tb, 5u64)
+    handles.insert(h_utb, 6u64)
+    let plan = make_manual_plan(.Compute, sh, [a_t2d, a_u2d, a_dep, a_smp, a_csmp, a_tb, a_utb], move handles)
+    let hints = dxil_bind.OptHints.empty()
+    hints.mark_terminal_write(loc(0, 6))
+    hints.mark_terminal_write(loc(0, 9))
+    let cfg = plan.config.clone()
+    let emitted = emit_shader(sh, plan, hints, cfg)?
+    assert emitted.msl.contains("t.tex.sample(smp.state,")
+    assert emitted.msl.contains("depth2d<float, access::sample>")
+    assert emitted.msl.contains("t.tex.sample_compare(smp.state,")
+    assert emitted.msl.contains("pf_gather_coord(")
+    assert emitted.msl.contains("component::y")
+    assert emitted.msl.contains("gather_compare(")
+    assert emitted.msl.contains("get_num_mip_levels()")
+    assert emitted.msl.contains("namespace pf_tb")
+    assert emitted.msl.contains("pf_tb::load(")
+    assert emitted.msl.contains("pf_tb::store(")
+    assert emitted.msl.contains("pf_tb::width(")
+    assert emitted.msl.contains(", false);")
+    // First textureStore is non-terminal (emits fence); second is terminal (omits fence).
+    let first_fence = emitted.msl.find("t.tex.fence();")?
+    let second_fence = try emitted.msl.find_from("t.tex.fence();", first_fence + 14u64)
+    assert second_fence is .Err(_)
+}
+
+test "emits vertex and pixel stages with semantics, interpolation, int_rt_mask, sample_mask, and eval*" {
+    // Vertex shader.
+    let vs = dxil_parse.Shader.new()
+    vs.entry = "vs_main"
+    vs.wave = dxil_parse.WaveContext { profile: .Some(make_profile(.Vertex, 6u8, 0u8)), size: .None, declared: false }
+    vs.graphics = .Some(dxil_parse.GraphicsInterface {
+        vertex: true
+        early_depth: false
+        inputs: [
+            make_sig(0u32, "POSITION", 0u32, .Attribute(0u8), .Float, 4u32, .Undefined, 0u32, 15u32),
+            make_sig(1u32, "SV_VertexID", 0u32, .VertexId, .Uint, 1u32, .Undefined, 1u32, 1u32),
+            make_sig(2u32, "SV_InstanceID", 0u32, .InstanceId, .Uint, 1u32, .Undefined, 2u32, 1u32),
+        ]
+        outputs: [
+            make_sig(0u32, "SV_Position", 0u32, .Position, .Float, 4u32, .Undefined, 0u32, 15u32),
+            make_sig(1u32, "TEXCOORD", 0u32, .Varying, .Float, 2u32, .Undefined, 1u32, 3u32),
+        ]
+    })
+    let v_fn_li = push_val(mut vs, .Other, .Function("dx.op.loadInput.f32"))
+    let v_fn_liu = push_val(mut vs, .Other, .Function("dx.op.loadInput.i32"))
+    let v_fn_so = push_val(mut vs, .Other, .Function("dx.op.storeOutput.f32"))
+    let u0 = push_val(mut vs, dxil_parse.UINT, .Zero)
+    let u1 = push_val(mut vs, dxil_parse.UINT, .Bits(1u64))
+    let u2 = push_val(mut vs, dxil_parse.UINT, .Bits(2u64))
+    let b0 = push_val(mut vs, dxil_parse.BYTE, .Bits(0u64))
+    let b1 = push_val(mut vs, dxil_parse.BYTE, .Bits(1u64))
+    let b2 = push_val(mut vs, dxil_parse.BYTE, .Bits(2u64))
+    let b3 = push_val(mut vs, dxil_parse.BYTE, .Bits(3u64))
+    let uu = push_val(mut vs, dxil_parse.UINT, .Undef)
+    let px = push_val(mut vs, dxil_parse.FLOAT, .Result)
+    let py = push_val(mut vs, dxil_parse.FLOAT, .Result)
+    let pz = push_val(mut vs, dxil_parse.FLOAT, .Result)
+    let pw = push_val(mut vs, dxil_parse.FLOAT, .Result)
+    let vid = push_val(mut vs, dxil_parse.UINT, .Result)
+    let iid = push_val(mut vs, dxil_parse.UINT, .Result)
+    vs.blocks = [dxil_parse.Block {
+        code: [
+            inst_of(0, 0, .Some(px), .Dx { opcode: 4u32, callee: v_fn_li }, [u0, u0, b0, uu]),
+            inst_of(0, 1, .Some(py), .Dx { opcode: 4u32, callee: v_fn_li }, [u0, u0, b1, uu]),
+            inst_of(0, 2, .Some(pz), .Dx { opcode: 4u32, callee: v_fn_li }, [u0, u0, b2, uu]),
+            inst_of(0, 3, .Some(pw), .Dx { opcode: 4u32, callee: v_fn_li }, [u0, u0, b3, uu]),
+            inst_of(0, 4, .Some(vid), .Dx { opcode: 4u32, callee: v_fn_liu }, [u1, u0, b0, uu]),
+            inst_of(0, 5, .Some(iid), .Dx { opcode: 4u32, callee: v_fn_liu }, [u2, u0, b0, uu]),
+            inst_of(0, 6, .None, .Dx { opcode: 5u32, callee: v_fn_so }, [u0, u0, b0, px]),
+            inst_of(0, 7, .None, .Dx { opcode: 5u32, callee: v_fn_so }, [u0, u0, b1, py]),
+            inst_of(0, 8, .None, .Dx { opcode: 5u32, callee: v_fn_so }, [u0, u0, b2, pz]),
+            inst_of(0, 9, .None, .Dx { opcode: 5u32, callee: v_fn_so }, [u0, u0, b3, pw]),
+            inst_of(0, 10, .None, .Dx { opcode: 5u32, callee: v_fn_so }, [u1, u0, b0, px]),
+            inst_of(0, 11, .None, .Dx { opcode: 5u32, callee: v_fn_so }, [u1, u0, b1, py]),
+        ]
+        exit: .Return
+    }]
+    let vs_em = plan_and_emit(vs, dxil_bind.OptHints.empty())?
+    assert vs_em.stage == .Vertex
+    assert vs_em.msl.contains("[[attribute(11)]]")
+    assert vs_em.msl.contains("[[vertex_id]]")
+    assert vs_em.msl.contains("[[base_vertex]]")
+    assert vs_em.msl.contains("[[instance_id]]")
+    assert vs_em.msl.contains("(pf_vertex - pf_base_vertex)")
+    assert vs_em.msl.contains("(pf_instance - pf_base_instance)")
+    assert vs_em.msl.contains("[[position]]")
+    assert vs_em.msl.contains("[[user(pf_texcoord_0)]]")
+    assert vs_em.msl.contains("pf_pos_f32x4(")
+
+    // Pixel shader with eval*, derivatives, discard, depth, sample_mask, and int_rt_mask.
+    let ps = dxil_parse.Shader.new()
+    ps.entry = "ps_main"
+    ps.wave = dxil_parse.WaveContext { profile: .Some(make_profile(.Pixel, 6u8, 0u8)), size: .None, declared: false }
+    ps.graphics = .Some(dxil_parse.GraphicsInterface {
+        vertex: false
+        early_depth: false
+        inputs: [
+            make_sig(0u32, "SV_Position", 0u32, .Position, .Float, 4u32, .CenterNoPerspective, 0u32, 15u32),
+            make_sig(1u32, "TEXCOORD", 0u32, .Varying, .Float, 2u32, .CenterPerspective, 1u32, 3u32),
+            make_sig(2u32, "SV_IsFrontFace", 0u32, .FrontFace, .Uint, 1u32, .Flat, 2u32, 1u32),
+            make_sig(3u32, "SV_RenderTargetArrayIndex", 0u32, .Layer, .Uint, 1u32, .Flat, 3u32, 1u32),
+            make_sig(4u32, "SV_ViewportArrayIndex", 0u32, .Viewport, .Uint, 1u32, .Flat, 4u32, 1u32),
+        ]
+        outputs: [
+            make_sig(0u32, "SV_Target", 0u32, .Target, .Float, 4u32, .Undefined, 0u32, 15u32),
+            make_sig(1u32, "SV_DepthLessEqual", 0u32, .Depth(.Less), .Float, 1u32, .Undefined, std.u32.MAX, 1u32),
+        ]
+    })
+    let pf_any = push_val(mut ps, .Other, .Function("dx.op.any"))
+    let pu0 = push_val(mut ps, dxil_parse.UINT, .Zero)
+    let pu1 = push_val(mut ps, dxil_parse.UINT, .Bits(1u64))
+    let pu2 = push_val(mut ps, dxil_parse.UINT, .Bits(2u64))
+    let pb0 = push_val(mut ps, dxil_parse.BYTE, .Bits(0u64))
+    let pb1 = push_val(mut ps, dxil_parse.BYTE, .Bits(1u64))
+    let pb2 = push_val(mut ps, dxil_parse.BYTE, .Bits(2u64))
+    let pb3 = push_val(mut ps, dxil_parse.BYTE, .Bits(3u64))
+    let puu = push_val(mut ps, dxil_parse.UINT, .Undef)
+    let pbf = push_val(mut ps, dxil_parse.BOOL, .Zero)
+    let inv_w = push_val(mut ps, dxil_parse.FLOAT, .Result)
+    let ff = push_val(mut ps, dxil_parse.UINT, .Result)
+    let ev_s = push_val(mut ps, dxil_parse.FLOAT, .Result)
+    let ev_i = push_val(mut ps, dxil_parse.FLOAT, .Result)
+    let ev_c = push_val(mut ps, dxil_parse.FLOAT, .Result)
+    let ddx = push_val(mut ps, dxil_parse.FLOAT, .Result)
+    let ddy = push_val(mut ps, dxil_parse.FLOAT, .Result)
+    let cov_in = push_val(mut ps, dxil_parse.UINT, .Result)
+    ps.blocks = [dxil_parse.Block {
+        code: [
+            inst_of(0, 0, .Some(inv_w), .Dx { opcode: 4u32, callee: pf_any }, [pu0, pu0, pb3, puu]),
+            inst_of(0, 1, .Some(ff), .Dx { opcode: 4u32, callee: pf_any }, [pu2, pu0, pb0, puu]),
+            inst_of(0, 2, .Some(ev_s), .Dx { opcode: 87u32, callee: pf_any }, [pu1, pu0, pb0, pu1, pu2]),
+            inst_of(0, 3, .Some(ev_i), .Dx { opcode: 88u32, callee: pf_any }, [pu1, pu0, pb1, pu0]),
+            inst_of(0, 4, .Some(ev_c), .Dx { opcode: 89u32, callee: pf_any }, [pu1, pu0, pb0]),
+            inst_of(0, 5, .Some(ddx), .Dx { opcode: 83u32, callee: pf_any }, [ev_s]),
+            inst_of(0, 6, .Some(ddy), .Dx { opcode: 86u32, callee: pf_any }, [ev_c]),
+            inst_of(0, 7, .Some(cov_in), .Dx { opcode: 91u32, callee: pf_any }, []),
+            inst_of(0, 8, .None, .Dx { opcode: 82u32, callee: pf_any }, [pbf]),
+            inst_of(0, 9, .None, .Dx { opcode: 5u32, callee: pf_any }, [pu0, pu0, pb0, inv_w]),
+            inst_of(0, 10, .None, .Dx { opcode: 5u32, callee: pf_any }, [pu0, pu0, pb1, ev_i]),
+            inst_of(0, 11, .None, .Dx { opcode: 5u32, callee: pf_any }, [pu0, pu0, pb2, ddx]),
+            inst_of(0, 12, .None, .Dx { opcode: 5u32, callee: pf_any }, [pu0, pu0, pb3, ddy]),
+            inst_of(0, 13, .None, .Dx { opcode: 5u32, callee: pf_any }, [pu1, pu0, pb0, inv_w]),
+        ]
+        exit: .Return
+    }]
+    let ps_plan = make_manual_plan(.Fragment, ps, [], Map.new())
+    let ps_cfg = default_config()
+    ps_cfg.function_name = "custom_ps"
+    ps_cfg.sample_mask = .Some(0x5u32)
+    ps_cfg.int_rt_mask = 1u8
+    let ps_em = emit_shader(ps, ps_plan, dxil_bind.OptHints.empty(), ps_cfg)?
+    assert ps_em.entry_name == "custom_ps"
+    assert ps_em.msl.contains("[[host_name(\"custom_ps\")]]")
+    assert ps_em.msl.contains("interpolant<float2, interpolation::perspective>")
+    assert ps_em.msl.contains("interpolate_at_offset(")
+    assert ps_em.msl.contains("interpolate_at_sample(")
+    assert ps_em.msl.contains("interpolate_at_centroid(")
+    assert ps_em.msl.contains("(1.0f / pf_position.w)")
+    assert ps_em.msl.contains("(pf_front ? ~0u : 0u)")
+    assert ps_em.msl.contains("[[render_target_array_index]]")
+    assert ps_em.msl.contains("[[viewport_array_index]]")
+    assert ps_em.msl.contains("uint pf_coverage [[sample_mask]]")
+    assert ps_em.msl.contains("quad_broadcast_first(dfdx(")
+    assert ps_em.msl.contains("dfdy(")
+    assert ps_em.msl.contains("discard_fragment();")
+    assert ps_em.msl.contains("[[depth(less)]]")
+    assert ps_em.msl.contains("uint4 s0_0 [[color(0)]];")
+    assert ps_em.msl.contains("as_type<uint>(v$inv_w)")
+    assert ps_em.msl.contains("pf_static_sample_mask [[sample_mask]]")
+    assert ps_em.msl.contains("= 5u;")
+}
+
+test "rejects excluded stages, SM 6.7+, ray, wave, 64-bit atomics, ROV, and residency with Unsupported" {
+    let bad_stages: [dxbc_core.ProgramKind; 7] = [
+        .Hull, .Domain, .Geometry, .Mesh, .Amplification, .Library, .Node,
+    ]
+    for kind in bad_stages {
+        let sh = dxil_parse.Shader.new()
+        sh.wave = dxil_parse.WaveContext { profile: .Some(make_profile(kind, 6u8, 6u8)), size: .None, declared: false }
+        sh.blocks.push(dxil_parse.Block.empty())
+        let plan = make_manual_plan(.Compute, sh, [], Map.new())
+        let cfg = plan.config.clone()
+        let res = try emit_shader(sh, plan, dxil_bind.OptHints.empty(), cfg)
+        assert res is .Err(.Unsupported(_))
+    }
+
+    // SM 6.7
+    let sh67 = make_cs(7u8, [1u32, 1u32, 1u32])
+    let p67 = make_manual_plan(.Compute, sh67, [], Map.new())
+    assert (try emit_shader(sh67, p67, dxil_bind.OptHints.empty(), default_config())) is .Err(.Unsupported(_))
+
+    // Wave flag
+    let sh_wave = make_cs(6u8, [32u32, 1u32, 1u32])
+    sh_wave.shader_flags = dxil_bind.SHADER_FLAG_WAVE_OPS
+    let pw = make_manual_plan(.Compute, sh_wave, [], Map.new())
+    assert (try emit_shader(sh_wave, pw, dxil_bind.OptHints.empty(), default_config())) is .Err(.Unsupported(_))
+
+    // Raytracing
+    let sh_ray = make_cs(6u8, [1u32, 1u32, 1u32])
+    sh_ray.shader_flags = dxil_bind.SHADER_FLAG_RAYTRACING_TIER_1_1
+    let pr = make_manual_plan(.Compute, sh_ray, [], Map.new())
+    assert (try emit_shader(sh_ray, pr, dxil_bind.OptHints.empty(), default_config())) is .Err(.Unsupported(_))
+
+    // 64-bit UAV atomic
+    let sh_a64 = make_cs(6u8, [1u32, 1u32, 1u32])
+    sh_a64.shader_flags = dxil_bind.SHADER_FLAG_ATOMIC_INT64_TYPED
+    let pa64 = make_manual_plan(.Compute, sh_a64, [], Map.new())
+    assert (try emit_shader(sh_a64, pa64, dxil_bind.OptHints.empty(), default_config())) is .Err(.Unsupported(_))
+
+    // 64-bit shared atomic instruction
+    let sh_sa64 = make_cs(6u8, [1u32, 1u32, 1u32])
+    let gp = push_val(mut sh_sa64, .Pointer { space: 3u32, scalar: .Some(.U64) }, .Address { base: 0u64, bytes: 0u32 })
+    let cv = push_val(mut sh_sa64, dxil_parse.ULONG, .Bits(1u64))
+    let rv = push_val(mut sh_sa64, dxil_parse.ULONG, .Result)
+    sh_sa64.blocks[0] = dxil_parse.Block {
+        code: [inst_of(0, 0, .Some(rv), .Memory(.Atomic(dxil_parse.SharedAtomic { op: .Add, order: .Monotonic, failure: .None })), [gp, cv])]
+        exit: .Return
+    }
+    let psa64 = make_manual_plan(.Compute, sh_sa64, [], Map.new())
+    assert (try emit_shader(sh_sa64, psa64, dxil_bind.OptHints.empty(), default_config())) is .Err(.Unsupported(_))
+
+    // ROV
+    let sh_rov = make_cs(6u8, [1u32, 1u32, 1u32])
+    let rov = make_res(.Uav, 0u32, 0u32, 0u32, .Some(0u32), .Raw, "rov")
+    rov.raster_ordered = true
+    sh_rov.resources.push(rov)
+    let prov = make_manual_plan(.Compute, sh_rov, [], Map.new())
+    assert (try emit_shader(sh_rov, prov, dxil_bind.OptHints.empty(), default_config())) is .Err(.Unsupported(_))
+
+    // checkAccessFullyMapped (opcode 71)
+    let sh_res = make_cs(6u8, [1u32, 1u32, 1u32])
+    let fn_chk = push_val(mut sh_res, .Other, .Function("dx.op.checkAccessFullyMapped.i32"))
+    let su = push_val(mut sh_res, dxil_parse.UINT, .Zero)
+    let sb = push_val(mut sh_res, dxil_parse.BOOL, .Result)
+    sh_res.blocks[0] = dxil_parse.Block {
+        code: [inst_of(0, 0, .Some(sb), .Dx { opcode: 71u32, callee: fn_chk }, [su])]
+        exit: .Return
+    }
+    let pres = make_manual_plan(.Compute, sh_res, [], Map.new())
+    assert (try emit_shader(sh_res, pres, dxil_bind.OptHints.empty(), default_config())) is .Err(.Unsupported(_))
+
+    // Residency lane Extract(4)
+    let sh_ext4 = make_cs(6u8, [1u32, 1u32, 1u32])
+    let r4 = push_val(mut sh_ext4, .Resource(.F32), .Result)
+    let s4 = push_val(mut sh_ext4, dxil_parse.UINT, .Result)
+    sh_ext4.blocks[0] = dxil_parse.Block {
+        code: [inst_of(0, 0, .Some(s4), .Extract(4u32), [r4])]
+        exit: .Return
+    }
+    let pe4 = make_manual_plan(.Compute, sh_ext4, [], Map.new())
+    assert (try emit_shader(sh_ext4, pe4, dxil_bind.OptHints.empty(), default_config())) is .Err(.Unsupported(_))
+
+    // SM 6.6 direct heap parameter emission check.
+    let sh_hp = make_cs(6u8, [1u32, 1u32, 1u32])
+    let hp_r = table_access(.Srv, .Raw, 0u32)
+    hp_r.binding = .Heap { index: 3u32 }
+    hp_r.read = true
+    let hp_s = table_access(.Sampler, .Sampler, 0u32)
+    hp_s.binding = .Heap { index: 1u32 }
+    hp_s.read = true
+    let hh = push_val(mut sh_hp, .Handle, .Result)
+    let hu0 = push_val(mut sh_hp, dxil_parse.UINT, .Zero)
+    let huu = push_val(mut sh_hp, dxil_parse.UINT, .Undef)
+    let hres = push_val(mut sh_hp, .Resource(.U32), .Result)
+    let hfn = push_val(mut sh_hp, .Other, .Function("dx.op.bufferLoad.i32"))
+    sh_hp.blocks[0] = dxil_parse.Block {
+        code: [inst_of(0, 0, .Some(hres), .Dx { opcode: 68u32, callee: hfn }, [hh, hu0, huu])]
+        exit: .Return
+    }
+    let hm: Map<u64, u64> = Map.new()
+    hm.insert(hh, 0u64)
+    let hp_plan = make_manual_plan(.Compute, sh_hp, [hp_r, hp_s], move hm)
+    let hp_em = emit_shader(sh_hp, hp_plan, dxil_bind.OptHints.empty(), default_config())?
+    assert hp_em.msl.contains("pf_resources [[buffer(0)]]")
+    assert hp_em.msl.contains("pf_samplers [[buffer(1)]]")
+    assert hp_em.msl.contains("reinterpret_cast<constant PFReadBuffer*>(pf_resources)[3u]")
+
+    // GetDimensions on unsized root buffer is rejected with Unsupported.
+    let sh_rd = make_cs(6u8, [1u32, 1u32, 1u32])
+    let rr = table_access(.Srv, .Raw, 0u32)
+    rr.binding = .Root { offset: 0u32 }
+    let rh = push_val(mut sh_rd, .Handle, .Result)
+    let ruu = push_val(mut sh_rd, dxil_parse.UINT, .Undef)
+    let rdim = push_val(mut sh_rd, .Dimensions, .Result)
+    let rfn = push_val(mut sh_rd, .Other, .Function("dx.op.getDimensions"))
+    sh_rd.blocks[0] = dxil_parse.Block {
+        code: [inst_of(0, 0, .Some(rdim), .Dx { opcode: 72u32, callee: rfn }, [rh, ruu])]
+        exit: .Return
+    }
+    let rm: Map<u64, u64> = Map.new()
+    rm.insert(rh, 0u64)
+    let rplan = make_manual_plan(.Compute, sh_rd, [rr], move rm)
+    assert (try emit_shader(sh_rd, rplan, dxil_bind.OptHints.empty(), default_config())) is .Err(.Unsupported(_))
+}
+
+test "emits pixel calculateLOD, cbufferLoad, fptoi64, fcmp nsz vs nnan, and typed buffer atomic" {
+    let sh = make_cs(6u8, [1u32, 1u32, 1u32])
+    let cf = push_val(mut sh, dxil_parse.FLOAT, .Bits(0x4120_0000u64))
+    let h_cb = push_val(mut sh, .Handle, .Result)
+    let h_tb = push_val(mut sh, .Handle, .Result)
+    let u0 = push_val(mut sh, dxil_parse.UINT, .Zero)
+    let u1 = push_val(mut sh, dxil_parse.UINT, .Bits(1u64))
+    let u8_ = push_val(mut sh, dxil_parse.UINT, .Bits(8u64))
+    let uu = push_val(mut sh, dxil_parse.UINT, .Undef)
+    let fn_any = push_val(mut sh, .Other, .Function("dx.op.any"))
+    let r_i64 = push_val(mut sh, dxil_parse.ULONG, .Result)
+    let r_u64 = push_val(mut sh, dxil_parse.ULONG, .Result)
+    let r_cbl = push_val(mut sh, dxil_parse.FLOAT, .Result)
+    let r_tba = push_val(mut sh, dxil_parse.UINT, .Result)
+    let r_nsz = push_val(mut sh, dxil_parse.BOOL, .Result)
+    let r_nnan = push_val(mut sh, dxil_parse.BOOL, .Result)
+    sh.blocks[0] = dxil_parse.Block {
+        code: [
+            inst_of(0, 0, .Some(r_i64), .Cast(4u32), [cf]),
+            inst_of(0, 1, .Some(r_u64), .Cast(3u32), [cf]),
+            inst_of(0, 2, .Some(r_cbl), .Dx { opcode: 58u32, callee: fn_any }, [h_cb, u8_]),
+            inst_of(0, 3, .Some(r_tba), .Dx { opcode: 78u32, callee: fn_any }, [h_tb, u0, u0, uu, uu, u1]),
+            inst_of(0, 4, .Some(r_nsz), .Compare { predicate: 6u32, flags: 8u32 }, [cf, r_cbl]),
+            inst_of(0, 5, .Some(r_nnan), .Compare { predicate: 6u32, flags: 2u32 }, [cf, r_cbl]),
+        ]
+        exit: .Return
+    }
+    let a_cb = table_access(.Cbv, .ConstantBuffer { bytes: 64u32 }, 0u32)
+    a_cb.read = true
+    let a_tb = table_access(.Uav, .TypedBuffer { component: 5u32 }, 1u32)
+    a_tb.read = true
+    a_tb.write = true
+    a_tb.atomic = true
+    let hm: Map<u64, u64> = Map.new()
+    hm.insert(h_cb, 0u64)
+    hm.insert(h_tb, 1u64)
+    let plan = make_manual_plan(.Compute, sh, [a_cb, a_tb], move hm)
+    let cfg = default_config()
+    cfg.fast_math = true
+    let em = emit_shader(sh, plan, dxil_bind.OptHints.empty(), cfg)?
+    assert em.msl.contains("pf_ftoi64(")
+    assert em.msl.contains("pf_ftou64(")
+    assert em.msl.contains("ulong(8u)")
+    assert em.msl.contains("slot.meta >> 32")
+    assert em.msl.contains("v$r_nsz = (!(isnan(")
+    assert em.msl.contains("v$r_nnan = (as_type<float>(0x41200000u) != v$r_cbl);")
+
+    // Pixel shader calculateLOD succeeds; compute calculateLOD is rejected.
+    let ps = dxil_parse.Shader.new()
+    ps.entry = "ps_lod"
+    ps.wave = dxil_parse.WaveContext { profile: .Some(make_profile(.Pixel, 6u8, 0u8)), size: .None, declared: false }
+    ps.graphics = .Some(dxil_parse.GraphicsInterface { vertex: false, early_depth: false, inputs: [], outputs: [] })
+    let ph_t = push_val(mut ps, .Handle, .Result)
+    let ph_s = push_val(mut ps, .Handle, .Result)
+    let pf0 = push_val(mut ps, dxil_parse.FLOAT, .Zero)
+    let pfu = push_val(mut ps, dxil_parse.FLOAT, .Undef)
+    let pbt = push_val(mut ps, dxil_parse.BOOL, .Bits(1u64))
+    let pfn = push_val(mut ps, .Other, .Function("dx.op.calculateLOD"))
+    let plod = push_val(mut ps, dxil_parse.FLOAT, .Result)
+    ps.blocks = [dxil_parse.Block {
+        code: [inst_of(0, 0, .Some(plod), .Dx { opcode: 81u32, callee: pfn }, [ph_t, ph_s, pf0, pf0, pfu, pbt])]
+        exit: .Return
+    }]
+    let pt = table_access(.Srv, .Texture2d { component: 9u32 }, 0u32)
+    pt.read = true
+    pt.sampled = true
+    let psmp = table_access(.Sampler, .Sampler, 0u32)
+    psmp.read = true
+    let phm: Map<u64, u64> = Map.new()
+    phm.insert(ph_t, 0u64)
+    phm.insert(ph_s, 1u64)
+    let pplan = make_manual_plan(.Fragment, ps, [pt, psmp], move phm)
+    let pem = emit_shader(ps, pplan, dxil_bind.OptHints.empty(), default_config())?
+    assert pem.msl.contains("calculate_clamped_lod(")
+
+    // calculateLOD rejected on compute.
+    let cs_lod = make_cs(6u8, [1u32, 1u32, 1u32])
+    let ch_t = push_val(mut cs_lod, .Handle, .Result)
+    let ch_s = push_val(mut cs_lod, .Handle, .Result)
+    let cf0 = push_val(mut cs_lod, dxil_parse.FLOAT, .Zero)
+    let cfu = push_val(mut cs_lod, dxil_parse.FLOAT, .Undef)
+    let cbt = push_val(mut cs_lod, dxil_parse.BOOL, .Bits(1u64))
+    let cfn = push_val(mut cs_lod, .Other, .Function("dx.op.calculateLOD"))
+    let clod = push_val(mut cs_lod, dxil_parse.FLOAT, .Result)
+    cs_lod.blocks[0] = dxil_parse.Block {
+        code: [inst_of(0, 0, .Some(clod), .Dx { opcode: 81u32, callee: cfn }, [ch_t, ch_s, cf0, cf0, cfu, cbt])]
+        exit: .Return
+    }
+    let chm: Map<u64, u64> = Map.new()
+    chm.insert(ch_t, 0u64)
+    chm.insert(ch_s, 1u64)
+    let cplan = make_manual_plan(.Compute, cs_lod, [table_access(.Srv, .Texture2d { component: 9u32 }, 0u32), table_access(.Sampler, .Sampler, 0u32)], move chm)
+    assert (try emit_shader(cs_lod, cplan, dxil_bind.OptHints.empty(), default_config())) is .Err(.Unsupported(_))
+}

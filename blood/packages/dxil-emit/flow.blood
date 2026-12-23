@@ -1,0 +1,685 @@
+namespace dxil_emit
+
+// Control-flow reconstruction and parallel PHI edge-copy emission.
+//
+// Three tiers (strictly minimal — no counted-loop, branch-region, read-loop,
+// or loop-default heuristics):
+// 1. Structured: diamonds, switches (outside loops), and single-exit loops.
+// 2. Minimal Scoped: reducible natural loops grouped at their header with
+//    guarded blocks so per-iteration structure is preserved for barriers and
+//    fragment derivatives.
+// 3. Guarded Block-Selector: `uint _bb = 0u; while (true) { switch (_bb) { ... } }`
+//    for irreducible CFGs or nesting depth > 64.
+//
+// All three tiers emit simultaneous PHI copies via `const auto next<id>`
+// temporaries so cycles (e.g. `a, b = b, a`) never clobber live sources.
+
+priv const MAX_STRUCTURED_DEPTH: u64 = 64u64
+
+/// Emit simultaneous PHI edge copies for control moving from `from` to `to`.
+/// Snapshots every incoming operand before assigning any destination.
+priv fn emit_phi_copies(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    hints: dxil_bind.OptHints,
+    native_half: bool,
+    from: u64,
+    to: u64,
+) fails { EmitError } {
+    if to >= shader.blocks.len() {
+        fail .Invalid("branch target block $to out of bounds")
+    }
+    let ids: Vec<u64> = []
+    for inst in shader.blocks[to].code {
+        let .Phi(preds) = inst.op else { break }
+        let .Some(id) = inst.result else {
+            fail EmitError.Invalid("PHI missing result").at(inst.loc.to_string())
+        }
+        if hints.omitted_values.contains(id) {
+            continue
+        }
+        let found: Option<u64> = .None
+        for k in 0u64..preds.len() {
+            if preds[k] == from {
+                found = .Some(k)
+                break
+            }
+        }
+        let .Some(idx) = found else {
+            fail EmitError.Invalid("missing PHI incoming edge from block $from").at(inst.loc.to_string())
+        }
+        let input = inst.args[idx]
+        if input == id {
+            continue
+        }
+        let rhs: str = if shader.undef(input) {
+            let .Some(r) = hints.refinement_for_edge(id, from) else {
+                fail EmitError.Unsupported(
+                    "unrefined undef PHI operand %$input for %$id on edge $from -> $to",
+                ).at(inst.loc.to_string())
+            }
+            out.push_str("// refined undef PHI v$id on edge $from -> $to\n")
+            literal_for(shader_ty(shader, input)?, r.bits, native_half)?
+        } else {
+            value_for(shader, input, native_half)?
+        }
+        out.push_str("const auto next$id = $rhs;\n")
+        ids.push(id)
+    }
+    for id in ids {
+        out.push_str("v$id = next$id;\n")
+    }
+}
+
+priv struct SwitchGroup {
+    pub target: u64
+    pub labels: Vec<u32>
+}
+
+priv fn group_switch_cases(
+    default_target: u64,
+    cases: [dxil_parse.SwitchCase],
+) -> Vec<SwitchGroup> {
+    let by_target: Map<u64, Vec<u32>> = Map.new()
+    by_target.insert(default_target, [])
+    for c in cases {
+        let list = by_target.remove(c.target) ?? []
+        list.push(c.value)
+        by_target.insert(c.target, move list)
+    }
+    let targets: Vec<u64> = Vec.with_capacity(by_target.len())
+    for t in by_target.keys_view() {
+        targets.push(t)
+    }
+    targets.sort()
+    let groups: Vec<SwitchGroup> = Vec.with_capacity(targets.len())
+    for t in targets {
+        let labels = by_target.remove(t) ?? []
+        groups.push(SwitchGroup { target: t, labels })
+    }
+    groups
+}
+
+// --- Tier 1: Structured emission ---
+
+priv fn build_single_exit_loops(
+    shader: dxil_parse.Shader,
+    natural: Map<u64, Set<u64>>,
+) -> Option<Map<u64, u64>> {
+    let exits_map: Map<u64, u64> = Map.new()
+    for h in natural.keys_view() {
+        let .Some(members) = natural.get_view(h) else { continue }
+        let single_exit: Option<u64> = .None
+        for b in members.items_view() {
+            for to in shader.blocks[b].exit.targets() {
+                if !members.contains(to) {
+                    if single_exit is .Some(prev) {
+                        if prev != to {
+                            return .None
+                        }
+                    } else {
+                        single_exit = .Some(to)
+                    }
+                }
+            }
+        }
+        let .Some(exit_blk) = single_exit else {
+            return .None
+        }
+        exits_map.insert(h, exit_blk)
+    }
+    .Some(exits_map)
+}
+
+/// Returns `true` if the region emitted cleanly into `text`, or `false` if the
+/// CFG crosses region boundaries (caller falls back to scoped/block-selector).
+priv fn struct_edge(
+    mut text: std.bytes.Bytes,
+    mut emitted: Set<u64>,
+    shader: dxil_parse.Shader,
+    hints: dxil_bind.OptHints,
+    blocks: [str],
+    joins: [Option<u64>],
+    loops: Map<u64, u64>,
+    exit_stmt: str,
+    native_half: bool,
+    from: u64,
+    to: u64,
+    stop: u64,
+    scope: Option<(u64, u64)>,
+    depth: u64,
+) -> bool fails { EmitError } {
+    let copies = std.bytes.Bytes.new()
+    emit_phi_copies(mut copies, shader, hints, native_half, from, to)?
+    let copy_str = bytes_to_str(move copies)?
+    if !copy_str.is_empty() {
+        push_indented(mut text, copy_str, depth)
+    }
+    struct_region(
+        mut text,
+        mut emitted,
+        shader,
+        hints,
+        blocks,
+        joins,
+        loops,
+        exit_stmt,
+        native_half,
+        to,
+        stop,
+        scope,
+        depth,
+    )?
+}
+
+priv fn struct_region(
+    mut text: std.bytes.Bytes,
+    mut emitted: Set<u64>,
+    shader: dxil_parse.Shader,
+    hints: dxil_bind.OptHints,
+    blocks: [str],
+    joins: [Option<u64>],
+    loops: Map<u64, u64>,
+    exit_stmt: str,
+    native_half: bool,
+    start: u64,
+    stop: u64,
+    scope: Option<(u64, u64)>,
+    depth: u64,
+) -> bool fails { EmitError } {
+    if depth > MAX_STRUCTURED_DEPTH {
+        return false
+    }
+    let b = start
+    let end_sentinel = blocks.len()
+    loop {
+        if scope is .Some((head, exit_blk)) {
+            if b == head {
+                push_indented(mut text, "continue;", depth)
+                return true
+            }
+            if b == exit_blk {
+                push_indented(mut text, "break;", depth)
+                return true
+            }
+        }
+        if b == stop || b == end_sentinel {
+            return true
+        }
+        if loops.get_cloned(b) is .Some(exit_blk) {
+            push_indented(mut text, "while (true) {", depth)
+            let .Some(next) = struct_block(
+                mut text,
+                mut emitted,
+                shader,
+                hints,
+                blocks,
+                joins,
+                loops,
+                exit_stmt,
+                native_half,
+                b,
+                .Some((b, exit_blk)),
+                depth + 1u64,
+            )? else {
+                return false
+            }
+            let ok = struct_region(
+                mut text,
+                mut emitted,
+                shader,
+                hints,
+                blocks,
+                joins,
+                loops,
+                exit_stmt,
+                native_half,
+                next,
+                end_sentinel,
+                .Some((b, exit_blk)),
+                depth + 1u64,
+            )?
+            if !ok {
+                return false
+            }
+            push_indented(mut text, "}", depth)
+            b = exit_blk
+        } else {
+            let .Some(next) = struct_block(
+                mut text,
+                mut emitted,
+                shader,
+                hints,
+                blocks,
+                joins,
+                loops,
+                exit_stmt,
+                native_half,
+                b,
+                scope,
+                depth,
+            )? else {
+                return false
+            }
+            b = next
+        }
+    }
+}
+
+priv fn struct_block(
+    mut text: std.bytes.Bytes,
+    mut emitted: Set<u64>,
+    shader: dxil_parse.Shader,
+    hints: dxil_bind.OptHints,
+    blocks: [str],
+    joins: [Option<u64>],
+    loops: Map<u64, u64>,
+    exit_stmt: str,
+    native_half: bool,
+    b: u64,
+    scope: Option<(u64, u64)>,
+    depth: u64,
+) -> Option<u64> fails { EmitError } {
+    if !emitted.insert(b) {
+        return .None
+    }
+    let end_sentinel = blocks.len()
+    push_indented(mut text, blocks[b], depth)
+    match shader.blocks[b].exit {
+        .Return => {
+            push_indented(mut text, exit_stmt, depth)
+            .Some(end_sentinel)
+        }
+        .Jump(to) => {
+            let copies = std.bytes.Bytes.new()
+            emit_phi_copies(mut copies, shader, hints, native_half, b, to)?
+            let copy_str = bytes_to_str(move copies)?
+            if !copy_str.is_empty() {
+                push_indented(mut text, "{", depth)
+                push_indented(mut text, copy_str, depth + 1u64)
+                push_indented(mut text, "}", depth)
+            }
+            .Some(to)
+        }
+        .Branch { cond, yes, no } => {
+            let .Some(join) = joins[b] else { return .None }
+            let cstr = value_for(shader, cond, native_half)?
+            push_indented(mut text, "if ($cstr) {", depth)
+            let ok_yes = struct_edge(
+                mut text,
+                mut emitted,
+                shader,
+                hints,
+                blocks,
+                joins,
+                loops,
+                exit_stmt,
+                native_half,
+                b,
+                yes,
+                join,
+                scope,
+                depth + 1u64,
+            )?
+            if !ok_yes {
+                return .None
+            }
+            push_indented(mut text, "} else {", depth)
+            let ok_no = struct_edge(
+                mut text,
+                mut emitted,
+                shader,
+                hints,
+                blocks,
+                joins,
+                loops,
+                exit_stmt,
+                native_half,
+                b,
+                no,
+                join,
+                scope,
+                depth + 1u64,
+            )?
+            if !ok_no {
+                return .None
+            }
+            push_indented(mut text, "}", depth)
+            let ends_scope = if scope is .Some((h, e)) { join == h || join == e } else { false }
+            .Some(if ends_scope { end_sentinel } else { join })
+        }
+        .Switch { selector, default_target, cases } => {
+            // Inside a source loop, `break` belongs to the loop, so defer to scoped/selector.
+            if scope.is_some() {
+                return .None
+            }
+            let .Some(join) = joins[b] else { return .None }
+            let sel = value_for(shader, selector, native_half)?
+            let groups = group_switch_cases(default_target, cases)
+            push_indented(mut text, "switch ($sel) {", depth)
+            for g in groups {
+                for lit in g.labels {
+                    push_indented(mut text, "case ${lit}u:", depth)
+                }
+                if g.target == default_target {
+                    push_indented(mut text, "default:", depth)
+                }
+                push_indented(mut text, "{", depth)
+                let ok = struct_edge(
+                    mut text,
+                    mut emitted,
+                    shader,
+                    hints,
+                    blocks,
+                    joins,
+                    loops,
+                    exit_stmt,
+                    native_half,
+                    b,
+                    g.target,
+                    join,
+                    .None,
+                    depth + 1u64,
+                )?
+                if !ok {
+                    return .None
+                }
+                push_indented(mut text, "break;", depth + 1u64)
+                push_indented(mut text, "}", depth)
+            }
+            push_indented(mut text, "}", depth)
+            .Some(join)
+        }
+    }
+}
+
+priv fn try_emit_structured(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    hints: dxil_bind.OptHints,
+    blocks: [str],
+    order: [u64],
+    joins: [Option<u64>],
+    natural: Map<u64, Set<u64>>,
+    exit_stmt: str,
+    native_half: bool,
+) -> bool fails { EmitError } {
+    let .Some(loops) = build_single_exit_loops(shader, natural) else {
+        return false
+    }
+    let text = std.bytes.Bytes.new()
+    let emitted: Set<u64> = Set.new()
+    let ok = struct_region(
+        mut text,
+        mut emitted,
+        shader,
+        hints,
+        blocks,
+        joins,
+        loops,
+        exit_stmt,
+        native_half,
+        0u64,
+        blocks.len(),
+        .None,
+        0u64,
+    )?
+    if ok && emitted.len() == order.len() {
+        push_indented(mut out, bytes_to_str(move text)?, 1u64)
+        true
+    } else {
+        false
+    }
+}
+
+// --- Shared selector transfer (used by Tiers 2 and 3) ---
+
+priv fn emit_selector_edge(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    hints: dxil_bind.OptHints,
+    native_half: bool,
+    from: u64,
+    to: u64,
+    depth: u64,
+) fails { EmitError } {
+    let copies = std.bytes.Bytes.new()
+    emit_phi_copies(mut copies, shader, hints, native_half, from, to)?
+    copies.push_str("_bb = ${to}u;\n")
+    push_indented(mut out, bytes_to_str(move copies)?, depth)
+}
+
+priv fn emit_selector_transfer(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    hints: dxil_bind.OptHints,
+    native_half: bool,
+    b: u64,
+    exit_stmt: str,
+    depth: u64,
+) fails { EmitError } {
+    match shader.blocks[b].exit {
+        .Return => push_indented(mut out, exit_stmt, depth)
+        .Jump(to) => emit_selector_edge(mut out, shader, hints, native_half, b, to, depth)?
+        .Branch { cond, yes, no } => {
+            let cstr = value_for(shader, cond, native_half)?
+            push_indented(mut out, "if ($cstr) {", depth)
+            emit_selector_edge(mut out, shader, hints, native_half, b, yes, depth + 1u64)?
+            push_indented(mut out, "} else {", depth)
+            emit_selector_edge(mut out, shader, hints, native_half, b, no, depth + 1u64)?
+            push_indented(mut out, "}", depth)
+        }
+        .Switch { selector, default_target, cases } => {
+            let sel = value_for(shader, selector, native_half)?
+            let groups = group_switch_cases(default_target, cases)
+            push_indented(mut out, "switch ($sel) {", depth)
+            for g in groups {
+                for lit in g.labels {
+                    push_indented(mut out, "case ${lit}u:", depth)
+                }
+                if g.target == default_target {
+                    push_indented(mut out, "default:", depth)
+                }
+                push_indented(mut out, "{", depth)
+                emit_selector_edge(mut out, shader, hints, native_half, b, g.target, depth + 1u64)?
+                push_indented(mut out, "break;", depth + 1u64)
+                push_indented(mut out, "}", depth)
+            }
+            push_indented(mut out, "}", depth)
+        }
+    }
+}
+
+// --- Tier 2: Minimal scoped natural-loop schedule ---
+
+/// Group each natural loop's members contiguously right after its header while
+/// preserving relative RPO order among siblings.
+priv fn schedule_loops(
+    order: [u64],
+    natural: Map<u64, Set<u64>>,
+    count: u64,
+) -> Vec<u64> {
+    let parent: Vec<u64> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        parent.push(count)
+    }
+    for h in order {
+        if natural.get_view(h) is .Some(members) {
+            for b in members.items_view() {
+                if b != h {
+                    parent[b] = h
+                }
+            }
+        }
+    }
+    let children: Vec<Vec<u64>> = Vec.with_capacity(count + 1u64)
+    for _ in 0u64..(count + 1u64) {
+        children.push([])
+    }
+    let idx = order.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let b = order[idx]
+        children[parent[b]].push(b)
+    }
+    let pending: Vec<u64> = children[count].clone()
+    children[count] = []
+    let result: Vec<u64> = Vec.with_capacity(order.len())
+    while !pending.is_empty() {
+        let .Ok(b) = try pending.pop() else { break }
+        result.push(b)
+        for c in children[b] {
+            pending.push(c)
+        }
+        children[b] = []
+    }
+    result
+}
+
+priv fn emit_scoped(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    hints: dxil_bind.OptHints,
+    blocks: [str],
+    order: [u64],
+    natural: Map<u64, Set<u64>>,
+    exit_stmt: str,
+    native_half: bool,
+) fails { EmitError } {
+    let sched = schedule_loops(order, natural, blocks.len())
+    let pos: Vec<u64> = Vec.with_capacity(blocks.len())
+    for _ in 0u64..blocks.len() {
+        pos.push(0u64)
+    }
+    for i in 0u64..sched.len() {
+        pos[sched[i]] = i
+    }
+    push_indented(mut out, "uint _bb = 0u;", 1u64)
+    let active: Vec<(u64, u64)> = []
+    let skip_until: u64 = 0u64
+    for i in 0u64..sched.len() {
+        let b = sched[i]
+        let depth = 1u64 + 2u64 * active.len()
+        let header_len: Option<u64> = if natural.get_view(b) is .Some(m) {
+            .Some(m.len())
+        } else {
+            .None
+        }
+        if i < skip_until {
+            push_indented(mut out, "if (_bb == ${b}u) {", depth)
+        } else {
+            push_indented(mut out, "{", depth)
+        }
+        let body_depth = if header_len is .Some(mlen) {
+            push_indented(mut out, "do {", depth + 1u64)
+            active.push((b, i + mlen))
+            depth + 2u64
+        } else {
+            depth + 1u64
+        }
+        push_indented(mut out, blocks[b], body_depth)
+        emit_selector_transfer(mut out, shader, hints, native_half, b, exit_stmt, body_depth)?
+        for to in shader.blocks[b].exit.targets() {
+            let until: u64 = if pos[to] > i {
+                pos[to]
+            } else {
+                let found_end: Option<u64> = .None
+                for k in 0u64..active.len() {
+                    if active[k].0 == to {
+                        found_end = .Some(active[k].1)
+                        break
+                    }
+                }
+                let .Some(e) = found_end else {
+                    fail .Unsupported("back edge outside its natural loop")
+                }
+                e
+            }
+            if until > skip_until {
+                skip_until = until
+            }
+        }
+        if header_len.is_none() {
+            push_indented(mut out, "}", depth)
+        }
+        while !active.is_empty() && active[active.len() - 1u64].1 == i + 1u64 {
+            let .Ok((h, _)) = try active.pop() else { break }
+            let d = 1u64 + 2u64 * active.len()
+            push_indented(mut out, "} while (_bb == ${h}u);", d + 1u64)
+            push_indented(mut out, "}", d)
+        }
+    }
+    push_indented(mut out, "__builtin_unreachable();", 1u64)
+}
+
+// --- Tier 3: Guarded block-selector fallback ---
+
+priv fn emit_block_selector(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    hints: dxil_bind.OptHints,
+    blocks: [str],
+    order: [u64],
+    exit_stmt: str,
+    native_half: bool,
+) fails { EmitError } {
+    push_indented(mut out, "uint _bb = 0u;", 1u64)
+    push_indented(mut out, "while (true) {", 1u64)
+    push_indented(mut out, "switch (_bb) {", 2u64)
+    for b in order {
+        push_indented(mut out, "case ${b}u: {", 2u64)
+        push_indented(mut out, blocks[b], 3u64)
+        emit_selector_transfer(mut out, shader, hints, native_half, b, exit_stmt, 3u64)?
+        push_indented(mut out, "break;", 3u64)
+        push_indented(mut out, "}", 2u64)
+    }
+    push_indented(mut out, "default:", 2u64)
+    push_indented(mut out, "__builtin_unreachable();", 3u64)
+    push_indented(mut out, "}", 2u64)
+    push_indented(mut out, "}", 1u64)
+}
+
+/// Emit control flow for `shader` using pre-rendered per-block `blocks` text.
+priv fn emit_control_flow(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    hints: dxil_bind.OptHints,
+    blocks: [str],
+    exit_stmt: str,
+    convergent: bool,
+    native_half: bool,
+) -> ControlFlow fails { EmitError } {
+    let order = try { dxil_parse.cfg_order(shader.blocks)? } catch { e => fail EmitError.from_parse(e) }
+    let pred = try { dxil_parse.cfg_predecessors(shader.blocks)? } catch { e => fail EmitError.from_parse(e) }
+    let joins = dxil_parse.cfg_joins(shader.blocks, pred)
+    if dxil_parse.cfg_natural_loops(shader.blocks, order, pred) is .Some(natural) {
+        if try_emit_structured(
+            mut out,
+            shader,
+            hints,
+            blocks,
+            order,
+            joins,
+            natural,
+            exit_stmt,
+            native_half,
+        )? {
+            return .Structured
+        }
+        if convergent || natural.len() <= MAX_STRUCTURED_DEPTH {
+            emit_scoped(
+                mut out,
+                shader,
+                hints,
+                blocks,
+                order,
+                natural,
+                exit_stmt,
+                native_half,
+            )?
+            return .Scoped
+        }
+    }
+    emit_block_selector(mut out, shader, hints, blocks, order, exit_stmt, native_half)?
+    .BlockSelector
+}

@@ -1,0 +1,572 @@
+namespace dxil_emit
+
+// Compute, Vertex, and Pixel (Fragment) stage entry signatures, input/output
+// struct layout, and graphics intrinsic lowering, reusing `dxil_bind` naming,
+// interpolation qualifiers, `PixelOutputPlan`, and `dxbc_core.STAGE_IN_ATTRIBUTE_START_INDEX`.
+
+priv fn sig_scalar_msl(c: dxil_parse.SignatureComponent) -> str {
+    match c {
+        .Float => "float"
+        .Int => "int"
+        .Uint => "uint"
+    }
+}
+
+priv fn sig_vec_msl(c: dxil_parse.SignatureComponent, width: u32) -> str {
+    let base = sig_scalar_msl(c)
+    if width <= 1u32 { base } else { "$base$width" }
+}
+
+priv fn sig_lane(f: dxil_parse.SignatureField, col: u32, width: u32) -> str {
+    let m = dxil_bind.field_member_name(f)
+    if width <= 1u32 { m } else { "$m[$col]" }
+}
+
+priv fn depth_mode_msl(mode: dxil_parse.DepthMode) -> str {
+    match mode {
+        .Any => "any"
+        .Less => "less"
+        .Greater => "greater"
+    }
+}
+
+priv fn interpolant_mode_msl(mode: dxil_parse.InterpolationMode) -> str fails { EmitError } {
+    match mode {
+        .CenterPerspective | .CentroidPerspective | .SamplePerspective => "interpolation::perspective"
+        .CenterNoPerspective | .CentroidNoPerspective | .SampleNoPerspective => "interpolation::no_perspective"
+        other => fail .Unsupported("eval interpolation requires perspective or no_perspective, got ${std.text.show(other)}")
+    }
+}
+
+priv fn find_sig_field(
+    g: dxil_parse.GraphicsInterface,
+    shader: dxil_parse.Shader,
+    args: [u64],
+    is_load: bool,
+) -> (u64, u32) fails { EmitError } {
+    if args.len() < 3u64 {
+        fail .Invalid("expected signature id, row, and column operands")
+    }
+    let id = shader_uint(shader, args[0])?
+    if shader_value(shader, args[1])?.data is .Result {
+        fail .Unsupported("dynamic row of signature element $id")
+    }
+    let row = shader_uint(shader, args[1])?
+    let col = shader_uint(shader, args[2])?
+    let fields: [dxil_parse.SignatureField] = if is_load { g.inputs } else { g.outputs }
+    for k in 0u64..fields.len() {
+        if fields[k].id == id && fields[k].row == row {
+            if col >= fields[k].width {
+                fail .Invalid("column $col outside ${fields[k].name}${fields[k].index}")
+            }
+            return (k, col)
+        }
+    }
+    fail .Invalid("unknown signature element $id row $row")
+}
+
+priv fn collect_interpolants(
+    shader: dxil_parse.Shader,
+    g: dxil_parse.GraphicsInterface,
+    mut st: EmitState,
+) fails { EmitError } {
+    if g.vertex {
+        return
+    }
+    for blk in shader.blocks {
+        for inst in blk.code {
+            let .Dx { opcode, callee: _ } = inst.op else { continue }
+            if opcode == 87u32 || opcode == 88u32 || opcode == 89u32 {
+                let (idx, _) = find_sig_field(g, shader, inst.args, true)?
+                let f = g.inputs[idx]
+                if f.semantic != .Varying || f.component != .Float {
+                    fail .Unsupported("eval interpolation requires a float varying input")
+                }
+                let _ = interpolant_mode_msl(f.interpolation)?
+                let _ = st.interpolants.insert((f.id, f.row))
+            }
+        }
+    }
+}
+
+priv fn emit_field_decl(
+    f: dxil_parse.SignatureField,
+    fragment_input: bool,
+    comp: dxil_parse.SignatureComponent,
+    width: u32,
+    is_interpolant: bool,
+) -> str fails { EmitError } {
+    let member = dxil_bind.field_member_name(f)
+    let vty = sig_vec_msl(comp, width)
+    if is_interpolant {
+        let user = try {
+            dxil_bind.varying_user_name(f.name, f.index)?
+        } catch {
+            e => fail EmitError.from_bind(e)
+        }
+        let imode = interpolant_mode_msl(f.interpolation)?
+        return "  interpolant<$vty, $imode> $member [[user($user)]];\n"
+    }
+    let attr: str = match f.semantic {
+        .Attribute(n) => "attribute(${dxbc_core.STAGE_IN_ATTRIBUTE_START_INDEX + n.to_u64()})"
+        .Varying => {
+            let user = try {
+                dxil_bind.varying_user_name(f.name, f.index)?
+            } catch {
+                e => fail EmitError.from_bind(e)
+            }
+            if fragment_input {
+                let q = dxil_bind.interpolation_msl_qualifier(f.interpolation)
+                if q.is_empty() {
+                    "user($user)"
+                } else {
+                    "user($user), $q"
+                }
+            } else {
+                "user($user)"
+            }
+        }
+        .Position => "position"
+        .Layer => "render_target_array_index"
+        .Viewport => "viewport_array_index"
+        .Target => "color(${f.index})"
+        .Depth(mode) => "depth(${depth_mode_msl(mode)})"
+        .Coverage => "sample_mask"
+        _ => fail .Unsupported("${f.name} is a system argument, not a struct member")
+    }
+    "  $vty $member [[$attr]];\n"
+}
+
+priv fn field_load_expr(
+    f: dxil_parse.SignatureField,
+    col: u32,
+    is_interpolant: bool,
+) -> str fails { EmitError } {
+    match f.semantic {
+        .VertexId => "(pf_vertex - pf_base_vertex)"
+        .InstanceId => "(pf_instance - pf_base_instance)"
+        .Position => {
+            if col == 3u32 {
+                "(1.0f / pf_position.w)"
+            } else {
+                "pf_position[$col]"
+            }
+        }
+        .FrontFace => "(pf_front ? ~0u : 0u)"
+        .PrimitiveId => "pf_primitive"
+        .Layer => "pf_layer"
+        .Viewport => "pf_viewport"
+        .Attribute(_) | .Varying => {
+            if is_interpolant {
+                let m = dxil_bind.field_member_name(f)
+                let call: str = match f.interpolation {
+                    .CentroidPerspective | .CentroidNoPerspective => "pf_in.$m.interpolate_at_centroid()"
+                    .SamplePerspective | .SampleNoPerspective => "pf_in.$m.interpolate_at_sample(pf_sample)"
+                    _ => "pf_in.$m.interpolate_at_center()"
+                }
+                if f.width <= 1u32 { call } else { "($call)[$col]" }
+            } else {
+                let access = "pf_in.${sig_lane(f, col, f.width)}"
+                if f.component == .Int { "as_type<uint>($access)" } else { access }
+            }
+        }
+        _ => fail .Invalid("unexpected loadInput semantic ${f.name}")
+    }
+}
+
+priv fn effective_pixel_plan(
+    g: dxil_parse.GraphicsInterface,
+    plan: dxil_bind.BindingPlan,
+    cfg: dxil_bind.StageEmitConfig,
+) -> dxil_bind.PixelOutputPlan fails { EmitError } {
+    let base: dxil_bind.PixelOutputPlan = match plan.pixel_outputs {
+        .Some(pp) => pp.clone()
+        .None => {
+            try {
+                dxil_bind.standalone_outputs(g, cfg.int_rt_mask, cfg.sample_mask)?
+            } catch {
+                e => fail EmitError.from_bind(e)
+            }
+        }
+    }
+    if cfg.sample_mask is .Some(m) && m != std.u32.MAX {
+        let next = match base.sample_mask {
+            .Some(prev) => prev & m
+            .None => m
+        }
+        base.sample_mask = .Some(next)
+    }
+    if cfg.int_rt_mask != 0u8 && base.linked.is_none() {
+        if base.standalone is .Some(so) {
+            for f in g.outputs {
+                if f.semantic == .Target && f.component == .Float && f.index < 8u32 {
+                    let bit = 1u8 << f.index.to_u8()
+                    if (cfg.int_rt_mask & bit) != 0u8 {
+                        so.float_bits_to_uint |= bit
+                    }
+                }
+            }
+            base.standalone = .Some(so)
+        }
+    }
+    base
+}
+
+priv fn emit_compute_stage(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    hints: dxil_bind.OptHints,
+    cfg: dxil_bind.StageEmitConfig,
+    mut st: EmitState,
+    entry_name: str,
+) fails { EmitError } {
+    let total_threads = try {
+        dxil_bind.validate_numthreads(shader.threads)?
+    } catch {
+        e => fail EmitError.from_bind(e)
+    }
+    let lut_scope = "c_$entry_name"
+    emit_constant_declarations(mut out, shader, plan, lut_scope)?
+    out.push_str("[[host_name(\"$entry_name\"), max_total_threads_per_threadgroup($total_threads)]]\n")
+    let args = heap_parameters(plan)
+    args.push("constant uint* root [[buffer(${dxbc_core.ARGUMENT_BUFFER_BIND_POINT})]]")
+    args.push("uint3 group [[threadgroup_position_in_grid]]")
+    args.push("uint3 tid [[thread_position_in_grid]]")
+    args.push("uint3 local_id [[thread_position_in_threadgroup]]")
+    args.push("uint local_index [[thread_index_in_threadgroup]]")
+    out.push_str("kernel void pf_compute_impl(${join_comma(args)}) {\n")
+    let _ = emit_common_body(mut out, shader, plan, hints, cfg, mut st, "return;", lut_scope)?
+    out.push_str("}\n")
+}
+
+priv fn has_input_semantic(g: dxil_parse.GraphicsInterface, sem: dxil_parse.SignatureSemantic) -> bool {
+    for f in g.inputs {
+        if f.semantic == sem {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_sample_interp_input(g: dxil_parse.GraphicsInterface) -> bool {
+    for f in g.inputs {
+        if f.interpolation == .SamplePerspective || f.interpolation == .SampleNoPerspective {
+            return true
+        }
+    }
+    false
+}
+
+priv fn emit_graphics_stage(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    hints: dxil_bind.OptHints,
+    cfg: dxil_bind.StageEmitConfig,
+    mut st: EmitState,
+    entry_name: str,
+) fails { EmitError } {
+    let .Some(g) = shader.graphics else {
+        fail .Invalid("graphics shader missing GraphicsInterface")
+    }
+    collect_interpolants(shader, g, mut st)?
+
+    let pp_opt: Option<dxil_bind.PixelOutputPlan> = if !g.vertex {
+        let pp = effective_pixel_plan(g, plan, cfg)?
+        st.pixel_plan = .Some(pp.clone())
+        .Some(pp)
+    } else {
+        .None
+    }
+
+    let args: Vec<str> = []
+    let in_fields = std.bytes.Bytes.new()
+    for f in g.inputs {
+        if f.semantic is .Attribute(_) || f.semantic == .Varying {
+            let is_interp = !g.vertex && st.interpolants.contains((f.id, f.row))
+            in_fields.push_str(emit_field_decl(f, !g.vertex, f.component, f.width, is_interp)?)
+        }
+    }
+    let in_str = bytes_to_str(move in_fields)?
+    if !in_str.is_empty() {
+        out.push_str("struct PFInput {\n$in_str};\n")
+        args.push("PFInput pf_in [[stage_in]]")
+    }
+
+    for hp in heap_parameters(plan) {
+        args.push(hp.clone())
+    }
+    if plan.needs_root_buffer() || !shader.resources.is_empty() {
+        args.push("constant uint* root [[buffer(${dxbc_core.ARGUMENT_BUFFER_BIND_POINT})]]")
+    }
+
+    let has_vid = has_input_semantic(g, .VertexId)
+    let has_iid = has_input_semantic(g, .InstanceId)
+    let uses_start_v = dxil_bind.shader_uses_opcode(shader, 256u32)
+    let uses_start_i = dxil_bind.shader_uses_opcode(shader, 257u32)
+    let uses_cov = dxil_bind.shader_uses_opcode(shader, 91u32)
+    let uses_prim = dxil_bind.shader_uses_opcode(shader, 108u32)
+    if has_vid { args.push("uint pf_vertex [[vertex_id]]") }
+    if has_vid || uses_start_v { args.push("uint pf_base_vertex [[base_vertex]]") }
+    if has_iid { args.push("uint pf_instance [[instance_id]]") }
+    if has_iid || uses_start_i { args.push("uint pf_base_instance [[base_instance]]") }
+    if has_input_semantic(g, .Position) { args.push("float4 pf_position [[position]]") }
+    if has_input_semantic(g, .FrontFace) { args.push("bool pf_front [[front_facing]]") }
+    if has_input_semantic(g, .PrimitiveId) || uses_prim { args.push("uint pf_primitive [[primitive_id]]") }
+    if has_input_semantic(g, .Layer) { args.push("uint pf_layer [[render_target_array_index]]") }
+    if has_input_semantic(g, .Viewport) { args.push("uint pf_viewport [[viewport_array_index]]") }
+    if has_input_semantic(g, .SampleIndex)
+        || (!st.interpolants.is_empty() && has_sample_interp_input(g))
+    {
+        args.push("uint pf_sample [[sample_id]]")
+    }
+    if uses_cov { args.push("uint pf_coverage [[sample_mask]]") }
+
+    let coverage_member: Option<str> = .None
+    for f in g.outputs {
+        if f.semantic == .Coverage {
+            coverage_member = .Some(dxil_bind.field_member_name(f))
+            break
+        }
+    }
+    let static_mask: Option<u32> = if g.vertex {
+        .None
+    } else if pp_opt is .Some(pp) {
+        pp.sample_mask
+    } else {
+        .None
+    }
+    let synthetic_cov = static_mask.is_some() && coverage_member.is_none()
+    let has_outputs: bool = if synthetic_cov {
+        true
+    } else if pp_opt is .Some(pp) {
+        pp.has_any_output(g)
+    } else {
+        !g.outputs.is_empty()
+    }
+
+    let result_ty: str = if !has_outputs {
+        "void"
+    } else {
+        out.push_str("struct PFOutput {\n")
+        for f in g.outputs {
+            let width: u32 = if pp_opt is .Some(pp) { pp.output_width(f) } else { f.width }
+            if width != 0u32 {
+                let exp_bits = if pp_opt is .Some(pp) { pp.exports_float_bits(f) } else { false }
+                let comp: dxil_parse.SignatureComponent = if exp_bits { .Uint } else { f.component }
+                out.push_str(emit_field_decl(f, false, comp, width, false)?)
+            }
+        }
+        if synthetic_cov {
+            out.push_str("  uint pf_static_sample_mask [[sample_mask]];\n")
+        }
+        out.push_str("};\n")
+        "PFOutput"
+    }
+
+    let has_depth_or_cov = for f in g.outputs {
+        if f.semantic is .Depth(_) || f.semantic == .Coverage {
+            break true
+        }
+    } else {
+        false
+    }
+    let has_uav_effect = for r in plan.access {
+        if r.write || r.atomic || r.counter {
+            break true
+        }
+    } else {
+        false
+    }
+    let uses_discard = dxil_bind.shader_uses_opcode(shader, 82u32)
+    let auto_early_depth = !g.vertex
+        && static_mask.is_none()
+        && cfg.no_fragment_faults
+        && !uses_discard
+        && !has_depth_or_cov
+        && !has_uav_effect
+
+    let stage_kw = if g.vertex { "vertex" } else { "fragment" }
+    let lut_scope = if g.vertex { "v_$entry_name" } else { "f_$entry_name" }
+    emit_constant_declarations(mut out, shader, plan, lut_scope)?
+    if !g.vertex && ((g.early_depth && static_mask.is_none()) || auto_early_depth) {
+        out.push_str("[[early_fragment_tests]]\n")
+    }
+    out.push_str("[[host_name(\"$entry_name\")]]\n")
+    out.push_str("$stage_kw $result_ty pf_${stage_kw}_main(${join_comma(args)}) {\n")
+
+    let exit_stmt: str = if !has_outputs {
+        "return;"
+    } else {
+        if uses_discard {
+            out.push_str("  PFOutput pf_out = {};\n")
+        } else {
+            out.push_str("  PFOutput pf_out;\n")
+        }
+        if synthetic_cov && static_mask is .Some(sm) {
+            out.push_str("  pf_out.pf_static_sample_mask = ${sm}u;\n")
+        }
+        if pp_opt is .Some(pp) {
+            for f in g.outputs {
+                if f.semantic != .Target || f.index >= 8u32 {
+                    continue
+                }
+                let slot = f.index.to_u64()
+                let width = pp.output_width(f)
+                let missing: u8 = if pp.linked is .Some(linked) {
+                    let .Some(target) = linked.colors[slot] else { continue }
+                    for col in 0u32..width {
+                        if (target.mask & (1u8 << col.to_u8())) == 0u8 {
+                            out.push_str("  pf_out.${sig_lane(f, col, width)} = 0; // padding\n")
+                        }
+                    }
+                    if (linked.unspecified_alpha & (1u8 << f.index.to_u8())) != 0u8 && width == 4u32 {
+                        let zero_a = if pp.exports_float_bits(f) { "0u" } else { "0.0f" }
+                        out.push_str("  pf_out.${dxil_bind.field_member_name(f)}.w = $zero_a; // unspecified alpha\n")
+                    }
+                    linked.possibly_unwritten[slot]
+                } else if pp.standalone is .Some(so) {
+                    so.possibly_unwritten[slot]
+                } else {
+                    0u8
+                }
+                for col in 0u32..width {
+                    if (missing & (1u8 << col.to_u8())) != 0u8 {
+                        out.push_str("  pf_out.${sig_lane(f, col, width)} = 0; // possibly unwritten\n")
+                    }
+                }
+            }
+        }
+        if static_mask is .Some(sm) && coverage_member is .Some(cov) {
+            "pf_out.$cov &= ${sm}u; return pf_out;"
+        } else if g.vertex {
+            let pos_member: Option<str> = .None
+            for f in g.outputs {
+                if f.semantic == .Position {
+                    pos_member = .Some(dxil_bind.field_member_name(f))
+                    break
+                }
+            }
+            if pos_member is .Some(pm) {
+                st.flags.need_pos_f32x4 = true
+                "pf_out.$pm = pf_pos_f32x4(pf_out.$pm); return pf_out;"
+            } else {
+                "return pf_out;"
+            }
+        } else {
+            "return pf_out;"
+        }
+    }
+
+    let _ = emit_common_body(mut out, shader, plan, hints, cfg, mut st, exit_stmt, lut_scope)?
+    out.push_str("}\n")
+}
+
+priv fn emit_graphics_intrinsic(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+    op: u32,
+    st: EmitState,
+) fails { EmitError } {
+    let .Some(g) = shader.graphics else {
+        fail .Invalid("graphics intrinsic outside graphics stage")
+    }
+    let a = inst.args
+    match op {
+        4 => {
+            let (idx, col) = find_sig_field(g, shader, a, true)?
+            let f = g.inputs[idx]
+            let is_interp = !g.vertex && st.interpolants.contains((f.id, f.row))
+            emit_assign(mut out, inst, field_load_expr(f, col, is_interp)?)?
+        }
+        5 => {
+            let (idx, col) = find_sig_field(g, shader, a, false)?
+            let f = g.outputs[idx]
+            let (mask, width, exp_bits): (u8, u32, bool) = if st.pixel_plan is .Some(pp) {
+                (pp.output_mask(f), pp.output_width(f), pp.exports_float_bits(f))
+            } else {
+                (((1u32 << f.width) - 1u32).to_u8(), f.width, false)
+            }
+            if (mask & (1u8 << col.to_u8())) == 0u8 {
+                return
+            }
+            let rhs = value_str(shader, a[3])?
+            if exp_bits {
+                rhs = "as_type<uint>($rhs)"
+            } else if f.component == .Int {
+                rhs = "as_type<int>($rhs)"
+            }
+            out.push_str("  pf_out.${sig_lane(f, col, width)} = $rhs;\n")
+        }
+        82 => {
+            if g.vertex { fail .Unsupported("discard in vertex shader") }
+            let cond = value_str(shader, a[0])?
+            out.push_str("  if ($cond) discard_fragment();\n")
+        }
+        83 | 84 | 85 | 86 => {
+            if g.vertex { fail .Unsupported("derivatives in vertex shader") }
+            let axis = if op == 83u32 || op == 85u32 { "dfdx" } else { "dfdy" }
+            let fine = "$axis(${value_str(shader, a[0])?})"
+            let expr = if op < 85u32 { "quad_broadcast_first($fine)" } else { fine }
+            emit_assign(mut out, inst, expr)?
+        }
+        87 => {
+            if g.vertex { fail .Unsupported("evalSnapped in vertex shader") }
+            if a.len() < 5u64 { fail .Invalid("evalSnapped expects 5 operands") }
+            let (idx, col) = find_sig_field(g, shader, a, true)?
+            let f = g.inputs[idx]
+            let m = dxil_bind.field_member_name(f)
+            let ox = value_str(shader, a[3])?
+            let oy = value_str(shader, a[4])?
+            // DXIL 4-bit signed offset [-8, 7] in 1/16-pixel units relative to pixel center (0.5, 0.5).
+            let dx = "float(as_type<int>(($ox) << 28) >> 28) * 0.0625f"
+            let dy = "float(as_type<int>(($oy) << 28) >> 28) * 0.0625f"
+            let call = "pf_in.$m.interpolate_at_offset(float2(0.5f + $dx, 0.5f + $dy))"
+            let expr = if f.width <= 1u32 { call } else { "($call)[$col]" }
+            emit_assign(mut out, inst, expr)?
+        }
+        88 => {
+            if g.vertex { fail .Unsupported("evalSampleIndex in vertex shader") }
+            if a.len() < 4u64 { fail .Invalid("evalSampleIndex expects 4 operands") }
+            let (idx, col) = find_sig_field(g, shader, a, true)?
+            let f = g.inputs[idx]
+            let m = dxil_bind.field_member_name(f)
+            let sidx = value_str(shader, a[3])?
+            let call = "pf_in.$m.interpolate_at_sample($sidx)"
+            let expr = if f.width <= 1u32 { call } else { "($call)[$col]" }
+            emit_assign(mut out, inst, expr)?
+        }
+        89 => {
+            if g.vertex { fail .Unsupported("evalCentroid in vertex shader") }
+            let (idx, col) = find_sig_field(g, shader, a, true)?
+            let f = g.inputs[idx]
+            let m = dxil_bind.field_member_name(f)
+            let call = "pf_in.$m.interpolate_at_centroid()"
+            let expr = if f.width <= 1u32 { call } else { "($call)[$col]" }
+            emit_assign(mut out, inst, expr)?
+        }
+        90 => {
+            if g.vertex { fail .Unsupported("sampleIndex in vertex shader") }
+            emit_assign(mut out, inst, "pf_sample")?
+        }
+        91 => {
+            if g.vertex { fail .Unsupported("coverage in vertex shader") }
+            emit_assign(mut out, inst, "pf_coverage")?
+        }
+        108 => {
+            if g.vertex { fail .Unsupported("primitiveID in vertex shader") }
+            emit_assign(mut out, inst, "pf_primitive")?
+        }
+        256 => {
+            if !g.vertex { fail .Unsupported("startVertexLocation in pixel shader") }
+            emit_assign(mut out, inst, "pf_base_vertex")?
+        }
+        257 => {
+            if !g.vertex { fail .Unsupported("startInstanceLocation in pixel shader") }
+            emit_assign(mut out, inst, "pf_base_instance")?
+        }
+        _ => fail .Unsupported("graphics intrinsic opcode $op")
+    }
+}

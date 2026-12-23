@@ -1,0 +1,603 @@
+namespace dxil_emit
+
+// Ordinary 1D/1DArray/2D/2DArray/3D/Cube/CubeArray and depth texture emission
+// using direct native MSL 4.0 calls (no packed-filter, heap-LOD, or sample-guard
+// extensions). Logical DXIL 1D/1DArray textures map to single-row Metal
+// `texture2d`/`texture2d_array` views (matching the renderer's descriptor ABI
+// so mip chains remain representable).
+//
+// Note: `dxil_parse.ResourceKind` does not yet define multisampled variants
+// (`Texture2dMS`/`Texture2dMSArray`); those are rejected upstream in `dxil-parse`.
+
+@derive(Eq)
+priv struct TexShape {
+    pub metal: str
+    pub axes: u64
+    pub array: bool
+    pub cube: bool
+}
+
+priv fn tex_shape(kind: dxil_parse.ResourceKind) -> TexShape fails { EmitError } {
+    match kind {
+        .Texture1d { .. } => TexShape { metal: "texture2d", axes: 1u64, array: false, cube: false }
+        .Texture1dArray { .. } => TexShape { metal: "texture2d_array", axes: 1u64, array: true, cube: false }
+        .Texture2d { .. } => TexShape { metal: "texture2d", axes: 2u64, array: false, cube: false }
+        .Texture2dArray { .. } => TexShape { metal: "texture2d_array", axes: 2u64, array: true, cube: false }
+        .Texture3d { .. } => TexShape { metal: "texture3d", axes: 3u64, array: false, cube: false }
+        .TextureCube { .. } => TexShape { metal: "texturecube", axes: 3u64, array: false, cube: true }
+        .TextureCubeArray { .. } => TexShape { metal: "texturecube_array", axes: 3u64, array: true, cube: true }
+        other => fail .Invalid("expected texture resource, got ${std.text.show(other)}")
+    }
+}
+
+priv fn tex_component(kind: dxil_parse.ResourceKind) -> (bool, str) fails { EmitError } {
+    match kind.texture_component() {
+        .Some(4) => (true, "int")
+        .Some(5) => (true, "uint")
+        .Some(9) | .Some(13) | .Some(14) => (false, "float")
+        _ => fail .Invalid("expected texture resource, got ${std.text.show(kind)}")
+    }
+}
+
+priv fn tex_descriptor_type(r: dxil_bind.ResourceAccess, read_write: bool) -> str fails { EmitError } {
+    let sh = tex_shape(r.kind)?
+    if r.comparison {
+        if !r.kind.supports_depth() {
+            fail .Unsupported("comparison view dimension or type")
+        }
+        let dty = if sh.array { "depth2d_array" } else { "depth2d" }
+        return "PFTexture<$dty<float, access::sample>>"
+    }
+    let access: str = if read_write || (r.write && (r.texel_load || r.atomic)) {
+        "read_write"
+    } else if r.sampled {
+        "sample"
+    } else if r.write {
+        "write"
+    } else {
+        "read"
+    }
+    let (_, comp) = tex_component(r.kind)?
+    let coh = if r.globally_coherent { ", memory_coherence_device" } else { "" }
+    "PFTexture<${sh.metal}<$comp, access::$access$coh>>"
+}
+
+priv fn tex_spatial(sh: TexShape, ty: str, values: str, row: str) -> str {
+    if sh.axes == 1u64 {
+        "${ty}2($values, $row)"
+    } else {
+        "$ty${sh.axes}($values)"
+    }
+}
+
+priv fn tex_gradient_name(sh: TexShape) -> str {
+    if sh.cube {
+        "gradientcube"
+    } else if sh.axes == 3u64 {
+        "gradient3d"
+    } else {
+        "gradient2d"
+    }
+}
+
+priv fn read_const_offsets(
+    sh: TexShape,
+    shader: dxil_parse.Shader,
+    ids: [u64],
+) -> Vec<i32> fails { EmitError } {
+    let count: u64 = if sh.cube { 0u64 } else { sh.axes }
+    let out: Vec<i32> = Vec.with_capacity(count)
+    if count == 0u64 {
+        return out
+    }
+    let all_undef = for k in 0u64..count {
+        if !shader.undef(ids[k]) {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_undef {
+        for _ in 0u64..count {
+            out.push(0i32)
+        }
+        return out
+    }
+    for k in 0u64..count {
+        let id = ids[k]
+        if shader_value(shader, id)?.data is .Result {
+            fail .Unsupported("dynamic texture offset")
+        }
+        let n = std.u32.cast_signed(shader_uint(shader, id)?)
+        if n < -8i32 || n > 7i32 {
+            fail .Unsupported("texture offset $n outside Metal [-8, 7] range")
+        }
+        out.push(n)
+    }
+    out
+}
+
+priv fn has_nonzero_offset(offsets: [i32]) -> bool {
+    for x in offsets {
+        if x != 0i32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fmt_sample_offset(sh: TexShape, offsets: [i32]) -> str {
+    let parts: Vec<str> = Vec.with_capacity(offsets.len())
+    for x in offsets {
+        parts.push("$x")
+    }
+    tex_spatial(sh, "int", join_comma(parts), "0")
+}
+
+priv fn fmt_sample_spatial(
+    sh: TexShape,
+    shader: dxil_parse.Shader,
+    ids: [u64],
+) -> str fails { EmitError } {
+    let parts: Vec<str> = Vec.with_capacity(sh.axes)
+    for k in 0u64..sh.axes {
+        parts.push(value_str(shader, ids[k])?)
+    }
+    tex_spatial(sh, "float", join_comma(parts), "0.5f")
+}
+
+priv fn fmt_sample_layer(
+    sh: TexShape,
+    shader: dxil_parse.Shader,
+    ids: [u64],
+    compat: bool,
+    mut st: EmitState,
+) -> str fails { EmitError } {
+    let layer = value_str(shader, ids[sh.axes])?
+    if compat {
+        "uint(fmax(0.0f, rint($layer)))"
+    } else {
+        st.flags.need_min_max = true
+        "uint(pf_min(pf_max(0.0f, rint($layer)), float(t.tex.get_array_size() - 1u)))"
+    }
+}
+
+priv fn fmt_texel_coords(
+    sh: TexShape,
+    shader: dxil_parse.Shader,
+    ids: [u64],
+    offsets: [i32],
+) -> str fails { EmitError } {
+    let parts: Vec<str> = Vec.with_capacity(sh.axes)
+    for k in 0u64..sh.axes {
+        parts.push(value_str(shader, ids[k])?)
+    }
+    let out = tex_spatial(sh, "uint", join_comma(parts), "0u")
+    if has_nonzero_offset(offsets) {
+        let delta: Vec<str> = Vec.with_capacity(offsets.len())
+        for x in offsets {
+            delta.push("${x.to_u32()}u")
+        }
+        out.push(" + ${tex_spatial(sh, "uint", join_comma(delta), "0u")}")
+    }
+    if sh.array {
+        out.push(", ${value_str(shader, ids[sh.axes])?}")
+    }
+    out
+}
+
+// --- Atomic integer texture UAV helpers ---
+
+priv fn begin_atomic_texture(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    r: dxil_bind.ResourceAccess,
+    coords: [u64],
+) -> str fails { EmitError } {
+    let slot = table_expr(r, tex_descriptor_type(r, true)?)?
+    let x = value_str(shader, coords[0])?
+    let (y, z, bound, args): (str, str, str, str) = match r.kind {
+        .Texture1d { .. } => ("0u", "0u", "", "pf_pos.xy")
+        .Texture1dArray { .. } => ("0u", value_str(shader, coords[1])?, " && pf_pos.z < t.tex.get_array_size()", "pf_pos.xy, pf_pos.z")
+        .Texture2d { .. } => (value_str(shader, coords[1])?, "0u", "", "pf_pos.xy")
+        .Texture2dArray { .. } => (value_str(shader, coords[1])?, value_str(shader, coords[2])?, " && pf_pos.z < t.tex.get_array_size()", "pf_pos.xy, pf_pos.z")
+        .Texture3d { .. } => (value_str(shader, coords[1])?, value_str(shader, coords[2])?, " && pf_pos.z < t.tex.get_depth()", "pf_pos")
+        _ => fail .Unsupported("atomic texture dimension ${std.text.show(r.kind)}")
+    }
+    out.push_str("  {\n    constant auto& t = $slot;\n")
+    out.push_str("    uint3 pf_pos($x, $y, $z);\n")
+    out.push_str("    if (!is_null_texture(t.tex)) {\n")
+    out.push_str("      bool pf_in_range = pf_pos.x < t.tex.get_width() && pf_pos.y < t.tex.get_height()$bound;\n")
+    args
+}
+
+priv fn emit_texture_atomic(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    r: dxil_bind.ResourceAccess,
+    info: dxil_bind.InterlockedInfo,
+    dest: Option<u64>,
+) fails { EmitError } {
+    let elem: str = match r.kind.texture_component() {
+        .Some(4) => "int"
+        .Some(5) => "uint"
+        _ => fail .Unsupported("texture atomics require R32Sint or R32Uint")
+    }
+    if dest is .Some(id) {
+        out.push_str("  v$id = 0u;\n")
+    }
+    let coords: Vec<u64> = [info.coordinates[0], info.coordinates[1], info.coordinates[2]]
+    let args = begin_atomic_texture(mut out, shader, r, coords)?
+    let new_val = value_str(shader, info.new_value)?
+    out.push_str("      if (pf_in_range) {\n")
+    out.push_str("        ${elem}4 pf_desired(as_type<$elem>($new_val), 0, 0, 1);\n")
+    if info.compare is .Some(cid) {
+        let expected = value_str(shader, cid)?
+        out.push_str("        ${elem}4 pf_old(as_type<$elem>($expected), 0, 0, 1);\n")
+        out.push_str("        bool pf_ok;\n")
+        out.push_str("        do {\n")
+        out.push_str("          pf_ok = t.tex.atomic_compare_exchange_weak($args, &pf_old, pf_desired);\n")
+        out.push_str("        } while (!pf_ok && as_type<uint>(pf_old.x) == $expected);\n")
+        if dest is .Some(id) {
+            out.push_str("        v$id = as_type<uint>(pf_old.x);\n")
+        }
+    } else {
+        let f = atomic_fn_name(info.op)?
+        if dest is .Some(id) {
+            out.push_str("        v$id = as_type<uint>(t.tex.atomic_$f($args, pf_desired).x);\n")
+        } else {
+            out.push_str("        t.tex.atomic_$f($args, pf_desired);\n")
+        }
+    }
+    out.push_str("      }\n    }\n  }\n")
+}
+
+priv fn emit_atomic_texture_load_store(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+    r: dxil_bind.ResourceAccess,
+    op: u32,
+) fails { EmitError } {
+    let elem: str = match r.kind.texture_component() {
+        .Some(4) => "int"
+        .Some(5) => "uint"
+        _ => fail .Unsupported("texture atomics require R32Sint or R32Uint")
+    }
+    if op == 66u32 {
+        let .Some(id) = inst.result else { fail .Invalid("textureLoad missing result") }
+        out.push_str("  v$id = uint4(0u);\n")
+        let coords: Vec<u64> = [inst.args[2], inst.args[3], inst.args[4]]
+        let args = begin_atomic_texture(mut out, shader, r, coords)?
+        out.push_str("      v$id.w = 1u;\n")
+        out.push_str("      if (pf_in_range) v$id.x = as_type<uint>(t.tex.atomic_load($args).x);\n")
+    } else {
+        let coords: Vec<u64> = [inst.args[1], inst.args[2], inst.args[3]]
+        let args = begin_atomic_texture(mut out, shader, r, coords)?
+        let v0 = value_str(shader, inst.args[4])?
+        out.push_str("      if (pf_in_range) t.tex.atomic_store(${elem}4(as_type<$elem>($v0), 0, 0, 1), $args);\n")
+    }
+    out.push_str("    }\n  }\n")
+}
+
+// --- Sampling & gather ---
+
+priv fn static_gather_offset(shader: dxil_parse.Shader, inst: dxil_parse.Inst) -> Option<(i32, i32)> {
+    let a = inst.args
+    if shader.undef(a[6]) && shader.undef(a[7]) {
+        return .Some((0i32, 0i32))
+    }
+    let .Ok(v6) = try shader.value(a[6]) else { return .None }
+    let .Ok(v7) = try shader.value(a[7]) else { return .None }
+    if v6.data is .Result || v7.data is .Result {
+        return .None
+    }
+    let .Ok(u6) = try shader.uint(a[6]) else { return .None }
+    let .Ok(u7) = try shader.uint(a[7]) else { return .None }
+    let ox = std.u32.cast_signed(u6)
+    let oy = std.u32.cast_signed(u7)
+    if ox >= -8i32 && ox <= 7i32 && oy >= -8i32 && oy <= 7i32 {
+        .Some((ox, oy))
+    } else {
+        .None
+    }
+}
+
+priv fn fmt_gather_coord(
+    shader: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+    mut st: EmitState,
+) -> str fails { EmitError } {
+    st.flags.need_gather_coord = true
+    let a = inst.args
+    let u = value_str(shader, a[2])?
+    let v = value_str(shader, a[3])?
+    let off: str = if shader.undef(a[6]) && shader.undef(a[7]) {
+        "uint2(0u)"
+    } else {
+        "uint2(${value_str(shader, a[6])?}, ${value_str(shader, a[7])?})"
+    }
+    "pf_gather_coord(float2($u, $v), float2(t.tex.get_width(), t.tex.get_height()), $off)"
+}
+
+priv fn emit_sample_call(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    cfg: dxil_bind.StageEmitConfig,
+    inst: dxil_parse.Inst,
+    op: u32,
+    r: dxil_bind.ResourceAccess,
+    sh: TexShape,
+    mut st: EmitState,
+) fails { EmitError } {
+    let a = inst.args
+    let .Some(id) = inst.result else { fail .Invalid("sample missing result") }
+    let sidx = lookup_resource_idx(plan, a[1])?
+    let smp_r = plan.access[sidx]
+    let smp_slot = table_expr(smp_r, "PFSampler")?
+    out.push_str("      constant auto& smp = $smp_slot;\n")
+
+    let compat = cfg.is_compat()
+    let spatial = fmt_sample_spatial(sh, shader, a[2..6])?
+    let extra: str = ""
+    if sh.array {
+        extra.push(", ${fmt_sample_layer(sh, shader, a[2..6], compat, mut st)?}")
+    }
+    let compare = op == 64u32 || op == 65u32
+    let method: str = if compare {
+        let ref_val = value_str(shader, a[9])?
+        extra.push(", $ref_val")
+        "sample_compare"
+    } else {
+        "sample"
+    }
+    let offsets = read_const_offsets(sh, shader, a[6..9])?
+    let suffix: str = if has_nonzero_offset(offsets) {
+        ", ${fmt_sample_offset(sh, offsets)}"
+    } else {
+        ""
+    }
+    let field = if r.comparison { ".x" } else { "" }
+
+    if op == 62u32 || op == 65u32 {
+        out.push_str("      float pf_bias = as_type<float>(uint(smp.meta));\n")
+        let lod_expr: str = if op == 62u32 {
+            "${value_str(shader, a[9])?} + pf_bias"
+        } else {
+            "pf_bias"
+        }
+        out.push_str("      float pf_lod = $lod_expr;\n")
+        if !compare {
+            st.flags.need_min_max = true
+            out.push_str("      uint pf_min_bits = uint(t.meta);\n")
+            out.push_str("      if (pf_min_bits != 0u) pf_lod = pf_max(pf_lod, as_type<float>(pf_min_bits));\n")
+        }
+        out.push_str("      v$id$field = t.tex.$method(smp.state, $spatial$extra, level(pf_lod)$suffix);\n")
+    } else if op == 63u32 {
+        let dx_parts: Vec<str> = Vec.with_capacity(sh.axes)
+        let dy_parts: Vec<str> = Vec.with_capacity(sh.axes)
+        for k in 0u64..sh.axes {
+            dx_parts.push(value_str(shader, a[9u64 + k])?)
+            dy_parts.push(value_str(shader, a[12u64 + k])?)
+        }
+        let dx = tex_spatial(sh, "float", join_comma(dx_parts), "0.0f")
+        let dy = tex_spatial(sh, "float", join_comma(dy_parts), "0.0f")
+        let grad = "${tex_gradient_name(sh)}($dx, $dy)"
+        if a.len() >= 16u64 && !shader.undef(a[15]) {
+            let m = value_str(shader, a[15])?
+            st.flags.need_min_max = true
+            out.push_str("      v$id$field = t.tex.$method(smp.state, $spatial$extra, $grad, min_lod_clamp(pf_max($m, as_type<float>(uint(t.meta))))$suffix);\n")
+        } else {
+            out.push_str("      v$id$field = t.tex.$method(smp.state, $spatial$extra, $grad, min_lod_clamp(as_type<float>(uint(t.meta)))$suffix);\n")
+        }
+    } else {
+        // Implicit: 60 (sample), 61 (sampleBias), 64 (sampleCmp).
+        out.push_str("      float pf_bias = as_type<float>(uint(smp.meta));\n")
+        let b_expr: str = if op == 61u32 {
+            "pf_bias + ${value_str(shader, a[9])?}"
+        } else {
+            "pf_bias"
+        }
+        if compare {
+            out.push_str("      v$id$field = t.tex.$method(smp.state, $spatial$extra, bias($b_expr)$suffix);\n")
+        } else {
+            let last = a.len() - 1u64
+            let has_clamp = !shader.undef(a[last])
+            if has_clamp {
+                let m = value_str(shader, a[last])?
+                st.flags.need_min_max = true
+                out.push_str("      v$id$field = t.tex.$method(smp.state, $spatial$extra, bias($b_expr), min_lod_clamp(pf_max($m, as_type<float>(uint(t.meta))))$suffix);\n")
+            } else {
+                out.push_str("      v$id$field = t.tex.$method(smp.state, $spatial$extra, bias($b_expr), min_lod_clamp(as_type<float>(uint(t.meta)))$suffix);\n")
+            }
+        }
+    }
+}
+
+priv fn emit_texture_op(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    hints: dxil_bind.OptHints,
+    cfg: dxil_bind.StageEmitConfig,
+    inst: dxil_parse.Inst,
+    op: u32,
+    mut st: EmitState,
+) fails { EmitError } {
+    let a = inst.args
+    let ridx = lookup_resource_idx(plan, a[0])?
+    let r = plan.access[ridx]
+    if r.atomic && (op == 66u32 || op == 67u32) {
+        emit_atomic_texture_load_store(mut out, shader, inst, r, op)?
+        return
+    }
+    let is_implicit = op == 60u32 || op == 61u32 || op == 64u32 || op == 81u32
+    if is_implicit {
+        let is_ps = if shader.graphics is .Some(g) { !g.vertex } else { false }
+        if !is_ps {
+            fail .Unsupported("implicit-LOD texture opcode $op requires a pixel shader")
+        }
+    }
+    let srv = r.class == .Srv
+    out.push_str("  { // ${inst.loc.to_string()} dx.op $op\n")
+
+    if op == 72u32 && (r.kind == .Raw || r.kind is .Structured { .. }) {
+        if !(r.binding is .Table { .. } || r.binding is .Heap { .. }) {
+            fail .Unsupported("GetDimensions on an unsized root address")
+        }
+        let .Some(id) = inst.result else { fail .Invalid("getDimensions missing result") }
+        let ro = is_read_only_constant_buf(plan, cfg, r)
+        emit_buffer_bind(mut out, r, ro, mut st)?
+        let stride: u32 = match r.kind {
+            .Structured { stride: s } => s
+            _ => 1u32
+        }
+        out.push_str("    v$id = uint4(p != nullptr ? uint(size) / ${stride}u : 0u, 0u, 0u, 0u);\n")
+        out.push_str("  }\n")
+        return
+    }
+
+    let sh = tex_shape(r.kind)?
+    let (is_int, elem) = tex_component(r.kind)?
+    let vec_ty = if is_int { "uint4" } else { "float4" }
+    let read_write = r.needs_texture_read_write_for(plan.access, cfg.is_compat())
+    let slot = table_expr(r, tex_descriptor_type(r, read_write)?)?
+    out.push_str("    constant auto& t = $slot;\n")
+
+    if inst.result is .Some(id) {
+        if op == 72u32 {
+            out.push_str("    v$id = uint4(0u);\n")
+        } else if op == 81u32 {
+            out.push_str("    v$id = 0.0f;\n")
+        } else {
+            out.push_str("    v$id = $vec_ty(0);\n")
+        }
+    }
+    out.push_str("    if (!is_null_texture(t.tex)) {\n")
+
+    if op == 60u32 || op == 61u32 || op == 62u32 || op == 63u32 || op == 64u32 || op == 65u32 {
+        emit_sample_call(mut out, shader, plan, cfg, inst, op, r, sh, mut st)?
+    } else if op == 66u32 {
+        let .Some(id) = inst.result else { fail .Invalid("textureLoad missing result") }
+        let offsets: Vec<i32> = if srv {
+            read_const_offsets(sh, shader, a[5..8])?
+        } else {
+            []
+        }
+        let coords = fmt_texel_coords(sh, shader, a[2..5], offsets)?
+        let mip: str = if srv { ", ${value_str(shader, a[1])?}" } else { "" }
+        if r.comparison {
+            out.push_str("      v$id.x = t.tex.read($coords$mip);\n")
+        } else {
+            out.push_str("      v$id = as_type<$vec_ty>(t.tex.read($coords$mip));\n")
+        }
+    } else if op == 67u32 {
+        let empty_off: Vec<i32> = []
+        let coords = fmt_texel_coords(sh, shader, a[1..4], empty_off)?
+        let d0 = value_str(shader, a[4])?
+        let d1 = value_str(shader, a[5])?
+        let d2 = value_str(shader, a[6])?
+        let d3 = value_str(shader, a[7])?
+        out.push_str("      t.tex.write(as_type<${elem}4>($vec_ty($d0, $d1, $d2, $d3)), $coords);\n")
+        if read_write && !hints.is_terminal_write(inst.loc) {
+            out.push_str("      t.tex.fence();\n")
+        }
+    } else if op == 72u32 {
+        let .Some(id) = inst.result else { fail .Invalid("getDimensions missing result") }
+        let level_arg: str = if srv {
+            let mip = value_str(shader, a[1])?
+            out.push_str("      uint pf_mip = $mip;\n")
+            out.push_str("      v$id.w = t.tex.get_num_mip_levels();\n")
+            out.push_str("      if (pf_mip < v$id.w) {\n")
+            "pf_mip"
+        } else {
+            ""
+        }
+        if sh.axes == 1u64 {
+            out.push_str("      v$id.x = t.tex.get_width($level_arg);\n")
+        } else {
+            out.push_str("      v$id.xy = uint2(t.tex.get_width($level_arg), t.tex.get_height($level_arg));\n")
+        }
+        if sh.array {
+            let lane = if sh.axes == 1u64 { "y" } else { "z" }
+            out.push_str("      v$id.$lane = t.tex.get_array_size();\n")
+        } else if sh.axes == 3u64 && !sh.cube {
+            out.push_str("      v$id.z = t.tex.get_depth($level_arg);\n")
+        }
+        if srv {
+            out.push_str("      }\n")
+        }
+    } else if op == 73u32 {
+        let .Some(id) = inst.result else { fail .Invalid("textureGather missing result") }
+        let sidx = lookup_resource_idx(plan, a[1])?
+        let smp_slot = table_expr(plan.access[sidx], "PFSampler")?
+        let compat = cfg.is_compat()
+        let args: str = if sh.cube {
+            let sp = fmt_sample_spatial(sh, shader, a[2..6])?
+            if sh.array {
+                "$sp, ${fmt_sample_layer(sh, shader, a[2..6], compat, mut st)?}"
+            } else {
+                sp
+            }
+        } else if compat && static_gather_offset(shader, inst) is .Some((ox, oy)) {
+            let sp = fmt_sample_spatial(sh, shader, a[2..6])?
+            if sh.array {
+                "$sp, ${fmt_sample_layer(sh, shader, a[2..6], true, mut st)?}, int2($ox, $oy)"
+            } else {
+                "$sp, int2($ox, $oy)"
+            }
+        } else {
+            let gc = fmt_gather_coord(shader, inst, mut st)?
+            if sh.array {
+                "$gc, ${fmt_sample_layer(sh, shader, a[2..6], compat, mut st)?}, int2(0)"
+            } else {
+                "$gc, int2(0)"
+            }
+        }
+        let ch: str = match shader_uint(shader, a[8])? {
+            0 => "x"
+            1 => "y"
+            2 => "z"
+            3 => "w"
+            _ => fail .Invalid("gather channel out of range")
+        }
+        out.push_str("      v$id = as_type<$vec_ty>(t.tex.gather($smp_slot.state, $args, component::$ch));\n")
+    } else if op == 74u32 {
+        if !r.kind.supports_depth() || !r.comparison {
+            fail .Unsupported("textureGatherCmp requires a comparison depth view")
+        }
+        let .Some(id) = inst.result else { fail .Invalid("textureGatherCmp missing result") }
+        let sidx = lookup_resource_idx(plan, a[1])?
+        let smp_slot = table_expr(plan.access[sidx], "PFSampler")?
+        let compat = cfg.is_compat()
+        let cmp_val = value_str(shader, a[9])?
+        let coords = fmt_sample_spatial(sh, shader, a[2..6])?
+        if sh.array {
+            coords.push(", ${fmt_sample_layer(sh, shader, a[2..6], compat, mut st)?}")
+        }
+        let off_suffix: str = if static_gather_offset(shader, inst) is .Some((ox, oy)) {
+            if ox == 0i32 && oy == 0i32 { "" } else { ", int2($ox, $oy)" }
+        } else {
+            fail .Unsupported("textureGatherCmp dynamic offset")
+        }
+        out.push_str("      v$id = t.tex.gather_compare($smp_slot.state, $coords, $cmp_val$off_suffix);\n")
+    } else if op == 81u32 {
+        if a.len() < 6u64 { fail .Invalid("calculateLOD expects 6 operands") }
+        let .Some(id) = inst.result else { fail .Invalid("calculateLOD missing result") }
+        let sidx = lookup_resource_idx(plan, a[1])?
+        let smp_slot = table_expr(plan.access[sidx], "PFSampler")?
+        let sp = fmt_sample_spatial(sh, shader, a[2..5])?
+        let clamped_id = a[5]
+        if (try shader.uint(clamped_id)) is .Ok(cv) {
+            let fn_name = if cv != 0u32 { "calculate_clamped_lod" } else { "calculate_unclamped_lod" }
+            out.push_str("      v$id = t.tex.$fn_name($smp_slot.state, $sp);\n")
+        } else {
+            let cstr = value_str(shader, clamped_id)?
+            out.push_str("      v$id = ($cstr) ? t.tex.calculate_clamped_lod($smp_slot.state, $sp) : t.tex.calculate_unclamped_lod($smp_slot.state, $sp);\n")
+        }
+    } else {
+        fail .Unsupported("texture opcode $op")
+    }
+    out.push_str("    }\n  }\n")
+}

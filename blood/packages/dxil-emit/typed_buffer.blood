@@ -1,0 +1,452 @@
+namespace dxil_emit
+
+// Typed buffer (`Buffer<T>` / `RWBuffer<T>`) emission and on-demand `namespace pf_tb`
+// software format conversion preamble reusing `dxbc_core.SwTypedFormat` and
+// `dxbc_core` metadata encoding constants directly.
+
+priv fn typed_channel_msl(component: u32) -> str fails { EmitError } {
+    match component {
+        4 => "int"
+        5 => "uint"
+        9 | 13 | 14 => "float"
+        _ => fail .Unsupported("typed buffer component $component")
+    }
+}
+
+priv fn typed_buffer_descriptor_type(component: u32, access: str) -> str fails { EmitError } {
+    let t = typed_channel_msl(component)?
+    "pf_tb::Slot<$t, access::$access>"
+}
+
+priv fn typed_buffer_word_tags(component: u32) -> Option<(u64, u64)> {
+    let (fmt, signed): (dxbc_core.SwTypedFormat, bool) = if component == 4u32 {
+        (.R32Sint, true)
+    } else if component == 5u32 {
+        (.R32Uint, false)
+    } else {
+        return .None
+    }
+    .Some((
+        dxbc_core.buffer_metadata_word_uav(0u64, signed),
+        dxbc_core.buffer_metadata_sw(0u64, fmt, dxbc_core.DEFAULT_SWIZZLE),
+    ))
+}
+
+priv fn typed_buffer_word_guard(component: u32) -> str fails { EmitError } {
+    let .Some((native, software)) = typed_buffer_word_tags(component) else {
+        fail .Invalid("non-integer typed buffer atomic")
+    }
+    let keep = ~(dxbc_core.TEX_VIEW_MASK.to_u32())
+    let nat_hi = (native >> 32u64).to_u32()
+    let sw_hi = (software >> 32u64).to_u32()
+    "((uint(slot.meta >> 32) & ${fmt_hex_u32_lit(keep)}) == ${nat_hi}u || uint(slot.meta >> 32) == ${sw_hi}u)"
+}
+
+priv fn emit_typed_buffer_atomic_offset(
+    mut out: std.bytes.Bytes,
+    component: u32,
+    index: str,
+) fails { EmitError } {
+    let guard = typed_buffer_word_guard(component)?
+    out.push_str("    if (!$guard) size = 0ul;\n")
+    out.push_str("    ulong offset = ulong($index) * 4ul;\n")
+}
+
+priv fn emit_typed_buffer_view(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+    op: u32,
+    slot: str,
+    component: u32,
+    fence: bool,
+) fails { EmitError } {
+    let t = typed_channel_msl(component)?
+    let vec_ty = if t == "float" { "float4" } else { "uint4" }
+    let a = inst.args
+    match op {
+        68 => {
+            let .Some(id) = inst.result else { fail .Invalid("typed buffer load missing result") }
+            let idx = value_str(shader, a[1])?
+            out.push_str("  v$id = as_type<$vec_ty>(pf_tb::load($slot, $idx));\n")
+        }
+        69 => {
+            let idx = value_str(shader, a[1])?
+            let l0 = value_str(shader, a[3])?
+            let l1 = value_str(shader, a[4])?
+            let l2 = value_str(shader, a[5])?
+            let l3 = value_str(shader, a[6])?
+            let fence_arg = if fence { "true" } else { "false" }
+            out.push_str("  pf_tb::store($slot, $idx, as_type<${t}4>($vec_ty($l0, $l1, $l2, $l3)), $fence_arg);\n")
+        }
+        72 => {
+            let .Some(id) = inst.result else { fail .Invalid("typed buffer getDimensions missing result") }
+            out.push_str("  v$id = uint4(pf_tb::width($slot), 0u, 0u, 0u);\n")
+        }
+        _ => fail .Invalid("unexpected typed buffer opcode $op")
+    }
+}
+
+priv fn emit_typed_buffer_op(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    hints: dxil_bind.OptHints,
+    cfg: dxil_bind.StageEmitConfig,
+    inst: dxil_parse.Inst,
+    op: u32,
+    r: dxil_bind.ResourceAccess,
+    mut st: EmitState,
+) fails { EmitError } {
+    let .TypedBuffer { component } = r.kind else {
+        fail .Invalid("expected typed buffer resource")
+    }
+    let rw = r.needs_texture_read_write_for(plan.access, cfg.is_compat())
+    let access: str = if rw {
+        "read_write"
+    } else if r.write {
+        "write"
+    } else {
+        "read"
+    }
+    let fence = !(op == 69u32 && hints.is_terminal_write(inst.loc))
+    if r.class == .Uav
+        && (r.atomic || dxil_bind.atomic_may_alias_for(plan.access, r, cfg.is_compat()))
+    {
+        st.flags.need_atomic_buf = true
+        let guard = typed_buffer_word_guard(component)?
+        out.push_str("  {\n")
+        emit_buffer_bind(mut out, r, false, mut st)?
+        out.push_str("    if ($guard) {\n")
+        match op {
+            68 => {
+                let .Some(id) = inst.result else { fail .Invalid("typed buffer load missing result") }
+                let idx = value_str(shader, inst.args[1])?
+                out.push_str("      v$id = uint4(pf_atomic_load(p, size, ulong($idx) * 4ul), 0u, 0u, 1u);\n")
+            }
+            69 => {
+                let idx = value_str(shader, inst.args[1])?
+                let v0 = value_str(shader, inst.args[3])?
+                out.push_str("      pf_atomic_store(p, size, ulong($idx) * 4ul, $v0);\n")
+            }
+            72 => {
+                let .Some(id) = inst.result else { fail .Invalid("typed buffer getDimensions missing result") }
+                out.push_str("      v$id = uint4(uint(size >> 2), 0u, 0u, 0u);\n")
+            }
+            _ => fail .Invalid("unexpected typed buffer word opcode $op")
+        }
+        out.push_str("    } else {\n")
+        if r.atomic {
+            if inst.result is .Some(id) {
+                out.push_str("      v$id = uint4(0u);\n")
+            }
+        } else {
+            st.flags.need_typed_buffer = true
+            let view = table_expr(r, typed_buffer_descriptor_type(component, access)?)?
+            emit_typed_buffer_view(mut out, shader, inst, op, view, component, fence)?
+        }
+        out.push_str("    }\n  }\n")
+        return
+    }
+    st.flags.need_typed_buffer = true
+    let slot = table_expr(r, typed_buffer_descriptor_type(component, access)?)?
+    emit_typed_buffer_view(mut out, shader, inst, op, slot, component, fence)?
+}
+
+priv fn push_sw_format_entry(mut out: std.bytes.Bytes, name: str, fmt: dxbc_core.SwTypedFormat) {
+    out.push_str("$name = ${fmt.to_raw()}u,\n")
+}
+
+priv fn push_sw_format_stride(mut out: std.bytes.Bytes, name: str, fmt: dxbc_core.SwTypedFormat) {
+    out.push_str("case $name: return ${fmt.bpe()}u;\n")
+}
+
+priv const TYPED_BUFFER_BODY_MSL: str = r#"template<typename T, access A> struct Slot {
+    device uchar* data;
+    texture_buffer<T, A> tex;
+    ulong meta;
+};
+static_assert(sizeof(Slot<uint, access::read>) == 24, "typed buffer descriptor ABI");
+
+inline uint width_sw(ulong meta, const device uchar* data, uint f) {
+    uint bytes = stride(f);
+    return data != nullptr && bytes != 0u ? uint(meta) / bytes : 0u;
+}
+template<typename T, access A> inline uint width(constant Slot<T, A>& v) {
+    if (!typed(v.meta)) return 0u;
+    uint f = format(v.meta);
+    if (f != 0u) return width_sw(v.meta, v.data, f);
+    if (is_null_texture(v.tex)) return 0u;
+    uint n = v.tex.get_width();
+    uint offset = prefix(v.meta);
+    return n > offset ? n - offset : 0u;
+}
+
+template<typename S> inline S channel(const device uchar* p, uint i) {
+    return p ? reinterpret_cast<const device S*>(p)[i] : S(0);
+}
+template<typename S, typename T> inline vec<T, 4> unpack(const device uchar* p, uint bytes) {
+    vec<T, 4> v(0, 0, 0, 1);
+    for (uint i = 0; i < bytes / sizeof(S); ++i) v[i] = T(channel<S>(p, i));
+    return v;
+}
+template<typename S> inline float4 normalized(const device uchar* p, uint bytes, float scale) {
+    float4 v(0, 0, 0, 1);
+    for (uint i = 0; i < bytes / sizeof(S); ++i)
+        v[i] = max(-1.0f, float(channel<S>(p, i)) / scale);
+    return v;
+}
+
+inline uint4 decode(uint f, const device uchar* p, uint bytes, uint) {
+    switch (f) {
+    case R32Uint: case R32G32Uint: case R32G32B32Uint: case R32G32B32A32Uint:
+        return unpack<uint, uint>(p, bytes);
+    case R16Uint: case R16G16Uint: case R16G16B16A16Uint:
+        return unpack<ushort, uint>(p, bytes);
+    case R8Uint: case R8G8Uint: case R8G8B8A8Uint:
+        return unpack<uchar, uint>(p, bytes);
+    case R10G10B10A2Uint: {
+        uint w = channel<uint>(p, 0);
+        return uint4(w & 1023u, (w >> 10) & 1023u, (w >> 20) & 1023u, w >> 30);
+    }
+    default: return uint4(0);
+    }
+}
+inline int4 decode(uint f, const device uchar* p, uint bytes, int) {
+    switch (f) {
+    case R32Sint: case R32G32Sint: case R32G32B32Sint: case R32G32B32A32Sint:
+        return unpack<int, int>(p, bytes);
+    case R16Sint: case R16G16Sint: case R16G16B16A16Sint:
+        return unpack<short, int>(p, bytes);
+    case R8Sint: case R8G8Sint: case R8G8B8A8Sint:
+        return unpack<char, int>(p, bytes);
+    default: return int4(0);
+    }
+}
+inline float4 decode(uint f, const device uchar* p, uint bytes, float) {
+    switch (f) {
+    case R32Float: case R32G32Float: case R32G32B32Float: case R32G32B32A32Float:
+        return unpack<float, float>(p, bytes);
+    case R16Float: case R16G16Float: case R16G16B16A16Float:
+        return unpack<half, float>(p, bytes);
+    case R8Unorm: case R8G8Unorm: case R8G8B8A8Unorm:
+        return normalized<uchar>(p, bytes, 255.0f);
+    case R8Snorm: case R8G8Snorm: case R8G8B8A8Snorm:
+        return normalized<char>(p, bytes, 127.0f);
+    case R16Unorm: case R16G16Unorm: case R16G16B16A16Unorm:
+        return normalized<ushort>(p, bytes, 65535.0f);
+    case R16Snorm: case R16G16Snorm: case R16G16B16A16Snorm:
+        return normalized<short>(p, bytes, 32767.0f);
+    case B8G8R8A8Unorm: case B8G8R8X8Unorm: {
+        float4 v = normalized<uchar>(p, bytes, 255.0f).bgra;
+        if (f == B8G8R8X8Unorm) v.w = 1.0f;
+        return v;
+    }
+    case R10G10B10A2Unorm:
+        return float4(decode(R10G10B10A2Uint, p, bytes, 0u)) / float4(1023, 1023, 1023, 3);
+    case R11G11B10Float: {
+        uint w = channel<uint>(p, 0);
+        ushort3 bits((w & 2047u) << 4, ((w >> 11) & 2047u) << 4, (w >> 22) << 5);
+        return float4(float3(as_type<half3>(bits)), 1.0f);
+    }
+    default: return float4(0);
+    }
+}
+
+template<typename T> inline vec<T, 4> swizzle(vec<T, 4> v, uint map) {
+    if (map == identity) return v;
+    vec<T, 4> result;
+    for (uint i = 0; i < 4; ++i) {
+        uint c = (map >> (3u * i)) & 7u;
+        result[i] = c < 4u ? v[c] : T(c == 5u);
+    }
+    return result;
+}
+
+template<typename T> inline vec<T, 4> load_sw(const device uchar* data, ulong meta, uint index, uint f) {
+    uint bytes = stride(f);
+    if (!data || !bytes) return vec<T, 4>(0);
+    if (index >= uint(meta) / bytes) return decode(f, nullptr, bytes, T(0));
+    return swizzle(decode(f, data + ulong(index) * bytes, bytes, T(0)), mapping(meta));
+}
+
+template<typename T, access A> inline vec<T, 4> load(constant Slot<T, A>& v, uint index) {
+    if (!typed(v.meta)) return vec<T, 4>(0);
+    uint f = format(v.meta);
+    if (f == 0u) {
+        if (is_null_texture(v.tex)) return vec<T, 4>(0);
+        uint n = v.tex.get_width();
+        uint offset = prefix(v.meta);
+        if (offset < n && index < n - offset) return v.tex.read(index + offset);
+        uint storage = mapping(v.meta) & 63u;
+        if (storage != 0u) return decode(storage, nullptr, stride(storage), T(0));
+        return v.tex.read(n);
+    }
+    return load_sw<T>(v.data, v.meta, index, f);
+}
+
+inline uint magnitude(float x, uint mantissa) {
+    uint u = as_type<uint>(x) & 0x7fffffffu;
+    uint e = u >> 23;
+    uint inf = 31u << mantissa;
+    if (u > 0x7f800000u) return inf | (1u << (mantissa - 1u));
+    if (u == 0x7f800000u) return inf;
+    if (e >= 143u) return inf - 1u;
+    if (e >= 113u) return (u - (112u << 23)) >> (23u - mantissa);
+    if (e < 113u - mantissa) return 0u;
+    return ((u & 0x7fffffu) | 0x800000u) >> (136u - mantissa - e);
+}
+inline uint unsigned_float(float x, uint mantissa) {
+    return x < 0.0f ? 0u : magnitude(x, mantissa);
+}
+inline float4 quantize(float4 v, float lo, float4 scale) {
+    return round(clamp(select(v, float4(0), isnan(v)), lo, 1.0f) * scale);
+}
+template<typename S, typename T> inline void pack(device uchar* p, uint bytes, vec<T, 4> v) {
+    for (uint i = 0; i < bytes / sizeof(S); ++i)
+        reinterpret_cast<device S*>(p)[i] = S(v[i]);
+}
+inline void encode(uint f, device uchar* p, uint bytes, uint4 v) {
+    switch (f) {
+    case R32Uint: case R32G32Uint: case R32G32B32A32Uint:
+        return pack<uint>(p, bytes, v);
+    case R16Uint: case R16G16Uint: case R16G16B16A16Uint:
+        return pack<ushort>(p, bytes, min(v, 65535u));
+    case R8Uint: case R8G8Uint: case R8G8B8A8Uint:
+        return pack<uchar>(p, bytes, min(v, 255u));
+    case R10G10B10A2Uint:
+        v = min(v, uint4(1023, 1023, 1023, 3));
+        *reinterpret_cast<device uint*>(p) = v.x | (v.y << 10) | (v.z << 20) | (v.w << 30);
+        return;
+    }
+}
+inline void encode(uint f, device uchar* p, uint bytes, int4 v) {
+    switch (f) {
+    case R32Sint: case R32G32Sint: case R32G32B32A32Sint:
+        return pack<int>(p, bytes, v);
+    case R16Sint: case R16G16Sint: case R16G16B16A16Sint:
+        return pack<short>(p, bytes, clamp(v, -32768, 32767));
+    case R8Sint: case R8G8Sint: case R8G8B8A8Sint:
+        return pack<char>(p, bytes, clamp(v, -128, 127));
+    }
+}
+inline void encode(uint f, device uchar* p, uint bytes, float4 v) {
+    switch (f) {
+    case R32Float: case R32G32Float: case R32G32B32A32Float:
+        return pack<float>(p, bytes, v);
+    case R16Float: case R16G16Float: case R16G16B16A16Float:
+        for (uint i = 0; i < bytes / 2u; ++i) {
+            uint sign = (as_type<uint>(v[i]) >> 16) & 0x8000u;
+            reinterpret_cast<device ushort*>(p)[i] = ushort(sign | magnitude(v[i], 10));
+        }
+        return;
+    case R8Unorm: case R8G8Unorm: case R8G8B8A8Unorm:
+        return pack<uchar>(p, bytes, quantize(v, 0, 255));
+    case R8Snorm: case R8G8Snorm: case R8G8B8A8Snorm:
+        return pack<char>(p, bytes, quantize(v, -1, 127));
+    case R16Unorm: case R16G16Unorm: case R16G16B16A16Unorm:
+        return pack<ushort>(p, bytes, quantize(v, 0, 65535));
+    case R16Snorm: case R16G16Snorm: case R16G16B16A16Snorm:
+        return pack<short>(p, bytes, quantize(v, -1, 32767));
+    case B8G8R8A8Unorm:
+        return pack<uchar>(p, bytes, quantize(v.bgra, 0, 255));
+    case R10G10B10A2Unorm:
+        return encode(R10G10B10A2Uint, p, bytes, uint4(quantize(v, 0, float4(1023, 1023, 1023, 3))));
+    case R11G11B10Float:
+        *reinterpret_cast<device uint*>(p) = unsigned_float(v.x, 6)
+            | (unsigned_float(v.y, 6) << 11) | (unsigned_float(v.z, 5) << 22);
+        return;
+    }
+}
+
+template<typename T> inline void after_store(constant Slot<T, access::write>&) {}
+template<typename T> inline void after_store(constant Slot<T, access::read_write>& v) {
+    v.tex.fence();
+}
+
+template<typename T, access A> inline void store(constant Slot<T, A>& v, uint index, vec<T, 4> value, bool fence = true) {
+    if (!typed(v.meta)) return;
+    uint f = format(v.meta);
+    if (f == 0u) {
+        if (is_null_texture(v.tex)) return;
+        uint n = v.tex.get_width();
+        uint offset = prefix(v.meta);
+        if (offset < n && index < n - offset) {
+            v.tex.write(value, index + offset);
+            if (fence) after_store(v);
+        }
+    } else {
+        uint bytes = stride(f);
+        if (v.data && bytes && index < uint(v.meta) / bytes)
+            encode(f, v.data + ulong(index) * bytes, bytes, value);
+    }
+}
+"#
+
+priv fn emit_typed_buffer_preamble(mut out: std.bytes.Bytes) {
+    out.push_str("namespace pf_tb {\n")
+    out.push_str("inline bool typed(ulong m) { return (m >> ${dxbc_core.TYPED_BUFFER_OFFSET}) != 0; }\n")
+    out.push_str("inline uint format(ulong m) { return uint(m >> ${dxbc_core.SW_FORMAT_OFFSET}) & ${dxbc_core.SW_FORMAT_MASK}u; }\n")
+    out.push_str("inline uint prefix(ulong m) { return uint(m >> ${dxbc_core.TEX_VIEW_OFFSET}) & ${dxbc_core.TEX_VIEW_MASK}u; }\n")
+    out.push_str("inline uint mapping(ulong m) { return uint(m >> ${dxbc_core.SWIZZLE_OFFSET}) & ${dxbc_core.SWIZZLE_MASK}u; }\n")
+    out.push_str("constant uint identity = ${dxbc_core.DEFAULT_SWIZZLE}u;\n")
+
+    let fmts: [(str, dxbc_core.SwTypedFormat); 44] = [
+        ("R32Sint", .R32Sint),
+        ("R32G32Sint", .R32G32Sint),
+        ("R32G32B32Sint", .R32G32B32Sint),
+        ("R32G32B32A32Sint", .R32G32B32A32Sint),
+        ("R16Sint", .R16Sint),
+        ("R16G16Sint", .R16G16Sint),
+        ("R16G16B16A16Sint", .R16G16B16A16Sint),
+        ("R8Sint", .R8Sint),
+        ("R8G8Sint", .R8G8Sint),
+        ("R8G8B8A8Sint", .R8G8B8A8Sint),
+        ("R32Uint", .R32Uint),
+        ("R32G32Uint", .R32G32Uint),
+        ("R32G32B32Uint", .R32G32B32Uint),
+        ("R32G32B32A32Uint", .R32G32B32A32Uint),
+        ("R16Uint", .R16Uint),
+        ("R16G16Uint", .R16G16Uint),
+        ("R16G16B16A16Uint", .R16G16B16A16Uint),
+        ("R8Uint", .R8Uint),
+        ("R8G8Uint", .R8G8Uint),
+        ("R8G8B8A8Uint", .R8G8B8A8Uint),
+        ("R10G10B10A2Uint", .R10G10B10A2Uint),
+        ("R32Float", .R32Float),
+        ("R32G32Float", .R32G32Float),
+        ("R32G32B32Float", .R32G32B32Float),
+        ("R32G32B32A32Float", .R32G32B32A32Float),
+        ("R16Float", .R16Float),
+        ("R16G16Float", .R16G16Float),
+        ("R16G16B16A16Float", .R16G16B16A16Float),
+        ("R11G11B10Float", .R11G11B10Float),
+        ("R8Snorm", .R8Snorm),
+        ("R8G8Snorm", .R8G8Snorm),
+        ("R8G8B8A8Snorm", .R8G8B8A8Snorm),
+        ("R16Snorm", .R16Snorm),
+        ("R16G16Snorm", .R16G16Snorm),
+        ("R16G16B16A16Snorm", .R16G16B16A16Snorm),
+        ("R8Unorm", .R8Unorm),
+        ("R8G8Unorm", .R8G8Unorm),
+        ("R8G8B8A8Unorm", .R8G8B8A8Unorm),
+        ("R16Unorm", .R16Unorm),
+        ("R16G16Unorm", .R16G16Unorm),
+        ("R16G16B16A16Unorm", .R16G16B16A16Unorm),
+        ("R10G10B10A2Unorm", .R10G10B10A2Unorm),
+        ("B8G8R8A8Unorm", .B8G8R8A8Unorm),
+        ("B8G8R8X8Unorm", .B8G8R8X8Unorm),
+    ]
+    out.push_str("enum : uint {\n")
+    for entry in fmts {
+        push_sw_format_entry(mut out, entry.0, entry.1)
+    }
+    out.push_str("};\n")
+    out.push_str("inline uint stride(uint f) {\nswitch (f) {\n")
+    for entry in fmts {
+        push_sw_format_stride(mut out, entry.0, entry.1)
+    }
+    out.push_str("default: return 0u;\n}\n}\n")
+    out.push_str(TYPED_BUFFER_BODY_MSL)
+    out.push_str("}\n")
+}

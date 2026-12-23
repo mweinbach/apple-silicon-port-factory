@@ -1,0 +1,420 @@
+namespace dxil_emit
+
+// MSL 4.0 preamble and strictly on-demand helper generation matching the
+// 24-byte `dxbc_core.DescriptorTableEntry` ABI (resource heap at buffer 0,
+// sampler heap at buffer 1, root argument buffer at buffer 2).
+
+/// Tracks which optional MSL helper snippets were referenced while emitting a
+/// shader body so unused helpers are never emitted into the final output.
+@derive(Copy, Eq)
+priv struct HelperFlags {
+    pub need_buf_rw: bool
+    pub need_pos_f32x4: bool
+    pub need_min_max: bool
+    pub need_saturate: bool
+    pub need_fract: bool
+    pub need_ftou32: bool
+    pub need_ftoi32: bool
+    pub need_ftou64: bool
+    pub need_ftoi64: bool
+    pub need_div32: bool
+    pub need_div64: bool
+    pub need_pack_half: bool
+    pub need_unpack_half: bool
+    pub need_first_hi: bool
+    pub need_bitfields: bool
+    pub need_binary64: bool
+    pub need_atomic_buf: bool
+    pub need_coherent: bool
+    pub need_counter: bool
+    pub need_typed_buffer: bool
+    pub need_gather_coord: bool
+}
+
+priv fn helper_flags_none() -> HelperFlags {
+    HelperFlags {
+        need_buf_rw: false
+        need_pos_f32x4: false
+        need_min_max: false
+        need_saturate: false
+        need_fract: false
+        need_ftou32: false
+        need_ftoi32: false
+        need_ftou64: false
+        need_ftoi64: false
+        need_div32: false
+        need_div64: false
+        need_pack_half: false
+        need_unpack_half: false
+        need_first_hi: false
+        need_bitfields: false
+        need_binary64: false
+        need_atomic_buf: false
+        need_coherent: false
+        need_counter: false
+        need_typed_buffer: false
+        need_gather_coord: false
+    }
+}
+
+priv fn helper_flags_has_fp(f: HelperFlags) -> bool {
+    f.need_min_max
+        || f.need_saturate
+        || f.need_fract
+        || f.need_ftou32
+        || f.need_ftoi32
+        || f.need_ftou64
+        || f.need_ftoi64
+        || f.need_pack_half
+        || f.need_unpack_half
+        || f.need_binary64
+        || f.need_typed_buffer
+        || f.need_gather_coord
+}
+
+priv const DESCRIPTOR_ABI_MSL: str = r#"struct PFAddress { device uint* data; };
+struct PFConstantAddress { constant uint* data; };
+struct PFBuffer { device uint* data; ulong view; ulong meta; };
+struct PFReadBuffer { constant uint* data; ulong view; ulong meta; };
+struct PFSampler { sampler state; ulong spatial; ulong meta; };
+template<typename T> struct PFTexture { ulong unused; T tex; ulong meta; };
+template<typename T> struct PFTable { constant T* slots; };
+static_assert(sizeof(PFBuffer) == 24 && sizeof(PFReadBuffer) == 24 && sizeof(PFSampler) == 24 && sizeof(PFTexture<texture2d<float>>) == 24, "descriptor ABI");
+"#
+
+// Overflow-safe bounds checks (`offset <= size && size - offset >= 4ul`) avoid
+// 64-bit wraparound near `UINT64_MAX` on unsized root buffers (`size = ~0ul`).
+priv const BUF_RW_MSL: str = r#"template<typename P> inline uint pf_load(P p, ulong size, ulong offset) {
+    return p != nullptr && offset <= size && (size - offset) >= 4ul ? p[offset >> 2] : 0u;
+}
+inline void pf_store(device uint* p, ulong size, ulong offset, uint bits) {
+    if (p != nullptr && offset <= size && (size - offset) >= 4ul) p[offset >> 2] = bits;
+}
+"#
+
+// D3D11/12 culls triangles with any +/-Inf SV_Position component; Apple Silicon
+// rasterizes them. Replace exact +/-Inf bits with quiet NaN, leaving finite lanes untouched.
+priv const POS_F32X4_MSL: str = r#"inline float4 pf_pos_f32x4(float4 p) {
+    uint4 u = as_type<uint4>(p);
+    return as_type<float4>(select(u, uint4(0x7fc00000u), (u & 0x7fffffffu) == 0x7f800000u));
+}
+"#
+
+// D3D11.3 / DXIL min/max pick the non-NaN operand and match D3D zero-tie rules.
+priv const MIN_MAX_MSL: str = r#"inline float pf_max(float a, float b) { return isnan(b) || a >= b ? a : b; }
+inline float pf_min(float a, float b) { return isnan(b) || a < b ? a : b; }
+"#
+
+// D3D11.3 §3.2.2 / DXIL Saturate: clamps to [0.0, 1.0], maps NaN to +0.0, and
+// flushes -0.0 to +0.0 without chaining float min/max.
+priv const SATURATE_MSL: str = r#"inline float pf_saturate(float x) {
+    return (x > 0.0f) ? (x < 1.0f ? x : 1.0f) : 0.0f;
+}
+"#
+
+// DXIL Frc: returns NaN for +/-Inf and NaN rather than platform-defined fract(Inf).
+priv const FRACT_MSL: str = r#"inline float pf_fract(float x) {
+    return isfinite(x) ? fract(x) : (x - x);
+}
+"#
+
+priv const FTOU32_MSL: str = r#"inline uint pf_ftou(float x) {
+    if (!(x > 0.0f)) return 0u;
+    return x >= 4294967296.0f ? ~0u : uint(x);
+}
+"#
+
+priv const FTOI32_MSL: str = r#"inline uint pf_ftoi(float x) {
+    if (isnan(x)) return 0u;
+    if (x <= -2147483648.0f) return 0x80000000u;
+    if (x >= 2147483648.0f) return 0x7fffffffu;
+    return as_type<uint>(int(x));
+}
+"#
+
+priv const FTOU64_MSL: str = r#"inline ulong pf_ftou64(float x) {
+    if (!(x > 0.0f)) return 0ul;
+    return x >= 18446744073709551616.0f ? ~0ul : ulong(x);
+}
+"#
+
+priv const FTOI64_MSL: str = r#"inline ulong pf_ftoi64(float x) {
+    if (isnan(x)) return 0ul;
+    if (x <= -9223372036854775808.0f) return 0x8000000000000000ul;
+    if (x >= 9223372036854775808.0f) return 0x7ffffffffffffffful;
+    return as_type<ulong>(long(x));
+}
+"#
+
+// D3D11/DXIL integer div/rem sentinel (~0) on divide-by-zero; non-trapping
+// two's-complement wrap (INT_MIN, 0) on INT_MIN / -1.
+priv const DIV32_MSL: str = r#"inline uint pf_udiv32(uint a, uint b) { return b == 0u ? ~0u : (a / b); }
+inline uint pf_urem32(uint a, uint b) { return b == 0u ? ~0u : (a % b); }
+inline uint pf_sdiv32(uint a, uint b) {
+    if (b == 0u) return ~0u;
+    if (a == 0x80000000u && b == ~0u) return 0x80000000u;
+    return as_type<uint>(as_type<int>(a) / as_type<int>(b));
+}
+inline uint pf_srem32(uint a, uint b) {
+    if (b == 0u) return ~0u;
+    if (a == 0x80000000u && b == ~0u) return 0u;
+    return as_type<uint>(as_type<int>(a) % as_type<int>(b));
+}
+"#
+
+priv const DIV64_MSL: str = r#"inline ulong pf_udiv64(ulong a, ulong b) { return b == 0ul ? ~0ul : (a / b); }
+inline ulong pf_urem64(ulong a, ulong b) { return b == 0ul ? ~0ul : (a % b); }
+inline ulong pf_sdiv64(ulong a, ulong b) {
+    if (b == 0ul) return ~0ul;
+    if (a == 0x8000000000000000ul && b == ~0ul) return 0x8000000000000000ul;
+    return as_type<ulong>(as_type<long>(a) / as_type<long>(b));
+}
+inline ulong pf_srem64(ulong a, ulong b) {
+    if (b == 0ul) return ~0ul;
+    if (a == 0x8000000000000000ul && b == ~0ul) return 0ul;
+    return as_type<ulong>(as_type<long>(a) % as_type<long>(b));
+}
+"#
+
+// D3D11.3 §3.2.2 / §22.4 legacyF32ToF16: round toward zero, clamp finite overflow
+// to +/-65504 (0x7bff), preserve signed zero, signed subnormals, Inf, and NaN.
+priv const PACK_HALF_MSL: str = r#"inline uint pf_pack_half(float x) {
+    uint b = as_type<uint>(x);
+    uint sign = (b >> 16) & 0x8000u;
+    uint e = (b >> 23) & 255u;
+    uint m = b & 0x7fffffu;
+    if (e == 255u) return sign | 0x7c00u | (m == 0u ? 0u : max(1u, m >> 13));
+    if (e >= 143u) return sign | 0x7bffu;
+    if (e >= 113u) return sign | ((e - 112u) << 10) | (m >> 13);
+    if (e < 103u) return sign;
+    return sign | ((m | 0x800000u) >> (126u - e));
+}
+"#
+
+// Exact integer binary16 -> binary32 widening preserving signed zero, subnormals,
+// Inf, and NaN payload (ignoring upper 16 bits of the legacy 32-bit operand).
+priv const UNPACK_HALF_MSL: str = r#"inline float pf_unpack_half(uint h) {
+    uint sign = (h & 0x8000u) << 16;
+    uint e = (h >> 10) & 31u;
+    uint m = h & 1023u;
+    if (e == 0u) {
+        if (m == 0u) return as_type<float>(sign);
+        uint shift = clz(m) - 21u;
+        return as_type<float>(sign | ((113u - shift) << 23) | (((m << shift) & 1023u) << 13));
+    }
+    return as_type<float>(sign | ((e == 31u ? 255u : e + 112u) << 23) | (m << 13));
+}
+"#
+
+priv const FIRST_HI_MSL: str = r#"inline uint pf_first_hi(uint x) { return x == 0u ? ~0u : clz(x); }
+"#
+
+priv const BITFIELDS_MSL: str = r#"inline uint pf_extract(uint width, uint offset, uint bits, bool sign) {
+    uint w = width & 31u;
+    uint o = offset & 31u;
+    uint n = min(w, 32u - o);
+    return sign ? as_type<uint>(extract_bits(as_type<int>(bits), o, n))
+                : extract_bits(bits, o, n);
+}
+inline uint pf_insert(uint width, uint offset, uint bits, uint base) {
+    uint w = width & 31u;
+    uint o = offset & 31u;
+    return insert_bits(base, bits, o, min(w, 32u - o));
+}
+"#
+
+priv const BINARY64_MSL: str = r#"inline ulong pf_normalize_fp(ulong bits, int fraction, int bias, thread int& exponent) {
+    int field = int(bits >> fraction);
+    ulong leading = 1ul << fraction;
+    ulong sig = (bits & (leading - 1ul)) | (field ? leading : 0ul);
+    int shift = int(clz(sig));
+    exponent = max(field, 1) - bias + (63 - shift - fraction);
+    return sig << shift;
+}
+inline ulong pf_round_even(ulong sig, int shift) {
+    if (shift > 64) return 0ul;
+    if (shift == 64) return ulong(sig > (1ul << 63));
+    ulong kept = sig >> shift;
+    ulong halfway = 1ul << (shift - 1);
+    ulong tail = sig & ((1ul << shift) - 1ul);
+    return kept + ulong(tail > halfway || (tail == halfway && (kept & 1ul) != 0ul));
+}
+inline ulong pf_pack_fp(ulong sig, int exponent, int fraction, int bias) {
+    int field = exponent + bias;
+    int infinity = 2 * bias + 1;
+    if (field >= infinity) return ulong(infinity) << fraction;
+    int shift = 63 - fraction + max(1 - field, 0);
+    return (ulong(max(field - 1, 0)) << fraction) + pf_round_even(sig, shift);
+}
+inline ulong pf_dmul(ulong a, ulong b) {
+    constexpr ulong signBit = 1ul << 63, inf = 0x7ff0000000000000ul, quiet = 1ul << 51;
+    ulong sign = (a ^ b) & signBit;
+    ulong x = a & ~signBit, y = b & ~signBit;
+    if (x > inf) return a | quiet;
+    if (y > inf) return b | quiet;
+    if (x == inf || y == inf) return (x == 0 || y == 0) ? (inf | quiet) : (sign | inf);
+    if (x == 0 || y == 0) return sign;
+    int ex, ey;
+    x = pf_normalize_fp(x, 52, 1023, ex);
+    y = pf_normalize_fp(y, 52, 1023, ey);
+    ulong hi = mulhi(x, y), lo = x * y;
+    int carry = int(hi >> 63);
+    ulong sig = (hi << (1 - carry)) | ulong(lo != 0);
+    return sign | pf_pack_fp(sig, ex + ey + carry, 52, 1023);
+}
+inline float pf_dtof(ulong a) {
+    constexpr ulong inf = 0x7ff0000000000000ul;
+    uint sign = uint(a >> 32) & 0x80000000u;
+    ulong x = a & ~(1ul << 63);
+    if (x == 0) return as_type<float>(sign);
+    if (x >= inf) {
+        uint payload = x == inf ? 0u : (0x00400000u | uint((x - inf) >> 29));
+        return as_type<float>(sign | 0x7f800000u | payload);
+    }
+    int e;
+    ulong sig = pf_normalize_fp(x, 52, 1023, e);
+    return as_type<float>(sign | uint(pf_pack_fp(sig, e, 23, 127)));
+}
+inline ulong pf_ftod(float value) {
+    uint a = as_type<uint>(value);
+    ulong sign = ulong(a >> 31) << 63;
+    uint x = a & 0x7fffffffu;
+    if (x == 0) return sign;
+    if (x >= 0x7f800000u) {
+        ulong payload = x == 0x7f800000u ? 0ul : (ulong(x & 0x007fffffu) << 29) | (1ul << 51);
+        return sign | 0x7ff0000000000000ul | payload;
+    }
+    int e;
+    ulong sig = pf_normalize_fp(x, 23, 127, e);
+    return sign | ((ulong(e + 1022) << 52) + (sig >> 11));
+}
+"#
+
+priv const ATOMIC_BUF_MSL: str = r#"inline uint pf_atomic_load(device uint* p, ulong size, ulong offset) {
+    if (p == nullptr || offset > size || (size - offset) < 4ul) return 0u;
+    return atomic_load_explicit(reinterpret_cast<device atomic_uint*>(p) + (offset >> 2), memory_order_relaxed);
+}
+inline void pf_atomic_store(device uint* p, ulong size, ulong offset, uint bits) {
+    if (p != nullptr && offset <= size && (size - offset) >= 4ul)
+        atomic_store_explicit(reinterpret_cast<device atomic_uint*>(p) + (offset >> 2), bits, memory_order_relaxed);
+}
+"#
+
+priv const COHERENT_MSL: str = r#"struct PFCoherentAddress { coherent(device) device uint* data; };
+struct PFCoherentBuffer { coherent(device) device uint* data; ulong view; ulong meta; };
+static_assert(sizeof(PFCoherentBuffer) == 24, "coherent buffer ABI");
+inline uint pf_coherent_load(coherent(device) device uint* p, ulong size, ulong offset) {
+    if (p == nullptr || offset > size || (size - offset) < 4ul) return 0u;
+    return atomic_load_explicit(reinterpret_cast<coherent(device) device atomic_uint*>(p) + (offset >> 2), memory_order_relaxed);
+}
+inline void pf_coherent_store(coherent(device) device uint* p, ulong size, ulong offset, uint bits) {
+    if (p != nullptr && offset <= size && (size - offset) >= 4ul)
+        atomic_store_explicit(reinterpret_cast<coherent(device) device atomic_uint*>(p) + (offset >> 2), bits, memory_order_relaxed);
+}
+"#
+
+priv const COUNTER_MSL: str = r#"struct PFCounter {
+    device uint* data;
+    texture_buffer<uint, access::read_write, memory_coherence_device> counter;
+    ulong meta;
+};
+static_assert(sizeof(PFCounter) == 24, "counter ABI");
+"#
+
+priv const GATHER_COORD_MSL: str = r#"inline float2 pf_gather_coord(float2 uv, float2 size, uint2 raw) {
+    float2 periods = rint(uv * 0.5f);
+    float2 local = uv - 2.0f * periods;
+    float2 cell = floor(local * size);
+    float2 d = fma(local, size, -(cell + 0.498046875f));
+    float2 edge = cell + select(float2(0.0f), float2(1.0f), d >= 0.0f);
+    edge = select(float2(1.0f), edge, isfinite(uv));
+    periods = clamp(select(periods, float2(0.0f), isnan(uv)), -18.0f, 18.0f);
+    int2 offset = int2((raw & 63u) ^ 32u) - 32;
+    return (2.0f * periods * size + edge + float2(offset)) / size;
+}
+"#
+
+/// Emit the MSL 4.0 header, ABI struct definitions, and requested helpers into `out`.
+priv fn emit_preamble(
+    mut out: std.bytes.Bytes,
+    cfg: dxil_bind.StageEmitConfig,
+    flags: HelperFlags,
+) {
+    out.push_str("#include <metal_stdlib>\nusing namespace metal;\n")
+    if !cfg.fast_math {
+        out.push_str("#pragma clang fp contract(off)\n")
+        out.push_str("#pragma METAL fp math_mode(safe)\n")
+    }
+    out.push_str(DESCRIPTOR_ABI_MSL)
+
+    let guard_helpers = cfg.fast_math && helper_flags_has_fp(flags)
+    if guard_helpers {
+        out.push_str("#pragma METAL fp math_mode(safe)\n#pragma METAL fp contract(off)\n")
+    }
+    if flags.need_buf_rw {
+        out.push_str(BUF_RW_MSL)
+    }
+    if flags.need_pos_f32x4 {
+        out.push_str(POS_F32X4_MSL)
+    }
+    if flags.need_min_max {
+        out.push_str(MIN_MAX_MSL)
+    }
+    if flags.need_saturate {
+        out.push_str(SATURATE_MSL)
+    }
+    if flags.need_fract {
+        out.push_str(FRACT_MSL)
+    }
+    if flags.need_ftou32 {
+        out.push_str(FTOU32_MSL)
+    }
+    if flags.need_ftoi32 {
+        out.push_str(FTOI32_MSL)
+    }
+    if flags.need_ftou64 {
+        out.push_str(FTOU64_MSL)
+    }
+    if flags.need_ftoi64 {
+        out.push_str(FTOI64_MSL)
+    }
+    if flags.need_div32 {
+        out.push_str(DIV32_MSL)
+    }
+    if flags.need_div64 {
+        out.push_str(DIV64_MSL)
+    }
+    if flags.need_pack_half {
+        out.push_str(PACK_HALF_MSL)
+    }
+    if flags.need_unpack_half {
+        out.push_str(UNPACK_HALF_MSL)
+    }
+    if flags.need_first_hi {
+        out.push_str(FIRST_HI_MSL)
+    }
+    if flags.need_bitfields {
+        out.push_str(BITFIELDS_MSL)
+    }
+    if flags.need_binary64 {
+        out.push_str(BINARY64_MSL)
+    }
+    if flags.need_atomic_buf {
+        out.push_str(ATOMIC_BUF_MSL)
+    }
+    if flags.need_coherent {
+        out.push_str(COHERENT_MSL)
+    }
+    if flags.need_counter {
+        out.push_str(COUNTER_MSL)
+    }
+    if flags.need_gather_coord {
+        out.push_str(GATHER_COORD_MSL)
+    }
+    if flags.need_typed_buffer {
+        emit_typed_buffer_preamble(mut out)
+    }
+    if cfg.fast_math {
+        out.push_str("#pragma METAL fp math_mode(fast)\n#pragma clang fp contract(fast)\n")
+    }
+}

@@ -1,0 +1,1009 @@
+namespace dxil_emit
+
+// Top-level facade, typed errors, shared emitter state, formatting helpers, and
+// descriptor-table indexing for the minimal SM 6.0-6.6 CS/VS/PS DXIL-to-MSL 4
+// emitter.
+//
+// Consumes `dxil_parse.Shader`, `dxil_bind.BindingPlan`, `dxil_bind.OptHints`,
+// and `dxil_bind.StageEmitConfig` without depending on any optimizer package.
+// Out-of-scope stages (HS/DS/GS/MS/AS/Library/Node/raytracing), SM 6.7+,
+// raytracing/ray query, wave/quad ops, 64-bit UAV/shared atomics, raster order
+// views, tiled/sparse residency, packed filter, and heap LOD fail honestly with
+// `EmitError.Unsupported`.
+//
+// Pure `caps: []`, zero FFI, zero `.Process`, 100% game-agnostic.
+
+/// Typed, recoverable error returned by `dxil_emit`, matching the `Invalid` vs
+/// `Unsupported` distinction of `dxil_parse.DxilParseError` and `dxil_bind.BindError`.
+@derive(Eq)
+pub enum EmitError {
+    Invalid(str)
+    Unsupported(str)
+}
+
+/// Return `true` iff `e` is `EmitError.Unsupported`.
+pub fn EmitError.is_unsupported(e: EmitError) -> bool {
+    e is .Unsupported(_)
+}
+
+/// Return `true` iff `e` is `EmitError.Invalid`.
+pub fn EmitError.is_invalid(e: EmitError) -> bool {
+    e is .Invalid(_)
+}
+
+/// Return the inner diagnostic message of `e`.
+pub fn EmitError.message(e: EmitError) -> str {
+    match e {
+        .Invalid(s) => s.clone()
+        .Unsupported(s) => s.clone()
+    }
+}
+
+/// Prefix `e`'s diagnostic message with `where_label`, preserving its variant.
+pub fn EmitError.at(e: EmitError, where_label: str) -> EmitError {
+    match e {
+        .Invalid(s) => .Invalid("$where_label: $s")
+        .Unsupported(s) => .Unsupported("$where_label: $s")
+    }
+}
+
+/// Format `e` for human-readable diagnostics.
+pub fn EmitError.to_string(e: EmitError) -> str {
+    match e {
+        .Invalid(s) => "invalid DXIL emission request: $s"
+        .Unsupported(s) => "unsupported DXIL emission: $s"
+    }
+}
+
+impl std.Show for EmitError {
+    fn show(x: EmitError, mut s: str) {
+        s.push(x.to_string())
+    }
+}
+
+/// Lift a `dxil_parse.DxilParseError` into `EmitError`, preserving its kind.
+pub fn EmitError.from_parse(e: dxil_parse.DxilParseError) -> EmitError {
+    match e {
+        .Invalid(s) => .Invalid(s.clone())
+        .Unsupported(s) => .Unsupported(s.clone())
+    }
+}
+
+/// Lift a `dxil_bind.BindError` into `EmitError`, preserving its kind.
+pub fn EmitError.from_bind(e: dxil_bind.BindError) -> EmitError {
+    match e {
+        .Invalid(s) => .Invalid(s.clone())
+        .Unsupported(s) => .Unsupported(s.clone())
+    }
+}
+
+/// Lift a `dxbc_core.DxbcError` into `EmitError.Invalid`.
+pub fn EmitError.from_dxbc(e: dxbc_core.DxbcError) -> EmitError {
+    .Invalid(e.message())
+}
+
+/// Control-flow reconstruction strategy selected for a shader body.
+@derive(Copy, Eq, Show)
+pub enum ControlFlow {
+    /// Nested diamonds, switches (outside loops), and single-exit `while (true)` loops.
+    Structured
+    /// Reducible natural-loop schedule preserving per-iteration grouping via guarded blocks.
+    Scoped
+    /// Guarded `uint _bb = 0u; while (true) { switch (_bb) { ... } }` fallback for
+    /// irreducible graphs or deep loop nesting.
+    BlockSelector
+}
+
+/// Emitted Metal Shading Language 4.0 shader source and stage metadata.
+@derive(Eq, Show)
+pub struct EmittedShader {
+    pub msl: str
+    pub entry_name: str
+    pub stage: shader_types.ShaderStage
+    pub numthreads: [u32; 3]
+    pub stage_info: shader_types.StageInfo
+    pub reflection: shader_types.ShaderReflection
+    pub warnings: Vec<str>
+}
+
+/// Return a strict default `dxil_bind.StageEmitConfig` targeting macOS Metal 4.0
+/// with an empty `function_name` so `translate_unoptimized` picks the canonical
+/// per-stage entry name (`port_compute`, `port_vertex`, or `port_fragment`).
+pub fn default_config() -> dxil_bind.StageEmitConfig {
+    dxil_bind.StageEmitConfig {
+        sample_mask: .None
+        target: shader_types.MetalTarget.macos(26u16, 0u16)
+        profile: .Strict
+        compatibility_flags: 0u32
+        root_flags: .None
+        function_name: ""
+        int_rt_mask: 0u8
+        fast_math: false
+        native_min_float: false
+        rtz_half_pack: false
+        no_fragment_faults: false
+        direct_resource_heap: false
+        direct_sampler_heap: false
+    }
+}
+
+/// Mutable emission context accumulated while lowering a single stage body so
+/// `preamble.blood` emits only helpers actually referenced by the shader.
+priv struct EmitState {
+    pub flags: HelperFlags
+    pub warnings: Vec<str>
+    /// Fragment input `(id, row)` fields consumed by `evalSnapped`/`evalSampleIndex`/`evalCentroid`.
+    pub interpolants: Set<(u32, u32)>
+    /// Promoted small (`2..=4` word) private allocas with verified constant-offset stores.
+    pub scalar_allocas: Map<u64, u32>
+    /// Constant word offsets `(ptr_id -> word)` for accesses into `scalar_allocas`.
+    pub scalar_offsets: Map<u64, u32>
+    /// Active pixel output plan (set for fragment stage).
+    pub pixel_plan: Option<dxil_bind.PixelOutputPlan>
+    /// Effective `OptHints` passed to `emit_shader`.
+    pub native_half: bool
+}
+
+priv fn EmitState.new(native_half: bool) -> EmitState {
+    EmitState {
+        flags: helper_flags_none()
+        warnings: []
+        interpolants: Set.new()
+        scalar_allocas: Map.new()
+        scalar_offsets: Map.new()
+        pixel_plan: .None
+        native_half
+    }
+}
+
+// --- Shared formatting & safety helpers ---
+
+priv fn fmt_hex_u32_lit(v: u32) -> str {
+    let s: str = "0x"
+    std.text.push_hex_u64(mut s, v.to_u64(), 8u64)
+    s.push("u")
+    s
+}
+
+priv fn fmt_hex_u64_lit(v: u64) -> str {
+    let s: str = "0x"
+    std.text.push_hex_u64(mut s, v, 16u64)
+    s.push("ul")
+    s
+}
+
+priv fn fmt_hex_u32_short(v: u32) -> str {
+    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    let out: str = "0x"
+    let started = false
+    let shift: u32 = 28u32
+    loop {
+        let nib = ((v >> shift) & 15u32).to_u64()
+        if nib != 0u64 || started || shift == 0u32 {
+            out.push(digits[nib])
+            started = true
+        }
+        if shift == 0u32 {
+            break
+        }
+        shift -= 4u32
+    }
+    out.push("u")
+    out
+}
+
+priv fn bytes_to_str(move b: std.bytes.Bytes) -> str fails { EmitError } {
+    try {
+        std.bytes.Bytes.into_str(move b)?
+    } catch {
+        std.Malformed { .. } => fail .Invalid("emitted MSL contains invalid UTF-8")
+    }
+}
+
+priv fn push_indent(mut out: std.bytes.Bytes, depth: u64) {
+    for _ in 0u64..depth {
+        out.push_str("  ")
+    }
+}
+
+/// Append `body` to `out` with `depth * 2` leading spaces on each line.
+/// Scans raw UTF-8 bytes strictly for ASCII `'\n'` (0x0A) and `'\r'` (0x0D),
+/// which never appear inside multibyte UTF-8 sequences.
+priv fn push_indented(mut out: std.bytes.Bytes, body: str, depth: u64) {
+    let raw: [u8] = body
+    let n = raw.len()
+    if n == 0u64 {
+        return
+    }
+    let start: u64 = 0u64
+    while start < n {
+        let end = start
+        while end < n && raw[end] != '\n' {
+            end += 1u64
+        }
+        let line_end = end
+        if line_end > start && raw[line_end - 1u64] == '\r' {
+            line_end -= 1u64
+        }
+        push_indent(mut out, depth)
+        for i in start..line_end {
+            out.push_byte(raw[i])
+        }
+        out.push_byte('\n')
+        start = if end < n { end + 1u64 } else { n }
+    }
+}
+
+priv fn is_valid_msl_ident(name: str) -> bool {
+    let raw: [u8] = name
+    if raw.is_empty() {
+        return false
+    }
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        let ok = b == '_'
+            || (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (i > 0u64 && b >= '0' && b <= '9')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn shader_ty(shader: dxil_parse.Shader, id: u64) -> dxil_parse.Ty fails { EmitError } {
+    try { shader.ty(id)? } catch { e => fail EmitError.from_parse(e) }
+}
+
+priv fn shader_value(
+    shader: dxil_parse.Shader,
+    id: u64,
+) -> view dxil_parse.Value from { shader } fails { EmitError } {
+    try { shader.value(id)? } catch { e => fail EmitError.from_parse(e) }
+}
+
+priv fn shader_uint(shader: dxil_parse.Shader, id: u64) -> u32 fails { EmitError } {
+    try { shader.uint(id)? } catch { e => fail EmitError.from_parse(e) }
+}
+
+priv fn shader_bits(shader: dxil_parse.Shader, id: u64) -> u64 fails { EmitError } {
+    try { shader.bits(id)? } catch { e => fail EmitError.from_parse(e) }
+}
+
+priv fn lookup_resource_idx(plan: dxil_bind.BindingPlan, handle_id: u64) -> u64 fails { EmitError } {
+    let .Some(idx) = plan.handles.get_cloned(handle_id) else {
+        fail .Invalid("unresolved handle %$handle_id")
+    }
+    if idx >= plan.access.len() {
+        fail .Invalid("resource access index $idx out of bounds")
+    }
+    idx
+}
+
+// --- Descriptor table & direct-heap addressing ---
+
+priv fn heap_parameters(plan: dxil_bind.BindingPlan) -> Vec<str> {
+    let need_res = plan.root.uses_resource_heap
+    let need_smp = plan.root.uses_sampler_heap
+    for r in plan.access {
+        if r.binding is .Heap { .. } {
+            if r.class == .Sampler {
+                need_smp = true
+            } else {
+                need_res = true
+            }
+        }
+    }
+    let out: Vec<str> = []
+    if need_res {
+        let (name, slot) = dxil_bind.heap_bind_info(false)
+        out.push("constant ulong* $name [[buffer($slot)]]")
+    }
+    if need_smp {
+        let (name, slot) = dxil_bind.heap_bind_info(true)
+        out.push("constant ulong* $name [[buffer($slot)]]")
+    }
+    out
+}
+
+priv fn table_slot_expr(offset: u32, ty: str, subscript: str) -> str fails { EmitError } {
+    if (offset % 4u32) != 0u32 {
+        fail .Invalid("unaligned descriptor table offset $offset")
+    }
+    let word = offset / 4u32
+    "reinterpret_cast<constant PFTable<$ty>*>(root + $word)->slots[$subscript]"
+}
+
+/// Emit a C++ lvalue referencing the 24-byte descriptor slot for `r` typed as `ty`.
+/// Rebase logical DXIL registers in 64-bit `ulong` arithmetic before scaling.
+priv fn table_expr(r: dxil_bind.ResourceAccess, ty: str) -> str fails { EmitError } {
+    match r.binding {
+        .Table { offset, index } | .StaticSampler { offset, index } => {
+            let sub: str = match r.index_value {
+                .Some(v) => "${index}ul + ulong(v$v - ${r.register}u)"
+                .None => "${index}u"
+            }
+            table_slot_expr(offset, ty, sub)?
+        }
+        .Heap { index } => {
+            let (heap, _) = dxil_bind.heap_bind_info(r.class == .Sampler)
+            let sub: str = match r.index_value {
+                .Some(v) => "v$v"
+                .None => "${index}u"
+            }
+            "reinterpret_cast<constant $ty*>($heap)[$sub]"
+        }
+        _ => fail .Invalid("expected descriptor table or direct heap binding")
+    }
+}
+
+priv fn join_comma(items: [str]) -> str {
+    let out: str = ""
+    for i in 0u64..items.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(items[i])
+    }
+    out
+}
+
+// --- Pre-emission validation ---
+
+priv fn validate_stage_and_features(
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    cfg: dxil_bind.StageEmitConfig,
+) -> shader_types.ShaderStage fails { EmitError } {
+    if shader.geometry.is_some() {
+        fail .Unsupported("excluded stage: geometry shader")
+    }
+    if shader.wave.profile is .Some(prof) {
+        let _ = try { dxil_bind.check_program_kind(prof.kind)? } catch { e => fail EmitError.from_bind(e) }
+        if prof.major != 6u8 || prof.minor > 6u8 {
+            fail .Unsupported("shader model ${prof.profile()} (supported: SM 6.0-6.6)")
+        }
+    }
+    try { dxil_bind.check_excluded_features(shader)? } catch { e => fail EmitError.from_bind(e) }
+    try { dxil_bind.check_supported_stage(plan.stage)? } catch { e => fail EmitError.from_bind(e) }
+    let detected = try { dxil_bind.detect_shader_stage(shader)? } catch { e => fail EmitError.from_bind(e) }
+    if detected != plan.stage {
+        fail .Invalid("binding plan stage ${plan.stage.as_str()} disagrees with shader stage ${detected.as_str()}")
+    }
+    if (cfg.compatibility_flags & (~dxil_bind.ALLOWED_COMPAT_FLAGS)) != 0u32 {
+        fail .Unsupported("unsupported compatibility flags ${fmt_hex_u32_short(cfg.compatibility_flags)}")
+    }
+    if cfg.root_flags is .Some(rf) && (rf & dxbc_core.RS_LOCAL_ROOT_SIGNATURE) != 0u32 {
+        fail .Invalid("local root signature as global root")
+    }
+    if shader.blocks.is_empty() {
+        fail .Invalid("shader has no basic blocks")
+    }
+    // Reject 64-bit shared atomics and unsupported intrinsics early.
+    for b in shader.blocks {
+        for inst in b.code {
+            match inst.op {
+                .Memory(.Atomic(_)) => {
+                    if inst.result is .Some(rid) && shader_ty(shader, rid)? == dxil_parse.ULONG {
+                        fail EmitError.Unsupported("excluded feature: 64-bit shared atomics").at(inst.loc.to_string())
+                    }
+                }
+                .Extract(idx) => {
+                    if !inst.args.is_empty() {
+                        let st = shader_ty(shader, inst.args[0])?
+                        if st is .Resource(_) && idx >= 4u32 {
+                            fail EmitError.Unsupported("tiled/sparse residency status (lane $idx)").at(inst.loc.to_string())
+                        }
+                        if st == .Mask {
+                            fail EmitError.Unsupported("excluded feature: wave mask extraction").at(inst.loc.to_string())
+                        }
+                    }
+                }
+                .Dx { opcode: 71, callee: _ } => {
+                    fail EmitError.Unsupported("tiled/sparse residency (checkAccessFullyMapped)").at(inst.loc.to_string())
+                }
+                .Dx { opcode: 223, callee: _ } => {
+                    fail EmitError.Unsupported("raw texture gather").at(inst.loc.to_string())
+                }
+                _ => {}
+            }
+        }
+    }
+    check_depth_sampling(shader, plan)?
+    detected
+}
+
+priv fn check_depth_sampling(shader: dxil_parse.Shader, plan: dxil_bind.BindingPlan) fails { EmitError } {
+    let any_cmp = for r in plan.access {
+        if r.comparison {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_cmp {
+        return
+    }
+    let scalar_depth: Vec<bool> = Vec.with_capacity(shader.values.len())
+    for _ in 0u64..shader.values.len() {
+        scalar_depth.push(false)
+    }
+    for b in shader.blocks {
+        for inst in b.code {
+            let .Dx { opcode, callee: _ } = inst.op else { continue }
+            let is_tex_op = opcode == 60u32 || opcode == 61u32 || opcode == 62u32
+                || opcode == 63u32 || opcode == 64u32 || opcode == 65u32
+                || opcode == 66u32 || opcode == 67u32 || opcode == 73u32 || opcode == 74u32
+            if !is_tex_op || inst.args.is_empty() {
+                continue
+            }
+            if plan.handles.get_cloned(inst.args[0]) is .Some(n) && n < plan.access.len() && plan.access[n].comparison {
+                let is_color_sample = opcode == 60u32 || opcode == 61u32
+                let is_allowed = opcode == 62u32 || opcode == 63u32 || opcode == 64u32
+                    || opcode == 65u32 || opcode == 66u32 || opcode == 74u32
+                let is_1d = plan.access[n].kind is .Texture1d { .. } || plan.access[n].kind is .Texture1dArray { .. }
+                if !(is_allowed || (is_color_sample && is_1d)) {
+                    fail EmitError.Unsupported("operation on a comparison depth view").at(inst.loc.to_string())
+                }
+                if opcode != 74u32 {
+                    if inst.result is .Some(rid) && rid < scalar_depth.len() {
+                        scalar_depth[rid] = true
+                    }
+                }
+            }
+        }
+    }
+    for b in shader.blocks {
+        for inst in b.code {
+            let is_extract0 = inst.op is .Extract(0)
+            if !is_extract0 {
+                for aid in inst.args {
+                    if aid < scalar_depth.len() && scalar_depth[aid] {
+                        fail EmitError.Unsupported("only the red component of a depth fetch is available")
+                            .at(inst.loc.to_string())
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn is_value_omitted(
+    plan: dxil_bind.BindingPlan,
+    hints: dxil_bind.OptHints,
+    inst: dxil_parse.Inst,
+) -> bool {
+    let .Some(id) = inst.result else { return false }
+    if hints.omitted_values.contains(id) {
+        return true
+    }
+    if inst.op is .Dx { opcode, callee: _ }
+        && (opcode == 59u32 || opcode == 68u32 || opcode == 139u32)
+    {
+        if plan.load_lanes.contains(id) || hints.load_lanes.contains(id) {
+            if hints.effective_load_lanes(plan, id) == 0u32 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Emit the shared SSA declarations, block instruction bodies, and structured /
+/// scoped / block-selector control flow into `out`.
+priv fn emit_common_body(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    hints: dxil_bind.OptHints,
+    cfg: dxil_bind.StageEmitConfig,
+    mut st: EmitState,
+    exit_stmt: str,
+    const_scope: str,
+) -> ControlFlow fails { EmitError } {
+    emit_local_declarations(mut out, plan, hints, st, const_scope)
+    let block_texts: Vec<str> = Vec.with_capacity(shader.blocks.len())
+    for n in 0u64..shader.blocks.len() {
+        let blk = shader.blocks[n]
+        let text = std.bytes.Bytes.with_capacity(32u64 * blk.code.len() + 16u64)
+        text.push_str("// block $n\n")
+        for inst in blk.code {
+            if is_value_omitted(plan, hints, inst) {
+                continue
+            }
+            if inst.result is .Some(id) {
+                let ty = shader_ty(shader, id)?
+                let skip_decl = ty == .Handle
+                    || ty == .Void
+                    || ty == .Binding
+                    || ty == .Properties
+                    || ty == .Other
+                    || hints.discarded_atomics.contains(id)
+                if !skip_decl {
+                    let mty = msl_type_for(ty, st.native_half)?
+                    out.push_str("  $mty v$id;\n")
+                }
+            }
+            try {
+                emit_instruction(mut text, shader, plan, hints, cfg, mut st, inst)?
+            } catch {
+                e => fail e.at(inst.loc.to_string())
+            }
+        }
+        block_texts.push(bytes_to_str(move text)?)
+    }
+    let convergent = plan.memory.group_sync
+        || dxil_bind.shader_uses_derivatives(shader)
+        || dxil_bind.shader_uses_opcode(shader, 81u32)
+    let cf = emit_control_flow(
+        mut out,
+        shader,
+        hints,
+        block_texts,
+        exit_stmt,
+        convergent,
+        st.native_half,
+    )?
+    if cf == .BlockSelector {
+        if plan.memory.group_sync {
+            fail .Unsupported("group synchronization requires structured control flow")
+        }
+        if dxil_bind.shader_uses_derivatives(shader)
+            || dxil_bind.shader_uses_opcode(shader, 81u32)
+        {
+            fail .Unsupported("fragment derivatives require structured control flow")
+        }
+    }
+    cf
+}
+
+priv fn emit_instruction(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    hints: dxil_bind.OptHints,
+    cfg: dxil_bind.StageEmitConfig,
+    mut st: EmitState,
+    inst: dxil_parse.Inst,
+) fails { EmitError } {
+    let ty: dxil_parse.Ty = if inst.result is .Some(id) { shader_ty(shader, id)? } else { .Void }
+    let is_fp_binary_strict = match inst.op {
+        .Binary { code: _, flags: 0 } => ty == dxil_parse.FLOAT || ty == dxil_parse.MIN_FLOAT
+        _ => false
+    }
+    let is_fcmp_strict = match inst.op {
+        .Compare { predicate, flags: 0 } => predicate <= 15u32
+        _ => false
+    }
+    let is_precise = cfg.fast_math
+        && (shader.precise.contains(inst.loc) || is_fp_binary_strict || is_fcmp_strict)
+    if is_precise {
+        let inner = std.bytes.Bytes.new()
+        emit_instruction_inner(mut inner, shader, plan, hints, cfg, mut st, inst, false)?
+        out.push_str("  {\n#pragma METAL fp math_mode(safe)\n#pragma METAL fp contract(off)\n")
+        out.push_str(bytes_to_str(move inner)?)
+        out.push_str("  }\n")
+        return
+    }
+    emit_instruction_inner(mut out, shader, plan, hints, cfg, mut st, inst, cfg.fast_math)?
+}
+
+priv fn emit_instruction_inner(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    hints: dxil_bind.OptHints,
+    cfg: dxil_bind.StageEmitConfig,
+    mut st: EmitState,
+    inst: dxil_parse.Inst,
+    fast: bool,
+) fails { EmitError } {
+    let ty: dxil_parse.Ty = if inst.result is .Some(id) { shader_ty(shader, id)? } else { .Void }
+    if ty == .Handle || ty == .Binding || ty == .Properties {
+        return
+    }
+    match inst.op {
+        .Vector(_) => fail .Invalid("unexpanded vector instruction")
+        .Phi(_) => return
+        .Memory(mop) => {
+            emit_storage_op(mut out, shader, plan, hints, cfg, st, inst, mop)?
+            return
+        }
+        .Binary { code, flags: _ } => {
+            emit_binary(mut out, shader, inst, ty, code, mut st)?
+            return
+        }
+        .Cast(code) => {
+            emit_cast(mut out, shader, inst, ty, code, fast, mut st)?
+            return
+        }
+        .Compare { predicate, flags } => {
+            emit_compare(mut out, shader, inst, predicate, flags, fast, st.native_half)?
+            return
+        }
+        .Select => {
+            emit_select(mut out, shader, inst, st.native_half)?
+            return
+        }
+        .Extract(index) => {
+            emit_extract(mut out, shader, inst, index, st.native_half)?
+            return
+        }
+        .Dx { opcode, callee: _ } => {
+            emit_dx_op(mut out, shader, plan, hints, cfg, mut st, inst, opcode, ty, fast)?
+            return
+        }
+    }
+}
+
+priv fn emit_dx_op(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    hints: dxil_bind.OptHints,
+    cfg: dxil_bind.StageEmitConfig,
+    mut st: EmitState,
+    inst: dxil_parse.Inst,
+    op: u32,
+    ty: dxil_parse.Ty,
+    fast: bool,
+) fails { EmitError } {
+    if op == 57u32 || op == 216u32 || op == 217u32 || op == 218u32 {
+        return
+    }
+    if op == 101u32 {
+        if inst.args.len() < 2u64 { fail .Invalid("makeDouble expects 2 operands") }
+        let lo = value_for(shader, inst.args[0], false)?
+        let hi = value_for(shader, inst.args[1], false)?
+        emit_assign(mut out, inst, "(ulong($lo) | (ulong($hi) << 32))")?
+        return
+    }
+    if op == 102u32 {
+        if inst.args.is_empty() { fail .Invalid("splitDouble expects 1 operand") }
+        let d = value_for(shader, inst.args[0], false)?
+        emit_assign(mut out, inst, "uint2(uint($d), uint(($d) >> 32))")?
+        return
+    }
+    if is_math_opcode(op) {
+        emit_math(mut out, shader, inst, op, cfg, fast, mut st)?
+        return
+    }
+    if op == 93u32 || op == 94u32 || op == 95u32 {
+        if shader.graphics.is_some() {
+            fail .Invalid("compute invocation ID in a graphics shader")
+        }
+        if inst.args.is_empty() { fail .Invalid("thread ID intrinsic expects 1 operand") }
+        let axis = shader_uint(shader, inst.args[0])?
+        if axis > 2u32 {
+            fail .Invalid("thread ID component $axis out of range")
+        }
+        let name = if op == 93u32 { "tid" } else if op == 94u32 { "group" } else { "local_id" }
+        emit_assign(mut out, inst, "$name[$axis]")?
+        return
+    }
+    if op == 96u32 {
+        if shader.graphics.is_some() {
+            fail .Invalid("compute invocation ID in a graphics shader")
+        }
+        emit_assign(mut out, inst, "local_index")?
+        return
+    }
+    if op == 4u32 || op == 5u32 || op == 82u32 || op == 83u32 || op == 84u32
+        || op == 85u32 || op == 86u32 || op == 87u32 || op == 88u32 || op == 89u32
+        || op == 90u32 || op == 91u32 || op == 108u32 || op == 256u32 || op == 257u32
+    {
+        emit_graphics_intrinsic(mut out, shader, inst, op, st)?
+        return
+    }
+    if op == 70u32 {
+        emit_counter_update(mut out, shader, plan, hints, inst, mut st)?
+        return
+    }
+    if op == 78u32 || op == 79u32 {
+        emit_interlocked(mut out, shader, plan, hints, inst, op, mut st)?
+        return
+    }
+    if op == 80u32 {
+        emit_barrier(mut out, shader, plan, inst, op)?
+        return
+    }
+    if op == 244u32 || op == 245u32 || op == 246u32 {
+        fail .Unsupported("SM 6.8 extended barrier (opcode $op)")
+    }
+    if op == 71u32 {
+        fail .Unsupported("tiled/sparse residency (checkAccessFullyMapped)")
+    }
+    if op == 58u32 || op == 59u32 || op == 68u32 || op == 69u32 || op == 139u32 || op == 140u32 {
+        if inst.args.len() < 2u64 { fail .Invalid("short buffer intrinsic (opcode $op)") }
+        let ridx = lookup_resource_idx(plan, inst.args[0])?
+        let r = plan.access[ridx]
+        if (op == 68u32 || op == 69u32) && r.kind is .TypedBuffer { .. } {
+            emit_typed_buffer_op(mut out, shader, plan, hints, cfg, inst, op, r, mut st)?
+            return
+        }
+        emit_buffer_op(mut out, shader, plan, hints, cfg, inst, op, ty, r, mut st)?
+        return
+    }
+    if op == 72u32 {
+        if inst.args.len() < 2u64 { fail .Invalid("getDimensions expects 2 operands") }
+        let ridx = lookup_resource_idx(plan, inst.args[0])?
+        let r = plan.access[ridx]
+        if r.kind is .TypedBuffer { .. } {
+            emit_typed_buffer_op(mut out, shader, plan, hints, cfg, inst, op, r, mut st)?
+            return
+        }
+        emit_texture_op(mut out, shader, plan, hints, cfg, inst, op, mut st)?
+        return
+    }
+    if op == 60u32 || op == 61u32 || op == 62u32 || op == 63u32 || op == 64u32
+        || op == 65u32 || op == 66u32 || op == 67u32 || op == 73u32 || op == 74u32
+        || op == 81u32
+    {
+        if inst.args.is_empty() { fail .Invalid("short texture intrinsic (opcode $op)") }
+        emit_texture_op(mut out, shader, plan, hints, cfg, inst, op, mut st)?
+        return
+    }
+    fail .Unsupported("DXIL opcode $op")
+}
+
+priv fn emit_assign(mut out: std.bytes.Bytes, inst: dxil_parse.Inst, expr: str) fails { EmitError } {
+    let .Some(id) = inst.result else {
+        fail .Invalid("missing SSA result for instruction")
+    }
+    out.push_str("  v$id = $expr;\n")
+}
+
+// --- Public entry points ---
+
+/// Emit MSL 4.0 source for a decoded `dxil_parse.Shader` using `plan`, `hints`,
+/// and `cfg`. Pass `dxil_bind.OptHints.empty()` for unoptimized lowering.
+pub fn emit_shader(
+    shader: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    hints: dxil_bind.OptHints,
+    cfg: dxil_bind.StageEmitConfig,
+) -> EmittedShader fails { EmitError } {
+    let stage = validate_stage_and_features(shader, plan, cfg)?
+    let entry_name: str = if !cfg.function_name.is_empty() {
+        cfg.function_name.clone()
+    } else if !plan.config.function_name.is_empty() {
+        plan.config.function_name.clone()
+    } else {
+        dxil_bind.default_entry_name(stage)
+    }
+    if entry_name == shader_types.STANDALONE_ORDERED_FRAGMENT_ENTRY {
+        fail .Invalid("reserved standalone ordered pixel entry")
+    }
+    if !is_valid_msl_ident(entry_name) {
+        fail .Unsupported("invalid Metal entry name \"$entry_name\"")
+    }
+
+    let native_half = cfg.native_min_float && stage == .Compute
+    let st = EmitState.new(native_half)
+    prepare_scalar_allocas(shader, plan, hints, mut st)
+
+    let stage_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let numthreads: [u32; 3] = match stage {
+        .Compute => {
+            emit_compute_stage(mut stage_buf, shader, plan, hints, cfg, mut st, entry_name)?
+            shader.threads
+        }
+        .Vertex | .Fragment => {
+            emit_graphics_stage(mut stage_buf, shader, plan, hints, cfg, mut st, entry_name)?
+            [0u32, 0u32, 0u32]
+        }
+        _ => fail .Unsupported("excluded stage: ${stage.as_str()}")
+    }
+
+    if plan.access.len() > 0u64 {
+        for r in plan.access {
+            if r.counter { st.flags.need_counter = true }
+            if r.globally_coherent && !(r.kind.texture_component().is_some()) {
+                st.flags.need_coherent = true
+            }
+        }
+    }
+    for v in shader.values {
+        if v.ty == dxil_parse.DOUBLE {
+            st.flags.need_binary64 = true
+            break
+        }
+    }
+
+    let msl_buf = std.bytes.Bytes.with_capacity(stage_buf.len() + 2048u64)
+    emit_preamble(mut msl_buf, cfg, st.flags)
+    msl_buf.push_bytes(stage_buf.view_of())
+
+    let refl = plan.reflection.clone()
+    refl.function_name = entry_name.clone()
+    let stage_info = refl.info.clone()
+
+    EmittedShader {
+        msl: bytes_to_str(move msl_buf)?
+        entry_name
+        stage
+        numthreads
+        stage_info
+        reflection: refl
+        warnings: st.warnings
+    }
+}
+
+priv fn auto_covering_root_flags(
+    shader: dxil_parse.Shader,
+    cfg: dxil_bind.StageEmitConfig,
+) -> u32 {
+    if cfg.root_flags is .Some(rf) {
+        return rf
+    }
+    let flags: u32 = 0u32
+    let need_res = cfg.direct_resource_heap
+        || (shader.shader_flags & dxil_bind.SHADER_FLAG_RESOURCE_DESCRIPTOR_HEAP) != 0u64
+    let need_smp = cfg.direct_sampler_heap
+        || (shader.shader_flags & dxil_bind.SHADER_FLAG_SAMPLER_DESCRIPTOR_HEAP) != 0u64
+    if need_res {
+        flags |= dxbc_core.RS_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+    }
+    if need_smp {
+        flags |= dxbc_core.RS_SAMPLER_HEAP_DIRECTLY_INDEXED
+    }
+    flags
+}
+
+/// Convenience pipeline helper running `dxil_parse -> dxil_bind -> emit_shader`
+/// with `dxil_bind.OptHints.empty()`. Uses the container's embedded `RTS0` root
+/// signature when present, otherwise derives a covering root signature via
+/// `dxil_bind.covering_root_signature`.
+pub fn translate_unoptimized(
+    container_bytes: [u8],
+    cfg: dxil_bind.StageEmitConfig,
+) -> EmittedShader fails { EmitError } {
+    let container = try {
+        dxbc_core.Container.parse(container_bytes)?
+    } catch {
+        e => fail EmitError.from_dxbc(e)
+    }
+    let cm = try {
+        dxil_parse.checked_module(container_bytes, .None)?
+    } catch {
+        e => fail EmitError.from_parse(e)
+    }
+    let stage = try {
+        dxil_bind.check_program_kind(cm.profile.kind)?
+    } catch {
+        e => fail EmitError.from_bind(e)
+    }
+    let shader = try {
+        dxil_parse.import_shader(cm.module, container, cm.profile)?
+    } catch {
+        e => fail EmitError.from_parse(e)
+    }
+    let opts = shader_types.CompileOptions.default()
+    opts.compatibility_flags = cfg.compatibility_flags
+    opts.int_rt_mask = cfg.int_rt_mask
+    opts.ignore_embedded_root_signature = false
+    if stage == .Fragment {
+        opts.sample_mask = cfg.sample_mask
+    }
+    if !cfg.function_name.is_empty() {
+        opts.metal_function_name = .Some(cfg.function_name.clone())
+    }
+    let rs_opt: Option<dxbc_core.RootSignatureDesc> = match container.rts0() {
+        .Some(rts0) => {
+            let parsed = try {
+                dxbc_core.RootSignatureDesc.from_rts0(rts0)?
+            } catch {
+                e => fail EmitError.from_dxbc(e)
+            }
+            .Some(parsed)
+        }
+        .None => {
+            let rflags = auto_covering_root_flags(shader, cfg)
+            if !shader.resources.is_empty() || rflags != 0u32 {
+                let cov = try {
+                    dxil_bind.covering_root_signature(shader, rflags)?
+                } catch {
+                    e => fail EmitError.from_bind(e)
+                }
+                .Some(cov)
+            } else {
+                .None
+            }
+        }
+    }
+    let plan = try {
+        dxil_bind.plan_shader_with_profile(
+            shader,
+            rs_opt,
+            opts,
+            cfg.profile,
+            cfg.target,
+            cfg.rtz_half_pack,
+        )?
+    } catch {
+        e => fail EmitError.from_bind(e)
+    }
+    let eff_cfg = plan.config.clone()
+    if !cfg.function_name.is_empty() {
+        eff_cfg.function_name = cfg.function_name.clone()
+    }
+    eff_cfg.rtz_half_pack = cfg.rtz_half_pack
+    if cfg.fast_math && !plan.config.fast_math && !shader.disable_optimizations && !shader.disable_math_refactoring {
+        eff_cfg.fast_math = true
+    } else if !cfg.fast_math {
+        eff_cfg.fast_math = false
+    }
+    if cfg.native_min_float && stage == .Compute && eff_cfg.fast_math {
+        eff_cfg.native_min_float = true
+    } else if !cfg.native_min_float {
+        eff_cfg.native_min_float = false
+    }
+    emit_shader(shader, plan, dxil_bind.OptHints.empty(), eff_cfg)?
+}
+
+/// Unoptimized translation pipeline with an explicit optional `RootSignatureDesc`
+/// and full `shader_types.CompileOptions` (no synthesized covering root signature).
+pub fn translate_unoptimized_with_root(
+    container_bytes: [u8],
+    root_sig_opt: Option<dxbc_core.RootSignatureDesc>,
+    opts: shader_types.CompileOptions,
+    profile: shader_types.Profile,
+    target: shader_types.MetalTarget,
+    rtz_half_pack: bool,
+) -> EmittedShader fails { EmitError } {
+    let container = try {
+        dxbc_core.Container.parse(container_bytes)?
+    } catch {
+        e => fail EmitError.from_dxbc(e)
+    }
+    let cm = try {
+        dxil_parse.checked_module(container_bytes, .None)?
+    } catch {
+        e => fail EmitError.from_parse(e)
+    }
+    let _ = try {
+        dxil_bind.check_program_kind(cm.profile.kind)?
+    } catch {
+        e => fail EmitError.from_bind(e)
+    }
+    let shader = try {
+        dxil_parse.import_shader(cm.module, container, cm.profile)?
+    } catch {
+        e => fail EmitError.from_parse(e)
+    }
+    let effective_rs: Option<dxbc_core.RootSignatureDesc> = match root_sig_opt {
+        .Some(rs) => .Some(rs.clone())
+        .None => {
+            if !opts.ignore_embedded_root_signature {
+                match container.rts0() {
+                    .Some(rts0) => {
+                        let parsed = try {
+                            dxbc_core.RootSignatureDesc.from_rts0(rts0)?
+                        } catch {
+                            e => fail EmitError.from_dxbc(e)
+                        }
+                        .Some(parsed)
+                    }
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+        }
+    }
+    let plan = try {
+        dxil_bind.plan_shader_with_profile(
+            shader,
+            effective_rs,
+            opts,
+            profile,
+            target,
+            rtz_half_pack,
+        )?
+    } catch {
+        e => fail EmitError.from_bind(e)
+    }
+    let eff_cfg = plan.config.clone()
+    emit_shader(shader, plan, dxil_bind.OptHints.empty(), eff_cfg)?
+}
