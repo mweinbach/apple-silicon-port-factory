@@ -2034,7 +2034,7 @@ priv fn make_test_runner_handle(
         ext: new_ext_states(.None)
         jit_engines: std.sync.Shared.new_mutex(Map.new())
         aot_table: x86_jit_exec.AotCodeTable.new()
-        aot_rt: std.sync.Shared.new_mutex(new_aot_runtime(false, false, false, 0u8, 0u8, false, false, false, false, Set.new(), .None, .None, .None))
+        aot_rt: std.sync.Shared.new_mutex(new_aot_runtime(false, false, false, 0u8, 0u8, false, false, AotLoadPolicy {}, false, Set.new(), .None, .None, .None))
         mapper: std.sync.Shared.new_mutex(.Some(move mapper))
         meta: std.sync.Shared.new_mutex(move meta)
         atomics: new_runner_atomics(cpu_count, interp_loops, limits)
@@ -2344,11 +2344,8 @@ test "wave 4 WineStub syscall suffix stripping, LSE2 gating, fast thunk ABI tabl
         // `PORT_JIT_LSE2` defaults to `false` (opt-in until `port-guest-mem` adds
         // `MAP_JIT` in-place LSE2 self-patching); explicit `Some(true)` requires HW + signal handler.
         assert !resolve_runner_lse2(.None)
-        assert !resolve_prewarm_lse2(.None)
         assert !resolve_runner_lse2(.Some(false))
-        assert !resolve_prewarm_lse2(.Some(false))
         if host_has_lse2_tso() {
-            assert resolve_prewarm_lse2(.Some(true))
             assert resolve_runner_lse2(.Some(true)) == port_signals.is_installed()
             let st_on = make_runner_jit_state(false, 64u32, true)
             assert st_on.lse2_tso()
@@ -2387,5 +2384,336 @@ test "wave 4 WineStub syscall suffix stripping, LSE2 gating, fast thunk ABI tabl
         assert run_fb.stderr.contains("[aot] loaded modules=1 (static=0 disk=1)")
         assert run_fb.stderr.contains("cached=0")
         assert run_fb.stderr.contains("aot_hits=1")
+    }
+}
+
+priv fn bytes_contain_u64_pair_le(hay: [u8], lo: u64, hi: u64) -> bool {
+    let needle = std.bytes.Bytes.with_capacity(16u64)
+    needle.push_u64_le(lo)
+    needle.push_u64_le(hi)
+    let nv = needle.view_of()
+    if hay.len() < 16u64 {
+        return false
+    }
+    let last = hay.len() - 16u64
+    for i in 0u64..=last {
+        if hay[i] == nv[0] {
+            let ok = true
+            for j in 1u64..16u64 {
+                if hay[i + j] != nv[j] {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "aot-opt and aot-lse2 CLI parsing, env resolution, candidate probing, and opt_region round-trip" {
+    let f_none = x86_aot_cache.RunnerAotFlags { lse2_tso: false, opt_region: false }
+    let f_opt = x86_aot_cache.RunnerAotFlags { lse2_tso: false, opt_region: true }
+    let f_lse2 = x86_aot_cache.RunnerAotFlags { lse2_tso: true, opt_region: false }
+    let f_both = x86_aot_cache.RunnerAotFlags { lse2_tso: true, opt_region: true }
+
+    // 1. CLI parsing & --help docs.
+    let .Run(cfg_def) = parse_args(["--pe", "a.exe"])? else { assert false; return }
+    assert cfg_def.aot_opt.is_none() && cfg_def.aot_lse2.is_none()
+    let .Run(cfg_opt) = parse_args(["--pe", "a.exe", "--aot-opt"])? else { assert false; return }
+    assert cfg_opt.aot_opt == .Some(true) && cfg_opt.aot_lse2.is_none()
+    let .Run(cfg_lse2) = parse_args(["--pe", "a.exe", "--aot-lse2"])? else { assert false; return }
+    assert cfg_lse2.aot_opt.is_none() && cfg_lse2.aot_lse2 == .Some(true)
+    let .Run(cfg_both) = parse_args(["--pe", "a.exe", "--aot-opt", "--aot-lse2"])? else { assert false; return }
+    assert cfg_both.aot_opt == .Some(true) && cfg_both.aot_lse2 == .Some(true)
+
+    let help = format_help()
+    assert help.contains("--aot-opt")
+    assert help.contains("--aot-lse2")
+    assert help.contains("PORT_AOT_OPT")
+    assert help.contains("PORT_AOT_LSE2")
+
+    // 2. Env parsing (matching port-factory truthy 1/true/yes/on, default false) and CLI override.
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PORT_AOT_OPT", "")
+        std.sys.Env.Test.set("PORT_AOT_LSE2", "")
+        let e_empty = RunnerEnv.from_host()
+        assert e_empty.aot_opt.is_none() && e_empty.aot_lse2.is_none() && e_empty.jit_lse2.is_none()
+        assert resolve_aot_flags(cfg_def, e_empty) == f_none
+
+        let truthy: [str; 5] = ["1", "true", "TRUE", "yes", " on "]
+        for v in truthy {
+            std.sys.Env.Test.set("PORT_AOT_OPT", v)
+            std.sys.Env.Test.set("PORT_AOT_LSE2", v)
+            let e_on = RunnerEnv.from_host()
+            assert resolve_aot_flags(cfg_def, e_on) == f_both
+        }
+        let falsy: [str; 5] = ["0", "false", "no", "off", "bogus"]
+        for v in falsy {
+            std.sys.Env.Test.set("PORT_AOT_OPT", v)
+            std.sys.Env.Test.set("PORT_AOT_LSE2", v)
+            let e_off = RunnerEnv.from_host()
+            assert resolve_aot_flags(cfg_def, e_off) == f_none
+        }
+        // CLI overrides explicit PORT_AOT_OPT=0 / PORT_AOT_LSE2=0.
+        std.sys.Env.Test.set("PORT_AOT_OPT", "0")
+        std.sys.Env.Test.set("PORT_AOT_LSE2", "0")
+        let e_zero = RunnerEnv.from_host()
+        assert resolve_aot_flags(cfg_both, e_zero) == f_both
+        assert resolve_aot_flags(cfg_opt, e_zero) == f_opt
+        // Explicit `Some(false)` overrides `PORT_AOT_OPT=1` / `PORT_AOT_LSE2=1`.
+        std.sys.Env.Test.set("PORT_AOT_OPT", "1")
+        std.sys.Env.Test.set("PORT_AOT_LSE2", "1")
+        let e_one = RunnerEnv.from_host()
+        assert resolve_aot_flags(RunnerConfig { aot_opt: .Some(false), aot_lse2: .Some(false) }, e_one) == f_none
+        std.sys.Env.Test.set("PORT_AOT_OPT", "")
+        std.sys.Env.Test.set("PORT_AOT_LSE2", "")
+    }
+
+    // 3. `runner_prewarm_opts` forwards `RunnerAotFlags` and `skip_hook_vas`.
+    let hooks_in: Vec<u64> = [0x1_4000_1020u64, 0x1_4000_1008u64]
+    let pw_opts = runner_prewarm_opts(.Some(0u64), 2u32, f_both, move hooks_in)
+    assert pw_opts.jit == x86_aot_cache.runner_aot_jit_opts_with_flags(f_both)
+    assert pw_opts.jit.pin_regs && pw_opts.jit.tso && pw_opts.jit.lse2_tso && pw_opts.jit.opt_region
+    assert pw_opts.max_blocks == AOT_UNBOUNDED_MAX_BLOCKS
+    assert pw_opts.skip_hook_vas.len() == 2u64
+    assert pw_opts.skip_hook_vas[0] == 0x1_4000_1020u64
+
+    // 4. Candidate `RunnerAotFlags` list: safe subset, deduplicated, never `lse2_tso=true` when `!can_use_lse2`.
+    let c_clean = aot_load_flag_candidates(AotLoadPolicy {
+        can_use_lse2: false
+        jit_lse2: false
+        aot_lse2: false
+        aot_opt: false
+    })
+    assert c_clean.len() == 2u64 && c_clean[0] == f_none && c_clean[1] == f_opt
+
+    let c_no_hw = aot_load_flag_candidates(AotLoadPolicy {
+        can_use_lse2: false
+        jit_lse2: true
+        aot_lse2: true
+        aot_opt: true
+    })
+    assert c_no_hw.len() == 2u64 && c_no_hw[0] == f_opt && c_no_hw[1] == f_none
+
+    let c_hw_unreq = aot_load_flag_candidates(AotLoadPolicy {
+        can_use_lse2: true
+        jit_lse2: false
+        aot_lse2: false
+        aot_opt: false
+    })
+    assert c_hw_unreq.len() == 2u64 && c_hw_unreq[0] == f_none && c_hw_unreq[1] == f_opt
+
+    let c_jit_lse2 = aot_load_flag_candidates(AotLoadPolicy {
+        can_use_lse2: true
+        jit_lse2: true
+        aot_lse2: false
+        aot_opt: false
+    })
+    assert c_jit_lse2.len() == 4u64
+        && c_jit_lse2[0] == f_lse2
+        && c_jit_lse2[1] == f_both
+        && c_jit_lse2[2] == f_none
+        && c_jit_lse2[3] == f_opt
+
+    let c_aot_both = aot_load_flag_candidates(AotLoadPolicy {
+        can_use_lse2: true
+        jit_lse2: false
+        aot_lse2: true
+        aot_opt: true
+    })
+    assert c_aot_both.len() == 4u64
+        && c_aot_both[0] == f_both
+        && c_aot_both[1] == f_lse2
+        && c_aot_both[2] == f_opt
+        && c_aot_both[3] == f_none
+
+    // 5. `build_aot_candidate_keys` matches `module_key_for_mapped_pe` across all 4 combos and stays distinct.
+    let (ret_pe, _) = build_synthetic_pe([0xB8u8, 13u8, 0u8, 0u8, 0u8, 0xC3u8], [], [])
+    let mapped_pe = pe_image.Pe.parse_mapped(ret_pe.view_of())?
+    let specs: Vec<(x86_jit.JitOptions, [u64; 2])> = []
+    for cf in c_aot_both {
+        let jo = x86_aot_cache.runner_aot_jit_opts_with_flags(cf)
+        specs.push((jo, x86_aot_cache.compute_codegen_hash_128(jo, 0u64)))
+    }
+    let ckeys = build_aot_candidate_keys(mapped_pe, TEST_IMAGE_BASE, specs.view_of())
+    assert ckeys.len() == 4u64
+    let seen_ids: Set<u64> = Set.new()
+    for i in 0u64..4u64 {
+        let ref_key = x86_aot_cache.module_key_for_mapped_pe(ret_pe.view_of(), TEST_IMAGE_BASE, specs[i].0, .Base, 0u64, .None)?
+        assert ckeys[i].0 == ref_key
+        assert ckeys[i].1 == specs[i].1
+        assert seen_ids.insert(ref_key.id())
+    }
+    let bad_unpinned = x86_aot_cache.runner_aot_jit_opts_with_flags(f_opt)
+    bad_unpinned.pin_regs = false
+    let bad_notso = x86_aot_cache.runner_aot_jit_opts_with_flags(f_opt)
+    bad_notso.tso = false
+    assert !seen_ids.contains((x86_aot_cache.module_key_for_mapped_pe(ret_pe.view_of(), TEST_IMAGE_BASE, bad_unpinned, .Base, 0u64, .None)?).id())
+    assert !seen_ids.contains((x86_aot_cache.module_key_for_mapped_pe(ret_pe.view_of(), TEST_IMAGE_BASE, bad_notso, .Base, 0u64, .None)?).id())
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        OutputSink.Discard,
+    } {
+        // 6. Static AOT v7 descriptor with `opt_region=true` key + `cg128` passes, and
+        //    multi-module `AotCodeTable` auto-capture/rotation works when not calling `set_enter_addr`.
+        let page = port_guest_mem.vm_alloc(0u64, 0x4000u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 0x4000u64)).is_ok() }
+        let desc = page
+        let entries = page + 0x1000u64
+        let name_va = page + 0x2000u64
+        write_bounded_cstr(name_va, "optmod.dll", 64u64)
+        let opt_opts = x86_aot_cache.runner_aot_jit_opts_with_flags(f_opt)
+        let opt_cg128 = x86_aot_cache.compute_codegen_hash_128(opt_opts, 0u64)
+        let opt_key = x86_aot_cache.module_key_for_mapped_pe(ret_pe.view_of(), TEST_IMAGE_BASE, opt_opts, .Base, 0u64, .None)?
+        assert aot_format.knob_bit_set(opt_key.knobs, x86_aot_cache.KNOB_BIT_OPT_REGION)
+        let base_opts = x86_aot_cache.runner_aot_jit_opts_with_flags(f_none)
+        let base_cg128 = x86_aot_cache.compute_codegen_hash_128(base_opts, 0u64)
+        let base_key = x86_aot_cache.module_key_for_mapped_pe(ret_pe.view_of(), TEST_IMAGE_BASE, base_opts, .Base, 0u64, .None)?
+        let base_m1: u64 = 0xDEAD_1000_0000u64
+        port_guest_mem.GuestMemSys.zero(desc, factory_bundle.STATIC_AOT_DESC_SIZE)
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_MAGIC, factory_bundle.STATIC_AOT_DESC_MAGIC)
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_VERSION, factory_bundle.STATIC_AOT_DESC_VERSION)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_KNOBS, opt_key.knobs)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_IMAGE_BASE, opt_key.image_base)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_IMAGE_SIZE, opt_key.image_size)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_IMAGE_HASH0, opt_key.image_hash[0])
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_IMAGE_HASH1, opt_key.image_hash[1])
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_CODE_BASE, base_m1)
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_CODE_LEN, 0x100u32)
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_ENTER_OFF, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_FLAGS, factory_bundle.STATIC_AOT_MOD_IS_PINNED | factory_bundle.STATIC_AOT_MOD_HAS_ENTRY_INSNS)
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_EMITTED_BLOCKS, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_ENTRIES, entries)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_MODULE_NAME, name_va)
+        port_guest_mem.GuestMemSys.wr_u64(desc + factory_bundle.OFF_CODEGEN_HASH_LO, opt_cg128[0])
+        port_guest_mem.GuestMemSys.wr_u64(desc + factory_bundle.OFF_CODEGEN_HASH_HI, opt_cg128[1])
+        let ef0 = (6u32 << factory_bundle.STATIC_AOT_ENTRY_GUEST_BYTES_SHIFT)
+            | (2u32 << factory_bundle.STATIC_AOT_ENTRY_INSNS_SHIFT)
+        port_guest_mem.GuestMemSys.wr_u32(entries + 0u64, 0x1000u32)
+        port_guest_mem.GuestMemSys.wr_u32(entries + 4u64, 0x40u32)
+        port_guest_mem.GuestMemSys.wr_u32(entries + 8u64, ef0)
+
+        assert try_read_static_aot_desc_blocks(desc, "optmod.dll", base_key, base_cg128[1], []).is_none()
+        assert try_read_static_aot_desc_blocks(desc, "optmod.dll", opt_key, opt_cg128[1] ^ 1u64, []).is_none()
+        let .Some(m1_items) = try_read_static_aot_desc_blocks(desc, "optmod.dll", opt_key, opt_cg128[1], []) else {
+            assert false
+            return
+        }
+        assert m1_items.len() == 1u64 && m1_items[0].1.enter_addr == base_m1 && m1_items[0].1.is_pinned
+
+        let tbl = x86_jit_exec.AotCodeTable.new()
+        defer tbl.release()
+        assert tbl.insert_batch(m1_items.view_of()) == 1u64
+        assert tbl.enter_addr() == base_m1
+        let base_m2: u64 = 0xDEAD_2000_0000u64
+        let m2_items: [(u64, x86_jit_exec.AotBlockEntry); 1] = [(
+            TEST_IMAGE_BASE + 0x10_1000u64,
+            x86_jit_exec.AotBlockEntry {
+                host_addr: base_m2 + 0x40u64
+                chain_addr: base_m2 + 0x40u64
+                insn_count: 1u32
+                guest_bytes: 4u32
+                is_pinned: true
+                enter_addr: base_m2
+            },
+        )]
+        assert tbl.insert_batch(m2_items) == 1u64
+        assert tbl.invalidate_range(TEST_IMAGE_BASE, 0x4000u64) == 1u64
+        assert tbl.enter_addr() == base_m2
+        tbl.clear()
+
+        // 7. End-to-end: `--prewarm-aot --aot-opt` (overriding `PORT_AOT_OPT=0`) loads in a
+        //    clean `.app`-like env without `PORT_AOT_OPT=1`; `--emit-static-o --aot-opt --aot-lse2`
+        //    embeds the exact `cg128` for `RunnerAotFlags { lse2_tso: true, opt_region: true }`.
+        let tmp = std.r#test.TempDir.with_prefix("pr-aot-opt-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let pe_path = std.path.join(tmp.path(), "ret13.exe")
+        let dc = std.path.join(tmp.path(), "dc")
+        let opt_dir = std.path.join(tmp.path(), "aot-opt")
+        let lse_dir = std.path.join(tmp.path(), "aot-lse2")
+        let obj_dir = std.path.join(tmp.path(), "obj-both")
+        std.sys.Fs.write(pe_path, ret_pe)?
+
+        let pre_opt = run_args(
+            ["--pe", pe_path.clone(), "--prewarm-aot", "--aot-opt", "--aot-dir", opt_dir.clone()],
+            RunnerEnv { aot_opt: .Some(false) },
+        )
+        assert pre_opt.exit_code == EXIT_OK
+        let opt_id_hex = x86_aot_cache.key_id_hex(opt_key)
+        assert pre_opt.stderr.contains(opt_id_hex)
+
+        let run_clean = run_args(
+            ["--pe", pe_path.clone(), "--drive-c", dc.clone(), "--aot-only", "-v"],
+            RunnerEnv { aot_fallback_dir: .Some(opt_dir) },
+        )
+        assert run_clean.exit_code == 13u8
+        assert run_clean.stderr.contains("[aot] loaded modules=1 (static=0 disk=1)")
+        assert run_clean.stderr.contains("cached=0")
+        assert run_clean.stderr.contains("aot_hits=1")
+
+        let pre_lse = run_args(
+            ["--pe", pe_path.clone(), "--prewarm-aot", "--aot-lse2", "--aot-dir", lse_dir.clone()],
+            RunnerEnv {},
+        )
+        assert pre_lse.exit_code == EXIT_OK
+        let lse_key = x86_aot_cache.module_key_for_mapped_pe(
+            ret_pe.view_of(),
+            TEST_IMAGE_BASE,
+            x86_aot_cache.runner_aot_jit_opts_with_flags(f_lse2),
+            .Base,
+            0u64,
+            .None,
+        )?
+        assert pre_lse.stderr.contains(x86_aot_cache.key_id_hex(lse_key))
+
+        // Unrequested `lse2_tso=true` `.aot` is skipped when neither `PORT_JIT_LSE2` nor `--aot-lse2` is set.
+        let run_lse_skip = run_args(
+            ["--pe", pe_path.clone(), "--drive-c", dc.clone(), "--aot-only", "-v"],
+            RunnerEnv { aot_fallback_dir: .Some(lse_dir.clone()) },
+        )
+        assert run_lse_skip.exit_code == 13u8
+        assert run_lse_skip.stderr.contains("[aot] loaded modules=0 (static=0 disk=0)")
+
+        if host_has_lse2_tso() {
+            let run_lse_ok = run_args(
+                ["--pe", pe_path.clone(), "--drive-c", dc, "--aot-only", "--aot-lse2", "-v"],
+                RunnerEnv { aot_fallback_dir: .Some(lse_dir) },
+            )
+            assert run_lse_ok.exit_code == 13u8
+            assert run_lse_ok.stderr.contains("[aot] loaded modules=1 (static=0 disk=1)")
+            assert run_lse_ok.stderr.contains("aot_hits=1")
+        }
+
+        let emit_both = run_args(
+            ["--pe", pe_path, "--emit-static-o", obj_dir.clone(), "--aot-opt", "--aot-lse2"],
+            RunnerEnv {},
+        )
+        assert emit_both.exit_code == EXIT_OK
+        let obj_bytes = std.sys.Fs.read(std.path.join(obj_dir, "ret13.exe.aot.o"))?
+        let both_cg128 = x86_aot_cache.compute_codegen_hash_128(
+            x86_aot_cache.runner_aot_jit_opts_with_flags(f_both),
+            0u64,
+        )
+        assert bytes_contain_u64_pair_le(obj_bytes.view_of(), both_cg128[0], both_cg128[1])
     }
 }

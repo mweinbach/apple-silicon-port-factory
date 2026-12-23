@@ -4967,19 +4967,16 @@ priv fn host_has_lse2_tso() -> bool needs { port_guest_mem.GuestMemSys } {
         && (feats & port_guest_mem.CPU_FEAT_LRCPC2) != 0u32
 }
 
-/// Resolve whether offline `--prewarm-aot` emits `FEAT_LRCPC2`/`LSE2` 1-instruction
-/// `ldapur`/`stlur` TSO accesses. Stays opt-in (`PORT_JIT_LSE2=1`, default `false`)
-/// until `port-guest-mem` (`aspf_sig_emulate_lse2_align`) adds `MAP_JIT` in-place
-/// LSE2 self-patching (matching `crates/port-loader/src/signals.rs`) to avoid
-/// repeated `SIGBUS` `DFSC == 0x21` trap storms on hot unaligned cross-16B loads.
-priv fn resolve_prewarm_lse2(env_override: Option<bool>) -> bool needs { port_guest_mem.GuestMemSys } {
-    match env_override {
-        .Some(true) => host_has_lse2_tso()
-        _ => false
+/// Resolve opt-in `RunnerAotFlags` with explicit CLI precedence over
+/// `PORT_AOT_OPT` / `PORT_AOT_LSE2` (both default to `false`).
+priv fn resolve_aot_flags(cfg: RunnerConfig, env: RunnerEnv) -> x86_aot_cache.RunnerAotFlags {
+    x86_aot_cache.RunnerAotFlags {
+        lse2_tso: cfg.aot_lse2 ?? (env.aot_lse2 ?? false)
+        opt_region: cfg.aot_opt ?? (env.aot_opt ?? false)
     }
 }
 
-/// Resolve whether runtime JIT/AOT enables `lse2_tso`. Stays opt-in
+/// Resolve whether runtime JIT enables `lse2_tso`. Stays opt-in
 /// (`PORT_JIT_LSE2=1`, default `false`) until `port-guest-mem` adds `MAP_JIT`
 /// in-place LSE2 self-patching, and always requires `LSE2 + LRCPC2` plus an
 /// installed `port_signals` handler.
@@ -7682,6 +7679,7 @@ pub fn run_config(
     let strict_mode = parse_aot_strict_mode(env.aot_strict)
     let skip_stems = parse_aot_skip_stems(env.aot_skip)
     let aot_pcmap = cfg.aot_pcmap || env.aot_pcmap
+    let aot_flags = resolve_aot_flags(cfg, env)
     if verbose && env.aot_verify {
         log_verbose(true, "PORT_AOT_VERIFY=1 recorded")
     }
@@ -8108,24 +8106,20 @@ pub fn run_config(
             aot_mode,
             skip_stems,
             aot_pcmap,
-            resolve_prewarm_lse2(env.jit_lse2),
+            aot_flags,
             verbose,
         )
         let _ = (try mapper.unload_all()).is_ok()
         return RunOutput.with_code(code, reason)
     }
     if cfg.emit_static_o is .Some(out_obj_dir) {
-        let emit_use_lse2 = match env.jit_lse2 {
-            .Some(true) => static_platform == .MacOs && host_has_lse2_tso()
-            _ => false
-        }
         let (code, reason) = emit_static_o_mapped_modules(
             mapper,
             out_obj_dir,
             static_platform,
             cfg.aot_max_blocks,
             aot_threads,
-            emit_use_lse2,
+            aot_flags,
             verbose,
         )
         let _ = (try mapper.unload_all()).is_ok()
@@ -8299,7 +8293,7 @@ pub fn run_config(
         strict_mode,
         env.aot_no_link,
         env.aot_verify,
-        false,
+        AotLoadPolicy {},
         session_active,
         move skip_stems,
         eff_aot_dir,
@@ -8385,9 +8379,16 @@ pub fn run_config(
         }
     }
 
+    let can_use_lse2 = host_has_lse2_tso() && port_signals.is_installed()
     let use_lse2 = resolve_runner_lse2(env.jit_lse2)
+    let load_policy = AotLoadPolicy {
+        can_use_lse2
+        jit_lse2: env.jit_lse2 == .Some(true)
+        aot_lse2: aot_flags.lse2_tso
+        aot_opt: aot_flags.opt_region
+    }
     std.sync.Shared.with_mutex(handle.meta) { mut m => m.jit_lse2 = use_lse2 }
-    std.sync.Shared.with_mutex(handle.aot_rt) { mut rt => rt.use_lse2 = use_lse2 }
+    std.sync.Shared.with_mutex(handle.aot_rt) { mut rt => rt.load_policy = load_policy }
 
     if aot_enabled {
         load_aot_for_runner_modules(handle, 0u64, verbose || (env.trace_gpu ?? false), true)
