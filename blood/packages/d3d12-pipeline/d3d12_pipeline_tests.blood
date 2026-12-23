@@ -691,7 +691,7 @@ test "static sampler min max reduction and non normalized validation" {
 // 3. Honest NotImplemented & Unsupported errors
 // ---------------------------------------------------------------------------
 
-test "deferred stages return not implemented and dxil returns unsupported" {
+test "deferred stages return not implemented and corrupt dxil fails" {
     provide { port_metal4.Metal4Ffi } {
         let dev = open_metal_device()?
         defer port_metal4.release(dev.handle())
@@ -724,26 +724,30 @@ test "deferred stages return not implemented and dxil returns unsupported" {
         assert (try create_stream_output_pipeline()) is .Err(.NotImplemented { .. })
         assert (try replay_native_pipeline_registry()) is .Err(.NotImplemented { .. })
 
-        // Raw Dxil returns exact Unsupported diagnostic
+        // Empty, non-DXBC, and corrupt DXIL containers fail honestly (never silently substituted).
+        let c_dxil_empty = ComputePipelineDesc { shader: .Dxil { bytes: [] } }
+        assert (try ComputePipeline.create(dev, comp, c_dxil_empty)) is .Err(.InvalidArgument { .. })
         let c_dxil = ComputePipelineDesc { shader: .Dxil { bytes: [1u8, 2u8, 3u8, 4u8] } }
         match (try ComputePipeline.create(dev, comp, c_dxil)) {
-            .Err(.Unsupported { message }) => assert message == DXIL_UNSUPPORTED_MSG
-            .Err(_) => assert false
+            .Err(e) => { assert e is .ShaderLower { .. } && e.to_hresult() == HRESULT_E_FAIL }
             .Ok(p) => { p.close(); assert false }
         }
-        // DXBC container carrying only a DXIL part also returns Unsupported
+        // DXBC container carrying only a truncated 4-byte DXIL part fails as ShaderLower.
         let cb = dxbc_core.ContainerBuilder.new()
         let dxil_payload: [u8; 4] = [0u8; 4]
         let dxil_bytes = try {
             cb.push(dxbc_core.FOURCC_DXIL, dxil_payload)?
             cb.finish()?
         } catch { e => fail err_from_dxbc(e) }
-        let c_dxil_wrap = ComputePipelineDesc { shader: .Dxbc { bytes: dxil_bytes } }
+        let c_dxil_wrap = ComputePipelineDesc { shader: .Dxbc { bytes: dxil_bytes.clone() } }
         match (try ComputePipeline.create(dev, comp, c_dxil_wrap)) {
-            .Err(.Unsupported { message }) => assert message == DXIL_UNSUPPORTED_MSG
-            .Err(_) => assert false
+            .Err(e) => { assert e is .ShaderLower { .. } && e.to_hresult() == HRESULT_E_FAIL }
             .Ok(p) => { p.close(); assert false }
         }
+        let c_dxil_raw_bad = ComputePipelineDesc { shader: .Dxil { bytes: dxil_bytes } }
+        assert (try ComputePipeline.create(dev, comp, c_dxil_raw_bad)) is .Err(.ShaderLower { .. })
+        // Keep compatibility constant accessible and non-empty.
+        assert !DXIL_UNSUPPORTED_MSG.is_empty()
     }
 }
 
@@ -999,6 +1003,538 @@ test "live dxbc lowering via native dxbc to graphics and compute pipelines" {
         // Stage mismatch (CS DXBC supplied as VS) fails cleanly
         let bad_stage = GraphicsPipelineDesc { vs: .Dxbc { bytes: cs_bytes } }
         assert (try GraphicsPipeline.create(dev, comp, bad_stage)) is .Err(.InvalidArgument { .. })
+    }
+}
+
+priv fn read_dxil_fixture(rel: str) -> Vec<u8> needs { std.sys.Fs } fails { PipelineError } {
+    try { std.sys.Fs.read(rel)? } catch {
+        e => fail .InvalidArgument { message: "failed to read DXIL fixture $rel: ${std.text.show(e)}" }
+    }
+}
+
+priv fn mk_range_space(
+    rt: dxbc_core.DescriptorRangeType,
+    base: u32,
+    space: u32,
+    count: u32,
+    off: u32,
+) -> dxbc_core.DescriptorRange {
+    dxbc_core.DescriptorRange {
+        range_type: rt
+        num_descriptors: count
+        base_shader_register: base
+        register_space: space
+        flags: 0
+        offset_in_descriptors_from_table_start: off
+    }
+}
+
+priv fn sample_dxil_dispatch_root() -> dxbc_core.RootSignatureDesc {
+    let ranges: Vec<dxbc_core.DescriptorRange> = []
+    for n in 0u32..5u32 {
+        ranges.push(mk_range_space(.Srv, n, 0, 1, n))
+    }
+    ranges.push(mk_range_space(.Uav, 0, 0, 1, 5))
+    dxbc_core.RootSignatureDesc {
+        version: .V1_0
+        flags: 0
+        parameters: [
+            dxbc_core.RootParameter {
+                visibility: VISIBILITY_ALL
+                kind: .DescriptorTable(move ranges)
+            },
+        ]
+        static_samplers: []
+    }
+}
+
+priv fn sample_dxil_graphics_root() -> dxbc_core.RootSignatureDesc {
+    let smp_vs = dxbc_core.StaticSampler.default()
+    smp_vs.visibility = VISIBILITY_VERTEX
+    smp_vs.shader_register = 2
+    smp_vs.register_space = 1
+    let smp_ps = dxbc_core.StaticSampler.default()
+    smp_ps.visibility = VISIBILITY_PIXEL
+    smp_ps.shader_register = 2
+    smp_ps.register_space = 1
+    smp_ps.filter = 0
+    smp_ps.address_u = TEX_ADDR_CLAMP
+    smp_ps.address_v = TEX_ADDR_CLAMP
+    smp_ps.address_w = TEX_ADDR_CLAMP
+    smp_ps.mip_lod_bias = 1.0f32
+    dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: dxbc_core.RS_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+        parameters: [
+            // 0: VS b0 space1 constants (16 B @ off 0)
+            dxbc_core.RootParameter {
+                visibility: VISIBILITY_VERTEX
+                kind: .Constants { shader_register: 0, register_space: 1, num_32bit_values: 4 }
+            },
+            // 1: PS SRV table t2..t3 space1 (8 B @ off 16)
+            dxbc_core.RootParameter {
+                visibility: VISIBILITY_PIXEL
+                kind: .DescriptorTable([mk_range_space(.Srv, 2, 1, 2, 1)])
+            },
+            // 2: PS b0 space1 constants (16 B @ off 24)
+            dxbc_core.RootParameter {
+                visibility: VISIBILITY_PIXEL
+                kind: .Constants { shader_register: 0, register_space: 1, num_32bit_values: 4 }
+            },
+        ]
+        // Trailing static sampler table (8 B @ off 40)
+        static_samplers: [smp_vs, smp_ps]
+    }
+}
+
+priv fn sample_dxil_graphics_elements() -> Vec<shader_types.InputElement> {
+    [
+        shader_types.InputElement {
+            semantic_name: "POSITION", semantic_index: 0, format: 2, // R32G32B32A32_FLOAT
+            input_slot: 0, aligned_byte_offset: shader_types.APPEND_ALIGNED_ELEMENT,
+            input_slot_class: INPUT_CLASS_PER_VERTEX, instance_data_step_rate: 0
+        },
+        shader_types.InputElement {
+            semantic_name: "DATA", semantic_index: 3, format: 16, // R32G32_FLOAT
+            input_slot: 0, aligned_byte_offset: shader_types.APPEND_ALIGNED_ELEMENT,
+            input_slot_class: INPUT_CLASS_PER_VERTEX, instance_data_step_rate: 0
+        },
+        shader_types.InputElement {
+            semantic_name: "TAG", semantic_index: 0, format: 43, // R32_SINT
+            input_slot: 0, aligned_byte_offset: shader_types.APPEND_ALIGNED_ELEMENT,
+            input_slot_class: INPUT_CLASS_PER_VERTEX, instance_data_step_rate: 0
+        },
+    ]
+}
+
+priv fn patch_dxil_shader_kind(bytes: [u8], kind_raw: u16) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        out.push(bytes[i])
+    }
+    let .Ok(c) = (try dxbc_core.Container.parse(bytes)) else { return out }
+    for p in c.parts {
+        if p.fourcc == dxbc_core.FOURCC_DXIL && p.data_len >= 4u64 {
+            out[p.data_offset + 2u64] = (kind_raw & 0xFFu16).to_u8()
+            out[p.data_offset + 3u64] = (kind_raw >> 8).to_u8()
+            break
+        }
+    }
+    out
+}
+
+priv fn has_resource_at(
+    resources: [shader_types.ResourceLocation],
+    res_type: shader_types.ResourceType,
+    top_level_offset: u32,
+) -> bool {
+    for i in 0u64..resources.len() {
+        let r = resources[i]
+        if r.resource_type == res_type && r.top_level_offset == top_level_offset {
+            return true
+        }
+    }
+    false
+}
+
+test "live dxil lowering via native dxil to compute and graphics pipelines" {
+    provide { port_metal4.Metal4Ffi, std.sys.SystemFs } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = open_metal_device()?
+        defer port_metal4.release(dev.handle())
+        if !dev.supports_metal4() { return }
+        let comp = try { port_metal4.Compiler.new(dev)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(comp.handle())
+
+        let cs_bytes = read_dxil_fixture("../crates/dxil-metal/tests/fixtures/dispatch_axis.cs.dxil")?
+        let lin_bytes = read_dxil_fixture("../crates/dxil-metal/tests/fixtures/linear_bindings.cs.dxil")?
+        let vs_bytes = read_dxil_fixture("../crates/dxil-metal/tests/fixtures/native_graphics.vs.dxil")?
+        let ps_bytes = read_dxil_fixture("../crates/dxil-metal/tests/fixtures/native_graphics.ps.dxil")?
+
+        // 1) Compute DXIL via `.Dxil` with no explicit root signature (`translate_with_profile`).
+        let cs_synth = ComputePipeline.create(dev, comp, ComputePipelineDesc {
+            shader: .Dxil { bytes: cs_bytes.clone() }
+            label: "test-dxil-cs-synth"
+        })?
+        defer cs_synth.close()
+        assert !cs_synth.pso.is_null() && !cs_synth.library.is_null()
+        assert cs_synth.entry == "port_compute"
+        assert cs_synth.threadgroup_size == [2u32, 1u32, 2u32]
+        assert cs_synth.max_threads_per_threadgroup > 0
+        assert cs_synth.thread_execution_width > 0
+        let cs_fn = try { cs_synth.library.new_function(cs_synth.entry)? } catch {
+            e => fail err_from_metal(e)
+        }
+        port_metal4.release(cs_fn.handle())
+        let .Some(cs_refl) = cs_synth.reflection else { assert false; return }
+        assert cs_refl.stage == .Compute
+        assert cs_refl.function_name == "port_compute"
+        assert cs_refl.json == ""
+        assert native_dxil.allows_native_reflection_json(cs_refl.stage, cs_refl.json)
+        assert native_dxil.allows_native_function_constants(cs_refl)
+
+        // 2) Same DXIL container wrapped as `.Dxbc` (DXIL chunk without SHDR/SHEX) + explicit RS.
+        let cs_rs = sample_dxil_dispatch_root()
+        let cs_wrapped = ComputePipeline.create(dev, comp, ComputePipelineDesc {
+            shader: .Dxbc { bytes: cs_bytes.clone() }
+            root_signature: .Some(cs_rs.clone())
+            label: "test-dxil-cs-wrapped"
+        })?
+        defer cs_wrapped.close()
+        assert !cs_wrapped.pso.is_null()
+        assert cs_wrapped.entry == "port_compute"
+        assert cs_wrapped.threadgroup_size == [2u32, 1u32, 2u32]
+        assert cs_wrapped.slot_plan.params.len() == 1
+        assert !cs_wrapped.root_sig_hash.is_zero()
+        let .Some(cw_refl) = cs_wrapped.reflection else { assert false; return }
+        assert cw_refl.resources.len() == 1
+        assert has_resource_at(cw_refl.resources.view_of(), .Table, 0u32)
+
+        // Explicit incomplete root signature is rejected honestly (never silently synthesized).
+        let empty_rs = dxbc_core.RootSignatureDesc {
+            version: .V1_1
+            flags: 0
+            parameters: []
+            static_samplers: []
+        }
+        assert (try ComputePipeline.create(dev, comp, ComputePipelineDesc {
+            shader: .Dxil { bytes: cs_bytes.clone() }
+            root_signature: .Some(empty_rs)
+        })).is_err()
+
+        // Explicit threadgroup mismatch with DXIL numthreads fails cleanly.
+        assert (try ComputePipeline.create(dev, comp, ComputePipelineDesc {
+            shader: .Dxil { bytes: cs_bytes.clone() }
+            root_signature: .Some(cs_rs)
+            threadgroup_size: .Some([4u32, 1u32, 1u32])
+        })) is .Err(.InvalidArgument { .. })
+
+        // 3) Embedded `RTS0` honored when `root_signature == .None`; explicit reordered RS overrides offsets.
+        let lin_emb = ComputePipeline.create(dev, comp, ComputePipelineDesc {
+            shader: .Dxil { bytes: lin_bytes.clone() }
+            label: "test-dxil-cs-embedded-rts0"
+        })?
+        defer lin_emb.close()
+        assert !lin_emb.pso.is_null()
+        assert lin_emb.threadgroup_size == [8u32, 1u32, 1u32]
+        let .Some(le_refl) = lin_emb.reflection else { assert false; return }
+        assert has_resource_at(le_refl.resources.view_of(), .Constant, 0u32)
+        assert has_resource_at(le_refl.resources.view_of(), .Cbv, 16u32)
+        assert has_resource_at(le_refl.resources.view_of(), .Srv, 24u32)
+        assert has_resource_at(le_refl.resources.view_of(), .Table, 32u32)
+
+        let lin_reordered_rs = dxbc_core.RootSignatureDesc {
+            version: .V1_1
+            flags: 0
+            parameters: [
+                dxbc_core.RootParameter {
+                    visibility: VISIBILITY_ALL
+                    kind: .DescriptorTable([
+                        mk_range_space(.Srv, 6, 2, 2, 0),
+                        mk_range_space(.Uav, 1, 2, 1, 2),
+                    ])
+                },
+                dxbc_core.RootParameter {
+                    visibility: VISIBILITY_ALL
+                    kind: .Descriptor(.Srv, dxbc_core.RootDescriptor { shader_register: 3, register_space: 2, flags: 0 })
+                },
+                dxbc_core.RootParameter {
+                    visibility: VISIBILITY_ALL
+                    kind: .Descriptor(.Cbv, dxbc_core.RootDescriptor { shader_register: 3, register_space: 1, flags: 0 })
+                },
+                dxbc_core.RootParameter {
+                    visibility: VISIBILITY_ALL
+                    kind: .Constants { shader_register: 2, register_space: 1, num_32bit_values: 3 }
+                },
+            ]
+            static_samplers: []
+        }
+        let lin_exp = ComputePipeline.create(dev, comp, ComputePipelineDesc {
+            shader: .Dxil { bytes: lin_bytes }
+            root_signature: .Some(lin_reordered_rs)
+            label: "test-dxil-cs-explicit-rs"
+        })?
+        defer lin_exp.close()
+        assert !lin_exp.pso.is_null()
+        assert lin_exp.slot_plan.top_level_size_bytes == 36u32
+        let .Some(lx_refl) = lin_exp.reflection else { assert false; return }
+        assert has_resource_at(lx_refl.resources.view_of(), .Table, 0u32)
+        assert has_resource_at(lx_refl.resources.view_of(), .Srv, 8u32)
+        assert has_resource_at(lx_refl.resources.view_of(), .Cbv, 16u32)
+        assert has_resource_at(lx_refl.resources.view_of(), .Constant, 24u32)
+
+        // 4) Graphics VS+PS DXIL via `.Dxil` with explicit root signature, disjoint visibility,
+        // static samplers, stage-in reflection matching, and 3 MRTs (float4, uint4, float4).
+        let grs = sample_dxil_graphics_root()
+        let elems = sample_dxil_graphics_elements()
+        let gpso = GraphicsPipeline.create(dev, comp, GraphicsPipelineDesc {
+            vs: .Dxil { bytes: vs_bytes.clone() }
+            ps: .Some(.Dxil { bytes: ps_bytes.clone() })
+            root_signature: .Some(grs.clone())
+            input_elements: elems.clone()
+            rtv_formats: [2u32, 3u32, 2u32]
+            dsv_format: 0u32
+            label: "test-dxil-gfx"
+        })?
+        defer gpso.close()
+        assert !gpso.pso.is_null() && !gpso.depth_stencil_state.is_null()
+        assert gpso.vs_entry == "port_vertex"
+        assert gpso.ps_entry == .Some("port_fragment")
+        assert gpso.input_layout.attributes.len() == 3
+        assert gpso.input_layout.attributes[0].index == STAGE_IN_ATTR_BASE
+        assert gpso.input_layout.attributes[1].index == STAGE_IN_ATTR_BASE + 1u32
+        assert gpso.input_layout.attributes[2].index == STAGE_IN_ATTR_BASE + 2u32
+        assert gpso.input_layout.attributes[0].buffer_index == VERTEX_BUFFER_BIND_BASE
+        assert gpso.slot_plan.static_sampler_table_offset == .Some(40u32)
+        let .Some(vs_refl) = gpso.vs_reflection else { assert false; return }
+        let .Some(ps_refl) = gpso.ps_reflection else { assert false; return }
+        assert vs_refl.stage == .Vertex && ps_refl.stage == .Fragment
+        assert vs_refl.json == "" && ps_refl.json == ""
+        assert ps_refl.info is .LinkedFragment { .. }
+        assert has_resource_at(vs_refl.resources.view_of(), .Constant, 0u32)
+        assert has_resource_at(ps_refl.resources.view_of(), .Table, 16u32)
+        assert has_resource_at(ps_refl.resources.view_of(), .Constant, 24u32)
+        assert has_resource_at(ps_refl.resources.view_of(), .Table, 40u32)
+
+        // 5) Graphics VS+PS via `.Dxbc` (DXIL-only without SHDR/SHEX) and with synthesized root sig.
+        let gpso_wrap = GraphicsPipeline.create(dev, comp, GraphicsPipelineDesc {
+            vs: .Dxbc { bytes: vs_bytes.clone() }
+            ps: .Some(.Dxbc { bytes: ps_bytes.clone() })
+            root_signature: .None
+            input_elements: elems.clone()
+            rtv_formats: [2u32, 3u32, 2u32]
+            label: "test-dxil-gfx-wrapped"
+        })?
+        defer gpso_wrap.close()
+        assert !gpso_wrap.pso.is_null()
+        assert gpso_wrap.vs_reflection.is_some() && gpso_wrap.ps_reflection.is_some()
+
+        // 6) VS-only depth-only DXIL graphics pipeline.
+        let gpso_depth = GraphicsPipeline.create(dev, comp, GraphicsPipelineDesc {
+            vs: .Dxil { bytes: vs_bytes.clone() }
+            ps: .None
+            root_signature: .Some(grs.clone())
+            input_elements: elems
+            rtv_formats: []
+            dsv_format: 40u32
+            label: "test-dxil-gfx-depth"
+        })?
+        defer gpso_depth.close()
+        assert !gpso_depth.pso.is_null() && gpso_depth.ps_library.is_none()
+        assert gpso_depth.rasterization_enabled
+
+        // Missing VS semantic in input layout fails cleanly.
+        assert (try GraphicsPipeline.create(dev, comp, GraphicsPipelineDesc {
+            vs: .Dxil { bytes: vs_bytes }
+            root_signature: .Some(grs)
+            input_elements: []
+            dsv_format: 40u32
+        })) is .Err(.InvalidArgument { .. })
+
+        // Stage mismatches for supported DXIL stages fail as InvalidArgument.
+        assert (try GraphicsPipeline.create(dev, comp, GraphicsPipelineDesc {
+            vs: .Dxil { bytes: cs_bytes.clone() }
+        })) is .Err(.InvalidArgument { .. })
+        assert (try GraphicsPipeline.create(dev, comp, GraphicsPipelineDesc {
+            vs: .Dxbc { bytes: cs_bytes.clone() }
+        })) is .Err(.InvalidArgument { .. })
+        assert (try GraphicsPipeline.create(dev, comp, GraphicsPipelineDesc {
+            vs: .Dxil { bytes: ps_bytes }
+        })) is .Err(.InvalidArgument { .. })
+    }
+}
+
+test "dxil strict vs compat profile propagation and math mode enforcement" {
+    // Strict profile never weakens Metal math_mode even when caller requests fast/relaxed.
+    assert effective_native_math_mode(.Strict, port_metal4.MATH_MODE_SAFE) == port_metal4.MATH_MODE_SAFE
+    assert effective_native_math_mode(.Strict, port_metal4.MATH_MODE_RELAXED) == port_metal4.MATH_MODE_SAFE
+    assert effective_native_math_mode(.Strict, port_metal4.MATH_MODE_FAST) == port_metal4.MATH_MODE_SAFE
+    assert effective_native_math_mode(.Compat, port_metal4.MATH_MODE_FAST) == port_metal4.MATH_MODE_FAST
+    assert effective_native_math_mode(.DebugFaults, port_metal4.MATH_MODE_RELAXED) == port_metal4.MATH_MODE_RELAXED
+
+    provide { port_metal4.Metal4Ffi, std.sys.SystemFs } {
+        let cs_bytes = read_dxil_fixture("../crates/dxil-metal/tests/fixtures/dispatch_axis.cs.dxil")?
+        let tgt = native_dxil.default_target()
+        let base_opts = shader_types.CompileOptions.default()
+
+        let t_strict = lower_dxil_stage(
+            cs_bytes.view_of(), .Compute, .None, base_opts, .Strict, tgt, true,
+        )?
+        assert t_strict.producer == .NativeDxil
+        assert t_strict.msl.contains("#pragma METAL fp math_mode(safe)")
+        assert t_strict.msl.contains("#pragma clang fp contract(off)")
+        assert !t_strict.msl.contains("math_mode(fast)")
+        assert t_strict.reflection.json == ""
+        assert !native_dxil.is_compat_reflection_json(t_strict.reflection.json)
+
+        let t_compat = lower_dxil_stage(
+            cs_bytes.view_of(), .Compute, .None, base_opts, .Compat, tgt, false,
+        )?
+        assert t_compat.producer == .NativeDxil
+        assert t_compat.msl.contains("#pragma METAL fp math_mode(fast)")
+        assert t_compat.reflection.json == "{\"compat\":true}"
+        assert native_dxil.is_compat_reflection_json(t_compat.reflection.json)
+
+        let t_debug = lower_dxil_stage(
+            cs_bytes.view_of(), .Compute, .None, base_opts, .DebugFaults, tgt, false,
+        )?
+        assert t_debug.producer == .NativeDxil
+        assert t_debug.reflection.json == ""
+
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = open_metal_device()?
+        defer port_metal4.release(dev.handle())
+        if !dev.supports_metal4() { return }
+        let comp = try { port_metal4.Compiler.new(dev)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(comp.handle())
+
+        let strict_opts = ShaderCompileOptions {
+            math_mode: port_metal4.MATH_MODE_FAST
+            dxbc_profile: .Strict
+        }
+        let compat_opts = ShaderCompileOptions {
+            math_mode: port_metal4.MATH_MODE_FAST
+            dxbc_profile: .Compat
+        }
+        let p_strict = ComputePipeline.create(dev, comp, ComputePipelineDesc {
+            shader: .Dxil { bytes: cs_bytes.clone() }
+            compile_opts: strict_opts
+            label: "test-dxil-strict"
+        })?
+        defer p_strict.close()
+        let p_compat = ComputePipeline.create(dev, comp, ComputePipelineDesc {
+            shader: .Dxil { bytes: cs_bytes.clone() }
+            compile_opts: compat_opts
+            label: "test-dxil-compat"
+        })?
+        defer p_compat.close()
+
+        assert !p_strict.pso.is_null() && !p_compat.pso.is_null()
+        assert p_strict.cache_key != p_compat.cache_key
+        let .Some(rs) = p_strict.reflection else { assert false; return }
+        let .Some(rc) = p_compat.reflection else { assert false; return }
+        assert rs.json == ""
+        assert rc.json == "{\"compat\":true}"
+
+        // PipelineStore distinguishes Strict vs Compat DXIL PSOs and deduplicates identical requests.
+        let store = PipelineStore.new(dev)?
+        defer store.destroy()
+        let id_s1 = store.create_compute_pso(ComputePipelineDesc {
+            shader: .Dxil { bytes: cs_bytes.clone() }
+            compile_opts: strict_opts
+        })?
+        let id_s2 = store.create_compute_pso(ComputePipelineDesc {
+            shader: .Dxil { bytes: cs_bytes.clone() }
+            compile_opts: strict_opts
+        })?
+        let id_c = store.create_compute_pso(ComputePipelineDesc {
+            shader: .Dxil { bytes: cs_bytes }
+            compile_opts: compat_opts
+        })?
+        assert id_s1 == id_s2 && id_s1 != id_c
+        assert store.stats().compute_pso_count == 2 && store.stats().compute_pso_hits == 1
+    }
+}
+
+test "dxil unported stages return unsupported and corrupt containers fail cleanly" {
+    provide { port_metal4.Metal4Ffi, std.sys.SystemFs } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = open_metal_device()?
+        defer port_metal4.release(dev.handle())
+        if !dev.supports_metal4() { return }
+        let comp = try { port_metal4.Compiler.new(dev)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(comp.handle())
+
+        let unsupported_fixtures = [
+            "../crates/dxil-metal/src/native_dxil/fixtures/guard_stages.ms.dxil"
+            "../crates/dxil-metal/tests/fixtures/ray_paq.dxil"
+            "../crates/dxil-metal/tests/fixtures/entry_hull_v2.hs.dxil"
+            "../crates/dxil-metal/tests/fixtures/tessellation/comparison.ds.dxil"
+            "../crates/dxil-metal/tests/fixtures/geometry/Adjacent.dxil"
+            "../crates/dxil-metal/src/native_dxil/fixtures/gather_raw.dxil"
+            "../crates/dxil-metal/src/native_dxil/fixtures/waves.dxil"
+        ]
+        for rel in unsupported_fixtures {
+            let data = read_dxil_fixture(rel)?
+            match (try ComputePipeline.create(dev, comp, ComputePipelineDesc {
+                shader: .Dxil { bytes: data.clone() }
+            })) {
+                .Err(e) => {
+                    assert e is .Unsupported { .. }
+                    assert e.to_hresult() == HRESULT_DXGI_ERROR_UNSUPPORTED
+                }
+                .Ok(p) => { p.close(); assert false }
+            }
+            match (try ComputePipeline.create(dev, comp, ComputePipelineDesc {
+                shader: .Dxbc { bytes: data }
+            })) {
+                .Err(e) => {
+                    assert e is .Unsupported { .. }
+                    assert e.to_hresult() == HRESULT_DXGI_ERROR_UNSUPPORTED
+                }
+                .Ok(p) => { p.close(); assert false }
+            }
+        }
+
+        // SM 6.8 vertex shader returns Unsupported when passed as VS.
+        let vs68 = read_dxil_fixture("../crates/dxil-metal/tests/fixtures/native_graphics_system.vs.dxil")?
+        match (try GraphicsPipeline.create(dev, comp, GraphicsPipelineDesc {
+            vs: .Dxil { bytes: vs68.clone() }
+        })) {
+            .Err(e) => {
+                assert e is .Unsupported { .. }
+                assert e.to_hresult() == HRESULT_DXGI_ERROR_UNSUPPORTED
+            }
+            .Ok(p) => { p.close(); assert false }
+        }
+        assert (try GraphicsPipeline.create(dev, comp, GraphicsPipelineDesc {
+            vs: .Dxbc { bytes: vs68 }
+        })) is .Err(.Unsupported { .. })
+
+        // Patched Amplification (14) and RayGeneration (7) also return Unsupported.
+        let cs = read_dxil_fixture("../crates/dxil-metal/tests/fixtures/dispatch_axis.cs.dxil")?
+        let amp = patch_dxil_shader_kind(cs.view_of(), 14u16)
+        assert (try ComputePipeline.create(dev, comp, ComputePipelineDesc {
+            shader: .Dxil { bytes: amp }
+        })) is .Err(.Unsupported { .. })
+        let raygen = patch_dxil_shader_kind(cs.view_of(), 7u16)
+        assert (try GraphicsPipeline.create(dev, comp, GraphicsPipelineDesc {
+            vs: .Dxil { bytes: raygen }
+        })) is .Err(.Unsupported { .. })
+
+        // Truncated valid DXIL container fails honestly as ShaderLower.
+        let trunc = cs.slice(0u64, 64u64)
+        assert (try ComputePipeline.create(dev, comp, ComputePipelineDesc {
+            shader: .Dxil { bytes: trunc }
+        })) is .Err(.ShaderLower { .. })
+
+        // Legacy SHEX-only container passed via `.Dxil` returns Unsupported.
+        let legacy_cs = try { sample_dxbc_cs()? } catch { e => fail err_from_dxbc(e) }
+        assert (try ComputePipeline.create(dev, comp, ComputePipelineDesc {
+            shader: .Dxil { bytes: legacy_cs }
+        })) is .Err(.Unsupported { .. })
+
+        // Mixed SHEX + DXIL container passed via `.Dxil` fails as ShaderLower.
+        let mixed_b = dxbc_core.ContainerBuilder.new()
+        let shex_stub: [u8; 8] = [0x50u8, 0x00u8, 0x05u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8]
+        let dxil_stub: [u8; 4] = [0u8; 4]
+        let mixed = try {
+            mixed_b.push(dxbc_core.FOURCC_SHEX, shex_stub)?
+            mixed_b.push(dxbc_core.FOURCC_DXIL, dxil_stub)?
+            mixed_b.finish()?
+        } catch { e => fail err_from_dxbc(e) }
+        assert (try ComputePipeline.create(dev, comp, ComputePipelineDesc {
+            shader: .Dxil { bytes: mixed }
+        })) is .Err(.ShaderLower { .. })
+
+        // VS supplied to ComputePipeline fails as InvalidArgument.
+        let vs = read_dxil_fixture("../crates/dxil-metal/tests/fixtures/native_graphics.vs.dxil")?
+        assert (try ComputePipeline.create(dev, comp, ComputePipelineDesc {
+            shader: .Dxil { bytes: vs }
+        })) is .Err(.InvalidArgument { .. })
     }
 }
 

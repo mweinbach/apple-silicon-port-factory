@@ -14,7 +14,8 @@ pub const HRESULT_E_OUTOFMEMORY: u32 = 0x8007_000E
 pub const HRESULT_E_INVALIDARG: u32 = 0x8007_0057
 pub const HRESULT_DXGI_ERROR_UNSUPPORTED: u32 = 0x887A_0004
 
-/// Canonical diagnostic message for raw SM 6.x DXIL inputs prior to `dxil-emit`.
+/// Legacy diagnostic message retained for source compatibility; SM 6.0-6.6
+/// CS/VS/PS DXIL inputs are now lowered via `native_dxil`.
 pub const DXIL_UNSUPPORTED_MSG: str = "SM 6.x DXIL lowering not yet wired; supply MSL or DXBC"
 
 /// Typed error returned by `d3d12_pipeline` validation, lowering, and Metal 4
@@ -137,6 +138,13 @@ priv fn err_from_native_dxbc(e: native_dxbc.DxbcLowerError) -> PipelineError {
     }
 }
 
+priv fn err_from_native_dxil(e: native_dxil.Error) -> PipelineError {
+    match e {
+        .Unsupported(msg) => .Unsupported { message: msg.clone() }
+        .Invalid(msg) => .ShaderLower { message: msg.clone() }
+    }
+}
+
 priv fn err_from_bytes(e: port_bytes.BytesError, context: str) -> PipelineError {
     match e {
         .Overflow => .Overflow { message: "$context: arithmetic overflow" }
@@ -156,9 +164,12 @@ pub enum ShaderSource {
     Msl { source: str, entry: str }
     /// Precompiled Metal library bytes and entry function name.
     Metallib { bytes: Vec<u8>, entry: str }
-    /// Signed SM 4.0 / 4.1 / 5.0 DXBC container (`SHDR`/`SHEX`), lowered via `native_dxbc`.
+    /// DXBC container: SM 4.0 / 4.1 / 5.0 (`SHDR`/`SHEX`) lowered via `native_dxbc`,
+    /// or SM 6.0-6.6 (`DXIL` without `SHDR`/`SHEX`) lowered via `native_dxil`.
     Dxbc { bytes: Vec<u8> }
-    /// SM 6.x DXIL payload (currently returns `PipelineError.Unsupported`).
+    /// DXBC-wrapped SM 6.0-6.6 DXIL container lowered via `native_dxil`.
+    /// Unported stages (HS/DS/GS/MS/AS/ray/library/node) and SM 6.7+ return
+    /// `PipelineError.Unsupported`.
     Dxil { bytes: Vec<u8> }
 }
 
@@ -203,16 +214,16 @@ pub fn ShaderSource.content_hash(src: ShaderSource) -> shader_types.Hash128 {
     k.finish()
 }
 
-/// Controls MSL compilation and `native_dxbc` lowering profile.
+/// Controls MSL compilation and `native_dxbc` / `native_dxil` lowering profile.
 @derive(Copy, Eq, Hash, Show)
 pub struct ShaderCompileOptions {
     /// `port_metal4.LANG_VERSION_*` (`0` selects MSL 4.1 when supported else 4.0).
     pub lang_version: u32 = port_metal4.LANG_VERSION_DEFAULT
-    /// `port_metal4.MATH_MODE_*` (`Strict` DXBC lowering always enforces `MATH_MODE_SAFE`).
+    /// `port_metal4.MATH_MODE_*` (`Strict` DXBC/DXIL lowering always enforces `MATH_MODE_SAFE`).
     pub math_mode: i32 = port_metal4.MATH_MODE_SAFE
     /// Enable round-toward-zero float conversion rounding when supported by the OS.
     pub round_to_zero: bool = false
-    /// Lowering profile passed to `native_dxbc.translate_with_profile`.
+    /// Lowering profile passed to `native_dxbc` and `native_dxil`.
     pub dxbc_profile: shader_types.Profile = .Strict
 }
 
@@ -331,6 +342,161 @@ priv fn default_dxbc_entry_for_stage(stage: shader_types.ShaderStage) -> str {
     }
 }
 
+/// Strict native DXBC/DXIL MSL requires safe/precise math; never weaken it silently.
+priv fn effective_native_math_mode(profile: shader_types.Profile, requested: i32) -> i32 {
+    if profile == .Strict {
+        port_metal4.MATH_MODE_SAFE
+    } else {
+        requested
+    }
+}
+
+priv fn resolve_dxil_target(requested_lang: u32) -> shader_types.MetalTarget needs { port_metal4.Metal4Ffi } {
+    let lang = resolve_lang_version(requested_lang)
+    if lang >= port_metal4.LANG_VERSION_4_1 {
+        shader_types.MetalTarget.macos(27u16, 0u16)
+    } else {
+        native_dxil.default_target()
+    }
+}
+
+priv fn lower_dxil_stage(
+    bytes: [u8],
+    expected_stage: shader_types.ShaderStage,
+    root_signature: Option<dxbc_core.RootSignatureDesc>,
+    lower_opts: shader_types.CompileOptions,
+    profile: shader_types.Profile,
+    target: shader_types.MetalTarget,
+    rtz_pack: bool,
+) -> native_dxil.Translation fails { PipelineError } {
+    if bytes.is_empty() {
+        fail .InvalidArgument { message: "${expected_stage.as_str()} DXIL bytecode is empty" }
+    }
+    let container = try { dxbc_core.Container.parse(bytes)? } catch {
+        e => fail err_from_dxbc(e)
+    }
+    // Fail fast on supported-stage mismatches (e.g. CS DXIL passed as VS) before
+    // `native_dxil` validates stage-specific `CompileOptions`. Leave unported
+    // stages (HS/DS/GS/MS/AS/ray/library/node) and containers with multiple
+    // executable parts to `native_dxil` so corrupt inputs report `ShaderLower`
+    // and valid unported stages return honest `PipelineError.Unsupported`.
+    let single_dxil = container.count_parts(dxbc_core.FOURCC_DXIL) == 1u64
+        && container.shdr().is_none()
+        && container.shex().is_none()
+    if single_dxil {
+        if container.program() is .Some(info) {
+            let actual_opt: Option<shader_types.ShaderStage> = match info.kind {
+                .Vertex => .Some(.Vertex)
+                .Pixel => .Some(.Fragment)
+                .Compute => .Some(.Compute)
+                _ => .None
+            }
+            if actual_opt is .Some(actual) && actual != expected_stage {
+                fail .InvalidArgument {
+                    message: "expected ${expected_stage.as_str()} shader, got ${info.kind.short_name()} DXIL"
+                }
+            }
+        }
+    }
+    let opts = lower_opts.clone()
+    // Honor embedded `RTS0` when no explicit root signature was provided (matching
+    // `native_dxil.CompileRequest.default_for`).
+    opts.ignore_embedded_root_signature = root_signature.is_some()
+    // `native_dxil` rejects `input_topology` on ordinary raster stages (it is only
+    // used for legacy GS/tess emulation); `graphics.blood` sets it for `native_dxbc`.
+    if !opts.geometry_tessellation_emulation {
+        opts.input_topology = .None
+    }
+    let use_rtz_pack = profile != .Strict && rtz_pack
+    let sample_mask = opts.sample_mask
+    let translation = try {
+        match root_signature {
+            .Some(rs) => {
+                // `native_dxil.translate_with_profile` omits `root_signature` and
+                // synthesizes a covering root; use `native_dxil.translate` when an
+                // explicit root signature is supplied so emitted offsets match `SlotPlan`.
+                let req = native_dxil.CompileRequest.default_for(bytes)
+                req.profile = profile
+                req.target = target.clone()
+                req.options = opts
+                req.sample_mask = sample_mask
+                req.root_signature = .Some(rs.clone())
+                req.synthesize_root_signature = false
+                req.rtz_half_pack = use_rtz_pack
+                native_dxil.translate(req)?
+            }
+            .None => {
+                if use_rtz_pack {
+                    let req = native_dxil.CompileRequest.default_for(bytes)
+                    req.profile = profile
+                    req.target = target.clone()
+                    req.options = opts
+                    req.sample_mask = sample_mask
+                    req.synthesize_root_signature = true
+                    req.rtz_half_pack = true
+                    native_dxil.translate(req)?
+                } else {
+                    native_dxil.translate_with_profile(bytes, profile, target, opts)?
+                }
+            }
+        }
+    } catch {
+        e => fail err_from_native_dxil(e)
+    }
+    if translation.stage != expected_stage {
+        fail .InvalidArgument {
+            message: "expected ${expected_stage.as_str()} shader, got ${translation.stage.as_str()} DXIL"
+        }
+    }
+    if expected_stage == .Compute
+        && translation.reflection.threadgroup_size() != .Some(translation.numthreads)
+    {
+        fail .ShaderLower {
+            message: "DXIL numthreads disagrees with lowered shader reflection"
+        }
+    }
+    translation
+}
+
+priv fn compile_dxil_stage(
+    compiler: port_metal4.Compiler,
+    bytes: [u8],
+    expected_stage: shader_types.ShaderStage,
+    root_signature: Option<dxbc_core.RootSignatureDesc>,
+    lower_opts: shader_types.CompileOptions,
+    compile_opts: ShaderCompileOptions,
+    label: str,
+) -> CompiledStage needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let target = resolve_dxil_target(compile_opts.lang_version)
+    let rtz_pack = compile_opts.round_to_zero && port_metal4.supports_rtz_fp_conversion()
+    let translation = lower_dxil_stage(
+        bytes,
+        expected_stage,
+        root_signature,
+        lower_opts,
+        compile_opts.dxbc_profile,
+        target,
+        rtz_pack,
+    )?
+    let math_mode = effective_native_math_mode(compile_opts.dxbc_profile, compile_opts.math_mode)
+    let lib = compile_msl_library(
+        compiler, label, translation.msl,
+        compile_opts.lang_version, math_mode, compile_opts.round_to_zero,
+    )?
+    let entry = if !translation.entry_name.is_empty() {
+        translation.entry_name.clone()
+    } else {
+        translation.reflection.function_name.clone()
+    }
+    CompiledStage {
+        lib
+        entry
+        reflection: .Some(translation.reflection)
+        dxbc_translation: .None
+        dxbc_decl_threadgroup: .None
+    }
+}
+
 priv fn compile_shader_stage(
     dev: port_metal4.Device,
     compiler: port_metal4.Compiler,
@@ -390,7 +556,12 @@ priv fn compile_shader_stage(
                 dxbc_decl_threadgroup: .None
             }
         }
-        .Dxil { .. } => fail .Unsupported { message: DXIL_UNSUPPORTED_MSG }
+        .Dxil { bytes } => {
+            compile_dxil_stage(
+                compiler, bytes.view_of(), expected_stage, root_signature,
+                lower_opts, compile_opts, label,
+            )?
+        }
         .Dxbc { bytes } => {
             if bytes.is_empty() {
                 fail .InvalidArgument { message: "${expected_stage.as_str()} DXBC bytecode is empty" }
@@ -400,55 +571,54 @@ priv fn compile_shader_stage(
             }
             let has_legacy = container.shdr().is_some() || container.shex().is_some()
             if !has_legacy && container.dxil().is_some() {
-                fail .Unsupported { message: DXIL_UNSUPPORTED_MSG }
-            }
-            if container.program() is .Some(info) {
-                program_kind_stage_check(info.kind, expected_stage)?
-            }
-            let decl_tg: Option<[u32; 3]> = if expected_stage == .Compute {
-                let decls = try { container.legacy_declarations()? } catch {
-                    e => fail err_from_dxbc(e)
+                compile_dxil_stage(
+                    compiler, bytes.view_of(), expected_stage, root_signature,
+                    lower_opts, compile_opts, label,
+                )?
+            } else {
+                if container.program() is .Some(info) {
+                    program_kind_stage_check(info.kind, expected_stage)?
                 }
-                decls.threadgroup_size
-            } else {
-                .None
-            }
-            let opts = lower_opts.clone()
-            if opts.metal_function_name.is_none() {
-                opts.metal_function_name = .Some(default_dxbc_entry_for_stage(expected_stage))
-            }
-            let req = native_dxbc.CompileRequest {
-                dxil: bytes.view_of()
-                entry_point: .None
-                expected_stage: .Some(expected_stage)
-                root_signature: root_signature.clone()
-                local_root_signature: .None
-                options: opts
-            }
-            let rtz_pack = compile_opts.round_to_zero && port_metal4.supports_rtz_fp_conversion()
-            let translation = try {
-                native_dxbc.translate_with_profile(req, compile_opts.dxbc_profile, rtz_pack)?
-            } catch {
-                e => fail err_from_native_dxbc(e)
-            }
-            // `native_dxbc` strict MSL requires safe/precise math; never weaken it silently.
-            let math_mode = if compile_opts.dxbc_profile == .Strict {
-                port_metal4.MATH_MODE_SAFE
-            } else {
-                compile_opts.math_mode
-            }
-            let lib = compile_msl_library(
-                compiler, label, translation.msl,
-                compile_opts.lang_version, math_mode, compile_opts.round_to_zero,
-            )?
-            let entry = translation.reflection.function_name.clone()
-            let refl = translation.reflection.clone()
-            CompiledStage {
-                lib
-                entry
-                reflection: .Some(refl)
-                dxbc_translation: .Some(translation)
-                dxbc_decl_threadgroup: decl_tg
+                let decl_tg: Option<[u32; 3]> = if expected_stage == .Compute {
+                    let decls = try { container.legacy_declarations()? } catch {
+                        e => fail err_from_dxbc(e)
+                    }
+                    decls.threadgroup_size
+                } else {
+                    .None
+                }
+                let opts = lower_opts.clone()
+                if opts.metal_function_name.is_none() {
+                    opts.metal_function_name = .Some(default_dxbc_entry_for_stage(expected_stage))
+                }
+                let req = native_dxbc.CompileRequest {
+                    dxil: bytes.view_of()
+                    entry_point: .None
+                    expected_stage: .Some(expected_stage)
+                    root_signature: root_signature.clone()
+                    local_root_signature: .None
+                    options: opts
+                }
+                let rtz_pack = compile_opts.round_to_zero && port_metal4.supports_rtz_fp_conversion()
+                let translation = try {
+                    native_dxbc.translate_with_profile(req, compile_opts.dxbc_profile, rtz_pack)?
+                } catch {
+                    e => fail err_from_native_dxbc(e)
+                }
+                let math_mode = effective_native_math_mode(compile_opts.dxbc_profile, compile_opts.math_mode)
+                let lib = compile_msl_library(
+                    compiler, label, translation.msl,
+                    compile_opts.lang_version, math_mode, compile_opts.round_to_zero,
+                )?
+                let entry = translation.reflection.function_name.clone()
+                let refl = translation.reflection.clone()
+                CompiledStage {
+                    lib
+                    entry
+                    reflection: .Some(refl)
+                    dxbc_translation: .Some(translation)
+                    dxbc_decl_threadgroup: decl_tg
+                }
             }
         }
     }
