@@ -1,7 +1,13 @@
-/// Vulkan 1.0-1.3 query pools (`VkQueryPool`) backed by Metal 4 visibility-result
-/// buffers (`Occlusion`) and honest `ExtError.UnsupportedBridge` rejections for query
-/// types whose `port_metal4` selectors (`MTL4CounterHeap`, `MTLCommonCounterSetStatistic`,
-/// transform-feedback counters, acceleration-structure size queries) are absent.
+/// Vulkan 1.0-1.3 query pools (`VkQueryPool`) backed by:
+/// - `Occlusion`: Metal 4 chunked visibility-result buffers (32,768 entries / chunk).
+/// - `Timestamp`: live `port_metal4` v3 `CounterHeap`s (4,096 entries / chunk) with
+///   `write_timestamp`, `resolve_counter_heap` / `resolve_range_cpu`, and
+///   `invalidate_range` (for `VK_EXT_host_query_reset`).
+/// - `AccelerationStructureCompactedSize`: shared resident `u64` result buffers
+///   populated by `ComputeEncoder.write_compacted_acceleration_structure_size`.
+/// - `PipelineStatistics`, `TransformFeedbackStream`, and
+///   `AccelerationStructureSerializationSize`: honest `ExtError.UnsupportedBridge`
+///   (`MTL4CounterHeapType` only defines `Invalid` and `Timestamp`).
 ///
 /// Follows Vulkan 1.3 specification strictly:
 /// - Overflow-safe `first_query + query_count <= count` checks.
@@ -114,14 +120,35 @@ pub struct QueryPoolObj {
     pub query_type: VkQueryType
     pub count: u32
     pub pipeline_statistics: u32
-    /// Chunked shared, resident `MTLBuffer`s (`u64` per entry, `<= 32_768` entries/chunk).
+    /// Chunked shared, resident `MTLBuffer`s (`u64` per entry; `<= 32_768` for
+    /// occlusion / AS compacted size, `<= 4_096` resolved shadow for timestamps).
     pub vis_chunks: Vec<port_metal4.Buffer>
+    /// Chunked `MTL4CounterHeap`s for `Timestamp` pools (`<= 4_096` entries/chunk;
+    /// empty for non-timestamp pools; NOT added to residency sets).
+    pub counter_heaps: Vec<port_metal4.CounterHeap> = []
     /// Shared, resident `count * 8` byte buffer (`0` = unavailable, `1` = available).
     pub availability: port_metal4.Buffer
     /// Tracked host-side/recording-side query state machine (`len == count`).
     pub states: Vec<QueryState>
     /// Retained latest queue timeline `(event, seq)` for `VK_QUERY_RESULT_WAIT_BIT`.
     pub last_submit: Option<QuerySubmitRef>
+}
+
+/// Location of one timestamp query slot inside its `MTL4CounterHeap` chunk.
+@derive(Copy, Eq)
+pub struct TimestampChunkSlot {
+    pub chunk_index: u32
+    pub counter_heap: port_metal4.CounterHeap
+    pub resolved_buffer: port_metal4.Buffer
+    pub local_index: u32
+    pub byte_offset: u64
+}
+
+priv fn query_pool_chunk_entries(qt: VkQueryType) -> u32 {
+    match qt {
+        .Timestamp => MAX_COUNTER_HEAP_ENTRIES
+        _ => MAX_VIS_CHUNK_ENTRIES
+    }
 }
 
 /// Location of one occlusion query slot inside its 256 KiB visibility chunk.
@@ -139,6 +166,12 @@ priv fn release_query_pool_obj(
 ) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
     if qp.last_submit is .Some(sr) {
         metal_core.sync.SharedEvent.close(move sr.timeline)
+    }
+    for i in 0u64..qp.counter_heaps.len() {
+        let h = qp.counter_heaps[i].handle()
+        if !h.is_null() {
+            port_metal4.release(h)
+        }
     }
     for i in 0u64..qp.vis_chunks.len() {
         let h = qp.vis_chunks[i].handle()
@@ -235,10 +268,54 @@ pub fn occlusion_chunk_coords(query: u32) -> (u32, u32, u64) {
     (idx, local, local.to_u64() * 8)
 }
 
+/// Resolve `(chunk_index, counter_heap, resolved_buffer, local_index, byte_offset)`
+/// for timestamp query `query`.
+pub fn vk_query_pool_timestamp_chunk(
+    ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+    query_pool: vulkan_types.VkQueryPool,
+    query: u32,
+) -> TimestampChunkSlot fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    let _ = try { ext.query_pools.validate(query_pool.raw)? } catch { e => fail .Vk(e) }
+    let .Some(qp) = ext.query_pools.get_view(query_pool.raw) else { fail .Vk(.InvalidHandle) }
+    if qp.query_type != .Timestamp {
+        fail .Vk(.InvalidArgument)
+    }
+    if query >= qp.count {
+        fail .Vk(.InvalidArgument)
+    }
+    let idx = query / MAX_COUNTER_HEAP_ENTRIES
+    let local = query % MAX_COUNTER_HEAP_ENTRIES
+    TimestampChunkSlot {
+        chunk_index: idx
+        counter_heap: qp.counter_heaps[idx.to_u64()]
+        resolved_buffer: qp.vis_chunks[idx.to_u64()]
+        local_index: local
+        byte_offset: local.to_u64() * 8
+    }
+}
+
+priv fn cleanup_partial_query_allocs(
+    mtl: metal_core.device.Device,
+    chunks: [port_metal4.Buffer],
+    heaps: [port_metal4.CounterHeap],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    for i in 0u64..heaps.len() {
+        port_metal4.release(heaps[i].handle())
+    }
+    for i in 0u64..chunks.len() {
+        mtl.remove_resident(chunks[i].handle())
+        port_metal4.release(chunks[i].handle())
+    }
+}
+
 /// Create a `VkQueryPool` from a typed `QueryPoolCreateInfo`.
 ///
 /// `Occlusion` is backed by chunked 256 KiB shared/resident Metal 4 visibility-result
-/// buffers and a shared availability buffer. Unbacked query types return honest
+/// buffers; `Timestamp` is backed by chunked `port_metal4` v3 `CounterHeap`s (4,096
+/// entries/chunk) plus matching resolved shadow buffers; `AccelerationStructureCompactedSize`
+/// is backed by shared/resident `u64` result buffers. Unbacked query types return honest
 /// `ExtError.UnsupportedBridge("port_metal4::<exact_missing_op>")`.
 pub fn vk_create_query_pool(
     mut ext: VulkanExtState,
@@ -249,28 +326,37 @@ pub fn vk_create_query_pool(
     if info.flags != 0 || info.query_count == 0 {
         fail .Vk(.InvalidArgument)
     }
-    match info.query_type {
-        .Occlusion => {}
-        .Timestamp => fail .UnsupportedBridge(SEL_COUNTER_HEAP_NEW)
+    let chunk_lbl = match info.query_type {
+        .Occlusion => "vk-query-vis"
+        .Timestamp => "vk-query-ts-res"
+        .AccelerationStructureCompactedSize => "vk-query-as-compact"
         .PipelineStatistics => fail .UnsupportedBridge(SEL_COUNTER_SET_STATISTICS)
         .TransformFeedbackStream => fail .UnsupportedBridge(SEL_TRANSFORM_FEEDBACK_QUERY)
-        .AccelerationStructureCompactedSize => fail .UnsupportedBridge(SEL_WRITE_AS_COMPACTED_SIZE)
         .AccelerationStructureSerializationSize => fail .UnsupportedBridge(SEL_WRITE_AS_SERIALIZED_SIZE)
     }
 
+    let chunk_cap = query_pool_chunk_entries(info.query_type)
+    let is_ts = info.query_type == .Timestamp
     let chunks: Vec<port_metal4.Buffer> = []
+    let heaps: Vec<port_metal4.CounterHeap> = []
     let rem = info.query_count
     while rem > 0 {
-        let take = std.num.min(rem, MAX_VIS_CHUNK_ENTRIES)
+        let take = std.num.min(rem, chunk_cap)
+        if is_ts {
+            match (try port_metal4.CounterHeap.new(dev.mtl.dev, port_metal4.COUNTER_HEAP_TYPE_TIMESTAMP, take, "vk-query-ts")) {
+                .Ok(ch) => heaps.push(ch)
+                .Err(e) => {
+                    cleanup_partial_query_allocs(dev.mtl, chunks.view_of(), heaps.view_of())
+                    fail .Metal(e)
+                }
+            }
+        }
         let bytes = checked_mul_u64(take.to_u64(), 8)?
-        let res = try alloc_zeroed_shared_buffer(dev.mtl, bytes, "vk-query-vis")
+        let res = try alloc_zeroed_shared_buffer(dev.mtl, bytes, chunk_lbl)
         match res {
             .Ok(b) => chunks.push(b)
             .Err(e) => {
-                for i in 0u64..chunks.len() {
-                    dev.mtl.remove_resident(chunks[i].handle())
-                    port_metal4.release(chunks[i].handle())
-                }
+                cleanup_partial_query_allocs(dev.mtl, chunks.view_of(), heaps.view_of())
                 fail e
             }
         }
@@ -280,10 +366,7 @@ pub fn vk_create_query_pool(
     let avail = match (try alloc_zeroed_shared_buffer(dev.mtl, avail_bytes, "vk-query-avail")) {
         .Ok(b) => b
         .Err(e) => {
-            for i in 0u64..chunks.len() {
-                dev.mtl.remove_resident(chunks[i].handle())
-                port_metal4.release(chunks[i].handle())
-            }
+            cleanup_partial_query_allocs(dev.mtl, chunks.view_of(), heaps.view_of())
             fail e
         }
     }
@@ -292,15 +375,19 @@ pub fn vk_create_query_pool(
         states.push(.Uninitialized)
     }
     let obj = QueryPoolObj {
-        query_type: .Occlusion
+        query_type: info.query_type
         count: info.query_count
         pipeline_statistics: 0
         vis_chunks: move chunks
+        counter_heaps: move heaps
         availability: avail
         states: move states
         last_submit: .None
     }
-    let raw = try { ext.query_pools.insert(move obj)? } catch { e => fail .Vk(e) }
+    let raw = match (try ext.query_pools.insert(move obj)) {
+        .Ok(r) => r
+        .Err(e) => fail .Vk(e)
+    }
     vulkan_types.VkQueryPool { raw }
 }
 
@@ -388,7 +475,12 @@ pub fn vk_reset_query_pool(
     query_count: u32,
 ) needs { port_metal4.Metal4Ffi } fails { ExtError } {
     ensure_state_device(ext, dev)?
-    let (avail_buf, end, chunks_to_zero): (port_metal4.Buffer, u32, Vec<(port_metal4.Buffer, u64, u64)>) = {
+    let (avail_buf, end, chunks_to_zero, heaps_to_invalidate): (
+        port_metal4.Buffer,
+        u32,
+        Vec<(port_metal4.Buffer, u64, u64)>,
+        Vec<(port_metal4.CounterHeap, u32, u32)>,
+    ) = {
         let _ = try { ext.query_pools.validate(query_pool.raw)? } catch { e => fail .Vk(e) }
         let .Some(qp) = ext.query_pools.get_view(query_pool.raw) else { fail .Vk(.InvalidHandle) }
         let e = check_query_range(qp.count, first_query, query_count)?
@@ -397,16 +489,22 @@ pub fn vk_reset_query_pool(
                 fail .InvalidQueryState { message: "cannot host-reset an active query" }
             }
         }
+        let chunk_cap = query_pool_chunk_entries(qp.query_type)
+        let is_ts = qp.query_type == .Timestamp
         let spans: Vec<(port_metal4.Buffer, u64, u64)> = []
+        let hspans: Vec<(port_metal4.CounterHeap, u32, u32)> = []
         let q = first_query
         while q < e {
-            let idx = q / MAX_VIS_CHUNK_ENTRIES
-            let local = q % MAX_VIS_CHUNK_ENTRIES
-            let take = std.num.min(e - q, MAX_VIS_CHUNK_ENTRIES - local)
+            let idx = q / chunk_cap
+            let local = q % chunk_cap
+            let take = std.num.min(e - q, chunk_cap - local)
             spans.push((qp.vis_chunks[idx.to_u64()], local.to_u64() * 8, take.to_u64() * 8))
+            if is_ts {
+                hspans.push((qp.counter_heaps[idx.to_u64()], local, take))
+            }
             q += take
         }
-        (qp.availability, e, move spans)
+        (qp.availability, e, move spans, move hspans)
     }
     if query_count == 0 {
         return
@@ -415,6 +513,10 @@ pub fn vk_reset_query_pool(
     for i in 0u64..chunks_to_zero.len() {
         let (buf, off, len) = chunks_to_zero[i]
         zero_shared_buffer_range(buf, off, len)?
+    }
+    for i in 0u64..heaps_to_invalidate.len() {
+        let (ch, local, take) = heaps_to_invalidate[i]
+        try { ch.invalidate_range(local, take)? } catch { e => fail .Metal(e) }
     }
     let _ = ext.query_pools.with_mut(query_pool.raw) { mut qp =>
         for q in first_query..end {
@@ -541,6 +643,9 @@ pub fn vk_cmd_begin_query(
     {
         let _ = try { ext.query_pools.validate(query_pool.raw)? } catch { e => fail .Vk(e) }
         let .Some(qp) = ext.query_pools.get_view(query_pool.raw) else { fail .Vk(.InvalidHandle) }
+        if qp.query_type != .Occlusion {
+            fail .Vk(.InvalidArgument)
+        }
         if query >= qp.count {
             fail .Vk(.InvalidArgument)
         }
@@ -591,6 +696,9 @@ pub fn vk_cmd_end_query(
     {
         let _ = try { ext.query_pools.validate(query_pool.raw)? } catch { e => fail .Vk(e) }
         let .Some(qp) = ext.query_pools.get_view(query_pool.raw) else { fail .Vk(.InvalidHandle) }
+        if qp.query_type != .Occlusion {
+            fail .Vk(.InvalidArgument)
+        }
         if query >= qp.count {
             fail .Vk(.InvalidArgument)
         }
@@ -657,14 +765,31 @@ pub fn vk_cmd_write_timestamp(
             fail .Vk(.InvalidArgument)
         }
     }
-    fail .UnsupportedBridge(SEL_CB_WRITE_TIMESTAMP)
+    fail .InvalidQueryState {
+        message: "vk_cmd_write_timestamp requires mut VulkanExtState; call vk_cmd_write_timestamp_ext instead"
+    }
 }
 
-/// Record Vulkan 1.3 `vkCmdWriteTimestamp2` onto `cb`.
-///
-/// Validates device, command buffer recording state, single stage bit (or `NONE`), and
-/// live pool type before returning honest
-/// `ExtError.UnsupportedBridge("port_metal4::cb_write_timestamp_into_heap")`.
+/// Live `vkCmdWriteTimestamp` onto `cb` (`port_metal4` v3 `CounterHeap`).
+pub fn vk_cmd_write_timestamp_ext(
+    mut ext: VulkanExtState,
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    pipeline_stage: u32,
+    query_pool: vulkan_types.VkQueryPool,
+    query: u32,
+) fails { ExtError } {
+    if std.u32.popcount(pipeline_stage) != 1 {
+        ensure_state_device(ext, dev)?
+        ensure_pipeline_device(pstate, dev)?
+        fail .Vk(.InvalidArgument)
+    }
+    vk_cmd_write_timestamp2_ext(mut ext, pstate, dev, cb, pipeline_stage.to_u64(), query_pool, query)?
+}
+
+/// Legacy immutable-state `vkCmdWriteTimestamp2` stub kept for signature/effect
+/// compatibility; call `vk_cmd_write_timestamp2_ext` with `mut VulkanExtState`.
 pub fn vk_cmd_write_timestamp2(
     ext: VulkanExtState,
     pstate: vulkan_pipeline.VulkanPipelineState,
@@ -697,7 +822,98 @@ pub fn vk_cmd_write_timestamp2(
             fail .Vk(.InvalidArgument)
         }
     }
-    fail .UnsupportedBridge(SEL_CB_WRITE_TIMESTAMP)
+    fail .InvalidQueryState {
+        message: "vk_cmd_write_timestamp2 requires mut VulkanExtState; call vk_cmd_write_timestamp2_ext instead"
+    }
+}
+
+/// Live Vulkan 1.3 `vkCmdWriteTimestamp2` onto `cb` (`port_metal4` v3 `CounterHeap`).
+pub fn vk_cmd_write_timestamp2_ext(
+    mut ext: VulkanExtState,
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    stage: u64,
+    query_pool: vulkan_types.VkQueryPool,
+    query: u32,
+) fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    ensure_pipeline_device(pstate, dev)?
+    let (cb_st, cmd_len) = {
+        let obj = try { pstate.command_buffers.get_checked_view(cb.raw)? } catch { e => fail .Vk(e) }
+        (obj.state, obj.commands.len())
+    }
+    if cb_st != .Recording {
+        fail .Vk(.InvalidArgument)
+    }
+    if std.u64.popcount(stage) > 1 {
+        fail .Vk(.InvalidArgument)
+    }
+    {
+        let _ = try { ext.query_pools.validate(query_pool.raw)? } catch { e => fail .Vk(e) }
+        let .Some(qp) = ext.query_pools.get_view(query_pool.raw) else { fail .Vk(.InvalidHandle) }
+        if qp.query_type != .Timestamp {
+            fail .Vk(.InvalidArgument)
+        }
+        if query >= qp.count {
+            fail .Vk(.InvalidArgument)
+        }
+        if qp.states[query.to_u64()] != .Reset {
+            fail .InvalidQueryState { message: "timestamp query must be in Reset state before vkCmdWriteTimestamp" }
+        }
+    }
+    let _ = ext.query_pools.with_mut(query_pool.raw) { mut qp =>
+        qp.states[query.to_u64()] = .Ended
+    }
+    let st = take_or_init_cb_state(mut ext, cb.raw, cmd_len)
+    st.last_cmd_len = cmd_len
+    note_touched_pool(mut st, query_pool.raw)
+    st.cmds.push(AnchoredExtCmd {
+        at_index: cmd_len
+        cmd: .WriteTimestamp { pool: query_pool, query, stage }
+    })
+    ext.cb_states.insert(cb.raw, move st)
+}
+
+/// Direct `port_metal4` v3 helper: resolve `[first_query, first_query + query_count)`
+/// of a `Timestamp` `VkQueryPool` on the CPU via `CounterHeap.resolve_range_cpu`
+/// after GPU completion.
+pub fn vk_resolve_timestamp_pool_cpu(
+    ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+    query_pool: vulkan_types.VkQueryPool,
+    first_query: u32,
+    query_count: u32,
+) -> Vec<u64> needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    let spans: Vec<(port_metal4.CounterHeap, u32, u32)> = {
+        let _ = try { ext.query_pools.validate(query_pool.raw)? } catch { e => fail .Vk(e) }
+        let .Some(qp) = ext.query_pools.get_view(query_pool.raw) else { fail .Vk(.InvalidHandle) }
+        if qp.query_type != .Timestamp {
+            fail .Vk(.InvalidArgument)
+        }
+        let end = check_query_range(qp.count, first_query, query_count)?
+        let s: Vec<(port_metal4.CounterHeap, u32, u32)> = []
+        let q = first_query
+        while q < end {
+            let idx = q / MAX_COUNTER_HEAP_ENTRIES
+            let local = q % MAX_COUNTER_HEAP_ENTRIES
+            let take = std.num.min(end - q, MAX_COUNTER_HEAP_ENTRIES - local)
+            s.push((qp.counter_heaps[idx.to_u64()], local, take))
+            q += take
+        }
+        move s
+    }
+    let out: Vec<u64> = Vec.with_capacity(query_count.to_u64())
+    let buf: [u8; 8] = [0; 8]
+    for i in 0u64..spans.len() {
+        let (ch, local, take) = spans[i]
+        for k in 0u32..take {
+            let _ = try { ch.resolve_range_cpu(local + k, 1u32, mut buf)? } catch { e => fail .Metal(e) }
+            out.push(std.bytes.load_u64_le(buf, 0u64))
+        }
+    }
+    out
 }
 
 /// Record `vkCmdCopyQueryPoolResults` onto `cb` (must be recording outside a render pass).
@@ -787,26 +1003,34 @@ pub fn vk_get_query_pool_results(
 ) -> vulkan_types.VkResult needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtError } {
     ensure_state_device(ext, dev)?
     let (_, span) = validate_query_result_layout(query_count, stride, flags)?
-    let (avail_buf, last_sub, vis_reads): (
+    let (is_ts, avail_buf, last_sub, vis_reads, ts_reads): (
+        bool,
         port_metal4.Buffer,
         Option<QuerySubmitRef>,
         Vec<(port_metal4.Buffer, u64)>,
+        Vec<(port_metal4.CounterHeap, u32)>,
     ) = {
         let _ = try { ext.query_pools.validate(query_pool.raw)? } catch { e => fail .Vk(e) }
         let .Some(qp) = ext.query_pools.get_view(query_pool.raw) else { fail .Vk(.InvalidHandle) }
         let _ = check_query_range(qp.count, first_query, query_count)?
+        let chunk_cap = query_pool_chunk_entries(qp.query_type)
+        let ts_pool = qp.query_type == .Timestamp
         let reads: Vec<(port_metal4.Buffer, u64)> = Vec.with_capacity(query_count.to_u64())
+        let hreads: Vec<(port_metal4.CounterHeap, u32)> = []
         for i in 0u32..query_count {
             let q = first_query + i
-            let idx = q / MAX_VIS_CHUNK_ENTRIES
-            let local = q % MAX_VIS_CHUNK_ENTRIES
+            let idx = q / chunk_cap
+            let local = q % chunk_cap
             reads.push((qp.vis_chunks[idx.to_u64()], local.to_u64() * 8))
+            if ts_pool {
+                hreads.push((qp.counter_heaps[idx.to_u64()], local))
+            }
         }
         let ls: Option<QuerySubmitRef> = match qp.last_submit {
             .Some(sr) => .Some(QuerySubmitRef { timeline: sr.timeline.share(), seq: sr.seq })
             .None => .None
         }
-        (qp.availability, ls, move reads)
+        (ts_pool, qp.availability, ls, move reads, move hreads)
     }
     defer {
         if last_sub is .Some(sr) {
@@ -845,11 +1069,21 @@ pub fn vk_get_query_pool_results(
         let ready = avail != 0
         let out_off = i.to_u64() * stride
         if ready || partial {
-            let (vbuf, voff) = vis_reads[i.to_u64()]
-            if (try vbuf.read(voff, mut tmp)) is .Err(e) {
-                fail .Metal(e)
+            let val = if is_ts {
+                if ready {
+                    let (ch, local) = ts_reads[i.to_u64()]
+                    let _ = try { ch.resolve_range_cpu(local, 1u32, mut tmp)? } catch { e => fail .Metal(e) }
+                    std.bytes.load_u64_le(tmp, 0)
+                } else {
+                    0u64
+                }
+            } else {
+                let (vbuf, voff) = vis_reads[i.to_u64()]
+                if (try vbuf.read(voff, mut tmp)) is .Err(e) {
+                    fail .Metal(e)
+                }
+                std.bytes.load_u64_le(tmp, 0)
             }
-            let val = std.bytes.load_u64_le(tmp, 0)
             if is_64 {
                 std.bytes.store_u64_le_slice(mut dst, out_off, val)
             } else {

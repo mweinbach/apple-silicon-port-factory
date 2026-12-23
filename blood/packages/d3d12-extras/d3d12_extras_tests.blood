@@ -238,24 +238,42 @@ test "abi sizes error hresults and bridge selector inventory" {
     assert (ExtrasError.InvalidCall { message: "x" }).to_hresult() == DXGI_ERROR_INVALID_CALL
     assert (ExtrasError.Unsupported { message: "x" }).to_hresult() == DXGI_ERROR_UNSUPPORTED
 
-    assert !supports_native_indirect()
-    assert !supports_indirect_command_buffers()
+    assert supports_native_indirect()
+    assert supports_indirect_command_buffers()
     assert (try create_indirect_command_buffer(0u32)) is .Err(.InvalidArg { .. })
-    assert is_bridge_err(try create_indirect_command_buffer(8u32), BRIDGE_ICB_NEW)
+    assert (try create_indirect_command_buffer(8u32)) is .Err(.InvalidCall { .. })
 
     let inv = bridge_selector_inventory()
     let seen: Set<str> = Set.new()
     let live_n: u64 = 0u64
     let miss_n: u64 = 0u64
+    let saw_dispatch_rays_note = false
     for i in 0u64..inv.len() {
         assert seen.insert(inv[i].selector.clone())
+        if inv[i].selector == BRIDGE_DISPATCH_RAYS {
+            assert inv[i].status == .Live
+            assert find_substr(inv[i].detail, "dispatchThreads").is_some()
+            saw_dispatch_rays_note = true
+        }
         match inv[i].status {
             .Live => live_n += 1u64
             .UnsupportedBridge => miss_n += 1u64
         }
     }
-    assert live_n >= 10u64
-    assert miss_n >= 20u64
+    assert saw_dispatch_rays_note
+    assert inv.len() == 51u64
+    assert live_n == 49u64
+    assert miss_n == 2u64
+    let sum = bridge_inventory_summary()
+    assert sum.total == 51u32
+    assert sum.live == 49u32
+    assert sum.unsupported_bridge == 2u32
+    assert sum.port_metal4_v3_total == 36u32
+    assert sum.port_metal4_v3_live == 35u32
+    assert sum.port_metal4_v3_unsupported == 1u32
+    assert sum.sibling_cmdlist_unsupported == 1u32
+    let gaps = remaining_bridge_gaps()
+    assert gaps.len() == 2u64
 }
 
 // ---------------------------------------------------------------------------
@@ -557,13 +575,13 @@ kernel void cs_indirect_fill(constant Root &r [[buffer(2)]], uint tid [[thread_p
         let alloc = try { rt.create_command_allocator(dev, .Compute)? } catch { e => fail err_from_cmd(e) }
         let cmd = try { rt.create_command_list(dev, .Compute, alloc, .None)? } catch { e => fail err_from_cmd(e) }
 
-        // Check unaligned offset, private buffer, and unsupported terminal errors.
+        // Check unaligned offset, private buffer, and unsupported cmdlist terminal errors.
         assert (try execute_indirect(mut rt, dev, psos, cmd, sig, 1u32, args_id, 2u64, .None)) is .Err(.InvalidArg { .. })
-        assert is_bridge_err(try execute_indirect(mut rt, dev, psos, cmd, sig, 1u32, priv_args_id, 0u64, .None), BRIDGE_DISPATCH_INDIRECT)
+        assert is_bridge_err(try execute_indirect(mut rt, dev, psos, cmd, sig, 1u32, priv_args_id, 0u64, .None), BRIDGE_CMDLIST_DISPATCH_INDIRECT)
         let sig_mesh = CommandSignature.validate(CommandSignatureDesc { byte_stride: 12u32, arguments: [IndirectArgumentDesc.of(.DispatchMesh)] })?
-        assert is_bridge_err(try execute_indirect(mut rt, dev, psos, cmd, sig_mesh, 1u32, args_id, 0u64, .None), BRIDGE_DRAW_MESH)
+        assert is_bridge_err(try execute_indirect(mut rt, dev, psos, cmd, sig_mesh, 1u32, args_id, 0u64, .None), BRIDGE_CMDLIST_DRAW_MESH)
         let sig_rays = CommandSignature.validate(CommandSignatureDesc { byte_stride: 104u32, arguments: [IndirectArgumentDesc.of(.DispatchRays)] })?
-        assert is_bridge_err(try execute_indirect(mut rt, dev, psos, cmd, sig_rays, 1u32, args_id, 0u64, .None), BRIDGE_DISPATCH_RAYS)
+        assert is_bridge_err(try execute_indirect(mut rt, dev, psos, cmd, sig_rays, 1u32, args_id, 0u64, .None), BRIDGE_CMDLIST_DISPATCH_RAYS)
 
         try {
             rt.copy_buffer_region(dev, cmd, uav_id, 0u64, zero_up, 0u64, 64u64)?
@@ -833,11 +851,15 @@ test "live metal4 occlusion queries and honest unbacked query types" {
         let freq = timestamp_frequency(dev)?
         assert freq > 0u64
 
-        assert qh.is_gpu_backed()
-        assert !th.is_gpu_backed() && th.missing_bridge_op() == .Some(BRIDGE_COUNTER_HEAP_NEW)
+        assert qh.is_gpu_backed() && qh.backing() == .VisibilityBuffers
+        assert th.is_gpu_backed() && th.backing() == .CounterHeap && th.missing_bridge_op().is_none()
         assert !ph.is_gpu_backed() && ph.missing_bridge_op() == .Some(BRIDGE_PIPELINE_STATISTICS)
-        assert is_bridge_err(try QueryHeap.create_strict(mut dev, QueryHeapDesc { heap_type: .Timestamp, count: 2u32 }, "strict-ts"), BRIDGE_COUNTER_HEAP_NEW)
+        let strict_ts = QueryHeap.create_strict(mut dev, QueryHeapDesc { heap_type: .CopyQueueTimestamp, count: 2u32 }, "strict-ts")?
+        strict_ts.destroy(mut dev)
         assert is_bridge_err(try QueryHeap.create_strict(mut dev, QueryHeapDesc { heap_type: .PipelineStatistics, count: 2u32 }, "strict-ps"), BRIDGE_PIPELINE_STATISTICS)
+        assert is_bridge_err(try QueryHeap.create_strict(mut dev, QueryHeapDesc { heap_type: .PipelineStatistics1, count: 2u32 }, "strict-ps1"), BRIDGE_PIPELINE_STATISTICS)
+        assert is_bridge_err(try QueryHeapType.from_raw(QUERY_HEAP_TYPE_SO_STATISTICS), BRIDGE_STREAM_OUTPUT_STATISTICS)
+        assert is_bridge_err(try QueryType.from_raw(QUERY_TYPE_SO_STATISTICS_STREAM0), BRIDGE_STREAM_OUTPUT_STATISTICS)
 
         // Build a minimal vertex-ID render pipeline (no vertex buffer needed).
         let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
@@ -945,8 +967,8 @@ fragment float4 ps_vis() { return float4(1.0); }
         let dst2 = mk_readback_buf(mut dev, 16u64, "extras-vis-dst2")?
 
         assert is_bridge_err(try begin_query(qh, rt, dcmd, .Occlusion, 0u32), BRIDGE_CMDLIST_VISIBILITY_BUF)
-        assert is_bridge_err(try end_query(th, rt, dcmd, .Timestamp, 0u32), BRIDGE_WRITE_TIMESTAMP)
-        assert is_bridge_err(try resolve_query_data(th, mut rt, dev, dcmd, .Timestamp, 0u32, 2u32, dst2, 0u64), BRIDGE_RESOLVE_COUNTER_HEAP)
+        assert is_bridge_err(try end_query(th, rt, dcmd, .Timestamp, 0u32), BRIDGE_CMDLIST_WRITE_TIMESTAMP)
+        assert is_bridge_err(try resolve_query_data(th, mut rt, dev, dcmd, .Timestamp, 0u32, 2u32, dst2, 0u64), BRIDGE_CMDLIST_RESOLVE_COUNTER_HEAP)
         assert is_bridge_err(try begin_query(ph, rt, dcmd, .PipelineStatistics, 0u32), BRIDGE_PIPELINE_STATISTICS)
         assert (try resolve_query_data(th, mut rt, dev, dcmd, .Timestamp, 0u32, 1u32, dst2, 4u64)) is .Err(.InvalidArg { .. })
 
@@ -1198,8 +1220,8 @@ test "dxr instance desc exact 64 byte bitfields and sbt layout" {
         }
     }
     let blas_in = RaytracingBuildInputs.BottomLevel { flags: RT_BUILD_FLAG_PREFER_FAST_TRACE, geometries: [tri] }
-    assert is_bridge_err(try get_raytracing_prebuild_info(blas_in), BRIDGE_AS_SIZES)
-    assert is_bridge_err(try build_raytracing_acceleration_structure(RaytracingBuildDesc { dest_va: 0x1000u64, inputs: blas_in.clone(), scratch_va: 0x2000u64 }), BRIDGE_BUILD_AS)
+    assert (try get_raytracing_prebuild_info(blas_in)) is .Err(.InvalidCall { .. })
+    assert (try build_raytracing_acceleration_structure(RaytracingBuildDesc { dest_va: 0x1000u64, inputs: blas_in.clone(), scratch_va: 0x2000u64 })) is .Err(.InvalidCall { .. })
     assert (try build_raytracing_acceleration_structure(RaytracingBuildDesc { dest_va: 0x1080u64, inputs: blas_in, scratch_va: 0x2000u64 })) is .Err(.InvalidArg { .. })
     assert (try validate_rt_build_flags(RT_BUILD_FLAG_PREFER_FAST_TRACE | RT_BUILD_FLAG_PREFER_FAST_BUILD)) is .Err(.InvalidArg { .. })
     assert (try validate_rt_build_flags(RT_BUILD_FLAG_PERFORM_UPDATE)) is .Err(.InvalidArg { .. })
@@ -1223,8 +1245,8 @@ test "dxr instance desc exact 64 byte bitfields and sbt layout" {
     assert sbt.callable_size == 0u64 && sbt.total_size == 320u64
 
     let dr = sbt.to_dispatch_rays(0x1000u64, 16u32, 16u32, 1u32)?
-    assert is_bridge_err(try dispatch_rays(dr), BRIDGE_DISPATCH_RAYS)
-    assert is_bridge_err(try supports_raytracing(), BRIDGE_SUPPORTS_RAYTRACING)
+    assert (try dispatch_rays(dr)) is .Err(.InvalidCall { .. })
+    assert (try supports_raytracing()) is .Err(.InvalidCall { .. })
     assert (try sbt.to_dispatch_rays(0x1020u64, 1u32, 1u32, 1u32)) is .Err(.InvalidArg { .. })
     assert (try validate_shader_table("bad_stride", ShaderTableRange { start_address: 0x1000u64, size_in_bytes: 48u64, stride_in_bytes: 48u64 })) is .Err(.InvalidArg { .. })
     validate_shader_table("single_zero_stride", ShaderTableRange { start_address: 0x1000u64, size_in_bytes: 32u64, stride_in_bytes: 0u64 })?
@@ -1248,7 +1270,7 @@ test "mesh pipeline and metalfx descriptor validation and live spatial probe" {
         dsv_format: 40u32 // DXGI_FORMAT_D32_FLOAT
         sample_count: 1u32
     }
-    assert is_bridge_err(try create_mesh_pipeline(ok_mesh), BRIDGE_MESH_PSO_NEW)
+    assert (try create_mesh_pipeline(ok_mesh)) is .Err(.InvalidCall { .. })
 
     assert (try (MeshPipelineDesc { mesh: .Msl { source: "", entry: "ms" } }).validate()) is .Err(.InvalidArg { .. })
     assert (try (MeshPipelineDesc { mesh: dummy_ms.clone(), payload_bytes: 16u32 }).validate()) is .Err(.InvalidArg { .. })
@@ -1257,7 +1279,7 @@ test "mesh pipeline and metalfx descriptor validation and live spatial probe" {
     assert (try (MeshPipelineDesc { mesh: dummy_ms.clone(), dsv_format: 28u32 }).validate()) is .Err(.InvalidArg { .. })
     assert (try (MeshPipelineDesc { mesh: dummy_ms, sample_count: 3u32 }).validate()) is .Err(.InvalidArg { .. })
 
-    assert is_bridge_err(try dispatch_mesh(DispatchMeshDesc { thread_group_count_x: 16u32, thread_group_count_y: 8u32, thread_group_count_z: 1u32 }), BRIDGE_DRAW_MESH)
+    assert (try dispatch_mesh(DispatchMeshDesc { thread_group_count_x: 16u32, thread_group_count_y: 8u32, thread_group_count_z: 1u32 })) is .Err(.InvalidCall { .. })
     assert (try (DispatchMeshDesc { thread_group_count_x: 65536u32, thread_group_count_y: 1u32, thread_group_count_z: 1u32 }).validate()) is .Err(.InvalidArg { .. })
     assert (try (DispatchMeshDesc { thread_group_count_x: 4096u32, thread_group_count_y: 2048u32, thread_group_count_z: 1u32 }).validate()) is .Err(.InvalidArg { .. })
 
@@ -1272,9 +1294,9 @@ test "mesh pipeline and metalfx descriptor validation and live spatial probe" {
         dynamic_resolution: true, min_scale: 1.0f32, max_scale: 2.0f32,
     }
     let tp = TemporalEncodeParams { content_width: 1280u32, content_height: 720u32, jitter_offset_x: 0.25f32, jitter_offset_y: -0.25f32 }
-    assert is_bridge_err(try supports_temporal_scaler(), BRIDGE_SUPPORTS_TEMPORAL_SCALER)
-    assert is_bridge_err(try create_temporal_scaler(td), BRIDGE_TEMPORAL_SCALER_NEW)
-    assert is_bridge_err(try encode_temporal_scaler(td, tp), BRIDGE_TEMPORAL_SCALER_ENCODE)
+    assert (try supports_temporal_scaler()) is .Err(.InvalidCall { .. })
+    assert (try create_temporal_scaler(td)) is .Err(.InvalidCall { .. })
+    assert (try encode_temporal_scaler(td, tp)) is .Err(.InvalidCall { .. })
     assert (try (TemporalScalerDesc {
         input_width: 1280u32, input_height: 720u32, output_width: 640u32, output_height: 720u32,
         color_format: 115u32, depth_format: 252u32, motion_format: 115u32, output_format: 115u32,
@@ -1284,7 +1306,7 @@ test "mesh pipeline and metalfx descriptor validation and live spatial probe" {
     let bad_den = TemporalDenoisedScalerDesc { base: td }
     assert (try bad_den.validate()) is .Err(.InvalidArg { .. })
     let ok_den = TemporalDenoisedScalerDesc { base: td, diffuse_albedo_format: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT }
-    assert is_bridge_err(try create_temporal_denoised_scaler(ok_den), BRIDGE_TEMPORAL_DENOISED_SCALER_NEW)
+    assert (try create_temporal_denoised_scaler(ok_den)) is .Err(.InvalidCall { .. })
 
     let fi = FrameInterpolatorDesc {
         input_width: 1280u32, input_height: 720u32, output_width: 2560u32, output_height: 1440u32,
@@ -1294,9 +1316,9 @@ test "mesh pipeline and metalfx descriptor validation and live spatial probe" {
         output_format: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT,
     }
     let fp = FrameInterpolateParams { delta_time: 0.016f32, near_plane: 0.1f32, far_plane: 1000.0f32, field_of_view_y_rad: 1.0f32 }
-    assert is_bridge_err(try supports_frame_interpolator(), BRIDGE_SUPPORTS_FRAME_INTERPOLATOR)
-    assert is_bridge_err(try create_frame_interpolator(fi), BRIDGE_FRAME_INTERPOLATOR_NEW)
-    assert is_bridge_err(try encode_frame_interpolator(fi, fp), BRIDGE_FRAME_INTERPOLATOR_ENCODE)
+    assert (try supports_frame_interpolator()) is .Err(.InvalidCall { .. })
+    assert (try create_frame_interpolator(fi)) is .Err(.InvalidCall { .. })
+    assert (try encode_frame_interpolator(fi, fp)) is .Err(.InvalidCall { .. })
     assert (try (FrameInterpolateParams { delta_time: 0.016f32, near_plane: 1.0f32, far_plane: 1.0f32, field_of_view_y_rad: 1.0f32 }).validate()) is .Err(.InvalidArg { .. })
     assert (try (FrameInterpolateParams { delta_time: 0.016f32, near_plane: 0.1f32, far_plane: 10.0f32, field_of_view_y_rad: 4.0f32 }).validate()) is .Err(.InvalidArg { .. })
 
@@ -1315,6 +1337,442 @@ test "mesh pipeline and metalfx descriptor validation and live spatial probe" {
                 color_mode: .Perceptual,
             })?
             try { dev.destroy_spatial_scaler(sid)? } catch { e => fail err_from_resource(e) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Live Metal 4 v3: timestamp queries, GpuPassTimer, indirect, ICB
+// ---------------------------------------------------------------------------
+
+test "live metal4 v3 timestamp query heap resolve invalidate and gpu pass timer" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = try { d3d12_resources.D3d12Device.open()? } catch { e => fail err_from_resource(e) }
+        let th = QueryHeap.create(mut dev, QueryHeapDesc { heap_type: .Timestamp, count: 6u32 }, "v3-d3d-ts")?
+        let ph = QueryHeap.create(mut dev, QueryHeapDesc { heap_type: .PipelineStatistics, count: 2u32 }, "v3-d3d-ps")?
+        let timer = GpuPassTimer.new(42u64)
+        defer {
+            timer.destroy(mut dev)
+            ph.destroy(mut dev)
+            th.destroy(mut dev)
+            dev.destroy()
+        }
+
+        // GpuPassTimer is strictly OFF-by-default.
+        assert !timer.is_enabled() && timer.capacity_slots() == 0u32
+        assert counter_heap_entry_size(dev, .Timestamp)? == 8u64
+        assert counter_heap_entry_size(dev, .PipelineStatistics)? == 0u64
+        assert th.is_gpu_backed() && th.backing() == .CounterHeap && th.counter_heap().is_some()
+        assert is_bridge_err(try ph.read_timestamps_u64(0u32, 1u32), BRIDGE_PIPELINE_STATISTICS)
+        assert is_bridge_err(try QueryHeap.create_strict(mut dev, QueryHeapDesc { heap_type: .PipelineStatistics, count: 1u32 }, "ps"), BRIDGE_PIPELINE_STATISTICS)
+
+        timer.enable(mut dev, 4u32, "v3-timer")?
+        assert timer.is_enabled() && timer.capacity_slots() == 8u32
+
+        let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+        let dst_id = mk_readback_buf(mut dev, 64u64, "v3-ts-dst")?
+        let (work_id, _) = mk_default_buf(mut dev, 256u64, d3d12_types.RESOURCE_FLAG_NONE, d3d12_resources.STATE_COPY_DEST, "v3-ts-work")?
+        let work_buf = try { dev.get_resource(work_id)?.mtl_buffer() ?? port_metal4.Buffer.null() } catch { e => fail err_from_resource(e) }
+        try { dev.commit_residency()? } catch { e => fail err_from_resource(e) }
+
+        let q = try { port_metal4.CommandQueue.new(mtl)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(q.handle())
+        try { dev.attach_residency(q)? } catch { e => fail err_from_resource(e) }
+        let alloc = try { port_metal4.CommandAllocator.new(mtl)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(alloc.handle())
+        let cb = try { port_metal4.CommandBuffer.new(mtl)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(cb.handle())
+        let fence = try { port_metal4.Fence.new(mtl)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(fence.handle())
+
+        cb.begin(alloc)
+        th.write_timestamp_on_command_buffer(cb, 0u32)?
+        timer.begin_pass_on_cb(cb, "fill-work", .Copy)?
+        let ce = try { cb.compute_encoder()? } catch { e => fail err_from_metal(e) }
+        th.write_timestamp_on_compute_encoder(ce, port_metal4.TIMESTAMP_GRANULARITY_PRECISE, 1u32)?
+        try { ce.fill_buffer(work_buf, 0u64, 256u64, 0x5Au8)? } catch { e => fail err_from_metal(e) }
+        port_metal4.encoder_barrier_after_encoder_stages(ce.handle(), port_metal4.STAGE_BLIT, port_metal4.STAGE_BLIT, port_metal4.VISIBILITY_DEVICE)
+        th.write_timestamp_on_encoder(ce.handle(), port_metal4.TIMESTAMP_GRANULARITY_RELAXED, 0u32, 2u32)?
+        port_metal4.encoder_update_fence(ce.handle(), fence, port_metal4.STAGE_BLIT)
+        ce.end()
+        port_metal4.release(ce.handle())
+        timer.end_pass_on_cb(cb)?
+        th.write_timestamp_on_command_buffer(cb, 3u32)?
+        assert (try th.write_timestamp_on_command_buffer(cb, 6u32)) is .Err(.OutOfBounds { .. })
+        th.resolve_timestamps_to_resource(dev, cb, 0u32, 4u32, dst_id, 0u64, fence, port_metal4.Fence.null())?
+        cb.end()
+        try { q.commit_sync([cb])? } catch { e => fail err_from_metal(e) }
+
+        let gpu_ts = read_u64s(dev, dst_id, 4u64)?
+        assert gpu_ts[0] > 0u64 && gpu_ts[3] >= gpu_ts[0]
+        let cpu_ts = th.read_timestamps_u64(0u32, 4u32)?
+        assert cpu_ts.len() == 4u64 && cpu_ts[0] > 0u64 && cpu_ts[3] >= cpu_ts[0]
+
+        th.invalidate_range(0u32, 4u32)?
+        let after_inv = th.read_timestamps_u64(0u32, 4u32)?
+        assert after_inv[0] == 0u64 && after_inv[3] == 0u64
+
+        let collected = timer.collect_cpu()?
+        assert collected == 1u64
+        assert timer.collector().pass_count() == 1u64
+        timer.reset_frame(43u64)?
+        assert timer.collector().pass_count() == 0u64 && timer.used_slots() == 0u32
+    }
+}
+
+test "live metal4 v3 native indirect dispatch draw and icb" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = try { d3d12_resources.D3d12Device.open()? } catch { e => fail err_from_resource(e) }
+        defer dev.destroy()
+        let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+        let comp = try { port_metal4.Compiler.new(mtl)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(comp.handle())
+
+        let csrc = "#include <metal_stdlib>\nusing namespace metal;\nkernel void k_ind(device uint *out [[buffer(0)]]) { out[0] = 0x1234ABCDu; }\n"
+        let clib = try { comp.library_from_source("d3d-ind-c", csrc, port_metal4.LANG_VERSION_4_0, port_metal4.MATH_MODE_SAFE, false)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(clib.handle())
+        let cpso_opts = port_metal4.ComputePipelineOpts.defaults()
+        cpso_opts.support_icb = port_metal4.ICB_SUPPORT_ENABLED
+        let cpso = try { port_metal4.ComputePipeline.new_v2(comp, port_metal4.Archive.null(), port_metal4.PipelineSerializer.null(), clib, "k_ind", cpso_opts, "d3d-ind-cpso")? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(cpso.handle())
+
+        let (args_up, _) = mk_upload_buf(mut dev, pack_u32s([1u32, 1u32, 1u32]).view_of(), "d3d-disp-up")?
+        let (args_priv, _) = mk_default_buf(mut dev, 16u64, d3d12_types.RESOURCE_FLAG_NONE, d3d12_resources.STATE_COPY_DEST, "d3d-disp-priv")?
+        let out_id = mk_readback_buf(mut dev, 16u64, "d3d-ind-out")?
+        let args_up_buf = try { dev.get_resource(args_up)?.mtl_buffer() ?? port_metal4.Buffer.null() } catch { e => fail err_from_resource(e) }
+        let args_priv_buf = try { dev.get_resource(args_priv)?.mtl_buffer() ?? port_metal4.Buffer.null() } catch { e => fail err_from_resource(e) }
+        let out_va = try { dev.get_resource(out_id)?.gpu_virtual_address() } catch { e => fail err_from_resource(e) }
+
+        let tbl = try { port_metal4.ArgumentTable.new(mtl, 1u32, 0u32, 0u32, true)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(tbl.handle())
+        tbl.set_address(out_va, 0u32)
+
+        let r_icb = IndirectCommandBuffer.create(
+            dev, port_metal4.IndirectCommandBufferDesc.defaults(port_metal4.ICB_CMD_DRAW),
+            4u32, port_metal4.RESOURCE_STORAGE_SHARED, "d3d-r-icb",
+        )?
+        defer r_icb.destroy(dev)
+        assert r_icb.size() == 4u64
+        r_icb.reset_with_range(0u32, 4u32)?
+        assert (try r_icb.reset_with_range(3u32, 2u32)) is .Err(.OutOfBounds { .. })
+
+        let c_icb = IndirectCommandBuffer.create(
+            dev, port_metal4.IndirectCommandBufferDesc.defaults(port_metal4.ICB_CMD_CONCURRENT_DISPATCH),
+            4u32, port_metal4.RESOURCE_STORAGE_PRIVATE, "d3d-c-icb",
+        )?
+        defer c_icb.destroy(dev)
+        assert c_icb.size() == 4u64
+
+        try { dev.commit_residency()? } catch { e => fail err_from_resource(e) }
+        let q = try { port_metal4.CommandQueue.new(mtl)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(q.handle())
+        try { dev.attach_residency(q)? } catch { e => fail err_from_resource(e) }
+        let alloc = try { port_metal4.CommandAllocator.new(mtl)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(alloc.handle())
+        let cb = try { port_metal4.CommandBuffer.new(mtl)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(cb.handle())
+
+        let sig = CommandSignature.validate(CommandSignatureDesc {
+            byte_stride: 12u32
+            arguments: [IndirectArgumentDesc.of(.Dispatch)]
+        })?
+
+        cb.begin(alloc)
+        let ce = try { cb.compute_encoder()? } catch { e => fail err_from_metal(e) }
+        try { ce.copy_buffer(args_up_buf, 0u64, args_priv_buf, 0u64, 12u64)? } catch { e => fail err_from_metal(e) }
+        port_metal4.encoder_barrier_after_encoder_stages(ce.handle(), port_metal4.STAGE_BLIT, port_metal4.STAGE_DISPATCH, port_metal4.VISIBILITY_DEVICE)
+        ce.set_pso(cpso)
+        ce.set_arg_table(tbl)
+        let rep = execute_dispatch_indirect_on_compute_encoder(dev, ce, sig, 1u32, args_priv, 0u64, [1u32, 1u32, 1u32])?
+        assert rep.used_native_indirect && rep.commands_executed == 1u32
+        c_icb.reset_on_compute_encoder(ce, 0u32, 4u32)?
+        port_metal4.encoder_barrier_after_encoder_stages(ce.handle(), port_metal4.STAGE_BLIT, port_metal4.STAGE_DISPATCH, port_metal4.VISIBILITY_DEVICE)
+        c_icb.execute_on_compute_encoder(ce, 0u32, 4u32)?
+        ce.end()
+        port_metal4.release(ce.handle())
+        cb.end()
+        try { q.commit_sync([cb])? } catch { e => fail err_from_metal(e) }
+
+        let got = read_u32s(dev, out_id, 1u64)?
+        assert got[0] == 0x1234_ABCDu32
+
+        // Native indirect render draw, indexed indirect draw, and render ICB execute.
+        let rsrc = "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 vs_ni(uint vid [[vertex_id]]) {\n    float2 p[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };\n    return float4(p[vid], 0.0, 1.0);\n}\nfragment float4 fs_ni_b() { return float4(0.0, 0.0, 1.0, 1.0); }\nfragment float4 fs_ni_r() { return float4(1.0, 0.0, 0.0, 1.0); }\n"
+        let rlib = try { comp.library_from_source("d3d-ind-r", rsrc, port_metal4.LANG_VERSION_4_0, port_metal4.MATH_MODE_SAFE, false)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(rlib.handle())
+        let rpso_opts = port_metal4.RenderPipelineOpts.defaults()
+        rpso_opts.support_icb = port_metal4.ICB_SUPPORT_ENABLED
+        let rpso_b = try { port_metal4.RenderPipeline.new_v2(comp, port_metal4.Archive.null(), port_metal4.PipelineSerializer.null(), rlib, "vs_ni", rlib, "fs_ni_b", [], [], [port_metal4.ColorAttachmentDesc.opaque(port_metal4.PIXEL_FORMAT_RGBA8_UNORM)], rpso_opts, "d3d-ni-b")? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(rpso_b.handle())
+        let rpso_r = try { port_metal4.RenderPipeline.new_v2(comp, port_metal4.Archive.null(), port_metal4.PipelineSerializer.null(), rlib, "vs_ni", rlib, "fs_ni_r", [], [], [port_metal4.ColorAttachmentDesc.opaque(port_metal4.PIXEL_FORMAT_RGBA8_UNORM)], port_metal4.RenderPipelineOpts.defaults(), "d3d-ni-r")? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(rpso_r.handle())
+        let (da_id, _) = mk_upload_buf(mut dev, DrawArguments { vertex_count_per_instance: 3u32, instance_count: 1u32 }.encode(), "d3d-da")?
+        let (ida_id, _) = mk_upload_buf(mut dev, DrawIndexedArguments { index_count_per_instance: 3u32, instance_count: 1u32 }.encode(), "d3d-ida")?
+        let (_, idx_va) = mk_upload_buf(mut dev, pack_u16s([0u16, 1u16, 2u16, 0u16]).view_of(), "d3d-ni-idx")?
+        let rtex = try { port_metal4.Texture.new(mtl, port_metal4.TextureDesc.shared_2d(port_metal4.PIXEL_FORMAT_RGBA8_UNORM, 4u32, 4u32, port_metal4.TEXTURE_USAGE_RENDER_TARGET | port_metal4.TEXTURE_USAGE_SHADER_READ), "d3d-ni-rt")? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(rtex.handle())
+        try { dev.add_resident(rtex.handle())? } catch { e => fail err_from_resource(e) }
+        defer { let _ = try dev.remove_resident(rtex.handle()) }
+        try { dev.commit_residency()? } catch { e => fail err_from_resource(e) }
+        let sig_d = CommandSignature.validate(CommandSignatureDesc { byte_stride: 16u32, arguments: [IndirectArgumentDesc.of(.Draw)] })?
+        let sig_di = CommandSignature.validate(CommandSignatureDesc { byte_stride: 20u32, arguments: [IndirectArgumentDesc.of(.DrawIndexed)] })?
+        alloc.reset()
+        cb.begin(alloc)
+        let re1 = try { cb.render_encoder([port_metal4.RenderPassColorDesc.clear_store(rtex, 0.0, 0.0, 0.0, 1.0)])? } catch { e => fail err_from_metal(e) }
+        re1.set_pso(rpso_b)
+        re1.set_viewport(0.0, 0.0, 4.0, 4.0, 0.0, 1.0)
+        re1.set_scissor(0u32, 0u32, 4u32, 4u32)
+        re1.set_cull_winding(port_metal4.CULL_NONE, port_metal4.WINDING_CLOCKWISE)
+        let rd = execute_draw_indirect_on_render_encoder(dev, re1, port_metal4.PRIMITIVE_TRIANGLE, sig_d, 1u32, da_id, 0u64)?
+        assert rd.used_native_indirect && rd.commands_executed == 1u32
+        r_icb.execute_on_render_encoder(re1, 0u32, 4u32)?
+        re1.end()
+        port_metal4.release(re1.handle())
+        cb.end()
+        try { q.commit_sync([cb])? } catch { e => fail err_from_metal(e) }
+        let rpx: [u8; 64] = [0; 64]
+        try { rtex.get_bytes(mut rpx, 16u64, 0u64, 0u32, 0u32, 0u32, 4u32, 4u32, 1u32, 0u32, 0u32)? } catch { e => fail err_from_metal(e) }
+        assert rpx[0] == 0u8 && rpx[1] == 0u8 && rpx[2] == 255u8 && rpx[3] == 255u8
+
+        alloc.reset()
+        cb.begin(alloc)
+        let re2 = try { cb.render_encoder([port_metal4.RenderPassColorDesc.clear_store(rtex, 0.0, 0.0, 0.0, 1.0)])? } catch { e => fail err_from_metal(e) }
+        re2.set_pso(rpso_r)
+        re2.set_viewport(0.0, 0.0, 4.0, 4.0, 0.0, 1.0)
+        re2.set_scissor(0u32, 0u32, 4u32, 4u32)
+        re2.set_cull_winding(port_metal4.CULL_NONE, port_metal4.WINDING_CLOCKWISE)
+        let rdi = execute_draw_indexed_indirect_on_render_encoder(dev, re2, port_metal4.PRIMITIVE_TRIANGLE, port_metal4.INDEX_TYPE_UINT16, idx_va, 6u64, sig_di, 1u32, ida_id, 0u64)?
+        assert rdi.used_native_indirect && rdi.commands_executed == 1u32
+        re2.end()
+        port_metal4.release(re2.handle())
+        cb.end()
+        try { q.commit_sync([cb])? } catch { e => fail err_from_metal(e) }
+        try { rtex.get_bytes(mut rpx, 16u64, 0u64, 0u32, 0u32, 0u32, 4u32, 4u32, 1u32, 0u32, 0u32)? } catch { e => fail err_from_metal(e) }
+        assert rpx[0] == 255u8 && rpx[1] == 0u8 && rpx[2] == 0u8 && rpx[3] == 255u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Live Metal 4 v3: DXR BLAS + VFT/IFT, Mesh draw, MetalFX temporal scaler
+// ---------------------------------------------------------------------------
+
+test "live metal4 v3 dxr blas build vft ift and dispatch rays" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = try { d3d12_resources.D3d12Device.open()? } catch { e => fail err_from_resource(e) }
+        defer dev.destroy()
+        let _rt_render = device_supports_raytracing_from_render(dev)?
+        if !device_supports_raytracing(dev)? { return }
+
+        let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+        let comp = try { port_metal4.Compiler.new(mtl)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(comp.handle())
+
+        let verts = pack_f32s([0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32])
+        let (_, vb_va) = mk_upload_buf(mut dev, verts.view_of(), "d3d-rt-vb")?
+        let prebuild = get_raytracing_prebuild_info_live(dev, .BottomLevel {
+            flags: RT_BUILD_FLAG_ALLOW_UPDATE
+            geometries: [.Triangles {
+                flags: RT_GEOMETRY_FLAG_OPAQUE
+                desc: RaytracingTrianglesDesc {
+                    vertex_format: 6u32, vertex_count: 3u32,
+                    vertex_buffer_start: vb_va, vertex_buffer_stride: 12u64,
+                }
+            }]
+        })?
+        assert prebuild.result_data_max_size_in_bytes > 0u64
+
+        let blas = AccelerationStructure.create(dev, prebuild.result_data_max_size_in_bytes, "d3d-blas")?
+        defer blas.destroy(dev)
+        assert blas.size() >= prebuild.result_data_max_size_in_bytes
+        assert blas.gpu_resource_id() != 0u64
+        let blas_copy = AccelerationStructure.create(dev, blas.size(), "d3d-blas-copy")?
+        defer blas_copy.destroy(dev)
+
+        let scratch_sz = std.num.max(std.num.max(prebuild.scratch_data_size_in_bytes, prebuild.update_scratch_data_size_in_bytes), 256u64)
+        let (_, scratch_va) = mk_default_buf(mut dev, scratch_sz, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, d3d12_resources.STATE_UNORDERED_ACCESS, "d3d-rt-scratch")?
+        let csz_id = mk_readback_buf(mut dev, 16u64, "d3d-rt-csz")?
+        let csz_va = try { dev.get_resource(csz_id)?.gpu_virtual_address() } catch { e => fail err_from_resource(e) }
+        let out_id = mk_readback_buf(mut dev, 16u64, "d3d-rt-out")?
+        let out_va = try { dev.get_resource(out_id)?.gpu_virtual_address() } catch { e => fail err_from_resource(e) }
+
+        let rt_src = "#include <metal_stdlib>\n#include <metal_raytracing>\nusing namespace metal;\nusing namespace metal::raytracing;\nkernel void d3d_rt_k(device uint *out [[buffer(0)]], primitive_acceleration_structure accel [[buffer(1)]]) {\n    intersector<triangle_data> inter;\n    ray r; r.origin = float3(0.25, 0.25, -1.0); r.direction = float3(0.0, 0.0, 1.0); r.min_distance = 0.0; r.max_distance = 10.0;\n    auto hit = inter.intersect(r, accel);\n    out[0] = (hit.type == intersection_type::triangle) ? 0xBEEF1337u : 0xDEAD0002u;\n}\n"
+        let rt_lib = try { comp.library_from_source("d3d-rt-lib", rt_src, port_metal4.LANG_VERSION_4_0, port_metal4.MATH_MODE_SAFE, false)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(rt_lib.handle())
+        let c_opts = port_metal4.ComputePipelineOpts.defaults()
+        c_opts.support_binary_link = 1u32
+        let rt_pso = try { port_metal4.ComputePipeline.new_v2(comp, port_metal4.Archive.null(), port_metal4.PipelineSerializer.null(), rt_lib, "d3d_rt_k", c_opts, "d3d-rt-pso")? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(rt_pso.handle())
+
+        let vft = VisibleFunctionTable.create(rt_pso, 2u32, "d3d-vft")?
+        defer vft.destroy()
+        assert vft.gpu_resource_id() != 0u64
+        let ift = IntersectionFunctionTable.create(rt_pso, 2u32, "d3d-ift")?
+        defer ift.destroy()
+        assert ift.gpu_resource_id() != 0u64
+        ift.set_opaque_triangle(port_metal4.IFT_SIG_TRIANGLE_DATA, 0u32)?
+
+        try { dev.add_resident(vft.handle())? } catch { e => fail err_from_resource(e) }
+        try { dev.add_resident(ift.handle())? } catch { e => fail err_from_resource(e) }
+        defer {
+            let _ = try dev.remove_resident(vft.handle())
+            let _ = try dev.remove_resident(ift.handle())
+        }
+        try { dev.commit_residency()? } catch { e => fail err_from_resource(e) }
+
+        let tbl = try { port_metal4.ArgumentTable.new(mtl, 4u32, 0u32, 0u32, true)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(tbl.handle())
+        tbl.set_address(out_va, 0u32)
+
+        let q = try { port_metal4.CommandQueue.new(mtl)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(q.handle())
+        try { dev.attach_residency(q)? } catch { e => fail err_from_resource(e) }
+        let alloc = try { port_metal4.CommandAllocator.new(mtl)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(alloc.handle())
+        let cb = try { port_metal4.CommandBuffer.new(mtl)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(cb.handle())
+
+        cb.begin(alloc)
+        let ce = try { cb.compute_encoder()? } catch { e => fail err_from_metal(e) }
+        let g_build: [port_metal4.AccelGeometryDesc; 1] = [port_metal4.AccelGeometryDesc.triangles(vb_va, 36u64, 12u64, 1u32)]
+        build_acceleration_structure(ce, blas, port_metal4.AS_USAGE_REFIT, g_build, .None, scratch_va, prebuild.scratch_data_size_in_bytes)?
+        port_metal4.encoder_barrier_after_encoder_stages(ce.handle(), port_metal4.STAGE_ACCELERATION_STRUCTURE, port_metal4.STAGE_ACCELERATION_STRUCTURE, port_metal4.VISIBILITY_DEVICE)
+        let g_refit: [port_metal4.AccelGeometryDesc; 1] = [port_metal4.AccelGeometryDesc.triangles(vb_va, 36u64, 12u64, 1u32)]
+        refit_acceleration_structure(ce, blas, .None, port_metal4.AS_USAGE_REFIT, g_refit, .None, scratch_va, prebuild.update_scratch_data_size_in_bytes, port_metal4.AS_REFIT_OPT_VERTEX_DATA)?
+        port_metal4.encoder_barrier_after_encoder_stages(ce.handle(), port_metal4.STAGE_ACCELERATION_STRUCTURE, port_metal4.STAGE_ACCELERATION_STRUCTURE, port_metal4.VISIBILITY_DEVICE)
+        copy_acceleration_structure(ce, blas, blas_copy)?
+        port_metal4.encoder_barrier_after_encoder_stages(ce.handle(), port_metal4.STAGE_ACCELERATION_STRUCTURE, port_metal4.STAGE_ACCELERATION_STRUCTURE | port_metal4.STAGE_DISPATCH, port_metal4.VISIBILITY_DEVICE)
+        write_compacted_acceleration_structure_size(ce, blas, csz_va, 8u64)?
+        let dr = port_metal4.DispatchRaysDesc.grid(1u32, 1u32, 1u32, 1u32, 1u32, 1u32)
+        dr.accel = blas_copy.mtl()
+        dr.accel_index = 1u32
+        dispatch_rays_live(dev, ce, rt_pso, tbl, dr)?
+        ce.end()
+        port_metal4.release(ce.handle())
+        cb.end()
+        try { q.commit_sync([cb])? } catch { e => fail err_from_metal(e) }
+
+        let hit = read_u32s(dev, out_id, 1u64)?
+        assert hit[0] == 0xBEEF_1337u32
+        let csz = read_u64s(dev, csz_id, 1u64)?
+        assert csz[0] > 0u64
+
+        let blas_compact = AccelerationStructure.create(dev, csz[0], "d3d-blas-compact")?
+        defer blas_compact.destroy(dev)
+        try { dev.commit_residency()? } catch { e => fail err_from_resource(e) }
+        alloc.reset()
+        cb.begin(alloc)
+        let ce2 = try { cb.compute_encoder()? } catch { e => fail err_from_metal(e) }
+        copy_and_compact_acceleration_structure(ce2, blas, blas_compact)?
+        ce2.end()
+        port_metal4.release(ce2.handle())
+        cb.end()
+        try { q.commit_sync([cb])? } catch { e => fail err_from_metal(e) }
+    }
+}
+
+test "live metal4 v3 mesh pipeline draw and metalfx temporal scaler" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = try { d3d12_resources.D3d12Device.open()? } catch { e => fail err_from_resource(e) }
+        defer dev.destroy()
+        let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+        let comp = try { port_metal4.Compiler.new(mtl)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(comp.handle())
+
+        let msrc = "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nusing TriMesh = metal::mesh<VOut, void, 3, 1, metal::topology::triangle>;\n[[mesh]] void d3d_ms(TriMesh out_mesh, uint tid [[thread_position_in_threadgroup]]) {\n    if (tid == 0) {\n        out_mesh.set_primitive_count(1);\n        VOut v0; v0.pos = float4(-1.0, -1.0, 0.0, 1.0);\n        VOut v1; v1.pos = float4( 3.0, -1.0, 0.0, 1.0);\n        VOut v2; v2.pos = float4(-1.0,  3.0, 0.0, 1.0);\n        out_mesh.set_vertex(0, v0); out_mesh.set_vertex(1, v1); out_mesh.set_vertex(2, v2);\n        out_mesh.set_index(0, 0); out_mesh.set_index(1, 1); out_mesh.set_index(2, 2);\n    }\n}\nfragment float4 d3d_mfs() { return float4(0.0, 1.0, 0.0, 1.0); }\n"
+        let mpso = MeshRenderPipeline.create_from_desc(dev, comp, MeshPipelineDesc {
+            mesh: .Msl { source: msrc.clone(), entry: "d3d_ms" }
+            pixel: .Some(.Msl { source: msrc, entry: "d3d_mfs" })
+            mesh_threads: [1u32, 1u32, 1u32]
+            rtv_formats: [28u32]
+            label: "d3d-mesh-pso"
+        })?
+        defer mpso.destroy()
+
+        let tex = try { port_metal4.Texture.new(mtl, port_metal4.TextureDesc.shared_2d(port_metal4.PIXEL_FORMAT_RGBA8_UNORM, 4u32, 4u32, port_metal4.TEXTURE_USAGE_RENDER_TARGET | port_metal4.TEXTURE_USAGE_SHADER_READ), "d3d-mesh-rt")? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(tex.handle())
+        let (_, ind_va) = mk_upload_buf(mut dev, pack_u32s([1u32, 1u32, 1u32]).view_of(), "d3d-mesh-ind")?
+        try { dev.add_resident(tex.handle())? } catch { e => fail err_from_resource(e) }
+        defer { let _ = try dev.remove_resident(tex.handle()) }
+        try { dev.commit_residency()? } catch { e => fail err_from_resource(e) }
+
+        let q = try { port_metal4.CommandQueue.new(mtl)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(q.handle())
+        try { dev.attach_residency(q)? } catch { e => fail err_from_resource(e) }
+        let alloc = try { port_metal4.CommandAllocator.new(mtl)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(alloc.handle())
+        let cb = try { port_metal4.CommandBuffer.new(mtl)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(cb.handle())
+        let one = port_metal4.Size3 { x: 1u32, y: 1u32, z: 1u32 }
+
+        cb.begin(alloc)
+        let re = try { cb.render_encoder([port_metal4.RenderPassColorDesc.clear_store(tex, 1.0, 0.0, 0.0, 1.0)])? } catch { e => fail err_from_metal(e) }
+        re.set_pso(mpso.mtl())
+        re.set_viewport(0.0, 0.0, 4.0, 4.0, 0.0, 1.0)
+        re.set_scissor(0u32, 0u32, 4u32, 4u32)
+        re.set_cull_winding(port_metal4.CULL_NONE, port_metal4.WINDING_CLOCKWISE)
+        draw_mesh_threadgroups(re, one, one, one)?
+        draw_mesh_threadgroups_indirect(re, ind_va, one, one)?
+        re.end()
+        port_metal4.release(re.handle())
+        cb.end()
+        try { q.commit_sync([cb])? } catch { e => fail err_from_metal(e) }
+
+        let px: [u8; 64] = [0; 64]
+        try { tex.get_bytes(mut px, 16u64, 0u64, 0u32, 0u32, 0u32, 4u32, 4u32, 1u32, 0u32, 0u32)? } catch { e => fail err_from_metal(e) }
+        assert px[0] == 0u8 && px[1] == 255u8 && px[2] == 0u8 && px[3] == 255u8
+
+        // Live MetalFX probes + temporal scaler on a dedicated CommandBuffer released
+        // before the scaler (macOS 27.2.1 MTL_SHADER_VALIDATION=1 rule).
+        let _has_tds = device_supports_temporal_denoised_scaler(dev)?
+        let _has_fi = device_supports_frame_interpolator(dev)?
+        if device_supports_temporal_scaler(dev)? {
+            let td = TemporalScalerDesc {
+                input_width: 64u32, input_height: 64u32,
+                output_width: 128u32, output_height: 128u32,
+                color_format: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT,
+                depth_format: port_metal4.PIXEL_FORMAT_DEPTH32_FLOAT,
+                motion_format: port_metal4.PIXEL_FORMAT_RG16_FLOAT,
+                output_format: port_metal4.PIXEL_FORMAT_RGBA16_FLOAT,
+            }
+            let ts = TemporalScaler.create(dev, comp, td)?
+            defer ts.destroy()
+            let u = ts.texture_usages()?
+            let c_td = port_metal4.TextureDesc.shared_2d(port_metal4.PIXEL_FORMAT_RGBA16_FLOAT, 64u32, 64u32, u.color)
+            c_td.storage_mode = port_metal4.STORAGE_MODE_PRIVATE
+            let d_td = port_metal4.TextureDesc.shared_2d(port_metal4.PIXEL_FORMAT_DEPTH32_FLOAT, 64u32, 64u32, u.depth)
+            d_td.storage_mode = port_metal4.STORAGE_MODE_PRIVATE
+            let m_td = port_metal4.TextureDesc.shared_2d(port_metal4.PIXEL_FORMAT_RG16_FLOAT, 64u32, 64u32, u.motion)
+            m_td.storage_mode = port_metal4.STORAGE_MODE_PRIVATE
+            let o_td = port_metal4.TextureDesc.shared_2d(port_metal4.PIXEL_FORMAT_RGBA16_FLOAT, 128u32, 128u32, u.output)
+            o_td.storage_mode = port_metal4.STORAGE_MODE_PRIVATE
+            let c_t = try { port_metal4.Texture.new(mtl, c_td, "d3d-ts-c")? } catch { e => fail err_from_metal(e) }
+            defer port_metal4.release(c_t.handle())
+            let d_t = try { port_metal4.Texture.new(mtl, d_td, "d3d-ts-d")? } catch { e => fail err_from_metal(e) }
+            defer port_metal4.release(d_t.handle())
+            let m_t = try { port_metal4.Texture.new(mtl, m_td, "d3d-ts-m")? } catch { e => fail err_from_metal(e) }
+            defer port_metal4.release(m_t.handle())
+            let o_t = try { port_metal4.Texture.new(mtl, o_td, "d3d-ts-o")? } catch { e => fail err_from_metal(e) }
+            defer port_metal4.release(o_t.handle())
+            let fx_res = try { port_metal4.ResidencySet.new(mtl, 8u32, "d3d-fx-res")? } catch { e => fail err_from_metal(e) }
+            defer port_metal4.release(fx_res.handle())
+            fx_res.add_batch([c_t.handle(), d_t.handle(), m_t.handle(), o_t.handle()])
+            fx_res.commit()
+            q.add_residency(fx_res)
+            defer q.remove_residency(fx_res)
+            let fx_alloc = try { port_metal4.CommandAllocator.new(mtl)? } catch { e => fail err_from_metal(e) }
+            defer port_metal4.release(fx_alloc.handle())
+            ts.encode_with_dedicated_cb(
+                q, fx_alloc, .Some(fx_res),
+                port_metal4.TemporalScalerEncode.basic(c_t, d_t, m_t, o_t),
+            )?
         }
     }
 }

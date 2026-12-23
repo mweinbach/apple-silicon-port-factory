@@ -2,7 +2,7 @@
 /// `CopyQueueTimestamp`, `PipelineStatistics`, `PipelineStatistics1`) and
 /// `ResolveQueryData`.
 ///
-/// Backing status against `port_metal4` v2:
+/// Backing status against `port_metal4` v3:
 /// - `Occlusion` and `BinaryOcclusion` (on `QueryHeapType.Occlusion`): **LIVE**
 ///   via chunked shared visibility-result buffers (`MAX_VISIBILITY_CHUNK_ENTRIES`
 ///   = 32,768 = 256 KiB per chunk to avoid Apple AGX's 15-bit hardware slot
@@ -11,12 +11,15 @@
 ///   `ComputeEncoder.fill_buffer`, and a lazily compiled GPU normalization
 ///   kernel that clamps `BinaryOcclusion` results strictly to `0` or `1`.
 /// - `timestamp_frequency`: **LIVE** via `port_metal4.Device.timestamp_frequency`.
-/// - `Timestamp`, `CopyQueueTimestamp`, `PipelineStatistics`, and
-///   `PipelineStatistics1`: `port_metal4` v2 does not yet expose
-///   `MTL4CounterHeap`, `writeTimestamp`, or `resolveCounterHeap`. All
-///   validation runs first; valid GPU execution requests return honest
-///   `ExtrasError.UnsupportedBridge(...)` and never fabricate timestamps or
-///   counts.
+/// - `Timestamp` and `CopyQueueTimestamp`: **LIVE** via `port_metal4` v3
+///   `CounterHeap.new` (`COUNTER_HEAP_TYPE_TIMESTAMP`),
+///   `CommandBuffer.write_timestamp`, `encoder_write_timestamp` (render /
+///   compute / polymorphic), `CommandBuffer.resolve_counter_heap`,
+///   `CounterHeap.resolve_range_cpu`, and `CounterHeap.invalidate_range`.
+/// - `PipelineStatistics`, `PipelineStatistics1`, and `StreamOutputStatistics`:
+///   honestly return `ExtrasError.UnsupportedBridge(...)` because
+///   `MTL4CounterHeapType` only defines `Invalid` and `Timestamp` (never
+///   fabricating counters).
 namespace d3d12_extras
 
 // ---------------------------------------------------------------------------
@@ -26,6 +29,7 @@ namespace d3d12_extras
 pub const QUERY_HEAP_TYPE_OCCLUSION: u32 = 0
 pub const QUERY_HEAP_TYPE_TIMESTAMP: u32 = 1
 pub const QUERY_HEAP_TYPE_PIPELINE_STATISTICS: u32 = 2
+pub const QUERY_HEAP_TYPE_SO_STATISTICS: u32 = 3
 pub const QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP: u32 = 5
 pub const QUERY_HEAP_TYPE_PIPELINE_STATISTICS1: u32 = 7
 
@@ -33,6 +37,10 @@ pub const QUERY_TYPE_OCCLUSION: u32 = 0
 pub const QUERY_TYPE_BINARY_OCCLUSION: u32 = 1
 pub const QUERY_TYPE_TIMESTAMP: u32 = 2
 pub const QUERY_TYPE_PIPELINE_STATISTICS: u32 = 3
+pub const QUERY_TYPE_SO_STATISTICS_STREAM0: u32 = 4
+pub const QUERY_TYPE_SO_STATISTICS_STREAM1: u32 = 5
+pub const QUERY_TYPE_SO_STATISTICS_STREAM2: u32 = 6
+pub const QUERY_TYPE_SO_STATISTICS_STREAM3: u32 = 7
 pub const QUERY_TYPE_PIPELINE_STATISTICS1: u32 = 10
 
 /// `D3D12` required alignment of `AlignedDestinationBufferOffset` (bytes).
@@ -49,10 +57,13 @@ pub const MAX_VISIBILITY_CHUNK_ENTRIES: u32 = 32_768
 
 /// Bridge selector names returned in `ExtrasError.UnsupportedBridge`.
 pub const BRIDGE_CMDLIST_VISIBILITY_BUF: str = "d3d12_cmdlist::RenderPass.visibility_result_buf"
+pub const BRIDGE_CMDLIST_WRITE_TIMESTAMP: str = "d3d12_cmdlist::CmdRuntime.write_timestamp"
+pub const BRIDGE_CMDLIST_RESOLVE_COUNTER_HEAP: str = "d3d12_cmdlist::CmdRuntime.resolve_counter_heap"
 pub const BRIDGE_COUNTER_HEAP_NEW: str = "port_metal4::CounterHeap.new"
 pub const BRIDGE_WRITE_TIMESTAMP: str = "port_metal4::CommandBuffer.write_timestamp"
 pub const BRIDGE_RESOLVE_COUNTER_HEAP: str = "port_metal4::CommandBuffer.resolve_counter_heap"
 pub const BRIDGE_PIPELINE_STATISTICS: str = "port_metal4::CounterHeap.pipeline_statistics"
+pub const BRIDGE_STREAM_OUTPUT_STATISTICS: str = "port_metal4::CounterHeap.stream_output_statistics"
 
 priv const BINARY_OCCL_NORM_MSL: str = """
 #include <metal_stdlib>
@@ -84,6 +95,7 @@ pub fn QueryHeapType.from_raw(raw: u32) -> QueryHeapType fails { ExtrasError } {
         QUERY_HEAP_TYPE_OCCLUSION => .Occlusion
         QUERY_HEAP_TYPE_TIMESTAMP => .Timestamp
         QUERY_HEAP_TYPE_PIPELINE_STATISTICS => .PipelineStatistics
+        QUERY_HEAP_TYPE_SO_STATISTICS => fail .UnsupportedBridge(BRIDGE_STREAM_OUTPUT_STATISTICS)
         QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP => .CopyQueueTimestamp
         QUERY_HEAP_TYPE_PIPELINE_STATISTICS1 => .PipelineStatistics1
         other => fail .InvalidArg { message: "unknown or unsupported D3D12_QUERY_HEAP_TYPE $other" }
@@ -135,6 +147,10 @@ pub fn QueryType.from_raw(raw: u32) -> QueryType fails { ExtrasError } {
         QUERY_TYPE_BINARY_OCCLUSION => .BinaryOcclusion
         QUERY_TYPE_TIMESTAMP => .Timestamp
         QUERY_TYPE_PIPELINE_STATISTICS => .PipelineStatistics
+        QUERY_TYPE_SO_STATISTICS_STREAM0
+            | QUERY_TYPE_SO_STATISTICS_STREAM1
+            | QUERY_TYPE_SO_STATISTICS_STREAM2
+            | QUERY_TYPE_SO_STATISTICS_STREAM3 => fail .UnsupportedBridge(BRIDGE_STREAM_OUTPUT_STATISTICS)
         QUERY_TYPE_PIPELINE_STATISTICS1 => .PipelineStatistics1
         other => fail .InvalidArg { message: "unknown or unsupported D3D12_QUERY_TYPE $other" }
     }
@@ -272,6 +288,7 @@ pub fn PipelineStatisticsData1.decode_le(data: [u8], offset: u64) -> PipelineSta
 @derive(Copy, Eq, Hash, Show)
 pub enum QueryBacking {
     VisibilityBuffers
+    CounterHeap
     UnsupportedBridge
 }
 
@@ -325,10 +342,21 @@ pub fn timestamp_frequency(
     mtl.timestamp_frequency()
 }
 
+/// Query the device's `MTL4CounterHeap` entry size in bytes for `heap_type` (`0` if unsupported).
+pub fn counter_heap_entry_size(
+    dev: d3d12_resources.D3d12Device,
+    heap_type: QueryHeapType,
+) -> u64 needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    match heap_type {
+        .Timestamp | .CopyQueueTimestamp => mtl.counter_heap_entry_size(port_metal4.COUNTER_HEAP_TYPE_TIMESTAMP)
+        _ => 0u64
+    }
+}
+
 priv fn missing_create_op_for(ht: QueryHeapType) -> Option<str> {
     match ht {
-        .Occlusion => .None
-        .Timestamp | .CopyQueueTimestamp => .Some(BRIDGE_COUNTER_HEAP_NEW)
+        .Occlusion | .Timestamp | .CopyQueueTimestamp => .None
         .PipelineStatistics | .PipelineStatistics1 => .Some(BRIDGE_PIPELINE_STATISTICS)
     }
 }
@@ -338,13 +366,15 @@ priv fn missing_create_op_for(ht: QueryHeapType) -> Option<str> {
 // ---------------------------------------------------------------------------
 
 /// Owned D3D12 query heap (non-`Copy`). Call `QueryHeap.destroy` (idempotent)
-/// to release visibility buffers and any lazily compiled normalization pipeline.
+/// to release visibility buffers, `MTL4CounterHeap` handles, and any lazily
+/// compiled normalization pipeline.
 pub struct QueryHeap {
     priv desc: QueryHeapDesc
     priv backing: QueryBacking
     priv missing_op: Option<str>
     priv vis_chunks: Vec<d3d12_resources.ResourceId>
     priv vis_chunk_lens: Vec<u32>
+    priv counter_heap: port_metal4.CounterHeap
     priv active: Option<ActiveQuery>
     priv norm_lib: port_metal4.Library
     priv norm_pso: port_metal4.ComputePipeline
@@ -364,6 +394,7 @@ pub fn QueryHeap.new_tracker(desc: QueryHeapDesc) -> QueryHeap fails { ExtrasErr
         missing_op: missing
         vis_chunks: []
         vis_chunk_lens: []
+        counter_heap: port_metal4.CounterHeap.null()
         active: .None
         norm_lib: port_metal4.Library.null()
         norm_pso: port_metal4.ComputePipeline.null()
@@ -375,21 +406,48 @@ pub fn QueryHeap.new_tracker(desc: QueryHeapDesc) -> QueryHeap fails { ExtrasErr
 
 /// Create a `QueryHeap` on `dev`.
 ///
-/// `Occlusion` heaps allocate live chunked shared visibility-result buffers
-/// (`is_gpu_backed() == true`). `Timestamp`, `CopyQueueTimestamp`,
-/// `PipelineStatistics`, and `PipelineStatistics1` validate cleanly and return
-/// an honestly unbacked heap (`is_gpu_backed() == false`) whose GPU operations
-/// fail with `ExtrasError.UnsupportedBridge(...)`. Use `QueryHeap.create_strict`
-/// to fail immediately at creation time for unbacked heap types.
+/// - `Occlusion`: allocates live chunked shared visibility-result buffers
+///   (`is_gpu_backed() == true`, `backing() == .VisibilityBuffers`).
+/// - `Timestamp` and `CopyQueueTimestamp`: allocates a live `port_metal4` v3
+///   `CounterHeap` with `COUNTER_HEAP_TYPE_TIMESTAMP` (`is_gpu_backed() == true`,
+///   `backing() == .CounterHeap`). Note: `MTL4CounterHeap` does not conform to
+///   `MTLAllocation` and is intentionally not added to the residency set.
+/// - `PipelineStatistics` and `PipelineStatistics1`: validate cleanly and
+///   return an honestly unbacked heap (`is_gpu_backed() == false`) whose GPU
+///   operations fail with `ExtrasError.UnsupportedBridge(BRIDGE_PIPELINE_STATISTICS)`.
+///   Use `QueryHeap.create_strict` to fail immediately at creation time.
 pub fn QueryHeap.create(
     mut dev: d3d12_resources.D3d12Device,
     desc: QueryHeapDesc,
     label: str,
 ) -> QueryHeap needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
     let _ = desc.validate()?
-    let _ = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
-    if desc.heap_type != .Occlusion {
-        return QueryHeap.new_tracker(desc)?
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    match desc.heap_type {
+        .Timestamp | .CopyQueueTimestamp => {
+            let lbl = non_empty_label(label, "d3d12-timestamp-query-heap")
+            let ch = try {
+                port_metal4.CounterHeap.new(mtl, port_metal4.COUNTER_HEAP_TYPE_TIMESTAMP, desc.count, lbl)?
+            } catch { e => fail err_from_metal(e) }
+            return QueryHeap {
+                desc
+                backing: .CounterHeap
+                missing_op: .None
+                vis_chunks: []
+                vis_chunk_lens: []
+                counter_heap: ch
+                active: .None
+                norm_lib: port_metal4.Library.null()
+                norm_pso: port_metal4.ComputePipeline.null()
+                norm_table: port_metal4.ArgumentTable.null()
+                last_destroy_error: .None
+                destroyed: false
+            }
+        }
+        .PipelineStatistics | .PipelineStatistics1 => {
+            return QueryHeap.new_tracker(desc)?
+        }
+        .Occlusion => {}
     }
 
     let n_chunks = visibility_chunk_count(desc.count)
@@ -447,6 +505,7 @@ pub fn QueryHeap.create(
         missing_op: .None
         vis_chunks: chunks
         vis_chunk_lens: chunk_lens
+        counter_heap: port_metal4.CounterHeap.null()
         active: .None
         norm_lib: port_metal4.Library.null()
         norm_pso: port_metal4.ComputePipeline.null()
@@ -503,6 +562,10 @@ pub fn QueryHeap.destroy(
     let empty_lens: Vec<u32> = []
     h.vis_chunks = empty_ids
     h.vis_chunk_lens = empty_lens
+    if !h.counter_heap.is_null() {
+        port_metal4.release(h.counter_heap.handle())
+        h.counter_heap = port_metal4.CounterHeap.null()
+    }
     if !h.norm_table.is_null() {
         port_metal4.release(h.norm_table.handle())
         h.norm_table = port_metal4.ArgumentTable.null()
@@ -521,7 +584,16 @@ pub fn QueryHeap.desc(h: QueryHeap) -> QueryHeapDesc { h.desc }
 pub fn QueryHeap.count(h: QueryHeap) -> u32 { h.desc.count }
 pub fn QueryHeap.heap_type(h: QueryHeap) -> QueryHeapType { h.desc.heap_type }
 pub fn QueryHeap.backing(h: QueryHeap) -> QueryBacking { h.backing }
-pub fn QueryHeap.is_gpu_backed(h: QueryHeap) -> bool { h.backing == .VisibilityBuffers && !h.destroyed }
+pub fn QueryHeap.is_gpu_backed(h: QueryHeap) -> bool {
+    (h.backing == .VisibilityBuffers || h.backing == .CounterHeap) && !h.destroyed
+}
+/// Return the underlying `port_metal4.CounterHeap` for a live timestamp heap.
+pub fn QueryHeap.counter_heap(h: QueryHeap) -> Option<port_metal4.CounterHeap> {
+    if h.destroyed || h.backing != .CounterHeap || h.counter_heap.is_null() {
+        return .None
+    }
+    .Some(h.counter_heap)
+}
 pub fn QueryHeap.is_destroyed(h: QueryHeap) -> bool { h.destroyed }
 pub fn QueryHeap.last_destroy_error(h: QueryHeap) -> Option<str> {
     match h.last_destroy_error {
@@ -746,7 +818,8 @@ pub fn QueryHeap.begin_query_on_render_encoder(
     h.active = .Some(ActiveQuery { query_type, index })
 }
 
-/// End an active `Occlusion` or `BinaryOcclusion` query on `enc`.
+/// End an active `Occlusion` or `BinaryOcclusion` query, or record a `Timestamp`
+/// query (at `RENDER_STAGE_FRAGMENT` with `TIMESTAMP_GRANULARITY_PRECISE`) on `enc`.
 pub fn QueryHeap.end_query_on_render_encoder(
     mut h: QueryHeap,
     enc: port_metal4.RenderEncoder,
@@ -755,7 +828,15 @@ pub fn QueryHeap.end_query_on_render_encoder(
 ) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
     h.check_end(query_type, index)?
     match query_type {
-        .Timestamp => fail .UnsupportedBridge(BRIDGE_WRITE_TIMESTAMP)
+        .Timestamp => {
+            h.write_timestamp_on_render_encoder(
+                enc,
+                port_metal4.TIMESTAMP_GRANULARITY_PRECISE,
+                port_metal4.RENDER_STAGE_FRAGMENT,
+                index,
+            )?
+            return
+        }
         .PipelineStatistics | .PipelineStatistics1 => fail .UnsupportedBridge(BRIDGE_PIPELINE_STATISTICS)
         .Occlusion | .BinaryOcclusion => {}
     }
@@ -767,6 +848,201 @@ pub fn QueryHeap.end_query_on_render_encoder(
     }
     enc.set_visibility_mode(port_metal4.VISIBILITY_MODE_DISABLED, 0u64)
     h.active = .None
+}
+
+// ---------------------------------------------------------------------------
+// Live Metal 4 counter-heap timestamp operations (`port_metal4` v3)
+// ---------------------------------------------------------------------------
+
+priv fn QueryHeap.require_timestamp_heap(h: QueryHeap) -> port_metal4.CounterHeap fails { ExtrasError } {
+    h.require_alive()?
+    match h.desc.heap_type {
+        .Timestamp | .CopyQueueTimestamp => {}
+        .PipelineStatistics | .PipelineStatistics1 => fail .UnsupportedBridge(BRIDGE_PIPELINE_STATISTICS)
+        .Occlusion => fail .InvalidArg { message: "timestamp operation requires a Timestamp or CopyQueueTimestamp QueryHeap" }
+    }
+    if h.backing != .CounterHeap || h.counter_heap.is_null() {
+        fail .InvalidCall { message: "timestamp QueryHeap has no GPU CounterHeap (created with new_tracker)" }
+    }
+    h.counter_heap
+}
+
+/// Write a command-buffer-level GPU timestamp into slot `index` via
+/// `port_metal4.CommandBuffer.write_timestamp`.
+pub fn QueryHeap.write_timestamp_on_command_buffer(
+    h: QueryHeap,
+    cb: port_metal4.CommandBuffer,
+    index: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let ch = h.require_timestamp_heap()?
+    if cb.is_null() {
+        fail .InvalidArg { message: "CommandBuffer handle is null" }
+    }
+    if index >= h.desc.count {
+        fail .OutOfBounds { message: "timestamp index $index >= heap count ${h.desc.count}" }
+    }
+    try { cb.write_timestamp(ch, index)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Write a render-encoder-level GPU timestamp into slot `index` via
+/// `port_metal4.RenderEncoder.write_timestamp`.
+pub fn QueryHeap.write_timestamp_on_render_encoder(
+    h: QueryHeap,
+    enc: port_metal4.RenderEncoder,
+    granularity: u32,
+    after_stage: u32,
+    index: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let ch = h.require_timestamp_heap()?
+    if enc.is_null() {
+        fail .InvalidArg { message: "RenderEncoder handle is null" }
+    }
+    if index >= h.desc.count {
+        fail .OutOfBounds { message: "timestamp index $index >= heap count ${h.desc.count}" }
+    }
+    try { enc.write_timestamp(granularity, after_stage, ch, index)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Write a compute-encoder-level GPU timestamp into slot `index` via
+/// `port_metal4.ComputeEncoder.write_timestamp`.
+pub fn QueryHeap.write_timestamp_on_compute_encoder(
+    h: QueryHeap,
+    enc: port_metal4.ComputeEncoder,
+    granularity: u32,
+    index: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let ch = h.require_timestamp_heap()?
+    if enc.is_null() {
+        fail .InvalidArg { message: "ComputeEncoder handle is null" }
+    }
+    if index >= h.desc.count {
+        fail .OutOfBounds { message: "timestamp index $index >= heap count ${h.desc.count}" }
+    }
+    try { enc.write_timestamp(granularity, ch, index)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Write a polymorphic encoder-level GPU timestamp into slot `index` via
+/// `port_metal4.encoder_write_timestamp` (accepts either a render or compute encoder).
+pub fn QueryHeap.write_timestamp_on_encoder(
+    h: QueryHeap,
+    enc: port_metal4.MtlHandle,
+    granularity: u32,
+    after_render_stage: u32,
+    index: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let ch = h.require_timestamp_heap()?
+    if enc.is_null() {
+        fail .InvalidArg { message: "CommandEncoder handle is null" }
+    }
+    if index >= h.desc.count {
+        fail .OutOfBounds { message: "timestamp index $index >= heap count ${h.desc.count}" }
+    }
+    try { port_metal4.encoder_write_timestamp(enc, granularity, after_render_stage, ch, index)? } catch {
+        e => fail err_from_metal(e)
+    }
+}
+
+/// Resolve timestamp slots `[start_index, start_index + num_queries)` on the
+/// GPU into `dst_buf` at `dst_offset` via `CommandBuffer.resolve_counter_heap`.
+pub fn QueryHeap.resolve_timestamps_on_command_buffer(
+    h: QueryHeap,
+    cb: port_metal4.CommandBuffer,
+    start_index: u32,
+    num_queries: u32,
+    dst_buf: port_metal4.Buffer,
+    dst_offset: u64,
+    wait_fence: port_metal4.Fence,
+    update_fence: port_metal4.Fence,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let ch = h.require_timestamp_heap()?
+    if cb.is_null() {
+        fail .InvalidArg { message: "CommandBuffer handle is null" }
+    }
+    if dst_buf.is_null() {
+        fail .InvalidArg { message: "ResolveQueryData destination buffer handle is null" }
+    }
+    let total_bytes = h.validate_resolve(.Timestamp, start_index, num_queries, dst_offset, dst_buf.length())?
+    if num_queries == 0u32 { return }
+    let base_va = dst_buf.gpu_address()
+    if base_va == 0u64 {
+        fail .InvalidArg { message: "destination buffer has null GPU address" }
+    }
+    let dst_va = checked_add_u64(base_va, dst_offset, "timestamp resolve destination VA")?
+    try {
+        cb.resolve_counter_heap(ch, start_index, num_queries, dst_va, total_bytes, wait_fence, update_fence)?
+    } catch { e => fail err_from_metal(e) }
+}
+
+/// Resolve timestamp slots on the GPU into a D3D12 buffer `ResourceId`.
+pub fn QueryHeap.resolve_timestamps_to_resource(
+    h: QueryHeap,
+    dev: d3d12_resources.D3d12Device,
+    cb: port_metal4.CommandBuffer,
+    start_index: u32,
+    num_queries: u32,
+    dst_resource: d3d12_resources.ResourceId,
+    aligned_dst_offset: u64,
+    wait_fence: port_metal4.Fence,
+    update_fence: port_metal4.Fence,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let dst_buf = try {
+        let .Some(b) = dev.get_resource(dst_resource)?.mtl_buffer() else {
+            fail d3d12_resources.D3d12Error.InvalidArg { message: "ResolveQueryData destination must be a buffer" }
+        }
+        b
+    } catch { e => fail err_from_resource(e) }
+    h.resolve_timestamps_on_command_buffer(
+        cb, start_index, num_queries, dst_buf, aligned_dst_offset, wait_fence, update_fence,
+    )?
+}
+
+/// CPU-side resolve of timestamp slots `[start_index, start_index + num_queries)`
+/// into `out` via `CounterHeap.resolve_range_cpu` (call only after GPU work completes).
+pub fn QueryHeap.resolve_range_cpu(
+    h: QueryHeap,
+    start_index: u32,
+    num_queries: u32,
+    mut out: [u8],
+) -> u64 needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let ch = h.require_timestamp_heap()?
+    let _ = h.validate_resolve(.Timestamp, start_index, num_queries, 0u64, out.len())?
+    try { ch.resolve_range_cpu(start_index, num_queries, mut out)? } catch { e => fail err_from_metal(e) }
+}
+
+/// CPU-read resolved `Timestamp` / `CopyQueueTimestamp` values as `Vec<u64>`
+/// (call only after GPU work completes).
+pub fn QueryHeap.read_timestamps_u64(
+    h: QueryHeap,
+    start_index: u32,
+    num_queries: u32,
+) -> Vec<u64> needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let _ = h.require_timestamp_heap()?
+    let total_bytes = h.validate_resolve(.Timestamp, start_index, num_queries, 0u64, std.u64.MAX)?
+    let out: Vec<u64> = Vec.with_capacity(num_queries.to_u64())
+    if num_queries == 0u32 { return out }
+    let raw = make_zero_vec(total_bytes)
+    let written = h.resolve_range_cpu(start_index, num_queries, mut raw)?
+    let count = std.num.min(num_queries.to_u64(), written / TIMESTAMP_RESULT_BYTES)
+    for i in 0u64..count {
+        out.push(std.bytes.load_u64_le(raw.view_of(), i * TIMESTAMP_RESULT_BYTES))
+    }
+    out
+}
+
+/// Invalidate timestamp slots `[start_index, start_index + num_queries)` on the
+/// CPU via `CounterHeap.invalidate_range` (call only while not in flight).
+pub fn QueryHeap.invalidate_range(
+    h: QueryHeap,
+    start_index: u32,
+    num_queries: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let ch = h.require_timestamp_heap()?
+    let end_index = checked_add_u32(start_index, num_queries, "timestamp invalidate range")?
+    if end_index > h.desc.count {
+        fail .OutOfBounds { message: "timestamp invalidate range [$start_index, $end_index) exceeds heap count ${h.desc.count}" }
+    }
+    if num_queries == 0u32 { return }
+    try { ch.invalidate_range(start_index, num_queries)? } catch { e => fail err_from_metal(e) }
 }
 
 /// Zero-fill occlusion query slots `[start_index, start_index + num_queries)` on
@@ -869,7 +1145,9 @@ pub fn QueryHeap.resolve_on_compute_encoder(
     }
     let _ = h.validate_resolve(query_type, start_index, num_queries, dst_offset, dst_buf.length())?
     match query_type {
-        .Timestamp => fail .UnsupportedBridge(BRIDGE_RESOLVE_COUNTER_HEAP)
+        .Timestamp => fail .InvalidCall {
+            message: "Metal 4 resolves timestamp counter heaps on CommandBuffer, not ComputeEncoder; use QueryHeap.resolve_timestamps_on_command_buffer"
+        }
         .PipelineStatistics | .PipelineStatistics1 => fail .UnsupportedBridge(BRIDGE_PIPELINE_STATISTICS)
         .Occlusion | .BinaryOcclusion => {}
     }
@@ -1024,7 +1302,7 @@ pub fn end_query(
     h.check_end(query_type, index)?
     match query_type {
         .Occlusion | .BinaryOcclusion => fail .UnsupportedBridge(BRIDGE_CMDLIST_VISIBILITY_BUF)
-        .Timestamp => fail .UnsupportedBridge(BRIDGE_WRITE_TIMESTAMP)
+        .Timestamp => fail .UnsupportedBridge(BRIDGE_CMDLIST_WRITE_TIMESTAMP)
         .PipelineStatistics | .PipelineStatistics1 => fail .UnsupportedBridge(BRIDGE_PIPELINE_STATISTICS)
     }
 }
@@ -1034,7 +1312,10 @@ pub fn end_query(
 /// Executes **live** on Metal 4 for `Occlusion` queries via
 /// `CmdRuntime.copy_buffer_region` (crossing 32,768-entry chunk boundaries
 /// cleanly). For `BinaryOcclusion` GPU `0`/`1` normalization, call
-/// `QueryHeap.resolve_on_compute_encoder`. For `Timestamp` and
+/// `QueryHeap.resolve_on_compute_encoder`. For `Timestamp`, `d3d12_cmdlist`
+/// does not yet expose the raw `port_metal4.CommandBuffer`; call
+/// `QueryHeap.resolve_timestamps_on_command_buffer` or
+/// `QueryHeap.resolve_timestamps_to_resource` directly. For
 /// `PipelineStatistics*`, returns honest `ExtrasError.UnsupportedBridge(...)`.
 pub fn resolve_query_data(
     h: QueryHeap,
@@ -1060,7 +1341,7 @@ pub fn resolve_query_data(
     } catch { e => fail err_from_resource(e) }
     let _ = h.validate_resolve(query_type, start_index, num_queries, aligned_dst_offset, dst_width)?
     match query_type {
-        .Timestamp => fail .UnsupportedBridge(BRIDGE_RESOLVE_COUNTER_HEAP)
+        .Timestamp => fail .UnsupportedBridge(BRIDGE_CMDLIST_RESOLVE_COUNTER_HEAP)
         .PipelineStatistics | .PipelineStatistics1 => fail .UnsupportedBridge(BRIDGE_PIPELINE_STATISTICS)
         .BinaryOcclusion => fail .InvalidCall {
             message: "BinaryOcclusion requires GPU 0/1 normalization; use QueryHeap.resolve_on_compute_encoder"

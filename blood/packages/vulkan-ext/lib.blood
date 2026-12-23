@@ -87,7 +87,12 @@ pub struct BridgeSelectorGap {
     pub vulkan_ops: str
 }
 
-/// Complete, exact catalog of missing `port_metal4` selectors encountered by `vulkan_ext`.
+/// Historical v2 catalog of missing `port_metal4` selectors (kept at fixed length
+/// 21 for ABI/type compatibility). See `REMAINING_PORT_METAL4_SELECTORS` and
+/// `missing_port_metal4_selectors_v3()` for the current 5 remaining gaps after
+/// `port_metal4` v3 landed (16 of 21 are now backed; note `SEL_RT_PIPELINE_DISPATCH`
+/// is compute-dispatch-backed via `MTL4ArgumentTable.setResource` + `dispatchThreads`
+/// because Metal 4 has no native SBT/`dispatchRays:` selector).
 pub const MISSING_PORT_METAL4_SELECTORS: [BridgeSelectorGap; 21] = [
     BridgeSelectorGap {
         selector: SEL_CB_INSERT_DEBUG_SIGNPOST
@@ -195,6 +200,54 @@ pub const MISSING_PORT_METAL4_SELECTORS: [BridgeSelectorGap; 21] = [
         vulkan_ops: "vkCmdTraceRaysKHR"
     },
 ]
+
+/// Current remaining `port_metal4` gaps after `port_metal4` v3 (`5` entries).
+///
+/// Note: `ComputeEncoder.dispatch_rays` (`SEL_RT_PIPELINE_DISPATCH`) is now
+/// compute-dispatch-backed via `MTL4ArgumentTable.setResource` + `dispatchThreads`
+/// (Metal 4 has no native SBT/`dispatchRays:` selector; full Vulkan
+/// `VK_KHR_ray_tracing_pipeline` SPIR-V/SBT lowering remains unimplemented).
+pub const REMAINING_PORT_METAL4_SELECTORS: [BridgeSelectorGap; 5] = [
+    BridgeSelectorGap {
+        selector: SEL_CB_INSERT_DEBUG_SIGNPOST
+        metal_api: "-[MTL4CommandBuffer insertDebugSignpost:] (outside-encoder labels emulate via push/pop debug group)"
+        vulkan_ops: "vkCmdInsertDebugUtilsLabelEXT (outside an active encoder)"
+    },
+    BridgeSelectorGap {
+        selector: SEL_COUNTER_SET_STATISTICS
+        metal_api: "MTL4CounterHeapType only defines Invalid and Timestamp (no pipeline statistics)"
+        vulkan_ops: "vkCreateQueryPool(VK_QUERY_TYPE_PIPELINE_STATISTICS)"
+    },
+    BridgeSelectorGap {
+        selector: SEL_TRANSFORM_FEEDBACK_QUERY
+        metal_api: "No native Metal transform-feedback stream counter API"
+        vulkan_ops: "vkCreateQueryPool(VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT)"
+    },
+    BridgeSelectorGap {
+        selector: SEL_WRITE_AS_SERIALIZED_SIZE
+        metal_api: "No native Metal 4 bridge selector for AS serialization size"
+        vulkan_ops: "vkCreateQueryPool(VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR)"
+    },
+    BridgeSelectorGap {
+        selector: SEL_RENDER_PASS_MULTI_VIS_BUF
+        metal_api: "MTL4RenderPassDescriptor supports a single visibilityResultBuffer per pass"
+        vulkan_ops: "Multiple occlusion queries spanning >32768-entry chunks in one render pass"
+    },
+]
+
+/// Return the remaining `port_metal4` v3 selector gaps as a `Vec<BridgeSelectorGap>`.
+pub fn missing_port_metal4_selectors_v3() -> Vec<BridgeSelectorGap> {
+    let out: Vec<BridgeSelectorGap> = Vec.with_capacity(REMAINING_PORT_METAL4_SELECTORS.len())
+    for i in 0u64..REMAINING_PORT_METAL4_SELECTORS.len() {
+        let g = REMAINING_PORT_METAL4_SELECTORS[i]
+        out.push(BridgeSelectorGap {
+            selector: g.selector.clone()
+            metal_api: g.metal_api.clone()
+            vulkan_ops: g.vulkan_ops.clone()
+        })
+    }
+    out
+}
 
 // ---------------------------------------------------------------------------
 // Shared guards, error conversions, and overflow-checked arithmetic
@@ -311,6 +364,19 @@ priv fn ensure_pipeline_device(
 // Per-command-buffer recorded extension commands & push-descriptor tracking
 // ---------------------------------------------------------------------------
 
+/// One recorded Metal 4 acceleration-structure build/refit operation (non-`Copy`).
+pub struct RecordedAsBuild {
+    pub is_update: bool
+    pub usage: u32
+    pub src: Option<vulkan_types.VkAccelerationStructureKHR>
+    pub dst: vulkan_types.VkAccelerationStructureKHR
+    pub geometries: Vec<port_metal4.AccelGeometryDesc>
+    pub instance: Option<port_metal4.AccelInstanceDesc>
+    pub scratch_addr: u64
+    pub scratch_len: u64
+    pub refit_options: u32
+}
+
 /// Extension command recorded alongside `vulkan_pipeline.CommandBufferObj.commands`.
 pub enum ExtCmd {
     ResetQueryPool {
@@ -327,6 +393,11 @@ pub enum ExtCmd {
         pool: vulkan_types.VkQueryPool
         query: u32
     }
+    WriteTimestamp {
+        pool: vulkan_types.VkQueryPool
+        query: u32
+        stage: u64
+    }
     CopyQueryPoolResults {
         pool: vulkan_types.VkQueryPool
         first_query: u32
@@ -340,6 +411,35 @@ pub enum ExtCmd {
         src_image: vulkan_types.VkImage
         dst_image: vulkan_types.VkImage
         regions: Vec<vulkan_types.VkImageResolve>
+    }
+    DrawIndirect {
+        buffer: vulkan_types.VkBuffer
+        offset: u64
+        draw_count: u32
+        stride: u32
+    }
+    DrawIndexedIndirect {
+        buffer: vulkan_types.VkBuffer
+        offset: u64
+        draw_count: u32
+        stride: u32
+    }
+    DispatchIndirect {
+        buffer: vulkan_types.VkBuffer
+        offset: u64
+    }
+    BuildAccelerationStructures {
+        builds: Vec<RecordedAsBuild>
+    }
+    CopyAccelerationStructure {
+        src: vulkan_types.VkAccelerationStructureKHR
+        dst: vulkan_types.VkAccelerationStructureKHR
+        mode: u32
+    }
+    WriteAccelerationStructuresProperties {
+        sources: Vec<vulkan_types.VkAccelerationStructureKHR>
+        query_pool: vulkan_types.VkQueryPool
+        first_query: u32
     }
     BeginDebugLabel {
         label: str
@@ -449,6 +549,8 @@ pub struct VulkanExtState {
     pub compiler: port_metal4.Compiler
     pub query_pools: vulkan_types.HandleTable<QueryPoolObj>
     pub acceleration_structures: vulkan_types.HandleTable<AccelerationStructureObj>
+    /// Non-owning typed `AccelerationStructure` handle mirror (keeps `AccelerationStructureObj` <= 64 B `Copy` with zero `Unsafe`).
+    priv as_handles: Map<u64, port_metal4.AccelerationStructure>
     pub push_descriptor_layouts: Map<u64, Vec<vulkan_resources.VkDescriptorPoolSize>>
     pub push_descriptor_pools: Vec<vulkan_types.VkDescriptorPool>
     pub cb_states: Map<u64, ExtCbState>
@@ -491,6 +593,7 @@ pub fn VulkanExtState.new(
         acceleration_structures: vulkan_types.HandleTable.with_tag(
             vulkan_types.HANDLE_TAG_ACCELERATION_STRUCTURE,
         )
+        as_handles: Map.new()
         push_descriptor_layouts: Map.new()
         push_descriptor_pools: []
         cb_states: Map.new()
@@ -577,6 +680,8 @@ pub fn VulkanExtState.destroy(
             release_acceleration_structure_obj(ext.mtl, move as_obj)
         }
     }
+    let empty_as_handles: Map<u64, port_metal4.AccelerationStructure> = Map.new()
+    ext.as_handles = move empty_as_handles
 
     let empty_layouts: Map<u64, Vec<vulkan_resources.VkDescriptorPoolSize>> = Map.new()
     ext.push_descriptor_layouts = move empty_layouts

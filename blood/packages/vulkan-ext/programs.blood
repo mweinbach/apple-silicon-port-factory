@@ -1340,6 +1340,9 @@ pub fn vk_set_debug_utils_object_name_ext(
         for i in 0u64..qp.vis_chunks.len() {
             apply_mtl_label(qp.vis_chunks[i].handle(), "${safe}-vis-${std.text.show(i)}")?
         }
+        for i in 0u64..qp.counter_heaps.len() {
+            apply_mtl_label(qp.counter_heaps[i].handle(), "${safe}-ts-${std.text.show(i)}")?
+        }
     } else if ot == VK_OBJECT_TYPE_COMMAND_BUFFER {
         let cb = try { pstate.command_buffers.get_checked_view(h)? } catch { e => fail .Vk(e) }
         if cb.encoded is .Some(enc) {
@@ -1364,7 +1367,8 @@ pub fn vk_set_debug_utils_object_name_ext(
     } else if ot == VK_OBJECT_TYPE_SWAPCHAIN_KHR {
         let _ = try { dev.swapchains.validate(h)? } catch { e => fail .Vk(e) }
     } else if ot == VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR {
-        let _ = try { ext.acceleration_structures.validate(h)? } catch { e => fail .Vk(e) }
+        let as_obj = try { ext.acceleration_structures.get_checked_view(h)? } catch { e => fail .Vk(e) }
+        apply_mtl_label(as_obj.mtl, safe)?
     } else {
         fail .Vk(.InvalidArgument)
     }
@@ -1489,6 +1493,7 @@ priv struct PendingAvailWrite {
 }
 
 priv struct ExtLowerCtx {
+    mtl_dev: port_metal4.Device
     cb: port_metal4.CommandBuffer
     allocator: port_metal4.CommandAllocator
     keep_alive: Vec<port_metal4.MtlHandle>
@@ -1508,6 +1513,9 @@ priv struct ExtLowerCtx {
     pending_queue_after: u64
     pending_avail: Vec<PendingAvailWrite>
     one_u64_buf: port_metal4.Buffer
+    render_ts_fence: port_metal4.Fence
+    compute_ts_fence: port_metal4.Fence
+    ts_wait_fence: port_metal4.Fence
     cb_debug_depth: u32
     enc_debug_depth: u32
     active_rp: vulkan_types.VkRenderPass
@@ -1556,6 +1564,7 @@ priv fn ExtLowerCtx.new(
         pc.push(0u8)
     }
     ExtLowerCtx {
+        mtl_dev: dev.mtl.dev
         cb: cb
         allocator: alloc
         keep_alive: []
@@ -1575,6 +1584,9 @@ priv fn ExtLowerCtx.new(
         pending_queue_after: vulkan_pipeline.MTL_ALL_ACTIVE_STAGES
         pending_avail: []
         one_u64_buf: ext.one_u64_buf
+        render_ts_fence: port_metal4.Fence.null()
+        compute_ts_fence: port_metal4.Fence.null()
+        ts_wait_fence: port_metal4.Fence.null()
         cb_debug_depth: 0
         enc_debug_depth: 0
         active_rp: vulkan_types.VkRenderPass { raw: 0 }
@@ -1646,6 +1658,13 @@ priv fn ExtLowerCtx.stage_bytes(
 
 priv fn ExtLowerCtx.close_compute_encoder(mut ctx: ExtLowerCtx) needs { port_metal4.Metal4Ffi } {
     if ctx.compute_enc is .Some(ce) {
+        if !ctx.compute_ts_fence.is_null() {
+            port_metal4.encoder_update_fence(
+                ce.handle(), ctx.compute_ts_fence, vulkan_pipeline.MTL_COMPUTE_BARRIER_STAGES,
+            )
+            ctx.ts_wait_fence = ctx.compute_ts_fence
+            ctx.compute_ts_fence = port_metal4.Fence.null()
+        }
         if ctx.compute_wrote {
             port_metal4.encoder_barrier_after_stages(
                 ce.handle(), vulkan_pipeline.MTL_COMPUTE_BARRIER_STAGES,
@@ -1719,6 +1738,14 @@ priv fn ExtLowerCtx.close_render_encoder(
     mut ctx: ExtLowerCtx,
 ) needs { port_metal4.Metal4Ffi } fails { ExtError } {
     if ctx.render_enc is .Some(re) {
+        if !ctx.render_ts_fence.is_null() {
+            port_metal4.encoder_update_fence(
+                re.handle(), ctx.render_ts_fence,
+                port_metal4.STAGE_VERTEX | port_metal4.STAGE_FRAGMENT,
+            )
+            ctx.ts_wait_fence = ctx.render_ts_fence
+            ctx.render_ts_fence = port_metal4.Fence.null()
+        }
         while ctx.enc_debug_depth > 0 {
             port_metal4.encoder_pop_debug_group(re.handle())
             ctx.enc_debug_depth -= 1
@@ -2330,8 +2357,21 @@ priv fn ext_encode_resolve_image(
     }
 }
 
+priv fn vk_stage_to_mtl_render_stage(stage: u64) -> u32 {
+    let early = vulkan_pipeline.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT.to_u64()
+        | vulkan_pipeline.VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT.to_u64()
+        | vulkan_pipeline.VK_PIPELINE_STAGE_VERTEX_INPUT_BIT.to_u64()
+        | vulkan_pipeline.VK_PIPELINE_STAGE_VERTEX_SHADER_BIT.to_u64()
+    if (stage & early) != 0u64 {
+        port_metal4.RENDER_STAGE_VERTEX
+    } else {
+        port_metal4.RENDER_STAGE_FRAGMENT
+    }
+}
+
 priv fn ext_encode_ext_cmd(
     mut ext: VulkanExtState,
+    pstate: vulkan_pipeline.VulkanPipelineState,
     dev: vulkan_resources.VulkanDevice,
     mut ctx: ExtLowerCtx,
     cmd: ExtCmd,
@@ -2341,12 +2381,13 @@ priv fn ext_encode_ext_cmd(
             let (avail_buf, spans): (port_metal4.Buffer, Vec<(port_metal4.Buffer, u64, u64)>) = {
                 let qp = try { ext.query_pools.get_checked_view(pool.raw)? } catch { e => fail .Vk(e) }
                 let end = check_query_range(qp.count, first_query, query_count)?
+                let chunk_cap = query_pool_chunk_entries(qp.query_type)
                 let out: Vec<(port_metal4.Buffer, u64, u64)> = []
                 let q = first_query
                 while q < end {
-                    let idx = q / MAX_VIS_CHUNK_ENTRIES
-                    let local = q % MAX_VIS_CHUNK_ENTRIES
-                    let take = std.num.min(end - q, MAX_VIS_CHUNK_ENTRIES - local)
+                    let idx = q / chunk_cap
+                    let local = q % chunk_cap
+                    let take = std.num.min(end - q, chunk_cap - local)
                     out.push((qp.vis_chunks[idx.to_u64()], local.to_u64() * 8, take.to_u64() * 8))
                     q += take
                 }
@@ -2391,20 +2432,69 @@ priv fn ext_encode_ext_cmd(
                 ctx.flush_pending_availability()?
             }
         }
+        .WriteTimestamp { pool, query, stage } => {
+            let (ch, local, avail_buf) = {
+                let qp = try { ext.query_pools.get_checked_view(pool.raw)? } catch { e => fail .Vk(e) }
+                if qp.query_type != .Timestamp || query >= qp.count {
+                    fail .Vk(.InvalidArgument)
+                }
+                let idx = query / MAX_COUNTER_HEAP_ENTRIES
+                let loc = query % MAX_COUNTER_HEAP_ENTRIES
+                (qp.counter_heaps[idx.to_u64()], loc, qp.availability)
+            }
+            ctx.keep_alive.push(port_metal4.retain(ch.handle()))
+            if ctx.render_enc is .Some(re) {
+                if ctx.render_ts_fence.is_null() {
+                    let f = try { port_metal4.Fence.new(ctx.mtl_dev)? } catch { e => fail .Metal(e) }
+                    ctx.keep_alive.push(f.handle())
+                    ctx.render_ts_fence = f
+                }
+                let rstage = vk_stage_to_mtl_render_stage(stage)
+                try {
+                    re.write_timestamp(port_metal4.TIMESTAMP_GRANULARITY_PRECISE, rstage, ch, local)?
+                } catch { e => fail .Metal(e) }
+                ctx.pending_avail.push(PendingAvailWrite { avail_buf, query })
+            } else {
+                // Outside a render pass, close any open compute encoder (with a fence when
+                // it performed work) and capture via `cb.write_timestamp` so consecutive
+                // timestamps share Metal 4's sequential command-buffer timeline and cannot
+                // invert across `cb.write_timestamp` vs `ce.write_timestamp`.
+                if ctx.compute_enc.is_some() && ctx.compute_ts_fence.is_null() {
+                    let f = try { port_metal4.Fence.new(ctx.mtl_dev)? } catch { e => fail .Metal(e) }
+                    ctx.keep_alive.push(f.handle())
+                    ctx.compute_ts_fence = f
+                }
+                ctx.close_compute_encoder()
+                try { ctx.cb.write_timestamp(ch, local)? } catch { e => fail .Metal(e) }
+                ctx.pending_avail.push(PendingAvailWrite { avail_buf, query })
+                ctx.flush_pending_availability()?
+            }
+        }
         .CopyQueryPoolResults { pool, first_query, query_count, dst_buffer, dst_offset, stride, flags } => {
-            let (avail_buf, chunks): (port_metal4.Buffer, Vec<(port_metal4.Buffer, u32, u32, u32)>) = {
+            let (is_ts, avail_buf, chunks, ts_heaps): (
+                bool,
+                port_metal4.Buffer,
+                Vec<(port_metal4.Buffer, u32, u32, u32)>,
+                Vec<port_metal4.CounterHeap>,
+            ) = {
                 let qp = try { ext.query_pools.get_checked_view(pool.raw)? } catch { e => fail .Vk(e) }
                 let end = check_query_range(qp.count, first_query, query_count)?
+                let chunk_cap = query_pool_chunk_entries(qp.query_type)
+                let ts_pool = qp.query_type == .Timestamp
                 let out: Vec<(port_metal4.Buffer, u32, u32, u32)> = []
+                let hout: Vec<port_metal4.CounterHeap> = []
                 let q = first_query
                 while q < end {
-                    let idx = q / MAX_VIS_CHUNK_ENTRIES
-                    let local = q % MAX_VIS_CHUNK_ENTRIES
-                    let take = std.num.min(end - q, MAX_VIS_CHUNK_ENTRIES - local)
+                    let idx = q / chunk_cap
+                    let local = q % chunk_cap
+                    let take = std.num.min(end - q, chunk_cap - local)
                     out.push((qp.vis_chunks[idx.to_u64()], local, q, take))
+                    if ts_pool {
+                        hout.push(qp.counter_heaps[idx.to_u64()])
+                    }
                     q += take
                 }
-                (qp.availability, move out)
+                (ts_pool, qp.availability, move out, move hout)
             }
             let (d_buf, d_va) = {
                 let b = try { dev.buffers.get_checked_view(dst_buffer.raw)? } catch { e => fail .Vk(e) }
@@ -2413,6 +2503,26 @@ priv fn ext_encode_ext_cmd(
             }
             ctx.close_render_encoder()?
             ctx.flush_pending_availability()?
+            let resolve_fence = port_metal4.Fence.null()
+            if is_ts && !chunks.is_empty() {
+                ctx.close_compute_encoder()
+                let chain_fence = ctx.ts_wait_fence
+                ctx.ts_wait_fence = port_metal4.Fence.null()
+                for ci in 0u64..chunks.len() {
+                    let (vbuf, local, _, take) = chunks[ci]
+                    let ch = ts_heaps[ci]
+                    ctx.keep_alive.push(port_metal4.retain(ch.handle()))
+                    ctx.keep_alive.push(port_metal4.retain(vbuf.handle()))
+                    let step_fence = try { port_metal4.Fence.new(ctx.mtl_dev)? } catch { e => fail .Metal(e) }
+                    ctx.keep_alive.push(step_fence.handle())
+                    let r_va = checked_add_u64(vbuf.gpu_address(), local.to_u64() * 8u64)?
+                    try {
+                        ctx.cb.resolve_counter_heap(ch, local, take, r_va, take.to_u64() * 8u64, chain_fence, step_fence)?
+                    } catch { e => fail .Metal(e) }
+                    chain_fence = step_fence
+                }
+                resolve_fence = chain_fence
+            }
             let pso = ensure_copy_query_pso(mut ext)?
             ctx.keep_alive.push(port_metal4.retain(pso.handle()))
             ctx.keep_alive.push(port_metal4.retain(avail_buf.handle()))
@@ -2451,6 +2561,10 @@ priv fn ext_encode_ext_cmd(
                 tbl.set_address(p_va, 3)
                 ctx.keep_alive.push(tbl.handle())
                 let ce = ctx.ensure_compute_for_op()?
+                if !resolve_fence.is_null() {
+                    port_metal4.encoder_wait_fence(ce.handle(), resolve_fence, port_metal4.STAGE_DISPATCH)
+                    resolve_fence = port_metal4.Fence.null()
+                }
                 ce.set_pso(pso)
                 ce.set_arg_table(tbl)
                 let groups = ((take.to_u64() + EXT_UTIL_WORKGROUP_SIZE.to_u64() - 1)
@@ -2463,6 +2577,204 @@ priv fn ext_encode_ext_cmd(
         }
         .ResolveImage { src_image, dst_image, regions } => {
             ext_encode_resolve_image(mut ext, dev, mut ctx, src_image, dst_image, regions)?
+        }
+        .DrawIndirect { buffer, offset, draw_count, stride } => {
+            let (ibuf, base_va) = {
+                let b = try { dev.buffers.get_checked_view(buffer.raw)? } catch { e => fail .Vk(e) }
+                let .Some(mb) = b.mtl else { fail .Vk(.InvalidArgument) }
+                (mb, checked_add_u64(b.gpu_address, offset)?)
+            }
+            ctx.keep_alive.push(port_metal4.retain(ibuf.handle()))
+            let .Some(re) = ctx.render_enc else { fail .Vk(.InvalidArgument) }
+            let (should_draw, prim) = ext_prepare_graphics_draw(pstate, dev, mut ctx, re)?
+            if should_draw {
+                for di in 0u32..draw_count {
+                    let va = checked_add_u64(base_va, checked_mul_u64(di.to_u64(), stride.to_u64())?)?
+                    try { re.draw_primitives_indirect(prim, va)? } catch { e => fail .Metal(e) }
+                }
+            }
+        }
+        .DrawIndexedIndirect { buffer, offset, draw_count, stride } => {
+            let (ibuf, base_va) = {
+                let b = try { dev.buffers.get_checked_view(buffer.raw)? } catch { e => fail .Vk(e) }
+                let .Some(mb) = b.mtl else { fail .Vk(.InvalidArgument) }
+                (mb, checked_add_u64(b.gpu_address, offset)?)
+            }
+            ctx.keep_alive.push(port_metal4.retain(ibuf.handle()))
+            let .Some(re) = ctx.render_enc else { fail .Vk(.InvalidArgument) }
+            let .Some((idx_va, idx_rem, idx_type)) = ctx.index_buffer else { fail .Vk(.InvalidArgument) }
+            let mtl_idx = if idx_type == vulkan_types.VK_INDEX_TYPE_UINT16 {
+                port_metal4.INDEX_TYPE_UINT16
+            } else {
+                port_metal4.INDEX_TYPE_UINT32
+            }
+            let (should_draw, prim) = ext_prepare_graphics_draw(pstate, dev, mut ctx, re)?
+            if should_draw {
+                for di in 0u32..draw_count {
+                    let va = checked_add_u64(base_va, checked_mul_u64(di.to_u64(), stride.to_u64())?)?
+                    try {
+                        re.draw_indexed_primitives_indirect(prim, mtl_idx, idx_va, idx_rem, va)?
+                    } catch { e => fail .Metal(e) }
+                }
+            }
+        }
+        .DispatchIndirect { buffer, offset } => {
+            let (dbuf, va) = {
+                let b = try { dev.buffers.get_checked_view(buffer.raw)? } catch { e => fail .Vk(e) }
+                let .Some(mb) = b.mtl else { fail .Vk(.InvalidArgument) }
+                (mb, checked_add_u64(b.gpu_address, offset)?)
+            }
+            ctx.keep_alive.push(port_metal4.retain(dbuf.handle()))
+            let .Some(ph) = ctx.comp_pipeline else { fail .Vk(.InvalidArgument) }
+            let (pso, local_size, set_bases, max_pc_end) = {
+                let pv = try { pstate.pipelines.get_checked_view(ph.raw)? } catch { e => fail .Vk(e) }
+                let .Compute(c) = pv else { fail .Vk(.InvalidArgument) }
+                (c.pso, c.local_size, c.layout.set_bases.clone(), c.layout.max_push_constant_end)
+            }
+            let ce = ctx.ensure_compute_for_op()?
+            let tbl = ext_ensure_compute_arg_table(mut ctx, dev)?
+            if ctx.comp_state_dirty {
+                ctx.keep_alive.push(port_metal4.retain(pso.handle()))
+                ce.set_pso(pso)
+                for si in 0u64..set_bases.len() {
+                    let base = set_bases[si]
+                    if ctx.comp_sets.get_view(si.to_u32()) is .Some(bds) {
+                        try {
+                            vulkan_resources.vk_bind_descriptor_set_to_arg_table(
+                                dev, bds.set, tbl, bds.dynamic_offsets, base.buf, base.tex, base.smp,
+                            )?
+                        } catch { e => fail .Vk(e) }
+                        ext_retain_descriptor_set_resources(dev, bds.set, mut ctx.keep_alive)
+                    }
+                }
+                let pc_va = ext_flush_push_constants(mut ctx, dev, max_pc_end)?
+                if pc_va != 0 { tbl.set_address(pc_va, vulkan_pipeline.PUSH_CONSTANT_BUFFER_INDEX) }
+                ce.set_arg_table(tbl)
+                ctx.comp_state_dirty = false
+            } else if ctx.push_const_dirty && max_pc_end > 0 {
+                let pc_va = ext_flush_push_constants(mut ctx, dev, max_pc_end)?
+                if pc_va != 0 { tbl.set_address(pc_va, vulkan_pipeline.PUSH_CONSTANT_BUFFER_INDEX) }
+                ce.set_arg_table(tbl)
+            }
+            try {
+                ce.dispatch_threadgroups_indirect(va, local_size[0], local_size[1], local_size[2])?
+            } catch { e => fail .Metal(e) }
+            ctx.compute_dirty = true
+        }
+        .BuildAccelerationStructures { builds } => {
+            let ce = ctx.ensure_compute_for_op()?
+            for bi in 0u64..builds.len() {
+                let b = builds[bi]
+                let dst_mtl = vk_get_acceleration_structure_mtl(ext, dev, b.dst)?
+                ctx.keep_alive.push(port_metal4.retain(dst_mtl.handle()))
+                if resolve_vk_buffer_va_remaining(dev, b.scratch_addr) is .Some((sb, _)) {
+                    ctx.keep_alive.push(port_metal4.retain(sb.handle()))
+                }
+                for gi in 0u64..b.geometries.len() {
+                    let g = b.geometries[gi]
+                    if resolve_vk_buffer_va_remaining(dev, g.data_addr) is .Some((mb, _)) {
+                        ctx.keep_alive.push(port_metal4.retain(mb.handle()))
+                    }
+                    if resolve_vk_buffer_va_remaining(dev, g.index_addr) is .Some((mb, _)) {
+                        ctx.keep_alive.push(port_metal4.retain(mb.handle()))
+                    }
+                    if resolve_vk_buffer_va_remaining(dev, g.transform_addr) is .Some((mb, _)) {
+                        ctx.keep_alive.push(port_metal4.retain(mb.handle()))
+                    }
+                }
+                if b.instance is .Some(inst) {
+                    if resolve_vk_buffer_va_remaining(dev, inst.instance_buf_addr) is .Some((mb, _)) {
+                        ctx.keep_alive.push(port_metal4.retain(mb.handle()))
+                    }
+                }
+                if b.is_update {
+                    let .Some(sh) = b.src else { fail .Vk(.NullHandle) }
+                    let src_mtl = vk_get_acceleration_structure_mtl(ext, dev, sh)?
+                    ctx.keep_alive.push(port_metal4.retain(src_mtl.handle()))
+                    let dst_arg = if sh.raw == b.dst.raw {
+                        port_metal4.AccelerationStructure.null()
+                    } else {
+                        dst_mtl
+                    }
+                    try {
+                        ce.refit_acceleration_structure(
+                            src_mtl, dst_arg, b.usage, b.geometries.view_of(), b.instance,
+                            b.scratch_addr, b.scratch_len, b.refit_options,
+                        )?
+                    } catch { e => fail .Metal(e) }
+                } else {
+                    try {
+                        ce.build_acceleration_structure(
+                            dst_mtl, b.usage, b.geometries.view_of(), b.instance,
+                            b.scratch_addr, b.scratch_len,
+                        )?
+                    } catch { e => fail .Metal(e) }
+                }
+                port_metal4.encoder_barrier_after_encoder_stages(
+                    ce.handle(),
+                    port_metal4.STAGE_ACCELERATION_STRUCTURE,
+                    port_metal4.STAGE_ACCELERATION_STRUCTURE | vulkan_pipeline.MTL_COMPUTE_BARRIER_STAGES,
+                    port_metal4.VISIBILITY_DEVICE,
+                )
+            }
+            ctx.pending_queue_after |= port_metal4.STAGE_ACCELERATION_STRUCTURE
+            ctx.compute_dirty = true
+        }
+        .CopyAccelerationStructure { src, dst, mode } => {
+            let src_mtl = vk_get_acceleration_structure_mtl(ext, dev, src)?
+            let dst_mtl = vk_get_acceleration_structure_mtl(ext, dev, dst)?
+            ctx.keep_alive.push(port_metal4.retain(src_mtl.handle()))
+            ctx.keep_alive.push(port_metal4.retain(dst_mtl.handle()))
+            let ce = ctx.ensure_compute_for_op()?
+            if mode == vulkan_types.VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR {
+                try { ce.copy_and_compact_acceleration_structure(src_mtl, dst_mtl)? } catch {
+                    e => fail .Metal(e)
+                }
+            } else {
+                try { ce.copy_acceleration_structure(src_mtl, dst_mtl)? } catch { e => fail .Metal(e) }
+            }
+            port_metal4.encoder_barrier_after_encoder_stages(
+                ce.handle(),
+                port_metal4.STAGE_ACCELERATION_STRUCTURE,
+                port_metal4.STAGE_ACCELERATION_STRUCTURE | vulkan_pipeline.MTL_COMPUTE_BARRIER_STAGES,
+                port_metal4.VISIBILITY_DEVICE,
+            )
+            ctx.pending_queue_after |= port_metal4.STAGE_ACCELERATION_STRUCTURE
+            ctx.compute_dirty = true
+        }
+        .WriteAccelerationStructuresProperties { sources, query_pool, first_query } => {
+            let (avail_buf, slots): (port_metal4.Buffer, Vec<(port_metal4.Buffer, u64)>) = {
+                let qp = try { ext.query_pools.get_checked_view(query_pool.raw)? } catch { e => fail .Vk(e) }
+                let out: Vec<(port_metal4.Buffer, u64)> = Vec.with_capacity(sources.len())
+                for i in 0u64..sources.len() {
+                    let q = first_query + i.to_u32()
+                    let idx = q / MAX_VIS_CHUNK_ENTRIES
+                    let local = q % MAX_VIS_CHUNK_ENTRIES
+                    out.push((qp.vis_chunks[idx.to_u64()], local.to_u64() * 8u64))
+                }
+                (qp.availability, move out)
+            }
+            let ce = ctx.ensure_compute_for_op()?
+            for i in 0u64..sources.len() {
+                let src_mtl = vk_get_acceleration_structure_mtl(ext, dev, sources[i])?
+                let (vbuf, voff) = slots[i]
+                ctx.keep_alive.push(port_metal4.retain(src_mtl.handle()))
+                ctx.keep_alive.push(port_metal4.retain(vbuf.handle()))
+                let dst_va = checked_add_u64(vbuf.gpu_address(), voff)?
+                try { ce.write_compacted_acceleration_structure_size(src_mtl, dst_va, 8u64)? } catch {
+                    e => fail .Metal(e)
+                }
+                ctx.pending_avail.push(PendingAvailWrite { avail_buf, query: first_query + i.to_u32() })
+            }
+            port_metal4.encoder_barrier_after_encoder_stages(
+                ce.handle(),
+                port_metal4.STAGE_ACCELERATION_STRUCTURE,
+                vulkan_pipeline.MTL_COMPUTE_BARRIER_STAGES,
+                port_metal4.VISIBILITY_DEVICE,
+            )
+            ctx.pending_queue_after |= port_metal4.STAGE_ACCELERATION_STRUCTURE
+            ctx.compute_dirty = true
+            ctx.flush_pending_availability()?
         }
         .BeginDebugLabel { label } => {
             let safe = non_empty_label(label, "vk-debug-group")
@@ -3537,7 +3849,7 @@ pub fn vk_end_command_buffer_ext(
     let ext_cursor: u64 = 0
     for ci in 0u64..cmds.len() {
         while ext_cursor < ext_cmds.len() && ext_cmds[ext_cursor].at_index <= ci {
-            if (try ext_encode_ext_cmd(mut ext, dev, mut ctx, ext_cmds[ext_cursor].cmd)) is .Err(e) {
+            if (try ext_encode_ext_cmd(mut ext, pstate, dev, mut ctx, ext_cmds[ext_cursor].cmd)) is .Err(e) {
                 release_ext_lower_ctx_on_error(dev.mtl, move ctx)
                 st.finalized = true
                 ext.cb_states.insert(cb.raw, move st)
@@ -3555,7 +3867,7 @@ pub fn vk_end_command_buffer_ext(
         }
     }
     while ext_cursor < ext_cmds.len() {
-        if (try ext_encode_ext_cmd(mut ext, dev, mut ctx, ext_cmds[ext_cursor].cmd)) is .Err(e) {
+        if (try ext_encode_ext_cmd(mut ext, pstate, dev, mut ctx, ext_cmds[ext_cursor].cmd)) is .Err(e) {
             release_ext_lower_ctx_on_error(dev.mtl, move ctx)
             st.finalized = true
             ext.cb_states.insert(cb.raw, move st)
@@ -3650,6 +3962,309 @@ pub fn vk_queue_submit_ext(
 }
 
 // ---------------------------------------------------------------------------
+// Indirect draw/dispatch, ICB, and dynamic vertex stride (`port_metal4` v3)
+// ---------------------------------------------------------------------------
+
+/// `MTLBufferLayoutStrideDynamic` (`0xFFFF_FFFF_FFFF_FFFF`) for 64-bit dynamic vertex strides.
+pub const BUFFER_LAYOUT_STRIDE_DYNAMIC: u64 = port_metal4.BUFFER_LAYOUT_STRIDE_DYNAMIC
+
+/// Build a fixed-stride `port_metal4.VertexLayoutDescV3` (`input_rate`: `0` = vertex, `1` = instance).
+pub fn vk_vertex_layout_fixed(
+    buffer_index: u32,
+    stride: u64,
+    input_rate: u32,
+) -> port_metal4.VertexLayoutDescV3 {
+    let step = if input_rate == 1u32 {
+        port_metal4.VERTEX_STEP_PER_INSTANCE
+    } else {
+        port_metal4.VERTEX_STEP_PER_VERTEX
+    }
+    port_metal4.VertexLayoutDescV3.fixed(buffer_index, stride, step, 1u32)
+}
+
+/// Build a dynamic-stride (`BUFFER_LAYOUT_STRIDE_DYNAMIC`) `port_metal4.VertexLayoutDescV3`.
+pub fn vk_vertex_layout_dynamic(
+    buffer_index: u32,
+    input_rate: u32,
+) -> port_metal4.VertexLayoutDescV3 {
+    let step = if input_rate == 1u32 {
+        port_metal4.VERTEX_STEP_PER_INSTANCE
+    } else {
+        port_metal4.VERTEX_STEP_PER_VERTEX
+    }
+    port_metal4.VertexLayoutDescV3.dynamic(buffer_index, step, 1u32)
+}
+
+/// Create a Metal 4 render pipeline via `port_metal4.RenderPipeline.new_v3`
+/// supporting 64-bit `VertexLayoutDescV3` strides (including `BUFFER_LAYOUT_STRIDE_DYNAMIC`).
+pub fn vk_create_render_pipeline_v3(
+    compiler: port_metal4.Compiler,
+    archive: port_metal4.Archive,
+    serializer: port_metal4.PipelineSerializer,
+    vs_lib: port_metal4.Library,
+    vs_name: str,
+    fs_lib: port_metal4.Library,
+    fs_name: str,
+    attrs: [port_metal4.VertexAttrDesc],
+    layouts: [port_metal4.VertexLayoutDescV3],
+    colors: [port_metal4.ColorAttachmentDesc],
+    opts: port_metal4.RenderPipelineOpts,
+    label: str,
+) -> port_metal4.RenderPipeline needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    let lbl = non_empty_label(label, "vk-render-pso-v3")
+    try {
+        port_metal4.RenderPipeline.new_v3(
+            compiler, archive, serializer, vs_lib, vs_name, fs_lib, fs_name,
+            attrs, layouts, colors, opts, lbl,
+        )?
+    } catch { e => fail .Metal(e) }
+}
+
+/// Record `vkCmdDrawIndirect` onto `cb` (inside an active render pass / dynamic rendering).
+pub fn vk_cmd_draw_indirect(
+    mut ext: VulkanExtState,
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    buffer: vulkan_types.VkBuffer,
+    offset: u64,
+    draw_count: u32,
+    stride: u32,
+) fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    ensure_pipeline_device(pstate, dev)?
+    let (cb_st, in_rp, cmd_len) = {
+        let obj = try { pstate.command_buffers.get_checked_view(cb.raw)? } catch { e => fail .Vk(e) }
+        (obj.state, obj.in_render_pass, obj.commands.len())
+    }
+    if cb_st != .Recording || !in_rp { fail .Vk(.InvalidArgument) }
+    if (offset % 4u64) != 0u64 { fail .Vk(.InvalidAlignment) }
+    if draw_count == 0u32 { return }
+    if draw_count > 1u32 {
+        if stride < 16u32 { fail .Vk(.InvalidArgument) }
+        if (stride % 4u32) != 0u32 { fail .Vk(.InvalidAlignment) }
+    }
+    let span = if draw_count > 1u32 {
+        checked_add_u64(checked_mul_u64((draw_count - 1u32).to_u64(), stride.to_u64())?, 16u64)?
+    } else {
+        16u64
+    }
+    {
+        let b = try { dev.buffers.get_checked_view(buffer.raw)? } catch { e => fail .Vk(e) }
+        if b.mtl.is_none() || checked_add_u64(offset, span)? > b.size {
+            fail .Vk(.InvalidArgument)
+        }
+    }
+    let st = take_or_init_cb_state(mut ext, cb.raw, cmd_len)
+    st.last_cmd_len = cmd_len
+    st.cmds.push(AnchoredExtCmd {
+        at_index: cmd_len
+        cmd: .DrawIndirect { buffer, offset, draw_count, stride }
+    })
+    ext.cb_states.insert(cb.raw, move st)
+}
+
+/// Record `vkCmdDrawIndexedIndirect` onto `cb` (inside an active render pass / dynamic rendering).
+pub fn vk_cmd_draw_indexed_indirect(
+    mut ext: VulkanExtState,
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    buffer: vulkan_types.VkBuffer,
+    offset: u64,
+    draw_count: u32,
+    stride: u32,
+) fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    ensure_pipeline_device(pstate, dev)?
+    let (cb_st, in_rp, cmd_len) = {
+        let obj = try { pstate.command_buffers.get_checked_view(cb.raw)? } catch { e => fail .Vk(e) }
+        (obj.state, obj.in_render_pass, obj.commands.len())
+    }
+    if cb_st != .Recording || !in_rp { fail .Vk(.InvalidArgument) }
+    if (offset % 4u64) != 0u64 { fail .Vk(.InvalidAlignment) }
+    if draw_count == 0u32 { return }
+    if draw_count > 1u32 {
+        if stride < 20u32 { fail .Vk(.InvalidArgument) }
+        if (stride % 4u32) != 0u32 { fail .Vk(.InvalidAlignment) }
+    }
+    let span = if draw_count > 1u32 {
+        checked_add_u64(checked_mul_u64((draw_count - 1u32).to_u64(), stride.to_u64())?, 20u64)?
+    } else {
+        20u64
+    }
+    {
+        let b = try { dev.buffers.get_checked_view(buffer.raw)? } catch { e => fail .Vk(e) }
+        if b.mtl.is_none() || checked_add_u64(offset, span)? > b.size {
+            fail .Vk(.InvalidArgument)
+        }
+    }
+    let st = take_or_init_cb_state(mut ext, cb.raw, cmd_len)
+    st.last_cmd_len = cmd_len
+    st.cmds.push(AnchoredExtCmd {
+        at_index: cmd_len
+        cmd: .DrawIndexedIndirect { buffer, offset, draw_count, stride }
+    })
+    ext.cb_states.insert(cb.raw, move st)
+}
+
+/// Record `vkCmdDispatchIndirect` onto `cb` (outside any render pass).
+pub fn vk_cmd_dispatch_indirect(
+    mut ext: VulkanExtState,
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    buffer: vulkan_types.VkBuffer,
+    offset: u64,
+) fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    ensure_pipeline_device(pstate, dev)?
+    let (cb_st, in_rp, cmd_len) = {
+        let obj = try { pstate.command_buffers.get_checked_view(cb.raw)? } catch { e => fail .Vk(e) }
+        (obj.state, obj.in_render_pass, obj.commands.len())
+    }
+    if cb_st != .Recording || in_rp { fail .Vk(.InvalidArgument) }
+    if (offset % 4u64) != 0u64 { fail .Vk(.InvalidAlignment) }
+    {
+        let b = try { dev.buffers.get_checked_view(buffer.raw)? } catch { e => fail .Vk(e) }
+        if b.mtl.is_none() || checked_add_u64(offset, 12u64)? > b.size {
+            fail .Vk(.InvalidArgument)
+        }
+    }
+    let st = take_or_init_cb_state(mut ext, cb.raw, cmd_len)
+    st.last_cmd_len = cmd_len
+    st.cmds.push(AnchoredExtCmd {
+        at_index: cmd_len
+        cmd: .DispatchIndirect { buffer, offset }
+    })
+    ext.cb_states.insert(cb.raw, move st)
+}
+
+/// Direct `port_metal4.RenderEncoder.draw_primitives_indirect` helper.
+pub fn vk_draw_primitives_indirect_on_encoder(
+    enc: port_metal4.RenderEncoder,
+    prim_type: u32,
+    indirect_gpu_addr: u64,
+) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    try { enc.draw_primitives_indirect(prim_type, indirect_gpu_addr)? } catch { e => fail .Metal(e) }
+}
+
+/// Direct `port_metal4.RenderEncoder.draw_indexed_primitives_indirect` helper.
+pub fn vk_draw_indexed_primitives_indirect_on_encoder(
+    enc: port_metal4.RenderEncoder,
+    prim_type: u32,
+    index_type: u32,
+    index_gpu_addr: u64,
+    index_len: u64,
+    indirect_gpu_addr: u64,
+) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    try {
+        enc.draw_indexed_primitives_indirect(prim_type, index_type, index_gpu_addr, index_len, indirect_gpu_addr)?
+    } catch { e => fail .Metal(e) }
+}
+
+/// Direct `port_metal4.ComputeEncoder.dispatch_threadgroups_indirect` helper.
+pub fn vk_dispatch_threadgroups_indirect_on_encoder(
+    enc: port_metal4.ComputeEncoder,
+    indirect_gpu_addr: u64,
+    tx: u32,
+    ty: u32,
+    tz: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    try { enc.dispatch_threadgroups_indirect(indirect_gpu_addr, tx, ty, tz)? } catch { e => fail .Metal(e) }
+}
+
+/// Owned `MTLIndirectCommandBuffer` wrapper (16 B; call `.destroy(dev)` once on the owning copy).
+@derive(Copy, Eq)
+pub struct VkIndirectCommandBuffer {
+    priv mtl: port_metal4.IndirectCommandBuffer
+    priv max_command_count: u32
+    priv destroyed: bool
+}
+
+pub fn VkIndirectCommandBuffer.create(
+    dev: vulkan_resources.VulkanDevice,
+    desc: port_metal4.IndirectCommandBufferDesc,
+    max_command_count: u32,
+    resource_options: u32,
+    label: str,
+) -> VkIndirectCommandBuffer needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtError } {
+    let lbl = non_empty_label(label, "vk-icb")
+    let raw = try {
+        port_metal4.IndirectCommandBuffer.new(dev.mtl.dev, desc, max_command_count, resource_options, lbl)?
+    } catch { e => fail .Metal(e) }
+    dev.mtl.add_resident(raw.handle())
+    VkIndirectCommandBuffer { mtl: raw, max_command_count, destroyed: false }
+}
+
+pub fn VkIndirectCommandBuffer.mtl(icb: VkIndirectCommandBuffer) -> port_metal4.IndirectCommandBuffer { icb.mtl }
+pub fn VkIndirectCommandBuffer.handle(icb: VkIndirectCommandBuffer) -> port_metal4.MtlHandle { icb.mtl.handle() }
+pub fn VkIndirectCommandBuffer.max_command_count(icb: VkIndirectCommandBuffer) -> u32 { icb.max_command_count }
+pub fn VkIndirectCommandBuffer.is_destroyed(icb: VkIndirectCommandBuffer) -> bool { icb.destroyed }
+
+pub fn VkIndirectCommandBuffer.size(icb: VkIndirectCommandBuffer) -> u64 needs { port_metal4.Metal4Ffi } {
+    if icb.destroyed || icb.mtl.is_null() { return 0u64 }
+    icb.mtl.size()
+}
+
+pub fn VkIndirectCommandBuffer.gpu_resource_id(icb: VkIndirectCommandBuffer) -> u64 needs { port_metal4.Metal4Ffi } {
+    if icb.destroyed || icb.mtl.is_null() { return 0u64 }
+    icb.mtl.gpu_resource_id()
+}
+
+pub fn VkIndirectCommandBuffer.reset_with_range(
+    icb: VkIndirectCommandBuffer,
+    start: u32,
+    count: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    if icb.destroyed || icb.mtl.is_null() { fail .Vk(.InvalidHandle) }
+    try { icb.mtl.reset_with_range(start, count)? } catch { e => fail .Metal(e) }
+}
+
+pub fn VkIndirectCommandBuffer.reset_on_compute_encoder(
+    icb: VkIndirectCommandBuffer,
+    enc: port_metal4.ComputeEncoder,
+    start: u32,
+    count: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    if icb.destroyed || icb.mtl.is_null() { fail .Vk(.InvalidHandle) }
+    try { enc.reset_commands_in_buffer(icb.mtl, start, count)? } catch { e => fail .Metal(e) }
+}
+
+pub fn VkIndirectCommandBuffer.execute_on_render_encoder(
+    icb: VkIndirectCommandBuffer,
+    enc: port_metal4.RenderEncoder,
+    start: u32,
+    count: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    if icb.destroyed || icb.mtl.is_null() { fail .Vk(.InvalidHandle) }
+    try { enc.execute_commands_in_buffer(icb.mtl, start, count)? } catch { e => fail .Metal(e) }
+}
+
+pub fn VkIndirectCommandBuffer.execute_on_compute_encoder(
+    icb: VkIndirectCommandBuffer,
+    enc: port_metal4.ComputeEncoder,
+    start: u32,
+    count: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    if icb.destroyed || icb.mtl.is_null() { fail .Vk(.InvalidHandle) }
+    try { enc.execute_commands_in_buffer(icb.mtl, start, count)? } catch { e => fail .Metal(e) }
+}
+
+pub fn VkIndirectCommandBuffer.destroy(
+    mut icb: VkIndirectCommandBuffer,
+    dev: vulkan_resources.VulkanDevice,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if icb.destroyed { return }
+    icb.destroyed = true
+    if !icb.mtl.is_null() {
+        dev.mtl.remove_resident(icb.mtl.handle())
+        port_metal4.release(icb.mtl.handle())
+        icb.mtl = port_metal4.IndirectCommandBuffer.null()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Strictly honest extension capability & entrypoint registry
 // ---------------------------------------------------------------------------
 
@@ -3660,17 +4275,29 @@ pub fn ext_instance_extensions() -> Vec<vulkan_resources.ExtensionInfo> {
     ]
 }
 
-/// Return ONLY the device extensions newly backed by `vulkan_ext`.
-///
-/// Ray tracing (`VK_KHR_ray_tracing_pipeline`, `VK_KHR_acceleration_structure`,
-/// `VK_KHR_ray_query`, `VK_KHR_deferred_host_operations`), mesh shaders
-/// (`VK_EXT_mesh_shader`), and transform feedback (`VK_EXT_transform_feedback`)
-/// are intentionally omitted until every required `port_metal4` primitive is wired.
+/// Return ONLY the device extensions backed by `vulkan_ext` unconditionally
+/// (without probing a specific `MTLDevice`). Use `ext_device_extensions_for_device`
+/// to include `VK_KHR_acceleration_structure` when `dev.supports_raytracing()` is true.
 pub fn ext_device_extensions() -> Vec<vulkan_resources.ExtensionInfo> {
     [
         vulkan_resources.ExtensionInfo { name: "VK_EXT_host_query_reset", spec_version: 1 },
         vulkan_resources.ExtensionInfo { name: "VK_KHR_push_descriptor", spec_version: 2 },
     ]
+}
+
+/// Return device extensions backed by `vulkan_ext` on `dev`, adding
+/// `VK_KHR_acceleration_structure` strictly when `dev.supports_raytracing()` is true
+/// (never hardcoded). `VK_KHR_ray_tracing_pipeline`, `VK_KHR_ray_query`,
+/// `VK_KHR_deferred_host_operations`, `VK_EXT_mesh_shader`, and
+/// `VK_EXT_transform_feedback` remain omitted until full Vulkan-spec lowering lands.
+pub fn ext_device_extensions_for_device(
+    dev: port_metal4.Device,
+) -> Vec<vulkan_resources.ExtensionInfo> needs { port_metal4.Metal4Ffi } {
+    let out = ext_device_extensions()
+    if dev.supports_raytracing() {
+        out.push(vulkan_resources.ExtensionInfo { name: "VK_KHR_acceleration_structure", spec_version: 13 })
+    }
+    out
 }
 
 /// Return all supported instance extensions (`vulkan_resources` + `vulkan_ext`).
@@ -3683,13 +4310,14 @@ pub fn supported_instance_extensions() -> Vec<vulkan_resources.ExtensionInfo> {
     out
 }
 
-/// Return all supported device extensions (`vulkan_resources` + `vulkan_ext`).
+/// Return all supported device extensions (`vulkan_resources` + `vulkan_ext`),
+/// gating `VK_KHR_acceleration_structure` on `mtl.dev.supports_raytracing()`.
 pub fn supported_device_extensions(
     mtl: metal_core.device.Device,
     config: vulkan_resources.DeviceConfig,
 ) -> Vec<vulkan_resources.ExtensionInfo> needs { port_metal4.Metal4Ffi } {
     let out = vulkan_resources.supported_device_extensions(mtl, config)
-    let extra = ext_device_extensions()
+    let extra = ext_device_extensions_for_device(mtl.dev)
     for i in 0u64..extra.len() {
         out.push(extra[i].clone())
     }
@@ -3706,9 +4334,21 @@ pub enum ExtProcId {
     CmdResetQueryPool
     CmdBeginQuery
     CmdEndQuery
+    CmdWriteTimestamp
+    CmdWriteTimestamp2
     CmdCopyQueryPoolResults
     GetQueryPoolResults
     CmdResolveImage
+    CmdDrawIndirect
+    CmdDrawIndexedIndirect
+    CmdDispatchIndirect
+    GetAccelerationStructureBuildSizesKhr
+    CreateAccelerationStructureKhr
+    DestroyAccelerationStructureKhr
+    GetAccelerationStructureDeviceAddressKhr
+    CmdBuildAccelerationStructuresKhr
+    CmdCopyAccelerationStructureKhr
+    CmdWriteAccelerationStructuresPropertiesKhr
     CmdPushDescriptorSetKhr
     CmdSetViewportWithCount
     CmdSetViewportWithCountExt
@@ -3720,10 +4360,8 @@ pub enum ExtProcId {
     CmdInsertDebugUtilsLabelExt
 }
 
-/// Canonical names of the 19 entrypoints genuinely backed by `vulkan_ext`.
-///
-/// Unbacked entrypoints (`vkCmdWriteTimestamp*`, `vk*AccelerationStructure*`,
-/// `vk*RayTracing*`, `vkCmdTraceRaysKHR`, `vkCmdDrawMeshTasksEXT`) are strictly excluded.
+/// Historical 19 baseline entrypoint names (kept at fixed length 19 for ABI/type
+/// compatibility). Call `ext_proc_names()` for all 31 backed entrypoints.
 pub const VULKAN_EXT_PROC_NAMES: [str; 19] = [
     "vkCreateQueryPool",
     "vkDestroyQueryPool",
@@ -3746,11 +4384,33 @@ pub const VULKAN_EXT_PROC_NAMES: [str; 19] = [
     "vkCmdInsertDebugUtilsLabelEXT",
 ]
 
-/// Return the slice/vec of genuinely backed `vulkan_ext` entrypoint names.
+/// Additional 12 entrypoints newly backed on `port_metal4` v3.
+pub const VULKAN_EXT_V3_PROC_NAMES: [str; 12] = [
+    "vkCmdWriteTimestamp",
+    "vkCmdWriteTimestamp2",
+    "vkCmdDrawIndirect",
+    "vkCmdDrawIndexedIndirect",
+    "vkCmdDispatchIndirect",
+    "vkGetAccelerationStructureBuildSizesKHR",
+    "vkCreateAccelerationStructureKHR",
+    "vkDestroyAccelerationStructureKHR",
+    "vkGetAccelerationStructureDeviceAddressKHR",
+    "vkCmdBuildAccelerationStructuresKHR",
+    "vkCmdCopyAccelerationStructureKHR",
+    "vkCmdWriteAccelerationStructuresPropertiesKHR",
+]
+
+/// Return all genuinely backed `vulkan_ext` entrypoint names (19 baseline + 12 v3 = 31).
+/// Full SBT RT pipeline entrypoints (`vkCreateRayTracingPipelinesKHR`,
+/// `vkGetRayTracingShaderGroupHandlesKHR`, `vkCmdTraceRaysKHR`) and
+/// `vkCmdDrawMeshTasksEXT` remain strictly excluded.
 pub fn ext_proc_names() -> Vec<str> {
-    let out: Vec<str> = Vec.with_capacity(VULKAN_EXT_PROC_NAMES.len())
+    let out: Vec<str> = Vec.with_capacity(VULKAN_EXT_PROC_NAMES.len() + VULKAN_EXT_V3_PROC_NAMES.len())
     for i in 0u64..VULKAN_EXT_PROC_NAMES.len() {
         out.push(VULKAN_EXT_PROC_NAMES[i].clone())
+    }
+    for i in 0u64..VULKAN_EXT_V3_PROC_NAMES.len() {
+        out.push(VULKAN_EXT_V3_PROC_NAMES[i].clone())
     }
     out
 }
@@ -3765,9 +4425,21 @@ pub fn vk_get_ext_proc_name(name: str) -> Option<ExtProcId> {
         "vkCmdResetQueryPool" => .Some(.CmdResetQueryPool)
         "vkCmdBeginQuery" => .Some(.CmdBeginQuery)
         "vkCmdEndQuery" => .Some(.CmdEndQuery)
+        "vkCmdWriteTimestamp" => .Some(.CmdWriteTimestamp)
+        "vkCmdWriteTimestamp2" => .Some(.CmdWriteTimestamp2)
         "vkCmdCopyQueryPoolResults" => .Some(.CmdCopyQueryPoolResults)
         "vkGetQueryPoolResults" => .Some(.GetQueryPoolResults)
         "vkCmdResolveImage" => .Some(.CmdResolveImage)
+        "vkCmdDrawIndirect" => .Some(.CmdDrawIndirect)
+        "vkCmdDrawIndexedIndirect" => .Some(.CmdDrawIndexedIndirect)
+        "vkCmdDispatchIndirect" => .Some(.CmdDispatchIndirect)
+        "vkGetAccelerationStructureBuildSizesKHR" => .Some(.GetAccelerationStructureBuildSizesKhr)
+        "vkCreateAccelerationStructureKHR" => .Some(.CreateAccelerationStructureKhr)
+        "vkDestroyAccelerationStructureKHR" => .Some(.DestroyAccelerationStructureKhr)
+        "vkGetAccelerationStructureDeviceAddressKHR" => .Some(.GetAccelerationStructureDeviceAddressKhr)
+        "vkCmdBuildAccelerationStructuresKHR" => .Some(.CmdBuildAccelerationStructuresKhr)
+        "vkCmdCopyAccelerationStructureKHR" => .Some(.CmdCopyAccelerationStructureKhr)
+        "vkCmdWriteAccelerationStructuresPropertiesKHR" => .Some(.CmdWriteAccelerationStructuresPropertiesKhr)
         "vkCmdPushDescriptorSetKHR" => .Some(.CmdPushDescriptorSetKhr)
         "vkCmdSetViewportWithCount" => .Some(.CmdSetViewportWithCount)
         "vkCmdSetViewportWithCountEXT" => .Some(.CmdSetViewportWithCountExt)
@@ -3794,6 +4466,13 @@ priv fn ext_proc_required_device_ext(id: ExtProcId) -> Option<str> {
     match id {
         .ResetQueryPoolExt => .Some("VK_EXT_host_query_reset")
         .CmdPushDescriptorSetKhr => .Some("VK_KHR_push_descriptor")
+        .GetAccelerationStructureBuildSizesKhr
+            | .CreateAccelerationStructureKhr
+            | .DestroyAccelerationStructureKhr
+            | .GetAccelerationStructureDeviceAddressKhr
+            | .CmdBuildAccelerationStructuresKhr
+            | .CmdCopyAccelerationStructureKhr
+            | .CmdWriteAccelerationStructuresPropertiesKhr => .Some("VK_KHR_acceleration_structure")
         _ => .None
     }
 }

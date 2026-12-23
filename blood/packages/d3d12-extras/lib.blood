@@ -1,23 +1,27 @@
 /// Game-agnostic D3D12 extras layered over `d3d12_cmdlist`, `d3d12_pipeline`,
 /// `d3d12_resources`, `d3d12_types`, `dxbc_core`, `port_bytes`, and
-/// `port_metal4` v2.
+/// `port_metal4` v3.
 ///
 /// Modules in this namespace:
-/// - `indirect.blood`: command signatures, validation, and live CPU-expanded
-///   `ExecuteIndirect` execution (with honest `UnsupportedBridge` for missing
-///   native GPU-indirect / ICB / `DispatchMesh` / `DispatchRays` selectors).
+/// - `indirect.blood`: command signatures, validation, live CPU-expanded
+///   `ExecuteIndirect` execution onto `d3d12_cmdlist`, and live `port_metal4`
+///   v3 native indirect draw/dispatch and `IndirectCommandBuffer` helpers.
 /// - `query.blood`: `QueryHeap` (occlusion, binary occlusion, timestamp,
 ///   copy-queue timestamp, pipeline statistics), live visibility-result buffer
-///   execution via `port_metal4` (chunked at 32,768 entries for AGX 15-bit slot
-///   safety), and honest `UnsupportedBridge` for missing counter-heap selectors.
+///   execution (chunked at 32,768 entries for AGX 15-bit slot safety), live
+///   `port_metal4` v3 `CounterHeap` timestamp queries (write, GPU/CPU resolve,
+///   invalidate), and honest `UnsupportedBridge` for `PipelineStatistics` and
+///   `StreamOutputStatistics` (never fabricating counters).
 /// - `passtiming.blood`: pure, zero-fabrication pass-timing collector, hotspot
-///   aggregation, and text / RFC 8259 JSON formatting.
+///   aggregation, text / RFC 8259 JSON formatting, and OFF-by-default
+///   `GpuPassTimer` backed by `QueryHeap` `CounterHeap` timestamps.
 /// - `hazard_audit.blood`: pure, deterministic, OFF-by-default per-subresource
 ///   state tracker and hazard auditor for legacy and Enhanced Barriers.
 /// - `rt_mesh_fx.blood`: DXR 1.1 acceleration-structure, 64-byte instance desc,
-///   and SBT descriptors/validation; AS+MS+PS mesh pipeline validation; and
-///   MetalFX spatial (live) plus temporal / denoised / frame-interpolator
-///   descriptors and validation.
+///   and SBT descriptors/validation plus live `port_metal4` v3 AS, VFT/IFT,
+///   and compute-backed `dispatch_rays`; live `MeshRenderPipeline` and direct /
+///   indirect mesh draws; and live MetalFX spatial, temporal, temporal
+///   denoised, and frame-interpolator wrappers.
 namespace d3d12_extras
 
 /// Public package ABI version.
@@ -210,9 +214,9 @@ fn make_zero_vec(len: u64) -> Vec<u8> {
 /// Backing status of a bridge operation required by `d3d12_extras`.
 @derive(Copy, Eq, Hash, Show)
 pub enum BridgeStatus {
-    /// Directly backed by `port_metal4` v2 (and/or `d3d12-{resources,cmdlist}`).
+    /// Directly backed by `port_metal4` v3 (and/or `d3d12-{resources,cmdlist}`).
     Live
-    /// Absent from the current bridge; callers receive `ExtrasError.UnsupportedBridge`.
+    /// Absent from the current bridge or SDK; callers receive `ExtrasError.UnsupportedBridge`.
     UnsupportedBridge
 }
 
@@ -225,8 +229,29 @@ pub struct BridgeSelector {
     pub detail: str
 }
 
+/// Summary counts over `bridge_selector_inventory()` (28 bytes, `Copy`).
+@derive(Copy, Eq, Hash, Show)
+pub struct BridgeInventorySummary {
+    pub total: u32
+    pub live: u32
+    pub unsupported_bridge: u32
+    pub port_metal4_v3_total: u32
+    pub port_metal4_v3_live: u32
+    pub port_metal4_v3_unsupported: u32
+    pub sibling_cmdlist_unsupported: u32
+}
+
 /// Return the exact list of live-backed and missing bridge selectors for
-/// `d3d12_extras` against `port_metal4` v2 (useful for planning `port-metal4` v3).
+/// `d3d12_extras` against `port_metal4` v3.
+///
+/// Of the 36 `port_metal4` v3 inventory selectors, 35 are backed (`#1–#12`,
+/// `#14–#36`; note `#24` `ComputeEncoder.dispatch_rays` is compute-dispatch-
+/// backed via `MTL4ArgumentTable.setResource` + `dispatchThreads` because
+/// Metal 4 has no native SBT/`dispatchRays` selector), and `#13`
+/// (`port_metal4::CounterHeap.pipeline_statistics`) remains `UnsupportedBridge`
+/// because `MTL4CounterHeapType` only defines `Invalid` and `Timestamp`.
+/// One sibling `d3d12_cmdlist` entry (`RenderPass.visibility_result_buf`) also
+/// remains `UnsupportedBridge` on the `CmdListId` path.
 pub fn bridge_selector_inventory() -> Vec<BridgeSelector> {
     [
         // --- Indirect execution ---
@@ -235,13 +260,13 @@ pub fn bridge_selector_inventory() -> Vec<BridgeSelector> {
         BridgeSelector { area: "indirect", selector: "port_metal4::ComputeEncoder.dispatch_threadgroups", status: .Live, detail: "CPU-expanded ExecuteIndirect Dispatch via d3d12_cmdlist" }
         BridgeSelector { area: "indirect", selector: "port_metal4::ArgumentTable.set_address_stride", status: .Live, detail: "Per-command VBV updates during CPU-expanded ExecuteIndirect" }
         BridgeSelector { area: "indirect", selector: "port_metal4::Buffer.read", status: .Live, detail: "Reads CPU-accessible argument and count buffers" }
-        BridgeSelector { area: "indirect", selector: "port_metal4::RenderEncoder.draw_primitives_indirect", status: .UnsupportedBridge, detail: "GPU-driven Draw from private MTLBuffer" }
-        BridgeSelector { area: "indirect", selector: "port_metal4::RenderEncoder.draw_indexed_primitives_indirect", status: .UnsupportedBridge, detail: "GPU-driven DrawIndexed from private MTLBuffer" }
-        BridgeSelector { area: "indirect", selector: "port_metal4::ComputeEncoder.dispatch_threadgroups_indirect", status: .UnsupportedBridge, detail: "GPU-driven Dispatch from private MTLBuffer" }
-        BridgeSelector { area: "indirect", selector: "port_metal4::IndirectCommandBuffer.new", status: .UnsupportedBridge, detail: "MTLIndirectCommandBuffer allocation" }
-        BridgeSelector { area: "indirect", selector: "port_metal4::IndirectCommandBuffer.reset_with_range", status: .UnsupportedBridge, detail: "MTLIndirectCommandBuffer range reset" }
-        BridgeSelector { area: "indirect", selector: "port_metal4::RenderEncoder.execute_commands_in_buffer", status: .UnsupportedBridge, detail: "Render-encoder ICB execution" }
-        BridgeSelector { area: "indirect", selector: "port_metal4::ComputeEncoder.execute_commands_in_buffer", status: .UnsupportedBridge, detail: "Compute-encoder ICB execution" }
+        BridgeSelector { area: "indirect", selector: "port_metal4::RenderEncoder.draw_primitives_indirect", status: .Live, detail: "v3 #1: native GPU-driven Draw from MTLBuffer via RenderEncoder" }
+        BridgeSelector { area: "indirect", selector: "port_metal4::RenderEncoder.draw_indexed_primitives_indirect", status: .Live, detail: "v3 #2: native GPU-driven DrawIndexed from MTLBuffer via RenderEncoder" }
+        BridgeSelector { area: "indirect", selector: "port_metal4::ComputeEncoder.dispatch_threadgroups_indirect", status: .Live, detail: "v3 #3: native GPU-driven Dispatch from MTLBuffer via ComputeEncoder" }
+        BridgeSelector { area: "indirect", selector: "port_metal4::IndirectCommandBuffer.new", status: .Live, detail: "v3 #4: MTLIndirectCommandBuffer allocation (plus size and gpu_resource_id)" }
+        BridgeSelector { area: "indirect", selector: "port_metal4::IndirectCommandBuffer.reset_with_range", status: .Live, detail: "v3 #5: CPU-side ICB range reset (plus ComputeEncoder.reset_commands_in_buffer)" }
+        BridgeSelector { area: "indirect", selector: "port_metal4::RenderEncoder.execute_commands_in_buffer", status: .Live, detail: "v3 #6: Render-encoder ICB execution" }
+        BridgeSelector { area: "indirect", selector: "port_metal4::ComputeEncoder.execute_commands_in_buffer", status: .Live, detail: "v3 #7: Compute-encoder ICB execution" }
         // --- Queries ---
         BridgeSelector { area: "query", selector: "port_metal4::Device.timestamp_frequency", status: .Live, detail: "GPU timestamp frequency in Hz" }
         BridgeSelector { area: "query", selector: "port_metal4::RenderPassDesc.visibility_result_buf", status: .Live, detail: "MTL4RenderPassDescriptor.visibilityResultBuffer" }
@@ -250,40 +275,103 @@ pub fn bridge_selector_inventory() -> Vec<BridgeSelector> {
         BridgeSelector { area: "query", selector: "port_metal4::ComputeEncoder.fill_buffer", status: .Live, detail: "Occlusion query slot reset" }
         BridgeSelector { area: "query", selector: "port_metal4::ComputeEncoder.dispatch_threads", status: .Live, detail: "GPU 0/1 normalization for BinaryOcclusion resolves" }
         BridgeSelector { area: "query", selector: "d3d12_cmdlist::RenderPass.visibility_result_buf", status: .UnsupportedBridge, detail: "CmdListId render pass does not yet attach visibility_result_buf; use RenderEncoder path" }
-        BridgeSelector { area: "query", selector: "port_metal4::CounterHeap.new", status: .UnsupportedBridge, detail: "MTL4CounterHeap allocation for timestamp queries" }
-        BridgeSelector { area: "query", selector: "port_metal4::CommandBuffer.write_timestamp", status: .UnsupportedBridge, detail: "Command-buffer GPU timestamp write" }
-        BridgeSelector { area: "query", selector: "port_metal4::CommandEncoder.write_timestamp", status: .UnsupportedBridge, detail: "Encoder-granularity GPU timestamp write" }
-        BridgeSelector { area: "query", selector: "port_metal4::CommandBuffer.resolve_counter_heap", status: .UnsupportedBridge, detail: "GPU-side MTL4CounterHeap resolve to buffer" }
-        BridgeSelector { area: "query", selector: "port_metal4::CounterHeap.resolve_range_cpu", status: .UnsupportedBridge, detail: "CPU-side MTL4CounterHeap range resolve" }
-        BridgeSelector { area: "query", selector: "port_metal4::CounterHeap.pipeline_statistics", status: .UnsupportedBridge, detail: "Hardware pipeline-statistics counters" }
+        BridgeSelector { area: "query", selector: "port_metal4::CounterHeap.new", status: .Live, detail: "v3 #8: MTL4CounterHeap (Timestamp) allocation (plus invalidate_range)" }
+        BridgeSelector { area: "query", selector: "port_metal4::CommandBuffer.write_timestamp", status: .Live, detail: "v3 #9: Command-buffer GPU timestamp write" }
+        BridgeSelector { area: "query", selector: "port_metal4::CommandEncoder.write_timestamp", status: .Live, detail: "v3 #10: Encoder-granularity GPU timestamp write (render, compute, polymorphic)" }
+        BridgeSelector { area: "query", selector: "port_metal4::CommandBuffer.resolve_counter_heap", status: .Live, detail: "v3 #11: GPU-side MTL4CounterHeap resolve to buffer" }
+        BridgeSelector { area: "query", selector: "port_metal4::CounterHeap.resolve_range_cpu", status: .Live, detail: "v3 #12: CPU-side MTL4CounterHeap range resolve" }
+        BridgeSelector { area: "query", selector: "port_metal4::CounterHeap.pipeline_statistics", status: .UnsupportedBridge, detail: "v3 #13: unsupported — MTL4CounterHeapType only defines Invalid and Timestamp" }
         // --- DXR 1.1 ---
-        BridgeSelector { area: "rt", selector: "port_metal4::Device.supports_raytracing", status: .UnsupportedBridge, detail: "MTLDevice.supportsRaytracing probe" }
-        BridgeSelector { area: "rt", selector: "port_metal4::Device.supports_raytracing_from_render", status: .UnsupportedBridge, detail: "MTLDevice.supportsRaytracingFromRender probe" }
-        BridgeSelector { area: "rt", selector: "port_metal4::Device.acceleration_structure_sizes", status: .UnsupportedBridge, detail: "MTLDevice accelerationStructureSizesWithDescriptor" }
-        BridgeSelector { area: "rt", selector: "port_metal4::AccelerationStructure.new", status: .UnsupportedBridge, detail: "MTLAccelerationStructure allocation" }
-        BridgeSelector { area: "rt", selector: "port_metal4::ComputeEncoder.build_acceleration_structure", status: .UnsupportedBridge, detail: "MTL4ComputeCommandEncoder buildAccelerationStructure" }
-        BridgeSelector { area: "rt", selector: "port_metal4::ComputeEncoder.refit_acceleration_structure", status: .UnsupportedBridge, detail: "MTL4ComputeCommandEncoder refitAccelerationStructure" }
-        BridgeSelector { area: "rt", selector: "port_metal4::ComputeEncoder.copy_acceleration_structure", status: .UnsupportedBridge, detail: "MTL4ComputeCommandEncoder copyAccelerationStructure" }
-        BridgeSelector { area: "rt", selector: "port_metal4::ComputeEncoder.write_compacted_acceleration_structure_size", status: .UnsupportedBridge, detail: "Compacted AS postbuild size write" }
-        BridgeSelector { area: "rt", selector: "port_metal4::VisibleFunctionTable.new", status: .UnsupportedBridge, detail: "MTLVisibleFunctionTable allocation" }
-        BridgeSelector { area: "rt", selector: "port_metal4::IntersectionFunctionTable.new", status: .UnsupportedBridge, detail: "MTLIntersectionFunctionTable allocation" }
-        BridgeSelector { area: "rt", selector: "port_metal4::ComputeEncoder.dispatch_rays", status: .UnsupportedBridge, detail: "DispatchRays traversal and function-table execution" }
+        BridgeSelector { area: "rt", selector: "port_metal4::Device.supports_raytracing", status: .Live, detail: "v3 #14: MTLDevice.supportsRaytracing probe" }
+        BridgeSelector { area: "rt", selector: "port_metal4::Device.supports_raytracing_from_render", status: .Live, detail: "v3 #15: MTLDevice.supportsRaytracingFromRender probe" }
+        BridgeSelector { area: "rt", selector: "port_metal4::Device.acceleration_structure_sizes", status: .Live, detail: "v3 #16: MTLDevice accelerationStructureSizesWithDescriptor" }
+        BridgeSelector { area: "rt", selector: "port_metal4::AccelerationStructure.new", status: .Live, detail: "v3 #17: MTLAccelerationStructure allocation (plus size and gpu_resource_id)" }
+        BridgeSelector { area: "rt", selector: "port_metal4::ComputeEncoder.build_acceleration_structure", status: .Live, detail: "v3 #18: MTL4ComputeCommandEncoder buildAccelerationStructure" }
+        BridgeSelector { area: "rt", selector: "port_metal4::ComputeEncoder.refit_acceleration_structure", status: .Live, detail: "v3 #19: MTL4ComputeCommandEncoder refitAccelerationStructure" }
+        BridgeSelector { area: "rt", selector: "port_metal4::ComputeEncoder.copy_acceleration_structure", status: .Live, detail: "v3 #20: MTL4ComputeCommandEncoder copyAccelerationStructure (plus copy_and_compact)" }
+        BridgeSelector { area: "rt", selector: "port_metal4::ComputeEncoder.write_compacted_acceleration_structure_size", status: .Live, detail: "v3 #21: Compacted AS postbuild size write" }
+        BridgeSelector { area: "rt", selector: "port_metal4::VisibleFunctionTable.new", status: .Live, detail: "v3 #22: MTLVisibleFunctionTable allocation (compute, render, gpu_resource_id)" }
+        BridgeSelector { area: "rt", selector: "port_metal4::IntersectionFunctionTable.new", status: .Live, detail: "v3 #23: MTLIntersectionFunctionTable allocation (compute, render, gpu_resource_id, set_opaque_triangle)" }
+        BridgeSelector { area: "rt", selector: "port_metal4::ComputeEncoder.dispatch_rays", status: .Live, detail: "v3 #24: compute-dispatch-backed via MTL4ArgumentTable.setResource + dispatchThreads (Metal 4 has no native SBT/dispatchRays selector)" }
         // --- Mesh / Amplification ---
-        BridgeSelector { area: "mesh", selector: "port_metal4::MeshRenderPipeline.new", status: .UnsupportedBridge, detail: "MTL4MeshRenderPipelineDescriptor compilation" }
-        BridgeSelector { area: "mesh", selector: "port_metal4::RenderEncoder.draw_mesh_threadgroups", status: .UnsupportedBridge, detail: "MTL4RenderCommandEncoder drawMeshThreadgroups" }
-        BridgeSelector { area: "mesh", selector: "port_metal4::RenderEncoder.draw_mesh_threadgroups_indirect", status: .UnsupportedBridge, detail: "Indirect drawMeshThreadgroupsWithIndirectBuffer" }
+        BridgeSelector { area: "mesh", selector: "port_metal4::MeshRenderPipeline.new", status: .Live, detail: "v3 #25: MTL4MeshRenderPipelineDescriptor compilation" }
+        BridgeSelector { area: "mesh", selector: "port_metal4::RenderEncoder.draw_mesh_threadgroups", status: .Live, detail: "v3 #26: MTL4RenderCommandEncoder drawMeshThreadgroups" }
+        BridgeSelector { area: "mesh", selector: "port_metal4::RenderEncoder.draw_mesh_threadgroups_indirect", status: .Live, detail: "v3 #27: Indirect drawMeshThreadgroupsWithIndirectBuffer" }
         // --- MetalFX ---
         BridgeSelector { area: "metalfx", selector: "port_metal4::supports_spatial_scaler", status: .Live, detail: "MTL4FXSpatialScaler device support probe" }
         BridgeSelector { area: "metalfx", selector: "port_metal4::SpatialScaler.new", status: .Live, detail: "MTL4FXSpatialScaler creation via d3d12_resources" }
         BridgeSelector { area: "metalfx", selector: "port_metal4::SpatialScaler.encode", status: .Live, detail: "MTL4FXSpatialScaler encoding via d3d12_cmdlist" }
-        BridgeSelector { area: "metalfx", selector: "port_metal4::supports_temporal_scaler", status: .UnsupportedBridge, detail: "MTL4FXTemporalScaler support probe" }
-        BridgeSelector { area: "metalfx", selector: "port_metal4::TemporalScaler.new", status: .UnsupportedBridge, detail: "MTL4FXTemporalScaler creation" }
-        BridgeSelector { area: "metalfx", selector: "port_metal4::TemporalScaler.encode", status: .UnsupportedBridge, detail: "MTL4FXTemporalScaler encoding" }
-        BridgeSelector { area: "metalfx", selector: "port_metal4::supports_temporal_denoised_scaler", status: .UnsupportedBridge, detail: "MTL4FXTemporalDenoisedScaler support probe" }
-        BridgeSelector { area: "metalfx", selector: "port_metal4::TemporalDenoisedScaler.new", status: .UnsupportedBridge, detail: "MTL4FXTemporalDenoisedScaler creation" }
-        BridgeSelector { area: "metalfx", selector: "port_metal4::TemporalDenoisedScaler.encode", status: .UnsupportedBridge, detail: "MTL4FXTemporalDenoisedScaler encoding" }
-        BridgeSelector { area: "metalfx", selector: "port_metal4::supports_frame_interpolator", status: .UnsupportedBridge, detail: "MTL4FXFrameInterpolator support probe" }
-        BridgeSelector { area: "metalfx", selector: "port_metal4::FrameInterpolator.new", status: .UnsupportedBridge, detail: "MTL4FXFrameInterpolator creation" }
-        BridgeSelector { area: "metalfx", selector: "port_metal4::FrameInterpolator.encode", status: .UnsupportedBridge, detail: "MTL4FXFrameInterpolator encoding" }
+        BridgeSelector { area: "metalfx", selector: "port_metal4::supports_temporal_scaler", status: .Live, detail: "v3 #28: MTL4FXTemporalScaler support probe" }
+        BridgeSelector { area: "metalfx", selector: "port_metal4::TemporalScaler.new", status: .Live, detail: "v3 #29: MTL4FXTemporalScaler creation (plus texture_usages)" }
+        BridgeSelector { area: "metalfx", selector: "port_metal4::TemporalScaler.encode", status: .Live, detail: "v3 #30: MTL4FXTemporalScaler encoding (dedicated CB released before scaler under MTL_SHADER_VALIDATION=1)" }
+        BridgeSelector { area: "metalfx", selector: "port_metal4::supports_temporal_denoised_scaler", status: .Live, detail: "v3 #31: MTL4FXTemporalDenoisedScaler support probe" }
+        BridgeSelector { area: "metalfx", selector: "port_metal4::TemporalDenoisedScaler.new", status: .Live, detail: "v3 #32: MTL4FXTemporalDenoisedScaler creation (plus texture_usages)" }
+        BridgeSelector { area: "metalfx", selector: "port_metal4::TemporalDenoisedScaler.encode", status: .Live, detail: "v3 #33: MTL4FXTemporalDenoisedScaler encoding" }
+        BridgeSelector { area: "metalfx", selector: "port_metal4::supports_frame_interpolator", status: .Live, detail: "v3 #34: MTL4FXFrameInterpolator support probe" }
+        BridgeSelector { area: "metalfx", selector: "port_metal4::FrameInterpolator.new", status: .Live, detail: "v3 #35: MTL4FXFrameInterpolator creation (plus texture_usages)" }
+        BridgeSelector { area: "metalfx", selector: "port_metal4::FrameInterpolator.encode", status: .Live, detail: "v3 #36: MTL4FXFrameInterpolator encoding" }
     ]
+}
+
+priv fn str_starts_with(s: str, prefix: str) -> bool {
+    let sb = std.bytes.of_str(s)
+    let pb = std.bytes.of_str(prefix)
+    if pb.len() > sb.len() { return false }
+    for i in 0u64..pb.len() {
+        if sb[i] != pb[i] { return false }
+    }
+    true
+}
+
+/// Return only the remaining `UnsupportedBridge` entries from `bridge_selector_inventory()`.
+pub fn remaining_bridge_gaps() -> Vec<BridgeSelector> {
+    let inv = bridge_selector_inventory()
+    let out: Vec<BridgeSelector> = []
+    for i in 0u64..inv.len() {
+        let e = inv[i]
+        if e.status == .UnsupportedBridge {
+            out.push(BridgeSelector {
+                area: e.area.clone()
+                selector: e.selector.clone()
+                status: e.status
+                detail: e.detail.clone()
+            })
+        }
+    }
+    out
+}
+
+/// Return aggregate counts for `bridge_selector_inventory()` including the
+/// 36-selector `port_metal4` v3 breakdown (`35` backed, `1` unsupported: `#13`).
+pub fn bridge_inventory_summary() -> BridgeInventorySummary {
+    let inv = bridge_selector_inventory()
+    let live: u32 = 0u32
+    let unsup: u32 = 0u32
+    let v3_live: u32 = 0u32
+    let v3_unsup: u32 = 0u32
+    let cmd_unsup: u32 = 0u32
+    for i in 0u64..inv.len() {
+        let e = inv[i]
+        let is_v3 = str_starts_with(e.detail, "v3 #")
+        match e.status {
+            .Live => {
+                live += 1u32
+                if is_v3 { v3_live += 1u32 }
+            }
+            .UnsupportedBridge => {
+                unsup += 1u32
+                if is_v3 { v3_unsup += 1u32 }
+                if str_starts_with(e.selector, "d3d12_cmdlist::") { cmd_unsup += 1u32 }
+            }
+        }
+    }
+    BridgeInventorySummary {
+        total: inv.len().to_u32()
+        live
+        unsupported_bridge: unsup
+        port_metal4_v3_total: v3_live + v3_unsup
+        port_metal4_v3_live: v3_live
+        port_metal4_v3_unsupported: v3_unsup
+        sibling_cmdlist_unsupported: cmd_unsup
+    }
 }

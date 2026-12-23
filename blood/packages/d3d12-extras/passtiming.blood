@@ -619,3 +619,322 @@ pub fn PassTimingCollector.format_json(c: PassTimingCollector) -> str {
     w.finish()
 }
 
+// ---------------------------------------------------------------------------
+// OFF-by-default GPU pass timer backed by `port_metal4` v3 `CounterHeap`
+// ---------------------------------------------------------------------------
+
+priv struct PendingTimedPass {
+    name: str
+    kind: PassKind
+    start_slot: u32
+    end_slot: u32
+    draw_count: u32
+    dispatch_count: u32
+    barrier_count: u32
+}
+
+/// OFF-by-default GPU pass-timing helper backed by a `QueryHeapType.Timestamp`
+/// `QueryHeap` (`port_metal4.CounterHeap`) and a `PassTimingCollector`.
+///
+/// `GpuPassTimer.new(frame_index)` starts disabled and allocates zero Metal
+/// objects. All `begin_*` / `end_*` / `record_*` / `resolve_*` / `collect_cpu`
+/// methods are no-ops until the caller explicitly opts in via `.enable(...)`
+/// or `GpuPassTimer.create_enabled(...)`.
+pub struct GpuPassTimer {
+    priv enabled: bool
+    priv collector: PassTimingCollector
+    priv heap: Option<QueryHeap>
+    priv active: Option<PendingTimedPass>
+    priv pending: Vec<PendingTimedPass>
+    priv next_slot: u32
+    priv capacity_slots: u32
+}
+
+/// Create a disabled (OFF-by-default) `GpuPassTimer` with zero GPU allocations.
+pub fn GpuPassTimer.new(frame_index: u64) -> GpuPassTimer {
+    GpuPassTimer {
+        enabled: false
+        collector: PassTimingCollector.new_disabled(frame_index, 0u64)
+        heap: .None
+        active: .None
+        pending: []
+        next_slot: 0u32
+        capacity_slots: 0u32
+    }
+}
+
+/// Allocate a `CounterHeap` sized for `max_passes` (2 timestamp slots per pass)
+/// and enable GPU pass timing. Queries the device's real `timestamp_frequency`.
+pub fn GpuPassTimer.enable(
+    mut t: GpuPassTimer,
+    mut dev: d3d12_resources.D3d12Device,
+    max_passes: u32,
+    label: str,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    if max_passes == 0u32 {
+        fail .InvalidArg { message: "GpuPassTimer max_passes must be non-zero" }
+    }
+    let slots = checked_mul_u32(max_passes, 2u32, "GpuPassTimer timestamp slot count")?
+    let freq = timestamp_frequency(dev)?
+    if t.heap is .Some(existing) && !existing.is_destroyed() && t.capacity_slots >= slots {
+        t.enabled = true
+        t.collector.set_enabled(true)
+        t.collector.set_tick_frequency_hz(freq)
+        return
+    }
+    let lbl = non_empty_label(label, "d3d12-pass-timing")
+    let new_heap = QueryHeap.create(
+        mut dev,
+        QueryHeapDesc { heap_type: .Timestamp, count: slots, node_mask: 0u32 },
+        lbl,
+    )?
+    if std.mem.replace(mut t.heap, .Some(move new_heap)) is .Some(old) {
+        old.destroy(mut dev)
+    }
+    t.capacity_slots = slots
+    t.next_slot = 0u32
+    t.active = .None
+    t.pending = []
+    t.enabled = true
+    t.collector.set_enabled(true)
+    t.collector.set_tick_frequency_hz(freq)
+}
+
+/// Convenience constructor returning an already-enabled `GpuPassTimer`.
+pub fn GpuPassTimer.create_enabled(
+    mut dev: d3d12_resources.D3d12Device,
+    frame_index: u64,
+    max_passes: u32,
+    label: str,
+) -> GpuPassTimer needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let t = GpuPassTimer.new(frame_index)
+    t.enable(mut dev, max_passes, label)?
+    t
+}
+
+/// Disable GPU pass timing (subsequent record/resolve calls become no-ops).
+pub fn GpuPassTimer.disable(mut t: GpuPassTimer) {
+    t.enabled = false
+    t.collector.set_enabled(false)
+}
+
+pub fn GpuPassTimer.is_enabled(t: GpuPassTimer) -> bool { t.enabled }
+pub fn GpuPassTimer.has_active_pass(t: GpuPassTimer) -> bool { t.active.is_some() }
+pub fn GpuPassTimer.pending_pass_count(t: GpuPassTimer) -> u64 { t.pending.len() }
+pub fn GpuPassTimer.used_slots(t: GpuPassTimer) -> u32 { t.next_slot }
+pub fn GpuPassTimer.capacity_slots(t: GpuPassTimer) -> u32 { t.capacity_slots }
+
+/// Borrow the inner `PassTimingCollector`.
+pub fn GpuPassTimer.collector(t: GpuPassTimer) -> view PassTimingCollector from { t } {
+    t.collector
+}
+
+priv fn GpuPassTimer.alloc_pass_start(
+    mut t: GpuPassTimer,
+    name: str,
+    kind: PassKind,
+) -> u32 fails { ExtrasError } {
+    if name.is_empty() {
+        fail .InvalidArg { message: "pass name must be non-empty" }
+    }
+    if t.active.is_some() {
+        fail .InvalidCall { message: "GpuPassTimer begin_pass('$name') called while another pass is active" }
+    }
+    let needed = checked_add_u32(t.next_slot, 2u32, "GpuPassTimer slot allocation")?
+    if needed > t.capacity_slots {
+        fail .OutOfBounds { message: "GpuPassTimer timestamp capacity (${t.capacity_slots} slots) exhausted" }
+    }
+    let start_slot = t.next_slot
+    t.next_slot = needed
+    t.active = .Some(PendingTimedPass {
+        name: name.clone()
+        kind
+        start_slot
+        end_slot: start_slot + 1u32
+        draw_count: 0u32
+        dispatch_count: 0u32
+        barrier_count: 0u32
+    })
+    start_slot
+}
+
+/// Begin timing a pass with a command-buffer-level timestamp write.
+pub fn GpuPassTimer.begin_pass_on_cb(
+    mut t: GpuPassTimer,
+    cb: port_metal4.CommandBuffer,
+    name: str,
+    kind: PassKind,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if !t.enabled { return }
+    let .Some(h) = t.heap else { return }
+    let start_slot = t.alloc_pass_start(name, kind)?
+    if (try h.write_timestamp_on_command_buffer(cb, start_slot)) is .Err(e) {
+        t.active = .None
+        t.next_slot = start_slot
+        fail e
+    }
+}
+
+/// End the active pass with a command-buffer-level timestamp write.
+pub fn GpuPassTimer.end_pass_on_cb(
+    mut t: GpuPassTimer,
+    cb: port_metal4.CommandBuffer,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if !t.enabled { return }
+    let empty: Option<PendingTimedPass> = .None
+    let .Some(ap) = std.mem.replace(mut t.active, move empty) else {
+        fail .InvalidCall { message: "GpuPassTimer end_pass called with no active pass" }
+    }
+    let .Some(h) = t.heap else {
+        t.active = .Some(move ap)
+        fail .InvalidCall { message: "GpuPassTimer has no backing QueryHeap" }
+    }
+    let end_slot = ap.end_slot
+    if (try h.write_timestamp_on_command_buffer(cb, end_slot)) is .Err(e) {
+        t.active = .Some(move ap)
+        fail e
+    }
+    t.pending.push(move ap)
+}
+
+/// Begin timing a pass with a render- or compute-encoder-level timestamp write.
+pub fn GpuPassTimer.begin_pass_on_encoder(
+    mut t: GpuPassTimer,
+    enc: port_metal4.MtlHandle,
+    granularity: u32,
+    after_render_stage: u32,
+    name: str,
+    kind: PassKind,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if !t.enabled { return }
+    let .Some(h) = t.heap else { return }
+    let start_slot = t.alloc_pass_start(name, kind)?
+    if (try h.write_timestamp_on_encoder(enc, granularity, after_render_stage, start_slot)) is .Err(e) {
+        t.active = .None
+        t.next_slot = start_slot
+        fail e
+    }
+}
+
+/// End the active pass with a render- or compute-encoder-level timestamp write.
+pub fn GpuPassTimer.end_pass_on_encoder(
+    mut t: GpuPassTimer,
+    enc: port_metal4.MtlHandle,
+    granularity: u32,
+    after_render_stage: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if !t.enabled { return }
+    let empty: Option<PendingTimedPass> = .None
+    let .Some(ap) = std.mem.replace(mut t.active, move empty) else {
+        fail .InvalidCall { message: "GpuPassTimer end_pass called with no active pass" }
+    }
+    let .Some(h) = t.heap else {
+        t.active = .Some(move ap)
+        fail .InvalidCall { message: "GpuPassTimer has no backing QueryHeap" }
+    }
+    let end_slot = ap.end_slot
+    if (try h.write_timestamp_on_encoder(enc, granularity, after_render_stage, end_slot)) is .Err(e) {
+        t.active = .Some(move ap)
+        fail e
+    }
+    t.pending.push(move ap)
+}
+
+pub fn GpuPassTimer.record_draws(mut t: GpuPassTimer, count: u32) {
+    if !t.enabled { return }
+    let empty: Option<PendingTimedPass> = .None
+    if std.mem.replace(mut t.active, move empty) is .Some(ap) {
+        ap.draw_count = std.u32.saturating_add(ap.draw_count, count)
+        t.active = .Some(move ap)
+    }
+}
+
+pub fn GpuPassTimer.record_dispatches(mut t: GpuPassTimer, count: u32) {
+    if !t.enabled { return }
+    let empty: Option<PendingTimedPass> = .None
+    if std.mem.replace(mut t.active, move empty) is .Some(ap) {
+        ap.dispatch_count = std.u32.saturating_add(ap.dispatch_count, count)
+        t.active = .Some(move ap)
+    }
+}
+
+pub fn GpuPassTimer.record_barriers(mut t: GpuPassTimer, count: u32) {
+    if !t.enabled { return }
+    let empty: Option<PendingTimedPass> = .None
+    if std.mem.replace(mut t.active, move empty) is .Some(ap) {
+        ap.barrier_count = std.u32.saturating_add(ap.barrier_count, count)
+        t.active = .Some(move ap)
+    }
+}
+
+/// Resolve all used timestamp slots for the current frame on `cb` into `dst_buf`.
+pub fn GpuPassTimer.resolve_on_command_buffer(
+    t: GpuPassTimer,
+    cb: port_metal4.CommandBuffer,
+    dst_buf: port_metal4.Buffer,
+    dst_offset: u64,
+    wait_fence: port_metal4.Fence,
+    update_fence: port_metal4.Fence,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if !t.enabled || t.next_slot == 0u32 { return }
+    let .Some(h) = t.heap else { return }
+    h.resolve_timestamps_on_command_buffer(cb, 0u32, t.next_slot, dst_buf, dst_offset, wait_fence, update_fence)?
+}
+
+/// After GPU completion, resolve timestamps on the CPU via
+/// `CounterHeap.resolve_range_cpu` and ingest every completed pass into the
+/// inner `PassTimingCollector`. Returns the number of passes ingested.
+pub fn GpuPassTimer.collect_cpu(
+    mut t: GpuPassTimer,
+) -> u64 needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if !t.enabled || t.pending.is_empty() { return 0u64 }
+    let .Some(h) = t.heap else { return 0u64 }
+    let vals = h.read_timestamps_u64(0u32, t.next_slot)?
+    if vals.len() < t.next_slot.to_u64() {
+        fail .Failed { message: "CounterHeap.resolve_range_cpu returned fewer timestamps than recorded" }
+    }
+    let ingested: u64 = 0u64
+    let items: Vec<PendingTimedPass> = std.mem.replace(mut t.pending, [])
+    for i in 0u64..items.len() {
+        let p = items[i]
+        let st = vals[p.start_slot.to_u64()]
+        let en = vals[p.end_slot.to_u64()]
+        t.collector.record_pass(p.name, p.kind, st, en, p.draw_count, p.dispatch_count, p.barrier_count)?
+        ingested += 1u64
+    }
+    ingested
+}
+
+/// Invalidate previously used `CounterHeap` slots and reset for `next_frame_index`.
+/// Call only after prior GPU work referencing this timer has completed.
+pub fn GpuPassTimer.reset_frame(
+    mut t: GpuPassTimer,
+    next_frame_index: u64,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if t.next_slot > 0u32 {
+        if t.heap is .Some(h) && !h.is_destroyed() {
+            h.invalidate_range(0u32, t.next_slot)?
+        }
+    }
+    t.next_slot = 0u32
+    t.active = .None
+    t.pending = []
+    t.collector.reset(next_frame_index)
+}
+
+/// Release the underlying timestamp `QueryHeap` (idempotent) and disable timing.
+pub fn GpuPassTimer.destroy(
+    mut t: GpuPassTimer,
+    mut dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    t.enabled = false
+    t.collector.set_enabled(false)
+    t.active = .None
+    t.pending = []
+    t.next_slot = 0u32
+    t.capacity_slots = 0u32
+    if std.mem.replace(mut t.heap, .None) is .Some(h) {
+        h.destroy(mut dev)
+    }
+}
+

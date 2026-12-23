@@ -515,13 +515,213 @@ priv fn check_rt_shader_index(idx: u32, stage_count: u64) fails { ExtError } {
 }
 
 // ---------------------------------------------------------------------------
-// Vulkan KHR entrypoints (strict validation + honest `UnsupportedBridge`)
+// Truthful device ray-tracing capabilities & `port_metal4` v3 AS/RT backing
 // ---------------------------------------------------------------------------
 
-/// `vkGetAccelerationStructureBuildSizesKHR`.
-///
-/// Validates device, `build_type`, and geometry descriptors, then returns honest
-/// `ExtError.UnsupportedBridge("port_metal4::device_acceleration_structure_sizes")`.
+/// Truthful ray-tracing capability flags probed directly from `MTLDevice`
+/// (6 bytes, `Copy`; never hardcoded `true`).
+@derive(Copy, Default, Eq, Show)
+pub struct RayTracingCapabilities {
+    pub supports_raytracing: bool = false
+    pub supports_raytracing_from_render: bool = false
+    pub acceleration_structure: bool = false
+    pub function_tables: bool = false
+    /// Compute-dispatch-backed `dispatch_rays` (`MTL4ArgumentTable.setResource` + `dispatchThreads`).
+    pub compute_dispatch_rays: bool = false
+    /// Metal 4 has no native SBT/`dispatchRays:` selector; always `false`.
+    pub native_sbt_pipeline: bool = false
+}
+
+/// Probe `RayTracingCapabilities` directly from a `port_metal4.Device`.
+pub fn vk_query_ray_tracing_capabilities_mtl(
+    dev: port_metal4.Device,
+) -> RayTracingCapabilities needs { port_metal4.Metal4Ffi } {
+    let rt = dev.supports_raytracing()
+    let rt_render = rt && dev.supports_raytracing_from_render()
+    RayTracingCapabilities {
+        supports_raytracing: rt
+        supports_raytracing_from_render: rt_render
+        acceleration_structure: rt
+        function_tables: rt
+        compute_dispatch_rays: rt
+        native_sbt_pipeline: false
+    }
+}
+
+/// Probe `RayTracingCapabilities` directly from `dev.mtl.dev` (never hardcoded).
+pub fn vk_query_ray_tracing_capabilities(
+    dev: vulkan_resources.VulkanDevice,
+) -> RayTracingCapabilities needs { port_metal4.Metal4Ffi } {
+    vk_query_ray_tracing_capabilities_mtl(dev.mtl.dev)
+}
+
+pub fn vk_device_supports_raytracing(
+    dev: vulkan_resources.VulkanDevice,
+) -> bool needs { port_metal4.Metal4Ffi } {
+    dev.mtl.dev.supports_raytracing()
+}
+
+pub fn vk_device_supports_raytracing_from_render(
+    dev: vulkan_resources.VulkanDevice,
+) -> bool needs { port_metal4.Metal4Ffi } {
+    dev.mtl.dev.supports_raytracing_from_render()
+}
+
+/// Translate `VkBuildAccelerationStructureFlagsKHR` into `MTLAccelerationStructureUsage`.
+pub fn vk_as_build_flags_to_mtl_usage(flags: u32) -> u32 {
+    let u: u32 = port_metal4.AS_USAGE_NONE
+    if (flags & vulkan_types.VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0 {
+        u |= port_metal4.AS_USAGE_REFIT
+    }
+    if (flags & vulkan_types.VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR) != 0 {
+        u |= port_metal4.AS_USAGE_PREFER_FAST_BUILD
+    }
+    if (flags & vulkan_types.VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR) != 0 {
+        u |= port_metal4.AS_USAGE_PREFER_FAST_INTERSECTION
+    }
+    u
+}
+
+priv fn resolve_vk_buffer_va_remaining(
+    dev: vulkan_resources.VulkanDevice,
+    addr: u64,
+) -> Option<(port_metal4.Buffer, u64)> {
+    if addr == 0u64 { return .None }
+    let hs = dev.buffers.handles()
+    for i in 0u64..hs.len() {
+        if dev.buffers.get_view(hs[i]) is .Some(b) {
+            if b.mtl is .Some(mb) && b.gpu_address != 0u64 && addr >= b.gpu_address {
+                let off = addr - b.gpu_address
+                if off < b.size {
+                    return .Some((mb, b.size - off))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn translate_vk_as_geometries(
+    dev: vulkan_resources.VulkanDevice,
+    info: AccelerationStructureBuildGeometryInfo,
+    counts: [u32],
+    ranges_opt: Option<[vulkan_types.VkAccelerationStructureBuildRangeInfoKHR]>,
+    require_buffers: bool,
+) -> (Vec<port_metal4.AccelGeometryDesc>, Option<port_metal4.AccelInstanceDesc>) fails { ExtError } {
+    if info.geometries.is_empty() {
+        if info.ty == vulkan_types.VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR {
+            return ([], .Some(port_metal4.AccelInstanceDesc.indirect(0u64, 0u64, 0u32)))
+        }
+        fail .Vk(.InvalidArgument)
+    }
+    let out: Vec<port_metal4.AccelGeometryDesc> = []
+    let inst_opt: Option<port_metal4.AccelInstanceDesc> = .None
+    for i in 0u64..info.geometries.len() {
+        let g = info.geometries[i]
+        let prims = counts[i]
+        let gflags: u32 = 0u32
+        if (g.flags & vulkan_types.VK_GEOMETRY_OPAQUE_BIT_KHR) != 0 {
+            gflags |= port_metal4.AS_GEOM_FLAG_OPAQUE
+        }
+        if (g.flags & vulkan_types.VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR) == 0 {
+            gflags |= port_metal4.AS_GEOM_FLAG_ALLOW_DUPLICATE_INTERSECTION
+        }
+        let (prim_off, first_vtx, xform_off): (u64, u64, u64) = match ranges_opt {
+            .Some(rs) => (rs[i].primitive_offset.to_u64(), rs[i].first_vertex.to_u64(), rs[i].transform_offset.to_u64())
+            .None => (0u64, 0u64, 0u64)
+        }
+        match g.geometry {
+            .Triangles(t) => {
+                let .Some(attr) = vulkan_types.vk_format_to_mtl_attribute(t.vertex_format) else {
+                    fail .Vk(.UnsupportedFormat)
+                }
+                let is_u16 = t.index_type == vulkan_types.VK_INDEX_TYPE_UINT16
+                let is_u32 = t.index_type == vulkan_types.VK_INDEX_TYPE_UINT32
+                let mtl_itype = if is_u16 { port_metal4.INDEX_TYPE_UINT16 } else { port_metal4.INDEX_TYPE_UINT32 }
+                let gd = port_metal4.AccelGeometryDesc.triangles(0u64, 0u64, t.vertex_stride, prims)
+                gd.flags = gflags
+                gd.vertex_format = attr.format
+                gd.index_type = mtl_itype
+                gd.matrix_layout = port_metal4.MATRIX_LAYOUT_ROW_MAJOR
+                if require_buffers && prims > 0u32 {
+                    let vtx_shift = if is_u16 || is_u32 {
+                        checked_mul_u64(first_vtx, t.vertex_stride)?
+                    } else {
+                        checked_add_u64(prim_off, checked_mul_u64(first_vtx, t.vertex_stride)?)?
+                    }
+                    let vaddr = checked_add_u64(t.vertex_data, vtx_shift)?
+                    let .Some((_, vlen)) = resolve_vk_buffer_va_remaining(dev, vaddr) else {
+                        fail .Vk(.InvalidArgument)
+                    }
+                    gd.data_addr = vaddr
+                    gd.data_len = vlen
+                    if is_u16 || is_u32 {
+                        let iaddr = checked_add_u64(t.index_data, prim_off)?
+                        let .Some((_, ilen)) = resolve_vk_buffer_va_remaining(dev, iaddr) else {
+                            fail .Vk(.InvalidArgument)
+                        }
+                        gd.index_addr = iaddr
+                        gd.index_len = ilen
+                    }
+                    if t.transform_data != 0u64 {
+                        let xaddr = checked_add_u64(t.transform_data, xform_off)?
+                        let .Some((_, xlen)) = resolve_vk_buffer_va_remaining(dev, xaddr) else {
+                            fail .Vk(.InvalidArgument)
+                        }
+                        gd.transform_addr = xaddr
+                        gd.transform_len = xlen
+                    }
+                }
+                out.push(gd)
+            }
+            .Aabbs(a) => {
+                let gd = port_metal4.AccelGeometryDesc.bounding_boxes(0u64, 0u64, a.stride, prims)
+                gd.flags = gflags
+                if require_buffers && prims > 0u32 {
+                    let baddr = checked_add_u64(a.data, prim_off)?
+                    let .Some((_, blen)) = resolve_vk_buffer_va_remaining(dev, baddr) else {
+                        fail .Vk(.InvalidArgument)
+                    }
+                    gd.data_addr = baddr
+                    gd.data_len = blen
+                }
+                out.push(gd)
+            }
+            .Instances(inst) => {
+                if inst_opt.is_some() || !out.is_empty() {
+                    fail .Vk(.InvalidArgument)
+                }
+                if require_buffers && prims > 0u32 {
+                    // Metal 4 requires 72-byte MTLIndirectAccelerationStructureInstanceDescriptor
+                    // (vs Vulkan's 64-byte VkAccelerationStructureInstanceKHR); callers with
+                    // pre-converted Metal 4 indirect instance buffers should use
+                    // `vk_build_acceleration_structure_on_encoder`.
+                    if inst.array_of_pointers {
+                        fail .Vk(vulkan_resources.err_feature_not_present())
+                    }
+                    let iaddr = checked_add_u64(inst.data, prim_off)?
+                    let .Some((_, ilen)) = resolve_vk_buffer_va_remaining(dev, iaddr) else {
+                        fail .Vk(.InvalidArgument)
+                    }
+                    let id = port_metal4.AccelInstanceDesc.indirect(iaddr, ilen, prims)
+                    id.matrix_layout = port_metal4.MATRIX_LAYOUT_ROW_MAJOR
+                    inst_opt = .Some(id)
+                } else {
+                    let id = port_metal4.AccelInstanceDesc.indirect(0u64, 0u64, prims)
+                    id.matrix_layout = port_metal4.MATRIX_LAYOUT_ROW_MAJOR
+                    inst_opt = .Some(id)
+                }
+            }
+        }
+    }
+    if inst_opt.is_some() && !out.is_empty() {
+        fail .Vk(.InvalidArgument)
+    }
+    (move out, inst_opt)
+}
+
+/// Legacy pure `vkGetAccelerationStructureBuildSizesKHR` stub kept for signature/effect
+/// compatibility; call `vk_get_acceleration_structure_build_sizes_khr_v3` for live queries.
 pub fn vk_get_acceleration_structure_build_sizes_khr(
     ext: VulkanExtState,
     dev: vulkan_resources.VulkanDevice,
@@ -534,14 +734,58 @@ pub fn vk_get_acceleration_structure_build_sizes_khr(
         fail .Vk(.InvalidArgument)
     }
     let _ = validate_as_build_geometry_info(info, max_primitive_counts, false)?
-    fail .UnsupportedBridge(SEL_DEVICE_AS_SIZES)
+    fail .Vk(.InvalidArgument)
 }
 
-/// `vkCreateAccelerationStructureKHR`.
-///
-/// Validates device, `VkAccelerationStructureCreateInfoKHR` type/flags/offset alignment
-/// (256 B) and backing `VkBuffer` bounds, then returns honest
-/// `ExtError.UnsupportedBridge("port_metal4::acceleration_structure_new")`.
+/// Live `vkGetAccelerationStructureBuildSizesKHR` backed by
+/// `port_metal4.Device.acceleration_structure_sizes` (never fabricates sizes).
+pub fn vk_get_acceleration_structure_build_sizes_khr_v3(
+    ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+    build_type: u32,
+    info: AccelerationStructureBuildGeometryInfo,
+    max_primitive_counts: [u32],
+) -> vulkan_types.VkAccelerationStructureBuildSizesInfoKHR needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    if build_type > VK_ACCELERATION_STRUCTURE_BUILD_TYPE_HOST_OR_DEVICE_KHR {
+        fail .Vk(.InvalidArgument)
+    }
+    if build_type == VK_ACCELERATION_STRUCTURE_BUILD_TYPE_HOST_KHR {
+        fail .Vk(vulkan_resources.err_feature_not_present())
+    }
+    let _ = validate_as_build_geometry_info(info, max_primitive_counts, false)?
+    if !dev.mtl.dev.supports_raytracing() {
+        fail .Vk(vulkan_resources.err_feature_not_present())
+    }
+    let usage = vk_as_build_flags_to_mtl_usage(info.flags)
+    let (geoms, inst_opt) = translate_vk_as_geometries(dev, info, max_primitive_counts, .None, false)?
+    let sz = try {
+        dev.mtl.dev.acceleration_structure_sizes(usage, geoms.view_of(), inst_opt)?
+    } catch { e => fail .Metal(e) }
+    vulkan_types.VkAccelerationStructureBuildSizesInfoKHR {
+        s_type: vulkan_types.VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR
+        p_next: 0
+        acceleration_structure_size: sz.acceleration_structure_size
+        update_scratch_size: sz.refit_scratch_size
+        build_scratch_size: sz.build_scratch_size
+    }
+}
+
+/// Direct raw `Device.acceleration_structure_sizes` helper.
+pub fn vk_get_acceleration_structure_sizes_raw(
+    dev: vulkan_resources.VulkanDevice,
+    usage: u32,
+    geometries: [port_metal4.AccelGeometryDesc],
+    instance: Option<port_metal4.AccelInstanceDesc>,
+) -> port_metal4.AccelerationStructureSizes needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    if !dev.mtl.dev.supports_raytracing() {
+        fail .Vk(vulkan_resources.err_feature_not_present())
+    }
+    try { dev.mtl.dev.acceleration_structure_sizes(usage, geometries, instance)? } catch { e => fail .Metal(e) }
+}
+
+/// Legacy immutable-state `vkCreateAccelerationStructureKHR` stub kept for
+/// signature/effect compatibility; call `vk_create_acceleration_structure_khr_v3`.
 pub fn vk_create_acceleration_structure_khr(
     ext: VulkanExtState,
     dev: vulkan_resources.VulkanDevice,
@@ -562,7 +806,60 @@ pub fn vk_create_acceleration_structure_khr(
     if checked_add_u64(info.offset, info.size)? > b.size {
         fail .Vk(.InvalidArgument)
     }
-    fail .UnsupportedBridge(SEL_AS_NEW)
+    fail .Vk(.InvalidArgument)
+}
+
+/// Live `vkCreateAccelerationStructureKHR` backed by `port_metal4.AccelerationStructure.new`.
+pub fn vk_create_acceleration_structure_khr_v3(
+    mut ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+    info: vulkan_types.VkAccelerationStructureCreateInfoKHR,
+) -> vulkan_types.VkAccelerationStructureKHR needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    validate_as_type(info.ty)?
+    if info.size == 0 {
+        fail .Vk(.InvalidArgument)
+    }
+    if (info.offset % RT_AS_BUFFER_OFFSET_ALIGNMENT) != 0 {
+        fail .Vk(.InvalidAlignment)
+    }
+    {
+        let b = try { dev.buffers.get_checked_view(info.buffer)? } catch { e => fail .Vk(e) }
+        if b.mtl.is_none() {
+            fail .Vk(.InvalidArgument)
+        }
+        if checked_add_u64(info.offset, info.size)? > b.size {
+            fail .Vk(.InvalidArgument)
+        }
+    }
+    if !dev.mtl.dev.supports_raytracing() {
+        fail .Vk(vulkan_resources.err_feature_not_present())
+    }
+    let accel = try { port_metal4.AccelerationStructure.new(dev.mtl.dev, info.size, "vk-as")? } catch {
+        e => fail .Metal(e)
+    }
+    let rid = accel.gpu_resource_id()
+    let mtl_h = accel.handle()
+    dev.mtl.add_resident(mtl_h)
+    let obj = AccelerationStructureObj {
+        ty: info.ty
+        size: info.size
+        backing_buffer: vulkan_types.VkBuffer { raw: info.buffer }
+        backing_offset: info.offset
+        resource_id: rid
+        mtl: mtl_h
+        header: .None
+    }
+    let raw = match (try ext.acceleration_structures.insert(move obj)) {
+        .Ok(r) => r
+        .Err(e) => {
+            dev.mtl.remove_resident(mtl_h)
+            port_metal4.release(mtl_h)
+            fail .Vk(e)
+        }
+    }
+    ext.as_handles.insert(raw, accel)
+    vulkan_types.VkAccelerationStructureKHR { raw }
 }
 
 /// `vkDestroyAccelerationStructureKHR` (`VK_NULL_HANDLE` is a valid no-op per Vulkan spec).
@@ -580,11 +877,13 @@ pub fn vk_destroy_acceleration_structure_khr(
     } catch {
         e => fail .Vk(e)
     }
+    let _ = ext.as_handles.remove(acceleration_structure.raw)
     let _ = ext.object_names.remove(acceleration_structure.raw)
     release_acceleration_structure_obj(dev.mtl, move obj)
 }
 
-/// `vkGetAccelerationStructureDeviceAddressKHR`.
+/// Live `vkGetAccelerationStructureDeviceAddressKHR` returning the cached
+/// `MTLAccelerationStructure.gpuResourceID` (never fabricated).
 pub fn vk_get_acceleration_structure_device_address_khr(
     ext: VulkanExtState,
     dev: vulkan_resources.VulkanDevice,
@@ -594,15 +893,26 @@ pub fn vk_get_acceleration_structure_device_address_khr(
     if info.acceleration_structure == vulkan_types.VK_NULL_HANDLE {
         fail .Vk(.NullHandle)
     }
-    fail .UnsupportedBridge(SEL_AS_GPU_RESOURCE_ID)
+    let obj = try {
+        ext.acceleration_structures.get_checked_view(info.acceleration_structure)?
+    } catch { e => fail .Vk(e) }
+    obj.resource_id
 }
 
-/// `vkCmdBuildAccelerationStructuresKHR`.
-///
-/// Validates device, command buffer recording state (outside a render pass), and every
-/// build descriptor + range array, then returns honest
-/// `ExtError.UnsupportedBridge("port_metal4::compute_enc_build_acceleration_structure")`
-/// (or `refit` for `UPDATE`).
+/// Return the underlying `port_metal4.AccelerationStructure` handle (non-owning).
+pub fn vk_get_acceleration_structure_mtl(
+    ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+    as_h: vulkan_types.VkAccelerationStructureKHR,
+) -> port_metal4.AccelerationStructure fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    let _ = try { ext.acceleration_structures.validate(as_h.raw)? } catch { e => fail .Vk(e) }
+    let .Some(accel) = ext.as_handles.lookup(as_h.raw) else { fail .Vk(.InvalidHandle) }
+    accel
+}
+
+/// Legacy immutable-state `vkCmdBuildAccelerationStructuresKHR` stub kept for
+/// signature/effect compatibility; call `vk_cmd_build_acceleration_structures_khr_v3`.
 pub fn vk_cmd_build_acceleration_structures_khr(
     ext: VulkanExtState,
     pstate: vulkan_pipeline.VulkanPipelineState,
@@ -623,7 +933,6 @@ pub fn vk_cmd_build_acceleration_structures_khr(
     if infos.is_empty() || infos.len() != ranges.len() {
         fail .Vk(.InvalidArgument)
     }
-    let is_update = false
     for i in 0u64..infos.len() {
         let info = infos[i]
         let rs = ranges[i]
@@ -632,14 +941,390 @@ pub fn vk_cmd_build_acceleration_structures_khr(
             counts.push(rs[j].primitive_count)
         }
         let _ = validate_as_build_geometry_info(info, counts, true)?
-        if info.mode == vulkan_types.VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR {
-            is_update = true
+    }
+    fail .Vk(.InvalidArgument)
+}
+
+/// Live `vkCmdBuildAccelerationStructuresKHR` (both `BUILD` and `UPDATE`/refit),
+/// lowered onto `ComputeEncoder.{build,refit}_acceleration_structure` during
+/// `vk_end_command_buffer_ext`.
+pub fn vk_cmd_build_acceleration_structures_khr_v3(
+    mut ext: VulkanExtState,
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    infos: [AccelerationStructureBuildGeometryInfo],
+    ranges: [Vec<vulkan_types.VkAccelerationStructureBuildRangeInfoKHR>],
+) fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    ensure_pipeline_device(pstate, dev)?
+    let (cb_st, in_rp, cmd_len) = {
+        let obj = try { pstate.command_buffers.get_checked_view(cb.raw)? } catch { e => fail .Vk(e) }
+        (obj.state, obj.in_render_pass, obj.commands.len())
+    }
+    if cb_st != .Recording || in_rp {
+        fail .Vk(.InvalidArgument)
+    }
+    if infos.is_empty() || infos.len() != ranges.len() {
+        fail .Vk(.InvalidArgument)
+    }
+    let builds: Vec<RecordedAsBuild> = Vec.with_capacity(infos.len())
+    for i in 0u64..infos.len() {
+        let info = infos[i]
+        let rs = ranges[i]
+        let counts: Vec<u32> = Vec.with_capacity(rs.len())
+        for j in 0u64..rs.len() {
+            counts.push(rs[j].primitive_count)
+        }
+        let _ = validate_as_build_geometry_info(info, counts, true)?
+        let _ = try { ext.acceleration_structures.validate(info.dst_acceleration_structure.raw)? } catch {
+            e => fail .Vk(e)
+        }
+        let is_update = info.mode == vulkan_types.VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
+        let src_opt: Option<vulkan_types.VkAccelerationStructureKHR> = if is_update {
+            let _ = try { ext.acceleration_structures.validate(info.src_acceleration_structure.raw)? } catch {
+                e => fail .Vk(e)
+            }
+            .Some(info.src_acceleration_structure)
+        } else {
+            .None
+        }
+        let .Some((_, scratch_len)) = resolve_vk_buffer_va_remaining(dev, info.scratch_data) else {
+            fail .Vk(.InvalidArgument)
+        }
+        let (geoms, inst_opt) = translate_vk_as_geometries(dev, info, counts, .Some(rs.view_of()), true)?
+        builds.push(RecordedAsBuild {
+            is_update
+            usage: vk_as_build_flags_to_mtl_usage(info.flags)
+            src: src_opt
+            dst: info.dst_acceleration_structure
+            geometries: move geoms
+            instance: inst_opt
+            scratch_addr: info.scratch_data
+            scratch_len
+            refit_options: port_metal4.AS_REFIT_OPT_VERTEX_DATA
+        })
+    }
+    let st = take_or_init_cb_state(mut ext, cb.raw, cmd_len)
+    st.last_cmd_len = cmd_len
+    st.cmds.push(AnchoredExtCmd {
+        at_index: cmd_len
+        cmd: .BuildAccelerationStructures { builds: move builds }
+    })
+    ext.cb_states.insert(cb.raw, move st)
+}
+
+/// Live `vkCmdCopyAccelerationStructureKHR` (`CLONE` and `COMPACT`).
+pub fn vk_cmd_copy_acceleration_structure_khr(
+    mut ext: VulkanExtState,
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    info: vulkan_types.VkCopyAccelerationStructureInfoKHR,
+) fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    ensure_pipeline_device(pstate, dev)?
+    let (cb_st, in_rp, cmd_len) = {
+        let obj = try { pstate.command_buffers.get_checked_view(cb.raw)? } catch { e => fail .Vk(e) }
+        (obj.state, obj.in_render_pass, obj.commands.len())
+    }
+    if cb_st != .Recording || in_rp {
+        fail .Vk(.InvalidArgument)
+    }
+    if info.mode != vulkan_types.VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR
+        && info.mode != vulkan_types.VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR {
+        fail .Vk(.InvalidArgument)
+    }
+    if info.src == vulkan_types.VK_NULL_HANDLE || info.dst == vulkan_types.VK_NULL_HANDLE {
+        fail .Vk(.NullHandle)
+    }
+    if info.src == info.dst {
+        fail .Vk(.InvalidArgument)
+    }
+    let _ = try { ext.acceleration_structures.validate(info.src)? } catch { e => fail .Vk(e) }
+    let _ = try { ext.acceleration_structures.validate(info.dst)? } catch { e => fail .Vk(e) }
+    let st = take_or_init_cb_state(mut ext, cb.raw, cmd_len)
+    st.last_cmd_len = cmd_len
+    st.cmds.push(AnchoredExtCmd {
+        at_index: cmd_len
+        cmd: .CopyAccelerationStructure {
+            src: vulkan_types.VkAccelerationStructureKHR { raw: info.src }
+            dst: vulkan_types.VkAccelerationStructureKHR { raw: info.dst }
+            mode: info.mode
+        }
+    })
+    ext.cb_states.insert(cb.raw, move st)
+}
+
+/// Live `vkCmdWriteAccelerationStructuresPropertiesKHR` for
+/// `VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR`.
+pub fn vk_cmd_write_acceleration_structures_properties_khr(
+    mut ext: VulkanExtState,
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    acceleration_structures: [vulkan_types.VkAccelerationStructureKHR],
+    query_type: u32,
+    query_pool: vulkan_types.VkQueryPool,
+    first_query: u32,
+) fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    ensure_pipeline_device(pstate, dev)?
+    let (cb_st, in_rp, cmd_len) = {
+        let obj = try { pstate.command_buffers.get_checked_view(cb.raw)? } catch { e => fail .Vk(e) }
+        (obj.state, obj.in_render_pass, obj.commands.len())
+    }
+    if cb_st != .Recording || in_rp {
+        fail .Vk(.InvalidArgument)
+    }
+    if query_type == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR {
+        fail .UnsupportedBridge(SEL_WRITE_AS_SERIALIZED_SIZE)
+    }
+    if query_type != vulkan_types.VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR {
+        fail .Vk(.InvalidArgument)
+    }
+    if acceleration_structures.len() > std.u32.MAX.to_u64() {
+        fail .Vk(.Overflow)
+    }
+    let qcnt = acceleration_structures.len().to_u32()
+    let end = {
+        let _ = try { ext.query_pools.validate(query_pool.raw)? } catch { e => fail .Vk(e) }
+        let .Some(qp) = ext.query_pools.get_view(query_pool.raw) else { fail .Vk(.InvalidHandle) }
+        if qp.query_type != .AccelerationStructureCompactedSize {
+            fail .Vk(.InvalidArgument)
+        }
+        let e = check_query_range(qp.count, first_query, qcnt)?
+        for q in first_query..e {
+            if qp.states[q.to_u64()] != .Reset {
+                fail .InvalidQueryState { message: "query must be in Reset state before vkCmdWriteAccelerationStructuresPropertiesKHR" }
+            }
+        }
+        e
+    }
+    let srcs: Vec<vulkan_types.VkAccelerationStructureKHR> = Vec.with_capacity(acceleration_structures.len())
+    for i in 0u64..acceleration_structures.len() {
+        let _ = try { ext.acceleration_structures.validate(acceleration_structures[i].raw)? } catch {
+            e => fail .Vk(e)
+        }
+        srcs.push(acceleration_structures[i])
+    }
+    if qcnt == 0u32 { return }
+    let _ = ext.query_pools.with_mut(query_pool.raw) { mut qp =>
+        for q in first_query..end {
+            qp.states[q.to_u64()] = .Ended
         }
     }
-    if is_update {
-        fail .UnsupportedBridge(SEL_COMPUTE_REFIT_AS)
+    let st = take_or_init_cb_state(mut ext, cb.raw, cmd_len)
+    st.last_cmd_len = cmd_len
+    note_touched_pool(mut st, query_pool.raw)
+    st.cmds.push(AnchoredExtCmd {
+        at_index: cmd_len
+        cmd: .WriteAccelerationStructuresProperties {
+            sources: move srcs
+            query_pool
+            first_query
+        }
+    })
+    ext.cb_states.insert(cb.raw, move st)
+}
+
+/// Direct `port_metal4.ComputeEncoder` AS build helper.
+pub fn vk_build_acceleration_structure_on_encoder(
+    ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+    enc: port_metal4.ComputeEncoder,
+    dst: vulkan_types.VkAccelerationStructureKHR,
+    usage: u32,
+    geometries: [port_metal4.AccelGeometryDesc],
+    instance: Option<port_metal4.AccelInstanceDesc>,
+    scratch_addr: u64,
+    scratch_len: u64,
+) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    let dst_mtl = vk_get_acceleration_structure_mtl(ext, dev, dst)?
+    try {
+        enc.build_acceleration_structure(dst_mtl, usage, geometries, instance, scratch_addr, scratch_len)?
+    } catch { e => fail .Metal(e) }
+}
+
+/// Direct `port_metal4.ComputeEncoder` AS refit helper (`dst = .None` for in-place).
+pub fn vk_refit_acceleration_structure_on_encoder(
+    ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+    enc: port_metal4.ComputeEncoder,
+    src: vulkan_types.VkAccelerationStructureKHR,
+    dst: Option<vulkan_types.VkAccelerationStructureKHR>,
+    usage: u32,
+    geometries: [port_metal4.AccelGeometryDesc],
+    instance: Option<port_metal4.AccelInstanceDesc>,
+    scratch_addr: u64,
+    scratch_len: u64,
+    refit_options: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    let src_mtl = vk_get_acceleration_structure_mtl(ext, dev, src)?
+    let dst_mtl = match dst {
+        .Some(d) => vk_get_acceleration_structure_mtl(ext, dev, d)?
+        .None => port_metal4.AccelerationStructure.null()
     }
-    fail .UnsupportedBridge(SEL_COMPUTE_BUILD_AS)
+    try {
+        enc.refit_acceleration_structure(
+            src_mtl, dst_mtl, usage, geometries, instance, scratch_addr, scratch_len, refit_options,
+        )?
+    } catch { e => fail .Metal(e) }
+}
+
+/// Direct `port_metal4.ComputeEncoder` AS copy / copy-and-compact helper.
+pub fn vk_copy_acceleration_structure_on_encoder(
+    ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+    enc: port_metal4.ComputeEncoder,
+    src: vulkan_types.VkAccelerationStructureKHR,
+    dst: vulkan_types.VkAccelerationStructureKHR,
+    compact: bool,
+) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    let src_mtl = vk_get_acceleration_structure_mtl(ext, dev, src)?
+    let dst_mtl = vk_get_acceleration_structure_mtl(ext, dev, dst)?
+    if compact {
+        try { enc.copy_and_compact_acceleration_structure(src_mtl, dst_mtl)? } catch { e => fail .Metal(e) }
+    } else {
+        try { enc.copy_acceleration_structure(src_mtl, dst_mtl)? } catch { e => fail .Metal(e) }
+    }
+}
+
+/// Direct `port_metal4.ComputeEncoder` compacted-AS-size write helper.
+pub fn vk_write_compacted_as_size_on_encoder(
+    ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+    enc: port_metal4.ComputeEncoder,
+    src: vulkan_types.VkAccelerationStructureKHR,
+    dst_gpu_addr: u64,
+    dst_len: u64,
+) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    let src_mtl = vk_get_acceleration_structure_mtl(ext, dev, src)?
+    try {
+        enc.write_compacted_acceleration_structure_size(src_mtl, dst_gpu_addr, dst_len)?
+    } catch { e => fail .Metal(e) }
+}
+
+/// Owned `MTLVisibleFunctionTable` wrapper (16 B; call `.destroy()` once on the owning copy).
+@derive(Copy, Eq)
+pub struct VkVisibleFunctionTable {
+    priv mtl: port_metal4.VisibleFunctionTable
+    priv destroyed: bool
+}
+
+pub fn VkVisibleFunctionTable.create(
+    pso: port_metal4.ComputePipeline,
+    function_count: u32,
+    label: str,
+) -> VkVisibleFunctionTable needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    let lbl = non_empty_label(label, "vk-vft")
+    let raw = try { port_metal4.VisibleFunctionTable.new(pso, function_count, lbl)? } catch { e => fail .Metal(e) }
+    VkVisibleFunctionTable { mtl: raw, destroyed: false }
+}
+
+pub fn VkVisibleFunctionTable.create_for_render(
+    pso: port_metal4.RenderPipeline,
+    stage: u32,
+    function_count: u32,
+    label: str,
+) -> VkVisibleFunctionTable needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    let lbl = non_empty_label(label, "vk-render-vft")
+    let raw = try { port_metal4.VisibleFunctionTable.new_for_render(pso, stage, function_count, lbl)? } catch {
+        e => fail .Metal(e)
+    }
+    VkVisibleFunctionTable { mtl: raw, destroyed: false }
+}
+
+pub fn VkVisibleFunctionTable.mtl(t: VkVisibleFunctionTable) -> port_metal4.VisibleFunctionTable { t.mtl }
+pub fn VkVisibleFunctionTable.handle(t: VkVisibleFunctionTable) -> port_metal4.MtlHandle { t.mtl.handle() }
+pub fn VkVisibleFunctionTable.is_destroyed(t: VkVisibleFunctionTable) -> bool { t.destroyed }
+
+pub fn VkVisibleFunctionTable.gpu_resource_id(t: VkVisibleFunctionTable) -> u64 needs { port_metal4.Metal4Ffi } {
+    if t.destroyed || t.mtl.is_null() { return 0u64 }
+    t.mtl.gpu_resource_id()
+}
+
+pub fn VkVisibleFunctionTable.destroy(mut t: VkVisibleFunctionTable) needs { port_metal4.Metal4Ffi } {
+    if t.destroyed { return }
+    t.destroyed = true
+    if !t.mtl.is_null() {
+        port_metal4.release(t.mtl.handle())
+        t.mtl = port_metal4.VisibleFunctionTable.null()
+    }
+}
+
+/// Owned `MTLIntersectionFunctionTable` wrapper (16 B; call `.destroy()` once on the owning copy).
+@derive(Copy, Eq)
+pub struct VkIntersectionFunctionTable {
+    priv mtl: port_metal4.IntersectionFunctionTable
+    priv destroyed: bool
+}
+
+pub fn VkIntersectionFunctionTable.create(
+    pso: port_metal4.ComputePipeline,
+    function_count: u32,
+    label: str,
+) -> VkIntersectionFunctionTable needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    let lbl = non_empty_label(label, "vk-ift")
+    let raw = try { port_metal4.IntersectionFunctionTable.new(pso, function_count, lbl)? } catch {
+        e => fail .Metal(e)
+    }
+    VkIntersectionFunctionTable { mtl: raw, destroyed: false }
+}
+
+pub fn VkIntersectionFunctionTable.create_for_render(
+    pso: port_metal4.RenderPipeline,
+    stage: u32,
+    function_count: u32,
+    label: str,
+) -> VkIntersectionFunctionTable needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    let lbl = non_empty_label(label, "vk-render-ift")
+    let raw = try { port_metal4.IntersectionFunctionTable.new_for_render(pso, stage, function_count, lbl)? } catch {
+        e => fail .Metal(e)
+    }
+    VkIntersectionFunctionTable { mtl: raw, destroyed: false }
+}
+
+pub fn VkIntersectionFunctionTable.set_opaque_triangle(
+    t: VkIntersectionFunctionTable,
+    signature: u32,
+    index: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    if t.destroyed || t.mtl.is_null() { fail .Vk(.InvalidHandle) }
+    try { t.mtl.set_opaque_triangle(signature, index)? } catch { e => fail .Metal(e) }
+}
+
+pub fn VkIntersectionFunctionTable.mtl(t: VkIntersectionFunctionTable) -> port_metal4.IntersectionFunctionTable { t.mtl }
+pub fn VkIntersectionFunctionTable.handle(t: VkIntersectionFunctionTable) -> port_metal4.MtlHandle { t.mtl.handle() }
+pub fn VkIntersectionFunctionTable.is_destroyed(t: VkIntersectionFunctionTable) -> bool { t.destroyed }
+
+pub fn VkIntersectionFunctionTable.gpu_resource_id(t: VkIntersectionFunctionTable) -> u64 needs { port_metal4.Metal4Ffi } {
+    if t.destroyed || t.mtl.is_null() { return 0u64 }
+    t.mtl.gpu_resource_id()
+}
+
+pub fn VkIntersectionFunctionTable.destroy(mut t: VkIntersectionFunctionTable) needs { port_metal4.Metal4Ffi } {
+    if t.destroyed { return }
+    t.destroyed = true
+    if !t.mtl.is_null() {
+        port_metal4.release(t.mtl.handle())
+        t.mtl = port_metal4.IntersectionFunctionTable.null()
+    }
+}
+
+/// Live compute-backed ray dispatch via `port_metal4.ComputeEncoder.dispatch_rays`
+/// (`MTL4ArgumentTable.setResource` + `dispatchThreads`; gated on `supports_raytracing`).
+pub fn vk_dispatch_rays_compute(
+    dev: vulkan_resources.VulkanDevice,
+    enc: port_metal4.ComputeEncoder,
+    pso: port_metal4.ComputePipeline,
+    arg_table: port_metal4.ArgumentTable,
+    desc: port_metal4.DispatchRaysDesc,
+) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    if !dev.mtl.dev.supports_raytracing() {
+        fail .Vk(vulkan_resources.err_feature_not_present())
+    }
+    try { enc.dispatch_rays(pso, arg_table, desc)? } catch { e => fail .Metal(e) }
 }
 
 /// `vkCmdTraceRaysKHR`.
@@ -724,7 +1409,7 @@ pub fn vk_create_ray_tracing_pipelines_khr(
             check_rt_shader_index(g.intersection_shader, sc)?
         }
     }
-    fail .UnsupportedBridge(SEL_DEVICE_SUPPORTS_RAYTRACING)
+    fail .UnsupportedBridge(SEL_RT_PIPELINE_DISPATCH)
 }
 
 /// `vkGetRayTracingShaderGroupHandlesKHR`.
@@ -746,10 +1431,13 @@ pub fn vk_get_ray_tracing_shader_group_handles_khr(
     if data.len() < need {
         fail .Vk(.InvalidArgument)
     }
-    fail .UnsupportedBridge(SEL_DEVICE_SUPPORTS_RAYTRACING)
+    fail .UnsupportedBridge(SEL_RT_PIPELINE_DISPATCH)
 }
 
-/// Return the list of missing `port_metal4` selectors specifically blocking ray tracing.
+/// Historical v2 list of 11 missing `port_metal4` RT selectors (kept at fixed
+/// length 11 for ABI/type compatibility). All 11 selectors are now exposed in
+/// `port_metal4` v3 (with `SEL_RT_PIPELINE_DISPATCH` compute-dispatch-backed via
+/// `MTL4ArgumentTable.setResource` + `dispatchThreads`).
 pub const RT_MISSING_SELECTORS: [str; 11] = [
     SEL_DEVICE_SUPPORTS_RAYTRACING,
     SEL_DEVICE_AS_SIZES,

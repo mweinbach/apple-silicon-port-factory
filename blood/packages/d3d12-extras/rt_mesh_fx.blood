@@ -1,8 +1,14 @@
 /// DXR 1.1 acceleration structures & Shader Binding Table (SBT) layout,
-/// mesh / amplification shader pipeline descriptors, and MetalFX descriptors
-/// (spatial live-backed via `d3d12_resources` / `d3d12_cmdlist`; temporal,
-/// temporal denoised, and frame interpolation honestly returning
-/// `ExtrasError.UnsupportedBridge("port_metal4::<exact_missing_op>")`).
+/// mesh / amplification shader pipeline descriptors, and MetalFX wrappers
+/// backed by `port_metal4` v3 (35/36 inventory selectors backed).
+///
+/// **macOS 27.2.1 `MTL_SHADER_VALIDATION=1` rule:** `MTLGPUDebugMTL4CommandBuffer`
+/// retains an unretained pointer to a MetalFX scaler's internal `MTLGPUDebugHeap`
+/// across `beginCommandBufferWithAllocator:` reuse. Always allocate a dedicated
+/// `port_metal4.CommandBuffer` when encoding `TemporalScaler`,
+/// `TemporalDenoisedScaler`, or `FrameInterpolator` and release that
+/// `CommandBuffer` **before** releasing the scaler/interpolator (or use the
+/// `encode_with_dedicated_cb` helpers below).
 namespace d3d12_extras
 
 // ---------------------------------------------------------------------------
@@ -620,28 +626,496 @@ pub fn DispatchRaysDesc.validate(d: DispatchRaysDesc) fails { ExtrasError } {
     }
 }
 
-/// Honest DXR bridge entrypoints (validate first, then report exact missing selector).
+/// Legacy device-less DXR entrypoints kept for signature/effect compatibility.
+/// Use the live `port_metal4` v3 helpers below (`device_supports_raytracing`,
+/// `get_raytracing_prebuild_info_live`, `AccelerationStructure`,
+/// `build_acceleration_structure`, `dispatch_rays_live`, etc.).
 pub fn supports_raytracing() -> bool fails { ExtrasError } {
-    fail .UnsupportedBridge(BRIDGE_SUPPORTS_RAYTRACING)
+    fail .InvalidCall { message: "supports_raytracing requires a device and Metal4Ffi; call device_supports_raytracing instead" }
 }
 
 pub fn supports_raytracing_from_render() -> bool fails { ExtrasError } {
-    fail .UnsupportedBridge(BRIDGE_SUPPORTS_RAYTRACING_FROM_RENDER)
+    fail .InvalidCall { message: "supports_raytracing_from_render requires a device and Metal4Ffi; call device_supports_raytracing_from_render instead" }
 }
 
 pub fn get_raytracing_prebuild_info(inputs: RaytracingBuildInputs) -> RaytracingPrebuildInfo fails { ExtrasError } {
     inputs.validate(false)?
-    fail .UnsupportedBridge(BRIDGE_AS_SIZES)
+    fail .InvalidCall { message: "get_raytracing_prebuild_info requires a device and Metal4Ffi; call get_raytracing_prebuild_info_live instead" }
 }
 
 pub fn build_raytracing_acceleration_structure(desc: RaytracingBuildDesc) fails { ExtrasError } {
     desc.validate()?
-    fail .UnsupportedBridge(BRIDGE_BUILD_AS)
+    fail .InvalidCall { message: "build_raytracing_acceleration_structure requires a ComputeEncoder and Metal4Ffi; call build_acceleration_structure instead" }
 }
 
 pub fn dispatch_rays(desc: DispatchRaysDesc) fails { ExtrasError } {
     desc.validate()?
-    fail .UnsupportedBridge(BRIDGE_DISPATCH_RAYS)
+    fail .InvalidCall { message: "dispatch_rays requires a device, ComputeEncoder, and Metal4Ffi; call dispatch_rays_live instead" }
+}
+
+/// Live: query `MTLDevice.supportsRaytracing` (never hardcoded).
+pub fn device_supports_raytracing(
+    dev: d3d12_resources.D3d12Device,
+) -> bool needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    mtl.supports_raytracing()
+}
+
+/// Live: query `MTLDevice.supportsRaytracingFromRender` (never hardcoded).
+pub fn device_supports_raytracing_from_render(
+    dev: d3d12_resources.D3d12Device,
+) -> bool needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    mtl.supports_raytracing_from_render()
+}
+
+/// Translate `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS` to `MTLAccelerationStructureUsage`.
+pub fn rt_build_flags_to_mtl_usage(flags: u32) -> u32 fails { ExtrasError } {
+    validate_rt_build_flags(flags)?
+    let u: u32 = port_metal4.AS_USAGE_NONE
+    if (flags & RT_BUILD_FLAG_ALLOW_UPDATE) != 0u32 { u |= port_metal4.AS_USAGE_REFIT }
+    if (flags & RT_BUILD_FLAG_PREFER_FAST_BUILD) != 0u32 { u |= port_metal4.AS_USAGE_PREFER_FAST_BUILD }
+    if (flags & RT_BUILD_FLAG_PREFER_FAST_TRACE) != 0u32 { u |= port_metal4.AS_USAGE_PREFER_FAST_INTERSECTION }
+    if (flags & RT_BUILD_FLAG_MINIMIZE_MEMORY) != 0u32 { u |= port_metal4.AS_USAGE_MINIMIZE_MEMORY }
+    u
+}
+
+priv fn resolve_d3d_va_remaining(dev: d3d12_resources.D3d12Device, va: u64) -> u64 {
+    if va == 0u64 { return 0u64 }
+    let hits = dev.resolve_buffer_va(va)
+    if hits.is_empty() { return 0u64 }
+    hits[0].end - va
+}
+
+/// Live: query `MTLDevice.accelerationStructureSizesWithDescriptor` directly.
+pub fn query_acceleration_structure_sizes(
+    dev: d3d12_resources.D3d12Device,
+    usage: u32,
+    geometries: [port_metal4.AccelGeometryDesc],
+    instance: Option<port_metal4.AccelInstanceDesc>,
+) -> port_metal4.AccelerationStructureSizes needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    try { mtl.acceleration_structure_sizes(usage, geometries, instance)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Live: translate `RaytracingBuildInputs` and query real Metal 4 prebuild sizes
+/// via `Device.acceleration_structure_sizes` (never fabricates sizes).
+pub fn get_raytracing_prebuild_info_live(
+    dev: d3d12_resources.D3d12Device,
+    inputs: RaytracingBuildInputs,
+) -> RaytracingPrebuildInfo needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    inputs.validate(false)?
+    let usage = rt_build_flags_to_mtl_usage(inputs.flags())?
+    let sizes = match inputs {
+        .TopLevel { instance_count, .. } => {
+            let inst = port_metal4.AccelInstanceDesc.indirect(0u64, 0u64, instance_count)
+            query_acceleration_structure_sizes(dev, usage, [], .Some(inst))?
+        }
+        .BottomLevel { geometries, .. } => {
+            if geometries.is_empty() {
+                fail .InvalidArg { message: "Metal 4 bottom-level acceleration structure requires at least one geometry descriptor" }
+            }
+            let out: Vec<port_metal4.AccelGeometryDesc> = Vec.with_capacity(geometries.len())
+            for i in 0u64..geometries.len() {
+                match geometries[i] {
+                    .Triangles { flags, desc } => {
+                        let .Some(vfmt) = d3d12_types.vertex_format(desc.vertex_format) else {
+                            fail .InvalidArg { message: "unsupported DXR triangle vertex format ${desc.vertex_format}" }
+                        }
+                        let prim_count = if desc.index_format != 0u32 {
+                            desc.index_count / 3u32
+                        } else {
+                            desc.vertex_count / 3u32
+                        }
+                        let itype = if desc.index_format == 57u32 {
+                            port_metal4.INDEX_TYPE_UINT16
+                        } else {
+                            port_metal4.INDEX_TYPE_UINT32
+                        }
+                        let gflags: u32 = 0u32
+                        if (flags & RT_GEOMETRY_FLAG_OPAQUE) != 0u32 { gflags |= port_metal4.AS_GEOM_FLAG_OPAQUE }
+                        if (flags & RT_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT) == 0u32 {
+                            gflags |= port_metal4.AS_GEOM_FLAG_ALLOW_DUPLICATE_INTERSECTION
+                        }
+                        let g = port_metal4.AccelGeometryDesc.triangles(
+                            0u64, 0u64, desc.vertex_buffer_stride, prim_count,
+                        )
+                        g.flags = gflags
+                        g.vertex_format = vfmt
+                        g.index_type = itype
+                        g.matrix_layout = port_metal4.MATRIX_LAYOUT_ROW_MAJOR
+                        if desc.vertex_buffer_start != 0u64 {
+                            let vlen = resolve_d3d_va_remaining(dev, desc.vertex_buffer_start)
+                            if vlen > 0u64 {
+                                g.data_addr = desc.vertex_buffer_start
+                                g.data_len = vlen
+                            }
+                        }
+                        out.push(g)
+                    }
+                    .Aabbs { flags, desc } => {
+                        if desc.aabb_count > std.u32.MAX.to_u64() {
+                            fail .Overflow { message: "DXR AABB count exceeds u32" }
+                        }
+                        let gflags: u32 = 0u32
+                        if (flags & RT_GEOMETRY_FLAG_OPAQUE) != 0u32 { gflags |= port_metal4.AS_GEOM_FLAG_OPAQUE }
+                        let g = port_metal4.AccelGeometryDesc.bounding_boxes(
+                            0u64, 0u64, desc.stride, desc.aabb_count.to_u32(),
+                        )
+                        g.flags = gflags
+                        out.push(g)
+                    }
+                }
+            }
+            query_acceleration_structure_sizes(dev, usage, out.view_of(), .None)?
+        }
+    }
+    RaytracingPrebuildInfo {
+        result_data_max_size_in_bytes: sizes.acceleration_structure_size
+        scratch_data_size_in_bytes: sizes.build_scratch_size
+        update_scratch_data_size_in_bytes: sizes.refit_scratch_size
+    }
+}
+
+/// Owned `MTLAccelerationStructure` wrapper (non-`Copy`). Call `.destroy(dev)`
+/// (if created via `create`) or `.release()` (if created via `create_on_mtl_device`)
+/// idempotently.
+pub struct AccelerationStructure {
+    priv mtl: port_metal4.AccelerationStructure
+    priv resident_on_device: bool
+    priv last_destroy_error: Option<str>
+    priv destroyed: bool
+}
+
+/// Allocate an `AccelerationStructure` on `dev` and stage it into `dev`'s residency set.
+pub fn AccelerationStructure.create(
+    dev: d3d12_resources.D3d12Device,
+    size: u64,
+    label: str,
+) -> AccelerationStructure needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let mtl_dev = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    let lbl = non_empty_label(label, "d3d12-as")
+    let raw = try { port_metal4.AccelerationStructure.new(mtl_dev, size, lbl)? } catch {
+        e => fail err_from_metal(e)
+    }
+    if (try dev.add_resident(raw.handle())) is .Err(e) {
+        port_metal4.release(raw.handle())
+        fail err_from_resource(e)
+    }
+    AccelerationStructure { mtl: raw, resident_on_device: true, last_destroy_error: .None, destroyed: false }
+}
+
+/// Allocate an `AccelerationStructure` directly on a `port_metal4.Device`
+/// (caller manages residency explicitly).
+pub fn AccelerationStructure.create_on_mtl_device(
+    dev: port_metal4.Device,
+    size: u64,
+    label: str,
+) -> AccelerationStructure needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if dev.is_null() {
+        fail .InvalidArg { message: "Device handle is null" }
+    }
+    let lbl = non_empty_label(label, "d3d12-as")
+    let raw = try { port_metal4.AccelerationStructure.new(dev, size, lbl)? } catch {
+        e => fail err_from_metal(e)
+    }
+    AccelerationStructure { mtl: raw, resident_on_device: false, last_destroy_error: .None, destroyed: false }
+}
+
+priv fn AccelerationStructure.require_alive(a: AccelerationStructure) fails { ExtrasError } {
+    if a.destroyed || a.mtl.is_null() {
+        fail .InvalidCall { message: "AccelerationStructure has been destroyed" }
+    }
+}
+
+pub fn AccelerationStructure.mtl(a: AccelerationStructure) -> port_metal4.AccelerationStructure { a.mtl }
+pub fn AccelerationStructure.handle(a: AccelerationStructure) -> port_metal4.MtlHandle { a.mtl.handle() }
+pub fn AccelerationStructure.is_destroyed(a: AccelerationStructure) -> bool { a.destroyed }
+pub fn AccelerationStructure.last_destroy_error(a: AccelerationStructure) -> Option<str> {
+    match a.last_destroy_error {
+        .Some(msg) => .Some(msg.clone())
+        .None => .None
+    }
+}
+
+pub fn AccelerationStructure.size(a: AccelerationStructure) -> u64 needs { port_metal4.Metal4Ffi } {
+    if a.destroyed || a.mtl.is_null() { return 0u64 }
+    a.mtl.size()
+}
+
+pub fn AccelerationStructure.gpu_resource_id(a: AccelerationStructure) -> u64 needs { port_metal4.Metal4Ffi } {
+    if a.destroyed || a.mtl.is_null() { return 0u64 }
+    a.mtl.gpu_resource_id()
+}
+
+pub fn AccelerationStructure.destroy(
+    mut a: AccelerationStructure,
+    dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if a.destroyed { return }
+    a.destroyed = true
+    if !a.mtl.is_null() {
+        if a.resident_on_device && !dev.is_destroyed() {
+            match (try dev.remove_resident(a.mtl.handle())) {
+                .Ok(_) => {}
+                .Err(e) => { a.last_destroy_error = .Some(e.message()) }
+            }
+        }
+        port_metal4.release(a.mtl.handle())
+        a.mtl = port_metal4.AccelerationStructure.null()
+    }
+    a.resident_on_device = false
+}
+
+pub fn AccelerationStructure.release(
+    mut a: AccelerationStructure,
+) needs { port_metal4.Metal4Ffi } {
+    if a.destroyed { return }
+    a.destroyed = true
+    if !a.mtl.is_null() {
+        port_metal4.release(a.mtl.handle())
+        a.mtl = port_metal4.AccelerationStructure.null()
+    }
+    a.resident_on_device = false
+}
+
+/// Live: encode `buildAccelerationStructure` on `enc`.
+pub fn build_acceleration_structure(
+    enc: port_metal4.ComputeEncoder,
+    dst: AccelerationStructure,
+    usage: u32,
+    geometries: [port_metal4.AccelGeometryDesc],
+    instance: Option<port_metal4.AccelInstanceDesc>,
+    scratch_addr: u64,
+    scratch_len: u64,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    dst.require_alive()?
+    if enc.is_null() { fail .InvalidArg { message: "ComputeEncoder handle is null" } }
+    try {
+        enc.build_acceleration_structure(dst.mtl, usage, geometries, instance, scratch_addr, scratch_len)?
+    } catch { e => fail err_from_metal(e) }
+}
+
+/// Live: encode `refitAccelerationStructure` on `enc` (pass `dst = .None` for in-place refit).
+pub fn refit_acceleration_structure(
+    enc: port_metal4.ComputeEncoder,
+    src: AccelerationStructure,
+    dst: Option<port_metal4.AccelerationStructure>,
+    usage: u32,
+    geometries: [port_metal4.AccelGeometryDesc],
+    instance: Option<port_metal4.AccelInstanceDesc>,
+    scratch_addr: u64,
+    scratch_len: u64,
+    refit_options: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    src.require_alive()?
+    if enc.is_null() { fail .InvalidArg { message: "ComputeEncoder handle is null" } }
+    let dst_raw = dst ?? port_metal4.AccelerationStructure.null()
+    try {
+        enc.refit_acceleration_structure(
+            src.mtl, dst_raw, usage, geometries, instance, scratch_addr, scratch_len, refit_options,
+        )?
+    } catch { e => fail err_from_metal(e) }
+}
+
+/// Live: encode `copyAccelerationStructure` on `enc`.
+pub fn copy_acceleration_structure(
+    enc: port_metal4.ComputeEncoder,
+    src: AccelerationStructure,
+    dst: AccelerationStructure,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    src.require_alive()?
+    dst.require_alive()?
+    if enc.is_null() { fail .InvalidArg { message: "ComputeEncoder handle is null" } }
+    try { enc.copy_acceleration_structure(src.mtl, dst.mtl)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Live: encode `writeCompactedAccelerationStructureSize` on `enc`.
+pub fn write_compacted_acceleration_structure_size(
+    enc: port_metal4.ComputeEncoder,
+    src: AccelerationStructure,
+    dst_gpu_addr: u64,
+    dst_len: u64,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    src.require_alive()?
+    if enc.is_null() { fail .InvalidArg { message: "ComputeEncoder handle is null" } }
+    try {
+        enc.write_compacted_acceleration_structure_size(src.mtl, dst_gpu_addr, dst_len)?
+    } catch { e => fail err_from_metal(e) }
+}
+
+/// Live: encode `copyAndCompactAccelerationStructure` on `enc`.
+pub fn copy_and_compact_acceleration_structure(
+    enc: port_metal4.ComputeEncoder,
+    src: AccelerationStructure,
+    dst: AccelerationStructure,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    src.require_alive()?
+    dst.require_alive()?
+    if enc.is_null() { fail .InvalidArg { message: "ComputeEncoder handle is null" } }
+    try { enc.copy_and_compact_acceleration_structure(src.mtl, dst.mtl)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Owned `MTLVisibleFunctionTable` wrapper (16 B; call `.destroy()` / `.release()`
+/// once on the owning copy, matching `SpatialScaler`).
+@derive(Copy, Eq)
+pub struct VisibleFunctionTable {
+    priv mtl: port_metal4.VisibleFunctionTable
+    priv destroyed: bool
+}
+
+pub fn VisibleFunctionTable.create(
+    pso: port_metal4.ComputePipeline,
+    function_count: u32,
+    label: str,
+) -> VisibleFunctionTable needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if pso.is_null() { fail .InvalidArg { message: "ComputePipeline handle is null" } }
+    let lbl = non_empty_label(label, "d3d12-vft")
+    let raw = try { port_metal4.VisibleFunctionTable.new(pso, function_count, lbl)? } catch {
+        e => fail err_from_metal(e)
+    }
+    VisibleFunctionTable { mtl: raw, destroyed: false }
+}
+
+pub fn VisibleFunctionTable.create_for_render(
+    pso: port_metal4.RenderPipeline,
+    stage: u32,
+    function_count: u32,
+    label: str,
+) -> VisibleFunctionTable needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if pso.is_null() { fail .InvalidArg { message: "RenderPipeline handle is null" } }
+    let lbl = non_empty_label(label, "d3d12-render-vft")
+    let raw = try { port_metal4.VisibleFunctionTable.new_for_render(pso, stage, function_count, lbl)? } catch {
+        e => fail err_from_metal(e)
+    }
+    VisibleFunctionTable { mtl: raw, destroyed: false }
+}
+
+pub fn VisibleFunctionTable.mtl(t: VisibleFunctionTable) -> port_metal4.VisibleFunctionTable { t.mtl }
+pub fn VisibleFunctionTable.handle(t: VisibleFunctionTable) -> port_metal4.MtlHandle { t.mtl.handle() }
+pub fn VisibleFunctionTable.is_destroyed(t: VisibleFunctionTable) -> bool { t.destroyed }
+
+pub fn VisibleFunctionTable.gpu_resource_id(t: VisibleFunctionTable) -> u64 needs { port_metal4.Metal4Ffi } {
+    if t.destroyed || t.mtl.is_null() { return 0u64 }
+    t.mtl.gpu_resource_id()
+}
+
+pub fn VisibleFunctionTable.destroy(mut t: VisibleFunctionTable) needs { port_metal4.Metal4Ffi } {
+    if t.destroyed { return }
+    t.destroyed = true
+    if !t.mtl.is_null() {
+        port_metal4.release(t.mtl.handle())
+        t.mtl = port_metal4.VisibleFunctionTable.null()
+    }
+}
+
+pub fn VisibleFunctionTable.release(mut t: VisibleFunctionTable) needs { port_metal4.Metal4Ffi } {
+    t.destroy()
+}
+
+/// Owned `MTLIntersectionFunctionTable` wrapper (16 B; call `.destroy()` / `.release()`
+/// once on the owning copy, matching `SpatialScaler`).
+@derive(Copy, Eq)
+pub struct IntersectionFunctionTable {
+    priv mtl: port_metal4.IntersectionFunctionTable
+    priv destroyed: bool
+}
+
+pub fn IntersectionFunctionTable.create(
+    pso: port_metal4.ComputePipeline,
+    function_count: u32,
+    label: str,
+) -> IntersectionFunctionTable needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if pso.is_null() { fail .InvalidArg { message: "ComputePipeline handle is null" } }
+    let lbl = non_empty_label(label, "d3d12-ift")
+    let raw = try { port_metal4.IntersectionFunctionTable.new(pso, function_count, lbl)? } catch {
+        e => fail err_from_metal(e)
+    }
+    IntersectionFunctionTable { mtl: raw, destroyed: false }
+}
+
+pub fn IntersectionFunctionTable.create_for_render(
+    pso: port_metal4.RenderPipeline,
+    stage: u32,
+    function_count: u32,
+    label: str,
+) -> IntersectionFunctionTable needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if pso.is_null() { fail .InvalidArg { message: "RenderPipeline handle is null" } }
+    let lbl = non_empty_label(label, "d3d12-render-ift")
+    let raw = try { port_metal4.IntersectionFunctionTable.new_for_render(pso, stage, function_count, lbl)? } catch {
+        e => fail err_from_metal(e)
+    }
+    IntersectionFunctionTable { mtl: raw, destroyed: false }
+}
+
+pub fn IntersectionFunctionTable.set_opaque_triangle(
+    t: IntersectionFunctionTable,
+    signature: u32,
+    index: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if t.destroyed || t.mtl.is_null() {
+        fail .InvalidCall { message: "IntersectionFunctionTable has been destroyed" }
+    }
+    try { t.mtl.set_opaque_triangle(signature, index)? } catch { e => fail err_from_metal(e) }
+}
+
+pub fn IntersectionFunctionTable.mtl(t: IntersectionFunctionTable) -> port_metal4.IntersectionFunctionTable { t.mtl }
+pub fn IntersectionFunctionTable.handle(t: IntersectionFunctionTable) -> port_metal4.MtlHandle { t.mtl.handle() }
+pub fn IntersectionFunctionTable.is_destroyed(t: IntersectionFunctionTable) -> bool { t.destroyed }
+
+pub fn IntersectionFunctionTable.gpu_resource_id(t: IntersectionFunctionTable) -> u64 needs { port_metal4.Metal4Ffi } {
+    if t.destroyed || t.mtl.is_null() { return 0u64 }
+    t.mtl.gpu_resource_id()
+}
+
+pub fn IntersectionFunctionTable.destroy(mut t: IntersectionFunctionTable) needs { port_metal4.Metal4Ffi } {
+    if t.destroyed { return }
+    t.destroyed = true
+    if !t.mtl.is_null() {
+        port_metal4.release(t.mtl.handle())
+        t.mtl = port_metal4.IntersectionFunctionTable.null()
+    }
+}
+
+pub fn IntersectionFunctionTable.release(mut t: IntersectionFunctionTable) needs { port_metal4.Metal4Ffi } {
+    t.destroy()
+}
+
+/// Live: compute-backed `dispatch_rays` (via `MTL4ArgumentTable.setResource` +
+/// `dispatchThreads`, because Metal 4 has no native SBT/`dispatchRays` selector).
+/// Explicitly gated on `Device.supports_raytracing`.
+pub fn dispatch_rays_live(
+    dev: d3d12_resources.D3d12Device,
+    enc: port_metal4.ComputeEncoder,
+    pso: port_metal4.ComputePipeline,
+    arg_table: port_metal4.ArgumentTable,
+    desc: port_metal4.DispatchRaysDesc,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    dispatch_rays_on_encoder(mtl, enc, pso, arg_table, desc)?
+}
+
+/// Same as `dispatch_rays_live`, taking a raw `port_metal4.Device`.
+pub fn dispatch_rays_on_encoder(
+    dev: port_metal4.Device,
+    enc: port_metal4.ComputeEncoder,
+    pso: port_metal4.ComputePipeline,
+    arg_table: port_metal4.ArgumentTable,
+    desc: port_metal4.DispatchRaysDesc,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if dev.is_null() { fail .InvalidArg { message: "Device handle is null" } }
+    if !dev.supports_raytracing() {
+        fail .Unsupported { message: "device does not support ray tracing" }
+    }
+    if enc.is_null() || pso.is_null() || arg_table.is_null() {
+        fail .InvalidArg { message: "dispatch_rays encoder, pipeline, and argument table must be non-null" }
+    }
+    let xy = checked_mul_u64(desc.width.to_u64(), desc.height.to_u64(), "DispatchRays thread count")?
+    let xyz = checked_mul_u64(xy, desc.depth.to_u64(), "DispatchRays thread count")?
+    if xyz > RT_MAX_RAY_GENERATION_THREADS {
+        fail .InvalidArg { message: "DispatchRays total threads ($xyz) exceeds D3D12 limit ($RT_MAX_RAY_GENERATION_THREADS)" }
+    }
+    try { enc.dispatch_rays(pso, arg_table, desc)? } catch { e => fail err_from_metal(e) }
 }
 
 // ---------------------------------------------------------------------------
@@ -778,14 +1252,211 @@ pub fn DispatchMeshDesc.validate(d: DispatchMeshDesc) fails { ExtrasError } {
     }
 }
 
+/// Legacy device-less stub kept for signature/effect compatibility.
+/// Use `MeshRenderPipeline.create` or `MeshRenderPipeline.create_from_desc`.
 pub fn create_mesh_pipeline(desc: MeshPipelineDesc) fails { ExtrasError } {
     desc.validate()?
-    fail .UnsupportedBridge(BRIDGE_MESH_PSO_NEW)
+    fail .InvalidCall { message: "create_mesh_pipeline requires a compiler and Metal4Ffi; call MeshRenderPipeline.create_from_desc instead" }
 }
 
+/// Legacy device-less stub kept for signature/effect compatibility.
+/// Use `draw_mesh_threadgroups` or `draw_mesh_threadgroups_indirect`.
 pub fn dispatch_mesh(desc: DispatchMeshDesc) fails { ExtrasError } {
     desc.validate()?
-    fail .UnsupportedBridge(BRIDGE_DRAW_MESH)
+    fail .InvalidCall { message: "dispatch_mesh requires a RenderEncoder and Metal4Ffi; call draw_mesh_threadgroups instead" }
+}
+
+/// Owned `MTLRenderPipelineState` compiled from `MTL4MeshRenderPipelineDescriptor`
+/// (16 B; call `.destroy()` / `.release()` once on the owning copy).
+@derive(Copy, Eq)
+pub struct MeshRenderPipeline {
+    priv mtl: port_metal4.RenderPipeline
+    priv destroyed: bool
+}
+
+/// Compile a live mesh (and optional object/fragment) pipeline directly via
+/// `port_metal4.MeshRenderPipeline.new`.
+pub fn MeshRenderPipeline.create(
+    compiler: port_metal4.Compiler,
+    archive: port_metal4.Archive,
+    serializer: port_metal4.PipelineSerializer,
+    obj_lib: port_metal4.Library,
+    obj_name: str,
+    mesh_lib: port_metal4.Library,
+    mesh_name: str,
+    fs_lib: port_metal4.Library,
+    fs_name: str,
+    colors: [port_metal4.ColorAttachmentDesc],
+    opts: port_metal4.MeshRenderPipelineOpts,
+    label: str,
+) -> MeshRenderPipeline needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let lbl = non_empty_label(label, "d3d12-mesh-pso")
+    let raw = try {
+        port_metal4.MeshRenderPipeline.new(
+            compiler, archive, serializer,
+            obj_lib, obj_name, mesh_lib, mesh_name, fs_lib, fs_name,
+            colors, opts, lbl,
+        )?
+    } catch { e => fail err_from_metal(e) }
+    MeshRenderPipeline { mtl: raw, destroyed: false }
+}
+
+priv fn compile_mesh_stage(
+    mtl_dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    stage_name: str,
+    src: d3d12_pipeline.ShaderSource,
+) -> (port_metal4.Library, str) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    match src {
+        .Msl { source, entry } => {
+            let lang = if port_metal4.runtime_supports_msl41() {
+                port_metal4.LANG_VERSION_4_1
+            } else {
+                port_metal4.LANG_VERSION_4_0
+            }
+            let lib = try {
+                compiler.library_from_source(stage_name, source, lang, port_metal4.MATH_MODE_SAFE, false)?
+            } catch { e => fail err_from_metal(e) }
+            (lib, entry.clone())
+        }
+        .Metallib { bytes, entry } => {
+            let lib = try { port_metal4.Library.from_data(mtl_dev, bytes.view_of())? } catch {
+                e => fail err_from_metal(e)
+            }
+            (lib, entry.clone())
+        }
+        .Dxbc { .. } | .Dxil { .. } => {
+            fail .Unsupported {
+                message: "mesh/amplification DXBC/DXIL lowering is not yet wired in d3d12_extras; pass ShaderSource.Msl or ShaderSource.Metallib"
+            }
+        }
+    }
+}
+
+/// Validate `desc`, compile its `Msl` / `Metallib` stages, and build a live
+/// `MeshRenderPipeline` using `compiler` (e.g. `psos.compiler()`).
+pub fn MeshRenderPipeline.create_from_desc(
+    dev: d3d12_resources.D3d12Device,
+    compiler: port_metal4.Compiler,
+    desc: MeshPipelineDesc,
+) -> MeshRenderPipeline needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    desc.validate()?
+    if compiler.is_null() {
+        fail .InvalidArg { message: "Compiler handle is null" }
+    }
+    let mtl_dev = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    let blend = try { d3d12_pipeline.translate_blend_state(desc.blend)? } catch { e => fail err_from_pipeline(e) }
+    let colors: Vec<port_metal4.ColorAttachmentDesc> = Vec.with_capacity(desc.rtv_formats.len())
+    for i in 0u64..desc.rtv_formats.len() {
+        let dxgi = desc.rtv_formats[i]
+        let mtl_fmt = if dxgi == 0u32 { port_metal4.PIXEL_FORMAT_INVALID } else { d3d12_types.format_info(dxgi).mtl }
+        let att_idx = if desc.blend.independent_blend_enable != 0i32 { i } else { 0u64 }
+        colors.push(blend.attachments[att_idx].to_color_attachment(mtl_fmt, true))
+    }
+    let opts = port_metal4.MeshRenderPipelineOpts.defaults()
+    opts.raster_sample_count = desc.sample_count
+    opts.alpha_to_coverage = if blend.alpha_to_coverage {
+        port_metal4.ALPHA_TO_COVERAGE_ENABLED
+    } else {
+        port_metal4.ALPHA_TO_COVERAGE_DISABLED
+    }
+    opts.support_icb = if desc.support_icb {
+        port_metal4.ICB_SUPPORT_ENABLED
+    } else {
+        port_metal4.ICB_SUPPORT_DISABLED
+    }
+    opts.payload_memory_length = desc.payload_bytes
+    opts.max_total_tgs_per_mesh_grid = desc.max_mesh_grid_per_object_tg
+    opts.req_mesh_tg_x = desc.mesh_threads[0]
+    opts.req_mesh_tg_y = desc.mesh_threads[1]
+    opts.req_mesh_tg_z = desc.mesh_threads[2]
+    if desc.object_threads is .Some(ot) {
+        opts.req_object_tg_x = ot[0]
+        opts.req_object_tg_y = ot[1]
+        opts.req_object_tg_z = ot[2]
+    }
+    let (mesh_lib, mesh_entry) = compile_mesh_stage(mtl_dev, compiler, "d3d12-mesh-ms", desc.mesh)?
+    defer port_metal4.release(mesh_lib.handle())
+    let obj_lib = port_metal4.Library.null()
+    let obj_entry = ""
+    if desc.amplification is .Some(amp) {
+        let (ol, oe) = compile_mesh_stage(mtl_dev, compiler, "d3d12-mesh-as", amp)?
+        obj_lib = ol
+        obj_entry = oe
+    }
+    defer {
+        if !obj_lib.is_null() { port_metal4.release(obj_lib.handle()) }
+    }
+    let fs_lib = port_metal4.Library.null()
+    let fs_entry = ""
+    if desc.pixel is .Some(ps) {
+        let (fl, fe) = compile_mesh_stage(mtl_dev, compiler, "d3d12-mesh-ps", ps)?
+        fs_lib = fl
+        fs_entry = fe
+    }
+    defer {
+        if !fs_lib.is_null() { port_metal4.release(fs_lib.handle()) }
+    }
+    MeshRenderPipeline.create(
+        compiler,
+        port_metal4.Archive.null(),
+        port_metal4.PipelineSerializer.null(),
+        obj_lib, obj_entry,
+        mesh_lib, mesh_entry,
+        fs_lib, fs_entry,
+        colors.view_of(),
+        opts,
+        desc.label,
+    )?
+}
+
+pub fn MeshRenderPipeline.mtl(p: MeshRenderPipeline) -> port_metal4.RenderPipeline { p.mtl }
+pub fn MeshRenderPipeline.handle(p: MeshRenderPipeline) -> port_metal4.MtlHandle { p.mtl.handle() }
+pub fn MeshRenderPipeline.is_destroyed(p: MeshRenderPipeline) -> bool { p.destroyed }
+
+pub fn MeshRenderPipeline.destroy(mut p: MeshRenderPipeline) needs { port_metal4.Metal4Ffi } {
+    if p.destroyed { return }
+    p.destroyed = true
+    if !p.mtl.is_null() {
+        port_metal4.release(p.mtl.handle())
+        p.mtl = port_metal4.RenderPipeline.null()
+    }
+}
+
+pub fn MeshRenderPipeline.release(mut p: MeshRenderPipeline) needs { port_metal4.Metal4Ffi } {
+    p.destroy()
+}
+
+/// Live: encode `drawMeshThreadgroups` on `enc`.
+pub fn draw_mesh_threadgroups(
+    enc: port_metal4.RenderEncoder,
+    grid: port_metal4.Size3,
+    object_tg: port_metal4.Size3,
+    mesh_tg: port_metal4.Size3,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if enc.is_null() { fail .InvalidArg { message: "RenderEncoder handle is null" } }
+    (DispatchMeshDesc {
+        thread_group_count_x: grid.x
+        thread_group_count_y: grid.y
+        thread_group_count_z: grid.z
+    }).validate()?
+    try { enc.draw_mesh_threadgroups(grid, object_tg, mesh_tg)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Live: encode `drawMeshThreadgroupsWithIndirectBuffer` on `enc`.
+pub fn draw_mesh_threadgroups_indirect(
+    enc: port_metal4.RenderEncoder,
+    indirect_gpu_addr: u64,
+    object_tg: port_metal4.Size3,
+    mesh_tg: port_metal4.Size3,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if enc.is_null() { fail .InvalidArg { message: "RenderEncoder handle is null" } }
+    if indirect_gpu_addr == 0u64 || (indirect_gpu_addr % INDIRECT_ARG_ALIGNMENT) != 0u64 {
+        fail .InvalidArg { message: "indirect_gpu_addr must be non-zero and 4-byte aligned" }
+    }
+    try { enc.draw_mesh_threadgroups_indirect(indirect_gpu_addr, object_tg, mesh_tg)? } catch {
+        e => fail err_from_metal(e)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -994,48 +1665,471 @@ pub fn FrameInterpolateParams.validate(p: FrameInterpolateParams) fails { Extras
     }
 }
 
-/// Honest unbacked MetalFX entrypoints (validate first, then report exact missing selector).
+/// Legacy device-less MetalFX entrypoints kept for signature/effect compatibility.
+/// Use `device_supports_*`, `TemporalScaler`, `TemporalDenoisedScaler`, and
+/// `FrameInterpolator` below for live `port_metal4` v3 execution.
 pub fn supports_temporal_scaler() -> bool fails { ExtrasError } {
-    fail .UnsupportedBridge(BRIDGE_SUPPORTS_TEMPORAL_SCALER)
+    fail .InvalidCall { message: "supports_temporal_scaler requires a device and Metal4Ffi; call device_supports_temporal_scaler instead" }
 }
 
 pub fn create_temporal_scaler(desc: TemporalScalerDesc) fails { ExtrasError } {
     desc.validate()?
-    fail .UnsupportedBridge(BRIDGE_TEMPORAL_SCALER_NEW)
+    fail .InvalidCall { message: "create_temporal_scaler requires a device, compiler, and Metal4Ffi; call TemporalScaler.create instead" }
 }
 
 pub fn encode_temporal_scaler(desc: TemporalScalerDesc, params: TemporalEncodeParams) fails { ExtrasError } {
     desc.validate()?
     params.validate(desc.input_width, desc.input_height)?
-    fail .UnsupportedBridge(BRIDGE_TEMPORAL_SCALER_ENCODE)
+    fail .InvalidCall { message: "encode_temporal_scaler requires a TemporalScaler, CommandBuffer, and Metal4Ffi; call TemporalScaler.encode instead" }
 }
 
 pub fn supports_temporal_denoised_scaler() -> bool fails { ExtrasError } {
-    fail .UnsupportedBridge(BRIDGE_SUPPORTS_TEMPORAL_DENOISED_SCALER)
+    fail .InvalidCall { message: "supports_temporal_denoised_scaler requires a device and Metal4Ffi; call device_supports_temporal_denoised_scaler instead" }
 }
 
 pub fn create_temporal_denoised_scaler(desc: TemporalDenoisedScalerDesc) fails { ExtrasError } {
     desc.validate()?
-    fail .UnsupportedBridge(BRIDGE_TEMPORAL_DENOISED_SCALER_NEW)
+    fail .InvalidCall { message: "create_temporal_denoised_scaler requires a device, compiler, and Metal4Ffi; call TemporalDenoisedScaler.create instead" }
 }
 
 pub fn encode_temporal_denoised_scaler(desc: TemporalDenoisedScalerDesc, params: TemporalEncodeParams) fails { ExtrasError } {
     desc.validate()?
     params.validate(desc.base.input_width, desc.base.input_height)?
-    fail .UnsupportedBridge(BRIDGE_TEMPORAL_DENOISED_SCALER_ENCODE)
+    fail .InvalidCall { message: "encode_temporal_denoised_scaler requires a TemporalDenoisedScaler, CommandBuffer, and Metal4Ffi; call TemporalDenoisedScaler.encode instead" }
 }
 
 pub fn supports_frame_interpolator() -> bool fails { ExtrasError } {
-    fail .UnsupportedBridge(BRIDGE_SUPPORTS_FRAME_INTERPOLATOR)
+    fail .InvalidCall { message: "supports_frame_interpolator requires a device and Metal4Ffi; call device_supports_frame_interpolator instead" }
 }
 
 pub fn create_frame_interpolator(desc: FrameInterpolatorDesc) fails { ExtrasError } {
     desc.validate()?
-    fail .UnsupportedBridge(BRIDGE_FRAME_INTERPOLATOR_NEW)
+    fail .InvalidCall { message: "create_frame_interpolator requires a device, compiler, and Metal4Ffi; call FrameInterpolator.create instead" }
 }
 
 pub fn encode_frame_interpolator(desc: FrameInterpolatorDesc, params: FrameInterpolateParams) fails { ExtrasError } {
     desc.validate()?
     params.validate()?
-    fail .UnsupportedBridge(BRIDGE_FRAME_INTERPOLATOR_ENCODE)
+    fail .InvalidCall { message: "encode_frame_interpolator requires a FrameInterpolator, CommandBuffer, and Metal4Ffi; call FrameInterpolator.encode instead" }
+}
+
+/// Live: query `MTL4FXTemporalScaler` device support.
+pub fn device_supports_temporal_scaler(
+    dev: d3d12_resources.D3d12Device,
+) -> bool needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    port_metal4.supports_temporal_scaler(mtl)
+}
+
+/// Live: query `MTL4FXTemporalDenoisedScaler` device support.
+pub fn device_supports_temporal_denoised_scaler(
+    dev: d3d12_resources.D3d12Device,
+) -> bool needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    port_metal4.supports_temporal_denoised_scaler(mtl)
+}
+
+/// Live: query `MTL4FXFrameInterpolator` device support.
+pub fn device_supports_frame_interpolator(
+    dev: d3d12_resources.D3d12Device,
+) -> bool needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    port_metal4.supports_frame_interpolator(mtl)
+}
+
+/// Convert `d3d12_extras.TemporalScalerDesc` to `port_metal4.TemporalScalerDesc`.
+pub fn TemporalScalerDesc.to_metal(d: TemporalScalerDesc) -> port_metal4.TemporalScalerDesc fails { ExtrasError } {
+    d.validate()?
+    let flags: u32 = 0u32
+    if d.auto_exposure { flags |= port_metal4.FX_TEMPORAL_FLAG_AUTO_EXPOSURE }
+    if d.dynamic_resolution { flags |= port_metal4.FX_TEMPORAL_FLAG_INPUT_CONTENT_PROPS }
+    if d.output_resolution_motion_vectors { flags |= port_metal4.FX_TEMPORAL_FLAG_OUTPUT_RES_MOTION_VECTORS }
+    if d.jittered_motion_vectors { flags |= port_metal4.FX_TEMPORAL_FLAG_JITTERED_MOTION_VECTORS }
+    if d.reactive_mask_format != port_metal4.PIXEL_FORMAT_INVALID {
+        flags |= port_metal4.FX_TEMPORAL_FLAG_REACTIVE_MASK
+    }
+    port_metal4.TemporalScalerDesc {
+        input_width: d.input_width
+        input_height: d.input_height
+        output_width: d.output_width
+        output_height: d.output_height
+        color_format: d.color_format
+        depth_format: d.depth_format
+        motion_format: d.motion_format
+        output_format: d.output_format
+        reactive_mask_format: d.reactive_mask_format
+        input_content_min_scale: d.min_scale
+        input_content_max_scale: d.max_scale
+        flags
+    }
+}
+
+/// Convert `d3d12_extras.TemporalDenoisedScalerDesc` to `port_metal4.TemporalDenoisedScalerDesc`.
+pub fn TemporalDenoisedScalerDesc.to_metal(
+    d: TemporalDenoisedScalerDesc,
+) -> port_metal4.TemporalDenoisedScalerDesc fails { ExtrasError } {
+    d.validate()?
+    let flags: u32 = 0u32
+    if d.base.auto_exposure { flags |= port_metal4.FX_DENOISED_FLAG_AUTO_EXPOSURE }
+    if d.base.reactive_mask_format != port_metal4.PIXEL_FORMAT_INVALID {
+        flags |= port_metal4.FX_DENOISED_FLAG_REACTIVE_MASK
+    }
+    if d.specular_hit_distance_format != port_metal4.PIXEL_FORMAT_INVALID {
+        flags |= port_metal4.FX_DENOISED_FLAG_SPECULAR_HIT_DISTANCE
+    }
+    if d.denoise_strength_mask_format != port_metal4.PIXEL_FORMAT_INVALID {
+        flags |= port_metal4.FX_DENOISED_FLAG_DENOISE_STRENGTH_MASK
+    }
+    if d.transparency_overlay_format != port_metal4.PIXEL_FORMAT_INVALID {
+        flags |= port_metal4.FX_DENOISED_FLAG_TRANSPARENCY_OVERLAY
+    }
+    port_metal4.TemporalDenoisedScalerDesc {
+        input_width: d.base.input_width
+        input_height: d.base.input_height
+        output_width: d.base.output_width
+        output_height: d.base.output_height
+        color_format: d.base.color_format
+        depth_format: d.base.depth_format
+        motion_format: d.base.motion_format
+        output_format: d.base.output_format
+        diffuse_albedo_format: d.diffuse_albedo_format
+        specular_albedo_format: d.specular_albedo_format
+        normal_format: d.normal_format
+        roughness_format: d.roughness_format
+        reactive_mask_format: d.base.reactive_mask_format
+        specular_hit_distance_format: d.specular_hit_distance_format
+        denoise_strength_mask_format: d.denoise_strength_mask_format
+        transparency_overlay_format: d.transparency_overlay_format
+        flags
+    }
+}
+
+/// Convert `d3d12_extras.FrameInterpolatorDesc` to `port_metal4.FrameInterpolatorDesc`.
+pub fn FrameInterpolatorDesc.to_metal(
+    d: FrameInterpolatorDesc,
+    scaler: port_metal4.MtlHandle,
+) -> port_metal4.FrameInterpolatorDesc fails { ExtrasError } {
+    d.validate()?
+    let flags: u32 = 0u32
+    if d.enable_distortion { flags |= port_metal4.FX_INTERP_FLAG_DISTORTION }
+    if d.internal_history { flags |= port_metal4.FX_INTERP_FLAG_INTERNAL_HISTORY }
+    port_metal4.FrameInterpolatorDesc {
+        scaler
+        input_width: d.input_width
+        input_height: d.input_height
+        output_width: d.output_width
+        output_height: d.output_height
+        color_format: d.color_format
+        depth_format: d.depth_format
+        motion_format: d.motion_format
+        output_format: d.output_format
+        ui_texture_format: d.ui_texture_format
+        flags
+    }
+}
+
+/// Convert radians to degrees (for mapping `FrameInterpolateParams.field_of_view_y_rad`
+/// to `port_metal4.FrameInterpolatorEncode.field_of_view_deg`).
+pub fn radians_to_degrees(rad: f32) -> f32 {
+    rad * (180.0f32 / PI_F32)
+}
+
+priv fn alloc_dedicated_fx_cb(
+    queue: port_metal4.CommandQueue,
+) -> port_metal4.CommandBuffer needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if queue.is_null() {
+        fail .InvalidArg { message: "CommandQueue handle is null" }
+    }
+    let owner = queue.owning_device()
+    defer {
+        if !owner.is_null() { port_metal4.release(owner.handle()) }
+    }
+    if owner.is_null() {
+        fail .InvalidArg { message: "CommandQueue has no owning MTLDevice" }
+    }
+    try { port_metal4.CommandBuffer.new(owner)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Owned `MTL4FXTemporalScaler` wrapper (16 B; call `.destroy()` / `.release()`
+/// once on the owning copy, matching `SpatialScaler`).
+///
+/// **macOS 27.2.1 `MTL_SHADER_VALIDATION=1` rule:** release every
+/// `CommandBuffer` that encoded this scaler **before** calling `.destroy()`.
+@derive(Copy, Eq)
+pub struct TemporalScaler {
+    priv mtl: port_metal4.TemporalScaler
+    priv destroyed: bool
+}
+
+pub fn TemporalScaler.create(
+    dev: d3d12_resources.D3d12Device,
+    compiler: port_metal4.Compiler,
+    desc: TemporalScalerDesc,
+) -> TemporalScaler needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if compiler.is_null() { fail .InvalidArg { message: "Compiler handle is null" } }
+    let mtl_dev = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    let mdesc = desc.to_metal()?
+    TemporalScaler.create_raw(mtl_dev, compiler, mdesc)?
+}
+
+pub fn TemporalScaler.create_raw(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    desc: port_metal4.TemporalScalerDesc,
+) -> TemporalScaler needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if dev.is_null() || compiler.is_null() {
+        fail .InvalidArg { message: "Device and Compiler handles must be non-null" }
+    }
+    let raw = try { port_metal4.TemporalScaler.new(dev, compiler, desc)? } catch {
+        e => fail err_from_metal(e)
+    }
+    TemporalScaler { mtl: raw, destroyed: false }
+}
+
+pub fn TemporalScaler.texture_usages(
+    s: TemporalScaler,
+) -> port_metal4.TemporalScalerUsages needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if s.destroyed || s.mtl.is_null() { fail .InvalidCall { message: "TemporalScaler has been destroyed" } }
+    try { s.mtl.texture_usages()? } catch { e => fail err_from_metal(e) }
+}
+
+/// Encode `TemporalScaler` onto `cb`. Under `MTL_SHADER_VALIDATION=1` on macOS
+/// 27.2.1, use a dedicated `CommandBuffer` and release it before destroying `s`.
+pub fn TemporalScaler.encode(
+    s: TemporalScaler,
+    cb: port_metal4.CommandBuffer,
+    params: port_metal4.TemporalScalerEncode,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if s.destroyed || s.mtl.is_null() { fail .InvalidCall { message: "TemporalScaler has been destroyed" } }
+    if cb.is_null() { fail .InvalidArg { message: "CommandBuffer handle is null" } }
+    try { s.mtl.encode(cb, params)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Encode `TemporalScaler` into a freshly allocated, dedicated `CommandBuffer`,
+/// commit synchronously on `queue`, and release that `CommandBuffer` before
+/// returning (safe under macOS 27.2.1 `MTL_SHADER_VALIDATION=1`).
+pub fn TemporalScaler.encode_with_dedicated_cb(
+    s: TemporalScaler,
+    queue: port_metal4.CommandQueue,
+    alloc: port_metal4.CommandAllocator,
+    residency: Option<port_metal4.ResidencySet>,
+    params: port_metal4.TemporalScalerEncode,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if alloc.is_null() { fail .InvalidArg { message: "CommandAllocator handle is null" } }
+    let cb = alloc_dedicated_fx_cb(queue)?
+    defer port_metal4.release(cb.handle())
+    cb.begin(alloc)
+    if residency is .Some(res) && !res.is_null() { cb.use_residency(res) }
+    if (try s.encode(cb, params)) is .Err(e) {
+        cb.end()
+        fail e
+    }
+    cb.end()
+    try { queue.commit_sync([cb])? } catch { e => fail err_from_metal(e) }
+}
+
+pub fn TemporalScaler.mtl(s: TemporalScaler) -> port_metal4.TemporalScaler { s.mtl }
+pub fn TemporalScaler.handle(s: TemporalScaler) -> port_metal4.MtlHandle { s.mtl.handle() }
+pub fn TemporalScaler.is_destroyed(s: TemporalScaler) -> bool { s.destroyed }
+
+pub fn TemporalScaler.destroy(mut s: TemporalScaler) needs { port_metal4.Metal4Ffi } {
+    if s.destroyed { return }
+    s.destroyed = true
+    if !s.mtl.is_null() {
+        port_metal4.release(s.mtl.handle())
+        s.mtl = port_metal4.TemporalScaler.null()
+    }
+}
+
+pub fn TemporalScaler.release(mut s: TemporalScaler) needs { port_metal4.Metal4Ffi } {
+    s.destroy()
+}
+
+/// Owned `MTL4FXTemporalDenoisedScaler` wrapper (16 B; call `.destroy()` / `.release()`
+/// once on the owning copy, matching `SpatialScaler`).
+///
+/// **macOS 27.2.1 `MTL_SHADER_VALIDATION=1` rule:** release every
+/// `CommandBuffer` that encoded this scaler **before** calling `.destroy()`.
+@derive(Copy, Eq)
+pub struct TemporalDenoisedScaler {
+    priv mtl: port_metal4.TemporalDenoisedScaler
+    priv destroyed: bool
+}
+
+pub fn TemporalDenoisedScaler.create(
+    dev: d3d12_resources.D3d12Device,
+    compiler: port_metal4.Compiler,
+    desc: TemporalDenoisedScalerDesc,
+) -> TemporalDenoisedScaler needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if compiler.is_null() { fail .InvalidArg { message: "Compiler handle is null" } }
+    let mtl_dev = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    let mdesc = desc.to_metal()?
+    TemporalDenoisedScaler.create_raw(mtl_dev, compiler, mdesc)?
+}
+
+pub fn TemporalDenoisedScaler.create_raw(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    desc: port_metal4.TemporalDenoisedScalerDesc,
+) -> TemporalDenoisedScaler needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if dev.is_null() || compiler.is_null() {
+        fail .InvalidArg { message: "Device and Compiler handles must be non-null" }
+    }
+    let raw = try { port_metal4.TemporalDenoisedScaler.new(dev, compiler, desc)? } catch {
+        e => fail err_from_metal(e)
+    }
+    TemporalDenoisedScaler { mtl: raw, destroyed: false }
+}
+
+pub fn TemporalDenoisedScaler.texture_usages(
+    s: TemporalDenoisedScaler,
+) -> port_metal4.TemporalDenoisedScalerUsages needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if s.destroyed || s.mtl.is_null() { fail .InvalidCall { message: "TemporalDenoisedScaler has been destroyed" } }
+    try { s.mtl.texture_usages()? } catch { e => fail err_from_metal(e) }
+}
+
+/// Encode `TemporalDenoisedScaler` onto `cb`. Under `MTL_SHADER_VALIDATION=1`
+/// on macOS 27.2.1, use a dedicated `CommandBuffer` and release it before destroying `s`.
+pub fn TemporalDenoisedScaler.encode(
+    s: TemporalDenoisedScaler,
+    cb: port_metal4.CommandBuffer,
+    params: port_metal4.TemporalDenoisedScalerEncode,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if s.destroyed || s.mtl.is_null() { fail .InvalidCall { message: "TemporalDenoisedScaler has been destroyed" } }
+    if cb.is_null() { fail .InvalidArg { message: "CommandBuffer handle is null" } }
+    try { s.mtl.encode(cb, params)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Encode `TemporalDenoisedScaler` on a dedicated `CommandBuffer`, commit
+/// synchronously, and release the `CommandBuffer` before returning.
+pub fn TemporalDenoisedScaler.encode_with_dedicated_cb(
+    s: TemporalDenoisedScaler,
+    queue: port_metal4.CommandQueue,
+    alloc: port_metal4.CommandAllocator,
+    residency: Option<port_metal4.ResidencySet>,
+    params: port_metal4.TemporalDenoisedScalerEncode,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if alloc.is_null() { fail .InvalidArg { message: "CommandAllocator handle is null" } }
+    let cb = alloc_dedicated_fx_cb(queue)?
+    defer port_metal4.release(cb.handle())
+    cb.begin(alloc)
+    if residency is .Some(res) && !res.is_null() { cb.use_residency(res) }
+    if (try s.encode(cb, params)) is .Err(e) {
+        cb.end()
+        fail e
+    }
+    cb.end()
+    try { queue.commit_sync([cb])? } catch { e => fail err_from_metal(e) }
+}
+
+pub fn TemporalDenoisedScaler.mtl(s: TemporalDenoisedScaler) -> port_metal4.TemporalDenoisedScaler { s.mtl }
+pub fn TemporalDenoisedScaler.handle(s: TemporalDenoisedScaler) -> port_metal4.MtlHandle { s.mtl.handle() }
+pub fn TemporalDenoisedScaler.is_destroyed(s: TemporalDenoisedScaler) -> bool { s.destroyed }
+
+pub fn TemporalDenoisedScaler.destroy(mut s: TemporalDenoisedScaler) needs { port_metal4.Metal4Ffi } {
+    if s.destroyed { return }
+    s.destroyed = true
+    if !s.mtl.is_null() {
+        port_metal4.release(s.mtl.handle())
+        s.mtl = port_metal4.TemporalDenoisedScaler.null()
+    }
+}
+
+pub fn TemporalDenoisedScaler.release(mut s: TemporalDenoisedScaler) needs { port_metal4.Metal4Ffi } {
+    s.destroy()
+}
+
+/// Owned `MTL4FXFrameInterpolator` wrapper (16 B; call `.destroy()` / `.release()`
+/// once on the owning copy, matching `SpatialScaler`).
+///
+/// **macOS 27.2.1 `MTL_SHADER_VALIDATION=1` rule:** release every
+/// `CommandBuffer` that encoded this interpolator **before** calling `.destroy()`.
+@derive(Copy, Eq)
+pub struct FrameInterpolator {
+    priv mtl: port_metal4.FrameInterpolator
+    priv destroyed: bool
+}
+
+pub fn FrameInterpolator.create(
+    dev: d3d12_resources.D3d12Device,
+    compiler: port_metal4.Compiler,
+    desc: FrameInterpolatorDesc,
+    scaler: port_metal4.MtlHandle,
+) -> FrameInterpolator needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if compiler.is_null() { fail .InvalidArg { message: "Compiler handle is null" } }
+    let mtl_dev = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    let mdesc = desc.to_metal(scaler)?
+    FrameInterpolator.create_raw(mtl_dev, compiler, mdesc)?
+}
+
+pub fn FrameInterpolator.create_raw(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    desc: port_metal4.FrameInterpolatorDesc,
+) -> FrameInterpolator needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if dev.is_null() || compiler.is_null() {
+        fail .InvalidArg { message: "Device and Compiler handles must be non-null" }
+    }
+    let raw = try { port_metal4.FrameInterpolator.new(dev, compiler, desc)? } catch {
+        e => fail err_from_metal(e)
+    }
+    FrameInterpolator { mtl: raw, destroyed: false }
+}
+
+pub fn FrameInterpolator.texture_usages(
+    fi: FrameInterpolator,
+) -> port_metal4.FrameInterpolatorUsages needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if fi.destroyed || fi.mtl.is_null() { fail .InvalidCall { message: "FrameInterpolator has been destroyed" } }
+    try { fi.mtl.texture_usages()? } catch { e => fail err_from_metal(e) }
+}
+
+/// Encode `FrameInterpolator` onto `cb`. Under `MTL_SHADER_VALIDATION=1` on
+/// macOS 27.2.1, use a dedicated `CommandBuffer` and release it before destroying `fi`.
+pub fn FrameInterpolator.encode(
+    fi: FrameInterpolator,
+    cb: port_metal4.CommandBuffer,
+    params: port_metal4.FrameInterpolatorEncode,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if fi.destroyed || fi.mtl.is_null() { fail .InvalidCall { message: "FrameInterpolator has been destroyed" } }
+    if cb.is_null() { fail .InvalidArg { message: "CommandBuffer handle is null" } }
+    try { fi.mtl.encode(cb, params)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Encode `FrameInterpolator` on a dedicated `CommandBuffer`, commit
+/// synchronously, and release the `CommandBuffer` before returning.
+pub fn FrameInterpolator.encode_with_dedicated_cb(
+    fi: FrameInterpolator,
+    queue: port_metal4.CommandQueue,
+    alloc: port_metal4.CommandAllocator,
+    residency: Option<port_metal4.ResidencySet>,
+    params: port_metal4.FrameInterpolatorEncode,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if alloc.is_null() { fail .InvalidArg { message: "CommandAllocator handle is null" } }
+    let cb = alloc_dedicated_fx_cb(queue)?
+    defer port_metal4.release(cb.handle())
+    cb.begin(alloc)
+    if residency is .Some(res) && !res.is_null() { cb.use_residency(res) }
+    if (try fi.encode(cb, params)) is .Err(e) {
+        cb.end()
+        fail e
+    }
+    cb.end()
+    try { queue.commit_sync([cb])? } catch { e => fail err_from_metal(e) }
+}
+
+pub fn FrameInterpolator.mtl(fi: FrameInterpolator) -> port_metal4.FrameInterpolator { fi.mtl }
+pub fn FrameInterpolator.handle(fi: FrameInterpolator) -> port_metal4.MtlHandle { fi.mtl.handle() }
+pub fn FrameInterpolator.is_destroyed(fi: FrameInterpolator) -> bool { fi.destroyed }
+
+pub fn FrameInterpolator.destroy(mut fi: FrameInterpolator) needs { port_metal4.Metal4Ffi } {
+    if fi.destroyed { return }
+    fi.destroyed = true
+    if !fi.mtl.is_null() {
+        port_metal4.release(fi.mtl.handle())
+        fi.mtl = port_metal4.FrameInterpolator.null()
+    }
+}
+
+pub fn FrameInterpolator.release(mut fi: FrameInterpolator) needs { port_metal4.Metal4Ffi } {
+    fi.destroy()
 }
