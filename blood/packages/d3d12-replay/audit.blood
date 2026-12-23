@@ -1,0 +1,1194 @@
+/// Offline D3D12 call-trace barrier, state-transition, view, resource, and
+/// pipeline hazard auditor (`d3d12-replay <trace> --audit-barriers [--json]`).
+///
+/// Walks a recorded `AW2DTRC\0` trace without opening Metal and tracks:
+/// - Explicit per-resource and per-subresource `D3D12_RESOURCE_STATES` starting
+///   from creation `initial_state` (or `COMMON` for swap-chain buffers), plus
+///   split `BEGIN_ONLY` / `END_ONLY` barrier lifecycles and
+///   `D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES`.
+/// - Redundant transitions, `UAV -> UAV` transitions, duplicate batch barriers,
+///   truncated barrier payloads, and unknown barrier types.
+/// - Aliasing and UAV hazards (overlapping placed resources without an aliasing
+///   barrier or discard, consecutive dispatches sharing root UAVs or descriptor
+///   tables without a barrier, `ClearUnorderedAccessView*` followed by
+///   `Dispatch`, `BuildRaytracingAccelerationStructure` followed by
+///   `DispatchRays` without a UAV barrier, global NULL-resource UAV barriers).
+/// - Unclosed command lists (at `ExecuteCommandLists`, on `Release`, and at end
+///   of trace) and unclosed queries on `Close`.
+/// - Resource, view, and PSO hazards relevant to Apple Silicon / Metal 4.
+///
+/// Note on `--until N`: stops after record `N` (inclusive), matching `stats`,
+/// `dump`, and `replay_trace` (fixing an off-by-one `>=` in the legacy Rust
+/// auditor).
+namespace d3d12_replay
+
+priv const MAX_AUDIT_SAMPLES: u64 = 8
+
+// `D3D12_RESOURCE_BARRIER_TYPE`
+priv const BARRIER_TYPE_TRANSITION: u32 = 0
+priv const BARRIER_TYPE_ALIASING: u32 = 1
+priv const BARRIER_TYPE_UAV: u32 = 2
+
+// `D3D12_RESOURCE_BARRIER_FLAGS`
+priv const BARRIER_FLAG_BEGIN_ONLY: u32 = 0x1
+priv const BARRIER_FLAG_END_ONLY: u32 = 0x2
+
+// `D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES`
+priv const ALL_SUBRESOURCES: u32 = 0xFFFF_FFFF
+
+// `D3D12_RESOURCE_STATES` bit definitions
+priv const STATE_COMMON: u32 = 0x0
+priv const STATE_VERTEX_AND_CONSTANT_BUFFER: u32 = 0x1
+priv const STATE_INDEX_BUFFER: u32 = 0x2
+priv const STATE_RENDER_TARGET: u32 = 0x4
+priv const STATE_UNORDERED_ACCESS: u32 = 0x8
+priv const STATE_DEPTH_WRITE: u32 = 0x10
+priv const STATE_DEPTH_READ: u32 = 0x20
+priv const STATE_NON_PIXEL_SHADER_RESOURCE: u32 = 0x40
+priv const STATE_PIXEL_SHADER_RESOURCE: u32 = 0x80
+priv const STATE_STREAM_OUT: u32 = 0x100
+priv const STATE_INDIRECT_ARGUMENT: u32 = 0x200
+priv const STATE_COPY_DEST: u32 = 0x400
+priv const STATE_COPY_SOURCE: u32 = 0x800
+priv const STATE_RESOLVE_DEST: u32 = 0x1000
+priv const STATE_RESOLVE_SOURCE: u32 = 0x2000
+priv const STATE_RAYTRACING_ACCELERATION_STRUCTURE: u32 = 0x40_0000
+priv const STATE_SHADING_RATE_SOURCE: u32 = 0x100_0000
+priv const STATE_GENERIC_READ: u32 = 0xAC3
+priv const STATE_ALL_SHADER_RESOURCE: u32 = 0xC0
+
+// `D3D12_SRV_DIMENSION` / `D3D12_UAV_DIMENSION`
+priv const VIEW_DIM_TEX2DARRAY: u32 = 5
+
+/// Format a `D3D12_RESOURCE_STATES` bitmask as readable flag names plus hex.
+pub fn format_resource_state(state: u32) -> str {
+    if state == STATE_COMMON {
+        return "COMMON (0x0)"
+    }
+    if state == STATE_GENERIC_READ {
+        return "GENERIC_READ (0xac3)"
+    }
+    if state == STATE_ALL_SHADER_RESOURCE {
+        return "ALL_SHADER_RESOURCE (0xc0)"
+    }
+    let out: str = ""
+    let known: u32 = 0
+    let bits: [(u32, str); 16] = [
+        (STATE_VERTEX_AND_CONSTANT_BUFFER, "VERTEX_AND_CONSTANT_BUFFER"),
+        (STATE_INDEX_BUFFER, "INDEX_BUFFER"),
+        (STATE_RENDER_TARGET, "RENDER_TARGET"),
+        (STATE_UNORDERED_ACCESS, "UNORDERED_ACCESS"),
+        (STATE_DEPTH_WRITE, "DEPTH_WRITE"),
+        (STATE_DEPTH_READ, "DEPTH_READ"),
+        (STATE_NON_PIXEL_SHADER_RESOURCE, "NON_PIXEL_SHADER_RESOURCE"),
+        (STATE_PIXEL_SHADER_RESOURCE, "PIXEL_SHADER_RESOURCE"),
+        (STATE_STREAM_OUT, "STREAM_OUT"),
+        (STATE_INDIRECT_ARGUMENT, "INDIRECT_ARGUMENT"),
+        (STATE_COPY_DEST, "COPY_DEST"),
+        (STATE_COPY_SOURCE, "COPY_SOURCE"),
+        (STATE_RESOLVE_DEST, "RESOLVE_DEST"),
+        (STATE_RESOLVE_SOURCE, "RESOLVE_SOURCE"),
+        (STATE_RAYTRACING_ACCELERATION_STRUCTURE, "RAYTRACING_ACCELERATION_STRUCTURE"),
+        (STATE_SHADING_RATE_SOURCE, "SHADING_RATE_SOURCE"),
+    ]
+    for entry in bits {
+        if (state & entry.0) != 0 {
+            if !out.is_empty() {
+                out.push("|")
+            }
+            out.push(entry.1)
+            known |= entry.0
+        }
+    }
+    let extra = state ^ known
+    if extra != 0 {
+        if !out.is_empty() {
+            out.push("|")
+        }
+        out.push(fmt_hex32(extra))
+    }
+    "$out (${fmt_hex32(state)})"
+}
+
+/// Severity of an `AuditFinding`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Severity {
+    Error
+    Warn
+    Info
+}
+
+/// Return the lowercase JSON wire representation of `sev`.
+pub fn Severity.as_str(sev: Severity) -> str {
+    match sev {
+        .Error => "error"
+        .Warn => "warn"
+        .Info => "info"
+    }
+}
+
+/// Return the fixed-width 5-character text label for `sev`.
+pub fn Severity.label(sev: Severity) -> str {
+    match sev {
+        .Error => "ERROR"
+        .Warn => "WARN "
+        .Info => "INFO "
+    }
+}
+
+/// One grouped hazard finding emitted by `audit_barriers`.
+@derive(Eq)
+pub struct AuditFinding {
+    pub id: str
+    pub severity: Severity
+    pub count: u64
+    pub detail: str
+    pub samples: Vec<str>
+}
+
+/// Complete report returned by `audit_barriers`.
+pub struct TraceAuditReport {
+    pub records: u64
+    pub truncated: bool
+    pub decode_errors: u64
+    pub dispatches: u64
+    pub dispatch_mesh: u64
+    pub dispatch_rays: u64
+    pub execute_indirect: u64
+    pub barriers: u64
+    pub resources_created: u64
+    pub graphics_psos: u64
+    pub mesh_psos: u64
+    pub compute_psos: u64
+    pub state_objects: u64
+    pub add_to_state_objects: u64
+    pub findings: Vec<AuditFinding>
+}
+
+/// Format `rep` as a multi-line human-readable report.
+pub fn TraceAuditReport.format(rep: TraceAuditReport) -> str {
+    let out: str = ""
+    out.push("trace-audit: records=${rep.records} truncated=${rep.truncated}")
+    if rep.decode_errors > 0 {
+        out.push(" decode_errors=${rep.decode_errors}")
+    }
+    out.push(" dispatches=${rep.dispatches} mesh=${rep.dispatch_mesh} rays=${rep.dispatch_rays} indirect=${rep.execute_indirect} barriers=${rep.barriers} resources=${rep.resources_created} psos=(gfx=${rep.graphics_psos},mesh=${rep.mesh_psos},cs=${rep.compute_psos},so=${rep.state_objects},add_so=${rep.add_to_state_objects})\n")
+    if rep.findings.is_empty() {
+        out.push("  0 hazards found.\n")
+        return out
+    }
+    for item in rep.findings {
+        out.push("  [${item.severity.label()}] ${item.id} (x${item.count}): ${item.detail}\n")
+        for s in item.samples {
+            out.push("          - $s\n")
+        }
+    }
+    out
+}
+
+impl std.Show for TraceAuditReport {
+    fn show(rep: TraceAuditReport, mut out: str) {
+        out.push(rep.format())
+    }
+}
+
+/// Serialize `rep` to compact strict RFC 8259 JSON via `std.json.Writer`.
+/// Empty `samples` arrays are omitted, matching the reference schema.
+pub fn TraceAuditReport.to_json(rep: TraceAuditReport) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_u64("records", rep.records)
+    w.field_bool("truncated", rep.truncated)
+    w.field_u64("decode_errors", rep.decode_errors)
+    w.field_u64("dispatches", rep.dispatches)
+    w.field_u64("dispatch_mesh", rep.dispatch_mesh)
+    w.field_u64("dispatch_rays", rep.dispatch_rays)
+    w.field_u64("execute_indirect", rep.execute_indirect)
+    w.field_u64("barriers", rep.barriers)
+    w.field_u64("resources_created", rep.resources_created)
+    w.field_u64("graphics_psos", rep.graphics_psos)
+    w.field_u64("mesh_psos", rep.mesh_psos)
+    w.field_u64("compute_psos", rep.compute_psos)
+    w.field_u64("state_objects", rep.state_objects)
+    w.field_u64("add_to_state_objects", rep.add_to_state_objects)
+    w.key("findings")
+    w.begin_array()
+    for item in rep.findings {
+        w.begin_object()
+        w.field_str("id", item.id)
+        w.field_str("severity", item.severity.as_str())
+        w.field_u64("count", item.count)
+        w.field_str("detail", item.detail)
+        if !item.samples.is_empty() {
+            w.key("samples")
+            w.begin_array()
+            for s in item.samples {
+                w.str(s)
+            }
+            w.end_array()
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Serialize `rep` to 2-space pretty-printed strict RFC 8259 JSON via `std.json`.
+pub fn TraceAuditReport.to_json_pretty(rep: TraceAuditReport) -> str {
+    let compact = rep.to_json()
+    try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact }
+}
+
+// ---- internal tracking tables ------------------------------------------------------------------
+
+priv struct Counter {
+    count: u64
+    samples: Vec<str>
+}
+
+priv fn add_finding(mut counters: Map<str, Counter>, id: str, sample: str) {
+    let slot = counters.ensure_str(id, Counter { count: 0, samples: [] })
+    let vals = counters.values_view_mut()
+    vals[slot].count += 1
+    if vals[slot].samples.len() < MAX_AUDIT_SAMPLES && !sample.is_empty() {
+        vals[slot].samples.push(sample.clone())
+    }
+}
+
+priv fn add_finding_count(mut counters: Map<str, Counter>, id: str, count: u64, samples: Vec<str>) {
+    let slot = counters.ensure_str(id, Counter { count: 0, samples: [] })
+    let vals = counters.values_view_mut()
+    vals[slot].count += count
+    for s in samples {
+        if vals[slot].samples.len() >= MAX_AUDIT_SAMPLES {
+            break
+        }
+        vals[slot].samples.push(s.clone())
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct SubresourceKey {
+    resource: u64
+    subresource: u32
+}
+
+@derive(Copy, Eq, Hash)
+priv struct BarrierEntryKey {
+    barrier_type: u32
+    flags: u32
+    resource: u64
+    subresource: u32
+}
+
+@derive(Copy, Eq, Hash)
+priv struct QueryKey {
+    heap: u64
+    index: u32
+}
+
+@derive(Copy, Eq)
+priv struct OpenSplit {
+    index: u64
+    state_before: u32
+    state_after: u32
+}
+
+@derive(Copy, Eq)
+priv struct PlacedRange {
+    start: u64
+    end: u64
+}
+
+priv struct ResourceState {
+    uniform: u32
+    overrides: Map<u32, u32>
+    subresource_count: Option<u64>
+}
+
+priv fn ResourceState.new(initial_state: u32, subresource_count: Option<u64>) -> ResourceState {
+    ResourceState { uniform: initial_state, overrides: Map.new(), subresource_count }
+}
+
+priv fn subresource_count_of(desc: trace_format.ResourceDesc) -> u64 {
+    let dt = d3d12_types.ResourceDesc {
+        dimension: desc.dimension
+        alignment: desc.alignment
+        width: desc.width
+        height: desc.height
+        depth_or_array_size: desc.depth_or_array_size
+        mip_levels: desc.mip_levels
+        format: desc.format
+        sample_count: desc.sample_count
+        sample_quality: desc.sample_quality
+        layout: desc.layout
+        flags: desc.flags
+    }
+    dt.subresource_count()
+}
+
+priv struct ListTrack {
+    open: bool
+    opened_at: u64
+    dispatches_since_barrier: u64
+    last_dispatch_pso: u64
+    last_dispatch_uav_vas: Set<u64>
+    last_dispatch_tables: Set<u64>
+    current_uav_vas: Map<u32, u64>
+    current_tables: Map<u32, u64>
+    pending_uav_clear: bool
+    pending_blas_build: bool
+    pso: u64
+    has_targets: bool
+    open_queries: Set<QueryKey>
+    marker_stack: Vec<str>
+}
+
+priv fn ListTrack.new(open: bool, opened_at: u64, initial_pso: u64) -> ListTrack {
+    ListTrack {
+        open
+        opened_at
+        dispatches_since_barrier: 0
+        last_dispatch_pso: 0
+        last_dispatch_uav_vas: Set.new()
+        last_dispatch_tables: Set.new()
+        current_uav_vas: Map.new()
+        current_tables: Map.new()
+        pending_uav_clear: false
+        pending_blas_build: false
+        pso: initial_pso
+        has_targets: false
+        open_queries: Set.new()
+        marker_stack: []
+    }
+}
+
+priv fn ListTrack.reset(mut lt: ListTrack, open: bool, opened_at: u64, initial_pso: u64) {
+    lt.open = open
+    lt.opened_at = opened_at
+    lt.dispatches_since_barrier = 0
+    lt.last_dispatch_pso = 0
+    lt.last_dispatch_uav_vas.clear()
+    lt.last_dispatch_tables.clear()
+    lt.current_uav_vas.clear()
+    lt.current_tables.clear()
+    lt.pending_uav_clear = false
+    lt.pending_blas_build = false
+    lt.pso = initial_pso
+    lt.has_targets = false
+    lt.open_queries.clear()
+    lt.marker_stack.clear()
+}
+
+priv fn ListTrack.marker_label(lt: ListTrack) -> str {
+    if lt.marker_stack.is_empty() {
+        "-"
+    } else {
+        lt.marker_stack[lt.marker_stack.len() - 1].clone()
+    }
+}
+
+priv fn ensure_list(mut lists: Map<u64, ListTrack>, list: u64) -> u64 {
+    lists.ensure(list, ListTrack.new(false, 0, 0))
+}
+
+priv fn rd_u32_opt(b: [u8], off: u64) -> Option<u32> {
+    (try port_bytes.read_u32_le(b, off)).ok()
+}
+
+priv fn rd_u64_opt(b: [u8], off: u64) -> Option<u64> {
+    (try port_bytes.read_u64_le(b, off)).ok()
+}
+
+priv fn typeless_uav_fmt_name(fmt: u32) -> Option<str> {
+    match fmt {
+        15u32 | 27u32 | 39u32 | 53u32 => .Some(d3d12_types.format_name(fmt))
+        _ => .None
+    }
+}
+
+priv fn narrow_float_fmt_name(fmt: u32) -> Option<str> {
+    match fmt {
+        10u32 | 26u32 | 34u32 | 54u32 | 67u32 => .Some(d3d12_types.format_name(fmt))
+        _ => .None
+    }
+}
+
+priv fn is_integer_dxgi_fmt(fmt: u32) -> bool {
+    let fi = d3d12_types.format_info(fmt)
+    fi.num is .Uint | .Sint
+}
+
+priv fn is_dual_source_blend(b: u32) -> bool {
+    b >= 16u32 && b <= 19u32
+}
+
+priv fn inspect_graphics_pso(
+    idx: u64,
+    kind: str,
+    gp: trace_format.GraphicsPipeline,
+    has_tess: bool,
+    has_gs: bool,
+    mut counters: Map<str, Counter>,
+) {
+    if has_tess {
+        add_finding(mut counters, "pso_tessellation", "rec#$idx $kind")
+    }
+    if has_gs {
+        add_finding(mut counters, "pso_geometry_shader", "rec#$idx $kind")
+    }
+    if gp.rtv_formats.is_empty() && gp.dsv_format == 0u32 {
+        add_finding(mut counters, "pso_attachmentless", "rec#$idx $kind sample_count=${gp.sample_count}")
+    }
+    let sc = std.num.max(gp.sample_count, 1u32)
+    let full_mask: u32 = if sc >= 32u32 { std.u32.MAX } else { (1u32 << sc) - 1u32 }
+    if sc > 1u32 && (gp.sample_mask & full_mask) != full_mask {
+        add_finding(mut counters, "pso_msaa_partial_sample_mask", "rec#$idx $kind samples=$sc mask=${fmt_hex32(gp.sample_mask)}")
+    }
+    if (try trace_format.read_pod<trace_format.BlendDesc>(gp.blend)) is .Ok(blend) {
+        let logged_int = false
+        let logged_dual = false
+        let logged_logic = false
+        let rtv_n = std.num.min(gp.rtv_formats.len(), 8u64)
+        for i in 0u64..rtv_n {
+            let fmt = gp.rtv_formats.get(i) ?? 0u32
+            let rt_idx = if blend.independent_blend_enable != 0 { i } else { 0u64 }
+            let rt = blend.render_target[rt_idx]
+            if rt.blend_enable != 0 && is_integer_dxgi_fmt(fmt) && !logged_int {
+                logged_int = true
+                add_finding(mut counters, "pso_integer_rt_blend", "rec#$idx $kind RT$i fmt=$fmt")
+            }
+            let uses_dual = is_dual_source_blend(rt.src_blend)
+                || is_dual_source_blend(rt.dest_blend)
+                || is_dual_source_blend(rt.src_blend_alpha)
+                || is_dual_source_blend(rt.dest_blend_alpha)
+            if rt.blend_enable != 0 && !logged_dual && uses_dual {
+                logged_dual = true
+                add_finding(mut counters, "pso_dual_source_blend", "rec#$idx $kind RT$i")
+            }
+            if rt.logic_op_enable != 0 && !logged_logic {
+                logged_logic = true
+                add_finding(mut counters, "pso_logic_op", "rec#$idx $kind RT$i op=${rt.logic_op}")
+            }
+        }
+    }
+    let depth_clip_opt: Option<i32> = match gp.raster_version {
+        0u8 => match (try trace_format.read_pod_prefix<trace_format.RasterizerDesc>(gp.rasterizer)) {
+            .Ok(r) => .Some(r.depth_clip_enable)
+            .Err(_) => .None
+        }
+        1u8 => match (try trace_format.read_pod_prefix<trace_format.RasterizerDesc1>(gp.rasterizer)) {
+            .Ok(r) => .Some(r.depth_clip_enable)
+            .Err(_) => .None
+        }
+        2u8 => match (try trace_format.read_pod_prefix<trace_format.RasterizerDesc2>(gp.rasterizer)) {
+            .Ok(r) => .Some(r.depth_clip_enable)
+            .Err(_) => .None
+        }
+        _ => (try port_bytes.read_i32_le(gp.rasterizer, 24)).ok()
+    }
+    if depth_clip_opt is .Some(dc) && dc == 0 {
+        add_finding(mut counters, "pso_depth_clip_disabled", "rec#$idx $kind")
+    }
+}
+
+priv fn inspect_resource(
+    idx: u64,
+    id: u64,
+    desc: trace_format.ResourceDesc,
+    mut counters: Map<str, Counter>,
+) {
+    let allow_uav = (desc.flags & d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0u32
+    if allow_uav {
+        if typeless_uav_fmt_name(desc.format) is .Some(name) {
+            add_finding(mut counters, "res_typeless_uav", "rec#$idx res=${fmt_hex(id)} ${desc.dimension_name()} $name ${desc.width}x${desc.height}x${desc.depth_or_array_size}")
+        }
+        if desc.dimension == d3d12_types.DIM_TEXTURE3D {
+            add_finding(mut counters, "res_tex3d_uav", "rec#$idx res=${fmt_hex(id)} fmt=${desc.format} ${desc.width}x${desc.height}x${desc.depth_or_array_size}")
+        }
+        if narrow_float_fmt_name(desc.format) is .Some(name) {
+            add_finding(mut counters, "res_narrow_float_uav", "rec#$idx res=${fmt_hex(id)} ${desc.dimension_name()} $name ${desc.width}x${desc.height}x${desc.depth_or_array_size}")
+        }
+    }
+    if (desc.flags & d3d12_types.RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0u32 && desc.dimension != d3d12_types.DIM_BUFFER {
+        add_finding(mut counters, "res_simultaneous_access_texture", "rec#$idx res=${fmt_hex(id)} ${desc.dimension_name()}")
+    }
+    if (desc.flags & d3d12_types.RESOURCE_FLAG_ALLOW_CROSS_ADAPTER) != 0u32 {
+        add_finding(mut counters, "res_cross_adapter", "rec#$idx res=${fmt_hex(id)}")
+    }
+    if (desc.flags & d3d12_types.RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0u32 && allow_uav {
+        add_finding(mut counters, "res_uav_deny_srv", "rec#$idx res=${fmt_hex(id)}")
+    }
+}
+
+priv fn format_subresource(sub: u32) -> str {
+    if sub == ALL_SUBRESOURCES {
+        "ALL"
+    } else {
+        "$sub"
+    }
+}
+
+/// Check whether `rs` matches `expected` across `sub` (or all subresources).
+/// Returns `.Some(mismatch_description)` when a discrepancy is found.
+priv fn check_before_state(rs: ResourceState, sub: u32, expected: u32) -> Option<str> {
+    if sub == ALL_SUBRESOURCES {
+        if rs.overrides.is_empty() {
+            if rs.uniform != expected {
+                return .Some("expected ${format_resource_state(rs.uniform)}, got ${format_resource_state(expected)}")
+            }
+            return .None
+        }
+        // Check tracked overrides first in deterministic order.
+        let keys = rs.overrides.keys()
+        keys.sort()
+        for k in keys {
+            if rs.overrides.lookup(k) is .Some(actual) && actual != expected {
+                return .Some("sub=$k expected ${format_resource_state(actual)}, got ${format_resource_state(expected)}")
+            }
+        }
+        let all_overridden = if rs.subresource_count is .Some(cnt) {
+            rs.overrides.len() >= cnt
+        } else {
+            false
+        }
+        if !all_overridden && rs.uniform != expected {
+            return .Some("remaining subresources expected ${format_resource_state(rs.uniform)}, got ${format_resource_state(expected)}")
+        }
+        return .None
+    }
+    let actual = rs.overrides.lookup(sub) ?? rs.uniform
+    if actual != expected {
+        .Some("expected ${format_resource_state(actual)}, got ${format_resource_state(expected)}")
+    } else {
+        .None
+    }
+}
+
+priv fn apply_after_state(mut rs: ResourceState, sub: u32, after: u32) {
+    if sub == ALL_SUBRESOURCES {
+        rs.uniform = after
+        rs.overrides.clear()
+        return
+    }
+    if rs.subresource_count is .Some(cnt) && cnt == 1 && sub == 0u32 {
+        rs.uniform = after
+        rs.overrides.clear()
+        return
+    }
+    if after == rs.uniform {
+        let _ = rs.overrides.remove(sub)
+    } else {
+        rs.overrides.insert(sub, after)
+    }
+}
+
+priv fn validate_and_advance_transition(
+    mut res_states: Map<u64, ResourceState>,
+    mut open_splits: std.BTreeMap<SubresourceKey, OpenSplit>,
+    mut counters: Map<str, Counter>,
+    idx: u64,
+    res: u64,
+    sub: u32,
+    s0: u32,
+    s1: u32,
+    flags: u32,
+) {
+    if res == 0 {
+        return
+    }
+    let is_begin = (flags & BARRIER_FLAG_BEGIN_ONLY) != 0u32
+    let is_end = (flags & BARRIER_FLAG_END_ONLY) != 0u32
+    if is_begin && is_end {
+        add_finding(mut counters, "invalid_split_barrier_flags", "rec#$idx res=${fmt_hex(res)} sub=${format_subresource(sub)} flags=${fmt_hex32(flags)}")
+        return
+    }
+
+    // Check subresource index bounds if the resource description was decoded.
+    if sub != ALL_SUBRESOURCES {
+        if res_states.index_of_opt(res) is .Some(slot) {
+            let vals = res_states.values_view_mut()
+            if vals[slot].subresource_count is .Some(cnt) && sub.to_u64() >= cnt {
+                add_finding(mut counters, "barrier_subresource_out_of_bounds", "rec#$idx res=${fmt_hex(res)} sub=$sub count=$cnt")
+            }
+        }
+    }
+
+    let key = SubresourceKey { resource: res, subresource: sub }
+    if is_begin {
+        if res_states.index_of_opt(res) is .Some(slot) {
+            let vals = res_states.values_view_mut()
+            if check_before_state(vals[slot], sub, s0) is .Some(msg) {
+                add_finding(mut counters, "invalid_transition_before_state", "rec#$idx res=${fmt_hex(res)} sub=${format_subresource(sub)} $msg")
+            }
+        }
+        if open_splits.get_cloned(key) is .Some(prev) {
+            add_finding(mut counters, "unmatched_split_begin", "rec#${prev.index} res=${fmt_hex(res)} sub=${format_subresource(sub)} (overwritten at rec#$idx)")
+        }
+        open_splits.insert(key, OpenSplit { index: idx, state_before: s0, state_after: s1 })
+        return
+    }
+
+    if is_end {
+        match open_splits.remove(key) {
+            .None => {
+                add_finding(mut counters, "unmatched_split_end", "rec#$idx res=${fmt_hex(res)} sub=${format_subresource(sub)}")
+            }
+            .Some(prev) => {
+                if prev.state_before != s0 || prev.state_after != s1 {
+                    add_finding(mut counters, "split_barrier_state_mismatch", "rec#$idx res=${fmt_hex(res)} sub=${format_subresource(sub)} begin=${fmt_hex32(prev.state_before)}->${fmt_hex32(prev.state_after)} end=${fmt_hex32(s0)}->${fmt_hex32(s1)}")
+                }
+            }
+        }
+        if res_states.index_of_opt(res) is .Some(slot) {
+            let vals = res_states.values_view_mut()
+            apply_after_state(mut vals[slot], sub, s1)
+        }
+        return
+    }
+
+    // Standard full transition barrier (neither BEGIN_ONLY nor END_ONLY).
+    if open_splits.remove(key) is .Some(prev) {
+        add_finding(mut counters, "unmatched_split_begin", "rec#${prev.index} res=${fmt_hex(res)} sub=${format_subresource(sub)} (superseded at rec#$idx)")
+    }
+    if res_states.index_of_opt(res) is .Some(slot) {
+        let vals = res_states.values_view_mut()
+        if check_before_state(vals[slot], sub, s0) is .Some(msg) {
+            add_finding(mut counters, "invalid_transition_before_state", "rec#$idx res=${fmt_hex(res)} sub=${format_subresource(sub)} $msg")
+        }
+        // Advance to declared `StateAfter` so a single mismatch does not cascade.
+        apply_after_state(mut vals[slot], sub, s1)
+    }
+}
+
+priv fn find_shared_u64(cur: [u64], prev: Set<u64>) -> Option<u64> {
+    let best: Option<u64> = .None
+    for v in cur {
+        if prev.contains(v) {
+            best = match best {
+                .None => .Some(v)
+                .Some(b) => .Some(std.num.min(b, v))
+            }
+        }
+    }
+    best
+}
+
+priv struct FindingSpec {
+    id: str
+    severity: Severity
+    detail: str
+}
+
+priv fn mk_spec(id: str, severity: Severity, detail: str) -> FindingSpec {
+    FindingSpec { id: id.clone(), severity, detail: detail.clone() }
+}
+
+priv fn finding_specs() -> Vec<FindingSpec> {
+    [
+        mk_spec("decode_error", .Error, "Record-level trace decode failure(s) encountered while scanning"),
+        mk_spec("uav_to_uav_transition", .Error, "Transition barrier with UAV -> UAV state (invalid D3D12; should be a UAV barrier)"),
+        mk_spec("invalid_transition_before_state", .Error, "Transition barrier StateBefore does not match the tracked resource/subresource state"),
+        mk_spec("invalid_split_barrier_flags", .Error, "Transition barrier sets both BEGIN_ONLY and END_ONLY flags simultaneously"),
+        mk_spec("split_barrier_state_mismatch", .Error, "Split END_ONLY transition barrier states do not match its matching BEGIN_ONLY barrier"),
+        mk_spec("unclosed_command_list_on_execute", .Error, "Command list submitted to ExecuteCommandLists while still in the open/recording state"),
+        mk_spec("blas_build_then_dispatch_rays_no_uav_barrier", .Error, "DispatchRays followed BuildRaytracingAccelerationStructure without an intervening UAV barrier"),
+        mk_spec("barrier_subresource_out_of_bounds", .Warn, "Transition barrier references a subresource index outside the decoded resource dimensions"),
+        mk_spec("truncated_barrier_payload", .Warn, "ResourceBarrier payload byte length is not a multiple of sizeof(D3D12_RESOURCE_BARRIER) (32)"),
+        mk_spec("unknown_barrier_type", .Warn, "ResourceBarrier entry uses an unrecognized D3D12_RESOURCE_BARRIER_TYPE"),
+        mk_spec("unclosed_command_list", .Warn, "Command list remained open without a matching Close (at release or end of trace)"),
+        mk_spec("pso_integer_rt_blend", .Info, "Graphics/mesh PSO enables blending on an integer RTV format"),
+        mk_spec("dispatch_pair_shared_root_uav_no_barrier", .Warn, "Consecutive dispatches on one command list share a root UAV GPU VA without an intervening ResourceBarrier"),
+        mk_spec("uav_clear_then_dispatch_no_barrier", .Warn, "Dispatch followed ClearUnorderedAccessView* without an intervening ResourceBarrier"),
+        mk_spec("dispatch_pair_shared_table_no_barrier", .Info, "Consecutive dispatches share a compute descriptor table handle without an intervening ResourceBarrier"),
+        mk_spec("consecutive_dispatch_no_barrier", .Info, "Consecutive dispatches on one command list with zero intervening ResourceBarrier"),
+        mk_spec("placed_overlap_without_aliasing_barrier", .Warn, "Overlapping placed resources on the same heap with zero Aliasing barriers or DiscardResource calls in trace"),
+        mk_spec("unmatched_split_begin", .Warn, "Split BEGIN_ONLY transition barrier without a matching END_ONLY in trace"),
+        mk_spec("unmatched_split_end", .Info, "Split END_ONLY transition barrier without a prior BEGIN_ONLY (may have started before trace window)"),
+        mk_spec("unclosed_query_on_close", .Warn, "Command list closed with an active BeginQuery lacking EndQuery"),
+        mk_spec("view_tex2darray_max_size", .Warn, "Texture2DArray SRV/UAV uses ArraySize == u32::MAX sentinel"),
+        mk_spec("res_typeless_uav", .Warn, "Typeless resource created with ALLOW_UNORDERED_ACCESS (requires compatible view format)"),
+        mk_spec("pso_logic_op", .Warn, "PSO enables LogicOpEnable (not natively supported in Metal blend descriptors)"),
+        mk_spec("pso_dual_source_blend", .Warn, "PSO uses dual-source blend factors (SRC1_*)"),
+        mk_spec("pso_msaa_partial_sample_mask", .Warn, "MSAA PSO uses a partial SampleMask"),
+        mk_spec("pso_attachmentless", .Warn, "PSO declares zero RTVs and no DSV (attachment-less pass)"),
+        mk_spec("attachmentless_draw", .Warn, "Draw/DispatchMesh issued with zero bound RTVs and no DSV"),
+        mk_spec("pso_depth_clip_disabled", .Info, "PSO sets DepthClipEnable = 0 (depth clamp mode)"),
+        mk_spec("pso_tessellation", .Info, "Tessellation (HS/DS) PSO(s) recorded"),
+        mk_spec("pso_geometry_shader", .Info, "Geometry-shader PSO(s) recorded"),
+        mk_spec("dxr_add_to_state_object", .Info, "AddToStateObject incremental DXR collection merge(s) recorded"),
+        mk_spec("res_tex3d_uav", .Info, "Texture3D created with ALLOW_UNORDERED_ACCESS"),
+        mk_spec("res_narrow_float_uav", .Info, "Narrow-float (f16/R11G11B10F/R9G9B9E5) UAV created"),
+        mk_spec("res_simultaneous_access_texture", .Info, "Texture created with ALLOW_SIMULTANEOUS_ACCESS"),
+        mk_spec("res_cross_adapter", .Info, "Resource created with ALLOW_CROSS_ADAPTER"),
+        mk_spec("res_uav_deny_srv", .Info, "Resource created with both ALLOW_UNORDERED_ACCESS and DENY_SHADER_RESOURCE"),
+        mk_spec("redundant_transition", .Info, "Transition barrier with identical StateBefore and StateAfter"),
+        mk_spec("redundant_aliasing_barrier", .Info, "Aliasing barrier with identical non-null before and after resource"),
+        mk_spec("duplicate_batch_barrier", .Info, "Duplicate barrier entry for the same resource/subresource inside one ResourceBarrier call"),
+        mk_spec("global_uav_barrier", .Info, "Global NULL-resource UAV barrier(s) recorded"),
+        mk_spec("execute_indirect_with_count_buffer", .Info, "ExecuteIndirect call(s) using a GPU count buffer"),
+        mk_spec("predicated_commands", .Info, "Non-null SetPredication call(s) recorded"),
+        mk_spec("zero_sized_dispatch", .Info, "Zero-dimension Dispatch/DispatchMesh/DispatchRays call(s)"),
+    ]
+}
+
+/// Audit a raw `AW2DTRC\0` trace buffer for barrier, state-transition, aliasing,
+/// UAV, command-list, view, resource, and PSO hazards. If `until` is `.Some(u)`,
+/// stops after record `u` (inclusive).
+pub fn audit_barriers(data: [u8], until: Option<u64>) -> TraceAuditReport fails { trace_format.TraceError } {
+    let reader = trace_format.Reader.new(data)?
+    let records: u64 = 0
+    let decode_errors: u64 = 0
+    let dispatches: u64 = 0
+    let dispatch_mesh: u64 = 0
+    let dispatch_rays: u64 = 0
+    let execute_indirect: u64 = 0
+    let barriers_total: u64 = 0
+    let resources_created: u64 = 0
+    let graphics_psos: u64 = 0
+    let mesh_psos: u64 = 0
+    let compute_psos: u64 = 0
+    let state_objects: u64 = 0
+    let add_to_state_objects: u64 = 0
+
+    let counters: Map<str, Counter> = Map.new()
+    let lists: Map<u64, ListTrack> = Map.new()
+    let res_states: Map<u64, ResourceState> = Map.new()
+    let open_splits: std.BTreeMap<SubresourceKey, OpenSplit> = std.BTreeMap.new()
+    let placed_by_heap: Map<u64, Vec<PlacedRange>> = Map.new()
+    let saw_aliasing_or_discard = false
+    let next_index: u64 = 0
+
+    loop {
+        let step = try reader.next()
+        match step {
+            .Ok(.None) => break
+            .Err(err) => {
+                decode_errors += 1
+                add_finding(mut counters, "decode_error", "rec#$next_index ${err.message()}")
+                next_index += 1
+            }
+            .Ok(.Some(rec)) => {
+                next_index = rec.index + 1
+                if until is .Some(u) && rec.index > u {
+                    break
+                }
+                records += 1
+                let idx = rec.index
+                match rec.call {
+                    .CreateCommandList { list, allocator, initial_pso, .. } => {
+                        if list != 0 {
+                            let starts_open = allocator != 0
+                            let slot = ensure_list(mut lists, list)
+                            let vals = lists.values_view_mut()
+                            vals[slot].reset(starts_open, idx, initial_pso)
+                        }
+                    }
+                    .Reset { list, pso, .. } => {
+                        if list != 0 {
+                            let slot = ensure_list(mut lists, list)
+                            let vals = lists.values_view_mut()
+                            vals[slot].reset(true, idx, pso)
+                        }
+                    }
+                    .Close { list } => {
+                        if lists.index_of_opt(list) is .Some(slot) {
+                            let vals = lists.values_view_mut()
+                            if !vals[slot].open_queries.is_empty() {
+                                let qn = vals[slot].open_queries.len()
+                                add_finding(mut counters, "unclosed_query_on_close", "rec#$idx list=${fmt_hex(list)} open_queries=$qn")
+                                vals[slot].open_queries.clear()
+                            }
+                            vals[slot].open = false
+                        }
+                    }
+                    .Release { object } => {
+                        let _ = res_states.remove(object)
+                        if lists.remove(object) is .Some(lt) && lt.open {
+                            add_finding(mut counters, "unclosed_command_list", "rec#${lt.opened_at} list=${fmt_hex(object)} (released at rec#$idx)")
+                        }
+                    }
+                    .ExecuteCommandLists { lists: exec_lists, .. } => {
+                        for i in 0u64..exec_lists.len() {
+                            if exec_lists.get(i) is .Some(l) {
+                                if lists.index_of_opt(l) is .Some(slot) {
+                                    let vals = lists.values_view_mut()
+                                    if vals[slot].open {
+                                        add_finding(mut counters, "unclosed_command_list_on_execute", "rec#$idx list=${fmt_hex(l)}")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .ClearState { list, pso } => {
+                        let slot = ensure_list(mut lists, list)
+                        let vals = lists.values_view_mut()
+                        vals[slot].pso = pso
+                    }
+                    .Marker { list, kind, text } => {
+                        let slot = ensure_list(mut lists, list)
+                        let vals = lists.values_view_mut()
+                        if kind == 0u8 {
+                            vals[slot].marker_stack.push(text.clone())
+                        } else if kind == 1u8 && !vals[slot].marker_stack.is_empty() {
+                            let _ = vals[slot].marker_stack.pop() ?? ""
+                        }
+                    }
+                    .CreateCommittedResource { resource, desc, initial_state, .. }
+                        | .CreateReservedResource { resource, desc, initial_state, .. } => {
+                        resources_created += 1
+                        let sub_cnt: Option<u64> = match (try trace_format.read_pod_prefix<trace_format.ResourceDesc>(desc)) {
+                            .Ok(d) => {
+                                inspect_resource(idx, resource, d, mut counters)
+                                .Some(subresource_count_of(d))
+                            }
+                            .Err(_) => .None
+                        }
+                        if resource != 0 {
+                            res_states.insert(resource, ResourceState.new(initial_state, sub_cnt))
+                        }
+                    }
+                    .CreatePlacedResource { resource, heap, offset, desc, initial_state, .. } => {
+                        resources_created += 1
+                        let sub_cnt: Option<u64> = match (try trace_format.read_pod_prefix<trace_format.ResourceDesc>(desc)) {
+                            .Ok(d) => {
+                                inspect_resource(idx, resource, d, mut counters)
+                                let min_span = std.num.max(d.width, 64u64 * 1024u64)
+                                let approx_end = std.u64.saturating_add(offset, min_span)
+                                let hslot = placed_by_heap.ensure(heap, [])
+                                let overlaps = false
+                                let hro = placed_by_heap.values_view()
+                                for ri in 0u64..hro[hslot].len() {
+                                    let r = hro[hslot][ri]
+                                    if offset < r.end && r.start < approx_end {
+                                        overlaps = true
+                                        break
+                                    }
+                                }
+                                if overlaps {
+                                    add_finding(mut counters, "placed_resource_overlap", "rec#$idx heap=${fmt_hex(heap)} res=${fmt_hex(resource)} off=${fmt_hex(offset)}")
+                                }
+                                let hvals = placed_by_heap.values_view_mut()
+                                hvals[hslot].push(PlacedRange { start: offset, end: approx_end })
+                                .Some(subresource_count_of(d))
+                            }
+                            .Err(_) => .None
+                        }
+                        if resource != 0 {
+                            res_states.insert(resource, ResourceState.new(initial_state, sub_cnt))
+                        }
+                    }
+                    .GetSwapChainBuffer { resource, .. } => {
+                        if resource != 0 && !res_states.contains(resource) {
+                            res_states.insert(resource, ResourceState.new(STATE_COMMON, .Some(1)))
+                        }
+                    }
+                    .CreateShaderResourceView { resource, desc, .. } => {
+                        if desc is .Some(d) {
+                            // D3D12_SHADER_RESOURCE_VIEW_DESC: ViewDimension@4, Texture2DArray.ArraySize@24
+                            if rd_u32_opt(d, 4) == .Some(VIEW_DIM_TEX2DARRAY) && rd_u32_opt(d, 24) == .Some(std.u32.MAX) {
+                                add_finding(mut counters, "view_tex2darray_max_size", "rec#$idx SRV res=${fmt_hex(resource)}")
+                            }
+                        }
+                    }
+                    .CreateUnorderedAccessView { resource, desc, .. } => {
+                        if desc is .Some(d) {
+                            // D3D12_UNORDERED_ACCESS_VIEW_DESC: ViewDimension@4, Texture2DArray.ArraySize@16
+                            if rd_u32_opt(d, 4) == .Some(VIEW_DIM_TEX2DARRAY) && rd_u32_opt(d, 16) == .Some(std.u32.MAX) {
+                                add_finding(mut counters, "view_tex2darray_max_size", "rec#$idx UAV res=${fmt_hex(resource)}")
+                            }
+                        }
+                    }
+                    .CreateGraphicsPipelineState { desc, .. } => {
+                        graphics_psos += 1
+                        inspect_graphics_pso(idx, "graphics", desc, !desc.hs.is_empty() || !desc.ds.is_empty(), !desc.gs.is_empty(), mut counters)
+                    }
+                    .CreateMeshPipelineState { desc, .. } => {
+                        mesh_psos += 1
+                        inspect_graphics_pso(idx, "mesh", desc, false, false, mut counters)
+                    }
+                    .CreateComputePipelineState { .. } => compute_psos += 1
+                    .CreateStateObject { .. } => state_objects += 1
+                    .AddToStateObject { base, num_exports, num_hit_groups, .. } => {
+                        add_to_state_objects += 1
+                        add_finding(mut counters, "dxr_add_to_state_object", "rec#$idx base=${fmt_hex(base)} exports=$num_exports hit_groups=$num_hit_groups")
+                    }
+                    .DiscardResource { .. } => saw_aliasing_or_discard = true
+                    .SetPipelineState { list, pso } => {
+                        let slot = ensure_list(mut lists, list)
+                        let vals = lists.values_view_mut()
+                        vals[slot].pso = pso
+                    }
+                    .SetRootView { list, compute, param, kind, gpu_va } => {
+                        if compute && kind == 2u8 {
+                            let slot = ensure_list(mut lists, list)
+                            let vals = lists.values_view_mut()
+                            if gpu_va == 0 {
+                                let _ = vals[slot].current_uav_vas.remove(param)
+                            } else {
+                                vals[slot].current_uav_vas.insert(param, gpu_va)
+                            }
+                        }
+                    }
+                    .SetRootDescriptorTable { list, compute, param, gpu_handle } => {
+                        if compute {
+                            let slot = ensure_list(mut lists, list)
+                            let vals = lists.values_view_mut()
+                            if gpu_handle == 0 {
+                                let _ = vals[slot].current_tables.remove(param)
+                            } else {
+                                vals[slot].current_tables.insert(param, gpu_handle)
+                            }
+                        }
+                    }
+                    .SetComputeRootSignature { list, .. } => {
+                        let slot = ensure_list(mut lists, list)
+                        let vals = lists.values_view_mut()
+                        vals[slot].current_uav_vas.clear()
+                        vals[slot].current_tables.clear()
+                    }
+                    .OMSetRenderTargets { list, rtvs, dsv } => {
+                        let slot = ensure_list(mut lists, list)
+                        let vals = lists.values_view_mut()
+                        vals[slot].has_targets = !rtvs.is_empty() || dsv != 0
+                    }
+                    .ClearUnorderedAccessViewUint { list, .. }
+                        | .ClearUnorderedAccessViewFloat { list, .. } => {
+                        let slot = ensure_list(mut lists, list)
+                        let vals = lists.values_view_mut()
+                        vals[slot].pending_uav_clear = true
+                    }
+                    .BuildRaytracingAccelerationStructure { list, .. } => {
+                        let slot = ensure_list(mut lists, list)
+                        let vals = lists.values_view_mut()
+                        vals[slot].pending_blas_build = true
+                    }
+                    .ResourceBarrier { list, barriers } => {
+                        let stride = d3d12_types.RESOURCE_BARRIER_SIZE
+                        if barriers.len() % stride != 0 {
+                            add_finding(mut counters, "truncated_barrier_payload", "rec#$idx list=${fmt_hex(list)} bytes=${barriers.len()}")
+                        }
+                        let slot = ensure_list(mut lists, list)
+                        let seen_batch: Set<BarrierEntryKey> = Set.new()
+                        let has_sync = false
+                        let has_uav = false
+                        let off: u64 = 0
+                        while off + stride <= barriers.len() {
+                            barriers_total += 1
+                            let ty = rd_u32_opt(barriers, off) ?? std.u32.MAX
+                            let flags = rd_u32_opt(barriers, off + 4) ?? 0u32
+                            if ty == BARRIER_TYPE_TRANSITION {
+                                let res = rd_u64_opt(barriers, off + 8) ?? 0u64
+                                let sub = rd_u32_opt(barriers, off + 16) ?? 0u32
+                                let s0 = rd_u32_opt(barriers, off + 20) ?? 0u32
+                                let s1 = rd_u32_opt(barriers, off + 24) ?? 0u32
+                                if (flags & BARRIER_FLAG_BEGIN_ONLY) == 0u32 {
+                                    has_sync = true
+                                }
+                                if res != 0 {
+                                    let bk = BarrierEntryKey { barrier_type: ty, flags, resource: res, subresource: sub }
+                                    if !seen_batch.insert(bk) {
+                                        add_finding(mut counters, "duplicate_batch_barrier", "rec#$idx res=${fmt_hex(res)} sub=${format_subresource(sub)}")
+                                    }
+                                }
+                                if s0 == s1 {
+                                    add_finding(mut counters, "redundant_transition", "rec#$idx res=${fmt_hex(res)} state=${fmt_hex32(s0)}")
+                                    if s0 == STATE_UNORDERED_ACCESS {
+                                        add_finding(mut counters, "uav_to_uav_transition", "rec#$idx res=${fmt_hex(res)}")
+                                    }
+                                }
+                                validate_and_advance_transition(mut res_states, mut open_splits, mut counters, idx, res, sub, s0, s1, flags)
+                            } else if ty == BARRIER_TYPE_ALIASING {
+                                let before = rd_u64_opt(barriers, off + 8) ?? 0u64
+                                let after = rd_u64_opt(barriers, off + 16) ?? 0u64
+                                saw_aliasing_or_discard = true
+                                has_sync = true
+                                if before != 0 && before == after {
+                                    add_finding(mut counters, "redundant_aliasing_barrier", "rec#$idx res=${fmt_hex(before)}")
+                                }
+                            } else if ty == BARRIER_TYPE_UAV {
+                                let res = rd_u64_opt(barriers, off + 8) ?? 0u64
+                                has_sync = true
+                                has_uav = true
+                                if res == 0 {
+                                    add_finding(mut counters, "global_uav_barrier", "rec#$idx list=${fmt_hex(list)}")
+                                }
+                                let bk = BarrierEntryKey { barrier_type: ty, flags, resource: res, subresource: 0u32 }
+                                if !seen_batch.insert(bk) {
+                                    add_finding(mut counters, "duplicate_batch_barrier", "rec#$idx UAV res=${fmt_hex(res)}")
+                                }
+                            } else {
+                                add_finding(mut counters, "unknown_barrier_type", "rec#$idx list=${fmt_hex(list)} type=$ty")
+                            }
+                            off += stride
+                        }
+                        let vals = lists.values_view_mut()
+                        if has_sync {
+                            vals[slot].dispatches_since_barrier = 0
+                            vals[slot].last_dispatch_uav_vas.clear()
+                            vals[slot].last_dispatch_tables.clear()
+                            vals[slot].pending_uav_clear = false
+                        }
+                        if has_uav {
+                            vals[slot].pending_blas_build = false
+                        }
+                    }
+                    .Dispatch { list, x, y, z } => {
+                        dispatches += 1
+                        if x == 0u32 || y == 0u32 || z == 0u32 {
+                            add_finding(mut counters, "zero_sized_dispatch", "rec#$idx Dispatch($x,$y,$z)")
+                            continue
+                        }
+                        let slot = ensure_list(mut lists, list)
+                        let vals = lists.values_view_mut()
+                        let marker = vals[slot].marker_label()
+                        if vals[slot].pending_uav_clear {
+                            add_finding(mut counters, "uav_clear_then_dispatch_no_barrier", "rec#$idx list=${fmt_hex(list)} marker=$marker")
+                            vals[slot].pending_uav_clear = false
+                        }
+                        let cur_vas = vals[slot].current_uav_vas.values()
+                        let cur_tables = vals[slot].current_tables.values()
+                        if vals[slot].dispatches_since_barrier > 0 {
+                            let prev_pso = vals[slot].last_dispatch_pso
+                            let cur_pso = vals[slot].pso
+                            if find_shared_u64(cur_vas.view_of(), vals[slot].last_dispatch_uav_vas) is .Some(va) {
+                                add_finding(mut counters, "dispatch_pair_shared_root_uav_no_barrier", "rec#$idx pso ${fmt_hex(prev_pso)}->${fmt_hex(cur_pso)} va=${fmt_hex(va)} marker=$marker")
+                            } else if find_shared_u64(cur_tables.view_of(), vals[slot].last_dispatch_tables) is .Some(h) {
+                                add_finding(mut counters, "dispatch_pair_shared_table_no_barrier", "rec#$idx pso ${fmt_hex(prev_pso)}->${fmt_hex(cur_pso)} table=${fmt_hex(h)} marker=$marker")
+                            }
+                            add_finding(mut counters, "consecutive_dispatch_no_barrier", "rec#$idx list=${fmt_hex(list)} pso ${fmt_hex(prev_pso)}->${fmt_hex(cur_pso)} marker=$marker")
+                        }
+                        vals[slot].dispatches_since_barrier += 1
+                        vals[slot].last_dispatch_pso = vals[slot].pso
+                        for va in cur_vas {
+                            let _ = vals[slot].last_dispatch_uav_vas.insert(va)
+                        }
+                        for h in cur_tables {
+                            let _ = vals[slot].last_dispatch_tables.insert(h)
+                        }
+                    }
+                    .DispatchMesh { list, x, y, z } => {
+                        dispatch_mesh += 1
+                        if x == 0u32 || y == 0u32 || z == 0u32 {
+                            add_finding(mut counters, "zero_sized_dispatch", "rec#$idx DispatchMesh($x,$y,$z)")
+                        }
+                        let slot = ensure_list(mut lists, list)
+                        let vals = lists.values_view_mut()
+                        if !vals[slot].has_targets {
+                            add_finding(mut counters, "attachmentless_draw", "rec#$idx DispatchMesh list=${fmt_hex(list)}")
+                        }
+                    }
+                    .DrawInstanced { list, .. } | .DrawIndexedInstanced { list, .. } => {
+                        let slot = ensure_list(mut lists, list)
+                        let vals = lists.values_view_mut()
+                        vals[slot].dispatches_since_barrier = 0
+                        vals[slot].last_dispatch_uav_vas.clear()
+                        vals[slot].last_dispatch_tables.clear()
+                        if !vals[slot].has_targets {
+                            add_finding(mut counters, "attachmentless_draw", "rec#$idx Draw list=${fmt_hex(list)}")
+                        }
+                    }
+                    .DispatchRays { list, width, height, depth, .. } => {
+                        dispatch_rays += 1
+                        if width == 0u32 || height == 0u32 || depth == 0u32 {
+                            add_finding(mut counters, "zero_sized_dispatch", "rec#$idx DispatchRays($width,$height,$depth)")
+                        }
+                        let slot = ensure_list(mut lists, list)
+                        let vals = lists.values_view_mut()
+                        if vals[slot].pending_blas_build {
+                            add_finding(mut counters, "blas_build_then_dispatch_rays_no_uav_barrier", "rec#$idx list=${fmt_hex(list)}")
+                            vals[slot].pending_blas_build = false
+                        }
+                    }
+                    .ExecuteIndirect { list, count, .. } => {
+                        execute_indirect += 1
+                        if count != 0 {
+                            add_finding(mut counters, "execute_indirect_with_count_buffer", "rec#$idx list=${fmt_hex(list)} count_buf=${fmt_hex(count)}")
+                        }
+                    }
+                    .SetPredication { list, buffer, .. } => {
+                        if buffer != 0 {
+                            add_finding(mut counters, "predicated_commands", "rec#$idx list=${fmt_hex(list)} buf=${fmt_hex(buffer)}")
+                        }
+                    }
+                    .BeginQuery { list, heap, index, .. } => {
+                        let slot = ensure_list(mut lists, list)
+                        let vals = lists.values_view_mut()
+                        let _ = vals[slot].open_queries.insert(QueryKey { heap, index })
+                    }
+                    .EndQuery { list, heap, index, .. } => {
+                        let slot = ensure_list(mut lists, list)
+                        let vals = lists.values_view_mut()
+                        let _ = vals[slot].open_queries.remove(QueryKey { heap, index })
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Report unmatched split BEGIN_ONLY barriers in deterministic (resource, subresource) order.
+    for entry in open_splits.entries_cloned() {
+        let k = entry.0
+        let v = entry.1
+        add_finding(mut counters, "unmatched_split_begin", "rec#${v.index} res=${fmt_hex(k.resource)} sub=${format_subresource(k.subresource)}")
+    }
+
+    // Report command lists still open at end of trace in deterministic id order.
+    let list_ids = lists.keys()
+    list_ids.sort()
+    for l in list_ids {
+        if lists.index_of_opt(l) is .Some(slot) {
+            let vals = lists.values_view_mut()
+            if vals[slot].open {
+                let opened = vals[slot].opened_at
+                add_finding(mut counters, "unclosed_command_list", "rec#$opened list=${fmt_hex(l)}")
+            }
+        }
+    }
+
+    // Promote placed-resource overlaps when no aliasing barrier or discard occurred.
+    if !saw_aliasing_or_discard {
+        if counters.index_of_str_opt("placed_resource_overlap") is .Some(slot) {
+            let vals = counters.values_view_mut()
+            let cnt = vals[slot].count
+            let samps = vals[slot].samples.clone()
+            add_finding_count(mut counters, "placed_overlap_without_aliasing_barrier", cnt, samps)
+        }
+    }
+
+    let findings: Vec<AuditFinding> = []
+    for spec in finding_specs() {
+        if counters.index_of_str_opt(spec.id) is .Some(slot) {
+            let vals = counters.values_view_mut()
+            if vals[slot].count > 0 {
+                findings.push(AuditFinding {
+                    id: spec.id.clone()
+                    severity: spec.severity
+                    count: vals[slot].count
+                    detail: spec.detail.clone()
+                    samples: vals[slot].samples.clone()
+                })
+            }
+        }
+    }
+
+    TraceAuditReport {
+        records
+        truncated: reader.truncated()
+        decode_errors
+        dispatches
+        dispatch_mesh
+        dispatch_rays
+        execute_indirect
+        barriers: barriers_total
+        resources_created
+        graphics_psos
+        mesh_psos
+        compute_psos
+        state_objects
+        add_to_state_objects
+        findings
+    }
+}

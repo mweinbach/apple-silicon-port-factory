@@ -1,0 +1,138 @@
+/// Read-only trace loader over `std.sys.Fs` (Tier 1, zero FFI) plus small
+/// shared formatting helpers for `d3d12_replay`.
+namespace d3d12_replay
+
+/// Standard deferral suffix reported for Tier-2 (post-M3) and deferred Wave-5
+/// flags in this pure-Blood Tier-1 build.
+pub const DEFERRED_TIER2_MSG: str = "deferred to Tier 2 (post-M3)"
+
+/// Error returned while loading or validating a D3D12 trace file.
+@derive(Eq, Show)
+pub enum LoadError {
+    Io { path: str, message: str }
+    Trace(trace_format.TraceError)
+}
+
+/// Format a `std.sys.IoKind` as a concise, portable diagnostic label.
+pub fn io_kind_str(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid argument"
+        .NotEmpty => "directory not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "unexpected EOF"
+        .WouldBlock => "would block"
+        .Other { code } => "OS error $code"
+    }
+}
+
+/// Format a `LoadError` as a human-readable diagnostic message.
+pub fn LoadError.message(err: LoadError) -> str {
+    match err {
+        .Io { path, message } => "reading $path: $message"
+        .Trace(te) => te.message()
+    }
+}
+
+/// Owned read-only trace buffer loaded through `std.sys.Fs` (no `mmap` / FFI
+/// required in Tier 1; optional zero-copy `mmap` can sit behind the same API
+/// in Tier 2).
+@derive(Eq)
+pub struct MappedTrace {
+    priv bytes: Vec<u8>
+}
+
+/// Read an entire trace file from `path` via `std.sys.Fs.read` without
+/// inspecting its header yet (so empty or malformed files surface as
+/// `trace_format.TraceError` when a `Reader` is constructed).
+pub fn MappedTrace.open(path: str) -> MappedTrace needs { std.sys.Fs } fails { LoadError } {
+    let bytes = load_trace_bytes(path)?
+    MappedTrace { bytes: move bytes }
+}
+
+/// Read an entire trace file from `path` and validate its 16-byte `AW2DTRC\0`
+/// header (magic and wire version) before returning.
+pub fn MappedTrace.open_validated(path: str) -> MappedTrace needs { std.sys.Fs } fails { LoadError } {
+    let trace = MappedTrace.open(path)?
+    if trace.is_empty() || trace.len() < trace_format.HEADER_LEN {
+        fail .Trace(.InvalidMagic)
+    }
+    try {
+        let _ = open_trace_reader(trace)?
+    } catch {
+        te => fail .Trace(te)
+    }
+    trace
+}
+
+/// Wrap an already-loaded byte vector as a read-only `MappedTrace`.
+pub fn MappedTrace.from_bytes(move bytes: Vec<u8>) -> MappedTrace {
+    MappedTrace { bytes: move bytes }
+}
+
+/// Borrow the full raw trace bytes.
+pub fn MappedTrace.as_bytes(t: MappedTrace) -> [u8] from { t } {
+    t.bytes.view_of()
+}
+
+/// Return the trace length in bytes.
+pub fn MappedTrace.len(t: MappedTrace) -> u64 {
+    t.bytes.len()
+}
+
+/// Return `true` when the trace buffer is empty.
+pub fn MappedTrace.is_empty(t: MappedTrace) -> bool {
+    t.bytes.is_empty()
+}
+
+/// Consume `t` and return the underlying owned `Vec<u8>`.
+pub fn MappedTrace.into_vec(move t: MappedTrace) -> Vec<u8> {
+    t.bytes
+}
+
+/// Open a streaming `trace_format.Reader` borrowing directly from `t`.
+pub fn MappedTrace.reader(t: MappedTrace) -> trace_format.Reader from { t } fails { trace_format.TraceError } {
+    trace_format.Reader.new(t.bytes.view_of())?
+}
+
+/// Read raw bytes of the trace file at `path` over `std.sys.Fs`.
+pub fn load_trace_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { LoadError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), message: io_kind_str(kind) }
+    }
+}
+
+/// Open a streaming `trace_format.Reader` borrowing directly from `trace`.
+pub fn open_trace_reader(trace: MappedTrace) -> trace_format.Reader from { trace } fails { trace_format.TraceError } {
+    trace.reader()?
+}
+
+/// Format `value` as lowercase `0x`-prefixed hexadecimal without leading zeros
+/// (except `0x0`).
+priv fn fmt_hex(value: u64) -> str {
+    if value == 0 {
+        return "0x0"
+    }
+    let full: str = ""
+    std.text.push_hex_u64(mut full, value, 16)
+    let raw: [u8] = full
+    let start: u64 = 0
+    while start < 15 && raw[start] == '0' {
+        start += 1
+    }
+    let out: str = "0x"
+    out.push(full[start..16])
+    out
+}
+
+/// Format a `u32` as lowercase `0x`-prefixed hexadecimal without leading zeros.
+priv fn fmt_hex32(value: u32) -> str {
+    fmt_hex(value.to_u64())
+}

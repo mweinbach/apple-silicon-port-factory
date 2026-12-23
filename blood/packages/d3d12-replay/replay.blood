@@ -1,0 +1,1019 @@
+/// Ordered D3D12 trace player: walks a trace in record order, maintains an
+/// `Objects` handle table and per-command-list recording state, flags API
+/// misuse, and dispatches every record to a decoupled `ReplayBackend`.
+///
+/// `NullBackend` validates only and honestly returns `Handled.Unsupported` for
+/// raytracing acceleration-structure (BLAS/TLAS) and `DispatchRays` arms until
+/// Tier 2. A real `MetalBackend` plugs into the same `ReplayBackend` trait once
+/// `d3d12-cmdlist` lands.
+namespace d3d12_replay
+
+/// Default per-category diagnostic cap in `ReplayOptions`.
+pub const DEFAULT_MAX_MESSAGES: u64 = 200
+
+// Windows x64 DXR ABI struct sizes & input-type constants (from D3D12 spec).
+priv const RT_INPUTS_TYPE_BOTTOM_LEVEL: u32 = 1
+priv const RT_GEOMETRY_DESC_SIZE: u64 = 56
+priv const RT_POSTBUILD_INFO_DESC_SIZE: u64 = 16
+priv const DISPATCH_RAYS_DESC_SIZE: u64 = 104
+
+/// Object kinds tracked in the replay handle table.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Kind {
+    Device
+    Queue
+    Allocator
+    CommandList
+    DescriptorHeap
+    Heap
+    Resource
+    RootSignature
+    GraphicsPso
+    MeshPso
+    ComputePso
+    StateObject
+    CommandSignature
+    Fence
+    QueryHeap
+    SwapChain
+}
+
+/// Return the canonical variant name for `k`.
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .Device => "Device"
+        .Queue => "Queue"
+        .Allocator => "Allocator"
+        .CommandList => "CommandList"
+        .DescriptorHeap => "DescriptorHeap"
+        .Heap => "Heap"
+        .Resource => "Resource"
+        .RootSignature => "RootSignature"
+        .GraphicsPso => "GraphicsPso"
+        .MeshPso => "MeshPso"
+        .ComputePso => "ComputePso"
+        .StateObject => "StateObject"
+        .CommandSignature => "CommandSignature"
+        .Fence => "Fence"
+        .QueryHeap => "QueryHeap"
+        .SwapChain => "SwapChain"
+    }
+}
+
+/// Extra per-object metadata retained for validation and Tier-2 backends.
+@derive(Copy, Eq, Show)
+pub enum Info {
+    None
+    /// `desc` is `.None` when the recorded `D3D12_RESOURCE_DESC` failed to decode.
+    Resource { desc: Option<trace_format.ResourceDesc>, gpu_va: u64 }
+    /// `desc` is `.None` when the recorded `D3D12_DESCRIPTOR_HEAP_DESC` failed to decode.
+    DescriptorHeap { desc: Option<trace_format.DescriptorHeapDesc>, cpu_start: u64, gpu_start: u64 }
+    /// Swap-chain back buffer obtained via `GetSwapChainBuffer`.
+    SwapChainBuffer { swapchain: u64, index: u32 }
+}
+
+/// One live object entry in `Objects`.
+@derive(Eq, Show)
+pub struct Object {
+    pub kind: Kind
+    /// 0-based trace record index where this object was created.
+    pub created: u64
+    pub info: Info
+}
+
+/// Per-command-list recording state tracked during replay.
+@derive(Copy, Eq, Default, Show)
+pub struct ListState {
+    pub open: bool = false
+    pub pso: u64 = 0
+    pub graphics_root_signature: u64 = 0
+    pub compute_root_signature: u64 = 0
+    pub commands: u64 = 0
+}
+
+/// Live object table keyed by recorded COM pointer id (`0` = null).
+pub struct Objects {
+    priv live: Map<u64, Object>
+    /// Ids whose final `Release` was seen and that have not been re-created since.
+    priv released: Set<u64>
+    priv lists: Map<u64, ListState>
+    pub created_total: std.BTreeMap<Kind, u64>
+    pub released_total: u64
+}
+
+/// Create an empty `Objects` handle table.
+pub fn Objects.new() -> Objects {
+    Objects {
+        live: Map.new()
+        released: Set.new()
+        lists: Map.new()
+        created_total: std.BTreeMap.new()
+        released_total: 0
+    }
+}
+
+/// Look up a currently live object by `id`.
+pub fn Objects.get(objs: Objects, id: u64) -> Option<view Object> from { objs } {
+    objs.live.get_view(id)
+}
+
+/// Look up the recording state of a live command list by `id`.
+pub fn Objects.list(objs: Objects, id: u64) -> Option<ListState> {
+    objs.lists.lookup(id)
+}
+
+/// Return `true` if `id` is currently live.
+pub fn Objects.contains(objs: Objects, id: u64) -> bool {
+    objs.live.contains(id)
+}
+
+/// Return `true` if `id` was released and has not been re-created since.
+pub fn Objects.is_released(objs: Objects, id: u64) -> bool {
+    objs.released.contains(id)
+}
+
+/// Return the number of currently live objects.
+pub fn Objects.live_count(objs: Objects) -> u64 {
+    objs.live.len()
+}
+
+/// Borrow the slice of currently live object ids.
+pub fn Objects.live_ids(objs: Objects) -> [u64] from { objs } {
+    objs.live.keys_view()
+}
+
+/// Count currently live objects grouped by `Kind` in deterministic order.
+pub fn Objects.live_by_kind(objs: Objects) -> std.BTreeMap<Kind, u64> {
+    let counts: std.BTreeMap<Kind, u64> = std.BTreeMap.new()
+    for obj in objs.live.values_view() {
+        let prev = counts.get_cloned(obj.kind) ?? 0
+        counts.insert(obj.kind, prev + 1)
+    }
+    counts
+}
+
+/// Outcome returned by a `ReplayBackend` for a single trace record.
+@derive(Copy, Eq, Hash, Show)
+pub enum Handled {
+    /// Executed (or deliberately validated and consumed).
+    Done
+    /// Intentionally skipped by this backend.
+    Skipped
+    /// Explicitly unsupported in this backend/tier (e.g. raytracing BLAS/TLAS
+    /// acceleration-structure operations in Tier 1).
+    Unsupported
+}
+
+/// Selectable replay backend kind.
+@derive(Copy, Eq, Hash, Show)
+pub enum BackendKind {
+    Null
+    Metal
+}
+
+/// Return the canonical CLI name for `kind`.
+pub fn BackendKind.name(kind: BackendKind) -> str {
+    match kind {
+        .Null => "null"
+        .Metal => "metal"
+    }
+}
+
+/// Parse a backend name (`"null"` or `"metal"`).
+pub fn BackendKind.parse(text: str) -> Option<BackendKind> {
+    match text {
+        "null" => .Some(.Null)
+        "metal" => .Some(.Metal)
+        _ => .None
+    }
+}
+
+/// Error returned by a `ReplayBackend` implementation.
+@derive(Eq, Show)
+pub enum BackendError {
+    /// Operation or backend capability is unsupported in this tier.
+    Unsupported { reason: str }
+    /// Runtime execution error reported by the backend.
+    Failed { message: str }
+}
+
+/// Format a `BackendError` as a diagnostic string.
+pub fn BackendError.message(err: BackendError) -> str {
+    match err {
+        .Unsupported { reason } => "unsupported: $reason"
+        .Failed { message } => message.clone()
+    }
+}
+
+/// Top-level error returned by `replay_trace` or `replay_with_kind`.
+@derive(Eq, Show)
+pub enum ReplayError {
+    Trace(trace_format.TraceError)
+    Unsupported { feature: str, reason: str }
+}
+
+/// Format a `ReplayError` as a diagnostic string.
+pub fn ReplayError.message(err: ReplayError) -> str {
+    match err {
+        .Trace(te) => te.message()
+        .Unsupported { feature, reason } => "$feature is $reason"
+    }
+}
+
+/// Pluggable replay target. `call` observes each record after the `Objects`
+/// table registers any newly created object and before `Release` removes it.
+pub trait ReplayBackend {
+    fn name(b: Self) -> str
+    fn call(mut b: Self, rec: trace_format.Record, objs: Objects) -> Handled fails { BackendError }
+    fn finish(mut b: Self) fails { BackendError }
+}
+
+/// Return `true` when `call` is a DXR BLAS/TLAS acceleration-structure command.
+pub fn is_rt_accel_call(call: trace_format.Call) -> bool {
+    call is .BuildRaytracingAccelerationStructure { .. }
+        | .EmitRaytracingAccelerationStructurePostbuildInfo { .. }
+        | .CopyRaytracingAccelerationStructure { .. }
+}
+
+/// Return `true` when `call` is a raytracing acceleration-structure or
+/// `DispatchRays` operation unsupported in Tier 1.
+pub fn is_rt_call(call: trace_format.Call) -> bool {
+    is_rt_accel_call(call) || call is .DispatchRays { .. }
+}
+
+/// Validation-only backend: accepts every supported D3D12 call and honestly
+/// returns `Handled.Unsupported` for raytracing BLAS/TLAS and `DispatchRays`
+/// arms until Tier 2.
+@derive(Copy, Eq, Default, Show)
+pub struct NullBackend {}
+
+/// Construct a `NullBackend`.
+pub fn NullBackend.new() -> NullBackend {
+    NullBackend {}
+}
+
+impl ReplayBackend for NullBackend {
+    fn name(_b: NullBackend) -> str {
+        "null"
+    }
+
+    fn call(mut b: NullBackend, rec: trace_format.Record, objs: Objects) -> Handled fails { BackendError } {
+        let _ = b
+        let _ = objs
+        if is_rt_call(rec.call) {
+            return .Unsupported
+        }
+        .Done
+    }
+
+    fn finish(mut b: NullBackend) fails { BackendError } {
+        let _ = b
+    }
+}
+
+/// Options controlling `replay_trace`.
+@derive(Copy, Eq, Show)
+pub struct ReplayOptions {
+    /// If `.Some(n)`, stop after record `n` (inclusive, matching `--until N`).
+    pub until: Option<u64> = .None
+    /// Maximum number of messages retained per diagnostic category (`total`
+    /// still counts every occurrence).
+    pub max_messages: u64 = DEFAULT_MAX_MESSAGES
+}
+
+/// Construct default `ReplayOptions` (`until: .None`, `max_messages: 200`).
+pub fn ReplayOptions.default() -> ReplayOptions {
+    ReplayOptions {}
+}
+
+/// One capped diagnostic message indexed by 0-based trace record number.
+@derive(Eq, Show)
+pub struct MessageEntry {
+    pub index: u64
+    pub message: str
+}
+
+/// Retains at most `cap` diagnostic messages while counting all of them.
+@derive(Eq)
+pub struct Capped {
+    pub items: Vec<MessageEntry>
+    pub total: u64
+    pub cap: u64
+}
+
+/// Create an empty `Capped` list retaining at most `cap` items.
+pub fn Capped.new(cap: u64) -> Capped {
+    Capped { items: [], total: 0, cap }
+}
+
+/// Record a diagnostic message at record `index`, retaining it if under `cap`.
+pub fn Capped.push(mut c: Capped, index: u64, message: str) {
+    c.total += 1
+    if c.items.len() < c.cap {
+        c.items.push(MessageEntry { index, message: message.clone() })
+    }
+}
+
+/// Summary report emitted by `replay_trace`.
+pub struct ReplayReport {
+    pub backend: str
+    pub records: u64
+    pub frames: u64
+    pub done: u64
+    pub skipped: std.BTreeMap<str, u64>
+    pub unsupported: std.BTreeMap<str, u64>
+    pub failed: Capped
+    pub warnings: Capped
+    pub decode_errors: Capped
+    pub truncated: bool
+    pub created: std.BTreeMap<Kind, u64>
+    pub released: u64
+    pub live_at_end: std.BTreeMap<Kind, u64>
+}
+
+priv fn sum_str_map(m: std.BTreeMap<str, u64>) -> u64 {
+    let total: u64 = 0
+    for entry in m.entries_cloned() {
+        total += entry.1
+    }
+    total
+}
+
+priv fn sum_kind_map(m: std.BTreeMap<Kind, u64>) -> u64 {
+    let total: u64 = 0
+    for entry in m.entries_cloned() {
+        total += entry.1
+    }
+    total
+}
+
+/// Total records returned as `Handled.Skipped`.
+pub fn ReplayReport.skipped_total(rep: ReplayReport) -> u64 {
+    sum_str_map(rep.skipped)
+}
+
+/// Total records returned as `Handled.Unsupported` (or `BackendError.Unsupported`).
+pub fn ReplayReport.unsupported_total(rep: ReplayReport) -> u64 {
+    sum_str_map(rep.unsupported)
+}
+
+/// Total objects created during replay across all `Kind`s.
+pub fn ReplayReport.created_total(rep: ReplayReport) -> u64 {
+    sum_kind_map(rep.created)
+}
+
+priv fn push_capped_section(mut out: str, title: str, c: Capped) {
+    if c.total == 0 {
+        return
+    }
+    out.push("  $title: ${c.total}\n")
+    for item in c.items {
+        out.push("    #${item.index}: ${item.message}\n")
+    }
+    if c.total > c.items.len() {
+        out.push("    ... ${c.total - c.items.len()} more\n")
+    }
+}
+
+/// Format `rep` as a multi-line human-readable replay summary.
+pub fn ReplayReport.format(rep: ReplayReport) -> str {
+    let out: str = ""
+    let trunc = if rep.truncated { ", trace truncated" } else { "" }
+    out.push("replay (${rep.backend} backend): ${rep.records} records, ${rep.frames} frames$trunc\n")
+    let skipped_n = rep.skipped_total()
+    let unsup_n = rep.unsupported_total()
+    out.push("  handled ${rep.done}, skipped $skipped_n, unsupported $unsup_n, failed ${rep.failed.total}\n")
+    for entry in rep.skipped.entries_cloned() {
+        out.push("    skipped ${entry.0}: ${entry.1}\n")
+    }
+    for entry in rep.unsupported.entries_cloned() {
+        out.push("    unsupported ${entry.0}: ${entry.1}\n")
+    }
+    out.push("  objects: created ${rep.created_total()}, released ${rep.released}\n")
+    for entry in rep.live_at_end.entries_cloned() {
+        out.push("    live at end ${entry.0.name()}: ${entry.1}\n")
+    }
+    push_capped_section(mut out, "decode errors", rep.decode_errors)
+    push_capped_section(mut out, "failures", rep.failed)
+    push_capped_section(mut out, "warnings", rep.warnings)
+    out
+}
+
+impl std.Show for ReplayReport {
+    fn show(rep: ReplayReport, mut out: str) {
+        out.push(rep.format())
+    }
+}
+
+priv fn bump_str_btree(mut m: std.BTreeMap<str, u64>, key: str) {
+    let prev = m.get_cloned(key) ?? 0
+    m.insert(key.clone(), prev + 1)
+}
+
+priv fn bump_kind_btree(mut m: std.BTreeMap<Kind, u64>, key: Kind) {
+    let prev = m.get_cloned(key) ?? 0
+    m.insert(key, prev + 1)
+}
+
+/// Replay `data` (a full `AW2DTRC\0` trace slice) in order into `backend`,
+/// stopping after record `opts.until` (inclusive) if specified.
+pub fn replay_trace<B: ReplayBackend>(
+    data: [u8],
+    mut backend: B,
+    opts: ReplayOptions,
+) -> ReplayReport fails { ReplayError } {
+    let reader = try { trace_format.Reader.new(data)? } catch { e => fail .Trace(e) }
+    let objs = Objects.new()
+    let warn = Capped.new(opts.max_messages)
+    let failed = Capped.new(opts.max_messages)
+    let decode_errors = Capped.new(opts.max_messages)
+    let skipped: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let unsupported: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let records: u64 = 0
+    let frames: u64 = 0
+    let done: u64 = 0
+    let index: u64 = 0
+
+    loop {
+        let step = try reader.next()
+        match step {
+            .Ok(.None) => break
+            .Err(err) => {
+                decode_errors.push(index, err.message())
+                index += 1
+            }
+            .Ok(.Some(rec)) => {
+                index = rec.index + 1
+                if opts.until is .Some(u) && rec.index > u {
+                    break
+                }
+                records += 1
+                if rec.call is .Present { .. } {
+                    frames += 1
+                }
+                track_before(mut objs, mut warn, rec)
+                let res = try backend.call(rec, objs)
+                match res {
+                    .Ok(.Done) => done += 1
+                    .Ok(.Skipped) => bump_str_btree(mut skipped, rec.call.name())
+                    .Ok(.Unsupported) => bump_str_btree(mut unsupported, rec.call.name())
+                    .Err(.Unsupported { reason }) => {
+                        bump_str_btree(mut unsupported, rec.call.name())
+                        warn.push(rec.index, "${rec.call.name()}: unsupported ($reason)")
+                    }
+                    .Err(.Failed { message }) => {
+                        failed.push(rec.index, "${rec.call.name()}: $message")
+                    }
+                }
+                track_after(mut objs, rec)
+            }
+        }
+    }
+
+    let fin = try ReplayBackend.finish(mut backend)
+    if fin is .Err(err) {
+        failed.push(index, "finish: ${err.message()}")
+    }
+
+    let live_at_end = objs.live_by_kind()
+    ReplayReport {
+        backend: ReplayBackend.name(backend)
+        records
+        frames
+        done
+        skipped
+        unsupported
+        failed
+        warnings: warn
+        decode_errors
+        truncated: reader.truncated()
+        created: objs.created_total
+        released: objs.released_total
+        live_at_end
+    }
+}
+
+/// Replay `data` using the selected `BackendKind`. `BackendKind.Metal` honestly
+/// fails with `ReplayError.Unsupported` until Tier 2 (post-M3).
+pub fn replay_with_kind(
+    data: [u8],
+    kind: BackendKind,
+    opts: ReplayOptions,
+) -> ReplayReport fails { ReplayError } {
+    match kind {
+        .Null => {
+            let backend = NullBackend.new()
+            replay_trace(data, mut backend, opts)?
+        }
+        .Metal => fail .Unsupported { feature: "--backend metal", reason: DEFERRED_TIER2_MSG }
+    }
+}
+
+// ---- object-table maintenance & API-misuse validation ------------------------------------------
+
+priv fn format_kinds(kinds: [Kind]) -> str {
+    let out: str = "["
+    for i in 0u64..kinds.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(kinds[i].name())
+    }
+    out.push("]")
+    out
+}
+
+priv fn kinds_contain(kinds: [Kind], target: Kind) -> bool {
+    for k in kinds {
+        if k == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn track_create(mut objs: Objects, mut warn: Capped, i: u64, id: u64, kind: Kind, info: Info) {
+    if id == 0 {
+        warn.push(i, "${kind.name()} created with a null id")
+        return
+    }
+    if objs.live.get_view(id) is .Some(old) {
+        // Swap-chain buffers may be retrieved repeatedly with the same COM pointer.
+        let same_buffer = (old.info is .SwapChainBuffer { .. }) && (info is .SwapChainBuffer { .. })
+        if same_buffer {
+            return
+        }
+        warn.push(i, "${kind.name()} ${fmt_hex(id)} created while ${old.kind.name()} ${fmt_hex(id)} (from #${old.created}) is still live")
+    }
+    let _ = objs.released.remove(id)
+    bump_kind_btree(mut objs.created_total, kind)
+    if kind == .CommandList {
+        // Command lists start open in D3D12 (CreateCommandList1 clears `open` when allocator == 0).
+        objs.lists.insert(id, ListState { open: true, pso: 0, graphics_root_signature: 0, compute_root_signature: 0, commands: 0 })
+    } else {
+        let _ = objs.lists.remove(id)
+    }
+    objs.live.insert(id, Object { kind, created: i, info })
+}
+
+priv fn track_expect(objs: Objects, mut warn: Capped, i: u64, what: str, id: u64, kinds: [Kind], optional: bool) {
+    if id == 0 {
+        if !optional {
+            warn.push(i, "$what: null")
+        }
+        return
+    }
+    match objs.live.get_view(id) {
+        .Some(o) => {
+            if !kinds_contain(kinds, o.kind) {
+                warn.push(i, "$what: ${fmt_hex(id)} is a ${o.kind.name()} (from #${o.created}), expected ${format_kinds(kinds)}")
+            }
+        }
+        .None => {
+            if objs.released.contains(id) {
+                warn.push(i, "$what: ${fmt_hex(id)} was released")
+            } else {
+                warn.push(i, "$what: unknown id ${fmt_hex(id)}")
+            }
+        }
+    }
+}
+
+priv fn track_resource(objs: Objects, mut warn: Capped, i: u64, what: str, id: u64, optional: bool) {
+    let k: [Kind; 1] = [.Resource]
+    track_expect(objs, mut warn, i, what, id, k, optional)
+}
+
+priv fn track_device(objs: Objects, mut warn: Capped, i: u64, what: str, id: u64) {
+    let k: [Kind; 1] = [.Device]
+    track_expect(objs, mut warn, i, what, id, k, false)
+}
+
+priv fn track_pso_expect(objs: Objects, mut warn: Capped, i: u64, what: str, id: u64, optional: bool) {
+    let k: [Kind; 3] = [.GraphicsPso, .ComputePso, .MeshPso]
+    track_expect(objs, mut warn, i, what, id, k, optional)
+}
+
+/// Validate a command recorded into `list` and return its current `ListState`
+/// snapshot if `list` exists (incrementing its command count).
+priv fn track_command(mut objs: Objects, mut warn: Capped, i: u64, name: str, list: u64) -> Option<ListState> {
+    let k: [Kind; 1] = [.CommandList]
+    track_expect(objs, mut warn, i, name, list, k, false)
+    let .Some(slot) = objs.lists.index_of_opt(list) else { return .None }
+    let vals = objs.lists.values_view_mut()
+    vals[slot].commands += 1
+    let st = vals[slot]
+    if !st.open {
+        warn.push(i, "$name: command list ${fmt_hex(list)} is closed")
+    }
+    .Some(st)
+}
+
+priv fn track_draw(mut objs: Objects, mut warn: Capped, i: u64, name: str, list: u64, want: Kind) {
+    let .Some(st) = track_command(mut objs, mut warn, i, name, list) else { return }
+    let compute = want == .ComputePso || want == .StateObject
+    let pso = st.pso
+    let rs = if compute { st.compute_root_signature } else { st.graphics_root_signature }
+    match objs.live.get_view(pso) {
+        .Some(o) => {
+            if o.kind != want {
+                warn.push(i, "$name: bound pipeline ${fmt_hex(pso)} is a ${o.kind.name()}")
+            }
+        }
+        .None => {
+            if pso == 0 {
+                warn.push(i, "$name: no pipeline state set")
+            } else {
+                warn.push(i, "$name: bound pipeline ${fmt_hex(pso)} is gone")
+            }
+        }
+    }
+    if rs == 0 {
+        let which = if compute { "compute" } else { "graphics" }
+        warn.push(i, "$name: no $which root signature set")
+    } else if !objs.live.contains(rs) {
+        let which = if compute { "compute" } else { "graphics" }
+        warn.push(i, "$name: bound $which root signature ${fmt_hex(rs)} is gone")
+    }
+}
+
+priv fn check_rects_blob(mut warn: Capped, i: u64, name: str, rects: [u8]) {
+    if rects.len() % d3d12_types.RECT_SIZE != 0 {
+        warn.push(i, "$name: ${rects.len()}-byte rects blob")
+    }
+}
+
+priv fn track_before(mut objs: Objects, mut warn: Capped, rec: trace_format.Record) {
+    let i = rec.index
+    let name = rec.call.name()
+    let k_queue: [Kind; 1] = [.Queue]
+    let k_alloc: [Kind; 1] = [.Allocator]
+    let k_list: [Kind; 1] = [.CommandList]
+    let k_dheap: [Kind; 1] = [.DescriptorHeap]
+    let k_heap: [Kind; 1] = [.Heap]
+    let k_rs: [Kind; 1] = [.RootSignature]
+    let k_so: [Kind; 1] = [.StateObject]
+    let k_csig: [Kind; 1] = [.CommandSignature]
+    let k_fence: [Kind; 1] = [.Fence]
+    let k_qheap: [Kind; 1] = [.QueryHeap]
+    let k_sc: [Kind; 1] = [.SwapChain]
+
+    match rec.call {
+        .CreateDevice { device, .. } => track_create(mut objs, mut warn, i, device, .Device, .None)
+        .CreateCommandQueue { device, queue, .. } => {
+            track_device(objs, mut warn, i, name, device)
+            track_create(mut objs, mut warn, i, queue, .Queue, .None)
+        }
+        .CreateCommandAllocator { device, allocator, .. } => {
+            track_device(objs, mut warn, i, name, device)
+            track_create(mut objs, mut warn, i, allocator, .Allocator, .None)
+        }
+        .CreateCommandList { device, list, allocator, initial_pso, .. } => {
+            track_device(objs, mut warn, i, name, device)
+            track_expect(objs, mut warn, i, "CreateCommandList allocator", allocator, k_alloc, true)
+            track_pso_expect(objs, mut warn, i, "CreateCommandList initial PSO", initial_pso, true)
+            track_create(mut objs, mut warn, i, list, .CommandList, .None)
+            if objs.lists.index_of_opt(list) is .Some(slot) {
+                let vals = objs.lists.values_view_mut()
+                vals[slot].pso = initial_pso
+                if allocator == 0 {
+                    vals[slot].open = false
+                }
+            }
+        }
+        .CreateDescriptorHeap { device, heap, desc, cpu_start, gpu_start } => {
+            track_device(objs, mut warn, i, name, device)
+            let parsed: Option<trace_format.DescriptorHeapDesc> = match (try trace_format.read_pod<trace_format.DescriptorHeapDesc>(desc)) {
+                .Ok(d) => .Some(d)
+                .Err(e) => {
+                    warn.push(i, "CreateDescriptorHeap: ${e.message()}")
+                    .None
+                }
+            }
+            track_create(mut objs, mut warn, i, heap, .DescriptorHeap, .DescriptorHeap { desc: parsed, cpu_start, gpu_start })
+        }
+        .CreateHeap { device, heap, .. } => {
+            track_device(objs, mut warn, i, name, device)
+            track_create(mut objs, mut warn, i, heap, .Heap, .None)
+        }
+        .CreateCommittedResource { device, resource, desc, gpu_va, .. }
+            | .CreateReservedResource { device, resource, desc, gpu_va, .. } => {
+            track_device(objs, mut warn, i, name, device)
+            let parsed: Option<trace_format.ResourceDesc> = match (try trace_format.read_pod_prefix<trace_format.ResourceDesc>(desc)) {
+                .Ok(d) => .Some(d)
+                .Err(e) => {
+                    warn.push(i, "$name: ${e.message()}")
+                    .None
+                }
+            }
+            track_create(mut objs, mut warn, i, resource, .Resource, .Resource { desc: parsed, gpu_va })
+        }
+        .CreatePlacedResource { device, resource, heap, desc, gpu_va, .. } => {
+            track_device(objs, mut warn, i, name, device)
+            track_expect(objs, mut warn, i, "CreatePlacedResource heap", heap, k_heap, false)
+            let parsed: Option<trace_format.ResourceDesc> = match (try trace_format.read_pod_prefix<trace_format.ResourceDesc>(desc)) {
+                .Ok(d) => .Some(d)
+                .Err(e) => {
+                    warn.push(i, "CreatePlacedResource: ${e.message()}")
+                    .None
+                }
+            }
+            track_create(mut objs, mut warn, i, resource, .Resource, .Resource { desc: parsed, gpu_va })
+        }
+        .CreateRootSignature { device, root_signature, .. } => {
+            track_device(objs, mut warn, i, name, device)
+            track_create(mut objs, mut warn, i, root_signature, .RootSignature, .None)
+        }
+        .CreateGraphicsPipelineState { device, pso, desc } => {
+            track_device(objs, mut warn, i, name, device)
+            track_expect(objs, mut warn, i, "CreateGraphicsPipelineState root signature", desc.root_signature, k_rs, true)
+            track_create(mut objs, mut warn, i, pso, .GraphicsPso, .None)
+        }
+        .CreateMeshPipelineState { device, pso, desc, .. } => {
+            track_device(objs, mut warn, i, name, device)
+            track_expect(objs, mut warn, i, "CreateMeshPipelineState root signature", desc.root_signature, k_rs, true)
+            track_create(mut objs, mut warn, i, pso, .MeshPso, .None)
+        }
+        .CreateComputePipelineState { device, pso, root_signature, .. } => {
+            track_device(objs, mut warn, i, name, device)
+            track_expect(objs, mut warn, i, "CreateComputePipelineState root signature", root_signature, k_rs, true)
+            track_create(mut objs, mut warn, i, pso, .ComputePso, .None)
+        }
+        .CreateStateObject { device, state_object, .. } => {
+            track_device(objs, mut warn, i, name, device)
+            track_create(mut objs, mut warn, i, state_object, .StateObject, .None)
+        }
+        .AddToStateObject { device, state_object, base, .. } => {
+            track_device(objs, mut warn, i, name, device)
+            track_expect(objs, mut warn, i, "AddToStateObject base", base, k_so, false)
+            track_create(mut objs, mut warn, i, state_object, .StateObject, .None)
+        }
+        .CreateCommandSignature { device, signature, root_signature, .. } => {
+            track_device(objs, mut warn, i, name, device)
+            track_expect(objs, mut warn, i, "CreateCommandSignature root signature", root_signature, k_rs, true)
+            track_create(mut objs, mut warn, i, signature, .CommandSignature, .None)
+        }
+        .CreateFence { device, fence, .. } => {
+            track_device(objs, mut warn, i, name, device)
+            track_create(mut objs, mut warn, i, fence, .Fence, .None)
+        }
+        .CreateQueryHeap { device, heap, .. } => {
+            track_device(objs, mut warn, i, name, device)
+            track_create(mut objs, mut warn, i, heap, .QueryHeap, .None)
+        }
+        .Release { object } => {
+            if !objs.live.contains(object) {
+                let why = if objs.released.contains(object) { "released twice" } else { "unknown id" }
+                warn.push(i, "Release ${fmt_hex(object)}: $why")
+            }
+        }
+        .CreateShaderResourceView { resource, .. }
+            | .CreateRenderTargetView { resource, .. }
+            | .CreateDepthStencilView { resource, .. } => {
+            track_resource(objs, mut warn, i, name, resource, true)
+        }
+        .CreateUnorderedAccessView { resource, counter, .. } => {
+            track_resource(objs, mut warn, i, name, resource, true)
+            track_resource(objs, mut warn, i, "CreateUnorderedAccessView counter", counter, true)
+        }
+        .CreateConstantBufferView { .. }
+            | .CreateSampler { .. }
+            | .CopyDescriptorsSimple { .. }
+            | .CopyDescriptors { .. }
+            | .FrameEnd { .. } => {}
+        .WriteResource { resource, .. } => track_resource(objs, mut warn, i, name, resource, false)
+        .Reset { list, allocator, pso } => {
+            track_expect(objs, mut warn, i, name, list, k_list, false)
+            track_expect(objs, mut warn, i, "Reset allocator", allocator, k_alloc, false)
+            track_pso_expect(objs, mut warn, i, "Reset PSO", pso, true)
+            if objs.lists.index_of_opt(list) is .Some(slot) {
+                let vals = objs.lists.values_view_mut()
+                if vals[slot].open {
+                    warn.push(i, "Reset: command list ${fmt_hex(list)} is still open")
+                }
+                vals[slot] = ListState { open: true, pso, graphics_root_signature: 0, compute_root_signature: 0, commands: 0 }
+            }
+        }
+        .Close { list } => {
+            track_expect(objs, mut warn, i, name, list, k_list, false)
+            if objs.lists.index_of_opt(list) is .Some(slot) {
+                let vals = objs.lists.values_view_mut()
+                if !vals[slot].open {
+                    warn.push(i, "Close: command list ${fmt_hex(list)} is already closed")
+                }
+                vals[slot].open = false
+            }
+        }
+        .ClearState { list, pso } => {
+            track_pso_expect(objs, mut warn, i, "ClearState PSO", pso, true)
+            if track_command(mut objs, mut warn, i, name, list) is .Some(_) {
+                if objs.lists.index_of_opt(list) is .Some(slot) {
+                    let vals = objs.lists.values_view_mut()
+                    vals[slot].pso = pso
+                    vals[slot].graphics_root_signature = 0
+                    vals[slot].compute_root_signature = 0
+                }
+            }
+        }
+        .SetPredication { list, buffer, aligned_offset, operation } => {
+            let _ = track_command(mut objs, mut warn, i, name, list)
+            track_resource(objs, mut warn, i, "SetPredication buffer", buffer, true)
+            if buffer != 0 && (aligned_offset & 7) != 0 {
+                warn.push(i, "SetPredication: offset ${fmt_hex(aligned_offset)} is not 8-byte aligned")
+            }
+            if operation > 1u32 {
+                warn.push(i, "SetPredication: unknown operation $operation")
+            }
+        }
+        .SetPipelineState { list, pso } => {
+            track_pso_expect(objs, mut warn, i, "SetPipelineState PSO", pso, false)
+            if track_command(mut objs, mut warn, i, name, list) is .Some(_) {
+                if objs.lists.index_of_opt(list) is .Some(slot) {
+                    let vals = objs.lists.values_view_mut()
+                    vals[slot].pso = pso
+                }
+            }
+        }
+        .SetPipelineState1 { list, state_object } => {
+            track_expect(objs, mut warn, i, "SetPipelineState1 state_object", state_object, k_so, false)
+            if track_command(mut objs, mut warn, i, name, list) is .Some(_) {
+                if objs.lists.index_of_opt(list) is .Some(slot) {
+                    let vals = objs.lists.values_view_mut()
+                    vals[slot].pso = state_object
+                }
+            }
+        }
+        .SetGraphicsRootSignature { list, root_signature } => {
+            track_expect(objs, mut warn, i, name, root_signature, k_rs, true)
+            if track_command(mut objs, mut warn, i, name, list) is .Some(_) {
+                if objs.lists.index_of_opt(list) is .Some(slot) {
+                    let vals = objs.lists.values_view_mut()
+                    vals[slot].graphics_root_signature = root_signature
+                }
+            }
+        }
+        .SetComputeRootSignature { list, root_signature } => {
+            track_expect(objs, mut warn, i, name, root_signature, k_rs, true)
+            if track_command(mut objs, mut warn, i, name, list) is .Some(_) {
+                if objs.lists.index_of_opt(list) is .Some(slot) {
+                    let vals = objs.lists.values_view_mut()
+                    vals[slot].compute_root_signature = root_signature
+                }
+            }
+        }
+        .SetDescriptorHeaps { list, heaps } => {
+            let _ = track_command(mut objs, mut warn, i, name, list)
+            for idx in 0u64..heaps.len() {
+                if heaps.get(idx) is .Some(h) {
+                    track_expect(objs, mut warn, i, "SetDescriptorHeaps heap", h, k_dheap, false)
+                }
+            }
+        }
+        .DrawInstanced { list, .. } | .DrawIndexedInstanced { list, .. } => track_draw(mut objs, mut warn, i, name, list, .GraphicsPso)
+        .Dispatch { list, .. } => track_draw(mut objs, mut warn, i, name, list, .ComputePso)
+        .DispatchMesh { list, .. } => track_draw(mut objs, mut warn, i, name, list, .MeshPso)
+        .DispatchRays { list, desc, .. } => {
+            track_draw(mut objs, mut warn, i, name, list, .StateObject)
+            if desc.len() != DISPATCH_RAYS_DESC_SIZE {
+                warn.push(i, "DispatchRays: ${desc.len()}-byte desc (expected $DISPATCH_RAYS_DESC_SIZE)")
+            }
+        }
+        .ExecuteIndirect { list, signature, args, count, .. } => {
+            let _ = track_command(mut objs, mut warn, i, name, list)
+            track_expect(objs, mut warn, i, "ExecuteIndirect signature", signature, k_csig, false)
+            track_resource(objs, mut warn, i, "ExecuteIndirect arguments", args, false)
+            track_resource(objs, mut warn, i, "ExecuteIndirect count buffer", count, true)
+        }
+        .ResourceBarrier { list, barriers } => {
+            let _ = track_command(mut objs, mut warn, i, name, list)
+            if barriers.len() % d3d12_types.RESOURCE_BARRIER_SIZE != 0 {
+                warn.push(i, "ResourceBarrier: ${barriers.len()}-byte barriers blob (not a multiple of ${d3d12_types.RESOURCE_BARRIER_SIZE})")
+            }
+        }
+        .SetRootDescriptorTable { list, .. }
+            | .SetRoot32BitConstants { list, .. }
+            | .SetRootView { list, .. }
+            | .IASetPrimitiveTopology { list, .. }
+            | .IASetVertexBuffers { list, .. }
+            | .IASetIndexBuffer { list, .. }
+            | .RSSetViewports { list, .. }
+            | .RSSetScissorRects { list, .. }
+            | .OMSetRenderTargets { list, .. }
+            | .OMSetBlendFactor { list, .. }
+            | .OMSetStencilRef { list, .. }
+            | .OMSetFrontAndBackStencilRef { list, .. }
+            | .OMSetDepthBounds { list, .. }
+            | .Marker { list, .. } => {
+            let _ = track_command(mut objs, mut warn, i, name, list)
+        }
+        .ClearRenderTargetView { list, rects, .. } | .ClearDepthStencilView { list, rects, .. } => {
+            let _ = track_command(mut objs, mut warn, i, name, list)
+            check_rects_blob(mut warn, i, name, rects)
+        }
+        .ClearUnorderedAccessViewUint { list, resource, rects, .. }
+            | .ClearUnorderedAccessViewFloat { list, resource, rects, .. } => {
+            let _ = track_command(mut objs, mut warn, i, name, list)
+            track_resource(objs, mut warn, i, name, resource, false)
+            check_rects_blob(mut warn, i, name, rects)
+        }
+        .DiscardResource { list, resource, .. } => {
+            let _ = track_command(mut objs, mut warn, i, name, list)
+            track_resource(objs, mut warn, i, name, resource, false)
+        }
+        .BuildRaytracingAccelerationStructure { list, dest, inputs_type, num_descs, geometries, postbuild, .. } => {
+            let _ = track_command(mut objs, mut warn, i, name, list)
+            if dest == 0 {
+                warn.push(i, "BuildRaytracingAccelerationStructure: null dest")
+            }
+            if inputs_type == RT_INPUTS_TYPE_BOTTOM_LEVEL {
+                match (try port_bytes.checked_mul_u64(num_descs.to_u64(), RT_GEOMETRY_DESC_SIZE)) {
+                    .Ok(expected) => {
+                        if geometries.len() != expected {
+                            warn.push(i, "BuildRaytracingAccelerationStructure: ${geometries.len()} geometry bytes for $num_descs descs")
+                        }
+                    }
+                    .Err(_) => warn.push(i, "BuildRaytracingAccelerationStructure: num_descs $num_descs overflows geometry byte length")
+                }
+            }
+            if postbuild.len() % RT_POSTBUILD_INFO_DESC_SIZE != 0 {
+                warn.push(i, "BuildRaytracingAccelerationStructure: ${postbuild.len()}-byte postbuild blob")
+            }
+        }
+        .EmitRaytracingAccelerationStructurePostbuildInfo { list, dest_buffer, sources, .. } => {
+            let _ = track_command(mut objs, mut warn, i, name, list)
+            if dest_buffer == 0 && !sources.is_empty() {
+                warn.push(i, "EmitRaytracingAccelerationStructurePostbuildInfo: null dest_buffer")
+            }
+        }
+        .CopyRaytracingAccelerationStructure { list, dest, source, .. } => {
+            let _ = track_command(mut objs, mut warn, i, name, list)
+            if dest == 0 || source == 0 {
+                warn.push(i, "CopyRaytracingAccelerationStructure: null dest or source")
+            }
+        }
+        .CopyBufferRegion { list, dst, src, .. }
+            | .CopyResource { list, dst, src }
+            | .ResolveSubresource { list, dst, src, .. } => {
+            let _ = track_command(mut objs, mut warn, i, name, list)
+            track_resource(objs, mut warn, i, "$name dst", dst, false)
+            track_resource(objs, mut warn, i, "$name src", src, false)
+        }
+        .CopyTextureRegion { list, dst, src, .. } => {
+            let _ = track_command(mut objs, mut warn, i, name, list)
+            match (try port_bytes.read_u64_le(dst, 0)) {
+                .Ok(id) => track_resource(objs, mut warn, i, "CopyTextureRegion dst", id, false)
+                .Err(_) => warn.push(i, "CopyTextureRegion dst: ${dst.len()}-byte copy location")
+            }
+            match (try port_bytes.read_u64_le(src, 0)) {
+                .Ok(id) => track_resource(objs, mut warn, i, "CopyTextureRegion src", id, false)
+                .Err(_) => warn.push(i, "CopyTextureRegion src: ${src.len()}-byte copy location")
+            }
+        }
+        .BeginQuery { list, heap, .. } | .EndQuery { list, heap, .. } => {
+            let _ = track_command(mut objs, mut warn, i, name, list)
+            track_expect(objs, mut warn, i, name, heap, k_qheap, false)
+        }
+        .ResolveQueryData { list, heap, dst, .. } => {
+            let _ = track_command(mut objs, mut warn, i, name, list)
+            track_expect(objs, mut warn, i, "ResolveQueryData heap", heap, k_qheap, false)
+            track_resource(objs, mut warn, i, "ResolveQueryData dst", dst, false)
+        }
+        .ExecuteCommandLists { queue, lists } => {
+            track_expect(objs, mut warn, i, name, queue, k_queue, false)
+            for idx in 0u64..lists.len() {
+                if lists.get(idx) is .Some(l) {
+                    track_expect(objs, mut warn, i, "ExecuteCommandLists list", l, k_list, false)
+                    if objs.lists.lookup(l) is .Some(st) && st.open {
+                        warn.push(i, "ExecuteCommandLists: command list ${fmt_hex(l)} was not closed")
+                    }
+                }
+            }
+        }
+        .QueueSignal { queue, fence, .. } | .QueueWait { queue, fence, .. } => {
+            track_expect(objs, mut warn, i, name, queue, k_queue, false)
+            track_expect(objs, mut warn, i, name, fence, k_fence, false)
+        }
+        .FenceSignal { fence, .. } => track_expect(objs, mut warn, i, name, fence, k_fence, false)
+        .CreateSwapChain { queue, swapchain, .. } => {
+            track_expect(objs, mut warn, i, name, queue, k_queue, false)
+            track_create(mut objs, mut warn, i, swapchain, .SwapChain, .None)
+        }
+        .GetSwapChainBuffer { swapchain, index, resource } => {
+            track_expect(objs, mut warn, i, name, swapchain, k_sc, false)
+            track_create(mut objs, mut warn, i, resource, .Resource, .SwapChainBuffer { swapchain, index })
+        }
+        .ResizeBuffers { swapchain, .. } | .Present { swapchain, .. } => {
+            track_expect(objs, mut warn, i, name, swapchain, k_sc, false)
+        }
+    }
+}
+
+priv fn track_after(mut objs: Objects, rec: trace_format.Record) {
+    if rec.call is .Release { object } {
+        if objs.live.remove(object) is .Some(_) {
+            let _ = objs.released.insert(object)
+            let _ = objs.lists.remove(object)
+            objs.released_total += 1
+        }
+    }
+}

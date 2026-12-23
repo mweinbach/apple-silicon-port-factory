@@ -1,0 +1,751 @@
+/// Unit and `MemFs`-backed CLI integration tests for Tier-1 `d3d12-replay`.
+namespace d3d12_replay
+
+// ---- synthetic D3D12 POD & barrier builders ----------------------------------------------------
+
+priv fn mk_resource_desc(
+    dimension: u32,
+    width: u64,
+    height: u32,
+    depth_or_array: u16,
+    mips: u16,
+    format: u32,
+    flags: u32,
+) -> Vec<u8> fails { port_bytes.BytesError } {
+    let b = std.bytes.Bytes.zeroed(trace_format.RESOURCE_DESC_SIZE)
+    let s = b.slice_mut(0, trace_format.RESOURCE_DESC_SIZE)
+    port_bytes.write_u32_le(mut s, 0, dimension)?
+    port_bytes.write_u64_le(mut s, 16, width)?
+    port_bytes.write_u32_le(mut s, 24, height)?
+    port_bytes.write_u16_le(mut s, 28, depth_or_array)?
+    port_bytes.write_u16_le(mut s, 30, mips)?
+    port_bytes.write_u32_le(mut s, 32, format)?
+    port_bytes.write_u32_le(mut s, 36, 1u32)?
+    port_bytes.write_u32_le(mut s, 48, flags)?
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mk_desc_heap_desc(heap_type: u32, num_descs: u32, flags: u32) -> Vec<u8> fails { port_bytes.BytesError } {
+    let b = std.bytes.Bytes.zeroed(trace_format.DESCRIPTOR_HEAP_DESC_SIZE)
+    let s = b.slice_mut(0, trace_format.DESCRIPTOR_HEAP_DESC_SIZE)
+    port_bytes.write_u32_le(mut s, 0, heap_type)?
+    port_bytes.write_u32_le(mut s, 4, num_descs)?
+    port_bytes.write_u32_le(mut s, 8, flags)?
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mk_transition(res: u64, sub: u32, s0: u32, s1: u32, flags: u32) -> Vec<u8> fails { port_bytes.BytesError } {
+    let b = std.bytes.Bytes.zeroed(d3d12_types.RESOURCE_BARRIER_SIZE)
+    let s = b.slice_mut(0, d3d12_types.RESOURCE_BARRIER_SIZE)
+    port_bytes.write_u32_le(mut s, 0, 0u32)?
+    port_bytes.write_u32_le(mut s, 4, flags)?
+    port_bytes.write_u64_le(mut s, 8, res)?
+    port_bytes.write_u32_le(mut s, 16, sub)?
+    port_bytes.write_u32_le(mut s, 20, s0)?
+    port_bytes.write_u32_le(mut s, 24, s1)?
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mk_aliasing(before: u64, after: u64) -> Vec<u8> fails { port_bytes.BytesError } {
+    let b = std.bytes.Bytes.zeroed(d3d12_types.RESOURCE_BARRIER_SIZE)
+    let s = b.slice_mut(0, d3d12_types.RESOURCE_BARRIER_SIZE)
+    port_bytes.write_u32_le(mut s, 0, 1u32)?
+    port_bytes.write_u64_le(mut s, 8, before)?
+    port_bytes.write_u64_le(mut s, 16, after)?
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mk_uav_barrier(res: u64) -> Vec<u8> fails { port_bytes.BytesError } {
+    let b = std.bytes.Bytes.zeroed(d3d12_types.RESOURCE_BARRIER_SIZE)
+    let s = b.slice_mut(0, d3d12_types.RESOURCE_BARRIER_SIZE)
+    port_bytes.write_u32_le(mut s, 0, 2u32)?
+    port_bytes.write_u64_le(mut s, 8, res)?
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn concat_vecs(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(a.len() + b.len())
+    out.push_bytes(a)
+    out.push_bytes(b)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn mk_pattern(len: u64, seed: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len {
+        out.push_byte((((i + seed) * 13) & 0xFF).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn mk_u64s(vals: [u64]) -> Vec<u8> {
+    trace_format.U64s.encode_slice(vals)
+}
+
+priv fn mk_u32s(vals: [u32]) -> Vec<u8> {
+    trace_format.U32s.encode_slice(vals)
+}
+
+priv fn mk_zeros(len: u64) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(len))
+}
+
+priv fn mk_copy_loc(res: u64) -> Vec<u8> fails { port_bytes.BytesError } {
+    let b = std.bytes.Bytes.zeroed(48)
+    let s = b.slice_mut(0, 48)
+    port_bytes.write_u64_le(mut s, 0, res)?
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn parse_strict_json(text: str) -> std.json.Doc fails { std.json.Bad } {
+    let opts = std.json.ParseOptions {
+        max_depth: std.json.MAX_DEPTH,
+        surrogates: .Reject,
+    }
+    std.json.Doc.parse_with(text, opts)?
+}
+
+priv fn find_finding(rep: TraceAuditReport, id: str) -> Option<view AuditFinding> from { rep } {
+    for i in 0u64..rep.findings.len() {
+        if rep.findings[i].id == id {
+            return rep.findings.get_view(i)
+        }
+    }
+    .None
+}
+
+priv fn has_finding(rep: TraceAuditReport, id: str) -> bool {
+    find_finding(rep, id) is .Some(_)
+}
+
+priv fn finding_count(rep: TraceAuditReport, id: str) -> u64 {
+    if find_finding(rep, id) is .Some(f) { f.count } else { 0 }
+}
+
+/// Build a clean, valid synthetic trace with valid transitions (including a
+/// matched split barrier and `ALL_SUBRESOURCES`), a draw with an RTV, a closed
+/// command list, a query pair, a swap-chain present, and clean releases.
+priv fn build_clean_trace() -> Vec<u8> fails { trace_format.TraceError, port_bytes.BytesError } {
+    let w = trace_format.Writer.new()
+    let tex_desc = mk_resource_desc(d3d12_types.DIM_TEXTURE2D, 256, 256, 1, 2, 28, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET)?
+    let rtv_fmt_bytes = mk_u32s([28u32])
+    let rtv_fmts = trace_format.U32s.from_bytes(rtv_fmt_bytes.view_of())?
+    let blend = mk_zeros(trace_format.BLEND_DESC_SIZE)
+    let rast = mk_zeros(trace_format.RASTERIZER_DESC_SIZE)
+    let rast_buf = std.bytes.Bytes.with_capacity(trace_format.RASTERIZER_DESC_SIZE)
+    rast_buf.push_bytes(rast.view_of())
+    let rast_mut = rast_buf.slice_mut(0, trace_format.RASTERIZER_DESC_SIZE)
+    port_bytes.write_u32_le(mut rast_mut, 24, 1)?
+    let rast_bytes = std.bytes.Bytes.into_vec(move rast_buf)
+    let rtv_handles_bytes = mk_u64s([0x5000u64])
+    let rtv_handles = trace_format.U64s.from_bytes(rtv_handles_bytes.view_of())?
+    let exec_list_bytes = mk_u64s([0x13u64])
+    let exec_lists = trace_format.U64s.from_bytes(exec_list_bytes.view_of())?
+    let heap_desc = mk_desc_heap_desc(2, 4, 0)?
+    let hp: [u8; 4] = [1, 0, 0, 0]
+
+    // #0..#9: setup
+    w.write(trace_format.Call.CreateDevice { device: 0x10, feature_level: 0xC100 }, 0, 1000)?
+    w.write(trace_format.Call.CreateCommandQueue { device: 0x10, queue: 0x11, desc: hp }, 0, 2000)?
+    w.write(trace_format.Call.CreateCommandAllocator { device: 0x10, allocator: 0x12, list_type: 0 }, 0, 3000)?
+    w.write(trace_format.Call.CreateRootSignature { device: 0x10, root_signature: 0x14, blob: b"" }, 0, 4000)?
+    w.write(trace_format.Call.CreateGraphicsPipelineState {
+        device: 0x10
+        pso: 0x15
+        desc: trace_format.GraphicsPipeline {
+            root_signature: 0x14
+            vs: b""
+            ps: b""
+            ds: b""
+            hs: b""
+            gs: b""
+            stream_output: b""
+            blend: blend.view_of()
+            sample_mask: std.u32.MAX
+            rasterizer: rast_bytes.view_of()
+            raster_version: 0
+            depth_stencil: b""
+            depth_stencil_version: 0
+            input_layout: b""
+            ib_strip_cut_value: 0
+            primitive_topology_type: 3
+            rtv_formats: rtv_fmts
+            dsv_format: 0
+            sample_count: 1
+            sample_quality: 0
+            node_mask: 0
+            flags: 0
+        }
+    }, 0, 5000)?
+    w.write(trace_format.Call.CreateDescriptorHeap { device: 0x10, heap: 0x16, desc: heap_desc.view_of(), cpu_start: 0x5000, gpu_start: 0 }, 0, 6000)?
+    w.write(trace_format.Call.CreateCommittedResource {
+        device: 0x10
+        resource: 0x17
+        heap_properties: hp
+        heap_flags: 0
+        desc: tex_desc.view_of()
+        initial_state: 0 // COMMON
+        clear_value: .None
+        gpu_va: 0x10_0000
+    }, 0, 7000)?
+    w.write(trace_format.Call.CreateQueryHeap { device: 0x10, heap: 0x18, desc: b"" }, 0, 8000)?
+    w.write(trace_format.Call.CreateSwapChain { queue: 0x11, swapchain: 0x19, desc: b"" }, 0, 9000)?
+    w.write(trace_format.Call.GetSwapChainBuffer { swapchain: 0x19, index: 0, resource: 0x1A }, 0, 10000)?
+    // Retrieving the same swap-chain back buffer pointer twice must not warn.
+    w.write(trace_format.Call.GetSwapChainBuffer { swapchain: 0x19, index: 0, resource: 0x1A }, 0, 11000)?
+
+    // #11: create open command list
+    w.write(trace_format.Call.CreateCommandList { device: 0x10, list: 0x13, list_type: 0, allocator: 0x12, initial_pso: 0x15 }, 1, 12000)?
+    // #12: COMMON -> RENDER_TARGET on subresource 0
+    let b0 = mk_transition(0x17, 0, 0x0, 0x4, 0)?
+    w.write(trace_format.Call.ResourceBarrier { list: 0x13, barriers: b0.view_of() }, 1, 13000)?
+    // #13..#16: bind + query + draw
+    w.write(trace_format.Call.SetGraphicsRootSignature { list: 0x13, root_signature: 0x14 }, 1, 14000)?
+    w.write(trace_format.Call.OMSetRenderTargets { list: 0x13, rtvs: rtv_handles, dsv: 0 }, 1, 15000)?
+    w.write(trace_format.Call.BeginQuery { list: 0x13, heap: 0x18, query_type: 0, index: 0 }, 1, 16000)?
+    w.write(trace_format.Call.DrawInstanced { list: 0x13, vertex_count: 3, instance_count: 1, start_vertex: 0, start_instance: 0 }, 1, 17000)?
+    w.write(trace_format.Call.EndQuery { list: 0x13, heap: 0x18, query_type: 0, index: 0 }, 1, 18000)?
+    // #18..#19: matched split barrier on subresource 0: RENDER_TARGET -> COMMON
+    let sb = mk_transition(0x17, 0, 0x4, 0x0, 0x1)?
+    let se = mk_transition(0x17, 0, 0x4, 0x0, 0x2)?
+    w.write(trace_format.Call.ResourceBarrier { list: 0x13, barriers: sb.view_of() }, 1, 19000)?
+    w.write(trace_format.Call.ResourceBarrier { list: 0x13, barriers: se.view_of() }, 1, 20000)?
+    // #20: now both subresources are COMMON -> ALL_SUBRESOURCES -> PIXEL_SHADER_RESOURCE
+    let ba = mk_transition(0x17, 0xFFFF_FFFF, 0x0, 0x80, 0)?
+    w.write(trace_format.Call.ResourceBarrier { list: 0x13, barriers: ba.view_of() }, 1, 21000)?
+    // #21..#24: close, execute, present, frame end
+    w.write(trace_format.Call.Close { list: 0x13 }, 1, 22000)?
+    w.write(trace_format.Call.ExecuteCommandLists { queue: 0x11, lists: exec_lists }, 0, 23000)?
+    w.write(trace_format.Call.Present { swapchain: 0x19, sync_interval: 1, flags: 0 }, 0, 24000)?
+    w.write(trace_format.Call.FrameEnd { frame: 0 }, 0, 25000)?
+    // #25: release one resource
+    w.write(trace_format.Call.Release { object: 0x18 }, 0, 26000)?
+    w.into_vec()
+}
+
+// ---- custom ReplayBackend for decoupling test --------------------------------------------------
+
+@derive(Copy)
+priv struct RecordingBackend {
+    seen: u64
+    fail_finish: bool
+}
+
+impl ReplayBackend for RecordingBackend {
+    fn name(b: RecordingBackend) -> str {
+        let _ = b
+        "recording"
+    }
+
+    fn call(mut b: RecordingBackend, rec: trace_format.Record, objs: Objects) -> Handled fails { BackendError } {
+        b.seen += 1
+        let _ = objs
+        match rec.call {
+            .CreateDevice { .. } => .Done
+            .CreateCommandQueue { .. } => .Skipped
+            .CreateFence { .. } => .Unsupported
+            .QueueSignal { .. } => fail .Unsupported { reason: "fence signal stub" }
+            .Present { .. } => fail .Failed { message: "no drawable" }
+            _ => .Done
+        }
+    }
+
+    fn finish(mut b: RecordingBackend) fails { BackendError } {
+        if b.fail_finish {
+            fail .Failed { message: "flush failed" }
+        }
+    }
+}
+
+// ---- tests -------------------------------------------------------------------------------------
+
+test "mapped trace loads bytes and validates headers over MemFs" {
+    provide { std.sys.MemFs } {
+        let missing = try MappedTrace.open("/missing.trc")
+        assert missing is .Err(.Io { .. })
+
+        let bytes = build_clean_trace()?
+        let expected_len = bytes.len()
+        std.sys.Fs.write("/clean.trc", bytes)?
+
+        let loaded = MappedTrace.open("/clean.trc")?
+        assert loaded.len() == expected_len
+        assert !loaded.is_empty()
+        let reader = open_trace_reader(loaded)?
+        let first = reader.next()?
+        assert first is .Some(rec) && rec.index == 0
+
+        let validated = MappedTrace.open_validated("/clean.trc")?
+        assert validated.len() == expected_len
+
+        // Corrupt magic
+        let bad: Vec<u8> = [0xDE, 0xAD, 0xBE, 0xEF, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+        std.sys.Fs.write("/bad.trc", bad)?
+        let raw_bad = MappedTrace.open("/bad.trc")?
+        assert (try raw_bad.reader()) is .Err(.InvalidMagic)
+        assert (try MappedTrace.open_validated("/bad.trc")) is .Err(.Trace(.InvalidMagic))
+
+        // Unsupported version (99)
+        let ver_buf = std.bytes.Bytes.with_capacity(16)
+        ver_buf.push_bytes(trace_format.MAGIC)
+        port_bytes.append_u32_le(mut ver_buf, 99u32)
+        port_bytes.append_u32_le(mut ver_buf, 0u32)
+        std.sys.Fs.write("/v99.trc", std.bytes.Bytes.into_vec(move ver_buf))?
+        assert (try MappedTrace.open_validated("/v99.trc")) is .Err(.Trace(.UnsupportedVersion { found: 99, expected: 1 }))
+    }
+}
+
+test "clean trace passes audit and null replay with zero hazards" {
+    let data = build_clean_trace()?
+
+    let arep = audit_barriers(data.view_of(), .None)?
+    assert arep.records == 26
+    assert !arep.truncated
+    assert arep.decode_errors == 0
+    assert arep.barriers == 4
+    assert arep.resources_created == 1
+    assert arep.graphics_psos == 1
+    assert arep.findings.is_empty()
+    assert arep.format().contains("0 hazards found.")
+
+    // Verify strict RFC 8259 JSON encoding.
+    let doc = parse_strict_json(arep.to_json_pretty())?
+    let root = doc.root()
+    assert root.get("records") is .Some(n) && n.as_u64() == .Some(26)
+    assert root.get("truncated") is .Some(t) && t.as_bool() == .Some(false)
+    assert root.get("findings") is .Some(fs) && fs.is_array() && fs.len() == 0
+
+    let rrep = replay_with_kind(data.view_of(), .Null, ReplayOptions.default())?
+    assert rrep.backend == "null"
+    assert rrep.records == 26
+    assert rrep.frames == 1
+    assert rrep.done == 26
+    assert rrep.skipped_total() == 0
+    assert rrep.unsupported_total() == 0
+    assert rrep.failed.total == 0
+    assert rrep.warnings.total == 0
+    assert rrep.decode_errors.total == 0
+    assert !rrep.truncated
+    assert rrep.released == 1
+    assert rrep.created_total() == 11
+    let rtxt = rrep.format()
+    assert rtxt.contains("replay (null backend): 26 records, 1 frames")
+    assert rtxt.contains("handled 26, skipped 0, unsupported 0, failed 0")
+}
+
+test "audit flags barrier state mismatches, redundant barriers, split hazards, and unclosed lists" {
+    let w = trace_format.Writer.new()
+    let tex2d = mk_resource_desc(d3d12_types.DIM_TEXTURE2D, 64, 64, 1, 2, 28, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)?
+    w.write(trace_format.Call.CreateDevice { device: 1, feature_level: 0xC000 }, 0, 0)?
+    w.write(trace_format.Call.CreateCommandQueue { device: 1, queue: 2, desc: b"" }, 0, 1)?
+    w.write(trace_format.Call.CreateCommandAllocator { device: 1, allocator: 3, list_type: 0 }, 0, 2)?
+    w.write(trace_format.Call.CreateCommittedResource {
+        device: 1
+        resource: 100
+        heap_properties: b""
+        heap_flags: 0
+        desc: tex2d.view_of()
+        initial_state: 0 // COMMON
+        clear_value: .None
+        gpu_va: 0x1000
+    }, 0, 3)?
+    // Closed command list (CreateCommandList1: allocator == 0) must NOT be flagged as unclosed.
+    w.write(trace_format.Call.CreateCommandList { device: 1, list: 11, list_type: 0, allocator: 0, initial_pso: 0 }, 0, 4)?
+    // Open command list (never closed).
+    w.write(trace_format.Call.CreateCommandList { device: 1, list: 10, list_type: 0, allocator: 3, initial_pso: 0 }, 0, 5)?
+
+    // Invalid before-state: resource is COMMON (0), barrier claims RENDER_TARGET (4) -> SRV (0x80)
+    let bad_before = mk_transition(100, 0, 0x4, 0x80, 0)?
+    w.write(trace_format.Call.ResourceBarrier { list: 10, barriers: bad_before.view_of() }, 0, 6)?
+    // Subresource 0 is now SRV (0x80), subresource 1 is still COMMON (0) -> ALL_SUBRESOURCES SRV -> COMMON mismatches sub 1.
+    let bad_all = mk_transition(100, 0xFFFF_FFFF, 0x80, 0x0, 0)?
+    w.write(trace_format.Call.ResourceBarrier { list: 10, barriers: bad_all.view_of() }, 0, 7)?
+    // Now both are COMMON; subresource 5 is out of bounds (count = 2).
+    let oob = mk_transition(100, 5, 0x0, 0x8, 0)?
+    w.write(trace_format.Call.ResourceBarrier { list: 10, barriers: oob.view_of() }, 0, 8)?
+    // Redundant transition + UAV->UAV + invalid before-state (COMMON != UAV) + duplicate in batch.
+    let uav_self = mk_transition(100, 0, 0x8, 0x8, 0)?
+    let dup_batch = concat_vecs(uav_self.view_of(), uav_self.view_of())
+    w.write(trace_format.Call.ResourceBarrier { list: 10, barriers: dup_batch.view_of() }, 0, 9)?
+    // Both BEGIN_ONLY and END_ONLY set simultaneously.
+    let bad_flags = mk_transition(100, 0, 0x8, 0x0, 0x3)?
+    w.write(trace_format.Call.ResourceBarrier { list: 10, barriers: bad_flags.view_of() }, 0, 10)?
+    // Split begin + mismatched end on subresource 1.
+    let sb = mk_transition(100, 1, 0x0, 0x8, 0x1)?
+    let se_bad = mk_transition(100, 1, 0x0, 0x80, 0x2)?
+    w.write(trace_format.Call.ResourceBarrier { list: 10, barriers: sb.view_of() }, 0, 11)?
+    w.write(trace_format.Call.ResourceBarrier { list: 10, barriers: se_bad.view_of() }, 0, 12)?
+    // Unmatched split end.
+    let se_orphan = mk_transition(100, 0, 0x8, 0x0, 0x2)?
+    w.write(trace_format.Call.ResourceBarrier { list: 10, barriers: se_orphan.view_of() }, 0, 13)?
+    // Unmatched split begin left open at end of trace.
+    let sb_orphan = mk_transition(100, 0, 0x0, 0x4, 0x1)?
+    w.write(trace_format.Call.ResourceBarrier { list: 10, barriers: sb_orphan.view_of() }, 0, 14)?
+    // Truncated barrier payload (35 bytes) containing 1 unknown barrier type (99) + 3 trailing bytes.
+    let bad_ty = std.bytes.Bytes.zeroed(35)
+    let bad_ty_s = bad_ty.slice_mut(0, 35)
+    port_bytes.write_u32_le(mut bad_ty_s, 0, 99u32)?
+    let bad_ty_vec = std.bytes.Bytes.into_vec(move bad_ty)
+    w.write(trace_format.Call.ResourceBarrier { list: 10, barriers: bad_ty_vec.view_of() }, 0, 15)?
+    // Execute open command list 10 -> unclosed_command_list_on_execute + unclosed_command_list at EOF.
+    let exec_bytes = mk_u64s([10u64])
+    let exec_u64s = trace_format.U64s.from_bytes(exec_bytes.view_of())?
+    w.write(trace_format.Call.ExecuteCommandLists { queue: 2, lists: exec_u64s }, 0, 16)?
+
+    let data = w.into_vec()
+    let rep = audit_barriers(data.view_of(), .None)?
+    assert has_finding(rep, "invalid_transition_before_state")
+    assert finding_count(rep, "redundant_transition") == 2
+    assert finding_count(rep, "uav_to_uav_transition") == 2
+    assert finding_count(rep, "duplicate_batch_barrier") == 1
+    assert finding_count(rep, "barrier_subresource_out_of_bounds") == 1
+    assert finding_count(rep, "invalid_split_barrier_flags") == 1
+    assert finding_count(rep, "split_barrier_state_mismatch") == 1
+    assert finding_count(rep, "unmatched_split_end") == 1
+    assert finding_count(rep, "unmatched_split_begin") == 1
+    assert finding_count(rep, "truncated_barrier_payload") == 1
+    assert finding_count(rep, "unknown_barrier_type") == 1
+    assert finding_count(rep, "unclosed_command_list_on_execute") == 1
+    assert finding_count(rep, "unclosed_command_list") == 1
+    if find_finding(rep, "unclosed_command_list") is .Some(f) {
+        assert f.samples[0].contains("0xa")
+        assert !f.samples[0].contains("0xb")
+    }
+    // Verify state string formatter.
+    assert format_resource_state(0x0) == "COMMON (0x0)"
+    assert format_resource_state(0xAC3) == "GENERIC_READ (0xac3)"
+    assert format_resource_state(0x4) == "RENDER_TARGET (0x4)"
+    assert format_resource_state(0x8000_0000).contains("0x80000000")
+}
+
+test "audit flags UAV, aliasing, resource, view, PSO hazards and escapes marker JSON" {
+    let w = trace_format.Writer.new()
+    let desc3d = mk_resource_desc(d3d12_types.DIM_TEXTURE3D, 160, 90, 64, 1, 39, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | d3d12_types.RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)?
+    let desc_buf = mk_resource_desc(d3d12_types.DIM_BUFFER, 4096, 1, 1, 1, 0, 0)?
+    let uav_desc_b = std.bytes.Bytes.zeroed(24)
+    let uav_s = uav_desc_b.slice_mut(0, 24)
+    port_bytes.write_u32_le(mut uav_s, 4, 5u32)?
+    port_bytes.write_u32_le(mut uav_s, 16, std.u32.MAX)?
+    let uav_desc = std.bytes.Bytes.into_vec(move uav_desc_b)
+
+    w.write(trace_format.Call.CreateCommittedResource {
+        device: 1, resource: 100, heap_properties: b"", heap_flags: 0,
+        desc: desc3d.view_of(), initial_state: 0, clear_value: .None, gpu_va: 0x1000
+    }, 0, 0)?
+    w.write(trace_format.Call.CreateHeap { device: 1, heap: 50, desc: b"" }, 0, 1)?
+    w.write(trace_format.Call.CreatePlacedResource {
+        device: 1, resource: 101, heap: 50, offset: 0,
+        desc: desc_buf.view_of(), initial_state: 0, clear_value: .None, gpu_va: 0x2000
+    }, 0, 2)?
+    w.write(trace_format.Call.CreatePlacedResource {
+        device: 1, resource: 102, heap: 50, offset: 1024,
+        desc: desc_buf.view_of(), initial_state: 0, clear_value: .None, gpu_va: 0x2400
+    }, 0, 3)?
+    w.write(trace_format.Call.CreateUnorderedAccessView {
+        resource: 100, counter: 0, desc: .Some(uav_desc.view_of()), dest: 0x3000
+    }, 0, 4)?
+    // PSO with integer RT blend, dual-source blend, logic op, 40-byte RasterizerDesc2 DepthClipEnable=0, partial MSAA mask, GS.
+    let blend_b = std.bytes.Bytes.zeroed(trace_format.BLEND_DESC_SIZE)
+    let bs = blend_b.slice_mut(0, trace_format.BLEND_DESC_SIZE)
+    port_bytes.write_u32_le(mut bs, 8, 1)?   // RT0 BlendEnable
+    port_bytes.write_u32_le(mut bs, 12, 1)?  // RT0 LogicOpEnable
+    port_bytes.write_u32_le(mut bs, 16, 16)? // SRC1_COLOR
+    let blend_vec = std.bytes.Bytes.into_vec(move blend_b)
+    let rast2_vec = mk_zeros(trace_format.RASTERIZER_DESC2_SIZE) // DepthClipEnable == 0 at offset 24
+    let rtv_b = mk_u32s([30u32]) // R8G8B8A8_UINT
+    let rtvs = trace_format.U32s.from_bytes(rtv_b.view_of())?
+    let gs_stub: [u8; 4] = [1, 2, 3, 4]
+    w.write(trace_format.Call.CreateGraphicsPipelineState {
+        device: 1, pso: 60
+        desc: trace_format.GraphicsPipeline {
+            root_signature: 0, vs: b"", ps: b"", ds: b"", hs: b"", gs: gs_stub,
+            stream_output: b"", blend: blend_vec.view_of(), sample_mask: 0x3,
+            rasterizer: rast2_vec.view_of(), raster_version: 2,
+            depth_stencil: b"", depth_stencil_version: 0, input_layout: b"",
+            ib_strip_cut_value: 0, primitive_topology_type: 3, rtv_formats: rtvs,
+            dsv_format: 0, sample_count: 4, sample_quality: 0, node_mask: 0, flags: 0
+        }
+    }, 0, 5)?
+    w.write(trace_format.Call.CreateCommandList { device: 1, list: 10, list_type: 0, allocator: 2, initial_pso: 60 }, 0, 6)?
+    // Marker with quote, backslash, and newline to test strict RFC 8259 JSON escaping.
+    w.write(trace_format.Call.Marker { list: 10, kind: 0, text: "pass \"A\"\\n\nline" }, 0, 7)?
+    w.write(trace_format.Call.ClearUnorderedAccessViewFloat {
+        list: 10, gpu_handle: 1, cpu_handle: 2, resource: 100, values: [0.0, 0.0, 0.0, 0.0], rects: b""
+    }, 0, 8)?
+    w.write(trace_format.Call.SetRootView { list: 10, compute: true, param: 0, kind: 2, gpu_va: 0x9000 }, 0, 9)?
+    w.write(trace_format.Call.Dispatch { list: 10, x: 1, y: 1, z: 1 }, 0, 10)?
+    w.write(trace_format.Call.Dispatch { list: 10, x: 1, y: 1, z: 1 }, 0, 11)?
+    // Global UAV barrier clears dispatch hazard.
+    let guav = mk_uav_barrier(0)?
+    w.write(trace_format.Call.ResourceBarrier { list: 10, barriers: guav.view_of() }, 0, 12)?
+    w.write(trace_format.Call.Dispatch { list: 10, x: 0, y: 1, z: 1 }, 0, 13)?
+    // BLAS build -> DispatchRays without UAV barrier.
+    w.write(trace_format.Call.BuildRaytracingAccelerationStructure {
+        list: 10, dest: 0x8000, source: 0, scratch: 0x8100, inputs_type: 1, flags: 0,
+        num_descs: 0, descs_layout: 0, instances_va: 0, geometries: b"", postbuild: b""
+    }, 0, 14)?
+    let rays104 = mk_zeros(104)
+    w.write(trace_format.Call.DispatchRays { list: 10, width: 8, height: 8, depth: 1, desc: rays104.view_of() }, 0, 15)?
+    // Unclosed query on close.
+    w.write(trace_format.Call.BeginQuery { list: 10, heap: 70, query_type: 0, index: 3 }, 0, 16)?
+    w.write(trace_format.Call.Close { list: 10 }, 0, 17)?
+
+    let data = w.into_vec()
+    let rep = audit_barriers(data.view_of(), .None)?
+    assert has_finding(rep, "res_typeless_uav")
+    assert has_finding(rep, "res_tex3d_uav")
+    assert has_finding(rep, "res_simultaneous_access_texture")
+    assert has_finding(rep, "placed_overlap_without_aliasing_barrier")
+    assert has_finding(rep, "view_tex2darray_max_size")
+    assert has_finding(rep, "pso_integer_rt_blend")
+    assert has_finding(rep, "pso_dual_source_blend")
+    assert has_finding(rep, "pso_logic_op")
+    assert has_finding(rep, "pso_depth_clip_disabled")
+    assert has_finding(rep, "pso_msaa_partial_sample_mask")
+    assert has_finding(rep, "pso_geometry_shader")
+    assert has_finding(rep, "uav_clear_then_dispatch_no_barrier")
+    assert finding_count(rep, "dispatch_pair_shared_root_uav_no_barrier") == 1
+    assert finding_count(rep, "consecutive_dispatch_no_barrier") == 1
+    assert finding_count(rep, "global_uav_barrier") == 1
+    assert finding_count(rep, "zero_sized_dispatch") == 1
+    assert finding_count(rep, "blas_build_then_dispatch_rays_no_uav_barrier") == 1
+    assert finding_count(rep, "unclosed_query_on_close") == 1
+    assert !has_finding(rep, "unclosed_command_list")
+
+    let json = rep.to_json_pretty()
+    let doc = parse_strict_json(json)?
+    let root = doc.root()
+    assert root.get("findings") is .Some(fs) && fs.len() >= 18
+
+    // Adding an aliasing barrier suppresses placed_overlap_without_aliasing_barrier.
+    let w2 = trace_format.Writer.new()
+    w2.write(trace_format.Call.CreatePlacedResource {
+        device: 1, resource: 101, heap: 50, offset: 0,
+        desc: desc_buf.view_of(), initial_state: 0, clear_value: .None, gpu_va: 0x2000
+    }, 0, 0)?
+    w2.write(trace_format.Call.CreatePlacedResource {
+        device: 1, resource: 102, heap: 50, offset: 1024,
+        desc: desc_buf.view_of(), initial_state: 0, clear_value: .None, gpu_va: 0x2400
+    }, 0, 1)?
+    let ab = mk_aliasing(101, 102)?
+    let ab_self = mk_aliasing(101, 101)?
+    let both = concat_vecs(ab.view_of(), ab_self.view_of())
+    w2.write(trace_format.Call.ResourceBarrier { list: 10, barriers: both.view_of() }, 0, 2)?
+    let rep2 = audit_barriers(w2.as_bytes(), .None)?
+    assert !has_finding(rep2, "placed_overlap_without_aliasing_barrier")
+    assert finding_count(rep2, "redundant_aliasing_barrier") == 1
+}
+
+test "replay returns Unsupported for raytracing BLAS/TLAS and enforces object validation" {
+    let w = trace_format.Writer.new()
+    let rays104 = mk_zeros(104)
+    let bad_rays = mk_zeros(12)
+    let bad_rects = mk_zeros(10)
+    let bad_loc = mk_zeros(4)
+    let good_loc = mk_copy_loc(0x20)?
+    let src_vas_b = mk_u64s([0x9000u64])
+    let src_vas = trace_format.U64s.from_bytes(src_vas_b.view_of())?
+    let res_desc = mk_resource_desc(d3d12_types.DIM_BUFFER, 256, 1, 1, 1, 0, 0)?
+
+    w.write(trace_format.Call.CreateDevice { device: 0x1, feature_level: 0xC100 }, 0, 0)?
+    w.write(trace_format.Call.CreateCommandAllocator { device: 0x2, allocator: 0x3, list_type: 0 }, 0, 1)? // unknown device
+    w.write(trace_format.Call.CreateCommandAllocator { device: 0x1, allocator: 0x3, list_type: 0 }, 0, 2)? // duplicate live id
+    w.write(trace_format.Call.CreateCommandList { device: 0x1, list: 0x4, list_type: 0, allocator: 0x3, initial_pso: 0 }, 0, 3)?
+    w.write(trace_format.Call.CreateStateObject { device: 0x1, state_object: 0x5, state_object_type: 3, num_subobjects: 1, num_exports: 1, num_hit_groups: 0 }, 0, 4)?
+    w.write(trace_format.Call.CreateRootSignature { device: 0x1, root_signature: 0x6, blob: b"" }, 0, 5)?
+    w.write(trace_format.Call.CreateCommittedResource {
+        device: 0x1, resource: 0x20, heap_properties: b"", heap_flags: 0,
+        desc: res_desc.view_of(), initial_state: 0, clear_value: .None, gpu_va: 0x2000
+    }, 0, 6)?
+    w.write(trace_format.Call.SetPipelineState1 { list: 0x4, state_object: 0x5 }, 0, 7)?
+    w.write(trace_format.Call.SetComputeRootSignature { list: 0x4, root_signature: 0x6 }, 0, 8)?
+    // 4 raytracing arms -> Handled.Unsupported on NullBackend
+    w.write(trace_format.Call.BuildRaytracingAccelerationStructure {
+        list: 0x4, dest: 0x9000, source: 0, scratch: 0xA000, inputs_type: 1, flags: 0,
+        num_descs: 1, descs_layout: 0, instances_va: 0, geometries: b"", postbuild: b"" // wrong geometry bytes
+    }, 0, 9)?
+    w.write(trace_format.Call.EmitRaytracingAccelerationStructurePostbuildInfo {
+        list: 0x4, dest_buffer: 0, info_type: 0, sources: src_vas // null dest_buffer
+    }, 0, 10)?
+    w.write(trace_format.Call.CopyRaytracingAccelerationStructure {
+        list: 0x4, dest: 0x9100, source: 0x9000, mode: 0
+    }, 0, 11)?
+    w.write(trace_format.Call.DispatchRays { list: 0x4, width: 1, height: 1, depth: 1, desc: rays104.view_of() }, 0, 12)?
+    w.write(trace_format.Call.DispatchRays { list: 0x4, width: 1, height: 1, depth: 1, desc: bad_rays.view_of() }, 0, 13)?
+    // Bad rects, unaligned predication, short copy location, close twice, double release.
+    w.write(trace_format.Call.ClearRenderTargetView { list: 0x4, rtv: 1, color: [0.0; 4], rects: bad_rects.view_of() }, 0, 14)?
+    w.write(trace_format.Call.SetPredication { list: 0x4, buffer: 0x20, aligned_offset: 3, operation: 9 }, 0, 15)?
+    w.write(trace_format.Call.CopyTextureRegion { list: 0x4, dst: bad_loc.view_of(), dst_x: 0, dst_y: 0, dst_z: 0, src: good_loc.view_of(), src_box: .None }, 0, 16)?
+    w.write(trace_format.Call.Close { list: 0x4 }, 0, 17)?
+    w.write(trace_format.Call.Close { list: 0x4 }, 0, 18)?
+    w.write(trace_format.Call.Release { object: 0x20 }, 0, 19)?
+    w.write(trace_format.Call.Release { object: 0x20 }, 0, 20)?
+
+    let data = w.into_vec()
+    let rep = replay_with_kind(data.view_of(), .Null, ReplayOptions { until: .None, max_messages: 3 })?
+    assert rep.records == 21
+    assert rep.unsupported_total() == 5
+    assert rep.unsupported.get_cloned("BuildRaytracingAccelerationStructure") == .Some(1)
+    assert rep.unsupported.get_cloned("EmitRaytracingAccelerationStructurePostbuildInfo") == .Some(1)
+    assert rep.unsupported.get_cloned("CopyRaytracingAccelerationStructure") == .Some(1)
+    assert rep.unsupported.get_cloned("DispatchRays") == .Some(2)
+    assert rep.done == 16
+    // max_messages = 3 caps retained items while counting all warnings.
+    assert rep.warnings.items.len() == 3
+    assert rep.warnings.total >= 10
+    assert rep.format().contains("more")
+
+    // --backend metal fails honestly with ReplayError.Unsupported.
+    assert (try replay_with_kind(data.view_of(), .Metal, ReplayOptions.default())) is .Err(.Unsupported { .. })
+}
+
+test "replay supports custom decoupled ReplayBackend" {
+    let w = trace_format.Writer.new()
+    w.write(trace_format.Call.CreateDevice { device: 1, feature_level: 0xC100 }, 0, 0)?
+    w.write(trace_format.Call.CreateCommandQueue { device: 1, queue: 2, desc: b"" }, 0, 1)?
+    w.write(trace_format.Call.CreateFence { device: 1, fence: 3, initial_value: 0, flags: 0 }, 0, 2)?
+    w.write(trace_format.Call.QueueSignal { queue: 2, fence: 3, value: 1 }, 0, 3)?
+    w.write(trace_format.Call.CreateSwapChain { queue: 2, swapchain: 4, desc: b"" }, 0, 4)?
+    w.write(trace_format.Call.Present { swapchain: 4, sync_interval: 0, flags: 0 }, 0, 5)?
+
+    let backend = RecordingBackend { seen: 0, fail_finish: true }
+    let rep = replay_trace(w.as_bytes(), mut backend, ReplayOptions.default())?
+    assert backend.seen == 6
+    assert rep.backend == "recording"
+    assert rep.done == 2
+    assert rep.skipped_total() == 1
+    assert rep.unsupported_total() == 2
+    assert rep.failed.total == 2 // Present + finish
+    assert rep.warnings.total == 1 // QueueSignal BackendError.Unsupported
+}
+
+test "torn tail, deduplicated blobs, decode error, and consistent until limits" {
+    let w = trace_format.Writer.new()
+    let big_blob = mk_pattern(1024, 7)
+    let buf_desc = mk_resource_desc(d3d12_types.DIM_BUFFER, 1024, 1, 1, 1, 0, 0)?
+    w.write(trace_format.Call.CreateDevice { device: 1, feature_level: 0xC100 }, 0, 10)?
+    w.write(trace_format.Call.CreateCommittedResource {
+        device: 1, resource: 2, heap_properties: b"", heap_flags: 0,
+        desc: buf_desc.view_of(), initial_state: 0, clear_value: .None, gpu_va: 0x1000
+    }, 0, 20)?
+    // Two identical 1024-byte blobs deduplicate via trace_format.Writer (DEDUP_MIN = 256).
+    w.write(trace_format.Call.WriteResource { resource: 2, subresource: 0, offset: 0, data: big_blob.view_of() }, 0, 30)?
+    w.write(trace_format.Call.WriteResource { resource: 2, subresource: 0, offset: 0, data: big_blob.view_of() }, 0, 40)?
+    w.write(trace_format.Call.FrameEnd { frame: 0 }, 0, 50)?
+
+    let dedup_bytes = w.into_vec()
+    assert dedup_bytes.len() < 1500 // 2x 1024 without dedup would exceed 2048
+
+    // Stats counts full logical upload_bytes (2048) even though second blob was a 5-byte back-ref.
+    let st = trace_format.stats(dedup_bytes.view_of(), .None)?
+    assert st.upload_bytes == 2048
+    assert st.records == 5
+
+    // Inject an unknown-opcode record (#5) followed by a valid FrameEnd (#6) and a 5-byte torn tail.
+    let mut_buf = std.bytes.Bytes.with_capacity(dedup_bytes.len() + 64)
+    mut_buf.push_bytes(dedup_bytes.view_of())
+    // Record header: payload_len=2, op=0xBEEF (unknown), thread=0, t_ns=60
+    port_bytes.append_u32_le(mut mut_buf, 2u32)
+    port_bytes.append_u16_le(mut mut_buf, 0xBEEFu16)
+    port_bytes.append_u16_le(mut mut_buf, 0u16)
+    port_bytes.append_u64_le(mut mut_buf, 60u64)
+    port_bytes.append_u16_le(mut mut_buf, 0u16)
+    // Torn final record header (only 5 of 16 bytes)
+    mut_buf.push_bytes(b"\x10\x00\x00\x00\x01")
+    let torn = std.bytes.Bytes.into_vec(move mut_buf)
+
+    let rrep = replay_with_kind(torn.view_of(), .Null, ReplayOptions.default())?
+    assert rrep.truncated
+    assert rrep.records == 5
+    assert rrep.decode_errors.total == 1
+
+    let arep = audit_barriers(torn.view_of(), .None)?
+    assert arep.truncated
+    assert arep.records == 5
+    assert arep.decode_errors == 1
+    assert has_finding(arep, "decode_error")
+
+    // Consistent inclusive `--until 2` across stats, dump, audit_barriers, and replay_trace.
+    let st2 = trace_format.stats(dedup_bytes.view_of(), .Some(2))?
+    let dm2 = trace_format.dump(dedup_bytes.view_of(), .Some(2))?
+    let au2 = audit_barriers(dedup_bytes.view_of(), .Some(2))?
+    let rp2 = replay_with_kind(dedup_bytes.view_of(), .Null, ReplayOptions { until: .Some(2), max_messages: 10 })?
+    assert st2.records == 3
+    assert au2.records == 3
+    assert rp2.records == 3
+    assert dm2.contains("WriteResource")
+    assert !dm2.contains("FrameEnd")
+}
+
+test "cli run_args supports all Tier-1 modes, deferred flags, and usage errors over MemFs" {
+    provide { std.sys.MemFs } {
+        let data = build_clean_trace()?
+        std.sys.Fs.write("/sample.trc", data)?
+
+        // Help & version
+        let h1 = run_args(["--help"])
+        assert h1.exit_code == EXIT_OK && h1.stdout.contains("usage: d3d12-replay") && h1.stdout.ends_with("\n") && h1.stderr.is_empty()
+        let h2 = run_args(["-h"])
+        assert h2.exit_code == EXIT_OK && h2.stdout == h1.stdout
+        let v1 = run_args(["--version"])
+        assert v1.exit_code == EXIT_OK && v1.stdout == "d3d12-replay $CLI_VERSION\n"
+        let v2 = run_args(["-V"])
+        assert v2.exit_code == EXIT_OK && v2.stdout == v1.stdout
+
+        // Default mode (--stats)
+        let s0 = run_args(["/sample.trc"])
+        assert s0.exit_code == EXIT_OK && s0.stdout.contains("trace:") && s0.stdout.contains("26 records")
+        let s1 = run_args(["/sample.trc", "--stats", "--until=1"])
+        assert s1.exit_code == EXIT_OK && s1.stdout.contains("2 records")
+
+        // --dump
+        let d0 = run_args(["/sample.trc", "--dump", "--until", "0"])
+        assert d0.exit_code == EXIT_OK && d0.stdout.contains("CreateDevice") && !d0.stdout.contains("CreateCommandQueue")
+
+        // --audit-barriers text & --json
+        let a_txt = run_args(["/sample.trc", "--audit-barriers"])
+        assert a_txt.exit_code == EXIT_OK && a_txt.stdout.contains("0 hazards found.")
+        let a_json = run_args(["/sample.trc", "--audit-barriers", "--json"])
+        assert a_json.exit_code == EXIT_OK
+        let doc = parse_strict_json(a_json.stdout)?
+        assert doc.root().get("barriers") is .Some(b) && b.as_u64() == .Some(4)
+
+        // --replay --backend null
+        let r0 = run_args(["/sample.trc", "--replay", "--backend", "null", "--max-messages=5"])
+        assert r0.exit_code == EXIT_OK && r0.stdout.contains("replay (null backend): 26 records")
+
+        // Deferred Tier-2 & Wave-5 specialist flags -> exit 2 + exact message
+        let deferred_cases: [Vec<str>; 9] = [
+            ["/sample.trc", "--replay", "--backend", "metal"],
+            ["/sample.trc", "--backend=metal"],
+            ["/sample.trc", "--shaders"],
+            ["/sample.trc", "--golden", "ref.png"],
+            ["/sample.trc", "--write-golden", "out.png"],
+            ["/sample.trc", "--bench"],
+            ["--dlssg-audit"],
+            ["--ngx-audit"],
+            ["--generate", "many-draws", "--out", "x.trc"],
+        ]
+        for argv in deferred_cases {
+            let out = run_args(argv.view_of())
+            assert out.exit_code == EXIT_DEFERRED
+            assert out.stderr.contains(DEFERRED_TIER2_MSG)
+        }
+
+        // Usage errors -> exit 2
+        assert run_args([]).exit_code == EXIT_USAGE_ERROR
+        assert run_args(["/sample.trc", "--unknown-flag"]).exit_code == EXIT_USAGE_ERROR
+        assert run_args(["/sample.trc", "--replay", "--backend", "vulkan"]).exit_code == EXIT_USAGE_ERROR
+        assert run_args(["/sample.trc", "--until"]).exit_code == EXIT_USAGE_ERROR
+        assert run_args(["/sample.trc", "--until", "abc"]).exit_code == EXIT_USAGE_ERROR
+        assert run_args(["/sample.trc", "--max-messages"]).exit_code == EXIT_USAGE_ERROR
+        assert run_args(["/sample.trc", "--json"]).exit_code == EXIT_USAGE_ERROR
+        assert run_args(["/sample.trc", "/other.trc"]).exit_code == EXIT_USAGE_ERROR
+
+        // Missing & corrupt files -> exit 1
+        assert run_args(["/nope.trc"]).exit_code == EXIT_RUNTIME_ERROR
+        let garbage: Vec<u8> = [1, 2, 3]
+        std.sys.Fs.write("/garbage.trc", garbage)?
+        assert run_args(["/garbage.trc"]).exit_code == EXIT_RUNTIME_ERROR
+    }
+}
