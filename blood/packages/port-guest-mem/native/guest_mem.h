@@ -189,6 +189,13 @@ typedef struct __attribute__((aligned(16))) {
 uint64_t       aspf_asm_anchor_enter(aspf_anchor_t *a, void (*f)(uint64_t), uint64_t arg);
 _Noreturn void aspf_asm_anchor_jump(const aspf_anchor_t *a, uint64_t val);
 
+// Under AddressSanitizer, unpoison the calling thread's stack range `[low_sp, high_sp)`
+// read from 8-byte-aligned fields `*(base + low_off)` and `*(base + high_off)` after
+// sigreturn raises SP to `anchor.sp` (so abandoned frames below `anchor.sp` do not
+// leave stale redzones). No-op when ASan is inactive or when the range lies outside
+// the calling thread's stack.
+void aspf_asm_asan_unpoison_stack_at(uint64_t base, uint64_t low_off, uint64_t high_off);
+
 // Win64/guest <-> AAPCS64 call frame.
 // xmm stored as 4 x (lo, hi) pairs (no u128 in Blood 0.0.19).
 typedef struct __attribute__((aligned(16))) {

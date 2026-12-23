@@ -7,6 +7,7 @@
 namespace port_factory
 
 priv const MAX_ANCESTOR_DEPTH: u64 = 128
+priv const MAX_PARITY_TEXT_BYTES: u64 = 64u64 << 20
 
 priv struct CmdError {
     code: i32
@@ -273,11 +274,11 @@ priv struct ParityCheck {
 
 priv fn check_text_parity(path: str, expected: str, label: str) -> ParityCheck needs { std.sys.Fs } fails { CmdError } {
     let expected_lines = factory_doctor.count_lines(expected)
-    let disk = try {
-        std.sys.Fs.read_text(path)?
+    let raw = try {
+        shader_cache.read_regular_bytes(path, MAX_PARITY_TEXT_BYTES)?
     } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is .NotFound {
+        e => {
+            if e is .NotFound { .. } {
                 return ParityCheck {
                     status_tag: "missing"
                     drifted: true
@@ -290,8 +291,12 @@ priv fn check_text_parity(path: str, expected: str, label: str) -> ParityCheck n
                     sample_diffs: []
                 }
             }
-            fail runtime_error("reading $path: ${factory_doctor.io_kind_str(kind)}")
+            fail runtime_error("reading $path: ${e.message()}")
         }
+    }
+    let disk = try {
+        std.text.from_utf8_slice(raw.view_of())?
+    } catch {
         std.Malformed { .. } => fail runtime_error("reading $path: invalid UTF-8")
     }
     if disk == expected {
@@ -633,7 +638,7 @@ priv fn build_sibling_exports(
         if routes.is_builtin_override(dll_name) || routes.is_disabled(dll_name) {
             continue
         }
-        let .Ok(bytes) = try std.sys.Fs.read(f) else { continue }
+        let .Ok(bytes) = try shader_cache.read_regular_bytes(f, MAX_X86_PE_BYTES) else { continue }
         let .Ok(pe) = try pe_image.Pe.parse(bytes.view_of()) else { continue }
         let .Ok(exps) = try pe.exports() else { continue }
         for e in exps.entries {
@@ -729,10 +734,10 @@ priv fn cmd_win32_audit(opts: GlobalOptions, paths: [str]) -> CliOutput needs { 
     let total_resolved: u64 = 0
     let total_unresolved: u64 = 0
     for f in files {
-        let bytes = match (try std.sys.Fs.read(f)) {
+        let bytes = match (try shader_cache.read_regular_bytes(f, MAX_X86_PE_BYTES)) {
             .Ok(b) => b
             .Err(e) => {
-                skipped.push((f.clone(), factory_doctor.io_kind_str(e.kind)))
+                skipped.push((f.clone(), e.message()))
                 continue
             }
         }
@@ -1763,7 +1768,7 @@ priv fn cmd_audit_game(
     let total_undecoded_bytes: u64 = 0
 
     for f in files {
-        let .Ok(bytes) = try std.sys.Fs.read(f) else { continue }
+        let .Ok(bytes) = try shader_cache.read_regular_bytes(f, MAX_X86_PE_BYTES) else { continue }
         let .Ok(pe) = try pe_image.Pe.parse(bytes.view_of()) else { continue }
         let name = base_file_name(f)
         let wa = factory_catalogs.win32_db.audit_pe_imports_parsed(name, pe, cat.apis, .Some(sib.clone()))

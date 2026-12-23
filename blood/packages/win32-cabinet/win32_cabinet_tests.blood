@@ -1107,3 +1107,73 @@ test "dll registry routing, opt-in ntdll compression, and win64 stack-arg dispat
         state.destroy()
     }
 }
+
+test "lz32 refuses symlink targets on create flush and get expanded name" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        let tmp = std.r#test.TempDir.with_prefix("win32_cabinet_sym_")?
+        let root = tmp.path().clone()
+        {
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let drive_c = std.path.join(root, "drive_c")
+            let work = std.path.join(drive_c, "Work")
+            std.sys.Fs.make_dir_all(work)?
+            let outside = std.path.join(root, "outside.txt")
+            let dangling_target = std.path.join(root, "dangling_target.bin")
+            let outside_sz = std.path.join(root, "outside.dl_")
+            std.sys.Fs.write(outside, slice_to_vec(b"KEEP_ME"))?
+            let body: [u8; 7] = [0x0Au8, 0x00u8, 0x00u8, 0x41u8, 0xF3u8, 0xF2u8, 0x21u8]
+            std.sys.Fs.write(outside_sz, build_szdd_payload(SZDD_MODE_A, 'L', 10u32, body))?
+
+            let create_link = std.path.join(work, "create_link.bin")
+            let dangling_link = std.path.join(work, "dangling.bin")
+            let exp_link = std.path.join(work, "exp_link.dl_")
+            let plain_src = std.path.join(work, "src.txt")
+            std.sys.Fs.write(plain_src, slice_to_vec(b"OVERWRITE"))?
+            std.sys.Fs.symlink(outside, create_link)?
+            std.sys.Fs.symlink(dangling_target, dangling_link)?
+            std.sys.Fs.symlink(outside_sz, exp_link)?
+
+            let vfs = win32_rt_base.Vfs.new(win32_rt_base.VfsConfig.new(drive_c, "C:\\Work", .None))?
+            let (base, len) = alloc_scratch(2)?
+            defer free_scratch(base, len)
+            let state = CabinetState.new()
+            defer state.destroy()
+
+            let path_va = base + 0x001
+            let ofs_va = base + 0x101
+            let exp_va = base + 0x301
+
+            // OF_CREATE refuses existing and dangling symlinks without touching targets.
+            write_guest_cstr_a(path_va, "C:\\Work\\create_link.bin")
+            assert lz_open_file_a(mut state, vfs, path_va, ofs_va, OF_CREATE) == LZERROR_BADINHANDLE
+            assert bytes_eq(std.sys.Fs.read(outside)?.view_of(), b"KEEP_ME")
+
+            write_guest_cstr_a(path_va, "C:\\Work\\dangling.bin")
+            assert lz_open_file_a(mut state, vfs, path_va, ofs_va, OF_CREATE) == LZERROR_BADINHANDLE
+            assert !std.sys.Fs.exists(dangling_target)?
+
+            // get_expanded_name_a and read_header_prefix refuse symlinks.
+            write_guest_cstr_a(path_va, "C:\\Work\\exp_link.dl_")
+            assert get_expanded_name_a(vfs, path_va, exp_va) == LZERROR_BADVALUE
+            assert read_header_prefix(exp_link, SZDD_HEADER_LEN).is_none()
+
+            // Replacing an opened writable file with a symlink before flush refuses overwrite.
+            write_guest_cstr_a(path_va, "C:\\Work\\src.txt")
+            let h_src = lz_open_file_a(mut state, vfs, path_va, ofs_va, OF_READ)
+            assert h_src > 0
+            write_guest_cstr_a(path_va, "C:\\Work\\dst.bin")
+            let h_dst = lz_open_file_a(mut state, vfs, path_va, ofs_va, OF_CREATE | OF_WRITE)
+            assert h_dst > 0
+            let dst_host = std.path.join(work, "dst.bin")
+            std.sys.Fs.remove(dst_host)?
+            std.sys.Fs.symlink(outside, dst_host)?
+            assert lz_copy(mut state, h_src, h_dst) == LZERROR_WRITE
+            assert bytes_eq(std.sys.Fs.read(outside)?.view_of(), b"KEEP_ME")
+            lz_close(mut state, h_dst)
+            lz_close(mut state, h_src)
+            assert bytes_eq(std.sys.Fs.read(outside)?.view_of(), b"KEEP_ME")
+        }
+        assert !std.sys.Fs.exists(root)?
+    }
+}

@@ -937,3 +937,18 @@ test "pspc rejects corrupt magic version flags checksum truncated oversized and 
     }
     assert (try encode_with_limits(over_enc, PspcLimits { max_entries: 4u32, max_entry_bytes: 4, max_file_bytes: 1024 })) is .Err(.Oversized { actual: 5, limit: 4 })
 }
+
+test "PrewarmWorklist to_json handles huge estimated_count without overflow" {
+    let wl = PrewarmWorklist {
+        pending: []
+        cached: []
+        estimated_count: std.u64.MAX
+        duplicates_skipped: 7
+    }
+    let json = wl.to_json()
+    let doc = std.json.Doc.parse(json)?
+    assert doc.root().get("estimated_count") is .Some(ec) && ec.as_u64() == .Some(std.u64.MAX)
+    assert doc.root().get("pending_count") is .Some(pc) && pc.as_u64() == .Some(0)
+    assert doc.root().get("cached_count") is .Some(cc) && cc.as_u64() == .Some(0)
+    assert doc.root().get("duplicates_skipped") is .Some(ds) && ds.as_u64() == .Some(7)
+}

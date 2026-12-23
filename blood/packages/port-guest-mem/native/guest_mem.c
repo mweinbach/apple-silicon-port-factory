@@ -764,11 +764,14 @@ void aspf_asm_set_bridge_dispatch(aspf_bridge_dispatch_fn fn) {
 // and links cleanly without AddressSanitizer (Mach-O ld64 rejects unresolved
 // .weak_reference symbols without -undefined dynamic_lookup).
 __attribute__((visibility("hidden"))) _Atomic uintptr_t aspf_asm_asan_no_return_ptr = 0;
+__attribute__((visibility("hidden"))) _Atomic uintptr_t aspf_asm_asan_unpoison_ptr = 0;
 __attribute__((visibility("hidden"))) _Atomic uint32_t  aspf_asm_asan_inited = 0;
 static pthread_once_t g_aspf_asan_once = PTHREAD_ONCE_INIT;
 
 static void aspf_asm_asan_resolve_once(void) {
     void *sym = dlsym(RTLD_DEFAULT, "__asan_handle_no_return");
+    void *unp = dlsym(RTLD_DEFAULT, "__asan_unpoison_stack_memory");
+    atomic_store_explicit(&aspf_asm_asan_unpoison_ptr, (uintptr_t)unp, memory_order_release);
     atomic_store_explicit(&aspf_asm_asan_no_return_ptr, (uintptr_t)sym, memory_order_release);
     atomic_store_explicit(&aspf_asm_asan_inited, 1u, memory_order_release);
 }
@@ -776,6 +779,57 @@ static void aspf_asm_asan_resolve_once(void) {
 __attribute__((visibility("hidden"))) void aspf_asm_asan_init(void);
 __attribute__((visibility("hidden"))) void aspf_asm_asan_init(void) {
     (void)pthread_once(&g_aspf_asan_once, aspf_asm_asan_resolve_once);
+}
+
+#if defined(__has_attribute)
+#if __has_attribute(no_sanitize)
+__attribute__((no_sanitize("address")))
+#endif
+#endif
+void aspf_asm_asan_unpoison_stack_at(uint64_t base, uint64_t low_off, uint64_t high_off) {
+    uintptr_t fn_raw = atomic_load_explicit(&aspf_asm_asan_unpoison_ptr, memory_order_acquire);
+    if (fn_raw == 0u || base == 0u || (base & 7u) != 0u || (low_off & 7u) != 0u || (high_off & 7u) != 0u) {
+        return;
+    }
+    if (low_off > UINT64_MAX - base || high_off > UINT64_MAX - base) {
+        return;
+    }
+    // Read directly under `no_sanitize("address")` so no ASan-intercepted memcpy
+    // touches the still-poisoned stack slot while `sp == anchor.sp`.
+    uint64_t raw_lo_u64 = *(const volatile uint64_t *)(uintptr_t)(base + low_off);
+    uint64_t raw_hi_u64 = *(const volatile uint64_t *)(uintptr_t)(base + high_off);
+    pthread_t self = pthread_self();
+    uintptr_t top = (uintptr_t)pthread_get_stackaddr_np(self);
+    size_t size = pthread_get_stacksize_np(self);
+    if (top == 0u || size == 0u || size > top) {
+        return;
+    }
+    uintptr_t bottom = top - (uintptr_t)size;
+    uintptr_t hi = (uintptr_t)raw_hi_u64;
+    uintptr_t raw_lo = (uintptr_t)raw_lo_u64;
+    if (hi < bottom || hi > top || raw_lo == 0u || raw_lo >= hi) {
+        return;
+    }
+    const uintptr_t red_zone = 128u;
+    const uintptr_t overflow_slop = 1024u * 1024u;
+    uintptr_t lo;
+    if (raw_lo >= bottom) {
+        lo = (raw_lo - bottom > red_zone) ? (raw_lo - red_zone) : bottom;
+    } else if (bottom - raw_lo <= overflow_slop) {
+        lo = bottom;
+    } else {
+        // Ignore unrelated stacks (e.g. a translated guest SP).
+        return;
+    }
+    lo &= ~(uintptr_t)7u;
+    hi = (hi + 7u) & ~(uintptr_t)7u;
+    if (hi > top) {
+        hi = top;
+    }
+    if (lo < hi) {
+        void (*unpoison_fn)(uintptr_t, uintptr_t) = (void (*)(uintptr_t, uintptr_t))fn_raw;
+        unpoison_fn(lo, hi - lo);
+    }
 }
 #endif
 
@@ -796,6 +850,11 @@ _Noreturn void aspf_asm_anchor_jump(const aspf_anchor_t *a, uint64_t val) {
     (void)a;
     (void)val;
     abort();
+}
+void aspf_asm_asan_unpoison_stack_at(uint64_t base, uint64_t low_off, uint64_t high_off) {
+    (void)base;
+    (void)low_off;
+    (void)high_off;
 }
 void     aspf_asm_call_fenced(uint64_t host_fn, aspf_call_frame_t *frame) { (void)host_fn; (void)frame; abort(); }
 void     aspf_asm_call_plain(uint64_t host_fn, aspf_call_frame_t *frame, int32_t with_stack) {

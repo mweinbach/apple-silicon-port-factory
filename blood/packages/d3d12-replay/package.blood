@@ -3,7 +3,8 @@
 /// shader extractor/translator/compiler (`--shaders [--compile-metallib]`),
 /// ordered trace player (`--replay --backend null|metal [--strict]`), and
 /// deterministic render-target/buffer readback comparator (`--golden`,
-/// `--write-golden`). Zero C/ObjC sources of its own.
+/// `--write-golden`). Uses a minimal C11 `CommonCrypto` `CC_SHA256` shim
+/// (`libSystem`, zero extra dylibs or frameworks) for non-security digest labels.
 Package {
     name: "d3d12-replay"
     version: "0.1.0"
@@ -27,5 +28,14 @@ Package {
         Dep { name: "d3d12_pipeline", allow_ffi: true }
         Dep { name: "d3d12_cmdlist", allow_ffi: true }
     ]
-    ffi: Ffi { symbols: [] }
+    ffi: Ffi {
+        symbols: ["aspf_d3d12r_*"]
+        common: Link {
+            include_dirs: ["native"]
+        }
+        macos: Link {
+            c_sources: ["native/sha256_apple.c"]
+            c_flags: ["-O2", "-std=c11", "-Wall", "-Wextra", "-Wstrict-prototypes", "-fno-common"]
+        }
+    }
 }

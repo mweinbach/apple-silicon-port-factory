@@ -853,3 +853,99 @@ test "raster state uniforms matrix transpose color mask draw and compute dispatc
         }
     }
 }
+
+test "draw bounds reject huge first count and u32 max index without oom" {
+    provide { opengl_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Env.Test, std.sys.MemFs, WglPresentHook.Headless } {
+        std.sys.Env.Test.set("PORT_PSO_CACHE", "0")
+        let (mem, mem_len) = alloc_scratch(1u64)?
+        defer free_scratch(mem, mem_len)
+
+        let st = OpenGl32State.with_framebuffer_size(4u32, 4u32)
+        defer st.destroy()
+        let ctx = wgl_create_context(mut st, TEST_HDC_1)
+        assert wgl_make_current(mut st, TEST_HDC_1, ctx) == win32_abi_core.TRUE
+
+        let prog = gl_create_program(mut st)
+        let msl = "#include <metal_stdlib>\nusing namespace metal;\nstruct In { float2 pos [[attribute(0)]]; };\nvertex float4 vs_b(In in [[stage_in]]) {\n    return float4(in.pos.x, -in.pos.y, 0.5, 1.0);\n}\nfragment float4 fs_b() {\n    return float4(0.0, 1.0, 0.0, 1.0);\n}\n"
+        let attrs: [shader_types.OpenGlVariable; 1] = [
+            shader_types.OpenGlVariable {
+                name: "a_pos"
+                location: 0u32
+                explicit: true
+                lanes: 2u8
+                noperspective: false
+            }
+        ]
+        register_msl_program(mut st, prog, msl, "vs_b", "fs_b", attrs, [], [], [])?
+        gl_use_program(mut st, prog)
+
+        let ids_va = mem + 0x10u64
+        gl_gen_vertex_arrays(mut st, 1, ids_va)
+        let .Some(vao) = guest_rd_u32(ids_va) else { assert false; return }
+        gl_bind_vertex_array(mut st, vao)
+        gl_gen_buffers(mut st, 2, ids_va + 4u64)
+        let .Some(vbo) = guest_rd_u32(ids_va + 4u64) else { assert false; return }
+        let .Some(ebo) = guest_rd_u32(ids_va + 8u64) else { assert false; return }
+
+        // 3 vertices (24 bytes) in VBO.
+        let verts_va = mem + 0x100u64
+        write_f32s(verts_va, [
+            -1.0f32, -1.0f32,
+             1.0f32, -1.0f32,
+            -1.0f32,  1.0f32,
+        ])
+        gl_bind_buffer(mut st, GL_ARRAY_BUFFER, vbo)
+        gl_buffer_data(mut st, GL_ARRAY_BUFFER, 24, verts_va, GL_STATIC_DRAW)
+        gl_vertex_attrib_pointer(mut st, 0u32, 2, GL_FLOAT, 0u8, 8, 0u64)
+        gl_enable_vertex_attrib_array(mut st, 0u32)
+
+        // Single 4-byte 0xFFFF_FFFF GL_UNSIGNED_INT index -> GL_INVALID_OPERATION, no OOM.
+        let ebo_va = mem + 0x200u64
+        assert guest_wr_u32(ebo_va, 0xFFFF_FFFFu32)
+        gl_bind_buffer(mut st, GL_ELEMENT_ARRAY_BUFFER, ebo)
+        gl_buffer_data(mut st, GL_ELEMENT_ARRAY_BUFFER, 4, ebo_va, GL_STATIC_DRAW)
+        gl_draw_elements(mut st, GL_TRIANGLES, 1, GL_UNSIGNED_INT, 0u64)
+        assert gl_get_error(mut st) == GL_INVALID_OPERATION
+
+        // Huge first/count and barely-OOB first+count -> GL_INVALID_OPERATION, no OOM.
+        gl_draw_arrays(mut st, GL_TRIANGLES, 2_000_000_000, 2_000_000_000)
+        assert gl_get_error(mut st) == GL_INVALID_OPERATION
+        gl_draw_arrays(mut st, GL_TRIANGLES, 0, 2_000_000_000)
+        assert gl_get_error(mut st) == GL_INVALID_OPERATION
+        gl_draw_arrays(mut st, GL_TRIANGLES, 2_147_483_647, 2_147_483_647)
+        assert gl_get_error(mut st) == GL_INVALID_OPERATION
+        gl_draw_arrays(mut st, GL_TRIANGLES, 1, 3)
+        assert gl_get_error(mut st) == GL_INVALID_OPERATION
+
+        // Disabled attribute still caps huge packed counts -> GL_OUT_OF_MEMORY, no OOM.
+        gl_disable_vertex_attrib_array(mut st, 0u32)
+        gl_draw_arrays(mut st, GL_TRIANGLES, 0, 2_000_000_000)
+        assert gl_get_error(mut st) == GL_OUT_OF_MEMORY
+        gl_draw_elements(mut st, GL_TRIANGLES, 1, GL_UNSIGNED_INT, 0u64)
+        assert gl_get_error(mut st) == GL_OUT_OF_MEMORY
+
+        // Zero-VBO enabled attribute fails cleanly with GL_INVALID_OPERATION.
+        gl_bind_buffer(mut st, GL_ARRAY_BUFFER, 0u32)
+        gl_vertex_attrib_pointer(mut st, 0u32, 2, GL_FLOAT, 0u8, 0, 0u64)
+        gl_enable_vertex_attrib_array(mut st, 0u32)
+        gl_draw_arrays(mut st, GL_TRIANGLES, 0, 3)
+        assert gl_get_error(mut st) == GL_INVALID_OPERATION
+
+        // Non-zero `first` compaction: upload 6 vertices (3 offscreen + 3 covering lower-left).
+        write_f32s(verts_va, [
+            10.0f32, 10.0f32, 10.0f32, 10.0f32, 10.0f32, 10.0f32,
+            -1.0f32, -1.0f32,  1.0f32, -1.0f32, -1.0f32,  1.0f32,
+        ])
+        gl_bind_buffer(mut st, GL_ARRAY_BUFFER, vbo)
+        gl_buffer_data(mut st, GL_ARRAY_BUFFER, 48, verts_va, GL_STATIC_DRAW)
+        gl_vertex_attrib_pointer(mut st, 0u32, 2, GL_FLOAT, 0u8, 8, 0u64)
+        gl_clear_color(mut st, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        gl_clear(mut st, GL_COLOR_BUFFER_BIT)
+        gl_draw_arrays(mut st, GL_TRIANGLES, 3, 3)
+        assert gl_get_error(mut st) == GL_NO_ERROR
+        let out_va = mem + 0x300u64
+        gl_read_pixels(mut st, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, out_va)
+        let .Some(px) = guest_read_bytes(out_va, 4u64) else { assert false; return }
+        assert px[0] == 0u8 && px[1] == 255u8 && px[2] == 0u8 && px[3] == 255u8
+    }
+}

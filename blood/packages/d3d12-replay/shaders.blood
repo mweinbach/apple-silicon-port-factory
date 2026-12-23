@@ -169,7 +169,7 @@ priv fn collect_blob(
     stage: Option<shader_types.ShaderStage>,
     blob: [u8],
     rs_opt: Option<dxbc_core.RootSignatureDesc>,
-) {
+) needs { ReplaySha256Ffi } {
     if blob.is_empty() {
         return
     }
@@ -261,7 +261,7 @@ priv fn translate_one_shader(
 priv fn run_shader_scan(
     data: [u8],
     opts: ShaderOptions,
-) -> (ShaderReport, Vec<Option<str>>) fails { trace_format.TraceError } {
+) -> (ShaderReport, Vec<Option<str>>) needs { ReplaySha256Ffi } fails { trace_format.TraceError } {
     let reader = trace_format.Reader.new(data)?
     let rs_map: Map<u64, dxbc_core.RootSignatureDesc> = Map.new()
     let rs_failures = Capped.new(opts.max_messages)
@@ -393,7 +393,7 @@ priv fn run_shader_scan(
 }
 
 /// Pure offline shader inspection and DXBC/DXIL -> MSL translation report (no subprocesses).
-pub fn inspect_shaders(data: [u8], opts: ShaderOptions) -> ShaderReport fails { trace_format.TraceError } {
+pub fn inspect_shaders(data: [u8], opts: ShaderOptions) -> ShaderReport needs { ReplaySha256Ffi } fails { trace_format.TraceError } {
     let pure_opts = opts
     pure_opts.compile_metallib = false
     let (rep, _) = run_shader_scan(data, pure_opts)?
@@ -477,7 +477,7 @@ priv fn discover_metal_toolchain_safe() -> Result<shader_tools.MetalToolchain, s
 pub fn inspect_and_compile_shaders(
     data: [u8],
     opts: ShaderOptions,
-) -> ShaderReport needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { trace_format.TraceError } {
+) -> ShaderReport needs { std.sys.Fs, std.sys.Env, std.sys.Process, ReplaySha256Ffi } fails { trace_format.TraceError } {
     let (rep, msls) = run_shader_scan(data, opts)?
     if !opts.compile_metallib || rep.translated == 0u64 {
         return rep

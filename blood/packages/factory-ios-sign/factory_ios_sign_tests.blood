@@ -1073,3 +1073,36 @@ test "bundle app mode entitlement override file wrappers and symlink rejection" 
         assert !std.sys.Fs.exists(root)?
     }
 }
+
+test "utf8 boundary safety and xcodebuild action allowlist" {
+    // Multi-byte UTF-8 inputs where `len - suffix.len()` or index 40 splits `'é'`.
+    assert !ends_with_ignore_ascii_case("éabc", ".app")
+    assert ends_with_ignore_ascii_case("é.APP", ".app")
+    assert !ends_with_ignore_ascii_case("é", ".app")
+    assert parse_find_identity_output("1) aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaé  \"Test\"").is_empty()
+    assert parse_find_identity_output("1) aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaé  ").is_empty()
+
+    // `xcodebuild_command` rejects build-setting injections and whitespace in `action`.
+    let bad_actions: [str; 3] = ["OTHER_LDFLAGS=-lc", "build clean", "FOO=1"]
+    for i in 0u64..3u64 {
+        assert (try xcodebuild_command(XcodebuildSpec {
+            project_path: "ios/PortHost/PortHost.xcodeproj"
+            scheme: "PortHost"
+            derived_data_path: "stage/DerivedData"
+            output_dir: "stage/products"
+            product_name: "Demo"
+            bundle_id: "com.example.demo"
+            action: bad_actions[i].clone()
+        })) is .Err(.InvalidArgument { .. })
+    }
+    let arch = xcodebuild_command(XcodebuildSpec {
+        project_path: "ios/PortHost/PortHost.xcodeproj"
+        scheme: "PortHost"
+        derived_data_path: "stage/DerivedData"
+        output_dir: "stage/products"
+        product_name: "Demo"
+        bundle_id: "com.example.demo"
+        action: "archive"
+    })?
+    assert arch.args[arch.args.len() - 1] == "archive"
+}

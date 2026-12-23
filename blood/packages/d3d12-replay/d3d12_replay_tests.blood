@@ -700,7 +700,7 @@ test "torn tail, deduplicated blobs, decode error, and consistent until limits" 
 }
 
 test "cli run_args supports all Tier-1 modes, deferred flags, and usage errors over MemFs" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi } {
         let pool = port_metal4.pool_push()
         defer port_metal4.pool_pop(pool)
         let data = build_clean_trace()?
@@ -1225,7 +1225,7 @@ priv fn build_graphics_trace() -> Vec<u8> fails { trace_format.TraceError, port_
 // ---- Tier-2 live Metal 4 tests -----------------------------------------------------------------
 
 test "metal backend replays SM 5.0 compute trace with exact buffer readback and golden check" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi } {
         let pool = port_metal4.pool_push()
         defer port_metal4.pool_pop(pool)
 
@@ -1289,7 +1289,7 @@ test "metal backend replays SM 5.0 compute trace with exact buffer readback and 
 }
 
 test "metal backend replays SM 5.0 graphics trace with pixel readback and golden formats" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi } {
         let pool = port_metal4.pool_push()
         defer port_metal4.pool_pop(pool)
 
@@ -1391,7 +1391,7 @@ test "shaders report classifies DXBC, unsupported, invalid, and DXIL blobs and c
     }, 0, 6)?
     let mixed = w.into_vec()
 
-    let srep = inspect_shaders(mixed.view_of(), ShaderOptions {})?
+    let srep = provide { ReplaySha256Ffi } { inspect_shaders(mixed.view_of(), ShaderOptions {})? }
     assert srep.total_blobs == 6u64
     assert srep.unique_shaders == 5u64
     assert srep.dxbc_count == 4u64
@@ -1409,7 +1409,7 @@ test "shaders report classifies DXBC, unsupported, invalid, and DXIL blobs and c
     assert saw_dup
 
     // Report mode exits 0; --strict exits 1 on unsupported/invalid blobs.
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi } {
         std.sys.Fs.write("/mixed.trc", mixed)?
         let r0 = run_args(["/mixed.trc", "--shaders"])
         assert r0.exit_code == EXIT_OK
@@ -1438,7 +1438,7 @@ test "shaders report classifies DXBC, unsupported, invalid, and DXIL blobs and c
     }, 0, 5)?
     let ok_trace = w_ok.into_vec()
 
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi } {
         let tmp = std.r#test.TempDir.with_prefix("d3d12_replay_sh_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let trc_path = "${tmp.path()}/ok.trc"
@@ -1520,7 +1520,7 @@ test "shaders report classifies DXBC, unsupported, invalid, and DXIL blobs and c
 }
 
 test "metal backend reports unsupported records, corrupt traces, bad VAs, and double-execute honestly" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi } {
         let pool = port_metal4.pool_push()
         defer port_metal4.pool_pop(pool)
 
@@ -1594,5 +1594,61 @@ test "metal backend reports unsupported records, corrupt traces, bad VAs, and do
         let (rerep, _) = replay_metal(w_re.as_bytes(), ReplayOptions.default(), MetalCaptureConfig {})?
         assert rerep.failed.total == 0u64
         assert rerep.unsupported.get_cloned("ExecuteCommandLists") == .Some(1u64)
+    }
+}
+
+priv fn build_synthetic_png(w: u32, h: u32, idat: [u8]) -> Vec<u8> fails { GoldenError } {
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    port_bytes.append_u32_be(mut ihdr, w)
+    port_bytes.append_u32_be(mut ihdr, h)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(6u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    let out = std.bytes.Bytes.with_capacity(64 + idat.len())
+    out.push_bytes(PNG_SIG)
+    append_png_chunk(mut out, [0x49u8, 0x48u8, 0x44u8, 0x52u8], ihdr.view_of())?
+    append_png_chunk(mut out, [0x49u8, 0x44u8, 0x41u8, 0x54u8], idat)?
+    append_png_chunk(mut out, [0x49u8, 0x45u8, 0x4Eu8, 0x44u8], b"")?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "sha256 commoncrypto vectors and golden png hint and symlink guard" {
+    provide { ReplaySha256Ffi } {
+        // Exact NIST FIPS 180-4 SHA-256 test vectors via CommonCrypto CC_SHA256.
+        assert sha256_bytes_hex(b"") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        assert sha256_bytes_hex(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert sha256_bytes_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+            == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    }
+
+    // Huge IHDR with tiny IDAT fails cleanly without upfront multi-hundred-MiB allocation.
+    let huge_over = build_synthetic_png(16384u32, 16384u32, b"\x78\x9c")?
+    assert (try decode_png(huge_over.view_of())) is .Err(.Format { .. })
+    let huge_under = build_synthetic_png(4096u32, 4096u32, b"\x78\x9c")?
+    assert (try decode_png(huge_under.view_of())) is .Err(.Format { .. })
+
+    // write_golden_file refuses symlink output targets without modifying the target.
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ReplaySha256Ffi } {
+        let tmp = std.r#test.TempDir.with_prefix("d3d12_replay_golden_")?
+        let root = tmp.path().clone()
+        {
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let target = std.path.join(root, "target.raw")
+            let link = std.path.join(root, "link.raw")
+            let keep = copy_slice_to_vec(b"UNCHANGED")
+            std.sys.Fs.write(target, keep)?
+            std.sys.Fs.symlink(target, link)?
+            let res = try write_golden_file(link, .Buffer { resource_id: 1u64, bytes: [1u8, 2u8, 3u8] })
+            assert res is .Err(.Io { .. })
+            let after = std.sys.Fs.read(target)?
+            assert std.bytes.eq(after.view_of(), b"UNCHANGED")
+
+            let ok_path = std.path.join(root, "ok.raw")
+            write_golden_file(ok_path, .Buffer { resource_id: 1u64, bytes: [4u8, 5u8] })?
+            assert std.bytes.eq(std.sys.Fs.read(ok_path)?.view_of(), b"\x04\x05")
+        }
+        assert !std.sys.Fs.exists(root)?
     }
 }

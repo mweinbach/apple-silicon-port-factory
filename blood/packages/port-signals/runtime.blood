@@ -205,9 +205,11 @@ pub fn should_reraise_unhandled(sig: i32, esr: u32) -> bool {
 }
 
 /// Normal-stack recovery trampoline entered via `sigreturn` after `SS_ONSTACK`
-/// has been cleared. Never returns.
+/// has been cleared. Unpoisons `[fault_sp, anchor.sp)` under AddressSanitizer
+/// (no-op otherwise) before handing off to `anchor_jump`. Never returns.
 @c_fn("aspf_portsig_recover", signal_safe: true)
 priv fn portsig_recover(anchor_addr: u64, code: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.asan_unpoison_stack_at(anchor_addr, TRAP_OFF_FAULT_SP, ANCHOR_OFF_SP)
     port_guest_mem.GuestMemSys.anchor_jump(anchor_addr, code)
 }
 

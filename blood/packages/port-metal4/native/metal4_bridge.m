@@ -42,8 +42,19 @@ static inline aspf_mtl_t aspf_wrap(id obj) {
     return (aspf_mtl_t)(uintptr_t)CFBridgingRetain(obj);
 }
 
+static inline BOOL aspf_handle_opt_valid(aspf_mtl_t h) {
+    return h == 0u || (h & 7u) == 0u;
+}
+
+static inline BOOL aspf_handle_req_valid(aspf_mtl_t h) {
+    return h != 0u && (h & 7u) == 0u;
+}
+
+// Every handle returned by `aspf_wrap` is a heap-allocated Metal/CAMetalLayer/
+// dispatch object (never a tagged NSNumber/NSString pointer), so valid handles
+// are always 8-byte aligned on ARM64.
 static inline id aspf_unwrap(aspf_mtl_t h) {
-    if (h == 0) {
+    if (h == 0u || (h & 7u) != 0u) {
         return nil;
     }
     return (__bridge id)(const void *)(uintptr_t)h;
@@ -212,7 +223,7 @@ aspf_mtl_t aspf_mtl_retain(aspf_mtl_t obj) {
 }
 
 void aspf_mtl_release(aspf_mtl_t obj) {
-    if (obj == 0) {
+    if (obj == 0u || (obj & 7u) != 0u) {
         return;
     }
     id released = CFBridgingRelease((const void *)(uintptr_t)obj);
@@ -1198,8 +1209,8 @@ aspf_mtl_t aspf_mtl4_compiler_new_with_serializer(
 ) {
     if (@available(macOS 26.0, iOS 26.0, *)) {
         id<MTLDevice> dev = (id<MTLDevice>)aspf_unwrap(dev_h);
-        if (dev == nil) {
-            aspf_write_err_cstr(err, err_cap, "null MTLDevice");
+        if (dev == nil || !aspf_handle_opt_valid(serializer_opt)) {
+            aspf_write_err_cstr(err, err_cap, dev == nil ? "null MTLDevice" : "invalid pipeline data set serializer handle");
             return 0;
         }
         @autoreleasepool {
@@ -1350,7 +1361,8 @@ aspf_mtl_t aspf_mtl4_binary_fn_new(
         id<MTL4Compiler> compiler = (id<MTL4Compiler>)aspf_unwrap(compiler_opt);
         id<MTL4Archive> archive = (id<MTL4Archive>)aspf_unwrap(archive_opt);
         id<MTLLibrary> lib = (id<MTLLibrary>)aspf_unwrap(lib_h);
-        if ((compiler == nil && archive == nil) || lib == nil || !aspf_cstr_nonempty(fn_name)) {
+        if (!aspf_handle_opt_valid(compiler_opt) || !aspf_handle_opt_valid(archive_opt) ||
+            (compiler == nil && archive == nil) || lib == nil || !aspf_cstr_nonempty(fn_name)) {
             aspf_write_err_cstr(err, err_cap, "invalid binary function arguments");
             return 0;
         }
@@ -1978,9 +1990,9 @@ int32_t aspf_mtl_texture_replace_region(
              bytesPerImage:(NSUInteger)bpi];
     } @catch (NSException *ex) {
         (void)ex;
-        return -1;
+        rc = -1;
     }
-    return 0;
+    return rc;
 }
 
 int32_t aspf_mtl_texture_get_bytes(
@@ -2004,9 +2016,9 @@ int32_t aspf_mtl_texture_get_bytes(
                 slice:(NSUInteger)slice];
     } @catch (NSException *ex) {
         (void)ex;
-        return -1;
+        rc = -1;
     }
-    return 0;
+    return rc;
 }
 
 int32_t aspf_mtl_supports_tex_view_min_lod(void) {
@@ -2295,7 +2307,9 @@ static aspf_mtl_t aspf_mtl4_render_pso_impl(
         id<MTL4Compiler> compiler = (id<MTL4Compiler>)aspf_unwrap(compiler_opt);
         id<MTL4Archive> archive = (id<MTL4Archive>)aspf_unwrap(archive_opt);
         id<MTLLibrary> vs_lib = (id<MTLLibrary>)aspf_unwrap(vs_lib_h);
-        if ((compiler == nil && archive == nil) || vs_lib == nil || !aspf_cstr_nonempty(vs_name) || opts == NULL) {
+        if (!aspf_handle_opt_valid(compiler_opt) || !aspf_handle_opt_valid(archive_opt) ||
+            !aspf_handle_opt_valid(serializer_opt) || !aspf_handle_opt_valid(fs_lib_opt) ||
+            (compiler == nil && archive == nil) || vs_lib == nil || !aspf_cstr_nonempty(vs_name) || opts == NULL) {
             aspf_write_err_cstr(err, err_cap, "invalid render PSO arguments (need compiler/archive and vertex function)");
             return 0;
         }
@@ -2562,7 +2576,9 @@ static aspf_mtl_t aspf_mtl4_compute_pso_impl(
         id<MTL4Compiler> compiler = (id<MTL4Compiler>)aspf_unwrap(compiler_opt);
         id<MTL4Archive> archive = (id<MTL4Archive>)aspf_unwrap(archive_opt);
         id<MTLLibrary> lib = (id<MTLLibrary>)aspf_unwrap(lib_h);
-        if ((compiler == nil && archive == nil) || lib == nil || !aspf_cstr_nonempty(fn_name) || opts == NULL) {
+        if (!aspf_handle_opt_valid(compiler_opt) || !aspf_handle_opt_valid(archive_opt) ||
+            !aspf_handle_opt_valid(serializer_opt) ||
+            (compiler == nil && archive == nil) || lib == nil || !aspf_cstr_nonempty(fn_name) || opts == NULL) {
             aspf_write_err_cstr(err, err_cap, "invalid compute PSO arguments (need compiler/archive and function)");
             return 0;
         }
@@ -4580,6 +4596,7 @@ int32_t aspf_mtl4_compute_enc_copy_buf(
         if (size == 0) {
             return 0;
         }
+        int32_t rc = 0;
         @try {
             [enc copyFromBuffer:src
                    sourceOffset:(NSUInteger)src_off
@@ -4588,9 +4605,9 @@ int32_t aspf_mtl4_compute_enc_copy_buf(
                            size:(NSUInteger)size];
         } @catch (NSException *ex) {
             (void)ex;
-            return -1;
+            rc = -1;
         }
-        return 0;
+        return rc;
     }
     return -1;
 }
@@ -4608,13 +4625,14 @@ int32_t aspf_mtl4_compute_enc_fill_buf(
         if (offset > blen || len > blen - offset) {
             return -1;
         }
+        int32_t rc = 0;
         @try {
             [enc fillBuffer:buf range:NSMakeRange((NSUInteger)offset, (NSUInteger)len) value:value];
         } @catch (NSException *ex) {
             (void)ex;
-            return -1;
+            rc = -1;
         }
-        return 0;
+        return rc;
     }
     return -1;
 }
@@ -4708,6 +4726,7 @@ int32_t aspf_mtl4_compute_enc_copy_buf_to_tex(
         }
         MTLSize sz = MTLSizeMake((NSUInteger)w, (NSUInteger)h, (NSUInteger)d);
         MTLOrigin org = MTLOriginMake((NSUInteger)dst_x, (NSUInteger)dst_y, (NSUInteger)dst_z);
+        int32_t rc = 0;
         @try {
             if (blit_options != 0) {
                 [enc copyFromBuffer:src
@@ -4733,9 +4752,9 @@ int32_t aspf_mtl4_compute_enc_copy_buf_to_tex(
             }
         } @catch (NSException *ex) {
             (void)ex;
-            return -1;
+            rc = -1;
         }
-        return 0;
+        return rc;
     }
     return -1;
 }
@@ -4760,6 +4779,7 @@ int32_t aspf_mtl4_compute_enc_copy_tex_to_buf(
         }
         MTLOrigin org = MTLOriginMake((NSUInteger)src_x, (NSUInteger)src_y, (NSUInteger)src_z);
         MTLSize sz = MTLSizeMake((NSUInteger)w, (NSUInteger)h, (NSUInteger)d);
+        int32_t rc = 0;
         @try {
             if (blit_options != 0) {
                 [enc copyFromTexture:src
@@ -4785,9 +4805,9 @@ int32_t aspf_mtl4_compute_enc_copy_tex_to_buf(
             }
         } @catch (NSException *ex) {
             (void)ex;
-            return -1;
+            rc = -1;
         }
-        return 0;
+        return rc;
     }
     return -1;
 }
@@ -4809,6 +4829,7 @@ int32_t aspf_mtl4_compute_enc_copy_tex(
             !aspf_tex_region_in_bounds(dst, dst_slice, dst_level, dst_x, dst_y, dst_z, w, h, d)) {
             return -1;
         }
+        int32_t rc = 0;
         @try {
             [enc copyFromTexture:src
                      sourceSlice:(NSUInteger)src_slice
@@ -4821,9 +4842,9 @@ int32_t aspf_mtl4_compute_enc_copy_tex(
                destinationOrigin:MTLOriginMake((NSUInteger)dst_x, (NSUInteger)dst_y, (NSUInteger)dst_z)];
         } @catch (NSException *ex) {
             (void)ex;
-            return -1;
+            rc = -1;
         }
-        return 0;
+        return rc;
     }
     return -1;
 }
@@ -4836,13 +4857,14 @@ int32_t aspf_mtl4_compute_enc_copy_tex_whole(aspf_mtl_t enc_h, aspf_mtl_t src_h,
         if (enc == nil || src == nil || dst == nil) {
             return -1;
         }
+        int32_t rc = 0;
         @try {
             [enc copyFromTexture:src toTexture:dst];
         } @catch (NSException *ex) {
             (void)ex;
-            return -1;
+            rc = -1;
         }
-        return 0;
+        return rc;
     }
     return -1;
 }
@@ -4865,6 +4887,7 @@ int32_t aspf_mtl4_compute_enc_copy_tex_slices(
             (uint64_t)dst_level + (uint64_t)level_count > (uint64_t)[dst mipmapLevelCount]) {
             return -1;
         }
+        int32_t rc = 0;
         @try {
             [enc copyFromTexture:src
                      sourceSlice:(NSUInteger)src_slice
@@ -4876,9 +4899,9 @@ int32_t aspf_mtl4_compute_enc_copy_tex_slices(
                       levelCount:(NSUInteger)level_count];
         } @catch (NSException *ex) {
             (void)ex;
-            return -1;
+            rc = -1;
         }
-        return 0;
+        return rc;
     }
     return -1;
 }
@@ -4890,13 +4913,14 @@ int32_t aspf_mtl4_compute_enc_gen_mipmaps(aspf_mtl_t enc_h, aspf_mtl_t tex_h) {
         if (enc == nil || tex == nil || [tex mipmapLevelCount] <= 1) {
             return -1;
         }
+        int32_t rc = 0;
         @try {
             [enc generateMipmapsForTexture:tex];
         } @catch (NSException *ex) {
             (void)ex;
-            return -1;
+            rc = -1;
         }
-        return 0;
+        return rc;
     }
     return -1;
 }
@@ -4908,13 +4932,14 @@ int32_t aspf_mtl4_compute_enc_optimize_tex_gpu(aspf_mtl_t enc_h, aspf_mtl_t tex_
         if (enc == nil || tex == nil) {
             return -1;
         }
+        int32_t rc = 0;
         @try {
             [enc optimizeContentsForGPUAccess:tex];
         } @catch (NSException *ex) {
             (void)ex;
-            return -1;
+            rc = -1;
         }
-        return 0;
+        return rc;
     }
     return -1;
 }
@@ -5064,7 +5089,7 @@ static inline BOOL aspf_u64_span_fits(uint32_t start, uint32_t count, uint64_t t
     return (uint64_t)start <= total && (uint64_t)count <= total - (uint64_t)start;
 }
 
-static inline BOOL aspf_strided_fits(uint64_t buf_len, uint32_t count, uint64_t stride, uint64_t elem_size) {
+static inline BOOL aspf_strided_fits(uint64_t buf_len, uint64_t count, uint64_t stride, uint64_t elem_size) {
     if (count == 0u) {
         return YES;
     }
@@ -5072,7 +5097,7 @@ static inline BOOL aspf_strided_fits(uint64_t buf_len, uint32_t count, uint64_t 
     if (eff < elem_size) {
         return NO;
     }
-    uint64_t steps = (uint64_t)(count - 1u);
+    uint64_t steps = count - 1u;
     if (steps > 0u && eff > (UINT64_MAX - elem_size) / steps) {
         return NO;
     }
@@ -5916,6 +5941,84 @@ int32_t aspf_mtl_device_supports_raytracing_from_render(aspf_mtl_t dev_h) {
 }
 
 API_AVAILABLE(macos(26.0), ios(26.0))
+static BOOL aspf_mtl_attr_format_layout(uint32_t fmt, uint64_t *out_size, uint64_t *out_align) {
+    uint64_t sz = 0u;
+    uint64_t al = 0u;
+    switch (fmt) {
+        case (uint32_t)MTLAttributeFormatUChar:
+        case (uint32_t)MTLAttributeFormatChar:
+        case (uint32_t)MTLAttributeFormatUCharNormalized:
+        case (uint32_t)MTLAttributeFormatCharNormalized:
+            sz = 1u; al = 1u; break;
+        case (uint32_t)MTLAttributeFormatUChar2:
+        case (uint32_t)MTLAttributeFormatChar2:
+        case (uint32_t)MTLAttributeFormatUChar2Normalized:
+        case (uint32_t)MTLAttributeFormatChar2Normalized:
+            sz = 2u; al = 1u; break;
+        case (uint32_t)MTLAttributeFormatUChar3:
+        case (uint32_t)MTLAttributeFormatChar3:
+        case (uint32_t)MTLAttributeFormatUChar3Normalized:
+        case (uint32_t)MTLAttributeFormatChar3Normalized:
+            sz = 3u; al = 1u; break;
+        case (uint32_t)MTLAttributeFormatUChar4:
+        case (uint32_t)MTLAttributeFormatChar4:
+        case (uint32_t)MTLAttributeFormatUChar4Normalized:
+        case (uint32_t)MTLAttributeFormatChar4Normalized:
+        case (uint32_t)MTLAttributeFormatUChar4Normalized_BGRA:
+            sz = 4u; al = 1u; break;
+        case (uint32_t)MTLAttributeFormatUShort:
+        case (uint32_t)MTLAttributeFormatShort:
+        case (uint32_t)MTLAttributeFormatUShortNormalized:
+        case (uint32_t)MTLAttributeFormatShortNormalized:
+        case (uint32_t)MTLAttributeFormatHalf:
+            sz = 2u; al = 2u; break;
+        case (uint32_t)MTLAttributeFormatUShort2:
+        case (uint32_t)MTLAttributeFormatShort2:
+        case (uint32_t)MTLAttributeFormatUShort2Normalized:
+        case (uint32_t)MTLAttributeFormatShort2Normalized:
+        case (uint32_t)MTLAttributeFormatHalf2:
+            sz = 4u; al = 2u; break;
+        case (uint32_t)MTLAttributeFormatUShort3:
+        case (uint32_t)MTLAttributeFormatShort3:
+        case (uint32_t)MTLAttributeFormatUShort3Normalized:
+        case (uint32_t)MTLAttributeFormatShort3Normalized:
+        case (uint32_t)MTLAttributeFormatHalf3:
+            sz = 6u; al = 2u; break;
+        case (uint32_t)MTLAttributeFormatUShort4:
+        case (uint32_t)MTLAttributeFormatShort4:
+        case (uint32_t)MTLAttributeFormatUShort4Normalized:
+        case (uint32_t)MTLAttributeFormatShort4Normalized:
+        case (uint32_t)MTLAttributeFormatHalf4:
+            sz = 8u; al = 2u; break;
+        case (uint32_t)MTLAttributeFormatFloat:
+        case (uint32_t)MTLAttributeFormatInt:
+        case (uint32_t)MTLAttributeFormatUInt:
+        case (uint32_t)MTLAttributeFormatInt1010102Normalized:
+        case (uint32_t)MTLAttributeFormatUInt1010102Normalized:
+        case (uint32_t)MTLAttributeFormatFloatRG11B10:
+        case (uint32_t)MTLAttributeFormatFloatRGB9E5:
+            sz = 4u; al = 4u; break;
+        case (uint32_t)MTLAttributeFormatFloat2:
+        case (uint32_t)MTLAttributeFormatInt2:
+        case (uint32_t)MTLAttributeFormatUInt2:
+            sz = 8u; al = 4u; break;
+        case (uint32_t)MTLAttributeFormatFloat3:
+        case (uint32_t)MTLAttributeFormatInt3:
+        case (uint32_t)MTLAttributeFormatUInt3:
+            sz = 12u; al = 4u; break;
+        case (uint32_t)MTLAttributeFormatFloat4:
+        case (uint32_t)MTLAttributeFormatInt4:
+        case (uint32_t)MTLAttributeFormatUInt4:
+            sz = 16u; al = 4u; break;
+        default:
+            return NO;
+    }
+    *out_size = sz;
+    *out_align = al;
+    return YES;
+}
+
+API_AVAILABLE(macos(26.0), ios(26.0))
 static MTL4AccelerationStructureDescriptor *aspf_mtl4_make_as_desc(
     uint32_t usage,
     const aspf_mtl4_as_geom_desc_t *geoms, uint32_t geom_count,
@@ -6000,9 +6103,15 @@ static MTL4AccelerationStructureDescriptor *aspf_mtl4_make_as_desc(
             return nil;
         }
         if (g->prim_data_addr != 0u) {
-            if ((g->prim_data_addr & 3u) != 0u || !aspf_u64_range_fits(g->prim_data_addr, g->prim_data_len) ||
+            if (g->prim_data_elem_size == 0u ||
+                (g->prim_data_addr & 3u) != 0u || !aspf_u64_range_fits(g->prim_data_addr, g->prim_data_len) ||
                 (g->prim_data_stride != 0u && g->prim_data_stride < g->prim_data_elem_size)) {
-                aspf_write_err_cstr(err, err_cap, "invalid primitive data buffer range or stride");
+                aspf_write_err_cstr(err, err_cap, "invalid primitive data buffer range, element size, or stride");
+                return nil;
+            }
+            if (!aspf_strided_fits(g->prim_data_len, (uint64_t)g->prim_count, (uint64_t)g->prim_data_stride, (uint64_t)g->prim_data_elem_size)) {
+                aspf_write_err_cstr(err, err_cap, "primitive data buffer too small for primitive count");
+                *out_rc = ASPF_M4_ERR_OUT_OF_BOUNDS;
                 return nil;
             }
         } else if (g->prim_data_len != 0u) {
@@ -6022,14 +6131,33 @@ static MTL4AccelerationStructureDescriptor *aspf_mtl4_make_as_desc(
         MTL4AccelerationStructureGeometryDescriptor *gd = nil;
         if (g->kind == 0u) {
             uint32_t vfmt = g->vertex_format != 0u ? g->vertex_format : (uint32_t)MTLAttributeFormatFloat3;
+            uint64_t v_size = 0u;
+            uint64_t v_align = 0u;
+            if (!aspf_mtl_attr_format_layout(vfmt, &v_size, &v_align)) {
+                aspf_write_err_cstr(err, err_cap, "unknown or unsupported triangle vertex_format");
+                return nil;
+            }
             if (g->index_type > 1u) {
                 aspf_write_err_cstr(err, err_cap, "invalid triangle index_type (> 1)");
                 return nil;
             }
-            if (g->data_addr != 0u && vfmt == (uint32_t)MTLAttributeFormatFloat3) {
-                if ((g->data_addr & 3u) != 0u || (g->data_stride != 0u && (g->data_stride < 12u || (g->data_stride & 3u) != 0u))) {
-                    aspf_write_err_cstr(err, err_cap, "Float3 vertex buffer address/stride must be 4-byte aligned (stride >= 12)");
+            if (g->data_stride != 0u && (g->data_stride < v_size || (g->data_stride & (v_align - 1u)) != 0u)) {
+                aspf_write_err_cstr(err, err_cap, "triangle vertex_stride must be 0 or >= element size and format-aligned");
+                return nil;
+            }
+            if (g->data_addr != 0u) {
+                if ((g->data_addr & (v_align - 1u)) != 0u) {
+                    aspf_write_err_cstr(err, err_cap, "triangle vertex buffer address must match vertex_format alignment");
                     return nil;
+                }
+                if (g->index_addr == 0u) {
+                    uint64_t vert_count = 0u;
+                    if (__builtin_mul_overflow((uint64_t)g->prim_count, 3u, &vert_count) ||
+                        !aspf_strided_fits(g->data_len, vert_count, g->data_stride, v_size)) {
+                        aspf_write_err_cstr(err, err_cap, "triangle vertex buffer too small for triangleCount");
+                        *out_rc = ASPF_M4_ERR_OUT_OF_BOUNDS;
+                        return nil;
+                    }
                 }
             }
             if (g->index_addr != 0u) {
@@ -6283,7 +6411,7 @@ int32_t aspf_mtl4_compute_enc_refit_as(
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         id<MTLAccelerationStructure> src = (id<MTLAccelerationStructure>)aspf_unwrap(src_as_h);
         id<MTLAccelerationStructure> dst = (id<MTLAccelerationStructure>)aspf_unwrap(dst_as_opt);
-        if (enc == nil || src == nil || (refit_options & ~3u) != 0u) {
+        if (enc == nil || src == nil || !aspf_handle_opt_valid(dst_as_opt) || (refit_options & ~3u) != 0u) {
             aspf_write_err_cstr(err, err_cap, "invalid refitAccelerationStructure arguments");
             return ASPF_M4_ERR_INVALID_ARG;
         }
@@ -6668,6 +6796,8 @@ int32_t aspf_mtl4_compute_enc_dispatch_rays(
         id<MTLComputePipelineState> pso = (id<MTLComputePipelineState>)aspf_unwrap(compute_pso_h);
         id<MTL4ArgumentTable> tbl = (id<MTL4ArgumentTable>)aspf_unwrap(arg_table_h);
         if (enc == nil || pso == nil || tbl == nil || desc == NULL ||
+            !aspf_handle_opt_valid(desc->accel) || !aspf_handle_opt_valid(desc->vft) ||
+            !aspf_handle_opt_valid(desc->ift) ||
             desc->tg_x == 0u || desc->tg_y == 0u || desc->tg_z == 0u) {
             aspf_write_err_cstr(err, err_cap, "invalid dispatch_rays arguments");
             return ASPF_M4_ERR_INVALID_ARG;
@@ -6745,7 +6875,11 @@ int32_t aspf_mtl4_mesh_pso_new(
         id<MTL4Compiler> compiler = (id<MTL4Compiler>)aspf_unwrap(compiler_opt);
         id<MTL4Archive> archive = (id<MTL4Archive>)aspf_unwrap(archive_opt);
         id<MTLLibrary> mesh_lib = (id<MTLLibrary>)aspf_unwrap(mesh_lib_h);
-        if (out_pso == NULL || (compiler == nil && archive == nil) ||
+        if (out_pso == NULL ||
+            !aspf_handle_opt_valid(compiler_opt) || !aspf_handle_opt_valid(archive_opt) ||
+            !aspf_handle_opt_valid(serializer_opt) || !aspf_handle_opt_valid(obj_lib_opt) ||
+            !aspf_handle_opt_valid(fs_lib_opt) ||
+            (compiler == nil && archive == nil) ||
             mesh_lib == nil || !aspf_cstr_nonempty(mesh_name) || opts == NULL) {
             aspf_write_err_cstr(err, err_cap, "invalid mesh PSO arguments (need compiler/archive and mesh function)");
             return ASPF_M4_ERR_INVALID_ARG;
@@ -7206,8 +7340,10 @@ int32_t aspf_mtl4fx_temporal_encode(
         id<MTL4FXTemporalScaler> s = (id<MTL4FXTemporalScaler>)aspf_unwrap(scaler_h);
         id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)aspf_unwrap(cb_h);
         if (s == nil || cb == nil || params == NULL ||
-            params->color_tex == 0u || params->depth_tex == 0u ||
-            params->motion_tex == 0u || params->output_tex == 0u ||
+            !aspf_handle_req_valid(params->color_tex) || !aspf_handle_req_valid(params->depth_tex) ||
+            !aspf_handle_req_valid(params->motion_tex) || !aspf_handle_req_valid(params->output_tex) ||
+            !aspf_handle_opt_valid(params->exposure_tex) || !aspf_handle_opt_valid(params->reactive_mask_tex) ||
+            !aspf_handle_opt_valid(params->fence) ||
             (params->flags & ~3u) != 0u ||
             !isfinite(params->pre_exposure) || params->pre_exposure <= 0.0f ||
             !isfinite(params->jitter_offset_x) || !isfinite(params->jitter_offset_y) ||
@@ -7434,8 +7570,13 @@ int32_t aspf_mtl4fx_temporal_denoised_encode(
         id<MTL4FXTemporalDenoisedScaler> s = (id<MTL4FXTemporalDenoisedScaler>)aspf_unwrap(scaler_h);
         id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)aspf_unwrap(cb_h);
         if (s == nil || cb == nil || params == NULL ||
-            params->color_tex == 0u || params->depth_tex == 0u ||
-            params->motion_tex == 0u || params->output_tex == 0u ||
+            !aspf_handle_req_valid(params->color_tex) || !aspf_handle_req_valid(params->depth_tex) ||
+            !aspf_handle_req_valid(params->motion_tex) || !aspf_handle_req_valid(params->output_tex) ||
+            !aspf_handle_opt_valid(params->diffuse_albedo_tex) || !aspf_handle_opt_valid(params->specular_albedo_tex) ||
+            !aspf_handle_opt_valid(params->normal_tex) || !aspf_handle_opt_valid(params->roughness_tex) ||
+            !aspf_handle_opt_valid(params->specular_hit_distance_tex) || !aspf_handle_opt_valid(params->denoise_strength_mask_tex) ||
+            !aspf_handle_opt_valid(params->transparency_overlay_tex) || !aspf_handle_opt_valid(params->exposure_tex) ||
+            !aspf_handle_opt_valid(params->reactive_mask_tex) || !aspf_handle_opt_valid(params->fence) ||
             (params->flags & ~3u) != 0u ||
             !isfinite(params->pre_exposure) || params->pre_exposure <= 0.0f ||
             !isfinite(params->jitter_offset_x) || !isfinite(params->jitter_offset_y) ||
@@ -7673,8 +7814,10 @@ int32_t aspf_mtl4fx_frame_interpolator_encode(
         id<MTL4FXFrameInterpolator> fi = (id<MTL4FXFrameInterpolator>)aspf_unwrap(interp_h);
         id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)aspf_unwrap(cb_h);
         if (fi == nil || cb == nil || params == NULL ||
-            params->color_tex == 0u || params->depth_tex == 0u ||
-            params->motion_tex == 0u || params->output_tex == 0u ||
+            !aspf_handle_req_valid(params->color_tex) || !aspf_handle_req_valid(params->depth_tex) ||
+            !aspf_handle_req_valid(params->motion_tex) || !aspf_handle_req_valid(params->output_tex) ||
+            !aspf_handle_opt_valid(params->prev_color_tex) || !aspf_handle_opt_valid(params->ui_tex) ||
+            !aspf_handle_opt_valid(params->distortion_tex) || !aspf_handle_opt_valid(params->fence) ||
             (params->flags & ~0xFu) != 0u ||
             !isfinite(params->delta_time) || params->delta_time <= 0.0f ||
             !isfinite(params->near_plane) || params->near_plane <= 0.0f ||

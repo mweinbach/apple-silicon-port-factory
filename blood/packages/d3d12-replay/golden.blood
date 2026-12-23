@@ -1,12 +1,16 @@
 /// Deterministic golden readback containers, pixel-format conversion, PNG/PPM/raw
-/// and hash-file codecs (pure Blood via `std.compress.deflate`, `std.hash.crc32`,
-/// `std.crypto.sha256`), and exact / max-delta / PSNR comparison.
+/// and hash-file codecs (via `std.compress.deflate`, `std.hash.crc32`, and Apple
+/// `CommonCrypto` `CC_SHA256`), and exact / max-delta / PSNR comparison.
 namespace d3d12_replay
 
 /// Maximum golden file size accepted when reading from disk (128 MiB).
 priv const MAX_GOLDEN_BYTES: u64 = 128 * 1024 * 1024
 /// Maximum image dimension accepted by PNG/PPM decoders.
 priv const MAX_GOLDEN_DIM: u32 = 16384
+/// Maximum total pixel count accepted by PNG/PPM decoders (64 MP, e.g. 8000x8000).
+priv const MAX_GOLDEN_PIXELS: u64 = 64_000_000
+/// Upper bound on initial zlib inflate buffer preallocation (8 MiB).
+priv const MAX_GOLDEN_INFLATE_HINT: u64 = 8 * 1024 * 1024
 /// Standard 8-byte PNG file signature.
 priv const PNG_SIG: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
 
@@ -49,7 +53,7 @@ pub fn FrameImage.fnv1a64(img: FrameImage) -> u64 {
 }
 
 /// Compute lowercase 64-character SHA-256 hex digest over tightly-packed RGBA8 pixel bytes.
-pub fn FrameImage.sha256_hex(img: FrameImage) -> str {
+pub fn FrameImage.sha256_hex(img: FrameImage) -> str needs { ReplaySha256Ffi } {
     sha256_bytes_hex(img.rgba.view_of())
 }
 
@@ -75,7 +79,7 @@ pub fn CapturedOutput.fnv1a64_hex(out: CapturedOutput) -> str {
 }
 
 /// Return deterministic lowercase 64-character SHA-256 hex digest of the payload bytes.
-pub fn CapturedOutput.sha256_hex(out: CapturedOutput) -> str {
+pub fn CapturedOutput.sha256_hex(out: CapturedOutput) -> str needs { ReplaySha256Ffi } {
     match out {
         .Image(img) => img.sha256_hex()
         .Buffer { bytes, .. } => sha256_bytes_hex(bytes.view_of())
@@ -225,7 +229,7 @@ priv fn compute_psnr(sq_sum: f64, sample_count: u64) -> (f64, Option<f64>) {
 }
 
 /// Compare two `FrameImage`s across `min(got.channels, expected.channels)` channels (`3` or `4`).
-pub fn compare_images(got: FrameImage, expected: FrameImage) -> GoldenDiff fails { GoldenError } {
+pub fn compare_images(got: FrameImage, expected: FrameImage) -> GoldenDiff needs { ReplaySha256Ffi } fails { GoldenError } {
     if got.width != expected.width || got.height != expected.height {
         fail .Format {
             message: "image dimensions differ: got ${got.width}x${got.height}, expected ${expected.width}x${expected.height}"
@@ -300,7 +304,7 @@ pub fn compare_images(got: FrameImage, expected: FrameImage) -> GoldenDiff fails
 }
 
 /// Compare two raw byte buffers byte-for-byte with max-abs-diff and PSNR metrics.
-pub fn compare_buffers(got: [u8], expected: [u8]) -> GoldenDiff fails { GoldenError } {
+pub fn compare_buffers(got: [u8], expected: [u8]) -> GoldenDiff needs { ReplaySha256Ffi } fails { GoldenError } {
     if got.len() != expected.len() {
         fail .Format {
             message: "buffer lengths differ: got ${got.len()} bytes, expected ${expected.len()} bytes"
@@ -639,12 +643,17 @@ pub fn decode_png(png: [u8]) -> FrameImage fails { GoldenError } {
     let bpp: u64 = if color_type == 6u8 { 4u64 } else { 3u64 }
     let w = width.to_u64()
     let h = height.to_u64()
+    if w * h > MAX_GOLDEN_PIXELS {
+        fail .Format { message: "PNG pixel count ${w * h} exceeds limit $MAX_GOLDEN_PIXELS" }
+    }
     let stride = w * bpp
     let expected_raw = (stride + 1u64) * h
+    let scaled_hint = std.u64.saturating_mul(idat.len(), 16u64)
+    let size_hint = std.num.min(expected_raw, std.num.min(scaled_hint, MAX_GOLDEN_INFLATE_HINT))
     let zopts = std.compress.deflate.Options {
         max_out: expected_raw
         max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS
-        size_hint: expected_raw
+        size_hint: size_hint
     }
     let raw = try { std.compress.deflate.inflate_zlib(idat.view_of(), zopts)? } catch {
         _ => fail .Format { message: "PNG zlib inflate failed" }
@@ -764,6 +773,9 @@ pub fn decode_ppm_p6(data: [u8]) -> FrameImage fails { GoldenError } {
     pos += 1u64
     let w = width.to_u64()
     let h = height.to_u64()
+    if w * h > MAX_GOLDEN_PIXELS {
+        fail .Format { message: "PPM pixel count ${w * h} exceeds limit $MAX_GOLDEN_PIXELS" }
+    }
     let need = w * h * 3u64
     if data.len() - pos != need {
         fail .Format { message: "PPM pixel payload length ${data.len() - pos} != expected $need" }
@@ -846,7 +858,7 @@ priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { GoldenError } 
     }
 }
 
-priv fn format_hash_file(out: CapturedOutput) -> Vec<u8> {
+priv fn format_hash_file(out: CapturedOutput) -> Vec<u8> needs { ReplaySha256Ffi } {
     let fnv = out.fnv1a64_hex()
     let sha = out.sha256_hex()
     let text = match out {
@@ -858,7 +870,7 @@ priv fn format_hash_file(out: CapturedOutput) -> Vec<u8> {
 }
 
 /// Write `out` to `path` as `.png`, `.ppm`, `.raw`/`.bin`, or a deterministic hash text file.
-pub fn write_golden_file(path: str, out: CapturedOutput) needs { std.sys.Fs } fails { GoldenError } {
+pub fn write_golden_file(path: str, out: CapturedOutput) needs { std.sys.Fs, ReplaySha256Ffi } fails { GoldenError } {
     let payload: Vec<u8> = match golden_kind_for_path(path) {
         .Png => match out {
             .Image(img) => encode_png_rgba8(img)?
@@ -874,8 +886,26 @@ pub fn write_golden_file(path: str, out: CapturedOutput) needs { std.sys.Fs } fa
         }
         .HashText => format_hash_file(out)
     }
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => {
+            if st.kind is .Symlink {
+                fail .Io { path: path.clone(), message: "refusing to overwrite symlink" }
+            }
+            if st.kind is .Dir {
+                fail .Io { path: path.clone(), message: "is a directory" }
+            }
+            if !(st.kind is .File) {
+                fail .Io { path: path.clone(), message: "not a regular file" }
+            }
+        }
+        .Err(std.sys.IoError { kind, .. }) => {
+            if !(kind is .NotFound) {
+                fail .Io { path: path.clone(), message: io_kind_str(kind) }
+            }
+        }
+    }
     ensure_parent_dir(path)?
-    try { std.sys.Fs.write(path, payload)? } catch {
+    try { std.sys.Fs.write_atomic(path, payload.view_of())? } catch {
         std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), message: io_kind_str(kind) }
     }
 }
@@ -928,7 +958,7 @@ priv fn split_ws_tokens(line: str) -> Vec<str> {
     out
 }
 
-priv fn verify_hash_text(path: str, text: str, out: CapturedOutput) -> GoldenCheck fails { GoldenError } {
+priv fn verify_hash_text(path: str, text: str, out: CapturedOutput) -> GoldenCheck needs { ReplaySha256Ffi } fails { GoldenError } {
     let lines = text.lines()
     let line_opt: Option<str> = .None
     for i in 0u64..lines.len() {
@@ -1024,7 +1054,7 @@ pub fn verify_golden_file(
     path: str,
     out: CapturedOutput,
     tol: GoldenTolerance,
-) -> GoldenCheck needs { std.sys.Fs } fails { GoldenError } {
+) -> GoldenCheck needs { std.sys.Fs, ReplaySha256Ffi } fails { GoldenError } {
     let bytes = try { read_regular_bounded(path, MAX_GOLDEN_BYTES)? } catch {
         e => fail .Io { path: path.clone(), message: e.message() }
     }

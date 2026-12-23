@@ -418,13 +418,69 @@ priv fn resolve_read_candidate(
 }
 
 priv fn read_header_prefix(host_path: str, max_len: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let .Ok(fd) = (try std.sys.Fs.open(host_path, .Read)) else { return .None }
-    defer std.sys.Fs.close_quiet(move fd)
+    if max_len == 0 {
+        return .Some(Vec.new())
+    }
+    let .Ok(fd) = (try std.sys.Fs.open(host_path, .ReadNonBlockNoFollow)) else { return .None }
     let buf = std.bytes.Bytes.with_capacity(max_len)
-    if (try std.sys.Fs.read_at(fd, 0, max_len, mut buf)).is_err() {
+    let ok = true
+    if (try std.sys.Fs.stat_fd(fd)) is .Ok(st) && (st.kind is .File) {
+        let off: u64 = 0
+        while off < max_len {
+            let .Ok(got) = (try std.sys.Fs.read_at(fd, off, max_len - off, mut buf)) else {
+                ok = false
+                break
+            }
+            if got == 0 {
+                break
+            }
+            off += got
+        }
+    } else {
+        ok = false
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !ok {
         return .None
     }
     .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+priv fn write_regular_nofollow(host_path: str, bytes: [u8]) -> Result<(), std.sys.IoKind> needs { std.sys.Fs } {
+    match factory_doctor.lstat_kind(host_path) {
+        .Some(.Symlink) => return .Err(.Denied)
+        .Some(.Dir) => return .Err(.IsDir)
+        .Some(.Other) => return .Err(.Denied)
+        .Some(.File) | .None => {}
+    }
+    let fd = match (try std.sys.Fs.open(host_path, .ReadWriteCreateNoFollow)) {
+        .Ok(f) => move f
+        .Err(e) => return .Err(e.kind)
+    }
+    let res: Result<(), std.sys.IoKind> = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(st) => {
+            if !(st.kind is .File) {
+                .Err(if st.kind is .Dir { .IsDir } else { .Denied })
+            } else {
+                match (try std.sys.Fs.truncate(fd, 0)) {
+                    .Err(e) => .Err(e.kind)
+                    .Ok(()) => {
+                        if bytes.is_empty() {
+                            .Ok(())
+                        } else {
+                            match (try std.sys.Fs.write_all(fd, bytes)) {
+                                .Ok(()) => .Ok(())
+                                .Err(e) => .Err(e.kind)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Err(e) => .Err(e.kind)
+    }
+    std.sys.Fs.close_quiet(move fd)
+    res
 }
 
 priv fn map_io_err_u16(e: std.sys.IoError) -> u16 {
@@ -442,7 +498,7 @@ priv fn flush_lz_file(mut file: LzFile) -> bool needs { std.sys.Fs } {
         file.dirty = false
         return true
     }
-    if (try std.sys.Fs.write(path, file.data)).is_err() {
+    if write_regular_nofollow(path, file.data.view_of()).is_err() {
         return false
     }
     file.dirty = false
@@ -508,10 +564,17 @@ priv fn lz_open_file_impl(
                 return LZERROR_BADINHANDLE
             }
         }
-        if (try std.sys.Fs.write(host, Vec.new())).is_err() {
-            write_ofstruct(reopen_buf_va, win_path, 3u16)
-            set_last_error(ERROR_PATH_NOT_FOUND)
-            return LZERROR_BADINHANDLE
+        match write_regular_nofollow(host, b"") {
+            .Ok(()) => {}
+            .Err(kind) => {
+                let (ofs_code, win_code): (u16, u32) = match kind {
+                    .NotFound | .NotDir => (3u16, ERROR_PATH_NOT_FOUND)
+                    _ => (5u16, ERROR_ACCESS_DENIED)
+                }
+                write_ofstruct(reopen_buf_va, win_path, ofs_code)
+                set_last_error(win_code)
+                return LZERROR_BADINHANDLE
+            }
         }
         let .Some(handle) = state.lz_files.insert(LzFile {
             data: Vec.new()

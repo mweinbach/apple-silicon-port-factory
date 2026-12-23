@@ -150,9 +150,18 @@ priv fn fmt_hex_bytes(bytes: [u8]) -> str {
     out
 }
 
-/// Compute lowercase 64-character SHA-256 hex digest of `bytes`.
-priv fn sha256_bytes_hex(bytes: [u8]) -> str {
-    let digest = std.crypto.sha256(bytes)
+/// Raw C-ABI service wrapping Apple `CommonCrypto` `CC_SHA256` (`libSystem`).
+pub shareable extern service ReplaySha256Ffi {
+    fn sha256(@ptr data: [u8], len: u64, @ptr mut out: [u8]) = "aspf_d3d12r_sha256"
+}
+
+/// Compute lowercase 64-character SHA-256 hex digest of `bytes` via Apple
+/// `CommonCrypto` (`CC_SHA256` in `libSystem`).
+priv fn sha256_bytes_hex(bytes: [u8]) -> str needs { ReplaySha256Ffi } {
+    let digest: [u8; 32] = [0u8; 32]
+    let dummy: [u8; 1] = [0u8]
+    let src: [u8] = if bytes.is_empty() { dummy } else { bytes }
+    ReplaySha256Ffi.sha256(src, bytes.len(), mut digest)
     fmt_hex_bytes(digest)
 }
 

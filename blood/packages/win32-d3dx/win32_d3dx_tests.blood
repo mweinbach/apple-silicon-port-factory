@@ -916,3 +916,34 @@ test "extra math, inline helpers, D3DX10CreateBlob, 0-byte buffer, and stub clea
         assert (guest_rd_u64(out_a) ?? 1) == 0
     }
 }
+
+test "QueryInterface returns E_POINTER without leaking refcount on bad ppv_va" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = D3dxState.new()?
+        defer state.destroy()
+        let (base, len) = alloc_scratch(1)?
+        defer free_scratch(base, len)
+
+        let pp_va = base + 8
+        let iid_va = base + 32
+        write_guid(iid_va, IID_IUnknown)
+
+        assert call_exp(mut state, "D3DXCreateBuffer", Win64Args.from_host_call(16, pp_va, 0, 0, 0)).rax == 0
+        let buf_va = guest_rd_u64(pp_va) ?? 0
+        assert buf_va != 0
+        assert buffer_query_interface(mut state, buf_va, iid_va, 0u64) == E_POINTER
+        assert buffer_query_interface(mut state, buf_va, iid_va, std.u64.MAX - 3u64) == E_POINTER
+        assert buffer_add_ref(mut state, buf_va) == 2u32
+        assert buffer_release(mut state, buf_va) == 1u32
+        assert buffer_release(mut state, buf_va) == 0u32
+
+        assert call_exp(mut state, "D3DXCreateMatrixStack", Win64Args.from_host_call(0, pp_va, 0, 0, 0)).rax == 0
+        let stk_va = guest_rd_u64(pp_va) ?? 0
+        assert stk_va != 0
+        assert mstack_query_interface(mut state, stk_va, iid_va, 0u64) == E_POINTER
+        assert mstack_query_interface(mut state, stk_va, iid_va, std.u64.MAX - 3u64) == E_POINTER
+        assert mstack_add_ref(mut state, stk_va) == 2u32
+        assert mstack_release(mut state, stk_va) == 1u32
+        assert mstack_release(mut state, stk_va) == 0u32
+    }
+}

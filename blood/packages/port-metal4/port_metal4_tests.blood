@@ -1968,3 +1968,74 @@ test "v3 metalfx temporal denoised and frame interpolator" {
         }
     }
 }
+
+test "v3 as descriptor bounds format validation and misaligned handles" {
+    provide { Metal4Ffi } {
+        let pool = pool_push()
+        defer pool_pop(pool)
+
+        // Misaligned handles (low 3 bits set) are safely ignored / rejected as nil.
+        assert retain(MtlHandle { raw: 1u64 }).is_null()
+        assert retain(MtlHandle { raw: 5u64 }).is_null()
+        release(MtlHandle { raw: 1u64 })
+        release(MtlHandle { raw: 7u64 })
+        assert !Device { raw: 1u64 }.supports_raytracing()
+        assert !Device { raw: 3u64 }.supports_raytracing_from_render()
+
+        let dev = create_default_device()?
+        defer release(dev.handle())
+        if !dev.supports_raytracing() {
+            return
+        }
+
+        // Truncated non-indexed Float3 triangle vertex buffers (1 tri needs 36 B; 2 tris @ stride 16 need 92 B).
+        let trunc1 = [AccelGeometryDesc.triangles(0x1000u64, 32u64, 12u64, 1u32)]
+        assert (try dev.acceleration_structure_sizes(AS_USAGE_NONE, trunc1, .None)) is .Err(.OutOfBounds)
+        let trunc2 = [AccelGeometryDesc.triangles(0x1000u64, 91u64, 16u64, 2u32)]
+        assert (try dev.acceleration_structure_sizes(AS_USAGE_NONE, trunc2, .None)) is .Err(.OutOfBounds)
+
+        // Unknown vertex_format values are rejected as InvalidArgument.
+        let bad_fmt = AccelGeometryDesc.triangles(0u64, 0u64, 0u64, 1u32)
+        bad_fmt.vertex_format = 999u32
+        assert (try dev.acceleration_structure_sizes(AS_USAGE_NONE, [bad_fmt], .None)) is .Err(.InvalidArgument { .. })
+        let gap_fmt = AccelGeometryDesc.triangles(0u64, 0u64, 0u64, 1u32)
+        gap_fmt.vertex_format = 43u32
+        assert (try dev.acceleration_structure_sizes(AS_USAGE_NONE, [gap_fmt], .None)) is .Err(.InvalidArgument { .. })
+
+        // Half3 (26: size 6, align 2) alignment, stride, and bounds checks.
+        let half3_addr = AccelGeometryDesc.triangles(0x1001u64, 18u64, 6u64, 1u32)
+        half3_addr.vertex_format = 26u32
+        assert (try dev.acceleration_structure_sizes(AS_USAGE_NONE, [half3_addr], .None)) is .Err(.InvalidArgument { .. })
+        let half3_stride = AccelGeometryDesc.triangles(0x1000u64, 24u64, 7u64, 1u32)
+        half3_stride.vertex_format = 26u32
+        assert (try dev.acceleration_structure_sizes(AS_USAGE_NONE, [half3_stride], .None)) is .Err(.InvalidArgument { .. })
+        let half3_trunc = AccelGeometryDesc.triangles(0x1000u64, 16u64, 6u64, 1u32)
+        half3_trunc.vertex_format = 26u32
+        assert (try dev.acceleration_structure_sizes(AS_USAGE_NONE, [half3_trunc], .None)) is .Err(.OutOfBounds)
+
+        // primitiveDataBuffer zero element size -> InvalidArgument; truncated -> OutOfBounds.
+        let pd_zero = AccelGeometryDesc.triangles(0x1000u64, 36u64, 12u64, 1u32)
+        pd_zero.prim_data_addr = 0x2000u64
+        pd_zero.prim_data_len = 16u64
+        pd_zero.prim_data_elem_size = 0u32
+        assert (try dev.acceleration_structure_sizes(AS_USAGE_NONE, [pd_zero], .None)) is .Err(.InvalidArgument { .. })
+
+        let pd_trunc1 = AccelGeometryDesc.triangles(0x1000u64, 36u64, 12u64, 1u32)
+        pd_trunc1.prim_data_addr = 0x2000u64
+        pd_trunc1.prim_data_len = 12u64
+        pd_trunc1.prim_data_stride = 16u32
+        pd_trunc1.prim_data_elem_size = 16u32
+        assert (try dev.acceleration_structure_sizes(AS_USAGE_NONE, [pd_trunc1], .None)) is .Err(.OutOfBounds)
+
+        let pd_trunc2 = AccelGeometryDesc.triangles(0x1000u64, 72u64, 12u64, 2u32)
+        pd_trunc2.prim_data_addr = 0x2000u64
+        pd_trunc2.prim_data_len = 24u64
+        pd_trunc2.prim_data_stride = 16u32
+        pd_trunc2.prim_data_elem_size = 12u32
+        assert (try dev.acceleration_structure_sizes(AS_USAGE_NONE, [pd_trunc2], .None)) is .Err(.OutOfBounds)
+
+        // Misaligned optional serializer handle rejected by compiler_new_with_serializer.
+        let err_buf: [u8; 256] = [0; 256]
+        assert Metal4Ffi.compiler_new_with_serializer(dev.raw, 1u64, c"", mut err_buf, 256u32) == 0u64
+    }
+}

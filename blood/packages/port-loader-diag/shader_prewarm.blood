@@ -65,9 +65,13 @@ pub fn PrewarmWorklist.write_json(wl: PrewarmWorklist, mut w: std.json.Writer) {
     w.end_object()
 }
 
+priv const MAX_PREWARM_JSON_INIT_CAP: u64 = 1_048_576
+
 /// Serialize `wl` to compact strict RFC 8259 JSON via `std.json.Writer`.
 pub fn PrewarmWorklist.to_json(wl: PrewarmWorklist) -> str {
-    let w = std.json.Writer.with_capacity(128 + wl.estimated_count * 36)
+    let actual = std.u64.saturating_add(wl.pending.len(), wl.cached.len())
+    let raw_cap = std.u64.saturating_add(128u64, std.u64.saturating_mul(actual, 36u64))
+    let w = std.json.Writer.with_capacity(std.num.min(raw_cap, MAX_PREWARM_JSON_INIT_CAP))
     wl.write_json(mut w)
     w.finish()
 }

@@ -775,6 +775,26 @@ pub struct XcodebuildSpec {
     pub action: str = "build"
 }
 
+priv fn validate_xcodebuild_action(action: str) fails { IosSignError } {
+    validate_non_flag_arg("action", action)?
+    match action {
+        "build"
+        | "archive"
+        | "clean"
+        | "analyze"
+        | "test"
+        | "build-for-testing"
+        | "test-without-building"
+        | "install"
+        | "installsrc"
+        | "docbuild" => {}
+        _ => fail .InvalidArgument {
+            name: "action"
+            reason: "unsupported xcodebuild action '$action' (expected a known action without '=' or whitespace)"
+        }
+    }
+}
+
 /// Build an argv-only `xcodebuild` `CommandSpec` (never a shell string), strictly
 /// validating all paths, bundle ID, deployment target, and optional Team ID.
 pub fn xcodebuild_command(spec: XcodebuildSpec) -> factory_bundle.CommandSpec fails { IosSignError } {
@@ -787,7 +807,7 @@ pub fn xcodebuild_command(spec: XcodebuildSpec) -> factory_bundle.CommandSpec fa
     validate_non_flag_single_name("product_name", spec.product_name)?
     validate_bundle_id(spec.bundle_id)?
     let _ = validate_ios_min_os(spec.deployment_target)?
-    validate_non_flag_arg("action", spec.action)?
+    validate_xcodebuild_action(spec.action)?
     if spec.team_id is .Some(tid) {
         validate_team_id(tid)?
     }

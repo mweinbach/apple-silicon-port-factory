@@ -131,6 +131,39 @@ priv fn create_random_kdf_handle() -> Option<u64> needs { win32_bcrypt.BcryptApp
     res
 }
 
+@derive(Copy, Eq)
+priv enum HookKeyStatus {
+    UseEphemeral
+    Provided
+    Denied
+}
+
+/// Fetch an optional host-supplied DPAPI master key into caller-owned `out_key`
+/// without propagating the `Copy` `DpapiKeyResult` into `acquire_dpapi_kdf`, and
+/// scrub both the matched payload binding and enum local before returning.
+priv fn fetch_dpapi_hook_key(
+    local_machine: bool,
+    mut out_key: [u8; 32],
+) -> HookKeyStatus needs { win32_bcrypt.BcryptAppleFfi, DpapiKeyHook } {
+    let zero_key: [u8; 32] = [0u8; 32]
+    let res = DpapiKeyHook.get_master_key(local_machine)
+    let taken = std.mem.replace(mut res, .Provided(zero_key))
+    res = .UseEphemeral
+    let status: HookKeyStatus = match move taken {
+        .Provided(key) => {
+            for i in 0u64..32u64 {
+                out_key[i] = key[i]
+            }
+            win32_bcrypt.secure_zero(mut key)
+            .Provided
+        }
+        .Denied => .Denied
+        .UseEphemeral => .UseEphemeral
+    }
+    win32_bcrypt.secure_zero(mut zero_key)
+    status
+}
+
 /// Acquire `(kdf_handle, owned_temp)` for DPAPI subkey derivation.
 priv fn acquire_dpapi_kdf(
     mut state: CryptExtraState,
@@ -141,18 +174,23 @@ priv fn acquire_dpapi_kdf(
         return .Err(ERROR_INVALID_HANDLE)
     }
     if !for_memory {
-        match DpapiKeyHook.get_master_key(local_machine) {
-            .Provided(key) => {
-                let mut_key = key
-                let maybe_h = create_hmac_handle_from_key(mut_key, true)
-                win32_bcrypt.secure_zero(mut mut_key)
+        let raw_key: [u8; 32] = [0u8; 32]
+        match fetch_dpapi_hook_key(local_machine, mut raw_key) {
+            .Provided => {
+                let maybe_h = create_hmac_handle_from_key(raw_key, true)
+                win32_bcrypt.secure_zero(mut raw_key)
                 let .Some(h) = maybe_h else {
                     return .Err(ERROR_NOT_ENOUGH_MEMORY)
                 }
                 return .Ok((h, true))
             }
-            .Denied => return .Err(ERROR_ACCESS_DENIED)
-            .UseEphemeral => {}
+            .Denied => {
+                win32_bcrypt.secure_zero(mut raw_key)
+                return .Err(ERROR_ACCESS_DENIED)
+            }
+            .UseEphemeral => {
+                win32_bcrypt.secure_zero(mut raw_key)
+            }
         }
     }
     if for_memory {
@@ -494,6 +532,12 @@ priv fn read_optional_wstr_raw_bytes(
     .Ok(.Some(move buf))
 }
 
+priv fn secure_zero_opt_vec(mut opt: Option<Vec<u8>>) needs { win32_bcrypt.BcryptAppleFfi } {
+    if std.mem.replace(mut opt, .None) is .Some(v) && !v.is_empty() {
+        win32_bcrypt.secure_zero(mut v.view_of_mut())
+    }
+}
+
 priv fn write_data_blob_header(blob_va: u64, cb_data: u32, pb_data: u64) -> bool needs { port_guest_mem.GuestMemSys } {
     guest_write_u32(blob_va, cb_data) && guest_write_u64(blob_va + 8, pb_data)
 }
@@ -550,6 +594,7 @@ pub fn crypt_protect_data(
             .Ok(v) => move v
             .Err(e) => {
                 if !data_in.is_empty() { win32_bcrypt.secure_zero(mut data_in.view_of_mut()) }
+                secure_zero_opt_vec(mut descr_opt)
                 set_last_error(e)
                 return WIN32_FALSE
             }
@@ -563,11 +608,12 @@ pub fn crypt_protect_data(
         .None => 0
     }
     let inner_bytes = std.bytes.Bytes.with_capacity(4 + descr_len + data_in.len())
-    match descr_opt {
+    match std.mem.replace(mut descr_opt, .None) {
         .Some(d) => {
             port_bytes.append_u32_le(mut inner_bytes, d.len().to_u32())
             if !d.is_empty() {
                 inner_bytes.push_bytes(d.view_of())
+                win32_bcrypt.secure_zero(mut d.view_of_mut())
             }
         }
         .None => {

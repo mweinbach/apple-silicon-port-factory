@@ -2662,58 +2662,116 @@ priv fn read_attrib_component(data: [u8], offset: u64, ty: u32, normalized: bool
     }
 }
 
+/// Maximum packed `[f32; 4]` attribute elements materialized for a single draw (64 MiB).
+priv const MAX_PACKED_VERTEX_ELEMS: u64 = 4_194_304
+/// Maximum decoded element indices materialized for a single indexed draw (64 MiB of `u32`).
+priv const MAX_DRAW_ELEMENTS: u64 = 16_777_216
+
 priv fn pack_vertex_attributes(
     ctx: GlContext,
     sg: ShareGroup,
     attributes: [shader_types.OpenGlVariable],
     start_vertex: u64,
-    total_vertices: u64,
-) -> Option<Vec<[f32; 4]>> {
+    end_vertex: u64,
+) -> Result<Vec<[f32; 4]>, u32> {
     let n_attrs = attributes.len()
-    if n_attrs == 0u64 || total_vertices == 0u64 {
-        return .Some([])
+    if n_attrs == 0u64 || end_vertex <= start_vertex {
+        return .Ok([])
     }
-    let total_elems = (try port_bytes.checked_mul_u64(total_vertices, n_attrs)).ok()?
-    let out: Vec<[f32; 4]> = Vec.with_capacity(total_elems)
-    for _ in 0u64..total_elems {
-        out.push([0.0f32, 0.0f32, 0.0f32, 1.0f32])
-    }
+    let last_vertex = end_vertex - 1u64
+    let packed_vertices = end_vertex - start_vertex
+    // Pass 1: validate every enabled attribute's VBO range (checked math) BEFORE allocating.
     for a in 0u64..n_attrs {
         let loc = attributes[a].location.to_u64()
         if loc >= MAX_VERTEX_ATTRIBS.to_u64() {
-            return .None
+            return .Err(GL_INVALID_OPERATION)
         }
         let attr: VertexAttrib = if ctx.bound_vao == 0u32 {
             ctx.default_vao.attribs[loc]
         } else {
             match ctx.vaos.get_view(ctx.bound_vao) {
                 .Some(vao) => vao.attribs[loc]
-                .None => return .None
+                .None => return .Err(GL_INVALID_OPERATION)
             }
         }
         if !attr.enabled {
             continue
         }
         if attr.buffer_id == 0u32 {
-            return .None
+            return .Err(GL_INVALID_OPERATION)
         }
-        let .Some(buf) = sg.buffers.get_view(attr.buffer_id) else { return .None }
-        let comp_bytes = attrib_component_bytes(attr.ty)?
+        let .Some(buf) = sg.buffers.get_view(attr.buffer_id) else { return .Err(GL_INVALID_OPERATION) }
+        if attr.size < 1 || attr.size > 4 || attr.stride < 0 {
+            return .Err(GL_INVALID_OPERATION)
+        }
+        let .Some(comp_bytes) = attrib_component_bytes(attr.ty) else { return .Err(GL_INVALID_OPERATION) }
         let size_u64 = attr.size.to_u64()
-        let elem_bytes = (try port_bytes.checked_mul_u64(size_u64, comp_bytes)).ok()?
+        let .Ok(elem_bytes) = (try port_bytes.checked_mul_u64(size_u64, comp_bytes)) else {
+            return .Err(GL_INVALID_OPERATION)
+        }
         let stride = if attr.stride == 0 { elem_bytes } else { attr.stride.to_u64() }
-        for v in start_vertex..total_vertices {
-            let v_off = checked_offset(attr.offset, v, stride)?
-            let _ = (try port_bytes.checked_range(v_off, elem_bytes, buf.data.len())).ok()?
+        let .Some(first_off) = checked_offset(attr.offset, start_vertex, stride) else {
+            return .Err(GL_INVALID_OPERATION)
+        }
+        if (try port_bytes.checked_range(first_off, elem_bytes, buf.data.len())).is_err() {
+            return .Err(GL_INVALID_OPERATION)
+        }
+        let .Some(last_off) = checked_offset(attr.offset, last_vertex, stride) else {
+            return .Err(GL_INVALID_OPERATION)
+        }
+        if (try port_bytes.checked_range(last_off, elem_bytes, buf.data.len())).is_err() {
+            return .Err(GL_INVALID_OPERATION)
+        }
+    }
+    let .Ok(total_elems) = (try port_bytes.checked_mul_u64(packed_vertices, n_attrs)) else {
+        return .Err(GL_OUT_OF_MEMORY)
+    }
+    if total_elems > MAX_PACKED_VERTEX_ELEMS {
+        return .Err(GL_OUT_OF_MEMORY)
+    }
+    let out: Vec<[f32; 4]> = Vec.with_capacity(total_elems)
+    for _ in 0u64..total_elems {
+        out.push([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    }
+    for a in 0u64..n_attrs {
+        let loc = attributes[a].location.to_u64()
+        let attr: VertexAttrib = if ctx.bound_vao == 0u32 {
+            ctx.default_vao.attribs[loc]
+        } else {
+            match ctx.vaos.get_view(ctx.bound_vao) {
+                .Some(vao) => vao.attribs[loc]
+                .None => return .Err(GL_INVALID_OPERATION)
+            }
+        }
+        if !attr.enabled {
+            continue
+        }
+        let .Some(buf) = sg.buffers.get_view(attr.buffer_id) else { return .Err(GL_INVALID_OPERATION) }
+        let .Some(comp_bytes) = attrib_component_bytes(attr.ty) else { return .Err(GL_INVALID_OPERATION) }
+        let size_u64 = attr.size.to_u64()
+        let .Ok(elem_bytes) = (try port_bytes.checked_mul_u64(size_u64, comp_bytes)) else {
+            return .Err(GL_INVALID_OPERATION)
+        }
+        let stride = if attr.stride == 0 { elem_bytes } else { attr.stride.to_u64() }
+        for v in start_vertex..end_vertex {
+            let .Some(v_off) = checked_offset(attr.offset, v, stride) else {
+                return .Err(GL_INVALID_OPERATION)
+            }
+            if (try port_bytes.checked_range(v_off, elem_bytes, buf.data.len())).is_err() {
+                return .Err(GL_INVALID_OPERATION)
+            }
             let vec4: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
             for c in 0u64..size_u64 {
                 let c_off = v_off + c * comp_bytes
-                vec4[c] = read_attrib_component(buf.data.view_of(), c_off, attr.ty, attr.normalized)?
+                let .Some(val) = read_attrib_component(buf.data.view_of(), c_off, attr.ty, attr.normalized) else {
+                    return .Err(GL_INVALID_OPERATION)
+                }
+                vec4[c] = val
             }
-            out[v * n_attrs + a] = vec4
+            out[(v - start_vertex) * n_attrs + a] = vec4
         }
     }
-    .Some(move out)
+    .Ok(move out)
 }
 
 priv fn build_resources(
@@ -2848,11 +2906,14 @@ priv fn execute_draw(
     }
     let layout = exe.layout()
     let stages = exe.stages()
-    let .Some(verts) = pack_vertex_attributes(ctx, sg, layout.attributes.view_of(), start_vertex, max_vertex_plus_one) else {
-        prog.executable = .Some(move exe)
-        sg.programs.insert(ctx.current_program, move prog)
-        ctx_set_error(mut ctx, GL_INVALID_OPERATION)
-        return
+    let verts = match pack_vertex_attributes(ctx, sg, layout.attributes.view_of(), start_vertex, max_vertex_plus_one) {
+        .Ok(v) => move v
+        .Err(err_code) => {
+            prog.executable = .Some(move exe)
+            sg.programs.insert(ctx.current_program, move prog)
+            ctx_set_error(mut ctx, err_code)
+            return
+        }
     }
     let resources = build_resources(ctx, sg, prog, stages.view_of())
     let .Some(pool) = ensure_ctx_pool(mut ctx) else {
@@ -2869,6 +2930,11 @@ priv fn execute_draw(
         .Back
     }
     let scissor: Option<[i32; 4]> = if ctx.scissor_test { .Some(ctx.scissor_box) } else { .None }
+    let draw_first: u32 = if indices.is_none() && layout.attributes.len() > 0u64 {
+        0u32
+    } else {
+        first
+    }
     let draw = opengl_metal.Draw {
         width: ctx.fb_width
         height: ctx.fb_height
@@ -2878,7 +2944,7 @@ priv fn execute_draw(
         clockwise: ctx.front_face == GL_CW
         cull: cull
         strip: strip
-        first: first
+        first: draw_first
         count: count
     }
     let all_channels = ctx.color_mask[0] && ctx.color_mask[1] && ctx.color_mask[2] && ctx.color_mask[3]
@@ -2939,24 +3005,37 @@ priv fn decode_indices(
     offset: u64,
     count: u64,
     ty: u32,
-) -> Option<(Vec<u32>, u64)> {
+) -> Result<(Vec<u32>, u64), u32> {
     let elem_bytes: u64 = match ty {
         GL_UNSIGNED_BYTE => 1u64
         GL_UNSIGNED_SHORT => 2u64
         GL_UNSIGNED_INT => 4u64
-        _ => return .None
+        _ => return .Err(GL_INVALID_OPERATION)
     }
-    let total_bytes = (try port_bytes.checked_mul_u64(count, elem_bytes)).ok()?
-    let _ = (try port_bytes.checked_range(offset, total_bytes, ebo.len())).ok()?
+    let .Ok(total_bytes) = (try port_bytes.checked_mul_u64(count, elem_bytes)) else {
+        return .Err(GL_INVALID_OPERATION)
+    }
+    if (try port_bytes.checked_range(offset, total_bytes, ebo.len())).is_err() {
+        return .Err(GL_INVALID_OPERATION)
+    }
+    if count > MAX_DRAW_ELEMENTS {
+        return .Err(GL_OUT_OF_MEMORY)
+    }
     let out: Vec<u32> = Vec.with_capacity(count)
     let max_ix: u64 = 0u64
     for i in 0u64..count {
         let off = offset + i * elem_bytes
         let v: u32 = match ty {
             GL_UNSIGNED_BYTE => ebo[off].to_u32()
-            GL_UNSIGNED_SHORT => (try port_bytes.read_u16_le(ebo, off)).ok()?.to_u32()
-            GL_UNSIGNED_INT => (try port_bytes.read_u32_le(ebo, off)).ok()?
-            _ => return .None
+            GL_UNSIGNED_SHORT => {
+                let .Ok(u) = (try port_bytes.read_u16_le(ebo, off)) else { return .Err(GL_INVALID_OPERATION) }
+                u.to_u32()
+            }
+            GL_UNSIGNED_INT => {
+                let .Ok(u) = (try port_bytes.read_u32_le(ebo, off)) else { return .Err(GL_INVALID_OPERATION) }
+                u
+            }
+            _ => return .Err(GL_INVALID_OPERATION)
         }
         if v.to_u64() > max_ix {
             max_ix = v.to_u64()
@@ -2964,7 +3043,7 @@ priv fn decode_indices(
         out.push(v)
     }
     let needed = if count == 0u64 { 0u64 } else { max_ix + 1u64 }
-    .Some((move out, needed))
+    .Ok((move out, needed))
 }
 
 /// `glDrawElements(mode, count, type, indices)`.
@@ -2992,15 +3071,15 @@ pub fn gl_draw_elements(
             if ebo_id == 0u32 {
                 ctx_set_error(mut ctx, GL_INVALID_OPERATION)
             } else {
-                let decoded: Option<(Vec<u32>, u64)> = match sg.buffers.get_view(ebo_id) {
+                let decoded: Result<(Vec<u32>, u64), u32> = match sg.buffers.get_view(ebo_id) {
                     .Some(buf) => decode_indices(buf.data.view_of(), indices_offset, c.to_u64(), ty)
-                    .None => .None
+                    .None => .Err(GL_INVALID_OPERATION)
                 }
                 match move decoded {
-                    .Some((ix, needed)) => {
+                    .Ok((ix, needed)) => {
                         execute_draw(mut ctx, mut sg, mode, 0u32, c, .Some(move ix), needed, 0u64)
                     }
-                    .None => ctx_set_error(mut ctx, GL_INVALID_OPERATION)
+                    .Err(err_code) => ctx_set_error(mut ctx, err_code)
                 }
             }
         }

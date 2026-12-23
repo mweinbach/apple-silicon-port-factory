@@ -1333,3 +1333,25 @@ test "live repo catalog commands win32-stats list explain game-profiles and stub
         assert sd.exit_code == 0
     }
 }
+
+test "check_text_parity refuses symlink targets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("port_factory_parity_")?
+        let root = tmp.path().clone()
+        {
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let real_path = std.path.join(root, "real.tsv")
+            let link_path = std.path.join(root, "link.tsv")
+            let missing_path = std.path.join(root, "missing.tsv")
+            write_txt(real_path, "a\tb\n")?
+            std.sys.Fs.symlink(real_path, link_path)?
+
+            let ok_p = check_text_parity(real_path, "a\tb\n", "real.tsv")?
+            assert ok_p.status_tag == "in_sync" && !ok_p.drifted
+            let miss_p = check_text_parity(missing_path, "a\tb\n", "missing.tsv")?
+            assert miss_p.status_tag == "missing" && miss_p.drifted
+            assert (try check_text_parity(link_path, "a\tb\n", "link.tsv")).is_err()
+        }
+        assert !std.sys.Fs.exists(root)?
+    }
+}
