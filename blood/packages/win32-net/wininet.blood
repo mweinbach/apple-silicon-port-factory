@@ -1,0 +1,998 @@
+/// Clean-room MIT/Apache-2.0 `wininet.dll` exports (32 functions, A/W pairs)
+/// sharing URL parsing, header editing/querying, transfer, and handle-table
+/// infrastructure with `url.blood` and `winhttp.blood`.
+namespace win32_net
+
+// ---------------------------------------------------------------------------
+// WinINet constants (`wininet.h`)
+// ---------------------------------------------------------------------------
+
+pub const INTERNET_OPEN_TYPE_PRECONFIG: u32 = 0
+pub const INTERNET_OPEN_TYPE_DIRECT: u32 = 1
+pub const INTERNET_OPEN_TYPE_PROXY: u32 = 3
+pub const INTERNET_OPEN_TYPE_PRECONFIG_WITH_NO_AUTOPROXY: u32 = 4
+
+pub const INTERNET_SERVICE_FTP: u32 = 1
+pub const INTERNET_SERVICE_GOPHER: u32 = 2
+pub const INTERNET_SERVICE_HTTP: u32 = 3
+
+pub const INTERNET_CONNECTION_MODEM: u32 = 0x0000_0001
+pub const INTERNET_CONNECTION_LAN: u32 = 0x0000_0002
+pub const INTERNET_CONNECTION_PROXY: u32 = 0x0000_0004
+pub const INTERNET_RAS_INSTALLED: u32 = 0x0000_0010
+pub const INTERNET_CONNECTION_OFFLINE: u32 = 0x0000_0020
+pub const INTERNET_CONNECTION_CONFIGURED: u32 = 0x0000_0040
+
+pub const FLAG_ICC_FORCE_CONNECTION: u32 = 0x0000_0001
+
+pub const INTERNET_FLAG_RELOAD: u32 = 0x8000_0000
+pub const INTERNET_FLAG_SECURE: u32 = 0x0080_0000
+pub const INTERNET_FLAG_KEEP_CONNECTION: u32 = 0x0040_0000
+pub const INTERNET_FLAG_NO_AUTO_REDIRECT: u32 = 0x0020_0000
+pub const INTERNET_FLAG_NO_COOKIES: u32 = 0x0008_0000
+pub const INTERNET_FLAG_NO_CACHE_WRITE: u32 = 0x0400_0000
+pub const INTERNET_FLAG_DONT_CACHE: u32 = INTERNET_FLAG_NO_CACHE_WRITE
+pub const INTERNET_FLAG_PRAGMA_NOCACHE: u32 = 0x0000_0100
+
+/// `HttpAddRequestHeaders{A,W}` flags (identical values to `WINHTTP_ADDREQ_FLAG_*`).
+pub const HTTP_ADDREQ_FLAG_ADD_IF_NEW: u32 = WINHTTP_ADDREQ_FLAG_ADD_IF_NEW
+pub const HTTP_ADDREQ_FLAG_ADD: u32 = WINHTTP_ADDREQ_FLAG_ADD
+pub const HTTP_ADDREQ_FLAG_COALESCE_WITH_COMMA: u32 = WINHTTP_ADDREQ_FLAG_COALESCE_WITH_COMMA
+pub const HTTP_ADDREQ_FLAG_COALESCE_WITH_SEMICOLON: u32 = WINHTTP_ADDREQ_FLAG_COALESCE_WITH_SEMICOLON
+pub const HTTP_ADDREQ_FLAG_COALESCE: u32 = WINHTTP_ADDREQ_FLAG_COALESCE
+pub const HTTP_ADDREQ_FLAG_REPLACE: u32 = WINHTTP_ADDREQ_FLAG_REPLACE
+
+/// `HttpQueryInfo{A,W}` flags (identical values to `WINHTTP_QUERY_*`).
+pub const HTTP_QUERY_CONTENT_TYPE: u32 = WINHTTP_QUERY_CONTENT_TYPE
+pub const HTTP_QUERY_CONTENT_LENGTH: u32 = WINHTTP_QUERY_CONTENT_LENGTH
+pub const HTTP_QUERY_VERSION: u32 = WINHTTP_QUERY_VERSION
+pub const HTTP_QUERY_STATUS_CODE: u32 = WINHTTP_QUERY_STATUS_CODE
+pub const HTTP_QUERY_STATUS_TEXT: u32 = WINHTTP_QUERY_STATUS_TEXT
+pub const HTTP_QUERY_RAW_HEADERS: u32 = WINHTTP_QUERY_RAW_HEADERS
+pub const HTTP_QUERY_RAW_HEADERS_CRLF: u32 = WINHTTP_QUERY_RAW_HEADERS_CRLF
+pub const HTTP_QUERY_LOCATION: u32 = WINHTTP_QUERY_LOCATION
+pub const HTTP_QUERY_CUSTOM: u32 = WINHTTP_QUERY_CUSTOM
+pub const HTTP_QUERY_FLAG_REQUEST_HEADERS: u32 = WINHTTP_QUERY_FLAG_REQUEST_HEADERS
+pub const HTTP_QUERY_FLAG_SYSTEMTIME: u32 = WINHTTP_QUERY_FLAG_SYSTEMTIME
+pub const HTTP_QUERY_FLAG_NUMBER: u32 = WINHTTP_QUERY_FLAG_NUMBER
+pub const HTTP_QUERY_FLAG_COALESCE: u32 = WINHTTP_QUERY_FLAG_COALESCE
+pub const HTTP_QUERY_FLAG_NUMBER64: u32 = WINHTTP_QUERY_FLAG_NUMBER64
+
+/// `InternetSetOption{A,W}` / `InternetQueryOption{A,W}` option IDs (`wininet.h`).
+/// Note: `CONNECT_TIMEOUT` (`2`) and `CONTEXT_VALUE` (`10`) differ from `winhttp.h` (`3` and `45`).
+pub const INTERNET_OPTION_CALLBACK: u32 = 1
+pub const INTERNET_OPTION_CONNECT_TIMEOUT: u32 = 2
+pub const INTERNET_OPTION_CONNECT_RETRIES: u32 = 3
+pub const INTERNET_OPTION_SEND_TIMEOUT: u32 = 5
+pub const INTERNET_OPTION_RECEIVE_TIMEOUT: u32 = 6
+pub const INTERNET_OPTION_DATA_SEND_TIMEOUT: u32 = 7
+pub const INTERNET_OPTION_DATA_RECEIVE_TIMEOUT: u32 = 8
+pub const INTERNET_OPTION_HANDLE_TYPE: u32 = 9
+pub const INTERNET_OPTION_CONTEXT_VALUE: u32 = 10
+pub const INTERNET_OPTION_USERNAME: u32 = 28
+pub const INTERNET_OPTION_PASSWORD: u32 = 29
+pub const INTERNET_OPTION_SECURITY_FLAGS: u32 = 31
+pub const INTERNET_OPTION_URL: u32 = 34
+pub const INTERNET_OPTION_REFRESH: u32 = 37
+pub const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39
+pub const INTERNET_OPTION_USER_AGENT: u32 = 41
+
+pub const INTERNET_HANDLE_TYPE_INTERNET: u32 = 1
+pub const INTERNET_HANDLE_TYPE_CONNECT_FTP: u32 = 2
+pub const INTERNET_HANDLE_TYPE_CONNECT_GOPHER: u32 = 3
+pub const INTERNET_HANDLE_TYPE_CONNECT_HTTP: u32 = 4
+pub const INTERNET_HANDLE_TYPE_HTTP_REQUEST: u32 = 13
+
+// ---------------------------------------------------------------------------
+// Internal shared A/W helpers
+// ---------------------------------------------------------------------------
+
+priv fn internet_open_impl(
+    mut state: NetState,
+    agent_va: u64,
+    access_type: u32,
+    proxy_va: u64,
+    proxy_bypass_va: u64,
+    flags: u32,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let valid_access = access_type == INTERNET_OPEN_TYPE_PRECONFIG
+        || access_type == INTERNET_OPEN_TYPE_DIRECT
+        || access_type == INTERNET_OPEN_TYPE_PROXY
+        || access_type == INTERNET_OPEN_TYPE_PRECONFIG_WITH_NO_AUTOPROXY
+    if !valid_access {
+        return fail_handle(ERROR_INVALID_PARAMETER)
+    }
+    let user_agent = match read_opt_guest_zstr(agent_va, wide, MAX_SHORT_STR_CHARS, "") {
+        .Ok(s) => s
+        .Err(c) => return fail_handle(c)
+    }
+    let proxy_name = match read_opt_guest_zstr(proxy_va, wide, MAX_SHORT_STR_CHARS, "") {
+        .Ok(s) => s
+        .Err(c) => return fail_handle(c)
+    }
+    let proxy_bypass = match read_opt_guest_zstr(proxy_bypass_va, wide, MAX_SHORT_STR_CHARS, "") {
+        .Ok(s) => s
+        .Err(c) => return fail_handle(c)
+    }
+    let obj = blank_net_object(.WinInet, .Session, 0)
+    obj.user_agent = user_agent
+    obj.access_type = access_type
+    obj.proxy_name = proxy_name
+    obj.proxy_bypass = proxy_bypass
+    obj.flags = flags
+    match alloc_hinternet(mut state, move obj) {
+        .Ok(h) => h
+        .Err(c) => fail_handle(c)
+    }
+}
+
+priv fn internet_connect_impl(
+    mut state: NetState,
+    h_internet: u64,
+    server_va: u64,
+    server_port: u16,
+    user_va: u64,
+    pass_va: u64,
+    service_type: u32,
+    flags: u32,
+    context_value: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw_sess = match resolve_handle(state, h_internet, .WinInet, .Some(.Session)) {
+        .Ok(r) => r
+        .Err(c) => return fail_handle(c)
+    }
+    if server_va == 0 {
+        return fail_handle(ERROR_INVALID_PARAMETER)
+    }
+    if service_type != INTERNET_SERVICE_HTTP
+        && service_type != INTERNET_SERVICE_FTP
+        && service_type != INTERNET_SERVICE_GOPHER
+    {
+        return fail_handle(ERROR_INVALID_PARAMETER)
+    }
+    let server_name = match read_guest_zstr(server_va, wide, MAX_SHORT_STR_CHARS) {
+        .Ok(s) => s
+        .Err(c) => return fail_handle(c)
+    }
+    if server_name.is_empty() {
+        return fail_handle(ERROR_INVALID_PARAMETER)
+    }
+    let user_name = match read_opt_guest_zstr(user_va, wide, MAX_SHORT_STR_CHARS, "") {
+        .Ok(s) => s
+        .Err(c) => return fail_handle(c)
+    }
+    let password = match read_opt_guest_zstr(pass_va, wide, MAX_SHORT_STR_CHARS, "") {
+        .Ok(s) => s
+        .Err(c) => return fail_handle(c)
+    }
+    let .Some(sess) = state.handles.get(raw_sess) else {
+        return fail_handle(ERROR_INVALID_HANDLE)
+    }
+    let obj = blank_net_object(.WinInet, .Connection, h_internet)
+    obj.user_agent = sess.user_agent.clone()
+    obj.access_type = sess.access_type
+    obj.proxy_name = sess.proxy_name.clone()
+    obj.proxy_bypass = sess.proxy_bypass.clone()
+    obj.server_name = server_name
+    obj.server_port = server_port
+    obj.user_name = user_name
+    obj.password = password
+    obj.service_type = service_type
+    obj.flags = flags
+    obj.timeouts = sess.timeouts
+    obj.redirect_policy = sess.redirect_policy
+    obj.disable_redirects = sess.disable_redirects
+    obj.security_flags = sess.security_flags
+    obj.context_value = if context_value != 0 { context_value } else { sess.context_value }
+    obj.status_callback_va = sess.status_callback_va
+    obj.status_callback_flags = sess.status_callback_flags
+    match alloc_hinternet(mut state, move obj) {
+        .Ok(h) => h
+        .Err(c) => fail_handle(c)
+    }
+}
+
+priv fn internet_open_url_impl(
+    mut state: NetState,
+    h_internet: u64,
+    url_va: u64,
+    headers_va: u64,
+    headers_len: u32,
+    flags: u32,
+    context_value: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, HttpTransport } {
+    let raw_sess = match resolve_handle(state, h_internet, .WinInet, .Some(.Session)) {
+        .Ok(r) => r
+        .Err(c) => return fail_handle(c)
+    }
+    if url_va == 0 {
+        return fail_handle(ERROR_INVALID_PARAMETER)
+    }
+    let url_str = match read_guest_zstr(url_va, wide, MAX_URL_CHARS) {
+        .Ok(s) => s
+        .Err(c) => return fail_handle(c)
+    }
+    let (parts, _) = match (try crack_url_internal(url_str, 0, true)) {
+        .Ok(v) => v
+        .Err(e) => return fail_handle(e.win32_code())
+    }
+    if parts.scheme != INTERNET_SCHEME_HTTP && parts.scheme != INTERNET_SCHEME_HTTPS {
+        return fail_handle(ERROR_INTERNET_UNRECOGNIZED_SCHEME)
+    }
+    let header_block = if headers_va != 0 {
+        match read_guest_headers_str(headers_va, headers_len, wide) {
+            .Ok(s) => s
+            .Err(c) => return fail_handle(c)
+        }
+    } else {
+        ""
+    }
+    let hdrs = if header_block.is_empty() {
+        Vec.new()
+    } else {
+        match apply_header_block(Vec.new(), header_block, HTTP_ADDREQ_FLAG_ADD) {
+            .Ok(h) => move h
+            .Err(c) => return fail_handle(c)
+        }
+    }
+
+    let .Some(sess) = state.handles.get(raw_sess) else {
+        return fail_handle(ERROR_INVALID_HANDLE)
+    }
+    let secure = parts.scheme == INTERNET_SCHEME_HTTPS || (flags & INTERNET_FLAG_SECURE) != 0
+    let pq = std.bytes.Bytes.with_capacity(parts.path.len() + parts.extra_info.len() + 1)
+    if parts.path.is_empty() {
+        pq.push_byte('/')
+    } else {
+        pq.push_str(parts.path)
+    }
+    pq.push_str(parts.extra_info)
+    let path_and_query = (try std.bytes.Bytes.into_str(move pq)).ok() ?? "/"
+
+    let obj = blank_net_object(.WinInet, .Request, h_internet)
+    obj.user_agent = sess.user_agent.clone()
+    obj.access_type = sess.access_type
+    obj.proxy_name = sess.proxy_name.clone()
+    obj.proxy_bypass = sess.proxy_bypass.clone()
+    obj.server_name = parts.host
+    obj.server_port = parts.port
+    obj.user_name = parts.user
+    obj.password = parts.password
+    obj.service_type = INTERNET_SERVICE_HTTP
+    obj.method = "GET"
+    obj.scheme_name = if secure { "https" } else { "http" }
+    obj.path_and_query = path_and_query
+    obj.version = "HTTP/1.1"
+    obj.flags = flags
+    obj.secure = secure
+    obj.timeouts = sess.timeouts
+    obj.redirect_policy = sess.redirect_policy
+    obj.disable_redirects = sess.disable_redirects || (flags & INTERNET_FLAG_NO_AUTO_REDIRECT) != 0
+    obj.security_flags = sess.security_flags
+    obj.context_value = if context_value != 0 { context_value } else { sess.context_value }
+    obj.status_callback_va = sess.status_callback_va
+    obj.status_callback_flags = sess.status_callback_flags
+    obj.request_headers = move hdrs
+    obj.phase = .Sending
+
+    let h_req = match alloc_hinternet(mut state, move obj) {
+        .Ok(h) => h
+        .Err(c) => return fail_handle(c)
+    }
+    let .Some(raw_req) = decode_hinternet(h_req) else {
+        return fail_handle(ERROR_INTERNET_INTERNAL_ERROR)
+    }
+    match dispatch_http_transport(mut state, raw_req, .WinInet, true) {
+        .Ok(_) => h_req
+        .Err(c) => {
+            let _ = (try state.handles.close(raw_req)).is_ok()
+            fail_handle(c)
+        }
+    }
+}
+
+priv fn http_send_request_impl(
+    mut state: NetState,
+    h_request: u64,
+    headers_va: u64,
+    headers_len: u32,
+    optional_va: u64,
+    optional_len: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, HttpTransport } {
+    let raw = match resolve_handle(state, h_request, .WinInet, .Some(.Request)) {
+        .Ok(r) => r
+        .Err(c) => return fail_bool(c)
+    }
+    if optional_len > 0 && optional_va == 0 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let opt_n = optional_len.to_u64()
+    if opt_n > MAX_BODY_BYTES {
+        return fail_bool(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let extra_block = if headers_va != 0 {
+        match read_guest_headers_str(headers_va, headers_len, wide) {
+            .Ok(s) => s
+            .Err(c) => return fail_bool(c)
+        }
+    } else {
+        ""
+    }
+    let .Some(opt_bytes) = guest_read_vec(optional_va, opt_n) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+
+    let .Some(cur_hdrs) = state.handles.get_mut(raw, { (mut obj: NetObject) -> Vec<HttpHeader> =>
+        clone_headers(obj.request_headers)
+    }) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let merged = if extra_block.is_empty() {
+        move cur_hdrs
+    } else {
+        match apply_header_block(cur_hdrs, extra_block, HTTP_ADDREQ_FLAG_ADD) {
+            .Ok(h) => move h
+            .Err(c) => return fail_bool(c)
+        }
+    }
+    let .Some(prep_res) = state.handles.get_mut(raw, { (mut obj: NetObject) -> Result<(), u32> =>
+        obj.request_headers = clone_headers(merged)
+        if obj.has_response {
+            obj.request_body = Vec.new()
+        }
+        let .Some(next_len) = checked_add64(obj.request_body.len(), opt_bytes.len()) else {
+            return .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        if next_len > MAX_BODY_BYTES {
+            return .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        for i in 0u64..opt_bytes.len() {
+            obj.request_body.push(opt_bytes[i])
+        }
+        obj.response_headers = Vec.new()
+        obj.response_body = Vec.new()
+        obj.response_cursor = 0
+        obj.has_response = false
+        obj.phase = .Sending
+        .Ok(())
+    }) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    if prep_res is .Err(c) {
+        return fail_bool(c)
+    }
+    match dispatch_http_transport(mut state, raw, .WinInet, true) {
+        .Ok(_) => BOOL_TRUE
+        .Err(c) => {
+            let _ = state.handles.get_mut(raw, { (mut obj: NetObject) -> () =>
+                obj.phase = .Created
+            })
+            fail_bool(c)
+        }
+    }
+}
+
+priv fn internet_check_connection_impl(
+    state: NetState,
+    url_va: u64,
+    flags: u32,
+    reserved: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, HttpTransport } {
+    if reserved != 0 || (flags & (std.u32.MAX ^ FLAG_ICC_FORCE_CONNECTION)) != 0 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !state.connected {
+        return fail_bool(ERROR_INTERNET_CANNOT_CONNECT)
+    }
+    if url_va == 0 {
+        return BOOL_TRUE
+    }
+    let url_str = match read_guest_zstr(url_va, wide, MAX_URL_CHARS) {
+        .Ok(s) => s
+        .Err(c) => return fail_bool(c)
+    }
+    let (parts, _) = match (try crack_url_internal(url_str, 0, true)) {
+        .Ok(v) => v
+        .Err(e) => return fail_bool(e.win32_code())
+    }
+    if parts.scheme != INTERNET_SCHEME_HTTP && parts.scheme != INTERNET_SCHEME_HTTPS {
+        return fail_bool(ERROR_INTERNET_UNRECOGNIZED_SCHEME)
+    }
+    let probe = HttpRequest {
+        method: "HEAD"
+        url: url_str
+        version: "HTTP/1.1"
+        headers: Vec.new()
+        body: Vec.new()
+        timeouts: HttpTimeouts.default_timeouts()
+        secure: parts.scheme == INTERNET_SCHEME_HTTPS
+        security_flags: 0
+        redirect_policy: WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
+        disable_redirects: false
+    }
+    match (try HttpTransport.send(probe)) {
+        .Ok(_) => BOOL_TRUE
+        .Err(e) => fail_bool(e.wininet_code())
+    }
+}
+
+priv fn internet_set_option_impl(
+    mut state: NetState,
+    handle: u64,
+    option: u32,
+    buf_va: u64,
+    buf_len: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if handle == 0 {
+        if option == INTERNET_OPTION_SETTINGS_CHANGED || option == INTERNET_OPTION_REFRESH {
+            return BOOL_TRUE
+        }
+        return fail_bool(ERROR_INTERNET_INCORRECT_HANDLE_TYPE)
+    }
+    let raw = match resolve_handle(state, handle, .WinInet, .None) {
+        .Ok(r) => r
+        .Err(c) => return fail_bool(c)
+    }
+    match option {
+        INTERNET_OPTION_HANDLE_TYPE | INTERNET_OPTION_URL | INTERNET_OPTION_CALLBACK => {
+            fail_bool(ERROR_INTERNET_OPTION_NOT_SETTABLE)
+        }
+        INTERNET_OPTION_SETTINGS_CHANGED | INTERNET_OPTION_REFRESH => BOOL_TRUE
+        INTERNET_OPTION_CONNECT_TIMEOUT
+        | INTERNET_OPTION_SEND_TIMEOUT
+        | INTERNET_OPTION_DATA_SEND_TIMEOUT
+        | INTERNET_OPTION_RECEIVE_TIMEOUT
+        | INTERNET_OPTION_DATA_RECEIVE_TIMEOUT => {
+            let val = match read_dword_option_arg(buf_va, buf_len) {
+                .Ok(v) => v
+                .Err(c) => return fail_bool(c)
+            }
+            let _ = state.handles.get_mut(raw, { (mut obj: NetObject) -> () =>
+                if option == INTERNET_OPTION_CONNECT_TIMEOUT {
+                    obj.timeouts.connect_ms = val
+                } else if option == INTERNET_OPTION_SEND_TIMEOUT || option == INTERNET_OPTION_DATA_SEND_TIMEOUT {
+                    obj.timeouts.send_ms = val
+                } else {
+                    obj.timeouts.receive_ms = val
+                }
+            })
+            BOOL_TRUE
+        }
+        INTERNET_OPTION_CONNECT_RETRIES => {
+            match read_dword_option_arg(buf_va, buf_len) {
+                .Ok(_) => BOOL_TRUE
+                .Err(c) => fail_bool(c)
+            }
+        }
+        INTERNET_OPTION_SECURITY_FLAGS => {
+            let val = match read_dword_option_arg(buf_va, buf_len) {
+                .Ok(v) => v
+                .Err(c) => return fail_bool(c)
+            }
+            let _ = state.handles.get_mut(raw, { (mut obj: NetObject) -> () =>
+                obj.security_flags = val
+            })
+            BOOL_TRUE
+        }
+        INTERNET_OPTION_CONTEXT_VALUE => {
+            let val = match read_qword_option_arg(buf_va, buf_len) {
+                .Ok(v) => v
+                .Err(c) => return fail_bool(c)
+            }
+            let _ = state.handles.get_mut(raw, { (mut obj: NetObject) -> () =>
+                obj.context_value = val
+            })
+            BOOL_TRUE
+        }
+        INTERNET_OPTION_USER_AGENT | INTERNET_OPTION_USERNAME | INTERNET_OPTION_PASSWORD => {
+            // Per Microsoft Learn, `InternetSetOption` passes string lengths in TCHARs.
+            if buf_va == 0 && buf_len > 0 {
+                return fail_bool(ERROR_INVALID_PARAMETER)
+            }
+            let text = if buf_len == 0 {
+                ""
+            } else {
+                match read_guest_counted_str(buf_va, buf_len.to_u64(), wide, MAX_SHORT_STR_CHARS) {
+                    .Ok(s) => s
+                    .Err(c) => return fail_bool(c)
+                }
+            }
+            let _ = state.handles.get_mut(raw, { (mut obj: NetObject) -> () =>
+                if option == INTERNET_OPTION_USER_AGENT {
+                    obj.user_agent = text.clone()
+                } else if option == INTERNET_OPTION_USERNAME {
+                    obj.user_name = text.clone()
+                } else {
+                    obj.password = text.clone()
+                }
+            })
+            BOOL_TRUE
+        }
+        _ => fail_bool(ERROR_INTERNET_INVALID_OPTION)
+    }
+}
+
+priv fn internet_query_option_impl(
+    state: NetState,
+    handle: u64,
+    option: u32,
+    buf_va: u64,
+    len_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if len_va == 0 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if handle == 0 {
+        return fail_bool(ERROR_INTERNET_INCORRECT_HANDLE_TYPE)
+    }
+    let raw = match resolve_handle(state, handle, .WinInet, .None) {
+        .Ok(r) => r
+        .Err(c) => return fail_bool(c)
+    }
+    let .Some(obj) = state.handles.get(raw) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let res: Result<(), u32> = match option {
+        INTERNET_OPTION_CALLBACK => write_guest_qword_opt(buf_va, len_va, obj.status_callback_va)
+        INTERNET_OPTION_CONNECT_TIMEOUT => write_guest_dword_opt(buf_va, len_va, obj.timeouts.connect_ms)
+        INTERNET_OPTION_SEND_TIMEOUT | INTERNET_OPTION_DATA_SEND_TIMEOUT => {
+            write_guest_dword_opt(buf_va, len_va, obj.timeouts.send_ms)
+        }
+        INTERNET_OPTION_RECEIVE_TIMEOUT | INTERNET_OPTION_DATA_RECEIVE_TIMEOUT => {
+            write_guest_dword_opt(buf_va, len_va, obj.timeouts.receive_ms)
+        }
+        INTERNET_OPTION_HANDLE_TYPE => {
+            let ht = match obj.kind {
+                .Session => INTERNET_HANDLE_TYPE_INTERNET
+                .Connection => {
+                    if obj.service_type == INTERNET_SERVICE_FTP {
+                        INTERNET_HANDLE_TYPE_CONNECT_FTP
+                    } else if obj.service_type == INTERNET_SERVICE_GOPHER {
+                        INTERNET_HANDLE_TYPE_CONNECT_GOPHER
+                    } else {
+                        INTERNET_HANDLE_TYPE_CONNECT_HTTP
+                    }
+                }
+                .Request => INTERNET_HANDLE_TYPE_HTTP_REQUEST
+            }
+            write_guest_dword_opt(buf_va, len_va, ht)
+        }
+        INTERNET_OPTION_CONTEXT_VALUE => write_guest_qword_opt(buf_va, len_va, obj.context_value)
+        INTERNET_OPTION_SECURITY_FLAGS => write_guest_dword_opt(buf_va, len_va, obj.security_flags)
+        INTERNET_OPTION_USER_AGENT => write_guest_str_bytes(buf_va, len_va, obj.user_agent, wide)
+        INTERNET_OPTION_USERNAME => write_guest_str_bytes(buf_va, len_va, obj.user_name, wide)
+        INTERNET_OPTION_PASSWORD => write_guest_str_bytes(buf_va, len_va, obj.password, wide)
+        INTERNET_OPTION_URL => {
+            if obj.kind != .Request {
+                .Err(ERROR_INTERNET_INCORRECT_HANDLE_TYPE)
+            } else {
+                let url = if !obj.final_url.is_empty() {
+                    obj.final_url.clone()
+                } else {
+                    format_request_url(
+                        obj.secure,
+                        obj.server_name,
+                        obj.server_port,
+                        "",
+                        "",
+                        obj.path_and_query,
+                        false,
+                    )
+                }
+                write_guest_str_bytes(buf_va, len_va, url, wide)
+            }
+        }
+        _ => .Err(ERROR_INTERNET_INVALID_OPTION)
+    }
+    match res {
+        .Ok(_) => BOOL_TRUE
+        .Err(c) => fail_bool(c)
+    }
+}
+
+priv fn internet_get_last_response_info_impl(
+    state: NetState,
+    out_error_va: u64,
+    buf_va: u64,
+    len_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_error_va == 0 || len_va == 0 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !guest_wr_u32(out_error_va, state.last_response_error) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    match write_guest_str_chars(buf_va, len_va, state.last_response_text, wide) {
+        .Ok(_) => BOOL_TRUE
+        .Err(c) => fail_bool(c)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `wininet.dll` public API (32 exports)
+// ---------------------------------------------------------------------------
+
+pub fn internet_crack_url_a(url_va: u64, url_len: u32, flags: u32, comp_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    crack_url_guest(url_va, url_len, flags, comp_va, false, true)
+}
+
+pub fn internet_crack_url_w(url_va: u64, url_len: u32, flags: u32, comp_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    crack_url_guest(url_va, url_len, flags, comp_va, true, true)
+}
+
+pub fn internet_create_url_a(comp_va: u64, flags: u32, out_va: u64, out_len_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    create_url_guest(comp_va, flags, out_va, out_len_va, false, true)
+}
+
+pub fn internet_create_url_w(comp_va: u64, flags: u32, out_va: u64, out_len_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    create_url_guest(comp_va, flags, out_va, out_len_va, true, true)
+}
+
+/// `InternetGetConnectedState(lpdwFlags, dwReserved)`.
+pub fn internet_get_connected_state(
+    state: NetState,
+    out_flags_va: u64,
+    reserved: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_flags_va == 0 || reserved != 0 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if state.connected {
+        if !guest_wr_u32(out_flags_va, state.connected_flags) {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        BOOL_TRUE
+    } else {
+        if !guest_wr_u32(out_flags_va, INTERNET_CONNECTION_OFFLINE) {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        BOOL_FALSE
+    }
+}
+
+/// `InternetAttemptConnect(dwReserved)` — returns a `DWORD` Win32 status code directly.
+pub fn internet_attempt_connect(state: NetState, reserved: u32) -> u32 {
+    if reserved != 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if state.connected { ERROR_SUCCESS } else { ERROR_INTERNET_CANNOT_CONNECT }
+}
+
+pub fn internet_check_connection_a(
+    state: NetState,
+    url_va: u64,
+    flags: u32,
+    reserved: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, HttpTransport } {
+    internet_check_connection_impl(state, url_va, flags, reserved, false)
+}
+
+pub fn internet_check_connection_w(
+    state: NetState,
+    url_va: u64,
+    flags: u32,
+    reserved: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, HttpTransport } {
+    internet_check_connection_impl(state, url_va, flags, reserved, true)
+}
+
+pub fn internet_open_a(
+    mut state: NetState,
+    agent_va: u64,
+    access_type: u32,
+    proxy_va: u64,
+    proxy_bypass_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    internet_open_impl(mut state, agent_va, access_type, proxy_va, proxy_bypass_va, flags, false)
+}
+
+pub fn internet_open_w(
+    mut state: NetState,
+    agent_va: u64,
+    access_type: u32,
+    proxy_va: u64,
+    proxy_bypass_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    internet_open_impl(mut state, agent_va, access_type, proxy_va, proxy_bypass_va, flags, true)
+}
+
+pub fn internet_connect_a(
+    mut state: NetState,
+    h_internet: u64,
+    server_va: u64,
+    server_port: u16,
+    user_va: u64,
+    pass_va: u64,
+    service_type: u32,
+    flags: u32,
+    context_value: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    internet_connect_impl(
+        mut state, h_internet, server_va, server_port, user_va, pass_va,
+        service_type, flags, context_value, false,
+    )
+}
+
+pub fn internet_connect_w(
+    mut state: NetState,
+    h_internet: u64,
+    server_va: u64,
+    server_port: u16,
+    user_va: u64,
+    pass_va: u64,
+    service_type: u32,
+    flags: u32,
+    context_value: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    internet_connect_impl(
+        mut state, h_internet, server_va, server_port, user_va, pass_va,
+        service_type, flags, context_value, true,
+    )
+}
+
+pub fn internet_open_url_a(
+    mut state: NetState,
+    h_internet: u64,
+    url_va: u64,
+    headers_va: u64,
+    headers_len: u32,
+    flags: u32,
+    context_value: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, HttpTransport } {
+    internet_open_url_impl(mut state, h_internet, url_va, headers_va, headers_len, flags, context_value, false)
+}
+
+pub fn internet_open_url_w(
+    mut state: NetState,
+    h_internet: u64,
+    url_va: u64,
+    headers_va: u64,
+    headers_len: u32,
+    flags: u32,
+    context_value: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, HttpTransport } {
+    internet_open_url_impl(mut state, h_internet, url_va, headers_va, headers_len, flags, context_value, true)
+}
+
+pub fn http_open_request_a(
+    mut state: NetState,
+    h_connect: u64,
+    verb_va: u64,
+    object_va: u64,
+    version_va: u64,
+    referrer_va: u64,
+    accept_va: u64,
+    flags: u32,
+    context_value: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    open_request_shared(
+        mut state, h_connect, .WinInet, verb_va, object_va, version_va,
+        referrer_va, accept_va, flags, context_value, false,
+    )
+}
+
+pub fn http_open_request_w(
+    mut state: NetState,
+    h_connect: u64,
+    verb_va: u64,
+    object_va: u64,
+    version_va: u64,
+    referrer_va: u64,
+    accept_va: u64,
+    flags: u32,
+    context_value: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    open_request_shared(
+        mut state, h_connect, .WinInet, verb_va, object_va, version_va,
+        referrer_va, accept_va, flags, context_value, true,
+    )
+}
+
+pub fn http_add_request_headers_a(
+    mut state: NetState,
+    h_request: u64,
+    headers_va: u64,
+    headers_len: u32,
+    modifiers: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    add_request_headers_shared(mut state, h_request, .WinInet, headers_va, headers_len, modifiers, false)
+}
+
+pub fn http_add_request_headers_w(
+    mut state: NetState,
+    h_request: u64,
+    headers_va: u64,
+    headers_len: u32,
+    modifiers: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    add_request_headers_shared(mut state, h_request, .WinInet, headers_va, headers_len, modifiers, true)
+}
+
+pub fn http_send_request_a(
+    mut state: NetState,
+    h_request: u64,
+    headers_va: u64,
+    headers_len: u32,
+    optional_va: u64,
+    optional_len: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, HttpTransport } {
+    http_send_request_impl(mut state, h_request, headers_va, headers_len, optional_va, optional_len, false)
+}
+
+pub fn http_send_request_w(
+    mut state: NetState,
+    h_request: u64,
+    headers_va: u64,
+    headers_len: u32,
+    optional_va: u64,
+    optional_len: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, HttpTransport } {
+    http_send_request_impl(mut state, h_request, headers_va, headers_len, optional_va, optional_len, true)
+}
+
+pub fn http_query_info_a(
+    state: NetState,
+    h_request: u64,
+    info_level: u32,
+    buf_va: u64,
+    len_va: u64,
+    index_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    query_headers_shared(state, h_request, .WinInet, info_level, 0, true, buf_va, len_va, index_va, false)
+}
+
+pub fn http_query_info_w(
+    state: NetState,
+    h_request: u64,
+    info_level: u32,
+    buf_va: u64,
+    len_va: u64,
+    index_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    query_headers_shared(state, h_request, .WinInet, info_level, 0, true, buf_va, len_va, index_va, true)
+}
+
+pub fn internet_query_data_available(
+    state: NetState,
+    h_file: u64,
+    out_avail_va: u64,
+    flags: u32,
+    context_value: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if flags != 0 || context_value != 0 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    query_data_available_shared(state, h_file, .WinInet, out_avail_va)
+}
+
+pub fn internet_read_file(
+    mut state: NetState,
+    h_file: u64,
+    buf_va: u64,
+    to_read: u32,
+    out_read_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    read_data_shared(mut state, h_file, .WinInet, buf_va, to_read, out_read_va)
+}
+
+pub fn internet_write_file(
+    mut state: NetState,
+    h_file: u64,
+    buf_va: u64,
+    to_write: u32,
+    out_written_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let raw = match resolve_handle(state, h_file, .WinInet, .Some(.Request)) {
+        .Ok(r) => r
+        .Err(c) => return fail_bool(c)
+    }
+    if out_written_va == 0 || (to_write > 0 && buf_va == 0) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let n = to_write.to_u64()
+    if n > MAX_BODY_BYTES {
+        return fail_bool(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let .Some(bytes) = guest_read_vec(buf_va, n) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(res) = state.handles.get_mut(raw, { (mut obj: NetObject) -> Result<(), u32> =>
+        if obj.phase != .Created && obj.phase != .Sending {
+            return .Err(ERROR_INTERNET_INCORRECT_HANDLE_STATE)
+        }
+        let .Some(next_len) = checked_add64(obj.request_body.len(), n) else {
+            return .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        if next_len > MAX_BODY_BYTES {
+            return .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        for i in 0u64..bytes.len() {
+            obj.request_body.push(bytes[i])
+        }
+        .Ok(())
+    }) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    if res is .Err(c) {
+        return fail_bool(c)
+    }
+    if !guest_wr_u32(out_written_va, to_write) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    BOOL_TRUE
+}
+
+pub fn internet_set_option_a(
+    mut state: NetState,
+    handle: u64,
+    option: u32,
+    buf_va: u64,
+    buf_len: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    internet_set_option_impl(mut state, handle, option, buf_va, buf_len, false)
+}
+
+pub fn internet_set_option_w(
+    mut state: NetState,
+    handle: u64,
+    option: u32,
+    buf_va: u64,
+    buf_len: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    internet_set_option_impl(mut state, handle, option, buf_va, buf_len, true)
+}
+
+pub fn internet_query_option_a(
+    state: NetState,
+    handle: u64,
+    option: u32,
+    buf_va: u64,
+    len_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    internet_query_option_impl(state, handle, option, buf_va, len_va, false)
+}
+
+pub fn internet_query_option_w(
+    state: NetState,
+    handle: u64,
+    option: u32,
+    buf_va: u64,
+    len_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    internet_query_option_impl(state, handle, option, buf_va, len_va, true)
+}
+
+pub fn internet_close_handle(
+    mut state: NetState,
+    handle: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    close_handle_shared(mut state, handle, .WinInet)
+}
+
+pub fn internet_get_last_response_info_a(
+    state: NetState,
+    out_error_va: u64,
+    buf_va: u64,
+    len_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    internet_get_last_response_info_impl(state, out_error_va, buf_va, len_va, false)
+}
+
+pub fn internet_get_last_response_info_w(
+    state: NetState,
+    out_error_va: u64,
+    buf_va: u64,
+    len_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    internet_get_last_response_info_impl(state, out_error_va, buf_va, len_va, true)
+}

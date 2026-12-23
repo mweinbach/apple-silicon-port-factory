@@ -1,0 +1,398 @@
+/// Clean-room MIT/Apache-2.0 `dnsapi.dll` exports (`DnsQuery_A`, `DnsQuery_W`,
+/// `DnsQuery_UTF8`, `DnsRecordListFree`) with exact Win64 `DNS_RECORD`
+/// linked-list layout backed by `NetState`'s owned `GuestHeap`.
+///
+/// Each query packs the linked list of `DNS_RECORD` nodes and all referenced
+/// strings into a single 16-byte-aligned `GuestHeap` block and registers its
+/// base VA in `NetState.dns_lists`, so `DnsRecordListFree` frees cleanly in
+/// O(1) and cannot be tricked by guest-mutated `pNext` links or double-frees.
+namespace win32_net
+
+// ---------------------------------------------------------------------------
+// DNS record types, free types, and flags (`windns.h`)
+// ---------------------------------------------------------------------------
+
+pub const DNS_TYPE_A: u16 = 1
+pub const DNS_TYPE_CNAME: u16 = 5
+pub const DNS_TYPE_TXT: u16 = 16
+pub const DNS_TYPE_AAAA: u16 = 28
+pub const DNS_TYPE_ANY: u16 = 255
+
+pub const DNS_FREE_FLAT: u32 = 0
+pub const DNS_FREE_RECORD_LIST: u32 = 1
+pub const DNS_FREE_RECORD_LIST_DEEP: u32 = 2
+
+pub const DNS_SECTION_QUESTION: u32 = 0
+pub const DNS_SECTION_ANSWER: u32 = 1
+pub const DNS_SECTION_AUTHORITY: u32 = 2
+pub const DNS_SECTION_ADDITIONAL: u32 = 3
+
+pub const DNS_CHARSET_UNKNOWN: u32 = 0
+pub const DNS_CHARSET_UNICODE: u32 = 1
+pub const DNS_CHARSET_UTF8: u32 = 2
+pub const DNS_CHARSET_ANSI: u32 = 3
+
+// ---------------------------------------------------------------------------
+// Exact Win64 `DNS_RECORD` layout (`windns.h`, default 8-byte packing)
+// ---------------------------------------------------------------------------
+
+/// `FIELD_OFFSET(DNS_RECORDW, Data)` on Win64 (`pNext`, `pName`, `wType`,
+/// `wDataLength`, `Flags`, `dwTtl`, `dwReserved`).
+pub const DNS_RECORD_HEADER_SIZE: u64 = 32
+/// `sizeof(DNS_RECORDW) == sizeof(DNS_RECORDA)` on Win64 (`32` header + `56`
+/// max union payload, `DNS_TSIG_DATA` / `DNS_TKEY_DATA`).
+pub const DNS_RECORD_SIZE: u64 = 88
+
+pub const DNS_RECORD_OFF_NEXT: u64 = 0
+pub const DNS_RECORD_OFF_NAME: u64 = 8
+pub const DNS_RECORD_OFF_TYPE: u64 = 16
+pub const DNS_RECORD_OFF_DATA_LEN: u64 = 18
+pub const DNS_RECORD_OFF_FLAGS: u64 = 20
+pub const DNS_RECORD_OFF_TTL: u64 = 24
+pub const DNS_RECORD_OFF_RESERVED: u64 = 28
+pub const DNS_RECORD_OFF_DATA: u64 = 32
+/// `FIELD_OFFSET(DNS_RECORDW, Data.TXT.dwStringCount)` on Win64.
+pub const DNS_RECORD_OFF_TXT_COUNT: u64 = 32
+/// `FIELD_OFFSET(DNS_RECORDW, Data.TXT.pStringArray)` on Win64 (after 4-byte align pad).
+pub const DNS_RECORD_OFF_TXT_ARRAY: u64 = 40
+
+pub const DNS_A_DATA_SIZE: u16 = 4
+pub const DNS_AAAA_DATA_SIZE: u16 = 16
+pub const DNS_PTR_DATA_SIZE: u16 = 8
+pub const DNS_TXT_DATA_SIZE: u16 = 16
+
+priv const DNS_NODE_ALIGN: u64 = 8
+
+@derive(Copy, Eq, Show)
+priv enum DnsCharset {
+    Ansi
+    Unicode
+    Utf8
+}
+
+priv fn DnsCharset.is_wide(cs: DnsCharset) -> bool {
+    cs == .Unicode
+}
+
+priv fn DnsCharset.answer_flags(cs: DnsCharset) -> u32 {
+    let cs_bits = match cs {
+        .Unicode => DNS_CHARSET_UNICODE
+        .Utf8 => DNS_CHARSET_UTF8
+        .Ansi => DNS_CHARSET_ANSI
+    }
+    DNS_SECTION_ANSWER | (cs_bits << 3)
+}
+
+priv fn encode_dns_str(s: str, cs: DnsCharset) -> Vec<u8> {
+    encode_text_z(s, cs.is_wide())
+}
+
+priv struct PlannedNode {
+    node_off: u64
+    name_str_idx: u64
+    cname_str_idx: Option<u64>
+    txt_str_start: u64
+    txt_str_count: u64
+    w_type: u16
+    w_data_len: u16
+    ttl: u32
+    ipv4: [u8; 4]
+    ipv6: [u8; 16]
+}
+
+priv fn alloc_dns_record_list(
+    mut state: NetState,
+    records: Vec<DnsRecord>,
+    charset: DnsCharset,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys } {
+    let count = records.len()
+    let nodes: Vec<PlannedNode> = Vec.with_capacity(count)
+    let strings: Vec<Vec<u8>> = Vec.new()
+    let cursor: u64 = 0
+
+    // Pass 1a: lay out fixed/variable-length `DNS_RECORD` nodes at 8-byte alignment.
+    for i in 0u64..count {
+        let .Some(rec) = records.get_view(i) else { continue }
+        let .Some(node_off) = align_up64(cursor, DNS_NODE_ALIGN) else {
+            return .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        let name_str_idx = strings.len()
+        strings.push(encode_dns_str(rec.name, charset))
+
+        let w_type: u16 = DNS_TYPE_A
+        let w_data_len: u16 = 0
+        let node_size = DNS_RECORD_SIZE
+        let cname_str_idx: Option<u64> = .None
+        let txt_str_start: u64 = 0
+        let txt_str_count: u64 = 0
+        let ipv4: [u8; 4] = [0u8; 4]
+        let ipv6: [u8; 16] = [0u8; 16]
+
+        match rec.data {
+            .A(addr) => {
+                w_type = DNS_TYPE_A
+                w_data_len = DNS_A_DATA_SIZE
+                ipv4 = addr
+            }
+            .AAAA(addr) => {
+                w_type = DNS_TYPE_AAAA
+                w_data_len = DNS_AAAA_DATA_SIZE
+                ipv6 = addr
+            }
+            .Cname(target) => {
+                w_type = DNS_TYPE_CNAME
+                w_data_len = DNS_PTR_DATA_SIZE
+                cname_str_idx = .Some(strings.len())
+                strings.push(encode_dns_str(target, charset))
+            }
+            .Txt(items) => {
+                w_type = DNS_TYPE_TXT
+                txt_str_start = strings.len()
+                txt_str_count = items.len()
+                if txt_str_count > 4096 {
+                    return .Err(ERROR_NOT_ENOUGH_MEMORY)
+                }
+                for j in 0u64..txt_str_count {
+                    if items.get_view(j) is .Some(t) {
+                        strings.push(encode_dns_str(t, charset))
+                    }
+                }
+                let arr_bytes = txt_str_count * 8
+                let data_bytes = 8 + arr_bytes
+                if data_bytes > 0xFFFFu64 {
+                    return .Err(ERROR_NOT_ENOUGH_MEMORY)
+                }
+                w_data_len = data_bytes.to_u16()
+                let needed = DNS_RECORD_OFF_TXT_ARRAY + arr_bytes
+                if needed > node_size {
+                    node_size = needed
+                }
+            }
+        }
+
+        let .Some(next_cursor) = checked_add64(node_off, node_size) else {
+            return .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        cursor = next_cursor
+        nodes.push(PlannedNode {
+            node_off
+            name_str_idx
+            cname_str_idx
+            txt_str_start
+            txt_str_count
+            w_type
+            w_data_len
+            ttl: rec.ttl
+            ipv4
+            ipv6
+        })
+    }
+
+    // Pass 1b: place encoded NUL-terminated strings right after the last node.
+    let str_align: u64 = if charset.is_wide() { 2 } else { 1 }
+    let str_offs: Vec<u64> = Vec.with_capacity(strings.len())
+    for i in 0u64..strings.len() {
+        let .Some(aligned) = align_up64(cursor, str_align) else {
+            return .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        str_offs.push(aligned)
+        let slen = match strings.get_view(i) {
+            .Some(s) => s.len()
+            .None => 0
+        }
+        let .Some(next_cursor) = checked_add64(aligned, slen) else {
+            return .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        cursor = next_cursor
+    }
+    let total_size = cursor
+
+    // Allocate the single contiguous block on `NetState`'s owned `GuestHeap`.
+    let heap = match take_or_create_dns_heap(mut state) {
+        .Ok(h) => move h
+        .Err(c) => return .Err(c)
+    }
+    let alloc_res = try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, total_size)
+    let base_va = match alloc_res {
+        .Ok(va) => va
+        .Err(e) => {
+            put_dns_heap(mut state, move heap)
+            return .Err(e.win32_code())
+        }
+    }
+
+    // Pass 2: materialize all nodes and strings with relocated absolute guest pointers.
+    let img = Vec.zeroed_u8(total_size)
+    let flags_dw = charset.answer_flags()
+    let write_res: Result<(), port_bytes.BytesError> = try {
+        for i in 0u64..nodes.len() {
+            let .Some(node) = nodes.get_view(i) else { continue }
+            let off = node.node_off
+            let next_va: u64 = if i + 1 < nodes.len() {
+                match nodes.get_view(i + 1) {
+                    .Some(nxt) => base_va + nxt.node_off
+                    .None => 0
+                }
+            } else {
+                0
+            }
+            let name_va = base_va + str_offs[node.name_str_idx]
+            port_bytes.write_u64_le(mut img.view_of_mut(), off + DNS_RECORD_OFF_NEXT, next_va)?
+            port_bytes.write_u64_le(mut img.view_of_mut(), off + DNS_RECORD_OFF_NAME, name_va)?
+            port_bytes.write_u16_le(mut img.view_of_mut(), off + DNS_RECORD_OFF_TYPE, node.w_type)?
+            port_bytes.write_u16_le(mut img.view_of_mut(), off + DNS_RECORD_OFF_DATA_LEN, node.w_data_len)?
+            port_bytes.write_u32_le(mut img.view_of_mut(), off + DNS_RECORD_OFF_FLAGS, flags_dw)?
+            port_bytes.write_u32_le(mut img.view_of_mut(), off + DNS_RECORD_OFF_TTL, node.ttl)?
+            port_bytes.write_u32_le(mut img.view_of_mut(), off + DNS_RECORD_OFF_RESERVED, 0u32)?
+
+            if node.w_type == DNS_TYPE_A {
+                for b in 0u64..4 {
+                    img[off + DNS_RECORD_OFF_DATA + b] = node.ipv4[b]
+                }
+            } else if node.w_type == DNS_TYPE_AAAA {
+                for b in 0u64..16 {
+                    img[off + DNS_RECORD_OFF_DATA + b] = node.ipv6[b]
+                }
+            } else if node.w_type == DNS_TYPE_CNAME {
+                if node.cname_str_idx is .Some(ci) {
+                    let target_va = base_va + str_offs[ci]
+                    port_bytes.write_u64_le(mut img.view_of_mut(), off + DNS_RECORD_OFF_DATA, target_va)?
+                }
+            } else if node.w_type == DNS_TYPE_TXT {
+                port_bytes.write_u32_le(mut img.view_of_mut(), off + DNS_RECORD_OFF_TXT_COUNT, node.txt_str_count.to_u32())?
+                for j in 0u64..node.txt_str_count {
+                    let item_va = base_va + str_offs[node.txt_str_start + j]
+                    let slot_off = off + DNS_RECORD_OFF_TXT_ARRAY + j * 8
+                    port_bytes.write_u64_le(mut img.view_of_mut(), slot_off, item_va)?
+                }
+            }
+        }
+    }
+    let write_ok = write_res.is_ok()
+    if write_ok {
+        for i in 0u64..strings.len() {
+            let soff = str_offs[i]
+            if strings.get_view(i) is .Some(sbytes) {
+                for j in 0u64..sbytes.len() {
+                    img[soff + j] = sbytes[j]
+                }
+            }
+        }
+    }
+    if !write_ok || !guest_write_slice(base_va, img.view_of()) {
+        let _ = (try heap.free(base_va)).is_ok()
+        put_dns_heap(mut state, move heap)
+        return .Err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+
+    put_dns_heap(mut state, move heap)
+    let _ = state.dns_lists.insert(base_va)
+    .Ok(base_va)
+}
+
+priv fn dns_query_impl(
+    mut state: NetState,
+    name_va: u64,
+    record_type: u16,
+    options: u32,
+    extra_va: u64,
+    out_results_va: u64,
+    reserved_va: u64,
+    charset: DnsCharset,
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsResolver } {
+    let _ = extra_va
+    if out_results_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !guest_wr_u64(out_results_va, 0) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if reserved_va != 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if state.destroyed || name_va == 0 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let name = match read_guest_zstr(name_va, charset.is_wide(), MAX_DNS_NAME_CHARS) {
+        .Ok(s) => s
+        .Err(c) => return c
+    }
+    if name.is_empty() {
+        return DNS_ERROR_INVALID_NAME
+    }
+    let records = match (try DnsResolver.query(name, record_type, options)) {
+        .Ok(r) => move r
+        .Err(e) => return e.win32_code()
+    }
+    if records.is_empty() {
+        return DNS_INFO_NO_RECORDS
+    }
+    let head_va = match alloc_dns_record_list(mut state, records, charset) {
+        .Ok(va) => va
+        .Err(c) => return c
+    }
+    let _ = guest_wr_u64(out_results_va, head_va)
+    DNS_ERROR_RCODE_NO_ERROR
+}
+
+// ---------------------------------------------------------------------------
+// `dnsapi.dll` public API (4 exports)
+// ---------------------------------------------------------------------------
+
+/// `DnsQuery_A(pszName, wType, Options, pExtra, ppQueryResults, pReserved)`.
+pub fn dns_query_a(
+    mut state: NetState,
+    name_va: u64,
+    record_type: u16,
+    options: u32,
+    extra_va: u64,
+    out_results_va: u64,
+    reserved_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsResolver } {
+    dns_query_impl(mut state, name_va, record_type, options, extra_va, out_results_va, reserved_va, .Ansi)
+}
+
+/// `DnsQuery_W(pszName, wType, Options, pExtra, ppQueryResults, pReserved)`.
+pub fn dns_query_w(
+    mut state: NetState,
+    name_va: u64,
+    record_type: u16,
+    options: u32,
+    extra_va: u64,
+    out_results_va: u64,
+    reserved_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsResolver } {
+    dns_query_impl(mut state, name_va, record_type, options, extra_va, out_results_va, reserved_va, .Unicode)
+}
+
+/// `DnsQuery_UTF8(pszName, wType, Options, pExtra, ppQueryResults, pReserved)`.
+pub fn dns_query_utf8(
+    mut state: NetState,
+    name_va: u64,
+    record_type: u16,
+    options: u32,
+    extra_va: u64,
+    out_results_va: u64,
+    reserved_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsResolver } {
+    dns_query_impl(mut state, name_va, record_type, options, extra_va, out_results_va, reserved_va, .Utf8)
+}
+
+/// `DnsRecordListFree(pRecordList, FreeType)`.
+/// Safely ignores NULL, duplicate frees, and pointers not returned by `DnsQuery_*`.
+pub fn dns_record_list_free(
+    mut state: NetState,
+    record_list_va: u64,
+    free_type: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || record_list_va == 0 || free_type > DNS_FREE_RECORD_LIST_DEEP {
+        return
+    }
+    if !state.dns_lists.remove(record_list_va) {
+        return
+    }
+    if state.dns_heap.try_pop() is .Some(heap) {
+        let _ = (try heap.free(record_list_va)).is_ok()
+        put_dns_heap(mut state, move heap)
+    }
+}

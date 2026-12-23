@@ -1,0 +1,1036 @@
+/// Comprehensive unit and host-integration tests for `win32_net`.
+/// All test domains use the RFC 2606 reserved `example.invalid` suffix and
+/// zero real host network I/O is ever performed.
+namespace win32_net
+
+priv fn alloc_scratch() -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let page = if ps == 0 { 4096 } else { ps }
+    let len = page * 4
+    let base = port_guest_mem.vm_alloc(0, len, port_guest_mem.PROT_RW, false)?
+    (base, len)
+}
+
+priv fn put_a(addr: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try win32_rt_base.write_cstr_u8(addr, text.len() + 1, text)).is_ok()
+}
+
+priv fn put_w(addr: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let units = win32_rt_base.utf16_code_unit_len(text)
+    let _ = (try win32_rt_base.write_wstr_u16(addr, units + 1, text)).is_ok()
+}
+
+priv fn get_a(addr: u64) -> str needs { port_guest_mem.GuestMemSys } fails { win32_rt_base.StringError } {
+    win32_rt_base.read_cstr_u8(addr, 8192)?
+}
+
+priv fn get_w(addr: u64) -> str needs { port_guest_mem.GuestMemSys } fails { win32_rt_base.StringError } {
+    win32_rt_base.read_wstr_u16(addr, 8192)?
+}
+
+priv fn last_err() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+priv fn header_val(headers: Vec<HttpHeader>, name: str) -> str {
+    let .Some(idx) = find_header_index(headers, name, 0) else { return "" }
+    match headers.get_view(idx) {
+        .Some(h) => h.value.clone()
+        .None => ""
+    }
+}
+
+priv fn bytes_to_str_lossy(bs: Vec<u8>) -> str {
+    std.text.from_utf8_lossy(bs.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic mock `HttpTransport` and `DnsResolver` layers
+// ---------------------------------------------------------------------------
+
+priv layer EchoHttpTransport: HttpTransport {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError } {
+        if req.url == "https://timeout.example.invalid/" {
+            fail .Timeout
+        }
+        let body_text = bytes_to_str_lossy(clone_bytes(req.body))
+        let out_hdrs: Vec<HttpHeader> = Vec.new()
+        out_hdrs.push(HttpHeader.new("Content-Type", "text/plain; charset=utf-8"))
+        out_hdrs.push(HttpHeader.new("X-Echo-Method", req.method))
+        out_hdrs.push(HttpHeader.new("X-Echo-Url", req.url))
+        out_hdrs.push(HttpHeader.new("X-Echo-UA", header_val(clone_headers(req.headers), "User-Agent")))
+        out_hdrs.push(HttpHeader.new("X-Echo-Accept", header_val(clone_headers(req.headers), "Accept")))
+        out_hdrs.push(HttpHeader.new("X-Echo-Tags", header_val(clone_headers(req.headers), "X-Tags")))
+        out_hdrs.push(HttpHeader.new("X-Echo-Semi", header_val(clone_headers(req.headers), "X-Semi")))
+        out_hdrs.push(HttpHeader.new("X-Echo-Replaced", header_val(clone_headers(req.headers), "X-Replace")))
+        out_hdrs.push(HttpHeader.new("X-Echo-Removed", header_val(clone_headers(req.headers), "X-Remove")))
+        out_hdrs.push(HttpHeader.new("X-Echo-Once", header_val(clone_headers(req.headers), "X-Once")))
+        out_hdrs.push(HttpHeader.new("X-Echo-ConnectMs", u64_to_decimal(req.timeouts.connect_ms.to_u64())))
+        out_hdrs.push(HttpHeader.new("X-Multi", "first"))
+        out_hdrs.push(HttpHeader.new("X-Multi", "second"))
+
+        let payload = std.bytes.Bytes.new()
+        payload.push_str("ECHO:")
+        payload.push_str(req.method)
+        payload.push_byte(':')
+        payload.push_str(body_text)
+        let body_vec = std.bytes.Bytes.into_vec(move payload)
+        out_hdrs.push(HttpHeader.new("Content-Length", u64_to_decimal(body_vec.len())))
+
+        HttpResponse {
+            status_code: 200
+            status_text: "OK"
+            version: "HTTP/1.1"
+            headers: move out_hdrs
+            body: move body_vec
+            final_url: req.url.clone()
+        }
+    }
+}
+
+priv layer MockDnsResolver: DnsResolver {
+    fn query(name: str, record_type: u16, _options: u32) -> Vec<DnsRecord> fails { DnsError } {
+        if eq_ascii_ci(name, "timeout.example.invalid") {
+            fail .Timeout
+        }
+        if eq_ascii_ci(name, "empty.example.invalid") {
+            return Vec.new()
+        }
+        if eq_ascii_ci(name, "multi.example.invalid") {
+            let out: Vec<DnsRecord> = Vec.new()
+            out.push(DnsRecord {
+                name: "multi.example.invalid"
+                ttl: 120
+                data: .Cname("target.example.invalid")
+            })
+            out.push(DnsRecord {
+                name: "target.example.invalid"
+                ttl: 60
+                data: .A([192u8, 0u8, 2u8, 42u8])
+            })
+            out.push(DnsRecord {
+                name: "target.example.invalid"
+                ttl: 300
+                data: .AAAA([
+                    0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8,
+                    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x00u8, 0x01u8,
+                ])
+            })
+            let txts: Vec<str> = Vec.new()
+            txts.push("v=test1")
+            txts.push("env=offline")
+            out.push(DnsRecord {
+                name: "target.example.invalid"
+                ttl: 90
+                data: .Txt(move txts)
+            })
+            return out
+        }
+        if eq_ascii_ci(name, "example.invalid") && record_type == DNS_TYPE_A {
+            let out: Vec<DnsRecord> = Vec.new()
+            out.push(DnsRecord {
+                name: "example.invalid"
+                ttl: 30
+                data: .A([198u8, 51u8, 100u8, 7u8])
+            })
+            return out
+        }
+        fail .NameError
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Pure URL parser & composer + Win64 `URL_COMPONENTS` (104 B) tests
+// ---------------------------------------------------------------------------
+
+test "pure crack and create url cover http https ipv6 userinfo utf8 and errors" {
+    assert URL_COMPONENTS_SIZE == 104
+    assert DNS_RECORD_HEADER_SIZE == 32
+    assert DNS_RECORD_SIZE == 88
+    assert default_port(INTERNET_SCHEME_HTTP) == 80
+    assert default_port(INTERNET_SCHEME_HTTPS) == 443
+    assert default_port(INTERNET_SCHEME_UNKNOWN) == 0
+
+    let p1 = try crack_url("http://example.invalid/v1/items?a=1&b=2#top", 0)
+    match p1 {
+        .Ok(u) => {
+            assert u.scheme_name == "http"
+            assert u.scheme == INTERNET_SCHEME_HTTP
+            assert u.host == "example.invalid"
+            assert u.port == 80
+            assert u.user == ""
+            assert u.password == ""
+            assert u.path == "/v1/items"
+            assert u.extra_info == "?a=1&b=2#top"
+            assert (try create_url(u, 0)).ok() == .Some("http://example.invalid/v1/items?a=1&b=2#top")
+        }
+        .Err(_) => assert false
+    }
+
+    // IPv6 literal with explicit port and userinfo
+    let p2 = try crack_url("https://alice:secret@[::1]:8443/api/ping", 0)
+    match p2 {
+        .Ok(u) => {
+            assert u.scheme == INTERNET_SCHEME_HTTPS
+            assert u.user == "alice"
+            assert u.password == "secret"
+            assert u.host == "[::1]"
+            assert u.port == 8443
+            assert u.path == "/api/ping"
+            assert u.extra_info == ""
+            assert (try create_url(u, 0)).ok() == .Some("https://alice:secret@[::1]:8443/api/ping")
+        }
+        .Err(_) => assert false
+    }
+
+    // Bare IPv6 wrapping and default-port omission in create_url
+    let bare = UrlParts {
+        scheme_name: ""
+        scheme: INTERNET_SCHEME_HTTPS
+        host: "::1"
+        port: 443
+        user: ""
+        password: ""
+        path: "status"
+        extra_info: "?ok=1"
+    }
+    assert (try create_url(bare, 0)).ok() == .Some("https://[::1]/status?ok=1")
+
+    // Multibyte UTF-8 path (2-, 3-, and 4-byte UTF-8 scalars) without boundary trap
+    let utf8_url = "https://example.invalid/caf\u{00E9}/\u{65E5}\u{672C}\u{8A9E}/\u{1F680}?k=v"
+    match (try crack_url(utf8_url, 0)) {
+        .Ok(u) => {
+            assert u.host == "example.invalid"
+            assert u.port == 443
+            assert u.path == "/caf\u{00E9}/\u{65E5}\u{672C}\u{8A9E}/\u{1F680}"
+            assert u.extra_info == "?k=v"
+            assert (try create_url(u, 0)).ok() == .Some(utf8_url)
+        }
+        .Err(_) => assert false
+    }
+
+    // ICU_DECODE and ICU_ESCAPE
+    match (try crack_url("https://example.invalid/hello%20world/caf%C3%A9?q=a%20b", ICU_DECODE)) {
+        .Ok(u) => {
+            assert u.path == "/hello world/caf\u{00E9}"
+            assert u.extra_info == "?q=a b"
+            let escaped = (try create_url(u, ICU_ESCAPE)).ok() ?? ""
+            assert escaped == "https://example.invalid/hello%20world/caf%C3%A9?q=a%20b"
+        }
+        .Err(_) => assert false
+    }
+
+    // Reject userinfo with ICU_REJECT_USERPWD and reject invalid URLs
+    assert (try crack_url("https://u:p@example.invalid/", ICU_REJECT_USERPWD)) == .Err(.InvalidUrl)
+    assert (try crack_url("", 0)) == .Err(.InvalidUrl)
+    assert (try crack_url("not-a-url", 0)) == .Err(.InvalidUrl)
+    assert (try crack_url("http://", 0)) == .Err(.InvalidUrl)
+    assert (try crack_url("http://[::1/bad", 0)) == .Err(.InvalidUrl)
+    assert (try crack_url("http://[]/bad", 0)) == .Err(.InvalidUrl)
+    assert (try crack_url("http://example.invalid:99999/", 0)) == .Err(.InvalidUrl)
+    assert (try crack_url("http://example.invalid:abc/", 0)) == .Err(.InvalidUrl)
+    assert (try crack_url("ftp://example.invalid/file", 0)) == .Err(.UnrecognizedScheme)
+    assert (try crack_url("http://example.invalid/", ICU_ESCAPE | ICU_DECODE)) == .Err(.InvalidParameter)
+}
+
+test "guest URL_COMPONENTS copy mode, pointer-into-source mode, and unaligned +1 buffer" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((base, len)) = (try alloc_scratch()) else { assert false; return }
+        defer { let _ = (try port_guest_mem.vm_free(base, len)).is_ok() }
+
+        // Place URL_COMPONENTS and buffers at unaligned +1 offsets.
+        let url_va = base + 1
+        let comp_va = base + 0x201
+        let scheme_buf = base + 0x401
+        let host_buf = base + 0x501
+        let path_buf = base + 0x601
+        let extra_buf = base + 0x801
+
+        let url_str = "https://[::1]:8443/caf\u{00E9}/\u{1F680}?q=1"
+        put_w(url_va, url_str)
+
+        // Wrong dwStructSize fails with ERROR_INVALID_PARAMETER.
+        port_guest_mem.GuestMemSys.zero(comp_va, URL_COMPONENTS_SIZE)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_STRUCT_SIZE, 60)
+        assert winhttp_crack_url(url_va, 0, 0, comp_va) == BOOL_FALSE
+        assert last_err() == ERROR_INVALID_PARAMETER
+
+        // Undersized host buffer reports ERROR_INSUFFICIENT_BUFFER and updates dwHostNameLength.
+        port_guest_mem.GuestMemSys.zero(comp_va, URL_COMPONENTS_SIZE)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_STRUCT_SIZE, URL_COMPONENTS_SIZE.to_u32())
+        port_guest_mem.GuestMemSys.wr_u64(comp_va + URL_COMP_OFF_HOST, host_buf)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_HOST_LEN, 3)
+        assert winhttp_crack_url(url_va, 0, 0, comp_va) == BOOL_FALSE
+        assert last_err() == ERROR_INSUFFICIENT_BUFFER
+        assert port_guest_mem.GuestMemSys.rd_u32(comp_va + URL_COMP_OFF_HOST_LEN) == 6 // "[::1]" + NUL
+
+        // Copy-into-buffer mode with sufficient buffers.
+        port_guest_mem.GuestMemSys.zero(comp_va, URL_COMPONENTS_SIZE)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_STRUCT_SIZE, URL_COMPONENTS_SIZE.to_u32())
+        port_guest_mem.GuestMemSys.wr_u64(comp_va + URL_COMP_OFF_SCHEME, scheme_buf)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_SCHEME_LEN, 16)
+        port_guest_mem.GuestMemSys.wr_u64(comp_va + URL_COMP_OFF_HOST, host_buf)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_HOST_LEN, 64)
+        port_guest_mem.GuestMemSys.wr_u64(comp_va + URL_COMP_OFF_PATH, path_buf)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_PATH_LEN, 64)
+        port_guest_mem.GuestMemSys.wr_u64(comp_va + URL_COMP_OFF_EXTRA, extra_buf)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_EXTRA_LEN, 64)
+        assert winhttp_crack_url(url_va, 0, 0, comp_va) == BOOL_TRUE
+        assert (try get_w(scheme_buf)).ok() == .Some("https")
+        assert port_guest_mem.GuestMemSys.rd_u32(comp_va + URL_COMP_OFF_SCHEME_LEN) == 5
+        assert port_guest_mem.GuestMemSys.rd_u32(comp_va + URL_COMP_OFF_NSCHEME) == INTERNET_SCHEME_HTTPS.cast_unsigned()
+        assert (try get_w(host_buf)).ok() == .Some("[::1]")
+        assert port_guest_mem.GuestMemSys.rd_u32(comp_va + URL_COMP_OFF_HOST_LEN) == 5
+        assert port_guest_mem.GuestMemSys.rd_u16(comp_va + URL_COMP_OFF_NPORT) == 8443
+        assert (try get_w(path_buf)).ok() == .Some("/caf\u{00E9}/\u{1F680}")
+        assert port_guest_mem.GuestMemSys.rd_u32(comp_va + URL_COMP_OFF_PATH_LEN) == 8 // / c a f é / + 2 surrogate units
+        assert (try get_w(extra_buf)).ok() == .Some("?q=1")
+
+        // Pointer-into-source-string mode (lpsz == 0 && dwLen > 0), verifying UTF-16LE offset past surrogate pair.
+        port_guest_mem.GuestMemSys.zero(comp_va, URL_COMPONENTS_SIZE)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_STRUCT_SIZE, URL_COMPONENTS_SIZE.to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_HOST_LEN, AUTO_HEADERS_LENGTH)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_EXTRA_LEN, AUTO_HEADERS_LENGTH)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_USER_LEN, AUTO_HEADERS_LENGTH)
+        assert winhttp_crack_url(url_va, 0, 0, comp_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u64(comp_va + URL_COMP_OFF_HOST) == url_va + 8 * 2
+        assert port_guest_mem.GuestMemSys.rd_u32(comp_va + URL_COMP_OFF_HOST_LEN) == 5
+        // "https://[::1]:8443" = 18 units + "/café/🚀" = 8 units => extra starts at unit 26
+        assert port_guest_mem.GuestMemSys.rd_u64(comp_va + URL_COMP_OFF_EXTRA) == url_va + 26 * 2
+        assert port_guest_mem.GuestMemSys.rd_u32(comp_va + URL_COMP_OFF_EXTRA_LEN) == 4
+        assert port_guest_mem.GuestMemSys.rd_u16(url_va + 26 * 2) == 0x003Fu16 // '?'
+        assert port_guest_mem.GuestMemSys.rd_u64(comp_va + URL_COMP_OFF_USER) == 0
+        assert port_guest_mem.GuestMemSys.rd_u32(comp_va + URL_COMP_OFF_USER_LEN) == 0
+
+        // Pointer-into-source mode rejects ICU_DECODE.
+        port_guest_mem.GuestMemSys.zero(comp_va, URL_COMPONENTS_SIZE)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_STRUCT_SIZE, URL_COMPONENTS_SIZE.to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_PATH_LEN, 1)
+        assert winhttp_crack_url(url_va, 0, ICU_DECODE, comp_va) == BOOL_FALSE
+        assert last_err() == ERROR_INVALID_PARAMETER
+
+        // WinHttpCreateUrl two-call buffer sizing + narrow InternetCrackUrlA / InternetCreateUrlA.
+        port_guest_mem.GuestMemSys.zero(comp_va, URL_COMPONENTS_SIZE)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_STRUCT_SIZE, URL_COMPONENTS_SIZE.to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_NSCHEME, INTERNET_SCHEME_HTTPS.cast_unsigned())
+        put_w(host_buf, "example.invalid")
+        put_w(path_buf, "/hello")
+        port_guest_mem.GuestMemSys.wr_u64(comp_va + URL_COMP_OFF_HOST, host_buf)
+        port_guest_mem.GuestMemSys.wr_u64(comp_va + URL_COMP_OFF_PATH, path_buf)
+        let out_va = base + 0xA01
+        let out_len_va = base + 0xC01
+        port_guest_mem.GuestMemSys.wr_u32(out_len_va, 0)
+        assert winhttp_create_url(comp_va, 0, 0, out_len_va) == BOOL_FALSE
+        assert last_err() == ERROR_INSUFFICIENT_BUFFER
+        let req_chars = port_guest_mem.GuestMemSys.rd_u32(out_len_va)
+        assert req_chars == 30 // "https://example.invalid/hello" (29) + NUL
+        assert winhttp_create_url(comp_va, 0, out_va, out_len_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(out_len_va) == 29
+        assert (try get_w(out_va)).ok() == .Some("https://example.invalid/hello")
+
+        // WinINet narrow InternetCrackUrlA reports WININET_SCHEME_HTTPS (4).
+        let a_url_va = base + 0xE01
+        put_a(a_url_va, "https://example.invalid/caf\u{00E9}?x=1")
+        port_guest_mem.GuestMemSys.zero(comp_va, URL_COMPONENTS_SIZE)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_STRUCT_SIZE, URL_COMPONENTS_SIZE.to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_EXTRA_LEN, AUTO_HEADERS_LENGTH)
+        assert internet_crack_url_a(a_url_va, 0, 0, comp_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(comp_va + URL_COMP_OFF_NSCHEME) == WININET_SCHEME_HTTPS.cast_unsigned()
+        assert port_guest_mem.GuestMemSys.rd_u64(comp_va + URL_COMP_OFF_EXTRA) == a_url_va + 29 // "https://example.invalid/café" = 29 UTF-8 bytes
+
+        // Counted dwUrlLength stops before trailing garbage in source buffer.
+        let slice_url_va = base + 0xF01
+        put_w(slice_url_va, "https://example.invalid/abcTRAILING")
+        port_guest_mem.GuestMemSys.zero(comp_va, URL_COMPONENTS_SIZE)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_STRUCT_SIZE, URL_COMPONENTS_SIZE.to_u32())
+        port_guest_mem.GuestMemSys.wr_u64(comp_va + URL_COMP_OFF_PATH, path_buf)
+        port_guest_mem.GuestMemSys.wr_u32(comp_va + URL_COMP_OFF_PATH_LEN, 64)
+        assert winhttp_crack_url(slice_url_va, 27, 0, comp_va) == BOOL_TRUE
+        assert (try get_w(path_buf)).ok() == .Some("/abc")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. WinHTTP default `.Offline` + mock `HttpTransport` lifecycle tests
+// ---------------------------------------------------------------------------
+
+test "winhttp default offline transport returns 12029 for inline and streaming sends" {
+    provide { port_guest_mem.GuestMemSys, HttpTransport.Offline } {
+        let .Ok((base, len)) = (try alloc_scratch()) else { assert false; return }
+        defer { let _ = (try port_guest_mem.vm_free(base, len)).is_ok() }
+
+        let state = NetState.new()
+        defer { state.destroy() }
+
+        let ua_va = base + 0x10
+        let host_va = base + 0x80
+        let path_va = base + 0x100
+        let post_va = base + 0x140
+        let body_va = base + 0x180
+        let written_va = base + 0x1C0
+        put_w(ua_va, "TestAgent/1.0")
+        put_w(host_va, "example.invalid")
+        put_w(path_va, "/data")
+        put_w(post_va, "POST")
+        put_a(body_va, "abcde")
+
+        assert winhttp_check_platform() == BOOL_TRUE
+        let h_sess = winhttp_open(mut state, ua_va, WINHTTP_ACCESS_TYPE_NO_PROXY, 0, 0, 0)
+        assert h_sess != 0 && is_tagged_hinternet(h_sess)
+        let h_conn = winhttp_connect(mut state, h_sess, host_va, INTERNET_DEFAULT_HTTPS_PORT, 0)
+        assert h_conn != 0
+        let h_req = winhttp_open_request(mut state, h_conn, 0, path_va, 0, 0, 0, WINHTTP_FLAG_SECURE)
+        assert h_req != 0
+
+        // Inline GET (dwTotalLength == 0) fails immediately with 12029.
+        assert winhttp_send_request(mut state, h_req, 0, 0, 0, 0, 0, 0) == BOOL_FALSE
+        assert last_err() == ERROR_WINHTTP_CANNOT_CONNECT
+        assert winhttp_receive_response(mut state, h_req, 0) == BOOL_FALSE
+        assert last_err() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE
+
+        // Streaming POST (dwTotalLength == 5, dwOptionalLength == 0) queues body, fails on ReceiveResponse with 12029.
+        let h_req2 = winhttp_open_request(mut state, h_conn, post_va, path_va, 0, 0, 0, WINHTTP_FLAG_SECURE)
+        assert winhttp_send_request(mut state, h_req2, 0, 0, 0, 0, 5, 0) == BOOL_TRUE
+        assert winhttp_write_data(mut state, h_req2, body_va, 5, written_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(written_va) == 5
+        assert winhttp_receive_response(mut state, h_req2, 0) == BOOL_FALSE
+        assert last_err() == ERROR_WINHTTP_CANNOT_CONNECT
+    }
+}
+
+test "winhttp full lifecycle headers options proxy and chunked read with mock transport" {
+    provide { port_guest_mem.GuestMemSys, EchoHttpTransport } {
+        let .Ok((base, len)) = (try alloc_scratch()) else { assert false; return }
+        defer { let _ = (try port_guest_mem.vm_free(base, len)).is_ok() }
+
+        let state = NetState.new()
+        defer { state.destroy() }
+
+        let ua_va = base + 0x10
+        let host_va = base + 0x80
+        let verb_va = base + 0x100
+        let path_va = base + 0x140
+        let hdr_va = base + 0x200
+        let name_va = base + 0x500
+        let out_va = base + 0x701 // unaligned +1
+        let len_va = base + 0xF01 // unaligned +1
+        let idx_va = base + 0xF11 // unaligned +1
+        let opt_va = base + 0xF41 // unaligned +1
+        let body_va = base + 0xF81 // unaligned +1
+
+        put_w(ua_va, "AgentA/1")
+        put_w(host_va, "api.example.invalid")
+        put_w(verb_va, "POST")
+        put_w(path_va, "/submit?x=1")
+
+        let h_sess = winhttp_open(mut state, ua_va, WINHTTP_ACCESS_TYPE_NO_PROXY, 0, 0, 0)
+        assert h_sess != 0
+
+        // Status callback store & return previous VA.
+        let cb1: u64 = 0x0000_0001_4000_9900
+        let cb2: u64 = 0x0000_0001_4000_9940
+        assert winhttp_set_status_callback(mut state, h_sess, cb1, 0xFFFF_FFFF, 0) == 0
+        assert winhttp_set_status_callback(mut state, h_sess, cb2, 0x0001, 0) == cb1
+        assert winhttp_set_status_callback(mut state, 0, cb1, 0, 0) == WINHTTP_INVALID_STATUS_CALLBACK
+
+        // Options on session: USER_AGENT (TCHARs on set, bytes on query), CONNECT_TIMEOUT, CONTEXT_VALUE, HANDLE_TYPE.
+        put_w(opt_va, "AgentB/2")
+        assert winhttp_set_option(mut state, h_sess, WINHTTP_OPTION_USER_AGENT, opt_va, 8) == BOOL_TRUE
+        port_guest_mem.GuestMemSys.wr_u32(opt_va, 12345)
+        assert winhttp_set_option(mut state, h_sess, WINHTTP_OPTION_CONNECT_TIMEOUT, opt_va, 4) == BOOL_TRUE
+        port_guest_mem.GuestMemSys.wr_u64(opt_va, 0x1122_3344_5566_7788)
+        assert winhttp_set_option(mut state, h_sess, WINHTTP_OPTION_CONTEXT_VALUE, opt_va, 8) == BOOL_TRUE
+
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 0)
+        assert winhttp_query_option(state, h_sess, WINHTTP_OPTION_USER_AGENT, 0, len_va) == BOOL_FALSE
+        assert last_err() == ERROR_INSUFFICIENT_BUFFER
+        assert port_guest_mem.GuestMemSys.rd_u32(len_va) == 18 // 9 UTF-16 units incl. NUL
+        assert winhttp_query_option(state, h_sess, WINHTTP_OPTION_USER_AGENT, out_va, len_va) == BOOL_TRUE
+        assert (try get_w(out_va)).ok() == .Some("AgentB/2")
+
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 8)
+        assert winhttp_query_option(state, h_sess, WINHTTP_OPTION_CONTEXT_VALUE, opt_va, len_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u64(opt_va) == 0x1122_3344_5566_7788
+
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 4)
+        assert winhttp_query_option(state, h_sess, WINHTTP_OPTION_HANDLE_TYPE, opt_va, len_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(opt_va) == WINHTTP_HANDLE_TYPE_SESSION
+
+        // Invalid option and read-only option.
+        assert winhttp_set_option(mut state, h_sess, WINHTTP_OPTION_HANDLE_TYPE, opt_va, 4) == BOOL_FALSE
+        assert last_err() == ERROR_WINHTTP_OPTION_NOT_SETTABLE
+        assert winhttp_query_option(state, h_sess, 9999, opt_va, len_va) == BOOL_FALSE
+        assert last_err() == ERROR_WINHTTP_INVALID_OPTION
+
+        // Proxy configuration helpers (zeroed / direct / honest autodetect failure).
+        port_guest_mem.GuestMemSys.fill(out_va, 0xAA, WINHTTP_IE_PROXY_CONFIG_SIZE)
+        assert winhttp_get_ie_proxy_config_for_current_user(out_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(out_va) == 0
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va + 8) == 0
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va + 16) == 0
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va + 24) == 0
+
+        port_guest_mem.GuestMemSys.fill(out_va, 0xBB, WINHTTP_PROXY_INFO_SIZE)
+        assert winhttp_get_default_proxy_configuration(out_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(out_va) == WINHTTP_ACCESS_TYPE_NO_PROXY
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va + 8) == 0
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va + 16) == 0
+
+        assert winhttp_get_proxy_for_url(state, h_sess, host_va, opt_va, out_va) == BOOL_FALSE
+        assert last_err() == ERROR_WINHTTP_AUTODETECTION_FAILED
+        assert port_guest_mem.GuestMemSys.rd_u32(out_va) == 0
+
+        let h_conn = winhttp_connect(mut state, h_sess, host_va, 8443, 0)
+        assert h_conn != 0
+        // SetTimeouts rejects connect handle and values < -1.
+        assert winhttp_set_timeouts(mut state, h_conn, 0, 100, 100, 100) == BOOL_FALSE
+        assert last_err() == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE
+        assert winhttp_set_timeouts(mut state, h_sess, -2, 100, 100, 100) == BOOL_FALSE
+        assert last_err() == ERROR_INVALID_PARAMETER
+
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 4)
+        assert winhttp_query_option(state, h_conn, WINHTTP_OPTION_HANDLE_TYPE, opt_va, len_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(opt_va) == WINHTTP_HANDLE_TYPE_CONNECT
+
+        // Open request with NULL-terminated accept-types array.
+        let acc0 = base + 0x1100
+        let acc_arr = base + 0x1140
+        put_w(acc0, "application/json")
+        port_guest_mem.GuestMemSys.wr_u64(acc_arr, acc0)
+        port_guest_mem.GuestMemSys.wr_u64(acc_arr + 8, 0)
+        let h_req = winhttp_open_request(mut state, h_conn, verb_va, path_va, 0, 0, acc_arr, WINHTTP_FLAG_SECURE)
+        assert h_req != 0
+
+        // Request options: SECURITY_FLAGS, REDIRECT_POLICY, URL, HANDLE_TYPE.
+        port_guest_mem.GuestMemSys.wr_u32(opt_va, SECURITY_FLAG_IGNORE_UNKNOWN_CA)
+        assert winhttp_set_option(mut state, h_req, WINHTTP_OPTION_SECURITY_FLAGS, opt_va, 4) == BOOL_TRUE
+        port_guest_mem.GuestMemSys.wr_u32(opt_va, WINHTTP_OPTION_REDIRECT_POLICY_NEVER)
+        assert winhttp_set_option(mut state, h_req, WINHTTP_OPTION_REDIRECT_POLICY, opt_va, 4) == BOOL_TRUE
+        port_guest_mem.GuestMemSys.wr_u32(opt_va, 4321)
+        assert winhttp_set_option(mut state, h_req, WINHTTP_OPTION_CONNECT_TIMEOUT, opt_va, 4) == BOOL_TRUE
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 4)
+        assert winhttp_query_option(state, h_req, WINHTTP_OPTION_HANDLE_TYPE, opt_va, len_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(opt_va) == WINHTTP_HANDLE_TYPE_REQUEST
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 256)
+        assert winhttp_query_option(state, h_req, WINHTTP_OPTION_URL, out_va, len_va) == BOOL_TRUE
+        assert (try get_w(out_va)).ok() == .Some("https://api.example.invalid:8443/submit?x=1")
+
+        // Header modifiers: ADD, REPLACE, ADD|REPLACE, remove, COALESCE_WITH_COMMA, COALESCE_WITH_SEMICOLON, ADD_IF_NEW.
+        put_w(hdr_va, "X-Replace: old\r\nX-Remove: gone\r\nX-Tags: a")
+        assert winhttp_add_request_headers(mut state, h_req, hdr_va, AUTO_HEADERS_LENGTH, WINHTTP_ADDREQ_FLAG_ADD) == BOOL_TRUE
+
+        put_w(hdr_va, "X-Missing: nope")
+        assert winhttp_add_request_headers(mut state, h_req, hdr_va, AUTO_HEADERS_LENGTH, WINHTTP_ADDREQ_FLAG_REPLACE) == BOOL_FALSE
+        assert last_err() == ERROR_WINHTTP_HEADER_NOT_FOUND
+
+        put_w(hdr_va, "x-replace: new")
+        assert winhttp_add_request_headers(mut state, h_req, hdr_va, AUTO_HEADERS_LENGTH, WINHTTP_ADDREQ_FLAG_REPLACE) == BOOL_TRUE
+
+        put_w(hdr_va, "X-Remove:")
+        assert winhttp_add_request_headers(mut state, h_req, hdr_va, AUTO_HEADERS_LENGTH, WINHTTP_ADDREQ_FLAG_REPLACE) == BOOL_TRUE
+
+        put_w(hdr_va, "X-Tags: b")
+        assert winhttp_add_request_headers(mut state, h_req, hdr_va, AUTO_HEADERS_LENGTH, WINHTTP_ADDREQ_FLAG_COALESCE) == BOOL_TRUE
+
+        put_w(hdr_va, "X-Semi: k1=1")
+        assert winhttp_add_request_headers(mut state, h_req, hdr_va, AUTO_HEADERS_LENGTH, WINHTTP_ADDREQ_FLAG_COALESCE_WITH_SEMICOLON) == BOOL_TRUE
+        put_w(hdr_va, "X-Semi: k2=2")
+        assert winhttp_add_request_headers(mut state, h_req, hdr_va, AUTO_HEADERS_LENGTH, WINHTTP_ADDREQ_FLAG_COALESCE_WITH_SEMICOLON) == BOOL_TRUE
+
+        put_w(hdr_va, "X-Once: only")
+        assert winhttp_add_request_headers(mut state, h_req, hdr_va, AUTO_HEADERS_LENGTH, WINHTTP_ADDREQ_FLAG_ADD_IF_NEW) == BOOL_TRUE
+        put_w(hdr_va, "X-Once: dup")
+        assert winhttp_add_request_headers(mut state, h_req, hdr_va, AUTO_HEADERS_LENGTH, WINHTTP_ADDREQ_FLAG_ADD_IF_NEW) == BOOL_FALSE
+        assert last_err() == ERROR_WINHTTP_HEADER_ALREADY_EXISTS
+
+        // Query request header before send via FLAG_REQUEST_HEADERS.
+        put_w(name_va, "X-Tags")
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 64)
+        assert winhttp_query_headers(state, h_req, WINHTTP_QUERY_CUSTOM | WINHTTP_QUERY_FLAG_REQUEST_HEADERS, name_va, out_va, len_va, 0) == BOOL_TRUE
+        assert (try get_w(out_va)).ok() == .Some("a, b")
+
+        // Send partial body (optional = "he", total = 5), write "llo", then receive.
+        put_a(body_va, "hello")
+        assert winhttp_send_request(mut state, h_req, 0, 0, body_va, 2, 5, 0xCAFE) == BOOL_TRUE
+        // Querying response headers before ReceiveResponse fails with 12019.
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 4)
+        assert winhttp_query_headers(state, h_req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, 0, opt_va, len_va, 0) == BOOL_FALSE
+        assert last_err() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE
+
+        assert winhttp_write_data(mut state, h_req, body_va + 2, 3, len_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(len_va) == 3
+        // Writing past expected_total_length fails.
+        assert winhttp_write_data(mut state, h_req, body_va, 1, len_va) == BOOL_FALSE
+        assert last_err() == ERROR_INVALID_PARAMETER
+
+        assert winhttp_receive_response(mut state, h_req, 0) == BOOL_TRUE
+
+        // STATUS_CODE | FLAG_NUMBER
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 4)
+        assert winhttp_query_headers(state, h_req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, 0, opt_va, len_va, 0) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(opt_va) == 200
+
+        // STATUS_TEXT & CONTENT_TYPE & CONTENT_LENGTH | FLAG_NUMBER
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 64)
+        assert winhttp_query_headers(state, h_req, WINHTTP_QUERY_STATUS_TEXT, 0, out_va, len_va, 0) == BOOL_TRUE
+        assert (try get_w(out_va)).ok() == .Some("OK")
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 128)
+        assert winhttp_query_headers(state, h_req, WINHTTP_QUERY_CONTENT_TYPE, 0, out_va, len_va, 0) == BOOL_TRUE
+        assert (try get_w(out_va)).ok() == .Some("text/plain; charset=utf-8")
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 4)
+        assert winhttp_query_headers(state, h_req, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, 0, opt_va, len_va, 0) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(opt_va) == 15 // "ECHO:POST:hello"
+
+        // Verify echoed headers received by mock HttpTransport (two-call CUSTOM check + lpdwIndex iteration).
+        put_w(name_va, "X-Echo-Replaced")
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 0)
+        assert winhttp_query_headers(state, h_req, WINHTTP_QUERY_CUSTOM, name_va, 0, len_va, 0) == BOOL_FALSE
+        assert last_err() == ERROR_INSUFFICIENT_BUFFER
+        assert port_guest_mem.GuestMemSys.rd_u32(len_va) == 8 // "new" + NUL in UTF-16LE
+        assert winhttp_query_headers(state, h_req, WINHTTP_QUERY_CUSTOM, name_va, out_va, len_va, 0) == BOOL_TRUE
+        assert (try get_w(out_va)).ok() == .Some("new")
+
+        put_w(name_va, "X-Echo-Semi")
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 128)
+        assert winhttp_query_headers(state, h_req, WINHTTP_QUERY_CUSTOM, name_va, out_va, len_va, 0) == BOOL_TRUE
+        assert (try get_w(out_va)).ok() == .Some("k1=1; k2=2")
+
+        put_w(name_va, "X-Echo-Removed")
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 128)
+        assert winhttp_query_headers(state, h_req, WINHTTP_QUERY_CUSTOM, name_va, out_va, len_va, 0) == BOOL_TRUE
+        assert (try get_w(out_va)).ok() == .Some("")
+
+        put_w(name_va, "X-Echo-UA")
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 128)
+        assert winhttp_query_headers(state, h_req, WINHTTP_QUERY_CUSTOM, name_va, out_va, len_va, 0) == BOOL_TRUE
+        assert (try get_w(out_va)).ok() == .Some("AgentB/2")
+
+        put_w(name_va, "X-Echo-ConnectMs")
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 128)
+        assert winhttp_query_headers(state, h_req, WINHTTP_QUERY_CUSTOM, name_va, out_va, len_va, 0) == BOOL_TRUE
+        assert (try get_w(out_va)).ok() == .Some("4321")
+
+        put_w(name_va, "X-Multi")
+        port_guest_mem.GuestMemSys.wr_u32(idx_va, 0)
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 64)
+        assert winhttp_query_headers(state, h_req, WINHTTP_QUERY_CUSTOM, name_va, out_va, len_va, idx_va) == BOOL_TRUE
+        assert (try get_w(out_va)).ok() == .Some("first")
+        assert port_guest_mem.GuestMemSys.rd_u32(idx_va) == 1
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 64)
+        assert winhttp_query_headers(state, h_req, WINHTTP_QUERY_CUSTOM, name_va, out_va, len_va, idx_va) == BOOL_TRUE
+        assert (try get_w(out_va)).ok() == .Some("second")
+        assert port_guest_mem.GuestMemSys.rd_u32(idx_va) == 2
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 64)
+        assert winhttp_query_headers(state, h_req, WINHTTP_QUERY_CUSTOM, name_va, out_va, len_va, idx_va) == BOOL_FALSE
+        assert last_err() == ERROR_WINHTTP_HEADER_NOT_FOUND
+
+        // RAW_HEADERS_CRLF & RAW_HEADERS (double-NUL)
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 0)
+        assert winhttp_query_headers(state, h_req, WINHTTP_QUERY_RAW_HEADERS_CRLF, 0, 0, len_va, 0) == BOOL_FALSE
+        assert last_err() == ERROR_INSUFFICIENT_BUFFER
+        let raw_crlf_va = base + 0x1401
+        assert winhttp_query_headers(state, h_req, WINHTTP_QUERY_RAW_HEADERS_CRLF, 0, raw_crlf_va, len_va, 0) == BOOL_TRUE
+        let raw_crlf = (try get_w(raw_crlf_va)).ok() ?? ""
+        assert raw_crlf.starts_with("HTTP/1.1 200 OK\r\n")
+        assert raw_crlf.contains("X-Echo-Once: only\r\n")
+        assert raw_crlf.ends_with("\r\n\r\n")
+
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 0)
+        assert winhttp_query_headers(state, h_req, WINHTTP_QUERY_RAW_HEADERS, 0, 0, len_va, 0) == BOOL_FALSE
+        assert last_err() == ERROR_INSUFFICIENT_BUFFER
+        let raw_req = port_guest_mem.GuestMemSys.rd_u32(len_va).to_u64()
+        let raw_nul_va = base + 0x2001
+        assert winhttp_query_headers(state, h_req, WINHTTP_QUERY_RAW_HEADERS, 0, raw_nul_va, len_va, 0) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u16(raw_nul_va + raw_req - 2) == 0u16
+        assert port_guest_mem.GuestMemSys.rd_u16(raw_nul_va + raw_req - 4) == 0u16
+        assert (try get_w(raw_nul_va)).ok() == .Some("HTTP/1.1 200 OK")
+
+        // Chunked QueryDataAvailable + ReadData down to EOF.
+        assert winhttp_query_data_available(state, h_req, len_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(len_va) == 15
+        let read_buf = base + 0x2C01
+        port_guest_mem.GuestMemSys.zero(read_buf, 32)
+        assert winhttp_read_data(mut state, h_req, read_buf, 6, len_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(len_va) == 6
+        assert winhttp_query_data_available(state, h_req, len_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(len_va) == 9
+        assert winhttp_read_data(mut state, h_req, read_buf + 6, 32, len_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(len_va) == 9
+        assert (try get_a(read_buf)).ok() == .Some("ECHO:POST:hello")
+        assert winhttp_read_data(mut state, h_req, read_buf, 16, len_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(len_va) == 0
+
+        assert winhttp_close_handle(mut state, h_req) == BOOL_TRUE
+        assert winhttp_close_handle(mut state, h_conn) == BOOL_TRUE
+        assert winhttp_close_handle(mut state, h_sess) == BOOL_TRUE
+        assert state.open_handle_count() == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. WinINet lifecycle, offline behavior, and cross-family isolation
+// ---------------------------------------------------------------------------
+
+test "wininet lifecycle connected state open url query info and family isolation" {
+    provide { port_guest_mem.GuestMemSys, EchoHttpTransport } {
+        let .Ok((base, len)) = (try alloc_scratch()) else { assert false; return }
+        defer { let _ = (try port_guest_mem.vm_free(base, len)).is_ok() }
+
+        let state = NetState.new()
+        defer { state.destroy() }
+
+        let flags_va = base + 0x11
+        let url_va = base + 0x41
+        let ua_va = base + 0x101
+        let host_va = base + 0x141
+        let path_va = base + 0x181
+        let verb_va = base + 0x1C1
+        let hdr_va = base + 0x201
+        let buf_va = base + 0x301
+        let len_va = base + 0x601
+        let err_va = base + 0x621
+
+        // Default connected state (LAN) and configurable offline.
+        assert internet_get_connected_state(state, flags_va, 0) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(flags_va) == INTERNET_CONNECTION_LAN
+        assert internet_attempt_connect(state, 0) == ERROR_SUCCESS
+        assert internet_attempt_connect(state, 1) == ERROR_INVALID_PARAMETER
+
+        state.set_connected(false, 0)
+        assert internet_get_connected_state(state, flags_va, 0) == BOOL_FALSE
+        assert port_guest_mem.GuestMemSys.rd_u32(flags_va) == INTERNET_CONNECTION_OFFLINE
+        assert internet_attempt_connect(state, 0) == ERROR_INTERNET_CANNOT_CONNECT
+        state.set_connected(true, INTERNET_CONNECTION_LAN)
+
+        put_a(url_va, "https://example.invalid/ping")
+        assert internet_check_connection_a(state, url_va, FLAG_ICC_FORCE_CONNECTION, 0) == BOOL_TRUE
+        assert internet_check_connection_a(state, 0, 0, 0) == BOOL_TRUE
+
+        put_a(ua_va, "InetAgent/1")
+        put_a(host_va, "example.invalid")
+        put_a(verb_va, "POST")
+        put_a(path_va, "/upload")
+        put_a(hdr_va, "X-Once: wininet")
+
+        let h_inet = internet_open_a(mut state, ua_va, INTERNET_OPEN_TYPE_DIRECT, 0, 0, 0)
+        assert h_inet != 0
+        // Cross-family rejection.
+        assert winhttp_close_handle(mut state, h_inet) == BOOL_FALSE
+        assert last_err() == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE
+
+        // NULL-handle global refresh options succeed.
+        assert internet_set_option_a(mut state, 0, INTERNET_OPTION_SETTINGS_CHANGED, 0, 0) == BOOL_TRUE
+        assert internet_set_option_w(mut state, 0, INTERNET_OPTION_REFRESH, 0, 0) == BOOL_TRUE
+
+        // WinINet option IDs differ from WinHTTP (CONNECT_TIMEOUT = 2, CONTEXT_VALUE = 10, HANDLE_TYPE = 1/4/13).
+        port_guest_mem.GuestMemSys.wr_u32(buf_va, 7777)
+        assert internet_set_option_a(mut state, h_inet, INTERNET_OPTION_CONNECT_TIMEOUT, buf_va, 4) == BOOL_TRUE
+        port_guest_mem.GuestMemSys.wr_u64(buf_va, 0xDEAD_BEEF_0000_0001)
+        assert internet_set_option_a(mut state, h_inet, INTERNET_OPTION_CONTEXT_VALUE, buf_va, 8) == BOOL_TRUE
+
+        let h_conn = internet_connect_a(mut state, h_inet, host_va, 443, 0, 0, INTERNET_SERVICE_HTTP, 0, 0)
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 4)
+        assert internet_query_option_a(state, h_conn, INTERNET_OPTION_HANDLE_TYPE, buf_va, len_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(buf_va) == INTERNET_HANDLE_TYPE_CONNECT_HTTP
+
+        let h_req = http_open_request_a(mut state, h_conn, verb_va, path_va, 0, 0, 0, INTERNET_FLAG_SECURE, 0)
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 4)
+        assert internet_query_option_a(state, h_req, INTERNET_OPTION_HANDLE_TYPE, buf_va, len_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(buf_va) == INTERNET_HANDLE_TYPE_HTTP_REQUEST
+
+        assert http_add_request_headers_a(mut state, h_req, hdr_va, AUTO_HEADERS_LENGTH, HTTP_ADDREQ_FLAG_ADD) == BOOL_TRUE
+        put_a(buf_va, "payload")
+        assert http_send_request_a(mut state, h_req, 0, 0, buf_va, 7) == BOOL_TRUE
+
+        // HttpQueryInfoA with HTTP_QUERY_CUSTOM reads header name IN-PLACE from lpBuffer!
+        put_a(buf_va, "X-Echo-Once")
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 128)
+        assert http_query_info_a(state, h_req, HTTP_QUERY_CUSTOM, buf_va, len_va, 0) == BOOL_TRUE
+        assert (try get_a(buf_va)).ok() == .Some("wininet")
+
+        put_a(buf_va, "X-Echo-ConnectMs")
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 128)
+        assert http_query_info_a(state, h_req, HTTP_QUERY_CUSTOM, buf_va, len_va, 0) == BOOL_TRUE
+        assert (try get_a(buf_va)).ok() == .Some("7777")
+
+        assert internet_query_data_available(state, h_req, len_va, 0, 0) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(len_va) == 17 // "ECHO:POST:payload"
+        port_guest_mem.GuestMemSys.zero(buf_va, 32)
+        assert internet_read_file(mut state, h_req, buf_va, 32, len_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(len_va) == 17
+        assert (try get_a(buf_va)).ok() == .Some("ECHO:POST:payload")
+
+        // InternetOpenUrlW opens, sends, and returns a readable request handle.
+        put_w(url_va, "https://example.invalid/direct")
+        let h_direct = internet_open_url_w(mut state, h_inet, url_va, 0, 0, 0, 0)
+        assert h_direct != 0
+        port_guest_mem.GuestMemSys.zero(buf_va, 32)
+        assert internet_read_file(mut state, h_direct, buf_va, 32, len_va) == BOOL_TRUE
+        assert (try get_a(buf_va)).ok() == .Some("ECHO:GET:")
+
+        // InternetGetLastResponseInfoA / W two-call sizing.
+        state.set_last_response_info(ERROR_INTERNET_EXTENDED_ERROR, "200 ready")
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 0)
+        assert internet_get_last_response_info_w(state, err_va, 0, len_va) == BOOL_FALSE
+        assert last_err() == ERROR_INSUFFICIENT_BUFFER
+        assert port_guest_mem.GuestMemSys.rd_u32(err_va) == ERROR_INTERNET_EXTENDED_ERROR
+        assert port_guest_mem.GuestMemSys.rd_u32(len_va) == 10
+        assert internet_get_last_response_info_w(state, err_va, buf_va, len_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(len_va) == 9
+        assert (try get_w(buf_va)).ok() == .Some("200 ready")
+
+        // InternetWriteFile + HttpSendRequestA combine body cleanly, and wide InternetConnectW works too.
+        let h_req_w = http_open_request_a(mut state, h_conn, verb_va, path_va, 0, 0, 0, INTERNET_FLAG_SECURE, 0)
+        put_a(buf_va, "ab")
+        assert internet_write_file(mut state, h_req_w, buf_va, 2, len_va) == BOOL_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(len_va) == 2
+        put_a(buf_va, "cd")
+        assert http_send_request_a(mut state, h_req_w, 0, 0, buf_va, 2) == BOOL_TRUE
+        port_guest_mem.GuestMemSys.zero(buf_va, 32)
+        assert internet_read_file(mut state, h_req_w, buf_va, 32, len_va) == BOOL_TRUE
+        assert (try get_a(buf_va)).ok() == .Some("ECHO:POST:abcd")
+        assert internet_close_handle(mut state, h_req_w) == BOOL_TRUE
+
+        assert internet_close_handle(mut state, h_direct) == BOOL_TRUE
+        assert internet_close_handle(mut state, h_req) == BOOL_TRUE
+        assert internet_close_handle(mut state, h_conn) == BOOL_TRUE
+        assert internet_close_handle(mut state, h_inet) == BOOL_TRUE
+        assert state.open_handle_count() == 0
+    }
+}
+
+test "wininet offline InternetOpenUrl does not leak handle and returns 12029" {
+    provide { port_guest_mem.GuestMemSys, HttpTransport.Offline } {
+        let .Ok((base, len)) = (try alloc_scratch()) else { assert false; return }
+        defer { let _ = (try port_guest_mem.vm_free(base, len)).is_ok() }
+
+        let state = NetState.new()
+        defer { state.destroy() }
+
+        put_a(base + 0x10, "https://example.invalid/off")
+        let h_inet = internet_open_a(mut state, 0, INTERNET_OPEN_TYPE_DIRECT, 0, 0, 0)
+        assert state.open_handle_count() == 1
+        assert internet_open_url_a(mut state, h_inet, base + 0x10, 0, 0, 0, 0) == 0
+        assert last_err() == ERROR_INTERNET_CANNOT_CONNECT
+        assert state.open_handle_count() == 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. DNSAPI (`DnsQuery_{W,A,UTF8}` + `DnsRecordListFree`) tests
+// ---------------------------------------------------------------------------
+
+test "dnsquery offline returns 9003 and mock resolver builds Win64 DNS_RECORD chain" {
+    provide { port_guest_mem.GuestMemSys, DnsResolver.Offline } {
+        let .Ok((base, len)) = (try alloc_scratch()) else { assert false; return }
+        defer { let _ = (try port_guest_mem.vm_free(base, len)).is_ok() }
+
+        let state = NetState.new()
+        defer { state.destroy() }
+
+        let name_va = base + 0x11
+        let out_va = base + 0x101 // unaligned +1
+        put_w(name_va, "multi.example.invalid")
+        port_guest_mem.GuestMemSys.wr_u64(out_va, 0xDEAD)
+        assert dns_query_w(mut state, name_va, DNS_TYPE_ANY, 0, 0, out_va, 0) == DNS_ERROR_RCODE_NAME_ERROR
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0
+        assert state.live_dns_list_count() == 0
+    }
+
+    provide { port_guest_mem.GuestMemSys, MockDnsResolver } {
+        let .Ok((base, len)) = (try alloc_scratch()) else { assert false; return }
+        defer { let _ = (try port_guest_mem.vm_free(base, len)).is_ok() }
+
+        let state = NetState.new()
+        defer { state.destroy() }
+
+        let name_va = base + 0x11
+        let out_va = base + 0x101 // unaligned +1
+        put_w(name_va, "multi.example.invalid")
+        assert dns_query_w(mut state, name_va, DNS_TYPE_ANY, 0, 0, out_va, 0) == DNS_ERROR_RCODE_NO_ERROR
+        let head = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert head != 0
+        assert state.live_dns_list_count() == 1
+        assert state.dns_heap_stats().live_blocks == 1
+
+        // Node 0: CNAME
+        assert port_guest_mem.GuestMemSys.rd_u16(head + DNS_RECORD_OFF_TYPE) == DNS_TYPE_CNAME
+        assert port_guest_mem.GuestMemSys.rd_u16(head + DNS_RECORD_OFF_DATA_LEN) == DNS_PTR_DATA_SIZE
+        assert port_guest_mem.GuestMemSys.rd_u32(head + DNS_RECORD_OFF_FLAGS) == 0x09u32 // Answer | Unicode
+        assert port_guest_mem.GuestMemSys.rd_u32(head + DNS_RECORD_OFF_TTL) == 120
+        assert (try get_w(port_guest_mem.GuestMemSys.rd_u64(head + DNS_RECORD_OFF_NAME))).ok() == .Some("multi.example.invalid")
+        assert (try get_w(port_guest_mem.GuestMemSys.rd_u64(head + DNS_RECORD_OFF_DATA))).ok() == .Some("target.example.invalid")
+
+        // Node 1: A (192.0.2.42 in network byte order)
+        let n1 = port_guest_mem.GuestMemSys.rd_u64(head + DNS_RECORD_OFF_NEXT)
+        assert n1 == head + DNS_RECORD_SIZE
+        assert port_guest_mem.GuestMemSys.rd_u16(n1 + DNS_RECORD_OFF_TYPE) == DNS_TYPE_A
+        assert port_guest_mem.GuestMemSys.rd_u16(n1 + DNS_RECORD_OFF_DATA_LEN) == DNS_A_DATA_SIZE
+        assert port_guest_mem.GuestMemSys.rd_u8(n1 + DNS_RECORD_OFF_DATA + 0) == 192
+        assert port_guest_mem.GuestMemSys.rd_u8(n1 + DNS_RECORD_OFF_DATA + 1) == 0
+        assert port_guest_mem.GuestMemSys.rd_u8(n1 + DNS_RECORD_OFF_DATA + 2) == 2
+        assert port_guest_mem.GuestMemSys.rd_u8(n1 + DNS_RECORD_OFF_DATA + 3) == 42
+
+        // Node 2: AAAA (2001:db8::1 in network byte order)
+        let n2 = port_guest_mem.GuestMemSys.rd_u64(n1 + DNS_RECORD_OFF_NEXT)
+        assert n2 != 0
+        assert port_guest_mem.GuestMemSys.rd_u16(n2 + DNS_RECORD_OFF_TYPE) == DNS_TYPE_AAAA
+        assert port_guest_mem.GuestMemSys.rd_u16(n2 + DNS_RECORD_OFF_DATA_LEN) == DNS_AAAA_DATA_SIZE
+        assert port_guest_mem.GuestMemSys.rd_u8(n2 + DNS_RECORD_OFF_DATA + 0) == 0x20
+        assert port_guest_mem.GuestMemSys.rd_u8(n2 + DNS_RECORD_OFF_DATA + 1) == 0x01
+        assert port_guest_mem.GuestMemSys.rd_u8(n2 + DNS_RECORD_OFF_DATA + 2) == 0x0D
+        assert port_guest_mem.GuestMemSys.rd_u8(n2 + DNS_RECORD_OFF_DATA + 3) == 0xB8
+        assert port_guest_mem.GuestMemSys.rd_u8(n2 + DNS_RECORD_OFF_DATA + 15) == 0x01
+
+        // Node 3: TXT (2 strings at offset 40 after 4-byte align pad)
+        let n3 = port_guest_mem.GuestMemSys.rd_u64(n2 + DNS_RECORD_OFF_NEXT)
+        assert n3 != 0
+        assert port_guest_mem.GuestMemSys.rd_u64(n3 + DNS_RECORD_OFF_NEXT) == 0
+        assert port_guest_mem.GuestMemSys.rd_u16(n3 + DNS_RECORD_OFF_TYPE) == DNS_TYPE_TXT
+        assert port_guest_mem.GuestMemSys.rd_u16(n3 + DNS_RECORD_OFF_DATA_LEN) == 24 // 8 + 2 * 8
+        assert port_guest_mem.GuestMemSys.rd_u32(n3 + DNS_RECORD_OFF_TXT_COUNT) == 2
+        assert (try get_w(port_guest_mem.GuestMemSys.rd_u64(n3 + DNS_RECORD_OFF_TXT_ARRAY))).ok() == .Some("v=test1")
+        assert (try get_w(port_guest_mem.GuestMemSys.rd_u64(n3 + DNS_RECORD_OFF_TXT_ARRAY + 8))).ok() == .Some("env=offline")
+
+        // Corrupt pNext into a cycle and verify DnsRecordListFree still frees safely without looping.
+        port_guest_mem.GuestMemSys.wr_u64(head + DNS_RECORD_OFF_NEXT, head)
+        dns_record_list_free(mut state, head + 8, DNS_FREE_RECORD_LIST) // forged interior ptr ignored
+        assert state.live_dns_list_count() == 1
+        dns_record_list_free(mut state, head, DNS_FREE_RECORD_LIST)
+        assert state.live_dns_list_count() == 0
+        assert state.dns_heap_stats().live_blocks == 0
+        dns_record_list_free(mut state, head, DNS_FREE_RECORD_LIST) // double-free ignored
+        dns_record_list_free(mut state, 0, DNS_FREE_RECORD_LIST) // NULL ignored
+
+        // DnsQuery_A and DnsQuery_UTF8 charset flags + timeout / no-records.
+        put_a(name_va, "example.invalid")
+        assert dns_query_a(mut state, name_va, DNS_TYPE_A, 0, 0, out_va, 0) == 0
+        let a_head = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert port_guest_mem.GuestMemSys.rd_u32(a_head + DNS_RECORD_OFF_FLAGS) == 0x19u32 // Answer | Ansi
+        assert (try get_a(port_guest_mem.GuestMemSys.rd_u64(a_head + DNS_RECORD_OFF_NAME))).ok() == .Some("example.invalid")
+        dns_record_list_free(mut state, a_head, DNS_FREE_RECORD_LIST)
+
+        assert dns_query_utf8(mut state, name_va, DNS_TYPE_A, 0, 0, out_va, 0) == 0
+        let u_head = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert port_guest_mem.GuestMemSys.rd_u32(u_head + DNS_RECORD_OFF_FLAGS) == 0x11u32 // Answer | Utf8
+        dns_record_list_free(mut state, u_head, DNS_FREE_RECORD_LIST)
+
+        put_w(name_va, "timeout.example.invalid")
+        assert dns_query_w(mut state, name_va, DNS_TYPE_A, 0, 0, out_va, 0) == ERROR_TIMEOUT
+        put_w(name_va, "empty.example.invalid")
+        assert dns_query_w(mut state, name_va, DNS_TYPE_A, 0, 0, out_va, 0) == DNS_INFO_NO_RECORDS
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Dispatch registration, `[rsp + 0x20 + k*8]`, stale handles, and destroy
+// ---------------------------------------------------------------------------
+
+test "dll registry registration, Win64 stack dispatch, stale handles, and destroy" {
+    let reg = win32_abi_core.DllRegistry.new()
+    match (try register_exports_at(mut reg, 0, 16)) {
+        .Err(.NullBase) => ()
+        _ => assert false
+    }
+    match (try register_exports_at(mut reg, DISPATCH_BASE, 0)) {
+        .Err(.ZeroStride) => ()
+        _ => assert false
+    }
+    match (try register_exports_at(mut reg, std.u64.MAX - 8, 16)) {
+        .Err(.AddressOverflow) => ()
+        _ => assert false
+    }
+
+    register_exports(mut reg)
+    assert NET_EXPORT_COUNT == 57
+    assert WINHTTP_EXPORT_COUNT == 21
+    assert WININET_EXPORT_COUNT == 32
+    assert DNSAPI_EXPORT_COUNT == 4
+    assert Export.from_id(DISPATCH_BASE - DISPATCH_STRIDE).is_none()
+    assert Export.from_id(DISPATCH_BASE + 1).is_none()
+    assert Export.from_id(DISPATCH_END).is_none()
+
+    for i in 0u64..NET_EXPORT_COUNT {
+        let .Some(exp) = Export.from_index(i) else { assert false; continue }
+        assert Export.from_name(exp.name()) == .Some(exp)
+        assert Export.from_id(exp.id()) == .Some(exp)
+        assert (try reg.resolve_name(exp.dll(), exp.name())).ok() == .Some(.FnPtr(exp.id()))
+    }
+
+    provide { port_guest_mem.GuestMemSys, EchoHttpTransport, MockDnsResolver } {
+        let .Ok((base, len)) = (try alloc_scratch()) else { assert false; return }
+        defer { let _ = (try port_guest_mem.vm_free(base, len)).is_ok() }
+
+        let state = NetState.new()
+        let rsp = base + 0x800
+        let host_va = base + 0x10
+        let path_va = base + 0x80
+        let out_va = base + 0x100
+        put_w(host_va, "example.invalid")
+        put_w(path_va, "/via-dispatch")
+
+        // WinHttpOpen (5th arg at [rsp + 0x20])
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, 0)
+        let .Some(h_sess) = dispatch_net(mut state, "WinHttpOpen", 0, WINHTTP_ACCESS_TYPE_NO_PROXY.to_u64(), 0, 0, rsp) else {
+            assert false
+            return
+        }
+        assert (h_sess & HINTERNET_TAG_MASK) == HINTERNET_TAG
+
+        // WinHttpConnect (via dispatch_net_id)
+        let .Some(h_conn) = dispatch_net_id(
+            mut state, Export.WinHttpConnect.id(),
+            h_sess, host_va, 443, 0, rsp,
+        ) else { assert false; return }
+
+        // WinHttpOpenRequest (7 args: args 4,5,6 at [rsp+0x20], [rsp+0x28], [rsp+0x30])
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, 0)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28, 0)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x30, WINHTTP_FLAG_SECURE.to_u64())
+        let .Some(h_req) = dispatch_net(mut state, "WinHttpOpenRequest", h_conn, 0, path_va, 0, rsp) else {
+            assert false
+            return
+        }
+        assert h_req != 0
+
+        // WinHttpSendRequest (7 args: 0 optional, 0 total, 0x99 context at [rsp+0x30])
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, 0)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28, 0)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x30, 0x99)
+        assert dispatch_net(mut state, "WinHttpSendRequest", h_req, 0, 0, 0, rsp) == .Some(1)
+        assert dispatch_net(mut state, "WinHttpReceiveResponse", h_req, 0, 0, 0, rsp) == .Some(1)
+
+        // DnsQuery_W (6 args: ppQueryResults at [rsp+0x20], pReserved at [rsp+0x28])
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, out_va)
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28, 0)
+        assert dispatch_net(mut state, "DnsQuery_W", host_va, DNS_TYPE_A.to_u64(), 0, 0, rsp) == .Some(0)
+        assert state.live_dns_list_count() == 1
+
+        // Unknown export returns .None.
+        assert dispatch_net(mut state, "NotARealExport", 0, 0, 0, 0, rsp).is_none()
+
+        // Stale handle rejection across slot reuse (generation bump).
+        assert winhttp_close_handle(mut state, h_req) == BOOL_TRUE
+        assert winhttp_close_handle(mut state, h_req) == BOOL_FALSE
+        assert last_err() == ERROR_INVALID_HANDLE
+        let h_req_new = winhttp_open_request(mut state, h_conn, 0, path_va, 0, 0, 0, 0)
+        assert h_req_new != h_req
+        assert winhttp_close_handle(mut state, h_req) == BOOL_FALSE
+        assert last_err() == ERROR_INVALID_HANDLE
+        // Forged registry tag rejected.
+        assert winhttp_close_handle(mut state, 0x5200_0000_0000_0100) == BOOL_FALSE
+        assert last_err() == ERROR_INVALID_HANDLE
+
+        // NetState.destroy invalidates open handles and unmaps DNS GuestHeap (idempotent).
+        state.destroy()
+        assert state.is_destroyed()
+        assert state.open_handle_count() == 0
+        assert state.live_dns_list_count() == 0
+        assert state.dns_heap_stats().mapped_bytes == 0
+        assert winhttp_close_handle(mut state, h_sess) == BOOL_FALSE
+        assert last_err() == ERROR_INVALID_HANDLE
+        assert winhttp_open(mut state, 0, WINHTTP_ACCESS_TYPE_NO_PROXY, 0, 0, 0) == 0
+        assert last_err() == ERROR_WINHTTP_SHUTDOWN
+        state.destroy()
+    }
+}

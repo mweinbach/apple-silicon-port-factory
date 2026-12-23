@@ -1,0 +1,680 @@
+/// `winhttp.dll`, `wininet.dll`, and `dnsapi.dll` export registration into
+/// `win32_abi_core.DllRegistry` plus the Win64 `HostCall` ABI dispatcher.
+///
+/// Export counts:
+/// - `winhttp.dll`: 21 exports (`0..21`)
+/// - `wininet.dll`: 32 exports (`21..53`)
+/// - `dnsapi.dll`:  4 exports (`53..57`)
+/// - Total:         57 distinct exports
+///
+/// # Win64 `HostCall` stack-argument convention
+/// Arguments `0..4` arrive in `(rcx, rdx, r8, r9)`. Stack argument `k >= 0`
+/// (0-based Win64 argument `4 + k`, starting at the 5th parameter) is read
+/// from `[rsp + 0x20 + k * 8]` (immediately past the 32-byte shadow space).
+namespace win32_net
+
+/// Number of exports registered on `winhttp.dll`.
+pub const WINHTTP_EXPORT_COUNT: u64 = 21
+/// Number of exports registered on `wininet.dll`.
+pub const WININET_EXPORT_COUNT: u64 = 32
+/// Number of exports registered on `dnsapi.dll`.
+pub const DNSAPI_EXPORT_COUNT: u64 = 4
+/// Total number of distinct exports registered by `win32_net`.
+pub const NET_EXPORT_COUNT: u64 = WINHTTP_EXPORT_COUNT + WININET_EXPORT_COUNT + DNSAPI_EXPORT_COUNT
+
+/// Exclusive upper bound of the default dispatch token range (`DISPATCH_BASE + 57 * 16`).
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (NET_EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Offset from `RSP` to the 5th Win64 argument (`k = 0`) at `InterpStop.HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20
+/// Offset from `RSP` to the 5th Win64 argument on raw callee entry (return VA at `[RSP]`).
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28
+
+/// Exact Win32 export names in canonical dispatch order (`0..NET_EXPORT_COUNT`).
+pub const NET_EXPORT_NAMES: [str; 57] = [
+    // winhttp.dll (21)
+    "WinHttpCheckPlatform"
+    "WinHttpCrackUrl"
+    "WinHttpCreateUrl"
+    "WinHttpOpen"
+    "WinHttpConnect"
+    "WinHttpOpenRequest"
+    "WinHttpCloseHandle"
+    "WinHttpAddRequestHeaders"
+    "WinHttpSendRequest"
+    "WinHttpWriteData"
+    "WinHttpReceiveResponse"
+    "WinHttpQueryHeaders"
+    "WinHttpQueryDataAvailable"
+    "WinHttpReadData"
+    "WinHttpSetTimeouts"
+    "WinHttpSetOption"
+    "WinHttpQueryOption"
+    "WinHttpSetStatusCallback"
+    "WinHttpGetIEProxyConfigForCurrentUser"
+    "WinHttpGetDefaultProxyConfiguration"
+    "WinHttpGetProxyForUrl"
+    // wininet.dll (32)
+    "InternetCrackUrlA"
+    "InternetCrackUrlW"
+    "InternetCreateUrlA"
+    "InternetCreateUrlW"
+    "InternetGetConnectedState"
+    "InternetAttemptConnect"
+    "InternetCheckConnectionA"
+    "InternetCheckConnectionW"
+    "InternetOpenA"
+    "InternetOpenW"
+    "InternetConnectA"
+    "InternetConnectW"
+    "InternetOpenUrlA"
+    "InternetOpenUrlW"
+    "HttpOpenRequestA"
+    "HttpOpenRequestW"
+    "HttpAddRequestHeadersA"
+    "HttpAddRequestHeadersW"
+    "HttpSendRequestA"
+    "HttpSendRequestW"
+    "HttpQueryInfoA"
+    "HttpQueryInfoW"
+    "InternetQueryDataAvailable"
+    "InternetReadFile"
+    "InternetWriteFile"
+    "InternetSetOptionA"
+    "InternetSetOptionW"
+    "InternetQueryOptionA"
+    "InternetQueryOptionW"
+    "InternetCloseHandle"
+    "InternetGetLastResponseInfoA"
+    "InternetGetLastResponseInfoW"
+    // dnsapi.dll (4)
+    "DnsQuery_A"
+    "DnsQuery_W"
+    "DnsQuery_UTF8"
+    "DnsRecordListFree"
+]
+
+/// Typed identifier for every export implemented by `win32_net`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Export {
+    WinHttpCheckPlatform
+    WinHttpCrackUrl
+    WinHttpCreateUrl
+    WinHttpOpen
+    WinHttpConnect
+    WinHttpOpenRequest
+    WinHttpCloseHandle
+    WinHttpAddRequestHeaders
+    WinHttpSendRequest
+    WinHttpWriteData
+    WinHttpReceiveResponse
+    WinHttpQueryHeaders
+    WinHttpQueryDataAvailable
+    WinHttpReadData
+    WinHttpSetTimeouts
+    WinHttpSetOption
+    WinHttpQueryOption
+    WinHttpSetStatusCallback
+    WinHttpGetIEProxyConfigForCurrentUser
+    WinHttpGetDefaultProxyConfiguration
+    WinHttpGetProxyForUrl
+    InternetCrackUrlA
+    InternetCrackUrlW
+    InternetCreateUrlA
+    InternetCreateUrlW
+    InternetGetConnectedState
+    InternetAttemptConnect
+    InternetCheckConnectionA
+    InternetCheckConnectionW
+    InternetOpenA
+    InternetOpenW
+    InternetConnectA
+    InternetConnectW
+    InternetOpenUrlA
+    InternetOpenUrlW
+    HttpOpenRequestA
+    HttpOpenRequestW
+    HttpAddRequestHeadersA
+    HttpAddRequestHeadersW
+    HttpSendRequestA
+    HttpSendRequestW
+    HttpQueryInfoA
+    HttpQueryInfoW
+    InternetQueryDataAvailable
+    InternetReadFile
+    InternetWriteFile
+    InternetSetOptionA
+    InternetSetOptionW
+    InternetQueryOptionA
+    InternetQueryOptionW
+    InternetCloseHandle
+    InternetGetLastResponseInfoA
+    InternetGetLastResponseInfoW
+    DnsQuery_A
+    DnsQuery_W
+    DnsQuery_UTF8
+    DnsRecordListFree
+}
+
+/// Errors returned by `register_exports_at` on invalid dispatch-range parameters.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Return the zero-based index (`0..NET_EXPORT_COUNT`) of `export`.
+pub fn Export.index(export: Export) -> u64 {
+    match export {
+        .WinHttpCheckPlatform => 0
+        .WinHttpCrackUrl => 1
+        .WinHttpCreateUrl => 2
+        .WinHttpOpen => 3
+        .WinHttpConnect => 4
+        .WinHttpOpenRequest => 5
+        .WinHttpCloseHandle => 6
+        .WinHttpAddRequestHeaders => 7
+        .WinHttpSendRequest => 8
+        .WinHttpWriteData => 9
+        .WinHttpReceiveResponse => 10
+        .WinHttpQueryHeaders => 11
+        .WinHttpQueryDataAvailable => 12
+        .WinHttpReadData => 13
+        .WinHttpSetTimeouts => 14
+        .WinHttpSetOption => 15
+        .WinHttpQueryOption => 16
+        .WinHttpSetStatusCallback => 17
+        .WinHttpGetIEProxyConfigForCurrentUser => 18
+        .WinHttpGetDefaultProxyConfiguration => 19
+        .WinHttpGetProxyForUrl => 20
+        .InternetCrackUrlA => 21
+        .InternetCrackUrlW => 22
+        .InternetCreateUrlA => 23
+        .InternetCreateUrlW => 24
+        .InternetGetConnectedState => 25
+        .InternetAttemptConnect => 26
+        .InternetCheckConnectionA => 27
+        .InternetCheckConnectionW => 28
+        .InternetOpenA => 29
+        .InternetOpenW => 30
+        .InternetConnectA => 31
+        .InternetConnectW => 32
+        .InternetOpenUrlA => 33
+        .InternetOpenUrlW => 34
+        .HttpOpenRequestA => 35
+        .HttpOpenRequestW => 36
+        .HttpAddRequestHeadersA => 37
+        .HttpAddRequestHeadersW => 38
+        .HttpSendRequestA => 39
+        .HttpSendRequestW => 40
+        .HttpQueryInfoA => 41
+        .HttpQueryInfoW => 42
+        .InternetQueryDataAvailable => 43
+        .InternetReadFile => 44
+        .InternetWriteFile => 45
+        .InternetSetOptionA => 46
+        .InternetSetOptionW => 47
+        .InternetQueryOptionA => 48
+        .InternetQueryOptionW => 49
+        .InternetCloseHandle => 50
+        .InternetGetLastResponseInfoA => 51
+        .InternetGetLastResponseInfoW => 52
+        .DnsQuery_A => 53
+        .DnsQuery_W => 54
+        .DnsQuery_UTF8 => 55
+        .DnsRecordListFree => 56
+    }
+}
+
+/// Resolve a zero-based index (`0..NET_EXPORT_COUNT`) back to an `Export`.
+pub fn Export.from_index(idx: u64) -> Option<Export> {
+    match idx {
+        0 => .Some(.WinHttpCheckPlatform)
+        1 => .Some(.WinHttpCrackUrl)
+        2 => .Some(.WinHttpCreateUrl)
+        3 => .Some(.WinHttpOpen)
+        4 => .Some(.WinHttpConnect)
+        5 => .Some(.WinHttpOpenRequest)
+        6 => .Some(.WinHttpCloseHandle)
+        7 => .Some(.WinHttpAddRequestHeaders)
+        8 => .Some(.WinHttpSendRequest)
+        9 => .Some(.WinHttpWriteData)
+        10 => .Some(.WinHttpReceiveResponse)
+        11 => .Some(.WinHttpQueryHeaders)
+        12 => .Some(.WinHttpQueryDataAvailable)
+        13 => .Some(.WinHttpReadData)
+        14 => .Some(.WinHttpSetTimeouts)
+        15 => .Some(.WinHttpSetOption)
+        16 => .Some(.WinHttpQueryOption)
+        17 => .Some(.WinHttpSetStatusCallback)
+        18 => .Some(.WinHttpGetIEProxyConfigForCurrentUser)
+        19 => .Some(.WinHttpGetDefaultProxyConfiguration)
+        20 => .Some(.WinHttpGetProxyForUrl)
+        21 => .Some(.InternetCrackUrlA)
+        22 => .Some(.InternetCrackUrlW)
+        23 => .Some(.InternetCreateUrlA)
+        24 => .Some(.InternetCreateUrlW)
+        25 => .Some(.InternetGetConnectedState)
+        26 => .Some(.InternetAttemptConnect)
+        27 => .Some(.InternetCheckConnectionA)
+        28 => .Some(.InternetCheckConnectionW)
+        29 => .Some(.InternetOpenA)
+        30 => .Some(.InternetOpenW)
+        31 => .Some(.InternetConnectA)
+        32 => .Some(.InternetConnectW)
+        33 => .Some(.InternetOpenUrlA)
+        34 => .Some(.InternetOpenUrlW)
+        35 => .Some(.HttpOpenRequestA)
+        36 => .Some(.HttpOpenRequestW)
+        37 => .Some(.HttpAddRequestHeadersA)
+        38 => .Some(.HttpAddRequestHeadersW)
+        39 => .Some(.HttpSendRequestA)
+        40 => .Some(.HttpSendRequestW)
+        41 => .Some(.HttpQueryInfoA)
+        42 => .Some(.HttpQueryInfoW)
+        43 => .Some(.InternetQueryDataAvailable)
+        44 => .Some(.InternetReadFile)
+        45 => .Some(.InternetWriteFile)
+        46 => .Some(.InternetSetOptionA)
+        47 => .Some(.InternetSetOptionW)
+        48 => .Some(.InternetQueryOptionA)
+        49 => .Some(.InternetQueryOptionW)
+        50 => .Some(.InternetCloseHandle)
+        51 => .Some(.InternetGetLastResponseInfoA)
+        52 => .Some(.InternetGetLastResponseInfoW)
+        53 => .Some(.DnsQuery_A)
+        54 => .Some(.DnsQuery_W)
+        55 => .Some(.DnsQuery_UTF8)
+        56 => .Some(.DnsRecordListFree)
+        _ => .None
+    }
+}
+
+/// Return the owning canonical DLL name (`winhttp.dll`, `wininet.dll`, or `dnsapi.dll`).
+pub fn Export.dll(export: Export) -> str {
+    let idx = export.index()
+    if idx < WINHTTP_EXPORT_COUNT {
+        WINHTTP_DLL
+    } else if idx < WINHTTP_EXPORT_COUNT + WININET_EXPORT_COUNT {
+        WININET_DLL
+    } else {
+        DNSAPI_DLL
+    }
+}
+
+/// Return the exact case-sensitive Win32 export name of `export`.
+pub fn Export.name(export: Export) -> str {
+    NET_EXPORT_NAMES[export.index()]
+}
+
+/// Look up an `Export` by exact case-sensitive Win32 export name.
+pub fn Export.from_name(name: str) -> Option<Export> {
+    match name {
+        "WinHttpCheckPlatform" => .Some(.WinHttpCheckPlatform)
+        "WinHttpCrackUrl" => .Some(.WinHttpCrackUrl)
+        "WinHttpCreateUrl" => .Some(.WinHttpCreateUrl)
+        "WinHttpOpen" => .Some(.WinHttpOpen)
+        "WinHttpConnect" => .Some(.WinHttpConnect)
+        "WinHttpOpenRequest" => .Some(.WinHttpOpenRequest)
+        "WinHttpCloseHandle" => .Some(.WinHttpCloseHandle)
+        "WinHttpAddRequestHeaders" => .Some(.WinHttpAddRequestHeaders)
+        "WinHttpSendRequest" => .Some(.WinHttpSendRequest)
+        "WinHttpWriteData" => .Some(.WinHttpWriteData)
+        "WinHttpReceiveResponse" => .Some(.WinHttpReceiveResponse)
+        "WinHttpQueryHeaders" => .Some(.WinHttpQueryHeaders)
+        "WinHttpQueryDataAvailable" => .Some(.WinHttpQueryDataAvailable)
+        "WinHttpReadData" => .Some(.WinHttpReadData)
+        "WinHttpSetTimeouts" => .Some(.WinHttpSetTimeouts)
+        "WinHttpSetOption" => .Some(.WinHttpSetOption)
+        "WinHttpQueryOption" => .Some(.WinHttpQueryOption)
+        "WinHttpSetStatusCallback" => .Some(.WinHttpSetStatusCallback)
+        "WinHttpGetIEProxyConfigForCurrentUser" => .Some(.WinHttpGetIEProxyConfigForCurrentUser)
+        "WinHttpGetDefaultProxyConfiguration" => .Some(.WinHttpGetDefaultProxyConfiguration)
+        "WinHttpGetProxyForUrl" => .Some(.WinHttpGetProxyForUrl)
+        "InternetCrackUrlA" => .Some(.InternetCrackUrlA)
+        "InternetCrackUrlW" => .Some(.InternetCrackUrlW)
+        "InternetCreateUrlA" => .Some(.InternetCreateUrlA)
+        "InternetCreateUrlW" => .Some(.InternetCreateUrlW)
+        "InternetGetConnectedState" => .Some(.InternetGetConnectedState)
+        "InternetAttemptConnect" => .Some(.InternetAttemptConnect)
+        "InternetCheckConnectionA" => .Some(.InternetCheckConnectionA)
+        "InternetCheckConnectionW" => .Some(.InternetCheckConnectionW)
+        "InternetOpenA" => .Some(.InternetOpenA)
+        "InternetOpenW" => .Some(.InternetOpenW)
+        "InternetConnectA" => .Some(.InternetConnectA)
+        "InternetConnectW" => .Some(.InternetConnectW)
+        "InternetOpenUrlA" => .Some(.InternetOpenUrlA)
+        "InternetOpenUrlW" => .Some(.InternetOpenUrlW)
+        "HttpOpenRequestA" => .Some(.HttpOpenRequestA)
+        "HttpOpenRequestW" => .Some(.HttpOpenRequestW)
+        "HttpAddRequestHeadersA" => .Some(.HttpAddRequestHeadersA)
+        "HttpAddRequestHeadersW" => .Some(.HttpAddRequestHeadersW)
+        "HttpSendRequestA" => .Some(.HttpSendRequestA)
+        "HttpSendRequestW" => .Some(.HttpSendRequestW)
+        "HttpQueryInfoA" => .Some(.HttpQueryInfoA)
+        "HttpQueryInfoW" => .Some(.HttpQueryInfoW)
+        "InternetQueryDataAvailable" => .Some(.InternetQueryDataAvailable)
+        "InternetReadFile" => .Some(.InternetReadFile)
+        "InternetWriteFile" => .Some(.InternetWriteFile)
+        "InternetSetOptionA" => .Some(.InternetSetOptionA)
+        "InternetSetOptionW" => .Some(.InternetSetOptionW)
+        "InternetQueryOptionA" => .Some(.InternetQueryOptionA)
+        "InternetQueryOptionW" => .Some(.InternetQueryOptionW)
+        "InternetCloseHandle" => .Some(.InternetCloseHandle)
+        "InternetGetLastResponseInfoA" => .Some(.InternetGetLastResponseInfoA)
+        "InternetGetLastResponseInfoW" => .Some(.InternetGetLastResponseInfoW)
+        "DnsQuery_A" => .Some(.DnsQuery_A)
+        "DnsQuery_W" => .Some(.DnsQuery_W)
+        "DnsQuery_UTF8" => .Some(.DnsQuery_UTF8)
+        "DnsRecordListFree" => .Some(.DnsRecordListFree)
+        _ => .None
+    }
+}
+
+/// Return the default synthetic `FnPtr` token assigned to `export`.
+pub fn Export.id(export: Export) -> u64 {
+    DISPATCH_BASE + (export.index() * DISPATCH_STRIDE)
+}
+
+/// Decode a default synthetic `FnPtr` token back to its `Export`.
+pub fn Export.from_id(id: u64) -> Option<Export> {
+    if id < DISPATCH_BASE || id >= DISPATCH_END {
+        return .None
+    }
+    let offset = id - DISPATCH_BASE
+    if (offset % DISPATCH_STRIDE) != 0 {
+        return .None
+    }
+    Export.from_index(offset / DISPATCH_STRIDE)
+}
+
+priv fn register_with_base(mut reg: win32_abi_core.DllRegistry, base: u64, stride: u64) {
+    for i in 0u64..NET_EXPORT_COUNT {
+        let .Some(export) = Export.from_index(i) else { continue }
+        let target = base + (i * stride)
+        reg.register_export(export.dll(), .Name(export.name().clone()), .FnPtr(target))
+    }
+}
+
+/// Register all 57 exports on `winhttp.dll` (21), `wininet.dll` (32), and
+/// `dnsapi.dll` (4) using `DISPATCH_BASE` and `DISPATCH_STRIDE`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    register_with_base(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Register all 57 exports at `base + i * stride`, validating the entire
+/// address span before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0 {
+        fail .NullBase
+    }
+    if stride == 0 {
+        fail .ZeroStride
+    }
+    let span = std.u64.checked_mul(NET_EXPORT_COUNT - 1, stride) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    let _ = std.u64.checked_add(base, span) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    register_with_base(mut reg, base, stride)
+}
+
+// ---------------------------------------------------------------------------
+// Win64 argument reader and dispatchers
+// ---------------------------------------------------------------------------
+
+/// Win64 integer/pointer argument frame for a single inbound call.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    /// Guest VA of stack argument `k = 0` (the 5th Win64 argument, index `4`).
+    pub stack_args_va: u64 = 0
+}
+
+/// Construct `Win64Args` for an `InterpStop.HostCall` frame (`5th arg = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0 { 0 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Construct `Win64Args` for a raw Win64 callee entry frame (`5th arg = [rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0 { 0 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index` (`[rsp + 0x20 + k * 8]` for `index = 4 + k`).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => a.rcx
+        1 => a.rdx
+        2 => a.r8
+        3 => a.r9
+        _ => {
+            if a.stack_args_va == 0 {
+                return 0
+            }
+            let .Some(off) = checked_mul64(index - 4, 8) else { return 0 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0 }
+            guest_rd_u64(va) ?? 0
+        }
+    }
+}
+
+/// Read a 16-bit Win64 argument at 0-based `index`.
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & LOW_U16_MASK).to_u16()
+}
+
+/// Read a 32-bit Win64 argument at 0-based `index` (ignoring upper 32 bits).
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & LOW_U32_MASK).to_u32()
+}
+
+/// Read a signed 32-bit Win64 argument at 0-based `index`.
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+/// Dispatch a resolved `Export` using `args`, returning the raw Win64 `RAX` value.
+pub fn dispatch_net_export(
+    mut state: NetState,
+    export: Export,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, HttpTransport, DnsResolver } {
+    match export {
+        // winhttp.dll
+        .WinHttpCheckPlatform => winhttp_check_platform().to_u64()
+        .WinHttpCrackUrl => winhttp_crack_url(args.arg(0), args.u32(1), args.u32(2), args.arg(3)).to_u64()
+        .WinHttpCreateUrl => winhttp_create_url(args.arg(0), args.u32(1), args.arg(2), args.arg(3)).to_u64()
+        .WinHttpOpen => winhttp_open(mut state, args.arg(0), args.u32(1), args.arg(2), args.arg(3), args.u32(4))
+        .WinHttpConnect => winhttp_connect(mut state, args.arg(0), args.arg(1), args.u16(2), args.u32(3))
+        .WinHttpOpenRequest => winhttp_open_request(
+            mut state, args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+            args.arg(4), args.arg(5), args.u32(6),
+        )
+        .WinHttpCloseHandle => winhttp_close_handle(mut state, args.arg(0)).to_u64()
+        .WinHttpAddRequestHeaders => winhttp_add_request_headers(
+            mut state, args.arg(0), args.arg(1), args.u32(2), args.u32(3),
+        ).to_u64()
+        .WinHttpSendRequest => winhttp_send_request(
+            mut state, args.arg(0), args.arg(1), args.u32(2), args.arg(3),
+            args.u32(4), args.u32(5), args.arg(6),
+        ).to_u64()
+        .WinHttpWriteData => winhttp_write_data(
+            mut state, args.arg(0), args.arg(1), args.u32(2), args.arg(3),
+        ).to_u64()
+        .WinHttpReceiveResponse => winhttp_receive_response(mut state, args.arg(0), args.arg(1)).to_u64()
+        .WinHttpQueryHeaders => winhttp_query_headers(
+            state, args.arg(0), args.u32(1), args.arg(2), args.arg(3), args.arg(4), args.arg(5),
+        ).to_u64()
+        .WinHttpQueryDataAvailable => winhttp_query_data_available(state, args.arg(0), args.arg(1)).to_u64()
+        .WinHttpReadData => winhttp_read_data(
+            mut state, args.arg(0), args.arg(1), args.u32(2), args.arg(3),
+        ).to_u64()
+        .WinHttpSetTimeouts => winhttp_set_timeouts(
+            mut state, args.arg(0), args.i32(1), args.i32(2), args.i32(3), args.i32(4),
+        ).to_u64()
+        .WinHttpSetOption => winhttp_set_option(
+            mut state, args.arg(0), args.u32(1), args.arg(2), args.u32(3),
+        ).to_u64()
+        .WinHttpQueryOption => winhttp_query_option(
+            state, args.arg(0), args.u32(1), args.arg(2), args.arg(3),
+        ).to_u64()
+        .WinHttpSetStatusCallback => winhttp_set_status_callback(
+            mut state, args.arg(0), args.arg(1), args.u32(2), args.arg(3),
+        )
+        .WinHttpGetIEProxyConfigForCurrentUser => winhttp_get_ie_proxy_config_for_current_user(args.arg(0)).to_u64()
+        .WinHttpGetDefaultProxyConfiguration => winhttp_get_default_proxy_configuration(args.arg(0)).to_u64()
+        .WinHttpGetProxyForUrl => winhttp_get_proxy_for_url(
+            state, args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+        ).to_u64()
+        // wininet.dll
+        .InternetCrackUrlA => internet_crack_url_a(args.arg(0), args.u32(1), args.u32(2), args.arg(3)).to_u64()
+        .InternetCrackUrlW => internet_crack_url_w(args.arg(0), args.u32(1), args.u32(2), args.arg(3)).to_u64()
+        .InternetCreateUrlA => internet_create_url_a(args.arg(0), args.u32(1), args.arg(2), args.arg(3)).to_u64()
+        .InternetCreateUrlW => internet_create_url_w(args.arg(0), args.u32(1), args.arg(2), args.arg(3)).to_u64()
+        .InternetGetConnectedState => internet_get_connected_state(state, args.arg(0), args.u32(1)).to_u64()
+        .InternetAttemptConnect => internet_attempt_connect(state, args.u32(0)).to_u64()
+        .InternetCheckConnectionA => internet_check_connection_a(state, args.arg(0), args.u32(1), args.u32(2)).to_u64()
+        .InternetCheckConnectionW => internet_check_connection_w(state, args.arg(0), args.u32(1), args.u32(2)).to_u64()
+        .InternetOpenA => internet_open_a(mut state, args.arg(0), args.u32(1), args.arg(2), args.arg(3), args.u32(4))
+        .InternetOpenW => internet_open_w(mut state, args.arg(0), args.u32(1), args.arg(2), args.arg(3), args.u32(4))
+        .InternetConnectA => internet_connect_a(
+            mut state, args.arg(0), args.arg(1), args.u16(2), args.arg(3),
+            args.arg(4), args.u32(5), args.u32(6), args.arg(7),
+        )
+        .InternetConnectW => internet_connect_w(
+            mut state, args.arg(0), args.arg(1), args.u16(2), args.arg(3),
+            args.arg(4), args.u32(5), args.u32(6), args.arg(7),
+        )
+        .InternetOpenUrlA => internet_open_url_a(
+            mut state, args.arg(0), args.arg(1), args.arg(2), args.u32(3), args.u32(4), args.arg(5),
+        )
+        .InternetOpenUrlW => internet_open_url_w(
+            mut state, args.arg(0), args.arg(1), args.arg(2), args.u32(3), args.u32(4), args.arg(5),
+        )
+        .HttpOpenRequestA => http_open_request_a(
+            mut state, args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+            args.arg(4), args.arg(5), args.u32(6), args.arg(7),
+        )
+        .HttpOpenRequestW => http_open_request_w(
+            mut state, args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+            args.arg(4), args.arg(5), args.u32(6), args.arg(7),
+        )
+        .HttpAddRequestHeadersA => http_add_request_headers_a(
+            mut state, args.arg(0), args.arg(1), args.u32(2), args.u32(3),
+        ).to_u64()
+        .HttpAddRequestHeadersW => http_add_request_headers_w(
+            mut state, args.arg(0), args.arg(1), args.u32(2), args.u32(3),
+        ).to_u64()
+        .HttpSendRequestA => http_send_request_a(
+            mut state, args.arg(0), args.arg(1), args.u32(2), args.arg(3), args.u32(4),
+        ).to_u64()
+        .HttpSendRequestW => http_send_request_w(
+            mut state, args.arg(0), args.arg(1), args.u32(2), args.arg(3), args.u32(4),
+        ).to_u64()
+        .HttpQueryInfoA => http_query_info_a(
+            state, args.arg(0), args.u32(1), args.arg(2), args.arg(3), args.arg(4),
+        ).to_u64()
+        .HttpQueryInfoW => http_query_info_w(
+            state, args.arg(0), args.u32(1), args.arg(2), args.arg(3), args.arg(4),
+        ).to_u64()
+        .InternetQueryDataAvailable => internet_query_data_available(
+            state, args.arg(0), args.arg(1), args.u32(2), args.arg(3),
+        ).to_u64()
+        .InternetReadFile => internet_read_file(
+            mut state, args.arg(0), args.arg(1), args.u32(2), args.arg(3),
+        ).to_u64()
+        .InternetWriteFile => internet_write_file(
+            mut state, args.arg(0), args.arg(1), args.u32(2), args.arg(3),
+        ).to_u64()
+        .InternetSetOptionA => internet_set_option_a(
+            mut state, args.arg(0), args.u32(1), args.arg(2), args.u32(3),
+        ).to_u64()
+        .InternetSetOptionW => internet_set_option_w(
+            mut state, args.arg(0), args.u32(1), args.arg(2), args.u32(3),
+        ).to_u64()
+        .InternetQueryOptionA => internet_query_option_a(
+            state, args.arg(0), args.u32(1), args.arg(2), args.arg(3),
+        ).to_u64()
+        .InternetQueryOptionW => internet_query_option_w(
+            state, args.arg(0), args.u32(1), args.arg(2), args.arg(3),
+        ).to_u64()
+        .InternetCloseHandle => internet_close_handle(mut state, args.arg(0)).to_u64()
+        .InternetGetLastResponseInfoA => internet_get_last_response_info_a(
+            state, args.arg(0), args.arg(1), args.arg(2),
+        ).to_u64()
+        .InternetGetLastResponseInfoW => internet_get_last_response_info_w(
+            state, args.arg(0), args.arg(1), args.arg(2),
+        ).to_u64()
+        // dnsapi.dll
+        .DnsQuery_A => dns_query_a(
+            mut state, args.arg(0), args.u16(1), args.u32(2), args.arg(3), args.arg(4), args.arg(5),
+        ).to_u64()
+        .DnsQuery_W => dns_query_w(
+            mut state, args.arg(0), args.u16(1), args.u32(2), args.arg(3), args.arg(4), args.arg(5),
+        ).to_u64()
+        .DnsQuery_UTF8 => dns_query_utf8(
+            mut state, args.arg(0), args.u16(1), args.u32(2), args.arg(3), args.arg(4), args.arg(5),
+        ).to_u64()
+        .DnsRecordListFree => {
+            dns_record_list_free(mut state, args.arg(0), args.u32(1))
+            0u64
+        }
+    }
+}
+
+/// Dispatch a networking export by exact Win32 `name` using a `Win64Args` frame.
+pub fn dispatch_net_args(
+    mut state: NetState,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, HttpTransport, DnsResolver } {
+    let .Some(export) = Export.from_name(name) else {
+        return .None
+    }
+    .Some(dispatch_net_export(mut state, export, args))
+}
+
+/// Dispatch a networking export by exact Win32 `name` using the `HostCall`
+/// convention (`rcx, rdx, r8, r9`, stack arg `k` at `[rsp + 0x20 + k * 8]`).
+pub fn dispatch_net(
+    mut state: NetState,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, HttpTransport, DnsResolver } {
+    let args = Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    dispatch_net_args(mut state, name, args)
+}
+
+/// Dispatch a networking export by its default `register_exports` `FnPtr` token
+/// using the `HostCall` convention (`[rsp + 0x20 + k * 8]`).
+pub fn dispatch_net_id(
+    mut state: NetState,
+    id: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, HttpTransport, DnsResolver } {
+    let .Some(export) = Export.from_id(id) else {
+        return .None
+    }
+    let args = Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    .Some(dispatch_net_export(mut state, export, args))
+}

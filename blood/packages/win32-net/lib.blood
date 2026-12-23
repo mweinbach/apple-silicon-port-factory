@@ -1,0 +1,1212 @@
+/// Clean-room MIT/Apache-2.0 `winhttp.dll`, `wininet.dll`, and `dnsapi.dll`
+/// HTTP, URL, and DNS client state machine (`win32_net`).
+///
+/// Modules in this namespace:
+/// - `lib.blood`: package ABI constants, disjoint `'N'` (`0x4E << 56`)
+///   `HINTERNET` handle tag, WinHTTP / WinINet / HTTP / DNS error constants,
+///   decoupled `HttpTransport` and `DnsResolver` services (default `.Offline`),
+///   owned `NetState`, and unaligned-safe guest-memory / string helpers.
+/// - `url.blood`: pure RFC 3986 / WinHTTP URL parser and composer plus exact
+///   104-byte Win64 `URL_COMPONENTS` reader and writer (both copy-into-buffer
+///   and pointer-into-source-string modes).
+/// - `winhttp.blood`: `winhttp.dll` exports (21 functions) and shared HTTP
+///   request/response header and option helpers.
+/// - `wininet.blood`: `wininet.dll` exports (32 functions, A/W pairs) sharing
+///   header parsing, query, option, and transfer logic with `winhttp.blood`.
+/// - `dnsapi.blood`: `dnsapi.dll` exports (4 functions) with exact Win64
+///   `DNS_RECORD` linked-list layout backed by an owned `GuestHeap`.
+/// - `dispatch.blood`: `DllRegistry` registration across all 3 DLLs (57 total
+///   exports) and `dispatch_net` reading Win64 stack arguments from
+///   `[rsp + 0x20 + k * 8]`.
+///
+/// Security & purity:
+/// - Performs zero host network I/O and zero cryptography; a later host layer
+///   plugs in an audited OS transport (`NSURLSession` / `Network.framework`).
+/// - Uses zero new `port_guest_mem` TLS or global slots (reuses only
+///   `win32_rt_base.tls_set_last_error`, slot `3`).
+/// - Treats every guest virtual address as potentially unaligned and accesses
+///   guest memory exclusively through `port_guest_mem` alignment-safe helpers.
+namespace win32_net
+
+/// Package ABI contract version for `win32_net`.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical DLL names exported by `win32_net`.
+pub const WINHTTP_DLL: str = "winhttp.dll"
+pub const WININET_DLL: str = "wininet.dll"
+pub const DNSAPI_DLL: str = "dnsapi.dll"
+
+/// Default tagged `FnPtr` base for `register_exports` (high non-user address
+/// carrying ASCII `"NET"`, disjoint from user space and sibling Win32 crates).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4E45_5400_0000
+/// Byte stride between adjacent default dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16
+
+// ---------------------------------------------------------------------------
+// Disjoint tagged HINTERNET handle encoding (`0x4E << 56` = ASCII `'N'`)
+// ---------------------------------------------------------------------------
+
+/// Bit shift of the top-byte handle namespace tag for `HINTERNET` values.
+pub const HINTERNET_TAG_SHIFT: u32 = 56
+/// Top-byte tag (`'N'`, `0x4E << 56`) distinguishing `HINTERNET` handles from
+/// kernel (`0x00`), `HDC` (`0x44`), `HID` (`0x48`), `HKEY` (`0x52`), token
+/// (`0x54`), and `HWND` (`0x57`) handles.
+pub const HINTERNET_TAG: u64 = 0x4E00_0000_0000_0000
+/// Mask isolating the top tag byte of a 64-bit `HINTERNET`.
+pub const HINTERNET_TAG_MASK: u64 = 0xFF00_0000_0000_0000
+/// Mask isolating the underlying 56-bit `win32_rt_base.HandleTable` handle.
+pub const HINTERNET_PAYLOAD_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF
+
+/// Sentinel returned by `WinHttpSetStatusCallback` on failure (`(DWORD_PTR)-1`).
+pub const WINHTTP_INVALID_STATUS_CALLBACK: u64 = 0xFFFF_FFFF_FFFF_FFFF
+/// Sentinel `dwHeadersLength` meaning the header string is NUL-terminated (`(DWORD)-1`).
+pub const AUTO_HEADERS_LENGTH: u32 = 0xFFFF_FFFF
+
+/// Standard Win32 `BOOL` constants.
+pub const BOOL_FALSE: u32 = 0
+pub const BOOL_TRUE: u32 = 1
+
+priv const LOW_U16_MASK: u64 = 0xFFFF
+priv const LOW_U32_MASK: u64 = 0xFFFF_FFFF
+priv const MAX_URL_CHARS: u64 = 65_536
+priv const MAX_HEADERS_CHARS: u64 = 262_144
+priv const MAX_SHORT_STR_CHARS: u64 = 16_384
+priv const MAX_DNS_NAME_CHARS: u64 = 4_096
+priv const MAX_ACCEPT_TYPES: u64 = 64
+priv const MAX_BODY_BYTES: u64 = 256 * 1024 * 1024
+
+// ---------------------------------------------------------------------------
+// Base Win32 error codes (`winerror.h`, re-exported from `win32_abi_core`)
+// ---------------------------------------------------------------------------
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_INVALID_NAME: u32 = win32_abi_core.ERROR_INVALID_NAME
+pub const ERROR_NO_UNICODE_TRANSLATION: u32 = win32_abi_core.ERROR_NO_UNICODE_TRANSLATION
+pub const ERROR_TIMEOUT: u32 = win32_abi_core.ERROR_TIMEOUT
+
+// ---------------------------------------------------------------------------
+// WinHTTP error codes (`winhttp.h`, `12000..=12190`)
+// ---------------------------------------------------------------------------
+
+pub const WINHTTP_ERROR_BASE: u32 = 12000
+pub const ERROR_WINHTTP_OUT_OF_HANDLES: u32 = 12001
+pub const ERROR_WINHTTP_TIMEOUT: u32 = 12002
+pub const ERROR_WINHTTP_INTERNAL_ERROR: u32 = 12004
+pub const ERROR_WINHTTP_INVALID_URL: u32 = 12005
+pub const ERROR_WINHTTP_UNRECOGNIZED_SCHEME: u32 = 12006
+pub const ERROR_WINHTTP_NAME_NOT_RESOLVED: u32 = 12007
+pub const ERROR_WINHTTP_INVALID_OPTION: u32 = 12009
+pub const ERROR_WINHTTP_OPTION_NOT_SETTABLE: u32 = 12011
+pub const ERROR_WINHTTP_SHUTDOWN: u32 = 12012
+pub const ERROR_WINHTTP_LOGIN_FAILURE: u32 = 12015
+pub const ERROR_WINHTTP_OPERATION_CANCELLED: u32 = 12017
+pub const ERROR_WINHTTP_INCORRECT_HANDLE_TYPE: u32 = 12018
+pub const ERROR_WINHTTP_INCORRECT_HANDLE_STATE: u32 = 12019
+pub const ERROR_WINHTTP_CANNOT_CONNECT: u32 = 12029
+pub const ERROR_WINHTTP_CONNECTION_ERROR: u32 = 12030
+pub const ERROR_WINHTTP_RESEND_REQUEST: u32 = 12032
+pub const ERROR_WINHTTP_SECURE_CERT_DATE_INVALID: u32 = 12037
+pub const ERROR_WINHTTP_SECURE_CERT_CN_INVALID: u32 = 12038
+pub const ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED: u32 = 12044
+pub const ERROR_WINHTTP_SECURE_INVALID_CA: u32 = 12045
+pub const ERROR_WINHTTP_SECURE_CERT_REV_FAILED: u32 = 12057
+pub const ERROR_WINHTTP_CANNOT_CALL_BEFORE_OPEN: u32 = 12100
+pub const ERROR_WINHTTP_CANNOT_CALL_BEFORE_SEND: u32 = 12101
+pub const ERROR_WINHTTP_CANNOT_CALL_AFTER_SEND: u32 = 12102
+pub const ERROR_WINHTTP_CANNOT_CALL_AFTER_OPEN: u32 = 12103
+pub const ERROR_WINHTTP_HEADER_NOT_FOUND: u32 = 12150
+pub const ERROR_WINHTTP_INVALID_SERVER_RESPONSE: u32 = 12152
+pub const ERROR_WINHTTP_INVALID_HEADER: u32 = 12153
+pub const ERROR_WINHTTP_INVALID_QUERY_REQUEST: u32 = 12154
+pub const ERROR_WINHTTP_HEADER_ALREADY_EXISTS: u32 = 12155
+pub const ERROR_WINHTTP_REDIRECT_FAILED: u32 = 12156
+pub const ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR: u32 = 12178
+pub const ERROR_WINHTTP_BAD_AUTO_PROXY_SCRIPT: u32 = 12166
+pub const ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT: u32 = 12167
+pub const ERROR_WINHTTP_UNHANDLED_SCRIPT_TYPE: u32 = 12176
+pub const ERROR_WINHTTP_SCRIPT_EXECUTION_ERROR: u32 = 12177
+pub const ERROR_WINHTTP_NOT_INITIALIZED: u32 = 12172
+pub const ERROR_WINHTTP_SECURE_FAILURE: u32 = 12175
+pub const ERROR_WINHTTP_SECURE_CERT_WRONG_USAGE: u32 = 12179
+pub const ERROR_WINHTTP_AUTODETECTION_FAILED: u32 = 12180
+pub const ERROR_WINHTTP_HEADER_COUNT_EXCEEDED: u32 = 12181
+pub const ERROR_WINHTTP_HEADER_SIZE_OVERFLOW: u32 = 12182
+pub const ERROR_WINHTTP_CHUNKED_ENCODING_HEADER_SIZE_OVERFLOW: u32 = 12183
+pub const ERROR_WINHTTP_RESPONSE_DRAIN_OVERFLOW: u32 = 12184
+pub const ERROR_WINHTTP_CLIENT_CERT_NO_PRIVATE_KEY: u32 = 12185
+pub const ERROR_WINHTTP_CLIENT_CERT_NO_ACCESS_PRIVATE_KEY: u32 = 12186
+pub const ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED_PROXY: u32 = 12187
+pub const ERROR_WINHTTP_SECURE_FAILURE_PROXY: u32 = 12188
+pub const ERROR_WINHTTP_HTTP_PROTOCOL_MISMATCH: u32 = 12190
+pub const ERROR_WINHTTP_SECURE_INVALID_CERT: u32 = 12169
+pub const ERROR_WINHTTP_SECURE_CERT_REVOKED: u32 = 12170
+
+// ---------------------------------------------------------------------------
+// WinINet and HTTP error codes (`wininet.h`, sharing base 12000)
+// ---------------------------------------------------------------------------
+
+pub const INTERNET_ERROR_BASE: u32 = 12000
+pub const ERROR_INTERNET_OUT_OF_HANDLES: u32 = 12001
+pub const ERROR_INTERNET_TIMEOUT: u32 = 12002
+pub const ERROR_INTERNET_EXTENDED_ERROR: u32 = 12003
+pub const ERROR_INTERNET_INTERNAL_ERROR: u32 = 12004
+pub const ERROR_INTERNET_INVALID_URL: u32 = 12005
+pub const ERROR_INTERNET_UNRECOGNIZED_SCHEME: u32 = 12006
+pub const ERROR_INTERNET_NAME_NOT_RESOLVED: u32 = 12007
+pub const ERROR_INTERNET_PROTOCOL_NOT_FOUND: u32 = 12008
+pub const ERROR_INTERNET_INVALID_OPTION: u32 = 12009
+pub const ERROR_INTERNET_BAD_OPTION_LENGTH: u32 = 12010
+pub const ERROR_INTERNET_OPTION_NOT_SETTABLE: u32 = 12011
+pub const ERROR_INTERNET_SHUTDOWN: u32 = 12012
+pub const ERROR_INTERNET_INCORRECT_USER_NAME: u32 = 12013
+pub const ERROR_INTERNET_INCORRECT_PASSWORD: u32 = 12014
+pub const ERROR_INTERNET_LOGIN_FAILURE: u32 = 12015
+pub const ERROR_INTERNET_INVALID_OPERATION: u32 = 12016
+pub const ERROR_INTERNET_OPERATION_CANCELLED: u32 = 12017
+pub const ERROR_INTERNET_INCORRECT_HANDLE_TYPE: u32 = 12018
+pub const ERROR_INTERNET_INCORRECT_HANDLE_STATE: u32 = 12019
+pub const ERROR_INTERNET_NOT_PROXY_REQUEST: u32 = 12020
+pub const ERROR_INTERNET_CANNOT_CONNECT: u32 = 12029
+pub const ERROR_INTERNET_CONNECTION_ABORTED: u32 = 12030
+pub const ERROR_INTERNET_CONNECTION_RESET: u32 = 12031
+pub const ERROR_INTERNET_FORCE_RETRY: u32 = 12032
+pub const ERROR_INTERNET_SEC_CERT_DATE_INVALID: u32 = 12037
+pub const ERROR_INTERNET_SEC_CERT_CN_INVALID: u32 = 12038
+pub const ERROR_INTERNET_INVALID_CA: u32 = 12045
+
+pub const ERROR_HTTP_HEADER_NOT_FOUND: u32 = 12150
+pub const ERROR_HTTP_DOWNLEVEL_SERVER: u32 = 12151
+pub const ERROR_HTTP_INVALID_SERVER_RESPONSE: u32 = 12152
+pub const ERROR_HTTP_INVALID_HEADER: u32 = 12153
+pub const ERROR_HTTP_INVALID_QUERY_REQUEST: u32 = 12154
+pub const ERROR_HTTP_HEADER_ALREADY_EXISTS: u32 = 12155
+pub const ERROR_HTTP_REDIRECT_FAILED: u32 = 12156
+pub const ERROR_HTTP_NOT_REDIRECTED: u32 = 12160
+
+// ---------------------------------------------------------------------------
+// DNS status / error codes (`winerror.h`)
+// ---------------------------------------------------------------------------
+
+pub const DNS_ERROR_RCODE_NO_ERROR: u32 = 0
+pub const DNS_ERROR_RCODE_FORMAT_ERROR: u32 = 9001
+pub const DNS_ERROR_RCODE_SERVER_FAILURE: u32 = 9002
+pub const DNS_ERROR_RCODE_NAME_ERROR: u32 = 9003
+pub const DNS_ERROR_RCODE_NOT_IMPLEMENTED: u32 = 9004
+pub const DNS_ERROR_RCODE_REFUSED: u32 = 9005
+pub const DNS_INFO_NO_RECORDS: u32 = 9501
+pub const DNS_ERROR_BAD_PACKET: u32 = 9502
+pub const DNS_ERROR_NO_PACKET: u32 = 9503
+pub const DNS_ERROR_RCODE: u32 = 9504
+pub const DNS_ERROR_UNSECURE_PACKET: u32 = 9505
+pub const DNS_ERROR_INVALID_TYPE: u32 = 9551
+pub const DNS_ERROR_INVALID_IP_ADDRESS: u32 = 9552
+pub const DNS_ERROR_INVALID_PROPERTY: u32 = 9553
+pub const DNS_ERROR_TRY_AGAIN_LATER: u32 = 9554
+pub const DNS_ERROR_NOT_UNIQUE: u32 = 9555
+pub const DNS_ERROR_NON_RFC_NAME: u32 = 9556
+pub const DNS_ERROR_RECORD_DOES_NOT_EXIST: u32 = 9701
+pub const DNS_ERROR_NO_DNS_SERVERS: u32 = 9852
+pub const DNS_ERROR_INVALID_NAME: u32 = ERROR_INVALID_NAME
+
+// ---------------------------------------------------------------------------
+// Decoupled HTTP transport types and service
+// ---------------------------------------------------------------------------
+
+/// Single HTTP header name/value pair preserving original header-name casing.
+@derive(Eq, Show)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+/// Construct an `HttpHeader`.
+pub fn HttpHeader.new(name: str, value: str) -> HttpHeader {
+    HttpHeader { name: name.clone(), value: value.clone() }
+}
+
+/// Per-handle HTTP timeout settings in milliseconds (`0` = no timeout).
+@derive(Copy, Eq, Show)
+pub struct HttpTimeouts {
+    pub resolve_ms: u32 = 0
+    pub connect_ms: u32 = 60_000
+    pub send_ms: u32 = 30_000
+    pub receive_ms: u32 = 30_000
+}
+
+/// Return WinHTTP default timeout values (resolve = 0, connect = 60s, send = 30s, receive = 30s).
+pub fn HttpTimeouts.default_timeouts() -> HttpTimeouts {
+    HttpTimeouts {
+        resolve_ms: 0
+        connect_ms: 60_000
+        send_ms: 30_000
+        receive_ms: 30_000
+    }
+}
+
+/// Immutable snapshot of an outbound HTTP request passed to `HttpTransport.send`.
+@derive(Eq, Show)
+pub struct HttpRequest {
+    pub method: str
+    pub url: str
+    pub version: str
+    pub headers: Vec<HttpHeader>
+    pub body: Vec<u8>
+    pub timeouts: HttpTimeouts
+    pub secure: bool
+    pub security_flags: u32
+    pub redirect_policy: u32
+    pub disable_redirects: bool
+}
+
+/// Buffered HTTP response returned by `HttpTransport.send`.
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status_code: u16
+    pub status_text: str
+    pub version: str
+    pub headers: Vec<HttpHeader>
+    pub body: Vec<u8>
+    pub final_url: str
+}
+
+/// Construct a minimal `HttpResponse` with default `"HTTP/1.1"` version and empty `final_url`.
+pub fn HttpResponse.ok_bytes(
+    status_code: u16,
+    status_text: str,
+    move headers: Vec<HttpHeader>,
+    move body: Vec<u8>,
+) -> HttpResponse {
+    HttpResponse {
+        status_code
+        status_text: status_text.clone()
+        version: "HTTP/1.1"
+        headers: move headers
+        body: move body
+        final_url: ""
+    }
+}
+
+/// Typed failure returned by `HttpTransport.send`.
+@derive(Copy, Eq, Show)
+pub enum HttpError {
+    Offline
+    CannotConnect
+    NameNotResolved
+    Timeout
+    InvalidUrl
+    ConnectionError
+    InvalidServerResponse
+    SecureFailure
+    RedirectFailed
+    OperationCancelled
+    InternalError
+    Win32 { pub code: u32 }
+}
+
+/// Map an `HttpError` to its WinHTTP `GetLastError` value.
+pub fn HttpError.winhttp_code(e: HttpError) -> u32 {
+    match e {
+        .Offline | .CannotConnect => ERROR_WINHTTP_CANNOT_CONNECT
+        .NameNotResolved => ERROR_WINHTTP_NAME_NOT_RESOLVED
+        .Timeout => ERROR_WINHTTP_TIMEOUT
+        .InvalidUrl => ERROR_WINHTTP_INVALID_URL
+        .ConnectionError => ERROR_WINHTTP_CONNECTION_ERROR
+        .InvalidServerResponse => ERROR_WINHTTP_INVALID_SERVER_RESPONSE
+        .SecureFailure => ERROR_WINHTTP_SECURE_FAILURE
+        .RedirectFailed => ERROR_WINHTTP_REDIRECT_FAILED
+        .OperationCancelled => ERROR_WINHTTP_OPERATION_CANCELLED
+        .InternalError => ERROR_WINHTTP_INTERNAL_ERROR
+        .Win32 { code } => code
+    }
+}
+
+/// Map an `HttpError` to its WinINet `GetLastError` value.
+pub fn HttpError.wininet_code(e: HttpError) -> u32 {
+    match e {
+        .Offline | .CannotConnect => ERROR_INTERNET_CANNOT_CONNECT
+        .NameNotResolved => ERROR_INTERNET_NAME_NOT_RESOLVED
+        .Timeout => ERROR_INTERNET_TIMEOUT
+        .InvalidUrl => ERROR_INTERNET_INVALID_URL
+        .ConnectionError => ERROR_INTERNET_CONNECTION_ABORTED
+        .InvalidServerResponse => ERROR_HTTP_INVALID_SERVER_RESPONSE
+        .SecureFailure => ERROR_WINHTTP_SECURE_FAILURE
+        .RedirectFailed => ERROR_HTTP_REDIRECT_FAILED
+        .OperationCancelled => ERROR_INTERNET_OPERATION_CANCELLED
+        .InternalError => ERROR_INTERNET_INTERNAL_ERROR
+        .Win32 { code } => code
+    }
+}
+
+/// Decoupled HTTP transport service backing WinHTTP and WinINet requests.
+/// Defaults to `HttpTransport.Offline`, performing zero host network I/O and
+/// failing honestly with `HttpError.Offline` (`12029`).
+pub service HttpTransport default HttpTransport.Offline {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError }
+}
+
+/// Default offline `HttpTransport` layer returning honest `HttpError.Offline` (`12029`).
+pub layer HttpTransport.Offline: HttpTransport {
+    fn send(_req: HttpRequest) -> HttpResponse fails { HttpError } {
+        fail .Offline
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decoupled DNS resolver types and service
+// ---------------------------------------------------------------------------
+
+/// Supported DNS resource record payload variants.
+@derive(Eq, Show)
+pub enum DnsRecordData {
+    /// IPv4 address in network byte order (`DNS_TYPE_A = 1`).
+    A([u8; 4])
+    /// IPv6 address in network byte order (`DNS_TYPE_AAAA = 28`).
+    AAAA([u8; 16])
+    /// Canonical domain name (`DNS_TYPE_CNAME = 5`).
+    Cname(str)
+    /// One or more text strings (`DNS_TYPE_TXT = 16`).
+    Txt(Vec<str>)
+}
+
+/// Single DNS resource record returned by `DnsResolver.query`.
+@derive(Eq, Show)
+pub struct DnsRecord {
+    pub name: str
+    pub ttl: u32
+    pub data: DnsRecordData
+}
+
+/// Return the Win32 `DNS_TYPE_*` code for `record`.
+pub fn DnsRecord.record_type(record: DnsRecord) -> u16 {
+    match record.data {
+        .A(_) => DNS_TYPE_A
+        .AAAA(_) => DNS_TYPE_AAAA
+        .Cname(_) => DNS_TYPE_CNAME
+        .Txt(_) => DNS_TYPE_TXT
+    }
+}
+
+/// Typed failure returned by `DnsResolver.query`.
+@derive(Copy, Eq, Show)
+pub enum DnsError {
+    Offline
+    NameError
+    NoRecords
+    ServerFailure
+    FormatError
+    Refused
+    Timeout
+    InvalidName
+    InvalidType
+    TryAgainLater
+    NoDnsServers
+    Status { pub code: u32 }
+}
+
+/// Map a `DnsError` to its Win32 `DNS_STATUS` code.
+pub fn DnsError.win32_code(e: DnsError) -> u32 {
+    match e {
+        .Offline | .NameError => DNS_ERROR_RCODE_NAME_ERROR
+        .NoRecords => DNS_INFO_NO_RECORDS
+        .ServerFailure => DNS_ERROR_RCODE_SERVER_FAILURE
+        .FormatError => DNS_ERROR_RCODE_FORMAT_ERROR
+        .Refused => DNS_ERROR_RCODE_REFUSED
+        .Timeout => ERROR_TIMEOUT
+        .InvalidName => ERROR_INVALID_NAME
+        .InvalidType => DNS_ERROR_INVALID_TYPE
+        .TryAgainLater => DNS_ERROR_TRY_AGAIN_LATER
+        .NoDnsServers => DNS_ERROR_NO_DNS_SERVERS
+        .Status { code } => code
+    }
+}
+
+/// Decoupled DNS resolver service backing `DnsQuery_{A,W,UTF8}`.
+/// Defaults to `DnsResolver.Offline`, returning honest `DnsError.Offline`
+/// (`DNS_ERROR_RCODE_NAME_ERROR = 9003`).
+pub service DnsResolver default DnsResolver.Offline {
+    fn query(name: str, record_type: u16, options: u32) -> Vec<DnsRecord> fails { DnsError }
+}
+
+/// Default offline `DnsResolver` layer returning honest `DnsError.Offline` (`9003`).
+pub layer DnsResolver.Offline: DnsResolver {
+    fn query(_name: str, _record_type: u16, _options: u32) -> Vec<DnsRecord> fails { DnsError } {
+        fail .Offline
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal handle model and owned `NetState`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum NetFamily {
+    WinHttp
+    WinInet
+}
+
+@derive(Copy, Eq, Show)
+priv enum NetHandleKind {
+    Session
+    Connection
+    Request
+}
+
+@derive(Copy, Eq, Show)
+priv enum RequestPhase {
+    Created
+    Sending
+    Sent
+    ResponseReady
+}
+
+/// Flat per-handle record stored inside `win32_rt_base.HandleTable`.
+/// Unused strings and vectors on `Session` / `Connection` handles stay empty.
+priv struct NetObject {
+    family: NetFamily
+    kind: NetHandleKind
+    parent: u64
+    user_agent: str
+    access_type: u32
+    proxy_name: str
+    proxy_bypass: str
+    server_name: str
+    server_port: u16
+    user_name: str
+    password: str
+    service_type: u32
+    method: str
+    scheme_name: str
+    path_and_query: str
+    version: str
+    referrer: str
+    flags: u32
+    secure: bool
+    timeouts: HttpTimeouts
+    redirect_policy: u32
+    disable_redirects: bool
+    security_flags: u32
+    context_value: u64
+    status_callback_va: u64
+    status_callback_flags: u32
+    request_headers: Vec<HttpHeader>
+    request_body: Vec<u8>
+    expected_total_length: u64
+    phase: RequestPhase
+    response_status: u16
+    response_status_text: str
+    response_version: str
+    response_headers: Vec<HttpHeader>
+    response_body: Vec<u8>
+    response_cursor: u64
+    final_url: str
+    has_response: bool
+}
+
+priv fn blank_net_object(family: NetFamily, kind: NetHandleKind, parent: u64) -> NetObject {
+    NetObject {
+        family
+        kind
+        parent
+        user_agent: ""
+        access_type: WINHTTP_ACCESS_TYPE_NO_PROXY
+        proxy_name: ""
+        proxy_bypass: ""
+        server_name: ""
+        server_port: 0
+        user_name: ""
+        password: ""
+        service_type: INTERNET_SERVICE_HTTP
+        method: ""
+        scheme_name: "http"
+        path_and_query: "/"
+        version: "HTTP/1.1"
+        referrer: ""
+        flags: 0
+        secure: false
+        timeouts: HttpTimeouts.default_timeouts()
+        redirect_policy: WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
+        disable_redirects: false
+        security_flags: 0
+        context_value: 0
+        status_callback_va: 0
+        status_callback_flags: 0
+        request_headers: Vec.new()
+        request_body: Vec.new()
+        expected_total_length: 0
+        phase: .Created
+        response_status: 0
+        response_status_text: ""
+        response_version: "HTTP/1.1"
+        response_headers: Vec.new()
+        response_body: Vec.new()
+        response_cursor: 0
+        final_url: ""
+        has_response: false
+    }
+}
+
+/// Owned, global-free networking state backing `winhttp.dll`, `wininet.dll`,
+/// and `dnsapi.dll` for one guest instance.
+///
+/// Owns:
+/// - a generational `win32_rt_base.HandleTable` for tagged `HINTERNET` handles,
+/// - configurable `InternetGetConnectedState` flags,
+/// - WinINet `InternetGetLastResponseInfo` extended error text, and
+/// - a lazily created `win32_rt_base.GuestHeap` holding live `DnsQuery_*`
+///   linked-list allocations released by `DnsRecordListFree` and `destroy()`.
+pub struct NetState {
+    priv handles: win32_rt_base.HandleTable<NetObject>
+    /// Whether `InternetGetConnectedState` reports an active connection.
+    pub connected: bool
+    /// `INTERNET_CONNECTION_*` flag mask returned when `connected == true`.
+    pub connected_flags: u32
+    priv last_response_error: u32
+    priv last_response_text: str
+    /// Holds 0 or 1 lazily created `GuestHeap` instances for DNS record lists.
+    priv dns_heap: Vec<win32_rt_base.GuestHeap>
+    /// Live base VAs allocated on `dns_heap` by `DnsQuery_{A,W,UTF8}`.
+    priv dns_lists: Set<u64>
+    priv destroyed: bool
+}
+
+/// Create a fresh `NetState` defaulting to `INTERNET_CONNECTION_LAN` and a
+/// lazily allocated DNS `GuestHeap`.
+pub fn NetState.new() -> NetState {
+    NetState {
+        handles: win32_rt_base.HandleTable.with_capacity(64)
+        connected: true
+        connected_flags: INTERNET_CONNECTION_LAN
+        last_response_error: 0
+        last_response_text: ""
+        dns_heap: Vec.new()
+        dns_lists: Set.new()
+        destroyed: false
+    }
+}
+
+/// Configure the connectivity status reported by `InternetGetConnectedState`.
+pub fn NetState.set_connected(mut state: NetState, connected: bool, flags: u32) {
+    state.connected = connected
+    state.connected_flags = flags
+}
+
+/// Record extended server response information returned by `InternetGetLastResponseInfo{A,W}`.
+pub fn NetState.set_last_response_info(mut state: NetState, error_code: u32, text: str) {
+    state.last_response_error = error_code
+    state.last_response_text = text.clone()
+}
+
+/// Return the number of currently open `HINTERNET` handles.
+pub fn NetState.open_handle_count(state: NetState) -> u64 {
+    state.handles.handle_count()
+}
+
+/// Return the number of currently live `DnsQuery_*` record lists awaiting `DnsRecordListFree`.
+pub fn NetState.live_dns_list_count(state: NetState) -> u64 {
+    state.dns_lists.len()
+}
+
+/// Return accounting stats for the DNS `GuestHeap` (all zeroes before first DNS allocation).
+pub fn NetState.dns_heap_stats(state: NetState) -> win32_rt_base.HeapStats {
+    if state.dns_heap.get_view(0) is .Some(h) {
+        return h.stats()
+    }
+    win32_rt_base.HeapStats {
+        live_blocks: 0
+        live_requested_bytes: 0
+        live_slot_bytes: 0
+        segment_count: 0
+        large_count: 0
+        mapped_bytes: 0
+    }
+}
+
+/// Return `true` after `NetState.destroy()` has been called.
+pub fn NetState.is_destroyed(state: NetState) -> bool {
+    state.destroyed
+}
+
+/// Invalidate all open `HINTERNET` handles, forget tracked DNS lists, and
+/// unmap the lazily created DNS `GuestHeap` (if any). Safe to call repeatedly.
+pub fn NetState.destroy(mut state: NetState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.handles = win32_rt_base.HandleTable.new()
+    state.dns_lists.clear()
+    state.last_response_error = 0
+    state.last_response_text = ""
+    if state.dns_heap.try_pop() is .Some(heap) {
+        let _ = (try heap.destroy()).is_ok()
+    }
+}
+
+/// Return `true` iff `raw` carries the `'N'` (`0x4E << 56`) tag and valid
+/// underlying `win32_rt_base.HandleTable` bit layout.
+pub fn is_tagged_hinternet(raw: u64) -> bool {
+    decode_hinternet(raw).is_some()
+}
+
+priv fn encode_hinternet(raw: u64) -> u64 {
+    raw | HINTERNET_TAG
+}
+
+priv fn decode_hinternet(handle: u64) -> Option<u64> {
+    if (handle & HINTERNET_TAG_MASK) != HINTERNET_TAG {
+        return .None
+    }
+    let raw = handle & HINTERNET_PAYLOAD_MASK
+    if !win32_rt_base.is_valid_handle_bits(raw) {
+        return .None
+    }
+    .Some(raw)
+}
+
+priv fn alloc_hinternet(mut state: NetState, move obj: NetObject) -> Result<u64, u32> {
+    if state.destroyed {
+        return .Err(ERROR_WINHTTP_SHUTDOWN)
+    }
+    let res = try state.handles.insert(.Other, move obj)
+    match res {
+        .Ok(raw) => .Ok(encode_hinternet(raw))
+        .Err(_) => .Err(ERROR_WINHTTP_OUT_OF_HANDLES)
+    }
+}
+
+/// Validate a handle belongs to `expected_family` and optionally `expected_kind`.
+priv fn resolve_handle(
+    state: NetState,
+    handle: u64,
+    expected_family: NetFamily,
+    expected_kind: Option<NetHandleKind>,
+) -> Result<u64, u32> {
+    if state.destroyed {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    let .Some(raw) = decode_hinternet(handle) else {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    let .Some(obj) = state.handles.get(raw) else {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    if obj.family != expected_family {
+        return .Err(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE)
+    }
+    if expected_kind is .Some(want) && obj.kind != want {
+        return .Err(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE)
+    }
+    .Ok(raw)
+}
+
+// ---------------------------------------------------------------------------
+// LastError & unaligned-safe guest-memory / string helpers
+// ---------------------------------------------------------------------------
+
+priv fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+priv fn fail_bool(code: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+    BOOL_FALSE
+}
+
+priv fn fail_handle(code: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+    0
+}
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_mul(a, b)).ok()
+}
+
+priv fn align_up64(val: u64, align: u64) -> Option<u64> {
+    (try port_bytes.align_up_u64(val, align)).ok()
+}
+
+priv fn valid_guest_span(addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return true
+    }
+    if addr == 0 {
+        return false
+    }
+    checked_add64(addr, len - 1).is_some()
+}
+
+priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !valid_guest_span(addr, 2) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !valid_guest_span(addr, 4) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !valid_guest_span(addr, 8) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn guest_wr_u16(addr: u64, val: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !valid_guest_span(addr, 2) { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, val)
+    true
+}
+
+priv fn guest_wr_u32(addr: u64, val: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !valid_guest_span(addr, 4) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, val)
+    true
+}
+
+priv fn guest_wr_u64(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !valid_guest_span(addr, 8) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, val)
+    true
+}
+
+priv fn guest_read_vec(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0 {
+        return .Some(Vec.new())
+    }
+    if !valid_guest_span(addr, len) {
+        return .None
+    }
+    let buf = Vec.zeroed_u8(len)
+    port_guest_mem.GuestMemSys.read_into(addr, mut buf.view_of_mut(), len)
+    .Some(move buf)
+}
+
+priv fn guest_write_slice(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if n == 0 {
+        return true
+    }
+    if !valid_guest_span(addr, n) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.write_from(addr, src, n)
+    true
+}
+
+priv fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0 {
+        return true
+    }
+    if !valid_guest_span(addr, len) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.zero(addr, len)
+    true
+}
+
+/// UTF-8-boundary-checked substring extraction (never performs unchecked slicing).
+priv fn str_sub(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    if start >= end || start >= n {
+        return ""
+    }
+    let clamped = if end > n { n } else { end }
+    if !std.text.is_char_boundary(s, start) || !std.text.is_char_boundary(s, clamped) {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(clamped - start)
+    out.push_str_range(s, start, clamped - start)
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
+}
+
+priv fn trim_ascii_ws(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n {
+        let b = s.byte(start)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            start += 1
+        } else {
+            break
+        }
+    }
+    let end = n
+    while end > start {
+        let b = s.byte(end - 1)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    str_sub(s, start, end)
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+priv fn u64_to_decimal(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(20)
+    out.push_u64(v)
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? "0"
+}
+
+priv fn clone_headers(src: Vec<HttpHeader>) -> Vec<HttpHeader> {
+    let out: Vec<HttpHeader> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        if src.get_view(i) is .Some(h) {
+            out.push(HttpHeader { name: h.name.clone(), value: h.value.clone() })
+        }
+    }
+    out
+}
+
+priv fn clone_bytes(src: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+/// Read a NUL-terminated UTF-16LE (`wide == true`) or UTF-8 (`wide == false`)
+/// string from guest memory, capped at `max_chars` elements (including NUL).
+priv fn read_guest_zstr(
+    addr: u64,
+    wide: bool,
+    max_chars: u64,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if wide {
+        let res = try win32_rt_base.read_wstr_u16(addr, max_chars)
+        match res {
+            .Ok(s) => .Ok(s)
+            .Err(e) => .Err(e.win32_code())
+        }
+    } else {
+        let res = try win32_rt_base.read_cstr_u8(addr, max_chars)
+        match res {
+            .Ok(s) => .Ok(s)
+            .Err(e) => .Err(e.win32_code())
+        }
+    }
+}
+
+/// Read a counted guest string: up to `count` characters (`u16` units for wide,
+/// bytes for narrow), stopping early at a NUL terminator if present.
+priv fn read_guest_counted_str(
+    addr: u64,
+    count: u64,
+    wide: bool,
+    max_chars: u64,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys } {
+    if count == 0 {
+        return .Ok("")
+    }
+    if addr == 0 || count > max_chars {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if wide {
+        let .Some(byte_len) = checked_mul64(count, 2) else { return .Err(ERROR_INVALID_PARAMETER) }
+        if !valid_guest_span(addr, byte_len) { return .Err(ERROR_INVALID_PARAMETER) }
+        let raw = std.bytes.Bytes.with_capacity(byte_len)
+        for i in 0u64..count {
+            let .Some(u) = guest_rd_u16(addr + i * 2) else { return .Err(ERROR_INVALID_PARAMETER) }
+            if u == 0u16 {
+                break
+            }
+            raw.push_u16_le(u)
+        }
+        let decoded = try win32_rt_base.utf16le_to_utf8(raw.view_of())
+        match decoded {
+            .Ok(s) => .Ok(s)
+            .Err(e) => .Err(e.win32_code())
+        }
+    } else {
+        if !valid_guest_span(addr, count) { return .Err(ERROR_INVALID_PARAMETER) }
+        let raw = std.bytes.Bytes.with_capacity(count)
+        for i in 0u64..count {
+            let b = port_guest_mem.GuestMemSys.rd_u8(addr + i)
+            if b == 0u8 {
+                break
+            }
+            raw.push_byte(b)
+        }
+        let decoded = try std.text.from_utf8_slice(raw.view_of())
+        match decoded {
+            .Ok(s) => .Ok(s)
+            .Err(_) => .Err(ERROR_NO_UNICODE_TRANSLATION)
+        }
+    }
+}
+
+/// Read an optional NUL-terminated guest string (`0` -> `default_val`).
+priv fn read_opt_guest_zstr(
+    addr: u64,
+    wide: bool,
+    max_chars: u64,
+    default_val: str,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 {
+        return .Ok(default_val.clone())
+    }
+    read_guest_zstr(addr, wide, max_chars)
+}
+
+/// Read a guest string whose length uses the `0` = NUL-terminated convention
+/// (used by `WinHttpCrackUrl`, `InternetCrackUrl`, and `URL_COMPONENTS` inputs).
+priv fn read_guest_len0_str(
+    addr: u64,
+    len_chars: u32,
+    wide: bool,
+    max_chars: u64,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if len_chars == 0 {
+        read_guest_zstr(addr, wide, max_chars)
+    } else {
+        read_guest_counted_str(addr, len_chars.to_u64(), wide, max_chars)
+    }
+}
+
+/// Read a header block string whose length uses `(DWORD)-1` = NUL-terminated and
+/// `0` = empty (used by `AddRequestHeaders`, `SendRequest`, `InternetOpenUrl`).
+priv fn read_guest_headers_str(
+    addr: u64,
+    len_chars: u32,
+    wide: bool,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || len_chars == 0 {
+        return .Ok("")
+    }
+    if len_chars == AUTO_HEADERS_LENGTH {
+        read_guest_zstr(addr, wide, MAX_HEADERS_CHARS)
+    } else {
+        read_guest_counted_str(addr, len_chars.to_u64(), wide, MAX_HEADERS_CHARS)
+    }
+}
+
+/// Encode `text` with a trailing NUL as UTF-16LE (`wide == true`) or UTF-8.
+priv fn encode_text_z(text: str, wide: bool) -> Vec<u8> {
+    if wide {
+        win32_rt_base.utf8_to_utf16le_z(text)
+    } else {
+        let out = std.bytes.Bytes.with_capacity(text.len() + 1)
+        out.push_str(text)
+        out.push_byte(0u8)
+        std.bytes.Bytes.into_vec(move out)
+    }
+}
+
+/// Character count of `text` excluding NUL (UTF-16 code units if `wide`, UTF-8 bytes otherwise).
+priv fn text_char_len(text: str, wide: bool) -> u64 {
+    if wide {
+        win32_rt_base.utf16_code_unit_len(text)
+    } else {
+        text.len()
+    }
+}
+
+/// Write a NUL-terminated string into `(buf_va, *len_va)` where `*len_va` is in **bytes**
+/// (used by `WinHttpQueryHeaders`, `HttpQueryInfo`, `WinHttpQueryOption`, `InternetQueryOption`).
+/// On `ERROR_INSUFFICIENT_BUFFER`, writes required bytes including NUL into `*len_va`.
+/// On success, writes payload bytes excluding NUL into `*len_va`.
+priv fn write_guest_str_bytes(
+    buf_va: u64,
+    len_va: u64,
+    text: str,
+    wide: bool,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(cap_u32) = guest_rd_u32(len_va) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if buf_va == 0 && cap_u32 > 0 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let nul_bytes: u64 = if wide { 2 } else { 1 }
+    let encoded_z = encode_text_z(text, wide)
+    let required = encoded_z.len()
+    if required > std.u32.MAX.to_u64() {
+        return .Err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    if buf_va == 0 || cap_u32.to_u64() < required {
+        let _ = guest_wr_u32(len_va, required.to_u32())
+        return .Err(ERROR_INSUFFICIENT_BUFFER)
+    }
+    if !guest_write_slice(buf_va, encoded_z.view_of()) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let _ = guest_wr_u32(len_va, (required - nul_bytes).to_u32())
+    .Ok(())
+}
+
+/// Write a raw pre-encoded byte payload plus trailing NUL into `(buf_va, *len_va)` (bytes).
+priv fn write_guest_raw_z_bytes(
+    buf_va: u64,
+    len_va: u64,
+    payload: [u8],
+    nul_bytes: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(cap_u32) = guest_rd_u32(len_va) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if buf_va == 0 && cap_u32 > 0 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(required) = checked_add64(payload.len(), nul_bytes) else {
+        return .Err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    if required > std.u32.MAX.to_u64() {
+        return .Err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    if buf_va == 0 || cap_u32.to_u64() < required {
+        let _ = guest_wr_u32(len_va, required.to_u32())
+        return .Err(ERROR_INSUFFICIENT_BUFFER)
+    }
+    if !valid_guest_span(buf_va, required) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if !guest_write_slice(buf_va, payload) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if !guest_zero(buf_va + payload.len(), nul_bytes) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let _ = guest_wr_u32(len_va, payload.len().to_u32())
+    .Ok(())
+}
+
+/// Write a NUL-terminated string into `(buf_va, *len_va)` where `*len_va` is in **characters**
+/// (UTF-16 code units if `wide`, bytes otherwise). On insufficient buffer writes required
+/// characters including NUL; on success writes characters excluding NUL.
+priv fn write_guest_str_chars(
+    buf_va: u64,
+    len_va: u64,
+    text: str,
+    wide: bool,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(cap_u32) = guest_rd_u32(len_va) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if buf_va == 0 && cap_u32 > 0 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let chars = text_char_len(text, wide)
+    let .Some(required) = checked_add64(chars, 1) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    if required > std.u32.MAX.to_u64() {
+        return .Err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    if buf_va == 0 || cap_u32.to_u64() < required {
+        let _ = guest_wr_u32(len_va, required.to_u32())
+        return .Err(ERROR_INSUFFICIENT_BUFFER)
+    }
+    let encoded_z = encode_text_z(text, wide)
+    if !guest_write_slice(buf_va, encoded_z.view_of()) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let _ = guest_wr_u32(len_va, chars.to_u32())
+    .Ok(())
+}
+
+/// Write a 4-byte `DWORD` into `(buf_va, *len_va)` using WinHTTP/WinINet two-call sizing.
+priv fn write_guest_dword_opt(
+    buf_va: u64,
+    len_va: u64,
+    val: u32,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(cap) = guest_rd_u32(len_va) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if buf_va == 0 && cap > 0 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if buf_va == 0 || cap < 4 {
+        let _ = guest_wr_u32(len_va, 4)
+        return .Err(ERROR_INSUFFICIENT_BUFFER)
+    }
+    if !guest_wr_u32(buf_va, val) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let _ = guest_wr_u32(len_va, 4)
+    .Ok(())
+}
+
+/// Write an 8-byte `DWORD_PTR` / `u64` into `(buf_va, *len_va)` using two-call sizing.
+priv fn write_guest_qword_opt(
+    buf_va: u64,
+    len_va: u64,
+    val: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(cap) = guest_rd_u32(len_va) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if buf_va == 0 && cap > 0 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if buf_va == 0 || cap < 8 {
+        let _ = guest_wr_u32(len_va, 8)
+        return .Err(ERROR_INSUFFICIENT_BUFFER)
+    }
+    if !guest_wr_u64(buf_va, val) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let _ = guest_wr_u32(len_va, 8)
+    .Ok(())
+}
+
+/// Read an array of NUL-terminated accept-type strings terminated by a NULL pointer.
+priv fn read_accept_types(
+    array_va: u64,
+    wide: bool,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys } {
+    if array_va == 0 {
+        return .Ok("")
+    }
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    while count < MAX_ACCEPT_TYPES {
+        let .Some(off) = checked_mul64(count, 8) else { return .Err(ERROR_INVALID_PARAMETER) }
+        let .Some(slot_va) = checked_add64(array_va, off) else { return .Err(ERROR_INVALID_PARAMETER) }
+        let .Some(item_va) = guest_rd_u64(slot_va) else { return .Err(ERROR_INVALID_PARAMETER) }
+        if item_va == 0 {
+            break
+        }
+        let item = match read_guest_zstr(item_va, wide, MAX_SHORT_STR_CHARS) {
+            .Ok(s) => s
+            .Err(code) => return .Err(code)
+        }
+        if !item.is_empty() {
+            if !out.is_empty() {
+                out.push_str(", ")
+            }
+            out.push_str(item)
+        }
+        count += 1
+    }
+    .Ok((try std.bytes.Bytes.into_str(move out)).ok() ?? "")
+}
+
+/// Ensure the lazily created DNS `GuestHeap` exists and return it by value.
+priv fn take_or_create_dns_heap(
+    mut state: NetState,
+) -> Result<win32_rt_base.GuestHeap, u32> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    if state.dns_heap.try_pop() is .Some(existing) {
+        return .Ok(move existing)
+    }
+    let created = try win32_rt_base.GuestHeap.create(0, 0, 0)
+    match created {
+        .Ok(h) => .Ok(move h)
+        .Err(e) => .Err(e.win32_code())
+    }
+}
+
+priv fn put_dns_heap(mut state: NetState, move heap: win32_rt_base.GuestHeap) {
+    state.dns_heap.push(move heap)
+}
