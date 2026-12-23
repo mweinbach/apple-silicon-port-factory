@@ -1,0 +1,465 @@
+namespace bink2_vt
+
+// Unit and hardware integration tests for `bink2_vt` (VideoToolbox HEVC encoder,
+// HVCC/Annex-B roundtrip with `bink2_codec.parse_annex_b_hevc` and `build_kb2v`,
+// validation/error paths, and `transcode_bink2_to_kb2v`).
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fill_solid_yuv420p(mut buf: Vec<u8>, w: u32, h: u32, y: u8, cb: u8, cr: u8) {
+    let y_len = w.to_u64() * h.to_u64()
+    let uv_len = (w / 2).to_u64() * (h / 2).to_u64()
+    buf.clear()
+    buf.resize_u8(y_len, y)
+    buf.resize_u8(y_len + uv_len, cb)
+    buf.resize_u8(y_len + uv_len * 2, cr)
+}
+
+priv fn assert_err<T>(res: Result<T, Bink2VtError>, expected: Bink2VtError) needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+priv fn assert_open_invalid_dims(
+    cfg: HevcEncoderConfig,
+) needs { VideoToolbox, std.test.Asserts } {
+    match (try HevcEncoder.open(cfg)) {
+        .Ok(enc) => {
+            enc.release()
+            assert false
+        }
+        .Err(e) => {
+            assert e == .InvalidDimensions {
+                src_w: cfg.src_w,
+                src_h: cfg.src_h,
+                dst_w: cfg.dst_w,
+                dst_h: cfg.dst_h,
+            }
+        }
+    }
+}
+
+priv fn check_hvcc_frame(bytes: [u8]) needs { std.test.Asserts } {
+    assert !bytes.is_empty()
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        assert bytes.len() - pos >= 4
+        let nlen = std.bytes.load_u32_be(bytes, pos).to_u64()
+        assert nlen > 0
+        pos += 4 + nlen
+        assert pos <= bytes.len()
+    }
+    assert pos == bytes.len()
+}
+
+// Minimal 32x32 1-slice KB2h intra keyframe packet (1 macroblock, qdelta=0,
+// all-zero CBP and DC deltas) with optional trailing padding bytes.
+priv fn make_minimal_kb2h_intra_packet(extra_pad_words: u64) -> Vec<u8> {
+    // Bitstream for 1 MB (LSB-first):
+    //   qdelta=0: 1 (bit 0)
+    //   Y cbp16=0: 1 (bit 1), alt=0: 0 (bit 2), dc_all_zero: 0 (bit 3)
+    //   Cr cbp4=0: 0,0,0,0,0 (bits 4..8), alt=0: 0 (bit 9), dc_all_zero: 0 (bit 10)
+    //   Cb cbp4=0: 0,0,0,0,0 (bits 11..15), alt=0: 0 (bit 16), dc_all_zero: 0 (bit 17)
+    let pkt: Vec<u8> = []
+    pkt.push_u32_le(0x2000u32) // frame_flags (bit 13 = integer path)
+    pkt.push_u32_le(0u32)      // slice header padding (num_slices == 1 -> 8-byte header)
+    pkt.push_u32_le(0b11u32)   // bits 0 and 1 set; remaining 30 bits are 0
+    for _ in 0..extra_pad_words {
+        pkt.push_u32_le(0u32)
+    }
+    pkt
+}
+
+// Minimal 32x32 1-slice KB2h inter P-frame packet (1 macroblock, mode=1 skip).
+priv fn make_minimal_kb2h_skip_packet(extra_pad_words: u64) -> Vec<u8> {
+    // Initial MTF is [2, 3, 1, 0]; mode 1 is at index 2 -> bits 0, 0, 0.
+    let pkt: Vec<u8> = []
+    pkt.push_u32_le(0x2000u32)
+    pkt.push_u32_le(0u32)
+    pkt.push_u32_le(0u32)
+    for _ in 0..extra_pad_words {
+        pkt.push_u32_le(0u32)
+    }
+    pkt
+}
+
+priv fn make_minimal_kb2h_file(frame_count: u32, extra_pad_words: u64) -> Vec<u8> {
+    let key_pkt = make_minimal_kb2h_intra_packet(extra_pad_words)
+    let skip_pkt = make_minimal_kb2h_skip_packet(extra_pad_words)
+    let tables_off = 44u64
+    let data_off = tables_off + (frame_count.to_u64() + 1) * 4
+    let cur = data_off
+    let offs: Vec<u32> = []
+    let largest: u64 = 0
+    for i in 0u32..frame_count {
+        if i == 0 {
+            offs.push(cur.to_u32() | 1u32)
+            cur += key_pkt.len()
+            largest = std.num.max(largest, key_pkt.len())
+        } else {
+            offs.push(cur.to_u32())
+            cur += skip_pkt.len()
+            largest = std.num.max(largest, skip_pkt.len())
+        }
+    }
+    offs.push(cur.to_u32())
+
+    let hdr = bink2_codec.Bk2FileHeader {
+        magic: b"KB2h",
+        file_size_minus_8: (cur - 8).to_u32(),
+        frames: frame_count,
+        largest_frame_size: largest.to_u32(),
+        frames_dup: frame_count,
+        width: 32,
+        height: 32,
+        fps_num: 30,
+        fps_den: 1,
+        video_flags: 0,
+        num_tracks: 0,
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(hdr.to_bytes())
+    for off in offs {
+        out.push_u32_le(off)
+    }
+    for i in 0u32..frame_count {
+        if i == 0 {
+            out.push_bytes(key_pkt)
+        } else {
+            out.push_bytes(skip_pkt)
+        }
+    }
+    out
+}
+
+test "videotoolbox encodes hvcc hevc native and scaled" {
+    provide { VideoToolbox } {
+        assert is_available()
+        let cases: [(u32, u32, u32, u32, bool); 2] = [
+            (64, 64, 64, 64, true),
+            (128, 64, 64, 32, false),
+        ]
+        for c in cases {
+            let sw = c.0
+            let sh = c.1
+            let dw = c.2
+            let dh = c.3
+            let full_range = c.4
+            let idx: u32 = 0
+            let total: u32 = 4
+
+            let parsed = encode_yuv420p_to_hevc(
+                sw,
+                sh,
+                dw,
+                dh,
+                30,
+                1,
+                full_range,
+                800,
+                30,
+                { buf =>
+                    if idx >= total {
+                        return false
+                    }
+                    let y = (60 + idx * 40).to_u8()
+                    let cb = (100 + idx * 10).to_u8()
+                    let cr = (150 - idx * 10).to_u8()
+                    fill_solid_yuv420p(mut buf, sw, sh, y, cb, cr)
+                    idx += 1
+                    true
+                },
+            )?
+
+            assert ((parsed.vps[0] >> 1) & 0x3F) == 32
+            assert ((parsed.sps[0] >> 1) & 0x3F) == 33
+            assert ((parsed.pps[0] >> 1) & 0x3F) == 34
+            assert parsed.frames.len() == total.to_u64()
+            assert parsed.frames[0].is_keyframe
+            for frame in parsed.frames {
+                check_hvcc_frame(frame.hvcc_bytes)
+            }
+
+            // Round-trip through Annex-B and bink2_codec.parse_annex_b_hevc.
+            let annex_b = parsed_hevc_to_annex_b(parsed)?
+            let reparsed = bink2_codec.parse_annex_b_hevc(annex_b)?
+            assert bytes_eq(reparsed.vps, parsed.vps)
+            assert bytes_eq(reparsed.sps, parsed.sps)
+            assert bytes_eq(reparsed.pps, parsed.pps)
+            assert reparsed.frames.len() == total.to_u64()
+            assert reparsed.frames[0].is_keyframe
+            for frame in reparsed.frames {
+                check_hvcc_frame(frame.hvcc_bytes)
+            }
+
+            // Mux both direct HVCC output and Annex-B-reparsed output into KB2v.
+            let kb2v = bink2_codec.build_kb2v(dw, dh, 30, 1, full_range, parsed)?
+            let .Some(hdr) = bink2_codec.Bk2FileHeader.parse(kb2v) else { assert false; return }
+            assert hdr.magic == bink2_codec.KB2V_MAGIC
+            assert hdr.width == dw && hdr.height == dh && hdr.frames == total
+            assert hdr.is_full_range() == full_range
+            assert hdr.file_size_minus_8.to_u64() + 8 == kb2v.len()
+            let .Some(meta) = bink2_codec.Kb2vMeta.parse(kb2v[0x2C..]) else { assert false; return }
+            assert meta.vps_len.to_u64() == parsed.vps.len()
+            assert meta.sps_len.to_u64() == parsed.sps.len()
+            assert meta.pps_len.to_u64() == parsed.pps.len()
+
+            let kb2v_reparsed = bink2_codec.build_kb2v(dw, dh, 30, 1, full_range, reparsed)?
+            assert bink2_codec.Bk2FileHeader.parse(kb2v_reparsed).is_some()
+        }
+    }
+}
+
+test "encoder encodes separate planes and validates dimensions colorspace and sizes" {
+    provide { VideoToolbox } {
+        // Invalid dimensions: zero, odd source, and > i32.MAX.
+        let bad_dims: [(u32, u32, u32, u32); 6] = [
+            (0, 64, 64, 64),
+            (64, 0, 64, 64),
+            (64, 64, 0, 64),
+            (64, 64, 64, 0),
+            (63, 64, 64, 64),
+            (64, 65, 64, 64),
+        ]
+        for d in bad_dims {
+            assert_open_invalid_dims(HevcEncoderConfig {
+                src_w: d.0,
+                src_h: d.1,
+                dst_w: d.2,
+                dst_h: d.3,
+            })
+        }
+        let too_wide = std.i32.MAX.to_u32() + 1
+        assert_open_invalid_dims(HevcEncoderConfig {
+            src_w: too_wide,
+            src_h: 64,
+            dst_w: 64,
+            dst_h: 64,
+        })
+
+        // Unsupported colorspace/range in both Blood helper and raw C ABI.
+        assert ColorRange.from_u32(COLOR_RANGE_VIDEO)? == .Video
+        assert ColorRange.from_u32(COLOR_RANGE_FULL)? == .Full
+        assert_err(try ColorRange.from_u32(2), .UnsupportedColorspace { raw: 2 })
+        let raw_err: i32 = 0
+        let raw_os: i32 = 0
+        let bad_handle = VideoToolbox.hevc_create(64, 64, 64, 64, 30, 1, 99, 800, 30, mut raw_err, mut raw_os)
+        assert bad_handle == 0
+        assert raw_err == VT_ERR_UNSUPPORTED_COLORSPACE
+
+        // Empty frame list fails honestly with EmptyHevcStream.
+        let empty_res = try encode_yuv420p_to_hevc(
+            64, 64, 64, 64, 30, 1, false, 800, 30, { _ => false },
+        )
+        assert empty_res is .Err(.EmptyHevcStream)
+
+        // Producer failure propagates cleanly and releases the encoder session.
+        let prod_idx: u32 = 0
+        let prod_res = try encode_yuv420p_to_hevc(
+            64,
+            64,
+            64,
+            64,
+            30,
+            1,
+            false,
+            800,
+            30,
+            { buf =>
+                if prod_idx == 0 {
+                    fill_solid_yuv420p(mut buf, 64, 64, 128, 128, 128)
+                    prod_idx += 1
+                    true
+                } else {
+                    fail Bink2VtError.Codec(.PacketTooShort)
+                }
+            },
+        )
+        assert prod_res is .Err(.Codec(.PacketTooShort))
+
+        // Invalid raw handle (0), C-level dimension guard, and premature state calls fail honestly.
+        let h_os: i32 = 0
+        let h_err: i32 = 0
+        assert VideoToolbox.hevc_create(63, 64, 64, 64, 30, 1, 0, 800, 30, mut h_err, mut h_os) == 0
+        assert h_err == VT_ERR_INVALID_DIMENSIONS
+        let dummy: [u8; 4] = [0u8; 4]
+        let dummy_mut: [u8; 4] = [0u8; 4]
+        assert VideoToolbox.hevc_encode_frame(0, dummy, 4, mut h_os) == VT_ERR_INVALID_HANDLE
+        assert VideoToolbox.hevc_copy_frame(0, 0, mut dummy_mut, 4) == VT_ERR_INVALID_HANDLE
+        VideoToolbox.hevc_destroy(0)
+
+        let raw_active = VideoToolbox.hevc_create(64, 64, 64, 64, 30, 1, 0, 800, 30, mut h_err, mut h_os)
+        assert raw_active != 0
+        let mut_len: u64 = 0
+        let mut_key: u32 = 0
+        assert VideoToolbox.hevc_get_frame_info(raw_active, 0, mut mut_len, mut mut_key) == VT_ERR_INVALID_STATE
+        let fc: u32 = 0
+        let vl: u32 = 0
+        let sl: u32 = 0
+        let pl: u32 = 0
+        assert VideoToolbox.hevc_finish(raw_active, mut fc, mut vl, mut sl, mut pl, mut h_os) == VT_ERR_EMPTY_STREAM
+        assert VideoToolbox.hevc_finish(raw_active, mut fc, mut vl, mut sl, mut pl, mut h_os) == VT_ERR_INVALID_STATE
+        VideoToolbox.hevc_destroy(raw_active)
+
+        // Bad packed frame size and bad per-plane sizes, followed by valid plane encode.
+        let enc = HevcEncoder.open(HevcEncoderConfig {
+            src_w: 64,
+            src_h: 64,
+            dst_w: 64,
+            dst_h: 64,
+            color_range: .Full,
+            bitrate_kbps: 800,
+            gop_size: 30,
+        })?
+        let expected_y = 64u64 * 64
+        let expected_uv = 32u64 * 32
+        let expected_total = expected_y + expected_uv * 2
+        assert enc.expected_frame_bytes() == expected_total
+
+        let short_frame = Vec.zeroed_u8(expected_total - 1)
+        let long_frame = Vec.zeroed_u8(expected_total + 1)
+        assert_err(
+            try enc.encode_frame(short_frame),
+            .InvalidFrameSize { got: expected_total - 1, expected: expected_total },
+        )
+        assert_err(
+            try enc.encode_frame(long_frame),
+            .InvalidFrameSize { got: expected_total + 1, expected: expected_total },
+        )
+
+        let y_ok = Vec.zeroed_u8(expected_y)
+        let cb_ok = Vec.zeroed_u8(expected_uv)
+        let cr_ok = Vec.zeroed_u8(expected_uv)
+        let y_bad = Vec.zeroed_u8(expected_y - 4)
+        let cb_bad = Vec.zeroed_u8(expected_uv + 4)
+        let cr_bad = Vec.zeroed_u8(expected_uv - 2)
+        assert_err(
+            try enc.encode_planes(y_bad, cb_ok, cr_ok),
+            .InvalidPlaneSize { plane: 0, got: expected_y - 4, expected: expected_y },
+        )
+        assert_err(
+            try enc.encode_planes(y_ok, cb_bad, cr_ok),
+            .InvalidPlaneSize { plane: 1, got: expected_uv + 4, expected: expected_uv },
+        )
+        assert_err(
+            try enc.encode_planes(y_ok, cb_ok, cr_bad),
+            .InvalidPlaneSize { plane: 2, got: expected_uv - 2, expected: expected_uv },
+        )
+
+        // Valid separate-plane submission still succeeds and finishes cleanly.
+        let ok_res = try enc.encode_planes(y_ok, cb_ok, cr_ok)
+        if ok_res is .Err(_) {
+            enc.release()
+            assert false
+            return
+        }
+        let parsed = enc.finish()?
+        assert parsed.frames.len() == 1
+        assert parsed.frames[0].is_keyframe
+        check_hvcc_frame(parsed.frames[0].hvcc_bytes)
+    }
+}
+
+test "parsed hevc to annex b rejects malformed hvcc framing" {
+    let empty_au = bink2_codec.ParsedHevcStream {
+        vps: [(32u8 << 1), 1],
+        sps: [(33u8 << 1), 1],
+        pps: [(34u8 << 1), 1],
+        frames: [bink2_codec.HevcAccessUnit { is_keyframe: true, hvcc_bytes: [] }],
+    }
+    assert (try parsed_hevc_to_annex_b(empty_au)) is .Err(.InvalidHvccPacket)
+
+    let zero_len_nal = bink2_codec.ParsedHevcStream {
+        vps: [],
+        sps: [],
+        pps: [],
+        frames: [bink2_codec.HevcAccessUnit { is_keyframe: true, hvcc_bytes: [0u8, 0, 0, 0] }],
+    }
+    assert (try parsed_hevc_to_annex_b(zero_len_nal)) is .Err(.InvalidHvccPacket)
+
+    let truncated_nal = bink2_codec.ParsedHevcStream {
+        vps: [],
+        sps: [],
+        pps: [],
+        frames: [bink2_codec.HevcAccessUnit { is_keyframe: true, hvcc_bytes: [0u8, 0, 0, 5, 1, 2] }],
+    }
+    assert (try parsed_hevc_to_annex_b(truncated_nal)) is .Err(.InvalidHvccPacket)
+}
+
+test "transcode bink2 to kb2v skip reasons and end to end" {
+    provide { VideoToolbox } {
+        let base_opts = bink2_codec.HevcTranscodeOptions {
+            max_height: 1080,
+            bitrate_kbps: 800,
+            gop_size: 30,
+            min_input_bytes: 0,
+        }
+
+        // below min_input_bytes
+        let strict_opts = bink2_codec.HevcTranscodeOptions.default()
+        let tiny = make_minimal_kb2h_file(2, 0)
+        assert (transcode_bink2_to_kb2v(tiny, strict_opts)?) is .Skipped("below min_input_bytes")
+
+        // not a Bink file
+        let short: [u8; 8] = [0u8; 8]
+        assert (transcode_bink2_to_kb2v(short, base_opts)?) is .Skipped("not a Bink file")
+
+        // not KB2f..KB2n
+        let .Some(base_hdr) = bink2_codec.Bk2FileHeader.parse(tiny) else { assert false; return }
+        let not_kb2 = bink2_codec.Bk2FileHeader { magic: b"BIKi", ..base_hdr }
+        assert (transcode_bink2_to_kb2v(not_kb2.to_bytes(), base_opts)?) is .Skipped("not KB2f..KB2n")
+
+        // single-frame video
+        let one_frame = bink2_codec.Bk2FileHeader { frames: 1, ..base_hdr }
+        assert (transcode_bink2_to_kb2v(one_frame.to_bytes(), base_opts)?) is .Skipped("single-frame video")
+
+        // has embedded audio tracks
+        let with_audio = bink2_codec.Bk2FileHeader { num_tracks: 1, ..base_hdr }
+        assert (transcode_bink2_to_kb2v(with_audio.to_bytes(), base_opts)?) is .Skipped("has embedded audio tracks")
+
+        // has alpha plane
+        let with_alpha = bink2_codec.Bk2FileHeader { video_flags: 0x0010_0000, ..base_hdr }
+        assert (transcode_bink2_to_kb2v(with_alpha.to_bytes(), base_opts)?) is .Skipped("has alpha plane")
+
+        // has HDR plane
+        let with_hdr = bink2_codec.Bk2FileHeader { video_flags: 0x0000_0004, ..base_hdr }
+        assert (transcode_bink2_to_kb2v(with_hdr.to_bytes(), base_opts)?) is .Skipped("has HDR plane")
+
+        // HEVC output not smaller than tiny 2-frame KB2h
+        assert (transcode_bink2_to_kb2v(tiny, base_opts)?) is .Skipped("HEVC output not smaller than input")
+
+        // Truncated valid-header KB2h fails honestly with Bink2VtError.Codec.
+        let truncated_res = try transcode_bink2_to_kb2v(base_hdr.to_bytes(), base_opts)
+        assert truncated_res is .Err(.Codec(.OffsetTableTruncated))
+
+        // Padded 4-frame KB2h transcodes into a smaller valid KB2v.
+        let padded = make_minimal_kb2h_file(4, 1024)
+        let outcome = transcode_bink2_to_kb2v(padded, base_opts)?
+        match outcome {
+            .Transcoded { bytes, orig_w, orig_h, new_w, new_h, frames } => {
+                assert bytes.len() < padded.len()
+                assert orig_w == 32 && orig_h == 32
+                assert new_w == 32 && new_h == 32
+                assert frames == 4
+                let .Some(out_hdr) = bink2_codec.Bk2FileHeader.parse(bytes) else { assert false; return }
+                assert out_hdr.magic == bink2_codec.KB2V_MAGIC
+                assert out_hdr.frames == 4
+                assert out_hdr.width == 32 && out_hdr.height == 32
+                assert bink2_codec.Kb2vMeta.parse(bytes[0x2C..]).is_some()
+            }
+            .Skipped(_) => assert false
+        }
+    }
+}
