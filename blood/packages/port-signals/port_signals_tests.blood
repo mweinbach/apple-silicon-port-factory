@@ -146,6 +146,29 @@ priv fn test_raise_sig(sig: u64) needs { port_guest_mem.GuestMemSys } {
     let _ = port_guest_mem.GuestMemSys.sig_raise(sig.to_i32())
 }
 
+// `arg`: misaligned address on which to run `atomic_rmw_u64` (Add 1, SeqCst).
+@c_fn("aspf_portsig_test_misaligned_rmw")
+priv fn test_misaligned_rmw(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    let v = port_guest_mem.GuestMemSys.atomic_rmw_u64(addr, 1u32, 1u64, 4u32)
+    let _ = std.u64.black_box(v)
+}
+
+// `arg`: misaligned address on which to run `atomic_cas_u128`.
+@c_fn("aspf_portsig_test_misaligned_cas128")
+priv fn test_misaligned_cas128(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    let lo: u64 = 0u64
+    let hi: u64 = 0u64
+    let r = port_guest_mem.GuestMemSys.atomic_cas_u128(addr, mut lo, mut hi, 1u64, 2u64)
+    let _ = std.i32.black_box(r)
+}
+
+// `arg`: address of `port_static_aot_host_xfer` (called unwired to verify trap).
+@c_fn("aspf_portsig_test_call_host_xfer")
+priv fn test_call_host_xfer(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    let cf = port_guest_mem.CallFrame.zero()
+    port_guest_mem.GuestMemSys.call_plain(addr, mut cf, 0i32)
+}
+
 // `arg`: pointer to `[inner_trap, outer_anchor]`.
 // Enters `inner_trap`, clobbers runtime TLS slots 1, 2, 4, 5, 6, 8, 10, and
 // jumps directly to `outer_anchor` (skipping `with_fault_trap`'s normal exit).
@@ -184,6 +207,9 @@ priv shareable extern service TestSigSyms {
     @c_symbol("aspf_portsig_test_worker") fn worker() -> std.ffi.CFn<fn(u64) -> ()>
     @c_symbol("aspf_portsig_test_push_eh_and_fault") fn push_eh_and_fault() -> std.ffi.CFn<fn(u64) -> ()>
     @c_symbol("aspf_portsig_test_raise_sig") fn raise_sig() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_portsig_test_misaligned_rmw") fn misaligned_rmw() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_portsig_test_misaligned_cas128") fn misaligned_cas128() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_portsig_test_call_host_xfer") fn call_host_xfer() -> std.ffi.CFn<fn(u64) -> ()>
     @c_symbol("aspf_portsig_test_inner_jump_outer") fn inner_jump_outer() -> std.ffi.CFn<fn(u64) -> ()>
     @c_symbol("aspf_portsig_test_outer_wrap_trap") fn outer_wrap_trap() -> std.ffi.CFn<fn(u64) -> ()>
 }
@@ -796,6 +822,59 @@ test "live signal install probes traps consecutive nested and altstack recovery"
         assert !is_installed()
         install()?
         assert is_installed()
+
+        // 11e. Unaligned atomic fault unwind releases held stripe spinlocks
+        //      (both single-stripe and cross-64B-line/cross-page 2-stripe) so
+        //      neither the faulting thread nor another thread deadlocks.
+        let pair = port_guest_mem.vm_alloc(0u64, ps * 2u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = try port_guest_mem.vm_free(pair, ps * 2u64) }
+        port_guest_mem.vm_protect(pair + ps, ps, port_guest_mem.PROT_NONE)?
+        let guard_boundary = pair + ps
+        // Single-stripe fault on the PROT_NONE page (stripe `(pair >> 6) & 63`).
+        let f_s1 = with_fault_trap(trap0, SIG_MASK_MEMORY, TestSigSyms.misaligned_rmw(), guard_boundary + 3u64)?
+        assert f_s1.is_faulted()
+        // Same stripe on the RW first page must not deadlock (same thread + worker).
+        let same_s1 = pair + 3u64
+        port_guest_mem.wr_u64(same_s1, 10u64)?
+        assert port_guest_mem.atomic_fetch_add_u64(same_s1, 5u64, .SeqCst)? == 10u64
+        let wt1 = port_guest_mem.thr_spawn(0u64, false, TestSigSyms.misaligned_rmw(), same_s1)?
+        port_guest_mem.thr_join(wt1)?
+        assert port_guest_mem.rd_u64(same_s1)? == 16u64
+
+        // Two-stripe cross-64B-line & cross-page fault (`guard_boundary - 3` spans
+        // the last 64B line of page 0 and first 64B line of PROT_NONE page 1).
+        let f_s2 = with_fault_trap(trap0, SIG_MASK_MEMORY, TestSigSyms.misaligned_rmw(), guard_boundary - 3u64)?
+        assert f_s2.is_faulted()
+        // Same two stripes inside page 0 (`pair + 4096 - 3` matches mod 64*64 = 4096).
+        let same_s2 = pair + 4093u64
+        port_guest_mem.wr_u64(same_s2, 20u64)?
+        assert port_guest_mem.atomic_fetch_add_u64(same_s2, 7u64, .SeqCst)? == 20u64
+        let wt2 = port_guest_mem.thr_spawn(0u64, false, TestSigSyms.misaligned_rmw(), same_s2)?
+        port_guest_mem.thr_join(wt2)?
+        assert port_guest_mem.rd_u64(same_s2)? == 28u64
+
+        // Two-stripe cross-page `atomic_cas_u128` fault.
+        let f_128 = with_fault_trap(trap0, SIG_MASK_MEMORY, TestSigSyms.misaligned_cas128(), guard_boundary - 5u64)?
+        assert f_128.is_faulted()
+        let wt3 = port_guest_mem.thr_spawn(0u64, false, TestSigSyms.misaligned_rmw(), same_s2)?
+        port_guest_mem.thr_join(wt3)?
+        assert port_guest_mem.rd_u64(same_s2)? == 29u64
+
+        // 11f. Unwired `port_static_aot_host_xfer` traps honestly with SIGTRAP.
+        port_guest_mem.static_aot_set_host_xfer(.None)
+        let hx_out = with_fault_trap(
+            trap0,
+            SIG_MASK_TRAP,
+            TestSigSyms.call_host_xfer(),
+            port_guest_mem.static_aot_host_xfer_addr(),
+        )?
+        match hx_out {
+            .Ok(_) => assert false
+            .Faulted(info) => {
+                assert info.sig == SIGTRAP
+                assert info.ntstatus == EXCEPTION_BREAKPOINT
+            }
+        }
 
         restore()?
         assert !is_installed()

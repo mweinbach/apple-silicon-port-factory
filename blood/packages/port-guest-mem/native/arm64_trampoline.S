@@ -233,6 +233,19 @@ _aspf_asm_call_plain:
     ret
 
 // ---------------------------------------------------------------------------
+// Thin tail-branch JIT/AOT block entry (no frame, 3 instructions)
+//   x0 = code_addr, x1 = cpu_addr -> x0 = block return value.
+//   Callee contract: AAPCS64-clean (x86-jit / x86-jit-ext save/restore x27/x28
+//   and leave x18, x19..x26, x29, x30, and d8..d15 untouched).
+// ---------------------------------------------------------------------------
+.globl _aspf_asm_call_jit
+.p2align 2
+_aspf_asm_call_jit:
+    mov x16, x0
+    mov x0, x1
+    br x16
+
+// ---------------------------------------------------------------------------
 // Inbound bridge trampoline (target VA arrives in x16)
 // ---------------------------------------------------------------------------
 .globl _aspf_asm_bridge_trampoline
@@ -417,5 +430,21 @@ _aspf_asm_caspal128:
     str x0, [x10]
     str x1, [x11]
     ret
+
+// ---------------------------------------------------------------------------
+// Static AOT host-transfer symbol (preserves x0..x7, q0..q7, and x0 return)
+// Tail-dispatches to the handler installed by aspf_static_aot_set_host_xfer;
+// traps honestly when unwired rather than returning fake success.
+// ---------------------------------------------------------------------------
+.globl _port_static_aot_host_xfer
+.p2align 2
+_port_static_aot_host_xfer:
+    adrp x16, _aspf_saot_host_xfer_ptr@PAGE
+    add x16, x16, _aspf_saot_host_xfer_ptr@PAGEOFF
+    ldar x16, [x16]
+    cbz x16, 1f
+    br x16
+1:
+    brk #0xa070
 
 #endif

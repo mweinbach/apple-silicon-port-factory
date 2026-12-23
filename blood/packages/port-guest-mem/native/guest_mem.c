@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -16,19 +17,29 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
-#if !defined(__aarch64__) && !defined(__arm__) && !defined(__x86_64__) && !defined(__i386__)
-#include <sched.h>
-#endif
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #include <dlfcn.h>
 #include <libkern/OSCacheControl.h>
 #include <mach-o/dyld.h>
+#include <mach/mach_init.h>
+#include <mach/mach_port.h>
+#include <mach/task.h>
+#include <mach/task_info.h>
+#include <mach/vm_inherit.h>
+#include <mach/vm_map.h>
+#include <mach/vm_prot.h>
+#include <mach/vm_region.h>
+#include <mach/vm_statistics.h>
+#if TARGET_OS_OSX
+#include <mach/mach_vm.h>
+#endif
+#include <sys/sysctl.h>
 #include <sys/ucontext.h>
 #endif
 
@@ -197,15 +208,60 @@ int32_t aspf_mem_last_errno(void) {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Atomics (aligned C11/CASPAL + striped mutex fallback for misaligned)
+// 2. Atomics (aligned C11/CASPAL + striped spinlock fallback for misaligned)
 // ---------------------------------------------------------------------------
-#define ASPF_STRIPE_COUNT 64u
-#define ASPF_MTX_INIT_1 PTHREAD_MUTEX_INITIALIZER
-#define ASPF_MTX_INIT_4 ASPF_MTX_INIT_1, ASPF_MTX_INIT_1, ASPF_MTX_INIT_1, ASPF_MTX_INIT_1
-#define ASPF_MTX_INIT_16 ASPF_MTX_INIT_4, ASPF_MTX_INIT_4, ASPF_MTX_INIT_4, ASPF_MTX_INIT_4
-#define ASPF_MTX_INIT_64 ASPF_MTX_INIT_16, ASPF_MTX_INIT_16, ASPF_MTX_INIT_16, ASPF_MTX_INIT_16
+static void aspf_cpu_yield(void) {
+#if defined(__aarch64__) || defined(__arm__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ volatile("pause" ::: "memory");
+#else
+    (void)sched_yield();
+#endif
+}
 
-static pthread_mutex_t g_atomic_stripes[ASPF_STRIPE_COUNT] = { ASPF_MTX_INIT_64 };
+#define ASPF_STRIPE_COUNT 64u
+#if defined(__APPLE__) && defined(__aarch64__)
+#define ASPF_STRIPE_ALIGN 128
+#else
+#define ASPF_STRIPE_ALIGN 64
+#endif
+
+struct aspf_atomic_stripe {
+    _Alignas(ASPF_STRIPE_ALIGN) _Atomic uint32_t lock;
+};
+
+struct aspf_held_stripes {
+    uint32_t count;
+    uint32_t indices[2];
+};
+
+static struct aspf_atomic_stripe g_atomic_stripes[ASPF_STRIPE_COUNT];
+static _Thread_local struct aspf_held_stripes g_held_stripes;
+
+static inline void aspf_stripe_lock_one(uint32_t idx, uint32_t slot) {
+    uint32_t spins = 0u;
+    for (;;) {
+        uint32_t expected = 0u;
+        if (atomic_compare_exchange_weak_explicit(
+                &g_atomic_stripes[idx].lock, &expected, 1u,
+                memory_order_acquire, memory_order_relaxed)) {
+            break;
+        }
+        while (atomic_load_explicit(&g_atomic_stripes[idx].lock, memory_order_relaxed) != 0u) {
+            if (spins < 64u) {
+                aspf_cpu_yield();
+                spins++;
+            } else {
+                (void)sched_yield();
+            }
+        }
+    }
+    g_held_stripes.indices[slot] = idx;
+    atomic_signal_fence(memory_order_release);
+    g_held_stripes.count = slot + 1u;
+    atomic_signal_fence(memory_order_seq_cst);
+}
 
 static inline void aspf_stripes_lock(uint64_t addr, size_t size, uint32_t *out_s0, uint32_t *out_s1) {
     uint32_t s0 = (uint32_t)((addr >> 6u) & (ASPF_STRIPE_COUNT - 1u));
@@ -215,19 +271,42 @@ static inline void aspf_stripes_lock(uint64_t addr, size_t size, uint32_t *out_s
         s0 = s1;
         s1 = tmp;
     }
-    pthread_mutex_lock(&g_atomic_stripes[s0]);
+    aspf_stripe_lock_one(s0, 0u);
     if (s1 != s0) {
-        pthread_mutex_lock(&g_atomic_stripes[s1]);
+        aspf_stripe_lock_one(s1, 1u);
     }
     *out_s0 = s0;
     *out_s1 = s1;
 }
 
 static inline void aspf_stripes_unlock(uint32_t s0, uint32_t s1) {
+    atomic_signal_fence(memory_order_seq_cst);
     if (s1 != s0) {
-        pthread_mutex_unlock(&g_atomic_stripes[s1]);
+        g_held_stripes.count = 1u;
+        atomic_signal_fence(memory_order_release);
+        atomic_store_explicit(&g_atomic_stripes[s1].lock, 0u, memory_order_release);
     }
-    pthread_mutex_unlock(&g_atomic_stripes[s0]);
+    g_held_stripes.count = 0u;
+    atomic_signal_fence(memory_order_release);
+    atomic_store_explicit(&g_atomic_stripes[s0].lock, 0u, memory_order_release);
+}
+
+void aspf_mem_release_held_atomic_stripes(void) {
+    uint32_t n = g_held_stripes.count;
+    atomic_signal_fence(memory_order_acquire);
+    if (__builtin_expect(n == 0u, 1)) {
+        return;
+    }
+    if (n > 2u) {
+        n = 2u;
+    }
+    while (n > 0u) {
+        n--;
+        uint32_t idx = g_held_stripes.indices[n] & (ASPF_STRIPE_COUNT - 1u);
+        g_held_stripes.count = n;
+        atomic_signal_fence(memory_order_release);
+        atomic_store_explicit(&g_atomic_stripes[idx].lock, 0u, memory_order_release);
+    }
 }
 
 static inline memory_order aspf_rmw_order(uint32_t order) {
@@ -440,6 +519,57 @@ void aspf_mem_fence(uint32_t order) {
     atomic_thread_fence(aspf_rmw_order(order));
 }
 
+uint16_t aspf_mem_rd_acq_u16(uint64_t addr) {
+    if (__builtin_expect((addr & 1u) == 0u, 1)) {
+        _Atomic uint16_t *p = (_Atomic uint16_t *)(uintptr_t)addr;
+        return atomic_load_explicit(p, memory_order_acquire);
+    }
+    return aspf_mem_atomic_load_u16(addr, ASPF_ORD_ACQUIRE);
+}
+
+uint32_t aspf_mem_rd_acq_u32(uint64_t addr) {
+    if (__builtin_expect((addr & 3u) == 0u, 1)) {
+        _Atomic uint32_t *p = (_Atomic uint32_t *)(uintptr_t)addr;
+        return atomic_load_explicit(p, memory_order_acquire);
+    }
+    return aspf_mem_atomic_load_u32(addr, ASPF_ORD_ACQUIRE);
+}
+
+uint64_t aspf_mem_rd_acq_u64(uint64_t addr) {
+    if (__builtin_expect((addr & 7u) == 0u, 1)) {
+        _Atomic uint64_t *p = (_Atomic uint64_t *)(uintptr_t)addr;
+        return atomic_load_explicit(p, memory_order_acquire);
+    }
+    return aspf_mem_atomic_load_u64(addr, ASPF_ORD_ACQUIRE);
+}
+
+void aspf_mem_wr_rel_u16(uint64_t addr, uint16_t v) {
+    if (__builtin_expect((addr & 1u) == 0u, 1)) {
+        _Atomic uint16_t *p = (_Atomic uint16_t *)(uintptr_t)addr;
+        atomic_store_explicit(p, v, memory_order_release);
+        return;
+    }
+    aspf_mem_atomic_store_u16(addr, v, ASPF_ORD_RELEASE);
+}
+
+void aspf_mem_wr_rel_u32(uint64_t addr, uint32_t v) {
+    if (__builtin_expect((addr & 3u) == 0u, 1)) {
+        _Atomic uint32_t *p = (_Atomic uint32_t *)(uintptr_t)addr;
+        atomic_store_explicit(p, v, memory_order_release);
+        return;
+    }
+    aspf_mem_atomic_store_u32(addr, v, ASPF_ORD_RELEASE);
+}
+
+void aspf_mem_wr_rel_u64(uint64_t addr, uint64_t v) {
+    if (__builtin_expect((addr & 7u) == 0u, 1)) {
+        _Atomic uint64_t *p = (_Atomic uint64_t *)(uintptr_t)addr;
+        atomic_store_explicit(p, v, memory_order_release);
+        return;
+    }
+    aspf_mem_atomic_store_u64(addr, v, ASPF_ORD_RELEASE);
+}
+
 // ---------------------------------------------------------------------------
 // 3. Executable memory (MAP_JIT / W^X / icache) & VM helpers
 // ---------------------------------------------------------------------------
@@ -560,6 +690,327 @@ int32_t aspf_mem_vm_protect(uint64_t addr, uint64_t len, uint32_t prot) {
         return -errno;
     }
     return 0;
+}
+
+#if defined(__APPLE__)
+static int aspf_prot_to_vm_prot(uint32_t prot, vm_prot_t *out) {
+    if ((prot & ~7u) != 0u) {
+        return -EINVAL;
+    }
+    vm_prot_t p = VM_PROT_NONE;
+    if (prot & ASPF_PROT_READ)  p |= VM_PROT_READ;
+    if (prot & ASPF_PROT_WRITE) p |= VM_PROT_WRITE;
+    if (prot & ASPF_PROT_EXEC)  p |= VM_PROT_EXECUTE;
+    *out = p;
+    return 0;
+}
+
+static int32_t aspf_kr_to_errno(kern_return_t kr) {
+    switch (kr) {
+        case KERN_SUCCESS:            return 0;
+        case KERN_INVALID_ADDRESS:    return EFAULT;
+        case KERN_PROTECTION_FAILURE: return EACCES;
+        case KERN_NO_SPACE:           return ENOMEM;
+        case KERN_RESOURCE_SHORTAGE:  return ENOMEM;
+        case KERN_INVALID_ARGUMENT:   return EINVAL;
+        case KERN_MEMORY_FAILURE:     return EFAULT;
+        case KERN_MEMORY_ERROR:       return EIO;
+        default:                      return EINVAL;
+    }
+}
+
+static int aspf_align_up_u64(uint64_t v, uint64_t align, uint64_t *out) {
+    uint64_t mask = align - 1u;
+    if (v > UINT64_MAX - mask) {
+        return 0;
+    }
+    *out = (v + mask) & ~mask;
+    return 1;
+}
+#endif
+
+int32_t aspf_mem_vm_protect_max(uint64_t addr, uint64_t len, uint32_t cur_prot, uint32_t max_prot) {
+    if (addr == 0 || len == 0 || len > UINT64_MAX - addr) {
+        return -EINVAL;
+    }
+    if ((cur_prot & ~7u) != 0u || (max_prot & ~7u) != 0u || (cur_prot & ~max_prot) != 0u) {
+        return -EINVAL;
+    }
+#if defined(__APPLE__)
+    vm_prot_t vcur = VM_PROT_NONE;
+    vm_prot_t vmax = VM_PROT_NONE;
+    (void)aspf_prot_to_vm_prot(cur_prot, &vcur);
+    (void)aspf_prot_to_vm_prot(max_prot, &vmax);
+    vm_map_t task = mach_task_self();
+#if TARGET_OS_OSX
+    kern_return_t kr = mach_vm_protect(task, (mach_vm_address_t)addr, (mach_vm_size_t)len, TRUE, vmax);
+    if (kr != KERN_SUCCESS) {
+        return -aspf_kr_to_errno(kr);
+    }
+    kr = mach_vm_protect(task, (mach_vm_address_t)addr, (mach_vm_size_t)len, FALSE, vcur);
+    if (kr != KERN_SUCCESS) {
+        return -aspf_kr_to_errno(kr);
+    }
+#else
+    kern_return_t kr = vm_protect(task, (vm_address_t)addr, (vm_size_t)len, TRUE, vmax);
+    if (kr != KERN_SUCCESS) {
+        return -aspf_kr_to_errno(kr);
+    }
+    kr = vm_protect(task, (vm_address_t)addr, (vm_size_t)len, FALSE, vcur);
+    if (kr != KERN_SUCCESS) {
+        return -aspf_kr_to_errno(kr);
+    }
+#endif
+    return 0;
+#else
+    int mcur = PROT_NONE;
+    (void)aspf_prot_to_posix(cur_prot, &mcur);
+    if (mprotect((void *)(uintptr_t)addr, (size_t)len, mcur) != 0) {
+        return -errno;
+    }
+    return 0;
+#endif
+}
+
+uint64_t aspf_mem_vm_find_gap(uint64_t min_addr, uint64_t max_addr, uint64_t len, uint64_t align) {
+    if (len == 0) {
+        errno = EINVAL;
+        return 0;
+    }
+    uint64_t ps = aspf_mem_page_size();
+    uint64_t eff_align = (align == 0) ? ps : align;
+    if ((eff_align & (eff_align - 1u)) != 0u) {
+        errno = EINVAL;
+        return 0;
+    }
+    if (min_addr >= max_addr) {
+        errno = ENOMEM;
+        return 0;
+    }
+#if defined(__APPLE__)
+    vm_map_t task = mach_task_self();
+    uint64_t map_min = (eff_align >= ps) ? eff_align : ps;
+#ifdef MACH_VM_MAX_ADDRESS
+    uint64_t map_max = (uint64_t)MACH_VM_MAX_ADDRESS;
+#else
+    uint64_t map_max = UINT64_MAX;
+#endif
+#ifdef TASK_VM_INFO_REV2_COUNT
+    task_vm_info_data_t vm_info;
+    memset(&vm_info, 0, sizeof(vm_info));
+    mach_msg_type_number_t vm_cnt = TASK_VM_INFO_COUNT;
+    if (task_info(task, TASK_VM_INFO, (task_info_t)&vm_info, &vm_cnt) == KERN_SUCCESS &&
+        vm_cnt >= TASK_VM_INFO_REV2_COUNT) {
+        if ((uint64_t)vm_info.min_address > map_min) {
+            map_min = (uint64_t)vm_info.min_address;
+        }
+        if (vm_info.max_address != 0 && (uint64_t)vm_info.max_address < map_max) {
+            map_max = (uint64_t)vm_info.max_address;
+        }
+    }
+#endif
+    if (max_addr > map_max) {
+        max_addr = map_max;
+    }
+    uint64_t cursor = (min_addr < map_min) ? map_min : min_addr;
+    if (!aspf_align_up_u64(cursor, eff_align, &cursor)) {
+        errno = ENOMEM;
+        return 0;
+    }
+    while (cursor < max_addr && len <= max_addr - cursor) {
+        struct vm_region_basic_info_64 info;
+        memset(&info, 0, sizeof(info));
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        uint64_t reg_addr_u64 = 0;
+        uint64_t reg_size_u64 = 0;
+#if TARGET_OS_OSX
+        mach_vm_address_t reg_addr = (mach_vm_address_t)cursor;
+        mach_vm_size_t reg_size = 0;
+        kern_return_t kr = mach_vm_region(
+            task, &reg_addr, &reg_size, VM_REGION_BASIC_INFO_64,
+            (vm_region_info_t)&info, &count, &obj
+        );
+        reg_addr_u64 = (uint64_t)reg_addr;
+        reg_size_u64 = (uint64_t)reg_size;
+#else
+        vm_address_t reg_addr = (vm_address_t)cursor;
+        vm_size_t reg_size = 0;
+        kern_return_t kr = vm_region_64(
+            task, &reg_addr, &reg_size, VM_REGION_BASIC_INFO_64,
+            (vm_region_info_t)&info, &count, &obj
+        );
+        reg_addr_u64 = (uint64_t)reg_addr;
+        reg_size_u64 = (uint64_t)reg_size;
+#endif
+        if (obj != MACH_PORT_NULL) {
+            (void)mach_port_deallocate(task, obj);
+        }
+        if (kr == KERN_INVALID_ADDRESS) {
+            return cursor;
+        }
+        if (kr != KERN_SUCCESS) {
+            errno = aspf_kr_to_errno(kr);
+            return 0;
+        }
+        if (reg_addr_u64 >= cursor && reg_addr_u64 - cursor >= len) {
+            return cursor;
+        }
+        if (reg_size_u64 == 0 || reg_addr_u64 > UINT64_MAX - reg_size_u64) {
+            errno = ENOMEM;
+            return 0;
+        }
+        uint64_t reg_end = reg_addr_u64 + reg_size_u64;
+        if (reg_end <= cursor) {
+            errno = ENOMEM;
+            return 0;
+        }
+        if (!aspf_align_up_u64(reg_end, eff_align, &cursor)) {
+            errno = ENOMEM;
+            return 0;
+        }
+    }
+    errno = ENOMEM;
+    return 0;
+#else
+    (void)min_addr;
+    (void)max_addr;
+    (void)len;
+    (void)eff_align;
+    errno = ENOSYS;
+    return 0;
+#endif
+}
+
+uint64_t aspf_mem_vm_remap_alias(uint64_t src_addr, uint64_t len, uint64_t dst_hint, uint32_t prot) {
+    if (src_addr == 0 || len == 0 || len > UINT64_MAX - src_addr) {
+        errno = EINVAL;
+        return 0;
+    }
+    uint64_t ps = aspf_mem_page_size();
+    uint64_t pmask = ps - 1u;
+    if ((src_addr & pmask) != 0u || (len & pmask) != 0u || (dst_hint & pmask) != 0u) {
+        errno = EINVAL;
+        return 0;
+    }
+#if defined(__APPLE__)
+    vm_prot_t want_prot = VM_PROT_NONE;
+    if (aspf_prot_to_vm_prot(prot, &want_prot) != 0) {
+        errno = EINVAL;
+        return 0;
+    }
+    vm_map_t task = mach_task_self();
+    vm_prot_t cur_prot = VM_PROT_NONE;
+    vm_prot_t max_prot = VM_PROT_NONE;
+    kern_return_t kr;
+#if TARGET_OS_OSX
+    mach_vm_address_t target = 0;
+    if (dst_hint != 0u) {
+        target = (mach_vm_address_t)dst_hint;
+        kr = mach_vm_remap(
+            task, &target, (mach_vm_size_t)len, 0,
+            VM_FLAGS_FIXED,
+            task, (mach_vm_address_t)src_addr,
+            FALSE,
+            &cur_prot, &max_prot,
+            VM_INHERIT_NONE
+        );
+        if (kr == KERN_NO_SPACE || kr == KERN_INVALID_ADDRESS) {
+            target = 0;
+            kr = mach_vm_remap(
+                task, &target, (mach_vm_size_t)len, 0,
+                VM_FLAGS_ANYWHERE,
+                task, (mach_vm_address_t)src_addr,
+                FALSE,
+                &cur_prot, &max_prot,
+                VM_INHERIT_NONE
+            );
+        }
+    } else {
+        kr = mach_vm_remap(
+            task, &target, (mach_vm_size_t)len, 0,
+            VM_FLAGS_ANYWHERE,
+            task, (mach_vm_address_t)src_addr,
+            FALSE,
+            &cur_prot, &max_prot,
+            VM_INHERIT_NONE
+        );
+    }
+    if (kr != KERN_SUCCESS) {
+        errno = aspf_kr_to_errno(kr);
+        return 0;
+    }
+    if (target == 0) {
+        (void)mach_vm_deallocate(task, target, (mach_vm_size_t)len);
+        errno = ENOMEM;
+        return 0;
+    }
+    if (cur_prot != want_prot) {
+        kr = mach_vm_protect(task, target, (mach_vm_size_t)len, FALSE, want_prot);
+        if (kr != KERN_SUCCESS) {
+            (void)mach_vm_deallocate(task, target, (mach_vm_size_t)len);
+            errno = aspf_kr_to_errno(kr);
+            return 0;
+        }
+    }
+    return (uint64_t)target;
+#else
+    vm_address_t target = 0;
+    if (dst_hint != 0u) {
+        target = (vm_address_t)dst_hint;
+        kr = vm_remap(
+            task, &target, (vm_size_t)len, 0,
+            VM_FLAGS_FIXED,
+            task, (vm_address_t)src_addr,
+            FALSE,
+            &cur_prot, &max_prot,
+            VM_INHERIT_NONE
+        );
+        if (kr == KERN_NO_SPACE || kr == KERN_INVALID_ADDRESS) {
+            target = 0;
+            kr = vm_remap(
+                task, &target, (vm_size_t)len, 0,
+                VM_FLAGS_ANYWHERE,
+                task, (vm_address_t)src_addr,
+                FALSE,
+                &cur_prot, &max_prot,
+                VM_INHERIT_NONE
+            );
+        }
+    } else {
+        kr = vm_remap(
+            task, &target, (vm_size_t)len, 0,
+            VM_FLAGS_ANYWHERE,
+            task, (vm_address_t)src_addr,
+            FALSE,
+            &cur_prot, &max_prot,
+            VM_INHERIT_NONE
+        );
+    }
+    if (kr != KERN_SUCCESS) {
+        errno = aspf_kr_to_errno(kr);
+        return 0;
+    }
+    if (target == 0) {
+        (void)vm_deallocate(task, target, (vm_size_t)len);
+        errno = ENOMEM;
+        return 0;
+    }
+    if (cur_prot != want_prot) {
+        kr = vm_protect(task, target, (vm_size_t)len, FALSE, want_prot);
+        if (kr != KERN_SUCCESS) {
+            (void)vm_deallocate(task, target, (vm_size_t)len);
+            errno = aspf_kr_to_errno(kr);
+            return 0;
+        }
+    }
+    return (uint64_t)target;
+#endif
+#else
+    (void)prot;
+    errno = ENOSYS;
+    return 0;
+#endif
 }
 
 int32_t aspf_mem_vm_free(uint64_t addr, uint64_t len) {
@@ -700,6 +1151,106 @@ int32_t aspf_mem_vm_flush(uint64_t addr, uint64_t len) {
         return -errno;
     }
     return 0;
+}
+
+int32_t aspf_mem_map_file_ro_nofollow(
+    const uint8_t *path, uint64_t path_len, uint64_t max_bytes,
+    uint64_t *out_addr, uint64_t *out_len
+) {
+    if (out_addr == NULL || out_len == NULL) {
+        return -EINVAL;
+    }
+    *out_addr = 0;
+    *out_len = 0;
+    if (path == NULL || path_len == 0) {
+        return -EINVAL;
+    }
+    char buf[4096];
+    if (path_len >= sizeof(buf)) {
+        return -ENAMETOOLONG;
+    }
+    if (memchr(path, '\0', (size_t)path_len) != NULL) {
+        return -EINVAL;
+    }
+    memcpy(buf, path, (size_t)path_len);
+    buf[path_len] = '\0';
+
+    int fd = open(buf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return -errno;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int err = errno;
+        (void)close(fd);
+        return -err;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        int err = S_ISDIR(st.st_mode) ? EISDIR : EINVAL;
+        (void)close(fd);
+        return -err;
+    }
+    if (st.st_size < 0) {
+        (void)close(fd);
+        return -EIO;
+    }
+    uint64_t fsz = (uint64_t)st.st_size;
+    if (fsz > max_bytes || fsz > (uint64_t)SIZE_MAX) {
+        (void)close(fd);
+        return -EFBIG;
+    }
+    if (fsz == 0u) {
+        (void)close(fd);
+        return 0;
+    }
+    void *p = mmap(NULL, (size_t)fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+    int map_err = errno;
+    (void)close(fd);
+    if (p == MAP_FAILED) {
+        return -map_err;
+    }
+    if (fsz >= 65536u) {
+#if defined(MADV_WILLNEED)
+        (void)madvise(p, (size_t)fsz, MADV_WILLNEED);
+#elif defined(POSIX_MADV_WILLNEED)
+        (void)posix_madvise(p, (size_t)fsz, POSIX_MADV_WILLNEED);
+#endif
+    }
+    *out_addr = (uint64_t)(uintptr_t)p;
+    *out_len = fsz;
+    return 0;
+}
+
+int32_t aspf_mem_unmap_file(uint64_t addr, uint64_t len) {
+    if (len == 0u) {
+        return (addr == 0u) ? 0 : -EINVAL;
+    }
+    if (addr == 0u) {
+        return -EINVAL;
+    }
+    if (munmap((void *)(uintptr_t)addr, (size_t)len) != 0) {
+        return -errno;
+    }
+    return 0;
+}
+
+int32_t aspf_file_flock(int32_t fd, int32_t op) {
+    if (fd < 0) {
+        return -EBADF;
+    }
+    int fl_op = 0;
+    switch (op) {
+        case ASPF_FLOCK_UN:    fl_op = LOCK_UN; break;
+        case ASPF_FLOCK_EX:    fl_op = LOCK_EX; break;
+        case ASPF_FLOCK_EX_NB: fl_op = LOCK_EX | LOCK_NB; break;
+        case ASPF_FLOCK_SH:    fl_op = LOCK_SH; break;
+        default:               return -EINVAL;
+    }
+    int rc;
+    do {
+        rc = flock((int)fd, fl_op);
+    } while (rc != 0 && errno == EINTR);
+    return (rc == 0) ? 0 : -errno;
 }
 
 // ---------------------------------------------------------------------------
@@ -989,6 +1540,15 @@ void     aspf_asm_call_fenced(uint64_t host_fn, aspf_call_frame_t *frame) { (voi
 void     aspf_asm_call_plain(uint64_t host_fn, aspf_call_frame_t *frame, int32_t with_stack) {
     (void)host_fn; (void)frame; (void)with_stack; abort();
 }
+uint64_t aspf_asm_call_jit(uint64_t code_addr, uint64_t cpu_addr) {
+    if (code_addr == 0u) {
+        abort();
+    }
+    uint64_t (*fn)(uint64_t) = NULL;
+    uintptr_t raw = (uintptr_t)code_addr;
+    memcpy(&fn, &raw, sizeof(fn));
+    return fn(cpu_addr);
+}
 uint64_t aspf_asm_bridge_trampoline_addr(void) { return 0; }
 void     aspf_asm_capture_nv(uint64_t out_nv[10], uint64_t out_fls[3]) {
     if (out_nv != NULL) memset(out_nv, 0, 10u * sizeof(uint64_t));
@@ -1024,6 +1584,40 @@ void aspf_asm_call_plain_out2(
     if (out1 != NULL) {
         *out1 = buf[1];
     }
+}
+
+static _Atomic uint32_t g_cpu_features = 0;
+static _Atomic uint32_t g_cpu_features_inited = 0;
+static pthread_once_t   g_cpu_features_once = PTHREAD_ONCE_INIT;
+
+#if defined(__APPLE__) && defined(__aarch64__)
+static int aspf_sysctl_flag(const char *name) {
+    uint32_t val = 0;
+    size_t sz = sizeof(val);
+    return (sysctlbyname(name, &val, &sz, NULL, 0) == 0 && sz == sizeof(val) && val != 0u) ? 1 : 0;
+}
+#endif
+
+static void aspf_cpu_features_probe_once(void) {
+    uint32_t bits = 0u;
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (aspf_sysctl_flag("hw.optional.arm.FEAT_AFP"))    bits |= ASPF_CPU_FEAT_AFP;
+    if (aspf_sysctl_flag("hw.optional.arm.FEAT_ECV"))    bits |= ASPF_CPU_FEAT_ECV;
+    if (aspf_sysctl_flag("hw.optional.arm.FEAT_LSE2"))   bits |= ASPF_CPU_FEAT_LSE2;
+    if (aspf_sysctl_flag("hw.optional.arm.FEAT_LRCPC2")) bits |= ASPF_CPU_FEAT_LRCPC2;
+    if (aspf_sysctl_flag("hw.optional.arm.FEAT_SHA256")) bits |= ASPF_CPU_FEAT_SHA256;
+    if (aspf_sysctl_flag("hw.optional.arm.FEAT_AES"))    bits |= ASPF_CPU_FEAT_AES;
+    if (aspf_sysctl_flag("hw.optional.arm.FEAT_CRC32"))  bits |= ASPF_CPU_FEAT_CRC32;
+#endif
+    atomic_store_explicit(&g_cpu_features, bits, memory_order_release);
+    atomic_store_explicit(&g_cpu_features_inited, 1u, memory_order_release);
+}
+
+uint32_t aspf_cpu_features(void) {
+    if (__builtin_expect(atomic_load_explicit(&g_cpu_features_inited, memory_order_acquire) == 0u, 0)) {
+        (void)pthread_once(&g_cpu_features_once, aspf_cpu_features_probe_once);
+    }
+    return atomic_load_explicit(&g_cpu_features, memory_order_relaxed);
 }
 
 // ---------------------------------------------------------------------------
@@ -1086,16 +1680,6 @@ static struct sigaction      g_sig_prev[ASPF_MAX_SIG];
 //   0 = empty (unlocked), 1 = installed & g_sig_prev[sig] valid (unlocked),
 //   2 = locked by an in-flight install/restore on this signal.
 static _Atomic uint32_t      g_sig_state[ASPF_MAX_SIG];
-
-static void aspf_cpu_yield(void) {
-#if defined(__aarch64__) || defined(__arm__)
-    __asm__ volatile("yield" ::: "memory");
-#elif defined(__x86_64__) || defined(__i386__)
-    __asm__ volatile("pause" ::: "memory");
-#else
-    (void)sched_yield();
-#endif
-}
 
 // Block all catchable signals while holding a per-signal atomic slot lock so an
 // async signal on the same thread cannot re-enter `aspf_sig_restore_async` and
@@ -1423,11 +2007,33 @@ int32_t aspf_sig_raise(int32_t sig) {
 // ---------------------------------------------------------------------------
 // 8. Static AOT module descriptor registry
 // ---------------------------------------------------------------------------
-enum { ASPF_STATIC_AOT_MAX = 512 };
+enum { ASPF_STATIC_AOT_INLINE_CAP = 512 };
 
 static pthread_mutex_t g_saot_mu = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t        g_saot_descs[ASPF_STATIC_AOT_MAX];
+static uint64_t        g_saot_inline[ASPF_STATIC_AOT_INLINE_CAP];
+static uint64_t       *g_saot_heap = NULL;
+static uint32_t        g_saot_cap = ASPF_STATIC_AOT_INLINE_CAP;
 static uint32_t        g_saot_count = 0;
+
+__attribute__((visibility("hidden"))) _Atomic uintptr_t aspf_saot_host_xfer_ptr = 0;
+
+#if !(defined(__aarch64__) && defined(__APPLE__))
+__attribute__((visibility("default"), used))
+void port_static_aot_host_xfer(void) {
+    uintptr_t raw = atomic_load_explicit(&aspf_saot_host_xfer_ptr, memory_order_acquire);
+    if (raw == 0u) {
+        fputs("aspf: port_static_aot_host_xfer called before handler was installed\n", stderr);
+        abort();
+    }
+    void (*fn)(void) = NULL;
+    memcpy(&fn, &raw, sizeof(fn));
+    fn();
+}
+#endif
+
+static inline uint64_t *aspf_saot_buf(void) {
+    return (g_saot_heap != NULL) ? g_saot_heap : g_saot_inline;
+}
 
 __attribute__((visibility("default"), used))
 void port_static_aot_register_desc(const void *desc) {
@@ -1436,23 +2042,67 @@ void port_static_aot_register_desc(const void *desc) {
     }
     uint64_t addr = (uint64_t)(uintptr_t)desc;
     pthread_mutex_lock(&g_saot_mu);
+    uint64_t *buf = aspf_saot_buf();
     int dup = 0;
     for (uint32_t i = 0; i < g_saot_count; ++i) {
-        if (g_saot_descs[i] == addr) {
+        if (buf[i] == addr) {
             dup = 1;
             break;
         }
     }
-    if (!dup && g_saot_count < ASPF_STATIC_AOT_MAX) {
-        g_saot_descs[g_saot_count++] = addr;
+    if (!dup) {
+        if (g_saot_count == g_saot_cap) {
+            if (g_saot_cap > UINT32_MAX / 2u) {
+                pthread_mutex_unlock(&g_saot_mu);
+                fputs("aspf: static AOT descriptor registry capacity overflow\n", stderr);
+                abort();
+            }
+            uint32_t new_cap = g_saot_cap * 2u;
+            if ((size_t)new_cap > SIZE_MAX / sizeof(uint64_t)) {
+                pthread_mutex_unlock(&g_saot_mu);
+                fputs("aspf: static AOT descriptor registry size overflow\n", stderr);
+                abort();
+            }
+            uint64_t *nb = NULL;
+            if (g_saot_heap == NULL) {
+                nb = (uint64_t *)malloc((size_t)new_cap * sizeof(uint64_t));
+                if (nb != NULL) {
+                    memcpy(nb, g_saot_inline, (size_t)g_saot_count * sizeof(uint64_t));
+                }
+            } else {
+                nb = (uint64_t *)realloc(g_saot_heap, (size_t)new_cap * sizeof(uint64_t));
+            }
+            if (nb == NULL) {
+                pthread_mutex_unlock(&g_saot_mu);
+                fputs("aspf: out of memory growing static AOT descriptor registry\n", stderr);
+                abort();
+            }
+            g_saot_heap = nb;
+            g_saot_cap = new_cap;
+            buf = nb;
+        }
+        buf[g_saot_count++] = addr;
     }
     pthread_mutex_unlock(&g_saot_mu);
 }
 
 static void (*volatile g_saot_keep_register)(const void *) = port_static_aot_register_desc;
+static void (*volatile g_saot_keep_host_xfer)(void) = port_static_aot_host_xfer;
+
+void aspf_static_aot_set_host_xfer(aspf_static_aot_host_xfer_fn fn) {
+    (void)g_saot_keep_host_xfer;
+    atomic_store_explicit(&aspf_saot_host_xfer_ptr, (uintptr_t)fn, memory_order_release);
+}
+
+__attribute__((visibility("default"), used))
+uint64_t port_static_aot_host_xfer_addr(void) {
+    void (*fn)(void) = g_saot_keep_host_xfer;
+    return (uint64_t)(uintptr_t)fn;
+}
 
 uint32_t aspf_static_aot_count(void) {
     (void)g_saot_keep_register;
+    (void)g_saot_keep_host_xfer;
     pthread_mutex_lock(&g_saot_mu);
     uint32_t n = g_saot_count;
     pthread_mutex_unlock(&g_saot_mu);
@@ -1461,13 +2111,14 @@ uint32_t aspf_static_aot_count(void) {
 
 uint64_t aspf_static_aot_get(uint32_t idx) {
     pthread_mutex_lock(&g_saot_mu);
-    uint64_t v = (idx < g_saot_count) ? g_saot_descs[idx] : 0u;
+    uint64_t v = (idx < g_saot_count) ? aspf_saot_buf()[idx] : 0u;
     pthread_mutex_unlock(&g_saot_mu);
     return v;
 }
 
 int32_t aspf_static_aot_dlopen(const uint8_t *path, uint64_t path_len) {
     (void)g_saot_keep_register;
+    (void)g_saot_keep_host_xfer;
 #if defined(__APPLE__)
     char buf[4096];
     if (path == NULL || path_len == 0 || path_len >= sizeof(buf)) {

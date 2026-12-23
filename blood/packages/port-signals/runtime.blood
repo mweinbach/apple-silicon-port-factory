@@ -731,6 +731,12 @@ priv fn with_fault_trap_raw(
         }
     }
 
+    // Release any misaligned-atomic stripe spinlocks still held by this thread
+    // if `anchor_jump` unwound out of a faulting guest-memory access.
+    if landed != 0u64 {
+        port_guest_mem.release_held_atomic_stripes()
+    }
+
     // Always restore `TLS_SLOT_SIG_TRAP` and clear `armed` on exit (both normal
     // return and caught-fault landing, where the handler set slot 12 to 0).
     port_guest_mem.GuestMemSys.atomic_store_u32(trap_addr + TRAP_OFF_ARMED, 0u32, ORD_RELEASE)

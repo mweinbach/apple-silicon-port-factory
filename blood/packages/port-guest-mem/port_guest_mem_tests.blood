@@ -7,6 +7,16 @@ priv fn assert_err<T>(res: Result<T, MemError>, expected: MemError) needs { std.
     }
 }
 
+priv fn assert_os_err<T>(res: Result<T, MemError>) -> i32 needs { std.test.Asserts } {
+    match res {
+        .Err(.Os { code }) => code
+        _ => {
+            assert false
+            0
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Callbacks used by thread, TLS, anchor, call-frame, bridge, and signal tests
 // ---------------------------------------------------------------------------
@@ -88,6 +98,11 @@ priv fn test_bridge_dispatch(raw_pc: u64, frame: std.ffi.MutPtr<CallFrame>, call
     GuestMemSys.wr_u64(base + 0x48, 0xFEED_FACE)
 }
 
+@c_fn("aspf_static_aot_test_host_xfer")
+priv fn test_saot_host_xfer(cpu: u64, target: u64, kind: u64) -> u64 {
+    cpu + target + kind
+}
+
 @c_fn("aspf_sig_test_usr1", signal_safe: true)
 priv fn test_sig_usr1(
     sig: i32,
@@ -133,6 +148,9 @@ priv extern service TestCbSyms {
     @c_symbol("aspf_asm_anchor_enter") fn anchor_enter_sym() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
     @c_symbol("aspf_asm_anchor_jump") fn anchor_jump_sym() -> std.ffi.CFn<fn(u64, u64) -> ()>
     @c_symbol("aspf_asm_call_fenced") fn call_fenced_sym() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("aspf_asm_call_jit") fn call_jit_sym() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("aspf_static_aot_test_host_xfer") fn saot_host_xfer() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("port_static_aot_register_desc") fn saot_register_desc() -> std.ffi.CFn<fn(u64) -> ()>
     @c_symbol("aspf_sig_test_usr1") fn sig_usr1() -> std.ffi.CFn<fn(i32, u64, u32, std.ffi.MutPtr<u64>, std.ffi.MutPtr<u8>, std.ffi.MutPtr<u8>) -> ()>
     @c_symbol("aspf_sig_test_probe") fn sig_probe() -> std.ffi.CFn<fn(i32, u64, u32, std.ffi.MutPtr<u64>, std.ffi.MutPtr<u8>, std.ffi.MutPtr<u8>) -> ()>
 }
@@ -709,5 +727,318 @@ test "guarded probes and signal safe sigaction delivery" {
 
         vm_free(none_page, ps)?
         vm_free(mem, ps)?
+    }
+}
+
+test "fast path acquire release atomics and stripe release noop" {
+    provide { GuestMemSys } {
+        let ps = page_size()
+        let base = vm_alloc(0, ps, PROT_RW, false)?
+        defer { let _ = try vm_free(base, ps) }
+
+        // No-op when no stripes are held on this thread.
+        release_held_atomic_stripes()
+        release_held_atomic_stripes()
+
+        // Naturally-aligned round-trips.
+        wr_rel_u16(base + 2, 0xBEEFu16)?
+        wr_rel_u32(base + 4, 0xCAFE_BABEu32)?
+        wr_rel_u64(base + 8, 0x0123_4567_89AB_CDEFu64)?
+        assert rd_acq_u16(base + 2)? == 0xBEEFu16
+        assert rd_acq_u32(base + 4)? == 0xCAFE_BABEu32
+        assert rd_acq_u64(base + 8)? == 0x0123_4567_89AB_CDEFu64
+
+        // Misaligned & cross-64B-cacheline fallback round-trips.
+        wr_rel_u16(base + 63, 0x4321u16)?
+        wr_rel_u32(base + 126, 0x8765_4321u32)?
+        wr_rel_u64(base + 253, 0xFEDC_BA98_7654_3210u64)?
+        assert rd_acq_u16(base + 63)? == 0x4321u16
+        assert rd_acq_u32(base + 126)? == 0x8765_4321u32
+        assert rd_acq_u64(base + 253)? == 0xFEDC_BA98_7654_3210u64
+
+        assert_err(try rd_acq_u16(0), .NullAddress)
+        assert_err(try rd_acq_u32(0), .NullAddress)
+        assert_err(try rd_acq_u64(0), .NullAddress)
+        assert_err(try wr_rel_u16(0, 1), .NullAddress)
+        assert_err(try wr_rel_u32(0, 1), .NullAddress)
+        assert_err(try wr_rel_u64(0, 1), .NullAddress)
+    }
+}
+
+test "vm protect max find gap and remap alias" {
+    provide { GuestMemSys } {
+        let ps = page_size()
+
+        // vm_protect_max: lowering cur below max allows raising cur back up;
+        // lowering max to READ permanently caps subsequent vm_protect / alias.
+        let p = vm_alloc(0, ps, PROT_RW, false)?
+        defer { let _ = try vm_free(p, ps) }
+        wr_u64(p, 0x1122_3344_5566_7788u64)?
+        vm_protect_max(p, ps, PROT_READ, PROT_RW)?
+        assert rd_u64(p)? == 0x1122_3344_5566_7788u64
+        vm_protect(p, ps, PROT_RW)?
+        wr_u64(p, 0x5566_7788_99AA_BBCCu64)?
+
+        vm_protect_max(p, ps, PROT_READ, PROT_READ)?
+        assert assert_os_err(try vm_protect(p, ps, PROT_RW)) == 13
+        assert assert_os_err(try vm_protect_max(p, ps, PROT_RW, PROT_RW)) == 13
+        assert assert_os_err(try vm_remap_alias(p, ps, 0, PROT_RW)) == 13
+        let ro_a = vm_remap_alias(p, ps, 0, PROT_READ)?
+        defer { let _ = try vm_free(ro_a, ps) }
+        assert ro_a != p
+        assert rd_u64(ro_a)? == 0x5566_7788_99AA_BBCCu64
+
+        assert_err(try vm_protect_max(0, ps, PROT_READ, PROT_READ), .NullAddress)
+        assert_err(try vm_protect_max(p, 0, PROT_READ, PROT_READ), .InvalidLength)
+        assert_err(try vm_protect_max(p, ps, PROT_RW, PROT_READ), .InvalidProtection)
+        assert_err(try vm_protect_max(p, ps, 8, 8), .InvalidProtection)
+
+        // vm_find_gap: occupied slab, carved middle hole, alignment, and 4 GiB+ window.
+        let slab = vm_alloc(0, ps * 4, PROT_RW, false)?
+        assert vm_find_gap(slab, slab + (ps * 4), ps, ps)? == 0
+        vm_free(slab + ps, ps * 2)?
+        defer {
+            let _ = try vm_free(slab, ps)
+            let _ = try vm_free(slab + (ps * 3), ps)
+        }
+        let g1 = vm_find_gap(slab, slab + (ps * 4), ps, ps)?
+        assert g1 == slab + ps || g1 == slab + (ps * 2)
+        let g_def = vm_find_gap(slab, slab + (ps * 4), ps, 0)?
+        assert g_def == g1
+        assert vm_find_gap(slab, slab + (ps * 4), ps * 3, ps)? == 0
+        let align2 = ps * 2
+        let g2 = vm_find_gap(slab, slab + (ps * 4), ps, align2)?
+        if g2 != 0 {
+            assert (g2 & (align2 - 1)) == 0
+            assert g2 >= slab + ps && g2 + ps <= slab + (ps * 3)
+        }
+
+        // Large 4 GiB+ window scans: both spanning across XNU's reserved
+        // [0x1_8000_0000, 0x70_0000_0000) carveout and within [0x90_0000_0000, 0xF0_0000_0000).
+        let span: u64 = 0x10_0000u64
+        let cross_lo: u64 = 0x10_0000_0000u64
+        let cross_hi: u64 = 0xF0_0000_0000u64
+        let g_cross = vm_find_gap(cross_lo, cross_hi, span, span)?
+        assert g_cross >= cross_lo && g_cross + span <= cross_hi
+        assert (g_cross & (span - 1)) == 0
+        let win_lo: u64 = 0x90_0000_0000u64
+        let win_hi: u64 = 0x94_0000_0000u64
+        let g_big = vm_find_gap(win_lo, win_hi, span, span)?
+        assert g_big >= win_lo && g_big + span <= win_hi
+        assert (g_big & (span - 1)) == 0
+        assert vm_find_gap(0, 0x1_0000_0000u64, ps, ps)? == 0
+        assert vm_find_gap(win_hi, win_lo, ps, ps)? == 0
+        assert_err(try vm_find_gap(win_lo, win_hi, 0, ps), .InvalidLength)
+        assert_err(try vm_find_gap(win_lo, win_hi, ps, 3), .InvalidArgument)
+
+        // vm_remap_alias: share backing page across PROT_NONE restriction,
+        // occupied dst_hint fallback, and free dst_hint placement.
+        let src = vm_alloc(0, ps, PROT_RW, false)?
+        defer { let _ = try vm_free(src, ps) }
+        wr_u64(src, 0xDEAD_C0DE_0000_0001u64)?
+        vm_protect(src, ps, PROT_NONE)?
+        let rw_alias = vm_remap_alias(src, ps, 0, PROT_RW)?
+        defer { let _ = try vm_free(rw_alias, ps) }
+        assert rw_alias != src
+        assert rd_u64(rw_alias)? == 0xDEAD_C0DE_0000_0001u64
+        wr_u64(rw_alias, 0xBEEF_CAFE_0000_0002u64)?
+        vm_protect(src, ps, PROT_READ)?
+        assert rd_u64(src)? == 0xBEEF_CAFE_0000_0002u64
+
+        // Occupied hint must fall back without overwriting `src`.
+        let fb_alias = vm_remap_alias(src, ps, src, PROT_READ)?
+        defer { let _ = try vm_free(fb_alias, ps) }
+        assert fb_alias != src && fb_alias != rw_alias
+        assert rd_u64(fb_alias)? == 0xBEEF_CAFE_0000_0002u64
+
+        // Free hint (from our carved hole) succeeds and reads shared data.
+        let hint_alias = vm_remap_alias(src, ps, g1, PROT_READ)?
+        defer { let _ = try vm_free(hint_alias, ps) }
+        assert hint_alias != src && rd_u64(hint_alias)? == 0xBEEF_CAFE_0000_0002u64
+
+        assert_err(try vm_remap_alias(0, ps, 0, PROT_READ), .NullAddress)
+        assert_err(try vm_remap_alias(src, 0, 0, PROT_READ), .InvalidLength)
+        assert_err(try vm_remap_alias(src, ps, 0, 8), .InvalidProtection)
+        assert assert_os_err(try vm_remap_alias(src + 1, ps, 0, PROT_READ)) == 22
+        assert assert_os_err(try vm_remap_alias(src, 1, 0, PROT_READ)) == 22
+    }
+}
+
+test "thin call jit entry and cached cpu features" {
+    provide { GuestMemSys, TestCbSyms } {
+        let f0 = cpu_features()
+        let f1 = cpu_features()
+        assert f0 == f1
+        assert (f0 & 0xFFFF_FF80u32) == 0u32
+        let baseline = CPU_FEAT_LSE2 | CPU_FEAT_LRCPC2 | CPU_FEAT_SHA256 | CPU_FEAT_AES | CPU_FEAT_CRC32
+        assert (f0 & baseline) == baseline
+
+        let ps = page_size()
+        let code = jit_alloc(ps)?
+        let scratch = vm_alloc(0, ps, PROT_RW, false)?
+        defer {
+            let _ = try jit_free(code, ps)
+            let _ = try vm_free(scratch, ps)
+        }
+
+        // Emit x86-jit-ABI block: save (x27, x28), x28=x0, x27=[x28]+5, [x28]=x27, x0=x27, restore, ret.
+        jit_write_protect(false)
+        wr_u32(code + 0, 0xA9BF_73FB)?
+        wr_u32(code + 4, 0xAA00_03FC)?
+        wr_u32(code + 8, 0xF940_039B)?
+        wr_u32(code + 12, 0x9100_177B)?
+        wr_u32(code + 16, 0xF900_039B)?
+        wr_u32(code + 20, 0xAA1B_03E0)?
+        wr_u32(code + 24, 0xA8C1_73FB)?
+        wr_u32(code + 28, 0xD65F_03C0)?
+        emit_nv_probe(code + 256)?
+        jit_write_protect(true)
+        jit_icache_invalidate(code, 512)
+        dsb_isb()
+
+        wr_u64(scratch, 37u64)?
+        assert call_jit(code, scratch)? == 42u64
+        assert rd_u64(scratch)? == 42u64
+        assert_err(try call_jit(0, scratch), .NullAddress)
+
+        // Verify call_jit preserves all AAPCS64 callee-saved registers and fp.
+        let out_addr = scratch + 256
+        let pf = CallFrame.zero()
+        pf.gpr[0] = TestCbSyms.call_jit_sym().raw()
+        pf.gpr[1] = code
+        pf.gpr[2] = scratch
+        pf.gpr[3] = 0
+        pf.gpr[4] = out_addr
+        call_plain(code + 256, mut pf, false)?
+        assert pf.gpr[0] == 47u64
+        assert rd_u64(scratch)? == 47u64
+        assert_nv_sentinels(out_addr)?
+    }
+}
+
+test "map file ro nofollow and advisory flock" {
+    provide { GuestMemSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("port_guest_mem_file_")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+
+        // 0-byte file
+        let empty_p = std.path.join(root, "empty.bin")
+        std.sys.Fs.write(empty_p, [])?
+        let em = map_file_ro_nofollow(empty_p, 1024)?
+        assert em.addr == 0 && em.len == 0
+        let em0 = map_file_ro_nofollow(empty_p, 0)?
+        assert em0.addr == 0 && em0.len == 0
+        unmap_file(0, 0)?
+        assert_err(try unmap_file(0x1000, 0), .InvalidLength)
+        assert_err(try unmap_file(0, 16), .NullAddress)
+
+        // Small file & max_bytes cap (EFBIG = 27)
+        let small_p = std.path.join(root, "small.bin")
+        std.sys.Fs.write(small_p, [0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8])?
+        assert assert_os_err(try map_file_ro_nofollow(small_p, 5)) == 27
+        let sm = map_file_ro_nofollow(small_p, 6)?
+        defer { let _ = try unmap_file(sm.addr, sm.len) }
+        assert sm.addr != 0 && sm.len == 6
+        assert rd_u8(sm.addr)? == 0x41u8 && rd_u8(sm.addr + 5)? == 0x46u8
+
+        // >= 64 KiB file (exercises MADV_WILLNEED path)
+        let big_p = std.path.join(root, "big.bin")
+        let big_len: u64 = 70_000
+        let big_data = Vec.zeroed_u8(big_len)
+        big_data[0] = 0x5Au8
+        big_data[big_len - 1] = 0xA5u8
+        std.sys.Fs.write(big_p, big_data)?
+        let bm = map_file_ro_nofollow(big_p, 131_072)?
+        defer { let _ = try unmap_file(bm.addr, bm.len) }
+        assert bm.addr != 0 && bm.len == big_len
+        assert rd_u8(bm.addr)? == 0x5Au8 && rd_u8(bm.addr + big_len - 1)? == 0xA5u8
+
+        // Symlink (O_NOFOLLOW -> ELOOP), directory (EISDIR = 21), missing (ENOENT = 2), embedded NUL
+        let link_p = std.path.join(root, "link.bin")
+        std.sys.Fs.symlink(small_p, link_p)?
+        assert assert_os_err(try map_file_ro_nofollow(link_p, 1024)) > 0
+        assert assert_os_err(try map_file_ro_nofollow(root, 1024)) == 21
+        assert assert_os_err(try map_file_ro_nofollow(std.path.join(root, "missing.bin"), 1024)) == 2
+        assert_err(try map_file_ro_nofollow("", 1024), .InvalidArgument)
+        let nul_path: [u8; 3] = [97u8, 0u8, 98u8]
+        let oa: u64 = 99
+        let ol: u64 = 99
+        assert GuestMemSys.map_file_ro_nofollow(nul_path, 3, 1024, mut oa, mut ol) == -22
+        assert oa == 0 && ol == 0
+
+        // flock across two independent open file descriptions
+        let lock_p = std.path.join(root, "lock.bin")
+        std.sys.Fs.write(lock_p, [0u8])?
+        let fd1 = std.sys.Fs.open(lock_p, .Read)?
+        defer { let _ = try std.sys.Fs.close(move fd1) }
+        let fd2 = std.sys.Fs.open(lock_p, .Read)?
+        defer { let _ = try std.sys.Fs.close(move fd2) }
+        let r1 = fd1.borrow().raw_fd()
+        let r2 = fd2.borrow().raw_fd()
+        file_flock(r1, FLOCK_EX)?
+        assert assert_os_err(try file_flock(r2, FLOCK_EX_NB)) > 0
+        file_flock(r1, FLOCK_UN)?
+        file_flock(r1, FLOCK_SH)?
+        file_flock(r2, FLOCK_SH)?
+        assert assert_os_err(try file_flock(r1, FLOCK_EX_NB)) > 0
+        file_flock(r2, FLOCK_UN)?
+        file_flock(r1, FLOCK_EX_NB)?
+        file_flock(r1, FLOCK_UN)?
+        assert assert_os_err(try file_flock(-1, FLOCK_EX)) == 9
+        assert_err(try file_flock(r1, 99), .InvalidArgument)
+    }
+}
+
+test "static aot registry grows past 512 and host xfer dispatches" {
+    provide { GuestMemSys, TestCbSyms } {
+        let ps = page_size()
+        let slab = vm_alloc(0, ps, PROT_RW, false)?
+        defer { let _ = try vm_free(slab, ps) }
+
+        let reg_fn = TestCbSyms.saot_register_desc().raw()
+        let before = static_aot_count()
+        let cf = CallFrame.zero()
+
+        // NULL is ignored.
+        cf.gpr[0] = 0
+        call_plain(reg_fn, mut cf, false)?
+        assert static_aot_count() == before
+
+        // Register 600 unique entries (exceeds the old 512 cap, triggering heap growth).
+        let n: u32 = 600
+        let i: u32 = 0
+        while i < n {
+            cf.gpr[0] = slab + ((i.to_u64() + 1u64) * 8u64)
+            call_plain(reg_fn, mut cf, false)?
+            i += 1
+        }
+        assert static_aot_count() == before + n
+
+        // Duplicate entries are ignored without growing.
+        cf.gpr[0] = slab + 8u64
+        call_plain(reg_fn, mut cf, false)?
+        cf.gpr[0] = slab + (600u64 * 8u64)
+        call_plain(reg_fn, mut cf, false)?
+        assert static_aot_count() == before + n
+
+        // Verify all 600 descriptors round-trip and out-of-bounds returns 0.
+        assert static_aot_get(before) == slab + 8u64
+        assert static_aot_get(before + 511u32) == slab + (512u64 * 8u64)
+        assert static_aot_get(before + 512u32) == slab + (513u64 * 8u64)
+        assert static_aot_get(before + 599u32) == slab + (600u64 * 8u64)
+        assert static_aot_get(before + n) == 0u64
+
+        // Host transfer symbol address is non-zero and dispatches when wired.
+        let hx_addr = static_aot_host_xfer_addr()
+        assert hx_addr != 0u64
+        static_aot_set_host_xfer(.Some(TestCbSyms.saot_host_xfer()))
+        defer { static_aot_set_host_xfer(.None) }
+        let hf = CallFrame.zero()
+        hf.gpr[0] = 10u64
+        hf.gpr[1] = 20u64
+        hf.gpr[2] = 12u64
+        call_plain(hx_addr, mut hf, false)?
+        assert hf.gpr[0] == 42u64
     }
 }

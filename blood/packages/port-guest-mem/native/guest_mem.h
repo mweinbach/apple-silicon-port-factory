@@ -44,6 +44,23 @@ enum {
     ASPF_GLOBAL_SLOTS   = 64
 };
 
+enum {
+    ASPF_FLOCK_UN    = 0,
+    ASPF_FLOCK_EX    = 1,
+    ASPF_FLOCK_EX_NB = 2,
+    ASPF_FLOCK_SH    = 3
+};
+
+enum {
+    ASPF_CPU_FEAT_AFP    = 1u << 0,
+    ASPF_CPU_FEAT_ECV    = 1u << 1,
+    ASPF_CPU_FEAT_LSE2   = 1u << 2,
+    ASPF_CPU_FEAT_LRCPC2 = 1u << 3,
+    ASPF_CPU_FEAT_SHA256 = 1u << 4,
+    ASPF_CPU_FEAT_AES    = 1u << 5,
+    ASPF_CPU_FEAT_CRC32  = 1u << 6
+};
+
 // ---------------------------------------------------------------------------
 // 1. Unaligned (align 1) raw guest-address reads & writes via memcpy.
 //    Avoids Blood 0.0.19 Ptr.read/MutPtr.write natural-alignment LLVM UB.
@@ -87,9 +104,10 @@ int32_t aspf_mem_last_errno(void);
 //    op for rmw: 0=xchg, 1=add, 2=sub, 3=and, 4=or, 5=xor, 6=umax, 7=umin,
 //    8=smax, 9=smin.
 //    Naturally-aligned addresses use C11 atomics (or CASPAL for u128).
-//    Misaligned addresses fall back to a 64-way cacheline-striped mutex table
-//    (locking both stripes in index order if spanning a 64-byte line) to avoid
-//    C11 alignment UB while serializing concurrent misaligned guest LOCK ops.
+//    Misaligned addresses fall back to a 64-way cacheline-padded atomic
+//    spinlock table (locking both stripes in index order if spanning a 64-byte
+//    line) with _Thread_local held-stripe tracking so non-local fault unwinds
+//    can release held stripes cleanly without deadlocking.
 // ---------------------------------------------------------------------------
 uint8_t  aspf_mem_atomic_load_u8 (uint64_t addr, uint32_t order);
 uint16_t aspf_mem_atomic_load_u16(uint64_t addr, uint32_t order);
@@ -112,12 +130,26 @@ int32_t aspf_mem_atomic_cas_u16(uint64_t addr, uint16_t *expected, uint16_t desi
 int32_t aspf_mem_atomic_cas_u32(uint64_t addr, uint32_t *expected, uint32_t desired, uint32_t ok_ord, uint32_t fail_ord);
 int32_t aspf_mem_atomic_cas_u64(uint64_t addr, uint64_t *expected, uint64_t desired, uint32_t ok_ord, uint32_t fail_ord);
 
-// 128-bit CAS for guest LOCK CMPXCHG16B (16-byte aligned -> CASPAL, else striped mutex).
+// 128-bit CAS for guest LOCK CMPXCHG16B (16-byte aligned -> CASPAL, else striped spinlock).
 int32_t aspf_mem_atomic_cas_u128(
     uint64_t addr, uint64_t *exp_lo, uint64_t *exp_hi,
     uint64_t des_lo, uint64_t des_hi
 );
 void aspf_mem_fence(uint32_t order);
+
+// Fast-path aligned acquire load / release store (skips order switch; falls
+// back to the striped spinlock when `addr` is not naturally aligned).
+uint16_t aspf_mem_rd_acq_u16(uint64_t addr);
+uint32_t aspf_mem_rd_acq_u32(uint64_t addr);
+uint64_t aspf_mem_rd_acq_u64(uint64_t addr);
+void     aspf_mem_wr_rel_u16(uint64_t addr, uint16_t v);
+void     aspf_mem_wr_rel_u32(uint64_t addr, uint32_t v);
+void     aspf_mem_wr_rel_u64(uint64_t addr, uint64_t v);
+
+// Release any misaligned-atomic stripe spinlocks still held by the calling
+// thread after a non-local fault unwind (call in normal context after
+// sigreturn / anchor_jump; no-op when no stripes are held).
+void aspf_mem_release_held_atomic_stripes(void);
 
 // ---------------------------------------------------------------------------
 // 3. Executable memory (MAP_JIT / W^X / icache) & virtual memory helpers.
@@ -134,6 +166,9 @@ void     aspf_jit_icache_invalidate(uint64_t addr, uint64_t len);
 // Non-JIT VM mappings (for guest PE images, stacks, VirtualAlloc).
 uint64_t aspf_mem_vm_alloc(uint64_t hint, uint64_t len, uint32_t prot, int32_t fixed);
 int32_t  aspf_mem_vm_protect(uint64_t addr, uint64_t len, uint32_t prot);
+int32_t  aspf_mem_vm_protect_max(uint64_t addr, uint64_t len, uint32_t cur_prot, uint32_t max_prot);
+uint64_t aspf_mem_vm_find_gap(uint64_t min_addr, uint64_t max_addr, uint64_t len, uint64_t align);
+uint64_t aspf_mem_vm_remap_alias(uint64_t src_addr, uint64_t len, uint64_t dst_hint, uint32_t prot);
 int32_t  aspf_mem_vm_free(uint64_t addr, uint64_t len);
 uint64_t aspf_mem_page_size(void);
 
@@ -145,6 +180,16 @@ int64_t  aspf_mem_fd_size(int32_t fd);
 int32_t  aspf_mem_fd_truncate(int32_t fd, uint64_t size);
 uint64_t aspf_mem_vm_map_fd(int32_t fd, uint64_t offset, uint64_t len, uint32_t prot, uint64_t hint, int32_t fixed, int32_t shared);
 int32_t  aspf_mem_vm_flush(uint64_t addr, uint64_t len);
+
+// Safe read-only bounded file mapping (O_RDONLY | O_NOFOLLOW | O_CLOEXEC,
+// S_ISREG, rejects size > max_bytes, maps 0-byte files as out_addr=0/out_len=0,
+// advises MADV_WILLNEED when >= 64 KiB, closes fd) and advisory file locking.
+int32_t  aspf_mem_map_file_ro_nofollow(
+    const uint8_t *path, uint64_t path_len, uint64_t max_bytes,
+    uint64_t *out_addr, uint64_t *out_len
+);
+int32_t  aspf_mem_unmap_file(uint64_t addr, uint64_t len);
+int32_t  aspf_file_flock(int32_t fd, int32_t op);
 
 // ---------------------------------------------------------------------------
 // 4. Thread-local storage & mutable process-global slots.
@@ -220,6 +265,14 @@ void aspf_asm_call_fenced(uint64_t host_fn, aspf_call_frame_t *frame);
 // Fast leaf call (no callee-saved fence). Copies stack_args iff with_stack != 0.
 void aspf_asm_call_plain(uint64_t host_fn, aspf_call_frame_t *frame, int32_t with_stack);
 
+// Thin 3-instruction tail-branch entry for AAPCS64-clean JIT/AOT blocks
+// (x86-jit / x86-jit-ext save/restore x27/x28, leave x18, x19..x26, x29, x30,
+// and d8..d15 untouched, take cpu_addr in x0, and return u64 in x0).
+uint64_t aspf_asm_call_jit(uint64_t code_addr, uint64_t cpu_addr);
+
+// Probe host ARM64 optional CPU features once (ASPF_CPU_FEAT_* bitmask).
+uint32_t aspf_cpu_features(void);
+
 // Fast leaf call with a zero-initialized 16-byte (2 x u64) stack scratch buffer
 // passed in `frame->gpr[out_gpr]` (when `out_gpr < 8`), copied back to `out0`/`out1`
 // only after `host_fn` returns (so caller-owned state stays untouched on decline/jump).
@@ -273,6 +326,13 @@ uint32_t aspf_static_aot_count(void);
 uint64_t aspf_static_aot_get(uint32_t idx);
 int32_t  aspf_static_aot_dlopen(const uint8_t *path, uint64_t path_len);
 uint64_t aspf_static_aot_exe_path(uint8_t *out_buf, uint64_t cap);
+
+// Static AOT host-transfer symbol (traps honestly with brk #0xa070 / abort
+// until Phase 2D installs a handler via aspf_static_aot_set_host_xfer).
+typedef uint64_t (*aspf_static_aot_host_xfer_fn)(uint64_t cpu, uint64_t target, uint64_t kind);
+void     aspf_static_aot_set_host_xfer(aspf_static_aot_host_xfer_fn fn);
+uint64_t port_static_aot_host_xfer_addr(void);
+void     port_static_aot_host_xfer(void);
 
 #ifdef __cplusplus
 }

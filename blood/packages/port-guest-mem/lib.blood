@@ -33,6 +33,21 @@ pub const SIG_SEGV: i32 = 11
 pub const SIG_USR1: i32 = 30
 pub const SIG_USR2: i32 = 31
 
+/// Advisory `flock` operation selectors for `file_flock`.
+pub const FLOCK_UN: i32 = 0
+pub const FLOCK_EX: i32 = 1
+pub const FLOCK_EX_NB: i32 = 2
+pub const FLOCK_SH: i32 = 3
+
+/// Host ARM64 optional CPU feature bitmask returned by `cpu_features`.
+pub const CPU_FEAT_AFP: u32 = 1u32 << 0
+pub const CPU_FEAT_ECV: u32 = 1u32 << 1
+pub const CPU_FEAT_LSE2: u32 = 1u32 << 2
+pub const CPU_FEAT_LRCPC2: u32 = 1u32 << 3
+pub const CPU_FEAT_SHA256: u32 = 1u32 << 4
+pub const CPU_FEAT_AES: u32 = 1u32 << 5
+pub const CPU_FEAT_CRC32: u32 = 1u32 << 6
+
 /// Errors returned by safe `port_guest_mem` wrapper functions.
 @derive(Copy, Eq, Show)
 pub enum MemError {
@@ -267,6 +282,13 @@ pub shareable extern service GuestMemSys {
     fn atomic_cas_u64(addr: u64, mut expected: u64, desired: u64, ok_ord: u32, fail_ord: u32) -> i32 = "aspf_mem_atomic_cas_u64"
     fn atomic_cas_u128(addr: u64, mut exp_lo: u64, mut exp_hi: u64, des_lo: u64, des_hi: u64) -> i32 = "aspf_mem_atomic_cas_u128"
     fn fence(order: u32) = "aspf_mem_fence"
+    fn rd_acq_u16(addr: u64) -> u16 = "aspf_mem_rd_acq_u16"
+    fn rd_acq_u32(addr: u64) -> u32 = "aspf_mem_rd_acq_u32"
+    fn rd_acq_u64(addr: u64) -> u64 = "aspf_mem_rd_acq_u64"
+    fn wr_rel_u16(addr: u64, v: u16) = "aspf_mem_wr_rel_u16"
+    fn wr_rel_u32(addr: u64, v: u32) = "aspf_mem_wr_rel_u32"
+    fn wr_rel_u64(addr: u64, v: u64) = "aspf_mem_wr_rel_u64"
+    fn release_held_atomic_stripes() = "aspf_mem_release_held_atomic_stripes"
 
     // 3. JIT & VM
     fn jit_alloc(len: u64) -> u64 = "aspf_jit_alloc"
@@ -277,6 +299,9 @@ pub shareable extern service GuestMemSys {
 
     fn vm_alloc(hint: u64, len: u64, prot: u32, fixed: i32) -> u64 = "aspf_mem_vm_alloc"
     fn vm_protect(addr: u64, len: u64, prot: u32) -> i32 = "aspf_mem_vm_protect"
+    fn vm_protect_max(addr: u64, len: u64, cur_prot: u32, max_prot: u32) -> i32 = "aspf_mem_vm_protect_max"
+    fn vm_find_gap(min_addr: u64, max_addr: u64, len: u64, align: u64) -> u64 = "aspf_mem_vm_find_gap"
+    fn vm_remap_alias(src_addr: u64, len: u64, dst_hint: u64, prot: u32) -> u64 = "aspf_mem_vm_remap_alias"
     fn vm_free(addr: u64, len: u64) -> i32 = "aspf_mem_vm_free"
     fn page_size() -> u64 = "aspf_mem_page_size"
     fn shm_create(size: u64) -> i32 = "aspf_mem_shm_create"
@@ -286,6 +311,9 @@ pub shareable extern service GuestMemSys {
     fn fd_truncate(fd: i32, size: u64) -> i32 = "aspf_mem_fd_truncate"
     fn vm_map_fd(fd: i32, offset: u64, len: u64, prot: u32, hint: u64, fixed: i32, shared: i32) -> u64 = "aspf_mem_vm_map_fd"
     fn vm_flush(addr: u64, len: u64) -> i32 = "aspf_mem_vm_flush"
+    fn map_file_ro_nofollow(@ptr path: [u8], path_len: u64, max_bytes: u64, mut out_addr: u64, mut out_len: u64) -> i32 = "aspf_mem_map_file_ro_nofollow"
+    fn unmap_file(addr: u64, len: u64) -> i32 = "aspf_mem_unmap_file"
+    fn file_flock(fd: i32, op: i32) -> i32 = "aspf_file_flock"
 
     // 4. TLS & globals
     fn tls_get(slot: u32) -> u64 = "aspf_tls_get"
@@ -321,6 +349,8 @@ pub shareable extern service GuestMemSys {
     fn call_fenced(host_fn: u64, mut frame: CallFrame) = "aspf_asm_call_fenced"
     fn call_plain(host_fn: u64, mut frame: CallFrame, with_stack: i32) = "aspf_asm_call_plain"
     fn call_plain_out2(host_fn: u64, mut frame: CallFrame, out_gpr: u32, mut out0: u64, mut out1: u64) = "aspf_asm_call_plain_out2"
+    fn call_jit(code_addr: u64, cpu_addr: u64) -> u64 = "aspf_asm_call_jit"
+    fn cpu_features() -> u32 = "aspf_cpu_features"
 
     fn set_bridge_dispatch(fn_ptr: Option<std.ffi.CFn<fn(u64, std.ffi.MutPtr<CallFrame>, u64) -> ()>>) = "aspf_asm_set_bridge_dispatch"
     fn bridge_trampoline_addr() -> u64 = "aspf_asm_bridge_trampoline_addr"
@@ -349,6 +379,8 @@ pub shareable extern service GuestMemSys {
     fn static_aot_get(idx: u32) -> u64 = "aspf_static_aot_get"
     fn static_aot_dlopen(@ptr path: [u8], path_len: u64) -> i32 = "aspf_static_aot_dlopen"
     fn static_aot_exe_path(@ptr mut out_buf: [u8], cap: u64) -> u64 = "aspf_static_aot_exe_path"
+    fn static_aot_set_host_xfer(fn_ptr: Option<std.ffi.CFn<fn(u64, u64, u64) -> u64>>) = "aspf_static_aot_set_host_xfer"
+    fn static_aot_host_xfer_addr() -> u64 = "port_static_aot_host_xfer_addr"
 }
 
 /// Indirect raw function-pointer calls.
@@ -692,6 +724,54 @@ pub fn fence(order: Ordering) needs { GuestMemSys } {
     GuestMemSys.fence(order.to_u32())
 }
 
+/// Fast-path acquire load (skips ordering dispatch; falls back to the striped
+/// spinlock if `addr` is not naturally aligned).
+pub fn rd_acq_u16(addr: u64) -> u16 needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.rd_acq_u16(addr)
+}
+
+/// Fast-path acquire load (skips ordering dispatch; falls back to the striped
+/// spinlock if `addr` is not naturally aligned).
+pub fn rd_acq_u32(addr: u64) -> u32 needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.rd_acq_u32(addr)
+}
+
+/// Fast-path acquire load (skips ordering dispatch; falls back to the striped
+/// spinlock if `addr` is not naturally aligned).
+pub fn rd_acq_u64(addr: u64) -> u64 needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.rd_acq_u64(addr)
+}
+
+/// Fast-path release store (skips ordering dispatch; falls back to the striped
+/// spinlock if `addr` is not naturally aligned).
+pub fn wr_rel_u16(addr: u64, v: u16) needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.wr_rel_u16(addr, v)
+}
+
+/// Fast-path release store (skips ordering dispatch; falls back to the striped
+/// spinlock if `addr` is not naturally aligned).
+pub fn wr_rel_u32(addr: u64, v: u32) needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.wr_rel_u32(addr, v)
+}
+
+/// Fast-path release store (skips ordering dispatch; falls back to the striped
+/// spinlock if `addr` is not naturally aligned).
+pub fn wr_rel_u64(addr: u64, v: u64) needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.wr_rel_u64(addr, v)
+}
+
+/// Release any misaligned-atomic stripe spinlocks still held by the calling
+/// thread after a non-local fault unwind (normal context only; no-op if none).
+pub fn release_held_atomic_stripes() needs { GuestMemSys } {
+    GuestMemSys.release_held_atomic_stripes()
+}
+
 // ---------------------------------------------------------------------------
 // 3. JIT & VM helpers
 // ---------------------------------------------------------------------------
@@ -751,6 +831,42 @@ pub fn vm_protect(addr: u64, len: u64, prot: u32) needs { GuestMemSys } fails { 
     if len == 0 { fail .InvalidLength }
     check_prot(prot)?
     check_rc(GuestMemSys.vm_protect(addr, len, prot))?
+}
+
+/// Set both maximum (`max_prot`) and current (`cur_prot`) VM protections on
+/// `[addr, addr + len)` (on Darwin via `mach_vm_protect` with `set_maximum=1`
+/// then `cur_prot`; on non-Darwin falls back to `mprotect(cur_prot)`).
+pub fn vm_protect_max(addr: u64, len: u64, cur_prot: u32, max_prot: u32) needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    if len == 0 { fail .InvalidLength }
+    check_prot(cur_prot)?
+    check_prot(max_prot)?
+    if (cur_prot & (std.u32.MAX ^ max_prot)) != 0 { fail .InvalidProtection }
+    check_rc(GuestMemSys.vm_protect_max(addr, len, cur_prot, max_prot))?
+}
+
+/// Find the lowest unmapped virtual address in `[min_addr, max_addr)` of at
+/// least `len` bytes aligned to `align` (`0` defaults to `page_size()`), or
+/// `0` if no suitable gap is found.
+pub fn vm_find_gap(min_addr: u64, max_addr: u64, len: u64, align: u64) -> u64 needs { GuestMemSys } fails { MemError } {
+    if len == 0 { fail .InvalidLength }
+    if align != 0 && (align & (align - 1)) != 0 { fail .InvalidArgument }
+    if min_addr >= max_addr { return 0 }
+    GuestMemSys.vm_find_gap(min_addr, max_addr, len, align)
+}
+
+/// Map a shared-backing (`copy = FALSE`) alias of the page-aligned range
+/// `[src_addr, src_addr + len)` with protection `prot`, trying `dst_hint`
+/// without overwriting when non-zero. Free with `vm_free`.
+pub fn vm_remap_alias(src_addr: u64, len: u64, dst_hint: u64, prot: u32) -> u64 needs { GuestMemSys } fails { MemError } {
+    check_addr(src_addr)?
+    if len == 0 { fail .InvalidLength }
+    check_prot(prot)?
+    let p = GuestMemSys.vm_remap_alias(src_addr, len, dst_hint, prot)
+    if p == 0 {
+        fail .Os { code: GuestMemSys.last_errno() }
+    }
+    p
 }
 
 pub fn vm_free(addr: u64, len: u64) needs { GuestMemSys } fails { MemError } {
@@ -833,6 +949,44 @@ pub fn vm_flush(addr: u64, len: u64) needs { GuestMemSys } fails { MemError } {
     check_addr(addr)?
     if len == 0 { fail .InvalidLength }
     check_rc(GuestMemSys.vm_flush(addr, len))?
+}
+
+/// Read-only mapping returned by `map_file_ro_nofollow` (`addr == 0` and
+/// `len == 0` for an empty regular file).
+@derive(Copy, Eq, Show)
+pub struct MappedFile {
+    pub addr: u64
+    pub len: u64
+}
+
+/// Open `path` with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`, verify it is a regular
+/// file no larger than `max_bytes` (strict upper bound), map it `MAP_PRIVATE |
+/// PROT_READ` (advising `MADV_WILLNEED` when `>= 64 KiB`), and close the fd.
+/// Empty files succeed with `MappedFile { addr: 0, len: 0 }`.
+pub fn map_file_ro_nofollow(path: str, max_bytes: u64) -> MappedFile needs { GuestMemSys } fails { MemError } {
+    if path.is_empty() { fail .InvalidArgument }
+    let bytes: [u8] = path
+    let addr: u64 = 0
+    let len: u64 = 0
+    check_rc(GuestMemSys.map_file_ro_nofollow(bytes, bytes.len(), max_bytes, mut addr, mut len))?
+    MappedFile { addr: addr, len: len }
+}
+
+/// Unmap a range returned by `map_file_ro_nofollow` (`(0, 0)` is a no-op).
+pub fn unmap_file(addr: u64, len: u64) needs { GuestMemSys } fails { MemError } {
+    if len == 0 {
+        if addr != 0 { fail .InvalidLength }
+        return
+    }
+    check_addr(addr)?
+    check_rc(GuestMemSys.unmap_file(addr, len))?
+}
+
+/// Apply or release an advisory `flock` lock on `fd` (`FLOCK_UN`, `FLOCK_EX`,
+/// `FLOCK_EX_NB`, or `FLOCK_SH`).
+pub fn file_flock(fd: i32, op: i32) needs { GuestMemSys } fails { MemError } {
+    if op < FLOCK_UN || op > FLOCK_SH { fail .InvalidArgument }
+    check_rc(GuestMemSys.file_flock(fd, op))?
 }
 
 // ---------------------------------------------------------------------------
@@ -966,6 +1120,18 @@ pub fn call_plain(host_fn: u64, mut frame: CallFrame, with_stack: bool) needs { 
     GuestMemSys.call_plain(host_fn, mut frame, if with_stack { 1 } else { 0 })
 }
 
+/// Fast tail-branch call into an AAPCS64-clean JIT/AOT block taking `cpu_addr`
+/// in `x0` and returning `u64` in `x0` (no 240-byte callee-saved fence).
+pub fn call_jit(code_addr: u64, cpu_addr: u64) -> u64 needs { GuestMemSys } fails { MemError } {
+    check_addr(code_addr)?
+    GuestMemSys.call_jit(code_addr, cpu_addr)
+}
+
+/// Return the cached host ARM64 optional CPU feature bitmask (`CPU_FEAT_*`).
+pub fn cpu_features() -> u32 needs { GuestMemSys } {
+    GuestMemSys.cpu_features()
+}
+
 /// Invoke a raw 0/1/2-argument function pointer via `@indirect`.
 /// External consumers without `std.Unsafe` can use `call_fenced` or `call_plain`
 /// (which run via `GuestMemSys` without needing `std.Unsafe`).
@@ -1096,6 +1262,20 @@ pub fn static_aot_count() -> u32 needs { GuestMemSys } {
 /// or `0` if `idx` is out of bounds.
 pub fn static_aot_get(idx: u32) -> u64 needs { GuestMemSys } {
     GuestMemSys.static_aot_get(idx)
+}
+
+/// Return the address of the exported `port_static_aot_host_xfer` entry point
+/// (anchored against `-dead_strip`).
+pub fn static_aot_host_xfer_addr() -> u64 needs { GuestMemSys } {
+    GuestMemSys.static_aot_host_xfer_addr()
+}
+
+/// Install (or clear with `.None`) the runtime host-transfer handler dispatched
+/// by `port_static_aot_host_xfer(cpu, target, kind) -> u64`.
+pub fn static_aot_set_host_xfer(
+    fn_ptr: Option<std.ffi.CFn<fn(u64, u64, u64) -> u64>>,
+) needs { GuestMemSys } {
+    GuestMemSys.static_aot_set_host_xfer(fn_ptr)
 }
 
 /// Load a signed macOS static-AOT dynamic library (`libaot_*.dylib`) with
