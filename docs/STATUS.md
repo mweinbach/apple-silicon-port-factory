@@ -109,12 +109,35 @@ under [Baseline test health](#3-baseline-test-health).
 | **Audio (`win32-rt/src/audio`, `wwise-audio`)** | Working | Shared-mode WASAPI render + capture (`eCapture`/`eAll` + `IAudioCaptureClient`) on CoreAudio (48 kHz float32, device hotplug/invalidation, Mach RT scheduling, `mmdevapi` `ActivateAudioInterfaceAsync` + `IAudioSessionManager`/`IAudioSessionManager2`/`IAudioSessionControl2`/`ISimpleAudioVolume` + `avrt`, DualSense `PKEY_Device_ContainerId` pairing, deadlock-free parallel tests). `wwise-audio` is decoupled via `AudioDataSource` (`northlight` feature optional), implements Wwise 2022.1 `.bnk`/`.wem` parsing, Vorbis decoding, 3D spatialization, music engine, 21 source/effect DSP plugins, exact `CAkBus::IsMixingBus` pass-through bus folding (resolving bus `1134869537`), continuous fade-in→fade-out handoff, and a real partitioned overlap-add FFT convolver decoding Wwise `00 04 02 00` BFloat16 & `00 04 00 00` Float32 Convolution Reverb IRs (**88/88** lib + **4/4** integration tests). | Real-world virtual-voice threshold edge cases and live multi-game Wwise bank coverage remain ongoing validation targets. |
 | **Factory CLI (`port-factory`)** | Working | `cargo opsdb --` provides ops DB sync/query, Win32 DB sync/audit, `doctor` checks six generated TSVs (five cross-target plus `isa_coverage.tsv` on `aarch64` macOS), validates `compatibility.tsv`, and checks source references and the published catalog counts, PE scanner, `aot-prewarm`, anti-cheat/.NET/shader/app audits, `scaffold-op`, `scaffold-dll`, prototype Rust `aot`/`aot-crate`, VFS resolver, native ARM64 `DepotDownloader` management (`steam-setup`, `steam-scan`, `steam-download` with `--qr`/`--validate`, one-command `steam-port`), [native SwiftUI ASPF.app](OPS_DB.md#aspf-for-macos) via `launcher-app` and a development-only loopback UI via `launcher`, macOS 27+ `.app` bundler (`steam-convert`: release `port-runner` + `dxil-metald` + curated `games/<id>/game.toml` + prewarmed `AotCache` + dependency-checked `Contents/Frameworks/` dylibs + portable Tier-1 `ShaderCache` excluding host `*.mtl4a`; keeps `Contents/Resources/` strictly read-only via `*_FALLBACK*` while routing mutable caches and saves to per-app containers), and `bundles` / `bundle-verify` / `bundle-export` with local signing and deployment checks. | Prototype Rust source transpiler (`aot`/`aot-crate`) targets small C-leaf DLLs (like `zlib1.dll`); large games use `x86-runtime`'s ARM64 block JIT + `.aot` cache (`--max-fns 0`). |
 
-### Experimental Blood workspace (`blood/`)
+### Experimental Blood `0.0.19` workspace (`blood/`)
 
 An incremental Blood `0.0.19` rewrite workspace lives alongside `crates/` under
 [`blood/`](../blood/README.md) ([`blood/workspace.blood`](../blood/workspace.blood)). It is tracked
-separately from the Rust `crates/` catalog totals above; see [`blood/README.md`](../blood/README.md)
-for workspace layout, toolchain (`blood 0.0.19`), store, and FFI conventions.
+separately from the Rust `crates/` catalog totals above (`games/`, `macos/ASPF`, and `ios/PortHost`
+remain outside Blood). Verified snapshot at `351a87150`:
+
+- **Scale & checks:** **`119` packages** (`1,023` `.blood` files / `687,529` LOC + `23` native
+  `.c`/`.h`/`.m`/`.S` files / `20,489` LOC = **`708,018` LOC** total, plus
+  `blood/packages/wwise-vorbis/gen_codebooks.py`); `blood check --all-errors` `ok: check`,
+  `blood lint` `ok: 0 lint findings`, **`1,543 / 1,543`** `blood test` passing (`0` failed/skipped/refused),
+  `scripts/audit_repo_hygiene.sh` **`[9/9]`** clean (`[7/9]` skipped without `--doctor`), and
+  **`0 High / 0 Med / 0 Low`** open audit findings.
+- **3 standalone ARM64 binaries:** `port-runner 0.2.0 (blood)` (`6.1M` / `6,433,893` B; 33 wired
+  `win32-*` packages, 7 omitted), `port-factory 0.1.0 (blood)` (`8.5M` / `8,868,293` B; `49` live /
+  `39` honest `rc=2` commands; `doctor --repo ..` `10 ok, 0 failed/drifted, 1 skipped`), and
+  `d3d12-replay 0.2.0` (`4.5M` / `4,695,989` B; Tier-2 Metal 4 replay `60/82` trace calls,
+  `--shaders`, `--golden` via Apple `CommonCrypto` `CC_SHA256`).
+- **Guest, shader & Metal 4 status:** **`5 / 10`** unmodified
+  `crates/port-loader/tests/os_guests/*.c` passing in both `InterpOnly` and `--jit` (`process_crt`,
+  `system_time`, `messages_security`, `winsock_msg`, `sync_timer`; remaining 5 blocked on
+  `CreateFileMappingW`/`MapViewOfFile`/`UnmapViewOfFile`, concurrent `CreateThread`/worker threads,
+  `VarI8FromI1`, and `GetProcessUIContextInformation` + 9 `Global*`/`Local*`); `native-dxil`
+  **`324 Ok / 68 Unsupported / 0 Invalid`** across `392` tracked fixtures; `port-metal4` v3
+  **`35 / 36`** inventory selectors backed (`#13` `CounterHeap.pipeline_statistics` honestly
+  unsupported; `#24` `dispatch_rays` compute-dispatch-backed).
+
+See [`blood/README.md`](../blood/README.md) for the full 119-package index, build commands,
+slot/VA-band/handle-tag invariants, and FFI rules.
 
 ---
 
