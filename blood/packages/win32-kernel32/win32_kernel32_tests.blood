@@ -289,6 +289,38 @@ test "file io already exists stdio sink external handle hook and dirs" {
             assert read_file(mut state, mut nt, f1, read_va, 6, count_va, 0) == 1
             assert (guest_read_u32(count_va) ?? 99) == 0
 
+            // OVERLAPPED read at explicit offset signals hEvent and supports null lpNumberOfBytesRead.
+            let ov_va = buf + 2048
+            let ov_buf = buf + 2096
+            let ov_got = buf + 2112
+            let ov_ev = create_event_w(mut state, mut nt, 0, 1, 0, 0)
+            assert ov_ev != 0
+            defer { let _ = close_handle(mut nt, ov_ev) }
+            assert guest_write_u64(ov_va, 0)
+            assert guest_write_u64(ov_va + 8, 0)
+            assert guest_write_u32(ov_va + 16, 6)
+            assert guest_write_u32(ov_va + 20, 0)
+            assert guest_write_u64(ov_va + 24, ov_ev | 1u64)
+            assert read_file(mut state, mut nt, f1, ov_buf, 6, 0, ov_va) == 1
+            assert (guest_read_u64(ov_va) ?? 99) == 0
+            assert (guest_read_u64(ov_va + 8) ?? 0) == 6
+            assert get_overlapped_result_ex(f1, ov_va, ov_got, 0, 0) == 1
+            assert (guest_read_u32(ov_got) ?? 0) == 6
+            provide { std.sys.Clock.Fixed, win32_abi_core.RuntimeClock.Zero } {
+                assert wait_for_single_object(mut state, mut nt, ov_ev, 0) == WAIT_OBJECT_0
+            }
+            assert guest_write_u8(ov_buf + 6, 0)
+            assert win32_rt_base.read_cstr_u8(ov_buf, 16)? == "world!"
+            // OVERLAPPED EOF returns FALSE with ERROR_HANDLE_EOF and still signals hEvent.
+            assert guest_write_u32(ov_va + 16, 64)
+            assert read_file(mut state, mut nt, f1, ov_buf, 6, 0, ov_va) == 0
+            assert get_last_error() == win32_abi_core.ERROR_HANDLE_EOF
+            assert get_overlapped_result_ex(f1, ov_va, ov_got, 0, 0) == 0
+            assert get_last_error() == win32_abi_core.ERROR_HANDLE_EOF
+            assert cancel_io(f1) == 1
+            assert cancel_io_ex(f1, ov_va) == 0
+            assert get_last_error() == 1168u32
+
             // SetHandleInformation protect-from-close + DuplicateHandle.
             let info_flags_va = buf + 1440
             assert set_handle_information(mut nt, f1, win32_rt_base.HANDLE_FLAG_PROTECT_FROM_CLOSE, win32_rt_base.HANDLE_FLAG_PROTECT_FROM_CLOSE) == 1
@@ -796,7 +828,7 @@ test "modules register exports on both dlls and dispatch round trip" {
             let stride: u64 = 16
             let count = register_exports_table(mut reg, base_va, stride)
             assert count == KERNEL32_EXPORT_COUNT.to_u64()
-            assert count == 340
+            assert count == 344
             assert reg.builtin_count() == count * 2
             for i in 0u64..count {
                 let name = KERNEL32_EXPORT_NAMES[i]
