@@ -1,0 +1,922 @@
+/// Pure Direct3D 8/9 -> Metal 4 state translation, descriptor construction,
+/// and draw-input validation helpers for `sm13_metal`.
+///
+/// Kept free of Metal FFI and host capabilities so every validation and enum
+/// mapping can be tested deterministically without a GPU.
+namespace sm13_metal
+
+// ---------------------------------------------------------------------------
+// Verified Metal enum values not yet re-exported by `port_metal4.consts`
+// (checked against MacOSX SDK `MTLVertexDescriptor.h` & `MTLRenderPipeline.h`)
+// ---------------------------------------------------------------------------
+
+pub const MTL_VERTEX_FORMAT_UCHAR4: u32 = 3
+pub const MTL_VERTEX_FORMAT_UCHAR4_NORMALIZED: u32 = 9
+pub const MTL_VERTEX_FORMAT_USHORT2_NORMALIZED: u32 = 19
+pub const MTL_VERTEX_FORMAT_USHORT4_NORMALIZED: u32 = 21
+pub const MTL_VERTEX_FORMAT_SHORT2: u32 = 16
+pub const MTL_VERTEX_FORMAT_SHORT4: u32 = 18
+pub const MTL_VERTEX_FORMAT_SHORT2_NORMALIZED: u32 = 22
+pub const MTL_VERTEX_FORMAT_SHORT4_NORMALIZED: u32 = 24
+pub const MTL_VERTEX_FORMAT_HALF2: u32 = 25
+pub const MTL_VERTEX_FORMAT_HALF4: u32 = 27
+pub const MTL_VERTEX_FORMAT_FLOAT: u32 = 28
+pub const MTL_VERTEX_FORMAT_FLOAT2: u32 = 29
+pub const MTL_VERTEX_FORMAT_FLOAT3: u32 = 30
+pub const MTL_VERTEX_FORMAT_FLOAT4: u32 = 31
+pub const MTL_VERTEX_FORMAT_UCHAR4_NORMALIZED_BGRA: u32 = 42
+
+pub const MTL_BLEND_FACTOR_ZERO: u8 = 0
+pub const MTL_BLEND_FACTOR_ONE: u8 = 1
+pub const MTL_BLEND_FACTOR_SRC_COLOR: u8 = 2
+pub const MTL_BLEND_FACTOR_ONE_MINUS_SRC_COLOR: u8 = 3
+pub const MTL_BLEND_FACTOR_SRC_ALPHA: u8 = 4
+pub const MTL_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA: u8 = 5
+pub const MTL_BLEND_FACTOR_DST_COLOR: u8 = 6
+pub const MTL_BLEND_FACTOR_ONE_MINUS_DST_COLOR: u8 = 7
+pub const MTL_BLEND_FACTOR_DST_ALPHA: u8 = 8
+pub const MTL_BLEND_FACTOR_ONE_MINUS_DST_ALPHA: u8 = 9
+pub const MTL_BLEND_FACTOR_SRC_ALPHA_SATURATED: u8 = 10
+
+pub const MTL_BLEND_OP_ADD: u8 = 0
+pub const MTL_BLEND_OP_SUBTRACT: u8 = 1
+pub const MTL_BLEND_OP_REVERSE_SUBTRACT: u8 = 2
+pub const MTL_BLEND_OP_MIN: u8 = 3
+pub const MTL_BLEND_OP_MAX: u8 = 4
+
+// ---------------------------------------------------------------------------
+// Direct3D 8/9 numeric enum constants used by `sm13_metal`
+// ---------------------------------------------------------------------------
+
+pub const D3DFMT_A8R8G8B8: u32 = 21
+pub const D3DFMT_X8R8G8B8: u32 = 22
+pub const D3DFMT_A8B8G8R8: u32 = 32
+pub const D3DFMT_X8B8G8R8: u32 = 33
+pub const D3DFMT_L8: u32 = 50
+
+pub const D3DCULL_NONE: u32 = 1
+pub const D3DCULL_CW: u32 = 2
+pub const D3DCULL_CCW: u32 = 3
+
+pub const D3DTADDRESS_WRAP: u32 = 1
+pub const D3DTADDRESS_MIRROR: u32 = 2
+pub const D3DTADDRESS_CLAMP: u32 = 3
+
+pub const D3DTEXF_NONE: u32 = 0
+pub const D3DTEXF_POINT: u32 = 1
+pub const D3DTEXF_LINEAR: u32 = 2
+
+pub const D3DCOLORWRITEENABLE_RED: u8 = 1
+pub const D3DCOLORWRITEENABLE_GREEN: u8 = 2
+pub const D3DCOLORWRITEENABLE_BLUE: u8 = 4
+pub const D3DCOLORWRITEENABLE_ALPHA: u8 = 8
+pub const D3DCOLORWRITEENABLE_ALL: u8 = 15
+
+pub const D3DBLEND_ZERO: u32 = 1
+pub const D3DBLEND_ONE: u32 = 2
+pub const D3DBLEND_SRCCOLOR: u32 = 3
+pub const D3DBLEND_INVSRCCOLOR: u32 = 4
+pub const D3DBLEND_SRCALPHA: u32 = 5
+pub const D3DBLEND_INVSRCALPHA: u32 = 6
+pub const D3DBLEND_DESTALPHA: u32 = 7
+pub const D3DBLEND_INVDESTALPHA: u32 = 8
+pub const D3DBLEND_DESTCOLOR: u32 = 9
+pub const D3DBLEND_INVDESTCOLOR: u32 = 10
+pub const D3DBLEND_SRCALPHASAT: u32 = 11
+
+pub const D3DBLENDOP_ADD: u32 = 1
+pub const D3DBLENDOP_SUBTRACT: u32 = 2
+pub const D3DBLENDOP_REVSUBTRACT: u32 = 3
+pub const D3DBLENDOP_MIN: u32 = 4
+pub const D3DBLENDOP_MAX: u32 = 5
+
+pub const D3DCMP_NEVER: u32 = 1
+pub const D3DCMP_LESS: u32 = 2
+pub const D3DCMP_EQUAL: u32 = 3
+pub const D3DCMP_LESSEQUAL: u32 = 4
+pub const D3DCMP_GREATER: u32 = 5
+pub const D3DCMP_NOTEQUAL: u32 = 6
+pub const D3DCMP_GREATEREQUAL: u32 = 7
+pub const D3DCMP_ALWAYS: u32 = 8
+
+pub const D3DSTENCILOP_KEEP: u32 = 1
+pub const D3DSTENCILOP_ZERO: u32 = 2
+pub const D3DSTENCILOP_REPLACE: u32 = 3
+pub const D3DSTENCILOP_INCRSAT: u32 = 4
+pub const D3DSTENCILOP_DECRSAT: u32 = 5
+pub const D3DSTENCILOP_INVERT: u32 = 6
+pub const D3DSTENCILOP_INCR: u32 = 7
+pub const D3DSTENCILOP_DECR: u32 = 8
+
+pub const D3DDECLTYPE_FLOAT1: u8 = 0
+pub const D3DDECLTYPE_FLOAT2: u8 = 1
+pub const D3DDECLTYPE_FLOAT3: u8 = 2
+pub const D3DDECLTYPE_FLOAT4: u8 = 3
+pub const D3DDECLTYPE_D3DCOLOR: u8 = 4
+pub const D3DDECLTYPE_UBYTE4: u8 = 5
+pub const D3DDECLTYPE_SHORT2: u8 = 6
+pub const D3DDECLTYPE_SHORT4: u8 = 7
+pub const D3DDECLTYPE_UBYTE4N: u8 = 8
+pub const D3DDECLTYPE_SHORT2N: u8 = 9
+pub const D3DDECLTYPE_SHORT4N: u8 = 10
+pub const D3DDECLTYPE_USHORT2N: u8 = 11
+pub const D3DDECLTYPE_USHORT4N: u8 = 12
+pub const D3DDECLTYPE_FLOAT16_2: u8 = 15
+pub const D3DDECLTYPE_FLOAT16_4: u8 = 16
+
+pub const MAX_TEXTURE_DIM: u32 = 16384
+pub const MAX_STREAMS: u64 = 16
+pub const MAX_ATTRIBUTES: u64 = 16
+pub const MAX_VERTEX_SAMPLERS: u16 = 4
+pub const MAX_PIXEL_SAMPLERS: u16 = 16
+
+// ---------------------------------------------------------------------------
+// Public state & helper descriptors
+// ---------------------------------------------------------------------------
+
+/// Resolved Metal pixel format, byte width, and optional swizzle for a D3D 2D texture.
+@derive(Copy, Eq, Show)
+pub struct TextureFormatInfo {
+    pub pixel_format: u32
+    pub bpp: u64
+    pub swizzle_tag: u8
+    pub has_swizzle: bool
+    pub swizzle: u32
+}
+
+/// Per-face D3D8/9 stencil operations (`D3DCMPFUNC` and `D3DSTENCILOP`).
+@derive(Copy, Eq, Show, Default)
+pub struct StencilFaceConfig {
+    pub func: u32 = D3DCMP_ALWAYS
+    pub fail_op: u32 = D3DSTENCILOP_KEEP
+    pub zfail_op: u32 = D3DSTENCILOP_KEEP
+    pub pass_op: u32 = D3DSTENCILOP_KEEP
+}
+
+/// D3D8/9 depth-stencil render state converted to `port_metal4.DepthStencilDesc`.
+@derive(Copy, Eq, Show, Default)
+pub struct DepthStencilConfig {
+    pub depth_enable: bool = false
+    pub depth_write_enable: bool = false
+    pub depth_func: u32 = D3DCMP_LESSEQUAL
+    pub stencil_enable: bool = false
+    pub two_sided_stencil: bool = false
+    pub stencil_read_mask: u8 = 0xFF
+    pub stencil_write_mask: u8 = 0xFF
+    pub front: StencilFaceConfig = StencilFaceConfig {}
+    pub back: StencilFaceConfig = StencilFaceConfig {}
+}
+
+/// Validated viewport (with D3D8/9 +0.5 pixel-center offset), scissor, and Metal cull mode.
+/// Intentionally non-`Copy` (72 bytes).
+pub struct ValidatedRegions {
+    pub viewport: port_metal4.Viewport
+    pub scissor: port_metal4.ScissorRect
+    pub cull: u32
+}
+
+/// Result of `build_vertex_descriptors`.
+pub struct VertexDescriptorParts {
+    pub attrs: Vec<port_metal4.VertexAttrDesc>
+    pub layouts: Vec<port_metal4.VertexLayoutDesc>
+}
+
+// ---------------------------------------------------------------------------
+// Utility helpers
+// ---------------------------------------------------------------------------
+
+/// Integer floor base-2 logarithm for `v >= 1`.
+pub fn ilog2_u32(v: u32) -> u32 {
+    let n = v
+    let r: u32 = 0
+    while n > 1u32 {
+        n >>= 1
+        r += 1u32
+    }
+    r
+}
+
+/// Pack a slice of `u32` words into little-endian bytes without unsafe aliasing.
+pub fn pack_u32_le(words: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(words.len() * 4)
+    for i in 0u64..words.len() {
+        port_bytes.append_u32_le(mut out, words[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Construct a `pso_manifest.Sm13Blend` triple pair (`[src, dst, op]` for RGB and alpha).
+pub fn make_blend(rgb: [u32; 3], alpha: [u32; 3]) -> pso_manifest.Sm13Blend {
+    pso_manifest.Sm13Blend { rgb, alpha }
+}
+
+// ---------------------------------------------------------------------------
+// D3D8/9 -> Metal 4 enum mappings
+// ---------------------------------------------------------------------------
+
+/// Map `D3DDECLTYPE` (0..=12, 15, 16) to `MTLVertexFormat`.
+pub fn d3d_vertex_format(format: u8) -> u32 fails { Sm13Error } {
+    match format {
+        0 => MTL_VERTEX_FORMAT_FLOAT
+        1 => MTL_VERTEX_FORMAT_FLOAT2
+        2 => MTL_VERTEX_FORMAT_FLOAT3
+        3 => MTL_VERTEX_FORMAT_FLOAT4
+        4 => MTL_VERTEX_FORMAT_UCHAR4_NORMALIZED_BGRA
+        5 => MTL_VERTEX_FORMAT_UCHAR4
+        6 => MTL_VERTEX_FORMAT_SHORT2
+        7 => MTL_VERTEX_FORMAT_SHORT4
+        8 => MTL_VERTEX_FORMAT_UCHAR4_NORMALIZED
+        9 => MTL_VERTEX_FORMAT_SHORT2_NORMALIZED
+        10 => MTL_VERTEX_FORMAT_SHORT4_NORMALIZED
+        11 => MTL_VERTEX_FORMAT_USHORT2_NORMALIZED
+        12 => MTL_VERTEX_FORMAT_USHORT4_NORMALIZED
+        15 => MTL_VERTEX_FORMAT_HALF2
+        16 => MTL_VERTEX_FORMAT_HALF4
+        f => fail .Unsupported { message: "unsupported vertex declaration type $f" }
+    }
+}
+
+/// Map `D3DBLEND` (`1..=11`) to `MTLBlendFactor`.
+/// Note: D3D places `DESTALPHA`/`INVDESTALPHA` at `7/8` and `DESTCOLOR`/`INVDESTCOLOR`
+/// at `9/10`, whereas Metal places destination color at `6/7` and destination alpha at `8/9`.
+pub fn d3d_blend_factor(b: u32) -> Option<u8> {
+    match b {
+        1 => .Some(MTL_BLEND_FACTOR_ZERO)
+        2 => .Some(MTL_BLEND_FACTOR_ONE)
+        3 => .Some(MTL_BLEND_FACTOR_SRC_COLOR)
+        4 => .Some(MTL_BLEND_FACTOR_ONE_MINUS_SRC_COLOR)
+        5 => .Some(MTL_BLEND_FACTOR_SRC_ALPHA)
+        6 => .Some(MTL_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA)
+        7 => .Some(MTL_BLEND_FACTOR_DST_ALPHA)
+        8 => .Some(MTL_BLEND_FACTOR_ONE_MINUS_DST_ALPHA)
+        9 => .Some(MTL_BLEND_FACTOR_DST_COLOR)
+        10 => .Some(MTL_BLEND_FACTOR_ONE_MINUS_DST_COLOR)
+        11 => .Some(MTL_BLEND_FACTOR_SRC_ALPHA_SATURATED)
+        _ => .None
+    }
+}
+
+/// Map `D3DBLENDOP` (`1..=5`) to `MTLBlendOperation` (`0..=4`).
+pub fn d3d_blend_op(op: u32) -> Option<u8> {
+    if op >= 1u32 && op <= 5u32 {
+        .Some((op - 1u32).to_u8())
+    } else {
+        .None
+    }
+}
+
+/// Map `D3DCOLORWRITEENABLE` (`R=1, G=2, B=4, A=8`) to `MTLColorWriteMask` (`R=8, G=4, B=2, A=1`).
+pub fn d3d_write_mask(m: u8) -> u8 {
+    let out = port_metal4.COLOR_WRITE_NONE
+    if (m & D3DCOLORWRITEENABLE_RED) != 0u8 { out |= port_metal4.COLOR_WRITE_RED }
+    if (m & D3DCOLORWRITEENABLE_GREEN) != 0u8 { out |= port_metal4.COLOR_WRITE_GREEN }
+    if (m & D3DCOLORWRITEENABLE_BLUE) != 0u8 { out |= port_metal4.COLOR_WRITE_BLUE }
+    if (m & D3DCOLORWRITEENABLE_ALPHA) != 0u8 { out |= port_metal4.COLOR_WRITE_ALPHA }
+    out
+}
+
+/// Map `D3DCULL` (`1=None, 2=CW/Front, 3=CCW/Back`) to `MTLCullMode`.
+pub fn d3d_cull_mode(cull: u32) -> u32 fails { Sm13Error } {
+    match cull {
+        1 => port_metal4.CULL_NONE
+        2 => port_metal4.CULL_FRONT
+        3 => port_metal4.CULL_BACK
+        n => fail .InvalidArgument { message: "unknown D3DCULL $n" }
+    }
+}
+
+/// Map `D3DCMPFUNC` (`1..=8`) to `MTLCompareFunction` (`0..=7`).
+pub fn d3d_compare_fn(func: u32) -> u32 fails { Sm13Error } {
+    if func >= D3DCMP_NEVER && func <= D3DCMP_ALWAYS {
+        func - 1u32
+    } else {
+        fail .InvalidArgument { message: "unknown D3DCMPFUNC $func" }
+    }
+}
+
+/// Map `D3DSTENCILOP` (`1..=8`) to `MTLStencilOperation` (`0..=7`).
+pub fn d3d_stencil_op(op: u32) -> u32 fails { Sm13Error } {
+    if op >= D3DSTENCILOP_KEEP && op <= D3DSTENCILOP_DECR {
+        op - 1u32
+    } else {
+        fail .InvalidArgument { message: "unknown D3DSTENCILOP $op" }
+    }
+}
+
+/// Map `D3DTEXTUREADDRESS` (`1=Wrap, 2=Mirror, 3=Clamp`) to `MTLSamplerAddressMode`.
+pub fn d3d_address_mode(v: u32) -> u32 fails { Sm13Error } {
+    match v {
+        1 => port_metal4.SAMPLER_ADDR_REPEAT
+        2 => port_metal4.SAMPLER_ADDR_MIRROR_REPEAT
+        3 => port_metal4.SAMPLER_ADDR_CLAMP_TO_EDGE
+        _ => fail .Unsupported { message: "unsupported D3DTEXTUREADDRESS $v" }
+    }
+}
+
+/// Map `D3DTEXTUREFILTERTYPE` (`1=Point, 2=Linear`) to `MTLSamplerMinMagFilter`.
+pub fn d3d_min_mag_filter(v: u32) -> u32 fails { Sm13Error } {
+    match v {
+        1 => port_metal4.SAMPLER_FILTER_NEAREST
+        2 => port_metal4.SAMPLER_FILTER_LINEAR
+        _ => fail .Unsupported { message: "unsupported min/mag filter $v" }
+    }
+}
+
+/// Map `D3DTEXTUREFILTERTYPE` (`0=None, 1=Point, 2=Linear`) to `MTLSamplerMipFilter`.
+pub fn d3d_mip_filter(v: u32) -> u32 fails { Sm13Error } {
+    match v {
+        0 => port_metal4.SAMPLER_MIP_NOT_MIPMAPPED
+        1 => port_metal4.SAMPLER_MIP_NEAREST
+        2 => port_metal4.SAMPLER_MIP_LINEAR
+        _ => fail .Unsupported { message: "unsupported mip filter $v" }
+    }
+}
+
+/// Convert `Sampler` to `port_metal4.SamplerDesc` with `support_arg_buffers = 1`.
+pub fn Sampler.to_metal_desc(s: Sampler) -> port_metal4.SamplerDesc fails { Sm13Error } {
+    port_metal4.SamplerDesc {
+        min_filter: d3d_min_mag_filter(s.min)?
+        mag_filter: d3d_min_mag_filter(s.mag)?
+        mip_filter: d3d_mip_filter(s.mip)?
+        s_addr: d3d_address_mode(s.address[0])?
+        t_addr: d3d_address_mode(s.address[1])?
+        r_addr: port_metal4.SAMPLER_ADDR_CLAMP_TO_EDGE
+        support_arg_buffers: 1
+    }
+}
+
+/// Map a render-target `D3DFORMAT` to its Metal pixel format.
+/// `A8R8G8B8` (21) and `X8R8G8B8` (22) map to `BGRA8Unorm`; `A8B8G8R8` (32) maps to `RGBA8Unorm`.
+pub fn d3d_target_pixel_format(format: u32) -> u32 fails { Sm13Error } {
+    match format {
+        21 | 22 => port_metal4.PIXEL_FORMAT_BGRA8_UNORM
+        32 => port_metal4.PIXEL_FORMAT_RGBA8_UNORM
+        f => fail .Unsupported { message: "unsupported render target D3DFORMAT $f" }
+    }
+}
+
+/// Map a sampled 2D texture `D3DFORMAT` (`21, 22, 32, 33, 50`) and sRGB flag to Metal state.
+pub fn d3d_texture_format(register: u16, format: u32, srgb: bool) -> TextureFormatInfo fails { Sm13Error } {
+    let sw_alpha_one = port_metal4.pack_swizzle(
+        port_metal4.SWIZZLE_RED,
+        port_metal4.SWIZZLE_GREEN,
+        port_metal4.SWIZZLE_BLUE,
+        port_metal4.SWIZZLE_ONE,
+    )
+    let sw_luma = port_metal4.pack_swizzle(
+        port_metal4.SWIZZLE_RED,
+        port_metal4.SWIZZLE_RED,
+        port_metal4.SWIZZLE_RED,
+        port_metal4.SWIZZLE_ONE,
+    )
+    match (format, srgb) {
+        (21, false) => TextureFormatInfo { pixel_format: port_metal4.PIXEL_FORMAT_BGRA8_UNORM, bpp: 4, swizzle_tag: 0, has_swizzle: false, swizzle: port_metal4.SWIZZLE_IDENTITY }
+        (21, true) => TextureFormatInfo { pixel_format: port_metal4.PIXEL_FORMAT_BGRA8_UNORM_SRGB, bpp: 4, swizzle_tag: 0, has_swizzle: false, swizzle: port_metal4.SWIZZLE_IDENTITY }
+        (22, false) => TextureFormatInfo { pixel_format: port_metal4.PIXEL_FORMAT_BGRA8_UNORM, bpp: 4, swizzle_tag: 1, has_swizzle: true, swizzle: sw_alpha_one }
+        (22, true) => TextureFormatInfo { pixel_format: port_metal4.PIXEL_FORMAT_BGRA8_UNORM_SRGB, bpp: 4, swizzle_tag: 1, has_swizzle: true, swizzle: sw_alpha_one }
+        (32, false) => TextureFormatInfo { pixel_format: port_metal4.PIXEL_FORMAT_RGBA8_UNORM, bpp: 4, swizzle_tag: 0, has_swizzle: false, swizzle: port_metal4.SWIZZLE_IDENTITY }
+        (32, true) => TextureFormatInfo { pixel_format: port_metal4.PIXEL_FORMAT_RGBA8_UNORM_SRGB, bpp: 4, swizzle_tag: 0, has_swizzle: false, swizzle: port_metal4.SWIZZLE_IDENTITY }
+        (33, false) => TextureFormatInfo { pixel_format: port_metal4.PIXEL_FORMAT_RGBA8_UNORM, bpp: 4, swizzle_tag: 1, has_swizzle: true, swizzle: sw_alpha_one }
+        (33, true) => TextureFormatInfo { pixel_format: port_metal4.PIXEL_FORMAT_RGBA8_UNORM_SRGB, bpp: 4, swizzle_tag: 1, has_swizzle: true, swizzle: sw_alpha_one }
+        (50, false) => TextureFormatInfo { pixel_format: port_metal4.PIXEL_FORMAT_R8_UNORM, bpp: 1, swizzle_tag: 2, has_swizzle: true, swizzle: sw_luma }
+        (50, true) => TextureFormatInfo { pixel_format: port_metal4.PIXEL_FORMAT_R8_UNORM_SRGB, bpp: 1, swizzle_tag: 2, has_swizzle: true, swizzle: sw_luma }
+        (f, _) => fail .Unsupported { message: "unsupported s$register texture D3DFORMAT $f" }
+    }
+}
+
+priv fn stencil_face_to_metal(
+    face: StencilFaceConfig,
+    read_mask: u8,
+    write_mask: u8,
+) -> port_metal4.StencilDesc fails { Sm13Error } {
+    port_metal4.StencilDesc {
+        compare_fn: d3d_compare_fn(face.func)?
+        stencil_fail_op: d3d_stencil_op(face.fail_op)?
+        depth_fail_op: d3d_stencil_op(face.zfail_op)?
+        depth_stencil_pass_op: d3d_stencil_op(face.pass_op)?
+        read_mask: read_mask.to_u32()
+        write_mask: write_mask.to_u32()
+    }
+}
+
+/// Convert a D3D8/9 `DepthStencilConfig` to `port_metal4.DepthStencilDesc`.
+/// Per D3D9 spec, when `depth_enable` is `false`, depth testing always passes
+/// and depth writes are suppressed regardless of `depth_write_enable`.
+pub fn DepthStencilConfig.to_metal_desc(cfg: DepthStencilConfig) -> port_metal4.DepthStencilDesc fails { Sm13Error } {
+    let compare_fn = if cfg.depth_enable {
+        d3d_compare_fn(cfg.depth_func)?
+    } else {
+        port_metal4.COMPARE_ALWAYS
+    }
+    let write_enable = cfg.depth_enable && cfg.depth_write_enable
+    if !cfg.stencil_enable {
+        return port_metal4.DepthStencilDesc.depth_only(compare_fn, write_enable)
+    }
+    let front = stencil_face_to_metal(cfg.front, cfg.stencil_read_mask, cfg.stencil_write_mask)?
+    let back = if cfg.two_sided_stencil {
+        stencil_face_to_metal(cfg.back, cfg.stencil_read_mask, cfg.stencil_write_mask)?
+    } else {
+        front
+    }
+    port_metal4.DepthStencilDesc {
+        depth_compare_fn: compare_fn
+        depth_write_enable: if write_enable { 1u32 } else { 0u32 }
+        has_front_stencil: 1u32
+        has_back_stencil: 1u32
+        front: front
+        back: back
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Blend, vertex descriptor, and render-pass descriptor builders
+// ---------------------------------------------------------------------------
+
+priv fn decode_blend_channel(ch: [u32; 3]) -> (u8, u8, u8) fails { Sm13Error } {
+    let src = ch[0]
+    let dst = ch[1]
+    let op = ch[2]
+    let .Some(msrc) = d3d_blend_factor(src) else {
+        fail .Unsupported { message: "unsupported source blend $src" }
+    }
+    let .Some(mdst) = d3d_blend_factor(dst) else {
+        fail .Unsupported { message: "unsupported destination blend $dst" }
+    }
+    let .Some(mop) = d3d_blend_op(op) else {
+        fail .Unsupported { message: "unsupported blend operation $op" }
+    }
+    (msrc, mdst, mop)
+}
+
+/// Build a `port_metal4.ColorAttachmentDesc` from explicit pixel format, D3D write mask, and blend.
+pub fn apply_blend_state_raw(
+    pixel_format: u32,
+    effective_d3d_mask: u8,
+    blend: Option<pso_manifest.Sm13Blend>,
+) -> port_metal4.ColorAttachmentDesc fails { Sm13Error } {
+    if effective_d3d_mask > 15u8 {
+        fail .InvalidArgument { message: "invalid D3DCOLORWRITEENABLE mask" }
+    }
+    let mtl_mask = d3d_write_mask(effective_d3d_mask)
+    match blend {
+        .Some(b) => {
+            let (src_rgb, dst_rgb, op_rgb) = decode_blend_channel(b.rgb)?
+            let (src_alpha, dst_alpha, op_alpha) = decode_blend_channel(b.alpha)?
+            port_metal4.ColorAttachmentDesc {
+                pixel_format: pixel_format
+                write_mask: mtl_mask
+                blend_enable: port_metal4.BLEND_STATE_ENABLED
+                rgb_op: op_rgb
+                alpha_op: op_alpha
+                src_rgb: src_rgb
+                dst_rgb: dst_rgb
+                src_alpha: src_alpha
+                dst_alpha: dst_alpha
+            }
+        }
+        .None => port_metal4.ColorAttachmentDesc {
+            pixel_format: pixel_format
+            write_mask: mtl_mask
+            blend_enable: port_metal4.BLEND_STATE_DISABLED
+            rgb_op: MTL_BLEND_OP_ADD
+            alpha_op: MTL_BLEND_OP_ADD
+            src_rgb: MTL_BLEND_FACTOR_ONE
+            dst_rgb: MTL_BLEND_FACTOR_ZERO
+            src_alpha: MTL_BLEND_FACTOR_ONE
+            dst_alpha: MTL_BLEND_FACTOR_ZERO
+        }
+    }
+}
+
+/// Build a `port_metal4.ColorAttachmentDesc` from a validated `pso_manifest.Sm13Recipe`.
+pub fn apply_blend_state(
+    pixel_format: u32,
+    recipe: pso_manifest.Sm13Recipe,
+) -> port_metal4.ColorAttachmentDesc fails { Sm13Error } {
+    let eff = try { recipe.effective_mask()? } catch {
+        e => fail err_from_manifest(e)
+    }
+    apply_blend_state_raw(pixel_format, eff, recipe.blend)?
+}
+
+/// Translate checked `Sm13VertexFetch` entries into deduplicated Metal vertex attributes and layouts.
+pub fn build_vertex_descriptors(
+    attributes: [pso_manifest.Sm13VertexFetch],
+) -> VertexDescriptorParts fails { Sm13Error } {
+    let attrs: Vec<port_metal4.VertexAttrDesc> = Vec.with_capacity(attributes.len())
+    let layouts: Vec<port_metal4.VertexLayoutDesc> = []
+    let seen_streams: [bool; 16] = [false; 16]
+    let base = native_sm13.FIRST_VERTEX_BUFFER.to_u32()
+    for i in 0u64..attributes.len() {
+        let a = attributes[i]
+        if a.register >= 16u16 || a.stream >= 16u16 {
+            fail .InvalidArgument { message: "SM1-3 attribute register or stream index exceeds 15" }
+        }
+        let binding = base + a.stream.to_u32()
+        attrs.push(port_metal4.VertexAttrDesc {
+            index: a.register.to_u32()
+            format: d3d_vertex_format(a.format)?
+            offset: a.offset
+            buffer_index: binding
+        })
+        let slot = a.stream.to_u64()
+        if !seen_streams[slot] {
+            seen_streams[slot] = true
+            layouts.push(port_metal4.VertexLayoutDesc {
+                buffer_index: binding
+                stride: a.stride
+            })
+        }
+    }
+    VertexDescriptorParts { attrs, layouts }
+}
+
+/// Construct a load-and-store `RenderPassColorDesc` for mip 0, slice 0 (preserving prior target bytes).
+pub fn make_load_store_color(tex: port_metal4.Texture) -> port_metal4.RenderPassColorDesc {
+    port_metal4.RenderPassColorDesc {
+        texture: tex
+        load_action: port_metal4.LOAD_ACTION_LOAD
+        store_action: port_metal4.STORE_ACTION_STORE
+        level: 0
+        slice: 0
+        clear_r: 0.0
+        clear_g: 0.0
+        clear_b: 0.0
+        clear_a: 0.0
+    }
+}
+
+/// Construct a `RenderPassColorDesc` from a `PassTarget`.
+pub fn make_render_pass_color(pt: PassTarget) -> port_metal4.RenderPassColorDesc {
+    port_metal4.RenderPassColorDesc {
+        texture: pt.texture
+        load_action: pt.load_action
+        store_action: pt.store_action
+        level: 0
+        slice: 0
+        clear_r: pt.clear_r
+        clear_g: pt.clear_g
+        clear_b: pt.clear_b
+        clear_a: pt.clear_a
+    }
+}
+
+/// Construct a `RenderPassColorDescV2` from a `PassTarget`.
+pub fn make_render_pass_color_v2(pt: PassTarget) -> port_metal4.RenderPassColorDescV2 {
+    port_metal4.RenderPassColorDescV2 {
+        texture: pt.texture
+        level: 0
+        slice: 0
+        depth_plane: 0
+        load_action: pt.load_action
+        store_action: pt.store_action
+        _pad: 0
+        resolve_texture: port_metal4.Texture.null()
+        resolve_level: 0
+        resolve_slice: 0
+        resolve_depth_plane: 0
+        _pad2: 0
+        clear_r: pt.clear_r
+        clear_g: pt.clear_g
+        clear_b: pt.clear_b
+        clear_a: pt.clear_a
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Image, geometry, and raster validation
+// ---------------------------------------------------------------------------
+
+/// Verify 2D image dimensions (`1..=16384`) and exact tightly-packed byte length using checked arithmetic.
+pub fn check_image_dimensions(w: u32, h: u32, bpp: u64, bytes: u64) fails { Sm13Error } {
+    if w == 0u32 || w > MAX_TEXTURE_DIM || h == 0u32 || h > MAX_TEXTURE_DIM || bpp == 0u64 {
+        fail .InvalidArgument { message: "invalid or truncated ${w}x${h} image ($bytes bytes at $bpp bytes/pixel)" }
+    }
+    let row = try { port_bytes.checked_mul_u64(w.to_u64(), bpp)? } catch {
+        _ => fail .InvalidArgument { message: "invalid or truncated ${w}x${h} image ($bytes bytes at $bpp bytes/pixel)" }
+    }
+    let total = try { port_bytes.checked_mul_u64(row, h.to_u64())? } catch {
+        _ => fail .InvalidArgument { message: "invalid or truncated ${w}x${h} image ($bytes bytes at $bpp bytes/pixel)" }
+    }
+    if total != bytes {
+        fail .InvalidArgument { message: "invalid or truncated ${w}x${h} image ($bytes bytes at $bpp bytes/pixel)" }
+    }
+}
+
+/// Validate a 2D texture's base dimensions, mip count, and every mip level's byte length
+/// before allocating or reusing any Metal texture.
+pub fn check_mip_chain(
+    register: u16,
+    width: u32,
+    height: u32,
+    bpp: u64,
+    levels: [Vec<u8>],
+) fails { Sm13Error } {
+    if width == 0u32 || height == 0u32 || width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM || levels.is_empty() {
+        fail .InvalidArgument { message: "bad s$register dimensions or mip count" }
+    }
+    let max_dim = if width >= height { width } else { height }
+    let max_levels = 1u64 + ilog2_u32(max_dim).to_u64()
+    if levels.len() > max_levels {
+        fail .InvalidArgument { message: "bad s$register dimensions or mip count" }
+    }
+    let w = width
+    let h = height
+    for i in 0u64..levels.len() {
+        check_image_dimensions(w, h, bpp, levels[i].len())?
+        let nw = w / 2u32
+        let nh = h / 2u32
+        w = if nw > 1u32 { nw } else { 1u32 }
+        h = if nh > 1u32 { nh } else { 1u32 }
+    }
+}
+
+/// Return the maximum valid sampler register count for `stage` (4 for VS, 16 for PS).
+pub fn max_samplers_for_stage(stage: shader_types.ShaderStage) -> u16 {
+    if stage == .Vertex { MAX_VERTEX_SAMPLERS } else { MAX_PIXEL_SAMPLERS }
+}
+
+/// Validate `stage` bindings (constants length, sampler counts, unique registers,
+/// 2D dimension, and mip-chain sizes) before allocating any GPU upload resources.
+pub fn validate_stage_bindings(
+    translation: native_sm13.Translation,
+    stage: Stage,
+) fails { Sm13Error } {
+    let bindings = translation.bindings
+    let expected_cb = bindings.constant_bytes()
+    if stage.constants.len() != expected_cb {
+        fail .InvalidArgument { message: "expected $expected_cb constant bytes, got ${stage.constants.len()}" }
+    }
+    if stage.textures.len() != bindings.samplers.len() {
+        fail .InvalidArgument { message: "texture count does not match shader" }
+    }
+    let limit = max_samplers_for_stage(translation.version.stage)
+    let seen_tex: [bool; 16] = [false; 16]
+    for i in 0u64..stage.textures.len() {
+        let reg = stage.textures[i].register
+        if reg >= limit {
+            fail .InvalidArgument { message: "sampler s$reg exceeds stage limit $limit" }
+        }
+        let idx = reg.to_u64()
+        if seen_tex[idx] {
+            fail .InvalidArgument { message: "duplicate texture binding for s$reg" }
+        }
+        seen_tex[idx] = true
+    }
+    for i in 0u64..bindings.samplers.len() {
+        let sb = bindings.samplers[i]
+        if sb.dimension != .D2 {
+            let dim_str = std.text.show(sb.dimension)
+            fail .Unsupported { message: "draw needs a 2D texture, s${sb.register} is $dim_str" }
+        }
+        if sb.register >= limit {
+            fail .InvalidArgument { message: "sampler s${sb.register} exceeds stage limit $limit" }
+        }
+        let found: Option<u64> = .None
+        for ti in 0u64..stage.textures.len() {
+            if stage.textures[ti].register == sb.register {
+                found = .Some(ti)
+                break
+            }
+        }
+        let .Some(ti) = found else {
+            fail .InvalidArgument { message: "missing s${sb.register}" }
+        }
+        let tex = stage.textures[ti]
+        let fmt = d3d_texture_format(tex.register, tex.format, tex.sampler.srgb)?
+        check_mip_chain(tex.register, tex.width, tex.height, fmt.bpp, tex.levels)?
+        let _ = tex.sampler.to_metal_desc()?
+    }
+}
+
+/// Validate `geometry` against vertex shader inputs and return canonical `Sm13VertexFetch` rows
+/// ordered identically to `vs.inputs`.
+pub fn Geometry.fetch(
+    g: Geometry,
+    vs: native_sm13.Translation,
+) -> Vec<pso_manifest.Sm13VertexFetch> fails { Sm13Error } {
+    if g.vertex_count == 0u32 {
+        fail .InvalidArgument { message: "empty vertex window" }
+    }
+    let n: u64 = match g.indices {
+        .Some(ix) => {
+            if ix.len() > std.u32.MAX.to_u64() {
+                fail .InvalidArgument { message: "index count exceeds u32::MAX" }
+            }
+            for i in 0u64..ix.len() {
+                if ix[i] >= g.vertex_count {
+                    fail .InvalidArgument { message: "index exceeds uploaded vertex window" }
+                }
+            }
+            ix.len()
+        }
+        .None => g.vertex_count.to_u64()
+    }
+    if n < 3u64 || (!g.strip && (n % 3u64) != 0u64) {
+        fail .InvalidArgument { message: "incomplete triangle draw" }
+    }
+    if g.attributes.len() != vs.inputs.len() {
+        fail .InvalidArgument { message: "vertex layout does not match the shader input count" }
+    }
+    let seen_attr: [bool; 16] = [false; 16]
+    for i in 0u64..g.attributes.len() {
+        let reg = g.attributes[i].register
+        if reg >= 16u16 {
+            fail .InvalidArgument { message: "attribute register v$reg exceeds 15" }
+        }
+        let idx = reg.to_u64()
+        if seen_attr[idx] {
+            fail .InvalidArgument { message: "duplicate attribute v$reg" }
+        }
+        seen_attr[idx] = true
+    }
+    let slot_idx: [Option<u64>; 16] = [.None; 16]
+    for i in 0u64..g.streams.len() {
+        let s = g.streams[i]
+        if s.slot >= 16u16 {
+            fail .InvalidArgument { message: "stream index exceeds 15" }
+        }
+        let si = s.slot.to_u64()
+        if slot_idx[si].is_some() || s.stride < 4u32 || s.stride > 2048u32 || (s.stride % 4u32) != 0u32 {
+            fail .InvalidArgument { message: "duplicate stream or invalid DWORD stride ${s.stride} for stream ${s.slot}" }
+        }
+        slot_idx[si] = .Some(i)
+    }
+    let fetch: Vec<pso_manifest.Sm13VertexFetch> = Vec.with_capacity(vs.inputs.len())
+    let last_vertex = (g.vertex_count - 1u32).to_u64()
+    for i in 0u64..vs.inputs.len() {
+        let n_reg: u16 = match vs.inputs[i].register {
+            .Input(k) => k
+            _ => fail .InvalidArgument { message: "expected vN vertex input" }
+        }
+        let attr_opt: Option<Attribute> = .None
+        for ai in 0u64..g.attributes.len() {
+            if g.attributes[ai].register == n_reg {
+                attr_opt = .Some(g.attributes[ai])
+                break
+            }
+        }
+        let .Some(a) = attr_opt else {
+            fail .InvalidArgument { message: "missing attribute v$n_reg" }
+        }
+        if a.stream >= 16u16 {
+            fail .InvalidArgument { message: "unbound stream ${a.stream} for v$n_reg" }
+        }
+        let .Some(si) = slot_idx[a.stream.to_u64()] else {
+            fail .InvalidArgument { message: "unbound stream ${a.stream} for v$n_reg" }
+        }
+        let stream = g.streams[si]
+        let width = a.size()?
+        let end = a.offset.to_u64() + width.to_u64()
+        let span = try { port_bytes.checked_mul_u64(last_vertex, stream.stride.to_u64())? } catch {
+            _ => fail .InvalidArgument { message: "v$n_reg out of range or unaligned in stream ${a.stream}" }
+        }
+        let max_byte = try { port_bytes.checked_add_u64(span, end)? } catch {
+            _ => fail .InvalidArgument { message: "v$n_reg out of range or unaligned in stream ${a.stream}" }
+        }
+        if (a.offset % 4u32) != 0u32 || end > stream.stride.to_u64() || max_byte > stream.bytes.len() {
+            fail .InvalidArgument { message: "v$n_reg out of range or unaligned in stream ${a.stream}" }
+        }
+        fetch.push(pso_manifest.Sm13VertexFetch {
+            register: n_reg
+            stream: a.stream
+            offset: a.offset
+            format: a.format
+            stride: stream.stride
+        })
+    }
+    fetch
+}
+
+/// Validate `raster` against target dimensions `(target_w, target_h)`.
+/// Translates the viewport origin by `(+0.5, +0.5)` to map D3D8/9 integer pixel
+/// centers onto Metal's half-integer pixel centers while preserving clipping.
+pub fn Raster.regions(
+    r: Raster,
+    target_w: u32,
+    target_h: u32,
+) -> ValidatedRegions fails { Sm13Error } {
+    let x = r.viewport[0]
+    let y = r.viewport[1]
+    let w = r.viewport[2]
+    let h = r.viewport[3]
+    let near = r.depth_range[0]
+    let far = r.depth_range[1]
+    let right_ok = match (try port_bytes.checked_add_u32(x, w)) {
+        .Ok(xr) => xr <= target_w
+        .Err(_) => false
+    }
+    let bottom_ok = match (try port_bytes.checked_add_u32(y, h)) {
+        .Ok(yb) => yb <= target_h
+        .Err(_) => false
+    }
+    let near_ok = near >= 0.0f32 && near <= 1.0f32
+    let far_ok = far >= near && far <= 1.0f32
+    if w == 0u32 || h == 0u32 || !right_ok || !bottom_ok || !near_ok || !far_ok {
+        fail .InvalidArgument { message: "viewport outside target or invalid depth range" }
+    }
+    let sc: [u32; 4] = match r.scissor {
+        .Some(s) => s
+        .None => [x, y, x + w, y + h]
+    }
+    let l = sc[0]
+    let t = sc[1]
+    let sr = sc[2]
+    let b = sc[3]
+    if l >= sr || t >= b || sr > target_w || b > target_h {
+        fail .InvalidArgument { message: "empty or out-of-range scissor" }
+    }
+    let cull = d3d_cull_mode(r.cull)?
+    ValidatedRegions {
+        viewport: port_metal4.Viewport {
+            x: x.to_f64() + 0.5
+            y: y.to_f64() + 0.5
+            w: w.to_f64()
+            h: h.to_f64()
+            znear: near.to_f64()
+            zfar: far.to_f64()
+        }
+        scissor: port_metal4.ScissorRect {
+            x: l
+            y: t
+            w: sr - l
+            h: b - t
+        }
+        cull: cull
+    }
+}
+
+/// Validate a non-recipe `PassTarget` draw (allowing `D3DFMT_A8B8G8R8` / `RGBA8Unorm`
+/// and optional depth-stencil state) and return the effective D3D color write mask.
+pub fn validate_pass_target(
+    pt: PassTarget,
+    vs: native_sm13.Translation,
+    ps: native_sm13.Translation,
+    fetch: [pso_manifest.Sm13VertexFetch],
+    write_mask: u8,
+    blend: Option<pso_manifest.Sm13Blend>,
+) -> u8 fails { Sm13Error } {
+    if pt.texture.is_null() {
+        fail .InvalidArgument { message: "pass target texture is null" }
+    }
+    if pt.width == 0u32 || pt.width > MAX_TEXTURE_DIM || pt.height == 0u32 || pt.height > MAX_TEXTURE_DIM {
+        fail .InvalidArgument { message: "invalid pass target dimensions ${pt.width}x${pt.height}" }
+    }
+    let _ = d3d_target_pixel_format(pt.format)?
+    if write_mask > 15u8 {
+        fail .InvalidArgument { message: "invalid D3DCOLORWRITEENABLE mask" }
+    }
+    // Check linkage, vertex layout, blend, and 2D sampler rules via `Sm13Recipe`
+    // (mapping `A8B8G8R8` (32) to `A8R8G8B8` (21) only for the 8-bit alpha rule).
+    let recipe_fmt = if pt.format == D3DFMT_A8B8G8R8 { D3DFMT_A8R8G8B8 } else { pt.format }
+    let attrs_copy: Vec<pso_manifest.Sm13VertexFetch> = Vec.with_capacity(fetch.len())
+    for i in 0u64..fetch.len() {
+        attrs_copy.push(fetch[i])
+    }
+    let recipe = pso_manifest.Sm13Recipe {
+        vs: pso_manifest.Sm13StageRequest { hash: shader_types.Hash128.zero(), optimize: false }
+        ps: pso_manifest.Sm13StageRequest { hash: shader_types.Hash128.zero(), optimize: false }
+        attributes: attrs_copy
+        target_format: recipe_fmt
+        write_mask: write_mask
+        blend: blend
+    }
+    try { recipe.check_state()? } catch { e => fail err_from_manifest(e) }
+    try { native_sm13.validate_link(vs, ps)? } catch { e => fail err_from_sm13(e) }
+    if ps.outputs.len() != 1u64 || ps.outputs[0].semantic != .Some(native_sm13.Semantic.color(0)) {
+        fail .Unsupported { message: "native draw requires one color output and no shader depth" }
+    }
+    if fetch.len() != vs.inputs.len() {
+        fail .InvalidArgument { message: "vertex layout does not match the SM1-3 shader inputs" }
+    }
+    for i in 0u64..fetch.len() {
+        if native_sm13.Register.Input(fetch[i].register) != vs.inputs[i].register {
+            fail .InvalidArgument { message: "vertex layout does not match the SM1-3 shader inputs" }
+        }
+    }
+    if pt.format == D3DFMT_X8R8G8B8 { write_mask & 7u8 } else { write_mask }
+}
+
+/// Build a `metal_core.pipeline.RenderPipelineDesc` from checked components.
+pub fn build_render_pipeline_desc(
+    vs_lib: port_metal4.Library,
+    vs_entry: str,
+    ps_lib: port_metal4.Library,
+    ps_entry: str,
+    attributes: [pso_manifest.Sm13VertexFetch],
+    color: port_metal4.ColorAttachmentDesc,
+    label: str,
+) -> metal_core.pipeline.RenderPipelineDesc fails { Sm13Error } {
+    let parts = build_vertex_descriptors(attributes)?
+    metal_core.pipeline.RenderPipelineDesc {
+        vs: metal_core.pipeline.function_descriptor(vs_lib, vs_entry)
+        fs: .Some(metal_core.pipeline.function_descriptor(ps_lib, ps_entry))
+        attrs: parts.attrs
+        layouts: parts.layouts
+        colors: [color]
+        depth_format: port_metal4.PIXEL_FORMAT_INVALID
+        topology_class: port_metal4.TOPOLOGY_TRIANGLE
+        sample_count: 1
+        label: label.clone()
+    }
+}

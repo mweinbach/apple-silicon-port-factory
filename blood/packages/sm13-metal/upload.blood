@@ -1,0 +1,809 @@
+/// Pooled per-draw upload and Metal 4 object cache for synchronous SM 1-3 draws,
+/// plus standalone `PreparedDraw` encoding onto caller-owned render targets and
+/// Metal 4 command queues (e.g. `RGBA8Unorm` with `SharedEvent` synchronization).
+namespace sm13_metal
+
+priv const MAX_FREE_TEXTURES: u64 = 16
+priv const DEFAULT_MAX_CACHED_SAMPLERS: u64 = 128
+
+@derive(Copy, Eq, Hash)
+priv struct SamplerKey {
+    addr_u: u32
+    addr_v: u32
+    min: u32
+    mag: u32
+    mip: u32
+}
+
+@derive(Copy, Eq)
+priv struct TexKey {
+    width: u32
+    height: u32
+    levels: u32
+    pixel_format: u32
+    swizzle_tag: u8
+}
+
+@derive(Copy, Eq)
+priv struct CachedRt {
+    width: u32
+    height: u32
+    pixel_format: u32
+    tex: port_metal4.Texture
+}
+
+@derive(Copy, Eq)
+priv struct CachedTexture {
+    key: TexKey
+    tex: port_metal4.Texture
+}
+
+@derive(Copy, Eq)
+priv struct StageTables {
+    vertex: port_metal4.ArgumentTable
+    pixel: port_metal4.ArgumentTable
+}
+
+/// Pooled device-resident resources reused across synchronous SM 1-3 draws.
+/// All handles are explicitly released via `UploadPool.close`.
+priv struct UploadPool {
+    ring: metal_core.upload.PooledUploadRing
+    tables: Option<StageTables>
+    samplers: Map<SamplerKey, port_metal4.SamplerState>
+    max_cached_samplers: u64
+    rt: Option<CachedRt>
+    free_textures: Vec<CachedTexture>
+}
+
+priv fn upload_pool_new() -> UploadPool {
+    UploadPool {
+        ring: metal_core.upload.PooledUploadRing.empty()
+        tables: .None
+        samplers: Map.new()
+        max_cached_samplers: DEFAULT_MAX_CACHED_SAMPLERS
+        rt: .None
+        free_textures: []
+    }
+}
+
+priv fn upload_pool_clear_handles(
+    mut p: UploadPool,
+    dev: Option<metal_core.device.Device>,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    p.ring.recycle()
+    if p.tables is .Some(t) {
+        port_metal4.release(t.vertex.handle())
+        port_metal4.release(t.pixel.handle())
+        p.tables = .None
+    }
+    let sk = p.samplers.keys_view()
+    for i in 0u64..sk.len() {
+        if p.samplers.lookup(sk[i]) is .Some(s) {
+            port_metal4.release(s.handle())
+        }
+    }
+    let empty_samplers: Map<SamplerKey, port_metal4.SamplerState> = Map.new()
+    p.samplers = empty_samplers
+    if p.rt is .Some(rt) {
+        if dev is .Some(d) {
+            d.remove_resident(rt.tex.handle())
+        }
+        port_metal4.release(rt.tex.handle())
+        p.rt = .None
+    }
+    let empty_tex: Vec<CachedTexture> = []
+    let drained = std.mem.replace(mut p.free_textures, move empty_tex)
+    for i in 0u64..drained.len() {
+        if dev is .Some(d) {
+            d.remove_resident(drained[i].tex.handle())
+        }
+        port_metal4.release(drained[i].tex.handle())
+    }
+}
+
+/// Snapshot of cached object counts in an upload pool (for diagnostics and tests).
+@derive(Copy, Eq, Show)
+pub struct PoolStats {
+    pub has_tables: bool
+    pub cached_samplers: u64
+    pub has_render_target: bool
+    pub free_textures: u64
+}
+
+priv fn upload_pool_stats(p: UploadPool) -> PoolStats {
+    PoolStats {
+        has_tables: p.tables.is_some()
+        cached_samplers: p.samplers.len()
+        has_render_target: p.rt.is_some()
+        free_textures: p.free_textures.len()
+    }
+}
+
+priv fn make_arg_table(dev: port_metal4.Device) -> port_metal4.ArgumentTable needs { port_metal4.Metal4Ffi } fails { Sm13Error } {
+    let max_bufs = (native_sm13.FIRST_VERTEX_BUFFER + MAX_STREAMS).to_u32()
+    try { port_metal4.ArgumentTable.new(dev, max_bufs, 16, 16, true)? } catch {
+        e => fail .Metal { message: "SM1-3 argument table: ${err_from_metal(e).message()}" }
+    }
+}
+
+priv fn ensure_tables(
+    mut p: UploadPool,
+    dev: port_metal4.Device,
+) -> StageTables needs { port_metal4.Metal4Ffi } fails { Sm13Error } {
+    if p.tables is .Some(t) {
+        return t
+    }
+    let vertex = make_arg_table(dev)?
+    errdefer port_metal4.release(vertex.handle())
+    let pixel = make_arg_table(dev)?
+    let pair = StageTables { vertex, pixel }
+    p.tables = .Some(pair)
+    pair
+}
+
+priv fn upload_buffer(
+    mut p: UploadPool,
+    dev: metal_core.device.Device,
+    bytes: [u8],
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Sm13Error } {
+    if bytes.is_empty() || bytes.len() > dev.dev.max_buffer_length() {
+        fail .InvalidArgument { message: "invalid Metal upload size" }
+    }
+    try { p.ring.alloc_addr(dev, bytes, 16)? } catch {
+        e => fail err_from_core(e)
+    }
+}
+
+priv fn write_2d_level(
+    tex: port_metal4.Texture,
+    level: u32,
+    w: u32,
+    h: u32,
+    bpp: u64,
+    bytes: [u8],
+) needs { port_metal4.Metal4Ffi } fails { Sm13Error } {
+    let bpr = w.to_u64() * bpp
+    try { tex.replace_region(0, 0, 0, w, h, 1, level, 0, bytes, bpr, 0)? } catch {
+        e => fail err_from_metal(e)
+    }
+}
+
+priv fn upload_target_texture(
+    mut p: UploadPool,
+    dev: metal_core.device.Device,
+    target: TargetDesc,
+    pixels: [u8],
+) -> port_metal4.Texture needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Sm13Error } {
+    if target.format != D3DFMT_A8R8G8B8 && target.format != D3DFMT_X8R8G8B8 {
+        fail .Unsupported { message: "unsupported render target D3DFORMAT ${target.format}" }
+    }
+    check_image_dimensions(target.width, target.height, 4, pixels.len())?
+    let mtl_fmt = port_metal4.PIXEL_FORMAT_BGRA8_UNORM
+    let tex: port_metal4.Texture = match p.rt {
+        .Some(cur) if cur.width == target.width && cur.height == target.height && cur.pixel_format == mtl_fmt => cur.tex
+        _ => {
+            let td = port_metal4.TextureDesc.shared_2d(
+                mtl_fmt,
+                target.width,
+                target.height,
+                port_metal4.TEXTURE_USAGE_RENDER_TARGET,
+            )
+            let created = try { port_metal4.Texture.new(dev.dev, td, "sm13-rt")? } catch {
+                _ => fail .Metal { message: "Metal target allocation failed" }
+            }
+            dev.add_resident(created.handle())
+            if p.rt is .Some(old) {
+                dev.remove_resident(old.tex.handle())
+                port_metal4.release(old.tex.handle())
+            }
+            p.rt = .Some(CachedRt {
+                width: target.width
+                height: target.height
+                pixel_format: mtl_fmt
+                tex: created
+            })
+            created
+        }
+    }
+    if target.format == D3DFMT_X8R8G8B8 {
+        // X8 has implicit alpha 1.0 for destination blending.
+        let opaque: Vec<u8> = Vec.with_capacity(pixels.len())
+        for i in 0u64..pixels.len() {
+            opaque.push(if (i & 3u64) == 3u64 { 255u8 } else { pixels[i] })
+        }
+        write_2d_level(tex, 0, target.width, target.height, 4, opaque)?
+    } else {
+        write_2d_level(tex, 0, target.width, target.height, 4, pixels)?
+    }
+    tex
+}
+
+priv fn make_sampled_texture_desc(
+    t: Texture,
+    fmt: TextureFormatInfo,
+) -> port_metal4.TextureDesc {
+    port_metal4.TextureDesc {
+        texture_type: port_metal4.TEXTURE_TYPE_2D
+        pixel_format: fmt.pixel_format
+        width: t.width
+        height: t.height
+        depth: 1
+        mipmap_level_count: t.levels.len().to_u32()
+        sample_count: 1
+        array_length: 1
+        storage_mode: port_metal4.STORAGE_MODE_SHARED
+        usage: port_metal4.TEXTURE_USAGE_SHADER_READ
+        hazard_tracking_mode: port_metal4.HAZARD_TRACKING_UNTRACKED
+        swizzle_rgba_packed: fmt.swizzle
+        has_swizzle: if fmt.has_swizzle { 1u32 } else { 0u32 }
+    }
+}
+
+priv fn upload_mip_levels(
+    tex: port_metal4.Texture,
+    t: Texture,
+    bpp: u64,
+) needs { port_metal4.Metal4Ffi } fails { Sm13Error } {
+    let w = t.width
+    let h = t.height
+    for lvl in 0u64..t.levels.len() {
+        write_2d_level(tex, lvl.to_u32(), w, h, bpp, t.levels[lvl])?
+        let nw = w / 2u32
+        let nh = h / 2u32
+        w = if nw > 1u32 { nw } else { 1u32 }
+        h = if nh > 1u32 { nh } else { 1u32 }
+    }
+}
+
+priv struct TransientDrawRefs {
+    textures: Vec<CachedTexture>
+    /// Overflow samplers created when `pool.samplers.len() >= max_cached_samplers`.
+    /// Kept alive until after GPU completion to prevent `MTLResourceID` UAF.
+    samplers: Vec<port_metal4.SamplerState>
+}
+
+priv fn acquire_sample_texture(
+    mut p: UploadPool,
+    dev: metal_core.device.Device,
+    t: Texture,
+    mut refs: TransientDrawRefs,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Sm13Error } {
+    let fmt = d3d_texture_format(t.register, t.format, t.sampler.srgb)?
+    // Validate the full mip chain before allocating or popping a pooled texture.
+    check_mip_chain(t.register, t.width, t.height, fmt.bpp, t.levels)?
+    let key = TexKey {
+        width: t.width
+        height: t.height
+        levels: t.levels.len().to_u32()
+        pixel_format: fmt.pixel_format
+        swizzle_tag: fmt.swizzle_tag
+    }
+    let reused: Option<port_metal4.Texture> = .None
+    for i in 0u64..p.free_textures.len() {
+        if p.free_textures[i].key == key {
+            if (try p.free_textures.swap_remove(i)) is .Ok(item) {
+                reused = .Some(item.tex)
+            }
+            break
+        }
+    }
+    let tex = match reused {
+        .Some(existing) => existing
+        .None => {
+            let td = make_sampled_texture_desc(t, fmt)
+            let created = try { port_metal4.Texture.new(dev.dev, td, "sm13-tex")? } catch {
+                _ => fail .Metal { message: "Metal texture allocation failed" }
+            }
+            dev.add_resident(created.handle())
+            created
+        }
+    }
+    refs.textures.push(CachedTexture { key, tex })
+    upload_mip_levels(tex, t, fmt.bpp)?
+    tex.gpu_resource_id()
+}
+
+priv fn acquire_sampler(
+    mut p: UploadPool,
+    dev: port_metal4.Device,
+    s: Sampler,
+    mut refs: TransientDrawRefs,
+) -> u64 needs { port_metal4.Metal4Ffi } fails { Sm13Error } {
+    let key = SamplerKey {
+        addr_u: s.address[0]
+        addr_v: s.address[1]
+        min: s.min
+        mag: s.mag
+        mip: s.mip
+    }
+    if p.samplers.lookup(key) is .Some(cached) {
+        return cached.gpu_resource_id()
+    }
+    let desc = s.to_metal_desc()?
+    let state = try { port_metal4.SamplerState.new(dev, desc)? } catch {
+        _ => fail .Metal { message: "Metal sampler allocation failed" }
+    }
+    let id = state.gpu_resource_id()
+    if p.samplers.len() < p.max_cached_samplers {
+        p.samplers.insert(key, state)
+    } else {
+        // Retain until synchronous GPU completion instead of dropping prematurely.
+        refs.samplers.push(state)
+    }
+    id
+}
+
+priv fn populate_stage_table(
+    mut p: UploadPool,
+    dev: metal_core.device.Device,
+    table: port_metal4.ArgumentTable,
+    translation: native_sm13.Translation,
+    stage: Stage,
+    streams: [Stream],
+    used_streams: [bool; 16],
+    mut refs: TransientDrawRefs,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Sm13Error } {
+    validate_stage_bindings(translation, stage)?
+    let bindings = translation.bindings
+    if !stage.constants.is_empty() {
+        let addr = upload_buffer(mut p, dev, stage.constants)?
+        table.set_address(addr, native_sm13.CONSTANT_BUFFER.to_u32())
+    }
+    let base = native_sm13.FIRST_VERTEX_BUFFER.to_u32()
+    for i in 0u64..streams.len() {
+        let s = streams[i]
+        if s.slot < 16u16 && used_streams[s.slot.to_u64()] {
+            let addr = upload_buffer(mut p, dev, s.bytes)?
+            table.set_address(addr, base + s.slot.to_u32())
+        }
+    }
+    for i in 0u64..bindings.samplers.len() {
+        let sb = bindings.samplers[i]
+        for ti in 0u64..stage.textures.len() {
+            let tex = stage.textures[ti]
+            if tex.register == sb.register {
+                let tid = acquire_sample_texture(mut p, dev, tex, mut refs)?
+                let sid = acquire_sampler(mut p, dev.dev, tex.sampler, mut refs)?
+                let slot = sb.register.to_u32()
+                table.set_texture(tid, slot)
+                table.set_sampler(sid, slot)
+                break
+            }
+        }
+    }
+}
+
+priv fn release_transient_refs(
+    mut p: UploadPool,
+    dev: metal_core.device.Device,
+    mut refs: TransientDrawRefs,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    p.ring.reset_sync()
+    for i in 0u64..refs.samplers.len() {
+        port_metal4.release(refs.samplers[i].handle())
+    }
+    refs.samplers.clear()
+    for i in 0u64..refs.textures.len() {
+        let item = refs.textures[i]
+        if p.free_textures.len() < MAX_FREE_TEXTURES {
+            p.free_textures.push(item)
+        } else {
+            dev.remove_resident(item.tex.handle())
+            port_metal4.release(item.tex.handle())
+        }
+    }
+    refs.textures.clear()
+}
+
+priv fn collect_used_streams(fetch: [pso_manifest.Sm13VertexFetch]) -> [bool; 16] {
+    let used: [bool; 16] = [false; 16]
+    for i in 0u64..fetch.len() {
+        let s = fetch[i].stream
+        if s < 16u16 {
+            used[s.to_u64()] = true
+        }
+    }
+    used
+}
+
+@derive(Copy, Eq)
+priv struct IndexBinding {
+    gpu_addr: u64
+    count: u32
+    byte_len: u64
+}
+
+priv fn end_and_release_encoder(enc: port_metal4.RenderEncoder) needs { port_metal4.Metal4Ffi } {
+    enc.end()
+    port_metal4.release(enc.handle())
+}
+
+priv fn encode_render_draw(
+    cb: port_metal4.CommandBuffer,
+    pass: PassTarget,
+    pso: port_metal4.RenderPipeline,
+    vertex_table: port_metal4.ArgumentTable,
+    pixel_table: port_metal4.ArgumentTable,
+    regions: ValidatedRegions,
+    strip: bool,
+    vertex_count: u32,
+    indices: Option<IndexBinding>,
+    label: str,
+) needs { port_metal4.Metal4Ffi } fails { Sm13Error } {
+    let use_v2 = pass.depth.is_some() || pass.stencil.is_some()
+    let enc = if use_v2 {
+        let c2 = make_render_pass_color_v2(pass)
+        try { cb.render_encoder_v2([move c2], pass.depth, pass.stencil, .None, [], label)? } catch {
+            e => fail err_from_metal(e)
+        }
+    } else {
+        let c1 = make_render_pass_color(pass)
+        try { cb.render_encoder([c1])? } catch {
+            e => fail err_from_metal(e)
+        }
+    }
+    defer end_and_release_encoder(enc)
+    enc.set_pso(pso)
+    enc.set_viewport(
+        regions.viewport.x,
+        regions.viewport.y,
+        regions.viewport.w,
+        regions.viewport.h,
+        regions.viewport.znear,
+        regions.viewport.zfar,
+    )
+    enc.set_scissor(regions.scissor.x, regions.scissor.y, regions.scissor.w, regions.scissor.h)
+    enc.set_cull_winding(regions.cull, port_metal4.WINDING_CLOCKWISE)
+    if pass.depth_stencil_state is .Some(dss) {
+        enc.set_depth_stencil(dss)
+        enc.set_stencil_ref(pass.stencil_ref)
+    }
+    enc.set_arg_table(vertex_table, port_metal4.RENDER_STAGE_VERTEX)
+    enc.set_arg_table(pixel_table, port_metal4.RENDER_STAGE_FRAGMENT)
+    let topology = if strip { port_metal4.PRIMITIVE_TRIANGLE_STRIP } else { port_metal4.PRIMITIVE_TRIANGLE }
+    match indices {
+        .Some(ix) => enc.draw_indexed(topology, ix.count, port_metal4.INDEX_TYPE_UINT32, ix.gpu_addr, ix.byte_len)
+        .None => enc.draw(topology, 0, vertex_count)
+    }
+}
+
+priv fn execute_sync_draw_locked(
+    mut p: UploadPool,
+    dev: metal_core.device.Device,
+    pso: port_metal4.RenderPipeline,
+    vs_trans: native_sm13.Translation,
+    vs_stage: Stage,
+    ps_trans: native_sm13.Translation,
+    ps_stage: Stage,
+    geometry: Geometry,
+    fetch: [pso_manifest.Sm13VertexFetch],
+    regions: ValidatedRegions,
+    target: TargetDesc,
+    pixels: [u8],
+) -> Vec<u8> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Sm13Error } {
+    let tables = ensure_tables(mut p, dev.dev)?
+    p.ring.reset_sync()
+    let refs = TransientDrawRefs { textures: [], samplers: [] }
+    let res: Result<Vec<u8>, Sm13Error> = try {
+        let rt = upload_target_texture(mut p, dev, target, pixels)?
+        let used_streams = collect_used_streams(fetch)
+        let empty_streams: [Stream; 0] = []
+        let no_streams: [bool; 16] = [false; 16]
+        populate_stage_table(mut p, dev, tables.vertex, vs_trans, vs_stage, geometry.streams, used_streams, mut refs)?
+        populate_stage_table(mut p, dev, tables.pixel, ps_trans, ps_stage, empty_streams, no_streams, mut refs)?
+        let idx_binding: Option<IndexBinding> = match geometry.indices {
+            .Some(ix) => {
+                let raw = pack_u32_le(ix)
+                let addr = upload_buffer(mut p, dev, raw)?
+                .Some(IndexBinding { gpu_addr: addr, count: ix.len().to_u32(), byte_len: raw.len() })
+            }
+            .None => .None
+        }
+        let pass = PassTarget {
+            texture: rt
+            width: target.width
+            height: target.height
+            format: target.format
+            load_action: port_metal4.LOAD_ACTION_LOAD
+            store_action: port_metal4.STORE_ACTION_STORE
+            clear_r: 0.0
+            clear_g: 0.0
+            clear_b: 0.0
+            clear_a: 0.0
+            depth: .None
+            stencil: .None
+            depth_stencil_state: .None
+            stencil_ref: 0
+        }
+        try {
+            dev.run_sync_resident("SM1-3") { cb =>
+                try {
+                    encode_render_draw(
+                        cb, pass, pso, tables.vertex, tables.pixel,
+                        regions, geometry.strip, geometry.vertex_count, idx_binding, "SM1-3",
+                    )?
+                } catch {
+                    e => fail e.to_core_error()
+                }
+            }?
+        } catch {
+            e => fail err_from_core(e)
+        }
+        let bpr = target.width.to_u64() * 4u64
+        let out_bytes = std.bytes.Bytes.with_capacity(pixels.len())
+        out_bytes.resize(pixels.len(), 0u8)
+        let out = std.bytes.Bytes.into_vec(move out_bytes)
+        try { rt.get_bytes(mut out, bpr, 0, 0, 0, 0, target.width, target.height, 1, 0, 0)? } catch {
+            e => fail err_from_metal(e)
+        }
+        out
+    }
+    release_transient_refs(mut p, dev, mut refs)
+    res?
+}
+
+// ---------------------------------------------------------------------------
+// Standalone `PreparedDraw` for explicit command-queue / `SharedEvent` submission
+// ---------------------------------------------------------------------------
+
+/// Self-contained encoded SM 1-3 draw owning all transient upload buffers,
+/// sampled textures, samplers, argument tables, render pipeline, and a committed
+/// `MTLResidencySet` covering them (plus the target color/depth/stencil textures).
+///
+/// Encode into any `port_metal4.CommandBuffer` via `PreparedDraw.encode`, commit
+/// and wait for GPU completion (e.g. `CommandQueue.commit` + `SharedEvent`), then
+/// call `PreparedDraw.close(move draw)`.
+pub struct PreparedDraw {
+    priv pso: port_metal4.RenderPipeline
+    priv vertex_table: port_metal4.ArgumentTable
+    priv pixel_table: port_metal4.ArgumentTable
+    priv buffers: Vec<port_metal4.Buffer>
+    priv textures: Vec<port_metal4.Texture>
+    priv samplers: Vec<port_metal4.SamplerState>
+    priv residency: port_metal4.ResidencySet
+    priv pass: PassTarget
+    priv regions: ValidatedRegions
+    priv strip: bool
+    priv vertex_count: u32
+    priv indices: Option<IndexBinding>
+    priv label: str
+}
+
+priv fn alloc_standalone_buf(
+    dev: port_metal4.Device,
+    bytes: [u8],
+    res: port_metal4.ResidencySet,
+    mut bufs: Vec<port_metal4.Buffer>,
+    label: str,
+) -> u64 needs { port_metal4.Metal4Ffi } fails { Sm13Error } {
+    if bytes.is_empty() || bytes.len() > dev.max_buffer_length() {
+        fail .InvalidArgument { message: "invalid Metal upload size" }
+    }
+    let opts = port_metal4.RESOURCE_STORAGE_SHARED | port_metal4.RESOURCE_HAZARD_UNTRACKED
+    let buf = try { port_metal4.Buffer.new_with_bytes(dev, bytes, opts, label)? } catch {
+        e => fail err_from_metal(e)
+    }
+    let addr = buf.gpu_address()
+    res.add(buf.handle())
+    bufs.push(buf)
+    addr
+}
+
+priv fn populate_standalone_table(
+    dev: port_metal4.Device,
+    table: port_metal4.ArgumentTable,
+    translation: native_sm13.Translation,
+    stage: Stage,
+    streams: [Stream],
+    used_streams: [bool; 16],
+    res: port_metal4.ResidencySet,
+    mut bufs: Vec<port_metal4.Buffer>,
+    mut texs: Vec<port_metal4.Texture>,
+    mut smps: Vec<port_metal4.SamplerState>,
+) needs { port_metal4.Metal4Ffi } fails { Sm13Error } {
+    validate_stage_bindings(translation, stage)?
+    let bindings = translation.bindings
+    if !stage.constants.is_empty() {
+        let addr = alloc_standalone_buf(dev, stage.constants, res, mut bufs, "sm13-cb")?
+        table.set_address(addr, native_sm13.CONSTANT_BUFFER.to_u32())
+    }
+    let base = native_sm13.FIRST_VERTEX_BUFFER.to_u32()
+    for i in 0u64..streams.len() {
+        let s = streams[i]
+        if s.slot < 16u16 && used_streams[s.slot.to_u64()] {
+            let addr = alloc_standalone_buf(dev, s.bytes, res, mut bufs, "sm13-vb")?
+            table.set_address(addr, base + s.slot.to_u32())
+        }
+    }
+    for i in 0u64..bindings.samplers.len() {
+        let sb = bindings.samplers[i]
+        for ti in 0u64..stage.textures.len() {
+            let t = stage.textures[ti]
+            if t.register == sb.register {
+                let fmt = d3d_texture_format(t.register, t.format, t.sampler.srgb)?
+                let td = make_sampled_texture_desc(t, fmt)
+                let tex = try { port_metal4.Texture.new(dev, td, "sm13-tex")? } catch {
+                    _ => fail .Metal { message: "Metal texture allocation failed" }
+                }
+                res.add(tex.handle())
+                texs.push(tex)
+                upload_mip_levels(tex, t, fmt.bpp)?
+                let sdesc = t.sampler.to_metal_desc()?
+                let smp = try { port_metal4.SamplerState.new(dev, sdesc)? } catch {
+                    _ => fail .Metal { message: "Metal sampler allocation failed" }
+                }
+                smps.push(smp)
+                let slot = sb.register.to_u32()
+                table.set_texture(tex.gpu_resource_id(), slot)
+                table.set_sampler(smp.gpu_resource_id(), slot)
+                break
+            }
+        }
+    }
+}
+
+priv fn release_standalone_vecs(
+    bufs: Vec<port_metal4.Buffer>,
+    texs: Vec<port_metal4.Texture>,
+    smps: Vec<port_metal4.SamplerState>,
+) needs { port_metal4.Metal4Ffi } {
+    for i in 0u64..smps.len() { port_metal4.release(smps[i].handle()) }
+    for i in 0u64..texs.len() { port_metal4.release(texs[i].handle()) }
+    for i in 0u64..bufs.len() { port_metal4.release(bufs[i].handle()) }
+}
+
+/// Validate inputs, build or fetch the render pipeline (supporting `BGRA8Unorm` and
+/// `RGBA8Unorm` plus optional depth/stencil attachments), upload resources into a
+/// dedicated `MTLResidencySet`, and return a `PreparedDraw`.
+pub fn prepare_draw_on(
+    dev: port_metal4.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    vs: Shader,
+    vs_stage: Stage,
+    ps: Shader,
+    ps_stage: Stage,
+    geometry: Geometry,
+    raster: Raster,
+    pass: PassTarget,
+    label: str,
+) -> PreparedDraw needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Sm13Error } {
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+
+    let regions = raster.regions(pass.width, pass.height)?
+    let fetch = geometry.fetch(vs.translation)?
+    let eff_mask = validate_pass_target(pass, vs.translation, ps.translation, fetch, raster.write_mask, raster.blend)?
+    validate_stage_bindings(vs.translation, vs_stage)?
+    validate_stage_bindings(ps.translation, ps_stage)?
+
+    let pixel_format = d3d_target_pixel_format(pass.format)?
+    let color = apply_blend_state_raw(pixel_format, eff_mask, raster.blend)?
+    let desc = build_render_pipeline_desc(
+        vs.library, vs.translation.entry_point,
+        ps.library, ps.translation.entry_point,
+        fetch, color, label,
+    )?
+    let kh = shader_types.KeyHasher.new("port-factory/sm13-pass-render/v1")
+    kh.u128(vs.key)
+    kh.u128(ps.key)
+    kh.u32(pixel_format)
+    kh.u32(eff_mask.to_u32())
+    kh.u32(fetch.len().to_u32())
+    for i in 0u64..fetch.len() {
+        let a = fetch[i]
+        kh.u32(a.register.to_u32())
+        kh.u32(a.stream.to_u32())
+        kh.u32(a.offset)
+        kh.u32(a.format.to_u32())
+        kh.u32(a.stride)
+    }
+    match raster.blend {
+        .Some(b) => {
+            kh.u32(1)
+            for i in 0u64..3 { kh.u32(b.rgb[i]) }
+            for i in 0u64..3 { kh.u32(b.alpha[i]) }
+        }
+        .None => kh.u32(0)
+    }
+    let pso_key = kh.finish()
+    let pso = try { cache.render_pipeline(.Some(pso_key), desc)? } catch {
+        e => fail err_from_core(e)
+    }
+    let vertex_table = match (try make_arg_table(dev)) {
+        .Ok(t) => t
+        .Err(e) => {
+            port_metal4.release(pso.handle())
+            fail e
+        }
+    }
+    let pixel_table = match (try make_arg_table(dev)) {
+        .Ok(t) => t
+        .Err(e) => {
+            port_metal4.release(vertex_table.handle())
+            port_metal4.release(pso.handle())
+            fail e
+        }
+    }
+    let residency = match (try port_metal4.ResidencySet.new(dev, 32, label)) {
+        .Ok(r) => r
+        .Err(e) => {
+            port_metal4.release(pixel_table.handle())
+            port_metal4.release(vertex_table.handle())
+            port_metal4.release(pso.handle())
+            fail err_from_metal(e)
+        }
+    }
+    let bufs: Vec<port_metal4.Buffer> = []
+    let texs: Vec<port_metal4.Texture> = []
+    let smps: Vec<port_metal4.SamplerState> = []
+    residency.add(pass.texture.handle())
+    if pass.depth is .Some(d) && !d.texture.is_null() {
+        residency.add(d.texture.handle())
+    }
+    if pass.stencil is .Some(s) && !s.texture.is_null() {
+        residency.add(s.texture.handle())
+    }
+    let used_streams = collect_used_streams(fetch)
+    let empty_streams: [Stream; 0] = []
+    let no_streams: [bool; 16] = [false; 16]
+    let pop_res: Result<Option<IndexBinding>, Sm13Error> = try {
+        populate_standalone_table(dev, vertex_table, vs.translation, vs_stage, geometry.streams, used_streams, residency, mut bufs, mut texs, mut smps)?
+        populate_standalone_table(dev, pixel_table, ps.translation, ps_stage, empty_streams, no_streams, residency, mut bufs, mut texs, mut smps)?
+        match geometry.indices {
+            .Some(ix) => {
+                let raw = pack_u32_le(ix)
+                let addr = alloc_standalone_buf(dev, raw, residency, mut bufs, "sm13-ib")?
+                .Some(IndexBinding { gpu_addr: addr, count: ix.len().to_u32(), byte_len: raw.len() })
+            }
+            .None => .None
+        }
+    }
+    let indices = match pop_res {
+        .Ok(ix) => ix
+        .Err(e) => {
+            release_standalone_vecs(bufs, texs, smps)
+            port_metal4.release(residency.handle())
+            port_metal4.release(pixel_table.handle())
+            port_metal4.release(vertex_table.handle())
+            port_metal4.release(pso.handle())
+            fail e
+        }
+    }
+    residency.commit()
+    PreparedDraw {
+        pso
+        vertex_table
+        pixel_table
+        buffers: bufs
+        textures: texs
+        samplers: smps
+        residency
+        pass: pass.clone()
+        regions
+        strip: geometry.strip
+        vertex_count: geometry.vertex_count
+        indices
+        label: label.clone()
+    }
+}
+
+/// Encode `draw` into an already-begun `port_metal4.CommandBuffer`.
+pub fn PreparedDraw.encode(
+    d: PreparedDraw,
+    cb: port_metal4.CommandBuffer,
+) needs { port_metal4.Metal4Ffi } fails { Sm13Error } {
+    cb.use_residency(d.residency)
+    encode_render_draw(
+        cb, d.pass, d.pso, d.vertex_table, d.pixel_table,
+        d.regions, d.strip, d.vertex_count, d.indices, d.label,
+    )?
+}
+
+/// Release every owned Metal handle held by `draw`. Call only after GPU completion.
+pub fn PreparedDraw.close(move d: PreparedDraw) needs { port_metal4.Metal4Ffi } {
+    release_standalone_vecs(d.buffers, d.textures, d.samplers)
+    port_metal4.release(d.residency.handle())
+    port_metal4.release(d.pixel_table.handle())
+    port_metal4.release(d.vertex_table.handle())
+    port_metal4.release(d.pso.handle())
+}

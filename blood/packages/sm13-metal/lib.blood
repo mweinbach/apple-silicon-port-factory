@@ -1,0 +1,1087 @@
+/// Synchronous and prepared Metal 4 execution backend for Direct3D 8/9 Shader Model 1-3.
+///
+/// Mirrors `crates/sm13-metal` on top of `native_sm13`, `metal_core`, `port_metal4`,
+/// `shader_types`, and `pso_manifest` with zero Objective-C/C sources of its own and
+/// explicit `.close()` lifecycle management on every owned Metal handle.
+///
+/// # Reserved `port_guest_mem` Slots
+///
+/// - **Process-global atomic slot `40` (`GLOBAL_SLOT_SM13`):** lazily holds a single
+///   `std.hot` handle to `Shared<Mutex<RuntimeState>>` for the process-wide shader cache,
+///   upload pool, and verified recipe-pair index. (Leaves `8..11` `x86_exec`, `12..13`
+///   `port_signals`, `16..31` `metal_core`, and `32..39` untouched.)
+/// - **Fast TLS slots:** none consumed (`run_cache_only` allocates one dynamic
+///   `pthread_key_t` via `port_guest_mem.GuestMemSys.tls_key_create`, lazily stored in
+///   `RuntimeState`).
+namespace sm13_metal
+
+// Note: Blood 0.0.19 `type` requires a `where` refinement predicate, so callers
+// name `pso_manifest.Sm13Blend`, `pso_manifest.Sm13Recipe`, and `native_sm13.Translation`
+// directly (matching `metal_core` conventions).
+
+/// Contract ABI version (forwarded from `native_sm13.ABI_VERSION`).
+pub const ABI_VERSION: u32 = native_sm13.ABI_VERSION
+
+/// Deterministic registration tag passed to `metal_core.recipes.register_sm13_hooks`
+/// (`"SM13M4\0\x01"` little-endian).
+pub const SM13_REPLAY_TAG: u64 = 0x0100_344D_3331_4D53u64
+
+/// Single reserved `port_guest_mem` process-global atomic slot for `sm13_metal` singleton state.
+pub const GLOBAL_SLOT_SM13: u32 = 40
+
+priv const MAX_LIVE_CACHE_ENTRIES: u64 = 256
+
+// ---------------------------------------------------------------------------
+// Unified error type
+// ---------------------------------------------------------------------------
+
+/// Typed error returned by `sm13_metal` compilation, validation, linking, and draw paths.
+@derive(Eq, Show)
+pub enum Sm13Error {
+    Unavailable { message: str }
+    InvalidArgument { message: str }
+    Unsupported { message: str }
+    Incompatible { message: str }
+    CacheOnly { message: str }
+    NotFound { message: str }
+    Metal { message: str }
+    Io { message: str }
+    Failed { message: str }
+}
+
+pub fn Sm13Error.message(e: Sm13Error) -> str {
+    match e {
+        .Unavailable { message } => message.clone()
+        .InvalidArgument { message } => message.clone()
+        .Unsupported { message } => message.clone()
+        .Incompatible { message } => message.clone()
+        .CacheOnly { message } => message.clone()
+        .NotFound { message } => message.clone()
+        .Metal { message } => message.clone()
+        .Io { message } => message.clone()
+        .Failed { message } => message.clone()
+    }
+}
+
+pub fn Sm13Error.to_core_error(e: Sm13Error) -> metal_core.CoreError {
+    match e {
+        .Unavailable { message } => .Unavailable { message: message.clone() }
+        .InvalidArgument { message } => .InvalidArgument { message: message.clone() }
+        .Unsupported { message } => .InvalidArgument { message: message.clone() }
+        .Incompatible { message } => .InvalidArgument { message: message.clone() }
+        .CacheOnly { message } => .ArchiveMiss { message: message.clone() }
+        .NotFound { message } => .Io { message: message.clone() }
+        .Metal { message } => .Metal { message: message.clone() }
+        .Io { message } => .Io { message: message.clone() }
+        .Failed { message } => .Failed { message: message.clone() }
+    }
+}
+
+pub fn err_from_metal(e: port_metal4.MetalError) -> Sm13Error {
+    match e {
+        .Unavailable { message } => .Unavailable { message: message.clone() }
+        .InvalidArgument { message } => .InvalidArgument { message: message.clone() }
+        .OutOfBounds => .InvalidArgument { message: "Metal operation out of bounds" }
+        .Failed { message } => .Metal { message: message.clone() }
+    }
+}
+
+pub fn err_from_core(e: metal_core.CoreError) -> Sm13Error {
+    match e {
+        .Unavailable { message } => .Unavailable { message: message.clone() }
+        .InvalidArgument { message } => .InvalidArgument { message: message.clone() }
+        .OutOfBounds => .InvalidArgument { message: "out of bounds" }
+        .Io { message } => .Io { message: message.clone() }
+        .Metal { message } => .Metal { message: message.clone() }
+        .Manifest { message } => .InvalidArgument { message: message.clone() }
+        .Shader { message } => .InvalidArgument { message: message.clone() }
+        .Mem { message } => .Failed { message: message.clone() }
+        .NotRegistered { message } => .Unavailable { message: message.clone() }
+        .ArchiveMiss { message } => .CacheOnly { message: message.clone() }
+        .AlreadyExists { message } => .Failed { message: message.clone() }
+        .Failed { message } => .Failed { message: message.clone() }
+    }
+}
+
+pub fn err_from_sm13(e: native_sm13.Sm13Error) -> Sm13Error {
+    match e.kind {
+        .Invalid => .InvalidArgument { message: e.to_string() }
+        .Unsupported => .Unsupported { message: e.to_string() }
+    }
+}
+
+pub fn err_from_manifest(e: pso_manifest.ManifestError) -> Sm13Error {
+    .InvalidArgument { message: e.message() }
+}
+
+pub fn err_from_shader(e: shader_types.ShaderError) -> Sm13Error {
+    match e {
+        .Unsupported { message } => .Unsupported { message: message.clone() }
+        .StageMismatch { .. } => .Incompatible { message: e.message() }
+        .Io { message } => .Io { message: message.clone() }
+        .Metal { message } => .Metal { message: message.clone() }
+        _ => .InvalidArgument { message: e.message() }
+    }
+}
+
+pub fn err_from_io(e: std.sys.IoError) -> Sm13Error {
+    let msg = e.kind.message()
+    if e.path.is_empty() {
+        .Io { message: msg }
+    } else {
+        .Io { message: "${e.path}: $msg" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public draw data types
+// ---------------------------------------------------------------------------
+
+/// A validated SM 1-3 stage and its retained `MTLLibrary`.
+///
+/// Keeping metadata private prevents callers from supplying a binding layout
+/// that disagrees with compiled code. Every `Shader` owns one retained reference
+/// to its `MTLLibrary`; call `Shader.close(move s)` when done (and `Shader.share`
+/// if an additional owned handle is needed).
+pub struct Shader {
+    priv translation: native_sm13.Translation
+    priv library: port_metal4.Library
+    priv key: shader_types.Hash128
+    priv request: pso_manifest.Sm13StageRequest
+    priv origin: ShaderOrigin
+}
+
+/// The same bindings and linkage on both live and portable paths.
+/// Precompiled portable stages carry an empty `msl` string.
+pub fn Shader.translation(s: Shader) -> native_sm13.Translation {
+    s.translation.clone()
+}
+
+/// Canonical `(original_hash, optimize)` stage request identity.
+pub fn Shader.request(s: Shader) -> pso_manifest.Sm13StageRequest {
+    s.request
+}
+
+/// Deterministic 128-bit stage library identity used to key Tier-2 render pipelines.
+pub fn Shader.key(s: Shader) -> shader_types.Hash128 {
+    s.key
+}
+
+/// True when `s` was opened from a portable `.aw2s` / `CompiledShader` artifact.
+pub fn Shader.is_portable(s: Shader) -> bool {
+    s.origin is .Portable { .. }
+}
+
+/// Borrowed handle to the underlying `MTLLibrary` (retain explicitly if it must outlive `s`).
+pub fn Shader.library_handle(s: Shader) -> port_metal4.Library {
+    s.library
+}
+
+/// Retain an additional owned `Shader` handle sharing the same `MTLLibrary`.
+pub fn Shader.share(s: Shader) -> Shader needs { port_metal4.Metal4Ffi } {
+    Shader {
+        translation: s.translation.clone()
+        library: s.library.retain()
+        key: s.key
+        request: s.request
+        origin: s.origin.clone()
+    }
+}
+
+/// Release the owned `MTLLibrary` reference held by `s`.
+pub fn Shader.close(move s: Shader) needs { port_metal4.Metal4Ffi } {
+    port_metal4.release(s.library.handle())
+}
+
+/// Numeric `D3DTEXTUREADDRESS` and `D3DTEXTUREFILTERTYPE` values.
+@derive(Copy, Eq, Show)
+pub struct Sampler {
+    pub address: [u32; 2]
+    pub min: u32
+    pub mag: u32
+    pub mip: u32
+    pub srgb: bool
+}
+
+/// Default sampler: `WRAP`/`WRAP`, `POINT`/`POINT`, `NONE` mip, linear (non-sRGB).
+pub fn Sampler.default() -> Sampler {
+    Sampler {
+        address: [D3DTADDRESS_WRAP, D3DTADDRESS_WRAP]
+        min: D3DTEXF_POINT
+        mag: D3DTEXF_POINT
+        mip: D3DTEXF_NONE
+        srgb: false
+    }
+}
+
+/// Tightly packed mip levels of one D3D 2D texture, starting at mip 0.
+pub struct Texture {
+    pub register: u16
+    pub width: u32
+    pub height: u32
+    pub format: u32
+    pub levels: Vec<Vec<u8>>
+    pub sampler: Sampler
+}
+
+/// Per-stage dynamic inputs paired with a `Shader` passed separately by `view`.
+pub struct Stage {
+    /// Packed constant bytes from `native_sm13.Bindings.pack_constants`.
+    pub constants: Vec<u8> = []
+    pub textures: Vec<Texture> = []
+}
+
+pub fn Stage.empty() -> Stage {
+    Stage { constants: [], textures: [] }
+}
+
+/// One vertex attribute declaration (`D3DDECLTYPE`; the first 8 also match `D3DVSDT`).
+@derive(Copy, Eq, Show)
+pub struct Attribute {
+    pub register: u16
+    pub stream: u16
+    pub offset: u32
+    pub format: u8
+}
+
+/// Byte width of `a.format` (4, 8, 12, or 16).
+pub fn Attribute.size(a: Attribute) -> u32 fails { Sm13Error } {
+    try { pso_manifest.sm13_attribute_size(a.format)? } catch {
+        e => fail err_from_manifest(e)
+    }
+}
+
+/// One vertex buffer stream bound at `slot` (`0..16`).
+pub struct Stream {
+    pub slot: u16
+    pub stride: u32
+    pub bytes: Vec<u8>
+}
+
+/// Streams start at vertex zero. Indices, when present, have already been
+/// rebased into this window. Triangle fans are expanded by the caller.
+pub struct Geometry {
+    pub strip: bool
+    pub vertex_count: u32
+    pub indices: Option<Vec<u32>>
+    pub attributes: Vec<Attribute>
+    pub streams: Vec<Stream>
+}
+
+/// Viewport, depth range, optional scissor, culling, color write mask, and blend state.
+/// Intentionally non-`Copy` (> 64 bytes).
+pub struct Raster {
+    /// `x, y, width, height` in D3D8/9 window coordinates.
+    pub viewport: [u32; 4]
+    pub depth_range: [f32; 2]
+    /// Optional `left, top, right, bottom` in target coordinates.
+    pub scissor: Option<[u32; 4]>
+    /// `D3DCULL`: `1=None`, `2=CW (Front)`, `3=CCW (Back)`.
+    pub cull: u32
+    /// `D3DCOLORWRITEENABLE` bitmask (`R=1, G=2, B=4, A=8`).
+    pub write_mask: u8
+    pub blend: Option<pso_manifest.Sm13Blend>
+}
+
+/// Dimensions and format of the tightly packed CPU-backed render target passed to `draw`.
+@derive(Copy, Eq, Show)
+pub struct TargetDesc {
+    pub width: u32
+    pub height: u32
+    /// `D3DFMT_A8R8G8B8` (21) or `D3DFMT_X8R8G8B8` (22).
+    pub format: u32
+}
+
+/// Render-pass target descriptor for `prepare_draw_on` / `Context.prepare_draw`.
+/// Supports `D3DFMT_A8R8G8B8` (21), `D3DFMT_X8R8G8B8` (22), and `D3DFMT_A8B8G8R8` (32),
+/// plus optional depth/stencil attachments and `DepthStencilState`.
+/// Intentionally non-`Copy` (> 64 bytes).
+pub struct PassTarget {
+    pub texture: port_metal4.Texture
+    pub width: u32
+    pub height: u32
+    pub format: u32
+    pub load_action: u32
+    pub store_action: u32
+    pub clear_r: f64
+    pub clear_g: f64
+    pub clear_b: f64
+    pub clear_a: f64
+    pub depth: Option<port_metal4.RenderPassDepthDesc>
+    pub stencil: Option<port_metal4.RenderPassStencilDesc>
+    pub depth_stencil_state: Option<port_metal4.DepthStencilState>
+    pub stencil_ref: u32
+}
+
+/// Construct a clear-and-store `PassTarget` with no depth/stencil attachments.
+pub fn PassTarget.clear_store(
+    texture: port_metal4.Texture,
+    width: u32,
+    height: u32,
+    format: u32,
+    r: f64,
+    g: f64,
+    b: f64,
+    a: f64,
+) -> PassTarget {
+    PassTarget {
+        texture
+        width
+        height
+        format
+        load_action: port_metal4.LOAD_ACTION_CLEAR
+        store_action: port_metal4.STORE_ACTION_STORE
+        clear_r: r
+        clear_g: g
+        clear_b: b
+        clear_a: a
+        depth: .None
+        stencil: .None
+        depth_stencil_state: .None
+        stencil_ref: 0
+    }
+}
+
+/// Construct a load-and-store `PassTarget` with no depth/stencil attachments.
+pub fn PassTarget.load_store(
+    texture: port_metal4.Texture,
+    width: u32,
+    height: u32,
+    format: u32,
+) -> PassTarget {
+    PassTarget {
+        texture
+        width
+        height
+        format
+        load_action: port_metal4.LOAD_ACTION_LOAD
+        store_action: port_metal4.STORE_ACTION_STORE
+        clear_r: 0.0
+        clear_g: 0.0
+        clear_b: 0.0
+        clear_a: 0.0
+        depth: .None
+        stencil: .None
+        depth_stencil_state: .None
+        stencil_ref: 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal runtime state & singleton slot
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+priv struct LiveCacheKey {
+    device_registry_id: u64
+    raw_hash: shader_types.Hash128
+    byte_len: u64
+    stage_raw: u32
+    optimize: bool
+}
+
+priv struct LiveCacheEntry {
+    translation: native_sm13.Translation
+    library: port_metal4.Library
+    key: shader_types.Hash128
+}
+
+/// Ownership flags passed to `Context.open_with_cache`.
+@derive(Copy, Eq, Show, Default)
+pub struct ContextOwnership {
+    pub owns_cache: bool = false
+    pub owns_writer: bool = false
+}
+
+priv struct RuntimeState {
+    live_cache: Map<LiveCacheKey, LiveCacheEntry>
+    pool: UploadPool
+    pairs: Option<PairsIndex>
+    cache_only_tls_key: Option<u32>
+    fallback_writer_init: bool
+    fallback_writer: Option<metal_core.recipes.RecipeWriter>
+    last_capture_error: Option<str>
+}
+
+priv fn runtime_state_new() -> RuntimeState {
+    RuntimeState {
+        live_cache: Map.new()
+        pool: upload_pool_new()
+        pairs: .None
+        cache_only_tls_key: .None
+        fallback_writer_init: false
+        fallback_writer: .None
+        last_capture_error: .None
+    }
+}
+
+priv fn record_capture_error(state_box: u64, msg: str) {
+    let .Some(cell) = metal_core.clone_shared_box<Mutex<RuntimeState>>(state_box) else { return }
+    defer Shared.release_mutex(move cell)
+    Shared.with_mutex(cell) { mut rt =>
+        rt.last_capture_error = .Some(msg.clone())
+    }
+}
+
+priv fn clear_live_cache(mut cache: Map<LiveCacheKey, LiveCacheEntry>) needs { port_metal4.Metal4Ffi } {
+    let keys = cache.keys_view()
+    for i in 0u64..keys.len() {
+        if cache.lookup(keys[i]) is .Some(entry) {
+            port_metal4.release(entry.library.handle())
+        }
+    }
+    let empty: Map<LiveCacheKey, LiveCacheEntry> = Map.new()
+    cache = empty
+}
+
+priv fn runtime_state_clear_handles(
+    mut rt: RuntimeState,
+    dev: Option<metal_core.device.Device>,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    clear_live_cache(mut rt.live_cache)
+    upload_pool_clear_handles(mut rt.pool, dev)
+    rt.pairs = .None
+    if rt.fallback_writer is .Some(w) {
+        w.close()
+        rt.fallback_writer = .None
+    }
+    rt.fallback_writer_init = false
+    rt.last_capture_error = .None
+}
+
+priv fn global_state_box() -> u64 needs { port_guest_mem.GuestMemSys } fails { Sm13Error } {
+    let existing = port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_SM13)
+    if existing != 0u64 {
+        return existing
+    }
+    let shared = Shared.new_mutex(runtime_state_new())
+    let raw = match std.hot.try_box_new_shared<Shared<Mutex<RuntimeState>>>(move shared) {
+        .Ok(h) => h
+        .Err(unconsumed) => {
+            Shared.release_mutex(move unconsumed)
+            fail .Failed { message: "failed to allocate sm13_metal global state slot" }
+        }
+    }
+    let exp: u64 = 0
+    if port_guest_mem.GuestMemSys.global_cas(GLOBAL_SLOT_SM13, mut exp, raw) != 0 {
+        return raw
+    }
+    if std.hot.try_box_into_inner<Shared<Mutex<RuntimeState>>>(raw) is .Some(loser) {
+        Shared.release_mutex(move loser)
+    }
+    exp
+}
+
+priv fn global_cache_only_tls_key() -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    let raw = match (try global_state_box()) {
+        .Ok(h) => h
+        .Err(_) => return .None
+    }
+    let .Some(cell) = metal_core.clone_shared_box<Mutex<RuntimeState>>(raw) else { return .None }
+    defer Shared.release_mutex(move cell)
+    Shared.with_mutex(cell) { mut rt =>
+        if rt.cache_only_tls_key is .Some(k) {
+            return .Some(k)
+        }
+        let key: u32 = 0
+        let rc = port_guest_mem.GuestMemSys.tls_key_create(mut key, .None)
+        if rc != 0 {
+            return .None
+        }
+        rt.cache_only_tls_key = .Some(key)
+        .Some(key)
+    }
+}
+
+/// True while executing inside `run_cache_only` on the current OS thread.
+pub fn is_cache_only_mode() -> bool needs { port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_SM13)
+    if raw == 0u64 { return false }
+    let .Some(cell) = metal_core.clone_shared_box<Mutex<RuntimeState>>(raw) else { return false }
+    let key_opt = Shared.with_mutex(cell) { mut rt => rt.cache_only_tls_key }
+    Shared.release_mutex(move cell)
+    match key_opt {
+        .Some(k) => port_guest_mem.GuestMemSys.tls_key_get(k) != 0u64
+        .None => false
+    }
+}
+
+priv fn restore_tls_key(key: u32, prev: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = port_guest_mem.GuestMemSys.tls_key_set(key, prev)
+}
+
+/// Execute `f` in thread-local cache-only mode (live SM 1-3 compilation and live
+/// handle draws are rejected before touching Metal).
+pub fn run_cache_only<R>(
+    f: () -> R from { f } fails E,
+) -> R needs { port_guest_mem.GuestMemSys } fails { Sm13Error, E } {
+    let .Some(key) = global_cache_only_tls_key() else {
+        fail .Failed { message: "failed to create SM1-3 cache-only TLS key" }
+    }
+    let prev = port_guest_mem.GuestMemSys.tls_key_get(key)
+    if port_guest_mem.GuestMemSys.tls_key_set(key, 1u64) != 0 {
+        fail .Failed { message: "failed to set SM1-3 cache-only TLS flag" }
+    }
+    defer restore_tls_key(key, prev)
+    f()?
+}
+
+/// True when live SM 1-3 compilation is disallowed (cache-only scope, archive-only
+/// scope, `PORT_SHADER_BACKEND=cache-only`, or active sealed bundle).
+pub fn sm13_requires_cache() -> bool needs { port_guest_mem.GuestMemSys, std.sys.Env, Sm13ArtifactStore } {
+    let env_backend = shader_types.BackendKind.from_env_values(
+        std.sys.Env.var(shader_types.ENV_SHADER_BACKEND),
+        std.sys.Env.var(shader_types.ENV_SHADER_BACKEND_LEGACY),
+    )
+    let policy = shader_types.CompilePolicyState {
+        is_ios: false
+        cache_only_scope: is_cache_only_mode()
+        archive_only_scope: metal_core.pipeline.is_archive_only_mode()
+        env_backend: env_backend
+        sealed: Sm13ArtifactStore.active_bundle().is_some()
+        initialized_backend: .None
+    }
+    shader_types.source_compilation_disabled(policy)
+}
+
+/// Return the default Metal 4 `Device`, failing with `Unavailable` when absent.
+pub fn gpu() -> metal_core.device.Device needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Sm13Error } {
+    match metal_core.device() {
+        .Some(d) if d.metal4 => d
+        _ => fail .Unavailable { message: "native SM1-3 needs a Metal 4 device" }
+    }
+}
+
+/// Validate cross-stage SM 1-3 linkage via `native_sm13.validate_link`.
+pub fn validate_link(vs: Shader, ps: Shader) fails { Sm13Error } {
+    try { native_sm13.validate_link(vs.translation, ps.translation)? } catch {
+        e => fail err_from_sm13(e)
+    }
+}
+
+/// Create a retained `port_metal4.DepthStencilState` from a D3D8/9 `DepthStencilConfig`.
+/// Caller must release the returned handle via `port_metal4.release`.
+pub fn create_depth_stencil_state(
+    dev: port_metal4.Device,
+    cfg: DepthStencilConfig,
+    label: str,
+) -> port_metal4.DepthStencilState needs { port_metal4.Metal4Ffi } fails { Sm13Error } {
+    let desc = cfg.to_metal_desc()?
+    try { port_metal4.DepthStencilState.new(dev, desc, label)? } catch {
+        e => fail err_from_metal(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal compilation & caching
+// ---------------------------------------------------------------------------
+
+priv fn lookup_live_cache(
+    state_box: u64,
+    ckey: LiveCacheKey,
+) -> Option<LiveCacheEntry> needs { port_metal4.Metal4Ffi } {
+    let .Some(cell) = metal_core.clone_shared_box<Mutex<RuntimeState>>(state_box) else { return .None }
+    defer Shared.release_mutex(move cell)
+    Shared.with_mutex(cell) { mut rt =>
+        match rt.live_cache.lookup(ckey) {
+            .Some(entry) => .Some(LiveCacheEntry {
+                translation: entry.translation.clone()
+                library: entry.library.retain()
+                key: entry.key
+            })
+            .None => .None
+        }
+    }
+}
+
+priv fn insert_live_cache(
+    state_box: u64,
+    ckey: LiveCacheKey,
+    t: native_sm13.Translation,
+    library: port_metal4.Library,
+    key: shader_types.Hash128,
+) needs { port_metal4.Metal4Ffi } {
+    let .Some(cell) = metal_core.clone_shared_box<Mutex<RuntimeState>>(state_box) else { return }
+    defer Shared.release_mutex(move cell)
+    Shared.with_mutex(cell) { mut rt =>
+        if rt.live_cache.len() < MAX_LIVE_CACHE_ENTRIES && !rt.live_cache.contains(ckey) {
+            rt.live_cache.insert(ckey, LiveCacheEntry {
+                translation: t.clone()
+                library: library.retain()
+                key: key
+            })
+        }
+    }
+}
+
+priv fn copy_bytes_vec(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() { out.push(bytes[i]) }
+    out
+}
+
+priv fn compile_shader_with(
+    dev_opt: Option<metal_core.device.Device>,
+    state_box: u64,
+    cache_only: bool,
+    bytes: [u8],
+    expected: shader_types.ShaderStage,
+    optimize: bool,
+) -> Shader needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, Sm13ArtifactStore } fails { Sm13Error } {
+    register_pso_hooks()
+    if cache_only {
+        let artifact = try { Sm13ArtifactStore.load_stage(bytes, expected, optimize)? } catch {
+            e => fail .CacheOnly { message: "SM1-3 cache-only or archive-only load: ${e.message()}" }
+        }
+        let dev = match dev_opt {
+            .Some(d) => d.dev
+            .None => gpu()?.dev
+        }
+        let sealed = Sm13ArtifactStore.active_bundle().is_some()
+        return Shader.from_artifact_on(dev, artifact, sealed)?
+    }
+    let dev = match dev_opt {
+        .Some(d) => d
+        .None => gpu()?
+    }
+    let raw_hash = shader_types.hash128(bytes)
+    let capturing = Sm13ArtifactStore.is_capturing()
+    let ckey = LiveCacheKey {
+        device_registry_id: dev.registry_id
+        raw_hash: raw_hash
+        byte_len: bytes.len()
+        stage_raw: expected.to_raw()
+        optimize: optimize
+    }
+    if !capturing {
+        if lookup_live_cache(state_box, ckey) is .Some(hit) {
+            return Shader {
+                translation: hit.translation
+                library: hit.library
+                key: hit.key
+                request: pso_manifest.Sm13StageRequest { hash: raw_hash, optimize }
+                origin: .Live { bytes: copy_bytes_vec(bytes) }
+            }
+        }
+    }
+    let t = try { native_sm13.translate_with_options(bytes, optimize)? } catch {
+        e => fail err_from_sm13(e)
+    }
+    if t.version.stage != expected {
+        fail .Incompatible { message: "expected ${expected.as_str()}, got ${t.version.to_string()}" }
+    }
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+    let library = try {
+        metal_core.m41.library_from_source(
+            dev.dev,
+            t.msl,
+            metal_core.m41.SourceCompileOpts {
+                math_mode: port_metal4.MATH_MODE_SAFE
+                round_to_zero: false
+            },
+        )?
+    } catch {
+        e => fail .Metal { message: "${t.version.to_string()} MSL compilation: ${err_from_core(e).message()}" }
+    }
+    if capturing {
+        if (try Sm13ArtifactStore.record_stage_request(bytes, expected, optimize)) is .Err(e) {
+            record_capture_error(state_box, "SM1-3 stage capture failed: ${e.message()}")
+        }
+    }
+    let key = pso_manifest.sm13_live_stage_key(t.stage_key(bytes))
+    if !capturing {
+        insert_live_cache(state_box, ckey, t, library, key)
+    }
+    Shader {
+        translation: t
+        library: library
+        key: key
+        request: pso_manifest.Sm13StageRequest { hash: raw_hash, optimize }
+        origin: .Live { bytes: copy_bytes_vec(bytes) }
+    }
+}
+
+priv fn draw_with(
+    dev: metal_core.device.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    writer_opt: Option<metal_core.recipes.RecipeWriter>,
+    state_box: u64,
+    cache_only: bool,
+    vs: Shader,
+    vs_stage: Stage,
+    ps: Shader,
+    ps_stage: Stage,
+    geometry: Geometry,
+    raster: Raster,
+    target: TargetDesc,
+    mut pixels: [u8],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, Sm13ArtifactStore } fails { Sm13Error } {
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+
+    let regions = raster.regions(target.width, target.height)?
+    if target.format != D3DFMT_A8R8G8B8 && target.format != D3DFMT_X8R8G8B8 {
+        fail .Unsupported { message: "unsupported render target D3DFORMAT ${target.format}" }
+    }
+    check_image_dimensions(target.width, target.height, 4, pixels.len())?
+    let fetch = geometry.fetch(vs.translation)?
+    validate_stage_bindings(vs.translation, vs_stage)?
+    validate_stage_bindings(ps.translation, ps_stage)?
+
+    let recipe = pso_manifest.Sm13Recipe {
+        vs: vs.request
+        ps: ps.request
+        attributes: fetch.clone()
+        target_format: target.format
+        write_mask: raster.write_mask
+        blend: raster.blend
+    }
+    let pso = draw_pipeline_on(state_box, cache, writer_opt, cache_only, vs, ps, recipe)?
+    defer port_metal4.release(pso.handle())
+
+    let .Some(cell) = metal_core.clone_shared_box<Mutex<RuntimeState>>(state_box) else {
+        fail .Unavailable { message: "sm13_metal runtime state is closed" }
+    }
+    defer Shared.release_mutex(move cell)
+    let res: Result<Vec<u8>, Sm13Error> = Shared.with_mutex(cell) { mut rt =>
+        try {
+            execute_sync_draw_locked(
+                mut rt.pool, dev, pso,
+                vs.translation, vs_stage,
+                ps.translation, ps_stage,
+                geometry, fetch, regions, target, pixels,
+            )?
+        }
+    }
+    let out = res?
+    for i in 0u64..pixels.len() {
+        pixels[i] = out[i]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Explicit owned `Context` (isolated caches & deterministic `.close()`)
+// ---------------------------------------------------------------------------
+
+/// Owned SM 1-3 execution context with isolated live shader cache, upload pool,
+/// recipe-pair index, and `PipelineCache` (plus optional `RecipeWriter`).
+///
+/// Shares the default `metal_core.device.Device` by default so `PooledUploadRing`
+/// chunks stay registered against the shared residency set. Call `Context.close(move ctx)`
+/// to release all owned Metal handles cleanly.
+pub struct Context {
+    priv dev: metal_core.device.Device
+    priv cache: metal_core.pipeline.PipelineCache
+    priv owns_cache: bool
+    priv writer: Option<metal_core.recipes.RecipeWriter>
+    priv owns_writer: bool
+    priv state_box: u64
+    priv closed: bool
+}
+
+/// Open an isolated `Context` on the default Metal 4 device with a memory-only
+/// `PipelineCache` and optional `RecipeWriter` (not owned by `Context`).
+pub fn Context.open_memory(
+    writer: Option<metal_core.recipes.RecipeWriter>,
+) -> Context needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs } fails { Sm13Error } {
+    let dev = gpu()?
+    let cfg = pso_manifest.PipelineCacheConfig {
+        dir: .None
+        max_archives: pso_manifest.DEFAULT_MAX_ARCHIVES_MACOS
+        flush_on_drop: false
+    }
+    let cache = try { metal_core.pipeline.PipelineCache.open(dev.dev, cfg)? } catch {
+        e => fail err_from_core(e)
+    }
+    match (try Context.open_with_cache(dev, cache, writer, ContextOwnership { owns_cache: true, owns_writer: false })) {
+        .Ok(ctx) => ctx
+        .Err(e) => {
+            cache.close()
+            fail e
+        }
+    }
+}
+
+/// Open a `Context` wrapping an explicit `Device`, `PipelineCache`, and optional `RecipeWriter`.
+pub fn Context.open_with_cache(
+    dev: metal_core.device.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    writer: Option<metal_core.recipes.RecipeWriter>,
+    ownership: ContextOwnership,
+) -> Context fails { Sm13Error } {
+    let shared = Shared.new_mutex(runtime_state_new())
+    let raw = match std.hot.try_box_new_shared<Shared<Mutex<RuntimeState>>>(move shared) {
+        .Ok(h) => h
+        .Err(unconsumed) => {
+            Shared.release_mutex(move unconsumed)
+            fail .Failed { message: "failed to allocate Context state slot" }
+        }
+    }
+    Context {
+        dev: dev.clone()
+        cache: cache
+        owns_cache: ownership.owns_cache
+        writer: writer
+        owns_writer: ownership.owns_writer
+        state_box: raw
+        closed: false
+    }
+}
+
+/// Return the most recent non-fatal stage/pair capture error recorded by `ctx`, if any.
+pub fn Context.last_capture_error(ctx: Context) -> Option<str> {
+    let .Some(cell) = metal_core.clone_shared_box<Mutex<RuntimeState>>(ctx.state_box) else { return .None }
+    defer Shared.release_mutex(move cell)
+    Shared.with_mutex(cell) { mut rt => rt.last_capture_error.clone() }
+}
+
+pub fn Context.device(ctx: Context) -> metal_core.device.Device {
+    ctx.dev.clone()
+}
+
+pub fn Context.pipeline_cache(ctx: Context) -> metal_core.pipeline.PipelineCache {
+    ctx.cache
+}
+
+/// Return current live shader cache entry count.
+pub fn Context.live_cache_len(ctx: Context) -> u64 {
+    let .Some(cell) = metal_core.clone_shared_box<Mutex<RuntimeState>>(ctx.state_box) else { return 0 }
+    defer Shared.release_mutex(move cell)
+    Shared.with_mutex(cell) { mut rt => rt.live_cache.len() }
+}
+
+/// Return upload-pool object counts.
+pub fn Context.pool_stats(ctx: Context) -> PoolStats {
+    let .Some(cell) = metal_core.clone_shared_box<Mutex<RuntimeState>>(ctx.state_box) else {
+        return PoolStats { has_tables: false, cached_samplers: 0, has_render_target: false, free_textures: 0 }
+    }
+    defer Shared.release_mutex(move cell)
+    Shared.with_mutex(cell) { mut rt => upload_pool_stats(rt.pool) }
+}
+
+/// Override the maximum number of cached `MTLSamplerState` objects in `ctx`'s pool
+/// (clamped to `0..=DEFAULT_MAX_CACHED_SAMPLERS`; useful for testing overflow retention).
+pub fn Context.set_max_cached_samplers(ctx: Context, limit: u64) {
+    let .Some(cell) = metal_core.clone_shared_box<Mutex<RuntimeState>>(ctx.state_box) else { return }
+    defer Shared.release_mutex(move cell)
+    Shared.with_mutex(cell) { mut rt =>
+        rt.pool.max_cached_samplers = if limit > DEFAULT_MAX_CACHED_SAMPLERS {
+            DEFAULT_MAX_CACHED_SAMPLERS
+        } else {
+            limit
+        }
+    }
+}
+
+/// Compile raw little-endian SM 1-3 bytecode bytes using `ctx`'s isolated live cache.
+pub fn Context.compile(
+    ctx: Context,
+    bytes: [u8],
+    expected: shader_types.ShaderStage,
+    optimize: bool,
+) -> Shader needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, Sm13ArtifactStore } fails { Sm13Error } {
+    if ctx.closed { fail .Unavailable { message: "sm13_metal Context is closed" } }
+    compile_shader_with(.Some(ctx.dev.clone()), ctx.state_box, sm13_requires_cache(), bytes, expected, optimize)?
+}
+
+/// Compile SM 1-3 DWORD tokens using `ctx`'s isolated live cache.
+pub fn Context.compile_words(
+    ctx: Context,
+    words: [u32],
+    expected: shader_types.ShaderStage,
+    optimize: bool,
+) -> Shader needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, Sm13ArtifactStore } fails { Sm13Error } {
+    let bytes = pack_u32_le(words)
+    ctx.compile(bytes, expected, optimize)?
+}
+
+/// Open a portable SM 1-3 `CompiledShader` on `ctx`'s device.
+pub fn Context.from_artifact(
+    ctx: Context,
+    shader: shader_types.CompiledShader,
+) -> Shader needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, Sm13ArtifactStore } fails { Sm13Error } {
+    if ctx.closed { fail .Unavailable { message: "sm13_metal Context is closed" } }
+    let sealed = Sm13ArtifactStore.active_bundle().is_some()
+    Shader.from_artifact_on(ctx.dev.dev, shader, sealed)?
+}
+
+/// Execute a synchronous draw into a CPU-backed `A8R8G8B8` or `X8R8G8B8` surface via `ctx`.
+/// On failure, `pixels` remains byte-for-byte unchanged.
+pub fn Context.draw(
+    ctx: Context,
+    vs: Shader,
+    vs_stage: Stage,
+    ps: Shader,
+    ps_stage: Stage,
+    geometry: Geometry,
+    raster: Raster,
+    target: TargetDesc,
+    mut pixels: [u8],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, Sm13ArtifactStore } fails { Sm13Error } {
+    if ctx.closed { fail .Unavailable { message: "sm13_metal Context is closed" } }
+    draw_with(
+        ctx.dev, ctx.cache, ctx.writer, ctx.state_box, sm13_requires_cache(),
+        vs, vs_stage, ps, ps_stage, geometry, raster, target, mut pixels,
+    )?
+}
+
+/// Prepare a standalone draw targeting a caller-owned `port_metal4.Texture` (including
+/// `RGBA8Unorm` and optional depth/stencil) for explicit `CommandQueue.commit` / `SharedEvent` use.
+pub fn Context.prepare_draw(
+    ctx: Context,
+    vs: Shader,
+    vs_stage: Stage,
+    ps: Shader,
+    ps_stage: Stage,
+    geometry: Geometry,
+    raster: Raster,
+    pass: PassTarget,
+    label: str,
+) -> PreparedDraw needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Sm13Error } {
+    if ctx.closed { fail .Unavailable { message: "sm13_metal Context is closed" } }
+    prepare_draw_on(ctx.dev.dev, ctx.cache, vs, vs_stage, ps, ps_stage, geometry, raster, pass, label)?
+}
+
+/// Release all cached libraries, textures, samplers, argument tables, and upload chunks held by `ctx`.
+pub fn Context.trim_caches(ctx: Context) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(cell) = metal_core.clone_shared_box<Mutex<RuntimeState>>(ctx.state_box) else { return }
+    defer Shared.release_mutex(move cell)
+    let dev_copy = ctx.dev.clone()
+    Shared.with_mutex(cell) { mut rt =>
+        runtime_state_clear_handles(mut rt, .Some(dev_copy.clone()))
+    }
+}
+
+/// Release every owned Metal handle and close owned `PipelineCache` / `RecipeWriter`.
+pub fn Context.close(move ctx: Context) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if ctx.closed { return }
+    ctx.closed = true
+    if ctx.state_box != 0u64 {
+        if std.hot.try_box_into_inner<Shared<Mutex<RuntimeState>>>(ctx.state_box) is .Some(cell) {
+            let dev_copy = ctx.dev.clone()
+            Shared.release_mutex_with(move cell) { move rt =>
+                runtime_state_clear_handles(mut rt, .Some(dev_copy.clone()))
+            }
+        }
+        ctx.state_box = 0u64
+    }
+    if ctx.owns_cache {
+        ctx.cache.close()
+    }
+    if ctx.owns_writer {
+        if ctx.writer is .Some(w) {
+            w.close()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Process-wide convenience entry points (mirroring `crates/sm13-metal`)
+// ---------------------------------------------------------------------------
+
+/// Compile raw little-endian SM 1-3 bytecode bytes on the default Metal 4 device.
+/// Checks strict cache-only / archive-only mode before touching Metal.
+pub fn Shader.compile(
+    bytes: [u8],
+    expected: shader_types.ShaderStage,
+    optimize: bool,
+) -> Shader needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, Sm13ArtifactStore } fails { Sm13Error } {
+    let strict = sm13_requires_cache()
+    let box_id = if strict { 0u64 } else { global_state_box()? }
+    compile_shader_with(.None, box_id, strict, bytes, expected, optimize)?
+}
+
+/// Compile SM 1-3 DWORD tokens on the default Metal 4 device.
+pub fn Shader.compile_words(
+    words: [u32],
+    expected: shader_types.ShaderStage,
+    optimize: bool,
+) -> Shader needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, Sm13ArtifactStore } fails { Sm13Error } {
+    let bytes = pack_u32_le(words)
+    Shader.compile(bytes, expected, optimize)?
+}
+
+/// Resolve the process-wide `RecipeWriter` without hitting the upstream re-entrant
+/// mutex lock in `metal_core.recipes.global_writer()` when `PORT_PSO_MANIFEST` and
+/// `AW2_PSO_MANIFEST` are both unset (`global_writer` holds `SLOT_RECIPES` while
+/// calling `RecipeWriter.from_env` -> `effective_pso_manifest_env`).
+priv fn resolve_global_writer(
+    box_id: u64,
+) -> Option<metal_core.recipes.RecipeWriter> needs { port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } {
+    if metal_core.env_var_pair(pso_manifest.ENV_PSO_MANIFEST, pso_manifest.ENV_PSO_MANIFEST_LEGACY).is_some() {
+        return metal_core.recipes.global_writer()
+    }
+    let .Some(cell) = metal_core.clone_shared_box<Mutex<RuntimeState>>(box_id) else {
+        return .None
+    }
+    let cached: Option<Option<metal_core.recipes.RecipeWriter>> = Shared.with_mutex(cell) { mut rt =>
+        if rt.fallback_writer_init { .Some(rt.fallback_writer) } else { .None }
+    }
+    if cached is .Some(w) {
+        Shared.release_mutex(move cell)
+        return w
+    }
+    let opened = metal_core.recipes.RecipeWriter.from_env()
+    let (chosen, loser): (Option<metal_core.recipes.RecipeWriter>, Option<metal_core.recipes.RecipeWriter>) = Shared.with_mutex(cell) { mut rt =>
+        if rt.fallback_writer_init {
+            (rt.fallback_writer, opened)
+        } else {
+            rt.fallback_writer = opened
+            rt.fallback_writer_init = true
+            (opened, .None)
+        }
+    }
+    Shared.release_mutex(move cell)
+    if loser is .Some(w) {
+        w.close()
+    }
+    chosen
+}
+
+/// Encode a single synchronous draw on the default Metal 4 device, waiting for
+/// command feedback before reading the shared target back into `pixels`.
+/// On failure, `pixels` remains byte-for-byte unchanged.
+pub fn draw(
+    vs: Shader,
+    vs_stage: Stage,
+    ps: Shader,
+    ps_stage: Stage,
+    geometry: Geometry,
+    raster: Raster,
+    target: TargetDesc,
+    mut pixels: [u8],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, Sm13ArtifactStore } fails { Sm13Error } {
+    let dev = gpu()?
+    let cache = try { metal_core.pipeline.pso_cache()? } catch {
+        e => fail err_from_core(e)
+    }
+    let box_id = global_state_box()?
+    let writer = resolve_global_writer(box_id)
+    draw_with(
+        dev, cache, writer, box_id, sm13_requires_cache(),
+        vs, vs_stage, ps, ps_stage, geometry, raster, target, mut pixels,
+    )?
+}
+
+/// Return the most recent non-fatal stage/pair capture error recorded on the singleton.
+pub fn last_capture_error() -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_SM13)
+    if raw == 0u64 { return .None }
+    let .Some(cell) = metal_core.clone_shared_box<Mutex<RuntimeState>>(raw) else { return .None }
+    defer Shared.release_mutex(move cell)
+    Shared.with_mutex(cell) { mut rt => rt.last_capture_error.clone() }
+}
+
+/// Evict all cached libraries, textures, samplers, argument tables, and upload
+/// chunks from the process-wide `sm13_metal` singleton (for memory pressure or cleanup).
+pub fn trim_caches() needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_SM13)
+    if raw == 0u64 { return }
+    let .Some(cell) = metal_core.clone_shared_box<Mutex<RuntimeState>>(raw) else { return }
+    defer Shared.release_mutex(move cell)
+    let dev_opt = metal_core.device()
+    Shared.with_mutex(cell) { mut rt =>
+        runtime_state_clear_handles(mut rt, dev_opt)
+    }
+}

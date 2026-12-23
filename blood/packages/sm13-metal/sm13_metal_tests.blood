@@ -1,0 +1,1290 @@
+/// Unit and live-GPU tests for `sm13_metal`.
+///
+/// Covers:
+/// - Pure D3D8/9 -> Metal 4 state/format translation and checked validation.
+/// - All 5 tests ported from `crates/sm13-metal/src/tests.rs` (including live GPU
+///   SM 2.0/3.0 readback with `opt = false` and `true`, A8 vs X8 overlapping blend,
+///   vertex LOD + discard + static branch, and relative constant indexing + `rep`).
+/// - SM 1.1 offset vertex attribute, scissor, partial write mask, and archive-only
+///   live-handle rejection (from `crates/d3d12-metal/tests/gpu_sm13_pack.rs`).
+/// - Live Metal 4 end-to-end SM 2.0 draw into a `Shared` `RGBA8Unorm` texture using
+///   `def c0`, external `c1` via `pack_constants`, vertex color, and a sampled 2D
+///   texture, committed via `CommandQueue.commit` + `SharedEvent` wait and verified
+///   byte-for-byte via `Texture.get_bytes`.
+/// - Live-GPU depth-stencil pass (`D3DCMP_LESS`, near/far/nearer triangles).
+/// - Sampler cache overflow retention (verifying the fix for the Rust UAF),
+///   sampled `X8B8G8R8`/`L8`/`D3DCOLOR`/triangle-strip draws, and explicit `.close()`.
+/// - `Sm13RecipeHooks` registration & live layer, `RecipeWriter` recording,
+///   `Sm13ArtifactStore` directory/memory stores, `check_target`, and `replay_stage`.
+namespace sm13_metal
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+priv fn floats_le(vals: [f32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(vals.len() * 4)
+    for i in 0u64..vals.len() {
+        port_bytes.append_f32_le(mut out, vals[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn repeat_u8(val: u8, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for _ in 0u64..count { out.push(val) }
+    out
+}
+
+priv fn repeat_px(px: [u8; 4], count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(count * 4)
+    for _ in 0u64..count {
+        out.push(px[0])
+        out.push(px[1])
+        out.push(px[2])
+        out.push(px[3])
+    }
+    out
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn pixel_eq(buf: [u8], x: u64, y: u64, width: u64, want: [u8; 4]) -> bool {
+    let off = (y * width + x) * 4
+    buf[off] == want[0] && buf[off + 1] == want[1] && buf[off + 2] == want[2] && buf[off + 3] == want[3]
+}
+
+priv fn has_metal4_gpu() -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if metal_core.device() is .Some(d) { d.metal4 } else { false }
+}
+
+priv fn fullscreen_triangle_geom() -> Geometry {
+    Geometry {
+        strip: false
+        vertex_count: 3
+        indices: .None
+        attributes: [Attribute { register: 0, stream: 0, offset: 0, format: D3DDECLTYPE_FLOAT2 }]
+        streams: [Stream {
+            slot: 0
+            stride: 8
+            bytes: floats_le([-1.0f32, 1.0f32, 3.0f32, 1.0f32, -1.0f32, -3.0f32])
+        }]
+    }
+}
+
+priv fn basic_raster(w: u32, h: u32) -> Raster {
+    Raster {
+        viewport: [0, 0, w, h]
+        depth_range: [0.0f32, 1.0f32]
+        scissor: .None
+        cull: D3DCULL_NONE
+        write_mask: D3DCOLORWRITEENABLE_ALL
+        blend: .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Pure state mapping & validation tests (zero GPU)
+// ---------------------------------------------------------------------------
+
+test "d3d to metal vertex blend mask cull depth and sampler mappings" {
+    // Vertex formats
+    assert d3d_vertex_format(D3DDECLTYPE_FLOAT1)? == MTL_VERTEX_FORMAT_FLOAT
+    assert d3d_vertex_format(D3DDECLTYPE_FLOAT2)? == MTL_VERTEX_FORMAT_FLOAT2
+    assert d3d_vertex_format(D3DDECLTYPE_FLOAT3)? == MTL_VERTEX_FORMAT_FLOAT3
+    assert d3d_vertex_format(D3DDECLTYPE_FLOAT4)? == MTL_VERTEX_FORMAT_FLOAT4
+    assert d3d_vertex_format(D3DDECLTYPE_D3DCOLOR)? == MTL_VERTEX_FORMAT_UCHAR4_NORMALIZED_BGRA
+    assert d3d_vertex_format(D3DDECLTYPE_UBYTE4)? == MTL_VERTEX_FORMAT_UCHAR4
+    assert d3d_vertex_format(D3DDECLTYPE_SHORT2)? == MTL_VERTEX_FORMAT_SHORT2
+    assert d3d_vertex_format(D3DDECLTYPE_SHORT4)? == MTL_VERTEX_FORMAT_SHORT4
+    assert d3d_vertex_format(D3DDECLTYPE_UBYTE4N)? == MTL_VERTEX_FORMAT_UCHAR4_NORMALIZED
+    assert d3d_vertex_format(D3DDECLTYPE_SHORT2N)? == MTL_VERTEX_FORMAT_SHORT2_NORMALIZED
+    assert d3d_vertex_format(D3DDECLTYPE_SHORT4N)? == MTL_VERTEX_FORMAT_SHORT4_NORMALIZED
+    assert d3d_vertex_format(D3DDECLTYPE_USHORT2N)? == MTL_VERTEX_FORMAT_USHORT2_NORMALIZED
+    assert d3d_vertex_format(D3DDECLTYPE_USHORT4N)? == MTL_VERTEX_FORMAT_USHORT4_NORMALIZED
+    assert d3d_vertex_format(D3DDECLTYPE_FLOAT16_2)? == MTL_VERTEX_FORMAT_HALF2
+    assert d3d_vertex_format(D3DDECLTYPE_FLOAT16_4)? == MTL_VERTEX_FORMAT_HALF4
+    assert (try d3d_vertex_format(13)).is_err()
+    assert (try d3d_vertex_format(14)).is_err()
+    assert (try d3d_vertex_format(17)).is_err()
+
+    // Blend factors (verify D3D 7/8 = DESTALPHA <-> Metal 8/9, D3D 9/10 = DESTCOLOR <-> Metal 6/7)
+    assert d3d_blend_factor(D3DBLEND_ZERO) == .Some(MTL_BLEND_FACTOR_ZERO)
+    assert d3d_blend_factor(D3DBLEND_ONE) == .Some(MTL_BLEND_FACTOR_ONE)
+    assert d3d_blend_factor(D3DBLEND_SRCCOLOR) == .Some(MTL_BLEND_FACTOR_SRC_COLOR)
+    assert d3d_blend_factor(D3DBLEND_INVSRCCOLOR) == .Some(MTL_BLEND_FACTOR_ONE_MINUS_SRC_COLOR)
+    assert d3d_blend_factor(D3DBLEND_SRCALPHA) == .Some(MTL_BLEND_FACTOR_SRC_ALPHA)
+    assert d3d_blend_factor(D3DBLEND_INVSRCALPHA) == .Some(MTL_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA)
+    assert d3d_blend_factor(D3DBLEND_DESTALPHA) == .Some(MTL_BLEND_FACTOR_DST_ALPHA)
+    assert d3d_blend_factor(D3DBLEND_INVDESTALPHA) == .Some(MTL_BLEND_FACTOR_ONE_MINUS_DST_ALPHA)
+    assert d3d_blend_factor(D3DBLEND_DESTCOLOR) == .Some(MTL_BLEND_FACTOR_DST_COLOR)
+    assert d3d_blend_factor(D3DBLEND_INVDESTCOLOR) == .Some(MTL_BLEND_FACTOR_ONE_MINUS_DST_COLOR)
+    assert d3d_blend_factor(D3DBLEND_SRCALPHASAT) == .Some(MTL_BLEND_FACTOR_SRC_ALPHA_SATURATED)
+    assert d3d_blend_factor(0).is_none()
+    assert d3d_blend_factor(12).is_none()
+
+    // Blend ops
+    assert d3d_blend_op(D3DBLENDOP_ADD) == .Some(0)
+    assert d3d_blend_op(D3DBLENDOP_MAX) == .Some(4)
+    assert d3d_blend_op(0).is_none()
+    assert d3d_blend_op(6).is_none()
+
+    // Color write mask bit reversal: D3D R=1,G=2,B=4,A=8 -> Metal R=8,G=4,B=2,A=1
+    assert d3d_write_mask(0) == 0
+    assert d3d_write_mask(1) == port_metal4.COLOR_WRITE_RED
+    assert d3d_write_mask(2) == port_metal4.COLOR_WRITE_GREEN
+    assert d3d_write_mask(4) == port_metal4.COLOR_WRITE_BLUE
+    assert d3d_write_mask(8) == port_metal4.COLOR_WRITE_ALPHA
+    assert d3d_write_mask(5) == (port_metal4.COLOR_WRITE_RED | port_metal4.COLOR_WRITE_BLUE)
+    assert d3d_write_mask(15) == port_metal4.COLOR_WRITE_ALL
+
+    // Cull, compare, stencil ops
+    assert d3d_cull_mode(D3DCULL_NONE)? == port_metal4.CULL_NONE
+    assert d3d_cull_mode(D3DCULL_CW)? == port_metal4.CULL_FRONT
+    assert d3d_cull_mode(D3DCULL_CCW)? == port_metal4.CULL_BACK
+    assert (try d3d_cull_mode(0)).is_err()
+    assert (try d3d_cull_mode(4)).is_err()
+
+    assert d3d_compare_fn(D3DCMP_NEVER)? == port_metal4.COMPARE_NEVER
+    assert d3d_compare_fn(D3DCMP_LESS)? == port_metal4.COMPARE_LESS
+    assert d3d_compare_fn(D3DCMP_ALWAYS)? == port_metal4.COMPARE_ALWAYS
+    assert (try d3d_compare_fn(0)).is_err()
+    assert (try d3d_compare_fn(9)).is_err()
+
+    assert d3d_stencil_op(D3DSTENCILOP_KEEP)? == port_metal4.STENCIL_OP_KEEP
+    assert d3d_stencil_op(D3DSTENCILOP_DECR)? == port_metal4.STENCIL_OP_DECREMENT_WRAP
+    assert (try d3d_stencil_op(0)).is_err()
+    assert (try d3d_stencil_op(9)).is_err()
+
+    // DepthStencilConfig: depth_enable=false suppresses depth write even when depth_write_enable=true
+    let ds_off = DepthStencilConfig {
+        depth_enable: false
+        depth_write_enable: true
+        depth_func: D3DCMP_NEVER
+        stencil_enable: false
+        two_sided_stencil: false
+        stencil_read_mask: 0xFF
+        stencil_write_mask: 0xFF
+        front: StencilFaceConfig {}
+        back: StencilFaceConfig {}
+    }
+    let mtl_ds_off = ds_off.to_metal_desc()?
+    assert mtl_ds_off.depth_compare_fn == port_metal4.COMPARE_ALWAYS
+    assert mtl_ds_off.depth_write_enable == 0u32
+    assert mtl_ds_off.has_front_stencil == 0u32
+
+    let ds_two = DepthStencilConfig {
+        depth_enable: true
+        depth_write_enable: true
+        depth_func: D3DCMP_LESS
+        stencil_enable: true
+        two_sided_stencil: false
+        stencil_read_mask: 0x0F
+        stencil_write_mask: 0xF0
+        front: StencilFaceConfig {
+            func: D3DCMP_EQUAL
+            fail_op: D3DSTENCILOP_ZERO
+            zfail_op: D3DSTENCILOP_INVERT
+            pass_op: D3DSTENCILOP_REPLACE
+        }
+        back: StencilFaceConfig {}
+    }
+    let mtl_ds_two = ds_two.to_metal_desc()?
+    assert mtl_ds_two.depth_compare_fn == port_metal4.COMPARE_LESS
+    assert mtl_ds_two.depth_write_enable == 1u32
+    assert mtl_ds_two.has_front_stencil == 1u32 && mtl_ds_two.has_back_stencil == 1u32
+    assert mtl_ds_two.front.compare_fn == port_metal4.COMPARE_EQUAL
+    assert mtl_ds_two.back == mtl_ds_two.front
+    assert mtl_ds_two.front.read_mask == 0x0Fu32 && mtl_ds_two.front.write_mask == 0xF0u32
+
+    // Sampler address/filter/mip
+    assert d3d_address_mode(D3DTADDRESS_WRAP)? == port_metal4.SAMPLER_ADDR_REPEAT
+    assert d3d_address_mode(D3DTADDRESS_MIRROR)? == port_metal4.SAMPLER_ADDR_MIRROR_REPEAT
+    assert d3d_address_mode(D3DTADDRESS_CLAMP)? == port_metal4.SAMPLER_ADDR_CLAMP_TO_EDGE
+    assert (try d3d_address_mode(4)).is_err()
+    assert d3d_min_mag_filter(D3DTEXF_POINT)? == port_metal4.SAMPLER_FILTER_NEAREST
+    assert d3d_min_mag_filter(D3DTEXF_LINEAR)? == port_metal4.SAMPLER_FILTER_LINEAR
+    assert (try d3d_min_mag_filter(0)).is_err()
+    assert d3d_mip_filter(D3DTEXF_NONE)? == port_metal4.SAMPLER_MIP_NOT_MIPMAPPED
+    assert d3d_mip_filter(D3DTEXF_LINEAR)? == port_metal4.SAMPLER_MIP_LINEAR
+    assert (try d3d_mip_filter(3)).is_err()
+
+    // Texture & target formats
+    assert d3d_target_pixel_format(D3DFMT_A8R8G8B8)? == port_metal4.PIXEL_FORMAT_BGRA8_UNORM
+    assert d3d_target_pixel_format(D3DFMT_X8R8G8B8)? == port_metal4.PIXEL_FORMAT_BGRA8_UNORM
+    assert d3d_target_pixel_format(D3DFMT_A8B8G8R8)? == port_metal4.PIXEL_FORMAT_RGBA8_UNORM
+    assert (try d3d_target_pixel_format(50)).is_err()
+
+    let f_l8 = d3d_texture_format(0, D3DFMT_L8, false)?
+    assert f_l8.pixel_format == port_metal4.PIXEL_FORMAT_R8_UNORM && f_l8.bpp == 1 && f_l8.has_swizzle
+    let f_x8 = d3d_texture_format(1, D3DFMT_X8B8G8R8, true)?
+    assert f_x8.pixel_format == port_metal4.PIXEL_FORMAT_RGBA8_UNORM_SRGB && f_x8.bpp == 4 && f_x8.has_swizzle
+    assert (try d3d_texture_format(2, 999, false)).is_err()
+
+    assert ilog2_u32(1) == 0 && ilog2_u32(2) == 1 && ilog2_u32(3) == 1 && ilog2_u32(16384) == 14
+}
+
+test "geometry raster image and target deployment validation" {
+    let vs_t = native_sm13.translate_words([
+        0xfffe0200, 0x0200001f, 0x80000000, 0x900f0000,
+        0x02000001, 0xc00f0000, 0x90e40000, 0xffff,
+    ])?
+
+    // Empty vertex window
+    let g_empty = fullscreen_triangle_geom()
+    g_empty.vertex_count = 0
+    assert (try g_empty.fetch(vs_t)).is_err()
+
+    // Incomplete triangle list vs valid strip
+    let g_inc = fullscreen_triangle_geom()
+    g_inc.vertex_count = 4
+    g_inc.streams[0].bytes = repeat_u8(0, 32)
+    assert (try g_inc.fetch(vs_t)).is_err()
+    g_inc.strip = true
+    assert g_inc.fetch(vs_t)?.len() == 1
+
+    // Duplicate stream & bad stride
+    let g_dup_s = fullscreen_triangle_geom()
+    g_dup_s.streams.push(Stream { slot: 0, stride: 8, bytes: repeat_u8(0, 24) })
+    assert (try g_dup_s.fetch(vs_t)).is_err()
+
+    let g_bad_stride = fullscreen_triangle_geom()
+    g_bad_stride.streams[0].stride = 6
+    assert (try g_bad_stride.fetch(vs_t)).is_err()
+
+    // Unaligned attribute offset
+    let g_unalign = fullscreen_triangle_geom()
+    g_unalign.streams[0].stride = 16
+    g_unalign.streams[0].bytes = repeat_u8(0, 48)
+    g_unalign.attributes[0].offset = 2
+    assert (try g_unalign.fetch(vs_t)).is_err()
+
+    // Raster +0.5 pixel-center offset & invalid ranges
+    let r = Raster {
+        viewport: [2, 3, 4, 5]
+        depth_range: [0.0f32, 1.0f32]
+        scissor: .None
+        cull: D3DCULL_CCW
+        write_mask: 15
+        blend: .None
+    }
+    let reg = r.regions(10, 10)?
+    assert reg.viewport.x == 2.5 && reg.viewport.y == 3.5
+    assert reg.scissor.x == 2 && reg.scissor.y == 3 && reg.scissor.w == 4 && reg.scissor.h == 5
+    assert reg.cull == port_metal4.CULL_BACK
+
+    let r_oob = basic_raster(4, 4)
+    r_oob.viewport = [std.u32.MAX, 0, 2, 2]
+    assert (try r_oob.regions(4, 4)).is_err()
+
+    let r_nan = basic_raster(4, 4)
+    r_nan.depth_range = [std.f32.NAN, 1.0f32]
+    assert (try r_nan.regions(4, 4)).is_err()
+
+    let r_rev = basic_raster(4, 4)
+    r_rev.depth_range = [0.8f32, 0.2f32]
+    assert (try r_rev.regions(4, 4)).is_err()
+
+    let r_sc = basic_raster(4, 4)
+    r_sc.scissor = .Some([2, 0, 2, 4])
+    assert (try r_sc.regions(4, 4)).is_err()
+
+    // Image dimension & mip chain bounds
+    check_image_dimensions(4, 4, 4, 64)?
+    assert (try check_image_dimensions(0, 4, 4, 0)).is_err()
+    assert (try check_image_dimensions(16385, 1, 4, 16385 * 4)).is_err()
+    assert (try check_image_dimensions(4, 4, 4, 63)).is_err()
+    check_mip_chain(0, 2, 2, 4, [repeat_u8(0, 16), repeat_u8(0, 4)])?
+    assert (try check_mip_chain(0, 2, 2, 4, [])).is_err()
+    assert (try check_mip_chain(0, 2, 2, 4, [repeat_u8(0, 16), repeat_u8(0, 4), repeat_u8(0, 4)])).is_err()
+    assert (try check_mip_chain(0, 2, 2, 4, [repeat_u8(0, 16), repeat_u8(0, 3)])).is_err()
+
+    // Deduplicated vertex buffer layouts when two attributes share one stream
+    let parts = build_vertex_descriptors([
+        pso_manifest.Sm13VertexFetch { register: 0, stream: 1, offset: 8, format: 1, stride: 16 }
+        pso_manifest.Sm13VertexFetch { register: 2, stream: 1, offset: 0, format: 1, stride: 16 }
+    ])?
+    assert parts.attrs.len() == 2
+    assert parts.layouts.len() == 1
+    assert parts.layouts[0].buffer_index == (native_sm13.FIRST_VERTEX_BUFFER.to_u32() + 1u32)
+    assert parts.layouts[0].stride == 16
+
+    // check_target_against
+    check_target_against(shader_types.MetalTarget.macos(26, 0), .MacOS, 27, 2)?
+    assert (try check_target_against(shader_types.MetalTarget.macos(28, 0), .MacOS, 27, 2)).is_err()
+    assert (try check_target_against(shader_types.MetalTarget.ios(26, 0), .MacOS, 27, 2)).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Port of Rust test 1: strict_modes_decline_before_metal
+// ---------------------------------------------------------------------------
+
+test "strict modes decline before metal" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env.Test, Sm13ArtifactStore.Unavailable } {
+        let empty: Vec<u8> = []
+        let r1 = run_cache_only() {
+            try Shader.compile(empty, .Vertex, true)
+        }?
+        match r1 {
+            .Ok(s) => {
+                s.close()
+                assert false
+            }
+            .Err(e) => assert e.message().contains("cache-only")
+        }
+        let r2 = metal_core.pipeline.run_archive_only() {
+            try Shader.compile(empty, .Vertex, true)
+        }
+        match r2 {
+            .Ok(s) => {
+                s.close()
+                assert false
+            }
+            .Err(e) => assert e.message().contains("archive-only")
+        }
+        std.sys.Env.Test.set("PORT_SHADER_BACKEND", "cache-only")
+        assert sm13_requires_cache()
+        let r3 = try Shader.compile(empty, .Vertex, true)
+        match r3 {
+            .Ok(s) => {
+                s.close()
+                assert false
+            }
+            .Err(e) => assert e.message().contains("cache-only")
+        }
+        std.sys.Env.Test.set("PORT_SHADER_BACKEND", "")
+        assert !sm13_requires_cache()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Port of Rust test 2: indexed_sampler_draw_matches_cpu_with_and_without_dead_writes
+// ---------------------------------------------------------------------------
+
+test "indexed sampler draw matches cpu with and without dead writes" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env.Test, std.sys.SystemFs, Sm13ArtifactStore.Unavailable } {
+        if !has_metal4_gpu() { return }
+        let ctx = Context.open_memory(.None)?
+        defer ctx.close()
+
+        let vs = pack_u32_le([
+            0xfffe0200, 0x0200001f, 0x80000000, 0x900f0002, 0x0200001f, 0x80000005, 0x900f0000,
+            0x02000001, 0xc00f0000, 0x90e40002, 0x02000001, 0xe0030000, 0x90e40000, 0xffff,
+        ])
+        let ps = pack_u32_le([
+            0xffff0200, 0x0200001f, 0x80000000, 0xb0030000, 0x0200001f, 0x90000000, 0xa00f0803,
+            0x0200001f, 0x90000000, 0xa00f0807, 0x03000042, 0x800f0000, 0xb0e40000, 0xa0e40807,
+            0x03000042, 0x800f0000, 0xb0e40000, 0xa0e40803, 0x03000005, 0x800f0000, 0x80c60000,
+            0xa0e40001, 0x02000001, 0x800f0800, 0x80e40000, 0xffff,
+        ])
+        let vbytes = floats_le([
+            -1.0f32, 1.0f32, -0.0625f32, -0.0625f32,
+            3.0f32, 1.0f32, 1.9375f32, -0.0625f32,
+            -1.0f32, -3.0f32, -0.0625f32, 1.9375f32,
+        ])
+        let g = Geometry {
+            strip: false
+            vertex_count: 3
+            indices: .Some([0u32, 1u32, 2u32])
+            attributes: [
+                Attribute { register: 2, stream: 1, offset: 0, format: D3DDECLTYPE_FLOAT2 }
+                Attribute { register: 0, stream: 1, offset: 8, format: D3DDECLTYPE_FLOAT2 }
+            ]
+            streams: [Stream { slot: 1, stride: 16, bytes: vbytes }]
+        }
+        let raster = Raster {
+            viewport: [2, 1, 4, 4]
+            depth_range: [0.0f32, 1.0f32]
+            scissor: .None
+            cull: D3DCULL_NONE
+            write_mask: D3DCOLORWRITEENABLE_ALL
+            blend: .None
+        }
+        let texels: [[u8; 4]; 4] = [
+            [8u8, 32, 80, 255]
+            [16u8, 40, 90, 255]
+            [24u8, 48, 100, 255]
+            [32u8, 56, 110, 255]
+        ]
+        let t3_data: Vec<u8> = []
+        for i in 0u64..4 {
+            for c in 0u64..4 { t3_data.push(texels[i][c]) }
+        }
+        let expected = repeat_u8(13u8, 8 * 6 * 4)
+        for y in 0u64..4 {
+            for x in 0u64..4 {
+                let ti = (if x == 3 { 1u64 } else { 0u64 }) + 2u64 * (if y == 3 { 1u64 } else { 0u64 })
+                let px = texels[ti]
+                let off = ((y + 1) * 8 + x + 2) * 4
+                expected[off] = px[2]
+                expected[off + 1] = px[1]
+                expected[off + 2] = px[0] / 2u8
+                expected[off + 3] = px[3]
+            }
+        }
+        let target = TargetDesc { width: 8, height: 6, format: D3DFMT_A8R8G8B8 }
+        let opts: [bool; 2] = [false, true]
+        for oi in 0u64..2 {
+            let opt = opts[oi]
+            let v = ctx.compile(vs, .Vertex, opt)?
+            defer v.close()
+            let p = ctx.compile(ps, .Fragment, opt)?
+            defer p.close()
+            assert p.translation().eliminated.len() == (if opt { 2u64 } else { 0u64 })
+            validate_link(v, p)?
+
+            let smp = Sampler { address: [D3DTADDRESS_CLAMP, D3DTADDRESS_CLAMP], min: D3DTEXF_POINT, mag: D3DTEXF_POINT, mip: D3DTEXF_NONE, srgb: false }
+            let textures: Vec<Texture> = []
+            if !opt {
+                textures.push(Texture { register: 7, width: 2, height: 2, format: D3DFMT_A8R8G8B8, levels: [repeat_u8(0, 16)], sampler: smp })
+            }
+            textures.push(Texture { register: 3, width: 2, height: 2, format: D3DFMT_A8R8G8B8, levels: [t3_data.clone()], sampler: smp })
+
+            let cdata = p.translation().bindings.pack_constants(
+                [[0.0f32, 0.0f32, 0.0f32, 0.0f32], [0.5f32, 1.0f32, 1.0f32, 1.0f32]],
+                [],
+                [],
+            )?
+            let vs_stage = Stage.empty()
+            let ps_stage = Stage { constants: cdata, textures }
+            let actual = repeat_u8(13u8, expected.len())
+            ctx.draw(v, vs_stage, p, ps_stage, g, raster, target, mut actual)?
+            assert bytes_eq(actual, expected)
+
+            // Out-of-range index leaves pixels intact
+            g.indices = .Some([0u32, 1u32, 3u32])
+            let e_ix = try ctx.draw(v, vs_stage, p, ps_stage, g, raster, target, mut actual)
+            match e_ix {
+                .Err(e) => assert e.message().contains("index")
+                .Ok(_) => assert false
+            }
+            g.indices = .Some([0u32, 1u32, 2u32])
+
+            // Truncated vertex stream leaves pixels intact
+            let popped = g.streams[0].bytes.pop()?
+            let e_rng = try ctx.draw(v, vs_stage, p, ps_stage, g, raster, target, mut actual)
+            match e_rng {
+                .Err(e) => assert e.message().contains("range")
+                .Ok(_) => assert false
+            }
+            g.streams[0].bytes.push(popped)
+            assert bytes_eq(actual, expected)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Port of Rust test 3: vertex_lod_discard_blend_and_static_branch_match_cpu
+// ---------------------------------------------------------------------------
+
+test "vertex lod discard blend and static branch match cpu" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env.Test, std.sys.SystemFs, Sm13ArtifactStore.Unavailable } {
+        if !has_metal4_gpu() { return }
+        let ctx = Context.open_memory(.None)?
+        defer ctx.close()
+
+        let vs = pack_u32_le([
+            0xfffe0300, 0x0200001f, 0x80000000, 0x900f000b, 0x0200001f, 0x80000005, 0x900f000e,
+            0x0200001f, 0x80000000, 0xe00f0002, 0x0200001f, 0x80010005, 0xe00f0003, 0x0200001f,
+            0x90000000, 0xa00f0802, 0x02000001, 0xe00f0002, 0x90e4000b, 0x0300005f, 0x800f0000,
+            0x90e4000e, 0xa0e40802, 0x02000001, 0xe00f0003, 0x80e40000, 0xffff,
+        ])
+        let ps = pack_u32_le([
+            0xffff0300, 0x0200001f, 0x80010005, 0x900f0002, 0x0200001f, 0x80000000, 0x90031000,
+            0x05000051, 0xa00f0004, 0x40400000, 0, 0, 0, 0x0200002f, 0xe00f0800, 1, 0x01000028,
+            0xe0e40800, 0x03000003, 0x800f0001, 0x90001000, 0xa0000004, 0x01000041, 0x800f0001,
+            0x02000001, 0x800f0000, 0x90e40002, 42, 0x02000001, 0x800f0000, 0xa0e40009, 43,
+            0x02000001, 0x800f0800, 0x80e40000, 0xffff,
+        ])
+        let g = Geometry {
+            strip: false
+            vertex_count: 3
+            indices: .None
+            attributes: [
+                Attribute { register: 11, stream: 7, offset: 0, format: D3DDECLTYPE_FLOAT2 }
+                Attribute { register: 14, stream: 10, offset: 0, format: D3DDECLTYPE_FLOAT4 }
+            ]
+            streams: [
+                Stream { slot: 7, stride: 8, bytes: floats_le([-1.0f32, 1.0f32, 3.0f32, 1.0f32, -1.0f32, -3.0f32]) }
+                Stream {
+                    slot: 10
+                    stride: 16
+                    bytes: floats_le([
+                        0.5f32, 0.5f32, 0.0f32, 1.0f32,
+                        0.5f32, 0.5f32, 0.0f32, 1.0f32,
+                        0.5f32, 0.5f32, 0.0f32, 1.0f32,
+                    ])
+                }
+            ]
+        }
+        let raster = Raster {
+            viewport: [0, 0, 8, 6]
+            depth_range: [0.0f32, 1.0f32]
+            scissor: .None
+            cull: D3DCULL_CCW
+            write_mask: 5u8 // red + blue
+            blend: .Some(make_blend([D3DBLEND_ONE, D3DBLEND_ONE, D3DBLENDOP_ADD], [D3DBLEND_ONE, D3DBLEND_ZERO, D3DBLENDOP_ADD]))
+        }
+        let target = TargetDesc { width: 8, height: 6, format: D3DFMT_A8R8G8B8 }
+        let opts: [bool; 2] = [false, true]
+        for oi in 0u64..2 {
+            let opt = opts[oi]
+            let v = ctx.compile(vs, .Vertex, opt)?
+            defer v.close()
+            let p = ctx.compile(ps, .Fragment, opt)?
+            defer p.close()
+            assert p.translation().bindings.constant_bytes() == (if opt { 0u64 } else { 160u64 })
+
+            let vs_stage = Stage {
+                constants: []
+                textures: [Texture {
+                    register: 2
+                    width: 2
+                    height: 2
+                    format: D3DFMT_A8B8G8R8
+                    levels: [repeat_px([255u8, 0, 0, 255], 4), [64u8, 128, 192, 255]]
+                    sampler: Sampler { address: [D3DTADDRESS_WRAP, D3DTADDRESS_WRAP], min: D3DTEXF_POINT, mag: D3DTEXF_POINT, mip: D3DTEXF_POINT, srgb: false }
+                }]
+            }
+            let zeros10: [[f32; 4]; 10] = [[0.0f32; 4]; 10]
+            let ps_stage = Stage {
+                constants: p.translation().bindings.pack_constants(zeros10, [], [])?
+                textures: []
+            }
+            let initial = repeat_px([4u8, 8, 12, 255], 8 * 6)
+            let pixels = initial.clone()
+
+            let blocked = run_cache_only() {
+                try ctx.draw(v, vs_stage, p, ps_stage, g, raster, target, mut pixels)
+            }?
+            match blocked {
+                .Err(e) => assert e.message().contains("cache-only")
+                .Ok(_) => assert false
+            }
+            assert bytes_eq(pixels, initial)
+
+            ctx.draw(v, vs_stage, p, ps_stage, g, raster, target, mut pixels)?
+            for i in 0u64..(8 * 6) {
+                let want: [u8; 4] = if (i % 8) < 3 { [4u8, 8, 12, 255] } else { [196u8, 8, 76, 255] }
+                let off = i * 4
+                assert pixels[off] == want[0] && pixels[off + 1] == want[1] && pixels[off + 2] == want[2] && pixels[off + 3] == want[3]
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Port of Rust test 4: overlapping_triangles_observe_destination_alpha_only_on_a8
+// ---------------------------------------------------------------------------
+
+test "overlapping triangles observe destination alpha only on a8" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env.Test, std.sys.SystemFs, Sm13ArtifactStore.Unavailable } {
+        if !has_metal4_gpu() { return }
+        let ctx = Context.open_memory(.None)?
+        defer ctx.close()
+
+        let v = ctx.compile_words([
+            0xfffe0200, 0x0200001f, 0x80000000, 0x900f0000, 0x02000001, 0xc00f0000, 0x90e40000, 0xffff,
+        ], .Vertex, true)?
+        defer v.close()
+        let p = ctx.compile_words([
+            0xffff0200, 0x05000051, 0xa00f0000, 0, 0, 0x3f800000, 0x3e800000,
+            0x02000001, 0x800f0800, 0xa0e40000, 0xffff,
+        ], .Fragment, true)?
+        defer p.close()
+
+        let g = fullscreen_triangle_geom()
+        g.indices = .Some([0u32, 1u32, 2u32, 0u32, 1u32, 2u32])
+        let raster = basic_raster(4, 4)
+        raster.blend = .Some(make_blend(
+            [D3DBLEND_DESTALPHA, D3DBLEND_ZERO, D3DBLENDOP_ADD],
+            [D3DBLEND_ONE, D3DBLEND_ZERO, D3DBLENDOP_ADD],
+        ))
+        let empty = Stage.empty()
+
+        let px_a8 = repeat_px([0u8, 0, 0, 255], 16)
+        ctx.draw(v, empty, p, empty, g, raster, TargetDesc { width: 4, height: 4, format: D3DFMT_A8R8G8B8 }, mut px_a8)?
+        assert bytes_eq(px_a8, repeat_px([64u8, 0, 0, 64], 16))
+
+        let px_x8 = repeat_px([0u8, 0, 0, 0], 16)
+        ctx.draw(v, empty, p, empty, g, raster, TargetDesc { width: 4, height: 4, format: D3DFMT_X8R8G8B8 }, mut px_x8)?
+        assert bytes_eq(px_x8, repeat_px([255u8, 0, 0, 255], 16))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Port of Rust test 5: relative_address_local_override_and_runtime_repeat_match_cpu
+// ---------------------------------------------------------------------------
+
+test "relative address local override and runtime repeat match cpu" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env.Test, std.sys.SystemFs, Sm13ArtifactStore.Unavailable } {
+        if !has_metal4_gpu() { return }
+        let ctx = Context.open_memory(.None)?
+        defer ctx.close()
+
+        let vs = pack_u32_le([
+            0xfffe0300, 0x0200001f, 0x80000000, 0x900f0000,
+            0x0200001f, 0x80000000, 0xe00f0000,
+            0x0200001f, 0x80000005, 0xe00f0001,
+            0x05000051, 0xa00f0006, 0x3e800000, 0x3f000000, 0x3f400000, 0x3f800000,
+            0x0200002e, 0xb0020000, 0xa0000001,
+            0x02000001, 0xe00f0000, 0x90e40000,
+            0x03000001, 0xe00f0001, 0xa0e42004, 0xb0550000,
+            0xffff,
+        ])
+        let ps = pack_u32_le([
+            0xffff0300, 0x0200001f, 0x80000005, 0x900f0000,
+            0x02000001, 0x800f0000, 0x90e40000,
+            0x01000026, 0xf0e40001,
+            0x03000002, 0x800f0000, 0x80e40000, 0xa0e40000, 39,
+            0x02000001, 0x800f0800, 0x80e40000,
+            0xffff,
+        ])
+        let g = fullscreen_triangle_geom()
+        let raster = basic_raster(4, 4)
+        let target = TargetDesc { width: 4, height: 4, format: D3DFMT_A8R8G8B8 }
+        let offsets: [f32; 4] = [-2.2f32, 1.8f32, -5.0f32, 252.0f32]
+        let reps: [i32; 4] = [0, 2, 1, 3]
+        let wants: [[u8; 4]; 4] = [
+            [96u8, 64, 32, 128]
+            [223u8, 159, 96, 255]
+            [16u8, 16, 16, 16]
+            [48u8, 48, 48, 48]
+        ]
+        let opts: [bool; 2] = [false, true]
+        for oi in 0u64..2 {
+            let opt = opts[oi]
+            let v = ctx.compile(vs, .Vertex, opt)?
+            defer v.close()
+            let p = ctx.compile(ps, .Fragment, opt)?
+            defer p.close()
+            for ci in 0u64..4 {
+                let c: Vec<[f32; 4]> = Vec.with_capacity(256)
+                for _ in 0u64..256 { c.push([1.0f32, 1.0f32, 1.0f32, 1.0f32]) }
+                c[1][0] = offsets[ci]
+                c[2] = [0.125f32, 0.25f32, 0.375f32, 0.5f32]
+                let vs_stage = Stage {
+                    constants: v.translation().bindings.pack_constants(c, [], [])?
+                    textures: []
+                }
+                let ps_stage = Stage {
+                    constants: p.translation().bindings.pack_constants(
+                        [[0.0625f32, 0.0625f32, 0.0625f32, 0.0625f32]],
+                        [[0i32, 0, 0, 0], [reps[ci], 0, 0, 0]],
+                        [],
+                    )?
+                    textures: []
+                }
+                let pixels = repeat_u8(0, 64)
+                ctx.draw(v, vs_stage, p, ps_stage, g, raster, target, mut pixels)?
+                assert bytes_eq(pixels, repeat_px(wants[ci], 16))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. SM 1.1 offset stream, scissor, partial mask, sparse c3 & archive-only
+// ---------------------------------------------------------------------------
+
+test "sm11 offset stream scissor partial mask and archive only rejection" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env.Test, std.sys.SystemFs, Sm13ArtifactStore.Unavailable } {
+        if !has_metal4_gpu() { return }
+        let ctx = Context.open_memory(.None)?
+        defer ctx.close()
+
+        let v = ctx.compile_words([0xfffe0101, 1, 0xc00f0000, 0x90e40002, 0xffff], .Vertex, true)?
+        defer v.close()
+        let p = ctx.compile_words([0xffff0101, 1, 0x800f0000, 0xa0e40003, 0xffff], .Fragment, true)?
+        defer p.close()
+        let c: [[f32; 4]; 4] = [
+            [0.0f32; 4], [0.0f32; 4], [0.0f32; 4], [1.0f32, 0.0f32, 1.0f32, 1.0f32]
+        ]
+        let ps_stage = Stage {
+            constants: p.translation().bindings.pack_constants(c, [], [])?
+            textures: []
+        }
+        let g = Geometry {
+            strip: false
+            vertex_count: 3
+            indices: .Some([0u32, 1u32, 2u32])
+            attributes: [Attribute { register: 2, stream: 5, offset: 4, format: D3DDECLTYPE_FLOAT2 }]
+            streams: [Stream {
+                slot: 5
+                stride: 16
+                bytes: floats_le([
+                    0.0f32, -2.0f32, 2.0f32, 0.0f32,
+                    0.0f32, 5.0f32, 2.0f32, 0.0f32,
+                    0.0f32, -2.0f32, -5.0f32, 0.0f32,
+                ])
+            }]
+        }
+        let raster = Raster {
+            viewport: [0, 0, 4, 4]
+            depth_range: [0.0f32, 1.0f32]
+            scissor: .Some([1, 0, 4, 3])
+            cull: D3DCULL_NONE
+            write_mask: 13u8 // R + B + A (preserve G=9)
+            blend: .Some(make_blend([D3DBLEND_ONE, D3DBLEND_ZERO, D3DBLENDOP_ADD], [D3DBLEND_ONE, D3DBLEND_ZERO, D3DBLENDOP_ADD]))
+        }
+        let initial = repeat_px([4u8, 9, 12, 80], 16)
+        let pixels = initial.clone()
+        let target = TargetDesc { width: 4, height: 4, format: D3DFMT_A8R8G8B8 }
+
+        // Archive-only declines live handles without modifying pixels
+        let blocked = metal_core.pipeline.run_archive_only() {
+            try ctx.draw(v, Stage.empty(), p, ps_stage, g, raster, target, mut pixels)
+        }
+        match blocked {
+            .Err(e) => assert e.message().contains("live")
+            .Ok(_) => assert false
+        }
+        assert bytes_eq(pixels, initial)
+
+        ctx.draw(v, Stage.empty(), p, ps_stage, g, raster, target, mut pixels)?
+        for i in 0u64..16 {
+            let want: [u8; 4] = if (i % 4) >= 1 && (i / 4) < 3 { [255u8, 9, 255, 255] } else { [4u8, 9, 12, 80] }
+            let off = i * 4
+            assert pixels[off] == want[0] && pixels[off + 1] == want[1] && pixels[off + 2] == want[2] && pixels[off + 3] == want[3]
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Live Metal 4 end-to-end SM 2.0 RGBA8Unorm draw via CommandQueue.commit + SharedEvent
+// ---------------------------------------------------------------------------
+
+test "live gpu sm20 rgba8unorm draw via queue commit and shared event" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env.Test, std.sys.SystemFs, Sm13ArtifactStore.Unavailable } {
+        if !has_metal4_gpu() { return }
+        let ctx = Context.open_memory(.None)?
+        defer ctx.close()
+
+        // vs_2_0: dcl_position v0; dcl_color v1; dcl_texcoord v2; mov oPos, v0; mov oD0, v1; mov oT0.xy, v2; end
+        let vs = ctx.compile_words([
+            0xfffe0200,
+            0x0200001f, 0x80000000, 0x900f0000,
+            0x0200001f, 0x8000000a, 0x900f0001,
+            0x0200001f, 0x80000005, 0x900f0002,
+            0x02000001, 0xc00f0000, 0x90e40000,
+            0x02000001, 0xd00f0000, 0x90e40001,
+            0x02000001, 0xe0030000, 0x90e40002,
+            0x0000ffff,
+        ], .Vertex, true)?
+        defer vs.close()
+
+        // ps_2_0:
+        //   dcl v0; dcl t0.xy; dcl_2d s0
+        //   def c0, 0.2, 0.0, 0.2, 0.0
+        //   texld r0, t0, s0
+        //   mul r0, r0, v0
+        //   mad r0, r0, c1, c0
+        //   mov oC0, r0
+        let ps = ctx.compile_words([
+            0xffff0200,
+            0x0200001f, 0x80000000, 0x900f0000,
+            0x0200001f, 0x80000000, 0xb0030000,
+            0x0200001f, 0x90000000, 0xa00f0800,
+            0x05000051, 0xa00f0000, 0x3e4ccccd, 0x00000000, 0x3e4ccccd, 0x00000000,
+            0x03000042, 0x800f0000, 0xb0e40000, 0xa0e40800,
+            0x03000005, 0x800f0000, 0x80e40000, 0x90e40000,
+            0x04000004, 0x800f0000, 0x80e40000, 0xa0e40001, 0xa0e40000,
+            0x02000001, 0x800f0800, 0x80e40000,
+            0x0000ffff,
+        ], .Fragment, true)?
+        defer ps.close()
+        validate_link(vs, ps)?
+
+        // Upper-left CW triangle covering (1, 1), leaving (6, 6) at clear color (17, 34, 51, 255).
+        // Per vertex: float2 pos, float4 color (0.5, 1.0, 0.5, 1.0), float2 uv (0.5, 0.5) -> stride 32.
+        let g = Geometry {
+            strip: false
+            vertex_count: 3
+            indices: .None
+            attributes: [
+                Attribute { register: 0, stream: 0, offset: 0, format: D3DDECLTYPE_FLOAT2 }
+                Attribute { register: 1, stream: 0, offset: 8, format: D3DDECLTYPE_FLOAT4 }
+                Attribute { register: 2, stream: 0, offset: 24, format: D3DDECLTYPE_FLOAT2 }
+            ]
+            streams: [Stream {
+                slot: 0
+                stride: 32
+                bytes: floats_le([
+                    -1.0f32, 1.0f32, 0.5f32, 1.0f32, 0.5f32, 1.0f32, 0.5f32, 0.5f32,
+                    1.0f32, 1.0f32, 0.5f32, 1.0f32, 0.5f32, 1.0f32, 0.5f32, 0.5f32,
+                    -1.0f32, -1.0f32, 0.5f32, 1.0f32, 0.5f32, 1.0f32, 0.5f32, 0.5f32,
+                ])
+            }]
+        }
+        let raster = Raster {
+            viewport: [0, 0, 8, 8]
+            depth_range: [0.0f32, 1.0f32]
+            scissor: .None
+            cull: D3DCULL_CCW
+            write_mask: D3DCOLORWRITEENABLE_ALL
+            blend: .None
+        }
+        let ps_constants = ps.translation().bindings.pack_constants(
+            [[0.0f32; 4], [0.5f32, 0.25f32, 0.5f32, 1.0f32]],
+            [],
+            [],
+        )?
+        let ps_stage = Stage {
+            constants: ps_constants
+            textures: [Texture {
+                register: 0
+                width: 1
+                height: 1
+                format: D3DFMT_A8B8G8R8
+                levels: [[200u8, 160, 120, 255]]
+                sampler: Sampler {
+                    address: [D3DTADDRESS_CLAMP, D3DTADDRESS_CLAMP]
+                    min: D3DTEXF_POINT
+                    mag: D3DTEXF_POINT
+                    mip: D3DTEXF_NONE
+                    srgb: false
+                }
+            }]
+        }
+
+        let dev = ctx.device().dev
+        let rt_desc = port_metal4.TextureDesc.shared_2d(
+            port_metal4.PIXEL_FORMAT_RGBA8_UNORM,
+            8,
+            8,
+            port_metal4.TEXTURE_USAGE_RENDER_TARGET,
+        )
+        let rt = port_metal4.Texture.new(dev, rt_desc, "sm13-e2e-rgba8")?
+        defer port_metal4.release(rt.handle())
+
+        let pass = PassTarget.clear_store(
+            rt, 8, 8, D3DFMT_A8B8G8R8,
+            17.0 / 255.0, 34.0 / 255.0, 51.0 / 255.0, 1.0,
+        )
+        let prepared = ctx.prepare_draw(vs, Stage.empty(), ps, ps_stage, g, raster, pass, "sm13-e2e-rgba8")?
+        defer prepared.close()
+
+        let queue = port_metal4.CommandQueue.new(dev)?
+        defer port_metal4.release(queue.handle())
+        let alloc = port_metal4.CommandAllocator.new(dev)?
+        defer port_metal4.release(alloc.handle())
+        let cb = port_metal4.CommandBuffer.new(dev)?
+        defer port_metal4.release(cb.handle())
+        let ev = port_metal4.SharedEvent.new(dev)?
+        defer port_metal4.release(ev.handle())
+
+        cb.begin(alloc)
+        prepared.encode(cb)?
+        cb.end()
+
+        queue.commit([cb], port_metal4.AtomicSlot.null(), port_metal4.Semaphore.null())?
+        queue.signal_event(ev, 1u64)
+        assert ev.wait_ms(1u64, 5_000u64)? == .Signaled
+        assert ev.signaled_value() >= 1u64
+
+        let out = repeat_u8(0, 8 * 8 * 4)
+        rt.get_bytes(mut out, 8 * 4, 0, 0, 0, 0, 8, 8, 1, 0, 0)?
+
+        // Expected interior RGBA:
+        //   R = 200 * 0.5 * 0.5 + 51 = 101
+        //   G = 160 * 1.0 * 0.25 + 0 = 40
+        //   B = 120 * 0.5 * 0.5 + 51 = 81
+        //   A = 255
+        assert pixel_eq(out, 1, 1, 8, [101u8, 40, 81, 255])
+        assert pixel_eq(out, 2, 1, 8, [101u8, 40, 81, 255])
+        assert pixel_eq(out, 1, 2, 8, [101u8, 40, 81, 255])
+        // Untouched background outside triangle
+        assert pixel_eq(out, 6, 6, 8, [17u8, 34, 51, 255])
+        assert pixel_eq(out, 7, 7, 8, [17u8, 34, 51, 255])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Live-GPU depth-stencil pass (D3DCMP_LESS) & SharedEvent
+// ---------------------------------------------------------------------------
+
+test "live gpu depth stencil pass rejects farther and accepts nearer triangle" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env.Test, std.sys.SystemFs, Sm13ArtifactStore.Unavailable } {
+        if !has_metal4_gpu() { return }
+        let ctx = Context.open_memory(.None)?
+        defer ctx.close()
+
+        let vs = ctx.compile_words([
+            0xfffe0200, 0x0200001f, 0x80000000, 0x900f0000,
+            0x02000001, 0xc00f0000, 0x90e40000, 0xffff,
+        ], .Vertex, true)?
+        defer vs.close()
+        let ps = ctx.compile_words([
+            0xffff0200, 0x02000001, 0x800f0800, 0xa0e40000, 0xffff,
+        ], .Fragment, true)?
+        defer ps.close()
+
+        let dev = ctx.device().dev
+        let color_tex = port_metal4.Texture.new(
+            dev,
+            port_metal4.TextureDesc.shared_2d(port_metal4.PIXEL_FORMAT_RGBA8_UNORM, 8, 8, port_metal4.TEXTURE_USAGE_RENDER_TARGET),
+            "sm13-ds-color",
+        )?
+        defer port_metal4.release(color_tex.handle())
+
+        let depth_desc = port_metal4.TextureDesc.shared_2d(port_metal4.PIXEL_FORMAT_DEPTH32_FLOAT, 8, 8, port_metal4.TEXTURE_USAGE_RENDER_TARGET)
+        depth_desc.storage_mode = port_metal4.STORAGE_MODE_PRIVATE
+        let depth_tex = port_metal4.Texture.new(dev, depth_desc, "sm13-ds-depth")?
+        defer port_metal4.release(depth_tex.handle())
+
+        let ds_cfg = DepthStencilConfig {
+            depth_enable: true
+            depth_write_enable: true
+            depth_func: D3DCMP_LESS
+            stencil_enable: false
+            two_sided_stencil: false
+            stencil_read_mask: 0xFF
+            stencil_write_mask: 0xFF
+            front: StencilFaceConfig {}
+            back: StencilFaceConfig {}
+        }
+        let dss = create_depth_stencil_state(dev, ds_cfg, "sm13-ds-less")?
+        defer port_metal4.release(dss.handle())
+
+        let raster = basic_raster(8, 8)
+        let g_mid = Geometry {
+            strip: false
+            vertex_count: 3
+            indices: .None
+            attributes: [Attribute { register: 0, stream: 0, offset: 0, format: D3DDECLTYPE_FLOAT3 }]
+            streams: [Stream { slot: 0, stride: 12, bytes: floats_le([-1.0f32, 1.0f32, 0.25f32, 3.0f32, 1.0f32, 0.25f32, -1.0f32, -3.0f32, 0.25f32]) }]
+        }
+        let g_far = Geometry {
+            strip: false
+            vertex_count: 3
+            indices: .None
+            attributes: [Attribute { register: 0, stream: 0, offset: 0, format: D3DDECLTYPE_FLOAT3 }]
+            streams: [Stream { slot: 0, stride: 12, bytes: floats_le([-1.0f32, 1.0f32, 0.75f32, 3.0f32, 1.0f32, 0.75f32, -1.0f32, -3.0f32, 0.75f32]) }]
+        }
+        let g_near = Geometry {
+            strip: false
+            vertex_count: 3
+            indices: .None
+            attributes: [Attribute { register: 0, stream: 0, offset: 0, format: D3DDECLTYPE_FLOAT3 }]
+            streams: [Stream { slot: 0, stride: 12, bytes: floats_le([-1.0f32, 1.0f32, 0.1f32, 1.0f32, 1.0f32, 0.1f32, -1.0f32, -1.0f32, 0.1f32]) }]
+        }
+        let ps_green = Stage { constants: ps.translation().bindings.pack_constants([[0.0f32, 1.0f32, 0.0f32, 1.0f32]], [], [])?, textures: [] }
+        let ps_red = Stage { constants: ps.translation().bindings.pack_constants([[1.0f32, 0.0f32, 0.0f32, 1.0f32]], [], [])?, textures: [] }
+        let ps_blue = Stage { constants: ps.translation().bindings.pack_constants([[0.0f32, 0.0f32, 1.0f32, 1.0f32]], [], [])?, textures: [] }
+
+        let p1 = PassTarget.clear_store(color_tex, 8, 8, D3DFMT_A8B8G8R8, 0.0, 0.0, 0.0, 1.0)
+        p1.depth = .Some(port_metal4.RenderPassDepthDesc.clear_store(depth_tex, 1.0))
+        p1.depth_stencil_state = .Some(dss)
+
+        let depth_load = port_metal4.RenderPassDepthDesc.clear_store(depth_tex, 1.0)
+        depth_load.load_action = port_metal4.LOAD_ACTION_LOAD
+        let p2 = PassTarget.load_store(color_tex, 8, 8, D3DFMT_A8B8G8R8)
+        p2.depth = .Some(depth_load)
+        p2.depth_stencil_state = .Some(dss)
+
+        let d1 = ctx.prepare_draw(vs, Stage.empty(), ps, ps_green, g_mid, raster, p1, "ds-mid")?
+        defer d1.close()
+        let d2 = ctx.prepare_draw(vs, Stage.empty(), ps, ps_red, g_far, raster, p2, "ds-far")?
+        defer d2.close()
+        let d3 = ctx.prepare_draw(vs, Stage.empty(), ps, ps_blue, g_near, raster, p2, "ds-near")?
+        defer d3.close()
+
+        let queue = port_metal4.CommandQueue.new(dev)?
+        defer port_metal4.release(queue.handle())
+        let alloc = port_metal4.CommandAllocator.new(dev)?
+        defer port_metal4.release(alloc.handle())
+        let cb = port_metal4.CommandBuffer.new(dev)?
+        defer port_metal4.release(cb.handle())
+        let ev = metal_core.sync.SharedEvent.new_on(dev, 0, port_metal4.AtomicSlot.null())?
+        defer ev.close()
+
+        cb.begin(alloc)
+        d1.encode(cb)?
+        d2.encode(cb)?
+        d3.encode(cb)?
+        cb.end()
+        queue.commit([cb], port_metal4.AtomicSlot.null(), port_metal4.Semaphore.null())?
+        ev.signal_gpu(queue, 1u64)
+        assert ev.wait_cpu(1u64, 5_000u64)
+
+        let out = repeat_u8(0, 8 * 8 * 4)
+        color_tex.get_bytes(mut out, 8 * 4, 0, 0, 0, 0, 8, 8, 1, 0, 0)?
+        // Near blue overwrites (1, 1); far red was rejected so (6, 6) stays green.
+        assert pixel_eq(out, 1, 1, 8, [0u8, 0, 255, 255])
+        assert pixel_eq(out, 6, 6, 8, [0u8, 255, 0, 255])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. L8 swizzle, D3DCOLOR attribute, triangle strip, sampler overflow retention,
+//     live cache hits, validate_link mismatch, and top-level draw + trim_caches
+// ---------------------------------------------------------------------------
+
+test "l8 swizzle d3dcolor strip sampler overflow retention and cache reuse" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env.Test, std.sys.SystemFs, Sm13ArtifactStore.Unavailable } {
+        if !has_metal4_gpu() { return }
+        let ctx = Context.open_memory(.None)?
+        defer ctx.close()
+        // Force sampler cache capacity to 0 so every draw exercises transient overflow retention.
+        ctx.set_max_cached_samplers(0)
+
+        let vs = ctx.compile_words([
+            0xfffe0200,
+            0x0200001f, 0x80000000, 0x900f0000,
+            0x0200001f, 0x8000000a, 0x900f0001,
+            0x0200001f, 0x80000005, 0x900f0002,
+            0x02000001, 0xc00f0000, 0x90e40000,
+            0x02000001, 0xd00f0000, 0x90e40001,
+            0x02000001, 0xe0030000, 0x90e40002,
+            0xffff,
+        ], .Vertex, true)?
+        defer vs.close()
+        let ps = ctx.compile_words([
+            0xffff0200,
+            0x0200001f, 0x80000000, 0x900f0000,
+            0x0200001f, 0x80000000, 0xb0030000,
+            0x0200001f, 0x90000000, 0xa00f0800,
+            0x03000042, 0x800f0000, 0xb0e40000, 0xa0e40800,
+            0x03000005, 0x800f0000, 0x80e40000, 0x90e40000,
+            0x02000001, 0x800f0800, 0x80e40000,
+            0xffff,
+        ], .Fragment, true)?
+        defer ps.close()
+        assert ctx.live_cache_len() == 2
+
+        // Live cache hit returns matching key & does not grow cache
+        let vs_hit = ctx.compile_words([
+            0xfffe0200,
+            0x0200001f, 0x80000000, 0x900f0000,
+            0x0200001f, 0x8000000a, 0x900f0001,
+            0x0200001f, 0x80000005, 0x900f0002,
+            0x02000001, 0xc00f0000, 0x90e40000,
+            0x02000001, 0xd00f0000, 0x90e40001,
+            0x02000001, 0xe0030000, 0x90e40002,
+            0xffff,
+        ], .Vertex, true)?
+        assert vs_hit.key() == vs.key()
+        assert ctx.live_cache_len() == 2
+        let vs_shared = vs_hit.share()
+        vs_hit.close()
+        vs_shared.close()
+
+        // Stage mismatch & validate_link mismatch
+        assert (try ctx.compile_words([0xffff0200, 0x02000001, 0x800f0800, 0xa0e40000, 0xffff], .Vertex, true)).is_err()
+        let ps3 = ctx.compile_words([0xffff0300, 0x02000001, 0x800f0800, 0xa0e40000, 0xffff], .Fragment, true)?
+        defer ps3.close()
+        assert (try validate_link(vs, ps3)).is_err()
+
+        // Fullscreen quad as 4-vertex triangle strip with D3DCOLOR (BGRA = [60, 120, 240, 200])
+        // and L8 texture value 255 (swizzled to (1, 1, 1, 1)).
+        let vb = std.bytes.Bytes.new()
+        let coords: [[f32; 2]; 4] = [[-1.0f32, 1.0f32], [1.0f32, 1.0f32], [-1.0f32, -1.0f32], [1.0f32, -1.0f32]]
+        for i in 0u64..4 {
+            port_bytes.append_f32_le(mut vb, coords[i][0])
+            port_bytes.append_f32_le(mut vb, coords[i][1])
+            vb.push_bytes([60u8, 120u8, 240u8, 200u8]) // D3DCOLOR BGRA -> R=240, G=120, B=60, A=200
+            port_bytes.append_f32_le(mut vb, 0.5f32)
+            port_bytes.append_f32_le(mut vb, 0.5f32)
+        }
+        let g = Geometry {
+            strip: true
+            vertex_count: 4
+            indices: .None
+            attributes: [
+                Attribute { register: 0, stream: 0, offset: 0, format: D3DDECLTYPE_FLOAT2 }
+                Attribute { register: 1, stream: 0, offset: 8, format: D3DDECLTYPE_D3DCOLOR }
+                Attribute { register: 2, stream: 0, offset: 12, format: D3DDECLTYPE_FLOAT2 }
+            ]
+            streams: [Stream { slot: 0, stride: 20, bytes: std.bytes.Bytes.into_vec(move vb) }]
+        }
+        let ps_stage = Stage {
+            constants: []
+            textures: [Texture {
+                register: 0
+                width: 1
+                height: 1
+                format: D3DFMT_L8
+                levels: [[255u8]]
+                sampler: Sampler.default()
+            }]
+        }
+        let pixels = repeat_u8(0, 4 * 4 * 4)
+        ctx.draw(vs, Stage.empty(), ps, ps_stage, g, basic_raster(4, 4), TargetDesc { width: 4, height: 4, format: D3DFMT_A8R8G8B8 }, mut pixels)?
+        assert bytes_eq(pixels, repeat_px([60u8, 120, 240, 200], 16))
+        // Sampler was not cached due to cap=0, yet stayed alive for the GPU draw without crashing.
+        assert ctx.pool_stats().cached_samplers == 0
+        assert ctx.pool_stats().has_tables
+        assert ctx.pool_stats().has_render_target
+        assert ctx.pool_stats().free_textures == 1
+
+        ctx.trim_caches()
+        assert ctx.live_cache_len() == 0
+        assert !ctx.pool_stats().has_tables && !ctx.pool_stats().has_render_target && ctx.pool_stats().free_textures == 0
+
+        // Top-level convenience `Shader.compile` + `draw` + `trim_caches`
+        let tv = Shader.compile_words([0xfffe0200, 0x0200001f, 0x80000000, 0x900f0000, 0x02000001, 0xc00f0000, 0x90e40000, 0xffff], .Vertex, true)?
+        defer tv.close()
+        let tp = Shader.compile_words([0xffff0200, 0x05000051, 0xa00f0000, 0x3f800000, 0, 0, 0x3f800000, 0x02000001, 0x800f0800, 0xa0e40000, 0xffff], .Fragment, true)?
+        defer tp.close()
+        let tpx = repeat_u8(0, 4 * 4 * 4)
+        draw(tv, Stage.empty(), tp, Stage.empty(), fullscreen_triangle_geom(), basic_raster(4, 4), TargetDesc { width: 4, height: 4, format: D3DFMT_A8R8G8B8 }, mut tpx)?
+        assert bytes_eq(tpx, repeat_px([0u8, 0, 255, 255], 16))
+        trim_caches()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. RecipeWriter recording, Sm13RecipeHooks registration & layer, Directory/Memory stores
+// ---------------------------------------------------------------------------
+
+priv fn make_fake_mtlb_header(platform_tag: u8, major: u16, minor: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"MTLB")
+    b.push_bytes([0u8, 0, 0, 0, 0, 0, 0, platform_tag])
+    port_bytes.append_u16_le(mut b, major)
+    port_bytes.append_u16_le(mut b, minor)
+    port_bytes.append_u64_le(mut b, 24u64)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "recipe writer recording pso hooks and directory store capture" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sm13_metal_rec_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        register_pso_hooks()
+        let hooks = metal_core.recipes.sm13_hooks()?
+        assert hooks.abi_version == ABI_VERSION
+        assert hooks.replay_tag == SM13_REPLAY_TAG
+
+        let pso_dir = std.path.join(tmp.path(), "pso_manifest")
+        let cap_dir = std.path.join(tmp.path(), "shader_manifest")
+        let ns = native_sm13.native_namespace("sm13-test", "tc")
+        let dir_cfg = DirectoryStoreConfig {
+            shader_root: std.path.join(tmp.path(), "shaders")
+            ns: ns
+            manifest_dir: .Some(pso_dir.clone())
+            capture_dir: .Some(cap_dir.clone())
+            bundle: .None
+        }
+
+        if has_metal4_gpu() {
+            let writer = metal_core.recipes.RecipeWriter.open(pso_dir)?
+            let ctx = Context.open_memory(.Some(writer))?
+            let vs_bytes = pack_u32_le([0xfffe0200, 0x0200001f, 0x80000000, 0x900f0000, 0x02000001, 0xc00f0000, 0x90e40000, 0xffff])
+            let ps_bytes = pack_u32_le([0xffff0200, 0x05000051, 0xa00f0000, 0, 0x3f800000, 0, 0x3f800000, 0x02000001, 0x800f0800, 0xa0e40000, 0xffff])
+            provide { Sm13ArtifactStore.Directory(move dir_cfg) } {
+                let v = ctx.compile(vs_bytes, .Vertex, true)?
+                defer v.close()
+                let p = ctx.compile(ps_bytes, .Fragment, true)?
+                defer p.close()
+                // Capturing skips the live shader cache
+                assert ctx.live_cache_len() == 0
+                assert ctx.last_capture_error().is_none()
+                let pixels = repeat_u8(0, 64)
+                ctx.draw(v, Stage.empty(), p, Stage.empty(), fullscreen_triangle_geom(), basic_raster(4, 4), TargetDesc { width: 4, height: 4, format: D3DFMT_A8R8G8B8 }, mut pixels)?
+                assert bytes_eq(pixels, repeat_px([0u8, 255, 0, 255], 16))
+
+                // Verify blobs are readable through Directory store
+                assert bytes_eq(Sm13ArtifactStore.read_blob(shader_types.hash128(vs_bytes))?, vs_bytes)
+                assert bytes_eq(Sm13ArtifactStore.read_blob(shader_types.hash128(ps_bytes))?, ps_bytes)
+            }
+            assert writer.len() == 1
+            assert writer.clean_tail()
+            ctx.close()
+            writer.close()
+
+            // Load and verify PairsIndex directly from disk
+            let idx = load_pairs_index([pso_dir], false)?
+            assert idx.keys.len() == 1
+
+            // Verify captured Tier-1 records.aw2m contains both VS and PS requests
+            let aw2m = std.sys.Fs.read(std.path.join(cap_dir, pso_manifest.SHADER_MANIFEST_RECORDS_FILE))?
+            let parsed = pso_manifest.parse_shader_records_strict(aw2m)?
+            assert parsed.len() == 2
+        }
+
+        // Exercise Sm13RecipeHooksLive with MemoryStore: missing blob error + valid expected_key
+        let mac_tc = "metal-offline/v1 sdk=macosx target=air64-apple-macosx26.0 compiler=test flags=-mtargetos=macosx26.0 -std=metal4.0"
+        let mac_ns = native_sm13.native_namespace("sm13-test", mac_tc)
+        let mac_target = shader_types.MetalTarget.macos(26, 0).with_msl40()
+        let mac_vs_raw = pack_u32_le([0xfffe0200, 0x0200001f, 0x80000000, 0x900f0000, 0x02000001, 0xc00f0000, 0x90e40000, 0xffff])
+        let mac_ps_raw = pack_u32_le([0xffff0200, 0x05000051, 0xa00f0000, 0x3f800000, 0, 0, 0x3f800000, 0x02000001, 0x800f0800, 0xa0e40000, 0xffff])
+        let mac_spec = native_sm13.ToolchainSpec { compiler: "sm13-test", toolchain: mac_tc, target: .Some(mac_target) }
+        let mac_vs_cs = native_sm13.prepare_compile_for_namespace(
+            mac_vs_raw, .Some(.Vertex),
+            mac_spec,
+            mac_ns,
+            native_sm13.OfflineCompileOptions { optimize: true, cache_only: false },
+        )?.finish(make_fake_mtlb_header(0x81u8, 26u16, 0u16))
+        let mac_ps_cs = native_sm13.prepare_compile_for_namespace(
+            mac_ps_raw, .Some(.Fragment),
+            mac_spec,
+            mac_ns,
+            native_sm13.OfflineCompileOptions { optimize: true, cache_only: false },
+        )?.finish(make_fake_mtlb_header(0x81u8, 26u16, 0u16))
+        let want_vid = stage_identity(mac_vs_cs)?.key
+        let want_pid = stage_identity(mac_ps_cs)?.key
+        let mem = MemoryStore.new()
+        let vs_h = mem.insert_blob(mac_vs_raw)
+        let ps_h = mem.insert_blob(mac_ps_raw)
+        mem.insert_stage(vs_h, .Vertex, true, move mac_vs_cs)
+        mem.insert_stage(ps_h, .Fragment, true, move mac_ps_cs)
+        provide { Sm13ArtifactStore.Memory(move mem), Sm13RecipeHooksLive } {
+            let dummy_recipe = pso_manifest.Sm13Recipe {
+                vs: pso_manifest.Sm13StageRequest { hash: shader_types.Hash128.from_u64(1), optimize: true }
+                ps: pso_manifest.Sm13StageRequest { hash: shader_types.Hash128.from_u64(2), optimize: true }
+                attributes: []
+                target_format: D3DFMT_A8R8G8B8
+                write_mask: 15
+                blend: .None
+            }
+            let r_miss = try metal_core.recipes.Sm13RecipeHooks.expected_key(dummy_recipe, shader_types.Hash128.from_u64(3))
+            assert r_miss is .Err(.Io { .. })
+
+            let ok_recipe = pso_manifest.Sm13Recipe {
+                vs: pso_manifest.Sm13StageRequest { hash: vs_h, optimize: true }
+                ps: pso_manifest.Sm13StageRequest { hash: ps_h, optimize: true }
+                attributes: [pso_manifest.Sm13VertexFetch { register: 0, stream: 0, offset: 0, format: 1, stride: 8 }]
+                target_format: D3DFMT_A8R8G8B8
+                write_mask: 15
+                blend: .None
+            }
+            let rkey = shader_types.hash128(ok_recipe.payload())
+            let got_key = metal_core.recipes.Sm13RecipeHooks.expected_key(ok_recipe, rkey)?
+            assert got_key == render_key(rkey, want_vid, want_pid)
+        }
+
+        // Verify iOS stage replay env path rejects mismatched target cleanly without GPU
+        let tc = "metal-offline/v1 sdk=iphoneos target=air64-apple-ios26.0 compiler=test flags=-mtargetos=ios26.0 -std=metal4.0"
+        let ios_ns = native_sm13.native_namespace("sm13-test", tc)
+        let ios_target = shader_types.MetalTarget.ios(26, 0).with_msl40()
+        let vs_raw = pack_u32_le([0xfffe0200, 0x0200001f, 0x80000000, 0x900f0000, 0x02000001, 0xc00f0000, 0x90e40000, 0xffff])
+        let prep = native_sm13.prepare_compile_for_namespace(
+            vs_raw,
+            .Some(.Vertex),
+            native_sm13.ToolchainSpec { compiler: "sm13-test", toolchain: tc, target: .Some(ios_target) },
+            ios_ns,
+            native_sm13.OfflineCompileOptions { optimize: true, cache_only: false },
+        )?
+        // Minimal 24-byte MTLB header for iOS 26.0 (0x82) to check validate_sm13 + replay_stage_on
+        let compiled_ios = prep.finish(make_fake_mtlb_header(0x82u8, 26u16, 0u16))
+
+        std.sys.Env.Test.set(ENV_IOS_STAGE_REPLAY, "1")
+        // Default target is macos-27.0 -> mismatch rejected
+        assert (try replay_stage_on(.None, compiled_ios, false)).is_err()
+        // Exact ios-26.0 target passes metadata/MTLB header validation without opening foreign AIR
+        std.sys.Env.Test.set(shader_types.ENV_SHADER_TARGET, "ios-26.0")
+        std.sys.Env.Test.set(shader_types.ENV_METAL41, "0")
+        replay_stage_on(.None, compiled_ios, false)?
+        std.sys.Env.Test.set(ENV_IOS_STAGE_REPLAY, "0")
+        // Host macOS rejects iOS artifact when replay env is disabled
+        assert (try replay_stage_on(.None, compiled_ios, false)).is_err()
+    }
+}

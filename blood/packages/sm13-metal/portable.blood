@@ -1,0 +1,737 @@
+/// Portable SM 1-3 artifact loading, recipe-pair manifest verification,
+/// offline `link_prepared`, and `metal_core.recipes.Sm13RecipeHooks` wiring.
+///
+/// Live source libraries cannot satisfy an archive lookup for a linked portable
+/// library, even with identical D3D tokens.
+namespace sm13_metal
+
+priv const MAX_RECORDS_BYTES: u64 = 256u64 << 20
+priv const MAX_BLOB_BYTES: u64 = 128u64 << 20
+priv const MAX_ARTIFACT_BYTES: u64 = 128u64 << 20
+
+pub const ENV_IOS_STAGE_REPLAY: str = "PORT_PRECOMPILED_IOS_STAGE_REPLAY"
+
+/// Origin and replay-provenance metadata for a compiled `Shader`.
+pub enum ShaderOrigin {
+    Live { bytes: Vec<u8> }
+    Portable {
+        profile: shader_types.Hash128
+        sealed: bool
+    }
+}
+
+/// Cached verified set of SM 1-3 recipe keys loaded from `records.p2m` directories.
+pub struct PairsIndex {
+    pub dirs: Vec<str>
+    pub sealed: bool
+    pub keys: Set<shader_types.Hash128>
+}
+
+// ---------------------------------------------------------------------------
+// Scoped Tier-1 artifact & blob store service (replaces global `ShaderPipeline`)
+// ---------------------------------------------------------------------------
+
+/// Service supplying content-addressed SM 1-3 shader blobs, `.aw2s` artifacts,
+/// capture-mode queries, and optional sealed `PrecompiledBundle` identity.
+pub service Sm13ArtifactStore default Sm13ArtifactStore.Unavailable {
+    fn read_blob(hash: shader_types.Hash128) -> Vec<u8> fails { Sm13Error }
+    fn load_stage(bytes: [u8], expected: shader_types.ShaderStage, optimize: bool) -> shader_types.CompiledShader fails { Sm13Error }
+    fn prepare_stage(bytes: [u8], expected: shader_types.ShaderStage, optimize: bool) -> shader_types.CompiledShader fails { Sm13Error }
+    fn record_stage_request(bytes: [u8], expected: shader_types.ShaderStage, optimize: bool) fails { Sm13Error }
+    fn is_capturing() -> bool
+    fn active_bundle() -> Option<pso_manifest.PrecompiledBundle>
+}
+
+/// Default layer when no Tier-1 shader artifact store is wired.
+pub layer Sm13ArtifactStore.Unavailable: Sm13ArtifactStore {
+    fn read_blob(hash: shader_types.Hash128) -> Vec<u8> fails { Sm13Error } {
+        fail .Unavailable { message: "SM1-3 blob store unavailable for ${hash.to_hex()}" }
+    }
+    fn load_stage(_bytes: [u8], _expected: shader_types.ShaderStage, _optimize: bool) -> shader_types.CompiledShader fails { Sm13Error } {
+        fail .Unavailable { message: "no SM1-3 artifact store configured" }
+    }
+    fn prepare_stage(_bytes: [u8], _expected: shader_types.ShaderStage, _optimize: bool) -> shader_types.CompiledShader fails { Sm13Error } {
+        fail .Unavailable { message: "no SM1-3 artifact preparer configured" }
+    }
+    fn record_stage_request(_bytes: [u8], _expected: shader_types.ShaderStage, _optimize: bool) fails { Sm13Error } {}
+    fn is_capturing() -> bool { false }
+    fn active_bundle() -> Option<pso_manifest.PrecompiledBundle> { .None }
+}
+
+/// Configuration for `Sm13ArtifactStore.Directory`.
+pub struct DirectoryStoreConfig {
+    /// Root directory containing `<ns>/<shard>/<key>.aw2s` stage artifacts.
+    pub shader_root: str
+    /// Native or mixed namespace (`pf2-native-...` or `pf2-mixed-...`).
+    pub ns: str
+    /// Optional PSO manifest directory containing `blobs/<shard>/<hash>.bin`.
+    pub manifest_dir: Option<str>
+    /// Optional Tier-1 shader manifest directory for recording `records.aw2m` entries.
+    pub capture_dir: Option<str>
+    /// Optional activated sealed precompiled bundle.
+    pub bundle: Option<pso_manifest.PrecompiledBundle>
+}
+
+priv fn read_verified_blob_from_dir(
+    dir: str,
+    hash: shader_types.Hash128,
+) -> Vec<u8> needs { std.sys.Fs } fails { Sm13Error } {
+    let path = pso_manifest.blob_path(dir, hash)
+    let raw = try { std.sys.Fs.read_regular_bounded_nofollow(path, MAX_BLOB_BYTES)? } catch {
+        e => fail err_from_io(e)
+    }
+    if shader_types.hash128(raw.view_of()) != hash {
+        fail .InvalidArgument { message: "corrupt SM1-3 blob ${hash.to_hex()} at $path" }
+    }
+    copy_bytes_vec(raw.view_of())
+}
+
+priv fn record_stage_to_manifest_dir(
+    dir: str,
+    bytes: [u8],
+    expected: shader_types.ShaderStage,
+    optimize: bool,
+) needs { std.sys.Fs } fails { Sm13Error } {
+    let hash = shader_types.hash128(bytes)
+    let entry = try {
+        pso_manifest.ShaderManifestEntry.portable(.Sm13 { optimize }, hash, expected)?
+    } catch {
+        e => fail err_from_manifest(e)
+    }
+    let input_path = std.path.join(dir, entry.input_path())
+    try { metal_core.recipes.write_atomic_once(input_path, bytes)? } catch {
+        e => fail err_from_core(e)
+    }
+    let framed = pso_manifest.encode_framed_shader_entry(entry)
+    let rec_path = std.path.join(dir, pso_manifest.SHADER_MANIFEST_RECORDS_FILE)
+    let res: Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open(rec_path, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, framed)?
+    }
+    if res is .Err(e) {
+        fail err_from_io(e)
+    }
+}
+
+/// Filesystem-backed `Sm13ArtifactStore` reading verified `.aw2s` files and blobs
+/// via `read_regular_bounded_nofollow`.
+pub layer Sm13ArtifactStore.Directory(move cfg: DirectoryStoreConfig): Sm13ArtifactStore needs { std.sys.Fs } {
+    fn read_blob(hash: shader_types.Hash128) -> Vec<u8> fails { Sm13Error } {
+        let .Some(mdir) = cfg.manifest_dir else {
+            fail .Unavailable { message: "no manifest directory configured for blob ${hash.to_hex()}" }
+        }
+        read_verified_blob_from_dir(mdir, hash)?
+    }
+    fn load_stage(bytes: [u8], expected: shader_types.ShaderStage, optimize: bool) -> shader_types.CompiledShader fails { Sm13Error } {
+        let key = native_sm13.artifact_key(cfg.ns, bytes, expected, optimize)
+        let rel = native_sm13.artifact_path(cfg.ns, key)
+        let path = std.path.join(cfg.shader_root, rel)
+        let raw = try { std.sys.Fs.read_regular_bounded_nofollow(path, MAX_ARTIFACT_BYTES)? } catch {
+            e => fail err_from_io(e)
+        }
+        try { native_sm13.decode_artifact(raw.view_of(), cfg.ns, bytes, expected, optimize)? } catch {
+            e => fail err_from_shader(e)
+        }
+    }
+    fn prepare_stage(bytes: [u8], expected: shader_types.ShaderStage, optimize: bool) -> shader_types.CompiledShader fails { Sm13Error } {
+        let key = native_sm13.artifact_key(cfg.ns, bytes, expected, optimize)
+        let rel = native_sm13.artifact_path(cfg.ns, key)
+        let path = std.path.join(cfg.shader_root, rel)
+        let raw = try { std.sys.Fs.read_regular_bounded_nofollow(path, MAX_ARTIFACT_BYTES)? } catch {
+            e => fail .Unavailable { message: "SM1-3 offline stage not found at $path: ${err_from_io(e).message()}" }
+        }
+        try { native_sm13.decode_artifact(raw.view_of(), cfg.ns, bytes, expected, optimize)? } catch {
+            e => fail err_from_shader(e)
+        }
+    }
+    fn record_stage_request(bytes: [u8], expected: shader_types.ShaderStage, optimize: bool) fails { Sm13Error } {
+        if cfg.capture_dir is .Some(dir) {
+            record_stage_to_manifest_dir(dir, bytes, expected, optimize)?
+        }
+    }
+    fn is_capturing() -> bool {
+        cfg.capture_dir.is_some()
+    }
+    fn active_bundle() -> Option<pso_manifest.PrecompiledBundle> {
+        cfg.bundle.clone()
+    }
+}
+
+/// Key for in-memory SM 1-3 stage lookup in `MemoryStore`.
+@derive(Copy, Eq, Hash, Show)
+pub struct MemoryStageKey {
+    pub hash: shader_types.Hash128
+    pub stage_raw: u32
+    pub optimize: bool
+}
+
+/// In-memory backing store for `Sm13ArtifactStore.Memory` (primarily for tests and offline tooling).
+pub struct MemoryStore {
+    pub blobs: Map<shader_types.Hash128, Vec<u8>>
+    pub stages: Map<MemoryStageKey, shader_types.CompiledShader>
+    pub capturing: bool
+    pub bundle: Option<pso_manifest.PrecompiledBundle>
+}
+
+pub fn MemoryStore.new() -> MemoryStore {
+    MemoryStore {
+        blobs: Map.new()
+        stages: Map.new()
+        capturing: false
+        bundle: .None
+    }
+}
+
+pub fn MemoryStore.insert_blob(mut s: MemoryStore, bytes: [u8]) -> shader_types.Hash128 {
+    let h = shader_types.hash128(bytes)
+    let copy: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() { copy.push(bytes[i]) }
+    s.blobs.insert(h, move copy)
+    h
+}
+
+pub fn MemoryStore.insert_stage(
+    mut s: MemoryStore,
+    original_hash: shader_types.Hash128,
+    stage: shader_types.ShaderStage,
+    optimize: bool,
+    move compiled: shader_types.CompiledShader,
+) {
+    let k = MemoryStageKey { hash: original_hash, stage_raw: stage.to_raw(), optimize }
+    s.stages.insert(k, move compiled)
+}
+
+/// In-memory `Sm13ArtifactStore` backed by a `MemoryStore` value.
+pub layer Sm13ArtifactStore.Memory(move store: MemoryStore): Sm13ArtifactStore {
+    fn read_blob(hash: shader_types.Hash128) -> Vec<u8> fails { Sm13Error } {
+        match store.blobs.get_view(hash) {
+            .Some(v) => {
+                if shader_types.hash128(v.view_of()) != hash {
+                    fail .InvalidArgument { message: "corrupt in-memory SM1-3 blob ${hash.to_hex()}" }
+                }
+                copy_bytes_vec(v.view_of())
+            }
+            .None => fail .NotFound { message: "missing SM1-3 blob ${hash.to_hex()}" }
+        }
+    }
+    fn load_stage(bytes: [u8], expected: shader_types.ShaderStage, optimize: bool) -> shader_types.CompiledShader fails { Sm13Error } {
+        let k = MemoryStageKey { hash: shader_types.hash128(bytes), stage_raw: expected.to_raw(), optimize }
+        match store.stages.lookup(k) {
+            .Some(cs) => cs
+            .None => fail .NotFound { message: "missing SM1-3 stage ${k.hash.to_hex()}" }
+        }
+    }
+    fn prepare_stage(bytes: [u8], expected: shader_types.ShaderStage, optimize: bool) -> shader_types.CompiledShader fails { Sm13Error } {
+        let k = MemoryStageKey { hash: shader_types.hash128(bytes), stage_raw: expected.to_raw(), optimize }
+        match store.stages.lookup(k) {
+            .Some(cs) => cs
+            .None => fail .NotFound { message: "missing SM1-3 stage ${k.hash.to_hex()}" }
+        }
+    }
+    fn record_stage_request(_bytes: [u8], _expected: shader_types.ShaderStage, _optimize: bool) fails { Sm13Error } {}
+    fn is_capturing() -> bool { store.capturing }
+    fn active_bundle() -> Option<pso_manifest.PrecompiledBundle> { store.bundle.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Deployment target verification & stage identity
+// ---------------------------------------------------------------------------
+
+/// Verify `target` against an explicit host `(platform, os_major, os_minor)`.
+pub fn check_target_against(
+    target: shader_types.MetalTarget,
+    host_platform: shader_types.ApplePlatform,
+    os_major: u32,
+    os_minor: u32,
+) fails { Sm13Error } {
+    let req_maj = target.min_os_major.to_u32()
+    let req_min = target.min_os_minor.to_u32()
+    let too_new = req_maj > os_major || (req_maj == os_major && req_min > os_minor)
+    if target.platform != host_platform || too_new {
+        fail .Incompatible {
+            message: "SM1-3 deployment ${target.platform.as_str()} ${target.min_os_major}.${target.min_os_minor} cannot run on ${host_platform.as_str()} $os_major.$os_minor"
+        }
+    }
+}
+
+/// Verify `target` can run on the current macOS host (`port_metal4.os_version()`).
+pub fn check_target(target: shader_types.MetalTarget) needs { port_metal4.Metal4Ffi } fails { Sm13Error } {
+    let os = port_metal4.os_version()
+    check_target_against(target, .MacOS, os.x, os.y)?
+}
+
+/// Resolved portable stage identity `(metadata, build, library_key)`.
+pub struct StageIdentity {
+    pub metadata: native_sm13.StageMetadata
+    pub build: shader_types.Sm13Build
+    pub key: shader_types.Hash128
+}
+
+/// Extract and validate `StageIdentity` from `shader`, checking host OS deployment.
+pub fn stage_identity(
+    shader: shader_types.CompiledShader,
+) -> StageIdentity needs { port_metal4.Metal4Ffi } fails { Sm13Error } {
+    let meta = try { native_sm13.compiled_sm13_metadata(shader)? } catch {
+        e => fail err_from_shader(e)
+    }
+    let build = try { native_sm13.compiled_sm13_build(shader)? } catch {
+        e => fail err_from_shader(e)
+    }
+    check_target(build.target)?
+    let key = pso_manifest.sm13_library_key(shader.key, meta.stage_key, build.library_hash)
+    StageIdentity { metadata: meta, build, key }
+}
+
+/// Open a validated portable `Shader` artifact on an explicit `port_metal4.Device`.
+/// Reopens/checks the `MTLLibrary` via `metal_core.pipeline.exact_library_on` and verifies
+/// the exported entry point name and `MTLFunctionType`.
+pub fn Shader.from_artifact_on(
+    dev: port_metal4.Device,
+    shader: shader_types.CompiledShader,
+    sealed: bool,
+) -> Shader needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Sm13Error } {
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+
+    let id = stage_identity(shader)?
+    let library = try { metal_core.pipeline.exact_library_on(dev, shader, "SM1-3")? } catch {
+        e => fail err_from_core(e)
+    }
+    let func = match (try library.new_function(shader.function_name)) {
+        .Ok(f) => f
+        .Err(_) => {
+            port_metal4.release(library.handle())
+            fail .InvalidArgument { message: "missing SM1-3 entry ${shader.function_name}" }
+        }
+    }
+    let ftype = func.function_type()
+    port_metal4.release(func.handle())
+    let stage_ok = (shader.stage == .Vertex && ftype == port_metal4.FUNCTION_TYPE_VERTEX)
+        || (shader.stage == .Fragment && ftype == port_metal4.FUNCTION_TYPE_FRAGMENT)
+    if !stage_ok {
+        port_metal4.release(library.handle())
+        fail .Incompatible { message: "wrong Metal function type for ${shader.function_name}" }
+    }
+    Shader {
+        translation: id.metadata.translation
+        library: library
+        key: id.key
+        request: pso_manifest.Sm13StageRequest {
+            hash: id.metadata.original_hash
+            optimize: id.metadata.optimize
+        }
+        origin: .Portable {
+            profile: id.build.profile_key()
+            sealed: sealed
+        }
+    }
+}
+
+/// Open a validated portable `Shader` artifact on the default Metal 4 device.
+pub fn Shader.from_artifact(
+    shader: shader_types.CompiledShader,
+) -> Shader needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, Sm13ArtifactStore } fails { Sm13Error } {
+    let d = gpu()?
+    let sealed = Sm13ArtifactStore.active_bundle().is_some()
+    Shader.from_artifact_on(d.dev, shader, sealed)?
+}
+
+/// Replay a standalone SM 1-3 stage artifact. When `PORT_PRECOMPILED_IOS_STAGE_REPLAY=1`
+/// and no sealed bundle is active, validates the requested non-macOS deployment metadata
+/// without attempting to open foreign AIR on macOS.
+pub fn replay_stage_on(
+    dev_opt: Option<port_metal4.Device>,
+    shader: shader_types.CompiledShader,
+    sealed: bool,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env } fails { Sm13Error } {
+    if !sealed && std.sys.Env.var(ENV_IOS_STAGE_REPLAY) == .Some("1") {
+        let target = try {
+            shader_types.resolve_target(
+                std.sys.Env.var(shader_types.ENV_SHADER_TARGET),
+                std.sys.Env.var(shader_types.ENV_METAL41_SPIRV),
+                std.sys.Env.var(shader_types.ENV_METAL41),
+            )?
+        } catch {
+            e => fail err_from_shader(e)
+        }
+        let build = try { native_sm13.compiled_sm13_build(shader)? } catch {
+            e => fail err_from_shader(e)
+        }
+        if target.platform == .MacOS || build.target != target {
+            fail .Incompatible {
+                message: "SM1-3 iOS export needs the exact mobile deployment, requested ${target.os_string("")}, got ${build.target.os_string("")}"
+            }
+        }
+        try { native_sm13.validate_sm13(shader)? } catch {
+            e => fail err_from_shader(e)
+        }
+        return
+    }
+    let dev = match dev_opt {
+        .Some(d) => d
+        .None => gpu()?.dev
+    }
+    let loaded = Shader.from_artifact_on(dev, shader, sealed)?
+    loaded.close()
+}
+
+/// Replay a standalone SM 1-3 stage artifact using the active store and default device.
+pub fn replay_stage(
+    shader: shader_types.CompiledShader,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, Sm13ArtifactStore } fails { Sm13Error } {
+    let sealed = Sm13ArtifactStore.active_bundle().is_some()
+    replay_stage_on(.None, shader, sealed)?
+}
+
+// ---------------------------------------------------------------------------
+// Recorded recipe-pair manifest loading & verification
+// ---------------------------------------------------------------------------
+
+/// Discover non-sealed SM 1-3 recipe manifest directories in priority order.
+pub fn raw_recipe_dirs() -> Vec<str> needs { port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } {
+    let dirs = metal_core.recipes.discover_warm_launch_pso_dirs()
+    let shader_cfg = shader_types.CacheConfig.resolve_env(
+        std.sys.Env.var(shader_types.ENV_SHADER_CACHE),
+        std.sys.Env.var(shader_types.ENV_SHADER_CACHE_LEGACY),
+        std.sys.Env.var(shader_types.ENV_TRANSLATOR_HOME),
+        std.sys.Env.var(shader_types.ENV_DRIVE_C_LEGACY),
+        std.sys.Env.var("HOME"),
+        std.sys.Env.var(shader_types.ENV_SHADER_CACHE_MEM_MB),
+        false,
+    )
+    if shader_cfg.disk_dir is .Some(root) {
+        let dir = std.path.join(root, pso_manifest.PRECOMPILED_RECIPES)
+        let rec_path = std.path.join(dir, metal_core.recipes.RECORDS_FILE)
+        if metal_core.is_regular_file(rec_path) && !metal_core.vec_contains_str(dirs, dir) {
+            dirs.push(dir)
+        }
+    }
+    let fallbacks = metal_core.recipes.discover_fallback_dirs()
+    for i in 0u64..fallbacks.len() {
+        let fb = fallbacks[i]
+        if !metal_core.vec_contains_str(dirs, fb) {
+            dirs.push(fb.clone())
+        }
+    }
+    dirs
+}
+
+/// Load and verify `records.p2m` (clean tail + every referenced SM 1-3 blob digest)
+/// across `dirs`, returning a `PairsIndex`.
+pub fn load_pairs_index(
+    dirs: [str],
+    sealed: bool,
+) -> PairsIndex needs { std.sys.Fs } fails { Sm13Error } {
+    let keys: Set<shader_types.Hash128> = Set.new()
+    let dirs_copy: Vec<str> = Vec.with_capacity(dirs.len())
+    for di in 0u64..dirs.len() {
+        let dir = dirs[di]
+        dirs_copy.push(dir.clone())
+        let rec_path = std.path.join(dir, metal_core.recipes.RECORDS_FILE)
+        let raw = try { std.sys.Fs.read_regular_bounded_nofollow(rec_path, MAX_RECORDS_BYTES)? } catch {
+            e => fail err_from_io(e)
+        }
+        let m = pso_manifest.PortablePsoManifest.from_bytes(dir, raw.view_of())
+        if !m.clean_tail {
+            fail .InvalidArgument { message: "torn or corrupt SM1-3 recipe manifest $dir" }
+        }
+        let blobs: Set<shader_types.Hash128> = Set.new()
+        for ei in 0u64..m.entries.len() {
+            let entry = m.entries[ei]
+            if entry.recipe is .Sm13 { state } {
+                let st = state.view()
+                if blobs.insert(st.vs.hash) {
+                    let _ = read_verified_blob_from_dir(dir, st.vs.hash)?
+                }
+                if blobs.insert(st.ps.hash) {
+                    let _ = read_verified_blob_from_dir(dir, st.ps.hash)?
+                }
+                let _ = keys.insert(entry.key)
+            }
+        }
+    }
+    PairsIndex { dirs: dirs_copy, sealed, keys }
+}
+
+priv fn str_vec_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn require_recorded_pair(
+    state_box: u64,
+    recipe_key: shader_types.Hash128,
+) needs { port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, Sm13ArtifactStore } fails { Sm13Error } {
+    let (dirs, sealed): (Vec<str>, bool) = match Sm13ArtifactStore.active_bundle() {
+        .Some(bundle) => ([std.path.join(bundle.root, pso_manifest.PRECOMPILED_RECIPES)], true)
+        .None => (raw_recipe_dirs(), false)
+    }
+    if metal_core.clone_shared_box<Mutex<RuntimeState>>(state_box) is .Some(cell) {
+        let cached_hit: Option<bool> = Shared.with_mutex(cell) { mut rt =>
+            match rt.pairs {
+                .Some(idx) => {
+                    if idx.sealed == sealed && str_vec_eq(idx.dirs, dirs) {
+                        .Some(idx.keys.contains(recipe_key))
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+        }
+        Shared.release_mutex(move cell)
+        if cached_hit is .Some(found) {
+            if !found {
+                fail .CacheOnly { message: "missing exact SM1-3 pair/layout ${recipe_key.to_hex()} in records.p2m (cache-only or archive-only)" }
+            }
+            return
+        }
+    }
+    let idx = load_pairs_index(dirs, sealed)?
+    let found = idx.keys.contains(recipe_key)
+    if metal_core.clone_shared_box<Mutex<RuntimeState>>(state_box) is .Some(cell) {
+        Shared.with_mutex(cell) { mut rt =>
+            rt.pairs = .Some(move idx)
+        }
+        Shared.release_mutex(move cell)
+    }
+    if !found {
+        fail .CacheOnly { message: "missing exact SM1-3 pair/layout ${recipe_key.to_hex()} in records.p2m (cache-only or archive-only)" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline creation, draw dispatch, offline linking, and recipe hooks
+// ---------------------------------------------------------------------------
+
+/// Compute the Tier-2 Metal 4 render pipeline key for an SM 1-3 recipe and stage keys.
+pub fn render_key(
+    recipe_key: shader_types.Hash128,
+    vs_key: shader_types.Hash128,
+    ps_key: shader_types.Hash128,
+) -> shader_types.Hash128 {
+    pso_manifest.sm13_render_key(recipe_key, vs_key, ps_key)
+}
+
+/// Validate `recipe` against `(vs, ps)` and fetch or compile a retained `RenderPipeline`.
+/// Caller must release the returned handle via `port_metal4.release`.
+pub fn create_pipeline(
+    cache: metal_core.pipeline.PipelineCache,
+    recipe: pso_manifest.Sm13Recipe,
+    recipe_key: shader_types.Hash128,
+    vs: Shader,
+    ps: Shader,
+) -> port_metal4.RenderPipeline needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Sm13Error } {
+    try { recipe.validate(vs.translation.to_shader_types(), ps.translation.to_shader_types())? } catch {
+        e => fail err_from_manifest(e)
+    }
+    let color = apply_blend_state(port_metal4.PIXEL_FORMAT_BGRA8_UNORM, recipe)?
+    let desc = build_render_pipeline_desc(
+        vs.library, vs.translation.entry_point,
+        ps.library, ps.translation.entry_point,
+        recipe.attributes, color, "SM1-3",
+    )?
+    let key = render_key(recipe_key, vs.key, ps.key)
+    try { cache.render_pipeline(.Some(key), desc)? } catch {
+        e => fail .Metal { message: "SM1-3 pipeline: ${err_from_core(e).message()}" }
+    }
+}
+
+priv fn draw_pipeline_on(
+    state_box: u64,
+    cache: metal_core.pipeline.PipelineCache,
+    writer_opt: Option<metal_core.recipes.RecipeWriter>,
+    cache_only: bool,
+    vs: Shader,
+    ps: Shader,
+    recipe: pso_manifest.Sm13Recipe,
+) -> port_metal4.RenderPipeline needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, Sm13ArtifactStore } fails { Sm13Error } {
+    let payload = recipe.payload()
+    let key = shader_types.hash128(payload)
+    match (vs.origin, ps.origin) {
+        (.Live { bytes: vbytes }, .Live { bytes: pbytes }) => {
+            if cache_only {
+                fail .CacheOnly { message: "live SM1-3 handles cannot be drawn in cache-only or archive-only mode" }
+            }
+            let pso = create_pipeline(cache, recipe, key, vs, ps)?
+            if writer_opt is .Some(writer) {
+                if (try writer.record_sm13(key, payload, recipe.vs.hash, vbytes, recipe.ps.hash, pbytes)) is .Err(e) {
+                    record_capture_error(state_box, "SM1-3 pair capture failed: ${e.message()}")
+                }
+            }
+            pso
+        }
+        (.Portable { profile: vp, sealed: vs_sealed }, .Portable { profile: pp, sealed: ps_sealed }) => {
+            let active_sealed = Sm13ArtifactStore.active_bundle().is_some()
+            if vp != pp || vs_sealed != ps_sealed || vs_sealed != active_sealed {
+                fail .Incompatible { message: "incompatible SM1-3 stage origins or deployment targets" }
+            }
+            if (try require_recorded_pair(state_box, key)) is .Err(missing) {
+                // Report invalid linkage/state before suggesting a missing manifest pair.
+                try { recipe.validate(vs.translation.to_shader_types(), ps.translation.to_shader_types())? } catch {
+                    e => fail err_from_manifest(e)
+                }
+                fail missing
+            }
+            create_pipeline(cache, recipe, key, vs, ps)?
+        }
+        _ => fail .Incompatible { message: "incompatible SM1-3 stage origins or deployment targets" }
+    }
+}
+
+/// Link two prepared native `CompiledShader` libraries through the real draw descriptor
+/// on `dev` and return the deterministic Tier-2 render pipeline key.
+pub fn link_prepared_on(
+    dev: port_metal4.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    state: pso_manifest.Sm13Recipe,
+    vs: shader_types.CompiledShader,
+    ps: shader_types.CompiledShader,
+    sealed: bool,
+) -> shader_types.Hash128 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Sm13Error } {
+    register_pso_hooks()
+    try { native_sm13.validate_sm13(vs)? } catch { e => fail err_from_shader(e) }
+    try { native_sm13.validate_sm13(ps)? } catch { e => fail err_from_shader(e) }
+    let vid = stage_identity(vs)?
+    let pid = stage_identity(ps)?
+    if vid.build.profile_key() != pid.build.profile_key()
+        || vid.build.target != pid.build.target
+        || vs.stage != .Vertex
+        || ps.stage != .Fragment
+    {
+        fail .Incompatible { message: "incompatible prepared SM1-3 libraries" }
+    }
+    let vs_shader = Shader.from_artifact_on(dev, vs, sealed)?
+    defer vs_shader.close()
+    let ps_shader = Shader.from_artifact_on(dev, ps, sealed)?
+    defer ps_shader.close()
+    if vs_shader.request != state.vs || ps_shader.request != state.ps {
+        fail .Incompatible { message: "prepared SM1-3 stage requests differ from the recipe" }
+    }
+    let key = shader_types.hash128(state.payload())
+    let pso = create_pipeline(cache, state, key, vs_shader, ps_shader)?
+    port_metal4.release(pso.handle())
+    render_key(key, vs_shader.key, ps_shader.key)
+}
+
+/// Link two prepared native `CompiledShader` libraries on the default Metal 4 device.
+pub fn link_prepared(
+    cache: metal_core.pipeline.PipelineCache,
+    state: pso_manifest.Sm13Recipe,
+    vs: shader_types.CompiledShader,
+    ps: shader_types.CompiledShader,
+) -> shader_types.Hash128 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, Sm13ArtifactStore } fails { Sm13Error } {
+    let d = gpu()?
+    let sealed = Sm13ArtifactStore.active_bundle().is_some()
+    link_prepared_on(d.dev, cache, state, vs, ps, sealed)?
+}
+
+/// Register `sm13_metal` metadata with `metal_core.recipes.register_sm13_hooks`.
+pub fn register_pso_hooks() needs { port_guest_mem.GuestMemSys } {
+    metal_core.recipes.register_sm13_hooks(metal_core.recipes.Sm13Hooks {
+        abi_version: native_sm13.ABI_VERSION
+        replay_tag: SM13_REPLAY_TAG
+    })
+}
+
+/// Compute the expected Tier-2 render pipeline key for `state` using caller-provided
+/// `read_blob` and `load_stage` callbacks (taking `(raw_bytes, expected_stage, optimize)`).
+pub fn expected_key_with(
+    state: pso_manifest.Sm13Recipe,
+    recipe_key: shader_types.Hash128,
+    read_blob: (shader_types.Hash128) -> Vec<u8> from { read_blob } fails E,
+    load_stage: ([u8], shader_types.ShaderStage, bool) -> shader_types.CompiledShader from { load_stage } fails E,
+) -> shader_types.Hash128 needs { port_metal4.Metal4Ffi } fails { Sm13Error, E } {
+    let vs_bytes = read_blob(state.vs.hash)?
+    let ps_bytes = read_blob(state.ps.hash)?
+    let vs = load_stage(vs_bytes, .Vertex, state.vs.optimize)?
+    let ps = load_stage(ps_bytes, .Fragment, state.ps.optimize)?
+    let vid = stage_identity(vs)?
+    let pid = stage_identity(ps)?
+    render_key(recipe_key, vid.key, pid.key)
+}
+
+/// Compute the expected Tier-2 render pipeline key using `Sm13ArtifactStore`.
+pub fn expected_key(
+    state: pso_manifest.Sm13Recipe,
+    recipe_key: shader_types.Hash128,
+) -> shader_types.Hash128 needs { port_metal4.Metal4Ffi, Sm13ArtifactStore } fails { Sm13Error } {
+    expected_key_with(
+        state,
+        recipe_key,
+        { h => Sm13ArtifactStore.read_blob(h)? },
+        { bytes, stage, opt => Sm13ArtifactStore.load_stage(bytes, stage, opt)? },
+    )?
+}
+
+/// Mode flags passed to `replay_recipe_on`.
+@derive(Copy, Eq, Show, Default)
+pub struct ReplayMode {
+    pub cache_only: bool = false
+    pub sealed: bool = false
+}
+
+/// Replay `state` into `cache` using `Sm13ArtifactStore` and `mode`.
+pub fn replay_recipe_on(
+    dev: port_metal4.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    state: pso_manifest.Sm13Recipe,
+    recipe_key: shader_types.Hash128,
+    mode: ReplayMode,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, Sm13ArtifactStore } fails { Sm13Error } {
+    let vs_bytes = Sm13ArtifactStore.read_blob(state.vs.hash)?
+    let ps_bytes = Sm13ArtifactStore.read_blob(state.ps.hash)?
+    let vs_cs = if mode.cache_only {
+        Sm13ArtifactStore.load_stage(vs_bytes, .Vertex, state.vs.optimize)?
+    } else {
+        Sm13ArtifactStore.prepare_stage(vs_bytes, .Vertex, state.vs.optimize)?
+    }
+    let ps_cs = if mode.cache_only {
+        Sm13ArtifactStore.load_stage(ps_bytes, .Fragment, state.ps.optimize)?
+    } else {
+        Sm13ArtifactStore.prepare_stage(ps_bytes, .Fragment, state.ps.optimize)?
+    }
+    let vs = Shader.from_artifact_on(dev, vs_cs, mode.sealed)?
+    defer vs.close()
+    let ps = Shader.from_artifact_on(dev, ps_cs, mode.sealed)?
+    defer ps.close()
+    let pso = create_pipeline(cache, state, recipe_key, vs, ps)?
+    port_metal4.release(pso.handle())
+}
+
+/// Production `metal_core.recipes.Sm13RecipeHooks` layer wired onto `sm13_metal`
+/// and `Sm13ArtifactStore`.
+pub layer Sm13RecipeHooksLive: metal_core.recipes.Sm13RecipeHooks needs {
+    port_metal4.Metal4Ffi,
+    port_guest_mem.GuestMemSys,
+    std.sys.Env,
+    Sm13ArtifactStore,
+} {
+    fn expected_key(
+        recipe: pso_manifest.Sm13Recipe,
+        key: shader_types.Hash128,
+    ) -> shader_types.Hash128 fails { metal_core.CoreError } {
+        try { expected_key(recipe, key)? } catch { e => fail e.to_core_error() }
+    }
+
+    fn replay(
+        cache: metal_core.pipeline.PipelineCache,
+        recipe: pso_manifest.Sm13Recipe,
+        key: shader_types.Hash128,
+    ) fails { metal_core.CoreError } {
+        let d = try { gpu()? } catch { e => fail e.to_core_error() }
+        let strict = sm13_requires_cache()
+        let sealed = Sm13ArtifactStore.active_bundle().is_some()
+        try { replay_recipe_on(d.dev, cache, recipe, key, ReplayMode { cache_only: strict, sealed })? } catch {
+            e => fail e.to_core_error()
+        }
+    }
+
+    fn replay_stage(shader: shader_types.CompiledShader) fails { metal_core.CoreError } {
+        try { replay_stage(shader)? } catch { e => fail e.to_core_error() }
+    }
+}
