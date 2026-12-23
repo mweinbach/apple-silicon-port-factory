@@ -1,0 +1,731 @@
+/// Clean-room MIT/Apache-2.0 DirectSound 8, X3DAudio 1.7, and OpenAL 1.1
+/// software audio shims (`win32_dsound`).
+///
+/// Contains:
+/// - `DSoundAlState`: owned, global-free container holding DirectSound state,
+///   OpenAL state, a `PROT_RW` non-executable COM vtable and static string
+///   page, and a `PROT_RW` `win32_rt_base.GuestHeap` for guest-visible COM
+///   object headers and opaque OpenAL device/context handles, with explicit
+///   idempotent `.destroy()`.
+/// - Checked address arithmetic and unaligned-safe guest-memory helpers backed
+///   exclusively by `port_guest_mem` (`align 1` `memcpy` semantics).
+/// - Shared PCM (U8, I16, F32) conversion, millibel/pan gain helpers, 3D
+///   vector math, and linear resampling helpers used by both software mixers.
+namespace win32_dsound
+
+/// Package ABI contract version for `win32_dsound`.
+pub const ABI_VERSION: u32 = 1
+
+/// Return `ABI_VERSION`.
+pub fn abi_version() -> u32 {
+    ABI_VERSION
+}
+
+/// Default tagged `FnPtr` base for DLL exports (ASCII `"DSN"`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4453_4E00_0000
+
+/// Byte stride between adjacent dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Base token for guest-visible DirectSound COM vtable entries (stride 16).
+pub const COM_VTBL_BASE: u64 = 0xFFFF_4453_4E01_0000
+
+/// `IDirectSound8` vtable slot count (3 `IUnknown` + 9 methods).
+pub const DSOUND8_VTBL_SLOTS: u64 = 12
+/// `IDirectSound` vtable slot count (3 `IUnknown` + 8 methods).
+pub const DSOUND_VTBL_SLOTS: u64 = 11
+/// `IDirectSoundBuffer8` vtable slot count (3 `IUnknown` + 21 methods).
+pub const DSBUFFER8_VTBL_SLOTS: u64 = 24
+/// `IDirectSoundBuffer` vtable slot count (3 `IUnknown` + 18 methods).
+pub const DSBUFFER_VTBL_SLOTS: u64 = 21
+/// `IDirectSound3DListener` vtable slot count (3 `IUnknown` + 15 methods).
+pub const DS3DLISTENER_VTBL_SLOTS: u64 = 18
+/// `IDirectSound3DBuffer` vtable slot count (3 `IUnknown` + 18 methods).
+pub const DS3DBUFFER_VTBL_SLOTS: u64 = 21
+
+/// Synthetic method-token bases written into the `PROT_RW` COM vtables.
+pub const COM_DSOUND8_BASE: u64 = COM_VTBL_BASE + 0x0000
+pub const COM_DSBUFFER8_BASE: u64 = COM_VTBL_BASE + 0x0100
+pub const COM_DS3DLISTENER_BASE: u64 = COM_VTBL_BASE + 0x0300
+pub const COM_DS3DBUFFER_BASE: u64 = COM_VTBL_BASE + 0x0500
+pub const COM_VTBL_END: u64 = COM_VTBL_BASE + 0x0700
+
+/// Default output mix sample rate in Hz.
+pub const DEFAULT_SAMPLE_RATE: u32 = 48_000
+
+/// `sqrt(1 / 2)` for constant-power center stereo panning.
+pub const FRAC_1_SQRT_2: f32 = 0.707_106_77f32
+/// `PI / 4` in radians.
+pub const FRAC_PI_4: f32 = 0.785_398_2f32
+
+priv const LOW_U32_MASK: u64 = 0xFFFF_FFFF
+priv const MAX_GUEST_CSTR_BYTES: u64 = 4096
+
+// Layout offsets inside the owned `PROT_RW` vtable + static string page.
+priv const VTBL_OFF_DSOUND8: u64 = 0x000
+priv const VTBL_OFF_DSBUFFER8: u64 = 0x100
+priv const VTBL_OFF_DS3DLISTENER: u64 = 0x200
+priv const VTBL_OFF_DS3DBUFFER: u64 = 0x300
+priv const PAGE_OFF_AL_STRINGS: u64 = 0x400
+
+// Common HRESULT aliases from `win32_abi_core`.
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_ACCESSDENIED: i32 = win32_abi_core.E_ACCESSDENIED
+pub const CLASS_E_NOAGGREGATION: i32 = win32_abi_core.CLASS_E_NOAGGREGATION
+
+/// Errors returned while constructing a `DSoundAlState`.
+@derive(Copy, Eq, Show)
+pub enum DSoundAlError {
+    Memory(port_guest_mem.MemError)
+    Heap(win32_rt_base.HeapError)
+}
+
+/// Guest-visible `PROT_RW` addresses for the four DirectSound COM vtables (32 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct ComVtables {
+    pub dsound8: u64 = 0
+    pub dsbuffer8: u64 = 0
+    pub ds3dlistener: u64 = 0
+    pub ds3dbuffer: u64 = 0
+}
+
+/// Owned, global-free runtime state for DirectSound 8 and OpenAL 1.1.
+///
+/// Call `.destroy()` explicitly on teardown to unmap the `PROT_RW` vtable
+/// page, unmap all DirectSound backing ring buffers, and destroy the owned
+/// `GuestHeap`. Calling `.destroy()` more than once is a safe no-op.
+pub struct DSoundAlState {
+    pub dsound: DSoundState
+    pub openal: OpenAlState
+    pub vtables: ComVtables
+    priv vtbl_page_va: u64
+    priv vtbl_page_len: u64
+    priv heap: win32_rt_base.GuestHeap
+    priv teardown_errors: u32
+    priv destroyed: bool
+}
+
+/// Allocate and initialize a fresh `DSoundAlState` with `PROT_RW` COM vtables
+/// and OpenAL static guest strings.
+pub fn DSoundAlState.new() -> DSoundAlState needs { port_guest_mem.GuestMemSys } fails { DSoundAlError } {
+    let ps = port_guest_mem.page_size()
+    let page_len = if ps < 4096 { 4096 } else { ps }
+    let vtbl_page = try {
+        port_guest_mem.vm_alloc(0, page_len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail .Memory(e)
+    }
+
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0, page_len, 0)?
+    } catch {
+        e => {
+            let _ = port_guest_mem.GuestMemSys.vm_free(vtbl_page, page_len)
+            fail .Heap(e)
+        }
+    }
+
+    let vtables = ComVtables {
+        dsound8: vtbl_page + VTBL_OFF_DSOUND8
+        dsbuffer8: vtbl_page + VTBL_OFF_DSBUFFER8
+        ds3dlistener: vtbl_page + VTBL_OFF_DS3DLISTENER
+        ds3dbuffer: vtbl_page + VTBL_OFF_DS3DBUFFER
+    }
+
+    write_vtable_tokens(vtables.dsound8, COM_DSOUND8_BASE, DSOUND8_VTBL_SLOTS)
+    write_vtable_tokens(vtables.dsbuffer8, COM_DSBUFFER8_BASE, DSBUFFER8_VTBL_SLOTS)
+    write_vtable_tokens(vtables.ds3dlistener, COM_DS3DLISTENER_BASE, DS3DLISTENER_VTBL_SLOTS)
+    write_vtable_tokens(vtables.ds3dbuffer, COM_DS3DBUFFER_BASE, DS3DBUFFER_VTBL_SLOTS)
+
+    let str_base = vtbl_page + PAGE_OFF_AL_STRINGS
+    let str_cap = page_len - PAGE_OFF_AL_STRINGS
+    let al_strings = init_openal_strings(str_base, str_cap)
+
+    DSoundAlState {
+        dsound: DSoundState.new()
+        openal: OpenAlState.new(al_strings)
+        vtables
+        vtbl_page_va: vtbl_page
+        vtbl_page_len: page_len
+        heap: move heap
+        teardown_errors: 0
+        destroyed: false
+    }
+}
+
+priv fn write_vtable_tokens(
+    vtbl_va: u64,
+    token_base: u64,
+    slot_count: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    for i in 0..slot_count {
+        let _ = guest_wr_u64(vtbl_va + (i * 8), token_base + (i * DISPATCH_STRIDE))
+    }
+}
+
+/// Return `true` iff `.destroy()` has already been called on `st`.
+pub fn DSoundAlState.is_destroyed(st: DSoundAlState) -> bool {
+    st.destroyed
+}
+
+/// Return the `(base, len)` of the owned `PROT_RW` COM vtable page (`(0, 0)` after `.destroy()`).
+pub fn DSoundAlState.vtbl_page(st: DSoundAlState) -> (u64, u64) {
+    (st.vtbl_page_va, st.vtbl_page_len)
+}
+
+/// Return the number of `vm_free` / `GuestHeap` teardown errors observed on `st`.
+pub fn DSoundAlState.teardown_error_count(st: DSoundAlState) -> u32 {
+    st.teardown_errors + st.dsound.teardown_errors
+}
+
+/// Release all DirectSound ring buffers, unmap the `PROT_RW` vtable/string
+/// page, and destroy the owned `GuestHeap`. Idempotent.
+pub fn DSoundAlState.destroy(mut st: DSoundAlState) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return
+    }
+    st.destroyed = true
+    dsound_destroy_state(mut st.dsound)
+    openal_destroy_state(mut st.openal)
+    if (try st.heap.destroy()) is .Err(_) {
+        st.teardown_errors += 1
+    }
+    if st.vtbl_page_va != 0 && st.vtbl_page_len != 0 {
+        if (try port_guest_mem.vm_free(st.vtbl_page_va, st.vtbl_page_len)) is .Err(_) {
+            st.teardown_errors += 1
+        }
+    }
+    st.vtbl_page_va = 0
+    st.vtbl_page_len = 0
+    st.vtables = ComVtables {}
+}
+
+/// Allocate `size` zeroed bytes on the owned `PROT_RW` guest heap (`0` on failure).
+priv fn alloc_guest_obj(mut st: DSoundAlState, size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return 0
+    }
+    match (try st.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, size)) {
+        .Ok(va) => va
+        .Err(_) => 0
+    }
+}
+
+/// Free an allocation previously obtained from `alloc_guest_obj`.
+priv fn free_guest_obj(mut st: DSoundAlState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || va == 0 {
+        return
+    }
+    if (try st.heap.free(va)) is .Err(_) {
+        st.teardown_errors += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic & unaligned-safe guest-memory helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_mul(a, b)).ok()
+}
+
+priv fn align_up_page(size: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0 { 4096 } else { ps }
+    let raw = if size == 0 { eff } else { size }
+    (try port_bytes.align_up_u64(raw, eff)).ok()
+}
+
+/// True iff `[addr, addr + len)` is non-null (for `len > 0`) and does not wrap `u64`.
+pub fn is_valid_guest_span(addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return true
+    }
+    if addr == 0 {
+        return false
+    }
+    checked_add64(addr, len - 1).is_some()
+}
+
+pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 2) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+pub fn guest_rd_i16(addr: u64) -> Option<i16> needs { port_guest_mem.GuestMemSys } {
+    match guest_rd_u16(addr) {
+        .Some(v) => .Some(v.to_i16())
+        .None => .None
+    }
+}
+
+pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+pub fn guest_rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    match guest_rd_u32(addr) {
+        .Some(v) => .Some(v.cast_signed())
+        .None => .None
+    }
+}
+
+pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+pub fn guest_rd_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_f32(addr))
+}
+
+pub fn guest_rd_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 16) { return .None }
+    let buf: Vec<u8> = Vec.filled(16, 0u8)
+    port_guest_mem.GuestMemSys.read_into(addr, mut buf.view_of_mut(), 16)
+    (try port_bytes.Guid.from_le_slice(buf.view_of())).ok()
+}
+
+pub fn guest_wr_u8(addr: u64, val: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, val)
+    true
+}
+
+pub fn guest_wr_u16(addr: u64, val: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 2) { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, val)
+    true
+}
+
+pub fn guest_wr_u32(addr: u64, val: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, val)
+    true
+}
+
+pub fn guest_wr_i32(addr: u64, val: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, val.cast_unsigned())
+}
+
+pub fn guest_wr_u64(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, val)
+    true
+}
+
+pub fn guest_wr_f32(addr: u64, val: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4) { return false }
+    port_guest_mem.GuestMemSys.wr_f32(addr, val)
+    true
+}
+
+pub fn guest_wr_guid(addr: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 16) { return false }
+    let bytes = g.to_le_bytes()
+    port_guest_mem.GuestMemSys.write_from(addr, bytes, 16)
+    true
+}
+
+pub fn guest_read_bytes(addr: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = dst.len()
+    if !is_valid_guest_span(addr, n) { return false }
+    if n > 0 {
+        port_guest_mem.GuestMemSys.read_into(addr, mut dst, n)
+    }
+    true
+}
+
+pub fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, len) { return false }
+    if len > 0 {
+        port_guest_mem.GuestMemSys.zero(addr, len)
+    }
+    true
+}
+
+priv fn guest_rd_cstr(addr: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return .None }
+    (try win32_rt_base.read_cstr_u8(addr, MAX_GUEST_CSTR_BYTES)).ok()
+}
+
+priv fn guest_rd_offset_u32(base: u64, off: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(a) = checked_add64(base, off) else { return .None }
+    guest_rd_u32(a)
+}
+
+priv fn guest_rd_offset_u64(base: u64, off: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(a) = checked_add64(base, off) else { return .None }
+    guest_rd_u64(a)
+}
+
+priv fn guest_rd_offset_f32(base: u64, off: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(a) = checked_add64(base, off) else { return .None }
+    guest_rd_f32(a)
+}
+
+priv fn guest_wr_offset_u32(base: u64, off: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(a) = checked_add64(base, off) else { return false }
+    guest_wr_u32(a, v)
+}
+
+priv fn guest_wr_offset_f32(base: u64, off: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(a) = checked_add64(base, off) else { return false }
+    guest_wr_f32(a, v)
+}
+
+// ---------------------------------------------------------------------------
+// Shared 3D vector math (12 bytes, Copy)
+// ---------------------------------------------------------------------------
+
+/// 3-component single-precision vector (`D3DVECTOR` / `X3DAUDIO_VECTOR`, 12 bytes).
+@derive(Copy, Default, Show)
+pub struct Vec3 {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub z: f32 = 0.0f32
+}
+
+pub fn Vec3.new(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+pub fn Vec3.is_finite(v: Vec3) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
+pub fn sanitize_f32(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { fallback }
+}
+
+pub fn Vec3.sanitize(v: Vec3) -> Vec3 {
+    Vec3 {
+        x: sanitize_f32(v.x, 0.0f32)
+        y: sanitize_f32(v.y, 0.0f32)
+        z: sanitize_f32(v.z, 0.0f32)
+    }
+}
+
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn Vec3.scale(v: Vec3, s: f32) -> Vec3 {
+    Vec3 { x: v.x * s, y: v.y * s, z: v.z * s }
+}
+
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y
+        y: a.z * b.x - a.x * b.z
+        z: a.x * b.y - a.y * b.x
+    }
+}
+
+pub fn Vec3.length(v: Vec3) -> f32 {
+    let sq = v.dot(v)
+    if !std.f32.is_finite(sq) || sq <= 0.0f32 {
+        return 0.0f32
+    }
+    let len = std.f32.sqrt(sq)
+    sanitize_f32(len, 0.0f32)
+}
+
+pub fn Vec3.normalize_or(v: Vec3, fallback: Vec3) -> Vec3 {
+    let len = v.length()
+    if len <= 1.0e-6f32 {
+        return fallback
+    }
+    Vec3 { x: v.x / len, y: v.y / len, z: v.z / len }.sanitize()
+}
+
+priv fn guest_rd_vec3(base: u64, off: u64) -> Option<Vec3> needs { port_guest_mem.GuestMemSys } {
+    let .Some(x) = guest_rd_offset_f32(base, off) else { return .None }
+    let .Some(y) = guest_rd_offset_f32(base, off + 4) else { return .None }
+    let .Some(z) = guest_rd_offset_f32(base, off + 8) else { return .None }
+    .Some(Vec3 { x, y, z })
+}
+
+priv fn guest_wr_vec3(base: u64, off: u64, v: Vec3) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_offset_f32(base, off, v.x)
+        && guest_wr_offset_f32(base, off + 4, v.y)
+        && guest_wr_offset_f32(base, off + 8, v.z)
+}
+
+// ---------------------------------------------------------------------------
+// Shared PCM sample conversion, gain, and linear resampling helpers
+// ---------------------------------------------------------------------------
+
+/// Uncompressed PCM/IEEE-float sample encoding supported by both mixers.
+@derive(Copy, Eq, Hash, Show)
+pub enum PcmFormat {
+    /// Unsigned 8-bit PCM centered at 128.
+    U8
+    /// Signed 16-bit little-endian PCM.
+    I16
+    /// IEEE-754 32-bit little-endian float.
+    F32
+}
+
+/// Bytes occupied by one single-channel sample in `fmt`.
+pub fn PcmFormat.bytes_per_sample(fmt: PcmFormat) -> u64 {
+    match fmt {
+        .U8 => 1
+        .I16 => 2
+        .F32 => 4
+    }
+}
+
+/// Bits occupied by one single-channel sample in `fmt`.
+pub fn PcmFormat.bits_per_sample(fmt: PcmFormat) -> u16 {
+    (fmt.bytes_per_sample() * 8).to_u16()
+}
+
+/// Convert unsigned 8-bit PCM (`0..=255`, midpoint `128`) to normalized `f32`.
+pub fn pcm_u8_to_f32(sample: u8) -> f32 {
+    (sample.to_i32() - 128).to_f32() / 128.0f32
+}
+
+/// Convert signed 16-bit PCM (`-32768..=32767`) to normalized `f32` in `[-1.0, 1.0]`.
+pub fn pcm_i16_to_f32(sample: i16) -> f32 {
+    std.f32.clamp(sample.to_f32() / 32768.0f32, -1.0f32, 1.0f32)
+}
+
+/// Sanitize an IEEE-754 `f32` PCM sample (non-finite inputs map to `0.0`).
+pub fn pcm_f32_to_f32(sample: f32) -> f32 {
+    sanitize_f32(sample, 0.0f32)
+}
+
+/// Convert DirectSound attenuation in hundredths of a decibel (`-10000..=0`)
+/// to linear amplitude gain using `10^(mb / 2000)` (`<= -10000` -> `0.0`, `>= 0` -> `1.0`).
+pub fn millibels_to_gain(mb: i32) -> f32 {
+    if mb <= -10_000 {
+        return 0.0f32
+    }
+    if mb >= 0 {
+        return 1.0f32
+    }
+    std.f64.pow(10.0f64, mb.to_f64() / 2000.0f64).to_f32()
+}
+
+/// Convert DirectSound pan (`-10000` full left .. `0` center .. `+10000` full right)
+/// into `(left_gain, right_gain)` per the DirectSound attenuation convention.
+pub fn dsound_pan_gains(pan: i32) -> (f32, f32) {
+    if pan < 0 {
+        (1.0f32, millibels_to_gain(pan))
+    } else if pan > 0 {
+        (millibels_to_gain(-pan), 1.0f32)
+    } else {
+        (1.0f32, 1.0f32)
+    }
+}
+
+/// Read a single normalized `f32` sample from an interleaved host byte slice.
+pub fn read_pcm_slice_sample(
+    data: [u8],
+    frame: u64,
+    channel: u64,
+    channels: u64,
+    fmt: PcmFormat,
+) -> f32 {
+    if channels == 0 || channel >= channels {
+        return 0.0f32
+    }
+    let bps = fmt.bytes_per_sample()
+    let off = (frame * channels + channel) * bps
+    match fmt {
+        .U8 => match (try port_bytes.read_u8(data, off)) {
+            .Ok(b) => pcm_u8_to_f32(b)
+            .Err(_) => 0.0f32
+        }
+        .I16 => match (try port_bytes.read_i16_le(data, off)) {
+            .Ok(s) => pcm_i16_to_f32(s)
+            .Err(_) => 0.0f32
+        }
+        .F32 => match (try port_bytes.read_f32_le(data, off)) {
+            .Ok(f) => pcm_f32_to_f32(f)
+            .Err(_) => 0.0f32
+        }
+    }
+}
+
+/// Linearly interpolate between stereo sample pairs `a` and `b` by `frac` in `[0, 1]`.
+pub fn lerp_stereo(a: (f32, f32), b: (f32, f32), frac: f32) -> (f32, f32) {
+    if frac == 0.0f32 {
+        return a
+    }
+    (a.0 + (b.0 - a.0) * frac, a.1 + (b.1 - a.1) * frac)
+}
+
+/// Read an interleaved stereo pair `(left, right)` from a host byte slice at integer `frame`.
+priv fn read_slice_frame_stereo(
+    data: [u8],
+    frame: u64,
+    channels: u64,
+    fmt: PcmFormat,
+) -> (f32, f32) {
+    let left = read_pcm_slice_sample(data, frame, 0, channels, fmt)
+    if channels == 1 {
+        return (left, left)
+    }
+    let right = read_pcm_slice_sample(data, frame, 1, channels, fmt)
+    (left, right)
+}
+
+/// Read a linearly interpolated stereo pair `(left, right)` at fractional frame `pos`
+/// from a host PCM byte slice.
+pub fn sample_pcm_slice_linear(
+    data: [u8],
+    pos: f64,
+    total_frames: u64,
+    channels: u64,
+    fmt: PcmFormat,
+    wrap: bool,
+) -> (f32, f32) {
+    if total_frames == 0 || channels == 0 || !std.f64.is_finite(pos) || pos < 0.0f64 {
+        return (0.0f32, 0.0f32)
+    }
+    let base_f = std.f64.floor(pos)
+    let f0 = base_f.to_u64()
+    if f0 >= total_frames {
+        return (0.0f32, 0.0f32)
+    }
+    let frac = (pos - base_f).to_f32()
+    let s0 = read_slice_frame_stereo(data, f0, channels, fmt)
+    if frac <= 0.0f32 {
+        return s0
+    }
+    let f1 = if f0 + 1 < total_frames {
+        f0 + 1
+    } else if wrap {
+        0u64
+    } else {
+        f0
+    }
+    let s1 = read_slice_frame_stereo(data, f1, channels, fmt)
+    lerp_stereo(s0, s1, frac)
+}
+
+/// Read a single normalized `f32` sample directly from a `PROT_RW` guest PCM ring.
+priv fn read_guest_ring_sample(
+    ring_va: u64,
+    ring_bytes: u64,
+    frame: u64,
+    channel: u64,
+    channels: u64,
+    fmt: PcmFormat,
+) -> f32 needs { port_guest_mem.GuestMemSys } {
+    let bps = fmt.bytes_per_sample()
+    let off = (frame * channels + channel) * bps
+    if off + bps > ring_bytes {
+        return 0.0f32
+    }
+    let addr = ring_va + off
+    match fmt {
+        .U8 => match guest_rd_u8(addr) {
+            .Some(b) => pcm_u8_to_f32(b)
+            .None => 0.0f32
+        }
+        .I16 => match guest_rd_i16(addr) {
+            .Some(s) => pcm_i16_to_f32(s)
+            .None => 0.0f32
+        }
+        .F32 => match guest_rd_f32(addr) {
+            .Some(f) => pcm_f32_to_f32(f)
+            .None => 0.0f32
+        }
+    }
+}
+
+/// Read an integer stereo pair directly from a `PROT_RW` guest PCM ring.
+priv fn read_guest_ring_frame_stereo(
+    ring_va: u64,
+    ring_bytes: u64,
+    frame: u64,
+    channels: u64,
+    fmt: PcmFormat,
+) -> (f32, f32) needs { port_guest_mem.GuestMemSys } {
+    let left = read_guest_ring_sample(ring_va, ring_bytes, frame, 0, channels, fmt)
+    if channels == 1 {
+        return (left, left)
+    }
+    let right = read_guest_ring_sample(ring_va, ring_bytes, frame, 1, channels, fmt)
+    (left, right)
+}
+
+/// Sample a `PROT_RW` guest PCM ring at fractional frame `pos` with linear interpolation.
+priv fn sample_guest_ring_linear(
+    ring_va: u64,
+    ring_bytes: u64,
+    pos: f64,
+    total_frames: u64,
+    channels: u64,
+    fmt: PcmFormat,
+    wrap: bool,
+) -> (f32, f32) needs { port_guest_mem.GuestMemSys } {
+    if ring_va == 0 || total_frames == 0 || channels == 0 || !std.f64.is_finite(pos) || pos < 0.0f64 {
+        return (0.0f32, 0.0f32)
+    }
+    let base_f = std.f64.floor(pos)
+    let f0 = base_f.to_u64()
+    if f0 >= total_frames {
+        return (0.0f32, 0.0f32)
+    }
+    let frac = (pos - base_f).to_f32()
+    let s0 = read_guest_ring_frame_stereo(ring_va, ring_bytes, f0, channels, fmt)
+    if frac <= 0.0f32 {
+        return s0
+    }
+    let f1 = if f0 + 1 < total_frames {
+        f0 + 1
+    } else if wrap {
+        0u64
+    } else {
+        f0
+    }
+    let s1 = read_guest_ring_frame_stereo(ring_va, ring_bytes, f1, channels, fmt)
+    lerp_stereo(s0, s1, frac)
+}
+
+/// Constant-power stereo pan from listener-local horizontal `(lx, lz)` (`+lx` right).
+priv fn constant_power_stereo(lx: f32, lz: f32, omni_blend: f32) -> (f32, f32) {
+    let az = std.f32.atan2(lx, std.f32.abs(lz))
+    let theta = std.f32.clamp((az + std.f32.HALF_PI) * 0.5f32, 0.0f32, std.f32.HALF_PI)
+    let (sr, cl) = std.f32.sin_cos(theta)
+    let ob = std.f32.clamp(sanitize_f32(omni_blend, 0.0f32), 0.0f32, 1.0f32)
+    (cl + (FRAC_1_SQRT_2 - cl) * ob, sr + (FRAC_1_SQRT_2 - sr) * ob)
+}
+
+/// Clamp `out` stereo buffer samples to `[-1.0, 1.0]`, replacing non-finite values with `0.0`.
+priv fn clamp_stereo_output(mut out: [f32], sample_count: u64) {
+    for i in 0..sample_count {
+        let s = sanitize_f32(out[i], 0.0f32)
+        out[i] = std.f32.clamp(s, -1.0f32, 1.0f32)
+    }
+}

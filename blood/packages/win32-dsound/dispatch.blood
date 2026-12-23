@@ -1,0 +1,651 @@
+/// `DllRegistry` registration and Win64 ABI dispatch for `dsound.dll`,
+/// `x3daudio1_7.dll`, `openal32.dll`, and `soft_oal.dll` (plus DirectSound COM
+/// vtable method tokens).
+///
+/// Unique DLL exports: 9 (`dsound.dll`) + 2 (`x3daudio1_7.dll`) + 60
+/// (`openal32.dll`) = 71 unique exports. All 60 OpenAL exports are also
+/// registered directly under `soft_oal.dll` (131 named registrations total),
+/// plus standard PE ordinals for `dsound.dll` (9) and `x3daudio1_7.dll` (2).
+///
+/// # Win64 `HostCall` ABI
+/// - Integer/pointer args 0..3 reside in `rcx`, `rdx`, `r8`, `r9`.
+/// - Floating-point `f32` args 0..3 reside in the low 32 bits of `xmm0..xmm3`.
+/// - Stack arg `k >= 0` (0-based parameter `4 + k`, integer or `f32`) resides
+///   at `[rsp + 0x20 + k * 8]` (directly past the 32-byte shadow space).
+/// - `f32` return values (such as `alGetFloat`) are returned via
+///   `CallOutcome.ReturnF32` (low 32 bits of `xmm0`).
+namespace win32_dsound
+
+pub const DSOUND_DLL: str = "dsound.dll"
+pub const X3DAUDIO_DLL: str = "x3daudio1_7.dll"
+pub const OPENAL_DLL: str = "openal32.dll"
+pub const SOFT_OAL_DLL: str = "soft_oal.dll"
+
+/// Offset from `rsp` to the 5th Win64 argument at `HostCall` (`[rsp + 0x20 + k*8]`).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
+
+pub const DSOUND_EXPORT_COUNT: u64 = 9
+pub const X3DAUDIO_EXPORT_COUNT: u64 = 2
+pub const OPENAL_EXPORT_COUNT: u64 = 60
+pub const UNIQUE_EXPORT_COUNT: u64 = 71
+pub const TOTAL_NAMED_REGISTRATIONS: u64 = 131
+
+/// Exclusive upper bound of the default DLL export token range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (UNIQUE_EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Errors returned by `register_exports_at` when a caller-supplied range is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Win64 integer/pointer, stack, and `XMM0..XMM3` low-32-bit `f32` arguments (56 bytes <= 64).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    /// Guest `rsp` pointing at the 32-byte shadow space (`5th arg = [rsp + 0x20]`).
+    pub rsp: u64 = 0
+    pub xmm0_bits: u32 = 0
+    pub xmm1_bits: u32 = 0
+    pub xmm2_bits: u32 = 0
+    pub xmm3_bits: u32 = 0
+}
+
+/// Construct `Win64Args` for integer/pointer calls (`xmm0..xmm3` default to `0`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0_bits: 0, xmm1_bits: 0, xmm2_bits: 0, xmm3_bits: 0 }
+}
+
+/// Construct `Win64Args` with explicit `f32` values for `xmm0..xmm3`.
+pub fn Win64Args.from_host_call_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: f32,
+    xmm1: f32,
+    xmm2: f32,
+    xmm3: f32,
+) -> Win64Args {
+    Win64Args {
+        rcx
+        rdx
+        r8
+        r9
+        rsp
+        xmm0_bits: xmm0.to_bits()
+        xmm1_bits: xmm1.to_bits()
+        xmm2_bits: xmm2.to_bits()
+        xmm3_bits: xmm3.to_bits()
+    }
+}
+
+/// Construct `Win64Args` from a `port_guest_mem.CallFrame` (`xmm` stores `q0..q3` `(lo, hi)` pairs).
+pub fn Win64Args.from_call_frame(frame: port_guest_mem.CallFrame, rsp: u64) -> Win64Args {
+    Win64Args {
+        rcx: frame.gpr[0]
+        rdx: frame.gpr[1]
+        r8: frame.gpr[2]
+        r9: frame.gpr[3]
+        rsp
+        xmm0_bits: (frame.xmm[0] & LOW_U32_MASK).to_u32()
+        xmm1_bits: (frame.xmm[2] & LOW_U32_MASK).to_u32()
+        xmm2_bits: (frame.xmm[4] & LOW_U32_MASK).to_u32()
+        xmm3_bits: (frame.xmm[6] & LOW_U32_MASK).to_u32()
+    }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context`.
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+        xmm0_bits: (ctx.xmm(0).low & LOW_U32_MASK).to_u32()
+        xmm1_bits: (ctx.xmm(1).low & LOW_U32_MASK).to_u32()
+        xmm2_bits: (ctx.xmm(2).low & LOW_U32_MASK).to_u32()
+        xmm3_bits: (ctx.xmm(3).low & LOW_U32_MASK).to_u32()
+    }
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index` (`[rsp + 0x20 + k*8]` for `index = 4 + k`).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => a.rcx
+        1 => a.rdx
+        2 => a.r8
+        3 => a.r9
+        _ => {
+            if a.rsp == 0 { return 0 }
+            let .Some(slot_off) = checked_mul64(index - 4, 8) else { return 0 }
+            let .Some(total_off) = checked_add64(WIN64_STACK_ARG_OFFSET, slot_off) else { return 0 }
+            let .Some(va) = checked_add64(a.rsp, total_off) else { return 0 }
+            guest_rd_u64(va) ?? 0
+        }
+    }
+}
+
+/// Read the low 32 bits of argument `index` as unsigned `u32`.
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & LOW_U32_MASK).to_u32()
+}
+
+/// Read the low 32 bits of argument `index` as signed `i32`.
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+/// Read an `f32` argument at 0-based `index` (`xmm0..xmm3` for `0..3`, `[rsp + 0x20 + k*8]` for `4+`).
+pub fn Win64Args.f32(a: Win64Args, index: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    let bits = match index {
+        0 => a.xmm0_bits
+        1 => a.xmm1_bits
+        2 => a.xmm2_bits
+        3 => a.xmm3_bits
+        _ => a.u32(index)
+    }
+    std.f32.from_bits(bits)
+}
+
+/// Return outcome produced by `dispatch_dsound_al*`.
+@derive(Copy, Show)
+pub enum CallOutcome {
+    /// 32-bit return value (`HRESULT`, `ALuint`, `ALint`, `ALenum`, `ALboolean`, or `void` -> `0`).
+    Return(u32)
+    /// Full 64-bit pointer return value in `RAX`.
+    Return64(u64)
+    /// 32-bit IEEE-754 float return value in `XMM0` (e.g. `alGetFloat`).
+    ReturnF32(f32)
+    /// Requested export or COM slot is not handled by `win32_dsound`.
+    Unimplemented
+}
+
+/// Extract the integer `RAX` value (`ReturnF32` yields `0` in `RAX`), or `.None` if unimplemented.
+pub fn CallOutcome.to_rax(outcome: CallOutcome) -> Option<u64> {
+    match outcome {
+        .Return(v) => .Some(v.to_u64())
+        .Return64(v) => .Some(v)
+        .ReturnF32(_) => .Some(0)
+        .Unimplemented => .None
+    }
+}
+
+/// Extract the low-32-bit `XMM0` bit pattern when `outcome` is `.ReturnF32`.
+pub fn CallOutcome.to_xmm0_bits(outcome: CallOutcome) -> Option<u32> {
+    match outcome {
+        .ReturnF32(v) => .Some(v.to_bits())
+        _ => .None
+    }
+}
+
+/// Canonical unique export names indexed by `0..UNIQUE_EXPORT_COUNT`.
+pub const EXPORT_NAMES: [str; 71] = [
+    // dsound.dll (0..9)
+    "DirectSoundCreate",
+    "DirectSoundCreate8",
+    "DirectSoundEnumerateA",
+    "DirectSoundEnumerateW",
+    "DirectSoundCaptureCreate",
+    "DirectSoundCaptureCreate8",
+    "DirectSoundCaptureEnumerateA",
+    "DirectSoundCaptureEnumerateW",
+    "GetDeviceID",
+    // x3daudio1_7.dll (9..11)
+    "X3DAudioInitialize",
+    "X3DAudioCalculate",
+    // openal32.dll / soft_oal.dll — ALC (11..25)
+    "alcOpenDevice",
+    "alcCloseDevice",
+    "alcCreateContext",
+    "alcMakeContextCurrent",
+    "alcProcessContext",
+    "alcSuspendContext",
+    "alcDestroyContext",
+    "alcGetCurrentContext",
+    "alcGetContextsDevice",
+    "alcGetError",
+    "alcIsExtensionPresent",
+    "alcGetEnumValue",
+    "alcGetString",
+    "alcGetIntegerv",
+    // openal32.dll / soft_oal.dll — AL (25..71)
+    "alEnable",
+    "alDisable",
+    "alIsEnabled",
+    "alGetError",
+    "alGetString",
+    "alGetInteger",
+    "alGetFloat",
+    "alIsExtensionPresent",
+    "alGetEnumValue",
+    "alDistanceModel",
+    "alDopplerFactor",
+    "alSpeedOfSound",
+    "alListenerf",
+    "alListener3f",
+    "alListenerfv",
+    "alGetListenerf",
+    "alGetListener3f",
+    "alGetListenerfv",
+    "alGenBuffers",
+    "alDeleteBuffers",
+    "alIsBuffer",
+    "alBufferData",
+    "alGetBufferi",
+    "alGenSources",
+    "alDeleteSources",
+    "alIsSource",
+    "alSourcef",
+    "alSource3f",
+    "alSourcefv",
+    "alSourcei",
+    "alSourceiv",
+    "alGetSourcef",
+    "alGetSource3f",
+    "alGetSourcefv",
+    "alGetSourcei",
+    "alGetSourceiv",
+    "alSourcePlay",
+    "alSourcePlayv",
+    "alSourceStop",
+    "alSourceStopv",
+    "alSourceRewind",
+    "alSourceRewindv",
+    "alSourcePause",
+    "alSourcePausev",
+    "alSourceQueueBuffers",
+    "alSourceUnqueueBuffers",
+]
+
+priv fn dsound_ordinal_for_id(id: u64) -> Option<u16> {
+    match id {
+        0 => .Some(1)  // DirectSoundCreate
+        1 => .Some(11) // DirectSoundCreate8
+        2 => .Some(2)  // DirectSoundEnumerateA
+        3 => .Some(3)  // DirectSoundEnumerateW
+        4 => .Some(6)  // DirectSoundCaptureCreate
+        5 => .Some(12) // DirectSoundCaptureCreate8
+        6 => .Some(7)  // DirectSoundCaptureEnumerateA
+        7 => .Some(8)  // DirectSoundCaptureEnumerateW
+        8 => .Some(9)  // GetDeviceID
+        _ => .None
+    }
+}
+
+priv fn x3daudio_ordinal_for_id(id: u64) -> Option<u16> {
+    match id {
+        9 => .Some(2)  // X3DAudioInitialize
+        10 => .Some(1) // X3DAudioCalculate
+        _ => .None
+    }
+}
+
+/// Return the default synthetic `FnPtr` token assigned to export `id`.
+pub fn export_token(id: u64) -> Option<u64> {
+    if id >= UNIQUE_EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + (id * DISPATCH_STRIDE))
+}
+
+/// Decode a default synthetic `FnPtr` token back to its export `id` (`0..UNIQUE_EXPORT_COUNT`).
+pub fn export_id_from_token(token: u64) -> Option<u64> {
+    if token < DISPATCH_BASE || token >= DISPATCH_END { return .None }
+    let off = token - DISPATCH_BASE
+    if (off % DISPATCH_STRIDE) != 0 { return .None }
+    .Some(off / DISPATCH_STRIDE)
+}
+
+/// Look up an export ID (`0..UNIQUE_EXPORT_COUNT`) by exact Win32/OpenAL symbol name.
+pub fn export_id_by_name(name: str) -> Option<u64> {
+    for i in 0..UNIQUE_EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn register_all_at(mut reg: win32_abi_core.DllRegistry, base: u64, stride: u64) {
+    for i in 0..UNIQUE_EXPORT_COUNT {
+        let target = base + (i * stride)
+        let name = EXPORT_NAMES[i]
+        if i < 9 {
+            reg.register_export(DSOUND_DLL, .Name(name.clone()), .FnPtr(target))
+            if dsound_ordinal_for_id(i) is .Some(ord) {
+                reg.register_export(DSOUND_DLL, .Ordinal(ord), .FnPtr(target))
+            }
+        } else if i < 11 {
+            reg.register_export(X3DAUDIO_DLL, .Name(name.clone()), .FnPtr(target))
+            if x3daudio_ordinal_for_id(i) is .Some(ord) {
+                reg.register_export(X3DAUDIO_DLL, .Ordinal(ord), .FnPtr(target))
+            }
+        } else {
+            reg.register_export(OPENAL_DLL, .Name(name.clone()), .FnPtr(target))
+            reg.register_export(SOFT_OAL_DLL, .Name(name.clone()), .FnPtr(target))
+        }
+    }
+}
+
+/// Register all `dsound.dll`, `x3daudio1_7.dll`, `openal32.dll`, and
+/// `soft_oal.dll` exports using `DISPATCH_BASE` and `DISPATCH_STRIDE`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    register_all_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Register all exports at `base + i * stride`, validating `base != 0`,
+/// `stride != 0`, and absence of `u64` overflow before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0 { fail .NullBase }
+    if stride == 0 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(UNIQUE_EXPORT_COUNT - 1, stride) else {
+        fail .AddressOverflow
+    }
+    if checked_add64(base, span).is_none() {
+        fail .AddressOverflow
+    }
+    register_all_at(mut reg, base, stride)
+}
+
+priv fn dispatch_export_id(
+    mut st: DSoundAlState,
+    id: u64,
+    a: Win64Args,
+) -> CallOutcome needs { port_guest_mem.GuestMemSys } {
+    match id {
+        // dsound.dll
+        0 => .Return(direct_sound_create(mut st, a.arg(0), a.arg(1), a.arg(2)).cast_unsigned())
+        1 => .Return(direct_sound_create8(mut st, a.arg(0), a.arg(1), a.arg(2)).cast_unsigned())
+        2 => .Return(direct_sound_enumerate_a(a.arg(0), a.arg(1)).cast_unsigned())
+        3 => .Return(direct_sound_enumerate_w(a.arg(0), a.arg(1)).cast_unsigned())
+        4 => .Return(direct_sound_capture_create(a.arg(0), a.arg(1), a.arg(2)).cast_unsigned())
+        5 => .Return(direct_sound_capture_create8(a.arg(0), a.arg(1), a.arg(2)).cast_unsigned())
+        6 => .Return(direct_sound_capture_enumerate_a(a.arg(0), a.arg(1)).cast_unsigned())
+        7 => .Return(direct_sound_capture_enumerate_w(a.arg(0), a.arg(1)).cast_unsigned())
+        8 => .Return(get_device_id(a.arg(0), a.arg(1)).cast_unsigned())
+
+        // x3daudio1_7.dll (SpeedOfSound is Win64 arg 1 -> xmm1)
+        9 => .Return(x3daudio_initialize(a.u32(0), a.f32(1), a.arg(2)).cast_unsigned())
+        10 => {
+            x3daudio_calculate(a.arg(0), a.arg(1), a.arg(2), a.u32(3), a.arg(4))
+            .Return(0)
+        }
+
+        // openal32.dll / soft_oal.dll — ALC
+        11 => .Return64(alc_open_device(mut st, a.arg(0)))
+        12 => .Return(alc_close_device(mut st, a.arg(0)).to_u32())
+        13 => .Return64(alc_create_context(mut st, a.arg(0), a.arg(1)))
+        14 => .Return(alc_make_context_current(mut st, a.arg(0)).to_u32())
+        15 => {
+            alc_process_context(mut st, a.arg(0))
+            .Return(0)
+        }
+        16 => {
+            alc_suspend_context(mut st, a.arg(0))
+            .Return(0)
+        }
+        17 => {
+            alc_destroy_context(mut st, a.arg(0))
+            .Return(0)
+        }
+        18 => .Return64(alc_get_current_context(st))
+        19 => .Return64(alc_get_contexts_device(mut st, a.arg(0)))
+        20 => .Return(alc_get_error(mut st, a.arg(0)).cast_unsigned())
+        21 => .Return(alc_is_extension_present(mut st, a.arg(0), a.arg(1)).to_u32())
+        22 => .Return(alc_get_enum_value(mut st, a.arg(0), a.arg(1)).cast_unsigned())
+        23 => .Return64(alc_get_string(mut st, a.arg(0), a.i32(1)))
+        24 => {
+            alc_get_integerv(mut st, a.arg(0), a.i32(1), a.i32(2), a.arg(3))
+            .Return(0)
+        }
+
+        // openal32.dll / soft_oal.dll — AL
+        25 => { al_enable(mut st, a.i32(0)); .Return(0) }
+        26 => { al_disable(mut st, a.i32(0)); .Return(0) }
+        27 => .Return(al_is_enabled(mut st, a.i32(0)).to_u32())
+        28 => .Return(al_get_error(mut st).cast_unsigned())
+        29 => .Return64(al_get_string(mut st, a.i32(0)))
+        30 => .Return(al_get_integer(mut st, a.i32(0)).cast_unsigned())
+        31 => .ReturnF32(al_get_float(mut st, a.i32(0)))
+        32 => .Return(al_is_extension_present(mut st, a.arg(0)).to_u32())
+        33 => .Return(al_get_enum_value(mut st, a.arg(0)).cast_unsigned())
+        34 => { al_distance_model(mut st, a.i32(0)); .Return(0) }
+        35 => { al_doppler_factor(mut st, a.f32(0)); .Return(0) }
+        36 => { al_speed_of_sound(mut st, a.f32(0)); .Return(0) }
+        37 => { al_listenerf(mut st, a.i32(0), a.f32(1)); .Return(0) }
+        38 => { al_listener3f(mut st, a.i32(0), a.f32(1), a.f32(2), a.f32(3)); .Return(0) }
+        39 => { al_listenerfv(mut st, a.i32(0), a.arg(1)); .Return(0) }
+        40 => { al_get_listenerf(mut st, a.i32(0), a.arg(1)); .Return(0) }
+        41 => { al_get_listener3f(mut st, a.i32(0), a.arg(1), a.arg(2), a.arg(3)); .Return(0) }
+        42 => { al_get_listenerfv(mut st, a.i32(0), a.arg(1)); .Return(0) }
+        43 => { al_gen_buffers(mut st, a.i32(0), a.arg(1)); .Return(0) }
+        44 => { al_delete_buffers(mut st, a.i32(0), a.arg(1)); .Return(0) }
+        45 => .Return(al_is_buffer(st, a.u32(0)).to_u32())
+        46 => { al_buffer_data(mut st, a.u32(0), a.i32(1), a.arg(2), a.i32(3), a.i32(4)); .Return(0) }
+        47 => { al_get_bufferi(mut st, a.u32(0), a.i32(1), a.arg(2)); .Return(0) }
+        48 => { al_gen_sources(mut st, a.i32(0), a.arg(1)); .Return(0) }
+        49 => { al_delete_sources(mut st, a.i32(0), a.arg(1)); .Return(0) }
+        50 => .Return(al_is_source(st, a.u32(0)).to_u32())
+        51 => { al_sourcef(mut st, a.u32(0), a.i32(1), a.f32(2)); .Return(0) }
+        52 => { al_source3f(mut st, a.u32(0), a.i32(1), a.f32(2), a.f32(3), a.f32(4)); .Return(0) }
+        53 => { al_sourcefv(mut st, a.u32(0), a.i32(1), a.arg(2)); .Return(0) }
+        54 => { al_sourcei(mut st, a.u32(0), a.i32(1), a.i32(2)); .Return(0) }
+        55 => { al_sourceiv(mut st, a.u32(0), a.i32(1), a.arg(2)); .Return(0) }
+        56 => { al_get_sourcef(mut st, a.u32(0), a.i32(1), a.arg(2)); .Return(0) }
+        57 => { al_get_source3f(mut st, a.u32(0), a.i32(1), a.arg(2), a.arg(3), a.arg(4)); .Return(0) }
+        58 => { al_get_sourcefv(mut st, a.u32(0), a.i32(1), a.arg(2)); .Return(0) }
+        59 => { al_get_sourcei(mut st, a.u32(0), a.i32(1), a.arg(2)); .Return(0) }
+        60 => { al_get_sourceiv(mut st, a.u32(0), a.i32(1), a.arg(2)); .Return(0) }
+        61 => { al_source_play(mut st, a.u32(0)); .Return(0) }
+        62 => { al_source_playv(mut st, a.i32(0), a.arg(1)); .Return(0) }
+        63 => { al_source_stop(mut st, a.u32(0)); .Return(0) }
+        64 => { al_source_stopv(mut st, a.i32(0), a.arg(1)); .Return(0) }
+        65 => { al_source_rewind(mut st, a.u32(0)); .Return(0) }
+        66 => { al_source_rewindv(mut st, a.i32(0), a.arg(1)); .Return(0) }
+        67 => { al_source_pause(mut st, a.u32(0)); .Return(0) }
+        68 => { al_source_pausev(mut st, a.i32(0), a.arg(1)); .Return(0) }
+        69 => { al_source_queue_buffers(mut st, a.u32(0), a.i32(1), a.arg(2)); .Return(0) }
+        70 => { al_source_unqueue_buffers(mut st, a.u32(0), a.i32(1), a.arg(2)); .Return(0) }
+        _ => .Unimplemented
+    }
+}
+
+/// Dispatch a DirectSound COM vtable method token in `[COM_VTBL_BASE, COM_VTBL_END)`.
+pub fn dispatch_dsound_com(
+    mut st: DSoundAlState,
+    token: u64,
+    a: Win64Args,
+) -> CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if token < COM_VTBL_BASE || token >= COM_VTBL_END {
+        return .Unimplemented
+    }
+    if ((token - COM_VTBL_BASE) % DISPATCH_STRIDE) != 0 {
+        return .Unimplemented
+    }
+    // IDirectSound8 (12 slots)
+    if token >= COM_DSOUND8_BASE && token < COM_DSOUND8_BASE + (DSOUND8_VTBL_SLOTS * DISPATCH_STRIDE) {
+        let slot = (token - COM_DSOUND8_BASE) / DISPATCH_STRIDE
+        return match slot {
+            0 => .Return(ds_query_interface(mut st, a.arg(0), a.arg(1), a.arg(2)).cast_unsigned())
+            1 => .Return(ds_add_ref(mut st, a.arg(0)))
+            2 => .Return(ds_release(mut st, a.arg(0)))
+            3 => .Return(ds_create_sound_buffer(mut st, a.arg(0), a.arg(1), a.arg(2), a.arg(3)).cast_unsigned())
+            4 => .Return(ds_get_caps(st, a.arg(0), a.arg(1)).cast_unsigned())
+            5 => .Return(ds_duplicate_sound_buffer(mut st, a.arg(0), a.arg(1), a.arg(2)).cast_unsigned())
+            6 => .Return(ds_set_cooperative_level(mut st, a.arg(0), a.arg(1), a.u32(2)).cast_unsigned())
+            7 => .Return(ds_compact(st, a.arg(0)).cast_unsigned())
+            8 => .Return(ds_get_speaker_config(st, a.arg(0), a.arg(1)).cast_unsigned())
+            9 => .Return(ds_set_speaker_config(mut st, a.arg(0), a.u32(1)).cast_unsigned())
+            10 => .Return(ds_initialize(mut st, a.arg(0), a.arg(1)).cast_unsigned())
+            11 => .Return(ds_verify_certification(st, a.arg(0), a.arg(1)).cast_unsigned())
+            _ => .Unimplemented
+        }
+    }
+    // IDirectSoundBuffer8 (24 slots)
+    if token >= COM_DSBUFFER8_BASE && token < COM_DSBUFFER8_BASE + (DSBUFFER8_VTBL_SLOTS * DISPATCH_STRIDE) {
+        let slot = (token - COM_DSBUFFER8_BASE) / DISPATCH_STRIDE
+        return match slot {
+            0 => .Return(dsb_query_interface(mut st, a.arg(0), a.arg(1), a.arg(2)).cast_unsigned())
+            1 => .Return(dsb_add_ref(mut st, a.arg(0)))
+            2 => .Return(dsb_release(mut st, a.arg(0)))
+            3 => .Return(dsb_get_caps(st, a.arg(0), a.arg(1)).cast_unsigned())
+            4 => .Return(dsb_get_current_position(st, a.arg(0), a.arg(1), a.arg(2)).cast_unsigned())
+            5 => .Return(dsb_get_format(st, a.arg(0), a.arg(1), a.u32(2), a.arg(3)).cast_unsigned())
+            6 => .Return(dsb_get_volume(st, a.arg(0), a.arg(1)).cast_unsigned())
+            7 => .Return(dsb_get_pan(st, a.arg(0), a.arg(1)).cast_unsigned())
+            8 => .Return(dsb_get_frequency(st, a.arg(0), a.arg(1)).cast_unsigned())
+            9 => .Return(dsb_get_status(st, a.arg(0), a.arg(1)).cast_unsigned())
+            10 => .Return(dsb_initialize(st, a.arg(0), a.arg(1), a.arg(2)).cast_unsigned())
+            11 => .Return(dsb_lock(
+                mut st, a.arg(0), a.u32(1), a.u32(2), a.arg(3),
+                a.arg(4), a.arg(5), a.arg(6), a.u32(7),
+            ).cast_unsigned())
+            12 => .Return(dsb_play(mut st, a.arg(0), a.u32(1), a.u32(2), a.u32(3)).cast_unsigned())
+            13 => .Return(dsb_set_current_position(mut st, a.arg(0), a.u32(1)).cast_unsigned())
+            14 => .Return(dsb_set_format(mut st, a.arg(0), a.arg(1)).cast_unsigned())
+            15 => .Return(dsb_set_volume(mut st, a.arg(0), a.i32(1)).cast_unsigned())
+            16 => .Return(dsb_set_pan(mut st, a.arg(0), a.i32(1)).cast_unsigned())
+            17 => .Return(dsb_set_frequency(mut st, a.arg(0), a.u32(1)).cast_unsigned())
+            18 => .Return(dsb_stop(mut st, a.arg(0)).cast_unsigned())
+            19 => .Return(dsb_unlock(mut st, a.arg(0), a.arg(1), a.u32(2), a.arg(3), a.u32(4)).cast_unsigned())
+            20 => .Return(dsb_restore(st, a.arg(0)).cast_unsigned())
+            21 => .Return(dsb_set_fx(st, a.arg(0), a.u32(1), a.arg(2), a.arg(3)).cast_unsigned())
+            22 => .Return(dsb_acquire_resources(st, a.arg(0), a.u32(1), a.u32(2), a.arg(3)).cast_unsigned())
+            23 => .Return(dsb_get_object_in_path(
+                st, a.arg(0), a.arg(1), a.u32(2), a.arg(3), a.arg(4),
+            ).cast_unsigned())
+            _ => .Unimplemented
+        }
+    }
+    // IDirectSound3DListener (18 slots)
+    if token >= COM_DS3DLISTENER_BASE && token < COM_DS3DLISTENER_BASE + (DS3DLISTENER_VTBL_SLOTS * DISPATCH_STRIDE) {
+        let slot = (token - COM_DS3DLISTENER_BASE) / DISPATCH_STRIDE
+        return match slot {
+            0 => .Return(dsb_query_interface(mut st, a.arg(0), a.arg(1), a.arg(2)).cast_unsigned())
+            1 => .Return(dsb_add_ref(mut st, a.arg(0)))
+            2 => .Return(dsb_release(mut st, a.arg(0)))
+            3 => .Return(ds3dl_get_all_parameters(st, a.arg(0), a.arg(1)).cast_unsigned())
+            4 => .Return(ds3dl_get_distance_factor(st, a.arg(0), a.arg(1)).cast_unsigned())
+            5 => .Return(ds3dl_get_doppler_factor(st, a.arg(0), a.arg(1)).cast_unsigned())
+            6 => .Return(ds3dl_get_orientation(st, a.arg(0), a.arg(1), a.arg(2)).cast_unsigned())
+            7 => .Return(ds3dl_get_position(st, a.arg(0), a.arg(1)).cast_unsigned())
+            8 => .Return(ds3dl_get_rolloff_factor(st, a.arg(0), a.arg(1)).cast_unsigned())
+            9 => .Return(ds3dl_get_velocity(st, a.arg(0), a.arg(1)).cast_unsigned())
+            10 => .Return(ds3dl_set_all_parameters(mut st, a.arg(0), a.arg(1), a.u32(2)).cast_unsigned())
+            11 => .Return(ds3dl_set_distance_factor(mut st, a.arg(0), a.f32(1), a.u32(2)).cast_unsigned())
+            12 => .Return(ds3dl_set_doppler_factor(mut st, a.arg(0), a.f32(1), a.u32(2)).cast_unsigned())
+            13 => .Return(ds3dl_set_orientation(
+                mut st, a.arg(0), a.f32(1), a.f32(2), a.f32(3),
+                a.f32(4), a.f32(5), a.f32(6), a.u32(7),
+            ).cast_unsigned())
+            14 => .Return(ds3dl_set_position(mut st, a.arg(0), a.f32(1), a.f32(2), a.f32(3), a.u32(4)).cast_unsigned())
+            15 => .Return(ds3dl_set_rolloff_factor(mut st, a.arg(0), a.f32(1), a.u32(2)).cast_unsigned())
+            16 => .Return(ds3dl_set_velocity(mut st, a.arg(0), a.f32(1), a.f32(2), a.f32(3), a.u32(4)).cast_unsigned())
+            17 => .Return(ds3dl_commit_deferred_settings(mut st, a.arg(0)).cast_unsigned())
+            _ => .Unimplemented
+        }
+    }
+    // IDirectSound3DBuffer (21 slots)
+    if token >= COM_DS3DBUFFER_BASE && token < COM_DS3DBUFFER_BASE + (DS3DBUFFER_VTBL_SLOTS * DISPATCH_STRIDE) {
+        let slot = (token - COM_DS3DBUFFER_BASE) / DISPATCH_STRIDE
+        return match slot {
+            0 => .Return(dsb_query_interface(mut st, a.arg(0), a.arg(1), a.arg(2)).cast_unsigned())
+            1 => .Return(dsb_add_ref(mut st, a.arg(0)))
+            2 => .Return(dsb_release(mut st, a.arg(0)))
+            3 => .Return(ds3db_get_all_parameters(st, a.arg(0), a.arg(1)).cast_unsigned())
+            4 => .Return(ds3db_get_cone_angles(st, a.arg(0), a.arg(1), a.arg(2)).cast_unsigned())
+            5 => .Return(ds3db_get_cone_orientation(st, a.arg(0), a.arg(1)).cast_unsigned())
+            6 => .Return(ds3db_get_cone_outside_volume(st, a.arg(0), a.arg(1)).cast_unsigned())
+            7 => .Return(ds3db_get_max_distance(st, a.arg(0), a.arg(1)).cast_unsigned())
+            8 => .Return(ds3db_get_min_distance(st, a.arg(0), a.arg(1)).cast_unsigned())
+            9 => .Return(ds3db_get_mode(st, a.arg(0), a.arg(1)).cast_unsigned())
+            10 => .Return(ds3db_get_position(st, a.arg(0), a.arg(1)).cast_unsigned())
+            11 => .Return(ds3db_get_velocity(st, a.arg(0), a.arg(1)).cast_unsigned())
+            12 => .Return(ds3db_set_all_parameters(mut st, a.arg(0), a.arg(1), a.u32(2)).cast_unsigned())
+            13 => .Return(ds3db_set_cone_angles(mut st, a.arg(0), a.u32(1), a.u32(2), a.u32(3)).cast_unsigned())
+            14 => .Return(ds3db_set_cone_orientation(
+                mut st, a.arg(0), a.f32(1), a.f32(2), a.f32(3), a.u32(4),
+            ).cast_unsigned())
+            15 => .Return(ds3db_set_cone_outside_volume(mut st, a.arg(0), a.i32(1), a.u32(2)).cast_unsigned())
+            16 => .Return(ds3db_set_max_distance(mut st, a.arg(0), a.f32(1), a.u32(2)).cast_unsigned())
+            17 => .Return(ds3db_set_min_distance(mut st, a.arg(0), a.f32(1), a.u32(2)).cast_unsigned())
+            18 => .Return(ds3db_set_mode(mut st, a.arg(0), a.u32(1), a.u32(2)).cast_unsigned())
+            19 => .Return(ds3db_set_position(mut st, a.arg(0), a.f32(1), a.f32(2), a.f32(3), a.u32(4)).cast_unsigned())
+            20 => .Return(ds3db_set_velocity(mut st, a.arg(0), a.f32(1), a.f32(2), a.f32(3), a.u32(4)).cast_unsigned())
+            _ => .Unimplemented
+        }
+    }
+    .Unimplemented
+}
+
+/// Dispatch an export by exact symbol `name` (all 71 export names are unique).
+pub fn dispatch_dsound_al(
+    mut st: DSoundAlState,
+    name: str,
+    args: Win64Args,
+) -> CallOutcome needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .Unimplemented }
+    dispatch_export_id(mut st, id, args)
+}
+
+/// Dispatch an export or DirectSound COM vtable method by its default tagged token.
+pub fn dispatch_dsound_al_token(
+    mut st: DSoundAlState,
+    token: u64,
+    args: Win64Args,
+) -> CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if export_id_from_token(token) is .Some(id) {
+        return dispatch_export_id(mut st, id, args)
+    }
+    dispatch_dsound_com(mut st, token, args)
+}
+
+/// Dispatch a token against a `port_guest_mem.CallFrame` + guest `rsp`, writing
+/// the return value into `frame.gpr[0]` (or `frame.xmm[0]` for `ReturnF32`).
+/// Returns `false` without mutating `frame` if `token` is unrecognized.
+pub fn dispatch_dsound_al_frame(
+    mut st: DSoundAlState,
+    token: u64,
+    rsp: u64,
+    mut frame: port_guest_mem.CallFrame,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let args = Win64Args.from_call_frame(frame, rsp)
+    match dispatch_dsound_al_token(mut st, token, args) {
+        .Return(v) => { frame.gpr[0] = v.to_u64(); true }
+        .Return64(v) => { frame.gpr[0] = v; true }
+        .ReturnF32(f) => {
+            frame.xmm[0] = f.to_bits().to_u64()
+            frame.xmm[1] = 0
+            true
+        }
+        .Unimplemented => false
+    }
+}
+
+/// Dispatch a token against a `win32_abi_core.Context`, writing `RAX` (or `XMM0`).
+pub fn dispatch_dsound_al_context(
+    mut st: DSoundAlState,
+    token: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let args = Win64Args.from_context(ctx)
+    match dispatch_dsound_al_token(mut st, token, args) {
+        .Return(v) => { ctx.gpr[win32_abi_core.RAX] = v.to_u64(); true }
+        .Return64(v) => { ctx.gpr[win32_abi_core.RAX] = v; true }
+        .ReturnF32(f) => {
+            ctx.set_xmm(0, win32_abi_core.M128A.from_parts(f.to_bits().to_u64(), 0))
+            true
+        }
+        .Unimplemented => false
+    }
+}

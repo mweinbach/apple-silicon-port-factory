@@ -1,0 +1,2113 @@
+/// Clean-room MIT/Apache-2.0 OpenAL 1.1 (`openal32.dll` / `soft_oal.dll`) C API
+/// and software stereo mixer derived from the OpenAL 1.1 Specification.
+///
+/// Implements 14 ALC functions and 46 AL functions (60 total), supporting:
+/// - `AL_FORMAT_MONO8`, `AL_FORMAT_MONO16`, `AL_FORMAT_STEREO8`,
+///   `AL_FORMAT_STEREO16`, `AL_FORMAT_MONO_FLOAT32`, `AL_FORMAT_STEREO_FLOAT32`
+/// - Static (`AL_BUFFER`) and streaming (`alSourceQueueBuffers` /
+///   `alSourceUnqueueBuffers` / `AL_BUFFERS_PROCESSED`) playback
+/// - Right-handed 3D listener/source positioning, all 6 OpenAL 1.1 distance
+///   attenuation models (plus `AL_NONE`), constant-power stereo panning,
+///   gain clamping (`AL_MIN_GAIN` / `AL_MAX_GAIN`), pitch resampling, and looping
+/// - Static NUL-terminated guest strings stored in the owned `PROT_RW` page.
+namespace win32_dsound
+
+// ---------------------------------------------------------------------------
+// OpenAL 1.1 and ALC constants
+// ---------------------------------------------------------------------------
+
+pub const AL_FALSE: u8 = 0
+pub const AL_TRUE: u8 = 1
+pub const ALC_FALSE: u8 = 0
+pub const ALC_TRUE: u8 = 1
+pub const AL_NONE: i32 = 0
+
+// Source & listener properties.
+pub const AL_SOURCE_RELATIVE: i32 = 0x0202
+pub const AL_CONE_INNER_ANGLE: i32 = 0x1001
+pub const AL_CONE_OUTER_ANGLE: i32 = 0x1002
+pub const AL_PITCH: i32 = 0x1003
+pub const AL_POSITION: i32 = 0x1004
+pub const AL_DIRECTION: i32 = 0x1005
+pub const AL_VELOCITY: i32 = 0x1006
+pub const AL_LOOPING: i32 = 0x1007
+pub const AL_BUFFER: i32 = 0x1009
+pub const AL_GAIN: i32 = 0x100A
+pub const AL_MIN_GAIN: i32 = 0x100D
+pub const AL_MAX_GAIN: i32 = 0x100E
+pub const AL_ORIENTATION: i32 = 0x100F
+pub const AL_SOURCE_STATE: i32 = 0x1010
+pub const AL_INITIAL: i32 = 0x1011
+pub const AL_PLAYING: i32 = 0x1012
+pub const AL_PAUSED: i32 = 0x1013
+pub const AL_STOPPED: i32 = 0x1014
+pub const AL_BUFFERS_QUEUED: i32 = 0x1015
+pub const AL_BUFFERS_PROCESSED: i32 = 0x1016
+pub const AL_REFERENCE_DISTANCE: i32 = 0x1020
+pub const AL_ROLLOFF_FACTOR: i32 = 0x1021
+pub const AL_CONE_OUTER_GAIN: i32 = 0x1022
+pub const AL_MAX_DISTANCE: i32 = 0x1023
+pub const AL_SEC_OFFSET: i32 = 0x1024
+pub const AL_SAMPLE_OFFSET: i32 = 0x1025
+pub const AL_BYTE_OFFSET: i32 = 0x1026
+pub const AL_SOURCE_TYPE: i32 = 0x1027
+pub const AL_STATIC: i32 = 0x1028
+pub const AL_STREAMING: i32 = 0x1029
+pub const AL_UNDETERMINED: i32 = 0x1030
+
+// PCM formats.
+pub const AL_FORMAT_MONO8: i32 = 0x1100
+pub const AL_FORMAT_MONO16: i32 = 0x1101
+pub const AL_FORMAT_STEREO8: i32 = 0x1102
+pub const AL_FORMAT_STEREO16: i32 = 0x1103
+pub const AL_FORMAT_MONO_FLOAT32: i32 = 0x10010
+pub const AL_FORMAT_STEREO_FLOAT32: i32 = 0x10011
+
+// Buffer properties.
+pub const AL_FREQUENCY: i32 = 0x2001
+pub const AL_BITS: i32 = 0x2002
+pub const AL_CHANNELS: i32 = 0x2003
+pub const AL_SIZE: i32 = 0x2004
+
+// AL error codes.
+pub const AL_NO_ERROR: i32 = 0
+pub const AL_INVALID_NAME: i32 = 0xA001
+pub const AL_INVALID_ENUM: i32 = 0xA002
+pub const AL_INVALID_VALUE: i32 = 0xA003
+pub const AL_INVALID_OPERATION: i32 = 0xA004
+pub const AL_OUT_OF_MEMORY: i32 = 0xA005
+
+// AL string selectors.
+pub const AL_VENDOR: i32 = 0xB001
+pub const AL_VERSION: i32 = 0xB002
+pub const AL_RENDERER: i32 = 0xB003
+pub const AL_EXTENSIONS: i32 = 0xB004
+
+// Global AL state parameters.
+pub const AL_DOPPLER_FACTOR: i32 = 0xC000
+pub const AL_DOPPLER_VELOCITY: i32 = 0xC001
+pub const AL_SPEED_OF_SOUND: i32 = 0xC003
+pub const AL_DISTANCE_MODEL: i32 = 0xD000
+
+// Distance attenuation models.
+pub const AL_INVERSE_DISTANCE: i32 = 0xD001
+pub const AL_INVERSE_DISTANCE_CLAMPED: i32 = 0xD002
+pub const AL_LINEAR_DISTANCE: i32 = 0xD003
+pub const AL_LINEAR_DISTANCE_CLAMPED: i32 = 0xD004
+pub const AL_EXPONENT_DISTANCE: i32 = 0xD005
+pub const AL_EXPONENT_DISTANCE_CLAMPED: i32 = 0xD006
+
+// ALC constants.
+pub const ALC_NO_ERROR: i32 = 0
+pub const ALC_INVALID_DEVICE: i32 = 0xA001
+pub const ALC_INVALID_CONTEXT: i32 = 0xA002
+pub const ALC_INVALID_ENUM: i32 = 0xA003
+pub const ALC_INVALID_VALUE: i32 = 0xA004
+pub const ALC_OUT_OF_MEMORY: i32 = 0xA005
+
+pub const ALC_MAJOR_VERSION: i32 = 0x1000
+pub const ALC_MINOR_VERSION: i32 = 0x1001
+pub const ALC_ATTRIBUTES_SIZE: i32 = 0x1002
+pub const ALC_ALL_ATTRIBUTES: i32 = 0x1003
+pub const ALC_DEFAULT_DEVICE_SPECIFIER: i32 = 0x1004
+pub const ALC_DEVICE_SPECIFIER: i32 = 0x1005
+pub const ALC_EXTENSIONS: i32 = 0x1006
+pub const ALC_FREQUENCY: i32 = 0x1007
+pub const ALC_REFRESH: i32 = 0x1008
+pub const ALC_SYNC: i32 = 0x1009
+pub const ALC_MONO_SOURCES: i32 = 0x1010
+pub const ALC_STEREO_SOURCES: i32 = 0x1011
+pub const ALC_DEFAULT_ALL_DEVICES_SPECIFIER: i32 = 0x1012
+pub const ALC_ALL_DEVICES_SPECIFIER: i32 = 0x1013
+
+priv const AL_DEFAULT_SPEED_OF_SOUND: f32 = 343.3f32
+priv const AL_DEFAULT_REFRESH: i32 = 60
+priv const AL_DEFAULT_MONO_SOURCES: i32 = 255
+priv const AL_DEFAULT_STEREO_SOURCES: i32 = 1
+priv const AL_MAX_BUFFER_BYTES: u64 = 64 * 1024 * 1024
+priv const AL_MAX_GEN_COUNT: u64 = 65_536
+priv const AL_DEV_MAGIC: u64 = 0x414C_4445_5600_0001
+priv const AL_CTX_MAGIC: u64 = 0x414C_4354_5800_0001
+
+// ---------------------------------------------------------------------------
+// Static guest string table (stored inside `DSoundAlState`'s `PROT_RW` page)
+// > 64 bytes -> omits `Copy`.
+// ---------------------------------------------------------------------------
+
+@derive(Default)
+pub struct OpenAlStrings {
+    priv device_name: u64 = 0
+    priv device_list: u64 = 0
+    priv alc_extensions: u64 = 0
+    priv al_vendor: u64 = 0
+    priv al_version: u64 = 0
+    priv al_renderer: u64 = 0
+    priv al_extensions: u64 = 0
+    priv err_none: u64 = 0
+    priv err_invalid_name: u64 = 0
+    priv err_invalid_device: u64 = 0
+    priv err_invalid_context: u64 = 0
+    priv err_invalid_enum: u64 = 0
+    priv err_invalid_value: u64 = 0
+    priv err_invalid_op: u64 = 0
+    priv err_oom: u64 = 0
+}
+
+priv fn push_guest_cstr(
+    base: u64,
+    cap: u64,
+    mut cursor: u64,
+    text: str,
+    double_nul: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let extra: u64 = if double_nul { 2 } else { 1 }
+    let need = text.len() + extra
+    if cursor + need > cap {
+        return 0
+    }
+    let addr = base + cursor
+    let raw = std.bytes.of_str(text)
+    if raw.len() > 0 {
+        port_guest_mem.GuestMemSys.write_from(addr, raw.view_of(), raw.len())
+    }
+    let _ = guest_wr_u8(addr + text.len(), 0u8)
+    if double_nul {
+        let _ = guest_wr_u8(addr + text.len() + 1, 0u8)
+    }
+    cursor += need
+    addr
+}
+
+priv fn init_openal_strings(base: u64, cap: u64) -> OpenAlStrings needs { port_guest_mem.GuestMemSys } {
+    let cur: u64 = 0
+    let device_name = push_guest_cstr(base, cap, mut cur, "Software Audio", false)
+    let device_list = push_guest_cstr(base, cap, mut cur, "Software Audio", true)
+    let alc_extensions = push_guest_cstr(base, cap, mut cur, "ALC_ENUMERATION_EXT ALC_ENUMERATE_ALL_EXT", false)
+    let al_vendor = push_guest_cstr(base, cap, mut cur, "Apple Silicon Port Factory", false)
+    let al_version = push_guest_cstr(base, cap, mut cur, "1.1", false)
+    let al_renderer = push_guest_cstr(base, cap, mut cur, "Software", false)
+    let al_extensions = push_guest_cstr(base, cap, mut cur, "AL_EXT_float32", false)
+    let err_none = push_guest_cstr(base, cap, mut cur, "No Error", false)
+    let err_invalid_name = push_guest_cstr(base, cap, mut cur, "Invalid Name", false)
+    let err_invalid_device = push_guest_cstr(base, cap, mut cur, "Invalid Device", false)
+    let err_invalid_context = push_guest_cstr(base, cap, mut cur, "Invalid Context", false)
+    let err_invalid_enum = push_guest_cstr(base, cap, mut cur, "Invalid Enum", false)
+    let err_invalid_value = push_guest_cstr(base, cap, mut cur, "Invalid Value", false)
+    let err_invalid_op = push_guest_cstr(base, cap, mut cur, "Invalid Operation", false)
+    let err_oom = push_guest_cstr(base, cap, mut cur, "Out of Memory", false)
+    OpenAlStrings {
+        device_name
+        device_list
+        alc_extensions
+        al_vendor
+        al_version
+        al_renderer
+        al_extensions
+        err_none
+        err_invalid_name
+        err_invalid_device
+        err_invalid_context
+        err_invalid_enum
+        err_invalid_value
+        err_invalid_op
+        err_oom
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal OpenAL state (structs > 64 B omit `Copy`)
+// ---------------------------------------------------------------------------
+
+// 52 bytes (<= 64).
+@derive(Copy, Show)
+priv struct AlListener {
+    gain: f32
+    position: Vec3
+    velocity: Vec3
+    orient_at: Vec3
+    orient_up: Vec3
+}
+
+priv fn AlListener.default_listener() -> AlListener {
+    AlListener {
+        gain: 1.0f32
+        position: Vec3.new(0.0f32, 0.0f32, 0.0f32)
+        velocity: Vec3.new(0.0f32, 0.0f32, 0.0f32)
+        orient_at: Vec3.new(0.0f32, 0.0f32, -1.0f32)
+        orient_up: Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    }
+}
+
+// Owns `Vec<u8>` -> omits `Copy`.
+priv struct AlBuffer {
+    id: u32
+    format_enum: i32
+    sample: PcmFormat
+    channels: u64
+    freq: u32
+    data: Vec<u8>
+}
+
+// > 64 bytes -> omits `Copy`.
+priv struct AlSource {
+    id: u32
+    state: i32
+    source_type: i32
+    relative: bool
+    looping: bool
+    gain: f32
+    min_gain: f32
+    max_gain: f32
+    pitch: f32
+    position: Vec3
+    velocity: Vec3
+    direction: Vec3
+    ref_distance: f32
+    rolloff_factor: f32
+    max_distance: f32
+    cone_inner_angle: f32
+    cone_outer_angle: f32
+    cone_outer_gain: f32
+    queue: Vec<u32>
+    queue_head: u64
+    sample_offset: f64
+}
+
+priv fn AlSource.new(id: u32) -> AlSource {
+    AlSource {
+        id
+        state: AL_INITIAL
+        source_type: AL_UNDETERMINED
+        relative: false
+        looping: false
+        gain: 1.0f32
+        min_gain: 0.0f32
+        max_gain: 1.0f32
+        pitch: 1.0f32
+        position: Vec3.new(0.0f32, 0.0f32, 0.0f32)
+        velocity: Vec3.new(0.0f32, 0.0f32, 0.0f32)
+        direction: Vec3.new(0.0f32, 0.0f32, 0.0f32)
+        ref_distance: 1.0f32
+        rolloff_factor: 1.0f32
+        max_distance: std.f32.MAX
+        cone_inner_angle: 360.0f32
+        cone_outer_angle: 360.0f32
+        cone_outer_gain: 0.0f32
+        queue: Vec.new()
+        queue_head: 0
+        sample_offset: 0.0f64
+    }
+}
+
+priv struct AlDevice {
+    handle_va: u64
+    last_error: i32
+    next_buffer_id: u32
+    buffers: Map<u32, AlBuffer>
+    context_handles: Vec<u64>
+}
+
+priv struct AlContext {
+    handle_va: u64
+    device_va: u64
+    frequency: u32
+    refresh: i32
+    sync: bool
+    suspended: bool
+    last_error: i32
+    distance_model: i32
+    doppler_factor: f32
+    speed_of_sound: f32
+    listener: AlListener
+    next_source_id: u32
+    sources: Map<u32, AlSource>
+    source_ids: Vec<u32>
+}
+
+/// Owned OpenAL 1.1 subsystem state stored inside `DSoundAlState`.
+pub struct OpenAlState {
+    priv strings: OpenAlStrings
+    priv devices: Map<u64, AlDevice>
+    priv contexts: Map<u64, AlContext>
+    priv current_context: u64
+    priv global_alc_error: i32
+}
+
+pub fn OpenAlState.new(move strings: OpenAlStrings) -> OpenAlState {
+    OpenAlState {
+        strings: move strings
+        devices: Map.new()
+        contexts: Map.new()
+        current_context: 0
+        global_alc_error: ALC_NO_ERROR
+    }
+}
+
+priv fn openal_destroy_state(mut al: OpenAlState) {
+    al.devices.clear()
+    al.contexts.clear()
+    al.current_context = 0
+    al.global_alc_error = ALC_NO_ERROR
+    al.strings = OpenAlStrings {}
+}
+
+priv fn set_alc_error(mut al: OpenAlState, dev_va: u64, err: i32) {
+    if dev_va != 0 {
+        if al.devices.remove(dev_va) is .Some(dev) {
+            if dev.last_error == ALC_NO_ERROR {
+                dev.last_error = err
+            }
+            al.devices.insert(dev_va, move dev)
+            return
+        }
+    }
+    if al.global_alc_error == ALC_NO_ERROR {
+        al.global_alc_error = err
+    }
+}
+
+priv fn set_al_error(mut al: OpenAlState, err: i32) {
+    let ctx_va = al.current_context
+    if ctx_va == 0 {
+        return
+    }
+    if al.contexts.remove(ctx_va) is .Some(ctx) {
+        if ctx.last_error == AL_NO_ERROR {
+            ctx.last_error = err
+        }
+        al.contexts.insert(ctx_va, move ctx)
+    }
+}
+
+priv fn decode_al_format(format_enum: i32) -> Option<(PcmFormat, u64)> {
+    match format_enum {
+        0x1100 => .Some((.U8, 1))
+        0x1101 => .Some((.I16, 1))
+        0x1102 => .Some((.U8, 2))
+        0x1103 => .Some((.I16, 2))
+        0x10010 => .Some((.F32, 1))
+        0x10011 => .Some((.F32, 2))
+        _ => .None
+    }
+}
+
+priv fn remove_u32_once(mut vec: Vec<u32>, target: u32) {
+    for i in 0..vec.len() {
+        if vec[i] == target {
+            if (try vec.swap_remove(i)) is .Ok(_) {
+                return
+            }
+            return
+        }
+    }
+}
+
+priv fn is_buffer_in_use(al: OpenAlState, dev_va: u64, buf_id: u32) -> bool {
+    let .Some(dev) = al.devices.get_view(dev_va) else { return false }
+    for ci in 0..dev.context_handles.len() {
+        let cva = dev.context_handles[ci]
+        if al.contexts.get_view(cva) is .Some(ctx) {
+            for si in 0..ctx.source_ids.len() {
+                let sid = ctx.source_ids[si]
+                if ctx.sources.get_view(sid) is .Some(src) {
+                    if src.queue.contains(buf_id) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Return the number of open OpenAL devices in `st`.
+pub fn openal_live_device_count(st: DSoundAlState) -> u64 {
+    st.openal.devices.len()
+}
+
+/// Return the number of open OpenAL contexts in `st`.
+pub fn openal_live_context_count(st: DSoundAlState) -> u64 {
+    st.openal.contexts.len()
+}
+
+// ---------------------------------------------------------------------------
+// ALC API (14 functions)
+// ---------------------------------------------------------------------------
+
+pub fn alc_open_device(mut st: DSoundAlState, name_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return 0
+    }
+    if name_va != 0 {
+        let .Some(name) = guest_rd_cstr(name_va) else {
+            set_alc_error(mut st.openal, 0, ALC_INVALID_VALUE)
+            return 0
+        }
+        let ok = name.is_empty()
+            || name == "Software Audio"
+            || name == "OpenAL Soft"
+            || name == "Generic Software"
+            || name == "Default"
+        if !ok {
+            set_alc_error(mut st.openal, 0, ALC_INVALID_VALUE)
+            return 0
+        }
+    }
+    let handle_va = alloc_guest_obj(mut st, 16)
+    if handle_va == 0 {
+        set_alc_error(mut st.openal, 0, ALC_OUT_OF_MEMORY)
+        return 0
+    }
+    let _ = guest_wr_u64(handle_va, AL_DEV_MAGIC)
+    let _ = guest_wr_u64(handle_va + 8, handle_va)
+    let dev = AlDevice {
+        handle_va
+        last_error: ALC_NO_ERROR
+        next_buffer_id: 1
+        buffers: Map.new()
+        context_handles: Vec.new()
+    }
+    st.openal.devices.insert(handle_va, move dev)
+    handle_va
+}
+
+pub fn alc_close_device(mut st: DSoundAlState, dev_va: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    let .Some(dev) = st.openal.devices.remove(dev_va) else {
+        set_alc_error(mut st.openal, 0, ALC_INVALID_DEVICE)
+        return ALC_FALSE
+    }
+    if !dev.context_handles.is_empty() {
+        dev.last_error = ALC_INVALID_VALUE
+        st.openal.devices.insert(dev_va, move dev)
+        return ALC_FALSE
+    }
+    let hv = dev.handle_va
+    free_guest_obj(mut st, hv)
+    ALC_TRUE
+}
+
+pub fn alc_create_context(
+    mut st: DSoundAlState,
+    dev_va: u64,
+    attrlist_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !st.openal.devices.contains(dev_va) {
+        set_alc_error(mut st.openal, 0, ALC_INVALID_DEVICE)
+        return 0
+    }
+    let freq: u32 = DEFAULT_SAMPLE_RATE
+    let refresh: i32 = AL_DEFAULT_REFRESH
+    let sync = false
+    if attrlist_va != 0 {
+        let off: u64 = 0
+        for _ in 0..64 {
+            let .Some(key_u) = guest_rd_offset_u32(attrlist_va, off) else { break }
+            let key = key_u.cast_signed()
+            if key == 0 {
+                break
+            }
+            let .Some(val_u) = guest_rd_offset_u32(attrlist_va, off + 4) else { break }
+            let val = val_u.cast_signed()
+            if key == ALC_FREQUENCY {
+                if val < 8000 || val > 384_000 {
+                    set_alc_error(mut st.openal, dev_va, ALC_INVALID_VALUE)
+                    return 0
+                }
+                freq = val.cast_unsigned()
+            } else if key == ALC_REFRESH {
+                if val <= 0 {
+                    set_alc_error(mut st.openal, dev_va, ALC_INVALID_VALUE)
+                    return 0
+                }
+                refresh = val
+            } else if key == ALC_SYNC {
+                sync = val != 0
+            }
+            off += 8
+        }
+    }
+    let ctx_va = alloc_guest_obj(mut st, 16)
+    if ctx_va == 0 {
+        set_alc_error(mut st.openal, dev_va, ALC_OUT_OF_MEMORY)
+        return 0
+    }
+    let _ = guest_wr_u64(ctx_va, AL_CTX_MAGIC)
+    let _ = guest_wr_u64(ctx_va + 8, dev_va)
+    let ctx = AlContext {
+        handle_va: ctx_va
+        device_va: dev_va
+        frequency: freq
+        refresh
+        sync
+        suspended: false
+        last_error: AL_NO_ERROR
+        distance_model: AL_INVERSE_DISTANCE_CLAMPED
+        doppler_factor: 1.0f32
+        speed_of_sound: AL_DEFAULT_SPEED_OF_SOUND
+        listener: AlListener.default_listener()
+        next_source_id: 1
+        sources: Map.new()
+        source_ids: Vec.new()
+    }
+    st.openal.contexts.insert(ctx_va, move ctx)
+    if st.openal.devices.remove(dev_va) is .Some(dev) {
+        dev.context_handles.push(ctx_va)
+        st.openal.devices.insert(dev_va, move dev)
+    }
+    ctx_va
+}
+
+pub fn alc_make_context_current(mut st: DSoundAlState, ctx_va: u64) -> u8 {
+    if ctx_va == 0 {
+        st.openal.current_context = 0
+        return ALC_TRUE
+    }
+    if !st.openal.contexts.contains(ctx_va) {
+        set_alc_error(mut st.openal, 0, ALC_INVALID_CONTEXT)
+        return ALC_FALSE
+    }
+    st.openal.current_context = ctx_va
+    ALC_TRUE
+}
+
+pub fn alc_process_context(mut st: DSoundAlState, ctx_va: u64) {
+    if st.openal.contexts.remove(ctx_va) is .Some(ctx) {
+        ctx.suspended = false
+        st.openal.contexts.insert(ctx_va, move ctx)
+    } else {
+        set_alc_error(mut st.openal, 0, ALC_INVALID_CONTEXT)
+    }
+}
+
+pub fn alc_suspend_context(mut st: DSoundAlState, ctx_va: u64) {
+    if st.openal.contexts.remove(ctx_va) is .Some(ctx) {
+        ctx.suspended = true
+        st.openal.contexts.insert(ctx_va, move ctx)
+    } else {
+        set_alc_error(mut st.openal, 0, ALC_INVALID_CONTEXT)
+    }
+}
+
+/// Destroy `ctx_va`. If `ctx_va` is currently active, it is detached first so
+/// teardown never leaves a dangling current context or blocks `alcCloseDevice`.
+pub fn alc_destroy_context(mut st: DSoundAlState, ctx_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(ctx) = st.openal.contexts.remove(ctx_va) else {
+        set_alc_error(mut st.openal, 0, ALC_INVALID_CONTEXT)
+        return
+    }
+    if st.openal.current_context == ctx_va {
+        st.openal.current_context = 0
+    }
+    let dev_va = ctx.device_va
+    let hv = ctx.handle_va
+    if st.openal.devices.remove(dev_va) is .Some(dev) {
+        remove_u64_once(mut dev.context_handles, ctx_va)
+        st.openal.devices.insert(dev_va, move dev)
+    }
+    free_guest_obj(mut st, hv)
+}
+
+pub fn alc_get_current_context(st: DSoundAlState) -> u64 {
+    st.openal.current_context
+}
+
+pub fn alc_get_contexts_device(mut st: DSoundAlState, ctx_va: u64) -> u64 {
+    match st.openal.contexts.get_view(ctx_va) {
+        .Some(ctx) => ctx.device_va
+        .None => {
+            set_alc_error(mut st.openal, 0, ALC_INVALID_CONTEXT)
+            0
+        }
+    }
+}
+
+pub fn alc_get_error(mut st: DSoundAlState, dev_va: u64) -> i32 {
+    if dev_va == 0 {
+        let err = st.openal.global_alc_error
+        st.openal.global_alc_error = ALC_NO_ERROR
+        return err
+    }
+    if st.openal.devices.remove(dev_va) is .Some(dev) {
+        let err = dev.last_error
+        dev.last_error = ALC_NO_ERROR
+        st.openal.devices.insert(dev_va, move dev)
+        return err
+    }
+    ALC_INVALID_DEVICE
+}
+
+pub fn alc_is_extension_present(
+    mut st: DSoundAlState,
+    dev_va: u64,
+    ext_va: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if ext_va == 0 {
+        set_alc_error(mut st.openal, dev_va, ALC_INVALID_VALUE)
+        return ALC_FALSE
+    }
+    let .Some(ext) = guest_rd_cstr(ext_va) else { return ALC_FALSE }
+    if std.text.eq_ignore_ascii_case(ext, "ALC_ENUMERATION_EXT")
+        || std.text.eq_ignore_ascii_case(ext, "ALC_ENUMERATE_ALL_EXT")
+    {
+        return ALC_TRUE
+    }
+    ALC_FALSE
+}
+
+pub fn alc_get_enum_value(
+    mut st: DSoundAlState,
+    dev_va: u64,
+    name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0 {
+        set_alc_error(mut st.openal, dev_va, ALC_INVALID_VALUE)
+        return 0
+    }
+    let .Some(name) = guest_rd_cstr(name_va) else { return 0 }
+    match name {
+        "ALC_FALSE" => 0
+        "ALC_TRUE" => 1
+        "ALC_NO_ERROR" => ALC_NO_ERROR
+        "ALC_INVALID_DEVICE" => ALC_INVALID_DEVICE
+        "ALC_INVALID_CONTEXT" => ALC_INVALID_CONTEXT
+        "ALC_INVALID_ENUM" => ALC_INVALID_ENUM
+        "ALC_INVALID_VALUE" => ALC_INVALID_VALUE
+        "ALC_OUT_OF_MEMORY" => ALC_OUT_OF_MEMORY
+        "ALC_MAJOR_VERSION" => ALC_MAJOR_VERSION
+        "ALC_MINOR_VERSION" => ALC_MINOR_VERSION
+        "ALC_ATTRIBUTES_SIZE" => ALC_ATTRIBUTES_SIZE
+        "ALC_ALL_ATTRIBUTES" => ALC_ALL_ATTRIBUTES
+        "ALC_DEFAULT_DEVICE_SPECIFIER" => ALC_DEFAULT_DEVICE_SPECIFIER
+        "ALC_DEVICE_SPECIFIER" => ALC_DEVICE_SPECIFIER
+        "ALC_EXTENSIONS" => ALC_EXTENSIONS
+        "ALC_FREQUENCY" => ALC_FREQUENCY
+        "ALC_REFRESH" => ALC_REFRESH
+        "ALC_SYNC" => ALC_SYNC
+        "ALC_MONO_SOURCES" => ALC_MONO_SOURCES
+        "ALC_STEREO_SOURCES" => ALC_STEREO_SOURCES
+        "ALC_DEFAULT_ALL_DEVICES_SPECIFIER" => ALC_DEFAULT_ALL_DEVICES_SPECIFIER
+        "ALC_ALL_DEVICES_SPECIFIER" => ALC_ALL_DEVICES_SPECIFIER
+        _ => {
+            set_alc_error(mut st.openal, dev_va, ALC_INVALID_VALUE)
+            0
+        }
+    }
+}
+
+pub fn alc_get_string(mut st: DSoundAlState, dev_va: u64, param: i32) -> u64 {
+    if dev_va != 0 && !st.openal.devices.contains(dev_va) {
+        set_alc_error(mut st.openal, 0, ALC_INVALID_DEVICE)
+        return 0
+    }
+    match param {
+        0 => st.openal.strings.err_none
+        0xA001 => st.openal.strings.err_invalid_device
+        0xA002 => st.openal.strings.err_invalid_context
+        0xA003 => st.openal.strings.err_invalid_enum
+        0xA004 => st.openal.strings.err_invalid_value
+        0xA005 => st.openal.strings.err_oom
+        0x1004 | 0x1012 => st.openal.strings.device_name
+        0x1005 | 0x1013 => if dev_va == 0 { st.openal.strings.device_list } else { st.openal.strings.device_name }
+        0x1006 => st.openal.strings.alc_extensions
+        _ => {
+            set_alc_error(mut st.openal, dev_va, ALC_INVALID_ENUM)
+            0
+        }
+    }
+}
+
+pub fn alc_get_integerv(
+    mut st: DSoundAlState,
+    dev_va: u64,
+    param: i32,
+    size: i32,
+    values_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if size <= 0 || values_va == 0 {
+        set_alc_error(mut st.openal, dev_va, ALC_INVALID_VALUE)
+        return
+    }
+    let freq = match st.openal.contexts.get_view(st.openal.current_context) {
+        .Some(c) => if c.device_va == dev_va { c.frequency.cast_signed() } else { DEFAULT_SAMPLE_RATE.cast_signed() }
+        .None => DEFAULT_SAMPLE_RATE.cast_signed()
+    }
+    let refresh = match st.openal.contexts.get_view(st.openal.current_context) {
+        .Some(c) => if c.device_va == dev_va { c.refresh } else { AL_DEFAULT_REFRESH }
+        .None => AL_DEFAULT_REFRESH
+    }
+    let sync_i: i32 = match st.openal.contexts.get_view(st.openal.current_context) {
+        .Some(c) => if c.device_va == dev_va && c.sync { 1 } else { 0 }
+        .None => 0
+    }
+    match param {
+        0x1000 => { let _ = guest_wr_i32(values_va, 1) }
+        0x1001 => { let _ = guest_wr_i32(values_va, 1) }
+        0x1002 => { let _ = guest_wr_i32(values_va, 11) }
+        0x1003 => {
+            if size < 11 {
+                set_alc_error(mut st.openal, dev_va, ALC_INVALID_VALUE)
+                return
+            }
+            let attrs: [i32; 11] = [
+                ALC_FREQUENCY, freq,
+                ALC_REFRESH, refresh,
+                ALC_SYNC, sync_i,
+                ALC_MONO_SOURCES, AL_DEFAULT_MONO_SOURCES,
+                ALC_STEREO_SOURCES, AL_DEFAULT_STEREO_SOURCES,
+                0,
+            ]
+            for i in 0..11 {
+                let _ = guest_wr_offset_u32(values_va, i * 4, attrs[i].cast_unsigned())
+            }
+        }
+        0x1007 => { let _ = guest_wr_i32(values_va, freq) }
+        0x1008 => { let _ = guest_wr_i32(values_va, refresh) }
+        0x1009 => { let _ = guest_wr_i32(values_va, sync_i) }
+        0x1010 => { let _ = guest_wr_i32(values_va, AL_DEFAULT_MONO_SOURCES) }
+        0x1011 => { let _ = guest_wr_i32(values_va, AL_DEFAULT_STEREO_SOURCES) }
+        _ => set_alc_error(mut st.openal, dev_va, ALC_INVALID_ENUM)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AL global state, capabilities, errors, strings, and enums (12 functions)
+// ---------------------------------------------------------------------------
+
+pub fn al_enable(mut st: DSoundAlState, _capability: i32) {
+    set_al_error(mut st.openal, AL_INVALID_ENUM)
+}
+
+pub fn al_disable(mut st: DSoundAlState, _capability: i32) {
+    set_al_error(mut st.openal, AL_INVALID_ENUM)
+}
+
+pub fn al_is_enabled(mut st: DSoundAlState, _capability: i32) -> u8 {
+    set_al_error(mut st.openal, AL_INVALID_ENUM)
+    AL_FALSE
+}
+
+pub fn al_get_error(mut st: DSoundAlState) -> i32 {
+    let ctx_va = st.openal.current_context
+    if ctx_va == 0 {
+        return AL_INVALID_OPERATION
+    }
+    if st.openal.contexts.remove(ctx_va) is .Some(ctx) {
+        let err = ctx.last_error
+        ctx.last_error = AL_NO_ERROR
+        st.openal.contexts.insert(ctx_va, move ctx)
+        return err
+    }
+    AL_INVALID_OPERATION
+}
+
+pub fn al_get_string(mut st: DSoundAlState, param: i32) -> u64 {
+    match param {
+        0 => st.openal.strings.err_none
+        0xA001 => st.openal.strings.err_invalid_name
+        0xA002 => st.openal.strings.err_invalid_enum
+        0xA003 => st.openal.strings.err_invalid_value
+        0xA004 => st.openal.strings.err_invalid_op
+        0xA005 => st.openal.strings.err_oom
+        0xB001 => st.openal.strings.al_vendor
+        0xB002 => st.openal.strings.al_version
+        0xB003 => st.openal.strings.al_renderer
+        0xB004 => st.openal.strings.al_extensions
+        _ => {
+            set_al_error(mut st.openal, AL_INVALID_ENUM)
+            0
+        }
+    }
+}
+
+pub fn al_get_integer(mut st: DSoundAlState, param: i32) -> i32 {
+    let ctx_va = st.openal.current_context
+    let .Some(ctx) = st.openal.contexts.get_view(ctx_va) else { return 0 }
+    match param {
+        0xD000 => ctx.distance_model
+        0xC000 => ctx.doppler_factor.to_i32()
+        0xC001 => 1
+        0xC003 => ctx.speed_of_sound.to_i32()
+        _ => {
+            set_al_error(mut st.openal, AL_INVALID_ENUM)
+            0
+        }
+    }
+}
+
+pub fn al_get_float(mut st: DSoundAlState, param: i32) -> f32 {
+    let ctx_va = st.openal.current_context
+    let .Some(ctx) = st.openal.contexts.get_view(ctx_va) else { return 0.0f32 }
+    match param {
+        0xC000 => ctx.doppler_factor
+        0xC001 => 1.0f32
+        0xC003 => ctx.speed_of_sound
+        0xD000 => ctx.distance_model.to_f32()
+        _ => {
+            set_al_error(mut st.openal, AL_INVALID_ENUM)
+            0.0f32
+        }
+    }
+}
+
+pub fn al_is_extension_present(mut st: DSoundAlState, ext_va: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if ext_va == 0 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return AL_FALSE
+    }
+    let .Some(ext) = guest_rd_cstr(ext_va) else { return AL_FALSE }
+    if std.text.eq_ignore_ascii_case(ext, "AL_EXT_float32") {
+        return AL_TRUE
+    }
+    AL_FALSE
+}
+
+pub fn al_get_enum_value(mut st: DSoundAlState, name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return 0
+    }
+    let .Some(name) = guest_rd_cstr(name_va) else { return 0 }
+    match name {
+        "AL_NONE" => AL_NONE
+        "AL_FALSE" => 0
+        "AL_TRUE" => 1
+        "AL_FORMAT_MONO8" => AL_FORMAT_MONO8
+        "AL_FORMAT_MONO16" => AL_FORMAT_MONO16
+        "AL_FORMAT_STEREO8" => AL_FORMAT_STEREO8
+        "AL_FORMAT_STEREO16" => AL_FORMAT_STEREO16
+        "AL_FORMAT_MONO_FLOAT32" => AL_FORMAT_MONO_FLOAT32
+        "AL_FORMAT_STEREO_FLOAT32" => AL_FORMAT_STEREO_FLOAT32
+        "AL_SOURCE_RELATIVE" => AL_SOURCE_RELATIVE
+        "AL_PITCH" => AL_PITCH
+        "AL_POSITION" => AL_POSITION
+        "AL_DIRECTION" => AL_DIRECTION
+        "AL_VELOCITY" => AL_VELOCITY
+        "AL_LOOPING" => AL_LOOPING
+        "AL_BUFFER" => AL_BUFFER
+        "AL_GAIN" => AL_GAIN
+        "AL_MIN_GAIN" => AL_MIN_GAIN
+        "AL_MAX_GAIN" => AL_MAX_GAIN
+        "AL_ORIENTATION" => AL_ORIENTATION
+        "AL_SOURCE_STATE" => AL_SOURCE_STATE
+        "AL_INITIAL" => AL_INITIAL
+        "AL_PLAYING" => AL_PLAYING
+        "AL_PAUSED" => AL_PAUSED
+        "AL_STOPPED" => AL_STOPPED
+        "AL_BUFFERS_QUEUED" => AL_BUFFERS_QUEUED
+        "AL_BUFFERS_PROCESSED" => AL_BUFFERS_PROCESSED
+        "AL_REFERENCE_DISTANCE" => AL_REFERENCE_DISTANCE
+        "AL_ROLLOFF_FACTOR" => AL_ROLLOFF_FACTOR
+        "AL_MAX_DISTANCE" => AL_MAX_DISTANCE
+        "AL_INVERSE_DISTANCE" => AL_INVERSE_DISTANCE
+        "AL_INVERSE_DISTANCE_CLAMPED" => AL_INVERSE_DISTANCE_CLAMPED
+        "AL_LINEAR_DISTANCE" => AL_LINEAR_DISTANCE
+        "AL_LINEAR_DISTANCE_CLAMPED" => AL_LINEAR_DISTANCE_CLAMPED
+        "AL_EXPONENT_DISTANCE" => AL_EXPONENT_DISTANCE
+        "AL_EXPONENT_DISTANCE_CLAMPED" => AL_EXPONENT_DISTANCE_CLAMPED
+        _ => {
+            set_al_error(mut st.openal, AL_INVALID_VALUE)
+            0
+        }
+    }
+}
+
+pub fn al_distance_model(mut st: DSoundAlState, model: i32) {
+    let valid = model == AL_NONE || (model >= AL_INVERSE_DISTANCE && model <= AL_EXPONENT_DISTANCE_CLAMPED)
+    if !valid {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let ctx_va = st.openal.current_context
+    if st.openal.contexts.remove(ctx_va) is .Some(ctx) {
+        ctx.distance_model = model
+        st.openal.contexts.insert(ctx_va, move ctx)
+    }
+}
+
+pub fn al_doppler_factor(mut st: DSoundAlState, value: f32) {
+    if !std.f32.is_finite(value) || value < 0.0f32 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let ctx_va = st.openal.current_context
+    if st.openal.contexts.remove(ctx_va) is .Some(ctx) {
+        ctx.doppler_factor = value
+        st.openal.contexts.insert(ctx_va, move ctx)
+    }
+}
+
+pub fn al_speed_of_sound(mut st: DSoundAlState, value: f32) {
+    if !std.f32.is_finite(value) || value <= 0.0f32 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let ctx_va = st.openal.current_context
+    if st.openal.contexts.remove(ctx_va) is .Some(ctx) {
+        ctx.speed_of_sound = value
+        st.openal.contexts.insert(ctx_va, move ctx)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AL listener (6 functions)
+// ---------------------------------------------------------------------------
+
+pub fn al_listenerf(mut st: DSoundAlState, param: i32, value: f32) {
+    let ctx_va = st.openal.current_context
+    let .Some(ctx) = st.openal.contexts.remove(ctx_va) else { return }
+    if param == AL_GAIN {
+        if !std.f32.is_finite(value) || value < 0.0f32 {
+            if ctx.last_error == AL_NO_ERROR { ctx.last_error = AL_INVALID_VALUE }
+        } else {
+            ctx.listener.gain = value
+        }
+    } else if ctx.last_error == AL_NO_ERROR {
+        ctx.last_error = AL_INVALID_ENUM
+    }
+    st.openal.contexts.insert(ctx_va, move ctx)
+}
+
+pub fn al_listener3f(mut st: DSoundAlState, param: i32, v1: f32, v2: f32, v3: f32) {
+    let v = Vec3.new(v1, v2, v3)
+    if !v.is_finite() {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let ctx_va = st.openal.current_context
+    let .Some(ctx) = st.openal.contexts.remove(ctx_va) else { return }
+    if param == AL_POSITION {
+        ctx.listener.position = v
+    } else if param == AL_VELOCITY {
+        ctx.listener.velocity = v
+    } else if ctx.last_error == AL_NO_ERROR {
+        ctx.last_error = AL_INVALID_ENUM
+    }
+    st.openal.contexts.insert(ctx_va, move ctx)
+}
+
+pub fn al_listenerfv(mut st: DSoundAlState, param: i32, values_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if values_va == 0 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    if param == AL_GAIN {
+        if guest_rd_f32(values_va) is .Some(v) { al_listenerf(mut st, param, v) }
+    } else if param == AL_POSITION || param == AL_VELOCITY {
+        if guest_rd_vec3(values_va, 0) is .Some(v) { al_listener3f(mut st, param, v.x, v.y, v.z) }
+    } else if param == AL_ORIENTATION {
+        let .Some(at_v) = guest_rd_vec3(values_va, 0) else { return }
+        let .Some(up_v) = guest_rd_vec3(values_va, 12) else { return }
+        if !at_v.is_finite() || !up_v.is_finite() {
+            set_al_error(mut st.openal, AL_INVALID_VALUE)
+            return
+        }
+        let ctx_va = st.openal.current_context
+        if st.openal.contexts.remove(ctx_va) is .Some(ctx) {
+            ctx.listener.orient_at = at_v
+            ctx.listener.orient_up = up_v
+            st.openal.contexts.insert(ctx_va, move ctx)
+        }
+    } else {
+        set_al_error(mut st.openal, AL_INVALID_ENUM)
+    }
+}
+
+pub fn al_get_listenerf(mut st: DSoundAlState, param: i32, out_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let .Some(ctx) = st.openal.contexts.get_view(st.openal.current_context) else { return }
+    if param == AL_GAIN {
+        let _ = guest_wr_f32(out_va, ctx.listener.gain)
+    } else {
+        set_al_error(mut st.openal, AL_INVALID_ENUM)
+    }
+}
+
+pub fn al_get_listener3f(
+    mut st: DSoundAlState,
+    param: i32,
+    p1: u64,
+    p2: u64,
+    p3: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if p1 == 0 || p2 == 0 || p3 == 0 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let .Some(ctx) = st.openal.contexts.get_view(st.openal.current_context) else { return }
+    let v = if param == AL_POSITION {
+        ctx.listener.position
+    } else if param == AL_VELOCITY {
+        ctx.listener.velocity
+    } else {
+        set_al_error(mut st.openal, AL_INVALID_ENUM)
+        return
+    }
+    let _ = guest_wr_f32(p1, v.x)
+    let _ = guest_wr_f32(p2, v.y)
+    let _ = guest_wr_f32(p3, v.z)
+}
+
+pub fn al_get_listenerfv(mut st: DSoundAlState, param: i32, out_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let .Some(ctx) = st.openal.contexts.get_view(st.openal.current_context) else { return }
+    if param == AL_GAIN {
+        let _ = guest_wr_f32(out_va, ctx.listener.gain)
+    } else if param == AL_POSITION {
+        let _ = guest_wr_vec3(out_va, 0, ctx.listener.position)
+    } else if param == AL_VELOCITY {
+        let _ = guest_wr_vec3(out_va, 0, ctx.listener.velocity)
+    } else if param == AL_ORIENTATION {
+        let _ = guest_wr_vec3(out_va, 0, ctx.listener.orient_at)
+        let _ = guest_wr_vec3(out_va, 12, ctx.listener.orient_up)
+    } else {
+        set_al_error(mut st.openal, AL_INVALID_ENUM)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AL buffers (5 functions)
+// ---------------------------------------------------------------------------
+
+priv fn current_device_va(al: OpenAlState) -> Option<u64> {
+    let .Some(ctx) = al.contexts.get_view(al.current_context) else { return .None }
+    .Some(ctx.device_va)
+}
+
+pub fn al_gen_buffers(mut st: DSoundAlState, n: i32, buffers_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(dev_va) = current_device_va(st.openal) else { return }
+    if n == 0 { return }
+    if n < 0 || n.cast_unsigned().to_u64() > AL_MAX_GEN_COUNT || buffers_va == 0 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let count = n.cast_unsigned().to_u64()
+    if !is_valid_guest_span(buffers_va, count * 4) {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let .Some(dev) = st.openal.devices.remove(dev_va) else { return }
+    for i in 0..count {
+        let id = dev.next_buffer_id
+        dev.next_buffer_id += 1
+        let buf = AlBuffer {
+            id
+            format_enum: AL_FORMAT_MONO16
+            sample: .I16
+            channels: 1
+            freq: DEFAULT_SAMPLE_RATE
+            data: Vec.new()
+        }
+        dev.buffers.insert(id, move buf)
+        let _ = guest_wr_offset_u32(buffers_va, i * 4, id)
+    }
+    st.openal.devices.insert(dev_va, move dev)
+}
+
+pub fn al_delete_buffers(mut st: DSoundAlState, n: i32, buffers_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(dev_va) = current_device_va(st.openal) else { return }
+    if n == 0 { return }
+    if n < 0 || n.cast_unsigned().to_u64() > AL_MAX_GEN_COUNT || buffers_va == 0 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let count = n.cast_unsigned().to_u64()
+    if !is_valid_guest_span(buffers_va, count * 4) {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let ids: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let .Some(id) = guest_rd_offset_u32(buffers_va, i * 4) else {
+            set_al_error(mut st.openal, AL_INVALID_VALUE)
+            return
+        }
+        if id != 0 {
+            let exists = match st.openal.devices.get_view(dev_va) {
+                .Some(d) => d.buffers.contains(id)
+                .None => false
+            }
+            if !exists {
+                set_al_error(mut st.openal, AL_INVALID_NAME)
+                return
+            }
+            if is_buffer_in_use(st.openal, dev_va, id) {
+                set_al_error(mut st.openal, AL_INVALID_OPERATION)
+                return
+            }
+        }
+        ids.push(id)
+    }
+    if st.openal.devices.remove(dev_va) is .Some(dev) {
+        for i in 0..ids.len() {
+            let id = ids[i]
+            if id != 0 {
+                let _ = dev.buffers.remove(id)
+            }
+        }
+        st.openal.devices.insert(dev_va, move dev)
+    }
+}
+
+pub fn al_is_buffer(st: DSoundAlState, bid: u32) -> u8 {
+    if bid == 0 { return AL_TRUE }
+    let .Some(dev_va) = current_device_va(st.openal) else { return AL_FALSE }
+    match st.openal.devices.get_view(dev_va) {
+        .Some(d) => if d.buffers.contains(bid) { AL_TRUE } else { AL_FALSE }
+        .None => AL_FALSE
+    }
+}
+
+pub fn al_buffer_data(
+    mut st: DSoundAlState,
+    bid: u32,
+    format_enum: i32,
+    data_va: u64,
+    size: i32,
+    freq: i32,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(dev_va) = current_device_va(st.openal) else { return }
+    if bid == 0 {
+        set_al_error(mut st.openal, AL_INVALID_NAME)
+        return
+    }
+    let exists = match st.openal.devices.get_view(dev_va) {
+        .Some(d) => d.buffers.contains(bid)
+        .None => false
+    }
+    if !exists {
+        set_al_error(mut st.openal, AL_INVALID_NAME)
+        return
+    }
+    if is_buffer_in_use(st.openal, dev_va, bid) {
+        set_al_error(mut st.openal, AL_INVALID_OPERATION)
+        return
+    }
+    let .Some((sample, channels)) = decode_al_format(format_enum) else {
+        set_al_error(mut st.openal, AL_INVALID_ENUM)
+        return
+    }
+    if size < 0 || freq <= 0 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let byte_len = size.cast_unsigned().to_u64()
+    if byte_len > AL_MAX_BUFFER_BYTES {
+        set_al_error(mut st.openal, AL_OUT_OF_MEMORY)
+        return
+    }
+    let block_align = channels * sample.bytes_per_sample()
+    if (byte_len % block_align) != 0 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let copy_buf: Vec<u8> = Vec.filled(byte_len, 0u8)
+    if byte_len > 0 {
+        if !guest_read_bytes(data_va, mut copy_buf.view_of_mut()) {
+            set_al_error(mut st.openal, AL_INVALID_VALUE)
+            return
+        }
+    }
+    if st.openal.devices.remove(dev_va) is .Some(dev) {
+        let updated = AlBuffer {
+            id: bid
+            format_enum
+            sample
+            channels
+            freq: freq.cast_unsigned()
+            data: move copy_buf
+        }
+        dev.buffers.insert(bid, move updated)
+        st.openal.devices.insert(dev_va, move dev)
+    }
+}
+
+pub fn al_get_bufferi(
+    mut st: DSoundAlState,
+    bid: u32,
+    param: i32,
+    out_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let .Some(dev_va) = current_device_va(st.openal) else { return }
+    let .Some(dev) = st.openal.devices.get_view(dev_va) else { return }
+    let .Some(buf) = dev.buffers.get_view(bid) else {
+        set_al_error(mut st.openal, AL_INVALID_NAME)
+        return
+    }
+    let val: i32 = match param {
+        0x2001 => buf.freq.cast_signed()
+        0x2002 => buf.sample.bits_per_sample().to_u32().cast_signed()
+        0x2003 => buf.channels.to_u32().cast_signed()
+        0x2004 => buf.data.len().to_u32().cast_signed()
+        _ => {
+            set_al_error(mut st.openal, AL_INVALID_ENUM)
+            return
+        }
+    }
+    let _ = guest_wr_i32(out_va, val)
+}
+
+// ---------------------------------------------------------------------------
+// AL sources: lifetime, properties, playback, and queueing (23 functions)
+// ---------------------------------------------------------------------------
+
+pub fn al_gen_sources(mut st: DSoundAlState, n: i32, sources_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let ctx_va = st.openal.current_context
+    if ctx_va == 0 { return }
+    if n == 0 { return }
+    if n < 0 || n.cast_unsigned().to_u64() > AL_MAX_GEN_COUNT || sources_va == 0 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let count = n.cast_unsigned().to_u64()
+    if !is_valid_guest_span(sources_va, count * 4) {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let .Some(ctx) = st.openal.contexts.remove(ctx_va) else { return }
+    for i in 0..count {
+        let id = ctx.next_source_id
+        ctx.next_source_id += 1
+        ctx.sources.insert(id, AlSource.new(id))
+        ctx.source_ids.push(id)
+        let _ = guest_wr_offset_u32(sources_va, i * 4, id)
+    }
+    st.openal.contexts.insert(ctx_va, move ctx)
+}
+
+pub fn al_delete_sources(mut st: DSoundAlState, n: i32, sources_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let ctx_va = st.openal.current_context
+    if ctx_va == 0 { return }
+    if n == 0 { return }
+    if n < 0 || n.cast_unsigned().to_u64() > AL_MAX_GEN_COUNT || sources_va == 0 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let count = n.cast_unsigned().to_u64()
+    if !is_valid_guest_span(sources_va, count * 4) {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let .Some(ctx) = st.openal.contexts.remove(ctx_va) else { return }
+    let ids: Vec<u32> = Vec.with_capacity(count)
+    let ok = for i in 0..count {
+        let .Some(id) = guest_rd_offset_u32(sources_va, i * 4) else {
+            break false
+        }
+        if !ctx.sources.contains(id) {
+            if ctx.last_error == AL_NO_ERROR { ctx.last_error = AL_INVALID_NAME }
+            st.openal.contexts.insert(ctx_va, move ctx)
+            return
+        }
+        ids.push(id)
+    } else {
+        true
+    }
+    if !ok {
+        if ctx.last_error == AL_NO_ERROR { ctx.last_error = AL_INVALID_VALUE }
+        st.openal.contexts.insert(ctx_va, move ctx)
+        return
+    }
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let _ = ctx.sources.remove(id)
+        remove_u32_once(mut ctx.source_ids, id)
+    }
+    st.openal.contexts.insert(ctx_va, move ctx)
+}
+
+pub fn al_is_source(st: DSoundAlState, sid: u32) -> u8 {
+    let .Some(ctx) = st.openal.contexts.get_view(st.openal.current_context) else { return AL_FALSE }
+    if ctx.sources.contains(sid) { AL_TRUE } else { AL_FALSE }
+}
+
+priv fn source_processed_count(src: AlSource) -> u32 {
+    if src.source_type == AL_STATIC {
+        return if src.state == AL_STOPPED && !src.queue.is_empty() && !src.looping { 1 } else { 0 }
+    }
+    if src.looping {
+        return 0
+    }
+    src.queue_head.to_u32()
+}
+
+priv fn current_buffer_rate_and_align(st: DSoundAlState, src: AlSource) -> (f64, u64, u64) {
+    if src.queue_head >= src.queue.len() {
+        return (DEFAULT_SAMPLE_RATE.to_f64(), 2, 0)
+    }
+    let bid = src.queue[src.queue_head]
+    let .Some(dev_va) = current_device_va(st.openal) else { return (DEFAULT_SAMPLE_RATE.to_f64(), 2, 0) }
+    let .Some(dev) = st.openal.devices.get_view(dev_va) else { return (DEFAULT_SAMPLE_RATE.to_f64(), 2, 0) }
+    let .Some(buf) = dev.buffers.get_view(bid) else { return (DEFAULT_SAMPLE_RATE.to_f64(), 2, 0) }
+    let align = buf.channels * buf.sample.bytes_per_sample()
+    let frames = if align > 0 { buf.data.len() / align } else { 0u64 }
+    (buf.freq.to_f64(), align, frames)
+}
+
+priv fn source_rate_and_align(st: DSoundAlState, sid: u32) -> (f64, u64) {
+    let .Some(ctx) = st.openal.contexts.get_view(st.openal.current_context) else {
+        return (DEFAULT_SAMPLE_RATE.to_f64(), 1)
+    }
+    let .Some(src) = ctx.sources.get_view(sid) else {
+        return (DEFAULT_SAMPLE_RATE.to_f64(), 1)
+    }
+    let (rate, align, _) = current_buffer_rate_and_align(st, src)
+    (if rate > 0.0f64 { rate } else { DEFAULT_SAMPLE_RATE.to_f64() }, if align > 0 { align } else { 1 })
+}
+
+pub fn al_sourcef(mut st: DSoundAlState, sid: u32, param: i32, value: f32) {
+    if !std.f32.is_finite(value) {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let (cur_rate, cur_align) = if param == AL_SEC_OFFSET || param == AL_BYTE_OFFSET {
+        source_rate_and_align(st, sid)
+    } else {
+        (DEFAULT_SAMPLE_RATE.to_f64(), 1u64)
+    }
+    let ctx_va = st.openal.current_context
+    let .Some(ctx) = st.openal.contexts.remove(ctx_va) else { return }
+    let .Some(src) = ctx.sources.remove(sid) else {
+        if ctx.last_error == AL_NO_ERROR { ctx.last_error = AL_INVALID_NAME }
+        st.openal.contexts.insert(ctx_va, move ctx)
+        return
+    }
+    let err: i32 = AL_NO_ERROR
+    match param {
+        0x100A => {
+            if value < 0.0f32 { err = AL_INVALID_VALUE } else { src.gain = value }
+        }
+        0x100D => {
+            if value < 0.0f32 || value > 1.0f32 { err = AL_INVALID_VALUE } else { src.min_gain = value }
+        }
+        0x100E => {
+            if value < 0.0f32 || value > 1.0f32 { err = AL_INVALID_VALUE } else { src.max_gain = value }
+        }
+        0x1003 => {
+            if value <= 0.0f32 { err = AL_INVALID_VALUE } else { src.pitch = value }
+        }
+        0x1020 => {
+            if value < 0.0f32 { err = AL_INVALID_VALUE } else { src.ref_distance = value }
+        }
+        0x1021 => {
+            if value < 0.0f32 { err = AL_INVALID_VALUE } else { src.rolloff_factor = value }
+        }
+        0x1023 => {
+            if value < 0.0f32 { err = AL_INVALID_VALUE } else { src.max_distance = value }
+        }
+        0x1001 => { src.cone_inner_angle = value }
+        0x1002 => { src.cone_outer_angle = value }
+        0x1022 => {
+            if value < 0.0f32 || value > 1.0f32 { err = AL_INVALID_VALUE } else { src.cone_outer_gain = value }
+        }
+        0x1024 => {
+            if value < 0.0f32 { err = AL_INVALID_VALUE } else { src.sample_offset = value.to_f64() * cur_rate }
+        }
+        0x1025 => {
+            if value < 0.0f32 { err = AL_INVALID_VALUE } else { src.sample_offset = value.to_f64() }
+        }
+        0x1026 => {
+            if value < 0.0f32 { err = AL_INVALID_VALUE } else { src.sample_offset = value.to_f64() / cur_align.to_f64() }
+        }
+        _ => { err = AL_INVALID_ENUM }
+    }
+    if err != AL_NO_ERROR && ctx.last_error == AL_NO_ERROR {
+        ctx.last_error = err
+    }
+    ctx.sources.insert(sid, move src)
+    st.openal.contexts.insert(ctx_va, move ctx)
+}
+
+pub fn al_source3f(mut st: DSoundAlState, sid: u32, param: i32, v1: f32, v2: f32, v3: f32) {
+    let v = Vec3.new(v1, v2, v3)
+    if !v.is_finite() {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let ctx_va = st.openal.current_context
+    let .Some(ctx) = st.openal.contexts.remove(ctx_va) else { return }
+    let .Some(src) = ctx.sources.remove(sid) else {
+        if ctx.last_error == AL_NO_ERROR { ctx.last_error = AL_INVALID_NAME }
+        st.openal.contexts.insert(ctx_va, move ctx)
+        return
+    }
+    if param == AL_POSITION {
+        src.position = v
+    } else if param == AL_VELOCITY {
+        src.velocity = v
+    } else if param == AL_DIRECTION {
+        src.direction = v
+    } else if ctx.last_error == AL_NO_ERROR {
+        ctx.last_error = AL_INVALID_ENUM
+    }
+    ctx.sources.insert(sid, move src)
+    st.openal.contexts.insert(ctx_va, move ctx)
+}
+
+pub fn al_sourcefv(mut st: DSoundAlState, sid: u32, param: i32, values_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if values_va == 0 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    if param == AL_POSITION || param == AL_VELOCITY || param == AL_DIRECTION {
+        if guest_rd_vec3(values_va, 0) is .Some(v) { al_source3f(mut st, sid, param, v.x, v.y, v.z) }
+    } else if guest_rd_f32(values_va) is .Some(v) {
+        al_sourcef(mut st, sid, param, v)
+    }
+}
+
+pub fn al_sourcei(mut st: DSoundAlState, sid: u32, param: i32, value: i32) {
+    let .Some(dev_va) = current_device_va(st.openal) else { return }
+    let ctx_va = st.openal.current_context
+    let (_, cur_align) = if param == AL_BYTE_OFFSET {
+        source_rate_and_align(st, sid)
+    } else {
+        (DEFAULT_SAMPLE_RATE.to_f64(), 1u64)
+    }
+    let buf_exists = if param == AL_BUFFER && value != 0 {
+        match st.openal.devices.get_view(dev_va) {
+            .Some(d) => d.buffers.contains(value.cast_unsigned())
+            .None => false
+        }
+    } else {
+        true
+    }
+    let .Some(ctx) = st.openal.contexts.remove(ctx_va) else { return }
+    let .Some(src) = ctx.sources.remove(sid) else {
+        if ctx.last_error == AL_NO_ERROR { ctx.last_error = AL_INVALID_NAME }
+        st.openal.contexts.insert(ctx_va, move ctx)
+        return
+    }
+    let err: i32 = AL_NO_ERROR
+    match param {
+        0x1007 => {
+            if value != 0 && value != 1 { err = AL_INVALID_VALUE } else { src.looping = value == 1 }
+        }
+        0x0202 => {
+            if value != 0 && value != 1 { err = AL_INVALID_VALUE } else { src.relative = value == 1 }
+        }
+        0x1009 => {
+            if src.state != AL_INITIAL && src.state != AL_STOPPED {
+                err = AL_INVALID_OPERATION
+            } else if value == 0 {
+                src.queue.clear()
+                src.queue_head = 0
+                src.sample_offset = 0.0f64
+                src.source_type = AL_UNDETERMINED
+            } else if !buf_exists {
+                err = AL_INVALID_VALUE
+            } else {
+                src.queue.clear()
+                src.queue.push(value.cast_unsigned())
+                src.queue_head = 0
+                src.sample_offset = 0.0f64
+                src.source_type = AL_STATIC
+            }
+        }
+        0x1025 => {
+            if value < 0 { err = AL_INVALID_VALUE } else { src.sample_offset = value.to_f64() }
+        }
+        0x1026 => {
+            if value < 0 { err = AL_INVALID_VALUE } else { src.sample_offset = value.to_f64() / cur_align.to_f64() }
+        }
+        0x1001 => { src.cone_inner_angle = value.to_f32() }
+        0x1002 => { src.cone_outer_angle = value.to_f32() }
+        0x1020 => { if value < 0 { err = AL_INVALID_VALUE } else { src.ref_distance = value.to_f32() } }
+        0x1021 => { if value < 0 { err = AL_INVALID_VALUE } else { src.rolloff_factor = value.to_f32() } }
+        0x1023 => { if value < 0 { err = AL_INVALID_VALUE } else { src.max_distance = value.to_f32() } }
+        _ => { err = AL_INVALID_ENUM }
+    }
+    if err != AL_NO_ERROR && ctx.last_error == AL_NO_ERROR {
+        ctx.last_error = err
+    }
+    ctx.sources.insert(sid, move src)
+    st.openal.contexts.insert(ctx_va, move ctx)
+}
+
+pub fn al_sourceiv(mut st: DSoundAlState, sid: u32, param: i32, values_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if values_va == 0 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    if param == AL_POSITION || param == AL_VELOCITY || param == AL_DIRECTION {
+        let .Some(x) = guest_rd_offset_u32(values_va, 0) else { return }
+        let .Some(y) = guest_rd_offset_u32(values_va, 4) else { return }
+        let .Some(z) = guest_rd_offset_u32(values_va, 8) else { return }
+        al_source3f(mut st, sid, param, x.cast_signed().to_f32(), y.cast_signed().to_f32(), z.cast_signed().to_f32())
+    } else if guest_rd_i32(values_va) is .Some(v) {
+        al_sourcei(mut st, sid, param, v)
+    }
+}
+
+pub fn al_get_sourcef(mut st: DSoundAlState, sid: u32, param: i32, out_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let .Some(ctx) = st.openal.contexts.get_view(st.openal.current_context) else { return }
+    let .Some(src) = ctx.sources.get_view(sid) else {
+        set_al_error(mut st.openal, AL_INVALID_NAME)
+        return
+    }
+    let val: f32 = match param {
+        0x100A => src.gain
+        0x100D => src.min_gain
+        0x100E => src.max_gain
+        0x1003 => src.pitch
+        0x1020 => src.ref_distance
+        0x1021 => src.rolloff_factor
+        0x1023 => src.max_distance
+        0x1001 => src.cone_inner_angle
+        0x1002 => src.cone_outer_angle
+        0x1022 => src.cone_outer_gain
+        0x1024 => {
+            let (rate, _, _) = current_buffer_rate_and_align(st, src)
+            if rate > 0.0f64 { (src.sample_offset / rate).to_f32() } else { 0.0f32 }
+        }
+        0x1025 => src.sample_offset.to_f32()
+        0x1026 => {
+            let (_, align, _) = current_buffer_rate_and_align(st, src)
+            (src.sample_offset * align.to_f64()).to_f32()
+        }
+        _ => {
+            set_al_error(mut st.openal, AL_INVALID_ENUM)
+            return
+        }
+    }
+    let _ = guest_wr_f32(out_va, val)
+}
+
+pub fn al_get_source3f(
+    mut st: DSoundAlState,
+    sid: u32,
+    param: i32,
+    p1: u64,
+    p2: u64,
+    p3: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if p1 == 0 || p2 == 0 || p3 == 0 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let .Some(ctx) = st.openal.contexts.get_view(st.openal.current_context) else { return }
+    let .Some(src) = ctx.sources.get_view(sid) else {
+        set_al_error(mut st.openal, AL_INVALID_NAME)
+        return
+    }
+    let v = if param == AL_POSITION {
+        src.position
+    } else if param == AL_VELOCITY {
+        src.velocity
+    } else if param == AL_DIRECTION {
+        src.direction
+    } else {
+        set_al_error(mut st.openal, AL_INVALID_ENUM)
+        return
+    }
+    let _ = guest_wr_f32(p1, v.x)
+    let _ = guest_wr_f32(p2, v.y)
+    let _ = guest_wr_f32(p3, v.z)
+}
+
+pub fn al_get_sourcefv(mut st: DSoundAlState, sid: u32, param: i32, out_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    if param == AL_POSITION || param == AL_VELOCITY || param == AL_DIRECTION {
+        al_get_source3f(mut st, sid, param, out_va, out_va + 4, out_va + 8)
+    } else {
+        al_get_sourcef(mut st, sid, param, out_va)
+    }
+}
+
+pub fn al_get_sourcei(mut st: DSoundAlState, sid: u32, param: i32, out_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let .Some(ctx) = st.openal.contexts.get_view(st.openal.current_context) else { return }
+    let .Some(src) = ctx.sources.get_view(sid) else {
+        set_al_error(mut st.openal, AL_INVALID_NAME)
+        return
+    }
+    let val: i32 = match param {
+        0x1010 => src.state
+        0x1027 => src.source_type
+        0x1007 => if src.looping { 1 } else { 0 }
+        0x0202 => if src.relative { 1 } else { 0 }
+        0x1009 => {
+            if src.source_type == AL_STATIC && !src.queue.is_empty() {
+                src.queue[0].cast_signed()
+            } else if src.queue_head < src.queue.len() {
+                src.queue[src.queue_head].cast_signed()
+            } else {
+                0
+            }
+        }
+        0x1015 => src.queue.len().to_u32().cast_signed()
+        0x1016 => source_processed_count(src).cast_signed()
+        0x1025 => std.f64.floor(src.sample_offset).to_i32()
+        0x1026 => {
+            let (_, align, _) = current_buffer_rate_and_align(st, src)
+            (std.f64.floor(src.sample_offset).to_u64() * align).to_u32().cast_signed()
+        }
+        0x1024 => {
+            let (rate, _, _) = current_buffer_rate_and_align(st, src)
+            if rate > 0.0f64 { (src.sample_offset / rate).to_i32() } else { 0 }
+        }
+        0x1001 => src.cone_inner_angle.to_i32()
+        0x1002 => src.cone_outer_angle.to_i32()
+        0x1020 => src.ref_distance.to_i32()
+        0x1021 => src.rolloff_factor.to_i32()
+        0x1023 => src.max_distance.to_i32()
+        _ => {
+            set_al_error(mut st.openal, AL_INVALID_ENUM)
+            return
+        }
+    }
+    let _ = guest_wr_i32(out_va, val)
+}
+
+pub fn al_get_sourceiv(mut st: DSoundAlState, sid: u32, param: i32, out_va: u64) needs { port_guest_mem.GuestMemSys } {
+    al_get_sourcei(mut st, sid, param, out_va)
+}
+
+pub fn al_source_play(mut st: DSoundAlState, sid: u32) {
+    let ctx_va = st.openal.current_context
+    let .Some(ctx) = st.openal.contexts.remove(ctx_va) else { return }
+    let .Some(src) = ctx.sources.remove(sid) else {
+        if ctx.last_error == AL_NO_ERROR { ctx.last_error = AL_INVALID_NAME }
+        st.openal.contexts.insert(ctx_va, move ctx)
+        return
+    }
+    if src.state == AL_PAUSED {
+        if src.queue_head < src.queue.len() {
+            src.state = AL_PLAYING
+        } else {
+            src.state = AL_STOPPED
+        }
+    } else if src.queue.is_empty() {
+        src.state = AL_STOPPED
+        src.queue_head = 0
+        src.sample_offset = 0.0f64
+    } else {
+        src.queue_head = 0
+        src.sample_offset = 0.0f64
+        src.state = AL_PLAYING
+    }
+    ctx.sources.insert(sid, move src)
+    st.openal.contexts.insert(ctx_va, move ctx)
+}
+
+pub fn al_source_playv(mut st: DSoundAlState, n: i32, sources_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if n == 0 { return }
+    if n < 0 || sources_va == 0 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let count = std.num.min(n.cast_unsigned().to_u64(), AL_MAX_GEN_COUNT)
+    for i in 0..count {
+        if guest_rd_offset_u32(sources_va, i * 4) is .Some(sid) {
+            al_source_play(mut st, sid)
+        }
+    }
+}
+
+pub fn al_source_stop(mut st: DSoundAlState, sid: u32) {
+    let ctx_va = st.openal.current_context
+    let .Some(ctx) = st.openal.contexts.remove(ctx_va) else { return }
+    let .Some(src) = ctx.sources.remove(sid) else {
+        if ctx.last_error == AL_NO_ERROR { ctx.last_error = AL_INVALID_NAME }
+        st.openal.contexts.insert(ctx_va, move ctx)
+        return
+    }
+    src.state = AL_STOPPED
+    src.sample_offset = 0.0f64
+    src.queue_head = src.queue.len()
+    ctx.sources.insert(sid, move src)
+    st.openal.contexts.insert(ctx_va, move ctx)
+}
+
+pub fn al_source_stopv(mut st: DSoundAlState, n: i32, sources_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if n == 0 { return }
+    if n < 0 || sources_va == 0 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let count = std.num.min(n.cast_unsigned().to_u64(), AL_MAX_GEN_COUNT)
+    for i in 0..count {
+        if guest_rd_offset_u32(sources_va, i * 4) is .Some(sid) {
+            al_source_stop(mut st, sid)
+        }
+    }
+}
+
+pub fn al_source_rewind(mut st: DSoundAlState, sid: u32) {
+    let ctx_va = st.openal.current_context
+    let .Some(ctx) = st.openal.contexts.remove(ctx_va) else { return }
+    let .Some(src) = ctx.sources.remove(sid) else {
+        if ctx.last_error == AL_NO_ERROR { ctx.last_error = AL_INVALID_NAME }
+        st.openal.contexts.insert(ctx_va, move ctx)
+        return
+    }
+    src.state = AL_INITIAL
+    src.sample_offset = 0.0f64
+    src.queue_head = 0
+    ctx.sources.insert(sid, move src)
+    st.openal.contexts.insert(ctx_va, move ctx)
+}
+
+pub fn al_source_rewindv(mut st: DSoundAlState, n: i32, sources_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if n == 0 { return }
+    if n < 0 || sources_va == 0 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let count = std.num.min(n.cast_unsigned().to_u64(), AL_MAX_GEN_COUNT)
+    for i in 0..count {
+        if guest_rd_offset_u32(sources_va, i * 4) is .Some(sid) {
+            al_source_rewind(mut st, sid)
+        }
+    }
+}
+
+pub fn al_source_pause(mut st: DSoundAlState, sid: u32) {
+    let ctx_va = st.openal.current_context
+    let .Some(ctx) = st.openal.contexts.remove(ctx_va) else { return }
+    let .Some(src) = ctx.sources.remove(sid) else {
+        if ctx.last_error == AL_NO_ERROR { ctx.last_error = AL_INVALID_NAME }
+        st.openal.contexts.insert(ctx_va, move ctx)
+        return
+    }
+    if src.state == AL_PLAYING {
+        src.state = AL_PAUSED
+    }
+    ctx.sources.insert(sid, move src)
+    st.openal.contexts.insert(ctx_va, move ctx)
+}
+
+pub fn al_source_pausev(mut st: DSoundAlState, n: i32, sources_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if n == 0 { return }
+    if n < 0 || sources_va == 0 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let count = std.num.min(n.cast_unsigned().to_u64(), AL_MAX_GEN_COUNT)
+    for i in 0..count {
+        if guest_rd_offset_u32(sources_va, i * 4) is .Some(sid) {
+            al_source_pause(mut st, sid)
+        }
+    }
+}
+
+pub fn al_source_queue_buffers(
+    mut st: DSoundAlState,
+    sid: u32,
+    nb: i32,
+    buffers_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(dev_va) = current_device_va(st.openal) else { return }
+    if nb == 0 { return }
+    if nb < 0 || nb.cast_unsigned().to_u64() > AL_MAX_GEN_COUNT || buffers_va == 0 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let count = nb.cast_unsigned().to_u64()
+    if !is_valid_guest_span(buffers_va, count * 4) {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let ids: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let .Some(bid) = guest_rd_offset_u32(buffers_va, i * 4) else {
+            set_al_error(mut st.openal, AL_INVALID_VALUE)
+            return
+        }
+        if bid != 0 {
+            let exists = match st.openal.devices.get_view(dev_va) {
+                .Some(d) => d.buffers.contains(bid)
+                .None => false
+            }
+            if !exists {
+                set_al_error(mut st.openal, AL_INVALID_NAME)
+                return
+            }
+        }
+        ids.push(bid)
+    }
+
+    let ctx_va = st.openal.current_context
+    let .Some(ctx) = st.openal.contexts.remove(ctx_va) else { return }
+    let .Some(src) = ctx.sources.remove(sid) else {
+        if ctx.last_error == AL_NO_ERROR { ctx.last_error = AL_INVALID_NAME }
+        st.openal.contexts.insert(ctx_va, move ctx)
+        return
+    }
+    if src.source_type == AL_STATIC {
+        if ctx.last_error == AL_NO_ERROR { ctx.last_error = AL_INVALID_OPERATION }
+        ctx.sources.insert(sid, move src)
+        st.openal.contexts.insert(ctx_va, move ctx)
+        return
+    }
+    let added_any = false
+    for i in 0..ids.len() {
+        let bid = ids[i]
+        if bid != 0 {
+            src.queue.push(bid)
+            added_any = true
+        }
+    }
+    if added_any {
+        src.source_type = AL_STREAMING
+    }
+    ctx.sources.insert(sid, move src)
+    st.openal.contexts.insert(ctx_va, move ctx)
+}
+
+pub fn al_source_unqueue_buffers(
+    mut st: DSoundAlState,
+    sid: u32,
+    nb: i32,
+    buffers_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if nb == 0 { return }
+    if nb < 0 || nb.cast_unsigned().to_u64() > AL_MAX_GEN_COUNT || buffers_va == 0 {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let count = nb.cast_unsigned().to_u64()
+    if !is_valid_guest_span(buffers_va, count * 4) {
+        set_al_error(mut st.openal, AL_INVALID_VALUE)
+        return
+    }
+    let ctx_va = st.openal.current_context
+    let .Some(ctx) = st.openal.contexts.remove(ctx_va) else { return }
+    let .Some(src) = ctx.sources.remove(sid) else {
+        if ctx.last_error == AL_NO_ERROR { ctx.last_error = AL_INVALID_NAME }
+        st.openal.contexts.insert(ctx_va, move ctx)
+        return
+    }
+    let processed = source_processed_count(src).to_u64()
+    if src.source_type != AL_STREAMING || count > processed {
+        if ctx.last_error == AL_NO_ERROR { ctx.last_error = AL_INVALID_VALUE }
+        ctx.sources.insert(sid, move src)
+        st.openal.contexts.insert(ctx_va, move ctx)
+        return
+    }
+    for i in 0..count {
+        let bid = match (try src.queue.remove_copy(0)) {
+            .Ok(v) => v
+            .Err(_) => 0u32
+        }
+        let _ = guest_wr_offset_u32(buffers_va, i * 4, bid)
+    }
+    src.queue_head -= count
+    if src.queue.is_empty() {
+        src.source_type = AL_UNDETERMINED
+    }
+    ctx.sources.insert(sid, move src)
+    st.openal.contexts.insert(ctx_va, move ctx)
+}
+
+// ---------------------------------------------------------------------------
+// Software stereo mixer (OpenAL 1.1)
+// ---------------------------------------------------------------------------
+
+priv fn compute_al_distance_attenuation(
+    model: i32,
+    dist: f32,
+    ref_d: f32,
+    max_d: f32,
+    rolloff: f32,
+) -> f32 {
+    let eff_max = std.f32.max(max_d, ref_d)
+    let clamped = std.f32.clamp(dist, ref_d, eff_max)
+    match model {
+        0 => 1.0f32 // AL_NONE
+        0xD001 => { // AL_INVERSE_DISTANCE
+            if ref_d <= 0.0f32 { return 1.0f32 }
+            let den = ref_d + rolloff * (dist - ref_d)
+            if den <= 1.0e-6f32 { 1.0f32 } else { std.f32.max(ref_d / den, 0.0f32) }
+        }
+        0xD002 => { // AL_INVERSE_DISTANCE_CLAMPED
+            if ref_d <= 0.0f32 { return 1.0f32 }
+            let den = ref_d + rolloff * (clamped - ref_d)
+            if den <= 1.0e-6f32 { 1.0f32 } else { std.f32.clamp(ref_d / den, 0.0f32, 1.0f32) }
+        }
+        0xD003 => { // AL_LINEAR_DISTANCE
+            let span = eff_max - ref_d
+            if span <= 1.0e-6f32 { return 1.0f32 }
+            let d = std.f32.min(dist, eff_max)
+            std.f32.max(1.0f32 - rolloff * (d - ref_d) / span, 0.0f32)
+        }
+        0xD004 => { // AL_LINEAR_DISTANCE_CLAMPED
+            let span = eff_max - ref_d
+            if span <= 1.0e-6f32 { return 1.0f32 }
+            std.f32.clamp(1.0f32 - rolloff * (clamped - ref_d) / span, 0.0f32, 1.0f32)
+        }
+        0xD005 => { // AL_EXPONENT_DISTANCE
+            if ref_d <= 1.0e-6f32 || dist <= 1.0e-6f32 { return 1.0f32 }
+            sanitize_f32(std.f32.pow(dist / ref_d, -rolloff), 0.0f32)
+        }
+        0xD006 => { // AL_EXPONENT_DISTANCE_CLAMPED
+            if ref_d <= 1.0e-6f32 || clamped <= 1.0e-6f32 { return 1.0f32 }
+            sanitize_f32(std.f32.pow(clamped / ref_d, -rolloff), 0.0f32)
+        }
+        _ => 1.0f32
+    }
+}
+
+priv fn compute_al_source_gains(
+    ctx: AlContext,
+    src: AlSource,
+    channels: u64,
+) -> (f32, f32) {
+    let min_g = std.f32.clamp(src.min_gain, 0.0f32, 1.0f32)
+    let max_g = std.f32.clamp(src.max_gain, min_g, 1.0f32)
+    let master = std.f32.max(ctx.listener.gain, 0.0f32)
+    if channels != 1 {
+        let g = std.f32.clamp(src.gain, min_g, max_g) * master
+        return (g, g)
+    }
+    let rel = if src.relative { src.position } else { src.position.sub(ctx.listener.position) }
+    let dist = rel.length()
+    let att = compute_al_distance_attenuation(
+        ctx.distance_model,
+        dist,
+        src.ref_distance,
+        src.max_distance,
+        src.rolloff_factor,
+    )
+    let gain = std.f32.clamp(src.gain * att, min_g, max_g) * master
+    if dist <= 1.0e-6f32 {
+        return (gain * FRAC_1_SQRT_2, gain * FRAC_1_SQRT_2)
+    }
+    // OpenAL 1.1 uses a right-handed frame: default forward `-Z`, up `+Y`, right `cross(at, up)`.
+    let at = ctx.listener.orient_at.normalize_or(Vec3.new(0.0f32, 0.0f32, -1.0f32))
+    let up = ctx.listener.orient_up.normalize_or(Vec3.new(0.0f32, 1.0f32, 0.0f32))
+    let right = at.cross(up).normalize_or(Vec3.new(1.0f32, 0.0f32, 0.0f32))
+    let (pl, pr) = constant_power_stereo(rel.dot(right), rel.dot(at), 0.0f32)
+    (gain * pl, gain * pr)
+}
+
+/// Mix all currently playing OpenAL sources in the active context into
+/// interleaved stereo `out_stereo_f32` (`[L0, R0, L1, R1, ...]`), advancing
+/// streaming queues (`AL_BUFFERS_PROCESSED`), applying looping, gain, pitch,
+/// stereo panning, and distance attenuation. Returns stereo frames written.
+pub fn render_openal_frames(
+    mut st: DSoundAlState,
+    mut out_stereo_f32: [f32],
+) -> u32 {
+    let frames = out_stereo_f32.len() / 2
+    let sample_count = frames * 2
+    for i in 0..sample_count {
+        out_stereo_f32[i] = 0.0f32
+    }
+    if st.destroyed || frames == 0 {
+        return 0
+    }
+    let ctx_va = st.openal.current_context
+    if ctx_va == 0 {
+        return 0
+    }
+    let .Some(ctx) = st.openal.contexts.remove(ctx_va) else { return 0 }
+    if ctx.suspended {
+        st.openal.contexts.insert(ctx_va, move ctx)
+        return frames.to_u32()
+    }
+    let dev_va = ctx.device_va
+    let .Some(dev) = st.openal.devices.remove(dev_va) else {
+        st.openal.contexts.insert(ctx_va, move ctx)
+        return 0
+    }
+
+    let out_rate = if ctx.frequency == 0 { DEFAULT_SAMPLE_RATE } else { ctx.frequency }.to_f64()
+    let src_count = ctx.source_ids.len()
+    for si in 0..src_count {
+        let sid = ctx.source_ids[si]
+        let .Some(src) = ctx.sources.remove(sid) else { continue }
+        if src.state == AL_PLAYING && !src.queue.is_empty() {
+            let pitch = std.f32.max(src.pitch, 1.0e-4f32).to_f64()
+            for f in 0..frames {
+                if src.state != AL_PLAYING {
+                    break
+                }
+                while src.queue_head < src.queue.len() {
+                    let bid = src.queue[src.queue_head]
+                    let .Some(buf) = dev.buffers.get_view(bid) else {
+                        src.queue_head += 1
+                        src.sample_offset = 0.0f64
+                        continue
+                    }
+                    let align = buf.channels * buf.sample.bytes_per_sample()
+                    let total_frames = if align > 0 { buf.data.len() / align } else { 0u64 }
+                    if total_frames == 0 {
+                        src.queue_head += 1
+                        src.sample_offset = 0.0f64
+                        continue
+                    }
+                    let total_f64 = total_frames.to_f64()
+                    let wrap_single = src.looping && src.queue.len() == 1
+                    let (sl, sr) = sample_pcm_slice_linear(
+                        buf.data.view_of(),
+                        src.sample_offset,
+                        total_frames,
+                        buf.channels,
+                        buf.sample,
+                        wrap_single,
+                    )
+                    let (gl, gr) = compute_al_source_gains(ctx, src, buf.channels)
+                    let out_idx = f * 2
+                    out_stereo_f32[out_idx] += sl * gl
+                    out_stereo_f32[out_idx + 1] += sr * gr
+
+                    let step = (buf.freq.to_f64() / out_rate) * pitch
+                    let next_off = src.sample_offset + step
+                    if next_off >= total_f64 {
+                        src.sample_offset = next_off - total_f64
+                        src.queue_head += 1
+                        if src.queue_head >= src.queue.len() {
+                            if src.looping {
+                                src.queue_head = 0
+                                if wrap_single && src.sample_offset >= total_f64 {
+                                    src.sample_offset -= std.f64.floor(src.sample_offset / total_f64) * total_f64
+                                }
+                            } else {
+                                src.state = AL_STOPPED
+                                src.sample_offset = 0.0f64
+                            }
+                        }
+                    } else {
+                        src.sample_offset = next_off
+                    }
+                    break
+                }
+                if src.queue_head >= src.queue.len() && src.state == AL_PLAYING {
+                    if src.looping {
+                        src.queue_head = 0
+                        src.sample_offset = 0.0f64
+                    } else {
+                        src.state = AL_STOPPED
+                        src.sample_offset = 0.0f64
+                    }
+                }
+            }
+        }
+        ctx.sources.insert(sid, move src)
+    }
+
+    st.openal.devices.insert(dev_va, move dev)
+    st.openal.contexts.insert(ctx_va, move ctx)
+    clamp_stereo_output(mut out_stereo_f32, sample_count)
+    frames.to_u32()
+}

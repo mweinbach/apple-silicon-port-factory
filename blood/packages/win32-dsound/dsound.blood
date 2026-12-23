@@ -1,0 +1,2190 @@
+/// Clean-room MIT/Apache-2.0 DirectSound 8 (`dsound.dll`) COM shim and
+/// software stereo mixer derived from the Microsoft Learn DirectSound spec.
+///
+/// Verified Win64 COM vtable slot counts (`dsound.h`):
+/// - `IDirectSound`:           11 slots (0..=10)
+/// - `IDirectSound8`:          12 slots (0..=11, adds `VerifyCertification`)
+/// - `IDirectSoundBuffer`:     21 slots (0..=20)
+/// - `IDirectSoundBuffer8`:    24 slots (0..=23, adds `SetFX`, `AcquireResources`, `GetObjectInPath`)
+/// - `IDirectSound3DListener`: 18 slots (0..=17)
+/// - `IDirectSound3DBuffer`:   21 slots (0..=20)
+///
+/// Verified Win64 struct sizes:
+/// - `DSBUFFERDESC1`: 24 bytes; `DSBUFFERDESC`: 40 bytes
+/// - `DSCAPS`: 96 bytes; `DSBCAPS`: 20 bytes
+/// - `DS3DLISTENER`: 64 bytes; `DS3DBUFFER`: 64 bytes
+/// - `WAVEFORMATEX`: 18 bytes; `WAVEFORMATEXTENSIBLE`: 40 bytes
+namespace win32_dsound
+
+// ---------------------------------------------------------------------------
+// DirectSound HRESULTs (FACILITY_DSOUND = 0x878 -> 0x8878_0000 | code)
+// ---------------------------------------------------------------------------
+
+pub const DS_OK: i32 = S_OK
+pub const DSERR_ALLOCATED: i32 = -0x7787_FFF6         // 0x8878_000A
+pub const DSERR_CONTROLUNAVAIL: i32 = -0x7787_FFE2    // 0x8878_001E
+pub const DSERR_INVALIDPARAM: i32 = E_INVALIDARG      // 0x8007_0057
+pub const DSERR_INVALIDCALL: i32 = -0x7787_FFCE       // 0x8878_0032
+pub const DSERR_GENERIC: i32 = E_FAIL                 // 0x8000_4005
+pub const DSERR_PRIOLEVELNEEDED: i32 = -0x7787_FFBA   // 0x8878_0046
+pub const DSERR_OUTOFMEMORY: i32 = E_OUTOFMEMORY      // 0x8007_000E
+pub const DSERR_BADFORMAT: i32 = -0x7787_FF9C         // 0x8878_0064
+pub const DSERR_UNSUPPORTED: i32 = E_NOTIMPL          // 0x8000_4001
+pub const DSERR_NODRIVER: i32 = -0x7787_FF88          // 0x8878_0078
+pub const DSERR_ALREADYINITIALIZED: i32 = -0x7787_FF7E // 0x8878_0082
+pub const DSERR_NOAGGREGATION: i32 = CLASS_E_NOAGGREGATION // 0x8004_0110
+pub const DSERR_BUFFERLOST: i32 = -0x7787_FF6A        // 0x8878_0096
+pub const DSERR_UNINITIALIZED: i32 = -0x7787_FF56     // 0x8878_00AA
+pub const DSERR_NOINTERFACE: i32 = E_NOINTERFACE      // 0x8000_4002
+pub const DSERR_ACCESSDENIED: i32 = E_ACCESSDENIED    // 0x8007_0005
+pub const DSERR_BUFFERTOOSMALL: i32 = -0x7787_FF4C    // 0x8878_00B4
+pub const DSERR_OBJECTNOTFOUND: i32 = -0x7787_EE9F    // 0x8878_1161
+
+// ---------------------------------------------------------------------------
+// DirectSound flags, limits, and struct sizes
+// ---------------------------------------------------------------------------
+
+pub const DSSCL_NORMAL: u32 = 1
+pub const DSSCL_PRIORITY: u32 = 2
+pub const DSSCL_EXCLUSIVE: u32 = 3
+pub const DSSCL_WRITEPRIMARY: u32 = 4
+
+pub const DSSPEAKER_HEADPHONE: u32 = 1
+pub const DSSPEAKER_MONO: u32 = 2
+pub const DSSPEAKER_QUAD: u32 = 3
+pub const DSSPEAKER_STEREO: u32 = 4
+pub const DSSPEAKER_SURROUND: u32 = 5
+pub const DSSPEAKER_5POINT1: u32 = 6
+pub const DSSPEAKER_7POINT1: u32 = 7
+pub const DSSPEAKER_7POINT1_SURROUND: u32 = 8
+pub const DSSPEAKER_5POINT1_SURROUND: u32 = 9
+
+pub const DS_CERTIFIED: u32 = 0
+pub const DS_UNCERTIFIED: u32 = 1
+
+pub const DSBCAPS_PRIMARYBUFFER: u32 = 0x0000_0001
+pub const DSBCAPS_STATIC: u32 = 0x0000_0002
+pub const DSBCAPS_LOCHARDWARE: u32 = 0x0000_0004
+pub const DSBCAPS_LOCSOFTWARE: u32 = 0x0000_0008
+pub const DSBCAPS_CTRL3D: u32 = 0x0000_0010
+pub const DSBCAPS_CTRLFREQUENCY: u32 = 0x0000_0020
+pub const DSBCAPS_CTRLPAN: u32 = 0x0000_0040
+pub const DSBCAPS_CTRLVOLUME: u32 = 0x0000_0080
+pub const DSBCAPS_CTRLPOSITIONNOTIFY: u32 = 0x0000_0100
+pub const DSBCAPS_CTRLFX: u32 = 0x0000_0200
+pub const DSBCAPS_GLOBALFOCUS: u32 = 0x0000_8000
+pub const DSBCAPS_GETCURRENTPOSITION2: u32 = 0x0001_0000
+pub const DSBCAPS_MUTE3DATMAXDISTANCE: u32 = 0x0002_0000
+pub const DSBCAPS_LOCDEFER: u32 = 0x0004_0000
+
+pub const DSBPLAY_LOOPING: u32 = 0x0000_0001
+
+pub const DSBSTATUS_PLAYING: u32 = 0x0000_0001
+pub const DSBSTATUS_BUFFERLOST: u32 = 0x0000_0002
+pub const DSBSTATUS_LOOPING: u32 = 0x0000_0004
+pub const DSBSTATUS_LOCSOFTWARE: u32 = 0x0000_0010
+
+pub const DSBLOCK_FROMWRITECURSOR: u32 = 0x0000_0001
+pub const DSBLOCK_ENTIREBUFFER: u32 = 0x0000_0002
+
+pub const DSBVOLUME_MIN: i32 = -10_000
+pub const DSBVOLUME_MAX: i32 = 0
+pub const DSBPAN_LEFT: i32 = -10_000
+pub const DSBPAN_CENTER: i32 = 0
+pub const DSBPAN_RIGHT: i32 = 10_000
+pub const DSBFREQUENCY_ORIGINAL: u32 = 0
+pub const DSBFREQUENCY_MIN: u32 = 100
+pub const DSBFREQUENCY_MAX: u32 = 200_000
+pub const DSBSIZE_MIN: u32 = 4
+pub const DSBSIZE_MAX: u32 = 0x0FFF_FFFF
+
+pub const DS3D_IMMEDIATE: u32 = 0
+pub const DS3D_DEFERRED: u32 = 1
+pub const DS3DMODE_NORMAL: u32 = 0
+pub const DS3DMODE_HEADRELATIVE: u32 = 1
+pub const DS3DMODE_DISABLE: u32 = 2
+pub const DS3D_DEFAULT_MAX_DISTANCE: f32 = 1_000_000_000.0f32
+pub const DS3D_MAX_ROLLOFF: f32 = 10.0f32
+pub const DS3D_MAX_DOPPLER: f32 = 10.0f32
+pub const DS3D_MAX_CONE_ANGLE: u32 = 360
+
+pub const DSBUFFERDESC1_SIZE: u64 = 24
+pub const DSBUFFERDESC_SIZE: u64 = 40
+pub const DSCAPS_SIZE: u64 = 96
+pub const DSBCAPS_SIZE: u64 = 20
+pub const DS3DLISTENER_SIZE: u64 = 64
+pub const DS3DBUFFER_SIZE: u64 = 64
+pub const WAVEFORMATEX_SIZE: u64 = 18
+pub const WAVEFORMATEXTENSIBLE_SIZE: u64 = 40
+
+pub const WAVE_FORMAT_PCM: u16 = 0x0001
+pub const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003
+pub const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE
+
+priv const DSCAPS_DEFAULT_FLAGS: u32 = 0x0000_0F5F // primary/secondary mono/stereo 8/16 + continuous + certified
+priv const DS_MAX_RING_BYTES: u64 = 64 * 1024 * 1024
+priv const DS_MAX_CHANNELS: u16 = 8
+
+// ---------------------------------------------------------------------------
+// COM interface & DirectSound device GUIDs
+// ---------------------------------------------------------------------------
+
+pub const IID_IUNKNOWN: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0000, data2: 0x0000, data3: 0x0000
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+}
+pub const IID_IDIRECTSOUND: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x279A_FA83, data2: 0x4981, data3: 0x11CE
+    data4: [0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60]
+}
+pub const IID_IDIRECTSOUND8: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xC50A_7E93, data2: 0xF395, data3: 0x4834
+    data4: [0x9E, 0xF6, 0x7F, 0xA9, 0x9D, 0xE5, 0x09, 0x66]
+}
+pub const IID_IDIRECTSOUNDBUFFER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x279A_FA85, data2: 0x4981, data3: 0x11CE
+    data4: [0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60]
+}
+pub const IID_IDIRECTSOUNDBUFFER8: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x6825_A449, data2: 0x7524, data3: 0x4D82
+    data4: [0x92, 0x0F, 0x50, 0xE3, 0x6A, 0xB3, 0xAB, 0x1E]
+}
+pub const IID_IDIRECTSOUND3DLISTENER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x279A_FA84, data2: 0x4981, data3: 0x11CE
+    data4: [0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60]
+}
+pub const IID_IDIRECTSOUND3DBUFFER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x279A_FA86, data2: 0x4981, data3: 0x11CE
+    data4: [0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60]
+}
+
+pub const DSDEVID_DEFAULTPLAYBACK: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xDEF0_0000, data2: 0x9C6D, data3: 0x47ED
+    data4: [0xAA, 0xF1, 0x4D, 0xDA, 0x8F, 0x2B, 0x5C, 0x03]
+}
+pub const DSDEVID_DEFAULTCAPTURE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xDEF0_0001, data2: 0x9C6D, data3: 0x47ED
+    data4: [0xAA, 0xF1, 0x4D, 0xDA, 0x8F, 0x2B, 0x5C, 0x03]
+}
+pub const DSDEVID_DEFAULTVOICEPLAYBACK: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xDEF0_0002, data2: 0x9C6D, data3: 0x47ED
+    data4: [0xAA, 0xF1, 0x4D, 0xDA, 0x8F, 0x2B, 0x5C, 0x03]
+}
+pub const DSDEVID_DEFAULTVOICECAPTURE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xDEF0_0003, data2: 0x9C6D, data3: 0x47ED
+    data4: [0xAA, 0xF1, 0x4D, 0xDA, 0x8F, 0x2B, 0x5C, 0x03]
+}
+/// Stable synthetic GUID representing the default software playback device.
+pub const DSDEVID_SOFTWARE_PLAYBACK: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xA5F0_D500, data2: 0x0001, data3: 0x4000
+    data4: [0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]
+}
+
+priv const KSDATAFORMAT_SUBTYPE_PCM: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0001, data2: 0x0000, data3: 0x0010
+    data4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]
+}
+priv const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0003, data2: 0x0000, data3: 0x0010
+    data4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]
+}
+
+// ---------------------------------------------------------------------------
+// Internal DirectSound state (structs > 64 B omit `Copy`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum ComKind {
+    DirectSound
+    DirectSoundBuffer
+    DirectSound3DListener
+    DirectSound3DBuffer
+}
+
+@derive(Copy, Eq, Show)
+priv struct ComObjRef {
+    kind: ComKind
+    id: u64
+}
+
+// 24 bytes (<= 64).
+@derive(Copy, Eq, Show)
+priv struct DsWaveFormat {
+    sample: PcmFormat
+    channels: u16
+    rate: u32
+    block_align: u16
+    channel_mask: u32
+    extensible: bool
+}
+
+priv fn DsWaveFormat.default_primary() -> DsWaveFormat {
+    DsWaveFormat {
+        sample: .I16
+        channels: 2
+        rate: DEFAULT_SAMPLE_RATE
+        block_align: 4
+        channel_mask: SPEAKER_STEREO
+        extensible: false
+    }
+}
+
+priv fn DsWaveFormat.encoded_size(f: DsWaveFormat) -> u64 {
+    if f.extensible { WAVEFORMATEXTENSIBLE_SIZE } else { WAVEFORMATEX_SIZE }
+}
+
+// 60 bytes (<= 64).
+@derive(Copy, Show)
+priv struct Ds3dListenerParams {
+    position: Vec3
+    velocity: Vec3
+    orient_front: Vec3
+    orient_top: Vec3
+    distance_factor: f32
+    rolloff_factor: f32
+    doppler_factor: f32
+}
+
+priv fn Ds3dListenerParams.default_params() -> Ds3dListenerParams {
+    Ds3dListenerParams {
+        position: Vec3.new(0.0f32, 0.0f32, 0.0f32)
+        velocity: Vec3.new(0.0f32, 0.0f32, 0.0f32)
+        orient_front: Vec3.new(0.0f32, 0.0f32, 1.0f32)
+        orient_top: Vec3.new(0.0f32, 1.0f32, 0.0f32)
+        distance_factor: 1.0f32
+        rolloff_factor: 1.0f32
+        doppler_factor: 1.0f32
+    }
+}
+
+// 60 bytes (<= 64).
+@derive(Copy, Show)
+priv struct Ds3dBufferParams {
+    position: Vec3
+    velocity: Vec3
+    inside_cone_angle: u32
+    outside_cone_angle: u32
+    cone_orientation: Vec3
+    cone_outside_volume: i32
+    min_distance: f32
+    max_distance: f32
+    mode: u32
+}
+
+priv fn Ds3dBufferParams.default_params() -> Ds3dBufferParams {
+    Ds3dBufferParams {
+        position: Vec3.new(0.0f32, 0.0f32, 0.0f32)
+        velocity: Vec3.new(0.0f32, 0.0f32, 0.0f32)
+        inside_cone_angle: DS3D_MAX_CONE_ANGLE
+        outside_cone_angle: DS3D_MAX_CONE_ANGLE
+        cone_orientation: Vec3.new(0.0f32, 0.0f32, 1.0f32)
+        cone_outside_volume: 0
+        min_distance: 1.0f32
+        max_distance: DS3D_DEFAULT_MAX_DISTANCE
+        mode: DS3DMODE_NORMAL
+    }
+}
+
+// 32 bytes (<= 64).
+@derive(Copy, Eq, Show)
+priv struct DsRing {
+    va: u64
+    mapped_len: u64
+    byte_len: u64
+    refcount: u32
+}
+
+// 32 bytes (<= 64).
+@derive(Copy, Eq, Show)
+priv struct DsLock {
+    ptr1: u64
+    bytes1: u32
+    ptr2: u64
+    bytes2: u32
+    offset: u32
+    total_bytes: u32
+}
+
+// > 64 bytes -> omits `Copy`.
+priv struct DsDevice {
+    id: u64
+    com_va: u64
+    refcount: u32
+    is_v8: bool
+    initialized: bool
+    coop_level: u32
+    speaker_config: u32
+    primary_fmt: DsWaveFormat
+    listener_imm: Ds3dListenerParams
+    listener_def: Ds3dListenerParams
+}
+
+// > 64 bytes -> omits `Copy`.
+priv struct DsBuffer {
+    id: u64
+    device_id: u64
+    com_va: u64
+    has_3d_iface: bool
+    is_primary: bool
+    refcount: u32
+    flags: u32
+    fmt: DsWaveFormat
+    ring_id: u64
+    buffer_bytes: u64
+    freq: u32
+    original_freq: u32
+    volume: i32
+    pan: i32
+    play_cursor_frames: f64
+    playing: bool
+    looping: bool
+    locks: Vec<DsLock>
+    params3d_imm: Ds3dBufferParams
+    params3d_def: Ds3dBufferParams
+}
+
+/// Owned DirectSound 8 subsystem state stored inside `DSoundAlState`.
+pub struct DSoundState {
+    priv next_id: u64
+    priv com_objects: Map<u64, ComObjRef>
+    priv devices: Map<u64, DsDevice>
+    priv device_ids: Vec<u64>
+    priv buffers: Map<u64, DsBuffer>
+    priv buffer_ids: Vec<u64>
+    priv rings: Map<u64, DsRing>
+    priv teardown_errors: u32
+}
+
+pub fn DSoundState.new() -> DSoundState {
+    DSoundState {
+        next_id: 1
+        com_objects: Map.new()
+        devices: Map.new()
+        device_ids: Vec.new()
+        buffers: Map.new()
+        buffer_ids: Vec.new()
+        rings: Map.new()
+        teardown_errors: 0
+    }
+}
+
+priv fn dsound_destroy_state(mut ds: DSoundState) needs { port_guest_mem.GuestMemSys } {
+    let ring_keys = ds.rings.keys()
+    for rk in ring_keys {
+        if ds.rings.remove(rk) is .Some(ring) {
+            if ring.va != 0 && ring.mapped_len != 0 {
+                if (try port_guest_mem.vm_free(ring.va, ring.mapped_len)) is .Err(_) {
+                    ds.teardown_errors += 1
+                }
+            }
+        }
+    }
+    ds.com_objects.clear()
+    ds.devices.clear()
+    ds.device_ids.clear()
+    ds.buffers.clear()
+    ds.buffer_ids.clear()
+}
+
+priv fn alloc_ds_id(mut ds: DSoundState) -> u64 {
+    let id = ds.next_id
+    ds.next_id += 1
+    id
+}
+
+/// Return the count of live `IDirectSound*` devices owned by `st`.
+pub fn dsound_live_device_count(st: DSoundAlState) -> u64 {
+    st.dsound.devices.len()
+}
+
+/// Return the count of live `IDirectSoundBuffer*` instances owned by `st`.
+pub fn dsound_live_buffer_count(st: DSoundAlState) -> u64 {
+    st.dsound.buffers.len()
+}
+
+/// Return the count of live `PROT_RW` PCM backing ring allocations owned by `st`.
+pub fn dsound_live_ring_count(st: DSoundAlState) -> u64 {
+    st.dsound.rings.len()
+}
+
+/// Look up the numeric device ID for an `IDirectSound*` guest interface pointer.
+pub fn dsound_device_id(st: DSoundAlState, ds_ptr: u64) -> Option<u64> {
+    let .Some(obj) = st.dsound.com_objects.get_cloned(ds_ptr) else { return .None }
+    if obj.kind == .DirectSound { .Some(obj.id) } else { .None }
+}
+
+/// Return the human-readable name of the default synthetic playback device.
+pub fn dsound_default_device_name() -> str {
+    "Primary Sound Driver"
+}
+
+priv fn remove_u64_once(mut vec: Vec<u64>, target: u64) {
+    let n = vec.len()
+    for i in 0..n {
+        if vec[i] == target {
+            if (try vec.swap_remove(i)) is .Ok(_) {
+                return
+            }
+            return
+        }
+    }
+}
+
+priv fn release_ring_ref(mut ds: DSoundState, ring_id: u64) needs { port_guest_mem.GuestMemSys } {
+    if ring_id == 0 {
+        return
+    }
+    let .Some(ring) = ds.rings.remove(ring_id) else { return }
+    if ring.refcount <= 1 {
+        if ring.va != 0 && ring.mapped_len != 0 {
+            if (try port_guest_mem.vm_free(ring.va, ring.mapped_len)) is .Err(_) {
+                ds.teardown_errors += 1
+            }
+        }
+    } else {
+        let updated = DsRing {
+            va: ring.va
+            mapped_len: ring.mapped_len
+            byte_len: ring.byte_len
+            refcount: ring.refcount - 1
+        }
+        ds.rings.insert(ring_id, updated)
+    }
+}
+
+priv fn read_wave_format(va: u64) -> Result<DsWaveFormat, i32> needs { port_guest_mem.GuestMemSys } {
+    if va == 0 || !is_valid_guest_span(va, WAVEFORMATEX_SIZE) {
+        return .Err(DSERR_INVALIDPARAM)
+    }
+    let .Some(tag) = guest_rd_u16(va) else { return .Err(DSERR_INVALIDPARAM) }
+    let .Some(channels) = guest_rd_u16(va + 2) else { return .Err(DSERR_INVALIDPARAM) }
+    let .Some(rate) = guest_rd_u32(va + 4) else { return .Err(DSERR_INVALIDPARAM) }
+    let .Some(block_align) = guest_rd_u16(va + 12) else { return .Err(DSERR_INVALIDPARAM) }
+    let .Some(bits) = guest_rd_u16(va + 14) else { return .Err(DSERR_INVALIDPARAM) }
+    let .Some(cb_size) = guest_rd_u16(va + 16) else { return .Err(DSERR_INVALIDPARAM) }
+
+    if channels == 0 || channels > DS_MAX_CHANNELS {
+        return .Err(DSERR_BADFORMAT)
+    }
+    if rate < DSBFREQUENCY_MIN || rate > DSBFREQUENCY_MAX {
+        return .Err(DSERR_BADFORMAT)
+    }
+
+    let is_ext = false
+    let channel_mask: u32 = if channels == 1 { SPEAKER_MONO } else { SPEAKER_STEREO }
+    let sample: PcmFormat = .I16
+
+    if tag == WAVE_FORMAT_PCM {
+        if bits == 8 {
+            sample = .U8
+        } else if bits == 16 {
+            sample = .I16
+        } else {
+            return .Err(DSERR_BADFORMAT)
+        }
+    } else if tag == WAVE_FORMAT_IEEE_FLOAT {
+        if bits == 32 {
+            sample = .F32
+        } else {
+            return .Err(DSERR_BADFORMAT)
+        }
+    } else if tag == WAVE_FORMAT_EXTENSIBLE {
+        if cb_size < 22 || !is_valid_guest_span(va, WAVEFORMATEXTENSIBLE_SIZE) {
+            return .Err(DSERR_BADFORMAT)
+        }
+        let .Some(mask) = guest_rd_u32(va + 20) else { return .Err(DSERR_BADFORMAT) }
+        let .Some(subfmt) = guest_rd_guid(va + 24) else { return .Err(DSERR_BADFORMAT) }
+        is_ext = true
+        channel_mask = mask
+        if subfmt == KSDATAFORMAT_SUBTYPE_PCM {
+            if bits == 8 {
+                sample = .U8
+            } else if bits == 16 {
+                sample = .I16
+            } else {
+                return .Err(DSERR_BADFORMAT)
+            }
+        } else if subfmt == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT && bits == 32 {
+            sample = .F32
+        } else {
+            return .Err(DSERR_BADFORMAT)
+        }
+    } else {
+        return .Err(DSERR_BADFORMAT)
+    }
+
+    let expected_align = channels * sample.bytes_per_sample().to_u16()
+    if block_align != expected_align {
+        return .Err(DSERR_BADFORMAT)
+    }
+
+    .Ok(DsWaveFormat {
+        sample
+        channels
+        rate
+        block_align
+        channel_mask
+        extensible: is_ext
+    })
+}
+
+priv fn write_wave_format(va: u64, f: DsWaveFormat) -> bool needs { port_guest_mem.GuestMemSys } {
+    let bits = f.sample.bits_per_sample()
+    let avg = f.rate * f.block_align.to_u32()
+    let tag: u16 = if f.extensible {
+        WAVE_FORMAT_EXTENSIBLE
+    } else if f.sample == .F32 {
+        WAVE_FORMAT_IEEE_FLOAT
+    } else {
+        WAVE_FORMAT_PCM
+    }
+    let cb_size: u16 = if f.extensible { 22 } else { 0 }
+    let ok = guest_wr_u16(va, tag)
+        && guest_wr_u16(va + 2, f.channels)
+        && guest_wr_u32(va + 4, f.rate)
+        && guest_wr_u32(va + 8, avg)
+        && guest_wr_u16(va + 12, f.block_align)
+        && guest_wr_u16(va + 14, bits)
+        && guest_wr_u16(va + 16, cb_size)
+    if !ok {
+        return false
+    }
+    if f.extensible {
+        let sub = if f.sample == .F32 { KSDATAFORMAT_SUBTYPE_IEEE_FLOAT } else { KSDATAFORMAT_SUBTYPE_PCM }
+        return guest_wr_u16(va + 18, bits)
+            && guest_wr_u32(va + 20, f.channel_mask)
+            && guest_wr_guid(va + 24, sub)
+    }
+    true
+}
+
+priv fn is_valid_playback_guid(guid_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if guid_va == 0 {
+        return true
+    }
+    let .Some(g) = guest_rd_guid(guid_va) else { return false }
+    g == port_bytes.Guid.nil()
+        || g == DSDEVID_DEFAULTPLAYBACK
+        || g == DSDEVID_DEFAULTVOICEPLAYBACK
+        || g == DSDEVID_SOFTWARE_PLAYBACK
+}
+
+// ---------------------------------------------------------------------------
+// Exported `dsound.dll` entry points
+// ---------------------------------------------------------------------------
+
+priv fn create_dsound_impl(
+    mut st: DSoundAlState,
+    guid_va: u64,
+    pp_ds_va: u64,
+    unk_outer: u64,
+    is_v8: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_ds_va != 0 {
+        let _ = guest_wr_u64(pp_ds_va, 0)
+    }
+    if pp_ds_va == 0 || !is_valid_guest_span(pp_ds_va, 8) {
+        return DSERR_INVALIDPARAM
+    }
+    if unk_outer != 0 {
+        return DSERR_NOAGGREGATION
+    }
+    if st.destroyed {
+        return DSERR_NODRIVER
+    }
+    if !is_valid_playback_guid(guid_va) {
+        return DSERR_NODRIVER
+    }
+    let com_va = alloc_guest_obj(mut st, 16)
+    if com_va == 0 {
+        return DSERR_OUTOFMEMORY
+    }
+    let id = alloc_ds_id(mut st.dsound)
+    let _ = guest_wr_u64(com_va, st.vtables.dsound8)
+    let _ = guest_wr_u64(com_va + 8, id)
+
+    let dev = DsDevice {
+        id
+        com_va
+        refcount: 1
+        is_v8
+        initialized: true
+        coop_level: DSSCL_NORMAL
+        speaker_config: DSSPEAKER_STEREO
+        primary_fmt: DsWaveFormat.default_primary()
+        listener_imm: Ds3dListenerParams.default_params()
+        listener_def: Ds3dListenerParams.default_params()
+    }
+    st.dsound.com_objects.insert(com_va, ComObjRef { kind: .DirectSound, id })
+    st.dsound.devices.insert(id, move dev)
+    st.dsound.device_ids.push(id)
+    let _ = guest_wr_u64(pp_ds_va, com_va)
+    DS_OK
+}
+
+pub fn direct_sound_create(
+    mut st: DSoundAlState,
+    guid_va: u64,
+    pp_ds_va: u64,
+    unk_outer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    create_dsound_impl(mut st, guid_va, pp_ds_va, unk_outer, false)
+}
+
+pub fn direct_sound_create8(
+    mut st: DSoundAlState,
+    guid_va: u64,
+    pp_ds8_va: u64,
+    unk_outer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    create_dsound_impl(mut st, guid_va, pp_ds8_va, unk_outer, true)
+}
+
+/// Pure-Blood enumeration entry point (validates non-null callback; cannot
+/// invoke guest x86-64 callbacks directly without an external trampoline).
+pub fn direct_sound_enumerate_a(cb_va: u64, _ctx_va: u64) -> i32 {
+    if cb_va == 0 { return DSERR_INVALIDPARAM }
+    DS_OK
+}
+
+/// Pure-Blood wide enumeration entry point (validates non-null callback).
+pub fn direct_sound_enumerate_w(cb_va: u64, _ctx_va: u64) -> i32 {
+    if cb_va == 0 { return DSERR_INVALIDPARAM }
+    DS_OK
+}
+
+/// Honest capture failure (`DSERR_NODRIVER`) — no audio input backend is wired.
+pub fn direct_sound_capture_create(
+    _guid_va: u64,
+    pp_dsc_va: u64,
+    unk_outer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_dsc_va != 0 {
+        let _ = guest_wr_u64(pp_dsc_va, 0)
+    }
+    if pp_dsc_va == 0 {
+        return DSERR_INVALIDPARAM
+    }
+    if unk_outer != 0 {
+        return DSERR_NOAGGREGATION
+    }
+    DSERR_NODRIVER
+}
+
+/// Honest capture-8 failure (`DSERR_NODRIVER`).
+pub fn direct_sound_capture_create8(
+    guid_va: u64,
+    pp_dsc8_va: u64,
+    unk_outer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    direct_sound_capture_create(guid_va, pp_dsc8_va, unk_outer)
+}
+
+pub fn direct_sound_capture_enumerate_a(cb_va: u64, _ctx_va: u64) -> i32 {
+    if cb_va == 0 { return DSERR_INVALIDPARAM }
+    DS_OK
+}
+
+pub fn direct_sound_capture_enumerate_w(cb_va: u64, _ctx_va: u64) -> i32 {
+    if cb_va == 0 { return DSERR_INVALIDPARAM }
+    DS_OK
+}
+
+pub fn get_device_id(src_guid_va: u64, dst_guid_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if src_guid_va == 0 || dst_guid_va == 0 {
+        return DSERR_INVALIDPARAM
+    }
+    let .Some(g) = guest_rd_guid(src_guid_va) else { return DSERR_INVALIDPARAM }
+    if g == port_bytes.Guid.nil() {
+        return DSERR_INVALIDPARAM
+    }
+    if g == DSDEVID_DEFAULTPLAYBACK
+        || g == DSDEVID_DEFAULTVOICEPLAYBACK
+        || g == DSDEVID_SOFTWARE_PLAYBACK
+    {
+        if !guest_wr_guid(dst_guid_va, DSDEVID_SOFTWARE_PLAYBACK) {
+            return DSERR_INVALIDPARAM
+        }
+        return DS_OK
+    }
+    if g == DSDEVID_DEFAULTCAPTURE || g == DSDEVID_DEFAULTVOICECAPTURE {
+        return DSERR_NODRIVER
+    }
+    DSERR_NODRIVER
+}
+
+// ---------------------------------------------------------------------------
+// IDirectSound8 (12 slots: 0..=11)
+// ---------------------------------------------------------------------------
+
+pub fn ds_query_interface(
+    mut st: DSoundAlState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0 { return E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0)
+    let .Some(iid) = guest_rd_guid(riid_va) else { return DSERR_INVALIDPARAM }
+    let .Some(obj) = st.dsound.com_objects.get_cloned(this_va) else { return DSERR_INVALIDPARAM }
+    if obj.kind != .DirectSound { return DSERR_INVALIDPARAM }
+    let .Some(dev) = st.dsound.devices.remove(obj.id) else { return DSERR_INVALIDPARAM }
+    let supported = iid == IID_IUNKNOWN
+        || iid == IID_IDIRECTSOUND
+        || (dev.is_v8 && iid == IID_IDIRECTSOUND8)
+    let hr = if supported {
+        dev.refcount += 1
+        let _ = guest_wr_u64(ppv_va, dev.com_va)
+        DS_OK
+    } else {
+        DSERR_NOINTERFACE
+    }
+    st.dsound.devices.insert(obj.id, move dev)
+    hr
+}
+
+pub fn ds_add_ref(mut st: DSoundAlState, this_va: u64) -> u32 {
+    let .Some(obj) = st.dsound.com_objects.get_cloned(this_va) else { return 0 }
+    if obj.kind != .DirectSound { return 0 }
+    let .Some(dev) = st.dsound.devices.remove(obj.id) else { return 0 }
+    if dev.refcount < std.u32.MAX {
+        dev.refcount += 1
+    }
+    let refs = dev.refcount
+    st.dsound.devices.insert(obj.id, move dev)
+    refs
+}
+
+pub fn ds_release(mut st: DSoundAlState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(obj) = st.dsound.com_objects.get_cloned(this_va) else { return 0 }
+    if obj.kind != .DirectSound { return 0 }
+    let .Some(dev) = st.dsound.devices.remove(obj.id) else { return 0 }
+    if dev.refcount > 1 {
+        dev.refcount -= 1
+        let refs = dev.refcount
+        st.dsound.devices.insert(obj.id, move dev)
+        return refs
+    }
+    let com_va = dev.com_va
+    let _ = st.dsound.com_objects.remove(com_va)
+    remove_u64_once(mut st.dsound.device_ids, obj.id)
+    free_guest_obj(mut st, com_va)
+    0
+}
+
+pub fn ds_create_sound_buffer(
+    mut st: DSoundAlState,
+    this_va: u64,
+    desc_va: u64,
+    pp_buf_va: u64,
+    unk_outer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_buf_va != 0 {
+        let _ = guest_wr_u64(pp_buf_va, 0)
+    }
+    if pp_buf_va == 0 || desc_va == 0 {
+        return DSERR_INVALIDPARAM
+    }
+    if unk_outer != 0 {
+        return DSERR_NOAGGREGATION
+    }
+    let .Some(obj) = st.dsound.com_objects.get_cloned(this_va) else { return DSERR_INVALIDPARAM }
+    if obj.kind != .DirectSound { return DSERR_INVALIDPARAM }
+    let primary_fmt = match st.dsound.devices.get_view(obj.id) {
+        .Some(d) => d.primary_fmt
+        .None => return DSERR_INVALIDPARAM
+    }
+
+    let .Some(dw_size) = guest_rd_offset_u32(desc_va, 0) else { return DSERR_INVALIDPARAM }
+    if dw_size.to_u64() != DSBUFFERDESC1_SIZE && dw_size.to_u64() != DSBUFFERDESC_SIZE {
+        return DSERR_INVALIDPARAM
+    }
+    if !is_valid_guest_span(desc_va, dw_size.to_u64()) {
+        return DSERR_INVALIDPARAM
+    }
+    let .Some(flags) = guest_rd_offset_u32(desc_va, 4) else { return DSERR_INVALIDPARAM }
+    let .Some(buf_bytes_u32) = guest_rd_offset_u32(desc_va, 8) else { return DSERR_INVALIDPARAM }
+    let .Some(reserved) = guest_rd_offset_u32(desc_va, 12) else { return DSERR_INVALIDPARAM }
+    let .Some(wfx_va) = guest_rd_offset_u64(desc_va, 16) else { return DSERR_INVALIDPARAM }
+    if reserved != 0 {
+        return DSERR_INVALIDPARAM
+    }
+
+    let is_primary = (flags & DSBCAPS_PRIMARYBUFFER) != 0
+    let fmt = primary_fmt
+    let ring_id: u64 = 0
+    let buf_bytes: u64 = buf_bytes_u32.to_u64()
+
+    if is_primary {
+        if buf_bytes_u32 != 0 || wfx_va != 0 {
+            return DSERR_INVALIDPARAM
+        }
+    } else {
+        if buf_bytes_u32 < DSBSIZE_MIN || buf_bytes_u32 > DSBSIZE_MAX {
+            return DSERR_INVALIDPARAM
+        }
+        if buf_bytes > DS_MAX_RING_BYTES {
+            return DSERR_OUTOFMEMORY
+        }
+        fmt = match read_wave_format(wfx_va) {
+            .Ok(parsed) => parsed
+            .Err(hr) => return hr
+        }
+        if (buf_bytes % fmt.block_align.to_u64()) != 0 {
+            return DSERR_INVALIDPARAM
+        }
+        let .Some(mapped_len) = align_up_page(buf_bytes) else { return DSERR_OUTOFMEMORY }
+        let ring_va = match (try port_guest_mem.vm_alloc(0, mapped_len, port_guest_mem.PROT_RW, false)) {
+            .Ok(va) => va
+            .Err(_) => return DSERR_OUTOFMEMORY
+        }
+        if fmt.sample == .U8 {
+            port_guest_mem.GuestMemSys.fill(ring_va, 0x80u8, buf_bytes)
+        }
+        ring_id = alloc_ds_id(mut st.dsound)
+        st.dsound.rings.insert(ring_id, DsRing {
+            va: ring_va
+            mapped_len
+            byte_len: buf_bytes
+            refcount: 1
+        })
+    }
+
+    let has_3d = is_primary || (flags & DSBCAPS_CTRL3D) != 0
+    let com_va = alloc_guest_obj(mut st, 16)
+    if com_va == 0 {
+        release_ring_ref(mut st.dsound, ring_id)
+        return DSERR_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(com_va, st.vtables.dsbuffer8)
+    let vtbl_3d = if is_primary {
+        st.vtables.ds3dlistener
+    } else if has_3d {
+        st.vtables.ds3dbuffer
+    } else {
+        0u64
+    }
+    let _ = guest_wr_u64(com_va + 8, vtbl_3d)
+
+    let buf_id = alloc_ds_id(mut st.dsound)
+    let buf = DsBuffer {
+        id: buf_id
+        device_id: obj.id
+        com_va
+        has_3d_iface: has_3d
+        is_primary
+        refcount: 1
+        flags
+        fmt
+        ring_id
+        buffer_bytes: buf_bytes
+        freq: fmt.rate
+        original_freq: fmt.rate
+        volume: DSBVOLUME_MAX
+        pan: DSBPAN_CENTER
+        play_cursor_frames: 0.0f64
+        playing: false
+        looping: false
+        locks: Vec.new()
+        params3d_imm: Ds3dBufferParams.default_params()
+        params3d_def: Ds3dBufferParams.default_params()
+    }
+    st.dsound.com_objects.insert(com_va, ComObjRef { kind: .DirectSoundBuffer, id: buf_id })
+    if has_3d {
+        let kind3d: ComKind = if is_primary { .DirectSound3DListener } else { .DirectSound3DBuffer }
+        st.dsound.com_objects.insert(com_va + 8, ComObjRef { kind: kind3d, id: buf_id })
+    }
+    st.dsound.buffers.insert(buf_id, move buf)
+    st.dsound.buffer_ids.push(buf_id)
+    let _ = guest_wr_u64(pp_buf_va, com_va)
+    DS_OK
+}
+
+pub fn ds_get_caps(st: DSoundAlState, this_va: u64, caps_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(obj) = st.dsound.com_objects.get_cloned(this_va) else { return DSERR_INVALIDPARAM }
+    if obj.kind != .DirectSound { return DSERR_INVALIDPARAM }
+    if caps_va == 0 || !is_valid_guest_span(caps_va, DSCAPS_SIZE) {
+        return DSERR_INVALIDPARAM
+    }
+    let .Some(sz) = guest_rd_offset_u32(caps_va, 0) else { return DSERR_INVALIDPARAM }
+    if sz.to_u64() != DSCAPS_SIZE {
+        return DSERR_INVALIDPARAM
+    }
+    let _ = guest_zero(caps_va, DSCAPS_SIZE)
+    let _ = guest_wr_offset_u32(caps_va, 0, DSCAPS_SIZE.to_u32())
+    let _ = guest_wr_offset_u32(caps_va, 4, DSCAPS_DEFAULT_FLAGS)
+    let _ = guest_wr_offset_u32(caps_va, 8, DSBFREQUENCY_MIN)
+    let _ = guest_wr_offset_u32(caps_va, 12, DSBFREQUENCY_MAX)
+    let _ = guest_wr_offset_u32(caps_va, 16, 1)
+    DS_OK
+}
+
+pub fn ds_duplicate_sound_buffer(
+    mut st: DSoundAlState,
+    this_va: u64,
+    orig_va: u64,
+    pp_dup_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_dup_va != 0 {
+        let _ = guest_wr_u64(pp_dup_va, 0)
+    }
+    if orig_va == 0 || pp_dup_va == 0 {
+        return DSERR_INVALIDPARAM
+    }
+    let .Some(dev_obj) = st.dsound.com_objects.get_cloned(this_va) else { return DSERR_INVALIDPARAM }
+    if dev_obj.kind != .DirectSound { return DSERR_INVALIDPARAM }
+    let .Some(buf_obj) = st.dsound.com_objects.get_cloned(orig_va) else { return DSERR_INVALIDPARAM }
+    if buf_obj.kind != .DirectSoundBuffer { return DSERR_INVALIDPARAM }
+
+    let (is_primary, flags, fmt, ring_id, buf_bytes, freq, orig_freq, vol, pan) =
+        match st.dsound.buffers.get_view(buf_obj.id) {
+            .Some(b) => (b.is_primary, b.flags, b.fmt, b.ring_id, b.buffer_bytes, b.freq, b.original_freq, b.volume, b.pan)
+            .None => return DSERR_INVALIDPARAM
+        }
+    if is_primary || ring_id == 0 {
+        return DSERR_INVALIDCALL
+    }
+    let .Some(ring) = st.dsound.rings.remove(ring_id) else { return DSERR_INVALIDCALL }
+    let bumped = DsRing {
+        va: ring.va
+        mapped_len: ring.mapped_len
+        byte_len: ring.byte_len
+        refcount: ring.refcount + 1
+    }
+    st.dsound.rings.insert(ring_id, bumped)
+
+    let com_va = alloc_guest_obj(mut st, 16)
+    if com_va == 0 {
+        release_ring_ref(mut st.dsound, ring_id)
+        return DSERR_OUTOFMEMORY
+    }
+    let has_3d = (flags & DSBCAPS_CTRL3D) != 0
+    let _ = guest_wr_u64(com_va, st.vtables.dsbuffer8)
+    let _ = guest_wr_u64(com_va + 8, if has_3d { st.vtables.ds3dbuffer } else { 0u64 })
+
+    let new_id = alloc_ds_id(mut st.dsound)
+    let dup = DsBuffer {
+        id: new_id
+        device_id: dev_obj.id
+        com_va
+        has_3d_iface: has_3d
+        is_primary: false
+        refcount: 1
+        flags
+        fmt
+        ring_id
+        buffer_bytes: buf_bytes
+        freq
+        original_freq: orig_freq
+        volume: vol
+        pan
+        play_cursor_frames: 0.0f64
+        playing: false
+        looping: false
+        locks: Vec.new()
+        params3d_imm: Ds3dBufferParams.default_params()
+        params3d_def: Ds3dBufferParams.default_params()
+    }
+    st.dsound.com_objects.insert(com_va, ComObjRef { kind: .DirectSoundBuffer, id: new_id })
+    if has_3d {
+        st.dsound.com_objects.insert(com_va + 8, ComObjRef { kind: .DirectSound3DBuffer, id: new_id })
+    }
+    st.dsound.buffers.insert(new_id, move dup)
+    st.dsound.buffer_ids.push(new_id)
+    let _ = guest_wr_u64(pp_dup_va, com_va)
+    DS_OK
+}
+
+pub fn ds_set_cooperative_level(mut st: DSoundAlState, this_va: u64, _hwnd: u64, level: u32) -> i32 {
+    if level < DSSCL_NORMAL || level > DSSCL_WRITEPRIMARY {
+        return DSERR_INVALIDPARAM
+    }
+    let .Some(obj) = st.dsound.com_objects.get_cloned(this_va) else { return DSERR_INVALIDPARAM }
+    if obj.kind != .DirectSound { return DSERR_INVALIDPARAM }
+    let .Some(dev) = st.dsound.devices.remove(obj.id) else { return DSERR_INVALIDPARAM }
+    dev.coop_level = level
+    st.dsound.devices.insert(obj.id, move dev)
+    DS_OK
+}
+
+pub fn ds_compact(st: DSoundAlState, this_va: u64) -> i32 {
+    let .Some(obj) = st.dsound.com_objects.get_cloned(this_va) else { return DSERR_INVALIDPARAM }
+    if obj.kind != .DirectSound { return DSERR_INVALIDPARAM }
+    let .Some(dev) = st.dsound.devices.get_view(obj.id) else { return DSERR_INVALIDPARAM }
+    if dev.coop_level < DSSCL_PRIORITY {
+        return DSERR_PRIOLEVELNEEDED
+    }
+    DS_OK
+}
+
+pub fn ds_get_speaker_config(st: DSoundAlState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 { return DSERR_INVALIDPARAM }
+    let .Some(obj) = st.dsound.com_objects.get_cloned(this_va) else { return DSERR_INVALIDPARAM }
+    if obj.kind != .DirectSound { return DSERR_INVALIDPARAM }
+    let .Some(dev) = st.dsound.devices.get_view(obj.id) else { return DSERR_INVALIDPARAM }
+    if !guest_wr_u32(out_va, dev.speaker_config) { return DSERR_INVALIDPARAM }
+    DS_OK
+}
+
+pub fn ds_set_speaker_config(mut st: DSoundAlState, this_va: u64, config: u32) -> i32 {
+    let .Some(obj) = st.dsound.com_objects.get_cloned(this_va) else { return DSERR_INVALIDPARAM }
+    if obj.kind != .DirectSound { return DSERR_INVALIDPARAM }
+    let .Some(dev) = st.dsound.devices.remove(obj.id) else { return DSERR_INVALIDPARAM }
+    dev.speaker_config = config
+    st.dsound.devices.insert(obj.id, move dev)
+    DS_OK
+}
+
+pub fn ds_initialize(mut st: DSoundAlState, this_va: u64, guid_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(obj) = st.dsound.com_objects.get_cloned(this_va) else { return DSERR_INVALIDPARAM }
+    if obj.kind != .DirectSound { return DSERR_INVALIDPARAM }
+    let .Some(dev) = st.dsound.devices.remove(obj.id) else { return DSERR_INVALIDPARAM }
+    let hr = if dev.initialized {
+        DSERR_ALREADYINITIALIZED
+    } else if !is_valid_playback_guid(guid_va) {
+        DSERR_NODRIVER
+    } else {
+        dev.initialized = true
+        DS_OK
+    }
+    st.dsound.devices.insert(obj.id, move dev)
+    hr
+}
+
+pub fn ds_verify_certification(st: DSoundAlState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 { return DSERR_INVALIDPARAM }
+    let .Some(obj) = st.dsound.com_objects.get_cloned(this_va) else { return DSERR_INVALIDPARAM }
+    if obj.kind != .DirectSound { return DSERR_INVALIDPARAM }
+    if !guest_wr_u32(out_va, DS_CERTIFIED) { return DSERR_INVALIDPARAM }
+    DS_OK
+}
+
+// ---------------------------------------------------------------------------
+// IDirectSoundBuffer8 (24 slots: 0..=23) — shared QI/AddRef/Release with 3D
+// ---------------------------------------------------------------------------
+
+priv fn resolve_buffer_id(st: DSoundAlState, this_va: u64, allow_3d: bool) -> Option<u64> {
+    let .Some(obj) = st.dsound.com_objects.get_cloned(this_va) else { return .None }
+    match obj.kind {
+        .DirectSoundBuffer => .Some(obj.id)
+        .DirectSound3DListener | .DirectSound3DBuffer => if allow_3d { .Some(obj.id) } else { .None }
+        .DirectSound => .None
+    }
+}
+
+pub fn dsb_query_interface(
+    mut st: DSoundAlState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0 { return E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0)
+    let .Some(iid) = guest_rd_guid(riid_va) else { return DSERR_INVALIDPARAM }
+    let .Some(buf_id) = resolve_buffer_id(st, this_va, true) else { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.remove(buf_id) else { return DSERR_INVALIDPARAM }
+
+    let target: u64 = if iid == IID_IUNKNOWN || iid == IID_IDIRECTSOUNDBUFFER {
+        buf.com_va
+    } else if iid == IID_IDIRECTSOUNDBUFFER8 && !buf.is_primary {
+        buf.com_va
+    } else if iid == IID_IDIRECTSOUND3DLISTENER && buf.is_primary {
+        buf.com_va + 8
+    } else if iid == IID_IDIRECTSOUND3DBUFFER && !buf.is_primary && buf.has_3d_iface {
+        buf.com_va + 8
+    } else {
+        0u64
+    }
+
+    let hr = if target != 0 {
+        buf.refcount += 1
+        let _ = guest_wr_u64(ppv_va, target)
+        DS_OK
+    } else {
+        DSERR_NOINTERFACE
+    }
+    st.dsound.buffers.insert(buf_id, move buf)
+    hr
+}
+
+pub fn dsb_add_ref(mut st: DSoundAlState, this_va: u64) -> u32 {
+    let .Some(buf_id) = resolve_buffer_id(st, this_va, true) else { return 0 }
+    let .Some(buf) = st.dsound.buffers.remove(buf_id) else { return 0 }
+    if buf.refcount < std.u32.MAX {
+        buf.refcount += 1
+    }
+    let refs = buf.refcount
+    st.dsound.buffers.insert(buf_id, move buf)
+    refs
+}
+
+pub fn dsb_release(mut st: DSoundAlState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(buf_id) = resolve_buffer_id(st, this_va, true) else { return 0 }
+    let .Some(buf) = st.dsound.buffers.remove(buf_id) else { return 0 }
+    if buf.refcount > 1 {
+        buf.refcount -= 1
+        let refs = buf.refcount
+        st.dsound.buffers.insert(buf_id, move buf)
+        return refs
+    }
+    let com_va = buf.com_va
+    let has_3d = buf.has_3d_iface
+    let ring_id = buf.ring_id
+    let _ = st.dsound.com_objects.remove(com_va)
+    if has_3d {
+        let _ = st.dsound.com_objects.remove(com_va + 8)
+    }
+    remove_u64_once(mut st.dsound.buffer_ids, buf_id)
+    release_ring_ref(mut st.dsound, ring_id)
+    free_guest_obj(mut st, com_va)
+    0
+}
+
+pub fn dsb_get_caps(st: DSoundAlState, this_va: u64, caps_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(buf_id) = resolve_buffer_id(st, this_va, false) else { return DSERR_INVALIDPARAM }
+    if caps_va == 0 || !is_valid_guest_span(caps_va, DSBCAPS_SIZE) {
+        return DSERR_INVALIDPARAM
+    }
+    let .Some(sz) = guest_rd_offset_u32(caps_va, 0) else { return DSERR_INVALIDPARAM }
+    if sz.to_u64() != DSBCAPS_SIZE {
+        return DSERR_INVALIDPARAM
+    }
+    let .Some(buf) = st.dsound.buffers.get_view(buf_id) else { return DSERR_INVALIDPARAM }
+    let out_flags = if buf.is_primary { buf.flags } else { buf.flags | DSBCAPS_LOCSOFTWARE }
+    let _ = guest_wr_offset_u32(caps_va, 0, DSBCAPS_SIZE.to_u32())
+    let _ = guest_wr_offset_u32(caps_va, 4, out_flags)
+    let _ = guest_wr_offset_u32(caps_va, 8, buf.buffer_bytes.to_u32())
+    let _ = guest_wr_offset_u32(caps_va, 12, 0)
+    let _ = guest_wr_offset_u32(caps_va, 16, 0)
+    DS_OK
+}
+
+priv fn current_play_byte(buf: DsBuffer) -> u32 {
+    if buf.is_primary || buf.buffer_bytes == 0 || buf.fmt.block_align == 0 {
+        return 0
+    }
+    let align = buf.fmt.block_align.to_u64()
+    let total_frames = buf.buffer_bytes / align
+    if total_frames == 0 {
+        return 0
+    }
+    let f = if buf.play_cursor_frames <= 0.0f64 {
+        0u64
+    } else {
+        std.f64.floor(buf.play_cursor_frames).to_u64() % total_frames
+    }
+    (f * align).to_u32()
+}
+
+priv fn current_write_byte(buf: DsBuffer) -> u32 {
+    let play = current_play_byte(buf).to_u64()
+    if !buf.playing || buf.buffer_bytes == 0 {
+        return play.to_u32()
+    }
+    let align = buf.fmt.block_align.to_u64()
+    let quarter = (buf.buffer_bytes / 4 / align) * align
+    let lead = std.num.min(align * 64, quarter)
+    ((play + lead) % buf.buffer_bytes).to_u32()
+}
+
+pub fn dsb_get_current_position(
+    st: DSoundAlState,
+    this_va: u64,
+    p_play_va: u64,
+    p_write_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(buf_id) = resolve_buffer_id(st, this_va, false) else { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.get_view(buf_id) else { return DSERR_INVALIDPARAM }
+    if p_play_va != 0 {
+        let _ = guest_wr_u32(p_play_va, current_play_byte(buf))
+    }
+    if p_write_va != 0 {
+        let _ = guest_wr_u32(p_write_va, current_write_byte(buf))
+    }
+    DS_OK
+}
+
+pub fn dsb_get_format(
+    st: DSoundAlState,
+    this_va: u64,
+    wfx_va: u64,
+    size_alloc: u32,
+    p_written_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(buf_id) = resolve_buffer_id(st, this_va, false) else { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.get_view(buf_id) else { return DSERR_INVALIDPARAM }
+    let required = buf.fmt.encoded_size()
+    if wfx_va == 0 {
+        if p_written_va == 0 { return DSERR_INVALIDPARAM }
+        let _ = guest_wr_u32(p_written_va, required.to_u32())
+        return DS_OK
+    }
+    if size_alloc.to_u64() < required || !is_valid_guest_span(wfx_va, required) {
+        return DSERR_INVALIDPARAM
+    }
+    if !write_wave_format(wfx_va, buf.fmt) {
+        return DSERR_INVALIDPARAM
+    }
+    if p_written_va != 0 {
+        let _ = guest_wr_u32(p_written_va, required.to_u32())
+    }
+    DS_OK
+}
+
+pub fn dsb_get_volume(st: DSoundAlState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 { return DSERR_INVALIDPARAM }
+    let .Some(buf_id) = resolve_buffer_id(st, this_va, false) else { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.get_view(buf_id) else { return DSERR_INVALIDPARAM }
+    if !buf.is_primary && (buf.flags & DSBCAPS_CTRLVOLUME) == 0 { return DSERR_CONTROLUNAVAIL }
+    let _ = guest_wr_i32(out_va, buf.volume)
+    DS_OK
+}
+
+pub fn dsb_get_pan(st: DSoundAlState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 { return DSERR_INVALIDPARAM }
+    let .Some(buf_id) = resolve_buffer_id(st, this_va, false) else { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.get_view(buf_id) else { return DSERR_INVALIDPARAM }
+    if !buf.is_primary && (buf.flags & DSBCAPS_CTRLPAN) == 0 { return DSERR_CONTROLUNAVAIL }
+    let _ = guest_wr_i32(out_va, buf.pan)
+    DS_OK
+}
+
+pub fn dsb_get_frequency(st: DSoundAlState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 { return DSERR_INVALIDPARAM }
+    let .Some(buf_id) = resolve_buffer_id(st, this_va, false) else { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.get_view(buf_id) else { return DSERR_INVALIDPARAM }
+    let _ = guest_wr_u32(out_va, buf.freq)
+    DS_OK
+}
+
+pub fn dsb_get_status(st: DSoundAlState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 { return DSERR_INVALIDPARAM }
+    let .Some(buf_id) = resolve_buffer_id(st, this_va, false) else { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.get_view(buf_id) else { return DSERR_INVALIDPARAM }
+    let status: u32 = if buf.is_primary { 0u32 } else { DSBSTATUS_LOCSOFTWARE }
+    if buf.playing {
+        status |= DSBSTATUS_PLAYING
+        if buf.looping {
+            status |= DSBSTATUS_LOOPING
+        }
+    }
+    let _ = guest_wr_u32(out_va, status)
+    DS_OK
+}
+
+pub fn dsb_initialize(st: DSoundAlState, this_va: u64, _ds_va: u64, _desc_va: u64) -> i32 {
+    if resolve_buffer_id(st, this_va, false).is_none() {
+        return DSERR_INVALIDPARAM
+    }
+    DSERR_ALREADYINITIALIZED
+}
+
+priv fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    if a_len == 0 || b_len == 0 { return false }
+    a_start < b_start + b_len && b_start < a_start + a_len
+}
+
+priv fn ring_spans_overlap(
+    off_a: u64,
+    len_a: u64,
+    off_b: u64,
+    len_b: u64,
+    cap: u64,
+) -> bool {
+    let a1_len = std.num.min(len_a, cap - off_a)
+    let a2_len = len_a - a1_len
+    let b1_len = std.num.min(len_b, cap - off_b)
+    let b2_len = len_b - b1_len
+    ranges_overlap(off_a, a1_len, off_b, b1_len)
+        || ranges_overlap(off_a, a1_len, 0, b2_len)
+        || ranges_overlap(0, a2_len, off_b, b1_len)
+        || ranges_overlap(0, a2_len, 0, b2_len)
+}
+
+pub fn dsb_lock(
+    mut st: DSoundAlState,
+    this_va: u64,
+    dw_offset: u32,
+    dw_bytes: u32,
+    pp_audio1: u64,
+    p_bytes1: u64,
+    pp_audio2: u64,
+    p_bytes2: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_audio1 != 0 { let _ = guest_wr_u64(pp_audio1, 0) }
+    if p_bytes1 != 0 { let _ = guest_wr_u32(p_bytes1, 0) }
+    if pp_audio2 != 0 { let _ = guest_wr_u64(pp_audio2, 0) }
+    if p_bytes2 != 0 { let _ = guest_wr_u32(p_bytes2, 0) }
+    if pp_audio1 == 0 || p_bytes1 == 0 {
+        return DSERR_INVALIDPARAM
+    }
+    let .Some(buf_id) = resolve_buffer_id(st, this_va, false) else { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.remove(buf_id) else { return DSERR_INVALIDPARAM }
+    if buf.is_primary || buf.ring_id == 0 || buf.buffer_bytes == 0 {
+        st.dsound.buffers.insert(buf_id, move buf)
+        return DSERR_INVALIDCALL
+    }
+    let .Some(ring) = st.dsound.rings.get_cloned(buf.ring_id) else {
+        st.dsound.buffers.insert(buf_id, move buf)
+        return DSERR_BUFFERLOST
+    }
+    let offset = if (dw_flags & DSBLOCK_FROMWRITECURSOR) != 0 {
+        current_write_byte(buf).to_u64()
+    } else {
+        dw_offset.to_u64()
+    }
+    let bytes = if (dw_flags & DSBLOCK_ENTIREBUFFER) != 0 {
+        buf.buffer_bytes
+    } else {
+        dw_bytes.to_u64()
+    }
+    if offset >= buf.buffer_bytes || bytes == 0 || bytes > buf.buffer_bytes {
+        st.dsound.buffers.insert(buf_id, move buf)
+        return DSERR_INVALIDPARAM
+    }
+    let tail = buf.buffer_bytes - offset
+    if bytes > tail && (pp_audio2 == 0 || p_bytes2 == 0) {
+        st.dsound.buffers.insert(buf_id, move buf)
+        return DSERR_INVALIDPARAM
+    }
+    for i in 0..buf.locks.len() {
+        let existing = buf.locks[i]
+        if ring_spans_overlap(offset, bytes, existing.offset.to_u64(), existing.total_bytes.to_u64(), buf.buffer_bytes) {
+            st.dsound.buffers.insert(buf_id, move buf)
+            return DSERR_INVALIDCALL
+        }
+    }
+
+    let bytes1 = std.num.min(bytes, tail).to_u32()
+    let bytes2 = (bytes - bytes1.to_u64()).to_u32()
+    let ptr1 = ring.va + offset
+    let ptr2 = if bytes2 > 0 { ring.va } else { 0u64 }
+
+    buf.locks.push(DsLock {
+        ptr1
+        bytes1
+        ptr2
+        bytes2
+        offset: offset.to_u32()
+        total_bytes: bytes.to_u32()
+    })
+    st.dsound.buffers.insert(buf_id, move buf)
+
+    let _ = guest_wr_u64(pp_audio1, ptr1)
+    let _ = guest_wr_u32(p_bytes1, bytes1)
+    if pp_audio2 != 0 { let _ = guest_wr_u64(pp_audio2, ptr2) }
+    if p_bytes2 != 0 { let _ = guest_wr_u32(p_bytes2, bytes2) }
+    DS_OK
+}
+
+pub fn dsb_unlock(
+    mut st: DSoundAlState,
+    this_va: u64,
+    ptr1: u64,
+    bytes1: u32,
+    ptr2: u64,
+    bytes2: u32,
+) -> i32 {
+    let .Some(buf_id) = resolve_buffer_id(st, this_va, false) else { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.remove(buf_id) else { return DSERR_INVALIDPARAM }
+    let matched = for i in 0..buf.locks.len() {
+        let lk = buf.locks[i]
+        let ok1 = lk.ptr1 == ptr1 && bytes1 <= lk.bytes1
+        let ok2 = if lk.bytes2 == 0 {
+            bytes2 == 0
+        } else {
+            (ptr2 == lk.ptr2 && bytes2 <= lk.bytes2) || (ptr2 == 0 && bytes2 == 0)
+        }
+        if ok1 && ok2 {
+            break (try buf.locks.swap_remove(i)).is_ok()
+        }
+    } else {
+        false
+    }
+    st.dsound.buffers.insert(buf_id, move buf)
+    if matched { DS_OK } else { DSERR_INVALIDPARAM }
+}
+
+pub fn dsb_play(
+    mut st: DSoundAlState,
+    this_va: u64,
+    reserved1: u32,
+    _priority: u32,
+    flags: u32,
+) -> i32 {
+    if reserved1 != 0 { return DSERR_INVALIDPARAM }
+    let .Some(buf_id) = resolve_buffer_id(st, this_va, false) else { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.remove(buf_id) else { return DSERR_INVALIDPARAM }
+    let looping = (flags & DSBPLAY_LOOPING) != 0
+    if buf.is_primary && !looping {
+        st.dsound.buffers.insert(buf_id, move buf)
+        return DSERR_INVALIDPARAM
+    }
+    buf.playing = true
+    buf.looping = looping
+    st.dsound.buffers.insert(buf_id, move buf)
+    DS_OK
+}
+
+pub fn dsb_stop(mut st: DSoundAlState, this_va: u64) -> i32 {
+    let .Some(buf_id) = resolve_buffer_id(st, this_va, false) else { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.remove(buf_id) else { return DSERR_INVALIDPARAM }
+    buf.playing = false
+    buf.looping = false
+    st.dsound.buffers.insert(buf_id, move buf)
+    DS_OK
+}
+
+pub fn dsb_set_current_position(mut st: DSoundAlState, this_va: u64, new_pos: u32) -> i32 {
+    let .Some(buf_id) = resolve_buffer_id(st, this_va, false) else { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.remove(buf_id) else { return DSERR_INVALIDPARAM }
+    if buf.is_primary {
+        st.dsound.buffers.insert(buf_id, move buf)
+        return DSERR_INVALIDCALL
+    }
+    if new_pos.to_u64() >= buf.buffer_bytes {
+        st.dsound.buffers.insert(buf_id, move buf)
+        return DSERR_INVALIDPARAM
+    }
+    let align = buf.fmt.block_align.to_u64()
+    buf.play_cursor_frames = (new_pos.to_u64() / align).to_f64()
+    st.dsound.buffers.insert(buf_id, move buf)
+    DS_OK
+}
+
+pub fn dsb_set_format(mut st: DSoundAlState, this_va: u64, wfx_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(buf_id) = resolve_buffer_id(st, this_va, false) else { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.remove(buf_id) else { return DSERR_INVALIDPARAM }
+    if !buf.is_primary {
+        st.dsound.buffers.insert(buf_id, move buf)
+        return DSERR_INVALIDCALL
+    }
+    let parsed = match read_wave_format(wfx_va) {
+        .Ok(f) => f
+        .Err(hr) => {
+            st.dsound.buffers.insert(buf_id, move buf)
+            return hr
+        }
+    }
+    let dev_id = buf.device_id
+    buf.fmt = parsed
+    buf.freq = parsed.rate
+    buf.original_freq = parsed.rate
+    st.dsound.buffers.insert(buf_id, move buf)
+    if st.dsound.devices.remove(dev_id) is .Some(dev) {
+        dev.primary_fmt = parsed
+        st.dsound.devices.insert(dev_id, move dev)
+    }
+    DS_OK
+}
+
+pub fn dsb_set_volume(mut st: DSoundAlState, this_va: u64, volume: i32) -> i32 {
+    if volume < DSBVOLUME_MIN || volume > DSBVOLUME_MAX {
+        return DSERR_INVALIDPARAM
+    }
+    let .Some(buf_id) = resolve_buffer_id(st, this_va, false) else { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.remove(buf_id) else { return DSERR_INVALIDPARAM }
+    if !buf.is_primary && (buf.flags & DSBCAPS_CTRLVOLUME) == 0 {
+        st.dsound.buffers.insert(buf_id, move buf)
+        return DSERR_CONTROLUNAVAIL
+    }
+    buf.volume = volume
+    st.dsound.buffers.insert(buf_id, move buf)
+    DS_OK
+}
+
+pub fn dsb_set_pan(mut st: DSoundAlState, this_va: u64, pan: i32) -> i32 {
+    if pan < DSBPAN_LEFT || pan > DSBPAN_RIGHT {
+        return DSERR_INVALIDPARAM
+    }
+    let .Some(buf_id) = resolve_buffer_id(st, this_va, false) else { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.remove(buf_id) else { return DSERR_INVALIDPARAM }
+    if !buf.is_primary && (buf.flags & DSBCAPS_CTRLPAN) == 0 {
+        st.dsound.buffers.insert(buf_id, move buf)
+        return DSERR_CONTROLUNAVAIL
+    }
+    buf.pan = pan
+    st.dsound.buffers.insert(buf_id, move buf)
+    DS_OK
+}
+
+pub fn dsb_set_frequency(mut st: DSoundAlState, this_va: u64, freq: u32) -> i32 {
+    let .Some(buf_id) = resolve_buffer_id(st, this_va, false) else { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.remove(buf_id) else { return DSERR_INVALIDPARAM }
+    if buf.is_primary {
+        st.dsound.buffers.insert(buf_id, move buf)
+        return DSERR_CONTROLUNAVAIL
+    }
+    if (buf.flags & DSBCAPS_CTRLFREQUENCY) == 0 {
+        st.dsound.buffers.insert(buf_id, move buf)
+        return DSERR_CONTROLUNAVAIL
+    }
+    if freq == DSBFREQUENCY_ORIGINAL {
+        buf.freq = buf.original_freq
+    } else if freq < DSBFREQUENCY_MIN || freq > DSBFREQUENCY_MAX {
+        st.dsound.buffers.insert(buf_id, move buf)
+        return DSERR_INVALIDPARAM
+    } else {
+        buf.freq = freq
+    }
+    st.dsound.buffers.insert(buf_id, move buf)
+    DS_OK
+}
+
+pub fn dsb_restore(st: DSoundAlState, this_va: u64) -> i32 {
+    if resolve_buffer_id(st, this_va, false).is_none() {
+        return DSERR_INVALIDPARAM
+    }
+    DS_OK
+}
+
+/// Honest `E_NOTIMPL` when `fx_count > 0`; clearing FX (`fx_count == 0`) returns `DS_OK`.
+pub fn dsb_set_fx(st: DSoundAlState, this_va: u64, fx_count: u32, _desc_va: u64, _results_va: u64) -> i32 {
+    if resolve_buffer_id(st, this_va, false).is_none() {
+        return DSERR_INVALIDPARAM
+    }
+    if fx_count == 0 {
+        return DS_OK
+    }
+    E_NOTIMPL
+}
+
+pub fn dsb_acquire_resources(
+    st: DSoundAlState,
+    this_va: u64,
+    _flags: u32,
+    fx_count: u32,
+    _results_va: u64,
+) -> i32 {
+    if resolve_buffer_id(st, this_va, false).is_none() {
+        return DSERR_INVALIDPARAM
+    }
+    if fx_count == 0 { DS_OK } else { E_NOTIMPL }
+}
+
+pub fn dsb_get_object_in_path(
+    st: DSoundAlState,
+    this_va: u64,
+    _guid_obj: u64,
+    _index: u32,
+    _guid_iface: u64,
+    pp_obj: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_obj != 0 {
+        let _ = guest_wr_u64(pp_obj, 0)
+    }
+    if resolve_buffer_id(st, this_va, false).is_none() || pp_obj == 0 {
+        return DSERR_INVALIDPARAM
+    }
+    DSERR_OBJECTNOTFOUND
+}
+
+// ---------------------------------------------------------------------------
+// IDirectSound3DListener (18 slots: 0..=17)
+// ---------------------------------------------------------------------------
+
+priv fn resolve_listener_dev_id(st: DSoundAlState, this_va: u64) -> Option<u64> {
+    let .Some(obj) = st.dsound.com_objects.get_cloned(this_va) else { return .None }
+    if obj.kind != .DirectSound3DListener { return .None }
+    let .Some(buf) = st.dsound.buffers.get_view(obj.id) else { return .None }
+    .Some(buf.device_id)
+}
+
+pub fn ds3dl_get_all_parameters(st: DSoundAlState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(dev_id) = resolve_listener_dev_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    if out_va == 0 || !is_valid_guest_span(out_va, DS3DLISTENER_SIZE) { return DSERR_INVALIDPARAM }
+    let .Some(sz) = guest_rd_offset_u32(out_va, 0) else { return DSERR_INVALIDPARAM }
+    if sz.to_u64() != DS3DLISTENER_SIZE { return DSERR_INVALIDPARAM }
+    let .Some(dev) = st.dsound.devices.get_view(dev_id) else { return DSERR_INVALIDPARAM }
+    let p = dev.listener_imm
+    let _ = guest_wr_vec3(out_va, 4, p.position)
+    let _ = guest_wr_vec3(out_va, 16, p.velocity)
+    let _ = guest_wr_vec3(out_va, 28, p.orient_front)
+    let _ = guest_wr_vec3(out_va, 40, p.orient_top)
+    let _ = guest_wr_offset_f32(out_va, 52, p.distance_factor)
+    let _ = guest_wr_offset_f32(out_va, 56, p.rolloff_factor)
+    let _ = guest_wr_offset_f32(out_va, 60, p.doppler_factor)
+    DS_OK
+}
+
+pub fn ds3dl_get_distance_factor(st: DSoundAlState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(dev_id) = resolve_listener_dev_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    if out_va == 0 { return DSERR_INVALIDPARAM }
+    let .Some(dev) = st.dsound.devices.get_view(dev_id) else { return DSERR_INVALIDPARAM }
+    let _ = guest_wr_f32(out_va, dev.listener_imm.distance_factor)
+    DS_OK
+}
+
+pub fn ds3dl_get_doppler_factor(st: DSoundAlState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(dev_id) = resolve_listener_dev_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    if out_va == 0 { return DSERR_INVALIDPARAM }
+    let .Some(dev) = st.dsound.devices.get_view(dev_id) else { return DSERR_INVALIDPARAM }
+    let _ = guest_wr_f32(out_va, dev.listener_imm.doppler_factor)
+    DS_OK
+}
+
+pub fn ds3dl_get_orientation(
+    st: DSoundAlState,
+    this_va: u64,
+    front_va: u64,
+    top_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(dev_id) = resolve_listener_dev_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    let .Some(dev) = st.dsound.devices.get_view(dev_id) else { return DSERR_INVALIDPARAM }
+    if front_va != 0 { let _ = guest_wr_vec3(front_va, 0, dev.listener_imm.orient_front) }
+    if top_va != 0 { let _ = guest_wr_vec3(top_va, 0, dev.listener_imm.orient_top) }
+    DS_OK
+}
+
+pub fn ds3dl_get_position(st: DSoundAlState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(dev_id) = resolve_listener_dev_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    if out_va == 0 { return DSERR_INVALIDPARAM }
+    let .Some(dev) = st.dsound.devices.get_view(dev_id) else { return DSERR_INVALIDPARAM }
+    let _ = guest_wr_vec3(out_va, 0, dev.listener_imm.position)
+    DS_OK
+}
+
+pub fn ds3dl_get_rolloff_factor(st: DSoundAlState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(dev_id) = resolve_listener_dev_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    if out_va == 0 { return DSERR_INVALIDPARAM }
+    let .Some(dev) = st.dsound.devices.get_view(dev_id) else { return DSERR_INVALIDPARAM }
+    let _ = guest_wr_f32(out_va, dev.listener_imm.rolloff_factor)
+    DS_OK
+}
+
+pub fn ds3dl_get_velocity(st: DSoundAlState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(dev_id) = resolve_listener_dev_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    if out_va == 0 { return DSERR_INVALIDPARAM }
+    let .Some(dev) = st.dsound.devices.get_view(dev_id) else { return DSERR_INVALIDPARAM }
+    let _ = guest_wr_vec3(out_va, 0, dev.listener_imm.velocity)
+    DS_OK
+}
+
+priv fn apply_listener_params(mut dev: DsDevice, next: Ds3dListenerParams, apply: u32) {
+    dev.listener_def = next
+    if apply == DS3D_IMMEDIATE {
+        dev.listener_imm = next
+    }
+}
+
+pub fn ds3dl_set_all_parameters(
+    mut st: DSoundAlState,
+    this_va: u64,
+    in_va: u64,
+    apply: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if apply > DS3D_DEFERRED { return DSERR_INVALIDPARAM }
+    let .Some(dev_id) = resolve_listener_dev_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    if in_va == 0 || !is_valid_guest_span(in_va, DS3DLISTENER_SIZE) { return DSERR_INVALIDPARAM }
+    let .Some(sz) = guest_rd_offset_u32(in_va, 0) else { return DSERR_INVALIDPARAM }
+    if sz.to_u64() != DS3DLISTENER_SIZE { return DSERR_INVALIDPARAM }
+    let .Some(pos) = guest_rd_vec3(in_va, 4) else { return DSERR_INVALIDPARAM }
+    let .Some(vel) = guest_rd_vec3(in_va, 16) else { return DSERR_INVALIDPARAM }
+    let .Some(front) = guest_rd_vec3(in_va, 28) else { return DSERR_INVALIDPARAM }
+    let .Some(top) = guest_rd_vec3(in_va, 40) else { return DSERR_INVALIDPARAM }
+    let .Some(df) = guest_rd_offset_f32(in_va, 52) else { return DSERR_INVALIDPARAM }
+    let .Some(rf) = guest_rd_offset_f32(in_va, 56) else { return DSERR_INVALIDPARAM }
+    let .Some(dp) = guest_rd_offset_f32(in_va, 60) else { return DSERR_INVALIDPARAM }
+    if !pos.is_finite() || !vel.is_finite() || !front.is_finite() || !top.is_finite()
+        || !std.f32.is_finite(df) || df <= 0.0f32
+        || !std.f32.is_finite(rf) || rf < 0.0f32 || rf > DS3D_MAX_ROLLOFF
+        || !std.f32.is_finite(dp) || dp < 0.0f32 || dp > DS3D_MAX_DOPPLER
+    {
+        return DSERR_INVALIDPARAM
+    }
+    let .Some(dev) = st.dsound.devices.remove(dev_id) else { return DSERR_INVALIDPARAM }
+    let next = Ds3dListenerParams {
+        position: pos
+        velocity: vel
+        orient_front: front
+        orient_top: top
+        distance_factor: df
+        rolloff_factor: rf
+        doppler_factor: dp
+    }
+    apply_listener_params(mut dev, next, apply)
+    st.dsound.devices.insert(dev_id, move dev)
+    DS_OK
+}
+
+pub fn ds3dl_set_distance_factor(mut st: DSoundAlState, this_va: u64, factor: f32, apply: u32) -> i32 {
+    if apply > DS3D_DEFERRED || !std.f32.is_finite(factor) || factor <= 0.0f32 { return DSERR_INVALIDPARAM }
+    let .Some(dev_id) = resolve_listener_dev_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    let .Some(dev) = st.dsound.devices.remove(dev_id) else { return DSERR_INVALIDPARAM }
+    dev.listener_def.distance_factor = factor
+    if apply == DS3D_IMMEDIATE { dev.listener_imm.distance_factor = factor }
+    st.dsound.devices.insert(dev_id, move dev)
+    DS_OK
+}
+
+pub fn ds3dl_set_doppler_factor(mut st: DSoundAlState, this_va: u64, factor: f32, apply: u32) -> i32 {
+    if apply > DS3D_DEFERRED || !std.f32.is_finite(factor) || factor < 0.0f32 || factor > DS3D_MAX_DOPPLER {
+        return DSERR_INVALIDPARAM
+    }
+    let .Some(dev_id) = resolve_listener_dev_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    let .Some(dev) = st.dsound.devices.remove(dev_id) else { return DSERR_INVALIDPARAM }
+    dev.listener_def.doppler_factor = factor
+    if apply == DS3D_IMMEDIATE { dev.listener_imm.doppler_factor = factor }
+    st.dsound.devices.insert(dev_id, move dev)
+    DS_OK
+}
+
+pub fn ds3dl_set_orientation(
+    mut st: DSoundAlState,
+    this_va: u64,
+    xf: f32, yf: f32, zf: f32,
+    xt: f32, yt: f32, zt: f32,
+    apply: u32,
+) -> i32 {
+    let front = Vec3.new(xf, yf, zf)
+    let top = Vec3.new(xt, yt, zt)
+    if apply > DS3D_DEFERRED || !front.is_finite() || !top.is_finite() { return DSERR_INVALIDPARAM }
+    if front.length() <= 1.0e-6f32 || top.length() <= 1.0e-6f32 { return DSERR_INVALIDPARAM }
+    let .Some(dev_id) = resolve_listener_dev_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    let .Some(dev) = st.dsound.devices.remove(dev_id) else { return DSERR_INVALIDPARAM }
+    dev.listener_def.orient_front = front
+    dev.listener_def.orient_top = top
+    if apply == DS3D_IMMEDIATE {
+        dev.listener_imm.orient_front = front
+        dev.listener_imm.orient_top = top
+    }
+    st.dsound.devices.insert(dev_id, move dev)
+    DS_OK
+}
+
+pub fn ds3dl_set_position(mut st: DSoundAlState, this_va: u64, x: f32, y: f32, z: f32, apply: u32) -> i32 {
+    let pos = Vec3.new(x, y, z)
+    if apply > DS3D_DEFERRED || !pos.is_finite() { return DSERR_INVALIDPARAM }
+    let .Some(dev_id) = resolve_listener_dev_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    let .Some(dev) = st.dsound.devices.remove(dev_id) else { return DSERR_INVALIDPARAM }
+    dev.listener_def.position = pos
+    if apply == DS3D_IMMEDIATE { dev.listener_imm.position = pos }
+    st.dsound.devices.insert(dev_id, move dev)
+    DS_OK
+}
+
+pub fn ds3dl_set_rolloff_factor(mut st: DSoundAlState, this_va: u64, factor: f32, apply: u32) -> i32 {
+    if apply > DS3D_DEFERRED || !std.f32.is_finite(factor) || factor < 0.0f32 || factor > DS3D_MAX_ROLLOFF {
+        return DSERR_INVALIDPARAM
+    }
+    let .Some(dev_id) = resolve_listener_dev_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    let .Some(dev) = st.dsound.devices.remove(dev_id) else { return DSERR_INVALIDPARAM }
+    dev.listener_def.rolloff_factor = factor
+    if apply == DS3D_IMMEDIATE { dev.listener_imm.rolloff_factor = factor }
+    st.dsound.devices.insert(dev_id, move dev)
+    DS_OK
+}
+
+pub fn ds3dl_set_velocity(mut st: DSoundAlState, this_va: u64, x: f32, y: f32, z: f32, apply: u32) -> i32 {
+    let vel = Vec3.new(x, y, z)
+    if apply > DS3D_DEFERRED || !vel.is_finite() { return DSERR_INVALIDPARAM }
+    let .Some(dev_id) = resolve_listener_dev_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    let .Some(dev) = st.dsound.devices.remove(dev_id) else { return DSERR_INVALIDPARAM }
+    dev.listener_def.velocity = vel
+    if apply == DS3D_IMMEDIATE { dev.listener_imm.velocity = vel }
+    st.dsound.devices.insert(dev_id, move dev)
+    DS_OK
+}
+
+pub fn ds3dl_commit_deferred_settings(mut st: DSoundAlState, this_va: u64) -> i32 {
+    let .Some(dev_id) = resolve_listener_dev_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    if st.dsound.devices.remove(dev_id) is .Some(dev) {
+        dev.listener_imm = dev.listener_def
+        st.dsound.devices.insert(dev_id, move dev)
+    }
+    let n = st.dsound.buffer_ids.len()
+    for i in 0..n {
+        let bid = st.dsound.buffer_ids[i]
+        if st.dsound.buffers.remove(bid) is .Some(buf) {
+            if buf.device_id == dev_id {
+                buf.params3d_imm = buf.params3d_def
+            }
+            st.dsound.buffers.insert(bid, move buf)
+        }
+    }
+    DS_OK
+}
+
+// ---------------------------------------------------------------------------
+// IDirectSound3DBuffer (21 slots: 0..=20)
+// ---------------------------------------------------------------------------
+
+priv fn resolve_3dbuf_id(st: DSoundAlState, this_va: u64) -> Option<u64> {
+    let .Some(obj) = st.dsound.com_objects.get_cloned(this_va) else { return .None }
+    if obj.kind == .DirectSound3DBuffer { .Some(obj.id) } else { .None }
+}
+
+pub fn ds3db_get_all_parameters(st: DSoundAlState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bid) = resolve_3dbuf_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    if out_va == 0 || !is_valid_guest_span(out_va, DS3DBUFFER_SIZE) { return DSERR_INVALIDPARAM }
+    let .Some(sz) = guest_rd_offset_u32(out_va, 0) else { return DSERR_INVALIDPARAM }
+    if sz.to_u64() != DS3DBUFFER_SIZE { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.get_view(bid) else { return DSERR_INVALIDPARAM }
+    let p = buf.params3d_imm
+    let _ = guest_wr_vec3(out_va, 4, p.position)
+    let _ = guest_wr_vec3(out_va, 16, p.velocity)
+    let _ = guest_wr_offset_u32(out_va, 28, p.inside_cone_angle)
+    let _ = guest_wr_offset_u32(out_va, 32, p.outside_cone_angle)
+    let _ = guest_wr_vec3(out_va, 36, p.cone_orientation)
+    let _ = guest_wr_offset_u32(out_va, 48, p.cone_outside_volume.cast_unsigned())
+    let _ = guest_wr_offset_f32(out_va, 52, p.min_distance)
+    let _ = guest_wr_offset_f32(out_va, 56, p.max_distance)
+    let _ = guest_wr_offset_u32(out_va, 60, p.mode)
+    DS_OK
+}
+
+pub fn ds3db_get_cone_angles(
+    st: DSoundAlState,
+    this_va: u64,
+    in_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bid) = resolve_3dbuf_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.get_view(bid) else { return DSERR_INVALIDPARAM }
+    if in_va != 0 { let _ = guest_wr_u32(in_va, buf.params3d_imm.inside_cone_angle) }
+    if out_va != 0 { let _ = guest_wr_u32(out_va, buf.params3d_imm.outside_cone_angle) }
+    DS_OK
+}
+
+pub fn ds3db_get_cone_orientation(st: DSoundAlState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bid) = resolve_3dbuf_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    if out_va == 0 { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.get_view(bid) else { return DSERR_INVALIDPARAM }
+    let _ = guest_wr_vec3(out_va, 0, buf.params3d_imm.cone_orientation)
+    DS_OK
+}
+
+pub fn ds3db_get_cone_outside_volume(st: DSoundAlState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bid) = resolve_3dbuf_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    if out_va == 0 { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.get_view(bid) else { return DSERR_INVALIDPARAM }
+    let _ = guest_wr_i32(out_va, buf.params3d_imm.cone_outside_volume)
+    DS_OK
+}
+
+pub fn ds3db_get_max_distance(st: DSoundAlState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bid) = resolve_3dbuf_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    if out_va == 0 { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.get_view(bid) else { return DSERR_INVALIDPARAM }
+    let _ = guest_wr_f32(out_va, buf.params3d_imm.max_distance)
+    DS_OK
+}
+
+pub fn ds3db_get_min_distance(st: DSoundAlState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bid) = resolve_3dbuf_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    if out_va == 0 { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.get_view(bid) else { return DSERR_INVALIDPARAM }
+    let _ = guest_wr_f32(out_va, buf.params3d_imm.min_distance)
+    DS_OK
+}
+
+pub fn ds3db_get_mode(st: DSoundAlState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bid) = resolve_3dbuf_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    if out_va == 0 { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.get_view(bid) else { return DSERR_INVALIDPARAM }
+    let _ = guest_wr_u32(out_va, buf.params3d_imm.mode)
+    DS_OK
+}
+
+pub fn ds3db_get_position(st: DSoundAlState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bid) = resolve_3dbuf_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    if out_va == 0 { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.get_view(bid) else { return DSERR_INVALIDPARAM }
+    let _ = guest_wr_vec3(out_va, 0, buf.params3d_imm.position)
+    DS_OK
+}
+
+pub fn ds3db_get_velocity(st: DSoundAlState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bid) = resolve_3dbuf_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    if out_va == 0 { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.get_view(bid) else { return DSERR_INVALIDPARAM }
+    let _ = guest_wr_vec3(out_va, 0, buf.params3d_imm.velocity)
+    DS_OK
+}
+
+pub fn ds3db_set_all_parameters(
+    mut st: DSoundAlState,
+    this_va: u64,
+    in_va: u64,
+    apply: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if apply > DS3D_DEFERRED { return DSERR_INVALIDPARAM }
+    let .Some(bid) = resolve_3dbuf_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    if in_va == 0 || !is_valid_guest_span(in_va, DS3DBUFFER_SIZE) { return DSERR_INVALIDPARAM }
+    let .Some(sz) = guest_rd_offset_u32(in_va, 0) else { return DSERR_INVALIDPARAM }
+    if sz.to_u64() != DS3DBUFFER_SIZE { return DSERR_INVALIDPARAM }
+    let .Some(pos) = guest_rd_vec3(in_va, 4) else { return DSERR_INVALIDPARAM }
+    let .Some(vel) = guest_rd_vec3(in_va, 16) else { return DSERR_INVALIDPARAM }
+    let .Some(in_ang) = guest_rd_offset_u32(in_va, 28) else { return DSERR_INVALIDPARAM }
+    let .Some(out_ang) = guest_rd_offset_u32(in_va, 32) else { return DSERR_INVALIDPARAM }
+    let .Some(cone_dir) = guest_rd_vec3(in_va, 36) else { return DSERR_INVALIDPARAM }
+    let .Some(cone_vol_u) = guest_rd_offset_u32(in_va, 48) else { return DSERR_INVALIDPARAM }
+    let .Some(min_d) = guest_rd_offset_f32(in_va, 52) else { return DSERR_INVALIDPARAM }
+    let .Some(max_d) = guest_rd_offset_f32(in_va, 56) else { return DSERR_INVALIDPARAM }
+    let .Some(mode) = guest_rd_offset_u32(in_va, 60) else { return DSERR_INVALIDPARAM }
+    let cone_vol = cone_vol_u.cast_signed()
+    if !pos.is_finite() || !vel.is_finite() || !cone_dir.is_finite()
+        || in_ang > DS3D_MAX_CONE_ANGLE || out_ang > DS3D_MAX_CONE_ANGLE || in_ang > out_ang
+        || cone_vol < DSBVOLUME_MIN || cone_vol > DSBVOLUME_MAX
+        || !std.f32.is_finite(min_d) || min_d <= 0.0f32
+        || !std.f32.is_finite(max_d) || max_d < min_d
+        || mode > DS3DMODE_DISABLE
+    {
+        return DSERR_INVALIDPARAM
+    }
+    let .Some(buf) = st.dsound.buffers.remove(bid) else { return DSERR_INVALIDPARAM }
+    let next = Ds3dBufferParams {
+        position: pos
+        velocity: vel
+        inside_cone_angle: in_ang
+        outside_cone_angle: out_ang
+        cone_orientation: cone_dir
+        cone_outside_volume: cone_vol
+        min_distance: min_d
+        max_distance: max_d
+        mode
+    }
+    buf.params3d_def = next
+    if apply == DS3D_IMMEDIATE { buf.params3d_imm = next }
+    st.dsound.buffers.insert(bid, move buf)
+    DS_OK
+}
+
+pub fn ds3db_set_cone_angles(
+    mut st: DSoundAlState,
+    this_va: u64,
+    inside: u32,
+    outside: u32,
+    apply: u32,
+) -> i32 {
+    if apply > DS3D_DEFERRED || inside > DS3D_MAX_CONE_ANGLE || outside > DS3D_MAX_CONE_ANGLE || inside > outside {
+        return DSERR_INVALIDPARAM
+    }
+    let .Some(bid) = resolve_3dbuf_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.remove(bid) else { return DSERR_INVALIDPARAM }
+    buf.params3d_def.inside_cone_angle = inside
+    buf.params3d_def.outside_cone_angle = outside
+    if apply == DS3D_IMMEDIATE {
+        buf.params3d_imm.inside_cone_angle = inside
+        buf.params3d_imm.outside_cone_angle = outside
+    }
+    st.dsound.buffers.insert(bid, move buf)
+    DS_OK
+}
+
+pub fn ds3db_set_cone_orientation(
+    mut st: DSoundAlState,
+    this_va: u64,
+    x: f32, y: f32, z: f32,
+    apply: u32,
+) -> i32 {
+    let dir = Vec3.new(x, y, z)
+    if apply > DS3D_DEFERRED || !dir.is_finite() { return DSERR_INVALIDPARAM }
+    let .Some(bid) = resolve_3dbuf_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.remove(bid) else { return DSERR_INVALIDPARAM }
+    buf.params3d_def.cone_orientation = dir
+    if apply == DS3D_IMMEDIATE { buf.params3d_imm.cone_orientation = dir }
+    st.dsound.buffers.insert(bid, move buf)
+    DS_OK
+}
+
+pub fn ds3db_set_cone_outside_volume(mut st: DSoundAlState, this_va: u64, vol: i32, apply: u32) -> i32 {
+    if apply > DS3D_DEFERRED || vol < DSBVOLUME_MIN || vol > DSBVOLUME_MAX { return DSERR_INVALIDPARAM }
+    let .Some(bid) = resolve_3dbuf_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.remove(bid) else { return DSERR_INVALIDPARAM }
+    buf.params3d_def.cone_outside_volume = vol
+    if apply == DS3D_IMMEDIATE { buf.params3d_imm.cone_outside_volume = vol }
+    st.dsound.buffers.insert(bid, move buf)
+    DS_OK
+}
+
+pub fn ds3db_set_max_distance(mut st: DSoundAlState, this_va: u64, dist: f32, apply: u32) -> i32 {
+    if apply > DS3D_DEFERRED || !std.f32.is_finite(dist) || dist <= 0.0f32 { return DSERR_INVALIDPARAM }
+    let .Some(bid) = resolve_3dbuf_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.remove(bid) else { return DSERR_INVALIDPARAM }
+    buf.params3d_def.max_distance = dist
+    if apply == DS3D_IMMEDIATE { buf.params3d_imm.max_distance = dist }
+    st.dsound.buffers.insert(bid, move buf)
+    DS_OK
+}
+
+pub fn ds3db_set_min_distance(mut st: DSoundAlState, this_va: u64, dist: f32, apply: u32) -> i32 {
+    if apply > DS3D_DEFERRED || !std.f32.is_finite(dist) || dist <= 0.0f32 { return DSERR_INVALIDPARAM }
+    let .Some(bid) = resolve_3dbuf_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.remove(bid) else { return DSERR_INVALIDPARAM }
+    buf.params3d_def.min_distance = dist
+    if apply == DS3D_IMMEDIATE { buf.params3d_imm.min_distance = dist }
+    st.dsound.buffers.insert(bid, move buf)
+    DS_OK
+}
+
+pub fn ds3db_set_mode(mut st: DSoundAlState, this_va: u64, mode: u32, apply: u32) -> i32 {
+    if apply > DS3D_DEFERRED || mode > DS3DMODE_DISABLE { return DSERR_INVALIDPARAM }
+    let .Some(bid) = resolve_3dbuf_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.remove(bid) else { return DSERR_INVALIDPARAM }
+    buf.params3d_def.mode = mode
+    if apply == DS3D_IMMEDIATE { buf.params3d_imm.mode = mode }
+    st.dsound.buffers.insert(bid, move buf)
+    DS_OK
+}
+
+pub fn ds3db_set_position(mut st: DSoundAlState, this_va: u64, x: f32, y: f32, z: f32, apply: u32) -> i32 {
+    let pos = Vec3.new(x, y, z)
+    if apply > DS3D_DEFERRED || !pos.is_finite() { return DSERR_INVALIDPARAM }
+    let .Some(bid) = resolve_3dbuf_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.remove(bid) else { return DSERR_INVALIDPARAM }
+    buf.params3d_def.position = pos
+    if apply == DS3D_IMMEDIATE { buf.params3d_imm.position = pos }
+    st.dsound.buffers.insert(bid, move buf)
+    DS_OK
+}
+
+pub fn ds3db_set_velocity(mut st: DSoundAlState, this_va: u64, x: f32, y: f32, z: f32, apply: u32) -> i32 {
+    let vel = Vec3.new(x, y, z)
+    if apply > DS3D_DEFERRED || !vel.is_finite() { return DSERR_INVALIDPARAM }
+    let .Some(bid) = resolve_3dbuf_id(st, this_va) else { return DSERR_INVALIDPARAM }
+    let .Some(buf) = st.dsound.buffers.remove(bid) else { return DSERR_INVALIDPARAM }
+    buf.params3d_def.velocity = vel
+    if apply == DS3D_IMMEDIATE { buf.params3d_imm.velocity = vel }
+    st.dsound.buffers.insert(bid, move buf)
+    DS_OK
+}
+
+// ---------------------------------------------------------------------------
+// Software stereo mixer
+// ---------------------------------------------------------------------------
+
+priv fn compute_ds3d_gains(
+    listener: Ds3dListenerParams,
+    bp: Ds3dBufferParams,
+    flags: u32,
+) -> (f32, f32) {
+    let delta = if bp.mode == DS3DMODE_HEADRELATIVE {
+        bp.position
+    } else {
+        bp.position.sub(listener.position)
+    }
+    let dist = delta.length() * listener.distance_factor
+    let min_d = std.f32.max(bp.min_distance, 1.0e-6f32)
+    let max_d = std.f32.max(bp.max_distance, min_d)
+    if (flags & DSBCAPS_MUTE3DATMAXDISTANCE) != 0 && dist > max_d {
+        return (0.0f32, 0.0f32)
+    }
+    let clamped_d = std.f32.clamp(dist, min_d, max_d)
+    let denom = min_d + listener.rolloff_factor * (clamped_d - min_d)
+    let att = if denom > 1.0e-6f32 { std.f32.clamp(min_d / denom, 0.0f32, 1.0f32) } else { 1.0f32 }
+
+    let (pan_l, pan_r) = if dist <= 1.0e-6f32 {
+        (FRAC_1_SQRT_2, FRAC_1_SQRT_2)
+    } else {
+        let front = listener.orient_front.normalize_or(Vec3.new(0.0f32, 0.0f32, 1.0f32))
+        let top = listener.orient_top.normalize_or(Vec3.new(0.0f32, 1.0f32, 0.0f32))
+        let right = top.cross(front).normalize_or(Vec3.new(1.0f32, 0.0f32, 0.0f32))
+        constant_power_stereo(delta.dot(right), delta.dot(front), 0.0f32)
+    }
+    (pan_l * att, pan_r * att)
+}
+
+/// Mix all currently playing secondary buffers belonging to `ds_id` into
+/// interleaved stereo `out_stereo_f32` (`[L0, R0, L1, R1, ...]`), applying
+/// linear resampling, millibel volume, pan (or 3D attenuation/pan), and
+/// looping, while advancing each buffer's play cursor.
+///
+/// `ds_id` accepts either the numeric ID from `dsound_device_id` or the
+/// guest `IDirectSound*` COM pointer returned by `DirectSoundCreate{,8}`.
+/// Returns the number of stereo frames written.
+pub fn render_dsound_frames(
+    mut st: DSoundAlState,
+    ds_id: u64,
+    mut out_stereo_f32: [f32],
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let frames = out_stereo_f32.len() / 2
+    let sample_count = frames * 2
+    for i in 0..sample_count {
+        out_stereo_f32[i] = 0.0f32
+    }
+    if st.destroyed || frames == 0 || ds_id == 0 {
+        return 0
+    }
+    let resolved_id = if st.dsound.devices.contains(ds_id) {
+        ds_id
+    } else {
+        match dsound_device_id(st, ds_id) {
+            .Some(id) => id
+            .None => return 0
+        }
+    }
+    let (mix_rate, listener) = match st.dsound.devices.get_view(resolved_id) {
+        .Some(d) => (d.primary_fmt.rate, d.listener_imm)
+        .None => return 0
+    }
+    let out_rate = if mix_rate == 0 { DEFAULT_SAMPLE_RATE } else { mix_rate }.to_f64()
+
+    let buf_count = st.dsound.buffer_ids.len()
+    for bi in 0..buf_count {
+        let bid = st.dsound.buffer_ids[bi]
+        let .Some(buf) = st.dsound.buffers.remove(bid) else { continue }
+        if !buf.is_primary && buf.device_id == resolved_id && buf.playing && buf.ring_id != 0 {
+            if st.dsound.rings.get_cloned(buf.ring_id) is .Some(ring) {
+                let align = buf.fmt.block_align.to_u64()
+                let total_frames = if align > 0 { buf.buffer_bytes / align } else { 0u64 }
+                if total_frames > 0 && ring.va != 0 {
+                    let total_f64 = total_frames.to_f64()
+                    let step = buf.freq.to_f64() / out_rate
+                    let vol_gain = millibels_to_gain(buf.volume)
+                    let (pan_l, pan_r) = if (buf.flags & DSBCAPS_CTRL3D) != 0 && buf.params3d_imm.mode != DS3DMODE_DISABLE {
+                        compute_ds3d_gains(listener, buf.params3d_imm, buf.flags)
+                    } else {
+                        dsound_pan_gains(buf.pan)
+                    }
+                    let gain_l = vol_gain * pan_l
+                    let gain_r = vol_gain * pan_r
+                    let channels = buf.fmt.channels.to_u64()
+                    let sample_fmt = buf.fmt.sample
+
+                    for f in 0..frames {
+                        if !buf.playing {
+                            break
+                        }
+                        let pos = buf.play_cursor_frames
+                        if !buf.looping && pos >= total_f64 {
+                            buf.playing = false
+                            buf.play_cursor_frames = 0.0f64
+                            break
+                        }
+                        let (sl, sr) = sample_guest_ring_linear(
+                            ring.va,
+                            buf.buffer_bytes,
+                            pos,
+                            total_frames,
+                            channels,
+                            sample_fmt,
+                            buf.looping,
+                        )
+                        let out_idx = f * 2
+                        out_stereo_f32[out_idx] += sl * gain_l
+                        out_stereo_f32[out_idx + 1] += sr * gain_r
+                        let next_pos = pos + step
+                        if buf.looping {
+                            if next_pos >= total_f64 {
+                                let wraps = std.f64.floor(next_pos / total_f64)
+                                next_pos -= wraps * total_f64
+                            }
+                            buf.play_cursor_frames = next_pos
+                        } else if next_pos >= total_f64 {
+                            buf.playing = false
+                            buf.play_cursor_frames = 0.0f64
+                        } else {
+                            buf.play_cursor_frames = next_pos
+                        }
+                    }
+                }
+            }
+        }
+        st.dsound.buffers.insert(bid, move buf)
+    }
+
+    clamp_stereo_output(mut out_stereo_f32, sample_count)
+    frames.to_u32()
+}

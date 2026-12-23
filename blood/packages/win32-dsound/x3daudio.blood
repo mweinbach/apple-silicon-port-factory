@@ -1,0 +1,718 @@
+/// Clean-room MIT/Apache-2.0 X3DAudio 1.7 (`x3daudio1_7.dll`) 3D spatial audio
+/// math implementation derived from the Microsoft Learn X3DAudio specification.
+///
+/// All `x3daudio.h` structures use `#pragma pack(push, 1)`. On Win64 (8-byte
+/// pointers, 4-byte `FLOAT32`/`UINT32`), the exact verified packed sizes are:
+/// - `X3DAUDIO_VECTOR`:              12 bytes
+/// - `X3DAUDIO_DISTANCE_CURVE_POINT`: 8 bytes
+/// - `X3DAUDIO_DISTANCE_CURVE`:      12 bytes (ptr at 0, count at 8)
+/// - `X3DAUDIO_CONE`:                32 bytes
+/// - `X3DAUDIO_LISTENER`:            56 bytes (4 vectors + 1 ptr at 48)
+/// - `X3DAUDIO_EMITTER`:            128 bytes (7 ptrs + 4 vectors + 6 scalars)
+/// - `X3DAUDIO_DSP_SETTINGS`:        56 bytes (2 ptrs + 10 32-bit fields)
+/// - `X3DAUDIO_HANDLE`:              20 bytes (opaque byte array)
+///
+/// Every guest-memory read and write routes through unaligned-safe
+/// `port_guest_mem` helpers.
+namespace win32_dsound
+
+/// Size in bytes of an opaque `X3DAUDIO_HANDLE`.
+pub const X3DAUDIO_HANDLE_BYTESIZE: u64 = 20
+
+/// Standard default speed of sound in meters/second (20 C dry air).
+pub const X3DAUDIO_SPEED_OF_SOUND: f32 = 343.5f32
+/// X3DAudio `PI` constant.
+pub const X3DAUDIO_PI: f32 = 3.141_592_7f32
+/// X3DAudio `2 * PI` constant (also marks an LFE channel in `pChannelAzimuths`).
+pub const X3DAUDIO_2PI: f32 = 6.283_185_5f32
+
+// Calculation request flags (`X3DAudioCalculate`).
+pub const X3DAUDIO_CALCULATE_MATRIX: u32 = 0x0000_0001
+pub const X3DAUDIO_CALCULATE_DELAY: u32 = 0x0000_0002
+pub const X3DAUDIO_CALCULATE_LPF_DIRECT: u32 = 0x0000_0004
+pub const X3DAUDIO_CALCULATE_LPF_REVERB: u32 = 0x0000_0008
+pub const X3DAUDIO_CALCULATE_REVERB: u32 = 0x0000_0010
+pub const X3DAUDIO_CALCULATE_DOPPLER: u32 = 0x0000_0020
+pub const X3DAUDIO_CALCULATE_EMITTER_ANGLE: u32 = 0x0000_0040
+pub const X3DAUDIO_CALCULATE_ZEROCENTER: u32 = 0x0001_0000
+pub const X3DAUDIO_CALCULATE_REDIRECT_TO_LFE: u32 = 0x0002_0000
+
+// Speaker channel bitmask constants (`ksmedia.h`).
+pub const SPEAKER_FRONT_LEFT: u32 = 0x0000_0001
+pub const SPEAKER_FRONT_RIGHT: u32 = 0x0000_0002
+pub const SPEAKER_FRONT_CENTER: u32 = 0x0000_0004
+pub const SPEAKER_LOW_FREQUENCY: u32 = 0x0000_0008
+pub const SPEAKER_BACK_LEFT: u32 = 0x0000_0010
+pub const SPEAKER_BACK_RIGHT: u32 = 0x0000_0020
+pub const SPEAKER_FRONT_LEFT_OF_CENTER: u32 = 0x0000_0040
+pub const SPEAKER_FRONT_RIGHT_OF_CENTER: u32 = 0x0000_0080
+pub const SPEAKER_BACK_CENTER: u32 = 0x0000_0100
+pub const SPEAKER_SIDE_LEFT: u32 = 0x0000_0200
+pub const SPEAKER_SIDE_RIGHT: u32 = 0x0000_0400
+
+pub const SPEAKER_MONO: u32 = SPEAKER_FRONT_CENTER
+pub const SPEAKER_STEREO: u32 = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT
+pub const SPEAKER_QUAD: u32 = 0x0000_0033
+pub const SPEAKER_5POINT1: u32 = 0x0000_003F
+pub const SPEAKER_5POINT1_SURROUND: u32 = 0x0000_060F
+pub const SPEAKER_7POINT1: u32 = 0x0000_00FF
+pub const SPEAKER_7POINT1_SURROUND: u32 = 0x0000_063F
+
+// Verified Win64 `#pragma pack(push, 1)` sizes and field offsets.
+pub const X3D_VECTOR_SIZE: u64 = 12
+pub const X3D_CURVE_POINT_SIZE: u64 = 8
+pub const X3D_CURVE_OFF_POINTS: u64 = 0
+pub const X3D_CURVE_OFF_COUNT: u64 = 8
+pub const X3D_CURVE_SIZE: u64 = 12
+
+pub const X3D_CONE_OFF_INNER_ANGLE: u64 = 0
+pub const X3D_CONE_OFF_OUTER_ANGLE: u64 = 4
+pub const X3D_CONE_OFF_INNER_VOLUME: u64 = 8
+pub const X3D_CONE_OFF_OUTER_VOLUME: u64 = 12
+pub const X3D_CONE_OFF_INNER_LPF: u64 = 16
+pub const X3D_CONE_OFF_OUTER_LPF: u64 = 20
+pub const X3D_CONE_OFF_INNER_REVERB: u64 = 24
+pub const X3D_CONE_OFF_OUTER_REVERB: u64 = 28
+pub const X3D_CONE_SIZE: u64 = 32
+
+pub const X3D_LISTENER_OFF_ORIENT_FRONT: u64 = 0
+pub const X3D_LISTENER_OFF_ORIENT_TOP: u64 = 12
+pub const X3D_LISTENER_OFF_POSITION: u64 = 24
+pub const X3D_LISTENER_OFF_VELOCITY: u64 = 36
+pub const X3D_LISTENER_OFF_CONE: u64 = 48
+pub const X3D_LISTENER_SIZE: u64 = 56
+
+pub const X3D_EMITTER_OFF_CONE: u64 = 0
+pub const X3D_EMITTER_OFF_ORIENT_FRONT: u64 = 8
+pub const X3D_EMITTER_OFF_ORIENT_TOP: u64 = 20
+pub const X3D_EMITTER_OFF_POSITION: u64 = 32
+pub const X3D_EMITTER_OFF_VELOCITY: u64 = 44
+pub const X3D_EMITTER_OFF_INNER_RADIUS: u64 = 56
+pub const X3D_EMITTER_OFF_INNER_RADIUS_ANGLE: u64 = 60
+pub const X3D_EMITTER_OFF_CHANNEL_COUNT: u64 = 64
+pub const X3D_EMITTER_OFF_CHANNEL_RADIUS: u64 = 68
+pub const X3D_EMITTER_OFF_CHANNEL_AZIMUTHS: u64 = 72
+pub const X3D_EMITTER_OFF_VOLUME_CURVE: u64 = 80
+pub const X3D_EMITTER_OFF_LFE_CURVE: u64 = 88
+pub const X3D_EMITTER_OFF_LPF_DIRECT_CURVE: u64 = 96
+pub const X3D_EMITTER_OFF_LPF_REVERB_CURVE: u64 = 104
+pub const X3D_EMITTER_OFF_REVERB_CURVE: u64 = 112
+pub const X3D_EMITTER_OFF_CURVE_DISTANCE_SCALER: u64 = 120
+pub const X3D_EMITTER_OFF_DOPPLER_SCALER: u64 = 124
+pub const X3D_EMITTER_SIZE: u64 = 128
+
+pub const X3D_DSP_OFF_MATRIX: u64 = 0
+pub const X3D_DSP_OFF_DELAY_TIMES: u64 = 8
+pub const X3D_DSP_OFF_SRC_CHANNELS: u64 = 16
+pub const X3D_DSP_OFF_DST_CHANNELS: u64 = 20
+pub const X3D_DSP_OFF_LPF_DIRECT: u64 = 24
+pub const X3D_DSP_OFF_LPF_REVERB: u64 = 28
+pub const X3D_DSP_OFF_REVERB_LEVEL: u64 = 32
+pub const X3D_DSP_OFF_DOPPLER_FACTOR: u64 = 36
+pub const X3D_DSP_OFF_EMITTER_ANGLE: u64 = 40
+pub const X3D_DSP_OFF_EMITTER_DISTANCE: u64 = 44
+pub const X3D_DSP_OFF_EMITTER_VEL: u64 = 48
+pub const X3D_DSP_OFF_LISTENER_VEL: u64 = 52
+pub const X3D_DSP_SETTINGS_SIZE: u64 = 56
+
+priv const X3D_HANDLE_MAGIC: u32 = 0x3744_3358 // "X3D7"
+priv const X3D_MAX_CURVE_POINTS: u64 = 4096
+priv const X3D_MAX_CHANNELS: u64 = 32
+priv const X3D_MIN_DOPPLER: f32 = 1.0f32 / 1024.0f32
+priv const X3D_MAX_DOPPLER: f32 = 1024.0f32
+priv const X3D_DEFAULT_LPF_DIRECT: f32 = 1.0f32
+priv const X3D_DEFAULT_LPF_REVERB: f32 = 0.75f32
+priv const X3D_HEAD_WIDTH_METERS: f32 = 0.215f32
+
+@derive(Copy, Show)
+priv struct X3dHandle {
+    speaker_mask: u32
+    speed_of_sound: f32
+    channel_count: u32
+    lfe_index: i32
+}
+
+@derive(Copy, Show)
+priv struct X3dConeEval {
+    volume: f32
+    lpf: f32
+    reverb: f32
+}
+
+// Note: `X3dListener` is 56 bytes (`<= 64`).
+@derive(Copy, Show)
+priv struct X3dListener {
+    orient_front: Vec3
+    orient_top: Vec3
+    position: Vec3
+    velocity: Vec3
+    cone_va: u64
+}
+
+// Note: `X3dEmitter` is 128 bytes (`> 64`), so `Copy` is intentionally omitted.
+@derive(Show)
+priv struct X3dEmitter {
+    cone_va: u64
+    orient_front: Vec3
+    orient_top: Vec3
+    position: Vec3
+    velocity: Vec3
+    inner_radius: f32
+    inner_radius_angle: f32
+    channel_count: u32
+    channel_radius: f32
+    channel_azimuths_va: u64
+    volume_curve_va: u64
+    lfe_curve_va: u64
+    lpf_direct_curve_va: u64
+    lpf_reverb_curve_va: u64
+    reverb_curve_va: u64
+    curve_distance_scaler: f32
+    doppler_scaler: f32
+}
+
+@derive(Copy, Show)
+priv struct SpeakerSlot {
+    channel_index: u64
+    azimuth: f32
+}
+
+/// Initialize the 20-byte opaque `X3DAUDIO_HANDLE` at `instance_va`.
+///
+/// Returns `S_OK` on success, `E_POINTER` when `instance_va` is null, or
+/// `E_INVALIDARG` when `speaker_channel_mask == 0` or `speed_of_sound` is
+/// non-finite / non-positive.
+pub fn x3daudio_initialize(
+    speaker_channel_mask: u32,
+    speed_of_sound: f32,
+    instance_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(instance_va, X3DAUDIO_HANDLE_BYTESIZE) || instance_va == 0 {
+        return E_POINTER
+    }
+    if speaker_channel_mask == 0 || !std.f32.is_finite(speed_of_sound) || speed_of_sound <= 0.0f32 {
+        return E_INVALIDARG
+    }
+    let count: u32 = 0
+    let lfe_index: i32 = -1
+    for bit in 0u32..32u32 {
+        let mask_bit = 1u32 << bit
+        if (speaker_channel_mask & mask_bit) != 0 {
+            if mask_bit == SPEAKER_LOW_FREQUENCY {
+                lfe_index = count.cast_signed()
+            }
+            count += 1
+        }
+    }
+    let _ = guest_wr_offset_u32(instance_va, 0, X3D_HANDLE_MAGIC)
+    let _ = guest_wr_offset_u32(instance_va, 4, speaker_channel_mask)
+    let _ = guest_wr_offset_f32(instance_va, 8, speed_of_sound)
+    let _ = guest_wr_offset_u32(instance_va, 12, count)
+    let _ = guest_wr_offset_u32(instance_va, 16, lfe_index.cast_unsigned())
+    S_OK
+}
+
+priv fn read_x3d_handle(instance_va: u64) -> Option<X3dHandle> needs { port_guest_mem.GuestMemSys } {
+    if instance_va == 0 || !is_valid_guest_span(instance_va, X3DAUDIO_HANDLE_BYTESIZE) {
+        return .None
+    }
+    let .Some(magic) = guest_rd_offset_u32(instance_va, 0) else { return .None }
+    if magic != X3D_HANDLE_MAGIC {
+        return .Some(X3dHandle {
+            speaker_mask: SPEAKER_STEREO
+            speed_of_sound: X3DAUDIO_SPEED_OF_SOUND
+            channel_count: 2
+            lfe_index: -1
+        })
+    }
+    let .Some(mask) = guest_rd_offset_u32(instance_va, 4) else { return .None }
+    let .Some(speed) = guest_rd_offset_f32(instance_va, 8) else { return .None }
+    let .Some(count) = guest_rd_offset_u32(instance_va, 12) else { return .None }
+    let .Some(lfe_raw) = guest_rd_offset_u32(instance_va, 16) else { return .None }
+    let eff_speed = if std.f32.is_finite(speed) && speed > 0.0f32 { speed } else { X3DAUDIO_SPEED_OF_SOUND }
+    let eff_count = if count == 0 { 1u32 } else { count }
+    .Some(X3dHandle {
+        speaker_mask: mask
+        speed_of_sound: eff_speed
+        channel_count: eff_count
+        lfe_index: lfe_raw.cast_signed()
+    })
+}
+
+priv fn read_x3d_listener(va: u64) -> Option<X3dListener> needs { port_guest_mem.GuestMemSys } {
+    if va == 0 || !is_valid_guest_span(va, X3D_LISTENER_SIZE) {
+        return .None
+    }
+    let .Some(front) = guest_rd_vec3(va, X3D_LISTENER_OFF_ORIENT_FRONT) else { return .None }
+    let .Some(top) = guest_rd_vec3(va, X3D_LISTENER_OFF_ORIENT_TOP) else { return .None }
+    let .Some(pos) = guest_rd_vec3(va, X3D_LISTENER_OFF_POSITION) else { return .None }
+    let .Some(vel) = guest_rd_vec3(va, X3D_LISTENER_OFF_VELOCITY) else { return .None }
+    let .Some(cone_va) = guest_rd_offset_u64(va, X3D_LISTENER_OFF_CONE) else { return .None }
+    .Some(X3dListener {
+        orient_front: front.sanitize()
+        orient_top: top.sanitize()
+        position: pos.sanitize()
+        velocity: vel.sanitize()
+        cone_va
+    })
+}
+
+priv fn read_x3d_emitter(va: u64) -> Option<X3dEmitter> needs { port_guest_mem.GuestMemSys } {
+    if va == 0 || !is_valid_guest_span(va, X3D_EMITTER_SIZE) {
+        return .None
+    }
+    let .Some(cone_va) = guest_rd_offset_u64(va, X3D_EMITTER_OFF_CONE) else { return .None }
+    let .Some(front) = guest_rd_vec3(va, X3D_EMITTER_OFF_ORIENT_FRONT) else { return .None }
+    let .Some(top) = guest_rd_vec3(va, X3D_EMITTER_OFF_ORIENT_TOP) else { return .None }
+    let .Some(pos) = guest_rd_vec3(va, X3D_EMITTER_OFF_POSITION) else { return .None }
+    let .Some(vel) = guest_rd_vec3(va, X3D_EMITTER_OFF_VELOCITY) else { return .None }
+    let .Some(inner_radius) = guest_rd_offset_f32(va, X3D_EMITTER_OFF_INNER_RADIUS) else { return .None }
+    let .Some(inner_angle) = guest_rd_offset_f32(va, X3D_EMITTER_OFF_INNER_RADIUS_ANGLE) else { return .None }
+    let .Some(channel_count) = guest_rd_offset_u32(va, X3D_EMITTER_OFF_CHANNEL_COUNT) else { return .None }
+    let .Some(channel_radius) = guest_rd_offset_f32(va, X3D_EMITTER_OFF_CHANNEL_RADIUS) else { return .None }
+    let .Some(azimuths_va) = guest_rd_offset_u64(va, X3D_EMITTER_OFF_CHANNEL_AZIMUTHS) else { return .None }
+    let .Some(vol_va) = guest_rd_offset_u64(va, X3D_EMITTER_OFF_VOLUME_CURVE) else { return .None }
+    let .Some(lfe_va) = guest_rd_offset_u64(va, X3D_EMITTER_OFF_LFE_CURVE) else { return .None }
+    let .Some(lpf_d_va) = guest_rd_offset_u64(va, X3D_EMITTER_OFF_LPF_DIRECT_CURVE) else { return .None }
+    let .Some(lpf_r_va) = guest_rd_offset_u64(va, X3D_EMITTER_OFF_LPF_REVERB_CURVE) else { return .None }
+    let .Some(rev_va) = guest_rd_offset_u64(va, X3D_EMITTER_OFF_REVERB_CURVE) else { return .None }
+    let .Some(dist_scaler) = guest_rd_offset_f32(va, X3D_EMITTER_OFF_CURVE_DISTANCE_SCALER) else { return .None }
+    let .Some(doppler_scaler) = guest_rd_offset_f32(va, X3D_EMITTER_OFF_DOPPLER_SCALER) else { return .None }
+    .Some(X3dEmitter {
+        cone_va
+        orient_front: front.sanitize()
+        orient_top: top.sanitize()
+        position: pos.sanitize()
+        velocity: vel.sanitize()
+        inner_radius: sanitize_f32(inner_radius, 0.0f32)
+        inner_radius_angle: sanitize_f32(inner_angle, 0.0f32)
+        channel_count
+        channel_radius: sanitize_f32(channel_radius, 0.0f32)
+        channel_azimuths_va: azimuths_va
+        volume_curve_va: vol_va
+        lfe_curve_va: lfe_va
+        lpf_direct_curve_va: lpf_d_va
+        lpf_reverb_curve_va: lpf_r_va
+        reverb_curve_va: rev_va
+        curve_distance_scaler: sanitize_f32(dist_scaler, 1.0f32)
+        doppler_scaler: sanitize_f32(doppler_scaler, 1.0f32)
+    })
+}
+
+priv fn eval_x3d_curve(curve_va: u64, dist: f32) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    if curve_va == 0 || !is_valid_guest_span(curve_va, X3D_CURVE_SIZE) {
+        return .None
+    }
+    let .Some(points_va) = guest_rd_offset_u64(curve_va, X3D_CURVE_OFF_POINTS) else { return .None }
+    let .Some(raw_count) = guest_rd_offset_u32(curve_va, X3D_CURVE_OFF_COUNT) else { return .None }
+    if points_va == 0 || raw_count == 0 {
+        return .None
+    }
+    let count = std.num.min(raw_count.to_u64(), X3D_MAX_CURVE_POINTS)
+    let .Some(span_bytes) = checked_mul64(count, X3D_CURVE_POINT_SIZE) else { return .None }
+    if !is_valid_guest_span(points_va, span_bytes) {
+        return .None
+    }
+    let .Some(d0_raw) = guest_rd_offset_f32(points_va, 0) else { return .None }
+    let .Some(v0_raw) = guest_rd_offset_f32(points_va, 4) else { return .None }
+    let prev_d = sanitize_f32(d0_raw, 0.0f32)
+    let prev_v = sanitize_f32(v0_raw, 0.0f32)
+    if count == 1 || dist <= prev_d {
+        return .Some(prev_v)
+    }
+    for i in 1..count {
+        let pt_off = i * X3D_CURVE_POINT_SIZE
+        let .Some(di_raw) = guest_rd_offset_f32(points_va, pt_off) else { return .Some(prev_v) }
+        let .Some(vi_raw) = guest_rd_offset_f32(points_va, pt_off + 4) else { return .Some(prev_v) }
+        let cur_d = sanitize_f32(di_raw, prev_d)
+        let cur_v = sanitize_f32(vi_raw, prev_v)
+        if dist <= cur_d {
+            let delta_d = cur_d - prev_d
+            if delta_d <= 1.0e-6f32 {
+                return .Some(cur_v)
+            }
+            let t = std.f32.clamp((dist - prev_d) / delta_d, 0.0f32, 1.0f32)
+            return .Some(sanitize_f32(prev_v + (cur_v - prev_v) * t, cur_v))
+        }
+        prev_d = cur_d
+        prev_v = cur_v
+    }
+    .Some(prev_v)
+}
+
+priv fn eval_x3d_cone(cone_va: u64, angle: f32) -> X3dConeEval needs { port_guest_mem.GuestMemSys } {
+    let neutral = X3dConeEval { volume: 1.0f32, lpf: 1.0f32, reverb: 1.0f32 }
+    if cone_va == 0 || !is_valid_guest_span(cone_va, X3D_CONE_SIZE) {
+        return neutral
+    }
+    let .Some(ia) = guest_rd_offset_f32(cone_va, X3D_CONE_OFF_INNER_ANGLE) else { return neutral }
+    let .Some(oa) = guest_rd_offset_f32(cone_va, X3D_CONE_OFF_OUTER_ANGLE) else { return neutral }
+    let .Some(iv) = guest_rd_offset_f32(cone_va, X3D_CONE_OFF_INNER_VOLUME) else { return neutral }
+    let .Some(ov) = guest_rd_offset_f32(cone_va, X3D_CONE_OFF_OUTER_VOLUME) else { return neutral }
+    let .Some(il) = guest_rd_offset_f32(cone_va, X3D_CONE_OFF_INNER_LPF) else { return neutral }
+    let .Some(ol) = guest_rd_offset_f32(cone_va, X3D_CONE_OFF_OUTER_LPF) else { return neutral }
+    let .Some(ir) = guest_rd_offset_f32(cone_va, X3D_CONE_OFF_INNER_REVERB) else { return neutral }
+    let .Some(orv) = guest_rd_offset_f32(cone_va, X3D_CONE_OFF_OUTER_REVERB) else { return neutral }
+
+    let inner_half = std.f32.clamp(sanitize_f32(ia, X3DAUDIO_2PI) * 0.5f32, 0.0f32, std.f32.PI)
+    let outer_half = std.f32.clamp(sanitize_f32(oa, X3DAUDIO_2PI) * 0.5f32, inner_half, std.f32.PI)
+    let in_v = sanitize_f32(iv, 1.0f32)
+    let out_v = sanitize_f32(ov, 1.0f32)
+    let in_l = sanitize_f32(il, 1.0f32)
+    let out_l = sanitize_f32(ol, 1.0f32)
+    let in_r = sanitize_f32(ir, 1.0f32)
+    let out_r = sanitize_f32(orv, 1.0f32)
+
+    if angle <= inner_half {
+        return X3dConeEval { volume: in_v, lpf: in_l, reverb: in_r }
+    }
+    if angle >= outer_half {
+        return X3dConeEval { volume: out_v, lpf: out_l, reverb: out_r }
+    }
+    let span = outer_half - inner_half
+    if span <= 1.0e-6f32 {
+        return X3dConeEval { volume: out_v, lpf: out_l, reverb: out_r }
+    }
+    let t = std.f32.clamp((angle - inner_half) / span, 0.0f32, 1.0f32)
+    X3dConeEval {
+        volume: in_v + (out_v - in_v) * t
+        lpf: in_l + (out_l - in_l) * t
+        reverb: in_r + (out_r - in_r) * t
+    }
+}
+
+/// Clockwise azimuth in `[0, 2*PI)` from `+Z` front for standard horizontal speakers.
+priv fn standard_speaker_azimuth(mask_bit: u32) -> Option<f32> {
+    match mask_bit {
+        0x0000_0004 => .Some(0.0f32)                        // FRONT_CENTER
+        0x0000_0080 => .Some(std.f32.PI * 0.125f32)         // FRONT_RIGHT_OF_CENTER
+        0x0000_0002 => .Some(FRAC_PI_4)                     // FRONT_RIGHT
+        0x0000_0400 => .Some(std.f32.HALF_PI)               // SIDE_RIGHT
+        0x0000_0020 => .Some(FRAC_PI_4 * 3.0f32)            // BACK_RIGHT
+        0x0000_0100 => .Some(std.f32.PI)                    // BACK_CENTER
+        0x0000_0010 => .Some(FRAC_PI_4 * 5.0f32)            // BACK_LEFT
+        0x0000_0200 => .Some(std.f32.HALF_PI * 3.0f32)      // SIDE_LEFT
+        0x0000_0001 => .Some(FRAC_PI_4 * 7.0f32)            // FRONT_LEFT
+        0x0000_0040 => .Some(std.f32.PI * 1.875f32)         // FRONT_LEFT_OF_CENTER
+        _ => .None
+    }
+}
+
+priv fn collect_sorted_speakers(
+    speaker_mask: u32,
+    dst_ch: u64,
+    zero_center: bool,
+) -> Vec<SpeakerSlot> {
+    let slots: Vec<SpeakerSlot> = Vec.with_capacity(dst_ch)
+    let ch_idx: u64 = 0
+    for bit in 0u32..32u32 {
+        let mask_bit = 1u32 << bit
+        if (speaker_mask & mask_bit) == 0 {
+            continue
+        }
+        if ch_idx >= dst_ch {
+            break
+        }
+        if mask_bit != SPEAKER_LOW_FREQUENCY {
+            if !(zero_center && mask_bit == SPEAKER_FRONT_CENTER) {
+                if standard_speaker_azimuth(mask_bit) is .Some(az) {
+                    slots.push(SpeakerSlot { channel_index: ch_idx, azimuth: az })
+                }
+            }
+        }
+        ch_idx += 1
+    }
+    // Insertion sort by ascending clockwise azimuth (at most 10 entries).
+    let n = slots.len()
+    for i in 1..n {
+        let key = slots[i]
+        let j = i
+        while j > 0 && slots[j - 1].azimuth > key.azimuth {
+            slots[j] = slots[j - 1]
+            j -= 1
+        }
+        slots[j] = key
+    }
+    slots
+}
+
+priv fn pan_to_speakers(
+    lx: f32,
+    lz: f32,
+    omni_blend: f32,
+    speakers: [SpeakerSlot],
+    dst_ch: u64,
+    mut gains: [f32],
+) {
+    for i in 0..dst_ch {
+        gains[i] = 0.0f32
+    }
+    if dst_ch == 0 {
+        return
+    }
+    if dst_ch == 1 {
+        gains[0] = 1.0f32
+        return
+    }
+    if dst_ch == 2 {
+        let (gl, gr) = constant_power_stereo(lx, lz, omni_blend)
+        gains[0] = gl
+        gains[1] = gr
+        return
+    }
+    let count = speakers.len()
+    if count == 0 {
+        return
+    }
+    if count == 1 {
+        gains[speakers[0].channel_index] = 1.0f32
+        return
+    }
+    let raw_az = std.f32.atan2(lx, lz)
+    let az = if raw_az < 0.0f32 { raw_az + std.f32.TAU } else { raw_az }
+    let lo_idx = count - 1
+    let hi_idx: u64 = 0
+    for i in 0..count {
+        if speakers[i].azimuth > az {
+            hi_idx = i
+            lo_idx = if i == 0 { count - 1 } else { i - 1 }
+            break
+        }
+    }
+    let lo = speakers[lo_idx]
+    let hi = speakers[hi_idx]
+    let span = hi.azimuth - lo.azimuth
+    let span_wrapped = if span <= 0.0f32 { span + std.f32.TAU } else { span }
+    let rel = az - lo.azimuth
+    let rel_wrapped = if rel < 0.0f32 { rel + std.f32.TAU } else { rel }
+    let frac = if span_wrapped > 1.0e-6f32 {
+        std.f32.clamp(rel_wrapped / span_wrapped, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let theta = frac * std.f32.HALF_PI
+    let (g_hi, g_lo) = std.f32.sin_cos(theta)
+    gains[lo.channel_index] = g_lo
+    gains[hi.channel_index] = g_hi
+
+    let ob = std.f32.clamp(sanitize_f32(omni_blend, 0.0f32), 0.0f32, 1.0f32)
+    if ob > 0.0f32 {
+        let omni_level = 1.0f32 / std.f32.sqrt(count.to_f32())
+        for i in 0..count {
+            let idx = speakers[i].channel_index
+            gains[idx] = gains[idx] + (omni_level - gains[idx]) * ob
+        }
+    }
+}
+
+/// Default inverse-square attenuation outside `norm_dist == 1.0`, unity within.
+priv fn default_volume_rolloff(norm_dist: f32) -> f32 {
+    if !std.f32.is_finite(norm_dist) || norm_dist <= 1.0f32 {
+        return 1.0f32
+    }
+    let denom = norm_dist * norm_dist
+    if !std.f32.is_finite(denom) || denom <= 0.0f32 {
+        return 0.0f32
+    }
+    sanitize_f32(1.0f32 / denom, 0.0f32)
+}
+
+/// Default linear falloff from `1.0` at distance `0.0` to `0.0` at distance `1.0`.
+priv fn default_linear_falloff(norm_dist: f32) -> f32 {
+    if !std.f32.is_finite(norm_dist) || norm_dist <= 0.0f32 {
+        return 1.0f32
+    }
+    if norm_dist >= 1.0f32 {
+        return 0.0f32
+    }
+    1.0f32 - norm_dist
+}
+
+/// Compute 3D DSP parameters according to `flags` and write them into `dsp_va`.
+pub fn x3daudio_calculate(
+    instance_va: u64,
+    listener_va: u64,
+    emitter_va: u64,
+    flags: u32,
+    dsp_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if dsp_va == 0 || !is_valid_guest_span(dsp_va, X3D_DSP_SETTINGS_SIZE) {
+        return
+    }
+    let .Some(handle) = read_x3d_handle(instance_va) else { return }
+    let .Some(listener) = read_x3d_listener(listener_va) else { return }
+    let .Some(emitter) = read_x3d_emitter(emitter_va) else { return }
+
+    let .Some(matrix_va) = guest_rd_offset_u64(dsp_va, X3D_DSP_OFF_MATRIX) else { return }
+    let .Some(delay_va) = guest_rd_offset_u64(dsp_va, X3D_DSP_OFF_DELAY_TIMES) else { return }
+    let .Some(src_ch_raw) = guest_rd_offset_u32(dsp_va, X3D_DSP_OFF_SRC_CHANNELS) else { return }
+    let .Some(dst_ch_raw) = guest_rd_offset_u32(dsp_va, X3D_DSP_OFF_DST_CHANNELS) else { return }
+
+    // Left-handed listener orthonormal basis (+X right, +Y up, +Z forward).
+    let l_front = listener.orient_front.normalize_or(Vec3.new(0.0f32, 0.0f32, 1.0f32))
+    let l_top_raw = listener.orient_top.normalize_or(Vec3.new(0.0f32, 1.0f32, 0.0f32))
+    let l_right = l_top_raw.cross(l_front).normalize_or(Vec3.new(1.0f32, 0.0f32, 0.0f32))
+
+    // Left-handed emitter orthonormal basis for multi-channel virtual ring offsets.
+    let e_front = emitter.orient_front.normalize_or(Vec3.new(0.0f32, 0.0f32, 1.0f32))
+    let e_top_raw = emitter.orient_top.normalize_or(Vec3.new(0.0f32, 1.0f32, 0.0f32))
+    let e_right = e_top_raw.cross(e_front).normalize_or(Vec3.new(1.0f32, 0.0f32, 0.0f32))
+
+    let delta = emitter.position.sub(listener.position)
+    let dist = delta.length()
+    let _ = guest_wr_offset_f32(dsp_va, X3D_DSP_OFF_EMITTER_DISTANCE, dist)
+
+    let dir_l_to_e = if dist > 1.0e-6f32 {
+        delta.scale(1.0f32 / dist).sanitize()
+    } else {
+        Vec3.new(0.0f32, 0.0f32, 0.0f32)
+    }
+
+    let emitter_angle = if dist > 1.0e-6f32 {
+        let e_to_l = dir_l_to_e.scale(-1.0f32)
+        std.f32.acos(std.f32.clamp(e_front.dot(e_to_l), -1.0f32, 1.0f32))
+    } else {
+        0.0f32
+    }
+    let listener_angle = if dist > 1.0e-6f32 {
+        std.f32.acos(std.f32.clamp(l_front.dot(dir_l_to_e), -1.0f32, 1.0f32))
+    } else {
+        0.0f32
+    }
+
+    if (flags & X3DAUDIO_CALCULATE_EMITTER_ANGLE) != 0 {
+        let _ = guest_wr_offset_f32(dsp_va, X3D_DSP_OFF_EMITTER_ANGLE, sanitize_f32(emitter_angle, 0.0f32))
+    }
+
+    let dist_scaler = if emitter.curve_distance_scaler > 1.0e-6f32 {
+        emitter.curve_distance_scaler
+    } else {
+        1.0f32
+    }
+    let norm_dist = sanitize_f32(dist / dist_scaler, 0.0f32)
+
+    let e_cone = eval_x3d_cone(emitter.cone_va, emitter_angle)
+    let l_cone = eval_x3d_cone(listener.cone_va, listener_angle)
+    let cone_vol = sanitize_f32(e_cone.volume * l_cone.volume, 1.0f32)
+    let cone_lpf = sanitize_f32(e_cone.lpf * l_cone.lpf, 1.0f32)
+    let cone_rev = sanitize_f32(e_cone.reverb * l_cone.reverb, 1.0f32)
+
+    if (flags & X3DAUDIO_CALCULATE_DOPPLER) != 0 {
+        let e_vel = if dist > 1.0e-6f32 { sanitize_f32(dir_l_to_e.dot(emitter.velocity), 0.0f32) } else { 0.0f32 }
+        let l_vel = if dist > 1.0e-6f32 { sanitize_f32(dir_l_to_e.dot(listener.velocity), 0.0f32) } else { 0.0f32 }
+        let doppler_scale = std.f32.max(emitter.doppler_scaler, 0.0f32)
+        let doppler = if dist <= 1.0e-6f32 || doppler_scale == 0.0f32 {
+            1.0f32
+        } else {
+            let c = handle.speed_of_sound
+            let num = c + (l_vel * doppler_scale)
+            let den = c + (e_vel * doppler_scale)
+            if den <= 1.0e-4f32 {
+                X3D_MAX_DOPPLER
+            } else if num <= 0.0f32 {
+                X3D_MIN_DOPPLER
+            } else {
+                std.f32.clamp(sanitize_f32(num / den, 1.0f32), X3D_MIN_DOPPLER, X3D_MAX_DOPPLER)
+            }
+        }
+        let _ = guest_wr_offset_f32(dsp_va, X3D_DSP_OFF_EMITTER_VEL, e_vel)
+        let _ = guest_wr_offset_f32(dsp_va, X3D_DSP_OFF_LISTENER_VEL, l_vel)
+        let _ = guest_wr_offset_f32(dsp_va, X3D_DSP_OFF_DOPPLER_FACTOR, doppler)
+    }
+
+    if (flags & X3DAUDIO_CALCULATE_LPF_DIRECT) != 0 {
+        let base_lpf = eval_x3d_curve(emitter.lpf_direct_curve_va, norm_dist) ?? X3D_DEFAULT_LPF_DIRECT
+        let coeff = std.f32.clamp(sanitize_f32(base_lpf * cone_lpf, X3D_DEFAULT_LPF_DIRECT), 0.0f32, 1.0f32)
+        let _ = guest_wr_offset_f32(dsp_va, X3D_DSP_OFF_LPF_DIRECT, coeff)
+    }
+
+    if (flags & X3DAUDIO_CALCULATE_LPF_REVERB) != 0 {
+        let base_lpf = eval_x3d_curve(emitter.lpf_reverb_curve_va, norm_dist) ?? X3D_DEFAULT_LPF_REVERB
+        let coeff = std.f32.clamp(sanitize_f32(base_lpf * cone_lpf, X3D_DEFAULT_LPF_REVERB), 0.0f32, 1.0f32)
+        let _ = guest_wr_offset_f32(dsp_va, X3D_DSP_OFF_LPF_REVERB, coeff)
+    }
+
+    if (flags & X3DAUDIO_CALCULATE_REVERB) != 0 {
+        let base_rev = eval_x3d_curve(emitter.reverb_curve_va, norm_dist) ?? default_linear_falloff(norm_dist)
+        let level = std.f32.max(sanitize_f32(base_rev * cone_rev, 0.0f32), 0.0f32)
+        let _ = guest_wr_offset_f32(dsp_va, X3D_DSP_OFF_REVERB_LEVEL, level)
+    }
+
+    let src_ch = std.num.min(src_ch_raw.to_u64(), X3D_MAX_CHANNELS)
+    let dst_ch = std.num.min(dst_ch_raw.to_u64(), X3D_MAX_CHANNELS)
+
+    if (flags & X3DAUDIO_CALCULATE_DELAY) != 0 && delay_va != 0 && dst_ch == 2 {
+        if is_valid_guest_span(delay_va, 8) {
+            let max_itd_ms = (X3D_HEAD_WIDTH_METERS / handle.speed_of_sound) * 1000.0f32
+            let lx_unit = if dist > 1.0e-6f32 {
+                std.f32.clamp(dir_l_to_e.dot(l_right), -1.0f32, 1.0f32)
+            } else {
+                0.0f32
+            }
+            let d_left = if lx_unit > 0.0f32 { lx_unit * max_itd_ms } else { 0.0f32 }
+            let d_right = if lx_unit < 0.0f32 { (-lx_unit) * max_itd_ms } else { 0.0f32 }
+            let _ = guest_wr_offset_f32(delay_va, 0, sanitize_f32(d_left, 0.0f32))
+            let _ = guest_wr_offset_f32(delay_va, 4, sanitize_f32(d_right, 0.0f32))
+        }
+    }
+
+    if (flags & X3DAUDIO_CALCULATE_MATRIX) != 0 && matrix_va != 0 && src_ch > 0 && dst_ch > 0 {
+        let total_cells = src_ch * dst_ch
+        if is_valid_guest_span(matrix_va, total_cells * 4) {
+            let vol_curve_val = eval_x3d_curve(emitter.volume_curve_va, norm_dist) ?? default_volume_rolloff(norm_dist)
+            let vol_gain = std.f32.max(sanitize_f32(vol_curve_val * cone_vol, 0.0f32), 0.0f32)
+            let lfe_curve_val = eval_x3d_curve(emitter.lfe_curve_va, norm_dist) ?? default_linear_falloff(norm_dist)
+            let lfe_gain = std.f32.max(sanitize_f32(lfe_curve_val * cone_vol, 0.0f32), 0.0f32)
+            let has_lfe = handle.lfe_index >= 0 && handle.lfe_index.cast_unsigned().to_u64() < dst_ch
+            let lfe_slot = if has_lfe { handle.lfe_index.cast_unsigned().to_u64() } else { 0u64 }
+            let redirect_lfe = (flags & X3DAUDIO_CALCULATE_REDIRECT_TO_LFE) != 0
+            let zero_center = (flags & X3DAUDIO_CALCULATE_ZEROCENTER) != 0
+            let speakers = collect_sorted_speakers(handle.speaker_mask, dst_ch, zero_center)
+
+            let omni_blend = if dist <= 1.0e-6f32 {
+                1.0f32
+            } else if emitter.inner_radius > 1.0e-6f32 && dist < emitter.inner_radius {
+                std.f32.clamp(1.0f32 - (dist / emitter.inner_radius), 0.0f32, 1.0f32)
+            } else {
+                0.0f32
+            }
+
+            let gains: Vec<f32> = Vec.filled(dst_ch, 0.0f32)
+            for src in 0..src_ch {
+                let is_lfe_src = false
+                let src_delta = delta
+                if src_ch > 1 && emitter.channel_azimuths_va != 0 {
+                    if guest_rd_offset_f32(emitter.channel_azimuths_va, src * 4) is .Some(raw_az) {
+                        let ch_az = sanitize_f32(raw_az, 0.0f32)
+                        if ch_az >= X3DAUDIO_2PI - 1.0e-5f32 {
+                            is_lfe_src = true
+                        } else if emitter.channel_radius > 1.0e-6f32 {
+                            let (sa, ca) = std.f32.sin_cos(ch_az)
+                            let offset = e_right.scale(sa * emitter.channel_radius)
+                                .add(e_front.scale(ca * emitter.channel_radius))
+                            src_delta = delta.add(offset)
+                        }
+                    }
+                }
+                if is_lfe_src {
+                    for d in 0..dst_ch {
+                        let val = if has_lfe && d == lfe_slot { lfe_gain } else { 0.0f32 }
+                        let _ = guest_wr_offset_f32(matrix_va, (d * src_ch + src) * 4, val)
+                    }
+                } else {
+                    let lx = src_delta.dot(l_right)
+                    let lz = src_delta.dot(l_front)
+                    pan_to_speakers(lx, lz, omni_blend, speakers.view_of(), dst_ch, mut gains.view_of_mut())
+                    for d in 0..dst_ch {
+                        let val = if has_lfe && d == lfe_slot {
+                            if redirect_lfe || emitter.lfe_curve_va != 0 { lfe_gain } else { 0.0f32 }
+                        } else {
+                            sanitize_f32(gains[d] * vol_gain, 0.0f32)
+                        }
+                        let _ = guest_wr_offset_f32(matrix_va, (d * src_ch + src) * 4, val)
+                    }
+                }
+            }
+        }
+    }
+}
