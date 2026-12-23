@@ -1,0 +1,1610 @@
+/// Pure BOM-aware, byte-safe Windows `.inf` parser and SetupAPI INF query APIs.
+///
+/// Supports:
+/// - UTF-8 (with or without `EF BB BF` BOM) and UTF-16LE (`FF FE` BOM).
+/// - `;` line comments outside double quotes (multibyte UTF-8 safe — never
+///   slices `str` at unchecked byte offsets).
+/// - Trailing unquoted `\` line continuations (including `\` before `;` comment).
+/// - `[Section]` headers matched ASCII case-insensitively (duplicate and
+///   appended sections merge in document order).
+/// - `key = val1, "val2", val3` lines with `""` escaped quotes and keyless lines.
+/// - `%StringKey%` substitution from `[Strings]` (and `%%` -> `%`) with active
+///   cycle detection and strict recursion depth guard `<= 16`, plus an expanded
+///   byte ceiling to prevent exponential expansion OOM.
+/// - File loading through `win32_rt_base.Vfs` + `std.sys.Fs` (100% `MemFs`-testable).
+namespace win32_setupapi
+
+/// Maximum `.inf` file size read from disk (16 MiB).
+pub const MAX_INF_BYTES: u64 = 16 * 1024 * 1024
+
+/// Maximum nested `%StringKey%` substitution depth (inclusive).
+pub const MAX_STRING_EXPAND_DEPTH: u32 = 16
+
+/// Maximum byte size produced while expanding a single INF field (1 MiB).
+pub const MAX_EXPANDED_FIELD_BYTES: u64 = 1024 * 1024
+
+/// Error returned when decoding or parsing an `.inf` file fails.
+@derive(Copy, Eq, Show)
+pub struct InfParseError {
+    pub error_code: u32
+    pub line: u32
+}
+
+/// One logical line inside an INF section.
+@derive(Eq, Show)
+pub struct InfLine {
+    pub key: Option<str>
+    pub fields: Vec<str>
+}
+
+/// One named INF section preserving original name casing and merged line order.
+@derive(Eq, Show)
+pub struct InfSection {
+    pub name: str
+    pub name_lower: str
+    pub lines: Vec<InfLine>
+}
+
+/// Parsed INF document (including any appended INF files).
+pub struct InfFile {
+    pub sections: Vec<InfSection>
+    pub strings: Map<str, str>
+    pub base_dir_win: str
+}
+
+/// Create an empty `InfFile`.
+pub fn InfFile.new() -> InfFile {
+    InfFile {
+        sections: Vec.new()
+        strings: Map.new()
+        base_dir_win: ""
+    }
+}
+
+/// Look up a section index by ASCII case-insensitive name.
+pub fn InfFile.find_section(inf: InfFile, name: str) -> Option<u64> {
+    let want = ascii_lower(name)
+    for i in 0u64..inf.sections.len() {
+        if inf.sections[i].name_lower == want {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_inf_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r'
+}
+
+priv fn bytes_slice_to_str(raw: [u8]) -> Option<str> {
+    match (try std.text.from_utf8_slice(raw)) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+priv fn bytes_into_str_checked(move buf: std.bytes.Bytes) -> Option<str> {
+    match (try std.bytes.Bytes.into_str(move buf)) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+priv fn trim_ascii_bounds(raw: [u8], start: u64, end: u64) -> (u64, u64) {
+    let s = start
+    let e = end
+    while s < e && is_inf_ws(raw[s]) {
+        s += 1
+    }
+    while e > s && is_inf_ws(raw[e - 1]) {
+        e -= 1
+    }
+    (s, e)
+}
+
+/// Decode raw INF file bytes (UTF-16LE BOM, UTF-8 BOM, or plain UTF-8) into UTF-8 text.
+pub fn decode_inf_bytes(raw: [u8]) -> str fails { InfParseError } {
+    let n = raw.len()
+    if n >= 2 && raw[0] == 0xFFu8 && raw[1] == 0xFEu8 {
+        match (try port_bytes.decode_utf16_le(raw[2..n])) {
+            .Ok(s) => return s
+            .Err(_) => fail InfParseError { error_code: ERROR_INVALID_DATA, line: 1u32 }
+        }
+    }
+    let body = if n >= 3 && raw[0] == 0xEFu8 && raw[1] == 0xBBu8 && raw[2] == 0xBFu8 {
+        raw[3..n]
+    } else {
+        raw
+    }
+    match (try std.text.from_utf8_slice(body)) {
+        .Ok(s) => s
+        .Err(_) => fail InfParseError { error_code: ERROR_INVALID_DATA, line: 1u32 }
+    }
+}
+
+/// Strip an unquoted `;` comment and trailing ASCII whitespace from one physical
+/// UTF-8 line slice, returning `(trimmed_code_end, ends_with_unquoted_backslash, unclosed_quote)`.
+priv fn strip_comment_and_tail(line: [u8]) -> (u64, bool, bool) {
+    let n = line.len()
+    let in_quote = false
+    let code_end = n
+    let i: u64 = 0
+    while i < n {
+        let b = line[i]
+        if in_quote {
+            if b == '"' {
+                if i + 1 < n && line[i + 1] == '"' {
+                    i += 2
+                    continue
+                }
+                in_quote = false
+            }
+            i += 1
+        } else {
+            if b == ';' {
+                code_end = i
+                break
+            }
+            if b == '"' {
+                in_quote = true
+            }
+            i += 1
+        }
+    }
+    let (_, trimmed_end) = trim_ascii_bounds(line, 0, code_end)
+    let continued = !in_quote && trimmed_end > 0 && line[trimmed_end - 1] == '\\'
+    (trimmed_end, continued, in_quote)
+}
+
+/// Unquote a single INF field slice (already isolated between delimiters).
+/// Returns `(decoded_text, saw_quote)`.
+priv fn unquote_inf_token(raw: [u8]) -> (str, bool) {
+    let (s, e) = trim_ascii_bounds(raw, 0, raw.len())
+    let out = std.bytes.Bytes.with_capacity(e - s)
+    let in_quote = false
+    let saw_quote = false
+    let i = s
+    while i < e {
+        let b = raw[i]
+        if in_quote {
+            if b == '"' {
+                if i + 1 < e && raw[i + 1] == '"' {
+                    out.push_byte('"')
+                    i += 2
+                    continue
+                }
+                in_quote = false
+                i += 1
+                continue
+            }
+            out.push_byte(b)
+            i += 1
+        } else {
+            if b == '"' {
+                in_quote = true
+                saw_quote = true
+                i += 1
+                continue
+            }
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    let text = bytes_into_str_checked(move out) ?? ""
+    (text, saw_quote)
+}
+
+priv fn split_inf_fields(raw: [u8], allow_empty_zero: bool) -> Vec<str> {
+    let n = raw.len()
+    let (ts, te) = trim_ascii_bounds(raw, 0, n)
+    if ts == te && allow_empty_zero {
+        return Vec.new()
+    }
+    let fields: Vec<str> = Vec.new()
+    let in_quote = false
+    let seg_start = ts
+    let i = ts
+    while i < te {
+        let b = raw[i]
+        if in_quote {
+            if b == '"' {
+                if i + 1 < te && raw[i + 1] == '"' {
+                    i += 2
+                    continue
+                }
+                in_quote = false
+            }
+            i += 1
+        } else if b == '"' {
+            in_quote = true
+            i += 1
+        } else if b == ',' {
+            let (tok, _) = unquote_inf_token(raw[seg_start..i])
+            fields.push(move tok)
+            i += 1
+            seg_start = i
+        } else {
+            i += 1
+        }
+    }
+    let (last_tok, saw_q) = unquote_inf_token(raw[seg_start..te])
+    if allow_empty_zero && fields.is_empty() && last_tok.is_empty() && !saw_q {
+        return fields
+    }
+    fields.push(move last_tok)
+    fields
+}
+
+priv fn find_key_equals(raw: [u8]) -> Option<u64> {
+    let n = raw.len()
+    let in_quote = false
+    let i: u64 = 0
+    while i < n {
+        let b = raw[i]
+        if in_quote {
+            if b == '"' {
+                if i + 1 < n && raw[i + 1] == '"' {
+                    i += 2
+                    continue
+                }
+                in_quote = false
+            }
+            i += 1
+        } else if b == '"' {
+            in_quote = true
+            i += 1
+        } else if b == '=' {
+            return .Some(i)
+        } else if b == ',' {
+            return .None
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn ensure_section(mut inf: InfFile, name: str) -> u64 {
+    let lower = ascii_lower(name)
+    for i in 0u64..inf.sections.len() {
+        if inf.sections[i].name_lower == lower {
+            return i
+        }
+    }
+    let idx = inf.sections.len()
+    inf.sections.push(InfSection {
+        name: name.clone()
+        name_lower: lower
+        lines: Vec.new()
+    })
+    idx
+}
+
+priv fn parse_logical_line(
+    mut inf: InfFile,
+    mut cur_section: Option<u64>,
+    line_bytes: [u8],
+    line_no: u32,
+) fails { InfParseError } {
+    let (s, e) = trim_ascii_bounds(line_bytes, 0, line_bytes.len())
+    if s == e {
+        return
+    }
+    let trimmed = line_bytes[s..e]
+    if trimmed[0] == '[' {
+        let close = std.bytes.find_byte(trimmed, 1, trimmed.len(), ']')
+        if close == trimmed.len() {
+            fail InfParseError { error_code: ERROR_BAD_SECTION_NAME_LINE, line: line_no }
+        }
+        let (ns, ne) = trim_ascii_bounds(trimmed, 1, close)
+        if ns == ne {
+            fail InfParseError { error_code: ERROR_BAD_SECTION_NAME_LINE, line: line_no }
+        }
+        let (ts, te) = trim_ascii_bounds(trimmed, close + 1, trimmed.len())
+        if ts != te {
+            fail InfParseError { error_code: ERROR_BAD_SECTION_NAME_LINE, line: line_no }
+        }
+        let .Some(sec_name) = bytes_slice_to_str(trimmed[ns..ne]) else {
+            fail InfParseError { error_code: ERROR_INVALID_DATA, line: line_no }
+        }
+        cur_section = .Some(ensure_section(mut inf, sec_name))
+        return
+    }
+
+    let .Some(sec_idx) = cur_section else {
+        fail InfParseError { error_code: ERROR_EXPECTED_SECTION_NAME, line: line_no }
+    }
+    let inf_line = match find_key_equals(trimmed) {
+        .Some(eq_pos) => {
+            let (k_str, _) = unquote_inf_token(trimmed[0..eq_pos])
+            let rhs = trimmed[eq_pos + 1..trimmed.len()]
+            let fields = split_inf_fields(rhs, true)
+            InfLine { key: .Some(k_str), fields }
+        }
+        .None => {
+            let fields = split_inf_fields(trimmed, false)
+            InfLine { key: .None, fields }
+        }
+    }
+    let sec_lower = inf.sections[sec_idx].name_lower.clone()
+    if sec_lower == "strings" {
+        if inf_line.key is .Some(k) {
+            let val: str = if !inf_line.fields.is_empty() { inf_line.fields[0].clone() } else { "" }
+            inf.strings.insert(ascii_lower(k), move val)
+        }
+    }
+    inf.sections[sec_idx].lines.push(move inf_line)
+}
+
+/// Parse UTF-8 INF text and merge its sections and `[Strings]` into `inf`.
+pub fn parse_inf_text_into(mut inf: InfFile, text: str) fails { InfParseError } {
+    let raw: [u8] = text
+    let n = raw.len()
+    let pos: u64 = 0
+    let phys_line: u32 = 1u32
+    let cur_section: Option<u64> = .None
+    let accum = std.bytes.Bytes.new()
+    let accum_active = false
+    let accum_start_line: u32 = 1u32
+
+    while pos <= n {
+        if pos == n {
+            if accum_active {
+                let done = accum.view_of()
+                parse_logical_line(mut inf, mut cur_section, done, accum_start_line)?
+            }
+            break
+        }
+        let nl = std.bytes.find_byte(raw, pos, n, '\n')
+        let phys = raw[pos..nl]
+        let (code_end, continued, _) = strip_comment_and_tail(phys)
+        let keep_end = if continued { code_end - 1 } else { code_end }
+        let (seg_s, seg_e) = trim_ascii_bounds(phys, 0, keep_end)
+        let had_space_before_bs = continued && keep_end > seg_e
+        if !accum_active && seg_s == seg_e && !continued {
+            pos = if nl < n { nl + 1 } else { n }
+            if phys_line < std.u32.MAX { phys_line += 1u32 }
+            continue
+        }
+        if !accum_active {
+            accum_start_line = phys_line
+            accum_active = true
+        }
+        if seg_e > seg_s {
+            accum.push_bytes(phys[seg_s..seg_e])
+        }
+        if had_space_before_bs && accum.len() > 0 {
+            accum.push_byte(' ')
+        }
+        if !continued {
+            let line_vec = std.bytes.Bytes.into_vec(move accum)
+            parse_logical_line(mut inf, mut cur_section, line_vec.view_of(), accum_start_line)?
+            accum = std.bytes.Bytes.new()
+            accum_active = false
+        }
+        pos = if nl < n { nl + 1 } else { n }
+        if phys_line < std.u32.MAX { phys_line += 1u32 }
+    }
+}
+
+/// Parse UTF-8 INF text into a fresh `InfFile`.
+pub fn parse_inf_text(text: str) -> InfFile fails { InfParseError } {
+    let inf = InfFile.new()
+    parse_inf_text_into(mut inf, text)?
+    inf
+}
+
+/// Decode and parse raw UTF-8 / UTF-16LE BOM-aware INF bytes into a fresh `InfFile`.
+pub fn parse_inf_bytes(raw: [u8]) -> InfFile fails { InfParseError } {
+    let text = decode_inf_bytes(raw)?
+    parse_inf_text(text)?
+}
+
+// ---------------------------------------------------------------------------
+// `%StringKey%` substitution with cycle detection & depth guard (`<= 16`)
+// ---------------------------------------------------------------------------
+
+priv fn active_contains(active: [str], key_lower: str) -> bool {
+    for item in active {
+        if item == key_lower {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_bounded(mut out: std.bytes.Bytes, bytes: [u8]) {
+    if out.len() >= MAX_EXPANDED_FIELD_BYTES {
+        return
+    }
+    let rem = MAX_EXPANDED_FIELD_BYTES - out.len()
+    let take = if bytes.len() <= rem { bytes.len() } else { rem }
+    if take > 0 {
+        out.push_bytes(bytes[0..take])
+    }
+}
+
+priv fn expand_strings_rec(
+    strings: Map<str, str>,
+    input: [u8],
+    depth: u32,
+    mut active: Vec<str>,
+    mut out: std.bytes.Bytes,
+) {
+    let n = input.len()
+    let i: u64 = 0
+    while i < n && out.len() < MAX_EXPANDED_FIELD_BYTES {
+        let b = input[i]
+        if b != '%' {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if i + 1 < n && input[i + 1] == '%' {
+            out.push_byte('%')
+            i += 2
+            continue
+        }
+        let close = std.bytes.find_byte(input, i + 1, n, '%')
+        if close == n {
+            push_bounded(mut out, input[i..n])
+            break
+        }
+        let key_bytes = input[i + 1..close]
+        if depth < MAX_STRING_EXPAND_DEPTH && key_bytes.len() > 0 {
+            if bytes_slice_to_str(key_bytes) is .Some(key_str) {
+                let key_lower = ascii_lower(key_str)
+                if !active_contains(active.view_of(), key_lower) {
+                    if strings.get_cloned_str(key_lower) is .Some(replacement) {
+                        active.push(key_lower)
+                        let rep_bytes: [u8] = replacement
+                        expand_strings_rec(strings, rep_bytes, depth + 1u32, mut active, mut out)
+                        let _ = active.try_pop()
+                        i = close + 1
+                        continue
+                    }
+                }
+            }
+        }
+        push_bounded(mut out, input[i..close + 1])
+        i = close + 1
+    }
+}
+
+/// Expand `%StringKey%` references in `text` using `strings` (`%%` -> `%`),
+/// enforcing cycle detection, recursion depth `<= MAX_STRING_EXPAND_DEPTH` (`16`),
+/// and `MAX_EXPANDED_FIELD_BYTES`.
+pub fn expand_inf_strings(strings: Map<str, str>, text: str) -> str {
+    let raw: [u8] = text
+    if std.bytes.find_byte(raw, 0, raw.len(), '%') == raw.len() {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let active: Vec<str> = Vec.with_capacity(4)
+    expand_strings_rec(strings, raw, 0u32, mut active, mut out)
+    let raw_out = std.bytes.Bytes.into_vec(move out)
+    match (try std.text.from_utf8_slice(raw_out.view_of())) {
+        .Ok(s) => s
+        .Err(_) => std.text.from_utf8_lossy(raw_out.view_of())
+    }
+}
+
+priv fn get_expanded_field(inf: InfFile, sec_idx: u64, line_idx: u64, field_index: u32) -> Option<str> {
+    let .Some(sec) = inf.sections.get_view(sec_idx) else { return .None }
+    let .Some(line) = sec.lines.get_view(line_idx) else { return .None }
+    if field_index == 0u32 {
+        let .Some(k) = line.key else { return .None }
+        let owned_k = k.clone()
+        return .Some(expand_inf_strings(inf.strings, owned_k))
+    }
+    let fidx = (field_index - 1u32).to_u64()
+    if fidx >= line.fields.len() {
+        return .None
+    }
+    .Some(expand_inf_strings(inf.strings, line.fields[fidx]))
+}
+
+priv fn win_parent_dir(norm_win: str) -> str {
+    let n = norm_win.len()
+    let last_sep = n
+    let i: u64 = 0
+    while i < n {
+        if norm_win.byte(i) == '\\' {
+            last_sep = i
+        }
+        i += 1
+    }
+    if last_sep == n {
+        return ""
+    }
+    let keep = if last_sep <= 2 { last_sep + 1 } else { last_sep }
+    let out = std.bytes.Bytes.with_capacity(keep)
+    for j in 0u64..keep {
+        out.push_byte(norm_win.byte(j))
+    }
+    bytes_into_str_checked(move out) ?? ""
+}
+
+priv fn join_win_path(dir: str, leaf: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + 1 + leaf.len())
+    out.push_str(dir)
+    if !dir.is_empty() && dir.byte(dir.len() - 1) != '\\' {
+        out.push_byte('\\')
+    }
+    out.push_str(leaf)
+    bytes_into_str_checked(move out) ?? leaf.clone()
+}
+
+priv fn is_bare_filename(name: str) -> bool {
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == '\\' || b == '/' || b == ':' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn map_io_error_to_win32(e: std.sys.IoError) -> u32 {
+    if e.kind is .NotFound { return ERROR_FILE_NOT_FOUND }
+    if e.kind is .Denied || e.kind is .IsDir { return ERROR_ACCESS_DENIED }
+    if e.kind is .NotDir { return ERROR_PATH_NOT_FOUND }
+    ERROR_INVALID_DATA
+}
+
+priv fn try_read_inf_candidate(
+    vfs: win32_rt_base.Vfs,
+    win_path: str,
+) -> Result<(Vec<u8>, str), u32> needs { std.sys.Fs } {
+    let norm_win = match (try vfs.normalize(win_path)) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e.win32_code())
+    }
+    let host_path = match (try vfs.resolve_case_insensitive(win_path)) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e.win32_code())
+    }
+    if (try std.sys.Fs.lstat(host_path)) is .Ok(st) {
+        if !(st.kind is .File) {
+            return .Err(ERROR_ACCESS_DENIED)
+        }
+    }
+    let bytes = match (try std.sys.Fs.read_regular_bounded_nofollow(host_path, MAX_INF_BYTES)) {
+        .Ok(b) => std.bytes.Bytes.into_vec(move b)
+        .Err(e) => return .Err(map_io_error_to_win32(e))
+    }
+    .Ok((bytes, norm_win))
+}
+
+priv fn read_inf_via_vfs(
+    vfs: win32_rt_base.Vfs,
+    file_name: str,
+    extra_dir_win: str,
+) -> Result<(Vec<u8>, str), u32> needs { std.sys.Fs } {
+    if is_bare_filename(file_name) {
+        let candidates: Vec<str> = Vec.with_capacity(4)
+        if !extra_dir_win.is_empty() {
+            candidates.push(join_win_path(extra_dir_win, file_name))
+        }
+        candidates.push(join_win_path("C:\\Windows\\inf", file_name))
+        candidates.push(join_win_path("C:\\Windows\\System32", file_name))
+        candidates.push(file_name.clone())
+        let last_err = ERROR_FILE_NOT_FOUND
+        for cand in candidates.view_of() {
+            match try_read_inf_candidate(vfs, cand) {
+                .Ok(res) => return .Ok(res)
+                .Err(code) => {
+                    if code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND {
+                        return .Err(code)
+                    }
+                    last_err = code
+                }
+            }
+        }
+        return .Err(last_err)
+    }
+    try_read_inf_candidate(vfs, file_name)
+}
+
+priv fn check_inf_class(inf: InfFile, expected_class: str) -> u32 {
+    let .Some(ver_idx) = inf.find_section("Version") else {
+        return ERROR_WRONG_INF_STYLE
+    }
+    let sec = inf.sections[ver_idx]
+    for i in 0u64..sec.lines.len() {
+        let line = sec.lines[i]
+        if line.key is .Some(k) {
+            if win32_rt_base.ascii_eq_ignore_case(k, "Class")
+                || win32_rt_base.ascii_eq_ignore_case(k, "ClassGUID")
+            {
+                if get_expanded_field(inf, ver_idx, i, 1u32) is .Some(val) {
+                    if win32_rt_base.ascii_eq_ignore_case(val, expected_class) {
+                        return ERROR_SUCCESS
+                    }
+                }
+            }
+        }
+    }
+    ERROR_CLASS_MISMATCH
+}
+
+priv fn resolve_inf_context(
+    state: SetupApiState,
+    ctx: InfContext,
+) -> Option<(u64, u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let handle = if ctx.current_inf != 0 { ctx.current_inf } else { ctx.inf }
+    let .Some(raw) = untag_handle(handle, HINF_HANDLE_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return .None
+    }
+    let .Some(inf) = state.inf_handles.get(raw) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return .None
+    }
+    let sec_idx = ctx.section.to_u64()
+    if sec_idx >= inf.sections.len() {
+        set_last_error(ERROR_SECTION_NOT_FOUND)
+        return .None
+    }
+    let line_idx = ctx.line.to_u64()
+    if line_idx >= inf.sections[sec_idx].lines.len() {
+        set_last_error(ERROR_LINE_NOT_FOUND)
+        return .None
+    }
+    .Some((raw, sec_idx, line_idx))
+}
+
+// ---------------------------------------------------------------------------
+// SetupAPI INF file open / append / close / query functions (`setupapi.dll`)
+// ---------------------------------------------------------------------------
+
+priv fn setup_open_inf_file_impl(
+    mut state: SetupApiState,
+    vfs: win32_rt_base.Vfs,
+    file_name_va: u64,
+    inf_class_va: u64,
+    inf_style: u32,
+    error_line_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let _ = write_opt_u32(error_line_va, 0u32)
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return INVALID_HANDLE_VALUE
+    }
+    if file_name_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return INVALID_HANDLE_VALUE
+    }
+    if (inf_style & (INF_STYLE_WIN4 | INF_STYLE_OLDNT)) == 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return INVALID_HANDLE_VALUE
+    }
+    let .Some(file_name) = guest_read_str(file_name_va, wide) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return INVALID_HANDLE_VALUE
+    }
+    if file_name.is_empty() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return INVALID_HANDLE_VALUE
+    }
+    let inf_class: Option<str> = if inf_class_va == 0 {
+        .None
+    } else {
+        let .Some(c) = guest_read_str(inf_class_va, wide) else {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return INVALID_HANDLE_VALUE
+        }
+        if c.is_empty() { .None } else { .Some(c) }
+    }
+
+    let (raw_bytes, norm_win) = match read_inf_via_vfs(vfs, file_name, "") {
+        .Ok(r) => r
+        .Err(code) => {
+            set_last_error(code)
+            return INVALID_HANDLE_VALUE
+        }
+    }
+    let inf = match (try parse_inf_bytes(raw_bytes.view_of())) {
+        .Ok(doc) => doc
+        .Err(pe) => {
+            let _ = write_opt_u32(error_line_va, pe.line)
+            set_last_error(pe.error_code)
+            return INVALID_HANDLE_VALUE
+        }
+    }
+    inf.base_dir_win = win_parent_dir(norm_win)
+    if inf_class is .Some(expected) {
+        let cls_err = check_inf_class(inf, expected)
+        if cls_err != ERROR_SUCCESS {
+            set_last_error(cls_err)
+            return INVALID_HANDLE_VALUE
+        }
+    }
+    let raw = match (try state.inf_handles.insert(.Other, move inf)) {
+        .Ok(h) => h
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            return INVALID_HANDLE_VALUE
+        }
+    }
+    tag_handle(HINF_HANDLE_TAG, raw)
+}
+
+/// `SetupOpenInfFileA`: open and parse a Windows `.inf` file via `vfs` + `std.sys.Fs`.
+pub fn setup_open_inf_file_a(
+    mut state: SetupApiState,
+    vfs: win32_rt_base.Vfs,
+    file_name_va: u64,
+    inf_class_va: u64,
+    inf_style: u32,
+    error_line_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    setup_open_inf_file_impl(mut state, vfs, file_name_va, inf_class_va, inf_style, error_line_va, false)
+}
+
+/// `SetupOpenInfFileW`: open and parse a Windows `.inf` file via `vfs` + `std.sys.Fs`.
+pub fn setup_open_inf_file_w(
+    mut state: SetupApiState,
+    vfs: win32_rt_base.Vfs,
+    file_name_va: u64,
+    inf_class_va: u64,
+    inf_style: u32,
+    error_line_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    setup_open_inf_file_impl(mut state, vfs, file_name_va, inf_class_va, inf_style, error_line_va, true)
+}
+
+priv fn collect_layout_files(inf: InfFile) -> Result<Vec<str>, u32> {
+    let .Some(ver_idx) = inf.find_section("Version") else {
+        return .Err(ERROR_SECTION_NOT_FOUND)
+    }
+    let sec = inf.sections[ver_idx]
+    for i in 0u64..sec.lines.len() {
+        let line = sec.lines[i]
+        if line.key is .Some(k) {
+            if win32_rt_base.ascii_eq_ignore_case(k, "LayoutFile") {
+                let out: Vec<str> = Vec.with_capacity(line.fields.len())
+                for f in 0u64..line.fields.len() {
+                    if get_expanded_field(inf, ver_idx, i, (f + 1).to_u32()) is .Some(name) {
+                        if !name.is_empty() {
+                            out.push(move name)
+                        }
+                    }
+                }
+                if out.is_empty() {
+                    return .Err(ERROR_LINE_NOT_FOUND)
+                }
+                return .Ok(out)
+            }
+        }
+    }
+    .Err(ERROR_LINE_NOT_FOUND)
+}
+
+priv fn setup_open_append_inf_file_impl(
+    mut state: SetupApiState,
+    vfs: win32_rt_base.Vfs,
+    file_name_va: u64,
+    hinf: u64,
+    error_line_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let _ = write_opt_u32(error_line_va, 0u32)
+    let .Some(raw) = untag_handle(hinf, HINF_HANDLE_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let (base_dir, files_to_append): (str, Vec<str>) = {
+        let .Some(inf) = state.inf_handles.get(raw) else {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return WIN32_FALSE
+        }
+        let dir = inf.base_dir_win.clone()
+        if file_name_va == 0 {
+            match collect_layout_files(inf) {
+                .Ok(list) => (dir, list)
+                .Err(code) => {
+                    set_last_error(code)
+                    return WIN32_FALSE
+                }
+            }
+        } else {
+            let .Some(name) = guest_read_str(file_name_va, wide) else {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return WIN32_FALSE
+            }
+            if name.is_empty() {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return WIN32_FALSE
+            }
+            (dir, [name])
+        }
+    }
+
+    // Read and decode all files before mutating the open INF so failures stay clean.
+    let decoded_texts: Vec<str> = Vec.with_capacity(files_to_append.len())
+    for fname in files_to_append.view_of() {
+        let (raw_bytes, _) = match read_inf_via_vfs(vfs, fname, base_dir) {
+            .Ok(r) => r
+            .Err(code) => {
+                set_last_error(code)
+                return WIN32_FALSE
+            }
+        }
+        let text = match (try decode_inf_bytes(raw_bytes.view_of())) {
+            .Ok(t) => t
+            .Err(pe) => {
+                let _ = write_opt_u32(error_line_va, pe.line)
+                set_last_error(pe.error_code)
+                return WIN32_FALSE
+            }
+        }
+        if (try parse_inf_text(text)) is .Err(pe) {
+            let _ = write_opt_u32(error_line_va, pe.line)
+            set_last_error(pe.error_code)
+            return WIN32_FALSE
+        }
+        decoded_texts.push(move text)
+    }
+
+    let parse_res: Option<InfParseError> = state.inf_handles.get_mut(raw, |mut inf| {
+        for text in decoded_texts.view_of() {
+            if (try parse_inf_text_into(mut inf, text)) is .Err(pe) {
+                return pe
+            }
+        }
+        InfParseError { error_code: ERROR_SUCCESS, line: 0u32 }
+    })
+    match parse_res {
+        .None => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            WIN32_FALSE
+        }
+        .Some(pe) => {
+            if pe.error_code != ERROR_SUCCESS {
+                let _ = write_opt_u32(error_line_va, pe.line)
+                set_last_error(pe.error_code)
+                WIN32_FALSE
+            } else {
+                WIN32_TRUE
+            }
+        }
+    }
+}
+
+/// `SetupOpenAppendInfFileA`: append another INF (or `[Version] LayoutFile` if `file_name_va == 0`).
+pub fn setup_open_append_inf_file_a(
+    mut state: SetupApiState,
+    vfs: win32_rt_base.Vfs,
+    file_name_va: u64,
+    hinf: u64,
+    error_line_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    setup_open_append_inf_file_impl(mut state, vfs, file_name_va, hinf, error_line_va, false)
+}
+
+/// `SetupOpenAppendInfFileW`: append another INF (or `[Version] LayoutFile` if `file_name_va == 0`).
+pub fn setup_open_append_inf_file_w(
+    mut state: SetupApiState,
+    vfs: win32_rt_base.Vfs,
+    file_name_va: u64,
+    hinf: u64,
+    error_line_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    setup_open_append_inf_file_impl(mut state, vfs, file_name_va, hinf, error_line_va, true)
+}
+
+/// `SetupCloseInfFile`: close an `HINF` handle, invalidating stale copies (void in Win32).
+pub fn setup_close_inf_file(mut state: SetupApiState, hinf: u64) {
+    let .Some(raw) = untag_handle(hinf, HINF_HANDLE_TAG) else { return }
+    match (try state.inf_handles.close(raw)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn setup_get_line_count_impl(
+    state: SetupApiState,
+    hinf: u64,
+    section_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = untag_handle(hinf, HINF_HANDLE_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return -1i32
+    }
+    let .Some(inf) = state.inf_handles.get(raw) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return -1i32
+    }
+    if section_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return -1i32
+    }
+    let .Some(sec_name) = guest_read_str(section_va, wide) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return -1i32
+    }
+    let .Some(sec_idx) = inf.find_section(sec_name) else {
+        set_last_error(ERROR_SECTION_NOT_FOUND)
+        return -1i32
+    }
+    let count = inf.sections[sec_idx].lines.len()
+    if count > std.i32.MAX.to_u64() {
+        std.i32.MAX
+    } else {
+        low_u32(count).cast_signed()
+    }
+}
+
+/// `SetupGetLineCountA`: return line count of a section, or `-1` on error.
+pub fn setup_get_line_count_a(
+    state: SetupApiState,
+    hinf: u64,
+    section_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    setup_get_line_count_impl(state, hinf, section_va, false)
+}
+
+/// `SetupGetLineCountW`: return line count of a section, or `-1` on error.
+pub fn setup_get_line_count_w(
+    state: SetupApiState,
+    hinf: u64,
+    section_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    setup_get_line_count_impl(state, hinf, section_va, true)
+}
+
+priv fn setup_find_first_line_impl(
+    state: SetupApiState,
+    hinf: u64,
+    section_va: u64,
+    key_va: u64,
+    ctx_out_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = untag_handle(hinf, HINF_HANDLE_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(inf) = state.inf_handles.get(raw) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if section_va == 0 || ctx_out_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(sec_name) = guest_read_str(section_va, wide) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let want_key: Option<str> = if key_va == 0 {
+        .None
+    } else {
+        let .Some(k) = guest_read_str(key_va, wide) else {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        .Some(k)
+    }
+    let .Some(sec_idx) = inf.find_section(sec_name) else {
+        set_last_error(ERROR_SECTION_NOT_FOUND)
+        return WIN32_FALSE
+    }
+    let sec = inf.sections[sec_idx]
+    let matched: Option<u64> = match want_key {
+        .None => if sec.lines.is_empty() { .None } else { .Some(0) }
+        .Some(wk) => {
+            let found: Option<u64> = .None
+            for i in 0u64..sec.lines.len() {
+                if sec.lines[i].key is .Some(lk) {
+                    if win32_rt_base.ascii_eq_ignore_case(lk, wk) {
+                        found = .Some(i)
+                        break
+                    }
+                }
+            }
+            found
+        }
+    }
+    let .Some(line_idx) = matched else {
+        set_last_error(ERROR_LINE_NOT_FOUND)
+        return WIN32_FALSE
+    }
+    let out = InfContext {
+        inf: hinf
+        current_inf: hinf
+        section: low_u32(sec_idx)
+        line: low_u32(line_idx)
+    }
+    if !guest_write_inf_context(ctx_out_va, out) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// `SetupFindFirstLineA`: locate the first line (optionally matching `key_va`) in a section.
+pub fn setup_find_first_line_a(
+    state: SetupApiState,
+    hinf: u64,
+    section_va: u64,
+    key_va: u64,
+    ctx_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    setup_find_first_line_impl(state, hinf, section_va, key_va, ctx_out_va, false)
+}
+
+/// `SetupFindFirstLineW`: locate the first line (optionally matching `key_va`) in a section.
+pub fn setup_find_first_line_w(
+    state: SetupApiState,
+    hinf: u64,
+    section_va: u64,
+    key_va: u64,
+    ctx_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    setup_find_first_line_impl(state, hinf, section_va, key_va, ctx_out_va, true)
+}
+
+/// `SetupFindNextLine`: advance an `INFCONTEXT` to the next line in the same section.
+/// `ctx_in_va` and `ctx_out_va` may alias.
+pub fn setup_find_next_line(
+    state: SetupApiState,
+    ctx_in_va: u64,
+    ctx_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ctx_in_va == 0 || ctx_out_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(ctx) = guest_read_inf_context(ctx_in_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some((raw, sec_idx, line_idx)) = resolve_inf_context(state, ctx) else {
+        return WIN32_FALSE
+    }
+    let .Some(inf) = state.inf_handles.get(raw) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let next = line_idx + 1
+    if next >= inf.sections[sec_idx].lines.len() {
+        set_last_error(ERROR_LINE_NOT_FOUND)
+        return WIN32_FALSE
+    }
+    let out = InfContext {
+        inf: ctx.inf
+        current_inf: if ctx.current_inf != 0 { ctx.current_inf } else { ctx.inf }
+        section: ctx.section
+        line: low_u32(next)
+    }
+    if !guest_write_inf_context(ctx_out_va, out) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+priv fn setup_find_next_match_line_impl(
+    state: SetupApiState,
+    ctx_in_va: u64,
+    key_va: u64,
+    ctx_out_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if key_va == 0 {
+        return setup_find_next_line(state, ctx_in_va, ctx_out_va)
+    }
+    if ctx_in_va == 0 || ctx_out_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(ctx) = guest_read_inf_context(ctx_in_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(want_key) = guest_read_str(key_va, wide) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some((raw, sec_idx, line_idx)) = resolve_inf_context(state, ctx) else {
+        return WIN32_FALSE
+    }
+    let .Some(inf) = state.inf_handles.get(raw) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let sec = inf.sections[sec_idx]
+    let start = line_idx + 1
+    for i in start..sec.lines.len() {
+        if sec.lines[i].key is .Some(lk) {
+            if win32_rt_base.ascii_eq_ignore_case(lk, want_key) {
+                let out = InfContext {
+                    inf: ctx.inf
+                    current_inf: if ctx.current_inf != 0 { ctx.current_inf } else { ctx.inf }
+                    section: ctx.section
+                    line: low_u32(i)
+                }
+                if !guest_write_inf_context(ctx_out_va, out) {
+                    set_last_error(ERROR_INVALID_PARAMETER)
+                    return WIN32_FALSE
+                }
+                return WIN32_TRUE
+            }
+        }
+    }
+    set_last_error(ERROR_LINE_NOT_FOUND)
+    WIN32_FALSE
+}
+
+/// `SetupFindNextMatchLineA`: advance to the next line matching `key_va` (or next line if `NULL`).
+pub fn setup_find_next_match_line_a(
+    state: SetupApiState,
+    ctx_in_va: u64,
+    key_va: u64,
+    ctx_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    setup_find_next_match_line_impl(state, ctx_in_va, key_va, ctx_out_va, false)
+}
+
+/// `SetupFindNextMatchLineW`: advance to the next line matching `key_va` (or next line if `NULL`).
+pub fn setup_find_next_match_line_w(
+    state: SetupApiState,
+    ctx_in_va: u64,
+    key_va: u64,
+    ctx_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    setup_find_next_match_line_impl(state, ctx_in_va, key_va, ctx_out_va, true)
+}
+
+priv fn setup_get_line_by_index_impl(
+    state: SetupApiState,
+    hinf: u64,
+    section_va: u64,
+    index: u32,
+    ctx_out_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = untag_handle(hinf, HINF_HANDLE_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(inf) = state.inf_handles.get(raw) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if section_va == 0 || ctx_out_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(sec_name) = guest_read_str(section_va, wide) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(sec_idx) = inf.find_section(sec_name) else {
+        set_last_error(ERROR_SECTION_NOT_FOUND)
+        return WIN32_FALSE
+    }
+    if index.to_u64() >= inf.sections[sec_idx].lines.len() {
+        set_last_error(ERROR_LINE_NOT_FOUND)
+        return WIN32_FALSE
+    }
+    let out = InfContext {
+        inf: hinf
+        current_inf: hinf
+        section: low_u32(sec_idx)
+        line: index
+    }
+    if !guest_write_inf_context(ctx_out_va, out) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// `SetupGetLineByIndexA`: obtain an `INFCONTEXT` for the 0-based `index`-th line in a section.
+pub fn setup_get_line_by_index_a(
+    state: SetupApiState,
+    hinf: u64,
+    section_va: u64,
+    index: u32,
+    ctx_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    setup_get_line_by_index_impl(state, hinf, section_va, index, ctx_out_va, false)
+}
+
+/// `SetupGetLineByIndexW`: obtain an `INFCONTEXT` for the 0-based `index`-th line in a section.
+pub fn setup_get_line_by_index_w(
+    state: SetupApiState,
+    hinf: u64,
+    section_va: u64,
+    index: u32,
+    ctx_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    setup_get_line_by_index_impl(state, hinf, section_va, index, ctx_out_va, true)
+}
+
+/// `SetupGetFieldCount`: return the number of value fields in the line (excluding any key).
+pub fn setup_get_field_count(
+    state: SetupApiState,
+    ctx_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if ctx_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(ctx) = guest_read_inf_context(ctx_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some((raw, sec_idx, line_idx)) = resolve_inf_context(state, ctx) else {
+        return 0u32
+    }
+    let .Some(inf) = state.inf_handles.get(raw) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    u64_to_u32_checked(inf.sections[sec_idx].lines[line_idx].fields.len()) ?? std.u32.MAX
+}
+
+priv fn setup_get_string_field_impl(
+    state: SetupApiState,
+    ctx_va: u64,
+    field_index: u32,
+    buf_va: u64,
+    buf_chars: u32,
+    required_size_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ctx_va == 0 || (buf_va == 0 && buf_chars != 0u32) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(ctx) = guest_read_inf_context(ctx_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some((raw, sec_idx, line_idx)) = resolve_inf_context(state, ctx) else {
+        return WIN32_FALSE
+    }
+    let .Some(inf) = state.inf_handles.get(raw) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(val) = get_expanded_field(inf, sec_idx, line_idx, field_index) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let len = if wide { win32_rt_base.utf16_code_unit_len(val) } else { val.len() }
+    let .Ok(req64) = (try port_bytes.checked_add_u64(len, 1)) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    let .Some(req32) = u64_to_u32_checked(req64) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    if !write_opt_u32(required_size_va, req32) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    // Per SetupAPI spec: `ReturnBuffer == NULL && ReturnBufferSize == 0` succeeds with `RequiredSize`.
+    if buf_va == 0 {
+        return WIN32_TRUE
+    }
+    if buf_chars < req32 {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    let ok = if wide {
+        (try win32_rt_base.write_wstr_u16(buf_va, buf_chars.to_u64(), val)).is_ok()
+    } else {
+        (try win32_rt_base.write_cstr_u8(buf_va, buf_chars.to_u64(), val)).is_ok()
+    }
+    if !ok {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// `SetupGetStringFieldA`: retrieve field `field_index` (`0` = key, `1+` = values) as UTF-8.
+pub fn setup_get_string_field_a(
+    state: SetupApiState,
+    ctx_va: u64,
+    field_index: u32,
+    buf_va: u64,
+    buf_chars: u32,
+    required_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    setup_get_string_field_impl(state, ctx_va, field_index, buf_va, buf_chars, required_size_va, false)
+}
+
+/// `SetupGetStringFieldW`: retrieve field `field_index` (`0` = key, `1+` = values) as UTF-16LE.
+pub fn setup_get_string_field_w(
+    state: SetupApiState,
+    ctx_va: u64,
+    field_index: u32,
+    buf_va: u64,
+    buf_chars: u32,
+    required_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    setup_get_string_field_impl(state, ctx_va, field_index, buf_va, buf_chars, required_size_va, true)
+}
+
+priv fn parse_inf_i32(text: str) -> Option<i32> {
+    let raw: [u8] = text
+    let (s, e) = trim_ascii_bounds(raw, 0, raw.len())
+    if s == e {
+        return .None
+    }
+    let neg = false
+    let i = s
+    if raw[i] == '-' {
+        neg = true
+        i += 1
+    } else if raw[i] == '+' {
+        i += 1
+    }
+    if i == e {
+        return .None
+    }
+    let radix: u64 = 10
+    if i + 2 <= e && raw[i] == '0' && (raw[i + 1] == 'x' || raw[i + 1] == 'X') {
+        radix = 16
+        i += 2
+        if i == e {
+            return .None
+        }
+    }
+    let acc: u64 = 0
+    while i < e {
+        let b = raw[i]
+        let digit: u64 = if radix == 16 {
+            let .Some(d) = std.enc.hex_nibble(b) else { return .None }
+            d.to_u64()
+        } else {
+            if b < '0' || b > '9' { return .None }
+            (b - '0').to_u64()
+        }
+        let .Ok(mul) = (try port_bytes.checked_mul_u64(acc, radix)) else { return .None }
+        let .Ok(next) = (try port_bytes.checked_add_u64(mul, digit)) else { return .None }
+        acc = next
+        if acc > 0xFFFF_FFFF {
+            return .None
+        }
+        i += 1
+    }
+    if neg {
+        if acc > 0x8000_0000 {
+            return .None
+        }
+        if acc == 0x8000_0000 {
+            return .Some(std.i32.MIN)
+        }
+        .Some(0i32 - low_u32(acc).cast_signed())
+    } else if radix == 16 {
+        // Hex INF literals like `0x80000001` are commonly passed as raw 32-bit patterns.
+        .Some(low_u32(acc).cast_signed())
+    } else {
+        if acc > 0x7FFF_FFFF {
+            return .None
+        }
+        .Some(low_u32(acc).cast_signed())
+    }
+}
+
+/// `SetupGetIntField`: parse field `field_index` (decimal or `0x` hex) into a 32-bit `INT`.
+pub fn setup_get_int_field(
+    state: SetupApiState,
+    ctx_va: u64,
+    field_index: u32,
+    int_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ctx_va == 0 || int_out_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(ctx) = guest_read_inf_context(ctx_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some((raw, sec_idx, line_idx)) = resolve_inf_context(state, ctx) else {
+        return WIN32_FALSE
+    }
+    let .Some(inf) = state.inf_handles.get(raw) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(val_str) = get_expanded_field(inf, sec_idx, line_idx, field_index) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(val) = parse_inf_i32(val_str) else {
+        set_last_error(ERROR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    if !guest_write_u32(int_out_va, val.cast_unsigned()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+priv fn setup_get_multi_sz_field_impl(
+    state: SetupApiState,
+    ctx_va: u64,
+    field_index: u32,
+    buf_va: u64,
+    buf_chars: u32,
+    required_size_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ctx_va == 0 || field_index == 0u32 || (buf_va == 0 && buf_chars != 0u32) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(ctx) = guest_read_inf_context(ctx_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some((raw, sec_idx, line_idx)) = resolve_inf_context(state, ctx) else {
+        return WIN32_FALSE
+    }
+    let .Some(inf) = state.inf_handles.get(raw) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let field_count = inf.sections[sec_idx].lines[line_idx].fields.len()
+    let start = (field_index - 1u32).to_u64()
+    if start >= field_count {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let items: Vec<str> = Vec.new()
+    for i in start..field_count {
+        let .Some(val) = get_expanded_field(inf, sec_idx, line_idx, (i + 1).to_u32()) else { break }
+        if val.is_empty() {
+            break
+        }
+        items.push(move val)
+    }
+    let .Some(req64) = multi_sz_char_len(items.view_of(), wide) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    let .Some(req32) = u64_to_u32_checked(req64) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    if !write_opt_u32(required_size_va, req32) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if buf_va == 0 {
+        return WIN32_TRUE
+    }
+    if buf_chars < req32 {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    let encoded = if wide { encode_multi_sz_w(items.view_of()) } else { encode_multi_sz_a(items.view_of()) }
+    if !guest_write_exact(buf_va, encoded.view_of()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// `SetupGetMultiSzFieldA`: read fields from `field_index` (1-based) to end as narrow `MULTI_SZ`.
+pub fn setup_get_multi_sz_field_a(
+    state: SetupApiState,
+    ctx_va: u64,
+    field_index: u32,
+    buf_va: u64,
+    buf_chars: u32,
+    required_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    setup_get_multi_sz_field_impl(state, ctx_va, field_index, buf_va, buf_chars, required_size_va, false)
+}
+
+/// `SetupGetMultiSzFieldW`: read fields from `field_index` (1-based) to end as UTF-16LE `MULTI_SZ`.
+pub fn setup_get_multi_sz_field_w(
+    state: SetupApiState,
+    ctx_va: u64,
+    field_index: u32,
+    buf_va: u64,
+    buf_chars: u32,
+    required_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    setup_get_multi_sz_field_impl(state, ctx_va, field_index, buf_va, buf_chars, required_size_va, true)
+}
+
+priv fn parse_inf_hex_byte(text: str) -> Option<u8> {
+    let raw: [u8] = text
+    let (s, e) = trim_ascii_bounds(raw, 0, raw.len())
+    if s == e {
+        return .None
+    }
+    let i = s
+    if i + 2 <= e && raw[i] == '0' && (raw[i + 1] == 'x' || raw[i + 1] == 'X') {
+        i += 2
+    }
+    let digits = e - i
+    if digits == 0 || digits > 2 {
+        return .None
+    }
+    let .Some(d0) = std.enc.hex_nibble(raw[i]) else { return .None }
+    if digits == 1 {
+        return .Some(d0)
+    }
+    let .Some(d1) = std.enc.hex_nibble(raw[i + 1]) else { return .None }
+    .Some((d0 << 4) | d1)
+}
+
+/// `SetupGetBinaryField`: parse comma-separated hex byte fields from `field_index` (1-based) to end.
+pub fn setup_get_binary_field(
+    state: SetupApiState,
+    ctx_va: u64,
+    field_index: u32,
+    buf_va: u64,
+    buf_bytes: u32,
+    required_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ctx_va == 0 || field_index == 0u32 || (buf_va == 0 && buf_bytes != 0u32) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(ctx) = guest_read_inf_context(ctx_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some((raw, sec_idx, line_idx)) = resolve_inf_context(state, ctx) else {
+        return WIN32_FALSE
+    }
+    let .Some(inf) = state.inf_handles.get(raw) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let field_count = inf.sections[sec_idx].lines[line_idx].fields.len()
+    let start = (field_index - 1u32).to_u64()
+    if start >= field_count {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let out: Vec<u8> = Vec.with_capacity(field_count - start)
+    for i in start..field_count {
+        let .Some(tok) = get_expanded_field(inf, sec_idx, line_idx, (i + 1).to_u32()) else {
+            set_last_error(ERROR_INVALID_DATA)
+            return WIN32_FALSE
+        }
+        let .Some(byte) = parse_inf_hex_byte(tok) else {
+            set_last_error(ERROR_INVALID_DATA)
+            return WIN32_FALSE
+        }
+        out.push(byte)
+    }
+    let .Some(req32) = u64_to_u32_checked(out.len()) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    if !write_opt_u32(required_size_va, req32) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if buf_va == 0 {
+        return WIN32_TRUE
+    }
+    if buf_bytes < req32 {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    if !guest_write_exact(buf_va, out.view_of()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}

@@ -1,0 +1,604 @@
+/// `DllRegistry` export registration and Win64 ABI dispatch for `setupapi.dll`
+/// (49 exports: 15 `SetupDi*` + 21 `Setup*` INF + 13 re-exported `CM_*`) and
+/// `cfgmgr32.dll` (13 `CM_*` exports sharing the same 13 dispatch slots).
+///
+/// In `port_manifest.dll_map.canonical_dll`, `api-ms-win-devices-config-*`
+/// (including `api-ms-win-devices-config-l1-1-1.dll`) and `ext-ms-win-setupapi-*`
+/// canonicalize to `setupapi.dll`, while `api-ms-win-devices-query-l1-1-1.dll`
+/// canonicalizes to `cfgmgr32.dll`. Registering `CM_*` on both `setupapi.dll`
+/// and `cfgmgr32.dll` covers all of those paths without adding ad-hoc aliases.
+///
+/// Win64 `HostCall` stack-argument convention: arguments `0..=3` arrive in
+/// `rcx`, `rdx`, `r8`, `r9`; argument `4 + k` (`k >= 0`) lives at
+/// `[rsp + 0x20 + k * 8]` (read unaligned-safely via `port_guest_mem`).
+namespace win32_setupapi
+
+/// Canonical DLL name for `setupapi.dll`.
+pub const SETUPAPI_DLL: str = "setupapi.dll"
+/// Canonical DLL name for `cfgmgr32.dll`.
+pub const CFGMGR32_DLL: str = "cfgmgr32.dll"
+
+/// Number of `SetupDi*` exports.
+pub const SETUPDI_EXPORT_COUNT: u64 = 15
+/// Number of `Setup*` INF exports.
+pub const INF_EXPORT_COUNT: u64 = 21
+/// Number of `CM_*` exports registered on `cfgmgr32.dll` (and re-exported by `setupapi.dll`).
+pub const CFGMGR32_EXPORT_COUNT: u64 = 13
+/// Total exports registered on `setupapi.dll` (`15 + 21 + 13 = 49`).
+pub const SETUPAPI_EXPORT_COUNT: u64 = 49
+/// Total distinct export dispatch slots (`49`).
+pub const EXPORT_COUNT: u64 = 49
+/// Total `(dll, symbol)` bindings registered across `setupapi.dll` and `cfgmgr32.dll` (`49 + 13 = 62`).
+pub const TOTAL_REGISTERED_BINDINGS: u64 = 62
+
+/// First dispatch index belonging to `CM_*` exports inside `SETUPAPI_EXPORT_NAMES`.
+pub const CFGMGR32_FIRST_INDEX: u64 = 36
+
+/// Exclusive upper bound of the default dispatch token range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Byte offset from `rsp` to the 5th Win64 argument (`[rsp + 0x20 + k * 8]`).
+pub const WIN64_STACK_ARG_BASE: u64 = 0x20
+
+/// All 49 exports registered under `setupapi.dll`, in canonical dispatch order.
+pub const SETUPAPI_EXPORT_NAMES: [str; 49] = [
+    // SetupDi* (0..15)
+    "SetupDiGetClassDevsA",
+    "SetupDiGetClassDevsW",
+    "SetupDiDestroyDeviceInfoList",
+    "SetupDiEnumDeviceInfo",
+    "SetupDiEnumDeviceInterfaces",
+    "SetupDiGetDeviceInterfaceDetailA",
+    "SetupDiGetDeviceInterfaceDetailW",
+    "SetupDiGetDeviceRegistryPropertyA",
+    "SetupDiGetDeviceRegistryPropertyW",
+    "SetupDiGetDeviceInstanceIdA",
+    "SetupDiGetDeviceInstanceIdW",
+    "SetupDiGetDevicePropertyW",
+    "SetupDiOpenDevRegKey",
+    "SetupDiClassNameFromGuidA",
+    "SetupDiClassNameFromGuidW",
+    // Setup* INF (15..36)
+    "SetupOpenInfFileA",
+    "SetupOpenInfFileW",
+    "SetupOpenAppendInfFileA",
+    "SetupOpenAppendInfFileW",
+    "SetupCloseInfFile",
+    "SetupGetLineCountA",
+    "SetupGetLineCountW",
+    "SetupFindFirstLineA",
+    "SetupFindFirstLineW",
+    "SetupFindNextLine",
+    "SetupFindNextMatchLineA",
+    "SetupFindNextMatchLineW",
+    "SetupGetLineByIndexA",
+    "SetupGetLineByIndexW",
+    "SetupGetFieldCount",
+    "SetupGetStringFieldA",
+    "SetupGetStringFieldW",
+    "SetupGetIntField",
+    "SetupGetMultiSzFieldA",
+    "SetupGetMultiSzFieldW",
+    "SetupGetBinaryField",
+    // CM_* re-exports (36..49)
+    "CM_Get_Device_ID_Size",
+    "CM_Get_Device_IDA",
+    "CM_Get_Device_IDW",
+    "CM_Get_Parent",
+    "CM_Get_Child",
+    "CM_Get_Sibling",
+    "CM_Locate_DevNodeA",
+    "CM_Locate_DevNodeW",
+    "CM_Get_DevNode_PropertyW",
+    "CM_Get_Device_Interface_List_SizeA",
+    "CM_Get_Device_Interface_List_SizeW",
+    "CM_Get_Device_Interface_ListA",
+    "CM_Get_Device_Interface_ListW",
+]
+
+/// All 13 `CM_*` exports registered under `cfgmgr32.dll`.
+pub const CFGMGR32_EXPORT_NAMES: [str; 13] = [
+    "CM_Get_Device_ID_Size",
+    "CM_Get_Device_IDA",
+    "CM_Get_Device_IDW",
+    "CM_Get_Parent",
+    "CM_Get_Child",
+    "CM_Get_Sibling",
+    "CM_Locate_DevNodeA",
+    "CM_Locate_DevNodeW",
+    "CM_Get_DevNode_PropertyW",
+    "CM_Get_Device_Interface_List_SizeA",
+    "CM_Get_Device_Interface_List_SizeW",
+    "CM_Get_Device_Interface_ListA",
+    "CM_Get_Device_Interface_ListW",
+]
+
+/// Typed identifier for every distinct export implemented by `win32_setupapi`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Export {
+    SetupDiGetClassDevsA
+    SetupDiGetClassDevsW
+    SetupDiDestroyDeviceInfoList
+    SetupDiEnumDeviceInfo
+    SetupDiEnumDeviceInterfaces
+    SetupDiGetDeviceInterfaceDetailA
+    SetupDiGetDeviceInterfaceDetailW
+    SetupDiGetDeviceRegistryPropertyA
+    SetupDiGetDeviceRegistryPropertyW
+    SetupDiGetDeviceInstanceIdA
+    SetupDiGetDeviceInstanceIdW
+    SetupDiGetDevicePropertyW
+    SetupDiOpenDevRegKey
+    SetupDiClassNameFromGuidA
+    SetupDiClassNameFromGuidW
+    SetupOpenInfFileA
+    SetupOpenInfFileW
+    SetupOpenAppendInfFileA
+    SetupOpenAppendInfFileW
+    SetupCloseInfFile
+    SetupGetLineCountA
+    SetupGetLineCountW
+    SetupFindFirstLineA
+    SetupFindFirstLineW
+    SetupFindNextLine
+    SetupFindNextMatchLineA
+    SetupFindNextMatchLineW
+    SetupGetLineByIndexA
+    SetupGetLineByIndexW
+    SetupGetFieldCount
+    SetupGetStringFieldA
+    SetupGetStringFieldW
+    SetupGetIntField
+    SetupGetMultiSzFieldA
+    SetupGetMultiSzFieldW
+    SetupGetBinaryField
+    CmGetDeviceIdSize
+    CmGetDeviceIdA
+    CmGetDeviceIdW
+    CmGetParent
+    CmGetChild
+    CmGetSibling
+    CmLocateDevNodeA
+    CmLocateDevNodeW
+    CmGetDevNodePropertyW
+    CmGetDeviceInterfaceListSizeA
+    CmGetDeviceInterfaceListSizeW
+    CmGetDeviceInterfaceListA
+    CmGetDeviceInterfaceListW
+}
+
+/// Errors returned by `register_exports_at` when a caller-supplied range is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Return the zero-based dispatch index (`0..EXPORT_COUNT`) of `export`.
+pub fn Export.index(export: Export) -> u64 {
+    match export {
+        .SetupDiGetClassDevsA => 0
+        .SetupDiGetClassDevsW => 1
+        .SetupDiDestroyDeviceInfoList => 2
+        .SetupDiEnumDeviceInfo => 3
+        .SetupDiEnumDeviceInterfaces => 4
+        .SetupDiGetDeviceInterfaceDetailA => 5
+        .SetupDiGetDeviceInterfaceDetailW => 6
+        .SetupDiGetDeviceRegistryPropertyA => 7
+        .SetupDiGetDeviceRegistryPropertyW => 8
+        .SetupDiGetDeviceInstanceIdA => 9
+        .SetupDiGetDeviceInstanceIdW => 10
+        .SetupDiGetDevicePropertyW => 11
+        .SetupDiOpenDevRegKey => 12
+        .SetupDiClassNameFromGuidA => 13
+        .SetupDiClassNameFromGuidW => 14
+        .SetupOpenInfFileA => 15
+        .SetupOpenInfFileW => 16
+        .SetupOpenAppendInfFileA => 17
+        .SetupOpenAppendInfFileW => 18
+        .SetupCloseInfFile => 19
+        .SetupGetLineCountA => 20
+        .SetupGetLineCountW => 21
+        .SetupFindFirstLineA => 22
+        .SetupFindFirstLineW => 23
+        .SetupFindNextLine => 24
+        .SetupFindNextMatchLineA => 25
+        .SetupFindNextMatchLineW => 26
+        .SetupGetLineByIndexA => 27
+        .SetupGetLineByIndexW => 28
+        .SetupGetFieldCount => 29
+        .SetupGetStringFieldA => 30
+        .SetupGetStringFieldW => 31
+        .SetupGetIntField => 32
+        .SetupGetMultiSzFieldA => 33
+        .SetupGetMultiSzFieldW => 34
+        .SetupGetBinaryField => 35
+        .CmGetDeviceIdSize => 36
+        .CmGetDeviceIdA => 37
+        .CmGetDeviceIdW => 38
+        .CmGetParent => 39
+        .CmGetChild => 40
+        .CmGetSibling => 41
+        .CmLocateDevNodeA => 42
+        .CmLocateDevNodeW => 43
+        .CmGetDevNodePropertyW => 44
+        .CmGetDeviceInterfaceListSizeA => 45
+        .CmGetDeviceInterfaceListSizeW => 46
+        .CmGetDeviceInterfaceListA => 47
+        .CmGetDeviceInterfaceListW => 48
+    }
+}
+
+/// Resolve a zero-based index (`0..EXPORT_COUNT`) back to an `Export`.
+pub fn Export.from_index(idx: u64) -> Option<Export> {
+    match idx {
+        0 => .Some(.SetupDiGetClassDevsA)
+        1 => .Some(.SetupDiGetClassDevsW)
+        2 => .Some(.SetupDiDestroyDeviceInfoList)
+        3 => .Some(.SetupDiEnumDeviceInfo)
+        4 => .Some(.SetupDiEnumDeviceInterfaces)
+        5 => .Some(.SetupDiGetDeviceInterfaceDetailA)
+        6 => .Some(.SetupDiGetDeviceInterfaceDetailW)
+        7 => .Some(.SetupDiGetDeviceRegistryPropertyA)
+        8 => .Some(.SetupDiGetDeviceRegistryPropertyW)
+        9 => .Some(.SetupDiGetDeviceInstanceIdA)
+        10 => .Some(.SetupDiGetDeviceInstanceIdW)
+        11 => .Some(.SetupDiGetDevicePropertyW)
+        12 => .Some(.SetupDiOpenDevRegKey)
+        13 => .Some(.SetupDiClassNameFromGuidA)
+        14 => .Some(.SetupDiClassNameFromGuidW)
+        15 => .Some(.SetupOpenInfFileA)
+        16 => .Some(.SetupOpenInfFileW)
+        17 => .Some(.SetupOpenAppendInfFileA)
+        18 => .Some(.SetupOpenAppendInfFileW)
+        19 => .Some(.SetupCloseInfFile)
+        20 => .Some(.SetupGetLineCountA)
+        21 => .Some(.SetupGetLineCountW)
+        22 => .Some(.SetupFindFirstLineA)
+        23 => .Some(.SetupFindFirstLineW)
+        24 => .Some(.SetupFindNextLine)
+        25 => .Some(.SetupFindNextMatchLineA)
+        26 => .Some(.SetupFindNextMatchLineW)
+        27 => .Some(.SetupGetLineByIndexA)
+        28 => .Some(.SetupGetLineByIndexW)
+        29 => .Some(.SetupGetFieldCount)
+        30 => .Some(.SetupGetStringFieldA)
+        31 => .Some(.SetupGetStringFieldW)
+        32 => .Some(.SetupGetIntField)
+        33 => .Some(.SetupGetMultiSzFieldA)
+        34 => .Some(.SetupGetMultiSzFieldW)
+        35 => .Some(.SetupGetBinaryField)
+        36 => .Some(.CmGetDeviceIdSize)
+        37 => .Some(.CmGetDeviceIdA)
+        38 => .Some(.CmGetDeviceIdW)
+        39 => .Some(.CmGetParent)
+        40 => .Some(.CmGetChild)
+        41 => .Some(.CmGetSibling)
+        42 => .Some(.CmLocateDevNodeA)
+        43 => .Some(.CmLocateDevNodeW)
+        44 => .Some(.CmGetDevNodePropertyW)
+        45 => .Some(.CmGetDeviceInterfaceListSizeA)
+        46 => .Some(.CmGetDeviceInterfaceListSizeW)
+        47 => .Some(.CmGetDeviceInterfaceListA)
+        48 => .Some(.CmGetDeviceInterfaceListW)
+        _ => .None
+    }
+}
+
+/// Return the exact, case-sensitive Win32 export name of `export`.
+pub fn Export.name(export: Export) -> str {
+    SETUPAPI_EXPORT_NAMES[export.index()].clone()
+}
+
+/// Look up an `Export` by exact, case-sensitive Win32 export name.
+pub fn Export.from_name(name: str) -> Option<Export> {
+    for i in 0u64..EXPORT_COUNT {
+        if SETUPAPI_EXPORT_NAMES[i] == name {
+            return Export.from_index(i)
+        }
+    }
+    .None
+}
+
+/// Return the default synthetic `FnPtr` token assigned by `register_exports`.
+pub fn Export.id(export: Export) -> u64 {
+    DISPATCH_BASE + (export.index() * DISPATCH_STRIDE)
+}
+
+/// Decode a default synthetic `FnPtr` token back to an `Export`.
+pub fn Export.from_id(id: u64) -> Option<Export> {
+    if id < DISPATCH_BASE || id >= DISPATCH_END {
+        return .None
+    }
+    let off = id - DISPATCH_BASE
+    if (off % DISPATCH_STRIDE) != 0 {
+        return .None
+    }
+    Export.from_index(off / DISPATCH_STRIDE)
+}
+
+/// Register all 49 exports on `setupapi.dll` and all 13 `CM_*` exports on
+/// `cfgmgr32.dll` using `DISPATCH_BASE` and `DISPATCH_STRIDE` (`16`).
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    for i in 0u64..SETUPAPI_EXPORT_COUNT {
+        let name = SETUPAPI_EXPORT_NAMES[i]
+        let target = DISPATCH_BASE + (i * DISPATCH_STRIDE)
+        reg.register_export(SETUPAPI_DLL, .Name(name.clone()), .FnPtr(target))
+    }
+    for j in 0u64..CFGMGR32_EXPORT_COUNT {
+        let name = CFGMGR32_EXPORT_NAMES[j]
+        let target = DISPATCH_BASE + ((CFGMGR32_FIRST_INDEX + j) * DISPATCH_STRIDE)
+        reg.register_export(CFGMGR32_DLL, .Name(name.clone()), .FnPtr(target))
+    }
+}
+
+/// Register all 49 exports at `base + i * stride` (validated atomically before mutation).
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0 {
+        fail .NullBase
+    }
+    if stride == 0 {
+        fail .ZeroStride
+    }
+    let span = std.u64.checked_mul(EXPORT_COUNT - 1, stride) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    let _ = std.u64.checked_add(base, span) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    for i in 0u64..SETUPAPI_EXPORT_COUNT {
+        let name = SETUPAPI_EXPORT_NAMES[i]
+        let target = base + (i * stride)
+        reg.register_export(SETUPAPI_DLL, .Name(name.clone()), .FnPtr(target))
+    }
+    for j in 0u64..CFGMGR32_EXPORT_COUNT {
+        let name = CFGMGR32_EXPORT_NAMES[j]
+        let target = base + ((CFGMGR32_FIRST_INDEX + j) * stride)
+        reg.register_export(CFGMGR32_DLL, .Name(name.clone()), .FnPtr(target))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe Win64 `HostCall` argument reader (`[rsp + 0x20 + k * 8]`)
+// ---------------------------------------------------------------------------
+
+/// Win64 integer entry registers (`rcx`, `rdx`, `r8`, `r9`) and `rsp` at a
+/// `HostCall` boundary (5th argument lives at `[rsp + 0x20]`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub rsp: u64 = 0
+}
+
+/// Construct `Win64Args` from `rcx`, `rdx`, `r8`, `r9`, and `rsp`.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Read the `k`-th Win64 stack argument (`[rsp + 0x20 + k * 8]`) unaligned-safely.
+pub fn win64_stack_arg(rsp: u64, k: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if rsp == 0 {
+        return .None
+    }
+    let .Ok(slot_off) = (try port_bytes.checked_mul_u64(k, 8)) else { return .None }
+    let .Ok(total_off) = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_BASE, slot_off)) else { return .None }
+    let .Ok(addr) = (try port_bytes.checked_add_u64(rsp, total_off)) else { return .None }
+    guest_read_u64(addr)
+}
+
+/// Read zero-based Win64 argument `index` (`0..=3` from registers, `4+` from
+/// `[rsp + 0x20 + (index - 4) * 8]`).
+pub fn Win64Args.try_arg(args: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => .Some(args.rcx)
+        1 => .Some(args.rdx)
+        2 => .Some(args.r8)
+        3 => .Some(args.r9)
+        _ => win64_stack_arg(args.rsp, index - 4)
+    }
+}
+
+/// Read zero-based Win64 argument `index`, defaulting to `0` on unaddressable stack.
+pub fn Win64Args.arg(args: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    args.try_arg(index) ?? 0
+}
+
+/// Read zero-based Win64 argument `index` truncated to its low 32 bits.
+pub fn Win64Args.u32(args: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(args.arg(index))
+}
+
+priv fn bool_to_rax(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+priv fn i32_sext_rax(v: i32) -> u64 {
+    v.to_i64().cast_unsigned()
+}
+
+// ---------------------------------------------------------------------------
+// Dispatchers
+// ---------------------------------------------------------------------------
+
+/// Dispatch a resolved `Export` with Win64 `HostCall` arguments.
+pub fn dispatch_setupapi_export(
+    mut state: SetupApiState,
+    vfs: win32_rt_base.Vfs,
+    export: Export,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    match export {
+        .SetupDiGetClassDevsA => setup_di_get_class_devs_a(
+            mut state, args.rcx, args.rdx, args.r8, low_u32(args.r9),
+        )
+        .SetupDiGetClassDevsW => setup_di_get_class_devs_w(
+            mut state, args.rcx, args.rdx, args.r8, low_u32(args.r9),
+        )
+        .SetupDiDestroyDeviceInfoList => bool_to_rax(
+            setup_di_destroy_device_info_list(mut state, args.rcx),
+        )
+        .SetupDiEnumDeviceInfo => bool_to_rax(
+            setup_di_enum_device_info(state, args.rcx, low_u32(args.rdx), args.r8),
+        )
+        .SetupDiEnumDeviceInterfaces => bool_to_rax(setup_di_enum_device_interfaces(
+            state, args.rcx, args.rdx, args.r8, low_u32(args.r9), args.arg(4),
+        ))
+        .SetupDiGetDeviceInterfaceDetailA => bool_to_rax(setup_di_get_device_interface_detail_a(
+            state, args.rcx, args.rdx, args.r8, low_u32(args.r9), args.arg(4), args.arg(5),
+        ))
+        .SetupDiGetDeviceInterfaceDetailW => bool_to_rax(setup_di_get_device_interface_detail_w(
+            state, args.rcx, args.rdx, args.r8, low_u32(args.r9), args.arg(4), args.arg(5),
+        ))
+        .SetupDiGetDeviceRegistryPropertyA => bool_to_rax(setup_di_get_device_registry_property_a(
+            state, args.rcx, args.rdx, low_u32(args.r8), args.r9, args.arg(4), args.u32(5), args.arg(6),
+        ))
+        .SetupDiGetDeviceRegistryPropertyW => bool_to_rax(setup_di_get_device_registry_property_w(
+            state, args.rcx, args.rdx, low_u32(args.r8), args.r9, args.arg(4), args.u32(5), args.arg(6),
+        ))
+        .SetupDiGetDeviceInstanceIdA => bool_to_rax(setup_di_get_device_instance_id_a(
+            state, args.rcx, args.rdx, args.r8, low_u32(args.r9), args.arg(4),
+        ))
+        .SetupDiGetDeviceInstanceIdW => bool_to_rax(setup_di_get_device_instance_id_w(
+            state, args.rcx, args.rdx, args.r8, low_u32(args.r9), args.arg(4),
+        ))
+        .SetupDiGetDevicePropertyW => bool_to_rax(setup_di_get_device_property_w(
+            state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4), args.u32(5), args.arg(6), args.u32(7),
+        ))
+        .SetupDiOpenDevRegKey => setup_di_open_dev_reg_key(
+            state, args.rcx, args.rdx, low_u32(args.r8), low_u32(args.r9), args.u32(4), args.u32(5),
+        )
+        .SetupDiClassNameFromGuidA => bool_to_rax(setup_di_class_name_from_guid_a(
+            args.rcx, args.rdx, low_u32(args.r8), args.r9,
+        ))
+        .SetupDiClassNameFromGuidW => bool_to_rax(setup_di_class_name_from_guid_w(
+            args.rcx, args.rdx, low_u32(args.r8), args.r9,
+        ))
+        .SetupOpenInfFileA => setup_open_inf_file_a(
+            mut state, vfs, args.rcx, args.rdx, low_u32(args.r8), args.r9,
+        )
+        .SetupOpenInfFileW => setup_open_inf_file_w(
+            mut state, vfs, args.rcx, args.rdx, low_u32(args.r8), args.r9,
+        )
+        .SetupOpenAppendInfFileA => bool_to_rax(setup_open_append_inf_file_a(
+            mut state, vfs, args.rcx, args.rdx, args.r8,
+        ))
+        .SetupOpenAppendInfFileW => bool_to_rax(setup_open_append_inf_file_w(
+            mut state, vfs, args.rcx, args.rdx, args.r8,
+        ))
+        .SetupCloseInfFile => {
+            setup_close_inf_file(mut state, args.rcx)
+            0
+        }
+        .SetupGetLineCountA => i32_sext_rax(setup_get_line_count_a(state, args.rcx, args.rdx))
+        .SetupGetLineCountW => i32_sext_rax(setup_get_line_count_w(state, args.rcx, args.rdx))
+        .SetupFindFirstLineA => bool_to_rax(setup_find_first_line_a(
+            state, args.rcx, args.rdx, args.r8, args.r9,
+        ))
+        .SetupFindFirstLineW => bool_to_rax(setup_find_first_line_w(
+            state, args.rcx, args.rdx, args.r8, args.r9,
+        ))
+        .SetupFindNextLine => bool_to_rax(setup_find_next_line(state, args.rcx, args.rdx))
+        .SetupFindNextMatchLineA => bool_to_rax(setup_find_next_match_line_a(
+            state, args.rcx, args.rdx, args.r8,
+        ))
+        .SetupFindNextMatchLineW => bool_to_rax(setup_find_next_match_line_w(
+            state, args.rcx, args.rdx, args.r8,
+        ))
+        .SetupGetLineByIndexA => bool_to_rax(setup_get_line_by_index_a(
+            state, args.rcx, args.rdx, low_u32(args.r8), args.r9,
+        ))
+        .SetupGetLineByIndexW => bool_to_rax(setup_get_line_by_index_w(
+            state, args.rcx, args.rdx, low_u32(args.r8), args.r9,
+        ))
+        .SetupGetFieldCount => setup_get_field_count(state, args.rcx).to_u64()
+        .SetupGetStringFieldA => bool_to_rax(setup_get_string_field_a(
+            state, args.rcx, low_u32(args.rdx), args.r8, low_u32(args.r9), args.arg(4),
+        ))
+        .SetupGetStringFieldW => bool_to_rax(setup_get_string_field_w(
+            state, args.rcx, low_u32(args.rdx), args.r8, low_u32(args.r9), args.arg(4),
+        ))
+        .SetupGetIntField => bool_to_rax(setup_get_int_field(
+            state, args.rcx, low_u32(args.rdx), args.r8,
+        ))
+        .SetupGetMultiSzFieldA => bool_to_rax(setup_get_multi_sz_field_a(
+            state, args.rcx, low_u32(args.rdx), args.r8, low_u32(args.r9), args.arg(4),
+        ))
+        .SetupGetMultiSzFieldW => bool_to_rax(setup_get_multi_sz_field_w(
+            state, args.rcx, low_u32(args.rdx), args.r8, low_u32(args.r9), args.arg(4),
+        ))
+        .SetupGetBinaryField => bool_to_rax(setup_get_binary_field(
+            state, args.rcx, low_u32(args.rdx), args.r8, low_u32(args.r9), args.arg(4),
+        ))
+        .CmGetDeviceIdSize => cm_get_device_id_size(
+            state, args.rcx, low_u32(args.rdx), low_u32(args.r8),
+        ).to_u64()
+        .CmGetDeviceIdA => cm_get_device_id_a(
+            state, low_u32(args.rcx), args.rdx, low_u32(args.r8), low_u32(args.r9),
+        ).to_u64()
+        .CmGetDeviceIdW => cm_get_device_id_w(
+            state, low_u32(args.rcx), args.rdx, low_u32(args.r8), low_u32(args.r9),
+        ).to_u64()
+        .CmGetParent => cm_get_parent(
+            state, args.rcx, low_u32(args.rdx), low_u32(args.r8),
+        ).to_u64()
+        .CmGetChild => cm_get_child(
+            state, args.rcx, low_u32(args.rdx), low_u32(args.r8),
+        ).to_u64()
+        .CmGetSibling => cm_get_sibling(
+            state, args.rcx, low_u32(args.rdx), low_u32(args.r8),
+        ).to_u64()
+        .CmLocateDevNodeA => cm_locate_devnode_a(
+            state, args.rcx, args.rdx, low_u32(args.r8),
+        ).to_u64()
+        .CmLocateDevNodeW => cm_locate_devnode_w(
+            state, args.rcx, args.rdx, low_u32(args.r8),
+        ).to_u64()
+        .CmGetDevNodePropertyW => cm_get_devnode_property_w(
+            state, low_u32(args.rcx), args.rdx, args.r8, args.r9, args.arg(4), args.u32(5),
+        ).to_u64()
+        .CmGetDeviceInterfaceListSizeA => cm_get_device_interface_list_size_a(
+            state, args.rcx, args.rdx, args.r8, low_u32(args.r9),
+        ).to_u64()
+        .CmGetDeviceInterfaceListSizeW => cm_get_device_interface_list_size_w(
+            state, args.rcx, args.rdx, args.r8, low_u32(args.r9),
+        ).to_u64()
+        .CmGetDeviceInterfaceListA => cm_get_device_interface_list_a(
+            state, args.rcx, args.rdx, args.r8, low_u32(args.r9), args.u32(4),
+        ).to_u64()
+        .CmGetDeviceInterfaceListW => cm_get_device_interface_list_w(
+            state, args.rcx, args.rdx, args.r8, low_u32(args.r9), args.u32(4),
+        ).to_u64()
+    }
+}
+
+/// Dispatch a `setupapi.dll` / `cfgmgr32.dll` export by exact Win32 symbol `name`.
+/// Returns `.None` if `name` is not implemented by this package.
+pub fn dispatch_setupapi(
+    mut state: SetupApiState,
+    vfs: win32_rt_base.Vfs,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(export) = Export.from_name(name) else { return .None }
+    .Some(dispatch_setupapi_export(mut state, vfs, export, args))
+}
+
+/// Dispatch a `setupapi.dll` / `cfgmgr32.dll` export by its default `register_exports`
+/// `FnPtr` token (`DISPATCH_BASE + index * DISPATCH_STRIDE`).
+pub fn dispatch_setupapi_id(
+    mut state: SetupApiState,
+    vfs: win32_rt_base.Vfs,
+    id: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(export) = Export.from_id(id) else { return .None }
+    .Some(dispatch_setupapi_export(mut state, vfs, export, args))
+}

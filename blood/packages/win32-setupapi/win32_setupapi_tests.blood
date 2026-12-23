@@ -1,0 +1,1054 @@
+/// Comprehensive unit and integration test suite for `win32_setupapi`.
+///
+/// Covers Win64 ABI layouts, disjoint handle tags, `DeviceTree` CRUD and
+/// `SetupDi*` filtering/enumeration, two-call `SetupDiGetDeviceInterfaceDetail{A,W}`
+/// with strict Win64 `cbSize = 8` validation, `SetupDiGetDeviceRegistryProperty{A,W}`,
+/// `SetupDiGetDevicePropertyW`, `SetupDiGetDeviceInstanceId{A,W}`,
+/// `SetupDiOpenDevRegKey`, `SetupDiClassNameFromGuid{A,W}`, `CM_*` traversal
+/// and double-NUL interface lists, BOM-aware `.inf` parsing over `MemFs`
+/// (comments, continuations, quoted commas, `""` escapes, `%Strings%` cycle
+/// and depth `<= 16` guard, multibyte UTF-8 comments, appends, `LayoutFile`),
+/// unaligned `+1` guest buffers, stale/cross-tag handle rejection,
+/// `SetupApiState.destroy()`, `DllRegistry` routing, and Win64 `[rsp + 0x20 + k*8]`
+/// dispatch. Every test frees allocated guest memory and clears TLS slot `3`.
+namespace win32_setupapi
+
+priv fn alloc_scratch(pages: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let unit = if ps == 0 { 4096 } else { ps }
+    let len = unit * pages
+    let base = port_guest_mem.vm_alloc(0, len, port_guest_mem.PROT_RW, false)?
+    (base, len)
+}
+
+priv fn free_scratch(base: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = try port_guest_mem.vm_free(base, len)
+    set_last_error(ERROR_SUCCESS)
+}
+
+priv fn make_test_vfs() -> win32_rt_base.Vfs fails { win32_rt_base.VfsError } {
+    win32_rt_base.Vfs.new(win32_rt_base.VfsConfig.new("/drive_c", "C:\\Work", .None))?
+}
+
+priv fn write_memfs_text(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(p) && !p.is_empty() && p != "/" {
+        std.sys.Fs.make_dir_all(p.to_owned())?
+    }
+    std.sys.write_text(path, body)?
+}
+
+priv fn write_memfs_bytes(path: str, move data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(p) && !p.is_empty() && p != "/" {
+        std.sys.Fs.make_dir_all(p.to_owned())?
+    }
+    std.sys.Fs.write(path, data)?
+}
+
+priv fn write_guest_guid(va: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys } {
+    let arr = g.to_le_bytes()
+    assert guest_write_exact(va, arr)
+}
+
+priv fn write_guest_devpropkey(va: u64, k: DevPropKey) needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 20] = [0u8; 20]
+    assert (try k.write_le(mut buf, 0)).is_ok()
+    assert guest_write_exact(va, buf)
+}
+
+priv fn write_guest_cstr_w(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(text)
+    assert guest_write_exact(va, enc.view_of())
+}
+
+priv fn write_guest_cstr_a(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1)
+    out.push_str(text)
+    out.push_byte(0u8)
+    let v = std.bytes.Bytes.into_vec(move out)
+    assert guest_write_exact(va, v.view_of())
+}
+
+priv fn read_guest_multi_sz_w(va: u64, total_units: u64) -> Vec<str> needs { port_guest_mem.GuestMemSys } {
+    let raw = Vec.zeroed_u8(total_units * 2)
+    assert guest_read_exact(va, mut raw.view_of_mut())
+    let items: Vec<str> = Vec.new()
+    let pos: u64 = 0
+    while pos + 2 <= raw.len() {
+        let u = std.bytes.load_u16_le(raw.view_of(), pos)
+        if u == 0u16 {
+            break
+        }
+        let start = pos
+        while pos + 2 <= raw.len() && std.bytes.load_u16_le(raw.view_of(), pos) != 0u16 {
+            pos += 2
+        }
+        assert pos + 2 <= raw.len()
+        match (try port_bytes.decode_utf16_le(raw.view_range(start, pos))) {
+            .Ok(s) => items.push(move s)
+            .Err(_) => assert false
+        }
+        pos += 2
+    }
+    items
+}
+
+priv fn read_guest_multi_sz_a(va: u64, total_bytes: u64) -> Vec<str> needs { port_guest_mem.GuestMemSys } {
+    let raw = Vec.zeroed_u8(total_bytes)
+    assert guest_read_exact(va, mut raw.view_of_mut())
+    let items: Vec<str> = Vec.new()
+    let pos: u64 = 0
+    while pos < raw.len() {
+        if raw[pos] == 0u8 {
+            break
+        }
+        let start = pos
+        while pos < raw.len() && raw[pos] != 0u8 {
+            pos += 1
+        }
+        assert pos < raw.len()
+        match (try std.text.from_utf8_slice(raw.view_range(start, pos))) {
+            .Ok(s) => items.push(move s)
+            .Err(_) => assert false
+        }
+        pos += 1
+    }
+    items
+}
+
+priv fn assert_register_err(res: Result<(), RegisterError>, expected: RegisterError) {
+    match res {
+        .Ok(_) => assert false
+        .Err(err) => assert err == expected
+    }
+}
+
+priv const GUID_IFACE_DISPLAY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x5B45_201D, data2: 0xF2F2, data3: 0x4F3B,
+    data4: [0x85, 0xBB, 0x30, 0xFF, 0x1F, 0x95, 0x35, 0x99],
+}
+
+priv const DEVPKEY_CUSTOM_LABEL: DevPropKey = DevPropKey {
+    fmtid: port_bytes.Guid {
+        data1: 0xA45C_254E, data2: 0xDF1C, data3: 0x4EFD,
+        data4: [0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0],
+    },
+    pid: 14u32,
+}
+
+priv fn seed_sample_tree(mut state: SetupApiState) -> (u32, u32, u32, u32, u32) {
+    let root_usb = state.devices.add_device(
+        0u32,
+        "USB\\ROOT_HUB30\\4&1000&0",
+        GUID_DEVCLASS_USB,
+        true,
+    )
+    let hid_pad = state.devices.add_device(
+        root_usb,
+        "HID\\VID_1234&PID_5678\\6&2000&0&0000",
+        GUID_DEVCLASS_HIDCLASS,
+        true,
+    )
+    let hid_kbd = state.devices.add_device(
+        root_usb,
+        "HID\\VID_1234&PID_9ABC\\6&2000&0&0001",
+        GUID_DEVCLASS_HIDCLASS,
+        true,
+    )
+    let hid_offline = state.devices.add_device(
+        root_usb,
+        "HID\\VID_1234&PID_0000\\6&2000&0&0002",
+        GUID_DEVCLASS_HIDCLASS,
+        false,
+    )
+    let gpu = state.devices.add_device(
+        0u32,
+        "PCI\\VEN_106B&DEV_0001&SUBSYS_00000000\\3&3000&0&00",
+        GUID_DEVCLASS_DISPLAY,
+        true,
+    )
+
+    assert state.devices.set_reg_property(hid_pad, SPDRP_DEVICEDESC, .Sz("HID-compliant controller"))
+    assert state.devices.set_reg_property(
+        hid_pad,
+        SPDRP_HARDWAREID,
+        .MultiSz(["HID\\VID_1234&PID_5678&REV_0100", "HID\\VID_1234&PID_5678"]),
+    )
+    assert state.devices.set_reg_property(hid_pad, SPDRP_BUSNUMBER, .Dword(7u32))
+    assert state.devices.set_reg_property(hid_pad, SPDRP_ADDRESS, .Dword(2u32))
+    assert state.devices.set_reg_property(hid_pad, SPDRP_INSTALL_STATE, .Dword(0u32))
+    assert state.devices.set_reg_property(hid_pad, SPDRP_MFG, .Sz("Generic Vendor"))
+    assert state.devices.set_dev_property(hid_pad, DEVPKEY_CUSTOM_LABEL, DevPropValue.string("Primary Pad"))
+    assert !state.devices.set_dev_property(9999u32, DEVPKEY_CUSTOM_LABEL, DevPropValue.u32_val(0u32))
+    assert state.devices.set_dev_property(hid_pad, DevPropKey.new(DEVPKEY_CUSTOM_LABEL.fmtid, 15u32), DevPropValue.u32_val(42u32))
+    assert state.devices.set_dev_property(hid_pad, DevPropKey.new(DEVPKEY_CUSTOM_LABEL.fmtid, 16u32), DevPropValue.bool_val(true))
+
+    assert state.devices.add_interface(hid_pad, DeviceInterface {
+        interface_class_guid: GUID_DEVINTERFACE_HID
+        path: "\\\\?\\hid#vid_1234&pid_5678#1#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+        flags: SPINT_DEFAULT
+        enabled: true
+    })
+    assert state.devices.add_interface(hid_kbd, DeviceInterface {
+        interface_class_guid: GUID_DEVINTERFACE_HID
+        path: "\\\\?\\hid#vid_1234&pid_9abc#2#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+        flags: 0u32
+        enabled: true
+    })
+    assert state.devices.add_interface(hid_kbd, DeviceInterface {
+        interface_class_guid: GUID_DEVINTERFACE_HID
+        path: "\\\\?\\hid#vid_1234&pid_9abc#disabled#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+        flags: 0u32
+        enabled: false
+    })
+    assert state.devices.add_interface(hid_offline, DeviceInterface {
+        interface_class_guid: GUID_DEVINTERFACE_HID
+        path: "\\\\?\\hid#vid_1234&pid_0000#offline#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+        flags: 0u32
+        enabled: true
+    })
+    assert state.devices.add_interface(gpu, DeviceInterface {
+        interface_class_guid: GUID_IFACE_DISPLAY
+        path: "\\\\?\\pci#ven_106b&dev_0001#0#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}"
+        flags: SPINT_DEFAULT
+        enabled: true
+    })
+    (root_usb, hid_pad, hid_kbd, hid_offline, gpu)
+}
+
+test "abi constants struct sizes and handle tags match Win64 spec" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_5345_5400_0000
+    assert DISPATCH_STRIDE == 16
+    assert HDEVINFO_TAG_BYTE == 0x53u8
+    assert HINF_TAG_BYTE == 0x49u8
+    assert HDEVINFO_HANDLE_TAG == 0x5300_0000_0000_0000
+    assert HINF_HANDLE_TAG == 0x4900_0000_0000_0000
+    assert INVALID_HANDLE_VALUE == std.u64.MAX
+
+    // Disjoint from 0x00, 'D' (0x44), 'R' (0x52), 'T' (0x54), 'W' (0x57), 0xFF
+    assert HDEVINFO_TAG_BYTE != 0x00u8 && HDEVINFO_TAG_BYTE != 0x44u8
+    assert HDEVINFO_TAG_BYTE != 0x52u8 && HDEVINFO_TAG_BYTE != 0x54u8
+    assert HDEVINFO_TAG_BYTE != 0x57u8 && HDEVINFO_TAG_BYTE != 0xFFu8
+    assert HINF_TAG_BYTE != 0x00u8 && HINF_TAG_BYTE != 0x44u8
+    assert HINF_TAG_BYTE != 0x52u8 && HINF_TAG_BYTE != 0x54u8
+    assert HINF_TAG_BYTE != 0x57u8 && HINF_TAG_BYTE != 0xFFu8
+    assert HDEVINFO_TAG_BYTE != HINF_TAG_BYTE
+
+    assert DEVPROPKEY_SIZE == 20
+    assert SP_DEVINFO_DATA_SIZE == 32u32
+    assert SP_DEVICE_INTERFACE_DATA_SIZE == 32u32
+    assert SP_DEVICE_INTERFACE_DETAIL_DATA_A_SIZE == 8u32
+    assert SP_DEVICE_INTERFACE_DETAIL_DATA_W_SIZE == 8u32
+    assert SP_DEVICE_INTERFACE_DETAIL_DATA_PATH_OFFSET == 4
+    assert INFCONTEXT_SIZE == 24
+
+    assert ERROR_DEV_NOT_EXIST == 55u32
+    assert ERROR_SECTION_NOT_FOUND == 0xE000_0101u32
+    assert ERROR_LINE_NOT_FOUND == 0xE000_0102u32
+    assert ERROR_NO_SUCH_DEVINST == 0xE000_020Bu32
+    assert CR_SUCCESS == 0u32 && CR_BUFFER_SMALL == 26u32 && CR_NO_SUCH_VALUE == 37u32
+    assert SPDRP_DEVICEDESC == 0u32 && SPDRP_HARDWAREID == 1u32 && SPDRP_CLASS == 7u32
+    assert SPDRP_MFG == 11u32 && SPDRP_BUSNUMBER == 21u32 && SPDRP_ADDRESS == 28u32
+    assert SPDRP_INSTALL_STATE == 34u32
+    assert DEVPROP_TYPE_STRING == 0x12u32 && DEVPROP_TYPE_STRING_LIST == 0x2012u32
+
+    // Round-trip codecs
+    let d = SpDevinfoData { cb_size: 32u32, class_guid: GUID_DEVCLASS_HIDCLASS, devinst: 9u32, reserved: 0x1234_5678_9ABC }
+    let dbuf: [u8; 32] = [0u8; 32]
+    assert (try d.write_le(mut dbuf, 0)).is_ok()
+    assert (try SpDevinfoData.read_le(dbuf, 0)) == .Ok(d)
+
+    let ic = InfContext { inf: HINF_HANDLE_TAG | 0x100, current_inf: HINF_HANDLE_TAG | 0x100, section: 2u32, line: 5u32 }
+    let ibuf: [u8; 24] = [0u8; 24]
+    assert (try ic.write_le(mut ibuf, 0)).is_ok()
+    assert (try InfContext.read_le(ibuf, 0)) == .Ok(ic)
+
+    assert class_name_for_guid(GUID_DEVCLASS_HIDCLASS) == .Some("HIDClass")
+    assert class_name_for_guid(GUID_DEVCLASS_DISPLAY) == .Some("Display")
+    assert class_name_for_guid(GUID_DEVCLASS_SYSTEM) == .Some("System")
+    assert class_name_for_guid(GUID_DEVCLASS_MEDIA) == .Some("MEDIA")
+    assert class_name_for_guid(GUID_DEVCLASS_USB) == .Some("USB")
+    assert class_name_for_guid(port_bytes.Guid.nil()) == .None
+}
+
+test "SetupDiGetClassDevsW filters by class, enumerator, PRESENT, ALLCLASSES, and DEVICEINTERFACE" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((base, len)) = try alloc_scratch(2) else { assert false; return }
+        let state = SetupApiState.new()
+        let (_, hid_pad, hid_kbd, hid_offline, gpu) = seed_sample_tree(mut state)
+
+        // Use unaligned +1 addresses throughout.
+        let guid_va = base + 1
+        let enum_va = base + 65
+        let did_va = base + 257
+
+        // ALLCLASSES | PRESENT -> 4 devices (excludes offline HID)
+        let h_all_pres = setup_di_get_class_devs_w(mut state, 0, 0, 0, DIGCF_ALLCLASSES | DIGCF_PRESENT)
+        assert h_all_pres != INVALID_HANDLE_VALUE
+        assert is_hdevinfo_tag(h_all_pres)
+        let count: u32 = 0u32
+        loop {
+            assert guest_write_u32(did_va, SP_DEVINFO_DATA_SIZE)
+            if setup_di_enum_device_info(state, h_all_pres, count, did_va) == WIN32_FALSE {
+                assert get_last_error() == ERROR_NO_MORE_ITEMS
+                break
+            }
+            count += 1u32
+        }
+        assert count == 4u32
+
+        // ALLCLASSES without PRESENT -> all 5 devices
+        let h_all = setup_di_get_class_devs_w(mut state, 0, 0, 0, DIGCF_ALLCLASSES)
+        let all_count: u32 = 0u32
+        loop {
+            assert guest_write_u32(did_va, SP_DEVINFO_DATA_SIZE)
+            if setup_di_enum_device_info(state, h_all, all_count, did_va) == WIN32_FALSE { break }
+            all_count += 1u32
+        }
+        assert all_count == 5u32
+
+        // Filter by GUID_DEVCLASS_HIDCLASS | DIGCF_PRESENT -> hid_pad, hid_kbd
+        write_guest_guid(guid_va, GUID_DEVCLASS_HIDCLASS)
+        let h_hid = setup_di_get_class_devs_w(mut state, guid_va, 0, 0, DIGCF_PRESENT)
+        assert guest_write_u32(did_va, SP_DEVINFO_DATA_SIZE)
+        assert setup_di_enum_device_info(state, h_hid, 0u32, did_va) == WIN32_TRUE
+        assert guest_read_u32(did_va + 20) == .Some(hid_pad)
+        assert guest_write_u32(did_va, SP_DEVINFO_DATA_SIZE)
+        assert setup_di_enum_device_info(state, h_hid, 1u32, did_va) == WIN32_TRUE
+        assert guest_read_u32(did_va + 20) == .Some(hid_kbd)
+        assert setup_di_enum_device_info(state, h_hid, 2u32, did_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_NO_MORE_ITEMS
+
+        // Filter by enumerator "pci" (case-insensitive) + ALLCLASSES -> gpu
+        write_guest_cstr_w(enum_va, "pci")
+        let h_pci = setup_di_get_class_devs_w(mut state, 0, enum_va, 0, DIGCF_ALLCLASSES | DIGCF_PRESENT)
+        assert guest_write_u32(did_va, SP_DEVINFO_DATA_SIZE)
+        assert setup_di_enum_device_info(state, h_pci, 0u32, did_va) == WIN32_TRUE
+        assert guest_read_u32(did_va + 20) == .Some(gpu)
+        assert setup_di_enum_device_info(state, h_pci, 1u32, did_va) == WIN32_FALSE
+
+        // Without ALLCLASSES and without ClassGuid -> empty set
+        let h_empty = setup_di_get_class_devs_w(mut state, 0, 0, 0, DIGCF_PRESENT)
+        assert guest_write_u32(did_va, SP_DEVINFO_DATA_SIZE)
+        assert setup_di_enum_device_info(state, h_empty, 0u32, did_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_NO_MORE_ITEMS
+
+        // Invalid flags rejected
+        assert setup_di_get_class_devs_a(mut state, 0, 0, 0, 0x8000u32) == INVALID_HANDLE_VALUE
+        assert get_last_error() == ERROR_INVALID_FLAGS
+
+        // DIGCF_DEVICEINTERFACE | DIGCF_DEFAULT | DIGCF_PRESENT -> only hid_pad
+        write_guest_guid(guid_va, GUID_DEVINTERFACE_HID)
+        let h_def = setup_di_get_class_devs_w(
+            mut state, guid_va, 0, 0, DIGCF_DEVICEINTERFACE | DIGCF_DEFAULT | DIGCF_PRESENT,
+        )
+        assert guest_write_u32(did_va, SP_DEVINFO_DATA_SIZE)
+        assert setup_di_enum_device_info(state, h_def, 0u32, did_va) == WIN32_TRUE
+        assert guest_read_u32(did_va + 20) == .Some(hid_pad)
+        assert setup_di_enum_device_info(state, h_def, 1u32, did_va) == WIN32_FALSE
+
+        // remove_device hides removed device from future queries
+        assert state.devices.remove_device(hid_offline)
+        assert !state.devices.remove_device(hid_offline)
+        assert state.devices.device_count() == 4
+
+        assert setup_di_destroy_device_info_list(mut state, h_all_pres) == WIN32_TRUE
+        // Stale HDEVINFO rejected
+        assert setup_di_enum_device_info(state, h_all_pres, 0u32, did_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        assert setup_di_destroy_device_info_list(mut state, h_all_pres) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+
+        // Cross-tag handle rejected
+        assert setup_di_destroy_device_info_list(mut state, HINF_HANDLE_TAG | 0x100) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+
+        // destroy clears remaining handles and is idempotent
+        assert state.devinfo_count() == 5
+        state.destroy()
+        assert state.is_destroyed()
+        assert state.devinfo_count() == 0
+        assert state.devices.device_count() == 0
+        assert setup_di_enum_device_info(state, h_all, 0u32, did_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        state.destroy()
+
+        let _ = h_hid
+        let _ = h_pci
+        let _ = h_empty
+        let _ = h_def
+        free_scratch(base, len)
+    }
+}
+
+test "SetupDiEnumDeviceInterfaces and GetDeviceInterfaceDetailA/W enforce two-call sizing and cbSize 8" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((base, len)) = try alloc_scratch(2) else { assert false; return }
+        let state = SetupApiState.new()
+        let (_, hid_pad, hid_kbd, _, _) = seed_sample_tree(mut state)
+
+        let guid_va = base + 3
+        let ifdata_va = base + 33
+        let req_va = base + 97
+        let did_va = base + 129
+        let detail_va = base + 257
+
+        write_guest_guid(guid_va, GUID_DEVINTERFACE_HID)
+        let h = setup_di_get_class_devs_w(mut state, guid_va, 0, 0, DIGCF_DEVICEINTERFACE | DIGCF_PRESENT)
+        assert h != INVALID_HANDLE_VALUE
+
+        // Bad cbSize on SP_DEVICE_INTERFACE_DATA rejected
+        assert guest_write_u32(ifdata_va, 28u32)
+        assert setup_di_enum_device_interfaces(state, h, 0, guid_va, 0u32, ifdata_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_USER_BUFFER
+
+        // Enumerate 0 -> hid_pad
+        assert guest_write_u32(ifdata_va, SP_DEVICE_INTERFACE_DATA_SIZE)
+        assert setup_di_enum_device_interfaces(state, h, 0, guid_va, 0u32, ifdata_va) == WIN32_TRUE
+        let flags0 = guest_read_u32(ifdata_va + 20) ?? 0u32
+        assert (flags0 & SPINT_ACTIVE) != 0u32 && (flags0 & SPINT_DEFAULT) != 0u32
+
+        let want_path = "\\\\?\\hid#vid_1234&pid_5678#1#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+        let want_req_w = (4 + (want_path.len() + 1) * 2).to_u32()
+        let want_req_a = (4 + want_path.len() + 1).to_u32()
+
+        // First call W: NULL, 0 -> FALSE + ERROR_INSUFFICIENT_BUFFER + exact RequiredSize
+        assert guest_write_u32(did_va, SP_DEVINFO_DATA_SIZE)
+        assert setup_di_get_device_interface_detail_w(state, h, ifdata_va, 0, 0u32, req_va, did_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        assert guest_read_u32(req_va) == .Some(want_req_w)
+        assert guest_read_u32(did_va + 20) == .Some(hid_pad)
+
+        // NULL pointer with non-zero size -> ERROR_INVALID_PARAMETER
+        assert setup_di_get_device_interface_detail_w(state, h, ifdata_va, 0, 16u32, req_va, 0) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        // Win32 cbSize = 6 (W) or 5 (A) or total size rejected on Win64!
+        assert guest_write_u32(detail_va, 6u32)
+        assert setup_di_get_device_interface_detail_w(state, h, ifdata_va, detail_va, want_req_w, req_va, 0) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_USER_BUFFER
+
+        assert guest_write_u32(detail_va, want_req_w)
+        assert setup_di_get_device_interface_detail_w(state, h, ifdata_va, detail_va, want_req_w, req_va, 0) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_USER_BUFFER
+
+        assert guest_write_u32(detail_va, 5u32)
+        assert setup_di_get_device_interface_detail_a(state, h, ifdata_va, detail_va, want_req_a, req_va, 0) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_USER_BUFFER
+
+        // Buffer too small by 1 byte -> ERROR_INSUFFICIENT_BUFFER
+        assert guest_write_u32(detail_va, 8u32)
+        assert setup_di_get_device_interface_detail_w(state, h, ifdata_va, detail_va, want_req_w - 1u32, req_va, 0) == WIN32_FALSE
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+
+        // Second call W: cbSize = 8, exact size -> TRUE
+        assert guest_write_u32(detail_va, 8u32)
+        assert setup_di_get_device_interface_detail_w(state, h, ifdata_va, detail_va, want_req_w, req_va, 0) == WIN32_TRUE
+        assert (try win32_rt_base.read_wstr_u16(detail_va + 4, 256)) == .Ok(want_path.clone())
+
+        // Two-call A: cbSize = 8 on Win64 -> TRUE
+        assert setup_di_get_device_interface_detail_a(state, h, ifdata_va, 0, 0u32, req_va, 0) == WIN32_FALSE
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        assert guest_read_u32(req_va) == .Some(want_req_a)
+        assert guest_write_u32(detail_va, 8u32)
+        assert setup_di_get_device_interface_detail_a(state, h, ifdata_va, detail_va, want_req_a, 0, 0) == WIN32_TRUE
+        assert (try win32_rt_base.read_cstr_u8(detail_va + 4, 256)) == .Ok(want_path)
+
+        // Enumerate 1 -> hid_kbd (disabled & offline interfaces skipped), 2 -> NO_MORE_ITEMS
+        assert guest_write_u32(ifdata_va, SP_DEVICE_INTERFACE_DATA_SIZE)
+        assert setup_di_enum_device_interfaces(state, h, 0, guid_va, 1u32, ifdata_va) == WIN32_TRUE
+        assert guest_write_u32(did_va, SP_DEVINFO_DATA_SIZE)
+        assert setup_di_get_device_interface_detail_w(state, h, ifdata_va, 0, 0u32, req_va, did_va) == WIN32_FALSE
+        assert guest_read_u32(did_va + 20) == .Some(hid_kbd)
+
+        assert guest_write_u32(ifdata_va, SP_DEVICE_INTERFACE_DATA_SIZE)
+        assert setup_di_enum_device_interfaces(state, h, 0, guid_va, 2u32, ifdata_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_NO_MORE_ITEMS
+
+        assert setup_di_destroy_device_info_list(mut state, h) == WIN32_TRUE
+        state.destroy()
+        free_scratch(base, len)
+    }
+}
+
+test "SetupDi registry properties, DEVPROPKEY, instance ID, class name, and OpenDevRegKey" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((base, len)) = try alloc_scratch(2) else { assert false; return }
+        let state = SetupApiState.new()
+        let (_, _, _, _, _) = seed_sample_tree(mut state)
+
+        let guid_va = base + 1
+        let did_va = base + 33
+        let type_va = base + 69
+        let req_va = base + 77
+        let key_va = base + 97
+        let buf_va = base + 257
+
+        write_guest_guid(guid_va, GUID_DEVCLASS_HIDCLASS)
+        let h = setup_di_get_class_devs_w(mut state, guid_va, 0, 0, DIGCF_PRESENT)
+        assert guest_write_u32(did_va, SP_DEVINFO_DATA_SIZE)
+        assert setup_di_enum_device_info(state, h, 0u32, did_va) == WIN32_TRUE
+
+        // SPDRP_DEVICEDESC (W & A)
+        assert setup_di_get_device_registry_property_w(state, h, did_va, SPDRP_DEVICEDESC, type_va, 0, 0u32, req_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        assert guest_read_u32(type_va) == .Some(REG_SZ)
+        let desc_bytes = guest_read_u32(req_va) ?? 0u32
+        assert setup_di_get_device_registry_property_w(state, h, did_va, SPDRP_DEVICEDESC, type_va, buf_va, desc_bytes, req_va) == WIN32_TRUE
+        assert (try win32_rt_base.read_wstr_u16(buf_va, 128)) == .Ok("HID-compliant controller")
+        assert setup_di_get_device_registry_property_a(state, h, did_va, SPDRP_DEVICEDESC, type_va, buf_va, 128u32, req_va) == WIN32_TRUE
+        assert (try win32_rt_base.read_cstr_u8(buf_va, 128)) == .Ok("HID-compliant controller")
+
+        // SPDRP_HARDWAREID (REG_MULTI_SZ)
+        assert setup_di_get_device_registry_property_w(state, h, did_va, SPDRP_HARDWAREID, type_va, 0, 0u32, req_va) == WIN32_FALSE
+        assert guest_read_u32(type_va) == .Some(REG_MULTI_SZ)
+        let hwid_bytes = guest_read_u32(req_va) ?? 0u32
+        assert setup_di_get_device_registry_property_w(state, h, did_va, SPDRP_HARDWAREID, type_va, buf_va, hwid_bytes, 0) == WIN32_TRUE
+        let hwids = read_guest_multi_sz_w(buf_va, (hwid_bytes / 2u32).to_u64())
+        assert hwids == ["HID\\VID_1234&PID_5678&REV_0100", "HID\\VID_1234&PID_5678"]
+
+        // SPDRP_BUSNUMBER (REG_DWORD)
+        assert setup_di_get_device_registry_property_w(state, h, did_va, SPDRP_BUSNUMBER, type_va, buf_va, 4u32, req_va) == WIN32_TRUE
+        assert guest_read_u32(type_va) == .Some(REG_DWORD)
+        assert guest_read_u32(req_va) == .Some(4u32)
+        assert guest_read_u32(buf_va) == .Some(7u32)
+
+        // Synthesized SPDRP_CLASS and SPDRP_CLASSGUID
+        assert setup_di_get_device_registry_property_w(state, h, did_va, SPDRP_CLASS, type_va, buf_va, 64u32, 0) == WIN32_TRUE
+        assert (try win32_rt_base.read_wstr_u16(buf_va, 32)) == .Ok("HIDClass")
+        assert setup_di_get_device_registry_property_a(state, h, did_va, SPDRP_CLASSGUID, type_va, buf_va, 64u32, 0) == WIN32_TRUE
+        assert (try win32_rt_base.read_cstr_u8(buf_va, 64)) == .Ok("{745A17A0-74D3-11D0-B6FE-00A0C90F57DA}")
+
+        // Missing SPDRP returns ERROR_INVALID_DATA
+        assert setup_di_get_device_registry_property_w(state, h, did_va, SPDRP_FRIENDLYNAME, type_va, buf_va, 64u32, req_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_DATA
+
+        // SetupDiGetDeviceInstanceIdW (two-call character counts including NUL)
+        let want_id = "HID\\VID_1234&PID_5678\\6&2000&0&0000"
+        assert setup_di_get_device_instance_id_w(state, h, did_va, 0, 0u32, req_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        let id_chars = guest_read_u32(req_va) ?? 0u32
+        assert id_chars == (want_id.len() + 1).to_u32()
+        assert setup_di_get_device_instance_id_w(state, h, did_va, buf_va, id_chars, 0) == WIN32_TRUE
+        assert (try win32_rt_base.read_wstr_u16(buf_va, 128)) == .Ok(want_id.clone())
+
+        // SetupDiGetDevicePropertyW
+        write_guest_devpropkey(key_va, DEVPKEY_CUSTOM_LABEL)
+        assert setup_di_get_device_property_w(state, h, did_va, key_va, type_va, 0, 0u32, req_va, 0u32) == WIN32_FALSE
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        assert guest_read_u32(type_va) == .Some(DEVPROP_TYPE_STRING)
+        let prop_bytes = guest_read_u32(req_va) ?? 0u32
+        assert setup_di_get_device_property_w(state, h, did_va, key_va, type_va, buf_va, prop_bytes, 0, 0u32) == WIN32_TRUE
+        assert (try win32_rt_base.read_wstr_u16(buf_va, 64)) == .Ok("Primary Pad")
+
+        // Missing DEVPROPKEY -> ERROR_NOT_FOUND + DEVPROP_TYPE_EMPTY
+        write_guest_devpropkey(key_va, DevPropKey.new(DEVPKEY_CUSTOM_LABEL.fmtid, 777u32))
+        assert setup_di_get_device_property_w(state, h, did_va, key_va, type_va, buf_va, 64u32, req_va, 0u32) == WIN32_FALSE
+        assert get_last_error() == ERROR_NOT_FOUND
+        assert guest_read_u32(type_va) == .Some(DEVPROP_TYPE_EMPTY)
+
+        // SetupDiOpenDevRegKey -> honest INVALID_HANDLE_VALUE + ERROR_DEV_NOT_EXIST
+        assert setup_di_open_dev_reg_key(state, h, did_va, DICS_FLAG_GLOBAL, 0u32, DIREG_DEV, 0x20019u32) == INVALID_HANDLE_VALUE
+        assert get_last_error() == ERROR_DEV_NOT_EXIST
+
+        // SetupDiClassNameFromGuidA/W
+        write_guest_guid(guid_va, GUID_DEVCLASS_DISPLAY)
+        assert setup_di_class_name_from_guid_w(guid_va, 0, 0u32, req_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        assert guest_read_u32(req_va) == .Some(8u32)
+        assert setup_di_class_name_from_guid_w(guid_va, buf_va, 8u32, 0) == WIN32_TRUE
+        assert (try win32_rt_base.read_wstr_u16(buf_va, 16)) == .Ok("Display")
+        assert setup_di_class_name_from_guid_a(guid_va, buf_va, 8u32, 0) == WIN32_TRUE
+        assert (try win32_rt_base.read_cstr_u8(buf_va, 16)) == .Ok("Display")
+
+        write_guest_guid(guid_va, port_bytes.Guid.nil())
+        assert setup_di_class_name_from_guid_a(guid_va, buf_va, 16u32, req_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_CLASS
+
+        assert setup_di_destroy_device_info_list(mut state, h) == WIN32_TRUE
+        state.destroy()
+        free_scratch(base, len)
+    }
+}
+
+test "CfgMgr32 traversal, ID sizing, DevNode property, and double-NUL interface lists" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((base, len)) = try alloc_scratch(2) else { assert false; return }
+        let state = SetupApiState.new()
+        let (root_usb, hid_pad, hid_kbd, hid_offline, _) = seed_sample_tree(mut state)
+
+        let out_va = base + 1
+        let str_va = base + 33
+        let guid_va = base + 257
+        let buf_va = base + 513
+        let type_va = base + 1025
+        let sz_va = base + 1033
+
+        // CM_Locate_DevNodeW (case-insensitive)
+        write_guest_cstr_w(str_va, "usb\\root_hub30\\4&1000&0")
+        assert cm_locate_devnode_w(state, out_va, str_va, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS
+        assert guest_read_u32(out_va) == .Some(root_usb)
+
+        // Offline node hidden unless PHANTOM flag is set
+        write_guest_cstr_a(str_va, "HID\\VID_1234&PID_0000\\6&2000&0&0002")
+        assert cm_locate_devnode_a(state, out_va, str_va, CM_LOCATE_DEVNODE_NORMAL) == CR_NO_SUCH_DEVNODE
+        assert cm_locate_devnode_a(state, out_va, str_va, CM_LOCATE_DEVNODE_PHANTOM) == CR_SUCCESS
+        assert guest_read_u32(out_va) == .Some(hid_offline)
+
+        // NULL pDeviceID locates first root node
+        assert cm_locate_devnode_w(state, out_va, 0, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS
+        assert guest_read_u32(out_va) == .Some(root_usb)
+
+        // Parent / Child / Sibling traversal
+        assert cm_get_parent(state, out_va, root_usb, 0u32) == CR_NO_SUCH_DEVNODE
+        assert cm_get_parent(state, out_va, hid_pad, 0u32) == CR_SUCCESS
+        assert guest_read_u32(out_va) == .Some(root_usb)
+        assert cm_get_child(state, out_va, root_usb, 0u32) == CR_SUCCESS
+        assert guest_read_u32(out_va) == .Some(hid_pad)
+        assert cm_get_sibling(state, out_va, hid_pad, 0u32) == CR_SUCCESS
+        assert guest_read_u32(out_va) == .Some(hid_kbd)
+        assert cm_get_sibling(state, out_va, hid_kbd, 0u32) == CR_SUCCESS
+        assert guest_read_u32(out_va) == .Some(hid_offline)
+        assert cm_get_sibling(state, out_va, hid_offline, 0u32) == CR_NO_SUCH_DEVNODE
+        assert cm_get_child(state, out_va, hid_pad, 0u32) == CR_NO_SUCH_DEVNODE
+        assert cm_get_parent(state, out_va, 0u32, 0u32) == CR_INVALID_DEVNODE
+        assert cm_get_parent(state, 0, hid_pad, 0u32) == CR_INVALID_POINTER
+        assert cm_get_parent(state, out_va, hid_pad, 1u32) == CR_INVALID_FLAG
+
+        // CM_Get_Device_ID_Size (excludes NUL) + CM_Get_Device_IDW / A
+        let want_id = "HID\\VID_1234&PID_5678\\6&2000&0&0000"
+        assert cm_get_device_id_size(state, out_va, hid_pad, 0u32) == CR_SUCCESS
+        let id_len = guest_read_u32(out_va) ?? 0u32
+        assert id_len == want_id.len().to_u32()
+        assert cm_get_device_id_w(state, hid_pad, buf_va, id_len, 0u32) == CR_BUFFER_SMALL
+        assert cm_get_device_id_w(state, hid_pad, buf_va, id_len + 1u32, 0u32) == CR_SUCCESS
+        assert (try win32_rt_base.read_wstr_u16(buf_va, 128)) == .Ok(want_id.clone())
+        assert cm_get_device_id_a(state, hid_pad, buf_va, id_len + 1u32, 0u32) == CR_SUCCESS
+        assert (try win32_rt_base.read_cstr_u8(buf_va, 128)) == .Ok(want_id)
+
+        // CM_Get_DevNode_PropertyW
+        write_guest_devpropkey(guid_va, DEVPKEY_CUSTOM_LABEL)
+        assert guest_write_u32(sz_va, 0u32)
+        assert cm_get_devnode_property_w(state, hid_pad, guid_va, type_va, 0, sz_va, 0u32) == CR_BUFFER_SMALL
+        assert guest_read_u32(type_va) == .Some(DEVPROP_TYPE_STRING)
+        let p_sz = guest_read_u32(sz_va) ?? 0u32
+        assert cm_get_devnode_property_w(state, hid_pad, guid_va, type_va, buf_va, sz_va, 0u32) == CR_SUCCESS
+        assert (try win32_rt_base.read_wstr_u16(buf_va, 64)) == .Ok("Primary Pad")
+        assert guest_read_u32(sz_va) == .Some(p_sz)
+
+        // CM_Get_Device_Interface_List_SizeW / ListW (PRESENT = 2 active paths, double-NUL)
+        write_guest_guid(guid_va, GUID_DEVINTERFACE_HID)
+        assert cm_get_device_interface_list_size_w(
+            state, out_va, guid_va, 0, CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+        ) == CR_SUCCESS
+        let list_units = guest_read_u32(out_va) ?? 0u32
+        assert cm_get_device_interface_list_w(
+            state, guid_va, 0, buf_va, list_units - 1u32, CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+        ) == CR_BUFFER_SMALL
+        assert cm_get_device_interface_list_w(
+            state, guid_va, 0, buf_va, list_units, CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+        ) == CR_SUCCESS
+        // Verify trailing double-NUL at end of buffer
+        let last_u0 = port_guest_mem.GuestMemSys.rd_u16(buf_va + ((list_units - 2u32).to_u64() * 2))
+        let last_u1 = port_guest_mem.GuestMemSys.rd_u16(buf_va + ((list_units - 1u32).to_u64() * 2))
+        assert last_u0 == 0u16 && last_u1 == 0u16
+        let paths_w = read_guest_multi_sz_w(buf_va, list_units.to_u64())
+        assert paths_w.len() == 2
+        assert paths_w[0] == "\\\\?\\hid#vid_1234&pid_5678#1#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+        assert paths_w[1] == "\\\\?\\hid#vid_1234&pid_9abc#2#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+
+        // ALL_DEVICES includes disabled + offline -> 4 paths (narrow)
+        assert cm_get_device_interface_list_size_a(
+            state, out_va, guid_va, 0, CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES,
+        ) == CR_SUCCESS
+        let list_bytes = guest_read_u32(out_va) ?? 0u32
+        assert cm_get_device_interface_list_a(
+            state, guid_va, 0, buf_va, list_bytes, CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES,
+        ) == CR_SUCCESS
+        let paths_a = read_guest_multi_sz_a(buf_va, list_bytes.to_u64())
+        assert paths_a.len() == 4
+
+        // Empty class list returns length 1 (single NUL)
+        write_guest_guid(guid_va, port_bytes.Guid.nil())
+        assert cm_get_device_interface_list_size_w(state, out_va, guid_va, 0, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) == CR_SUCCESS
+        assert guest_read_u32(out_va) == .Some(1u32)
+        assert cm_get_device_interface_list_w(state, guid_va, 0, buf_va, 1u32, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) == CR_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u16(buf_va) == 0u16
+
+        state.destroy()
+        free_scratch(base, len)
+    }
+}
+
+test "INF parser via MemFs handles comments, continuations, quotes, Strings, cycles, UTF-8, and UTF-16LE BOM" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let .Ok((base, len)) = try alloc_scratch(2) else { assert false; return }
+        let .Ok(vfs) = try make_test_vfs() else { assert false; return }
+        let state = SetupApiState.new()
+
+        let inf_body: str = "; Multibyte UTF-8 comment: café 日本語 🚀 — do not slice mid-codepoint!\r\n"
+        inf_body.push("[Version]\r\n")
+        inf_body.push("Signature = \"$$Windows NT$$\"\r\n")
+        inf_body.push("Class = HIDClass ; inline comment\r\n")
+        inf_body.push("LayoutFile = extra.inf\r\n")
+        inf_body.push("\r\n")
+        inf_body.push("[Demo.Section]\r\n")
+        inf_body.push("Item = alpha, \"beta, ; literal\", \\\r\n")
+        inf_body.push("       \"say \"\"hi\"\"\", %Greeting%, 100%%\r\n")
+        inf_body.push("Item = second, %MissingKey%\r\n")
+        inf_body.push("Nums = 42, -7, 0x10, 0x80000001, not_a_num\r\n")
+        inf_body.push("RawHex = 01, 0a, FF, 0x1b, 7\r\n")
+        inf_body.push("Multi = %One%, two, three\r\n")
+        inf_body.push("CycleSelf = %Self%\r\n")
+        inf_body.push("CyclePair = %CycA%\r\n")
+        inf_body.push("DeepOk = %D0%\r\n")
+        inf_body.push("DeepOver = %E0%\r\n")
+        inf_body.push("Empty = \r\n")
+        inf_body.push("QuotedEmpty = \"\"\r\n")
+        inf_body.push("keyless_one, keyless_two\r\n")
+        inf_body.push("\r\n")
+        inf_body.push("[Strings]\r\n")
+        inf_body.push("Greeting = \"Hello, %Target%!\"\r\n")
+        inf_body.push("Target = \"World\"\r\n")
+        inf_body.push("One = \"first\"\r\n")
+        inf_body.push("Self = \"%Self%\"\r\n")
+        inf_body.push("CycA = \"%CycB%\"\r\n")
+        inf_body.push("CycB = \"%CycA%\"\r\n")
+        inf_body.push("D0 = \"%D1%\"\nD1 = \"%D2%\"\nD2 = \"%D3%\"\nD3 = \"%D4%\"\n")
+        inf_body.push("D4 = \"%D5%\"\nD5 = \"%D6%\"\nD6 = \"%D7%\"\nD7 = \"%D8%\"\n")
+        inf_body.push("D8 = \"%D9%\"\nD9 = \"%D10%\"\nD10 = \"%D11%\"\nD11 = \"%D12%\"\n")
+        inf_body.push("D12 = \"%D13%\"\nD13 = \"%D14%\"\nD14 = \"%D15%\"\nD15 = \"bottom\"\n")
+        inf_body.push("E0 = \"%D0%\"\n")
+        assert (try write_memfs_text("/drive_c/Windows/inf/sample.inf", inf_body)).is_ok()
+
+        // UTF-16LE BOM layout file for SetupOpenAppendInfFileW(NULL, ...)
+        let extra_text = "[Demo.Section]\r\nAppended = %ExtraVal%\r\n[Strings]\r\nExtraVal = \"from-utf16\"\r\n"
+        let extra_buf = std.bytes.Bytes.new()
+        extra_buf.push_byte(0xFFu8)
+        extra_buf.push_byte(0xFEu8)
+        port_bytes.encode_utf16_le_into(extra_text, mut extra_buf)
+        assert (try write_memfs_bytes("/drive_c/Windows/inf/extra.inf", std.bytes.Bytes.into_vec(move extra_buf))).is_ok()
+
+        // Syntax-error INF
+        assert (try write_memfs_text("/drive_c/Work/bad.inf", "[Version]\n[Unclosed\n")).is_ok()
+
+        // Outside-root file (must be rejected via traversal block)
+        assert (try write_memfs_text("/secret.inf", "[Version]\nKey=1\n")).is_ok()
+
+        let path_va = base + 1
+        let sec_va = base + 129
+        let key_va = base + 257
+        let ctx_va = base + 385
+        let req_va = base + 449
+        let err_va = base + 457
+        let buf_va = base + 513
+
+        // Bare filename resolves inside C:\Windows\inf\ (case-insensitive class match)
+        write_guest_cstr_w(path_va, "sample.inf")
+        write_guest_cstr_w(sec_va, "hidclass")
+        let hinf = setup_open_inf_file_w(mut state, vfs, path_va, sec_va, INF_STYLE_WIN4, err_va)
+        assert hinf != INVALID_HANDLE_VALUE
+        assert is_hinf_tag(hinf)
+        assert guest_read_u32(err_va) == .Some(0u32)
+
+        // Wrong InfClass fails cleanly
+        write_guest_cstr_w(sec_va, "Display")
+        assert setup_open_inf_file_w(mut state, vfs, path_va, sec_va, INF_STYLE_WIN4, err_va) == INVALID_HANDLE_VALUE
+        assert get_last_error() == ERROR_CLASS_MISMATCH
+
+        // Missing file -> ERROR_FILE_NOT_FOUND
+        write_guest_cstr_a(path_va, "C:\\Windows\\inf\\does_not_exist.inf")
+        assert setup_open_inf_file_a(mut state, vfs, path_va, 0, INF_STYLE_WIN4, err_va) == INVALID_HANDLE_VALUE
+        assert get_last_error() == ERROR_FILE_NOT_FOUND
+
+        // Traversal escape -> rejected
+        write_guest_cstr_a(path_va, "C:\\..\\secret.inf")
+        assert setup_open_inf_file_a(mut state, vfs, path_va, 0, INF_STYLE_WIN4, err_va) == INVALID_HANDLE_VALUE
+        assert get_last_error() == ERROR_ACCESS_DENIED
+
+        // Syntax error reports 1-based ErrorLine = 2
+        write_guest_cstr_a(path_va, "bad.inf")
+        assert setup_open_inf_file_a(mut state, vfs, path_va, 0, INF_STYLE_WIN4, err_va) == INVALID_HANDLE_VALUE
+        assert get_last_error() == ERROR_BAD_SECTION_NAME_LINE
+        assert guest_read_u32(err_va) == .Some(2u32)
+
+        // Section line count (case-insensitive)
+        write_guest_cstr_w(sec_va, "demo.section")
+        assert setup_get_line_count_w(state, hinf, sec_va) == 12i32
+        write_guest_cstr_a(key_va, "NoSuchSection")
+        assert setup_get_line_count_a(state, hinf, key_va) == -1i32
+        assert get_last_error() == ERROR_SECTION_NOT_FOUND
+
+        // SetupFindFirstLineW for Item
+        write_guest_cstr_w(key_va, "ITEM")
+        assert setup_find_first_line_w(state, hinf, sec_va, key_va, ctx_va) == WIN32_TRUE
+        assert setup_get_field_count(state, ctx_va) == 5u32
+
+        // Field 0 = key, 1..5 = values (also test NULL size query returning TRUE)
+        assert setup_get_string_field_w(state, ctx_va, 0u32, 0, 0u32, req_va) == WIN32_TRUE
+        assert guest_read_u32(req_va) == .Some(5u32)
+        assert setup_get_string_field_w(state, ctx_va, 0u32, buf_va, 5u32, 0) == WIN32_TRUE
+        assert (try win32_rt_base.read_wstr_u16(buf_va, 32)) == .Ok("Item")
+        assert setup_get_string_field_w(state, ctx_va, 1u32, buf_va, 32u32, 0) == WIN32_TRUE
+        assert (try win32_rt_base.read_wstr_u16(buf_va, 32)) == .Ok("alpha")
+        assert setup_get_string_field_w(state, ctx_va, 2u32, buf_va, 64u32, 0) == WIN32_TRUE
+        assert (try win32_rt_base.read_wstr_u16(buf_va, 64)) == .Ok("beta, ; literal")
+        assert setup_get_string_field_w(state, ctx_va, 3u32, buf_va, 64u32, 0) == WIN32_TRUE
+        assert (try win32_rt_base.read_wstr_u16(buf_va, 64)) == .Ok("say \"hi\"")
+        assert setup_get_string_field_w(state, ctx_va, 4u32, buf_va, 64u32, 0) == WIN32_TRUE
+        assert (try win32_rt_base.read_wstr_u16(buf_va, 64)) == .Ok("Hello, World!")
+        assert setup_get_string_field_a(state, ctx_va, 5u32, buf_va, 64u32, 0) == WIN32_TRUE
+        assert (try win32_rt_base.read_cstr_u8(buf_va, 64)) == .Ok("100%")
+
+        // Too-small non-NULL buffer -> FALSE + ERROR_INSUFFICIENT_BUFFER
+        assert setup_get_string_field_a(state, ctx_va, 1u32, buf_va, 3u32, req_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        assert guest_read_u32(req_va) == .Some(6u32)
+
+        // SetupFindNextMatchLineW (aliased ctx_in == ctx_out)
+        assert setup_find_next_match_line_w(state, ctx_va, key_va, ctx_va) == WIN32_TRUE
+        assert setup_get_string_field_a(state, ctx_va, 2u32, buf_va, 64u32, 0) == WIN32_TRUE
+        assert (try win32_rt_base.read_cstr_u8(buf_va, 64)) == .Ok("%MissingKey%")
+        assert setup_find_next_match_line_w(state, ctx_va, key_va, ctx_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_LINE_NOT_FOUND
+
+        // SetupFindNextLine -> Nums (aliased)
+        assert setup_find_next_line(state, ctx_va, ctx_va) == WIN32_TRUE
+        assert setup_get_int_field(state, ctx_va, 1u32, req_va) == WIN32_TRUE
+        assert guest_read_u32(req_va) == .Some(42u32)
+        assert setup_get_int_field(state, ctx_va, 2u32, req_va) == WIN32_TRUE
+        assert (guest_read_u32(req_va) ?? 0u32).cast_signed() == -7i32
+        assert setup_get_int_field(state, ctx_va, 3u32, req_va) == WIN32_TRUE
+        assert guest_read_u32(req_va) == .Some(16u32)
+        assert setup_get_int_field(state, ctx_va, 4u32, req_va) == WIN32_TRUE
+        assert guest_read_u32(req_va) == .Some(0x8000_0001u32)
+        assert setup_get_int_field(state, ctx_va, 5u32, req_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_DATA
+
+        // SetupFindNextLine -> RawHex
+        assert setup_find_next_line(state, ctx_va, ctx_va) == WIN32_TRUE
+        assert setup_get_binary_field(state, ctx_va, 1u32, 0, 0u32, req_va) == WIN32_TRUE
+        assert guest_read_u32(req_va) == .Some(5u32)
+        assert setup_get_binary_field(state, ctx_va, 1u32, buf_va, 5u32, 0) == WIN32_TRUE
+        let raw_got: [u8; 5] = [0u8; 5]
+        assert guest_read_exact(buf_va, mut raw_got)
+        assert raw_got == [0x01u8, 0x0Au8, 0xFFu8, 0x1Bu8, 0x07u8]
+
+        // SetupGetMultiSzFieldW (line 4 = Multi)
+        assert setup_get_line_by_index_w(state, hinf, sec_va, 4u32, ctx_va) == WIN32_TRUE
+        assert setup_get_multi_sz_field_w(state, ctx_va, 1u32, 0, 0u32, req_va) == WIN32_TRUE
+        let ms_units = guest_read_u32(req_va) ?? 0u32
+        assert setup_get_multi_sz_field_w(state, ctx_va, 1u32, buf_va, ms_units, 0) == WIN32_TRUE
+        assert read_guest_multi_sz_w(buf_va, ms_units.to_u64()) == ["first", "two", "three"]
+
+        // Cycle & depth guards
+        assert setup_get_line_by_index_w(state, hinf, sec_va, 5u32, ctx_va) == WIN32_TRUE
+        assert setup_get_string_field_a(state, ctx_va, 1u32, buf_va, 64u32, 0) == WIN32_TRUE
+        assert (try win32_rt_base.read_cstr_u8(buf_va, 64)) == .Ok("%Self%")
+
+        assert setup_get_line_by_index_w(state, hinf, sec_va, 6u32, ctx_va) == WIN32_TRUE
+        assert setup_get_string_field_a(state, ctx_va, 1u32, buf_va, 64u32, 0) == WIN32_TRUE
+        assert (try win32_rt_base.read_cstr_u8(buf_va, 64)) == .Ok("%CycA%")
+
+        // Depth 16 resolves to "bottom"; depth 17 stops at "%D15%"
+        assert setup_get_line_by_index_w(state, hinf, sec_va, 7u32, ctx_va) == WIN32_TRUE
+        assert setup_get_string_field_a(state, ctx_va, 1u32, buf_va, 64u32, 0) == WIN32_TRUE
+        assert (try win32_rt_base.read_cstr_u8(buf_va, 64)) == .Ok("bottom")
+
+        assert setup_get_line_by_index_w(state, hinf, sec_va, 8u32, ctx_va) == WIN32_TRUE
+        assert setup_get_string_field_a(state, ctx_va, 1u32, buf_va, 64u32, 0) == WIN32_TRUE
+        assert (try win32_rt_base.read_cstr_u8(buf_va, 64)) == .Ok("%D15%")
+
+        // Empty = (0 fields), QuotedEmpty = "" (1 empty field), keyless line (field 0 fails)
+        assert setup_get_line_by_index_w(state, hinf, sec_va, 9u32, ctx_va) == WIN32_TRUE
+        assert setup_get_field_count(state, ctx_va) == 0u32
+        assert setup_get_line_by_index_w(state, hinf, sec_va, 10u32, ctx_va) == WIN32_TRUE
+        assert setup_get_field_count(state, ctx_va) == 1u32
+        assert setup_get_string_field_a(state, ctx_va, 1u32, buf_va, 16u32, req_va) == WIN32_TRUE
+        assert guest_read_u32(req_va) == .Some(1u32)
+        assert setup_get_line_by_index_w(state, hinf, sec_va, 11u32, ctx_va) == WIN32_TRUE
+        assert setup_get_field_count(state, ctx_va) == 2u32
+        assert setup_get_string_field_a(state, ctx_va, 0u32, buf_va, 16u32, 0) == WIN32_FALSE
+        assert setup_get_string_field_a(state, ctx_va, 1u32, buf_va, 32u32, 0) == WIN32_TRUE
+        assert (try win32_rt_base.read_cstr_u8(buf_va, 32)) == .Ok("keyless_one")
+
+        // SetupOpenAppendInfFileW(NULL, ...) loads UTF-16LE BOM LayoutFile and merges section + Strings
+        assert setup_open_append_inf_file_w(mut state, vfs, 0, hinf, err_va) == WIN32_TRUE
+        assert setup_get_line_count_w(state, hinf, sec_va) == 13i32
+        write_guest_cstr_a(key_va, "Appended")
+        assert setup_find_first_line_a(state, hinf, sec_va, key_va, ctx_va) == WIN32_FALSE // sec_va is UTF-16!
+        write_guest_cstr_w(key_va, "Appended")
+        assert setup_find_first_line_w(state, hinf, sec_va, key_va, ctx_va) == WIN32_TRUE
+        assert setup_get_string_field_w(state, ctx_va, 1u32, buf_va, 64u32, 0) == WIN32_TRUE
+        assert (try win32_rt_base.read_wstr_u16(buf_va, 64)) == .Ok("from-utf16")
+
+        // Failed append does not corrupt existing open INF
+        write_guest_cstr_w(path_va, "bad.inf")
+        assert setup_open_append_inf_file_w(mut state, vfs, path_va, hinf, err_va) == WIN32_FALSE
+        assert guest_read_u32(err_va) == .Some(2u32)
+        assert setup_get_line_count_w(state, hinf, sec_va) == 13i32
+
+        // UTF-8 BOM + explicit SetupOpenAppendInfFileA + SetupGetMultiSzFieldA
+        let bom_buf = std.bytes.Bytes.new()
+        bom_buf.push_byte(0xEFu8)
+        bom_buf.push_byte(0xBBu8)
+        bom_buf.push_byte(0xBFu8)
+        bom_buf.push_str("[BomSec]\r\nList = x, y\r\n")
+        assert (try write_memfs_bytes("/drive_c/Work/bom.inf", std.bytes.Bytes.into_vec(move bom_buf))).is_ok()
+        write_guest_cstr_a(path_va, "bom.inf")
+        assert setup_open_append_inf_file_a(mut state, vfs, path_va, hinf, err_va) == WIN32_TRUE
+        write_guest_cstr_a(key_va, "BomSec")
+        assert setup_get_line_count_a(state, hinf, key_va) == 1i32
+        assert setup_get_line_by_index_a(state, hinf, key_va, 0u32, ctx_va) == WIN32_TRUE
+        assert setup_get_multi_sz_field_a(state, ctx_va, 1u32, 0, 0u32, req_va) == WIN32_TRUE
+        let bom_bytes = guest_read_u32(req_va) ?? 0u32
+        assert setup_get_multi_sz_field_a(state, ctx_va, 1u32, buf_va, bom_bytes, 0) == WIN32_TRUE
+        assert read_guest_multi_sz_a(buf_va, bom_bytes.to_u64()) == ["x", "y"]
+
+        // Cross-tag rejection & close -> stale HINF rejected
+        assert setup_di_destroy_device_info_list(mut state, hinf) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        setup_close_inf_file(mut state, hinf)
+        assert setup_get_line_count_w(state, hinf, sec_va) == -1i32
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        assert setup_get_string_field_a(state, ctx_va, 1u32, buf_va, 64u32, 0) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+
+        state.destroy()
+        free_scratch(base, len)
+    }
+}
+
+test "DllRegistry registration and Win64 [rsp + 0x20 + k*8] dispatch" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let .Ok((base, len)) = try alloc_scratch(2) else { assert false; return }
+        let .Ok(vfs) = try make_test_vfs() else { assert false; return }
+
+        let reg = win32_abi_core.DllRegistry.new()
+        register_exports(mut reg)
+        assert reg.builtin_count() == TOTAL_REGISTERED_BINDINGS
+        assert reg.dll_count() == 2
+
+        // Every export round-trips index/name/id and resolves on setupapi.dll
+        for i in 0u64..EXPORT_COUNT {
+            let .Some(exp) = Export.from_index(i) else { assert false; return }
+            let name = exp.name()
+            assert Export.from_name(name) == .Some(exp)
+            let tok = exp.id()
+            assert tok == DISPATCH_BASE + (i * DISPATCH_STRIDE)
+            assert Export.from_id(tok) == .Some(exp)
+            assert (try reg.resolve_name("SETUPAPI.DLL", name)) == .Ok(.FnPtr(tok))
+        }
+
+        // All 13 CM_* exports resolve on cfgmgr32.dll and api-ms-win-devices-config-*
+        for j in 0u64..CFGMGR32_EXPORT_COUNT {
+            let name = CFGMGR32_EXPORT_NAMES[j]
+            let tok = DISPATCH_BASE + ((CFGMGR32_FIRST_INDEX + j) * DISPATCH_STRIDE)
+            assert (try reg.resolve_name("cfgmgr32.dll", name)) == .Ok(.FnPtr(tok))
+            assert (try reg.resolve_name("api-ms-win-devices-config-l1-1-1.dll", name)) == .Ok(.FnPtr(tok))
+            assert (try reg.resolve_name("api-ms-win-devices-config-l1-1-2.dll", name)) == .Ok(.FnPtr(tok))
+        }
+        assert (try reg.resolve_name("ext-ms-win-setupapi-inf-l1-1-1.dll", "SetupOpenInfFileW"))
+            == .Ok(.FnPtr(Export.SetupOpenInfFileW.id()))
+
+        // Misaligned / out-of-range dispatch tokens return None
+        assert Export.from_id(DISPATCH_BASE - 16).is_none()
+        assert Export.from_id(DISPATCH_BASE + 1).is_none()
+        assert Export.from_id(DISPATCH_END).is_none()
+
+        // register_exports_at rejects invalid base/stride/overflow atomically
+        let bad_reg = win32_abi_core.DllRegistry.new()
+        assert_register_err(try register_exports_at(mut bad_reg, 0, 16), .NullBase)
+        assert_register_err(try register_exports_at(mut bad_reg, 0x1000, 0), .ZeroStride)
+        assert_register_err(try register_exports_at(mut bad_reg, std.u64.MAX - 16, 16), .AddressOverflow)
+        assert bad_reg.builtin_count() == 0
+
+        // Dispatch 8-argument SetupDiGetDevicePropertyW via unaligned rsp using [rsp + 0x20 + k*8]
+        let state = SetupApiState.new()
+        let (_, _, _, _, _) = seed_sample_tree(mut state)
+        let rsp = base + 5 // unaligned!
+        let guid_va = base + 257
+        let did_va = base + 289
+        let key_va = base + 353
+        let type_va = base + 385
+        let req_va = base + 393
+        let out_va = base + 417
+
+        write_guest_guid(guid_va, GUID_DEVCLASS_HIDCLASS)
+        let .Some(h) = dispatch_setupapi(
+            mut state, vfs, "SetupDiGetClassDevsW",
+            Win64Args.from_regs(guid_va, 0, 0, DIGCF_PRESENT.to_u64(), rsp),
+        ) else { assert false; return }
+        assert h != INVALID_HANDLE_VALUE
+
+        assert guest_write_u32(did_va, SP_DEVINFO_DATA_SIZE)
+        assert dispatch_setupapi_id(
+            mut state, vfs, Export.SetupDiEnumDeviceInfo.id(),
+            Win64Args.from_regs(h, 0, did_va, 0, rsp),
+        ) == .Some(1)
+
+        write_guest_devpropkey(key_va, DevPropKey.new(DEVPKEY_CUSTOM_LABEL.fmtid, 15u32))
+        // arg4=buf, arg5=buf_size, arg6=req_va, arg7=flags
+        assert guest_write_u64(rsp + 0x20, out_va)
+        assert guest_write_u64(rsp + 0x28, 4)
+        assert guest_write_u64(rsp + 0x30, req_va)
+        assert guest_write_u64(rsp + 0x38, 0)
+        assert dispatch_setupapi_id(
+            mut state, vfs, Export.SetupDiGetDevicePropertyW.id(),
+            Win64Args.from_regs(h, did_va, key_va, type_va, rsp),
+        ) == .Some(1)
+        assert guest_read_u32(type_va) == .Some(DEVPROP_TYPE_UINT32)
+        assert guest_read_u32(req_va) == .Some(4u32)
+        assert guest_read_u32(out_va) == .Some(42u32)
+
+        // Dispatch unknown export -> None
+        assert dispatch_setupapi(mut state, vfs, "NoSuchFn", Win64Args.default()).is_none()
+
+        // Dispatch SetupDiOpenDevRegKey (6 args) -> INVALID_HANDLE_VALUE + ERROR_DEV_NOT_EXIST
+        assert guest_write_u64(rsp + 0x20, DIREG_DEV.to_u64())
+        assert guest_write_u64(rsp + 0x28, 0x20019)
+        assert dispatch_setupapi(
+            mut state, vfs, "SetupDiOpenDevRegKey",
+            Win64Args.from_regs(h, did_va, DICS_FLAG_GLOBAL.to_u64(), 0, rsp),
+        ) == .Some(INVALID_HANDLE_VALUE)
+        assert get_last_error() == ERROR_DEV_NOT_EXIST
+
+        // Destroy via dispatch
+        assert dispatch_setupapi(
+            mut state, vfs, "SetupDiDestroyDeviceInfoList",
+            Win64Args.from_regs(h, 0, 0, 0, rsp),
+        ) == .Some(1)
+
+        // Dispatch SetupGetLineCountW on invalid HINF -> sign-extended -1
+        write_guest_cstr_w(guid_va, "Version")
+        assert dispatch_setupapi(
+            mut state, vfs, "SetupGetLineCountW",
+            Win64Args.from_regs(INVALID_HANDLE_VALUE, guid_va, 0, 0, rsp),
+        ) == .Some(0xFFFF_FFFF_FFFF_FFFF)
+
+        // Filtered SetupDiEnumDeviceInterfaces (non-null DeviceInfoData) & CM_Get_Device_Interface_ListW (non-null pDeviceID)
+        write_guest_guid(guid_va, GUID_DEVINTERFACE_HID)
+        let h_if = setup_di_get_class_devs_a(mut state, guid_va, 0, 0, DIGCF_DEVICEINTERFACE | DIGCF_PRESENT)
+        assert guest_write_u32(did_va, SP_DEVINFO_DATA_SIZE)
+        assert setup_di_enum_device_info(state, h_if, 1u32, did_va) == WIN32_TRUE // hid_kbd
+        assert guest_write_u32(key_va, SP_DEVICE_INTERFACE_DATA_SIZE)
+        assert setup_di_enum_device_interfaces(state, h_if, did_va, guid_va, 0u32, key_va) == WIN32_TRUE
+        assert setup_di_enum_device_interfaces(state, h_if, did_va, guid_va, 1u32, key_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_NO_MORE_ITEMS
+        assert setup_di_get_device_instance_id_a(state, h_if, did_va, out_va, 128u32, req_va) == WIN32_TRUE
+        assert (try win32_rt_base.read_cstr_u8(out_va, 128)) == .Ok("HID\\VID_1234&PID_9ABC\\6&2000&0&0001")
+        assert cm_get_device_interface_list_size_a(
+            state, req_va, guid_va, out_va, CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+        ) == CR_SUCCESS
+        let one_len = guest_read_u32(req_va) ?? 0u32
+        assert cm_get_device_interface_list_a(
+            state, guid_va, out_va, out_va + 256, one_len, CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+        ) == CR_SUCCESS
+        assert read_guest_multi_sz_a(out_va + 256, one_len.to_u64())
+            == ["\\\\?\\hid#vid_1234&pid_9abc#2#{4d1e55b2-f16f-11cf-88cb-001111000030}"]
+        assert setup_di_destroy_device_info_list(mut state, h_if) == WIN32_TRUE
+
+        state.destroy()
+        free_scratch(base, len)
+    }
+}

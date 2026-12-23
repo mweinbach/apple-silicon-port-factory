@@ -1,0 +1,1555 @@
+/// Virtual Plug and Play `DeviceTree`, `SetupDi*` device enumeration and
+/// property APIs (`setupapi.dll`), and Configuration Manager `CM_*` APIs
+/// (`cfgmgr32.dll`, also re-exported by `setupapi.dll`).
+///
+/// Clean-room implementation following Microsoft Learn SetupAPI and CfgMgr32
+/// contracts. All guest pointers are treated as potentially unaligned and
+/// accessed strictly via `port_guest_mem` (`align 1`) helpers.
+namespace win32_setupapi
+
+// ---------------------------------------------------------------------------
+// Property value models and virtual device tree
+// ---------------------------------------------------------------------------
+
+/// Typed legacy registry property value backing `SPDRP_*` lookups.
+/// String variants serialize automatically as UTF-8 for `*A` and UTF-16LE for `*W`.
+@derive(Eq, Show)
+pub enum RegValue {
+    None
+    Sz(str)
+    ExpandSz(str)
+    Binary(Vec<u8>)
+    Dword(u32)
+    MultiSz(Vec<str>)
+    Qword(u64)
+    Raw { pub reg_type: u32, pub data: Vec<u8> }
+}
+
+/// Return the Win32 `REG_*` discriminant of `v`.
+pub fn RegValue.reg_type(v: RegValue) -> u32 {
+    match v {
+        .None => REG_NONE
+        .Sz(_) => REG_SZ
+        .ExpandSz(_) => REG_EXPAND_SZ
+        .Binary(_) => REG_BINARY
+        .Dword(_) => REG_DWORD
+        .MultiSz(_) => REG_MULTI_SZ
+        .Qword(_) => REG_QWORD
+        .Raw { reg_type, .. } => reg_type
+    }
+}
+
+priv fn reg_value_encode(v: RegValue, wide: bool) -> (u32, Vec<u8>) {
+    match v {
+        .None => (REG_NONE, Vec.new())
+        .Sz(s) => (REG_SZ, if wide { win32_rt_base.utf8_to_utf16le_z(s) } else { encode_cstr_z(s) })
+        .ExpandSz(s) => (REG_EXPAND_SZ, if wide { win32_rt_base.utf8_to_utf16le_z(s) } else { encode_cstr_z(s) })
+        .Binary(b) => (REG_BINARY, b.clone())
+        .Dword(d) => {
+            let out = std.bytes.Bytes.with_capacity(4)
+            out.push_u32_le(d)
+            (REG_DWORD, std.bytes.Bytes.into_vec(move out))
+        }
+        .MultiSz(items) => {
+            let bytes = if wide { encode_multi_sz_w(items.view_of()) } else { encode_multi_sz_a(items.view_of()) }
+            (REG_MULTI_SZ, bytes)
+        }
+        .Qword(q) => {
+            let out = std.bytes.Bytes.with_capacity(8)
+            out.push_u64_le(q)
+            (REG_QWORD, std.bytes.Bytes.into_vec(move out))
+        }
+        .Raw { reg_type, data } => (reg_type, data.clone())
+    }
+}
+
+priv fn encode_cstr_z(s: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1)
+    out.push_str(s)
+    out.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Unified device property value backing `DEVPROPKEY` lookups (`*W` wire encoding).
+@derive(Eq, Show)
+pub struct DevPropValue {
+    pub prop_type: u32
+    pub data: Vec<u8>
+}
+
+pub fn DevPropValue.raw(prop_type: u32, move data: Vec<u8>) -> DevPropValue {
+    DevPropValue { prop_type, data }
+}
+
+pub fn DevPropValue.string(text: str) -> DevPropValue {
+    DevPropValue { prop_type: DEVPROP_TYPE_STRING, data: win32_rt_base.utf8_to_utf16le_z(text) }
+}
+
+pub fn DevPropValue.string_list(items: [str]) -> DevPropValue {
+    DevPropValue { prop_type: DEVPROP_TYPE_STRING_LIST, data: encode_multi_sz_w(items) }
+}
+
+pub fn DevPropValue.u32_val(v: u32) -> DevPropValue {
+    let out = std.bytes.Bytes.with_capacity(4)
+    out.push_u32_le(v)
+    DevPropValue { prop_type: DEVPROP_TYPE_UINT32, data: std.bytes.Bytes.into_vec(move out) }
+}
+
+pub fn DevPropValue.u64_val(v: u64) -> DevPropValue {
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_u64_le(v)
+    DevPropValue { prop_type: DEVPROP_TYPE_UINT64, data: std.bytes.Bytes.into_vec(move out) }
+}
+
+pub fn DevPropValue.bool_val(v: bool) -> DevPropValue {
+    DevPropValue { prop_type: DEVPROP_TYPE_BOOLEAN, data: [if v { DEVPROP_TRUE } else { DEVPROP_FALSE }] }
+}
+
+pub fn DevPropValue.guid(g: port_bytes.Guid) -> DevPropValue {
+    let arr = g.to_le_bytes()
+    let out: Vec<u8> = Vec.with_capacity(16)
+    for i in 0u64..16u64 {
+        out.push(arr[i])
+    }
+    DevPropValue { prop_type: DEVPROP_TYPE_GUID, data: out }
+}
+
+pub fn DevPropValue.binary(move data: Vec<u8>) -> DevPropValue {
+    DevPropValue { prop_type: DEVPROP_TYPE_BINARY, data }
+}
+
+/// One registered device interface exposed by a virtual `DeviceNode`.
+@derive(Eq, Show)
+pub struct DeviceInterface {
+    pub interface_class_guid: port_bytes.Guid
+    pub path: str
+    pub flags: u32
+    pub enabled: bool
+}
+
+priv fn effective_interface_flags(iface: DeviceInterface) -> u32 {
+    if iface.enabled && (iface.flags & SPINT_REMOVED) == 0u32 {
+        iface.flags | SPINT_ACTIVE
+    } else {
+        iface.flags
+    }
+}
+
+priv fn is_interface_active(iface: DeviceInterface) -> bool {
+    iface.enabled && (iface.flags & SPINT_REMOVED) == 0u32
+}
+
+/// One virtual device node in `DeviceTree`.
+pub struct DeviceNode {
+    pub devinst: u32
+    pub parent: u32
+    pub instance_id: str
+    pub class_guid: port_bytes.Guid
+    pub present: bool
+    pub reg_properties: Map<u32, RegValue>
+    pub dev_properties: Map<DevPropKey, DevPropValue>
+    pub interfaces: Vec<DeviceInterface>
+}
+
+/// Owned, global-free virtual Plug and Play device tree.
+pub struct DeviceTree {
+    priv next_devinst: u32
+    priv nodes: Vec<DeviceNode>
+}
+
+/// Create an empty `DeviceTree` (`devinst` IDs start at `1`; `0` is reserved).
+pub fn DeviceTree.new() -> DeviceTree {
+    DeviceTree { next_devinst: 1u32, nodes: Vec.new() }
+}
+
+/// Remove all nodes from `tree` and reset the `devinst` sequence counter.
+pub fn DeviceTree.clear(mut tree: DeviceTree) {
+    tree.nodes.clear()
+    tree.next_devinst = 1u32
+}
+
+/// Return the number of currently registered devices in `tree`.
+pub fn DeviceTree.device_count(tree: DeviceTree) -> u64 {
+    tree.nodes.len()
+}
+
+priv fn find_node_index(tree: DeviceTree, devinst: u32) -> Option<u64> {
+    if devinst == 0u32 {
+        return .None
+    }
+    for i in 0u64..tree.nodes.len() {
+        if tree.nodes[i].devinst == devinst {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Register a new virtual device node and return its unique non-zero `devinst`
+/// handle (`0` only if the `u32` ID space is exhausted). Pass `parent = 0` for
+/// a top-level node.
+pub fn DeviceTree.add_device(
+    mut tree: DeviceTree,
+    parent: u32,
+    instance_id: str,
+    class_guid: port_bytes.Guid,
+    present: bool,
+) -> u32 {
+    if tree.next_devinst == 0u32 || tree.next_devinst == std.u32.MAX {
+        return 0u32
+    }
+    let devinst = tree.next_devinst
+    tree.next_devinst += 1u32
+    tree.nodes.push(DeviceNode {
+        devinst
+        parent
+        instance_id: instance_id.clone()
+        class_guid
+        present
+        reg_properties: Map.new()
+        dev_properties: Map.new()
+        interfaces: Vec.new()
+    })
+    devinst
+}
+
+/// Attach a `DeviceInterface` to an existing device node. Returns `false` if
+/// `devinst` does not exist in `tree`.
+pub fn DeviceTree.add_interface(
+    mut tree: DeviceTree,
+    devinst: u32,
+    move iface: DeviceInterface,
+) -> bool {
+    let .Some(idx) = find_node_index(tree, devinst) else { return false }
+    tree.nodes[idx].interfaces.push(move iface)
+    true
+}
+
+/// Set or replace an `SPDRP_*` registry property on `devinst`.
+pub fn DeviceTree.set_reg_property(
+    mut tree: DeviceTree,
+    devinst: u32,
+    property: u32,
+    move value: RegValue,
+) -> bool {
+    let .Some(idx) = find_node_index(tree, devinst) else { return false }
+    tree.nodes[idx].reg_properties.insert(property, move value)
+    true
+}
+
+/// Set or replace a unified `DEVPROPKEY` property on `devinst`.
+pub fn DeviceTree.set_dev_property(
+    mut tree: DeviceTree,
+    devinst: u32,
+    key: DevPropKey,
+    move value: DevPropValue,
+) -> bool {
+    let .Some(idx) = find_node_index(tree, devinst) else { return false }
+    tree.nodes[idx].dev_properties.insert(key, move value)
+    true
+}
+
+/// Update the `present` flag on `devinst`.
+pub fn DeviceTree.set_present(mut tree: DeviceTree, devinst: u32, present: bool) -> bool {
+    let .Some(idx) = find_node_index(tree, devinst) else { return false }
+    tree.nodes[idx].present = present
+    true
+}
+
+/// Remove `devinst` from `tree`, preserving the relative order of remaining nodes.
+/// Returns `false` if `devinst` was not found.
+pub fn DeviceTree.remove_device(mut tree: DeviceTree, devinst: u32) -> bool {
+    let .Some(idx) = find_node_index(tree, devinst) else { return false }
+    match (try tree.nodes.remove(idx)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// Borrow a `DeviceNode` by `devinst`, or `.None` if absent.
+pub fn DeviceTree.get_device(tree: DeviceTree, devinst: u32) -> Option<view DeviceNode> from { tree } {
+    let .Some(idx) = find_node_index(tree, devinst) else { return .None }
+    tree.nodes.get_view(idx)
+}
+
+// ---------------------------------------------------------------------------
+// Internal snapshot backing an `HDEVINFO` handle
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct DevInfoEntry {
+    devinst: u32
+    class_guid: port_bytes.Guid
+}
+
+@derive(Eq, Show)
+priv struct DevInterfaceSnap {
+    devinst: u32
+    class_guid: port_bytes.Guid
+    interface_class_guid: port_bytes.Guid
+    path: str
+    flags: u32
+}
+
+priv struct DevInfoSet {
+    devices: Vec<DevInfoEntry>
+    interfaces: Vec<DevInterfaceSnap>
+}
+
+priv fn enumerator_prefix(instance_id: str) -> str {
+    let n = instance_id.len()
+    let sep = std.text.find_byte_in(instance_id, 0, n, '\\')
+    if sep == n {
+        return instance_id.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(sep)
+    for i in 0u64..sep {
+        out.push_byte(instance_id.byte(i))
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => instance_id.clone() }
+}
+
+priv fn node_matches_enumerator(node: DeviceNode, enumerator: str) -> bool {
+    if enumerator.is_empty() {
+        return true
+    }
+    let has_sep = std.text.find_byte_in(enumerator, 0, enumerator.len(), '\\') != enumerator.len()
+    if has_sep {
+        return win32_rt_base.ascii_eq_ignore_case(node.instance_id, enumerator)
+    }
+    if win32_rt_base.ascii_eq_ignore_case(enumerator_prefix(node.instance_id), enumerator) {
+        return true
+    }
+    if node.reg_properties.get_view(SPDRP_ENUMERATOR_NAME) is .Some(val) {
+        if val is .Sz(s) {
+            return win32_rt_base.ascii_eq_ignore_case(s, enumerator)
+        }
+    }
+    false
+}
+
+priv fn resolve_reg_property(node: DeviceNode, property: u32) -> Option<RegValue> {
+    if node.reg_properties.get_cloned(property) is .Some(v) {
+        return .Some(v)
+    }
+    if property == SPDRP_CLASSGUID {
+        return .Some(.Sz(format_braced_guid_upper(node.class_guid)))
+    }
+    if property == SPDRP_CLASS {
+        if class_name_for_guid(node.class_guid) is .Some(name) {
+            return .Some(.Sz(name))
+        }
+    }
+    if property == SPDRP_ENUMERATOR_NAME {
+        let pref = enumerator_prefix(node.instance_id)
+        if !pref.is_empty() {
+            return .Some(.Sz(pref))
+        }
+    }
+    .None
+}
+
+priv fn resolve_devinfo_member(
+    state: SetupApiState,
+    hdevinfo: u64,
+    devinfo_data_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = untag_handle(hdevinfo, HDEVINFO_HANDLE_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return .None
+    }
+    if !state.devinfo_handles.is_live(raw) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return .None
+    }
+    if devinfo_data_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    let .Some(did) = guest_read_devinfo_data(devinfo_data_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    if did.cb_size != SP_DEVINFO_DATA_SIZE {
+        set_last_error(ERROR_INVALID_USER_BUFFER)
+        return .None
+    }
+    let .Some(set) = state.devinfo_handles.get(raw) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return .None
+    }
+    let found = for entry in set.devices.view_of() {
+        if entry.devinst == did.devinst {
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        set_last_error(ERROR_NO_SUCH_DEVINST)
+        return .None
+    }
+    .Some(did.devinst)
+}
+
+priv fn set_contains_devinst_idx(set: DevInfoSet, devinst: u32) -> u64 {
+    for i in 0u64..set.devices.len() {
+        if set.devices[i].devinst == devinst {
+            return i + 1
+        }
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// `SetupDi*` functions (`setupapi.dll`)
+// ---------------------------------------------------------------------------
+
+priv fn setup_di_get_class_devs_impl(
+    mut state: SetupApiState,
+    class_guid_va: u64,
+    enumerator_va: u64,
+    _hwnd_parent: u64,
+    flags: u32,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return INVALID_HANDLE_VALUE
+    }
+    if (flags & (std.u32.MAX ^ DIGCF_VALID_MASK)) != 0u32 {
+        set_last_error(ERROR_INVALID_FLAGS)
+        return INVALID_HANDLE_VALUE
+    }
+    let class_filter: Option<port_bytes.Guid> = if class_guid_va == 0 {
+        .None
+    } else {
+        let .Some(g) = guest_read_guid(class_guid_va) else {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return INVALID_HANDLE_VALUE
+        }
+        .Some(g)
+    }
+    let enum_filter: Option<str> = if enumerator_va == 0 {
+        .None
+    } else {
+        let .Some(s) = guest_read_str(enumerator_va, wide) else {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return INVALID_HANDLE_VALUE
+        }
+        .Some(s)
+    }
+
+    let only_present = (flags & DIGCF_PRESENT) != 0u32
+    let all_classes = (flags & DIGCF_ALLCLASSES) != 0u32
+    let want_ifaces = (flags & DIGCF_DEVICEINTERFACE) != 0u32
+    let only_default = (flags & DIGCF_DEFAULT) != 0u32
+
+    let devices: Vec<DevInfoEntry> = Vec.new()
+    let interfaces: Vec<DevInterfaceSnap> = Vec.new()
+
+    if all_classes || class_filter.is_some() {
+        for i in 0u64..state.devices.nodes.len() {
+            let node = state.devices.nodes[i]
+            if only_present && !node.present {
+                continue
+            }
+            if enum_filter is .Some(ef) {
+                if !node_matches_enumerator(node, ef) {
+                    continue
+                }
+            }
+            if want_ifaces {
+                let matched_any = false
+                for j in 0u64..node.interfaces.len() {
+                    let iface = node.interfaces[j]
+                    if only_present && !is_interface_active(iface) {
+                        continue
+                    }
+                    let eff_flags = effective_interface_flags(iface)
+                    if only_default && (eff_flags & SPINT_DEFAULT) == 0u32 {
+                        continue
+                    }
+                    if !all_classes {
+                        if class_filter is .Some(cg) {
+                            if iface.interface_class_guid != cg {
+                                continue
+                            }
+                        }
+                    }
+                    interfaces.push(DevInterfaceSnap {
+                        devinst: node.devinst
+                        class_guid: node.class_guid
+                        interface_class_guid: iface.interface_class_guid
+                        path: iface.path.clone()
+                        flags: eff_flags
+                    })
+                    matched_any = true
+                }
+                if matched_any {
+                    devices.push(DevInfoEntry { devinst: node.devinst, class_guid: node.class_guid })
+                }
+            } else {
+                if !all_classes {
+                    if class_filter is .Some(cg) {
+                        if node.class_guid != cg {
+                            continue
+                        }
+                    }
+                }
+                devices.push(DevInfoEntry { devinst: node.devinst, class_guid: node.class_guid })
+            }
+        }
+    }
+
+    let raw = match (try state.devinfo_handles.insert(.Other, DevInfoSet { devices, interfaces })) {
+        .Ok(h) => h
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            return INVALID_HANDLE_VALUE
+        }
+    }
+    tag_handle(HDEVINFO_HANDLE_TAG, raw)
+}
+
+/// `SetupDiGetClassDevsA`: create a device information set (`HDEVINFO`) for matching devices/interfaces.
+pub fn setup_di_get_class_devs_a(
+    mut state: SetupApiState,
+    class_guid_va: u64,
+    enumerator_va: u64,
+    hwnd_parent: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    setup_di_get_class_devs_impl(mut state, class_guid_va, enumerator_va, hwnd_parent, flags, false)
+}
+
+/// `SetupDiGetClassDevsW`: create a device information set (`HDEVINFO`) for matching devices/interfaces.
+pub fn setup_di_get_class_devs_w(
+    mut state: SetupApiState,
+    class_guid_va: u64,
+    enumerator_va: u64,
+    hwnd_parent: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    setup_di_get_class_devs_impl(mut state, class_guid_va, enumerator_va, hwnd_parent, flags, true)
+}
+
+/// `SetupDiDestroyDeviceInfoList`: close an `HDEVINFO` handle and invalidate stale copies.
+pub fn setup_di_destroy_device_info_list(
+    mut state: SetupApiState,
+    hdevinfo: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = untag_handle(hdevinfo, HDEVINFO_HANDLE_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    match (try state.devinfo_handles.close(raw)) {
+        .Ok(_) => WIN32_TRUE
+        .Err(_) => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            WIN32_FALSE
+        }
+    }
+}
+
+/// `SetupDiEnumDeviceInfo`: enumerate the `member_index`-th device in `hdevinfo`.
+pub fn setup_di_enum_device_info(
+    state: SetupApiState,
+    hdevinfo: u64,
+    member_index: u32,
+    devinfo_data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = untag_handle(hdevinfo, HDEVINFO_HANDLE_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(set) = state.devinfo_handles.get(raw) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if devinfo_data_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(cb_size) = guest_read_u32(devinfo_data_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if cb_size != SP_DEVINFO_DATA_SIZE {
+        set_last_error(ERROR_INVALID_USER_BUFFER)
+        return WIN32_FALSE
+    }
+    let idx = member_index.to_u64()
+    if idx >= set.devices.len() {
+        set_last_error(ERROR_NO_MORE_ITEMS)
+        return WIN32_FALSE
+    }
+    let entry = set.devices[idx]
+    let out = SpDevinfoData {
+        cb_size: SP_DEVINFO_DATA_SIZE
+        class_guid: entry.class_guid
+        devinst: entry.devinst
+        reserved: idx + 1
+    }
+    if !guest_write_devinfo_data(devinfo_data_va, out) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// `SetupDiEnumDeviceInterfaces`: enumerate the `member_index`-th device interface
+/// matching `interface_class_guid_va` (and optionally `devinfo_data_va`).
+pub fn setup_di_enum_device_interfaces(
+    state: SetupApiState,
+    hdevinfo: u64,
+    devinfo_data_va: u64,
+    interface_class_guid_va: u64,
+    member_index: u32,
+    iface_data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = untag_handle(hdevinfo, HDEVINFO_HANDLE_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(set) = state.devinfo_handles.get(raw) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if interface_class_guid_va == 0 || iface_data_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(target_guid) = guest_read_guid(interface_class_guid_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(cb_size) = guest_read_u32(iface_data_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if cb_size != SP_DEVICE_INTERFACE_DATA_SIZE {
+        set_last_error(ERROR_INVALID_USER_BUFFER)
+        return WIN32_FALSE
+    }
+    let filter_devinst: Option<u32> = if devinfo_data_va == 0 {
+        .None
+    } else {
+        let .Some(did) = guest_read_devinfo_data(devinfo_data_va) else {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        if did.cb_size != SP_DEVINFO_DATA_SIZE {
+            set_last_error(ERROR_INVALID_USER_BUFFER)
+            return WIN32_FALSE
+        }
+        .Some(did.devinst)
+    }
+
+    let seen: u32 = 0u32
+    for i in 0u64..set.interfaces.len() {
+        let snap = set.interfaces[i]
+        if snap.interface_class_guid != target_guid {
+            continue
+        }
+        if filter_devinst is .Some(want_dev) {
+            if snap.devinst != want_dev {
+                continue
+            }
+        }
+        if seen == member_index {
+            let out = SpDeviceInterfaceData {
+                cb_size: SP_DEVICE_INTERFACE_DATA_SIZE
+                interface_class_guid: snap.interface_class_guid
+                flags: snap.flags
+                reserved: i + 1
+            }
+            if !guest_write_interface_data(iface_data_va, out) {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return WIN32_FALSE
+            }
+            return WIN32_TRUE
+        }
+        seen += 1u32
+    }
+    set_last_error(ERROR_NO_MORE_ITEMS)
+    WIN32_FALSE
+}
+
+priv fn setup_di_get_device_interface_detail_impl(
+    state: SetupApiState,
+    hdevinfo: u64,
+    iface_data_va: u64,
+    detail_va: u64,
+    detail_size: u32,
+    required_size_va: u64,
+    devinfo_data_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = untag_handle(hdevinfo, HDEVINFO_HANDLE_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(set) = state.devinfo_handles.get(raw) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if iface_data_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(idata) = guest_read_interface_data(iface_data_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if idata.cb_size != SP_DEVICE_INTERFACE_DATA_SIZE {
+        set_last_error(ERROR_INVALID_USER_BUFFER)
+        return WIN32_FALSE
+    }
+    if idata.reserved == 0 || idata.reserved > set.interfaces.len() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let snap = set.interfaces[idata.reserved - 1]
+    if snap.interface_class_guid != idata.interface_class_guid {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if detail_va == 0 && detail_size != 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+
+    let expected_cb = if wide {
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W_SIZE
+    } else {
+        SP_DEVICE_INTERFACE_DETAIL_DATA_A_SIZE
+    }
+    if detail_va != 0 {
+        if detail_size < 4u32 {
+            set_last_error(ERROR_INVALID_USER_BUFFER)
+            return WIN32_FALSE
+        }
+        let .Some(got_cb) = guest_read_u32(detail_va) else {
+            set_last_error(ERROR_INVALID_USER_BUFFER)
+            return WIN32_FALSE
+        }
+        if got_cb != expected_cb {
+            set_last_error(ERROR_INVALID_USER_BUFFER)
+            return WIN32_FALSE
+        }
+    }
+
+    let path_bytes: u64 = if wide {
+        let units = win32_rt_base.utf16_code_unit_len(snap.path)
+        let .Ok(with_nul) = (try port_bytes.checked_add_u64(units, 1)) else {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return WIN32_FALSE
+        }
+        let .Ok(b) = (try port_bytes.checked_mul_u64(with_nul, 2)) else {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return WIN32_FALSE
+        }
+        b
+    } else {
+        let .Ok(b) = (try port_bytes.checked_add_u64(snap.path.len(), 1)) else {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return WIN32_FALSE
+        }
+        b
+    }
+    let .Ok(req64) = (try port_bytes.checked_add_u64(SP_DEVICE_INTERFACE_DETAIL_DATA_PATH_OFFSET, path_bytes)) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    let .Some(req32) = u64_to_u32_checked(req64) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+
+    if devinfo_data_va != 0 {
+        let .Some(did_cb) = guest_read_u32(devinfo_data_va) else {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        if did_cb != SP_DEVINFO_DATA_SIZE {
+            set_last_error(ERROR_INVALID_USER_BUFFER)
+            return WIN32_FALSE
+        }
+        let out_did = SpDevinfoData {
+            cb_size: SP_DEVINFO_DATA_SIZE
+            class_guid: snap.class_guid
+            devinst: snap.devinst
+            reserved: set_contains_devinst_idx(set, snap.devinst)
+        }
+        if !guest_write_devinfo_data(devinfo_data_va, out_did) {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+    }
+
+    if !write_opt_u32(required_size_va, req32) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if detail_va == 0 || detail_size < req32 {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+
+    let .Ok(path_va) = (try port_bytes.checked_add_u64(detail_va, SP_DEVICE_INTERFACE_DETAIL_DATA_PATH_OFFSET)) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !guest_write_u32(detail_va, expected_cb) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let avail_bytes = detail_size.to_u64() - SP_DEVICE_INTERFACE_DETAIL_DATA_PATH_OFFSET
+    let wrote = if wide {
+        (try win32_rt_base.write_wstr_u16(path_va, avail_bytes / 2, snap.path)).is_ok()
+    } else {
+        (try win32_rt_base.write_cstr_u8(path_va, avail_bytes, snap.path)).is_ok()
+    }
+    if !wrote {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// `SetupDiGetDeviceInterfaceDetailA`: retrieve the device interface symbolic link path.
+/// On Win64, `DeviceInterfaceDetailData->cbSize` MUST equal `8` (`pshpack8`).
+pub fn setup_di_get_device_interface_detail_a(
+    state: SetupApiState,
+    hdevinfo: u64,
+    iface_data_va: u64,
+    detail_va: u64,
+    detail_size: u32,
+    required_size_va: u64,
+    devinfo_data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    setup_di_get_device_interface_detail_impl(
+        state, hdevinfo, iface_data_va, detail_va, detail_size, required_size_va, devinfo_data_va, false,
+    )
+}
+
+/// `SetupDiGetDeviceInterfaceDetailW`: retrieve the device interface symbolic link path.
+/// On Win64, `DeviceInterfaceDetailData->cbSize` MUST equal `8` (`pshpack8`).
+pub fn setup_di_get_device_interface_detail_w(
+    state: SetupApiState,
+    hdevinfo: u64,
+    iface_data_va: u64,
+    detail_va: u64,
+    detail_size: u32,
+    required_size_va: u64,
+    devinfo_data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    setup_di_get_device_interface_detail_impl(
+        state, hdevinfo, iface_data_va, detail_va, detail_size, required_size_va, devinfo_data_va, true,
+    )
+}
+
+priv fn setup_di_get_device_registry_property_impl(
+    state: SetupApiState,
+    hdevinfo: u64,
+    devinfo_data_va: u64,
+    property: u32,
+    reg_type_va: u64,
+    buf_va: u64,
+    buf_size: u32,
+    required_size_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(devinst) = resolve_devinfo_member(state, hdevinfo, devinfo_data_va) else {
+        return WIN32_FALSE
+    }
+    if buf_va == 0 && buf_size != 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(node) = state.devices.get_device(devinst) else {
+        set_last_error(ERROR_NO_SUCH_DEVINST)
+        return WIN32_FALSE
+    }
+    let .Some(val) = resolve_reg_property(node, property) else {
+        set_last_error(ERROR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    let (rtype, bytes) = reg_value_encode(val, wide)
+    let .Some(req32) = u64_to_u32_checked(bytes.len()) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    if !write_opt_u32(reg_type_va, rtype) || !write_opt_u32(required_size_va, req32) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if buf_va == 0 && req32 > 0u32 {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    if buf_size < req32 {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    if !guest_write_exact(buf_va, bytes.view_of()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// `SetupDiGetDeviceRegistryPropertyA`: read an `SPDRP_*` device property (narrow strings).
+pub fn setup_di_get_device_registry_property_a(
+    state: SetupApiState,
+    hdevinfo: u64,
+    devinfo_data_va: u64,
+    property: u32,
+    reg_type_va: u64,
+    buf_va: u64,
+    buf_size: u32,
+    required_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    setup_di_get_device_registry_property_impl(
+        state, hdevinfo, devinfo_data_va, property, reg_type_va, buf_va, buf_size, required_size_va, false,
+    )
+}
+
+/// `SetupDiGetDeviceRegistryPropertyW`: read an `SPDRP_*` device property (UTF-16LE strings).
+pub fn setup_di_get_device_registry_property_w(
+    state: SetupApiState,
+    hdevinfo: u64,
+    devinfo_data_va: u64,
+    property: u32,
+    reg_type_va: u64,
+    buf_va: u64,
+    buf_size: u32,
+    required_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    setup_di_get_device_registry_property_impl(
+        state, hdevinfo, devinfo_data_va, property, reg_type_va, buf_va, buf_size, required_size_va, true,
+    )
+}
+
+priv fn setup_di_get_device_instance_id_impl(
+    state: SetupApiState,
+    hdevinfo: u64,
+    devinfo_data_va: u64,
+    buf_va: u64,
+    buf_chars: u32,
+    required_size_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(devinst) = resolve_devinfo_member(state, hdevinfo, devinfo_data_va) else {
+        return WIN32_FALSE
+    }
+    let .Some(node) = state.devices.get_device(devinst) else {
+        set_last_error(ERROR_NO_SUCH_DEVINST)
+        return WIN32_FALSE
+    }
+    setupdi_write_string_out(node.instance_id, buf_va, buf_chars, required_size_va, wide)
+}
+
+/// `SetupDiGetDeviceInstanceIdA`: read a device's instance ID (character count including NUL).
+pub fn setup_di_get_device_instance_id_a(
+    state: SetupApiState,
+    hdevinfo: u64,
+    devinfo_data_va: u64,
+    buf_va: u64,
+    buf_chars: u32,
+    required_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    setup_di_get_device_instance_id_impl(state, hdevinfo, devinfo_data_va, buf_va, buf_chars, required_size_va, false)
+}
+
+/// `SetupDiGetDeviceInstanceIdW`: read a device's instance ID (WCHAR count including NUL).
+pub fn setup_di_get_device_instance_id_w(
+    state: SetupApiState,
+    hdevinfo: u64,
+    devinfo_data_va: u64,
+    buf_va: u64,
+    buf_chars: u32,
+    required_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    setup_di_get_device_instance_id_impl(state, hdevinfo, devinfo_data_va, buf_va, buf_chars, required_size_va, true)
+}
+
+/// `SetupDiGetDevicePropertyW`: read a unified `DEVPROPKEY` property (byte-sized).
+pub fn setup_di_get_device_property_w(
+    state: SetupApiState,
+    hdevinfo: u64,
+    devinfo_data_va: u64,
+    prop_key_va: u64,
+    prop_type_va: u64,
+    buf_va: u64,
+    buf_size: u32,
+    required_size_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(devinst) = resolve_devinfo_member(state, hdevinfo, devinfo_data_va) else {
+        return WIN32_FALSE
+    }
+    if prop_key_va == 0 || prop_type_va == 0 || (buf_va == 0 && buf_size != 0u32) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if flags != 0u32 {
+        set_last_error(ERROR_INVALID_FLAGS)
+        return WIN32_FALSE
+    }
+    let .Some(key) = guest_read_devpropkey(prop_key_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(node) = state.devices.get_device(devinst) else {
+        set_last_error(ERROR_NO_SUCH_DEVINST)
+        return WIN32_FALSE
+    }
+    let .Some(val) = node.dev_properties.get_view(key) else {
+        let _ = guest_write_u32(prop_type_va, DEVPROP_TYPE_EMPTY)
+        set_last_error(ERROR_NOT_FOUND)
+        return WIN32_FALSE
+    }
+    let .Some(req32) = u64_to_u32_checked(val.data.len()) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    if !guest_write_u32(prop_type_va, val.prop_type) || !write_opt_u32(required_size_va, req32) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if (buf_va == 0 && req32 > 0u32) || buf_size < req32 {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    if !guest_write_exact(buf_va, val.data.view_of()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// `SetupDiOpenDevRegKey`: validates inputs and honestly returns `INVALID_HANDLE_VALUE`
+/// with `ERROR_DEV_NOT_EXIST` (no per-device registry hive key exists).
+pub fn setup_di_open_dev_reg_key(
+    state: SetupApiState,
+    hdevinfo: u64,
+    devinfo_data_va: u64,
+    _scope: u32,
+    _hw_profile: u32,
+    key_type: u32,
+    _sam_desired: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if resolve_devinfo_member(state, hdevinfo, devinfo_data_va).is_none() {
+        return INVALID_HANDLE_VALUE
+    }
+    if key_type != DIREG_DEV && key_type != DIREG_DRV && key_type != DIREG_BOTH {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return INVALID_HANDLE_VALUE
+    }
+    set_last_error(ERROR_DEV_NOT_EXIST)
+    INVALID_HANDLE_VALUE
+}
+
+priv fn setup_di_class_name_from_guid_impl(
+    class_guid_va: u64,
+    class_name_va: u64,
+    class_name_chars: u32,
+    required_size_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if class_guid_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(guid) = guest_read_guid(class_guid_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(name) = class_name_for_guid(guid) else {
+        set_last_error(ERROR_INVALID_CLASS)
+        return WIN32_FALSE
+    }
+    setupdi_write_string_out(name, class_name_va, class_name_chars, required_size_va, wide)
+}
+
+/// `SetupDiClassNameFromGuidA`: resolve a standard setup class GUID to its narrow name.
+pub fn setup_di_class_name_from_guid_a(
+    class_guid_va: u64,
+    class_name_va: u64,
+    class_name_chars: u32,
+    required_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    setup_di_class_name_from_guid_impl(class_guid_va, class_name_va, class_name_chars, required_size_va, false)
+}
+
+/// `SetupDiClassNameFromGuidW`: resolve a standard setup class GUID to its UTF-16LE name.
+pub fn setup_di_class_name_from_guid_w(
+    class_guid_va: u64,
+    class_name_va: u64,
+    class_name_chars: u32,
+    required_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    setup_di_class_name_from_guid_impl(class_guid_va, class_name_va, class_name_chars, required_size_va, true)
+}
+
+// ---------------------------------------------------------------------------
+// Configuration Manager `CM_*` functions (`cfgmgr32.dll` + `setupapi.dll`)
+// ---------------------------------------------------------------------------
+
+/// `CM_Get_Device_ID_Size`: return the device instance ID length in characters
+/// **excluding** the terminating NUL.
+pub fn cm_get_device_id_size(
+    state: SetupApiState,
+    pul_len_va: u64,
+    devinst: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pul_len_va == 0 {
+        return CR_INVALID_POINTER
+    }
+    if flags != 0u32 {
+        return CR_INVALID_FLAG
+    }
+    if devinst == 0u32 {
+        return CR_INVALID_DEVNODE
+    }
+    let .Some(node) = state.devices.get_device(devinst) else {
+        return CR_NO_SUCH_DEVNODE
+    }
+    let chars = win32_rt_base.utf16_code_unit_len(node.instance_id)
+    let .Some(chars32) = u64_to_u32_checked(chars) else {
+        return CR_OUT_OF_MEMORY
+    }
+    if !guest_write_u32(pul_len_va, chars32) {
+        return CR_INVALID_POINTER
+    }
+    CR_SUCCESS
+}
+
+priv fn cm_get_device_id_impl(
+    state: SetupApiState,
+    devinst: u32,
+    buf_va: u64,
+    buf_chars: u32,
+    flags: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if buf_va == 0 {
+        return CR_INVALID_POINTER
+    }
+    if flags != 0u32 {
+        return CR_INVALID_FLAG
+    }
+    if devinst == 0u32 {
+        return CR_INVALID_DEVNODE
+    }
+    let .Some(node) = state.devices.get_device(devinst) else {
+        return CR_NO_SUCH_DEVNODE
+    }
+    if buf_chars == 0u32 {
+        return CR_BUFFER_SMALL
+    }
+    let outcome = if wide {
+        match (try win32_rt_base.write_wstr_u16_trunc(buf_va, buf_chars.to_u64(), node.instance_id)) {
+            .Ok(o) => o
+            .Err(_) => return CR_INVALID_POINTER
+        }
+    } else {
+        match (try win32_rt_base.write_cstr_u8_trunc(buf_va, buf_chars.to_u64(), node.instance_id)) {
+            .Ok(o) => o
+            .Err(_) => return CR_INVALID_POINTER
+        }
+    }
+    if outcome.truncated { CR_BUFFER_SMALL } else { CR_SUCCESS }
+}
+
+/// `CM_Get_Device_IDA`: copy the device instance ID into a narrow buffer (character length).
+pub fn cm_get_device_id_a(
+    state: SetupApiState,
+    devinst: u32,
+    buf_va: u64,
+    buf_chars: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    cm_get_device_id_impl(state, devinst, buf_va, buf_chars, flags, false)
+}
+
+/// `CM_Get_Device_IDW`: copy the device instance ID into a UTF-16LE buffer (WCHAR length).
+pub fn cm_get_device_id_w(
+    state: SetupApiState,
+    devinst: u32,
+    buf_va: u64,
+    buf_chars: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    cm_get_device_id_impl(state, devinst, buf_va, buf_chars, flags, true)
+}
+
+/// `CM_Get_Parent`: retrieve the parent `DEVINST` of `devinst`.
+pub fn cm_get_parent(
+    state: SetupApiState,
+    pdn_devinst_va: u64,
+    devinst: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pdn_devinst_va == 0 {
+        return CR_INVALID_POINTER
+    }
+    if flags != 0u32 {
+        return CR_INVALID_FLAG
+    }
+    if devinst == 0u32 {
+        return CR_INVALID_DEVNODE
+    }
+    let .Some(node) = state.devices.get_device(devinst) else {
+        return CR_NO_SUCH_DEVNODE
+    }
+    let parent = node.parent
+    if parent == 0u32 || state.devices.get_device(parent).is_none() {
+        let _ = guest_write_u32(pdn_devinst_va, 0u32)
+        return CR_NO_SUCH_DEVNODE
+    }
+    if !guest_write_u32(pdn_devinst_va, parent) {
+        return CR_INVALID_POINTER
+    }
+    CR_SUCCESS
+}
+
+/// `CM_Get_Child`: retrieve the first child `DEVINST` of `devinst`.
+pub fn cm_get_child(
+    state: SetupApiState,
+    pdn_devinst_va: u64,
+    devinst: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pdn_devinst_va == 0 {
+        return CR_INVALID_POINTER
+    }
+    if flags != 0u32 {
+        return CR_INVALID_FLAG
+    }
+    if devinst == 0u32 {
+        return CR_INVALID_DEVNODE
+    }
+    if find_node_index(state.devices, devinst).is_none() {
+        return CR_NO_SUCH_DEVNODE
+    }
+    for i in 0u64..state.devices.nodes.len() {
+        if state.devices.nodes[i].parent == devinst {
+            if !guest_write_u32(pdn_devinst_va, state.devices.nodes[i].devinst) {
+                return CR_INVALID_POINTER
+            }
+            return CR_SUCCESS
+        }
+    }
+    let _ = guest_write_u32(pdn_devinst_va, 0u32)
+    CR_NO_SUCH_DEVNODE
+}
+
+/// `CM_Get_Sibling`: retrieve the next sibling `DEVINST` sharing `devinst`'s parent.
+pub fn cm_get_sibling(
+    state: SetupApiState,
+    pdn_devinst_va: u64,
+    devinst: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pdn_devinst_va == 0 {
+        return CR_INVALID_POINTER
+    }
+    if flags != 0u32 {
+        return CR_INVALID_FLAG
+    }
+    if devinst == 0u32 {
+        return CR_INVALID_DEVNODE
+    }
+    let .Some(idx) = find_node_index(state.devices, devinst) else {
+        return CR_NO_SUCH_DEVNODE
+    }
+    let parent = state.devices.nodes[idx].parent
+    let start = idx + 1
+    for i in start..state.devices.nodes.len() {
+        if state.devices.nodes[i].parent == parent {
+            if !guest_write_u32(pdn_devinst_va, state.devices.nodes[i].devinst) {
+                return CR_INVALID_POINTER
+            }
+            return CR_SUCCESS
+        }
+    }
+    let _ = guest_write_u32(pdn_devinst_va, 0u32)
+    CR_NO_SUCH_DEVNODE
+}
+
+priv fn cm_locate_devnode_impl(
+    state: SetupApiState,
+    pdn_devinst_va: u64,
+    device_id_va: u64,
+    flags: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pdn_devinst_va == 0 {
+        return CR_INVALID_POINTER
+    }
+    if (flags & (std.u32.MAX ^ CM_LOCATE_DEVNODE_BITS)) != 0u32 {
+        return CR_INVALID_FLAG
+    }
+    let allow_phantom = (flags & CM_LOCATE_DEVNODE_PHANTOM) != 0u32
+    if device_id_va == 0 {
+        for i in 0u64..state.devices.nodes.len() {
+            let node = state.devices.nodes[i]
+            if node.parent == 0u32 && (allow_phantom || node.present) {
+                if !guest_write_u32(pdn_devinst_va, node.devinst) {
+                    return CR_INVALID_POINTER
+                }
+                return CR_SUCCESS
+            }
+        }
+        return CR_NO_SUCH_DEVNODE
+    }
+    let .Some(want_id) = guest_read_str(device_id_va, wide) else {
+        return CR_INVALID_POINTER
+    }
+    if want_id.is_empty() {
+        return CR_NO_SUCH_DEVNODE
+    }
+    for i in 0u64..state.devices.nodes.len() {
+        let node = state.devices.nodes[i]
+        if win32_rt_base.ascii_eq_ignore_case(node.instance_id, want_id) {
+            if !allow_phantom && !node.present {
+                return CR_NO_SUCH_DEVNODE
+            }
+            if !guest_write_u32(pdn_devinst_va, node.devinst) {
+                return CR_INVALID_POINTER
+            }
+            return CR_SUCCESS
+        }
+    }
+    CR_NO_SUCH_DEVNODE
+}
+
+/// `CM_Locate_DevNodeA`: locate a device instance handle by narrow device instance ID.
+pub fn cm_locate_devnode_a(
+    state: SetupApiState,
+    pdn_devinst_va: u64,
+    device_id_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    cm_locate_devnode_impl(state, pdn_devinst_va, device_id_va, flags, false)
+}
+
+/// `CM_Locate_DevNodeW`: locate a device instance handle by UTF-16LE device instance ID.
+pub fn cm_locate_devnode_w(
+    state: SetupApiState,
+    pdn_devinst_va: u64,
+    device_id_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    cm_locate_devnode_impl(state, pdn_devinst_va, device_id_va, flags, true)
+}
+
+/// `CM_Get_DevNode_PropertyW`: read a unified `DEVPROPKEY` property (byte-sized in/out `buf_size_va`).
+pub fn cm_get_devnode_property_w(
+    state: SetupApiState,
+    devinst: u32,
+    prop_key_va: u64,
+    prop_type_va: u64,
+    buf_va: u64,
+    buf_size_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if prop_key_va == 0 || prop_type_va == 0 || buf_size_va == 0 {
+        return CR_INVALID_POINTER
+    }
+    if flags != 0u32 {
+        return CR_INVALID_FLAG
+    }
+    let .Some(in_size) = guest_read_u32(buf_size_va) else {
+        return CR_INVALID_POINTER
+    }
+    if buf_va == 0 && in_size != 0u32 {
+        return CR_INVALID_POINTER
+    }
+    let .Some(key) = guest_read_devpropkey(prop_key_va) else {
+        return CR_INVALID_POINTER
+    }
+    if devinst == 0u32 {
+        return CR_INVALID_DEVNODE
+    }
+    let .Some(node) = state.devices.get_device(devinst) else {
+        return CR_NO_SUCH_DEVNODE
+    }
+    let .Some(val) = node.dev_properties.get_view(key) else {
+        let _ = guest_write_u32(prop_type_va, DEVPROP_TYPE_EMPTY)
+        return CR_NO_SUCH_VALUE
+    }
+    let .Some(req32) = u64_to_u32_checked(val.data.len()) else {
+        return CR_OUT_OF_MEMORY
+    }
+    if !guest_write_u32(prop_type_va, val.prop_type) || !guest_write_u32(buf_size_va, req32) {
+        return CR_INVALID_POINTER
+    }
+    if (buf_va == 0 && req32 > 0u32) || in_size < req32 {
+        return CR_BUFFER_SMALL
+    }
+    if !guest_write_exact(buf_va, val.data.view_of()) {
+        return CR_INVALID_POINTER
+    }
+    CR_SUCCESS
+}
+
+priv fn collect_matching_interface_paths(
+    state: SetupApiState,
+    class_guid: port_bytes.Guid,
+    device_id_filter: Option<str>,
+    flags: u32,
+) -> Vec<str> {
+    let all_devices = (flags & CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES) != 0u32
+    let paths: Vec<str> = Vec.new()
+    for i in 0u64..state.devices.nodes.len() {
+        let node = state.devices.nodes[i]
+        if !all_devices && !node.present {
+            continue
+        }
+        if device_id_filter is .Some(want_id) {
+            if !want_id.is_empty() && !win32_rt_base.ascii_eq_ignore_case(node.instance_id, want_id) {
+                continue
+            }
+        }
+        for j in 0u64..node.interfaces.len() {
+            let iface = node.interfaces[j]
+            if iface.interface_class_guid != class_guid {
+                continue
+            }
+            if !all_devices && !is_interface_active(iface) {
+                continue
+            }
+            paths.push(iface.path.clone())
+        }
+    }
+    paths
+}
+
+priv fn cm_get_device_interface_list_size_impl(
+    state: SetupApiState,
+    pul_len_va: u64,
+    class_guid_va: u64,
+    device_id_va: u64,
+    flags: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pul_len_va == 0 || class_guid_va == 0 {
+        return CR_INVALID_POINTER
+    }
+    if (flags & (std.u32.MAX ^ CM_GET_DEVICE_INTERFACE_LIST_BITS)) != 0u32 {
+        return CR_INVALID_FLAG
+    }
+    let .Some(guid) = guest_read_guid(class_guid_va) else {
+        return CR_INVALID_POINTER
+    }
+    let dev_filter: Option<str> = if device_id_va == 0 {
+        .None
+    } else {
+        let .Some(s) = guest_read_str(device_id_va, wide) else {
+            return CR_INVALID_POINTER
+        }
+        .Some(s)
+    }
+    let paths = collect_matching_interface_paths(state, guid, dev_filter, flags)
+    let .Some(total64) = multi_sz_char_len(paths.view_of(), wide) else {
+        return CR_OUT_OF_MEMORY
+    }
+    let .Some(total32) = u64_to_u32_checked(total64) else {
+        return CR_OUT_OF_MEMORY
+    }
+    if !guest_write_u32(pul_len_va, total32) {
+        return CR_INVALID_POINTER
+    }
+    CR_SUCCESS
+}
+
+/// `CM_Get_Device_Interface_List_SizeA`: required narrow character count for the `MULTI_SZ` interface list.
+pub fn cm_get_device_interface_list_size_a(
+    state: SetupApiState,
+    pul_len_va: u64,
+    class_guid_va: u64,
+    device_id_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    cm_get_device_interface_list_size_impl(state, pul_len_va, class_guid_va, device_id_va, flags, false)
+}
+
+/// `CM_Get_Device_Interface_List_SizeW`: required UTF-16 character count for the `MULTI_SZ` interface list.
+pub fn cm_get_device_interface_list_size_w(
+    state: SetupApiState,
+    pul_len_va: u64,
+    class_guid_va: u64,
+    device_id_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    cm_get_device_interface_list_size_impl(state, pul_len_va, class_guid_va, device_id_va, flags, true)
+}
+
+priv fn cm_get_device_interface_list_impl(
+    state: SetupApiState,
+    class_guid_va: u64,
+    device_id_va: u64,
+    buf_va: u64,
+    buf_chars: u32,
+    flags: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if class_guid_va == 0 || buf_va == 0 {
+        return CR_INVALID_POINTER
+    }
+    if (flags & (std.u32.MAX ^ CM_GET_DEVICE_INTERFACE_LIST_BITS)) != 0u32 {
+        return CR_INVALID_FLAG
+    }
+    let .Some(guid) = guest_read_guid(class_guid_va) else {
+        return CR_INVALID_POINTER
+    }
+    let dev_filter: Option<str> = if device_id_va == 0 {
+        .None
+    } else {
+        let .Some(s) = guest_read_str(device_id_va, wide) else {
+            return CR_INVALID_POINTER
+        }
+        .Some(s)
+    }
+    let paths = collect_matching_interface_paths(state, guid, dev_filter, flags)
+    let .Some(total64) = multi_sz_char_len(paths.view_of(), wide) else {
+        return CR_OUT_OF_MEMORY
+    }
+    if buf_chars.to_u64() < total64 {
+        return CR_BUFFER_SMALL
+    }
+    let encoded = if wide { encode_multi_sz_w(paths.view_of()) } else { encode_multi_sz_a(paths.view_of()) }
+    if !guest_write_exact(buf_va, encoded.view_of()) {
+        return CR_INVALID_POINTER
+    }
+    CR_SUCCESS
+}
+
+/// `CM_Get_Device_Interface_ListA`: write a double-NUL-terminated narrow `MULTI_SZ` interface list.
+pub fn cm_get_device_interface_list_a(
+    state: SetupApiState,
+    class_guid_va: u64,
+    device_id_va: u64,
+    buf_va: u64,
+    buf_chars: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    cm_get_device_interface_list_impl(state, class_guid_va, device_id_va, buf_va, buf_chars, flags, false)
+}
+
+/// `CM_Get_Device_Interface_ListW`: write a double-NUL-terminated UTF-16LE `MULTI_SZ` interface list.
+pub fn cm_get_device_interface_list_w(
+    state: SetupApiState,
+    class_guid_va: u64,
+    device_id_va: u64,
+    buf_va: u64,
+    buf_chars: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    cm_get_device_interface_list_impl(state, class_guid_va, device_id_va, buf_va, buf_chars, flags, true)
+}

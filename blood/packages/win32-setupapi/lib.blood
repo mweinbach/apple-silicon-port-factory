@@ -1,0 +1,891 @@
+/// Clean-room MIT/Apache-2.0 Windows `setupapi.dll` and `cfgmgr32.dll` core
+/// constants, Win64 ABI record layouts, disjoint tagged handle helpers, owned
+/// `SetupApiState`, and unaligned-safe guest-memory utilities.
+///
+/// Handle encoding builds on `win32_rt_base.HandleTable` (4-byte aligned,
+/// generational, top 8 bits `0x00`) by tagging bits `56..63` with disjoint
+/// non-zero positive ASCII bytes distinct from untagged kernel handles (`0x00`),
+/// `'D'` (`HDC`), `'R'` (registry), `'T'` (tokens), `'W'` (`HWND`), `NULL`, and
+/// pseudo-handles (`0xFF`):
+/// - `HDEVINFO_HANDLE_TAG` (`0x53 << 56`, `'S'`): `SetupDi*` device info sets
+/// - `HINF_HANDLE_TAG`     (`0x49 << 56`, `'I'`): `SetupOpenInfFile*` handles
+///
+/// All mutable state lives inside caller-owned `SetupApiState` — zero process
+/// globals and zero new TLS slots are claimed (Win32 `LastError` reuses
+/// `win32_rt_base.tls_set_last_error`, fast TLS slot `3`).
+namespace win32_setupapi
+
+/// Package contract version for `win32_setupapi`.
+pub const ABI_VERSION: u32 = 1
+
+/// Default tagged `FnPtr` base for `register_exports` (high non-user address
+/// tagged with ASCII `"SET"`, disjoint from user-space pointers and sibling DLLs).
+pub const DISPATCH_BASE: u64 = 0xFFFF_5345_5400_0000
+
+/// Byte stride between adjacent default dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Maximum characters/bytes scanned when reading a NUL-terminated guest string
+/// (matches the 32,767-char extended Windows path ceiling plus terminator).
+pub const MAX_GUEST_STR_LEN: u64 = 32_768
+
+// ---------------------------------------------------------------------------
+// Disjoint tagged handle constants
+// ---------------------------------------------------------------------------
+
+/// Mask selecting the 8-bit subsystem tag in bits `56..63`.
+pub const HANDLE_TAG_MASK: u64 = 0xFF00_0000_0000_0000
+/// Mask selecting the underlying 56-bit `win32_rt_base.HandleTable` handle.
+pub const HANDLE_PAYLOAD_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF
+
+/// Top-byte tag (`0x53`, ASCII `'S'`) for `HDEVINFO` handles.
+pub const HDEVINFO_TAG_BYTE: u8 = 0x53
+/// Top-byte tag (`0x49`, ASCII `'I'`) for `HINF` handles.
+pub const HINF_TAG_BYTE: u8 = 0x49
+
+/// Shifted tag (`0x53 << 56`, `'S'`) for `HDEVINFO` handles.
+pub const HDEVINFO_HANDLE_TAG: u64 = 0x5300_0000_0000_0000
+/// Shifted tag (`0x49 << 56`, `'I'`) for `HINF` handles.
+pub const HINF_HANDLE_TAG: u64 = 0x4900_0000_0000_0000
+
+// ---------------------------------------------------------------------------
+// Win32 booleans, sentinel handles, and error codes (`winerror.h` / `setupapi.h`)
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+pub const INVALID_HANDLE_VALUE: u64 = std.u64.MAX
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_PATH_NOT_FOUND: u32 = win32_abi_core.ERROR_PATH_NOT_FOUND
+pub const ERROR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_DEV_NOT_EXIST: u32 = 55
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_NO_MORE_ITEMS: u32 = win32_abi_core.ERROR_NO_MORE_ITEMS
+pub const ERROR_INVALID_FLAGS: u32 = win32_abi_core.ERROR_INVALID_FLAGS
+pub const ERROR_NOT_FOUND: u32 = win32_abi_core.ERROR_NOT_FOUND
+pub const ERROR_INVALID_USER_BUFFER: u32 = 1784
+
+pub const ERROR_EXPECTED_SECTION_NAME: u32 = 0xE000_0000
+pub const ERROR_BAD_SECTION_NAME_LINE: u32 = 0xE000_0001
+pub const ERROR_SECTION_NAME_TOO_LONG: u32 = 0xE000_0002
+pub const ERROR_GENERAL_SYNTAX: u32 = 0xE000_0003
+pub const ERROR_WRONG_INF_STYLE: u32 = 0xE000_0100
+pub const ERROR_SECTION_NOT_FOUND: u32 = 0xE000_0101
+pub const ERROR_LINE_NOT_FOUND: u32 = 0xE000_0102
+pub const ERROR_CLASS_MISMATCH: u32 = 0xE000_0104
+pub const ERROR_INVALID_CLASS: u32 = 0xE000_0206
+pub const ERROR_NO_SUCH_DEVINST: u32 = 0xE000_020B
+
+// ---------------------------------------------------------------------------
+// Configuration Manager `CONFIGRET` status codes and flags (`cfgmgr32.h`)
+// ---------------------------------------------------------------------------
+
+pub const CR_SUCCESS: u32 = 0
+pub const CR_OUT_OF_MEMORY: u32 = 2
+pub const CR_INVALID_POINTER: u32 = 3
+pub const CR_INVALID_FLAG: u32 = 4
+pub const CR_INVALID_DEVNODE: u32 = 5
+pub const CR_INVALID_DEVINST: u32 = 5
+pub const CR_NO_SUCH_DEVNODE: u32 = 13
+pub const CR_NO_SUCH_DEVINST: u32 = 13
+pub const CR_BUFFER_SMALL: u32 = 26
+pub const CR_INVALID_DATA: u32 = 31
+pub const CR_NO_SUCH_VALUE: u32 = 37
+pub const CR_CALL_NOT_IMPLEMENTED: u32 = 52
+
+pub const MAX_DEVICE_ID_LEN: u32 = 200
+
+pub const CM_LOCATE_DEVNODE_NORMAL: u32 = 0x0000_0000
+pub const CM_LOCATE_DEVNODE_PHANTOM: u32 = 0x0000_0001
+pub const CM_LOCATE_DEVNODE_CANCELREMOVE: u32 = 0x0000_0002
+pub const CM_LOCATE_DEVNODE_NOVALIDATION: u32 = 0x0000_0004
+pub const CM_LOCATE_DEVNODE_BITS: u32 = 0x0000_0007
+
+pub const CM_GET_DEVICE_INTERFACE_LIST_PRESENT: u32 = 0x0000_0000
+pub const CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES: u32 = 0x0000_0001
+pub const CM_GET_DEVICE_INTERFACE_LIST_BITS: u32 = 0x0000_0001
+
+// ---------------------------------------------------------------------------
+// `DIGCF_*`, `SPINT_*`, `DICS_FLAG_*`, `DIREG_*`, and `INF_STYLE_*`
+// ---------------------------------------------------------------------------
+
+pub const DIGCF_DEFAULT: u32 = 0x0000_0001
+pub const DIGCF_PRESENT: u32 = 0x0000_0002
+pub const DIGCF_ALLCLASSES: u32 = 0x0000_0004
+pub const DIGCF_PROFILE: u32 = 0x0000_0008
+pub const DIGCF_DEVICEINTERFACE: u32 = 0x0000_0010
+pub const DIGCF_VALID_MASK: u32 = 0x0000_001F
+
+pub const SPINT_ACTIVE: u32 = 0x0000_0001
+pub const SPINT_DEFAULT: u32 = 0x0000_0002
+pub const SPINT_REMOVED: u32 = 0x0000_0004
+
+pub const DICS_FLAG_GLOBAL: u32 = 0x0000_0001
+pub const DICS_FLAG_CONFIGSPECIFIC: u32 = 0x0000_0002
+pub const DICS_FLAG_CONFIGGENERAL: u32 = 0x0000_0004
+
+pub const DIREG_DEV: u32 = 0x0000_0001
+pub const DIREG_DRV: u32 = 0x0000_0002
+pub const DIREG_BOTH: u32 = 0x0000_0004
+
+pub const INF_STYLE_NONE: u32 = 0x0000_0000
+pub const INF_STYLE_OLDNT: u32 = 0x0000_0001
+pub const INF_STYLE_WIN4: u32 = 0x0000_0002
+pub const INF_STYLE_CACHE_ENABLE: u32 = 0x0000_0010
+pub const INF_STYLE_CACHE_DISABLE: u32 = 0x0000_0020
+pub const INF_STYLE_CACHE_IGNORE: u32 = 0x0000_0040
+
+// ---------------------------------------------------------------------------
+// Device registry property selectors (`SPDRP_*`, `setupapi.h`) & `REG_*`
+// ---------------------------------------------------------------------------
+
+pub const SPDRP_DEVICEDESC: u32 = 0x0000_0000
+pub const SPDRP_HARDWAREID: u32 = 0x0000_0001
+pub const SPDRP_COMPATIBLEIDS: u32 = 0x0000_0002
+pub const SPDRP_SERVICE: u32 = 0x0000_0004
+pub const SPDRP_CLASS: u32 = 0x0000_0007
+pub const SPDRP_CLASSGUID: u32 = 0x0000_0008
+pub const SPDRP_DRIVER: u32 = 0x0000_0009
+pub const SPDRP_CONFIGFLAGS: u32 = 0x0000_000A
+pub const SPDRP_MFG: u32 = 0x0000_000B
+pub const SPDRP_FRIENDLYNAME: u32 = 0x0000_000C
+pub const SPDRP_LOCATION_INFORMATION: u32 = 0x0000_000D
+pub const SPDRP_PHYSICAL_DEVICE_OBJECT_NAME: u32 = 0x0000_000E
+pub const SPDRP_CAPABILITIES: u32 = 0x0000_000F
+pub const SPDRP_UI_NUMBER: u32 = 0x0000_0010
+pub const SPDRP_BUSNUMBER: u32 = 0x0000_0015
+pub const SPDRP_ENUMERATOR_NAME: u32 = 0x0000_0016
+pub const SPDRP_ADDRESS: u32 = 0x0000_001C
+pub const SPDRP_INSTALL_STATE: u32 = 0x0000_0022
+
+pub const REG_NONE: u32 = 0
+pub const REG_SZ: u32 = 1
+pub const REG_EXPAND_SZ: u32 = 2
+pub const REG_BINARY: u32 = 3
+pub const REG_DWORD: u32 = 4
+pub const REG_MULTI_SZ: u32 = 7
+pub const REG_QWORD: u32 = 11
+
+// ---------------------------------------------------------------------------
+// Unified device property data types (`DEVPROP_TYPE_*`, `devpropdef.h`)
+// ---------------------------------------------------------------------------
+
+pub const DEVPROP_TYPEMOD_ARRAY: u32 = 0x0000_1000
+pub const DEVPROP_TYPEMOD_LIST: u32 = 0x0000_2000
+
+pub const DEVPROP_TYPE_EMPTY: u32 = 0x0000_0000
+pub const DEVPROP_TYPE_NULL: u32 = 0x0000_0001
+pub const DEVPROP_TYPE_SBYTE: u32 = 0x0000_0002
+pub const DEVPROP_TYPE_BYTE: u32 = 0x0000_0003
+pub const DEVPROP_TYPE_INT16: u32 = 0x0000_0004
+pub const DEVPROP_TYPE_UINT16: u32 = 0x0000_0005
+pub const DEVPROP_TYPE_INT32: u32 = 0x0000_0006
+pub const DEVPROP_TYPE_UINT32: u32 = 0x0000_0007
+pub const DEVPROP_TYPE_INT64: u32 = 0x0000_0008
+pub const DEVPROP_TYPE_UINT64: u32 = 0x0000_0009
+pub const DEVPROP_TYPE_FLOAT: u32 = 0x0000_000A
+pub const DEVPROP_TYPE_DOUBLE: u32 = 0x0000_000B
+pub const DEVPROP_TYPE_GUID: u32 = 0x0000_000D
+pub const DEVPROP_TYPE_FILETIME: u32 = 0x0000_0010
+pub const DEVPROP_TYPE_BOOLEAN: u32 = 0x0000_0011
+pub const DEVPROP_TYPE_STRING: u32 = 0x0000_0012
+pub const DEVPROP_TYPE_BINARY: u32 = DEVPROP_TYPE_BYTE | DEVPROP_TYPEMOD_ARRAY
+pub const DEVPROP_TYPE_STRING_LIST: u32 = DEVPROP_TYPE_STRING | DEVPROP_TYPEMOD_LIST
+pub const DEVPROP_TYPE_ERROR: u32 = 0x0000_0017
+pub const DEVPROP_TYPE_NTSTATUS: u32 = 0x0000_0018
+pub const DEVPROP_TYPE_STRING_INDIRECT: u32 = 0x0000_0019
+
+pub const DEVPROP_TRUE: u8 = 0xFF
+pub const DEVPROP_FALSE: u8 = 0x00
+
+// ---------------------------------------------------------------------------
+// Win64 ABI record sizes, offsets, and wire codecs (`#include <pshpack8.h>`)
+// ---------------------------------------------------------------------------
+
+/// Byte size of `DEVPROPKEY` (`GUID fmtid` [0..16] + `ULONG pid` [16..20]).
+pub const DEVPROPKEY_SIZE: u64 = 20
+
+/// Byte size of Win64 `SP_DEVINFO_DATA` (`pshpack8`: 4 + 16 + 4 + 8 = 32 B).
+pub const SP_DEVINFO_DATA_SIZE: u32 = 32
+
+/// Byte size of Win64 `SP_DEVICE_INTERFACE_DATA` (`pshpack8`: 4 + 16 + 4 + 8 = 32 B).
+pub const SP_DEVICE_INTERFACE_DATA_SIZE: u32 = 32
+
+/// Byte offset of `DevicePath[0]` in `SP_DEVICE_INTERFACE_DETAIL_DATA_{A,W}`.
+pub const SP_DEVICE_INTERFACE_DETAIL_DATA_PATH_OFFSET: u64 = 4
+
+/// `sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_A)` on Win64 (`#include <pshpack8.h>`).
+/// Struct alignment is `min(8, max(alignof(DWORD), alignof(CHAR))) = 4`, so
+/// `4 + 1 = 5` pads to `8` bytes (whereas Win32 `pshpack1` yields `5`).
+pub const SP_DEVICE_INTERFACE_DETAIL_DATA_A_SIZE: u32 = 8
+
+/// `sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W)` on Win64 (`#include <pshpack8.h>`).
+/// Struct alignment is `min(8, max(alignof(DWORD), alignof(WCHAR))) = 4`, so
+/// `4 + 2 = 6` pads to `8` bytes (whereas Win32 `pshpack1` yields `6`).
+pub const SP_DEVICE_INTERFACE_DETAIL_DATA_W_SIZE: u32 = 8
+
+/// Byte size of Win64 `INFCONTEXT` (`PVOID Inf`, `PVOID CurrentInf`, `UINT Section`, `UINT Line`).
+pub const INFCONTEXT_SIZE: u64 = 24
+
+/// Unified device property key (`DEVPROPKEY`, 20 bytes).
+@derive(Copy, Eq, Hash, Show)
+pub struct DevPropKey {
+    pub fmtid: port_bytes.Guid
+    pub pid: u32
+}
+
+/// Construct a `DevPropKey` from its category GUID and property identifier.
+pub fn DevPropKey.new(fmtid: port_bytes.Guid, pid: u32) -> DevPropKey {
+    DevPropKey { fmtid, pid }
+}
+
+/// Decode a 20-byte little-endian `DEVPROPKEY` starting at `offset`.
+pub fn DevPropKey.read_le(data: [u8], offset: u64) -> DevPropKey fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, DEVPROPKEY_SIZE, data.len())?
+    DevPropKey {
+        fmtid: port_bytes.read_guid_le(data, offset)?
+        pid: port_bytes.read_u32_le(data, offset + 16)?
+    }
+}
+
+/// Encode a 20-byte little-endian `DEVPROPKEY` into `dst` at `offset`.
+pub fn DevPropKey.write_le(k: DevPropKey, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, DEVPROPKEY_SIZE, dst.len())?
+    let gb = k.fmtid.to_le_bytes()
+    for i in 0u64..16u64 {
+        dst[offset + i] = gb[i]
+    }
+    port_bytes.write_u32_le(mut dst, offset + 16, k.pid)?
+}
+
+/// Win64 `SP_DEVINFO_DATA` (32 bytes).
+@derive(Copy, Eq, Show)
+pub struct SpDevinfoData {
+    pub cb_size: u32
+    pub class_guid: port_bytes.Guid
+    pub devinst: u32
+    pub reserved: u64
+}
+
+/// Decode a 32-byte Win64 `SP_DEVINFO_DATA` starting at `offset`.
+pub fn SpDevinfoData.read_le(data: [u8], offset: u64) -> SpDevinfoData fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, SP_DEVINFO_DATA_SIZE.to_u64(), data.len())?
+    SpDevinfoData {
+        cb_size: port_bytes.read_u32_le(data, offset)?
+        class_guid: port_bytes.read_guid_le(data, offset + 4)?
+        devinst: port_bytes.read_u32_le(data, offset + 20)?
+        reserved: port_bytes.read_u64_le(data, offset + 24)?
+    }
+}
+
+/// Encode a 32-byte Win64 `SP_DEVINFO_DATA` into `dst` at `offset`.
+pub fn SpDevinfoData.write_le(d: SpDevinfoData, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, SP_DEVINFO_DATA_SIZE.to_u64(), dst.len())?
+    port_bytes.write_u32_le(mut dst, offset, d.cb_size)?
+    let gb = d.class_guid.to_le_bytes()
+    for i in 0u64..16u64 {
+        dst[offset + 4 + i] = gb[i]
+    }
+    port_bytes.write_u32_le(mut dst, offset + 20, d.devinst)?
+    port_bytes.write_u64_le(mut dst, offset + 24, d.reserved)?
+}
+
+/// Win64 `SP_DEVICE_INTERFACE_DATA` (32 bytes).
+@derive(Copy, Eq, Show)
+pub struct SpDeviceInterfaceData {
+    pub cb_size: u32
+    pub interface_class_guid: port_bytes.Guid
+    pub flags: u32
+    pub reserved: u64
+}
+
+/// Decode a 32-byte Win64 `SP_DEVICE_INTERFACE_DATA` starting at `offset`.
+pub fn SpDeviceInterfaceData.read_le(
+    data: [u8],
+    offset: u64,
+) -> SpDeviceInterfaceData fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, SP_DEVICE_INTERFACE_DATA_SIZE.to_u64(), data.len())?
+    SpDeviceInterfaceData {
+        cb_size: port_bytes.read_u32_le(data, offset)?
+        interface_class_guid: port_bytes.read_guid_le(data, offset + 4)?
+        flags: port_bytes.read_u32_le(data, offset + 20)?
+        reserved: port_bytes.read_u64_le(data, offset + 24)?
+    }
+}
+
+/// Encode a 32-byte Win64 `SP_DEVICE_INTERFACE_DATA` into `dst` at `offset`.
+pub fn SpDeviceInterfaceData.write_le(
+    d: SpDeviceInterfaceData,
+    mut dst: [u8],
+    offset: u64,
+) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, SP_DEVICE_INTERFACE_DATA_SIZE.to_u64(), dst.len())?
+    port_bytes.write_u32_le(mut dst, offset, d.cb_size)?
+    let gb = d.interface_class_guid.to_le_bytes()
+    for i in 0u64..16u64 {
+        dst[offset + 4 + i] = gb[i]
+    }
+    port_bytes.write_u32_le(mut dst, offset + 20, d.flags)?
+    port_bytes.write_u64_le(mut dst, offset + 24, d.reserved)?
+}
+
+/// Win64 `INFCONTEXT` (24 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct InfContext {
+    pub inf: u64 = 0
+    pub current_inf: u64 = 0
+    pub section: u32 = 0
+    pub line: u32 = 0
+}
+
+/// Decode a 24-byte Win64 `INFCONTEXT` starting at `offset`.
+pub fn InfContext.read_le(data: [u8], offset: u64) -> InfContext fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, INFCONTEXT_SIZE, data.len())?
+    InfContext {
+        inf: port_bytes.read_u64_le(data, offset)?
+        current_inf: port_bytes.read_u64_le(data, offset + 8)?
+        section: port_bytes.read_u32_le(data, offset + 16)?
+        line: port_bytes.read_u32_le(data, offset + 20)?
+    }
+}
+
+/// Encode a 24-byte Win64 `INFCONTEXT` into `dst` at `offset`.
+pub fn InfContext.write_le(c: InfContext, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, INFCONTEXT_SIZE, dst.len())?
+    port_bytes.write_u64_le(mut dst, offset, c.inf)?
+    port_bytes.write_u64_le(mut dst, offset + 8, c.current_inf)?
+    port_bytes.write_u32_le(mut dst, offset + 16, c.section)?
+    port_bytes.write_u32_le(mut dst, offset + 20, c.line)?
+}
+
+// ---------------------------------------------------------------------------
+// Standard Windows device setup & interface class GUIDs (`devguid.h`)
+// ---------------------------------------------------------------------------
+
+pub const GUID_DEVCLASS_HIDCLASS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x745A_17A0, data2: 0x74D3, data3: 0x11D0,
+    data4: [0xB6, 0xFE, 0x00, 0xA0, 0xC9, 0x0F, 0x57, 0xDA],
+}
+pub const GUID_DEVCLASS_DISPLAY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4D36_E968, data2: 0xE325, data3: 0x11CE,
+    data4: [0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18],
+}
+pub const GUID_DEVCLASS_SYSTEM: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4D36_E97D, data2: 0xE325, data3: 0x11CE,
+    data4: [0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18],
+}
+pub const GUID_DEVCLASS_MEDIA: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4D36_E96C, data2: 0xE325, data3: 0x11CE,
+    data4: [0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18],
+}
+pub const GUID_DEVCLASS_USB: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x36FC_9E60, data2: 0xC465, data3: 0x11CF,
+    data4: [0x80, 0x56, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00],
+}
+pub const GUID_DEVCLASS_USBDEVICE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x88BA_E032, data2: 0x5A81, data3: 0x49F0,
+    data4: [0xBC, 0x3D, 0xA4, 0xFF, 0x13, 0x82, 0x16, 0xD6],
+}
+pub const GUID_DEVCLASS_KEYBOARD: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4D36_E96B, data2: 0xE325, data3: 0x11CE,
+    data4: [0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18],
+}
+pub const GUID_DEVCLASS_MOUSE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4D36_E96F, data2: 0xE325, data3: 0x11CE,
+    data4: [0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18],
+}
+pub const GUID_DEVCLASS_MONITOR: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4D36_E96E, data2: 0xE325, data3: 0x11CE,
+    data4: [0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18],
+}
+pub const GUID_DEVCLASS_NET: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4D36_E972, data2: 0xE325, data3: 0x11CE,
+    data4: [0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18],
+}
+pub const GUID_DEVCLASS_DISKDRIVE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4D36_E967, data2: 0xE325, data3: 0x11CE,
+    data4: [0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18],
+}
+pub const GUID_DEVCLASS_PORTS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4D36_E978, data2: 0xE325, data3: 0x11CE,
+    data4: [0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18],
+}
+pub const GUID_DEVCLASS_AUDIOENDPOINT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xC166_523C, data2: 0xFE0C, data3: 0x4A94,
+    data4: [0xA5, 0x86, 0xF1, 0xA8, 0x0C, 0xFB, 0xBF, 0x3E],
+}
+pub const GUID_DEVCLASS_BLUETOOTH: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xE0CB_F06C, data2: 0xCD8B, data3: 0x4647,
+    data4: [0xBB, 0x8A, 0x26, 0x3B, 0x43, 0xF0, 0xF9, 0x74],
+}
+pub const GUID_DEVCLASS_COMPUTER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4D36_E966, data2: 0xE325, data3: 0x11CE,
+    data4: [0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18],
+}
+pub const GUID_DEVCLASS_VOLUME: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x71A2_7CDD, data2: 0x812A, data3: 0x11D0,
+    data4: [0xBE, 0xC7, 0x08, 0x00, 0x2B, 0xE2, 0x09, 0x2F],
+}
+pub const GUID_DEVCLASS_UNKNOWN: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4D36_E97E, data2: 0xE325, data3: 0x11CE,
+    data4: [0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18],
+}
+pub const GUID_DEVINTERFACE_HID: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4D1E_55B2, data2: 0xF16F, data3: 0x11CF,
+    data4: [0x88, 0xCB, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30],
+}
+
+/// Map a standard Windows system-defined device setup class GUID to its canonical class name.
+pub fn class_name_for_guid(guid: port_bytes.Guid) -> Option<str> {
+    if guid == GUID_DEVCLASS_HIDCLASS { return .Some("HIDClass") }
+    if guid == GUID_DEVCLASS_DISPLAY { return .Some("Display") }
+    if guid == GUID_DEVCLASS_SYSTEM { return .Some("System") }
+    if guid == GUID_DEVCLASS_MEDIA { return .Some("MEDIA") }
+    if guid == GUID_DEVCLASS_USB { return .Some("USB") }
+    if guid == GUID_DEVCLASS_USBDEVICE { return .Some("USBDevice") }
+    if guid == GUID_DEVCLASS_KEYBOARD { return .Some("Keyboard") }
+    if guid == GUID_DEVCLASS_MOUSE { return .Some("Mouse") }
+    if guid == GUID_DEVCLASS_MONITOR { return .Some("Monitor") }
+    if guid == GUID_DEVCLASS_NET { return .Some("Net") }
+    if guid == GUID_DEVCLASS_DISKDRIVE { return .Some("DiskDrive") }
+    if guid == GUID_DEVCLASS_PORTS { return .Some("Ports") }
+    if guid == GUID_DEVCLASS_AUDIOENDPOINT { return .Some("AudioEndpoint") }
+    if guid == GUID_DEVCLASS_BLUETOOTH { return .Some("Bluetooth") }
+    if guid == GUID_DEVCLASS_COMPUTER { return .Some("Computer") }
+    if guid == GUID_DEVCLASS_VOLUME { return .Some("Volume") }
+    if guid == GUID_DEVCLASS_UNKNOWN { return .Some("Unknown") }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Owned aggregate subsystem state
+// ---------------------------------------------------------------------------
+
+/// Owned, global-free state holding the virtual `DeviceTree` and generational
+/// handle tables for live `HDEVINFO` sets and open `HINF` files.
+pub struct SetupApiState {
+    pub devices: DeviceTree
+    priv devinfo_handles: win32_rt_base.HandleTable<DevInfoSet>
+    priv inf_handles: win32_rt_base.HandleTable<InfFile>
+    priv destroyed: bool
+}
+
+/// Create an empty `SetupApiState`.
+pub fn SetupApiState.new() -> SetupApiState {
+    SetupApiState {
+        devices: DeviceTree.new()
+        devinfo_handles: win32_rt_base.HandleTable.new()
+        inf_handles: win32_rt_base.HandleTable.new()
+        destroyed: false
+    }
+}
+
+/// Release all open `HDEVINFO` sets, open `HINF` files, and registered devices.
+/// Idempotent; safe to call multiple times.
+pub fn SetupApiState.destroy(mut state: SetupApiState) {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.devinfo_handles = win32_rt_base.HandleTable.new()
+    state.inf_handles = win32_rt_base.HandleTable.new()
+    state.devices.clear()
+}
+
+/// Return `true` iff `SetupApiState.destroy` has been called on `state`.
+pub fn SetupApiState.is_destroyed(state: SetupApiState) -> bool {
+    state.destroyed
+}
+
+/// Return the number of currently open `HDEVINFO` handles.
+pub fn SetupApiState.devinfo_count(state: SetupApiState) -> u64 {
+    state.devinfo_handles.handle_count()
+}
+
+/// Return the number of currently open `HINF` handles.
+pub fn SetupApiState.inf_count(state: SetupApiState) -> u64 {
+    state.inf_handles.handle_count()
+}
+
+// ---------------------------------------------------------------------------
+// Shared scalar, handle-tag, error, ASCII, and unaligned guest-VA helpers
+// ---------------------------------------------------------------------------
+
+/// Truncate a `u64` to its low 32 bits cleanly.
+pub fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFF).to_u32()
+}
+
+/// Record a Win32 error code into `win32_rt_base`'s `TLS_SLOT_LAST_ERROR` (slot `3`).
+pub fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+/// Read the calling thread's Win32 error code from `TLS_SLOT_LAST_ERROR` (slot `3`).
+pub fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+/// Attach subsystem `tag` (bits `56..63`) to a raw `HandleTable` handle.
+pub fn tag_handle(tag: u64, raw: u64) -> u64 {
+    tag | (raw & HANDLE_PAYLOAD_MASK)
+}
+
+/// Return `true` iff `h` carries `tag` in bits `56..63` and valid underlying
+/// `win32_rt_base.HandleTable` bits in `0..56`.
+pub fn has_handle_tag(h: u64, tag: u64) -> bool {
+    (h & HANDLE_TAG_MASK) == tag
+        && win32_rt_base.is_valid_handle_bits(h & HANDLE_PAYLOAD_MASK)
+}
+
+/// Strip `tag` from `h` and return the underlying `HandleTable` handle if valid.
+pub fn untag_handle(h: u64, tag: u64) -> Option<u64> {
+    if !has_handle_tag(h, tag) {
+        return .None
+    }
+    .Some(h & HANDLE_PAYLOAD_MASK)
+}
+
+/// Return `true` iff `h` carries the `HDEVINFO` tag (`'S'`) and valid handle bits.
+pub fn is_hdevinfo_tag(h: u64) -> bool {
+    has_handle_tag(h, HDEVINFO_HANDLE_TAG)
+}
+
+/// Return `true` iff `h` carries the `HINF` tag (`'I'`) and valid handle bits.
+pub fn is_hinf_tag(h: u64) -> bool {
+    has_handle_tag(h, HINF_HANDLE_TAG)
+}
+
+/// Lowercase ASCII bytes (`'A'..'Z'` -> `'a'..'z'`), leaving all other UTF-8 bytes intact.
+pub fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        out.push_byte(std.text.ascii_lower(s.byte(i)))
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+/// Uppercase ASCII bytes (`'a'..'z'` -> `'A'..'Z'`), leaving all other UTF-8 bytes intact.
+pub fn ascii_upper(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+/// Format a GUID as uppercase `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`.
+pub fn format_braced_guid_upper(g: port_bytes.Guid) -> str {
+    let inner = ascii_upper(g.to_string())
+    let out = std.bytes.Bytes.with_capacity(38)
+    out.push_byte('{')
+    out.push_str(inner)
+    out.push_byte('}')
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { .. } => "{00000000-0000-0000-0000-000000000000}"
+    }
+}
+
+/// Return `true` iff `[base, base + len)` is non-null (for `len > 0`) and does not wrap `u64`.
+pub fn checked_va_span(base: u64, len: u64) -> bool {
+    if len == 0 {
+        return true
+    }
+    if base == 0 {
+        return false
+    }
+    match (try port_bytes.checked_add_u64(base, len)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// Read `dst.len()` bytes from unaligned raw guest address `va`.
+pub fn guest_read_exact(va: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if dst.len() == 0 {
+        return true
+    }
+    if !checked_va_span(va, dst.len()) {
+        return false
+    }
+    match (try port_guest_mem.read_into(va, mut dst)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// Write `src` to unaligned raw guest address `va`.
+pub fn guest_write_exact(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if src.len() == 0 {
+        return true
+    }
+    if !checked_va_span(va, src.len()) {
+        return false
+    }
+    match (try port_guest_mem.write_from(va, src)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// Read a little-endian `u32` from unaligned raw guest address `va`.
+pub fn guest_read_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 4] = [0u8; 4]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    .Some(std.bytes.load_u32_le(buf, 0))
+}
+
+/// Write a little-endian `u32` to unaligned raw guest address `va`.
+pub fn guest_write_u32(va: u64, value: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut buf, 0, value)
+    guest_write_exact(va, buf)
+}
+
+/// Read a little-endian `u64` from unaligned raw guest address `va`.
+pub fn guest_read_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 8] = [0u8; 8]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    .Some(std.bytes.load_u64_le(buf, 0))
+}
+
+/// Write a little-endian `u64` to unaligned raw guest address `va`.
+pub fn guest_write_u64(va: u64, value: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut buf, 0, value)
+    guest_write_exact(va, buf)
+}
+
+/// Read a 16-byte Windows mixed-endian `GUID` from unaligned guest address `va`.
+pub fn guest_read_guid(va: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 16] = [0u8; 16]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    .Some(port_bytes.Guid.from_le_bytes(buf))
+}
+
+/// Read a 20-byte `DEVPROPKEY` from unaligned guest address `va`.
+priv fn guest_read_devpropkey(va: u64) -> Option<DevPropKey> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 20] = [0u8; 20]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    match (try DevPropKey.read_le(buf, 0)) {
+        .Ok(k) => .Some(k)
+        .Err(_) => .None
+    }
+}
+
+/// Read a 32-byte Win64 `SP_DEVINFO_DATA` from unaligned guest address `va`.
+priv fn guest_read_devinfo_data(va: u64) -> Option<SpDevinfoData> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 32] = [0u8; 32]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    match (try SpDevinfoData.read_le(buf, 0)) {
+        .Ok(d) => .Some(d)
+        .Err(_) => .None
+    }
+}
+
+/// Write a 32-byte Win64 `SP_DEVINFO_DATA` to unaligned guest address `va`.
+priv fn guest_write_devinfo_data(va: u64, d: SpDevinfoData) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 32] = [0u8; 32]
+    if (try d.write_le(mut buf, 0)).is_err() {
+        return false
+    }
+    guest_write_exact(va, buf)
+}
+
+/// Read a 32-byte Win64 `SP_DEVICE_INTERFACE_DATA` from unaligned guest address `va`.
+priv fn guest_read_interface_data(
+    va: u64,
+) -> Option<SpDeviceInterfaceData> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 32] = [0u8; 32]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    match (try SpDeviceInterfaceData.read_le(buf, 0)) {
+        .Ok(d) => .Some(d)
+        .Err(_) => .None
+    }
+}
+
+/// Write a 32-byte Win64 `SP_DEVICE_INTERFACE_DATA` to unaligned guest address `va`.
+priv fn guest_write_interface_data(
+    va: u64,
+    d: SpDeviceInterfaceData,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 32] = [0u8; 32]
+    if (try d.write_le(mut buf, 0)).is_err() {
+        return false
+    }
+    guest_write_exact(va, buf)
+}
+
+/// Read a 24-byte Win64 `INFCONTEXT` from unaligned guest address `va`.
+priv fn guest_read_inf_context(va: u64) -> Option<InfContext> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 24] = [0u8; 24]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    match (try InfContext.read_le(buf, 0)) {
+        .Ok(c) => .Some(c)
+        .Err(_) => .None
+    }
+}
+
+/// Write a 24-byte Win64 `INFCONTEXT` to unaligned guest address `va`.
+priv fn guest_write_inf_context(va: u64, c: InfContext) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 24] = [0u8; 24]
+    if (try c.write_le(mut buf, 0)).is_err() {
+        return false
+    }
+    guest_write_exact(va, buf)
+}
+
+/// Read a bounded NUL-terminated narrow (UTF-8) guest string.
+priv fn guest_read_str_a(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    match (try win32_rt_base.read_cstr_u8(va, MAX_GUEST_STR_LEN)) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+/// Read a bounded NUL-terminated wide (UTF-16LE) guest string.
+priv fn guest_read_str_w(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    match (try win32_rt_base.read_wstr_u16(va, MAX_GUEST_STR_LEN)) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+/// Read a narrow or wide NUL-terminated guest string depending on `wide`.
+priv fn guest_read_str(va: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if wide { guest_read_str_w(va) } else { guest_read_str_a(va) }
+}
+
+/// Safely convert a `u64` length/size to `u32`, returning `.None` if it exceeds `u32.MAX`.
+priv fn u64_to_u32_checked(v: u64) -> Option<u32> {
+    if v > std.u32.MAX.to_u64() {
+        .None
+    } else {
+        .Some((v & 0xFFFF_FFFF).to_u32())
+    }
+}
+
+/// Encode `items` as a narrow `REG_MULTI_SZ` byte vector (each entry NUL-terminated,
+/// plus a final trailing NUL; empty list encodes as a single `0x00` byte).
+priv fn encode_multi_sz_a(items: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for item in items {
+        out.push_str(item)
+        out.push_byte(0u8)
+    }
+    out.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode `items` as a UTF-16LE `REG_MULTI_SZ` byte vector (each entry terminated
+/// by `0x0000`, plus a final `0x0000`; empty list encodes as one `0x0000` unit).
+priv fn encode_multi_sz_w(items: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for item in items {
+        port_bytes.encode_utf16_le_into(item, mut out)
+        out.push_u16_le(0u16)
+    }
+    out.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Compute the required character count for `items` in `REG_MULTI_SZ` form
+/// (including every per-string NUL and the final terminating NUL).
+priv fn multi_sz_char_len(items: [str], wide: bool) -> Option<u64> {
+    let total: u64 = 0
+    for item in items {
+        let len = if wide { win32_rt_base.utf16_code_unit_len(item) } else { item.len() }
+        let .Ok(with_nul) = (try port_bytes.checked_add_u64(len, 1)) else { return .None }
+        let .Ok(next) = (try port_bytes.checked_add_u64(total, with_nul)) else { return .None }
+        total = next
+    }
+    match (try port_bytes.checked_add_u64(total, 1)) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+/// Write a `u32` to `out_va` when `out_va != 0`; returns `false` on overflow/write failure.
+priv fn write_opt_u32(out_va: u64, val: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 {
+        return true
+    }
+    guest_write_u32(out_va, val)
+}
+
+/// Return the Win32 `REG_*` / SetupDi-style string writer helper:
+/// - Writes `*req_va = required_chars` (including NUL) when `req_va != 0`.
+/// - Rejects `buf_va == 0 && buf_chars != 0` with `ERROR_INVALID_PARAMETER`.
+/// - Returns `FALSE` with `ERROR_INSUFFICIENT_BUFFER` if `buf_va == 0 || buf_chars < required`.
+priv fn setupdi_write_string_out(
+    text: str,
+    buf_va: u64,
+    buf_chars: u32,
+    req_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if buf_va == 0 && buf_chars != 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let len = if wide { win32_rt_base.utf16_code_unit_len(text) } else { text.len() }
+    let .Ok(req64) = (try port_bytes.checked_add_u64(len, 1)) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    let .Some(req32) = u64_to_u32_checked(req64) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    if !write_opt_u32(req_va, req32) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if buf_va == 0 || buf_chars < req32 {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    let ok = if wide {
+        (try win32_rt_base.write_wstr_u16(buf_va, buf_chars.to_u64(), text)).is_ok()
+    } else {
+        (try win32_rt_base.write_cstr_u8(buf_va, buf_chars.to_u64(), text)).is_ok()
+    }
+    if !ok {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
