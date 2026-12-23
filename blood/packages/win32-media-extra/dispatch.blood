@@ -1,0 +1,475 @@
+/// `DllRegistry` export registration and Win64 ABI dispatch across all 10 DLLs
+/// (82 exports total):
+/// - `normaliz.dll`:   5 exports (`0..5`)
+/// - `msacm32.dll`:   19 exports (`5..24`)
+/// - `usp10.dll`:     23 exports (`24..47`)
+/// - `wintypes.dll`:   6 exports (`47..53`)
+/// - `xapofx1_5.dll`:  1 export  (`53..54`)
+/// - `gameinput.dll`:  1 export  (`54..55`)
+/// - `xmllite.dll`:    6 exports (`55..61`)
+/// - `msxml6.dll`:     2 exports (`61..63`)
+/// - `riched20.dll`:   4 exports (`63..67`)
+/// - `mscoree.dll`:   15 exports (`67..82`)
+///
+/// Win64 `HostCall` convention: arguments `0..=3` arrive in `rcx`, `rdx`, `r8`,
+/// `r9`; argument `4 + k` (`k >= 0`) resides at `[rsp + 0x20 + k * 8]` and is
+/// read unaligned-safely via `port_guest_mem`.
+namespace win32_media_extra
+
+pub const NORMALIZ_DLL: str = "normaliz.dll"
+pub const MSACM32_DLL: str = "msacm32.dll"
+pub const USP10_DLL: str = "usp10.dll"
+pub const WINTYPES_DLL: str = "wintypes.dll"
+pub const XAPOFX1_5_DLL: str = "xapofx1_5.dll"
+pub const GAMEINPUT_DLL: str = "gameinput.dll"
+pub const XMLLITE_DLL: str = "xmllite.dll"
+pub const MSXML6_DLL: str = "msxml6.dll"
+pub const RICHED20_DLL: str = "riched20.dll"
+pub const MSCOREE_DLL: str = "mscoree.dll"
+
+pub const NORMALIZ_EXPORT_COUNT: u64 = 5
+pub const MSACM32_EXPORT_COUNT: u64 = 19
+pub const USP10_EXPORT_COUNT: u64 = 23
+pub const WINTYPES_EXPORT_COUNT: u64 = 6
+pub const XAPOFX1_5_EXPORT_COUNT: u64 = 1
+pub const GAMEINPUT_EXPORT_COUNT: u64 = 1
+pub const XMLLITE_EXPORT_COUNT: u64 = 6
+pub const MSXML6_EXPORT_COUNT: u64 = 2
+pub const RICHED20_EXPORT_COUNT: u64 = 4
+pub const MSCOREE_EXPORT_COUNT: u64 = 15
+
+/// Byte offset from `rsp` to the 5th Win64 argument (`[rsp + 0x20 + k * 8]`).
+pub const WIN64_STACK_ARG_BASE: u64 = 0x20
+
+pub const EXPORT_NAMES: [str; 82] = [
+    // normaliz.dll (0..5)
+    "IdnToAscii",
+    "IdnToUnicode",
+    "IdnToNameprepUnicode",
+    "NormalizeString",
+    "IsNormalizedString",
+    // msacm32.dll (5..24)
+    "acmGetVersion",
+    "acmMetrics",
+    "acmDriverEnum",
+    "acmDriverDetailsA",
+    "acmDriverDetailsW",
+    "acmDriverOpen",
+    "acmDriverClose",
+    "acmFormatTagDetailsA",
+    "acmFormatTagDetailsW",
+    "acmFormatDetailsA",
+    "acmFormatDetailsW",
+    "acmFormatSuggest",
+    "acmStreamOpen",
+    "acmStreamSize",
+    "acmStreamPrepareHeader",
+    "acmStreamConvert",
+    "acmStreamReset",
+    "acmStreamUnprepareHeader",
+    "acmStreamClose",
+    // usp10.dll (24..47)
+    "ScriptItemize",
+    "ScriptItemizeOpenType",
+    "ScriptShape",
+    "ScriptShapeOpenType",
+    "ScriptPlace",
+    "ScriptPlaceOpenType",
+    "ScriptBreak",
+    "ScriptCPtoX",
+    "ScriptXtoCP",
+    "ScriptGetLogicalWidths",
+    "ScriptGetFontProperties",
+    "ScriptGetCMap",
+    "ScriptGetProperties",
+    "ScriptFreeCache",
+    "ScriptRecordDigitSubstitution",
+    "ScriptIsComplex",
+    "ScriptStringAnalyse",
+    "ScriptStringOut",
+    "ScriptStringFree",
+    "ScriptString_pSize",
+    "ScriptString_pcOutChars",
+    "ScriptStringCPtoX",
+    "ScriptStringXtoCP",
+    // wintypes.dll (47..53)
+    "RoParseTypeName",
+    "RoFreeParameterizedTypeExtra",
+    "RoResolveNamespace",
+    "RoGetMetaDataFile",
+    "RoGetBufferMarshaler",
+    "MetaDataGetDispenser",
+    // xapofx1_5.dll (53..54)
+    "CreateFX",
+    // gameinput.dll (54..55)
+    "GameInputCreate",
+    // xmllite.dll (55..61)
+    "CreateXmlReader",
+    "CreateXmlWriter",
+    "CreateXmlReaderInputWithEncodingCodePage",
+    "CreateXmlReaderInputWithEncodingName",
+    "CreateXmlWriterOutputWithEncodingCodePage",
+    "CreateXmlWriterOutputWithEncodingName",
+    // msxml6.dll (61..63)
+    "DllGetClassObject",
+    "DllCanUnloadNow",
+    // riched20.dll (63..67)
+    "CreateTextServices",
+    "REExtendedRegisterClass",
+    "RichEdit10ANSIWndProc",
+    "RichEditANSIWndProc",
+    // mscoree.dll (67..82)
+    "GetCORVersion",
+    "GetCORSystemDirectory",
+    "GetRequestedRuntimeVersion",
+    "GetVersionFromProcess",
+    "CorBindToRuntimeEx",
+    "CorBindToRuntimeHost",
+    "CLRCreateInstance",
+    "LoadLibraryShim",
+    "CorExitProcess",
+    "StrongNameSignatureVerificationEx",
+    "StrongNameFreeBuffer",
+    "StrongNameErrorInfo",
+    "GetRealProcAddress",
+    "_CorExeMain",
+    "_CorDllMain",
+]
+
+/// Return the owning DLL name for zero-based export index `i` (`0..EXPORT_COUNT`).
+pub fn dll_name_for_index(i: u64) -> Option<str> {
+    if i < 5u64 { return .Some(NORMALIZ_DLL) }
+    if i < 24u64 { return .Some(MSACM32_DLL) }
+    if i < 47u64 { return .Some(USP10_DLL) }
+    if i < 53u64 { return .Some(WINTYPES_DLL) }
+    if i < 54u64 { return .Some(XAPOFX1_5_DLL) }
+    if i < 55u64 { return .Some(GAMEINPUT_DLL) }
+    if i < 61u64 { return .Some(XMLLITE_DLL) }
+    if i < 63u64 { return .Some(MSXML6_DLL) }
+    if i < 67u64 { return .Some(RICHED20_DLL) }
+    if i < 82u64 { return .Some(MSCOREE_DLL) }
+    .None
+}
+
+/// Errors returned by `register_exports_at` when a caller-supplied range is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Return the default synthetic dispatch VA for exact Win32 export `name`.
+pub fn export_va(name: str) -> Option<u64> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name {
+            return .Some(DISPATCH_BASE + i * DISPATCH_STRIDE)
+        }
+    }
+    .None
+}
+
+/// Register all 82 exports across the 10 DLLs in `reg` at `DISPATCH_BASE` (stride `16`).
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(dll) = dll_name_for_index(i) else { continue }
+        let name = EXPORT_NAMES[i]
+        reg.register_export(dll, .Name(name.clone()), .FnPtr(DISPATCH_BASE + i * DISPATCH_STRIDE))
+    }
+}
+
+/// Register all 82 exports across the 10 DLLs at `base + i * stride` (validated atomically).
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0u64 {
+        fail .NullBase
+    }
+    if stride == 0u64 {
+        fail .ZeroStride
+    }
+    let span = std.u64.checked_mul(EXPORT_COUNT - 1u64, stride) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    let _ = std.u64.checked_add(base, span) catch {
+        std.Overflow { .. } => fail .AddressOverflow
+    }
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(dll) = dll_name_for_index(i) else { continue }
+        let name = EXPORT_NAMES[i]
+        reg.register_export(dll, .Name(name.clone()), .FnPtr(base + i * stride))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe Win64 `HostCall` argument reader (`[rsp + 0x20 + k * 8]`)
+// ---------------------------------------------------------------------------
+
+/// Win64 integer entry registers (`rcx`, `rdx`, `r8`, `r9`) and `rsp` at a
+/// `HostCall` boundary (5th argument resides at `[rsp + 0x20]`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub rsp: u64 = 0
+}
+
+/// Construct `Win64Args` from `rcx`, `rdx`, `r8`, `r9`, and `rsp`.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Read the `k`-th Win64 stack argument (`[rsp + 0x20 + k * 8]`) unaligned-safely.
+pub fn win64_stack_arg(rsp: u64, k: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if rsp == 0u64 {
+        return .None
+    }
+    let .Ok(slot_off) = (try port_bytes.checked_mul_u64(k, 8u64)) else { return .None }
+    let .Ok(total_off) = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_BASE, slot_off)) else { return .None }
+    let .Ok(addr) = (try port_bytes.checked_add_u64(rsp, total_off)) else { return .None }
+    guest_read_u64(addr)
+}
+
+/// Read zero-based Win64 argument `index` (`0..=3` from registers, `4+` from
+/// `[rsp + 0x20 + (index - 4) * 8]`).
+pub fn Win64Args.try_arg(args: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => .Some(args.rcx)
+        1u64 => .Some(args.rdx)
+        2u64 => .Some(args.r8)
+        3u64 => .Some(args.r9)
+        _ => win64_stack_arg(args.rsp, index - 4u64)
+    }
+}
+
+/// Read zero-based Win64 argument `index`, defaulting to `0` on null/overflowing stack.
+pub fn Win64Args.arg(args: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    args.try_arg(index) ?? 0u64
+}
+
+/// Read zero-based Win64 argument `index` truncated to `u32`.
+pub fn Win64Args.u32(args: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(args.arg(index))
+}
+
+/// Read zero-based Win64 argument `index` as signed `i32`.
+pub fn Win64Args.i32(args: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(args.arg(index)).cast_signed()
+}
+
+priv fn hr_to_rax(hr: i32) -> u64 {
+    hr.cast_unsigned().to_u64()
+}
+
+priv fn i32_sext_rax(v: i32) -> u64 {
+    v.to_i64().cast_unsigned()
+}
+
+priv fn dispatch_export_index(
+    mut state: MediaExtraState,
+    idx: u64,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match idx {
+        // normaliz.dll (0..5)
+        0u64 => i32_sext_rax(idn_to_ascii(low_u32(args.rcx), args.rdx, args.i32(2), args.r9, args.i32(4)))
+        1u64 => i32_sext_rax(idn_to_unicode(low_u32(args.rcx), args.rdx, args.i32(2), args.r9, args.i32(4)))
+        2u64 => i32_sext_rax(idn_to_nameprep_unicode(low_u32(args.rcx), args.rdx, args.i32(2), args.r9, args.i32(4)))
+        3u64 => i32_sext_rax(normalize_string(args.i32(0), args.rdx, args.i32(2), args.r9, args.i32(4)))
+        4u64 => is_normalized_string(args.i32(0), args.rdx, args.i32(2)).cast_unsigned().to_u64()
+        // msacm32.dll (5..24)
+        5u64 => acm_get_version().to_u64()
+        6u64 => acm_metrics(state, args.rcx, low_u32(args.rdx), args.r8).to_u64()
+        7u64 => acm_driver_enum(state, args.rcx, args.rdx, low_u32(args.r8)).to_u64()
+        8u64 => acm_driver_details_a(state, args.rcx, args.rdx, low_u32(args.r8)).to_u64()
+        9u64 => acm_driver_details_w(state, args.rcx, args.rdx, low_u32(args.r8)).to_u64()
+        10u64 => acm_driver_open(mut state, args.rcx, args.rdx, low_u32(args.r8)).to_u64()
+        11u64 => acm_driver_close(mut state, args.rcx, low_u32(args.rdx)).to_u64()
+        12u64 => acm_format_tag_details_a(state, args.rcx, args.rdx, low_u32(args.r8)).to_u64()
+        13u64 => acm_format_tag_details_w(state, args.rcx, args.rdx, low_u32(args.r8)).to_u64()
+        14u64 => acm_format_details_a(state, args.rcx, args.rdx, low_u32(args.r8)).to_u64()
+        15u64 => acm_format_details_w(state, args.rcx, args.rdx, low_u32(args.r8)).to_u64()
+        16u64 => acm_format_suggest(
+            state, args.rcx, args.rdx, args.r8, low_u32(args.r9), args.u32(4),
+        ).to_u64()
+        17u64 => acm_stream_open(
+            mut state, args.rcx, args.rdx, args.r8, args.r9,
+            args.arg(4), args.arg(5), args.arg(6), args.u32(7),
+        ).to_u64()
+        18u64 => acm_stream_size(state, args.rcx, low_u32(args.rdx), args.r8, low_u32(args.r9)).to_u64()
+        19u64 => acm_stream_prepare_header(mut state, args.rcx, args.rdx, low_u32(args.r8)).to_u64()
+        20u64 => acm_stream_convert(state, args.rcx, args.rdx, low_u32(args.r8)).to_u64()
+        21u64 => acm_stream_reset(state, args.rcx, low_u32(args.rdx)).to_u64()
+        22u64 => acm_stream_unprepare_header(mut state, args.rcx, args.rdx, low_u32(args.r8)).to_u64()
+        23u64 => acm_stream_close(mut state, args.rcx, low_u32(args.rdx)).to_u64()
+        // usp10.dll (24..47)
+        24u64 => hr_to_rax(script_itemize(
+            args.rcx, args.i32(1), args.i32(2), args.r9, args.arg(4), args.arg(5), args.arg(6),
+        ))
+        25u64 => hr_to_rax(script_itemize_open_type(
+            args.rcx, args.i32(1), args.i32(2), args.r9,
+            args.arg(4), args.arg(5), args.arg(6), args.arg(7),
+        ))
+        26u64 => hr_to_rax(script_shape(
+            mut state, args.rcx, args.rdx, args.r8, args.i32(3),
+            args.i32(4), args.arg(5), args.arg(6), args.arg(7), args.arg(8), args.arg(9),
+        ))
+        27u64 => hr_to_rax(script_shape_open_type(
+            mut state, args.rcx, args.rdx, args.r8, low_u32(args.r9),
+            args.u32(4), args.arg(5), args.arg(6), args.i32(7),
+            args.arg(8), args.i32(9), args.i32(10), args.arg(11),
+            args.arg(12), args.arg(13), args.arg(14), args.arg(15),
+        ))
+        28u64 => hr_to_rax(script_place(
+            mut state, args.rcx, args.rdx, args.r8, args.i32(3),
+            args.arg(4), args.arg(5), args.arg(6), args.arg(7), args.arg(8),
+        ))
+        29u64 => hr_to_rax(script_place_open_type(
+            mut state, args.rcx, args.rdx, args.r8, low_u32(args.r9),
+            args.u32(4), args.arg(5), args.arg(6), args.i32(7),
+            args.arg(8), args.arg(9), args.arg(10), args.i32(11),
+            args.arg(12), args.arg(13), args.i32(14), args.arg(15),
+            args.arg(16), args.arg(17),
+        ))
+        30u64 => hr_to_rax(script_break(args.rcx, args.i32(1), args.r8, args.r9))
+        31u64 => hr_to_rax(script_cp_to_x(
+            args.i32(0), args.i32(1), args.i32(2), args.i32(3),
+            args.arg(4), args.arg(5), args.arg(6), args.arg(7), args.arg(8),
+        ))
+        32u64 => hr_to_rax(script_x_to_cp(
+            args.i32(0), args.i32(1), args.i32(2), args.r9,
+            args.arg(4), args.arg(5), args.arg(6), args.arg(7), args.arg(8),
+        ))
+        33u64 => hr_to_rax(script_get_logical_widths(
+            args.rcx, args.i32(1), args.i32(2), args.r9, args.arg(4), args.arg(5), args.arg(6),
+        ))
+        34u64 => hr_to_rax(script_get_font_properties(mut state, args.rcx, args.rdx, args.r8))
+        35u64 => hr_to_rax(script_get_cmap(
+            mut state, args.rcx, args.rdx, args.r8, args.i32(3), args.u32(4), args.arg(5),
+        ))
+        36u64 => hr_to_rax(script_get_properties(mut state, args.rcx, args.rdx))
+        37u64 => hr_to_rax(script_free_cache(mut state, args.rcx))
+        38u64 => hr_to_rax(script_record_digit_substitution(low_u32(args.rcx), args.rdx))
+        39u64 => hr_to_rax(script_is_complex(args.rcx, args.i32(1), low_u32(args.r8)))
+        40u64 => hr_to_rax(script_string_analyse(
+            mut state, args.rcx, args.rdx, args.i32(2), args.i32(3),
+            args.i32(4), args.u32(5), args.i32(6), args.arg(7),
+            args.arg(8), args.arg(9), args.arg(10), args.arg(11), args.arg(12),
+        ))
+        41u64 => hr_to_rax(script_string_out(
+            state, args.rcx, args.i32(1), args.i32(2), low_u32(args.r9),
+            args.arg(4), args.i32(5), args.i32(6), args.i32(7),
+        ))
+        42u64 => hr_to_rax(script_string_free(mut state, args.rcx))
+        43u64 => script_string_p_size(state, args.rcx)
+        44u64 => script_string_pc_out_chars(state, args.rcx)
+        45u64 => hr_to_rax(script_string_cp_to_x(state, args.rcx, args.i32(1), args.i32(2), args.r9))
+        46u64 => hr_to_rax(script_string_x_to_cp(state, args.rcx, args.i32(1), args.r8, args.r9))
+        // wintypes.dll (47..53)
+        47u64 => hr_to_rax(ro_parse_type_name(mut state, args.rcx, args.rdx, args.r8))
+        48u64 => {
+            ro_free_parameterized_type_extra(mut state, args.rcx)
+            0u64
+        }
+        49u64 => hr_to_rax(ro_resolve_namespace(
+            args.rcx, args.rdx, low_u32(args.r8), args.r9,
+            args.arg(4), args.arg(5), args.arg(6), args.arg(7),
+        ))
+        50u64 => hr_to_rax(ro_get_meta_data_file(args.rcx, args.rdx, args.r8, args.r9, args.arg(4)))
+        51u64 => hr_to_rax(ro_get_buffer_marshaler(args.rcx))
+        52u64 => hr_to_rax(meta_data_get_dispenser(args.rcx, args.rdx, args.r8))
+        // xapofx1_5.dll (53..54)
+        53u64 => hr_to_rax(create_fx(args.rcx, args.rdx))
+        // gameinput.dll (54..55)
+        54u64 => hr_to_rax(game_input_create(args.rcx))
+        // xmllite.dll (55..61)
+        55u64 => hr_to_rax(create_xml_reader(args.rcx, args.rdx, args.r8))
+        56u64 => hr_to_rax(create_xml_writer(args.rcx, args.rdx, args.r8))
+        57u64 => hr_to_rax(create_xml_reader_input_with_encoding_code_page(
+            args.rcx, args.rdx, low_u32(args.r8), args.i32(3), args.arg(4), args.arg(5),
+        ))
+        58u64 => hr_to_rax(create_xml_reader_input_with_encoding_name(
+            args.rcx, args.rdx, args.r8, args.i32(3), args.arg(4), args.arg(5),
+        ))
+        59u64 => hr_to_rax(create_xml_writer_output_with_encoding_code_page(
+            args.rcx, args.rdx, low_u32(args.r8), args.r9,
+        ))
+        60u64 => hr_to_rax(create_xml_writer_output_with_encoding_name(
+            args.rcx, args.rdx, args.r8, args.r9,
+        ))
+        // msxml6.dll (61..63)
+        61u64 => hr_to_rax(msxml6_dll_get_class_object(args.rcx, args.rdx, args.r8))
+        62u64 => hr_to_rax(msxml6_dll_can_unload_now())
+        // riched20.dll (63..67)
+        63u64 => hr_to_rax(create_text_services(args.rcx, args.rdx, args.r8))
+        64u64 => re_extended_register_class().cast_unsigned()
+        65u64 => rich_edit_10_ansi_wnd_proc(args.rcx, low_u32(args.rdx), args.r8, args.r9.cast_signed()).cast_unsigned()
+        66u64 => rich_edit_ansi_wnd_proc(args.rcx, low_u32(args.rdx), args.r8, args.r9.cast_signed()).cast_unsigned()
+        // mscoree.dll (67..82)
+        67u64 => hr_to_rax(get_cor_version(args.rcx, low_u32(args.rdx), args.r8))
+        68u64 => hr_to_rax(get_cor_system_directory(args.rcx, low_u32(args.rdx), args.r8))
+        69u64 => hr_to_rax(get_requested_runtime_version(args.rcx, args.rdx, low_u32(args.r8), args.r9))
+        70u64 => hr_to_rax(get_version_from_process(args.rcx, args.rdx, low_u32(args.r8), args.r9))
+        71u64 => hr_to_rax(cor_bind_to_runtime_ex(
+            args.rcx, args.rdx, low_u32(args.r8), args.r9, args.arg(4), args.arg(5),
+        ))
+        72u64 => hr_to_rax(cor_bind_to_runtime_host(
+            args.rcx, args.rdx, args.r8, args.r9,
+            args.u32(4), args.arg(5), args.arg(6), args.arg(7),
+        ))
+        73u64 => hr_to_rax(clr_create_instance(args.rcx, args.rdx, args.r8))
+        74u64 => hr_to_rax(load_library_shim(args.rcx, args.rdx, args.r8, args.r9))
+        75u64 => {
+            cor_exit_process(mut state, args.i32(0))
+            0u64
+        }
+        76u64 => strong_name_signature_verification_ex(mut state, args.rcx, low_u8(args.rdx), args.r8).to_u64()
+        77u64 => {
+            strong_name_free_buffer(mut state, args.rcx)
+            0u64
+        }
+        78u64 => strong_name_error_info(state).to_u64()
+        79u64 => hr_to_rax(get_real_proc_address(args.rcx, args.rdx))
+        80u64 => hr_to_rax(cor_exe_main())
+        81u64 => cor_dll_main(args.rcx, low_u32(args.rdx), args.r8).cast_unsigned().to_u64()
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+/// Dispatch a synthetic `win32_media_extra` export VA registered at `base`
+/// with `stride` under the Win64 `HostCall` convention (`[rsp + 0x20 + k * 8]`).
+/// Returns `.None` if `va` does not belong to the band or is misaligned.
+pub fn dispatch_va_at(
+    mut state: MediaExtraState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if base == 0u64 || stride == 0u64 || va < base {
+        return .None
+    }
+    let delta = va - base
+    if (delta % stride) != 0u64 {
+        return .None
+    }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT {
+        return .None
+    }
+    .Some(dispatch_export_index(mut state, idx, args))
+}
+
+/// Dispatch a synthetic `win32_media_extra` export VA in `[DISPATCH_BASE, DISPATCH_END)`
+/// (stride `16`). Returns `.None` if `va` is outside this package's band.
+pub fn dispatch_va(
+    mut state: MediaExtraState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va_at(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, args)
+}

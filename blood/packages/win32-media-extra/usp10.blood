@@ -1,0 +1,1140 @@
+/// Clean-room MIT/Apache-2.0 implementation of `usp10.dll` (`usp10.h`, 23
+/// exports):
+/// - `ScriptItemize`, `ScriptItemizeOpenType`
+/// - `ScriptShape`, `ScriptShapeOpenType`
+/// - `ScriptPlace`, `ScriptPlaceOpenType`
+/// - `ScriptBreak`, `ScriptCPtoX`, `ScriptXtoCP`, `ScriptGetLogicalWidths`
+/// - `ScriptGetFontProperties`, `ScriptGetCMap`, `ScriptGetProperties`
+/// - `ScriptFreeCache`, `ScriptRecordDigitSubstitution`, `ScriptIsComplex`
+/// - `ScriptStringAnalyse`, `ScriptStringOut`, `ScriptStringFree`
+/// - `ScriptString_pSize`, `ScriptString_pcOutChars`
+/// - `ScriptStringCPtoX`, `ScriptStringXtoCP`
+///
+/// Implements deterministic LTR single-run/whitespace itemization (with the
+/// terminal `SCRIPT_ITEM` sentinel), codepoint-as-glyph shaping, and
+/// fixed-advance placement (`8 px` advance, `16 px` line height) with exact
+/// two-call `E_OUTOFMEMORY` sizing. Unsupported RTL text, complex scripts,
+/// combining marks, RTL `SCRIPT_ANALYSIS` flags, and non-empty OpenType
+/// feature ranges return honest `E_NOTIMPL`. All `SCRIPT_CACHE` and
+/// `SCRIPT_STRING_ANALYSIS` handles carry top-byte tag `'7'`.
+namespace win32_media_extra
+
+/// Default fixed horizontal glyph advance width (logical pixels).
+pub const USP_DEFAULT_ADVANCE_PX: i32 = 8
+/// Default line height reported by `ScriptString_pSize` (logical pixels).
+pub const USP_DEFAULT_HEIGHT_PX: i32 = 16
+/// Maximum input characters/glyphs accepted per call.
+pub const USP_MAX_CHARS: u64 = 65_536
+
+/// Win64 structure byte sizes (`usp10.h`).
+pub const SCRIPT_STATE_SIZE: u64 = 2
+pub const SCRIPT_ANALYSIS_SIZE: u64 = 4
+pub const SCRIPT_ITEM_SIZE: u64 = 8
+pub const SCRIPT_VISATTR_SIZE: u64 = 2
+pub const SCRIPT_CHARPROP_SIZE: u64 = 2
+pub const SCRIPT_GLYPHPROP_SIZE: u64 = 4
+pub const GOFFSET_SIZE: u64 = 8
+pub const ABC_SIZE: u64 = 12
+pub const SCRIPT_FONTPROPERTIES_SIZE: i32 = 16
+pub const SCRIPT_PROPERTIES_SIZE: u64 = 8
+pub const SCRIPT_DIGITSUBSTITUTE_SIZE: u64 = 12
+
+/// `SCRIPT_ANALYSIS` low-word bit masks (`usp10.h`).
+pub const SCRIPT_ANALYSIS_FRTL: u16 = 0x0400
+pub const SCRIPT_ANALYSIS_FLAYOUTRTL: u16 = 0x0800
+pub const SCRIPT_ANALYSIS_FNOGLYPHINDEX: u16 = 0x8000
+
+/// `SCRIPT_VISATTR` bit flags (`usp10.h`).
+pub const SCRIPT_JUSTIFY_BLANK: u16 = 0x0002
+pub const SCRIPT_VISATTR_FCLUSTERSTART: u16 = 0x0010
+
+/// `SCRIPT_LOGATTR` bit flags (`usp10.h`).
+pub const SCRIPT_LOGATTR_FSOFTBREAK: u8 = 0x01
+pub const SCRIPT_LOGATTR_FWHITESPACE: u8 = 0x02
+pub const SCRIPT_LOGATTR_FCHARSTOP: u8 = 0x04
+pub const SCRIPT_LOGATTR_FWORDSTOP: u8 = 0x08
+
+/// `ScriptIsComplex` flags (`usp10.h`).
+pub const SIC_COMPLEX: u32 = 0x0000_0001
+pub const SIC_ASCIIDIGIT: u32 = 0x0000_0002
+pub const SIC_NEUTRAL: u32 = 0x0000_0004
+
+/// `ScriptGetCMap` flags (`usp10.h`).
+pub const SGCM_RTL: u32 = 0x0000_0001
+
+/// `SCRIPT_DIGITSUBSTITUTE.DigitSubstitute` value (`usp10.h`).
+pub const SCRIPT_DIGITSUBSTITUTE_NONE: u32 = 1
+
+/// OpenType 4-byte tags (little-endian `OPENTYPE_TAG`).
+pub const OPENTYPE_TAG_DFLT: u32 = 0x544C_4644 // 'DFLT'
+pub const OPENTYPE_TAG_LATN: u32 = 0x6E74_616C // 'latn'
+pub const OPENTYPE_TAG_ZYYY: u32 = 0x7979_797A // 'zyyy'
+
+/// Bundled `SCRIPT_PROPERTIES` script indices (`0..SCRIPT_PROPERTIES_COUNT`).
+pub const SCRIPT_ID_UNDEFINED: u16 = 0
+pub const SCRIPT_ID_LATIN: u16 = 1
+pub const SCRIPT_ID_WHITESPACE: u16 = 2
+pub const SCRIPT_PROPERTIES_COUNT: i32 = 3
+
+priv fn is_usp_whitespace(u: u16) -> bool {
+    u == 0x0020u16 || u == 0x0009u16 || u == 0x000Du16 || u == 0x000Au16 || u == 0x00A0u16
+}
+
+priv fn is_usp_neutral(u: u16) -> bool {
+    is_usp_whitespace(u)
+        || (u >= 0x0021u16 && u <= 0x002Fu16)
+        || (u >= 0x003Au16 && u <= 0x0040u16)
+        || (u >= 0x005Bu16 && u <= 0x0060u16)
+        || (u >= 0x007Bu16 && u <= 0x007Eu16)
+}
+
+priv fn is_rtl_or_complex_unit(u: u16) -> bool {
+    (u >= 0x0300u16 && u <= 0x036Fu16) // Combining diacritical marks
+        || (u >= 0x0590u16 && u <= 0x05FFu16) // Hebrew
+        || (u >= 0x0600u16 && u <= 0x06FFu16) // Arabic
+        || (u >= 0x0700u16 && u <= 0x07BFu16) // Syriac, Arabic Supp, Thaana
+        || (u >= 0x08A0u16 && u <= 0x08FFu16) // Arabic Extended-A
+        || (u >= 0x0900u16 && u <= 0x109Fu16) // Indic, Thai, Lao, Tibetan, Myanmar
+        || (u >= 0x1100u16 && u <= 0x11FFu16) // Hangul Jamo
+        || (u >= 0x1780u16 && u <= 0x17FFu16) // Khmer
+        || (u >= 0x200Cu16 && u <= 0x200Fu16) // ZWNJ/ZWJ/LRM/RLM
+        || (u >= 0x202Au16 && u <= 0x202Eu16) // Bidi embedding/override
+        || (u >= 0x2066u16 && u <= 0x2069u16) // Bidi isolates
+        || (u >= 0xFB50u16 && u <= 0xFDFFu16) // Arabic Presentation Forms-A
+        || (u >= 0xFE70u16 && u <= 0xFEFFu16) // Arabic Presentation Forms-B
+}
+
+priv fn is_supported_opentype_script(tag: u32) -> bool {
+    tag == 0u32 || tag == OPENTYPE_TAG_DFLT || tag == OPENTYPE_TAG_LATN || tag == OPENTYPE_TAG_ZYYY
+}
+
+priv fn state_is_rtl(ps_state: u64) -> bool needs { port_guest_mem.GuestMemSys } fails { win32_abi_core.HResult } {
+    if ps_state == 0u64 {
+        return false
+    }
+    let .Some(bits) = guest_read_u16(ps_state) else { fail win32_abi_core.HResult.from_raw(E_INVALIDARG) }
+    (bits & 0x001Fu16 & 0x0001u16) != 0u16
+}
+
+priv fn analysis_is_rtl(psa: u64) -> bool needs { port_guest_mem.GuestMemSys } fails { win32_abi_core.HResult } {
+    if psa == 0u64 {
+        fail win32_abi_core.HResult.from_raw(E_INVALIDARG)
+    }
+    let .Some(flags) = guest_read_u16(psa) else { fail win32_abi_core.HResult.from_raw(E_INVALIDARG) }
+    let .Some(st_bits) = guest_read_u16(psa + 2u64) else { fail win32_abi_core.HResult.from_raw(E_INVALIDARG) }
+    (flags & (SCRIPT_ANALYSIS_FRTL | SCRIPT_ANALYSIS_FLAYOUTRTL)) != 0u16
+        || (st_bits & 0x0001u16) != 0u16
+}
+
+priv fn ensure_script_cache(
+    mut state: MediaExtraState,
+    psc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if psc == 0u64 || state.destroyed {
+        return E_INVALIDARG
+    }
+    let .Some(existing) = guest_read_u64(psc) else { return E_INVALIDARG }
+    if existing != 0u64 {
+        let .Some(raw) = untag_handle(existing) else { return E_INVALIDARG }
+        return match state.handles.get(raw) {
+            .Some(v) => match v {
+                .ScriptCache => S_OK
+                _ => E_INVALIDARG
+            }
+            .None => E_INVALIDARG
+        }
+    }
+    let .Some(h) = insert_handle(mut state, .ScriptCache) else { return E_OUTOFMEMORY }
+    if !guest_write_u64(psc, h) {
+        let _ = close_raw_handle(mut state, h)
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+priv fn ensure_script_properties_table(
+    mut state: MediaExtraState,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return .None
+    }
+    if state.script_props_va != 0u64 {
+        return .Some(state.script_props_va)
+    }
+    let ptrs_bytes = SCRIPT_PROPERTIES_COUNT.cast_unsigned().to_u64() * 8u64
+    let entries_bytes = SCRIPT_PROPERTIES_COUNT.cast_unsigned().to_u64() * SCRIPT_PROPERTIES_SIZE
+    let .Some(base) = heap_alloc_zeroed(mut state, ptrs_bytes + entries_bytes) else { return .None }
+    let entries_va = base + ptrs_bytes
+    for i in 0u64..SCRIPT_PROPERTIES_COUNT.cast_unsigned().to_u64() {
+        let entry_va = entries_va + i * SCRIPT_PROPERTIES_SIZE
+        if !guest_write_u64(base + i * 8u64, entry_va) {
+            return .None
+        }
+        // `langid:16, fNumeric:1, fComplex:1, fNeedsWordBreaking:1, fNeedsCaretInfo:1, bCharSet:8, ...`
+        let word0: u32 = if i == 1u64 {
+            0x0009u32 // LANG_ENGLISH, ANSI_CHARSET (0)
+        } else {
+            1u32 << 20 // DEFAULT_CHARSET (1)
+        }
+        if !guest_write_u32(entry_va, word0) || !guest_write_u32(entry_va + 4u64, 0u32) {
+            return .None
+        }
+    }
+    state.script_props_va = base
+    .Some(base)
+}
+
+priv fn itemize_impl(
+    pwc_in_chars: u64,
+    c_in_chars: i32,
+    c_max_items: i32,
+    ps_state: u64,
+    p_items: u64,
+    p_script_tags: u64,
+    want_tags: bool,
+    pc_items: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pc_items != 0u64 {
+        let _ = guest_write_u32(pc_items, 0u32)
+    }
+    if pwc_in_chars == 0u64 || c_in_chars <= 0i32 || c_max_items < 0i32 || p_items == 0u64 || pc_items == 0u64 {
+        return E_INVALIDARG
+    }
+    if want_tags && p_script_tags == 0u64 {
+        return E_INVALIDARG
+    }
+    let n = c_in_chars.cast_unsigned().to_u64()
+    if n > USP_MAX_CHARS {
+        return E_INVALIDARG
+    }
+    match (try state_is_rtl(ps_state)) {
+        .Ok(rtl) => if rtl { return E_NOTIMPL }
+        .Err(hr) => return hr.raw
+    }
+    let .Some(units) = guest_read_u16_vec(pwc_in_chars, n) else { return E_INVALIDARG }
+    let init_state: u16 = if ps_state != 0u64 {
+        guest_read_u16(ps_state) ?? 0u16
+    } else {
+        0u16
+    }
+    // Split into contiguous whitespace vs non-whitespace LTR runs.
+    let run_starts: Vec<i32> = Vec.new()
+    let run_is_ws: Vec<bool> = Vec.new()
+    let i: u64 = 0
+    while i < n {
+        if is_rtl_or_complex_unit(units[i]) {
+            return E_NOTIMPL
+        }
+        let ws = is_usp_whitespace(units[i])
+        run_starts.push(low_u32(i).cast_signed())
+        run_is_ws.push(ws)
+        i += 1u64
+        while i < n {
+            if is_rtl_or_complex_unit(units[i]) {
+                return E_NOTIMPL
+            }
+            if is_usp_whitespace(units[i]) != ws {
+                break
+            }
+            i += 1u64
+        }
+    }
+    let run_count = run_starts.len()
+    // Caller must supply space for `run_count` items plus 1 terminating sentinel.
+    if run_count + 1u64 > c_max_items.cast_unsigned().to_u64() {
+        return E_OUTOFMEMORY
+    }
+    for r in 0u64..run_count {
+        let ws = run_is_ws[r]
+        let script_id = if ws { SCRIPT_ID_WHITESPACE } else { SCRIPT_ID_LATIN }
+        let analysis_lo = script_id | SCRIPT_ANALYSIS_FNOGLYPHINDEX
+        let item_va = p_items + r * SCRIPT_ITEM_SIZE
+        let ok = guest_write_u32(item_va, run_starts[r].cast_unsigned())
+            && guest_write_u16(item_va + 4u64, analysis_lo)
+            && guest_write_u16(item_va + 6u64, init_state)
+        if !ok {
+            return E_INVALIDARG
+        }
+        if want_tags {
+            let tag = if ws { OPENTYPE_TAG_DFLT } else { OPENTYPE_TAG_LATN }
+            if !guest_write_u32(p_script_tags + r * 4u64, tag) {
+                return E_INVALIDARG
+            }
+        }
+    }
+    // Terminal sentinel item with `iCharPos = c_in_chars`.
+    let sent_va = p_items + run_count * SCRIPT_ITEM_SIZE
+    let ok_sent = guest_write_u32(sent_va, c_in_chars.cast_unsigned())
+        && guest_write_u16(sent_va + 4u64, SCRIPT_ID_UNDEFINED)
+        && guest_write_u16(sent_va + 6u64, init_state)
+    if !ok_sent {
+        return E_INVALIDARG
+    }
+    if !guest_write_u32(pc_items, low_u32(run_count)) {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+priv fn shape_impl(
+    mut state: MediaExtraState,
+    psc: u64,
+    pwc_chars: u64,
+    c_chars: i32,
+    c_max_glyphs: i32,
+    psa: u64,
+    pw_out_glyphs: u64,
+    pw_log_clust: u64,
+    psva: u64,
+    p_char_props: u64,
+    p_glyph_props: u64,
+    open_type: bool,
+    pc_glyphs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pc_glyphs != 0u64 {
+        let _ = guest_write_u32(pc_glyphs, 0u32)
+    }
+    if psc == 0u64 || pwc_chars == 0u64 || c_chars <= 0i32 || c_max_glyphs < 0i32
+        || psa == 0u64 || pw_log_clust == 0u64 || pc_glyphs == 0u64
+    {
+        return E_INVALIDARG
+    }
+    if open_type && p_char_props == 0u64 {
+        return E_INVALIDARG
+    }
+    let n = c_chars.cast_unsigned().to_u64()
+    if n > USP_MAX_CHARS {
+        return E_INVALIDARG
+    }
+    match (try analysis_is_rtl(psa)) {
+        .Ok(rtl) => if rtl { return E_NOTIMPL }
+        .Err(hr) => return hr.raw
+    }
+    let cache_hr = ensure_script_cache(mut state, psc)
+    if cache_hr != S_OK {
+        return cache_hr
+    }
+    let .Some(units) = guest_read_u16_vec(pwc_chars, n) else { return E_INVALIDARG }
+    for i in 0u64..n {
+        if is_rtl_or_complex_unit(units[i]) {
+            return E_NOTIMPL
+        }
+    }
+    // Exact two-call `E_OUTOFMEMORY` sizing.
+    if c_max_glyphs < c_chars {
+        return E_OUTOFMEMORY
+    }
+    if pw_out_glyphs == 0u64 {
+        return E_INVALIDARG
+    }
+    if !open_type && psva == 0u64 {
+        return E_INVALIDARG
+    }
+    if open_type && p_glyph_props == 0u64 {
+        return E_INVALIDARG
+    }
+    let clust: Vec<u16> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let ch = units[i]
+        clust.push(low_u16(i))
+        let sva: u16 = if is_usp_whitespace(ch) {
+            SCRIPT_VISATTR_FCLUSTERSTART | SCRIPT_JUSTIFY_BLANK
+        } else {
+            SCRIPT_VISATTR_FCLUSTERSTART
+        }
+        if open_type {
+            if !guest_write_u16(p_char_props + i * SCRIPT_CHARPROP_SIZE, 0x0001u16)
+                || !guest_write_u16(p_glyph_props + i * SCRIPT_GLYPHPROP_SIZE, sva)
+                || !guest_write_u16(p_glyph_props + i * SCRIPT_GLYPHPROP_SIZE + 2u64, 0u16)
+            {
+                return E_INVALIDARG
+            }
+        } else if !guest_write_u16(psva + i * SCRIPT_VISATTR_SIZE, sva) {
+            return E_INVALIDARG
+        }
+    }
+    if !guest_write_u16_slice(pw_out_glyphs, units.view_of())
+        || !guest_write_u16_slice(pw_log_clust, clust.view_of())
+    {
+        return E_INVALIDARG
+    }
+    if guest_read_u16(psa) is .Some(flags) {
+        let _ = guest_write_u16(psa, flags | SCRIPT_ANALYSIS_FNOGLYPHINDEX)
+    }
+    if !guest_write_u32(pc_glyphs, c_chars.cast_unsigned()) {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+priv fn place_impl(
+    mut state: MediaExtraState,
+    psc: u64,
+    pw_glyphs: u64,
+    c_glyphs: i32,
+    p_attrs: u64,
+    psa: u64,
+    pi_advance: u64,
+    p_goffset: u64,
+    p_abc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if psc == 0u64 || c_glyphs < 0i32 || psa == 0u64 {
+        return E_INVALIDARG
+    }
+    if c_glyphs > 0i32 && (pw_glyphs == 0u64 || p_attrs == 0u64) {
+        return E_INVALIDARG
+    }
+    let n = c_glyphs.cast_unsigned().to_u64()
+    if n > USP_MAX_CHARS {
+        return E_INVALIDARG
+    }
+    match (try analysis_is_rtl(psa)) {
+        .Ok(rtl) => if rtl { return E_NOTIMPL }
+        .Err(hr) => return hr.raw
+    }
+    let cache_hr = ensure_script_cache(mut state, psc)
+    if cache_hr != S_OK {
+        return cache_hr
+    }
+    for i in 0u64..n {
+        if pi_advance != 0u64 && !guest_write_u32(pi_advance + i * 4u64, USP_DEFAULT_ADVANCE_PX.cast_unsigned()) {
+            return E_INVALIDARG
+        }
+        if p_goffset != 0u64 {
+            let off = p_goffset + i * GOFFSET_SIZE
+            if !guest_write_u32(off, 0u32) || !guest_write_u32(off + 4u64, 0u32) {
+                return E_INVALIDARG
+            }
+        }
+    }
+    if p_abc != 0u64 {
+        let total_w = n * USP_DEFAULT_ADVANCE_PX.cast_unsigned().to_u64()
+        let ok = guest_write_u32(p_abc + 0u64, 0u32)
+            && guest_write_u32(p_abc + 4u64, low_u32(total_w))
+            && guest_write_u32(p_abc + 8u64, 0u32)
+        if !ok {
+            return E_INVALIDARG
+        }
+    }
+    S_OK
+}
+
+priv fn compute_logical_widths(
+    c_chars: u64,
+    c_glyphs: u64,
+    pw_log_clust: u64,
+    pi_advance: u64,
+) -> Vec<i32> needs { port_guest_mem.GuestMemSys } fails { win32_abi_core.HResult } {
+    let .Some(clust) = guest_read_u16_vec(pw_log_clust, c_chars) else { fail win32_abi_core.HResult.from_raw(E_INVALIDARG) }
+    let adv: Vec<i32> = Vec.with_capacity(c_glyphs)
+    for g in 0u64..c_glyphs {
+        let .Some(w) = guest_read_u32(pi_advance + g * 4u64) else { fail win32_abi_core.HResult.from_raw(E_INVALIDARG) }
+        adv.push(w.cast_signed())
+    }
+    let widths: Vec<i32> = Vec.with_capacity(c_chars)
+    for i in 0u64..c_chars {
+        let g = clust[i].to_u64()
+        if g >= c_glyphs {
+            fail win32_abi_core.HResult.from_raw(E_INVALIDARG)
+        }
+        widths.push(adv[g])
+    }
+    move widths
+}
+
+priv fn widths_cp_to_x(widths: [i32], icp: i32, f_trailing: i32) -> i32 {
+    let n = widths.len()
+    let end_u64: u64 = if icp.cast_unsigned().to_u64() >= n {
+        n
+    } else if f_trailing != 0i32 {
+        icp.cast_unsigned().to_u64() + 1u64
+    } else {
+        icp.cast_unsigned().to_u64()
+    }
+    let sum: i64 = 0i64
+    for i in 0u64..end_u64 {
+        sum += widths[i].to_i64()
+    }
+    if sum > std.i32.MAX.to_i64() {
+        std.i32.MAX
+    } else if sum < std.i32.MIN.to_i64() {
+        std.i32.MIN
+    } else {
+        sum.to_i32()
+    }
+}
+
+priv fn widths_x_to_cp(widths: [i32], ix: i32) -> (i32, i32) {
+    if ix < 0i32 {
+        return (-1i32, 1i32)
+    }
+    let target = ix.to_i64()
+    let acc: i64 = 0i64
+    let n = widths.len()
+    for i in 0u64..n {
+        let w = widths[i].to_i64()
+        let eff_w = if w < 0i64 { 0i64 } else { w }
+        if target < acc + eff_w {
+            let rem = target - acc
+            let trailing = if rem * 2i64 >= eff_w { 1i32 } else { 0i32 }
+            return (low_u32(i).cast_signed(), trailing)
+        }
+        acc += eff_w
+    }
+    (low_u32(n).cast_signed(), 0i32)
+}
+
+// ---------------------------------------------------------------------------
+// Public `usp10.dll` exports (23)
+// ---------------------------------------------------------------------------
+
+/// `usp10.dll!ScriptItemize`.
+pub fn script_itemize(
+    pwc_in_chars: u64,
+    c_in_chars: i32,
+    c_max_items: i32,
+    _ps_control: u64,
+    ps_state: u64,
+    p_items: u64,
+    pc_items: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    itemize_impl(pwc_in_chars, c_in_chars, c_max_items, ps_state, p_items, 0u64, false, pc_items)
+}
+
+/// `usp10.dll!ScriptItemizeOpenType`.
+pub fn script_itemize_open_type(
+    pwc_in_chars: u64,
+    c_in_chars: i32,
+    c_max_items: i32,
+    _ps_control: u64,
+    ps_state: u64,
+    p_items: u64,
+    p_script_tags: u64,
+    pc_items: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    itemize_impl(pwc_in_chars, c_in_chars, c_max_items, ps_state, p_items, p_script_tags, true, pc_items)
+}
+
+/// `usp10.dll!ScriptShape`.
+pub fn script_shape(
+    mut state: MediaExtraState,
+    _hdc: u64,
+    psc: u64,
+    pwc_chars: u64,
+    c_chars: i32,
+    c_max_glyphs: i32,
+    psa: u64,
+    pw_out_glyphs: u64,
+    pw_log_clust: u64,
+    psva: u64,
+    pc_glyphs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    shape_impl(
+        mut state, psc, pwc_chars, c_chars, c_max_glyphs, psa,
+        pw_out_glyphs, pw_log_clust, psva, 0u64, 0u64, false, pc_glyphs,
+    )
+}
+
+/// `usp10.dll!ScriptShapeOpenType`.
+pub fn script_shape_open_type(
+    mut state: MediaExtraState,
+    _hdc: u64,
+    psc: u64,
+    psa: u64,
+    tag_script: u32,
+    _tag_lang_sys: u32,
+    _rc_range_chars: u64,
+    _rp_range_props: u64,
+    c_ranges: i32,
+    pwc_chars: u64,
+    c_chars: i32,
+    c_max_glyphs: i32,
+    pw_log_clust: u64,
+    p_char_props: u64,
+    pw_out_glyphs: u64,
+    p_out_glyph_props: u64,
+    pc_glyphs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if c_ranges < 0i32 {
+        return E_INVALIDARG
+    }
+    if c_ranges > 0i32 || !is_supported_opentype_script(tag_script) {
+        if pc_glyphs != 0u64 {
+            let _ = guest_write_u32(pc_glyphs, 0u32)
+        }
+        return E_NOTIMPL
+    }
+    shape_impl(
+        mut state, psc, pwc_chars, c_chars, c_max_glyphs, psa,
+        pw_out_glyphs, pw_log_clust, 0u64, p_char_props, p_out_glyph_props, true, pc_glyphs,
+    )
+}
+
+/// `usp10.dll!ScriptPlace`.
+pub fn script_place(
+    mut state: MediaExtraState,
+    _hdc: u64,
+    psc: u64,
+    pw_glyphs: u64,
+    c_glyphs: i32,
+    psva: u64,
+    psa: u64,
+    pi_advance: u64,
+    p_goffset: u64,
+    p_abc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    place_impl(mut state, psc, pw_glyphs, c_glyphs, psva, psa, pi_advance, p_goffset, p_abc)
+}
+
+/// `usp10.dll!ScriptPlaceOpenType`.
+pub fn script_place_open_type(
+    mut state: MediaExtraState,
+    _hdc: u64,
+    psc: u64,
+    psa: u64,
+    tag_script: u32,
+    _tag_lang_sys: u32,
+    _rc_range_chars: u64,
+    _rp_range_props: u64,
+    c_ranges: i32,
+    _pwc_chars: u64,
+    _pw_log_clust: u64,
+    _p_char_props: u64,
+    c_chars: i32,
+    pw_glyphs: u64,
+    p_glyph_props: u64,
+    c_glyphs: i32,
+    pi_advance: u64,
+    p_goffset: u64,
+    p_abc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if c_ranges < 0i32 || c_chars < 0i32 {
+        return E_INVALIDARG
+    }
+    if c_ranges > 0i32 || !is_supported_opentype_script(tag_script) {
+        return E_NOTIMPL
+    }
+    place_impl(mut state, psc, pw_glyphs, c_glyphs, p_glyph_props, psa, pi_advance, p_goffset, p_abc)
+}
+
+/// `usp10.dll!ScriptBreak`.
+pub fn script_break(
+    pwc_chars: u64,
+    c_chars: i32,
+    psa: u64,
+    psla: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pwc_chars == 0u64 || c_chars <= 0i32 || psa == 0u64 || psla == 0u64 {
+        return E_INVALIDARG
+    }
+    let n = c_chars.cast_unsigned().to_u64()
+    if n > USP_MAX_CHARS {
+        return E_INVALIDARG
+    }
+    let .Some(units) = guest_read_u16_vec(pwc_chars, n) else { return E_INVALIDARG }
+    let out = Vec.zeroed_u8(n)
+    let prev_ws = false
+    for i in 0u64..n {
+        let ws = is_usp_whitespace(units[i])
+        let flags: u8 = SCRIPT_LOGATTR_FCHARSTOP
+        if ws {
+            flags = flags | SCRIPT_LOGATTR_FWHITESPACE
+        }
+        if i == 0u64 || (prev_ws != ws) {
+            flags = flags | SCRIPT_LOGATTR_FWORDSTOP
+        }
+        if i > 0u64 && prev_ws && !ws {
+            flags = flags | SCRIPT_LOGATTR_FSOFTBREAK
+        }
+        out[i] = flags
+        prev_ws = ws
+    }
+    if !guest_write_exact(psla, out.view_of()) {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+/// `usp10.dll!ScriptCPtoX`.
+pub fn script_cp_to_x(
+    i_cp: i32,
+    f_trailing: i32,
+    c_chars: i32,
+    c_glyphs: i32,
+    pw_log_clust: u64,
+    _psva: u64,
+    pi_advance: u64,
+    psa: u64,
+    pi_x: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if c_chars <= 0i32 || c_glyphs <= 0i32 || i_cp < 0i32 || i_cp > c_chars
+        || pw_log_clust == 0u64 || pi_advance == 0u64 || psa == 0u64 || pi_x == 0u64
+    {
+        return E_INVALIDARG
+    }
+    let nc = c_chars.cast_unsigned().to_u64()
+    let ng = c_glyphs.cast_unsigned().to_u64()
+    if nc > USP_MAX_CHARS || ng > USP_MAX_CHARS {
+        return E_INVALIDARG
+    }
+    match (try analysis_is_rtl(psa)) {
+        .Ok(rtl) => if rtl { return E_NOTIMPL }
+        .Err(hr) => return hr.raw
+    }
+    let widths = match (try compute_logical_widths(nc, ng, pw_log_clust, pi_advance)) {
+        .Ok(w) => move w
+        .Err(hr) => return hr.raw
+    }
+    let x = widths_cp_to_x(widths.view_of(), i_cp, f_trailing)
+    if !guest_write_u32(pi_x, x.cast_unsigned()) {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+/// `usp10.dll!ScriptXtoCP`.
+pub fn script_x_to_cp(
+    i_x: i32,
+    c_chars: i32,
+    c_glyphs: i32,
+    pw_log_clust: u64,
+    _psva: u64,
+    pi_advance: u64,
+    psa: u64,
+    pi_cp: u64,
+    pi_trailing: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if c_chars <= 0i32 || c_glyphs <= 0i32 || pw_log_clust == 0u64
+        || pi_advance == 0u64 || psa == 0u64 || pi_cp == 0u64 || pi_trailing == 0u64
+    {
+        return E_INVALIDARG
+    }
+    let nc = c_chars.cast_unsigned().to_u64()
+    let ng = c_glyphs.cast_unsigned().to_u64()
+    if nc > USP_MAX_CHARS || ng > USP_MAX_CHARS {
+        return E_INVALIDARG
+    }
+    match (try analysis_is_rtl(psa)) {
+        .Ok(rtl) => if rtl { return E_NOTIMPL }
+        .Err(hr) => return hr.raw
+    }
+    let widths = match (try compute_logical_widths(nc, ng, pw_log_clust, pi_advance)) {
+        .Ok(w) => move w
+        .Err(hr) => return hr.raw
+    }
+    let (cp, trailing) = widths_x_to_cp(widths.view_of(), i_x)
+    if !guest_write_u32(pi_cp, cp.cast_unsigned())
+        || !guest_write_u32(pi_trailing, trailing.cast_unsigned())
+    {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+/// `usp10.dll!ScriptGetLogicalWidths`.
+pub fn script_get_logical_widths(
+    psa: u64,
+    c_chars: i32,
+    c_glyphs: i32,
+    pi_glyph_width: u64,
+    pw_log_clust: u64,
+    _psva: u64,
+    pi_dx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if psa == 0u64 || c_chars <= 0i32 || c_glyphs <= 0i32
+        || pi_glyph_width == 0u64 || pw_log_clust == 0u64 || pi_dx == 0u64
+    {
+        return E_INVALIDARG
+    }
+    let nc = c_chars.cast_unsigned().to_u64()
+    let ng = c_glyphs.cast_unsigned().to_u64()
+    if nc > USP_MAX_CHARS || ng > USP_MAX_CHARS {
+        return E_INVALIDARG
+    }
+    match (try analysis_is_rtl(psa)) {
+        .Ok(rtl) => if rtl { return E_NOTIMPL }
+        .Err(hr) => return hr.raw
+    }
+    let widths = match (try compute_logical_widths(nc, ng, pw_log_clust, pi_glyph_width)) {
+        .Ok(w) => move w
+        .Err(hr) => return hr.raw
+    }
+    for i in 0u64..nc {
+        if !guest_write_u32(pi_dx + i * 4u64, widths[i].cast_unsigned()) {
+            return E_INVALIDARG
+        }
+    }
+    S_OK
+}
+
+/// `usp10.dll!ScriptGetFontProperties`.
+pub fn script_get_font_properties(
+    mut state: MediaExtraState,
+    _hdc: u64,
+    psc: u64,
+    sfp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if psc == 0u64 || sfp == 0u64 {
+        return E_INVALIDARG
+    }
+    let .Some(cb) = guest_read_u32(sfp) else { return E_INVALIDARG }
+    if cb != SCRIPT_FONTPROPERTIES_SIZE.cast_unsigned() {
+        return E_INVALIDARG
+    }
+    let cache_hr = ensure_script_cache(mut state, psc)
+    if cache_hr != S_OK {
+        return cache_hr
+    }
+    let ok = guest_write_u16(sfp + 4u64, 0x0020u16) // wgBlank
+        && guest_write_u16(sfp + 6u64, 0x003Fu16) // wgDefault ('?')
+        && guest_write_u16(sfp + 8u64, 0u16) // wgInvalid
+        && guest_write_u16(sfp + 10u64, 0xFFFFu16) // wgKashida (not present)
+        && guest_write_u32(sfp + 12u64, 0u32) // iKashidaWidth
+    if !ok {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+/// `usp10.dll!ScriptGetCMap`.
+pub fn script_get_cmap(
+    mut state: MediaExtraState,
+    _hdc: u64,
+    psc: u64,
+    pwc_in_chars: u64,
+    c_chars: i32,
+    dw_flags: u32,
+    pw_out_glyphs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if psc == 0u64 || pwc_in_chars == 0u64 || c_chars <= 0i32 || pw_out_glyphs == 0u64 {
+        return E_INVALIDARG
+    }
+    if (dw_flags & (SGCM_RTL ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return E_INVALIDARG
+    }
+    if (dw_flags & SGCM_RTL) != 0u32 {
+        return E_NOTIMPL
+    }
+    let n = c_chars.cast_unsigned().to_u64()
+    if n > USP_MAX_CHARS {
+        return E_INVALIDARG
+    }
+    let cache_hr = ensure_script_cache(mut state, psc)
+    if cache_hr != S_OK {
+        return cache_hr
+    }
+    let .Some(units) = guest_read_u16_vec(pwc_in_chars, n) else { return E_INVALIDARG }
+    if !guest_write_u16_slice(pw_out_glyphs, units.view_of()) {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+/// `usp10.dll!ScriptGetProperties`.
+pub fn script_get_properties(
+    mut state: MediaExtraState,
+    pp_sp: u64,
+    pi_num_scripts: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_sp == 0u64 || pi_num_scripts == 0u64 {
+        return E_INVALIDARG
+    }
+    let .Some(tbl_va) = ensure_script_properties_table(mut state) else { return E_OUTOFMEMORY }
+    if !guest_write_u64(pp_sp, tbl_va)
+        || !guest_write_u32(pi_num_scripts, SCRIPT_PROPERTIES_COUNT.cast_unsigned())
+    {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+/// `usp10.dll!ScriptFreeCache`.
+pub fn script_free_cache(
+    mut state: MediaExtraState,
+    psc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if psc == 0u64 {
+        return E_INVALIDARG
+    }
+    let .Some(h) = guest_read_u64(psc) else { return E_INVALIDARG }
+    if h == 0u64 {
+        return S_OK
+    }
+    let .Some(raw) = untag_handle(h) else { return E_INVALIDARG }
+    let is_cache = match state.handles.get(raw) {
+        .Some(v) => match v {
+            .ScriptCache => true
+            _ => false
+        }
+        .None => false
+    }
+    if !is_cache {
+        return E_INVALIDARG
+    }
+    let _ = close_raw_handle(mut state, h)
+    let _ = guest_write_u64(psc, 0u64)
+    S_OK
+}
+
+/// `usp10.dll!ScriptRecordDigitSubstitution`.
+pub fn script_record_digit_substitution(
+    locale: u32,
+    psds: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if psds == 0u64 || !checked_va_span(psds, SCRIPT_DIGITSUBSTITUTE_SIZE) {
+        return E_INVALIDARG
+    }
+    let lang = locale & 0xFFFFu32
+    let word0 = lang | (lang << 16)
+    let ok = guest_write_u32(psds + 0u64, word0)
+        && guest_write_u32(psds + 4u64, SCRIPT_DIGITSUBSTITUTE_NONE)
+        && guest_write_u32(psds + 8u64, 0u32)
+    if !ok {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+/// `usp10.dll!ScriptIsComplex`.
+pub fn script_is_complex(
+    pwc_in_chars: u64,
+    c_in_chars: i32,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let valid = SIC_COMPLEX | SIC_ASCIIDIGIT | SIC_NEUTRAL
+    if pwc_in_chars == 0u64 || c_in_chars <= 0i32 || (dw_flags & (valid ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return E_INVALIDARG
+    }
+    let n = c_in_chars.cast_unsigned().to_u64()
+    if n > USP_MAX_CHARS {
+        return E_INVALIDARG
+    }
+    let .Some(units) = guest_read_u16_vec(pwc_in_chars, n) else { return E_INVALIDARG }
+    for i in 0u64..n {
+        let u = units[i]
+        if is_rtl_or_complex_unit(u) {
+            return S_OK
+        }
+        if (dw_flags & SIC_ASCIIDIGIT) != 0u32 && u >= 0x0030u16 && u <= 0x0039u16 {
+            return S_OK
+        }
+        if (dw_flags & SIC_NEUTRAL) != 0u32 && is_usp_neutral(u) {
+            return S_OK
+        }
+    }
+    S_FALSE
+}
+
+/// `usp10.dll!ScriptStringAnalyse`.
+pub fn script_string_analyse(
+    mut state: MediaExtraState,
+    _hdc: u64,
+    p_string: u64,
+    c_string: i32,
+    c_glyphs: i32,
+    i_charset: i32,
+    _dw_flags: u32,
+    _i_req_width: i32,
+    _ps_control: u64,
+    ps_state: u64,
+    pi_dx: u64,
+    _p_tabdef: u64,
+    _pb_in_class: u64,
+    pssa: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pssa != 0u64 {
+        let _ = guest_write_u64(pssa, 0u64)
+    }
+    if pssa == 0u64 || p_string == 0u64 || c_string <= 0i32 || c_glyphs < 0i32 || state.destroyed {
+        return E_INVALIDARG
+    }
+    let n = c_string.cast_unsigned().to_u64()
+    if n > USP_MAX_CHARS {
+        return E_INVALIDARG
+    }
+    match (try state_is_rtl(ps_state)) {
+        .Ok(rtl) => if rtl { return E_NOTIMPL }
+        .Err(hr) => return hr.raw
+    }
+    if i_charset == -1i32 {
+        let .Some(units) = guest_read_u16_vec(p_string, n) else { return E_INVALIDARG }
+        for i in 0u64..n {
+            if is_rtl_or_complex_unit(units[i]) {
+                return E_NOTIMPL
+            }
+        }
+    } else if !checked_va_span(p_string, n) {
+        return E_INVALIDARG
+    }
+    let widths: Vec<i32> = Vec.with_capacity(n)
+    let total_w: i64 = 0i64
+    for i in 0u64..n {
+        let w = if pi_dx != 0u64 {
+            let .Some(v) = guest_read_u32(pi_dx + i * 4u64) else { return E_INVALIDARG }
+            v.cast_signed()
+        } else {
+            USP_DEFAULT_ADVANCE_PX
+        }
+        widths.push(w)
+        total_w += w.to_i64()
+    }
+    let cx: i32 = if total_w > std.i32.MAX.to_i64() {
+        std.i32.MAX
+    } else if total_w < 0i64 {
+        0i32
+    } else {
+        total_w.to_i32()
+    }
+    // Guest metadata block: +0 SIZE.cx (i32), +4 SIZE.cy (i32), +8 cOutChars (i32), +12 pad.
+    let .Some(meta_va) = heap_alloc_zeroed(mut state, 16u64) else { return E_OUTOFMEMORY }
+    let ok = guest_write_u32(meta_va + 0u64, cx.cast_unsigned())
+        && guest_write_u32(meta_va + 4u64, USP_DEFAULT_HEIGHT_PX.cast_unsigned())
+        && guest_write_u32(meta_va + 8u64, c_string.cast_unsigned())
+    if !ok {
+        let _ = heap_free_tracked(mut state, meta_va)
+        return E_INVALIDARG
+    }
+    let entry = ScriptStringEntry { meta_va, char_count: c_string, widths: move widths }
+    let .Some(h) = insert_handle(mut state, .ScriptString(move entry)) else {
+        let _ = heap_free_tracked(mut state, meta_va)
+        return E_OUTOFMEMORY
+    }
+    if !guest_write_u64(pssa, h) {
+        let _ = close_raw_handle(mut state, h)
+        let _ = heap_free_tracked(mut state, meta_va)
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+/// `usp10.dll!ScriptStringOut` (no GDI rasterizer attached -> honest `E_NOTIMPL`).
+pub fn script_string_out(
+    state: MediaExtraState,
+    ssa: u64,
+    _i_x: i32,
+    _i_y: i32,
+    _u_options: u32,
+    _prc: u64,
+    _i_min_sel: i32,
+    _i_max_sel: i32,
+    _f_disabled: i32,
+) -> i32 {
+    let .Some(raw) = untag_handle(ssa) else { return E_INVALIDARG }
+    match state.handles.get(raw) {
+        .Some(v) => match v {
+            .ScriptString(_) => E_NOTIMPL
+            _ => E_INVALIDARG
+        }
+        .None => E_INVALIDARG
+    }
+}
+
+/// `usp10.dll!ScriptStringFree`.
+pub fn script_string_free(
+    mut state: MediaExtraState,
+    pssa: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pssa == 0u64 {
+        return E_INVALIDARG
+    }
+    let .Some(h) = guest_read_u64(pssa) else { return E_INVALIDARG }
+    if h == 0u64 {
+        return S_OK
+    }
+    let .Some(raw) = untag_handle(h) else { return E_INVALIDARG }
+    let is_ssa = match state.handles.get(raw) {
+        .Some(v) => match v {
+            .ScriptString(_) => true
+            _ => false
+        }
+        .None => false
+    }
+    if !is_ssa {
+        return E_INVALIDARG
+    }
+    if close_raw_handle(mut state, h) is .Some(closed) {
+        if move closed is .ScriptString(entry) {
+            let _ = heap_free_tracked(mut state, entry.meta_va)
+        }
+    }
+    let _ = guest_write_u64(pssa, 0u64)
+    S_OK
+}
+
+/// `usp10.dll!ScriptString_pSize` -> guest VA of `SIZE { cx, cy }`, or `0` if invalid/stale.
+pub fn script_string_p_size(state: MediaExtraState, ssa: u64) -> u64 {
+    let .Some(raw) = untag_handle(ssa) else { return 0u64 }
+    match state.handles.get(raw) {
+        .Some(v) => match v {
+            .ScriptString(entry) => entry.meta_va
+            _ => 0u64
+        }
+        .None => 0u64
+    }
+}
+
+/// `usp10.dll!ScriptString_pcOutChars` -> guest VA of `int cOutChars`, or `0` if invalid/stale.
+pub fn script_string_pc_out_chars(state: MediaExtraState, ssa: u64) -> u64 {
+    let base = script_string_p_size(state, ssa)
+    if base == 0u64 { 0u64 } else { base + 8u64 }
+}
+
+/// `usp10.dll!ScriptStringCPtoX`.
+pub fn script_string_cp_to_x(
+    state: MediaExtraState,
+    ssa: u64,
+    icp: i32,
+    f_trailing: i32,
+    p_x: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_x == 0u64 || icp < 0i32 {
+        return E_INVALIDARG
+    }
+    let .Some(raw) = untag_handle(ssa) else { return E_INVALIDARG }
+    let x_opt: Option<i32> = match state.handles.get(raw) {
+        .Some(v) => match v {
+            .ScriptString(entry) => {
+                if icp > entry.char_count {
+                    .None
+                } else {
+                    .Some(widths_cp_to_x(entry.widths.view_of(), icp, f_trailing))
+                }
+            }
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some(x) = x_opt else { return E_INVALIDARG }
+    if !guest_write_u32(p_x, x.cast_unsigned()) {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+/// `usp10.dll!ScriptStringXtoCP`.
+pub fn script_string_x_to_cp(
+    state: MediaExtraState,
+    ssa: u64,
+    i_x: i32,
+    pi_ch: u64,
+    pi_trailing: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pi_ch == 0u64 || pi_trailing == 0u64 {
+        return E_INVALIDARG
+    }
+    let .Some(raw) = untag_handle(ssa) else { return E_INVALIDARG }
+    let res: Option<(i32, i32)> = match state.handles.get(raw) {
+        .Some(v) => match v {
+            .ScriptString(entry) => .Some(widths_x_to_cp(entry.widths.view_of(), i_x))
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some((cp, trailing)) = res else { return E_INVALIDARG }
+    if !guest_write_u32(pi_ch, cp.cast_unsigned())
+        || !guest_write_u32(pi_trailing, trailing.cast_unsigned())
+    {
+        return E_INVALIDARG
+    }
+    S_OK
+}

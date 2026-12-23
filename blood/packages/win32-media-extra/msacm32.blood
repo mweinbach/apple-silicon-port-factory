@@ -1,0 +1,1261 @@
+/// Clean-room MIT/Apache-2.0 implementation of `msacm32.dll` (`msacm.h`, 19
+/// exports):
+/// - `acmGetVersion`, `acmMetrics`, `acmDriverEnum`
+/// - `acmDriverDetailsA`, `acmDriverDetailsW`, `acmDriverOpen`, `acmDriverClose`
+/// - `acmFormatTagDetailsA`, `acmFormatTagDetailsW`
+/// - `acmFormatDetailsA`, `acmFormatDetailsW`, `acmFormatSuggest`
+/// - `acmStreamOpen`, `acmStreamSize`, `acmStreamPrepareHeader`
+/// - `acmStreamConvert`, `acmStreamReset`, `acmStreamUnprepareHeader`, `acmStreamClose`
+///
+/// Provides a real PCM-to-PCM converter driver supporting unsigned 8-bit PCM
+/// (`U8`), signed 16-bit PCM (`I16`), and IEEE 32-bit float (`F32`), mono/stereo
+/// channel conversion, and linear sample-rate resampling with capped buffer
+/// sizes (`ACM_MAX_BUFFER_BYTES = 16 MiB`) and validated 128-byte Win64
+/// `ACMSTREAMHEADER` structures (`PREPARED` / `DONE` flags). Non-PCM codecs
+/// (ADPCM, MP3, A-law, mu-law, etc.) and audio filters return honest
+/// `ACMERR_NOTPOSSIBLE` (`512`).
+namespace win32_media_extra
+
+/// ACM API version returned by `acmGetVersion` (5.0.0).
+pub const ACM_VERSION: u32 = 0x0500_0000
+
+/// `MMSYSERR_*` result codes (`mmsyscom.h`).
+pub const MMSYSERR_NOERROR: u32 = 0
+pub const MMSYSERR_ERROR: u32 = 1
+pub const MMSYSERR_BADDEVICEID: u32 = 2
+pub const MMSYSERR_NOTENABLED: u32 = 3
+pub const MMSYSERR_ALLOCATED: u32 = 4
+pub const MMSYSERR_INVALHANDLE: u32 = 5
+pub const MMSYSERR_NODRIVER: u32 = 6
+pub const MMSYSERR_NOMEM: u32 = 7
+pub const MMSYSERR_NOTSUPPORTED: u32 = 8
+pub const MMSYSERR_BADERRNUM: u32 = 9
+pub const MMSYSERR_INVALFLAG: u32 = 10
+pub const MMSYSERR_INVALPARAM: u32 = 11
+pub const MMSYSERR_HANDLEBUSY: u32 = 12
+
+/// `ACMERR_*` result codes (`msacm.h`).
+pub const ACMERR_BASE: u32 = 512
+pub const ACMERR_NOTPOSSIBLE: u32 = 512
+pub const ACMERR_BUSY: u32 = 513
+pub const ACMERR_UNPREPARED: u32 = 514
+pub const ACMERR_CANCELED: u32 = 515
+
+/// Waveform format tags (`mmreg.h`).
+pub const WAVE_FORMAT_PCM: u16 = 0x0001
+pub const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003
+pub const WAVEFORMAT_MIN_SIZE: u64 = 16
+pub const WAVEFORMATEX_SIZE: u64 = 18
+
+/// `ACM_METRIC_*` selectors (`msacm.h`).
+pub const ACM_METRIC_COUNT_DRIVERS: u32 = 1
+pub const ACM_METRIC_COUNT_CODECS: u32 = 2
+pub const ACM_METRIC_COUNT_CONVERTERS: u32 = 3
+pub const ACM_METRIC_COUNT_FILTERS: u32 = 4
+pub const ACM_METRIC_COUNT_DISABLED: u32 = 5
+pub const ACM_METRIC_COUNT_HARDWARE: u32 = 6
+pub const ACM_METRIC_COUNT_LOCAL_DRIVERS: u32 = 20
+pub const ACM_METRIC_COUNT_LOCAL_CODECS: u32 = 21
+pub const ACM_METRIC_COUNT_LOCAL_CONVERTERS: u32 = 22
+pub const ACM_METRIC_COUNT_LOCAL_FILTERS: u32 = 23
+pub const ACM_METRIC_COUNT_LOCAL_DISABLED: u32 = 24
+pub const ACM_METRIC_MAX_SIZE_FORMAT: u32 = 50
+pub const ACM_METRIC_MAX_SIZE_FILTER: u32 = 51
+pub const ACM_METRIC_DRIVER_SUPPORT: u32 = 100
+pub const ACM_METRIC_DRIVER_PRIORITY: u32 = 101
+
+/// `ACM_DRIVERENUMF_*` flags (`msacm.h`).
+pub const ACM_DRIVERENUMF_NOLOCAL: u32 = 0x4000_0000
+pub const ACM_DRIVERENUMF_DISABLED: u32 = 0x8000_0000
+
+/// `ACMDRIVERDETAILS_SUPPORTF_*` flags (`msacm.h`).
+pub const ACMDRIVERDETAILS_SUPPORTF_CODEC: u32 = 0x0000_0001
+pub const ACMDRIVERDETAILS_SUPPORTF_CONVERTER: u32 = 0x0000_0002
+pub const ACMDRIVERDETAILS_SUPPORTF_FILTER: u32 = 0x0000_0004
+pub const ACMDRIVERDETAILS_FCCTYPE_AUDIOCODEC: u32 = 0x6364_7561 // 'audc'
+
+/// `ACM_FORMATTAGDETAILSF_*` and `ACM_FORMATDETAILSF_*` query modes.
+pub const ACM_FORMATTAGDETAILSF_INDEX: u32 = 0x0000_0000
+pub const ACM_FORMATTAGDETAILSF_FORMATTAG: u32 = 0x0000_0001
+pub const ACM_FORMATTAGDETAILSF_LARGESTSIZE: u32 = 0x0000_0002
+pub const ACM_FORMATTAGDETAILSF_QUERYMASK: u32 = 0x0000_000F
+
+pub const ACM_FORMATDETAILSF_INDEX: u32 = 0x0000_0000
+pub const ACM_FORMATDETAILSF_FORMAT: u32 = 0x0000_0001
+pub const ACM_FORMATDETAILSF_QUERYMASK: u32 = 0x0000_000F
+
+/// `ACM_FORMATSUGGESTF_*` constraint flags.
+pub const ACM_FORMATSUGGESTF_WFORMATTAG: u32 = 0x0001_0000
+pub const ACM_FORMATSUGGESTF_NCHANNELS: u32 = 0x0002_0000
+pub const ACM_FORMATSUGGESTF_NSAMPLESPERSEC: u32 = 0x0004_0000
+pub const ACM_FORMATSUGGESTF_WBITSPERSAMPLE: u32 = 0x0008_0000
+pub const ACM_FORMATSUGGESTF_TYPEMASK: u32 = 0x000F_0000
+
+/// `ACM_STREAMOPENF_*`, `ACM_STREAMSIZEF_*`, and `ACM_STREAMCONVERTF_*` flags.
+pub const ACM_STREAMOPENF_QUERY: u32 = 0x0000_0001
+pub const ACM_STREAMOPENF_ASYNC: u32 = 0x0000_0002
+pub const ACM_STREAMOPENF_NONREALTIME: u32 = 0x0000_0004
+pub const ACM_STREAMSIZEF_SOURCE: u32 = 0x0000_0000
+pub const ACM_STREAMSIZEF_DESTINATION: u32 = 0x0000_0001
+pub const ACM_STREAMSIZEF_QUERYMASK: u32 = 0x0000_000F
+pub const ACM_STREAMCONVERTF_BLOCKALIGN: u32 = 0x0000_0004
+pub const ACM_STREAMCONVERTF_START: u32 = 0x0000_0010
+pub const ACM_STREAMCONVERTF_END: u32 = 0x0000_0020
+
+/// `ACMSTREAMHEADER_STATUSF_*` flags (`msacm.h`).
+pub const ACMSTREAMHEADER_STATUSF_DONE: u32 = 0x0001_0000
+pub const ACMSTREAMHEADER_STATUSF_PREPARED: u32 = 0x0002_0000
+pub const ACMSTREAMHEADER_STATUSF_INQUEUE: u32 = 0x0010_0000
+
+/// Win64 structure byte sizes (`msacm.h`, natural 8-byte alignment on `_WIN64`).
+pub const ACMDRIVERDETAILSA_SIZE_X64: u32 = 928
+pub const ACMDRIVERDETAILSW_SIZE_X64: u32 = 1808
+pub const ACMFORMATTAGDETAILSA_SIZE_X64: u32 = 72
+pub const ACMFORMATTAGDETAILSW_SIZE_X64: u32 = 120
+pub const ACMFORMATDETAILSA_SIZE_X64: u32 = 160
+pub const ACMFORMATDETAILSW_SIZE_X64: u32 = 288
+pub const ACMSTREAMHEADER_SIZE_X64: u32 = 128
+
+/// Maximum single source or destination buffer accepted by `acmStreamPrepareHeader` / `Convert` (16 MiB).
+pub const ACM_MAX_BUFFER_BYTES: u32 = 16_777_216
+/// Maximum supported PCM sample rate (Hz).
+pub const ACM_MAX_SAMPLE_RATE: u32 = 384_000
+
+// `ACMSTREAMHEADER` Win64 offsets.
+priv const ASH_OFF_CBSTRUCT: u64 = 0
+priv const ASH_OFF_FDWSTATUS: u64 = 4
+priv const ASH_OFF_PBSRC: u64 = 16
+priv const ASH_OFF_CBSRCLENGTH: u64 = 24
+priv const ASH_OFF_CBSRCLENGTHUSED: u64 = 28
+priv const ASH_OFF_PBDST: u64 = 40
+priv const ASH_OFF_CBDSTLENGTH: u64 = 48
+priv const ASH_OFF_CBDSTLENGTHUSED: u64 = 52
+
+priv fn is_live_driver_id(state: MediaExtraState, hadid: u64) -> bool {
+    if state.destroyed || hadid == 0u64 {
+        return false
+    }
+    let .Some(raw) = untag_handle(hadid) else { return false }
+    match state.handles.get(raw) {
+        .Some(v) => match v {
+            .PcmDriverId => true
+            _ => false
+        }
+        .None => false
+    }
+}
+
+priv fn is_live_driver(state: MediaExtraState, had: u64) -> bool {
+    if state.destroyed || had == 0u64 {
+        return false
+    }
+    let .Some(raw) = untag_handle(had) else { return false }
+    match state.handles.get(raw) {
+        .Some(v) => match v {
+            .AcmDriver { .. } => true
+            _ => false
+        }
+        .None => false
+    }
+}
+
+priv fn adjust_driver_stream_count(mut state: MediaExtraState, had: u64, delta: i32) {
+    if had == 0u64 || state.destroyed {
+        return
+    }
+    let .Some(raw) = untag_handle(had) else { return }
+    let _ = state.handles.get_mut(raw, |mut entry| {
+        if entry is .AcmDriver { open_streams } {
+            let next = if delta > 0i32 {
+                open_streams + 1u32
+            } else if open_streams > 0u32 {
+                open_streams - 1u32
+            } else {
+                0u32
+            }
+            entry = .AcmDriver { open_streams: next }
+        }
+    })
+}
+
+priv fn format_tag_of(fmt: PcmFormat) -> u16 {
+    match fmt.kind {
+        .U8 | .I16 => WAVE_FORMAT_PCM
+        .F32 => WAVE_FORMAT_IEEE_FLOAT
+    }
+}
+
+priv fn bits_per_sample_of(kind: PcmSampleKind) -> u16 {
+    match kind {
+        .U8 => 8u16
+        .I16 => 16u16
+        .F32 => 32u16
+    }
+}
+
+priv fn bytes_per_sample_of(kind: PcmSampleKind) -> u64 {
+    match kind {
+        .U8 => 1u64
+        .I16 => 2u64
+        .F32 => 4u64
+    }
+}
+
+priv fn read_pcm_format(wfx_va: u64) -> PcmFormat needs { port_guest_mem.GuestMemSys } fails { win32_abi_core.Win32Error } {
+    if wfx_va == 0u64 || !checked_va_span(wfx_va, WAVEFORMAT_MIN_SIZE) {
+        fail win32_abi_core.Win32Error.from_raw(MMSYSERR_INVALPARAM)
+    }
+    let .Some(tag) = guest_read_u16(wfx_va + 0u64) else { fail win32_abi_core.Win32Error.from_raw(MMSYSERR_INVALPARAM) }
+    let .Some(ch) = guest_read_u16(wfx_va + 2u64) else { fail win32_abi_core.Win32Error.from_raw(MMSYSERR_INVALPARAM) }
+    let .Some(rate) = guest_read_u32(wfx_va + 4u64) else { fail win32_abi_core.Win32Error.from_raw(MMSYSERR_INVALPARAM) }
+    let .Some(block_align) = guest_read_u16(wfx_va + 12u64) else { fail win32_abi_core.Win32Error.from_raw(MMSYSERR_INVALPARAM) }
+    let .Some(bits) = guest_read_u16(wfx_va + 14u64) else { fail win32_abi_core.Win32Error.from_raw(MMSYSERR_INVALPARAM) }
+
+    let kind: PcmSampleKind = if tag == WAVE_FORMAT_PCM {
+        if bits == 8u16 {
+            .U8
+        } else if bits == 16u16 {
+            .I16
+        } else {
+            fail win32_abi_core.Win32Error.from_raw(ACMERR_NOTPOSSIBLE)
+        }
+    } else if tag == WAVE_FORMAT_IEEE_FLOAT {
+        if bits == 32u16 {
+            .F32
+        } else {
+            fail win32_abi_core.Win32Error.from_raw(ACMERR_NOTPOSSIBLE)
+        }
+    } else {
+        fail win32_abi_core.Win32Error.from_raw(ACMERR_NOTPOSSIBLE)
+    }
+    if ch == 0u16 || rate == 0u32 {
+        fail win32_abi_core.Win32Error.from_raw(MMSYSERR_INVALPARAM)
+    }
+    if ch > 2u16 || rate > ACM_MAX_SAMPLE_RATE {
+        fail win32_abi_core.Win32Error.from_raw(ACMERR_NOTPOSSIBLE)
+    }
+    let expected_align = ch * (bits / 8u16)
+    if block_align != expected_align {
+        fail win32_abi_core.Win32Error.from_raw(ACMERR_NOTPOSSIBLE)
+    }
+    PcmFormat { kind, channels: ch, sample_rate: rate, block_align }
+}
+
+priv fn write_pcm_format(
+    wfx_va: u64,
+    cb_wfx: u32,
+    fmt: PcmFormat,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let bits = bits_per_sample_of(fmt.kind)
+    let align = fmt.channels * (bits / 8u16)
+    let avg_bps = fmt.sample_rate * align.to_u32()
+    let ok = guest_write_u16(wfx_va + 0u64, format_tag_of(fmt))
+        && guest_write_u16(wfx_va + 2u64, fmt.channels)
+        && guest_write_u32(wfx_va + 4u64, fmt.sample_rate)
+        && guest_write_u32(wfx_va + 8u64, avg_bps)
+        && guest_write_u16(wfx_va + 12u64, align)
+        && guest_write_u16(wfx_va + 14u64, bits)
+    if !ok {
+        return false
+    }
+    if cb_wfx.to_u64() >= WAVEFORMATEX_SIZE {
+        return guest_write_u16(wfx_va + 16u64, 0u16)
+    }
+    true
+}
+
+priv fn standard_format_for(tag: u32, idx: u32) -> Option<PcmFormat> {
+    if tag == WAVE_FORMAT_PCM.to_u32() {
+        match idx {
+            0u32 => .Some(PcmFormat { kind: .I16, channels: 1u16, sample_rate: 44_100u32, block_align: 2u16 })
+            1u32 => .Some(PcmFormat { kind: .I16, channels: 2u16, sample_rate: 44_100u32, block_align: 4u16 })
+            2u32 => .Some(PcmFormat { kind: .I16, channels: 1u16, sample_rate: 48_000u32, block_align: 2u16 })
+            3u32 => .Some(PcmFormat { kind: .I16, channels: 2u16, sample_rate: 48_000u32, block_align: 4u16 })
+            _ => .None
+        }
+    } else if tag == WAVE_FORMAT_IEEE_FLOAT.to_u32() {
+        match idx {
+            0u32 => .Some(PcmFormat { kind: .F32, channels: 2u16, sample_rate: 44_100u32, block_align: 8u16 })
+            1u32 => .Some(PcmFormat { kind: .F32, channels: 2u16, sample_rate: 48_000u32, block_align: 8u16 })
+            _ => .None
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn format_description(fmt: PcmFormat) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, fmt.sample_rate.to_u64())
+    s.push(" Hz, ")
+    std.text.push_u64(mut s, bits_per_sample_of(fmt.kind).to_u64())
+    s.push(" Bit, ")
+    if fmt.channels == 1u16 {
+        s.push("Mono")
+    } else {
+        s.push("Stereo")
+    }
+    s
+}
+
+priv fn ceil_div_u64(num: u64, den: u64) -> Option<u64> {
+    if den == 0u64 {
+        return .None
+    }
+    if num == 0u64 {
+        return .Some(0u64)
+    }
+    .Some(((num - 1u64) / den) + 1u64)
+}
+
+priv fn decode_sample_f64(raw: [u8], byte_off: u64, kind: PcmSampleKind) -> f64 {
+    match kind {
+        .U8 => ((raw[byte_off].to_i32() - 128i32).to_f64()) / 128.0f64
+        .I16 => (u16_to_i16(std.bytes.load_u16_le(raw, byte_off)).to_f64()) / 32768.0f64
+        .F32 => {
+            let v = std.f32.from_bits(std.bytes.load_u32_le(raw, byte_off))
+            if !std.f32.is_finite(v) {
+                0.0f64
+            } else {
+                let d = v.to_f64()
+                if d < -1.0f64 { -1.0f64 } else if d > 1.0f64 { 1.0f64 } else { d }
+            }
+        }
+    }
+}
+
+priv fn encode_sample_f64(mut raw: Vec<u8>, byte_off: u64, kind: PcmSampleKind, value: f64) {
+    let clamped = if value < -1.0f64 { -1.0f64 } else if value > 1.0f64 { 1.0f64 } else { value }
+    match kind {
+        .U8 => {
+            let scaled = std.f64.floor(clamped * 128.0f64 + 128.5f64).to_i32()
+            let u = if scaled < 0i32 { 0u8 } else if scaled > 255i32 { 255u8 } else { scaled.to_u8() }
+            raw[byte_off] = u
+        }
+        .I16 => {
+            let scaled = std.f64.floor(clamped * 32768.0f64 + 0.5f64).to_i32()
+            let s = if scaled < -32768i32 { -32768i16 } else if scaled > 32767i32 { 32767i16 } else { scaled.to_i16() }
+            put_u16_le(mut raw, byte_off, i16_to_u16(s))
+        }
+        .F32 => {
+            put_u32_le(mut raw, byte_off, std.f32.to_bits(clamped.to_f32()))
+        }
+    }
+}
+
+priv fn read_frame_lr(raw: [u8], frame_idx: u64, fmt: PcmFormat) -> (f64, f64) {
+    let base = frame_idx * fmt.block_align.to_u64()
+    let left = decode_sample_f64(raw, base, fmt.kind)
+    if fmt.channels == 1u16 {
+        (left, left)
+    } else {
+        let right = decode_sample_f64(raw, base + bytes_per_sample_of(fmt.kind), fmt.kind)
+        (left, right)
+    }
+}
+
+priv fn convert_pcm_bytes(
+    src_raw: [u8],
+    src_frames: u64,
+    src_fmt: PcmFormat,
+    dst_fmt: PcmFormat,
+    out_frames: u64,
+) -> Vec<u8> {
+    let dst_align = dst_fmt.block_align.to_u64()
+    let dst_bps = bytes_per_sample_of(dst_fmt.kind)
+    let out = Vec.zeroed_u8(out_frames * dst_align)
+    let same_rate = src_fmt.sample_rate == dst_fmt.sample_rate
+    let ratio = src_fmt.sample_rate.to_f64() / dst_fmt.sample_rate.to_f64()
+
+    for j in 0u64..out_frames {
+        let (l, r) = if same_rate {
+            read_frame_lr(src_raw, j, src_fmt)
+        } else {
+            let pos = j.to_f64() * ratio
+            let base_f = std.f64.floor(pos)
+            let i0_raw = base_f.to_u64()
+            let i0 = if i0_raw >= src_frames { src_frames - 1u64 } else { i0_raw }
+            let i1 = if i0 + 1u64 < src_frames { i0 + 1u64 } else { src_frames - 1u64 }
+            let frac = if i0 == i1 { 0.0f64 } else { pos - base_f }
+            let (l0, r0) = read_frame_lr(src_raw, i0, src_fmt)
+            let (l1, r1) = read_frame_lr(src_raw, i1, src_fmt)
+            (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+        }
+        let dst_off = j * dst_align
+        if dst_fmt.channels == 1u16 {
+            let mono = if src_fmt.channels == 1u16 { l } else { 0.5f64 * (l + r) }
+            encode_sample_f64(mut out, dst_off, dst_fmt.kind, mono)
+        } else {
+            encode_sample_f64(mut out, dst_off, dst_fmt.kind, l)
+            encode_sample_f64(mut out, dst_off + dst_bps, dst_fmt.kind, r)
+        }
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Public `msacm32.dll` exports
+// ---------------------------------------------------------------------------
+
+/// `msacm32.dll!acmGetVersion` -> `0x0500_0000`.
+pub fn acm_get_version() -> u32 {
+    ACM_VERSION
+}
+
+/// `msacm32.dll!acmMetrics`.
+pub fn acm_metrics(
+    state: MediaExtraState,
+    hao: u64,
+    u_metric: u32,
+    p_metric: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_metric == 0u64 {
+        return MMSYSERR_INVALPARAM
+    }
+    if state.destroyed {
+        return MMSYSERR_NODRIVER
+    }
+    let val = match u_metric {
+        ACM_METRIC_COUNT_DRIVERS | ACM_METRIC_COUNT_CONVERTERS => {
+            if hao != 0u64 { return MMSYSERR_INVALHANDLE }
+            1u32
+        }
+        ACM_METRIC_COUNT_CODECS
+        | ACM_METRIC_COUNT_FILTERS
+        | ACM_METRIC_COUNT_DISABLED
+        | ACM_METRIC_COUNT_HARDWARE
+        | ACM_METRIC_COUNT_LOCAL_DRIVERS
+        | ACM_METRIC_COUNT_LOCAL_CODECS
+        | ACM_METRIC_COUNT_LOCAL_CONVERTERS
+        | ACM_METRIC_COUNT_LOCAL_FILTERS
+        | ACM_METRIC_COUNT_LOCAL_DISABLED => {
+            if hao != 0u64 { return MMSYSERR_INVALHANDLE }
+            0u32
+        }
+        ACM_METRIC_MAX_SIZE_FORMAT => {
+            if hao != 0u64 && !is_live_driver_id(state, hao) && !is_live_driver(state, hao) {
+                return MMSYSERR_INVALHANDLE
+            }
+            WAVEFORMATEX_SIZE.to_u32()
+        }
+        ACM_METRIC_MAX_SIZE_FILTER => {
+            if hao != 0u64 && !is_live_driver_id(state, hao) && !is_live_driver(state, hao) {
+                return MMSYSERR_INVALHANDLE
+            }
+            0u32
+        }
+        ACM_METRIC_DRIVER_SUPPORT => {
+            if !is_live_driver_id(state, hao) && !is_live_driver(state, hao) {
+                return MMSYSERR_INVALHANDLE
+            }
+            ACMDRIVERDETAILS_SUPPORTF_CONVERTER
+        }
+        ACM_METRIC_DRIVER_PRIORITY => {
+            if !is_live_driver_id(state, hao) {
+                return MMSYSERR_INVALHANDLE
+            }
+            1u32
+        }
+        _ => return MMSYSERR_NOTSUPPORTED
+    }
+    if !guest_write_u32(p_metric, val) {
+        return MMSYSERR_INVALPARAM
+    }
+    MMSYSERR_NOERROR
+}
+
+/// `msacm32.dll!acmDriverEnum`.
+/// Validates `fn_callback` and `fdw_enum`; returns honest `MMSYSERR_NOTSUPPORTED`
+/// because pure-Blood dispatch cannot invoke arbitrary guest x86-64 callbacks.
+/// Host callers can read `MediaExtraState.pcm_driver_id()` directly.
+pub fn acm_driver_enum(
+    state: MediaExtraState,
+    fn_callback: u64,
+    _dw_instance: u64,
+    fdw_enum: u32,
+) -> u32 {
+    let valid_mask = ACM_DRIVERENUMF_NOLOCAL | ACM_DRIVERENUMF_DISABLED
+    if (fdw_enum & (valid_mask ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return MMSYSERR_INVALFLAG
+    }
+    if fn_callback == 0u64 {
+        return MMSYSERR_INVALPARAM
+    }
+    if state.destroyed {
+        return MMSYSERR_NODRIVER
+    }
+    MMSYSERR_NOTSUPPORTED
+}
+
+priv fn acm_driver_details_impl(
+    state: MediaExtraState,
+    hadid: u64,
+    padd: u64,
+    fdw_details: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if fdw_details != 0u32 {
+        return MMSYSERR_INVALFLAG
+    }
+    if !is_live_driver_id(state, hadid) {
+        return MMSYSERR_INVALHANDLE
+    }
+    if padd == 0u64 {
+        return MMSYSERR_INVALPARAM
+    }
+    let .Some(req_cb) = guest_read_u32(padd) else { return MMSYSERR_INVALPARAM }
+    if req_cb < 4u32 {
+        return MMSYSERR_INVALPARAM
+    }
+    let full_size = if wide { ACMDRIVERDETAILSW_SIZE_X64 } else { ACMDRIVERDETAILSA_SIZE_X64 }
+    let copy_len = if req_cb < full_size { req_cb } else { full_size }
+    let buf = Vec.zeroed_u8(full_size.to_u64())
+    put_u32_le(mut buf, 0, copy_len)
+    put_u32_le(mut buf, 4, ACMDRIVERDETAILS_FCCTYPE_AUDIOCODEC)
+    put_u32_le(mut buf, 8, 0u32)
+    put_u16_le(mut buf, 12, 1u16)
+    put_u16_le(mut buf, 14, 0x0021u16)
+    put_u32_le(mut buf, 16, ACM_VERSION)
+    put_u32_le(mut buf, 20, ACM_VERSION)
+    put_u32_le(mut buf, 24, ACMDRIVERDETAILS_SUPPORTF_CONVERTER)
+    put_u32_le(mut buf, 28, 2u32) // PCM + IEEE float
+    put_u32_le(mut buf, 32, 0u32) // filter tags
+    if wide {
+        write_fixed_wstr(mut buf, 48, 32, "PCM Converter")
+        write_fixed_wstr(mut buf, 112, 128, "Builtin PCM Audio Converter")
+        write_fixed_wstr(mut buf, 368, 80, "Clean-room MIT/Apache-2.0")
+        write_fixed_wstr(mut buf, 784, 512, "PCM U8/I16/F32 channel and rate conversion")
+    } else {
+        write_fixed_cstr(mut buf, 48, 32, "PCM Converter")
+        write_fixed_cstr(mut buf, 80, 128, "Builtin PCM Audio Converter")
+        write_fixed_cstr(mut buf, 208, 80, "Clean-room MIT/Apache-2.0")
+        write_fixed_cstr(mut buf, 416, 512, "PCM U8/I16/F32 channel and rate conversion")
+    }
+    if !guest_write_exact(padd, buf.view_range(0, copy_len.to_u64())) {
+        return MMSYSERR_INVALPARAM
+    }
+    MMSYSERR_NOERROR
+}
+
+/// `msacm32.dll!acmDriverDetailsA`.
+pub fn acm_driver_details_a(
+    state: MediaExtraState,
+    hadid: u64,
+    padd: u64,
+    fdw_details: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    acm_driver_details_impl(state, hadid, padd, fdw_details, false)
+}
+
+/// `msacm32.dll!acmDriverDetailsW`.
+pub fn acm_driver_details_w(
+    state: MediaExtraState,
+    hadid: u64,
+    padd: u64,
+    fdw_details: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    acm_driver_details_impl(state, hadid, padd, fdw_details, true)
+}
+
+/// `msacm32.dll!acmDriverOpen`.
+pub fn acm_driver_open(
+    mut state: MediaExtraState,
+    phad: u64,
+    hadid: u64,
+    fdw_open: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if phad != 0u64 {
+        let _ = guest_write_u64(phad, 0u64)
+    }
+    if fdw_open != 0u32 {
+        return MMSYSERR_INVALFLAG
+    }
+    if phad == 0u64 {
+        return MMSYSERR_INVALPARAM
+    }
+    if !is_live_driver_id(state, hadid) {
+        return MMSYSERR_INVALHANDLE
+    }
+    let .Some(h) = insert_handle(mut state, .AcmDriver { open_streams: 0u32 }) else {
+        return MMSYSERR_NOMEM
+    }
+    if !guest_write_u64(phad, h) {
+        let _ = close_raw_handle(mut state, h)
+        return MMSYSERR_INVALPARAM
+    }
+    MMSYSERR_NOERROR
+}
+
+/// `msacm32.dll!acmDriverClose`.
+pub fn acm_driver_close(
+    mut state: MediaExtraState,
+    had: u64,
+    fdw_close: u32,
+) -> u32 {
+    if fdw_close != 0u32 {
+        return MMSYSERR_INVALFLAG
+    }
+    let .Some(raw) = untag_handle(had) else { return MMSYSERR_INVALHANDLE }
+    let status: u32 = match state.handles.get(raw) {
+        .Some(v) => match v {
+            .AcmDriver { open_streams } => if open_streams > 0u32 { MMSYSERR_HANDLEBUSY } else { MMSYSERR_NOERROR }
+            _ => MMSYSERR_INVALHANDLE
+        }
+        .None => MMSYSERR_INVALHANDLE
+    }
+    if status != MMSYSERR_NOERROR {
+        return status
+    }
+    let _ = close_raw_handle(mut state, had)
+    MMSYSERR_NOERROR
+}
+
+priv fn acm_format_tag_details_impl(
+    state: MediaExtraState,
+    had: u64,
+    paftd: u64,
+    fdw_details: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if (fdw_details & (ACM_FORMATTAGDETAILSF_QUERYMASK ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return MMSYSERR_INVALFLAG
+    }
+    if had != 0u64 && !is_live_driver(state, had) {
+        return MMSYSERR_INVALHANDLE
+    }
+    if paftd == 0u64 {
+        return MMSYSERR_INVALPARAM
+    }
+    let min_cb = if wide { ACMFORMATTAGDETAILSW_SIZE_X64 } else { ACMFORMATTAGDETAILSA_SIZE_X64 }
+    let .Some(cb) = guest_read_u32(paftd) else { return MMSYSERR_INVALPARAM }
+    if cb < min_cb || !checked_va_span(paftd, min_cb.to_u64()) {
+        return MMSYSERR_INVALPARAM
+    }
+    let .Some(req_idx) = guest_read_u32(paftd + 4u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(req_tag) = guest_read_u32(paftd + 8u64) else { return MMSYSERR_INVALPARAM }
+    let query = fdw_details & ACM_FORMATTAGDETAILSF_QUERYMASK
+    let chosen: u32 = match query {
+        ACM_FORMATTAGDETAILSF_INDEX => {
+            if req_idx > 1u32 { return MMSYSERR_INVALPARAM }
+            req_idx
+        }
+        ACM_FORMATTAGDETAILSF_FORMATTAG => {
+            if req_tag == WAVE_FORMAT_PCM.to_u32() {
+                0u32
+            } else if req_tag == WAVE_FORMAT_IEEE_FLOAT.to_u32() {
+                1u32
+            } else {
+                return ACMERR_NOTPOSSIBLE
+            }
+        }
+        ACM_FORMATTAGDETAILSF_LARGESTSIZE => {
+            if req_tag == 0u32 || req_tag == WAVE_FORMAT_PCM.to_u32() {
+                0u32
+            } else if req_tag == WAVE_FORMAT_IEEE_FLOAT.to_u32() {
+                1u32
+            } else {
+                return ACMERR_NOTPOSSIBLE
+            }
+        }
+        _ => return MMSYSERR_INVALFLAG
+    }
+    let (tag, std_count, label) = if chosen == 0u32 {
+        (WAVE_FORMAT_PCM.to_u32(), 4u32, "PCM")
+    } else {
+        (WAVE_FORMAT_IEEE_FLOAT.to_u32(), 2u32, "IEEE Float")
+    }
+    let buf = Vec.zeroed_u8(min_cb.to_u64())
+    put_u32_le(mut buf, 0, min_cb)
+    put_u32_le(mut buf, 4, chosen)
+    put_u32_le(mut buf, 8, tag)
+    put_u32_le(mut buf, 12, WAVEFORMATEX_SIZE.to_u32())
+    put_u32_le(mut buf, 16, ACMDRIVERDETAILS_SUPPORTF_CONVERTER)
+    put_u32_le(mut buf, 20, std_count)
+    if wide {
+        write_fixed_wstr(mut buf, 24, 48, label)
+    } else {
+        write_fixed_cstr(mut buf, 24, 48, label)
+    }
+    if !guest_write_exact(paftd, buf.view_of()) {
+        return MMSYSERR_INVALPARAM
+    }
+    MMSYSERR_NOERROR
+}
+
+/// `msacm32.dll!acmFormatTagDetailsA`.
+pub fn acm_format_tag_details_a(
+    state: MediaExtraState,
+    had: u64,
+    paftd: u64,
+    fdw_details: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    acm_format_tag_details_impl(state, had, paftd, fdw_details, false)
+}
+
+/// `msacm32.dll!acmFormatTagDetailsW`.
+pub fn acm_format_tag_details_w(
+    state: MediaExtraState,
+    had: u64,
+    paftd: u64,
+    fdw_details: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    acm_format_tag_details_impl(state, had, paftd, fdw_details, true)
+}
+
+priv fn acm_format_details_impl(
+    state: MediaExtraState,
+    had: u64,
+    pafd: u64,
+    fdw_details: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if (fdw_details & (ACM_FORMATDETAILSF_QUERYMASK ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return MMSYSERR_INVALFLAG
+    }
+    if had != 0u64 && !is_live_driver(state, had) {
+        return MMSYSERR_INVALHANDLE
+    }
+    if pafd == 0u64 {
+        return MMSYSERR_INVALPARAM
+    }
+    let min_cb = if wide { ACMFORMATDETAILSW_SIZE_X64 } else { ACMFORMATDETAILSA_SIZE_X64 }
+    let .Some(cb) = guest_read_u32(pafd) else { return MMSYSERR_INVALPARAM }
+    if cb < min_cb || !checked_va_span(pafd, min_cb.to_u64()) {
+        return MMSYSERR_INVALPARAM
+    }
+    let .Some(req_idx) = guest_read_u32(pafd + 4u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(req_tag) = guest_read_u32(pafd + 8u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(pwfx) = guest_read_u64(pafd + 16u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(cbwfx) = guest_read_u32(pafd + 24u64) else { return MMSYSERR_INVALPARAM }
+    if pwfx == 0u64 || cbwfx.to_u64() < WAVEFORMAT_MIN_SIZE {
+        return MMSYSERR_INVALPARAM
+    }
+    let query = fdw_details & ACM_FORMATDETAILSF_QUERYMASK
+    let fmt = match query {
+        ACM_FORMATDETAILSF_INDEX => {
+            let .Some(f) = standard_format_for(req_tag, req_idx) else { return MMSYSERR_INVALPARAM }
+            if !write_pcm_format(pwfx, cbwfx, f) {
+                return MMSYSERR_INVALPARAM
+            }
+            f
+        }
+        ACM_FORMATDETAILSF_FORMAT => {
+            let f = match (try read_pcm_format(pwfx)) {
+                .Ok(parsed) => parsed
+                .Err(e) => return e.raw
+            }
+            if req_tag != 0u32 && req_tag != format_tag_of(f).to_u32() {
+                return MMSYSERR_INVALPARAM
+            }
+            f
+        }
+        _ => return MMSYSERR_INVALFLAG
+    }
+    let desc = format_description(fmt)
+    let str_bytes: u64 = if wide { 256u64 } else { 128u64 }
+    let str_buf = Vec.zeroed_u8(str_bytes)
+    if wide {
+        write_fixed_wstr(mut str_buf, 0, 128, desc)
+    } else {
+        write_fixed_cstr(mut str_buf, 0, 128, desc)
+    }
+    let ok = guest_write_u32(pafd + 8u64, format_tag_of(fmt).to_u32())
+        && guest_write_u32(pafd + 12u64, ACMDRIVERDETAILS_SUPPORTF_CONVERTER)
+        && guest_write_exact(pafd + 28u64, str_buf.view_of())
+    if !ok {
+        return MMSYSERR_INVALPARAM
+    }
+    MMSYSERR_NOERROR
+}
+
+/// `msacm32.dll!acmFormatDetailsA`.
+pub fn acm_format_details_a(
+    state: MediaExtraState,
+    had: u64,
+    pafd: u64,
+    fdw_details: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    acm_format_details_impl(state, had, pafd, fdw_details, false)
+}
+
+/// `msacm32.dll!acmFormatDetailsW`.
+pub fn acm_format_details_w(
+    state: MediaExtraState,
+    had: u64,
+    pafd: u64,
+    fdw_details: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    acm_format_details_impl(state, had, pafd, fdw_details, true)
+}
+
+/// `msacm32.dll!acmFormatSuggest`.
+pub fn acm_format_suggest(
+    state: MediaExtraState,
+    had: u64,
+    pwfx_src: u64,
+    pwfx_dst: u64,
+    cbwfx_dst: u32,
+    fdw_suggest: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if (fdw_suggest & (ACM_FORMATSUGGESTF_TYPEMASK ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return MMSYSERR_INVALFLAG
+    }
+    if had != 0u64 && !is_live_driver(state, had) {
+        return MMSYSERR_INVALHANDLE
+    }
+    if pwfx_src == 0u64 || pwfx_dst == 0u64 || cbwfx_dst.to_u64() < WAVEFORMAT_MIN_SIZE {
+        return MMSYSERR_INVALPARAM
+    }
+    let src = match (try read_pcm_format(pwfx_src)) {
+        .Ok(parsed) => parsed
+        .Err(e) => return e.raw
+    }
+    let want_tag = (fdw_suggest & ACM_FORMATSUGGESTF_WFORMATTAG) != 0u32
+    let want_ch = (fdw_suggest & ACM_FORMATSUGGESTF_NCHANNELS) != 0u32
+    let want_rate = (fdw_suggest & ACM_FORMATSUGGESTF_NSAMPLESPERSEC) != 0u32
+    let want_bits = (fdw_suggest & ACM_FORMATSUGGESTF_WBITSPERSAMPLE) != 0u32
+
+    let dst_tag = if want_tag {
+        let .Some(t) = guest_read_u16(pwfx_dst + 0u64) else { return MMSYSERR_INVALPARAM }
+        t
+    } else {
+        format_tag_of(src)
+    }
+    let dst_ch = if want_ch {
+        let .Some(c) = guest_read_u16(pwfx_dst + 2u64) else { return MMSYSERR_INVALPARAM }
+        if c == 0u16 { return MMSYSERR_INVALPARAM }
+        if c > 2u16 { return ACMERR_NOTPOSSIBLE }
+        c
+    } else {
+        src.channels
+    }
+    let dst_rate = if want_rate {
+        let .Some(r) = guest_read_u32(pwfx_dst + 4u64) else { return MMSYSERR_INVALPARAM }
+        if r == 0u32 { return MMSYSERR_INVALPARAM }
+        if r > ACM_MAX_SAMPLE_RATE { return ACMERR_NOTPOSSIBLE }
+        r
+    } else {
+        src.sample_rate
+    }
+    let dst_kind: PcmSampleKind = if want_bits {
+        let .Some(b) = guest_read_u16(pwfx_dst + 14u64) else { return MMSYSERR_INVALPARAM }
+        if dst_tag == WAVE_FORMAT_PCM && b == 8u16 {
+            .U8
+        } else if dst_tag == WAVE_FORMAT_PCM && b == 16u16 {
+            .I16
+        } else if dst_tag == WAVE_FORMAT_IEEE_FLOAT && b == 32u16 {
+            .F32
+        } else {
+            return ACMERR_NOTPOSSIBLE
+        }
+    } else if dst_tag == WAVE_FORMAT_PCM {
+        match src.kind {
+            .U8 => .U8
+            .I16 | .F32 => .I16
+        }
+    } else if dst_tag == WAVE_FORMAT_IEEE_FLOAT {
+        .F32
+    } else {
+        return ACMERR_NOTPOSSIBLE
+    }
+    let dst = PcmFormat {
+        kind: dst_kind
+        channels: dst_ch
+        sample_rate: dst_rate
+        block_align: dst_ch * (bits_per_sample_of(dst_kind) / 8u16)
+    }
+    if !write_pcm_format(pwfx_dst, cbwfx_dst, dst) {
+        return MMSYSERR_INVALPARAM
+    }
+    MMSYSERR_NOERROR
+}
+
+/// `msacm32.dll!acmStreamOpen`.
+pub fn acm_stream_open(
+    mut state: MediaExtraState,
+    phas: u64,
+    had: u64,
+    pwfx_src: u64,
+    pwfx_dst: u64,
+    pwfltr: u64,
+    _dw_callback: u64,
+    _dw_instance: u64,
+    fdw_open: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let is_query = (fdw_open & ACM_STREAMOPENF_QUERY) != 0u32
+    if !is_query && phas != 0u64 {
+        let _ = guest_write_u64(phas, 0u64)
+    }
+    if (fdw_open & ACM_STREAMOPENF_ASYNC) != 0u32 || (fdw_open & 0x0007_0000u32) != 0u32 {
+        return MMSYSERR_NOTSUPPORTED
+    }
+    let allowed = ACM_STREAMOPENF_QUERY | ACM_STREAMOPENF_NONREALTIME
+    if (fdw_open & (allowed ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return MMSYSERR_INVALFLAG
+    }
+    if state.destroyed {
+        return MMSYSERR_NODRIVER
+    }
+    if had != 0u64 && !is_live_driver(state, had) {
+        return MMSYSERR_INVALHANDLE
+    }
+    if pwfltr != 0u64 {
+        return ACMERR_NOTPOSSIBLE
+    }
+    if pwfx_src == 0u64 || pwfx_dst == 0u64 {
+        return MMSYSERR_INVALPARAM
+    }
+    let src = match (try read_pcm_format(pwfx_src)) {
+        .Ok(parsed) => parsed
+        .Err(e) => return e.raw
+    }
+    let dst = match (try read_pcm_format(pwfx_dst)) {
+        .Ok(parsed) => parsed
+        .Err(e) => return e.raw
+    }
+    if is_query {
+        return MMSYSERR_NOERROR
+    }
+    if phas == 0u64 {
+        return MMSYSERR_INVALPARAM
+    }
+    let entry = AcmStreamEntry {
+        driver_handle: had
+        src
+        dst
+        prepared: Map.new()
+    }
+    let .Some(h) = insert_handle(mut state, .AcmStream(move entry)) else {
+        return MMSYSERR_NOMEM
+    }
+    if !guest_write_u64(phas, h) {
+        let _ = close_raw_handle(mut state, h)
+        return MMSYSERR_INVALPARAM
+    }
+    adjust_driver_stream_count(mut state, had, 1i32)
+    MMSYSERR_NOERROR
+}
+
+/// `msacm32.dll!acmStreamSize`.
+pub fn acm_stream_size(
+    state: MediaExtraState,
+    has: u64,
+    cb_input: u32,
+    pdw_output_bytes: u64,
+    fdw_size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if (fdw_size & (ACM_STREAMSIZEF_QUERYMASK ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return MMSYSERR_INVALFLAG
+    }
+    if pdw_output_bytes != 0u64 {
+        let _ = guest_write_u32(pdw_output_bytes, 0u32)
+    }
+    if pdw_output_bytes == 0u64 || cb_input == 0u32 {
+        return MMSYSERR_INVALPARAM
+    }
+    let .Some(raw) = untag_handle(has) else { return MMSYSERR_INVALHANDLE }
+    let (src_fmt, dst_fmt) = match state.handles.get(raw) {
+        .Some(v) => match v {
+            .AcmStream(s) => (s.src, s.dst)
+            _ => return MMSYSERR_INVALHANDLE
+        }
+        .None => return MMSYSERR_INVALHANDLE
+    }
+    let out_bytes: u64 = if fdw_size == ACM_STREAMSIZEF_SOURCE {
+        let src_frames = cb_input.to_u64() / src_fmt.block_align.to_u64()
+        if src_frames == 0u64 {
+            return ACMERR_NOTPOSSIBLE
+        }
+        let .Ok(num) = (try port_bytes.checked_mul_u64(src_frames, dst_fmt.sample_rate.to_u64())) else {
+            return ACMERR_NOTPOSSIBLE
+        }
+        let .Some(dst_frames) = ceil_div_u64(num, src_fmt.sample_rate.to_u64()) else {
+            return ACMERR_NOTPOSSIBLE
+        }
+        let .Ok(bytes) = (try port_bytes.checked_mul_u64(dst_frames, dst_fmt.block_align.to_u64())) else {
+            return ACMERR_NOTPOSSIBLE
+        }
+        bytes
+    } else if fdw_size == ACM_STREAMSIZEF_DESTINATION {
+        let dst_frames = cb_input.to_u64() / dst_fmt.block_align.to_u64()
+        if dst_frames == 0u64 {
+            return ACMERR_NOTPOSSIBLE
+        }
+        let .Ok(num) = (try port_bytes.checked_mul_u64(dst_frames, src_fmt.sample_rate.to_u64())) else {
+            return ACMERR_NOTPOSSIBLE
+        }
+        let src_frames = num / dst_fmt.sample_rate.to_u64()
+        if src_frames == 0u64 {
+            return ACMERR_NOTPOSSIBLE
+        }
+        let .Ok(bytes) = (try port_bytes.checked_mul_u64(src_frames, src_fmt.block_align.to_u64())) else {
+            return ACMERR_NOTPOSSIBLE
+        }
+        bytes
+    } else {
+        return MMSYSERR_INVALFLAG
+    }
+    if out_bytes > std.u32.MAX.to_u64() {
+        return ACMERR_NOTPOSSIBLE
+    }
+    if !guest_write_u32(pdw_output_bytes, out_bytes.to_u32()) {
+        return MMSYSERR_INVALPARAM
+    }
+    MMSYSERR_NOERROR
+}
+
+/// `msacm32.dll!acmStreamPrepareHeader`.
+pub fn acm_stream_prepare_header(
+    mut state: MediaExtraState,
+    has: u64,
+    pash: u64,
+    fdw_prepare: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if fdw_prepare != 0u32 {
+        return MMSYSERR_INVALFLAG
+    }
+    let .Some(raw) = untag_handle(has) else { return MMSYSERR_INVALHANDLE }
+    if pash == 0u64 || !checked_va_span(pash, ACMSTREAMHEADER_SIZE_X64.to_u64()) {
+        return MMSYSERR_INVALPARAM
+    }
+    let .Some(cb) = guest_read_u32(pash + ASH_OFF_CBSTRUCT) else { return MMSYSERR_INVALPARAM }
+    if cb < ACMSTREAMHEADER_SIZE_X64 {
+        return MMSYSERR_INVALPARAM
+    }
+    let .Some(status) = guest_read_u32(pash + ASH_OFF_FDWSTATUS) else { return MMSYSERR_INVALPARAM }
+    let .Some(pb_src) = guest_read_u64(pash + ASH_OFF_PBSRC) else { return MMSYSERR_INVALPARAM }
+    let .Some(cb_src) = guest_read_u32(pash + ASH_OFF_CBSRCLENGTH) else { return MMSYSERR_INVALPARAM }
+    let .Some(pb_dst) = guest_read_u64(pash + ASH_OFF_PBDST) else { return MMSYSERR_INVALPARAM }
+    let .Some(cb_dst) = guest_read_u32(pash + ASH_OFF_CBDSTLENGTH) else { return MMSYSERR_INVALPARAM }
+
+    if pb_src == 0u64 || pb_dst == 0u64 || cb_src == 0u32 || cb_dst == 0u32 {
+        return MMSYSERR_INVALPARAM
+    }
+    if cb_src > ACM_MAX_BUFFER_BYTES || cb_dst > ACM_MAX_BUFFER_BYTES {
+        return MMSYSERR_NOMEM
+    }
+    if !checked_va_span(pb_src, cb_src.to_u64()) || !checked_va_span(pb_dst, cb_dst.to_u64()) {
+        return MMSYSERR_INVALPARAM
+    }
+    let reg_res = state.handles.get_mut(raw, |mut entry| -> u32 {
+        let prev = std.mem.replace(mut entry, .ScriptCache)
+        match move prev {
+            .AcmStream(s) => {
+                let code = if s.prepared.lookup(pash).is_some() && (status & ACMSTREAMHEADER_STATUSF_PREPARED) != 0u32 {
+                    MMSYSERR_NOERROR
+                } else if (status & ACMSTREAMHEADER_STATUSF_PREPARED) != 0u32 {
+                    MMSYSERR_INVALPARAM
+                } else {
+                    s.prepared.insert(pash, (cb_src, cb_dst))
+                    MMSYSERR_NOERROR
+                }
+                entry = .AcmStream(move s)
+                code
+            }
+            other => {
+                entry = move other
+                MMSYSERR_INVALHANDLE
+            }
+        }
+    })
+    let rc = reg_res ?? MMSYSERR_INVALHANDLE
+    if rc != MMSYSERR_NOERROR {
+        return rc
+    }
+    let new_status = (status | ACMSTREAMHEADER_STATUSF_PREPARED) & (ACMSTREAMHEADER_STATUSF_DONE ^ 0xFFFF_FFFFu32)
+    if !guest_write_u32(pash + ASH_OFF_FDWSTATUS, new_status) {
+        return MMSYSERR_INVALPARAM
+    }
+    MMSYSERR_NOERROR
+}
+
+/// `msacm32.dll!acmStreamConvert`.
+pub fn acm_stream_convert(
+    state: MediaExtraState,
+    has: u64,
+    pash: u64,
+    fdw_convert: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let allowed = ACM_STREAMCONVERTF_BLOCKALIGN | ACM_STREAMCONVERTF_START | ACM_STREAMCONVERTF_END
+    if (fdw_convert & (allowed ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return MMSYSERR_INVALFLAG
+    }
+    let .Some(raw) = untag_handle(has) else { return MMSYSERR_INVALHANDLE }
+    if pash == 0u64 || !checked_va_span(pash, ACMSTREAMHEADER_SIZE_X64.to_u64()) {
+        return MMSYSERR_INVALPARAM
+    }
+    let .Some(cb) = guest_read_u32(pash + ASH_OFF_CBSTRUCT) else { return MMSYSERR_INVALPARAM }
+    if cb < ACMSTREAMHEADER_SIZE_X64 {
+        return MMSYSERR_INVALPARAM
+    }
+    let .Some(status) = guest_read_u32(pash + ASH_OFF_FDWSTATUS) else { return MMSYSERR_INVALPARAM }
+    let .Some(pb_src) = guest_read_u64(pash + ASH_OFF_PBSRC) else { return MMSYSERR_INVALPARAM }
+    let .Some(cb_src) = guest_read_u32(pash + ASH_OFF_CBSRCLENGTH) else { return MMSYSERR_INVALPARAM }
+    let .Some(pb_dst) = guest_read_u64(pash + ASH_OFF_PBDST) else { return MMSYSERR_INVALPARAM }
+    let .Some(cb_dst) = guest_read_u32(pash + ASH_OFF_CBDSTLENGTH) else { return MMSYSERR_INVALPARAM }
+
+    if (status & ACMSTREAMHEADER_STATUSF_PREPARED) == 0u32 {
+        return ACMERR_UNPREPARED
+    }
+    let (src_fmt, dst_fmt, prep_src, prep_dst) = match state.handles.get(raw) {
+        .Some(v) => match v {
+            .AcmStream(s) => match s.prepared.lookup(pash) {
+                .Some(lens) => (s.src, s.dst, lens.0, lens.1)
+                .None => return ACMERR_UNPREPARED
+            }
+            _ => return MMSYSERR_INVALHANDLE
+        }
+        .None => return MMSYSERR_INVALHANDLE
+    }
+    if pb_src == 0u64 || pb_dst == 0u64 || cb_src > prep_src || cb_dst > prep_dst {
+        return MMSYSERR_INVALPARAM
+    }
+    if cb_src > ACM_MAX_BUFFER_BYTES || cb_dst > ACM_MAX_BUFFER_BYTES {
+        return MMSYSERR_NOMEM
+    }
+    let src_align = src_fmt.block_align.to_u64()
+    let dst_align = dst_fmt.block_align.to_u64()
+    let src_frames = cb_src.to_u64() / src_align
+    let dst_cap_frames = cb_dst.to_u64() / dst_align
+    if src_frames == 0u64 || dst_cap_frames == 0u64 {
+        let _ = guest_write_u32(pash + ASH_OFF_CBSRCLENGTHUSED, 0u32)
+        let _ = guest_write_u32(pash + ASH_OFF_CBDSTLENGTHUSED, 0u32)
+        let _ = guest_write_u32(pash + ASH_OFF_FDWSTATUS, status | ACMSTREAMHEADER_STATUSF_DONE)
+        return MMSYSERR_NOERROR
+    }
+    let (used_src_frames, out_frames) = if src_fmt.sample_rate == dst_fmt.sample_rate {
+        let n = if src_frames < dst_cap_frames { src_frames } else { dst_cap_frames }
+        (n, n)
+    } else {
+        let .Ok(num) = (try port_bytes.checked_mul_u64(src_frames, dst_fmt.sample_rate.to_u64())) else {
+            return ACMERR_NOTPOSSIBLE
+        }
+        let .Some(want_out) = ceil_div_u64(num, src_fmt.sample_rate.to_u64()) else {
+            return ACMERR_NOTPOSSIBLE
+        }
+        if want_out <= dst_cap_frames {
+            (src_frames, want_out)
+        } else {
+            let .Ok(snum) = (try port_bytes.checked_mul_u64(dst_cap_frames, src_fmt.sample_rate.to_u64())) else {
+                return ACMERR_NOTPOSSIBLE
+            }
+            let est = snum / dst_fmt.sample_rate.to_u64()
+            let used = if est == 0u64 { 1u64 } else if est > src_frames { src_frames } else { est }
+            (used, dst_cap_frames)
+        }
+    }
+    let src_read_bytes = src_frames * src_align
+    let src_buf = Vec.zeroed_u8(src_read_bytes)
+    if !guest_read_exact(pb_src, mut src_buf.view_of_mut()) {
+        return MMSYSERR_INVALPARAM
+    }
+    let dst_buf = convert_pcm_bytes(src_buf.view_of(), src_frames, src_fmt, dst_fmt, out_frames)
+    if !guest_write_exact(pb_dst, dst_buf.view_of()) {
+        return MMSYSERR_INVALPARAM
+    }
+    let ok = guest_write_u32(pash + ASH_OFF_CBSRCLENGTHUSED, (used_src_frames * src_align).to_u32())
+        && guest_write_u32(pash + ASH_OFF_CBDSTLENGTHUSED, (out_frames * dst_align).to_u32())
+        && guest_write_u32(pash + ASH_OFF_FDWSTATUS, status | ACMSTREAMHEADER_STATUSF_DONE)
+    if !ok {
+        return MMSYSERR_INVALPARAM
+    }
+    MMSYSERR_NOERROR
+}
+
+/// `msacm32.dll!acmStreamReset`.
+pub fn acm_stream_reset(
+    state: MediaExtraState,
+    has: u64,
+    fdw_reset: u32,
+) -> u32 {
+    if fdw_reset != 0u32 {
+        return MMSYSERR_INVALFLAG
+    }
+    let .Some(raw) = untag_handle(has) else { return MMSYSERR_INVALHANDLE }
+    match state.handles.get(raw) {
+        .Some(v) => match v {
+            .AcmStream(_) => MMSYSERR_NOERROR
+            _ => MMSYSERR_INVALHANDLE
+        }
+        .None => MMSYSERR_INVALHANDLE
+    }
+}
+
+/// `msacm32.dll!acmStreamUnprepareHeader`.
+pub fn acm_stream_unprepare_header(
+    mut state: MediaExtraState,
+    has: u64,
+    pash: u64,
+    fdw_unprepare: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if fdw_unprepare != 0u32 {
+        return MMSYSERR_INVALFLAG
+    }
+    let .Some(raw) = untag_handle(has) else { return MMSYSERR_INVALHANDLE }
+    if pash == 0u64 || !checked_va_span(pash, ACMSTREAMHEADER_SIZE_X64.to_u64()) {
+        return MMSYSERR_INVALPARAM
+    }
+    let .Some(cb) = guest_read_u32(pash + ASH_OFF_CBSTRUCT) else { return MMSYSERR_INVALPARAM }
+    if cb < ACMSTREAMHEADER_SIZE_X64 {
+        return MMSYSERR_INVALPARAM
+    }
+    let .Some(status) = guest_read_u32(pash + ASH_OFF_FDWSTATUS) else { return MMSYSERR_INVALPARAM }
+    if (status & ACMSTREAMHEADER_STATUSF_PREPARED) == 0u32 {
+        return ACMERR_UNPREPARED
+    }
+    let rem_res = state.handles.get_mut(raw, |mut entry| -> u32 {
+        let prev = std.mem.replace(mut entry, .ScriptCache)
+        match move prev {
+            .AcmStream(s) => {
+                let code = if s.prepared.remove(pash).is_none() {
+                    ACMERR_UNPREPARED
+                } else {
+                    MMSYSERR_NOERROR
+                }
+                entry = .AcmStream(move s)
+                code
+            }
+            other => {
+                entry = move other
+                MMSYSERR_INVALHANDLE
+            }
+        }
+    })
+    let rc = rem_res ?? MMSYSERR_INVALHANDLE
+    if rc != MMSYSERR_NOERROR {
+        return rc
+    }
+    let clear_mask = (ACMSTREAMHEADER_STATUSF_PREPARED | ACMSTREAMHEADER_STATUSF_INQUEUE) ^ 0xFFFF_FFFFu32
+    if !guest_write_u32(pash + ASH_OFF_FDWSTATUS, status & clear_mask) {
+        return MMSYSERR_INVALPARAM
+    }
+    MMSYSERR_NOERROR
+}
+
+/// `msacm32.dll!acmStreamClose`.
+pub fn acm_stream_close(
+    mut state: MediaExtraState,
+    has: u64,
+    fdw_close: u32,
+) -> u32 {
+    if fdw_close != 0u32 {
+        return MMSYSERR_INVALFLAG
+    }
+    let .Some(raw) = untag_handle(has) else { return MMSYSERR_INVALHANDLE }
+    let is_stream = match state.handles.get(raw) {
+        .Some(v) => match v {
+            .AcmStream(_) => true
+            _ => false
+        }
+        .None => false
+    }
+    if !is_stream {
+        return MMSYSERR_INVALHANDLE
+    }
+    if close_raw_handle(mut state, has) is .Some(closed) {
+        if move closed is .AcmStream(entry) {
+            adjust_driver_stream_count(mut state, entry.driver_handle, -1i32)
+        }
+    }
+    MMSYSERR_NOERROR
+}

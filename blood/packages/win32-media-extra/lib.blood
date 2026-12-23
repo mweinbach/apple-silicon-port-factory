@@ -1,0 +1,742 @@
+/// Clean-room MIT/Apache-2.0 core state, ABI constants, tagged generational
+/// handle table (`'7'` = `0x37 << 56`), lazy `GuestHeap` management, WinRT
+/// `HSTRING` helpers, and unaligned-safe guest-memory accessors for
+/// `win32_media_extra`.
+///
+/// Covers ten Windows DLLs from public Microsoft Learn specifications and
+/// RFC 3492: `normaliz.dll`, `msacm32.dll`, `usp10.dll`, `wintypes.dll`,
+/// `xapofx1_5.dll`, `gameinput.dll`, `xmllite.dll`, `msxml6.dll`,
+/// `riched20.dll`, and `mscoree.dll`.
+///
+/// All mutable state resides inside an owned `MediaExtraState` value (zero
+/// process globals, zero new TLS slots; Win32 `LastError` reuses
+/// `win32_rt_base.tls_set_last_error`, fast TLS slot `3`). Every subsystem
+/// handle (`HACMDRIVERID`, `HACMDRIVER`, `HACMSTREAM`, `SCRIPT_CACHE`, and
+/// `SCRIPT_STRING_ANALYSIS`) wraps a generational `win32_rt_base.HandleTable`
+/// handle with top byte `0x37` (`'7'`), keeping it disjoint from kernel handles
+/// (`0x00`, so `CloseHandle` rejects it) and all other subsystem handle tags.
+namespace win32_media_extra
+
+/// Package ABI contract version for `win32_media_extra`.
+pub const ABI_VERSION: u32 = 1
+
+/// Base synthetic `FnPtr` token (non-user canonical high VA tagged `"MEX"`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4D45_5800_0000
+
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Total distinct DLL exports registered across all 10 DLLs.
+pub const EXPORT_COUNT: u64 = 82
+
+/// Exclusive upper bound of the default dispatch token range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Maximum UTF-16 code units scanned when reading a NUL-terminated wide string.
+pub const MAX_GUEST_WSTR_UNITS: u64 = 32_768
+
+// ---------------------------------------------------------------------------
+// Disjoint subsystem handle tag (`'7'` = `0x37 << 56`)
+// ---------------------------------------------------------------------------
+
+/// Mask selecting the 8-bit subsystem tag in bits `56..63`.
+pub const HANDLE_TAG_MASK: u64 = 0xFF00_0000_0000_0000
+/// Mask selecting the underlying 56-bit `win32_rt_base.HandleTable` payload.
+pub const HANDLE_PAYLOAD_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF
+/// Raw top-byte tag value (ASCII `'7'`).
+pub const MEDIA_EXTRA_HANDLE_TAG_BYTE: u8 = 0x37
+/// Shifted top-byte tag (`0x37 << 56`) carried by all handles of this package.
+pub const MEDIA_EXTRA_HANDLE_TAG: u64 = 0x3700_0000_0000_0000
+
+// ---------------------------------------------------------------------------
+// Shared Win32 booleans, error codes, and HRESULTs (`winerror.h` / SDK)
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_INVALID_FUNCTION: u32 = win32_abi_core.ERROR_INVALID_FUNCTION
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_INVALID_NAME: u32 = win32_abi_core.ERROR_INVALID_NAME
+pub const ERROR_INVALID_FLAGS: u32 = win32_abi_core.ERROR_INVALID_FLAGS
+pub const ERROR_NO_UNICODE_TRANSLATION: u32 = win32_abi_core.ERROR_NO_UNICODE_TRANSLATION
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const E_HANDLE: i32 = win32_abi_core.E_HANDLE
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+pub const REGDB_E_CLASSNOTREG: i32 = win32_abi_core.REGDB_E_CLASSNOTREG
+
+/// `RO_E_METADATA_NAME_NOT_FOUND` (`0x8000_000F`).
+pub const RO_E_METADATA_NAME_NOT_FOUND: i32 = -0x7FFF_FFF1
+/// `RO_E_METADATA_INVALID_TYPE_FORMAT` (`0x8000_0011`).
+pub const RO_E_METADATA_INVALID_TYPE_FORMAT: i32 = -0x7FFF_FFEF
+/// `USP_E_SCRIPT_NOT_IN_FONT` (`0x8004_0200`).
+pub const USP_E_SCRIPT_NOT_IN_FONT: i32 = -0x7FFB_FE00
+/// `STRSAFE_E_INSUFFICIENT_BUFFER` (`0x8007_007A`).
+pub const STRSAFE_E_INSUFFICIENT_BUFFER: i32 = -0x7FF8_FF86
+/// `CORSEC_E_CRYPTO` (`0x8013_1430`).
+pub const CORSEC_E_CRYPTO: i32 = -0x7FEC_EBD0
+/// `CLR_E_SHIM_RUNTIMELOAD` (`0x8013_1700`).
+pub const CLR_E_SHIM_RUNTIMELOAD: i32 = -0x7FEC_E900
+
+// ---------------------------------------------------------------------------
+// Win64 `HSTRING` header layout (24-byte `HSTRING_HEADER`)
+// ---------------------------------------------------------------------------
+
+/// Byte size of `HSTRING_HEADER` on Win64 (`flags`, `length`, pad, `buffer`).
+pub const HSTRING_HEADER_SIZE_X64: u64 = 24
+/// Flag bit marking a caller-owned fast-pass `HSTRING` reference.
+pub const HSTRING_REFERENCE_FLAG: u32 = 1u32
+priv const HSTRING_HEADER_OFF_FLAGS: u64 = 0
+priv const HSTRING_HEADER_OFF_LENGTH: u64 = 4
+priv const HSTRING_HEADER_OFF_BUFFER: u64 = 16
+priv const HSTRING_HEAP_OFF_REFCOUNT: u64 = 24
+priv const HSTRING_HEAP_OFF_INLINE_DATA: u64 = 28
+
+// ---------------------------------------------------------------------------
+// Internal handle payload variants (all stored under tag `'7'`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum PcmSampleKind {
+    U8
+    I16
+    F32
+}
+
+@derive(Copy, Eq, Show)
+priv struct PcmFormat {
+    kind: PcmSampleKind
+    channels: u16
+    sample_rate: u32
+    block_align: u16
+}
+
+priv struct AcmStreamEntry {
+    driver_handle: u64
+    src: PcmFormat
+    dst: PcmFormat
+    prepared: Map<u64, (u32, u32)>
+}
+
+priv struct ScriptStringEntry {
+    meta_va: u64
+    char_count: i32
+    widths: Vec<i32>
+}
+
+priv enum MediaHandle {
+    PcmDriverId
+    AcmDriver { open_streams: u32 }
+    AcmStream(AcmStreamEntry)
+    ScriptCache
+    ScriptString(ScriptStringEntry)
+}
+
+// ---------------------------------------------------------------------------
+// Owned aggregate state
+// ---------------------------------------------------------------------------
+
+/// Owned, global-free runtime state for `win32_media_extra`.
+///
+/// The backing `GuestHeap` (used for `ScriptGetProperties`,
+/// `ScriptStringAnalyse` metadata blocks, and `RoParseTypeName` output
+/// allocations) is created lazily on first use. Always invoke
+/// `MediaExtraState.destroy()` before dropping a state that performed guest
+/// allocations.
+pub struct MediaExtraState {
+    priv destroyed: bool
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv guest_allocs: Set<u64>
+    priv hstrings: Set<u64>
+    priv handles: win32_rt_base.HandleTable<MediaHandle>
+    priv pcm_driver_id: u64
+    priv script_props_va: u64
+    priv strong_name_error: i32
+    priv cor_exit_code: Option<i32>
+}
+
+/// Create a fresh `MediaExtraState` (pure; guest mappings are allocated lazily).
+pub fn MediaExtraState.new() -> MediaExtraState {
+    let tbl: win32_rt_base.HandleTable<MediaHandle> = win32_rt_base.HandleTable.new()
+    let drv_raw = match (try tbl.insert(.Other, .PcmDriverId)) {
+        .Ok(h) => h
+        .Err(_) => 0u64
+    }
+    let drv_id = if drv_raw == 0u64 { 0u64 } else { tag_handle(drv_raw) }
+    MediaExtraState {
+        destroyed: false
+        heap: .None
+        guest_allocs: Set.new()
+        hstrings: Set.new()
+        handles: move tbl
+        pcm_driver_id: drv_id
+        script_props_va: 0u64
+        strong_name_error: CORSEC_E_CRYPTO
+        cor_exit_code: .None
+    }
+}
+
+/// Return `true` after `MediaExtraState.destroy()` has run.
+pub fn MediaExtraState.is_destroyed(state: MediaExtraState) -> bool {
+    state.destroyed
+}
+
+/// Return `true` iff the lazy `GuestHeap` is currently initialized.
+pub fn MediaExtraState.has_heap(state: MediaExtraState) -> bool {
+    state.heap.is_some()
+}
+
+/// Return the number of currently live `'7'`-tagged subsystem handles (including
+/// the built-in PCM `HACMDRIVERID` while `state` is alive).
+pub fn MediaExtraState.live_handle_count(state: MediaExtraState) -> u64 {
+    state.handles.handle_count()
+}
+
+/// Return the number of live tracked guest-heap allocations (e.g. `RoParseTypeName`
+/// arrays, heap `HSTRING`s, and `ScriptStringAnalyse` metadata blocks).
+pub fn MediaExtraState.live_guest_alloc_count(state: MediaExtraState) -> u64 {
+    state.guest_allocs.len()
+}
+
+/// Return the `'7'`-tagged `HACMDRIVERID` of the built-in PCM converter driver,
+/// or `0` after `destroy()`.
+pub fn MediaExtraState.pcm_driver_id(state: MediaExtraState) -> u64 {
+    state.pcm_driver_id
+}
+
+/// Return the exit code most recently passed to `CorExitProcess`, if any.
+pub fn MediaExtraState.last_cor_exit_code(state: MediaExtraState) -> Option<i32> {
+    state.cor_exit_code
+}
+
+/// Unmap the lazy `GuestHeap`, invalidate all `'7'`-tagged handles, and clear
+/// all tracked allocations. Idempotent.
+pub fn MediaExtraState.destroy(mut state: MediaExtraState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.guest_allocs.clear()
+    state.hstrings.clear()
+    state.handles = win32_rt_base.HandleTable.new()
+    state.pcm_driver_id = 0u64
+    state.script_props_va = 0u64
+    state.strong_name_error = CORSEC_E_CRYPTO
+    state.cor_exit_code = .None
+    let prev = std.mem.replace(mut state.heap, .None)
+    if move prev is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tagged handle helpers (`'7'` = `0x37 << 56`)
+// ---------------------------------------------------------------------------
+
+priv fn tag_handle(raw: u64) -> u64 {
+    MEDIA_EXTRA_HANDLE_TAG | (raw & HANDLE_PAYLOAD_MASK)
+}
+
+priv fn untag_handle(h: u64) -> Option<u64> {
+    if (h & HANDLE_TAG_MASK) != MEDIA_EXTRA_HANDLE_TAG {
+        return .None
+    }
+    let payload = h & HANDLE_PAYLOAD_MASK
+    if !win32_rt_base.is_valid_handle_bits(payload) {
+        return .None
+    }
+    .Some(payload)
+}
+
+/// Return `true` iff `h` carries top-byte tag `'7'` and valid payload bits.
+pub fn is_media_extra_handle(h: u64) -> bool {
+    untag_handle(h).is_some()
+}
+
+priv fn insert_handle(mut state: MediaExtraState, move entry: MediaHandle) -> Option<u64> {
+    if state.destroyed {
+        return .None
+    }
+    let .Ok(raw) = (try state.handles.insert(.Other, move entry)) else { return .None }
+    .Some(tag_handle(raw))
+}
+
+priv fn close_raw_handle(mut state: MediaExtraState, h: u64) -> Option<MediaHandle> {
+    if state.destroyed {
+        return .None
+    }
+    let .Some(raw) = untag_handle(h) else { return .None }
+    match (try state.handles.close(raw)) {
+        .Ok(outcome) => match move outcome {
+            .Destroyed { value, .. } => .Some(move value)
+            .Released { .. } => .None
+        }
+        .Err(_) => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lazy `GuestHeap` helpers (zero-initialized, tracked)
+// ---------------------------------------------------------------------------
+
+priv fn heap_alloc_zeroed(
+    mut state: MediaExtraState,
+    size: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return .None
+    }
+    let prev = std.mem.replace(mut state.heap, .None)
+    let h = match move prev {
+        .Some(existing) => move existing
+        .None => match (try win32_rt_base.GuestHeap.create(0, 0, 0)) {
+            .Ok(fresh) => move fresh
+            .Err(_) => return .None
+        }
+    }
+    let res = (try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, size)).ok()
+    state.heap = .Some(move h)
+    if res is .Some(ptr) {
+        let _ = state.guest_allocs.insert(ptr)
+    }
+    res
+}
+
+priv fn heap_free_tracked(
+    mut state: MediaExtraState,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 {
+        return true
+    }
+    if state.destroyed || !state.guest_allocs.contains(ptr) {
+        return false
+    }
+    let prev = std.mem.replace(mut state.heap, .None)
+    let .Some(h) = move prev else { return false }
+    let ok = (try h.free(ptr)).is_ok()
+    state.heap = .Some(move h)
+    if ok {
+        let _ = state.guest_allocs.remove(ptr)
+    }
+    ok
+}
+
+/// Free a tracked task-memory buffer allocated by `RoParseTypeName`.
+/// Returns `true` when `ptr` is `0` or was a live tracked allocation.
+pub fn free_task_mem(
+    mut state: MediaExtraState,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    heap_free_tracked(mut state, ptr)
+}
+
+// ---------------------------------------------------------------------------
+// Win64 `HSTRING` helpers (for `wintypes.dll` callers)
+// ---------------------------------------------------------------------------
+
+/// Allocate a heap-backed Win64 `HSTRING` from UTF-16 code units `units`
+/// (excluding NUL). The inline buffer is NUL-terminated.
+priv fn create_hstring_from_units(
+    mut state: MediaExtraState,
+    units: [u16],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || units.len() > MAX_GUEST_WSTR_UNITS {
+        return .None
+    }
+    if units.len() == 0u64 {
+        return .Some(0u64)
+    }
+    let .Ok(data_bytes) = (try port_bytes.checked_mul_u64(units.len() + 1u64, 2u64)) else {
+        return .None
+    }
+    let .Ok(total) = (try port_bytes.checked_add_u64(HSTRING_HEAP_OFF_INLINE_DATA, data_bytes)) else {
+        return .None
+    }
+    let .Some(va) = heap_alloc_zeroed(mut state, total) else { return .None }
+    let buf_va = va + HSTRING_HEAP_OFF_INLINE_DATA
+    let ok = guest_write_u32(va + HSTRING_HEADER_OFF_FLAGS, 0u32)
+        && guest_write_u32(va + HSTRING_HEADER_OFF_LENGTH, low_u32(units.len()))
+        && guest_write_u64(va + HSTRING_HEADER_OFF_BUFFER, buf_va)
+        && guest_write_u32(va + HSTRING_HEAP_OFF_REFCOUNT, 1u32)
+    if !ok {
+        let _ = heap_free_tracked(mut state, va)
+        return .None
+    }
+    let raw = std.bytes.Bytes.with_capacity(data_bytes)
+    for i in 0u64..units.len() {
+        raw.push_u16_le(units[i])
+    }
+    raw.push_u16_le(0u16)
+    if !guest_write_exact(buf_va, raw.view_of()) {
+        let _ = heap_free_tracked(mut state, va)
+        return .None
+    }
+    let _ = state.hstrings.insert(va)
+    .Some(va)
+}
+
+/// Allocate a heap-backed Win64 `HSTRING` initialized from `text` (`0` for `""`).
+pub fn create_hstring(
+    mut state: MediaExtraState,
+    text: str,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    create_hstring_from_units(mut state, units.view_of())
+}
+
+/// Release a heap-backed `HSTRING` allocated by `create_hstring` or `RoParseTypeName`.
+/// Returns `true` for `0` or a live tracked `HSTRING`, `false` for stale/unknown.
+pub fn delete_hstring(
+    mut state: MediaExtraState,
+    h: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 {
+        return true
+    }
+    if state.destroyed || !state.hstrings.contains(h) {
+        return false
+    }
+    let _ = guest_zero(h, HSTRING_HEAP_OFF_INLINE_DATA)
+    if !heap_free_tracked(mut state, h) {
+        return false
+    }
+    let _ = state.hstrings.remove(h)
+    true
+}
+
+/// Read the raw UTF-16 code units of a Win64 `HSTRING` (either heap-allocated
+/// or a caller-supplied 24-byte `HSTRING_HEADER` fast-pass reference).
+pub fn read_hstring_units(h: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 {
+        return .Some(Vec.new())
+    }
+    if !checked_va_span(h, HSTRING_HEADER_SIZE_X64) {
+        return .None
+    }
+    let .Some(len_u32) = guest_read_u32(h + HSTRING_HEADER_OFF_LENGTH) else { return .None }
+    let .Some(buf_va) = guest_read_u64(h + HSTRING_HEADER_OFF_BUFFER) else { return .None }
+    let len = len_u32.to_u64()
+    if len == 0u64 {
+        return .Some(Vec.new())
+    }
+    if len > MAX_GUEST_WSTR_UNITS || buf_va == 0u64 {
+        return .None
+    }
+    guest_read_u16_vec(buf_va, len)
+}
+
+/// Read a Win64 `HSTRING` decoded strictly as UTF-8.
+pub fn read_hstring(h: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    let .Some(units) = read_hstring_units(h) else { return .None }
+    let raw = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() {
+        raw.push_u16_le(units[i])
+    }
+    (try win32_rt_base.utf16le_to_utf8(raw.view_of())).ok()
+}
+
+// ---------------------------------------------------------------------------
+// Scalar, TLS LastError, and unaligned-safe guest-memory helpers (`align 1`)
+// ---------------------------------------------------------------------------
+
+/// Truncate a `u64` to its low 32 bits.
+pub fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Truncate a `u64` to its low 16 bits.
+pub fn low_u16(v: u64) -> u16 {
+    (v & 0xFFFFu64).to_u16()
+}
+
+/// Truncate a `u64` to its low 8 bits.
+pub fn low_u8(v: u64) -> u8 {
+    (v & 0xFFu64).to_u8()
+}
+
+/// Record a Win32 error code into `win32_rt_base`'s `TLS_SLOT_LAST_ERROR` (slot `3`).
+pub fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+/// Read the calling thread's Win32 error code from `TLS_SLOT_LAST_ERROR` (slot `3`).
+pub fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+/// Return `true` iff `[base, base + len)` is non-null (when `len > 0`) and does not wrap `u64`.
+pub fn checked_va_span(base: u64, len: u64) -> bool {
+    if len == 0u64 {
+        return true
+    }
+    if base == 0u64 {
+        return false
+    }
+    (try port_bytes.checked_add_u64(base, len - 1u64)).is_ok()
+}
+
+/// Read `dst.len()` bytes from unaligned raw guest address `va`.
+pub fn guest_read_exact(va: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if dst.len() == 0u64 {
+        return true
+    }
+    if !checked_va_span(va, dst.len()) {
+        return false
+    }
+    (try port_guest_mem.read_into(va, mut dst)).is_ok()
+}
+
+/// Write `src` to unaligned raw guest address `va`.
+pub fn guest_write_exact(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if src.len() == 0u64 {
+        return true
+    }
+    if !checked_va_span(va, src.len()) {
+        return false
+    }
+    (try port_guest_mem.write_from(va, src)).is_ok()
+}
+
+/// Zero `len` bytes starting at unaligned raw guest address `va`.
+pub fn guest_zero(va: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 {
+        return true
+    }
+    if !checked_va_span(va, len) {
+        return false
+    }
+    (try port_guest_mem.zero(va, len)).is_ok()
+}
+
+/// Write a single byte to raw guest address `va`.
+pub fn guest_write_u8(va: u64, value: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 {
+        return false
+    }
+    (try port_guest_mem.wr_u8(va, value)).is_ok()
+}
+
+/// Read a single byte from raw guest address `va`.
+pub fn guest_read_u8(va: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 {
+        return .None
+    }
+    (try port_guest_mem.rd_u8(va)).ok()
+}
+
+/// Read a little-endian `u16` from unaligned raw guest address `va`.
+pub fn guest_read_u16(va: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 2] = [0u8; 2]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    .Some(std.bytes.load_u16_le(buf, 0))
+}
+
+/// Write a little-endian `u16` to unaligned raw guest address `va`.
+pub fn guest_write_u16(va: u64, value: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 2] = [0u8; 2]
+    std.bytes.store_u16_le_slice(mut buf, 0, value)
+    guest_write_exact(va, buf)
+}
+
+/// Read a little-endian `u32` from unaligned raw guest address `va`.
+pub fn guest_read_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 4] = [0u8; 4]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    .Some(std.bytes.load_u32_le(buf, 0))
+}
+
+/// Write a little-endian `u32` to unaligned raw guest address `va`.
+pub fn guest_write_u32(va: u64, value: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut buf, 0, value)
+    guest_write_exact(va, buf)
+}
+
+/// Read a little-endian `u64` from unaligned raw guest address `va`.
+pub fn guest_read_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 8] = [0u8; 8]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    .Some(std.bytes.load_u64_le(buf, 0))
+}
+
+/// Write a little-endian `u64` to unaligned raw guest address `va`.
+pub fn guest_write_u64(va: u64, value: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut buf, 0, value)
+    guest_write_exact(va, buf)
+}
+
+/// Read a 16-byte Windows mixed-endian `GUID` from unaligned guest address `va`.
+pub fn guest_read_guid(va: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 16] = [0u8; 16]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    .Some(port_bytes.Guid.from_le_bytes(buf))
+}
+
+/// Read `count` little-endian `u16` values from unaligned guest address `va`.
+priv fn guest_read_u16_vec(
+    va: u64,
+    count: u64,
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys } {
+    if count == 0u64 {
+        return .Some(Vec.new())
+    }
+    let .Ok(byte_len) = (try port_bytes.checked_mul_u64(count, 2u64)) else { return .None }
+    let raw = Vec.zeroed_u8(byte_len)
+    if !guest_read_exact(va, mut raw.view_of_mut()) {
+        return .None
+    }
+    let out: Vec<u16> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        out.push(std.bytes.load_u16_le(raw.view_of(), i * 2u64))
+    }
+    .Some(move out)
+}
+
+/// Write `units` as little-endian `u16` values to unaligned guest address `va`.
+priv fn guest_write_u16_slice(
+    va: u64,
+    units: [u16],
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if units.len() == 0u64 {
+        return true
+    }
+    let .Ok(byte_len) = (try port_bytes.checked_mul_u64(units.len(), 2u64)) else { return false }
+    let raw = std.bytes.Bytes.with_capacity(byte_len)
+    for i in 0u64..units.len() {
+        raw.push_u16_le(units[i])
+    }
+    guest_write_exact(va, raw.view_of())
+}
+
+/// Read either `count` UTF-16LE code units (`count >= 0`) or a NUL-terminated
+/// UTF-16LE string (`count == -1`, capped at `max_units`), returning
+/// `(units_without_nul, include_nul)` or a Win32 error code.
+priv fn read_counted_or_nul_u16(
+    va: u64,
+    count: i32,
+    max_units: u64,
+) -> (Vec<u16>, bool) needs { port_guest_mem.GuestMemSys } fails { win32_abi_core.Win32Error } {
+    if va == 0u64 || count < -1i32 {
+        fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_PARAMETER)
+    }
+    if count == -1i32 {
+        let out: Vec<u16> = Vec.new()
+        for i in 0u64..max_units {
+            let .Ok(off) = (try port_bytes.checked_mul_u64(i, 2u64)) else {
+                fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_PARAMETER)
+            }
+            let .Ok(addr) = (try port_bytes.checked_add_u64(va, off)) else {
+                fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_PARAMETER)
+            }
+            let .Some(unit) = guest_read_u16(addr) else {
+                fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_PARAMETER)
+            }
+            if unit == 0u16 {
+                return (move out, true)
+            }
+            out.push(unit)
+        }
+        fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_DATA)
+    }
+    let n = count.cast_unsigned().to_u64()
+    if n > max_units {
+        fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(units) = guest_read_u16_vec(va, n) else {
+        fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_PARAMETER)
+    }
+    (move units, false)
+}
+
+/// Convert raw `u16` two's-complement bits to signed `i16`.
+priv fn u16_to_i16(u: u16) -> i16 {
+    if u >= 0x8000u16 {
+        (u.to_i32() - 65536i32).to_i16()
+    } else {
+        u.to_i16()
+    }
+}
+
+/// Convert signed `i16` to raw `u16` two's-complement bits.
+priv fn i16_to_u16(s: i16) -> u16 {
+    (s.to_i32().cast_unsigned() & 0xFFFFu32).to_u16()
+}
+
+/// Store a little-endian `u16` into `buf` at `offset`.
+priv fn put_u16_le(mut buf: Vec<u8>, offset: u64, value: u16) {
+    buf[offset] = (value & 0xFFu16).to_u8()
+    buf[offset + 1u64] = ((value >> 8) & 0xFFu16).to_u8()
+}
+
+/// Store a little-endian `u32` into `buf` at `offset`.
+priv fn put_u32_le(mut buf: Vec<u8>, offset: u64, value: u32) {
+    buf[offset] = (value & 0xFFu32).to_u8()
+    buf[offset + 1u64] = ((value >> 8) & 0xFFu32).to_u8()
+    buf[offset + 2u64] = ((value >> 16) & 0xFFu32).to_u8()
+    buf[offset + 3u64] = ((value >> 24) & 0xFFu32).to_u8()
+}
+
+/// Encode `text` as a NUL-terminated UTF-8 byte sequence inside a fixed
+/// `cap`-byte region of `buf` (truncating on a valid UTF-8 boundary when needed).
+priv fn write_fixed_cstr(mut buf: Vec<u8>, offset: u64, cap: u64, text: str) {
+    if cap == 0u64 || offset + cap > buf.len() {
+        return
+    }
+    for i in 0u64..cap {
+        buf[offset + i] = 0u8
+    }
+    let max_payload = cap - 1u64
+    let cut = if text.len() <= max_payload { text.len() } else { text.floor_char_boundary(max_payload) }
+    for i in 0u64..cut {
+        buf[offset + i] = text.byte(i)
+    }
+}
+
+/// Encode `text` as a NUL-terminated UTF-16LE sequence inside a fixed
+/// `cap_units * 2` byte region of `buf` (without splitting a surrogate pair).
+priv fn write_fixed_wstr(mut buf: Vec<u8>, offset: u64, cap_units: u64, text: str) {
+    let total_bytes = cap_units * 2u64
+    if cap_units == 0u64 || offset + total_bytes > buf.len() {
+        return
+    }
+    for i in 0u64..total_bytes {
+        buf[offset + i] = 0u8
+    }
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    let max_payload = cap_units - 1u64
+    let take = if units.len() <= max_payload { units.len() } else { max_payload }
+    if take > 0u64 && take < units.len() {
+        let last = units[take - 1u64]
+        if last >= 0xD800u16 && last <= 0xDBFFu16 {
+            take -= 1u64
+        }
+    }
+    for i in 0u64..take {
+        put_u16_le(mut buf, offset + i * 2u64, units[i])
+    }
+}

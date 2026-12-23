@@ -1,0 +1,1186 @@
+/// Clean-room MIT/Apache-2.0 implementation of `normaliz.dll` (`winnls.h`):
+/// - `IdnToAscii`
+/// - `IdnToUnicode`
+/// - `IdnToNameprepUnicode`
+/// - `NormalizeString`
+/// - `IsNormalizedString`
+///
+/// Implements overflow-checked RFC 3492 Bootstring/Punycode encoding and
+/// decoding, IDNA label splitting (`'.'`, `U+3002`, `U+FF0E`, `U+FF61`), ASCII
+/// and Latin-1 case folding, label-length enforcement (`1..=63` octets), DNS
+/// total-length cap (`<= 255`), `IDN_USE_STD3_ASCII_RULES`, and strict `xn--`
+/// prefix plus canonical round-trip validation.
+///
+/// Normalization (`NormalizeString` / `IsNormalizedString`) coverage:
+/// - Pure ASCII (`U+0000..=U+007F`): exact pass-through for NFC/NFD/NFKC/NFKD.
+/// - Latin-1 Supplement (`U+0080..=U+00FF`): complete 53-entry canonical
+///   decomposition/composition table for NFC/NFD (and for NFKC/NFKD excluding
+///   the 14 compatibility characters `0xA0, 0xA8, 0xAA, 0xAF, 0xB2..=0xB5,
+///   0xB8..=0xBA, 0xBC..=0xBE`, which return `ERROR_NOT_SUPPORTED`).
+/// - Bundled combining marks: `U+0300`, `U+0301`, `U+0302`, `U+0303`, `U+0308`,
+///   `U+030A` (CCC 230) and `U+0327` (CCC 202) with stable canonical ordering.
+/// - CJK Unified Ideographs (`U+4E00..=U+9FFF`): provably decomposition-free
+///   (exact pass-through for NFC/NFD/NFKC/NFKD).
+/// - All other code points, combining marks outside the bundled set, and
+///   `(base, mark)` pairs outside the 53-entry Latin-1 composition table return
+///   honest `ERROR_NOT_SUPPORTED` (`NormalizeString` returns `0`;
+///   `IsNormalizedString` returns `FALSE`) rather than falsely reporting `TRUE`.
+namespace win32_media_extra
+
+/// `IdnTo*` flags (`winnls.h`).
+pub const IDN_ALLOW_UNASSIGNED: u32 = 0x0000_0001
+pub const IDN_USE_STD3_ASCII_RULES: u32 = 0x0000_0002
+pub const IDN_EMAIL_ADDRESS: u32 = 0x0000_0004
+pub const IDN_RAW_PUNYCODE: u32 = 0x0000_0008
+
+/// `NORM_FORM` discriminants (`winnls.h`).
+pub const NORMALIZATION_OTHER: i32 = 0
+pub const NORMALIZATION_C: i32 = 1
+pub const NORMALIZATION_D: i32 = 2
+pub const NORMALIZATION_KC: i32 = 5
+pub const NORMALIZATION_KD: i32 = 6
+
+/// Maximum ASCII label length permitted by DNS/IDNA (RFC 3490).
+pub const IDN_MAX_LABEL_LEN: u64 = 63
+/// Maximum encoded domain name length (octets / UTF-16 code units).
+pub const IDN_MAX_DOMAIN_LEN: u64 = 255
+/// Maximum UTF-16 code units accepted by `normaliz.dll` entrypoints.
+pub const NORMALIZ_MAX_INPUT_UNITS: u64 = 4096
+
+// RFC 3492 Bootstring parameters for Punycode.
+priv const PUNY_BASE: u32 = 36
+priv const PUNY_TMIN: u32 = 1
+priv const PUNY_TMAX: u32 = 26
+priv const PUNY_SKEW: u32 = 38
+priv const PUNY_DAMP: u32 = 700
+priv const PUNY_INITIAL_BIAS: u32 = 72
+priv const PUNY_INITIAL_N: u32 = 128
+priv const PUNY_DELIM: u8 = 0x2Du8 // '-'
+priv const PUNY_ADAPT_LIMIT: u32 = ((PUNY_BASE - PUNY_TMIN) * PUNY_TMAX) / 2u32 // 455
+priv const UNICODE_MAX: u32 = 0x0010_FFFF
+
+/// Errors returned by the pure RFC 3492 Punycode codec.
+@derive(Copy, Eq, Show)
+pub enum PunycodeError {
+    InvalidCodePoint
+    InvalidDigit
+    Truncated
+    Overflow
+    OutputTooLong
+}
+
+priv fn is_valid_scalar(cp: u32) -> bool {
+    cp <= UNICODE_MAX && !(cp >= 0xD800u32 && cp <= 0xDFFFu32)
+}
+
+priv fn puny_checked_add(a: u32, b: u32) -> u32 fails { PunycodeError } {
+    try { std.u32.checked_add(a, b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+priv fn puny_checked_mul(a: u32, b: u32) -> u32 fails { PunycodeError } {
+    try { std.u32.checked_mul(a, b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+priv fn puny_adapt(delta_in: u32, num_points: u32, first_time: bool) -> u32 {
+    let delta = if first_time { delta_in / PUNY_DAMP } else { delta_in >> 1 }
+    delta += delta / num_points
+    let k: u32 = 0
+    while delta > PUNY_ADAPT_LIMIT {
+        delta /= (PUNY_BASE - PUNY_TMIN)
+        k += PUNY_BASE
+    }
+    k + ((PUNY_BASE - PUNY_TMIN + 1u32) * delta) / (delta + PUNY_SKEW)
+}
+
+priv fn puny_threshold(k: u32, bias: u32) -> u32 {
+    if k <= bias {
+        PUNY_TMIN
+    } else if k >= bias + PUNY_TMAX {
+        PUNY_TMAX
+    } else {
+        k - bias
+    }
+}
+
+priv fn puny_encode_digit(d: u32) -> u8 {
+    if d < 26u32 {
+        (0x61u32 + d).to_u8() // 'a'..'z'
+    } else {
+        (0x30u32 + (d - 26u32)).to_u8() // '0'..'9'
+    }
+}
+
+priv fn puny_decode_digit(b: u8) -> u32 fails { PunycodeError } {
+    if b >= 0x30u8 && b <= 0x39u8 {
+        return (b - 0x30u8).to_u32() + 26u32
+    }
+    if b >= 0x41u8 && b <= 0x5Au8 {
+        return (b - 0x41u8).to_u32()
+    }
+    if b >= 0x61u8 && b <= 0x7Au8 {
+        return (b - 0x61u8).to_u32()
+    }
+    fail .InvalidDigit
+}
+
+priv fn vec_insert_u32(mut v: Vec<u32>, index: u64, value: u32) {
+    let old_len = v.len()
+    v.push(value)
+    let cur = old_len
+    while cur > index {
+        v[cur] = v[cur - 1u64]
+        cur -= 1u64
+    }
+    v[index] = value
+}
+
+/// Encode Unicode scalar values `input` using RFC 3492 Punycode (without the
+/// `xn--` ACE prefix). All arithmetic is overflow-checked.
+pub fn punycode_encode(input: [u32]) -> Vec<u8> fails { PunycodeError } {
+    let total = input.len()
+    if total > NORMALIZ_MAX_INPUT_UNITS {
+        fail .OutputTooLong
+    }
+    let out: Vec<u8> = Vec.with_capacity(total + 8u64)
+    let b: u32 = 0
+    for i in 0u64..total {
+        let cp = input[i]
+        if !is_valid_scalar(cp) {
+            fail .InvalidCodePoint
+        }
+        if cp < PUNY_INITIAL_N {
+            out.push(cp.to_u8())
+            b += 1u32
+        }
+    }
+    let h = b
+    if b > 0u32 {
+        out.push(PUNY_DELIM)
+    }
+    let n = PUNY_INITIAL_N
+    let delta: u32 = 0
+    let bias = PUNY_INITIAL_BIAS
+    let total_u32 = low_u32(total)
+
+    while h < total_u32 {
+        let m: u32 = std.u32.MAX
+        for i in 0u64..total {
+            let cp = input[i]
+            if cp >= n && cp < m {
+                m = cp
+            }
+        }
+        let step = puny_checked_mul(m - n, puny_checked_add(h, 1u32)?)?
+        delta = puny_checked_add(delta, step)?
+        n = m
+
+        for i in 0u64..total {
+            let cp = input[i]
+            if cp < n {
+                delta = puny_checked_add(delta, 1u32)?
+            } else if cp == n {
+                let q = delta
+                let k = PUNY_BASE
+                loop {
+                    let t = puny_threshold(k, bias)
+                    if q < t {
+                        break
+                    }
+                    let base_minus_t = PUNY_BASE - t
+                    let q_minus_t = q - t
+                    out.push(puny_encode_digit(t + (q_minus_t % base_minus_t)))
+                    q = q_minus_t / base_minus_t
+                    k = puny_checked_add(k, PUNY_BASE)?
+                }
+                out.push(puny_encode_digit(q))
+                bias = puny_adapt(delta, h + 1u32, h == b)
+                delta = 0u32
+                h += 1u32
+            }
+        }
+        delta = puny_checked_add(delta, 1u32)?
+        n = puny_checked_add(n, 1u32)?
+    }
+    move out
+}
+
+/// Decode an ASCII RFC 3492 Punycode sequence (without the `xn--` prefix) into
+/// Unicode scalar values. Rejects non-ASCII input, invalid digits, truncated
+/// variable-length integers, integer overflow, and non-scalar code points.
+pub fn punycode_decode(input: [u8]) -> Vec<u32> fails { PunycodeError } {
+    if input.len() > NORMALIZ_MAX_INPUT_UNITS {
+        fail .OutputTooLong
+    }
+    let has_delim = false
+    let delim_pos: u64 = 0
+    for i in 0u64..input.len() {
+        let b = input[i]
+        if b >= 0x80u8 {
+            fail .InvalidDigit
+        }
+        if b == PUNY_DELIM {
+            has_delim = true
+            delim_pos = i
+        }
+    }
+    let out: Vec<u32> = Vec.with_capacity(input.len())
+    if has_delim {
+        for i in 0u64..delim_pos {
+            out.push(input[i].to_u32())
+        }
+    }
+    let idx: u64 = if has_delim { delim_pos + 1u64 } else { 0u64 }
+    let n = PUNY_INITIAL_N
+    let i_acc: u32 = 0
+    let bias = PUNY_INITIAL_BIAS
+
+    while idx < input.len() {
+        let old_i = i_acc
+        let w: u32 = 1
+        let k = PUNY_BASE
+        loop {
+            if idx >= input.len() {
+                fail .Truncated
+            }
+            let digit = puny_decode_digit(input[idx])?
+            idx += 1u64
+            let term = puny_checked_mul(digit, w)?
+            i_acc = puny_checked_add(i_acc, term)?
+            let t = puny_threshold(k, bias)
+            if digit < t {
+                break
+            }
+            w = puny_checked_mul(w, PUNY_BASE - t)?
+            k = puny_checked_add(k, PUNY_BASE)?
+        }
+        let next_len = puny_checked_add(low_u32(out.len()), 1u32)?
+        if next_len.to_u64() > NORMALIZ_MAX_INPUT_UNITS {
+            fail .OutputTooLong
+        }
+        bias = puny_adapt(i_acc - old_i, next_len, old_i == 0u32)
+        n = puny_checked_add(n, i_acc / next_len)?
+        if !is_valid_scalar(n) {
+            fail .InvalidCodePoint
+        }
+        i_acc = i_acc % next_len
+        vec_insert_u32(mut out, i_acc.to_u64(), n)
+        i_acc = puny_checked_add(i_acc, 1u32)?
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// UTF-16 <-> scalar value helpers
+// ---------------------------------------------------------------------------
+
+priv fn utf16_to_scalars(units: [u16]) -> Vec<u32> fails { win32_abi_core.Win32Error } {
+    let out: Vec<u32> = Vec.with_capacity(units.len())
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i]
+        if u >= 0xD800u16 && u <= 0xDBFFu16 {
+            if i + 1u64 >= units.len() {
+                fail win32_abi_core.Win32Error.from_raw(ERROR_NO_UNICODE_TRANSLATION)
+            }
+            let lo = units[i + 1u64]
+            if lo < 0xDC00u16 || lo > 0xDFFFu16 {
+                fail win32_abi_core.Win32Error.from_raw(ERROR_NO_UNICODE_TRANSLATION)
+            }
+            let cp = 0x1_0000u32 + ((u - 0xD800u16).to_u32() << 10) + (lo - 0xDC00u16).to_u32()
+            out.push(cp)
+            i += 2u64
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            fail win32_abi_core.Win32Error.from_raw(ERROR_NO_UNICODE_TRANSLATION)
+        } else {
+            out.push(u.to_u32())
+            i += 1u64
+        }
+    }
+    move out
+}
+
+priv fn scalars_to_utf16(cps: [u32], include_nul: bool) -> Vec<u16> {
+    let extra: u64 = if include_nul { 1u64 } else { 0u64 }
+    let out: Vec<u16> = Vec.with_capacity(cps.len() + extra)
+    for i in 0u64..cps.len() {
+        let cp = cps[i]
+        if cp <= 0xFFFFu32 {
+            out.push(cp.to_u16())
+        } else {
+            let adj = cp - 0x1_0000u32
+            out.push((0xD800u32 + (adj >> 10)).to_u16())
+            out.push((0xDC00u32 + (adj & 0x3FFu32)).to_u16())
+        }
+    }
+    if include_nul {
+        out.push(0u16)
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Bundled Unicode normalization tables (exact, fail-closed outside coverage)
+// ---------------------------------------------------------------------------
+
+priv fn bundled_ccc(cp: u32) -> Option<u8> {
+    match cp {
+        0x0300u32 | 0x0301u32 | 0x0302u32 | 0x0303u32 | 0x0308u32 | 0x030Au32 => .Some(230u8)
+        0x0327u32 => .Some(202u8)
+        _ => .None
+    }
+}
+
+priv fn is_any_combining_mark_range(cp: u32) -> bool {
+    (cp >= 0x0300u32 && cp <= 0x036Fu32)
+        || (cp >= 0x1AB0u32 && cp <= 0x1AFFu32)
+        || (cp >= 0x1DC0u32 && cp <= 0x1DFFu32)
+        || (cp >= 0x20D0u32 && cp <= 0x20FFu32)
+        || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
+        || cp == 0x3099u32
+        || cp == 0x309Au32
+}
+
+priv fn is_latin1_compat(cp: u32) -> bool {
+    match cp {
+        0x00A0u32 | 0x00A8u32 | 0x00AAu32 | 0x00AFu32 | 0x00B2u32 | 0x00B3u32 | 0x00B4u32
+        | 0x00B5u32 | 0x00B8u32 | 0x00B9u32 | 0x00BAu32 | 0x00BCu32 | 0x00BDu32 | 0x00BEu32 => true
+        _ => false
+    }
+}
+
+/// Complete 53-entry canonical decomposition table for Latin-1 (`U+00C0..=U+00FF`).
+priv fn latin1_decompose(cp: u32) -> Option<(u32, u32)> {
+    match cp {
+        0x00C0u32 => .Some((0x0041u32, 0x0300u32))
+        0x00C1u32 => .Some((0x0041u32, 0x0301u32))
+        0x00C2u32 => .Some((0x0041u32, 0x0302u32))
+        0x00C3u32 => .Some((0x0041u32, 0x0303u32))
+        0x00C4u32 => .Some((0x0041u32, 0x0308u32))
+        0x00C5u32 => .Some((0x0041u32, 0x030Au32))
+        0x00C7u32 => .Some((0x0043u32, 0x0327u32))
+        0x00C8u32 => .Some((0x0045u32, 0x0300u32))
+        0x00C9u32 => .Some((0x0045u32, 0x0301u32))
+        0x00CAu32 => .Some((0x0045u32, 0x0302u32))
+        0x00CBu32 => .Some((0x0045u32, 0x0308u32))
+        0x00CCu32 => .Some((0x0049u32, 0x0300u32))
+        0x00CDu32 => .Some((0x0049u32, 0x0301u32))
+        0x00CEu32 => .Some((0x0049u32, 0x0302u32))
+        0x00CFu32 => .Some((0x0049u32, 0x0308u32))
+        0x00D1u32 => .Some((0x004Eu32, 0x0303u32))
+        0x00D2u32 => .Some((0x004Fu32, 0x0300u32))
+        0x00D3u32 => .Some((0x004Fu32, 0x0301u32))
+        0x00D4u32 => .Some((0x004Fu32, 0x0302u32))
+        0x00D5u32 => .Some((0x004Fu32, 0x0303u32))
+        0x00D6u32 => .Some((0x004Fu32, 0x0308u32))
+        0x00D9u32 => .Some((0x0055u32, 0x0300u32))
+        0x00DAu32 => .Some((0x0055u32, 0x0301u32))
+        0x00DBu32 => .Some((0x0055u32, 0x0302u32))
+        0x00DCu32 => .Some((0x0055u32, 0x0308u32))
+        0x00DDu32 => .Some((0x0059u32, 0x0301u32))
+        0x00E0u32 => .Some((0x0061u32, 0x0300u32))
+        0x00E1u32 => .Some((0x0061u32, 0x0301u32))
+        0x00E2u32 => .Some((0x0061u32, 0x0302u32))
+        0x00E3u32 => .Some((0x0061u32, 0x0303u32))
+        0x00E4u32 => .Some((0x0061u32, 0x0308u32))
+        0x00E5u32 => .Some((0x0061u32, 0x030Au32))
+        0x00E7u32 => .Some((0x0063u32, 0x0327u32))
+        0x00E8u32 => .Some((0x0065u32, 0x0300u32))
+        0x00E9u32 => .Some((0x0065u32, 0x0301u32))
+        0x00EAu32 => .Some((0x0065u32, 0x0302u32))
+        0x00EBu32 => .Some((0x0065u32, 0x0308u32))
+        0x00ECu32 => .Some((0x0069u32, 0x0300u32))
+        0x00EDu32 => .Some((0x0069u32, 0x0301u32))
+        0x00EEu32 => .Some((0x0069u32, 0x0302u32))
+        0x00EFu32 => .Some((0x0069u32, 0x0308u32))
+        0x00F1u32 => .Some((0x006Eu32, 0x0303u32))
+        0x00F2u32 => .Some((0x006Fu32, 0x0300u32))
+        0x00F3u32 => .Some((0x006Fu32, 0x0301u32))
+        0x00F4u32 => .Some((0x006Fu32, 0x0302u32))
+        0x00F5u32 => .Some((0x006Fu32, 0x0303u32))
+        0x00F6u32 => .Some((0x006Fu32, 0x0308u32))
+        0x00F9u32 => .Some((0x0075u32, 0x0300u32))
+        0x00FAu32 => .Some((0x0075u32, 0x0301u32))
+        0x00FBu32 => .Some((0x0075u32, 0x0302u32))
+        0x00FCu32 => .Some((0x0075u32, 0x0308u32))
+        0x00FDu32 => .Some((0x0079u32, 0x0301u32))
+        0x00FFu32 => .Some((0x0079u32, 0x0308u32))
+        _ => .None
+    }
+}
+
+priv fn latin1_compose(base: u32, comb: u32) -> Option<u32> {
+    if base > 0x7Fu32 {
+        return .None
+    }
+    let cand: u32 = 0x00C0u32
+    while cand <= 0x00FFu32 {
+        if latin1_decompose(cand) is .Some(pair) {
+            if pair.0 == base && pair.1 == comb {
+                return .Some(cand)
+            }
+        }
+        cand += 1u32
+    }
+    .None
+}
+
+priv fn is_in_inert_table(cp: u32) -> bool {
+    cp <= 0x00FFu32 || (cp >= 0x4E00u32 && cp <= 0x9FFFu32)
+}
+
+priv fn ccc_or_zero(cp: u32) -> u8 {
+    bundled_ccc(cp) ?? 0u8
+}
+
+priv fn canonical_order_in_place(mut cps: Vec<u32>) {
+    if cps.len() < 2u64 {
+        return
+    }
+    for i in 1u64..cps.len() {
+        let key = cps[i]
+        let key_ccc = ccc_or_zero(key)
+        if key_ccc == 0u8 {
+            continue
+        }
+        let j = i
+        while j > 0u64 {
+            let prev_ccc = ccc_or_zero(cps[j - 1u64])
+            if prev_ccc == 0u8 || prev_ccc <= key_ccc {
+                break
+            }
+            cps[j] = cps[j - 1u64]
+            j -= 1u64
+        }
+        cps[j] = key
+    }
+}
+
+priv fn normalize_scalars(cps: [u32], form: i32) -> Vec<u32> fails { win32_abi_core.Win32Error } {
+    let is_compat = form == NORMALIZATION_KC || form == NORMALIZATION_KD
+    let is_compose = form == NORMALIZATION_C || form == NORMALIZATION_KC
+    if form != NORMALIZATION_C && form != NORMALIZATION_D && form != NORMALIZATION_KC && form != NORMALIZATION_KD {
+        fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_PARAMETER)
+    }
+
+    // Fast path for pure ASCII: already normalized under all four Unicode forms.
+    let all_ascii = for i in 0u64..cps.len() {
+        if cps[i] >= 0x80u32 {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_ascii {
+        let copy_out: Vec<u32> = Vec.with_capacity(cps.len())
+        for i in 0u64..cps.len() {
+            copy_out.push(cps[i])
+        }
+        return move copy_out
+    }
+
+    // Step 1: validate coverage and canonically decompose.
+    let decomp: Vec<u32> = Vec.with_capacity(cps.len())
+    for i in 0u64..cps.len() {
+        let cp = cps[i]
+        if bundled_ccc(cp).is_some() {
+            decomp.push(cp)
+        } else if is_in_inert_table(cp) {
+            if is_compat && is_latin1_compat(cp) {
+                fail win32_abi_core.Win32Error.from_raw(ERROR_NOT_SUPPORTED)
+            }
+            match latin1_decompose(cp) {
+                .Some(pair) => {
+                    decomp.push(pair.0)
+                    decomp.push(pair.1)
+                }
+                .None => decomp.push(cp)
+            }
+        } else {
+            fail win32_abi_core.Win32Error.from_raw(ERROR_NOT_SUPPORTED)
+        }
+    }
+
+    // Step 2: canonical ordering of combining sequences (UAX #15).
+    canonical_order_in_place(mut decomp)
+    if !is_compose {
+        return move decomp
+    }
+
+    // Step 3: canonical composition using the bundled Latin-1 pair table.
+    // Fail closed with ERROR_NOT_SUPPORTED if an unblocked combining mark pair
+    // could compose outside Latin-1 (e.g. Latin Extended-A/B).
+    let out: Vec<u32> = Vec.with_capacity(decomp.len())
+    let has_starter = false
+    let starter_idx: u64 = 0
+    let last_ccc: u8 = 0u8
+    for i in 0u64..decomp.len() {
+        let ch = decomp[i]
+        let ccc = ccc_or_zero(ch)
+        if ccc == 0u8 {
+            starter_idx = out.len()
+            has_starter = true
+            last_ccc = 0u8
+            out.push(ch)
+        } else if has_starter && (last_ccc == 0u8 || last_ccc < ccc) {
+            match latin1_compose(out[starter_idx], ch) {
+                .Some(composed) => {
+                    out[starter_idx] = composed
+                }
+                .None => fail win32_abi_core.Win32Error.from_raw(ERROR_NOT_SUPPORTED)
+            }
+        } else {
+            last_ccc = ccc
+            out.push(ch)
+        }
+    }
+    move out
+}
+
+priv fn scalars_eq(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// IDNA label helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_idna_label_sep(cp: u32) -> bool {
+    cp == 0x002Eu32 || cp == 0x3002u32 || cp == 0xFF0Eu32 || cp == 0xFF61u32
+}
+
+priv fn fold_idna_case(cp: u32) -> u32 {
+    if cp >= 0x0041u32 && cp <= 0x005Au32 {
+        return cp + 0x20u32
+    }
+    if (cp >= 0x00C0u32 && cp <= 0x00D6u32) || (cp >= 0x00D8u32 && cp <= 0x00DEu32) {
+        return cp + 0x20u32
+    }
+    cp
+}
+
+priv fn is_std3_ascii_char(cp: u32) -> bool {
+    (cp >= 0x30u32 && cp <= 0x39u32)
+        || (cp >= 0x41u32 && cp <= 0x5Au32)
+        || (cp >= 0x61u32 && cp <= 0x7Au32)
+        || cp == 0x2Du32
+}
+
+priv fn starts_with_ace_prefix_u32(label: [u32]) -> bool {
+    if label.len() < 4u64 {
+        return false
+    }
+    fold_idna_case(label[0]) == 0x78u32 // 'x'
+        && fold_idna_case(label[1]) == 0x6Eu32 // 'n'
+        && label[2] == 0x2Du32 // '-'
+        && label[3] == 0x2Du32 // '-'
+}
+
+priv fn validate_std3_label(label: [u32]) fails { win32_abi_core.Win32Error } {
+    if label.len() == 0u64 {
+        fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_NAME)
+    }
+    if label[0] == 0x2Du32 || label[label.len() - 1u64] == 0x2Du32 {
+        fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_NAME)
+    }
+    for i in 0u64..label.len() {
+        let cp = label[i]
+        if cp < 0x80u32 && !is_std3_ascii_char(cp) {
+            fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_NAME)
+        }
+    }
+}
+
+priv fn map_puny_err(e: PunycodeError) -> u32 {
+    match e {
+        .InvalidCodePoint => ERROR_NO_UNICODE_TRANSLATION
+        .InvalidDigit | .Truncated | .Overflow | .OutputTooLong => ERROR_INVALID_NAME
+    }
+}
+
+/// Normalize an IDNA label to NFC when all code points lie inside the bundled
+/// table; pass precomposed BMP/supplementary strings without combining marks
+/// through unchanged (so RFC 3492 Arabic/CJK/Japanese labels encode cleanly);
+/// reject labels with unsupported combining marks honestly.
+priv fn prepare_idn_label_nfc(label: [u32]) -> Vec<u32> fails { win32_abi_core.Win32Error } {
+    let all_in_table = true
+    let has_combining = false
+    for i in 0u64..label.len() {
+        let cp = label[i]
+        if is_any_combining_mark_range(cp) {
+            has_combining = true
+        }
+        if !is_in_inert_table(cp) && bundled_ccc(cp).is_none() {
+            all_in_table = false
+        }
+    }
+    if all_in_table {
+        return normalize_scalars(label, NORMALIZATION_C)?
+    }
+    if has_combining {
+        fail win32_abi_core.Win32Error.from_raw(ERROR_NOT_SUPPORTED)
+    }
+    let out: Vec<u32> = Vec.with_capacity(label.len())
+    for i in 0u64..label.len() {
+        out.push(label[i])
+    }
+    move out
+}
+
+priv fn split_idna_labels(cps: [u32]) -> (Vec<Vec<u32>>, bool) fails { win32_abi_core.Win32Error } {
+    if cps.len() == 0u64 {
+        fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_NAME)
+    }
+    for i in 0u64..cps.len() {
+        if cps[i] == 0u32 {
+            fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_NAME)
+        }
+    }
+    let trailing_dot = is_idna_label_sep(cps[cps.len() - 1u64])
+    let body_end = if trailing_dot { cps.len() - 1u64 } else { cps.len() }
+    if body_end == 0u64 {
+        fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_NAME)
+    }
+    let labels: Vec<Vec<u32>> = Vec.new()
+    let start: u64 = 0
+    for i in 0u64..body_end {
+        if is_idna_label_sep(cps[i]) {
+            if i == start {
+                fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_NAME)
+            }
+            let seg: Vec<u32> = Vec.with_capacity(i - start)
+            for j in start..i {
+                seg.push(cps[j])
+            }
+            labels.push(move seg)
+            start = i + 1u64
+        }
+    }
+    if start >= body_end {
+        fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_NAME)
+    }
+    let last_seg: Vec<u32> = Vec.with_capacity(body_end - start)
+    for j in start..body_end {
+        last_seg.push(cps[j])
+    }
+    labels.push(move last_seg)
+    (move labels, trailing_dot)
+}
+
+priv fn label_to_ascii(label: [u32], use_std3: bool) -> Vec<u32> fails { win32_abi_core.Win32Error } {
+    let folded: Vec<u32> = Vec.with_capacity(label.len())
+    let has_non_ascii = false
+    for i in 0u64..label.len() {
+        let cp = fold_idna_case(label[i])
+        if cp < 0x20u32 || cp == 0x7Fu32 {
+            fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_NAME)
+        }
+        if cp >= 0x80u32 {
+            has_non_ascii = true
+        }
+        folded.push(cp)
+    }
+    if !has_non_ascii {
+        if use_std3 {
+            validate_std3_label(folded.view_of())?
+        }
+        if folded.len() == 0u64 || folded.len() > IDN_MAX_LABEL_LEN {
+            fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_NAME)
+        }
+        if folded.len() == 4u64 && starts_with_ace_prefix_u32(folded.view_of()) {
+            fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_NAME)
+        }
+        return move folded
+    }
+
+    let prepared = prepare_idn_label_nfc(folded.view_of())?
+    if use_std3 {
+        validate_std3_label(prepared.view_of())?
+    }
+    if starts_with_ace_prefix_u32(prepared.view_of()) {
+        fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_NAME)
+    }
+    let encoded = try { punycode_encode(prepared.view_of())? } catch { e => fail win32_abi_core.Win32Error.from_raw(map_puny_err(e)) }
+    if 4u64 + encoded.len() > IDN_MAX_LABEL_LEN {
+        fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_NAME)
+    }
+    let out: Vec<u32> = Vec.with_capacity(4u64 + encoded.len())
+    out.push(0x78u32) // 'x'
+    out.push(0x6Eu32) // 'n'
+    out.push(0x2Du32) // '-'
+    out.push(0x2Du32) // '-'
+    for i in 0u64..encoded.len() {
+        out.push(encoded[i].to_u32())
+    }
+    move out
+}
+
+priv fn label_to_unicode(label: [u32], use_std3: bool) -> Vec<u32> fails { win32_abi_core.Win32Error } {
+    if label.len() == 0u64 {
+        fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_NAME)
+    }
+    let all_ascii = for i in 0u64..label.len() {
+        if label[i] >= 0x80u32 {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_ascii && starts_with_ace_prefix_u32(label) {
+        if label.len() <= 4u64 || label.len() > IDN_MAX_LABEL_LEN {
+            fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_NAME)
+        }
+        if use_std3 {
+            validate_std3_label(label)?
+        }
+        let payload: Vec<u8> = Vec.with_capacity(label.len() - 4u64)
+        for i in 4u64..label.len() {
+            payload.push(label[i].to_u8())
+        }
+        // Reject trailing delimiter with empty non-basic delta section.
+        if payload[payload.len() - 1u64] == PUNY_DELIM {
+            fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_NAME)
+        }
+        let decoded = try { punycode_decode(payload.view_of())? } catch { e => fail win32_abi_core.Win32Error.from_raw(map_puny_err(e)) }
+        let has_non_ascii = for i in 0u64..decoded.len() {
+            if decoded[i] >= 0x80u32 {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_non_ascii {
+            fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_NAME)
+        }
+        // Canonical RFC 3490 round-trip verification (case-insensitive on ASCII).
+        let reencoded = label_to_ascii(decoded.view_of(), use_std3)?
+        if reencoded.len() != label.len() {
+            fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_NAME)
+        }
+        for i in 0u64..label.len() {
+            if fold_idna_case(label[i]) != reencoded[i] {
+                fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_NAME)
+            }
+        }
+        return move decoded
+    }
+    if all_ascii {
+        if label.len() > IDN_MAX_LABEL_LEN {
+            fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_NAME)
+        }
+        if use_std3 {
+            validate_std3_label(label)?
+        }
+    }
+    let out: Vec<u32> = Vec.with_capacity(label.len())
+    for i in 0u64..label.len() {
+        out.push(label[i])
+    }
+    move out
+}
+
+priv fn write_idn_output(
+    dst_va: u64,
+    dst_cap: i32,
+    cps: [u32],
+    include_nul: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let units = scalars_to_utf16(cps, include_nul)
+    let req = low_u32(units.len()).cast_signed()
+    if dst_cap == 0i32 {
+        set_last_error(ERROR_SUCCESS)
+        return req
+    }
+    if dst_cap < req {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return 0i32
+    }
+    if !guest_write_u16_slice(dst_va, units.view_of()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    set_last_error(ERROR_SUCCESS)
+    req
+}
+
+priv fn run_idn_flags(dw_flags: u32, allow_raw: bool) -> (bool, bool) fails { win32_abi_core.Win32Error } {
+    let known_mask = IDN_ALLOW_UNASSIGNED | IDN_USE_STD3_ASCII_RULES | IDN_EMAIL_ADDRESS | IDN_RAW_PUNYCODE
+    if (dw_flags & (known_mask ^ 0xFFFF_FFFFu32)) != 0u32 {
+        fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_FLAGS)
+    }
+    if (dw_flags & IDN_EMAIL_ADDRESS) != 0u32 {
+        fail win32_abi_core.Win32Error.from_raw(ERROR_NOT_SUPPORTED)
+    }
+    let raw = (dw_flags & IDN_RAW_PUNYCODE) != 0u32
+    if raw && !allow_raw {
+        fail win32_abi_core.Win32Error.from_raw(ERROR_INVALID_FLAGS)
+    }
+    ((dw_flags & IDN_USE_STD3_ASCII_RULES) != 0u32, raw)
+}
+
+// ---------------------------------------------------------------------------
+// Public `normaliz.dll` exports
+// ---------------------------------------------------------------------------
+
+/// `normaliz.dll!IdnToAscii`.
+pub fn idn_to_ascii(
+    dw_flags: u32,
+    lp_unicode: u64,
+    cch_unicode: i32,
+    lp_ascii: u64,
+    cch_ascii: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lp_unicode == 0u64 || cch_unicode == 0i32 || cch_unicode < -1i32 || cch_ascii < 0i32 || (cch_ascii > 0i32 && lp_ascii == 0u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let (use_std3, raw_mode) = match (try run_idn_flags(dw_flags, true)) {
+        .Ok(pair) => pair
+        .Err(e) => {
+            set_last_error(e.raw)
+            return 0i32
+        }
+    }
+    let (units, include_nul) = match (try read_counted_or_nul_u16(lp_unicode, cch_unicode, NORMALIZ_MAX_INPUT_UNITS)) {
+        .Ok(pair) => move pair
+        .Err(e) => {
+            set_last_error(e.raw)
+            return 0i32
+        }
+    }
+    let cps = match (try utf16_to_scalars(units.view_of())) {
+        .Ok(v) => move v
+        .Err(e) => {
+            set_last_error(e.raw)
+            return 0i32
+        }
+    }
+    if raw_mode {
+        if cps.len() == 0u64 {
+            set_last_error(ERROR_INVALID_NAME)
+            return 0i32
+        }
+        let encoded = match (try punycode_encode(cps.view_of())) {
+            .Ok(v) => move v
+            .Err(e) => {
+                set_last_error(map_puny_err(e))
+                return 0i32
+            }
+        }
+        let out_cps: Vec<u32> = Vec.with_capacity(encoded.len())
+        for i in 0u64..encoded.len() {
+            out_cps.push(encoded[i].to_u32())
+        }
+        return write_idn_output(lp_ascii, cch_ascii, out_cps.view_of(), include_nul)
+    }
+
+    let (labels, trailing_dot) = match (try split_idna_labels(cps.view_of())) {
+        .Ok(pair) => move pair
+        .Err(e) => {
+            set_last_error(e.raw)
+            return 0i32
+        }
+    }
+    let result: Vec<u32> = Vec.new()
+    for i in 0u64..labels.len() {
+        if i > 0u64 {
+            result.push(0x002Eu32)
+        }
+        let asc = match (try label_to_ascii(labels[i].view_of(), use_std3)) {
+            .Ok(v) => move v
+            .Err(e) => {
+                set_last_error(e.raw)
+                return 0i32
+            }
+        }
+        for j in 0u64..asc.len() {
+            result.push(asc[j])
+        }
+    }
+    if trailing_dot {
+        result.push(0x002Eu32)
+    }
+    if result.len() > IDN_MAX_DOMAIN_LEN {
+        set_last_error(ERROR_INVALID_NAME)
+        return 0i32
+    }
+    write_idn_output(lp_ascii, cch_ascii, result.view_of(), include_nul)
+}
+
+/// `normaliz.dll!IdnToUnicode`.
+pub fn idn_to_unicode(
+    dw_flags: u32,
+    lp_ascii: u64,
+    cch_ascii: i32,
+    lp_unicode: u64,
+    cch_unicode: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lp_ascii == 0u64 || cch_ascii == 0i32 || cch_ascii < -1i32 || cch_unicode < 0i32 || (cch_unicode > 0i32 && lp_unicode == 0u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let (use_std3, raw_mode) = match (try run_idn_flags(dw_flags, true)) {
+        .Ok(pair) => pair
+        .Err(e) => {
+            set_last_error(e.raw)
+            return 0i32
+        }
+    }
+    let (units, include_nul) = match (try read_counted_or_nul_u16(lp_ascii, cch_ascii, NORMALIZ_MAX_INPUT_UNITS)) {
+        .Ok(pair) => move pair
+        .Err(e) => {
+            set_last_error(e.raw)
+            return 0i32
+        }
+    }
+    let cps = match (try utf16_to_scalars(units.view_of())) {
+        .Ok(v) => move v
+        .Err(e) => {
+            set_last_error(e.raw)
+            return 0i32
+        }
+    }
+    if raw_mode {
+        if cps.len() == 0u64 {
+            set_last_error(ERROR_INVALID_NAME)
+            return 0i32
+        }
+        let raw_bytes: Vec<u8> = Vec.with_capacity(cps.len())
+        for i in 0u64..cps.len() {
+            if cps[i] >= 0x80u32 {
+                set_last_error(ERROR_INVALID_NAME)
+                return 0i32
+            }
+            raw_bytes.push(cps[i].to_u8())
+        }
+        let decoded = match (try punycode_decode(raw_bytes.view_of())) {
+            .Ok(v) => move v
+            .Err(e) => {
+                set_last_error(map_puny_err(e))
+                return 0i32
+            }
+        }
+        return write_idn_output(lp_unicode, cch_unicode, decoded.view_of(), include_nul)
+    }
+
+    let (labels, trailing_dot) = match (try split_idna_labels(cps.view_of())) {
+        .Ok(pair) => move pair
+        .Err(e) => {
+            set_last_error(e.raw)
+            return 0i32
+        }
+    }
+    let result: Vec<u32> = Vec.new()
+    for i in 0u64..labels.len() {
+        if i > 0u64 {
+            result.push(0x002Eu32)
+        }
+        let dec = match (try label_to_unicode(labels[i].view_of(), use_std3)) {
+            .Ok(v) => move v
+            .Err(e) => {
+                set_last_error(e.raw)
+                return 0i32
+            }
+        }
+        for j in 0u64..dec.len() {
+            result.push(dec[j])
+        }
+    }
+    if trailing_dot {
+        result.push(0x002Eu32)
+    }
+    write_idn_output(lp_unicode, cch_unicode, result.view_of(), include_nul)
+}
+
+/// `normaliz.dll!IdnToNameprepUnicode`.
+/// Applies label-separator normalization, ASCII/Latin-1 case folding, STD3
+/// checks (when requested), and NFKC within the bundled table (returning
+/// `ERROR_NOT_SUPPORTED` for code points outside NFKC coverage).
+pub fn idn_to_nameprep_unicode(
+    dw_flags: u32,
+    lp_unicode: u64,
+    cch_unicode: i32,
+    lp_nameprep: u64,
+    cch_nameprep: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lp_unicode == 0u64 || cch_unicode == 0i32 || cch_unicode < -1i32 || cch_nameprep < 0i32 || (cch_nameprep > 0i32 && lp_nameprep == 0u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let (use_std3, _) = match (try run_idn_flags(dw_flags, false)) {
+        .Ok(pair) => pair
+        .Err(e) => {
+            set_last_error(e.raw)
+            return 0i32
+        }
+    }
+    let (units, include_nul) = match (try read_counted_or_nul_u16(lp_unicode, cch_unicode, NORMALIZ_MAX_INPUT_UNITS)) {
+        .Ok(pair) => move pair
+        .Err(e) => {
+            set_last_error(e.raw)
+            return 0i32
+        }
+    }
+    let cps = match (try utf16_to_scalars(units.view_of())) {
+        .Ok(v) => move v
+        .Err(e) => {
+            set_last_error(e.raw)
+            return 0i32
+        }
+    }
+    let (labels, trailing_dot) = match (try split_idna_labels(cps.view_of())) {
+        .Ok(pair) => move pair
+        .Err(e) => {
+            set_last_error(e.raw)
+            return 0i32
+        }
+    }
+    let result: Vec<u32> = Vec.new()
+    for i in 0u64..labels.len() {
+        if i > 0u64 {
+            result.push(0x002Eu32)
+        }
+        let folded: Vec<u32> = Vec.with_capacity(labels[i].len())
+        for j in 0u64..labels[i].len() {
+            let cp = fold_idna_case(labels[i][j])
+            if cp < 0x20u32 || cp == 0x7Fu32 {
+                set_last_error(ERROR_INVALID_NAME)
+                return 0i32
+            }
+            folded.push(cp)
+        }
+        let normed = match (try normalize_scalars(folded.view_of(), NORMALIZATION_KC)) {
+            .Ok(v) => move v
+            .Err(e) => {
+                set_last_error(e.raw)
+                return 0i32
+            }
+        }
+        if use_std3 {
+            if (try validate_std3_label(normed.view_of())).is_err() {
+                set_last_error(ERROR_INVALID_NAME)
+                return 0i32
+            }
+        }
+        for j in 0u64..normed.len() {
+            result.push(normed[j])
+        }
+    }
+    if trailing_dot {
+        result.push(0x002Eu32)
+    }
+    write_idn_output(lp_nameprep, cch_nameprep, result.view_of(), include_nul)
+}
+
+/// `normaliz.dll!NormalizeString`.
+pub fn normalize_string(
+    norm_form: i32,
+    lp_src: u64,
+    cw_src: i32,
+    lp_dst: u64,
+    cw_dst: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lp_src == 0u64 || cw_src < -1i32 || cw_dst < 0i32 || (cw_dst > 0i32 && lp_dst == 0u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    if norm_form != NORMALIZATION_C && norm_form != NORMALIZATION_D && norm_form != NORMALIZATION_KC && norm_form != NORMALIZATION_KD {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    if cw_src == 0i32 {
+        set_last_error(ERROR_SUCCESS)
+        return 0i32
+    }
+    let (units, include_nul) = match (try read_counted_or_nul_u16(lp_src, cw_src, NORMALIZ_MAX_INPUT_UNITS)) {
+        .Ok(pair) => move pair
+        .Err(e) => {
+            set_last_error(e.raw)
+            return 0i32
+        }
+    }
+    let cps = match (try utf16_to_scalars(units.view_of())) {
+        .Ok(v) => move v
+        .Err(e) => {
+            set_last_error(e.raw)
+            return 0i32
+        }
+    }
+    let normed = match (try normalize_scalars(cps.view_of(), norm_form)) {
+        .Ok(v) => move v
+        .Err(e) => {
+            set_last_error(e.raw)
+            return 0i32
+        }
+    }
+    let out_units = scalars_to_utf16(normed.view_of(), include_nul)
+    let req = low_u32(out_units.len()).cast_signed()
+    if cw_dst == 0i32 {
+        set_last_error(ERROR_SUCCESS)
+        return req
+    }
+    if cw_dst < req {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return -req
+    }
+    if !guest_write_u16_slice(lp_dst, out_units.view_of()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    set_last_error(ERROR_SUCCESS)
+    req
+}
+
+/// `normaliz.dll!IsNormalizedString`.
+/// Returns `TRUE` only when the string lies inside verified coverage and equals
+/// its normalized form. Returns `FALSE` with `ERROR_SUCCESS` when provably not
+/// normalized, or `FALSE` with `ERROR_NOT_SUPPORTED` / `ERROR_INVALID_PARAMETER`
+/// / `ERROR_NO_UNICODE_TRANSLATION` on unsupported or invalid input.
+pub fn is_normalized_string(
+    norm_form: i32,
+    lp_str: u64,
+    cw_len: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lp_str == 0u64 || cw_len < -1i32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if norm_form != NORMALIZATION_C && norm_form != NORMALIZATION_D && norm_form != NORMALIZATION_KC && norm_form != NORMALIZATION_KD {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if cw_len == 0i32 {
+        set_last_error(ERROR_SUCCESS)
+        return WIN32_TRUE
+    }
+    let (units, _) = match (try read_counted_or_nul_u16(lp_str, cw_len, NORMALIZ_MAX_INPUT_UNITS)) {
+        .Ok(pair) => move pair
+        .Err(e) => {
+            set_last_error(e.raw)
+            return WIN32_FALSE
+        }
+    }
+    let cps = match (try utf16_to_scalars(units.view_of())) {
+        .Ok(v) => move v
+        .Err(e) => {
+            set_last_error(e.raw)
+            return WIN32_FALSE
+        }
+    }
+    let normed = match (try normalize_scalars(cps.view_of(), norm_form)) {
+        .Ok(v) => move v
+        .Err(e) => {
+            set_last_error(e.raw)
+            return WIN32_FALSE
+        }
+    }
+    set_last_error(ERROR_SUCCESS)
+    if scalars_eq(cps.view_of(), normed.view_of()) { WIN32_TRUE } else { WIN32_FALSE }
+}

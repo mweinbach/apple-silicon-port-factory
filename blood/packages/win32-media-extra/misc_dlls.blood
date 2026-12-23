@@ -1,0 +1,738 @@
+/// Clean-room MIT/Apache-2.0 implementations for seven Windows DLLs (35
+/// exports total):
+/// - `wintypes.dll` (6): `RoParseTypeName` (recursive-descent parameterized
+///   WinRT type-name parser), `RoFreeParameterizedTypeExtra`,
+///   `RoResolveNamespace`, `RoGetMetaDataFile`, `RoGetBufferMarshaler`,
+///   `MetaDataGetDispenser`.
+/// - `xapofx1_5.dll` (1): `CreateFX` (validates `pEffect != 0` and known
+///   Microsoft SDK `CLSID_FX{EQ,MasteringLimiter,Reverb,Echo}` GUIDs, zeroing
+///   `*pEffect` and returning honest `E_NOTIMPL`).
+/// - `gameinput.dll` (1): `GameInputCreate` (zeroes `*gameInput`, `E_NOTIMPL`).
+/// - `xmllite.dll` (6): `CreateXmlReader`, `CreateXmlWriter`,
+///   `CreateXmlReaderInputWithEncodingCodePage`,
+///   `CreateXmlReaderInputWithEncodingName`,
+///   `CreateXmlWriterOutputWithEncodingCodePage`,
+///   `CreateXmlWriterOutputWithEncodingName` (zeroes `*pp`, `E_NOTIMPL`).
+/// - `msxml6.dll` (2): `DllGetClassObject` (zeroes `*ppv`,
+///   `CLASS_E_CLASSNOTAVAILABLE`), `DllCanUnloadNow` (`S_FALSE`).
+/// - `riched20.dll` (4): `CreateTextServices` (zeroes `*ppUnk`, `E_NOTIMPL`),
+///   `REExtendedRegisterClass`, `RichEdit10ANSIWndProc`, `RichEditANSIWndProc`.
+/// - `mscoree.dll` (15): `GetCORVersion`, `GetCORSystemDirectory`,
+///   `GetRequestedRuntimeVersion`, `GetVersionFromProcess`,
+///   `CorBindToRuntimeEx`, `CorBindToRuntimeHost`, `CLRCreateInstance`,
+///   `LoadLibraryShim`, `CorExitProcess`, `StrongNameSignatureVerificationEx`
+///   (ALWAYS returns `FALSE` and sets `*pfWasVerified = FALSE`),
+///   `StrongNameFreeBuffer`, `StrongNameErrorInfo` (`CORSEC_E_CRYPTO`),
+///   `GetRealProcAddress`, `_CorExeMain`, `_CorDllMain`.
+///
+/// Security & honesty: never bypasses strong-name signature verification and
+/// never fabricates .NET CLR execution.
+namespace win32_media_extra
+
+/// Standard .NET Framework 4.x runtime version and directory strings.
+pub const CLR_VERSION_STRING: str = "v4.0.30319"
+pub const CLR_SYSTEM_DIRECTORY: str = "C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\"
+
+/// Maximum nesting depth and generic arity accepted by `RoParseTypeName`.
+pub const WINRT_MAX_TYPE_DEPTH: u32 = 32
+pub const WINRT_MAX_TYPE_ARITY: u32 = 64
+
+// ---------------------------------------------------------------------------
+// Public XAPOFX CLSIDs (Microsoft SDK `xapofx.h`, XAudio 2.8+ and 2.7/1.5)
+// ---------------------------------------------------------------------------
+
+pub const CLSID_FXEQ: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xF5E0_1117u32
+    data2: 0xD6C4u16
+    data3: 0x485Au16
+    data4: [0xA3u8, 0xF5, 0x69, 0x51, 0x96, 0xF3, 0xDB, 0xFA]
+}
+
+pub const CLSID_FXMASTERINGLIMITER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xC413_7916u32
+    data2: 0x2BE1u16
+    data3: 0x46FDu16
+    data4: [0x85u8, 0x99, 0x44, 0x15, 0x36, 0xF4, 0x98, 0x56]
+}
+
+pub const CLSID_FXREVERB: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x7D9A_CA56u32
+    data2: 0xCB68u16
+    data3: 0x4807u16
+    data4: [0xB6u8, 0x32, 0xB1, 0x37, 0x35, 0x2E, 0x85, 0x96]
+}
+
+pub const CLSID_FXECHO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x5039_D740u32
+    data2: 0xF736u16
+    data3: 0x449Au16
+    data4: [0x84u8, 0xD3, 0xA5, 0x62, 0x02, 0x55, 0x7B, 0x87]
+}
+
+pub const CLSID_FXEQ_27: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xA90B_C001u32
+    data2: 0xE897u16
+    data3: 0xE897u16
+    data4: [0x74u8, 0x39, 0x43, 0x55, 0x00, 0x00, 0x00, 0x00]
+}
+
+pub const CLSID_FXMASTERINGLIMITER_27: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xA90B_C001u32
+    data2: 0xE897u16
+    data3: 0xE897u16
+    data4: [0x74u8, 0x39, 0x43, 0x55, 0x00, 0x00, 0x00, 0x01]
+}
+
+pub const CLSID_FXREVERB_27: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xA90B_C001u32
+    data2: 0xE897u16
+    data3: 0xE897u16
+    data4: [0x74u8, 0x39, 0x43, 0x55, 0x00, 0x00, 0x00, 0x02]
+}
+
+pub const CLSID_FXECHO_27: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xA90B_C001u32
+    data2: 0xE897u16
+    data3: 0xE897u16
+    data4: [0x74u8, 0x39, 0x43, 0x55, 0x00, 0x00, 0x00, 0x03]
+}
+
+// ---------------------------------------------------------------------------
+// `wintypes.dll` — clean-room recursive-descent parameterized type parser
+// ---------------------------------------------------------------------------
+
+priv fn is_winrt_ident_start(u: u16) -> bool {
+    (u >= 0x0041u16 && u <= 0x005Au16)
+        || (u >= 0x0061u16 && u <= 0x007Au16)
+        || u == 0x005Fu16 // '_'
+}
+
+priv fn is_winrt_ident_cont(u: u16) -> bool {
+    is_winrt_ident_start(u) || (u >= 0x0030u16 && u <= 0x0039u16)
+}
+
+priv fn skip_spaces(units: [u16], pos_in: u64) -> u64 {
+    let pos = pos_in
+    while pos < units.len() && units[pos] == 0x0020u16 {
+        pos += 1u64
+    }
+    pos
+}
+
+priv fn parse_qualified_name(units: [u16], pos_in: u64) -> u64 fails { win32_abi_core.HResult } {
+    let pos = pos_in
+    let n = units.len()
+    loop {
+        if pos >= n || !is_winrt_ident_start(units[pos]) {
+            fail win32_abi_core.HResult.from_raw(RO_E_METADATA_INVALID_TYPE_FORMAT)
+        }
+        pos += 1u64
+        while pos < n && is_winrt_ident_cont(units[pos]) {
+            pos += 1u64
+        }
+        if pos < n && units[pos] == 0x002Eu16 { // '.'
+            pos += 1u64
+            continue
+        }
+        break
+    }
+    pos
+}
+
+priv fn parse_winrt_node(
+    units: [u16],
+    pos_in: u64,
+    depth: u32,
+    mut parts: Vec<Vec<u16>>,
+) -> u64 fails { win32_abi_core.HResult } {
+    if depth > WINRT_MAX_TYPE_DEPTH {
+        fail win32_abi_core.HResult.from_raw(RO_E_METADATA_INVALID_TYPE_FORMAT)
+    }
+    let n = units.len()
+    let name_start = pos_in
+    let pos = parse_qualified_name(units, pos_in)?
+    if pos < n && units[pos] == 0x0060u16 { // '`'
+        pos += 1u64
+        if pos >= n || units[pos] < 0x0031u16 || units[pos] > 0x0039u16 {
+            fail win32_abi_core.HResult.from_raw(RO_E_METADATA_INVALID_TYPE_FORMAT)
+        }
+        let arity: u32 = 0
+        while pos < n && units[pos] >= 0x0030u16 && units[pos] <= 0x0039u16 {
+            arity = arity * 10u32 + (units[pos] - 0x0030u16).to_u32()
+            if arity > WINRT_MAX_TYPE_ARITY {
+                fail win32_abi_core.HResult.from_raw(RO_E_METADATA_INVALID_TYPE_FORMAT)
+            }
+            pos += 1u64
+        }
+        if pos >= n || units[pos] != 0x003Cu16 { // '<'
+            fail win32_abi_core.HResult.from_raw(RO_E_METADATA_INVALID_TYPE_FORMAT)
+        }
+        let head: Vec<u16> = Vec.with_capacity(pos - name_start)
+        for i in name_start..pos {
+            head.push(units[i])
+        }
+        parts.push(move head)
+        pos += 1u64 // consume '<'
+        for arg_idx in 0u32..arity {
+            pos = skip_spaces(units, pos)
+            pos = parse_winrt_node(units, pos, depth + 1u32, mut parts)?
+            pos = skip_spaces(units, pos)
+            if arg_idx + 1u32 < arity {
+                if pos >= n || units[pos] != 0x002Cu16 { // ','
+                    fail win32_abi_core.HResult.from_raw(RO_E_METADATA_INVALID_TYPE_FORMAT)
+                }
+                pos += 1u64
+            } else {
+                if pos >= n || units[pos] != 0x003Eu16 { // '>'
+                    fail win32_abi_core.HResult.from_raw(RO_E_METADATA_INVALID_TYPE_FORMAT)
+                }
+                pos += 1u64
+            }
+        }
+        return pos
+    }
+    let leaf: Vec<u16> = Vec.with_capacity(pos - name_start)
+    for i in name_start..pos {
+        leaf.push(units[i])
+    }
+    parts.push(move leaf)
+    pos
+}
+
+/// Pure WinRT parameterized type-name parser returning parts in pre-order
+/// traversal (e.g. ``"Foo.Bar`2<A, B>"`` -> `["Foo.Bar`2", "A", "B"]`).
+pub fn parse_winrt_type_name(units: [u16]) -> Vec<Vec<u16>> fails { win32_abi_core.HResult } {
+    if units.len() == 0u64 {
+        fail win32_abi_core.HResult.from_raw(E_INVALIDARG)
+    }
+    for i in 0u64..units.len() {
+        if units[i] == 0u16 {
+            fail win32_abi_core.HResult.from_raw(E_INVALIDARG)
+        }
+    }
+    if units[0] == 0x0020u16 {
+        fail win32_abi_core.HResult.from_raw(RO_E_METADATA_INVALID_TYPE_FORMAT)
+    }
+    let parts: Vec<Vec<u16>> = Vec.new()
+    let end_pos = parse_winrt_node(units, 0u64, 0u32, mut parts)?
+    if end_pos != units.len() {
+        fail win32_abi_core.HResult.from_raw(RO_E_METADATA_INVALID_TYPE_FORMAT)
+    }
+    move parts
+}
+
+/// `wintypes.dll!RoParseTypeName`.
+pub fn ro_parse_type_name(
+    mut state: MediaExtraState,
+    type_name: u64,
+    parts_count: u64,
+    type_name_parts: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if parts_count != 0u64 {
+        let _ = guest_write_u32(parts_count, 0u32)
+    }
+    if type_name_parts != 0u64 {
+        let _ = guest_write_u64(type_name_parts, 0u64)
+    }
+    if parts_count == 0u64 || type_name_parts == 0u64 {
+        return E_POINTER
+    }
+    if state.destroyed {
+        return E_OUTOFMEMORY
+    }
+    let .Some(units) = read_hstring_units(type_name) else { return E_INVALIDARG }
+    let parts = match (try parse_winrt_type_name(units.view_of())) {
+        .Ok(p) => move p
+        .Err(hr) => return hr.raw
+    }
+    let count = parts.len()
+    let .Ok(arr_bytes) = (try port_bytes.checked_mul_u64(count, 8u64)) else { return E_OUTOFMEMORY }
+    let .Some(arr_va) = heap_alloc_zeroed(mut state, arr_bytes) else { return E_OUTOFMEMORY }
+    let created: Vec<u64> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let .Some(h) = create_hstring_from_units(mut state, parts[i].view_of()) else {
+            for j in 0u64..created.len() {
+                let _ = delete_hstring(mut state, created[j])
+            }
+            let _ = heap_free_tracked(mut state, arr_va)
+            return E_OUTOFMEMORY
+        }
+        created.push(h)
+        if !guest_write_u64(arr_va + i * 8u64, h) {
+            for j in 0u64..created.len() {
+                let _ = delete_hstring(mut state, created[j])
+            }
+            let _ = heap_free_tracked(mut state, arr_va)
+            return E_POINTER
+        }
+    }
+    if !guest_write_u32(parts_count, low_u32(count))
+        || !guest_write_u64(type_name_parts, arr_va)
+    {
+        for j in 0u64..created.len() {
+            let _ = delete_hstring(mut state, created[j])
+        }
+        let _ = heap_free_tracked(mut state, arr_va)
+        return E_POINTER
+    }
+    S_OK
+}
+
+/// `wintypes.dll!RoFreeParameterizedTypeExtra`.
+pub fn ro_free_parameterized_type_extra(
+    mut state: MediaExtraState,
+    extra: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if extra == 0u64 {
+        return
+    }
+    if state.hstrings.contains(extra) {
+        let _ = delete_hstring(mut state, extra)
+    } else if state.guest_allocs.contains(extra) {
+        let _ = heap_free_tracked(mut state, extra)
+    }
+}
+
+/// `wintypes.dll!RoResolveNamespace` -> `RO_E_METADATA_NAME_NOT_FOUND`.
+pub fn ro_resolve_namespace(
+    name: u64,
+    _windows_meta_data_dir: u64,
+    package_graph_dirs_count: u32,
+    package_graph_dirs: u64,
+    meta_data_file_paths_count: u64,
+    meta_data_file_paths: u64,
+    sub_namespaces_count: u64,
+    sub_namespaces: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if meta_data_file_paths_count != 0u64 {
+        let _ = guest_write_u32(meta_data_file_paths_count, 0u32)
+    }
+    if meta_data_file_paths != 0u64 {
+        let _ = guest_write_u64(meta_data_file_paths, 0u64)
+    }
+    if sub_namespaces_count != 0u64 {
+        let _ = guest_write_u32(sub_namespaces_count, 0u32)
+    }
+    if sub_namespaces != 0u64 {
+        let _ = guest_write_u64(sub_namespaces, 0u64)
+    }
+    let has_files_cnt = meta_data_file_paths_count != 0u64
+    let has_files_arr = meta_data_file_paths != 0u64
+    let has_subs_cnt = sub_namespaces_count != 0u64
+    let has_subs_arr = sub_namespaces != 0u64
+    if (!has_files_arr && !has_subs_arr)
+        || (has_files_cnt != has_files_arr)
+        || (has_subs_cnt != has_subs_arr)
+        || (package_graph_dirs_count > 0u32 && package_graph_dirs == 0u64)
+    {
+        return E_INVALIDARG
+    }
+    let .Some(units) = read_hstring_units(name) else { return E_INVALIDARG }
+    if units.len() == 0u64 {
+        return E_INVALIDARG
+    }
+    for i in 0u64..units.len() {
+        if units[i] == 0u16 {
+            return E_INVALIDARG
+        }
+    }
+    RO_E_METADATA_NAME_NOT_FOUND
+}
+
+/// `wintypes.dll!RoGetMetaDataFile` -> honest `E_NOTIMPL`.
+pub fn ro_get_meta_data_file(
+    _name: u64,
+    _meta_data_dispenser: u64,
+    meta_data_file_path: u64,
+    meta_data_import: u64,
+    type_def_token: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if meta_data_file_path != 0u64 {
+        let _ = guest_write_u64(meta_data_file_path, 0u64)
+    }
+    if meta_data_import != 0u64 {
+        let _ = guest_write_u64(meta_data_import, 0u64)
+    }
+    if type_def_token != 0u64 {
+        let _ = guest_write_u32(type_def_token, 0u32)
+    }
+    E_NOTIMPL
+}
+
+/// `wintypes.dll!RoGetBufferMarshaler` -> honest `E_NOTIMPL`.
+pub fn ro_get_buffer_marshaler(
+    buffer_marshaler: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if buffer_marshaler == 0u64 {
+        return E_POINTER
+    }
+    let _ = guest_write_u64(buffer_marshaler, 0u64)
+    E_NOTIMPL
+}
+
+/// `wintypes.dll!MetaDataGetDispenser` -> honest `E_NOTIMPL`.
+pub fn meta_data_get_dispenser(
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 {
+        return E_POINTER
+    }
+    let _ = guest_write_u64(ppv, 0u64)
+    if rclsid == 0u64 || riid == 0u64 {
+        return E_INVALIDARG
+    }
+    E_NOTIMPL
+}
+
+// ---------------------------------------------------------------------------
+// `xapofx1_5.dll`
+// ---------------------------------------------------------------------------
+
+/// Return `true` iff `g` matches one of the four XAPOFX CLSIDs (2.8+ or 2.7/1.5).
+pub fn is_known_xapofx_clsid(g: port_bytes.Guid) -> bool {
+    g == CLSID_FXEQ
+        || g == CLSID_FXMASTERINGLIMITER
+        || g == CLSID_FXREVERB
+        || g == CLSID_FXECHO
+        || g == CLSID_FXEQ_27
+        || g == CLSID_FXMASTERINGLIMITER_27
+        || g == CLSID_FXREVERB_27
+        || g == CLSID_FXECHO_27
+}
+
+/// `xapofx1_5.dll!CreateFX` (2-argument XAPOFX 1.5 ABI).
+pub fn create_fx(
+    clsid_va: u64,
+    p_effect: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_effect == 0u64 {
+        return E_POINTER
+    }
+    let _ = guest_write_u64(p_effect, 0u64)
+    let .Some(g) = guest_read_guid(clsid_va) else { return E_POINTER }
+    if !is_known_xapofx_clsid(g) {
+        return REGDB_E_CLASSNOTREG
+    }
+    E_NOTIMPL
+}
+
+// ---------------------------------------------------------------------------
+// `gameinput.dll`
+// ---------------------------------------------------------------------------
+
+/// `gameinput.dll!GameInputCreate` -> honest `E_NOTIMPL` after zeroing `*gameInput`.
+pub fn game_input_create(game_input: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if game_input == 0u64 {
+        return E_POINTER
+    }
+    let _ = guest_write_u64(game_input, 0u64)
+    E_NOTIMPL
+}
+
+// ---------------------------------------------------------------------------
+// `xmllite.dll` & `msxml6.dll`
+// ---------------------------------------------------------------------------
+
+priv fn zero_out_notimpl(pp: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp == 0u64 {
+        return E_POINTER
+    }
+    let _ = guest_write_u64(pp, 0u64)
+    E_NOTIMPL
+}
+
+/// `xmllite.dll!CreateXmlReader`.
+pub fn create_xml_reader(_riid: u64, ppv: u64, _p_malloc: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_notimpl(ppv)
+}
+
+/// `xmllite.dll!CreateXmlWriter`.
+pub fn create_xml_writer(_riid: u64, ppv: u64, _p_malloc: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_notimpl(ppv)
+}
+
+/// `xmllite.dll!CreateXmlReaderInputWithEncodingCodePage`.
+pub fn create_xml_reader_input_with_encoding_code_page(
+    _p_input_stream: u64,
+    _p_malloc: u64,
+    _n_encoding_code_page: u32,
+    _f_encoding_hint: i32,
+    _pwsz_base_uri: u64,
+    pp_input: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_notimpl(pp_input)
+}
+
+/// `xmllite.dll!CreateXmlReaderInputWithEncodingName`.
+pub fn create_xml_reader_input_with_encoding_name(
+    _p_input_stream: u64,
+    _p_malloc: u64,
+    _pwsz_encoding_name: u64,
+    _f_encoding_hint: i32,
+    _pwsz_base_uri: u64,
+    pp_input: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_notimpl(pp_input)
+}
+
+/// `xmllite.dll!CreateXmlWriterOutputWithEncodingCodePage`.
+pub fn create_xml_writer_output_with_encoding_code_page(
+    _p_output_stream: u64,
+    _p_malloc: u64,
+    _n_encoding_code_page: u32,
+    pp_output: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_notimpl(pp_output)
+}
+
+/// `xmllite.dll!CreateXmlWriterOutputWithEncodingName`.
+pub fn create_xml_writer_output_with_encoding_name(
+    _p_output_stream: u64,
+    _p_malloc: u64,
+    _pwsz_encoding_name: u64,
+    pp_output: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_notimpl(pp_output)
+}
+
+/// `msxml6.dll!DllGetClassObject` -> `CLASS_E_CLASSNOTAVAILABLE` after zeroing `*ppv`.
+pub fn msxml6_dll_get_class_object(
+    _rclsid: u64,
+    _riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 {
+        return E_POINTER
+    }
+    let _ = guest_write_u64(ppv, 0u64)
+    CLASS_E_CLASSNOTAVAILABLE
+}
+
+/// `msxml6.dll!DllCanUnloadNow` -> `S_FALSE`.
+pub fn msxml6_dll_can_unload_now() -> i32 {
+    S_FALSE
+}
+
+// ---------------------------------------------------------------------------
+// `riched20.dll`
+// ---------------------------------------------------------------------------
+
+/// `riched20.dll!CreateTextServices` -> honest `E_NOTIMPL` after zeroing `*ppUnk`.
+pub fn create_text_services(
+    _punk_outer: u64,
+    _p_text_host: u64,
+    pp_unk: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_notimpl(pp_unk)
+}
+
+/// `riched20.dll!REExtendedRegisterClass`.
+pub fn re_extended_register_class() -> i64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERROR_CALL_NOT_IMPLEMENTED)
+    0i64
+}
+
+/// `riched20.dll!RichEdit10ANSIWndProc`.
+pub fn rich_edit_10_ansi_wnd_proc(
+    _hwnd: u64,
+    _msg: u32,
+    _wparam: u64,
+    _lparam: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERROR_CALL_NOT_IMPLEMENTED)
+    0i64
+}
+
+/// `riched20.dll!RichEditANSIWndProc`.
+pub fn rich_edit_ansi_wnd_proc(
+    _hwnd: u64,
+    _msg: u32,
+    _wparam: u64,
+    _lparam: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERROR_CALL_NOT_IMPLEMENTED)
+    0i64
+}
+
+// ---------------------------------------------------------------------------
+// `mscoree.dll` (no fake CLR execution; never bypasses strong-name checks)
+// ---------------------------------------------------------------------------
+
+priv fn write_clr_wstr(
+    p_buffer: u64,
+    cch_buffer: u32,
+    p_dw_length: u64,
+    text: str,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_dw_length == 0u64 || (cch_buffer > 0u32 && p_buffer == 0u64) {
+        return E_POINTER
+    }
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    let required = low_u32(units.len() + 1u64) // includes trailing NUL
+    if !guest_write_u32(p_dw_length, required) {
+        return E_POINTER
+    }
+    if p_buffer == 0u64 || cch_buffer < required {
+        return STRSAFE_E_INSUFFICIENT_BUFFER
+    }
+    let enc = win32_rt_base.utf8_to_utf16le_z(text)
+    if !guest_write_exact(p_buffer, enc.view_of()) {
+        return E_POINTER
+    }
+    S_OK
+}
+
+/// `mscoree.dll!GetCORVersion` -> `"v4.0.30319"`.
+pub fn get_cor_version(
+    p_buffer: u64,
+    cch_buffer: u32,
+    p_dw_length: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_clr_wstr(p_buffer, cch_buffer, p_dw_length, CLR_VERSION_STRING)
+}
+
+/// `mscoree.dll!GetCORSystemDirectory`.
+pub fn get_cor_system_directory(
+    p_buffer: u64,
+    cch_buffer: u32,
+    p_dw_length: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_clr_wstr(p_buffer, cch_buffer, p_dw_length, CLR_SYSTEM_DIRECTORY)
+}
+
+/// `mscoree.dll!GetRequestedRuntimeVersion`.
+pub fn get_requested_runtime_version(
+    _p_exe: u64,
+    p_version: u64,
+    cch_buffer: u32,
+    p_dw_length: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_clr_wstr(p_version, cch_buffer, p_dw_length, CLR_VERSION_STRING)
+}
+
+/// `mscoree.dll!GetVersionFromProcess`.
+pub fn get_version_from_process(
+    h_process: u64,
+    p_version: u64,
+    cch_buffer: u32,
+    p_dw_length: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if h_process == 0u64 {
+        return E_HANDLE
+    }
+    write_clr_wstr(p_version, cch_buffer, p_dw_length, CLR_VERSION_STRING)
+}
+
+/// `mscoree.dll!CorBindToRuntimeEx` -> `CLR_E_SHIM_RUNTIMELOAD`.
+pub fn cor_bind_to_runtime_ex(
+    _pwsz_version: u64,
+    _pwsz_build_flavor: u64,
+    _startup_flags: u32,
+    _rclsid: u64,
+    _riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 {
+        return E_POINTER
+    }
+    let _ = guest_write_u64(ppv, 0u64)
+    CLR_E_SHIM_RUNTIMELOAD
+}
+
+/// `mscoree.dll!CorBindToRuntimeHost` -> `CLR_E_SHIM_RUNTIMELOAD`.
+pub fn cor_bind_to_runtime_host(
+    _pwsz_version: u64,
+    _pwsz_build_flavor: u64,
+    _pwsz_host_config_file: u64,
+    _p_reserved: u64,
+    _startup_flags: u32,
+    _rclsid: u64,
+    _riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 {
+        return E_POINTER
+    }
+    let _ = guest_write_u64(ppv, 0u64)
+    CLR_E_SHIM_RUNTIMELOAD
+}
+
+/// `mscoree.dll!CLRCreateInstance` -> honest `E_NOTIMPL`.
+pub fn clr_create_instance(
+    _clsid: u64,
+    _riid: u64,
+    pp_interface: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_notimpl(pp_interface)
+}
+
+/// `mscoree.dll!LoadLibraryShim` -> `E_FAIL`.
+pub fn load_library_shim(
+    _sz_dll_name: u64,
+    _sz_version: u64,
+    _pv_reserved: u64,
+    ph_mod_dll: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ph_mod_dll == 0u64 {
+        return E_POINTER
+    }
+    let _ = guest_write_u64(ph_mod_dll, 0u64)
+    E_FAIL
+}
+
+/// `mscoree.dll!CorExitProcess` (records exit code in `state`; never exits host).
+pub fn cor_exit_process(mut state: MediaExtraState, exit_code: i32) {
+    if !state.destroyed {
+        state.cor_exit_code = .Some(exit_code)
+    }
+}
+
+/// `mscoree.dll!StrongNameSignatureVerificationEx`.
+/// Fail-closed: unconditionally returns `FALSE` (`0`) and writes `*pfWasVerified = FALSE` (`0u8`).
+pub fn strong_name_signature_verification_ex(
+    mut state: MediaExtraState,
+    _wsz_file_path: u64,
+    _f_force_verification: u8,
+    pf_was_verified: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if pf_was_verified != 0u64 {
+        let _ = guest_write_u8(pf_was_verified, 0u8)
+    }
+    state.strong_name_error = CORSEC_E_CRYPTO
+    0u8
+}
+
+/// `mscoree.dll!StrongNameFreeBuffer`.
+pub fn strong_name_free_buffer(
+    mut state: MediaExtraState,
+    pb_memory: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if pb_memory != 0u64 && state.guest_allocs.contains(pb_memory) {
+        let _ = heap_free_tracked(mut state, pb_memory)
+    }
+}
+
+/// `mscoree.dll!StrongNameErrorInfo` -> `CORSEC_E_CRYPTO` (`0x8013_1430`).
+pub fn strong_name_error_info(state: MediaExtraState) -> u32 {
+    state.strong_name_error.cast_unsigned()
+}
+
+/// `mscoree.dll!GetRealProcAddress` -> honest `E_NOTIMPL`.
+pub fn get_real_proc_address(
+    _pwsz_proc_name: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_notimpl(ppv)
+}
+
+/// `mscoree.dll!_CorExeMain` -> `CLR_E_SHIM_RUNTIMELOAD` (never fakes execution).
+pub fn cor_exe_main() -> i32 {
+    CLR_E_SHIM_RUNTIMELOAD
+}
+
+/// `mscoree.dll!_CorDllMain` -> `FALSE` (never fakes execution).
+pub fn cor_dll_main(_h_inst: u64, _dw_reason: u32, _lp_reserved: u64) -> i32 {
+    WIN32_FALSE
+}

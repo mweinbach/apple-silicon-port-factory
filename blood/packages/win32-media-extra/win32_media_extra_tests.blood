@@ -1,0 +1,951 @@
+/// Comprehensive test suite for `win32_media_extra`.
+///
+/// Covers all 10 DLLs (`normaliz.dll`, `msacm32.dll`, `usp10.dll`,
+/// `wintypes.dll`, `xapofx1_5.dll`, `gameinput.dll`, `xmllite.dll`,
+/// `msxml6.dll`, `riched20.dll`, `mscoree.dll`), ABI constants and HRESULT bit
+/// patterns, handle tag `'7'` disjointness, `DllRegistry` registration and
+/// exclusion of `x3daudio1_7.dll` / `mpr.dll`, RFC 3492 Punycode vectors and
+/// overflow/label-length rejection, honest normalization fail-closed behavior,
+/// `msacm32` PCM U8/I16/F32 conversion + mono/stereo + linear resampling +
+/// `ACMERR_NOTPOSSIBLE` on non-PCM, `usp10` itemize/shape/place/CPtoX/XtoCP/
+/// ScriptString, `RoParseTypeName`, `StrongNameSignatureVerificationEx`
+/// fail-closed verification, stale handles, `+1` unaligned buffers, Win64
+/// `[rsp + 0x20 + k * 8]` dispatch, and idempotent `.destroy()`.
+namespace win32_media_extra
+
+priv fn alloc_scratch(pages: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let unit = if ps == 0u64 { 4096u64 } else { ps }
+    let len = unit * pages
+    let base = port_guest_mem.vm_alloc(0, len, port_guest_mem.PROT_RW, false)?
+    (base, len)
+}
+
+priv fn free_scratch(base: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.vm_free(base, len)).is_ok()
+    set_last_error(ERROR_SUCCESS)
+}
+
+priv fn wr_wstr(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(text)
+    assert guest_write_exact(va, enc.view_of())
+}
+
+priv fn wr_u16s_z(va: u64, units: [u16]) needs { port_guest_mem.GuestMemSys } {
+    assert guest_write_u16_slice(va, units)
+    assert guest_write_u16(va + units.len() * 2u64, 0u16)
+}
+
+priv fn rd_wstr_z(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let .Ok(s) = (try win32_rt_base.read_wstr_u16(va, MAX_GUEST_WSTR_UNITS)) else {
+        assert false
+        return ""
+    }
+    s
+}
+
+priv fn rd_cstr_z(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let .Ok(s) = (try win32_rt_base.read_cstr_u8(va, 4096u64)) else {
+        assert false
+        return ""
+    }
+    s
+}
+
+priv fn rd_u16(va: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = guest_read_u16(va) else { assert false; return 0u16 }
+    v
+}
+
+priv fn rd_u32(va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = guest_read_u32(va) else { assert false; return 0u32 }
+    v
+}
+
+priv fn rd_u64(va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = guest_read_u64(va) else { assert false; return 0u64 }
+    v
+}
+
+priv fn wr_wfx(va: u64, tag: u16, ch: u16, rate: u32, bits: u16) needs { port_guest_mem.GuestMemSys } {
+    let align = ch * (bits / 8u16)
+    let avg = rate * align.to_u32()
+    assert guest_write_u16(va + 0u64, tag)
+    assert guest_write_u16(va + 2u64, ch)
+    assert guest_write_u32(va + 4u64, rate)
+    assert guest_write_u32(va + 8u64, avg)
+    assert guest_write_u16(va + 12u64, align)
+    assert guest_write_u16(va + 14u64, bits)
+    assert guest_write_u16(va + 16u64, 0u16)
+}
+
+priv fn wr_stack(rsp: u64, k: u64, val: u64) needs { port_guest_mem.GuestMemSys } {
+    assert guest_write_u64(rsp + WIN64_STACK_ARG_BASE + k * 8u64, val)
+}
+
+priv fn wr_guid(va: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys } {
+    let raw = g.to_le_bytes()
+    assert guest_write_exact(va, raw)
+}
+
+test "abi constants, hresult bits, and registry registration" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4D45_5800_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 82u64
+    assert NORMALIZ_EXPORT_COUNT + MSACM32_EXPORT_COUNT + USP10_EXPORT_COUNT
+        + WINTYPES_EXPORT_COUNT + XAPOFX1_5_EXPORT_COUNT + GAMEINPUT_EXPORT_COUNT
+        + XMLLITE_EXPORT_COUNT + MSXML6_EXPORT_COUNT + RICHED20_EXPORT_COUNT
+        + MSCOREE_EXPORT_COUNT == EXPORT_COUNT
+    assert MEDIA_EXTRA_HANDLE_TAG == 0x3700_0000_0000_0000u64
+    assert RO_E_METADATA_NAME_NOT_FOUND.cast_unsigned() == 0x8000_000Fu32
+    assert RO_E_METADATA_INVALID_TYPE_FORMAT.cast_unsigned() == 0x8000_0011u32
+    assert USP_E_SCRIPT_NOT_IN_FONT.cast_unsigned() == 0x8004_0200u32
+    assert STRSAFE_E_INSUFFICIENT_BUFFER.cast_unsigned() == 0x8007_007Au32
+    assert CORSEC_E_CRYPTO.cast_unsigned() == 0x8013_1430u32
+    assert CLR_E_SHIM_RUNTIMELOAD.cast_unsigned() == 0x8013_1700u32
+    assert ACMSTREAMHEADER_SIZE_X64 == 128u32
+    assert ACMERR_NOTPOSSIBLE == 512u32
+    assert ACMSTREAMHEADER_STATUSF_DONE == 0x0001_0000u32
+    assert ACMSTREAMHEADER_STATUSF_PREPARED == 0x0002_0000u32
+
+    let reg = win32_abi_core.DllRegistry.new()
+    register_exports(mut reg)
+    assert reg.builtin_count() == EXPORT_COUNT
+    assert reg.dll_count() == 10u64
+    // Spot-check DLL ownership and ensure excluded DLLs are absent.
+    assert (try reg.resolve_name("normaliz.dll", "IdnToAscii")) == .Ok(.FnPtr(DISPATCH_BASE))
+    assert (try reg.resolve_name("xapofx1_5.dll", "CreateFX")) == .Ok(.FnPtr(DISPATCH_BASE + 53u64 * 16u64))
+    assert (try reg.resolve_name("xapofx1_4.dll", "CreateFX")) == .Ok(.FnPtr(DISPATCH_BASE + 53u64 * 16u64))
+    assert (try reg.resolve_name("mscoreei.dll", "_CorExeMain")).is_ok()
+    assert (try reg.resolve_name("x3daudio1_7.dll", "X3DAudioInitialize")).is_err()
+    assert (try reg.resolve_name("mpr.dll", "WNetGetUserW")).is_err()
+    assert (try reg.resolve_name("xmllite.dll", "DllGetClassObject")).is_err()
+    assert (try reg.resolve_name("msxml6.dll", "DllGetClassObject")).is_ok()
+
+    // Atomic validation for `register_exports_at`.
+    let reg2 = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg2, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg2, 0x1000u64, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg2, std.u64.MAX - 8u64, 16u64)) is .Err(.AddressOverflow)
+    assert reg2.builtin_count() == 0u64
+    assert (try register_exports_at(mut reg2, 0xFFFF_1000_0000_0000u64, 32u64)).is_ok()
+    assert reg2.builtin_count() == EXPORT_COUNT
+    assert (try reg2.resolve_name("normaliz.dll", "IdnToUnicode")) == .Ok(.FnPtr(0xFFFF_1000_0000_0020u64))
+
+    // Built-in PCM driver handle carries tag '7' and is not a kernel handle.
+    let st = MediaExtraState.new()
+    let drv = st.pcm_driver_id()
+    assert is_media_extra_handle(drv)
+    assert !win32_rt_base.is_valid_handle_bits(drv)
+    assert (drv >> 56) == 0x37u64
+}
+
+test "normaliz rfc3492 punycode vectors, roundtrip, and invalid inputs" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((base, len)) = (try alloc_scratch(2)) else { assert false; return }
+        defer free_scratch(base, len)
+
+        // Use +1 unaligned buffers throughout.
+        let src = base + 1u64
+        let dst = base + 513u64
+        let rt = base + 1025u64
+
+        // German: "bücher.example" -> "xn--bcher-kva.example" (and case-folding).
+        wr_wstr(src, "bücher.example")
+        let need = idn_to_ascii(0u32, src, -1i32, 0u64, 0i32)
+        assert need == 22i32 // 21 chars + NUL
+        assert idn_to_ascii(0u32, src, -1i32, dst, 21i32) == 0i32
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        assert idn_to_ascii(0u32, src, -1i32, dst, 64i32) == 22i32
+        assert rd_wstr_z(dst) == "xn--bcher-kva.example"
+
+        wr_wstr(src, "BÜCHER.EXAMPLE.")
+        assert idn_to_ascii(IDN_USE_STD3_ASCII_RULES, src, -1i32, dst, 64i32) == 23i32
+        assert rd_wstr_z(dst) == "xn--bcher-kva.example."
+
+        // Decomposed UTF-16 "bu\u0308cher\u3002example" -> "xn--bcher-kva.example".
+        let decomp_buf: [u16; 15] = [
+            0x0062u16, 0x0075u16, 0x0308u16, 0x0063u16, 0x0068u16, 0x0065u16, 0x0072u16,
+            0x3002u16, 0x0065u16, 0x0078u16, 0x0061u16, 0x006Du16, 0x0070u16, 0x006Cu16, 0x0065u16,
+        ]
+        wr_u16s_z(src, decomp_buf)
+        assert idn_to_ascii(0u32, src, -1i32, dst, 64i32) == 22i32
+        assert rd_wstr_z(dst) == "xn--bcher-kva.example"
+
+        // Round-trip back to Unicode.
+        assert idn_to_unicode(0u32, dst, -1i32, rt, 64i32) == 15i32
+        assert rd_wstr_z(rt) == "bücher.example"
+
+        // RFC 3492 Section 7.1 (A) Arabic (Egyptian).
+        let arabic: [u16; 17] = [
+            0x0644u16, 0x064Au16, 0x0647u16, 0x0645u16, 0x0627u16, 0x0628u16, 0x062Au16, 0x0643u16,
+            0x0644u16, 0x0645u16, 0x0648u16, 0x0634u16, 0x0639u16, 0x0631u16, 0x0628u16, 0x064Au16,
+            0x061Fu16,
+        ]
+        wr_u16s_z(src, arabic)
+        assert idn_to_ascii(0u32, src, -1i32, dst, 128i32) == 27i32 // 4 + 22 + NUL
+        assert rd_wstr_z(dst) == "xn--egbpdaj6bu4bxfgehfvwxn"
+        assert idn_to_unicode(0u32, dst, -1i32, rt, 128i32) == 18i32
+        for i in 0u64..17u64 {
+            assert rd_u16(rt + i * 2u64) == arabic[i]
+        }
+
+        // RFC 3492 Section 7.1 (B) Chinese (Simplified).
+        let chinese: [u16; 9] = [
+            0x4ED6u16, 0x4EECu16, 0x4E3Au16, 0x4EC0u16, 0x4E48u16,
+            0x4E0Du16, 0x8BF4u16, 0x4E2Du16, 0x6587u16,
+        ]
+        wr_u16s_z(src, chinese)
+        assert idn_to_ascii(0u32, src, -1i32, dst, 128i32) == 29i32 // 4 + 24 + NUL
+        assert rd_wstr_z(dst) == "xn--ihqwcrb4cv8a8dqg056pqjye"
+        assert idn_to_unicode(0u32, dst, -1i32, rt, 128i32) == 10i32
+        for i in 0u64..9u64 {
+            assert rd_u16(rt + i * 2u64) == chinese[i]
+        }
+
+        // RFC 3492 Section 7.1 (I) Japanese (Kanji and Hiragana).
+        wr_wstr(src, "なぜみんな日本語を話してくれないのか")
+        assert idn_to_ascii(0u32, src, -1i32, dst, 128i32) > 0i32
+        assert rd_wstr_z(dst) == "xn--n8jok5ay5dzabd5bym9f0cm5685rrjetr6pdxa"
+        assert idn_to_unicode(0u32, dst, -1i32, rt, 128i32) > 0i32
+        assert rd_wstr_z(rt) == "なぜみんな日本語を話してくれないのか"
+
+        // Overflow Punycode, truncated, empty, ascii-only xn--, and invalid prefix.
+        wr_wstr(src, "xn--99999999999999999")
+        assert idn_to_unicode(0u32, src, -1i32, dst, 128i32) == 0i32
+        assert get_last_error() == ERROR_INVALID_NAME
+
+        wr_wstr(src, "xn--")
+        assert idn_to_unicode(0u32, src, -1i32, dst, 128i32) == 0i32
+        assert get_last_error() == ERROR_INVALID_NAME
+
+        wr_wstr(src, "xn--abc-")
+        assert idn_to_unicode(0u32, src, -1i32, dst, 128i32) == 0i32
+        assert get_last_error() == ERROR_INVALID_NAME
+
+        wr_wstr(src, "xn--ü.example")
+        assert idn_to_ascii(0u32, src, -1i32, dst, 128i32) == 0i32
+        assert get_last_error() == ERROR_INVALID_NAME
+
+        wr_wstr(src, "a..b")
+        assert idn_to_ascii(0u32, src, -1i32, dst, 128i32) == 0i32
+        assert get_last_error() == ERROR_INVALID_NAME
+
+        // Label length 63 accepted, 64 rejected.
+        let s63: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let s64: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        wr_wstr(src, s63)
+        assert idn_to_ascii(0u32, src, -1i32, dst, 128i32) == 64i32
+        wr_wstr(src, s64)
+        assert idn_to_ascii(0u32, src, -1i32, dst, 128i32) == 0i32
+        assert get_last_error() == ERROR_INVALID_NAME
+
+        // STD3 rejects leading hyphen and underscore.
+        wr_wstr(src, "-bad.example")
+        assert idn_to_ascii(IDN_USE_STD3_ASCII_RULES, src, -1i32, dst, 64i32) == 0i32
+        assert get_last_error() == ERROR_INVALID_NAME
+
+        // Unpaired surrogate -> ERROR_NO_UNICODE_TRANSLATION.
+        assert guest_write_u16(src, 0xD800u16)
+        assert idn_to_ascii(0u32, src, 1i32, dst, 64i32) == 0i32
+        assert get_last_error() == ERROR_NO_UNICODE_TRANSLATION
+
+        // Unknown flags -> ERROR_INVALID_FLAGS.
+        wr_wstr(src, "example.com")
+        assert idn_to_ascii(0x100u32, src, -1i32, dst, 64i32) == 0i32
+        assert get_last_error() == ERROR_INVALID_FLAGS
+
+        // Nameprep folds case & composes Latin-1, rejects unsupported compat char.
+        wr_u16s_z(src, decomp_buf)
+        assert idn_to_nameprep_unicode(0u32, src, -1i32, dst, 64i32) == 15i32
+        assert rd_wstr_z(dst) == "bücher.example"
+        assert guest_write_u16(src, 0x00B2u16)
+        assert idn_to_nameprep_unicode(0u32, src, 1i32, dst, 64i32) == 0i32
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+
+        // Pure punycode codec error checks ('9' = digit 35 >= TMAX always, overflows w).
+        let ov = std.bytes.of_str("9999999999")
+        assert (try punycode_decode(ov.view_of())) == .Err(.Overflow)
+        let trunc = std.bytes.of_str("99")
+        assert (try punycode_decode(trunc.view_of())) == .Err(.Truncated)
+        let bad_dig = std.bytes.of_str("abc!")
+        assert (try punycode_decode(bad_dig.view_of())) == .Err(.InvalidDigit)
+        let bad_cp: [u32; 1] = [0xD800u32]
+        assert (try punycode_encode(bad_cp)) == .Err(.InvalidCodePoint)
+
+        // Truncated/invalid-digit xn-- label, raw Punycode mode, and non-ASCII label > 63 chars.
+        wr_wstr(src, "xn--bcher-kv")
+        assert idn_to_unicode(0u32, src, -1i32, dst, 128i32) == 0i32
+        assert get_last_error() == ERROR_INVALID_NAME
+        wr_wstr(src, "xn--a!b")
+        assert idn_to_unicode(0u32, src, -1i32, dst, 128i32) == 0i32
+        assert get_last_error() == ERROR_INVALID_NAME
+        wr_wstr(src, "xn--9999999")
+        assert idn_to_unicode(0u32, src, -1i32, dst, 128i32) == 0i32
+        assert get_last_error() == ERROR_INVALID_NAME
+        wr_wstr(src, "bücher")
+        assert idn_to_ascii(IDN_RAW_PUNYCODE, src, -1i32, dst, 64i32) == 10i32
+        assert rd_wstr_z(dst) == "bcher-kva"
+        assert idn_to_unicode(IDN_RAW_PUNYCODE, dst, -1i32, rt, 64i32) == 7i32
+        assert rd_wstr_z(rt) == "bücher"
+        // 56 ASCII 'a' + 'ü' encodes to >= 64 octets ("xn--" + 56 + "-" + >=3) -> rejected.
+        let s56_u: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaü"
+        wr_wstr(src, s56_u)
+        assert idn_to_ascii(0u32, src, -1i32, dst, 128i32) == 0i32
+        assert get_last_error() == ERROR_INVALID_NAME
+    }
+}
+
+test "normaliz normalization forms and fail-closed honesty" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((base, len)) = (try alloc_scratch(1)) else { assert false; return }
+        defer free_scratch(base, len)
+
+        let src = base + 3u64
+        let dst = base + 259u64
+
+        // Pure ASCII pass-through across all four forms.
+        wr_wstr(src, "Hello-ASCII_123!")
+        assert is_normalized_string(NORMALIZATION_C, src, -1i32) == WIN32_TRUE
+        assert is_normalized_string(NORMALIZATION_D, src, -1i32) == WIN32_TRUE
+        assert is_normalized_string(NORMALIZATION_KC, src, -1i32) == WIN32_TRUE
+        assert is_normalized_string(NORMALIZATION_KD, src, -1i32) == WIN32_TRUE
+        assert normalize_string(NORMALIZATION_C, src, -1i32, dst, 64i32) == 17i32
+        assert rd_wstr_z(dst) == "Hello-ASCII_123!"
+
+        // Latin-1 NFD <-> NFC: "cafe\u0301" <-> "café".
+        let cafe_nfd: [u16; 5] = [0x0063u16, 0x0061u16, 0x0066u16, 0x0065u16, 0x0301u16]
+        wr_u16s_z(src, cafe_nfd)
+        assert is_normalized_string(NORMALIZATION_C, src, 5i32) == WIN32_FALSE
+        assert get_last_error() == ERROR_SUCCESS
+        assert is_normalized_string(NORMALIZATION_D, src, 5i32) == WIN32_TRUE
+        assert normalize_string(NORMALIZATION_C, src, 5i32, dst, 0i32) == 4i32
+        assert normalize_string(NORMALIZATION_C, src, 5i32, dst, 2i32) == -4i32
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        assert normalize_string(NORMALIZATION_C, src, 5i32, dst, 8i32) == 4i32
+        assert rd_u16(dst + 6u64) == 0x00E9u16
+
+        // Decompose "café" -> "cafe\u0301".
+        wr_wstr(src, "café")
+        assert is_normalized_string(NORMALIZATION_D, src, 4i32) == WIN32_FALSE
+        assert get_last_error() == ERROR_SUCCESS
+        assert normalize_string(NORMALIZATION_D, src, 4i32, dst, 8i32) == 5i32
+        assert rd_u16(dst + 6u64) == 0x0065u16
+        assert rd_u16(dst + 8u64) == 0x0301u16
+
+        // Canonical ordering in NFD: CCC 202 (0x0327) sorts before CCC 230 (0x0301).
+        let unord: [u16; 3] = [0x0061u16, 0x0301u16, 0x0327u16]
+        wr_u16s_z(src, unord)
+        assert is_normalized_string(NORMALIZATION_D, src, 3i32) == WIN32_FALSE
+        assert get_last_error() == ERROR_SUCCESS
+        assert normalize_string(NORMALIZATION_D, src, 3i32, dst, 8i32) == 3i32
+        assert rd_u16(dst + 2u64) == 0x0327u16
+        assert rd_u16(dst + 4u64) == 0x0301u16
+
+        // Combining mark / pair outside bundled table -> honest ERROR_NOT_SUPPORTED.
+        let s_acute: [u16; 2] = [0x0053u16, 0x0301u16] // composes to U+015A outside Latin-1
+        wr_u16s_z(src, s_acute)
+        assert is_normalized_string(NORMALIZATION_C, src, 2i32) == WIN32_FALSE
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+        assert normalize_string(NORMALIZATION_C, src, 2i32, dst, 8i32) == 0i32
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+
+        let e_ogonek: [u16; 2] = [0x0065u16, 0x0328u16]
+        wr_u16s_z(src, e_ogonek)
+        assert is_normalized_string(NORMALIZATION_D, src, 2i32) == WIN32_FALSE
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+
+        // Invalid form.
+        assert is_normalized_string(NORMALIZATION_OTHER, src, 1i32) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+    }
+}
+
+test "msacm32 pcm conversions, header validation, non-pcm rejection, and stale handles" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((base, len)) = (try alloc_scratch(2)) else { assert false; return }
+        defer free_scratch(base, len)
+
+        let st = MediaExtraState.new()
+        defer st.destroy()
+        assert acm_get_version() == 0x0500_0000u32
+
+        let drv_id = st.pcm_driver_id()
+        let metric_out = base + 1u64
+        assert acm_metrics(st, 0u64, ACM_METRIC_COUNT_DRIVERS, metric_out) == MMSYSERR_NOERROR
+        assert rd_u32(metric_out) == 1u32
+        assert acm_metrics(st, 0u64, ACM_METRIC_COUNT_CODECS, metric_out) == MMSYSERR_NOERROR
+        assert rd_u32(metric_out) == 0u32
+        assert acm_metrics(st, 0u64, ACM_METRIC_MAX_SIZE_FORMAT, metric_out) == MMSYSERR_NOERROR
+        assert rd_u32(metric_out) == 18u32
+        assert acm_metrics(st, drv_id, ACM_METRIC_DRIVER_SUPPORT, metric_out) == MMSYSERR_NOERROR
+        assert rd_u32(metric_out) == ACMDRIVERDETAILS_SUPPORTF_CONVERTER
+        assert acm_metrics(st, 0x3700_0000_0000_999Cu64, ACM_METRIC_DRIVER_SUPPORT, metric_out) == MMSYSERR_INVALHANDLE
+
+        // acmDriverEnum cannot invoke raw guest callbacks -> honest NOTSUPPORTED.
+        assert acm_driver_enum(st, 0u64, 0u64, 0u32) == MMSYSERR_INVALPARAM
+        assert acm_driver_enum(st, 0x1000u64, 0u64, 0x1u32) == MMSYSERR_INVALFLAG
+        assert acm_driver_enum(st, 0x1000u64, 0u64, 0u32) == MMSYSERR_NOTSUPPORTED
+
+        // Driver details A/W at +1 unaligned VA.
+        let dd = base + 65u64
+        assert guest_write_u32(dd, ACMDRIVERDETAILSA_SIZE_X64)
+        assert acm_driver_details_a(st, drv_id, dd, 0u32) == MMSYSERR_NOERROR
+        assert rd_u32(dd + 4u64) == ACMDRIVERDETAILS_FCCTYPE_AUDIOCODEC
+        assert rd_cstr_z(dd + 48u64) == "PCM Converter"
+        assert guest_write_u32(dd, 128u32) // partial query
+        assert acm_driver_details_w(st, drv_id, dd, 0u32) == MMSYSERR_NOERROR
+        assert rd_u32(dd) == 128u32
+        assert rd_wstr_z(dd + 48u64) == "PCM Converter"
+
+        // Open driver & verify format tag/details/suggest.
+        let phad = base + 17u64
+        assert acm_driver_open(mut st, phad, drv_id, 0u32) == MMSYSERR_NOERROR
+        let had = rd_u64(phad)
+        assert is_media_extra_handle(had)
+
+        let ft = base + 2049u64
+        assert guest_write_u32(ft, ACMFORMATTAGDETAILSA_SIZE_X64)
+        assert guest_write_u32(ft + 8u64, WAVE_FORMAT_PCM.to_u32())
+        assert acm_format_tag_details_a(st, had, ft, ACM_FORMATTAGDETAILSF_FORMATTAG) == MMSYSERR_NOERROR
+        assert rd_cstr_z(ft + 24u64) == "PCM"
+        assert guest_write_u32(ft, ACMFORMATTAGDETAILSW_SIZE_X64)
+        assert guest_write_u32(ft + 4u64, 1u32)
+        assert acm_format_tag_details_w(st, had, ft, ACM_FORMATTAGDETAILSF_INDEX) == MMSYSERR_NOERROR
+        assert rd_wstr_z(ft + 24u64) == "IEEE Float"
+
+        let wfx_src = base + 2501u64
+        let wfx_dst = base + 2561u64
+        let fd = base + 2193u64
+        assert guest_zero(fd, ACMFORMATDETAILSW_SIZE_X64.to_u64())
+        assert guest_write_u32(fd, ACMFORMATDETAILSA_SIZE_X64)
+        assert guest_write_u32(fd + 4u64, 1u32)
+        assert guest_write_u32(fd + 8u64, WAVE_FORMAT_PCM.to_u32())
+        assert guest_write_u64(fd + 16u64, wfx_dst)
+        assert guest_write_u32(fd + 24u64, 18u32)
+        assert acm_format_details_a(st, had, fd, ACM_FORMATDETAILSF_INDEX) == MMSYSERR_NOERROR
+        assert rd_cstr_z(fd + 28u64) == "44100 Hz, 16 Bit, Stereo"
+        assert guest_write_u32(fd, ACMFORMATDETAILSW_SIZE_X64)
+        assert acm_format_details_w(st, had, fd, ACM_FORMATDETAILSF_FORMAT) == MMSYSERR_NOERROR
+        assert rd_wstr_z(fd + 28u64) == "44100 Hz, 16 Bit, Stereo"
+        wr_wfx(wfx_src, WAVE_FORMAT_PCM, 1u16, 44_100u32, 16u16)
+        assert acm_format_suggest(st, had, wfx_src, wfx_dst, 18u32, 0u32) == MMSYSERR_NOERROR
+        assert rd_u16(wfx_dst + 2u64) == 1u16 && rd_u32(wfx_dst + 4u64) == 44_100u32
+
+        // 1) I16 mono -> I16 stereo at +1 unaligned header & buffers.
+        wr_wfx(wfx_dst, WAVE_FORMAT_PCM, 2u16, 44_100u32, 16u16)
+        let phas = base + 33u64
+        assert acm_stream_open(mut st, phas, had, wfx_src, wfx_dst, 0u64, 0u64, 0u64, 0u32) == MMSYSERR_NOERROR
+        let has = rd_u64(phas)
+        assert is_media_extra_handle(has)
+        // Driver cannot close while stream is open.
+        assert acm_driver_close(mut st, had, 0u32) == MMSYSERR_HANDLEBUSY
+
+        assert acm_stream_size(st, has, 6u32, metric_out, ACM_STREAMSIZEF_SOURCE) == MMSYSERR_NOERROR
+        assert rd_u32(metric_out) == 12u32
+        assert acm_stream_size(st, has, 12u32, metric_out, ACM_STREAMSIZEF_DESTINATION) == MMSYSERR_NOERROR
+        assert rd_u32(metric_out) == 6u32
+
+        let src_buf = base + 2701u64
+        let dst_buf = base + 2801u64
+        let ash = base + 3001u64
+        assert guest_write_u16(src_buf + 0u64, i16_to_u16(1000i16))
+        assert guest_write_u16(src_buf + 2u64, i16_to_u16(-2000i16))
+        assert guest_write_u16(src_buf + 4u64, i16_to_u16(32767i16))
+        assert guest_zero(ash, 128u64)
+        // Reject undersized cbStruct (< 128).
+        assert guest_write_u32(ash, 124u32)
+        assert acm_stream_prepare_header(mut st, has, ash, 0u32) == MMSYSERR_INVALPARAM
+
+        assert guest_write_u32(ash, ACMSTREAMHEADER_SIZE_X64)
+        assert guest_write_u64(ash + 16u64, src_buf)
+        assert guest_write_u32(ash + 24u64, 6u32)
+        assert guest_write_u64(ash + 40u64, dst_buf)
+        assert guest_write_u32(ash + 48u64, 12u32)
+        // Unprepared convert -> ACMERR_UNPREPARED.
+        assert acm_stream_convert(st, has, ash, 0u32) == ACMERR_UNPREPARED
+        // Forged PREPARED bit -> still ACMERR_UNPREPARED.
+        assert guest_write_u32(ash + 4u64, ACMSTREAMHEADER_STATUSF_PREPARED)
+        assert acm_stream_convert(st, has, ash, 0u32) == ACMERR_UNPREPARED
+        assert guest_write_u32(ash + 4u64, 0u32)
+
+        assert acm_stream_prepare_header(mut st, has, ash, 0u32) == MMSYSERR_NOERROR
+        assert (rd_u32(ash + 4u64) & ACMSTREAMHEADER_STATUSF_PREPARED) != 0u32
+        assert acm_stream_convert(st, has, ash, ACM_STREAMCONVERTF_START | ACM_STREAMCONVERTF_END) == MMSYSERR_NOERROR
+        assert (rd_u32(ash + 4u64) & ACMSTREAMHEADER_STATUSF_DONE) != 0u32
+        assert rd_u32(ash + 28u64) == 6u32
+        assert rd_u32(ash + 52u64) == 12u32
+        assert u16_to_i16(rd_u16(dst_buf + 0u64)) == 1000i16
+        assert u16_to_i16(rd_u16(dst_buf + 2u64)) == 1000i16
+        assert u16_to_i16(rd_u16(dst_buf + 4u64)) == -2000i16
+        assert u16_to_i16(rd_u16(dst_buf + 6u64)) == -2000i16
+        assert u16_to_i16(rd_u16(dst_buf + 8u64)) == 32767i16
+        assert u16_to_i16(rd_u16(dst_buf + 10u64)) == 32767i16
+
+        assert acm_stream_reset(st, has, 0u32) == MMSYSERR_NOERROR
+        assert acm_stream_unprepare_header(mut st, has, ash, 0u32) == MMSYSERR_NOERROR
+        assert (rd_u32(ash + 4u64) & ACMSTREAMHEADER_STATUSF_PREPARED) == 0u32
+        assert acm_stream_close(mut st, has, 0u32) == MMSYSERR_NOERROR
+        // Stale stream handle rejected.
+        assert acm_stream_close(mut st, has, 0u32) == MMSYSERR_INVALHANDLE
+        assert acm_stream_reset(st, has, 0u32) == MMSYSERR_INVALHANDLE
+        assert acm_driver_close(mut st, had, 0u32) == MMSYSERR_NOERROR
+        assert acm_driver_close(mut st, had, 0u32) == MMSYSERR_INVALHANDLE
+
+        // 2) U8 mono -> I16 mono (0 -> -32768, 128 -> 0, 255 -> 32512).
+        wr_wfx(wfx_src, WAVE_FORMAT_PCM, 1u16, 22_050u32, 8u16)
+        wr_wfx(wfx_dst, WAVE_FORMAT_PCM, 1u16, 22_050u32, 16u16)
+        assert acm_stream_open(mut st, phas, 0u64, wfx_src, wfx_dst, 0u64, 0u64, 0u64, 0u32) == MMSYSERR_NOERROR
+        let has2 = rd_u64(phas)
+        let u8_in: [u8; 3] = [0u8, 128u8, 255u8]
+        assert guest_write_exact(src_buf, u8_in)
+        assert guest_zero(ash, 128u64)
+        assert guest_write_u32(ash, ACMSTREAMHEADER_SIZE_X64)
+        assert guest_write_u64(ash + 16u64, src_buf)
+        assert guest_write_u32(ash + 24u64, 3u32)
+        assert guest_write_u64(ash + 40u64, dst_buf)
+        assert guest_write_u32(ash + 48u64, 6u32)
+        assert acm_stream_prepare_header(mut st, has2, ash, 0u32) == MMSYSERR_NOERROR
+        assert acm_stream_convert(st, has2, ash, 0u32) == MMSYSERR_NOERROR
+        assert u16_to_i16(rd_u16(dst_buf + 0u64)) == -32768i16
+        assert u16_to_i16(rd_u16(dst_buf + 2u64)) == 0i16
+        assert u16_to_i16(rd_u16(dst_buf + 4u64)) == 32512i16
+        assert acm_stream_close(mut st, has2, 0u32) == MMSYSERR_NOERROR
+
+        // 3) F32 stereo -> I16 mono with 2x linear upsampling (22050 -> 44100).
+        wr_wfx(wfx_src, WAVE_FORMAT_IEEE_FLOAT, 2u16, 22_050u32, 32u16)
+        wr_wfx(wfx_dst, WAVE_FORMAT_PCM, 1u16, 44_100u32, 16u16)
+        assert acm_stream_open(mut st, phas, 0u64, wfx_src, wfx_dst, 0u64, 0u64, 0u64, 0u32) == MMSYSERR_NOERROR
+        let has3 = rd_u64(phas)
+        // Frame 0: (0.0, 0.0), Frame 1: (0.5, 0.5) -> midpoint frame 1 should be ~0.25 (8192).
+        assert guest_write_u32(src_buf + 0u64, std.f32.to_bits(0.0f32))
+        assert guest_write_u32(src_buf + 4u64, std.f32.to_bits(0.0f32))
+        assert guest_write_u32(src_buf + 8u64, std.f32.to_bits(0.5f32))
+        assert guest_write_u32(src_buf + 12u64, std.f32.to_bits(0.5f32))
+        assert guest_zero(ash, 128u64)
+        assert guest_write_u32(ash, ACMSTREAMHEADER_SIZE_X64)
+        assert guest_write_u64(ash + 16u64, src_buf)
+        assert guest_write_u32(ash + 24u64, 16u32)
+        assert guest_write_u64(ash + 40u64, dst_buf)
+        assert guest_write_u32(ash + 48u64, 8u32)
+        assert acm_stream_prepare_header(mut st, has3, ash, 0u32) == MMSYSERR_NOERROR
+        assert acm_stream_convert(st, has3, ash, 0u32) == MMSYSERR_NOERROR
+        assert rd_u32(ash + 52u64) == 8u32
+        assert u16_to_i16(rd_u16(dst_buf + 0u64)) == 0i16
+        assert u16_to_i16(rd_u16(dst_buf + 2u64)) == 8192i16
+        assert u16_to_i16(rd_u16(dst_buf + 4u64)) == 16384i16
+        // Oversized buffer rejected by prepare.
+        assert guest_zero(ash, 128u64)
+        assert guest_write_u32(ash, ACMSTREAMHEADER_SIZE_X64)
+        assert guest_write_u64(ash + 16u64, src_buf)
+        assert guest_write_u32(ash + 24u64, ACM_MAX_BUFFER_BYTES + 1u32)
+        assert guest_write_u64(ash + 40u64, dst_buf)
+        assert guest_write_u32(ash + 48u64, 16u32)
+        assert acm_stream_prepare_header(mut st, has3, ash, 0u32) == MMSYSERR_NOMEM
+        assert acm_stream_close(mut st, has3, 0u32) == MMSYSERR_NOERROR
+
+        // 4) Non-PCM codecs (ADPCM=2, MP3=0x55) -> ACMERR_NOTPOSSIBLE (512).
+        wr_wfx(wfx_src, 0x0002u16, 2u16, 44_100u32, 4u16)
+        wr_wfx(wfx_dst, WAVE_FORMAT_PCM, 2u16, 44_100u32, 16u16)
+        assert acm_stream_open(mut st, phas, 0u64, wfx_src, wfx_dst, 0u64, 0u64, 0u64, 0u32) == ACMERR_NOTPOSSIBLE
+        wr_wfx(wfx_src, 0x0055u16, 2u16, 44_100u32, 16u16)
+        assert acm_stream_open(mut st, 0u64, 0u64, wfx_src, wfx_dst, 0u64, 0u64, 0u64, ACM_STREAMOPENF_QUERY) == ACMERR_NOTPOSSIBLE
+    }
+}
+
+test "usp10 itemize, shape, place, cptoX/XtoCP, script string, and rtl honesty" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((base, len)) = (try alloc_scratch(2)) else { assert false; return }
+        defer free_scratch(base, len)
+
+        let st = MediaExtraState.new()
+        defer st.destroy()
+
+        let text = base + 1u64
+        let items = base + 129u64
+        let tags = base + 257u64
+        let c_items = base + 321u64
+        wr_wstr(text, "Hi  go") // 6 chars -> 3 runs: "Hi" (0), "  " (2), "go" (4), sentinel (6)
+
+        // Two-call E_OUTOFMEMORY sizing (3 runs require 4 slots incl. sentinel).
+        assert script_itemize(text, 6i32, 3i32, 0u64, 0u64, items, c_items) == E_OUTOFMEMORY
+        assert script_itemize_open_type(text, 6i32, 4i32, 0u64, 0u64, items, tags, c_items) == S_OK
+        assert rd_u32(c_items) == 3u32
+        assert rd_u32(items + 0u64) == 0u32
+        assert rd_u32(items + 8u64) == 2u32
+        assert rd_u32(items + 16u64) == 4u32
+        assert rd_u32(items + 24u64) == 6u32 // sentinel
+        assert rd_u32(tags + 0u64) == OPENTYPE_TAG_LATN
+        assert rd_u32(tags + 4u64) == OPENTYPE_TAG_DFLT
+        assert rd_u32(tags + 8u64) == OPENTYPE_TAG_LATN
+
+        // Shape + two-call E_OUTOFMEMORY sizing + cache handle.
+        let psc = base + 401u64
+        let glyphs = base + 417u64
+        let clust = base + 481u64
+        let sva = base + 545u64
+        let c_glyphs = base + 609u64
+        assert guest_write_u64(psc, 0u64)
+        assert script_shape(mut st, 0u64, psc, text, 6i32, 5i32, items + 4u64, glyphs, clust, sva, c_glyphs) == E_OUTOFMEMORY
+        let cache = rd_u64(psc)
+        assert is_media_extra_handle(cache)
+        assert script_shape(mut st, 0u64, psc, text, 6i32, 6i32, items + 4u64, glyphs, clust, sva, c_glyphs) == S_OK
+        assert rd_u32(c_glyphs) == 6u32
+        assert rd_u16(glyphs + 0u64) == 0x0048u16 // 'H'
+        assert rd_u16(glyphs + 2u64) == 0x0069u16 // 'i'
+        assert rd_u16(clust + 10u64) == 5u16
+
+        // Place.
+        let adv = base + 701u64
+        let goff = base + 765u64
+        let abc = base + 893u64
+        assert script_place(mut st, 0u64, psc, glyphs, 6i32, sva, items + 4u64, adv, goff, abc) == S_OK
+        assert rd_u32(adv + 0u64) == 8u32
+        assert rd_u32(adv + 20u64) == 8u32
+        assert rd_u32(abc + 4u64) == 48u32 // 6 * 8
+
+        // ScriptCPtoX & ScriptXtoCP.
+        let out_x = base + 925u64
+        let out_cp = base + 933u64
+        let out_tr = base + 941u64
+        assert script_cp_to_x(2i32, 0i32, 6i32, 6i32, clust, sva, adv, items + 4u64, out_x) == S_OK
+        assert rd_u32(out_x) == 16u32
+        assert script_cp_to_x(2i32, 1i32, 6i32, 6i32, clust, sva, adv, items + 4u64, out_x) == S_OK
+        assert rd_u32(out_x) == 24u32
+        assert script_x_to_cp(18i32, 6i32, 6i32, clust, sva, adv, items + 4u64, out_cp, out_tr) == S_OK
+        assert rd_u32(out_cp) == 2u32 && rd_u32(out_tr) == 0u32
+        assert script_x_to_cp(21i32, 6i32, 6i32, clust, sva, adv, items + 4u64, out_cp, out_tr) == S_OK
+        assert rd_u32(out_cp) == 2u32 && rd_u32(out_tr) == 1u32
+        assert script_x_to_cp(-3i32, 6i32, 6i32, clust, sva, adv, items + 4u64, out_cp, out_tr) == S_OK
+        assert rd_u32(out_cp).cast_signed() == -1i32 && rd_u32(out_tr) == 1u32
+        assert script_x_to_cp(100i32, 6i32, 6i32, clust, sva, adv, items + 4u64, out_cp, out_tr) == S_OK
+        assert rd_u32(out_cp) == 6u32 && rd_u32(out_tr) == 0u32
+
+        // Break, LogicalWidths, FontProperties, CMap, Properties, DigitSub, IsComplex.
+        let sla = base + 961u64
+        assert script_break(text, 6i32, items + 4u64, sla) == S_OK
+        assert (guest_read_u8(sla + 2u64) ?? 0u8) & SCRIPT_LOGATTR_FWHITESPACE != 0u8
+        assert (guest_read_u8(sla + 4u64) ?? 0u8) & SCRIPT_LOGATTR_FSOFTBREAK != 0u8
+
+        let dx = base + 1001u64
+        assert script_get_logical_widths(items + 4u64, 6i32, 6i32, adv, clust, sva, dx) == S_OK
+        assert rd_u32(dx + 0u64) == 8u32
+
+        let sfp = base + 1057u64
+        assert guest_write_u32(sfp, 16u32)
+        assert script_get_font_properties(mut st, 0u64, psc, sfp) == S_OK
+        assert rd_u16(sfp + 4u64) == 0x0020u16
+        assert rd_u16(sfp + 6u64) == 0x003Fu16
+
+        let cmap_out = base + 1101u64
+        assert script_get_cmap(mut st, 0u64, psc, text, 2i32, 0u32, cmap_out) == S_OK
+        assert rd_u16(cmap_out) == 0x0048u16
+        assert script_get_cmap(mut st, 0u64, psc, text, 2i32, SGCM_RTL, cmap_out) == E_NOTIMPL
+
+        let pp_sp = base + 1121u64
+        let n_sp = base + 1129u64
+        assert script_get_properties(mut st, pp_sp, n_sp) == S_OK
+        assert rd_u32(n_sp) == 3u32 && rd_u64(pp_sp) != 0u64
+
+        let sds = base + 1153u64
+        assert script_record_digit_substitution(0x0409u32, sds) == S_OK
+        assert rd_u32(sds + 4u64) == SCRIPT_DIGITSUBSTITUTE_NONE
+
+        assert script_is_complex(text, 2i32, SIC_COMPLEX) == S_FALSE
+        assert script_is_complex(text, 6i32, SIC_NEUTRAL) == S_OK
+
+        // ScriptStringAnalyse lifecycle + stale rejection + cross-kind rejection.
+        let pssa = base + 1201u64
+        assert script_string_analyse(
+            mut st, 0u64, text, 6i32, 16i32, -1i32, 0u32, 0i32, 0u64, 0u64, 0u64, 0u64, 0u64, pssa,
+        ) == S_OK
+        let ssa = rd_u64(pssa)
+        assert is_media_extra_handle(ssa)
+        let psz = script_string_p_size(st, ssa)
+        assert psz != 0u64 && rd_u32(psz) == 48u32 && rd_u32(psz + 4u64) == 16u32
+        let pcout = script_string_pc_out_chars(st, ssa)
+        assert pcout != 0u64 && rd_u32(pcout) == 6u32
+        assert script_string_cp_to_x(st, ssa, 3i32, 0i32, out_x) == S_OK && rd_u32(out_x) == 24u32
+        assert script_string_x_to_cp(st, ssa, 24i32, out_cp, out_tr) == S_OK && rd_u32(out_cp) == 3u32
+        assert script_string_out(st, ssa, 0i32, 0i32, 0u32, 0u64, 0i32, 0i32, 0i32) == E_NOTIMPL
+        assert script_string_free(mut st, pssa) == S_OK
+        assert rd_u64(pssa) == 0u64
+        assert script_string_p_size(st, ssa) == 0u64
+        assert script_string_out(st, ssa, 0i32, 0i32, 0u32, 0u64, 0i32, 0i32, 0i32) == E_INVALIDARG
+        // Cross-kind handle rejected.
+        assert guest_write_u64(pssa, st.pcm_driver_id())
+        assert script_string_free(mut st, pssa) == E_INVALIDARG
+
+        // Free cache and confirm stale handle fails.
+        assert script_free_cache(mut st, psc) == S_OK
+        assert rd_u64(psc) == 0u64
+        assert guest_write_u64(psc, cache)
+        assert script_free_cache(mut st, psc) == E_INVALIDARG
+
+        // Honest E_NOTIMPL on RTL / complex text & non-empty OpenType feature ranges.
+        let rtl_text = base + 1301u64
+        assert guest_write_u16(rtl_text, 0x05D0u16) // Hebrew Alef
+        assert script_is_complex(rtl_text, 1i32, SIC_COMPLEX) == S_OK
+        assert script_itemize(rtl_text, 1i32, 4i32, 0u64, 0u64, items, c_items) == E_NOTIMPL
+        assert script_shape_open_type(
+            mut st, 0u64, psc, items + 4u64, OPENTYPE_TAG_LATN, 0u32, 0u64, 0u64, 1i32,
+            text, 2i32, 4i32, clust, base + 1400u64, glyphs, base + 1500u64, c_glyphs,
+        ) == E_NOTIMPL
+        assert script_place_open_type(
+            mut st, 0u64, psc, items + 4u64, OPENTYPE_TAG_LATN, 0u32, 0u64, 0u64, 1i32,
+            text, clust, base + 1400u64, 2i32, glyphs, base + 1500u64, 2i32, adv, goff, abc,
+        ) == E_NOTIMPL
+    }
+}
+
+test "wintypes RoParseTypeName and misc dll honest shims" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((base, len)) = (try alloc_scratch(2)) else { assert false; return }
+        defer free_scratch(base, len)
+
+        let st = MediaExtraState.new()
+        defer st.destroy()
+
+        let out_cnt = base + 1u64
+        let out_arr = base + 9u64
+
+        // 1) RoParseTypeName via fast-pass HSTRING_HEADER at +1 unaligned VA.
+        let h_hdr = base + 65u64
+        let str_va = base + 129u64
+        let sample = "Windows.Foundation.Collections.IMap`2<String, Foo.Bar`1<Int32>>"
+        wr_wstr(str_va, sample)
+        assert guest_zero(h_hdr, HSTRING_HEADER_SIZE_X64)
+        assert guest_write_u32(h_hdr + 0u64, HSTRING_REFERENCE_FLAG)
+        assert guest_write_u32(h_hdr + 4u64, low_u32(sample.len()))
+        assert guest_write_u64(h_hdr + 16u64, str_va)
+
+        assert ro_parse_type_name(mut st, h_hdr, out_cnt, out_arr) == S_OK
+        assert rd_u32(out_cnt) == 4u32
+        let arr = rd_u64(out_arr)
+        assert arr != 0u64
+        let h0 = rd_u64(arr + 0u64)
+        let h1 = rd_u64(arr + 8u64)
+        let h2 = rd_u64(arr + 16u64)
+        let h3 = rd_u64(arr + 24u64)
+        assert read_hstring(h0) == .Some("Windows.Foundation.Collections.IMap`2")
+        assert read_hstring(h1) == .Some("String")
+        assert read_hstring(h2) == .Some("Foo.Bar`1")
+        assert read_hstring(h3) == .Some("Int32")
+        assert delete_hstring(mut st, h0) && !delete_hstring(mut st, h0) // double-delete rejected
+        assert delete_hstring(mut st, h1) && delete_hstring(mut st, h2) && delete_hstring(mut st, h3)
+        assert free_task_mem(mut st, arr) && !free_task_mem(mut st, arr)
+        assert st.live_guest_alloc_count() == 0u64
+
+        // Non-parameterized type name and invalid arity/syntax.
+        let .Some(hs_ok) = create_hstring(mut st, "Foo.Bar") else { assert false; return }
+        assert ro_parse_type_name(mut st, hs_ok, out_cnt, out_arr) == S_OK
+        assert rd_u32(out_cnt) == 1u32
+        let arr2 = rd_u64(out_arr)
+        assert read_hstring(rd_u64(arr2)) == .Some("Foo.Bar")
+        assert delete_hstring(mut st, rd_u64(arr2))
+        ro_free_parameterized_type_extra(mut st, arr2)
+        assert delete_hstring(mut st, hs_ok)
+
+        let .Some(hs_bad_arity) = create_hstring(mut st, "Foo.Bar`1<A, B>") else { assert false; return }
+        assert ro_parse_type_name(mut st, hs_bad_arity, out_cnt, out_arr) == RO_E_METADATA_INVALID_TYPE_FORMAT
+        assert rd_u32(out_cnt) == 0u32 && rd_u64(out_arr) == 0u64
+        assert delete_hstring(mut st, hs_bad_arity)
+
+        let .Some(hs_bad_dot) = create_hstring(mut st, "Foo..Bar") else { assert false; return }
+        assert ro_parse_type_name(mut st, hs_bad_dot, out_cnt, out_arr) == RO_E_METADATA_INVALID_TYPE_FORMAT
+        assert delete_hstring(mut st, hs_bad_dot)
+
+        assert ro_parse_type_name(mut st, 0u64, out_cnt, out_arr) == E_INVALIDARG
+        assert ro_parse_type_name(mut st, 0u64, 0u64, out_arr) == E_POINTER
+
+        // Other wintypes shims zero outputs.
+        let .Some(hs_ns) = create_hstring(mut st, "Windows.Foundation") else { assert false; return }
+        assert guest_write_u32(out_cnt, 99u32)
+        assert guest_write_u64(out_arr, 0xDEAD_BEEFu64)
+        assert ro_resolve_namespace(hs_ns, 0u64, 0u32, 0u64, out_cnt, out_arr, 0u64, 0u64) == RO_E_METADATA_NAME_NOT_FOUND
+        assert rd_u32(out_cnt) == 0u32 && rd_u64(out_arr) == 0u64
+        assert delete_hstring(mut st, hs_ns)
+
+        let pp = base + 301u64
+        assert guest_write_u64(pp, 0xCAFEu64)
+        assert ro_get_meta_data_file(0u64, 0u64, pp, 0u64, 0u64) == E_NOTIMPL && rd_u64(pp) == 0u64
+        assert guest_write_u64(pp, 0xCAFEu64)
+        assert ro_get_buffer_marshaler(pp) == E_NOTIMPL && rd_u64(pp) == 0u64
+        assert guest_write_u64(pp, 0xCAFEu64)
+        assert meta_data_get_dispenser(base + 400u64, base + 416u64, pp) == E_NOTIMPL && rd_u64(pp) == 0u64
+
+        // 2) xapofx1_5.dll: known CLSIDs -> E_NOTIMPL, unknown -> REGDB_E_CLASSNOTREG.
+        let clsid = base + 401u64
+        wr_guid(clsid, CLSID_FXEQ)
+        assert guest_write_u64(pp, 0x1234u64)
+        assert create_fx(clsid, pp) == E_NOTIMPL && rd_u64(pp) == 0u64
+        wr_guid(clsid, CLSID_FXECHO_27)
+        assert create_fx(clsid, pp) == E_NOTIMPL && rd_u64(pp) == 0u64
+        wr_guid(clsid, CLSID_FXREVERB)
+        assert create_fx(clsid, pp) == E_NOTIMPL
+        wr_guid(clsid, CLSID_FXMASTERINGLIMITER)
+        assert create_fx(clsid, pp) == E_NOTIMPL
+        wr_guid(clsid, port_bytes.Guid.nil())
+        assert guest_write_u64(pp, 0x1234u64)
+        assert create_fx(clsid, pp) == REGDB_E_CLASSNOTREG && rd_u64(pp) == 0u64
+        assert create_fx(clsid, 0u64) == E_POINTER
+
+        // 3) gameinput, xmllite, msxml6, riched20.
+        assert guest_write_u64(pp, 0x5555u64)
+        assert game_input_create(pp) == E_NOTIMPL && rd_u64(pp) == 0u64
+        assert guest_write_u64(pp, 0x5555u64)
+        assert create_xml_reader(0u64, pp, 0u64) == E_NOTIMPL && rd_u64(pp) == 0u64
+        assert guest_write_u64(pp, 0x5555u64)
+        assert create_xml_writer(0u64, pp, 0u64) == E_NOTIMPL && rd_u64(pp) == 0u64
+        assert guest_write_u64(pp, 0x5555u64)
+        assert create_xml_reader_input_with_encoding_code_page(0u64, 0u64, 65001u32, 0i32, 0u64, pp) == E_NOTIMPL && rd_u64(pp) == 0u64
+        assert guest_write_u64(pp, 0x5555u64)
+        assert create_xml_reader_input_with_encoding_name(0u64, 0u64, 0u64, 0i32, 0u64, pp) == E_NOTIMPL && rd_u64(pp) == 0u64
+        assert guest_write_u64(pp, 0x5555u64)
+        assert create_xml_writer_output_with_encoding_code_page(0u64, 0u64, 65001u32, pp) == E_NOTIMPL && rd_u64(pp) == 0u64
+        assert guest_write_u64(pp, 0x5555u64)
+        assert create_xml_writer_output_with_encoding_name(0u64, 0u64, 0u64, pp) == E_NOTIMPL && rd_u64(pp) == 0u64
+        assert guest_write_u64(pp, 0x5555u64)
+        assert msxml6_dll_get_class_object(0u64, 0u64, pp) == CLASS_E_CLASSNOTAVAILABLE && rd_u64(pp) == 0u64
+        assert msxml6_dll_can_unload_now() == S_FALSE
+        assert guest_write_u64(pp, 0x5555u64)
+        assert create_text_services(0u64, 0u64, pp) == E_NOTIMPL && rd_u64(pp) == 0u64
+        assert re_extended_register_class() == 0i64
+        assert rich_edit_10_ansi_wnd_proc(0u64, 0u32, 0u64, 0i64) == 0i64
+        assert rich_edit_ansi_wnd_proc(0u64, 0u32, 0u64, 0i64) == 0i64
+
+        // 4) mscoree.dll: version strings + honest non-execution + fail-closed strong-name.
+        let vbuf = base + 601u64
+        let vlen = base + 901u64
+        assert get_cor_version(vbuf, 4u32, vlen) == STRSAFE_E_INSUFFICIENT_BUFFER
+        assert rd_u32(vlen) == 11u32
+        assert get_cor_version(vbuf, 32u32, vlen) == S_OK
+        assert rd_wstr_z(vbuf) == "v4.0.30319"
+        assert get_cor_system_directory(vbuf, 128u32, vlen) == S_OK
+        assert rd_wstr_z(vbuf) == CLR_SYSTEM_DIRECTORY
+        assert get_requested_runtime_version(0u64, vbuf, 32u32, vlen) == S_OK
+        assert get_version_from_process(0u64, vbuf, 32u32, vlen) == E_HANDLE
+        assert get_version_from_process(1u64, vbuf, 32u32, vlen) == S_OK
+
+        assert guest_write_u64(pp, 0x7777u64)
+        assert cor_bind_to_runtime_ex(0u64, 0u64, 0u32, 0u64, 0u64, pp) == CLR_E_SHIM_RUNTIMELOAD && rd_u64(pp) == 0u64
+        assert guest_write_u64(pp, 0x7777u64)
+        assert cor_bind_to_runtime_host(0u64, 0u64, 0u64, 0u64, 0u32, 0u64, 0u64, pp) == CLR_E_SHIM_RUNTIMELOAD && rd_u64(pp) == 0u64
+        assert guest_write_u64(pp, 0x7777u64)
+        assert clr_create_instance(0u64, 0u64, pp) == E_NOTIMPL && rd_u64(pp) == 0u64
+        assert guest_write_u64(pp, 0x7777u64)
+        assert load_library_shim(0u64, 0u64, 0u64, pp) == E_FAIL && rd_u64(pp) == 0u64
+        assert guest_write_u64(pp, 0x7777u64)
+        assert get_real_proc_address(0u64, pp) == E_NOTIMPL && rd_u64(pp) == 0u64
+        assert cor_exe_main() == CLR_E_SHIM_RUNTIMELOAD
+        assert cor_dll_main(0u64, 1u32, 0u64) == WIN32_FALSE
+        cor_exit_process(mut st, 42i32)
+        assert st.last_cor_exit_code() == .Some(42i32)
+
+        // StrongNameSignatureVerificationEx MUST return FALSE and write 0u8 (never overwrite neighbor).
+        let verified_va = base + 951u64
+        assert guest_write_u8(verified_va, 1u8)
+        assert guest_write_u8(verified_va + 1u64, 0xAAu8)
+        assert strong_name_signature_verification_ex(mut st, 0u64, 1u8, verified_va) == 0u8
+        assert guest_read_u8(verified_va) == .Some(0u8)
+        assert guest_read_u8(verified_va + 1u64) == .Some(0xAAu8)
+        assert strong_name_signature_verification_ex(mut st, 0u64, 0u8, verified_va) == 0u8
+        assert strong_name_error_info(st) == CORSEC_E_CRYPTO.cast_unsigned()
+        strong_name_free_buffer(mut st, 0u64)
+    }
+}
+
+test "win64 dispatch_va stack args and idempotent destroy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((base, len)) = (try alloc_scratch(1)) else { assert false; return }
+        defer free_scratch(base, len)
+
+        let st = MediaExtraState.new()
+        let rsp = base + 1025u64 // +1 unaligned stack
+        let src = base + 1u64
+        let dst = base + 129u64
+        wr_wstr(src, "bücher.example")
+
+        // Out-of-band and misaligned VAs return .None.
+        assert dispatch_va(mut st, DISPATCH_BASE - 16u64, Win64Args {}).is_none()
+        assert dispatch_va(mut st, DISPATCH_BASE + 1u64, Win64Args {}).is_none()
+        assert dispatch_va(mut st, DISPATCH_END, Win64Args {}).is_none()
+
+        // IdnToAscii via dispatch_va (5th arg cchASCII at [rsp + 0x20]).
+        let .Some(idn_va) = export_va("IdnToAscii") else { assert false; return }
+        wr_stack(rsp, 0u64, 64u64)
+        let r = dispatch_va(mut st, idn_va, Win64Args.from_regs(0u64, src, (-1i32).cast_unsigned().to_u64(), dst, rsp))
+        assert r == .Some(22u64)
+        assert rd_wstr_z(dst) == "xn--bcher-kva.example"
+
+        // CorBindToRuntimeHost (8th arg ppv at [rsp + 0x20 + 3*8]).
+        let .Some(bind_va) = export_va("CorBindToRuntimeHost") else { assert false; return }
+        let pp = base + 301u64
+        assert guest_write_u64(pp, 0x9999u64)
+        wr_stack(rsp, 3u64, pp)
+        let rb = dispatch_va(mut st, bind_va, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, rsp))
+        assert rb == .Some(CLR_E_SHIM_RUNTIMELOAD.cast_unsigned().to_u64())
+        assert rd_u64(pp) == 0u64
+
+        // StrongNameSignatureVerificationEx via dispatch_va returns 0 and zeroes *pfWasVerified.
+        let .Some(sn_va) = export_va("StrongNameSignatureVerificationEx") else { assert false; return }
+        let ver_va = base + 333u64
+        assert guest_write_u8(ver_va, 1u8)
+        assert dispatch_va(mut st, sn_va, Win64Args.from_regs(0u64, 1u64, ver_va, 0u64, rsp)) == .Some(0u64)
+        assert guest_read_u8(ver_va) == .Some(0u8)
+
+        // ScriptShapeOpenType (16 args) & ScriptPlaceOpenType (18 args) with cRanges = 0 via dispatch_va.
+        let .Some(sot_va) = export_va("ScriptShapeOpenType") else { assert false; return }
+        let .Some(pot_va) = export_va("ScriptPlaceOpenType") else { assert false; return }
+        let ot_txt = base + 401u64
+        let ot_psc = base + 417u64
+        let ot_psa = base + 433u64
+        let ot_cl = base + 449u64
+        let ot_cp = base + 465u64
+        let ot_gl = base + 481u64
+        let ot_gp = base + 497u64
+        let ot_cnt = base + 529u64
+        let ot_adv = base + 545u64
+        wr_wstr(ot_txt, "OK")
+        assert guest_write_u64(ot_psc, 0u64)
+        assert guest_write_u32(ot_psa, SCRIPT_ID_LATIN.to_u32())
+        wr_stack(rsp, 0u64, 0u64) // tagLangSys
+        wr_stack(rsp, 1u64, 0u64) // rcRangeChars
+        wr_stack(rsp, 2u64, 0u64) // rpRangeProperties
+        wr_stack(rsp, 3u64, 0u64) // cRanges = 0
+        wr_stack(rsp, 4u64, ot_txt)
+        wr_stack(rsp, 5u64, 2u64) // cChars
+        wr_stack(rsp, 6u64, 4u64) // cMaxGlyphs
+        wr_stack(rsp, 7u64, ot_cl)
+        wr_stack(rsp, 8u64, ot_cp)
+        wr_stack(rsp, 9u64, ot_gl)
+        wr_stack(rsp, 10u64, ot_gp)
+        wr_stack(rsp, 11u64, ot_cnt)
+        assert dispatch_va(mut st, sot_va, Win64Args.from_regs(0u64, ot_psc, ot_psa, OPENTYPE_TAG_LATN.to_u64(), rsp)) == .Some(0u64)
+        assert rd_u32(ot_cnt) == 2u32 && rd_u16(ot_gl) == 0x004Fu16
+        wr_stack(rsp, 4u64, ot_txt)
+        wr_stack(rsp, 5u64, ot_cl)
+        wr_stack(rsp, 6u64, ot_cp)
+        wr_stack(rsp, 7u64, 2u64) // cChars
+        wr_stack(rsp, 8u64, ot_gl)
+        wr_stack(rsp, 9u64, ot_gp)
+        wr_stack(rsp, 10u64, 2u64) // cGlyphs
+        wr_stack(rsp, 11u64, ot_adv)
+        wr_stack(rsp, 12u64, 0u64) // pGoffset
+        wr_stack(rsp, 13u64, 0u64) // pABC
+        assert dispatch_va(mut st, pot_va, Win64Args.from_regs(0u64, ot_psc, ot_psa, OPENTYPE_TAG_LATN.to_u64(), rsp)) == .Some(0u64)
+        assert rd_u32(ot_adv) == 8u32 && rd_u32(ot_adv + 4u64) == 8u32
+
+        // Allocate heap state + handle, then verify idempotent destroy.
+        let .Some(hs) = create_hstring(mut st, "alive") else { assert false; return }
+        let drv_id = st.pcm_driver_id()
+        assert st.has_heap() && st.live_handle_count() >= 1u64
+        st.destroy()
+        assert st.is_destroyed() && !st.has_heap() && st.live_handle_count() == 0u64
+        st.destroy() // idempotent second call
+        assert st.is_destroyed()
+        assert !delete_hstring(mut st, hs)
+        assert acm_driver_open(mut st, pp, drv_id, 0u32) == MMSYSERR_INVALHANDLE
+    }
+}
