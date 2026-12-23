@@ -1,0 +1,468 @@
+/// SPIR-V word decoding, instruction framing checks, non-trapping instruction iterator,
+/// decoration/image/memory validation helpers, and pure (zero-`naga`) normalization.
+namespace spirv_decode
+
+/// Decode `bytes` into host-endian `u32` SPIR-V words after validating header and framing.
+pub fn words(bytes: [u8]) -> Vec<u32> fails { SpirvError } {
+    let header = SpirvHeader.parse(bytes)?
+    let out: Vec<u32> = Vec.with_capacity(header.word_count)
+    let reader = port_bytes.Reader.new(bytes)
+    while !reader.is_empty() {
+        let w = try {
+            if header.big_endian { reader.u32_be()? } else { reader.u32_le()? }
+        } catch {
+            port_bytes.BytesError.UnexpectedEof | port_bytes.BytesError.OutOfBounds
+                | port_bytes.BytesError.Overflow => fail .TruncatedHeader { got_bytes: bytes.len() }
+            _ => fail .InvalidInput { detail: "word stream decode failed" }
+        }
+        out.push(w)
+    }
+    check_framing(out)?
+    out
+}
+
+/// Validate the normalized 5-word SPIR-V header and every instruction's word-count framing.
+pub fn check_framing(stream: [u32]) fails { SpirvError } {
+    if stream.len() < HEADER_WORDS {
+        fail .TruncatedHeader { got_bytes: stream.len() * 4 }
+    }
+    if stream[0] != MAGIC_NUMBER {
+        fail .InvalidMagic { word: stream[0] }
+    }
+    let bound = stream[3]
+    if bound == 0 || bound > MAX_ID_BOUND {
+        fail .InvalidBound { bound }
+    }
+    let at: u64 = HEADER_WORDS
+    while at < stream.len() {
+        let n_u32 = stream[at] >> 16
+        let n = n_u32.to_u64()
+        if n == 0 || n > stream.len() - at {
+            fail .BadInstructionLength { at, length: n_u32 }
+        }
+        at += n
+    }
+}
+
+/// One decoded SPIR-V instruction frame borrowing from the underlying word slice.
+@derive(Copy)
+pub struct Inst {
+    pub at: u64
+    pub opcode: u32
+    pub words: [u32]
+}
+
+/// Bounds-checked sequential iterator over a SPIR-V word stream starting at word 5.
+/// Never traps on truncated headers, zero word counts, or truncated instructions.
+@derive(Copy)
+pub struct InstIter {
+    priv stream: [u32]
+    priv at: u64
+}
+
+/// Construct an instruction iterator starting after the 5-word SPIR-V header.
+pub fn InstIter.new(stream: [u32]) -> InstIter from { stream } {
+    let start = if stream.len() < HEADER_WORDS { stream.len() } else { HEADER_WORDS }
+    InstIter { stream, at: start }
+}
+
+/// Return the current word offset of `it`.
+pub fn InstIter.pos(it: InstIter) -> u64 {
+    it.at
+}
+
+/// Return the next instruction frame, or `.None` at end-of-stream or malformed framing.
+pub fn InstIter.next(mut it: InstIter) -> Option<Inst> from { it } {
+    if it.at >= it.stream.len() {
+        return .None
+    }
+    let start = it.at
+    let first = it.stream[start]
+    let n = (first >> 16).to_u64()
+    if n == 0 || n > it.stream.len() - start {
+        it.at = it.stream.len()
+        return .None
+    }
+    let end = start + n
+    it.at = end
+    .Some(Inst { at: start, opcode: first & 0xffffu32, words: it.stream[start..end] })
+}
+
+/// Iterate over instructions in `stream` starting at word 5.
+pub fn instructions(stream: [u32]) -> InstIter from { stream } {
+    InstIter.new(stream)
+}
+
+/// Validate that `word` is in the allowlisted SPIR-V decoration set accepted by the importer.
+pub fn check_decoration(word: u32, at: u64) -> u32 fails { SpirvError } {
+    match word {
+        11 | 30 | 32 | 34 | 33 | 2 | 3 | 35 | 6 | 7 | 18 | 13 | 14 | 5285 | 5271 | 16 | 17 | 25
+            | 24 | 23 | 5 | 4 | 1 | 0 | 19 | 4469 | 4470 => word
+        _ => fail .UnsupportedDecoration { decoration: word, at }
+    }
+}
+
+/// Reject unknown or malformed image operands and non-zero explicit comparison LODs.
+pub fn check_image(opcode: u32, w: [u32], at: u64, zero_lod: Set<u32>) fails { SpirvError } {
+    let index: u64 = 0
+    let allowed: u32 = 0
+    let explicit_lod = false
+    if opcode == Op.IMAGE_WRITE {
+        index = 4
+        allowed = ImageOperands.NONE
+    } else if opcode == Op.IMAGE_READ || opcode == Op.IMAGE_FETCH {
+        index = 5
+        allowed = ImageOperands.LOD | ImageOperands.SAMPLE
+    } else if opcode == Op.IMAGE_GATHER || opcode == Op.IMAGE_DREF_GATHER {
+        index = 6
+        allowed = ImageOperands.CONST_OFFSET
+    } else if opcode == Op.IMAGE_SAMPLE_IMPLICIT_LOD || opcode == Op.IMAGE_SAMPLE_PROJ_IMPLICIT_LOD {
+        index = 5
+        allowed = ImageOperands.BIAS | ImageOperands.CONST_OFFSET
+    } else if opcode == Op.IMAGE_SAMPLE_DREF_IMPLICIT_LOD
+        || opcode == Op.IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD
+    {
+        index = 6
+        allowed = ImageOperands.BIAS | ImageOperands.CONST_OFFSET
+    } else if opcode == Op.IMAGE_SAMPLE_EXPLICIT_LOD || opcode == Op.IMAGE_SAMPLE_PROJ_EXPLICIT_LOD {
+        index = 5
+        allowed = ImageOperands.LOD | ImageOperands.GRAD | ImageOperands.CONST_OFFSET
+        explicit_lod = true
+    } else if opcode == Op.IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+        || opcode == Op.IMAGE_SAMPLE_PROJ_DREF_EXPLICIT_LOD
+    {
+        if w.len() <= 7 || !zero_lod.contains(w[7]) {
+            fail .UnsupportedInput {
+                detail: "SPIR-V comparison LOD must be constant zero at word $at"
+            }
+        }
+        index = 6
+        allowed = ImageOperands.LOD | ImageOperands.CONST_OFFSET
+        explicit_lod = true
+    } else {
+        return
+    }
+    let bits = if w.len() > index { w[index] } else { 0u32 }
+    if (bits & ~allowed) != 0 {
+        fail .UnsupportedImageOperands { opcode, bits, at }
+    }
+    let has_grad = (bits & ImageOperands.GRAD) != 0
+    let has_lod = (bits & ImageOperands.LOD) != 0
+    let grad_extra: u64 = if has_grad { 1 } else { 0 }
+    let mask_word: u64 = if w.len() > index { 1 } else { 0 }
+    let count = std.u32.popcount(bits).to_u64() + grad_extra
+    if w.len() != index + mask_word + count || (explicit_lod && has_lod == has_grad) {
+        fail .MalformedImageOperands { opcode, at }
+    }
+}
+
+/// Ordinary 32-bit integer types and scalar constant literals tracked during validation.
+pub struct Scalars {
+    pub types: Set<u32>
+    pub literals: Map<u32, u32>
+}
+
+pub fn Scalars.new() -> Scalars {
+    Scalars { types: Set.new(), literals: Map.new() }
+}
+
+/// Look up an ordinary 32-bit SPIR-V integer constant by result ID.
+pub fn Scalars.literal(s: Scalars, id: u32) -> u32 fails { SpirvError } {
+    match map_get_u32(s.literals, id) {
+        .Some(v) => v
+        .None => fail .ExpectedScalarConstant { id }
+    }
+}
+
+priv fn operand_at(w: [u32], i: u64, opcode: u32, at: u64) -> u32 fails { SpirvError } {
+    if i >= w.len() {
+        fail .MalformedInstruction { opcode, at }
+    }
+    w[i]
+}
+
+/// Validate memory access masks, barrier scopes/semantics, and atomic scope/ordering.
+pub fn Scalars.check_memory(s: Scalars, opcode: u32, w: [u32], at: u64) fails { SpirvError } {
+    if opcode == Op.LOAD || opcode == Op.STORE || opcode == Op.COPY_MEMORY {
+        let start: u64 = if opcode == Op.LOAD { 4 } else { 3 }
+        let i = start
+        while i < w.len() {
+            if w[i] != 0 {
+                fail .UnsupportedMemorySemantics { opcode, at }
+            }
+            i += 1
+        }
+        return
+    }
+    if opcode == Op.CONTROL_BARRIER {
+        let exec = s.literal(operand_at(w, 1, opcode, at)?)?
+        let memory = s.literal(operand_at(w, 2, opcode, at)?)?
+        let bits = s.literal(operand_at(w, 3, opcode, at)?)?
+        let allowed = MemorySemantics.ACQUIRE_RELEASE
+            | MemorySemantics.UNIFORM_MEMORY
+            | MemorySemantics.WORKGROUP_MEMORY
+            | MemorySemantics.IMAGE_MEMORY
+        if exec != Scope.WORKGROUP
+            || (bits != 0 && memory != Scope.WORKGROUP)
+            || (bits & ~allowed) != 0
+        {
+            fail .UnsupportedMemorySemantics { opcode, at }
+        }
+        return
+    }
+    if opcode == Op.ATOMIC_COMPARE_EXCHANGE {
+        fail .UnsupportedAtomicCompareExchange { at }
+    }
+    if opcode == Op.MEMORY_BARRIER {
+        fail .UnsupportedMemorySemantics { opcode, at }
+    }
+    let is_atomic = opcode == Op.ATOMIC_LOAD
+        || opcode == Op.ATOMIC_STORE
+        || opcode == Op.ATOMIC_EXCHANGE
+        || opcode == Op.ATOMIC_I_INCREMENT
+        || opcode == Op.ATOMIC_I_DECREMENT
+        || opcode == Op.ATOMIC_I_ADD
+        || opcode == Op.ATOMIC_I_SUB
+        || opcode == Op.ATOMIC_S_MIN
+        || opcode == Op.ATOMIC_U_MIN
+        || opcode == Op.ATOMIC_S_MAX
+        || opcode == Op.ATOMIC_U_MAX
+        || opcode == Op.ATOMIC_AND
+        || opcode == Op.ATOMIC_OR
+        || opcode == Op.ATOMIC_XOR
+        || opcode == Op.ATOMIC_F_ADD_EXT
+    if is_atomic {
+        let scope_idx: u64 = if opcode == Op.ATOMIC_STORE { 2 } else { 4 }
+        let scope = s.literal(operand_at(w, scope_idx, opcode, at)?)?
+        let sem = s.literal(operand_at(w, scope_idx + 1, opcode, at)?)?
+        if (scope != Scope.DEVICE && scope != Scope.WORKGROUP) || sem != 0 {
+            fail .UnsupportedMemorySemantics { opcode, at }
+        }
+    }
+}
+
+/// Collect the declared `OpCapability` IDs from a SPIR-V word stream in declaration order.
+pub fn collect_capabilities(stream: [u32]) -> Vec<u32> {
+    let caps: Vec<u32> = []
+    let it = instructions(stream)
+    while it.next() is .Some(inst) {
+        if inst.opcode == Op.CAPABILITY && inst.words.len() == 2 {
+            caps.push(inst.words[1])
+        }
+    }
+    caps
+}
+
+/// Result of `validate_and_normalize`.
+pub struct NormalizedModule {
+    pub words: Vec<u32>
+    pub entry_count: u64
+    pub workgroup_size: Option<[u32; 3]>
+}
+
+/// Validate required module declarations, strip `OpNop`, resolve `LocalSizeId` and
+/// `BuiltIn WorkgroupSize` into `ExecutionMode LocalSize`, and (when `strict`) enforce
+/// memory-model, decoration, member-`Coherent`, memory-semantics, and image-operand rules.
+pub fn validate_and_normalize(stream: [u32], strict: bool) -> NormalizedModule fails { SpirvError } {
+    check_framing(stream)?
+    let scalars = Scalars.new()
+    let floats: Set<u32> = Set.new()
+    let zero_lod: Set<u32> = Set.new()
+    let shader = false
+    let entries: Set<u32> = Set.new()
+    let memory_model = false
+    let builtin_id: Option<u32> = .None
+    let vec3: Map<u32, u32> = Map.new()
+    let builtin: Option<[u32; 3]> = .None
+    let bound = stream[3]
+
+    let it = instructions(stream)
+    while it.next() is .Some(inst) {
+        let op = inst.opcode
+        let w = inst.words
+        let at = inst.at
+        let n = w.len()
+        if op == Op.CAPABILITY {
+            if n != 2 { fail .MalformedInstruction { opcode: op, at } }
+            let cap = w[1]
+            if cap == Capability.SHADER || cap == Capability.MESH_SHADING_EXT {
+                shader = true
+            }
+        } else if op == Op.MEMORY_MODEL {
+            if n != 3 || memory_model { fail .MalformedInstruction { opcode: op, at } }
+            if strict && (w[1] != AddressingModel.LOGICAL || w[2] != MemoryModel.GLSL450) {
+                fail .UnsupportedMemoryModel { addressing: w[1], model: w[2], at }
+            }
+            memory_model = true
+        } else if op == Op.ENTRY_POINT {
+            if n < 4 { fail .MalformedInstruction { opcode: op, at } }
+            let id = w[2]
+            if id == 0 || id >= bound { fail .MalformedInstruction { opcode: op, at } }
+            if !entries.insert(id) {
+                fail .DuplicateEntryPoint { id, at }
+            }
+        } else if op == Op.DECORATE {
+            if n < 3 { fail .MalformedInstruction { opcode: op, at } }
+            let id = w[1]
+            let kind = w[2]
+            if strict {
+                let _ = check_decoration(kind, at)?
+            }
+            if kind == Decoration.BUILT_IN && n == 4 && w[3] == BuiltIn.WORKGROUP_SIZE {
+                if builtin_id.is_some() {
+                    fail .DuplicateWorkgroupSizeBuiltin
+                }
+                builtin_id = .Some(id)
+            }
+        } else if op == Op.MEMBER_DECORATE {
+            if n < 4 { fail .MalformedInstruction { opcode: op, at } }
+            if strict {
+                let d = check_decoration(w[3], at)?
+                if d == Decoration.COHERENT {
+                    fail .UnsupportedMemberCoherent { at }
+                }
+            }
+        } else if op == Op.TYPE_FLOAT && n == 3 && w[2] == 32 {
+            let _ = floats.insert(w[1])
+        } else if op == Op.CONSTANT && n == 4 && (w[3] == 0 || w[3] == 0x8000_0000u32)
+            && floats.contains(w[1])
+        {
+            let _ = zero_lod.insert(w[2])
+        } else if op == Op.CONSTANT_NULL && n == 3 && floats.contains(w[1]) {
+            let _ = zero_lod.insert(w[2])
+        } else if op == Op.TYPE_INT && n == 4 && w[2] == 32 {
+            let _ = scalars.types.insert(w[1])
+        } else if op == Op.TYPE_VECTOR && n == 4 && w[3] == 3 && scalars.types.contains(w[2]) {
+            vec3.insert(w[1], w[2])
+        } else if op == Op.CONSTANT && n == 4 && scalars.types.contains(w[1]) {
+            scalars.literals.insert(w[2], w[3])
+        } else if op == Op.CONSTANT_COMPOSITE && n == 6 {
+            if builtin_id is .Some(bid) && w[2] == bid {
+                if !vec3.contains(w[1]) {
+                    fail .InvalidInput {
+                        detail: "expected a three-component 32-bit integer WorkgroupSize"
+                    }
+                }
+                let sx = scalars.literal(w[3])?
+                let sy = scalars.literal(w[4])?
+                let sz = scalars.literal(w[5])?
+                builtin = .Some([sx, sy, sz])
+            }
+        } else if op == Op.NOP {
+            if n != 1 { fail .MalformedInstruction { opcode: op, at } }
+        }
+    }
+
+    if !memory_model || !shader || entries.is_empty() {
+        fail .MissingRequiredModuleHeader
+    }
+    if builtin_id.is_some() && builtin.is_none() {
+        fail .UnsupportedWorkgroupSize
+    }
+
+    let normalized: Vec<u32> = Vec.with_capacity(stream.len())
+    for i in 0u64..HEADER_WORDS {
+        normalized.push(stream[i])
+    }
+    let sized: Set<u32> = Set.new()
+    let it2 = instructions(stream)
+    while it2.next() is .Some(inst) {
+        let op = inst.opcode
+        let w = inst.words
+        let at = inst.at
+        if !Op.is_known(op) {
+            fail .UnsupportedOpcode { opcode: op, at }
+        }
+        if op == Op.NOP {
+            continue
+        }
+        let is_local_size = op == Op.EXECUTION_MODE_ID
+            || (op == Op.EXECUTION_MODE && w.len() > 2 && w[2] == ExecutionMode.LOCAL_SIZE)
+        if is_local_size {
+            if op == Op.EXECUTION_MODE_ID
+                && (w.len() <= 2 || w[2] != ExecutionMode.LOCAL_SIZE_ID)
+            {
+                let mode = if w.len() > 2 { w[2] } else { 0u32 }
+                fail .UnsupportedExecutionModeId { mode, at }
+            }
+            if w.len() != 6 {
+                fail .InvalidWorkgroupSize { at }
+            }
+            let id = w[1]
+            if !entries.contains(id) || !sized.insert(id) {
+                fail .DuplicateOrUnknownWorkgroupEntry { id, at }
+            }
+            let size = match builtin {
+                .Some(b) => b
+                .None => {
+                    if op == Op.EXECUTION_MODE_ID {
+                        [scalars.literal(w[3])?, scalars.literal(w[4])?, scalars.literal(w[5])?]
+                    } else {
+                        [w[3], w[4], w[5]]
+                    }
+                }
+            }
+            normalized.push(Op.word(6, Op.EXECUTION_MODE))
+            normalized.push(id)
+            normalized.push(ExecutionMode.LOCAL_SIZE)
+            normalized.push(size[0])
+            normalized.push(size[1])
+            normalized.push(size[2])
+            continue
+        }
+        if strict {
+            scalars.check_memory(op, w, at)?
+            check_image(op, w, at, zero_lod)?
+        }
+        vec_u32_push_slice(mut normalized, w)
+    }
+    NormalizedModule { words: normalized, entry_count: entries.len(), workgroup_size: builtin }
+}
+
+/// Output of `prepare_pure` (all pure zero-`naga` passes from `spv.rs`).
+pub struct PreparedWords {
+    pub header: SpirvHeader
+    pub words: Vec<u32>
+    pub caps: Vec<u32>
+    pub frozen: Vec<Frozen>
+    pub formatless: Vec<FormatlessView>
+    pub notes: Vec<str>
+    pub entry_count: u64
+    pub workgroup_size: Option<[u32; 3]>
+}
+
+/// Run the pure (zero-`naga`) SPIR-V decode, validation, and normalization pipeline in `spv.rs`
+/// order. The 6 `naga`-dependent passes (`barycentric`, `combined`, `derivatives`, `exchange`,
+/// `features`, `interface`) and `extensions` lowerings remain outside this package.
+pub fn prepare_pure(bytes: [u8], values: Map<str, f64>, strict: bool) -> PreparedWords fails { SpirvError } {
+    let header = SpirvHeader.parse(bytes)?
+    let stream = words(bytes)?
+    let caps = collect_capabilities(stream)
+    let notes: Vec<str> = []
+    let frozen = specialize_freeze(mut stream, values)?
+    let formatless: Vec<FormatlessView> = if strict {
+        formatless_lower(mut stream)?
+    } else {
+        []
+    }
+    push_lower(mut stream, mut notes)?
+    logical_lower(mut stream)?
+    arithmetic_lower(mut stream)?
+    let norm = validate_and_normalize(stream, strict)?
+    let normalized = norm.words
+    if strict {
+        interface_blocks_check_offsets(normalized)?
+        layout_lower(mut normalized)?
+    }
+    interface_blocks_for_reader(mut normalized)?
+    PreparedWords {
+        header
+        words: normalized
+        caps
+        frozen
+        formatless
+        notes
+        entry_count: norm.entry_count
+        workgroup_size: norm.workgroup_size
+    }
+}

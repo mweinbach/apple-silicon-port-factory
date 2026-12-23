@@ -1,0 +1,138 @@
+/// Assign typed 32-bit RGBA carrier formats to formatless 2D storage images (`ImageFormat::Unknown`)
+/// and return the discovered `(set, binding, format)` views so downstream binding layers can
+/// record the `formatless_storage.v1` requirement without coupling this package to `naga`.
+namespace spirv_decode
+
+/// One formatless 2D storage image descriptor rewritten to a typed carrier format.
+@derive(Copy, Eq, Show)
+pub struct FormatlessView {
+    pub set: u32
+    pub binding: u32
+    pub format: u32
+}
+
+/// Return the canonical `formatless_storage.v1` sample type name for `v.format`.
+pub fn FormatlessView.sample_type_name(v: FormatlessView) -> str fails { SpirvError } {
+    if v.format == ImageFormat.RGBA32F {
+        "Float"
+    } else if v.format == ImageFormat.RGBA32I {
+        "Sint"
+    } else if v.format == ImageFormat.RGBA32UI {
+        "Uint"
+    } else {
+        fail unsupported_err("formatless storage image scalar mismatch")
+    }
+}
+
+/// Format one `formatless_storage.v1` JSON view object for `texture_index`.
+pub fn FormatlessView.to_requirement_json(
+    v: FormatlessView,
+    texture_index: u32,
+) -> str fails { SpirvError } {
+    let scalar = v.sample_type_name()?
+    "{\"set\":${v.set},\"binding\":${v.binding},\"texture\":$texture_index,\"sample_type\":\"$scalar\"}"
+}
+
+@derive(Copy)
+priv struct FormatlessEdit {
+    at: u64
+    format: u32
+}
+
+/// Rewrite formatless 2D storage image types (`OpTypeImage` with `MS=0, Sampled=2, Format=Unknown`)
+/// in `stream` to `Rgba32f`/`Rgba32i`/`Rgba32ui` and return all rewritten descriptor views sorted
+/// by `(set, binding)`.
+pub fn formatless_lower(mut stream: Vec<u32>) -> Vec<FormatlessView> fails { SpirvError } {
+    check_framing(stream)?
+    let has_any = false
+    let probe = instructions(stream)
+    while probe.next() is .Some(inst) {
+        let w = inst.words
+        if inst.opcode == Op.TYPE_IMAGE && w.len() == 9
+            && w[6] == 0 && w[7] == 2 && w[8] == ImageFormat.UNKNOWN
+        {
+            has_any = true
+            break
+        }
+    }
+    if !has_any {
+        return []
+    }
+
+    let scalars: Map<u32, u32> = Map.new()
+    let images: Map<u32, u32> = Map.new()
+    let edits: Vec<FormatlessEdit> = []
+    let pointers: Map<u32, u32> = Map.new()
+    let sets: Map<u32, u32> = Map.new()
+    let bindings: Map<u32, u32> = Map.new()
+    let views: Map<u64, FormatlessView> = Map.new()
+    let identified: Set<u32> = Set.new()
+
+    let it = instructions(stream)
+    while it.next() is .Some(inst) {
+        let op = inst.opcode
+        let w = inst.words
+        if op == Op.TYPE_FLOAT && w.len() == 3 && w[2] == 32 {
+            scalars.insert(w[1], ImageFormat.RGBA32F)
+        } else if op == Op.TYPE_INT && w.len() == 4 && w[2] == 32 {
+            let fmt = if w[3] == 0 { ImageFormat.RGBA32UI } else { ImageFormat.RGBA32I }
+            scalars.insert(w[1], fmt)
+        } else if op == Op.TYPE_IMAGE && w.len() == 9
+            && w[3] == Dim.DIM_2D && w[6] == 0 && w[7] == 2 && w[8] == ImageFormat.UNKNOWN
+        {
+            let .Some(fmt) = map_get_u32(scalars, w[2]) else {
+                fail unsupported_err("formatless image scalar width")
+            }
+            images.insert(w[1], fmt)
+            edits.push(FormatlessEdit { at: inst.at + 8, format: fmt })
+        } else if (op == Op.TYPE_ARRAY || op == Op.TYPE_RUNTIME_ARRAY) && w.len() >= 3 {
+            if images.contains(w[2]) {
+                fail unsupported_err("array of formatless images")
+            }
+        } else if op == Op.TYPE_POINTER && w.len() == 4
+            && w[2] == StorageClass.UNIFORM_CONSTANT && images.contains(w[3])
+        {
+            pointers.insert(w[1], w[3])
+        } else if op == Op.DECORATE && w.len() == 4 && w[2] == Decoration.DESCRIPTOR_SET {
+            sets.insert(w[1], w[3])
+        } else if op == Op.DECORATE && w.len() == 4 && w[2] == Decoration.BINDING {
+            bindings.insert(w[1], w[3])
+        } else if op == Op.VARIABLE && w.len() >= 3 {
+            if map_get_u32(pointers, w[1]) is .Some(image) {
+                let id = w[2]
+                let .Some(set) = map_get_u32(sets, id) else {
+                    fail unsupported_err("unbound formatless image")
+                }
+                let .Some(binding) = map_get_u32(bindings, id) else {
+                    fail unsupported_err("unbound formatless image")
+                }
+                let key = pack_u32_pair(set, binding)
+                if views.contains(key) {
+                    fail unsupported_err("aliased formatless images")
+                }
+                let .Some(fmt) = map_get_u32(images, image) else {
+                    fail unsupported_err("formatless image scalar width")
+                }
+                views.insert(key, FormatlessView { set, binding, format: fmt })
+                let _ = identified.insert(image)
+            }
+        }
+    }
+
+    if edits.is_empty() {
+        return []
+    }
+    if images.len() != identified.len() {
+        fail unsupported_err("formatless image without a direct descriptor")
+    }
+    for edit in edits {
+        stream[edit.at] = edit.format
+    }
+    let out: Vec<FormatlessView> = views.values()
+    out.sort_by { a, b =>
+        let ka = pack_u32_pair(a.set, a.binding)
+        let kb = pack_u32_pair(b.set, b.binding)
+        ka.cmp(kb)
+    }
+    out
+}

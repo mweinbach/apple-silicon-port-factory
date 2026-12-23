@@ -1,0 +1,138 @@
+/// Lower `OpCopyLogical` between distinct logically matching array/struct declarations
+/// into `OpCompositeExtract` / `OpCompositeConstruct` trees without copying padding.
+namespace spirv_decode
+
+@derive(Copy, Eq)
+priv enum LogicalMembers {
+    Struct { start: u64, count: u64 }
+    Array { base: u32, count: u64 }
+}
+
+priv fn logic_len(m: LogicalMembers) -> u64 {
+    match m {
+        .Struct { count, .. } => count
+        .Array { count, .. } => count
+    }
+}
+
+priv fn logic_same_kind(a: LogicalMembers, b: LogicalMembers) -> bool {
+    match a {
+        .Struct { .. } => b is .Struct { .. }
+        .Array { .. } => b is .Array { .. }
+    }
+}
+
+priv fn logic_at(m: LogicalMembers, stream: [u32], i: u64) -> u32 {
+    match m {
+        .Struct { start, .. } => stream[start + i]
+        .Array { base, .. } => base
+    }
+}
+
+priv fn logic_copy(
+    mut out: Writer,
+    stream: [u32],
+    members: Map<u32, LogicalMembers>,
+    src: u32,
+    value: u32,
+    dst: u32,
+    result: u32,
+    depth: u32,
+) fails { SpirvError } {
+    if depth > 32 {
+        fail unsupported_err("deeply nested OpCopyLogical")
+    }
+    let mismatch = "OpCopyLogical types %$src and %$dst do not logically match"
+    let .Some(a) = members.get_view(src) else { fail invalid_err(mismatch) }
+    let .Some(b) = members.get_view(dst) else { fail invalid_err(mismatch) }
+    let len = logic_len(a)
+    if src == dst || !logic_same_kind(a, b) || len != logic_len(b) {
+        fail invalid_err(mismatch)
+    }
+    if len > std.u16.MAX.to_u64() - 3 {
+        fail unsupported_err("oversized OpCopyLogical aggregate")
+    }
+    let args: Vec<u32> = Vec.with_capacity(len + 2)
+    args.push(dst)
+    args.push(result)
+    for i in 0u64..len {
+        let s = logic_at(a, stream, i)
+        let d = logic_at(b, stream, i)
+        let element = out.value(Op.COMPOSITE_EXTRACT, s, [value, i.to_u32()])?
+        if s == d {
+            args.push(element)
+        } else {
+            let nested = out.id()?
+            logic_copy(mut out, stream, members, s, element, d, nested, depth + 1)?
+            args.push(nested)
+        }
+    }
+    out.push(Op.COMPOSITE_CONSTRUCT, args)?
+}
+
+/// Lower every `OpCopyLogical` in `stream`.
+pub fn logical_lower(mut stream: Vec<u32>) fails { SpirvError } {
+    check_framing(stream)?
+    let has_any = false
+    let probe = instructions(stream)
+    while probe.next() is .Some(inst) {
+        if inst.opcode == Op.COPY_LOGICAL {
+            has_any = true
+            break
+        }
+    }
+    if !has_any {
+        return
+    }
+
+    let lengths: Map<u32, u64> = Map.new()
+    let members: Map<u32, LogicalMembers> = Map.new()
+    let types: Map<u32, u32> = Map.new()
+    let out = Writer.new(stream)?
+
+    let it = instructions(stream)
+    while it.next() is .Some(inst) {
+        let op = inst.opcode
+        let w = inst.words
+        if op == Op.TYPE_STRUCT && w.len() >= 2 {
+            members.insert(w[1], LogicalMembers.Struct { start: inst.at + 2, count: w.len() - 2 })
+        } else if op == Op.TYPE_ARRAY && w.len() == 4 {
+            if map_get_u32_u64(lengths, w[3]) is .Some(length) {
+                members.insert(w[1], LogicalMembers.Array { base: w[2], count: length })
+            }
+        } else if op == Op.CONSTANT && w.len() == 4 {
+            lengths.insert(w[2], w[3].to_u64())
+        } else if op == Op.COPY_LOGICAL {
+            if w.len() != 4 {
+                fail invalid_err("malformed OpCopyLogical")
+            }
+            let ty = w[1]
+            let id = w[2]
+            let value = w[3]
+            let .Some(src) = map_get_u32(types, value) else {
+                fail unsupported_err("unresolved OpCopyLogical source %$value")
+            }
+            logic_copy(mut out, stream, members, src, value, ty, id, 0)?
+            types.insert(id, ty)
+            continue
+        } else if w.len() >= 3 {
+            let produces_value = op == Op.LOAD
+                || op == Op.COMPOSITE_CONSTRUCT
+                || op == Op.COMPOSITE_EXTRACT
+                || op == Op.COMPOSITE_INSERT
+                || op == Op.PHI
+                || op == Op.SELECT
+                || op == Op.FUNCTION_PARAMETER
+                || op == Op.FUNCTION_CALL
+                || op == Op.COPY_OBJECT
+                || op == Op.CONSTANT_COMPOSITE
+                || op == Op.CONSTANT_NULL
+                || op == Op.UNDEF
+            if produces_value {
+                types.insert(w[2], w[1])
+            }
+        }
+        out.copy_words(w)
+    }
+    stream = out.finish()
+}

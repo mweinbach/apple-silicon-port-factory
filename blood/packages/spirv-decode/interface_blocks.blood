@@ -1,0 +1,328 @@
+/// Interface-block `Offset` rejection and explicit member-location expansion for the reader stream.
+namespace spirv_decode
+
+/// Reject `Offset` decorations on stage `Input` / `Output` variables, structs, or element types
+/// behind arrays (Vulkan standalone SPIR-V VUIDs 12509 and 04716).
+pub fn interface_blocks_check_offsets(stream: [u32]) fails { SpirvError } {
+    check_framing(stream)?
+    let offsets: Set<u32> = Set.new()
+    let arrays: Map<u32, u32> = Map.new()
+    let interfaces: Map<u32, u32> = Map.new()
+
+    let it = instructions(stream)
+    while it.next() is .Some(inst) {
+        let op = inst.opcode
+        let w = inst.words
+        if op == Op.DECORATE && w.len() == 4 && w[2] == Decoration.OFFSET {
+            let _ = offsets.insert(w[1])
+        } else if op == Op.MEMBER_DECORATE && w.len() == 5 && w[3] == Decoration.OFFSET {
+            let _ = offsets.insert(w[1])
+        } else if (op == Op.TYPE_ARRAY || op == Op.TYPE_RUNTIME_ARRAY) && w.len() >= 3 {
+            let base = w[2]
+            let root = map_get_u32(arrays, base) ?? base
+            arrays.insert(w[1], root)
+        } else if op == Op.TYPE_POINTER && w.len() == 4
+            && (w[2] == StorageClass.INPUT || w[2] == StorageClass.OUTPUT)
+        {
+            let ty = w[3]
+            let root = map_get_u32(arrays, ty) ?? ty
+            interfaces.insert(w[1], root)
+        } else if op == Op.VARIABLE && w.len() >= 3 {
+            let ptr = w[1]
+            let id = w[2]
+            if map_get_u32(interfaces, ptr) is .Some(ty) {
+                if offsets.contains(ty) || offsets.contains(id) {
+                    fail unsupported_err(
+                        "stage interface Offset on %$id requires per-task data or transform feedback",
+                    )
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct IfacePtr {
+    ty: u32
+    input: bool
+}
+
+@derive(Copy)
+priv struct IfaceVar {
+    id: u32
+    ty: u32
+    input: bool
+}
+
+priv struct IfaceAssigned {
+    base: Option<u32>
+    qualifiers: Vec<u32>
+}
+
+priv fn iface_assigned_eq(a: IfaceAssigned, b_base: Option<u32>, b_quals: Vec<u32>) -> bool {
+    if a.base != b_base || a.qualifiers.len() != b_quals.len() {
+        return false
+    }
+    for i in 0u64..a.qualifiers.len() {
+        if a.qualifiers[i] != b_quals[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv struct IfaceInst {
+    opcode: u32
+    args: Vec<u32>
+}
+
+@derive(Copy)
+priv struct IfaceClone {
+    var_id: u32
+    original: u32
+    clone: u32
+}
+
+priv fn iface_reconstruct(
+    mut out: Writer,
+    members: [u32],
+    ty: u32,
+    id: u32,
+    value: u32,
+) fails { SpirvError } {
+    let args: Vec<u32> = Vec.with_capacity(members.len() + 2)
+    args.push(ty)
+    args.push(id)
+    for i in 0u64..members.len() {
+        args.push(out.value(Op.COMPOSITE_EXTRACT, members[i], [value, i.to_u32()])?)
+    }
+    out.push(Op.COMPOSITE_CONSTRUCT, args)?
+}
+
+/// Expand variable-level interface-block `Location` and interpolation qualifiers onto struct
+/// members for the reader stream, cloning shared struct types when variables disagree.
+pub fn interface_blocks_for_reader(mut stream: Vec<u32>) fails { SpirvError } {
+    check_framing(stream)?
+    let structs: Map<u32, InstSpan> = Map.new()
+    let pointers: Map<u32, IfacePtr> = Map.new()
+    let locations: Map<u32, u32> = Map.new()
+    let qualifiers: Map<u32, Vec<u32>> = Map.new()
+    let member_locations: Set<u64> = Set.new()
+    let widths: Map<u32, u32> = Map.new()
+    let lengths: Map<u32, u32> = Map.new()
+    let variables: Vec<IfaceVar> = []
+
+    let it = instructions(stream)
+    while it.next() is .Some(inst) {
+        let op = inst.opcode
+        let w = inst.words
+        if op == Op.DECORATE && w.len() == 4 && w[2] == Decoration.LOCATION {
+            locations.insert(w[1], w[3])
+        } else if op == Op.DECORATE && w.len() == 3 {
+            let d = w[2]
+            if d == Decoration.FLAT
+                || d == Decoration.NO_PERSPECTIVE
+                || d == Decoration.CENTROID
+                || d == Decoration.SAMPLE
+            {
+                qualifiers.push_entry(w[1], d)
+            }
+        } else if op == Op.MEMBER_DECORATE && w.len() == 5 && w[3] == Decoration.LOCATION {
+            let _ = member_locations.insert(pack_u32_pair(w[1], w[2]))
+        } else if (op == Op.TYPE_FLOAT || op == Op.TYPE_INT) && w.len() >= 3 && w[2] <= 32 {
+            widths.insert(w[1], 1)
+        } else if op == Op.TYPE_VECTOR && w.len() == 4 {
+            if map_get_u32(widths, w[2]) == .Some(1) {
+                widths.insert(w[1], 1)
+            }
+        } else if op == Op.TYPE_MATRIX && w.len() == 4 {
+            if map_get_u32(widths, w[2]) == .Some(1) {
+                widths.insert(w[1], w[3])
+            }
+        } else if op == Op.CONSTANT && w.len() == 4 {
+            lengths.insert(w[2], w[3])
+        } else if op == Op.TYPE_ARRAY && w.len() == 4 {
+            if map_get_u32(widths, w[2]) is .Some(a) {
+                if map_get_u32(lengths, w[3]) is .Some(b) {
+                    if checked_mul_u32_opt(a, b) is .Some(count) {
+                        widths.insert(w[1], count)
+                    }
+                }
+            }
+        } else if op == Op.TYPE_STRUCT && w.len() >= 2 {
+            structs.insert(w[1], InstSpan { start: inst.at + 2, len: w.len() - 2 })
+        } else if op == Op.TYPE_POINTER && w.len() == 4
+            && (w[2] == StorageClass.INPUT || w[2] == StorageClass.OUTPUT)
+            && structs.contains(w[3])
+        {
+            pointers.insert(w[1], IfacePtr { ty: w[3], input: w[2] == StorageClass.INPUT })
+        } else if op == Op.VARIABLE && w.len() >= 3 {
+            if pointers.get_view(w[1]) is .Some(p) {
+                variables.push(IfaceVar { id: w[2], ty: p.ty, input: p.input })
+            }
+        }
+    }
+
+    let annotations: Vec<IfaceInst> = []
+    let assigned: Map<u32, IfaceAssigned> = Map.new()
+    let clones: Map<u32, IfaceClone> = Map.new()
+    let out = Writer.new(stream)?
+    let remove: Set<u32> = Set.new()
+
+    for v in variables {
+        let .Some(span) = structs.get_view(v.ty) else { continue }
+        let m_start = span.start
+        let m_len = span.len
+        let base = map_get_u32(locations, v.id)
+        let has_member_loc = for i in 0u64..m_len {
+            if member_locations.contains(pack_u32_pair(v.ty, i.to_u32())) {
+                break true
+            }
+        } else {
+            false
+        }
+        if base.is_none() && !has_member_loc {
+            continue
+        }
+        let inherited: Vec<u32> = match qualifiers.get_view(v.id) {
+            .Some(qs) => qs.to_owned()
+            .None => []
+        }
+        if v.input && base.is_none() {
+            annotations.push(IfaceInst {
+                opcode: Op.DECORATE
+                args: [v.id, Decoration.LOCATION, 0]
+            })
+        } else if !v.input {
+            let _ = remove.insert(v.id)
+        }
+        let already_same = false
+        let target = v.ty
+        if assigned.get_view(v.ty) is .Some(prev) {
+            if iface_assigned_eq(prev, base, inherited) {
+                already_same = true
+            } else {
+                let clone_id = out.id()?
+                clones.insert(v.id, IfaceClone { var_id: v.id, original: v.ty, clone: clone_id })
+                target = clone_id
+            }
+        } else {
+            assigned.insert(v.ty, IfaceAssigned { base, qualifiers: inherited.clone() })
+        }
+        if already_same {
+            continue
+        }
+        let next = base
+        for i in 0u64..m_len {
+            let idx = i.to_u32()
+            let member = stream[m_start + i]
+            let is_bound = member_locations.contains(pack_u32_pair(v.ty, idx))
+            if next is .Some(loc) {
+                if is_bound {
+                    fail invalid_err("both member and variable locations")
+                }
+                let .Some(count) = map_get_u32(widths, member) else {
+                    fail unsupported_err("nested or wide interface block member")
+                }
+                annotations.push(IfaceInst {
+                    opcode: Op.MEMBER_DECORATE
+                    args: [target, idx, Decoration.LOCATION, loc]
+                })
+                let .Some(next_loc) = checked_add_u32_opt(loc, count) else {
+                    fail invalid_err("block location overflow")
+                }
+                next = .Some(next_loc)
+            } else if !is_bound {
+                fail invalid_err("unbound location block member")
+            }
+            for q in inherited {
+                annotations.push(IfaceInst {
+                    opcode: Op.MEMBER_DECORATE
+                    args: [target, idx, q]
+                })
+            }
+        }
+    }
+
+    if annotations.is_empty() {
+        return
+    }
+
+    let sorted_clones: Vec<IfaceClone> = clones.values()
+    sorted_clones.sort_by { a, b => a.var_id.cmp(b.var_id) }
+
+    let emitted_annotations = false
+    let it2 = instructions(stream)
+    while it2.next() is .Some(inst) {
+        let op = inst.opcode
+        let w = inst.words
+        if (op == Op.DECORATE || op == Op.MEMBER_DECORATE || op == Op.MEMBER_NAME) && w.len() >= 2 {
+            let ty = w[1]
+            let tail = w[2..]
+            for c in sorted_clones {
+                if c.original == ty {
+                    let args: Vec<u32> = Vec.with_capacity(tail.len() + 1)
+                    args.push(c.clone)
+                    vec_u32_push_slice(mut args, tail)
+                    out.push(op, args)?
+                }
+            }
+        } else if op == Op.VARIABLE && w.len() >= 4 && clones.contains(w[2]) {
+            if w.len() > 4 {
+                fail unsupported_err("initializer on relocated interface block")
+            }
+            let .Some(c) = clones.get_view(w[2]) else { continue }
+            let .Some(span) = structs.get_view(c.original) else { continue }
+            let members = stream[span.start..span.start + span.len]
+            let args: Vec<u32> = Vec.with_capacity(members.len() + 1)
+            args.push(c.clone)
+            vec_u32_push_slice(mut args, members)
+            out.push(Op.TYPE_STRUCT, args)?
+            let ptr = out.id()?
+            out.push(Op.TYPE_POINTER, [ptr, w[3], c.clone])?
+            out.push(Op.VARIABLE, [ptr, w[2], w[3]])?
+            continue
+        } else if op == Op.LOAD && w.len() >= 4 && clones.contains(w[3]) {
+            let .Some(c) = clones.get_view(w[3]) else { continue }
+            if w[1] != c.original {
+                fail invalid_err("interface block load type")
+            }
+            let value = out.id()?
+            let access = w[4..]
+            let args: Vec<u32> = Vec.with_capacity(access.len() + 3)
+            args.push(c.clone)
+            args.push(value)
+            args.push(w[3])
+            vec_u32_push_slice(mut args, access)
+            out.push(Op.LOAD, args)?
+            let .Some(span) = structs.get_view(c.original) else { continue }
+            let members = stream[span.start..span.start + span.len]
+            iface_reconstruct(mut out, members, c.original, w[2], value)?
+            continue
+        } else if op == Op.STORE && w.len() >= 3 && clones.contains(w[1]) {
+            let .Some(c) = clones.get_view(w[1]) else { continue }
+            let converted = out.id()?
+            let .Some(span) = structs.get_view(c.original) else { continue }
+            let members = stream[span.start..span.start + span.len]
+            iface_reconstruct(mut out, members, c.clone, converted, w[2])?
+            let access = w[3..]
+            let args: Vec<u32> = Vec.with_capacity(access.len() + 2)
+            args.push(w[1])
+            args.push(converted)
+            vec_u32_push_slice(mut args, access)
+            out.push(Op.STORE, args)?
+            continue
+        }
+        if !emitted_annotations && Op.is_type(op) {
+            emitted_annotations = true
+            for ann in annotations {
+                out.push(ann.opcode, ann.args)?
+            }
+        }
+        if op == Op.DECORATE && w.len() == 4 && w[2] == Decoration.LOCATION && remove.contains(w[1]) {
+            continue
+        }
+        out.copy_words(w)
+    }
+    stream = out.finish()
+}

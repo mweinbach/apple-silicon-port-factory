@@ -1,0 +1,1430 @@
+/// Unit tests for `spirv_decode`: header parsing, endian normalization, framing, iterator,
+/// opcode predicates, embedded probing, writer/string helpers, and all 10 pure passes.
+namespace spirv_decode
+
+priv fn assert_err_eq<T>(res: Result<T, SpirvError>, expected: SpirvError) needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+priv fn assert_is_unsupported<T>(res: Result<T, SpirvError>) needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e.is_unsupported()
+    }
+}
+
+priv fn assert_is_invalid<T>(res: Result<T, SpirvError>) needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert !e.is_unsupported()
+    }
+}
+
+priv fn count_op(stream: [u32], opcode: u32) -> u64 {
+    let n: u64 = 0
+    let it = instructions(stream)
+    while it.next() is .Some(inst) {
+        if inst.opcode == opcode {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn last_op(stream: [u32]) -> Option<u32> {
+    let last: Option<u32> = .None
+    let it = instructions(stream)
+    while it.next() is .Some(inst) {
+        last = .Some(inst.opcode)
+    }
+    last
+}
+
+priv fn has_inst(stream: [u32], target: [u32]) -> bool {
+    let it = instructions(stream)
+    while it.next() is .Some(inst) {
+        if inst.words.len() == target.len() {
+            let same = for i in 0u64..target.len() {
+                if inst.words[i] != target[i] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if same {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn pack_ascii4(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    a.to_u32() | (b.to_u32() << 8) | (c.to_u32() << 16) | (d.to_u32() << 24)
+}
+
+priv fn make_header_le(ver: u32, gen: u32, bound: u32, schema: u32) -> Vec<u8> {
+    encode_words_le([SPIRV_MAGIC_LE, ver, gen, bound, schema])
+}
+
+// --- Opcode predicates ---
+
+test "opcode predicates match spirv 0.4.0 specification" {
+    assert MAGIC_NUMBER == 0x0723_0203u32
+    assert SPIRV_MAGIC_BE == 0x0302_2307u32
+    assert MAX_ID_BOUND == 0x003f_ffffu32
+    assert Op.word(2, Op.CAPABILITY) == 0x0002_0011u32
+
+    assert Op.is_known(Op.NOP)
+    assert Op.is_known(Op.COPY_LOGICAL)
+    assert Op.is_known(Op.ATOMIC_F_ADD_EXT)
+    assert Op.is_known(6531)
+    assert !Op.is_known(9)
+    assert !Op.is_known(13)
+    assert !Op.is_known(18)
+    assert !Op.is_known(40)
+    assert !Op.is_known(6000)
+    assert !Op.is_known(6532)
+    assert !Op.is_known(0xffffu32)
+
+    assert Op.is_type(Op.TYPE_VOID)
+    assert Op.is_type(Op.TYPE_STRUCT)
+    assert Op.is_type(39)
+    assert Op.is_type(5076) // OpTypeNodePayloadArrayAMDX
+    assert Op.is_type(6090)
+    assert !Op.is_type(18)
+    assert !Op.is_type(40)
+    assert !Op.is_type(Op.CONSTANT)
+
+    assert Op.is_annotation(Op.DECORATE)
+    assert Op.is_annotation(Op.MEMBER_DECORATE)
+    assert Op.is_annotation(Op.DECORATE_ID)
+    assert Op.is_annotation(Op.MEMBER_DECORATE_ID_EXT)
+    assert Op.is_annotation(Op.DECORATE_STRING)
+    assert Op.is_annotation(Op.MEMBER_DECORATE_STRING)
+    assert !Op.is_annotation(Op.NAME)
+    assert !Op.is_annotation(Op.MEMBER_NAME)
+}
+
+// --- Header & endian normalization ---
+
+test "header parse accepts valid little and big endian versions" {
+    for minor in 0u32..=6u32 {
+        let ver = (1u32 << 16) | (minor << 8)
+        let le = make_header_le(ver, 0x000e_0001u32, 42, 0)
+        let h = SpirvHeader.parse(le)?
+        assert !h.big_endian
+        assert h.version_major == 1
+        assert h.version_minor == minor.to_u8()
+        assert h.generator_magic == 0x000e_0001u32
+        assert h.generator_tool_id() == 14
+        assert h.generator_vendor() == "Google Spiregg / DXC SPIR-V"
+        assert h.bound == 42
+        assert h.schema == 0
+        assert h.word_count == 5
+        assert h.version_string() == "SPIR-V 1.$minor"
+
+        let be = encode_words_be([MAGIC_NUMBER, ver, 0x001c_0000u32, MAX_ID_BOUND, 0])
+        let hb = SpirvHeader.parse(be)?
+        assert hb.big_endian
+        assert hb.version_major == 1
+        assert hb.version_minor == minor.to_u8()
+        assert hb.generator_vendor() == "Naga SPIR-V Backend"
+        assert hb.bound == MAX_ID_BOUND
+        assert hb.word_count == 5
+    }
+    assert generator_vendor_name(0) == "Khronos"
+    assert generator_vendor_name(0x0028_0000u32) == "ShaderConductor / Slang"
+    assert generator_vendor_name(0x00ff_0000u32) == "Custom / Unknown SPIR-V Generator"
+}
+
+test "header parse rejects malformed headers" {
+    let empty: [u8; 0] = []
+    assert_err_eq(try SpirvHeader.parse(empty), .TruncatedHeader { got_bytes: 0 })
+    assert_err_eq(try SpirvHeader.parse([0u8; 19]), .TruncatedHeader { got_bytes: 19 })
+    assert_err_eq(try SpirvHeader.parse([0u8; 21]), .UnalignedLength { got_bytes: 21 })
+    assert_err_eq(try SpirvHeader.parse([0u8; 22]), .UnalignedLength { got_bytes: 22 })
+    assert_err_eq(try SpirvHeader.parse([0u8; 23]), .UnalignedLength { got_bytes: 23 })
+
+    let bad_magic = encode_words_le([0x1234_5678u32, 0x0001_0300u32, 0, 1, 0])
+    assert_err_eq(try SpirvHeader.parse(bad_magic), .InvalidMagic { word: 0x1234_5678u32 })
+
+    assert_is_invalid(try SpirvHeader.parse(make_header_le(0x0000_0300u32, 0, 1, 0)))
+    assert_is_invalid(try SpirvHeader.parse(make_header_le(0x0002_0000u32, 0, 1, 0)))
+    assert_is_invalid(try SpirvHeader.parse(make_header_le(0x0001_0700u32, 0, 1, 0)))
+    assert_is_invalid(try SpirvHeader.parse(make_header_le(0x0101_0300u32, 0, 1, 0)))
+    assert_is_invalid(try SpirvHeader.parse(make_header_le(0x0001_0301u32, 0, 1, 0)))
+
+    assert_err_eq(try SpirvHeader.parse(make_header_le(0x0001_0300u32, 0, 0, 0)), .InvalidBound { bound: 0 })
+    assert_err_eq(
+        try SpirvHeader.parse(make_header_le(0x0001_0300u32, 0, MAX_ID_BOUND + 1, 0)),
+        .InvalidBound { bound: MAX_ID_BOUND + 1 },
+    )
+    assert_err_eq(try SpirvHeader.parse(make_header_le(0x0001_0300u32, 0, 1, 1)), .InvalidSchema { schema: 1 })
+}
+
+test "normalize spirv endianness and decode words round-trip" {
+    let le = sample_vulkan_compute_spirv()
+    let norm_le = normalize_spirv_le(le)?
+    assert norm_le.len() == le.len()
+    for i in 0u64..le.len() {
+        assert norm_le[i] == le[i]
+    }
+    let w_le = words(le)?
+    let be = encode_words_be(w_le)
+    let norm_be = normalize_spirv_le(be)?
+    assert norm_be.len() == le.len()
+    for i in 0u64..le.len() {
+        assert norm_be[i] == le[i]
+    }
+    let w_be = words(be)?
+    assert w_be.len() == w_le.len()
+    for i in 0u64..w_le.len() {
+        assert w_be[i] == w_le[i]
+    }
+}
+
+// --- Framing & non-trapping iterator ---
+
+test "check framing rejects bad streams and iterator never traps" {
+    assert_err_eq(try check_framing([MAGIC_NUMBER, 0x0001_0300u32, 0, 1]), .TruncatedHeader { got_bytes: 16 })
+    assert_err_eq(try check_framing([0u32, 0, 0, 1, 0]), .InvalidMagic { word: 0 })
+    assert_err_eq(try check_framing([MAGIC_NUMBER, 0, 0, 0, 0]), .InvalidBound { bound: 0 })
+    assert_err_eq(
+        try check_framing([MAGIC_NUMBER, 0, 0, MAX_ID_BOUND + 1, 0]),
+        .InvalidBound { bound: MAX_ID_BOUND + 1 },
+    )
+
+    let zero_wc: [u32; 6] = [MAGIC_NUMBER, 0x0001_0300u32, 0, 2, 0, 0]
+    assert_err_eq(try check_framing(zero_wc), .BadInstructionLength { at: 5, length: 0 })
+
+    let trunc_inst: [u32; 6] = [MAGIC_NUMBER, 0x0001_0300u32, 0, 2, 0, Op.word(3, Op.MEMORY_MODEL)]
+    assert_err_eq(try check_framing(trunc_inst), .BadInstructionLength { at: 5, length: 3 })
+
+    // Iterator stops cleanly on malformed slices without trapping.
+    let short_it = instructions([MAGIC_NUMBER, 0])
+    assert short_it.next().is_none()
+    let zero_it = instructions(zero_wc)
+    assert zero_it.next().is_none()
+    let trunc_it = instructions(trunc_inst)
+    assert trunc_it.next().is_none()
+
+    // Valid stream with OpNop followed by OpCapability.
+    let ok: [u32; 8] = [MAGIC_NUMBER, 0x0001_0300u32, 0, 2, 0, Op.word(1, Op.NOP), Op.word(2, Op.CAPABILITY), 1]
+    check_framing(ok)?
+    let it = instructions(ok)
+    assert it.pos() == 5
+    let .Some(i0) = it.next() else { assert false }
+    assert i0.at == 5 && i0.opcode == Op.NOP && i0.words.len() == 1
+    let .Some(i1) = it.next() else { assert false }
+    assert i1.at == 6 && i1.opcode == Op.CAPABILITY && i1.words.len() == 2
+    assert it.next().is_none()
+}
+
+// --- Probe embedded SPIR-V ---
+
+test "probe embedded spirv length detects valid modules and rejects junk" {
+    let spv = sample_vulkan_compute_spirv()
+    let buf: Vec<u8> = []
+    for _ in 0u64..16 {
+        buf.push(0x90u8)
+    }
+    for b in spv {
+        buf.push(b)
+    }
+    for _ in 0u64..12 {
+        buf.push(0xccu8)
+    }
+    assert probe_embedded_spirv_len(buf).is_none()
+    assert probe_embedded_spirv_len(buf[16..]) == .Some(spv.len())
+
+    // Too short
+    assert probe_embedded_spirv_len(spv[..24]).is_none()
+
+    // Bad version reserved top byte
+    let bad_ver = spv.clone()
+    bad_ver[7] = 1
+    assert probe_embedded_spirv_len(bad_ver).is_none()
+
+    // OpNop with word count 1 inside function still succeeds; wc != 1 stops early.
+    let w = words(spv)?
+    let with_nop: Vec<u32> = []
+    for i in 0u64..w.len() - 1 {
+        with_nop.push(w[i])
+    }
+    with_nop.push(Op.word(1, Op.NOP))
+    with_nop.push(w[w.len() - 1])
+    let with_nop_bytes = encode_words_le(with_nop)
+    assert probe_embedded_spirv_len(with_nop_bytes) == .Some(with_nop_bytes.len())
+
+    let bad_nop = with_nop.clone()
+    bad_nop[bad_nop.len() - 2] = Op.word(2, Op.NOP)
+    assert probe_embedded_spirv_len(encode_words_le(bad_nop)).is_none()
+}
+
+// --- Writer & string helpers ---
+
+test "writer checks bounds and decodes literal strings" {
+    assert_err_eq(try Writer.new([MAGIC_NUMBER, 0, 0, 1]), .TruncatedHeader { got_bytes: 16 })
+    let w = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, MAX_ID_BOUND - 1, 0])?
+    assert w.bound() == MAX_ID_BOUND - 1
+    assert w.id()? == MAX_ID_BOUND - 1
+    assert w.bound() == MAX_ID_BOUND
+    assert_err_eq(try w.id(), .IdBoundExhausted)
+
+    let w2 = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 10, 0])?
+    let id = w2.value(Op.I_ADD, 1, [2, 3])?
+    assert id == 10
+    w2.copy_words([Op.word(1, Op.NOP)])
+    let out = w2.finish()
+    check_framing(out)?
+    assert out[3] == 11
+    assert count_op(out, Op.I_ADD) == 1
+    assert count_op(out, Op.NOP) == 1
+
+    assert string_end([0u32])? == 1
+    assert decode_string([0u32])? == ""
+    let main_w: [u32; 3] = [pack_ascii4('m', 'a', 'i', 'n'), 0, 0x1234_5678u32]
+    assert string_end(main_w)? == 2
+    assert decode_string(main_w)? == "main"
+    assert decode_string([pack_ascii4('a', 'b', 'c', 0)])? == "abc"
+    assert string_end([pack_ascii4('a', 'b', 'c', 0)])? == 1
+    assert decode_string([pack_ascii4('G', 'L', 'S', 'L'), pack_ascii4('.', 's', 't', 'd'), 0])? == "GLSL.std"
+
+    assert_err_eq(try string_end([]), .UnterminatedString)
+    assert_err_eq(try string_end([pack_ascii4('a', 'b', 'c', 'd')]), .UnterminatedString)
+    assert_err_eq(try decode_string([0x0000_80ffu32]), .InvalidUtf8String)
+}
+
+// --- spv validation helpers ---
+
+test "check decoration accepts allowlist and rejects others" {
+    let allowed: [u32; 27] = [
+        Decoration.BUILT_IN,
+        Decoration.LOCATION,
+        Decoration.INDEX,
+        Decoration.DESCRIPTOR_SET,
+        Decoration.BINDING,
+        Decoration.BLOCK,
+        Decoration.BUFFER_BLOCK,
+        Decoration.OFFSET,
+        Decoration.ARRAY_STRIDE,
+        Decoration.MATRIX_STRIDE,
+        Decoration.INVARIANT,
+        Decoration.NO_PERSPECTIVE,
+        Decoration.FLAT,
+        Decoration.PER_VERTEX_KHR,
+        Decoration.PER_PRIMITIVE_EXT,
+        Decoration.CENTROID,
+        Decoration.SAMPLE,
+        Decoration.NON_READABLE,
+        Decoration.NON_WRITABLE,
+        Decoration.COHERENT,
+        Decoration.COL_MAJOR,
+        Decoration.ROW_MAJOR,
+        Decoration.SPEC_ID,
+        Decoration.RELAXED_PRECISION,
+        Decoration.RESTRICT,
+        Decoration.NO_SIGNED_WRAP,
+        Decoration.NO_UNSIGNED_WRAP,
+    ]
+    for d in allowed {
+        assert check_decoration(d, 7)? == d
+    }
+    assert_err_eq(
+        try check_decoration(Decoration.COMPONENT, 9),
+        .UnsupportedDecoration { decoration: Decoration.COMPONENT, at: 9 },
+    )
+    assert_is_unsupported(try check_decoration(99999, 9))
+}
+
+test "check image operands validates masks and dref zero lod" {
+    let zero_lod: Set<u32> = Set.new()
+    let _ = zero_lod.insert(10)
+
+    // ImageWrite with no operand mask or zero mask
+    check_image(Op.IMAGE_WRITE, [Op.word(4, Op.IMAGE_WRITE), 1, 2, 3], 5, zero_lod)?
+    check_image(Op.IMAGE_WRITE, [Op.word(5, Op.IMAGE_WRITE), 1, 2, 3, 0], 5, zero_lod)?
+    assert_is_unsupported(
+        try check_image(Op.IMAGE_WRITE, [Op.word(6, Op.IMAGE_WRITE), 1, 2, 3, ImageOperands.LOD, 10], 5, zero_lod),
+    )
+
+    // Explicit LOD with Grad consumes 2 IDs
+    check_image(
+        Op.IMAGE_SAMPLE_EXPLICIT_LOD,
+        [Op.word(8, Op.IMAGE_SAMPLE_EXPLICIT_LOD), 1, 2, 3, 4, ImageOperands.GRAD, 11, 12],
+        5,
+        zero_lod,
+    )?
+    // Missing second Grad ID
+    assert_is_invalid(
+        try check_image(
+            Op.IMAGE_SAMPLE_EXPLICIT_LOD,
+            [Op.word(7, Op.IMAGE_SAMPLE_EXPLICIT_LOD), 1, 2, 3, 4, ImageOperands.GRAD, 11],
+            5,
+            zero_lod,
+        ),
+    )
+    // Both LOD and Grad set on explicit LOD
+    assert_is_invalid(
+        try check_image(
+            Op.IMAGE_SAMPLE_EXPLICIT_LOD,
+            [Op.word(9, Op.IMAGE_SAMPLE_EXPLICIT_LOD), 1, 2, 3, 4, ImageOperands.LOD | ImageOperands.GRAD, 10, 11, 12],
+            5,
+            zero_lod,
+        ),
+    )
+
+    // DrefExplicitLod accepts constant zero, rejects non-zero
+    check_image(
+        Op.IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
+        [Op.word(8, Op.IMAGE_SAMPLE_DREF_EXPLICIT_LOD), 1, 2, 3, 4, 5, ImageOperands.LOD, 10],
+        5,
+        zero_lod,
+    )?
+    assert_is_unsupported(
+        try check_image(
+            Op.IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
+            [Op.word(8, Op.IMAGE_SAMPLE_DREF_EXPLICIT_LOD), 1, 2, 3, 4, 5, ImageOperands.LOD, 99],
+            5,
+            zero_lod,
+        ),
+    )
+}
+
+test "scalars check memory validates barriers, loads, and atomics" {
+    let s = Scalars.new()
+    s.literals.insert(1, Scope.WORKGROUP)
+    s.literals.insert(2, Scope.DEVICE)
+    s.literals.insert(3, Scope.INVOCATION)
+    s.literals.insert(4, 0)
+    s.literals.insert(5, MemorySemantics.ACQUIRE_RELEASE | MemorySemantics.WORKGROUP_MEMORY)
+    s.literals.insert(6, MemorySemantics.SEQUENTIALLY_CONSISTENT)
+
+    s.check_memory(Op.LOAD, [Op.word(4, Op.LOAD), 10, 11, 12], 5)?
+    s.check_memory(Op.LOAD, [Op.word(5, Op.LOAD), 10, 11, 12, 0], 5)?
+    assert_is_unsupported(
+        try s.check_memory(Op.LOAD, [Op.word(5, Op.LOAD), 10, 11, 12, MemoryAccess.VOLATILE], 5),
+    )
+    assert_is_unsupported(
+        try s.check_memory(Op.STORE, [Op.word(4, Op.STORE), 12, 11, MemoryAccess.NONTEMPORAL], 5),
+    )
+
+    s.check_memory(Op.CONTROL_BARRIER, [Op.word(4, Op.CONTROL_BARRIER), 1, 1, 5], 5)?
+    s.check_memory(Op.CONTROL_BARRIER, [Op.word(4, Op.CONTROL_BARRIER), 1, 3, 4], 5)?
+    assert_is_unsupported(
+        try s.check_memory(Op.CONTROL_BARRIER, [Op.word(4, Op.CONTROL_BARRIER), 2, 1, 5], 5),
+    )
+    assert_is_unsupported(
+        try s.check_memory(Op.CONTROL_BARRIER, [Op.word(4, Op.CONTROL_BARRIER), 1, 1, 6], 5),
+    )
+
+    s.check_memory(Op.ATOMIC_I_ADD, [Op.word(7, Op.ATOMIC_I_ADD), 10, 11, 12, 2, 4, 13], 5)?
+    s.check_memory(Op.ATOMIC_STORE, [Op.word(5, Op.ATOMIC_STORE), 12, 1, 4, 13], 5)?
+    assert_is_unsupported(
+        try s.check_memory(Op.ATOMIC_I_ADD, [Op.word(7, Op.ATOMIC_I_ADD), 10, 11, 12, 3, 4, 13], 5),
+    )
+    assert_is_unsupported(
+        try s.check_memory(Op.ATOMIC_I_ADD, [Op.word(7, Op.ATOMIC_I_ADD), 10, 11, 12, 2, 5, 13], 5),
+    )
+    assert_err_eq(
+        try s.check_memory(Op.ATOMIC_COMPARE_EXCHANGE, [Op.word(9, Op.ATOMIC_COMPARE_EXCHANGE), 1, 2, 3, 2, 4, 4, 5, 6], 8),
+        .UnsupportedAtomicCompareExchange { at: 8 },
+    )
+    assert_is_unsupported(
+        try s.check_memory(Op.MEMORY_BARRIER, [Op.word(3, Op.MEMORY_BARRIER), 1, 5], 5),
+    )
+    assert_err_eq(
+        try s.check_memory(Op.CONTROL_BARRIER, [Op.word(2, Op.CONTROL_BARRIER), 1], 7),
+        .MalformedInstruction { opcode: Op.CONTROL_BARRIER, at: 7 },
+    )
+}
+
+test "validate and normalize strips nop and resolves local size" {
+    let w = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 20, 0])?
+    w.push(Op.CAPABILITY, [Capability.SHADER])?
+    w.push(Op.MEMORY_MODEL, [AddressingModel.LOGICAL, MemoryModel.GLSL450])?
+    w.push(Op.ENTRY_POINT, [ExecutionModel.GL_COMPUTE, 4, pack_ascii4('m', 'a', 'i', 'n'), 0])?
+    w.push(Op.EXECUTION_MODE_ID, [4, ExecutionMode.LOCAL_SIZE_ID, 11, 12, 13])?
+    w.push(Op.NOP, [])?
+    w.push(Op.TYPE_VOID, [1])?
+    w.push(Op.TYPE_FUNCTION, [2, 1])?
+    w.push(Op.TYPE_INT, [10, 32, 0])?
+    w.push(Op.CONSTANT, [10, 11, 8])?
+    w.push(Op.CONSTANT, [10, 12, 4])?
+    w.push(Op.CONSTANT, [10, 13, 2])?
+    let stream = w.finish()
+
+    let norm = validate_and_normalize(stream, true)?
+    check_framing(norm.words)?
+    assert norm.entry_count == 1
+    assert norm.workgroup_size.is_none()
+    assert count_op(norm.words, Op.NOP) == 0
+    assert count_op(norm.words, Op.EXECUTION_MODE_ID) == 0
+    assert has_inst(norm.words, [Op.word(6, Op.EXECUTION_MODE), 4, ExecutionMode.LOCAL_SIZE, 8, 4, 2])
+
+    // BuiltIn WorkgroupSize overrides LocalSizeId
+    let wb = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 20, 0])?
+    wb.push(Op.CAPABILITY, [Capability.MESH_SHADING_EXT])?
+    wb.push(Op.MEMORY_MODEL, [AddressingModel.LOGICAL, MemoryModel.VULKAN])?
+    wb.push(Op.ENTRY_POINT, [ExecutionModel.GL_COMPUTE, 4, pack_ascii4('c', 's', 0, 0)])?
+    wb.push(Op.EXECUTION_MODE_ID, [4, ExecutionMode.LOCAL_SIZE_ID, 11, 11, 11])?
+    wb.push(Op.DECORATE, [15, Decoration.BUILT_IN, BuiltIn.WORKGROUP_SIZE])?
+    wb.push(Op.DECORATE, [4, Decoration.COMPONENT, 0])?
+    wb.push(Op.TYPE_INT, [10, 32, 0])?
+    wb.push(Op.TYPE_VECTOR, [14, 10, 3])?
+    wb.push(Op.CONSTANT, [10, 11, 16])?
+    wb.push(Op.CONSTANT, [10, 12, 2])?
+    wb.push(Op.CONSTANT, [10, 13, 1])?
+    wb.push(Op.CONSTANT_COMPOSITE, [14, 15, 11, 12, 13])?
+    let bs = wb.finish()
+    // Strict rejects Vulkan memory model; non-strict accepts and resolves builtin override
+    assert_is_unsupported(try validate_and_normalize(bs, true))
+    let nb = validate_and_normalize(bs, false)?
+    assert nb.workgroup_size == .Some([16, 2, 1])
+    assert has_inst(nb.words, [Op.word(6, Op.EXECUTION_MODE), 4, ExecutionMode.LOCAL_SIZE, 16, 2, 1])
+
+    // Member Coherent rejected in strict mode
+    let wc = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 10, 0])?
+    wc.push(Op.CAPABILITY, [Capability.SHADER])?
+    wc.push(Op.MEMORY_MODEL, [AddressingModel.LOGICAL, MemoryModel.GLSL450])?
+    wc.push(Op.ENTRY_POINT, [ExecutionModel.GL_COMPUTE, 4, 0])?
+    wc.push(Op.MEMBER_DECORATE, [2, 0, Decoration.COHERENT])?
+    let cs = wc.finish()
+    assert_is_unsupported(try validate_and_normalize(cs, true))
+    let _ = validate_and_normalize(cs, false)?
+
+    // Unknown opcode rejected
+    let wu = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 10, 0])?
+    wu.push(Op.CAPABILITY, [Capability.SHADER])?
+    wu.push(Op.MEMORY_MODEL, [AddressingModel.LOGICAL, MemoryModel.GLSL450])?
+    wu.push(Op.ENTRY_POINT, [ExecutionModel.GL_COMPUTE, 4, 0])?
+    wu.push(6500, [])?
+    assert_is_unsupported(try validate_and_normalize(wu.finish(), false))
+
+    // Duplicate entry point rejected
+    let wd = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 10, 0])?
+    wd.push(Op.CAPABILITY, [Capability.SHADER])?
+    wd.push(Op.MEMORY_MODEL, [AddressingModel.LOGICAL, MemoryModel.GLSL450])?
+    wd.push(Op.ENTRY_POINT, [ExecutionModel.GL_COMPUTE, 4, 0])?
+    wd.push(Op.ENTRY_POINT, [ExecutionModel.GL_COMPUTE, 4, 0])?
+    assert_is_unsupported(try validate_and_normalize(wd.finish(), true))
+
+    // Missing required header items
+    let wm = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 10, 0])?
+    wm.push(Op.CAPABILITY, [Capability.SHADER])?
+    assert_err_eq(try validate_and_normalize(wm.finish(), true), .MissingRequiredModuleHeader)
+}
+
+// --- Ported Rust unit test: specialize.rs ---
+
+test "specialize fixed width arithmetic comparison and numeric limits" {
+    let w = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 10, 0])?
+    w.push(Op.DECORATE, [3, Decoration.SPEC_ID, 75000])?
+    w.push(Op.TYPE_INT, [1, 32, 0])?
+    w.push(Op.TYPE_BOOL, [2])?
+    w.push(Op.SPEC_CONSTANT, [1, 3, 5])?
+    w.push(Op.CONSTANT, [1, 4, 1])?
+    w.push(Op.CONSTANT, [1, 5, 0])?
+    w.push(Op.SPEC_CONSTANT_OP, [1, 6, Op.I_ADD, 3, 4])?
+    w.push(Op.SPEC_CONSTANT_OP, [2, 7, Op.I_EQUAL, 6, 5])?
+    let original = w.finish()
+
+    let w_def = original.clone()
+    let empty_vals: Map<str, f64> = Map.new()
+    let f_def = specialize_freeze(mut w_def, empty_vals)?
+    assert f_def.len() == 1
+    assert !f_def[0].supplied
+    assert f_def[0].bits == 5
+    assert last_op(w_def) == .Some(Op.CONSTANT_FALSE)
+
+    let w_max = original.clone()
+    let max_vals: Map<str, f64> = Map.new()
+    max_vals.insert("75000", std.u32.MAX.to_f64())
+    let f_max = specialize_freeze(mut w_max, max_vals)?
+    assert f_max.len() == 1
+    assert f_max[0].supplied
+    assert f_max[0].bits == std.u32.MAX
+    assert last_op(w_max) == .Some(Op.CONSTANT_TRUE)
+    check_framing(w_max)?
+
+    let bad_vals: [f64; 4] = [-1.0, 0.5, 4294967296.0, std.f64.INFINITY]
+    for v in bad_vals {
+        let wt = original.clone()
+        let m: Map<str, f64> = Map.new()
+        m.insert("75000", v)
+        assert_is_invalid(try specialize_freeze(mut wt, m))
+    }
+    assert Scalar.F32.encode(0, -0.0)? == 0x8000_0000u32
+    assert_is_invalid(try Scalar.F32.encode(0, std.f64.MAX))
+    assert_is_invalid(try Scalar.F32.encode(0, std.f64.NAN))
+    assert_is_invalid(try Scalar.Bool.encode(0, 2.0))
+    assert Scalar.Bool.encode(0, 0.0)? == 0
+    assert Scalar.Bool.encode(0, 1.0)? == 1
+    assert Scalar.I32.encode(0, -1.0)? == 0xffff_ffffu32
+    assert Scalar.I32.encode(0, std.i32.MIN.to_f64())? == 0x8000_0000u32
+    assert_is_invalid(try Scalar.I32.encode(0, -2147483649.0))
+}
+
+test "specialize freezes composites, ops, and rejects bad encodings and arrays" {
+    let w = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 20, 0])?
+    w.push(Op.DECORATE, [4, Decoration.SPEC_ID, 1])?
+    w.push(Op.DECORATE, [5, Decoration.SPEC_ID, 2])?
+    w.push(Op.TYPE_BOOL, [1])?
+    w.push(Op.TYPE_INT, [2, 32, 1])?
+    w.push(Op.TYPE_VECTOR, [3, 2, 2])?
+    w.push(Op.SPEC_CONSTANT_FALSE, [1, 4])?
+    w.push(Op.SPEC_CONSTANT, [2, 5, 3])?
+    w.push(Op.CONSTANT, [2, 6, 4])?
+    w.push(Op.SPEC_CONSTANT_OP, [2, 7, Op.I_MUL, 5, 6])?
+    w.push(Op.SPEC_CONSTANT_OP, [2, 8, Op.I_SUB, 7, 6])?
+    w.push(Op.SPEC_CONSTANT_OP, [1, 9, Op.I_NOT_EQUAL, 8, 6])?
+    w.push(Op.SPEC_CONSTANT_COMPOSITE, [3, 10, 5, 8])?
+    w.push(Op.TYPE_ARRAY, [11, 2, 5])?
+    let stream = w.finish()
+
+    let ok_s = stream.clone()
+    let vals: Map<str, f64> = Map.new()
+    vals.insert("1", 1.0)
+    vals.insert("2", 2.0)
+    let frozen = specialize_freeze(mut ok_s, vals)?
+    assert frozen.len() == 2
+    assert count_op(ok_s, Op.SPEC_CONSTANT) == 0
+    assert count_op(ok_s, Op.SPEC_CONSTANT_FALSE) == 0
+    assert count_op(ok_s, Op.SPEC_CONSTANT_OP) == 0
+    assert count_op(ok_s, Op.SPEC_CONSTANT_COMPOSITE) == 0
+    assert count_op(ok_s, Op.DECORATE) == 0
+    assert has_inst(ok_s, [Op.word(3, Op.CONSTANT_TRUE), 1, 4])
+    assert has_inst(ok_s, [Op.word(4, Op.CONSTANT), 2, 8, 4]) // 2*4 - 4 = 4
+    assert has_inst(ok_s, [Op.word(3, Op.CONSTANT_FALSE), 1, 9]) // 4 != 4 -> false
+    assert has_inst(ok_s, [Op.word(5, Op.CONSTANT_COMPOSITE), 3, 10, 5, 8])
+
+    // Non-positive array length rejected (0 and -2)
+    let zero_s = stream.clone()
+    let zvals: Map<str, f64> = Map.new()
+    zvals.insert("2", 0.0)
+    assert_err_eq(try specialize_freeze(mut zero_s, zvals), .NonPositiveArraySize { length_id: 5 })
+
+    let neg_s = stream.clone()
+    let nvals: Map<str, f64> = Map.new()
+    nvals.insert("2", -2.0)
+    assert_err_eq(try specialize_freeze(mut neg_s, nvals), .NonPositiveArraySize { length_id: 5 })
+
+    // Shared SpecId with incompatible encodings (u32 1 vs f32 1.0)
+    let wi = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 10, 0])?
+    wi.push(Op.DECORATE, [3, Decoration.SPEC_ID, 7])?
+    wi.push(Op.DECORATE, [4, Decoration.SPEC_ID, 7])?
+    wi.push(Op.TYPE_INT, [1, 32, 0])?
+    wi.push(Op.TYPE_FLOAT, [2, 32])?
+    wi.push(Op.SPEC_CONSTANT, [1, 3, 0])?
+    wi.push(Op.SPEC_CONSTANT, [2, 4, 0])?
+    let is_s = wi.finish()
+    let ivals: Map<str, f64> = Map.new()
+    ivals.insert("7", 1.0)
+    assert_err_eq(try specialize_freeze(mut is_s, ivals), .IncompatibleSpecIdEncoding { spec_id: 7 })
+
+    // Conflicting SpecId on one result ID
+    let wc = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 10, 0])?
+    wc.push(Op.DECORATE, [3, Decoration.SPEC_ID, 1])?
+    wc.push(Op.DECORATE, [3, Decoration.SPEC_ID, 2])?
+    let cs = wc.finish()
+    assert_err_eq(try specialize_freeze(mut cs, Map.new()), .ConflictingSpecId { id: 3 })
+}
+
+// --- Ported Rust unit test: push.rs ---
+
+test "push rejects unsupported load semantics and escaping pointers" {
+    let push_sc = StorageClass.PUSH_CONSTANT
+    let ops: [u32; 2] = [Op.LOAD, Op.COPY_OBJECT]
+    for op in ops {
+        let w = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 50, 0])?
+        w.push(Op.CAPABILITY, [Capability.STORAGE_PUSH_CONSTANT_16])?
+        w.push(Op.MEMBER_DECORATE, [2, 0, Decoration.OFFSET, 2])?
+        w.push(Op.TYPE_INT, [1, 16, 0])?
+        w.push(Op.TYPE_STRUCT, [2, 1])?
+        w.push(Op.TYPE_POINTER, [3, push_sc, 2])?
+        w.push(Op.TYPE_POINTER, [4, push_sc, 1])?
+        w.push(Op.VARIABLE, [3, 20, push_sc])?
+        w.push(Op.CONSTANT, [1, 6, 0])?
+        w.push(Op.FUNCTION, [7, 8, 0, 9])?
+        w.push(Op.ACCESS_CHAIN, [4, 21, 20, 6])?
+        if op == Op.LOAD {
+            w.push(op, [1, 10, 21, MemoryAccess.VOLATILE])?
+        } else {
+            w.push(op, [4, 10, 21])?
+        }
+        let s = w.finish()
+        let notes: Vec<str> = []
+        assert_is_unsupported(try push_lower(mut s, mut notes))
+    }
+}
+
+test "push lowers narrow 16-bit scalar and vector fields with sorted offsets" {
+    let push_sc = StorageClass.PUSH_CONSTANT
+    let w = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 30, 0])?
+    w.push(Op.CAPABILITY, [Capability.SHADER])?
+    w.push(Op.CAPABILITY, [Capability.STORAGE_PUSH_CONSTANT_16])?
+    w.push(Op.NAME, [21, pack_ascii4('p', 0, 0, 0)])?
+    w.push(Op.DECORATE, [5, Decoration.BLOCK])?
+    w.push(Op.MEMBER_DECORATE, [5, 0, Decoration.OFFSET, 6])? // high half of word at byte 4
+    w.push(Op.MEMBER_DECORATE, [5, 1, Decoration.OFFSET, 0])? // vec2<i16> at bytes 0, 2
+    w.push(Op.TYPE_VOID, [1])?
+    w.push(Op.TYPE_FUNCTION, [2, 1])?
+    w.push(Op.TYPE_INT, [3, 16, 1])? // i16
+    w.push(Op.TYPE_VECTOR, [4, 3, 2])? // vec2<i16>
+    w.push(Op.TYPE_STRUCT, [5, 3, 4])?
+    w.push(Op.TYPE_POINTER, [6, push_sc, 5])?
+    w.push(Op.TYPE_POINTER, [7, push_sc, 3])?
+    w.push(Op.TYPE_POINTER, [8, push_sc, 4])?
+    w.push(Op.TYPE_INT, [9, 32, 0])?
+    w.push(Op.CONSTANT, [9, 10, 0])?
+    w.push(Op.CONSTANT, [9, 11, 1])?
+    w.push(Op.VARIABLE, [6, 20, push_sc])?
+    w.push(Op.FUNCTION, [1, 12, 0, 2])?
+    w.push(Op.LABEL, [13])?
+    w.push(Op.ACCESS_CHAIN, [7, 21, 20, 10])?
+    w.push(Op.LOAD, [3, 22, 21])?
+    w.push(Op.ACCESS_CHAIN, [8, 23, 20, 11])?
+    w.push(Op.LOAD, [4, 24, 23])?
+    w.push(Op.RETURN, [])?
+    w.push(Op.FUNCTION_END, [])?
+    let stream = w.finish()
+    let notes: Vec<str> = []
+    push_lower(mut stream, mut notes)?
+    check_framing(stream)?
+    assert notes.len() == 2
+    assert has_inst(stream, [Op.word(2, Op.CAPABILITY), Capability.INT16])
+    assert count_op(stream, Op.NAME) == 0
+    assert count_op(stream, Op.SHIFT_RIGHT_LOGICAL) == 2 // offset 6 and offset 2
+    assert count_op(stream, Op.U_CONVERT) == 3
+    assert count_op(stream, Op.BITCAST) == 3
+    assert count_op(stream, Op.COPY_OBJECT) == 1
+    assert count_op(stream, Op.COMPOSITE_CONSTRUCT) == 1
+    // Physical struct ID = 31 (30 was allocated for u16), word offsets sorted: 0, 4
+    assert has_inst(stream, [Op.word(5, Op.MEMBER_DECORATE), 31, 0, Decoration.OFFSET, 0])
+    assert has_inst(stream, [Op.word(5, Op.MEMBER_DECORATE), 31, 1, Decoration.OFFSET, 4])
+}
+
+// --- formatless ---
+
+test "formatless rewrites 2d storage images and returns sorted views" {
+    let uc = StorageClass.UNIFORM_CONSTANT
+    let w = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 30, 0])?
+    w.push(Op.DECORATE, [20, Decoration.DESCRIPTOR_SET, 1])?
+    w.push(Op.DECORATE, [20, Decoration.BINDING, 0])?
+    w.push(Op.DECORATE, [21, Decoration.DESCRIPTOR_SET, 0])?
+    w.push(Op.DECORATE, [21, Decoration.BINDING, 2])?
+    w.push(Op.DECORATE, [22, Decoration.DESCRIPTOR_SET, 0])?
+    w.push(Op.DECORATE, [22, Decoration.BINDING, 1])?
+    w.push(Op.TYPE_FLOAT, [1, 32])?
+    w.push(Op.TYPE_INT, [2, 32, 1])?
+    w.push(Op.TYPE_INT, [3, 32, 0])?
+    w.push(Op.TYPE_IMAGE, [10, 1, Dim.DIM_2D, 0, 0, 0, 2, ImageFormat.UNKNOWN])?
+    w.push(Op.TYPE_IMAGE, [11, 2, Dim.DIM_2D, 0, 0, 0, 2, ImageFormat.UNKNOWN])?
+    w.push(Op.TYPE_IMAGE, [12, 3, Dim.DIM_2D, 0, 0, 0, 2, ImageFormat.UNKNOWN])?
+    w.push(Op.TYPE_POINTER, [13, uc, 10])?
+    w.push(Op.TYPE_POINTER, [14, uc, 11])?
+    w.push(Op.TYPE_POINTER, [15, uc, 12])?
+    w.push(Op.VARIABLE, [13, 20, uc])?
+    w.push(Op.VARIABLE, [14, 21, uc])?
+    w.push(Op.VARIABLE, [15, 22, uc])?
+    let stream = w.finish()
+
+    let views = formatless_lower(mut stream)?
+    check_framing(stream)?
+    assert views.len() == 3
+    assert views[0] == FormatlessView { set: 0, binding: 1, format: ImageFormat.RGBA32UI }
+    assert views[1] == FormatlessView { set: 0, binding: 2, format: ImageFormat.RGBA32I }
+    assert views[2] == FormatlessView { set: 1, binding: 0, format: ImageFormat.RGBA32F }
+    assert views[0].sample_type_name()? == "Uint"
+    assert views[1].sample_type_name()? == "Sint"
+    assert views[2].sample_type_name()? == "Float"
+    assert views[2].to_requirement_json(3)? == "{\"set\":1,\"binding\":0,\"texture\":3,\"sample_type\":\"Float\"}"
+    assert has_inst(stream, [Op.word(9, Op.TYPE_IMAGE), 10, 1, Dim.DIM_2D, 0, 0, 0, 2, ImageFormat.RGBA32F])
+    assert has_inst(stream, [Op.word(9, Op.TYPE_IMAGE), 11, 2, Dim.DIM_2D, 0, 0, 0, 2, ImageFormat.RGBA32I])
+    assert has_inst(stream, [Op.word(9, Op.TYPE_IMAGE), 12, 3, Dim.DIM_2D, 0, 0, 0, 2, ImageFormat.RGBA32UI])
+
+    // Second run is a no-op
+    let again = formatless_lower(mut stream)?
+    assert again.is_empty()
+}
+
+test "formatless rejects arrays, aliasing, unbound, and narrow scalars" {
+    let uc = StorageClass.UNIFORM_CONSTANT
+    // Array of formatless images
+    let wa = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 20, 0])?
+    wa.push(Op.TYPE_FLOAT, [1, 32])?
+    wa.push(Op.TYPE_IMAGE, [2, 1, Dim.DIM_2D, 0, 0, 0, 2, 0])?
+    wa.push(Op.TYPE_RUNTIME_ARRAY, [3, 2])?
+    let sa = wa.finish()
+    assert_is_unsupported(try formatless_lower(mut sa))
+
+    // Unreferenced formatless image
+    let wu = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 20, 0])?
+    wu.push(Op.TYPE_FLOAT, [1, 32])?
+    wu.push(Op.TYPE_IMAGE, [2, 1, Dim.DIM_2D, 0, 0, 0, 2, 0])?
+    let su = wu.finish()
+    assert_is_unsupported(try formatless_lower(mut su))
+
+    // Aliased (set, binding)
+    let wal = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 20, 0])?
+    wal.push(Op.DECORATE, [4, Decoration.DESCRIPTOR_SET, 0])?
+    wal.push(Op.DECORATE, [4, Decoration.BINDING, 0])?
+    wal.push(Op.DECORATE, [5, Decoration.DESCRIPTOR_SET, 0])?
+    wal.push(Op.DECORATE, [5, Decoration.BINDING, 0])?
+    wal.push(Op.TYPE_FLOAT, [1, 32])?
+    wal.push(Op.TYPE_IMAGE, [2, 1, Dim.DIM_2D, 0, 0, 0, 2, 0])?
+    wal.push(Op.TYPE_POINTER, [3, uc, 2])?
+    wal.push(Op.VARIABLE, [3, 4, uc])?
+    wal.push(Op.VARIABLE, [3, 5, uc])?
+    let sal = wal.finish()
+    assert_is_unsupported(try formatless_lower(mut sal))
+
+    // 16-bit scalar rejected
+    let wn = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 20, 0])?
+    wn.push(Op.TYPE_FLOAT, [1, 16])?
+    wn.push(Op.TYPE_IMAGE, [2, 1, Dim.DIM_2D, 0, 0, 0, 2, 0])?
+    let sn = wn.finish()
+    assert_is_unsupported(try formatless_lower(mut sn))
+}
+
+// --- logical ---
+
+test "logical lowers nested copy logical and rejects mismatches" {
+    let w = Writer.new([MAGIC_NUMBER, 0x0001_0400u32, 0, 30, 0])?
+    w.push(Op.TYPE_INT, [1, 32, 0])?
+    w.push(Op.TYPE_FLOAT, [2, 32])?
+    w.push(Op.CONSTANT, [1, 3, 2])?
+    w.push(Op.TYPE_ARRAY, [4, 2, 3])? // [f32; 2]
+    w.push(Op.TYPE_ARRAY, [5, 2, 3])? // [f32; 2] distinct
+    w.push(Op.TYPE_STRUCT, [6, 4, 1])?
+    w.push(Op.TYPE_STRUCT, [7, 5, 1])?
+    w.push(Op.CONSTANT_NULL, [6, 10])?
+    w.push(Op.COPY_LOGICAL, [7, 11, 10])?
+    let stream = w.finish()
+    logical_lower(mut stream)?
+    check_framing(stream)?
+    assert count_op(stream, Op.COPY_LOGICAL) == 0
+    assert count_op(stream, Op.COMPOSITE_EXTRACT) == 4 // 2 outer + 2 inner array
+    assert count_op(stream, Op.COMPOSITE_CONSTRUCT) == 2
+
+    // Same type rejected
+    let ws = Writer.new([MAGIC_NUMBER, 0x0001_0400u32, 0, 20, 0])?
+    ws.push(Op.TYPE_INT, [1, 32, 0])?
+    ws.push(Op.TYPE_STRUCT, [2, 1])?
+    ws.push(Op.CONSTANT_NULL, [2, 3])?
+    ws.push(Op.COPY_LOGICAL, [2, 4, 3])?
+    let ss = ws.finish()
+    assert_is_invalid(try logical_lower(mut ss))
+
+    // Struct vs array mismatch rejected
+    let wm = Writer.new([MAGIC_NUMBER, 0x0001_0400u32, 0, 20, 0])?
+    wm.push(Op.TYPE_INT, [1, 32, 0])?
+    wm.push(Op.CONSTANT, [1, 2, 1])?
+    wm.push(Op.TYPE_ARRAY, [3, 1, 2])?
+    wm.push(Op.TYPE_STRUCT, [4, 1])?
+    wm.push(Op.CONSTANT_NULL, [3, 5])?
+    wm.push(Op.COPY_LOGICAL, [4, 6, 5])?
+    let sm = wm.finish()
+    assert_is_invalid(try logical_lower(mut sm))
+
+    // Unresolved source rejected
+    let wu = Writer.new([MAGIC_NUMBER, 0x0001_0400u32, 0, 20, 0])?
+    wu.push(Op.COPY_LOGICAL, [4, 6, 99])?
+    let su = wu.finish()
+    assert_is_unsupported(try logical_lower(mut su))
+
+    // Malformed length rejected
+    let wb = Writer.new([MAGIC_NUMBER, 0x0001_0400u32, 0, 20, 0])?
+    wb.push(Op.COPY_LOGICAL, [4, 6])?
+    let sb = wb.finish()
+    assert_is_invalid(try logical_lower(mut sb))
+}
+
+// --- arithmetic ---
+
+test "arithmetic lowers smod for scalar and vector and matrix inverse" {
+    let w = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 30, 0])?
+    w.push(Op.EXT_INST_IMPORT, [
+        1,
+        pack_ascii4('G', 'L', 'S', 'L'),
+        pack_ascii4('.', 's', 't', 'd'),
+        pack_ascii4('.', '4', '5', '0'),
+        0,
+    ])?
+    w.push(Op.TYPE_VOID, [2])?
+    w.push(Op.TYPE_FUNCTION, [3, 2])?
+    w.push(Op.TYPE_INT, [4, 32, 1])? // i32
+    w.push(Op.TYPE_VECTOR, [5, 4, 2])? // ivec2
+    w.push(Op.TYPE_FLOAT, [6, 32])?
+    w.push(Op.TYPE_VECTOR, [7, 6, 2])?
+    w.push(Op.TYPE_MATRIX, [8, 7, 2])? // mat2
+    w.push(Op.CONSTANT, [4, 10, 7])?
+    w.push(Op.CONSTANT, [4, 11, 3])?
+    w.push(Op.CONSTANT_NULL, [5, 12])?
+    w.push(Op.CONSTANT_NULL, [8, 13])?
+    w.push(Op.FUNCTION, [2, 14, 0, 3])?
+    w.push(Op.LABEL, [15])?
+    w.push(Op.S_MOD, [4, 16, 10, 11])?
+    w.push(Op.S_MOD, [5, 17, 12, 12])?
+    w.push(Op.EXT_INST, [8, 18, 1, GlslStd450Op.MATRIX_INVERSE, 13])?
+    w.push(Op.RETURN, [])?
+    w.push(Op.FUNCTION_END, [])?
+    let stream = w.finish()
+
+    arithmetic_lower(mut stream)?
+    check_framing(stream)?
+    assert count_op(stream, Op.S_MOD) == 0
+    assert count_op(stream, Op.TYPE_BOOL) == 1
+    assert count_op(stream, Op.S_REM) == 2
+    assert count_op(stream, Op.BITWISE_XOR) == 2
+    assert count_op(stream, Op.SELECT) == 4
+    assert count_op(stream, Op.I_ADD) == 2
+    assert count_op(stream, Op.COMPOSITE_EXTRACT) == 4 // mat2 has 4 entries
+    assert count_op(stream, Op.COMPOSITE_CONSTRUCT) == 3 // 2 cols + 1 mat2
+    // No MatrixInverse remains
+    let it = instructions(stream)
+    while it.next() is .Some(inst) {
+        if inst.opcode == Op.EXT_INST {
+            assert inst.words[4] != GlslStd450Op.MATRIX_INVERSE
+        }
+    }
+
+    // Unsigned SMod rejected
+    let wu = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 20, 0])?
+    wu.push(Op.TYPE_INT, [1, 32, 0])?
+    wu.push(Op.FUNCTION, [2, 3, 0, 4])?
+    wu.push(Op.S_MOD, [1, 5, 6, 7])?
+    let su = wu.finish()
+    assert_is_unsupported(try arithmetic_lower(mut su))
+
+    // Non-square MatrixInverse rejected
+    let wm = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 20, 0])?
+    wm.push(Op.EXT_INST_IMPORT, [
+        1,
+        pack_ascii4('G', 'L', 'S', 'L'),
+        pack_ascii4('.', 's', 't', 'd'),
+        pack_ascii4('.', '4', '5', '0'),
+        0,
+    ])?
+    wm.push(Op.TYPE_FLOAT, [2, 32])?
+    wm.push(Op.TYPE_VECTOR, [3, 2, 3])?
+    wm.push(Op.TYPE_MATRIX, [4, 3, 2])?
+    wm.push(Op.EXT_INST, [4, 5, 1, GlslStd450Op.MATRIX_INVERSE, 6])?
+    let sm = wm.finish()
+    assert_is_unsupported(try arithmetic_lower(mut sm))
+}
+
+// --- interface_blocks ---
+
+test "interface blocks check offsets rejects stage offsets through arrays" {
+    let w = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 20, 0])?
+    w.push(Op.MEMBER_DECORATE, [3, 0, Decoration.OFFSET, 0])?
+    w.push(Op.TYPE_INT, [1, 32, 0])?
+    w.push(Op.CONSTANT, [1, 2, 2])?
+    w.push(Op.TYPE_STRUCT, [3, 1])?
+    w.push(Op.TYPE_ARRAY, [4, 3, 2])?
+    w.push(Op.TYPE_POINTER, [5, StorageClass.INPUT, 4])?
+    w.push(Op.VARIABLE, [5, 6, StorageClass.INPUT])?
+    assert_is_unsupported(try interface_blocks_check_offsets(w.finish()))
+
+    // Uniform struct with Offset is allowed
+    let ok = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 20, 0])?
+    ok.push(Op.MEMBER_DECORATE, [3, 0, Decoration.OFFSET, 0])?
+    ok.push(Op.TYPE_INT, [1, 32, 0])?
+    ok.push(Op.TYPE_STRUCT, [3, 1])?
+    ok.push(Op.TYPE_POINTER, [5, StorageClass.UNIFORM, 3])?
+    ok.push(Op.VARIABLE, [5, 6, StorageClass.UNIFORM])?
+    interface_blocks_check_offsets(ok.finish())?
+}
+
+test "interface blocks for reader expands locations and clones shared structs" {
+    let inp = StorageClass.INPUT
+    let outp = StorageClass.OUTPUT
+    let w = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 30, 0])?
+    w.push(Op.DECORATE, [10, Decoration.LOCATION, 2])?
+    w.push(Op.DECORATE, [10, Decoration.FLAT])?
+    w.push(Op.DECORATE, [11, Decoration.LOCATION, 6])?
+    w.push(Op.TYPE_VOID, [1])?
+    w.push(Op.TYPE_FUNCTION, [2, 1])?
+    w.push(Op.TYPE_FLOAT, [3, 32])?
+    w.push(Op.TYPE_VECTOR, [4, 3, 2])?
+    w.push(Op.TYPE_MATRIX, [5, 4, 3])? // width 3 locations
+    w.push(Op.TYPE_STRUCT, [6, 5, 3])? // 3 + 1 = 4 locations
+    w.push(Op.TYPE_POINTER, [7, inp, 6])?
+    w.push(Op.TYPE_POINTER, [8, outp, 6])?
+    w.push(Op.VARIABLE, [7, 10, inp])?
+    w.push(Op.VARIABLE, [8, 11, outp])?
+    w.push(Op.FUNCTION, [1, 12, 0, 2])?
+    w.push(Op.LABEL, [13])?
+    w.push(Op.LOAD, [6, 14, 10])?
+    w.push(Op.STORE, [11, 14])?
+    w.push(Op.RETURN, [])?
+    w.push(Op.FUNCTION_END, [])?
+    let stream = w.finish()
+
+    interface_blocks_for_reader(mut stream)?
+    check_framing(stream)?
+    // Original struct 6 gets member locations 2, 5 + Flat
+    assert has_inst(stream, [Op.word(5, Op.MEMBER_DECORATE), 6, 0, Decoration.LOCATION, 2])
+    assert has_inst(stream, [Op.word(5, Op.MEMBER_DECORATE), 6, 1, Decoration.LOCATION, 5])
+    assert has_inst(stream, [Op.word(4, Op.MEMBER_DECORATE), 6, 0, Decoration.FLAT])
+    assert has_inst(stream, [Op.word(4, Op.MEMBER_DECORATE), 6, 1, Decoration.FLAT])
+    // Cloned struct 30 gets member locations 6, 9; output var 11 loses variable Location
+    assert has_inst(stream, [Op.word(5, Op.MEMBER_DECORATE), 30, 0, Decoration.LOCATION, 6])
+    assert has_inst(stream, [Op.word(5, Op.MEMBER_DECORATE), 30, 1, Decoration.LOCATION, 9])
+    assert !has_inst(stream, [Op.word(4, Op.DECORATE), 11, Decoration.LOCATION, 6])
+    // Store to cloned output reconstructs by member
+    assert count_op(stream, Op.COMPOSITE_EXTRACT) == 2
+    assert count_op(stream, Op.COMPOSITE_CONSTRUCT) == 1
+
+    // Both member and variable location rejected
+    let wb = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 20, 0])?
+    wb.push(Op.DECORATE, [4, Decoration.LOCATION, 0])?
+    wb.push(Op.MEMBER_DECORATE, [2, 0, Decoration.LOCATION, 0])?
+    wb.push(Op.TYPE_FLOAT, [1, 32])?
+    wb.push(Op.TYPE_STRUCT, [2, 1])?
+    wb.push(Op.TYPE_POINTER, [3, inp, 2])?
+    wb.push(Op.VARIABLE, [3, 4, inp])?
+    let sb = wb.finish()
+    assert_is_invalid(try interface_blocks_for_reader(mut sb))
+}
+
+// --- layout (ported block_layout fixture + rejection cases) ---
+
+priv fn make_block_layout_fixture() -> Vec<u32> fails { SpirvError } {
+    let w = Writer.new([MAGIC_NUMBER, 0x0001_0500u32, 0, 68, 0])?
+    let u = StorageClass.UNIFORM
+    let b = StorageClass.STORAGE_BUFFER
+    let p = StorageClass.PUSH_CONSTANT
+    w.push(Op.CAPABILITY, [Capability.SHADER])?
+    w.push(Op.CAPABILITY, [Capability.INT64])?
+    w.push(Op.MEMORY_MODEL, [AddressingModel.LOGICAL, MemoryModel.GLSL450])?
+    w.push(
+        Op.ENTRY_POINT,
+        [ExecutionModel.GL_COMPUTE, 40, pack_ascii4('m', 'a', 'i', 'n'), 0, 26, 27, 28],
+    )?
+    w.push(Op.EXECUTION_MODE, [40, ExecutionMode.LOCAL_SIZE, 1, 1, 1])?
+    w.push(Op.DECORATE, [26, Decoration.DESCRIPTOR_SET, 1])?
+    w.push(Op.DECORATE, [26, Decoration.BINDING, 0])?
+    w.push(Op.DECORATE, [27, Decoration.DESCRIPTOR_SET, 2])?
+    w.push(Op.DECORATE, [27, Decoration.BINDING, 0])?
+    w.push(Op.DECORATE, [14, Decoration.ARRAY_STRIDE, 48])?
+    w.push(Op.DECORATE, [15, Decoration.ARRAY_STRIDE, 16])?
+    w.push(Op.DECORATE, [16, Decoration.ARRAY_STRIDE, 16])?
+    w.push(Op.DECORATE, [17, Decoration.ARRAY_STRIDE, 16])?
+
+    w.push(Op.DECORATE, [18, Decoration.BLOCK])?
+    w.push(Op.MEMBER_DECORATE, [18, 0, Decoration.OFFSET, 0])?
+    w.push(Op.MEMBER_DECORATE, [18, 1, Decoration.OFFSET, 96])?
+    w.push(Op.MEMBER_DECORATE, [18, 2, Decoration.OFFSET, 128])?
+    w.push(Op.DECORATE, [19, Decoration.BLOCK])?
+    w.push(Op.MEMBER_DECORATE, [19, 0, Decoration.OFFSET, 0])?
+    w.push(Op.MEMBER_DECORATE, [19, 1, Decoration.OFFSET, 48])?
+    w.push(Op.MEMBER_DECORATE, [19, 2, Decoration.OFFSET, 80])?
+    w.push(Op.MEMBER_DECORATE, [19, 3, Decoration.OFFSET, 112])?
+    w.push(Op.MEMBER_DECORATE, [19, 4, Decoration.OFFSET, 124])?
+    w.push(Op.MEMBER_DECORATE, [19, 5, Decoration.OFFSET, 128])?
+    w.push(Op.DECORATE, [20, Decoration.BLOCK])?
+    w.push(Op.MEMBER_DECORATE, [20, 0, Decoration.OFFSET, 0])?
+
+    w.push(Op.MEMBER_DECORATE, [18, 0, Decoration.ROW_MAJOR])?
+    w.push(Op.MEMBER_DECORATE, [18, 0, Decoration.MATRIX_STRIDE, 16])?
+    w.push(Op.MEMBER_DECORATE, [18, 2, Decoration.COL_MAJOR])?
+    w.push(Op.MEMBER_DECORATE, [18, 2, Decoration.MATRIX_STRIDE, 16])?
+    w.push(Op.MEMBER_DECORATE, [19, 0, Decoration.ROW_MAJOR])?
+    w.push(Op.MEMBER_DECORATE, [19, 0, Decoration.MATRIX_STRIDE, 16])?
+    w.push(Op.MEMBER_DECORATE, [19, 1, Decoration.COL_MAJOR])?
+    w.push(Op.MEMBER_DECORATE, [19, 1, Decoration.MATRIX_STRIDE, 16])?
+
+    w.push(Op.TYPE_VOID, [1])?
+    w.push(Op.TYPE_FUNCTION, [2, 1])?
+    w.push(Op.TYPE_INT, [3, 32, 0])?
+    w.push(Op.TYPE_INT, [4, 64, 0])?
+    w.push(Op.TYPE_FLOAT, [5, 32])?
+    w.push(Op.TYPE_VECTOR, [6, 5, 3])?
+    w.push(Op.TYPE_MATRIX, [7, 6, 2])?
+    for i in 0u32..6u32 {
+        w.push(Op.CONSTANT, [3, 8 + i, i])?
+    }
+    w.push(Op.TYPE_ARRAY, [14, 7, 10])?
+    w.push(Op.TYPE_ARRAY, [15, 5, 10])?
+    w.push(Op.TYPE_ARRAY, [16, 4, 10])?
+    w.push(Op.TYPE_RUNTIME_ARRAY, [17, 5])?
+    w.push(Op.TYPE_STRUCT, [18, 14, 15, 14])?
+    w.push(Op.TYPE_STRUCT, [19, 7, 7, 15, 6, 3, 17])?
+    w.push(Op.TYPE_STRUCT, [20, 16])?
+
+    w.push(Op.TYPE_POINTER, [21, u, 18])?
+    w.push(Op.TYPE_POINTER, [22, b, 19])?
+    w.push(Op.TYPE_POINTER, [23, p, 20])?
+    w.push(Op.TYPE_POINTER, [24, p, 4])?
+    w.push(Op.TYPE_POINTER, [25, u, 7])?
+    w.push(Op.TYPE_POINTER, [29, b, 7])?
+    w.push(Op.TYPE_POINTER, [30, b, 6])?
+    w.push(Op.TYPE_POINTER, [31, b, 5])?
+    w.push(Op.TYPE_POINTER, [32, b, 3])?
+    w.push(Op.TYPE_POINTER, [33, u, 15])?
+    w.push(Op.TYPE_POINTER, [34, b, 15])?
+    w.push(Op.TYPE_POINTER, [64, u, 5])?
+    w.push(Op.VARIABLE, [21, 26, u])?
+    w.push(Op.VARIABLE, [22, 27, b])?
+    w.push(Op.VARIABLE, [23, 28, p])?
+    w.push(Op.CONSTANT, [5, 35, std.f32.to_bits(-4.0f32)])?
+    w.push(Op.CONSTANT, [5, 36, std.f32.to_bits(-5.0f32)])?
+    w.push(Op.CONSTANT, [5, 37, std.f32.to_bits(-6.0f32)])?
+    w.push(Op.CONSTANT, [5, 38, std.f32.to_bits(88.0f32)])?
+    w.push(Op.CONSTANT_COMPOSITE, [6, 39, 35, 36, 37])?
+
+    w.push(Op.FUNCTION, [1, 40, 0, 2])?
+    w.push(Op.LABEL, [41])?
+    w.push(Op.ACCESS_CHAIN, [24, 42, 28, 8, 8])?
+    w.push(Op.ACCESS_CHAIN, [24, 43, 28, 8, 9])?
+    w.push(Op.LOAD, [4, 44, 42])?
+    w.push(Op.LOAD, [4, 45, 43])?
+    w.push(Op.U_CONVERT, [3, 46, 44])?
+    w.push(Op.U_CONVERT, [3, 47, 45])?
+    w.push(Op.ACCESS_CHAIN, [25, 48, 26, 8, 47])?
+    w.push(Op.LOAD, [7, 49, 48])?
+    w.push(Op.ACCESS_CHAIN, [29, 50, 27, 8])?
+    w.push(Op.ACCESS_CHAIN, [30, 51, 50, 47])?
+    w.push(Op.STORE, [50, 49])?
+    w.push(Op.LOAD, [6, 52, 51])?
+    w.push(Op.ACCESS_CHAIN, [30, 53, 27, 11])?
+    w.push(Op.STORE, [53, 52])?
+    w.push(Op.STORE, [51, 39])?
+    w.push(Op.ACCESS_CHAIN, [31, 54, 51, 46])?
+    w.push(Op.STORE, [54, 38])?
+    w.push(Op.ACCESS_CHAIN, [29, 55, 27, 9])?
+    w.push(Op.COPY_MEMORY, [55, 50])?
+    w.push(Op.ACCESS_CHAIN, [33, 56, 26, 9])?
+    w.push(Op.ACCESS_CHAIN, [34, 57, 27, 10])?
+    w.push(Op.LOAD, [15, 58, 56])?
+    w.push(Op.STORE, [57, 58])?
+    w.push(Op.ARRAY_LENGTH, [3, 59, 27, 5])?
+    w.push(Op.ACCESS_CHAIN, [32, 60, 27, 12])?
+    w.push(Op.STORE, [60, 59])?
+    w.push(Op.I_SUB, [3, 61, 59, 9])?
+    w.push(Op.ACCESS_CHAIN, [31, 62, 27, 13, 61])?
+    w.push(Op.LOAD, [5, 63, 54])?
+    w.push(Op.STORE, [62, 63])?
+    w.push(Op.ACCESS_CHAIN, [64, 65, 26, 10, 47, 47, 46])?
+    w.push(Op.LOAD, [5, 66, 65])?
+    w.push(Op.ACCESS_CHAIN, [31, 67, 27, 13, 8])?
+    w.push(Op.STORE, [67, 66])?
+    w.push(Op.RETURN, [])?
+    w.push(Op.FUNCTION_END, [])?
+    w.finish()
+}
+
+test "layout lowers full block layout fixture and preserves framing" {
+    let stream = make_block_layout_fixture()?
+    let orig_bound = stream[3]
+    layout_lower(mut stream)?
+    check_framing(stream)?
+    assert stream[3] > orig_bound
+    // Row-major matrix loads/stores emit Transpose; CopyMemory between remapped matrices is expanded.
+    assert count_op(stream, Op.TRANSPOSE) >= 3
+    assert count_op(stream, Op.COPY_MEMORY) == 0
+    assert count_op(stream, Op.ARRAY_LENGTH) == 1
+    assert count_op(stream, Op.VARIABLE) == 3
+    // Original block pointer types (21, 22, 23) are replaced on remapped variables 26, 27, 28.
+    assert !has_inst(stream, [Op.word(4, Op.VARIABLE), 21, 26, StorageClass.UNIFORM])
+    assert !has_inst(stream, [Op.word(4, Op.VARIABLE), 22, 27, StorageClass.STORAGE_BUFFER])
+    assert !has_inst(stream, [Op.word(4, Op.VARIABLE), 23, 28, StorageClass.PUSH_CONSTANT])
+    // Native validate_and_normalize still accepts the lowered module strictly.
+    let norm = validate_and_normalize(stream, true)?
+    check_framing(norm.words)?
+}
+
+test "layout rejects invalid strides, escaping pointers, and virtual decorations" {
+    let u = StorageClass.UNIFORM
+    // Stride smaller than native (2 < 4)
+    let ws = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 20, 0])?
+    ws.push(Op.DECORATE, [3, Decoration.ARRAY_STRIDE, 2])?
+    ws.push(Op.DECORATE, [4, Decoration.BLOCK])?
+    ws.push(Op.MEMBER_DECORATE, [4, 0, Decoration.OFFSET, 0])?
+    ws.push(Op.TYPE_FLOAT, [1, 32])?
+    ws.push(Op.TYPE_INT, [2, 32, 0])?
+    ws.push(Op.CONSTANT, [2, 6, 4])?
+    ws.push(Op.TYPE_ARRAY, [3, 1, 6])?
+    ws.push(Op.TYPE_STRUCT, [4, 3])?
+    ws.push(Op.TYPE_POINTER, [5, u, 4])?
+    ws.push(Op.VARIABLE, [5, 7, u])?
+    let ss = ws.finish()
+    assert_is_unsupported(try layout_lower(mut ss))
+
+    // Stride not aligned to element alignment (6 % 4 != 0)
+    let wa = ss.clone()
+    wa[8] = 6
+    assert_is_unsupported(try layout_lower(mut wa))
+
+    // Initializer on remapped block rejected
+    let wi = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 20, 0])?
+    wi.push(Op.DECORATE, [3, Decoration.ARRAY_STRIDE, 16])?
+    wi.push(Op.DECORATE, [4, Decoration.BLOCK])?
+    wi.push(Op.MEMBER_DECORATE, [4, 0, Decoration.OFFSET, 0])?
+    wi.push(Op.TYPE_FLOAT, [1, 32])?
+    wi.push(Op.TYPE_INT, [2, 32, 0])?
+    wi.push(Op.CONSTANT, [2, 6, 2])?
+    wi.push(Op.TYPE_ARRAY, [3, 1, 6])?
+    wi.push(Op.TYPE_STRUCT, [4, 3])?
+    wi.push(Op.TYPE_POINTER, [5, u, 4])?
+    wi.push(Op.CONSTANT_NULL, [4, 8])?
+    wi.push(Op.VARIABLE, [5, 7, u, 8])?
+    let si = wi.finish()
+    assert_is_unsupported(try layout_lower(mut si))
+
+    // Passing remapped block pointer to FunctionCall rejected
+    let wf = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 20, 0])?
+    wf.push(Op.DECORATE, [3, Decoration.ARRAY_STRIDE, 16])?
+    wf.push(Op.DECORATE, [4, Decoration.BLOCK])?
+    wf.push(Op.MEMBER_DECORATE, [4, 0, Decoration.OFFSET, 0])?
+    wf.push(Op.TYPE_FLOAT, [1, 32])?
+    wf.push(Op.TYPE_INT, [2, 32, 0])?
+    wf.push(Op.CONSTANT, [2, 6, 2])?
+    wf.push(Op.TYPE_ARRAY, [3, 1, 6])?
+    wf.push(Op.TYPE_STRUCT, [4, 3])?
+    wf.push(Op.TYPE_POINTER, [5, u, 4])?
+    wf.push(Op.TYPE_VOID, [9])?
+    wf.push(Op.TYPE_FUNCTION, [10, 9])?
+    wf.push(Op.VARIABLE, [5, 7, u])?
+    wf.push(Op.FUNCTION, [9, 11, 0, 10])?
+    wf.push(Op.LABEL, [12])?
+    wf.push(Op.FUNCTION_CALL, [9, 13, 11, 7])?
+    wf.push(Op.RETURN, [])?
+    wf.push(Op.FUNCTION_END, [])?
+    let sf = wf.finish()
+    assert_is_unsupported(try layout_lower(mut sf))
+}
+
+// --- End-to-end prepare_pure round-trip ---
+
+test "prepare pure round-trips specialized module identically for le and be" {
+    let w = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0x0008_0001u32, 30, 0])?
+    w.push(Op.CAPABILITY, [Capability.SHADER])?
+    w.push(Op.MEMORY_MODEL, [AddressingModel.LOGICAL, MemoryModel.GLSL450])?
+    w.push(Op.ENTRY_POINT, [ExecutionModel.GL_COMPUTE, 20, pack_ascii4('m', 'a', 'i', 'n'), 0])?
+    w.push(Op.EXECUTION_MODE_ID, [20, ExecutionMode.LOCAL_SIZE_ID, 6, 7, 7])?
+    w.push(Op.DECORATE, [6, Decoration.SPEC_ID, 7])?
+    w.push(Op.TYPE_VOID, [1])?
+    w.push(Op.TYPE_FUNCTION, [2, 1])?
+    w.push(Op.TYPE_INT, [3, 32, 0])?
+    w.push(Op.TYPE_INT, [4, 32, 1])?
+    w.push(Op.SPEC_CONSTANT, [3, 6, 4])?
+    w.push(Op.CONSTANT, [3, 7, 1])?
+    w.push(Op.CONSTANT, [4, 8, 9])?
+    w.push(Op.CONSTANT, [4, 9, 4])?
+    w.push(Op.FUNCTION, [1, 20, 0, 2])?
+    w.push(Op.LABEL, [21])?
+    w.push(Op.NOP, [])?
+    w.push(Op.S_MOD, [4, 22, 8, 9])?
+    w.push(Op.RETURN, [])?
+    w.push(Op.FUNCTION_END, [])?
+    let raw = w.finish()
+    let le = encode_words_le(raw)
+    let be = encode_words_be(raw)
+
+    let vals: Map<str, f64> = Map.new()
+    vals.insert("7", 16.0)
+    let ple = prepare_pure(le, vals, true)?
+    let pbe = prepare_pure(be, vals, true)?
+    assert !ple.header.big_endian
+    assert pbe.header.big_endian
+    assert ple.caps.len() == 1 && ple.caps[0] == Capability.SHADER
+    assert ple.frozen.len() == 1 && ple.frozen[0].bits == 16 && ple.frozen[0].supplied
+    assert ple.entry_count == 1
+    assert count_op(ple.words, Op.NOP) == 0
+    assert count_op(ple.words, Op.S_MOD) == 0
+    assert has_inst(ple.words, [Op.word(6, Op.EXECUTION_MODE), 20, ExecutionMode.LOCAL_SIZE, 16, 1, 1])
+    assert ple.words.len() == pbe.words.len()
+    for i in 0u64..ple.words.len() {
+        assert ple.words[i] == pbe.words[i]
+    }
+    check_framing(ple.words)?
+}
+
+test "arithmetic lowers mat3 and mat4 inverse with cofactor caching" {
+    for order in [3u32, 4u32] {
+        let w = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 20, 0])?
+        w.push(Op.EXT_INST_IMPORT, [
+            1,
+            pack_ascii4('G', 'L', 'S', 'L'),
+            pack_ascii4('.', 's', 't', 'd'),
+            pack_ascii4('.', '4', '5', '0'),
+            0,
+        ])?
+        w.push(Op.TYPE_FLOAT, [2, 32])?
+        w.push(Op.TYPE_VECTOR, [3, 2, order])?
+        w.push(Op.TYPE_MATRIX, [4, 3, order])?
+        w.push(Op.CONSTANT_NULL, [4, 5])?
+        w.push(Op.EXT_INST, [4, 6, 1, GlslStd450Op.MATRIX_INVERSE, 5])?
+        let stream = w.finish()
+        arithmetic_lower(mut stream)?
+        check_framing(stream)?
+        assert count_op(stream, Op.COMPOSITE_EXTRACT) == (order * order).to_u64()
+        assert count_op(stream, Op.COMPOSITE_CONSTRUCT) == order.to_u64() + 1
+        assert count_op(stream, Op.F_NEGATE) > 0
+    }
+    // f64 square matrix rejected
+    let wf = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 20, 0])?
+    wf.push(Op.EXT_INST_IMPORT, [
+        1,
+        pack_ascii4('G', 'L', 'S', 'L'),
+        pack_ascii4('.', 's', 't', 'd'),
+        pack_ascii4('.', '4', '5', '0'),
+        0,
+    ])?
+    wf.push(Op.TYPE_FLOAT, [2, 64])?
+    wf.push(Op.TYPE_VECTOR, [3, 2, 2])?
+    wf.push(Op.TYPE_MATRIX, [4, 3, 2])?
+    wf.push(Op.EXT_INST, [4, 5, 1, GlslStd450Op.MATRIX_INVERSE, 6])?
+    let sf = wf.finish()
+    assert_is_unsupported(try arithmetic_lower(mut sf))
+}
+
+test "logical rejects nesting deeper than 32" {
+    let w = Writer.new([MAGIC_NUMBER, 0x0001_0400u32, 0, 200, 0])?
+    w.push(Op.TYPE_INT, [1, 32, 0])?
+    let prev_a: u32 = 1
+    let prev_b: u32 = 1
+    for i in 0u32..34u32 {
+        let a = 10 + i * 2
+        let b = 11 + i * 2
+        w.push(Op.TYPE_STRUCT, [a, prev_a])?
+        w.push(Op.TYPE_STRUCT, [b, prev_b])?
+        prev_a = a
+        prev_b = b
+    }
+    w.push(Op.CONSTANT_NULL, [prev_a, 150])?
+    w.push(Op.COPY_LOGICAL, [prev_b, 151, 150])?
+    let stream = w.finish()
+    assert_is_unsupported(try logical_lower(mut stream))
+}
+
+test "interface blocks member-only input gets location 0 and clones input load" {
+    let inp = StorageClass.INPUT
+    let w = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 30, 0])?
+    w.push(Op.MEMBER_DECORATE, [4, 0, Decoration.LOCATION, 3])?
+    w.push(Op.MEMBER_DECORATE, [4, 1, Decoration.LOCATION, 4])?
+    w.push(Op.TYPE_FLOAT, [3, 32])?
+    w.push(Op.TYPE_STRUCT, [4, 3, 3])?
+    w.push(Op.TYPE_POINTER, [5, inp, 4])?
+    w.push(Op.VARIABLE, [5, 6, inp])?
+    let s = w.finish()
+    interface_blocks_for_reader(mut s)?
+    assert has_inst(s, [Op.word(4, Op.DECORATE), 6, Decoration.LOCATION, 0])
+
+    // Unbound member in member-decorated block rejected
+    let wu = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 30, 0])?
+    wu.push(Op.MEMBER_DECORATE, [4, 0, Decoration.LOCATION, 0])?
+    wu.push(Op.TYPE_FLOAT, [3, 32])?
+    wu.push(Op.TYPE_STRUCT, [4, 3, 3])?
+    wu.push(Op.TYPE_POINTER, [5, inp, 4])?
+    wu.push(Op.VARIABLE, [5, 6, inp])?
+    let su = wu.finish()
+    assert_is_invalid(try interface_blocks_for_reader(mut su))
+
+    // Load from cloned input block reconstructs original struct type
+    let wl = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 30, 0])?
+    wl.push(Op.DECORATE, [6, Decoration.LOCATION, 0])?
+    wl.push(Op.DECORATE, [7, Decoration.LOCATION, 2])?
+    wl.push(Op.TYPE_VOID, [1])?
+    wl.push(Op.TYPE_FUNCTION, [2, 1])?
+    wl.push(Op.TYPE_FLOAT, [3, 32])?
+    wl.push(Op.TYPE_STRUCT, [4, 3])?
+    wl.push(Op.TYPE_POINTER, [5, inp, 4])?
+    wl.push(Op.VARIABLE, [5, 6, inp])?
+    wl.push(Op.VARIABLE, [5, 7, inp])?
+    wl.push(Op.FUNCTION, [1, 8, 0, 2])?
+    wl.push(Op.LABEL, [9])?
+    wl.push(Op.LOAD, [4, 10, 7])?
+    wl.push(Op.RETURN, [])?
+    wl.push(Op.FUNCTION_END, [])?
+    let sl = wl.finish()
+    interface_blocks_for_reader(mut sl)?
+    check_framing(sl)?
+    assert count_op(sl, Op.COMPOSITE_EXTRACT) == 1
+    assert count_op(sl, Op.COMPOSITE_CONSTRUCT) == 1
+}
+
+test "layout is idempotent on fixture and checks virtual address rules" {
+    let stream = make_block_layout_fixture()?
+    layout_lower(mut stream)?
+    let after_first = stream.clone()
+    let bound_after_first = stream[3]
+    layout_lower(mut stream)?
+    assert stream[3] == bound_after_first
+    assert stream.len() == after_first.len()
+
+    // Non-RelaxedPrecision decoration on virtual address rejected; RelaxedPrecision & Name stripped
+    let u = StorageClass.UNIFORM
+    let w = Writer.new([MAGIC_NUMBER, 0x0001_0300u32, 0, 30, 0])?
+    w.push(Op.NAME, [12, pack_ascii4('v', 0, 0, 0)])?
+    w.push(Op.DECORATE, [12, Decoration.RELAXED_PRECISION])?
+    w.push(Op.DECORATE, [3, Decoration.ARRAY_STRIDE, 16])?
+    w.push(Op.DECORATE, [4, Decoration.BLOCK])?
+    w.push(Op.MEMBER_DECORATE, [4, 0, Decoration.OFFSET, 0])?
+    w.push(Op.TYPE_FLOAT, [1, 32])?
+    w.push(Op.TYPE_INT, [2, 32, 0])?
+    w.push(Op.CONSTANT, [2, 6, 2])?
+    w.push(Op.CONSTANT, [2, 13, 0])?
+    w.push(Op.TYPE_ARRAY, [3, 1, 6])?
+    w.push(Op.TYPE_STRUCT, [4, 3])?
+    w.push(Op.TYPE_POINTER, [5, u, 4])?
+    w.push(Op.TYPE_POINTER, [14, u, 3])?
+    w.push(Op.TYPE_VOID, [9])?
+    w.push(Op.TYPE_FUNCTION, [10, 9])?
+    w.push(Op.VARIABLE, [5, 7, u])?
+    w.push(Op.FUNCTION, [9, 11, 0, 10])?
+    w.push(Op.LABEL, [15])?
+    w.push(Op.ACCESS_CHAIN, [14, 12, 7, 13])?
+    w.push(Op.COPY_OBJECT, [14, 16, 12])?
+    w.push(Op.RETURN, [])?
+    w.push(Op.FUNCTION_END, [])?
+    let ok = w.finish()
+    let bad = ok.clone()
+    bad[10] = Decoration.COHERENT
+    layout_lower(mut ok)?
+    check_framing(ok)?
+    assert count_op(ok, Op.NAME) == 0
+    assert count_op(ok, Op.COPY_OBJECT) == 0
+    assert_is_unsupported(try layout_lower(mut bad))
+}
+
+test "all passes reject malformed word streams without trapping" {
+    let bad_zero: Vec<u32> = [MAGIC_NUMBER, 0x0001_0300u32, 0, 5, 0, 0]
+    let bad_trunc: Vec<u32> = [MAGIC_NUMBER, 0x0001_0300u32, 0, 5, 0, Op.word(4, Op.CAPABILITY)]
+    let bad_short: Vec<u32> = [MAGIC_NUMBER, 0]
+    let cases: Vec<Vec<u32>> = [bad_zero, bad_trunc, bad_short]
+    let empty_vals: Map<str, f64> = Map.new()
+    for base in cases {
+        let s1 = base.clone()
+        assert_is_invalid(try arithmetic_lower(mut s1))
+        let s2 = base.clone()
+        assert_is_invalid(try formatless_lower(mut s2))
+        assert_is_invalid(try interface_blocks_check_offsets(base))
+        let s3 = base.clone()
+        assert_is_invalid(try interface_blocks_for_reader(mut s3))
+        let s4 = base.clone()
+        assert_is_invalid(try logical_lower(mut s4))
+        let s5 = base.clone()
+        let notes: Vec<str> = []
+        assert_is_invalid(try push_lower(mut s5, mut notes))
+        let s6 = base.clone()
+        assert_is_invalid(try specialize_freeze(mut s6, empty_vals))
+        let s7 = base.clone()
+        assert_is_invalid(try layout_lower(mut s7))
+        assert_is_invalid(try validate_and_normalize(base, true))
+    }
+
+    // Sample compute shader works cleanly through prepare_pure
+    let sample = sample_vulkan_compute_spirv()
+    let prep = prepare_pure(sample, empty_vals, true)?
+    assert prep.entry_count == 1
+    assert prep.header.version_minor == 3
+    check_framing(prep.words)?
+}

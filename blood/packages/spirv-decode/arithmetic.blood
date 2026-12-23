@@ -1,0 +1,268 @@
+/// Lower `OpSMod` (staying in the integer domain) and `GLSL.std.450` `MatrixInverse`
+/// (2x2..4x4 `f32`, scaled by max element magnitude) into ordinary typed SPIR-V instructions.
+namespace spirv_decode
+
+priv fn arith_det(
+    mut out: Writer,
+    scalar: u32,
+    elements: [u32; 16],
+    mut cache: Map<u64, u32>,
+    rows: u8,
+    cols: u8,
+) -> u32 fails { SpirvError } {
+    let key = (rows.to_u64() << 8) | cols.to_u64()
+    if map_get_u64_u32(cache, key) is .Some(v) {
+        return v
+    }
+    let r = std.u8.trailing_zeros(rows)
+    if std.u8.popcount(rows) == 1 {
+        let c = std.u8.trailing_zeros(cols)
+        return elements[(r.to_u64() * 4) + c.to_u64()]
+    }
+    let sum: Option<u32> = .None
+    let c: u8 = 0
+    while c < 4 {
+        let cbit: u8 = 1u8 << c
+        if (cols & cbit) != 0 {
+            let cof = arith_cofactor(mut out, scalar, elements, mut cache, rows, cols, r, c)?
+            let elem = elements[(r.to_u64() * 4) + c.to_u64()]
+            let term = out.value(Op.F_MUL, scalar, [elem, cof])?
+            sum = match sum {
+                .Some(prev) => .Some(out.value(Op.F_ADD, scalar, [prev, term])?)
+                .None => .Some(term)
+            }
+        }
+        c += 1
+    }
+    let .Some(value) = sum else {
+        fail invalid_err("empty inverse minor")
+    }
+    cache.insert(key, value)
+    value
+}
+
+priv fn arith_cofactor(
+    mut out: Writer,
+    scalar: u32,
+    elements: [u32; 16],
+    mut cache: Map<u64, u32>,
+    rows: u8,
+    cols: u8,
+    r: u8,
+    c: u8,
+) -> u32 fails { SpirvError } {
+    let rbit: u8 = 1u8 << r
+    let cbit: u8 = 1u8 << c
+    let sub = arith_det(mut out, scalar, elements, mut cache, rows ^ rbit, cols ^ cbit)?
+    let parity = std.u8.popcount(rows & (rbit - 1)).to_u32()
+        + std.u8.popcount(cols & (cbit - 1)).to_u32()
+    if (parity & 1) == 0 {
+        sub
+    } else {
+        out.value(Op.F_NEGATE, scalar, [sub])?
+    }
+}
+
+priv fn arith_inverse(
+    mut out: Writer,
+    stream: [u32],
+    types: Map<u32, InstSpan>,
+    set: u32,
+    ty: u32,
+    result: u32,
+    x: u32,
+) fails { SpirvError } {
+    let bad = "MatrixInverse requires a square f32 matrix of order 2 through 4"
+    let .Some(ts) = types.get_view(ty) else { fail unsupported_err(bad) }
+    if ts.len != 4 { fail unsupported_err(bad) }
+    let tw = stream[ts.start..ts.start + ts.len]
+    let column = tw[2]
+    let n = tw[3]
+    if (tw[0] & 0xffffu32) != Op.TYPE_MATRIX || n < 2 || n > 4 {
+        fail unsupported_err(bad)
+    }
+    let .Some(cs) = types.get_view(column) else { fail unsupported_err(bad) }
+    if cs.len != 4 { fail unsupported_err(bad) }
+    let cw = stream[cs.start..cs.start + cs.len]
+    let scalar = cw[2]
+    let m = cw[3]
+    if (cw[0] & 0xffffu32) != Op.TYPE_VECTOR || n != m {
+        fail unsupported_err(bad)
+    }
+    let .Some(ss) = types.get_view(scalar) else { fail unsupported_err(bad) }
+    if ss.len != 3 { fail unsupported_err(bad) }
+    let sw = stream[ss.start..ss.start + ss.len]
+    if (sw[0] & 0xffffu32) != Op.TYPE_FLOAT || sw[2] != 32 {
+        fail unsupported_err(bad)
+    }
+
+    let elements: [u32; 16] = [0; 16]
+    let scale: Option<u32> = .None
+    let n64 = n.to_u64()
+    for c in 0u64..n64 {
+        for r in 0u64..n64 {
+            let v = out.value(Op.COMPOSITE_EXTRACT, scalar, [x, c.to_u32(), r.to_u32()])?
+            elements[r * 4 + c] = v
+            let a = out.value(Op.EXT_INST, scalar, [set, GlslStd450Op.F_ABS, v])?
+            scale = match scale {
+                .Some(prev) => .Some(out.value(Op.EXT_INST, scalar, [set, GlslStd450Op.F_MAX, prev, a])?)
+                .None => .Some(a)
+            }
+        }
+    }
+    let .Some(scale_id) = scale else { fail unsupported_err(bad) }
+    for r in 0u64..n64 {
+        for c in 0u64..n64 {
+            let idx = r * 4 + c
+            elements[idx] = out.value(Op.F_DIV, scalar, [elements[idx], scale_id])?
+        }
+    }
+    let cache: Map<u64, u32> = Map.new()
+    let mask: u8 = (1u8 << n.to_u8()) - 1
+    let det = arith_det(mut out, scalar, elements, mut cache, mask, mask)?
+    let matrix: Vec<u32> = [ty, result]
+    for c in 0u64..n64 {
+        let col: Vec<u32> = []
+        for r in 0u64..n64 {
+            let adj = arith_cofactor(
+                mut out,
+                scalar,
+                elements,
+                mut cache,
+                mask,
+                mask,
+                c.to_u8(),
+                r.to_u8(),
+            )?
+            let normalized = out.value(Op.F_DIV, scalar, [adj, det])?
+            col.push(out.value(Op.F_DIV, scalar, [normalized, scale_id])?)
+        }
+        matrix.push(out.value(Op.COMPOSITE_CONSTRUCT, column, col)?)
+    }
+    out.push(Op.COMPOSITE_CONSTRUCT, matrix)?
+}
+
+@derive(Copy)
+priv struct ModInfo {
+    pred: u32
+    zero: u32
+}
+
+/// Lower `OpSMod` and `GLSL.std.450` `MatrixInverse` in `stream`.
+pub fn arithmetic_lower(mut stream: Vec<u32>) fails { SpirvError } {
+    check_framing(stream)?
+    let glsl: Set<u32> = Set.new()
+    let has_inverse = false
+    let mod_types_set: Set<u32> = Set.new()
+    let it = instructions(stream)
+    while it.next() is .Some(inst) {
+        let w = inst.words
+        if inst.opcode == Op.EXT_INST_IMPORT && w.len() >= 2 {
+            if decode_string(w[2..])? == "GLSL.std.450" {
+                let _ = glsl.insert(w[1])
+            }
+        } else if inst.opcode == Op.EXT_INST && w.len() >= 5 {
+            if glsl.contains(w[3]) && w[4] == GlslStd450Op.MATRIX_INVERSE {
+                has_inverse = true
+            }
+        } else if inst.opcode == Op.S_MOD && w.len() >= 2 {
+            let _ = mod_types_set.insert(w[1])
+        }
+    }
+    if !has_inverse && mod_types_set.is_empty() {
+        return
+    }
+    let mod_types: Vec<u32> = mod_types_set.items()
+    mod_types.sort()
+
+    let types: Map<u32, InstSpan> = Map.new()
+    let bool_ty: Option<u32> = .None
+    let bool_vectors: Map<u32, u32> = Map.new()
+    let mod_info: Map<u32, ModInfo> = Map.new()
+    let out = Writer.new(stream)?
+
+    let it2 = instructions(stream)
+    while it2.next() is .Some(inst) {
+        let op = inst.opcode
+        let w = inst.words
+        if Op.is_type(op) && w.len() >= 2 {
+            types.insert(w[1], InstSpan { start: inst.at, len: w.len() })
+        }
+        if op == Op.TYPE_BOOL && w.len() == 2 {
+            bool_ty = .Some(w[1])
+        } else if op == Op.TYPE_VECTOR && w.len() == 4 {
+            if bool_ty is .Some(b) && w[2] == b {
+                bool_vectors.insert(w[3], w[1])
+            }
+        } else if op == Op.FUNCTION && !mod_types.is_empty() {
+            let boolean = match bool_ty {
+                .Some(b) => b
+                .None => {
+                    let b = out.id()?
+                    out.push(Op.TYPE_BOOL, [b])?
+                    b
+                }
+            }
+            for ty in mod_types {
+                let scalar = ty
+                let predicate = boolean
+                if types.get_view(ty) is .Some(ts) && ts.len == 4 {
+                    let tw = stream[ts.start..ts.start + ts.len]
+                    if (tw[0] & 0xffffu32) == Op.TYPE_VECTOR {
+                        let base = tw[2]
+                        let lanes = tw[3]
+                        let bvec = match map_get_u32(bool_vectors, lanes) {
+                            .Some(id) => id
+                            .None => {
+                                let id = out.id()?
+                                out.push(Op.TYPE_VECTOR, [id, boolean, lanes])?
+                                bool_vectors.insert(lanes, id)
+                                id
+                            }
+                        }
+                        scalar = base
+                        predicate = bvec
+                    }
+                }
+                let is_signed_int = if types.get_view(scalar) is .Some(ss) && ss.len == 4 {
+                    let sw = stream[ss.start..ss.start + ss.len]
+                    (sw[0] & 0xffffu32) == Op.TYPE_INT && sw[3] == 1
+                } else {
+                    false
+                }
+                if !is_signed_int {
+                    fail unsupported_err("OpSMod requires a signed scalar or vector result")
+                }
+                let zero = out.value(Op.CONSTANT_NULL, ty, [])?
+                mod_info.insert(ty, ModInfo { pred: predicate, zero })
+            }
+            mod_types.clear()
+        } else if op == Op.S_MOD && w.len() == 5 {
+            let ty = w[1]
+            let id = w[2]
+            let x = w[3]
+            let y = w[4]
+            let .Some(info) = mod_info.get_view(ty) else {
+                fail invalid_err("OpSMod outside a function")
+            }
+            let pred = info.pred
+            let zero = info.zero
+            let rem = out.value(Op.S_REM, ty, [x, y])?
+            let signs = out.value(Op.BITWISE_XOR, ty, [rem, y])?
+            let opposite = out.value(Op.S_LESS_THAN, pred, [signs, zero])?
+            let nonzero = out.value(Op.I_NOT_EQUAL, pred, [rem, zero])?
+            let candidate = out.value(Op.SELECT, ty, [opposite, y, zero])?
+            let add = out.value(Op.SELECT, ty, [nonzero, candidate, zero])?
+            out.push(Op.I_ADD, [ty, id, rem, add])?
+            continue
+        } else if op == Op.EXT_INST && w.len() == 6
+            && glsl.contains(w[3])
+            && w[4] == GlslStd450Op.MATRIX_INVERSE
+        {
+            arith_inverse(mut out, stream, types, w[3], w[1], w[2], w[5])?
+            continue
+        }
+        out.copy_words(w)
+    }
+    stream = out.finish()
+}

@@ -1,0 +1,346 @@
+/// Physical block type construction for `layout_lower`.
+namespace spirv_decode
+
+priv fn layout_view_plain(v: LayoutView) -> bool {
+    v.physical == v.logical
+}
+
+priv fn layout_overflow() -> SpirvError {
+    unsupported_err("block layout exceeds 32-bit offsets")
+}
+
+priv fn layout_view_stride(v: LayoutView) -> u32 fails { SpirvError } {
+    match checked_next_multiple_of_u32(v.size, v.align) {
+        .Some(n) => n
+        .None => fail layout_overflow()
+    }
+}
+
+priv fn layout_next_pow2_small(n: u32) -> u32 {
+    if n <= 1 {
+        1
+    } else if n <= 2 {
+        2
+    } else if n <= 4 {
+        4
+    } else {
+        8
+    }
+}
+
+priv fn layout_vector_or_matrix(mut s: LayoutState, shape: LayoutShape) -> u32 fails { SpirvError } {
+    let found: Option<u32> = .None
+    let keys = s.shapes.keys_view()
+    let vals = s.shapes.values_view()
+    for i in 0u64..keys.len() {
+        if layout_shape_eq(vals[i], shape) {
+            let cand = keys[i]
+            found = match found {
+                .Some(prev) => .Some(if cand < prev { cand } else { prev })
+                .None => .Some(cand)
+            }
+        }
+    }
+    if found is .Some(id) {
+        return id
+    }
+    let id = match shape {
+        .Vector { elem, count } => layout_declare(mut s, Op.TYPE_VECTOR, [elem, count])?
+        .Matrix { col, count } => layout_declare(mut s, Op.TYPE_MATRIX, [col, count])?
+        _ => fail invalid_err("expected a vector or matrix")
+    }
+    s.shapes.insert(id, shape.clone())
+    id
+}
+
+priv fn layout_offset(mut s: LayoutState, ty: u32, i: u32, n: u32) {
+    s.annotations.push(LayoutInst {
+        opcode: Op.MEMBER_DECORATE
+        args: [ty, i, Decoration.OFFSET, n]
+    })
+}
+
+@derive(Copy)
+priv struct LayoutArrayResult {
+    ty: u32
+    padded: bool
+}
+
+priv fn layout_array(
+    mut s: LayoutState,
+    child: LayoutView,
+    count: Option<u32>,
+    stride: Option<u32>,
+) -> LayoutArrayResult fails { SpirvError } {
+    let native = layout_view_stride(child)?
+    let padding: Option<u32> = match stride {
+        .Some(n) => if n != native { .Some(n) } else { .None }
+        .None => .None
+    }
+    let element = match padding {
+        .Some(n) => {
+            if n < native || (n % child.align) != 0 {
+                fail unsupported_err(
+                    "non-native block stride $n for size ${child.size} and alignment ${child.align}",
+                )
+            }
+            let width: u32 = match s.shapes.get_view(child.pad) {
+                .Some(sh) => {
+                    if sh is .Scalar { bytes } {
+                        bytes
+                    } else {
+                        fail invalid_err("missing scalar for block padding")
+                    }
+                }
+                .None => fail invalid_err("missing scalar for block padding")
+            }
+            let wrap = layout_declare(mut s, Op.TYPE_STRUCT, [child.physical, child.pad])?
+            layout_offset(mut s, wrap, 0, 0)
+            layout_offset(mut s, wrap, 1, n - width)
+            if layout_view_plain(child) {
+                let base = child.logical
+                let searching = true
+                while searching {
+                    if s.shapes.get_view(base) is .Some(sh) && sh is .Array { elem, .. } {
+                        base = elem
+                    } else {
+                        searching = false
+                    }
+                }
+                let mat_col: Option<u32> = match s.shapes.get_view(base) {
+                    .Some(sh) => {
+                        if sh is .Matrix { col, .. } { .Some(col) } else { .None }
+                    }
+                    .None => .None
+                }
+                if mat_col is .Some(col) {
+                    let col_view = layout_view(mut s, col, LayoutMajor {}, 0)?
+                    let col_stride = layout_view_stride(col_view)?
+                    s.annotations.push(LayoutInst {
+                        opcode: Op.MEMBER_DECORATE
+                        args: [wrap, 0, Decoration.COL_MAJOR]
+                    })
+                    s.annotations.push(LayoutInst {
+                        opcode: Op.MEMBER_DECORATE
+                        args: [wrap, 0, Decoration.MATRIX_STRIDE, col_stride]
+                    })
+                }
+            }
+            wrap
+        }
+        .None => child.physical
+    }
+    let arr_ty = match count {
+        .Some(id) => layout_declare(mut s, Op.TYPE_ARRAY, [element, id])?
+        .None => layout_declare(mut s, Op.TYPE_RUNTIME_ARRAY, [element])?
+    }
+    if stride is .Some(n) {
+        s.annotations.push(LayoutInst {
+            opcode: Op.DECORATE
+            args: [arr_ty, Decoration.ARRAY_STRIDE, n]
+        })
+    }
+    LayoutArrayResult { ty: arr_ty, padded: padding.is_some() }
+}
+
+priv fn layout_view(
+    mut s: LayoutState,
+    ty: u32,
+    major: LayoutMajor,
+    depth: u64,
+) -> LayoutView fails { SpirvError } {
+    let key = LayoutViewKey {
+        ty
+        row: major.row
+        has_stride: major.has_stride
+        stride: major.stride
+    }
+    if s.mapped.get_view(key) is .Some(v) {
+        return v.to_owned()
+    }
+    if depth > 64 {
+        fail unsupported_err("deeply nested block layout")
+    }
+    let shape: LayoutShape = match s.shapes.get_view(ty) {
+        .Some(sh) => sh.to_owned()
+        .None => fail unsupported_err("unknown block type %$ty")
+    }
+    let v = LayoutView { logical: ty, physical: ty, size: 0, align: 1, pad: 0 }
+    let is_matrix_plan = false
+
+    match move shape {
+        .Scalar { bytes: n } => {
+            if n != 1 && n != 2 && n != 4 && n != 8 {
+                fail unsupported_err("unsupported block scalar width or vector dimension")
+            }
+            v.size = n
+            v.align = n
+            v.pad = ty
+        }
+        .Vector { elem: t, count: n } => {
+            if n < 2 || n > 4 {
+                fail unsupported_err("unsupported block scalar width or vector dimension")
+            }
+            let sv = layout_view(mut s, t, LayoutMajor {}, depth + 1)?
+            let is_scalar = match s.shapes.get_view(t) {
+                .Some(sh) => sh is .Scalar { .. }
+                .None => false
+            }
+            if !is_scalar {
+                fail invalid_err("block vector scalar")
+            }
+            v.size = n * sv.size
+            v.align = layout_next_pow2_small(n) * sv.size
+            v.pad = t
+        }
+        .Matrix { col, count: columns } => {
+            if columns < 2 || columns > 4 {
+                fail unsupported_err("unsupported block scalar width or vector dimension")
+            }
+            let t: u32 = 0
+            let rows: u32 = 0
+            match s.shapes.get_view(col) {
+                .Some(sh) => {
+                    if sh is .Vector { elem, count } {
+                        t = elem
+                        rows = count
+                    } else {
+                        fail invalid_err("block matrix column")
+                    }
+                }
+                .None => fail invalid_err("block matrix column")
+            }
+            if rows < 2 || rows > 4 {
+                fail invalid_err("block matrix row count")
+            }
+            let vec_ty = col
+            let n = columns
+            if major.row {
+                vec_ty = layout_vector_or_matrix(
+                    mut s,
+                    LayoutShape.Vector { elem: t, count: columns },
+                )?
+                n = rows
+            }
+            let vector = layout_view(mut s, vec_ty, LayoutMajor {}, depth + 1)?
+            let vec_stride = layout_view_stride(vector)?
+            let stride = if major.has_stride { major.stride } else { vec_stride }
+            let .Some(sz) = checked_mul_u32_opt(n, stride) else { fail layout_overflow() }
+            v.size = sz
+            v.align = vector.align
+            v.pad = t
+            if major.row || stride != vec_stride {
+                let memory_matrix = layout_vector_or_matrix(
+                    mut s,
+                    LayoutShape.Matrix { col: vector.physical, count: n },
+                )?
+                let scalar = layout_view(mut s, t, LayoutMajor {}, depth + 1)?
+                let count_id = layout_index(mut s, n)?
+                let arr = layout_array(mut s, vector, .Some(count_id), .Some(stride))?
+                v.physical = arr.ty
+                is_matrix_plan = true
+                s.plans.insert(
+                    arr.ty,
+                    LayoutPlan.Matrix {
+                        row_major: major.row
+                        padded: arr.padded
+                        memory_matrix
+                        vector
+                        scalar
+                        columns
+                        rows
+                    },
+                )
+            }
+        }
+        .Array { elem: t, count } => {
+            let child = layout_view(mut s, t, major, depth + 1)?
+            let stride = map_get_u32(s.strides, ty)
+            let n_opt: Option<u32> = match count {
+                .Some(id) => {
+                    match map_get_u32(s.constants, id) {
+                        .Some(len) => .Some(len)
+                        .None => fail unsupported_err("non-literal block array length")
+                    }
+                }
+                .None => .None
+            }
+            let native = layout_view_stride(child)?
+            let eff_stride = stride ?? native
+            let eff_count = n_opt ?? 1u32
+            let .Some(sz) = checked_mul_u32_opt(eff_stride, eff_count) else {
+                fail layout_overflow()
+            }
+            v.size = sz
+            v.align = child.align
+            v.pad = child.pad
+            let stride_differs = match stride {
+                .Some(sv) => sv != native
+                .None => false
+            }
+            if !layout_view_plain(child) || stride_differs {
+                let arr = layout_array(mut s, child, count, stride)?
+                v.physical = arr.ty
+                s.plans.insert(
+                    arr.ty,
+                    LayoutPlan.Elements {
+                        element: child
+                        count: n_opt
+                        padded: arr.padded
+                    },
+                )
+            }
+        }
+        .Struct { fields } => {
+            let members: Vec<LayoutView> = Vec.with_capacity(fields.len())
+            let any_changed = false
+            for i in 0u64..fields.len() {
+                let t = fields[i]
+                let fkey = pack_u32_pair(ty, i.to_u32())
+                let fmajor = match s.matrices.get_view(fkey) {
+                    .Some(m) => m.to_owned()
+                    .None => LayoutMajor {}
+                }
+                let child = layout_view(mut s, t, fmajor, depth + 1)?
+                let offset = match map_get_u64_u32(s.offsets, fkey) {
+                    .Some(n) => n
+                    .None => {
+                        match checked_next_multiple_of_u32(v.size, child.align) {
+                            .Some(n) => n
+                            .None => fail layout_overflow()
+                        }
+                    }
+                }
+                let .Some(end_sz) = checked_add_u32_opt(offset, child.size) else {
+                    fail layout_overflow()
+                }
+                v.size = end_sz
+                if child.align > v.align {
+                    v.align = child.align
+                }
+                v.pad = child.pad
+                if !layout_view_plain(child) {
+                    any_changed = true
+                }
+                members.push(child)
+            }
+            v.size = layout_view_stride(v)?
+            if any_changed {
+                let phys_fields: Vec<u32> = Vec.with_capacity(members.len())
+                for m in members {
+                    phys_fields.push(m.physical)
+                }
+                v.physical = layout_declare(mut s, Op.TYPE_STRUCT, phys_fields)?
+                s.plans.insert(v.physical, LayoutPlan.Fields { fields: members })
+            }
+        }
+    }
+
+    if layout_view_plain(v) {
+        let _ = s.retained.insert(ty)
+    } else if !is_matrix_plan {
+        layout_record_clone(mut s, ty, v.physical)
+    }
+    s.mapped.insert(key, v)
+    v
+}

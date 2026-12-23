@@ -1,0 +1,448 @@
+/// Separate logical values from Vulkan host-block memory types when `ArrayStride`,
+/// `MatrixStride`, or `RowMajor` differs from Metal's native aggregate layout.
+namespace spirv_decode
+
+priv struct LayoutInst {
+    opcode: u32
+    args: Vec<u32>
+}
+
+priv enum LayoutShape {
+    Scalar { bytes: u32 }
+    Vector { elem: u32, count: u32 }
+    Matrix { col: u32, count: u32 }
+    Array { elem: u32, count: Option<u32> }
+    Struct { fields: Vec<u32> }
+}
+
+priv fn layout_shape_eq(a: LayoutShape, b: LayoutShape) -> bool {
+    match a {
+        .Scalar { bytes: x } => {
+            if b is .Scalar { bytes: y } { x == y } else { false }
+        }
+        .Vector { elem: ea, count: ca } => {
+            if b is .Vector { elem: eb, count: cb } { ea == eb && ca == cb } else { false }
+        }
+        .Matrix { col: ma, count: ca } => {
+            if b is .Matrix { col: mb, count: cb } { ma == mb && ca == cb } else { false }
+        }
+        .Array { elem: ea, count: ca } => {
+            if b is .Array { elem: eb, count: cb } { ea == eb && ca == cb } else { false }
+        }
+        .Struct { fields: fa } => {
+            if b is .Struct { fields: fb } {
+                if fa.len() != fb.len() { return false }
+                for i in 0u64..fa.len() {
+                    if fa[i] != fb[i] { return false }
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash, Default)
+priv struct LayoutMajor {
+    row: bool = false
+    has_stride: bool = false
+    stride: u32 = 0
+}
+
+@derive(Copy, Eq, Hash)
+priv struct LayoutViewKey {
+    ty: u32
+    row: bool
+    has_stride: bool
+    stride: u32
+}
+
+@derive(Copy)
+priv struct LayoutView {
+    logical: u32
+    physical: u32
+    size: u32
+    align: u32
+    pad: u32
+}
+
+priv enum LayoutPlan {
+    Fields { fields: Vec<LayoutView> }
+    Elements { element: LayoutView, count: Option<u32>, padded: bool }
+    Matrix {
+        row_major: bool
+        padded: bool
+        memory_matrix: u32
+        vector: LayoutView
+        scalar: LayoutView
+        columns: u32
+        rows: u32
+    }
+}
+
+priv struct LayoutPlace {
+    root: u32
+    space: u32
+    path: Vec<u32>
+    view: LayoutView
+    column: Option<u32>
+}
+
+priv struct LayoutState {
+    body: Writer
+    declarations: Vec<LayoutInst>
+    annotations: Vec<LayoutInst>
+    shapes: Map<u32, LayoutShape>
+    offsets: Map<u64, u32>
+    matrices: Map<u64, LayoutMajor>
+    strides: Map<u32, u32>
+    constants: Map<u32, u32>
+    index_ids: Map<u32, u32>
+    uint: Option<u32>
+    pointers: Map<u64, u32>
+    pointees: Map<u32, u64>
+    mapped: Map<LayoutViewKey, LayoutView>
+    plans: Map<u32, LayoutPlan>
+    clones: Map<u32, Vec<u32>>
+    retained: Set<u32>
+}
+
+priv fn layout_is_host(space: u32) -> bool {
+    space == StorageClass.UNIFORM
+        || space == StorageClass.STORAGE_BUFFER
+        || space == StorageClass.PUSH_CONSTANT
+}
+
+priv fn layout_read(stream: [u32]) -> LayoutState fails { SpirvError } {
+    let s = LayoutState {
+        body: Writer.new(stream)?
+        declarations: []
+        annotations: []
+        shapes: Map.new()
+        offsets: Map.new()
+        matrices: Map.new()
+        strides: Map.new()
+        constants: Map.new()
+        index_ids: Map.new()
+        uint: .None
+        pointers: Map.new()
+        pointees: Map.new()
+        mapped: Map.new()
+        plans: Map.new()
+        clones: Map.new()
+        retained: Set.new()
+    }
+    let ints: Set<u32> = Set.new()
+    let it = instructions(stream)
+    while it.next() is .Some(inst) {
+        let op = inst.opcode
+        let w = inst.words
+        if op == Op.TYPE_INT && w.len() == 4 && w[2] == 32 {
+            let _ = ints.insert(w[1])
+            if w[3] == 0 {
+                s.uint = .Some(w[1])
+            }
+            s.shapes.insert(w[1], LayoutShape.Scalar { bytes: 4 })
+        } else if (op == Op.TYPE_INT || op == Op.TYPE_FLOAT) && w.len() >= 3 {
+            s.shapes.insert(w[1], LayoutShape.Scalar { bytes: w[2] / 8 })
+        } else if op == Op.TYPE_VECTOR && w.len() == 4 {
+            s.shapes.insert(w[1], LayoutShape.Vector { elem: w[2], count: w[3] })
+        } else if op == Op.TYPE_MATRIX && w.len() == 4 {
+            s.shapes.insert(w[1], LayoutShape.Matrix { col: w[2], count: w[3] })
+        } else if op == Op.TYPE_STRUCT && w.len() >= 2 {
+            s.shapes.insert(w[1], LayoutShape.Struct { fields: vec_u32_from_slice(w[2..]) })
+        } else if op == Op.TYPE_ARRAY && w.len() == 4 {
+            s.shapes.insert(w[1], LayoutShape.Array { elem: w[2], count: .Some(w[3]) })
+        } else if op == Op.TYPE_RUNTIME_ARRAY && w.len() == 3 {
+            s.shapes.insert(w[1], LayoutShape.Array { elem: w[2], count: .None })
+        } else if op == Op.TYPE_POINTER && w.len() == 4 {
+            let key = pack_u32_pair(w[2], w[3])
+            s.pointers.insert(key, w[1])
+            s.pointees.insert(w[1], key)
+        } else if op == Op.CONSTANT && w.len() == 4 && ints.contains(w[1]) {
+            s.constants.insert(w[2], w[3])
+            if s.uint == .Some(w[1]) {
+                s.index_ids.insert(w[3], w[2])
+            }
+        } else if op == Op.CONSTANT_NULL && w.len() == 3 && ints.contains(w[1]) {
+            s.constants.insert(w[2], 0)
+        } else if op == Op.DECORATE && w.len() == 4 && w[2] == Decoration.ARRAY_STRIDE {
+            s.strides.insert(w[1], w[3])
+        } else if op == Op.MEMBER_DECORATE && w.len() == 5 && w[3] == Decoration.OFFSET {
+            s.offsets.insert(pack_u32_pair(w[1], w[2]), w[4])
+        } else if op == Op.MEMBER_DECORATE && w.len() == 5 && w[3] == Decoration.MATRIX_STRIDE {
+            let key = pack_u32_pair(w[1], w[2])
+            let cur = match s.matrices.get_view(key) {
+                .Some(m) => m.to_owned()
+                .None => LayoutMajor {}
+            }
+            cur.has_stride = true
+            cur.stride = w[4]
+            s.matrices.insert(key, cur)
+        } else if op == Op.MEMBER_DECORATE && w.len() == 4 && w[3] == Decoration.ROW_MAJOR {
+            let key = pack_u32_pair(w[1], w[2])
+            let cur = match s.matrices.get_view(key) {
+                .Some(m) => m.to_owned()
+                .None => LayoutMajor {}
+            }
+            cur.row = true
+            s.matrices.insert(key, cur)
+        }
+    }
+    s
+}
+
+priv fn layout_declare(mut s: LayoutState, opcode: u32, tail: [u32]) -> u32 fails { SpirvError } {
+    let id = s.body.id()?
+    let args: Vec<u32> = Vec.with_capacity(tail.len() + 1)
+    args.push(id)
+    vec_u32_push_slice(mut args, tail)
+    s.declarations.push(LayoutInst { opcode, args })
+    id
+}
+
+priv fn layout_pointer(mut s: LayoutState, space: u32, ty: u32) -> u32 fails { SpirvError } {
+    let key = pack_u32_pair(space, ty)
+    if map_get_u64_u32(s.pointers, key) is .Some(id) {
+        return id
+    }
+    let id = layout_declare(mut s, Op.TYPE_POINTER, [space, ty])?
+    s.pointers.insert(key, id)
+    id
+}
+
+priv fn layout_index(mut s: LayoutState, n: u32) -> u32 fails { SpirvError } {
+    if map_get_u32(s.index_ids, n) is .Some(id) {
+        return id
+    }
+    let ty = match s.uint {
+        .Some(t) => t
+        .None => {
+            let t = layout_declare(mut s, Op.TYPE_INT, [32, 0])?
+            s.uint = .Some(t)
+            t
+        }
+    }
+    let id = s.body.id()?
+    s.declarations.push(LayoutInst { opcode: Op.CONSTANT, args: [ty, id, n] })
+    s.index_ids.insert(n, id)
+    s.constants.insert(id, n)
+    id
+}
+
+priv fn layout_record_clone(mut s: LayoutState, ty: u32, physical: u32) {
+    let list: Vec<u32> = match s.clones.get_view(ty) {
+        .Some(existing) => existing.to_owned()
+        .None => []
+    }
+    if !list.contains(physical) {
+        list.push(physical)
+        list.sort()
+        s.clones.insert(ty, list)
+    }
+}
+
+priv fn layout_copy_metadata(
+    mut s: LayoutState,
+    stream: [u32],
+    mut names: Vec<LayoutInst>,
+    mut skip: Set<u64>,
+) {
+    let it = instructions(stream)
+    while it.next() is .Some(inst) {
+        let op = inst.opcode
+        let w = inst.words
+        let is_meta = op == Op.NAME
+            || op == Op.MEMBER_NAME
+            || op == Op.DECORATE
+            || op == Op.MEMBER_DECORATE
+        if !is_meta || w.len() < 2 {
+            continue
+        }
+        let target_ty = w[1]
+        if !s.clones.contains(target_ty) {
+            continue
+        }
+        let copies: Vec<u32> = match s.clones.get_view(target_ty) {
+            .Some(c) => c.to_owned()
+            .None => continue
+        }
+        let is_matrix = op == Op.MEMBER_DECORATE && w.len() >= 4
+            && (w[3] == Decoration.MATRIX_STRIDE
+                || w[3] == Decoration.COL_MAJOR
+                || w[3] == Decoration.ROW_MAJOR)
+        let is_block = op == Op.DECORATE && w.len() >= 3
+            && (w[2] == Decoration.BLOCK || w[2] == Decoration.BUFFER_BLOCK)
+        let is_ann = Op.is_annotation(op)
+        if is_ann && !is_block && !s.retained.contains(target_ty) {
+            let _ = skip.insert(inst.at)
+        }
+        for copy in copies {
+            if is_matrix {
+                let keep_matrix = match s.plans.get_view(copy) {
+                    .Some(plan) => {
+                        if plan is .Fields { fields } {
+                            let idx = w[2].to_u64()
+                            idx < fields.len() && layout_view_plain(fields[idx])
+                        } else {
+                            false
+                        }
+                    }
+                    .None => false
+                }
+                if !keep_matrix {
+                    continue
+                }
+            }
+            if op == Op.DECORATE && w.len() >= 3 && w[2] == Decoration.ARRAY_STRIDE {
+                continue
+            }
+            let args = vec_u32_from_slice(w[1..])
+            args[0] = copy
+            if is_ann {
+                s.annotations.push(LayoutInst { opcode: op, args })
+            } else {
+                names.push(LayoutInst { opcode: op, args })
+            }
+        }
+    }
+}
+
+/// Remap host-block memory types and access paths in `stream` when explicit strides or row-major
+/// matrices differ from native aggregate layout.
+pub fn layout_lower(mut stream: Vec<u32>) fails { SpirvError } {
+    check_framing(stream)?
+    let has_trigger = false
+    let probe = instructions(stream)
+    while probe.next() is .Some(inst) {
+        let op = inst.opcode
+        let w = inst.words
+        if op == Op.DECORATE && w.len() == 4 && w[2] == Decoration.ARRAY_STRIDE {
+            has_trigger = true
+            break
+        }
+        if op == Op.MEMBER_DECORATE && w.len() >= 4
+            && (w[3] == Decoration.MATRIX_STRIDE || w[3] == Decoration.ROW_MAJOR)
+        {
+            has_trigger = true
+            break
+        }
+    }
+    if !has_trigger {
+        return
+    }
+
+    let s = layout_read(stream)?
+    let globals: Vec<Vec<u32>> = []
+    let paths: Map<u32, LayoutPlace> = Map.new()
+    let virtual_ids: Set<u32> = Set.new()
+    let in_function = false
+
+    let it = instructions(stream)
+    while it.next() is .Some(inst) {
+        let op = inst.opcode
+        let w = inst.words
+        if op == Op.FUNCTION {
+            if paths.is_empty() {
+                return
+            }
+            in_function = true
+        }
+        if in_function {
+            layout_instruction(mut s, op, w, mut paths, mut virtual_ids)?
+        } else if op == Op.VARIABLE && w.len() >= 4 {
+            let global = vec_u32_from_slice(w)
+            let ptr = w[1]
+            let id = w[2]
+            let space = w[3]
+            if layout_is_host(space) {
+                let .Some(packed) = map_get_u32_u64(s.pointees, ptr) else {
+                    fail invalid_err("unknown block pointer")
+                }
+                let actual = unpack_u32_hi(packed)
+                let ty = unpack_u32_lo(packed)
+                if actual != space {
+                    fail invalid_err("block pointer storage class")
+                }
+                let view = layout_view(mut s, ty, LayoutMajor {}, 0)?
+                if !layout_view_plain(view) {
+                    if w.len() != 4 {
+                        fail unsupported_err("initializer on a remapped block")
+                    }
+                    global[1] = layout_pointer(mut s, space, view.physical)?
+                    paths.insert(id, place_root(id, space, view))
+                }
+            }
+            globals.push(global)
+        }
+    }
+    if paths.is_empty() {
+        return
+    }
+
+    let names: Vec<LayoutInst> = []
+    let skip: Set<u64> = Set.new()
+    layout_copy_metadata(mut s, stream, mut names, mut skip)
+    let annotations = s.annotations
+    let declarations = s.declarations
+    let body = s.body.finish()
+    let out = Writer.new(body)?
+
+    let emitted_names = false
+    let emitted_annotations = false
+    let it2 = instructions(stream)
+    while it2.next() is .Some(inst) {
+        let op = inst.opcode
+        let w = inst.words
+        if op == Op.FUNCTION {
+            break
+        }
+        let is_ann_or_type = Op.is_annotation(op) || Op.is_type(op)
+        if !emitted_names && (is_ann_or_type || op == Op.MODULE_PROCESSED) {
+            emitted_names = true
+            for n in names {
+                out.push(n.opcode, n.args)?
+            }
+        }
+        if !emitted_annotations && is_ann_or_type {
+            emitted_annotations = true
+            for a in annotations {
+                out.push(a.opcode, a.args)?
+            }
+        }
+        if op == Op.VARIABLE || skip.contains(inst.at) {
+            continue
+        }
+        if w.len() >= 2 && virtual_ids.contains(w[1]) {
+            if op == Op.NAME {
+                continue
+            }
+            if op == Op.DECORATE {
+                if w.len() >= 3 && w[2] == Decoration.RELAXED_PRECISION {
+                    continue
+                }
+                fail unsupported_err("decoration on a virtual block address")
+            }
+        }
+        out.copy_words(w)
+    }
+    if !emitted_names {
+        for n in names {
+            out.push(n.opcode, n.args)?
+        }
+    }
+    if !emitted_annotations {
+        for a in annotations {
+            out.push(a.opcode, a.args)?
+        }
+    }
+    for d in declarations {
+        out.push(d.opcode, d.args)?
+    }
+    for g in globals {
+        out.copy_words(g)
+    }
+    out.copy_words(body[HEADER_WORDS..])
+    stream = out.finish()
+}

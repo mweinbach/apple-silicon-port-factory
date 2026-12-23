@@ -1,0 +1,124 @@
+/// Checked word-stream writer and SPIR-V literal string decoding helpers.
+namespace spirv_decode
+
+/// Checked builder for rewritten SPIR-V word streams.
+pub struct Writer {
+    priv words: Vec<u32>
+}
+
+/// Start a writer preserving the 5-word header from `header_words`.
+/// Fails with `TruncatedHeader` if fewer than 5 words are provided.
+pub fn Writer.new(header_words: [u32]) -> Writer fails { SpirvError } {
+    if header_words.len() < HEADER_WORDS {
+        fail .TruncatedHeader { got_bytes: header_words.len() * 4 }
+    }
+    let words: Vec<u32> = Vec.with_capacity(header_words.len())
+    for i in 0u64..HEADER_WORDS {
+        words.push(header_words[i])
+    }
+    Writer { words }
+}
+
+/// Return the current ID bound stored in header word 3.
+pub fn Writer.bound(w: Writer) -> u32 {
+    w.words[3]
+}
+
+/// Allocate the next fresh SPIR-V result ID, failing if `MAX_ID_BOUND` is reached.
+pub fn Writer.id(mut w: Writer) -> u32 fails { SpirvError } {
+    let id = w.words[3]
+    if id >= MAX_ID_BOUND {
+        fail .IdBoundExhausted
+    }
+    w.words[3] = id + 1
+    id
+}
+
+/// Append one SPIR-V instruction with `opcode` and `operands`.
+pub fn Writer.push(mut w: Writer, opcode: u32, operands: [u32]) fails { SpirvError } {
+    let total = operands.len() + 1
+    if total > std.u16.MAX.to_u64() {
+        fail .InstructionTooLong { opcode, word_count: total }
+    }
+    w.words.push(Op.word(total.to_u16(), opcode))
+    vec_u32_push_slice(mut w.words, operands)
+}
+
+/// Allocate a fresh result ID, emit `(opcode, ty, id, operands...)`, and return `id`.
+pub fn Writer.value(mut w: Writer, opcode: u32, ty: u32, operands: [u32]) -> u32 fails { SpirvError } {
+    let id = w.id()?
+    let total = operands.len() + 3
+    if total > std.u16.MAX.to_u64() {
+        fail .InstructionTooLong { opcode, word_count: total }
+    }
+    w.words.push(Op.word(total.to_u16(), opcode))
+    w.words.push(ty)
+    w.words.push(id)
+    vec_u32_push_slice(mut w.words, operands)
+    id
+}
+
+/// Copy raw instruction words directly into the writer.
+pub fn Writer.copy_words(mut w: Writer, inst: [u32]) {
+    vec_u32_push_slice(mut w.words, inst)
+}
+
+/// Consume the writer and return the assembled word stream.
+pub fn Writer.finish(move w: Writer) -> Vec<u32> {
+    w.words
+}
+
+/// Return the index of the first word after a NUL-terminated little-endian SPIR-V literal string.
+pub fn string_end(words: [u32]) -> u64 fails { SpirvError } {
+    for i in 0u64..words.len() {
+        let w = words[i]
+        if (w & 0xffu32) == 0
+            || ((w >> 8) & 0xffu32) == 0
+            || ((w >> 16) & 0xffu32) == 0
+            || ((w >> 24) & 0xffu32) == 0
+        {
+            return i + 1
+        }
+    }
+    fail .UnterminatedString
+}
+
+/// Decode a NUL-terminated little-endian UTF-8 SPIR-V literal string.
+pub fn decode_string(words: [u32]) -> str fails { SpirvError } {
+    let end = string_end(words)?
+    let buf = std.bytes.Bytes.with_capacity(end * 4)
+    let done = false
+    for i in 0u64..end {
+        if done {
+            break
+        }
+        let w = words[i]
+        let b0 = (w & 0xffu32).to_u8()
+        if b0 == 0 {
+            done = true
+        } else {
+            buf.push_byte(b0)
+            let b1 = ((w >> 8) & 0xffu32).to_u8()
+            if b1 == 0 {
+                done = true
+            } else {
+                buf.push_byte(b1)
+                let b2 = ((w >> 16) & 0xffu32).to_u8()
+                if b2 == 0 {
+                    done = true
+                } else {
+                    buf.push_byte(b2)
+                    let b3 = ((w >> 24) & 0xffu32).to_u8()
+                    if b3 == 0 {
+                        done = true
+                    } else {
+                        buf.push_byte(b3)
+                    }
+                }
+            }
+        }
+    }
+    try { std.bytes.Bytes.into_str(move buf)? } catch {
+        std.Malformed { .. } => fail .InvalidUtf8String
+    }
+}

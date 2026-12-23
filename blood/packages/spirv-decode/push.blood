@@ -1,0 +1,300 @@
+/// Lower 16-bit push-constant block fields (`StoragePushConstant16`) into 32-bit word loads
+/// plus shift/convert/bitcast extraction, preserving bytes, offsets, and push binding.
+namespace spirv_decode
+
+@derive(Copy)
+priv struct PushField {
+    ty: u32
+    scalar: u32
+    width: u32
+    lanes: u32
+    offset: u32
+}
+
+@derive(Copy)
+priv struct PushVec {
+    scalar: u32
+    lanes: u32
+}
+
+@derive(Copy)
+priv struct PushVar {
+    ptr: u32
+    id: u32
+}
+
+/// Lower narrow 16-bit push-constant loads in `stream`, appending diagnostic notes to `notes`.
+pub fn push_lower(mut stream: Vec<u32>, mut notes: Vec<str>) fails { SpirvError } {
+    check_framing(stream)?
+    let has_narrow = false
+    let probe = instructions(stream)
+    while probe.next() is .Some(inst) {
+        if inst.opcode == Op.CAPABILITY
+            && inst.words.len() == 2
+            && inst.words[1] == Capability.STORAGE_PUSH_CONSTANT_16
+        {
+            has_narrow = true
+            break
+        }
+    }
+    if !has_narrow {
+        return
+    }
+
+    let push_sc = StorageClass.PUSH_CONSTANT
+    let out = Writer.new(stream)?
+    let ints: Map<u32, u32> = Map.new()
+    let widths: Map<u32, u32> = Map.new()
+    let vectors: Map<u32, PushVec> = Map.new()
+    let ptrs: Map<u32, u32> = Map.new()
+    let structs: Map<u32, InstSpan> = Map.new()
+    let offsets: Map<u64, u32> = Map.new()
+    let indices: Map<u32, u32> = Map.new()
+    let caps: Set<u32> = Set.new()
+    let variables: Vec<PushVar> = []
+
+    let it = instructions(stream)
+    while it.next() is .Some(inst) {
+        let op = inst.opcode
+        let w = inst.words
+        if op == Op.CAPABILITY && w.len() == 2 {
+            let _ = caps.insert(w[1])
+        } else if op == Op.TYPE_INT && w.len() == 4 {
+            if w[3] == 0 {
+                ints.insert(w[2], w[1])
+            }
+            widths.insert(w[1], w[2])
+        } else if op == Op.TYPE_FLOAT && w.len() == 3 {
+            widths.insert(w[1], w[2])
+        } else if op == Op.TYPE_VECTOR && w.len() == 4 {
+            vectors.insert(w[1], PushVec { scalar: w[2], lanes: w[3] })
+        } else if op == Op.TYPE_POINTER && w.len() == 4 && w[2] == push_sc {
+            ptrs.insert(w[1], w[3])
+        } else if op == Op.TYPE_STRUCT && w.len() >= 2 {
+            structs.insert(w[1], InstSpan { start: inst.at + 2, len: w.len() - 2 })
+        } else if op == Op.MEMBER_DECORATE && w.len() == 5 && w[3] == Decoration.OFFSET {
+            offsets.insert(pack_u32_pair(w[1], w[2]), w[4])
+        } else if op == Op.CONSTANT && w.len() == 4 {
+            indices.insert(w[2], w[3])
+        } else if op == Op.VARIABLE && w.len() == 4 && w[3] == push_sc {
+            variables.push(PushVar { ptr: w[1], id: w[2] })
+        }
+    }
+
+    if variables.len() != 1 {
+        return
+    }
+    let var_ptr = variables[0].ptr
+    let block = variables[0].id
+    let .Some(ty) = map_get_u32(ptrs, var_ptr) else {
+        fail invalid_err("push constant pointer")
+    }
+    let .Some(span) = structs.get_view(ty) else {
+        fail invalid_err("push constant struct")
+    }
+    let fields: Vec<PushField> = []
+    let offsets_set: Set<u32> = Set.new()
+    let has_16 = false
+    for i in 0u64..span.len {
+        let ty_id = stream[span.start + i]
+        let scalar = ty_id
+        let lanes: u32 = 1
+        if vectors.get_view(ty_id) is .Some(pv) {
+            scalar = pv.scalar
+            lanes = pv.lanes
+        }
+        let .Some(bits) = map_get_u32(widths, scalar) else { return }
+        if bits != 16 && bits != 32 {
+            return
+        }
+        let width = bits / 8
+        let .Some(offset) = map_get_u64_u32(offsets, pack_u32_pair(ty, i.to_u32())) else {
+            fail invalid_err("missing push field offset")
+        }
+        if lanes < 1 || lanes > 4
+            || (offset % width) != 0
+            || checked_add_u32_opt(offset, width * lanes).is_none()
+        {
+            fail invalid_err("invalid narrow push field layout")
+        }
+        for k in 0u32..lanes {
+            let _ = offsets_set.insert((offset + k * width) & ~3u32)
+        }
+        if width == 2 {
+            has_16 = true
+        }
+        fields.push(PushField { ty: ty_id, scalar, width, lanes, offset })
+    }
+    if !has_16 {
+        return
+    }
+
+    let new_ints: Vec<[u32; 3]> = []
+    let req_bits: [u32; 2] = [16, 32]
+    for bits in req_bits {
+        if !ints.contains(bits) {
+            let id = out.id()?
+            ints.insert(bits, id)
+            new_ints.push([id, bits, 0])
+        }
+    }
+    let .Some(u16_ty) = map_get_u32(ints, 16) else { fail invalid_err("missing u16 type") }
+    let .Some(u32_ty) = map_get_u32(ints, 32) else { fail invalid_err("missing u32 type") }
+    let physical = out.id()?
+    let physical_ptr = out.id()?
+    let existing: Option<u32> = .None
+    let ptr_keys = ptrs.keys_view()
+    let ptr_vals = ptrs.values_view()
+    for i in 0u64..ptr_keys.len() {
+        if ptr_vals[i] == u32_ty {
+            let cand = ptr_keys[i]
+            existing = match existing {
+                .Some(prev) => .Some(if cand < prev { cand } else { prev })
+                .None => .Some(cand)
+            }
+        }
+    }
+    let word_ptr = match existing {
+        .Some(id) => id
+        .None => out.id()?
+    }
+    let shift = out.id()?
+
+    let sorted_offsets: Vec<u32> = offsets_set.items()
+    sorted_offsets.sort()
+    let keys: Map<u32, u32> = Map.new()
+    let key_ids: Vec<u32> = Vec.with_capacity(sorted_offsets.len())
+    for offset in sorted_offsets {
+        let kid = out.id()?
+        keys.insert(offset, kid)
+        key_ids.push(kid)
+    }
+
+    let access: Map<u32, PushField> = Map.new()
+    let it_ac = instructions(stream)
+    while it_ac.next() is .Some(inst) {
+        let op = inst.opcode
+        let w = inst.words
+        if (op == Op.ACCESS_CHAIN || op == Op.IN_BOUNDS_ACCESS_CHAIN) && w.len() == 5 {
+            if w[3] != block {
+                continue
+            }
+            let .Some(idx_u32) = map_get_u32(indices, w[4]) else {
+                fail invalid_err("narrow push member index")
+            }
+            let idx = idx_u32.to_u64()
+            if idx >= fields.len() {
+                fail invalid_err("narrow push member index")
+            }
+            let f = fields[idx]
+            if map_get_u32(ptrs, w[1]) != .Some(f.ty) {
+                fail invalid_err("narrow push pointer type")
+            }
+            access.insert(w[2], f)
+        }
+    }
+
+    let annotations = false
+    let declarations = false
+    if !caps.contains(Capability.INT16) {
+        out.push(Op.CAPABILITY, [Capability.INT16])?
+    }
+    let it2 = instructions(stream)
+    while it2.next() is .Some(inst) {
+        let op = inst.opcode
+        let w = inst.words
+        if !annotations && Op.is_type(op) {
+            annotations = true
+            out.push(Op.DECORATE, [physical, Decoration.BLOCK])?
+            for i in 0u64..sorted_offsets.len() {
+                out.push(
+                    Op.MEMBER_DECORATE,
+                    [physical, i.to_u32(), Decoration.OFFSET, sorted_offsets[i]],
+                )?
+            }
+        }
+        if !declarations && op == Op.FUNCTION {
+            declarations = true
+            for args in new_ints {
+                out.push(Op.TYPE_INT, args)?
+            }
+            let sargs: Vec<u32> = Vec.with_capacity(sorted_offsets.len() + 1)
+            sargs.push(physical)
+            for _ in 0u64..sorted_offsets.len() {
+                sargs.push(u32_ty)
+            }
+            out.push(Op.TYPE_STRUCT, sargs)?
+            out.push(Op.TYPE_POINTER, [physical_ptr, push_sc, physical])?
+            if existing.is_none() {
+                out.push(Op.TYPE_POINTER, [word_ptr, push_sc, u32_ty])?
+            }
+            out.push(Op.CONSTANT, [u32_ty, shift, 16])?
+            for i in 0u64..key_ids.len() {
+                out.push(Op.CONSTANT, [u32_ty, key_ids[i], i.to_u32()])?
+            }
+            out.push(Op.VARIABLE, [physical_ptr, block, push_sc])?
+        }
+        if op == Op.VARIABLE && w.len() == 4 && w[3] == push_sc && w[2] == block {
+            continue
+        }
+        if (op == Op.ACCESS_CHAIN || op == Op.IN_BOUNDS_ACCESS_CHAIN)
+            && w.len() >= 3
+            && access.contains(w[2])
+        {
+            continue
+        }
+        if op == Op.LOAD && w.len() >= 4 && access.contains(w[3]) {
+            let .Some(f) = access.get_view(w[3]) else { continue }
+            let ok_mask = w.len() == 4 || (w.len() == 5 && w[4] == 0)
+            if w[1] != f.ty || !ok_mask {
+                fail unsupported_err("narrow push load type or memory operands")
+            }
+            let args: Vec<u32> = Vec.with_capacity(f.lanes.to_u64() + 2)
+            args.push(w[1])
+            args.push(w[2])
+            for i in 0u32..f.lanes {
+                let offset = f.offset + i * f.width
+                let .Some(kid) = map_get_u32(keys, offset & ~3u32) else {
+                    fail invalid_err("missing push word offset")
+                }
+                let ptr = out.value(Op.ACCESS_CHAIN, word_ptr, [block, kid])?
+                let v = out.value(Op.LOAD, u32_ty, [ptr])?
+                let raw = if f.width == 2 {
+                    if (offset & 2) != 0 {
+                        v = out.value(Op.SHIFT_RIGHT_LOGICAL, u32_ty, [v, shift])?
+                    }
+                    v = out.value(Op.U_CONVERT, u16_ty, [v])?
+                    u16_ty
+                } else {
+                    u32_ty
+                }
+                if f.scalar != raw {
+                    v = out.value(Op.BITCAST, f.scalar, [v])?
+                }
+                args.push(v)
+            }
+            let emit_op = if f.lanes == 1 { Op.COPY_OBJECT } else { Op.COMPOSITE_CONSTRUCT }
+            out.push(emit_op, args)?
+            continue
+        }
+        if op == Op.NAME && w.len() >= 2 && access.contains(w[1]) {
+            continue
+        }
+        if declarations {
+            for j in 1u64..w.len() {
+                if w[j] == block || access.contains(w[j]) {
+                    fail unsupported_err("indirect or whole narrow push access")
+                }
+            }
+        }
+        out.copy_words(w)
+    }
+
+    for i in 0u64..fields.len() {
+        let f = fields[i]
+        notes.push(
+            "Push member $i at byte ${f.offset} uses ${f.lanes} lane(s) of ${f.width * 8} bits, loaded from the original words",
+        )
+    }
+    stream = out.finish()
+}

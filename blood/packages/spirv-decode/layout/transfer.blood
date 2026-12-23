@@ -1,0 +1,313 @@
+/// Virtual block address tracking and load/store/copy transfer rewriting for `layout_lower`.
+namespace spirv_decode
+
+priv fn place_root(root: u32, space: u32, view: LayoutView) -> LayoutPlace {
+    LayoutPlace { root, space, path: [], view, column: .None }
+}
+
+priv fn place_args(p: LayoutPlace, tail: [u32]) -> Vec<u32> {
+    let args: Vec<u32> = Vec.with_capacity(1 + p.path.len() + tail.len())
+    args.push(p.root)
+    vec_u32_push_slice(mut args, p.path)
+    vec_u32_push_slice(mut args, tail)
+    args
+}
+
+@derive(Copy)
+priv enum LayoutTransfer {
+    Load(u32)
+    Store(u32)
+}
+
+priv fn layout_logical_type(s: LayoutState, p: LayoutPlace) -> u32 fails { SpirvError } {
+    if p.column.is_none() {
+        return p.view.logical
+    }
+    match s.shapes.get_view(p.view.logical) {
+        .Some(sh) => {
+            if sh is .Matrix { col, .. } {
+                col
+            } else {
+                fail invalid_err("matrix column type")
+            }
+        }
+        .None => fail invalid_err("matrix column type")
+    }
+}
+
+priv fn layout_child(mut s: LayoutState, p: LayoutPlace, i: u32) -> LayoutPlace fails { SpirvError } {
+    let q = p.clone()
+    let child = p.view
+    let padded = false
+    let defer_column = false
+    let .Some(plan) = s.plans.get_view(p.view.physical) else {
+        fail invalid_err("missing block memory view")
+    }
+    match plan {
+        .Fields { fields } => {
+            let .Some(n_u32) = map_get_u32(s.constants, i) else {
+                fail invalid_err("nonconstant block member index")
+            }
+            let n = n_u32.to_u64()
+            if n >= fields.len() {
+                fail invalid_err("block member index out of range")
+            }
+            child = fields[n]
+            padded = false
+        }
+        .Elements { element, padded: is_pad, .. } => {
+            child = element
+            padded = is_pad
+        }
+        .Matrix { row_major, padded: is_pad, vector, scalar, .. } => {
+            if row_major {
+                if p.column.is_none() {
+                    defer_column = true
+                } else {
+                    child = scalar
+                    padded = is_pad
+                }
+            } else {
+                child = vector
+                padded = is_pad
+            }
+        }
+    }
+    if defer_column {
+        q.column = .Some(i)
+        return q
+    }
+    q.path.push(i)
+    if padded {
+        let zero_idx = layout_index(mut s, 0)?
+        q.path.push(zero_idx)
+    }
+    if q.column is .Some(col) {
+        q.column = .None
+        q.path.push(col)
+    }
+    q.view = child
+    q
+}
+
+priv fn layout_address(mut s: LayoutState, p: LayoutPlace) -> u32 fails { SpirvError } {
+    if p.column.is_some() {
+        fail unsupported_err("non-contiguous matrix column pointer")
+    }
+    if p.path.is_empty() {
+        return p.root
+    }
+    let ptr = layout_pointer(mut s, p.space, p.view.physical)?
+    let args = place_args(p, [])
+    s.body.value(Op.ACCESS_CHAIN, ptr, args)?
+}
+
+@derive(Copy)
+priv struct StoredMatrixInfo {
+    vector: LayoutView
+    padded: bool
+    row_major: bool
+}
+
+priv fn layout_transfer(
+    mut s: LayoutState,
+    p: LayoutPlace,
+    op_in: LayoutTransfer,
+) fails { SpirvError } {
+    if layout_view_plain(p.view) {
+        let ptr = layout_address(mut s, p)?
+        match op_in {
+            .Load(id) => s.body.push(Op.LOAD, [p.view.logical, id, ptr])?
+            .Store(value) => s.body.push(Op.STORE, [ptr, value])?
+        }
+        return
+    }
+    let ty: u32 = 0
+    let n: u32 = 0
+    let stored: Option<StoredMatrixInfo> = .None
+    let is_col = p.column.is_some()
+    let .Some(plan) = s.plans.get_view(p.view.physical) else {
+        fail invalid_err("missing block memory view")
+    }
+    match plan {
+        .Fields { fields } => {
+            ty = p.view.logical
+            n = fields.len().to_u32()
+        }
+        .Elements { count, .. } => {
+            let .Some(cnt) = count else {
+                fail invalid_err("whole runtime array transfer")
+            }
+            ty = p.view.logical
+            n = cnt
+        }
+        .Matrix { row_major, padded, memory_matrix, vector, columns, rows, .. } => {
+            if is_col {
+                ty = layout_logical_type(s, p)?
+                n = rows
+            } else {
+                ty = memory_matrix
+                n = if row_major { rows } else { columns }
+                stored = .Some(StoredMatrixInfo { vector, padded, row_major })
+            }
+        }
+    }
+    if n == 0 || n > std.u16.MAX.to_u32() - 3 {
+        fail unsupported_err("oversized whole block transfer")
+    }
+    let transpose = match stored {
+        .Some(info) => info.row_major
+        .None => false
+    }
+    let op = match op_in {
+        .Store(value) => {
+            if transpose {
+                LayoutTransfer.Store(s.body.value(Op.TRANSPOSE, ty, [value])?)
+            } else {
+                LayoutTransfer.Store(value)
+            }
+        }
+        .Load(id) => LayoutTransfer.Load(id)
+    }
+    let parts: Vec<u32> = []
+    if op is .Load(id) {
+        parts.push(ty)
+        parts.push(if transpose { s.body.id()? } else { id })
+    }
+    for i in 0u32..n {
+        let index = layout_index(mut s, i)?
+        let q = match stored {
+            .Some(info) => {
+                let next_q = p.clone()
+                next_q.view = info.vector
+                next_q.path.push(index)
+                if info.padded {
+                    next_q.path.push(layout_index(mut s, 0)?)
+                }
+                next_q
+            }
+            .None => layout_child(mut s, p, index)?
+        }
+        match op {
+            .Load(_) => {
+                let value = s.body.id()?
+                layout_transfer(mut s, q, LayoutTransfer.Load(value))?
+                parts.push(value)
+            }
+            .Store(value) => {
+                let logical = layout_logical_type(s, q)?
+                let part = s.body.value(Op.COMPOSITE_EXTRACT, logical, [value, i])?
+                layout_transfer(mut s, q, LayoutTransfer.Store(part))?
+            }
+        }
+    }
+    if op is .Load(id) {
+        s.body.push(Op.COMPOSITE_CONSTRUCT, parts)?
+        if transpose {
+            s.body.push(Op.TRANSPOSE, [p.view.logical, id, parts[1]])?
+        }
+    }
+}
+
+priv fn layout_instruction(
+    mut s: LayoutState,
+    op: u32,
+    w: [u32],
+    mut paths: Map<u32, LayoutPlace>,
+    mut virtual_ids: Set<u32>,
+) fails { SpirvError } {
+    let unsup_msg = "unsupported use of a remapped block address"
+    if (op == Op.ACCESS_CHAIN || op == Op.IN_BOUNDS_ACCESS_CHAIN)
+        && w.len() >= 4
+        && paths.contains(w[3])
+    {
+        let ty = w[1]
+        let id = w[2]
+        let .Some(p0) = paths.get_view(w[3]) else { return }
+        let p = p0.to_owned()
+        let indices = w[4..]
+        for j in 0u64..indices.len() {
+            p = layout_child(mut s, p, indices[j])?
+            if layout_view_plain(p.view) {
+                let tail = place_args(p, indices[j + 1..])
+                let args: Vec<u32> = Vec.with_capacity(tail.len() + 2)
+                args.push(ty)
+                args.push(id)
+                vec_u32_push_slice(mut args, tail)
+                s.body.push(Op.ACCESS_CHAIN, args)?
+                return
+            }
+        }
+        paths.insert(id, p)
+        let _ = virtual_ids.insert(id)
+        return
+    }
+    if op == Op.COPY_OBJECT && w.len() == 4 && paths.contains(w[3]) {
+        let .Some(p0) = paths.get_view(w[3]) else { return }
+        let cloned = p0.to_owned()
+        paths.insert(w[2], cloned)
+        let _ = virtual_ids.insert(w[2])
+        return
+    }
+    if op == Op.LOAD && w.len() >= 4 && paths.contains(w[3]) {
+        let .Some(p0) = paths.get_view(w[3]) else { return }
+        let p = p0.to_owned()
+        if layout_logical_type(s, p)? != w[1] {
+            fail invalid_err("block load result type")
+        }
+        layout_transfer(mut s, p, LayoutTransfer.Load(w[2]))?
+        return
+    }
+    if op == Op.STORE && w.len() >= 3 && paths.contains(w[1]) {
+        let .Some(p0) = paths.get_view(w[1]) else { return }
+        let p = p0.to_owned()
+        layout_transfer(mut s, p, LayoutTransfer.Store(w[2]))?
+        return
+    }
+    if op == Op.ARRAY_LENGTH && w.len() == 5 && paths.contains(w[3]) {
+        let .Some(p0) = paths.get_view(w[3]) else { return }
+        let p = p0.to_owned()
+        let ptr = layout_address(mut s, p)?
+        s.body.push(Op.ARRAY_LENGTH, [w[1], w[2], ptr, w[4]])?
+        return
+    }
+    if op == Op.COPY_MEMORY && w.len() >= 3 && (paths.contains(w[1]) || paths.contains(w[2])) {
+        let dst = w[1]
+        let src = w[2]
+        let dst_p: Option<LayoutPlace> = match paths.get_view(dst) {
+            .Some(p) => .Some(p.to_owned())
+            .None => .None
+        }
+        let src_p: Option<LayoutPlace> = match paths.get_view(src) {
+            .Some(p) => .Some(p.to_owned())
+            .None => .None
+        }
+        let ty = match dst_p {
+            .Some(dp) => layout_logical_type(s, dp)?
+            .None => {
+                match src_p {
+                    .Some(sp) => layout_logical_type(s, sp)?
+                    .None => fail unsupported_err(unsup_msg)
+                }
+            }
+        }
+        let value = s.body.id()?
+        match src_p {
+            .Some(sp) => layout_transfer(mut s, sp, LayoutTransfer.Load(value))?
+            .None => s.body.push(Op.LOAD, [ty, value, src])?
+        }
+        match dst_p {
+            .Some(dp) => layout_transfer(mut s, dp, LayoutTransfer.Store(value))?
+            .None => s.body.push(Op.STORE, [dst, value])?
+        }
+        return
+    }
+    if op == Op.FUNCTION_CALL && w.len() >= 4 {
+        for i in 4u64..w.len() {
+            if paths.contains(w[i]) {
+                fail unsupported_err(unsup_msg)
+            }
+        }
+    }
+    s.body.copy_words(w)
+}
