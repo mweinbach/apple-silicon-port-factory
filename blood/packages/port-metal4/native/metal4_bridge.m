@@ -655,6 +655,7 @@ aspf_mtl_t aspf_mtl_residency_new(aspf_mtl_t dev_h, uint32_t initial_cap, const 
     }
     @autoreleasepool {
         MTLResidencySetDescriptor *desc = nil;
+        NSString *ns_label = nil;
         NSError *ns_err = nil;
         id<MTLResidencySet> set = nil;
         aspf_mtl_t out_h = 0;
@@ -664,7 +665,10 @@ aspf_mtl_t aspf_mtl_residency_new(aspf_mtl_t dev_h, uint32_t initial_cap, const 
                 aspf_write_err_cstr(err, err_cap, "MTLResidencySetDescriptor allocation failed");
             } else {
                 desc.initialCapacity = (NSUInteger)initial_cap;
-                desc.label = aspf_nsstr_opt(label);
+                ns_label = aspf_nsstr_opt(label);
+                if (ns_label != nil) {
+                    desc.label = ns_label;
+                }
                 set = [dev newResidencySetWithDescriptor:desc error:&ns_err];
                 if (set == nil) {
                     aspf_write_err_ns(err, err_cap, ns_err, "newResidencySetWithDescriptor failed");
@@ -1184,6 +1188,7 @@ aspf_mtl_t aspf_mtl4_compiler_new_with_serializer(
         }
         @autoreleasepool {
             MTL4CompilerDescriptor *desc = nil;
+            NSString *ns_label = nil;
             NSError *ns_err = nil;
             id<MTL4Compiler> compiler = nil;
             @try {
@@ -1191,7 +1196,10 @@ aspf_mtl_t aspf_mtl4_compiler_new_with_serializer(
                 if (desc == nil) {
                     aspf_write_err_cstr(err, err_cap, "MTL4CompilerDescriptor allocation failed");
                 } else {
-                    desc.label = aspf_nsstr_opt(label);
+                    ns_label = aspf_nsstr_opt(label);
+                    if (ns_label != nil) {
+                        desc.label = ns_label;
+                    }
                     if (serializer_opt != 0) {
                         desc.pipelineDataSetSerializer = (id<MTL4PipelineDataSetSerializer>)aspf_unwrap(serializer_opt);
                     }
@@ -2137,6 +2145,7 @@ aspf_mtl_t aspf_mtl4_arg_table_new_v2(
         }
         @autoreleasepool {
             MTL4ArgumentTableDescriptor *desc = nil;
+            NSString *ns_label = nil;
             NSError *ns_err = nil;
             id<MTL4ArgumentTable> tbl = nil;
             @try {
@@ -2149,7 +2158,10 @@ aspf_mtl_t aspf_mtl4_arg_table_new_v2(
                     desc.maxSamplerStateBindCount = (NSUInteger)max_smps;
                     desc.initializeBindings = init_bindings != 0;
                     desc.supportAttributeStrides = support_attr_strides != 0;
-                    desc.label = aspf_nsstr_opt(label);
+                    ns_label = aspf_nsstr_opt(label);
+                    if (ns_label != nil) {
+                        desc.label = ns_label;
+                    }
                     tbl = [dev newArgumentTableWithDescriptor:desc error:&ns_err];
                     if (tbl == nil) {
                         aspf_write_err_ns(err, err_cap, ns_err, "newArgumentTableWithDescriptor failed");
@@ -2212,7 +2224,10 @@ static void aspf_apply_pipeline_options(MTL4PipelineDescriptor *desc, id<MTLDevi
         popts.shaderReflection = MTL4ShaderReflectionNone;
         desc.options = popts;
     }
-    desc.label = aspf_nsstr_opt(label);
+    NSString *ns_label = aspf_nsstr_opt(label);
+    if (ns_label != nil) {
+        desc.label = ns_label;
+    }
 }
 
 API_AVAILABLE(macos(26.0), ios(26.0))
@@ -3646,6 +3661,7 @@ aspf_mtl_t aspf_mtl_tex_view_pool_new(
         }
         @autoreleasepool {
             MTLResourceViewPoolDescriptor *desc = nil;
+            NSString *ns_label = nil;
             NSError *ns_err = nil;
             id<MTLTextureViewPool> pool = nil;
             @try {
@@ -3654,7 +3670,10 @@ aspf_mtl_t aspf_mtl_tex_view_pool_new(
                     aspf_write_err_cstr(err, err_cap, "MTLResourceViewPoolDescriptor allocation failed");
                 } else {
                     desc.resourceViewCount = (NSUInteger)view_count;
-                    desc.label = aspf_nsstr_opt(label);
+                    ns_label = aspf_nsstr_opt(label);
+                    if (ns_label != nil) {
+                        desc.label = ns_label;
+                    }
                     pool = [dev newTextureViewPoolWithDescriptor:desc error:&ns_err];
                     if (pool == nil) {
                         aspf_write_err_ns(err, err_cap, ns_err, "newTextureViewPoolWithDescriptor failed");
@@ -3807,6 +3826,7 @@ aspf_mtl_t aspf_mtl_depth_stencil_new(aspf_mtl_t dev_h, const aspf_mtl_depth_ste
         MTLDepthStencilDescriptor *dsd = nil;
         MTLStencilDescriptor *fs = nil;
         MTLStencilDescriptor *bs = nil;
+        NSString *ns_label = nil;
         id<MTLDepthStencilState> state = nil;
         BOOL ready = YES;
         @try {
@@ -3837,7 +3857,10 @@ aspf_mtl_t aspf_mtl_depth_stencil_new(aspf_mtl_t dev_h, const aspf_mtl_depth_ste
                 }
             }
             if (ready) {
-                dsd.label = aspf_nsstr_opt(label);
+                ns_label = aspf_nsstr_opt(label);
+                if (ns_label != nil) {
+                    dsd.label = ns_label;
+                }
                 state = [dev newDepthStencilStateWithDescriptor:dsd];
             }
         } @catch (NSException *ex) {
@@ -3866,6 +3889,7 @@ aspf_mtl_t aspf_mtl_sampler_new_v2(
     }
     @autoreleasepool {
         MTLSamplerDescriptor *sd = nil;
+        NSString *ns_label = nil;
         id<MTLSamplerState> smp = nil;
         BOOL ready = YES;
         @try {
@@ -3890,7 +3914,10 @@ aspf_mtl_t aspf_mtl_sampler_new_v2(
                 sd.lodMaxClamp = desc->lod_max_clamp;
                 sd.normalizedCoordinates = desc->normalized_coords != 0;
                 sd.supportArgumentBuffers = desc->support_arg_buffers != 0;
-                sd.label = aspf_nsstr_opt(label);
+                ns_label = aspf_nsstr_opt(label);
+                if (ns_label != nil) {
+                    sd.label = ns_label;
+                }
                 if (desc->reduction_mode != 0) {
                     if (@available(macOS 26.0, iOS 26.0, *)) {
                         if ([sd respondsToSelector:@selector(setReductionMode:)]) {
@@ -3953,6 +3980,7 @@ aspf_mtl_t aspf_mtl4_queue_new_labeled(aspf_mtl_t dev_h, const char *label, char
         }
         @autoreleasepool {
             MTL4CommandQueueDescriptor *desc = nil;
+            NSString *ns_label = nil;
             NSError *ns_err = nil;
             id<MTL4CommandQueue> q = nil;
             @try {
@@ -3960,7 +3988,10 @@ aspf_mtl_t aspf_mtl4_queue_new_labeled(aspf_mtl_t dev_h, const char *label, char
                 if (desc == nil) {
                     aspf_write_err_cstr(err, err_cap, "MTL4CommandQueueDescriptor allocation failed");
                 } else {
-                    desc.label = aspf_nsstr_opt(label);
+                    ns_label = aspf_nsstr_opt(label);
+                    if (ns_label != nil) {
+                        desc.label = ns_label;
+                    }
                     q = [dev newMTL4CommandQueueWithDescriptor:desc error:&ns_err];
                     if (q == nil) {
                         aspf_write_err_ns(err, err_cap, ns_err, "newMTL4CommandQueueWithDescriptor failed");

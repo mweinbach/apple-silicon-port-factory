@@ -849,3 +849,14 @@ test "recipe writer deduplicates persists blobs discovers and registers hooks" {
         assert metal_core.recipes.ledger_key(d, "ir30") == d
     }
 }
+
+test "global_writer does not deadlock when manifest env vars are unset" {
+    provide { port_guest_mem.GuestMemSys, std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.unset(pso_manifest.ENV_PSO_MANIFEST)
+        std.sys.Env.Test.unset(pso_manifest.ENV_PSO_MANIFEST_LEGACY)
+        metal_core.recipes.reset_scoped_manifests()
+        assert metal_core.recipes.global_writer().is_none()
+        // Cached second call also returns cleanly without relocking recursively.
+        assert metal_core.recipes.global_writer().is_none()
+    }
+}

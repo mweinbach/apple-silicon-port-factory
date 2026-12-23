@@ -843,14 +843,36 @@ test "v2 heap depth stencil view pool sampler render pass depth and compute blit
             assert r2 != 0
         }
 
-        // DepthStencilState
+        // DepthStencilState (including empty label — MTLDepthStencilDescriptor asserts non-nil label)
         let dsd = DepthStencilDesc.depth_only(COMPARE_LESS_EQUAL, true)
         dsd.has_front_stencil = 1
         dsd.front.depth_stencil_pass_op = STENCIL_OP_REPLACE
         let dss = DepthStencilState.new(dev, dsd, "v2-dss")?
         defer release(dss.handle())
+        let dss_empty = DepthStencilState.new(dev, DepthStencilDesc.depth_only(COMPARE_ALWAYS, false), "")?
+        defer release(dss_empty.handle())
         let bad_dsd = DepthStencilDesc.depth_only(99, false)
         assert (try DepthStencilState.new(dev, bad_dsd, "")).is_err()
+
+        // Empty labels on other descriptor-backed creators do not pass nil to setLabel:
+        let smp_empty = SamplerState.new_v2(dev, SamplerDescV2.linear_clamp(), "")?
+        release(smp_empty.handle())
+        let res_empty = ResidencySet.new(dev, 4, "")?
+        release(res_empty.handle())
+        let q_empty = CommandQueue.new_labeled(dev, "")?
+        release(q_empty.handle())
+        let comp_empty = Compiler.new_with_serializer(dev, PipelineSerializer.null(), "")?
+        release(comp_empty.handle())
+        let atbl_empty = ArgumentTable.new_v2(
+            dev, 1, 0, 0,
+            ArgumentTableFlags { init_bindings: true, support_attr_strides: false },
+            "",
+        )?
+        release(atbl_empty.handle())
+        if dev.supports_tex_view_pool() {
+            let vp_empty = TextureViewPool.new(dev, 2, "")?
+            release(vp_empty.handle())
+        }
 
         // Sampler v2
         let sd2 = SamplerDescV2.linear_clamp()

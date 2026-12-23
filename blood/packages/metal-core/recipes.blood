@@ -809,13 +809,28 @@ pub fn RecipeWriter.record_vulkan(
 pub fn global_writer() -> Option<RecipeWriter> needs { port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } {
     let .Ok(g) = try recipes_globals() else { return .None }
     defer Shared.release_mutex(move g)
-    Shared.with_mutex(g) { mut inn =>
-        if !inn.writer_initialized {
-            inn.writer = RecipeWriter.from_env()
-            inn.writer_initialized = true
-        }
-        inn.writer
+    let (already_init, cached): (bool, Option<RecipeWriter>) = Shared.with_mutex(g) { mut inn =>
+        (inn.writer_initialized, inn.writer)
     }
+    if already_init {
+        return cached
+    }
+    // Initialize outside `SLOT_RECIPES` so `effective_pso_manifest_env()` cannot re-lock it
+    // when both manifest env vars are unset, and no filesystem I/O runs while holding the mutex.
+    let candidate = RecipeWriter.from_env()
+    let (winner, loser): (Option<RecipeWriter>, Option<RecipeWriter>) = Shared.with_mutex(g) { mut inn =>
+        if inn.writer_initialized {
+            (inn.writer, candidate)
+        } else {
+            inn.writer = candidate
+            inn.writer_initialized = true
+            (candidate, .None)
+        }
+    }
+    if loser is .Some(extra) {
+        extra.close()
+    }
+    winner
 }
 
 /// Called after a clean final `PipelineCache.flush` at process exit to advance
