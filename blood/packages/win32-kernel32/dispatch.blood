@@ -477,12 +477,17 @@ pub const EXP_GET_PROCESS_MITIGATION_POLICY: u32 = 437
 pub const EXP_QUIRK_IS_ENABLED: u32 = 438
 pub const EXP_WER_REGISTER_CUSTOM_METADATA: u32 = 439
 pub const EXP_WER_UNREGISTER_CUSTOM_METADATA: u32 = 440
+pub const EXP_GET_ACTIVE_PROCESSOR_COUNT: u32 = 441
+pub const EXP_GET_ACTIVE_PROCESSOR_GROUP_COUNT: u32 = 442
+pub const EXP_GET_MAXIMUM_PROCESSOR_COUNT: u32 = 443
+pub const EXP_GET_MAXIMUM_PROCESSOR_GROUP_COUNT: u32 = 444
+pub const EXP_GET_CURRENT_PROCESSOR_NUMBER_EX: u32 = 445
 
 /// Total number of distinct implemented `kernel32`/`kernelbase` exports.
-pub const KERNEL32_EXPORT_COUNT: u32 = 441
+pub const KERNEL32_EXPORT_COUNT: u32 = 446
 
 /// Canonical ordered export names indexed by export ID (`0..KERNEL32_EXPORT_COUNT`).
-pub const KERNEL32_EXPORT_NAMES: [str; 441] = [
+pub const KERNEL32_EXPORT_NAMES: [str; 446] = [
     "VirtualAlloc",
     "VirtualFree",
     "VirtualProtect",
@@ -924,6 +929,11 @@ pub const KERNEL32_EXPORT_NAMES: [str; 441] = [
     "QuirkIsEnabled",
     "WerRegisterCustomMetadata",
     "WerUnregisterCustomMetadata",
+    "GetActiveProcessorCount",
+    "GetActiveProcessorGroupCount",
+    "GetMaximumProcessorCount",
+    "GetMaximumProcessorGroupCount",
+    "GetCurrentProcessorNumberEx",
 ]
 
 /// Look up the numeric export ID for a `kernel32`/`kernelbase` symbol name.
@@ -1602,7 +1612,8 @@ pub fn dispatch_kernel32_by_id(
             port_guest_mem.fence(.SeqCst)
             .Return64(0)
         }
-        EXP_GET_CURRENT_PROCESSOR_NUMBER | EXP_RTL_CAPTURE_STACK_BACK_TRACE | EXP_FREE_LIBRARY_WHEN_CALLBACK_RETURNS | EXP_GET_LARGE_PAGE_MINIMUM => .Return64(0)
+        EXP_GET_CURRENT_PROCESSOR_NUMBER => ret32(get_current_processor_number())
+        EXP_RTL_CAPTURE_STACK_BACK_TRACE | EXP_FREE_LIBRARY_WHEN_CALLBACK_RETURNS | EXP_GET_LARGE_PAGE_MINIMUM => .Return64(0)
         EXP_RTL_UNWIND => rtl_unwind_ex(mut nt, args.arg(0), args.arg(1), args.arg(2), args.arg(3), 0, 0)
         EXP_FIND_FIRST_FILE_A => .Return64(find_first_file_a(mut state, nt, args.arg(0), args.arg(1)))
         EXP_FIND_FIRST_FILE_W => .Return64(find_first_file_w(mut state, nt, args.arg(0), args.arg(1)))
@@ -1884,7 +1895,7 @@ pub fn dispatch_kernel32_by_id(
         EXP_GET_THREAD_CONTEXT => ret32(get_thread_context(args.arg(0), args.arg(1)))
         EXP_GET_WINDOWS_DIRECTORY_A => ret32(get_windows_directory_a(args.arg(0), args.u32(1)))
         EXP_GET_WINDOWS_DIRECTORY_W => ret32(get_windows_directory_w(args.arg(0), args.u32(1)))
-        EXP_QUEUE_USER_APC => ret32(queue_user_apc(args.arg(0), args.arg(1)))
+        EXP_QUEUE_USER_APC => ret32(queue_user_apc(mut state, args.arg(0), args.arg(1), args.arg(2)))
         EXP_REOPEN_FILE => .Return64(reopen_file(
             mut state, mut nt, args.arg(0), args.u32(1), args.u32(2), args.u32(3),
         ))
@@ -1925,6 +1936,18 @@ pub fn dispatch_kernel32_by_id(
         ))
         EXP_QUIRK_IS_ENABLED => ret32(quirk_is_enabled(args.arg(1)))
         EXP_WER_REGISTER_CUSTOM_METADATA | EXP_WER_UNREGISTER_CUSTOM_METADATA => ret32(wer_metadata_unimpl())
+        EXP_GET_ACTIVE_PROCESSOR_COUNT => ret32(get_active_processor_count(
+            nt, (args.u32(0) & 0xFFFFu32).to_u16(),
+        ))
+        EXP_GET_ACTIVE_PROCESSOR_GROUP_COUNT => ret32(get_active_processor_group_count().to_u32())
+        EXP_GET_MAXIMUM_PROCESSOR_COUNT => ret32(get_maximum_processor_count(
+            nt, (args.u32(0) & 0xFFFFu32).to_u16(),
+        ))
+        EXP_GET_MAXIMUM_PROCESSOR_GROUP_COUNT => ret32(get_maximum_processor_group_count().to_u32())
+        EXP_GET_CURRENT_PROCESSOR_NUMBER_EX => {
+            get_current_processor_number_ex(args.arg(0))
+            .Return64(0)
+        }
         _ => .Unimplemented
     }
 }

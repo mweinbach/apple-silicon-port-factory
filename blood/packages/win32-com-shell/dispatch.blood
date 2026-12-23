@@ -253,9 +253,12 @@ pub const EXP_GET_FILE_VERSION_INFO_SIZE_EX_A: u32 = 107
 pub const EXP_GET_FILE_VERSION_INFO_SIZE_EX_W: u32 = 108
 pub const EXP_GET_FILE_VERSION_INFO_EX_A: u32 = 109
 pub const EXP_GET_FILE_VERSION_INFO_EX_W: u32 = 110
+pub const EXP_CO_REGISTER_CLASS_OBJECT: u32 = 111
+pub const EXP_CO_REVOKE_CLASS_OBJECT: u32 = 112
+pub const EXP_CO_GET_CLASS_OBJECT: u32 = 113
 
-pub const OLE32_EXPORT_COUNT: u32 = 24
-pub const COMBASE_EXPORT_COUNT: u32 = 17
+pub const OLE32_EXPORT_COUNT: u32 = 27
+pub const COMBASE_EXPORT_COUNT: u32 = 20
 pub const OLEAUT32_EXPORT_COUNT: u32 = 15
 pub const SHELL32_EXPORT_COUNT: u32 = 31
 pub const SHLWAPI_EXPORT_COUNT: u32 = 24
@@ -264,13 +267,13 @@ pub const BCRYPTPRIMITIVES_EXPORT_COUNT: u32 = 1
 pub const VERSION_EXPORT_COUNT: u32 = 10
 pub const RPCRT4_EXPORT_COUNT: u32 = 3
 
-/// Number of unique dispatch IDs (`0..111`).
-pub const COM_SHELL_UNIQUE_EXPORT_COUNT: u32 = 111
-/// Total `(dll, symbol)` registrations across all 9 DLLs (`24+17+15+31+24+3+1+10+3 = 128`).
-pub const COM_SHELL_TOTAL_EXPORT_COUNT: u32 = 128
+/// Number of unique dispatch IDs (`0..114`).
+pub const COM_SHELL_UNIQUE_EXPORT_COUNT: u32 = 114
+/// Total `(dll, symbol)` registrations across all 9 DLLs (`27+20+15+31+24+3+1+10+3 = 134`).
+pub const COM_SHELL_TOTAL_EXPORT_COUNT: u32 = 134
 
-/// Canonical unique export names indexed by `EXP_*` (`0..111`).
-pub const COM_SHELL_EXPORT_NAMES: [str; 111] = [
+/// Canonical unique export names indexed by `EXP_*` (`0..114`).
+pub const COM_SHELL_EXPORT_NAMES: [str; 114] = [
     "CoInitialize",
     "CoInitializeEx",
     "CoUninitialize",
@@ -382,10 +385,13 @@ pub const COM_SHELL_EXPORT_NAMES: [str; 111] = [
     "GetFileVersionInfoSizeExW",
     "GetFileVersionInfoExA",
     "GetFileVersionInfoExW",
+    "CoRegisterClassObject",
+    "CoRevokeClassObject",
+    "CoGetClassObject",
 ]
 
-/// The 17 `ole32.dll` export IDs also exported directly by `combase.dll` on Windows 10/11.
-pub const COMBASE_EXPORT_IDS: [u32; 17] = [
+/// The 20 `ole32.dll` export IDs also exported directly by `combase.dll` on Windows 10/11.
+pub const COMBASE_EXPORT_IDS: [u32; 20] = [
     EXP_CO_INITIALIZE_EX,
     EXP_CO_UNINITIALIZE,
     EXP_CO_TASK_MEM_ALLOC,
@@ -403,6 +409,9 @@ pub const COMBASE_EXPORT_IDS: [u32; 17] = [
     EXP_CO_SET_PROXY_BLANKET,
     EXP_CREATE_STREAM_ON_HGLOBAL,
     EXP_CO_GET_MALLOC,
+    EXP_CO_REGISTER_CLASS_OBJECT,
+    EXP_CO_REVOKE_CLASS_OBJECT,
+    EXP_CO_GET_CLASS_OBJECT,
 ]
 
 /// Return the primary DLL name owning unique export `id`, or `.None` if out of range.
@@ -420,6 +429,7 @@ pub fn primary_dll_for_id(id: u32) -> Option<str> {
     if id >= 72 && id <= 97 { return .Some(SHELL32_DLL) }
     if id >= 98 && id <= 106 { return .Some(OLE32_DLL) }
     if id >= 107 && id <= 110 { return .Some(VERSION_DLL) }
+    if id >= 111 && id <= 113 { return .Some(OLE32_DLL) }
     .None
 }
 
@@ -779,6 +789,15 @@ pub fn dispatch_com_shell_by_id(
         EXP_GET_FILE_VERSION_INFO_EX_W => .Return(get_file_version_info_ex_w(
             mut state, args.u32(0), args.arg(1), args.u32(2), args.u32(3), args.arg(4),
         ).cast_unsigned())
+        EXP_CO_REGISTER_CLASS_OBJECT => .Return(hresult_to_u32(co_register_class_object(
+            mut state, args.arg(0), args.arg(1), args.u32(2), args.u32(3), args.arg(4),
+        )))
+        EXP_CO_REVOKE_CLASS_OBJECT => .Return(hresult_to_u32(
+            co_revoke_class_object(mut state, args.u32(0)),
+        ))
+        EXP_CO_GET_CLASS_OBJECT => .Return(hresult_to_u32(co_get_class_object(
+            state, args.arg(0), args.u32(1), args.arg(2), args.arg(3), args.arg(4),
+        )))
 
         _ => .Unimplemented
     }

@@ -447,8 +447,9 @@ priv fn dispatch_dw_factory(
         5 | 6 | 13 | 14 => ret_hr(win32_abi_core.E_NOTIMPL)
         7 => not_impl_out(args.r9)
         9 | 12 => not_impl_out(args.stack_arg(2))
-        10 | 16 | 17 | 21 => not_impl_out(args.rdx)
+        10 | 16 | 17 => not_impl_out(args.rdx)
         11 | 20 => not_impl_out(args.r8)
+        21 => ret_hr(dw_factory_create_text_analyzer(mut st, args.rcx, args.rdx))
         15 => ret_hr(dw_factory_create_text_format(
             mut st,
             args.rcx,
@@ -535,7 +536,7 @@ priv fn dispatch_dw_font(
         10 => ret_u32(DWRITE_FONT_SIMULATIONS_NONE)
         11 => { dw_font_get_metrics(st, args.rcx, args.rdx); ret_u64(0) }
         12 => ret_hr(dw_font_has_character(st, args.rcx, low_u32(args.rdx), args.r8))
-        13 => not_impl_out(args.rdx)
+        13 => ret_hr(dw_font_create_font_face(mut st, args.rcx, args.rdx))
         _ => ret_hr(win32_abi_core.E_NOTIMPL)
     }
 }
@@ -633,6 +634,88 @@ priv fn dispatch_dw_text_layout(
         59 => ret_hr(dw_tl_get_line_metrics(st, args.rcx, args.rdx, low_u32(args.r8), args.r9))
         60 => ret_hr(dw_tl_get_metrics(st, args.rcx, args.rdx))
         63 => ret_hr(dw_tl_determine_min_width(st, args.rcx, args.rdx))
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_dw_font_face(
+    mut st: D2dState,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if com_resolve_kind(st, args.rcx, .DWriteFontFace).is_none() { return bad_this_result(slot, args) }
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    match slot {
+        3 => ret_u32(DWRITE_FONT_FACE_TYPE_TRUETYPE)
+        4 => {
+            if args.rdx != 0 { let _ = guest_wr_u32(args.rdx, 0u32) }
+            ret_hr(win32_abi_core.E_NOTIMPL)
+        }
+        5 => ret_u32(0u32)
+        6 => ret_u32(DWRITE_FONT_SIMULATIONS_NONE)
+        7 => ret_u32(win32_abi_core.FALSE.cast_unsigned())
+        8 => { dw_font_face_get_metrics(st, args.rcx, args.rdx); ret_u64(0) }
+        9 => ret_u32(65535u32)
+        11 => ret_hr(dw_font_face_get_glyph_indices(st, args.rcx, args.rdx, low_u32(args.r8), args.r9))
+        12 => {
+            guest_zero_out_ptr(args.r8)
+            if args.r9 != 0 { let _ = guest_wr_u32(args.r9, 0u32) }
+            guest_zero_out_ptr(args.arg(4))
+            let exists_va = args.arg(5)
+            if exists_va != 0 { let _ = guest_wr_i32(exists_va, win32_abi_core.FALSE) }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        13 => ret_u64(0)
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_dw_text_analyzer(
+    mut st: D2dState,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if com_resolve_kind(st, args.rcx, .DWriteTextAnalyzer).is_none() { return bad_this_result(slot, args) }
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    match slot {
+        // Slot 7: GetGlyphs (18 parameters).
+        7 => ret_hr(dw_ta_get_glyphs(
+            st,
+            args.rcx,
+            args.rdx,
+            low_u32(args.r8),
+            args.r9,
+            args.u32_arg(12),
+            args.arg(13),
+            args.arg(14),
+            args.arg(15),
+            args.arg(16),
+            args.arg(17),
+        ))
+        // Slot 8: GetGlyphPlacements (19 parameters).
+        8 => ret_hr(dw_ta_get_glyph_placements_common(
+            st,
+            args.rcx,
+            args.u32_arg(7),
+            args.arg(8),
+            args.f32_arg(9),
+            1.0f32,
+            false,
+            args.arg(17),
+            args.arg(18),
+        ))
+        // Slot 9: GetGdiCompatibleGlyphPlacements (22 parameters).
+        9 => ret_hr(dw_ta_get_glyph_placements_common(
+            st,
+            args.rcx,
+            args.u32_arg(7),
+            args.arg(8),
+            args.f32_arg(9),
+            args.f32_arg(10),
+            true,
+            args.arg(20),
+            args.arg(21),
+        ))
         _ => ret_hr(win32_abi_core.E_NOTIMPL)
     }
 }
@@ -900,7 +983,13 @@ pub fn dispatch_d2d(
     if id < METHOD_WIC_CLASS_FACTORY_BASE {
         return .Some(dispatch_wic_stream(mut st, id - METHOD_WIC_STREAM_BASE, args))
     }
-    .Some(dispatch_wic_class_factory(mut st, id - METHOD_WIC_CLASS_FACTORY_BASE, args))
+    if id < METHOD_DW_FONT_FACE_BASE {
+        return .Some(dispatch_wic_class_factory(mut st, id - METHOD_WIC_CLASS_FACTORY_BASE, args))
+    }
+    if id < METHOD_DW_TEXT_ANALYZER_BASE {
+        return .Some(dispatch_dw_font_face(mut st, id - METHOD_DW_FONT_FACE_BASE, args))
+    }
+    .Some(dispatch_dw_text_analyzer(mut st, id - METHOD_DW_TEXT_ANALYZER_BASE, args))
 }
 
 /// Dispatch `va` against a `win32_abi_core.Context`, writing `RAX` or `XMM0`.

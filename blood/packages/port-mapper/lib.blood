@@ -38,7 +38,15 @@ priv struct DfsFrame {
 priv enum ForwardStep {
     Resolved { va: u64 }
     NeedsModule { dll: str, key: win32_abi_core.ExportKey }
-    Missing { dll: str, key: win32_abi_core.ExportKey, is_wine_stub: bool }
+    Missing { dll: str, key: win32_abi_core.ExportKey }
+    WineStub {
+        mod_idx: u64
+        dll: str
+        key: win32_abi_core.ExportKey
+        stub_module: str
+        stub_key: win32_abi_core.ExportKey
+        syscall: bool
+    }
 }
 
 /// Deferred IAT patch re-tried after a forwarder dynamically loads an unloaded DLL.
@@ -60,6 +68,7 @@ priv enum BatchUndo {
     DataSym { target: u64, prev: Option<str> }
     GuestU64 { addr: u64, prev: u64 }
     IatCount { mod_idx: u64, prev: u64 }
+    WineStub { cache_key: str, va: u64 }
 }
 
 /// Saved batch watermark for rolling back a failed `load_exe` / `load_dll` /
@@ -99,6 +108,8 @@ pub struct ImageMapper {
     priv builtin_specs: Map<str, Vec<port_builtin_pe.ImageExport>>
     priv known_builtins: Set<str>
     priv image_syms: Map<str, ImageSymbols>
+    priv wine_stub_thunks: Map<str, u64>
+    priv wine_stub_meta: Map<u64, WineStubInfo>
     priv next_tls: u32
     priv next_trap_id: u64
     priv undo_depth: u32
@@ -144,6 +155,8 @@ pub fn ImageMapper.new(
         builtin_specs: Map.new()
         known_builtins: Set.new()
         image_syms: Map.new()
+        wine_stub_thunks: Map.new()
+        wine_stub_meta: Map.new()
         next_tls: 0u32
         next_trap_id: 1
         undo_depth: 0u32
@@ -205,6 +218,16 @@ pub fn ImageMapper.unresolved_imports(m: ImageMapper) -> view Vec<UnresolvedImpo
 }
 pub fn ImageMapper.thunk_table(m: ImageMapper) -> view port_builtin_pe.ThunkTable from { m } {
     m.state.thunk_table
+}
+
+/// Return canonical `WineStubInfo` (`module`, `key`, `syscall`) for a `WineStub` trap thunk VA.
+pub fn ImageMapper.wine_stub_info(m: ImageMapper, va: u64) -> Option<WineStubInfo> {
+    let .Some(info) = m.wine_stub_meta.get_view(va) else { return .None }
+    .Some(WineStubInfo {
+        module: info.module.clone()
+        key: info.key.clone()
+        syscall: info.syscall
+    })
 }
 
 /// Return the `ntdll.dll` `.mrdata` `Wow64PrepareForException` slot VA once
@@ -559,6 +582,8 @@ pub fn ImageMapper.unload_all(
     m.state.unloaded = true
     m.by_name.clear()
     m.by_base.clear()
+    m.wine_stub_thunks.clear()
+    m.wine_stub_meta.clear()
     m.next_tls = 0u32
     m.next_trap_id = 1
     m.undo_depth = 0u32
@@ -1673,6 +1698,71 @@ priv fn alloc_trap_thunk(
     va
 }
 
+priv fn wine_stub_cache_key(
+    mod_idx: u64,
+    stub_module: str,
+    stub_key: win32_abi_core.ExportKey,
+    syscall: bool,
+) -> str {
+    let kind_tag = match stub_key {
+        .Name(n) => "N:$n"
+        .Ordinal(o) => "O:$o"
+    }
+    let sc_tag = if syscall { "1" } else { "0" }
+    "$mod_idx/$sc_tag/$stub_module/$kind_tag"
+}
+
+priv fn cache_builtin_export_va(
+    mut m: ImageMapper,
+    mod_idx: u64,
+    key: win32_abi_core.ExportKey,
+    va: u64,
+) {
+    match key {
+        .Name(n) => {
+            if !m.state.modules[mod_idx].builtin_by_name.contains_str(n) {
+                m.state.modules[mod_idx].builtin_by_name.insert(n.clone(), va)
+                record_undo(mut m, .ByName { mod_idx, name: n.clone() })
+            }
+        }
+        .Ordinal(o) => {
+            if !m.state.modules[mod_idx].builtin_by_ordinal.contains(o) {
+                m.state.modules[mod_idx].builtin_by_ordinal.insert(o, va)
+                record_undo(mut m, .ByOrdinal { mod_idx, ordinal: o })
+            }
+        }
+    }
+}
+
+/// Return an existing cached `WineStub` trap thunk VA for `(mod_idx, stub_module, stub_key, syscall)`
+/// so named and ordinal lookups of the same stub share a single VA, or allocate and cache a new one.
+priv fn alloc_or_get_wine_stub_thunk(
+    mut m: ImageMapper,
+    mod_idx: u64,
+    importer: str,
+    dll: str,
+    key: win32_abi_core.ExportKey,
+    stub_module: str,
+    stub_key: win32_abi_core.ExportKey,
+    syscall: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { MapperError } {
+    let cache_key = wine_stub_cache_key(mod_idx, stub_module, stub_key, syscall)
+    if m.wine_stub_thunks.get_cloned_str(cache_key) is .Some(existing_va) {
+        cache_builtin_export_va(mut m, mod_idx, key, existing_va)
+        return existing_va
+    }
+    let va = alloc_trap_thunk(mut m, importer, dll, key, true)?
+    m.wine_stub_thunks.insert(cache_key.clone(), va)
+    m.wine_stub_meta.insert(va, WineStubInfo {
+        module: stub_module.clone()
+        key: stub_key.clone()
+        syscall
+    })
+    record_undo(mut m, .WineStub { cache_key, va })
+    cache_builtin_export_va(mut m, mod_idx, key, va)
+    va
+}
+
 /// Parse a PE forwarder string (`"OTHER.Func"` or `"OTHER.#12"`).
 priv fn parse_forwarder(fwd: str) -> Option<(str, win32_abi_core.ExportKey)> {
     let .Some((dll_v, sym_v)) = port_manifest.split_once_opt(fwd, ".") else { return .None }
@@ -1724,7 +1814,7 @@ priv fn resolve_export_step(
 
         if is_builtin {
             if m.state.modules[cur_idx].force_empty {
-                return .Missing { dll: mod_name, key: cur_key, is_wine_stub: false }
+                return .Missing { dll: mod_name, key: cur_key }
             }
             let direct: Option<u64> = match cur_key {
                 .Name(n) => m.state.modules[cur_idx].builtin_by_name.get_cloned_str(n)
@@ -1742,7 +1832,7 @@ priv fn resolve_export_step(
                     fail .ForwarderDepthExceeded { dll: mod_name, key: cur_key }
                 }
                 let .Some((next_dll, next_key)) = parse_forwarder(fwd) else {
-                    return .Missing { dll: mod_name, key: cur_key, is_wine_stub: false }
+                    return .Missing { dll: mod_name, key: cur_key }
                 }
                 let .Some(next_idx) = m.find_module_index(next_dll) else {
                     return .NeedsModule { dll: next_dll, key: next_key }
@@ -1779,21 +1869,28 @@ priv fn resolve_export_step(
                             }
                             return .Resolved { va: target }
                         }
-                        .WineStub { .. } => {
-                            return .Missing { dll: mod_name, key: cur_key, is_wine_stub: true }
+                        .WineStub { module: stub_module, key: stub_key, syscall } => {
+                            return .WineStub {
+                                mod_idx: cur_idx
+                                dll: mod_name
+                                key: cur_key
+                                stub_module: stub_module.clone()
+                                stub_key: stub_key.clone()
+                                syscall
+                            }
                         }
                         .Forward { .. } => {
-                            return .Missing { dll: mod_name, key: cur_key, is_wine_stub: false }
+                            return .Missing { dll: mod_name, key: cur_key }
                         }
                     }
                 }
                 .Err(.ForwardCycle) => fail .ForwarderCycle { dll: mod_name, key: cur_key }
                 .Err(.ForwardDepthExceeded) => fail .ForwarderDepthExceeded { dll: mod_name, key: cur_key }
                 .Err(.NativeAuthoritativeMissing) => {
-                    return .Missing { dll: mod_name, key: cur_key, is_wine_stub: false }
+                    return .Missing { dll: mod_name, key: cur_key }
                 }
                 .Err(.NotFound) => {
-                    return .Missing { dll: mod_name, key: cur_key, is_wine_stub: false }
+                    return .Missing { dll: mod_name, key: cur_key }
                 }
             }
         } else {
@@ -1808,7 +1905,7 @@ priv fn resolve_export_step(
                 }
             }
             let .Some(target) = move exp_opt else {
-                return .Missing { dll: mod_name, key: cur_key, is_wine_stub: false }
+                return .Missing { dll: mod_name, key: cur_key }
             }
             match move target {
                 .Rva(rva) => {
@@ -1820,7 +1917,7 @@ priv fn resolve_export_step(
                         fail .ForwarderDepthExceeded { dll: mod_name, key: cur_key }
                     }
                     let .Some((next_dll, next_key)) = parse_forwarder(fwd) else {
-                        return .Missing { dll: mod_name, key: cur_key, is_wine_stub: false }
+                        return .Missing { dll: mod_name, key: cur_key }
                     }
                     let .Some(next_idx) = m.find_module_index(next_dll) else {
                         return .NeedsModule { dll: next_dll, key: next_key }
@@ -1835,6 +1932,9 @@ priv fn resolve_export_step(
 }
 
 /// Resolve an export on an already-loaded module at `base` (does not load new DLLs).
+/// When `config.allow_wine_stubs` is enabled (or `!config.strict`), explicit
+/// `ExportTarget.WineStub` entries allocate and return a cached trap thunk VA
+/// (`is_wine_stub = true`); genuinely missing exports still return `.None`.
 pub fn ImageMapper.resolve_export(
     mut m: ImageMapper,
     base: u64,
@@ -1844,6 +1944,22 @@ pub fn ImageMapper.resolve_export(
     let .Some(idx) = m.by_base.get_cloned(base) else { return .None }
     match resolve_export_step(mut m, idx, key)? {
         .Resolved { va } => .Some(va)
+        .WineStub { mod_idx, dll, key: mkey, stub_module, stub_key, syscall } => {
+            if m.config.strict && !m.config.allow_wine_stubs {
+                return .None
+            }
+            let va = alloc_or_get_wine_stub_thunk(
+                mut m,
+                mod_idx,
+                "GetProcAddress",
+                dll,
+                mkey,
+                stub_module,
+                stub_key,
+                syscall,
+            )?
+            .Some(va)
+        }
         .NeedsModule { .. } | .Missing { .. } => .None
     }
 }
@@ -1972,6 +2088,10 @@ priv fn rollback_batch(
                 if mod_idx < m.state.modules.len() {
                     m.state.modules[mod_idx].iat_slots_patched = prev
                 }
+            }
+            .WineStub { cache_key, va } => {
+                let _ = m.wine_stub_thunks.remove(cache_key)
+                let _ = m.wine_stub_meta.remove(va)
             }
         }
     }
@@ -2343,10 +2463,24 @@ priv fn load_pe_batch(
                                 iat_rva
                             })
                         }
-                        .Missing { dll, key: mkey, is_wine_stub } => {
-                            let allow_trap = !m.config.strict
-                                || (is_wine_stub && m.config.allow_wine_stubs)
-                            if !allow_trap {
+                        .WineStub { mod_idx: w_mod, dll, key: mkey, stub_module, stub_key, syscall } => {
+                            if m.config.strict && !m.config.allow_wine_stubs {
+                                fail .UnresolvedImport { dll, key: mkey }
+                            }
+                            let trap_va = alloc_or_get_wine_stub_thunk(
+                                mut m,
+                                w_mod,
+                                importer,
+                                dll,
+                                mkey,
+                                stub_module,
+                                stub_key,
+                                syscall,
+                            )?
+                            patch_iat_slot(mut m, mod_idx, raw_dll, iat_rva, trap_va)?
+                        }
+                        .Missing { dll, key: mkey } => {
+                            if m.config.strict {
                                 fail .UnresolvedImport { dll, key: mkey }
                             }
                             let trap_va = alloc_trap_thunk(
@@ -2354,7 +2488,7 @@ priv fn load_pe_batch(
                                 importer,
                                 dll,
                                 mkey,
-                                is_wine_stub,
+                                false,
                             )?
                             patch_iat_slot(mut m, mod_idx, raw_dll, iat_rva, trap_va)?
                         }
@@ -2378,10 +2512,24 @@ priv fn load_pe_batch(
                     needed_forward_dlls.push((dll, fkey))
                     next_fwd_patches.push(fp.clone())
                 }
-                .Missing { dll, key: mkey, is_wine_stub } => {
-                    let allow_trap = !m.config.strict
-                        || (is_wine_stub && m.config.allow_wine_stubs)
-                    if !allow_trap {
+                .WineStub { mod_idx: w_mod, dll, key: mkey, stub_module, stub_key, syscall } => {
+                    if m.config.strict && !m.config.allow_wine_stubs {
+                        fail .UnresolvedImport { dll, key: mkey }
+                    }
+                    let trap_va = alloc_or_get_wine_stub_thunk(
+                        mut m,
+                        w_mod,
+                        fp.importer,
+                        dll,
+                        mkey,
+                        stub_module,
+                        stub_key,
+                        syscall,
+                    )?
+                    patch_iat_slot(mut m, fp.module_index, fp.raw_dll, fp.iat_rva, trap_va)?
+                }
+                .Missing { dll, key: mkey } => {
+                    if m.config.strict {
                         fail .UnresolvedImport { dll, key: mkey }
                     }
                     let trap_va = alloc_trap_thunk(
@@ -2389,7 +2537,7 @@ priv fn load_pe_batch(
                         fp.importer,
                         dll,
                         mkey,
-                        is_wine_stub,
+                        false,
                     )?
                     patch_iat_slot(mut m, fp.module_index, fp.raw_dll, fp.iat_rva, trap_va)?
                 }
@@ -2683,9 +2831,26 @@ pub fn ImageMapper.resolve_delay_import(
                         }
                     }
                 }
-                .Missing { dll, key: mkey, is_wine_stub } => {
-                    if !m.config.strict || (is_wine_stub && m.config.allow_wine_stubs) {
-                        resolved_va = alloc_trap_thunk(mut m, importer, dll, mkey, is_wine_stub)?
+                .WineStub { mod_idx: w_mod, dll, key: mkey, stub_module, stub_key, syscall } => {
+                    if !m.config.strict || m.config.allow_wine_stubs {
+                        resolved_va = alloc_or_get_wine_stub_thunk(
+                            mut m,
+                            w_mod,
+                            importer,
+                            dll,
+                            mkey,
+                            stub_module,
+                            stub_key,
+                            syscall,
+                        )?
+                        break
+                    } else {
+                        fail .UnresolvedImport { dll, key: mkey }
+                    }
+                }
+                .Missing { dll, key: mkey } => {
+                    if !m.config.strict {
+                        resolved_va = alloc_trap_thunk(mut m, importer, dll, mkey, false)?
                         break
                     } else {
                         fail .UnresolvedImport { dll, key: mkey }

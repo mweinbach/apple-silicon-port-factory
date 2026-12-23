@@ -36,6 +36,28 @@ pub const IID_IUNKNOWN: port_bytes.Guid = port_bytes.Guid {
     data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
 }
 
+/// Canonical `IID_IClassFactory` (`{00000001-0000-0000-C000-000000000046}`).
+pub const IID_ICLASS_FACTORY: port_bytes.Guid = port_bytes.Guid {
+    data1: 1
+    data2: 0
+    data3: 0
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+}
+
+/// Standard `CLSCTX_*` class-context flags (`wtypesbase.h`).
+pub const CLSCTX_INPROC_SERVER: u32 = 0x1
+pub const CLSCTX_INPROC_HANDLER: u32 = 0x2
+pub const CLSCTX_LOCAL_SERVER: u32 = 0x4
+pub const CLSCTX_REMOTE_SERVER: u32 = 0x10
+pub const CLSCTX_ALL: u32 = 0x17
+
+/// Standard `REGCLS_*` class-object registration flags (`combaseapi.h`).
+pub const REGCLS_SINGLEUSE: u32 = 0x0
+pub const REGCLS_MULTIPLEUSE: u32 = 0x1
+pub const REGCLS_MULTI_SEPARATE: u32 = 0x2
+pub const REGCLS_SUSPENDED: u32 = 0x4
+pub const REGCLS_SURROGATE: u32 = 0x8
+
 /// Character count (including trailing NUL) of `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`.
 pub const GUID_STRING_CCH: i32 = 39
 
@@ -63,6 +85,16 @@ pub enum ApartmentModel {
 pub struct ApartmentEntry {
     pub model: ApartmentModel
     pub refcount: u64
+}
+
+/// In-process COM class-object entry registered via `CoRegisterClassObject`.
+@derive(Copy, Eq, Show)
+pub struct ClassReg {
+    pub cookie: u32
+    pub clsid: port_bytes.Guid
+    pub unk_va: u64
+    pub clsctx: u32
+    pub flags: u32
 }
 
 /// Failure outcomes returned by `ComRegistry.create_instance`.
@@ -315,6 +347,185 @@ pub fn co_create_instance(
         return E_FAIL
     }
     if !guest_wr_u64(ppv, obj_va) {
+        return E_POINTER
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// In-process class-object registry (`CoRegisterClassObject` / `CoRevokeClassObject` /
+// `CoGetClassObject`)
+// ---------------------------------------------------------------------------
+
+priv fn class_cookie_in_use(state: ComShellState, cookie: u32) -> bool {
+    for i in 0u64..state.class_objects.len() {
+        if state.class_objects[i].cookie == cookie {
+            return true
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn alloc_class_cookie(mut state: ComShellState) -> Option<u32> {
+    let cand = if state.next_class_cookie == 0u32 { 1u32 } else { state.next_class_cookie }
+    let attempts = state.class_objects.len() + 2u64
+    let i: u64 = 0u64
+    while i < attempts {
+        if cand != 0u32 && !class_cookie_in_use(state, cand) {
+            let next = cand + 1u32
+            state.next_class_cookie = if next == 0u32 { 1u32 } else { next }
+            return .Some(cand)
+        }
+        cand += 1u32
+        i += 1u64
+    }
+    .None
+}
+
+/// Look up the first active (non-`REGCLS_SUSPENDED`) in-process class object `pUnk` VA
+/// registered for `clsid`. Embedding runners can use this outside `SLOT_COM` to invoke
+/// guest `IUnknown::QueryInterface` / `IClassFactory::CreateInstance`.
+pub fn lookup_class_object(state: ComShellState, clsid: port_bytes.Guid) -> Option<u64> {
+    if state.destroyed {
+        return .None
+    }
+    for i in 0u64..state.class_objects.len() {
+        let e = state.class_objects[i]
+        if e.clsid == clsid && (e.flags & REGCLS_SUSPENDED) == 0u32 {
+            return .Some(e.unk_va)
+        }
+    }
+    .None
+}
+
+/// Look up the first active (non-`REGCLS_SUSPENDED`) registered `ClassReg` matching
+/// `clsid` and overlapping `cls_context`.
+pub fn lookup_class_object_for_context(
+    state: ComShellState,
+    clsid: port_bytes.Guid,
+    cls_context: u32,
+) -> Option<ClassReg> {
+    if state.destroyed || cls_context == 0u32 {
+        return .None
+    }
+    for i in 0u64..state.class_objects.len() {
+        let e = state.class_objects[i]
+        if e.clsid == clsid
+            && (e.flags & REGCLS_SUSPENDED) == 0u32
+            && (e.clsctx & cls_context) != 0u32
+        {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+/// Remove and return the registered `ClassReg` for `dw_register`, if present.
+/// Embedding runners may call `entry.unk_va->Release()` after releasing `SLOT_COM`.
+pub fn revoke_class_object_entry(mut state: ComShellState, dw_register: u32) -> Option<ClassReg> {
+    if state.destroyed || dw_register == 0u32 {
+        return .None
+    }
+    for i in 0u64..state.class_objects.len() {
+        if state.class_objects[i].cookie == dw_register {
+            return (try state.class_objects.remove(i)).ok()
+        }
+    }
+    .None
+}
+
+/// `CoRegisterClassObject(rclsid, pUnk, dwClsContext, flags, lpdwRegister)`.
+///
+/// Validates pointers/apartment state, assigns a monotonic non-zero registration cookie,
+/// stores the entry in `state.class_objects`, and returns `S_OK`. Because `win32_com_shell`
+/// does not invoke guest COM callbacks directly, an embedding runner should invoke
+/// `pUnk->AddRef()` on `S_OK` (and `pUnk->Release()` upon revocation) after releasing `SLOT_COM`.
+pub fn co_register_class_object(
+    mut state: ComShellState,
+    rclsid: u64,
+    p_unk: u64,
+    dw_cls_context: u32,
+    flags: u32,
+    lpdw_register: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lpdw_register == 0 || !guest_wr_u32(lpdw_register, 0u32) {
+        return E_POINTER
+    }
+    let .Some(clsid) = guest_read_guid(rclsid) else {
+        return E_INVALIDARG
+    }
+    if p_unk == 0 || dw_cls_context == 0u32 {
+        return E_INVALIDARG
+    }
+    if state.destroyed || state.apartments.lookup(current_tid()).is_none() {
+        return CO_E_NOTINITIALIZED
+    }
+    let .Some(cookie) = alloc_class_cookie(mut state) else {
+        return E_OUTOFMEMORY
+    }
+    state.class_objects.push(ClassReg {
+        cookie
+        clsid
+        unk_va: p_unk
+        clsctx: dw_cls_context
+        flags
+    })
+    let _ = guest_wr_u32(lpdw_register, cookie)
+    S_OK
+}
+
+/// `CoRevokeClassObject(dwRegister)`.
+/// Removes the registered entry or returns `CO_E_OBJNOTREG` if `dwRegister` is unknown.
+pub fn co_revoke_class_object(
+    mut state: ComShellState,
+    dw_register: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || state.apartments.lookup(current_tid()).is_none() {
+        return CO_E_NOTINITIALIZED
+    }
+    match revoke_class_object_entry(mut state, dw_register) {
+        .Some(_) => S_OK
+        .None => CO_E_OBJNOTREG
+    }
+}
+
+/// `CoGetClassObject(rclsid, dwClsContext, pvReserved, riid, ppv)`.
+///
+/// Always zeroes `*ppv` when valid. Resolves active in-process entries registered via
+/// `CoRegisterClassObject` (returning `unk_va` for `IID_IUnknown` / `IID_ICLASS_FACTORY`,
+/// or `E_NOINTERFACE` for unqueried interfaces when invoked without a runner `QueryInterface`
+/// intercept), and returns `REGDB_E_CLASSNOTREG` when absent.
+pub fn co_get_class_object(
+    state: ComShellState,
+    rclsid: u64,
+    dw_cls_context: u32,
+    pv_reserved: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0 || !guest_wr_u64(ppv, 0) {
+        return E_POINTER
+    }
+    let .Some(clsid) = guest_read_guid(rclsid) else {
+        return E_INVALIDARG
+    }
+    let .Some(iid) = guest_read_guid(riid) else {
+        return E_INVALIDARG
+    }
+    if pv_reserved != 0 {
+        return E_INVALIDARG
+    }
+    if state.destroyed || state.apartments.lookup(current_tid()).is_none() {
+        return CO_E_NOTINITIALIZED
+    }
+    let .Some(entry) = lookup_class_object_for_context(state, clsid, dw_cls_context) else {
+        return REGDB_E_CLASSNOTREG
+    }
+    if iid != IID_IUNKNOWN && iid != IID_ICLASS_FACTORY {
+        return E_NOINTERFACE
+    }
+    if !guest_wr_u64(ppv, entry.unk_va) {
         return E_POINTER
     }
     S_OK

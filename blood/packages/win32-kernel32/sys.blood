@@ -273,6 +273,69 @@ priv fn active_proc_mask(ncpu: u32) -> u64 {
     if ncpu >= 64 { std.u64.MAX } else { (1u64 << ncpu) - 1u64 }
 }
 
+/// Default cache geometry matching `x86_cpu.CpuTopology.with_cores` so
+/// `GetLogicalProcessorInformationEx(RelationCache)` stays consistent with CPUID leaf 4.
+priv const DEFAULT_CACHE_ASSOCIATIVITY: u8 = 8
+priv const DEFAULT_CACHE_LINE_BYTES: u16 = 128
+priv const DEFAULT_L1D_BYTES: u32 = 64 * 1024
+priv const DEFAULT_L1I_BYTES: u32 = 128 * 1024
+priv const DEFAULT_L2_BYTES: u32 = 16 * 1024 * 1024
+priv const DEFAULT_L3_BYTES: u32 = 32 * 1024 * 1024
+
+/// `GetActiveProcessorCount(GroupNumber)`.
+/// Accepts group `0` or `ALL_PROCESSOR_GROUPS` (`0xFFFF`); other groups return `0`
+/// with `ERROR_INVALID_PARAMETER`.
+pub fn get_active_processor_count(
+    nt: win32_ntdll.NtdllState,
+    group_number: u16,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if group_number != 0u16 && group_number != ALL_PROCESSOR_GROUPS {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    clamped_ncpu(nt)
+}
+
+/// `GetActiveProcessorGroupCount()`. Reports a single active processor group (`1`).
+pub fn get_active_processor_group_count() -> u16 {
+    1u16
+}
+
+/// `GetMaximumProcessorCount(GroupNumber)`.
+/// Accepts group `0` or `ALL_PROCESSOR_GROUPS` (`0xFFFF`); other groups return `0`
+/// with `ERROR_INVALID_PARAMETER`.
+pub fn get_maximum_processor_count(
+    nt: win32_ntdll.NtdllState,
+    group_number: u16,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if group_number != 0u16 && group_number != ALL_PROCESSOR_GROUPS {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    clamped_ncpu(nt)
+}
+
+/// `GetMaximumProcessorGroupCount()`. Reports a single processor group (`1`).
+pub fn get_maximum_processor_group_count() -> u16 {
+    1u16
+}
+
+/// `GetCurrentProcessorNumber()`. Returns group-0 logical processor `0`.
+pub fn get_current_processor_number() -> u32 {
+    0
+}
+
+/// `GetCurrentProcessorNumberEx(ProcNumber)`.
+/// Writes a 4-byte `PROCESSOR_NUMBER { Group: 0, Number: 0, Reserved: 0 }`.
+pub fn get_current_processor_number_ex(
+    proc_number_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if proc_number_va == 0 { return }
+    let _ = guest_write_u16(proc_number_va, 0u16)
+    let _ = guest_write_u8(proc_number_va + 2, 0u8)
+    let _ = guest_write_u8(proc_number_va + 3, 0u8)
+}
+
 /// `GetSystemInfo(lpSystemInfo)`. Strictly unaligned-safe 48-byte Win64 `SYSTEM_INFO`.
 pub fn get_system_info(
     nt: win32_ntdll.NtdllState,
@@ -336,6 +399,30 @@ priv fn append_group_rel_record(
     out.push_bytes(rec)
 }
 
+priv fn append_cache_rel_record(
+    mut out: std.bytes.Bytes,
+    level: u8,
+    assoc: u8,
+    line_size: u16,
+    cache_size: u32,
+    cache_type: u32,
+    mask: u64,
+) {
+    let rec: [u8; 56] = [0u8; 56]
+    std.bytes.store_u32_le_slice(mut rec, 0, RELATION_CACHE)
+    std.bytes.store_u32_le_slice(mut rec, 4, LOGICAL_PROC_CACHE_RECORD_SIZE.to_u32())
+    // `CACHE_RELATIONSHIP`: Level(+8), Associativity(+9), LineSize(+10), CacheSize(+12),
+    // Type(+16), Reserved[18](+20..+38)=0, GroupCount(+38)=1, GROUP_AFFINITY(+40..+56).
+    rec[8] = level
+    rec[9] = assoc
+    std.bytes.store_u16_le_slice(mut rec, 10, line_size)
+    std.bytes.store_u32_le_slice(mut rec, 12, cache_size)
+    std.bytes.store_u32_le_slice(mut rec, 16, cache_type)
+    std.bytes.store_u16_le_slice(mut rec, 38, 1u16)
+    std.bytes.store_u64_le_slice(mut rec, 40, mask)
+    out.push_bytes(rec)
+}
+
 /// `GetLogicalProcessorInformationEx(RelationshipType, Buffer, ReturnedLength)`.
 /// Validates `RelationshipType` before probing `ReturnedLength` / `Buffer`.
 pub fn get_logical_processor_information_ex(
@@ -349,6 +436,7 @@ pub fn get_logical_processor_information_ex(
         return 0
     }
     let valid = relationship == RELATION_PROCESSOR_CORE
+        || relationship == RELATION_CACHE
         || relationship == RELATION_PROCESSOR_PACKAGE
         || relationship == RELATION_GROUP
         || relationship == RELATION_ALL
@@ -367,6 +455,27 @@ pub fn get_logical_processor_information_ex(
         for i in 0u32..ncpu {
             append_proc_rel_record(mut out, RELATION_PROCESSOR_CORE, 1u64 << i)
         }
+    }
+    if relationship == RELATION_CACHE || relationship == RELATION_ALL {
+        for i in 0u32..ncpu {
+            let cmask = 1u64 << i
+            append_cache_rel_record(
+                mut out, 1u8, DEFAULT_CACHE_ASSOCIATIVITY, DEFAULT_CACHE_LINE_BYTES,
+                DEFAULT_L1D_BYTES, CACHE_DATA, cmask,
+            )
+            append_cache_rel_record(
+                mut out, 1u8, DEFAULT_CACHE_ASSOCIATIVITY, DEFAULT_CACHE_LINE_BYTES,
+                DEFAULT_L1I_BYTES, CACHE_INSTRUCTION, cmask,
+            )
+        }
+        append_cache_rel_record(
+            mut out, 2u8, DEFAULT_CACHE_ASSOCIATIVITY, DEFAULT_CACHE_LINE_BYTES,
+            DEFAULT_L2_BYTES, CACHE_UNIFIED, mask,
+        )
+        append_cache_rel_record(
+            mut out, 3u8, DEFAULT_CACHE_ASSOCIATIVITY, DEFAULT_CACHE_LINE_BYTES,
+            DEFAULT_L3_BYTES, CACHE_UNIFIED, mask,
+        )
     }
     if relationship == RELATION_PROCESSOR_PACKAGE || relationship == RELATION_ALL {
         append_proc_rel_record(mut out, RELATION_PROCESSOR_PACKAGE, mask)

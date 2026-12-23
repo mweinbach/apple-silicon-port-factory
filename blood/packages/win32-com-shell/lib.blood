@@ -71,6 +71,8 @@ pub const STG_E_INVALIDPARAMETER: i32 = -0x7FFC_FFA9
 pub const CO_E_CLASSSTRING: i32 = -0x7FFB_FE0D
 /// `CO_E_IIDSTRING` (`0x8004_01F4`).
 pub const CO_E_IIDSTRING: i32 = -0x7FFB_FE0C
+/// `CO_E_OBJNOTREG` (`0x8004_01FB`).
+pub const CO_E_OBJNOTREG: i32 = -0x7FFB_FE05
 
 pub const STATUS_SUCCESS: i32 = win32_abi_core.STATUS_SUCCESS
 pub const STATUS_UNSUCCESSFUL: i32 = win32_abi_core.STATUS_UNSUCCESSFUL
@@ -137,6 +139,9 @@ pub struct ComShellState {
     priv apartments: Map<u64, ApartmentEntry>
     priv com_thread_ids: Map<u64, u32>
     priv next_com_thread_id: u32
+    /// In-process class objects registered via `CoRegisterClassObject`.
+    priv class_objects: Vec<ClassReg>
+    priv next_class_cookie: u32
     priv bstr_ptrs: Set<u64>
     priv rng_handles: win32_rt_base.HandleTable<RngProvider>
     /// Tracks `(pBlock_va -> total_bytes)` written by `GetFileVersionInfo{A,W}`
@@ -165,6 +170,8 @@ pub fn ComShellState.new(
         apartments: Map.new()
         com_thread_ids: Map.new()
         next_com_thread_id: 1
+        class_objects: Vec.new()
+        next_class_cookie: 1
         bstr_ptrs: Set.new()
         rng_handles: win32_rt_base.HandleTable.with_capacity(16)
         version_blocks: Map.new()
@@ -214,6 +221,7 @@ pub fn ComShellState.destroy(mut state: ComShellState) needs { port_guest_mem.Gu
     state.destroyed = true
     state.apartments.clear()
     state.com_thread_ids.clear()
+    state.class_objects.clear()
     state.bstr_ptrs.clear()
     state.rng_handles = win32_rt_base.HandleTable.new()
     state.version_blocks.clear()

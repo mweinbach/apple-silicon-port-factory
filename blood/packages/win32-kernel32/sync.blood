@@ -79,7 +79,117 @@ pub fn exit_thread(
     }
     let _ = state.tls_values.remove(current_tid_u64())
     let _ = state.thread_affinities.remove(current_tid_u64())
+    clear_thread_apcs(mut state, get_current_thread_id())
     map_nt_outcome(win32_ntdll.nt_terminate_thread(CURRENT_THREAD_HANDLE, dw_exit_code))
+}
+
+// ---------------------------------------------------------------------------
+// Per-thread user-mode APC queue (`QueueUserAPC`)
+// ---------------------------------------------------------------------------
+
+/// Associate a runner-managed thread handle with its Win32 `tid` so `QueueUserAPC`
+/// (and similar cross-thread calls) can resolve the target thread queue directly.
+pub fn register_thread_handle_tid(mut state: Kernel32State, h_thread: u64, tid: u32) {
+    if state.destroyed || h_thread == 0 || h_thread == INVALID_HANDLE_VALUE || tid == 0u32 {
+        return
+    }
+    state.thread_handle_tids.insert(h_thread, tid)
+}
+
+/// Remove a runner-managed thread handle mapping when the handle is closed or exits.
+pub fn unregister_thread_handle_tid(mut state: Kernel32State, h_thread: u64) {
+    let _ = state.thread_handle_tids.remove(h_thread)
+}
+
+/// Discard any undelivered APC entries queued for `tid` (call on thread exit).
+pub fn clear_thread_apcs(mut state: Kernel32State, tid: u32) {
+    let _ = state.apc_queues.remove(tid)
+}
+
+/// Return `true` iff `tid` has at least one queued user-mode APC callback.
+pub fn has_pending_apc(state: Kernel32State, tid: u32) -> bool {
+    match state.apc_queues.get_view(tid) {
+        .Some(q) => !q.is_empty()
+        .None => false
+    }
+}
+
+/// Pop and return the oldest `(pfnAPC, dwData)` APC queued for `tid` (FIFO), or `.None`.
+pub fn pop_thread_apc(mut state: Kernel32State, tid: u32) -> Option<(u64, u64)> {
+    let .Some(q) = state.apc_queues.remove(tid) else { return .None }
+    if q.is_empty() {
+        return .None
+    }
+    let first = q[0]
+    if q.len() > 1 {
+        let _ = (try q.remove(0)).is_ok()
+        state.apc_queues.insert(tid, move q)
+    }
+    .Some(first)
+}
+
+/// Remove and return all queued `(pfnAPC, dwData)` APCs for `tid` in FIFO order.
+pub fn take_thread_apcs(mut state: Kernel32State, tid: u32) -> Vec<(u64, u64)> {
+    match state.apc_queues.remove(tid) {
+        .Some(q) => move q
+        .None => Vec.new()
+    }
+}
+
+/// Enqueue `(pfn_apc, dw_data)` directly onto `tid`'s FIFO APC queue.
+/// Returns `1` on success, or `0` with `LastError` set on invalid arguments.
+pub fn queue_user_apc_for_tid(
+    mut state: Kernel32State,
+    pfn_apc: u64,
+    tid: u32,
+    dw_data: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pfn_apc == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if state.destroyed || tid == 0u32 {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let q = match state.apc_queues.remove(tid) {
+        .Some(existing) => move existing
+        .None => Vec.new()
+    }
+    q.push((pfn_apc, dw_data))
+    state.apc_queues.insert(tid, move q)
+    1
+}
+
+/// `QueueUserAPC(pfnAPC, hThread, dwData)`.
+/// Resolves `CURRENT_THREAD_HANDLE` (`-2`) to the calling thread's `tid` and
+/// runner-registered thread handles via `thread_handle_tids`, appending `(pfnAPC, dwData)`
+/// in FIFO order and returning `1` (or `0` + `ERROR_INVALID_PARAMETER` / `ERROR_INVALID_HANDLE`).
+pub fn queue_user_apc(
+    mut state: Kernel32State,
+    pfn_apc: u64,
+    h_thread: u64,
+    dw_data: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pfn_apc == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let tid: u32 = if h_thread == CURRENT_THREAD_HANDLE {
+        get_current_thread_id()
+    } else if h_thread == 0 || h_thread == INVALID_HANDLE_VALUE {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    } else {
+        match state.thread_handle_tids.get_cloned(h_thread) {
+            .Some(t) if t != 0u32 => t
+            _ => {
+                set_last_error_raw(ERROR_INVALID_HANDLE)
+                return 0
+            }
+        }
+    }
+    queue_user_apc_for_tid(mut state, pfn_apc, tid, dw_data)
 }
 
 /// Convert Win32 milliseconds (`0..=INFINITE`) into a relative negative NT 100ns `i64`
@@ -96,11 +206,16 @@ priv fn ms_to_nt_relative_100ns(ms: u32) -> u64 {
 }
 
 /// `SleepEx(dwMilliseconds, bAlertable)`.
+/// Returns `WAIT_IO_COMPLETION` (`192`) immediately when `b_alertable != 0` and the
+/// calling thread has a pending user-mode APC (the runner drains/invokes the queue).
 pub fn sleep_ex(
     mut state: Kernel32State,
     dw_milliseconds: u32,
     b_alertable: u32,
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    if b_alertable != 0 && has_pending_apc(state, get_current_thread_id()) {
+        return WAIT_IO_COMPLETION
+    }
     if dw_milliseconds == 0 && b_alertable == 0 {
         let _ = win32_ntdll.nt_yield_execution()
         return 0
@@ -550,22 +665,83 @@ pub fn Kernel32State.fls_callback(state: Kernel32State, idx: u32) -> Option<u64>
     state.fls_callbacks.get_cloned(idx)
 }
 
+priv fn collect_fls_callbacks_for_key(
+    mut state: Kernel32State,
+    owner_key: u64,
+    mut out: Vec<(u64, u64)>,
+) {
+    let .Some(slots) = state.fls_values.remove(owner_key) else { return }
+    let keys = slots.keys()
+    for idx in keys {
+        if slots.get_cloned(idx) is .Some(val) && val != 0 {
+            if state.fls_callbacks.get_cloned(idx) is .Some(cb) && cb != 0 {
+                out.push((cb, val))
+            }
+        }
+    }
+}
+
+/// Remove and return all `(callback_va, slot_value)` FLS destructors for every non-null
+/// slot owned by `tid_or_fiber_data` (a thread `tid`, a tracked fiber VA, or a tagged
+/// `fiber_va | FLS_FIBER_KEY_BIT` key). If `tid_or_fiber_data` is a `tid` bound to an
+/// active fiber in `thread_fibers`, that fiber's FLS table is drained as well.
+/// Clearing the map entries guarantees each destructor fires at most once.
+pub fn take_fls_exit_callbacks(
+    mut state: Kernel32State,
+    tid_or_fiber_data: u64,
+) -> Vec<(u64, u64)> {
+    let pending: Vec<(u64, u64)> = Vec.new()
+    if tid_or_fiber_data == 0 {
+        return pending
+    }
+    collect_fls_callbacks_for_key(mut state, tid_or_fiber_data, mut pending)
+    if (tid_or_fiber_data & FLS_FIBER_KEY_BIT) == 0 {
+        if state.fibers.contains(tid_or_fiber_data) {
+            collect_fls_callbacks_for_key(mut state, tid_or_fiber_data | FLS_FIBER_KEY_BIT, mut pending)
+        }
+        if state.thread_fibers.get_cloned(tid_or_fiber_data) is .Some(fva) && fva != 0 {
+            collect_fls_callbacks_for_key(mut state, fva | FLS_FIBER_KEY_BIT, mut pending)
+        }
+    }
+    pending
+}
+
+/// Free FLS slot `idx`, clear its entries across all threads and fibers, and return all
+/// `(callback_va, slot_value)` destructors to invoke (without holding `Kernel32State`
+/// across guest callbacks). Returns `.None` with `ERROR_INVALID_PARAMETER` if `idx` is invalid.
+pub fn take_fls_free_callbacks(
+    mut state: Kernel32State,
+    idx: u32,
+) -> Option<Vec<(u64, u64)>> needs { port_guest_mem.GuestMemSys } {
+    if !fls_is_allocated(state, idx) {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    let cb = state.fls_callbacks.remove(idx) ?? 0
+    let pending: Vec<(u64, u64)> = Vec.new()
+    let tids = state.fls_values.keys()
+    for tid in tids {
+        if state.fls_values.remove(tid) is .Some(slots) {
+            if slots.remove(idx) is .Some(val) && val != 0 && cb != 0 {
+                pending.push((cb, val))
+            }
+            if !slots.is_empty() {
+                state.fls_values.insert(tid, move slots)
+            }
+        }
+    }
+    let word = (idx >> 6).to_u64()
+    let bit = 1u64 << (idx & 63)
+    state.fls_bits[word] = state.fls_bits[word] & (std.u64.MAX ^ bit)
+    .Some(move pending)
+}
+
 /// Invoke optional FLS destructors for all non-zero FLS slots owned by the calling thread,
 /// clearing the calling thread's FLS table first.
 pub fn run_fls_destructors_for_current_thread(
     mut state: Kernel32State,
 ) needs { port_guest_mem.GuestMemSys, GuestCallbackRunner } {
-    let tid = current_fls_owner_key(state)
-    let .Some(slots) = state.fls_values.remove(tid) else { return }
-    let pending: Vec<(u64, u64)> = Vec.new()
-    let keys = slots.keys()
-    for idx in keys {
-        if slots.get_cloned(idx) is .Some(val) && val != 0 {
-            if state.fls_callbacks.get_cloned(idx) is .Some(cb) && cb != 0 {
-                pending.push((cb, val))
-            }
-        }
-    }
+    let pending = take_fls_exit_callbacks(mut state, current_fls_owner_key(state))
     for item in pending {
         let _ = GuestCallbackRunner.run_callback(item.0, item.1, 0, 0)
     }
@@ -608,28 +784,9 @@ pub fn fls_free(
     mut state: Kernel32State,
     idx: u32,
 ) -> u32 needs { port_guest_mem.GuestMemSys, GuestCallbackRunner } {
-    if !fls_is_allocated(state, idx) {
-        set_last_error_raw(ERROR_INVALID_PARAMETER)
-        return 0
-    }
-    let cb = state.fls_callbacks.remove(idx) ?? 0
-    let values_to_destroy: Vec<u64> = Vec.new()
-    let tids = state.fls_values.keys()
-    for tid in tids {
-        if state.fls_values.remove(tid) is .Some(slots) {
-            if slots.remove(idx) is .Some(val) && val != 0 && cb != 0 {
-                values_to_destroy.push(val)
-            }
-            if !slots.is_empty() {
-                state.fls_values.insert(tid, move slots)
-            }
-        }
-    }
-    let word = (idx >> 6).to_u64()
-    let bit = 1u64 << (idx & 63)
-    state.fls_bits[word] = state.fls_bits[word] & (std.u64.MAX ^ bit)
-    for val in values_to_destroy {
-        let _ = GuestCallbackRunner.run_callback(cb, val, 0, 0)
+    let .Some(pending) = take_fls_free_callbacks(mut state, idx) else { return 0 }
+    for item in pending {
+        let _ = GuestCallbackRunner.run_callback(item.0, item.1, 0, 0)
     }
     1
 }
@@ -1255,7 +1412,9 @@ pub fn wait_for_single_object_ex(
     timeout_ms: u32,
     alertable: u32,
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
-    let .Some(timeout_va) = prepare_wait_timeout(mut state, timeout_ms) else {
+    let apc_ready = alertable != 0 && has_pending_apc(state, get_current_thread_id())
+    let eff_timeout = if apc_ready { 0u32 } else { timeout_ms }
+    let .Some(timeout_va) = prepare_wait_timeout(mut state, eff_timeout) else {
         return WAIT_FAILED
     }
     let st = win32_ntdll.nt_wait_for_single_object(
@@ -1268,7 +1427,11 @@ pub fn wait_for_single_object_ex(
         set_last_error_from_nt(st)
         return WAIT_FAILED
     }
-    st.cast_unsigned()
+    let rc = st.cast_unsigned()
+    if apc_ready && rc == WAIT_TIMEOUT {
+        return WAIT_IO_COMPLETION
+    }
+    rc
 }
 
 /// `WaitForSingleObject(hHandle, dwMilliseconds)`.
@@ -1291,7 +1454,9 @@ pub fn wait_for_multiple_objects_ex(
     timeout_ms: u32,
     alertable: u32,
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
-    let .Some(timeout_va) = prepare_wait_timeout(mut state, timeout_ms) else {
+    let apc_ready = alertable != 0 && has_pending_apc(state, get_current_thread_id())
+    let eff_timeout = if apc_ready { 0u32 } else { timeout_ms }
+    let .Some(timeout_va) = prepare_wait_timeout(mut state, eff_timeout) else {
         return WAIT_FAILED
     }
     let wait_type = if wait_all != 0 { win32_ntdll.WAIT_ALL } else { win32_ntdll.WAIT_ANY }
@@ -1307,7 +1472,11 @@ pub fn wait_for_multiple_objects_ex(
         set_last_error_from_nt(st)
         return WAIT_FAILED
     }
-    st.cast_unsigned()
+    let rc = st.cast_unsigned()
+    if apc_ready && rc == WAIT_TIMEOUT {
+        return WAIT_IO_COMPLETION
+    }
+    rc
 }
 
 /// `WaitForMultipleObjects(nCount, lpHandles, bWaitAll, dwMilliseconds)`.

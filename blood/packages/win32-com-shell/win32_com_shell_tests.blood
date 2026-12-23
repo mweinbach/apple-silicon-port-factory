@@ -1071,9 +1071,9 @@ test "dispatch registration across eight dlls host call stack args and destroy" 
         let stride: u64 = 16
         let total = register_exports_table(mut reg, base, stride)?
         assert total == COM_SHELL_TOTAL_EXPORT_COUNT.to_u64()
-        assert COM_SHELL_UNIQUE_EXPORT_COUNT == 111
-        assert total == 128
-        assert reg.builtin_count() == 135
+        assert COM_SHELL_UNIQUE_EXPORT_COUNT == 114
+        assert total == 134
+        assert reg.builtin_count() == 141
         // Verify canonical oleaut32 ordinals (VariantInit = 8, VariantClear = 9).
         assert reg.resolve(OLEAUT32_DLL, .Ordinal(2u16))?
             == .FnPtr(base + EXP_SYS_ALLOC_STRING.to_u64() * stride)
@@ -1469,5 +1469,99 @@ test "ole32 additions and version ex info wrappers" {
         assert sz_a == sz_w
         assert get_file_version_info_ex_a(mut state, 0x100, name_va, 0, sz_a, blk_va) == 0
         assert get_file_version_info_ex_a(mut state, FILE_VER_GET_LOCALISED, name_va, 0, sz_a, blk_va) == 1
+    }
+}
+
+test "CoRegisterClassObject, CoGetClassObject, CoRevokeClassObject, and lookup_class_object" {
+    provide { port_guest_mem.GuestMemSys, BcryptRngSys, ComRegistry.Empty, std.sys.MemFs } {
+        let tls = save_tls()
+        let state = ComShellState.with_drive_c("C:\\")?
+        let scratch = alloc_scratch(4096)
+        assert scratch != 0
+        defer {
+            free_scratch(scratch, 4096)
+            state.destroy()
+            restore_tls(tls)
+        }
+        assert CO_E_OBJNOTREG.cast_unsigned() == 0x8004_01FBu32
+        let clsid = port_bytes.Guid {
+            data1: 0x1357_2468u32
+            data2: 0xAAAAu16
+            data3: 0xBBBBu16
+            data4: [0xCC, 0xDD, 0xEE, 0xFF, 0x01, 0x02, 0x03, 0x04]
+        }
+        let other_iid = port_bytes.Guid {
+            data1: 0x2468_1357u32
+            data2: 0x1111u16
+            data3: 0x2222u16
+            data4: [0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA]
+        }
+        let clsid_va = scratch + 1 // unaligned +1
+        let iid_va = scratch + 33
+        let cookie_va = scratch + 65
+        let ppv_va = scratch + 81
+        let rsp = scratch + 256
+        assert guest_write_guid(clsid_va, clsid)
+        assert guest_write_guid(iid_va, IID_ICLASS_FACTORY)
+
+        // Uninitialized thread returns CO_E_NOTINITIALIZED.
+        assert co_register_class_object(mut state, clsid_va, 0x5000, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, cookie_va)
+            == CO_E_NOTINITIALIZED
+        assert co_initialize_ex(mut state, 0, COINIT_MULTITHREADED) == S_OK
+
+        // Invalid arguments.
+        assert co_register_class_object(mut state, 0, 0x5000, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, cookie_va)
+            == E_INVALIDARG
+        assert co_register_class_object(mut state, clsid_va, 0, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, cookie_va)
+            == E_INVALIDARG
+        assert co_register_class_object(mut state, clsid_va, 0x5000, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, 0)
+            == E_POINTER
+        assert co_revoke_class_object(mut state, 999u32) == CO_E_OBJNOTREG
+
+        // Register via Win64 dispatch (5th arg at [rsp + 0x20]).
+        assert guest_wr_u64(rsp + 0x20, cookie_va)
+        assert dispatch_com_shell(
+            mut state,
+            "CoRegisterClassObject",
+            Win64Args.from_host_call(clsid_va, 0x7000_1234, CLSCTX_INPROC_SERVER.to_u64(), REGCLS_MULTIPLEUSE.to_u64(), rsp),
+        ) == .Return(S_OK.cast_unsigned())
+        let c1 = guest_rd_u32(cookie_va) ?? 0u32
+        assert c1 == 1u32
+        assert lookup_class_object(state, clsid) == .Some(0x7000_1234)
+        assert lookup_class_object_for_context(state, clsid, CLSCTX_LOCAL_SERVER).is_none()
+
+        // Second registration gets a strictly larger monotonic cookie.
+        assert co_register_class_object(mut state, clsid_va, 0x7000_5678, CLSCTX_LOCAL_SERVER, REGCLS_SUSPENDED, cookie_va)
+            == S_OK
+        let c2 = guest_rd_u32(cookie_va) ?? 0u32
+        assert c2 == 2u32
+        assert lookup_class_object_for_context(state, clsid, CLSCTX_LOCAL_SERVER).is_none()
+
+        // CoGetClassObject succeeds for IID_IClassFactory and IID_IUnknown, rejects unknown IID and bad clsctx.
+        assert guest_wr_u64(rsp + 0x20, ppv_va)
+        assert dispatch_com_shell(
+            mut state,
+            "CoGetClassObject",
+            Win64Args.from_host_call(clsid_va, CLSCTX_INPROC_SERVER.to_u64(), 0, iid_va, rsp),
+        ) == .Return(S_OK.cast_unsigned())
+        assert guest_rd_u64(ppv_va) == .Some(0x7000_1234)
+
+        assert guest_write_guid(iid_va, other_iid)
+        assert guest_wr_u64(ppv_va, 0xDEAD)
+        assert co_get_class_object(state, clsid_va, CLSCTX_INPROC_SERVER, 0, iid_va, ppv_va) == E_NOINTERFACE
+        assert guest_rd_u64(ppv_va) == .Some(0)
+
+        assert guest_write_guid(iid_va, IID_IUNKNOWN)
+        assert co_get_class_object(state, clsid_va, CLSCTX_INPROC_SERVER, 0, iid_va, ppv_va) == S_OK
+        assert guest_rd_u64(ppv_va) == .Some(0x7000_1234)
+        assert co_get_class_object(state, clsid_va, CLSCTX_REMOTE_SERVER, 0, iid_va, ppv_va) == REGDB_E_CLASSNOTREG
+
+        // Revoke removes entry and subsequent CoGetClassObject / revoke fail cleanly.
+        assert co_revoke_class_object(mut state, c1) == S_OK
+        assert co_revoke_class_object(mut state, c1) == CO_E_OBJNOTREG
+        assert lookup_class_object(state, clsid).is_none()
+        assert co_get_class_object(state, clsid_va, CLSCTX_INPROC_SERVER, 0, iid_va, ppv_va) == REGDB_E_CLASSNOTREG
+        assert revoke_class_object_entry(mut state, c2) is .Some(ent) && ent.unk_va == 0x7000_5678
+        co_uninitialize(mut state)
     }
 }

@@ -120,7 +120,12 @@ pub const PROCESSOR_AMD_X8664: u32 = 8664
 pub const SYSTEM_INFO_SIZE: u64 = 48
 pub const MEMORYSTATUSEX_SIZE: u64 = 64
 pub const LOGICAL_PROC_CORE_RECORD_SIZE: u64 = 48
+pub const LOGICAL_PROC_CACHE_RECORD_SIZE: u64 = 56
 pub const LOGICAL_PROC_GROUP_RECORD_SIZE: u64 = 80
+pub const ALL_PROCESSOR_GROUPS: u16 = 0xFFFF
+pub const CACHE_UNIFIED: u32 = 0
+pub const CACHE_INSTRUCTION: u32 = 1
+pub const CACHE_DATA: u32 = 2
 pub const STARTUPINFOW_SIZE: u64 = 104
 pub const CPINFO_SIZE: u64 = 20
 pub const OSVERSIONINFOA_SIZE: u32 = 148
@@ -593,6 +598,10 @@ pub struct Kernel32State {
     priv wait_addr_table_len: u64
     /// Per-thread logical processor group-0 affinity masks (keyed by OS TID).
     priv thread_affinities: Map<u64, u64>
+    /// Per-thread FIFO user-mode APC queues (`tid -> [(pfnAPC, dwData), ...]`).
+    priv apc_queues: Map<u32, Vec<(u64, u64)>>
+    /// External thread handle -> Win32 `tid` map populated by the embedding runner.
+    priv thread_handle_tids: Map<u64, u32>
     /// Per-file-handle I/O priority hints (keyed by generational `NtdllState` handle).
     priv file_io_priority: Map<u64, u32>
     /// Rotating counter (`1..=0xFFFF`) for `GetTempFileName{A,W}` when `uUnique == 0`.
@@ -710,6 +719,8 @@ pub fn Kernel32State.new(move config: Kernel32Config) -> Kernel32State {
         wait_addr_table_va: 0
         wait_addr_table_len: 0
         thread_affinities: Map.new()
+        apc_queues: Map.new()
+        thread_handle_tids: Map.new()
         file_io_priority: Map.new()
         next_temp_file_id: 1u16
         cmdline_a_va: 0
@@ -868,6 +879,8 @@ pub fn Kernel32State.destroy(
         state.wait_addr_table_len = 0
     }
     state.thread_affinities.clear()
+    state.apc_queues.clear()
+    state.thread_handle_tids.clear()
     state.file_io_priority.clear()
     state.unhandled_exception_filter = 0
     state.env.clear()

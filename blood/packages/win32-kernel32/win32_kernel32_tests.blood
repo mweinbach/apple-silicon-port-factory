@@ -828,7 +828,7 @@ test "modules register exports on both dlls and dispatch round trip" {
             let stride: u64 = 16
             let count = register_exports_table(mut reg, base_va, stride)
             assert count == KERNEL32_EXPORT_COUNT.to_u64()
-            assert count == 441
+            assert count == 446
             assert reg.builtin_count() == count * 2
             for i in 0u64..count {
                 let name = KERNEL32_EXPORT_NAMES[i]
@@ -1155,5 +1155,153 @@ test "tls teb unregister pruning cap and init_once alignment errors" {
         assert (try run_once_cas(aligned_once + 4, 0, 1)) is .Err(.InvalidArgument)
         assert run_once_err_to_win32(.Fault) == ERROR_NOACCESS
         assert run_once_err_to_win32(.InvalidArgument) == ERROR_INVALID_PARAMETER
+    }
+}
+
+test "processor group/count queries, RelationCache, APC queue, FLS exit hook, and PAGE_GUARD write-watch" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Fixed(0, .None),
+        ExternalHandleHook.None,
+    } {
+        let tls = save_tls()
+        let nt_cfg = win32_ntdll.NtdllConfig.with_drive_c("/tmp")
+        nt_cfg.processor_count = 4
+        let nt = win32_ntdll.NtdllState.new(move nt_cfg)?
+        let state = Kernel32State.with_cmdline("topo-apc.exe")
+        let (buf, buf_len) = alloc_test_buf(8192)
+        let (teb1, teb1_len) = alloc_test_buf(win32_abi_core.TEB_SIZE)
+        let (teb2, teb2_len) = alloc_test_buf(win32_abi_core.TEB_SIZE)
+        assert buf != 0 && teb1 != 0 && teb2 != 0
+        defer {
+            let _ = guest_vm_free(buf, buf_len)
+            let _ = guest_vm_free(teb1, teb1_len)
+            let _ = guest_vm_free(teb2, teb2_len)
+            state.destroy()
+            nt.destroy()
+            restore_tls(tls)
+        }
+        let _ = guest_write_u64(teb1 + win32_abi_core.TEB_SELF, teb1)
+        let _ = guest_write_u64(teb1 + win32_abi_core.TEB_CLIENT_ID_THREAD, 101u64)
+        let _ = guest_write_u64(teb2 + win32_abi_core.TEB_SELF, teb2)
+        let _ = guest_write_u64(teb2 + win32_abi_core.TEB_CLIENT_ID_THREAD, 202u64)
+        win32_rt_base.tls_set_teb(teb1)
+
+        // 1. Processor counts, groups, and current processor number (unaligned +1).
+        assert get_active_processor_group_count() == 1u16
+        assert get_maximum_processor_group_count() == 1u16
+        assert get_active_processor_count(nt, 0u16) == 4
+        assert get_active_processor_count(nt, ALL_PROCESSOR_GROUPS) == 4
+        assert get_active_processor_count(nt, 1u16) == 0
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert get_maximum_processor_count(nt, 0u16) == 4
+        assert get_maximum_processor_count(nt, ALL_PROCESSOR_GROUPS) == 4
+        assert get_maximum_processor_count(nt, 2u16) == 0
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert get_current_processor_number() == 0
+        let pn_va = buf + 1
+        let _ = guest_write_u32(pn_va, 0xFFFF_FFFFu32)
+        get_current_processor_number_ex(pn_va)
+        assert (guest_read_u32(pn_va) ?? 1) == 0
+
+        // 2. GetLogicalProcessorInformationEx(RELATION_CACHE): 4 L1d + 4 L1i + 1 L2 + 1 L3 = 10 * 56.
+        let len_va = buf + 16
+        let _ = guest_write_u32(len_va, 0)
+        assert get_logical_processor_information_ex(nt, RELATION_CACHE, 0, len_va) == 0
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        let need = guest_read_u32(len_va) ?? 0
+        assert need == 10 * 56
+        let cache_va = buf + 64
+        assert get_logical_processor_information_ex(nt, RELATION_CACHE, cache_va, len_va) == 1
+        let l1d: u32 = 0
+        let l2: u32 = 0
+        let pos: u64 = 0
+        while pos < need.to_u64() {
+            assert (guest_read_u32(cache_va + pos) ?? 0) == RELATION_CACHE
+            let sz = guest_read_u32(cache_va + pos + 4) ?? 0
+            assert sz == 56
+            let lvl = guest_read_u8(cache_va + pos + 8) ?? 0u8
+            let csz = guest_read_u32(cache_va + pos + 12) ?? 0
+            let cty = guest_read_u32(cache_va + pos + 16) ?? 99
+            if lvl == 1u8 && cty == CACHE_DATA { l1d = csz }
+            if lvl == 2u8 { l2 = csz }
+            pos += sz.to_u64()
+        }
+        assert l1d == 64 * 1024 && l2 == 16 * 1024 * 1024
+
+        // 3. Per-thread FIFO APC queue + alertable waits.
+        assert queue_user_apc(mut state, 0, CURRENT_THREAD_HANDLE, 1) == 0
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert queue_user_apc(mut state, 0x1111, 0x3900_0000_0000_0001u64, 1) == 0
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        let th2: u64 = 0x3900_0000_0000_0002u64
+        register_thread_handle_tid(mut state, th2, 202u32)
+        assert queue_user_apc(mut state, 0xA000, CURRENT_THREAD_HANDLE, 10) == 1
+        assert queue_user_apc(mut state, 0xB000, CURRENT_THREAD_HANDLE, 20) == 1
+        assert queue_user_apc(mut state, 0xC000, th2, 30) == 1
+        assert has_pending_apc(state, 101u32) && has_pending_apc(state, 202u32)
+        assert sleep_ex(mut state, 5000, 1) == WAIT_IO_COMPLETION
+
+        let ev = create_event_w(mut state, mut nt, 0, 1, 0, 0)
+        assert ev != 0
+        assert wait_for_single_object_ex(mut state, mut nt, ev, 5000, 1) == WAIT_IO_COMPLETION
+        let harr_va = buf + 1024
+        let _ = guest_write_u64(harr_va, ev)
+        assert wait_for_multiple_objects_ex(mut state, mut nt, 1, harr_va, 0, 5000, 1) == WAIT_IO_COMPLETION
+        assert set_event(nt, ev) == 1
+        assert wait_for_single_object_ex(mut state, mut nt, ev, 5000, 1) == WAIT_OBJECT_0
+        let _ = close_handle(mut nt, ev)
+
+        assert pop_thread_apc(mut state, 101u32) == .Some((0xA000, 10))
+        assert pop_thread_apc(mut state, 101u32) == .Some((0xB000, 20))
+        assert pop_thread_apc(mut state, 101u32).is_none()
+        assert !has_pending_apc(state, 101u32)
+        assert take_thread_apcs(mut state, 202u32).len() == 1
+        unregister_thread_handle_tid(mut state, th2)
+        assert queue_user_apc(mut state, 0xC000, th2, 30) == 0
+
+        // 4. FLS per-thread exit & free callback extraction (fires once, skips null).
+        let slot = fls_alloc(mut state, 0xDEAD_BEEF)
+        assert slot != FLS_OUT_OF_INDEXES
+        assert fls_set_value(mut state, slot, 0x300u64) == 1
+        win32_rt_base.tls_set_teb(teb2)
+        assert fls_get_value(state, slot) == 0
+        assert fls_set_value(mut state, slot, 0x100u64) == 1
+        let cbs2 = take_fls_exit_callbacks(mut state, 202u64)
+        assert cbs2.len() == 1 && cbs2[0] == (0xDEAD_BEEF, 0x100u64)
+        assert take_fls_exit_callbacks(mut state, 202u64).is_empty()
+        assert take_fls_exit_callbacks(mut state, 303u64).is_empty()
+        win32_rt_base.tls_set_teb(teb1)
+        let .Some(free_cbs) = take_fls_free_callbacks(mut state, slot) else { assert false; return }
+        assert free_cbs.len() == 1 && free_cbs[0] == (0xDEAD_BEEF, 0x300u64)
+        assert take_fls_free_callbacks(mut state, slot).is_none()
+
+        // 5. PAGE_GUARD passes cleanly through VirtualProtect and VirtualQuery + GetWriteWatch.
+        let ww = virtual_alloc(
+            mut state, mut nt, 0, 0x4000,
+            win32_ntdll.MEM_RESERVE | win32_ntdll.MEM_COMMIT | win32_ntdll.MEM_WRITE_WATCH,
+            win32_ntdll.PAGE_READWRITE,
+        )
+        assert ww != 0
+        let old_va = buf + 1040
+        assert virtual_protect(
+            mut state, mut nt, ww, 0x1000,
+            win32_ntdll.PAGE_READWRITE | win32_ntdll.PAGE_GUARD,
+            old_va,
+        ) == 1
+        assert (guest_read_u32(old_va) ?? 0) == win32_ntdll.PAGE_READWRITE
+        let mbi_va = buf + 1056
+        assert virtual_query(mut state, nt, ww, mbi_va, 48) == 48
+        assert (guest_read_u32(mbi_va + 36) ?? 0) == (win32_ntdll.PAGE_READWRITE | win32_ntdll.PAGE_GUARD)
+        assert record_write_watch_dirty(mut state, ww, 4)
+        let addrs_va = buf + 1120
+        let cnt_va = buf + 1152
+        let gran_va = buf + 1160
+        let _ = guest_write_u64(cnt_va, 4)
+        assert get_write_watch(mut state, nt, 0, ww, 0x4000, addrs_va, cnt_va, gran_va) == 0
+        assert (guest_read_u64(cnt_va) ?? 0) == 1 && (guest_read_u64(addrs_va) ?? 0) == ww
+        assert virtual_free(mut state, mut nt, ww, 0, win32_ntdll.MEM_RELEASE) == 1
     }
 }

@@ -1827,3 +1827,126 @@ test "arm64 dispatch mapper integration wow64 slot and LoadedModule snapshot hel
         assert (try m.snapshot_module_bytes(0)) == .Err(.UnloadedMapper)
     }
 }
+
+test "resolve_export returns cached WineStub trap thunks for names, ordinals, and hidden stubs" {
+    provide { port_guest_mem.GuestMemSys } {
+        let reg = win32_abi_core.DllRegistry.new()
+        let stub_named = win32_abi_core.ExportTarget.WineStub {
+            module: "gdi32.dll"
+            key: .Name("DwmCreatedBitmapRemotingOutput")
+            syscall: false
+        }
+        reg.register_export("gdi32.dll", .Name("DwmCreatedBitmapRemotingOutput"), stub_named.clone())
+        reg.register_export("gdi32.dll", .Ordinal(1014u16), move stub_named)
+        reg.register_export("gdi32.dll", .Ordinal(1000u16), .WineStub {
+            module: "gdi32.dll"
+            key: .Ordinal(1000u16)
+            syscall: false
+        })
+        reg.register_export("shdocvw.dll", .Ordinal(102u16), .WineStub {
+            module: "shdocvw.dll"
+            key: .Name("CreateShortcutInDirA")
+            syscall: false
+        })
+        reg.register_export("win32u.dll", .Name("NtDCompositionGetChannels"), .WineStub {
+            module: "win32u"
+            key: .Name("NtDCompositionGetChannels")
+            syscall: true
+        })
+
+        // 1. Strict default (allow_wine_stubs = false) leaves WineStub unresolvable via resolve_export.
+        let strict_m = ImageMapper.new(
+            MapperConfig.default(),
+            port_manifest.dll_map.DllRoutingTable.new(),
+            win32_abi_core.DllRegistry.new(),
+        )?
+        defer { let _ = (try strict_m.unload_all()).is_ok() }
+        strict_m.registry.register_export("uxtheme.dll", .Ordinal(17u16), .WineStub {
+            module: "uxtheme.dll"
+            key: .Ordinal(17u16)
+            syscall: false
+        })
+        let ux_idx = strict_m.load_builtin("uxtheme.dll")?
+        assert strict_m.resolve_export(strict_m.modules()[ux_idx].base, .Ordinal(17u16))?.is_none()
+
+        // 2. With allow_wine_stubs = true, named + ordinal aliases share one cached trap thunk VA.
+        let cfg = MapperConfig.default()
+        cfg.strict = true
+        cfg.allow_wine_stubs = true
+        let m = ImageMapper.new(move cfg, port_manifest.dll_map.DllRoutingTable.new(), move reg)?
+        defer { let _ = (try m.unload_all()).is_ok() }
+
+        let gdi_idx = m.load_builtin("gdi32.dll")?
+        let doc_idx = m.load_builtin("shdocvw.dll")?
+        let u_idx = m.load_builtin("win32u.dll")?
+        let gdi_base = m.modules()[gdi_idx].base
+        let doc_base = m.modules()[doc_idx].base
+        let u_base = m.modules()[u_idx].base
+
+        let .Some(va_named) = m.resolve_export(gdi_base, .Name("DwmCreatedBitmapRemotingOutput"))? else {
+            assert false
+            return
+        }
+        let .Some(va_ord) = m.resolve_export(gdi_base, .Ordinal(1014u16))? else {
+            assert false
+            return
+        }
+        assert va_named != 0 && va_named == va_ord
+
+        let .Some(va_anon) = m.resolve_export(gdi_base, .Ordinal(1000u16))? else {
+            assert false
+            return
+        }
+        let .Some(va_anon2) = m.resolve_export(gdi_base, .Ordinal(1000u16))? else {
+            assert false
+            return
+        }
+        assert va_anon == va_anon2 && va_anon != va_named
+
+        let .Some(va_hidden) = m.resolve_export(doc_base, .Ordinal(102u16))? else {
+            assert false
+            return
+        }
+        assert m.resolve_export(doc_base, .Name("CreateShortcutInDirA"))?.is_none()
+        assert m.resolve_export(gdi_base, .Name("#1000"))?.is_none()
+        assert m.resolve_export(gdi_base, .Name("DoesNotExist"))?.is_none()
+
+        let .Some(va_sys) = m.resolve_export(u_base, .Name("NtDCompositionGetChannels"))? else {
+            assert false
+            return
+        }
+
+        // Verify Trap import_id.is_wine_stub, UnresolvedImport, stats, and WineStubInfo.
+        assert m.thunk_table().lookup_exact(va_named) is .Some(d1)
+            && d1.kind is .Trap { import_id: id1 }
+            && id1.is_wine_stub
+        assert m.thunk_table().lookup_exact(va_anon) is .Some(d2)
+            && d2.kind is .Trap { import_id: id2 }
+            && id2.is_wine_stub
+        assert m.wine_stub_info(va_named) == .Some(WineStubInfo {
+            module: "gdi32.dll"
+            key: .Name("DwmCreatedBitmapRemotingOutput")
+            syscall: false
+        })
+        assert m.wine_stub_info(va_anon) == .Some(WineStubInfo {
+            module: "gdi32.dll"
+            key: .Ordinal(1000u16)
+            syscall: false
+        })
+        assert m.wine_stub_info(va_hidden) == .Some(WineStubInfo {
+            module: "shdocvw.dll"
+            key: .Name("CreateShortcutInDirA")
+            syscall: false
+        })
+        assert m.wine_stub_info(va_sys) == .Some(WineStubInfo {
+            module: "win32u"
+            key: .Name("NtDCompositionGetChannels")
+            syscall: true
+        })
+        let st = m.stats()
+        assert st.wine_stub_count == 4 && st.unresolved_count == 0
+        for u in m.unresolved_imports().view_of() {
+            assert u.is_wine_stub
+        }
+    }
+}
