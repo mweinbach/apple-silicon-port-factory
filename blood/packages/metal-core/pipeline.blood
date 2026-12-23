@@ -69,10 +69,11 @@ pub fn release_pso_ref(r: PsoRef<port_metal4.MtlHandle>) needs { port_metal4.Met
     }
 }
 
-/// Format host OS version as `"major.minor.patch"` from `port_metal4.os_version()`.
-/// Note: `port_metal4` exposes numeric `(major, minor, patch)` rather than the full
-/// `NSProcessInfo.operatingSystemVersionString` build identifier.
+/// Return host OS version string from `NSProcessInfo.operatingSystemVersionString`,
+/// falling back to `"major.minor.patch"` if empty.
 pub fn device_os_version_string() -> str needs { port_metal4.Metal4Ffi } {
+    let full = port_metal4.os_version_string()
+    if !full.is_empty() { return full }
     let v = port_metal4.os_version()
     "${v.x}.${v.y}.${v.z}"
 }
@@ -301,7 +302,7 @@ pub fn PipelineCache.open(
         device_dir = .Some(ddir)
     }
     let (compiler, serializer) = make_compiler_pair(dev, device_dir.is_some())?
-    let retained_dev = port_metal4.Device.from_handle(port_metal4.retain(dev.handle()))
+    let retained_dev = dev.retain()
     let inner = PipelineCacheInner {
         dev: retained_dev
         compiler: compiler
@@ -551,7 +552,7 @@ priv fn compute_pipeline_locked(
 ) -> (port_metal4.ComputePipeline, shader_types.CacheBuildMeta) needs { port_metal4.Metal4Ffi } fails { metal_core.CoreError } {
     if key is .Some(k) && inn.compute_mem.lookup(k) is .Some(cached) {
         inn.stats.memory_hits += 1
-        let retained = port_metal4.ComputePipeline.from_handle(port_metal4.retain(cached.handle()))
+        let retained = cached.retain()
         return (retained, shader_types.CacheBuildMeta { outcome: .MemoryHit, lookup_ns: 0, wait_ns: 0, compile_ns: 0 })
     }
     let expected: Option<pso_manifest.ExpectedCacheKey> = match key {
@@ -579,7 +580,7 @@ priv fn compute_pipeline_locked(
             inn.stats.archive_hits += 1
             inn.stats.lookup_nanos += lookup_ns
             if key is .Some(k) {
-                let stored = port_metal4.ComputePipeline.from_handle(port_metal4.retain(pso.handle()))
+                let stored = pso.retain()
                 inn.compute_mem.insert(k, stored)
             }
             return (pso, shader_types.CacheBuildMeta { outcome: .ArchiveHit, lookup_ns: lookup_ns, wait_ns: 0, compile_ns: 0 })
@@ -611,7 +612,7 @@ priv fn compute_pipeline_locked(
             inn.compiles_since_flush += 1
             match key {
                 .Some(k) => {
-                    let stored = port_metal4.ComputePipeline.from_handle(port_metal4.retain(pso.handle()))
+                    let stored = pso.retain()
                     inn.compute_mem.insert(k, stored)
                     let _ = inn.serializer_keys.insert(.Compute { key: k })
                 }
@@ -668,7 +669,7 @@ priv fn render_pipeline_locked(
     }
     if key is .Some(k) && inn.render_mem.lookup(k) is .Some(cached) {
         inn.stats.memory_hits += 1
-        let retained = port_metal4.RenderPipeline.from_handle(port_metal4.retain(cached.handle()))
+        let retained = cached.retain()
         return (retained, shader_types.CacheBuildMeta { outcome: .MemoryHit, lookup_ns: 0, wait_ns: 0, compile_ns: 0 })
     }
     let t_lookup = std.sync.wait_clock_ns()
@@ -691,7 +692,7 @@ priv fn render_pipeline_locked(
             inn.stats.archive_hits += 1
             inn.stats.lookup_nanos += lookup_ns
             if key is .Some(k) {
-                let stored = port_metal4.RenderPipeline.from_handle(port_metal4.retain(pso.handle()))
+                let stored = pso.retain()
                 inn.render_mem.insert(k, stored)
             }
             return (pso, shader_types.CacheBuildMeta { outcome: .ArchiveHit, lookup_ns: lookup_ns, wait_ns: 0, compile_ns: 0 })
@@ -722,7 +723,7 @@ priv fn render_pipeline_locked(
             inn.compiles_since_flush += 1
             match key {
                 .Some(k) => {
-                    let stored = port_metal4.RenderPipeline.from_handle(port_metal4.retain(pso.handle()))
+                    let stored = pso.retain()
                     inn.render_mem.insert(k, stored)
                     let _ = inn.serializer_keys.insert(.Render { key: k })
                 }
@@ -1109,7 +1110,7 @@ pub fn exact_library_on(
     defer Shared.release_mutex(move g)
     let hit: Option<port_metal4.Library> = Shared.with_mutex(g) { mut inn =>
         if inn.exact_libs.lookup(cache_key) is .Some(lib) {
-            .Some(port_metal4.Library.from_handle(port_metal4.retain(lib.handle())))
+            .Some(lib.retain())
         } else {
             .None
         }
@@ -1126,9 +1127,9 @@ pub fn exact_library_on(
     Shared.with_mutex(g) { mut inn =>
         if inn.exact_libs.lookup(cache_key) is .Some(existing) {
             port_metal4.release(compiled.handle())
-            port_metal4.Library.from_handle(port_metal4.retain(existing.handle()))
+            existing.retain()
         } else {
-            let stored = port_metal4.Library.from_handle(port_metal4.retain(compiled.handle()))
+            let stored = compiled.retain()
             inn.exact_libs.insert(cache_key, stored)
             compiled
         }

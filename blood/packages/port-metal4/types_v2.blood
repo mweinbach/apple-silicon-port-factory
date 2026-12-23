@@ -1,0 +1,428 @@
+namespace port_metal4
+
+// ---------------------------------------------------------------------------
+// v2 `@repr(C, nopad)` ABI descriptors mirroring `native/metal4_bridge.h`
+// (17 structs; structs > 64 bytes omit `Copy` to avoid `large_copy_struct`.)
+// ---------------------------------------------------------------------------
+
+/// `MTLSizeAndAlign` (`aspf_mtl_size_align_t`, 16 B, align 8).
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct SizeAndAlign {
+    pub size: u64
+    pub align: u64
+}
+
+pub fn SizeAndAlign.zero() -> SizeAndAlign {
+    SizeAndAlign { size: 0, align: 0 }
+}
+
+/// Bulk `MTLTexture` introspection (`aspf_mtl_tex_info_t`, 48 B, align 4).
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct TextureInfo {
+    pub texture_type: u32
+    pub pixel_format: u32
+    pub width: u32
+    pub height: u32
+    pub depth: u32
+    pub mipmap_level_count: u32
+    pub sample_count: u32
+    pub array_length: u32
+    pub usage: u32
+    pub storage_mode: u32
+    pub framebuffer_only: u32
+    pub _pad: u32
+}
+
+pub fn TextureInfo.zero() -> TextureInfo {
+    TextureInfo {
+        texture_type: 0
+        pixel_format: 0
+        width: 0
+        height: 0
+        depth: 0
+        mipmap_level_count: 0
+        sample_count: 0
+        array_length: 0
+        usage: 0
+        storage_mode: 0
+        framebuffer_only: 0
+        _pad: 0
+    }
+}
+
+/// `MTLHeapDescriptor` (`aspf_mtl_heap_desc_t`, 24 B, align 8).
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct HeapDesc {
+    pub size: u64
+    pub heap_type: u32
+    pub resource_options: u32
+    pub max_sparse_page_size: u32
+    pub _pad: u32
+}
+
+/// Construct a placement heap descriptor with `max_sparse_page_size = 0`.
+pub fn HeapDesc.placement(size: u64, resource_options: u32) -> HeapDesc {
+    HeapDesc {
+        size: size
+        heap_type: HEAP_TYPE_PLACEMENT
+        resource_options: resource_options
+        max_sparse_page_size: 0
+        _pad: 0
+    }
+}
+
+/// Construct an automatic heap descriptor with `max_sparse_page_size = 0`.
+pub fn HeapDesc.automatic(size: u64, resource_options: u32) -> HeapDesc {
+    HeapDesc {
+        size: size
+        heap_type: HEAP_TYPE_AUTOMATIC
+        resource_options: resource_options
+        max_sparse_page_size: 0
+        _pad: 0
+    }
+}
+
+/// `MTLStencilDescriptor` (`aspf_mtl_stencil_desc_t`, 24 B, align 4).
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct StencilDesc {
+    pub compare_fn: u32
+    pub stencil_fail_op: u32
+    pub depth_fail_op: u32
+    pub depth_stencil_pass_op: u32
+    pub read_mask: u32
+    pub write_mask: u32
+}
+
+pub fn StencilDesc.default_keep() -> StencilDesc {
+    StencilDesc {
+        compare_fn: COMPARE_ALWAYS
+        stencil_fail_op: STENCIL_OP_KEEP
+        depth_fail_op: STENCIL_OP_KEEP
+        depth_stencil_pass_op: STENCIL_OP_KEEP
+        read_mask: 0xFFFF_FFFF
+        write_mask: 0xFFFF_FFFF
+    }
+}
+
+/// `MTLDepthStencilDescriptor` (`aspf_mtl_depth_stencil_desc_t`, 64 B, align 4).
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct DepthStencilDesc {
+    pub depth_compare_fn: u32
+    pub depth_write_enable: u32
+    pub has_front_stencil: u32
+    pub has_back_stencil: u32
+    pub front: StencilDesc
+    pub back: StencilDesc
+}
+
+/// Construct a depth-only descriptor with stencil disabled.
+pub fn DepthStencilDesc.depth_only(compare_fn: u32, write_enable: bool) -> DepthStencilDesc {
+    DepthStencilDesc {
+        depth_compare_fn: compare_fn
+        depth_write_enable: if write_enable { 1 } else { 0 }
+        has_front_stencil: 0
+        has_back_stencil: 0
+        front: StencilDesc.default_keep()
+        back: StencilDesc.default_keep()
+    }
+}
+
+/// Extended `MTLSamplerDescriptor` (`aspf_mtl_sampler_desc_v2_t`, 64 B, align 4).
+@repr(C, nopad) @derive(Copy)
+pub struct SamplerDescV2 {
+    pub min_filter: u32
+    pub mag_filter: u32
+    pub mip_filter: u32
+    pub max_anisotropy: u32
+    pub s_addr: u32
+    pub t_addr: u32
+    pub r_addr: u32
+    pub border_color: u32
+    pub reduction_mode: u32
+    pub compare_fn: u32
+    pub lod_min_clamp: f32
+    pub lod_max_clamp: f32
+    pub lod_bias: f32
+    pub normalized_coords: i32
+    pub support_arg_buffers: i32
+    pub _pad: u32
+}
+
+/// Construct a linear clamp-to-edge sampler descriptor matching Metal defaults.
+pub fn SamplerDescV2.linear_clamp() -> SamplerDescV2 {
+    SamplerDescV2 {
+        min_filter: SAMPLER_FILTER_LINEAR
+        mag_filter: SAMPLER_FILTER_LINEAR
+        mip_filter: SAMPLER_MIP_NOT_MIPMAPPED
+        max_anisotropy: 0
+        s_addr: SAMPLER_ADDR_CLAMP_TO_EDGE
+        t_addr: SAMPLER_ADDR_CLAMP_TO_EDGE
+        r_addr: SAMPLER_ADDR_CLAMP_TO_EDGE
+        border_color: SAMPLER_BORDER_TRANSPARENT_BLACK
+        reduction_mode: SAMPLER_REDUCTION_WEIGHTED_AVERAGE
+        compare_fn: COMPARE_NEVER
+        lod_min_clamp: 0.0f32
+        lod_max_clamp: std.f32.MAX
+        lod_bias: 0.0f32
+        normalized_coords: 1
+        support_arg_buffers: 1
+        _pad: 0
+    }
+}
+
+/// Vertex buffer layout descriptor with instancing (`aspf_mtl_vtx_layout_v2_t`, 16 B, align 4).
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct VertexLayoutDescV2 {
+    pub buffer_index: u32
+    pub stride: u32
+    pub step_function: u32
+    pub step_rate: u32
+}
+
+/// Extended `MTL4RenderPipelineDescriptor` options (`aspf_mtl4_render_pso_opts_t`, 40 B, align 4).
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct RenderPipelineOpts {
+    pub topology_class: u32
+    pub sample_count: u32
+    pub alpha_to_coverage: u32
+    pub alpha_to_one: u32
+    pub rasterization_enabled: u32
+    pub max_vertex_amp: u32
+    pub color_mapping_state: u32
+    pub support_icb: u32
+    pub support_vs_binary_link: u32
+    pub support_fs_binary_link: u32
+}
+
+pub fn RenderPipelineOpts.defaults() -> RenderPipelineOpts {
+    RenderPipelineOpts {
+        topology_class: TOPOLOGY_TRIANGLE
+        sample_count: 1
+        alpha_to_coverage: ALPHA_TO_COVERAGE_DISABLED
+        alpha_to_one: ALPHA_TO_ONE_DISABLED
+        rasterization_enabled: 1
+        max_vertex_amp: 1
+        color_mapping_state: COLOR_MAPPING_IDENTITY
+        support_icb: ICB_SUPPORT_DISABLED
+        support_vs_binary_link: 0
+        support_fs_binary_link: 0
+    }
+}
+
+/// Extended `MTL4ComputePipelineDescriptor` options (`aspf_mtl4_compute_pso_opts_t`, 40 B, align 4).
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct ComputePipelineOpts {
+    pub max_total_threads_per_tg: u32
+    pub req_tg_x: u32
+    pub req_tg_y: u32
+    pub req_tg_z: u32
+    pub tg_size_mult_exec_width: u32
+    pub support_binary_link: u32
+    pub support_icb: u32
+    pub contention_relief: i32
+    pub forward_progress: i32
+    pub persistent_kernel: i32
+}
+
+pub fn ComputePipelineOpts.defaults() -> ComputePipelineOpts {
+    ComputePipelineOpts {
+        max_total_threads_per_tg: 0
+        req_tg_x: 0
+        req_tg_y: 0
+        req_tg_z: 0
+        tg_size_mult_exec_width: 0
+        support_binary_link: 0
+        support_icb: ICB_SUPPORT_DISABLED
+        contention_relief: CONTENTION_RELIEF_UNSET
+        forward_progress: FORWARD_PROGRESS_UNSET
+        persistent_kernel: 0
+    }
+}
+
+/// Render pass color attachment with depth plane and MSAA resolve
+/// (`aspf_mtl4_rp_color_v2_t`, 88 B, align 8; intentionally non-`Copy`).
+@repr(C, nopad)
+pub struct RenderPassColorDescV2 {
+    pub texture: Texture
+    pub level: u32
+    pub slice: u32
+    pub depth_plane: u32
+    pub load_action: u32
+    pub store_action: u32
+    pub _pad: u32
+    pub resolve_texture: Texture
+    pub resolve_level: u32
+    pub resolve_slice: u32
+    pub resolve_depth_plane: u32
+    pub _pad2: u32
+    pub clear_r: f64
+    pub clear_g: f64
+    pub clear_b: f64
+    pub clear_a: f64
+}
+
+pub fn RenderPassColorDescV2.clear_store(tex: Texture, r: f64, g: f64, b: f64, a: f64) -> RenderPassColorDescV2 {
+    RenderPassColorDescV2 {
+        texture: tex
+        level: 0
+        slice: 0
+        depth_plane: 0
+        load_action: LOAD_ACTION_CLEAR
+        store_action: STORE_ACTION_STORE
+        _pad: 0
+        resolve_texture: Texture.null()
+        resolve_level: 0
+        resolve_slice: 0
+        resolve_depth_plane: 0
+        _pad2: 0
+        clear_r: r
+        clear_g: g
+        clear_b: b
+        clear_a: a
+    }
+}
+
+/// Render pass depth attachment (`aspf_mtl4_rp_depth_t`, 64 B, align 8).
+@repr(C, nopad) @derive(Copy)
+pub struct RenderPassDepthDesc {
+    pub texture: Texture
+    pub level: u32
+    pub slice: u32
+    pub depth_plane: u32
+    pub load_action: u32
+    pub store_action: u32
+    pub resolve_filter: u32
+    pub resolve_texture: Texture
+    pub resolve_level: u32
+    pub resolve_slice: u32
+    pub resolve_depth_plane: u32
+    pub _pad: u32
+    pub clear_depth: f64
+}
+
+pub fn RenderPassDepthDesc.clear_store(tex: Texture, clear_depth: f64) -> RenderPassDepthDesc {
+    RenderPassDepthDesc {
+        texture: tex
+        level: 0
+        slice: 0
+        depth_plane: 0
+        load_action: LOAD_ACTION_CLEAR
+        store_action: STORE_ACTION_STORE
+        resolve_filter: DEPTH_RESOLVE_SAMPLE0
+        resolve_texture: Texture.null()
+        resolve_level: 0
+        resolve_slice: 0
+        resolve_depth_plane: 0
+        _pad: 0
+        clear_depth: clear_depth
+    }
+}
+
+/// Render pass stencil attachment (`aspf_mtl4_rp_stencil_t`, 56 B, align 8).
+@repr(C, nopad) @derive(Copy, Eq)
+pub struct RenderPassStencilDesc {
+    pub texture: Texture
+    pub level: u32
+    pub slice: u32
+    pub depth_plane: u32
+    pub load_action: u32
+    pub store_action: u32
+    pub resolve_filter: u32
+    pub resolve_texture: Texture
+    pub resolve_level: u32
+    pub resolve_slice: u32
+    pub resolve_depth_plane: u32
+    pub clear_stencil: u32
+}
+
+pub fn RenderPassStencilDesc.clear_store(tex: Texture, clear_stencil: u32) -> RenderPassStencilDesc {
+    RenderPassStencilDesc {
+        texture: tex
+        level: 0
+        slice: 0
+        depth_plane: 0
+        load_action: LOAD_ACTION_CLEAR
+        store_action: STORE_ACTION_STORE
+        resolve_filter: STENCIL_RESOLVE_SAMPLE0
+        resolve_texture: Texture.null()
+        resolve_level: 0
+        resolve_slice: 0
+        resolve_depth_plane: 0
+        clear_stencil: clear_stencil
+    }
+}
+
+/// `MTLSamplePosition` (`aspf_mtl_sample_pos_t`, 8 B, align 4).
+@repr(C, nopad) @derive(Copy)
+pub struct SamplePosition {
+    pub x: f32
+    pub y: f32
+}
+
+/// Pass-level `MTL4RenderPassDescriptor` fields (`aspf_mtl4_rp_desc_t`, 40 B, align 8).
+@repr(C, nopad) @derive(Copy, Eq)
+pub struct RenderPassDesc {
+    pub render_target_width: u32
+    pub render_target_height: u32
+    pub render_target_array_length: u32
+    pub default_raster_sample_count: u32
+    pub support_color_mapping: u32
+    pub encoder_options: u32
+    pub visibility_result_buf: Buffer
+    pub visibility_result_type: u32
+    pub _pad: u32
+}
+
+pub fn RenderPassDesc.defaults() -> RenderPassDesc {
+    RenderPassDesc {
+        render_target_width: 0
+        render_target_height: 0
+        render_target_array_length: 0
+        default_raster_sample_count: 0
+        support_color_mapping: 0
+        encoder_options: RENDER_ENC_OPT_NONE
+        visibility_result_buf: Buffer.null()
+        visibility_result_type: VISIBILITY_TYPE_RESET
+        _pad: 0
+    }
+}
+
+/// `MTLViewport` (`aspf_mtl_viewport_t`, 48 B, align 8).
+@repr(C, nopad) @derive(Copy)
+pub struct Viewport {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub znear: f64
+    pub zfar: f64
+}
+
+/// Scissor rectangle widened to `MTLScissorRect` in C (`aspf_mtl_scissor_t`, 16 B, align 4).
+@repr(C, nopad) @derive(Copy, Eq, Show)
+pub struct ScissorRect {
+    pub x: u32
+    pub y: u32
+    pub w: u32
+    pub h: u32
+}
+
+/// `CAMetalLayer` backing metrics (`aspf_mtl_layer_metrics_t`, 40 B, align 8).
+@repr(C, nopad) @derive(Copy)
+pub struct LayerMetrics {
+    pub drawable_w: f64
+    pub drawable_h: f64
+    pub bounds_w: f64
+    pub bounds_h: f64
+    pub contents_scale: f64
+}
+
+pub fn LayerMetrics.zero() -> LayerMetrics {
+    LayerMetrics {
+        drawable_w: 0.0
+        drawable_h: 0.0
+        bounds_w: 0.0
+        bounds_h: 0.0
+        contents_scale: 0.0
+    }
+}

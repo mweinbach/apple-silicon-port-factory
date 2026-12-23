@@ -1,0 +1,565 @@
+namespace port_metal4
+
+// ---------------------------------------------------------------------------
+// v2 idiomatic Blood wrappers (66 underlying C functions)
+// ---------------------------------------------------------------------------
+
+// --- Device capability & alignment queries (7) ---
+
+pub fn Device.supports_float32_filtering(dev: Device) -> bool needs { Metal4Ffi } {
+    Metal4Ffi.device_supports_float32_filtering(dev.raw) != 0
+}
+
+pub fn Device.supports_bc_compression(dev: Device) -> bool needs { Metal4Ffi } {
+    Metal4Ffi.device_supports_bc_compression(dev.raw) != 0
+}
+
+pub fn Device.min_linear_tex_align(dev: Device, pixel_format: u32) -> u64 needs { Metal4Ffi } {
+    Metal4Ffi.device_min_linear_tex_align(dev.raw, pixel_format)
+}
+
+pub fn Device.min_tex_buf_align(dev: Device, pixel_format: u32) -> u64 needs { Metal4Ffi } {
+    Metal4Ffi.device_min_tex_buf_align(dev.raw, pixel_format)
+}
+
+pub fn Device.heap_buffer_size_align(dev: Device, len: u64, options: u32) -> SizeAndAlign needs { Metal4Ffi } fails { MetalError } {
+    let out = SizeAndAlign.zero()
+    if Metal4Ffi.device_heap_buffer_size_align(dev.raw, len, options, mut out) != 0 {
+        fail .InvalidArgument { message: "heapBufferSizeAndAlignWithLength failed" }
+    }
+    out
+}
+
+pub fn Device.heap_texture_size_align(dev: Device, desc: TextureDesc) -> SizeAndAlign needs { Metal4Ffi } fails { MetalError } {
+    let out = SizeAndAlign.zero()
+    if Metal4Ffi.device_heap_texture_size_align(dev.raw, desc, mut out) != 0 {
+        fail .InvalidArgument { message: "heapTextureSizeAndAlignWithDescriptor failed" }
+    }
+    out
+}
+
+/// GPU timestamp counter frequency in Hz (macOS/iOS 26.0+; `0` if unavailable).
+pub fn Device.timestamp_frequency(dev: Device) -> u64 needs { Metal4Ffi } {
+    Metal4Ffi.device_timestamp_frequency(dev.raw)
+}
+
+// --- Resource / object labels, introspection & buffer-backed textures (5) ---
+
+/// Set `.label` on any Metal object responding to `setLabel:`.
+pub fn set_label(obj: MtlHandle, label: str) needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        Metal4Ffi.object_set_label(obj.bits(), lbl)
+    }
+}
+
+pub fn resource_storage_mode(res: MtlHandle) -> u32 needs { Metal4Ffi } {
+    Metal4Ffi.resource_storage_mode(res.bits())
+}
+
+pub fn resource_options(res: MtlHandle) -> u32 needs { Metal4Ffi } {
+    Metal4Ffi.resource_options(res.bits())
+}
+
+pub fn Texture.info(tex: Texture) -> TextureInfo needs { Metal4Ffi } fails { MetalError } {
+    let out = TextureInfo.zero()
+    if Metal4Ffi.texture_get_info(tex.raw, mut out) != 0 {
+        fail .InvalidArgument { message: "null texture handle" }
+    }
+    out
+}
+
+pub fn Buffer.new_texture(
+    buf: Buffer, desc: TextureDesc, offset: u64, bytes_per_row: u64, label: str
+) -> Texture needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let raw = Metal4Ffi.buffer_new_texture(buf.raw, desc, offset, bytes_per_row, lbl)
+        if raw == 0 { fail .Failed { message: "buffer newTextureWithDescriptor failed" } }
+        Texture { raw: raw }
+    }
+}
+
+// --- MTLHeap & placed allocation (8) ---
+
+pub fn Heap.new(dev: Device, desc: HeapDesc, label: str) -> Heap needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let err: [u8; 1024] = [0; 1024]
+        let raw = Metal4Ffi.heap_new(dev.raw, desc, lbl, mut err, ERR_BUF_CAP)
+        if raw == 0 { fail .Failed { message: cbuf_to_str(err, "newHeapWithDescriptor failed") } }
+        Heap { raw: raw }
+    }
+}
+
+pub fn Heap.size(heap: Heap) -> u64 needs { Metal4Ffi } {
+    Metal4Ffi.heap_size(heap.raw)
+}
+
+pub fn Heap.used_size(heap: Heap) -> u64 needs { Metal4Ffi } {
+    Metal4Ffi.heap_used_size(heap.raw)
+}
+
+pub fn Heap.current_allocated_size(heap: Heap) -> u64 needs { Metal4Ffi } {
+    Metal4Ffi.heap_current_allocated_size(heap.raw)
+}
+
+pub fn Heap.new_buffer(heap: Heap, len: u64, options: u32, label: str) -> Buffer needs { Metal4Ffi } fails { MetalError } {
+    if len == 0 { fail .InvalidArgument { message: "buffer length must be non-zero" } }
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let raw = Metal4Ffi.heap_new_buffer(heap.raw, len, options, lbl)
+        if raw == 0 { fail .Failed { message: "heap newBufferWithLength failed" } }
+        Buffer { raw: raw }
+    }
+}
+
+pub fn Heap.new_buffer_at(heap: Heap, len: u64, options: u32, offset: u64, label: str) -> Buffer needs { Metal4Ffi } fails { MetalError } {
+    if len == 0 { fail .InvalidArgument { message: "buffer length must be non-zero" } }
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let raw = Metal4Ffi.heap_new_buffer_at(heap.raw, len, options, offset, lbl)
+        if raw == 0 { fail .Failed { message: "heap newBufferWithLength:offset: failed" } }
+        Buffer { raw: raw }
+    }
+}
+
+pub fn Heap.new_texture(heap: Heap, desc: TextureDesc, label: str) -> Texture needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let raw = Metal4Ffi.heap_new_texture(heap.raw, desc, lbl)
+        if raw == 0 { fail .Failed { message: "heap newTextureWithDescriptor failed" } }
+        Texture { raw: raw }
+    }
+}
+
+pub fn Heap.new_texture_at(heap: Heap, desc: TextureDesc, offset: u64, label: str) -> Texture needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let raw = Metal4Ffi.heap_new_texture_at(heap.raw, desc, offset, lbl)
+        if raw == 0 { fail .Failed { message: "heap newTextureWithDescriptor:offset: failed" } }
+        Texture { raw: raw }
+    }
+}
+
+// --- MTLTextureViewPool (5) ---
+
+pub fn Device.supports_tex_view_pool(dev: Device) -> bool needs { Metal4Ffi } {
+    Metal4Ffi.device_supports_tex_view_pool(dev.raw) != 0
+}
+
+pub fn TextureViewPool.new(dev: Device, view_count: u32, label: str) -> TextureViewPool needs { Metal4Ffi } fails { MetalError } {
+    if view_count == 0 { fail .InvalidArgument { message: "view_count must be non-zero" } }
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let err: [u8; 1024] = [0; 1024]
+        let raw = Metal4Ffi.tex_view_pool_new(dev.raw, view_count, lbl, mut err, ERR_BUF_CAP)
+        if raw == 0 { fail .Failed { message: cbuf_to_str(err, "newTextureViewPoolWithDescriptor failed") } }
+        TextureViewPool { raw: raw }
+    }
+}
+
+pub fn TextureViewPool.set(pool: TextureViewPool, tex: Texture, index: u32) -> u64 needs { Metal4Ffi } fails { MetalError } {
+    let rid = Metal4Ffi.tex_view_pool_set(pool.raw, tex.raw, index)
+    if rid == 0 { fail .Failed { message: "setTextureView:atIndex: failed or out of bounds" } }
+    rid
+}
+
+pub fn TextureViewPool.set_desc(
+    pool: TextureViewPool, tex: Texture, pixel_format: u32, tex_type: u32,
+    level_loc: u32, level_len: u32, slice_loc: u32, slice_len: u32,
+    swizzle_rgba_packed: u32, min_lod: f32, index: u32
+) -> u64 needs { Metal4Ffi } fails { MetalError } {
+    let rid = Metal4Ffi.tex_view_pool_set_desc(
+        pool.raw, tex.raw, pixel_format, tex_type,
+        level_loc, level_len, slice_loc, slice_len,
+        swizzle_rgba_packed, min_lod, index
+    )
+    if rid == 0 { fail .Failed { message: "setTextureView:descriptor:atIndex: failed or out of bounds" } }
+    rid
+}
+
+pub fn TextureViewPool.set_buffer(
+    pool: TextureViewPool, buf: Buffer, desc: TextureDesc,
+    offset: u64, bytes_per_row: u64, index: u32
+) -> u64 needs { Metal4Ffi } fails { MetalError } {
+    let rid = Metal4Ffi.tex_view_pool_set_buffer(pool.raw, buf.raw, desc, offset, bytes_per_row, index)
+    if rid == 0 { fail .Failed { message: "setTextureViewFromBuffer failed or out of bounds" } }
+    rid
+}
+
+// --- Depth/stencil state, Sampler v2, ArgumentTable v2 (4) ---
+
+pub fn DepthStencilState.new(dev: Device, desc: DepthStencilDesc, label: str) -> DepthStencilState needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let raw = Metal4Ffi.depth_stencil_new(dev.raw, desc, lbl)
+        if raw == 0 { fail .Failed { message: "newDepthStencilStateWithDescriptor failed" } }
+        DepthStencilState { raw: raw }
+    }
+}
+
+pub fn SamplerState.new_v2(dev: Device, desc: SamplerDescV2, label: str) -> SamplerState needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let err: [u8; 1024] = [0; 1024]
+        let raw = Metal4Ffi.sampler_new_v2(dev.raw, desc, lbl, mut err, ERR_BUF_CAP)
+        if raw == 0 { fail .Failed { message: cbuf_to_str(err, "newSamplerStateWithDescriptor failed") } }
+        SamplerState { raw: raw }
+    }
+}
+
+/// Boolean flags for `ArgumentTable.new_v2` (grouped to avoid positional bool confusion).
+@derive(Copy, Eq, Show)
+pub struct ArgumentTableFlags {
+    pub init_bindings: bool
+    pub support_attr_strides: bool
+}
+
+pub fn ArgumentTable.new_v2(
+    dev: Device, max_bufs: u32, max_texs: u32, max_smps: u32,
+    flags: ArgumentTableFlags, label: str
+) -> ArgumentTable needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let err: [u8; 1024] = [0; 1024]
+        let raw = Metal4Ffi.arg_table_new_v2(
+            dev.raw, max_bufs, max_texs, max_smps,
+            bool_i32(flags.init_bindings), bool_i32(flags.support_attr_strides), lbl,
+            mut err, ERR_BUF_CAP
+        )
+        if raw == 0 { fail .Failed { message: cbuf_to_str(err, "newArgumentTableWithDescriptor failed") } }
+        ArgumentTable { raw: raw }
+    }
+}
+
+pub fn ArgumentTable.set_address_stride(tbl: ArgumentTable, gpu_addr: u64, stride: u64, idx: u32) needs { Metal4Ffi } {
+    Metal4Ffi.arg_table_set_address_stride(tbl.raw, gpu_addr, stride, idx)
+}
+
+// --- Queue, CommandBuffer & Encoder batch residency / debug markers (9) ---
+
+pub fn CommandQueue.new_labeled(dev: Device, label: str) -> CommandQueue needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let err: [u8; 1024] = [0; 1024]
+        let raw = Metal4Ffi.queue_new_labeled(dev.raw, lbl, mut err, ERR_BUF_CAP)
+        if raw == 0 { fail .Failed { message: cbuf_to_str(err, "newMTL4CommandQueueWithDescriptor failed") } }
+        CommandQueue { raw: raw }
+    }
+}
+
+pub fn CommandQueue.add_residency_batch(q: CommandQueue, sets: [ResidencySet]) needs { Metal4Ffi } {
+    let off: u64 = 0
+    while off < sets.len() {
+        let n = std.num.min(sets.len() - off, MAX_U32_CHUNK)
+        Metal4Ffi.queue_add_residency_batch(q.raw, sets[off..off + n], n.to_u32())
+        off += n
+    }
+}
+
+pub fn CommandQueue.remove_residency_batch(q: CommandQueue, sets: [ResidencySet]) needs { Metal4Ffi } {
+    let off: u64 = 0
+    while off < sets.len() {
+        let n = std.num.min(sets.len() - off, MAX_U32_CHUNK)
+        Metal4Ffi.queue_remove_residency_batch(q.raw, sets[off..off + n], n.to_u32())
+        off += n
+    }
+}
+
+pub fn CommandBuffer.use_residency_batch(cb: CommandBuffer, sets: [ResidencySet]) needs { Metal4Ffi } {
+    let off: u64 = 0
+    while off < sets.len() {
+        let n = std.num.min(sets.len() - off, MAX_U32_CHUNK)
+        Metal4Ffi.cb_use_residency_batch(cb.raw, sets[off..off + n], n.to_u32())
+        off += n
+    }
+}
+
+pub fn CommandBuffer.push_debug_group(cb: CommandBuffer, label: str) needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        Metal4Ffi.cb_push_debug_group(cb.raw, lbl)
+    }
+}
+
+pub fn CommandBuffer.pop_debug_group(cb: CommandBuffer) needs { Metal4Ffi } {
+    Metal4Ffi.cb_pop_debug_group(cb.raw)
+}
+
+pub fn encoder_push_debug_group(enc: MtlHandle, label: str) needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        Metal4Ffi.enc_push_debug_group(enc.bits(), lbl)
+    }
+}
+
+pub fn encoder_pop_debug_group(enc: MtlHandle) needs { Metal4Ffi } {
+    Metal4Ffi.enc_pop_debug_group(enc.bits())
+}
+
+pub fn encoder_insert_debug_signpost(enc: MtlHandle, label: str) needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        Metal4Ffi.enc_insert_debug_signpost(enc.bits(), lbl)
+    }
+}
+
+// --- Render & Compute PSO v2 (2) ---
+
+pub fn RenderPipeline.new_v2(
+    compiler: Compiler, archive: Archive, serializer: PipelineSerializer,
+    vs_lib: Library, vs_name: str, fs_lib: Library, fs_name: str,
+    attrs: [VertexAttrDesc], layouts: [VertexLayoutDescV2], colors: [ColorAttachmentDesc],
+    opts: RenderPipelineOpts, label: str
+) -> RenderPipeline needs { Metal4Ffi } fails { MetalError } {
+    let attr_n = checked_u32_len(attrs.len())?
+    let layout_n = checked_u32_len(layouts.len())?
+    let color_n = checked_u32_len(colors.len())?
+    provide { std.mem.Arena } {
+        let vs_c = to_cstr(vs_name)?
+        let fs_c = to_cstr(fs_name)?
+        let lbl = to_cstr(label)?
+        let err: [u8; 1024] = [0; 1024]
+        let raw = Metal4Ffi.render_pso_new_v2(
+            compiler.raw, archive.raw, serializer.raw,
+            vs_lib.raw, vs_c, fs_lib.raw, fs_c,
+            opt_slice(attrs), attr_n,
+            opt_slice(layouts), layout_n,
+            opt_slice(colors), color_n,
+            opts, lbl, mut err, ERR_BUF_CAP
+        )
+        if raw == 0 { fail .Failed { message: cbuf_to_str(err, "newRenderPipelineState failed") } }
+        RenderPipeline { raw: raw }
+    }
+}
+
+pub fn ComputePipeline.new_v2(
+    compiler: Compiler, archive: Archive, serializer: PipelineSerializer,
+    lib: Library, fn_name: str, opts: ComputePipelineOpts, label: str
+) -> ComputePipeline needs { Metal4Ffi } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let fn_c = to_cstr(fn_name)?
+        let lbl = to_cstr(label)?
+        let err: [u8; 1024] = [0; 1024]
+        let raw = Metal4Ffi.compute_pso_new_v2(
+            compiler.raw, archive.raw, serializer.raw,
+            lib.raw, fn_c, opts, lbl, mut err, ERR_BUF_CAP
+        )
+        if raw == 0 { fail .Failed { message: cbuf_to_str(err, "newComputePipelineState failed") } }
+        ComputePipeline { raw: raw }
+    }
+}
+
+// --- RenderPass v2 & RenderCommandEncoder state / instanced draws (14) ---
+
+pub fn CommandBuffer.render_encoder_v2(
+    cb: CommandBuffer,
+    colors: [RenderPassColorDescV2],
+    depth_opt: Option<RenderPassDepthDesc>,
+    stencil_opt: Option<RenderPassStencilDesc>,
+    rp_opt: Option<RenderPassDesc>,
+    sample_positions: [SamplePosition],
+    label: str
+) -> RenderEncoder needs { Metal4Ffi } fails { MetalError } {
+    let color_n = checked_u32_len(colors.len())?
+    let sp_n = checked_u32_len(sample_positions.len())?
+    let depth_buf: [RenderPassDepthDesc; 1] = [depth_opt ?? RenderPassDepthDesc.clear_store(Texture.null(), 1.0)]
+    let depth_ptr: Option<[RenderPassDepthDesc]> = if depth_opt.is_some() { .Some(depth_buf) } else { .None }
+    let stencil_buf: [RenderPassStencilDesc; 1] = [stencil_opt ?? RenderPassStencilDesc.clear_store(Texture.null(), 0)]
+    let stencil_ptr: Option<[RenderPassStencilDesc]> = if stencil_opt.is_some() { .Some(stencil_buf) } else { .None }
+    let rp_buf: [RenderPassDesc; 1] = [rp_opt ?? RenderPassDesc.defaults()]
+    let rp_ptr: Option<[RenderPassDesc]> = if rp_opt.is_some() { .Some(rp_buf) } else { .None }
+    provide { std.mem.Arena } {
+        let lbl = to_cstr(label)?
+        let err: [u8; 1024] = [0; 1024]
+        let raw = Metal4Ffi.render_enc_begin_v2(
+            cb.raw,
+            opt_slice(colors), color_n,
+            depth_ptr, stencil_ptr, rp_ptr,
+            opt_slice(sample_positions), sp_n,
+            lbl, mut err, ERR_BUF_CAP
+        )
+        if raw == 0 { fail .Failed { message: cbuf_to_str(err, "renderCommandEncoderWithDescriptor failed") } }
+        RenderEncoder { raw: raw }
+    }
+}
+
+pub fn RenderEncoder.set_viewports(enc: RenderEncoder, vps: [Viewport]) needs { Metal4Ffi } fails { MetalError } {
+    if vps.is_empty() { return }
+    let count = checked_u32_len(vps.len())?
+    Metal4Ffi.render_enc_set_viewports(enc.raw, vps, count)
+}
+
+pub fn RenderEncoder.set_scissors(enc: RenderEncoder, rects: [ScissorRect]) needs { Metal4Ffi } fails { MetalError } {
+    if rects.is_empty() { return }
+    let count = checked_u32_len(rects.len())?
+    Metal4Ffi.render_enc_set_scissors(enc.raw, rects, count)
+}
+
+pub fn RenderEncoder.set_depth_stencil(enc: RenderEncoder, dss_opt: DepthStencilState) needs { Metal4Ffi } {
+    Metal4Ffi.render_enc_set_depth_stencil(enc.raw, dss_opt.raw)
+}
+
+pub fn RenderEncoder.set_blend_color(enc: RenderEncoder, r: f32, g: f32, b: f32, a: f32) needs { Metal4Ffi } {
+    Metal4Ffi.render_enc_set_blend_color(enc.raw, r, g, b, a)
+}
+
+pub fn RenderEncoder.set_stencil_ref(enc: RenderEncoder, ref_val: u32) needs { Metal4Ffi } {
+    Metal4Ffi.render_enc_set_stencil_ref(enc.raw, ref_val)
+}
+
+pub fn RenderEncoder.set_stencil_ref_sep(enc: RenderEncoder, front_ref: u32, back_ref: u32) needs { Metal4Ffi } {
+    Metal4Ffi.render_enc_set_stencil_ref_sep(enc.raw, front_ref, back_ref)
+}
+
+pub fn RenderEncoder.set_triangle_fill_mode(enc: RenderEncoder, fill_mode: u32) needs { Metal4Ffi } {
+    Metal4Ffi.render_enc_set_triangle_fill_mode(enc.raw, fill_mode)
+}
+
+pub fn RenderEncoder.set_depth_bias(enc: RenderEncoder, bias: f32, slope_scale: f32, clamp: f32) needs { Metal4Ffi } {
+    Metal4Ffi.render_enc_set_depth_bias(enc.raw, bias, slope_scale, clamp)
+}
+
+pub fn RenderEncoder.set_depth_clip_mode(enc: RenderEncoder, clip_mode: u32) needs { Metal4Ffi } {
+    Metal4Ffi.render_enc_set_depth_clip_mode(enc.raw, clip_mode)
+}
+
+/// WARNING: Apple AGX G15 drivers trap on `setDepthTestMinBound:maxBound:`.
+/// D3D12 leaves depth bounds unsupported; only call when gated on non-trapping GPUs.
+pub fn RenderEncoder.set_depth_bounds(enc: RenderEncoder, min_bound: f32, max_bound: f32) needs { Metal4Ffi } {
+    Metal4Ffi.render_enc_set_depth_bounds(enc.raw, min_bound, max_bound)
+}
+
+pub fn RenderEncoder.set_visibility_mode(enc: RenderEncoder, mode: u32, offset: u64) needs { Metal4Ffi } {
+    Metal4Ffi.render_enc_set_visibility_mode(enc.raw, mode, offset)
+}
+
+pub fn RenderEncoder.draw_instanced(
+    enc: RenderEncoder, prim_type: u32,
+    vstart: u32, vcount: u32, inst_count: u32, base_inst: u32
+) needs { Metal4Ffi } {
+    Metal4Ffi.render_enc_draw_instanced(enc.raw, prim_type, vstart, vcount, inst_count, base_inst)
+}
+
+pub fn RenderEncoder.draw_indexed_instanced(
+    enc: RenderEncoder, prim_type: u32,
+    idx_count: u32, idx_type: u32, idx_gpu_addr: u64, idx_len: u64,
+    inst_count: u32, base_vertex: i32, base_inst: u32
+) needs { Metal4Ffi } {
+    Metal4Ffi.render_enc_draw_indexed_instanced(
+        enc.raw, prim_type, idx_count, idx_type,
+        idx_gpu_addr, idx_len, inst_count, base_vertex, base_inst
+    )
+}
+
+// --- ComputeCommandEncoder blit / copy / fill / mipmap / optimize (9) ---
+
+pub fn ComputeEncoder.copy_buffer(
+    enc: ComputeEncoder, src: Buffer, src_off: u64, dst: Buffer, dst_off: u64, size: u64
+) needs { Metal4Ffi } fails { MetalError } {
+    if Metal4Ffi.compute_enc_copy_buf(enc.raw, src.raw, src_off, dst.raw, dst_off, size) != 0 {
+        fail .Failed { message: "compute encoder copy_buffer failed" }
+    }
+}
+
+/// Fill `[offset, offset + len)` with `value`. Both `offset` and `len` must be 4-byte aligned and `len > 0`.
+pub fn ComputeEncoder.fill_buffer(
+    enc: ComputeEncoder, buf: Buffer, offset: u64, len: u64, value: u8
+) needs { Metal4Ffi } fails { MetalError } {
+    if Metal4Ffi.compute_enc_fill_buf(enc.raw, buf.raw, offset, len, value) != 0 {
+        fail .Failed { message: "compute encoder fill_buffer failed" }
+    }
+}
+
+pub fn ComputeEncoder.copy_buffer_to_texture(
+    enc: ComputeEncoder, src: Buffer, src_off: u64, src_bpr: u64, src_bpi: u64,
+    w: u32, h: u32, d: u32,
+    dst: Texture, dst_slice: u32, dst_level: u32, dst_x: u32, dst_y: u32, dst_z: u32,
+    blit_options: u32
+) needs { Metal4Ffi } fails { MetalError } {
+    if Metal4Ffi.compute_enc_copy_buf_to_tex(
+        enc.raw, src.raw, src_off, src_bpr, src_bpi,
+        w, h, d, dst.raw, dst_slice, dst_level, dst_x, dst_y, dst_z, blit_options
+    ) != 0 {
+        fail .Failed { message: "compute encoder copy_buffer_to_texture failed" }
+    }
+}
+
+pub fn ComputeEncoder.copy_texture_to_buffer(
+    enc: ComputeEncoder, src: Texture, src_slice: u32, src_level: u32,
+    src_x: u32, src_y: u32, src_z: u32, w: u32, h: u32, d: u32,
+    dst: Buffer, dst_off: u64, dst_bpr: u64, dst_bpi: u64, blit_options: u32
+) needs { Metal4Ffi } fails { MetalError } {
+    if Metal4Ffi.compute_enc_copy_tex_to_buf(
+        enc.raw, src.raw, src_slice, src_level, src_x, src_y, src_z,
+        w, h, d, dst.raw, dst_off, dst_bpr, dst_bpi, blit_options
+    ) != 0 {
+        fail .Failed { message: "compute encoder copy_texture_to_buffer failed" }
+    }
+}
+
+pub fn ComputeEncoder.copy_texture(
+    enc: ComputeEncoder,
+    src: Texture, src_slice: u32, src_level: u32, src_x: u32, src_y: u32, src_z: u32,
+    w: u32, h: u32, d: u32,
+    dst: Texture, dst_slice: u32, dst_level: u32, dst_x: u32, dst_y: u32, dst_z: u32
+) needs { Metal4Ffi } fails { MetalError } {
+    if Metal4Ffi.compute_enc_copy_tex(
+        enc.raw, src.raw, src_slice, src_level, src_x, src_y, src_z,
+        w, h, d, dst.raw, dst_slice, dst_level, dst_x, dst_y, dst_z
+    ) != 0 {
+        fail .Failed { message: "compute encoder copy_texture failed" }
+    }
+}
+
+pub fn ComputeEncoder.copy_texture_whole(enc: ComputeEncoder, src: Texture, dst: Texture) needs { Metal4Ffi } fails { MetalError } {
+    if Metal4Ffi.compute_enc_copy_tex_whole(enc.raw, src.raw, dst.raw) != 0 {
+        fail .Failed { message: "compute encoder copy_texture_whole failed" }
+    }
+}
+
+pub fn ComputeEncoder.copy_texture_slices(
+    enc: ComputeEncoder, src: Texture, src_slice: u32, src_level: u32,
+    dst: Texture, dst_slice: u32, dst_level: u32, slice_count: u32, level_count: u32
+) needs { Metal4Ffi } fails { MetalError } {
+    if Metal4Ffi.compute_enc_copy_tex_slices(
+        enc.raw, src.raw, src_slice, src_level,
+        dst.raw, dst_slice, dst_level, slice_count, level_count
+    ) != 0 {
+        fail .Failed { message: "compute encoder copy_texture_slices failed" }
+    }
+}
+
+pub fn ComputeEncoder.generate_mipmaps(enc: ComputeEncoder, tex: Texture) needs { Metal4Ffi } fails { MetalError } {
+    if Metal4Ffi.compute_enc_gen_mipmaps(enc.raw, tex.raw) != 0 {
+        fail .Failed { message: "compute encoder generate_mipmaps failed" }
+    }
+}
+
+pub fn ComputeEncoder.optimize_texture_gpu(enc: ComputeEncoder, tex: Texture) needs { Metal4Ffi } fails { MetalError } {
+    if Metal4Ffi.compute_enc_optimize_tex_gpu(enc.raw, tex.raw) != 0 {
+        fail .Failed { message: "compute encoder optimize_texture_gpu failed" }
+    }
+}
+
+// --- CAMetalLayer & CAMetalDrawable (3) ---
+
+pub fn MetalLayer.metrics(layer: MetalLayer) -> LayerMetrics needs { Metal4Ffi } fails { MetalError } {
+    let out = LayerMetrics.zero()
+    if Metal4Ffi.layer_get_metrics(layer.raw, mut out) != 0 {
+        fail .InvalidArgument { message: "null CAMetalLayer handle" }
+    }
+    out
+}
+
+/// Set layer colorspace (`COLORSPACE_*`) and EDR flag (`< 0` unchanged, `0` off, `> 0` on).
+pub fn MetalLayer.set_colorspace(layer: MetalLayer, colorspace_id: u32, wants_edr: i32) needs { Metal4Ffi } fails { MetalError } {
+    if Metal4Ffi.layer_set_colorspace(layer.raw, colorspace_id, wants_edr) != 0 {
+        fail .Failed { message: "CAMetalLayer set_colorspace failed" }
+    }
+}
+
+pub fn Drawable.present_min_duration(drawable: Drawable, min_duration_secs: f64) needs { Metal4Ffi } {
+    Metal4Ffi.drawable_present_min_dur(drawable.raw, min_duration_secs)
+}

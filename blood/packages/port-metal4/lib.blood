@@ -28,13 +28,22 @@ priv fn opt_slice<T>(s: [T]) -> Option<[T]> {
     if s.is_empty() { .None } else { .Some(s) }
 }
 
+priv fn checked_u32_len(len: u64) -> u32 fails { MetalError } {
+    if len > 0xFFFF_FFFFu64 {
+        fail .InvalidArgument { message: "slice length exceeds u32::MAX" }
+    }
+    len.to_u32()
+}
+
+priv const MAX_U32_CHUNK: u64 = 0xFFFF_FFFFu64
+
 // ---------------------------------------------------------------------------
 // Lifetime & ARC autorelease pool
 // ---------------------------------------------------------------------------
 
 /// Increment the Objective-C reference count via `CFBridgingRetain` (`null` -> `null`).
 pub fn retain(h: MtlHandle) -> MtlHandle needs { Metal4Ffi } {
-    MtlHandle.from_bits(Metal4Ffi.retain(h.bits()))
+    MtlHandle { raw: Metal4Ffi.retain(h.bits()) }
 }
 
 /// Decrement the Objective-C reference count via `CFBridgingRelease` (no-op for `null`).
@@ -60,7 +69,7 @@ pub fn pool_pop(pool: AutoreleasePool) needs { Metal4Ffi } {
 pub fn Semaphore.create(value: i64) -> Semaphore needs { Metal4Ffi } fails { MetalError } {
     let raw = Metal4Ffi.sem_create(value)
     if raw == 0 { fail .Failed { message: "dispatch_semaphore_create failed" } }
-    Semaphore.from_bits(raw)
+    Semaphore { raw: raw }
 }
 
 /// Signal the semaphore. Returns `true` if a waiting thread was woken.
@@ -85,14 +94,15 @@ pub fn Semaphore.release(s: Semaphore) needs { Metal4Ffi } {
 // Pure-C `_Atomic uint64_t` slot
 // ---------------------------------------------------------------------------
 
-/// Allocate a C11 `_Atomic uint64_t` slot initialized to `initial`.
+/// Allocate an ARC-managed C11 `_Atomic uint64_t` slot initialized to `initial`.
 pub fn AtomicSlot.new(initial: u64) -> AtomicSlot needs { Metal4Ffi } fails { MetalError } {
     let addr = Metal4Ffi.atomic_new(initial)
     if addr == 0 { fail .Failed { message: "failed to allocate atomic slot" } }
-    AtomicSlot.from_addr(addr)
+    AtomicSlot { raw: addr }
 }
 
-/// Free a slot allocated by `AtomicSlot.new`. Caller must ensure no callback references it.
+/// Release a slot allocated by `AtomicSlot.new`. Any armed GCD callback retains the
+/// underlying ARC box until completion or cancellation, so freeing after timeout is safe.
 pub fn AtomicSlot.free(s: AtomicSlot) needs { Metal4Ffi } {
     Metal4Ffi.atomic_free(s.addr())
 }
@@ -110,6 +120,21 @@ pub fn AtomicSlot.store(s: AtomicSlot, val: u64) needs { Metal4Ffi } {
 /// AcqRel fetch-add `delta`, returning the previous value (`0` if null).
 pub fn AtomicSlot.fetch_add(s: AtomicSlot, delta: u64) -> u64 needs { Metal4Ffi } {
     Metal4Ffi.atomic_fetch_add(s.addr(), delta)
+}
+
+/// SeqCst fetch-sub `delta`, returning the previous value (`0` if null).
+pub fn AtomicSlot.fetch_sub(s: AtomicSlot, delta: u64) -> u64 needs { Metal4Ffi } {
+    Metal4Ffi.atomic_fetch_sub(s.addr(), delta)
+}
+
+/// SeqCst fetch-max with `val`, returning the previous value (`0` if null).
+pub fn AtomicSlot.fetch_max(s: AtomicSlot, val: u64) -> u64 needs { Metal4Ffi } {
+    Metal4Ffi.atomic_fetch_max(s.addr(), val)
+}
+
+/// SeqCst compare-and-exchange: stores `desired` iff current value equals `expected`.
+pub fn AtomicSlot.compare_exchange(s: AtomicSlot, expected: u64, desired: u64) -> bool needs { Metal4Ffi } {
+    Metal4Ffi.atomic_cas(s.addr(), expected, desired) != 0
 }
 
 // ---------------------------------------------------------------------------
@@ -156,6 +181,21 @@ pub fn os_version() -> Size3 needs { Metal4Ffi } {
     out
 }
 
+/// Full OS version string from `NSProcessInfo.operatingSystemVersionString`.
+pub fn os_version_string() -> str needs { Metal4Ffi } {
+    let buf: [u8; 256] = [0; 256]
+    let total = Metal4Ffi.os_version_string(mut buf, 256)
+    if total < 256 {
+        return cbuf_to_str(buf, "")
+    }
+    let cap64 = total.to_u64() + 1
+    let cap: u32 = if cap64 > MAX_U32_CHUNK { 0xFFFF_FFFF } else { cap64.to_u32() }
+    let big: Vec<u8> = Vec.with_capacity(cap.to_u64())
+    for _ in 0u64..cap.to_u64() { big.push(0u8) }
+    let _ = Metal4Ffi.os_version_string(mut big, cap)
+    cbuf_to_str(big, "")
+}
+
 // ---------------------------------------------------------------------------
 // MTLDevice & MTLAllocation
 // ---------------------------------------------------------------------------
@@ -169,8 +209,16 @@ pub fn create_default_device() -> Device needs { Metal4Ffi } fails { MetalError 
 
 pub fn Device.name(dev: Device) -> str needs { Metal4Ffi } {
     let buf: [u8; 256] = [0; 256]
-    let _total = Metal4Ffi.device_name(dev.raw, mut buf, 256)
-    cbuf_to_str(buf, "")
+    let total = Metal4Ffi.device_name(dev.raw, mut buf, 256)
+    if total < 256 {
+        return cbuf_to_str(buf, "")
+    }
+    let cap64 = total.to_u64() + 1
+    let cap: u32 = if cap64 > MAX_U32_CHUNK { 0xFFFF_FFFF } else { cap64.to_u32() }
+    let big: Vec<u8> = Vec.with_capacity(cap.to_u64())
+    for _ in 0u64..cap.to_u64() { big.push(0u8) }
+    let _ = Metal4Ffi.device_name(dev.raw, mut big, cap)
+    cbuf_to_str(big, "")
 }
 
 pub fn Device.registry_id(dev: Device) -> u64 needs { Metal4Ffi } {
@@ -251,14 +299,20 @@ pub fn ResidencySet.remove(set: ResidencySet, alloc: MtlHandle) needs { Metal4Ff
 }
 
 pub fn ResidencySet.add_batch(set: ResidencySet, allocs: [MtlHandle]) needs { Metal4Ffi } {
-    if !allocs.is_empty() {
-        Metal4Ffi.residency_add_batch(set.raw, allocs, allocs.len().to_u32())
+    let off: u64 = 0
+    while off < allocs.len() {
+        let n = std.num.min(allocs.len() - off, MAX_U32_CHUNK)
+        Metal4Ffi.residency_add_batch(set.raw, allocs[off..off + n], n.to_u32())
+        off += n
     }
 }
 
 pub fn ResidencySet.remove_batch(set: ResidencySet, allocs: [MtlHandle]) needs { Metal4Ffi } {
-    if !allocs.is_empty() {
-        Metal4Ffi.residency_remove_batch(set.raw, allocs, allocs.len().to_u32())
+    let off: u64 = 0
+    while off < allocs.len() {
+        let n = std.num.min(allocs.len() - off, MAX_U32_CHUNK)
+        Metal4Ffi.residency_remove_batch(set.raw, allocs[off..off + n], n.to_u32())
+        off += n
     }
 }
 
@@ -316,16 +370,20 @@ pub fn CommandQueue.wait_drawable(q: CommandQueue, drawable: Drawable) needs { M
     Metal4Ffi.queue_wait_drawable(q.raw, drawable.raw)
 }
 
-pub fn CommandQueue.commit(q: CommandQueue, cbs: [CommandBuffer], inflight_atomic: AtomicSlot, signal_sem: Semaphore) needs { Metal4Ffi } {
-    if !cbs.is_empty() {
-        Metal4Ffi.queue_commit(q.raw, cbs, cbs.len().to_u32(), inflight_atomic.addr(), signal_sem.bits())
+pub fn CommandQueue.commit(q: CommandQueue, cbs: [CommandBuffer], inflight_atomic: AtomicSlot, signal_sem: Semaphore) needs { Metal4Ffi } fails { MetalError } {
+    if cbs.is_empty() {
+        fail .InvalidArgument { message: "command buffer slice must be non-empty" }
     }
+    let count = checked_u32_len(cbs.len())?
+    let rc = Metal4Ffi.queue_commit(q.raw, cbs, count, inflight_atomic.addr(), signal_sem.bits())
+    if rc != 0 { fail .Failed { message: "MTL4 commit failed" } }
 }
 
 pub fn CommandQueue.commit_sync(q: CommandQueue, cbs: [CommandBuffer]) needs { Metal4Ffi } fails { MetalError } {
     if cbs.is_empty() { return }
+    let count = checked_u32_len(cbs.len())?
     let err: [u8; 1024] = [0; 1024]
-    let rc = Metal4Ffi.queue_commit_sync(q.raw, cbs, cbs.len().to_u32(), mut err, ERR_BUF_CAP)
+    let rc = Metal4Ffi.queue_commit_sync(q.raw, cbs, count, mut err, ERR_BUF_CAP)
     if rc != 0 { fail .Failed { message: cbuf_to_str(err, "MTL4 commit failed") } }
 }
 
@@ -564,21 +622,25 @@ pub fn Buffer.length(buf: Buffer) -> u64 needs { Metal4Ffi } {
 }
 
 pub fn Buffer.write(buf: Buffer, offset: u64, src: [u8]) needs { Metal4Ffi } fails { MetalError } {
-    if src.is_empty() {
-        if offset > buf.length() { fail .OutOfBounds }
-        return
+    let rc = if src.is_empty() {
+        let dummy: [u8; 1] = [0; 1]
+        Metal4Ffi.buffer_write(buf.raw, offset, dummy, 0)
+    } else {
+        Metal4Ffi.buffer_write(buf.raw, offset, src, src.len())
     }
-    let rc = Metal4Ffi.buffer_write(buf.raw, offset, src, src.len())
-    if rc != 0 { fail .OutOfBounds }
+    if rc == -2 { fail .OutOfBounds }
+    if rc != 0 { fail .InvalidArgument { message: "null or non-CPU-accessible buffer" } }
 }
 
 pub fn Buffer.read(buf: Buffer, offset: u64, mut dst: [u8]) needs { Metal4Ffi } fails { MetalError } {
-    if dst.is_empty() {
-        if offset > buf.length() { fail .OutOfBounds }
-        return
+    let rc = if dst.is_empty() {
+        let dummy: [u8; 1] = [0; 1]
+        Metal4Ffi.buffer_read(buf.raw, offset, mut dummy, 0)
+    } else {
+        Metal4Ffi.buffer_read(buf.raw, offset, mut dst, dst.len())
     }
-    let rc = Metal4Ffi.buffer_read(buf.raw, offset, mut dst, dst.len())
-    if rc != 0 { fail .OutOfBounds }
+    if rc == -2 { fail .OutOfBounds }
+    if rc != 0 { fail .InvalidArgument { message: "null or non-CPU-accessible buffer" } }
 }
 
 pub fn Texture.new(dev: Device, desc: TextureDesc, label: str) -> Texture needs { Metal4Ffi } fails { MetalError } {
@@ -597,19 +659,29 @@ pub fn Texture.gpu_resource_id(tex: Texture) -> u64 needs { Metal4Ffi } {
 pub fn Texture.replace_region(
     tex: Texture, x: u32, y: u32, z: u32, w: u32, h: u32, d: u32,
     mip: u32, slice: u32, bytes: [u8], bpr: u64, bpi: u64
-) needs { Metal4Ffi } {
-    if !bytes.is_empty() {
-        Metal4Ffi.texture_replace_region(tex.raw, x, y, z, w, h, d, mip, slice, bytes, bpr, bpi)
+) needs { Metal4Ffi } fails { MetalError } {
+    let rc = if bytes.is_empty() {
+        let dummy: [u8; 1] = [0; 1]
+        Metal4Ffi.texture_replace_region(tex.raw, x, y, z, w, h, d, mip, slice, dummy, 0, bpr, bpi)
+    } else {
+        Metal4Ffi.texture_replace_region(tex.raw, x, y, z, w, h, d, mip, slice, bytes, bytes.len(), bpr, bpi)
     }
+    if rc == -2 { fail .OutOfBounds }
+    if rc != 0 { fail .InvalidArgument { message: "texture replace_region invalid argument, storage mode, or format" } }
 }
 
 pub fn Texture.get_bytes(
     tex: Texture, mut dst: [u8], bpr: u64, bpi: u64,
-    x: u32, y: u32, w: u32, h: u32, mip: u32, slice: u32
-) needs { Metal4Ffi } {
-    if !dst.is_empty() {
-        Metal4Ffi.texture_get_bytes(tex.raw, mut dst, bpr, bpi, x, y, w, h, mip, slice)
+    x: u32, y: u32, z: u32, w: u32, h: u32, d: u32, mip: u32, slice: u32
+) needs { Metal4Ffi } fails { MetalError } {
+    let rc = if dst.is_empty() {
+        let dummy: [u8; 1] = [0; 1]
+        Metal4Ffi.texture_get_bytes(tex.raw, mut dummy, 0, bpr, bpi, x, y, z, w, h, d, mip, slice)
+    } else {
+        Metal4Ffi.texture_get_bytes(tex.raw, mut dst, dst.len(), bpr, bpi, x, y, z, w, h, d, mip, slice)
     }
+    if rc == -2 { fail .OutOfBounds }
+    if rc != 0 { fail .InvalidArgument { message: "texture get_bytes invalid argument, storage mode, or format" } }
 }
 
 pub fn supports_tex_view_min_lod() -> bool needs { Metal4Ffi } {
@@ -679,6 +751,9 @@ pub fn RenderPipeline.new(
     attrs: [VertexAttrDesc], layouts: [VertexLayoutDesc], colors: [ColorAttachmentDesc],
     depth_format: u32, topology_class: u32, sample_count: u32, label: str
 ) -> RenderPipeline needs { Metal4Ffi } fails { MetalError } {
+    let attr_n = checked_u32_len(attrs.len())?
+    let layout_n = checked_u32_len(layouts.len())?
+    let color_n = checked_u32_len(colors.len())?
     provide { std.mem.Arena } {
         let vs_c = to_cstr(vs_name)?
         let fs_c = to_cstr(fs_name)?
@@ -687,9 +762,9 @@ pub fn RenderPipeline.new(
         let raw = Metal4Ffi.render_pso_new(
             compiler.raw, archive.raw, serializer.raw,
             vs_lib.raw, vs_c, fs_lib.raw, fs_c,
-            opt_slice(attrs), attrs.len().to_u32(),
-            opt_slice(layouts), layouts.len().to_u32(),
-            opt_slice(colors), colors.len().to_u32(),
+            opt_slice(attrs), attr_n,
+            opt_slice(layouts), layout_n,
+            opt_slice(colors), color_n,
             depth_format, topology_class, sample_count,
             lbl, mut err, ERR_BUF_CAP
         )
@@ -731,7 +806,8 @@ pub fn ComputePipeline.static_threadgroup_memory_length(pso: ComputePipeline) ->
 }
 
 pub fn CommandBuffer.render_encoder(cb: CommandBuffer, colors: [RenderPassColorDesc]) -> RenderEncoder needs { Metal4Ffi } fails { MetalError } {
-    let raw = Metal4Ffi.render_enc_begin(cb.raw, opt_slice(colors), colors.len().to_u32())
+    let count = checked_u32_len(colors.len())?
+    let raw = Metal4Ffi.render_enc_begin(cb.raw, opt_slice(colors), count)
     if raw == 0 { fail .Failed { message: "renderCommandEncoderWithDescriptor failed" } }
     RenderEncoder { raw: raw }
 }

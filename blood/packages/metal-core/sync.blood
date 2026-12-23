@@ -5,21 +5,42 @@
 /// `dispatch_semaphore_t`) so libdispatch listener threads never re-enter Blood.
 namespace metal_core.sync
 
+priv fn global_epoch_slot_if_init() -> port_metal4.AtomicSlot needs { port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_EVENT_EPOCH_ADDR)
+    let .Some(cell) = metal_core.clone_shared_box<port_metal4.AtomicSlot>(raw) else {
+        return port_metal4.AtomicSlot.null()
+    }
+    let out = Shared.with(cell) { s => s }
+    Shared.release(move cell)
+    out
+}
+
 priv fn global_epoch_slot() -> port_metal4.AtomicSlot needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
-    let addr = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_EVENT_EPOCH_ADDR)
-    if addr != 0 {
-        return port_metal4.AtomicSlot.from_addr(addr)
+    let existing = global_epoch_slot_if_init()
+    if !existing.is_null() {
+        return existing
     }
     let created = match (try port_metal4.AtomicSlot.new(1)) {
         .Ok(s) => s
         .Err(_) => return port_metal4.AtomicSlot.null()
     }
+    let raw = match std.hot.try_box_new_shared<Shared<port_metal4.AtomicSlot>>(Shared.new(created)) {
+        .Ok(h) => h
+        .Err(unconsumed) => {
+            Shared.release(move unconsumed)
+            created.free()
+            return port_metal4.AtomicSlot.null()
+        }
+    }
     let exp: u64 = 0
-    if port_guest_mem.GuestMemSys.global_cas(metal_core.SLOT_EVENT_EPOCH_ADDR, mut exp, created.addr()) != 0 {
+    if port_guest_mem.GuestMemSys.global_cas(metal_core.SLOT_EVENT_EPOCH_ADDR, mut exp, raw) != 0 {
         return created
     }
+    if std.hot.try_box_into_inner<Shared<port_metal4.AtomicSlot>>(raw) is .Some(loser) {
+        Shared.release(move loser)
+    }
     created.free()
-    port_metal4.AtomicSlot.from_addr(exp)
+    global_epoch_slot_if_init()
 }
 
 priv fn bump_epoch() needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
@@ -60,62 +81,11 @@ pub fn CompletionState.emitted(s: CompletionState) -> u64 needs { port_metal4.Me
     s.emitted_slot.load()
 }
 
-@derive(Copy, Eq)
-priv struct RetiredPair {
-    completed: port_metal4.AtomicSlot
-    armed: port_metal4.AtomicSlot
-}
-
-priv fn retired_pool() -> Option<Shared<Mutex<Vec<RetiredPair>>>> needs { port_guest_mem.GuestMemSys } {
-    metal_core.get_or_init_shared_slot<Mutex<Vec<RetiredPair>>>(
-        metal_core.SLOT_SYNC_RETIRED,
-        { => Shared.new_mutex([]) },
-        { move s => Shared.release_mutex(move s) },
-    )
-}
-
-priv fn retire_or_free(
-    completed: port_metal4.AtomicSlot,
-    armed: port_metal4.AtomicSlot,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
-    if armed.load() == 0 {
-        completed.free()
-        armed.free()
-        return
-    }
-    if retired_pool() is .Some(pool) {
-        Shared.with_mutex(pool) { mut list =>
-            list.push(RetiredPair { completed: completed, armed: armed })
-        }
-        Shared.release_mutex(move pool)
-    }
-}
-
-/// Free any retired `AtomicSlot` pairs whose in-flight GCD listener callback has
-/// finished (`CAS(armed, target, 0)`). Returns the number of pairs freed.
-pub fn reap_retired_slots() -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
-    let raw = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_SYNC_RETIRED)
-    let .Some(pool) = metal_core.clone_shared_box<Mutex<Vec<RetiredPair>>>(raw) else { return 0 }
-    defer Shared.release_mutex(move pool)
-    let to_free: Vec<RetiredPair> = Shared.with_mutex(pool) { mut list =>
-        let ready: Vec<RetiredPair> = []
-        let keep: Vec<RetiredPair> = []
-        for i in 0u64..list.len() {
-            let item = list[i]
-            if item.armed.load() == 0 {
-                ready.push(item)
-            } else {
-                keep.push(item)
-            }
-        }
-        list = keep
-        ready
-    }
-    for i in 0u64..to_free.len() {
-        to_free[i].completed.free()
-        to_free[i].armed.free()
-    }
-    to_free.len()
+/// Compatibility no-op: `port_metal4.AtomicSlot` is now backed by an ARC-managed
+/// box retained by armed GCD callbacks, so `close()` releases slots immediately
+/// with neither post-timeout UAF nor canceled-listener leaks.
+pub fn reap_retired_slots() -> u64 {
+    0
 }
 
 /// Create a dedicated serial `USER_INTERACTIVE` `MTLSharedEventListener`.
@@ -125,20 +95,44 @@ pub fn new_listener(name: str) -> port_metal4.SharedEventListener needs { port_m
     }
 }
 
+priv fn shared_listener_if_init() -> port_metal4.SharedEventListener needs { port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_SHARED_LISTENER)
+    let .Some(cell) = metal_core.clone_shared_box<port_metal4.SharedEventListener>(raw) else {
+        return port_metal4.SharedEventListener.null()
+    }
+    let out = Shared.with(cell) { l => l }
+    Shared.release(move cell)
+    out
+}
+
 /// Process-wide `USER_INTERACTIVE` shared-event listener.
 pub fn shared_listener() -> port_metal4.SharedEventListener needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
-    let existing = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_SHARED_LISTENER)
-    if existing != 0 {
-        return port_metal4.SharedEventListener.from_handle(port_metal4.MtlHandle.from_bits(existing))
+    let existing = shared_listener_if_init()
+    if !existing.is_null() {
+        return existing
     }
     let created = new_listener("port.mtl.shared_event_listener")?
-    let bits = created.handle().bits()
+    let raw = match std.hot.try_box_new_shared<Shared<port_metal4.SharedEventListener>>(Shared.new(created)) {
+        .Ok(h) => h
+        .Err(unconsumed) => {
+            Shared.release(move unconsumed)
+            port_metal4.release(created.handle())
+            fail .Failed { message: "failed to allocate shared event listener slot" }
+        }
+    }
     let exp: u64 = 0
-    if port_guest_mem.GuestMemSys.global_cas(metal_core.SLOT_SHARED_LISTENER, mut exp, bits) != 0 {
+    if port_guest_mem.GuestMemSys.global_cas(metal_core.SLOT_SHARED_LISTENER, mut exp, raw) != 0 {
         return created
     }
+    if std.hot.try_box_into_inner<Shared<port_metal4.SharedEventListener>>(raw) is .Some(loser) {
+        Shared.release(move loser)
+    }
     port_metal4.release(created.handle())
-    port_metal4.SharedEventListener.from_handle(port_metal4.MtlHandle.from_bits(exp))
+    let winner = shared_listener_if_init()
+    if winner.is_null() {
+        fail .Failed { message: "shared event listener slot unavailable" }
+    }
+    winner
 }
 
 priv fn alloc_slot(initial: u64) -> port_metal4.AtomicSlot needs { port_metal4.Metal4Ffi } fails { metal_core.CoreError } {
@@ -235,18 +229,18 @@ pub fn SharedEvent.share(e: SharedEvent) -> SharedEvent needs { port_metal4.Meta
 }
 
 /// Release one reference to `e`. When the final reference closes, the underlying
-/// `MTLSharedEvent` is released and atomic slots are freed (or retired until any
-/// armed pure-C GCD callback completes).
-pub fn SharedEvent.close(move e: SharedEvent) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
-    let prev = e.refs_slot.fetch_add(std.u64.MAX)
+/// `MTLSharedEvent` and ARC-managed atomic slots are released immediately (any
+/// armed GCD listener callback retains the slots it needs until completion/drop).
+pub fn SharedEvent.close(move e: SharedEvent) needs { port_metal4.Metal4Ffi } {
+    let prev = e.refs_slot.fetch_sub(1)
     port_metal4.release(e.ev.handle())
     if prev == 1 {
         e.refs_slot.free()
         e.emitted_slot.free()
         e.last_global_epoch_slot.free()
         e.observed_slot.free()
-        retire_or_free(e.completed_slot, e.armed_slot)
-        let _ = reap_retired_slots()
+        e.completed_slot.free()
+        e.armed_slot.free()
     }
 }
 
@@ -259,12 +253,12 @@ pub fn SharedEvent.emitted_value(e: SharedEvent) -> u64 needs { port_metal4.Meta
     e.emitted_slot.load()
 }
 
-pub fn SharedEvent.note_gpu_signal_emitted(e: SharedEvent, v: u64) needs { port_guest_mem.GuestMemSys } {
-    let _ = metal_core.slot_fetch_max(e.emitted_slot, v, .SeqCst)
+pub fn SharedEvent.note_gpu_signal_emitted(e: SharedEvent, v: u64) needs { port_metal4.Metal4Ffi } {
+    let _ = metal_core.slot_fetch_max(e.emitted_slot, v)
 }
 
 /// Record `v` as emitted and enqueue `signalEvent:value:` on `queue`.
-pub fn SharedEvent.signal_gpu(e: SharedEvent, queue: port_metal4.CommandQueue, v: u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+pub fn SharedEvent.signal_gpu(e: SharedEvent, queue: port_metal4.CommandQueue, v: u64) needs { port_metal4.Metal4Ffi } {
     e.note_gpu_signal_emitted(v)
     queue.signal_event(e.ev, v)
 }
@@ -275,8 +269,8 @@ pub fn SharedEvent.wait_gpu(e: SharedEvent, queue: port_metal4.CommandQueue, v: 
 }
 
 pub fn SharedEvent.note_cpu_signal_applied(e: SharedEvent, v: u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
-    let _ = metal_core.slot_fetch_max(e.emitted_slot, v, .SeqCst)
-    let prev = metal_core.slot_fetch_max(e.completed_slot, v, .AcqRel)
+    let _ = metal_core.slot_fetch_max(e.emitted_slot, v)
+    let prev = metal_core.slot_fetch_max(e.completed_slot, v)
     if v > prev {
         bump_epoch()
     }
@@ -288,23 +282,18 @@ pub fn SharedEvent.signal_cpu(e: SharedEvent, v: u64) needs { port_metal4.Metal4
     e.note_cpu_signal_applied(v)
 }
 
-priv fn maybe_notify_observer(e: SharedEvent, v: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn maybe_notify_observer(e: SharedEvent, v: u64) needs { port_metal4.Metal4Ffi } {
     if !e.on_observe_slot.is_null() {
-        let prev = metal_core.slot_fetch_max(e.observed_slot, v, .AcqRel)
+        let prev = metal_core.slot_fetch_max(e.observed_slot, v)
         if v > prev {
-            let _ = port_guest_mem.GuestMemSys.atomic_rmw_u64(
-                e.on_observe_slot.addr(),
-                port_guest_mem.RmwOp.Add.to_u32(),
-                1,
-                port_guest_mem.Ordering.Release.to_u32(),
-            )
+            let _ = e.on_observe_slot.fetch_add(1)
         }
     }
 }
 
 pub fn SharedEvent.record_observed(e: SharedEvent, v: u64) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
     maybe_notify_observer(e, v)
-    let prev = metal_core.slot_fetch_max(e.completed_slot, v, .AcqRel)
+    let prev = metal_core.slot_fetch_max(e.completed_slot, v)
     if v > prev {
         bump_epoch()
         v
@@ -330,7 +319,7 @@ priv fn poll_and_arm(e: SharedEvent, emitted_hint: u64) -> u64 needs { port_meta
     }
     if cur < std.u64.MAX {
         let next = cur + 1
-        if metal_core.slot_cas(e.armed_slot, 0, next, .AcqRel, .Acquire) {
+        if metal_core.slot_cas(e.armed_slot, 0, next) {
             match (try shared_listener()) {
                 .Ok(listener) => {
                     let epoch_slot = global_epoch_slot()
@@ -344,7 +333,7 @@ priv fn poll_and_arm(e: SharedEvent, emitted_hint: u64) -> u64 needs { port_meta
                     )
                 }
                 .Err(_) => {
-                    let _ = metal_core.slot_cas(e.armed_slot, next, 0, .Release, .Relaxed)
+                    let _ = metal_core.slot_cas(e.armed_slot, next, 0)
                 }
             }
         }
@@ -425,6 +414,7 @@ pub fn SharedEvent.arm_waiter_with_listener(
     let sem = try { port_metal4.Semaphore.create(0)? } catch {
         err => fail metal_core.err_from_metal(err)
     }
+    errdefer sem.release()
     let armed = alloc_slot(if target == 0 { 1 } else { target })?
     let ev_ref = e.share()
     let armed_arg = if target == 0 { port_metal4.AtomicSlot.null() } else { armed }
@@ -467,15 +457,11 @@ pub fn CompletionWaiter.wait_ms(w: CompletionWaiter, timeout_ms: u64) -> port_me
 }
 
 /// Release a `CompletionWaiter`'s semaphore, retained event handle, and armed slot.
-pub fn CompletionWaiter.close(mut w: CompletionWaiter) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+pub fn CompletionWaiter.close(mut w: CompletionWaiter) needs { port_metal4.Metal4Ffi } {
     if w.closed { return }
     w.closed = true
     w.sem.release()
-    if w.armed_slot.load() == 0 {
-        w.armed_slot.free()
-    } else {
-        retire_or_free(port_metal4.AtomicSlot.null(), w.armed_slot)
-    }
+    w.armed_slot.free()
     let ev_ref = w.event
     SharedEvent.close(move ev_ref)
 }

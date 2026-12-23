@@ -68,9 +68,8 @@ test "buffer retain release bounds and cpu roundtrip" {
         assert allocation_size(buf.handle()) >= 64
 
         // Retain extra reference, drop original, verify handle remains live.
-        let extra = retain(buf.handle())
+        let buf2 = buf.retain()
         release(buf.handle())
-        let buf2 = Buffer.from_handle(extra)
         defer release(buf2.handle())
 
         let payload: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0xAA, 0xBB, 0xCC, 0xDD]
@@ -221,7 +220,7 @@ test "metal4 compute dispatch writes 42 and empty commit feedback" {
         defer done_sem.release()
         cb.begin(alloc)
         cb.end()
-        queue.commit([cb], inflight, done_sem)
+        queue.commit([cb], inflight, done_sem)?
         assert done_sem.wait_ns(5_000_000_000)? == .Signaled
         assert inflight.load() == 0
         alloc.reset()
@@ -340,9 +339,9 @@ test "texture sampler view render clear layer capture and metalfx" {
         px[1] = 0x20
         px[2] = 0x30
         px[3] = 0xFF
-        tex.replace_region(0, 0, 0, 4, 4, 1, 0, 0, px, 16, 0)
+        tex.replace_region(0, 0, 0, 4, 4, 1, 0, 0, px, 16, 0)?
         let out: [u8; 64] = [0; 64]
-        tex.get_bytes(mut out, 16, 0, 0, 0, 4, 4, 0, 0)
+        tex.get_bytes(mut out, 16, 0, 0, 0, 0, 4, 4, 1, 0, 0)?
         assert out[0] == 0x10 && out[1] == 0x20 && out[2] == 0x30 && out[3] == 0xFF
 
         let view = tex.new_view(PIXEL_FORMAT_RGBA8_UNORM, TEXTURE_TYPE_2D, 0, 1, 0, 1, SWIZZLE_IDENTITY, -1.0f32)?
@@ -408,7 +407,7 @@ test "texture sampler view render clear layer capture and metalfx" {
         queue.commit_sync([cb])?
 
         let rendered: [u8; 64] = [0; 64]
-        tex.get_bytes(mut rendered, 16, 0, 0, 0, 4, 4, 0, 0)
+        tex.get_bytes(mut rendered, 16, 0, 0, 0, 0, 4, 4, 1, 0, 0)?
         // Fullscreen triangle outputs solid green (0, 255, 0, 255).
         assert rendered[0] == 0 && rendered[1] == 255 && rendered[2] == 0 && rendered[3] == 255
 
@@ -423,9 +422,27 @@ test "texture sampler view render clear layer capture and metalfx" {
         assert !capture_is_capturing()
         let _trace_ok = capture_supports_trace()
 
-        // MTL4FXSpatialScaler availability + creation if supported.
+        // MTL4FXSpatialScaler availability + creation & encode (clears transient attachments) if supported.
         if supports_spatial_scaler(dev) {
             let scaler = SpatialScaler.new(dev, compiler, 64, 64, 128, 128, PIXEL_FORMAT_RGBA8_UNORM, PIXEL_FORMAT_RGBA8_UNORM, FX_COLOR_PERCEPTUAL)?
+            let in_td = TextureDesc.shared_2d(PIXEL_FORMAT_RGBA8_UNORM, 64, 64, TEXTURE_USAGE_SHADER_READ)
+            in_td.storage_mode = STORAGE_MODE_PRIVATE
+            let out_td = TextureDesc.shared_2d(PIXEL_FORMAT_RGBA8_UNORM, 128, 128, TEXTURE_USAGE_RENDER_TARGET | TEXTURE_USAGE_SHADER_WRITE | TEXTURE_USAGE_SHADER_READ)
+            out_td.storage_mode = STORAGE_MODE_PRIVATE
+            let in_t = Texture.new(dev, in_td, "fx-in")?
+            let out_t = Texture.new(dev, out_td, "fx-out")?
+            let fx_fence = Fence.new(dev)?
+            res.add_batch([in_t.handle(), out_t.handle()])
+            res.commit()
+            cb.begin(alloc)
+            scaler.encode(cb, in_t, out_t, 64, 64, fx_fence)
+            cb.end()
+            queue.commit_sync([cb])?
+            res.remove_batch([in_t.handle(), out_t.handle()])
+            res.commit()
+            release(fx_fence.handle())
+            release(in_t.handle())
+            release(out_t.handle())
             release(scaler.handle())
         }
     }
@@ -486,5 +503,531 @@ test "pipeline serializer writes archive and archive reloads pso" {
             // Opening a missing archive fails honestly.
             assert (try Archive.open(dev, std.path.join(tmp.path(), "missing.mtlarc"))).is_err()
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// v2 ABI layout, hardening (#82), and additive surface tests
+// ---------------------------------------------------------------------------
+
+test "v2 repr C nopad struct sizes and alignments match C header" {
+    assert std.mem.size_of<SizeAndAlign>() == 16 && std.mem.align_of<SizeAndAlign>() == 8
+    assert std.mem.size_of<TextureInfo>() == 48 && std.mem.align_of<TextureInfo>() == 4
+    assert std.mem.size_of<HeapDesc>() == 24 && std.mem.align_of<HeapDesc>() == 8
+    assert std.mem.size_of<StencilDesc>() == 24 && std.mem.align_of<StencilDesc>() == 4
+    assert std.mem.size_of<DepthStencilDesc>() == 64 && std.mem.align_of<DepthStencilDesc>() == 4
+    assert std.mem.size_of<SamplerDescV2>() == 64 && std.mem.align_of<SamplerDescV2>() == 4
+    assert std.mem.size_of<VertexLayoutDescV2>() == 16 && std.mem.align_of<VertexLayoutDescV2>() == 4
+    assert std.mem.size_of<RenderPipelineOpts>() == 40 && std.mem.align_of<RenderPipelineOpts>() == 4
+    assert std.mem.size_of<ComputePipelineOpts>() == 40 && std.mem.align_of<ComputePipelineOpts>() == 4
+    assert std.mem.size_of<RenderPassColorDescV2>() == 88 && std.mem.align_of<RenderPassColorDescV2>() == 8
+    assert std.mem.size_of<RenderPassDepthDesc>() == 64 && std.mem.align_of<RenderPassDepthDesc>() == 8
+    assert std.mem.size_of<RenderPassStencilDesc>() == 56 && std.mem.align_of<RenderPassStencilDesc>() == 8
+    assert std.mem.size_of<SamplePosition>() == 8 && std.mem.align_of<SamplePosition>() == 4
+    assert std.mem.size_of<RenderPassDesc>() == 40 && std.mem.align_of<RenderPassDesc>() == 8
+    assert std.mem.size_of<Viewport>() == 48 && std.mem.align_of<Viewport>() == 8
+    assert std.mem.size_of<ScissorRect>() == 16 && std.mem.align_of<ScissorRect>() == 4
+    assert std.mem.size_of<LayerMetrics>() == 40 && std.mem.align_of<LayerMetrics>() == 8
+}
+
+test "hardening atomic box lifetime global epoch utf8 truncation and os version string" {
+    provide { Metal4Ffi } {
+        let pool = pool_push()
+        defer pool_pop(pool)
+
+        let dev = create_default_device()?
+        defer release(dev.handle())
+
+        // os_version_string & small-cap UTF-8-safe truncation
+        let os_str = os_version_string()
+        let ver = os_version()
+        assert !os_str.is_empty()
+        assert os_str.contains("${ver.x}")
+        for cap in 0u32..33u32 {
+            let tmp: [u8; 32] = [0xAA; 32]
+            let total = Metal4Ffi.os_version_string(mut tmp, cap)
+            assert total.to_u64() == os_str.len()
+            if cap > 0 {
+                let n: u64 = 0
+                while n < cap.to_u64() && tmp[n] != 0 { n += 1 }
+                assert n < cap.to_u64()
+                assert (try std.text.from_utf8_slice(tmp[0..n])).is_ok()
+            }
+        }
+
+        // UTF-8 error truncation across every cap 1..=64 using multi-byte UTF-8 path
+        provide { std.mem.Arena } {
+            let utf8_path = to_cstr("/nonexistent/café_€_😀.mtlarc")?
+            for cap in 1u32..65u32 {
+                let err_buf: [u8; 64] = [0xFF; 64]
+                let h = Metal4Ffi.archive_new_from_path(
+                    dev.handle().bits(),
+                    utf8_path,
+                    mut err_buf,
+                    cap,
+                )
+                assert h == 0
+                let n: u64 = 0
+                while n < cap.to_u64() && err_buf[n] != 0 { n += 1 }
+                assert n < cap.to_u64()
+                assert (try std.text.from_utf8_slice(err_buf[0..n])).is_ok()
+            }
+        }
+
+        // AtomicSlot fetch_sub / fetch_max / compare_exchange and misaligned safety
+        let slot = AtomicSlot.new(10)?
+        assert slot.fetch_sub(3) == 10 && slot.load() == 7
+        assert slot.fetch_max(20) == 7 && slot.load() == 20
+        assert slot.fetch_max(12) == 20 && slot.load() == 20
+        assert !slot.compare_exchange(19, 99) && slot.load() == 20
+        assert slot.compare_exchange(20, 42) && slot.load() == 42
+        slot.free()
+
+        provide { std.Unsafe } {
+            let bad = AtomicSlot.from_addr(3)
+            assert bad.load() == 0
+            bad.store(9)
+            assert bad.fetch_add(1) == 0
+            assert bad.fetch_sub(1) == 0
+            assert bad.fetch_max(5) == 0
+            assert !bad.compare_exchange(0, 1)
+            bad.free()
+        }
+
+        // ARC-managed AspfAtomicBox: free completed/armed while armed on event, then signal -> no UAF.
+        let listener = SharedEventListener.new("port.metal4.test.arcbox", false)?
+        defer release(listener.handle())
+        let sem = Semaphore.create(0)?
+        defer sem.release()
+        let ev = SharedEvent.new(dev)?
+        defer release(ev.handle())
+        let completed_drop = AtomicSlot.new(0)?
+        let armed_drop = AtomicSlot.new(5)?
+        let epoch = AtomicSlot.new(100)?
+        defer epoch.free()
+        ev.notify_atomic(listener, 5, completed_drop, epoch, armed_drop, sem)
+        completed_drop.free()
+        armed_drop.free()
+        ev.set_signaled_value(5)
+        assert sem.wait_ns(5_000_000_000)? == .Signaled
+        assert epoch.load() == 101
+
+        // global_epoch increments even when completed == AtomicSlot.null().
+        ev.notify_atomic(listener, 6, AtomicSlot.null(), epoch, AtomicSlot.null(), sem)
+        ev.set_signaled_value(6)
+        assert sem.wait_ns(5_000_000_000)? == .Signaled
+        assert epoch.load() == 102
+
+        // Free AtomicSlot while armed on an event destroyed before ever signaling -> no leak/crash.
+        let ev_never = SharedEvent.new(dev)?
+        let never_slot = AtomicSlot.new(0)?
+        ev_never.notify_atomic(listener, 999, never_slot, AtomicSlot.null(), AtomicSlot.null(), Semaphore.null())
+        never_slot.free()
+        release(ev_never.handle())
+    }
+}
+
+test "hardening buffer storage modes pso validation nan min lod and texture oob" {
+    provide { Metal4Ffi } {
+        let pool = pool_push()
+        defer pool_pop(pool)
+
+        let dev = create_default_device()?
+        defer release(dev.handle())
+
+        // Distinct -1 (InvalidArgument) vs -2 (OutOfBounds), including empty slices
+        let empty: [u8; 0] = []
+        assert (try Buffer.null().write(0, [])) is .Err(.InvalidArgument { .. })
+        assert (try Buffer.null().read(0, mut empty)) is .Err(.InvalidArgument { .. })
+
+        let shared = Buffer.new(dev, 16, RESOURCE_STORAGE_SHARED, "s")?
+        defer release(shared.handle())
+        shared.write(16, [])?
+        shared.read(16, mut empty)?
+        assert (try shared.write(17, [])) is .Err(.OutOfBounds)
+        assert (try shared.read(17, mut empty)) is .Err(.OutOfBounds)
+        let data: [u8; 4] = [1, 2, 3, 4]
+        assert (try shared.write(14, data)) is .Err(.OutOfBounds)
+
+        let priv_b = Buffer.new(dev, 16, RESOURCE_STORAGE_PRIVATE, "p")?
+        defer release(priv_b.handle())
+        assert (try priv_b.write(0, [])) is .Err(.InvalidArgument { .. })
+        assert (try priv_b.read(0, mut empty)) is .Err(.InvalidArgument { .. })
+        assert (try Buffer.new_with_bytes(dev, data, RESOURCE_STORAGE_PRIVATE, "bad")).is_err()
+        assert (try Buffer.new_with_bytes(dev, data, RESOURCE_STORAGE_MEMORYLESS, "bad")).is_err()
+
+        // Memoryless buffer: Metal forbids MTLStorageModeMemoryless on MTLBuffer
+        // (IOGPUMetalBuffer asserts without our guard); rejected eagerly as Err,
+        // and Memoryless texture CPU access fails with InvalidArgument.
+        assert (try Buffer.new(dev, 16, RESOURCE_STORAGE_MEMORYLESS, "memless")).is_err()
+        assert (try dev.heap_buffer_size_align(16, RESOURCE_STORAGE_MEMORYLESS)).is_err()
+        assert (try Heap.new(dev, HeapDesc.automatic(4096, RESOURCE_STORAGE_MEMORYLESS), "ml-heap")).is_err()
+        let mtd = TextureDesc.shared_2d(PIXEL_FORMAT_RGBA8_UNORM, 4, 4, TEXTURE_USAGE_RENDER_TARGET)
+        mtd.storage_mode = STORAGE_MODE_MEMORYLESS
+        if (try Texture.new(dev, mtd, "ml-tex")) is .Ok(ml_tex) {
+            defer release(ml_tex.handle())
+            let ml_px: [u8; 64] = [0; 64]
+            assert (try ml_tex.replace_region(0, 0, 0, 4, 4, 1, 0, 0, ml_px, 16, 0)) is .Err(.InvalidArgument { .. })
+            assert (try ml_tex.get_bytes(mut ml_px, 16, 0, 0, 0, 0, 4, 4, 1, 0, 0)) is .Err(.InvalidArgument { .. })
+            assert (try ml_tex.replace_region(0, 0, 0, 4, 4, 1, 0, 0, [], 16, 0)) is .Err(.InvalidArgument { .. })
+        }
+
+        // CommandQueue.commit rejects empty slice, null queue, and null CB
+        let q = CommandQueue.new(dev)?
+        defer release(q.handle())
+        assert (try q.commit([], AtomicSlot.null(), Semaphore.null())) is .Err(.InvalidArgument { .. })
+        assert (try q.commit([CommandBuffer.null()], AtomicSlot.null(), Semaphore.null())) is .Err(.Failed { .. })
+        let cb = CommandBuffer.new(dev)?
+        defer release(cb.handle())
+        assert (try CommandQueue.null().commit([cb], AtomicSlot.null(), Semaphore.null())) is .Err(.Failed { .. })
+
+        // Render PSO validation: vd.attributes >= 31, vd.layouts >= 31, mismatched fs_lib/fs_name
+        let rmsl = "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 vs_m() { return float4(0); }\nfragment float4 fs_m() { return float4(1); }\n"
+        let lib = Library.from_source(dev, rmsl, LANG_VERSION_DEFAULT, MATH_MODE_SAFE, false)?
+        defer release(lib.handle())
+        let comp = Compiler.new(dev)?
+        defer release(comp.handle())
+        let cols = [ColorAttachmentDesc.opaque(PIXEL_FORMAT_RGBA8_UNORM)]
+        assert (try RenderPipeline.new(comp, Archive.null(), PipelineSerializer.null(), lib, "vs_m", lib, "", [], [], cols, 0, TOPOLOGY_TRIANGLE, 1, "")).is_err()
+        assert (try RenderPipeline.new(comp, Archive.null(), PipelineSerializer.null(), lib, "vs_m", Library.null(), "fs_m", [], [], cols, 0, TOPOLOGY_TRIANGLE, 1, "")).is_err()
+        let bad_attr = [VertexAttrDesc { index: 31, format: 0, offset: 0, buffer_index: 0 }]
+        assert (try RenderPipeline.new(comp, Archive.null(), PipelineSerializer.null(), lib, "vs_m", lib, "fs_m", bad_attr, [], cols, 0, TOPOLOGY_TRIANGLE, 1, "")).is_err()
+        let bad_attr_bi = [VertexAttrDesc { index: 0, format: 0, offset: 0, buffer_index: 31 }]
+        assert (try RenderPipeline.new(comp, Archive.null(), PipelineSerializer.null(), lib, "vs_m", lib, "fs_m", bad_attr_bi, [], cols, 0, TOPOLOGY_TRIANGLE, 1, "")).is_err()
+        let bad_lay = [VertexLayoutDesc { buffer_index: 31, stride: 16 }]
+        assert (try RenderPipeline.new(comp, Archive.null(), PipelineSerializer.null(), lib, "vs_m", lib, "fs_m", [], bad_lay, cols, 0, TOPOLOGY_TRIANGLE, 1, "")).is_err()
+        let bad_lay2 = [VertexLayoutDescV2 { buffer_index: 31, stride: 16, step_function: VERTEX_STEP_PER_VERTEX, step_rate: 1 }]
+        assert (try RenderPipeline.new_v2(comp, Archive.null(), PipelineSerializer.null(), lib, "vs_m", lib, "fs_m", [], bad_lay2, cols, RenderPipelineOpts.defaults(), "")).is_err()
+
+        // NaN min_lod rejected in texture_new_view
+        let td = TextureDesc.shared_2d(PIXEL_FORMAT_RGBA8_UNORM, 4, 4, TEXTURE_USAGE_SHADER_READ)
+        let tex = Texture.new(dev, td, "t4")?
+        defer release(tex.handle())
+        assert (try tex.new_view(PIXEL_FORMAT_RGBA8_UNORM, TEXTURE_TYPE_2D, 0, 1, 0, 1, SWIZZLE_IDENTITY, std.f32.NAN)).is_err()
+
+        // replace_region / get_bytes bounds & storage checks
+        let small: [u8; 16] = [0; 16]
+        let ok64: [u8; 64] = [0; 64]
+        assert (try tex.replace_region(0, 0, 0, 4, 4, 1, 0, 0, small, 16, 0)) is .Err(.OutOfBounds)
+        assert (try tex.get_bytes(mut small, 16, 0, 0, 0, 0, 4, 4, 1, 0, 0)) is .Err(.OutOfBounds)
+        assert (try tex.replace_region(2, 0, 0, 4, 4, 1, 0, 0, ok64, 16, 0)) is .Err(.OutOfBounds)
+        assert (try tex.replace_region(0, 0, 0, 4, 4, 1, 1, 0, ok64, 16, 0)) is .Err(.OutOfBounds)
+        assert (try tex.replace_region(0, 0, 0, 4, 4, 1, 0, 1, ok64, 16, 0)) is .Err(.OutOfBounds)
+        assert (try tex.replace_region(0, 0, 0, 4, 4, 1, 0, 0, [], 16, 0)) is .Err(.OutOfBounds)
+        assert (try Texture.null().replace_region(0, 0, 0, 1, 1, 1, 0, 0, [], 4, 0)) is .Err(.InvalidArgument { .. })
+
+        let ptd = TextureDesc.shared_2d(PIXEL_FORMAT_RGBA8_UNORM, 4, 4, TEXTURE_USAGE_SHADER_READ)
+        ptd.storage_mode = STORAGE_MODE_PRIVATE
+        let ptex = Texture.new(dev, ptd, "pt4")?
+        defer release(ptex.handle())
+        assert (try ptex.replace_region(0, 0, 0, 4, 4, 1, 0, 0, ok64, 16, 0)) is .Err(.InvalidArgument { .. })
+        assert (try ptex.get_bytes(mut ok64, 16, 0, 0, 0, 0, 4, 4, 1, 0, 0)) is .Err(.InvalidArgument { .. })
+
+        // 3D texture replace_region / get_bytes (z, d) roundtrip & invalid bpi check
+        let td3 = TextureDesc {
+            texture_type: TEXTURE_TYPE_3D
+            pixel_format: PIXEL_FORMAT_RGBA8_UNORM
+            width: 2
+            height: 2
+            depth: 2
+            mipmap_level_count: 1
+            sample_count: 1
+            array_length: 1
+            storage_mode: STORAGE_MODE_SHARED
+            usage: TEXTURE_USAGE_SHADER_READ
+            hazard_tracking_mode: HAZARD_TRACKING_UNTRACKED
+            swizzle_rgba_packed: SWIZZLE_IDENTITY
+            has_swizzle: 0
+        }
+        let tex3 = Texture.new(dev, td3, "t3d")?
+        defer release(tex3.handle())
+        let vol: [u8; 32] = [0; 32]
+        vol[0] = 0x11
+        vol[16] = 0x99
+        assert (try tex3.replace_region(0, 0, 0, 2, 2, 2, 0, 0, vol, 8, 8)) is .Err(.InvalidArgument { .. })
+        tex3.replace_region(0, 0, 0, 2, 2, 2, 0, 0, vol, 8, 16)?
+        let slice1: [u8; 16] = [0; 16]
+        tex3.get_bytes(mut slice1, 8, 16, 0, 0, 1, 2, 2, 1, 0, 0)?
+        assert slice1[0] == 0x99
+
+        // CAMetalLayer rejects non-finite / negative dimensions
+        let layer = MetalLayer.new()?
+        defer release(layer.handle())
+        assert (try layer.configure(dev, PIXEL_FORMAT_BGRA8_UNORM, std.f64.NAN, 64.0, true, 3, 0)).is_err()
+        assert (try layer.configure(dev, PIXEL_FORMAT_BGRA8_UNORM, 64.0, std.f64.INFINITY, true, 3, 0)).is_err()
+        assert (try layer.configure(dev, PIXEL_FORMAT_BGRA8_UNORM, -4.0, 64.0, true, 3, 0)).is_err()
+
+        // Safe null-handle guard for set_depth_bounds (do NOT call on live AGX G15 encoder)
+        RenderEncoder.null().set_depth_bounds(0.0f32, 1.0f32)
+    }
+}
+
+test "v2 heap depth stencil view pool sampler render pass depth and compute blits" {
+    provide { Metal4Ffi } {
+        let pool = pool_push()
+        defer pool_pop(pool)
+
+        let dev = create_default_device()?
+        defer release(dev.handle())
+
+        // Device v2 queries
+        let _f32 = dev.supports_float32_filtering()
+        let _bc = dev.supports_bc_compression()
+        assert dev.min_linear_tex_align(PIXEL_FORMAT_RGBA8_UNORM) > 0
+        assert dev.min_tex_buf_align(PIXEL_FORMAT_RGBA8_UNORM) > 0
+        let _ts_freq = dev.timestamp_frequency()
+
+        // Placement heap + placed buffer/texture
+        let shared_opts = RESOURCE_STORAGE_SHARED | RESOURCE_HAZARD_TRACKED
+        let bsa = dev.heap_buffer_size_align(256, shared_opts)?
+        assert bsa.size >= 256 && bsa.align > 0
+        let td = TextureDesc {
+            texture_type: TEXTURE_TYPE_2D
+            pixel_format: PIXEL_FORMAT_RGBA8_UNORM
+            width: 4
+            height: 4
+            depth: 1
+            mipmap_level_count: 1
+            sample_count: 1
+            array_length: 1
+            storage_mode: STORAGE_MODE_SHARED
+            usage: TEXTURE_USAGE_SHADER_READ | TEXTURE_USAGE_SHADER_WRITE
+            hazard_tracking_mode: HAZARD_TRACKING_TRACKED
+            swizzle_rgba_packed: SWIZZLE_IDENTITY
+            has_swizzle: 0
+        }
+        let tsa = dev.heap_texture_size_align(td)?
+        assert tsa.size > 0 && tsa.align > 0
+        let tex_off = ((bsa.size + tsa.align - 1) / tsa.align) * tsa.align
+        let heap_sz = tex_off + tsa.size + 65536
+        let heap = Heap.new(dev, HeapDesc.placement(heap_sz, shared_opts), "v2-heap")?
+        defer release(heap.handle())
+        assert heap.size() >= heap_sz
+        let _used = heap.used_size()
+        let _cur = heap.current_allocated_size()
+        assert resource_storage_mode(heap.handle()) == STORAGE_MODE_SHARED
+        let _ropts = resource_options(heap.handle())
+        set_label(heap.handle(), "v2-heap-renamed")?
+
+        let pbuf = heap.new_buffer_at(256, shared_opts, 0, "placed-buf")?
+        defer release(pbuf.handle())
+        let ptex = heap.new_texture_at(td, tex_off, "placed-tex")?
+        defer release(ptex.handle())
+        // OOB offset and automatic-on-placement fail honestly
+        assert (try heap.new_buffer_at(256, shared_opts, heap.size(), "oob")).is_err()
+        assert (try heap.new_buffer(256, shared_opts, "wrong-type")).is_err()
+
+        let tinfo = ptex.info()?
+        assert tinfo.width == 4 && tinfo.height == 4 && tinfo.pixel_format == PIXEL_FORMAT_RGBA8_UNORM
+        assert tinfo.storage_mode == STORAGE_MODE_SHARED && tinfo.framebuffer_only == 0
+
+        // MTLTextureViewPool
+        if dev.supports_tex_view_pool() {
+            let vp = TextureViewPool.new(dev, 4, "v2-vp")?
+            defer release(vp.handle())
+            let r0 = vp.set(ptex, 0)?
+            let r1 = vp.set_desc(ptex, PIXEL_FORMAT_RGBA8_UNORM, TEXTURE_TYPE_2D, 0, 1, 0, 1, SWIZZLE_IDENTITY, -1.0f32, 1)?
+            assert r0 != 0 && r1 != 0
+            // OOB index and NaN min_lod rejected
+            assert (try vp.set(ptex, 4)).is_err()
+            assert (try vp.set_desc(ptex, PIXEL_FORMAT_RGBA8_UNORM, TEXTURE_TYPE_2D, 0, 1, 0, 1, SWIZZLE_IDENTITY, std.f32.NAN, 2)).is_err()
+            // Buffer-backed texture & view pool slot
+            let row_align = dev.min_linear_tex_align(PIXEL_FORMAT_RGBA8_UNORM)
+            let bpr = ((16 + row_align - 1) / row_align) * row_align
+            let btex_buf = Buffer.new(dev, bpr * 4, RESOURCE_STORAGE_SHARED | RESOURCE_HAZARD_UNTRACKED, "btex-buf")?
+            defer release(btex_buf.handle())
+            let btd = TextureDesc.shared_2d(PIXEL_FORMAT_RGBA8_UNORM, 4, 4, TEXTURE_USAGE_SHADER_READ)
+            let btex = btex_buf.new_texture(btd, 0, bpr, "btex")?
+            release(btex.handle())
+            let r2 = vp.set_buffer(btex_buf, btd, 0, bpr, 2)?
+            assert r2 != 0
+        }
+
+        // DepthStencilState
+        let dsd = DepthStencilDesc.depth_only(COMPARE_LESS_EQUAL, true)
+        dsd.has_front_stencil = 1
+        dsd.front.depth_stencil_pass_op = STENCIL_OP_REPLACE
+        let dss = DepthStencilState.new(dev, dsd, "v2-dss")?
+        defer release(dss.handle())
+        let bad_dsd = DepthStencilDesc.depth_only(99, false)
+        assert (try DepthStencilState.new(dev, bad_dsd, "")).is_err()
+
+        // Sampler v2
+        let sd2 = SamplerDescV2.linear_clamp()
+        sd2.max_anisotropy = 4
+        sd2.s_addr = SAMPLER_ADDR_CLAMP_TO_BORDER
+        sd2.border_color = SAMPLER_BORDER_OPAQUE_WHITE
+        sd2.compare_fn = COMPARE_LESS
+        let smp2 = SamplerState.new_v2(dev, sd2, "v2-smp")?
+        defer release(smp2.handle())
+        assert smp2.gpu_resource_id() != 0
+        let bad_sd2 = SamplerDescV2.linear_clamp()
+        bad_sd2.max_anisotropy = 32
+        assert (try SamplerState.new_v2(dev, bad_sd2, "")).is_err()
+        let nan_sd2 = SamplerDescV2.linear_clamp()
+        nan_sd2.lod_bias = std.f32.NAN
+        assert (try SamplerState.new_v2(dev, nan_sd2, "")).is_err()
+
+        // ArgumentTable v2 with attribute strides
+        let atbl = ArgumentTable.new_v2(
+            dev, 2, 0, 0,
+            ArgumentTableFlags { init_bindings: true, support_attr_strides: true },
+            "v2-atbl",
+        )?
+        defer release(atbl.handle())
+        atbl.set_address_stride(pbuf.gpu_address(), 16, 0)
+
+        // Labeled queue, batch residency, debug markers, render pass v2 w/ depth attachment
+        let q = CommandQueue.new_labeled(dev, "v2-queue")?
+        defer release(q.handle())
+        let res = ResidencySet.new(dev, 16, "v2-res")?
+        defer release(res.handle())
+        let color_tex = Texture.new(dev, TextureDesc.shared_2d(PIXEL_FORMAT_RGBA8_UNORM, 4, 4, TEXTURE_USAGE_RENDER_TARGET | TEXTURE_USAGE_SHADER_READ), "c")?
+        defer release(color_tex.handle())
+        let depth_desc = TextureDesc.shared_2d(PIXEL_FORMAT_DEPTH32_FLOAT, 4, 4, TEXTURE_USAGE_RENDER_TARGET)
+        depth_desc.storage_mode = STORAGE_MODE_PRIVATE
+        let depth_tex = Texture.new(dev, depth_desc, "d")?
+        defer release(depth_tex.handle())
+        let src_buf = Buffer.new(dev, 64, RESOURCE_STORAGE_SHARED | RESOURCE_HAZARD_UNTRACKED, "src")?
+        defer release(src_buf.handle())
+        let dst_buf = Buffer.new(dev, 64, RESOURCE_STORAGE_SHARED | RESOURCE_HAZARD_UNTRACKED, "dst")?
+        defer release(dst_buf.handle())
+        let mip_desc = TextureDesc.shared_2d(PIXEL_FORMAT_RGBA8_UNORM, 4, 4, TEXTURE_USAGE_SHADER_READ | TEXTURE_USAGE_SHADER_WRITE)
+        mip_desc.mipmap_level_count = 3
+        let mip_tex = Texture.new(dev, mip_desc, "mip")?
+        defer release(mip_tex.handle())
+        let copy_tex = Texture.new(dev, TextureDesc.shared_2d(PIXEL_FORMAT_RGBA8_UNORM, 4, 4, TEXTURE_USAGE_SHADER_READ | TEXTURE_USAGE_SHADER_WRITE), "cp")?
+        defer release(copy_tex.handle())
+
+        res.add_batch([heap.handle(), color_tex.handle(), depth_tex.handle(), src_buf.handle(), dst_buf.handle(), mip_tex.handle(), copy_tex.handle()])
+        res.commit()
+        q.add_residency_batch([res])
+        defer q.remove_residency_batch([res])
+
+        let alloc = CommandAllocator.new(dev)?
+        defer release(alloc.handle())
+        let cb = CommandBuffer.new(dev)?
+        defer release(cb.handle())
+
+        let comp = Compiler.new(dev)?
+        defer release(comp.handle())
+        let rmsl = "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 vs2(uint vid [[vertex_id]]) {\n    float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n    return float4(p[vid], 0.5, 1.0);\n}\nfragment float4 fs2() { return float4(0.0, 0.0, 1.0, 1.0); }\nkernel void cs2() {}\n"
+        let rlib = comp.library_from_source("v2-lib", rmsl, LANG_VERSION_DEFAULT, MATH_MODE_SAFE, false)?
+        defer release(rlib.handle())
+        let rpso = RenderPipeline.new_v2(
+            comp, Archive.null(), PipelineSerializer.null(),
+            rlib, "vs2", rlib, "fs2",
+            [], [], [ColorAttachmentDesc.opaque(PIXEL_FORMAT_RGBA8_UNORM)],
+            RenderPipelineOpts.defaults(), "v2-rpso",
+        )?
+        defer release(rpso.handle())
+        let cpso = ComputePipeline.new_v2(
+            comp, Archive.null(), PipelineSerializer.null(),
+            rlib, "cs2", ComputePipelineOpts.defaults(), "v2-cpso",
+        )?
+        defer release(cpso.handle())
+
+        cb.begin(alloc)
+        cb.use_residency_batch([res])
+        cb.push_debug_group("v2-pass")?
+
+        let rp = cb.render_encoder_v2(
+            [RenderPassColorDescV2.clear_store(color_tex, 1.0, 0.0, 0.0, 1.0)],
+            .Some(RenderPassDepthDesc.clear_store(depth_tex, 1.0)),
+            .None,
+            .Some(RenderPassDesc.defaults()),
+            [],
+            "v2-rp",
+        )?
+        encoder_push_debug_group(rp.handle(), "draw")?
+        encoder_insert_debug_signpost(rp.handle(), "tri")?
+        rp.set_pso(rpso)
+        rp.set_depth_stencil(dss)
+        rp.set_viewports([Viewport { x: 0.0, y: 0.0, w: 4.0, h: 4.0, znear: 0.0, zfar: 1.0 }])?
+        rp.set_scissors([ScissorRect { x: 0, y: 0, w: 4, h: 4 }])?
+        rp.set_blend_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        rp.set_stencil_ref(1)
+        rp.set_stencil_ref_sep(1, 2)
+        rp.set_triangle_fill_mode(TRIANGLE_FILL_FILL)
+        rp.set_depth_bias(0.0f32, 0.0f32, 0.0f32)
+        rp.set_depth_clip_mode(DEPTH_CLIP_CLIP)
+        rp.set_visibility_mode(VISIBILITY_MODE_DISABLED, 0)
+        rp.draw_instanced(PRIMITIVE_TRIANGLE, 0, 3, 1, 0)
+        encoder_pop_debug_group(rp.handle())
+        rp.end()
+        release(rp.handle())
+
+        // ComputeCommandEncoder blit / fill / copy / mipmap / optimize
+        let ce = cb.compute_encoder()?
+        ce.fill_buffer(src_buf, 0, 64, 0x5Au8)?
+        assert (try ce.fill_buffer(src_buf, 1, 4, 0x11u8)).is_err()
+        assert (try ce.fill_buffer(src_buf, 0, 3, 0x11u8)).is_err()
+        ce.copy_buffer(src_buf, 0, dst_buf, 0, 64)?
+        assert (try ce.copy_buffer(src_buf, 32, dst_buf, 0, 64)).is_err()
+        ce.copy_buffer_to_texture(src_buf, 0, 16, 64, 4, 4, 1, mip_tex, 0, 0, 0, 0, 0, BLIT_OPT_NONE)?
+        ce.generate_mipmaps(mip_tex)?
+        assert (try ce.generate_mipmaps(color_tex)).is_err()
+        ce.copy_texture(mip_tex, 0, 0, 0, 0, 0, 4, 4, 1, copy_tex, 0, 0, 0, 0, 0)?
+        ce.copy_texture_whole(copy_tex, ptex)?
+        ce.copy_texture_slices(ptex, 0, 0, copy_tex, 0, 0, 1, 1)?
+        ce.copy_texture_to_buffer(copy_tex, 0, 0, 0, 0, 0, 4, 4, 1, dst_buf, 0, 16, 64, BLIT_OPT_NONE)?
+        ce.optimize_texture_gpu(copy_tex)?
+        ce.end()
+        release(ce.handle())
+
+        cb.pop_debug_group()
+        cb.end()
+        q.commit_sync([cb])?
+
+        let c_px: [u8; 64] = [0; 64]
+        color_tex.get_bytes(mut c_px, 16, 0, 0, 0, 0, 4, 4, 1, 0, 0)?
+        assert c_px[0] == 0 && c_px[1] == 0 && c_px[2] == 255 && c_px[3] == 255
+
+        let b_out: [u8; 4] = [0; 4]
+        dst_buf.read(0, mut b_out)?
+        assert b_out[0] == 0x5A && b_out[3] == 0x5A
+
+        // Mip level 2 (1x1) of mip_tex should also be 0x5A after generate_mipmaps
+        let mip2: [u8; 4] = [0; 4]
+        mip_tex.get_bytes(mut mip2, 4, 0, 0, 0, 0, 1, 1, 1, 2, 0)?
+        assert mip2[0] == 0x5A
+
+        // Layer metrics & colorspace
+        let layer = MetalLayer.new()?
+        defer release(layer.handle())
+        layer.configure(dev, PIXEL_FORMAT_BGRA8_UNORM, 128.0, 64.0, true, 3, -1)?
+        let metrics = layer.metrics()?
+        assert metrics.drawable_w == 128.0 && metrics.drawable_h == 64.0
+        layer.set_colorspace(COLORSPACE_SRGB, 0)?
+        layer.set_colorspace(COLORSPACE_EXTENDED_LINEAR_SRGB, -1)?
+        layer.set_colorspace(COLORSPACE_NONE, -1)?
+        assert (try layer.set_colorspace(99, -1)).is_err()
+    }
+}
+
+priv fn fork_metal4_worker(dev: Device) -> u64 needs { Metal4Ffi } {
+    let pool = pool_push()
+    defer pool_pop(pool)
+    let _sv = dev.is_shader_validation_active()
+    let rid = dev.registry_id()
+    match (try Buffer.new(dev, 32, RESOURCE_STORAGE_SHARED, "fork-buf")) {
+        .Ok(b) => {
+            let len = b.length()
+            release(b.handle())
+            if rid != 0 { len } else { 0 }
+        }
+        .Err(_) => 0
+    }
+}
+
+test "shareable metal4 ffi works inside fork PoolTasks worker" {
+    provide { Metal4Ffi, std.tasks.PoolTasks } {
+        let dev = create_default_device()?
+        defer release(dev.handle())
+        let got: u64 = scope {
+            let t = fork { fork_metal4_worker(dev) }
+            t.join_ok()
+        }
+        assert got == 32
     }
 }

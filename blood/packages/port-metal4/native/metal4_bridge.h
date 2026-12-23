@@ -30,16 +30,23 @@ int32_t  aspf_disp_sem_wait_ns(uint64_t sem, uint64_t timeout_ns);
 void     aspf_disp_sem_release(uint64_t sem);
 
 // ---------------------------------------------------------------------------
-// Heap-allocated 8-byte-aligned _Atomic uint64_t slot for pure-C callbacks
+// ARC-managed 8-byte-aligned _Atomic uint64_t slot for pure-C callbacks
 // (MTLSharedEvent listener notifications & MTL4CommitFeedback in-flight count)
 // without requiring callers to depend on port-guest-mem or re-enter Blood on
-// libdispatch threads. Callers may equally pass any 8-byte-aligned address.
+// libdispatch threads. All slots MUST be allocated by aspf_mtl_atomic_new and
+// released once via aspf_mtl_atomic_free; armed callbacks retain the underlying
+// ARC box so freeing after a timeout never causes UAF and canceled callbacks
+// never leak.
 // ---------------------------------------------------------------------------
 uint64_t aspf_mtl_atomic_new(uint64_t initial);
 void     aspf_mtl_atomic_free(uint64_t addr);
 uint64_t aspf_mtl_atomic_load(uint64_t addr);
 void     aspf_mtl_atomic_store(uint64_t addr, uint64_t val);
 uint64_t aspf_mtl_atomic_fetch_add(uint64_t addr, uint64_t delta);
+uint64_t aspf_mtl_atomic_fetch_sub(uint64_t addr, uint64_t delta);
+uint64_t aspf_mtl_atomic_fetch_max(uint64_t addr, uint64_t val);
+// Atomically compares *slot with expected; if equal stores desired and returns 1, else 0.
+int32_t  aspf_mtl_atomic_cas(uint64_t addr, uint64_t expected, uint64_t desired);
 
 // ---------------------------------------------------------------------------
 // Darwin host telemetry & OS version
@@ -70,6 +77,9 @@ uint64_t aspf_darwin_physical_memory(void);
 // IOKit AGXAccelerator "gpu-core-count" on macOS; 0 when unavailable / non-macOS.
 uint32_t aspf_darwin_gpu_core_count(uint64_t registry_id);
 void     aspf_darwin_os_version(aspf_mtl_size3_t *out_major_minor_patch);
+// Writes NUL-terminated, UTF-8-safe truncated NSProcessInfo.operatingSystemVersionString
+// when buf != NULL && cap > 0. Returns total UTF-8 byte length excluding NUL (0 on error).
+uint32_t aspf_darwin_os_version_string(char *buf, uint32_t cap);
 
 // ---------------------------------------------------------------------------
 // MTLDevice & MTLAllocation
@@ -119,9 +129,12 @@ void       aspf_mtl4_queue_signal_drawable(aspf_mtl_t q, aspf_mtl_t drawable);
 void       aspf_mtl4_queue_wait_drawable(aspf_mtl_t q, aspf_mtl_t drawable);
 // Commits command buffers. When optional_inflight_atomic_addr != 0 or
 // optional_signal_sem != 0, attaches a pure-C MTL4CommitFeedback handler that
-// atomically decrements *optional_inflight_atomic_addr (if non-zero) and
-// signals optional_signal_sem (if non-zero, retained by the block).
-void       aspf_mtl4_queue_commit(
+// retains the ARC atomic box / semaphore, atomically decrements the box's
+// counter (if non-zero), and signals optional_signal_sem (if non-zero).
+// Returns 0 on successful submission, -1 on invalid/null args, misaligned slot,
+// allocation failure, unavailability, or Objective-C exception (on -1 the
+// feedback handler will not run and the caller owns any inflight decrement).
+int32_t    aspf_mtl4_queue_commit(
     aspf_mtl_t q, const aspf_mtl_t *cbs, uint32_t count,
     uint64_t optional_inflight_atomic_addr,
     uint64_t optional_signal_sem
@@ -149,10 +162,13 @@ void       aspf_mtl_event_set_signaled_value(aspf_mtl_t ev, uint64_t val);
 // timeout_ms == UINT64_MAX waits forever. Returns 1=signaled, 0=timeout, -1=invalid.
 int32_t    aspf_mtl_event_wait_ms(aspf_mtl_t ev, uint64_t val, uint64_t timeout_ms);
 aspf_mtl_t aspf_mtl_listener_new(const char *queue_label, int32_t qos_user_interactive);
-// Pure-C atomic listener notification (never re-enters Blood on GCD threads):
-//   actual = max(signaled_value, target)
-//   if completed_addr: prev = fetch_max(*completed, actual)
-//   if global_epoch_addr && actual > prev: fetch_add(*global_epoch, 1)
+// Pure-C atomic listener notification (never re-enters Blood on GCD threads).
+// Metal passes the registered atValue (or signaled value) as `value`; the block
+// retains any non-zero AtomicSlot boxes and optional_signal_sem under ARC:
+//   actual = max(value, target)
+//   if completed_addr: prev = fetch_max(*completed, actual); bumped = (actual > prev)
+//   else: bumped = true
+//   if global_epoch_addr && bumped: fetch_add(*global_epoch, 1)
 //   if armed_addr: CAS(*armed, target, 0)
 //   if optional_signal_sem: dispatch_semaphore_signal(sem)
 void       aspf_mtl_event_notify_atomic(
@@ -217,7 +233,8 @@ uint64_t   aspf_mtl_buffer_contents(aspf_mtl_t buf);
 uint64_t   aspf_mtl_buffer_gpu_address(aspf_mtl_t buf);
 uint64_t   aspf_mtl_buffer_length(aspf_mtl_t buf);
 // Bounds-checked CPU copy into/out of a shared/CPU-accessible MTLBuffer.
-// Returns 0 on success, -1 on null handle/contents, overflow, or out-of-bounds.
+// Returns 0 on success, -1 on null handle/contents or Private/Memoryless mode,
+// or -2 on offset/length overflow or out-of-bounds.
 int32_t    aspf_mtl_buffer_write(aspf_mtl_t buf, uint64_t offset, const uint8_t *src, uint64_t len);
 int32_t    aspf_mtl_buffer_read(aspf_mtl_t buf, uint64_t offset, uint8_t *dst, uint64_t len);
 
@@ -239,13 +256,18 @@ typedef struct {
 
 aspf_mtl_t aspf_mtl_texture_new(aspf_mtl_t dev, const aspf_mtl_tex_desc_t *desc, const char *label);
 uint64_t   aspf_mtl_texture_gpu_resource_id(aspf_mtl_t tex);
-void       aspf_mtl_texture_replace_region(
+// Bounds-checked CPU upload/readback for MTLStorageModeShared textures.
+// Returns 0 on success, -1 on invalid args, non-shared/multisample texture,
+// unsupported format geometry, invalid stride/alignment, or ObjC exception,
+// and -2 on mip/slice/region/buffer-length out-of-bounds or overflow.
+int32_t    aspf_mtl_texture_replace_region(
     aspf_mtl_t tex, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d,
-    uint32_t mip, uint32_t slice, const uint8_t *bytes, uint64_t bpr, uint64_t bpi
+    uint32_t mip, uint32_t slice, const uint8_t *bytes, uint64_t bytes_len, uint64_t bpr, uint64_t bpi
 );
-void       aspf_mtl_texture_get_bytes(
-    aspf_mtl_t tex, uint8_t *dst, uint64_t bpr, uint64_t bpi,
-    uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t mip, uint32_t slice
+int32_t    aspf_mtl_texture_get_bytes(
+    aspf_mtl_t tex, uint8_t *dst, uint64_t dst_len, uint64_t bpr, uint64_t bpi,
+    uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d,
+    uint32_t mip, uint32_t slice
 );
 int32_t    aspf_mtl_supports_tex_view_min_lod(void);
 // Bitmask of Metal 4.1 MTL4ComputePipelineDescriptor scheduling selectors:
@@ -253,7 +275,8 @@ int32_t    aspf_mtl_supports_tex_view_min_lod(void);
 uint32_t   aspf_mtl_supports_compute_scheduling(void);
 // swizzle_rgba_packed is 4 x u8 (r | g<<8 | b<<16 | a<<24) of MTLTextureSwizzle.
 // min_lod < 0.0 omits MTLTextureViewDescriptor.setMinLOD:.
-// min_lod >= 0.0 requires MTLTextureViewDescriptor + setMinLOD: (returns 0 if unavailable).
+// min_lod >= 0.0 requires finite value and MTLTextureViewDescriptor + setMinLOD: (0 if unavailable).
+// NaN (or +inf) min_lod is rejected and returns 0.
 aspf_mtl_t aspf_mtl_texture_new_view(
     aspf_mtl_t tex, uint32_t pixel_format, uint32_t tex_type,
     uint32_t level_loc, uint32_t level_len, uint32_t slice_loc, uint32_t slice_len,
@@ -414,6 +437,376 @@ void       aspf_mtl4fx_spatial_encode(
     aspf_mtl_t scaler, aspf_mtl_t cb, aspf_mtl_t color_tex, aspf_mtl_t out_tex,
     uint32_t content_w, uint32_t content_h, aspf_mtl_t fence_opt
 );
+
+// ---------------------------------------------------------------------------
+// v2 Additive Surface — Zero-pad structs (17)
+// ---------------------------------------------------------------------------
+
+// 16 B, align 8 — mirrors MTLSizeAndAlign
+typedef struct {
+    uint64_t size;
+    uint64_t align;
+} aspf_mtl_size_align_t;
+
+// 48 B, align 4 — bulk MTLTexture introspection
+typedef struct {
+    uint32_t texture_type;
+    uint32_t pixel_format;
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth;
+    uint32_t mipmap_level_count;
+    uint32_t sample_count;
+    uint32_t array_length;
+    uint32_t usage;
+    uint32_t storage_mode;
+    uint32_t framebuffer_only; // 0 or 1
+    uint32_t _pad;
+} aspf_mtl_tex_info_t;
+
+// 24 B, align 8 — mirrors MTLHeapDescriptor
+typedef struct {
+    uint64_t size;
+    uint32_t heap_type;            // MTLHeapType: 0=Automatic, 1=Placement, 2=Sparse
+    uint32_t resource_options;     // MTLResourceOptions bitmask
+    uint32_t max_sparse_page_size; // MTLSparsePageSize (0 = unset)
+    uint32_t _pad;
+} aspf_mtl_heap_desc_t;
+
+// 24 B, align 4 — mirrors MTLStencilDescriptor
+typedef struct {
+    uint32_t compare_fn;            // MTLCompareFunction (0..7)
+    uint32_t stencil_fail_op;       // MTLStencilOperation (0..7)
+    uint32_t depth_fail_op;         // MTLStencilOperation (0..7)
+    uint32_t depth_stencil_pass_op; // MTLStencilOperation (0..7)
+    uint32_t read_mask;
+    uint32_t write_mask;
+} aspf_mtl_stencil_desc_t;
+
+// 64 B, align 4 — mirrors MTLDepthStencilDescriptor
+typedef struct {
+    uint32_t                depth_compare_fn;   // MTLCompareFunction (0..7)
+    uint32_t                depth_write_enable; // 0 or 1
+    uint32_t                has_front_stencil;  // 0 => omit frontFaceStencil
+    uint32_t                has_back_stencil;   // 0 => omit backFaceStencil
+    aspf_mtl_stencil_desc_t front;
+    aspf_mtl_stencil_desc_t back;
+} aspf_mtl_depth_stencil_desc_t;
+
+// 64 B, align 4 — full MTLSamplerDescriptor
+// reduction_mode != 0 and lod_bias != 0.0f require macOS/iOS 26.0+ (fail pre-26).
+typedef struct {
+    uint32_t min_filter;
+    uint32_t mag_filter;
+    uint32_t mip_filter;
+    uint32_t max_anisotropy;      // 0 => omit (default 1); otherwise 1..16
+    uint32_t s_addr;              // MTLSamplerAddressMode (0..5)
+    uint32_t t_addr;
+    uint32_t r_addr;
+    uint32_t border_color;        // MTLSamplerBorderColor (0..2)
+    uint32_t reduction_mode;      // MTLSamplerReductionMode (0=WeightedAvg, 1=Min, 2=Max)
+    uint32_t compare_fn;          // MTLCompareFunction (0..7)
+    float    lod_min_clamp;       // default 0.0f (must be non-NaN)
+    float    lod_max_clamp;       // default FLT_MAX (must be non-NaN)
+    float    lod_bias;            // default 0.0f (must be finite)
+    int32_t  normalized_coords;   // 0=NO, non-zero=YES
+    int32_t  support_arg_buffers; // 0=NO, non-zero=YES
+    uint32_t _pad;
+} aspf_mtl_sampler_desc_v2_t;
+
+// 16 B, align 4 — MTLVertexBufferLayoutDescriptor with instancing
+typedef struct {
+    uint32_t buffer_index;  // < 31
+    uint32_t stride;
+    uint32_t step_function; // MTLVertexStepFunction: 0=Constant, 1=PerVertex, 2=PerInstance
+    uint32_t step_rate;     // 0 when Constant, >= 1 otherwise
+} aspf_mtl_vtx_layout_v2_t;
+
+// 40 B, align 4 — extended MTL4RenderPipelineDescriptor options
+typedef struct {
+    uint32_t topology_class;         // MTLPrimitiveTopologyClass (0..3)
+    uint32_t sample_count;           // 0 => 1
+    uint32_t alpha_to_coverage;      // MTL4AlphaToCoverageState (0=Disabled, 1=Enabled)
+    uint32_t alpha_to_one;           // MTL4AlphaToOneState (0=Disabled, 1=Enabled)
+    uint32_t rasterization_enabled;  // 0=NO, 1=YES
+    uint32_t max_vertex_amp;         // 0 => 1
+    uint32_t color_mapping_state;    // MTL4LogicalToPhysicalColorAttachmentMappingState (0=Identity, 1=Inherited)
+    uint32_t support_icb;            // MTL4IndirectCommandBufferSupportState (0=Disabled, 1=Enabled)
+    uint32_t support_vs_binary_link; // 0 or 1
+    uint32_t support_fs_binary_link; // 0 or 1
+} aspf_mtl4_render_pso_opts_t;
+
+// 40 B, align 4 — extended MTL4ComputePipelineDescriptor options
+typedef struct {
+    uint32_t max_total_threads_per_tg; // 0 => leave driver default
+    uint32_t req_tg_x;                 // all three 0 => leave unset
+    uint32_t req_tg_y;
+    uint32_t req_tg_z;
+    uint32_t tg_size_mult_exec_width;  // 0 or 1
+    uint32_t support_binary_link;      // 0 or 1
+    uint32_t support_icb;              // MTL4IndirectCommandBufferSupportState (0..1)
+    int32_t  contention_relief;        // < 0 unset, else MTLContentionRelief (macOS/iOS 27.0+)
+    int32_t  forward_progress;         // < 0 unset, else MTLForwardProgressUsage (macOS/iOS 27.0+)
+    int32_t  persistent_kernel;        // 0 or 1 (macOS/iOS 27.0+; rejects forward_progress==1)
+} aspf_mtl4_compute_pso_opts_t;
+
+// 88 B, align 8 — MTLRenderPassColorAttachmentDescriptor with depthPlane & MSAA resolve
+typedef struct {
+    aspf_mtl_t texture;
+    uint32_t   level;
+    uint32_t   slice;
+    uint32_t   depth_plane;
+    uint32_t   load_action;
+    uint32_t   store_action;
+    uint32_t   _pad;
+    aspf_mtl_t resolve_texture; // 0 => none
+    uint32_t   resolve_level;
+    uint32_t   resolve_slice;
+    uint32_t   resolve_depth_plane;
+    uint32_t   _pad2;
+    double     clear_r;
+    double     clear_g;
+    double     clear_b;
+    double     clear_a;
+} aspf_mtl4_rp_color_v2_t;
+
+// 64 B, align 8 — MTLRenderPassDepthAttachmentDescriptor
+typedef struct {
+    aspf_mtl_t texture;
+    uint32_t   level;
+    uint32_t   slice;
+    uint32_t   depth_plane;
+    uint32_t   load_action;
+    uint32_t   store_action;
+    uint32_t   resolve_filter; // MTLMultisampleDepthResolveFilter (0=Sample0, 1=Min, 2=Max)
+    aspf_mtl_t resolve_texture;
+    uint32_t   resolve_level;
+    uint32_t   resolve_slice;
+    uint32_t   resolve_depth_plane;
+    uint32_t   _pad;
+    double     clear_depth;
+} aspf_mtl4_rp_depth_t;
+
+// 56 B, align 8 — MTLRenderPassStencilAttachmentDescriptor
+typedef struct {
+    aspf_mtl_t texture;
+    uint32_t   level;
+    uint32_t   slice;
+    uint32_t   depth_plane;
+    uint32_t   load_action;
+    uint32_t   store_action;
+    uint32_t   resolve_filter; // MTLMultisampleStencilResolveFilter (0=Sample0, 1=DepthResolved)
+    aspf_mtl_t resolve_texture;
+    uint32_t   resolve_level;
+    uint32_t   resolve_slice;
+    uint32_t   resolve_depth_plane;
+    uint32_t   clear_stencil;
+} aspf_mtl4_rp_stencil_t;
+
+// 8 B, align 4 — mirrors MTLSamplePosition
+typedef struct {
+    float x;
+    float y;
+} aspf_mtl_sample_pos_t;
+
+// 40 B, align 8 — pass-level MTL4RenderPassDescriptor fields
+typedef struct {
+    uint32_t   render_target_width;         // 0 => default
+    uint32_t   render_target_height;        // 0 => default
+    uint32_t   render_target_array_length;  // 0 => default
+    uint32_t   default_raster_sample_count; // 0 => default
+    uint32_t   support_color_mapping;       // 0 or 1
+    uint32_t   encoder_options;             // MTL4RenderEncoderOptions (bit 0=Suspending, bit 1=Resuming)
+    aspf_mtl_t visibility_result_buf;       // 0 => nil
+    uint32_t   visibility_result_type;      // MTLVisibilityResultType (0=Reset, 1=Accumulate)
+    uint32_t   _pad;
+} aspf_mtl4_rp_desc_t;
+
+// 48 B, align 8 — mirrors MTLViewport
+typedef struct {
+    double x, y, w, h, znear, zfar;
+} aspf_mtl_viewport_t;
+
+// 16 B, align 4 — mirrors MTLScissorRect (widened to NSUInteger in bridge)
+typedef struct {
+    uint32_t x, y, w, h;
+} aspf_mtl_scissor_t;
+
+// 40 B, align 8 — CAMetalLayer backing metrics
+typedef struct {
+    double drawable_w;
+    double drawable_h;
+    double bounds_w;
+    double bounds_h;
+    double contents_scale;
+} aspf_mtl_layer_metrics_t;
+
+// ---------------------------------------------------------------------------
+// v2 Additive Surface — Functions (66)
+// ---------------------------------------------------------------------------
+
+// --- Device capability & alignment queries (7) ---
+int32_t  aspf_mtl_device_supports_float32_filtering(aspf_mtl_t dev);
+int32_t  aspf_mtl_device_supports_bc_compression(aspf_mtl_t dev);
+uint64_t aspf_mtl_device_min_linear_tex_align(aspf_mtl_t dev, uint32_t pixel_format);
+uint64_t aspf_mtl_device_min_tex_buf_align(aspf_mtl_t dev, uint32_t pixel_format);
+int32_t  aspf_mtl_device_heap_buffer_size_align(aspf_mtl_t dev, uint64_t len, uint32_t options, aspf_mtl_size_align_t *out);
+int32_t  aspf_mtl_device_heap_texture_size_align(aspf_mtl_t dev, const aspf_mtl_tex_desc_t *desc, aspf_mtl_size_align_t *out);
+uint64_t aspf_mtl_device_timestamp_frequency(aspf_mtl_t dev);
+
+// --- Resource / object labels, introspection & buffer-backed textures (5) ---
+void       aspf_mtl_object_set_label(aspf_mtl_t obj, const char *label);
+uint32_t   aspf_mtl_resource_storage_mode(aspf_mtl_t res);
+uint32_t   aspf_mtl_resource_options(aspf_mtl_t res);
+int32_t    aspf_mtl_texture_get_info(aspf_mtl_t tex, aspf_mtl_tex_info_t *out);
+aspf_mtl_t aspf_mtl_buffer_new_texture(
+    aspf_mtl_t buf, const aspf_mtl_tex_desc_t *desc,
+    uint64_t offset, uint64_t bytes_per_row, const char *label
+);
+
+// --- MTLHeap & placed allocation (8) ---
+aspf_mtl_t aspf_mtl_heap_new(aspf_mtl_t dev, const aspf_mtl_heap_desc_t *desc, const char *label, char *err, uint32_t err_cap);
+uint64_t   aspf_mtl_heap_size(aspf_mtl_t heap);
+uint64_t   aspf_mtl_heap_used_size(aspf_mtl_t heap);
+uint64_t   aspf_mtl_heap_current_allocated_size(aspf_mtl_t heap);
+aspf_mtl_t aspf_mtl_heap_new_buffer(aspf_mtl_t heap, uint64_t len, uint32_t options, const char *label);
+aspf_mtl_t aspf_mtl_heap_new_buffer_at(aspf_mtl_t heap, uint64_t len, uint32_t options, uint64_t offset, const char *label);
+aspf_mtl_t aspf_mtl_heap_new_texture(aspf_mtl_t heap, const aspf_mtl_tex_desc_t *desc, const char *label);
+aspf_mtl_t aspf_mtl_heap_new_texture_at(aspf_mtl_t heap, const aspf_mtl_tex_desc_t *desc, uint64_t offset, const char *label);
+
+// --- MTLTextureViewPool (macOS/iOS 26.0+) (5) ---
+int32_t    aspf_mtl_device_supports_tex_view_pool(aspf_mtl_t dev);
+aspf_mtl_t aspf_mtl_tex_view_pool_new(aspf_mtl_t dev, uint32_t view_count, const char *label, char *err, uint32_t err_cap);
+uint64_t   aspf_mtl_tex_view_pool_set(aspf_mtl_t pool, aspf_mtl_t tex, uint32_t index);
+uint64_t   aspf_mtl_tex_view_pool_set_desc(
+    aspf_mtl_t pool, aspf_mtl_t tex, uint32_t pixel_format, uint32_t tex_type,
+    uint32_t level_loc, uint32_t level_len, uint32_t slice_loc, uint32_t slice_len,
+    uint32_t swizzle_rgba_packed, float min_lod, uint32_t index
+);
+uint64_t   aspf_mtl_tex_view_pool_set_buffer(
+    aspf_mtl_t pool, aspf_mtl_t buf, const aspf_mtl_tex_desc_t *desc,
+    uint64_t offset, uint64_t bytes_per_row, uint32_t index
+);
+
+// --- Depth/stencil state, Sampler v2, ArgumentTable v2 (4) ---
+aspf_mtl_t aspf_mtl_depth_stencil_new(aspf_mtl_t dev, const aspf_mtl_depth_stencil_desc_t *desc, const char *label);
+aspf_mtl_t aspf_mtl_sampler_new_v2(aspf_mtl_t dev, const aspf_mtl_sampler_desc_v2_t *desc, const char *label, char *err, uint32_t err_cap);
+aspf_mtl_t aspf_mtl4_arg_table_new_v2(
+    aspf_mtl_t dev, uint32_t max_bufs, uint32_t max_texs, uint32_t max_smps,
+    int32_t init_bindings, int32_t support_attr_strides, const char *label,
+    char *err, uint32_t err_cap
+);
+void       aspf_mtl4_arg_table_set_address_stride(aspf_mtl_t tbl, uint64_t gpu_addr, uint64_t stride, uint32_t idx);
+
+// --- Queue, CommandBuffer & Encoder batch residency / debug markers (9) ---
+aspf_mtl_t aspf_mtl4_queue_new_labeled(aspf_mtl_t dev, const char *label, char *err, uint32_t err_cap);
+void       aspf_mtl4_queue_add_residency_batch(aspf_mtl_t q, const aspf_mtl_t *sets, uint32_t count);
+void       aspf_mtl4_queue_remove_residency_batch(aspf_mtl_t q, const aspf_mtl_t *sets, uint32_t count);
+void       aspf_mtl4_cb_use_residency_batch(aspf_mtl_t cb, const aspf_mtl_t *sets, uint32_t count);
+void       aspf_mtl4_cb_push_debug_group(aspf_mtl_t cb, const char *label);
+void       aspf_mtl4_cb_pop_debug_group(aspf_mtl_t cb);
+void       aspf_mtl4_enc_push_debug_group(aspf_mtl_t enc, const char *label);
+void       aspf_mtl4_enc_pop_debug_group(aspf_mtl_t enc);
+void       aspf_mtl4_enc_insert_debug_signpost(aspf_mtl_t enc, const char *label);
+
+// --- Render & Compute PSO v2 (2) ---
+// In render_pso_new_v2, colors[i].blend_enable maps:
+//   0=MTL4BlendStateDisabled, 1=MTL4BlendStateEnabled, 2=MTL4BlendStateUnspecialized (>2 fails).
+aspf_mtl_t aspf_mtl4_render_pso_new_v2(
+    aspf_mtl_t compiler_opt, aspf_mtl_t archive_opt, aspf_mtl_t serializer_opt,
+    aspf_mtl_t vs_lib, const char *vs_name, aspf_mtl_t fs_lib_opt, const char *fs_name_opt,
+    const aspf_mtl_vtx_attr_t *attrs, uint32_t attr_count,
+    const aspf_mtl_vtx_layout_v2_t *layouts, uint32_t layout_count,
+    const aspf_mtl4_color_att_t *colors, uint32_t color_count,
+    const aspf_mtl4_render_pso_opts_t *opts,
+    const char *label, char *err, uint32_t err_cap
+);
+aspf_mtl_t aspf_mtl4_compute_pso_new_v2(
+    aspf_mtl_t compiler_opt, aspf_mtl_t archive_opt, aspf_mtl_t serializer_opt,
+    aspf_mtl_t lib, const char *fn_name,
+    const aspf_mtl4_compute_pso_opts_t *opts,
+    const char *label, char *err, uint32_t err_cap
+);
+
+// --- RenderPass v2 & RenderCommandEncoder state / instanced draws (14) ---
+aspf_mtl_t aspf_mtl4_render_enc_begin_v2(
+    aspf_mtl_t cb,
+    const aspf_mtl4_rp_color_v2_t *colors, uint32_t color_count,
+    const aspf_mtl4_rp_depth_t *depth_opt,
+    const aspf_mtl4_rp_stencil_t *stencil_opt,
+    const aspf_mtl4_rp_desc_t *rp_opt,
+    const aspf_mtl_sample_pos_t *sample_pos_opt, uint32_t sample_pos_count,
+    const char *label, char *err, uint32_t err_cap
+);
+void aspf_mtl4_render_enc_set_viewports(aspf_mtl_t enc, const aspf_mtl_viewport_t *vps, uint32_t count);
+void aspf_mtl4_render_enc_set_scissors(aspf_mtl_t enc, const aspf_mtl_scissor_t *rects, uint32_t count);
+void aspf_mtl4_render_enc_set_depth_stencil(aspf_mtl_t enc, aspf_mtl_t dss_opt);
+void aspf_mtl4_render_enc_set_blend_color(aspf_mtl_t enc, float r, float g, float b, float a);
+void aspf_mtl4_render_enc_set_stencil_ref(aspf_mtl_t enc, uint32_t ref_val);
+void aspf_mtl4_render_enc_set_stencil_ref_sep(aspf_mtl_t enc, uint32_t front_ref, uint32_t back_ref);
+void aspf_mtl4_render_enc_set_triangle_fill_mode(aspf_mtl_t enc, uint32_t fill_mode);
+void aspf_mtl4_render_enc_set_depth_bias(aspf_mtl_t enc, float bias, float slope_scale, float clamp);
+void aspf_mtl4_render_enc_set_depth_clip_mode(aspf_mtl_t enc, uint32_t clip_mode);
+// WARNING: Apple AGX G15 drivers trap on setDepthTestMinBound:maxBound: (see
+// crates/d3d12-metal/src/metal/cmdlist/draw.rs:1286-1287); D3D12 leaves depth bounds
+// unsupported and only Vulkan exposes it when gated.
+void aspf_mtl4_render_enc_set_depth_bounds(aspf_mtl_t enc, float min_bound, float max_bound);
+void aspf_mtl4_render_enc_set_visibility_mode(aspf_mtl_t enc, uint32_t mode, uint64_t offset);
+void aspf_mtl4_render_enc_draw_instanced(
+    aspf_mtl_t enc, uint32_t prim_type,
+    uint32_t vstart, uint32_t vcount, uint32_t inst_count, uint32_t base_inst
+);
+void aspf_mtl4_render_enc_draw_indexed_instanced(
+    aspf_mtl_t enc, uint32_t prim_type,
+    uint32_t idx_count, uint32_t idx_type, uint64_t idx_gpu_addr, uint64_t idx_len,
+    uint32_t inst_count, int32_t base_vertex, uint32_t base_inst
+);
+
+// --- ComputeCommandEncoder blit / copy / fill / mipmap / optimize (9) ---
+// Return 0 on success, -1 on invalid args / bounds error / exception.
+int32_t aspf_mtl4_compute_enc_copy_buf(
+    aspf_mtl_t enc, aspf_mtl_t src, uint64_t src_off,
+    aspf_mtl_t dst, uint64_t dst_off, uint64_t size
+);
+// Per Metal spec, offset and len must be 4-byte aligned and len > 0.
+int32_t aspf_mtl4_compute_enc_fill_buf(
+    aspf_mtl_t enc, aspf_mtl_t buf, uint64_t offset, uint64_t len, uint8_t value
+);
+int32_t aspf_mtl4_compute_enc_copy_buf_to_tex(
+    aspf_mtl_t enc, aspf_mtl_t src, uint64_t src_off, uint64_t src_bpr, uint64_t src_bpi,
+    uint32_t w, uint32_t h, uint32_t d,
+    aspf_mtl_t dst, uint32_t dst_slice, uint32_t dst_level,
+    uint32_t dst_x, uint32_t dst_y, uint32_t dst_z, uint32_t blit_options
+);
+int32_t aspf_mtl4_compute_enc_copy_tex_to_buf(
+    aspf_mtl_t enc, aspf_mtl_t src, uint32_t src_slice, uint32_t src_level,
+    uint32_t src_x, uint32_t src_y, uint32_t src_z,
+    uint32_t w, uint32_t h, uint32_t d,
+    aspf_mtl_t dst, uint64_t dst_off, uint64_t dst_bpr, uint64_t dst_bpi, uint32_t blit_options
+);
+int32_t aspf_mtl4_compute_enc_copy_tex(
+    aspf_mtl_t enc,
+    aspf_mtl_t src, uint32_t src_slice, uint32_t src_level, uint32_t src_x, uint32_t src_y, uint32_t src_z,
+    uint32_t w, uint32_t h, uint32_t d,
+    aspf_mtl_t dst, uint32_t dst_slice, uint32_t dst_level, uint32_t dst_x, uint32_t dst_y, uint32_t dst_z
+);
+int32_t aspf_mtl4_compute_enc_copy_tex_whole(aspf_mtl_t enc, aspf_mtl_t src, aspf_mtl_t dst);
+int32_t aspf_mtl4_compute_enc_copy_tex_slices(
+    aspf_mtl_t enc, aspf_mtl_t src, uint32_t src_slice, uint32_t src_level,
+    aspf_mtl_t dst, uint32_t dst_slice, uint32_t dst_level,
+    uint32_t slice_count, uint32_t level_count
+);
+int32_t aspf_mtl4_compute_enc_gen_mipmaps(aspf_mtl_t enc, aspf_mtl_t tex);
+int32_t aspf_mtl4_compute_enc_optimize_tex_gpu(aspf_mtl_t enc, aspf_mtl_t tex);
+
+// --- CAMetalLayer & CAMetalDrawable (3) ---
+int32_t aspf_mtl_layer_get_metrics(aspf_mtl_t layer, aspf_mtl_layer_metrics_t *out);
+// colorspace_id: 0=nil (disable matching), 1=sRGB, 2=ExtendedLinearSRGB,
+//                3=ITUR_2020, 4=ITUR_2100_PQ, 5=ITUR_2100_HLG.
+// wants_edr: < 0 leaves unchanged, 0=NO, > 0=YES.
+int32_t aspf_mtl_layer_set_colorspace(aspf_mtl_t layer, uint32_t colorspace_id, int32_t wants_edr);
+// Calls presentAfterMinimumDuration: when finite && > 0.0, else [drawable present].
+void    aspf_mtl_drawable_present_min_dur(aspf_mtl_t drawable, double min_duration_secs);
 
 #ifdef __cplusplus
 }

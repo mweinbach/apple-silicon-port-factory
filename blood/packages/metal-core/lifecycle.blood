@@ -54,42 +54,84 @@ priv fn lifecycle_state() -> Shared<LifecycleState> needs { port_guest_mem.Guest
     }
 }
 
+priv fn in_flight_slot_if_init() -> port_metal4.AtomicSlot needs { port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_LIFECYCLE_INFLIGHT_ADDR)
+    let .Some(cell) = metal_core.clone_shared_box<port_metal4.AtomicSlot>(raw) else {
+        return port_metal4.AtomicSlot.null()
+    }
+    let out = Shared.with(cell) { s => s }
+    Shared.release(move cell)
+    out
+}
+
 /// Return (lazily allocating) the process-wide `AtomicSlot` holding the in-flight
 /// Metal 4 commit count. Pass this to `port_metal4.CommandQueue.commit`.
 pub fn in_flight_slot() -> port_metal4.AtomicSlot needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
-    let addr = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_LIFECYCLE_INFLIGHT_ADDR)
-    if addr != 0 {
-        return port_metal4.AtomicSlot.from_addr(addr)
+    let existing = in_flight_slot_if_init()
+    if !existing.is_null() {
+        return existing
     }
     let created = match (try port_metal4.AtomicSlot.new(0)) {
         .Ok(s) => s
         .Err(_) => return port_metal4.AtomicSlot.null()
     }
+    let raw = match std.hot.try_box_new_shared<Shared<port_metal4.AtomicSlot>>(Shared.new(created)) {
+        .Ok(h) => h
+        .Err(unconsumed) => {
+            Shared.release(move unconsumed)
+            created.free()
+            return port_metal4.AtomicSlot.null()
+        }
+    }
     let exp: u64 = 0
-    if port_guest_mem.GuestMemSys.global_cas(metal_core.SLOT_LIFECYCLE_INFLIGHT_ADDR, mut exp, created.addr()) != 0 {
+    if port_guest_mem.GuestMemSys.global_cas(metal_core.SLOT_LIFECYCLE_INFLIGHT_ADDR, mut exp, raw) != 0 {
         return created
     }
+    if std.hot.try_box_into_inner<Shared<port_metal4.AtomicSlot>>(raw) is .Some(loser) {
+        Shared.release(move loser)
+    }
     created.free()
-    port_metal4.AtomicSlot.from_addr(exp)
+    in_flight_slot_if_init()
+}
+
+priv fn drain_semaphore_if_init() -> port_metal4.Semaphore needs { port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_LIFECYCLE_SEM)
+    let .Some(cell) = metal_core.clone_shared_box<port_metal4.Semaphore>(raw) else {
+        return port_metal4.Semaphore.null()
+    }
+    let out = Shared.with(cell) { s => s }
+    Shared.release(move cell)
+    out
 }
 
 /// Return (lazily allocating) the process-wide `Semaphore` signaled by
 /// `MTL4CommitFeedback` handlers to wake `drain()`.
 pub fn drain_semaphore() -> port_metal4.Semaphore needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
-    let bits = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_LIFECYCLE_SEM)
-    if bits != 0 {
-        return port_metal4.Semaphore.from_bits(bits)
+    let existing = drain_semaphore_if_init()
+    if !existing.is_null() {
+        return existing
     }
     let created = match (try port_metal4.Semaphore.create(0)) {
         .Ok(s) => s
         .Err(_) => return port_metal4.Semaphore.null()
     }
+    let raw = match std.hot.try_box_new_shared<Shared<port_metal4.Semaphore>>(Shared.new(created)) {
+        .Ok(h) => h
+        .Err(unconsumed) => {
+            Shared.release(move unconsumed)
+            created.release()
+            return port_metal4.Semaphore.null()
+        }
+    }
     let exp: u64 = 0
-    if port_guest_mem.GuestMemSys.global_cas(metal_core.SLOT_LIFECYCLE_SEM, mut exp, created.bits()) != 0 {
+    if port_guest_mem.GuestMemSys.global_cas(metal_core.SLOT_LIFECYCLE_SEM, mut exp, raw) != 0 {
         return created
     }
+    if std.hot.try_box_into_inner<Shared<port_metal4.Semaphore>>(raw) is .Some(loser) {
+        Shared.release(move loser)
+    }
     created.release()
-    port_metal4.Semaphore.from_bits(exp)
+    drain_semaphore_if_init()
 }
 
 /// Transition the foreground/background submission gate.
@@ -232,14 +274,9 @@ pub fn begin_flight() needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys 
 
 /// Decrement the in-flight commit count and wake `drain()` when it reaches zero.
 pub fn end_flight() needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
-    let slot = in_flight_slot()
+    let slot = in_flight_slot_if_init()
     if slot.is_null() { return }
-    let prev = port_guest_mem.GuestMemSys.atomic_rmw_u64(
-        slot.addr(),
-        port_guest_mem.RmwOp.Sub.to_u32(),
-        1,
-        port_guest_mem.Ordering.SeqCst.to_u32(),
-    )
+    let prev = slot.fetch_sub(1)
     if prev == 1 {
         let cell = lifecycle_state()
         let waiters = Shared.with(cell) { st => st.drain_waiters.load(.SeqCst) }
@@ -251,39 +288,44 @@ pub fn end_flight() needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } 
     }
 }
 
-/// Decrement the in-flight commit count using only `GuestMemSys` (usable inside
-/// `fork` workers without `Metal4Ffi`; `drain_timeout_ms` observes zero within 2 ms).
-pub fn end_flight_atomic() needs { port_guest_mem.GuestMemSys } {
-    let addr = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_LIFECYCLE_INFLIGHT_ADDR)
-    if addr == 0 { return }
-    let _ = port_guest_mem.GuestMemSys.atomic_rmw_u64(
-        addr,
-        port_guest_mem.RmwOp.Sub.to_u32(),
-        1,
-        port_guest_mem.Ordering.SeqCst.to_u32(),
-    )
+/// Decrement the in-flight commit count without waking `drain_semaphore`
+/// (`Metal4Ffi` is `shareable`, so this works inside `fork` workers too).
+pub fn end_flight_atomic() needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let slot = in_flight_slot_if_init()
+    if !slot.is_null() {
+        let _ = slot.fetch_sub(1)
+    }
 }
 
 /// Current number of tracked in-flight GPU commits.
 pub fn in_flight_count() -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
-    let addr = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_LIFECYCLE_INFLIGHT_ADDR)
-    if addr == 0 { return 0 }
-    port_metal4.AtomicSlot.from_addr(addr).load()
+    let slot = in_flight_slot_if_init()
+    if slot.is_null() { 0 } else { slot.load() }
 }
 
 /// Submit `cbs` on `q` under the foreground submission gate with automatic pure-C
 /// `MTL4CommitFeedback` in-flight tracking and drain notification.
+/// On commit failure, rolls back the in-flight count and wakes any waiter.
 pub fn commit_tracked(
     q: port_metal4.CommandQueue,
     cbs: [port_metal4.CommandBuffer],
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
     if cbs.is_empty() { return }
     let guard = acquire_gate()
     defer guard.release()
     let slot = in_flight_slot()
+    if slot.is_null() {
+        fail .Failed { message: "failed to allocate lifecycle in-flight atomic slot" }
+    }
     let sem = drain_semaphore()
+    if sem.is_null() {
+        fail .Failed { message: "failed to allocate lifecycle drain semaphore" }
+    }
     let _ = slot.fetch_add(1)
-    q.commit(cbs, slot, sem)
+    if (try q.commit(cbs, slot, sem)) is .Err(e) {
+        end_flight()
+        fail metal_core.err_from_metal(e)
+    }
 }
 
 /// Wait up to `timeout_ms` milliseconds for all tracked in-flight commits to finish.

@@ -61,14 +61,9 @@ priv fn res_globals() -> Shared<Mutex<ResidencyGlobals>> needs { port_guest_mem.
     }
 }
 
-priv fn bump_hook_slot(slot: port_metal4.AtomicSlot) needs { port_guest_mem.GuestMemSys } {
+priv fn bump_hook_slot(slot: port_metal4.AtomicSlot) needs { port_metal4.Metal4Ffi } {
     if !slot.is_null() {
-        let _ = port_guest_mem.GuestMemSys.atomic_rmw_u64(
-            slot.addr(),
-            port_guest_mem.RmwOp.Add.to_u32(),
-            1,
-            port_guest_mem.Ordering.Relaxed.to_u32(),
-        )
+        let _ = slot.fetch_add(1)
     }
 }
 
@@ -92,7 +87,7 @@ pub fn residency_counts() -> (u64, u64, u64) needs { port_guest_mem.GuestMemSys 
     }
 }
 
-priv fn record_res_add() needs { port_guest_mem.GuestMemSys } {
+priv fn record_res_add() needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
     let g = res_globals()
     defer Shared.release_mutex(move g)
     let hook = Shared.with_mutex(g) { mut rg =>
@@ -104,7 +99,7 @@ priv fn record_res_add() needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-priv fn record_res_remove() needs { port_guest_mem.GuestMemSys } {
+priv fn record_res_remove() needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
     let g = res_globals()
     defer Shared.release_mutex(move g)
     let hook = Shared.with_mutex(g) { mut rg =>
@@ -116,7 +111,7 @@ priv fn record_res_remove() needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-priv fn record_res_commit() needs { port_guest_mem.GuestMemSys } {
+priv fn record_res_commit() needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
     let g = res_globals()
     defer Shared.release_mutex(move g)
     let hook = Shared.with_mutex(g) { mut rg =>
@@ -361,9 +356,7 @@ struct DeviceState {
     ml_wait_gate: std.sync.Semaphore
     ml_wait_cv: metal_core.NotifyEpoch
     sync_runner_gate: std.sync.Semaphore
-    runner_queue: Atomic<u64>
-    runner_alloc: Atomic<u64>
-    runner_cb: Atomic<u64>
+    runner_box: u64
 }
 
 priv fn new_device_state(residency: port_metal4.ResidencySet) -> Option<Shared<DeviceState>> {
@@ -372,6 +365,18 @@ priv fn new_device_state(residency: port_metal4.ResidencySet) -> Option<Shared<D
         .Ok(h) => h
         .Err(unconsumed) => {
             Shared.release_mutex(move unconsumed)
+            return .None
+        }
+    }
+    let runner_init: Option<SyncRunner> = .None
+    let runner_cell = Shared.new_mutex(move runner_init)
+    let runner_box = match std.hot.try_box_new_shared<Shared<Mutex<Option<SyncRunner>>>>(move runner_cell) {
+        .Ok(h) => h
+        .Err(unconsumed) => {
+            Shared.release_mutex(move unconsumed)
+            if std.hot.try_box_into_inner<Shared<Mutex<StagedResidency>>>(staging_box) is .Some(st_cell) {
+                Shared.release_mutex(move st_cell)
+            }
             return .None
         }
     }
@@ -389,9 +394,7 @@ priv fn new_device_state(residency: port_metal4.ResidencySet) -> Option<Shared<D
         ml_wait_gate: std.sync.Semaphore.new(1)
         ml_wait_cv: metal_core.NotifyEpoch.new()
         sync_runner_gate: std.sync.Semaphore.new(1)
-        runner_queue: Atomic.new(0u64)
-        runner_alloc: Atomic.new(0u64)
-        runner_cb: Atomic.new(0u64)
+        runner_box: runner_box
     }
     .Some(Shared.new(move ds))
 }
@@ -408,19 +411,29 @@ priv fn release_staging_box_ffi(staging_box: u64) needs { port_metal4.Metal4Ffi 
     }
 }
 
+priv fn release_runner_box_ffi(runner_box: u64) needs { port_metal4.Metal4Ffi } {
+    if runner_box == 0 { return }
+    if std.hot.try_box_into_inner<Shared<Mutex<Option<SyncRunner>>>>(runner_box) is .Some(rc_cell) {
+        let taken: Option<SyncRunner> = Shared.with_mutex(rc_cell) { mut slot =>
+            let out = slot
+            slot = .None
+            out
+        }
+        Shared.release_mutex(move rc_cell)
+        if taken is .Some(r) {
+            port_metal4.release(r.cb.handle())
+            port_metal4.release(r.alloc.handle())
+            port_metal4.release(r.queue.handle())
+        }
+    }
+}
+
 priv fn destroy_device_state_resources(move s: Shared<DeviceState>) needs { port_metal4.Metal4Ffi } {
-    let (staging_box, q_bits, a_bits, cb_bits) = Shared.with(s) { ds =>
-        (
-            ds.staging_box,
-            ds.runner_queue.swap(0u64, .AcqRel),
-            ds.runner_alloc.swap(0u64, .AcqRel),
-            ds.runner_cb.swap(0u64, .AcqRel),
-        )
+    let (staging_box, runner_box) = Shared.with(s) { ds =>
+        (ds.staging_box, ds.runner_box)
     }
     release_staging_box_ffi(staging_box)
-    if cb_bits != 0 { port_metal4.release(port_metal4.MtlHandle.from_bits(cb_bits)) }
-    if a_bits != 0 { port_metal4.release(port_metal4.MtlHandle.from_bits(a_bits)) }
-    if q_bits != 0 { port_metal4.release(port_metal4.MtlHandle.from_bits(q_bits)) }
+    release_runner_box_ffi(runner_box)
     Shared.release(move s)
 }
 
@@ -1087,19 +1100,15 @@ pub fn Device.can_try_read_residency(d: Device) -> bool {
 // ---------------------------------------------------------------------------
 
 priv fn get_sync_runner_ds(ds: DeviceState) -> Option<SyncRunner> {
-    let q = ds.runner_queue.load(.Acquire)
-    if q == 0 { return .None }
-    .Some(SyncRunner {
-        queue: port_metal4.CommandQueue.from_handle(port_metal4.MtlHandle.from_bits(q))
-        alloc: port_metal4.CommandAllocator.from_handle(port_metal4.MtlHandle.from_bits(ds.runner_alloc.load(.Acquire)))
-        cb: port_metal4.CommandBuffer.from_handle(port_metal4.MtlHandle.from_bits(ds.runner_cb.load(.Acquire)))
-    })
+    let .Some(rc_cell) = metal_core.clone_shared_box<Mutex<Option<SyncRunner>>>(ds.runner_box) else { return .None }
+    defer Shared.release_mutex(move rc_cell)
+    Shared.with_mutex(rc_cell) { mut slot => slot }
 }
 
 priv fn set_sync_runner_ds(ds: DeviceState, runner: SyncRunner) {
-    ds.runner_alloc.store(runner.alloc.handle().bits(), .Release)
-    ds.runner_cb.store(runner.cb.handle().bits(), .Release)
-    ds.runner_queue.store(runner.queue.handle().bits(), .Release)
+    let .Some(rc_cell) = metal_core.clone_shared_box<Mutex<Option<SyncRunner>>>(ds.runner_box) else { return }
+    defer Shared.release_mutex(move rc_cell)
+    Shared.with_mutex(rc_cell) { mut slot => slot = .Some(runner) }
 }
 
 priv fn release_sync_runner_gate(move cell: Shared<DeviceState>) {

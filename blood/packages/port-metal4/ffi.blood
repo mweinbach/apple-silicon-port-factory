@@ -3,7 +3,10 @@ namespace port_metal4
 /// Raw flat C-ABI declarations bound to `native/metal4_bridge.m`.
 /// Consumers in other workspace packages must set `allow_ffi: true` on their
 /// `port_metal4` dependency and wire `provide { Metal4Ffi } { ... }`.
-pub extern service Metal4Ffi {
+/// Marked `shareable` after auditing every bridge entrypoint for thread safety
+/// (all cross-thread caches use `dispatch_once` or atomic `OBJC_ASSOCIATION_RETAIN`;
+/// async callbacks strongly retain ARC `AspfAtomicBox` / `dispatch_semaphore_t`).
+pub shareable extern service Metal4Ffi {
     // Lifetime & ARC autorelease pool
     fn retain(obj: u64) -> u64 = "aspf_mtl_retain"
     fn release(obj: u64) = "aspf_mtl_release"
@@ -16,12 +19,15 @@ pub extern service Metal4Ffi {
     fn sem_wait_ns(sem: u64, timeout_ns: u64) -> i32 = "aspf_disp_sem_wait_ns"
     fn sem_release(sem: u64) = "aspf_disp_sem_release"
 
-    // Pure-C atomic u64 slot
+    // ARC-managed pure-C atomic u64 slot
     fn atomic_new(initial: u64) -> u64 = "aspf_mtl_atomic_new"
     fn atomic_free(addr: u64) = "aspf_mtl_atomic_free"
     fn atomic_load(addr: u64) -> u64 = "aspf_mtl_atomic_load"
     fn atomic_store(addr: u64, val: u64) = "aspf_mtl_atomic_store"
     fn atomic_fetch_add(addr: u64, delta: u64) -> u64 = "aspf_mtl_atomic_fetch_add"
+    fn atomic_fetch_sub(addr: u64, delta: u64) -> u64 = "aspf_mtl_atomic_fetch_sub"
+    fn atomic_fetch_max(addr: u64, val: u64) -> u64 = "aspf_mtl_atomic_fetch_max"
+    fn atomic_cas(addr: u64, expected: u64, desired: u64) -> i32 = "aspf_mtl_atomic_cas"
 
     // Darwin host telemetry & OS version
     fn vm_snapshot(mut out: DarwinVmSnapshot) -> i32 = "aspf_darwin_vm_snapshot"
@@ -31,6 +37,7 @@ pub extern service Metal4Ffi {
     fn physical_memory() -> u64 = "aspf_darwin_physical_memory"
     fn gpu_core_count(registry_id: u64) -> u32 = "aspf_darwin_gpu_core_count"
     fn os_version(mut out: Size3) = "aspf_darwin_os_version"
+    fn os_version_string(@ptr mut buf: [u8], cap: u32) -> u32 = "aspf_darwin_os_version_string"
 
     // MTLDevice & MTLAllocation
     fn create_default_device() -> u64 = "aspf_mtl_create_default_device"
@@ -69,7 +76,7 @@ pub extern service Metal4Ffi {
     fn queue_wait_event(q: u64, ev: u64, value: u64) = "aspf_mtl4_queue_wait_event"
     fn queue_signal_drawable(q: u64, drawable: u64) = "aspf_mtl4_queue_signal_drawable"
     fn queue_wait_drawable(q: u64, drawable: u64) = "aspf_mtl4_queue_wait_drawable"
-    fn queue_commit(q: u64, @ptr cbs: [CommandBuffer], count: u32, inflight_atomic: u64, signal_sem: u64) = "aspf_mtl4_queue_commit"
+    fn queue_commit(q: u64, @ptr cbs: [CommandBuffer], count: u32, inflight_atomic: u64, signal_sem: u64) -> i32 = "aspf_mtl4_queue_commit"
     fn queue_commit_sync(q: u64, @ptr cbs: [CommandBuffer], count: u32, @ptr mut err: [u8], err_cap: u32) -> i32 = "aspf_mtl4_queue_commit_sync"
     fn allocator_new(dev: u64) -> u64 = "aspf_mtl4_allocator_new"
     fn allocator_reset(alloc: u64) = "aspf_mtl4_allocator_reset"
@@ -115,8 +122,8 @@ pub extern service Metal4Ffi {
 
     fn texture_new(dev: u64, desc: TextureDesc, label: std.ffi.CStr) -> u64 = "aspf_mtl_texture_new"
     fn texture_gpu_resource_id(tex: u64) -> u64 = "aspf_mtl_texture_gpu_resource_id"
-    fn texture_replace_region(tex: u64, x: u32, y: u32, z: u32, w: u32, h: u32, d: u32, mip: u32, slice: u32, @ptr bytes: [u8], bpr: u64, bpi: u64) = "aspf_mtl_texture_replace_region"
-    fn texture_get_bytes(tex: u64, @ptr mut dst: [u8], bpr: u64, bpi: u64, x: u32, y: u32, w: u32, h: u32, mip: u32, slice: u32) = "aspf_mtl_texture_get_bytes"
+    fn texture_replace_region(tex: u64, x: u32, y: u32, z: u32, w: u32, h: u32, d: u32, mip: u32, slice: u32, @ptr bytes: [u8], bytes_len: u64, bpr: u64, bpi: u64) -> i32 = "aspf_mtl_texture_replace_region"
+    fn texture_get_bytes(tex: u64, @ptr mut dst: [u8], dst_len: u64, bpr: u64, bpi: u64, x: u32, y: u32, z: u32, w: u32, h: u32, d: u32, mip: u32, slice: u32) -> i32 = "aspf_mtl_texture_get_bytes"
     fn supports_tex_view_min_lod() -> i32 = "aspf_mtl_supports_tex_view_min_lod"
     fn supports_compute_scheduling() -> u32 = "aspf_mtl_supports_compute_scheduling"
     fn texture_new_view(tex: u64, pixel_format: u32, tex_type: u32, level_loc: u32, level_len: u32, slice_loc: u32, slice_len: u32, swizzle: u32, min_lod: f32) -> u64 = "aspf_mtl_texture_new_view"
@@ -191,4 +198,138 @@ pub extern service Metal4Ffi {
     fn fx_supports_spatial(dev: u64) -> i32 = "aspf_mtl4fx_supports_spatial"
     fn fx_spatial_new(dev: u64, compiler: u64, in_w: u32, in_h: u32, out_w: u32, out_h: u32, color_fmt: u32, out_fmt: u32, color_mode: u32) -> u64 = "aspf_mtl4fx_spatial_new"
     fn fx_spatial_encode(scaler: u64, cb: u64, color_tex: u64, out_tex: u64, content_w: u32, content_h: u32, fence: u64) = "aspf_mtl4fx_spatial_encode"
+
+    // --- v2: Device capability & alignment queries (7) ---
+    fn device_supports_float32_filtering(dev: u64) -> i32 = "aspf_mtl_device_supports_float32_filtering"
+    fn device_supports_bc_compression(dev: u64) -> i32 = "aspf_mtl_device_supports_bc_compression"
+    fn device_min_linear_tex_align(dev: u64, pixel_format: u32) -> u64 = "aspf_mtl_device_min_linear_tex_align"
+    fn device_min_tex_buf_align(dev: u64, pixel_format: u32) -> u64 = "aspf_mtl_device_min_tex_buf_align"
+    fn device_heap_buffer_size_align(dev: u64, len: u64, options: u32, mut out: SizeAndAlign) -> i32 = "aspf_mtl_device_heap_buffer_size_align"
+    fn device_heap_texture_size_align(dev: u64, desc: TextureDesc, mut out: SizeAndAlign) -> i32 = "aspf_mtl_device_heap_texture_size_align"
+    fn device_timestamp_frequency(dev: u64) -> u64 = "aspf_mtl_device_timestamp_frequency"
+
+    // --- v2: Resource / object labels, introspection & buffer-backed textures (5) ---
+    fn object_set_label(obj: u64, label: std.ffi.CStr) = "aspf_mtl_object_set_label"
+    fn resource_storage_mode(res: u64) -> u32 = "aspf_mtl_resource_storage_mode"
+    fn resource_options(res: u64) -> u32 = "aspf_mtl_resource_options"
+    fn texture_get_info(tex: u64, mut out: TextureInfo) -> i32 = "aspf_mtl_texture_get_info"
+    fn buffer_new_texture(buf: u64, desc: TextureDesc, offset: u64, bytes_per_row: u64, label: std.ffi.CStr) -> u64 = "aspf_mtl_buffer_new_texture"
+
+    // --- v2: MTLHeap & placed allocation (8) ---
+    fn heap_new(dev: u64, desc: HeapDesc, label: std.ffi.CStr, @ptr mut err: [u8], err_cap: u32) -> u64 = "aspf_mtl_heap_new"
+    fn heap_size(heap: u64) -> u64 = "aspf_mtl_heap_size"
+    fn heap_used_size(heap: u64) -> u64 = "aspf_mtl_heap_used_size"
+    fn heap_current_allocated_size(heap: u64) -> u64 = "aspf_mtl_heap_current_allocated_size"
+    fn heap_new_buffer(heap: u64, len: u64, options: u32, label: std.ffi.CStr) -> u64 = "aspf_mtl_heap_new_buffer"
+    fn heap_new_buffer_at(heap: u64, len: u64, options: u32, offset: u64, label: std.ffi.CStr) -> u64 = "aspf_mtl_heap_new_buffer_at"
+    fn heap_new_texture(heap: u64, desc: TextureDesc, label: std.ffi.CStr) -> u64 = "aspf_mtl_heap_new_texture"
+    fn heap_new_texture_at(heap: u64, desc: TextureDesc, offset: u64, label: std.ffi.CStr) -> u64 = "aspf_mtl_heap_new_texture_at"
+
+    // --- v2: MTLTextureViewPool (5) ---
+    fn device_supports_tex_view_pool(dev: u64) -> i32 = "aspf_mtl_device_supports_tex_view_pool"
+    fn tex_view_pool_new(dev: u64, view_count: u32, label: std.ffi.CStr, @ptr mut err: [u8], err_cap: u32) -> u64 = "aspf_mtl_tex_view_pool_new"
+    fn tex_view_pool_set(pool: u64, tex: u64, index: u32) -> u64 = "aspf_mtl_tex_view_pool_set"
+    fn tex_view_pool_set_desc(
+        pool: u64, tex: u64, pixel_format: u32, tex_type: u32,
+        level_loc: u32, level_len: u32, slice_loc: u32, slice_len: u32,
+        swizzle_rgba_packed: u32, min_lod: f32, index: u32
+    ) -> u64 = "aspf_mtl_tex_view_pool_set_desc"
+    fn tex_view_pool_set_buffer(pool: u64, buf: u64, desc: TextureDesc, offset: u64, bytes_per_row: u64, index: u32) -> u64 = "aspf_mtl_tex_view_pool_set_buffer"
+
+    // --- v2: Depth/stencil state, Sampler v2, ArgumentTable v2 (4) ---
+    fn depth_stencil_new(dev: u64, desc: DepthStencilDesc, label: std.ffi.CStr) -> u64 = "aspf_mtl_depth_stencil_new"
+    fn sampler_new_v2(dev: u64, desc: SamplerDescV2, label: std.ffi.CStr, @ptr mut err: [u8], err_cap: u32) -> u64 = "aspf_mtl_sampler_new_v2"
+    fn arg_table_new_v2(
+        dev: u64, max_bufs: u32, max_texs: u32, max_smps: u32,
+        init_bindings: i32, support_attr_strides: i32, label: std.ffi.CStr,
+        @ptr mut err: [u8], err_cap: u32
+    ) -> u64 = "aspf_mtl4_arg_table_new_v2"
+    fn arg_table_set_address_stride(tbl: u64, gpu_addr: u64, stride: u64, idx: u32) = "aspf_mtl4_arg_table_set_address_stride"
+
+    // --- v2: Queue, CommandBuffer & Encoder batch residency / debug markers (9) ---
+    fn queue_new_labeled(dev: u64, label: std.ffi.CStr, @ptr mut err: [u8], err_cap: u32) -> u64 = "aspf_mtl4_queue_new_labeled"
+    fn queue_add_residency_batch(q: u64, @ptr sets: [ResidencySet], count: u32) = "aspf_mtl4_queue_add_residency_batch"
+    fn queue_remove_residency_batch(q: u64, @ptr sets: [ResidencySet], count: u32) = "aspf_mtl4_queue_remove_residency_batch"
+    fn cb_use_residency_batch(cb: u64, @ptr sets: [ResidencySet], count: u32) = "aspf_mtl4_cb_use_residency_batch"
+    fn cb_push_debug_group(cb: u64, label: std.ffi.CStr) = "aspf_mtl4_cb_push_debug_group"
+    fn cb_pop_debug_group(cb: u64) = "aspf_mtl4_cb_pop_debug_group"
+    fn enc_push_debug_group(enc: u64, label: std.ffi.CStr) = "aspf_mtl4_enc_push_debug_group"
+    fn enc_pop_debug_group(enc: u64) = "aspf_mtl4_enc_pop_debug_group"
+    fn enc_insert_debug_signpost(enc: u64, label: std.ffi.CStr) = "aspf_mtl4_enc_insert_debug_signpost"
+
+    // --- v2: Render & Compute PSO v2 (2) ---
+    fn render_pso_new_v2(
+        compiler: u64, archive: u64, serializer: u64,
+        vs_lib: u64, vs_name: std.ffi.CStr, fs_lib: u64, fs_name: std.ffi.CStr,
+        @ptr attrs: Option<[VertexAttrDesc]>, attr_count: u32,
+        @ptr layouts: Option<[VertexLayoutDescV2]>, layout_count: u32,
+        @ptr colors: Option<[ColorAttachmentDesc]>, color_count: u32,
+        opts: RenderPipelineOpts,
+        label: std.ffi.CStr, @ptr mut err: [u8], err_cap: u32
+    ) -> u64 = "aspf_mtl4_render_pso_new_v2"
+    fn compute_pso_new_v2(
+        compiler: u64, archive: u64, serializer: u64,
+        lib: u64, fn_name: std.ffi.CStr,
+        opts: ComputePipelineOpts,
+        label: std.ffi.CStr, @ptr mut err: [u8], err_cap: u32
+    ) -> u64 = "aspf_mtl4_compute_pso_new_v2"
+
+    // --- v2: RenderPass v2 & RenderCommandEncoder state / instanced draws (14) ---
+    fn render_enc_begin_v2(
+        cb: u64,
+        @ptr colors: Option<[RenderPassColorDescV2]>, color_count: u32,
+        @ptr depth_opt: Option<[RenderPassDepthDesc]>,
+        @ptr stencil_opt: Option<[RenderPassStencilDesc]>,
+        @ptr rp_opt: Option<[RenderPassDesc]>,
+        @ptr sample_pos_opt: Option<[SamplePosition]>, sample_pos_count: u32,
+        label: std.ffi.CStr, @ptr mut err: [u8], err_cap: u32
+    ) -> u64 = "aspf_mtl4_render_enc_begin_v2"
+    fn render_enc_set_viewports(enc: u64, @ptr vps: [Viewport], count: u32) = "aspf_mtl4_render_enc_set_viewports"
+    fn render_enc_set_scissors(enc: u64, @ptr rects: [ScissorRect], count: u32) = "aspf_mtl4_render_enc_set_scissors"
+    fn render_enc_set_depth_stencil(enc: u64, dss_opt: u64) = "aspf_mtl4_render_enc_set_depth_stencil"
+    fn render_enc_set_blend_color(enc: u64, r: f32, g: f32, b: f32, a: f32) = "aspf_mtl4_render_enc_set_blend_color"
+    fn render_enc_set_stencil_ref(enc: u64, ref_val: u32) = "aspf_mtl4_render_enc_set_stencil_ref"
+    fn render_enc_set_stencil_ref_sep(enc: u64, front_ref: u32, back_ref: u32) = "aspf_mtl4_render_enc_set_stencil_ref_sep"
+    fn render_enc_set_triangle_fill_mode(enc: u64, fill_mode: u32) = "aspf_mtl4_render_enc_set_triangle_fill_mode"
+    fn render_enc_set_depth_bias(enc: u64, bias: f32, slope_scale: f32, clamp: f32) = "aspf_mtl4_render_enc_set_depth_bias"
+    fn render_enc_set_depth_clip_mode(enc: u64, clip_mode: u32) = "aspf_mtl4_render_enc_set_depth_clip_mode"
+    fn render_enc_set_depth_bounds(enc: u64, min_bound: f32, max_bound: f32) = "aspf_mtl4_render_enc_set_depth_bounds"
+    fn render_enc_set_visibility_mode(enc: u64, mode: u32, offset: u64) = "aspf_mtl4_render_enc_set_visibility_mode"
+    fn render_enc_draw_instanced(enc: u64, prim_type: u32, vstart: u32, vcount: u32, inst_count: u32, base_inst: u32) = "aspf_mtl4_render_enc_draw_instanced"
+    fn render_enc_draw_indexed_instanced(
+        enc: u64, prim_type: u32, idx_count: u32, idx_type: u32,
+        idx_gpu_addr: u64, idx_len: u64, inst_count: u32, base_vertex: i32, base_inst: u32
+    ) = "aspf_mtl4_render_enc_draw_indexed_instanced"
+
+    // --- v2: ComputeCommandEncoder blit / copy / fill / mipmap / optimize (9) ---
+    fn compute_enc_copy_buf(enc: u64, src: u64, src_off: u64, dst: u64, dst_off: u64, size: u64) -> i32 = "aspf_mtl4_compute_enc_copy_buf"
+    fn compute_enc_fill_buf(enc: u64, buf: u64, offset: u64, len: u64, value: u8) -> i32 = "aspf_mtl4_compute_enc_fill_buf"
+    fn compute_enc_copy_buf_to_tex(
+        enc: u64, src: u64, src_off: u64, src_bpr: u64, src_bpi: u64,
+        w: u32, h: u32, d: u32,
+        dst: u64, dst_slice: u32, dst_level: u32, dst_x: u32, dst_y: u32, dst_z: u32, blit_options: u32
+    ) -> i32 = "aspf_mtl4_compute_enc_copy_buf_to_tex"
+    fn compute_enc_copy_tex_to_buf(
+        enc: u64, src: u64, src_slice: u32, src_level: u32, src_x: u32, src_y: u32, src_z: u32,
+        w: u32, h: u32, d: u32,
+        dst: u64, dst_off: u64, dst_bpr: u64, dst_bpi: u64, blit_options: u32
+    ) -> i32 = "aspf_mtl4_compute_enc_copy_tex_to_buf"
+    fn compute_enc_copy_tex(
+        enc: u64,
+        src: u64, src_slice: u32, src_level: u32, src_x: u32, src_y: u32, src_z: u32,
+        w: u32, h: u32, d: u32,
+        dst: u64, dst_slice: u32, dst_level: u32, dst_x: u32, dst_y: u32, dst_z: u32
+    ) -> i32 = "aspf_mtl4_compute_enc_copy_tex"
+    fn compute_enc_copy_tex_whole(enc: u64, src: u64, dst: u64) -> i32 = "aspf_mtl4_compute_enc_copy_tex_whole"
+    fn compute_enc_copy_tex_slices(
+        enc: u64, src: u64, src_slice: u32, src_level: u32,
+        dst: u64, dst_slice: u32, dst_level: u32, slice_count: u32, level_count: u32
+    ) -> i32 = "aspf_mtl4_compute_enc_copy_tex_slices"
+    fn compute_enc_gen_mipmaps(enc: u64, tex: u64) -> i32 = "aspf_mtl4_compute_enc_gen_mipmaps"
+    fn compute_enc_optimize_tex_gpu(enc: u64, tex: u64) -> i32 = "aspf_mtl4_compute_enc_optimize_tex_gpu"
+
+    // --- v2: CAMetalLayer & CAMetalDrawable (3) ---
+    fn layer_get_metrics(layer: u64, mut out: LayerMetrics) -> i32 = "aspf_mtl_layer_get_metrics"
+    fn layer_set_colorspace(layer: u64, colorspace_id: u32, wants_edr: i32) -> i32 = "aspf_mtl_layer_set_colorspace"
+    fn drawable_present_min_dur(drawable: u64, min_duration_secs: f64) = "aspf_mtl_drawable_present_min_dur"
 }

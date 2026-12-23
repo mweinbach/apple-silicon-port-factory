@@ -31,19 +31,19 @@ pub const SLOT_DEVICE_META: u32 = 18
 pub const SLOT_RES_GLOBALS: u32 = 19
 /// Process-global slot: `PORT_VRAM_MB` / `AW2_VRAM_MB` cache (`0`=uninit, `1`=none, `>=2`=mb+2).
 pub const SLOT_VRAM_OVERRIDE: u32 = 20
-/// Process-global slot: `port_metal4.AtomicSlot` address for `ANY_EVENT_COMPLETED_EPOCH`.
+/// Process-global slot: `std.hot` handle to `Shared<port_metal4.AtomicSlot>` for `ANY_EVENT_COMPLETED_EPOCH`.
 pub const SLOT_EVENT_EPOCH_ADDR: u32 = 21
-/// Process-global slot: retained `port_metal4.SharedEventListener` handle bits.
+/// Process-global slot: `std.hot` handle to `Shared<port_metal4.SharedEventListener>`.
 pub const SLOT_SHARED_LISTENER: u32 = 22
-/// Process-global slot: `std.hot` handle to `Shared<Mutex<RetiredSlots>>`.
+/// Process-global slot: reserved (previously retired `AtomicSlot` pool; `AtomicSlot` is now ARC-managed).
 pub const SLOT_SYNC_RETIRED: u32 = 23
 /// Process-global slot: `std.hot` handle to `Shared<Mutex<ChunkPool>>`.
 pub const SLOT_UPLOAD_POOL: u32 = 24
 /// Process-global slot: `std.hot` handle to `Shared<LifecycleState>`.
 pub const SLOT_LIFECYCLE_STATE: u32 = 25
-/// Process-global slot: `port_metal4.AtomicSlot` address for lifecycle in-flight count.
+/// Process-global slot: `std.hot` handle to `Shared<port_metal4.AtomicSlot>` for lifecycle in-flight count.
 pub const SLOT_LIFECYCLE_INFLIGHT_ADDR: u32 = 26
-/// Process-global slot: `port_metal4.Semaphore` raw bits for lifecycle drain wakeups.
+/// Process-global slot: `std.hot` handle to `Shared<port_metal4.Semaphore>` for lifecycle drain wakeups.
 pub const SLOT_LIFECYCLE_SEM: u32 = 27
 /// Process-global slot: bit-packed `PORT_METAL41*` and `PORT_SHADER_PROFILE` env cache.
 pub const SLOT_M41_CACHE: u32 = 28
@@ -324,21 +324,18 @@ pub fn atomic_fetch_max_u64(a: Atomic<u64>, v: u64) -> u64 {
     cur
 }
 
-/// Read an 8-byte-aligned `port_metal4.AtomicSlot` via C11 `_Atomic uint64_t` `fetch_umax`.
-pub fn slot_fetch_max(slot: port_metal4.AtomicSlot, v: u64, order: port_guest_mem.Ordering) -> u64 needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.atomic_rmw_u64(slot.addr(), port_guest_mem.RmwOp.UMax.to_u32(), v, order.to_u32())
+/// Update an ARC-managed `port_metal4.AtomicSlot` with `max(*slot, v)`, returning previous value.
+pub fn slot_fetch_max(slot: port_metal4.AtomicSlot, v: u64) -> u64 needs { port_metal4.Metal4Ffi } {
+    slot.fetch_max(v)
 }
 
-/// Compare-and-swap on an 8-byte-aligned `port_metal4.AtomicSlot`, returning `true` if exchanged.
+/// Compare-and-swap on an ARC-managed `port_metal4.AtomicSlot`, returning `true` if exchanged.
 pub fn slot_cas(
     slot: port_metal4.AtomicSlot,
     expected: u64,
     desired: u64,
-    ok_ord: port_guest_mem.Ordering,
-    fail_ord: port_guest_mem.Ordering,
-) -> bool needs { port_guest_mem.GuestMemSys } {
-    let exp = expected
-    port_guest_mem.GuestMemSys.atomic_cas_u64(slot.addr(), mut exp, desired, ok_ord.to_u32(), fail_ord.to_u32()) != 0
+) -> bool needs { port_metal4.Metal4Ffi } {
+    slot.compare_exchange(expected, desired)
 }
 
 /// Wrapping `u64` addition helper for GPU virtual addresses.

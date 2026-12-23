@@ -362,7 +362,7 @@ priv fn lifecycle_wait_worker(
     Shared.release(move done_tx)
 }
 
-priv fn lifecycle_end_worker() needs { port_guest_mem.GuestMemSys } {
+priv fn lifecycle_end_worker() needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
     metal_core.lifecycle.end_flight_atomic()
 }
 
@@ -413,8 +413,13 @@ test "lifecycle pauses submission until foreground and drains" {
         defer port_metal4.release(cb.handle())
         cb.begin(alloc)
         cb.end()
-        metal_core.lifecycle.commit_tracked(q, [cb])
+        metal_core.lifecycle.commit_tracked(q, [cb])?
         assert metal_core.lifecycle.drain()
+        assert metal_core.lifecycle.in_flight_count() == 0
+
+        // Failed commit_tracked must roll back in-flight counter cleanly.
+        assert (try metal_core.lifecycle.commit_tracked(port_metal4.CommandQueue.null(), [cb])).is_err()
+        assert (try metal_core.lifecycle.commit_tracked(q, [port_metal4.CommandBuffer.null()])).is_err()
         assert metal_core.lifecycle.in_flight_count() == 0
     }
 }
@@ -451,6 +456,24 @@ test "shared event listener fires on user interactive queue via pure c atomic" {
         assert waiter.wait_ms(5000)? == .Signaled
         waiter.close()
         assert ev.arm_waiter(2)?.is_none()
+
+        // Closing a CompletionWaiter and SharedEvent while armed before signaling
+        // is safe (no UAF or leak) because AtomicSlot is ARC-managed.
+        let .Some(timed_waiter) = ev.arm_waiter(99)? else {
+            assert false
+            return
+        }
+        assert timed_waiter.wait_ms(1)? == .TimedOut
+        timed_waiter.close()
+        assert metal_core.sync.reap_retired_slots() == 0
+
+        let ev_drop = metal_core.sync.SharedEvent.new(0)?
+        let raw_ev = ev_drop.ev.retain()
+        defer port_metal4.release(raw_ev.handle())
+        ev_drop.notify_atomic(5, sem)?
+        ev_drop.close()
+        raw_ev.set_signaled_value(5)
+        assert sem.wait_ns(5_000_000_000)? == .Signaled
     }
 }
 
@@ -698,6 +721,10 @@ test "pipeline cache compile flush reload archive only and inspect" {
         let cache = metal_core.pipeline.PipelineCache.open(dev.dev, cfg)?
         assert cache.is_cold_device()
         assert !cache.device_identity_str().is_empty()
+        let os_str = port_metal4.os_version_string()
+        assert !os_str.is_empty()
+        assert metal_core.pipeline.device_os_version_string() == os_str
+        assert cache.device_identity_str().contains(os_str)
 
         let msl = "#include <metal_stdlib>\nusing namespace metal;\nkernel void pso_smoke(device uint *out [[buffer(0)]]) { out[0] = 7u; }\n"
         let lib = cache.library_from_source("pso_smoke", msl)?
