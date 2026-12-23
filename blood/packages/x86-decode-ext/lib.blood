@@ -193,12 +193,21 @@ pub fn ExtDecoded.has_flag(ins: ExtDecoded, mask: u32) -> bool {
     (ins.flags & mask) == mask
 }
 
-/// Convert `ins` into `x86_ir.DecodedInsn`, returning `DecodeError.UnsupportedMnemonic`
-/// when `ins.op` is `ExtOp.Ext(...)` (absent from `x86_ir.Mnemonic`).
+priv fn canonical_ext_mnemonic(em: ExtMnemonic) -> x86_ir.Mnemonic {
+    match em {
+        .Fcom2 => .Fcom
+        .Fcomp3 | .Fcomp5 => .Fcomp
+        .Fxch4 | .Fxch7 => .Fxch
+        .Fstp8 | .Fstp9 => .Fstp
+    }
+}
+
+/// Convert `ins` into `x86_ir.DecodedInsn`, mapping legacy x87 `ExtMnemonic` aliases
+/// to their canonical `x86_ir.Mnemonic`.
 pub fn ExtDecoded.to_ir(ins: ExtDecoded) -> Result<x86_ir.DecodedInsn, DecodeError> {
     let mn = match ins.op {
         .Core(m) => m
-        .Ext(em) => return .Err(.UnsupportedMnemonic { rip: ins.ip, mnemonic: em })
+        .Ext(em) => canonical_ext_mnemonic(em)
     }
     let out = x86_ir.DecodedInsn {
         ip: ins.ip
@@ -330,8 +339,8 @@ priv fn decode_ir_slow(bytes: [u8], rip: u64) -> Result<x86_ir.DecodedInsn, Deco
     delegate_mini_ir(bytes, rip)
 }
 
-/// Decode a single x86-64 instruction directly into `x86_ir.DecodedInsn`, returning
-/// `DecodeError.UnsupportedMnemonic` for valid `ExtMnemonic` aliases absent from `x86_ir`.
+/// Decode a single x86-64 instruction directly into `x86_ir.DecodedInsn`, mapping
+/// legacy x87 `ExtMnemonic` aliases to their canonical `x86_ir.Mnemonic`.
 @inline
 pub fn decode_ir(bytes: [u8], rip: u64) -> Result<x86_ir.DecodedInsn, DecodeError> {
     let n = bytes.len()
@@ -730,6 +739,19 @@ priv fn st_reg(idx: u8) -> x86_ir.Reg {
     }
 }
 
+priv fn mm_reg(idx: u8) -> x86_ir.Reg {
+    match idx & 7u8 {
+        0u8 => .MM0
+        1u8 => .MM1
+        2u8 => .MM2
+        3u8 => .MM3
+        4u8 => .MM4
+        5u8 => .MM5
+        6u8 => .MM6
+        _ => .MM7
+    }
+}
+
 priv fn addr_reg(idx: u8, a_size: u8) -> x86_ir.Reg {
     if a_size == 32u8 {
         x86_ir.Reg.gpr32(idx) ?? .None
@@ -881,6 +903,16 @@ priv fn rm_vec(m: ModRm, l: u8, mem_bytes: u8) -> x86_ir.Operand {
         x86_ir.Operand.mem(mem)
     } else {
         x86_ir.Operand.reg(vec_reg(m.rm, l))
+    }
+}
+
+priv fn rm_mm(m: ModRm, mem_bytes: u8) -> x86_ir.Operand {
+    if m.is_mem {
+        let mem = m.mem
+        mem.size_bytes = mem_bytes
+        x86_ir.Operand.mem(mem)
+    } else {
+        x86_ir.Operand.reg(mm_reg(m.raw & 7u8))
     }
 }
 

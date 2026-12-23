@@ -978,3 +978,321 @@ test "sse f64 conversions compares roundpd and directed rounding" {
         assert sse_bin64_mxcsr(SSE_OP_MUL, F64_MIN_NORMAL, f64b(0.5f64), x86_cpu.MXCSR_DEFAULT | x86_cpu.MXCSR_FTZ_BIT) == 0u64
     }
 }
+
+priv fn pack_u16x8(a0: u16, a1: u16, a2: u16, a3: u16, a4: u16, a5: u16, a6: u16, a7: u16) -> (u64, u64) {
+    let lo = a0.to_u64() | (a1.to_u64() << 16) | (a2.to_u64() << 32) | (a3.to_u64() << 48)
+    let hi = a4.to_u64() | (a5.to_u64() << 16) | (a6.to_u64() << 32) | (a7.to_u64() << 48)
+    (lo, hi)
+}
+
+test "ssse3 sse41 phadd phsub phminposuw mpsadbw maskmovdqu and alignment" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_page()?
+        defer { let _ = try free_page(base, len) }
+        let a = pack_u16x8(1u16, 2u16, 10u16, 20u16, 0xFFFFu16, 2u16, 30000u16, 30000u16)
+        let b = pack_u16x8(5u16, 3u16, 0u16, 7u16, 0x8000u16, 1u16, 0x8AD0u16, 0x8AD0u16)
+        assert check_sse_rr(.Phaddw, a, b, pack_u16x8(3u16, 30u16, 1u16, 60000u16, 8u16, 7u16, 0x8001u16, 0x15A0u16))
+        assert check_sse_rr(.Phsubw, a, b, pack_u16x8(0xFFFFu16, 0xFFF6u16, 0xFFFDu16, 0u16, 2u16, 0xFFF9u16, 0x7FFFu16, 0u16))
+        assert check_sse_rr(.Phaddsw, a, b, pack_u16x8(3u16, 30u16, 1u16, 0x7FFFu16, 8u16, 7u16, 0x8001u16, 0x8000u16))
+        assert check_sse_rr(.Phsubsw, a, b, pack_u16x8(0xFFFFu16, 0xFFF6u16, 0xFFFDu16, 0u16, 2u16, 0xFFF9u16, 0x8000u16, 0u16))
+
+        let da = pack_u32x4(10u32, 3u32, 0xFFFF_FFFFu32, 2u32)
+        let db = pack_u32x4(100u32, 40u32, 5u32, 9u32)
+        assert check_sse_rr(.Phaddd, da, db, pack_u32x4(13u32, 1u32, 140u32, 14u32))
+        assert check_sse_rr(.Phsubd, da, db, pack_u32x4(7u32, 0xFFFF_FFFDu32, 60u32, 0xFFFF_FFFCu32))
+
+        // phminposuw picks lowest index on tie.
+        assert check_sse_rr(
+            .Phminposuw,
+            (0u64, 0u64),
+            pack_u16x8(20u16, 5u16, 16u16, 5u16, 99u16, 50u16, 5u16, 100u16),
+            (0x0001_0005u64, 0u64),
+        )
+
+        // mpsadbw with imm8 = 0x05 (s1_off = 4, s2_off = 4).
+        let cpu = x86_cpu.Cpu.new()
+        cpu.xmm_set(0u8, 0x0403_0201_0000_0000u64, 0x0C0B_0A09_0807_0605u64)
+        cpu.xmm_set(1u8, 0x0403_0201_FFFF_FFFFu64, 0u64)
+        assert step_sse_vec(mut cpu, mk3(.Mpsadbw, op_r(.XMM0), op_r(.XMM1), op_i8(0x05u8))) == .Handled
+        assert cpu.xmm_get(0u8) == pack_u16x8(0u16, 4u16, 8u16, 12u16, 16u16, 20u16, 24u16, 28u16)
+
+        // 16-byte alignment check on mem operands.
+        cpu.write_gpr(.RAX, base + 4u64)
+        assert step_sse_vec(mut cpu, mk2(.Phaddw, op_r(.XMM0), op_mb(.RAX, 16u8))) == .Fault(ALIGNMENT)
+        assert step_sse_vec(mut cpu, mk2(.Phminposuw, op_r(.XMM0), op_mb(.RAX, 16u8))) == .Fault(ALIGNMENT)
+        assert step_sse_vec(mut cpu, mk3(.Mpsadbw, op_r(.XMM0), op_mb(.RAX, 16u8), op_i8(0u8))) == .Fault(ALIGNMENT)
+        assert step_sse_vec_with(mut cpu, mk2(.Phaddw, op_r(.XMM0), op_mb(.RAX, 16u8)), SseConfig.default().with_alignment(false)) == .Handled
+
+        // maskmovdqu: writes only lanes whose mask sign bit is set; all-zero mask skips write.
+        let dst = base + 0x101u64
+        port_guest_mem.fill(dst, 0xAAu8, 16u64)?
+        cpu.write_gpr(.RDI, dst)
+        cpu.xmm_set(2u8, 0x0807_0605_0403_0201u64, 0x100F_0E0D_0C0B_0A09u64)
+        cpu.xmm_set(3u8, 0x0080_0000_8000_0080u64, 0xFF00_0000_0080_0000u64)
+        assert step_sse_vec(mut cpu, mk2(.Maskmovdqu, op_r(.XMM2), op_r(.XMM3))) == .Handled
+        assert port_guest_mem.rd_u8(dst + 0u64)? == 0x01u8
+        assert port_guest_mem.rd_u8(dst + 1u64)? == 0xAAu8
+        assert port_guest_mem.rd_u8(dst + 3u64)? == 0x04u8
+        assert port_guest_mem.rd_u8(dst + 6u64)? == 0x07u8
+        assert port_guest_mem.rd_u8(dst + 10u64)? == 0x0Bu8
+        assert port_guest_mem.rd_u8(dst + 15u64)? == 0x10u8
+        cpu.write_gpr(.RDI, 0u64)
+        cpu.xmm_set(3u8, 0x7F7F_7F7F_7F7F_7F7Fu64, 0x0000_0000_0000_0000u64)
+        assert step_sse_vec(mut cpu, mk2(.Maskmovdqu, op_r(.XMM2), op_r(.XMM3))) == .Handled
+    }
+}
+
+test "sha1 and sha256 ni fips 180-4 abc vectors and alignment" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_page()?
+        defer { let _ = try free_page(base, len) }
+        let cpu = x86_cpu.Cpu.new()
+
+        // SHA-1("abc") = a9993e36 4706816a ba3e2571 7850c26c 9cd0d89d
+        let abcd0 = pack_u32x4(0x1032_5476u32, 0x98BA_DCFEu32, 0xEFCD_AB89u32, 0x6745_2301u32)
+        let e0 = pack_u32x4(0u32, 0u32, 0u32, 0xC3D2_E1F0u32)
+        let (abcd0_lo, abcd0_hi) = abcd0
+        let (e0_lo, e0_hi) = e0
+        cpu.xmm_set(0u8, abcd0_lo, abcd0_hi)
+        cpu.xmm_set(1u8, e0_lo, e0_hi)
+        // Padded "abc" big-endian words reversed per 4-word group: MSG0=[W3,W2,W1,W0]
+        let (m0l, m0h) = pack_u32x4(0u32, 0u32, 0u32, 0x6162_6380u32)
+        let (m3l, m3h) = pack_u32x4(24u32, 0u32, 0u32, 0u32)
+        cpu.xmm_set(4u8, m0l, m0h)
+        cpu.xmm_set(5u8, 0u64, 0u64)
+        cpu.xmm_set(6u8, 0u64, 0u64)
+        cpu.xmm_set(7u8, m3l, m3h)
+        let mregs: [x86_ir.Reg; 4] = [.XMM4, .XMM5, .XMM6, .XMM7]
+        assert step_sse_vec(mut cpu, mk2(.Paddd, op_r(.XMM1), op_r(.XMM4))) == .Handled
+        assert step_sse_vec(mut cpu, mk2(.Movdqa, op_r(.XMM2), op_r(.XMM0))) == .Handled
+        assert step_sse_vec(mut cpu, mk3(.Sha1rnds4, op_r(.XMM0), op_r(.XMM1), op_i8(0u8))) == .Handled
+        let e_cur: x86_ir.Reg = .XMM2
+        let e_nxt: x86_ir.Reg = .XMM1
+        for g in 1u64..20u64 {
+            let cur_msg = if g < 4u64 {
+                mregs[g]
+            } else {
+                let r0 = mregs[(g - 4u64) & 3u64]
+                let r1 = mregs[(g - 3u64) & 3u64]
+                let r2 = mregs[(g - 2u64) & 3u64]
+                let r3 = mregs[(g - 1u64) & 3u64]
+                assert step_sse_vec(mut cpu, mk2(.Sha1msg1, op_r(r0), op_r(r1))) == .Handled
+                assert step_sse_vec(mut cpu, mk2(.Pxor, op_r(r0), op_r(r2))) == .Handled
+                assert step_sse_vec(mut cpu, mk2(.Sha1msg2, op_r(r0), op_r(r3))) == .Handled
+                r0
+            }
+            assert step_sse_vec(mut cpu, mk2(.Sha1nexte, op_r(e_cur), op_r(cur_msg))) == .Handled
+            assert step_sse_vec(mut cpu, mk2(.Movdqa, op_r(e_nxt), op_r(.XMM0))) == .Handled
+            assert step_sse_vec(mut cpu, mk3(.Sha1rnds4, op_r(.XMM0), op_r(e_cur), op_i8((g / 5u64).to_u8()))) == .Handled
+            let tmp = e_cur
+            e_cur = e_nxt
+            e_nxt = tmp
+        }
+        cpu.xmm_set(8u8, abcd0_lo, abcd0_hi)
+        cpu.xmm_set(9u8, e0_lo, e0_hi)
+        assert step_sse_vec(mut cpu, mk2(.Sha1nexte, op_r(e_cur), op_r(.XMM9))) == .Handled
+        assert step_sse_vec(mut cpu, mk2(.Paddd, op_r(.XMM0), op_r(.XMM8))) == .Handled
+        assert cpu.xmm_get(0u8) == pack_u32x4(0x7850_C26Cu32, 0xBA3E_2571u32, 0x4706_816Au32, 0xA999_3E36u32)
+        let (ef_lo, ef_hi) = cpu.xmm_get(e_cur.index())
+        assert get_u32(ef_lo, ef_hi, 3u64) == 0x9CD0_D89Du32
+
+        // SHA-256("abc") = ba7816bf 8f01cfea 414140de 5dae2223 b00361a3 96177a9c b410ff61 f20015ad
+        let k256: [u32; 64] = [
+            0x428A_2F98u32, 0x7137_4491u32, 0xB5C0_FBCFu32, 0xE9B5_DBA5u32, 0x3956_C25Bu32, 0x59F1_11F1u32, 0x923F_82A4u32, 0xAB1C_5ED5u32,
+            0xD807_AA98u32, 0x1283_5B01u32, 0x2431_85BEu32, 0x550C_7DC3u32, 0x72BE_5D74u32, 0x80DE_B1FEu32, 0x9BDC_06A7u32, 0xC19B_F174u32,
+            0xE49B_69C1u32, 0xEFBE_4786u32, 0x0FC1_9DC6u32, 0x240C_A1CCu32, 0x2DE9_2C6Fu32, 0x4A74_84AAu32, 0x5CB0_A9DCu32, 0x76F9_88DAu32,
+            0x983E_5152u32, 0xA831_C66Du32, 0xB003_27C8u32, 0xBF59_7FC7u32, 0xC6E0_0BF3u32, 0xD5A7_9147u32, 0x06CA_6351u32, 0x1429_2967u32,
+            0x27B7_0A85u32, 0x2E1B_2138u32, 0x4D2C_6DFCu32, 0x5338_0D13u32, 0x650A_7354u32, 0x766A_0ABBu32, 0x81C2_C92Eu32, 0x9272_2C85u32,
+            0xA2BF_E8A1u32, 0xA81A_664Bu32, 0xC24B_8B70u32, 0xC76C_51A3u32, 0xD192_E819u32, 0xD699_0624u32, 0xF40E_3585u32, 0x106A_A070u32,
+            0x19A4_C116u32, 0x1E37_6C08u32, 0x2748_774Cu32, 0x34B0_BCB5u32, 0x391C_0CB3u32, 0x4ED8_AA4Au32, 0x5B9C_CA4Fu32, 0x682E_6FF3u32,
+            0x748F_82EEu32, 0x78A5_636Fu32, 0x84C8_7814u32, 0x8CC7_0208u32, 0x90BE_FFFAu32, 0xA450_6CEBu32, 0xBEF9_A3F7u32, 0xC671_78F2u32,
+        ]
+        // state0 (xmm1) = [f, e, b, a], state1 (xmm2) = [h, g, d, c]
+        let (s0l, s0h) = pack_u32x4(0x9B05_688Cu32, 0x510E_527Fu32, 0xBB67_AE85u32, 0x6A09_E667u32)
+        let (s1l, s1h) = pack_u32x4(0x5BE0_CD19u32, 0x1F83_D9ABu32, 0xA54F_F53Au32, 0x3C6E_F372u32)
+        cpu.xmm_set(1u8, s0l, s0h)
+        cpu.xmm_set(2u8, s1l, s1h)
+        // Padded "abc" big-endian words in little-endian lane order: MSG0=[W0,W1,W2,W3]
+        cpu.xmm_set(4u8, 0x6162_6380u64, 0u64)
+        cpu.xmm_set(5u8, 0u64, 0u64)
+        cpu.xmm_set(6u8, 0u64, 0u64)
+        cpu.xmm_set(7u8, 0u64, 24u64 << 32)
+        for g in 0u64..16u64 {
+            let cur_msg = if g < 4u64 {
+                mregs[g]
+            } else {
+                let r0 = mregs[(g - 4u64) & 3u64]
+                let r1 = mregs[(g - 3u64) & 3u64]
+                let r2 = mregs[(g - 2u64) & 3u64]
+                let r3 = mregs[(g - 1u64) & 3u64]
+                assert step_sse_vec(mut cpu, mk2(.Sha256msg1, op_r(r0), op_r(r1))) == .Handled
+                assert step_sse_vec(mut cpu, mk2(.Movdqa, op_r(.XMM10), op_r(r3))) == .Handled
+                assert step_sse_vec(mut cpu, mk3(.Palignr, op_r(.XMM10), op_r(r2), op_i8(4u8))) == .Handled
+                assert step_sse_vec(mut cpu, mk2(.Paddd, op_r(r0), op_r(.XMM10))) == .Handled
+                assert step_sse_vec(mut cpu, mk2(.Sha256msg2, op_r(r0), op_r(r3))) == .Handled
+                r0
+            }
+            let (kl, kh) = pack_u32x4(k256[g * 4u64], k256[g * 4u64 + 1u64], k256[g * 4u64 + 2u64], k256[g * 4u64 + 3u64])
+            cpu.xmm_set(0u8, kl, kh)
+            assert step_sse_vec(mut cpu, mk2(.Paddd, op_r(.XMM0), op_r(cur_msg))) == .Handled
+            assert step_sse_vec(mut cpu, mk3(.Sha256rnds2, op_r(.XMM2), op_r(.XMM1), op_r(.XMM0))) == .Handled
+            assert step_sse_vec(mut cpu, mk3(.Pshufd, op_r(.XMM0), op_r(.XMM0), op_i8(0x0Eu8))) == .Handled
+            assert step_sse_vec(mut cpu, mk3(.Sha256rnds2, op_r(.XMM1), op_r(.XMM2), op_r(.XMM0))) == .Handled
+        }
+        cpu.xmm_set(8u8, s0l, s0h)
+        cpu.xmm_set(9u8, s1l, s1h)
+        assert step_sse_vec(mut cpu, mk2(.Paddd, op_r(.XMM1), op_r(.XMM8))) == .Handled
+        assert step_sse_vec(mut cpu, mk2(.Paddd, op_r(.XMM2), op_r(.XMM9))) == .Handled
+        assert cpu.xmm_get(1u8) == pack_u32x4(0x9617_7A9Cu32, 0xB003_61A3u32, 0x8F01_CFEAu32, 0xBA78_16BFu32)
+        assert cpu.xmm_get(2u8) == pack_u32x4(0xF200_15ADu32, 0xB410_FF61u32, 0x5DAE_2223u32, 0x4141_40DEu32)
+
+        // 16-byte alignment check on SHA-NI memory operand.
+        cpu.write_gpr(.RAX, base + 8u64)
+        assert step_sse_vec(mut cpu, mk3(.Sha1rnds4, op_r(.XMM0), op_mb(.RAX, 16u8), op_i8(0u8))) == .Fault(ALIGNMENT)
+        assert step_sse_vec(mut cpu, mk2(.Sha256msg1, op_r(.XMM0), op_mb(.RAX, 16u8))) == .Fault(ALIGNMENT)
+    }
+}
+
+test "gf2p8mulb gf2p8affineqb and gf2p8affineinvqb" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_page()?
+        defer { let _ = try free_page(base, len) }
+        assert check_sse_rr(.Gf2p8mulb, (0x57u64, 0x0200u64), (0x83u64, 0x8005u64), (0xC1u64, 0x1B00u64))
+
+        // Identity 8x8 bit matrix (byte 7 = 0x01 .. byte 0 = 0x80): x -> x ^ imm8.
+        let id_mat = 0x0102_0408_1020_4080u64
+        let cpu = x86_cpu.Cpu.new()
+        cpu.xmm_set(0u8, 0x0102_0304_0506_0708u64, 0xF0E0_D0C0_B0A0_9080u64)
+        cpu.xmm_set(1u8, id_mat, id_mat)
+        assert step_sse_vec(mut cpu, mk3(.Gf2p8affineqb, op_r(.XMM0), op_r(.XMM1), op_i8(0x5Au8))) == .Handled
+        assert cpu.xmm_get(0u8) == (0x0102_0304_0506_0708u64 ^ 0x5A5A_5A5A_5A5A_5A5Au64, 0xF0E0_D0C0_B0A0_9080u64 ^ 0x5A5A_5A5A_5A5A_5A5Au64)
+
+        // AES S-box via gf2p8affineinvqb: inv(x) followed by affine transform + 0x63.
+        let aes_mat = 0xF1E3_C78F_1F3E_7CF8u64
+        cpu.xmm_set(0u8, 0x0000_0000_0000_5300u64, 0u64)
+        cpu.xmm_set(1u8, aes_mat, aes_mat)
+        assert step_sse_vec(mut cpu, mk3(.Gf2p8affineinvqb, op_r(.XMM0), op_r(.XMM1), op_i8(0x63u8))) == .Handled
+        let (sl, _) = cpu.xmm_get(0u8)
+        assert (sl & 0xFFFFu64) == 0xED63u64
+
+        // Multiplicative inverse identity across all non-zero bytes in GF(2^8).
+        for x in 1u64..256u64 {
+            let b = x.to_u8()
+            let (inv_lo, _) = gf2p8_affine_128(b.to_u64(), 0u64, id_mat, id_mat, 0u8, true)
+            let (prod_lo, _) = gf2p8_mulb_128(b.to_u64(), 0u64, inv_lo, 0u64)
+            assert (prod_lo & 0xFFu64) == 1u64
+        }
+
+        // 16-byte alignment check on legacy GFNI memory operand.
+        cpu.write_gpr(.RAX, base + 2u64)
+        assert step_sse_vec(mut cpu, mk2(.Gf2p8mulb, op_r(.XMM0), op_mb(.RAX, 16u8))) == .Fault(ALIGNMENT)
+        assert step_sse_vec(mut cpu, mk3(.Gf2p8affineqb, op_r(.XMM0), op_mb(.RAX, 16u8), op_i8(0u8))) == .Fault(ALIGNMENT)
+    }
+}
+
+test "x87 fldenv fnstenv fnsave frstor fbld fbstp emms and mmx ops" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_page()?
+        defer { let _ = try free_page(base, len) }
+        let cpu = x86_cpu.Cpu.new()
+        let x87 = x86_cpu.X87State.new()
+        x87.set_cw(0x027Au16)
+        x87.fip = 0x1234_5678u64
+        x87.fdp = 0x9ABC_DEF0u64
+        x87.fop = 0x055Au16
+        assert run_x87(mut cpu, mut x87, mk0(.Fld1)) == .Handled
+        assert run_x87(mut cpu, mut x87, mk0(.Fldpi)) == .Handled
+
+        // 28-byte fnstenv masks exceptions in cw; fldenv restores original cw/fip/fdp/fop/top.
+        cpu.write_gpr(.RAX, base + 0x10u64)
+        assert run_x87(mut cpu, mut x87, mk1(.Fnstenv, op_mb(.RAX, 28u8))) == .Handled
+        assert (x87.cw & 0x003Fu16) == 0x003Fu16
+        let x87_b = x86_cpu.X87State.new()
+        assert run_x87(mut cpu, mut x87_b, mk1(.Fldenv, op_mb(.RAX, 28u8))) == .Handled
+        assert x87_b.cw == ((0x027Au16 & x86_cpu.X87_CW_WRITE_MASK) | x86_cpu.X87_CW_RESERVED_ONE)
+        assert x87_b.fip == 0x1234_5678u64 && x87_b.fdp == 0x9ABC_DEF0u64 && x87_b.fop == 0x055Au16
+        assert x87_b.top == x87.top && x87_b.valid_mask == x87.valid_mask
+
+        // 108-byte fnsave re-initializes x87; frstor restores stack values.
+        cpu.write_gpr(.RAX, base + 0x80u64)
+        assert run_x87(mut cpu, mut x87, mk1(.Fnsave, op_mb(.RAX, 108u8))) == .Handled
+        assert x87.valid_mask == 0u8 && x87.top == 0u8 && x87.cw == x86_cpu.X87_CW_DEFAULT
+        assert run_x87(mut cpu, mut x87, mk1(.Frstor, op_mb(.RAX, 108u8))) == .Handled
+        assert near_f64(st_f64(x87, 0u8), 3.141592653589793f64, 1.0e-12f64)
+        assert near_f64(st_f64(x87, 1u8), 1.0f64, 0.0f64)
+
+        // fbld / fbstp round-trip for -123456789012345678 and overflow -> BCD_INDEF.
+        let bcd_addr = base + 0x200u64
+        let bcd_in: [u8; 10] = [0x78u8, 0x56u8, 0x34u8, 0x12u8, 0x90u8, 0x78u8, 0x56u8, 0x34u8, 0x12u8, 0x80u8]
+        port_guest_mem.write_from(bcd_addr, bcd_in)?
+        cpu.write_gpr(.RAX, bcd_addr)
+        x87.fninit()
+        assert run_x87(mut cpu, mut x87, mk1(.Fbld, op_mb(.RAX, 10u8))) == .Handled
+        let bcd_out_addr = base + 0x210u64
+        cpu.write_gpr(.RAX, bcd_out_addr)
+        assert run_x87(mut cpu, mut x87, mk1(.Fbstp, op_mb(.RAX, 10u8))) == .Handled
+        let bcd_out: [u8; 10] = [0u8; 10]
+        port_guest_mem.read_into(bcd_out_addr, mut bcd_out)?
+        assert bcd_out == bcd_in && x87.valid_mask == 0u8
+        // Underflow on empty stack yields BCD_INDEF and SF|IE.
+        assert run_x87(mut cpu, mut x87, mk1(.Fbstp, op_mb(.RAX, 10u8))) == .Handled
+        port_guest_mem.read_into(bcd_out_addr, mut bcd_out)?
+        assert bcd_out == x86_cpu.X87_QNAN_INDEF_BYTES
+        assert (x87.sw & (x86_cpu.X87_SW_SF | x86_cpu.X87_SW_IE)) == (x86_cpu.X87_SW_SF | x86_cpu.X87_SW_IE)
+
+        // emms / femms reset tag word to 0xFFFF and top = 0.
+        assert run_x87(mut cpu, mut x87, mk0(.Emms)) == .Handled
+        assert x87.full_tag_word() == 0xFFFFu16 && x87.top == 0u8 && (x87.status_word() & x86_cpu.X87_SW_TOP_MASK) == 0u16
+        assert run_x87(mut cpu, mut x87, mk0(.Fld1)) == .Handled
+        assert run_x87(mut cpu, mut x87, mk0(.Femms)) == .Handled
+        assert x87.full_tag_word() == 0xFFFFu16 && x87.top == 0u8
+
+        // MMX: movdq2q, pshufw, movq2dq, movntq, maskmovq, cvt*2pi, cvtpi2*.
+        cpu.xmm_set(0u8, 0x0004_0003_0002_0001u64, 0xDEAD_BEEF_CAFE_BABEu64)
+        assert run_x87(mut cpu, mut x87, mk2(.Movdq2q, op_r(.MM2), op_r(.XMM0))) == .Handled
+        assert x87.read_mmx(2u8) == 0x0004_0003_0002_0001u64 && x87.valid_mask == 0xFFu8 && x87.top == 0u8
+        assert run_x87(mut cpu, mut x87, mk3(.Pshufw, op_r(.MM3), op_r(.MM2), op_i8(0x1Bu8))) == .Handled
+        assert x87.read_mmx(3u8) == 0x0001_0002_0003_0004u64
+        cpu.xmm_set(1u8, 0u64, 0xFFFF_FFFF_FFFF_FFFFu64)
+        assert run_x87(mut cpu, mut x87, mk2(.Movq2dq, op_r(.XMM1), op_r(.MM3))) == .Handled
+        assert cpu.xmm_get(1u8) == (0x0001_0002_0003_0004u64, 0u64)
+        cpu.write_gpr(.RAX, base + 0x220u64)
+        assert run_x87(mut cpu, mut x87, mk2(.Movntq, op_mb(.RAX, 8u8), op_r(.MM3))) == .Handled
+        assert port_guest_mem.rd_u64(base + 0x220u64)? == 0x0001_0002_0003_0004u64
+        port_guest_mem.fill(base + 0x230u64, 0x55u8, 8u64)?
+        x87.write_mmx(4u8, 0x8877_6655_4433_2211u64)
+        x87.write_mmx(5u8, 0x8000_0000_0080_0080u64)
+        cpu.write_gpr(.RDI, base + 0x230u64)
+        assert run_x87(mut cpu, mut x87, mk2(.Maskmovq, op_r(.MM4), op_r(.MM5))) == .Handled
+        assert port_guest_mem.rd_u8(base + 0x230u64)? == 0x11u8
+        assert port_guest_mem.rd_u8(base + 0x231u64)? == 0x55u8
+        assert port_guest_mem.rd_u8(base + 0x232u64)? == 0x33u8
+        assert port_guest_mem.rd_u8(base + 0x237u64)? == 0x88u8
+
+        cpu.xmm_set(0u8, f32b(2.7f32).to_u64() | (f32b(-3.7f32).to_u64() << 32), 0u64)
+        assert run_x87(mut cpu, mut x87, mk2(.Cvtps2pi, op_r(.MM0), op_r(.XMM0))) == .Handled
+        assert x87.read_mmx(0u8) == (3u64 | (0xFFFF_FFFCu64 << 32))
+        assert run_x87(mut cpu, mut x87, mk2(.Cvttps2pi, op_r(.MM1), op_r(.XMM0))) == .Handled
+        assert x87.read_mmx(1u8) == (2u64 | (0xFFFF_FFFDu64 << 32))
+
+        cpu.xmm_set(0u8, f64b(5.6f64), f64b(-2.6f64))
+        assert run_x87(mut cpu, mut x87, mk2(.Cvtpd2pi, op_r(.MM0), op_r(.XMM0))) == .Handled
+        assert x87.read_mmx(0u8) == (6u64 | (0xFFFF_FFFDu64 << 32))
+        assert run_x87(mut cpu, mut x87, mk2(.Cvttpd2pi, op_r(.MM1), op_r(.XMM0))) == .Handled
+        assert x87.read_mmx(1u8) == (5u64 | (0xFFFF_FFFEu64 << 32))
+        cpu.write_gpr(.RAX, base + 4u64)
+        assert run_x87(mut cpu, mut x87, mk2(.Cvtpd2pi, op_r(.MM0), op_mb(.RAX, 16u8))) == .Fault(ALIGNMENT)
+
+        // cvtpi2ps / cvtpi2pd from memory does NOT transition x87 to MMX mode.
+        x87.fninit()
+        port_guest_mem.wr_u64(base + 0x240u64, 7u64 | (0xFFFF_FFFCu64 << 32))?
+        cpu.write_gpr(.RAX, base + 0x240u64)
+        cpu.xmm_set(2u8, 0u64, 0xCAFEu64)
+        assert run_x87(mut cpu, mut x87, mk2(.Cvtpi2ps, op_r(.XMM2), op_mb(.RAX, 8u8))) == .Handled
+        assert cpu.xmm_get(2u8) == (f32b(7.0f32).to_u64() | (f32b(-4.0f32).to_u64() << 32), 0xCAFEu64)
+        assert x87.valid_mask == 0u8
+        assert run_x87(mut cpu, mut x87, mk2(.Cvtpi2pd, op_r(.XMM3), op_mb(.RAX, 8u8))) == .Handled
+        assert cpu.xmm_get(3u8) == (f64b(7.0f64), f64b(-4.0f64))
+        assert x87.valid_mask == 0u8
+    }
+}

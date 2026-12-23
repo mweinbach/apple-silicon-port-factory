@@ -243,22 +243,22 @@ test "x87 operand order, widths, flags, and waiting fusion" {
         .Err(_) => assert false
     }
 
-    // Legacy x87 alias -> ExtMnemonic in `decode`, UnsupportedMnemonic in `decode_ir`
+    // Legacy x87 alias -> ExtMnemonic in `decode`, canonical `Mnemonic` in `to_ir`/`decode_ir`
     let alias_buf = from_hex("dc d1")
     match decode(alias_buf.view_of(), 0x3000u64) {
         .Ok(ins) => {
             assert ins.op == .Ext(.Fcom2) && ins.len == 2u8 && ins.op_count == 1u8
             check_reg(ins.operand(0u8), .ST1)
             match ins.to_ir() {
-                .Err(e) => assert e == .UnsupportedMnemonic { rip: 0x3000u64, mnemonic: .Fcom2 }
-                .Ok(_) => assert false
+                .Ok(ir) => assert ir.mnemonic == .Fcom && ir.op(0u8).reg == .ST1
+                .Err(_) => assert false
             }
         }
         .Err(_) => assert false
     }
     match decode_ir(alias_buf.view_of(), 0x3000u64) {
-        .Err(e) => assert e == .UnsupportedMnemonic { rip: 0x3000u64, mnemonic: .Fcom2 }
-        .Ok(_) => assert false
+        .Ok(ir) => assert ir.mnemonic == .Fcom && ir.len == 2u8 && ir.op(0u8).reg == .ST1
+        .Err(_) => assert false
     }
 }
 
@@ -520,11 +520,11 @@ test "baseline delegation, 15-byte limit, and decode_all" {
         .Ok(list) => assert list.len() == 5u64 && list[4].mnemonic == .Rorx
         .Err(_) => assert false
     }
-    // decode_all_ir stops with UnsupportedMnemonic on legacy x87 alias
-    let bad_ir = from_hex("90 dc d1")
-    match decode_all_ir(bad_ir.view_of(), 0x9000u64) {
-        .Err(e) => assert e == .UnsupportedMnemonic { rip: 0x9001u64, mnemonic: .Fcom2 }
-        .Ok(_) => assert false
+    // decode_all_ir maps legacy x87 alias to its canonical mnemonic
+    let alias_ir = from_hex("90 dc d1")
+    match decode_all_ir(alias_ir.view_of(), 0x9000u64) {
+        .Ok(list) => assert list.len() == 2u64 && list[1].mnemonic == .Fcom && list[1].ip == 0x9001u64
+        .Err(_) => assert false
     }
 }
 
@@ -1609,4 +1609,115 @@ test "evex vex opmask and xop golden sweep" {
     assert decode_ir([0x67u8, 0xE1u8, 0x04u8], 0x4000u64).is_ok()
     assert decode_ir([0xE2u8, 0xFEu8], 0x4000u64).is_ok()
     assert check_err("f0 e2 fe", 0x4000u64) == .InvalidLock { rip: 0x4000u64 }
+}
+
+test "phase 4b decodes x87 aliases system ops mmx and vex gfni" {
+    // All 7 legacy x87 alias encodings map to canonical Mnemonic in decode_ir while preserving decode().
+    let aliases: [(str, ExtMnemonic, x86_ir.Mnemonic); 7] = [
+        ("dc d2", .Fcom2, .Fcom),
+        ("dc da", .Fcomp3, .Fcomp),
+        ("de d3", .Fcomp5, .Fcomp),
+        ("dd cc", .Fxch4, .Fxch),
+        ("df cd", .Fxch7, .Fxch),
+        ("df d6", .Fstp8, .Fstp),
+        ("df df", .Fstp9, .Fstp),
+    ]
+    for i in 0u64..7u64 {
+        let (hex, ext_mn, canon) = aliases[i]
+        let buf = from_hex(hex)
+        match decode(buf.view_of(), 0x5000u64) {
+            .Ok(ins) => assert ins.op == .Ext(ext_mn) && ins.len == 2u8
+            .Err(_) => assert false
+        }
+        match decode_ir(buf.view_of(), 0x5000u64) {
+            .Ok(ir) => assert ir.mnemonic == canon && ir.len == 2u8 && ir.op_count == 1u8
+            .Err(_) => assert false
+        }
+    }
+
+    // Legacy x87 NOPs (`fneni`, `fndisi`, `fnsetpm`).
+    check_mn("db e0", .Fneni, 0u8)
+    check_mn("db e1", .Fndisi, 0u8)
+    check_mn("db e4", .Fnsetpm, 0u8)
+
+    // 1-byte and CET/system/3DNow! instructions forwarded cleanly.
+    let ent = check_ok("c8 20 00 03", 0x5100u64, .Enter, 2u8)
+    assert ent.len == 4u8 && ent.operand(0u8).imm == 0x20u64 && ent.operand(1u8).imm == 3u64
+    assert ent.op_size_bits == 64u16
+    let ent16 = check_ok("66 c8 10 00 01", 0x5100u64, .Enter, 2u8)
+    assert ent16.op_size_bits == 16u16
+    check_mn("d7", .Xlatb, 0u8)
+    check_mn("f1", .Int1, 0u8)
+    check_mn("f4", .Hlt, 0u8)
+    check_mn("ce", .Into, 0u8)
+    let rd32 = check_ok("f3 0f 1e c8", 0x5100u64, .Rdsspd, 1u8)
+    check_reg(rd32.operand(0u8), .EAX)
+    let rd64 = check_ok("f3 49 0f 1e cf", 0x5100u64, .Rdsspq, 1u8)
+    check_reg(rd64.operand(0u8), .R15)
+    check_mn("0f 0e", .Femms, 0u8)
+    let syse = check_ok("0f 34", 0x5100u64, .Sysenter, 0u8)
+    assert syse.flow == .Interrupt
+
+    // Group 6 (`sldt`/`str`) and Group 7 (`sgdt`/`sidt`/`smsw`).
+    let sg = check_ok("0f 01 00", 0x5200u64, .Sgdt, 1u8)
+    assert sg.operand(0u8).kind == .Mem && sg.operand(0u8).mem.size_bytes == 10u8
+    let si = check_ok("0f 01 08", 0x5200u64, .Sidt, 1u8)
+    assert si.operand(0u8).kind == .Mem && si.operand(0u8).mem.size_bytes == 10u8
+    assert check_err("0f 01 c1", 0x5200u64) is .UnsupportedOpcode { .. }
+    check_mn("0f 01 f9", .Rdtscp, 0u8)
+    check_reg(check_ok("0f 00 c0", 0x5200u64, .Sldt, 1u8).operand(0u8), .EAX)
+    check_reg(check_ok("66 0f 00 c0", 0x5200u64, .Sldt, 1u8).operand(0u8), .AX)
+    assert check_ok("0f 00 00", 0x5200u64, .Sldt, 1u8).operand(0u8).mem.size_bytes == 2u8
+    check_reg(check_ok("0f 00 c9", 0x5200u64, .Str, 1u8).operand(0u8), .ECX)
+    assert check_ok("0f 00 08", 0x5200u64, .Str, 1u8).operand(0u8).mem.size_bytes == 2u8
+    check_reg(check_ok("0f 01 e2", 0x5200u64, .Smsw, 1u8).operand(0u8), .EDX)
+    check_reg(check_ok("66 0f 01 e2", 0x5200u64, .Smsw, 1u8).operand(0u8), .DX)
+    check_reg(check_ok("48 0f 01 e2", 0x5200u64, .Smsw, 1u8).operand(0u8), .RDX)
+    assert check_ok("0f 01 20", 0x5200u64, .Smsw, 1u8).operand(0u8).mem.size_bytes == 2u8
+
+    // 11 MMX conversion / shuffle / move instructions.
+    let c1 = check_ok("0f 2a c9", 0x5300u64, .Cvtpi2ps, 2u8)
+    check_reg(c1.operand(0u8), .XMM1)
+    check_reg(c1.operand(1u8), .MM1)
+    let c2 = check_ok("66 0f 2a c9", 0x5300u64, .Cvtpi2pd, 2u8)
+    check_reg(c2.operand(0u8), .XMM1)
+    check_reg(c2.operand(1u8), .MM1)
+    let c3 = check_ok("0f 2c c9", 0x5300u64, .Cvttps2pi, 2u8)
+    check_reg(c3.operand(0u8), .MM1)
+    check_reg(c3.operand(1u8), .XMM1)
+    let c4 = check_ok("66 0f 2c c9", 0x5300u64, .Cvttpd2pi, 2u8)
+    check_reg(c4.operand(0u8), .MM1)
+    check_reg(c4.operand(1u8), .XMM1)
+    assert check_ok("66 0f 2c 08", 0x5300u64, .Cvttpd2pi, 2u8).operand(1u8).mem.size_bytes == 16u8
+    check_mn("0f 2d c9", .Cvtps2pi, 2u8)
+    check_mn("66 0f 2d c9", .Cvtpd2pi, 2u8)
+    let dq = check_ok("f2 41 0f d6 ca", 0x5300u64, .Movdq2q, 2u8)
+    check_reg(dq.operand(0u8), .MM1)
+    check_reg(dq.operand(1u8), .XMM10)
+    assert check_err("f2 0f d6 00", 0x5300u64) == .InvalidModRm { rip: 0x5300u64 }
+    let qd = check_ok("f3 44 0f d6 ca", 0x5300u64, .Movq2dq, 2u8)
+    check_reg(qd.operand(0u8), .XMM9)
+    check_reg(qd.operand(1u8), .MM2)
+    assert check_err("f3 0f d6 00", 0x5300u64) == .InvalidModRm { rip: 0x5300u64 }
+    let ntq = check_ok("0f e7 00", 0x5300u64, .Movntq, 2u8)
+    assert ntq.operand(0u8).mem.size_bytes == 8u8
+    check_reg(ntq.operand(1u8), .MM0)
+    assert check_err("0f e7 c0", 0x5300u64) == .InvalidModRm { rip: 0x5300u64 }
+    let mmq = check_ok("0f f7 ca", 0x5300u64, .Maskmovq, 2u8)
+    check_reg(mmq.operand(0u8), .MM1)
+    check_reg(mmq.operand(1u8), .MM2)
+    assert mmq.reg_read == BIT_RDI
+    let psw = check_ok("45 0f 70 c1 1b", 0x5300u64, .Pshufw, 3u8)
+    check_reg(psw.operand(0u8), .MM0)
+    check_reg(psw.operand(1u8), .MM1)
+    assert psw.operand(2u8).imm == 0x1Bu64
+
+    // VEX GFNI 128/256 encodings.
+    check_mn("c4 e2 71 cf c2", .Vgf2p8mulb, 3u8)
+    check_mn("c4 e2 75 cf c2", .Vgf2p8mulb, 3u8)
+    assert check_err("c4 e2 f1 cf c2", 0x5400u64) == .InvalidVex { rip: 0x5400u64, reason: .InvalidW }
+    check_mn("c4 e3 f1 ce c2 63", .Vgf2p8affineqb, 4u8)
+    check_mn("c4 e3 f5 ce c2 63", .Vgf2p8affineqb, 4u8)
+    check_mn("c4 e3 f1 cf c2 63", .Vgf2p8affineinvqb, 4u8)
+    assert check_err("c4 e3 71 ce c2 63", 0x5400u64) == .InvalidVex { rip: 0x5400u64, reason: .InvalidW }
 }

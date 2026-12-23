@@ -11,7 +11,8 @@ namespace x86_decode_mini
 // 39..40 = mov ri8/v              41 = grp2            42..43 = ret i16/0
 // 44..45 = grp11 8/v              46 = leave           47..48 = int3/i8 49 = jrcxz/loop
 // 50 = call r32   51 = jmp r32    52 = jmp r8          53 = flag op     54..55 = grp3 8/v
-// 56 = grp4       57 = grp5
+// 56 = grp4       57 = grp5       58 = enter         59 = into       60 = xlatb
+// 61 = int1       62 = hlt
 priv const OP1_KIND: [u8; 256] = [
     1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 0u8, 0u8, // 0x0_
     1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 0u8, 0u8, // 0x1_
@@ -25,10 +26,10 @@ priv const OP1_KIND: [u8; 256] = [
     28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 29u8, 30u8, 0u8, 0u8, 31u8, 32u8, 33u8, 34u8, // 0x9_
     35u8, 35u8, 35u8, 35u8, 36u8, 36u8, 36u8, 36u8, 37u8, 38u8, 36u8, 36u8, 36u8, 36u8, 36u8, 36u8, // 0xA_
     39u8, 39u8, 39u8, 39u8, 39u8, 39u8, 39u8, 39u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, // 0xB_
-    41u8, 41u8, 42u8, 43u8, 0u8, 0u8, 44u8, 45u8, 0u8, 46u8, 0u8, 0u8, 47u8, 48u8, 0u8, 0u8, // 0xC_
-    41u8, 41u8, 41u8, 41u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, // 0xD_
+    41u8, 41u8, 42u8, 43u8, 0u8, 0u8, 44u8, 45u8, 58u8, 46u8, 0u8, 0u8, 47u8, 48u8, 59u8, 0u8, // 0xC_
+    41u8, 41u8, 41u8, 41u8, 0u8, 0u8, 0u8, 60u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, // 0xD_
     49u8, 49u8, 49u8, 49u8, 0u8, 0u8, 0u8, 0u8, 50u8, 51u8, 0u8, 52u8, 0u8, 0u8, 0u8, 0u8, // 0xE_
-    0u8, 0u8, 0u8, 0u8, 0u8, 53u8, 54u8, 55u8, 53u8, 53u8, 0u8, 0u8, 53u8, 53u8, 56u8, 57u8 // 0xF_
+    0u8, 61u8, 0u8, 0u8, 62u8, 53u8, 54u8, 55u8, 53u8, 53u8, 0u8, 0u8, 53u8, 53u8, 56u8, 57u8 // 0xF_
 ]
 
 priv fn decode_one_byte(mut c: Cursor, pfx: Prefixes, op: u8) -> x86_ir.DecodedInsn fails { DecodeError } {
@@ -252,6 +253,36 @@ priv fn decode_one_byte(mut c: Cursor, pfx: Prefixes, op: u8) -> x86_ir.DecodedI
         55u8 => decode_grp3(mut c, pfx, op, osz)?
         56u8 => decode_grp4(mut c, pfx, op)?
         57u8 => decode_grp5(mut c, pfx, op, osz)?
+        58u8 => {
+            let alloc = x86_ir.Operand.imm(cur_u16_le(mut c)?.to_u64(), 16u16)
+            let nest = x86_ir.Operand.imm(cur_u8(mut c)?.to_u64(), 8u16)
+            let d = draft_new(.Enter, op_size_d64(pfx))
+            set_op2(mut d, alloc, nest)
+            d.gpr_read = BIT_RSP | BIT_RBP
+            d.gpr_write = BIT_RSP | BIT_RBP
+            finish(c, pfx, d)?
+        }
+        59u8 => {
+            let d = draft_new(.Into, 0u16)
+            d.flow = .Exception
+            finish(c, pfx, d)?
+        }
+        60u8 => {
+            let d = draft_new(.Xlatb, 8u16)
+            d.gpr_read = BIT_RAX | BIT_RBX
+            d.gpr_write = BIT_RAX
+            finish(c, pfx, d)?
+        }
+        61u8 => {
+            let d = draft_new(.Int1, 0u16)
+            d.flow = .Interrupt
+            finish(c, pfx, d)?
+        }
+        62u8 => {
+            let d = draft_new(.Hlt, 0u16)
+            d.flow = .Exception
+            finish(c, pfx, d)?
+        }
         _ => fail fail_unsup(c.rip, pfx, op, 0u8, false)
     }
 }

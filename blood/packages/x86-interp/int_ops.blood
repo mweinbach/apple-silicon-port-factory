@@ -755,9 +755,14 @@ priv fn exec_int_detail(
     let branched = false
     match mn {
         .Nop | .Reservednop | .Pause | .Endbr64 | .Endbr32 | .Wait
-        | .Clflush | .Clflushopt | .Prefetch | .Prefetcht0 | .Prefetcht1
+        | .Fneni | .Fndisi | .Fnsetpm | .Rdsspd | .Rdsspq
+        | .Clflush | .Clflushopt | .Clwb | .Prefetch | .Prefetcht0 | .Prefetcht1
         | .Prefetcht2 | .Prefetchnta | .Prefetchw | .Prefetchwt1 => {}
-        .Mfence | .Lfence | .Sfence => port_guest_mem.fence(.SeqCst)
+        .Mfence | .Lfence | .Sfence | .Serialize => port_guest_mem.fence(.SeqCst)
+        .Xend | .Hlt => {
+            cpu.rip = cur_ip
+            return .Some(.GeneralProtection { rip: cur_ip })
+        }
         .Clc => cpu.cf = false
         .Stc => cpu.cf = true
         .Cmc => cpu.cf = !cpu.cf
@@ -796,6 +801,50 @@ priv fn exec_int_detail(
             let saved = read_mem(rbp, 64u32, ctx.tso)?
             cpu.write_gpr(.RSP, rbp + 8u64)
             cpu.write_gpr(.RBP, saved)
+        }
+        .Enter => {
+            if insn.op_count < 2u8 || insn.op(0).kind != .Imm || insn.op(1).kind != .Imm {
+                return .None
+            }
+            let alloc_size = insn.op(0).imm & 0xFFFFu64
+            let nesting = insn.op(1).imm & 31u64
+            let bits = if insn.op_size_bits == 16u16 { 16u32 } else { 64u32 }
+            let step_bytes = (bits / 8u32).to_u64()
+            let rsp = cpu.gpr[x86_cpu.GPR_RSP] - step_bytes
+            write_mem(rsp, bits, cpu.gpr[x86_cpu.GPR_RBP], ctx.tso)?
+            let frame_temp = rsp
+            if nesting > 0u64 {
+                let rbp_cur = cpu.gpr[x86_cpu.GPR_RBP]
+                let i: u64 = 1u64
+                while i < nesting {
+                    rbp_cur -= step_bytes
+                    let disp_val = read_mem(rbp_cur, bits, ctx.tso)?
+                    rsp -= step_bytes
+                    write_mem(rsp, bits, disp_val, ctx.tso)?
+                    i += 1u64
+                }
+                rsp -= step_bytes
+                write_mem(rsp, bits, frame_temp, ctx.tso)?
+            }
+            if bits == 16u32 {
+                cpu.write_gpr(.BP, frame_temp)
+            } else {
+                cpu.write_gpr(.RBP, frame_temp)
+            }
+            cpu.write_gpr(.RSP, rsp - alloc_size)
+        }
+        .Xlatb => {
+            let rbx = cpu.gpr[x86_cpu.GPR_RBX]
+            let base = if insn.addr_size_bits == 32u8 { rbx & 0xFFFF_FFFFu64 } else { rbx }
+            let idx = cpu.gpr[x86_cpu.GPR_RAX] & 0xFFu64
+            let off = if insn.addr_size_bits == 32u8 { (base + idx) & 0xFFFF_FFFFu64 } else { base + idx }
+            let seg = if insn.op_count > 0u8 && insn.op(0).kind == .Mem {
+                seg_base(cpu, insn.op(0).mem.seg, ctx)
+            } else {
+                0u64
+            }
+            let v = read_mem(off + seg, 8u32, ctx.tso)?
+            cpu.write_gpr(.AL, v)
         }
         .Push => {
             let bits = if insn.op_size_bits == 16u16 || op_bits(insn, 0) == 16u32 { 16u32 } else { 64u32 }
@@ -1273,6 +1322,44 @@ priv fn exec_int_detail(
             cpu.of = false
             cpu.set_pf(false)
             write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
+        }
+        .Adcx | .Adox => {
+            let bits = op_bits(insn, 0)
+            let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+            let b = read_op(cpu, insn, 1, bits, next_ip, ctx)?
+            let cin = if mn == .Adcx { cpu.cf } else { cpu.of }
+            let res: u64 = 0u64
+            let cout = false
+            if bits >= 64u32 {
+                let (r, c) = std.u64.carrying_add(a, b, cin)
+                res = r
+                cout = c
+            } else {
+                let mask = width_mask(bits)
+                let full = (a & mask) + (b & mask) + (if cin { 1u64 } else { 0u64 })
+                res = full & mask
+                cout = full > mask
+            }
+            write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
+            if mn == .Adcx {
+                cpu.cf = cout
+            } else {
+                cpu.of = cout
+            }
+        }
+        .Rdrand | .Rdseed => {
+            let op0 = insn.op(0)
+            if op0.kind != .Reg || !op0.reg.is_gpr() {
+                return .None
+            }
+            // No CSPRNG op is currently exposed by `port_guest_mem`; report honest
+            // retry-exhausted (`dst = 0, CF = 0, OF/SF/ZF/PF = 0`) per Intel SDM.
+            cpu.write_gpr(op0.reg, 0u64)
+            cpu.cf = false
+            cpu.of = false
+            cpu.sf = false
+            cpu.zf = false
+            cpu.set_pf(false)
         }
         .Cpuid => cpu.cpuid(ctx.features, ctx.topo, ctx.apic_id)
         .Xgetbv => {

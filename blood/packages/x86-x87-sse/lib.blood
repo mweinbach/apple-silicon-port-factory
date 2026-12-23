@@ -171,7 +171,11 @@ pub fn step_sse_vec_with(
     if r_int != .Unimplemented {
         return r_int
     }
-    exec_sse_shuffle(mut cpu, insn, next_ip, cfg)
+    let r_shuf = exec_sse_shuffle(mut cpu, insn, next_ip, cfg)
+    if r_shuf != .Unimplemented {
+        return r_shuf
+    }
+    exec_sse_ext_ops(mut cpu, insn, next_ip, cfg)
 }
 
 // -----------------------------------------------------------------------------
@@ -254,7 +258,7 @@ priv fn mem_rd_u8(addr: u64, tso: bool) -> u8 needs { port_guest_mem.GuestMemSys
 
 priv fn mem_rd_u16(addr: u64, tso: bool) -> u16 needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
     if tso && (addr & 1u64) == 0u64 {
-        port_guest_mem.atomic_load_u16(addr, .Acquire) catch { e => fail map_mem_err(e) }
+        port_guest_mem.rd_acq_u16(addr) catch { e => fail map_mem_err(e) }
     } else {
         let v = port_guest_mem.rd_u16(addr) catch { e => fail map_mem_err(e) }
         if tso { port_guest_mem.fence(.Acquire) }
@@ -264,7 +268,7 @@ priv fn mem_rd_u16(addr: u64, tso: bool) -> u16 needs { port_guest_mem.GuestMemS
 
 priv fn mem_rd_u32(addr: u64, tso: bool) -> u32 needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
     if tso && (addr & 3u64) == 0u64 {
-        port_guest_mem.atomic_load_u32(addr, .Acquire) catch { e => fail map_mem_err(e) }
+        port_guest_mem.rd_acq_u32(addr) catch { e => fail map_mem_err(e) }
     } else {
         let v = port_guest_mem.rd_u32(addr) catch { e => fail map_mem_err(e) }
         if tso { port_guest_mem.fence(.Acquire) }
@@ -274,7 +278,7 @@ priv fn mem_rd_u32(addr: u64, tso: bool) -> u32 needs { port_guest_mem.GuestMemS
 
 priv fn mem_rd_u64(addr: u64, tso: bool) -> u64 needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
     if tso && (addr & 7u64) == 0u64 {
-        port_guest_mem.atomic_load_u64(addr, .Acquire) catch { e => fail map_mem_err(e) }
+        port_guest_mem.rd_acq_u64(addr) catch { e => fail map_mem_err(e) }
     } else {
         let v = port_guest_mem.rd_u64(addr) catch { e => fail map_mem_err(e) }
         if tso { port_guest_mem.fence(.Acquire) }
@@ -316,7 +320,7 @@ priv fn mem_wr_u8(addr: u64, v: u8, tso: bool) needs { port_guest_mem.GuestMemSy
 
 priv fn mem_wr_u16(addr: u64, v: u16, tso: bool) needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
     if tso && (addr & 1u64) == 0u64 {
-        port_guest_mem.atomic_store_u16(addr, v, .Release) catch { e => fail map_mem_err(e) }
+        port_guest_mem.wr_rel_u16(addr, v) catch { e => fail map_mem_err(e) }
     } else {
         if tso { port_guest_mem.fence(.Release) }
         port_guest_mem.wr_u16(addr, v) catch { e => fail map_mem_err(e) }
@@ -325,7 +329,7 @@ priv fn mem_wr_u16(addr: u64, v: u16, tso: bool) needs { port_guest_mem.GuestMem
 
 priv fn mem_wr_u32(addr: u64, v: u32, tso: bool) needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
     if tso && (addr & 3u64) == 0u64 {
-        port_guest_mem.atomic_store_u32(addr, v, .Release) catch { e => fail map_mem_err(e) }
+        port_guest_mem.wr_rel_u32(addr, v) catch { e => fail map_mem_err(e) }
     } else {
         if tso { port_guest_mem.fence(.Release) }
         port_guest_mem.wr_u32(addr, v) catch { e => fail map_mem_err(e) }
@@ -334,7 +338,7 @@ priv fn mem_wr_u32(addr: u64, v: u32, tso: bool) needs { port_guest_mem.GuestMem
 
 priv fn mem_wr_u64(addr: u64, v: u64, tso: bool) needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
     if tso && (addr & 7u64) == 0u64 {
-        port_guest_mem.atomic_store_u64(addr, v, .Release) catch { e => fail map_mem_err(e) }
+        port_guest_mem.wr_rel_u64(addr, v) catch { e => fail map_mem_err(e) }
     } else {
         if tso { port_guest_mem.fence(.Release) }
         port_guest_mem.wr_u64(addr, v) catch { e => fail map_mem_err(e) }
@@ -381,6 +385,17 @@ priv fn st_idx(r: x86_ir.Reg) -> Option<u8> {
     if !r.is_st() { return .None }
     let idx = r.index()
     if idx >= 8u8 { .None } else { .Some(idx) }
+}
+
+priv fn mm_idx(r: x86_ir.Reg) -> Option<u8> {
+    if !r.is_mm() { return .None }
+    let idx = r.index()
+    if idx >= 8u8 { .None } else { .Some(idx) }
+}
+
+@overflow(wrap)
+priv fn wrap_add_u64(a: u64, b: u64) -> u64 {
+    a + b
 }
 
 priv fn mem_size_bytes(insn: x86_ir.DecodedInsn, index: u8) -> u32 {

@@ -76,6 +76,13 @@ priv fn decode_two_byte(mut c: Cursor, pfx: Prefixes, op: u8) -> x86_ir.DecodedI
             let modrm = cur_u8(mut c)?
             if mp == 0xF3u8 && (modrm == 0xFAu8 || modrm == 0xFBu8) {
                 finish(c, pfx, draft_new(if modrm == 0xFAu8 { .Endbr64 } else { .Endbr32 }, 0u16))?
+            } else if mp == 0xF3u8 && (modrm & 0xF8u8) == 0xC8u8 {
+                let gbits = gpr_size_32_64(pfx)
+                let dst = x86_ir.Operand.reg(gpr_reg((modrm & 7u8) | pfx.rex_b, gbits, pfx.has_rex))
+                let d = draft_new(if pfx.rex_w { .Rdsspq } else { .Rdsspd }, gbits)
+                set_op1(mut d, dst)
+                note_write(mut d, dst)
+                finish(c, pfx, d)?
             } else {
                 fail fail_unsup(c.rip, pfx, op, modrm, true)
             }

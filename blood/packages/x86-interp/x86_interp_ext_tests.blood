@@ -709,3 +709,240 @@ test "step_detail_with_x87 dispatches avx512 and ext state stays lazy and in pla
         assert cpu2.jx.zmm_hi_dirty == 0u16 && avx_2.zmm_hi[0][0] == 0u64
     }
 }
+
+test "phase 4a fast tso mem and phase 4b adcx adox enter xlatb rdrand traps" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_scratch()?
+        defer { let _ = try free_scratch(base, len) }
+        let ctx = InterpCtx.default()
+
+        // Aligned & unaligned TSO reads/writes (16/32/64-bit use rd_acq/wr_rel on aligned fast path).
+        write_mem(base + 0x00u64, 16u32, 0xBEEFu64, true)?
+        write_mem(base + 0x04u64, 32u32, 0xDEAD_CAFEu64, true)?
+        write_mem(base + 0x08u64, 64u32, 0x0123_4567_89AB_CDEFu64, true)?
+        write_mem(base + 0x11u64, 32u32, 0x1122_3344u64, true)?
+        assert read_mem(base + 0x00u64, 16u32, true)? == 0xBEEFu64
+        assert read_mem(base + 0x04u64, 32u32, true)? == 0xDEAD_CAFEu64
+        assert read_mem(base + 0x08u64, 64u32, true)? == 0x0123_4567_89AB_CDEFu64
+        assert read_mem(base + 0x11u64, 32u32, true)? == 0x1122_3344u64
+
+        // ADCX / ADOX independent carry chains preserving unrelated flags.
+        let cpu = x86_cpu.Cpu.new()
+        cpu.cf = true
+        cpu.of = false
+        cpu.zf = true
+        cpu.sf = true
+        cpu.set_pf(true)
+        cpu.df = true
+        cpu.write_gpr(.RAX, std.u64.MAX)
+        cpu.write_gpr(.RBX, 0u64)
+        cpu.write_gpr(.RCX, 0xFFFF_FFFFu64)
+        cpu.write_gpr(.RDX, 1u64)
+        assert step_detail(mut cpu, mk2(.Adcx, op_r(.RAX), op_r(.RBX)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0u64 && cpu.cf && !cpu.of && cpu.zf && cpu.sf && cpu.pf() && cpu.df
+        cpu.write_gpr(.RCX, 0xAAAA_BBBB_FFFF_FFFFu64)
+        assert step_detail(mut cpu, mk2(.Adox, op_r(.ECX), op_r(.EDX)), ctx)? == .Step
+        assert cpu.read_gpr(.RCX) == 0u64 && cpu.cf && cpu.of && cpu.zf && cpu.sf && cpu.pf() && cpu.df
+        assert step_detail(mut cpu, mk2(.Adox, op_r(.RBX), op_r(.RBX)), ctx)? == .Step
+        assert cpu.read_gpr(.RBX) == 1u64 && cpu.cf && !cpu.of && cpu.zf && cpu.sf && cpu.pf()
+
+        // ENTER (nesting = 0 and nesting = 2) + LEAVE.
+        let sp0 = base + 0x400u64
+        let outer_bp = base + 0x500u64
+        write_mem(outer_bp - 8u64, 64u32, 0x7777_8888u64, true)?
+        cpu.write_gpr(.RSP, sp0)
+        cpu.write_gpr(.RBP, outer_bp)
+        assert step_detail(mut cpu, mk2(.Enter, op_i16(16u16), op_i8(0u8)), ctx)? == .Step
+        assert cpu.read_gpr(.RBP) == sp0 - 8u64 && cpu.read_gpr(.RSP) == sp0 - 24u64
+        assert read_mem(sp0 - 8u64, 64u32, true)? == outer_bp
+        assert step_detail(mut cpu, mk0(.Leave), ctx)? == .Step
+        assert cpu.read_gpr(.RBP) == outer_bp && cpu.read_gpr(.RSP) == sp0
+        assert step_detail(mut cpu, mk2(.Enter, op_i16(8u16), op_i8(2u8)), ctx)? == .Step
+        assert cpu.read_gpr(.RBP) == sp0 - 8u64 && cpu.read_gpr(.RSP) == sp0 - 32u64
+        assert read_mem(sp0 - 16u64, 64u32, true)? == 0x7777_8888u64
+        assert read_mem(sp0 - 24u64, 64u32, true)? == sp0 - 8u64
+
+        // XLATB.
+        port_guest_mem.wr_u8(base + 0x305u64, 0x9Cu8)?
+        cpu.write_gpr(.RBX, base + 0x300u64)
+        cpu.write_gpr(.RAX, 0x1234_5605u64)
+        assert step_detail(mut cpu, mk0(.Xlatb), ctx)? == .Step
+        assert (cpu.read_gpr(.RAX) & 0xFFFF_FFFFu64) == 0x1234_569Cu64
+
+        // INT1, INTO, HLT, XEND, CLWB, SERIALIZE, RDSSP*, FNDISI/FNENI/FNSETPM.
+        assert step_detail(mut cpu, mk0(.Int1), ctx)? == .Breakpoint { rip: TEST_BASE_IP }
+        assert step_detail(mut cpu, mk0(.Into), ctx)? == .Ud2 { rip: TEST_BASE_IP }
+        assert step_detail(mut cpu, mk0(.Hlt), ctx)? == .GeneralProtection { rip: TEST_BASE_IP }
+        assert step_detail(mut cpu, mk0(.Xend), ctx)? == .GeneralProtection { rip: TEST_BASE_IP }
+        assert step_detail(mut cpu, mk0(.Serialize), ctx)? == .Step
+        assert step_detail(mut cpu, mk1(.Clwb, op_mb(.RBX, 1u8)), ctx)? == .Step
+        assert step_detail(mut cpu, mk0(.Fneni), ctx)? == .Step
+        assert step_detail(mut cpu, mk0(.Fndisi), ctx)? == .Step
+        assert step_detail(mut cpu, mk0(.Fnsetpm), ctx)? == .Step
+        cpu.write_gpr(.R10, 0xCAFE_BABEu64)
+        assert step_detail(mut cpu, mk1(.Rdsspd, op_r(.R10D)), ctx)? == .Step
+        assert step_detail(mut cpu, mk1(.Rdsspq, op_r(.R10)), ctx)? == .Step
+        assert cpu.read_gpr(.R10) == 0xCAFE_BABEu64
+
+        // RDRAND / RDSEED honest retry-exhausted (`dst = 0, CF = 0, OF/SF/ZF/PF = 0`).
+        cpu.cf = true
+        cpu.of = true
+        cpu.sf = true
+        cpu.zf = true
+        cpu.set_pf(true)
+        cpu.write_gpr(.RAX, 0x1111_2222_3333_4444u64)
+        assert step_detail(mut cpu, mk1(.Rdrand, op_r(.AX)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0x1111_2222_3333_0000u64
+        assert !cpu.cf && !cpu.of && !cpu.sf && !cpu.zf && !cpu.pf()
+        cpu.cf = true
+        cpu.write_gpr(.RAX, 0x1111_2222_3333_4444u64)
+        assert step_detail(mut cpu, mk1(.Rdseed, op_r(.EAX)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0u64 && !cpu.cf
+        cpu.cf = true
+        cpu.write_gpr(.RAX, std.u64.MAX)
+        assert step_detail(mut cpu, mk1(.Rdrand, op_r(.RAX)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0u64 && !cpu.cf
+    }
+}
+
+test "fxsave fxrstor xsave xrstor xsavec xsaves xrstors and vex gfni" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_scratch()?
+        defer { let _ = try free_scratch(base, len) }
+        let ctx = InterpCtx.default()
+        let cpu = x86_cpu.Cpu.new()
+        let x87 = x86_cpu.X87State.new()
+        x87.set_cw(0x027Fu16)
+        x87.fip = 0x1122_3344_5566_7788u64
+        x87.fdp = 0x99AA_BBCC_DDEE_FF00u64
+        x87.fop = 0x0321u16
+        assert step_detail_with_x87(mut cpu, mut x87, mk0(.Fld1), ctx) { _ => false }? == .Step
+        cpu.set_mxcsr(0x3F80u32)
+        cpu.xmm_set(0u8, 0x1111u64, 0x2222u64)
+        cpu.xmm_set(15u8, 0xAAAAu64, 0xBBBBu64)
+        cpu.ymm_hi_set(3u8, 0xCCCC_DDDDu64, 0xEEEE_FFFFu64)
+
+        // FXSAVE64 / FXRSTOR64 round-trip and 16-byte alignment #GP.
+        let fx_area = base + 0x100u64
+        cpu.write_gpr(.RDI, fx_area + 8u64)
+        assert step_detail_with_x87(mut cpu, mut x87, mk1(.Fxsave, op_mb(.RDI, 0u8)), ctx) { _ => false }? == .GeneralProtection { rip: TEST_BASE_IP }
+        cpu.write_gpr(.RDI, fx_area)
+        assert step_detail_with_x87(mut cpu, mut x87, mk1(.Fxsave64, op_mb(.RDI, 0u8)), ctx) { _ => false }? == .Step
+        assert port_guest_mem.rd_u32(fx_area + 24u64)? == 0x3F80u32
+        assert port_guest_mem.rd_u32(fx_area + 28u64)? == x86_cpu.MXCSR_MASK
+        assert port_guest_mem.rd_u64(fx_area + 8u64)? == 0x1122_3344_5566_7788u64
+
+        let cpu2 = x86_cpu.Cpu.new()
+        let x87_2 = x86_cpu.X87State.new()
+        cpu2.write_gpr(.RDI, fx_area)
+        assert step_detail_with_x87(mut cpu2, mut x87_2, mk1(.Fxrstor64, op_mb(.RDI, 0u8)), ctx) { _ => false }? == .Step
+        assert cpu2.mxcsr() == 0x3F80u32
+        assert cpu2.xmm_get(0u8) == (0x1111u64, 0x2222u64) && cpu2.xmm_get(15u8) == (0xAAAAu64, 0xBBBBu64)
+        assert x87_2.fip == 0x1122_3344_5566_7788u64 && x87_2.fop == 0x0321u16 && x87_2.valid_mask == x87.valid_mask
+
+        // Reserved MXCSR bit raises #GP without clobbering state.
+        port_guest_mem.wr_u32(fx_area + 24u64, 0x0001_1F80u32)?
+        assert step_detail_with_x87(mut cpu2, mut x87_2, mk1(.Fxrstor, op_mb(.RDI, 0u8)), ctx) { _ => false }? == .GeneralProtection { rip: TEST_BASE_IP }
+        assert cpu2.mxcsr() == 0x3F80u32
+
+        // XSAVE64 / XRSTOR64 round-trip (including ymm_hi at +576) and 64-byte alignment #GP.
+        let xs_area = base + 0x400u64
+        cpu.write_gpr(.RDI, xs_area + 32u64)
+        cpu.write_gpr(.RAX, 7u64)
+        cpu.write_gpr(.RDX, 0u64)
+        assert step_detail_with_x87(mut cpu, mut x87, mk1(.Xsave, op_mb(.RDI, 0u8)), ctx) { _ => false }? == .GeneralProtection { rip: TEST_BASE_IP }
+        cpu.write_gpr(.RDI, xs_area)
+        assert step_detail_with_x87(mut cpu, mut x87, mk1(.Xsave64, op_mb(.RDI, 0u8)), ctx) { _ => false }? == .Step
+        assert port_guest_mem.rd_u64(xs_area + 512u64)? == 7u64
+        assert port_guest_mem.rd_u64(xs_area + 576u64 + 3u64 * 16u64)? == 0xCCCC_DDDDu64
+
+        let cpu3 = x86_cpu.Cpu.new()
+        let x87_3 = x86_cpu.X87State.new()
+        cpu3.write_gpr(.RDI, xs_area)
+        cpu3.write_gpr(.RAX, 7u64)
+        assert step_detail_with_x87(mut cpu3, mut x87_3, mk1(.Xrstor64, op_mb(.RDI, 0u8)), ctx) { _ => false }? == .Step
+        assert cpu3.ymm_hi_get(3u8) == (0xCCCC_DDDDu64, 0xEEEE_FFFFu64) && cpu3.jx.ymm_dirty == (1u16 << 3)
+        // xrstors rejects non-compacted header with #GP.
+        assert step_detail_with_x87(mut cpu3, mut x87_3, mk1(.Xrstors, op_mb(.RDI, 0u8)), ctx) { _ => false }? == .GeneralProtection { rip: TEST_BASE_IP }
+
+        // XSAVEC / XSAVES / XRSTORS compacted round-trip and via raw cpu.jx.x87_state pointer.
+        let xc_area = base + 0x800u64
+        cpu.write_gpr(.RDI, xc_area)
+        assert step_detail_with_x87(mut cpu, mut x87, mk1(.Xsavec, op_mb(.RDI, 0u8)), ctx) { _ => false }? == .Step
+        assert port_guest_mem.rd_u64(xc_area + 520u64)? == ((1u64 << 63) | 7u64)
+        let cpu4 = x86_cpu.Cpu.new()
+        let x87_4 = x86_cpu.X87State.new()
+        cpu4.write_gpr(.RDI, xc_area)
+        cpu4.write_gpr(.RAX, 7u64)
+        assert step_detail_with_x87(mut cpu4, mut x87_4, mk1(.Xrstors64, op_mb(.RDI, 0u8)), ctx) { _ => false }? == .Step
+        assert cpu4.ymm_hi_get(3u8) == (0xCCCC_DDDDu64, 0xEEEE_FFFFu64)
+
+        // Raw x87_state pointer dispatch (and Unimplemented when x87_state == 0).
+        let cpu_raw = x86_cpu.Cpu.new()
+        cpu_raw.write_gpr(.RDI, fx_area)
+        assert step_detail(mut cpu_raw, mk1(.Fxsave, op_mb(.RDI, 0u8)), ctx)? == .Unimplemented { rip: TEST_BASE_IP, mnemonic: .Fxsave }
+        let x87_buf = base + 0xC00u64
+        write_x87_raw(x87_buf, x87)?
+        cpu_raw.jx.x87_state = x87_buf
+        cpu_raw.write_gpr(.RAX, 7u64)
+        assert step_detail(mut cpu_raw, mk1(.Xsaves, op_mb(.RDI, 0u8)), ctx)? == .Step
+        assert port_guest_mem.rd_u64(fx_area + 512u64)? == 7u64
+        // Routing check for emms, movdq2q, and xrstor writeback through raw x87_state.
+        cpu_raw.xmm_set(0u8, 0x0102_0304_0506_0708u64, 0u64)
+        assert step_detail(mut cpu_raw, mk2(.Movdq2q, op_r(.MM1), op_r(.XMM0)), ctx)? == .Step
+        assert read_x87_raw(x87_buf)?.read_mmx(1u8) == 0x0102_0304_0506_0708u64
+        assert step_detail(mut cpu_raw, mk0(.Emms), ctx)? == .Step
+        assert read_x87_raw(x87_buf)?.full_tag_word() == 0xFFFFu16
+        assert step_detail(mut cpu_raw, mk1(.Xrstor, op_mb(.RDI, 0u8)), ctx)? == .Step
+        assert read_x87_raw(x87_buf)?.valid_mask == x87.valid_mask
+        assert step_detail(mut cpu_raw, mk1(.Xsaveopt, op_mb(.RDI, 0u8)), ctx)? == .Step
+
+        // Partial RFBM (SSE-only) leaves x87 and ymm_hi bytes untouched.
+        let part_area = base + 0xD00u64
+        port_guest_mem.wr_u64(part_area, 0xDEAD_BEEF_CAFE_0001u64)?
+        port_guest_mem.wr_u64(part_area + 576u64, 0xDEAD_BEEF_CAFE_0002u64)?
+        cpu.write_gpr(.RDI, part_area)
+        cpu.write_gpr(.RAX, 2u64)
+        assert step_detail_with_x87(mut cpu, mut x87, mk1(.Xsave, op_mb(.RDI, 0u8)), ctx) { _ => false }? == .Step
+        assert port_guest_mem.rd_u64(part_area)? == 0xDEAD_BEEF_CAFE_0001u64
+        assert port_guest_mem.rd_u64(part_area + 576u64)? == 0xDEAD_BEEF_CAFE_0002u64
+        assert port_guest_mem.rd_u64(part_area + 512u64)? == 2u64
+
+        // VEX GFNI 128-bit (zeroes ymm_hi) and 256-bit (processes both 128-bit lanes),
+        // including affine and affineinv with unaligned memory operand.
+        cpu.ymm_set(0u8, 0u64, 0u64, 0x9999u64, 0x8888u64)
+        cpu.ymm_set(1u8, 0x57u64, 0u64, 0x02u64, 0u64)
+        cpu.ymm_set(2u8, 0x83u64, 0u64, 0x80u64, 0u64)
+        let vmul128 = with_flag(mk3(.Vgf2p8mulb, op_r(.XMM0), op_r(.XMM1), op_r(.XMM2)), x86_ir.InsnFlags.VEX)
+        assert step_detail(mut cpu, vmul128, ctx)? == .Step
+        assert cpu.ymm_get(0u8) == (0xC1u64, 0u64, 0u64, 0u64)
+        let vmul256 = with_flag(mk3(.Vgf2p8mulb, op_r(.YMM0), op_r(.YMM1), op_r(.YMM2)), x86_ir.InsnFlags.VEX)
+        assert step_detail(mut cpu, vmul256, ctx)? == .Step
+        assert cpu.ymm_get(0u8) == (0xC1u64, 0u64, 0x1Bu64, 0u64)
+        let id_mat = 0x0102_0408_1020_4080u64
+        let mat_addr = base + 0xB03u64
+        write_mem128(mat_addr, id_mat, id_mat, true)?
+        cpu.write_gpr(.RAX, mat_addr)
+        cpu.xmm_set(1u8, 0x53u64, 0u64)
+        let vaff = x86_ir.DecodedInsn {
+            ip: TEST_BASE_IP
+            len: 6u8
+            mnemonic: .Vgf2p8affineqb
+            op_count: 4u8
+            ops: [op_r(.XMM0), op_r(.XMM1), op_mb(.RAX, 16u8), op_i8(0xAAu8), x86_ir.Operand.none()]
+            flow: .Next
+            cond: .None
+            flags: x86_ir.InsnFlags.VEX
+            op_size_bits: 128u16
+            addr_size_bits: 64u8
+            gpr_read_mask: 0u16
+            gpr_write_mask: 0u16
+            flag_read_mask: 0u8
+            flag_write_mask: 0u8
+            rounding_control: 0u8
+        }
+        assert step_detail(mut cpu, vaff, ctx)? == .Step
+        let (alo, _) = cpu.xmm_get(0u8)
+        assert (alo & 0xFFu64) == (0x53u64 ^ 0xAAu64)
+    }
+}

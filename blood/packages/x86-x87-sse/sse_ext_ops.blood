@@ -1,0 +1,636 @@
+/// Legacy 128-bit SSSE3/SSE4.1 horizontal/minpos/MPSADBW ops, `maskmovdqu`,
+/// Intel SHA-NI single-round ISA instructions, GFNI GF(2^8) byte arithmetic,
+/// and legacy MMX conversion/shuffle/move instructions.
+namespace x86_x87_sse
+
+// -----------------------------------------------------------------------------
+// SSSE3 / SSE4.1 horizontal integer, `phminposuw`, and `mpsadbw`
+// -----------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn phop_w(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64, is_sub: bool, sat: bool) -> (u64, u64) {
+    let o_lo: u64 = 0u64
+    let o_hi: u64 = 0u64
+    for i in 0u64..4u64 {
+        let ax = get_u16(a_lo, a_hi, i * 2u64)
+        let ay = get_u16(a_lo, a_hi, i * 2u64 + 1u64)
+        let ra: u16 = if sat {
+            sat_i16(if is_sub { sxt16(ax) - sxt16(ay) } else { sxt16(ax) + sxt16(ay) })
+        } else if is_sub {
+            ax - ay
+        } else {
+            ax + ay
+        }
+        let (l1, h1) = set_u16(o_lo, o_hi, i, ra)
+        let bx = get_u16(b_lo, b_hi, i * 2u64)
+        let by = get_u16(b_lo, b_hi, i * 2u64 + 1u64)
+        let rb: u16 = if sat {
+            sat_i16(if is_sub { sxt16(bx) - sxt16(by) } else { sxt16(bx) + sxt16(by) })
+        } else if is_sub {
+            bx - by
+        } else {
+            bx + by
+        }
+        let (l2, h2) = set_u16(l1, h1, i + 4u64, rb)
+        o_lo = l2
+        o_hi = h2
+    }
+    (o_lo, o_hi)
+}
+
+@overflow(wrap)
+priv fn phop_d(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64, is_sub: bool) -> (u64, u64) {
+    let a0 = get_u32(a_lo, a_hi, 0u64)
+    let a1 = get_u32(a_lo, a_hi, 1u64)
+    let a2 = get_u32(a_lo, a_hi, 2u64)
+    let a3 = get_u32(a_lo, a_hi, 3u64)
+    let b0 = get_u32(b_lo, b_hi, 0u64)
+    let b1 = get_u32(b_lo, b_hi, 1u64)
+    let b2 = get_u32(b_lo, b_hi, 2u64)
+    let b3 = get_u32(b_lo, b_hi, 3u64)
+    if is_sub {
+        pack_u32x4(a0 - a1, a2 - a3, b0 - b1, b2 - b3)
+    } else {
+        pack_u32x4(a0 + a1, a2 + a3, b0 + b1, b2 + b3)
+    }
+}
+
+@overflow(wrap)
+priv fn mpsadbw_128(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64, imm: u8) -> (u64, u64) {
+    let s2_off = (imm & 3u8).to_u64() * 4u64
+    let s1_off = ((imm >> 2) & 1u8).to_u64() * 4u64
+    let o_lo: u64 = 0u64
+    let o_hi: u64 = 0u64
+    for i in 0u64..8u64 {
+        let acc: u16 = 0u16
+        for k in 0u64..4u64 {
+            let av = get_u8(a_lo, a_hi, s1_off + i + k)
+            let bv = get_u8(b_lo, b_hi, s2_off + k)
+            acc += (if av >= bv { av - bv } else { bv - av }).to_u16()
+        }
+        let (nl, nh) = set_u16(o_lo, o_hi, i, acc)
+        o_lo = nl
+        o_hi = nh
+    }
+    (o_lo, o_hi)
+}
+
+// -----------------------------------------------------------------------------
+// Intel SHA-NI 128-bit single-round ISA instructions (Intel SDM Vol. 2B)
+// -----------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn sha1_rnds4(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64, imm: u8) -> (u64, u64) {
+    let d = get_u32(a_lo, a_hi, 0u64)
+    let c = get_u32(a_lo, a_hi, 1u64)
+    let b = get_u32(a_lo, a_hi, 2u64)
+    let a = get_u32(a_lo, a_hi, 3u64)
+    let w3 = get_u32(b_lo, b_hi, 0u64)
+    let w2 = get_u32(b_lo, b_hi, 1u64)
+    let w1 = get_u32(b_lo, b_hi, 2u64)
+    let w0e = get_u32(b_lo, b_hi, 3u64)
+    let func = imm & 3u8
+    let k: u32 = match func {
+        0u8 => 0x5A82_7999u32
+        1u8 => 0x6ED9_EBA1u32
+        2u8 => 0x8F1B_BCDCu32
+        _ => 0xCA62_C1D6u32
+    }
+    let words: [u32; 4] = [w0e, w1, w2, w3]
+    let e: u32 = 0u32
+    for r in 0u64..4u64 {
+        let f: u32 = match func {
+            0u8 => (b & c) ^ ((std.u32.MAX ^ b) & d)
+            1u8 | 3u8 => b ^ c ^ d
+            _ => (b & c) ^ (b & d) ^ (c & d)
+        }
+        let next_a = f + a.rotate_left(5u32) + words[r] + (if r == 0u64 { 0u32 } else { e }) + k
+        e = d
+        d = c
+        c = b.rotate_left(30u32)
+        b = a
+        a = next_a
+    }
+    pack_u32x4(d, c, b, a)
+}
+
+@overflow(wrap)
+priv fn sha1_nexte(a_hi: u64, b_lo: u64, b_hi: u64) -> (u64, u64) {
+    let tmp = ((a_hi >> 32) & 0xFFFF_FFFFu64).to_u32().rotate_left(30u32)
+    let s0 = get_u32(b_lo, b_hi, 0u64)
+    let s1 = get_u32(b_lo, b_hi, 1u64)
+    let s2 = get_u32(b_lo, b_hi, 2u64)
+    let s3 = get_u32(b_lo, b_hi, 3u64)
+    pack_u32x4(s0, s1, s2, s3 + tmp)
+}
+
+priv fn sha1_msg1(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> (u64, u64) {
+    let w3 = get_u32(a_lo, a_hi, 0u64)
+    let w2 = get_u32(a_lo, a_hi, 1u64)
+    let w1 = get_u32(a_lo, a_hi, 2u64)
+    let w0 = get_u32(a_lo, a_hi, 3u64)
+    let w5 = get_u32(b_lo, b_hi, 2u64)
+    let w4 = get_u32(b_lo, b_hi, 3u64)
+    pack_u32x4(w5 ^ w3, w4 ^ w2, w3 ^ w1, w2 ^ w0)
+}
+
+priv fn sha1_msg2(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> (u64, u64) {
+    let s0 = get_u32(a_lo, a_hi, 0u64)
+    let s1 = get_u32(a_lo, a_hi, 1u64)
+    let s2 = get_u32(a_lo, a_hi, 2u64)
+    let s3 = get_u32(a_lo, a_hi, 3u64)
+    let w15 = get_u32(b_lo, b_hi, 0u64)
+    let w14 = get_u32(b_lo, b_hi, 1u64)
+    let w13 = get_u32(b_lo, b_hi, 2u64)
+    let w16 = (s3 ^ w13).rotate_left(1u32)
+    let w17 = (s2 ^ w14).rotate_left(1u32)
+    let w18 = (s1 ^ w15).rotate_left(1u32)
+    let w19 = (s0 ^ w16).rotate_left(1u32)
+    pack_u32x4(w19, w18, w17, w16)
+}
+
+@overflow(wrap)
+priv fn sha256_rnds2(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64, x0_lo: u64) -> (u64, u64) {
+    let h = get_u32(a_lo, a_hi, 0u64)
+    let g = get_u32(a_lo, a_hi, 1u64)
+    let d = get_u32(a_lo, a_hi, 2u64)
+    let c = get_u32(a_lo, a_hi, 3u64)
+    let f = get_u32(b_lo, b_hi, 0u64)
+    let e = get_u32(b_lo, b_hi, 1u64)
+    let b = get_u32(b_lo, b_hi, 2u64)
+    let a = get_u32(b_lo, b_hi, 3u64)
+    let wks: [u32; 2] = [x0_lo.to_u32(), (x0_lo >> 32).to_u32()]
+    for r in 0u64..2u64 {
+        let ch = (e & f) ^ ((std.u32.MAX ^ e) & g)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let s0 = a.rotate_right(2u32) ^ a.rotate_right(13u32) ^ a.rotate_right(22u32)
+        let s1 = e.rotate_right(6u32) ^ e.rotate_right(11u32) ^ e.rotate_right(25u32)
+        let t1 = ch + s1 + wks[r] + h
+        let a_new = t1 + maj + s0
+        let e_new = t1 + d
+        h = g
+        g = f
+        f = e
+        e = e_new
+        d = c
+        c = b
+        b = a
+        a = a_new
+    }
+    pack_u32x4(f, e, b, a)
+}
+
+@overflow(wrap)
+priv fn sha256_msg1(a_lo: u64, a_hi: u64, b_lo: u64) -> (u64, u64) {
+    let w0 = get_u32(a_lo, a_hi, 0u64)
+    let w1 = get_u32(a_lo, a_hi, 1u64)
+    let w2 = get_u32(a_lo, a_hi, 2u64)
+    let w3 = get_u32(a_lo, a_hi, 3u64)
+    let w4 = b_lo.to_u32()
+    let s0_1 = w1.rotate_right(7u32) ^ w1.rotate_right(18u32) ^ (w1 >> 3)
+    let s0_2 = w2.rotate_right(7u32) ^ w2.rotate_right(18u32) ^ (w2 >> 3)
+    let s0_3 = w3.rotate_right(7u32) ^ w3.rotate_right(18u32) ^ (w3 >> 3)
+    let s0_4 = w4.rotate_right(7u32) ^ w4.rotate_right(18u32) ^ (w4 >> 3)
+    pack_u32x4(w0 + s0_1, w1 + s0_2, w2 + s0_3, w3 + s0_4)
+}
+
+priv fn sha256_sig1(x: u32) -> u32 {
+    x.rotate_right(17u32) ^ x.rotate_right(19u32) ^ (x >> 10)
+}
+
+@overflow(wrap)
+priv fn sha256_msg2(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> (u64, u64) {
+    let s0 = get_u32(a_lo, a_hi, 0u64)
+    let s1 = get_u32(a_lo, a_hi, 1u64)
+    let s2 = get_u32(a_lo, a_hi, 2u64)
+    let s3 = get_u32(a_lo, a_hi, 3u64)
+    let w14 = get_u32(b_lo, b_hi, 2u64)
+    let w15 = get_u32(b_lo, b_hi, 3u64)
+    let w16 = s0 + sha256_sig1(w14)
+    let w17 = s1 + sha256_sig1(w15)
+    let w18 = s2 + sha256_sig1(w16)
+    let w19 = s3 + sha256_sig1(w17)
+    pack_u32x4(w16, w17, w18, w19)
+}
+
+// -----------------------------------------------------------------------------
+// GFNI: tableless GF(2^8) multiply and affine transforms (mod x^8+x^4+x^3+x+1)
+// -----------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn gf2p8_mul_byte(a_in: u8, b_in: u8) -> u8 {
+    let a = a_in
+    let b = b_in
+    let res: u8 = 0u8
+    for _ in 0u64..8u64 {
+        if (b & 1u8) != 0u8 {
+            res ^= a
+        }
+        let hi = (a & 0x80u8) != 0u8
+        a <<= 1u8
+        if hi {
+            a ^= 0x1Bu8
+        }
+        b >>= 1u8
+    }
+    res
+}
+
+/// Multiplicative inverse in GF(2^8) modulo `0x11B` (with `inv(0) = 0`) via `a^254`.
+priv fn gf2p8_inv_byte(a: u8) -> u8 {
+    let cur = gf2p8_mul_byte(a, a)
+    let acc = cur
+    for _ in 0u64..6u64 {
+        cur = gf2p8_mul_byte(cur, cur)
+        acc = gf2p8_mul_byte(acc, cur)
+    }
+    acc
+}
+
+/// Compute one 128-bit `GF2P8MULB` lane over `(a_lo, a_hi)` and `(b_lo, b_hi)`.
+pub fn gf2p8_mulb_128(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> (u64, u64) {
+    let o_lo: u64 = 0u64
+    let o_hi: u64 = 0u64
+    for i in 0u64..16u64 {
+        let r = gf2p8_mul_byte(get_u8(a_lo, a_hi, i), get_u8(b_lo, b_hi, i))
+        let (nl, nh) = set_u8(o_lo, o_hi, i, r)
+        o_lo = nl
+        o_hi = nh
+    }
+    (o_lo, o_hi)
+}
+
+/// Compute one 128-bit `GF2P8AFFINEQB` (or `GF2P8AFFINEINVQB` when `invert` is `true`)
+/// lane: `src1` supplies data bytes and `src2` supplies one 8x8 bit matrix per qword
+/// (row `7 - bit` computes output bit `bit`), XORed with `imm8`.
+pub fn gf2p8_affine_128(
+    x_lo: u64,
+    x_hi: u64,
+    m_lo: u64,
+    m_hi: u64,
+    imm8: u8,
+    invert: bool,
+) -> (u64, u64) {
+    let o_lo: u64 = 0u64
+    let o_hi: u64 = 0u64
+    for q in 0u64..2u64 {
+        let base = q * 8u64
+        for j in 0u64..8u64 {
+            let raw = get_u8(x_lo, x_hi, base + j)
+            let x = if invert { gf2p8_inv_byte(raw) } else { raw }
+            let r: u8 = 0u8
+            for bit in 0u64..8u64 {
+                let row = get_u8(m_lo, m_hi, base + (7u64 - bit))
+                let p = (row & x).popcount() & 1u8
+                let b = p ^ ((imm8 >> bit.to_u8()) & 1u8)
+                r |= b << bit.to_u8()
+            }
+            let (nl, nh) = set_u8(o_lo, o_hi, base + j, r)
+            o_lo = nl
+            o_hi = nh
+        }
+    }
+    (o_lo, o_hi)
+}
+
+// -----------------------------------------------------------------------------
+// Legacy SSE extension dispatch (called from `step_sse_vec_with`)
+// -----------------------------------------------------------------------------
+
+priv fn cvtpi2_apply(mut cpu: x86_cpu.Cpu, d: u8, raw64: u64, is_pd: bool) {
+    let x = raw64.to_i32()
+    let y = (raw64 >> 32).to_i32()
+    if is_pd {
+        cpu.xmm_set(d, std.f64.to_bits(x.to_f64()), std.f64.to_bits(y.to_f64()))
+    } else {
+        let rc = mxcsr_rc(cpu.mxcsr())
+        let dummy: u16 = 0u16
+        let f0 = Fp80.from_i64(x.to_i64()).to_f32_bits(rc, mut dummy).to_u64()
+        let f1 = Fp80.from_i64(y.to_i64()).to_f32_bits(rc, mut dummy).to_u64()
+        let (_, d_hi) = cpu.xmm_get(d)
+        cpu.xmm_set(d, f0 | (f1 << 32), d_hi)
+    }
+}
+
+priv fn exec_sse_ext_ops(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    next_ip: u64,
+    cfg: SseConfig,
+) -> ExtStepResult needs { port_guest_mem.GuestMemSys } {
+    let mn = insn.mnemonic
+    match mn {
+        .Phaddw | .Phaddd | .Phaddsw | .Phsubw | .Phsubd | .Phsubsw => {
+            if insn.op(0u8).kind != .Reg { return .Unimplemented }
+            let .Some(d) = xmm16_idx(insn.op(0u8).reg) else { return .Unimplemented }
+            let b_opt = read_xmm_or_mem128(cpu, insn, 1u8, true, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some((b_lo, b_hi)) = b_opt else { return .Unimplemented }
+            let (a_lo, a_hi) = cpu.xmm_get(d)
+            let is_sub = mn == .Phsubw || mn == .Phsubd || mn == .Phsubsw
+            let (o_lo, o_hi) = if mn == .Phaddd || mn == .Phsubd {
+                phop_d(a_lo, a_hi, b_lo, b_hi, is_sub)
+            } else {
+                phop_w(a_lo, a_hi, b_lo, b_hi, is_sub, mn == .Phaddsw || mn == .Phsubsw)
+            }
+            cpu.xmm_set(d, o_lo, o_hi)
+            .Handled
+        }
+        .Phminposuw => {
+            if insn.op(0u8).kind != .Reg { return .Unimplemented }
+            let .Some(d) = xmm16_idx(insn.op(0u8).reg) else { return .Unimplemented }
+            let s_opt = read_xmm_or_mem128(cpu, insn, 1u8, true, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some((s_lo, s_hi)) = s_opt else { return .Unimplemented }
+            let best_val = get_u16(s_lo, s_hi, 0u64)
+            let best_idx: u64 = 0u64
+            for i in 1u64..8u64 {
+                let v = get_u16(s_lo, s_hi, i)
+                if v < best_val {
+                    best_val = v
+                    best_idx = i
+                }
+            }
+            cpu.xmm_set(d, best_val.to_u64() | (best_idx << 16), 0u64)
+            .Handled
+        }
+        .Mpsadbw => {
+            if insn.op(0u8).kind != .Reg { return .Unimplemented }
+            let .Some(d) = xmm16_idx(insn.op(0u8).reg) else { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 2u8) else { return .Unimplemented }
+            let b_opt = read_xmm_or_mem128(cpu, insn, 1u8, true, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some((b_lo, b_hi)) = b_opt else { return .Unimplemented }
+            let (a_lo, a_hi) = cpu.xmm_get(d)
+            let (o_lo, o_hi) = mpsadbw_128(a_lo, a_hi, b_lo, b_hi, imm)
+            cpu.xmm_set(d, o_lo, o_hi)
+            .Handled
+        }
+        .Sha1rnds4 | .Sha1nexte | .Sha1msg1 | .Sha1msg2
+        | .Sha256rnds2 | .Sha256msg1 | .Sha256msg2 => {
+            if insn.op(0u8).kind != .Reg { return .Unimplemented }
+            let .Some(d) = xmm16_idx(insn.op(0u8).reg) else { return .Unimplemented }
+            let imm: u8 = if mn == .Sha1rnds4 {
+                let .Some(v) = read_imm8(insn, 2u8) else { return .Unimplemented }
+                v
+            } else {
+                0u8
+            }
+            let x0_idx: u8 = if mn == .Sha256rnds2 && insn.op_count >= 3u8 && insn.op(2u8).kind == .Reg {
+                let .Some(k) = xmm16_idx(insn.op(2u8).reg) else { return .Unimplemented }
+                k
+            } else {
+                0u8
+            }
+            let b_opt = read_xmm_or_mem128(cpu, insn, 1u8, true, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some((b_lo, b_hi)) = b_opt else { return .Unimplemented }
+            let (a_lo, a_hi) = cpu.xmm_get(d)
+            let (o_lo, o_hi) = match mn {
+                .Sha1rnds4 => sha1_rnds4(a_lo, a_hi, b_lo, b_hi, imm)
+                .Sha1nexte => sha1_nexte(a_hi, b_lo, b_hi)
+                .Sha1msg1 => sha1_msg1(a_lo, a_hi, b_lo, b_hi)
+                .Sha1msg2 => sha1_msg2(a_lo, a_hi, b_lo, b_hi)
+                .Sha256rnds2 => {
+                    let (x0_lo, _) = cpu.xmm_get(x0_idx)
+                    sha256_rnds2(a_lo, a_hi, b_lo, b_hi, x0_lo)
+                }
+                .Sha256msg1 => sha256_msg1(a_lo, a_hi, b_lo)
+                _ => sha256_msg2(a_lo, a_hi, b_lo, b_hi)
+            }
+            cpu.xmm_set(d, o_lo, o_hi)
+            .Handled
+        }
+        .Gf2p8mulb | .Gf2p8affineqb | .Gf2p8affineinvqb => {
+            if insn.op(0u8).kind != .Reg { return .Unimplemented }
+            let .Some(d) = xmm16_idx(insn.op(0u8).reg) else { return .Unimplemented }
+            let imm: u8 = if mn == .Gf2p8mulb {
+                0u8
+            } else {
+                let .Some(v) = read_imm8(insn, 2u8) else { return .Unimplemented }
+                v
+            }
+            let b_opt = read_xmm_or_mem128(cpu, insn, 1u8, true, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some((b_lo, b_hi)) = b_opt else { return .Unimplemented }
+            let (a_lo, a_hi) = cpu.xmm_get(d)
+            let (o_lo, o_hi) = if mn == .Gf2p8mulb {
+                gf2p8_mulb_128(a_lo, a_hi, b_lo, b_hi)
+            } else {
+                gf2p8_affine_128(a_lo, a_hi, b_lo, b_hi, imm, mn == .Gf2p8affineinvqb)
+            }
+            cpu.xmm_set(d, o_lo, o_hi)
+            .Handled
+        }
+        .Maskmovdqu => {
+            let (base, data_op, mask_op) = if insn.op_count >= 3u8 && insn.op(0u8).kind == .Mem {
+                (sse_addr(cpu, insn, 0u8, next_ip, cfg), insn.op(1u8), insn.op(2u8))
+            } else {
+                let rdi = cpu.gpr[x86_cpu.GPR_RDI]
+                let b = if insn.addr_size_bits == 32u8 { rdi & 0xFFFF_FFFFu64 } else { rdi }
+                (b, insn.op(0u8), insn.op(1u8))
+            }
+            if data_op.kind != .Reg || mask_op.kind != .Reg { return .Unimplemented }
+            let .Some(si) = xmm16_idx(data_op.reg) else { return .Unimplemented }
+            let .Some(mi) = xmm16_idx(mask_op.reg) else { return .Unimplemented }
+            let (d_lo, d_hi) = cpu.xmm_get(si)
+            let (m_lo, m_hi) = cpu.xmm_get(mi)
+            for i in 0u64..16u64 {
+                if (get_u8(m_lo, m_hi, i) & 0x80u8) != 0u8 {
+                    mem_wr_u8(wrap_add_u64(base, i), get_u8(d_lo, d_hi, i), cfg.tso) catch {
+                        f => return .Fault(f)
+                    }
+                }
+            }
+            .Handled
+        }
+        // Memory-source `cvtpi2ps`/`cvtpi2pd` does not transition x87 to MMX mode.
+        .Cvtpi2ps | .Cvtpi2pd => {
+            if insn.op(0u8).kind != .Reg || insn.op(1u8).kind != .Mem {
+                return .Unimplemented
+            }
+            let .Some(d) = xmm16_idx(insn.op(0u8).reg) else { return .Unimplemented }
+            let addr = sse_addr(cpu, insn, 1u8, next_ip, cfg)
+            let raw = mem_rd_u64(addr, cfg.tso) catch { f => return .Fault(f) }
+            cvtpi2_apply(mut cpu, d, raw, mn == .Cvtpi2pd)
+            .Handled
+        }
+        _ => .Unimplemented
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Legacy MMX conversion, shuffle, and move instructions (shared with x87 state)
+// -----------------------------------------------------------------------------
+
+priv fn mmx_enter_mode(mut x87: x86_cpu.X87State) {
+    x87.valid_mask = 0xFFu8
+    x87.top = 0u8
+    x87.sync_top()
+}
+
+priv fn read_mm_or_mem64(
+    cpu: x86_cpu.Cpu,
+    x87: x86_cpu.X87State,
+    insn: x86_ir.DecodedInsn,
+    index: u8,
+    tso: bool,
+    next_ip: u64,
+    addr_fn: (x86_cpu.Cpu, x86_ir.MemOp, u8, u64) -> u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } fails { ExtFault } {
+    let op = insn.op(index)
+    match op.kind {
+        .Reg => {
+            let .Some(s) = mm_idx(op.reg) else { return .None }
+            .Some(x87.read_mmx(s))
+        }
+        .Mem => {
+            let addr = addr_fn(cpu, op.mem, insn.addr_size_bits, next_ip)
+            .Some(mem_rd_u64(addr, tso)?)
+        }
+        _ => .None
+    }
+}
+
+priv fn exec_mmx(
+    mut cpu: x86_cpu.Cpu,
+    mut x87: x86_cpu.X87State,
+    insn: x86_ir.DecodedInsn,
+    tso: bool,
+    next_ip: u64,
+    addr_fn: (x86_cpu.Cpu, x86_ir.MemOp, u8, u64) -> u64,
+) -> ExtStepResult needs { port_guest_mem.GuestMemSys } {
+    let mn = insn.mnemonic
+    match mn {
+        .Cvtps2pi | .Cvttps2pi => {
+            let op0 = insn.op(0u8)
+            let op1 = insn.op(1u8)
+            if op0.kind != .Reg { return .Unimplemented }
+            let .Some(d) = mm_idx(op0.reg) else { return .Unimplemented }
+            let raw: u64 = match op1.kind {
+                .Reg => {
+                    let .Some(s) = xmm16_idx(op1.reg) else { return .Unimplemented }
+                    let (lo, _) = cpu.xmm_get(s)
+                    lo
+                }
+                .Mem => {
+                    let addr = addr_fn(cpu, op1.mem, insn.addr_size_bits, next_ip)
+                    mem_rd_u64(addr, tso) catch { f => return .Fault(f) }
+                }
+                _ => return .Unimplemented
+            }
+            let mxcsr = cpu.mxcsr()
+            let daz = mxcsr_daz(mxcsr)
+            let rc = mxcsr_rc(mxcsr)
+            let trunc = mn == .Cvttps2pi
+            let f0 = std.f32.from_bits(flush_daz32(raw.to_u32(), daz)).to_f64()
+            let f1 = std.f32.from_bits(flush_daz32((raw >> 32).to_u32(), daz)).to_f64()
+            let r0 = x86_cpu.sse_cvt_i32_rc(f0, rc, trunc).to_u64()
+            let r1 = x86_cpu.sse_cvt_i32_rc(f1, rc, trunc).to_u64()
+            x87.write_mmx(d, r0 | (r1 << 32))
+            .Handled
+        }
+        .Cvtpd2pi | .Cvttpd2pi => {
+            let op0 = insn.op(0u8)
+            let op1 = insn.op(1u8)
+            if op0.kind != .Reg { return .Unimplemented }
+            let .Some(d) = mm_idx(op0.reg) else { return .Unimplemented }
+            let (lo, hi): (u64, u64) = match op1.kind {
+                .Reg => {
+                    let .Some(s) = xmm16_idx(op1.reg) else { return .Unimplemented }
+                    cpu.xmm_get(s)
+                }
+                .Mem => {
+                    let addr = addr_fn(cpu, op1.mem, insn.addr_size_bits, next_ip)
+                    if (addr & 15u64) != 0u64 { return .Fault(.Alignment) }
+                    let w = port_guest_mem.rd_u128(addr) catch { e => return .Fault(map_mem_err(e)) }
+                    if tso { port_guest_mem.fence(.Acquire) }
+                    (w.lo, w.hi)
+                }
+                _ => return .Unimplemented
+            }
+            let mxcsr = cpu.mxcsr()
+            let daz = mxcsr_daz(mxcsr)
+            let rc = mxcsr_rc(mxcsr)
+            let trunc = mn == .Cvttpd2pi
+            let f0 = std.f64.from_bits(flush_daz64(lo, daz))
+            let f1 = std.f64.from_bits(flush_daz64(hi, daz))
+            let r0 = x86_cpu.sse_cvt_i32_rc(f0, rc, trunc).to_u64()
+            let r1 = x86_cpu.sse_cvt_i32_rc(f1, rc, trunc).to_u64()
+            x87.write_mmx(d, r0 | (r1 << 32))
+            .Handled
+        }
+        .Cvtpi2ps | .Cvtpi2pd => {
+            let op0 = insn.op(0u8)
+            if op0.kind != .Reg { return .Unimplemented }
+            let .Some(d) = xmm16_idx(op0.reg) else { return .Unimplemented }
+            let from_mm = insn.op(1u8).kind == .Reg
+            let raw_opt = read_mm_or_mem64(cpu, x87, insn, 1u8, tso, next_ip, addr_fn) catch {
+                f => return .Fault(f)
+            }
+            let .Some(raw) = raw_opt else { return .Unimplemented }
+            cvtpi2_apply(mut cpu, d, raw, mn == .Cvtpi2pd)
+            if from_mm {
+                mmx_enter_mode(mut x87)
+            }
+            .Handled
+        }
+        .Movdq2q => {
+            if insn.op(0u8).kind != .Reg || insn.op(1u8).kind != .Reg { return .Unimplemented }
+            let .Some(d) = mm_idx(insn.op(0u8).reg) else { return .Unimplemented }
+            let .Some(s) = xmm16_idx(insn.op(1u8).reg) else { return .Unimplemented }
+            let (lo, _) = cpu.xmm_get(s)
+            x87.write_mmx(d, lo)
+            .Handled
+        }
+        .Movq2dq => {
+            if insn.op(0u8).kind != .Reg || insn.op(1u8).kind != .Reg { return .Unimplemented }
+            let .Some(d) = xmm16_idx(insn.op(0u8).reg) else { return .Unimplemented }
+            let .Some(s) = mm_idx(insn.op(1u8).reg) else { return .Unimplemented }
+            cpu.xmm_set(d, x87.read_mmx(s), 0u64)
+            mmx_enter_mode(mut x87)
+            .Handled
+        }
+        .Movntq => {
+            let op0 = insn.op(0u8)
+            let op1 = insn.op(1u8)
+            if op0.kind != .Mem || op1.kind != .Reg { return .Unimplemented }
+            let .Some(s) = mm_idx(op1.reg) else { return .Unimplemented }
+            let addr = addr_fn(cpu, op0.mem, insn.addr_size_bits, next_ip)
+            mem_wr_u64(addr, x87.read_mmx(s), tso) catch { f => return .Fault(f) }
+            mmx_enter_mode(mut x87)
+            .Handled
+        }
+        .Maskmovq => {
+            let (base, data_op, mask_op) = if insn.op_count >= 3u8 && insn.op(0u8).kind == .Mem {
+                (addr_fn(cpu, insn.op(0u8).mem, insn.addr_size_bits, next_ip), insn.op(1u8), insn.op(2u8))
+            } else {
+                let rdi = cpu.gpr[x86_cpu.GPR_RDI]
+                let b = if insn.addr_size_bits == 32u8 { rdi & 0xFFFF_FFFFu64 } else { rdi }
+                (b, insn.op(0u8), insn.op(1u8))
+            }
+            if data_op.kind != .Reg || mask_op.kind != .Reg { return .Unimplemented }
+            let .Some(si) = mm_idx(data_op.reg) else { return .Unimplemented }
+            let .Some(mi) = mm_idx(mask_op.reg) else { return .Unimplemented }
+            let data = x87.read_mmx(si)
+            let mask = x87.read_mmx(mi)
+            for i in 0u64..8u64 {
+                let sh = i * 8u64
+                if ((mask >> sh) & 0x80u64) != 0u64 {
+                    mem_wr_u8(wrap_add_u64(base, i), ((data >> sh) & 0xFFu64).to_u8(), tso) catch {
+                        f => return .Fault(f)
+                    }
+                }
+            }
+            mmx_enter_mode(mut x87)
+            .Handled
+        }
+        .Pshufw => {
+            if insn.op(0u8).kind != .Reg { return .Unimplemented }
+            let .Some(d) = mm_idx(insn.op(0u8).reg) else { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 2u8) else { return .Unimplemented }
+            let raw_opt = read_mm_or_mem64(cpu, x87, insn, 1u8, tso, next_ip, addr_fn) catch {
+                f => return .Fault(f)
+            }
+            let .Some(raw) = raw_opt else { return .Unimplemented }
+            x87.write_mmx(d, shuffle_words_64(raw, imm))
+            .Handled
+        }
+        _ => .Unimplemented
+    }
+}

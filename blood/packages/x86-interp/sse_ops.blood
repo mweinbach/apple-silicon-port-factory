@@ -501,6 +501,90 @@ priv fn exec_sse_detail(
     map_ext_result(x86_x87_sse.step_sse_vec_with(mut cpu, insn, cfg))?
 }
 
+@overflow(wrap)
+priv fn exec_vex_gfni(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> Option<StepStop> needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let op0 = insn.op(0)
+    let op1 = insn.op(1)
+    let op2 = insn.op(2)
+    if op0.kind != .Reg || op1.kind != .Reg {
+        return .None
+    }
+    let is_256 = op0.reg.is_ymm()
+    let is_128 = op0.reg.is_xmm()
+    if (!is_128 && !is_256) || (is_256 != op1.reg.is_ymm()) || (is_128 != op1.reg.is_xmm()) {
+        return .None
+    }
+    let d = op0.reg.index()
+    let s1 = op1.reg.index()
+    if d >= 16u8 || s1 >= 16u8 {
+        return .None
+    }
+    let mn = insn.mnemonic
+    let is_mul = mn == .Vgf2p8mulb
+    let imm: u8 = if is_mul {
+        0u8
+    } else {
+        if insn.op_count < 4u8 || insn.op(3).kind != .Imm {
+            return .None
+        }
+        insn.op(3).imm.to_u8()
+    }
+    let (b0, b1, b2, b3): (u64, u64, u64, u64) = match op2.kind {
+        .Reg => {
+            if (is_256 != op2.reg.is_ymm()) || (is_128 != op2.reg.is_xmm()) || op2.reg.index() >= 16u8 {
+                return .None
+            }
+            let s2 = op2.reg.index()
+            if is_256 {
+                cpu.ymm_get(s2)
+            } else {
+                let (lo, hi) = cpu.xmm_get(s2)
+                (lo, hi, 0u64, 0u64)
+            }
+        }
+        .Mem => {
+            let addr = op_addr(cpu, insn, 2, next_ip, ctx)
+            let (lo, hi) = read_mem128(addr, ctx.tso)?
+            if is_256 {
+                let (hlo, hhi) = read_mem128(addr + 16u64, ctx.tso)?
+                (lo, hi, hlo, hhi)
+            } else {
+                (lo, hi, 0u64, 0u64)
+            }
+        }
+        _ => return .None
+    }
+    let (a0, a1, a2, a3) = if is_256 {
+        cpu.ymm_get(s1)
+    } else {
+        let (lo, hi) = cpu.xmm_get(s1)
+        (lo, hi, 0u64, 0u64)
+    }
+    let is_inv = mn == .Vgf2p8affineinvqb
+    let (o0, o1) = if is_mul {
+        x86_x87_sse.gf2p8_mulb_128(a0, a1, b0, b1)
+    } else {
+        x86_x87_sse.gf2p8_affine_128(a0, a1, b0, b1, imm, is_inv)
+    }
+    let (o2, o3) = if is_256 {
+        if is_mul {
+            x86_x87_sse.gf2p8_mulb_128(a2, a3, b2, b3)
+        } else {
+            x86_x87_sse.gf2p8_affine_128(a2, a3, b2, b3, imm, is_inv)
+        }
+    } else {
+        (0u64, 0u64)
+    }
+    cpu.write_vec(d, if is_256 { .Vex256 } else { .Vex128 }, o0, o1, o2, o3)
+    cpu.rip = next_ip
+    .Some(.Step)
+}
+
 /// Delegate mnemonics supported by `x86_avx` (AVX/AVX2, FMA3, F16C, BMI1/2, `movbe`,
 /// SSE4.2, AES-NI, and PCLMULQDQ) after native integer, string, and legacy SSE dispatch
 /// (preserving existing `x86_interp` behavior for `tzcnt`/`lzcnt`/`popcnt`).
@@ -511,7 +595,13 @@ priv fn exec_avx_detail(
     next_ip: u64,
     ctx: InterpCtx,
 ) -> Option<StepStop> needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
-    if insn.is_evex() || !x86_avx.AvxOp.is_supported(insn.mnemonic) {
+    if insn.is_evex() {
+        return .None
+    }
+    if insn.is_vex() && (insn.mnemonic == .Vgf2p8mulb || insn.mnemonic == .Vgf2p8affineqb || insn.mnemonic == .Vgf2p8affineinvqb) {
+        return exec_vex_gfni(mut cpu, insn, next_ip, ctx)?
+    }
+    if !x86_avx.AvxOp.is_supported(insn.mnemonic) {
         return .None
     }
     let cfg = x86_avx.AvxConfig {
@@ -555,12 +645,18 @@ pub fn exec_sse(
     }
 }
 
-/// Return `true` iff `mn` is one of the 85 non-`Wait` x87 FPU mnemonics handled by
-/// `x86_x87_sse.step_x87` (`Wait` is handled directly in `exec_int_detail`).
+/// Return `true` iff `mn` is an x87 FPU or legacy MMX mnemonic handled by
+/// `x86_x87_sse.step_x87` (`Wait` and legacy x87 NOPs are handled in `exec_int_detail`).
 priv fn is_x87_mnemonic(mn: x86_ir.Mnemonic) -> bool {
     match mn {
         .Fnop | .Fninit | .Finit | .Fnclex | .Fclex
         | .Fldcw | .Fnstcw | .Fstcw | .Fnstsw | .Fstsw
+        | .Fldenv | .Fnstenv | .Fstenv | .Frstor | .Fnsave | .Fsave
+        | .Fbld | .Fbstp
+        | .Emms | .Femms
+        | .Cvtps2pi | .Cvttps2pi | .Cvtpd2pi | .Cvttpd2pi
+        | .Cvtpi2ps | .Cvtpi2pd | .Movdq2q | .Movq2dq
+        | .Movntq | .Maskmovq | .Pshufw
         | .Fincstp | .Fdecstp | .Ffree | .Ffreep
         | .Fldz | .Fld1 | .Fldpi | .Fldl2t | .Fldl2e | .Fldlg2 | .Fldln2
         | .Fld | .Fild | .Fst | .Fstp | .Fist | .Fistp | .Fisttp | .Fxch

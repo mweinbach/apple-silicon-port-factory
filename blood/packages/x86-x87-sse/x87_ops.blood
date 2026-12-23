@@ -35,6 +35,7 @@ priv const F64_LOG2_E: f64 = 1.442_695_040_888_963_407_360f64
 priv const F64_TWO_POW_NEG63: f64 = std.f64.from_bits(0x3C00_0000_0000_0000u64)
 priv const F64_TWO_POW_NEG64: f64 = std.f64.from_bits(0x3BF0_0000_0000_0000u64)
 priv const X87_CW_EXT_PREC: u16 = 0x0300u16
+priv const X87_BCD_MAX: u64 = 999_999_999_999_999_999u64
 
 // -----------------------------------------------------------------------------
 // Low-level `X87State` helpers
@@ -1035,6 +1036,232 @@ priv fn exec_x87_cmp(
 }
 
 @overflow(wrap)
+priv fn x87_push_bcd(mut x87: x86_cpu.X87State, bytes: [u8; 10]) {
+    let sign = bytes[9] >> 7
+    let mag: u64 = 0u64
+    let place: u64 = 1u64
+    for i in 0u64..9u64 {
+        let b = bytes[i]
+        let lo = (b & 0x0Fu8).to_u64()
+        let hi = (b >> 4).to_u64()
+        mag += lo * place
+        place *= 10u64
+        mag += hi * place
+        place *= 10u64
+    }
+    let val = if mag == 0u64 {
+        Fp80.zero(sign)
+    } else {
+        let clz = mag.leading_zeros()
+        Fp80 { kind: .Finite, sign, exp: 63i32 - clz.to_i32(), sig: mag << clz }
+    }
+    x87_push_fp80(mut x87, val, 0u16)
+}
+
+@overflow(wrap)
+priv fn x87_pop_bcd(mut x87: x86_cpu.X87State) -> [u8; 10] {
+    let p0 = x87.phys(0u8)
+    let rc = x87.rc()
+    let sw = x87.sw & (std.u16.MAX ^ x86_cpu.X87_SW_C1)
+    let out: [u8; 10] = x86_cpu.X87_QNAN_INDEF_BYTES
+    if !x87.is_valid(p0) {
+        sw |= x86_cpu.X87_SW_SF | x86_cpu.X87_SW_IE
+    } else {
+        let v = x87_val(x87, p0)
+        x87.set_valid(p0, false)
+        match v.kind {
+            .Zero => {
+                out = [0u8; 10]
+                out[9] = v.sign << 7
+            }
+            .Inf | .Nan | .Unsupported => {
+                sw |= x86_cpu.X87_SW_IE
+            }
+            .Finite => {
+                let pe = false
+                let up = false
+                let valid_mag = false
+                let mag: u64 = 0u64
+                if v.exp < 0i32 {
+                    pe = true
+                    let rbit = v.exp == -1i32 && (v.sig >> 63) != 0u64
+                    let sticky = if v.exp == -1i32 {
+                        (v.sig & 0x7FFF_FFFF_FFFF_FFFFu64) != 0u64
+                    } else {
+                        true
+                    }
+                    up = should_round_up(v.sign, false, rbit, sticky, rc)
+                    mag = if up { 1u64 } else { 0u64 }
+                    valid_mag = true
+                } else if v.exp < 60i32 {
+                    let shift = (63i32 - v.exp).to_u64()
+                    let m = v.sig >> shift
+                    let frac = v.sig & ((1u64 << shift) - 1u64)
+                    if frac != 0u64 {
+                        pe = true
+                        let half = 1u64 << (shift - 1u64)
+                        let rbit = (frac & half) != 0u64
+                        let sticky = (frac & (half - 1u64)) != 0u64
+                        if should_round_up(v.sign, (m & 1u64) != 0u64, rbit, sticky, rc) {
+                            m += 1u64
+                            up = true
+                        }
+                    }
+                    if m <= X87_BCD_MAX {
+                        mag = m
+                        valid_mag = true
+                    }
+                }
+                if valid_mag {
+                    if pe { sw |= x86_cpu.X87_SW_PE }
+                    if up { sw |= x86_cpu.X87_SW_C1 }
+                    out = [0u8; 10]
+                    for i in 0u64..9u64 {
+                        let d0 = (mag % 10u64).to_u8()
+                        mag /= 10u64
+                        let d1 = (mag % 10u64).to_u8()
+                        mag /= 10u64
+                        out[i] = d0 | (d1 << 4)
+                    }
+                    out[9] = v.sign << 7
+                } else {
+                    sw |= x86_cpu.X87_SW_IE
+                }
+            }
+        }
+    }
+    x87.top = (x87.top + 1u8) & 7u8
+    x87.sw = sw
+    x87.sync_top()
+    out
+}
+
+priv fn x87_encode_env(x87: x86_cpu.X87State, mut buf: [u8], size16: bool) {
+    let sw = x87.status_word()
+    let tw = x87.full_tag_word()
+    if size16 {
+        std.bytes.store_u16_le_slice(mut buf, 0, x87.cw)
+        std.bytes.store_u16_le_slice(mut buf, 2, sw)
+        std.bytes.store_u16_le_slice(mut buf, 4, tw)
+        std.bytes.store_u16_le_slice(mut buf, 6, x87.fip.to_u16())
+        std.bytes.store_u16_le_slice(mut buf, 8, 0u16)
+        std.bytes.store_u16_le_slice(mut buf, 10, x87.fdp.to_u16())
+        std.bytes.store_u16_le_slice(mut buf, 12, 0u16)
+    } else {
+        std.bytes.store_u16_le_slice(mut buf, 0, x87.cw)
+        std.bytes.store_u16_le_slice(mut buf, 2, 0xFFFFu16)
+        std.bytes.store_u16_le_slice(mut buf, 4, sw)
+        std.bytes.store_u16_le_slice(mut buf, 6, 0xFFFFu16)
+        std.bytes.store_u16_le_slice(mut buf, 8, tw)
+        std.bytes.store_u16_le_slice(mut buf, 10, 0xFFFFu16)
+        std.bytes.store_u32_le_slice(mut buf, 12, x87.fip.to_u32())
+        std.bytes.store_u16_le_slice(mut buf, 16, 0u16)
+        std.bytes.store_u16_le_slice(mut buf, 18, x87.fop & 0x07FFu16)
+        std.bytes.store_u32_le_slice(mut buf, 20, x87.fdp.to_u32())
+        std.bytes.store_u16_le_slice(mut buf, 24, 0u16)
+        std.bytes.store_u16_le_slice(mut buf, 26, 0xFFFFu16)
+    }
+}
+
+priv fn x87_decode_env(mut x87: x86_cpu.X87State, data: [u8], size16: bool) {
+    let (cw, sw, tw, fip, fop, fdp) = if size16 {
+        (
+            std.bytes.load_u16_le(data, 0),
+            std.bytes.load_u16_le(data, 2),
+            std.bytes.load_u16_le(data, 4),
+            std.bytes.load_u16_le(data, 6).to_u64(),
+            0u16,
+            std.bytes.load_u16_le(data, 10).to_u64(),
+        )
+    } else {
+        (
+            std.bytes.load_u16_le(data, 0),
+            std.bytes.load_u16_le(data, 4),
+            std.bytes.load_u16_le(data, 8),
+            std.bytes.load_u32_le(data, 12).to_u64(),
+            std.bytes.load_u16_le(data, 18) & 0x07FFu16,
+            std.bytes.load_u32_le(data, 20).to_u64(),
+        )
+    }
+    x87.set_cw(cw)
+    x87.sw = sw
+    x87.top = ((sw >> 11) & 7u16).to_u8()
+    x87.fip = fip
+    x87.fop = fop
+    x87.fdp = fdp
+    let vm: u8 = 0u8
+    for p in 0u64..8u64 {
+        if ((tw >> (p * 2u64).to_u16()) & 3u16) != 3u16 {
+            vm |= 1u8 << p.to_u8()
+        }
+    }
+    x87.valid_mask = vm
+}
+
+priv fn check_x87_range(addr: u64, len: u64) fails { ExtFault } {
+    if addr == 0u64 { fail .NullAddress }
+    if len > 0u64 && addr > std.u64.MAX - (len - 1u64) { fail .MemoryFault }
+}
+
+priv fn exec_x87_env_save(
+    cpu: x86_cpu.Cpu,
+    mut x87: x86_cpu.X87State,
+    insn: x86_ir.DecodedInsn,
+    tso: bool,
+    next_ip: u64,
+    addr_fn: (x86_cpu.Cpu, x86_ir.MemOp, u8, u64) -> u64,
+) -> ExtStepResult needs { port_guest_mem.GuestMemSys } {
+    let op0 = insn.op(0u8)
+    if op0.kind != .Mem { return .Unimplemented }
+    let mn = insn.mnemonic
+    let is_save = mn == .Frstor || mn == .Fnsave || mn == .Fsave
+    let is_load = mn == .Fldenv || mn == .Frstor
+    let msz = mem_size_bytes(insn, 0u8)
+    let size16 = if is_save { msz == 94u32 } else { msz == 14u32 }
+    let env_len: u64 = if size16 { 14u64 } else { 28u64 }
+    let total_len: u64 = if is_save { env_len + 80u64 } else { env_len }
+    let addr = addr_fn(cpu, op0.mem, insn.addr_size_bits, next_ip)
+    check_x87_range(addr, total_len) catch { f => return .Fault(f) }
+    let buf: [u8; 108] = [0u8; 108]
+    if is_load {
+        port_guest_mem.GuestMemSys.read_into(addr, mut buf, total_len)
+        if tso { port_guest_mem.fence(.Acquire) }
+        x87_decode_env(mut x87, buf[0u64..env_len], size16)
+        if is_save {
+            for i in 0u64..8u64 {
+                let off = env_len + i * 10u64
+                let slot: [u8; 10] = [
+                    buf[off], buf[off + 1u64], buf[off + 2u64], buf[off + 3u64], buf[off + 4u64],
+                    buf[off + 5u64], buf[off + 6u64], buf[off + 7u64], buf[off + 8u64], buf[off + 9u64],
+                ]
+                let phys = x87.phys(i.to_u8())
+                x87.set_slot_bytes(phys, slot)
+            }
+        }
+        return .Handled
+    }
+    x87_encode_env(x87, mut buf, size16)
+    if is_save {
+        for i in 0u64..8u64 {
+            let phys = x87.phys(i.to_u8())
+            let slot = x87.slot_bytes(phys)
+            let off = env_len + i * 10u64
+            for j in 0u64..10u64 {
+                buf[off + j] = slot[j]
+            }
+        }
+    }
+    if tso { port_guest_mem.fence(.Release) }
+    port_guest_mem.GuestMemSys.write_from(addr, buf, total_len)
+    if is_save {
+        x87.fninit()
+    } else {
+        x87.cw |= 0x003Fu16
+    }
+    .Handled
+}
+
+@overflow(wrap)
 priv fn exec_x87_inner(
     mut cpu: x86_cpu.Cpu,
     mut x87: x86_cpu.X87State,
@@ -1048,7 +1275,35 @@ priv fn exec_x87_inner(
     }
     let next_ip = insn.next_ip()
     match mn {
-        .Fnop | .Wait => .Handled
+        .Fnop | .Wait | .Fneni | .Fndisi | .Fnsetpm => .Handled
+        .Emms | .Femms => {
+            x87.emms()
+            x87.top = 0u8
+            x87.sync_top()
+            .Handled
+        }
+        .Fldenv | .Fnstenv | .Fstenv | .Frstor | .Fnsave | .Fsave => {
+            exec_x87_env_save(cpu, mut x87, insn, tso, next_ip, addr_fn)
+        }
+        .Fbld => {
+            let op0 = insn.op(0u8)
+            if op0.kind != .Mem { return .Unimplemented }
+            let addr = addr_fn(cpu, op0.mem, insn.addr_size_bits, next_ip)
+            let bytes = mem_rd_bytes10(addr, tso) catch { f => return .Fault(f) }
+            x87_push_bcd(mut x87, bytes)
+            .Handled
+        }
+        .Fbstp => {
+            let op0 = insn.op(0u8)
+            if op0.kind != .Mem { return .Unimplemented }
+            let addr = addr_fn(cpu, op0.mem, insn.addr_size_bits, next_ip)
+            if addr == 0u64 { return .Fault(.NullAddress) }
+            let next = clone_x87(x87)
+            let bytes = x87_pop_bcd(mut next)
+            mem_wr_bytes10(addr, bytes, tso) catch { f => return .Fault(f) }
+            x87 = next
+            .Handled
+        }
         .Fninit | .Finit => {
             x87.fninit()
             x87.sync_top()
@@ -1353,6 +1608,6 @@ priv fn exec_x87_inner(
             cpu.set_pf(code == 3u8)
             .Handled
         }
-        _ => .Unimplemented
+        _ => exec_mmx(mut cpu, mut x87, insn, tso, next_ip, addr_fn)
     }
 }

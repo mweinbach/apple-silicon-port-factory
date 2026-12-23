@@ -292,7 +292,7 @@ priv fn step_core_detail(
     cpu.rip = cur_ip
 
     match mn {
-        .Int3 => {
+        .Int3 | .Int1 => {
             cpu.rip = cur_ip
             return .Some(.Breakpoint { rip: cur_ip })
         }
@@ -323,7 +323,7 @@ priv fn step_core_detail(
             cpu.rip = cur_ip
             return .Some(.Unimplemented { rip: cur_ip, mnemonic: mn })
         }
-        .Ud2 => {
+        .Ud2 | .Into => {
             cpu.rip = cur_ip
             return .Some(.Ud2 { rip: cur_ip })
         }
@@ -517,19 +517,29 @@ pub fn step_detail_with(
         return stop
     }
     let x87_addr = cpu.jx.x87_state
-    if x87_addr != 0u64 && !insn.is_vex() && !insn.is_evex() && is_x87_mnemonic(insn.mnemonic) {
-        let x87 = read_x87_raw(x87_addr)?
-        match exec_x87_on_state(mut cpu, mut x87, insn, ctx)? {
-            .Handled => {
+    if x87_addr != 0u64 && !insn.is_vex() && !insn.is_evex() {
+        if is_xstate_mnemonic(insn.mnemonic) {
+            let x87 = read_x87_raw(x87_addr)?
+            let stop = exec_xstate_on_state(mut cpu, mut x87, insn, cur_ip, ctx)?
+            if stop == .Step && xstate_is_restore(insn.mnemonic) {
                 write_x87_raw(x87_addr, x87)?
-                cpu.rip = insn.next_ip()
-                return .Step
             }
-            .AlignmentFault => {
-                cpu.rip = cur_ip
-                return .GeneralProtection { rip: cur_ip }
+            return stop
+        }
+        if is_x87_mnemonic(insn.mnemonic) {
+            let x87 = read_x87_raw(x87_addr)?
+            match exec_x87_on_state(mut cpu, mut x87, insn, ctx)? {
+                .Handled => {
+                    write_x87_raw(x87_addr, x87)?
+                    cpu.rip = insn.next_ip()
+                    return .Step
+                }
+                .AlignmentFault => {
+                    cpu.rip = cur_ip
+                    return .GeneralProtection { rip: cur_ip }
+                }
+                .Unhandled => {}
             }
-            .Unhandled => {}
         }
     }
     cpu.rip = cur_ip
@@ -559,6 +569,9 @@ pub fn step_detail_with_ext(
         if exec_avx512_on_state(mut cpu, mut avx512, insn, cur_ip, ctx)? is .Some(stop) {
             return stop
         }
+    }
+    if !insn.is_vex() && !insn.is_evex() && is_xstate_mnemonic(insn.mnemonic) {
+        return exec_xstate_on_state(mut cpu, mut x87, insn, cur_ip, ctx)?
     }
     match exec_x87_on_state(mut cpu, mut x87, insn, ctx)? {
         .Handled => {
@@ -595,6 +608,9 @@ pub fn step_detail_with_x87(
     let cur_ip = insn.ip
     if exec_avx512_raw(mut cpu, insn, cur_ip, ctx)? is .Some(stop) {
         return stop
+    }
+    if !insn.is_vex() && !insn.is_evex() && is_xstate_mnemonic(insn.mnemonic) {
+        return exec_xstate_on_state(mut cpu, mut x87, insn, cur_ip, ctx)?
     }
     match exec_x87_on_state(mut cpu, mut x87, insn, ctx)? {
         .Handled => {

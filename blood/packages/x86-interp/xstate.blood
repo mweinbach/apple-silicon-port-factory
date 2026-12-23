@@ -1,0 +1,296 @@
+/// Long-mode `FXSAVE*`/`FXRSTOR*` and `XSAVE*`/`XRSTOR*` state save/restore
+/// instructions (Intel SDM Vol. 1 Ch. 10 & Ch. 13).
+///
+/// Only touches the selected state components (`X87` bit 0, `SSE` bit 1, `YMM` bit 2)
+/// so callers placing unused components on a guard page are unaffected. Enforces
+/// 16-byte alignment (`#GP(0)`) for `FXSAVE*`/`FXRSTOR*` and 64-byte alignment
+/// (`#GP(0)`) for `XSAVE*`/`XRSTOR*`, validates `MXCSR` reserved bits and the
+/// 64-byte XSAVE header before committing restored state, and supports compacted
+/// format (`XCOMP_BV[63]`) for `XSAVEC*`/`XSAVES*`/`XRSTOR*`/`XRSTORS*` (with
+/// `IA32_XSS = 0`).
+namespace x86_interp
+
+priv const XSTATE_BIT_X87: u64 = 1u64
+priv const XSTATE_BIT_SSE: u64 = 2u64
+priv const XSTATE_BIT_YMM: u64 = 4u64
+priv const XSTATE_XCR0: u64 = 7u64
+priv const XSTATE_COMPACT_BIT: u64 = 1u64 << 63
+
+priv fn is_xstate_mnemonic(mn: x86_ir.Mnemonic) -> bool {
+    match mn {
+        .Fxsave | .Fxsave64 | .Fxrstor | .Fxrstor64
+        | .Xsave | .Xsave64 | .Xsaveopt | .Xsaveopt64
+        | .Xsavec | .Xsavec64 | .Xsaves | .Xsaves64
+        | .Xrstor | .Xrstor64 | .Xrstors | .Xrstors64 => true
+        _ => false
+    }
+}
+
+priv fn xstate_is_restore(mn: x86_ir.Mnemonic) -> bool {
+    match mn {
+        .Fxrstor | .Fxrstor64 | .Xrstor | .Xrstor64 | .Xrstors | .Xrstors64 => true
+        _ => false
+    }
+}
+
+priv fn xstate_check_range(addr: u64, off: u64, len: u64) -> u64 fails { port_guest_mem.MemError } {
+    if addr == 0u64 {
+        fail .NullAddress
+    }
+    if addr > std.u64.MAX - off {
+        fail .Fault
+    }
+    let start = addr + off
+    if start == 0u64 {
+        fail .NullAddress
+    }
+    if len > 0u64 && start > std.u64.MAX - (len - 1u64) {
+        fail .Fault
+    }
+    start
+}
+
+priv fn xstate_save_x87(
+    x87: x86_cpu.X87State,
+    base: u64,
+    wide: bool,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let env_addr = xstate_check_range(base, 0u64, 24u64)?
+    let env: [u8; 24] = [0u8; 24]
+    std.bytes.store_u16_le_slice(mut env, 0, x87.cw)
+    std.bytes.store_u16_le_slice(mut env, 2, x87.status_word())
+    env[4] = x87.valid_mask
+    std.bytes.store_u16_le_slice(mut env, 6, x87.fop & 0x07FFu16)
+    let ptr_mask = if wide { std.u64.MAX } else { 0xFFFF_FFFFu64 }
+    std.bytes.store_u64_le_slice(mut env, 8, x87.fip & ptr_mask)
+    std.bytes.store_u64_le_slice(mut env, 16, x87.fdp & ptr_mask)
+    port_guest_mem.GuestMemSys.write_from(env_addr, env, 24u64)
+
+    let st_addr = xstate_check_range(base, 32u64, 128u64)?
+    let st: [u8; 128] = [0u8; 128]
+    for i in 0u64..8u64 {
+        let slot = x87.slot_bytes(x87.phys(i.to_u8()))
+        let off = i * 16u64
+        for j in 0u64..10u64 {
+            st[off + j] = slot[j]
+        }
+    }
+    port_guest_mem.GuestMemSys.write_from(st_addr, st, 128u64)
+}
+
+priv fn xstate_load_x87(
+    base: u64,
+    wide: bool,
+) -> x86_cpu.X87State needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let env_addr = xstate_check_range(base, 0u64, 24u64)?
+    let env: [u8; 24] = [0u8; 24]
+    port_guest_mem.GuestMemSys.read_into(env_addr, mut env, 24u64)
+
+    let st_addr = xstate_check_range(base, 32u64, 128u64)?
+    let st_buf: [u8; 128] = [0u8; 128]
+    port_guest_mem.GuestMemSys.read_into(st_addr, mut st_buf, 128u64)
+
+    let st = x86_cpu.X87State.new()
+    st.set_cw(std.bytes.load_u16_le(env, 0))
+    st.sw = std.bytes.load_u16_le(env, 2)
+    st.top = ((st.sw >> 11) & 7u16).to_u8()
+    st.valid_mask = env[4]
+    st.fop = std.bytes.load_u16_le(env, 6) & 0x07FFu16
+    let ptr_mask = if wide { std.u64.MAX } else { 0xFFFF_FFFFu64 }
+    st.fip = std.bytes.load_u64_le(env, 8) & ptr_mask
+    st.fdp = std.bytes.load_u64_le(env, 16) & ptr_mask
+    for i in 0u64..8u64 {
+        let off = i * 16u64
+        let slot: [u8; 10] = [
+            st_buf[off], st_buf[off + 1u64], st_buf[off + 2u64], st_buf[off + 3u64], st_buf[off + 4u64],
+            st_buf[off + 5u64], st_buf[off + 6u64], st_buf[off + 7u64], st_buf[off + 8u64], st_buf[off + 9u64],
+        ]
+        let phys = st.phys(i.to_u8())
+        st.set_slot_bytes(phys, slot)
+    }
+    st
+}
+
+priv fn xstate_save_vec16(
+    cpu: x86_cpu.Cpu,
+    base: u64,
+    off: u64,
+    is_ymm_hi: bool,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let dst_addr = xstate_check_range(base, off, 256u64)?
+    let buf: [u8; 256] = [0u8; 256]
+    for i in 0u64..16u64 {
+        let (lo, hi) = if is_ymm_hi { cpu.ymm_hi_get(i.to_u8()) } else { cpu.xmm_get(i.to_u8()) }
+        std.bytes.store_u64_le_slice(mut buf, i * 16u64, lo)
+        std.bytes.store_u64_le_slice(mut buf, i * 16u64 + 8u64, hi)
+    }
+    port_guest_mem.GuestMemSys.write_from(dst_addr, buf, 256u64)
+}
+
+priv fn xstate_load_vec16(
+    base: u64,
+    off: u64,
+    active: bool,
+) -> [u64; 32] needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let out: [u64; 32] = [0u64; 32]
+    if !active {
+        return out
+    }
+    let src_addr = xstate_check_range(base, off, 256u64)?
+    let buf: [u8; 256] = [0u8; 256]
+    port_guest_mem.GuestMemSys.read_into(src_addr, mut buf, 256u64)
+    for i in 0u64..16u64 {
+        out[i * 2u64] = std.bytes.load_u64_le(buf, i * 16u64)
+        out[i * 2u64 + 1u64] = std.bytes.load_u64_le(buf, i * 16u64 + 8u64)
+    }
+    out
+}
+
+priv fn bytes_all_zero_48(buf: [u8; 48]) -> bool {
+    for i in 0u64..48u64 {
+        if buf[i] != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn exec_xstate_on_state(
+    mut cpu: x86_cpu.Cpu,
+    mut x87: x86_cpu.X87State,
+    insn: x86_ir.DecodedInsn,
+    cur_ip: u64,
+    ctx: InterpCtx,
+) -> StepStop needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    if insn.op(0u8).kind != .Mem {
+        cpu.rip = cur_ip
+        return .Unimplemented { rip: cur_ip, mnemonic: insn.mnemonic }
+    }
+    let mn = insn.mnemonic
+    let legacy = mn == .Fxsave || mn == .Fxsave64 || mn == .Fxrstor || mn == .Fxrstor64
+    let wide = mn == .Fxsave64 || mn == .Fxrstor64
+        || mn == .Xsave64 || mn == .Xsaveopt64 || mn == .Xsavec64 || mn == .Xsaves64
+        || mn == .Xrstor64 || mn == .Xrstors64
+    let restore = xstate_is_restore(mn)
+    let compact_save = mn == .Xsavec || mn == .Xsavec64 || mn == .Xsaves || mn == .Xsaves64
+    let require_compact = mn == .Xrstors || mn == .Xrstors64
+
+    let next_ip = insn.next_ip()
+    let base = op_addr(cpu, insn, 0u8, next_ip, ctx)
+    let align_mask: u64 = if legacy { 15u64 } else { 63u64 }
+    if (base & align_mask) != 0u64 {
+        cpu.rip = cur_ip
+        return .GeneralProtection { rip: cur_ip }
+    }
+    if base == 0u64 {
+        fail .NullAddress
+    }
+    let mask = if legacy {
+        XSTATE_BIT_X87 | XSTATE_BIT_SSE
+    } else {
+        cpu.gpr[x86_cpu.GPR_RAX] & XSTATE_XCR0
+    }
+    let ymm_off = x86_cpu.CPUID_YMM_OFFSET.to_u64()
+
+    if !restore {
+        if ctx.tso {
+            port_guest_mem.fence(.Release)
+        }
+        if (mask & XSTATE_BIT_X87) != 0u64 {
+            xstate_save_x87(x87, base, wide)?
+        }
+        if (mask & XSTATE_BIT_SSE) != 0u64 || (!compact_save && (mask & XSTATE_BIT_YMM) != 0u64) {
+            let mx_addr = xstate_check_range(base, 24u64, 8u64)?
+            let mx = cpu.mxcsr().to_u64() | (x86_cpu.MXCSR_MASK.to_u64() << 32)
+            port_guest_mem.wr_u64(mx_addr, mx)?
+        }
+        if (mask & XSTATE_BIT_SSE) != 0u64 {
+            xstate_save_vec16(cpu, base, 160u64, false)?
+        }
+        if (mask & XSTATE_BIT_YMM) != 0u64 {
+            xstate_save_vec16(cpu, base, ymm_off, true)?
+        }
+        if !legacy {
+            let bv_addr = xstate_check_range(base, 512u64, 64u64)?
+            if compact_save {
+                let zeros: [u8; 48] = [0u8; 48]
+                port_guest_mem.wr_u64(bv_addr, mask)?
+                port_guest_mem.wr_u64(bv_addr + 8u64, XSTATE_COMPACT_BIT | mask)?
+                port_guest_mem.GuestMemSys.write_from(bv_addr + 16u64, zeros, 48u64)
+            } else {
+                let old_bv = port_guest_mem.rd_u64(bv_addr)?
+                port_guest_mem.wr_u64(bv_addr, old_bv | mask)?
+            }
+        }
+        cpu.rip = next_ip
+        return .Step
+    }
+
+    // Restore: validate header and stage every requested component before mutating live state.
+    let bv = mask
+    let compact = false
+    if !legacy {
+        let hdr_addr = xstate_check_range(base, 512u64, 64u64)?
+        bv = port_guest_mem.rd_u64(hdr_addr)?
+        let comp = port_guest_mem.rd_u64(hdr_addr + 8u64)?
+        let rsvd: [u8; 48] = [0u8; 48]
+        port_guest_mem.GuestMemSys.read_into(hdr_addr + 16u64, mut rsvd, 48u64)
+        compact = (comp & XSTATE_COMPACT_BIT) != 0u64
+        let valid = if !bytes_all_zero_48(rsvd) {
+            false
+        } else if compact {
+            let allowed_comp = XSTATE_COMPACT_BIT | XSTATE_XCR0
+            (comp & (std.u64.MAX ^ allowed_comp)) == 0u64
+                && (bv & (std.u64.MAX ^ (comp & XSTATE_XCR0))) == 0u64
+        } else {
+            !require_compact && comp == 0u64 && (bv & (std.u64.MAX ^ XSTATE_XCR0)) == 0u64
+        }
+        if !valid {
+            cpu.rip = cur_ip
+            return .GeneralProtection { rip: cur_ip }
+        }
+    }
+
+    let has_mxcsr = false
+    let new_mxcsr = x86_cpu.MXCSR_DEFAULT
+    if compact && (mask & XSTATE_BIT_SSE) != 0u64 && (bv & XSTATE_BIT_SSE) == 0u64 {
+        has_mxcsr = true
+    } else if (mask & XSTATE_BIT_SSE) != 0u64 || (!compact && (mask & XSTATE_BIT_YMM) != 0u64) {
+        let mx_addr = xstate_check_range(base, 24u64, 4u64)?
+        let raw_mx = port_guest_mem.rd_u32(mx_addr)?
+        if (raw_mx & (std.u32.MAX ^ x86_cpu.MXCSR_MASK)) != 0u32 {
+            cpu.rip = cur_ip
+            return .GeneralProtection { rip: cur_ip }
+        }
+        has_mxcsr = true
+        new_mxcsr = raw_mx
+    }
+
+    let load_x87 = (mask & bv & XSTATE_BIT_X87) != 0u64
+    let next_x87 = if load_x87 { xstate_load_x87(base, wide)? } else { x86_cpu.X87State.new() }
+    let next_xmm = xstate_load_vec16(base, 160u64, (mask & bv & XSTATE_BIT_SSE) != 0u64)?
+    let next_ymm = xstate_load_vec16(base, ymm_off, (mask & bv & XSTATE_BIT_YMM) != 0u64)?
+    if ctx.tso {
+        port_guest_mem.fence(.Acquire)
+    }
+
+    if (mask & XSTATE_BIT_X87) != 0u64 {
+        x87 = next_x87
+        x87.sync_top()
+    }
+    if (mask & XSTATE_BIT_SSE) != 0u64 {
+        for i in 0u64..16u64 {
+            cpu.xmm_set(i.to_u8(), next_xmm[i * 2u64], next_xmm[i * 2u64 + 1u64])
+        }
+    }
+    if (mask & XSTATE_BIT_YMM) != 0u64 {
+        for i in 0u64..16u64 {
+            cpu.ymm_hi_set(i.to_u8(), next_ymm[i * 2u64], next_ymm[i * 2u64 + 1u64])
+        }
+    }
+    if has_mxcsr {
+        cpu.set_mxcsr(new_mxcsr)
+    }
+    cpu.rip = next_ip
+    .Step
+}

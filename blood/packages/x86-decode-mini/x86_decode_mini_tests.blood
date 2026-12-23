@@ -1164,3 +1164,28 @@ test "additional sse2 variants and midstream decode_all error" {
     }
     assert err == .UnsupportedOpcode { rip: 0x3004u64, prefix: 0u8, opcode: 0xC5u8, opcode2: 0u8, has_0f: false }
 }
+
+test "phase 4b enter xlatb int1 hlt into and rdssp" {
+    let ent = check_ok("c8 40 01 02", 0x1000u64, .Enter, 2u8)
+    assert ent.len == 4u8 && ent.op(0u8).imm == 0x140u64 && ent.op(1u8).imm == 2u64 && ent.op_size_bits == 64u16
+    assert check_err("c8 40", 0x1000u64) == .Truncated { rip: 0x1000u64, need: 3u8, have: 2u8 }
+    assert check_err("c8 40 01", 0x1000u64) == .Truncated { rip: 0x1000u64, need: 4u8, have: 3u8 }
+    let xlat = check_ok("d7", 0x1000u64, .Xlatb, 0u8)
+    assert xlat.len == 1u8 && xlat.op_size_bits == 8u16
+    let i1 = check_ok("f1", 0x1000u64, .Int1, 0u8)
+    assert i1.flow == .Interrupt && i1.len == 1u8
+    let h = check_ok("f4", 0x1000u64, .Hlt, 0u8)
+    assert h.flow == .Exception && h.len == 1u8
+    let into_ins = check_ok("ce", 0x1000u64, .Into, 0u8)
+    assert into_ins.flow == .Exception && into_ins.len == 1u8
+    let r32 = check_ok("f3 0f 1e c9", 0x1000u64, .Rdsspd, 1u8)
+    assert r32.op(0u8).reg == .ECX && r32.op_size_bits == 32u16
+    let r64 = check_ok("f3 49 0f 1e ca", 0x1000u64, .Rdsspq, 1u8)
+    assert r64.op(0u8).reg == .R10 && r64.op_size_bits == 64u16
+    assert check_err("f3 0f 1e 08", 0x1000u64) is .UnsupportedOpcode { .. }
+    assert check_err("f0 c8 00 00 00", 0x1000u64) == .InvalidLock { rip: 0x1000u64 }
+    assert check_err("f0 d7", 0x1000u64) == .InvalidLock { rip: 0x1000u64 }
+    assert check_err("f0 f1", 0x1000u64) == .InvalidLock { rip: 0x1000u64 }
+    assert check_err("f0 f4", 0x1000u64) == .InvalidLock { rip: 0x1000u64 }
+    assert check_err("f0 ce", 0x1000u64) == .InvalidLock { rip: 0x1000u64 }
+}
