@@ -170,6 +170,17 @@ Key host paths and env vars:
 - **AOT block cache**: `~/Library/Caches/port-factory/aot` (`PORT_AOT_DIR`, fallback `AW2_DLL_AOT_DIR`).
 - **Primary env prefix**: use `PORT_*` for new knobs (`PORT_METALFX=0`, `PORT_D3D11=0`, `PORT_AOT_DIR`, `PORT_HEADLESS=1`, `PORT_MANIFEST`, `PORT_GAME_DIR`). Legacy `AW2_*` aliases still work where kept for compatibility.
 
+### Blood packages
+
+Blood packages use `package.blood` / `workspace.blood` manifests alongside `.blood` source files
+(the local `.blood/` compiler store and native build objects are gitignored):
+
+- Run `blood guide` for syntax and laws, `blood guide std` for typed stdlib signatures, and
+  `blood guide list` for all topics.
+- Run `blood check` and `blood test` after edits (both auto-sync disk; use `blood test` for the
+  inner loop).
+- Run `blood check`, `blood lint`, and `blood build` as the finish gate for Blood changes.
+
 ---
 
 ## Repo gotchas (save yourself an hour)
