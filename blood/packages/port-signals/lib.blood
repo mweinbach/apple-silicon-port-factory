@@ -1,0 +1,414 @@
+/// Darwin ARM64 hardware signal routing, guarded probe fixup, `ESR_ELx` to
+/// Windows `NTSTATUS` / `AccessKind` decoding, and async-signal-safe scoped
+/// fault traps (`with_fault_trap`).
+///
+/// # Reserved `port_guest_mem` Slots
+///
+/// To avoid colliding with sibling runtime packages:
+///
+/// - **Fast TLS slots (`0..31`):**
+///   - `0..3`: `win32_rt_base` (`TEB`, `CUR_CPU`, `CALL_CTX`, `LAST_ERROR`).
+///   - `4..7`: `x86_exec`.
+///   - `8..10`: `x86_eh` (`EH_CHAIN`, `ANCHOR_HEAD`, `FH4_STATE_OVERRIDE`).
+///   - **`12` (`TLS_SLOT_SIG_TRAP`):** head VA (`0` = none) of this thread's
+///     active 16-byte-aligned `GuardTrap` chain.
+///   - `16`: `metal_core`.
+/// - **Process-global atomic slots (`0..63`):**
+///   - `8..11`: `x86_exec`.
+///   - **`12` (`GLOBAL_SLOT_SIG_STATE`):** pointer (`0` = uninitialized) to the
+///     once-allocated, immutable (`PROT_READ`) `SignalState` record caching
+///     `probe_begin`, `probe_end`, and `recover_fn`.
+///   - **`13` (`GLOBAL_SLOT_SIG_LIFECYCLE`):** installation state machine
+///     (`0` = uninstalled, `1` = transitioning, `2` = installed).
+///   - `16..31`: `metal_core`.
+///
+/// # Deferred Features (Wave 4B/5)
+///
+/// Full `FEAT_LSE2` 16-byte-crossing `SIGBUS` alias emulation,
+/// `KUSER_SHARED_DATA` shadow-page instruction decoding, `PAGE_GUARD`
+/// shadow-table walking, and guest-VA bridge-trampoline redirection are
+/// intentionally out of scope here; those faults report honestly instead of
+/// faking recovery.
+namespace port_signals
+
+/// ABI contract version for `port_signals`.
+pub const ABI_VERSION: u32 = 1
+
+/// Return `ABI_VERSION` (also roots `--emit staticlib` / `--emit cdylib` builds).
+@export("aspf_portsig_abi_version")
+pub fn abi_version() -> u32 {
+    ABI_VERSION
+}
+
+// ---------------------------------------------------------------------------
+// Reserved `port_guest_mem` slot indices
+// ---------------------------------------------------------------------------
+
+/// Fast TLS slot holding the head VA (`0` = none) of this thread's active
+/// 16-byte-aligned `GuardTrap` chain.
+pub const TLS_SLOT_SIG_TRAP: u32 = 12
+
+/// Process-global atomic slot holding the VA of the immutable (`PROT_READ`)
+/// `SignalState` record (`0` = not yet initialized).
+pub const GLOBAL_SLOT_SIG_STATE: u32 = 12
+
+/// Process-global atomic slot holding the signal installation lifecycle state
+/// (`0` = uninstalled, `1` = transitioning, `2` = installed).
+pub const GLOBAL_SLOT_SIG_LIFECYCLE: u32 = 13
+
+// ---------------------------------------------------------------------------
+// Darwin POSIX signal numbers and bitmasks (sys/signal.h)
+// ---------------------------------------------------------------------------
+
+/// Illegal instruction (`SIGILL`).
+pub const SIGILL: i32 = 4
+
+/// Trace / breakpoint trap (`SIGTRAP`).
+pub const SIGTRAP: i32 = 5
+
+/// Floating-point / arithmetic exception (`SIGFPE`).
+pub const SIGFPE: i32 = 8
+
+/// Bus error (`SIGBUS`; also delivered by Darwin for `KERN_PROTECTION_FAILURE`).
+pub const SIGBUS: i32 = 10
+
+/// Segmentation violation (`SIGSEGV`).
+pub const SIGSEGV: i32 = 11
+
+/// Signal bitmask containing only `SIGILL`.
+pub const SIG_MASK_ILL: u64 = 1u64 << 4
+
+/// Signal bitmask containing only `SIGTRAP`.
+pub const SIG_MASK_TRAP: u64 = 1u64 << 5
+
+/// Signal bitmask containing only `SIGFPE`.
+pub const SIG_MASK_FPE: u64 = 1u64 << 8
+
+/// Signal bitmask containing only `SIGBUS`.
+pub const SIG_MASK_BUS: u64 = 1u64 << 10
+
+/// Signal bitmask containing only `SIGSEGV`.
+pub const SIG_MASK_SEGV: u64 = 1u64 << 11
+
+/// Signal bitmask for memory access faults (`SIGSEGV | SIGBUS`).
+/// Prefer this over `SIG_MASK_SEGV` alone on Darwin, where `PROT_NONE` reads
+/// and `PROT_READ` writes can arrive as `SIGBUS` (`KERN_PROTECTION_FAILURE`).
+pub const SIG_MASK_MEMORY: u64 = SIG_MASK_SEGV | SIG_MASK_BUS
+
+/// Signal bitmask covering all five signals managed by `install()`.
+pub const SIG_MASK_ALL: u64 =
+    SIG_MASK_ILL | SIG_MASK_TRAP | SIG_MASK_FPE | SIG_MASK_BUS | SIG_MASK_SEGV
+
+/// Default alternate signal stack size (2 MiB) when `install_altstack(0)` is called.
+pub const DEFAULT_ALTSTACK_BYTES: u64 = 2 * 1024 * 1024
+
+/// 48-bit user virtual address mask used to strip ARM64 TBI / PAC tag bits
+/// during pointer comparisons.
+pub const VA_MASK_48: u64 = 0x0000_FFFF_FFFF_FFFF
+
+/// Return the bitmask bit for POSIX signal number `sig` (`0` if out of `1..64`).
+@overflow(wrap)
+pub fn sig_mask_bit(sig: i32) -> u64 {
+    if sig <= 0i32 || sig >= 64i32 {
+        return 0u64
+    }
+    1u64 << sig.to_u64()
+}
+
+/// Return `true` iff `sig` is one of the five hardware signals managed by `install()`.
+pub fn is_managed_signal(sig: i32) -> bool {
+    (SIG_MASK_ALL & sig_mask_bit(sig)) != 0u64
+}
+
+/// Return the canonical Darwin signal name for `sig`.
+pub fn sig_name(sig: i32) -> str {
+    match sig {
+        4i32 => "SIGILL"
+        5i32 => "SIGTRAP"
+        8i32 => "SIGFPE"
+        10i32 => "SIGBUS"
+        11i32 => "SIGSEGV"
+        _ => "SIGUNKNOWN"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows exception / NTSTATUS codes (unsigned 32-bit, matching ExceptionRecord.code)
+// ---------------------------------------------------------------------------
+
+pub const EXCEPTION_GUARD_PAGE: u32 = 0x8000_0001
+pub const EXCEPTION_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002
+pub const EXCEPTION_BREAKPOINT: u32 = win32_abi_core.EXCEPTION_BREAKPOINT
+pub const EXCEPTION_SINGLE_STEP: u32 = win32_abi_core.EXCEPTION_SINGLE_STEP
+pub const EXCEPTION_UNSUCCESSFUL: u32 = 0xC000_0001
+pub const EXCEPTION_ACCESS_VIOLATION: u32 = win32_abi_core.EXCEPTION_ACCESS_VIOLATION
+pub const EXCEPTION_IN_PAGE_ERROR: u32 = 0xC000_0006
+pub const EXCEPTION_ILLEGAL_INSTRUCTION: u32 = 0xC000_001D
+pub const EXCEPTION_FLT_DENORMAL_OPERAND: u32 = 0xC000_008D
+pub const EXCEPTION_FLT_DIVIDE_BY_ZERO: u32 = 0xC000_008E
+pub const EXCEPTION_FLT_INEXACT_RESULT: u32 = 0xC000_008F
+pub const EXCEPTION_FLT_INVALID_OPERATION: u32 = 0xC000_0090
+pub const EXCEPTION_FLT_OVERFLOW: u32 = 0xC000_0091
+pub const EXCEPTION_FLT_UNDERFLOW: u32 = 0xC000_0093
+pub const EXCEPTION_INT_DIVIDE_BY_ZERO: u32 = 0xC000_0094
+pub const EXCEPTION_INT_OVERFLOW: u32 = 0xC000_0095
+pub const EXCEPTION_PRIV_INSTRUCTION: u32 = 0xC000_0096
+pub const EXCEPTION_STACK_OVERFLOW: u32 = 0xC000_00FD
+
+/// Return the canonical Windows exception-code symbol name for `code`.
+pub fn ntstatus_name(code: u32) -> str {
+    match code {
+        0x8000_0001u32 => "EXCEPTION_GUARD_PAGE"
+        0x8000_0002u32 => "EXCEPTION_DATATYPE_MISALIGNMENT"
+        0x8000_0003u32 => "EXCEPTION_BREAKPOINT"
+        0x8000_0004u32 => "EXCEPTION_SINGLE_STEP"
+        0xC000_0001u32 => "EXCEPTION_UNSUCCESSFUL"
+        0xC000_0005u32 => "EXCEPTION_ACCESS_VIOLATION"
+        0xC000_0006u32 => "EXCEPTION_IN_PAGE_ERROR"
+        0xC000_001Du32 => "EXCEPTION_ILLEGAL_INSTRUCTION"
+        0xC000_008Du32 => "EXCEPTION_FLT_DENORMAL_OPERAND"
+        0xC000_008Eu32 => "EXCEPTION_FLT_DIVIDE_BY_ZERO"
+        0xC000_008Fu32 => "EXCEPTION_FLT_INEXACT_RESULT"
+        0xC000_0090u32 => "EXCEPTION_FLT_INVALID_OPERATION"
+        0xC000_0091u32 => "EXCEPTION_FLT_OVERFLOW"
+        0xC000_0093u32 => "EXCEPTION_FLT_UNDERFLOW"
+        0xC000_0094u32 => "EXCEPTION_INT_DIVIDE_BY_ZERO"
+        0xC000_0095u32 => "EXCEPTION_INT_OVERFLOW"
+        0xC000_0096u32 => "EXCEPTION_PRIV_INSTRUCTION"
+        0xC000_00FDu32 => "EXCEPTION_STACK_OVERFLOW"
+        _ => "EXCEPTION_UNKNOWN"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core types: SignalError, AccessKind, FaultInfo, GuardOutcome<T>
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `port_signals` lifecycle and fault-trap APIs.
+@derive(Copy, Eq, Show)
+pub enum SignalError {
+    NullAddress
+    InvalidAlignment
+    InvalidArgument
+    Overflow
+    NotInstalled
+    TrapAlreadyActive
+    TrapChainTooDeep
+    LandedWithoutFault { value: u64 }
+    Mem(port_guest_mem.MemError)
+    Eh(x86_eh.EhError)
+}
+
+/// Memory access classification matching Windows `EXCEPTION_RECORD.ExceptionInformation[0]`
+/// for `EXCEPTION_ACCESS_VIOLATION` / `EXCEPTION_IN_PAGE_ERROR` (`0` = read,
+/// `1` = write, `8` = execute / DEP).
+@derive(Copy, Eq, Show)
+pub enum AccessKind {
+    Read
+    Write
+    Execute
+}
+
+/// Convert an `AccessKind` to its Windows `ExceptionInformation[0]` discriminant.
+pub fn AccessKind.to_raw(k: AccessKind) -> u64 {
+    match k {
+        .Read => 0u64
+        .Write => 1u64
+        .Execute => 8u64
+    }
+}
+
+/// Decode a Windows `ExceptionInformation[0]` discriminant into an `AccessKind`.
+pub fn AccessKind.from_raw(raw: u64) -> Option<AccessKind> {
+    match raw {
+        0u64 => .Some(.Read)
+        1u64 => .Some(.Write)
+        8u64 => .Some(.Execute)
+        _ => .None
+    }
+}
+
+/// Return the lowercase diagnostic label for an `AccessKind`.
+pub fn AccessKind.label(k: AccessKind) -> str {
+    match k {
+        .Read => "read"
+        .Write => "write"
+        .Execute => "execute"
+    }
+}
+
+/// Captured hardware-fault snapshot populated by the signal handler before
+/// unwinding to an armed `GuardTrap`.
+///
+/// `fault_addr`, `pc`, `lr`, and `sp` preserve the raw 64-bit values reported
+/// by Darwin (without stripping top-byte tag bits) so non-canonical faults
+/// remain visible in diagnostics. `access_kind` is meaningful for memory and
+/// alignment/watchpoint faults and defaults to `AccessKind.Read` otherwise.
+@derive(Copy, Eq, Show)
+pub struct FaultInfo {
+    pub sig: i32
+    pub fault_addr: u64
+    pub pc: u64
+    pub lr: u64
+    pub sp: u64
+    pub esr: u32
+    pub ntstatus: u32
+    pub access_kind: AccessKind
+}
+
+/// Return a zero-initialized `FaultInfo`.
+pub fn FaultInfo.zeroed() -> FaultInfo {
+    FaultInfo {
+        sig: 0i32
+        fault_addr: 0u64
+        pc: 0u64
+        lr: 0u64
+        sp: 0u64
+        esr: 0u32
+        ntstatus: 0u32
+        access_kind: .Read
+    }
+}
+
+/// Return `f.ntstatus` wrapped as a signed `win32_abi_core.NtStatus`.
+pub fn FaultInfo.status(f: FaultInfo) -> win32_abi_core.NtStatus {
+    win32_abi_core.NtStatus.from_u32(f.ntstatus)
+}
+
+/// Outcome of running a callback inside a scoped `with_fault_trap*` boundary.
+@derive(Copy, Eq, Show)
+pub enum GuardOutcome<T> {
+    Ok(T)
+    Faulted(FaultInfo)
+}
+
+/// Return `true` iff `outcome` completed without triggering the trap.
+pub fn GuardOutcome.is_ok<T>(outcome: GuardOutcome<T>) -> bool {
+    match outcome {
+        .Ok(_) => true
+        .Faulted(_) => false
+    }
+}
+
+/// Return `true` iff `outcome` exited via a caught fault.
+pub fn GuardOutcome.is_faulted<T>(outcome: GuardOutcome<T>) -> bool {
+    match outcome {
+        .Ok(_) => false
+        .Faulted(_) => true
+    }
+}
+
+/// Transform the `Ok` payload of `outcome`, preserving `Faulted` unchanged.
+pub fn GuardOutcome.map<T, U>(move outcome: GuardOutcome<T>, f: T -> U) -> GuardOutcome<U> {
+    match move outcome {
+        .Ok(v) => .Ok(f(v))
+        .Faulted(info) => .Faulted(info)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ExceptionRecord conversion & diagnostic formatting (outside signal context)
+// ---------------------------------------------------------------------------
+
+/// Convert a captured `FaultInfo` into a Win64 `EXCEPTION_RECORD` at `guest_rip`.
+///
+/// - For `EXCEPTION_ACCESS_VIOLATION`, `EXCEPTION_IN_PAGE_ERROR`, and
+///   `EXCEPTION_GUARD_PAGE`, populates `number_parameters = 2` with
+///   `information = [access_kind, fault_addr]` (remaining slots zeroed, since
+///   the Darwin trampoline does not forward an underlying I/O `NTSTATUS`).
+/// - For `EXCEPTION_BREAKPOINT`, `win32_abi_core.ExceptionRecord.for_guest`
+///   populates `number_parameters = 1` with `information[0] = 0`.
+/// - All other codes receive `number_parameters = 0`.
+pub fn fault_to_exception_record(
+    fault: FaultInfo,
+    guest_rip: u64,
+) -> win32_abi_core.ExceptionRecord {
+    if fault.ntstatus == EXCEPTION_ACCESS_VIOLATION
+        || fault.ntstatus == EXCEPTION_IN_PAGE_ERROR
+        || fault.ntstatus == EXCEPTION_GUARD_PAGE
+    {
+        return win32_abi_core.ExceptionRecord.for_guest(
+            fault.ntstatus,
+            guest_rip,
+            [fault.access_kind.to_raw(), fault.fault_addr],
+        )
+    }
+    win32_abi_core.ExceptionRecord.for_guest(fault.ntstatus, guest_rip, [])
+}
+
+priv fn push_hex_u32_0x(mut out: str, val: u32) {
+    std.text.push(mut out, "0x")
+    std.text.push_hex_u64(mut out, val.to_u64(), 8)
+}
+
+priv fn push_hex_u8_0x(mut out: str, val: u32) {
+    std.text.push(mut out, "0x")
+    std.text.push_hex_u64(mut out, (val & 0xFFu32).to_u64(), 2)
+}
+
+/// Format a concise, single-line diagnostic summary for `fault`.
+///
+/// **Not async-signal-safe:** allocates a `str`; call only outside the signal
+/// handler (for example after `with_fault_trap` returns `GuardOutcome.Faulted`).
+pub fn format_fault(fault: FaultInfo) -> str {
+    let esr = decode_esr(fault.esr)
+    let out: str = ""
+    std.text.push(mut out, sig_name(fault.sig))
+    std.text.push(mut out, " (")
+    std.text.push_i64(mut out, fault.sig.to_i64())
+    std.text.push(mut out, ") ")
+    std.text.push(mut out, ntstatus_name(fault.ntstatus))
+    std.text.push(mut out, " (")
+    push_hex_u32_0x(mut out, fault.ntstatus)
+    std.text.push(mut out, ") ")
+    if fault.sig == SIGSEGV
+        || fault.sig == SIGBUS
+        || (esr_matches_signal(fault.sig, fault.esr) && esr.is_memory_abort())
+    {
+        std.text.push(mut out, fault.access_kind.label())
+        std.text.push(mut out, " ")
+    }
+    std.text.push(mut out, "addr=")
+    std.text.push(mut out, win32_abi_core.format_hex_u64(fault.fault_addr))
+    std.text.push(mut out, " pc=")
+    std.text.push(mut out, win32_abi_core.format_hex_u64(fault.pc))
+    std.text.push(mut out, " lr=")
+    std.text.push(mut out, win32_abi_core.format_hex_u64(fault.lr))
+    std.text.push(mut out, " sp=")
+    std.text.push(mut out, win32_abi_core.format_hex_u64(fault.sp))
+    std.text.push(mut out, " esr=")
+    push_hex_u32_0x(mut out, fault.esr)
+    std.text.push(mut out, " (ec=")
+    push_hex_u8_0x(mut out, esr.ec)
+    std.text.push(mut out, " ")
+    std.text.push(mut out, ec_name(esr.ec))
+    std.text.push(mut out, " iss=")
+    std.text.push(mut out, win32_abi_core.format_hex_u64(esr.iss.to_u64()))
+    if esr.is_data_abort() || esr.is_instruction_abort() {
+        std.text.push(mut out, " fsc=")
+        push_hex_u8_0x(mut out, esr.fsc)
+    }
+    std.text.push(mut out, ")")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Bridge trampoline forwarding helpers (Wave 5 guest-VA dispatch hook)
+// ---------------------------------------------------------------------------
+
+/// Return the raw code address of `port_guest_mem`'s ARM64 inbound bridge trampoline.
+pub fn bridge_trampoline_addr() -> u64 needs { port_guest_mem.GuestMemSys } fails { SignalError } {
+    try {
+        port_guest_mem.bridge_trampoline_addr()?
+    } catch {
+        e => fail .Mem(e)
+    }
+}
+
+/// Register (or clear with `.None`) the dispatcher callback invoked by
+/// `port_guest_mem`'s ARM64 inbound bridge trampoline.
+pub fn set_bridge_dispatch(
+    fn_ptr: Option<std.ffi.CFn<fn(u64, std.ffi.MutPtr<port_guest_mem.CallFrame>, u64) -> ()>>,
+) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.set_bridge_dispatch(fn_ptr)
+}

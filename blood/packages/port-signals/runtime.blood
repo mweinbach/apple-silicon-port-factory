@@ -1,0 +1,649 @@
+/// Signal lifecycle, immutable handler configuration, `GuardTrap` layout,
+/// strictly async-signal-safe raw `@c_fn` handler, `sigreturn` recovery
+/// trampoline, and scoped `with_fault_trap*` wrappers.
+///
+/// # `SS_ONSTACK` Recovery Note (Darwin ARM64)
+///
+/// `port_guest_mem.aspf_sig_install` installs our trampoline with
+/// `SA_SIGINFO | SA_ONSTACK | SA_NODEFER`. Calling `aspf_asm_anchor_jump`
+/// directly from inside the signal handler would skip `_sigtramp`'s
+/// `sigreturn` syscall, leaving XNU's per-thread `SS_ONSTACK` flag permanently
+/// set (breaking subsequent altstack dispatch, causing `sigaltstack` /
+/// `install_altstack` to fail with `EPERM`, and preventing thread-exit
+/// altstack cleanup).
+///
+/// Instead, `aspf_portsig_handler` redirects the saved `ss_regs` in the signal
+/// `ucontext` to `aspf_portsig_recover(trap_addr, TRAP_LANDED_MAGIC)` with
+/// `sp` reset to the anchor's saved 16-byte-aligned stack pointer (safe even
+/// after a stack overflow or misaligned SP in the faulting body) and returns
+/// normally. `sigreturn` exits the signal frame cleanly, clears `SS_ONSTACK`,
+/// restores `uc_sigmask`, and resumes on the normal stack at
+/// `aspf_portsig_recover`, which then invokes `aspf_asm_anchor_jump`.
+namespace port_signals
+
+// ---------------------------------------------------------------------------
+// Lifecycle state-machine & C11 atomic constants (matching guest_mem.h)
+// ---------------------------------------------------------------------------
+
+priv const LIFE_UNINSTALLED: u64 = 0
+priv const LIFE_TRANSITIONING: u64 = 1
+priv const LIFE_INSTALLED: u64 = 2
+
+priv const ORD_ACQUIRE: u32 = 1
+priv const ORD_RELEASE: u32 = 2
+priv const ORD_ACQ_REL: u32 = 3
+priv const RMW_XCHG: u32 = 0
+
+/// Hard cap on `GuardTrap` chain traversal to guard against corrupt cycles.
+pub const MAX_TRAP_DEPTH: u64 = 1024
+
+/// Distinct non-zero landing value passed through `anchor_jump` on a caught fault.
+priv const TRAP_LANDED_MAGIC: u64 = 0x5053_4947_464C_5431
+
+// Darwin `__darwin_arm_thread_state64` byte offsets (verified in guest_mem.c).
+priv const SS_OFF_X0: u64 = 0x00
+priv const SS_OFF_X1: u64 = 0x08
+priv const SS_OFF_FP: u64 = 0xE8 // ss_regs[29]
+priv const SS_OFF_LR: u64 = 0xF0 // ss_regs[30]
+priv const SS_OFF_SP: u64 = 0xF8 // ss_regs[31]
+priv const SS_OFF_PC: u64 = 0x100 // ss_regs[32]
+priv const SS_OFF_CPSR: u64 = 0x108 // __cpsr (u32)
+
+/// PSTATE bits cleared when redirecting execution to `aspf_portsig_recover`:
+/// `IL` (bit 20, Illegal Execution state) and `SS` (bit 21, Software Step).
+priv const CPSR_CLEAR_MASK: u32 = 0x0030_0000
+
+// `port_guest_mem.Anchor` saved-register byte offsets (arm64_trampoline.S).
+priv const ANCHOR_OFF_LR: u64 = 0x58 // 88
+priv const ANCHOR_OFF_SP: u64 = 0x60 // 96
+
+// ---------------------------------------------------------------------------
+// Immutable once-allocated `SignalState` (pointed to by GLOBAL_SLOT_SIG_STATE)
+// ---------------------------------------------------------------------------
+
+/// Byte size of `SignalState` (32 bytes, 16-byte aligned).
+pub const SIGNAL_STATE_SIZE: u64 = 0x20
+
+priv const STATE_OFF_PROBE_BEGIN: u64 = 0x00
+priv const STATE_OFF_PROBE_END: u64 = 0x08
+priv const STATE_OFF_RECOVER_FN: u64 = 0x10
+
+/// Immutable, `PROT_READ` signal-handler configuration allocated once per
+/// process and never unmapped so in-flight handlers racing with `restore()`
+/// cannot observe freed memory.
+@repr(C)
+@align(16)
+@derive(Copy, Eq, Show)
+pub struct SignalState {
+    pub probe_begin: u64
+    pub probe_end: u64
+    pub recover_fn: u64
+    pub reserved: u64
+}
+
+// ---------------------------------------------------------------------------
+// Per-scope `GuardTrap` layout (304 bytes, 16-byte aligned)
+// ---------------------------------------------------------------------------
+
+/// Required alignment (bytes) for caller-supplied `GuardTrap` storage.
+pub const GUARD_TRAP_ALIGN: u64 = 16
+
+/// Total byte size of `GuardTrap` (`0x130` = 304 bytes, 16-byte aligned).
+pub const GUARD_TRAP_SIZE: u64 = 0x130
+
+pub const TRAP_OFF_ANCHOR: u64 = 0x000
+pub const TRAP_OFF_PREV_TRAP: u64 = 0x0D0
+pub const TRAP_OFF_SIG_MASK: u64 = 0x0D8
+pub const TRAP_OFF_ARMED: u64 = 0x0E0
+pub const TRAP_OFF_FAULT_VALID: u64 = 0x0E4
+pub const TRAP_OFF_FAULT_SIG: u64 = 0x0E8
+pub const TRAP_OFF_FAULT_ESR: u64 = 0x0EC
+pub const TRAP_OFF_FAULT_NTSTATUS: u64 = 0x0F0
+pub const TRAP_OFF_FAULT_ACCESS_KIND: u64 = 0x0F4
+pub const TRAP_OFF_FAULT_ADDR: u64 = 0x0F8
+pub const TRAP_OFF_FAULT_PC: u64 = 0x100
+pub const TRAP_OFF_FAULT_LR: u64 = 0x108
+pub const TRAP_OFF_FAULT_SP: u64 = 0x110
+priv const TRAP_OFF_BODY_FN: u64 = 0x118
+priv const TRAP_OFF_BODY_ARG: u64 = 0x120
+priv const TRAP_OFF_BODY_RESULT: u64 = 0x128
+
+/// 16-byte-aligned fault-trap frame embedding `x86_eh.AnchorNode` at offset `0`
+/// so its base VA can be passed directly to `x86_eh.anchor_enter_chained` and
+/// `port_guest_mem.anchor_jump`.
+///
+/// `armed` and `fault_valid` are 4-byte aligned so atomic operations always use
+/// the lock-free C11 `_Atomic uint32_t` path in `port_guest_mem`.
+@repr(C)
+@align(16)
+pub struct GuardTrap {
+    pub anchor: x86_eh.AnchorNode
+    pub prev_trap: u64
+    pub sig_mask: u64
+    pub armed: u32
+    pub fault_valid: u32
+    pub fault_sig: i32
+    pub fault_esr: u32
+    pub fault_ntstatus: u32
+    pub fault_access_kind: u32
+    pub fault_addr: u64
+    pub fault_pc: u64
+    pub fault_lr: u64
+    pub fault_sp: u64
+    priv body_fn: u64
+    priv body_arg: u64
+    priv body_result: u64
+}
+
+/// Return a zero-initialized `GuardTrap`.
+pub fn GuardTrap.zeroed() -> GuardTrap {
+    GuardTrap {
+        anchor: x86_eh.AnchorNode.zeroed()
+        prev_trap: 0u64
+        sig_mask: 0u64
+        armed: 0u32
+        fault_valid: 0u32
+        fault_sig: 0i32
+        fault_esr: 0u32
+        fault_ntstatus: 0u32
+        fault_access_kind: 0u32
+        fault_addr: 0u64
+        fault_pc: 0u64
+        fault_lr: 0u64
+        fault_sp: 0u64
+        body_fn: 0u64
+        body_arg: 0u64
+        body_result: 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal `@c_symbol` anchors and raw `@c_fn` callbacks
+// ---------------------------------------------------------------------------
+
+/// Symbol table anchoring `port_signals`'s internal `@c_fn` callbacks against
+/// dead-stripping (wire alongside `port_guest_mem.GuestMemSys` in `provide { ... }`,
+/// matching `x86_eh.EhCallbackSyms`).
+pub shareable extern service SignalSyms {
+    @c_symbol("aspf_portsig_handler") fn handler() -> std.ffi.CFn<fn(i32, u64, u32, std.ffi.MutPtr<u64>, std.ffi.MutPtr<u8>, std.ffi.MutPtr<u8>) -> ()>
+    @c_symbol("aspf_portsig_recover") fn recover() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("aspf_portsig_trap_thunk") fn trap_thunk() -> std.ffi.CFn<fn(u64) -> ()>
+}
+
+/// Pure predicate for Step A probe-load fixup.
+///
+/// Only `SIGSEGV` and `SIGBUS` are eligible so a debugger `SIGTRAP` or `SIGILL`
+/// inside the probe region is never disguised as a memory-read fault.
+pub fn should_probe_fixup(sig: i32, pc: u64, probe_begin: u64, probe_end: u64) -> bool {
+    if sig != SIGSEGV && sig != SIGBUS {
+        return false
+    }
+    if probe_begin == 0u64 || probe_end <= probe_begin {
+        return false
+    }
+    let clean_pc = pc & VA_MASK_48
+    clean_pc >= probe_begin && clean_pc < probe_end
+}
+
+/// Return `true` iff an unhandled `sig` with syndrome `esr` should be re-raised
+/// explicitly after `aspf_sig_restore_async`.
+///
+/// Software-raised signals (`raise` / `kill` / `pthread_kill`) carry either
+/// `esr == 0` or a non-matching prior syndrome (notably `EC_SVC64`, e.g.
+/// `0x5600_0080` from Darwin's `svc #0x80` inside `raise()`) and would
+/// otherwise resume silently on return. Matching synchronous ARM64 exceptions
+/// (including `UDF`, which sets `IL = 1`, bit 25) re-fault at the exact
+/// faulting PC on `sigreturn`, preserving original `si_addr` and registers for
+/// the prior/default handler.
+pub fn should_reraise_unhandled(sig: i32, esr: u32) -> bool {
+    !esr_matches_signal(sig, esr)
+}
+
+/// Normal-stack recovery trampoline entered via `sigreturn` after `SS_ONSTACK`
+/// has been cleared. Never returns.
+@c_fn("aspf_portsig_recover", signal_safe: true)
+priv fn portsig_recover(anchor_addr: u64, code: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.anchor_jump(anchor_addr, code)
+}
+
+/// Strictly async-signal-safe hardware signal handler.
+///
+/// Performs zero heap allocations, zero locks, zero formatting, zero `provide`
+/// blocks, and zero trapping arithmetic:
+/// - Step A: Guarded probe fixup (`pc` in `[probe_begin, probe_end)` -> `x0 = 1`, `pc = lr`).
+/// - Step B: Walk this thread's `TLS_SLOT_SIG_TRAP` chain for the innermost
+///   armed `GuardTrap` whose `sig_mask` matches `sig`, atomically disarm it,
+///   write `FaultInfo`, and redirect `ss_regs` to `aspf_portsig_recover` so
+///   `sigreturn` exits the altstack cleanly before jumping to the anchor.
+/// - Step C: Restore the previous/default disposition via `aspf_sig_restore_async`
+///   and re-raise software-generated / non-matching-ESR signals so unknown
+///   crashes are never swallowed.
+@overflow(wrap)
+@c_fn("aspf_portsig_handler", signal_safe: true)
+priv fn portsig_handler(
+    sig: i32,
+    fault_addr: u64,
+    esr: u32,
+    ss_regs: std.ffi.MutPtr<u64>,
+    _ns_regs: std.ffi.MutPtr<u8>,
+    _uctx: std.ffi.MutPtr<u8>,
+) needs { port_guest_mem.GuestMemSys } {
+    let ss_base = ss_regs.raw()
+    let state_ptr = port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_SIG_STATE)
+    if ss_base != 0u64 && state_ptr != 0u64 {
+        let probe_begin = port_guest_mem.GuestMemSys.rd_u64(state_ptr + STATE_OFF_PROBE_BEGIN)
+        let probe_end = port_guest_mem.GuestMemSys.rd_u64(state_ptr + STATE_OFF_PROBE_END)
+        let pc = port_guest_mem.GuestMemSys.rd_u64(ss_base + SS_OFF_PC)
+        let lr = port_guest_mem.GuestMemSys.rd_u64(ss_base + SS_OFF_LR)
+
+        // Step A: Guarded probe load fixup.
+        if should_probe_fixup(sig, pc, probe_begin, probe_end) {
+            port_guest_mem.GuestMemSys.wr_u64(ss_base + SS_OFF_X0, 1u64)
+            port_guest_mem.GuestMemSys.wr_u64(ss_base + SS_OFF_PC, lr)
+            return
+        }
+
+        // Step B: Armed per-thread GuardTrap lookup & sigreturn redirect.
+        let recover_fn = port_guest_mem.GuestMemSys.rd_u64(state_ptr + STATE_OFF_RECOVER_FN)
+        let sig_bit = sig_mask_bit(sig)
+        if recover_fn != 0u64 && sig_bit != 0u64 {
+            let cur = port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_SIG_TRAP)
+            let depth: u64 = 0u64
+            let matched: u64 = 0u64
+            while cur != 0u64 && (cur & 15u64) == 0u64 && depth < MAX_TRAP_DEPTH {
+                let next = port_guest_mem.GuestMemSys.rd_u64(cur + TRAP_OFF_PREV_TRAP)
+                let mask = port_guest_mem.GuestMemSys.rd_u64(cur + TRAP_OFF_SIG_MASK)
+                if (mask & sig_bit) != 0u64 {
+                    let was_armed = port_guest_mem.GuestMemSys.atomic_rmw_u32(
+                        cur + TRAP_OFF_ARMED,
+                        RMW_XCHG,
+                        0u32,
+                        ORD_ACQ_REL,
+                    )
+                    if was_armed == 1u32 {
+                        matched = cur
+                        break
+                    }
+                }
+                cur = next
+                depth += 1u64
+            }
+            if matched != 0u64 {
+                let anchor_lr = port_guest_mem.GuestMemSys.rd_u64(matched + ANCHOR_OFF_LR)
+                let anchor_sp = port_guest_mem.GuestMemSys.rd_u64(matched + ANCHOR_OFF_SP)
+                if anchor_lr != 0u64 && anchor_sp != 0u64 && (anchor_sp & 15u64) == 0u64 {
+                    // Fail closed if anything faults inside the recovery trampoline;
+                    // `with_fault_trap_impl` restores `prev_trap` upon landing.
+                    port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_SIG_TRAP, 0u64)
+
+                    let sp = port_guest_mem.GuestMemSys.rd_u64(ss_base + SS_OFF_SP)
+                    let packed = classify_fault_packed(sig, fault_addr, pc, esr)
+                    let nt = (packed & 0xFFFF_FFFFu64).to_u32()
+                    let kind_raw = (packed >> 32u64).to_u32()
+
+                    port_guest_mem.GuestMemSys.wr_u32(matched + TRAP_OFF_FAULT_SIG, sig.to_u32())
+                    port_guest_mem.GuestMemSys.wr_u32(matched + TRAP_OFF_FAULT_ESR, esr)
+                    port_guest_mem.GuestMemSys.wr_u32(matched + TRAP_OFF_FAULT_NTSTATUS, nt)
+                    port_guest_mem.GuestMemSys.wr_u32(matched + TRAP_OFF_FAULT_ACCESS_KIND, kind_raw)
+                    port_guest_mem.GuestMemSys.wr_u64(matched + TRAP_OFF_FAULT_ADDR, fault_addr)
+                    port_guest_mem.GuestMemSys.wr_u64(matched + TRAP_OFF_FAULT_PC, pc)
+                    port_guest_mem.GuestMemSys.wr_u64(matched + TRAP_OFF_FAULT_LR, lr)
+                    port_guest_mem.GuestMemSys.wr_u64(matched + TRAP_OFF_FAULT_SP, sp)
+                    port_guest_mem.GuestMemSys.atomic_store_u32(
+                        matched + TRAP_OFF_FAULT_VALID,
+                        1u32,
+                        ORD_RELEASE,
+                    )
+
+                    port_guest_mem.GuestMemSys.wr_u64(ss_base + SS_OFF_X0, matched)
+                    port_guest_mem.GuestMemSys.wr_u64(ss_base + SS_OFF_X1, TRAP_LANDED_MAGIC)
+                    port_guest_mem.GuestMemSys.wr_u64(ss_base + SS_OFF_FP, 0u64)
+                    port_guest_mem.GuestMemSys.wr_u64(ss_base + SS_OFF_LR, 0u64)
+                    port_guest_mem.GuestMemSys.wr_u64(ss_base + SS_OFF_SP, anchor_sp)
+                    port_guest_mem.GuestMemSys.wr_u64(ss_base + SS_OFF_PC, recover_fn)
+                    let cpsr = port_guest_mem.GuestMemSys.rd_u32(ss_base + SS_OFF_CPSR)
+                    if (cpsr & CPSR_CLEAR_MASK) != 0u32 {
+                        port_guest_mem.GuestMemSys.wr_u32(
+                            ss_base + SS_OFF_CPSR,
+                            cpsr & (0xFFFF_FFFFu32 ^ CPSR_CLEAR_MASK),
+                        )
+                    }
+                    return
+                }
+            }
+        }
+    }
+
+    // Step C: Unhandled signal — restore prior/default action and never swallow.
+    port_guest_mem.GuestMemSys.sig_restore_async(sig)
+    if should_reraise_unhandled(sig, esr) {
+        let _ = port_guest_mem.GuestMemSys.sig_raise(sig)
+    }
+}
+
+/// Internal body wrapper executed inside `anchor_enter_chained` so `GuardTrap`
+/// is armed strictly after all callee-saved anchor registers are stored and
+/// disarmed strictly before returning out of the anchor frame.
+@c_fn("aspf_portsig_trap_thunk")
+priv fn portsig_trap_thunk(trap_addr: u64) needs { port_guest_mem.GuestMemSys } {
+    let body_fn = port_guest_mem.GuestMemSys.rd_u64(trap_addr + TRAP_OFF_BODY_FN)
+    let body_arg = port_guest_mem.GuestMemSys.rd_u64(trap_addr + TRAP_OFF_BODY_ARG)
+    let prev_trap = port_guest_mem.GuestMemSys.rd_u64(trap_addr + TRAP_OFF_PREV_TRAP)
+    let cf = port_guest_mem.CallFrame.zero()
+    cf.gpr[0] = body_arg
+    port_guest_mem.GuestMemSys.atomic_store_u32(trap_addr + TRAP_OFF_ARMED, 1u32, ORD_RELEASE)
+    port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_SIG_TRAP, trap_addr)
+    port_guest_mem.GuestMemSys.call_plain(body_fn, mut cf, 0i32)
+    port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_SIG_TRAP, prev_trap)
+    port_guest_mem.GuestMemSys.atomic_store_u32(trap_addr + TRAP_OFF_ARMED, 0u32, ORD_RELEASE)
+    port_guest_mem.GuestMemSys.wr_u64(trap_addr + TRAP_OFF_BODY_RESULT, cf.gpr[0])
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle API: install_altstack, install, restore, is_installed
+// ---------------------------------------------------------------------------
+
+priv fn prime_thread_tls() needs { port_guest_mem.GuestMemSys } {
+    // Materialize the calling thread's `_Thread_local` `g_tls_fast` TLV segment
+    // outside signal context so a first fault never calls into `_tlv_allocate`.
+    let _ = port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_SIG_TRAP)
+}
+
+priv fn ensure_signal_state() -> u64 needs { port_guest_mem.GuestMemSys, SignalSyms } fails { SignalError } {
+    let existing = port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_SIG_STATE)
+    if existing != 0u64 {
+        return existing
+    }
+    let bounds = port_guest_mem.probe_bounds()
+    let recover_fn = SignalSyms.recover().raw()
+    let ps = port_guest_mem.page_size()
+    let page = try {
+        port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail .Mem(e)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(page + STATE_OFF_PROBE_BEGIN, bounds.begin & VA_MASK_48)
+    port_guest_mem.GuestMemSys.wr_u64(page + STATE_OFF_PROBE_END, bounds.end & VA_MASK_48)
+    port_guest_mem.GuestMemSys.wr_u64(page + STATE_OFF_RECOVER_FN, recover_fn)
+    try {
+        port_guest_mem.vm_protect(page, ps, port_guest_mem.PROT_READ)?
+    } catch {
+        e => {
+            // Best-effort release of the unpublished page; preserve `vm_protect`'s error.
+            let _ = port_guest_mem.GuestMemSys.vm_free(page, ps)
+            fail .Mem(e)
+        }
+    }
+    let expected: u64 = 0u64
+    let won = port_guest_mem.GuestMemSys.global_cas(GLOBAL_SLOT_SIG_STATE, mut expected, page)
+    if won != 0i32 {
+        return page
+    }
+    // Another thread published `SignalState` first; release our redundant page.
+    let _ = port_guest_mem.GuestMemSys.vm_free(page, ps)
+    expected
+}
+
+/// Install (or grow/verify) the calling thread's alternate signal stack via
+/// `port_guest_mem.thr_install_altstack` (`0` selects `DEFAULT_ALTSTACK_BYTES`,
+/// 2 MiB) and eagerly materialize this thread's fast TLS slot storage.
+pub fn install_altstack(bytes: u64) needs { port_guest_mem.GuestMemSys } fails { SignalError } {
+    prime_thread_tls()
+    try {
+        port_guest_mem.thr_install_altstack(bytes)?
+    } catch {
+        e => fail .Mem(e)
+    }
+}
+
+/// Install the `port_signals` handler for `SIGSEGV`, `SIGBUS`, `SIGILL`,
+/// `SIGFPE`, and `SIGTRAP`.
+///
+/// Idempotent and synchronized across concurrent callers via
+/// `GLOBAL_SLOT_SIG_LIFECYCLE`. Publishes the immutable `SignalState`
+/// (`probe_begin`, `probe_end`, `recover_fn`) into `GLOBAL_SLOT_SIG_STATE`
+/// before calling `aspf_sig_install`. Also primes the calling thread's fast TLS
+/// slot; worker threads should call `install_altstack(0)` before executing
+/// faulting code.
+pub fn install() needs { port_guest_mem.GuestMemSys, SignalSyms } fails { SignalError } {
+    prime_thread_tls()
+    while true {
+        let expected: u64 = LIFE_UNINSTALLED
+        if port_guest_mem.GuestMemSys.global_cas(
+            GLOBAL_SLOT_SIG_LIFECYCLE,
+            mut expected,
+            LIFE_TRANSITIONING,
+        ) != 0i32 {
+            break
+        }
+        if expected == LIFE_INSTALLED {
+            return
+        }
+    }
+    try {
+        let _ = ensure_signal_state()?
+    } catch {
+        e => {
+            port_guest_mem.GuestMemSys.global_store(GLOBAL_SLOT_SIG_LIFECYCLE, LIFE_UNINSTALLED)
+            fail e
+        }
+    }
+    let handler_fn = SignalSyms.handler()
+    try {
+        port_guest_mem.sig_install(.Some(handler_fn))?
+    } catch {
+        e => {
+            port_guest_mem.GuestMemSys.global_store(GLOBAL_SLOT_SIG_LIFECYCLE, LIFE_UNINSTALLED)
+            fail .Mem(e)
+        }
+    }
+    port_guest_mem.GuestMemSys.global_store(GLOBAL_SLOT_SIG_LIFECYCLE, LIFE_INSTALLED)
+}
+
+/// Restore the previously saved (or default) handlers for all five managed
+/// signals. Idempotent and synchronized across concurrent callers.
+pub fn restore() needs { port_guest_mem.GuestMemSys } fails { SignalError } {
+    while true {
+        let expected: u64 = LIFE_INSTALLED
+        if port_guest_mem.GuestMemSys.global_cas(
+            GLOBAL_SLOT_SIG_LIFECYCLE,
+            mut expected,
+            LIFE_TRANSITIONING,
+        ) != 0i32 {
+            break
+        }
+        if expected == LIFE_UNINSTALLED {
+            return
+        }
+    }
+    try {
+        port_guest_mem.sig_install(.None)?
+    } catch {
+        e => {
+            port_guest_mem.GuestMemSys.global_store(GLOBAL_SLOT_SIG_LIFECYCLE, LIFE_INSTALLED)
+            fail .Mem(e)
+        }
+    }
+    port_guest_mem.GuestMemSys.global_store(GLOBAL_SLOT_SIG_LIFECYCLE, LIFE_UNINSTALLED)
+}
+
+/// Return `true` iff the `port_signals` handler is currently installed.
+pub fn is_installed() -> bool needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_SIG_LIFECYCLE) == LIFE_INSTALLED
+}
+
+/// Return the cached guarded-probe bounds stored in `GLOBAL_SLOT_SIG_STATE`,
+/// or `.None` before the first `install()`.
+pub fn cached_probe_bounds() -> Option<port_guest_mem.ProbeBounds> needs { port_guest_mem.GuestMemSys } {
+    let state_ptr = port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_SIG_STATE)
+    if state_ptr == 0u64 {
+        return .None
+    }
+    .Some(port_guest_mem.ProbeBounds {
+        begin: port_guest_mem.GuestMemSys.rd_u64(state_ptr + STATE_OFF_PROBE_BEGIN)
+        end: port_guest_mem.GuestMemSys.rd_u64(state_ptr + STATE_OFF_PROBE_END)
+    })
+}
+
+/// Return the calling thread's active `GuardTrap` head VA (`0` = none).
+pub fn active_trap_head() -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_SIG_TRAP)
+}
+
+/// Count the active `GuardTrap` entries on the calling thread (capped at `MAX_TRAP_DEPTH`).
+pub fn active_trap_depth() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let n: u64 = 0u64
+    let cur = active_trap_head()
+    while cur != 0u64 && (cur & 15u64) == 0u64 && n < MAX_TRAP_DEPTH {
+        n += 1u64
+        cur = port_guest_mem.GuestMemSys.rd_u64(cur + TRAP_OFF_PREV_TRAP)
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Scoped fault-trap entry points
+// ---------------------------------------------------------------------------
+
+priv fn validate_trap_addr(trap_addr: u64) fails { SignalError } {
+    if trap_addr == 0u64 {
+        fail .NullAddress
+    }
+    if (trap_addr & (GUARD_TRAP_ALIGN - 1u64)) != 0u64 {
+        fail .InvalidAlignment
+    }
+    try {
+        let _ = std.u64.checked_add(trap_addr, GUARD_TRAP_SIZE)?
+    } catch {
+        std.Overflow { .. } => fail .Overflow
+    }
+}
+
+priv fn check_trap_not_active(trap_addr: u64, head: u64) needs { port_guest_mem.GuestMemSys } fails { SignalError } {
+    let cur = head
+    let depth: u64 = 0u64
+    while cur != 0u64 {
+        if cur == trap_addr {
+            fail .TrapAlreadyActive
+        }
+        if depth >= MAX_TRAP_DEPTH {
+            fail .TrapChainTooDeep
+        }
+        if (cur & 15u64) != 0u64 {
+            fail .InvalidAlignment
+        }
+        cur = port_guest_mem.GuestMemSys.rd_u64(cur + TRAP_OFF_PREV_TRAP)
+        depth += 1u64
+    }
+}
+
+priv fn read_fault_info(trap_addr: u64) -> FaultInfo needs { port_guest_mem.GuestMemSys } {
+    let sig = port_guest_mem.GuestMemSys.rd_u32(trap_addr + TRAP_OFF_FAULT_SIG).cast_signed()
+    let esr = port_guest_mem.GuestMemSys.rd_u32(trap_addr + TRAP_OFF_FAULT_ESR)
+    let ntstatus = port_guest_mem.GuestMemSys.rd_u32(trap_addr + TRAP_OFF_FAULT_NTSTATUS)
+    let kind_raw = port_guest_mem.GuestMemSys.rd_u32(trap_addr + TRAP_OFF_FAULT_ACCESS_KIND).to_u64()
+    let fault_addr = port_guest_mem.GuestMemSys.rd_u64(trap_addr + TRAP_OFF_FAULT_ADDR)
+    let pc = port_guest_mem.GuestMemSys.rd_u64(trap_addr + TRAP_OFF_FAULT_PC)
+    let lr = port_guest_mem.GuestMemSys.rd_u64(trap_addr + TRAP_OFF_FAULT_LR)
+    let sp = port_guest_mem.GuestMemSys.rd_u64(trap_addr + TRAP_OFF_FAULT_SP)
+    FaultInfo {
+        sig
+        fault_addr
+        pc
+        lr
+        sp
+        esr
+        ntstatus
+        access_kind: AccessKind.from_raw(kind_raw) ?? .Read
+    }
+}
+
+priv fn with_fault_trap_raw(
+    trap_addr: u64,
+    mask: u64,
+    body_raw: u64,
+    arg: u64,
+) -> GuardOutcome<u64> needs { port_guest_mem.GuestMemSys, SignalSyms } fails { SignalError } {
+    validate_trap_addr(trap_addr)?
+    if body_raw == 0u64 {
+        fail .InvalidArgument
+    }
+    if mask != 0u64 && !is_installed() {
+        fail .NotInstalled
+    }
+    let prev_trap = port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_SIG_TRAP)
+    check_trap_not_active(trap_addr, prev_trap)?
+
+    port_guest_mem.GuestMemSys.zero(trap_addr, GUARD_TRAP_SIZE)
+    port_guest_mem.GuestMemSys.wr_u64(trap_addr + TRAP_OFF_PREV_TRAP, prev_trap)
+    port_guest_mem.GuestMemSys.wr_u64(trap_addr + TRAP_OFF_SIG_MASK, mask)
+    port_guest_mem.GuestMemSys.wr_u64(trap_addr + TRAP_OFF_BODY_FN, body_raw)
+    port_guest_mem.GuestMemSys.wr_u64(trap_addr + TRAP_OFF_BODY_ARG, arg)
+
+    let thunk = SignalSyms.trap_thunk()
+    let landed = try {
+        x86_eh.anchor_enter_chained(trap_addr, thunk, trap_addr)?
+    } catch {
+        e => {
+            port_guest_mem.GuestMemSys.atomic_store_u32(trap_addr + TRAP_OFF_ARMED, 0u32, ORD_RELEASE)
+            port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_SIG_TRAP, prev_trap)
+            fail .Eh(e)
+        }
+    }
+
+    // Always restore `TLS_SLOT_SIG_TRAP` and clear `armed` on exit (both normal
+    // return and caught-fault landing, where the handler set slot 12 to 0).
+    port_guest_mem.GuestMemSys.atomic_store_u32(trap_addr + TRAP_OFF_ARMED, 0u32, ORD_RELEASE)
+    port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_SIG_TRAP, prev_trap)
+
+    if landed == 0u64 {
+        return .Ok(port_guest_mem.GuestMemSys.rd_u64(trap_addr + TRAP_OFF_BODY_RESULT))
+    }
+    let valid = port_guest_mem.GuestMemSys.atomic_load_u32(trap_addr + TRAP_OFF_FAULT_VALID, ORD_ACQUIRE)
+    if valid != 1u32 || landed != TRAP_LANDED_MAGIC {
+        fail .LandedWithoutFault { value: landed }
+    }
+    .Faulted(read_fault_info(trap_addr))
+}
+
+/// Execute `body(arg)` under an armed `GuardTrap` backed by caller-supplied
+/// 16-byte-aligned storage (`GUARD_TRAP_SIZE` bytes) at `trap_addr`.
+///
+/// Supports arbitrary nesting (each trap saves and restores `TLS_SLOT_SIG_TRAP`;
+/// signals not in the inner `mask` automatically search enclosing armed traps).
+/// Fails with `SignalError.NotInstalled` when `mask != 0` and `install()` is
+/// not currently active, and `SignalError.TrapAlreadyActive` if `trap_addr` is
+/// already linked on this thread's active chain.
+pub fn with_fault_trap(
+    trap_addr: u64,
+    mask: u64,
+    body: std.ffi.CFn<fn(u64) -> ()>,
+    arg: u64,
+) -> GuardOutcome<()> needs { port_guest_mem.GuestMemSys, SignalSyms } fails { SignalError } {
+    match with_fault_trap_raw(trap_addr, mask, body.raw(), arg)? {
+        .Ok(_) => .Ok(())
+        .Faulted(info) => .Faulted(info)
+    }
+}
+
+/// Variant of `with_fault_trap` for `@c_fn` callbacks returning a `u64` value.
+pub fn with_fault_trap_u64(
+    trap_addr: u64,
+    mask: u64,
+    body: std.ffi.CFn<fn(u64) -> u64>,
+    arg: u64,
+) -> GuardOutcome<u64> needs { port_guest_mem.GuestMemSys, SignalSyms } fails { SignalError } {
+    with_fault_trap_raw(trap_addr, mask, body.raw(), arg)?
+}
+
+/// Variant of `with_fault_trap_u64` that maps a non-faulting `u64` return value
+/// through `on_ok` outside the armed trap scope.
+pub fn with_fault_trap_map<T>(
+    trap_addr: u64,
+    mask: u64,
+    body: std.ffi.CFn<fn(u64) -> u64>,
+    arg: u64,
+    on_ok: u64 -> T,
+) -> GuardOutcome<T> needs { port_guest_mem.GuestMemSys, SignalSyms } fails { SignalError } {
+    with_fault_trap_raw(trap_addr, mask, body.raw(), arg)?.map(on_ok)
+}

@@ -1,0 +1,676 @@
+namespace port_signals
+
+priv fn assert_sig_err<T>(
+    res: Result<T, SignalError>,
+    expected: SignalError,
+) needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `@c_fn` callbacks for live signal-trap tests
+// ---------------------------------------------------------------------------
+
+// `arg`: raw address to write sentinel + return `arg ^ 0x55`.
+@c_fn("aspf_portsig_test_ok_u64")
+priv fn test_ok_u64(arg: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(arg, 0xCAFE_BABE_1234_5678u64)
+    0x1234_5678u64
+}
+
+// `arg`: raw address to read (triggers SIGBUS/SIGSEGV on PROT_NONE or unmapped).
+@c_fn("aspf_portsig_test_fault_read")
+priv fn test_fault_read(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    let v = port_guest_mem.GuestMemSys.rd_u64(addr)
+    let _ = std.u64.black_box(v)
+}
+
+// `arg`: raw address to write (triggers SIGBUS/SIGSEGV with WnR=1 on PROT_READ).
+@c_fn("aspf_portsig_test_fault_write")
+priv fn test_fault_write(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(addr, 0xDEAD_BEEFu64)
+}
+
+// `arg`: raw non-executable address to jump to (triggers instruction abort, AccessKind.Execute).
+@c_fn("aspf_portsig_test_fault_exec")
+priv fn test_fault_exec(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    let cf = port_guest_mem.CallFrame.zero()
+    port_guest_mem.GuestMemSys.call_plain(addr, mut cf, 0i32)
+}
+
+// `arg`: pointer to `[inner_trap, outer_trap, target_addr, inner_mask, out_status, out_addr, inner_eh, fault_outer_after]`.
+// Runs an inner trap (mask = inner_mask) that reads `target_addr`, records
+// whether the inner trap caught it, and optionally triggers an outer write
+// fault afterwards (proving the outer trap remains intact and armed).
+@c_fn("aspf_portsig_test_nested_outer")
+priv fn test_nested_outer(ctx: u64) needs { port_guest_mem.GuestMemSys, SignalSyms, TestSigSyms } {
+    let inner_trap = port_guest_mem.GuestMemSys.rd_u64(ctx + 0u64)
+    let target_addr = port_guest_mem.GuestMemSys.rd_u64(ctx + 16u64)
+    let inner_mask = port_guest_mem.GuestMemSys.rd_u64(ctx + 24u64)
+    let inner_eh = port_guest_mem.GuestMemSys.rd_u64(ctx + 48u64)
+    let fault_outer_after = port_guest_mem.GuestMemSys.rd_u64(ctx + 56u64)
+
+    if inner_eh != 0u64 {
+        let .Ok(_) = try x86_eh.eh_push(inner_eh) else {
+            port_guest_mem.GuestMemSys.wr_u64(ctx + 32u64, 99u64)
+            return
+        }
+    }
+
+    let .Ok(outcome) = try with_fault_trap(inner_trap, inner_mask, TestSigSyms.fault_read(), target_addr) else {
+        port_guest_mem.GuestMemSys.wr_u64(ctx + 32u64, 98u64)
+        return
+    }
+    match outcome {
+        .Ok(_) => port_guest_mem.GuestMemSys.wr_u64(ctx + 32u64, 1u64)
+        .Faulted(info) => {
+            port_guest_mem.GuestMemSys.wr_u64(ctx + 32u64, 2u64)
+            port_guest_mem.GuestMemSys.wr_u64(ctx + 40u64, info.fault_addr)
+            port_guest_mem.GuestMemSys.wr_u64(ctx + 64u64, info.access_kind.to_raw())
+            port_guest_mem.GuestMemSys.wr_u64(ctx + 72u64, active_trap_head())
+            port_guest_mem.GuestMemSys.wr_u64(ctx + 80u64, active_trap_depth())
+        }
+    }
+
+    if fault_outer_after != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u64(fault_outer_after, 0x5555u64)
+    }
+}
+
+// `arg`: pointer to `[same_trap, out_code]` — attempts illegal reuse of active trap.
+@c_fn("aspf_portsig_test_reuse_trap")
+priv fn test_reuse_trap(ctx: u64) needs { port_guest_mem.GuestMemSys, SignalSyms, TestSigSyms } {
+    let same_trap = port_guest_mem.GuestMemSys.rd_u64(ctx)
+    let res = try with_fault_trap(same_trap, SIG_MASK_MEMORY, TestSigSyms.fault_read(), 0x1000u64)
+    match res {
+        .Ok(_) => port_guest_mem.GuestMemSys.wr_u64(ctx + 8u64, 1u64)
+        .Err(.TrapAlreadyActive) => port_guest_mem.GuestMemSys.wr_u64(ctx + 8u64, 2u64)
+        .Err(_) => port_guest_mem.GuestMemSys.wr_u64(ctx + 8u64, 3u64)
+    }
+}
+
+// `arg`: raw `trap_addr` — jumps directly to anchor without a fault (must return LandedWithoutFault).
+@c_fn("aspf_portsig_test_spurious_jump")
+priv fn test_spurious_jump(trap_addr: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.anchor_jump(trap_addr, 77u64)
+}
+
+// `arg`: pointer to `[trap_addr, none_addr, out_status, out_addr, out_nt, out_alt_ok]`.
+// Runs on a freshly spawned OS thread to confirm altstack setup, fault trapping,
+// `SS_ONSTACK` clearing, and clean pthread exit destructor teardown.
+@c_fn("aspf_portsig_test_worker")
+priv fn test_worker(ctx: u64) needs { port_guest_mem.GuestMemSys, SignalSyms, TestSigSyms } {
+    let trap_addr = port_guest_mem.GuestMemSys.rd_u64(ctx + 0u64)
+    let none_addr = port_guest_mem.GuestMemSys.rd_u64(ctx + 8u64)
+    let .Ok(_) = try install_altstack(0u64) else {
+        port_guest_mem.GuestMemSys.wr_u64(ctx + 16u64, 10u64)
+        return
+    }
+    let .Ok(out) = try with_fault_trap(trap_addr, SIG_MASK_MEMORY, TestSigSyms.fault_read(), none_addr) else {
+        port_guest_mem.GuestMemSys.wr_u64(ctx + 16u64, 11u64)
+        return
+    }
+    match out {
+        .Ok(_) => port_guest_mem.GuestMemSys.wr_u64(ctx + 16u64, 12u64)
+        .Faulted(info) => {
+            port_guest_mem.GuestMemSys.wr_u64(ctx + 24u64, info.fault_addr)
+            port_guest_mem.GuestMemSys.wr_u64(ctx + 32u64, info.ntstatus.to_u64())
+            // If SS_ONSTACK were stuck set, install_altstack would fail with EPERM.
+            let .Ok(_) = try install_altstack(0u64) else {
+                port_guest_mem.GuestMemSys.wr_u64(ctx + 40u64, 0u64)
+                port_guest_mem.GuestMemSys.wr_u64(ctx + 16u64, 13u64)
+                return
+            }
+            port_guest_mem.GuestMemSys.wr_u64(ctx + 40u64, 1u64)
+            port_guest_mem.GuestMemSys.wr_u64(ctx + 16u64, 1u64)
+        }
+    }
+}
+
+// `arg`: pointer to `[eh_rec, target_addr]` — pushes an EH record then faults.
+@c_fn("aspf_portsig_test_push_eh_and_fault")
+priv fn test_push_eh_and_fault(ctx: u64) needs { port_guest_mem.GuestMemSys } {
+    let eh_rec = port_guest_mem.GuestMemSys.rd_u64(ctx)
+    let target = port_guest_mem.GuestMemSys.rd_u64(ctx + 8u64)
+    let .Ok(_) = try x86_eh.eh_push(eh_rec) else { return }
+    let v = port_guest_mem.GuestMemSys.rd_u64(target)
+    let _ = std.u64.black_box(v)
+}
+
+// `arg`: signal number to raise via `port_guest_mem.sig_raise`.
+@c_fn("aspf_portsig_test_raise_sig")
+priv fn test_raise_sig(sig: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = port_guest_mem.GuestMemSys.sig_raise(sig.to_i32())
+}
+
+priv shareable extern service TestSigSyms {
+    @c_symbol("aspf_portsig_test_ok_u64") fn ok_u64() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("aspf_portsig_test_fault_read") fn fault_read() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_portsig_test_fault_write") fn fault_write() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_portsig_test_fault_exec") fn fault_exec() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_portsig_test_nested_outer") fn nested_outer() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_portsig_test_reuse_trap") fn reuse_trap() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_portsig_test_spurious_jump") fn spurious_jump() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_portsig_test_worker") fn worker() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_portsig_test_push_eh_and_fault") fn push_eh_and_fault() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_portsig_test_raise_sig") fn raise_sig() -> std.ffi.CFn<fn(u64) -> ()>
+}
+
+// ---------------------------------------------------------------------------
+// 1. Pure unit tests: constants, layouts, masks, ESR decoding, NTSTATUS, fmt
+// ---------------------------------------------------------------------------
+
+test "abi version slot reservations constants and struct layouts" {
+    assert ABI_VERSION == 1u32
+    assert abi_version() == 1u32
+
+    assert TLS_SLOT_SIG_TRAP == 12u32
+    assert TLS_SLOT_SIG_TRAP < port_guest_mem.TLS_FAST_SLOTS
+    assert GLOBAL_SLOT_SIG_STATE == 12u32
+    assert GLOBAL_SLOT_SIG_LIFECYCLE == 13u32
+    assert GLOBAL_SLOT_SIG_LIFECYCLE < port_guest_mem.GLOBAL_SLOTS
+
+    assert SIGILL == port_guest_mem.SIG_ILL
+    assert SIGTRAP == port_guest_mem.SIG_TRAP
+    assert SIGFPE == port_guest_mem.SIG_FPE
+    assert SIGBUS == port_guest_mem.SIG_BUS
+    assert SIGSEGV == port_guest_mem.SIG_SEGV
+
+    assert EXCEPTION_GUARD_PAGE == win32_abi_core.ntstatus_to_code(win32_abi_core.STATUS_GUARD_PAGE_VIOLATION)
+    assert EXCEPTION_DATATYPE_MISALIGNMENT == win32_abi_core.ntstatus_to_code(win32_abi_core.STATUS_DATATYPE_MISALIGNMENT)
+    assert EXCEPTION_BREAKPOINT == win32_abi_core.ntstatus_to_code(win32_abi_core.STATUS_BREAKPOINT)
+    assert EXCEPTION_SINGLE_STEP == win32_abi_core.ntstatus_to_code(win32_abi_core.STATUS_SINGLE_STEP)
+    assert EXCEPTION_UNSUCCESSFUL == win32_abi_core.ntstatus_to_code(win32_abi_core.STATUS_UNSUCCESSFUL)
+    assert EXCEPTION_ACCESS_VIOLATION == win32_abi_core.ntstatus_to_code(win32_abi_core.STATUS_ACCESS_VIOLATION)
+    assert EXCEPTION_ILLEGAL_INSTRUCTION == win32_abi_core.ntstatus_to_code(win32_abi_core.STATUS_ILLEGAL_INSTRUCTION)
+    assert EXCEPTION_FLT_DIVIDE_BY_ZERO == win32_abi_core.ntstatus_to_code(win32_abi_core.STATUS_FLOAT_DIVIDE_BY_ZERO)
+    assert EXCEPTION_FLT_INVALID_OPERATION == win32_abi_core.ntstatus_to_code(win32_abi_core.STATUS_FLOAT_INVALID_OPERATION)
+    assert EXCEPTION_INT_DIVIDE_BY_ZERO == win32_abi_core.ntstatus_to_code(win32_abi_core.STATUS_INTEGER_DIVIDE_BY_ZERO)
+    assert EXCEPTION_INT_OVERFLOW == win32_abi_core.ntstatus_to_code(win32_abi_core.STATUS_INTEGER_OVERFLOW)
+    assert EXCEPTION_PRIV_INSTRUCTION == win32_abi_core.ntstatus_to_code(win32_abi_core.STATUS_PRIVILEGED_INSTRUCTION)
+    assert EXCEPTION_STACK_OVERFLOW == win32_abi_core.ntstatus_to_code(win32_abi_core.STATUS_STACK_OVERFLOW)
+
+    assert std.mem.size_of<SignalState>() == SIGNAL_STATE_SIZE
+    assert std.mem.align_of<SignalState>() == 16
+    assert std.mem.size_of<GuardTrap>() == GUARD_TRAP_SIZE
+    assert std.mem.align_of<GuardTrap>() == 16
+    assert x86_eh.ANCHOR_NODE_SIZE == TRAP_OFF_PREV_TRAP
+
+    let z = GuardTrap.zeroed()
+    assert z.armed == 0u32 && z.fault_valid == 0u32 && z.prev_trap == 0u64
+
+    assert sig_mask_bit(0i32) == 0u64
+    assert sig_mask_bit(-1i32) == 0u64
+    assert sig_mask_bit(64i32) == 0u64
+    assert sig_mask_bit(SIGSEGV) == SIG_MASK_SEGV
+    assert sig_mask_bit(SIGBUS) == SIG_MASK_BUS
+    assert is_managed_signal(SIGSEGV) && is_managed_signal(SIGBUS)
+    assert is_managed_signal(SIGILL) && is_managed_signal(SIGFPE) && is_managed_signal(SIGTRAP)
+    assert !is_managed_signal(1i32) && !is_managed_signal(30i32) && !is_managed_signal(0i32)
+
+    assert AccessKind.Read.to_raw() == 0u64
+    assert AccessKind.Write.to_raw() == 1u64
+    assert AccessKind.Execute.to_raw() == 8u64
+    assert AccessKind.from_raw(0u64) == .Some(.Read)
+    assert AccessKind.from_raw(1u64) == .Some(.Write)
+    assert AccessKind.from_raw(8u64) == .Some(.Execute)
+    assert AccessKind.from_raw(2u64) == .None
+}
+
+test "arm64 esr decoding and ntstatus classification" {
+    // Data Abort EL0, level-3 translation fault (DFSC=0x07), read (WnR=0), IL=1
+    let dabt_rd: u32 = (EC_DABT_LOW << 26u32) | ESR_IL_BIT | 0x07u32
+    let d1 = decode_esr(dabt_rd)
+    assert d1.ec == EC_DABT_LOW && d1.il && d1.fsc == 0x07u32
+    assert d1.is_data_abort() && d1.is_memory_abort()
+    assert !d1.write_not_read && !d1.is_alignment_fault() && d1.far_valid
+    assert classify_fault(SIGSEGV, 0x1000u64, 0x2000u64, dabt_rd)
+        == ClassifiedFault { ntstatus: EXCEPTION_ACCESS_VIOLATION, access_kind: .Read }
+
+    // Data Abort EL0, level-3 permission fault (DFSC=0x0F), write (WnR=1), even on Darwin SIGBUS
+    // and even if fault_addr == pc (must trust ESR Data Abort over fault_addr == pc heuristic)
+    let dabt_wr: u32 = (EC_DABT_LOW << 26u32) | ESR_IL_BIT | ESR_WNR_BIT | 0x0Fu32
+    let d2 = decode_esr(dabt_wr)
+    assert d2.write_not_read && d2.fsc == 0x0Fu32
+    assert classify_fault(SIGBUS, 0x2000u64, 0x2000u64, dabt_wr)
+        == ClassifiedFault { ntstatus: EXCEPTION_ACCESS_VIOLATION, access_kind: .Write }
+
+    // Data Abort alignment fault (DFSC=0x21) + FnV + CM flags
+    let dabt_aln: u32 = (EC_DABT_LOW << 26u32) | ESR_DABT_FNV_BIT | ESR_DABT_CM_BIT | ESR_WNR_BIT | FSC_ALIGNMENT
+    let d3 = decode_esr(dabt_aln)
+    assert d3.is_alignment_fault() && !d3.far_valid && d3.cache_maint && d3.write_not_read
+    assert classify_fault(SIGBUS, 0x1001u64, 0x2000u64, dabt_aln)
+        == ClassifiedFault { ntstatus: EXCEPTION_DATATYPE_MISALIGNMENT, access_kind: .Write }
+
+    // Data Abort synchronous external abort (DFSC=0x10) -> EXCEPTION_IN_PAGE_ERROR
+    let dabt_ext: u32 = (EC_DABT_CUR << 26u32) | FSC_EXT_ABORT
+    assert is_external_abort_fsc(FSC_EXT_ABORT)
+    assert is_external_abort_fsc(0x16u32)
+    assert !is_external_abort_fsc(0x07u32)
+    assert !is_external_abort_fsc(FSC_ALIGNMENT)
+    assert classify_fault(SIGBUS, 0x5000u64, 0x2000u64, dabt_ext)
+        == ClassifiedFault { ntstatus: EXCEPTION_IN_PAGE_ERROR, access_kind: .Read }
+
+    // Instruction Abort EL0 -> Execute
+    let iabt: u32 = (EC_IABT_LOW << 26u32) | ESR_IL_BIT | 0x0Fu32
+    let di = decode_esr(iabt)
+    assert di.is_instruction_abort() && !di.is_data_abort() && !di.write_not_read
+    assert classify_fault(SIGBUS, 0x3000u64, 0x3000u64, iabt)
+        == ClassifiedFault { ntstatus: EXCEPTION_ACCESS_VIOLATION, access_kind: .Execute }
+
+    // Instruction Abort external abort -> EXCEPTION_IN_PAGE_ERROR + Execute
+    let iabt_ext: u32 = (EC_IABT_LOW << 26u32) | 0x14u32
+    assert classify_fault(SIGBUS, 0x3000u64, 0x3000u64, iabt_ext)
+        == ClassifiedFault { ntstatus: EXCEPTION_IN_PAGE_ERROR, access_kind: .Execute }
+
+    // PC alignment & SP alignment faults
+    let pc_aln: u32 = (EC_PC_ALIGN << 26u32) | ESR_IL_BIT
+    assert decode_esr(pc_aln).is_alignment_fault()
+    assert classify_fault(SIGBUS, 0x3002u64, 0x3002u64, pc_aln)
+        == ClassifiedFault { ntstatus: EXCEPTION_DATATYPE_MISALIGNMENT, access_kind: .Execute }
+
+    let sp_aln: u32 = (EC_SP_ALIGN << 26u32) | ESR_IL_BIT
+    assert decode_esr(sp_aln).is_alignment_fault()
+    assert classify_fault(SIGBUS, 0x0u64, 0x3000u64, sp_aln)
+        == ClassifiedFault { ntstatus: EXCEPTION_DATATYPE_MISALIGNMENT, access_kind: .Read }
+
+    // Privileged system instruction vs illegal instruction vs BTI
+    assert classify_fault(SIGILL, 0x3000u64, 0x3000u64, EC_SYS64 << 26u32)
+        == ClassifiedFault { ntstatus: EXCEPTION_PRIV_INSTRUCTION, access_kind: .Read }
+    assert classify_fault(SIGILL, 0x3000u64, 0x3000u64, EC_ILLEGAL_STATE << 26u32)
+        == ClassifiedFault { ntstatus: EXCEPTION_ILLEGAL_INSTRUCTION, access_kind: .Read }
+    assert classify_fault(SIGILL, 0x3000u64, 0x3000u64, ESR_IL_BIT) // EC_UNKNOWN, UDF
+        == ClassifiedFault { ntstatus: EXCEPTION_ILLEGAL_INSTRUCTION, access_kind: .Read }
+    assert classify_fault(SIGSEGV, 0x3000u64, 0x3000u64, EC_BTI << 26u32)
+        == ClassifiedFault { ntstatus: EXCEPTION_ACCESS_VIOLATION, access_kind: .Execute }
+
+    // Trapped FP64 exception decoding
+    assert classify_fault(SIGFPE, 0u64, 0u64, (EC_FP64 << 26u32) | ESR_FP_TFV_BIT | ESR_FP_DZF_BIT).ntstatus
+        == EXCEPTION_FLT_DIVIDE_BY_ZERO
+    assert classify_fault(SIGFPE, 0u64, 0u64, (EC_FP64 << 26u32) | ESR_FP_TFV_BIT | ESR_FP_IOF_BIT).ntstatus
+        == EXCEPTION_FLT_INVALID_OPERATION
+    assert classify_fault(SIGFPE, 0u64, 0u64, (EC_FP64 << 26u32) | ESR_FP_TFV_BIT | ESR_FP_OFF_BIT).ntstatus
+        == EXCEPTION_FLT_OVERFLOW
+    assert classify_fault(SIGFPE, 0u64, 0u64, (EC_FP64 << 26u32) | ESR_FP_TFV_BIT | ESR_FP_UFF_BIT).ntstatus
+        == EXCEPTION_FLT_UNDERFLOW
+    assert classify_fault(SIGFPE, 0u64, 0u64, (EC_FP64 << 26u32) | ESR_FP_TFV_BIT | ESR_FP_IXF_BIT).ntstatus
+        == EXCEPTION_FLT_INEXACT_RESULT
+    assert classify_fault(SIGFPE, 0u64, 0u64, (EC_FP64 << 26u32) | ESR_FP_TFV_BIT | ESR_FP_IDF_BIT).ntstatus
+        == EXCEPTION_FLT_DENORMAL_OPERAND
+    assert classify_fault(SIGFPE, 0u64, 0u64, EC_FP64 << 26u32).ntstatus
+        == EXCEPTION_FLT_INVALID_OPERATION
+
+    // Breakpoint, software step, and watchpoint
+    assert classify_fault(SIGTRAP, 0u64, 0x4000u64, (EC_BRK64 << 26u32) | 0xF00Du32).ntstatus
+        == EXCEPTION_BREAKPOINT
+    assert classify_fault(SIGTRAP, 0u64, 0x4000u64, EC_SOFTSTEP_LOW << 26u32).ntstatus
+        == EXCEPTION_SINGLE_STEP
+    assert classify_fault(SIGTRAP, 0x5000u64, 0x4000u64, (EC_WATCHPT_LOW << 26u32) | ESR_WNR_BIT)
+        == ClassifiedFault { ntstatus: EXCEPTION_SINGLE_STEP, access_kind: .Write }
+
+    // Software-raised fallback (esr == 0)
+    assert classify_fault(SIGSEGV, 0x1234u64, 0x5678u64, 0u32)
+        == ClassifiedFault { ntstatus: EXCEPTION_ACCESS_VIOLATION, access_kind: .Read }
+    assert classify_fault(SIGSEGV, 0x00FF_0000_0000_5678u64, 0x5678u64, 0u32)
+        == ClassifiedFault { ntstatus: EXCEPTION_ACCESS_VIOLATION, access_kind: .Execute }
+    assert classify_fault(SIGFPE, 0u64, 0u64, 0u32).ntstatus == EXCEPTION_INT_DIVIDE_BY_ZERO
+    assert classify_fault(SIGTRAP, 0u64, 0u64, 0u32).ntstatus == EXCEPTION_BREAKPOINT
+    assert classify_fault(SIGILL, 0u64, 0u64, 0u32).ntstatus == EXCEPTION_ILLEGAL_INSTRUCTION
+    assert classify_fault(30i32, 0u64, 0u64, 0u32).ntstatus == EXCEPTION_UNSUCCESSFUL
+}
+
+test "probe fixup predicate reraise rule exception record and format fault" {
+    assert should_probe_fixup(SIGSEGV, 0x1004u64, 0x1000u64, 0x1100u64)
+    assert should_probe_fixup(SIGBUS, 0x00AB_0000_0000_1000u64, 0x1000u64, 0x1100u64)
+    assert !should_probe_fixup(SIGSEGV, 0x1100u64, 0x1000u64, 0x1100u64)
+    assert !should_probe_fixup(SIGTRAP, 0x1004u64, 0x1000u64, 0x1100u64)
+    assert !should_probe_fixup(SIGILL, 0x1004u64, 0x1000u64, 0x1100u64)
+    assert !should_probe_fixup(SIGSEGV, 0x1004u64, 0u64, 0u64)
+
+    assert should_reraise_unhandled(SIGSEGV, 0u32)
+    assert should_reraise_unhandled(SIGFPE, 0x5600_0080u32) // EC_SVC64 from Darwin raise()
+    assert should_reraise_unhandled(SIGSEGV, 0x5600_0080u32)
+    assert should_reraise_unhandled(SIGFPE, (EC_DABT_LOW << 26u32) | 0x07u32) // stale ESR
+    assert !should_reraise_unhandled(SIGILL, ESR_IL_BIT) // UDF (EC_UNKNOWN, IL=1)
+    assert !should_reraise_unhandled(SIGSEGV, (EC_DABT_LOW << 26u32) | 0x07u32)
+    assert !should_reraise_unhandled(SIGTRAP, (EC_BRK64 << 26u32) | 0x1u32)
+    assert classify_fault(SIGFPE, 0u64, 0u64, 0x5600_0080u32).ntstatus == EXCEPTION_INT_DIVIDE_BY_ZERO
+    assert classify_fault(SIGFPE, 0x1000u64, 0x2000u64, (EC_DABT_LOW << 26u32) | 0x07u32).ntstatus
+        == EXCEPTION_INT_DIVIDE_BY_ZERO
+
+    let av = FaultInfo {
+        sig: SIGSEGV
+        fault_addr: 0xDEAD_BEEFu64
+        pc: 0x1_0000_4120u64
+        lr: 0x1_0000_40F0u64
+        sp: 0x1_6F00_0000u64
+        esr: (EC_DABT_LOW << 26u32) | ESR_IL_BIT | ESR_WNR_BIT | 0x0Fu32
+        ntstatus: EXCEPTION_ACCESS_VIOLATION
+        access_kind: .Write
+    }
+    assert av.status().to_code() == EXCEPTION_ACCESS_VIOLATION
+    assert av.status().is_error()
+
+    let rec = fault_to_exception_record(av, 0x7FF6_0001_0000u64)
+    assert rec.code == EXCEPTION_ACCESS_VIOLATION
+    assert rec.flags == 0u32
+    assert rec.address == 0x7FF6_0001_0000u64
+    assert rec.number_parameters == 2u32
+    assert rec.information[0] == 1u64
+    assert rec.information[1] == 0xDEAD_BEEFu64
+    assert rec.information[2] == 0u64
+
+    let ip = FaultInfo {
+        sig: SIGBUS
+        fault_addr: 0x4444u64
+        pc: 0x1000u64
+        lr: 0x1004u64
+        sp: 0x2000u64
+        esr: (EC_IABT_LOW << 26u32) | FSC_EXT_ABORT
+        ntstatus: EXCEPTION_IN_PAGE_ERROR
+        access_kind: .Execute
+    }
+    let ip_rec = fault_to_exception_record(ip, 0x4444u64)
+    assert ip_rec.code == EXCEPTION_IN_PAGE_ERROR
+    assert ip_rec.number_parameters == 2u32
+    assert ip_rec.information[0] == 8u64
+    assert ip_rec.information[1] == 0x4444u64
+
+    let bp = FaultInfo.zeroed()
+    bp.sig = SIGTRAP
+    bp.ntstatus = EXCEPTION_BREAKPOINT
+    let bp_rec = fault_to_exception_record(bp, 0x8000u64)
+    assert bp_rec.code == EXCEPTION_BREAKPOINT
+    assert bp_rec.number_parameters == 1u32
+    assert bp_rec.information[0] == 0u64
+
+    let ill = FaultInfo.zeroed()
+    ill.sig = SIGILL
+    ill.ntstatus = EXCEPTION_ILLEGAL_INSTRUCTION
+    let ill_rec = fault_to_exception_record(ill, 0x9000u64)
+    assert ill_rec.code == EXCEPTION_ILLEGAL_INSTRUCTION
+    assert ill_rec.number_parameters == 0u32
+
+    let msg = format_fault(av)
+    assert std.text.contains(msg, "SIGSEGV (11)")
+    assert std.text.contains(msg, "EXCEPTION_ACCESS_VIOLATION (0xc0000005)")
+    assert std.text.contains(msg, "write addr=0xdeadbeef")
+    assert std.text.contains(msg, "pc=0x100004120")
+    assert std.text.contains(msg, "lr=0x1000040f0")
+    assert std.text.contains(msg, "sp=0x16f000000")
+    assert std.text.contains(msg, "ec=0x24 data_abort_el0")
+    assert std.text.contains(msg, "fsc=0x0f")
+
+    let ok_val: GuardOutcome<u64> = .Ok(21u64)
+    assert ok_val.is_ok() && !ok_val.is_faulted()
+    assert ok_val.map { x => x * 2u64 } == .Ok(42u64)
+    let err_val: GuardOutcome<u64> = .Faulted(av)
+    assert !err_val.is_ok() && err_val.is_faulted()
+    assert err_val.map { x => x * 2u64 } == .Faulted(av)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Live signal tests (single test block to avoid cross-test sigaction races)
+// ---------------------------------------------------------------------------
+
+test "live signal install probes traps consecutive nested and altstack recovery" {
+    provide { port_guest_mem.GuestMemSys, SignalSyms, TestSigSyms } {
+        let ps = port_guest_mem.page_size()
+        let slab = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        let rw_page = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        let ro_page = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_READ, false)?
+        let none_page = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_NONE, false)?
+
+        defer {
+            let _ = try restore()
+            let _ = try port_guest_mem.vm_free(none_page, ps)
+            let _ = try port_guest_mem.vm_free(ro_page, ps)
+            let _ = try port_guest_mem.vm_free(rw_page, ps)
+            let _ = try port_guest_mem.vm_free(slab, ps)
+        }
+
+        let trap0 = slab + 0x000u64
+        let trap1 = slab + 0x200u64
+        let trap2 = slab + 0x400u64
+        let scratch = slab + 0x800u64
+        let eh_rec = slab + 0xA00u64
+        port_guest_mem.GuestMemSys.zero(eh_rec, win32_abi_core.EH_LINK_SIZE)
+
+        // Bridge trampoline address forwarding works.
+        assert bridge_trampoline_addr()? != 0u64
+
+        // Validation & lifecycle before install.
+        assert !is_installed()
+        restore()?
+        assert !is_installed()
+        assert_sig_err(try with_fault_trap(0u64, SIG_MASK_MEMORY, TestSigSyms.fault_read(), none_page), .NullAddress)
+        assert_sig_err(try with_fault_trap(trap0 + 8u64, SIG_MASK_MEMORY, TestSigSyms.fault_read(), none_page), .InvalidAlignment)
+        assert_sig_err(try with_fault_trap(std.u64.MAX - 15u64, SIG_MASK_MEMORY, TestSigSyms.fault_read(), none_page), .Overflow)
+        assert_sig_err(try with_fault_trap(trap0, SIG_MASK_MEMORY, std.ffi.CFn.null(), none_page), .InvalidArgument)
+        assert_sig_err(try with_fault_trap(trap0, SIG_MASK_MEMORY, TestSigSyms.fault_read(), none_page), .NotInstalled)
+
+        // Install altstack + signal handlers (both idempotent).
+        install_altstack(0u64)?
+        install_altstack(0u64)?
+        install()?
+        assert is_installed()
+        install()?
+        assert is_installed()
+
+        let expected_bounds = port_guest_mem.probe_bounds()
+        assert cached_probe_bounds() == .Some(port_guest_mem.ProbeBounds {
+            begin: expected_bounds.begin & VA_MASK_48
+            end: expected_bounds.end & VA_MASK_48
+        })
+
+        // 1. Guarded probe_ld64 on valid page and PROT_NONE page.
+        port_guest_mem.wr_u64(rw_page + 16u64, 0x0123_4567_89AB_CDEFu64)?
+        assert port_guest_mem.probe_ld64(rw_page + 16u64)? == 0x0123_4567_89AB_CDEFu64
+        let p_res = try port_guest_mem.probe_ld64(none_page + 24u64)
+        match p_res {
+            .Ok(_) => assert false
+            .Err(e) => assert e == .Fault
+        }
+        assert port_guest_mem.probe_ld64(rw_page + 16u64)? == 0x0123_4567_89AB_CDEFu64
+        assert active_trap_head() == 0u64
+
+        // 2. Non-faulting trap (with_fault_trap_u64 & with_fault_trap_map).
+        port_guest_mem.wr_u64(scratch, 0u64)?
+        let ok_res = with_fault_trap_u64(trap0, SIG_MASK_ALL, TestSigSyms.ok_u64(), scratch)?
+        assert ok_res == .Ok(0x1234_5678u64)
+        assert port_guest_mem.rd_u64(scratch)? == 0xCAFE_BABE_1234_5678u64
+        let mapped = with_fault_trap_map(trap0, SIG_MASK_ALL, TestSigSyms.ok_u64(), scratch, { v => v + 1u64 })?
+        assert mapped == .Ok(0x1234_5679u64)
+        assert active_trap_head() == 0u64 && x86_eh.anchor_head() == 0u64
+
+        // 3. Live read fault on PROT_NONE (AccessKind.Read, SIGSEGV or SIGBUS on Darwin).
+        let read_addr = none_page + 0x128u64
+        let r_out = with_fault_trap(trap0, SIG_MASK_MEMORY, TestSigSyms.fault_read(), read_addr)?
+        match r_out {
+            .Ok(_) => assert false
+            .Faulted(info) => {
+                assert info.sig == SIGSEGV || info.sig == SIGBUS
+                assert info.fault_addr == read_addr
+                assert info.pc != 0u64 && info.sp != 0u64
+                assert info.ntstatus == EXCEPTION_ACCESS_VIOLATION
+                assert info.access_kind == .Read
+                assert decode_esr(info.esr).is_data_abort()
+                assert !decode_esr(info.esr).write_not_read
+                let rec = fault_to_exception_record(info, 0x7FF6_0001_0100u64)
+                assert rec.code == EXCEPTION_ACCESS_VIOLATION
+                assert rec.number_parameters == 2u32
+                assert rec.information[0] == 0u64
+                assert rec.information[1] == read_addr
+            }
+        }
+        assert active_trap_head() == 0u64 && x86_eh.anchor_head() == 0u64
+        // `install_altstack(0)` fails with EPERM if `SS_ONSTACK` leaked across recovery.
+        install_altstack(0u64)?
+
+        // 4. Live write fault on PROT_READ (AccessKind.Write, consecutive on same thread).
+        let write_addr = ro_page + 0x240u64
+        let w_out = with_fault_trap(trap0, SIG_MASK_MEMORY, TestSigSyms.fault_write(), write_addr)?
+        match w_out {
+            .Ok(_) => assert false
+            .Faulted(info) => {
+                assert info.sig == SIGSEGV || info.sig == SIGBUS
+                assert info.fault_addr == write_addr
+                assert info.ntstatus == EXCEPTION_ACCESS_VIOLATION
+                assert info.access_kind == .Write
+                assert decode_esr(info.esr).is_data_abort()
+                assert decode_esr(info.esr).write_not_read
+            }
+        }
+        assert active_trap_head() == 0u64 && x86_eh.anchor_head() == 0u64
+        install_altstack(0u64)?
+
+        // 5. Third consecutive fault: unmapped low address (SIGSEGV specifically on Darwin) + EH chain restore.
+        let unmapped_addr: u64 = 0x1000u64
+        port_guest_mem.wr_u64(scratch, eh_rec)?
+        port_guest_mem.wr_u64(scratch + 8u64, unmapped_addr)?
+        let segv_out = with_fault_trap(trap0, SIG_MASK_SEGV, TestSigSyms.push_eh_and_fault(), scratch)?
+        match segv_out {
+            .Ok(_) => assert false
+            .Faulted(info) => {
+                assert info.sig == SIGSEGV
+                assert info.fault_addr == unmapped_addr
+                assert info.ntstatus == EXCEPTION_ACCESS_VIOLATION
+                assert info.access_kind == .Read
+            }
+        }
+        assert active_trap_head() == 0u64
+        assert x86_eh.anchor_head() == 0u64
+        assert x86_eh.eh_head() == 0u64
+        install_altstack(0u64)?
+
+        // 6. Live execute fault on non-executable PROT_RW page (AccessKind.Execute, EC_IABT_LOW).
+        let exec_addr = rw_page + 0x100u64
+        let x_out = with_fault_trap(trap0, SIG_MASK_MEMORY, TestSigSyms.fault_exec(), exec_addr)?
+        match x_out {
+            .Ok(_) => assert false
+            .Faulted(info) => {
+                assert info.sig == SIGSEGV || info.sig == SIGBUS
+                assert info.fault_addr == exec_addr
+                assert info.pc == exec_addr
+                assert info.ntstatus == EXCEPTION_ACCESS_VIOLATION
+                assert info.access_kind == .Execute
+                assert decode_esr(info.esr).is_instruction_abort()
+                assert esr_matches_signal(info.sig, info.esr)
+            }
+        }
+        install_altstack(0u64)?
+
+        // 7. Software-raised SIGFPE caught by SIG_MASK_FPE (Darwin leaves EC_SVC64 in ESR).
+        let fpe_out = with_fault_trap(trap0, SIG_MASK_FPE, TestSigSyms.raise_sig(), SIGFPE.to_u64())?
+        match fpe_out {
+            .Ok(_) => assert false
+            .Faulted(info) => {
+                assert info.sig == SIGFPE
+                assert !esr_matches_signal(SIGFPE, info.esr)
+                assert should_reraise_unhandled(SIGFPE, info.esr)
+                assert info.ntstatus == EXCEPTION_INT_DIVIDE_BY_ZERO
+            }
+        }
+        install_altstack(0u64)?
+
+        // 7a. Nested traps: inner catches its own read fault; outer returns Ok cleanly.
+        port_guest_mem.zero(scratch, 128u64)?
+        port_guest_mem.wr_u64(scratch + 0u64, trap1)?
+        port_guest_mem.wr_u64(scratch + 8u64, trap0)?
+        port_guest_mem.wr_u64(scratch + 16u64, none_page + 0x20u64)?
+        port_guest_mem.wr_u64(scratch + 24u64, SIG_MASK_MEMORY)?
+        let nested_ok = with_fault_trap(trap0, SIG_MASK_MEMORY, TestSigSyms.nested_outer(), scratch)?
+        assert nested_ok.is_ok()
+        assert port_guest_mem.rd_u64(scratch + 32u64)? == 2u64
+        assert port_guest_mem.rd_u64(scratch + 40u64)? == none_page + 0x20u64
+        assert port_guest_mem.rd_u64(scratch + 72u64)? == trap0
+        assert active_trap_head() == 0u64 && x86_eh.anchor_head() == 0u64
+        install_altstack(0u64)?
+
+        // 7b. Nested traps: inner catches its own read fault without disturbing outer;
+        //     outer then catches a subsequent write fault.
+        port_guest_mem.zero(scratch, 128u64)?
+        port_guest_mem.wr_u64(scratch + 0u64, trap1)?
+        port_guest_mem.wr_u64(scratch + 8u64, trap0)?
+        port_guest_mem.wr_u64(scratch + 16u64, none_page + 0x40u64)?
+        port_guest_mem.wr_u64(scratch + 24u64, SIG_MASK_MEMORY)?
+        port_guest_mem.wr_u64(scratch + 48u64, 0u64)?
+        port_guest_mem.wr_u64(scratch + 56u64, ro_page + 0x80u64)?
+        let nested_out = with_fault_trap(trap0, SIG_MASK_MEMORY, TestSigSyms.nested_outer(), scratch)?
+        assert port_guest_mem.rd_u64(scratch + 32u64)? == 2u64
+        assert port_guest_mem.rd_u64(scratch + 40u64)? == none_page + 0x40u64
+        assert port_guest_mem.rd_u64(scratch + 64u64)? == 0u64
+        assert port_guest_mem.rd_u64(scratch + 72u64)? == trap0
+        assert port_guest_mem.rd_u64(scratch + 80u64)? == 1u64
+        match nested_out {
+            .Ok(_) => assert false
+            .Faulted(info) => {
+                assert info.fault_addr == ro_page + 0x80u64
+                assert info.access_kind == .Write
+                assert info.ntstatus == EXCEPTION_ACCESS_VIOLATION
+            }
+        }
+        assert active_trap_head() == 0u64 && x86_eh.anchor_head() == 0u64
+        install_altstack(0u64)?
+
+        // 8. Nested trap with non-matching inner mask (SIG_MASK_FPE): memory fault
+        //    skips inner trap and lands cleanly on outer trap (restoring EH & anchor heads).
+        port_guest_mem.zero(scratch, 128u64)?
+        port_guest_mem.wr_u64(scratch + 0u64, trap1)?
+        port_guest_mem.wr_u64(scratch + 8u64, trap0)?
+        port_guest_mem.wr_u64(scratch + 16u64, none_page + 0x300u64)?
+        port_guest_mem.wr_u64(scratch + 24u64, SIG_MASK_FPE)?
+        port_guest_mem.wr_u64(scratch + 48u64, eh_rec)?
+        port_guest_mem.wr_u64(scratch + 56u64, 0u64)?
+        let pass_out = with_fault_trap(trap0, SIG_MASK_MEMORY, TestSigSyms.nested_outer(), scratch)?
+        assert port_guest_mem.rd_u64(scratch + 32u64)? == 0u64
+        match pass_out {
+            .Ok(_) => assert false
+            .Faulted(info) => {
+                assert info.fault_addr == none_page + 0x300u64
+                assert info.access_kind == .Read
+                assert info.ntstatus == EXCEPTION_ACCESS_VIOLATION
+            }
+        }
+        assert active_trap_head() == 0u64
+        assert x86_eh.anchor_head() == 0u64
+        assert x86_eh.eh_head() == 0u64
+        install_altstack(0u64)?
+
+        // 9. Reusing an already-active GuardTrap fails cleanly with TrapAlreadyActive.
+        port_guest_mem.wr_u64(scratch, trap0)?
+        port_guest_mem.wr_u64(scratch + 8u64, 0u64)?
+        let reuse_out = with_fault_trap(trap0, SIG_MASK_MEMORY, TestSigSyms.reuse_trap(), scratch)?
+        assert reuse_out.is_ok()
+        assert port_guest_mem.rd_u64(scratch + 8u64)? == 2u64
+        assert active_trap_head() == 0u64
+
+        // 10. Spurious raw anchor_jump without a signal fault reports LandedWithoutFault.
+        assert_sig_err(
+            try with_fault_trap(trap0, SIG_MASK_MEMORY, TestSigSyms.spurious_jump(), trap0),
+            .LandedWithoutFault { value: 77u64 },
+        )
+        assert active_trap_head() == 0u64 && x86_eh.anchor_head() == 0u64
+
+        // 11. Spawned worker thread installs its own altstack, catches a fault,
+        //     verifies SS_ONSTACK is clear, and exits cleanly.
+        port_guest_mem.zero(scratch, 64u64)?
+        port_guest_mem.wr_u64(scratch + 0u64, trap2)?
+        port_guest_mem.wr_u64(scratch + 8u64, none_page + 0x500u64)?
+        let thr = port_guest_mem.thr_spawn(0u64, false, TestSigSyms.worker(), scratch)?
+        port_guest_mem.thr_join(thr)?
+        assert port_guest_mem.rd_u64(scratch + 16u64)? == 1u64
+        assert port_guest_mem.rd_u64(scratch + 24u64)? == none_page + 0x500u64
+        assert port_guest_mem.rd_u64(scratch + 32u64)? == EXCEPTION_ACCESS_VIOLATION.to_u64()
+        assert port_guest_mem.rd_u64(scratch + 40u64)? == 1u64
+
+        // 12. Restore cleanly (and verify idempotency + NotInstalled gate).
+        restore()?
+        assert !is_installed()
+        restore()?
+        assert_sig_err(try with_fault_trap(trap0, SIG_MASK_MEMORY, TestSigSyms.fault_read(), none_page), .NotInstalled)
+    }
+}

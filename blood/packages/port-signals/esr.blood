@@ -1,0 +1,409 @@
+/// ARM64 `ESR_ELx` (Exception Syndrome Register) decoding and mapping to
+/// Windows `NTSTATUS` / `AccessKind` per the ARM Architecture Reference Manual
+/// (AArch64 `ESR_EL1`, D19.2.37) and Darwin ARM64 signal delivery rules.
+///
+/// `classify_fault_raw` and its helpers are strictly pure, allocation-free,
+/// `@overflow(wrap)` functions safe to call inside `aspf_portsig_handler`.
+namespace port_signals
+
+// ---------------------------------------------------------------------------
+// ARM64 ESR_ELx Exception Class (EC, bits 31:26) constants
+// ---------------------------------------------------------------------------
+
+/// Unknown reason (e.g. `UDF`, unallocated encoding, or software-raised `esr == 0`).
+pub const EC_UNKNOWN: u32 = 0x00
+/// Trapped `WFI` or `WFE` instruction.
+pub const EC_WFX: u32 = 0x01
+/// Access to SVE, Advanced SIMD, or floating-point functionality trapped.
+pub const EC_SVE_SIMD_FP: u32 = 0x07
+/// Branch Target Exception (`FEAT_BTI`).
+pub const EC_BTI: u32 = 0x0D
+/// Illegal Execution state (`PSTATE.IL == 1`).
+pub const EC_ILLEGAL_STATE: u32 = 0x0E
+/// `SVC` instruction execution in AArch32 state.
+pub const EC_SVC32: u32 = 0x11
+/// `SVC` instruction execution in AArch64 state.
+pub const EC_SVC64: u32 = 0x15
+/// Trapped `MSR`, `MRS`, or System instruction execution in AArch64 state.
+pub const EC_SYS64: u32 = 0x18
+/// Access to SVE functionality trapped.
+pub const EC_SVE: u32 = 0x19
+/// Pointer Authentication instruction authentication failure (`FEAT_FPAC`).
+pub const EC_PAC: u32 = 0x1C
+/// Instruction Abort from a lower Exception level (EL0).
+pub const EC_IABT_LOW: u32 = 0x20
+/// Instruction Abort taken without a change in Exception level.
+pub const EC_IABT_CUR: u32 = 0x21
+/// PC alignment fault exception.
+pub const EC_PC_ALIGN: u32 = 0x22
+/// Data Abort from a lower Exception level (EL0).
+pub const EC_DABT_LOW: u32 = 0x24
+/// Data Abort taken without a change in Exception level.
+pub const EC_DABT_CUR: u32 = 0x25
+/// SP alignment fault exception.
+pub const EC_SP_ALIGN: u32 = 0x26
+/// Trapped floating-point exception taken from AArch32 state.
+pub const EC_FP32: u32 = 0x28
+/// Trapped floating-point exception taken from AArch64 state.
+pub const EC_FP64: u32 = 0x2C
+/// Breakpoint exception from a lower Exception level (EL0).
+pub const EC_BREAKPOINT_LOW: u32 = 0x30
+/// Breakpoint exception taken without a change in Exception level.
+pub const EC_BREAKPOINT_CUR: u32 = 0x31
+/// Software Step exception from a lower Exception level (EL0).
+pub const EC_SOFTSTEP_LOW: u32 = 0x32
+/// Software Step exception taken without a change in Exception level.
+pub const EC_SOFTSTEP_CUR: u32 = 0x33
+/// Watchpoint exception from a lower Exception level (EL0).
+pub const EC_WATCHPT_LOW: u32 = 0x34
+/// Watchpoint exception taken without a change in Exception level.
+pub const EC_WATCHPT_CUR: u32 = 0x35
+/// `BKPT` instruction execution in AArch32 state.
+pub const EC_BKPT32: u32 = 0x38
+/// `BRK` instruction execution in AArch64 state.
+pub const EC_BRK64: u32 = 0x3C
+
+// ---------------------------------------------------------------------------
+// Data / Instruction Abort ISS bit masks and Fault Status Codes (DFSC / IFSC)
+// ---------------------------------------------------------------------------
+
+/// `ESR_ELx.IL` (bit 25): `1` for a 32-bit trapped instruction, `0` for 16-bit.
+pub const ESR_IL_BIT: u32 = 1u32 << 25
+/// `ESR_ELx.ISS` mask (bits 24:0).
+pub const ESR_ISS_MASK: u32 = 0x01FF_FFFFu32
+/// Data Abort `FnV` (bit 10): when set, `FAR_ELx` is NOT valid.
+pub const ESR_DABT_FNV_BIT: u32 = 1u32 << 10
+/// Data Abort `EA` (bit 9): external abort type.
+pub const ESR_DABT_EA_BIT: u32 = 1u32 << 9
+/// Data Abort `CM` (bit 8): cache maintenance / address translation operation.
+pub const ESR_DABT_CM_BIT: u32 = 1u32 << 8
+/// Data Abort / Watchpoint `WnR` (bit 6): `1` = write, `0` = read.
+pub const ESR_WNR_BIT: u32 = 1u32 << 6
+/// `DFSC` / `IFSC` mask (bits 5:0).
+pub const ESR_FSC_MASK: u32 = 0x3Fu32
+
+/// Synchronous External abort (not on translation table walk).
+pub const FSC_EXT_ABORT: u32 = 0x10
+/// Synchronous Tag Check Fault (`FEAT_MTE`).
+pub const FSC_TAG_CHECK: u32 = 0x11
+/// Alignment fault (Data Abort `DFSC == 0x21`).
+pub const FSC_ALIGNMENT: u32 = 0x21
+/// TLB conflict abort.
+pub const FSC_TLB_CONFLICT: u32 = 0x30
+
+// Floating-point ISS bits (`EC_FP32` / `EC_FP64`).
+pub const ESR_FP_TFV_BIT: u32 = 1u32 << 23
+pub const ESR_FP_IOF_BIT: u32 = 1u32 << 0
+pub const ESR_FP_DZF_BIT: u32 = 1u32 << 1
+pub const ESR_FP_OFF_BIT: u32 = 1u32 << 2
+pub const ESR_FP_UFF_BIT: u32 = 1u32 << 3
+pub const ESR_FP_IXF_BIT: u32 = 1u32 << 4
+pub const ESR_FP_IDF_BIT: u32 = 1u32 << 7
+
+// Raw `AccessKind` discriminants for async-signal-safe internal paths.
+priv const ACCESS_RAW_READ: u32 = 0
+priv const ACCESS_RAW_WRITE: u32 = 1
+priv const ACCESS_RAW_EXECUTE: u32 = 8
+
+// ---------------------------------------------------------------------------
+// Decoded ESR representation
+// ---------------------------------------------------------------------------
+
+/// Decoded fields of an ARM64 `ESR_ELx` value.
+@derive(Copy, Eq, Show)
+pub struct EsrInfo {
+    pub raw: u32
+    /// Exception Class (bits `31:26`).
+    pub ec: u32
+    /// Instruction Length (`true` = 32-bit instruction, `false` = 16-bit).
+    pub il: bool
+    /// Instruction Specific Syndrome (bits `24:0`).
+    pub iss: u32
+    /// Fault Status Code (`DFSC` / `IFSC`, bits `5:0`).
+    pub fsc: u32
+    /// `WnR` bit (`true` = write, `false` = read) for Data Aborts and Watchpoints.
+    pub write_not_read: bool
+    /// `CM` bit (`true` = cache maintenance) for Data Aborts.
+    pub cache_maint: bool
+    /// `false` iff this is a Data/Instruction Abort with `FnV` (bit 10) set.
+    pub far_valid: bool
+}
+
+/// Extract `EC`, `IL`, `ISS`, `DFSC`/`IFSC`, `WnR`, `CM`, and `FnV` from `esr`.
+@overflow(wrap)
+pub fn decode_esr(esr: u32) -> EsrInfo {
+    let ec = (esr >> 26u32) & 0x3Fu32
+    let il = (esr & ESR_IL_BIT) != 0u32
+    let iss = esr & ESR_ISS_MASK
+    let fsc = esr & ESR_FSC_MASK
+    let is_dabt = ec == EC_DABT_LOW || ec == EC_DABT_CUR
+    let is_iabt = ec == EC_IABT_LOW || ec == EC_IABT_CUR
+    let is_wpt = ec == EC_WATCHPT_LOW || ec == EC_WATCHPT_CUR
+    let wnr = (is_dabt || is_wpt) && (esr & ESR_WNR_BIT) != 0u32
+    let cm = is_dabt && (esr & ESR_DABT_CM_BIT) != 0u32
+    let fnv = (is_dabt || is_iabt) && (esr & ESR_DABT_FNV_BIT) != 0u32
+    EsrInfo {
+        raw: esr
+        ec
+        il
+        iss
+        fsc
+        write_not_read: wnr
+        cache_maint: cm
+        far_valid: !fnv
+    }
+}
+
+/// Return `true` iff `info` describes a Data Abort (`EC_DABT_LOW` or `EC_DABT_CUR`).
+pub fn EsrInfo.is_data_abort(info: EsrInfo) -> bool {
+    info.ec == EC_DABT_LOW || info.ec == EC_DABT_CUR
+}
+
+/// Return `true` iff `info` describes an Instruction Abort (`EC_IABT_LOW` or `EC_IABT_CUR`).
+pub fn EsrInfo.is_instruction_abort(info: EsrInfo) -> bool {
+    info.ec == EC_IABT_LOW || info.ec == EC_IABT_CUR
+}
+
+/// Return `true` iff `info` describes a data/instruction abort or PC/SP alignment fault.
+pub fn EsrInfo.is_memory_abort(info: EsrInfo) -> bool {
+    info.is_data_abort()
+        || info.is_instruction_abort()
+        || info.ec == EC_PC_ALIGN
+        || info.ec == EC_SP_ALIGN
+}
+
+/// Return `true` iff `info` describes a data, PC, or SP alignment fault.
+pub fn EsrInfo.is_alignment_fault(info: EsrInfo) -> bool {
+    (info.is_data_abort() && info.fsc == FSC_ALIGNMENT)
+        || info.ec == EC_PC_ALIGN
+        || info.ec == EC_SP_ALIGN
+}
+
+/// Return a short snake-case label for ARM64 exception class `ec`.
+pub fn ec_name(ec: u32) -> str {
+    match ec {
+        0x00u32 => "unknown"
+        0x01u32 => "wfx"
+        0x07u32 => "sve_simd_fp"
+        0x0Du32 => "bti"
+        0x0Eu32 => "illegal_state"
+        0x11u32 => "svc32"
+        0x15u32 => "svc64"
+        0x18u32 => "sys64"
+        0x19u32 => "sve"
+        0x1Cu32 => "pac"
+        0x20u32 => "inst_abort_el0"
+        0x21u32 => "inst_abort_cur"
+        0x22u32 => "pc_align"
+        0x24u32 => "data_abort_el0"
+        0x25u32 => "data_abort_cur"
+        0x26u32 => "sp_align"
+        0x28u32 => "fp32"
+        0x2Cu32 => "fp64"
+        0x30u32 => "brkpt_el0"
+        0x31u32 => "brkpt_cur"
+        0x32u32 => "softstep_el0"
+        0x33u32 => "softstep_cur"
+        0x34u32 => "watchpt_el0"
+        0x35u32 => "watchpt_cur"
+        0x38u32 => "bkpt32"
+        0x3Cu32 => "brk64"
+        _ => "other"
+    }
+}
+
+/// Return `true` iff `fsc` denotes a synchronous external or parity/ECC abort
+/// (mapped to `EXCEPTION_IN_PAGE_ERROR`).
+pub fn is_external_abort_fsc(fsc: u32) -> bool {
+    let code = fsc & ESR_FSC_MASK
+    code == FSC_EXT_ABORT
+        || (code >= 0x14u32 && code <= 0x18u32)
+        || (code >= 0x1Cu32 && code <= 0x1Fu32)
+}
+
+/// Decode an `EC_FP32` / `EC_FP64` `ISS` into a Windows floating-point exception code.
+/// When `TFV` (bit 23) is clear, returns `EXCEPTION_FLT_INVALID_OPERATION`.
+pub fn decode_fp_iss_ntstatus(iss: u32) -> u32 {
+    if (iss & ESR_FP_TFV_BIT) == 0u32 {
+        return EXCEPTION_FLT_INVALID_OPERATION
+    }
+    if (iss & ESR_FP_IOF_BIT) != 0u32 {
+        return EXCEPTION_FLT_INVALID_OPERATION
+    }
+    if (iss & ESR_FP_DZF_BIT) != 0u32 {
+        return EXCEPTION_FLT_DIVIDE_BY_ZERO
+    }
+    if (iss & ESR_FP_OFF_BIT) != 0u32 {
+        return EXCEPTION_FLT_OVERFLOW
+    }
+    if (iss & ESR_FP_UFF_BIT) != 0u32 {
+        return EXCEPTION_FLT_UNDERFLOW
+    }
+    if (iss & ESR_FP_IXF_BIT) != 0u32 {
+        return EXCEPTION_FLT_INEXACT_RESULT
+    }
+    if (iss & ESR_FP_IDF_BIT) != 0u32 {
+        return EXCEPTION_FLT_DENORMAL_OPERAND
+    }
+    EXCEPTION_FLT_INVALID_OPERATION
+}
+
+/// Classified Windows exception code and memory access kind for a Darwin fault.
+@derive(Copy, Eq, Show)
+pub struct ClassifiedFault {
+    pub ntstatus: u32
+    pub access_kind: AccessKind
+}
+
+/// Return `true` iff `esr` is a non-zero ARM64 synchronous exception syndrome
+/// that can legitimately produce Darwin signal `sig`.
+///
+/// On Darwin ARM64 (XNU), software-generated signals (`raise`, `pthread_kill`,
+/// `kill`) do not clear `mcontext->__es.__esr`; for example `raise()` enters
+/// the kernel via `svc #0x80` and delivers the signal with `EC_SVC64`
+/// (`0x5600_0080`). Gating ESR decoding and Step-C re-raise decisions on this
+/// predicate prevents stale or unrelated syndromes from corrupting fault
+/// classification or causing software-raised signals to be silently swallowed.
+@overflow(wrap)
+pub fn esr_matches_signal(sig: i32, esr: u32) -> bool {
+    if esr == 0u32 {
+        return false
+    }
+    let ec = (esr >> 26u32) & 0x3Fu32
+    match sig {
+        11i32 | 10i32 => {
+            ec == EC_DABT_LOW
+                || ec == EC_DABT_CUR
+                || ec == EC_IABT_LOW
+                || ec == EC_IABT_CUR
+                || ec == EC_PC_ALIGN
+                || ec == EC_SP_ALIGN
+                || ec == EC_BTI
+                || ec == EC_PAC
+        }
+        4i32 => {
+            ec == EC_UNKNOWN
+                || ec == EC_WFX
+                || ec == EC_SVE_SIMD_FP
+                || ec == EC_BTI
+                || ec == EC_ILLEGAL_STATE
+                || ec == EC_SYS64
+                || ec == EC_SVE
+                || ec == EC_PAC
+        }
+        8i32 => ec == EC_FP32 || ec == EC_FP64
+        5i32 => {
+            ec == EC_BREAKPOINT_LOW
+                || ec == EC_BREAKPOINT_CUR
+                || ec == EC_SOFTSTEP_LOW
+                || ec == EC_SOFTSTEP_CUR
+                || ec == EC_WATCHPT_LOW
+                || ec == EC_WATCHPT_CUR
+                || ec == EC_BKPT32
+                || ec == EC_BRK64
+        }
+        _ => false
+    }
+}
+
+/// Classify a Darwin signal + ARM64 `ESR_ELx` into `(ntstatus, access_kind_raw)`
+/// without allocating, trapping, or touching global state.
+///
+/// Packs `ntstatus` in bits `0..31` and `access_kind_raw` in bits `32..63` so
+/// the signal handler avoids constructing aggregate values or failing.
+@overflow(wrap)
+priv fn classify_fault_packed(sig: i32, fault_addr: u64, pc: u64, esr: u32) -> u64 {
+    let nt: u32 = EXCEPTION_UNSUCCESSFUL
+    let kind: u32 = ACCESS_RAW_READ
+
+    if esr_matches_signal(sig, esr) {
+        let ec = (esr >> 26u32) & 0x3Fu32
+        let fsc = esr & ESR_FSC_MASK
+        let wnr = (esr & ESR_WNR_BIT) != 0u32
+        if ec == EC_DABT_LOW || ec == EC_DABT_CUR {
+            kind = if wnr { ACCESS_RAW_WRITE } else { ACCESS_RAW_READ }
+            if fsc == FSC_ALIGNMENT {
+                nt = EXCEPTION_DATATYPE_MISALIGNMENT
+            } else if is_external_abort_fsc(fsc) {
+                nt = EXCEPTION_IN_PAGE_ERROR
+            } else {
+                nt = EXCEPTION_ACCESS_VIOLATION
+            }
+        } else if ec == EC_IABT_LOW || ec == EC_IABT_CUR {
+            kind = ACCESS_RAW_EXECUTE
+            nt = if is_external_abort_fsc(fsc) {
+                EXCEPTION_IN_PAGE_ERROR
+            } else {
+                EXCEPTION_ACCESS_VIOLATION
+            }
+        } else if ec == EC_PC_ALIGN {
+            kind = ACCESS_RAW_EXECUTE
+            nt = EXCEPTION_DATATYPE_MISALIGNMENT
+        } else if ec == EC_SP_ALIGN {
+            kind = ACCESS_RAW_READ
+            nt = EXCEPTION_DATATYPE_MISALIGNMENT
+        } else if ec == EC_SYS64 {
+            nt = EXCEPTION_PRIV_INSTRUCTION
+        } else if ec == EC_BTI || ec == EC_PAC {
+            nt = if sig == SIGSEGV || sig == SIGBUS {
+                EXCEPTION_ACCESS_VIOLATION
+            } else {
+                EXCEPTION_ILLEGAL_INSTRUCTION
+            }
+            kind = if ec == EC_BTI { ACCESS_RAW_EXECUTE } else { ACCESS_RAW_READ }
+        } else if ec == EC_UNKNOWN || ec == EC_ILLEGAL_STATE || ec == EC_SVE_SIMD_FP || ec == EC_SVE || ec == EC_WFX {
+            nt = EXCEPTION_ILLEGAL_INSTRUCTION
+        } else if ec == EC_FP32 || ec == EC_FP64 {
+            nt = decode_fp_iss_ntstatus(esr & ESR_ISS_MASK)
+        } else if ec == EC_BREAKPOINT_LOW || ec == EC_BREAKPOINT_CUR || ec == EC_BKPT32 || ec == EC_BRK64 {
+            nt = EXCEPTION_BREAKPOINT
+        } else if ec == EC_SOFTSTEP_LOW || ec == EC_SOFTSTEP_CUR {
+            nt = EXCEPTION_SINGLE_STEP
+        } else if ec == EC_WATCHPT_LOW || ec == EC_WATCHPT_CUR {
+            nt = EXCEPTION_SINGLE_STEP
+            kind = if wnr { ACCESS_RAW_WRITE } else { ACCESS_RAW_READ }
+        }
+    } else {
+        // Software-raised signal (`esr == 0` or `EC_SVC64` from `raise()`), or
+        // stale/unrelated `ESR_ELx` from a prior kernel entry: classify by signal.
+        match sig {
+            11i32 | 10i32 => {
+                nt = EXCEPTION_ACCESS_VIOLATION
+                let clean_fault = fault_addr & VA_MASK_48
+                let clean_pc = pc & VA_MASK_48
+                if clean_pc != 0u64 && clean_fault == clean_pc {
+                    kind = ACCESS_RAW_EXECUTE
+                }
+            }
+            4i32 => {
+                nt = EXCEPTION_ILLEGAL_INSTRUCTION
+            }
+            5i32 => {
+                nt = EXCEPTION_BREAKPOINT
+            }
+            8i32 => {
+                nt = EXCEPTION_INT_DIVIDE_BY_ZERO
+            }
+            _ => {
+                nt = EXCEPTION_UNSUCCESSFUL
+            }
+        }
+    }
+    nt.to_u64() | (kind.to_u64() << 32u64)
+}
+
+/// Classify a Darwin signal + ARM64 `ESR_ELx` into its Windows exception code
+/// and memory `AccessKind`.
+///
+/// Prefers the hardware `ESR_ELx` syndrome when populated (distinguishing data
+/// aborts, instruction aborts, alignment faults, external/in-page aborts,
+/// privileged `MSR`/`MRS`, trapped FP exceptions, breakpoints, single-step,
+/// and watchpoints) and falls back to the Darwin signal number for `EC_UNKNOWN`
+/// or software-raised signals (`esr == 0`).
+pub fn classify_fault(sig: i32, fault_addr: u64, pc: u64, esr: u32) -> ClassifiedFault {
+    let packed = classify_fault_packed(sig, fault_addr, pc, esr)
+    let nt = (packed & 0xFFFF_FFFFu64).to_u32()
+    let kind_raw = packed >> 32u64
+    let kind = AccessKind.from_raw(kind_raw) ?? .Read
+    ClassifiedFault { ntstatus: nt, access_kind: kind }
+}
