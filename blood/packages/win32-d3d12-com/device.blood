@@ -288,6 +288,252 @@ pub fn device_create_command_allocator(
     com_finish_create(mut st, this_va, dh, .Allocator(AllocatorData { id: aid, list_type }), riid_va, pp_va)
 }
 
+/// Outcome of parsing a D3D12 PSO descriptor and checking `PipelineStore`'s
+/// deduplication cache so callers can compile misses without holding the
+/// `D3d12ComState` lock.
+pub enum PreparedPso {
+    Done(u32)
+    CompileCompute {
+        key: shader_types.Hash128
+        desc: d3d12_pipeline.ComputePipelineDesc
+    }
+    CompileGraphics {
+        key: shader_types.Hash128
+        desc: d3d12_pipeline.GraphicsPipelineDesc
+    }
+}
+
+priv fn finish_compute_pso_id(
+    mut st: D3d12ComState,
+    this_va: u64,
+    dh: ComHandle,
+    riid_va: u64,
+    pp_va: u64,
+    move be: D3d12Backend,
+    cid: d3d12_pipeline.ComputePsoId,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if pp_va == 0 {
+        let _ = be.psos.release_compute_pso(cid)
+        put_backend(mut st, move be)
+        return S_FALSE
+    }
+    put_backend(mut st, move be)
+    com_finish_create(mut st, this_va, dh, .ComputePso(ComputePsoData { id: cid }), riid_va, pp_va)
+}
+
+priv fn finish_graphics_pso_id(
+    mut st: D3d12ComState,
+    this_va: u64,
+    dh: ComHandle,
+    riid_va: u64,
+    pp_va: u64,
+    move be: D3d12Backend,
+    gid: d3d12_pipeline.GraphicsPsoId,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if pp_va == 0 {
+        let _ = be.psos.release_graphics_pso(gid)
+        put_backend(mut st, move be)
+        return S_FALSE
+    }
+    put_backend(mut st, move be)
+    com_finish_create(mut st, this_va, dh, .GraphicsPso(GraphicsPsoData { id: gid }), riid_va, pp_va)
+}
+
+/// Adopt a `ComputePipeline` compiled outside the `D3d12ComState` lock.
+pub fn device_adopt_compute_pso(
+    mut st: D3d12ComState,
+    this_va: u64,
+    riid_va: u64,
+    pp_va: u64,
+    key: shader_types.Hash128,
+    move pso: d3d12_pipeline.ComputePipeline,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some(dh) = resolve_device(st, this_va) else {
+        pso.close()
+        return E_INVALIDARG
+    }
+    let .Some(be) = take_backend(mut st) else {
+        pso.close()
+        return DXGI_ERROR_DEVICE_REMOVED
+    }
+    let rem = check_device_alive_or_removed(be)
+    if rem != S_OK {
+        pso.close()
+        put_backend(mut st, move be)
+        return rem
+    }
+    let cid = match (try be.psos.adopt_compute_pso(key, move pso)) {
+        .Ok(id) => id
+        .Err(e) => {
+            st.last_error_msg = e.message()
+            put_backend(mut st, move be)
+            return e.to_hresult()
+        }
+    }
+    finish_compute_pso_id(mut st, this_va, dh, riid_va, pp_va, move be, cid)
+}
+
+/// Adopt a `GraphicsPipeline` compiled outside the `D3d12ComState` lock.
+pub fn device_adopt_graphics_pso(
+    mut st: D3d12ComState,
+    this_va: u64,
+    riid_va: u64,
+    pp_va: u64,
+    key: shader_types.Hash128,
+    move pso: d3d12_pipeline.GraphicsPipeline,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some(dh) = resolve_device(st, this_va) else {
+        pso.close()
+        return E_INVALIDARG
+    }
+    let .Some(be) = take_backend(mut st) else {
+        pso.close()
+        return DXGI_ERROR_DEVICE_REMOVED
+    }
+    let rem = check_device_alive_or_removed(be)
+    if rem != S_OK {
+        pso.close()
+        put_backend(mut st, move be)
+        return rem
+    }
+    let gid = match (try be.psos.adopt_graphics_pso(key, move pso)) {
+        .Ok(id) => id
+        .Err(e) => {
+            st.last_error_msg = e.message()
+            put_backend(mut st, move be)
+            return e.to_hresult()
+        }
+    }
+    finish_graphics_pso_id(mut st, this_va, dh, riid_va, pp_va, move be, gid)
+}
+
+/// `ID3D12Device::CreateGraphicsPipelineState` (slot 10) descriptor parse + cache check.
+pub fn device_prepare_graphics_pso(
+    mut st: D3d12ComState,
+    this_va: u64,
+    desc_va: u64,
+    riid_va: u64,
+    pp_va: u64,
+) -> PreparedPso needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_va)
+    let .Some(dh) = resolve_device(st, this_va) else { return .Done(E_INVALIDARG) }
+    if desc_va == 0 || !guest_range_ok(desc_va, GRAPHICS_PSO_DESC_SIZE) {
+        return .Done(E_INVALIDARG)
+    }
+    let rs_va = port_guest_mem.GuestMemSys.rd_u64(desc_va)
+    let vs = match read_shader_bytecode_opt(desc_va + 8) {
+        .Ok(.Some(s)) => move s
+        .Ok(.None) => return .Done(E_INVALIDARG)
+        .Err(hr) => return .Done(hr)
+    }
+    let ps = match read_shader_bytecode_opt(desc_va + 24) {
+        .Ok(s) => move s
+        .Err(hr) => return .Done(hr)
+    }
+    let ds = match read_shader_bytecode_opt(desc_va + 40) {
+        .Ok(s) => move s
+        .Err(hr) => return .Done(hr)
+    }
+    let hs = match read_shader_bytecode_opt(desc_va + 56) {
+        .Ok(s) => move s
+        .Err(hr) => return .Done(hr)
+    }
+    let gs = match read_shader_bytecode_opt(desc_va + 72) {
+        .Ok(s) => move s
+        .Err(hr) => return .Done(hr)
+    }
+    let so_entries = port_guest_mem.GuestMemSys.rd_u32(desc_va + 96)
+    let blend = read_blend_desc(desc_va + 120)
+    let sample_mask = port_guest_mem.GuestMemSys.rd_u32(desc_va + 448)
+    let rasterizer = read_rasterizer_desc(desc_va + 452)
+    let depth_stencil = read_depth_stencil_desc(desc_va + 496)
+    let il_ptr = port_guest_mem.GuestMemSys.rd_u64(desc_va + 552)
+    let il_count = port_guest_mem.GuestMemSys.rd_u32(desc_va + 560).to_u64()
+    if il_count > MAX_INPUT_ELEMENTS || (il_count > 0 && guest_array_ok(il_ptr, il_count, INPUT_ELEMENT_DESC_SIZE).is_none()) {
+        return .Done(E_INVALIDARG)
+    }
+    let input_elements: Vec<shader_types.InputElement> = Vec.with_capacity(il_count)
+    for i in 0u64..il_count {
+        let .Some(ea) = checked_elem_addr(il_ptr, i, INPUT_ELEMENT_DESC_SIZE) else { return .Done(E_INVALIDARG) }
+        let name_va = port_guest_mem.GuestMemSys.rd_u64(ea)
+        if name_va == 0 {
+            return .Done(E_INVALIDARG)
+        }
+        let sem = match (try win32_rt_base.read_cstr_u8_lossy(name_va, MAX_SEMANTIC_NAME_BYTES)) {
+            .Ok(s) => s
+            .Err(_) => return .Done(E_INVALIDARG)
+        }
+        input_elements.push(shader_types.InputElement {
+            semantic_name: sem
+            semantic_index: port_guest_mem.GuestMemSys.rd_u32(ea + 8)
+            format: port_guest_mem.GuestMemSys.rd_u32(ea + 12)
+            input_slot: port_guest_mem.GuestMemSys.rd_u32(ea + 16)
+            aligned_byte_offset: port_guest_mem.GuestMemSys.rd_u32(ea + 20)
+            input_slot_class: port_guest_mem.GuestMemSys.rd_u32(ea + 24)
+            instance_data_step_rate: port_guest_mem.GuestMemSys.rd_u32(ea + 28)
+        })
+    }
+    let strip_cut_value = port_guest_mem.GuestMemSys.rd_u32(desc_va + 568)
+    let topology_type = port_guest_mem.GuestMemSys.rd_u32(desc_va + 572)
+    let num_rt = port_guest_mem.GuestMemSys.rd_u32(desc_va + 576).to_u64()
+    if num_rt > 8 {
+        return .Done(E_INVALIDARG)
+    }
+    let rtv_formats: Vec<u32> = Vec.with_capacity(num_rt)
+    for i in 0u64..num_rt {
+        rtv_formats.push(port_guest_mem.GuestMemSys.rd_u32(desc_va + 580 + i * 4))
+    }
+    let dsv_format = port_guest_mem.GuestMemSys.rd_u32(desc_va + 612)
+    let raw_sc = port_guest_mem.GuestMemSys.rd_u32(desc_va + 616)
+    let sample_count = if raw_sc == 0 { 1u32 } else { raw_sc }
+
+    let .Some(be) = take_backend(mut st) else { return .Done(DXGI_ERROR_DEVICE_REMOVED) }
+    let rem = check_device_alive_or_removed(be)
+    if rem != S_OK {
+        put_backend(mut st, move be)
+        return .Done(rem)
+    }
+    let rs_desc = match lookup_root_sig_desc_opt(st, be.psos, rs_va) {
+        .Ok(d) => move d
+        .Err(hr) => {
+            put_backend(mut st, move be)
+            return .Done(hr)
+        }
+    }
+    let pso_desc = d3d12_pipeline.GraphicsPipelineDesc {
+        vs: move vs
+        ps: move ps
+        hs: move hs
+        ds: move ds
+        gs: move gs
+        has_stream_output: so_entries != 0
+        root_signature: move rs_desc
+        blend: move blend
+        sample_mask
+        rasterizer
+        depth_stencil
+        input_elements: move input_elements
+        rtv_formats: move rtv_formats
+        dsv_format
+        topology_type
+        strip_cut_value
+        sample_count
+    }
+    let key = pso_desc.cache_key()
+    match (try be.psos.try_retain_graphics_pso(key)) {
+        .Ok(.Some(gid)) => .Done(finish_graphics_pso_id(mut st, this_va, dh, riid_va, pp_va, move be, gid))
+        .Ok(.None) => {
+            put_backend(mut st, move be)
+            .CompileGraphics { key, desc: move pso_desc }
+        }
+        .Err(e) => {
+            st.last_error_msg = e.message()
+            put_backend(mut st, move be)
+            .Done(e.to_hresult())
+        }
+    }
+}
+
 /// `ID3D12Device::CreateGraphicsPipelineState` (slot 10).
 pub fn device_create_graphics_pso(
     mut st: D3d12ComState,
@@ -415,6 +661,57 @@ pub fn device_create_graphics_pso(
     }
     put_backend(mut st, move be)
     com_finish_create(mut st, this_va, dh, .GraphicsPso(GraphicsPsoData { id: gid }), riid_va, pp_va)
+}
+
+/// `ID3D12Device::CreateComputePipelineState` (slot 11) descriptor parse + cache check.
+pub fn device_prepare_compute_pso(
+    mut st: D3d12ComState,
+    this_va: u64,
+    desc_va: u64,
+    riid_va: u64,
+    pp_va: u64,
+) -> PreparedPso needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_va)
+    let .Some(dh) = resolve_device(st, this_va) else { return .Done(E_INVALIDARG) }
+    if desc_va == 0 || !guest_range_ok(desc_va, COMPUTE_PSO_DESC_SIZE) {
+        return .Done(E_INVALIDARG)
+    }
+    let rs_va = port_guest_mem.GuestMemSys.rd_u64(desc_va)
+    let cs = match read_shader_bytecode_opt(desc_va + 8) {
+        .Ok(.Some(s)) => move s
+        .Ok(.None) => return .Done(E_INVALIDARG)
+        .Err(hr) => return .Done(hr)
+    }
+    let .Some(be) = take_backend(mut st) else { return .Done(DXGI_ERROR_DEVICE_REMOVED) }
+    let rem = check_device_alive_or_removed(be)
+    if rem != S_OK {
+        put_backend(mut st, move be)
+        return .Done(rem)
+    }
+    let rs_desc = match lookup_root_sig_desc_opt(st, be.psos, rs_va) {
+        .Ok(d) => move d
+        .Err(hr) => {
+            put_backend(mut st, move be)
+            return .Done(hr)
+        }
+    }
+    let pso_desc = d3d12_pipeline.ComputePipelineDesc {
+        shader: move cs
+        root_signature: move rs_desc
+    }
+    let key = pso_desc.cache_key()
+    match (try be.psos.try_retain_compute_pso(key)) {
+        .Ok(.Some(cid)) => .Done(finish_compute_pso_id(mut st, this_va, dh, riid_va, pp_va, move be, cid))
+        .Ok(.None) => {
+            put_backend(mut st, move be)
+            .CompileCompute { key, desc: move pso_desc }
+        }
+        .Err(e) => {
+            st.last_error_msg = e.message()
+            put_backend(mut st, move be)
+            .Done(e.to_hresult())
+        }
+    }
 }
 
 /// `ID3D12Device::CreateComputePipelineState` (slot 11).
