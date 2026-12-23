@@ -1,0 +1,875 @@
+/// D3D12 COM child & standalone object methods:
+/// - `ID3D12CommandQueue` (slots `8..=18`)
+/// - `ID3D12CommandAllocator` (slot `8`)
+/// - `ID3D12Resource` / `Resource2` (slots `8..=16`)
+/// - `ID3D12Heap` / `Heap1` (slots `8..=9`)
+/// - `ID3D12DescriptorHeap` (slots `8..=10`)
+/// - `ID3D12Fence` / `Fence1` (slots `8..=11`)
+/// - `ID3D12PipelineState` (slot `8`)
+/// - `ID3DBlob` (slots `3..=4`)
+/// - `ID3D12RootSignatureDeserializer` (slot `3`)
+/// - `ID3D12VersionedRootSignatureDeserializer` (slots `3..=4`)
+namespace win32_d3d12_com
+
+// ---------------------------------------------------------------------------
+// ID3D12CommandQueue (slots 8..=18)
+// ---------------------------------------------------------------------------
+
+priv fn lookup_queue(st: D3d12ComState, va: u64) -> Option<QueueData> needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(va) else { return .None }
+    match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .Queue(q) => .Some(q)
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn lookup_fence(st: D3d12ComState, va: u64) -> Option<FenceData> needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(va) else { return .None }
+    match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .Fence(f) => .Some(f)
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+/// `ID3D12CommandQueue::ExecuteCommandLists` (slot 10).
+pub fn queue_execute_command_lists(
+    mut st: D3d12ComState,
+    this_va: u64,
+    num_lists: u32,
+    lists_va: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(q) = lookup_queue(st, this_va) else { return }
+    let n = num_lists.to_u64()
+    if n == 0 {
+        return
+    }
+    if n > MAX_CMDLIST_BATCH || guest_array_ok(lists_va, n, 8).is_none() {
+        return
+    }
+    let ids: Vec<d3d12_cmdlist.CmdListId> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let .Some(ea) = checked_elem_addr(lists_va, i, 8) else { return }
+        let p = port_guest_mem.GuestMemSys.rd_u64(ea)
+        let .Some(h) = st.resolve_handle(p) else { return }
+        let cl_opt: Option<CmdListData> = match st.slots[h.index().to_u64()].entry {
+            .Some(e) => match e.payload {
+                .CmdList(cl) => .Some(cl)
+                _ => .None
+            }
+            .None => .None
+        }
+        let .Some(cl) = cl_opt else { return }
+        if cl.failed || cl.is_open {
+            return
+        }
+        ids.push(cl.id)
+    }
+    let .Some(be) = take_backend(mut st) else { return }
+    let res = try be.cmd.execute_command_lists(mut be.dev, q.id, ids.view_of())
+    put_backend(mut st, move be)
+    record_cmd_void(mut st, res)
+}
+
+/// `ID3D12CommandQueue::Signal` (slot 14).
+pub fn queue_signal(
+    mut st: D3d12ComState,
+    this_va: u64,
+    fence_va: u64,
+    value: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(q) = lookup_queue(st, this_va) else { return E_INVALIDARG }
+    let .Some(f) = lookup_fence(st, fence_va) else { return E_INVALIDARG }
+    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
+    let hr = match (try be.cmd.queue_signal(be.dev, q.id, f.id, value)) {
+        .Ok(_) => S_OK
+        .Err(e) => e.to_hresult()
+    }
+    put_backend(mut st, move be)
+    hr
+}
+
+/// `ID3D12CommandQueue::Wait` (slot 15).
+pub fn queue_wait(
+    mut st: D3d12ComState,
+    this_va: u64,
+    fence_va: u64,
+    value: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(q) = lookup_queue(st, this_va) else { return E_INVALIDARG }
+    let .Some(f) = lookup_fence(st, fence_va) else { return E_INVALIDARG }
+    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
+    let hr = match (try be.cmd.queue_wait(be.dev, q.id, f.id, value)) {
+        .Ok(_) => S_OK
+        .Err(e) => e.to_hresult()
+    }
+    put_backend(mut st, move be)
+    hr
+}
+
+/// `ID3D12CommandQueue::GetTimestampFrequency` (slot 16).
+pub fn queue_get_timestamp_frequency(
+    st: D3d12ComState,
+    this_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lookup_queue(st, this_va).is_none() || out_va == 0 {
+        return E_INVALIDARG
+    }
+    let hw = port_guest_mem.cntfrq()
+    let freq = if hw == 0 { FALLBACK_TIMESTAMP_FREQUENCY } else { hw }
+    if !write_guest_u64(out_va, freq) {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+/// `ID3D12CommandQueue::GetClockCalibration` (slot 17).
+/// Returns honest `E_NOTIMPL` (synchronized GPU/CPU timestamp sampling is not
+/// exposed by `d3d12_resources`).
+pub fn queue_get_clock_calibration(
+    st: D3d12ComState,
+    this_va: u64,
+    gpu_va: u64,
+    cpu_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lookup_queue(st, this_va).is_none() || gpu_va == 0 || cpu_va == 0 {
+        return E_INVALIDARG
+    }
+    E_NOTIMPL
+}
+
+/// `ID3D12CommandQueue::GetDesc` (slot 18, MSVC hidden-`RDX` sret).
+pub fn queue_get_desc(
+    st: D3d12ComState,
+    this_va: u64,
+    ret_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ret_va != 0 {
+        let d = match lookup_queue(st, this_va) {
+            .Some(q) => q.desc
+            .None => d3d12_types.CommandQueueDesc.default()
+        }
+        let _ = write_command_queue_desc(ret_va, d)
+    }
+    ret_va
+}
+
+priv fn dispatch_queue_slots(
+    mut st: D3d12ComState,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    match slot {
+        8 | 9 => E_NOTIMPL.to_u64() // UpdateTileMappings, CopyTileMappings
+        10 => {
+            queue_execute_command_lists(mut st, args.rcx, args.u32(1), args.r8)
+            0
+        }
+        11 | 12 | 13 => 0 // SetMarker, BeginEvent, EndEvent
+        14 => queue_signal(mut st, args.rcx, args.rdx, args.r8).to_u64()
+        15 => queue_wait(mut st, args.rcx, args.rdx, args.r8).to_u64()
+        16 => queue_get_timestamp_frequency(st, args.rcx, args.rdx).to_u64()
+        17 => queue_get_clock_calibration(st, args.rcx, args.rdx, args.r8).to_u64()
+        18 => queue_get_desc(st, args.rcx, args.rdx)
+        _ => E_NOTIMPL.to_u64()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ID3D12CommandAllocator (slot 8)
+// ---------------------------------------------------------------------------
+
+/// `ID3D12CommandAllocator::Reset` (slot 8).
+pub fn allocator_reset(
+    mut st: D3d12ComState,
+    this_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(aid) = resolve_allocator_id(st, this_va) else { return E_INVALIDARG }
+    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
+    let hr = match (try be.cmd.reset_command_allocator(be.dev, aid)) {
+        .Ok(_) => S_OK
+        .Err(e) => e.to_hresult()
+    }
+    put_backend(mut st, move be)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// ID3D12Resource / ID3D12Resource2 (slots 8..=16)
+// ---------------------------------------------------------------------------
+
+priv fn lookup_resource(st: D3d12ComState, va: u64) -> Option<ResourceData> needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(va) else { return .None }
+    match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .Resource(r) => .Some(r)
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+/// `ID3D12Resource::Map` (slot 8).
+/// Exposes the CPU pointer returned directly by `d3d12_resources.map_resource`
+/// for CPU-accessible (`UPLOAD` / `READBACK` / mappable `CUSTOM`) buffers.
+pub fn resource_map(
+    mut st: D3d12ComState,
+    this_va: u64,
+    subresource: u32,
+    _read_range_va: u64,
+    pp_data_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_data_va)
+    let .Some(r) = lookup_resource(st, this_va) else { return E_INVALIDARG }
+    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
+    let res = try be.dev.map_resource(r.id, subresource)
+    put_backend(mut st, move be)
+    match res {
+        .Ok(ptr) => {
+            if pp_data_va != 0 {
+                let _ = write_guest_u64(pp_data_va, ptr)
+            }
+            S_OK
+        }
+        .Err(e) => e.to_hresult()
+    }
+}
+
+/// `ID3D12Resource::Unmap` (slot 9).
+pub fn resource_unmap(
+    mut st: D3d12ComState,
+    this_va: u64,
+    subresource: u32,
+    _written_range_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(r) = lookup_resource(st, this_va) else { return }
+    let .Some(be) = take_backend(mut st) else { return }
+    let res = try be.dev.unmap_resource(r.id, subresource)
+    put_backend(mut st, move be)
+    record_res_void(mut st, res)
+}
+
+/// `ID3D12Resource::GetDesc` (slot 10, MSVC hidden-`RDX` sret).
+pub fn resource_get_desc(
+    mut st: D3d12ComState,
+    this_va: u64,
+    ret_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ret_va != 0 {
+        let d = if lookup_resource(st, this_va) is .Some(r) && take_backend(mut st) is .Some(be) {
+            let desc = match (try be.dev.get_resource(r.id)) {
+                .Ok(rv) => rv.desc()
+                .Err(_) => d3d12_types.ResourceDesc.default()
+            }
+            put_backend(mut st, move be)
+            desc
+        } else {
+            d3d12_types.ResourceDesc.default()
+        }
+        let _ = write_resource_desc(ret_va, d)
+    }
+    ret_va
+}
+
+/// `ID3D12Resource2::GetDesc1` (slot 16, MSVC hidden-`RDX` sret, 72 bytes).
+pub fn resource_get_desc1(
+    mut st: D3d12ComState,
+    this_va: u64,
+    ret_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ret_va != 0 {
+        let _ = zero_guest_range(ret_va, RESOURCE_DESC1_SIZE)
+        let _ = resource_get_desc(mut st, this_va, ret_va)
+    }
+    ret_va
+}
+
+/// `ID3D12Resource::GetGPUVirtualAddress` (slot 11, returns `u64` in `RAX`).
+pub fn resource_get_gpu_virtual_address(
+    mut st: D3d12ComState,
+    this_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(r) = lookup_resource(st, this_va) else { return 0 }
+    let .Some(be) = take_backend(mut st) else { return 0 }
+    let va = match (try be.dev.get_resource(r.id)) {
+        .Ok(rv) => rv.gpu_virtual_address()
+        .Err(_) => 0
+    }
+    put_backend(mut st, move be)
+    va
+}
+
+priv fn compute_subresource_byte_len(
+    desc: d3d12_types.ResourceDesc,
+    subresource: u32,
+    box_opt: Option<d3d12_resources.SubresourceBox>,
+    row_pitch: u64,
+    depth_pitch: u64,
+) -> Result<(u64, u64, u64), u32> {
+    if desc.is_buffer() {
+        if subresource != 0 {
+            return .Err(E_INVALIDARG)
+        }
+        let len = match box_opt {
+            .None => desc.width
+            .Some(b) => {
+                if b.left > b.right {
+                    return .Err(E_INVALIDARG)
+                }
+                (b.right - b.left).to_u64()
+            }
+        }
+        if len > MAX_SUBRESOURCE_IO_SIZE {
+            return .Err(E_OUTOFMEMORY)
+        }
+        return .Ok((len, row_pitch, depth_pitch))
+    }
+    let mips = desc.resolved_mip_levels()
+    let arr = desc.array_size()
+    let total = desc.subresource_count()
+    if mips == 0 || arr == 0 || subresource.to_u64() >= total {
+        return .Err(E_INVALIDARG)
+    }
+    let mip = subresource % mips
+    let mw = std.num.max((desc.width >> mip.to_u64()).to_u32(), 1)
+    let mh = std.num.max(desc.height >> mip, 1)
+    let md = std.num.max(desc.depth() >> mip, 1)
+    let (w, h, d): (u64, u64, u64) = match box_opt {
+        .None => (mw.to_u64(), mh.to_u64(), md.to_u64())
+        .Some(b) => {
+            if b.left > b.right || b.top > b.bottom || b.front > b.back {
+                return .Err(E_INVALIDARG)
+            }
+            if b.right > mw || b.bottom > mh || b.back > md {
+                return .Err(E_INVALIDARG)
+            }
+            ((b.right - b.left).to_u64(), (b.bottom - b.top).to_u64(), (b.back - b.front).to_u64())
+        }
+    }
+    if w == 0 || h == 0 || d == 0 {
+        return .Ok((0, row_pitch, depth_pitch))
+    }
+    let fi = d3d12_types.format_info(desc.format)
+    let bw = std.num.max(fi.block_w, 1).to_u64()
+    let bh = std.num.max(fi.block_h, 1).to_u64()
+    if fi.bytes == 0 {
+        return .Err(E_INVALIDARG)
+    }
+    let .Some(blocks_w) = div_ceil_u64(w, bw) else { return .Err(E_INVALIDARG) }
+    let .Some(rows) = div_ceil_u64(h, bh) else { return .Err(E_INVALIDARG) }
+    let unpadded = match (try port_bytes.checked_mul_u64(blocks_w, fi.bytes.to_u64())) {
+        .Ok(v) => v
+        .Err(_) => return .Err(E_INVALIDARG)
+    }
+    let bpr = if row_pitch == 0 { unpadded } else { row_pitch }
+    let slice_bytes = match (try port_bytes.checked_mul_u64(bpr, rows)) {
+        .Ok(v) => v
+        .Err(_) => return .Err(E_INVALIDARG)
+    }
+    let dp = if depth_pitch == 0 { slice_bytes } else { depth_pitch }
+    let prior_slices = match (try port_bytes.checked_mul_u64(d - 1, dp)) {
+        .Ok(v) => v
+        .Err(_) => return .Err(E_INVALIDARG)
+    }
+    let bytes = match (try port_bytes.checked_add_u64(prior_slices, slice_bytes)) {
+        .Ok(v) => v
+        .Err(_) => return .Err(E_INVALIDARG)
+    }
+    if bytes > MAX_SUBRESOURCE_IO_SIZE {
+        return .Err(E_OUTOFMEMORY)
+    }
+    .Ok((bytes, bpr, if d > 1 { dp } else { depth_pitch }))
+}
+
+/// `ID3D12Resource::WriteToSubresource` (slot 12).
+pub fn resource_write_to_subresource(
+    mut st: D3d12ComState,
+    this_va: u64,
+    subresource: u32,
+    box_va: u64,
+    src_va: u64,
+    src_row_pitch: u32,
+    src_depth_pitch: u32,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(r) = lookup_resource(st, this_va) else { return E_INVALIDARG }
+    let box_opt: Option<d3d12_resources.SubresourceBox> = if box_va == 0 {
+        .None
+    } else {
+        let .Some(b) = read_box(box_va) else { return E_INVALIDARG }
+        .Some(b)
+    }
+    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
+    let desc = match (try be.dev.get_resource(r.id)) {
+        .Ok(rv) => rv.desc()
+        .Err(e) => {
+            put_backend(mut st, move be)
+            return e.to_hresult()
+        }
+    }
+    let (byte_len, bpr, dp) = match compute_subresource_byte_len(desc, subresource, box_opt, src_row_pitch.to_u64(), src_depth_pitch.to_u64()) {
+        .Ok(v) => v
+        .Err(hr) => {
+            put_backend(mut st, move be)
+            return hr
+        }
+    }
+    if byte_len == 0 {
+        put_backend(mut st, move be)
+        return S_OK
+    }
+    if src_va == 0 {
+        put_backend(mut st, move be)
+        return E_POINTER
+    }
+    let .Some(buf) = read_guest_bytes(src_va, byte_len) else {
+        put_backend(mut st, move be)
+        return E_INVALIDARG
+    }
+    let hr = match (try be.dev.write_subresource(r.id, subresource, box_opt, buf.view_of(), bpr, dp)) {
+        .Ok(_) => S_OK
+        .Err(e) => e.to_hresult()
+    }
+    put_backend(mut st, move be)
+    hr
+}
+
+/// `ID3D12Resource::ReadFromSubresource` (slot 13).
+pub fn resource_read_from_subresource(
+    mut st: D3d12ComState,
+    this_va: u64,
+    dst_va: u64,
+    dst_row_pitch: u32,
+    dst_depth_pitch: u32,
+    subresource: u32,
+    box_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(r) = lookup_resource(st, this_va) else { return E_INVALIDARG }
+    let box_opt: Option<d3d12_resources.SubresourceBox> = if box_va == 0 {
+        .None
+    } else {
+        let .Some(b) = read_box(box_va) else { return E_INVALIDARG }
+        .Some(b)
+    }
+    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
+    let desc = match (try be.dev.get_resource(r.id)) {
+        .Ok(rv) => rv.desc()
+        .Err(e) => {
+            put_backend(mut st, move be)
+            return e.to_hresult()
+        }
+    }
+    let (byte_len, bpr, dp) = match compute_subresource_byte_len(desc, subresource, box_opt, dst_row_pitch.to_u64(), dst_depth_pitch.to_u64()) {
+        .Ok(v) => v
+        .Err(hr) => {
+            put_backend(mut st, move be)
+            return hr
+        }
+    }
+    if byte_len == 0 {
+        put_backend(mut st, move be)
+        return S_OK
+    }
+    if dst_va == 0 {
+        put_backend(mut st, move be)
+        return E_POINTER
+    }
+    let buf = Vec.zeroed_u8(byte_len)
+    let hr = match (try be.dev.read_subresource(r.id, subresource, box_opt, mut buf.view_of_mut(), bpr, dp)) {
+        .Ok(_) => if write_guest_bytes(dst_va, buf.view_of()) { S_OK } else { E_INVALIDARG }
+        .Err(e) => e.to_hresult()
+    }
+    put_backend(mut st, move be)
+    hr
+}
+
+/// `ID3D12Resource::GetHeapProperties` (slot 14).
+pub fn resource_get_heap_properties(
+    mut st: D3d12ComState,
+    this_va: u64,
+    props_va: u64,
+    flags_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(r) = lookup_resource(st, this_va) else { return E_INVALIDARG }
+    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
+    let props = match (try be.dev.get_resource(r.id)) {
+        .Ok(rv) => rv.heap_properties()
+        .Err(e) => {
+            put_backend(mut st, move be)
+            return e.to_hresult()
+        }
+    }
+    put_backend(mut st, move be)
+    if props_va != 0 {
+        let p = d3d12_types.HeapProperties {
+            heap_type: props.heap_type
+            cpu_page_property: props.cpu_page_property
+            memory_pool_preference: props.memory_pool_preference
+            creation_node_mask: 1
+            visible_node_mask: 1
+        }
+        let _ = write_heap_properties(props_va, p)
+    }
+    if flags_va != 0 {
+        let _ = write_guest_u32(flags_va, r.heap_flags)
+    }
+    S_OK
+}
+
+priv fn dispatch_resource_slots(
+    mut st: D3d12ComState,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    match slot {
+        8 => resource_map(mut st, args.rcx, args.u32(1), args.r8, args.r9).to_u64()
+        9 => {
+            resource_unmap(mut st, args.rcx, args.u32(1), args.r8)
+            0
+        }
+        10 => resource_get_desc(mut st, args.rcx, args.rdx)
+        11 => resource_get_gpu_virtual_address(mut st, args.rcx)
+        12 => resource_write_to_subresource(
+            mut st, args.rcx, args.u32(1), args.r8, args.r9, args.u32(4), args.u32(5),
+        ).to_u64()
+        13 => resource_read_from_subresource(
+            mut st, args.rcx, args.rdx, args.u32(2), args.u32(3), args.u32(4), args.arg(5),
+        ).to_u64()
+        14 => resource_get_heap_properties(mut st, args.rcx, args.rdx, args.r8).to_u64()
+        15 => {
+            zero_out_ptr(args.r8) // GetProtectedResourceSession
+            E_NOTIMPL.to_u64()
+        }
+        16 => resource_get_desc1(mut st, args.rcx, args.rdx)
+        _ => E_NOTIMPL.to_u64()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ID3D12Heap / ID3D12Heap1 (slots 8..=9)
+// ---------------------------------------------------------------------------
+
+/// `ID3D12Heap::GetDesc` (slot 8, MSVC hidden-`RDX` sret).
+pub fn heap_get_desc(
+    mut st: D3d12ComState,
+    this_va: u64,
+    ret_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ret_va != 0 {
+        let d = if resolve_heap_id(st, this_va) is .Some(hid) && take_backend(mut st) is .Some(be) {
+            let desc = match (try be.dev.get_heap(hid)) {
+                .Ok(hv) => hv.desc()
+                .Err(_) => d3d12_types.HeapDesc.default()
+            }
+            put_backend(mut st, move be)
+            desc
+        } else {
+            d3d12_types.HeapDesc.default()
+        }
+        let _ = write_heap_desc(ret_va, d)
+    }
+    ret_va
+}
+
+// ---------------------------------------------------------------------------
+// ID3D12DescriptorHeap (slots 8..=10, ALL three are MSVC hidden-`RDX` sret!)
+// ---------------------------------------------------------------------------
+
+priv fn lookup_desc_heap(st: D3d12ComState, va: u64) -> Option<DescHeapData> needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(va) else { return .None }
+    match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .DescHeap(dh) => .Some(dh)
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+/// `ID3D12DescriptorHeap::GetDesc` (slot 8, MSVC hidden-`RDX` sret).
+pub fn desc_heap_get_desc(
+    st: D3d12ComState,
+    this_va: u64,
+    ret_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ret_va != 0 {
+        let d = match lookup_desc_heap(st, this_va) {
+            .Some(dh) => dh.desc
+            .None => d3d12_types.DescriptorHeapDesc.default()
+        }
+        let _ = write_descriptor_heap_desc(ret_va, d)
+    }
+    ret_va
+}
+
+/// `ID3D12DescriptorHeap::GetCPUDescriptorHandleForHeapStart` (slot 9, MSVC hidden-`RDX` sret).
+pub fn desc_heap_get_cpu_start(
+    mut st: D3d12ComState,
+    this_va: u64,
+    ret_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ret_va != 0 {
+        let ptr = if lookup_desc_heap(st, this_va) is .Some(dh) && take_backend(mut st) is .Some(be) {
+            let p = match (try be.dev.get_desc_heap(dh.id)) {
+                .Ok(hv) => hv.cpu_descriptor_handle_for_heap_start().ptr
+                .Err(_) => 0
+            }
+            put_backend(mut st, move be)
+            p
+        } else {
+            0
+        }
+        let _ = write_guest_u64(ret_va, ptr)
+    }
+    ret_va
+}
+
+/// `ID3D12DescriptorHeap::GetGPUDescriptorHandleForHeapStart` (slot 10, MSVC hidden-`RDX` sret).
+pub fn desc_heap_get_gpu_start(
+    mut st: D3d12ComState,
+    this_va: u64,
+    ret_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ret_va != 0 {
+        let ptr = if lookup_desc_heap(st, this_va) is .Some(dh) && take_backend(mut st) is .Some(be) {
+            let p = match (try be.dev.get_desc_heap(dh.id)) {
+                .Ok(hv) => hv.gpu_descriptor_handle_for_heap_start().ptr
+                .Err(_) => 0
+            }
+            put_backend(mut st, move be)
+            p
+        } else {
+            0
+        }
+        let _ = write_guest_u64(ret_va, ptr)
+    }
+    ret_va
+}
+
+priv fn dispatch_desc_heap_slots(
+    mut st: D3d12ComState,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        8 => desc_heap_get_desc(st, args.rcx, args.rdx)
+        9 => desc_heap_get_cpu_start(mut st, args.rcx, args.rdx)
+        10 => desc_heap_get_gpu_start(mut st, args.rcx, args.rdx)
+        _ => E_NOTIMPL.to_u64()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ID3D12Fence / ID3D12Fence1 (slots 8..=11)
+// ---------------------------------------------------------------------------
+
+/// `ID3D12Fence::GetCompletedValue` (slot 8, returns `u64` in `RAX`).
+pub fn fence_get_completed_value(
+    mut st: D3d12ComState,
+    this_va: u64,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(f) = lookup_fence(st, this_va) else { return std.u64.MAX }
+    let .Some(be) = take_backend(mut st) else { return std.u64.MAX }
+    let v = match (try be.dev.fence_completed_value(f.id)) {
+        .Ok(val) => val
+        .Err(_) => std.u64.MAX
+    }
+    put_backend(mut st, move be)
+    v
+}
+
+/// `ID3D12Fence::SetEventOnCompletion` (slot 9).
+/// When `event_handle == 0`, blocks until the fence reaches `value` (per D3D12
+/// spec). Non-null Win32 event `HANDLE`s return honest `E_NOTIMPL` until wired
+/// to a kernel32 event-signaling bridge.
+pub fn fence_set_event_on_completion(
+    mut st: D3d12ComState,
+    this_va: u64,
+    value: u64,
+    event_handle: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(f) = lookup_fence(st, this_va) else { return E_INVALIDARG }
+    if event_handle != 0 {
+        return E_NOTIMPL
+    }
+    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
+    let hr = match (try be.dev.fence_wait_forever(f.id, value)) {
+        .Ok(_) => S_OK
+        .Err(e) => e.to_hresult()
+    }
+    put_backend(mut st, move be)
+    hr
+}
+
+/// `ID3D12Fence::Signal` (slot 10, CPU-side).
+pub fn fence_signal(
+    mut st: D3d12ComState,
+    this_va: u64,
+    value: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some(f) = lookup_fence(st, this_va) else { return E_INVALIDARG }
+    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
+    let hr = match (try be.dev.fence_signal_cpu(f.id, value)) {
+        .Ok(_) => S_OK
+        .Err(e) => e.to_hresult()
+    }
+    put_backend(mut st, move be)
+    hr
+}
+
+/// `ID3D12Fence1::GetCreationFlags` (slot 11).
+pub fn fence_get_creation_flags(
+    st: D3d12ComState,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    match lookup_fence(st, this_va) {
+        .Some(f) => f.flags
+        .None => 0
+    }
+}
+
+priv fn dispatch_fence_slots(
+    mut st: D3d12ComState,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    match slot {
+        8 => fence_get_completed_value(mut st, args.rcx)
+        9 => fence_set_event_on_completion(mut st, args.rcx, args.rdx, args.r8).to_u64()
+        10 => fence_signal(mut st, args.rcx, args.rdx).to_u64()
+        11 => fence_get_creation_flags(st, args.rcx).to_u64()
+        _ => E_NOTIMPL.to_u64()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ID3D12PipelineState (slot 8)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_pso_slots(
+    st: D3d12ComState,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        8 => {
+            zero_out_ptr(args.rdx) // GetCachedBlob
+            if st.resolve_handle(args.rcx).is_none() {
+                return E_INVALIDARG.to_u64()
+            }
+            E_NOTIMPL.to_u64()
+        }
+        _ => E_NOTIMPL.to_u64()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ID3DBlob (slots 3..=4)
+// ---------------------------------------------------------------------------
+
+priv fn lookup_blob(st: D3d12ComState, va: u64) -> Option<BlobData> needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(va) else { return .None }
+    match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .Blob(b) => .Some(b)
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+/// `ID3DBlob::GetBufferPointer` (slot 3).
+pub fn blob_get_buffer_pointer(st: D3d12ComState, this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match lookup_blob(st, this_va) {
+        .Some(b) => if b.size == 0 { 0 } else { b.chunk.base }
+        .None => 0
+    }
+}
+
+/// `ID3DBlob::GetBufferSize` (slot 4).
+pub fn blob_get_buffer_size(st: D3d12ComState, this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match lookup_blob(st, this_va) {
+        .Some(b) => b.size
+        .None => 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ID3D12RootSignatureDeserializer (slot 3) &
+// ID3D12VersionedRootSignatureDeserializer (slots 3..=4)
+// ---------------------------------------------------------------------------
+
+/// `ID3D12RootSignatureDeserializer::GetRootSignatureDesc` (slot 3).
+pub fn root_sig_deser_get_desc(st: D3d12ComState, this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(this_va) else { return 0 }
+    match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .RootSigDeserializer(d) => d.v10.desc_va()
+            _ => 0
+        }
+        .None => 0
+    }
+}
+
+/// `ID3D12VersionedRootSignatureDeserializer::GetUnconvertedRootSignatureDesc` (slot 4).
+pub fn versioned_root_sig_deser_get_unconverted(st: D3d12ComState, this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(this_va) else { return 0 }
+    match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .VersionedRootSigDeserializer(d) => d.unconverted.versioned_va()
+            _ => 0
+        }
+        .None => 0
+    }
+}
+
+/// `ID3D12VersionedRootSignatureDeserializer::GetRootSignatureDescAtVersion` (slot 3).
+pub fn versioned_root_sig_deser_get_at_version(
+    mut st: D3d12ComState,
+    this_va: u64,
+    convert_to_version: u32,
+    pp_desc_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_desc_va)
+    if pp_desc_va == 0 {
+        return E_INVALIDARG
+    }
+    let .Some(target) = dxbc_core.RootSignatureVersion.from_raw(convert_to_version) else {
+        return E_INVALIDARG
+    }
+    let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let .Some(entry) = com_take_entry(mut st, h) else { return E_INVALIDARG }
+    let (hr, out_va, next_payload): (u32, u64, ComPayload) = match move entry.payload {
+        .VersionedRootSigDeserializer(d) => {
+            if target == d.parsed.version {
+                let va = d.unconverted.versioned_va()
+                (S_OK, va, .VersionedRootSigDeserializer(move d))
+            } else {
+                let idx = (target.to_raw() - 1).to_u64()
+                match d.converted[idx] {
+                    .Some(m) => (S_OK, m.versioned_va(), .VersionedRootSigDeserializer(move d))
+                    .None => match materialize_root_sig_desc(d.parsed, target) {
+                        .Ok(m) => {
+                            let va = m.versioned_va()
+                            d.converted[idx] = .Some(m)
+                            (S_OK, va, .VersionedRootSigDeserializer(move d))
+                        }
+                        .Err(err_hr) => (err_hr, 0u64, .VersionedRootSigDeserializer(move d))
+                    }
+                }
+            }
+        }
+        other => (E_INVALIDARG, 0u64, move other)
+    }
+    entry.payload = move next_payload
+    com_put_entry(mut st, h, move entry)
+    if hr == S_OK {
+        let _ = write_guest_u64(pp_desc_va, out_va)
+    }
+    hr
+}

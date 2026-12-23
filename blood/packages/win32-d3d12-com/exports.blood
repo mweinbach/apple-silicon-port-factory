@@ -1,0 +1,708 @@
+/// `d3d12.dll` top-level Win64 exports plus guest-visible root-signature
+/// serialization and deserialization over `dxbc_core`.
+namespace win32_d3d12_com
+
+// ---------------------------------------------------------------------------
+// Blob allocation helpers (non-executable `PROT_RW` guest-visible buffers)
+// ---------------------------------------------------------------------------
+
+priv fn alloc_blob_object(
+    mut st: D3d12ComState,
+    bytes: [u8],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let size = bytes.len()
+    let chunk = if size == 0 {
+        ArenaChunk {}
+    } else {
+        let .Some(c) = alloc_rw_chunk(size) else { return .None }
+        if !write_guest_bytes(c.base, bytes) {
+            free_arena_chunk(c)
+            return .None
+        }
+        c
+    }
+    match com_alloc_object(mut st, 0, ComHandle.null(), .Blob(BlobData { chunk, size })) {
+        .Some((_h, va)) => .Some(va)
+        .None => {
+            free_arena_chunk(chunk)
+            .None
+        }
+    }
+}
+
+priv fn write_error_blob(mut st: D3d12ComState, pp_err_va: u64, msg: str) needs { port_guest_mem.GuestMemSys } {
+    if pp_err_va == 0 {
+        return
+    }
+    let raw = std.bytes.of_str(msg)
+    let buf: Vec<u8> = Vec.with_capacity(raw.len() + 1)
+    for i in 0u64..raw.len() {
+        buf.push(raw[i])
+    }
+    buf.push(0u8)
+    if alloc_blob_object(mut st, buf.view_of()) is .Some(va) {
+        let _ = write_guest_u64(pp_err_va, va)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guest-memory root-signature descriptor reader (Win64 x64 ABI, `align 1`)
+// ---------------------------------------------------------------------------
+
+priv fn read_guest_root_sig(
+    version: dxbc_core.RootSignatureVersion,
+    addr: u64,
+) -> dxbc_core.RootSignatureDesc needs { port_guest_mem.GuestMemSys } fails { d3d12_types.D3d12TypeError } {
+    if addr == 0 {
+        fail .NullRootSignature
+    }
+    if !guest_range_ok(addr, d3d12_types.ROOT_SIG_DESC_SIZE) {
+        fail .MemoryAddressOverflow { addr, offset: d3d12_types.ROOT_SIG_DESC_SIZE }
+    }
+    let v10 = version == .V1_0
+    let np = port_guest_mem.GuestMemSys.rd_u32(addr).to_u64()
+    let params_addr = port_guest_mem.GuestMemSys.rd_u64(addr + 8)
+    let ns = port_guest_mem.GuestMemSys.rd_u32(addr + 16).to_u64()
+    let samplers_addr = port_guest_mem.GuestMemSys.rd_u64(addr + 24)
+    let flags = port_guest_mem.GuestMemSys.rd_u32(addr + 32)
+    if (np > 0 && params_addr == 0) || (ns > 0 && samplers_addr == 0) {
+        fail .NullRootSignatureArray
+    }
+    if np > d3d12_types.MAX_ROOT_SIG_ITEMS || ns > d3d12_types.MAX_ROOT_SIG_ITEMS {
+        fail .ImplausibleRootSignatureCount
+    }
+    if np > 0 && guest_array_ok(params_addr, np, d3d12_types.ROOT_PARAMETER_SIZE).is_none() {
+        fail .MemoryAddressOverflow { addr: params_addr, offset: np }
+    }
+    let sstride = if version == .V1_2 {
+        d3d12_types.STATIC_SAMPLER_V1_2_SIZE
+    } else {
+        d3d12_types.STATIC_SAMPLER_V1_0_SIZE
+    }
+    if ns > 0 && guest_array_ok(samplers_addr, ns, sstride).is_none() {
+        fail .MemoryAddressOverflow { addr: samplers_addr, offset: ns }
+    }
+
+    let parameters: Vec<dxbc_core.RootParameter> = Vec.with_capacity(std.num.min(np, 64))
+    let total_ranges: u64 = 0
+    for i in 0u64..np {
+        let .Some(rp_addr) = checked_elem_addr(params_addr, i, d3d12_types.ROOT_PARAMETER_SIZE) else {
+            fail .Overflow
+        }
+        let ty = port_guest_mem.GuestMemSys.rd_u32(rp_addr)
+        let visibility = port_guest_mem.GuestMemSys.rd_u32(rp_addr + 24)
+        let kind: dxbc_core.RootParameterKind = match ty {
+            0 => {
+                let nr = port_guest_mem.GuestMemSys.rd_u32(rp_addr + 8).to_u64()
+                let ranges_addr = port_guest_mem.GuestMemSys.rd_u64(rp_addr + 16)
+                if nr > 0 && ranges_addr == 0 {
+                    fail .NullDescriptorRanges(i)
+                }
+                let next_total = try { port_bytes.checked_add_u64(total_ranges, nr)? } catch {
+                    _ => fail .Overflow
+                }
+                if next_total > d3d12_types.MAX_ROOT_SIG_ITEMS {
+                    fail .ImplausibleRootSignatureCount
+                }
+                total_ranges = next_total
+                let rstride = if v10 {
+                    d3d12_types.DESCRIPTOR_RANGE_V1_0_SIZE
+                } else {
+                    d3d12_types.DESCRIPTOR_RANGE_V1_1_SIZE
+                }
+                if nr > 0 && guest_array_ok(ranges_addr, nr, rstride).is_none() {
+                    fail .MemoryAddressOverflow { addr: ranges_addr, offset: nr }
+                }
+                let ranges: Vec<dxbc_core.DescriptorRange> = Vec.with_capacity(std.num.min(nr, 64))
+                for r in 0u64..nr {
+                    let .Some(r_addr) = checked_elem_addr(ranges_addr, r, rstride) else {
+                        fail .Overflow
+                    }
+                    let rt = port_guest_mem.GuestMemSys.rd_u32(r_addr)
+                    let .Some(range_type) = dxbc_core.DescriptorRangeType.from_raw(rt) else {
+                        fail .UnknownDescriptorRangeType { param: i, range: r, range_type: rt }
+                    }
+                    let rflags = if v10 {
+                        if range_type == .Sampler {
+                            dxbc_core.DESCRIPTOR_RANGE_V1_0_DEFAULT_SAMPLER
+                        } else {
+                            dxbc_core.DESCRIPTOR_RANGE_V1_0_DEFAULT_CBV_SRV_UAV
+                        }
+                    } else {
+                        port_guest_mem.GuestMemSys.rd_u32(r_addr + 16)
+                    }
+                    let off = if v10 {
+                        port_guest_mem.GuestMemSys.rd_u32(r_addr + 16)
+                    } else {
+                        port_guest_mem.GuestMemSys.rd_u32(r_addr + 20)
+                    }
+                    ranges.push(dxbc_core.DescriptorRange {
+                        range_type
+                        num_descriptors: port_guest_mem.GuestMemSys.rd_u32(r_addr + 4)
+                        base_shader_register: port_guest_mem.GuestMemSys.rd_u32(r_addr + 8)
+                        register_space: port_guest_mem.GuestMemSys.rd_u32(r_addr + 12)
+                        flags: rflags
+                        offset_in_descriptors_from_table_start: off
+                    })
+                }
+                .DescriptorTable(ranges)
+            }
+            1 => .Constants {
+                shader_register: port_guest_mem.GuestMemSys.rd_u32(rp_addr + 8)
+                register_space: port_guest_mem.GuestMemSys.rd_u32(rp_addr + 12)
+                num_32bit_values: port_guest_mem.GuestMemSys.rd_u32(rp_addr + 16)
+            }
+            2 | 3 | 4 => {
+                let dkind: dxbc_core.RootDescriptorKind = match ty {
+                    2 => .Cbv
+                    3 => .Srv
+                    _ => .Uav
+                }
+                let dflags = if v10 {
+                    dxbc_core.ROOT_DESCRIPTOR_V1_0_DEFAULT
+                } else {
+                    port_guest_mem.GuestMemSys.rd_u32(rp_addr + 16)
+                }
+                .Descriptor(dkind, dxbc_core.RootDescriptor {
+                    shader_register: port_guest_mem.GuestMemSys.rd_u32(rp_addr + 8)
+                    register_space: port_guest_mem.GuestMemSys.rd_u32(rp_addr + 12)
+                    flags: dflags
+                })
+            }
+            _ => fail .UnknownRootParameterType { param: i, param_type: ty }
+        }
+        parameters.push(dxbc_core.RootParameter { kind, visibility })
+    }
+
+    let static_samplers: Vec<dxbc_core.StaticSampler> = Vec.with_capacity(std.num.min(ns, 64))
+    for i in 0u64..ns {
+        let .Some(s_addr) = checked_elem_addr(samplers_addr, i, sstride) else {
+            fail .Overflow
+        }
+        static_samplers.push(dxbc_core.StaticSampler {
+            filter: port_guest_mem.GuestMemSys.rd_u32(s_addr)
+            address_u: port_guest_mem.GuestMemSys.rd_u32(s_addr + 4)
+            address_v: port_guest_mem.GuestMemSys.rd_u32(s_addr + 8)
+            address_w: port_guest_mem.GuestMemSys.rd_u32(s_addr + 12)
+            mip_lod_bias: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(s_addr + 16))
+            max_anisotropy: port_guest_mem.GuestMemSys.rd_u32(s_addr + 20)
+            comparison_func: port_guest_mem.GuestMemSys.rd_u32(s_addr + 24)
+            border_color: port_guest_mem.GuestMemSys.rd_u32(s_addr + 28)
+            min_lod: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(s_addr + 32))
+            max_lod: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(s_addr + 36))
+            shader_register: port_guest_mem.GuestMemSys.rd_u32(s_addr + 40)
+            register_space: port_guest_mem.GuestMemSys.rd_u32(s_addr + 44)
+            visibility: port_guest_mem.GuestMemSys.rd_u32(s_addr + 48)
+            flags: if sstride == d3d12_types.STATIC_SAMPLER_V1_2_SIZE {
+                port_guest_mem.GuestMemSys.rd_u32(s_addr + 52)
+            } else {
+                0
+            }
+        })
+    }
+    dxbc_core.RootSignatureDesc { version, parameters, static_samplers, flags }
+}
+
+priv fn read_guest_versioned_root_sig(
+    addr: u64,
+) -> dxbc_core.RootSignatureDesc needs { port_guest_mem.GuestMemSys } fails { d3d12_types.D3d12TypeError } {
+    if addr == 0 {
+        fail .NullRootSignature
+    }
+    if !guest_range_ok(addr, d3d12_types.VERSIONED_ROOT_SIG_DESC_SIZE) {
+        fail .MemoryAddressOverflow { addr, offset: d3d12_types.VERSIONED_ROOT_SIG_DESC_SIZE }
+    }
+    let raw = port_guest_mem.GuestMemSys.rd_u32(addr)
+    let .Some(version) = dxbc_core.RootSignatureVersion.from_raw(raw) else {
+        fail .UnknownRootSignatureVersion(raw)
+    }
+    read_guest_root_sig(version, addr + 8)?
+}
+
+// ---------------------------------------------------------------------------
+// Materialize `D3D12_VERSIONED_ROOT_SIGNATURE_DESC` into `PROT_RW` guest page
+// ---------------------------------------------------------------------------
+
+priv fn align8(v: u64) -> Option<u64> {
+    match (try port_bytes.align_up_u64(v, 8)) {
+        .Ok(n) => .Some(n)
+        .Err(_) => .None
+    }
+}
+
+priv fn materialize_root_sig_desc(
+    desc: dxbc_core.RootSignatureDesc,
+    target: dxbc_core.RootSignatureVersion,
+) -> Result<MaterializedDesc, u32> needs { port_guest_mem.GuestMemSys } {
+    // Down-converting a v1.2 descriptor with non-zero static sampler flags loses semantics.
+    if target != .V1_2 {
+        for i in 0u64..desc.static_samplers.len() {
+            if desc.static_samplers[i].flags != 0 {
+                return .Err(E_INVALIDARG)
+            }
+        }
+    }
+    let target_v10 = target == .V1_0
+    let src_v10 = desc.version == .V1_0
+    let np = desc.parameters.len()
+    let ns = desc.static_samplers.len()
+    let rstride = if target_v10 { d3d12_types.DESCRIPTOR_RANGE_V1_0_SIZE } else { d3d12_types.DESCRIPTOR_RANGE_V1_1_SIZE }
+    let sstride = if target == .V1_2 { d3d12_types.STATIC_SAMPLER_V1_2_SIZE } else { d3d12_types.STATIC_SAMPLER_V1_0_SIZE }
+
+    let total: u64 = d3d12_types.VERSIONED_ROOT_SIG_DESC_SIZE
+    let params_off = total
+    let p_bytes = match (try port_bytes.checked_mul_u64(np, d3d12_types.ROOT_PARAMETER_SIZE)) {
+        .Ok(n) => n
+        .Err(_) => return .Err(E_OUTOFMEMORY)
+    }
+    total = match (try port_bytes.checked_add_u64(total, p_bytes)) {
+        .Ok(n) => n
+        .Err(_) => return .Err(E_OUTOFMEMORY)
+    }
+    let range_offs: Vec<u64> = Vec.with_capacity(np)
+    for i in 0u64..np {
+        match desc.parameters[i].kind {
+            .DescriptorTable(rs) => {
+                if rs.is_empty() {
+                    range_offs.push(0)
+                } else {
+                    let .Some(aligned) = align8(total) else { return .Err(E_OUTOFMEMORY) }
+                    range_offs.push(aligned)
+                    let rb = match (try port_bytes.checked_mul_u64(rs.len(), rstride)) {
+                        .Ok(n) => n
+                        .Err(_) => return .Err(E_OUTOFMEMORY)
+                    }
+                    total = match (try port_bytes.checked_add_u64(aligned, rb)) {
+                        .Ok(n) => n
+                        .Err(_) => return .Err(E_OUTOFMEMORY)
+                    }
+                }
+            }
+            _ => range_offs.push(0)
+        }
+    }
+    let samplers_off = match align8(total) {
+        .Some(n) => n
+        .None => return .Err(E_OUTOFMEMORY)
+    }
+    let s_bytes = match (try port_bytes.checked_mul_u64(ns, sstride)) {
+        .Ok(n) => n
+        .Err(_) => return .Err(E_OUTOFMEMORY)
+    }
+    total = match (try port_bytes.checked_add_u64(samplers_off, s_bytes)) {
+        .Ok(n) => n
+        .Err(_) => return .Err(E_OUTOFMEMORY)
+    }
+    if total > MAX_ROOT_SIG_BLOB_SIZE {
+        return .Err(E_OUTOFMEMORY)
+    }
+    let .Some(chunk) = alloc_rw_chunk(total) else { return .Err(E_OUTOFMEMORY) }
+    let base = chunk.base
+
+    let p_params = if np == 0 { 0u64 } else { base + params_off }
+    let p_samplers = if ns == 0 { 0u64 } else { base + samplers_off }
+
+    // D3D12_VERSIONED_ROOT_SIGNATURE_DESC (48 bytes)
+    let _ = write_guest_u32(base, target.to_raw())
+    let _ = write_guest_u32(base + 8, np.to_u32())
+    let _ = write_guest_u64(base + 16, p_params)
+    let _ = write_guest_u32(base + 24, ns.to_u32())
+    let _ = write_guest_u64(base + 32, p_samplers)
+    let _ = write_guest_u32(base + 40, desc.flags)
+
+    for i in 0u64..np {
+        let pa = base + params_off + i * d3d12_types.ROOT_PARAMETER_SIZE
+        let param = desc.parameters[i]
+        let _ = write_guest_u32(pa + 24, param.visibility)
+        match param.kind {
+            .DescriptorTable(rs) => {
+                let _ = write_guest_u32(pa, 0)
+                let _ = write_guest_u32(pa + 8, rs.len().to_u32())
+                if !rs.is_empty() {
+                    let ra_base = base + range_offs[i]
+                    let _ = write_guest_u64(pa + 16, ra_base)
+                    for r in 0u64..rs.len() {
+                        let ra = ra_base + r * rstride
+                        let rng = rs[r]
+                        let _ = write_guest_u32(ra, rng.range_type.to_raw())
+                        let _ = write_guest_u32(ra + 4, rng.num_descriptors)
+                        let _ = write_guest_u32(ra + 8, rng.base_shader_register)
+                        let _ = write_guest_u32(ra + 12, rng.register_space)
+                        if target_v10 {
+                            let _ = write_guest_u32(ra + 16, rng.offset_in_descriptors_from_table_start)
+                        } else {
+                            let rf = if src_v10 {
+                                if rng.range_type == .Sampler {
+                                    dxbc_core.DESCRIPTOR_RANGE_V1_0_DEFAULT_SAMPLER
+                                } else {
+                                    dxbc_core.DESCRIPTOR_RANGE_V1_0_DEFAULT_CBV_SRV_UAV
+                                }
+                            } else {
+                                rng.flags
+                            }
+                            let _ = write_guest_u32(ra + 16, rf)
+                            let _ = write_guest_u32(ra + 20, rng.offset_in_descriptors_from_table_start)
+                        }
+                    }
+                }
+            }
+            .Constants { shader_register, register_space, num_32bit_values } => {
+                let _ = write_guest_u32(pa, 1)
+                let _ = write_guest_u32(pa + 8, shader_register)
+                let _ = write_guest_u32(pa + 12, register_space)
+                let _ = write_guest_u32(pa + 16, num_32bit_values)
+            }
+            .Descriptor(dkind, rd) => {
+                let ty: u32 = match dkind {
+                    .Cbv => 2
+                    .Srv => 3
+                    .Uav => 4
+                }
+                let df = if target_v10 {
+                    0u32
+                } else if src_v10 {
+                    dxbc_core.ROOT_DESCRIPTOR_V1_0_DEFAULT
+                } else {
+                    rd.flags
+                }
+                let _ = write_guest_u32(pa, ty)
+                let _ = write_guest_u32(pa + 8, rd.shader_register)
+                let _ = write_guest_u32(pa + 12, rd.register_space)
+                let _ = write_guest_u32(pa + 16, df)
+            }
+        }
+    }
+
+    for i in 0u64..ns {
+        let sa = base + samplers_off + i * sstride
+        let s = desc.static_samplers[i]
+        let _ = write_guest_u32(sa, s.filter)
+        let _ = write_guest_u32(sa + 4, s.address_u)
+        let _ = write_guest_u32(sa + 8, s.address_v)
+        let _ = write_guest_u32(sa + 12, s.address_w)
+        let _ = write_guest_f32(sa + 16, s.mip_lod_bias)
+        let _ = write_guest_u32(sa + 20, s.max_anisotropy)
+        let _ = write_guest_u32(sa + 24, s.comparison_func)
+        let _ = write_guest_u32(sa + 28, s.border_color)
+        let _ = write_guest_f32(sa + 32, s.min_lod)
+        let _ = write_guest_f32(sa + 36, s.max_lod)
+        let _ = write_guest_u32(sa + 40, s.shader_register)
+        let _ = write_guest_u32(sa + 44, s.register_space)
+        let _ = write_guest_u32(sa + 48, s.visibility)
+        if target == .V1_2 {
+            let _ = write_guest_u32(sa + 52, s.flags)
+        }
+    }
+
+    .Ok(MaterializedDesc { chunk })
+}
+
+// ---------------------------------------------------------------------------
+// Exported `d3d12.dll` entry points
+// ---------------------------------------------------------------------------
+
+/// `D3D12CreateDevice(pAdapter, MinimumFeatureLevel, riid, ppDevice)`.
+///
+/// Matches D3D12's per-adapter singleton contract: returns the existing live
+/// `ID3D12Device` when already active, and returns `S_FALSE` when `ppDevice`
+/// is `NULL` (probe mode) and creation would succeed.
+pub fn d3d12_create_device(
+    mut st: D3d12ComState,
+    _adapter_va: u64,
+    min_feature_level: u32,
+    riid_va: u64,
+    pp_device_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_device_va)
+    if st.destroyed {
+        return E_FAIL
+    }
+    if min_feature_level < D3D_FEATURE_LEVEL_9_1 || min_feature_level > D3D_FEATURE_LEVEL_12_1 {
+        return DXGI_ERROR_UNSUPPORTED
+    }
+
+    // Reuse active singleton device when still live.
+    if st.device_va != 0 {
+        if st.resolve_handle(st.device_va) is .Some(dh) && dh == st.device_handle {
+            let removed = match take_backend(mut st) {
+                .Some(be) => {
+                    let r = be.dev.device_removed_reason()
+                    put_backend(mut st, move be)
+                    r
+                }
+                .None => DXGI_ERROR_DEVICE_REMOVED
+            }
+            if removed != S_OK {
+                return removed
+            }
+            if pp_device_va == 0 {
+                return S_FALSE
+            }
+            return com_query_interface(mut st, st.device_va, riid_va, pp_device_va)
+        }
+        st.device_va = 0
+        st.device_handle = ComHandle.null()
+    }
+
+    // Validate IID before allocating when caller requests an interface.
+    let riid_opt: Option<Guid> = if pp_device_va == 0 {
+        .Some(iid_id3d12_device())
+    } else {
+        Guid.read_guest(riid_va)
+    }
+    let .Some(riid) = riid_opt else {
+        return E_INVALIDARG
+    }
+    if pp_device_va != 0 && !ComKind.supports_iid(.Device, riid) {
+        return E_NOINTERFACE
+    }
+
+    let created_backend = false
+    if st.backend.is_none() {
+        let dev = match (try d3d12_resources.D3d12Device.open()) {
+            .Ok(d) => move d
+            .Err(_) => return DXGI_ERROR_UNSUPPORTED
+        }
+        let mtl = match (try dev.mtl_device()) {
+            .Ok(m) => m
+            .Err(e) => {
+                dev.destroy()
+                return e.to_hresult()
+            }
+        }
+        let psos = match (try d3d12_pipeline.PipelineStore.new(mtl)) {
+            .Ok(p) => move p
+            .Err(e) => {
+                dev.destroy()
+                return e.to_hresult()
+            }
+        }
+        let cmd = d3d12_cmdlist.CmdRuntime.new()
+        let luid = if st.adapter_luid_override != 0 {
+            st.adapter_luid_override
+        } else {
+            derive_adapter_luid(dev)
+        }
+        let caps = default_device_caps()
+        st.backend = .Some(D3d12Backend { dev: move dev, psos: move psos, cmd: move cmd, adapter_luid: luid, caps })
+        st.external_backend = false
+        created_backend = true
+    } else if take_backend(mut st) is .Some(be) {
+        let r = be.dev.device_removed_reason()
+        put_backend(mut st, move be)
+        if r != S_OK {
+            return r
+        }
+    }
+
+    if pp_device_va == 0 {
+        if created_backend {
+            maybe_destroy_owned_backend(mut st)
+        }
+        return S_FALSE
+    }
+
+    let .Some((dh, dva)) = com_alloc_object(
+        mut st,
+        0,
+        ComHandle.null(),
+        .Device(DeviceData { feature_level: min_feature_level }),
+    ) else {
+        if created_backend {
+            maybe_destroy_owned_backend(mut st)
+        }
+        return E_OUTOFMEMORY
+    }
+    st.device_va = dva
+    st.device_handle = dh
+    let hr = com_query_interface(mut st, dva, riid_va, pp_device_va)
+    let _ = com_release(mut st, dva)
+    hr
+}
+
+priv fn serialize_root_sig_common(
+    mut st: D3d12ComState,
+    desc_res: Result<dxbc_core.RootSignatureDesc, d3d12_types.D3d12TypeError>,
+    pp_blob_va: u64,
+    pp_err_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_err_va)
+    if pp_blob_va == 0 {
+        write_error_blob(mut st, pp_err_va, "ppBlob is null")
+        return E_INVALIDARG
+    }
+    zero_out_ptr(pp_blob_va)
+    let blob_bytes = match desc_res {
+        .Ok(d) => match (try d.to_blob()) {
+            .Ok(b) => move b
+            .Err(e) => {
+                write_error_blob(mut st, pp_err_va, e.message())
+                return E_INVALIDARG
+            }
+        }
+        .Err(e) => {
+            write_error_blob(mut st, pp_err_va, e.message())
+            return E_INVALIDARG
+        }
+    }
+    let .Some(blob_va) = alloc_blob_object(mut st, blob_bytes.view_of()) else {
+        return E_OUTOFMEMORY
+    }
+    let _ = write_guest_u64(pp_blob_va, blob_va)
+    S_OK
+}
+
+/// `D3D12SerializeRootSignature(pRootSignature, Version, ppBlob, ppErrorBlob)`.
+/// Accepts `D3D_ROOT_SIGNATURE_VERSION_1_0` (`1`) only, per Microsoft docs.
+pub fn d3d12_serialize_root_signature(
+    mut st: D3d12ComState,
+    desc_va: u64,
+    version_raw: u32,
+    pp_blob_va: u64,
+    pp_err_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_err_va)
+    if pp_blob_va == 0 {
+        write_error_blob(mut st, pp_err_va, "ppBlob is null")
+        return E_INVALIDARG
+    }
+    zero_out_ptr(pp_blob_va)
+    let ver = match dxbc_core.RootSignatureVersion.from_raw(version_raw) {
+        .Some(.V1_0) => dxbc_core.RootSignatureVersion.V1_0
+        _ => {
+            write_error_blob(mut st, pp_err_va, "D3D12SerializeRootSignature requires version 1.0")
+            return E_INVALIDARG
+        }
+    }
+    let desc_res = try read_guest_root_sig(ver, desc_va)
+    serialize_root_sig_common(mut st, desc_res, pp_blob_va, pp_err_va)
+}
+
+/// `D3D12SerializeVersionedRootSignature(pRootSignature, ppBlob, ppErrorBlob)`.
+pub fn d3d12_serialize_versioned_root_signature(
+    mut st: D3d12ComState,
+    desc_va: u64,
+    pp_blob_va: u64,
+    pp_err_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let desc_res = try read_guest_versioned_root_sig(desc_va)
+    serialize_root_sig_common(mut st, desc_res, pp_blob_va, pp_err_va)
+}
+
+/// `D3D12CreateRootSignatureDeserializer(pSrcData, SrcDataSizeInBytes, pRootSignatureDeserializerInterface, ppRootSignatureDeserializer)`.
+pub fn d3d12_create_root_signature_deserializer(
+    mut st: D3d12ComState,
+    src_data_va: u64,
+    src_size: u64,
+    riid_va: u64,
+    pp_out_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_out_va)
+    if src_data_va == 0 || src_size == 0 || src_size > MAX_ROOT_SIG_BLOB_SIZE || riid_va == 0 || pp_out_va == 0 {
+        return E_INVALIDARG
+    }
+    let .Some(bytes) = read_guest_bytes(src_data_va, src_size) else { return E_INVALIDARG }
+    let parsed = match (try dxbc_core.RootSignatureDesc.from_blob(bytes.view_of())) {
+        .Ok(d) => move d
+        .Err(_) => return E_INVALIDARG
+    }
+    let v10 = match materialize_root_sig_desc(parsed, .V1_0) {
+        .Ok(m) => m
+        .Err(hr) => return hr
+    }
+    let .Some((_h, obj_va)) = com_alloc_object(
+        mut st,
+        0,
+        ComHandle.null(),
+        .RootSigDeserializer(RootSigDeserData { v10 }),
+    ) else {
+        free_arena_chunk(v10.chunk)
+        return E_OUTOFMEMORY
+    }
+    let hr = com_query_interface(mut st, obj_va, riid_va, pp_out_va)
+    let _ = com_release(mut st, obj_va)
+    hr
+}
+
+/// `D3D12CreateVersionedRootSignatureDeserializer(pSrcData, SrcDataSizeInBytes, pRootSignatureDeserializerInterface, ppRootSignatureDeserializer)`.
+pub fn d3d12_create_versioned_root_signature_deserializer(
+    mut st: D3d12ComState,
+    src_data_va: u64,
+    src_size: u64,
+    riid_va: u64,
+    pp_out_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    zero_out_ptr(pp_out_va)
+    if src_data_va == 0 || src_size == 0 || src_size > MAX_ROOT_SIG_BLOB_SIZE || riid_va == 0 || pp_out_va == 0 {
+        return E_INVALIDARG
+    }
+    let .Some(bytes) = read_guest_bytes(src_data_va, src_size) else { return E_INVALIDARG }
+    let parsed = match (try dxbc_core.RootSignatureDesc.from_blob(bytes.view_of())) {
+        .Ok(d) => move d
+        .Err(_) => return E_INVALIDARG
+    }
+    let unconverted = match materialize_root_sig_desc(parsed, parsed.version) {
+        .Ok(m) => m
+        .Err(hr) => return hr
+    }
+    let data = VersionedRootSigDeserData {
+        parsed: move parsed
+        unconverted
+        converted: [.None, .None, .None]
+    }
+    let .Some((_h, obj_va)) = com_alloc_object(
+        mut st,
+        0,
+        ComHandle.null(),
+        .VersionedRootSigDeserializer(move data),
+    ) else {
+        free_arena_chunk(unconverted.chunk)
+        return E_OUTOFMEMORY
+    }
+    let hr = com_query_interface(mut st, obj_va, riid_va, pp_out_va)
+    let _ = com_release(mut st, obj_va)
+    hr
+}
+
+/// `D3D12GetDebugInterface(riid, ppvDebug)`.
+/// Returns honest `E_NOINTERFACE` (no D3D12 debug layer installed).
+pub fn d3d12_get_debug_interface(
+    riid_va: u64,
+    ppv_debug_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(ppv_debug_va)
+    if riid_va == 0 {
+        return E_INVALIDARG
+    }
+    E_NOINTERFACE
+}
+
+/// `D3D12EnableExperimentalFeatures(NumFeatures, pIIDs, pConfigurationStructs, pConfigurationStructSizes)`.
+/// Returns `S_OK` when `NumFeatures == 0`, `E_INVALIDARG` if `pIIDs` is null,
+/// and honest `E_NOINTERFACE` otherwise.
+pub fn d3d12_enable_experimental_features(
+    num_features: u32,
+    p_iids_va: u64,
+    _p_cfg_va: u64,
+    _p_cfg_sizes_va: u64,
+) -> u32 {
+    if num_features == 0 {
+        return S_OK
+    }
+    if p_iids_va == 0 {
+        return E_INVALIDARG
+    }
+    E_NOINTERFACE
+}
+
+/// `D3D12CreateDeviceFactory(SDKVersion, SDKConfigurationFile, riid, ppvFactory)`.
+/// Returns honest `E_NOTIMPL`.
+pub fn d3d12_create_device_factory(
+    _sdk_version: u32,
+    _sdk_cfg_file_va: u64,
+    _riid_va: u64,
+    ppv_factory_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    zero_out_ptr(ppv_factory_va)
+    E_NOTIMPL
+}

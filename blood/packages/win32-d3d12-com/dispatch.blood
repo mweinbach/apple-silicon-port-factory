@@ -1,0 +1,366 @@
+/// `d3d12.dll` export registry registration and Win64 ABI dispatch for both DLL
+/// exports and every COM vtable slot in `[dispatch_base, dispatch_end)`.
+///
+/// Under the `x86_interp.InterpStop.HostCall` convention, integer/pointer
+/// arguments `0..=3` arrive in `rcx`, `rdx`, `r8`, and `r9` (and floating-point
+/// arguments `0..=3` arrive in `xmm0..xmm3`, notably `ClearDepthStencilView`'s
+/// `Depth: f32` in `xmm3`), while the `(5 + k)`-th argument (`index = 4 + k`,
+/// `k >= 0`) lives at `[rsp + 0x20 + k * 8]` past the 32-byte Win64 shadow
+/// space. All stack reads use overflow-checked arithmetic and `port_guest_mem`
+/// (`align 1`).
+namespace win32_d3d12_com
+
+/// Canonical lowercase DLL module name registered in `win32_abi_core.DllRegistry`.
+pub const D3D12_DLL: str = "d3d12.dll"
+
+/// Offset from `rsp` to the 5th Win64 argument (`index == 4`) on `HostCall`.
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
+
+/// Exact `d3d12.dll` export names in canonical dispatch order (`0..D3D12_EXPORT_COUNT`).
+pub const D3D12_EXPORT_NAMES: [str; 8] = [
+    "D3D12CreateDevice"
+    "D3D12SerializeRootSignature"
+    "D3D12SerializeVersionedRootSignature"
+    "D3D12CreateRootSignatureDeserializer"
+    "D3D12CreateVersionedRootSignatureDeserializer"
+    "D3D12GetDebugInterface"
+    "D3D12EnableExperimentalFeatures"
+    "D3D12CreateDeviceFactory"
+]
+
+/// Errors returned when registering `d3d12.dll` exports at an invalid target base.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Win64 argument frame (56 bytes `<= 64`, `Copy`): `rcx`, `rdx`, `r8`, `r9`,
+/// `rsp` (`5th+` args at `[rsp + 0x20 + k*8]`), plus low 32-bit float lanes of
+/// `xmm0..xmm3` for positional Win64 floating-point parameters.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub rsp: u64 = 0
+    pub xmm0: u32 = 0
+    pub xmm1: u32 = 0
+    pub xmm2: u32 = 0
+    pub xmm3: u32 = 0
+}
+
+/// Construct `Win64Args` from an `InterpStop.HostCall` state (`[rsp + 0x20 + k*8]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0: 0, xmm1: 0, xmm2: 0, xmm3: 0 }
+}
+
+/// Construct `Win64Args` including low 32-bit IEEE-754 `xmm0..xmm3` lanes.
+pub fn Win64Args.from_host_call_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u32,
+    xmm1: u32,
+    xmm2: u32,
+    xmm3: u32,
+) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0, xmm1, xmm2, xmm3 }
+}
+
+/// Construct `Win64Args` from a raw Win64 callee entry frame (`[rsp + 0x28 + k*8]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj_rsp: u64 = if rsp == 0 {
+        0
+    } else {
+        match (try port_bytes.checked_add_u64(rsp, 8)) {
+            .Ok(v) => v
+            .Err(_) => 0
+        }
+    }
+    Win64Args { rcx, rdx, r8, r9, rsp: adj_rsp, xmm0: 0, xmm1: 0, xmm2: 0, xmm3: 0 }
+}
+
+/// Read the 0-based Win64 argument (`0..3` from `rcx..r9`, `4 + k` from `[rsp + 0x20 + k*8]`).
+/// Returns `0` if `rsp == 0` or the stack address overflows `u64`.
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => a.rcx
+        1 => a.rdx
+        2 => a.r8
+        3 => a.r9
+        _ => {
+            if a.rsp == 0 {
+                return 0
+            }
+            let k = index - 4
+            let k_off = match (try port_bytes.checked_mul_u64(k, 8)) {
+                .Ok(v) => v
+                .Err(_) => return 0
+            }
+            let disp = match (try port_bytes.checked_add_u64(WIN64_STACK_ARG_OFFSET, k_off)) {
+                .Ok(v) => v
+                .Err(_) => return 0
+            }
+            let va = match (try port_bytes.checked_add_u64(a.rsp, disp)) {
+                .Ok(v) => v
+                .Err(_) => return 0
+            }
+            read_guest_u64(va) ?? 0
+        }
+    }
+}
+
+/// Read the low 32 bits of the 0-based Win64 argument (upper 32 bits ignored).
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Export registration & thunk VA predicates
+// ---------------------------------------------------------------------------
+
+/// Return the synthetic dispatch thunk VA for export index `i` at `DISPATCH_BASE`.
+pub fn export_va(index: u64) -> u64 {
+    DISPATCH_BASE + (METHOD_EXPORT_BASE + index) * DISPATCH_STRIDE
+}
+
+/// Return the synthetic dispatch thunk VA for COM class `kind` vtable `slot`.
+pub fn com_slot_va(kind: ComKind, slot: u64) -> u64 {
+    DISPATCH_BASE + (kind.method_base() + slot) * DISPATCH_STRIDE
+}
+
+/// Return `true` iff `va` is a `DISPATCH_STRIDE`-aligned thunk inside the
+/// default `[DISPATCH_BASE, DISPATCH_END)` band.
+pub fn is_d3d12_va(va: u64) -> bool {
+    is_d3d12_va_at(va, DISPATCH_BASE)
+}
+
+/// Return `true` iff `va` is a `DISPATCH_STRIDE`-aligned thunk inside `st`'s
+/// configured dispatch band.
+pub fn D3d12ComState.is_d3d12_va(st: D3d12ComState, va: u64) -> bool {
+    is_d3d12_va_at(va, st.dispatch_base)
+}
+
+priv fn is_d3d12_va_at(va: u64, base: u64) -> bool {
+    let span = TOTAL_METHOD_COUNT * DISPATCH_STRIDE
+    let end = match (try port_bytes.checked_add_u64(base, span)) {
+        .Ok(e) => e
+        .Err(_) => return false
+    }
+    if va < base || va >= end {
+        return false
+    }
+    ((va - base) & (DISPATCH_STRIDE - 1)) == 0
+}
+
+/// Register all `D3D12_EXPORT_NAMES` on `d3d12.dll` in `reg` at `DISPATCH_BASE`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    for i in 0u64..D3D12_EXPORT_COUNT {
+        let name = D3D12_EXPORT_NAMES[i]
+        reg.register_export(D3D12_DLL, .Name(name.clone()), .FnPtr(export_va(i)))
+    }
+}
+
+/// Register all `D3D12_EXPORT_NAMES` on `d3d12.dll` in `reg` at `base + i * stride`.
+/// Validates the entire range atomically before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0 {
+        fail .NullBase
+    }
+    if stride == 0 {
+        fail .ZeroStride
+    }
+    let span = try { port_bytes.checked_mul_u64(D3D12_EXPORT_COUNT - 1, stride)? } catch {
+        _ => fail .AddressOverflow
+    }
+    let _ = try { port_bytes.checked_add_u64(base, span)? } catch {
+        _ => fail .AddressOverflow
+    }
+    for i in 0u64..D3D12_EXPORT_COUNT {
+        let name = D3D12_EXPORT_NAMES[i]
+        reg.register_export(D3D12_DLL, .Name(name.clone()), .FnPtr(base + i * stride))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-class & top-level dispatch
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_iunknown(
+    mut st: D3d12ComState,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    match slot {
+        0 => com_query_interface(mut st, args.rcx, args.rdx, args.r8).to_u64()
+        1 => com_add_ref(mut st, args.rcx).to_u64()
+        2 => com_release(mut st, args.rcx).to_u64()
+        _ => E_NOTIMPL.to_u64()
+    }
+}
+
+priv fn dispatch_d3d12_object(
+    mut st: D3d12ComState,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    match slot {
+        0 | 1 | 2 => dispatch_iunknown(mut st, slot, args)
+        3 => d3d12_object_get_private_data(mut st, args.rcx, args.rdx, args.r8, args.r9).to_u64()
+        4 => d3d12_object_set_private_data(mut st, args.rcx, args.rdx, args.u32(2), args.r9).to_u64()
+        5 => d3d12_object_set_private_data_interface(mut st, args.rcx, args.rdx, args.r8).to_u64()
+        6 => d3d12_object_set_name(mut st, args.rcx, args.rdx).to_u64()
+        _ => E_NOTIMPL.to_u64()
+    }
+}
+
+priv fn dispatch_d3d12_device_child(
+    mut st: D3d12ComState,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if slot < D3D12_OBJECT_VTABLE_LEN {
+        return dispatch_d3d12_object(mut st, slot, args)
+    }
+    if slot == 7 {
+        return d3d12_device_child_get_device(mut st, args.rcx, args.rdx, args.r8).to_u64()
+    }
+    E_NOTIMPL.to_u64()
+}
+
+/// Dispatch a synthetic `d3d12.dll` export or COM vtable thunk `va` using `args`.
+/// Returns `.None` when `va` does not lie on an aligned slot in `st`'s dispatch band.
+pub fn dispatch_va(
+    mut st: D3d12ComState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if !st.is_d3d12_va(va) {
+        return .None
+    }
+    let mid = (va - st.dispatch_base) / DISPATCH_STRIDE
+    if mid < METHOD_DEVICE_BASE {
+        let ret: u32 = match mid {
+            0 => d3d12_create_device(mut st, args.rcx, args.u32(1), args.r8, args.r9)
+            1 => d3d12_serialize_root_signature(mut st, args.rcx, args.u32(1), args.r8, args.r9)
+            2 => d3d12_serialize_versioned_root_signature(mut st, args.rcx, args.rdx, args.r8)
+            3 => d3d12_create_root_signature_deserializer(mut st, args.rcx, args.rdx, args.r8, args.r9)
+            4 => d3d12_create_versioned_root_signature_deserializer(mut st, args.rcx, args.rdx, args.r8, args.r9)
+            5 => d3d12_get_debug_interface(args.rcx, args.rdx)
+            6 => d3d12_enable_experimental_features(args.u32(0), args.rdx, args.r8, args.r9)
+            7 => d3d12_create_device_factory(args.u32(0), args.rdx, args.r8, args.r9)
+            _ => E_NOTIMPL
+        }
+        return .Some(ret.to_u64())
+    }
+    if mid < METHOD_QUEUE_BASE {
+        let slot = mid - METHOD_DEVICE_BASE
+        if slot < D3D12_OBJECT_VTABLE_LEN {
+            return .Some(dispatch_d3d12_object(mut st, slot, args))
+        }
+        return .Some(dispatch_device_slots(mut st, slot, args))
+    }
+    if mid < METHOD_ALLOCATOR_BASE {
+        let slot = mid - METHOD_QUEUE_BASE
+        if slot < D3D12_DEVICE_CHILD_VTABLE_LEN {
+            return .Some(dispatch_d3d12_device_child(mut st, slot, args))
+        }
+        return .Some(dispatch_queue_slots(mut st, slot, args))
+    }
+    if mid < METHOD_CMDLIST_BASE {
+        let slot = mid - METHOD_ALLOCATOR_BASE
+        if slot < D3D12_DEVICE_CHILD_VTABLE_LEN {
+            return .Some(dispatch_d3d12_device_child(mut st, slot, args))
+        }
+        return .Some(if slot == 8 { allocator_reset(mut st, args.rcx).to_u64() } else { E_NOTIMPL.to_u64() })
+    }
+    if mid < METHOD_RESOURCE_BASE {
+        let slot = mid - METHOD_CMDLIST_BASE
+        if slot < D3D12_DEVICE_CHILD_VTABLE_LEN {
+            return .Some(dispatch_d3d12_device_child(mut st, slot, args))
+        }
+        return .Some(dispatch_cmdlist_slots(mut st, slot, args))
+    }
+    if mid < METHOD_HEAP_BASE {
+        let slot = mid - METHOD_RESOURCE_BASE
+        if slot < D3D12_DEVICE_CHILD_VTABLE_LEN {
+            return .Some(dispatch_d3d12_device_child(mut st, slot, args))
+        }
+        return .Some(dispatch_resource_slots(mut st, slot, args))
+    }
+    if mid < METHOD_DESC_HEAP_BASE {
+        let slot = mid - METHOD_HEAP_BASE
+        if slot < D3D12_DEVICE_CHILD_VTABLE_LEN {
+            return .Some(dispatch_d3d12_device_child(mut st, slot, args))
+        }
+        return .Some(match slot {
+            8 => heap_get_desc(mut st, args.rcx, args.rdx)
+            9 => {
+                zero_out_ptr(args.r8) // GetProtectedResourceSession
+                E_NOTIMPL.to_u64()
+            }
+            _ => E_NOTIMPL.to_u64()
+        })
+    }
+    if mid < METHOD_FENCE_BASE {
+        let slot = mid - METHOD_DESC_HEAP_BASE
+        if slot < D3D12_DEVICE_CHILD_VTABLE_LEN {
+            return .Some(dispatch_d3d12_device_child(mut st, slot, args))
+        }
+        return .Some(dispatch_desc_heap_slots(mut st, slot, args))
+    }
+    if mid < METHOD_PSO_BASE {
+        let slot = mid - METHOD_FENCE_BASE
+        if slot < D3D12_DEVICE_CHILD_VTABLE_LEN {
+            return .Some(dispatch_d3d12_device_child(mut st, slot, args))
+        }
+        return .Some(dispatch_fence_slots(mut st, slot, args))
+    }
+    if mid < METHOD_ROOT_SIG_BASE {
+        let slot = mid - METHOD_PSO_BASE
+        if slot < D3D12_DEVICE_CHILD_VTABLE_LEN {
+            return .Some(dispatch_d3d12_device_child(mut st, slot, args))
+        }
+        return .Some(dispatch_pso_slots(st, slot, args))
+    }
+    if mid < METHOD_BLOB_BASE {
+        let slot = mid - METHOD_ROOT_SIG_BASE
+        return .Some(dispatch_d3d12_device_child(mut st, slot, args))
+    }
+    if mid < METHOD_ROOT_SIG_DESER_BASE {
+        let slot = mid - METHOD_BLOB_BASE
+        if slot < IUNKNOWN_VTABLE_LEN {
+            return .Some(dispatch_iunknown(mut st, slot, args))
+        }
+        return .Some(match slot {
+            3 => blob_get_buffer_pointer(st, args.rcx)
+            4 => blob_get_buffer_size(st, args.rcx)
+            _ => E_NOTIMPL.to_u64()
+        })
+    }
+    if mid < METHOD_VERSIONED_ROOT_SIG_DESER_BASE {
+        let slot = mid - METHOD_ROOT_SIG_DESER_BASE
+        if slot < IUNKNOWN_VTABLE_LEN {
+            return .Some(dispatch_iunknown(mut st, slot, args))
+        }
+        return .Some(if slot == 3 { root_sig_deser_get_desc(st, args.rcx) } else { E_NOTIMPL.to_u64() })
+    }
+    let slot = mid - METHOD_VERSIONED_ROOT_SIG_DESER_BASE
+    if slot < IUNKNOWN_VTABLE_LEN {
+        return .Some(dispatch_iunknown(mut st, slot, args))
+    }
+    .Some(match slot {
+        3 => versioned_root_sig_deser_get_at_version(mut st, args.rcx, args.u32(1), args.r8).to_u64()
+        4 => versioned_root_sig_deser_get_unconverted(st, args.rcx)
+        _ => E_NOTIMPL.to_u64()
+    })
+}

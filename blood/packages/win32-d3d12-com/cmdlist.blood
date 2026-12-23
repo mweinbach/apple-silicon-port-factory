@@ -1,0 +1,891 @@
+/// `ID3D12GraphicsCommandList` core (slots `0..=59`, 60 slots) and
+/// `ID3D12GraphicsCommandList1..7` superset dispatch (slots `60..=80`, 81 slots).
+///
+/// Exact slot order highlights (verified against `d3d12.h`):
+/// - slots `56..=58`: `SetMarker`, `BeginEvent`, `EndEvent`
+/// - slot `59`: `ExecuteIndirect` (deferred -> honest `E_NOTIMPL`)
+///
+/// Win64 ABI note:
+/// - `ClearDepthStencilView` (slot 47) passes `FLOAT Depth` (4th parameter) in
+///   `XMM3` (`args.xmm3`), with `Stencil` at `[rsp + 0x20]`, `NumRects` at
+///   `[rsp + 0x28]`, and `pRects` at `[rsp + 0x30]`.
+///
+/// Deferred recording errors:
+/// - Per D3D12 semantics, `void` recording methods record the first error on
+///   the command list and report it from `Close()`. For unported `void` methods
+///   (`CopyTiles`, `ExecuteBundle`, `SOSetTargets`, `BeginQuery`, `EndQuery`,
+///   `ResolveQueryData`, `SetPredication`, `ExecuteIndirect`, and extended
+///   `List1..7` slots), we both latch `E_NOTIMPL` for `Close()` and return
+///   `E_NOTIMPL` in the caller-saved `RAX` register.
+namespace win32_d3d12_com
+
+priv fn lookup_cmdlist(st: D3d12ComState, va: u64) -> Option<(ComHandle, CmdListData)> needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(va) else { return .None }
+    match st.slots[h.index().to_u64()].entry {
+        .Some(e) => match e.payload {
+            .CmdList(cl) => .Some((h, cl))
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn latch_cmdlist_error(mut st: D3d12ComState, h: ComHandle, hr: u32) {
+    let .Some(entry) = com_take_entry(mut st, h) else { return }
+    let next = match move entry.payload {
+        .CmdList(cl) => {
+            if cl.is_open && !cl.has_deferred_error {
+                cl.has_deferred_error = true
+                cl.deferred_error = hr
+            }
+            ComPayload.CmdList(cl)
+        }
+        other => move other
+    }
+    entry.payload = move next
+    com_put_entry(mut st, h, move entry)
+}
+
+priv fn update_cmdlist_data(mut st: D3d12ComState, h: ComHandle, data: CmdListData) {
+    let .Some(entry) = com_take_entry(mut st, h) else { return }
+    if entry.payload is .CmdList(_) {
+        entry.payload = .CmdList(data)
+    }
+    com_put_entry(mut st, h, move entry)
+}
+
+priv fn finish_void_cmd(mut st: D3d12ComState, h: ComHandle, res: Result<(), d3d12_cmdlist.CmdError>) -> u64 {
+    match res {
+        .Ok(_) => 0
+        .Err(e) => {
+            let hr = e.to_hresult()
+            latch_cmdlist_error(mut st, h, hr)
+            if hr == E_NOTIMPL { E_NOTIMPL.to_u64() } else { 0 }
+        }
+    }
+}
+
+priv fn record_deferred_not_impl(mut st: D3d12ComState, this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if lookup_cmdlist(st, this_va) is .Some((h, _cl)) {
+        latch_cmdlist_error(mut st, h, E_NOTIMPL)
+    }
+    E_NOTIMPL.to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle (slots 8..=11)
+// ---------------------------------------------------------------------------
+
+/// `ID3D12CommandList::GetType` (slot 8).
+pub fn cmdlist_get_type(st: D3d12ComState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    match lookup_cmdlist(st, this_va) {
+        .Some((_h, cl)) => cl.list_type
+        .None => 0
+    }
+}
+
+/// `ID3D12GraphicsCommandList::Close` (slot 9).
+pub fn cmdlist_close(
+    mut st: D3d12ComState,
+    this_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return E_INVALIDARG }
+    if !cl.is_open {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
+    let res = try be.cmd.close_command_list(be.dev, cl.id)
+    put_backend(mut st, move be)
+    let next = cl
+    next.is_open = false
+    let hr: u32 = match move res {
+        .Ok(_) => if next.has_deferred_error {
+            next.failed = true
+            next.deferred_error
+        } else {
+            next.failed = false
+            S_OK
+        }
+        .Err(e) => {
+            next.failed = true
+            if next.has_deferred_error { next.deferred_error } else { e.to_hresult() }
+        }
+    }
+    update_cmdlist_data(mut st, h, next)
+    hr
+}
+
+/// `ID3D12GraphicsCommandList::Reset` (slot 10).
+pub fn cmdlist_reset(
+    mut st: D3d12ComState,
+    this_va: u64,
+    alloc_va: u64,
+    pso_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return E_INVALIDARG }
+    let .Some(alloc_id) = resolve_allocator_id(st, alloc_va) else { return E_INVALIDARG }
+    let .Some(pso_id) = resolve_pso_id(st, pso_va) else { return E_INVALIDARG }
+    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
+    let res = try be.cmd.reset_command_list(be.dev, cl.id, alloc_id, pso_id)
+    put_backend(mut st, move be)
+    match move res {
+        .Ok(_) => {
+            update_cmdlist_data(mut st, h, CmdListData {
+                id: cl.id
+                list_type: cl.list_type
+                has_deferred_error: false
+                deferred_error: S_OK
+                failed: false
+                is_open: true
+            })
+            S_OK
+        }
+        .Err(e) => e.to_hresult()
+    }
+}
+
+/// `ID3D12GraphicsCommandList::ClearState` (slot 11).
+/// Resets all state exposed by `d3d12_cmdlist.CmdRuntime` (descriptor heaps,
+/// RTVs/DSV, viewports, scissor rects, blend factor, stencil ref, index buffer,
+/// vertex buffers, primitive topology) and binds `pso_va` when non-null.
+/// Note: clearing `active_pso` or root signatures back to unbound when
+/// `pso_va == 0` requires a `CmdRuntime.clear_state` helper in `d3d12_cmdlist`.
+pub fn cmdlist_clear_state(
+    mut st: D3d12ComState,
+    this_va: u64,
+    pso_va: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return }
+    let .Some(pso_id) = resolve_pso_id(st, pso_va) else {
+        latch_cmdlist_error(mut st, h, E_INVALIDARG)
+        return
+    }
+    let .Some(be) = take_backend(mut st) else { return }
+    if cl.list_type == d3d12_cmdlist.CMD_LIST_TYPE_DIRECT {
+        let empty_heaps: [d3d12_resources.DescHeapId; 0] = []
+        let _ = finish_void_cmd(mut st, h, try be.cmd.set_descriptor_heaps(be.dev, cl.id, empty_heaps))
+        let empty_rtvs: [d3d12_resources.CpuDescriptorHandle; 0] = []
+        let _ = finish_void_cmd(mut st, h, try be.cmd.om_set_render_targets(be.dev, cl.id, empty_rtvs, .None))
+        let empty_vps: [d3d12_types.Viewport; 0] = []
+        let _ = finish_void_cmd(mut st, h, try be.cmd.rs_set_viewports(cl.id, empty_vps))
+        let empty_sc: [d3d12_types.Rect; 0] = []
+        let _ = finish_void_cmd(mut st, h, try be.cmd.rs_set_scissor_rects(cl.id, empty_sc))
+        let _ = finish_void_cmd(mut st, h, try be.cmd.om_set_blend_factor(cl.id, [0.0f32; 4]))
+        let _ = finish_void_cmd(mut st, h, try be.cmd.om_set_stencil_ref(cl.id, 0))
+        let _ = finish_void_cmd(mut st, h, try be.cmd.ia_set_index_buffer(cl.id, .None))
+        let empty_vbs: [d3d12_cmdlist.VertexBufferView; 16] = [d3d12_cmdlist.VertexBufferView.empty(); 16]
+        let _ = finish_void_cmd(mut st, h, try be.cmd.ia_set_vertex_buffers(cl.id, 0, empty_vbs))
+        let _ = finish_void_cmd(mut st, h, try be.cmd.ia_set_primitive_topology(cl.id, d3d12_types.TOPO_UNDEFINED))
+    } else if cl.list_type == d3d12_cmdlist.CMD_LIST_TYPE_COMPUTE {
+        let empty_heaps: [d3d12_resources.DescHeapId; 0] = []
+        let _ = finish_void_cmd(mut st, h, try be.cmd.set_descriptor_heaps(be.dev, cl.id, empty_heaps))
+    }
+    match pso_id {
+        .Graphics(gid) => {
+            let _ = finish_void_cmd(mut st, h, try be.cmd.set_pipeline_state_graphics(cl.id, gid))
+        }
+        .Compute(cid) => {
+            let _ = finish_void_cmd(mut st, h, try be.cmd.set_pipeline_state_compute(cl.id, cid))
+        }
+        .None => {}
+    }
+    put_backend(mut st, move be)
+}
+
+// ---------------------------------------------------------------------------
+// Copies, barriers & clears
+// ---------------------------------------------------------------------------
+
+priv fn read_texture_copy_location(
+    st: D3d12ComState,
+    addr: u64,
+) -> Option<d3d12_cmdlist.TextureCopyLocation> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, TEXTURE_COPY_LOCATION_SIZE) {
+        return .None
+    }
+    let res_va = port_guest_mem.GuestMemSys.rd_u64(addr)
+    let .Some(rid) = resolve_resource_id(st, res_va) else { return .None }
+    let ty = port_guest_mem.GuestMemSys.rd_u32(addr + 8)
+    match ty {
+        0 => {
+            let sub = port_guest_mem.GuestMemSys.rd_u32(addr + 16)
+            .Some(d3d12_cmdlist.TextureCopyLocation.subresource(rid, sub))
+        }
+        1 => {
+            let .Some(fp) = read_placed_footprint(addr + 16) else { return .None }
+            .Some(d3d12_cmdlist.TextureCopyLocation.footprint(rid, fp))
+        }
+        _ => .None
+    }
+}
+
+priv fn cmdlist_copy_buffer_region(
+    mut st: D3d12ComState,
+    this_va: u64,
+    dst_va: u64,
+    dst_off: u64,
+    src_va: u64,
+    src_off: u64,
+    num_bytes: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return }
+    let .Some(dst_id) = resolve_resource_id(st, dst_va) else {
+        latch_cmdlist_error(mut st, h, E_INVALIDARG)
+        return
+    }
+    let .Some(src_id) = resolve_resource_id(st, src_va) else {
+        latch_cmdlist_error(mut st, h, E_INVALIDARG)
+        return
+    }
+    let .Some(be) = take_backend(mut st) else { return }
+    let res = try be.cmd.copy_buffer_region(be.dev, cl.id, dst_id, dst_off, src_id, src_off, num_bytes)
+    put_backend(mut st, move be)
+    let _ = finish_void_cmd(mut st, h, res)
+}
+
+priv fn cmdlist_copy_texture_region(
+    mut st: D3d12ComState,
+    this_va: u64,
+    dst_loc_va: u64,
+    dst_x: u32,
+    dst_y: u32,
+    dst_z: u32,
+    src_loc_va: u64,
+    src_box_va: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return }
+    let .Some(dst) = read_texture_copy_location(st, dst_loc_va) else {
+        latch_cmdlist_error(mut st, h, E_INVALIDARG)
+        return
+    }
+    let .Some(src) = read_texture_copy_location(st, src_loc_va) else {
+        latch_cmdlist_error(mut st, h, E_INVALIDARG)
+        return
+    }
+    let box_opt: Option<d3d12_resources.SubresourceBox> = if src_box_va == 0 {
+        .None
+    } else {
+        let .Some(b) = read_box(src_box_va) else {
+            latch_cmdlist_error(mut st, h, E_INVALIDARG)
+            return
+        }
+        .Some(b)
+    }
+    let .Some(be) = take_backend(mut st) else { return }
+    let res = try be.cmd.copy_texture_region(be.dev, cl.id, dst, dst_x, dst_y, dst_z, src, box_opt)
+    put_backend(mut st, move be)
+    let _ = finish_void_cmd(mut st, h, res)
+}
+
+priv fn cmdlist_copy_resource(
+    mut st: D3d12ComState,
+    this_va: u64,
+    dst_va: u64,
+    src_va: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return }
+    let .Some(dst_id) = resolve_resource_id(st, dst_va) else {
+        latch_cmdlist_error(mut st, h, E_INVALIDARG)
+        return
+    }
+    let .Some(src_id) = resolve_resource_id(st, src_va) else {
+        latch_cmdlist_error(mut st, h, E_INVALIDARG)
+        return
+    }
+    let .Some(be) = take_backend(mut st) else { return }
+    let res = try be.cmd.copy_resource(be.dev, cl.id, dst_id, src_id)
+    put_backend(mut st, move be)
+    let _ = finish_void_cmd(mut st, h, res)
+}
+
+priv fn cmdlist_resource_barrier(
+    mut st: D3d12ComState,
+    this_va: u64,
+    num_u32: u32,
+    barriers_va: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return }
+    let n = num_u32.to_u64()
+    if n == 0 {
+        return
+    }
+    if n > MAX_BARRIER_BATCH || guest_array_ok(barriers_va, n, d3d12_types.RESOURCE_BARRIER_SIZE).is_none() {
+        latch_cmdlist_error(mut st, h, E_INVALIDARG)
+        return
+    }
+    let out: Vec<d3d12_cmdlist.ResourceBarrier> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let .Some(ba) = checked_elem_addr(barriers_va, i, d3d12_types.RESOURCE_BARRIER_SIZE) else {
+            latch_cmdlist_error(mut st, h, E_INVALIDARG)
+            return
+        }
+        let btype = port_guest_mem.GuestMemSys.rd_u32(ba)
+        let flags = port_guest_mem.GuestMemSys.rd_u32(ba + 4)
+        match btype {
+            0 => {
+                let res_va = port_guest_mem.GuestMemSys.rd_u64(ba + 8)
+                let .Some(rid) = resolve_resource_id(st, res_va) else {
+                    latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                    return
+                }
+                let sub = port_guest_mem.GuestMemSys.rd_u32(ba + 16)
+                let before = port_guest_mem.GuestMemSys.rd_u32(ba + 20)
+                let after = port_guest_mem.GuestMemSys.rd_u32(ba + 24)
+                out.push(.Transition { resource: rid, subresource: sub, before, after, flags })
+            }
+            1 => {
+                let b_va = port_guest_mem.GuestMemSys.rd_u64(ba + 8)
+                let a_va = port_guest_mem.GuestMemSys.rd_u64(ba + 16)
+                let .Some(b_opt) = resolve_optional_resource_id(st, b_va) else {
+                    latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                    return
+                }
+                let .Some(a_opt) = resolve_optional_resource_id(st, a_va) else {
+                    latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                    return
+                }
+                out.push(.Aliasing { before: b_opt, after: a_opt })
+            }
+            2 => {
+                let r_va = port_guest_mem.GuestMemSys.rd_u64(ba + 8)
+                let .Some(r_opt) = resolve_optional_resource_id(st, r_va) else {
+                    latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                    return
+                }
+                out.push(.Uav { resource: r_opt })
+            }
+            _ => {
+                latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                return
+            }
+        }
+    }
+    let .Some(be) = take_backend(mut st) else { return }
+    let res = try be.cmd.resource_barrier(mut be.dev, cl.id, out.view_of())
+    put_backend(mut st, move be)
+    let _ = finish_void_cmd(mut st, h, res)
+}
+
+priv fn cmdlist_set_descriptor_heaps(
+    mut st: D3d12ComState,
+    this_va: u64,
+    num_u32: u32,
+    heaps_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return }
+    let n = num_u32.to_u64()
+    if n > 2 || (n > 0 && guest_array_ok(heaps_va, n, 8).is_none()) {
+        latch_cmdlist_error(mut st, h, E_INVALIDARG)
+        return
+    }
+    let ids: Vec<d3d12_resources.DescHeapId> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let .Some(ea) = checked_elem_addr(heaps_va, i, 8) else {
+            latch_cmdlist_error(mut st, h, E_INVALIDARG)
+            return
+        }
+        let p = port_guest_mem.GuestMemSys.rd_u64(ea)
+        let .Some(dh) = lookup_desc_heap(st, p) else {
+            latch_cmdlist_error(mut st, h, E_INVALIDARG)
+            return
+        }
+        ids.push(dh.id)
+    }
+    let .Some(be) = take_backend(mut st) else { return }
+    let res = try be.cmd.set_descriptor_heaps(be.dev, cl.id, ids.view_of())
+    put_backend(mut st, move be)
+    let _ = finish_void_cmd(mut st, h, res)
+}
+
+priv fn cmdlist_set_root_32bit_constants(
+    mut st: D3d12ComState,
+    this_va: u64,
+    is_compute: bool,
+    param: u32,
+    num_u32: u32,
+    src_va: u64,
+    dest_offset: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return }
+    let n = num_u32.to_u64()
+    if n == 0 {
+        return
+    }
+    if n > MAX_ROOT_CONSTANTS_BATCH || guest_array_ok(src_va, n, 4).is_none() {
+        latch_cmdlist_error(mut st, h, E_INVALIDARG)
+        return
+    }
+    let vals: Vec<u32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let .Some(ea) = checked_elem_addr(src_va, i, 4) else {
+            latch_cmdlist_error(mut st, h, E_INVALIDARG)
+            return
+        }
+        vals.push(port_guest_mem.GuestMemSys.rd_u32(ea))
+    }
+    let .Some(be) = take_backend(mut st) else { return }
+    let res = if is_compute {
+        try be.cmd.set_compute_root_32bit_constants(cl.id, param, vals.view_of(), dest_offset)
+    } else {
+        try be.cmd.set_graphics_root_32bit_constants(cl.id, param, vals.view_of(), dest_offset)
+    }
+    put_backend(mut st, move be)
+    let _ = finish_void_cmd(mut st, h, res)
+}
+
+priv fn cmdlist_om_set_render_targets(
+    mut st: D3d12ComState,
+    this_va: u64,
+    num_rtvs_u32: u32,
+    rtvs_va: u64,
+    single_handle: u32,
+    dsv_va: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return }
+    let n = num_rtvs_u32.to_u64()
+    if n > d3d12_cmdlist.MAX_RENDER_TARGETS.to_u64() {
+        latch_cmdlist_error(mut st, h, E_INVALIDARG)
+        return
+    }
+    let rtvs: Vec<d3d12_resources.CpuDescriptorHandle> = Vec.with_capacity(n)
+    if n > 0 {
+        if rtvs_va == 0 {
+            latch_cmdlist_error(mut st, h, E_INVALIDARG)
+            return
+        }
+        if single_handle != 0 {
+            let .Some(base_h) = read_guest_u64(rtvs_va) else {
+                latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                return
+            }
+            for i in 0u64..n {
+                let .Some(ptr) = checked_elem_addr(base_h, i, d3d12_resources.TARGET_DESCRIPTOR_SIZE.to_u64()) else {
+                    latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                    return
+                }
+                rtvs.push(d3d12_resources.CpuDescriptorHandle { ptr })
+            }
+        } else {
+            if guest_array_ok(rtvs_va, n, 8).is_none() {
+                latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                return
+            }
+            for i in 0u64..n {
+                let .Some(ea) = checked_elem_addr(rtvs_va, i, 8) else {
+                    latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                    return
+                }
+                rtvs.push(d3d12_resources.CpuDescriptorHandle { ptr: port_guest_mem.GuestMemSys.rd_u64(ea) })
+            }
+        }
+    }
+    let dsv_opt: Option<d3d12_resources.CpuDescriptorHandle> = if dsv_va == 0 {
+        .None
+    } else {
+        let .Some(ptr) = read_guest_u64(dsv_va) else {
+            latch_cmdlist_error(mut st, h, E_INVALIDARG)
+            return
+        }
+        .Some(d3d12_resources.CpuDescriptorHandle { ptr })
+    }
+    let .Some(be) = take_backend(mut st) else { return }
+    let res = try be.cmd.om_set_render_targets(be.dev, cl.id, rtvs.view_of(), dsv_opt)
+    put_backend(mut st, move be)
+    let _ = finish_void_cmd(mut st, h, res)
+}
+
+/// Dispatch `ID3D12GraphicsCommandList`..`List7` slots `8..=80`.
+priv fn dispatch_cmdlist_slots(
+    mut st: D3d12ComState,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    match slot {
+        8 => cmdlist_get_type(st, args.rcx).to_u64()
+        9 => cmdlist_close(mut st, args.rcx).to_u64()
+        10 => cmdlist_reset(mut st, args.rcx, args.rdx, args.r8).to_u64()
+        11 => {
+            cmdlist_clear_state(mut st, args.rcx, args.rdx)
+            0
+        }
+        12 => {
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
+            let .Some(be) = take_backend(mut st) else { return 0 }
+            let res = try be.cmd.draw_instanced(
+                be.dev, be.psos, cl.id, args.u32(1), args.u32(2), args.u32(3), args.u32(4),
+            )
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        13 => {
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
+            let .Some(be) = take_backend(mut st) else { return 0 }
+            let res = try be.cmd.draw_indexed_instanced(
+                be.dev, be.psos, cl.id, args.u32(1), args.u32(2), args.u32(3), args.u32(4).to_i32(), args.u32(5),
+            )
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        14 => {
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
+            let .Some(be) = take_backend(mut st) else { return 0 }
+            let res = try be.cmd.dispatch(be.dev, be.psos, cl.id, args.u32(1), args.u32(2), args.u32(3))
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        15 => {
+            cmdlist_copy_buffer_region(mut st, args.rcx, args.rdx, args.r8, args.r9, args.arg(4), args.arg(5))
+            0
+        }
+        16 => {
+            cmdlist_copy_texture_region(
+                mut st, args.rcx, args.rdx, args.u32(2), args.u32(3), args.u32(4), args.arg(5), args.arg(6),
+            )
+            0
+        }
+        17 => {
+            cmdlist_copy_resource(mut st, args.rcx, args.rdx, args.r8)
+            0
+        }
+        18 => record_deferred_not_impl(mut st, args.rcx) // CopyTiles
+        19 => {
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
+            let .Some(dst_id) = resolve_resource_id(st, args.rdx) else {
+                latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                return 0
+            }
+            let .Some(src_id) = resolve_resource_id(st, args.r9) else {
+                latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                return 0
+            }
+            let .Some(be) = take_backend(mut st) else { return 0 }
+            let res = try be.cmd.resolve_subresource(cl.id, dst_id, args.u32(2), src_id, args.u32(4), args.u32(5))
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        20 => {
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
+            let .Some(be) = take_backend(mut st) else { return 0 }
+            let res = try be.cmd.ia_set_primitive_topology(cl.id, args.u32(1))
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        21 => {
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
+            let n = args.u32(1).to_u64()
+            let va = args.r8
+            if n > d3d12_cmdlist.MAX_VIEWPORTS.to_u64() || (n > 0 && guest_array_ok(va, n, d3d12_types.VIEWPORT_SIZE).is_none()) {
+                latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                return 0
+            }
+            let vps: Vec<d3d12_types.Viewport> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let .Some(ea) = checked_elem_addr(va, i, d3d12_types.VIEWPORT_SIZE) else {
+                    latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                    return 0
+                }
+                let .Some(vp) = read_viewport(ea) else {
+                    latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                    return 0
+                }
+                vps.push(vp)
+            }
+            let .Some(be) = take_backend(mut st) else { return 0 }
+            let res = try be.cmd.rs_set_viewports(cl.id, vps.view_of())
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        22 => {
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
+            let n = args.u32(1).to_u64()
+            if n > d3d12_cmdlist.MAX_SCISSORS.to_u64() {
+                latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                return 0
+            }
+            let .Some(rects) = read_rects(args.r8, args.u32(1)) else {
+                latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                return 0
+            }
+            let .Some(be) = take_backend(mut st) else { return 0 }
+            let res = try be.cmd.rs_set_scissor_rects(cl.id, rects.view_of())
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        23 => {
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
+            let factor: [f32; 4] = if args.rdx == 0 {
+                [0.0f32; 4]
+            } else {
+                let .Some(f) = read_f32_array4(args.rdx) else {
+                    latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                    return 0
+                }
+                f
+            }
+            let .Some(be) = take_backend(mut st) else { return 0 }
+            let res = try be.cmd.om_set_blend_factor(cl.id, factor)
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        24 => {
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
+            let .Some(be) = take_backend(mut st) else { return 0 }
+            let res = try be.cmd.om_set_stencil_ref(cl.id, args.u32(1))
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        25 => {
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
+            if args.rdx == 0 {
+                latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                return 0
+            }
+            let .Some(pso_id) = resolve_pso_id(st, args.rdx) else {
+                latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                return 0
+            }
+            let .Some(be) = take_backend(mut st) else { return 0 }
+            let res: Result<(), d3d12_cmdlist.CmdError> = match pso_id {
+                .Graphics(gid) => try be.cmd.set_pipeline_state_graphics(cl.id, gid)
+                .Compute(cid) => try be.cmd.set_pipeline_state_compute(cl.id, cid)
+                .None => .Err(.InvalidArg { message: "null pipeline state" })
+            }
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        26 => {
+            cmdlist_resource_barrier(mut st, args.rcx, args.u32(1), args.r8)
+            0
+        }
+        27 => record_deferred_not_impl(mut st, args.rcx) // ExecuteBundle
+        28 => {
+            cmdlist_set_descriptor_heaps(mut st, args.rcx, args.u32(1), args.r8)
+            0
+        }
+        29 | 30 => {
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
+            let .Some(rs_id) = resolve_root_sig_id(st, args.rdx) else {
+                latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                return 0
+            }
+            let .Some(be) = take_backend(mut st) else { return 0 }
+            let res = if slot == 29 {
+                try be.cmd.set_compute_root_signature(be.psos, cl.id, rs_id)
+            } else {
+                try be.cmd.set_graphics_root_signature(be.psos, cl.id, rs_id)
+            }
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        31 | 32 => {
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
+            let gpu_h = d3d12_resources.GpuDescriptorHandle { ptr: args.r8 }
+            let .Some(be) = take_backend(mut st) else { return 0 }
+            let res = if slot == 31 {
+                try be.cmd.set_compute_root_descriptor_table(cl.id, args.u32(1), gpu_h)
+            } else {
+                try be.cmd.set_graphics_root_descriptor_table(cl.id, args.u32(1), gpu_h)
+            }
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        33 | 34 => {
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
+            let .Some(be) = take_backend(mut st) else { return 0 }
+            let res = if slot == 33 {
+                try be.cmd.set_compute_root_32bit_constant(cl.id, args.u32(1), args.u32(2), args.u32(3))
+            } else {
+                try be.cmd.set_graphics_root_32bit_constant(cl.id, args.u32(1), args.u32(2), args.u32(3))
+            }
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        35 | 36 => {
+            cmdlist_set_root_32bit_constants(mut st, args.rcx, slot == 35, args.u32(1), args.u32(2), args.r9, args.u32(4))
+            0
+        }
+        37 | 38 | 39 | 40 | 41 | 42 => {
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
+            let .Some(be) = take_backend(mut st) else { return 0 }
+            let res = match slot {
+                37 => try be.cmd.set_compute_root_cbv(cl.id, args.u32(1), args.r8)
+                38 => try be.cmd.set_graphics_root_cbv(cl.id, args.u32(1), args.r8)
+                39 => try be.cmd.set_compute_root_srv(cl.id, args.u32(1), args.r8)
+                40 => try be.cmd.set_graphics_root_srv(cl.id, args.u32(1), args.r8)
+                41 => try be.cmd.set_compute_root_uav(cl.id, args.u32(1), args.r8)
+                _ => try be.cmd.set_graphics_root_uav(cl.id, args.u32(1), args.r8)
+            }
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        43 => {
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
+            let view_opt: Option<d3d12_cmdlist.IndexBufferView> = if args.rdx == 0 {
+                .None
+            } else {
+                let .Some(v) = read_index_buffer_view(args.rdx) else {
+                    latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                    return 0
+                }
+                .Some(v)
+            }
+            let .Some(be) = take_backend(mut st) else { return 0 }
+            let res = try be.cmd.ia_set_index_buffer(cl.id, view_opt)
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        44 => {
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
+            let start = args.u32(1)
+            let n = args.u32(2).to_u64()
+            let va = args.r9
+            if n > d3d12_cmdlist.MAX_IA_VERTEX_SLOTS.to_u64() || (n > 0 && va != 0 && guest_array_ok(va, n, BUFFER_VIEW_SIZE).is_none()) {
+                latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                return 0
+            }
+            let views: Vec<d3d12_cmdlist.VertexBufferView> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                if va == 0 {
+                    views.push(d3d12_cmdlist.VertexBufferView.empty())
+                } else {
+                    let .Some(ea) = checked_elem_addr(va, i, BUFFER_VIEW_SIZE) else {
+                        latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                        return 0
+                    }
+                    let .Some(v) = read_vertex_buffer_view(ea) else {
+                        latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                        return 0
+                    }
+                    views.push(v)
+                }
+            }
+            let .Some(be) = take_backend(mut st) else { return 0 }
+            let res = try be.cmd.ia_set_vertex_buffers(cl.id, start, views.view_of())
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        45 => record_deferred_not_impl(mut st, args.rcx) // SOSetTargets
+        46 => {
+            cmdlist_om_set_render_targets(mut st, args.rcx, args.u32(1), args.r8, args.u32(3), args.arg(4))
+            0
+        }
+        47 => {
+            // ClearDepthStencilView(this, dsv, flags, depth: f32 in xmm3, stencil, numRects, pRects)
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
+            let dsv = d3d12_resources.CpuDescriptorHandle { ptr: args.rdx }
+            let flags = args.u32(2)
+            let depth = std.f32.from_bits(args.xmm3)
+            let stencil = (args.arg(4) & 0xFFu64).to_u8()
+            let .Some(rects) = read_rects(args.arg(6), args.u32(5)) else {
+                latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                return 0
+            }
+            let .Some(be) = take_backend(mut st) else { return 0 }
+            let res = try be.cmd.clear_depth_stencil_view(be.dev, cl.id, dsv, flags, depth, stencil, rects.view_of())
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        48 => {
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
+            let rtv = d3d12_resources.CpuDescriptorHandle { ptr: args.rdx }
+            let .Some(color) = read_f32_array4(args.r8) else {
+                latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                return 0
+            }
+            let .Some(rects) = read_rects(args.arg(4), args.u32(3)) else {
+                latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                return 0
+            }
+            let .Some(be) = take_backend(mut st) else { return 0 }
+            let res = try be.cmd.clear_render_target_view(be.dev, cl.id, rtv, color, rects.view_of())
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        49 | 50 => {
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
+            let gpu_h = d3d12_resources.GpuDescriptorHandle { ptr: args.rdx }
+            let cpu_h = d3d12_resources.CpuDescriptorHandle { ptr: args.r8 }
+            let .Some(rid) = resolve_resource_id(st, args.r9) else {
+                latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                return 0
+            }
+            let vals_va = args.arg(4)
+            let .Some(rects) = read_rects(args.arg(6), args.u32(5)) else {
+                latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                return 0
+            }
+            let .Some(be) = take_backend(mut st) else { return 0 }
+            let res: Result<(), d3d12_cmdlist.CmdError> = if slot == 49 {
+                let .Some(vals) = read_u32_array4(vals_va) else {
+                    put_backend(mut st, move be)
+                    latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                    return 0
+                }
+                try be.cmd.clear_uav_uint(be.dev, cl.id, gpu_h, cpu_h, rid, vals, rects.view_of())
+            } else {
+                let .Some(vals) = read_f32_array4(vals_va) else {
+                    put_backend(mut st, move be)
+                    latch_cmdlist_error(mut st, h, E_INVALIDARG)
+                    return 0
+                }
+                try be.cmd.clear_uav_float(be.dev, cl.id, gpu_h, cpu_h, rid, vals, rects.view_of())
+            }
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        51 => 0 // DiscardResource (safe no-op)
+        52 => {
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return E_NOTIMPL.to_u64() }
+            let .Some(be) = take_backend(mut st) else { return E_NOTIMPL.to_u64() }
+            let res = try be.cmd.begin_query(cl.id)
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        53 => {
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return E_NOTIMPL.to_u64() }
+            let .Some(be) = take_backend(mut st) else { return E_NOTIMPL.to_u64() }
+            let res = try be.cmd.end_query(cl.id)
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        54 => {
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return E_NOTIMPL.to_u64() }
+            let .Some(be) = take_backend(mut st) else { return E_NOTIMPL.to_u64() }
+            let res = try be.cmd.resolve_query_data(cl.id)
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        55 => record_deferred_not_impl(mut st, args.rcx) // SetPredication
+        56 | 57 | 58 => 0 // SetMarker, BeginEvent, EndEvent
+        59 => {
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return E_NOTIMPL.to_u64() }
+            let .Some(be) = take_backend(mut st) else { return E_NOTIMPL.to_u64() }
+            let res = try be.cmd.execute_indirect(cl.id)
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        // Extended ID3D12GraphicsCommandList1..7 deferred slots (60..=80)
+        72 => {
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return E_NOTIMPL.to_u64() }
+            let .Some(be) = take_backend(mut st) else { return E_NOTIMPL.to_u64() }
+            let res = try be.cmd.build_raytracing_acceleration_structure(cl.id)
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        76 => {
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return E_NOTIMPL.to_u64() }
+            let .Some(be) = take_backend(mut st) else { return E_NOTIMPL.to_u64() }
+            let res = try be.cmd.dispatch_rays(cl.id)
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        79 => {
+            let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return E_NOTIMPL.to_u64() }
+            let .Some(be) = take_backend(mut st) else { return E_NOTIMPL.to_u64() }
+            let res = try be.cmd.dispatch_mesh(cl.id)
+            put_backend(mut st, move be)
+            finish_void_cmd(mut st, h, res)
+        }
+        _ => record_deferred_not_impl(mut st, args.rcx)
+    }
+}
