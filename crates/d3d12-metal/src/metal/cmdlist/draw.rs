@@ -1086,6 +1086,7 @@ impl CommandList {
                 rp.setDefaultRasterSampleCount(n as usize);
                 pass_sample_count = Some(n as usize);
             } else {
+                rp.setDefaultRasterSampleCount(1);
                 pass_sample_count = Some(1);
             }
         }

@@ -261,7 +261,7 @@ pub struct GraphicsState {
 /// `mesh`: a mesh-shader PSO, which has no topology type or input layout.
 fn graphics_state(d: &GraphicsPipeline, mesh: bool, out: &mut Outcome) -> Option<GraphicsState> {
     let fail = |out: &mut Outcome, m: String| out.failures.push(m);
-    let blend = match pod::read::<BlendDesc>(d.blend) {
+    let mut blend = match pod::read::<BlendDesc>(d.blend) {
         Ok(b) => state::blend_state(&b),
         Err(e) => {
             out.failures.push(format!("blend: {e}"));
@@ -336,6 +336,32 @@ fn graphics_state(d: &GraphicsPipeline, mesh: bool, out: &mut Outcome) -> Option
             int_rt_mask |= 1 << i;
         }
         color_formats.push(info.mtl);
+    }
+    // Match `d3d12_metal`'s `resolve_render_targets_and_blend_with`: disable
+    // blending on integer RTVs (e.g. broadcast blend when IndependentBlendEnable
+    // == 0) while preserving write masks so pixel-shader cache keys stay aligned.
+    if int_rt_mask != 0 {
+        let mut sanitized = false;
+        for i in 0..color_formats.len() {
+            if (int_rt_mask >> i) & 1 != 0 && blend.attachments[i].enabled {
+                let write_mask = blend.attachments[i].write_mask;
+                blend.attachments[i] = state::ColorBlend {
+                    write_mask,
+                    ..state::ColorBlend::default()
+                };
+                sanitized = true;
+            }
+        }
+        if sanitized {
+            blend.dual_source = color_formats
+                .iter()
+                .enumerate()
+                .any(|(i, &pf)| pf != MTLPixelFormat::Invalid && blend.attachments[i].enabled && blend.attachments[i].uses_dual_source());
+            blend.uses_blend_constant = color_formats
+                .iter()
+                .enumerate()
+                .any(|(i, &pf)| pf != MTLPixelFormat::Invalid && blend.attachments[i].enabled && blend.attachments[i].uses_blend_constant());
+        }
     }
     if blend.dual_source && d.rtv_formats.iter().skip(1).any(|f| f != 0) {
         fail(out, "dual-source blending with more than one render target".into());
@@ -483,5 +509,87 @@ pub fn translate_graphics_state(d: &GraphicsPipeline) -> Result<(GraphicsState, 
     match graphics_state(d, false, &mut out) {
         Some(s) if out.failures.is_empty() => Ok((s, out.unsupported)),
         _ => Err(out.failures),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use d3d12_metal::state::RenderTargetBlendDesc;
+    use d3d12_metal::trace::U32s;
+
+    fn as_bytes<T>(v: &T) -> &[u8] {
+        unsafe { std::slice::from_raw_parts((v as *const T).cast::<u8>(), std::mem::size_of::<T>()) }
+    }
+
+    #[test]
+    fn translate_graphics_state_disables_blend_on_integer_rtvs() {
+        let mut blend = BlendDesc::default();
+        blend.IndependentBlendEnable = 1;
+        // RT0 (RGBA8_UNORM): standard ONE + ONE blend, full mask.
+        blend.RenderTarget[0] = RenderTargetBlendDesc {
+            BlendEnable: 1,
+            SrcBlend: 2,
+            DestBlend: 2,
+            BlendOp: 1,
+            SrcBlendAlpha: 2,
+            DestBlendAlpha: 2,
+            BlendOpAlpha: 1,
+            RenderTargetWriteMask: 0x0f,
+            ..Default::default()
+        };
+        // RT1 (R32_UINT): blend with BLEND_FACTOR (14) and partial mask 0x05.
+        blend.RenderTarget[1] = RenderTargetBlendDesc {
+            BlendEnable: 1,
+            SrcBlend: 14,
+            DestBlend: 1,
+            BlendOp: 1,
+            SrcBlendAlpha: 2,
+            DestBlendAlpha: 1,
+            BlendOpAlpha: 1,
+            RenderTargetWriteMask: 0x05,
+            ..Default::default()
+        };
+        let raster = RasterizerDesc { FillMode: 3, CullMode: 1, ..Default::default() };
+        let ds = DepthStencilDesc { DepthFunc: 8, ..Default::default() };
+        let rtvs: Vec<u8> = [28u32, 42u32]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect(); // RGBA8_UNORM, R32_UINT
+        let pso = GraphicsPipeline {
+            root_signature: 0,
+            vs: &[],
+            ps: &[],
+            ds: &[],
+            hs: &[],
+            gs: &[],
+            stream_output: &[],
+            blend: as_bytes(&blend),
+            sample_mask: u32::MAX,
+            rasterizer: as_bytes(&raster),
+            raster_version: 0,
+            depth_stencil: as_bytes(&ds),
+            depth_stencil_version: 0,
+            input_layout: &[0, 0, 0, 0],
+            ib_strip_cut_value: 0,
+            primitive_topology_type: 3, // TRIANGLE
+            rtv_formats: U32s(&rtvs),
+            dsv_format: 0,
+            sample_count: 1,
+            sample_quality: 0,
+            node_mask: 0,
+            flags: 0,
+        };
+        let (st, unsupported) = translate_graphics_state(&pso).expect("valid PSO state");
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        assert_eq!(st.int_rt_mask, 0b10);
+        assert!(st.blend.attachments[0].enabled);
+        assert!(!st.blend.attachments[1].enabled);
+        assert_eq!(
+            st.blend.attachments[1].write_mask,
+            objc2_metal::MTLColorWriteMask::Red | objc2_metal::MTLColorWriteMask::Blue
+        );
+        assert!(!st.blend.uses_blend_constant);
+        assert!(!st.blend.dual_source);
     }
 }

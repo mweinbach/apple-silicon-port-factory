@@ -3426,3 +3426,69 @@ fn null_fragment_elision_preserves_5mrt_depth_stencil_and_occlusion_on_gpu() {
     assert_eq!(occ_cnts[1], 16, "stencil Equal(0x5A) must pass all 16 pixels written by elided null PS");
     assert_eq!(occ_cnts[2], 0, "stencil Equal(0x5B) must reject all pixels written as 0x5A");
 }
+
+#[test]
+fn linked_emulated_stage_requests_agree_on_compatibility_flags() {
+    use dxil_metal::compat::VERTEX_POSITION_INF_TO_NAN;
+    let rs = RootSignature::new_deferred(RootSignatureDesc {
+        version: RootSignatureVersion::V1_1,
+        parameters: Vec::new(),
+        static_samplers: Vec::new(),
+        flags: 0,
+    });
+    let blend = crate::state::blend_state(&crate::state::BlendDesc::default());
+    let make_desc = |topology_type: u32| GraphicsDesc {
+        vs: &[],
+        ps: Some(&[]),
+        blend: crate::state::BlendDesc::default(),
+        sample_mask: u32::MAX,
+        raster: crate::state::RasterState::default(),
+        depth_stencil: crate::state::DepthStencilState::default(),
+        input_layout: Vec::new(),
+        strip_cut: 0,
+        topology_type,
+        rtv_formats: vec![28],
+        dsv_format: 40,
+        sample_count: 1,
+    };
+    let desc = make_desc(4);
+
+    // Tessellation stages are statically linked (VS+stage_in+HS, GS/DS+HS+DS),
+    // so every non-pixel stage must carry identical compatibility flags including
+    // VERTEX_POSITION_INF_TO_NAN to avoid MSC module-flag link conflicts.
+    for native in [false, true] {
+        for gs in [None, Some(&[][..])] {
+            let reqs = TessellationRequests::new(&desc, &[], &[], gs, &rs, &blend, native);
+            let vs_f = reqs.vertex().options.compatibility_flags;
+            let hs_f = reqs.hull().options.compatibility_flags;
+            let ds_f = reqs.domain().options.compatibility_flags;
+            assert_ne!(vs_f & VERTEX_POSITION_INF_TO_NAN, 0, "native={native} VS missing INF_TO_NAN");
+            assert_eq!(vs_f, hs_f, "native={native} VS/HS compat flag mismatch");
+            assert_eq!(vs_f, ds_f, "native={native} VS/DS compat flag mismatch");
+            if let Some(g) = reqs.geometry() {
+                assert_eq!(vs_f, g.options.compatibility_flags, "native={native} VS/GS compat flag mismatch");
+            }
+        }
+    }
+
+    // Geometry emulation links VS+stage_in separately from GS, and GS emits final clip positions.
+    let tri_desc = make_desc(3);
+    for native in [false, true] {
+        let reqs = GeometryRequests::new(&tri_desc, &[], &rs, &blend, native);
+        assert_ne!(
+            reqs.geometry().options.compatibility_flags & VERTEX_POSITION_INF_TO_NAN,
+            0,
+            "native={native} GS missing INF_TO_NAN"
+        );
+        assert_eq!(
+            reqs.vertex().options.stage_in_mode,
+            dxil_metal::StageInMode::SeparateFunction
+        );
+    }
+
+    // Ordinary graphics VS and portable mesh MS sanitize Inf positions; VS/PS agree on ordered routing.
+    let (g_vs, g_ps) = graphics::graphics_options(&tri_desc, &blend);
+    assert_ne!(g_vs.compatibility_flags & VERTEX_POSITION_INF_TO_NAN, 0);
+    assert_eq!(g_vs.native_ordered_routing, g_ps.native_ordered_routing);
+    assert_ne!(portable_mesh_options().compatibility_flags & VERTEX_POSITION_INF_TO_NAN, 0);
+}
