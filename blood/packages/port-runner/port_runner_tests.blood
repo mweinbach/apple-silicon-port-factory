@@ -1,0 +1,589 @@
+/// Self-contained unit and synthetic PE32+ end-to-end tests for `port-runner`.
+namespace port_runner
+
+// ---------------------------------------------------------------------------
+// Minimal synthetic PE32+ builder (for deterministic end-to-end runner tests)
+//
+// Layout (FileAlignment == SectionAlignment == 0x1000, ImageBase = 0x14000_0000):
+//   0x0000..0x1000: DOS header + PE32+ NT headers + 2 section headers (.text, .rdata)
+//   0x1000..0x2000: .text  (entry RVA = 0x1000, RWX/RX, contains `code`)
+//   0x2000..0x3000: .rdata (import descriptors, INT, IAT, Hint/Name entries, `rodata`)
+//     +0x000: Import descriptors (20 bytes each + 20-byte NUL terminator; max 4 DLLs -> 0x64)
+//     +0x080: INT/IAT pairs (IAT starts at 0x2100 so slot `k` is at RVA `0x2100 + k * 8`)
+//     +0x200: Strings (DLL names + Hint/Name entries)
+//     +0x400: Extra `rodata` payload (RVA `0x2400`)
+// ---------------------------------------------------------------------------
+
+priv const TEST_IMAGE_BASE: u64 = 0x0000_0001_4000_0000u64
+priv const TEST_TEXT_RVA: u32 = 0x1000u32
+priv const TEST_RDATA_RVA: u32 = 0x2000u32
+priv const TEST_IAT_RVA: u32 = 0x2100u32
+priv const TEST_RODATA_RVA: u32 = 0x2400u32
+priv const TEST_IMAGE_SIZE: u32 = 0x3000u32
+
+priv fn wr16(mut img: Vec<u8>, off: u64, v: u16) {
+    img[off] = (v & 0xFFu16).to_u8()
+    img[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn wr32(mut img: Vec<u8>, off: u64, v: u32) {
+    img[off] = (v & 0xFFu32).to_u8()
+    img[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    img[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    img[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn wr64(mut img: Vec<u8>, off: u64, v: u64) {
+    wr32(mut img, off, (v & 0xFFFF_FFFFu64).to_u32())
+    wr32(mut img, off + 4u64, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn wr_cstr(mut img: Vec<u8>, off: u64, s: str) -> u64 {
+    for i in 0u64..s.len() {
+        img[off + i] = s.byte(i)
+    }
+    img[off + s.len()] = 0u8
+    off + s.len() + 1u64
+}
+
+priv fn wr_section_hdr(
+    mut img: Vec<u8>,
+    off: u64,
+    name: str,
+    vsize: u32,
+    rva: u32,
+    raw_size: u32,
+    raw_off: u32,
+    chars: u32,
+) {
+    for i in 0u64..std.num.min(name.len(), 8u64) {
+        img[off + i] = name.byte(i)
+    }
+    wr32(mut img, off + 8u64, vsize)
+    wr32(mut img, off + 12u64, rva)
+    wr32(mut img, off + 16u64, raw_size)
+    wr32(mut img, off + 20u64, raw_off)
+    wr32(mut img, off + 36u64, chars)
+}
+
+/// Build a valid PE32+ executable with up to 4 `(dll, [sym])` import groups.
+/// Returns `(pe_bytes, iat_rvas)` where `iat_rvas` maps each imported symbol in
+/// flattened order to its 8-byte IAT slot RVA (starting at `0x2100`).
+priv fn build_synthetic_pe(
+    code: [u8],
+    imports: [(str, Vec<str>)],
+    rodata: [u8],
+) -> (Vec<u8>, Vec<u32>) {
+    let img: Vec<u8> = Vec.with_capacity(TEST_IMAGE_SIZE.to_u64())
+    for _ in 0u64..TEST_IMAGE_SIZE.to_u64() {
+        img.push(0u8)
+    }
+
+    // DOS header
+    wr16(mut img, 0u64, 0x5A4Du16) // "MZ"
+    wr32(mut img, 0x3Cu64, 0x80u32) // e_lfanew
+
+    // PE signature + COFF header (at 0x80)
+    wr32(mut img, 0x80u64, 0x0000_4550u32) // "PE\0\0"
+    let coff: u64 = 0x84u64
+    wr16(mut img, coff + 0u64, 0x8664u16) // AMD64
+    wr16(mut img, coff + 2u64, 2u16) // NumberOfSections
+    wr16(mut img, coff + 16u64, 0xF0u16) // SizeOfOptionalHeader
+    wr16(mut img, coff + 18u64, 0x0022u16) // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+    // Optional header PE32+ (at 0x98)
+    let opt: u64 = 0x98u64
+    wr16(mut img, opt + 0u64, 0x020Bu16) // PE32+ magic
+    wr32(mut img, opt + 16u64, TEST_TEXT_RVA) // AddressOfEntryPoint
+    wr32(mut img, opt + 20u64, TEST_TEXT_RVA) // BaseOfCode
+    wr64(mut img, opt + 24u64, TEST_IMAGE_BASE) // ImageBase
+    wr32(mut img, opt + 32u32.to_u64(), 0x1000u32) // SectionAlignment
+    wr32(mut img, opt + 36u64, 0x1000u32) // FileAlignment
+    wr16(mut img, opt + 40u64, 6u16) // MajorOperatingSystemVersion
+    wr16(mut img, opt + 48u64, 6u16) // MajorSubsystemVersion
+    wr32(mut img, opt + 56u64, TEST_IMAGE_SIZE) // SizeOfImage
+    wr32(mut img, opt + 60u64, 0x1000u32) // SizeOfHeaders
+    wr16(mut img, opt + 68u64, 3u16) // SUBSYSTEM_WINDOWS_CUI
+    wr16(mut img, opt + 70u64, 0x0160u16) // DllCharacteristics (DYNAMIC_BASE)
+    wr64(mut img, opt + 72u64, 0x10_0000u64) // StackReserve
+    wr64(mut img, opt + 80u64, 0x1000u64) // StackCommit
+    wr64(mut img, opt + 88u64, 0x10_0000u64) // HeapReserve
+    wr64(mut img, opt + 96u64, 0x1000u64) // HeapCommit
+    wr32(mut img, opt + 108u64, 16u32) // NumberOfRvaAndSizes
+
+    if !imports.is_empty() {
+        let dir_size = ((imports.len() + 1u64) * 20u64).to_u32()
+        wr32(mut img, opt + 112u64 + 8u64, TEST_RDATA_RVA) // Import dir RVA
+        wr32(mut img, opt + 112u64 + 12u64, dir_size) // Import dir Size
+    }
+
+    // Section headers (at 0x188)
+    wr_section_hdr(mut img, 0x188u64, ".text", 0x1000u32, TEST_TEXT_RVA, 0x1000u32, 0x1000u32, 0x6000_0020u32)
+    wr_section_hdr(mut img, 0x1B0u64, ".rdata", 0x1000u32, TEST_RDATA_RVA, 0x1000u32, 0x2000u32, 0x4000_0040u32)
+
+    // Copy .text
+    for i in 0u64..code.len() {
+        img[TEST_TEXT_RVA.to_u64() + i] = code[i]
+    }
+
+    // Build import table
+    let int_cur: u64 = TEST_RDATA_RVA.to_u64() + 0x080u64
+    let iat_cur: u64 = TEST_IAT_RVA.to_u64()
+    let str_cur: u64 = TEST_RDATA_RVA.to_u64() + 0x200u64
+    let iat_rvas: Vec<u32> = []
+    for di in 0u64..imports.len() {
+        let dll_name = imports[di].0
+        let syms = imports[di].1
+        let desc_off = TEST_RDATA_RVA.to_u64() + di * 20u64
+        let dll_rva = str_cur.to_u32()
+        str_cur = wr_cstr(mut img, str_cur, dll_name)
+        let int_rva = int_cur.to_u32()
+        let iat_rva = iat_cur.to_u32()
+        for sym in syms {
+            if (str_cur & 1u64) != 0u64 { str_cur += 1u64 }
+            let hn_rva = str_cur
+            wr16(mut img, str_cur, 0u16) // hint
+            str_cur = wr_cstr(mut img, str_cur + 2u64, sym)
+            wr64(mut img, int_cur, hn_rva)
+            wr64(mut img, iat_cur, hn_rva)
+            iat_rvas.push(iat_cur.to_u32())
+            int_cur += 8u64
+            iat_cur += 8u64
+        }
+        // Zero-terminate INT and IAT for this DLL.
+        int_cur += 8u64
+        iat_cur += 8u64
+        wr32(mut img, desc_off + 0u64, int_rva)
+        wr32(mut img, desc_off + 12u64, dll_rva)
+        wr32(mut img, desc_off + 16u64, iat_rva)
+    }
+
+    // Copy extra rodata
+    for i in 0u64..rodata.len() {
+        img[TEST_RODATA_RVA.to_u64() + i] = rodata[i]
+    }
+    (move img, move iat_rvas)
+}
+
+priv fn push_u32_le(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xFFu32).to_u8())
+    v.push(((x >> 8u32) & 0xFFu32).to_u8())
+    v.push(((x >> 16u32) & 0xFFu32).to_u8())
+    v.push(((x >> 24u32) & 0xFFu32).to_u8())
+}
+
+// ---------------------------------------------------------------------------
+// 1. CLI parsing, help/version, env precedence, and run limits
+// ---------------------------------------------------------------------------
+
+test "cli parses flags, guest args, help, version, and rejects invalid inputs" {
+    assert parse_args(["--help"])? is .Help
+    assert parse_args(["-h"])? is .Help
+    assert parse_args(["--version"])? is .Version
+    assert parse_args(["-V"])? is .Version
+    assert format_version().contains("port-runner")
+    assert format_help().contains("--pe <path>")
+
+    let act = parse_args([
+        "--pe", "app.exe",
+        "--drive-c", "/tmp/dc",
+        "--ops-report",
+        "--no-run",
+        "--max-steps", "5000",
+        "--timeout-secs", "10",
+        "--verbose",
+        "--", "--guest-flag", "hello world",
+    ])?
+    let .Run(cfg) = act else { assert false }
+    assert cfg.pe_path == .Some("app.exe")
+    assert cfg.drive_c == .Some("/tmp/dc")
+    assert cfg.ops_report
+    assert cfg.no_run
+    assert cfg.max_steps == .Some(5000u64)
+    assert cfg.timeout_secs == .Some(10u64)
+    assert cfg.verbose
+    assert cfg.guest_args.len() == 2u64
+    assert cfg.guest_args[0] == "--guest-flag"
+    assert cfg.guest_args[1] == "hello world"
+
+    assert (try parse_args(["--pe"])).is_err()
+    assert (try parse_args(["--max-steps", "0"])).is_err()
+    assert (try parse_args(["--timeout-secs", "abc"])).is_err()
+    assert (try parse_args(["--unknown-flag"])).is_err()
+
+    let cmd = format_win_cmdline("C:\\Game\\app.exe", ["plain", "two words", "a\"b"])
+    assert cmd == "C:\\Game\\app.exe plain \"two words\" \"a\\\"b\""
+}
+
+test "env drive-c precedence, mount parsing, and run limits" {
+    let e1 = RunnerEnv {
+        translator_home: .Some("/t-home")
+        legacy_drive_c: .Some("/legacy")
+        home: .Some("/home")
+    }
+    assert resolve_drive_c(.Some("/cli"), e1, "/fb") == "/cli"
+    assert resolve_drive_c(.None, e1, "/fb") == "/t-home"
+    let e2 = RunnerEnv { legacy_drive_c: .Some("/legacy"), home: .Some("/home") }
+    assert resolve_drive_c(.None, e2, "/fb") == "/legacy"
+    let e3 = RunnerEnv { home: .Some("/home") }
+    assert resolve_drive_c(.None, e3, "/fb") == "/home/Translator"
+    assert resolve_drive_c(.None, RunnerEnv {}, "/fb") == "/fb"
+
+    let parts = split_mounts_env("D=/mnt/d; E:\\ = /mnt/e,")
+    assert parts.len() == 2u64
+    let .Some(m0) = parse_mount_spec(parts[0]) else { assert false }
+    assert m0.win_prefix == "D:\\" && m0.host_root == "/mnt/d"
+    let .Some(m1) = parse_mount_spec(parts[1]) else { assert false }
+    assert m1.win_prefix == "E:\\" && m1.host_root == "/mnt/e"
+    assert parse_mount_spec("bad-no-eq").is_none()
+
+    let lim = RunLimits.new(.Some(100u64), .Some(2u64), 1000u64)
+    assert lim.next_burst(1000u64) == 100u64
+    assert lim.check(1000u64 + 2_000_000_000u64) is .Timeout
+    lim.record_steps(100u64)
+    assert lim.check(1000u64) is .StepLimit
+    assert win32_exit_to_u8(0u32) == 0u8
+    assert win32_exit_to_u8(42u32) == 42u8
+    assert win32_exit_to_u8(0x100u32) == EXIT_ERROR
+}
+
+// ---------------------------------------------------------------------------
+// 2. Disjoint VA bands, DllRegistry registration (0 collisions), `_fmode`, forwards
+// ---------------------------------------------------------------------------
+
+test "dispatch VA bands are strictly disjoint with zero collisions and resolve all 8 packages" {
+    let vas = all_dispatch_vas()
+    let seen: Set<u64> = Set.new()
+    for va in vas {
+        assert is_in_dispatch_range(va)
+        assert (va % BAND_STRIDE) == 0u64
+        assert seen.insert(va)
+        assert resolve_dispatch_va(va).is_some()
+    }
+    // Check unaligned / out-of-band addresses do not resolve.
+    assert resolve_dispatch_va(BAND_NTDLL_BASE + 1u64).is_none()
+    assert resolve_dispatch_va(BAND_WINMM_BASE + 99u64 * BAND_STRIDE).is_none()
+    assert resolve_dispatch_va(0x1000u64).is_none()
+
+    // Register all 8 packages + `_fmode` DataPtr + verify versioned forwards override precedence.
+    let reg = win32_abi_core.DllRegistry.new()
+    let fmode_va: u64 = 0x0000_7000_1234_0000u64
+    let sample_fwd = "dll\tsymbol\tordinal\ttarget_dll\ttarget_key\nkernel32.dll\tExitProcess\t-\tfake.dll\tNope\nkernel32.dll\tAliasExit\t-\tkernel32.dll\tExitProcess\n"
+    let _ = reg.load_versioned_forwards_tsv(sample_fwd)?
+    let sum = register_builtin_bands(mut reg, fmode_va)?
+    assert sum.ntdll_count == 84u64
+    assert sum.kernel32_count == 191u64
+    assert sum.crt_entries == 285u64
+    assert sum.winmm_count == 5u64
+    assert sum.uga_count == 18u64
+    assert sum.ws2_direct_count == 17u64
+    assert sum.registry_count == 21u64
+    assert sum.com_shell_entries == 73u64
+    assert sum.fmode_registered
+
+    // Concrete ExitProcess overwrote the forwarder, and AliasExit follows to concrete ExitProcess.
+    let exit_t = reg.resolve_name("kernel32.dll", "ExitProcess")?
+    assert exit_t is .FnPtr(va) && resolve_dispatch_va(va) is .Some(.Kernel32(_))
+    assert reg.resolve_name("kernel32.dll", "AliasExit")? == exit_t
+    assert reg.resolve_name("kernelbase.dll", "ExitProcess")? == exit_t
+    assert reg.resolve_name("ntdll.dll", "NtQueryInformationProcess")? is .FnPtr(_)
+    assert reg.resolve_name("ntdll.dll", "NtQueryInformationThread")? is .FnPtr(_)
+    assert reg.resolve_name("ucrtbase.dll", "_fmode")? == .DataPtr(fmode_va)
+    assert reg.resolve_name("msvcrt.dll", "_fmode")? == .DataPtr(fmode_va)
+    assert reg.resolve_name("winmm.dll", "timeGetTime")? is .FnPtr(_)
+    assert reg.resolve_name("user32.dll", "DispatchMessageW")? is .FnPtr(_)
+    assert reg.resolve_name("advapi32.dll", "OpenProcessToken")? is .FnPtr(_)
+    assert reg.resolve_name("advapi32.dll", "RegOpenKeyExW")? is .FnPtr(_)
+    assert reg.resolve_name("kernelbase.dll", "RegOpenKeyExW")? is .FnPtr(_)
+    assert reg.resolve_name("ws2_32.dll", "WSAStartup")? is .FnPtr(_)
+    assert reg.resolve_name("ole32.dll", "CoInitializeEx")? is .FnPtr(_)
+    assert reg.resolve_name("bcrypt.dll", "BCryptGenRandom")? is .FnPtr(_)
+    assert reg.resolve_name("version.dll", "VerQueryValueW")? is .FnPtr(_)
+
+    // Check `ExtensionThunks` has all 6 WSAID_* entries populated and distinct.
+    assert sum.ws2_thunks.wsa_recv_msg != 0u64
+    assert sum.ws2_thunks.wsa_send_msg != 0u64
+    assert sum.ws2_thunks.accept_ex != 0u64
+    assert sum.ws2_thunks.connect_ex != 0u64
+    assert sum.ws2_thunks.get_accept_ex_sockaddrs != 0u64
+    assert sum.ws2_thunks.transmit_file != 0u64
+    assert sum.ws2_thunks.wsa_recv_msg != sum.ws2_thunks.wsa_send_msg
+}
+
+// ---------------------------------------------------------------------------
+// 3. `CloseHandle` tag routing and `win32-user-gdi-advapi` `rsp - 8` adjustment
+// ---------------------------------------------------------------------------
+
+test "CloseHandle external hook routes only 0x54 token handles and never rejects non-token tags" {
+    provide { port_guest_mem.GuestMemSys } {
+        let uga = win32_user_gdi_advapi.UserGdiAdvapiState.new()
+        let page = port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 4096u64)).is_ok() }
+
+        let ok = win32_user_gdi_advapi.open_process_token(
+            mut uga.advapi32,
+            win32_abi_core.CURRENT_PROCESS_HANDLE,
+            0x0008u32,
+            page,
+        )
+        assert ok != 0i32
+        let tok = port_guest_mem.rd_u64(page)?
+        assert is_token_handle(tok)
+
+        // Non-token tags must return false without closing anything.
+        assert !is_token_handle(0x0000_0001_0000_0004u64) // kernel / SOCKET (tag 0x00)
+        assert !route_external_close(mut uga, 0x0000_0001_0000_0004u64)
+        assert !route_external_close(mut uga, win32_user_gdi_advapi.HDC_HANDLE_TAG | 1u64) // 'D'
+        assert !route_external_close(mut uga, 0x5200_0000_0000_0001u64) // 'R'
+        assert !route_external_close(mut uga, win32_user_gdi_advapi.HWND_HANDLE_TAG | 1u64) // 'W'
+
+        // Token handle ('T' = 0x54) closes once and returns false on double-close.
+        assert route_external_close(mut uga, tok)
+        assert !route_external_close(mut uga, tok)
+    }
+}
+
+test "user-gdi-advapi Win64 RSP adjustment translates HostCall 0x20 to callee 0x28" {
+    let a = make_uga_args(1u64, 2u64, 3u64, 4u64, 0x1000u64)
+    assert a.rsp == 0x0FF8u64
+    assert win32_user_gdi_advapi.win64_stack_arg_va(a.rsp, 0u64) == .Some(0x1020u64)
+    assert win32_user_gdi_advapi.win64_stack_arg_va(a.rsp, 1u64) == .Some(0x1028u64)
+
+    let low = make_uga_args(1u64, 2u64, 3u64, 4u64, 7u64)
+    assert low.rsp == 0u64
+    assert win32_user_gdi_advapi.win64_stack_arg_va(low.rsp, 0u64).is_none()
+
+    let zero = make_uga_args(0u64, 0u64, 0u64, 0u64, 0u64)
+    assert zero.rsp == 0u64
+    assert win32_user_gdi_advapi.win64_stack_arg_va(zero.rsp, 0u64).is_none()
+}
+
+// ---------------------------------------------------------------------------
+// 4. Synthetic PE32+ end-to-end execution tests
+// ---------------------------------------------------------------------------
+
+test "synthetic PE32+ executes ExitProcess(42) and returns exit code 42" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_com_shell.BcryptRngSys,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-exit42-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+
+        // sub rsp, 0x28          (48 83 EC 28)       @ 0x1000..0x1004
+        // mov ecx, 42            (B9 2A 00 00 00)    @ 0x1004..0x1009
+        // call [rip + disp32]    (FF 15 disp32)      @ 0x1009..0x100F (next_rip = 0x100F)
+        // int3                   (CC)                @ 0x100F
+        let disp = (TEST_IAT_RVA - 0x100Fu32)
+        let code: Vec<u8> = [0x48u8, 0x83u8, 0xECu8, 0x28u8, 0xB9u8, 42u8, 0u8, 0u8, 0u8, 0xFFu8, 0x15u8]
+        push_u32_le(mut code, disp)
+        code.push(0xCCu8)
+
+        let k32_syms: Vec<str> = ["ExitProcess"]
+        let (pe_bytes, iat_rvas) = build_synthetic_pe(code.view_of(), [("kernel32.dll", move k32_syms)], [])
+        assert iat_rvas[0] == TEST_IAT_RVA
+
+        let pe_path = std.path.join(tmp.path(), "exit42.exe")
+        let drive_c = std.path.join(tmp.path(), "drive_c")
+        std.sys.Fs.write(pe_path, pe_bytes)?
+
+        let out = run_args(["--pe", pe_path, "--drive-c", drive_c], RunnerEnv {})
+        assert out.exit_code == 42u8
+        assert out.steps >= 3u64
+        assert out.host_calls >= 1u64
+    }
+}
+
+test "synthetic PE32+ calls ucrtbase!strlen then kernel32!ExitProcess" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_com_shell.BcryptRngSys,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-strlen-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+
+        // DLL 0: ucrtbase.dll -> strlen at IAT 0x2100 (0x2108 is NUL)
+        // DLL 1: kernel32.dll -> ExitProcess at IAT 0x2110
+        // rodata at 0x2400: "hello world\0" (len = 11)
+        // 0x1000: sub rsp, 0x28               (48 83 EC 28)
+        // 0x1004: lea rcx, [rip + disp_str]   (48 8D 0D disp32) next=0x100B
+        // 0x100B: call [rip + disp_strlen]    (FF 15 disp32)    next=0x1011
+        // 0x1011: mov ecx, eax                (89 C1)           next=0x1013
+        // 0x1013: call [rip + disp_exit]      (FF 15 disp32)    next=0x1019
+        // 0x1019: int3                        (CC)
+        let code: Vec<u8> = [0x48u8, 0x83u8, 0xECu8, 0x28u8, 0x48u8, 0x8Du8, 0x0Du8]
+        push_u32_le(mut code, TEST_RODATA_RVA - 0x100Bu32)
+        code.push(0xFFu8)
+        code.push(0x15u8)
+        push_u32_le(mut code, TEST_IAT_RVA - 0x1011u32)
+        code.push(0x89u8)
+        code.push(0xC1u8)
+        code.push(0xFFu8)
+        code.push(0x15u8)
+        push_u32_le(mut code, (TEST_IAT_RVA + 0x10u32) - 0x1019u32)
+        code.push(0xCCu8)
+
+        let crt_syms: Vec<str> = ["strlen"]
+        let k32_syms: Vec<str> = ["ExitProcess"]
+        let (pe_bytes, iat_rvas) = build_synthetic_pe(
+            code.view_of(),
+            [("ucrtbase.dll", move crt_syms), ("kernel32.dll", move k32_syms)],
+            b"hello world\x00",
+        )
+        assert iat_rvas[0] == TEST_IAT_RVA
+        assert iat_rvas[1] == TEST_IAT_RVA + 0x10u32
+
+        let pe_path = std.path.join(tmp.path(), "strlen.exe")
+        let drive_c = std.path.join(tmp.path(), "drive_c")
+        std.sys.Fs.write(pe_path, pe_bytes)?
+
+        let out = run_args(["--pe", pe_path, "--drive-c", drive_c], RunnerEnv {})
+        assert out.exit_code == 11u8
+        assert out.host_calls >= 2u64
+    }
+}
+
+test "synthetic PE32+ ops-report --no-run and honest unimplemented import failure" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_com_shell.BcryptRngSys,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-unimpl-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+
+        let code: Vec<u8> = [0x48u8, 0x83u8, 0xECu8, 0x28u8, 0xFFu8, 0x15u8]
+        push_u32_le(mut code, TEST_IAT_RVA - 0x100Au32)
+        code.push(0x48u8)
+        code.push(0x83u8)
+        code.push(0xC4u8)
+        code.push(0x28u8)
+        code.push(0xC3u8)
+
+        let syms: Vec<str> = ["TotallyMissingApi"]
+        let (pe_bytes, _) = build_synthetic_pe(code.view_of(), [("kernel32.dll", move syms)], [])
+        let pe_path = std.path.join(tmp.path(), "missing.exe")
+        let drive_c = std.path.join(tmp.path(), "drive_c")
+        std.sys.Fs.write(pe_path, pe_bytes)?
+
+        let rep = run_args(["--pe", pe_path.clone(), "--drive-c", drive_c.clone(), "--ops-report", "--no-run"], RunnerEnv {})
+        assert rep.exit_code == EXIT_OK
+        assert rep.stdout.contains("ops-report")
+        assert rep.stdout.contains("0/1 resolved")
+        assert rep.stdout.contains("TotallyMissingApi")
+
+        let run = run_args(["--pe", pe_path, "--drive-c", drive_c], RunnerEnv {})
+        assert run.exit_code == EXIT_UNIMPL
+        assert run.stderr.contains("UNIMPLEMENTED kernel32.dll!TotallyMissingApi")
+    }
+}
+
+test "synthetic PE32+ hardware SIGSEGV is caught cleanly by port_signals fault trap" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_com_shell.BcryptRngSys,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-fault-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+
+        // mov eax, 0x1234; mov rax, [rax]; ret
+        let code: Vec<u8> = [0xB8u8, 0x34u8, 0x12u8, 0x00u8, 0x00u8, 0x48u8, 0x8Bu8, 0x00u8, 0xC3u8]
+        let (pe_bytes, _) = build_synthetic_pe(code.view_of(), [], [])
+        let pe_path = std.path.join(tmp.path(), "fault.exe")
+        let drive_c = std.path.join(tmp.path(), "drive_c")
+        std.sys.Fs.write(pe_path, pe_bytes)?
+
+        let out = run_args(["--pe", pe_path, "--drive-c", drive_c], RunnerEnv {})
+        assert out.exit_code == EXIT_FAULT
+        assert out.stderr.contains("FAULT")
+    }
+}
+
+test "run_args handles help, version, usage error, report-json, and mapper shared-DLL builtins" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_com_shell.BcryptRngSys,
+    } {
+        let h = run_args(["--help"], RunnerEnv {})
+        assert h.exit_code == EXIT_OK && h.stdout.contains("Usage: port-runner")
+        let v = run_args(["--version"], RunnerEnv {})
+        assert v.exit_code == EXIT_OK && v.stdout.contains("port-runner")
+        let u = run_args([], RunnerEnv {})
+        assert u.exit_code == EXIT_USAGE && u.stderr.contains("--pe")
+
+        // Verify ImageMapper shared-DLL export catalogs (`advapi32` = 4+21, `kernelbase` = 191+19)
+        // and `_fmode` DataPtr resolution through `resolve_export`.
+        let crt = win32_crt.CrtState.default_state()?
+        defer crt.destroy()
+        let fmode_va = crt.fmode_va()
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_builtin_bands(mut reg, fmode_va)?
+        let mcfg = port_mapper.MapperConfig.default()
+        mcfg.strict_builtin_data_rva = false
+        let mapper = port_mapper.ImageMapper.new(move mcfg, port_manifest.dll_map.DllRoutingTable.new(), move reg)?
+        defer { let _ = (try mapper.unload_all()).is_ok() }
+        register_mapper_builtin_exports(mut mapper, fmode_va)
+
+        let adv_idx = mapper.load_builtin("advapi32.dll")?
+        let adv_base = mapper.modules()[adv_idx].base
+        assert mapper.resolve_export(adv_base, .Name("OpenProcessToken"))?.is_some()
+        assert mapper.resolve_export(adv_base, .Name("RegOpenKeyExW"))?.is_some()
+
+        let kb_idx = mapper.load_builtin("kernelbase.dll")?
+        let kb_base = mapper.modules()[kb_idx].base
+        assert mapper.resolve_export(kb_base, .Name("ExitProcess"))?.is_some()
+        assert mapper.resolve_export(kb_base, .Name("RegOpenKeyExW"))?.is_some()
+
+        let ms_idx = mapper.load_builtin("msvcrt.dll")?
+        let ms_base = mapper.modules()[ms_idx].base
+        assert mapper.resolve_export(ms_base, .Name("_fmode"))? == .Some(fmode_va)
+
+        // Verify `--report-json` writes schema_version 1 JSON on `--no-run`.
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-json-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+        let (pe_bytes, _) = build_synthetic_pe([0xC3u8], [], [])
+        let pe_path = std.path.join(tmp.path(), "ret.exe")
+        let rep_path = std.path.join(tmp.path(), "report.json")
+        let drive_c = std.path.join(tmp.path(), "drive_c")
+        std.sys.Fs.write(pe_path, pe_bytes)?
+        let out = run_args(["--pe", pe_path, "--drive-c", drive_c, "--no-run", "--report-json", rep_path.clone()], RunnerEnv {})
+        assert out.exit_code == EXIT_OK
+        let js = std.sys.Fs.read_text(rep_path)?
+        assert js.contains("\"schema_version\":1")
+        assert js.contains("\"stop_reason\":\"no-run\"")
+    }
+}

@@ -1,0 +1,274 @@
+/// Environment resolution, output sink service, JSON run report serialization,
+/// and result container for `port-runner`.
+namespace port_runner
+
+/// Snapshot of relevant host environment variables.
+@derive(Eq, Show)
+pub struct RunnerEnv {
+    pub translator_home: Option<str> = .None
+    pub legacy_drive_c: Option<str> = .None
+    pub home: Option<str> = .None
+    pub game_dir: Option<str> = .None
+    pub manifest: Option<str> = .None
+    pub mounts: Option<str> = .None
+    pub headless: Option<bool> = .None
+    pub fail_on_unimpl_op: Option<bool> = .None
+    pub report_json: Option<str> = .None
+    pub builtin_overrides: Option<str> = .None
+    pub repo_root: Option<str> = .None
+}
+
+priv fn read_opt_env(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+/// Read all `port-runner` environment knobs from `std.sys.Env`.
+pub fn RunnerEnv.from_host() -> RunnerEnv needs { std.sys.Env } {
+    let headless: Option<bool> = match read_opt_env("PORT_HEADLESS") {
+        .Some(v) => parse_env_bool(v)
+        .None => .None
+    }
+    let fail_unimpl: Option<bool> = match read_opt_env("PORT_FAIL_ON_UNIMPL_OP") {
+        .Some(v) => parse_env_bool(v)
+        .None => .None
+    }
+    RunnerEnv {
+        translator_home: read_opt_env("TRANSLATOR_HOME")
+        legacy_drive_c: read_opt_env("AW2_DRIVE_C")
+        home: read_opt_env("HOME")
+        game_dir: read_opt_env("PORT_GAME_DIR")
+        manifest: read_opt_env("PORT_MANIFEST")
+        mounts: read_opt_env("PORT_MOUNTS")
+        headless
+        fail_on_unimpl_op: fail_unimpl
+        report_json: read_opt_env("PORT_REPORT_JSON")
+        builtin_overrides: read_opt_env("PORT_BUILTIN_OVERRIDES")
+        repo_root: read_opt_env("PORT_REPO_ROOT")
+    }
+}
+
+/// Resolve the virtual `C:\` host root with explicit precedence:
+/// `--drive-c` > `TRANSLATOR_HOME` > `AW2_DRIVE_C` > `<HOME>/Translator` > `fallback`.
+pub fn resolve_drive_c(explicit: Option<str>, env: RunnerEnv, fallback: str) -> str {
+    if explicit is .Some(d) && !d.trim().is_empty() {
+        return d.trim()
+    }
+    if win32_rt_base.resolve_drive_c_from(env.translator_home, env.legacy_drive_c, env.home) is .Some(d) {
+        return d
+    }
+    fallback.clone()
+}
+
+/// Final outcome returned by `run_args` / `run_config`.
+@derive(Eq, Show)
+pub struct RunOutput {
+    pub exit_code: u8 = 0u8
+    pub stdout: str = ""
+    pub stderr: str = ""
+    pub steps: u64 = 0u64
+    pub host_calls: u64 = 0u64
+    pub unresolved_imports: u64 = 0u64
+    pub stop_reason: str = "ok"
+}
+
+/// Return a clean `RunOutput` with `exit_code`.
+pub fn RunOutput.with_code(exit_code: u8, stop_reason: str) -> RunOutput {
+    RunOutput { exit_code, stop_reason: stop_reason.clone() }
+}
+
+/// Decoupled output sink so `main()` can stream directly to `std.sys.Stdio`
+/// while tests capture stdout/stderr without requiring `.Stdio` capability.
+pub service OutputSink default OutputSink.Discard {
+    fn write_stdout(bytes: [u8])
+    fn write_stderr(bytes: [u8])
+}
+
+/// No-op default `OutputSink`.
+pub layer OutputSink.Discard: OutputSink {
+    fn write_stdout(_bytes: [u8]) {}
+    fn write_stderr(_bytes: [u8]) {}
+}
+
+/// Backing storage for `OutputSink.Capture`.
+priv struct CaptureInner {
+    stdout: Vec<u8>
+    stderr: Vec<u8>
+}
+
+/// Linear shared handle for capturing guest and runner stdout/stderr in tests.
+pub linear struct OutputCapture {
+    priv inner: std.sync.Shared<std.sync.Mutex<CaptureInner>>
+}
+
+/// Create an empty `OutputCapture`.
+pub fn OutputCapture.new() -> OutputCapture {
+    OutputCapture {
+        inner: std.sync.Shared.new_mutex(CaptureInner {
+            stdout: Vec.new()
+            stderr: Vec.new()
+        })
+    }
+}
+
+/// Share a reference to the same underlying `OutputCapture`.
+pub fn OutputCapture.share(c: OutputCapture) -> OutputCapture {
+    OutputCapture { inner: std.sync.Shared.share(c.inner) }
+}
+
+/// Append raw bytes to captured stdout.
+pub fn OutputCapture.push_stdout(c: OutputCapture, bytes: [u8]) {
+    if bytes.is_empty() { return }
+    std.sync.Shared.with_mutex(c.inner) { mut st =>
+        for b in bytes { st.stdout.push(b) }
+    }
+}
+
+/// Append raw bytes to captured stderr.
+pub fn OutputCapture.push_stderr(c: OutputCapture, bytes: [u8]) {
+    if bytes.is_empty() { return }
+    std.sync.Shared.with_mutex(c.inner) { mut st =>
+        for b in bytes { st.stderr.push(b) }
+    }
+}
+
+/// Snapshot captured stdout and stderr as lossy UTF-8 strings.
+pub fn OutputCapture.snapshot(c: OutputCapture) -> (str, str) {
+    std.sync.Shared.with_mutex(c.inner) { mut st =>
+        (
+            std.text.from_utf8_lossy(st.stdout.view_of()),
+            std.text.from_utf8_lossy(st.stderr.view_of()),
+        )
+    }
+}
+
+/// Release this `OutputCapture` handle.
+pub fn OutputCapture.close(move c: OutputCapture) {
+    let OutputCapture { inner } = c
+    std.sync.Shared.release_mutex(move inner)
+}
+
+priv fn close_output_capture(move c: OutputCapture) {
+    c.close()
+}
+
+/// `OutputSink` layer writing stdout and stderr into an `OutputCapture`.
+pub layer OutputSink.Capture(move cap: OutputCapture): OutputSink {
+    defer close_output_capture(move cap)
+
+    fn write_stdout(bytes: [u8]) { cap.push_stdout(bytes) }
+    fn write_stderr(bytes: [u8]) { cap.push_stderr(bytes) }
+}
+
+/// Write a UTF-8 string to `OutputSink` stdout.
+pub fn emit_stdout(text: str) needs { OutputSink } {
+    if text.is_empty() { return }
+    let bytes: [u8] = text
+    OutputSink.write_stdout(bytes)
+}
+
+/// Write a UTF-8 string to `OutputSink` stderr.
+pub fn emit_stderr(text: str) needs { OutputSink } {
+    if text.is_empty() { return }
+    let bytes: [u8] = text
+    OutputSink.write_stderr(bytes)
+}
+
+/// Write a UTF-8 line (with trailing `\n`) to `OutputSink` stderr.
+pub fn emit_stderr_line(text: str) needs { OutputSink } {
+    emit_stderr(text)
+    emit_stderr("\n")
+}
+
+/// Log an informational line when `verbose` is enabled.
+pub fn log_verbose(verbose: bool, text: str) needs { OutputSink } {
+    if verbose {
+        emit_stderr_line("[port-runner] $text")
+    }
+}
+
+priv fn push_json_escaped(mut out: str, s: str) {
+    out.push("\"")
+    let n = s.len()
+    let run_start: u64 = 0u64
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' || b < 0x20u8 {
+            if i > run_start {
+                let chunk: view str = s[run_start..i]
+                out.push(chunk)
+            }
+            if b == '"' {
+                out.push("\\\"")
+            } else if b == '\\' {
+                out.push("\\\\")
+            } else if b == '\n' {
+                out.push("\\n")
+            } else if b == '\r' {
+                out.push("\\r")
+            } else if b == '\t' {
+                out.push("\\t")
+            } else {
+                out.push("\\u00")
+                std.text.push_hex_u64(mut out, b.to_u64(), 2u64)
+            }
+            run_start = i + 1u64
+        }
+    }
+    if run_start < n {
+        let tail: view str = s[run_start..n]
+        out.push(tail)
+    }
+    out.push("\"")
+}
+
+/// Serialize a concise `schema_version: 1` JSON run report for `--report-json` / `PORT_REPORT_JSON`.
+pub fn format_report_json(
+    pe_path: str,
+    exit_code: u8,
+    stop_reason: str,
+    steps: u64,
+    host_calls: u64,
+    unresolved: [str],
+    modules_loaded: u64,
+) -> str {
+    let out: str = "{\"schema_version\":1,\"runner\":"
+    push_json_escaped(mut out, RUNNER_VERSION)
+    out.push(",\"pe\":")
+    push_json_escaped(mut out, pe_path)
+    out.push(",\"exit_code\":")
+    std.text.push_u64(mut out, exit_code.to_u64())
+    out.push(",\"stop_reason\":")
+    push_json_escaped(mut out, stop_reason)
+    out.push(",\"steps\":")
+    std.text.push_u64(mut out, steps)
+    out.push(",\"host_calls\":")
+    std.text.push_u64(mut out, host_calls)
+    out.push(",\"modules_loaded\":")
+    std.text.push_u64(mut out, modules_loaded)
+    out.push(",\"unresolved_count\":")
+    std.text.push_u64(mut out, unresolved.len())
+    out.push(",\"unresolved_imports\":[")
+    for i in 0u64..unresolved.len() {
+        if i > 0u64 { out.push(",") }
+        push_json_escaped(mut out, unresolved[i])
+    }
+    out.push("]}\n")
+    out
+}
+
+/// Write a JSON report string to `path`, logging any I/O error to stderr.
+pub fn write_report_json_file(path: str, json: str) needs { std.sys.Fs, OutputSink } {
+    try {
+        std.sys.write_text(path, json)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            emit_stderr_line("warning: failed to write report json '$path': $kind")
+        }
+    }
+}

@@ -1,0 +1,355 @@
+/// Pure CLI argument parsing, help/version formatting, Windows command-line
+/// quoting, and mount-spec parsing for `port-runner`.
+namespace port_runner
+
+/// Executable display name reported by `--version` and usage output.
+pub const RUNNER_NAME: str = "port-runner"
+/// Executable version string reported by `--version`.
+pub const RUNNER_VERSION: str = "0.1.0 (blood-m1)"
+
+/// Parsed command-line options for a single `port-runner` invocation.
+@derive(Eq, Show)
+pub struct RunnerConfig {
+    pub pe_path: Option<str> = .None
+    pub manifest_path: Option<str> = .None
+    pub game_dir: Option<str> = .None
+    pub drive_c: Option<str> = .None
+    pub exe_name: Option<str> = .None
+    pub extra_mounts: Vec<str> = []
+    pub report_json: Option<str> = .None
+    pub ops_report: bool = false
+    pub no_run: bool = false
+    pub max_steps: Option<u64> = .None
+    pub timeout_secs: Option<u64> = .None
+    pub fail_on_unimpl_op: Option<bool> = .None
+    pub verbose: bool = false
+    pub guest_args: Vec<str> = []
+}
+
+/// Top-level action selected by `parse_args`.
+@derive(Eq, Show)
+pub enum CliAction {
+    Help
+    Version
+    Run(RunnerConfig)
+}
+
+/// Error returned when parsing CLI arguments fails.
+@derive(Eq, Show)
+pub struct CliError {
+    pub message: str
+}
+
+/// One parsed `<win_prefix>=<host_dir>` or `<drive>:<host_dir>` mount entry.
+@derive(Eq, Show)
+pub struct MountSpec {
+    pub win_prefix: str
+    pub host_root: str
+}
+
+/// Return a default empty `RunnerConfig`.
+pub fn RunnerConfig.empty() -> RunnerConfig {
+    RunnerConfig {}
+}
+
+/// Return formatted `--version` output (with trailing newline).
+pub fn format_version() -> str {
+    "$RUNNER_NAME $RUNNER_VERSION\n"
+}
+
+/// Return formatted `--help` output (with trailing newline).
+pub fn format_help() -> str {
+    let s = """
+        Usage: port-runner [OPTIONS] [-- <guest-args>...]
+
+        Standalone native ARM64 Blood M1 Windows x86-64 runner (no Metal/GPU).
+
+        Options:
+          --pe <path>             Windows PE32+ executable (.exe) to load and run
+          --manifest <toml>       Declarative target manifest (game.toml)
+          --game-dir <dir>        Host directory mounted as the game root
+          --exe <name>            Executable filename override relative to --game-dir
+          --drive-c <dir>         Host directory backing virtual C:\\
+          --mount <win>=<host>    Add extra Windows mount (e.g. D:\\=/path/to/dir)
+          --report-json <path>    Write a JSON run summary to <path>
+          --ops-report            Audit PE32+ executable instructions and imports
+          --no-run                Load/audit only without executing guest code
+          --max-steps <n>         Maximum guest x86-64 instructions to execute
+          --timeout-secs <n>      Wall-clock timeout in whole seconds (positive)
+          --fail-on-unimpl-op     Abort on the first unsupported x86-64 opcode (default)
+          --no-fail-on-unimpl-op  Record unsupported opcodes before stopping
+          -v, --verbose           Print verbose loader and dispatch diagnostics to stderr
+          -h, --help              Print this help text and exit
+          -V, --version           Print version information and exit
+
+        Environment:
+          TRANSLATOR_HOME / AW2_DRIVE_C   Default virtual C:\\ root
+          PORT_MANIFEST                   Default target manifest path
+          PORT_GAME_DIR                   Default game root directory
+          PORT_MOUNTS                     Semicolon/comma-separated <win>=<host> mounts
+          PORT_HEADLESS                   Headless mode flag (always headless in M1)
+          PORT_FAIL_ON_UNIMPL_OP          1/true to fail on unsupported opcodes
+          PORT_REPORT_JSON                Default JSON summary output path
+          PORT_BUILTIN_OVERRIDES          Optional DLL routing override list
+        """
+    "$s\n"
+}
+
+priv fn next_arg(args: [str], i: u64, flag: str) -> str fails { CliError } {
+    if i + 1u64 >= args.len() {
+        fail CliError { message: "missing value for $flag" }
+    }
+    args[i + 1u64].clone()
+}
+
+priv fn parse_positive_u64(raw: str, flag: str) -> u64 fails { CliError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail CliError { message: "invalid $flag value: empty" }
+    }
+    let val = try {
+        std.num.parse_u64(trimmed)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            fail CliError { message: "invalid $flag value '$raw' (expected positive integer)" }
+        }
+    }
+    if val == 0u64 {
+        fail CliError { message: "$flag must be >= 1" }
+    }
+    val
+}
+
+/// Parse `args` (`std.os.args()`, without argv[0]) into a `CliAction`.
+pub fn parse_args(args: [str]) -> CliAction fails { CliError } {
+    let cfg = RunnerConfig.empty()
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let tok = args[i]
+        if tok == "--" {
+            let j = i + 1u64
+            while j < n {
+                cfg.guest_args.push(args[j].clone())
+                j += 1u64
+            }
+            break
+        }
+        match tok {
+            "-h" | "--help" => return .Help
+            "-V" | "--version" => return .Version
+            "--pe" => {
+                cfg.pe_path = .Some(next_arg(args, i, "--pe")?)
+                i += 2u64
+            }
+            "--manifest" => {
+                cfg.manifest_path = .Some(next_arg(args, i, "--manifest")?)
+                i += 2u64
+            }
+            "--game-dir" => {
+                cfg.game_dir = .Some(next_arg(args, i, "--game-dir")?)
+                i += 2u64
+            }
+            "--exe" => {
+                cfg.exe_name = .Some(next_arg(args, i, "--exe")?)
+                i += 2u64
+            }
+            "--drive-c" => {
+                cfg.drive_c = .Some(next_arg(args, i, "--drive-c")?)
+                i += 2u64
+            }
+            "--mount" => {
+                cfg.extra_mounts.push(next_arg(args, i, "--mount")?)
+                i += 2u64
+            }
+            "--report-json" => {
+                cfg.report_json = .Some(next_arg(args, i, "--report-json")?)
+                i += 2u64
+            }
+            "--ops-report" => {
+                cfg.ops_report = true
+                i += 1u64
+            }
+            "--no-run" => {
+                cfg.no_run = true
+                i += 1u64
+            }
+            "--max-steps" => {
+                let raw = next_arg(args, i, "--max-steps")?
+                cfg.max_steps = .Some(parse_positive_u64(raw, "--max-steps")?)
+                i += 2u64
+            }
+            "--timeout-secs" => {
+                let raw = next_arg(args, i, "--timeout-secs")?
+                cfg.timeout_secs = .Some(parse_positive_u64(raw, "--timeout-secs")?)
+                i += 2u64
+            }
+            "--fail-on-unimpl-op" => {
+                cfg.fail_on_unimpl_op = .Some(true)
+                i += 1u64
+            }
+            "--no-fail-on-unimpl-op" => {
+                cfg.fail_on_unimpl_op = .Some(false)
+                i += 1u64
+            }
+            "-v" | "--verbose" => {
+                cfg.verbose = true
+                i += 1u64
+            }
+            _ => fail CliError { message: "unknown argument: $tok" }
+        }
+    }
+    .Run(move cfg)
+}
+
+/// Extract the final path component of a POSIX or Windows path.
+pub fn path_basename(p: str) -> str {
+    let end = p.len()
+    while end > 0u64 && (p.byte(end - 1u64) == '/' || p.byte(end - 1u64) == '\\') {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return ""
+    }
+    let start = end
+    while start > 0u64 && p.byte(start - 1u64) != '/' && p.byte(start - 1u64) != '\\' {
+        start -= 1u64
+    }
+    p[start..end].clone()
+}
+
+/// Return the parent directory of a POSIX path, or `"."` when none is present.
+pub fn path_dirname(p: str) -> str {
+    let norm = std.path.normalize(p)
+    let end = norm.len()
+    while end > 1u64 && norm.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let trimmed: view str = norm[0..end]
+    let .Ok(parent) = try std.path.parent(trimmed) else { return "." }
+    if parent.is_empty() { "." } else { parent }
+}
+
+/// Quote a single Windows command-line argument using `CommandLineToArgvW` rules.
+pub fn push_quoted_win_arg(mut out: str, arg: str) {
+    let needs_quote = arg.is_empty()
+    if !needs_quote {
+        for i in 0u64..arg.len() {
+            let b = arg.byte(i)
+            if b == ' ' || b == '\t' || b == '"' {
+                needs_quote = true
+                break
+            }
+        }
+    }
+    if !needs_quote {
+        out.push(arg)
+        return
+    }
+    let buf = std.bytes.Bytes.with_capacity(arg.len() * 2u64 + 2u64)
+    buf.push_byte('"')
+    let bs_run: u64 = 0u64
+    for i in 0u64..arg.len() {
+        let b = arg.byte(i)
+        if b == '\\' {
+            bs_run += 1u64
+        } else if b == '"' {
+            for _ in 0u64..(bs_run * 2u64 + 1u64) {
+                buf.push_byte('\\')
+            }
+            buf.push_byte('"')
+            bs_run = 0u64
+        } else {
+            for _ in 0u64..bs_run {
+                buf.push_byte('\\')
+            }
+            buf.push_byte(b)
+            bs_run = 0u64
+        }
+    }
+    for _ in 0u64..(bs_run * 2u64) {
+        buf.push_byte('\\')
+    }
+    buf.push_byte('"')
+    let quoted = std.bytes.Bytes.into_str(move buf) ?? "\"\""
+    out.push(quoted)
+}
+
+/// Build a full Windows command line from `exe_win` and `guest_args`.
+pub fn format_win_cmdline(exe_win: str, guest_args: [str]) -> str {
+    let out: str = ""
+    push_quoted_win_arg(mut out, exe_win)
+    for arg in guest_args {
+        out.push(" ")
+        push_quoted_win_arg(mut out, arg)
+    }
+    out
+}
+
+/// Join a Windows directory prefix and relative filename with a single `\`.
+pub fn join_win_dir_file(dir: str, name: str) -> str {
+    let trimmed = dir.trim()
+    if trimmed.is_empty() {
+        return name.clone()
+    }
+    if trimmed.ends_with("\\") || trimmed.ends_with("/") {
+        return "$trimmed$name"
+    }
+    "$trimmed\\$name"
+}
+
+priv fn is_ascii_letter(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+/// Parse one mount entry (`<win_prefix>=<host_root>`, e.g. `D:\=/tmp/d` or `D=/tmp/d`).
+pub fn parse_mount_spec(raw: str) -> Option<MountSpec> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let eq = std.text.find_byte_in(trimmed, 0u64, trimmed.len(), '=')
+    if eq == 0u64 || eq + 1u64 >= trimmed.len() {
+        return .None
+    }
+    let win_raw = trimmed[0..eq].trim()
+    let host_raw = trimmed[eq + 1u64..trimmed.len()].trim()
+    if win_raw.is_empty() || host_raw.is_empty() {
+        return .None
+    }
+    let win_prefix = if win_raw.len() == 1u64 && is_ascii_letter(win_raw.byte(0u64)) {
+        "$win_raw:\\"
+    } else if win_raw.len() == 2u64 && is_ascii_letter(win_raw.byte(0u64)) && win_raw.byte(1u64) == ':' {
+        "$win_raw\\"
+    } else {
+        win_raw
+    }
+    .Some(MountSpec { win_prefix, host_root: host_raw })
+}
+
+/// Split `PORT_MOUNTS` on `;` and `,` into individual trimmed specs.
+pub fn split_mounts_env(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let start: u64 = 0u64
+    for i in 0u64..=n {
+        let is_sep = if i == n { true } else { raw.byte(i) == ';' || raw.byte(i) == ',' }
+        if is_sep {
+            let part = raw[start..i].trim()
+            if !part.is_empty() {
+                out.push(part)
+            }
+            start = i + 1u64
+        }
+    }
+    out
+}
+
+/// Parse a boolean environment variable (`1`/`true`/`yes`/`on` vs `0`/`false`/`no`/`off`).
+pub fn parse_env_bool(raw: str) -> Option<bool> {
+    match port_manifest.to_ascii_lower(raw.trim()) {
+        "1" | "true" | "yes" | "on" => .Some(true)
+        "0" | "false" | "no" | "off" => .Some(false)
+        _ => .None
+    }
+}

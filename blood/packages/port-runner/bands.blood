@@ -1,0 +1,631 @@
+/// Disjoint `0xFFFF_57..` dispatch VA bands (stride 16), `DllRegistry`
+/// population (including `versioned_forwards.tsv` and optional
+/// `wine12_exports.tsv`), `ImageMapper.register_builtin_exports` synthesis
+/// catalogs, Win64 `RSP` / `CloseHandle` helpers, and `--ops-report` auditing.
+namespace port_runner
+
+/// Byte stride between adjacent synthetic dispatch VAs inside each band.
+pub const BAND_STRIDE: u64 = 16u64
+
+/// Inclusive lower and exclusive upper bounds of the reserved dispatch range.
+pub const DISPATCH_RANGE_LO: u64 = 0xFFFF_5700_0000_0000u64
+pub const DISPATCH_RANGE_HI: u64 = 0xFFFF_5800_0000_0000u64
+
+/// Non-overlapping 4 GiB-spaced band bases inside `0xFFFF_57..` (high non-guest space).
+pub const BAND_NTDLL_BASE: u64 = 0xFFFF_5700_0000_0000u64
+pub const BAND_KERNEL32_BASE: u64 = 0xFFFF_5701_0000_0000u64
+pub const BAND_CRT_BASE: u64 = 0xFFFF_5702_0000_0000u64
+pub const BAND_WINMM_BASE: u64 = 0xFFFF_5703_0000_0000u64
+pub const BAND_UGA_BASE: u64 = 0xFFFF_5704_0000_0000u64
+pub const BAND_WS2_BASE: u64 = 0xFFFF_5705_0000_0000u64
+pub const BAND_REGISTRY_BASE: u64 = 0xFFFF_5706_0000_0000u64
+pub const BAND_COM_SHELL_BASE: u64 = 0xFFFF_5707_0000_0000u64
+
+/// Single trap-handler sentinel VA embedded in `StubArch.X64DirectJump` trap thunks.
+pub const TRAP_HANDLER_VA: u64 = 0xFFFF_57FF_0000_0000u64
+
+/// Total distinct `win32_ws2` slots (17 direct + 5 extension-only; `WSASendMsg` is shared).
+pub const WS2_SLOT_COUNT: u64 = 22u64
+
+/// Resolved dispatch band target for a `0xFFFF_57..` VA.
+@derive(Copy, Eq, Show)
+pub enum DispatchTarget {
+    Ntdll(u32)
+    Kernel32(u32)
+    Crt(u32)
+    Winmm(win32_winmm.Export)
+    UserGdiAdvapi(u32)
+    Ws2(win32_ws2.Ws2Export)
+    Registry(win32_registry.Export)
+    ComShell(u32)
+    TrapHandler
+}
+
+/// Summary returned after populating a `DllRegistry` with all 8 builtin packages.
+@derive(Eq, Show)
+pub struct RegistryInitSummary {
+    pub ntdll_count: u64
+    pub kernel32_count: u64
+    pub crt_entries: u64
+    pub winmm_count: u64
+    pub uga_count: u64
+    pub ws2_direct_count: u64
+    pub registry_count: u64
+    pub com_shell_entries: u64
+    pub forwards_rows: u64
+    pub wine_rows: u64
+    pub fmode_registered: bool
+    pub ws2_thunks: win32_ws2.ExtensionThunks
+}
+
+/// Errors encountered while registering builtin dispatch bands.
+@derive(Eq, Show)
+pub struct BandRegisterError {
+    pub message: str
+}
+
+/// Map a `Ws2Export` to its dense index (`0..WS2_SLOT_COUNT`).
+pub fn ws2_export_index(exp: win32_ws2.Ws2Export) -> u64 {
+    match exp {
+        .WsaStartup => 0u64
+        .WsaCleanup => 1u64
+        .WsaGetLastError => 2u64
+        .WsaSetLastError => 3u64
+        .Socket => 4u64
+        .CloseSocket => 5u64
+        .Bind => 6u64
+        .GetSockName => 7u64
+        .GetSockOpt => 8u64
+        .SetSockOpt => 9u64
+        .Htonl => 10u64
+        .Htons => 11u64
+        .Ntohl => 12u64
+        .Ntohs => 13u64
+        .WsaIoctl => 14u64
+        .WsaSendMsg => 15u64
+        .WsaGetOverlappedResult => 16u64
+        .WsaRecvMsg => 17u64
+        .AcceptEx => 18u64
+        .ConnectEx => 19u64
+        .GetAcceptExSockaddrs => 20u64
+        .TransmitFile => 21u64
+    }
+}
+
+/// Decode a dense index (`0..WS2_SLOT_COUNT`) back to a `Ws2Export`.
+pub fn ws2_export_from_index(idx: u64) -> Option<win32_ws2.Ws2Export> {
+    match idx {
+        0u64 => .Some(.WsaStartup)
+        1u64 => .Some(.WsaCleanup)
+        2u64 => .Some(.WsaGetLastError)
+        3u64 => .Some(.WsaSetLastError)
+        4u64 => .Some(.Socket)
+        5u64 => .Some(.CloseSocket)
+        6u64 => .Some(.Bind)
+        7u64 => .Some(.GetSockName)
+        8u64 => .Some(.GetSockOpt)
+        9u64 => .Some(.SetSockOpt)
+        10u64 => .Some(.Htonl)
+        11u64 => .Some(.Htons)
+        12u64 => .Some(.Ntohl)
+        13u64 => .Some(.Ntohs)
+        14u64 => .Some(.WsaIoctl)
+        15u64 => .Some(.WsaSendMsg)
+        16u64 => .Some(.WsaGetOverlappedResult)
+        17u64 => .Some(.WsaRecvMsg)
+        18u64 => .Some(.AcceptEx)
+        19u64 => .Some(.ConnectEx)
+        20u64 => .Some(.GetAcceptExSockaddrs)
+        21u64 => .Some(.TransmitFile)
+        _ => .None
+    }
+}
+
+/// Return the synthetic dispatch VA for `exp`.
+pub fn ws2_export_va(exp: win32_ws2.Ws2Export) -> u64 {
+    BAND_WS2_BASE + ws2_export_index(exp) * BAND_STRIDE
+}
+
+priv fn band_slot(va: u64, base: u64, count: u64) -> Option<u64> {
+    if va < base {
+        return .None
+    }
+    let delta = va - base
+    if (delta % BAND_STRIDE) != 0u64 {
+        return .None
+    }
+    let idx = delta / BAND_STRIDE
+    if idx >= count {
+        return .None
+    }
+    .Some(idx)
+}
+
+/// True iff `va` falls within `[DISPATCH_RANGE_LO, DISPATCH_RANGE_HI)`.
+pub fn is_in_dispatch_range(va: u64) -> bool {
+    va >= DISPATCH_RANGE_LO && va < DISPATCH_RANGE_HI
+}
+
+/// Decode a synthetic `0xFFFF_57..` dispatch VA into its owning package and ID.
+pub fn resolve_dispatch_va(va: u64) -> Option<DispatchTarget> {
+    if !is_in_dispatch_range(va) {
+        return .None
+    }
+    if va == TRAP_HANDLER_VA {
+        return .Some(.TrapHandler)
+    }
+    if band_slot(va, BAND_NTDLL_BASE, win32_ntdll.NTDLL_EXPORT_COUNT.to_u64()) is .Some(i) {
+        return .Some(.Ntdll(i.to_u32()))
+    }
+    if band_slot(va, BAND_KERNEL32_BASE, win32_kernel32.KERNEL32_EXPORT_COUNT.to_u64()) is .Some(i) {
+        return .Some(.Kernel32(i.to_u32()))
+    }
+    if band_slot(va, BAND_CRT_BASE, win32_crt.CRT_SYMBOL_COUNT.to_u64()) is .Some(i) {
+        return .Some(.Crt(i.to_u32()))
+    }
+    if band_slot(va, BAND_WINMM_BASE, win32_winmm.WINMM_EXPORT_COUNT) is .Some(i) {
+        if win32_winmm.Export.from_index(i) is .Some(e) {
+            return .Some(.Winmm(e))
+        }
+    }
+    if band_slot(va, BAND_UGA_BASE, win32_user_gdi_advapi.EXPORT_COUNT) is .Some(i) {
+        return .Some(.UserGdiAdvapi(i.to_u32()))
+    }
+    if band_slot(va, BAND_WS2_BASE, WS2_SLOT_COUNT) is .Some(i) {
+        if ws2_export_from_index(i) is .Some(e) {
+            return .Some(.Ws2(e))
+        }
+    }
+    if band_slot(va, BAND_REGISTRY_BASE, win32_registry.REGISTRY_EXPORT_COUNT) is .Some(i) {
+        if win32_registry.Export.from_index(i) is .Some(e) {
+            return .Some(.Registry(e))
+        }
+    }
+    if band_slot(va, BAND_COM_SHELL_BASE, win32_com_shell.COM_SHELL_UNIQUE_EXPORT_COUNT.to_u64()) is .Some(i) {
+        return .Some(.ComShell(i.to_u32()))
+    }
+    .None
+}
+
+/// Return a human-readable `"dll!symbol"` label for a `DispatchTarget`.
+pub fn dispatch_target_label(target: DispatchTarget) -> str {
+    match target {
+        .Ntdll(id) => {
+            let name = win32_ntdll.export_name_by_id(id) ?? "#$id"
+            "ntdll.dll!$name"
+        }
+        .Kernel32(id) => {
+            let name = win32_kernel32.export_name_by_id(id) ?? "#$id"
+            "kernel32.dll!$name"
+        }
+        .Crt(id) => {
+            let name = win32_crt.export_name_by_id(id) ?? "#$id"
+            "ucrtbase.dll!$name"
+        }
+        .Winmm(exp) => "winmm.dll!${exp.name()}"
+        .UserGdiAdvapi(id) => {
+            if win32_user_gdi_advapi.export_entry(id) is .Some(e) {
+                "${e.dll}!${e.symbol}"
+            } else {
+                "user32.dll!#$id"
+            }
+        }
+        .Ws2(exp) => "ws2_32.dll!${exp.name()}"
+        .Registry(exp) => "advapi32.dll!${exp.name()}"
+        .ComShell(id) => {
+            let dll = win32_com_shell.primary_dll_for_id(id) ?? "ole32.dll"
+            let name = win32_com_shell.export_name_by_id(id) ?? "#$id"
+            "$dll!$name"
+        }
+        .TrapHandler => "<trap>"
+    }
+}
+
+/// Construct `win32_user_gdi_advapi.Win64Args` from an `x86_interp.HostCall`
+/// frame where `RSP` points at shadow space (5th arg at `[RSP + 0x20]`).
+/// Because `win32_user_gdi_advapi` reads stack args from `rsp + 0x28`, pass
+/// `rsp - 8` (or `0` when `rsp < 8` so stack reads are rejected safely).
+pub fn make_uga_args(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> win32_user_gdi_advapi.Win64Args {
+    let rsp_adj = if rsp >= 8u64 { rsp - 8u64 } else { 0u64 }
+    win32_user_gdi_advapi.Win64Args.from_regs(rcx, rdx, r8, r9, rsp_adj)
+}
+
+/// True iff `h` carries `win32_user_gdi_advapi.TOKEN_HANDLE_TAG` (top byte `0x54` = `'T'`).
+/// All other tags (`0x00` kernel/SOCKET, `0x44` `'D'`, `0x52` `'R'`, `0x57` `'W'`)
+/// return `false` so `CloseHandle` never touches `HDC`, `HKEY`, `HWND`, or `SOCKET`.
+pub fn is_token_handle(h: u64) -> bool {
+    (h & win32_user_gdi_advapi.HANDLE_TAG_MASK) == win32_user_gdi_advapi.TOKEN_HANDLE_TAG
+}
+
+/// Route `ExternalHandleHook.try_close(h)` strictly for `'T'` token handles.
+pub fn route_external_close(mut uga: win32_user_gdi_advapi.UserGdiAdvapiState, h: u64) -> bool {
+    if !is_token_handle(h) {
+        return false
+    }
+    win32_user_gdi_advapi.close_token(mut uga.advapi32, h)
+}
+
+/// Locate the first existing path among candidate repository-relative paths.
+priv fn find_first_existing(candidates: [str]) -> Option<str> needs { std.sys.Fs } {
+    for c in candidates {
+        if !c.is_empty() && (std.sys.Fs.exists(c) ?? false) {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+/// Populate `reg` with optional `versioned_forwards.tsv` (first) and optional
+/// `db/wine12_exports.tsv` (second), then register all 8 concrete builtin
+/// packages so concrete `FnPtr`/`DataPtr` entries overwrite any forward or stub.
+/// (In `win32_abi_core.DllRegistry`, `load_*_tsv` uses `table_insert_if_absent`
+/// while `register_export` overwrites existing builtin slots.)
+pub fn populate_dll_registry(
+    mut reg: win32_abi_core.DllRegistry,
+    fmode_va: u64,
+    repo_root_opt: Option<str>,
+    verbose: bool,
+) -> RegistryInitSummary needs { std.sys.Fs, OutputSink } fails { BandRegisterError } {
+    let fwd_candidates: Vec<str> = []
+    let wine_candidates: Vec<str> = []
+    if repo_root_opt is .Some(root) {
+        fwd_candidates.push(std.path.join(root, win32_rt_base.DEFAULT_VERSIONED_FORWARDS_REL))
+        wine_candidates.push(std.path.join(root, win32_rt_base.DEFAULT_WINE_EXPORTS_REL))
+    }
+    fwd_candidates.push(win32_rt_base.DEFAULT_VERSIONED_FORWARDS_REL.clone())
+    fwd_candidates.push("data/versioned_forwards.tsv")
+    fwd_candidates.push("../blood/data/versioned_forwards.tsv")
+    fwd_candidates.push("../../data/versioned_forwards.tsv")
+    wine_candidates.push(win32_rt_base.DEFAULT_WINE_EXPORTS_REL.clone())
+    wine_candidates.push("../db/wine12_exports.tsv")
+    wine_candidates.push("../../../db/wine12_exports.tsv")
+
+    let forwards_rows: u64 = 0u64
+    if find_first_existing(fwd_candidates.view_of()) is .Some(fwd_path) {
+        match (try win32_rt_base.load_versioned_forwards_file(mut reg, fwd_path)) {
+            .Ok(n) => {
+                forwards_rows = n
+                log_verbose(verbose, "loaded $n versioned forwards from $fwd_path")
+            }
+            .Err(e) => {
+                emit_stderr_line("warning: failed to load $fwd_path: $e")
+            }
+        }
+    } else {
+        log_verbose(verbose, "versioned_forwards.tsv not found in cwd; continuing with built-in tables")
+    }
+
+    let wine_rows: u64 = 0u64
+    if find_first_existing(wine_candidates.view_of()) is .Some(wine_path) {
+        match (try win32_rt_base.load_wine_exports_file(mut reg, wine_path)) {
+            .Ok(st) => {
+                wine_rows = st.total_rows
+                log_verbose(verbose, "loaded $wine_rows wine export rows from $wine_path")
+            }
+            .Err(e) => {
+                emit_stderr_line("warning: failed to load $wine_path: $e")
+            }
+        }
+    }
+
+    let summary = register_builtin_bands(mut reg, fmode_va)?
+    RegistryInitSummary {
+        ntdll_count: summary.ntdll_count
+        kernel32_count: summary.kernel32_count
+        crt_entries: summary.crt_entries
+        winmm_count: summary.winmm_count
+        uga_count: summary.uga_count
+        ws2_direct_count: summary.ws2_direct_count
+        registry_count: summary.registry_count
+        com_shell_entries: summary.com_shell_entries
+        forwards_rows
+        wine_rows
+        fmode_registered: summary.fmode_registered
+        ws2_thunks: summary.ws2_thunks
+    }
+}
+
+/// Pure registration of all 8 concrete Win32/CRT builtin packages into `reg`
+/// using the disjoint `0xFFFF_57..` bands. Overwrites any prior builtin forward
+/// or stub for the same `(dll, name)`.
+pub fn register_builtin_bands(
+    mut reg: win32_abi_core.DllRegistry,
+    fmode_va: u64,
+) -> RegistryInitSummary fails { BandRegisterError } {
+    let ntdll_count = win32_ntdll.register_exports_table(mut reg, BAND_NTDLL_BASE, BAND_STRIDE)
+    if ntdll_count != win32_ntdll.NTDLL_EXPORT_COUNT.to_u64() {
+        fail BandRegisterError { message: "failed to register win32-ntdll exports" }
+    }
+    let kernel32_count = win32_kernel32.register_exports_table(mut reg, BAND_KERNEL32_BASE, BAND_STRIDE)
+    let crt_entries = win32_crt.register_exports_table(mut reg, BAND_CRT_BASE, BAND_STRIDE)
+    let fmode_registered = false
+    if fmode_va != 0u64 {
+        reg.register_export(win32_crt.UCRTBASE_DLL_NAME, .Name("_fmode"), .DataPtr(fmode_va))
+        reg.register_export(win32_crt.MSVCRT_DLL_NAME, .Name("_fmode"), .DataPtr(fmode_va))
+        fmode_registered = true
+    }
+    try {
+        win32_winmm.register_exports_at(mut reg, BAND_WINMM_BASE, BAND_STRIDE)?
+    } catch {
+        e => fail BandRegisterError { message: "failed to register win32-winmm: $e" }
+    }
+    let uga_count = try {
+        win32_user_gdi_advapi.register_exports_at(mut reg, BAND_UGA_BASE, BAND_STRIDE)?
+    } catch {
+        e => fail BandRegisterError { message: "failed to register win32-user-gdi-advapi: $e" }
+    }
+    let ws2_thunks = win32_ws2.register_exports(mut reg) { exp => ws2_export_va(exp) }
+    try {
+        win32_registry.register_exports_at(mut reg, BAND_REGISTRY_BASE, BAND_STRIDE)?
+    } catch {
+        e => fail BandRegisterError { message: "failed to register win32-registry: $e" }
+    }
+    let com_shell_entries = try {
+        win32_com_shell.register_exports_table(mut reg, BAND_COM_SHELL_BASE, BAND_STRIDE)?
+    } catch {
+        e => fail BandRegisterError { message: "failed to register win32-com-shell: $e" }
+    }
+    RegistryInitSummary {
+        ntdll_count
+        kernel32_count
+        crt_entries
+        winmm_count: win32_winmm.WINMM_EXPORT_COUNT
+        uga_count
+        ws2_direct_count: win32_ws2.DIRECT_EXPORT_COUNT
+        registry_count: win32_registry.REGISTRY_EXPORT_COUNT
+        com_shell_entries
+        forwards_rows: 0u64
+        wine_rows: 0u64
+        fmode_registered
+        ws2_thunks
+    }
+}
+
+/// Canonical list of builtin DLL names synthesized for our 8 Win32/CRT packages.
+pub const BUILTIN_DLL_NAMES: [str; 20] = [
+    "ntdll.dll"
+    "kernel32.dll"
+    "kernelbase.dll"
+    "ucrtbase.dll"
+    "msvcrt.dll"
+    "vcruntime140.dll"
+    "vcruntime140_1.dll"
+    "winmm.dll"
+    "user32.dll"
+    "gdi32.dll"
+    "advapi32.dll"
+    "ws2_32.dll"
+    "ole32.dll"
+    "combase.dll"
+    "oleaut32.dll"
+    "shell32.dll"
+    "shlwapi.dll"
+    "bcrypt.dll"
+    "bcryptprimitives.dll"
+    "version.dll"
+]
+
+priv fn append_builtin_export(
+    mut lists: Map<str, Vec<port_builtin_pe.ImageExport>>,
+    dll: str,
+    move exp: port_builtin_pe.ImageExport,
+) {
+    let cur = match lists.remove(dll) {
+        .Some(v) => move v
+        .None => []
+    }
+    cur.push(move exp)
+    lists.insert(dll.clone(), move cur)
+}
+
+/// Register the explicit `port_builtin_pe.ImageExport` catalog for every builtin
+/// DLL on `mapper` so synthesized fake PE export directories mirror `DllRegistry`.
+/// Shared DLLs (`kernelbase.dll`, `advapi32.dll`) combine all contributing
+/// packages before a single `mapper.register_builtin_exports` call.
+pub fn register_mapper_builtin_exports(
+    mut mapper: port_mapper.ImageMapper,
+    fmode_va: u64,
+) {
+    let lists: Map<str, Vec<port_builtin_pe.ImageExport>> = Map.new()
+
+    // 1. ntdll.dll
+    for i in 0u64..win32_ntdll.NTDLL_EXPORT_COUNT.to_u64() {
+        let name = win32_ntdll.NTDLL_EXPORT_NAMES[i]
+        append_builtin_export(mut lists, "ntdll.dll", port_builtin_pe.ImageExport.code(name, BAND_NTDLL_BASE + i * BAND_STRIDE))
+    }
+
+    // 2. kernel32.dll + kernelbase.dll
+    for i in 0u64..win32_kernel32.KERNEL32_EXPORT_COUNT.to_u64() {
+        let name = win32_kernel32.KERNEL32_EXPORT_NAMES[i]
+        let va = BAND_KERNEL32_BASE + i * BAND_STRIDE
+        append_builtin_export(mut lists, "kernel32.dll", port_builtin_pe.ImageExport.code(name, va))
+        append_builtin_export(mut lists, "kernelbase.dll", port_builtin_pe.ImageExport.code(name, va))
+    }
+
+    // 3. ucrtbase.dll / msvcrt.dll / vcruntime140.dll / vcruntime140_1.dll
+    for i in 0u64..win32_crt.CRT_SYMBOL_COUNT.to_u64() {
+        let spec = win32_crt.CRT_EXPORTS[i]
+        let va = BAND_CRT_BASE + i * BAND_STRIDE
+        let is_fmode_data = fmode_va != 0u64 && spec.name == "_fmode"
+        if (spec.dll_mask & win32_crt.DLL_MASK_UCRTBASE) != 0u8 {
+            let e = if is_fmode_data { port_builtin_pe.ImageExport.data(spec.name, fmode_va) } else { port_builtin_pe.ImageExport.code(spec.name, va) }
+            append_builtin_export(mut lists, "ucrtbase.dll", move e)
+        }
+        if (spec.dll_mask & win32_crt.DLL_MASK_MSVCRT) != 0u8 {
+            let e = if is_fmode_data { port_builtin_pe.ImageExport.data(spec.name, fmode_va) } else { port_builtin_pe.ImageExport.code(spec.name, va) }
+            append_builtin_export(mut lists, "msvcrt.dll", move e)
+        }
+        if (spec.dll_mask & win32_crt.DLL_MASK_VCRUNTIME140) != 0u8 {
+            append_builtin_export(mut lists, "vcruntime140.dll", port_builtin_pe.ImageExport.code(spec.name, va))
+        }
+        if (spec.dll_mask & win32_crt.DLL_MASK_VCRUNTIME140_1) != 0u8 {
+            append_builtin_export(mut lists, "vcruntime140_1.dll", port_builtin_pe.ImageExport.code(spec.name, va))
+        }
+    }
+
+    // 4. winmm.dll
+    for i in 0u64..win32_winmm.WINMM_EXPORT_COUNT {
+        let name = win32_winmm.WINMM_EXPORT_NAMES[i]
+        append_builtin_export(mut lists, "winmm.dll", port_builtin_pe.ImageExport.code(name, BAND_WINMM_BASE + i * BAND_STRIDE))
+    }
+
+    // 5. user32.dll / gdi32.dll / advapi32.dll (token exports)
+    for i in 0u64..win32_user_gdi_advapi.EXPORT_COUNT {
+        if win32_user_gdi_advapi.export_entry(i.to_u32()) is .Some(entry) {
+            append_builtin_export(mut lists, entry.dll, port_builtin_pe.ImageExport.code(entry.symbol, BAND_UGA_BASE + i * BAND_STRIDE))
+        }
+    }
+
+    // 6. ws2_32.dll (17 direct exports)
+    let ws2_direct = win32_ws2.direct_exports()
+    for exp in ws2_direct {
+        append_builtin_export(mut lists, "ws2_32.dll", port_builtin_pe.ImageExport.code(exp.name(), ws2_export_va(exp)))
+    }
+
+    // 7. advapi32.dll (21 Reg*) + kernelbase.dll (19 Reg*)
+    for i in 0u64..win32_registry.REGISTRY_EXPORT_COUNT {
+        if win32_registry.Export.from_index(i) is .Some(exp) {
+            let va = BAND_REGISTRY_BASE + i * BAND_STRIDE
+            append_builtin_export(mut lists, "advapi32.dll", port_builtin_pe.ImageExport.code(exp.name(), va))
+            if exp.in_kernelbase() {
+                append_builtin_export(mut lists, "kernelbase.dll", port_builtin_pe.ImageExport.code(exp.name(), va))
+            }
+        }
+    }
+
+    // 8. ole32 / combase / oleaut32 / shell32 / shlwapi / bcrypt / bcryptprimitives / version
+    for i in 0u64..win32_com_shell.COM_SHELL_UNIQUE_EXPORT_COUNT.to_u64() {
+        let id = i.to_u32()
+        if win32_com_shell.primary_dll_for_id(id) is .Some(dll) {
+            let name = win32_com_shell.COM_SHELL_EXPORT_NAMES[i]
+            append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code(name, BAND_COM_SHELL_BASE + i * BAND_STRIDE))
+        }
+    }
+    for i in 0u64..win32_com_shell.COMBASE_EXPORT_COUNT.to_u64() {
+        let id = win32_com_shell.COMBASE_EXPORT_IDS[i]
+        let name = win32_com_shell.COM_SHELL_EXPORT_NAMES[id.to_u64()]
+        append_builtin_export(mut lists, "combase.dll", port_builtin_pe.ImageExport.code(name, BAND_COM_SHELL_BASE + id.to_u64() * BAND_STRIDE))
+    }
+
+    for dll in BUILTIN_DLL_NAMES {
+        if lists.remove(dll) is .Some(exps) {
+            mapper.register_builtin_exports(dll, move exps)
+        } else {
+            mapper.mark_known_builtin(dll)
+        }
+    }
+}
+
+/// Return all distinct dispatch slots across all 8 bands plus `TRAP_HANDLER_VA`.
+priv fn all_dispatch_vas() -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(600u64)
+    for i in 0u64..win32_ntdll.NTDLL_EXPORT_COUNT.to_u64() {
+        out.push(BAND_NTDLL_BASE + i * BAND_STRIDE)
+    }
+    for i in 0u64..win32_kernel32.KERNEL32_EXPORT_COUNT.to_u64() {
+        out.push(BAND_KERNEL32_BASE + i * BAND_STRIDE)
+    }
+    for i in 0u64..win32_crt.CRT_SYMBOL_COUNT.to_u64() {
+        out.push(BAND_CRT_BASE + i * BAND_STRIDE)
+    }
+    for i in 0u64..win32_winmm.WINMM_EXPORT_COUNT {
+        out.push(BAND_WINMM_BASE + i * BAND_STRIDE)
+    }
+    for i in 0u64..win32_user_gdi_advapi.EXPORT_COUNT {
+        out.push(BAND_UGA_BASE + i * BAND_STRIDE)
+    }
+    for i in 0u64..WS2_SLOT_COUNT {
+        out.push(BAND_WS2_BASE + i * BAND_STRIDE)
+    }
+    for i in 0u64..win32_registry.REGISTRY_EXPORT_COUNT {
+        out.push(BAND_REGISTRY_BASE + i * BAND_STRIDE)
+    }
+    for i in 0u64..win32_com_shell.COM_SHELL_UNIQUE_EXPORT_COUNT.to_u64() {
+        out.push(BAND_COM_SHELL_BASE + i * BAND_STRIDE)
+    }
+    out.push(TRAP_HANDLER_VA)
+    out
+}
+
+/// Audit a PE32+ executable's imports (against `reg`) and executable-section
+/// instructions (via `x86_decode_mini.decode`) and render a human-readable report.
+pub fn build_ops_report(pe_path: str, pe_bytes: [u8], reg: win32_abi_core.DllRegistry) -> (str, u64) {
+    let pe = match (try pe_image.Pe.parse(pe_bytes)) {
+        .Ok(p) => p
+        .Err(e) => return ("ops-report error: failed to parse PE '$pe_path': $e\n", 1u64)
+    }
+    let total_imports: u64 = 0u64
+    let resolved_imports: u64 = 0u64
+    let unresolved_list: Vec<str> = []
+    if (try pe.imports()) is .Ok(imp_dlls) {
+        for dll in imp_dlls {
+            for ent in dll.entries {
+                total_imports += 1u64
+                let key: win32_abi_core.ExportKey = match ent.name {
+                    .Name { name, .. } => .Name(name.clone())
+                    .Ordinal(o) => .Ordinal(o)
+                }
+                let ok = match (try reg.resolve(dll.dll, key)) {
+                    .Ok(.FnPtr(_)) | .Ok(.DataPtr(_)) => true
+                    _ => false
+                }
+                if ok {
+                    resolved_imports += 1u64
+                } else {
+                    unresolved_list.push("${dll.dll}!${ent.name.to_string()}")
+                }
+            }
+        }
+    }
+
+    let decoded_insns: u64 = 0u64
+    let decode_errors: u64 = 0u64
+    let mnemonics: Set<str> = Set.new()
+    for sec in pe.sections {
+        if !sec.is_exec() || sec.raw_size == 0u32 {
+            continue
+        }
+        let off = sec.raw_offset.to_u64()
+        let len = sec.raw_size.to_u64()
+        if off >= pe_bytes.len() {
+            continue
+        }
+        let end = std.num.min(off + len, pe_bytes.len())
+        let pos = off
+        let base_rip = pe.headers.image_base + sec.rva.to_u64()
+        while pos < end {
+            let chunk_end = std.num.min(pos + 15u64, end)
+            let slice = pe_bytes[pos..chunk_end]
+            let rip = base_rip + (pos - off)
+            match (try x86_decode_mini.decode(slice, rip)) {
+                .Ok(insn) => {
+                    decoded_insns += 1u64
+                    let _ = mnemonics.insert(insn.mnemonic.to_name())
+                    let step = if insn.len == 0u8 { 1u64 } else { insn.len.to_u64() }
+                    pos += step
+                }
+                .Err(_) => {
+                    decode_errors += 1u64
+                    pos += 1u64
+                }
+            }
+        }
+    }
+
+    let out: str = "=== port-runner ops-report ===\n"
+    out.push("pe: $pe_path\n")
+    out.push("image_base: ${win32_abi_core.format_hex_u64(pe.headers.image_base)}\n")
+    out.push("entry_rva: ${win32_abi_core.format_hex_u64(pe.headers.entry_rva.to_u64())}\n")
+    out.push("decoded_instructions: $decoded_insns (unique_mnemonics=${mnemonics.len()}, decode_errors=$decode_errors)\n")
+    out.push("imports: $resolved_imports/$total_imports resolved (${unresolved_list.len()} unresolved)\n")
+    for item in unresolved_list {
+        out.push("  unresolved: $item\n")
+    }
+    (out, unresolved_list.len())
+}

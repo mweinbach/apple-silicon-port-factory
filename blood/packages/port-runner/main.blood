@@ -1,0 +1,58 @@
+/// Executable entry point for the standalone native ARM64 Blood M1 `port-runner`.
+namespace port_runner
+
+priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    if text.is_empty() { return true }
+    let bytes: [u8] = text
+    try {
+        std.sys.Stdio.write_out(bytes)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .BrokenPipe {
+                true
+            } else {
+                std.sys.Stdio.eprintln("error: failed writing stdout ($kind)")
+                false
+            }
+        }
+    }
+}
+
+priv fn write_stderr(text: str) needs { std.sys.Stdio } {
+    if text.is_empty() { return }
+    let bytes: [u8] = text
+    try {
+        std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln(text)
+    }
+}
+
+/// Wire host capabilities and all required FFI/callback `extern service`s,
+/// parse CLI arguments, run the guest PE32+, flush output, and return exit code.
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_eh.EhCallbackSyms,
+        win32_ws2.Ws2Sys,
+        win32_com_shell.BcryptRngSys,
+        RunnerSyms,
+    } {
+        let args = std.os.args()
+        let env = RunnerEnv.from_host()
+        let out = run_args(args.view_of(), env)
+        let stdout_ok = write_stdout(out.stdout)
+        write_stderr(out.stderr)
+        if !stdout_ok && out.exit_code == EXIT_OK {
+            EXIT_ERROR
+        } else {
+            out.exit_code
+        }
+    }
+}
