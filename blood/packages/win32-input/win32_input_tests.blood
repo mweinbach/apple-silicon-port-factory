@@ -1,0 +1,1135 @@
+/// Clean-room unit and Win64-dispatch tests for `win32_input`.
+namespace win32_input
+
+priv fn alloc_page() -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let len = if ps == 0 { 4096 } else { ps }
+    let base = port_guest_mem.vm_alloc(0, len, port_guest_mem.PROT_RW, false)?
+    port_guest_mem.fill(base, 0xAA, len)?
+    (base, len)
+}
+
+priv fn assert_hid_err<T>(res: Result<T, HidError>, expected: HidError) {
+    match res {
+        .Ok(_) => assert false
+        .Err(err) => assert err == expected
+    }
+}
+
+priv fn assert_reg_err(res: Result<(), RegisterError>, expected: RegisterError) {
+    match res {
+        .Ok(_) => assert false
+        .Err(err) => assert err == expected
+    }
+}
+
+priv fn assert_not_found(res: Result<win32_abi_core.ExportTarget, win32_abi_core.ResolveError>) {
+    match res {
+        .Ok(_) => assert false
+        .Err(err) => assert err == .NotFound
+    }
+}
+
+/// Synthetic standard gamepad descriptor with report IDs (`1` input, `2` output,
+/// `3` feature), nested physical collections, 4 unsigned 8-bit axes, a 4-bit
+/// null-state hat switch (`0..7` -> `0..315` deg), 14 variable buttons, 2-bit
+/// constant padding, 2 unsigned 8-bit triggers, a signed 8-bit tilt axis
+/// (`-127..127`), and a 2-element value array (for `IS_VALUE_ARRAY` testing).
+///
+/// Report ID 1 (Input) payload layout (bits):
+/// - 0..32:  X, Y, Z, Rz (4 x 8-bit unsigned, `0..255`, link collection 1)
+/// - 32..36: Hat switch (4-bit, `0..7`, phys `0..315`, null state, LC 2)
+/// - 36..50: Buttons 1..14 (14 x 1-bit, LC 0)
+/// - 50..52: Constant padding (2 bits)
+/// - 52..56: Constant padding (4 bits, aligns to byte 7 = bit 56)
+/// - 56..72: Rx, Ry triggers (2 x 8-bit unsigned, `0..255`, LC 0)
+/// - 72..80: Slider (1 x 8-bit signed, `-127..127`, LC 0)
+/// - 80..96: Vendor usage 0x20 x 2 (value array, `ReportCount = 2`, LC 0)
+/// Total input payload = 96 bits = 12 bytes (+ 1 ID byte = 13 bytes).
+///
+/// Report ID 4 (Input, short): 1 x 8-bit vendor usage 0x21 (1 payload byte, + ID = 2).
+/// Report ID 2 (Output): 4 x 8-bit vendor usage 0x30 (4 payload bytes, + ID = 5).
+/// Report ID 3 (Feature): 3 x 8-bit vendor usage 0x40 (3 payload bytes, + ID = 4).
+priv fn synthetic_gamepad_descriptor() -> Vec<u8> {
+    [
+        0x05, 0x01,             // Usage Page (Generic Desktop)
+        0x09, 0x05,             // Usage (Gamepad)
+        0xA1, 0x01,             // Collection (Application) [node 0]
+        0x85, 0x01,             //   Report ID (1)
+        0x09, 0x01,             //   Usage (Pointer)
+        0xA1, 0x00,             //   Collection (Physical) [node 1]
+        0x09, 0x30,             //     Usage (X)
+        0x09, 0x31,             //     Usage (Y)
+        0x09, 0x32,             //     Usage (Z)
+        0x09, 0x35,             //     Usage (Rz)
+        0x15, 0x00,             //     Logical Min (0)
+        0x26, 0xFF, 0x00,       //     Logical Max (255)
+        0x75, 0x08,             //     Report Size (8)
+        0x95, 0x04,             //     Report Count (4)
+        0x81, 0x02,             //     Input (Data,Var,Abs)
+        0xC0,                   //   End Collection
+        0x09, 0x01,             //   Usage (Pointer)
+        0xA1, 0x00,             //   Collection (Physical) [node 2]
+        0x09, 0x39,             //     Usage (Hat switch)
+        0x15, 0x00,             //     Logical Min (0)
+        0x25, 0x07,             //     Logical Max (7)
+        0x35, 0x00,             //     Physical Min (0)
+        0x46, 0x3B, 0x01,       //     Physical Max (315)
+        0x65, 0x14,             //     Unit (Degrees)
+        0x75, 0x04,             //     Report Size (4)
+        0x95, 0x01,             //     Report Count (1)
+        0x81, 0x42,             //     Input (Data,Var,Abs,Null)
+        0xC0,                   //   End Collection
+        0x35, 0x00,             //   Physical Min (0)
+        0x45, 0x00,             //   Physical Max (0)
+        0x65, 0x00,             //   Unit (None)
+        0x05, 0x09,             //   Usage Page (Button)
+        0x19, 0x01,             //   Usage Min (1)
+        0x29, 0x0E,             //   Usage Max (14)
+        0x15, 0x00,             //   Logical Min (0)
+        0x25, 0x01,             //   Logical Max (1)
+        0x75, 0x01,             //   Report Size (1)
+        0x95, 0x0E,             //   Report Count (14)
+        0x81, 0x02,             //   Input (Data,Var,Abs)
+        0x75, 0x01,             //   Report Size (1)
+        0x95, 0x02,             //   Report Count (2)
+        0x81, 0x03,             //   Input (Const,Var,Abs)
+        0x75, 0x04,             //   Report Size (4)
+        0x95, 0x01,             //   Report Count (1)
+        0x81, 0x03,             //   Input (Const,Var,Abs)
+        0x05, 0x01,             //   Usage Page (Generic Desktop)
+        0x09, 0x33,             //   Usage (Rx)
+        0x09, 0x34,             //   Usage (Ry)
+        0x15, 0x00,             //   Logical Min (0)
+        0x26, 0xFF, 0x00,       //   Logical Max (255)
+        0x75, 0x08,             //   Report Size (8)
+        0x95, 0x02,             //   Report Count (2)
+        0x81, 0x02,             //   Input (Data,Var,Abs)
+        0x09, 0x36,             //   Usage (Slider)
+        0x15, 0x81,             //   Logical Min (-127)
+        0x25, 0x7F,             //   Logical Max (127)
+        0x75, 0x08,             //   Report Size (8)
+        0x95, 0x01,             //   Report Count (1)
+        0x81, 0x02,             //   Input (Data,Var,Abs)
+        0x06, 0x00, 0xFF,       //   Usage Page (Vendor 0xFF00)
+        0x09, 0x20,             //   Usage (0x20)
+        0x15, 0x00,             //   Logical Min (0)
+        0x26, 0xFF, 0x00,       //   Logical Max (255)
+        0x75, 0x08,             //   Report Size (8)
+        0x95, 0x02,             //   Report Count (2)
+        0x81, 0x02,             //   Input (Data,Var,Abs)
+        0x85, 0x04,             //   Report ID (4)
+        0x09, 0x21,             //   Usage (0x21)
+        0x95, 0x01,             //   Report Count (1)
+        0x81, 0x02,             //   Input (Data,Var,Abs)
+        0x85, 0x02,             //   Report ID (2)
+        0x09, 0x30,             //   Usage (0x30)
+        0x95, 0x04,             //   Report Count (4)
+        0x91, 0x02,             //   Output (Data,Var,Abs)
+        0x85, 0x03,             //   Report ID (3)
+        0x09, 0x40,             //   Usage (0x40)
+        0x95, 0x03,             //   Report Count (3)
+        0xB1, 0x02,             //   Feature (Data,Var,Abs)
+        0xC0,                   // End Collection
+    ]
+}
+
+/// Standard USB HID 1.11 Appendix B.1 6KRO boot keyboard descriptor (63 bytes,
+/// no report IDs). Input: 8 payload bytes (9 Win64 bytes). Output: 1 payload
+/// byte (2 Win64 bytes).
+priv fn boot_keyboard_descriptor() -> Vec<u8> {
+    [
+        0x05, 0x01, // Usage Page (Generic Desktop)
+        0x09, 0x06, // Usage (Keyboard)
+        0xA1, 0x01, // Collection (Application)
+        0x05, 0x07, //   Usage Page (Keyboard/Keypad)
+        0x19, 0xE0, //   Usage Min (0xE0)
+        0x29, 0xE7, //   Usage Max (0xE7)
+        0x15, 0x00, //   Logical Min (0)
+        0x25, 0x01, //   Logical Max (1)
+        0x75, 0x01, //   Report Size (1)
+        0x95, 0x08, //   Report Count (8)
+        0x81, 0x02, //   Input (Data,Var,Abs)
+        0x95, 0x01, //   Report Count (1)
+        0x75, 0x08, //   Report Size (8)
+        0x81, 0x01, //   Input (Const,Array,Abs)
+        0x95, 0x05, //   Report Count (5)
+        0x75, 0x01, //   Report Size (1)
+        0x05, 0x08, //   Usage Page (LEDs)
+        0x19, 0x01, //   Usage Min (1)
+        0x29, 0x05, //   Usage Max (5)
+        0x91, 0x02, //   Output (Data,Var,Abs)
+        0x95, 0x01, //   Report Count (1)
+        0x75, 0x03, //   Report Size (3)
+        0x91, 0x01, //   Output (Const,Array,Abs)
+        0x95, 0x06, //   Report Count (6)
+        0x75, 0x08, //   Report Size (8)
+        0x15, 0x00, //   Logical Min (0)
+        0x25, 0x65, //   Logical Max (101)
+        0x05, 0x07, //   Usage Page (Keyboard/Keypad)
+        0x19, 0x00, //   Usage Min (0)
+        0x29, 0x65, //   Usage Max (101)
+        0x81, 0x00, //   Input (Data,Array,Abs)
+        0xC0,       // End Collection
+    ]
+}
+
+test "constants and Win64 ABI sizes match specs" {
+    assert ABI_VERSION == 1
+    assert ERROR_SUCCESS == 0
+    assert ERROR_BAD_ARGUMENTS == 160
+    assert ERROR_INSUFFICIENT_BUFFER == 122
+    assert ERROR_DEVICE_NOT_CONNECTED == 1167
+    assert ERROR_EMPTY == 4306
+    assert ERROR_INVALID_PARAMETER == 87
+    assert ERROR_INVALID_USER_BUFFER == 1784
+
+    assert XUSER_MAX_COUNT == 4
+    assert XUSER_INDEX_ANY == 0xFF
+    assert XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE == 7849
+    assert XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE == 8689
+    assert XINPUT_GAMEPAD_TRIGGER_THRESHOLD == 30
+    assert XINPUT_GAMEPAD_SIZE == 12
+    assert XINPUT_STATE_SIZE == 16
+    assert XINPUT_VIBRATION_SIZE == 4
+    assert XINPUT_CAPABILITIES_SIZE == 20
+    assert XINPUT_BATTERY_INFORMATION_SIZE == 2
+    assert XINPUT_KEYSTROKE_SIZE == 8
+    assert XINPUT_GAMEPAD_GUIDE == 0x0400
+    assert VK_PAD_A == 0x5800
+    assert VK_PAD_RTHUMB_DOWNLEFT == 0x5837
+    assert XINPUT_DEVSUBTYPE_ARCADE_PAD == 0x13
+    assert XINPUT_CAPS_NO_NAVIGATION == 0x0010
+
+    assert HIDP_STATUS_SUCCESS == 0x0011_0000
+    assert HIDP_STATUS_NULL == 0x8011_0001
+    assert HIDP_STATUS_INVALID_PREPARSED_DATA == 0xC011_0001
+    assert HIDP_STATUS_INVALID_REPORT_TYPE == 0xC011_0002
+    assert HIDP_STATUS_INVALID_REPORT_LENGTH == 0xC011_0003
+    assert HIDP_STATUS_USAGE_NOT_FOUND == 0xC011_0004
+    assert HIDP_STATUS_VALUE_OUT_OF_RANGE == 0xC011_0005
+    assert HIDP_STATUS_BAD_LOG_PHY_VALUES == 0xC011_0006
+    assert HIDP_STATUS_BUFFER_TOO_SMALL == 0xC011_0007
+    assert HIDP_STATUS_INTERNAL_ERROR == 0xC011_0008
+    assert HIDP_STATUS_INCOMPATIBLE_REPORT_ID == 0xC011_000A
+    assert HIDP_STATUS_NOT_VALUE_ARRAY == 0xC011_000B
+    assert HIDP_STATUS_IS_VALUE_ARRAY == 0xC011_000C
+    assert HIDP_STATUS_DATA_INDEX_NOT_FOUND == 0xC011_000D
+
+    assert HIDD_ATTRIBUTES_SIZE == 12
+    assert HIDP_CAPS_SIZE == 64
+    assert HIDP_BUTTON_CAPS_SIZE == 72
+    assert HIDP_VALUE_CAPS_SIZE == 72
+    assert HIDP_LINK_COLLECTION_NODE_SIZE == 24
+    assert USAGE_AND_PAGE_SIZE == 4
+    assert XINPUT_ORDINAL_100 == 100
+    assert WIN64_STACK_ARG_OFFSET == 0x20
+    assert boot_keyboard_descriptor().len() == 63
+}
+
+test "checked_va_span and UTF-16LE writer enforce overflow and unaligned bounds" {
+    assert checked_va_span(0, 0)
+    assert !checked_va_span(0, 1)
+    assert checked_va_span(0x1000, 16)
+    assert !checked_va_span(std.u64.MAX, 1)
+    assert !checked_va_span(std.u64.MAX - 3, 4)
+    assert checked_va_span(std.u64.MAX - 4, 4)
+
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_page()?
+        defer { let _ = try port_guest_mem.vm_free(base, len) }
+        let unaligned = base + 1
+
+        // Null pointer and overflow checks.
+        assert guest_write_utf16le_z_units(0, 0, "hi") == .InsufficientBuffer { required_units: 3 }
+        assert guest_write_utf16le_z_units(0, 4, "hi") == .InvalidBuffer
+        assert guest_write_utf16le_z_units(std.u64.MAX - 2, 4, "hi") == .InvalidBuffer
+        assert guest_write_utf16le_z_units(unaligned, 2, "hi") == .InsufficientBuffer { required_units: 3 }
+
+        // ASCII + surrogate pair (U+1F3AE = 0xD83C 0xDFAE).
+        assert guest_write_utf16le_z_units(unaligned, 5, "A\u{1F3AE}") == .Written { required_units: 4 }
+        assert port_guest_mem.rd_u16(unaligned)? == 0x0041
+        assert port_guest_mem.rd_u16(unaligned + 2)? == 0xD83C
+        assert port_guest_mem.rd_u16(unaligned + 4)? == 0xDFAE
+        assert port_guest_mem.rd_u16(unaligned + 6)? == 0x0000
+
+        // Odd byte capacity cannot fit trailing NUL.
+        assert guest_write_utf16le_z_bytes(unaligned, 5, "hi") == .InsufficientBuffer { required_units: 3 }
+        assert guest_write_utf16le_z_bytes(unaligned, 6, "hi") == .Written { required_units: 3 }
+    }
+}
+
+test "XInput validation rejects invalid user indices, null pointers, and bad flags" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_page()?
+        defer { let _ = try port_guest_mem.vm_free(base, len) }
+        let st = XInputState.new()
+
+        // Invalid slot index -> ERROR_DEVICE_NOT_CONNECTED.
+        assert xinput_get_state(st, 4, base) == ERROR_DEVICE_NOT_CONNECTED
+        assert xinput_get_state(st, 99, 0) == ERROR_DEVICE_NOT_CONNECTED
+        assert xinput_get_state_ex(st, 4, base) == ERROR_DEVICE_NOT_CONNECTED
+        assert xinput_set_state(mut st, 4, base) == ERROR_DEVICE_NOT_CONNECTED
+        assert xinput_get_capabilities(st, 4, 0, base) == ERROR_DEVICE_NOT_CONNECTED
+        assert xinput_get_battery_information(st, 4, BATTERY_DEVTYPE_GAMEPAD, base) == ERROR_DEVICE_NOT_CONNECTED
+        assert xinput_get_keystroke(mut st, 4, 0, base) == ERROR_DEVICE_NOT_CONNECTED
+        assert xinput_get_dsound_audio_device_guids(st, 4, base, base + 16) == ERROR_DEVICE_NOT_CONNECTED
+        assert xinput_get_audio_device_ids(st, 4, base, base + 64, base + 128, base + 192) == ERROR_DEVICE_NOT_CONNECTED
+
+        // Null pointer or overflow -> ERROR_BAD_ARGUMENTS (even when slot disconnected).
+        assert xinput_get_state(st, 0, 0) == ERROR_BAD_ARGUMENTS
+        assert xinput_get_state(st, 0, std.u64.MAX - 4) == ERROR_BAD_ARGUMENTS
+        assert xinput_set_state(mut st, 0, 0) == ERROR_BAD_ARGUMENTS
+        assert xinput_get_capabilities(st, 0, 0, 0) == ERROR_BAD_ARGUMENTS
+        assert xinput_get_capabilities(st, 0, 2, base) == ERROR_BAD_ARGUMENTS
+        assert xinput_get_battery_information(st, 0, BATTERY_DEVTYPE_GAMEPAD, 0) == ERROR_BAD_ARGUMENTS
+        assert xinput_get_battery_information(st, 0, 2, base) == ERROR_BAD_ARGUMENTS
+        assert xinput_get_keystroke(mut st, 0, 0, 0) == ERROR_BAD_ARGUMENTS
+        assert xinput_get_keystroke(mut st, XUSER_INDEX_ANY, 0, 0) == ERROR_BAD_ARGUMENTS
+        assert xinput_get_dsound_audio_device_guids(st, 0, 0, base) == ERROR_BAD_ARGUMENTS
+        assert xinput_get_dsound_audio_device_guids(st, 0, base, 0) == ERROR_BAD_ARGUMENTS
+        assert xinput_get_audio_device_ids(st, 0, base, 0, 0, 0) == ERROR_BAD_ARGUMENTS
+        assert xinput_get_audio_device_ids(st, 0, 0, 0, base, 0) == ERROR_BAD_ARGUMENTS
+
+        // Disconnected slot 0 with valid buffers -> ERROR_DEVICE_NOT_CONNECTED.
+        assert xinput_get_state(st, 0, base) == ERROR_DEVICE_NOT_CONNECTED
+        assert xinput_set_state(mut st, 0, base) == ERROR_DEVICE_NOT_CONNECTED
+        assert xinput_get_capabilities(st, 0, XINPUT_FLAG_GAMEPAD, base) == ERROR_DEVICE_NOT_CONNECTED
+        assert xinput_get_battery_information(st, 0, BATTERY_DEVTYPE_GAMEPAD, base) == ERROR_DEVICE_NOT_CONNECTED
+        assert xinput_get_keystroke(mut st, 0, 0, base) == ERROR_DEVICE_NOT_CONNECTED
+        assert xinput_get_dsound_audio_device_guids(st, 0, base, base + 16) == ERROR_DEVICE_NOT_CONNECTED
+        assert xinput_get_audio_device_ids(st, 0, 0, 0, 0, 0) == ERROR_DEVICE_NOT_CONNECTED
+        assert !st.connect(4)
+        assert !st.disconnect(4)
+    }
+}
+
+test "XInput state, Guide bit masking, vibration, capabilities, battery, and unaligned buffers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_page()?
+        defer { let _ = try port_guest_mem.vm_free(base, len) }
+        let st = XInputState.new()
+        assert st.connect_with(
+            1,
+            XINPUT_DEVSUBTYPE_GAMEPAD,
+            XINPUT_CAPS_FFB_SUPPORTED | XINPUT_CAPS_WIRELESS,
+            XInputBatteryInfo { battery_type: BATTERY_TYPE_NIMH, battery_level: BATTERY_LEVEL_MEDIUM },
+        )
+        let pkt0 = st.packet_number(1)
+        assert pkt0 == 1
+
+        let pad = XInputGamepad {
+            buttons: XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_GUIDE
+            left_trigger: 120
+            right_trigger: 255
+            thumb_lx: -32768
+            thumb_ly: 12345
+            thumb_rx: -1
+            thumb_ry: 32767
+        }
+        assert st.set_gamepad(1, pad)
+        assert st.packet_number(1) == 2
+        // Identical update must not bump packet_number.
+        assert !st.set_gamepad(1, pad)
+        assert st.packet_number(1) == 2
+
+        let out = base + 1
+        assert xinput_get_state(st, 1, out) == ERROR_SUCCESS
+        assert port_guest_mem.rd_u32(out)? == 2
+        assert port_guest_mem.rd_u16(out + 4)? == (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_START)
+        assert port_guest_mem.rd_u8(out + 6)? == 120
+        assert port_guest_mem.rd_u8(out + 7)? == 255
+        assert port_guest_mem.rd_u16(out + 8)? == 0x8000
+        assert port_guest_mem.rd_u16(out + 10)? == 12345
+        assert port_guest_mem.rd_u16(out + 12)? == 0xFFFF
+        assert port_guest_mem.rd_u16(out + 14)? == 32767
+
+        // XInputGetStateEx preserves XINPUT_GAMEPAD_GUIDE (0x0400).
+        let out_ex = base + 33
+        assert xinput_get_state_ex(st, 1, out_ex) == ERROR_SUCCESS
+        assert port_guest_mem.rd_u16(out_ex + 4)? == (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_GUIDE)
+
+        // Vibration write on unaligned buffer.
+        let vib_va = base + 65
+        port_guest_mem.wr_u16(vib_va, 0x1234)?
+        port_guest_mem.wr_u16(vib_va + 2, 0xABCD)?
+        assert xinput_set_state(mut st, 1, vib_va) == ERROR_SUCCESS
+        assert st.active_vibration(1) == XInputVibration { left: 0x1234, right: 0xABCD }
+
+        // Capabilities on unaligned buffer.
+        let caps_va = base + 97
+        assert xinput_get_capabilities(st, 1, XINPUT_FLAG_GAMEPAD, caps_va) == ERROR_SUCCESS
+        assert port_guest_mem.rd_u8(caps_va)? == XINPUT_DEVTYPE_GAMEPAD
+        assert port_guest_mem.rd_u8(caps_va + 1)? == XINPUT_DEVSUBTYPE_GAMEPAD
+        assert port_guest_mem.rd_u16(caps_va + 2)? == (XINPUT_CAPS_FFB_SUPPORTED | XINPUT_CAPS_WIRELESS)
+        assert port_guest_mem.rd_u16(caps_va + 16)? == 0xFF00
+        assert port_guest_mem.rd_u16(caps_va + 18)? == 0xFF00
+
+        // Battery info (gamepad + headset).
+        let bat_va = base + 129
+        assert xinput_get_battery_information(st, 1, BATTERY_DEVTYPE_GAMEPAD, bat_va) == ERROR_SUCCESS
+        assert port_guest_mem.rd_u8(bat_va)? == BATTERY_TYPE_NIMH
+        assert port_guest_mem.rd_u8(bat_va + 1)? == BATTERY_LEVEL_MEDIUM
+        assert xinput_get_battery_information(st, 1, BATTERY_DEVTYPE_HEADSET, bat_va) == ERROR_SUCCESS
+        assert port_guest_mem.rd_u8(bat_va)? == BATTERY_TYPE_DISCONNECTED
+        assert st.set_battery(1, BATTERY_DEVTYPE_HEADSET, BATTERY_TYPE_ALKALINE, BATTERY_LEVEL_LOW)
+        assert xinput_get_battery_information(st, 1, BATTERY_DEVTYPE_HEADSET, bat_va) == ERROR_SUCCESS
+        assert port_guest_mem.rd_u8(bat_va)? == BATTERY_TYPE_ALKALINE
+        assert port_guest_mem.rd_u8(bat_va + 1)? == BATTERY_LEVEL_LOW
+
+        // DirectSound audio device GUIDs -> GUID_NULL (overwrites 0xAA).
+        let g1 = base + 161
+        let g2 = base + 177
+        assert xinput_get_dsound_audio_device_guids(st, 1, g1, g2) == ERROR_SUCCESS
+        for i in 0..32u64 {
+            assert port_guest_mem.rd_u8(g1 + i)? == 0
+        }
+    }
+}
+
+test "XInputEnable zeroes gamepad and vibration while disabled and restores on re-enable" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_page()?
+        defer { let _ = try port_guest_mem.vm_free(base, len) }
+        let st = XInputState.new()
+        assert st.connect(0)
+        assert st.set_gamepad(0, XInputGamepad {
+            buttons: XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_GUIDE
+            left_trigger: 99
+            right_trigger: 42
+            thumb_lx: 5000
+            thumb_ly: -5000
+            thumb_rx: 100
+            thumb_ry: -100
+        })
+        port_guest_mem.wr_u16(base + 1, 0x4000)?
+        port_guest_mem.wr_u16(base + 3, 0x8000)?
+        assert xinput_set_state(mut st, 0, base + 1) == ERROR_SUCCESS
+        let pkt_before = st.packet_number(0)
+
+        xinput_enable(mut st, false)
+        assert !st.is_enabled()
+        assert st.packet_number(0) == pkt_before + 1
+        // Redundant disable does not bump packet_number again.
+        xinput_enable(mut st, false)
+        assert st.packet_number(0) == pkt_before + 1
+
+        let out = base + 17
+        assert xinput_get_state_ex(st, 0, out) == ERROR_SUCCESS
+        for i in 4..16u64 {
+            assert port_guest_mem.rd_u8(out + i)? == 0
+        }
+        assert st.active_vibration(0) == XInputVibration.zero()
+        assert st.requested_vibration(0) == XInputVibration { left: 0x4000, right: 0x8000 }
+
+        // Updating vibration while disabled keeps active_vibration zero until re-enabled.
+        port_guest_mem.wr_u16(base + 1, 0x7777)?
+        port_guest_mem.wr_u16(base + 3, 0x2222)?
+        assert xinput_set_state(mut st, 0, base + 1) == ERROR_SUCCESS
+        assert st.active_vibration(0) == XInputVibration.zero()
+
+        xinput_enable(mut st, true)
+        assert st.is_enabled()
+        assert st.packet_number(0) == pkt_before + 2
+        assert st.active_vibration(0) == XInputVibration { left: 0x7777, right: 0x2222 }
+        assert xinput_get_state_ex(st, 0, out) == ERROR_SUCCESS
+        assert port_guest_mem.rd_u16(out + 4)? == (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_GUIDE)
+        assert port_guest_mem.rd_u8(out + 6)? == 99
+    }
+}
+
+test "XInputGetKeystroke supports XUSER_INDEX_ANY, bounded queue, and disconnect flush" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_page()?
+        defer { let _ = try port_guest_mem.vm_free(base, len) }
+        let st = XInputState.new()
+        let out = base + 1
+
+        // No controllers connected: XUSER_INDEX_ANY returns ERROR_EMPTY.
+        assert xinput_get_keystroke(mut st, XUSER_INDEX_ANY, 0, out) == ERROR_EMPTY
+        assert st.connect(0)
+        assert st.connect(2)
+        assert xinput_get_keystroke(mut st, 0, 0, out) == ERROR_EMPTY
+
+        assert !st.enqueue_keystroke(XInputKeystroke { virtual_key: VK_PAD_A, unicode: 0, flags: XINPUT_KEYSTROKE_KEYDOWN, user_index: 4, hid_code: 0 })
+        assert st.enqueue_keystroke(XInputKeystroke { virtual_key: VK_PAD_Y, unicode: 0, flags: XINPUT_KEYSTROKE_KEYDOWN, user_index: 2, hid_code: 0x10 })
+        assert st.enqueue_keystroke(XInputKeystroke { virtual_key: VK_PAD_A, unicode: 0x41, flags: XINPUT_KEYSTROKE_KEYDOWN, user_index: 0, hid_code: 0x01 })
+        assert st.enqueue_keystroke(XInputKeystroke { virtual_key: VK_PAD_Y, unicode: 0, flags: XINPUT_KEYSTROKE_KEYUP, user_index: 2, hid_code: 0x10 })
+
+        // Query slot 0 skips slot 2's earlier event.
+        assert xinput_get_keystroke(mut st, 0, 0, out) == ERROR_SUCCESS
+        assert port_guest_mem.rd_u16(out)? == VK_PAD_A
+        assert port_guest_mem.rd_u16(out + 2)? == 0x41
+        assert port_guest_mem.rd_u8(out + 6)? == 0
+        assert port_guest_mem.rd_u8(out + 7)? == 0x01
+
+        // While disabled, keystrokes are withheld.
+        xinput_enable(mut st, false)
+        assert xinput_get_keystroke(mut st, XUSER_INDEX_ANY, 0, out) == ERROR_EMPTY
+        xinput_enable(mut st, true)
+
+        // XUSER_INDEX_ANY drains slot 2's oldest event.
+        assert xinput_get_keystroke(mut st, XUSER_INDEX_ANY, 0, out) == ERROR_SUCCESS
+        assert port_guest_mem.rd_u16(out)? == VK_PAD_Y
+        assert port_guest_mem.rd_u16(out + 4)? == XINPUT_KEYSTROKE_KEYDOWN
+        assert port_guest_mem.rd_u8(out + 6)? == 2
+
+        // Disconnecting slot 2 flushes its remaining keystroke.
+        assert st.disconnect(2)
+        assert st.queued_keystroke_count() == 0
+
+        // Bounded queue cap.
+        for _ in 0..MAX_KEYSTROKE_QUEUE {
+            assert st.enqueue_keystroke(XInputKeystroke { virtual_key: VK_PAD_B, unicode: 0, flags: XINPUT_KEYSTROKE_KEYDOWN, user_index: 0, hid_code: 0 })
+        }
+        assert !st.enqueue_keystroke(XInputKeystroke { virtual_key: VK_PAD_B, unicode: 0, flags: XINPUT_KEYSTROKE_KEYDOWN, user_index: 0, hid_code: 0 })
+    }
+}
+
+test "XInputGetAudioDeviceIds handles empty defaults, custom IDs, and ERROR_INSUFFICIENT_BUFFER" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_page()?
+        defer { let _ = try port_guest_mem.vm_free(base, len) }
+        let st = XInputState.new()
+        assert st.connect(0)
+
+        let rbuf = base + 1
+        let rcnt = base + 65
+        let cbuf = base + 129
+        let ccnt = base + 193
+
+        // Both buffers zero capacity -> updates counts to 1 (NUL) and returns ERROR_INSUFFICIENT_BUFFER.
+        port_guest_mem.wr_u32(rcnt, 0)?
+        port_guest_mem.wr_u32(ccnt, 0)?
+        assert xinput_get_audio_device_ids(st, 0, rbuf, rcnt, cbuf, ccnt) == ERROR_INSUFFICIENT_BUFFER
+        assert port_guest_mem.rd_u32(rcnt)? == 1
+        assert port_guest_mem.rd_u32(ccnt)? == 1
+        assert port_guest_mem.rd_u8(rbuf)? == 0xAA
+
+        // Size >= 1 writes empty NUL-terminated UTF-16LE strings.
+        port_guest_mem.wr_u32(rcnt, 8)?
+        port_guest_mem.wr_u32(ccnt, 8)?
+        assert xinput_get_audio_device_ids(st, 0, rbuf, rcnt, cbuf, ccnt) == ERROR_SUCCESS
+        assert port_guest_mem.rd_u32(rcnt)? == 1
+        assert port_guest_mem.rd_u32(ccnt)? == 1
+        assert port_guest_mem.rd_u16(rbuf)? == 0
+        assert port_guest_mem.rd_u16(cbuf)? == 0
+
+        // Both null is allowed (optional parameters).
+        assert xinput_get_audio_device_ids(st, 0, 0, 0, 0, 0) == ERROR_SUCCESS
+
+        // Custom audio IDs.
+        assert st.set_audio_device_ids(0, "out", "mic1")
+        port_guest_mem.wr_u32(rcnt, 4)?
+        port_guest_mem.wr_u32(ccnt, 3)?
+        assert xinput_get_audio_device_ids(st, 0, rbuf, rcnt, cbuf, ccnt) == ERROR_INSUFFICIENT_BUFFER
+        assert port_guest_mem.rd_u32(ccnt)? == 5
+
+        // Query-only for render + write for capture.
+        port_guest_mem.wr_u32(ccnt, 5)?
+        assert xinput_get_audio_device_ids(st, 0, 0, rcnt, cbuf, ccnt) == ERROR_SUCCESS
+        assert port_guest_mem.rd_u32(rcnt)? == 4
+        assert port_guest_mem.rd_u16(cbuf)? == 0x006D
+        assert port_guest_mem.rd_u16(cbuf + 8)? == 0
+    }
+}
+
+test "HID parser rejects malformed and hostile descriptors" {
+    assert_hid_err(try parse_report_descriptor([]), .EmptyDescriptor)
+
+    let huge = Vec.zeroed_u8(MAX_HID_DESCRIPTOR_BYTES + 1)
+    assert_hid_err(try parse_report_descriptor(huge.view_of()), .DescriptorTooLarge)
+
+    // Truncated short & long items.
+    assert_hid_err(try parse_report_descriptor([0x05]), .TruncatedItem)
+    assert_hid_err(try parse_report_descriptor([0x06, 0x01]), .TruncatedItem)
+    assert_hid_err(try parse_report_descriptor([0x07, 0x01, 0x02, 0x03]), .TruncatedItem)
+    assert_hid_err(try parse_report_descriptor([0xFE, 0x02]), .TruncatedItem)
+    assert_hid_err(try parse_report_descriptor([0xFE, 0x03, 0xF0, 0xAA, 0xBB]), .TruncatedItem)
+
+    // PUSH/POP overflow and underflow.
+    assert_hid_err(try parse_report_descriptor([0xB4]), .StackUnderflow)
+    let pushes: Vec<u8> = Vec.new()
+    for _ in 0..(MAX_HID_PUSH_DEPTH + 1) { pushes.push(0xA4) }
+    assert_hid_err(try parse_report_descriptor(pushes.view_of()), .StackOverflow)
+
+    // Collection balance & depth.
+    assert_hid_err(try parse_report_descriptor([0xC0]), .UnmatchedEndCollection)
+    assert_hid_err(try parse_report_descriptor([0xA1, 0x01]), .UnclosedCollection)
+    let deep: Vec<u8> = Vec.new()
+    for _ in 0..(MAX_HID_COLLECTION_DEPTH + 1) {
+        deep.push(0xA1)
+        deep.push(0x00)
+    }
+    assert_hid_err(try parse_report_descriptor(deep.view_of()), .CollectionDepthExceeded)
+
+    // Usage range errors.
+    assert_hid_err(try parse_report_descriptor([0x19, 0x05, 0x29, 0x02, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02]), .InvalidUsageRange)
+    assert_hid_err(try parse_report_descriptor([0x19, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02]), .UnpairedUsageRange)
+    assert_hid_err(try parse_report_descriptor([0x1B, 0x01, 0x00, 0x09, 0x00, 0x2B, 0x02, 0x00, 0x0A, 0x00, 0x75, 0x01, 0x95, 0x02, 0x81, 0x02]), .MismatchedUsageRangePage)
+
+    // Delimiter errors.
+    assert_hid_err(try parse_report_descriptor([0xA9, 0x01, 0xA9, 0x01]), .NestedDelimiter)
+    assert_hid_err(try parse_report_descriptor([0xA9, 0x00]), .UnmatchedDelimiter)
+    assert_hid_err(try parse_report_descriptor([0xA9, 0x02]), .InvalidDelimiter)
+    assert_hid_err(try parse_report_descriptor([0xA9, 0x01, 0x09, 0x01, 0x81, 0x02]), .UnclosedDelimiter)
+    assert_hid_err(try parse_report_descriptor([0xA9, 0x01]), .UnclosedDelimiter)
+
+    // Report size, count overflow, report ID errors.
+    assert_hid_err(try parse_report_descriptor([0x76, 0x01, 0x01]), .ReportSizeTooLarge)
+    assert_hid_err(try parse_report_descriptor([0x75, 0xFF, 0x96, 0xFF, 0xFF, 0x81, 0x02]), .ReportBitsOverflow)
+    assert_hid_err(try parse_report_descriptor([0x85, 0x00]), .InvalidReportId)
+    assert_hid_err(try parse_report_descriptor([0x75, 0x08, 0x95, 0x01, 0x81, 0x02, 0x85, 0x01]), .MixedReportIds)
+    assert_hid_err(try parse_report_descriptor([0x75, 0x08, 0x95, 0x01, 0xA4, 0x85, 0x01, 0x81, 0x02, 0xB4, 0x81, 0x02]), .MixedReportIds)
+
+    // Local usage spam.
+    let spam: Vec<u8> = Vec.new()
+    for _ in 0..(MAX_HID_LOCAL_USAGES + 1) {
+        spam.push(0x09)
+        spam.push(0x30)
+    }
+    assert_hid_err(try parse_report_descriptor(spam.view_of()), .TooManyLocalUsages)
+
+    // Hostile total cap explosion (within descriptor size limit): 2 bytes per Input item.
+    let caps_spam: Vec<u8> = [0x05, 0x01, 0x75, 0x08, 0x95, 0x01]
+    for _ in 0..(MAX_HID_TOTAL_CAPS + 1) {
+        caps_spam.push(0x81)
+        caps_spam.push(0x02)
+    }
+    assert caps_spam.len() <= MAX_HID_DESCRIPTOR_BYTES
+    assert_hid_err(try parse_report_descriptor(caps_spam.view_of()), .TooManyCaps)
+}
+
+test "HID parser handles long items, PUSH/POP, delimiter aliases, and bit helpers" {
+    // Long item + PUSH/POP + delimiter alias + unit exponent.
+    let desc: Vec<u8> = [
+        0xFE, 0x02, 0xF0, 0xDE, 0xAD, // Long item (2 bytes)
+        0x05, 0x01,                   // Usage Page (Generic Desktop)
+        0x75, 0x08,                   // Report Size (8)
+        0x95, 0x01,                   // Report Count (1)
+        0x55, 0x0F,                   // Unit Exponent (-1)
+        0xA4,                         // PUSH
+        0x05, 0x09,                   //   Usage Page (Button)
+        0x75, 0x01,                   //   Report Size (1)
+        0xB4,                         // POP (restores Generic Desktop, size 8)
+        0xA9, 0x01,                   // Delimiter (Open)
+        0x09, 0x30,                   //   Usage (X) -- primary
+        0x09, 0x31,                   //   Usage (Y) -- alias (ignored)
+        0xA9, 0x00,                   // Delimiter (Close)
+        0x15, 0x80,                   // Logical Min (-128)
+        0x25, 0x7F,                   // Logical Max (127)
+        0x81, 0x02,                   // Input (Data,Var,Abs)
+    ]
+    let pp = parse_report_descriptor(desc.view_of())?
+    assert pp.long_item_count == 1
+    assert !pp.has_report_ids
+    assert pp.byte_len(.Input) == 1
+    assert pp.win_byte_len(.Input) == 2
+    assert pp.input_values.len() == 1
+    let v = pp.input_values[0].clone_cap()
+    assert v.usage_page == HID_USAGE_PAGE_GENERIC
+    assert v.usage_min == HID_USAGE_GENERIC_X
+    assert v.bit_size == 8
+    assert v.logical_min == -128
+    assert v.logical_max == 127
+    assert decode_unit_exponent(v.units_exp) == -1
+
+    // Bit extraction/encoding across byte boundaries + sign extension.
+    let buf: [u8; 4] = [0; 4]
+    encode_bits(mut buf, 5, 12, 0xABC)?
+    assert extract_bits(buf, 5, 12)? == 0xABC
+    assert sign_extend_bits(0xABC, 12) == -1348
+    assert sign_extend_bits(0x7FF, 12) == 2047
+    assert sign_extend_bits(0, 0) == 0
+    assert_hid_err(try extract_bits(buf, 0, 65), .BitSizeOutOfRange)
+    assert_hid_err(try extract_bits(buf, 28, 8), .ReportTooShort)
+    assert_hid_err(try encode_bits(mut buf, 28, 8, 1), .ReportTooShort)
+}
+
+test "HID realistic gamepad descriptor parsing, caps, scaled values, and report IDs" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_page()?
+        defer { let _ = try port_guest_mem.vm_free(base, len) }
+        let hid = HidState.new()
+        let desc = synthetic_gamepad_descriptor()
+        let dev = hid.register_device(
+            HidDeviceInfo.new(0x1234, 0x5678, 0x0100, "Acme", "Pad", "SN-42"),
+            desc.view_of(),
+        )?
+
+        let pp_slot = base + 1
+        assert hidd_get_preparsed_data(mut hid, dev, pp_slot)
+        let pp = port_guest_mem.rd_u64(pp_slot)?
+
+        // HIDP_CAPS on unaligned buffer.
+        let caps_va = base + 17
+        assert hidp_get_caps(hid, pp, caps_va) == HIDP_STATUS_SUCCESS
+        assert port_guest_mem.rd_u16(caps_va + HIDP_CAPS_OFF_USAGE)? == HID_USAGE_GENERIC_GAMEPAD
+        assert port_guest_mem.rd_u16(caps_va + HIDP_CAPS_OFF_USAGE_PAGE)? == HID_USAGE_PAGE_GENERIC
+        assert port_guest_mem.rd_u16(caps_va + HIDP_CAPS_OFF_INPUT_LEN)? == 13
+        assert port_guest_mem.rd_u16(caps_va + HIDP_CAPS_OFF_OUTPUT_LEN)? == 5
+        assert port_guest_mem.rd_u16(caps_va + HIDP_CAPS_OFF_FEATURE_LEN)? == 4
+        assert port_guest_mem.rd_u16(caps_va + HIDP_CAPS_OFF_LINK_NODES)? == 3
+        assert port_guest_mem.rd_u16(caps_va + HIDP_CAPS_OFF_IN_BUTTON_CAPS)? == 1
+        assert port_guest_mem.rd_u16(caps_va + HIDP_CAPS_OFF_IN_VALUE_CAPS)? == 10
+
+        // Link collection nodes (24-byte Win64 stride) + BUFFER_TOO_SMALL.
+        let lc_len_va = base + 97
+        let lc_va = base + 105
+        port_guest_mem.wr_u32(lc_len_va, 2)?
+        assert hidp_get_link_collection_nodes(hid, lc_va, lc_len_va, pp) == HIDP_STATUS_BUFFER_TOO_SMALL
+        assert port_guest_mem.rd_u32(lc_len_va)? == 3
+        assert hidp_get_link_collection_nodes(hid, lc_va, lc_len_va, pp) == HIDP_STATUS_SUCCESS
+        assert port_guest_mem.rd_u16(lc_va + HIDP_LINK_OFF_NUM_CHILDREN)? == 2
+        assert port_guest_mem.rd_u16(lc_va + HIDP_LINK_OFF_FIRST_CHILD)? == 1
+        assert port_guest_mem.rd_u16(lc_va + 24 + HIDP_LINK_OFF_NEXT_SIBLING)? == 2
+        assert port_guest_mem.rd_u16(lc_va + 48 + HIDP_LINK_OFF_PARENT)? == 0
+
+        // Specific button/value caps + BUFFER_TOO_SMALL.
+        let bc_len_va = base + 201
+        let bc_va = base + 209
+        port_guest_mem.wr_u16(bc_len_va, 0)?
+        assert hidp_get_button_caps(hid, HIDP_INPUT, bc_va, bc_len_va, pp) == HIDP_STATUS_BUFFER_TOO_SMALL
+        assert port_guest_mem.rd_u16(bc_len_va)? == 1
+        assert hidp_get_button_caps(hid, HIDP_INPUT, bc_va, bc_len_va, pp) == HIDP_STATUS_SUCCESS
+        assert port_guest_mem.rd_u16(bc_va)? == HID_USAGE_PAGE_BUTTON
+        assert port_guest_mem.rd_u16(bc_va + 56)? == 1
+        assert port_guest_mem.rd_u16(bc_va + 58)? == 14
+
+        let vc_len_va = base + 301
+        let vc_va = base + 309
+        port_guest_mem.wr_u16(vc_len_va, 4)?
+        assert hidp_get_specific_value_caps(hid, HIDP_INPUT, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_HATSWITCH, vc_va, vc_len_va, pp) == HIDP_STATUS_SUCCESS
+        assert port_guest_mem.rd_u16(vc_len_va)? == 1
+        assert port_guest_mem.rd_u8(vc_va + 16)? == 1 // HasNull
+        assert port_guest_mem.rd_u32(vc_va + 52)? == 315 // PhysicalMax
+
+        // Construct Windows-framed input report ID 1 (13 bytes: byte 0 = 0x01, payload = 12 bytes).
+        let rep: [u8; 13] = [0; 13]
+        rep[0] = 0x01
+        rep[1] = 0x10 // X
+        rep[2] = 0x20 // Y
+        rep[3] = 0x80 // Z
+        rep[4] = 0xFF // Rz
+        // Payload bits 32..36 = hat (4 -> 180 deg); bits 36..50 = buttons 1, 3, 14 (indices 0, 2, 13).
+        let payload: [u8; 12] = [0; 12]
+        for i in 0..4u64 { payload[i] = rep[i + 1] }
+        encode_bits(mut payload, 32, 4, 4)?
+        encode_bits(mut payload, 36 + 0, 1, 1)?
+        encode_bits(mut payload, 36 + 2, 1, 1)?
+        encode_bits(mut payload, 36 + 13, 1, 1)?
+        payload[7] = 0x44 // Rx
+        payload[8] = 0x55 // Ry
+        payload[9] = 0xCE // Slider = -50 (signed 8-bit)
+        for i in 0..12u64 { rep[i + 1] = payload[i] }
+
+        let rep_va = base + 501
+        assert guest_write_exact(rep_va, rep)
+        let val_va = base + 533
+
+        // Raw & scaled usage values.
+        assert hidp_get_usage_value(hid, HIDP_INPUT, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_X, val_va, pp, rep_va, 13) == HIDP_STATUS_SUCCESS
+        assert port_guest_mem.rd_u32(val_va)? == 0x10
+        assert hidp_get_scaled_usage_value(hid, HIDP_INPUT, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_HATSWITCH, val_va, pp, rep_va, 13) == HIDP_STATUS_SUCCESS
+        assert port_guest_mem.rd_u32(val_va)? == 180
+        assert hidp_get_scaled_usage_value(hid, HIDP_INPUT, HID_USAGE_PAGE_GENERIC, 0, 0x36, val_va, pp, rep_va, 13) == HIDP_STATUS_SUCCESS
+        assert port_guest_mem.rd_u32(val_va)?.cast_signed() == -50
+
+        // Null state (hat = 8) & out-of-range (slider = -128).
+        encode_bits(mut payload, 32, 4, 8)?
+        payload[9] = 0x80
+        for i in 0..12u64 { rep[i + 1] = payload[i] }
+        assert guest_write_exact(rep_va, rep)
+        assert hidp_get_scaled_usage_value(hid, HIDP_INPUT, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_HATSWITCH, val_va, pp, rep_va, 13) == HIDP_STATUS_NULL
+        assert hidp_get_scaled_usage_value(hid, HIDP_INPUT, HID_USAGE_PAGE_GENERIC, 0, 0x36, val_va, pp, rep_va, 13) == HIDP_STATUS_VALUE_OUT_OF_RANGE
+
+        // Value array, wrong length, incompatible report ID, unknown usage.
+        assert hidp_get_usage_value(hid, HIDP_INPUT, 0xFF00, 0, 0x20, val_va, pp, rep_va, 13) == HIDP_STATUS_IS_VALUE_ARRAY
+        assert hidp_get_usage_value(hid, HIDP_INPUT, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_X, val_va, pp, rep_va, 12) == HIDP_STATUS_INVALID_REPORT_LENGTH
+        assert hidp_get_usage_value(hid, HIDP_INPUT, 0xFF00, 0, 0x21, val_va, pp, rep_va, 13) == HIDP_STATUS_INCOMPATIBLE_REPORT_ID
+        assert hidp_get_usage_value(hid, HIDP_INPUT, HID_USAGE_PAGE_GENERIC, 0, 0x99, val_va, pp, rep_va, 13) == HIDP_STATUS_USAGE_NOT_FOUND
+
+        // Active buttons & BUFFER_TOO_SMALL.
+        assert hidp_max_usage_list_length(hid, HIDP_INPUT, HID_USAGE_PAGE_BUTTON, pp) == 14
+        let ulen_va = base + 561
+        let ulist_va = base + 569
+        port_guest_mem.wr_u32(ulen_va, 2)?
+        assert hidp_get_usages(hid, HIDP_INPUT, HID_USAGE_PAGE_BUTTON, 0, ulist_va, ulen_va, pp, rep_va, 13) == HIDP_STATUS_BUFFER_TOO_SMALL
+        assert port_guest_mem.rd_u32(ulen_va)? == 3
+        assert hidp_get_usages(hid, HIDP_INPUT, HID_USAGE_PAGE_BUTTON, 0, ulist_va, ulen_va, pp, rep_va, 13) == HIDP_STATUS_SUCCESS
+        assert port_guest_mem.rd_u16(ulist_va)? == 1
+        assert port_guest_mem.rd_u16(ulist_va + 2)? == 3
+        assert port_guest_mem.rd_u16(ulist_va + 4)? == 14
+
+        // HidP_GetUsagesEx returns USAGE_AND_PAGE pairs.
+        let ex_va = base + 601
+        port_guest_mem.wr_u32(ulen_va, 8)?
+        assert hidp_get_usages_ex(hid, HIDP_INPUT, 0, ex_va, ulen_va, pp, rep_va, 13) == HIDP_STATUS_SUCCESS
+        assert port_guest_mem.rd_u32(ulen_va)? == 3
+        assert port_guest_mem.rd_u16(ex_va + 2)? == HID_USAGE_PAGE_BUTTON
+    }
+}
+
+test "HID boot keyboard parses 6KRO array usages and modifier bits" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_page()?
+        defer { let _ = try port_guest_mem.vm_free(base, len) }
+        let desc = boot_keyboard_descriptor()
+        let parsed = parse_report_descriptor(desc.view_of())?
+        assert !parsed.has_report_ids
+        assert parsed.byte_len(.Input) == 8
+        assert parsed.byte_len(.Output) == 1
+        assert parsed.byte_len(.Feature) == 0
+        assert parsed.win_byte_len(.Input) == 9
+        assert parsed.win_byte_len(.Output) == 2
+
+        let hid = HidState.new()
+        let dev = hid.register_device(HidDeviceInfo.new(1, 2, 3, "M", "Kbd", "1"), desc.view_of())?
+        assert hidd_get_preparsed_data(mut hid, dev, base + 1)
+        let pp = port_guest_mem.rd_u64(base + 1)?
+        assert hidp_max_usage_list_length(hid, HIDP_INPUT, HID_USAGE_PAGE_KEYBOARD, pp) == 14
+
+        // Report byte 0 = 0x00 (no report ID), modifier = LeftCtrl (0x01) | LeftShift (0x02),
+        // reserved = 0, keys = [0x04 ('A'), 0x00, 0x07 ('D'), 0, 0, 0].
+        let rep: [u8; 9] = [0x00, 0x03, 0x00, 0x04, 0x00, 0x07, 0x00, 0x00, 0x00]
+        assert guest_write_exact(base + 17, rep)
+        let ulen_va = base + 33
+        let ulist_va = base + 41
+        port_guest_mem.wr_u32(ulen_va, 14)?
+        assert hidp_get_usages(hid, HIDP_INPUT, HID_USAGE_PAGE_KEYBOARD, 0, ulist_va, ulen_va, pp, base + 17, 9) == HIDP_STATUS_SUCCESS
+        assert port_guest_mem.rd_u32(ulen_va)? == 4
+        assert port_guest_mem.rd_u16(ulist_va)? == 0xE0
+        assert port_guest_mem.rd_u16(ulist_va + 2)? == 0xE1
+        assert port_guest_mem.rd_u16(ulist_va + 4)? == 0x04
+        assert port_guest_mem.rd_u16(ulist_va + 6)? == 0x07
+    }
+}
+
+test "HidD lifecycle, UTF-16LE strings, reports, tags, and stale preparsed handle rejection" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_page()?
+        defer { let _ = try port_guest_mem.vm_free(base, len) }
+
+        // HidD_GetHidGuid -> {4D1E55B2-F16F-11CF-88CB-001111000030}
+        let guid_va = base + 1
+        hidd_get_hid_guid(guid_va)
+        assert port_guest_mem.rd_u32(guid_va)? == 0x4D1E_55B2
+        assert port_guest_mem.rd_u16(guid_va + 4)? == 0xF16F
+        assert port_guest_mem.rd_u16(guid_va + 6)? == 0x11CF
+        assert port_guest_mem.rd_u8(guid_va + 8)? == 0x88
+        assert port_guest_mem.rd_u8(guid_va + 15)? == 0x30
+
+        let hid = HidState.new()
+        let desc = synthetic_gamepad_descriptor()
+        let ext_tag: u64 = 0x0000_0000_0000_0500
+        let dev = hid.register_device_with_tag(
+            ext_tag,
+            HidDeviceInfo.new(0x045E, 0x02EA, 0x0301, "VendorX", "Controller", "9988"),
+            desc.view_of(),
+        )?
+        assert_hid_err(try hid.register_device_with_tag(ext_tag, HidDeviceInfo.new(0, 0, 0, "", "", ""), desc.view_of()), .DuplicateHandle)
+
+        // Attributes via external tag; rejects wrong Size.
+        let attr_va = base + 33
+        port_guest_mem.wr_u32(attr_va, 8)?
+        assert !hidd_get_attributes(hid, ext_tag, attr_va)
+        assert get_last_error() == ERROR_INVALID_USER_BUFFER
+        port_guest_mem.wr_u32(attr_va, 12)?
+        assert hidd_get_attributes(hid, ext_tag, attr_va)
+        assert port_guest_mem.rd_u16(attr_va + 4)? == 0x045E
+        assert port_guest_mem.rd_u16(attr_va + 6)? == 0x02EA
+        assert port_guest_mem.rd_u16(attr_va + 8)? == 0x0301
+
+        // Strings: UTF-16LE + NUL, undersized, oversized > 4093.
+        let str_va = base + 65
+        assert !hidd_get_manufacturer_string(hid, dev, str_va, 4094)
+        assert get_last_error() == ERROR_GEN_FAILURE
+        assert !hidd_get_manufacturer_string(hid, dev, str_va, 14) // needs (7+1)*2 = 16
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        assert hidd_get_manufacturer_string(hid, dev, str_va, 16)
+        assert port_guest_mem.rd_u16(str_va)? == 0x0056
+        assert port_guest_mem.rd_u16(str_va + 14)? == 0
+        assert hidd_get_product_string(hid, ext_tag, str_va, 64)
+        assert port_guest_mem.rd_u16(str_va)? == 0x0043
+        assert port_guest_mem.rd_u16(str_va + 20)? == 0
+        assert hidd_get_serial_number_string(hid, dev, str_va, 10)
+        assert port_guest_mem.rd_u16(str_va + 8)? == 0
+
+        // Input/Output/Feature reports.
+        let rbuf = base + 201
+        port_guest_mem.wr_u8(rbuf, 0x01)?
+        assert !hidd_get_input_report(hid, dev, rbuf, 13)
+        assert get_last_error() == ERROR_NOT_FOUND
+        hid.push_input_report(dev, [0x01, 0x77, 0x88])?
+        assert hidd_get_input_report(hid, dev, rbuf, 13)
+        assert port_guest_mem.rd_u8(rbuf + 1)? == 0x77
+        assert port_guest_mem.rd_u8(rbuf + 12)? == 0
+
+        assert guest_write_exact(rbuf, [0x02, 0x11, 0x22, 0x33, 0x44])
+        assert !hidd_set_output_report(mut hid, dev, rbuf, 4)
+        assert get_last_error() == ERROR_INVALID_USER_BUFFER
+        assert hidd_set_output_report(mut hid, dev, rbuf, 5)
+        let .Some(out_rep) = hid.pop_output_report(dev) else {
+            assert false
+            return
+        }
+        assert out_rep.len() == 5
+        assert out_rep[0] == 0x02
+        assert out_rep[4] == 0x44
+        assert hid.pop_output_report(dev).is_none()
+
+        assert guest_write_exact(rbuf, [0x03, 0x99, 0xAA, 0xBB])
+        assert hidd_set_feature(mut hid, dev, rbuf, 4)
+        let fbuf = base + 241
+        port_guest_mem.wr_u8(fbuf, 0x03)?
+        assert hidd_get_feature(hid, dev, fbuf, 4)
+        assert port_guest_mem.rd_u8(fbuf + 1)? == 0x99
+        assert port_guest_mem.rd_u8(fbuf + 3)? == 0xBB
+        assert hid.pop_written_feature_report(dev).is_some()
+
+        // Host set_feature_report overwrites slot 3.
+        hid.set_feature_report(dev, [0x03, 0x55])?
+        port_guest_mem.wr_u8(fbuf, 0x03)?
+        assert hidd_get_feature(hid, dev, fbuf, 4)
+        assert port_guest_mem.rd_u8(fbuf + 1)? == 0x55
+        assert port_guest_mem.rd_u8(fbuf + 2)? == 0
+
+        // Stale freed PreparsedData handle rejected even after slot reuse.
+        let pp_slot = base + 301
+        assert hidd_get_preparsed_data(mut hid, dev, pp_slot)
+        let pp1 = port_guest_mem.rd_u64(pp_slot)?
+        assert hid.preparsed_count() == 1
+        assert hidd_free_preparsed_data(mut hid, pp1)
+        assert !hidd_free_preparsed_data(mut hid, pp1)
+        assert hidp_get_caps(hid, pp1, base + 321) == HIDP_STATUS_INVALID_PREPARSED_DATA
+
+        // Re-allocate same slot -> different generation, pp1 still rejected.
+        assert hidd_get_preparsed_data(mut hid, dev, pp_slot)
+        let pp2 = port_guest_mem.rd_u64(pp_slot)?
+        assert pp2 != pp1
+        assert hidp_get_caps(hid, pp1, base + 321) == HIDP_STATUS_INVALID_PREPARSED_DATA
+        assert hidp_get_caps(hid, pp2, base + 321) == HIDP_STATUS_SUCCESS
+
+        // Unregistering device invalidates device handle & external tag, while pp2 stays live.
+        assert hid.unregister_device(ext_tag)
+        assert hid.device_count() == 0
+        assert !hidd_get_attributes(hid, dev, attr_va)
+        assert !hidd_get_attributes(hid, ext_tag, attr_va)
+        assert hidp_get_caps(hid, pp2, base + 321) == HIDP_STATUS_SUCCESS
+        assert hidd_free_preparsed_data(mut hid, pp2)
+        assert hid.preparsed_count() == 0
+    }
+}
+
+test "HID scaled usage value rejects bad logical or physical bounds and handles non-range arrays" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_page()?
+        defer { let _ = try port_guest_mem.vm_free(base, len) }
+        // Usage 0x30: logical_min = 10, logical_max = 5 (bad).
+        // Usage 0x31: logical_min = 0, logical_max = 255, physical_min = -100, physical_max = 100.
+        // Non-range array: usages [0x10, 0x20, 0x30], logical 1..3, ReportSize 8, ReportCount 1.
+        let desc: Vec<u8> = [
+            0x05, 0x01,
+            0x09, 0x30,
+            0x15, 0x0A,
+            0x25, 0x05,
+            0x75, 0x08,
+            0x95, 0x01,
+            0x81, 0x02,
+            0x09, 0x31,
+            0x15, 0x00,
+            0x26, 0xFF, 0x00,
+            0x35, 0x9C, // -100
+            0x45, 0x64, // +100
+            0x75, 0x08,
+            0x95, 0x01,
+            0x81, 0x02,
+            0x35, 0x00,
+            0x45, 0x00,
+            0x05, 0x0C,
+            0x09, 0x10,
+            0x09, 0x20,
+            0x09, 0x30,
+            0x15, 0x01,
+            0x25, 0x03,
+            0x75, 0x08,
+            0x95, 0x01,
+            0x81, 0x00,
+        ]
+        let hid = HidState.new()
+        let dev = hid.register_device(HidDeviceInfo.new(0, 0, 0, "", "", ""), desc.view_of())?
+        assert hidd_get_preparsed_data(mut hid, dev, base + 1)
+        let pp = port_guest_mem.rd_u64(base + 1)?
+        assert hidp_max_usage_list_length(hid, HIDP_INPUT, 0x0C, pp) == 1
+
+        let rep: [u8; 4] = [0x00, 0x07, 0x00, 0x02]
+        assert guest_write_exact(base + 17, rep)
+        let val_va = base + 33
+        assert hidp_get_scaled_usage_value(hid, HIDP_INPUT, 0x01, 0, 0x30, val_va, pp, base + 17, 4) == HIDP_STATUS_BAD_LOG_PHY_VALUES
+        assert hidp_get_scaled_usage_value(hid, HIDP_INPUT, 0x01, 0, 0x31, val_va, pp, base + 17, 4) == HIDP_STATUS_SUCCESS
+        assert port_guest_mem.rd_u32(val_va)?.cast_signed() == -100
+
+        port_guest_mem.wr_u8(base + 19, 0xFF)?
+        assert hidp_get_scaled_usage_value(hid, HIDP_INPUT, 0x01, 0, 0x31, val_va, pp, base + 17, 4) == HIDP_STATUS_SUCCESS
+        assert port_guest_mem.rd_u32(val_va)?.cast_signed() == 100
+
+        let ulen = base + 41
+        let ulist = base + 49
+        port_guest_mem.wr_u32(ulen, 4)?
+        assert hidp_get_usages(hid, HIDP_INPUT, 0x0C, 0, ulist, ulen, pp, base + 17, 4) == HIDP_STATUS_SUCCESS
+        assert port_guest_mem.rd_u32(ulen)? == 1
+        assert port_guest_mem.rd_u16(ulist)? == 0x20
+    }
+}
+
+test "DllRegistry registration and Win64 stack-arg and ordinal 100 dispatch" {
+    let reg = win32_abi_core.DllRegistry.new()
+    assert_reg_err(try register_exports_at(mut reg, 0, 16), .NullBase)
+    assert_reg_err(try register_exports_at(mut reg, 0x1000, 0), .ZeroStride)
+    assert_reg_err(try register_exports_at(mut reg, std.u64.MAX - 8, 16), .AddressOverflow)
+    assert register_exports(mut reg)
+
+    // Versioned XInput DLLs share the exact same FnPtr for XInputGetState.
+    let t14 = reg.resolve_name(DLL_XINPUT1_4, "XInputGetState")?
+    let t13 = reg.resolve_name(DLL_XINPUT1_3, "XInputGetState")?
+    let t12 = reg.resolve_name(DLL_XINPUT1_2, "XInputGetState")?
+    let t11 = reg.resolve_name(DLL_XINPUT1_1, "XInputGetState")?
+    let t91 = reg.resolve_name(DLL_XINPUT9_1_0, "XInputGetState")?
+    let tuap = reg.resolve_name(DLL_XINPUTUAP, "XInputGetState")?
+    assert t14 == t13
+    assert t14 == t12
+    assert t14 == t11
+    assert t14 == t91
+    assert t14 == tuap
+
+    // XInput 1.4 omits legacy DirectSound helper; 1.3 and 9.1.0 expose it.
+    assert_not_found(try reg.resolve_name(DLL_XINPUT1_4, "XInputGetDSoundAudioDeviceGuids"))
+    assert (try reg.resolve_name(DLL_XINPUT1_3, "XInputGetDSoundAudioDeviceGuids")).is_ok()
+    assert (try reg.resolve_name(DLL_XINPUT9_1_0, "XInputGetDSoundAudioDeviceGuids")).is_ok()
+
+    // Ordinal 100 (XInputGetStateEx) on 1.4 and 1.3.
+    let ord14 = reg.resolve_ordinal(DLL_XINPUT1_4, XINPUT_ORDINAL_100)?
+    let ord13 = reg.resolve_ordinal(DLL_XINPUT1_3, XINPUT_ORDINAL_100)?
+    assert ord14 == ord13
+    let ord_va: u64 = match ord14 {
+        .FnPtr(v) => v
+        _ => {
+            assert false
+            0
+        }
+    }
+
+    // All 22 hid.dll exports resolve.
+    for name in HID_EXPORT_NAMES {
+        assert (try reg.resolve_name(DLL_HID, name)).is_ok()
+    }
+
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_page()?
+        defer { let _ = try port_guest_mem.vm_free(base, len) }
+        let input = InputState.new()
+        assert input.xinput.connect(0)
+        assert input.xinput.set_gamepad(0, XInputGamepad {
+            buttons: XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_GUIDE
+            left_trigger: 0
+            right_trigger: 0
+            thumb_lx: 0
+            thumb_ly: 0
+            thumb_rx: 0
+            thumb_ry: 0
+        })
+
+        // Ordinal 100 dispatch preserves Guide bit and masks garbage upper 32 bits of rcx.
+        let out_va = base + 1
+        let args_ord = Win64Args.from_host_call(0xDEAD_BEEF_0000_0000, out_va, 0, 0, 0)
+        assert dispatch_token(mut input, ord_va, args_ord) == .Some(ERROR_SUCCESS.to_u64())
+        assert port_guest_mem.rd_u16(out_va + 4)? == (XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_GUIDE)
+        assert dispatch_export(mut input, "XINPUT1_4.DLL", .Ordinal(100), args_ord) == .Some(ERROR_SUCCESS.to_u64())
+        assert dispatch_export(mut input, "xinput1_3", .Name("XInputGetState"), args_ord) == .Some(ERROR_SUCCESS.to_u64())
+        assert port_guest_mem.rd_u16(out_va + 4)? == XINPUT_GAMEPAD_X
+        assert dispatch_xinput_ordinal(mut input.xinput, 101, args_ord).is_none()
+
+        // Unaligned RSP stack-arg dispatch ([rsp + 0x20 + k * 8]) for XInputGetAudioDeviceIds (5 args).
+        let rsp = base + 0x401
+        let rbuf = base + 0x101
+        let rcnt = base + 0x121
+        let cbuf = base + 0x141
+        let ccnt = base + 0x161
+        port_guest_mem.wr_u32(rcnt, 4)?
+        port_guest_mem.wr_u32(ccnt, 4)?
+        assert write_win64_stack_arg(rsp, 0, ccnt)
+        let args_aud = Win64Args.from_host_call(0xFFFF_0000_0000_0000, rbuf, rcnt, cbuf, rsp)
+        assert dispatch_xinput(mut input.xinput, "XInputGetAudioDeviceIds", args_aud) == .Some(ERROR_SUCCESS.to_u64())
+        assert port_guest_mem.rd_u32(ccnt)? == 1
+        assert port_guest_mem.rd_u16(cbuf)? == 0
+
+        // Null / overflowing RSP returns ERROR_BAD_ARGUMENTS.
+        let bad_rsp_args = Win64Args.from_host_call(0, rbuf, rcnt, cbuf, std.u64.MAX - 0x10)
+        assert dispatch_xinput(mut input.xinput, "XInputGetAudioDeviceIds", bad_rsp_args) == .Some(ERROR_BAD_ARGUMENTS.to_u64())
+
+        // 8-argument HID dispatch (HidP_GetScaledUsageValue) with garbage upper bits.
+        let desc = synthetic_gamepad_descriptor()
+        let dev = input.hid.register_device(HidDeviceInfo.new(1, 2, 3, "A", "B", "C"), desc.view_of())?
+        let pp_slot = base + 0x201
+        assert hidd_get_preparsed_data(mut input.hid, dev, pp_slot)
+        let pp = port_guest_mem.rd_u64(pp_slot)?
+        let rep_va = base + 0x221
+        let rep: [u8; 13] = [0x01, 0, 0, 0, 0, 0x06, 0, 0, 0, 0, 0, 0, 0] // hat = 6 -> 270 deg
+        assert guest_write_exact(rep_va, rep)
+        let val_va = base + 0x241
+        assert write_win64_stack_arg(rsp, 0, val_va)
+        assert write_win64_stack_arg(rsp, 1, pp)
+        assert write_win64_stack_arg(rsp, 2, rep_va)
+        assert write_win64_stack_arg(rsp, 3, 0xAAAA_BBBB_0000_000D) // report_len = 13 + garbage high bits
+        let args_hid = Win64Args.from_host_call(
+            0x1111_0000_0000_0000, // HidP_Input (0)
+            0x2222_0000_0000_0001, // Generic Desktop (1)
+            0x3333_0000_0000_0000, // LinkCollection (0)
+            0x4444_0000_0000_0039, // Hat switch (0x39)
+            rsp,
+        )
+        assert dispatch_export(mut input, "HID.DLL", .Name("HidP_GetScaledUsageValue"), args_hid) == .Some(HIDP_STATUS_SUCCESS.to_u64())
+        assert port_guest_mem.rd_u32(val_va)? == 270
+
+        // Null RSP on 8-arg HID call -> HIDP_STATUS_INTERNAL_ERROR.
+        let bad_hid = Win64Args.from_host_call(0, 1, 0, 0x39, 0)
+        assert dispatch_hid(mut input.hid, "HidP_GetScaledUsageValue", bad_hid) == .Some(HIDP_STATUS_INTERNAL_ERROR.to_u64())
+
+        // Reset clears both subsystems.
+        input.reset()
+        assert !input.xinput.is_connected(0)
+        assert input.hid.device_count() == 0
+    }
+}
+
+priv layer MockBackend: InputBackend {
+    fn poll_xinput_slot(user_index: u32) -> Option<XInputGamepad> {
+        if user_index == 0 {
+            .Some(XInputGamepad {
+                buttons: XINPUT_GAMEPAD_A
+                left_trigger: 10
+                right_trigger: 20
+                thumb_lx: 0
+                thumb_ly: 0
+                thumb_rx: 0
+                thumb_ry: 0
+            })
+        } else {
+            .None
+        }
+    }
+    fn apply_xinput_vibration(_user_index: u32, _vibration: XInputVibration) {}
+}
+
+test "InputBackend service syncs gamepad snapshots and forwards vibration" {
+    let st = XInputState.new()
+    provide { MockBackend } {
+        sync_xinput_backend(mut st)
+        assert st.is_connected(0)
+        assert !st.is_connected(1)
+        assert st.packet_number(0) == 2
+        // Second sync with identical snapshot keeps packet_number unchanged.
+        sync_xinput_backend(mut st)
+        assert st.packet_number(0) == 2
+    }
+}

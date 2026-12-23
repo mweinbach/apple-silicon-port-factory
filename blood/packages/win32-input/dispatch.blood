@@ -1,0 +1,638 @@
+/// `DllRegistry` export registration and unaligned-safe Win64 ABI dispatch for
+/// XInput (`xinput1_4.dll`, `xinput1_1..1_3.dll`, `xinput9_1_0.dll`,
+/// `xinputuap.dll`) and `hid.dll`.
+///
+/// # Win64 `x86_interp.HostCall` stack-argument convention
+/// Arguments `0..=3` arrive in `rcx`, `rdx`, `r8`, and `r9`. Because
+/// `x86_interp.HostCall` leaves `rsp` pointing at the 32-byte Win64 shadow
+/// space (with no pushed return address at `[rsp]`, matching `win32_ntdll`),
+/// the 5th+ arguments (`4 + k`, `k >= 0`) reside at `[rsp + 0x20 + k * 8]`.
+/// All stack-argument reads use overflow-checked arithmetic and `port_guest_mem`
+/// `align 1` reads; narrow integer parameters are masked to their declared width
+/// (`u8` / `u16` / `u32`).
+namespace win32_input
+
+// ---------------------------------------------------------------------------
+// Canonical DLL names, ordinals, and export catalogs
+// ---------------------------------------------------------------------------
+
+pub const DLL_XINPUT1_4: str = "xinput1_4.dll"
+pub const DLL_XINPUT1_3: str = "xinput1_3.dll"
+pub const DLL_XINPUT1_2: str = "xinput1_2.dll"
+pub const DLL_XINPUT1_1: str = "xinput1_1.dll"
+pub const DLL_XINPUT9_1_0: str = "xinput9_1_0.dll"
+pub const DLL_XINPUTUAP: str = "xinputuap.dll"
+pub const DLL_HID: str = "hid.dll"
+
+/// Ordinal exporting `XInputGetStateEx` in `xinput1_3.dll` and `xinput1_4.dll`.
+pub const XINPUT_ORDINAL_100: u16 = 100
+
+/// Byte offset from `rsp` to the 5th Win64 argument (`x86_interp.HostCall`).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
+
+/// Default tagged `FnPtr` base for `register_exports` (16-byte-aligned stride).
+pub const DISPATCH_BASE: u64 = 0xFFFF_5849_4E00_0000
+/// Default byte stride between adjacent dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16
+
+pub const XINPUT_EXPORT_COUNT: u64 = 9
+pub const HID_EXPORT_COUNT: u64 = 22
+pub const TOTAL_EXPORT_COUNT: u64 = XINPUT_EXPORT_COUNT + HID_EXPORT_COUNT
+
+/// All XInput export names implemented by `win32_input`, in dense ID order (`0..9`).
+pub const XINPUT_EXPORT_NAMES: [str; 9] = [
+    "XInputGetState"
+    "XInputSetState"
+    "XInputGetCapabilities"
+    "XInputEnable"
+    "XInputGetDSoundAudioDeviceGuids"
+    "XInputGetBatteryInformation"
+    "XInputGetKeystroke"
+    "XInputGetAudioDeviceIds"
+    "XInputGetStateEx"
+]
+
+/// All `hid.dll` export names implemented by `win32_input`, in dense ID order (`9..31`).
+pub const HID_EXPORT_NAMES: [str; 22] = [
+    "HidD_GetHidGuid"
+    "HidD_GetAttributes"
+    "HidD_GetPreparsedData"
+    "HidD_FreePreparsedData"
+    "HidD_GetManufacturerString"
+    "HidD_GetProductString"
+    "HidD_GetSerialNumberString"
+    "HidD_GetInputReport"
+    "HidD_SetOutputReport"
+    "HidD_GetFeature"
+    "HidD_SetFeature"
+    "HidP_GetCaps"
+    "HidP_GetButtonCaps"
+    "HidP_GetSpecificButtonCaps"
+    "HidP_GetValueCaps"
+    "HidP_GetSpecificValueCaps"
+    "HidP_MaxUsageListLength"
+    "HidP_GetUsages"
+    "HidP_GetUsagesEx"
+    "HidP_GetUsageValue"
+    "HidP_GetScaledUsageValue"
+    "HidP_GetLinkCollectionNodes"
+]
+
+// Dense zero-based export IDs (`0..31`).
+pub const EXP_XINPUT_GET_STATE: u32 = 0
+pub const EXP_XINPUT_SET_STATE: u32 = 1
+pub const EXP_XINPUT_GET_CAPABILITIES: u32 = 2
+pub const EXP_XINPUT_ENABLE: u32 = 3
+pub const EXP_XINPUT_GET_DSOUND_AUDIO_DEVICE_GUIDS: u32 = 4
+pub const EXP_XINPUT_GET_BATTERY_INFORMATION: u32 = 5
+pub const EXP_XINPUT_GET_KEYSTROKE: u32 = 6
+pub const EXP_XINPUT_GET_AUDIO_DEVICE_IDS: u32 = 7
+pub const EXP_XINPUT_GET_STATE_EX: u32 = 8
+
+pub const EXP_HIDD_GET_HID_GUID: u32 = 9
+pub const EXP_HIDD_GET_ATTRIBUTES: u32 = 10
+pub const EXP_HIDD_GET_PREPARSED_DATA: u32 = 11
+pub const EXP_HIDD_FREE_PREPARSED_DATA: u32 = 12
+pub const EXP_HIDD_GET_MANUFACTURER_STRING: u32 = 13
+pub const EXP_HIDD_GET_PRODUCT_STRING: u32 = 14
+pub const EXP_HIDD_GET_SERIAL_NUMBER_STRING: u32 = 15
+pub const EXP_HIDD_GET_INPUT_REPORT: u32 = 16
+pub const EXP_HIDD_SET_OUTPUT_REPORT: u32 = 17
+pub const EXP_HIDD_GET_FEATURE: u32 = 18
+pub const EXP_HIDD_SET_FEATURE: u32 = 19
+pub const EXP_HIDP_GET_CAPS: u32 = 20
+pub const EXP_HIDP_GET_BUTTON_CAPS: u32 = 21
+pub const EXP_HIDP_GET_SPECIFIC_BUTTON_CAPS: u32 = 22
+pub const EXP_HIDP_GET_VALUE_CAPS: u32 = 23
+pub const EXP_HIDP_GET_SPECIFIC_VALUE_CAPS: u32 = 24
+pub const EXP_HIDP_MAX_USAGE_LIST_LENGTH: u32 = 25
+pub const EXP_HIDP_GET_USAGES: u32 = 26
+pub const EXP_HIDP_GET_USAGES_EX: u32 = 27
+pub const EXP_HIDP_GET_USAGE_VALUE: u32 = 28
+pub const EXP_HIDP_GET_SCALED_USAGE_VALUE: u32 = 29
+pub const EXP_HIDP_GET_LINK_COLLECTION_NODES: u32 = 30
+
+/// Look up the dense export ID for an XInput symbol name.
+pub fn xinput_export_id(name: str) -> Option<u32> {
+    match name {
+        "XInputGetState" => .Some(EXP_XINPUT_GET_STATE)
+        "XInputSetState" => .Some(EXP_XINPUT_SET_STATE)
+        "XInputGetCapabilities" => .Some(EXP_XINPUT_GET_CAPABILITIES)
+        "XInputEnable" => .Some(EXP_XINPUT_ENABLE)
+        "XInputGetDSoundAudioDeviceGuids" => .Some(EXP_XINPUT_GET_DSOUND_AUDIO_DEVICE_GUIDS)
+        "XInputGetBatteryInformation" => .Some(EXP_XINPUT_GET_BATTERY_INFORMATION)
+        "XInputGetKeystroke" => .Some(EXP_XINPUT_GET_KEYSTROKE)
+        "XInputGetAudioDeviceIds" => .Some(EXP_XINPUT_GET_AUDIO_DEVICE_IDS)
+        "XInputGetStateEx" => .Some(EXP_XINPUT_GET_STATE_EX)
+        _ => .None
+    }
+}
+
+/// Look up the dense export ID for an XInput ordinal (`100` -> `XInputGetStateEx`).
+pub fn xinput_ordinal_id(ordinal: u16) -> Option<u32> {
+    if ordinal == XINPUT_ORDINAL_100 {
+        .Some(EXP_XINPUT_GET_STATE_EX)
+    } else {
+        .None
+    }
+}
+
+/// Look up the dense export ID for a `hid.dll` symbol name.
+pub fn hid_export_id(name: str) -> Option<u32> {
+    match name {
+        "HidD_GetHidGuid" => .Some(EXP_HIDD_GET_HID_GUID)
+        "HidD_GetAttributes" => .Some(EXP_HIDD_GET_ATTRIBUTES)
+        "HidD_GetPreparsedData" => .Some(EXP_HIDD_GET_PREPARSED_DATA)
+        "HidD_FreePreparsedData" => .Some(EXP_HIDD_FREE_PREPARSED_DATA)
+        "HidD_GetManufacturerString" => .Some(EXP_HIDD_GET_MANUFACTURER_STRING)
+        "HidD_GetProductString" => .Some(EXP_HIDD_GET_PRODUCT_STRING)
+        "HidD_GetSerialNumberString" => .Some(EXP_HIDD_GET_SERIAL_NUMBER_STRING)
+        "HidD_GetInputReport" => .Some(EXP_HIDD_GET_INPUT_REPORT)
+        "HidD_SetOutputReport" => .Some(EXP_HIDD_SET_OUTPUT_REPORT)
+        "HidD_GetFeature" => .Some(EXP_HIDD_GET_FEATURE)
+        "HidD_SetFeature" => .Some(EXP_HIDD_SET_FEATURE)
+        "HidP_GetCaps" => .Some(EXP_HIDP_GET_CAPS)
+        "HidP_GetButtonCaps" => .Some(EXP_HIDP_GET_BUTTON_CAPS)
+        "HidP_GetSpecificButtonCaps" => .Some(EXP_HIDP_GET_SPECIFIC_BUTTON_CAPS)
+        "HidP_GetValueCaps" => .Some(EXP_HIDP_GET_VALUE_CAPS)
+        "HidP_GetSpecificValueCaps" => .Some(EXP_HIDP_GET_SPECIFIC_VALUE_CAPS)
+        "HidP_MaxUsageListLength" => .Some(EXP_HIDP_MAX_USAGE_LIST_LENGTH)
+        "HidP_GetUsages" => .Some(EXP_HIDP_GET_USAGES)
+        "HidP_GetUsagesEx" => .Some(EXP_HIDP_GET_USAGES_EX)
+        "HidP_GetUsageValue" => .Some(EXP_HIDP_GET_USAGE_VALUE)
+        "HidP_GetScaledUsageValue" => .Some(EXP_HIDP_GET_SCALED_USAGE_VALUE)
+        "HidP_GetLinkCollectionNodes" => .Some(EXP_HIDP_GET_LINK_COLLECTION_NODES)
+        _ => .None
+    }
+}
+
+/// Errors returned by `register_*_at` when `(base, stride)` is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+priv fn validate_thunk_range(base: u64, stride: u64, count: u64) fails { RegisterError } {
+    if base == 0 {
+        fail .NullBase
+    }
+    if stride == 0 {
+        fail .ZeroStride
+    }
+    if count <= 1 {
+        return
+    }
+    let span = try {
+        port_bytes.checked_mul_u64(count - 1, stride)?
+    } catch {
+        _ => fail .AddressOverflow
+    }
+    let _ = try {
+        port_bytes.checked_add_u64(base, span)?
+    } catch {
+        _ => fail .AddressOverflow
+    }
+}
+
+priv fn token_for(base: u64, stride: u64, id: u32) -> u64 {
+    base + (id.to_u64() * stride)
+}
+
+/// Decode a dispatch address registered with `(base, stride)` back to its dense
+/// export ID (`0..TOTAL_EXPORT_COUNT`).
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0 || stride == 0 || va < base {
+        return .None
+    }
+    let delta = va - base
+    if (delta % stride) != 0 {
+        return .None
+    }
+    let idx = delta / stride
+    if idx >= TOTAL_EXPORT_COUNT {
+        return .None
+    }
+    .Some(low_u32(idx))
+}
+
+priv fn reg_xinput_name(
+    mut reg: win32_abi_core.DllRegistry,
+    dll: str,
+    base: u64,
+    stride: u64,
+    id: u32,
+) {
+    let name = XINPUT_EXPORT_NAMES[id.to_u64()]
+    reg.register_export(dll, .Name(name.clone()), .FnPtr(token_for(base, stride, id)))
+}
+
+/// Register versioned XInput DLL exports (`xinput1_4.dll`, `xinput1_3.dll`,
+/// `xinput1_2.dll`, `xinput1_1.dll`, `xinput9_1_0.dll`, `xinputuap.dll`) using
+/// shared `FnPtr` tokens at `base + id * stride` (`id` in `0..9`).
+///
+/// Matches each Windows DLL's real export surface per Microsoft Learn:
+/// - `xinput1_4.dll` / `xinputuap.dll`: 1.4 exports + ordinal `100` (`XInputGetStateEx`)
+/// - `xinput1_3.dll`: 1.3 exports (incl. `XInputGetDSoundAudioDeviceGuids`) + ordinal `100`
+/// - `xinput1_2.dll` / `xinput1_1.dll`: 1.1/1.2 exports
+/// - `xinput9_1_0.dll`: 9.1.0 core exports
+pub fn register_xinput_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    validate_thunk_range(base, stride, XINPUT_EXPORT_COUNT)?
+    let v14_dlls: [str; 2] = [DLL_XINPUT1_4, DLL_XINPUTUAP]
+    for dll in v14_dlls {
+        reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_GET_STATE)
+        reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_SET_STATE)
+        reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_GET_CAPABILITIES)
+        reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_ENABLE)
+        reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_GET_BATTERY_INFORMATION)
+        reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_GET_KEYSTROKE)
+        reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_GET_AUDIO_DEVICE_IDS)
+        reg.register_export(dll, .Ordinal(XINPUT_ORDINAL_100), .FnPtr(token_for(base, stride, EXP_XINPUT_GET_STATE_EX)))
+    }
+    reg_xinput_name(mut reg, DLL_XINPUT1_3, base, stride, EXP_XINPUT_GET_STATE)
+    reg_xinput_name(mut reg, DLL_XINPUT1_3, base, stride, EXP_XINPUT_SET_STATE)
+    reg_xinput_name(mut reg, DLL_XINPUT1_3, base, stride, EXP_XINPUT_GET_CAPABILITIES)
+    reg_xinput_name(mut reg, DLL_XINPUT1_3, base, stride, EXP_XINPUT_ENABLE)
+    reg_xinput_name(mut reg, DLL_XINPUT1_3, base, stride, EXP_XINPUT_GET_DSOUND_AUDIO_DEVICE_GUIDS)
+    reg_xinput_name(mut reg, DLL_XINPUT1_3, base, stride, EXP_XINPUT_GET_BATTERY_INFORMATION)
+    reg_xinput_name(mut reg, DLL_XINPUT1_3, base, stride, EXP_XINPUT_GET_KEYSTROKE)
+    reg.register_export(DLL_XINPUT1_3, .Ordinal(XINPUT_ORDINAL_100), .FnPtr(token_for(base, stride, EXP_XINPUT_GET_STATE_EX)))
+
+    let v11_dlls: [str; 2] = [DLL_XINPUT1_2, DLL_XINPUT1_1]
+    for dll in v11_dlls {
+        reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_GET_STATE)
+        reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_SET_STATE)
+        reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_GET_CAPABILITIES)
+        reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_ENABLE)
+        reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_GET_DSOUND_AUDIO_DEVICE_GUIDS)
+    }
+
+    reg_xinput_name(mut reg, DLL_XINPUT9_1_0, base, stride, EXP_XINPUT_GET_STATE)
+    reg_xinput_name(mut reg, DLL_XINPUT9_1_0, base, stride, EXP_XINPUT_SET_STATE)
+    reg_xinput_name(mut reg, DLL_XINPUT9_1_0, base, stride, EXP_XINPUT_GET_CAPABILITIES)
+    reg_xinput_name(mut reg, DLL_XINPUT9_1_0, base, stride, EXP_XINPUT_GET_DSOUND_AUDIO_DEVICE_GUIDS)
+}
+
+/// Register all 22 `hid.dll` exports at `base + i * stride` (`i` in `0..22`).
+pub fn register_hid_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    validate_thunk_range(base, stride, HID_EXPORT_COUNT)?
+    for i in 0..HID_EXPORT_COUNT {
+        let name = HID_EXPORT_NAMES[i]
+        reg.register_export(DLL_HID, .Name(name.clone()), .FnPtr(base + (i * stride)))
+    }
+}
+
+/// Register both XInput (`0..9`) and `hid.dll` (`9..31`) exports against a
+/// single contiguous `[base, base + 30 * stride]` thunk range (validated atomically).
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    validate_thunk_range(base, stride, TOTAL_EXPORT_COUNT)?
+    register_xinput_exports_at(mut reg, base, stride)?
+    register_hid_exports_at(mut reg, base + (XINPUT_EXPORT_COUNT * stride), stride)?
+}
+
+/// Register all XInput and `hid.dll` exports using default `DISPATCH_BASE` and `DISPATCH_STRIDE`.
+/// Returns `true` on success (always succeeds for the default constants).
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> bool {
+    let res = try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)
+    res.is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Win64 `HostCall` argument reader (`[rsp + 0x20 + k * 8]`)
+// ---------------------------------------------------------------------------
+
+/// Win64 integer/pointer arguments at an `x86_interp.HostCall` stop.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    /// Guest `rsp` pointing at the 32-byte shadow space (`5th arg = [rsp + 0x20]`).
+    pub rsp: u64 = 0
+}
+
+/// Construct `Win64Args` from `x86_interp.HostCall` register values.
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context`.
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+    }
+}
+
+/// Compute the guest VA of stack argument `k` (`rsp + 0x20 + k * 8`), checking
+/// for null `rsp` and `u64` overflow.
+pub fn win64_stack_arg_va(rsp: u64, k: u64) -> Option<u64> {
+    if rsp == 0 {
+        return .None
+    }
+    let .Some(slot_off) = (try port_bytes.checked_mul_u64(k, 8)).ok() else { return .None }
+    let .Some(total_off) = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_OFFSET, slot_off)).ok() else {
+        return .None
+    }
+    let .Some(addr) = (try port_bytes.checked_add_u64(rsp, total_off)).ok() else { return .None }
+    if !checked_va_span(addr, 8) {
+        return .None
+    }
+    .Some(addr)
+}
+
+/// Read stack argument `k` from `[rsp + 0x20 + k * 8]` unaligned-safely.
+pub fn read_win64_stack_arg(rsp: u64, k: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(addr) = win64_stack_arg_va(rsp, k) else { return .None }
+    guest_read_u64(addr)
+}
+
+/// Write stack argument `k` to `[rsp + 0x20 + k * 8]` unaligned-safely.
+pub fn write_win64_stack_arg(rsp: u64, k: u64, value: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(addr) = win64_stack_arg_va(rsp, k) else { return false }
+    guest_write_u64(addr, value)
+}
+
+/// Read 0-based Win64 argument `index` (`0..=3` from registers, `4 + k` from
+/// `[rsp + 0x20 + k * 8]`). Returns `.None` if `rsp` is null or overflows.
+pub fn Win64Args.try_arg(a: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => .Some(a.rcx)
+        1 => .Some(a.rdx)
+        2 => .Some(a.r8)
+        3 => .Some(a.r9)
+        _ => read_win64_stack_arg(a.rsp, index - 4)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dispatchers (by ID, name, ordinal, DLL, and registered VA)
+// ---------------------------------------------------------------------------
+
+/// Dispatch an XInput export by dense ID (`0..9`).
+pub fn dispatch_xinput_id(
+    mut state: XInputState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match id {
+        EXP_XINPUT_GET_STATE => {
+            .Some(xinput_get_state(state, low_u32(a.rcx), a.rdx).to_u64())
+        }
+        EXP_XINPUT_GET_STATE_EX => {
+            .Some(xinput_get_state_ex(state, low_u32(a.rcx), a.rdx).to_u64())
+        }
+        EXP_XINPUT_SET_STATE => {
+            .Some(xinput_set_state(mut state, low_u32(a.rcx), a.rdx).to_u64())
+        }
+        EXP_XINPUT_GET_CAPABILITIES => {
+            .Some(xinput_get_capabilities(state, low_u32(a.rcx), low_u32(a.rdx), a.r8).to_u64())
+        }
+        EXP_XINPUT_ENABLE => {
+            xinput_enable(mut state, low_u32(a.rcx) != 0)
+            .Some(0)
+        }
+        EXP_XINPUT_GET_DSOUND_AUDIO_DEVICE_GUIDS => {
+            .Some(xinput_get_dsound_audio_device_guids(state, low_u32(a.rcx), a.rdx, a.r8).to_u64())
+        }
+        EXP_XINPUT_GET_BATTERY_INFORMATION => {
+            .Some(xinput_get_battery_information(state, low_u32(a.rcx), low_u8(a.rdx), a.r8).to_u64())
+        }
+        EXP_XINPUT_GET_KEYSTROKE => {
+            .Some(xinput_get_keystroke(mut state, low_u32(a.rcx), low_u32(a.rdx), a.r8).to_u64())
+        }
+        EXP_XINPUT_GET_AUDIO_DEVICE_IDS => {
+            let .Some(s0) = a.try_arg(4) else { return .Some(ERROR_BAD_ARGUMENTS.to_u64()) }
+            .Some(xinput_get_audio_device_ids(state, low_u32(a.rcx), a.rdx, a.r8, a.r9, s0).to_u64())
+        }
+        _ => .None
+    }
+}
+
+/// Dispatch an XInput export by exact symbol name.
+pub fn dispatch_xinput(
+    mut state: XInputState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = xinput_export_id(name) else { return .None }
+    dispatch_xinput_id(mut state, id, a)
+}
+
+/// Dispatch an XInput export by ordinal (`100` -> `XInputGetStateEx`).
+pub fn dispatch_xinput_ordinal(
+    mut state: XInputState,
+    ordinal: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = xinput_ordinal_id(ordinal) else { return .None }
+    dispatch_xinput_id(mut state, id, a)
+}
+
+/// Dispatch a `hid.dll` export by dense ID (`9..31`).
+pub fn dispatch_hid_id(
+    mut state: HidState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let bad_stack = HIDP_STATUS_INTERNAL_ERROR.to_u64()
+    match id {
+        EXP_HIDD_GET_HID_GUID => {
+            hidd_get_hid_guid(a.rcx)
+            .Some(0)
+        }
+        EXP_HIDD_GET_ATTRIBUTES => {
+            .Some(bool_to_rax(hidd_get_attributes(state, a.rcx, a.rdx)))
+        }
+        EXP_HIDD_GET_PREPARSED_DATA => {
+            .Some(bool_to_rax(hidd_get_preparsed_data(mut state, a.rcx, a.rdx)))
+        }
+        EXP_HIDD_FREE_PREPARSED_DATA => {
+            .Some(bool_to_rax(hidd_free_preparsed_data(mut state, a.rcx)))
+        }
+        EXP_HIDD_GET_MANUFACTURER_STRING => {
+            .Some(bool_to_rax(hidd_get_manufacturer_string(state, a.rcx, a.rdx, low_u32(a.r8))))
+        }
+        EXP_HIDD_GET_PRODUCT_STRING => {
+            .Some(bool_to_rax(hidd_get_product_string(state, a.rcx, a.rdx, low_u32(a.r8))))
+        }
+        EXP_HIDD_GET_SERIAL_NUMBER_STRING => {
+            .Some(bool_to_rax(hidd_get_serial_number_string(state, a.rcx, a.rdx, low_u32(a.r8))))
+        }
+        EXP_HIDD_GET_INPUT_REPORT => {
+            .Some(bool_to_rax(hidd_get_input_report(state, a.rcx, a.rdx, low_u32(a.r8))))
+        }
+        EXP_HIDD_SET_OUTPUT_REPORT => {
+            .Some(bool_to_rax(hidd_set_output_report(mut state, a.rcx, a.rdx, low_u32(a.r8))))
+        }
+        EXP_HIDD_GET_FEATURE => {
+            .Some(bool_to_rax(hidd_get_feature(state, a.rcx, a.rdx, low_u32(a.r8))))
+        }
+        EXP_HIDD_SET_FEATURE => {
+            .Some(bool_to_rax(hidd_set_feature(mut state, a.rcx, a.rdx, low_u32(a.r8))))
+        }
+        EXP_HIDP_GET_CAPS => {
+            .Some(hidp_get_caps(state, a.rcx, a.rdx).to_u64())
+        }
+        EXP_HIDP_GET_BUTTON_CAPS => {
+            .Some(hidp_get_button_caps(state, low_u32(a.rcx), a.rdx, a.r8, a.r9).to_u64())
+        }
+        EXP_HIDP_GET_SPECIFIC_BUTTON_CAPS => {
+            let .Some(s0) = a.try_arg(4) else { return .Some(bad_stack) }
+            let .Some(s1) = a.try_arg(5) else { return .Some(bad_stack) }
+            let .Some(s2) = a.try_arg(6) else { return .Some(bad_stack) }
+            .Some(hidp_get_specific_button_caps(
+                state, low_u32(a.rcx), low_u16(a.rdx), low_u16(a.r8), low_u16(a.r9), s0, s1, s2,
+            ).to_u64())
+        }
+        EXP_HIDP_GET_VALUE_CAPS => {
+            .Some(hidp_get_value_caps(state, low_u32(a.rcx), a.rdx, a.r8, a.r9).to_u64())
+        }
+        EXP_HIDP_GET_SPECIFIC_VALUE_CAPS => {
+            let .Some(s0) = a.try_arg(4) else { return .Some(bad_stack) }
+            let .Some(s1) = a.try_arg(5) else { return .Some(bad_stack) }
+            let .Some(s2) = a.try_arg(6) else { return .Some(bad_stack) }
+            .Some(hidp_get_specific_value_caps(
+                state, low_u32(a.rcx), low_u16(a.rdx), low_u16(a.r8), low_u16(a.r9), s0, s1, s2,
+            ).to_u64())
+        }
+        EXP_HIDP_MAX_USAGE_LIST_LENGTH => {
+            .Some(hidp_max_usage_list_length(state, low_u32(a.rcx), low_u16(a.rdx), a.r8).to_u64())
+        }
+        EXP_HIDP_GET_USAGES => {
+            let .Some(s0) = a.try_arg(4) else { return .Some(bad_stack) }
+            let .Some(s1) = a.try_arg(5) else { return .Some(bad_stack) }
+            let .Some(s2) = a.try_arg(6) else { return .Some(bad_stack) }
+            let .Some(s3) = a.try_arg(7) else { return .Some(bad_stack) }
+            .Some(hidp_get_usages(
+                state, low_u32(a.rcx), low_u16(a.rdx), low_u16(a.r8), a.r9, s0, s1, s2, low_u32(s3),
+            ).to_u64())
+        }
+        EXP_HIDP_GET_USAGES_EX => {
+            let .Some(s0) = a.try_arg(4) else { return .Some(bad_stack) }
+            let .Some(s1) = a.try_arg(5) else { return .Some(bad_stack) }
+            let .Some(s2) = a.try_arg(6) else { return .Some(bad_stack) }
+            .Some(hidp_get_usages_ex(
+                state, low_u32(a.rcx), low_u16(a.rdx), a.r8, a.r9, s0, s1, low_u32(s2),
+            ).to_u64())
+        }
+        EXP_HIDP_GET_USAGE_VALUE => {
+            let .Some(s0) = a.try_arg(4) else { return .Some(bad_stack) }
+            let .Some(s1) = a.try_arg(5) else { return .Some(bad_stack) }
+            let .Some(s2) = a.try_arg(6) else { return .Some(bad_stack) }
+            let .Some(s3) = a.try_arg(7) else { return .Some(bad_stack) }
+            .Some(hidp_get_usage_value(
+                state, low_u32(a.rcx), low_u16(a.rdx), low_u16(a.r8), low_u16(a.r9), s0, s1, s2, low_u32(s3),
+            ).to_u64())
+        }
+        EXP_HIDP_GET_SCALED_USAGE_VALUE => {
+            let .Some(s0) = a.try_arg(4) else { return .Some(bad_stack) }
+            let .Some(s1) = a.try_arg(5) else { return .Some(bad_stack) }
+            let .Some(s2) = a.try_arg(6) else { return .Some(bad_stack) }
+            let .Some(s3) = a.try_arg(7) else { return .Some(bad_stack) }
+            .Some(hidp_get_scaled_usage_value(
+                state, low_u32(a.rcx), low_u16(a.rdx), low_u16(a.r8), low_u16(a.r9), s0, s1, s2, low_u32(s3),
+            ).to_u64())
+        }
+        EXP_HIDP_GET_LINK_COLLECTION_NODES => {
+            .Some(hidp_get_link_collection_nodes(state, a.rcx, a.rdx, a.r8).to_u64())
+        }
+        _ => .None
+    }
+}
+
+/// Dispatch a `hid.dll` export by exact symbol name.
+pub fn dispatch_hid(
+    mut state: HidState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = hid_export_id(name) else { return .None }
+    dispatch_hid_id(mut state, id, a)
+}
+
+/// Dispatch any XInput or `hid.dll` export by dense ID (`0..31`) against `InputState`.
+pub fn dispatch_by_id(
+    mut state: InputState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if id.to_u64() < XINPUT_EXPORT_COUNT {
+        return dispatch_xinput_id(mut state.xinput, id, a)
+    }
+    dispatch_hid_id(mut state.hid, id, a)
+}
+
+/// Dispatch any XInput or `hid.dll` export by `(base, stride, va)`.
+pub fn dispatch_va(
+    mut state: InputState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id(mut state, id, a)
+}
+
+/// Dispatch an export using the default `DISPATCH_BASE` / `DISPATCH_STRIDE` token table.
+pub fn dispatch_token(
+    mut state: InputState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Return `true` iff `dll` (case-insensitive, with or without `.dll`) names a
+/// supported XInput DLL.
+pub fn is_xinput_dll(dll: str) -> bool {
+    let n = ascii_lower(dll)
+    n == "xinput1_4" || n == DLL_XINPUT1_4
+        || n == "xinput1_3" || n == DLL_XINPUT1_3
+        || n == "xinput1_2" || n == DLL_XINPUT1_2
+        || n == "xinput1_1" || n == DLL_XINPUT1_1
+        || n == "xinput9_1_0" || n == DLL_XINPUT9_1_0
+        || n == "xinputuap" || n == DLL_XINPUTUAP
+}
+
+/// Dispatch an export by `(dll, key)` against `InputState`, supporting both
+/// named symbols and XInput ordinal `100`.
+pub fn dispatch_export(
+    mut state: InputState,
+    dll: str,
+    key: win32_abi_core.ExportKey,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if is_xinput_dll(dll) {
+        return match key {
+            .Name(sym) => dispatch_xinput(mut state.xinput, sym, a)
+            .Ordinal(ord) => dispatch_xinput_ordinal(mut state.xinput, ord, a)
+        }
+    }
+    let norm = ascii_lower(dll)
+    if norm == "hid" || norm == DLL_HID {
+        return match key {
+            .Name(sym) => dispatch_hid(mut state.hid, sym, a)
+            .Ordinal(_) => .None
+        }
+    }
+    .None
+}

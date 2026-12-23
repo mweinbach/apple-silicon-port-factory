@@ -1,0 +1,935 @@
+/// Clean-room MIT/Apache-2.0 XInput 1.4 core implementation per Microsoft Learn
+/// (`xinput.h`).
+///
+/// Covers all standard XInput exports shared across `xinput1_4.dll`,
+/// `xinput1_1..1_3.dll`, `xinput9_1_0.dll`, and `xinputuap.dll`:
+/// - `XInputGetState` (masks `XINPUT_GAMEPAD_GUIDE = 0x0400`)
+/// - `XInputGetStateEx` (ordinal 100; preserves `XINPUT_GAMEPAD_GUIDE = 0x0400`)
+/// - `XInputSetState`
+/// - `XInputGetCapabilities`
+/// - `XInputEnable`
+/// - `XInputGetBatteryInformation`
+/// - `XInputGetKeystroke` (supports `XUSER_INDEX_ANY = 0xFF`)
+/// - `XInputGetDSoundAudioDeviceGuids` (writes `GUID_NULL` for connected slots)
+/// - `XInputGetAudioDeviceIds` (honest empty NUL-terminated string / custom ID /
+///   `ERROR_INSUFFICIENT_BUFFER`)
+///
+/// All mutable state lives inside an owned `XInputState`. Guest-memory reads
+/// and writes are strictly unaligned-safe (`align 1`) and overflow-checked.
+namespace win32_input
+
+// ---------------------------------------------------------------------------
+// XInput user-slot, deadzone, and struct layout constants (`xinput.h`)
+// ---------------------------------------------------------------------------
+
+/// Maximum number of simultaneously connected XInput controllers.
+pub const XUSER_MAX_COUNT: u32 = 4
+/// Wildcard user index accepted by `XInputGetKeystroke`.
+pub const XUSER_INDEX_ANY: u32 = 0x0000_00FF
+
+/// Maximum number of pending keystrokes buffered inside `XInputState`.
+pub const MAX_KEYSTROKE_QUEUE: u64 = 64
+
+/// Recommended deadzone for the left thumbstick (`xinput.h`).
+pub const XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE: i16 = 7849
+/// Recommended deadzone for the right thumbstick (`xinput.h`).
+pub const XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE: i16 = 8689
+/// Recommended activation threshold for analog triggers (`xinput.h`).
+pub const XINPUT_GAMEPAD_TRIGGER_THRESHOLD: u8 = 30
+
+/// Win64 `XINPUT_GAMEPAD` byte size.
+pub const XINPUT_GAMEPAD_SIZE: u64 = 12
+/// Win64 `XINPUT_STATE` byte size (`dwPacketNumber` + `Gamepad`).
+pub const XINPUT_STATE_SIZE: u64 = 16
+/// Win64 `XINPUT_VIBRATION` byte size.
+pub const XINPUT_VIBRATION_SIZE: u64 = 4
+/// Win64 `XINPUT_CAPABILITIES` byte size.
+pub const XINPUT_CAPABILITIES_SIZE: u64 = 20
+/// Win64 `XINPUT_BATTERY_INFORMATION` byte size.
+pub const XINPUT_BATTERY_INFORMATION_SIZE: u64 = 2
+/// Win64 `XINPUT_KEYSTROKE` byte size.
+pub const XINPUT_KEYSTROKE_SIZE: u64 = 8
+
+// `XINPUT_GAMEPAD` field offsets.
+pub const XINPUT_GAMEPAD_OFF_BUTTONS: u64 = 0
+pub const XINPUT_GAMEPAD_OFF_LEFT_TRIGGER: u64 = 2
+pub const XINPUT_GAMEPAD_OFF_RIGHT_TRIGGER: u64 = 3
+pub const XINPUT_GAMEPAD_OFF_THUMB_LX: u64 = 4
+pub const XINPUT_GAMEPAD_OFF_THUMB_LY: u64 = 6
+pub const XINPUT_GAMEPAD_OFF_THUMB_RX: u64 = 8
+pub const XINPUT_GAMEPAD_OFF_THUMB_RY: u64 = 10
+
+// `XINPUT_STATE` field offsets.
+pub const XINPUT_STATE_OFF_PACKET_NUMBER: u64 = 0
+pub const XINPUT_STATE_OFF_GAMEPAD: u64 = 4
+
+// `XINPUT_VIBRATION` field offsets.
+pub const XINPUT_VIBRATION_OFF_LEFT_MOTOR: u64 = 0
+pub const XINPUT_VIBRATION_OFF_RIGHT_MOTOR: u64 = 2
+
+// `XINPUT_CAPABILITIES` field offsets.
+pub const XINPUT_CAPABILITIES_OFF_TYPE: u64 = 0
+pub const XINPUT_CAPABILITIES_OFF_SUBTYPE: u64 = 1
+pub const XINPUT_CAPABILITIES_OFF_FLAGS: u64 = 2
+pub const XINPUT_CAPABILITIES_OFF_GAMEPAD: u64 = 4
+pub const XINPUT_CAPABILITIES_OFF_VIBRATION: u64 = 16
+
+// `XINPUT_BATTERY_INFORMATION` field offsets.
+pub const XINPUT_BATTERY_OFF_TYPE: u64 = 0
+pub const XINPUT_BATTERY_OFF_LEVEL: u64 = 1
+
+// `XINPUT_KEYSTROKE` field offsets.
+pub const XINPUT_KEYSTROKE_OFF_VIRTUAL_KEY: u64 = 0
+pub const XINPUT_KEYSTROKE_OFF_UNICODE: u64 = 2
+pub const XINPUT_KEYSTROKE_OFF_FLAGS: u64 = 4
+pub const XINPUT_KEYSTROKE_OFF_USER_INDEX: u64 = 6
+pub const XINPUT_KEYSTROKE_OFF_HID_CODE: u64 = 7
+
+// ---------------------------------------------------------------------------
+// Button masks (`XINPUT_GAMEPAD_*`)
+// ---------------------------------------------------------------------------
+
+pub const XINPUT_GAMEPAD_DPAD_UP: u16 = 0x0001
+pub const XINPUT_GAMEPAD_DPAD_DOWN: u16 = 0x0002
+pub const XINPUT_GAMEPAD_DPAD_LEFT: u16 = 0x0004
+pub const XINPUT_GAMEPAD_DPAD_RIGHT: u16 = 0x0008
+pub const XINPUT_GAMEPAD_START: u16 = 0x0010
+pub const XINPUT_GAMEPAD_BACK: u16 = 0x0020
+pub const XINPUT_GAMEPAD_LEFT_THUMB: u16 = 0x0040
+pub const XINPUT_GAMEPAD_RIGHT_THUMB: u16 = 0x0080
+pub const XINPUT_GAMEPAD_LEFT_SHOULDER: u16 = 0x0100
+pub const XINPUT_GAMEPAD_RIGHT_SHOULDER: u16 = 0x0200
+/// Guide/home button (masked out by public `XInputGetState`; exposed by `XInputGetStateEx`).
+pub const XINPUT_GAMEPAD_GUIDE: u16 = 0x0400
+pub const XINPUT_GAMEPAD_A: u16 = 0x1000
+pub const XINPUT_GAMEPAD_B: u16 = 0x2000
+pub const XINPUT_GAMEPAD_X: u16 = 0x4000
+pub const XINPUT_GAMEPAD_Y: u16 = 0x8000
+
+priv const XINPUT_STANDARD_BUTTON_MASK: u16 = 0xF3FF
+
+// ---------------------------------------------------------------------------
+// Device types, subtypes, and capability flags
+// ---------------------------------------------------------------------------
+
+pub const XINPUT_DEVTYPE_GAMEPAD: u8 = 0x01
+
+pub const XINPUT_DEVSUBTYPE_UNKNOWN: u8 = 0x00
+pub const XINPUT_DEVSUBTYPE_GAMEPAD: u8 = 0x01
+pub const XINPUT_DEVSUBTYPE_WHEEL: u8 = 0x02
+pub const XINPUT_DEVSUBTYPE_ARCADE_STICK: u8 = 0x03
+pub const XINPUT_DEVSUBTYPE_FLIGHT_STICK: u8 = 0x04
+pub const XINPUT_DEVSUBTYPE_DANCE_PAD: u8 = 0x05
+pub const XINPUT_DEVSUBTYPE_GUITAR: u8 = 0x06
+pub const XINPUT_DEVSUBTYPE_GUITAR_ALTERNATE: u8 = 0x07
+pub const XINPUT_DEVSUBTYPE_DRUM_KIT: u8 = 0x08
+pub const XINPUT_DEVSUBTYPE_GUITAR_BASS: u8 = 0x0B
+pub const XINPUT_DEVSUBTYPE_ARCADE_PAD: u8 = 0x13
+
+pub const XINPUT_CAPS_FFB_SUPPORTED: u16 = 0x0001
+pub const XINPUT_CAPS_WIRELESS: u16 = 0x0002
+pub const XINPUT_CAPS_VOICE_SUPPORTED: u16 = 0x0004
+pub const XINPUT_CAPS_PMD_SUPPORTED: u16 = 0x0008
+pub const XINPUT_CAPS_NO_NAVIGATION: u16 = 0x0010
+
+/// Query filter passed to `XInputGetCapabilities` to limit to gamepads.
+pub const XINPUT_FLAG_GAMEPAD: u32 = 0x0000_0001
+
+// ---------------------------------------------------------------------------
+// Battery constants (`BATTERY_*`)
+// ---------------------------------------------------------------------------
+
+pub const BATTERY_DEVTYPE_GAMEPAD: u8 = 0x00
+pub const BATTERY_DEVTYPE_HEADSET: u8 = 0x01
+
+pub const BATTERY_TYPE_DISCONNECTED: u8 = 0x00
+pub const BATTERY_TYPE_WIRED: u8 = 0x01
+pub const BATTERY_TYPE_ALKALINE: u8 = 0x02
+pub const BATTERY_TYPE_NIMH: u8 = 0x03
+pub const BATTERY_TYPE_UNKNOWN: u8 = 0xFF
+
+pub const BATTERY_LEVEL_EMPTY: u8 = 0x00
+pub const BATTERY_LEVEL_LOW: u8 = 0x01
+pub const BATTERY_LEVEL_MEDIUM: u8 = 0x02
+pub const BATTERY_LEVEL_FULL: u8 = 0x03
+
+// ---------------------------------------------------------------------------
+// Keystroke virtual-key codes (`VK_PAD_*`) and flags (`XINPUT_KEYSTROKE_*`)
+// ---------------------------------------------------------------------------
+
+pub const VK_PAD_A: u16 = 0x5800
+pub const VK_PAD_B: u16 = 0x5801
+pub const VK_PAD_X: u16 = 0x5802
+pub const VK_PAD_Y: u16 = 0x5803
+pub const VK_PAD_RSHOULDER: u16 = 0x5804
+pub const VK_PAD_LSHOULDER: u16 = 0x5805
+pub const VK_PAD_LTRIGGER: u16 = 0x5806
+pub const VK_PAD_RTRIGGER: u16 = 0x5807
+
+pub const VK_PAD_DPAD_UP: u16 = 0x5810
+pub const VK_PAD_DPAD_DOWN: u16 = 0x5811
+pub const VK_PAD_DPAD_LEFT: u16 = 0x5812
+pub const VK_PAD_DPAD_RIGHT: u16 = 0x5813
+pub const VK_PAD_START: u16 = 0x5814
+pub const VK_PAD_BACK: u16 = 0x5815
+pub const VK_PAD_LTHUMB_PRESS: u16 = 0x5816
+pub const VK_PAD_RTHUMB_PRESS: u16 = 0x5817
+
+pub const VK_PAD_LTHUMB_UP: u16 = 0x5820
+pub const VK_PAD_LTHUMB_DOWN: u16 = 0x5821
+pub const VK_PAD_LTHUMB_RIGHT: u16 = 0x5822
+pub const VK_PAD_LTHUMB_LEFT: u16 = 0x5823
+pub const VK_PAD_LTHUMB_UPLEFT: u16 = 0x5824
+pub const VK_PAD_LTHUMB_UPRIGHT: u16 = 0x5825
+pub const VK_PAD_LTHUMB_DOWNRIGHT: u16 = 0x5826
+pub const VK_PAD_LTHUMB_DOWNLEFT: u16 = 0x5827
+
+pub const VK_PAD_RTHUMB_UP: u16 = 0x5830
+pub const VK_PAD_RTHUMB_DOWN: u16 = 0x5831
+pub const VK_PAD_RTHUMB_RIGHT: u16 = 0x5832
+pub const VK_PAD_RTHUMB_LEFT: u16 = 0x5833
+pub const VK_PAD_RTHUMB_UPLEFT: u16 = 0x5834
+pub const VK_PAD_RTHUMB_UPRIGHT: u16 = 0x5835
+pub const VK_PAD_RTHUMB_DOWNRIGHT: u16 = 0x5836
+pub const VK_PAD_RTHUMB_DOWNLEFT: u16 = 0x5837
+
+pub const XINPUT_KEYSTROKE_KEYDOWN: u16 = 0x0001
+pub const XINPUT_KEYSTROKE_KEYUP: u16 = 0x0002
+pub const XINPUT_KEYSTROKE_REPEAT: u16 = 0x0004
+
+// ---------------------------------------------------------------------------
+// Value types & little-endian serialization
+// ---------------------------------------------------------------------------
+
+/// `XINPUT_GAMEPAD` value (12 bytes on the wire).
+@derive(Copy, Default, Eq, Show)
+pub struct XInputGamepad {
+    pub buttons: u16 = 0
+    pub left_trigger: u8 = 0
+    pub right_trigger: u8 = 0
+    pub thumb_lx: i16 = 0
+    pub thumb_ly: i16 = 0
+    pub thumb_rx: i16 = 0
+    pub thumb_ry: i16 = 0
+}
+
+/// Return a neutral (all-zero) `XInputGamepad`.
+pub fn XInputGamepad.zero() -> XInputGamepad {
+    XInputGamepad {
+        buttons: 0
+        left_trigger: 0
+        right_trigger: 0
+        thumb_lx: 0
+        thumb_ly: 0
+        thumb_rx: 0
+        thumb_ry: 0
+    }
+}
+
+/// Return the standard capability resolution mask for a full gamepad.
+pub fn XInputGamepad.full_capabilities() -> XInputGamepad {
+    XInputGamepad {
+        buttons: XINPUT_STANDARD_BUTTON_MASK
+        left_trigger: 0xFF
+        right_trigger: 0xFF
+        thumb_lx: std.i16.MAX
+        thumb_ly: std.i16.MAX
+        thumb_rx: std.i16.MAX
+        thumb_ry: std.i16.MAX
+    }
+}
+
+priv fn i16_to_u16_bits(v: i16) -> u16 {
+    (v.to_i32().cast_unsigned() & 0xFFFF).to_u16()
+}
+
+priv fn write_gamepad_into(mut buf: [u8], off: u64, pad: XInputGamepad) {
+    std.bytes.store_u16_le_slice(mut buf, off + XINPUT_GAMEPAD_OFF_BUTTONS, pad.buttons)
+    buf[off + XINPUT_GAMEPAD_OFF_LEFT_TRIGGER] = pad.left_trigger
+    buf[off + XINPUT_GAMEPAD_OFF_RIGHT_TRIGGER] = pad.right_trigger
+    std.bytes.store_u16_le_slice(mut buf, off + XINPUT_GAMEPAD_OFF_THUMB_LX, i16_to_u16_bits(pad.thumb_lx))
+    std.bytes.store_u16_le_slice(mut buf, off + XINPUT_GAMEPAD_OFF_THUMB_LY, i16_to_u16_bits(pad.thumb_ly))
+    std.bytes.store_u16_le_slice(mut buf, off + XINPUT_GAMEPAD_OFF_THUMB_RX, i16_to_u16_bits(pad.thumb_rx))
+    std.bytes.store_u16_le_slice(mut buf, off + XINPUT_GAMEPAD_OFF_THUMB_RY, i16_to_u16_bits(pad.thumb_ry))
+}
+
+/// `XINPUT_VIBRATION` value (4 bytes on the wire).
+@derive(Copy, Default, Eq, Show)
+pub struct XInputVibration {
+    pub left: u16 = 0
+    pub right: u16 = 0
+}
+
+/// Return a zero-motor-speed `XInputVibration`.
+pub fn XInputVibration.zero() -> XInputVibration {
+    XInputVibration { left: 0, right: 0 }
+}
+
+/// `XINPUT_BATTERY_INFORMATION` value (2 bytes on the wire).
+@derive(Copy, Default, Eq, Show)
+pub struct XInputBatteryInfo {
+    pub battery_type: u8 = BATTERY_TYPE_DISCONNECTED
+    pub battery_level: u8 = BATTERY_LEVEL_EMPTY
+}
+
+/// Return the default disconnected battery reading.
+pub fn XInputBatteryInfo.disconnected() -> XInputBatteryInfo {
+    XInputBatteryInfo {
+        battery_type: BATTERY_TYPE_DISCONNECTED
+        battery_level: BATTERY_LEVEL_EMPTY
+    }
+}
+
+/// `XINPUT_KEYSTROKE` value (8 bytes on the wire).
+@derive(Copy, Default, Eq, Show)
+pub struct XInputKeystroke {
+    pub virtual_key: u16 = 0
+    pub unicode: u16 = 0
+    pub flags: u16 = 0
+    pub user_index: u8 = 0
+    pub hid_code: u8 = 0
+}
+
+// ---------------------------------------------------------------------------
+// Owned per-slot & aggregate XInput state
+// ---------------------------------------------------------------------------
+
+priv struct ControllerSlot {
+    connected: bool
+    dev_type: u8
+    subtype: u8
+    caps_flags: u16
+    packet_number: u32
+    gamepad: XInputGamepad
+    vibration: XInputVibration
+    gamepad_battery: XInputBatteryInfo
+    headset_battery: XInputBatteryInfo
+    render_audio_id: str
+    capture_audio_id: str
+}
+
+priv fn ControllerSlot.empty() -> ControllerSlot {
+    ControllerSlot {
+        connected: false
+        dev_type: XINPUT_DEVTYPE_GAMEPAD
+        subtype: XINPUT_DEVSUBTYPE_GAMEPAD
+        caps_flags: XINPUT_CAPS_FFB_SUPPORTED
+        packet_number: 0
+        gamepad: XInputGamepad.zero()
+        vibration: XInputVibration.zero()
+        gamepad_battery: XInputBatteryInfo.disconnected()
+        headset_battery: XInputBatteryInfo.disconnected()
+        render_audio_id: ""
+        capture_audio_id: ""
+    }
+}
+
+/// Owned, global-free state for up to `XUSER_MAX_COUNT` (4) XInput controllers.
+pub struct XInputState {
+    priv enabled: bool
+    priv slots: Vec<ControllerSlot>
+    priv keystrokes: Vec<XInputKeystroke>
+}
+
+/// Create a new `XInputState` with reporting enabled and all 4 slots disconnected.
+pub fn XInputState.new() -> XInputState {
+    let slots: Vec<ControllerSlot> = Vec.with_capacity(XUSER_MAX_COUNT.to_u64())
+    for _ in 0..XUSER_MAX_COUNT {
+        slots.push(ControllerSlot.empty())
+    }
+    XInputState {
+        enabled: true
+        slots
+        keystrokes: Vec.new()
+    }
+}
+
+@overflow(wrap)
+priv fn bump_packet(cur: u32) -> u32 {
+    cur + 1
+}
+
+/// Return `true` iff XInput reporting is currently enabled (`XInputEnable`).
+pub fn XInputState.is_enabled(state: XInputState) -> bool {
+    state.enabled
+}
+
+/// Return `true` iff `user_index` is in `0..4` and currently connected.
+pub fn XInputState.is_connected(state: XInputState, user_index: u32) -> bool {
+    if user_index >= XUSER_MAX_COUNT {
+        return false
+    }
+    state.slots[user_index.to_u64()].connected
+}
+
+/// Connect a standard gamepad in slot `user_index` (`0..4`).
+/// Returns `false` if `user_index >= 4`.
+pub fn XInputState.connect(mut state: XInputState, user_index: u32) -> bool {
+    state.connect_with(
+        user_index,
+        XINPUT_DEVSUBTYPE_GAMEPAD,
+        XINPUT_CAPS_FFB_SUPPORTED,
+        XInputBatteryInfo {
+            battery_type: BATTERY_TYPE_WIRED
+            battery_level: BATTERY_LEVEL_FULL
+        },
+    )
+}
+
+/// Connect a controller in slot `user_index` (`0..4`) with explicit subtype,
+/// capability flags, and initial gamepad battery status.
+pub fn XInputState.connect_with(
+    mut state: XInputState,
+    user_index: u32,
+    subtype: u8,
+    caps_flags: u16,
+    battery: XInputBatteryInfo,
+) -> bool {
+    if user_index >= XUSER_MAX_COUNT {
+        return false
+    }
+    let idx = user_index.to_u64()
+    state.slots[idx].connected = true
+    state.slots[idx].dev_type = XINPUT_DEVTYPE_GAMEPAD
+    state.slots[idx].subtype = subtype
+    state.slots[idx].caps_flags = caps_flags
+    state.slots[idx].gamepad = XInputGamepad.zero()
+    state.slots[idx].vibration = XInputVibration.zero()
+    state.slots[idx].gamepad_battery = battery
+    state.slots[idx].headset_battery = XInputBatteryInfo.disconnected()
+    state.slots[idx].packet_number = bump_packet(state.slots[idx].packet_number)
+    true
+}
+
+/// Disconnect slot `user_index` (`0..4`), clearing its gamepad, vibration,
+/// battery, audio IDs, and any queued keystrokes for that user.
+pub fn XInputState.disconnect(mut state: XInputState, user_index: u32) -> bool {
+    if user_index >= XUSER_MAX_COUNT {
+        return false
+    }
+    let idx = user_index.to_u64()
+    state.slots[idx].connected = false
+    state.slots[idx].gamepad = XInputGamepad.zero()
+    state.slots[idx].vibration = XInputVibration.zero()
+    state.slots[idx].gamepad_battery = XInputBatteryInfo.disconnected()
+    state.slots[idx].headset_battery = XInputBatteryInfo.disconnected()
+    state.slots[idx].render_audio_id = ""
+    state.slots[idx].capture_audio_id = ""
+    state.slots[idx].packet_number = bump_packet(state.slots[idx].packet_number)
+    let kept: Vec<XInputKeystroke> = Vec.with_capacity(state.keystrokes.len())
+    let target = (user_index & 0xFF).to_u8()
+    for ks in state.keystrokes.view_of() {
+        if ks.user_index != target {
+            kept.push(ks)
+        }
+    }
+    state.keystrokes = move kept
+    true
+}
+
+/// Update the gamepad state for slot `user_index` (`0..4`). Auto-increments the
+/// wrapping `packet_number` only when `gamepad` actually differs from the prior
+/// value. Returns `true` iff `gamepad` changed.
+pub fn XInputState.set_gamepad(
+    mut state: XInputState,
+    user_index: u32,
+    gamepad: XInputGamepad,
+) -> bool {
+    if user_index >= XUSER_MAX_COUNT {
+        return false
+    }
+    let idx = user_index.to_u64()
+    if state.slots[idx].gamepad == gamepad {
+        return false
+    }
+    state.slots[idx].gamepad = gamepad
+    state.slots[idx].packet_number = bump_packet(state.slots[idx].packet_number)
+    true
+}
+
+/// Return the current wrapping packet number for `user_index` (`0` if out of range).
+pub fn XInputState.packet_number(state: XInputState, user_index: u32) -> u32 {
+    if user_index >= XUSER_MAX_COUNT {
+        return 0
+    }
+    state.slots[user_index.to_u64()].packet_number
+}
+
+/// Return the active vibration speeds for `user_index`. Reports zero whenever
+/// `user_index` is invalid, disconnected, or XInput is disabled via `XInputEnable(0)`.
+pub fn XInputState.active_vibration(state: XInputState, user_index: u32) -> XInputVibration {
+    if user_index >= XUSER_MAX_COUNT || !state.enabled {
+        return XInputVibration.zero()
+    }
+    let idx = user_index.to_u64()
+    if !state.slots[idx].connected {
+        return XInputVibration.zero()
+    }
+    state.slots[idx].vibration
+}
+
+/// Return the last vibration speeds requested by the guest for `user_index`
+/// (even while XInput is temporarily disabled).
+pub fn XInputState.requested_vibration(state: XInputState, user_index: u32) -> XInputVibration {
+    if user_index >= XUSER_MAX_COUNT {
+        return XInputVibration.zero()
+    }
+    let idx = user_index.to_u64()
+    if !state.slots[idx].connected {
+        return XInputVibration.zero()
+    }
+    state.slots[idx].vibration
+}
+
+/// Set the reported battery type and level for `user_index` (`0..4`) and
+/// `dev_type` (`BATTERY_DEVTYPE_GAMEPAD` or `BATTERY_DEVTYPE_HEADSET`).
+pub fn XInputState.set_battery(
+    mut state: XInputState,
+    user_index: u32,
+    dev_type: u8,
+    battery_type: u8,
+    battery_level: u8,
+) -> bool {
+    if user_index >= XUSER_MAX_COUNT {
+        return false
+    }
+    let idx = user_index.to_u64()
+    let info = XInputBatteryInfo { battery_type, battery_level }
+    if dev_type == BATTERY_DEVTYPE_GAMEPAD {
+        state.slots[idx].gamepad_battery = info
+        return true
+    }
+    if dev_type == BATTERY_DEVTYPE_HEADSET {
+        state.slots[idx].headset_battery = info
+        return true
+    }
+    false
+}
+
+/// Configure optional Core Audio endpoint device IDs returned by
+/// `XInputGetAudioDeviceIds` for `user_index` (`0..4`).
+pub fn XInputState.set_audio_device_ids(
+    mut state: XInputState,
+    user_index: u32,
+    render_id: str,
+    capture_id: str,
+) -> bool {
+    if user_index >= XUSER_MAX_COUNT {
+        return false
+    }
+    let idx = user_index.to_u64()
+    state.slots[idx].render_audio_id = render_id.clone()
+    state.slots[idx].capture_audio_id = capture_id.clone()
+    true
+}
+
+/// Enqueue a keystroke into the bounded FIFO queue (`MAX_KEYSTROKE_QUEUE`).
+/// Returns `false` if `ks.user_index >= 4` or the queue is already full.
+pub fn XInputState.enqueue_keystroke(mut state: XInputState, ks: XInputKeystroke) -> bool {
+    if ks.user_index.to_u32() >= XUSER_MAX_COUNT {
+        return false
+    }
+    if state.keystrokes.len() >= MAX_KEYSTROKE_QUEUE {
+        return false
+    }
+    state.keystrokes.push(ks)
+    true
+}
+
+/// Return the number of currently queued keystrokes across all slots.
+pub fn XInputState.queued_keystroke_count(state: XInputState) -> u64 {
+    state.keystrokes.len()
+}
+
+// ---------------------------------------------------------------------------
+// Win32 XInput 1.4 export implementations
+// ---------------------------------------------------------------------------
+
+priv fn get_state_impl(
+    state: XInputState,
+    user_index: u32,
+    out_va: u64,
+    preserve_guide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if user_index >= XUSER_MAX_COUNT {
+        return ERROR_DEVICE_NOT_CONNECTED
+    }
+    if out_va == 0 || !checked_va_span(out_va, XINPUT_STATE_SIZE) {
+        return ERROR_BAD_ARGUMENTS
+    }
+    let idx = user_index.to_u64()
+    if !state.slots[idx].connected {
+        return ERROR_DEVICE_NOT_CONNECTED
+    }
+    let pad = if state.enabled {
+        let raw = state.slots[idx].gamepad
+        if preserve_guide {
+            raw
+        } else {
+            XInputGamepad {
+                buttons: raw.buttons & (0xFFFF ^ XINPUT_GAMEPAD_GUIDE)
+                left_trigger: raw.left_trigger
+                right_trigger: raw.right_trigger
+                thumb_lx: raw.thumb_lx
+                thumb_ly: raw.thumb_ly
+                thumb_rx: raw.thumb_rx
+                thumb_ry: raw.thumb_ry
+            }
+        }
+    } else {
+        XInputGamepad.zero()
+    }
+    let buf: [u8; 16] = [0; 16]
+    std.bytes.store_u32_le_slice(mut buf, XINPUT_STATE_OFF_PACKET_NUMBER, state.slots[idx].packet_number)
+    write_gamepad_into(mut buf, XINPUT_STATE_OFF_GAMEPAD, pad)
+    if !guest_write_exact(out_va, buf) {
+        return ERROR_BAD_ARGUMENTS
+    }
+    ERROR_SUCCESS
+}
+
+/// `XInputGetState`: write `XINPUT_STATE` (16 bytes) to `out_va`, masking out
+/// `XINPUT_GAMEPAD_GUIDE` (`0x0400`) per the public XInput specification.
+pub fn xinput_get_state(
+    state: XInputState,
+    user_index: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    get_state_impl(state, user_index, out_va, false)
+}
+
+/// `XInputGetStateEx` (ordinal 100): write `XINPUT_STATE` (16 bytes) to `out_va`,
+/// preserving `XINPUT_GAMEPAD_GUIDE` (`0x0400`).
+pub fn xinput_get_state_ex(
+    state: XInputState,
+    user_index: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    get_state_impl(state, user_index, out_va, true)
+}
+
+/// `XInputSetState`: read `XINPUT_VIBRATION` (4 bytes) from `in_va` and update
+/// the slot's requested motor speeds. While XInput is disabled, the requested
+/// speeds are stored and restored on `XInputEnable(1)`, while `active_vibration`
+/// reports zero.
+pub fn xinput_set_state(
+    mut state: XInputState,
+    user_index: u32,
+    in_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if user_index >= XUSER_MAX_COUNT {
+        return ERROR_DEVICE_NOT_CONNECTED
+    }
+    if in_va == 0 || !checked_va_span(in_va, XINPUT_VIBRATION_SIZE) {
+        return ERROR_BAD_ARGUMENTS
+    }
+    let idx = user_index.to_u64()
+    if !state.slots[idx].connected {
+        return ERROR_DEVICE_NOT_CONNECTED
+    }
+    let buf: [u8; 4] = [0; 4]
+    if !guest_read_exact(in_va, mut buf) {
+        return ERROR_BAD_ARGUMENTS
+    }
+    let left = std.bytes.load_u16_le(buf, XINPUT_VIBRATION_OFF_LEFT_MOTOR)
+    let right = std.bytes.load_u16_le(buf, XINPUT_VIBRATION_OFF_RIGHT_MOTOR)
+    state.slots[idx].vibration = XInputVibration { left, right }
+    ERROR_SUCCESS
+}
+
+/// `XInputGetCapabilities`: write `XINPUT_CAPABILITIES` (20 bytes) to `out_va`.
+/// Per Microsoft Learn, `flags` must be `0` or `XINPUT_FLAG_GAMEPAD` (`1`).
+pub fn xinput_get_capabilities(
+    state: XInputState,
+    user_index: u32,
+    flags: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if user_index >= XUSER_MAX_COUNT {
+        return ERROR_DEVICE_NOT_CONNECTED
+    }
+    if (flags != 0 && flags != XINPUT_FLAG_GAMEPAD)
+        || out_va == 0
+        || !checked_va_span(out_va, XINPUT_CAPABILITIES_SIZE)
+    {
+        return ERROR_BAD_ARGUMENTS
+    }
+    let idx = user_index.to_u64()
+    if !state.slots[idx].connected {
+        return ERROR_DEVICE_NOT_CONNECTED
+    }
+    if flags == XINPUT_FLAG_GAMEPAD && state.slots[idx].dev_type != XINPUT_DEVTYPE_GAMEPAD {
+        return ERROR_DEVICE_NOT_CONNECTED
+    }
+    let has_ffb = (state.slots[idx].caps_flags & XINPUT_CAPS_FFB_SUPPORTED) != 0
+    let vib_cap: u16 = if has_ffb { 0xFF00 } else { 0 }
+    let buf: [u8; 20] = [0; 20]
+    buf[XINPUT_CAPABILITIES_OFF_TYPE] = state.slots[idx].dev_type
+    buf[XINPUT_CAPABILITIES_OFF_SUBTYPE] = state.slots[idx].subtype
+    std.bytes.store_u16_le_slice(mut buf, XINPUT_CAPABILITIES_OFF_FLAGS, state.slots[idx].caps_flags)
+    write_gamepad_into(mut buf, XINPUT_CAPABILITIES_OFF_GAMEPAD, XInputGamepad.full_capabilities())
+    std.bytes.store_u16_le_slice(mut buf, XINPUT_CAPABILITIES_OFF_VIBRATION + XINPUT_VIBRATION_OFF_LEFT_MOTOR, vib_cap)
+    std.bytes.store_u16_le_slice(mut buf, XINPUT_CAPABILITIES_OFF_VIBRATION + XINPUT_VIBRATION_OFF_RIGHT_MOTOR, vib_cap)
+    if !guest_write_exact(out_va, buf) {
+        return ERROR_BAD_ARGUMENTS
+    }
+    ERROR_SUCCESS
+}
+
+/// `XInputEnable`: enable (`enable != 0`) or disable (`enable == 0`) XInput
+/// reporting. When disabled, `XInputGetState`/`Ex` report zeroed gamepads and
+/// `active_vibration` reports zero; re-enabling restores live state and vibration.
+/// Connected slots receive a wrapping `packet_number` bump on actual transitions.
+pub fn xinput_enable(mut state: XInputState, enable: bool) {
+    if state.enabled == enable {
+        return
+    }
+    state.enabled = enable
+    for i in 0..XUSER_MAX_COUNT.to_u64() {
+        if state.slots[i].connected {
+            state.slots[i].packet_number = bump_packet(state.slots[i].packet_number)
+        }
+    }
+}
+
+/// `XInputGetBatteryInformation`: write `XINPUT_BATTERY_INFORMATION` (2 bytes)
+/// for `dev_type` (`BATTERY_DEVTYPE_GAMEPAD` or `BATTERY_DEVTYPE_HEADSET`).
+pub fn xinput_get_battery_information(
+    state: XInputState,
+    user_index: u32,
+    dev_type: u8,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if user_index >= XUSER_MAX_COUNT {
+        return ERROR_DEVICE_NOT_CONNECTED
+    }
+    if (dev_type != BATTERY_DEVTYPE_GAMEPAD && dev_type != BATTERY_DEVTYPE_HEADSET)
+        || out_va == 0
+        || !checked_va_span(out_va, XINPUT_BATTERY_INFORMATION_SIZE)
+    {
+        return ERROR_BAD_ARGUMENTS
+    }
+    let idx = user_index.to_u64()
+    if !state.slots[idx].connected {
+        return ERROR_DEVICE_NOT_CONNECTED
+    }
+    let info = if dev_type == BATTERY_DEVTYPE_GAMEPAD {
+        state.slots[idx].gamepad_battery
+    } else {
+        state.slots[idx].headset_battery
+    }
+    let buf: [u8; 2] = [0; 2]
+    buf[XINPUT_BATTERY_OFF_TYPE] = info.battery_type
+    buf[XINPUT_BATTERY_OFF_LEVEL] = info.battery_level
+    if !guest_write_exact(out_va, buf) {
+        return ERROR_BAD_ARGUMENTS
+    }
+    ERROR_SUCCESS
+}
+
+/// `XInputGetKeystroke`: dequeue the oldest matching `XINPUT_KEYSTROKE` (8 bytes)
+/// for `user_index` (`0..4` or `XUSER_INDEX_ANY = 0xFF`).
+pub fn xinput_get_keystroke(
+    mut state: XInputState,
+    user_index: u32,
+    _reserved: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let is_any = user_index == XUSER_INDEX_ANY
+    if !is_any && user_index >= XUSER_MAX_COUNT {
+        return ERROR_DEVICE_NOT_CONNECTED
+    }
+    if out_va == 0 || !checked_va_span(out_va, XINPUT_KEYSTROKE_SIZE) {
+        return ERROR_BAD_ARGUMENTS
+    }
+    if !is_any && !state.slots[user_index.to_u64()].connected {
+        return ERROR_DEVICE_NOT_CONNECTED
+    }
+    if !state.enabled {
+        return ERROR_EMPTY
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0..state.keystrokes.len() {
+        let ks = state.keystrokes[i]
+        let slot_ok = state.slots[ks.user_index.to_u64()].connected
+        if slot_ok && (is_any || ks.user_index.to_u32() == user_index) {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = found_idx else {
+        return ERROR_EMPTY
+    }
+    let ks = state.keystrokes[pos]
+    let buf: [u8; 8] = [0; 8]
+    std.bytes.store_u16_le_slice(mut buf, XINPUT_KEYSTROKE_OFF_VIRTUAL_KEY, ks.virtual_key)
+    std.bytes.store_u16_le_slice(mut buf, XINPUT_KEYSTROKE_OFF_UNICODE, ks.unicode)
+    std.bytes.store_u16_le_slice(mut buf, XINPUT_KEYSTROKE_OFF_FLAGS, ks.flags)
+    buf[XINPUT_KEYSTROKE_OFF_USER_INDEX] = ks.user_index
+    buf[XINPUT_KEYSTROKE_OFF_HID_CODE] = ks.hid_code
+    if !guest_write_exact(out_va, buf) {
+        return ERROR_BAD_ARGUMENTS
+    }
+    let remaining: Vec<XInputKeystroke> = Vec.with_capacity(state.keystrokes.len() - 1)
+    for i in 0..state.keystrokes.len() {
+        if i != pos {
+            remaining.push(state.keystrokes[i])
+        }
+    }
+    state.keystrokes = move remaining
+    ERROR_SUCCESS
+}
+
+/// `XInputGetDSoundAudioDeviceGuids`: write `GUID_NULL` (16 zero bytes each)
+/// into `render_guid_va` and `capture_guid_va` for a connected slot.
+pub fn xinput_get_dsound_audio_device_guids(
+    state: XInputState,
+    user_index: u32,
+    render_guid_va: u64,
+    capture_guid_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if user_index >= XUSER_MAX_COUNT {
+        return ERROR_DEVICE_NOT_CONNECTED
+    }
+    if render_guid_va == 0
+        || capture_guid_va == 0
+        || !checked_va_span(render_guid_va, 16)
+        || !checked_va_span(capture_guid_va, 16)
+    {
+        return ERROR_BAD_ARGUMENTS
+    }
+    if !state.slots[user_index.to_u64()].connected {
+        return ERROR_DEVICE_NOT_CONNECTED
+    }
+    let nil = port_bytes.Guid.nil().to_le_bytes()
+    if !guest_write_exact(render_guid_va, nil) || !guest_write_exact(capture_guid_va, nil) {
+        return ERROR_BAD_ARGUMENTS
+    }
+    ERROR_SUCCESS
+}
+
+@derive(Copy, Eq, Show)
+priv enum AudioSlotCheck {
+    Skip
+    QueryOnly { required: u32 }
+    Fits { cap: u64, required: u32 }
+    TooSmall { required: u32 }
+    Invalid
+}
+
+priv fn check_audio_id_slot(
+    buf_va: u64,
+    count_va: u64,
+    text: str,
+) -> AudioSlotCheck needs { port_guest_mem.GuestMemSys } {
+    if buf_va == 0 && count_va == 0 {
+        return .Skip
+    }
+    if count_va == 0 || !checked_va_span(count_va, 4) {
+        return .Invalid
+    }
+    let .Some(req_u64) = utf16le_z_unit_len(text) else { return .Invalid }
+    if req_u64 > std.u32.MAX.to_u64() {
+        return .Invalid
+    }
+    let required = low_u32(req_u64)
+    if buf_va == 0 {
+        return .QueryOnly { required }
+    }
+    let .Some(cap_u32) = guest_read_u32(count_va) else { return .Invalid }
+    let cap = cap_u32.to_u64()
+    let .Some(cap_bytes) = (try port_bytes.checked_mul_u64(cap, 2)).ok() else { return .Invalid }
+    if !checked_va_span(buf_va, cap_bytes) {
+        return .Invalid
+    }
+    if cap < req_u64 {
+        return .TooSmall { required }
+    }
+    .Fits { cap, required }
+}
+
+/// `XInputGetAudioDeviceIds`: retrieve optional UTF-16LE NUL-terminated Core
+/// Audio render/capture device ID strings for a connected controller.
+///
+/// When no headset IDs are configured, writes `L""` (`0x0000`, `count = 1`) if
+/// the caller supplies capacity `>= 1` `WCHAR`. If either supplied buffer is too
+/// small, updates the corresponding `*count` pointer(s) with the required
+/// `WCHAR` count (including NUL) and returns `ERROR_INSUFFICIENT_BUFFER`.
+/// Passing a non-null string buffer with a null count pointer returns
+/// `ERROR_BAD_ARGUMENTS`. Passing `buf == 0` with `count != 0` reports the
+/// required count in `*count`.
+pub fn xinput_get_audio_device_ids(
+    state: XInputState,
+    user_index: u32,
+    render_buf_va: u64,
+    render_count_va: u64,
+    capture_buf_va: u64,
+    capture_count_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if user_index >= XUSER_MAX_COUNT {
+        return ERROR_DEVICE_NOT_CONNECTED
+    }
+    if (render_buf_va != 0 && render_count_va == 0)
+        || (capture_buf_va != 0 && capture_count_va == 0)
+    {
+        return ERROR_BAD_ARGUMENTS
+    }
+    let idx = user_index.to_u64()
+    if !state.slots[idx].connected {
+        return ERROR_DEVICE_NOT_CONNECTED
+    }
+    let render_id = state.slots[idx].render_audio_id.clone()
+    let capture_id = state.slots[idx].capture_audio_id.clone()
+    let r_check = check_audio_id_slot(render_buf_va, render_count_va, render_id)
+    let c_check = check_audio_id_slot(capture_buf_va, capture_count_va, capture_id)
+    if r_check is .Invalid || c_check is .Invalid {
+        return ERROR_BAD_ARGUMENTS
+    }
+    let too_small = false
+    match r_check {
+        .TooSmall { required } => {
+            let _ = guest_write_u32(render_count_va, required)
+            too_small = true
+        }
+        .QueryOnly { required } => {
+            let _ = guest_write_u32(render_count_va, required)
+        }
+        .Fits { .. } | .Skip | .Invalid => {}
+    }
+    match c_check {
+        .TooSmall { required } => {
+            let _ = guest_write_u32(capture_count_va, required)
+            too_small = true
+        }
+        .QueryOnly { required } => {
+            let _ = guest_write_u32(capture_count_va, required)
+        }
+        .Fits { .. } | .Skip | .Invalid => {}
+    }
+    if too_small {
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    if r_check is .Fits { cap, required } {
+        match guest_write_utf16le_z_units(render_buf_va, cap, render_id) {
+            .Written { .. } => {
+                if !guest_write_u32(render_count_va, required) {
+                    return ERROR_BAD_ARGUMENTS
+                }
+            }
+            .InsufficientBuffer { .. } => return ERROR_INSUFFICIENT_BUFFER
+            .InvalidBuffer => return ERROR_BAD_ARGUMENTS
+        }
+    }
+    if c_check is .Fits { cap, required } {
+        match guest_write_utf16le_z_units(capture_buf_va, cap, capture_id) {
+            .Written { .. } => {
+                if !guest_write_u32(capture_count_va, required) {
+                    return ERROR_BAD_ARGUMENTS
+                }
+            }
+            .InsufficientBuffer { .. } => return ERROR_INSUFFICIENT_BUFFER
+            .InvalidBuffer => return ERROR_BAD_ARGUMENTS
+        }
+    }
+    ERROR_SUCCESS
+}

@@ -1,0 +1,359 @@
+/// Clean-room MIT/Apache-2.0 shared primitives for `win32_input`:
+/// - `ABI_VERSION` and owned, global-free `InputState` (`XInputState` + `HidState`)
+/// - Optional pluggable `InputBackend` service for host controller polling/haptics
+/// - Win32 error code constants (`winerror.h`)
+/// - Overflow-checked, unaligned-safe (`align 1`) guest-memory read/write and
+///   UTF-16LE NUL-terminated string helpers backed by `port_guest_mem`
+///
+/// Zero process globals and zero new TLS slots are allocated; Win32 `LastError`
+/// delegates directly to `win32_rt_base.tls_set_last_error` (fast TLS slot `3`).
+namespace win32_input
+
+/// Package contract version for `win32_input`.
+pub const ABI_VERSION: u32 = 1
+
+// ---------------------------------------------------------------------------
+// Win32 boolean and error constants (`winerror.h` / `minwindef.h`)
+// ---------------------------------------------------------------------------
+
+/// Win32 `FALSE` (`0`).
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+/// Win32 `TRUE` (`1`).
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+
+/// Operation completed successfully (`ERROR_SUCCESS`).
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+/// The handle is invalid (`ERROR_INVALID_HANDLE`).
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+/// A device attached to the system is not functioning (`ERROR_GEN_FAILURE`).
+pub const ERROR_GEN_FAILURE: u32 = win32_abi_core.ERROR_GEN_FAILURE
+/// The parameter is incorrect (`ERROR_INVALID_PARAMETER`).
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+/// The data area passed to a system call is too small (`ERROR_INSUFFICIENT_BUFFER`).
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+/// One or more arguments are not correct (`ERROR_BAD_ARGUMENTS`).
+pub const ERROR_BAD_ARGUMENTS: u32 = win32_abi_core.ERROR_BAD_ARGUMENTS
+/// The device is not connected (`ERROR_DEVICE_NOT_CONNECTED`).
+pub const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167
+/// Element not found (`ERROR_NOT_FOUND`).
+pub const ERROR_NOT_FOUND: u32 = win32_abi_core.ERROR_NOT_FOUND
+/// The supplied user buffer is not valid for the requested operation (`ERROR_INVALID_USER_BUFFER`).
+pub const ERROR_INVALID_USER_BUFFER: u32 = 1784
+/// The library, drive, or media pool is empty / no keystroke queued (`ERROR_EMPTY`).
+pub const ERROR_EMPTY: u32 = 4306
+
+// ---------------------------------------------------------------------------
+// Combined owned state & optional pluggable backend service
+// ---------------------------------------------------------------------------
+
+/// Owned, global-free aggregate combining XInput controller state and virtual
+/// HID device/preparsed-data state for one guest runtime instance.
+pub struct InputState {
+    pub xinput: XInputState
+    pub hid: HidState
+}
+
+/// Create an empty `InputState` with all XInput slots disconnected (enabled)
+/// and no registered HID devices.
+pub fn InputState.new() -> InputState {
+    InputState {
+        xinput: XInputState.new()
+        hid: HidState.new()
+    }
+}
+
+/// Reset both `xinput` and `hid` subsystems to their initial empty state.
+pub fn InputState.reset(mut state: InputState) {
+    state.xinput = XInputState.new()
+    state.hid = HidState.new()
+}
+
+/// Optional host-supplied backend service for polling physical XInput controller
+/// snapshots and forwarding effective rumble motor speeds (e.g. from a macOS
+/// `GameController` shim in `port-runner`).
+///
+/// Kept separate from Win32 export signatures so callers driving `InputState`
+/// snapshots directly do not need to `provide` a backend service.
+pub service InputBackend {
+    /// Poll the current gamepad state for `user_index` (`0..4`).
+    /// Returning `.None` indicates the slot is disconnected.
+    fn poll_xinput_slot(user_index: u32) -> Option<XInputGamepad>
+    /// Apply the effective vibration state (already zeroed when XInput is
+    /// disabled) to `user_index` (`0..4`).
+    fn apply_xinput_vibration(user_index: u32, vibration: XInputVibration)
+}
+
+/// Synchronize all `XUSER_MAX_COUNT` slots in `state` from `InputBackend` and
+/// push each connected slot's effective vibration back to `InputBackend`.
+pub fn sync_xinput_backend(mut state: XInputState) needs { InputBackend } {
+    for i in 0..XUSER_MAX_COUNT {
+        match InputBackend.poll_xinput_slot(i) {
+            .Some(pad) => {
+                if !state.is_connected(i) {
+                    let _ = state.connect(i)
+                }
+                let _ = state.set_gamepad(i, pad)
+                InputBackend.apply_xinput_vibration(i, state.active_vibration(i))
+            }
+            .None => {
+                if state.is_connected(i) {
+                    let _ = state.disconnect(i)
+                    InputBackend.apply_xinput_vibration(i, XInputVibration.zero())
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scalar, TLS LastError, and ASCII helpers
+// ---------------------------------------------------------------------------
+
+/// Truncate a `u64` to its low 32 bits (Win64 ABI `DWORD` / `UINT` / `ULONG`).
+pub fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFF).to_u32()
+}
+
+/// Truncate a `u64` to its low 16 bits (Win64 ABI `WORD` / `USHORT` / `USAGE`).
+pub fn low_u16(v: u64) -> u16 {
+    (v & 0xFFFF).to_u16()
+}
+
+/// Truncate a `u64` to its low 8 bits (Win64 ABI `BYTE` / `BOOLEAN`).
+pub fn low_u8(v: u64) -> u8 {
+    (v & 0xFF).to_u8()
+}
+
+/// Convert a `bool` to a zero-extended Win64 `BOOLEAN` / `BOOL` return (`0` or `1`).
+pub fn bool_to_rax(ok: bool) -> u64 {
+    if ok { WIN32_TRUE.cast_unsigned().to_u64() } else { 0 }
+}
+
+/// Store a Win32 error code into `win32_rt_base`'s `TLS_SLOT_LAST_ERROR` (slot `3`).
+pub fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+/// Read the calling thread's Win32 error code from `TLS_SLOT_LAST_ERROR` (slot `3`).
+pub fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+/// Lowercase ASCII bytes (`'A'..'Z'` -> `'a'..'z'`) while keeping non-ASCII
+/// UTF-8 bytes intact (never slices `str` by byte offset).
+pub fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        out.push_byte(std.text.ascii_lower(s.byte(i)))
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checked, unaligned-safe (`align 1`) guest-memory helpers
+// ---------------------------------------------------------------------------
+
+/// Return `true` iff `[base, base + len)` is non-null (when `len > 0`) and
+/// `base + len` does not overflow `u64`.
+pub fn checked_va_span(base: u64, len: u64) -> bool {
+    if len == 0 {
+        return true
+    }
+    if base == 0 {
+        return false
+    }
+    let res = try port_bytes.checked_add_u64(base, len)
+    res.is_ok()
+}
+
+/// Read `dst.len()` bytes from unaligned guest VA `va` via `port_guest_mem`.
+/// Returns `false` if `va == 0` (when `dst.len() > 0`) or `va + dst.len()` overflows `u64`.
+pub fn guest_read_exact(va: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if dst.len() == 0 {
+        return true
+    }
+    if !checked_va_span(va, dst.len()) {
+        return false
+    }
+    let res = try port_guest_mem.read_into(va, mut dst)
+    res.is_ok()
+}
+
+/// Write `src` to unaligned guest VA `va` via `port_guest_mem`.
+/// Returns `false` if `va == 0` (when `src.len() > 0`) or `va + src.len()` overflows `u64`.
+pub fn guest_write_exact(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if src.len() == 0 {
+        return true
+    }
+    if !checked_va_span(va, src.len()) {
+        return false
+    }
+    let res = try port_guest_mem.write_from(va, src)
+    res.is_ok()
+}
+
+/// Zero `len` bytes starting at unaligned guest VA `va`.
+/// Returns `false` if `va == 0` (when `len > 0`) or `va + len` overflows `u64`.
+pub fn guest_write_zeroes(va: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0 {
+        return true
+    }
+    if !checked_va_span(va, len) {
+        return false
+    }
+    let res = try port_guest_mem.zero(va, len)
+    res.is_ok()
+}
+
+/// Read a `u8` from unaligned guest VA `va`.
+pub fn guest_read_u8(va: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 1) {
+        return .None
+    }
+    let buf: [u8; 1] = [0; 1]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    .Some(buf[0])
+}
+
+/// Read a little-endian `u16` from unaligned guest VA `va`.
+pub fn guest_read_u16(va: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 2) {
+        return .None
+    }
+    let buf: [u8; 2] = [0; 2]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    .Some(std.bytes.load_u16_le(buf, 0))
+}
+
+/// Read a little-endian `u32` from unaligned guest VA `va`.
+pub fn guest_read_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 4) {
+        return .None
+    }
+    let buf: [u8; 4] = [0; 4]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    .Some(std.bytes.load_u32_le(buf, 0))
+}
+
+/// Read a little-endian `u64` from unaligned guest VA `va`.
+pub fn guest_read_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 8) {
+        return .None
+    }
+    let buf: [u8; 8] = [0; 8]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    .Some(std.bytes.load_u64_le(buf, 0))
+}
+
+/// Write a `u8` to unaligned guest VA `va`.
+pub fn guest_write_u8(va: u64, value: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 1] = [value]
+    guest_write_exact(va, buf)
+}
+
+/// Write a little-endian `u16` to unaligned guest VA `va`.
+pub fn guest_write_u16(va: u64, value: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 2] = [0; 2]
+    std.bytes.store_u16_le_slice(mut buf, 0, value)
+    guest_write_exact(va, buf)
+}
+
+/// Write a little-endian `u32` to unaligned guest VA `va`.
+pub fn guest_write_u32(va: u64, value: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 4] = [0; 4]
+    std.bytes.store_u32_le_slice(mut buf, 0, value)
+    guest_write_exact(va, buf)
+}
+
+/// Write a little-endian `u64` to unaligned guest VA `va`.
+pub fn guest_write_u64(va: u64, value: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut buf, 0, value)
+    guest_write_exact(va, buf)
+}
+
+// ---------------------------------------------------------------------------
+// Checked UTF-16LE guest-memory writing helpers
+// ---------------------------------------------------------------------------
+
+/// Outcome of writing a NUL-terminated UTF-16LE string to guest memory.
+@derive(Copy, Eq, Show)
+pub enum Utf16WriteOutcome {
+    /// Wrote `required_units` UTF-16 code units (including the trailing `0x0000` NUL).
+    Written { pub required_units: u64 }
+    /// Caller's buffer was smaller than `required_units` (including NUL); nothing written.
+    InsufficientBuffer { pub required_units: u64 }
+    /// Destination pointer was null with non-zero capacity or `va + len` overflowed `u64`.
+    InvalidBuffer
+}
+
+/// Compute the exact number of UTF-16 code units needed for `text` plus trailing NUL.
+pub fn utf16le_z_unit_len(text: str) -> Option<u64> {
+    let units = win32_rt_base.utf16_code_unit_len(text)
+    (try port_bytes.checked_add_u64(units, 1)).ok()
+}
+
+/// Write `text` as NUL-terminated UTF-16LE to unaligned guest VA `va`, where
+/// `cap_units` is the buffer capacity in 16-bit `WCHAR` code units.
+///
+/// Validates both `va + cap_units * 2` (when `va != 0`) and `va + required * 2`
+/// for `u64` overflow before writing any bytes.
+pub fn guest_write_utf16le_z_units(
+    va: u64,
+    cap_units: u64,
+    text: str,
+) -> Utf16WriteOutcome needs { port_guest_mem.GuestMemSys } {
+    let .Some(required_units) = utf16le_z_unit_len(text) else { return .InvalidBuffer }
+    let .Some(required_bytes) = (try port_bytes.checked_mul_u64(required_units, 2)).ok() else {
+        return .InvalidBuffer
+    }
+    if va == 0 {
+        if cap_units == 0 {
+            return .InsufficientBuffer { required_units }
+        }
+        return .InvalidBuffer
+    }
+    let .Some(cap_bytes) = (try port_bytes.checked_mul_u64(cap_units, 2)).ok() else {
+        return .InvalidBuffer
+    }
+    if !checked_va_span(va, cap_bytes) {
+        return .InvalidBuffer
+    }
+    if cap_units < required_units {
+        return .InsufficientBuffer { required_units }
+    }
+    if !checked_va_span(va, required_bytes) {
+        return .InvalidBuffer
+    }
+    let encoded = win32_rt_base.utf8_to_utf16le_z(text)
+    if !guest_write_exact(va, encoded.view_of()) {
+        return .InvalidBuffer
+    }
+    .Written { required_units }
+}
+
+/// Write `text` as NUL-terminated UTF-16LE to unaligned guest VA `va`, where
+/// `cap_bytes` is the buffer capacity in bytes (used by `HidD_Get*String`).
+pub fn guest_write_utf16le_z_bytes(
+    va: u64,
+    cap_bytes: u64,
+    text: str,
+) -> Utf16WriteOutcome needs { port_guest_mem.GuestMemSys } {
+    if va == 0 || !checked_va_span(va, cap_bytes) {
+        return .InvalidBuffer
+    }
+    guest_write_utf16le_z_units(va, cap_bytes >> 1, text)
+}

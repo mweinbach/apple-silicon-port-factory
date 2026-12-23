@@ -1,0 +1,1383 @@
+/// Clean-room MIT/Apache-2.0 USB HID 1.11 report descriptor parser and
+/// bit-level report extraction/encoding helpers.
+///
+/// Strictly follows the USB Device Class Definition for Human Interface Devices
+/// (HID) Version 1.11 (sections 6.2.2.2–6.2.2.8):
+/// - Short items (0/1/2/4-byte unsigned and two's-complement signed payloads)
+///   and long items (`0xFE`, bounds-checked and skipped).
+/// - Global item state table with bounded `PUSH`/`POP` stack (`MAX_PUSH_DEPTH`).
+/// - Local item state table cleared after every Main item, including extended
+///   32-bit usages, `Usage Minimum`/`Maximum` (rejecting unpaired ranges,
+///   mismatched extended usage pages, and `max < min`), `Designator`, `String`,
+///   and `Delimiter` (rejecting nested/unmatched/unclosed delimiters).
+/// - Bounded `Collection`/`End Collection` tree (`MAX_COLLECTION_DEPTH`),
+///   rejecting unmatched `End Collection` and unclosed collections, linking
+///   children in declaration (FIFO) order.
+/// - Non-zero `Report ID` validation (`1..=255`) and rejection of mixing
+///   report-ID-less Main items with explicit report IDs.
+/// - Strict descriptor, report-size (`<= 256`), report-bit (`u32` overflow-free
+///   and `HIDP_CAPS` `u16` byte-length-safe), and cap-count limits so hostile
+///   descriptors fail cleanly with `HidError` instead of allocating unboundedly.
+namespace win32_input
+
+// ---------------------------------------------------------------------------
+// Parser safety limits and HID item constants (USB HID 1.11)
+// ---------------------------------------------------------------------------
+
+/// Maximum accepted report descriptor length in bytes (16 KiB).
+pub const MAX_HID_DESCRIPTOR_BYTES: u64 = 16_384
+/// Maximum nesting depth of the Global item `PUSH`/`POP` stack.
+pub const MAX_HID_PUSH_DEPTH: u64 = 32
+/// Maximum nesting depth of `Collection`/`End Collection` nodes.
+pub const MAX_HID_COLLECTION_DEPTH: u64 = 32
+/// Maximum number of link collection nodes in a single descriptor.
+pub const MAX_HID_LINK_NODES: u64 = 1024
+/// Maximum single-field `Report Size` in bits.
+pub const MAX_HID_REPORT_SIZE_BITS: u32 = 256
+/// Maximum payload bits per `(ReportKind, report_id)` so `payload_bytes + 1`
+/// always fits inside `HIDP_CAPS.<Kind>ReportByteLength` (`u16`).
+pub const MAX_HID_REPORT_PAYLOAD_BITS: u32 = 65_534 * 8
+/// Maximum total `ButtonCap` + `ValueCap` entries parsed from one descriptor.
+pub const MAX_HID_TOTAL_CAPS: u64 = 4096
+/// Maximum buffered local `Usage` items pending before a single Main item.
+pub const MAX_HID_LOCAL_USAGES: u64 = 1024
+
+/// Common HID Usage Pages (HID Usage Tables).
+pub const HID_USAGE_PAGE_GENERIC: u16 = 0x0001
+pub const HID_USAGE_PAGE_SIMULATION: u16 = 0x0002
+pub const HID_USAGE_PAGE_KEYBOARD: u16 = 0x0007
+pub const HID_USAGE_PAGE_LED: u16 = 0x0008
+pub const HID_USAGE_PAGE_BUTTON: u16 = 0x0009
+pub const HID_USAGE_PAGE_CONSUMER: u16 = 0x000C
+
+/// Common Generic Desktop (`0x01`) usages.
+pub const HID_USAGE_GENERIC_POINTER: u16 = 0x0001
+pub const HID_USAGE_GENERIC_MOUSE: u16 = 0x0002
+pub const HID_USAGE_GENERIC_JOYSTICK: u16 = 0x0004
+pub const HID_USAGE_GENERIC_GAMEPAD: u16 = 0x0005
+pub const HID_USAGE_GENERIC_KEYBOARD: u16 = 0x0006
+pub const HID_USAGE_GENERIC_X: u16 = 0x0030
+pub const HID_USAGE_GENERIC_Y: u16 = 0x0031
+pub const HID_USAGE_GENERIC_Z: u16 = 0x0032
+pub const HID_USAGE_GENERIC_RX: u16 = 0x0033
+pub const HID_USAGE_GENERIC_RY: u16 = 0x0034
+pub const HID_USAGE_GENERIC_RZ: u16 = 0x0035
+pub const HID_USAGE_GENERIC_HATSWITCH: u16 = 0x0039
+
+/// Main item flag bits (USB HID 1.11 sec 6.2.2.5).
+pub const HID_MAIN_CONSTANT: u32 = 0x0001
+pub const HID_MAIN_VARIABLE: u32 = 0x0002
+pub const HID_MAIN_RELATIVE: u32 = 0x0004
+pub const HID_MAIN_WRAP: u32 = 0x0008
+pub const HID_MAIN_NONLINEAR: u32 = 0x0010
+pub const HID_MAIN_NO_PREFERRED: u32 = 0x0020
+pub const HID_MAIN_NULL_STATE: u32 = 0x0040
+pub const HID_MAIN_VOLATILE: u32 = 0x0080
+pub const HID_MAIN_BUFFERED_BYTES: u32 = 0x0100
+
+/// Collection types (USB HID 1.11 sec 6.2.2.6).
+pub const HID_COLLECTION_PHYSICAL: u8 = 0x00
+pub const HID_COLLECTION_APPLICATION: u8 = 0x01
+pub const HID_COLLECTION_LOGICAL: u8 = 0x02
+pub const HID_COLLECTION_REPORT: u8 = 0x03
+pub const HID_COLLECTION_NAMED_ARRAY: u8 = 0x04
+pub const HID_COLLECTION_USAGE_SWITCH: u8 = 0x05
+pub const HID_COLLECTION_USAGE_MODIFIER: u8 = 0x06
+
+// ---------------------------------------------------------------------------
+// Error & report-kind enums
+// ---------------------------------------------------------------------------
+
+/// Errors raised while parsing a USB HID 1.11 report descriptor, manipulating
+/// bit-fields, or registering a virtual HID device.
+@derive(Copy, Eq, Show)
+pub enum HidError {
+    EmptyDescriptor
+    DescriptorTooLarge
+    TruncatedItem
+    StackOverflow
+    StackUnderflow
+    CollectionDepthExceeded
+    UnmatchedEndCollection
+    UnclosedCollection
+    TooManyLinkNodes
+    InvalidUsageRange
+    UnpairedUsageRange
+    MismatchedUsageRangePage
+    InvalidStringRange
+    InvalidDesignatorRange
+    NestedDelimiter
+    UnmatchedDelimiter
+    UnclosedDelimiter
+    InvalidDelimiter
+    ReportSizeTooLarge
+    ReportBitsOverflow
+    InvalidReportId
+    MixedReportIds
+    TooManyCaps
+    TooManyLocalUsages
+    BitSizeOutOfRange
+    ReportTooShort
+    InvalidHandle
+    DuplicateHandle
+    TableFull
+    UnknownReportId
+}
+
+/// HID report direction (`HIDP_REPORT_TYPE` in `hidpi.h`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ReportKind {
+    /// `HidP_Input` (`0`).
+    Input
+    /// `HidP_Output` (`1`).
+    Output
+    /// `HidP_Feature` (`2`).
+    Feature
+}
+
+/// Convert a raw Win32 `HIDP_REPORT_TYPE` integer to a `ReportKind`.
+pub fn ReportKind.from_u32(v: u32) -> Option<ReportKind> {
+    match v {
+        0 => .Some(.Input)
+        1 => .Some(.Output)
+        2 => .Some(.Feature)
+        _ => .None
+    }
+}
+
+/// Convert a `ReportKind` to its Win32 `HIDP_REPORT_TYPE` integer.
+pub fn ReportKind.to_u32(k: ReportKind) -> u32 {
+    match k {
+        .Input => 0
+        .Output => 1
+        .Feature => 2
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parsed descriptor structures
+// ---------------------------------------------------------------------------
+
+/// Link collection node inside `PreparsedData` (maps to `HIDP_LINK_COLLECTION_NODE`).
+@derive(Copy, Default, Eq, Show)
+pub struct LinkCollectionNode {
+    pub link_usage: u16 = 0
+    pub link_usage_page: u16 = 0
+    pub parent: u16 = 0
+    pub number_of_children: u16 = 0
+    pub next_sibling: u16 = 0
+    pub first_child: u16 = 0
+    pub collection_type: u8 = 0
+    pub is_alias: bool = false
+}
+
+/// Parsed button capability entry (1-bit variable or array Main item).
+@derive(Copy, Default, Eq, Show)
+pub struct ButtonCap {
+    pub usage_page: u16 = 0
+    pub report_id: u8 = 0
+    pub is_alias: bool = false
+    pub bit_field: u16 = 0
+    pub link_collection: u16 = 0
+    pub link_usage: u16 = 0
+    pub link_usage_page: u16 = 0
+    pub is_range: bool = false
+    pub is_string_range: bool = false
+    pub is_designator_range: bool = false
+    pub is_absolute: bool = true
+    pub is_array: bool = false
+    /// Bit offset of this cap within the report payload (excluding any report-ID byte).
+    pub bit_offset: u32 = 0
+    pub bit_size: u16 = 0
+    pub report_count: u16 = 0
+    /// For `is_array` caps: unique identifier of the originating Main array item.
+    pub array_group: u32 = 0
+    /// For `is_array` caps: zero-based index of `usage_min` within the item's usage list/range.
+    pub array_usage_offset: u32 = 0
+    /// For `is_array` caps: total number of usages declared on the originating array item.
+    pub array_usage_total: u32 = 0
+    /// For `is_array` caps: `true` if usage `0x0000` is the first declared usage (e.g. boot keyboard).
+    pub array_starts_at_zero_usage: bool = false
+    pub logical_min: i32 = 0
+    pub logical_max: i32 = 0
+    pub usage_min: u16 = 0
+    pub usage_max: u16 = 0
+    pub string_min: u16 = 0
+    pub string_max: u16 = 0
+    pub designator_min: u16 = 0
+    pub designator_max: u16 = 0
+    pub data_index_min: u16 = 0
+    pub data_index_max: u16 = 0
+}
+
+/// Parsed scalar/array value capability entry (multi-bit variable Main item).
+@derive(Default, Eq, Show)
+pub struct ValueCap {
+    pub usage_page: u16 = 0
+    pub report_id: u8 = 0
+    pub is_alias: bool = false
+    pub bit_field: u16 = 0
+    pub link_collection: u16 = 0
+    pub link_usage: u16 = 0
+    pub link_usage_page: u16 = 0
+    pub is_range: bool = false
+    pub is_string_range: bool = false
+    pub is_designator_range: bool = false
+    pub is_absolute: bool = true
+    pub has_null: bool = false
+    /// Bit offset of this cap within the report payload (excluding any report-ID byte).
+    pub bit_offset: u32 = 0
+    pub bit_size: u16 = 0
+    pub report_count: u16 = 0
+    pub units_exp: u32 = 0
+    pub units: u32 = 0
+    pub logical_min: i32 = 0
+    pub logical_max: i32 = 0
+    pub physical_min: i32 = 0
+    pub physical_max: i32 = 0
+    pub usage_min: u16 = 0
+    pub usage_max: u16 = 0
+    pub string_min: u16 = 0
+    pub string_max: u16 = 0
+    pub designator_min: u16 = 0
+    pub designator_max: u16 = 0
+    pub data_index_min: u16 = 0
+    pub data_index_max: u16 = 0
+}
+
+/// Return a deep copy of `c`.
+pub fn ValueCap.clone_cap(c: ValueCap) -> ValueCap {
+    ValueCap {
+        usage_page: c.usage_page
+        report_id: c.report_id
+        is_alias: c.is_alias
+        bit_field: c.bit_field
+        link_collection: c.link_collection
+        link_usage: c.link_usage
+        link_usage_page: c.link_usage_page
+        is_range: c.is_range
+        is_string_range: c.is_string_range
+        is_designator_range: c.is_designator_range
+        is_absolute: c.is_absolute
+        has_null: c.has_null
+        bit_offset: c.bit_offset
+        bit_size: c.bit_size
+        report_count: c.report_count
+        units_exp: c.units_exp
+        units: c.units
+        logical_min: c.logical_min
+        logical_max: c.logical_max
+        physical_min: c.physical_min
+        physical_max: c.physical_max
+        usage_min: c.usage_min
+        usage_max: c.usage_max
+        string_min: c.string_min
+        string_max: c.string_max
+        designator_min: c.designator_min
+        designator_max: c.designator_max
+        data_index_min: c.data_index_min
+        data_index_max: c.data_index_max
+    }
+}
+
+/// Payload bit length recorded for one `(kind, report_id)` pair.
+@derive(Copy, Eq, Show)
+pub struct ReportBitEntry {
+    pub kind: ReportKind
+    pub report_id: u8
+    pub payload_bits: u32
+}
+
+/// Parsed representation of a USB HID 1.11 report descriptor.
+pub struct PreparsedData {
+    pub usage: u16
+    pub usage_page: u16
+    pub has_report_ids: bool
+    pub has_input: bool
+    pub has_output: bool
+    pub has_feature: bool
+    pub max_input_payload_bytes: u32
+    pub max_output_payload_bytes: u32
+    pub max_feature_payload_bytes: u32
+    pub input_data_indices: u16
+    pub output_data_indices: u16
+    pub feature_data_indices: u16
+    pub long_item_count: u32
+    pub link_nodes: Vec<LinkCollectionNode>
+    pub input_buttons: Vec<ButtonCap>
+    pub output_buttons: Vec<ButtonCap>
+    pub feature_buttons: Vec<ButtonCap>
+    pub input_values: Vec<ValueCap>
+    pub output_values: Vec<ValueCap>
+    pub feature_values: Vec<ValueCap>
+    pub report_bits: Vec<ReportBitEntry>
+}
+
+/// Deep-clone a `PreparsedData` snapshot.
+pub fn PreparsedData.clone_data(p: PreparsedData) -> PreparsedData {
+    let link_nodes: Vec<LinkCollectionNode> = Vec.with_capacity(p.link_nodes.len())
+    for n in p.link_nodes.view_of() { link_nodes.push(n) }
+    let input_buttons: Vec<ButtonCap> = Vec.with_capacity(p.input_buttons.len())
+    for c in p.input_buttons.view_of() { input_buttons.push(c) }
+    let output_buttons: Vec<ButtonCap> = Vec.with_capacity(p.output_buttons.len())
+    for c in p.output_buttons.view_of() { output_buttons.push(c) }
+    let feature_buttons: Vec<ButtonCap> = Vec.with_capacity(p.feature_buttons.len())
+    for c in p.feature_buttons.view_of() { feature_buttons.push(c) }
+    let input_values: Vec<ValueCap> = Vec.with_capacity(p.input_values.len())
+    for c in p.input_values.view_of() { input_values.push(c.clone_cap()) }
+    let output_values: Vec<ValueCap> = Vec.with_capacity(p.output_values.len())
+    for c in p.output_values.view_of() { output_values.push(c.clone_cap()) }
+    let feature_values: Vec<ValueCap> = Vec.with_capacity(p.feature_values.len())
+    for c in p.feature_values.view_of() { feature_values.push(c.clone_cap()) }
+    let report_bits: Vec<ReportBitEntry> = Vec.with_capacity(p.report_bits.len())
+    for r in p.report_bits.view_of() { report_bits.push(r) }
+    PreparsedData {
+        usage: p.usage
+        usage_page: p.usage_page
+        has_report_ids: p.has_report_ids
+        has_input: p.has_input
+        has_output: p.has_output
+        has_feature: p.has_feature
+        max_input_payload_bytes: p.max_input_payload_bytes
+        max_output_payload_bytes: p.max_output_payload_bytes
+        max_feature_payload_bytes: p.max_feature_payload_bytes
+        input_data_indices: p.input_data_indices
+        output_data_indices: p.output_data_indices
+        feature_data_indices: p.feature_data_indices
+        long_item_count: p.long_item_count
+        link_nodes
+        input_buttons
+        output_buttons
+        feature_buttons
+        input_values
+        output_values
+        feature_values
+        report_bits
+    }
+}
+
+priv fn bits_to_bytes(bits: u32) -> u32 {
+    if bits == 0 { 0 } else { ((bits - 1) >> 3) + 1 }
+}
+
+/// Exact USB HID 1.11 wire maximum byte length for `kind`: includes the leading
+/// report-ID byte **only** when `p.has_report_ids` is `true`. Returns `0` when
+/// the descriptor defines no reports of `kind`.
+pub fn PreparsedData.byte_len(p: PreparsedData, kind: ReportKind) -> u32 {
+    let (present, payload) = match kind {
+        .Input => (p.has_input, p.max_input_payload_bytes)
+        .Output => (p.has_output, p.max_output_payload_bytes)
+        .Feature => (p.has_feature, p.max_feature_payload_bytes)
+    }
+    if !present {
+        return 0
+    }
+    if p.has_report_ids { payload + 1 } else { payload }
+}
+
+/// Windows `HIDP_CAPS.<Kind>ReportByteLength`: always includes the leading
+/// 1-byte report ID (`0x00` when `!p.has_report_ids`) per Microsoft Learn.
+/// Returns `0` when the descriptor defines no reports of `kind`.
+pub fn PreparsedData.win_byte_len(p: PreparsedData, kind: ReportKind) -> u16 {
+    let (present, payload) = match kind {
+        .Input => (p.has_input, p.max_input_payload_bytes)
+        .Output => (p.has_output, p.max_output_payload_bytes)
+        .Feature => (p.has_feature, p.max_feature_payload_bytes)
+    }
+    if !present {
+        return 0
+    }
+    ((payload + 1) & 0xFFFF).to_u16()
+}
+
+/// Return the payload bit length for a specific `(kind, report_id)`, if defined.
+pub fn PreparsedData.payload_bits_for(p: PreparsedData, kind: ReportKind, report_id: u8) -> Option<u32> {
+    for entry in p.report_bits.view_of() {
+        if entry.kind == kind && entry.report_id == report_id {
+            return .Some(entry.payload_bits)
+        }
+    }
+    .None
+}
+
+/// Return the exact USB HID 1.11 wire byte length for a specific `(kind, report_id)`.
+pub fn PreparsedData.report_byte_len(p: PreparsedData, kind: ReportKind, report_id: u8) -> Option<u32> {
+    let .Some(bits) = p.payload_bits_for(kind, report_id) else { return .None }
+    let payload = bits_to_bytes(bits)
+    .Some(if p.has_report_ids { payload + 1 } else { payload })
+}
+
+/// Return `true` iff the descriptor defines a report of `kind` with `report_id`.
+pub fn PreparsedData.has_report_id(p: PreparsedData, kind: ReportKind, report_id: u8) -> bool {
+    p.payload_bits_for(kind, report_id).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// Bit-field extraction, sign extension, and insertion (USB HID 1.11 LE bits)
+// ---------------------------------------------------------------------------
+
+/// Extract `bit_size` (`0..=64`) LSB-first bits starting at `bit_offset` from `data`.
+pub fn extract_bits(data: [u8], bit_offset: u32, bit_size: u32) -> u64 fails { HidError } {
+    if bit_size > 64 {
+        fail .BitSizeOutOfRange
+    }
+    let total_bits = try {
+        port_bytes.checked_mul_u64(data.len(), 8)?
+    } catch {
+        _ => fail .ReportBitsOverflow
+    }
+    let end_bit = bit_offset.to_u64() + bit_size.to_u64()
+    if end_bit > total_bits {
+        fail .ReportTooShort
+    }
+    if bit_size == 0 {
+        return 0
+    }
+    let out: u64 = 0
+    for i in 0..bit_size {
+        let abs_bit = bit_offset.to_u64() + i.to_u64()
+        let byte_idx = abs_bit >> 3
+        let bit_idx = (abs_bit & 7).to_u32()
+        if ((data[byte_idx].to_u64() >> bit_idx) & 1) != 0 {
+            out |= 1u64 << i
+        }
+    }
+    out
+}
+
+/// Sign-extend a `bit_size`-bit two's-complement value stored in the low bits of `value`.
+pub fn sign_extend_bits(value: u64, bit_size: u32) -> i64 {
+    if bit_size == 0 {
+        return 0
+    }
+    if bit_size >= 64 {
+        return value.cast_signed()
+    }
+    let mask = (1u64 << bit_size) - 1
+    let masked = value & mask
+    let sign_bit = 1u64 << (bit_size - 1)
+    if (masked & sign_bit) != 0 {
+        (masked | (std.u64.MAX ^ mask)).cast_signed()
+    } else {
+        masked.cast_signed()
+    }
+}
+
+/// Write the low `bit_size` (`0..=64`) bits of `value` LSB-first at `bit_offset` in `data`.
+pub fn encode_bits(mut data: [u8], bit_offset: u32, bit_size: u32, value: u64) fails { HidError } {
+    if bit_size > 64 {
+        fail .BitSizeOutOfRange
+    }
+    let total_bits = try {
+        port_bytes.checked_mul_u64(data.len(), 8)?
+    } catch {
+        _ => fail .ReportBitsOverflow
+    }
+    let end_bit = bit_offset.to_u64() + bit_size.to_u64()
+    if end_bit > total_bits {
+        fail .ReportTooShort
+    }
+    for i in 0..bit_size {
+        let abs_bit = bit_offset.to_u64() + i.to_u64()
+        let byte_idx = abs_bit >> 3
+        let bit_idx = (abs_bit & 7).to_u32()
+        let mask = (1u32 << bit_idx).to_u8()
+        if ((value >> i) & 1) != 0 {
+            data[byte_idx] |= mask
+        } else {
+            data[byte_idx] &= 0xFFu8 ^ mask
+        }
+    }
+}
+
+/// Decode a USB HID 1.11 4-bit two's-complement Unit Exponent (`-8..=+7`).
+pub fn decode_unit_exponent(raw: u32) -> i8 {
+    let nibble = (raw & 0x0F).to_i32()
+    if nibble >= 8 {
+        (nibble - 16).to_i8()
+    } else {
+        nibble.to_i8()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal parser state
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+priv struct GlobalState {
+    usage_page: u16 = 0
+    logical_min: i32 = 0
+    logical_max: i32 = 0
+    physical_min: i32 = 0
+    physical_max: i32 = 0
+    unit_exp: u32 = 0
+    unit: u32 = 0
+    report_size: u32 = 0
+    report_id: u8 = 0
+    report_count: u32 = 0
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct LocalUsage {
+    has_page: bool = false
+    page: u16 = 0
+    usage: u16 = 0
+}
+
+priv fn split_usage(raw: u32, size: u64) -> LocalUsage {
+    if size == 4 {
+        LocalUsage {
+            has_page: true
+            page: ((raw >> 16) & 0xFFFF).to_u16()
+            usage: (raw & 0xFFFF).to_u16()
+        }
+    } else {
+        LocalUsage {
+            has_page: false
+            page: 0
+            usage: (raw & 0xFFFF).to_u16()
+        }
+    }
+}
+
+priv fn resolve_page(u: LocalUsage, default_page: u16) -> u16 {
+    if u.has_page { u.page } else { default_page }
+}
+
+priv struct LocalState {
+    usages: Vec<LocalUsage>
+    usage_min: Option<LocalUsage>
+    usage_max: Option<LocalUsage>
+    string_index: u16
+    string_min: Option<u16>
+    string_max: Option<u16>
+    string_is_range: bool
+    designator_index: u16
+    designator_min: Option<u16>
+    designator_max: Option<u16>
+    designator_is_range: bool
+    in_delimiter: bool
+    delimiter_took_primary: bool
+}
+
+priv fn LocalState.empty() -> LocalState {
+    LocalState {
+        usages: Vec.new()
+        usage_min: .None
+        usage_max: .None
+        string_index: 0
+        string_min: .None
+        string_max: .None
+        string_is_range: false
+        designator_index: 0
+        designator_min: .None
+        designator_max: .None
+        designator_is_range: false
+        in_delimiter: false
+        delimiter_took_primary: false
+    }
+}
+
+priv struct ParserCtx {
+    usage: u16
+    usage_page: u16
+    seen_tlc: bool
+    has_report_ids: bool
+    saw_zero_report_id: bool
+    long_item_count: u32
+    next_array_group: u32
+    total_caps: u64
+    input_data_indices: u16
+    output_data_indices: u16
+    feature_data_indices: u16
+    link_nodes: Vec<LinkCollectionNode>
+    last_children: Vec<u16>
+    coll_stack: Vec<u16>
+    input_buttons: Vec<ButtonCap>
+    output_buttons: Vec<ButtonCap>
+    feature_buttons: Vec<ButtonCap>
+    input_values: Vec<ValueCap>
+    output_values: Vec<ValueCap>
+    feature_values: Vec<ValueCap>
+    report_bits: Vec<ReportBitEntry>
+}
+
+priv fn ParserCtx.new() -> ParserCtx {
+    ParserCtx {
+        usage: 0
+        usage_page: 0
+        seen_tlc: false
+        has_report_ids: false
+        saw_zero_report_id: false
+        long_item_count: 0
+        next_array_group: 1
+        total_caps: 0
+        input_data_indices: 0
+        output_data_indices: 0
+        feature_data_indices: 0
+        link_nodes: Vec.new()
+        last_children: Vec.new()
+        coll_stack: Vec.new()
+        input_buttons: Vec.new()
+        output_buttons: Vec.new()
+        feature_buttons: Vec.new()
+        input_values: Vec.new()
+        output_values: Vec.new()
+        feature_values: Vec.new()
+        report_bits: Vec.new()
+    }
+}
+
+priv fn sign_extend_item(raw: u32, size: u64) -> i32 {
+    match size {
+        0 => 0
+        1 => {
+            let v = (raw & 0xFF).to_i32()
+            if v >= 0x80 { v - 0x100 } else { v }
+        }
+        2 => {
+            let v = (raw & 0xFFFF).to_i32()
+            if v >= 0x8000 { v - 0x1_0000 } else { v }
+        }
+        _ => raw.cast_signed()
+    }
+}
+
+priv fn advance_report_bits(
+    mut ctx: ParserCtx,
+    kind: ReportKind,
+    report_id: u8,
+    add_bits: u32,
+) -> u32 fails { HidError } {
+    for i in 0..ctx.report_bits.len() {
+        let entry = ctx.report_bits[i]
+        if entry.kind == kind && entry.report_id == report_id {
+            let next = try {
+                port_bytes.checked_add_u32(entry.payload_bits, add_bits)?
+            } catch {
+                _ => fail .ReportBitsOverflow
+            }
+            if next > MAX_HID_REPORT_PAYLOAD_BITS {
+                fail .ReportBitsOverflow
+            }
+            ctx.report_bits[i] = ReportBitEntry { kind, report_id, payload_bits: next }
+            return entry.payload_bits
+        }
+    }
+    if add_bits > MAX_HID_REPORT_PAYLOAD_BITS {
+        fail .ReportBitsOverflow
+    }
+    ctx.report_bits.push(ReportBitEntry { kind, report_id, payload_bits: add_bits })
+    0
+}
+
+priv fn alloc_data_indices(mut ctx: ParserCtx, kind: ReportKind, count: u32) -> (u16, u16) {
+    let cur = match kind {
+        .Input => ctx.input_data_indices
+        .Output => ctx.output_data_indices
+        .Feature => ctx.feature_data_indices
+    }
+    if count == 0 {
+        return (cur, cur)
+    }
+    let span = count - 1
+    let max_u32 = cur.to_u32() + span
+    let end_u16: u16 = if max_u32 > 0xFFFF { 0xFFFF } else { max_u32.to_u16() }
+    let next_u32 = cur.to_u32() + count
+    let next_u16: u16 = if next_u32 > 0xFFFF { 0xFFFF } else { next_u32.to_u16() }
+    match kind {
+        .Input => ctx.input_data_indices = next_u16
+        .Output => ctx.output_data_indices = next_u16
+        .Feature => ctx.feature_data_indices = next_u16
+    }
+    (cur, end_u16)
+}
+
+priv fn reserve_cap_slot(mut ctx: ParserCtx) fails { HidError } {
+    if ctx.total_caps >= MAX_HID_TOTAL_CAPS {
+        fail .TooManyCaps
+    }
+    ctx.total_caps += 1
+}
+
+priv fn push_button_cap(mut ctx: ParserCtx, kind: ReportKind, cap: ButtonCap) fails { HidError } {
+    reserve_cap_slot(mut ctx)?
+    let out = cap
+    let count: u32 = if out.is_range {
+        (out.usage_max - out.usage_min).to_u32() + 1
+    } else {
+        1
+    }
+    let (di_min, di_max) = alloc_data_indices(mut ctx, kind, count)
+    out.data_index_min = di_min
+    out.data_index_max = if out.is_range { di_max } else { 0 }
+    match kind {
+        .Input => ctx.input_buttons.push(out)
+        .Output => ctx.output_buttons.push(out)
+        .Feature => ctx.feature_buttons.push(out)
+    }
+}
+
+priv fn push_value_cap(mut ctx: ParserCtx, kind: ReportKind, move cap: ValueCap) fails { HidError } {
+    reserve_cap_slot(mut ctx)?
+    let out = move cap
+    let count: u32 = if out.is_range {
+        (out.usage_max - out.usage_min).to_u32() + 1
+    } else {
+        1
+    }
+    let (di_min, di_max) = alloc_data_indices(mut ctx, kind, count)
+    out.data_index_min = di_min
+    out.data_index_max = if out.is_range { di_max } else { 0 }
+    match kind {
+        .Input => ctx.input_values.push(move out)
+        .Output => ctx.output_values.push(move out)
+        .Feature => ctx.feature_values.push(move out)
+    }
+}
+
+priv fn resolve_local_ranges(
+    l: LocalState,
+    default_page: u16,
+) -> (bool, u16, u16, u16, u16, u16, u16) fails { HidError } {
+    let has_usage_range = false
+    let range_page: u16 = default_page
+    let range_min: u16 = 0
+    let range_max: u16 = 0
+    match (l.usage_min, l.usage_max) {
+        (.Some(umin), .Some(umax)) => {
+            if umin.has_page && umax.has_page && umin.page != umax.page {
+                fail .MismatchedUsageRangePage
+            }
+            if umax.usage < umin.usage {
+                fail .InvalidUsageRange
+            }
+            has_usage_range = true
+            range_page = if umin.has_page { umin.page } else { resolve_page(umax, default_page) }
+            range_min = umin.usage
+            range_max = umax.usage
+        }
+        (.Some(_), .None) | (.None, .Some(_)) => fail .UnpairedUsageRange
+        (.None, .None) => {}
+    }
+    let str_min: u16 = l.string_index
+    let str_max: u16 = 0
+    if l.string_is_range {
+        match (l.string_min, l.string_max) {
+            (.Some(smin), .Some(smax)) => {
+                if smax < smin {
+                    fail .InvalidStringRange
+                }
+                str_min = smin
+                str_max = smax
+            }
+            _ => fail .InvalidStringRange
+        }
+    }
+    let des_min: u16 = l.designator_index
+    if l.designator_is_range {
+        match (l.designator_min, l.designator_max) {
+            (.Some(dmin), .Some(dmax)) => {
+                if dmax < dmin {
+                    fail .InvalidDesignatorRange
+                }
+                des_min = dmin
+            }
+            _ => fail .InvalidDesignatorRange
+        }
+    }
+    (has_usage_range, range_page, range_min, range_max, str_min, str_max, des_min)
+}
+
+priv fn resolve_designator_max(l: LocalState) -> u16 {
+    if l.designator_is_range {
+        l.designator_max ?? 0
+    } else {
+        0
+    }
+}
+
+priv fn handle_collection(mut ctx: ParserCtx, g: GlobalState, l: LocalState, ctype: u32) fails { HidError } {
+    if l.in_delimiter {
+        fail .UnclosedDelimiter
+    }
+    if ctx.coll_stack.len() >= MAX_HID_COLLECTION_DEPTH {
+        fail .CollectionDepthExceeded
+    }
+    let (page, usage) = if !l.usages.is_empty() {
+        let u = l.usages[0]
+        (resolve_page(u, g.usage_page), u.usage)
+    } else if l.usage_min is .Some(u) {
+        (resolve_page(u, g.usage_page), u.usage)
+    } else {
+        (g.usage_page, 0u16)
+    }
+    if ctx.coll_stack.is_empty() {
+        if !ctx.seen_tlc {
+            ctx.seen_tlc = true
+            ctx.usage = usage
+            ctx.usage_page = page
+            ctx.link_nodes.push(LinkCollectionNode {
+                link_usage: usage
+                link_usage_page: page
+                parent: 0
+                number_of_children: 0
+                next_sibling: 0
+                first_child: 0
+                collection_type: (ctype & 0xFF).to_u8()
+                is_alias: false
+            })
+            ctx.last_children.push(0)
+            ctx.coll_stack.push(0)
+        } else {
+            // Subsequent top-level collection: append as a childless root-level node.
+            if ctx.link_nodes.len() >= MAX_HID_LINK_NODES {
+                fail .TooManyLinkNodes
+            }
+            let idx = (ctx.link_nodes.len() & 0xFFFF).to_u16()
+            ctx.link_nodes.push(LinkCollectionNode {
+                link_usage: usage
+                link_usage_page: page
+                parent: 0
+                number_of_children: 0
+                next_sibling: 0
+                first_child: 0
+                collection_type: (ctype & 0xFF).to_u8()
+                is_alias: false
+            })
+            ctx.last_children.push(0)
+            ctx.coll_stack.push(idx)
+        }
+    } else {
+        if ctx.link_nodes.len() >= MAX_HID_LINK_NODES {
+            fail .TooManyLinkNodes
+        }
+        let parent_u16 = ctx.coll_stack[ctx.coll_stack.len() - 1]
+        let parent = parent_u16.to_u64()
+        let idx = (ctx.link_nodes.len() & 0xFFFF).to_u16()
+        ctx.link_nodes.push(LinkCollectionNode {
+            link_usage: usage
+            link_usage_page: page
+            parent: parent_u16
+            number_of_children: 0
+            next_sibling: 0
+            first_child: 0
+            collection_type: (ctype & 0xFF).to_u8()
+            is_alias: false
+        })
+        ctx.last_children.push(0)
+        // Append child in declaration (FIFO) order using `last_children`.
+        if ctx.link_nodes[parent].first_child == 0 {
+            ctx.link_nodes[parent].first_child = idx
+        } else {
+            let prev = ctx.last_children[parent].to_u64()
+            ctx.link_nodes[prev].next_sibling = idx
+        }
+        ctx.last_children[parent] = idx
+        ctx.link_nodes[parent].number_of_children += 1
+        ctx.coll_stack.push(idx)
+    }
+}
+
+priv fn handle_main_item(
+    mut ctx: ParserCtx,
+    g: GlobalState,
+    l: LocalState,
+    kind: ReportKind,
+    flags: u32,
+) fails { HidError } {
+    if l.in_delimiter {
+        fail .UnclosedDelimiter
+    }
+    let (has_range, r_page, r_min, r_max, str_min, str_max, des_min) = resolve_local_ranges(l, g.usage_page)?
+    let des_max = resolve_designator_max(l)
+    if g.report_size > MAX_HID_REPORT_SIZE_BITS {
+        fail .ReportSizeTooLarge
+    }
+    if g.report_count > 0xFFFF {
+        fail .ReportBitsOverflow
+    }
+    let total_bits = try {
+        port_bytes.checked_mul_u32(g.report_size, g.report_count)?
+    } catch {
+        _ => fail .ReportBitsOverflow
+    }
+    if total_bits == 0 {
+        return
+    }
+    if g.report_id == 0 {
+        ctx.saw_zero_report_id = true
+        if ctx.has_report_ids {
+            fail .MixedReportIds
+        }
+    } else if ctx.saw_zero_report_id {
+        fail .MixedReportIds
+    }
+    let start_bit = advance_report_bits(mut ctx, kind, g.report_id, total_bits)?
+    let is_const = (flags & HID_MAIN_CONSTANT) != 0
+    let is_array = (flags & HID_MAIN_VARIABLE) == 0
+    let is_absolute = (flags & HID_MAIN_RELATIVE) == 0
+    let has_null = (flags & HID_MAIN_NULL_STATE) != 0
+    let has_usages = has_range || !l.usages.is_empty()
+    if is_const && !has_usages {
+        return
+    }
+    let link_idx: u16 = if ctx.coll_stack.is_empty() {
+        0
+    } else {
+        ctx.coll_stack[ctx.coll_stack.len() - 1]
+    }
+    let (link_usage, link_usage_page) = if link_idx.to_u64() < ctx.link_nodes.len() {
+        let node = ctx.link_nodes[link_idx.to_u64()]
+        (node.link_usage, node.link_usage_page)
+    } else {
+        (0u16, 0u16)
+    }
+    let bit_field = (flags & 0xFFFF).to_u16()
+    let bit_size = (g.report_size & 0xFFFF).to_u16()
+    let report_count = (g.report_count & 0xFFFF).to_u16()
+    let is_button = is_array || g.report_size == 1
+
+    if is_button {
+        let base = ButtonCap {
+            usage_page: g.usage_page
+            report_id: g.report_id
+            is_alias: false
+            bit_field
+            link_collection: link_idx
+            link_usage
+            link_usage_page
+            is_range: false
+            is_string_range: l.string_is_range
+            is_designator_range: l.designator_is_range
+            is_absolute
+            is_array
+            bit_offset: start_bit
+            bit_size
+            report_count
+            array_group: 0
+            array_usage_offset: 0
+            array_usage_total: 0
+            array_starts_at_zero_usage: false
+            logical_min: g.logical_min
+            logical_max: g.logical_max
+            usage_min: 0
+            usage_max: 0
+            string_min: str_min
+            string_max: str_max
+            designator_min: des_min
+            designator_max: des_max
+            data_index_min: 0
+            data_index_max: 0
+        }
+        if is_array {
+            let group = ctx.next_array_group
+            ctx.next_array_group += 1
+            if has_range {
+                let cap = base
+                cap.is_range = true
+                cap.usage_page = r_page
+                cap.usage_min = r_min
+                cap.usage_max = r_max
+                cap.array_group = group
+                cap.array_usage_offset = 0
+                cap.array_usage_total = (r_max - r_min).to_u32() + 1
+                cap.array_starts_at_zero_usage = r_min == 0
+                push_button_cap(mut ctx, kind, cap)?
+            } else if !l.usages.is_empty() {
+                let total = (l.usages.len() & 0xFFFF_FFFF).to_u32()
+                let starts_zero = l.usages[0].usage == 0
+                for k in 0..l.usages.len() {
+                    let u = l.usages[k]
+                    let cap = base
+                    cap.usage_page = resolve_page(u, g.usage_page)
+                    cap.usage_min = u.usage
+                    cap.usage_max = 0
+                    cap.array_group = group
+                    cap.array_usage_offset = (k & 0xFFFF_FFFF).to_u32()
+                    cap.array_usage_total = total
+                    cap.array_starts_at_zero_usage = starts_zero
+                    push_button_cap(mut ctx, kind, cap)?
+                }
+            }
+            return
+        }
+        // 1-bit variable buttons.
+        if has_range {
+            let range_len = (r_max - r_min).to_u32() + 1
+            let cap = base
+            cap.is_range = true
+            cap.usage_page = r_page
+            cap.usage_min = r_min
+            cap.usage_max = r_max
+            if g.report_count > range_len {
+                // Per USB HID 1.11 sec 6.2.2.8: remaining fields inherit the last usage.
+                if range_len > 1 {
+                    let head = cap
+                    head.usage_max = r_max - 1
+                    head.report_count = (range_len - 1).to_u16()
+                    push_button_cap(mut ctx, kind, head)?
+                }
+                let tail = base
+                tail.is_range = false
+                tail.usage_page = r_page
+                tail.usage_min = r_max
+                tail.usage_max = 0
+                tail.bit_offset = start_bit + (range_len - 1)
+                tail.report_count = (g.report_count - (range_len - 1)).to_u16()
+                push_button_cap(mut ctx, kind, tail)?
+            } else {
+                push_button_cap(mut ctx, kind, cap)?
+            }
+        } else if !l.usages.is_empty() {
+            let n = if l.usages.len() < g.report_count.to_u64() {
+                l.usages.len()
+            } else {
+                g.report_count.to_u64()
+            }
+            let cur_bit = start_bit
+            for k in 0..n {
+                let u = l.usages[k]
+                let count_k: u32 = if k + 1 == n {
+                    g.report_count - (n - 1).to_u32()
+                } else {
+                    1
+                }
+                let cap = base
+                cap.usage_page = resolve_page(u, g.usage_page)
+                cap.usage_min = u.usage
+                cap.usage_max = 0
+                cap.bit_offset = cur_bit
+                cap.report_count = count_k.to_u16()
+                cur_bit += count_k
+                push_button_cap(mut ctx, kind, cap)?
+            }
+        }
+        return
+    }
+
+    // Multi-bit variable value item.
+    let vbase = ValueCap {
+        usage_page: g.usage_page
+        report_id: g.report_id
+        is_alias: false
+        bit_field
+        link_collection: link_idx
+        link_usage
+        link_usage_page
+        is_range: false
+        is_string_range: l.string_is_range
+        is_designator_range: l.designator_is_range
+        is_absolute
+        has_null
+        bit_offset: start_bit
+        bit_size
+        report_count
+        units_exp: g.unit_exp
+        units: g.unit
+        logical_min: g.logical_min
+        logical_max: g.logical_max
+        physical_min: g.physical_min
+        physical_max: g.physical_max
+        usage_min: 0
+        usage_max: 0
+        string_min: str_min
+        string_max: str_max
+        designator_min: des_min
+        designator_max: des_max
+        data_index_min: 0
+        data_index_max: 0
+    }
+    if has_range {
+        let cap = move vbase
+        cap.is_range = true
+        cap.usage_page = r_page
+        cap.usage_min = r_min
+        cap.usage_max = r_max
+        push_value_cap(mut ctx, kind, move cap)?
+    } else if !l.usages.is_empty() {
+        let n = if l.usages.len() < g.report_count.to_u64() {
+            l.usages.len()
+        } else {
+            g.report_count.to_u64()
+        }
+        let cur_bit = start_bit
+        for k in 0..n {
+            let u = l.usages[k]
+            let count_k: u32 = if k + 1 == n {
+                g.report_count - (n - 1).to_u32()
+            } else {
+                1
+            }
+            let cap = vbase.clone_cap()
+            cap.usage_page = resolve_page(u, g.usage_page)
+            cap.usage_min = u.usage
+            cap.usage_max = 0
+            cap.bit_offset = cur_bit
+            cap.report_count = count_k.to_u16()
+            cur_bit += count_k * g.report_size
+            push_value_cap(mut ctx, kind, move cap)?
+        }
+    } else {
+        push_value_cap(mut ctx, kind, move vbase)?
+    }
+}
+
+/// Parse a raw USB HID 1.11 report descriptor byte slice into `PreparsedData`.
+pub fn parse_report_descriptor(desc: [u8]) -> PreparsedData fails { HidError } {
+    if desc.len() == 0 {
+        fail .EmptyDescriptor
+    }
+    if desc.len() > MAX_HID_DESCRIPTOR_BYTES {
+        fail .DescriptorTooLarge
+    }
+    let ctx = ParserCtx.new()
+    let g = GlobalState {
+        usage_page: 0
+        logical_min: 0
+        logical_max: 0
+        physical_min: 0
+        physical_max: 0
+        unit_exp: 0
+        unit: 0
+        report_size: 0
+        report_id: 0
+        report_count: 0
+    }
+    let g_stack: Vec<GlobalState> = Vec.new()
+    let l = LocalState.empty()
+    let pos: u64 = 0
+    let len = desc.len()
+
+    while pos < len {
+        let prefix = desc[pos]
+        pos += 1
+        if prefix == 0xFE {
+            // Long item (USB HID 1.11 sec 6.2.2.3): [0xFE, bDataSize, bLongItemTag, data...]
+            if len - pos < 2 {
+                fail .TruncatedItem
+            }
+            let data_size = desc[pos].to_u64()
+            pos += 2
+            if len - pos < data_size {
+                fail .TruncatedItem
+            }
+            pos += data_size
+            ctx.long_item_count += 1
+            continue
+        }
+        let size_code = (prefix & 0x03).to_u64()
+        let size: u64 = if size_code == 3 { 4 } else { size_code }
+        if len - pos < size {
+            fail .TruncatedItem
+        }
+        let raw: u32 = 0
+        for k in 0..size {
+            raw |= desc[pos + k].to_u32() << (k.to_u32() * 8)
+        }
+        pos += size
+        let item_type = (prefix >> 2) & 0x03
+        let tag = (prefix >> 4) & 0x0F
+
+        if item_type == 0 {
+            // Main item (USB HID 1.11 sec 6.2.2.4).
+            match tag {
+                0x8 => {
+                    handle_main_item(mut ctx, g, l, .Input, raw)?
+                    l = LocalState.empty()
+                }
+                0x9 => {
+                    handle_main_item(mut ctx, g, l, .Output, raw)?
+                    l = LocalState.empty()
+                }
+                0xB => {
+                    handle_main_item(mut ctx, g, l, .Feature, raw)?
+                    l = LocalState.empty()
+                }
+                0xA => {
+                    handle_collection(mut ctx, g, l, raw)?
+                    l = LocalState.empty()
+                }
+                0xC => {
+                    if l.in_delimiter {
+                        fail .UnclosedDelimiter
+                    }
+                    if ctx.coll_stack.try_pop().is_none() {
+                        fail .UnmatchedEndCollection
+                    }
+                    l = LocalState.empty()
+                }
+                _ => {}
+            }
+        } else if item_type == 1 {
+            // Global item (USB HID 1.11 sec 6.2.2.7).
+            match tag {
+                0x0 => g.usage_page = (raw & 0xFFFF).to_u16()
+                0x1 => g.logical_min = sign_extend_item(raw, size)
+                0x2 => g.logical_max = sign_extend_item(raw, size)
+                0x3 => g.physical_min = sign_extend_item(raw, size)
+                0x4 => g.physical_max = sign_extend_item(raw, size)
+                0x5 => g.unit_exp = raw
+                0x6 => g.unit = raw
+                0x7 => {
+                    if raw > MAX_HID_REPORT_SIZE_BITS {
+                        fail .ReportSizeTooLarge
+                    }
+                    g.report_size = raw
+                }
+                0x8 => {
+                    if raw == 0 || raw > 0xFF {
+                        fail .InvalidReportId
+                    }
+                    if ctx.saw_zero_report_id {
+                        fail .MixedReportIds
+                    }
+                    g.report_id = raw.to_u8()
+                    ctx.has_report_ids = true
+                }
+                0x9 => g.report_count = raw
+                0xA => {
+                    if g_stack.len() >= MAX_HID_PUSH_DEPTH {
+                        fail .StackOverflow
+                    }
+                    g_stack.push(g)
+                }
+                0xB => {
+                    let .Some(saved) = g_stack.try_pop() else {
+                        fail .StackUnderflow
+                    }
+                    g = saved
+                }
+                _ => {}
+            }
+        } else if item_type == 2 {
+            // Local item (USB HID 1.11 sec 6.2.2.8).
+            match tag {
+                0x0 => {
+                    if l.in_delimiter && l.delimiter_took_primary {
+                        continue
+                    }
+                    if l.usages.len() >= MAX_HID_LOCAL_USAGES {
+                        fail .TooManyLocalUsages
+                    }
+                    l.usages.push(split_usage(raw, size))
+                    if l.in_delimiter {
+                        l.delimiter_took_primary = true
+                    }
+                }
+                0x1 => l.usage_min = .Some(split_usage(raw, size))
+                0x2 => l.usage_max = .Some(split_usage(raw, size))
+                0x3 => {
+                    l.designator_index = (raw & 0xFFFF).to_u16()
+                    l.designator_is_range = false
+                }
+                0x4 => {
+                    l.designator_min = .Some((raw & 0xFFFF).to_u16())
+                    l.designator_is_range = true
+                }
+                0x5 => {
+                    l.designator_max = .Some((raw & 0xFFFF).to_u16())
+                    l.designator_is_range = true
+                }
+                0x7 => {
+                    l.string_index = (raw & 0xFFFF).to_u16()
+                    l.string_is_range = false
+                }
+                0x8 => {
+                    l.string_min = .Some((raw & 0xFFFF).to_u16())
+                    l.string_is_range = true
+                }
+                0x9 => {
+                    l.string_max = .Some((raw & 0xFFFF).to_u16())
+                    l.string_is_range = true
+                }
+                0xA => {
+                    if raw == 1 {
+                        if l.in_delimiter {
+                            fail .NestedDelimiter
+                        }
+                        l.in_delimiter = true
+                        l.delimiter_took_primary = false
+                    } else if raw == 0 {
+                        if !l.in_delimiter {
+                            fail .UnmatchedDelimiter
+                        }
+                        l.in_delimiter = false
+                        l.delimiter_took_primary = false
+                    } else {
+                        fail .InvalidDelimiter
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if l.in_delimiter {
+        fail .UnclosedDelimiter
+    }
+    if !ctx.coll_stack.is_empty() {
+        fail .UnclosedCollection
+    }
+    if ctx.link_nodes.is_empty() {
+        ctx.link_nodes.push(LinkCollectionNode {
+            link_usage: 0
+            link_usage_page: 0
+            parent: 0
+            number_of_children: 0
+            next_sibling: 0
+            first_child: 0
+            collection_type: HID_COLLECTION_APPLICATION
+            is_alias: false
+        })
+    }
+
+    let has_input = false
+    let has_output = false
+    let has_feature = false
+    let max_in: u32 = 0
+    let max_out: u32 = 0
+    let max_feat: u32 = 0
+    for entry in ctx.report_bits.view_of() {
+        let bytes = bits_to_bytes(entry.payload_bits)
+        match entry.kind {
+            .Input => {
+                has_input = true
+                if bytes > max_in { max_in = bytes }
+            }
+            .Output => {
+                has_output = true
+                if bytes > max_out { max_out = bytes }
+            }
+            .Feature => {
+                has_feature = true
+                if bytes > max_feat { max_feat = bytes }
+            }
+        }
+    }
+
+    PreparsedData {
+        usage: ctx.usage
+        usage_page: ctx.usage_page
+        has_report_ids: ctx.has_report_ids
+        has_input
+        has_output
+        has_feature
+        max_input_payload_bytes: max_in
+        max_output_payload_bytes: max_out
+        max_feature_payload_bytes: max_feat
+        input_data_indices: ctx.input_data_indices
+        output_data_indices: ctx.output_data_indices
+        feature_data_indices: ctx.feature_data_indices
+        long_item_count: ctx.long_item_count
+        link_nodes: move ctx.link_nodes
+        input_buttons: move ctx.input_buttons
+        output_buttons: move ctx.output_buttons
+        feature_buttons: move ctx.feature_buttons
+        input_values: move ctx.input_values
+        output_values: move ctx.output_values
+        feature_values: move ctx.feature_values
+        report_bits: move ctx.report_bits
+    }
+}
