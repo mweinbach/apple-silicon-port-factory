@@ -1,0 +1,557 @@
+/// Primary 1-byte x86-64 opcode dispatch table and handlers.
+namespace x86_decode_mini
+
+// 256-entry 1-byte opcode table (rows 0x0_..=0xF_). 0x62 EVEX, 0xC4/C5 VEX, 0xD8..DF x87 -> 0.
+//  0 = unsup       1..6 = alu mr8/mrv/rm8/rmv/ai8/aiz   7 = push r       8 = pop r
+//  9 = movsxd     10 = push iz    11 = imul3 z         12 = push i8     13 = imul3 i8
+// 14 = jcc8       15..17 = grp1 8/vz/v8                18..19 = test mr8/v
+// 20..21 = xchg mr8/v             22..25 = mov mr8/mrv/rm8/rmv          26 = lea
+// 27 = grp1a      28 = xchg r,a   29 = cbw/cwde/cdqe   30 = cwd/cdq/cqo 31..32 = pushf/popf
+// 33 = sahf       34 = lahf       35 = mov moffs       36 = string      37..38 = test ai8/z
+// 39..40 = mov ri8/v              41 = grp2            42..43 = ret i16/0
+// 44..45 = grp11 8/v              46 = leave           47..48 = int3/i8 49 = jrcxz
+// 50 = call r32   51 = jmp r32    52 = jmp r8          53 = flag op     54..55 = grp3 8/v
+// 56 = grp4       57 = grp5
+priv const OP1_KIND: [u8; 256] = [
+    1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 0u8, 0u8, // 0x0_
+    1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 0u8, 0u8, // 0x1_
+    1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 0u8, 0u8, // 0x2_
+    1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 0u8, 0u8, // 0x3_
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, // 0x4_
+    7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, // 0x5_
+    0u8, 0u8, 0u8, 9u8, 0u8, 0u8, 0u8, 0u8, 10u8, 11u8, 12u8, 13u8, 0u8, 0u8, 0u8, 0u8, // 0x6_
+    14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, // 0x7_
+    15u8, 16u8, 0u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 0u8, 26u8, 0u8, 27u8, // 0x8_
+    28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 29u8, 30u8, 0u8, 0u8, 31u8, 32u8, 33u8, 34u8, // 0x9_
+    35u8, 35u8, 35u8, 35u8, 36u8, 36u8, 36u8, 36u8, 37u8, 38u8, 36u8, 36u8, 36u8, 36u8, 36u8, 36u8, // 0xA_
+    39u8, 39u8, 39u8, 39u8, 39u8, 39u8, 39u8, 39u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, // 0xB_
+    41u8, 41u8, 42u8, 43u8, 0u8, 0u8, 44u8, 45u8, 0u8, 46u8, 0u8, 0u8, 47u8, 48u8, 0u8, 0u8, // 0xC_
+    41u8, 41u8, 41u8, 41u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, // 0xD_
+    0u8, 0u8, 0u8, 49u8, 0u8, 0u8, 0u8, 0u8, 50u8, 51u8, 0u8, 52u8, 0u8, 0u8, 0u8, 0u8, // 0xE_
+    0u8, 0u8, 0u8, 0u8, 0u8, 53u8, 54u8, 55u8, 53u8, 53u8, 0u8, 0u8, 53u8, 53u8, 56u8, 57u8 // 0xF_
+]
+
+priv fn decode_one_byte(mut c: Cursor, pfx: Prefixes, op: u8) -> x86_ir.DecodedInsn fails { DecodeError } {
+    let kind = OP1_KIND[op.to_u64()]
+    if kind == 0u8 {
+        fail fail_unsup(c.rip, pfx, op, 0u8, false)
+    }
+    let osz = op_size_d32(pfx)
+    match kind {
+        1u8 => decode_alu_modrm(mut c, pfx, op >> 3, 8u16, false)?
+        2u8 => decode_alu_modrm(mut c, pfx, op >> 3, osz, false)?
+        3u8 => decode_alu_modrm(mut c, pfx, op >> 3, 8u16, true)?
+        4u8 => decode_alu_modrm(mut c, pfx, op >> 3, osz, true)?
+        5u8 => {
+            let imm = x86_ir.Operand.imm(cur_u8(mut c)?.to_u64(), 8u16)
+            finish_alu(c, pfx, op >> 3, 8u16, x86_ir.Operand.reg(.AL), imm, false)?
+        }
+        6u8 => {
+            let imm = read_imm_z(mut c, osz)?
+            finish_alu(c, pfx, op >> 3, osz, x86_ir.Operand.reg(gpr_reg(0u8, osz, pfx.has_rex)), imm, false)?
+        }
+        7u8 | 8u8 => {
+            let bits = op_size_d64(pfx)
+            finish_stack(c, pfx, bits, x86_ir.Operand.reg(gpr_reg((op & 7u8) | pfx.rex_b, bits, pfx.has_rex)), kind == 8u8)?
+        }
+        9u8 => {
+            let m = decode_modrm(mut c, pfx)?
+            let src_bits = if osz == 16u16 { 16u16 } else { 32u16 }
+            finish_mov(c, pfx, .Movsxd, osz, x86_ir.Operand.reg(gpr_reg(m.reg, osz, pfx.has_rex)), rm_gpr(m, src_bits, pfx.has_rex))?
+        }
+        10u8 | 12u8 => {
+            let bits = op_size_d64(pfx)
+            let imm = if kind == 10u8 { read_imm_z(mut c, bits)? } else { read_imm8_sext(mut c, bits)? }
+            finish_stack(c, pfx, bits, imm, false)?
+        }
+        11u8 => decode_imul3(mut c, pfx, osz, false)?
+        13u8 => decode_imul3(mut c, pfx, osz, true)?
+        14u8 => {
+            let rel = cur_i8(mut c)?
+            finish_jcc(c, pfx, op & 0x0Fu8, rel)?
+        }
+        15u8 => {
+            let m = decode_modrm(mut c, pfx)?
+            let imm = x86_ir.Operand.imm(cur_u8(mut c)?.to_u64(), 8u16)
+            finish_alu(c, pfx, m.reg_op, 8u16, rm_gpr(m, 8u16, pfx.has_rex), imm, m.is_mem)?
+        }
+        16u8 | 17u8 => {
+            let m = decode_modrm(mut c, pfx)?
+            let imm = if kind == 16u8 { read_imm_z(mut c, osz)? } else { read_imm8_sext(mut c, osz)? }
+            finish_alu(c, pfx, m.reg_op, osz, rm_gpr(m, osz, pfx.has_rex), imm, m.is_mem)?
+        }
+        18u8 => decode_test_mr(mut c, pfx, 8u16)?
+        19u8 => decode_test_mr(mut c, pfx, osz)?
+        20u8 => decode_xchg_mr(mut c, pfx, 8u16)?
+        21u8 => decode_xchg_mr(mut c, pfx, osz)?
+        22u8 => decode_mov_modrm(mut c, pfx, 8u16, false)?
+        23u8 => decode_mov_modrm(mut c, pfx, osz, false)?
+        24u8 => decode_mov_modrm(mut c, pfx, 8u16, true)?
+        25u8 => decode_mov_modrm(mut c, pfx, osz, true)?
+        26u8 => {
+            let m = decode_modrm(mut c, pfx)?
+            let src = rm_mem_only(c.rip, m, 0u8)?
+            finish_mov(c, pfx, .Lea, osz, x86_ir.Operand.reg(gpr_reg(m.reg, osz, pfx.has_rex)), src)?
+        }
+        27u8 => {
+            let m = decode_modrm(mut c, pfx)?
+            if m.reg_op != 0u8 { fail fail_unsup(c.rip, pfx, op, m.raw, false) }
+            let bits = op_size_d64(pfx)
+            finish_stack(c, pfx, bits, rm_gpr(m, bits, pfx.has_rex), true)?
+        }
+        28u8 => {
+            let idx = (op & 7u8) | pfx.rex_b
+            if idx == 0u8 {
+                let mn: x86_ir.Mnemonic = if pfx.rep_prefix == 0xF3u8 { .Pause } else { .Nop }
+                finish(c, pfx, draft_new(mn, 0u16))?
+            } else {
+                let a = x86_ir.Operand.reg(gpr_reg(idx, osz, pfx.has_rex))
+                let b = x86_ir.Operand.reg(gpr_reg(0u8, osz, pfx.has_rex))
+                let d = draft_new(.Xchg, osz)
+                set_op2(mut d, a, b)
+                note_rw(mut d, a)
+                note_rw(mut d, b)
+                finish(c, pfx, d)?
+            }
+        }
+        29u8 => {
+            let mn: x86_ir.Mnemonic = if osz == 16u16 { .Cbw } else if osz == 32u16 { .Cwde } else { .Cdqe }
+            let d = draft_new(mn, osz)
+            d.gpr_read = BIT_RAX
+            d.gpr_write = BIT_RAX
+            finish(c, pfx, d)?
+        }
+        30u8 => {
+            let mn: x86_ir.Mnemonic = if osz == 16u16 { .Cwd } else if osz == 32u16 { .Cdq } else { .Cqo }
+            let d = draft_new(mn, osz)
+            d.gpr_read = BIT_RAX
+            d.gpr_write = BIT_RDX
+            finish(c, pfx, d)?
+        }
+        31u8 | 32u8 => {
+            let bits = op_size_d64(pfx)
+            let is_pop = kind == 32u8
+            let mn: x86_ir.Mnemonic = if is_pop {
+                if bits == 16u16 { .Popf } else { .Popfq }
+            } else {
+                if bits == 16u16 { .Pushf } else { .Pushfq }
+            }
+            let d = draft_new(mn, bits)
+            d.gpr_read = BIT_RSP
+            d.gpr_write = BIT_RSP
+            if is_pop { d.flag_write = FM_ALL } else { d.flag_read = FM_ALL }
+            finish(c, pfx, d)?
+        }
+        33u8 => {
+            let d = draft_new(.Sahf, 0u16)
+            d.gpr_read = BIT_RAX
+            d.flag_write = FM_SZAPC
+            finish(c, pfx, d)?
+        }
+        34u8 => {
+            let d = draft_new(.Lahf, 0u16)
+            d.gpr_write = BIT_RAX
+            d.flag_read = FM_SZAPC
+            finish(c, pfx, d)?
+        }
+        35u8 => {
+            let bits = if (op & 1u8) == 0u8 { 8u16 } else { osz }
+            let acc = x86_ir.Operand.reg(gpr_reg(0u8, bits, pfx.has_rex))
+            let mem = read_moffs(mut c, pfx, (bits >> 3).to_u8())?
+            if (op & 2u8) == 0u8 {
+                finish_mov(c, pfx, .Mov, bits, acc, mem)?
+            } else {
+                finish_mov(c, pfx, .Mov, bits, mem, acc)?
+            }
+        }
+        36u8 => decode_string(c, pfx, op, osz)?
+        37u8 => {
+            let imm = x86_ir.Operand.imm(cur_u8(mut c)?.to_u64(), 8u16)
+            finish_test(c, pfx, 8u16, x86_ir.Operand.reg(.AL), imm)?
+        }
+        38u8 => {
+            let imm = read_imm_z(mut c, osz)?
+            finish_test(c, pfx, osz, x86_ir.Operand.reg(gpr_reg(0u8, osz, pfx.has_rex)), imm)?
+        }
+        39u8 => {
+            let imm = x86_ir.Operand.imm(cur_u8(mut c)?.to_u64(), 8u16)
+            finish_mov(c, pfx, .Mov, 8u16, x86_ir.Operand.reg(gpr_reg((op & 7u8) | pfx.rex_b, 8u16, pfx.has_rex)), imm)?
+        }
+        40u8 => {
+            let imm = read_imm_v(mut c, osz)?
+            finish_mov(c, pfx, .Mov, osz, x86_ir.Operand.reg(gpr_reg((op & 7u8) | pfx.rex_b, osz, pfx.has_rex)), imm)?
+        }
+        41u8 => decode_grp2(mut c, pfx, op, osz)?
+        42u8 | 43u8 => {
+            let d = draft_new(.Ret, 64u16)
+            d.flow = .Return
+            if kind == 42u8 {
+                set_op1(mut d, x86_ir.Operand.imm(cur_u16_le(mut c)?.to_u64(), 16u16))
+            } else if pfx.rep_prefix == 0xF3u8 {
+                d.extra_flags |= x86_ir.InsnFlags.REP
+            }
+            d.gpr_read = BIT_RSP
+            d.gpr_write = BIT_RSP
+            finish(c, pfx, d)?
+        }
+        44u8 => decode_grp11(mut c, pfx, op, 8u16)?
+        45u8 => decode_grp11(mut c, pfx, op, osz)?
+        46u8 => {
+            let d = draft_new(.Leave, op_size_d64(pfx))
+            d.gpr_read = BIT_RBP
+            d.gpr_write = BIT_RSP | BIT_RBP
+            finish(c, pfx, d)?
+        }
+        47u8 => {
+            let d = draft_new(.Int3, 0u16)
+            d.flow = .Interrupt
+            finish(c, pfx, d)?
+        }
+        48u8 => {
+            let d = draft_new(.Int, 8u16)
+            d.flow = .Interrupt
+            set_op1(mut d, x86_ir.Operand.imm(cur_u8(mut c)?.to_u64(), 8u16))
+            finish(c, pfx, d)?
+        }
+        49u8 => {
+            let rel = cur_i8(mut c)?
+            let d = draft_new(if pfx.has_67 { .Jecxz } else { .Jrcxz }, if pfx.has_67 { 32u16 } else { 64u16 })
+            d.flow = .ConditionalBranch
+            d.gpr_read = BIT_RCX
+            finish_rel(c, pfx, mut d, rel)?
+        }
+        50u8 => {
+            let rel = cur_i32_le(mut c)?
+            let d = draft_new(.Call, 64u16)
+            d.flow = .Call
+            d.gpr_read = BIT_RSP
+            d.gpr_write = BIT_RSP
+            finish_rel(c, pfx, mut d, rel)?
+        }
+        51u8 | 52u8 => {
+            let rel = if kind == 51u8 { cur_i32_le(mut c)? } else { cur_i8(mut c)? }
+            let d = draft_new(.Jmp, 64u16)
+            d.flow = .UnconditionalBranch
+            finish_rel(c, pfx, mut d, rel)?
+        }
+        53u8 => decode_flag_op(c, pfx, op)?
+        54u8 => decode_grp3(mut c, pfx, op, 8u16)?
+        55u8 => decode_grp3(mut c, pfx, op, osz)?
+        56u8 => decode_grp4(mut c, pfx, op)?
+        57u8 => decode_grp5(mut c, pfx, op, osz)?
+        _ => fail fail_unsup(c.rip, pfx, op, 0u8, false)
+    }
+}
+
+priv fn finish_mov(c: Cursor, pfx: Prefixes, mn: x86_ir.Mnemonic, bits: u16, dst: x86_ir.Operand, src: x86_ir.Operand) -> x86_ir.DecodedInsn fails { DecodeError } {
+    let d = draft_new(mn, bits)
+    set_op2(mut d, dst, src)
+    note_write(mut d, dst)
+    note_read(mut d, src)
+    finish(c, pfx, d)?
+}
+
+priv fn finish_test(c: Cursor, pfx: Prefixes, bits: u16, a: x86_ir.Operand, b: x86_ir.Operand) -> x86_ir.DecodedInsn fails { DecodeError } {
+    let d = draft_new(.Test, bits)
+    set_op2(mut d, a, b)
+    note_read(mut d, a)
+    note_read(mut d, b)
+    d.flag_write = FM_OSZAPC
+    finish(c, pfx, d)?
+}
+
+priv fn finish_stack(c: Cursor, pfx: Prefixes, bits: u16, op: x86_ir.Operand, is_pop: bool) -> x86_ir.DecodedInsn fails { DecodeError } {
+    let d = draft_new(if is_pop { .Pop } else { .Push }, bits)
+    set_op1(mut d, op)
+    if is_pop { note_write(mut d, op) } else { note_read(mut d, op) }
+    d.gpr_read |= BIT_RSP
+    d.gpr_write |= BIT_RSP
+    finish(c, pfx, d)?
+}
+
+priv fn finish_alu(
+    c: Cursor,
+    pfx: Prefixes,
+    alu_idx: u8,
+    bits: u16,
+    dst: x86_ir.Operand,
+    src: x86_ir.Operand,
+    dst_is_mem: bool
+) -> x86_ir.DecodedInsn fails { DecodeError } {
+    let i = alu_idx.to_u64()
+    let d = draft_new(ALU_TABLE[i], bits)
+    set_op2(mut d, dst, src)
+    if alu_idx == 7u8 {
+        note_read(mut d, dst)
+        note_read(mut d, src)
+    } else {
+        note_rw(mut d, dst)
+        note_read(mut d, src)
+        d.lock_ok = dst_is_mem
+    }
+    d.flag_read = ALU_FLAG_READ[i]
+    d.flag_write = FM_OSZAPC
+    finish(c, pfx, d)?
+}
+
+priv fn decode_alu_modrm(mut c: Cursor, pfx: Prefixes, alu_idx: u8, bits: u16, reg_dst: bool) -> x86_ir.DecodedInsn fails { DecodeError } {
+    let m = decode_modrm(mut c, pfx)?
+    let r = x86_ir.Operand.reg(gpr_reg(m.reg, bits, pfx.has_rex))
+    let rm = rm_gpr(m, bits, pfx.has_rex)
+    if reg_dst { finish_alu(c, pfx, alu_idx, bits, r, rm, false)? } else { finish_alu(c, pfx, alu_idx, bits, rm, r, m.is_mem)? }
+}
+
+priv fn decode_test_mr(mut c: Cursor, pfx: Prefixes, bits: u16) -> x86_ir.DecodedInsn fails { DecodeError } {
+    let m = decode_modrm(mut c, pfx)?
+    finish_test(c, pfx, bits, rm_gpr(m, bits, pfx.has_rex), x86_ir.Operand.reg(gpr_reg(m.reg, bits, pfx.has_rex)))?
+}
+
+priv fn decode_xchg_mr(mut c: Cursor, pfx: Prefixes, bits: u16) -> x86_ir.DecodedInsn fails { DecodeError } {
+    let m = decode_modrm(mut c, pfx)?
+    let a = rm_gpr(m, bits, pfx.has_rex)
+    let b = x86_ir.Operand.reg(gpr_reg(m.reg, bits, pfx.has_rex))
+    let d = draft_new(.Xchg, bits)
+    set_op2(mut d, a, b)
+    note_rw(mut d, a)
+    note_rw(mut d, b)
+    d.lock_ok = m.is_mem
+    finish(c, pfx, d)?
+}
+
+priv fn decode_mov_modrm(mut c: Cursor, pfx: Prefixes, bits: u16, reg_dst: bool) -> x86_ir.DecodedInsn fails { DecodeError } {
+    let m = decode_modrm(mut c, pfx)?
+    let r = x86_ir.Operand.reg(gpr_reg(m.reg, bits, pfx.has_rex))
+    let rm = rm_gpr(m, bits, pfx.has_rex)
+    if reg_dst { finish_mov(c, pfx, .Mov, bits, r, rm)? } else { finish_mov(c, pfx, .Mov, bits, rm, r)? }
+}
+
+priv fn decode_imul3(mut c: Cursor, pfx: Prefixes, osz: u16, is_i8: bool) -> x86_ir.DecodedInsn fails { DecodeError } {
+    let m = decode_modrm(mut c, pfx)?
+    let imm = if is_i8 { read_imm8_sext(mut c, osz)? } else { read_imm_z(mut c, osz)? }
+    let dst = x86_ir.Operand.reg(gpr_reg(m.reg, osz, pfx.has_rex))
+    let src = rm_gpr(m, osz, pfx.has_rex)
+    let d = draft_new(.Imul, osz)
+    set_op3(mut d, dst, src, imm)
+    note_write(mut d, dst)
+    note_read(mut d, src)
+    d.flag_write = FM_OSZAPC
+    finish(c, pfx, d)?
+}
+
+priv fn decode_string(c: Cursor, pfx: Prefixes, op: u8, osz: u16) -> x86_ir.DecodedInsn fails { DecodeError } {
+    let bits = if (op & 1u8) == 0u8 { 8u16 } else { osz }
+    let sz_b = (bits >> 3).to_u8()
+    let a_sz = addr_size(pfx)
+    let si = x86_ir.Operand.mem(x86_ir.MemOp {
+        disp: 0i64, base: addr_reg(6u8, a_sz), index: .None, scale: 1u8, seg: pfx.seg, size_bytes: sz_b
+    })
+    let di = x86_ir.Operand.mem(x86_ir.MemOp {
+        disp: 0i64, base: addr_reg(7u8, a_sz), index: .None, scale: 1u8, seg: .ES, size_bytes: sz_b
+    })
+    let acc = x86_ir.Operand.reg(gpr_reg(0u8, bits, pfx.has_rex))
+    let w_idx = if bits == 8u16 { 0u8 } else if bits == 16u16 { 1u8 } else if bits == 32u16 { 2u8 } else { 3u8 }
+    let mn: x86_ir.Mnemonic = match op & 0xFEu8 {
+        0xA4u8 => if w_idx == 0u8 { .Movsb } else if w_idx == 1u8 { .Movsw } else if w_idx == 2u8 { .Movsd } else { .Movsq }
+        0xA6u8 => if w_idx == 0u8 { .Cmpsb } else if w_idx == 1u8 { .Cmpsw } else if w_idx == 2u8 { .Cmpsd } else { .Cmpsq }
+        0xAAu8 => if w_idx == 0u8 { .Stosb } else if w_idx == 1u8 { .Stosw } else if w_idx == 2u8 { .Stosd } else { .Stosq }
+        0xACu8 => if w_idx == 0u8 { .Lodsb } else if w_idx == 1u8 { .Lodsw } else if w_idx == 2u8 { .Lodsd } else { .Lodsq }
+        _ => if w_idx == 0u8 { .Scasb } else if w_idx == 1u8 { .Scasw } else if w_idx == 2u8 { .Scasd } else { .Scasq }
+    }
+    let d = draft_new(mn, bits)
+    d.flag_read = x86_ir.FLAG_MASK_DF
+    let is_cmp = (op & 0xFEu8) == 0xA6u8 || (op & 0xFEu8) == 0xAEu8
+    if is_cmp {
+        d.flag_write = FM_OSZAPC
+    }
+    match op & 0xFEu8 {
+        0xA4u8 => {
+            set_op2(mut d, di, si)
+            d.gpr_read = BIT_RSI | BIT_RDI
+            d.gpr_write = BIT_RSI | BIT_RDI
+        }
+        0xA6u8 => {
+            set_op2(mut d, si, di)
+            d.gpr_read = BIT_RSI | BIT_RDI
+            d.gpr_write = BIT_RSI | BIT_RDI
+        }
+        0xAAu8 => {
+            set_op2(mut d, di, acc)
+            d.gpr_read = BIT_RAX | BIT_RDI
+            d.gpr_write = BIT_RDI
+        }
+        0xACu8 => {
+            set_op2(mut d, acc, si)
+            d.gpr_read = BIT_RSI
+            d.gpr_write = BIT_RAX | BIT_RSI
+        }
+        _ => {
+            set_op2(mut d, acc, di)
+            d.gpr_read = BIT_RAX | BIT_RDI
+            d.gpr_write = BIT_RDI
+        }
+    }
+    if pfx.rep_prefix == 0xF3u8 {
+        d.extra_flags |= x86_ir.InsnFlags.REP
+        d.gpr_read |= BIT_RCX
+        d.gpr_write |= BIT_RCX
+    } else if pfx.rep_prefix == 0xF2u8 && is_cmp {
+        d.extra_flags |= x86_ir.InsnFlags.REPNE
+        d.gpr_read |= BIT_RCX
+        d.gpr_write |= BIT_RCX
+    }
+    finish(c, pfx, d)?
+}
+
+priv fn decode_grp2(mut c: Cursor, pfx: Prefixes, op: u8, osz: u16) -> x86_ir.DecodedInsn fails { DecodeError } {
+    let bits = if (op & 1u8) == 0u8 { 8u16 } else { osz }
+    let m = decode_modrm(mut c, pfx)?
+    let mn = shift_mnemonic(c.rip, pfx, op, m)?
+    let dst = rm_gpr(m, bits, pfx.has_rex)
+    let cnt = if (op & 0xF0u8) == 0xC0u8 {
+        x86_ir.Operand.imm(cur_u8(mut c)?.to_u64(), 8u16)
+    } else if (op & 2u8) == 0u8 {
+        x86_ir.Operand.imm(1u64, 8u16)
+    } else {
+        x86_ir.Operand.reg(.CL)
+    }
+    let d = draft_new(mn, bits)
+    set_op2(mut d, dst, cnt)
+    note_rw(mut d, dst)
+    note_read(mut d, cnt)
+    d.flag_read = shift_flag_read(m.reg_op)
+    d.flag_write = shift_flag_write(m.reg_op)
+    finish(c, pfx, d)?
+}
+
+priv fn decode_grp11(mut c: Cursor, pfx: Prefixes, op: u8, bits: u16) -> x86_ir.DecodedInsn fails { DecodeError } {
+    let m = decode_modrm(mut c, pfx)?
+    if m.reg_op != 0u8 {
+        fail fail_unsup(c.rip, pfx, op, m.raw, false)
+    }
+    let imm = if bits == 8u16 {
+        x86_ir.Operand.imm(cur_u8(mut c)?.to_u64(), 8u16)
+    } else {
+        read_imm_z(mut c, bits)?
+    }
+    finish_mov(c, pfx, .Mov, bits, rm_gpr(m, bits, pfx.has_rex), imm)?
+}
+
+priv fn decode_flag_op(c: Cursor, pfx: Prefixes, op: u8) -> x86_ir.DecodedInsn fails { DecodeError } {
+    let mn: x86_ir.Mnemonic = match op {
+        0xF5u8 => .Cmc
+        0xF8u8 => .Clc
+        0xF9u8 => .Stc
+        0xFCu8 => .Cld
+        _ => .Std
+    }
+    let d = draft_new(mn, 0u16)
+    if op == 0xF5u8 {
+        d.flag_read = x86_ir.FLAG_MASK_CF
+        d.flag_write = x86_ir.FLAG_MASK_CF
+    } else if op == 0xF8u8 || op == 0xF9u8 {
+        d.flag_write = x86_ir.FLAG_MASK_CF
+    } else {
+        d.flag_write = x86_ir.FLAG_MASK_DF
+    }
+    finish(c, pfx, d)?
+}
+
+priv fn decode_grp3(mut c: Cursor, pfx: Prefixes, op: u8, bits: u16) -> x86_ir.DecodedInsn fails { DecodeError } {
+    let m = decode_modrm(mut c, pfx)?
+    let dst = rm_gpr(m, bits, pfx.has_rex)
+    match m.reg_op {
+        0u8 => {
+            let imm = if bits == 8u16 {
+                x86_ir.Operand.imm(cur_u8(mut c)?.to_u64(), 8u16)
+            } else {
+                read_imm_z(mut c, bits)?
+            }
+            let d = draft_new(.Test, bits)
+            set_op2(mut d, dst, imm)
+            note_read(mut d, dst)
+            d.flag_write = FM_OSZAPC
+            finish(c, pfx, d)?
+        }
+        2u8 => {
+            let d = draft_new(.Not, bits)
+            set_op1(mut d, dst)
+            note_rw(mut d, dst)
+            d.lock_ok = m.is_mem
+            finish(c, pfx, d)?
+        }
+        3u8 => {
+            let d = draft_new(.Neg, bits)
+            set_op1(mut d, dst)
+            note_rw(mut d, dst)
+            d.flag_write = FM_OSZAPC
+            d.lock_ok = m.is_mem
+            finish(c, pfx, d)?
+        }
+        4u8 | 5u8 => {
+            let d = draft_new(if m.reg_op == 4u8 { .Mul } else { .Imul }, bits)
+            set_op1(mut d, dst)
+            note_read(mut d, dst)
+            d.gpr_read |= BIT_RAX
+            d.gpr_write |= if bits == 8u16 { BIT_RAX } else { BIT_RAX | BIT_RDX }
+            d.flag_write = FM_OSZAPC
+            finish(c, pfx, d)?
+        }
+        6u8 | 7u8 => {
+            let d = draft_new(if m.reg_op == 6u8 { .Div } else { .Idiv }, bits)
+            set_op1(mut d, dst)
+            note_read(mut d, dst)
+            let pair = if bits == 8u16 { BIT_RAX } else { BIT_RAX | BIT_RDX }
+            d.gpr_read |= pair
+            d.gpr_write |= pair
+            d.flag_write = FM_OSZAPC
+            finish(c, pfx, d)?
+        }
+        _ => fail fail_unsup(c.rip, pfx, op, m.raw, false)
+    }
+}
+
+priv fn finish_inc_dec(c: Cursor, pfx: Prefixes, bits: u16, m: ModRm, is_dec: bool) -> x86_ir.DecodedInsn fails { DecodeError } {
+    let dst = rm_gpr(m, bits, pfx.has_rex)
+    let d = draft_new(if is_dec { .Dec } else { .Inc }, bits)
+    set_op1(mut d, dst)
+    note_rw(mut d, dst)
+    d.flag_write = FM_OSZAP
+    d.lock_ok = m.is_mem
+    finish(c, pfx, d)?
+}
+
+priv fn decode_grp4(mut c: Cursor, pfx: Prefixes, op: u8) -> x86_ir.DecodedInsn fails { DecodeError } {
+    let m = decode_modrm(mut c, pfx)?
+    if m.reg_op > 1u8 { fail fail_unsup(c.rip, pfx, op, m.raw, false) }
+    finish_inc_dec(c, pfx, 8u16, m, m.reg_op == 1u8)?
+}
+
+priv fn decode_grp5(mut c: Cursor, pfx: Prefixes, op: u8, osz: u16) -> x86_ir.DecodedInsn fails { DecodeError } {
+    let m = decode_modrm(mut c, pfx)?
+    match m.reg_op {
+        0u8 | 1u8 => finish_inc_dec(c, pfx, osz, m, m.reg_op == 1u8)?
+        2u8 => {
+            let target = rm_gpr(m, 64u16, pfx.has_rex)
+            let d = draft_new(.Call, 64u16)
+            d.flow = .IndirectCall
+            set_op1(mut d, target)
+            note_read(mut d, target)
+            d.gpr_read |= BIT_RSP
+            d.gpr_write |= BIT_RSP
+            finish(c, pfx, d)?
+        }
+        4u8 => {
+            let target = rm_gpr(m, 64u16, pfx.has_rex)
+            let d = draft_new(.Jmp, 64u16)
+            d.flow = .IndirectBranch
+            set_op1(mut d, target)
+            note_read(mut d, target)
+            finish(c, pfx, d)?
+        }
+        6u8 => {
+            let bits = op_size_d64(pfx)
+            finish_stack(c, pfx, bits, rm_gpr(m, bits, pfx.has_rex), false)?
+        }
+        _ => fail fail_unsup(c.rip, pfx, op, m.raw, false)
+    }
+}

@@ -1,0 +1,1134 @@
+namespace x86_decode_mini
+
+priv fn hex_nibble(c: u8) -> u8 {
+    if c >= '0' && c <= '9' {
+        c - '0'
+    } else if c >= 'a' && c <= 'f' {
+        c - 'a' + 10u8
+    } else {
+        c - 'A' + 10u8
+    }
+}
+
+priv fn from_hex(s: str) -> Vec<u8> {
+    let raw: [u8] = s
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw[i]
+        if c == ' ' || c == '_' {
+            i += 1
+        } else {
+            let hi = hex_nibble(c)
+            let lo = hex_nibble(raw[i + 1])
+            out.push((hi << 4) | lo)
+            i += 2
+        }
+    }
+    out
+}
+
+priv fn check_ok(hex: str, rip: u64, mn: x86_ir.Mnemonic, op_count: u8) -> x86_ir.DecodedInsn {
+    let buf = from_hex(hex)
+    let ins = decode(buf.view_of(), rip) catch {
+        _ => {
+            assert false
+            return x86_ir.DecodedInsn.invalid(rip)
+        }
+    }
+    assert ins.is_valid()
+    assert ins.ip == rip
+    assert ins.len.to_u64() == buf.len()
+    assert ins.mnemonic == mn
+    assert ins.op_count == op_count
+    ins
+}
+
+priv fn check_err(hex: str, rip: u64) -> DecodeError {
+    let buf = from_hex(hex)
+    try {
+        let _ = decode(buf.view_of(), rip)?
+        assert false
+        .Empty
+    } catch {
+        e => e
+    }
+}
+
+priv fn check_reg(op: x86_ir.Operand, r: x86_ir.Reg) {
+    assert op.kind == .Reg
+    assert op.reg == r
+    assert op.width_bits == r.bit_width()
+}
+
+priv fn check_imm(op: x86_ir.Operand, val: u64, bits: u16) {
+    assert op.kind == .Imm
+    assert op.imm == val
+    assert op.width_bits == bits
+}
+
+priv fn check_mem(
+    op: x86_ir.Operand,
+    base: x86_ir.Reg,
+    index: x86_ir.Reg,
+    scale: u8,
+    disp: i64,
+    seg: x86_ir.Reg,
+    size_bytes: u8
+) {
+    assert op.kind == .Mem
+    assert op.mem.base == base
+    assert op.mem.index == index
+    assert op.mem.scale == scale
+    assert op.mem.disp == disp
+    assert op.mem.seg == seg
+    assert op.mem.size_bytes == size_bytes
+    assert op.width_bits == size_bytes.to_u16() * 8u16
+}
+
+priv fn rm(r: x86_ir.Reg) -> u16 {
+    r.gpr_bit_mask()
+}
+
+// -----------------------------------------------------------------------------
+// 1-byte ALU, Group 1, and LOCK
+// -----------------------------------------------------------------------------
+
+test "alu one byte and group 1" {
+    let i0 = check_ok("00 c8", 0x1000u64, .Add, 2u8)
+    check_reg(i0.op(0u8), .AL)
+    check_reg(i0.op(1u8), .CL)
+    assert i0.op_size_bits == 8u16 && i0.gpr_read_mask == (rm(.RAX) | rm(.RCX)) && i0.gpr_write_mask == rm(.RAX)
+    assert i0.flag_read_mask == 0u8 && i0.flag_write_mask == x86_ir.FLAG_MASK_OSZAPC
+
+    let i1 = check_ok("01 c8", 0x1000u64, .Add, 2u8)
+    check_reg(i1.op(0u8), .EAX)
+    check_reg(i1.op(1u8), .ECX)
+    assert i1.op_size_bits == 32u16 && i1.flags == 0u32
+
+    let i2 = check_ok("48 01 c8", 0x1000u64, .Add, 2u8)
+    check_reg(i2.op(0u8), .RAX)
+    check_reg(i2.op(1u8), .RCX)
+    assert i2.op_size_bits == 64u16 && i2.has_flag(x86_ir.InsnFlags.REX)
+
+    let i3 = check_ok("48 03 03", 0x1000u64, .Add, 2u8)
+    check_reg(i3.op(0u8), .RAX)
+    check_mem(i3.op(1u8), .RBX, .None, 1u8, 0i64, .None, 8u8)
+    assert i3.gpr_read_mask == (rm(.RAX) | rm(.RBX)) && i3.gpr_write_mask == rm(.RAX)
+
+    let i4 = check_ok("0c 12", 0x1000u64, .Or, 2u8)
+    check_reg(i4.op(0u8), .AL)
+    check_imm(i4.op(1u8), 0x12u64, 8u16)
+
+    let i5 = check_ok("48 83 d0 ff", 0x1000u64, .Adc, 2u8)
+    check_reg(i5.op(0u8), .RAX)
+    check_imm(i5.op(1u8), 0xFFFF_FFFF_FFFF_FFFFu64, 64u16)
+    assert i5.op(1u8).imm_i64() == -1i64
+    assert i5.flag_read_mask == x86_ir.FLAG_MASK_CF && i5.flag_write_mask == x86_ir.FLAG_MASK_OSZAPC
+
+    let i6 = check_ok("19 57 08", 0x1000u64, .Sbb, 2u8)
+    check_mem(i6.op(0u8), .RDI, .None, 1u8, 8i64, .None, 4u8)
+    check_reg(i6.op(1u8), .EDX)
+    assert i6.flag_read_mask == x86_ir.FLAG_MASK_CF
+    assert i6.gpr_read_mask == (rm(.RDI) | rm(.RDX)) && i6.gpr_write_mask == 0u16
+
+    let i7 = check_ok("4d 21 c8", 0x1000u64, .And, 2u8)
+    check_reg(i7.op(0u8), .R8)
+    check_reg(i7.op(1u8), .R9)
+
+    let i8 = check_ok("66 41 81 ea 34 12", 0x1000u64, .Sub, 2u8)
+    check_reg(i8.op(0u8), .R10W)
+    check_imm(i8.op(1u8), 0x1234u64, 16u16)
+
+    let i9 = check_ok("31 c0", 0x1000u64, .Xor, 2u8)
+    check_reg(i9.op(0u8), .EAX)
+    check_reg(i9.op(1u8), .EAX)
+
+    let i10 = check_ok("49 83 ff 7f", 0x1000u64, .Cmp, 2u8)
+    check_reg(i10.op(0u8), .R15)
+    check_imm(i10.op(1u8), 0x7Fu64, 64u16)
+    assert i10.gpr_read_mask == rm(.R15) && i10.gpr_write_mask == 0u16
+
+    let i11 = check_ok("48 3d 00 ff ff ff", 0x1000u64, .Cmp, 2u8)
+    check_reg(i11.op(0u8), .RAX)
+    assert i11.op(1u8).imm_i64() == -0x100i64 && i11.op(1u8).width_bits == 64u16
+
+    let i12 = check_ok("80 00 05", 0x1000u64, .Add, 2u8)
+    check_mem(i12.op(0u8), .RAX, .None, 1u8, 0i64, .None, 1u8)
+    check_imm(i12.op(1u8), 5u64, 8u16)
+
+    let i13 = check_ok("83 c0 ff", 0x1000u64, .Add, 2u8)
+    check_imm(i13.op(1u8), 0xFFFF_FFFFu64, 32u16)
+
+    let i14 = check_ok("f0 48 01 08", 0x1000u64, .Add, 2u8)
+    assert i14.is_lock() && i14.has_flag(x86_ir.InsnFlags.REX)
+    check_mem(i14.op(0u8), .RAX, .None, 1u8, 0i64, .None, 8u8)
+    check_reg(i14.op(1u8), .RCX)
+
+    let i15 = check_ok("f0 83 6b 10 01", 0x1000u64, .Sub, 2u8)
+    assert i15.is_lock()
+    check_mem(i15.op(0u8), .RBX, .None, 1u8, 0x10i64, .None, 4u8)
+    check_imm(i15.op(1u8), 1u64, 32u16)
+}
+
+// -----------------------------------------------------------------------------
+// MOV, REX byte registers (SPL..DIL vs AH..BH), MOVABS, and Group 11
+// -----------------------------------------------------------------------------
+
+test "mov rex byte regs and movabs" {
+    let a = check_ok("88 e0", 0x1000u64, .Mov, 2u8)
+    check_reg(a.op(0u8), .AL)
+    check_reg(a.op(1u8), .AH)
+    assert !a.has_flag(x86_ir.InsnFlags.REX)
+
+    let b = check_ok("88 fc", 0x1000u64, .Mov, 2u8)
+    check_reg(b.op(0u8), .AH)
+    check_reg(b.op(1u8), .BH)
+
+    let c = check_ok("40 88 e0", 0x1000u64, .Mov, 2u8)
+    check_reg(c.op(0u8), .AL)
+    check_reg(c.op(1u8), .SPL)
+    assert c.has_flag(x86_ir.InsnFlags.REX)
+
+    let d = check_ok("40 88 f5", 0x1000u64, .Mov, 2u8)
+    check_reg(d.op(0u8), .BPL)
+    check_reg(d.op(1u8), .SIL)
+
+    let e = check_ok("44 88 c7", 0x1000u64, .Mov, 2u8)
+    check_reg(e.op(0u8), .DIL)
+    check_reg(e.op(1u8), .R8L)
+
+    let f = check_ok("b4 55", 0x1000u64, .Mov, 2u8)
+    check_reg(f.op(0u8), .AH)
+    check_imm(f.op(1u8), 0x55u64, 8u16)
+
+    let g = check_ok("40 b4 55", 0x1000u64, .Mov, 2u8)
+    check_reg(g.op(0u8), .SPL)
+    check_imm(g.op(1u8), 0x55u64, 8u16)
+
+    let h = check_ok("41 b7 aa", 0x1000u64, .Mov, 2u8)
+    check_reg(h.op(0u8), .R15L)
+    check_imm(h.op(1u8), 0xAAu64, 8u16)
+
+    let m32 = check_ok("b8 00 00 00 80", 0x1000u64, .Mov, 2u8)
+    check_reg(m32.op(0u8), .EAX)
+    check_imm(m32.op(1u8), 0x8000_0000u64, 32u16)
+
+    let m64 = check_ok("48 b8 88 77 66 55 44 33 22 11", 0x1000u64, .Mov, 2u8)
+    check_reg(m64.op(0u8), .RAX)
+    check_imm(m64.op(1u8), 0x1122_3344_5566_7788u64, 64u16)
+
+    let mi = check_ok("49 c7 c4 ff ff ff ff", 0x1000u64, .Mov, 2u8)
+    check_reg(mi.op(0u8), .R12)
+    assert mi.op(1u8).imm_i64() == -1i64 && mi.op(1u8).width_bits == 64u16
+
+    let m16 = check_ok("66 b8 34 12", 0x1000u64, .Mov, 2u8)
+    check_reg(m16.op(0u8), .AX)
+    check_imm(m16.op(1u8), 0x1234u64, 16u16)
+
+    let mb = check_ok("c6 00 7f", 0x1000u64, .Mov, 2u8)
+    check_mem(mb.op(0u8), .RAX, .None, 1u8, 0i64, .None, 1u8)
+    check_imm(mb.op(1u8), 0x7Fu64, 8u16)
+
+    let mq = check_ok("48 c7 00 fe ff ff ff", 0x1000u64, .Mov, 2u8)
+    check_mem(mq.op(0u8), .RAX, .None, 1u8, 0i64, .None, 8u8)
+    assert mq.op(1u8).imm_i64() == -2i64
+}
+
+// -----------------------------------------------------------------------------
+// ModRM, SIB, RIP-relative, segment overrides, and 32-bit address override
+// -----------------------------------------------------------------------------
+
+test "modrm sib rip relative segments and addr32" {
+    let sib1 = check_ok("c7 44 c8 10 ef be ad de", 0x1000u64, .Mov, 2u8)
+    check_mem(sib1.op(0u8), .RAX, .RCX, 8u8, 0x10i64, .None, 4u8)
+    check_imm(sib1.op(1u8), 0xDEAD_BEEFu64, 32u16)
+    assert sib1.gpr_read_mask == (rm(.RAX) | rm(.RCX)) && sib1.gpr_write_mask == 0u16
+
+    let rip_p = check_ok("48 8b 05 34 12 00 00", 0x2000u64, .Mov, 2u8)
+    check_reg(rip_p.op(0u8), .RAX)
+    check_mem(rip_p.op(1u8), .RIP, .None, 1u8, 0x1234i64, .None, 8u8)
+    assert rip_p.op(1u8).mem.is_ip_rel() && rip_p.gpr_read_mask == 0u16 && rip_p.gpr_write_mask == rm(.RAX)
+
+    let rip_n = check_ok("44 8b 05 f0 ff ff ff", 0x2000u64, .Mov, 2u8)
+    check_reg(rip_n.op(0u8), .R8D)
+    check_mem(rip_n.op(1u8), .RIP, .None, 1u8, -0x10i64, .None, 4u8)
+
+    // REX.B=1 with mod=00 rm_low=5 is still RIP-relative
+    let rip_b = check_ok("49 8b 05 04 00 00 00", 0x2000u64, .Mov, 2u8)
+    check_mem(rip_b.op(1u8), .RIP, .None, 1u8, 4i64, .None, 8u8)
+
+    // gs:[0x30] and fs:[0x60] (SIB base_low=5, mod=00 -> no base + disp32)
+    let gs = check_ok("65 48 8b 04 25 30 00 00 00", 0x1000u64, .Mov, 2u8)
+    check_mem(gs.op(1u8), .None, .None, 1u8, 0x30i64, .GS, 8u8)
+
+    let fs = check_ok("64 48 8b 04 25 60 00 00 00", 0x1000u64, .Mov, 2u8)
+    check_mem(fs.op(1u8), .None, .None, 1u8, 0x60i64, .FS, 8u8)
+
+    let r12 = check_ok("41 8b 04 24", 0x1000u64, .Mov, 2u8)
+    check_mem(r12.op(1u8), .R12, .None, 1u8, 0i64, .None, 4u8)
+
+    let r13 = check_ok("41 8b 45 00", 0x1000u64, .Mov, 2u8)
+    check_mem(r13.op(1u8), .R13, .None, 1u8, 0i64, .None, 4u8)
+
+    // REX.X=1 allows R12 as SIB index
+    let r13_r12 = check_ok("43 8b 44 a5 20", 0x1000u64, .Mov, 2u8)
+    check_mem(r13_r12.op(1u8), .R13, .R12, 4u8, 0x20i64, .None, 4u8)
+    assert r13_r12.gpr_read_mask == (rm(.R13) | rm(.R12))
+
+    let r14 = check_ok("41 8b 86 00 10 00 00", 0x1000u64, .Mov, 2u8)
+    check_mem(r14.op(1u8), .R14, .None, 1u8, 0x1000i64, .None, 4u8)
+
+    // REX.B=1 with SIB base_low=5 mod=00 is still disp32-only (no R13 base)
+    let sib_b5 = check_ok("41 8b 04 25 20 00 00 00", 0x1000u64, .Mov, 2u8)
+    check_mem(sib_b5.op(1u8), .None, .None, 1u8, 0x20i64, .None, 4u8)
+
+    // 32-bit address-size override (0x67)
+    let a32_i = check_ok("67 8b 04 4d 40 00 00 00", 0x1000u64, .Mov, 2u8)
+    assert a32_i.addr_size_bits == 32u8
+    check_mem(a32_i.op(1u8), .None, .ECX, 2u8, 0x40i64, .None, 4u8)
+
+    let a32_bi = check_ok("67 8b 44 93 04", 0x1000u64, .Mov, 2u8)
+    check_mem(a32_bi.op(1u8), .EBX, .EDX, 4u8, 4i64, .None, 4u8)
+
+    let eip_r = check_ok("67 8b 05 08 00 00 00", 0x1000u64, .Mov, 2u8)
+    check_mem(eip_r.op(1u8), .EIP, .None, 1u8, 8i64, .None, 4u8)
+
+    // Other segment overrides (CS/SS/DS/ES), last wins
+    let cs = check_ok("2e 8b 00", 0x1000u64, .Mov, 2u8)
+    assert cs.op(1u8).mem.seg == .CS
+    let ss = check_ok("36 8b 00", 0x1000u64, .Mov, 2u8)
+    assert ss.op(1u8).mem.seg == .SS
+    let ds = check_ok("3e 8b 00", 0x1000u64, .Mov, 2u8)
+    assert ds.op(1u8).mem.seg == .DS
+    let es = check_ok("2e 26 8b 00", 0x1000u64, .Mov, 2u8)
+    assert es.op(1u8).mem.seg == .ES
+}
+
+// -----------------------------------------------------------------------------
+// MOFFS, MOVSXD, LEA, XCHG, NOP, PAUSE
+// -----------------------------------------------------------------------------
+
+test "moffs movsxd lea xchg nop pause" {
+    let mf64 = check_ok("65 48 a1 30 00 00 00 00 00 00 00", 0x1000u64, .Mov, 2u8)
+    check_reg(mf64.op(0u8), .RAX)
+    check_mem(mf64.op(1u8), .None, .None, 1u8, 0x30i64, .GS, 8u8)
+    assert mf64.gpr_read_mask == 0u16 && mf64.gpr_write_mask == rm(.RAX)
+
+    let mf8_st = check_ok("67 a2 10 20 30 40", 0x1000u64, .Mov, 2u8)
+    check_mem(mf8_st.op(0u8), .None, .None, 1u8, 0x4030_2010i64, .None, 1u8)
+    check_reg(mf8_st.op(1u8), .AL)
+    assert mf8_st.gpr_read_mask == rm(.RAX) && mf8_st.gpr_write_mask == 0u16
+
+    let mf32_st = check_ok("67 a3 04 00 00 00", 0x1000u64, .Mov, 2u8)
+    check_mem(mf32_st.op(0u8), .None, .None, 1u8, 4i64, .None, 4u8)
+    check_reg(mf32_st.op(1u8), .EAX)
+
+    let sxd1 = check_ok("48 63 c1", 0x1000u64, .Movsxd, 2u8)
+    check_reg(sxd1.op(0u8), .RAX)
+    check_reg(sxd1.op(1u8), .ECX)
+
+    let sxd2 = check_ok("4c 63 5c 24 08", 0x1000u64, .Movsxd, 2u8)
+    check_reg(sxd2.op(0u8), .R11)
+    check_mem(sxd2.op(1u8), .RSP, .None, 1u8, 8i64, .None, 4u8)
+
+    let lea1 = check_ok("48 8d 44 cb e0", 0x1000u64, .Lea, 2u8)
+    check_reg(lea1.op(0u8), .RAX)
+    check_mem(lea1.op(1u8), .RBX, .RCX, 8u8, -0x20i64, .None, 0u8)
+    assert lea1.gpr_read_mask == (rm(.RBX) | rm(.RCX)) && lea1.gpr_write_mask == rm(.RAX)
+
+    let lea2 = check_ok("4c 8d 0d 00 01 00 00", 0x1000u64, .Lea, 2u8)
+    check_reg(lea2.op(0u8), .R9)
+    check_mem(lea2.op(1u8), .RIP, .None, 1u8, 0x100i64, .None, 0u8)
+
+    let x1 = check_ok("91", 0x1000u64, .Xchg, 2u8)
+    check_reg(x1.op(0u8), .ECX)
+    check_reg(x1.op(1u8), .EAX)
+    assert x1.gpr_read_mask == (rm(.RAX) | rm(.RCX)) && x1.gpr_write_mask == (rm(.RAX) | rm(.RCX))
+
+    let x2 = check_ok("49 90", 0x1000u64, .Xchg, 2u8)
+    check_reg(x2.op(0u8), .R8)
+    check_reg(x2.op(1u8), .RAX)
+
+    let x3 = check_ok("41 90", 0x1000u64, .Xchg, 2u8)
+    check_reg(x3.op(0u8), .R8D)
+    check_reg(x3.op(1u8), .EAX)
+
+    let x4 = check_ok("f0 87 11", 0x1000u64, .Xchg, 2u8)
+    assert x4.is_lock()
+    check_mem(x4.op(0u8), .RCX, .None, 1u8, 0i64, .None, 4u8)
+    check_reg(x4.op(1u8), .EDX)
+
+    let n1 = check_ok("90", 0x1000u64, .Nop, 0u8)
+    assert n1.gpr_read_mask == 0u16 && n1.gpr_write_mask == 0u16
+    let _ = check_ok("48 90", 0x1000u64, .Nop, 0u8)
+    let _ = check_ok("66 90", 0x1000u64, .Nop, 0u8)
+    let p = check_ok("f3 90", 0x1000u64, .Pause, 0u8)
+    assert !p.is_rep()
+}
+
+// -----------------------------------------------------------------------------
+// PUSH/POP, PUSHFQ/POPFQ, sign-extensions, and flag instructions
+// -----------------------------------------------------------------------------
+
+test "push pop pushfq popfq sign ext and flags" {
+    let p1 = check_ok("50", 0x1000u64, .Push, 1u8)
+    check_reg(p1.op(0u8), .RAX)
+    assert p1.gpr_read_mask == (rm(.RAX) | rm(.RSP)) && p1.gpr_write_mask == rm(.RSP)
+
+    let p2 = check_ok("41 57", 0x1000u64, .Push, 1u8)
+    check_reg(p2.op(0u8), .R15)
+
+    let p3 = check_ok("66 50", 0x1000u64, .Push, 1u8)
+    check_reg(p3.op(0u8), .AX)
+
+    let p4 = check_ok("6a ff", 0x1000u64, .Push, 1u8)
+    assert p4.op(0u8).imm_i64() == -1i64 && p4.op(0u8).width_bits == 64u16
+
+    let p5 = check_ok("68 56 34 12 00", 0x1000u64, .Push, 1u8)
+    check_imm(p5.op(0u8), 0x123456u64, 64u16)
+
+    let p6 = check_ok("ff 74 24 18", 0x1000u64, .Push, 1u8)
+    check_mem(p6.op(0u8), .RSP, .None, 1u8, 0x18i64, .None, 8u8)
+
+    let o1 = check_ok("5d", 0x1000u64, .Pop, 1u8)
+    check_reg(o1.op(0u8), .RBP)
+    assert o1.gpr_read_mask == rm(.RSP) && o1.gpr_write_mask == (rm(.RBP) | rm(.RSP))
+
+    let o2 = check_ok("41 5c", 0x1000u64, .Pop, 1u8)
+    check_reg(o2.op(0u8), .R12)
+
+    let o3 = check_ok("8f 00", 0x1000u64, .Pop, 1u8)
+    check_mem(o3.op(0u8), .RAX, .None, 1u8, 0i64, .None, 8u8)
+    assert o3.gpr_read_mask == (rm(.RAX) | rm(.RSP)) && o3.gpr_write_mask == rm(.RSP)
+
+    let pf = check_ok("9c", 0x1000u64, .Pushfq, 0u8)
+    assert pf.flag_read_mask == 0x7Fu8 && pf.flag_write_mask == 0u8
+    let qf = check_ok("9d", 0x1000u64, .Popfq, 0u8)
+    assert qf.flag_read_mask == 0u8 && qf.flag_write_mask == 0x7Fu8
+    let _ = check_ok("66 9c", 0x1000u64, .Pushf, 0u8)
+    let _ = check_ok("66 9d", 0x1000u64, .Popf, 0u8)
+
+    let _ = check_ok("66 98", 0x1000u64, .Cbw, 0u8)
+    let _ = check_ok("98", 0x1000u64, .Cwde, 0u8)
+    let cdqe = check_ok("48 98", 0x1000u64, .Cdqe, 0u8)
+    assert cdqe.gpr_read_mask == rm(.RAX) && cdqe.gpr_write_mask == rm(.RAX)
+
+    let _ = check_ok("66 99", 0x1000u64, .Cwd, 0u8)
+    let _ = check_ok("99", 0x1000u64, .Cdq, 0u8)
+    let cqo = check_ok("48 99", 0x1000u64, .Cqo, 0u8)
+    assert cqo.gpr_read_mask == rm(.RAX) && cqo.gpr_write_mask == rm(.RDX)
+
+    let sahf = check_ok("9e", 0x1000u64, .Sahf, 0u8)
+    assert sahf.flag_write_mask == 0x1Fu8 && sahf.gpr_read_mask == rm(.RAX)
+    let lahf = check_ok("9f", 0x1000u64, .Lahf, 0u8)
+    assert lahf.flag_read_mask == 0x1Fu8 && lahf.gpr_write_mask == rm(.RAX)
+
+    let clc = check_ok("f8", 0x1000u64, .Clc, 0u8)
+    assert clc.flag_write_mask == x86_ir.FLAG_MASK_CF && clc.flag_read_mask == 0u8
+    let stc = check_ok("f9", 0x1000u64, .Stc, 0u8)
+    assert stc.flag_write_mask == x86_ir.FLAG_MASK_CF
+    let cld = check_ok("fc", 0x1000u64, .Cld, 0u8)
+    assert cld.flag_write_mask == x86_ir.FLAG_MASK_DF
+    let std = check_ok("fd", 0x1000u64, .Std, 0u8)
+    assert std.flag_write_mask == x86_ir.FLAG_MASK_DF
+    let cmc = check_ok("f5", 0x1000u64, .Cmc, 0u8)
+    assert cmc.flag_read_mask == x86_ir.FLAG_MASK_CF && cmc.flag_write_mask == x86_ir.FLAG_MASK_CF
+}
+
+// -----------------------------------------------------------------------------
+// TEST, Group 2 shifts/rotates, IMUL, Group 3, Group 4, Group 5
+// -----------------------------------------------------------------------------
+
+test "test shifts group 2 and group 3 4 5" {
+    let t0 = check_ok("a8 80", 0x1000u64, .Test, 2u8)
+    check_reg(t0.op(0u8), .AL)
+    check_imm(t0.op(1u8), 0x80u64, 8u16)
+    assert t0.gpr_read_mask == rm(.RAX) && t0.gpr_write_mask == 0u16
+
+    let t1 = check_ok("48 a9 ff ff ff ff", 0x1000u64, .Test, 2u8)
+    assert t1.op(1u8).imm_i64() == -1i64
+    let _ = check_ok("a9 00 10 00 00", 0x1000u64, .Test, 2u8)
+    let _ = check_ok("4d 85 c8", 0x1000u64, .Test, 2u8)
+    let _ = check_ok("f6 01 01", 0x1000u64, .Test, 2u8)
+    let _ = check_ok("f7 02 00 ff 00 00", 0x1000u64, .Test, 2u8)
+
+    let s0 = check_ok("d0 c0", 0x1000u64, .Rol, 2u8)
+    check_reg(s0.op(0u8), .AL)
+    check_imm(s0.op(1u8), 1u64, 8u16)
+    assert s0.flag_write_mask == (x86_ir.FLAG_MASK_OF | x86_ir.FLAG_MASK_CF)
+
+    let s1 = check_ok("d3 c8", 0x1000u64, .Ror, 2u8)
+    check_reg(s1.op(1u8), .CL)
+    assert s1.gpr_read_mask == (rm(.RAX) | rm(.RCX))
+
+    let s2 = check_ok("48 c1 d0 03", 0x1000u64, .Rcl, 2u8)
+    assert s2.flag_read_mask == x86_ir.FLAG_MASK_CF
+
+    let s3 = check_ok("41 c1 d9 05", 0x1000u64, .Rcr, 2u8)
+    check_reg(s3.op(0u8), .R9D)
+    assert s3.flag_read_mask == x86_ir.FLAG_MASK_CF
+
+    let _ = check_ok("48 c1 e0 04", 0x1000u64, .Shl, 2u8)
+    let _ = check_ok("48 d3 e9", 0x1000u64, .Shr, 2u8)
+    let _ = check_ok("d1 fa", 0x1000u64, .Sar, 2u8)
+    let s4 = check_ok("48 c1 78 08 07", 0x1000u64, .Sar, 2u8)
+    check_mem(s4.op(0u8), .RAX, .None, 1u8, 8i64, .None, 8u8)
+    check_imm(s4.op(1u8), 7u64, 8u16)
+
+    let nt = check_ok("48 f7 d0", 0x1000u64, .Not, 1u8)
+    assert nt.flag_write_mask == 0u8
+    let _ = check_ok("f6 11", 0x1000u64, .Not, 1u8)
+    let ng = check_ok("f0 f7 18", 0x1000u64, .Neg, 1u8)
+    assert ng.is_lock() && ng.flag_write_mask == x86_ir.FLAG_MASK_OSZAPC
+
+    let m8 = check_ok("f6 e1", 0x1000u64, .Mul, 1u8)
+    assert m8.gpr_read_mask == (rm(.RAX) | rm(.RCX)) && m8.gpr_write_mask == rm(.RAX)
+    let m64 = check_ok("48 f7 e3", 0x1000u64, .Mul, 1u8)
+    assert m64.gpr_write_mask == (rm(.RAX) | rm(.RDX))
+
+    let im1 = check_ok("49 f7 ea", 0x1000u64, .Imul, 1u8)
+    check_reg(im1.op(0u8), .R10)
+    let im2 = check_ok("4c 0f af 44 24 20", 0x1000u64, .Imul, 2u8)
+    check_reg(im2.op(0u8), .R8)
+    check_mem(im2.op(1u8), .RSP, .None, 1u8, 0x20i64, .None, 8u8)
+    let im3 = check_ok("48 6b c3 fb", 0x1000u64, .Imul, 3u8)
+    assert im3.op(2u8).imm_i64() == -5i64 && im3.gpr_read_mask == rm(.RBX) && im3.gpr_write_mask == rm(.RAX)
+    let im4 = check_ok("69 ca 45 23 01 00", 0x1000u64, .Imul, 3u8)
+    check_imm(im4.op(2u8), 0x12345u64, 32u16)
+
+    let d8 = check_ok("41 f6 f0", 0x1000u64, .Div, 1u8)
+    assert d8.gpr_read_mask == (rm(.RAX) | rm(.R8)) && d8.gpr_write_mask == rm(.RAX)
+    let d64 = check_ok("48 f7 f1", 0x1000u64, .Div, 1u8)
+    assert d64.gpr_read_mask == (rm(.RAX) | rm(.RDX) | rm(.RCX))
+    assert d64.gpr_write_mask == (rm(.RAX) | rm(.RDX))
+    let _ = check_ok("f7 3e", 0x1000u64, .Idiv, 1u8)
+    let _ = check_ok("49 f7 fb", 0x1000u64, .Idiv, 1u8)
+
+    // INC/DEC preserve CF!
+    let inc = check_ok("fe c0", 0x1000u64, .Inc, 1u8)
+    assert inc.flag_write_mask == 0x3Eu8
+    let _ = check_ok("fe 08", 0x1000u64, .Dec, 1u8)
+    let _ = check_ok("48 ff c0", 0x1000u64, .Inc, 1u8)
+    let dec = check_ok("41 ff ce", 0x1000u64, .Dec, 1u8)
+    assert dec.flag_write_mask == 0x3Eu8
+    let linc = check_ok("f0 48 ff 01", 0x1000u64, .Inc, 1u8)
+    assert linc.is_lock()
+}
+
+// -----------------------------------------------------------------------------
+// String instructions
+// -----------------------------------------------------------------------------
+
+test "string ops with rep and repne" {
+    let s0 = check_ok("a4", 0x1000u64, .Movsb, 2u8)
+    assert !s0.is_rep() && s0.gpr_read_mask == (rm(.RSI) | rm(.RDI))
+    assert s0.flag_read_mask == x86_ir.FLAG_MASK_DF && s0.flag_write_mask == 0u8
+    check_mem(s0.op(0u8), .RDI, .None, 1u8, 0i64, .ES, 1u8)
+    check_mem(s0.op(1u8), .RSI, .None, 1u8, 0i64, .None, 1u8)
+
+    let s1 = check_ok("f3 a4", 0x1000u64, .Movsb, 2u8)
+    assert s1.is_rep() && (s1.gpr_read_mask & rm(.RCX)) != 0u16 && (s1.gpr_write_mask & rm(.RCX)) != 0u16
+
+    let s2 = check_ok("f3 48 a5", 0x1000u64, .Movsq, 2u8)
+    assert s2.is_rep() && s2.op_size_bits == 64u16
+
+    let _ = check_ok("66 a5", 0x1000u64, .Movsw, 2u8)
+    let s3 = check_ok("a5", 0x1000u64, .Movsd, 2u8)
+    assert s3.op(0u8).kind == .Mem && s3.op(1u8).kind == .Mem
+
+    let _ = check_ok("a6", 0x1000u64, .Cmpsb, 2u8)
+    let s4 = check_ok("f3 a6", 0x1000u64, .Cmpsb, 2u8)
+    assert s4.is_rep() && s4.flag_write_mask == x86_ir.FLAG_MASK_OSZAPC
+    let s5 = check_ok("f2 a7", 0x1000u64, .Cmpsd, 2u8)
+    assert s5.is_repne()
+    let _ = check_ok("aa", 0x1000u64, .Stosb, 2u8)
+    let s6 = check_ok("f3 48 ab", 0x1000u64, .Stosq, 2u8)
+    check_reg(s6.op(1u8), .RAX)
+    assert s6.gpr_read_mask == (rm(.RAX) | rm(.RDI) | rm(.RCX))
+    assert s6.gpr_write_mask == (rm(.RDI) | rm(.RCX))
+    let _ = check_ok("f3 ab", 0x1000u64, .Stosd, 2u8)
+    let s7 = check_ok("ac", 0x1000u64, .Lodsb, 2u8)
+    check_reg(s7.op(0u8), .AL)
+    let _ = check_ok("ad", 0x1000u64, .Lodsd, 2u8)
+    let s8 = check_ok("f2 ae", 0x1000u64, .Scasb, 2u8)
+    assert s8.is_repne() && s8.flag_write_mask == x86_ir.FLAG_MASK_OSZAPC
+    let _ = check_ok("66 af", 0x1000u64, .Scasw, 2u8)
+
+    // 32-bit address override switches RDI/RSI to EDI/ESI
+    let s9 = check_ok("67 f3 a4", 0x1000u64, .Movsb, 2u8)
+    check_mem(s9.op(0u8), .EDI, .None, 1u8, 0i64, .ES, 1u8)
+    check_mem(s9.op(1u8), .ESI, .None, 1u8, 0i64, .None, 1u8)
+}
+
+// -----------------------------------------------------------------------------
+// Control flow
+// -----------------------------------------------------------------------------
+
+test "control flow branches calls and returns" {
+    let r = check_ok("c3", 0x1000u64, .Ret, 0u8)
+    assert r.flow == .Return && r.gpr_read_mask == rm(.RSP) && r.gpr_write_mask == rm(.RSP)
+    let ri = check_ok("c2 20 00", 0x1000u64, .Ret, 1u8)
+    assert ri.flow == .Return
+    check_imm(ri.op(0u8), 0x20u64, 16u16)
+    let lv = check_ok("c9", 0x1000u64, .Leave, 0u8)
+    assert lv.gpr_read_mask == rm(.RBP) && lv.gpr_write_mask == (rm(.RSP) | rm(.RBP))
+    let i3 = check_ok("cc", 0x1000u64, .Int3, 0u8)
+    assert i3.flow == .Interrupt
+    let intn = check_ok("cd 2e", 0x1000u64, .Int, 1u8)
+    assert intn.flow == .Interrupt
+    check_imm(intn.op(0u8), 0x2Eu64, 8u16)
+
+    // call 0x0 from 0x19d: 0x19d + 5 + (-0x1a2) = 0
+    let c1 = check_ok("e8 5e fe ff ff", 0x19Du64, .Call, 1u8)
+    assert c1.flow == .Call && c1.op(0u8).kind == .NearBranch && c1.op(0u8).imm == 0u64
+    let c2 = check_ok("ff d0", 0x1000u64, .Call, 1u8)
+    assert c2.flow == .IndirectCall
+    check_reg(c2.op(0u8), .RAX)
+    let c3 = check_ok("ff 15 40 00 00 00", 0x1000u64, .Call, 1u8)
+    assert c3.flow == .IndirectCall
+    check_mem(c3.op(0u8), .RIP, .None, 1u8, 0x40i64, .None, 8u8)
+
+    let j1 = check_ok("e9 51 fe ff ff", 0x1AAu64, .Jmp, 1u8)
+    assert j1.flow == .UnconditionalBranch && j1.op(0u8).imm == 0u64
+    let j2 = check_ok("41 ff e3", 0x1000u64, .Jmp, 1u8)
+    assert j2.flow == .IndirectBranch
+    check_reg(j2.op(0u8), .R11)
+    let j3 = check_ok("ff 24 c8", 0x1000u64, .Jmp, 1u8)
+    assert j3.flow == .IndirectBranch
+    let j4 = check_ok("eb 22", 0x1B5u64, .Jmp, 1u8)
+    assert j4.flow == .UnconditionalBranch && j4.op(0u8).imm == 0x1D9u64
+
+    // All 16 Jcc rel8
+    let jcc_mns: [x86_ir.Mnemonic; 16] = [
+        .Jo, .Jno, .Jb, .Jae, .Je, .Jne, .Jbe, .Ja,
+        .Js, .Jns, .Jp, .Jnp, .Jl, .Jge, .Jle, .Jg
+    ]
+    for cc in 0u8..16u8 {
+        let bytes: [u8; 2] = [0x70u8 + cc, 0x10u8]
+        let ins = decode(bytes, 0x1000u64)?
+        assert ins.mnemonic == jcc_mns[cc.to_u64()]
+        assert ins.flow == .ConditionalBranch
+        assert ins.cond.to_x86_nibble() == .Some(cc)
+        assert ins.op(0u8).imm == 0x1012u64
+        assert ins.flag_read_mask != 0u8
+    }
+
+    let jr = check_ok("e3 00", 0x1D7u64, .Jrcxz, 1u8)
+    assert jr.flow == .ConditionalBranch && jr.cond == .None && jr.gpr_read_mask == rm(.RCX)
+    let _ = check_ok("67 e3 fe", 0x1000u64, .Jecxz, 1u8)
+
+    let je32 = check_ok("0f 84 21 fe ff ff", 0x1D9u64, .Je, 1u8)
+    assert je32.flow == .ConditionalBranch && je32.cond == .E && je32.op(0u8).imm == 0u64
+    let jg32 = check_ok("0f 8f 0f fe ff ff", 0x1EBu64, .Jg, 1u8)
+    assert jg32.cond == .G && jg32.op(0u8).imm == 0u64
+    assert jg32.flag_read_mask == (x86_ir.FLAG_MASK_ZF | x86_ir.FLAG_MASK_SF | x86_ir.FLAG_MASK_OF)
+}
+
+// -----------------------------------------------------------------------------
+// 0F integer: CMOVcc, SETcc, MOVZX/MOVSX, BSWAP
+// -----------------------------------------------------------------------------
+
+test "two byte cmovcc setcc movzx movsx bswap" {
+    let cm = check_ok("48 0f 44 c1", 0x1000u64, .Cmove, 2u8)
+    assert cm.cond == .E && cm.flag_read_mask == x86_ir.FLAG_MASK_ZF
+    assert cm.gpr_read_mask == (rm(.RAX) | rm(.RCX)) && cm.gpr_write_mask == rm(.RAX)
+    let _ = check_ok("44 0f 45 03", 0x1000u64, .Cmovne, 2u8)
+    let cm3 = check_ok("66 45 0f 4d e5", 0x1000u64, .Cmovge, 2u8)
+    check_reg(cm3.op(0u8), .R12W)
+    check_reg(cm3.op(1u8), .R13W)
+    assert cm3.cond == .GE && cm3.flag_read_mask == (x86_ir.FLAG_MASK_SF | x86_ir.FLAG_MASK_OF)
+
+    let st0 = check_ok("0f 94 c0", 0x1000u64, .Sete, 1u8)
+    check_reg(st0.op(0u8), .AL)
+    assert st0.cond == .E && st0.gpr_read_mask == 0u16 && st0.gpr_write_mask == rm(.RAX)
+    let st1 = check_ok("40 0f 95 c6", 0x1000u64, .Setne, 1u8)
+    check_reg(st1.op(0u8), .SIL)
+    let st2 = check_ok("0f 9f 44 24 04", 0x1000u64, .Setg, 1u8)
+    check_mem(st2.op(0u8), .RSP, .None, 1u8, 4i64, .None, 1u8)
+    let st3 = check_ok("41 0f 9c c7", 0x1000u64, .Setl, 1u8)
+    check_reg(st3.op(0u8), .R15L)
+
+    let zx0 = check_ok("0f b6 c3", 0x1000u64, .Movzx, 2u8)
+    check_reg(zx0.op(0u8), .EAX)
+    check_reg(zx0.op(1u8), .BL)
+    let zx_ah = check_ok("0f b6 c4", 0x1000u64, .Movzx, 2u8)
+    check_reg(zx_ah.op(1u8), .AH)
+    let zx_spl = check_ok("40 0f b6 c4", 0x1000u64, .Movzx, 2u8)
+    check_reg(zx_spl.op(1u8), .SPL)
+    let zx16 = check_ok("4c 0f b7 41 02", 0x1000u64, .Movzx, 2u8)
+    check_reg(zx16.op(0u8), .R8)
+    check_mem(zx16.op(1u8), .RCX, .None, 1u8, 2i64, .None, 2u8)
+
+    let sx0 = check_ok("48 0f be c2", 0x1000u64, .Movsx, 2u8)
+    check_reg(sx0.op(0u8), .RAX)
+    check_reg(sx0.op(1u8), .DL)
+    let sx1 = check_ok("4c 0f be 0f", 0x1000u64, .Movsx, 2u8)
+    check_mem(sx1.op(1u8), .RDI, .None, 1u8, 0i64, .None, 1u8)
+    let sx2 = check_ok("4c 0f bf 16", 0x1000u64, .Movsx, 2u8)
+    check_mem(sx2.op(1u8), .RSI, .None, 1u8, 0i64, .None, 2u8)
+
+    let bs0 = check_ok("0f c8", 0x1000u64, .Bswap, 1u8)
+    check_reg(bs0.op(0u8), .EAX)
+    assert bs0.gpr_read_mask == rm(.RAX) && bs0.gpr_write_mask == rm(.RAX)
+    let bs1 = check_ok("49 0f cf", 0x1000u64, .Bswap, 1u8)
+    check_reg(bs1.op(0u8), .R15)
+}
+
+// -----------------------------------------------------------------------------
+// 0F shifts, bit test, bitscan, atomics, system, fences, multi-byte NOP
+// -----------------------------------------------------------------------------
+
+test "two byte shifts bit ops bitscan and atomics" {
+    let sh0 = check_ok("48 0f a4 d8 04", 0x1000u64, .Shld, 3u8)
+    check_reg(sh0.op(0u8), .RAX)
+    check_reg(sh0.op(1u8), .RBX)
+    check_imm(sh0.op(2u8), 4u64, 8u16)
+    let sh1 = check_ok("0f a5 ca", 0x1000u64, .Shld, 3u8)
+    check_reg(sh1.op(2u8), .CL)
+    let sh2 = check_ok("4d 0f ac c8 0c", 0x1000u64, .Shrd, 3u8)
+    check_reg(sh2.op(0u8), .R8)
+    check_reg(sh2.op(1u8), .R9)
+    check_imm(sh2.op(2u8), 12u64, 8u16)
+    let _ = check_ok("0f ad 18", 0x1000u64, .Shrd, 3u8)
+
+    let bt0 = check_ok("48 0f a3 c8", 0x1000u64, .Bt, 2u8)
+    assert bt0.gpr_read_mask == (rm(.RAX) | rm(.RCX)) && bt0.gpr_write_mask == 0u16
+    assert (bt0.flag_write_mask & x86_ir.FLAG_MASK_ZF) == 0u8
+    let _ = check_ok("48 0f ab 37", 0x1000u64, .Bts, 2u8)
+    let bts = check_ok("f0 0f ba 28 03", 0x1000u64, .Bts, 2u8)
+    assert bts.is_lock()
+    check_imm(bts.op(1u8), 3u64, 8u16)
+    let btr = check_ok("f0 48 0f b3 13", 0x1000u64, .Btr, 2u8)
+    assert btr.is_lock()
+    let btc = check_ok("49 0f ba fa 3f", 0x1000u64, .Btc, 2u8)
+    check_reg(btc.op(0u8), .R10)
+    check_imm(btc.op(1u8), 63u64, 8u16)
+
+    // BSF vs TZCNT, BSR vs LZCNT, POPCNT
+    let _ = check_ok("0f bc c1", 0x1000u64, .Bsf, 2u8)
+    let _ = check_ok("4d 0f bd c1", 0x1000u64, .Bsr, 2u8)
+    let tz64 = check_ok("f3 48 0f bc c1", 0x1000u64, .Tzcnt, 2u8)
+    assert !tz64.is_rep() && tz64.op_size_bits == 64u16
+    let tz16 = check_ok("66 f3 0f bc c1", 0x1000u64, .Tzcnt, 2u8)
+    check_reg(tz16.op(0u8), .AX)
+    check_reg(tz16.op(1u8), .CX)
+    let lz = check_ok("f3 45 0f bd d3", 0x1000u64, .Lzcnt, 2u8)
+    assert !lz.is_rep()
+    check_reg(lz.op(0u8), .R10D)
+    let pop = check_ok("f3 48 0f b8 06", 0x1000u64, .Popcnt, 2u8)
+    assert !pop.is_rep()
+
+    let cx8 = check_ok("0f b0 08", 0x1000u64, .Cmpxchg, 2u8)
+    assert cx8.gpr_write_mask == rm(.RAX)
+    let cx64 = check_ok("f0 48 0f b1 37", 0x1000u64, .Cmpxchg, 2u8)
+    assert cx64.is_lock()
+    assert cx64.gpr_read_mask == (rm(.RAX) | rm(.RDI) | rm(.RSI))
+    assert cx64.gpr_write_mask == rm(.RAX)
+
+    let xa = check_ok("f0 0f c1 10", 0x1000u64, .Xadd, 2u8)
+    assert xa.is_lock() && xa.gpr_write_mask == rm(.RDX)
+    let _ = check_ok("0f c0 d8", 0x1000u64, .Xadd, 2u8)
+
+    let cx8b = check_ok("f0 0f c7 08", 0x1000u64, .Cmpxchg8b, 1u8)
+    assert cx8b.is_lock() && cx8b.op_size_bits == 64u16
+    assert cx8b.flag_write_mask == x86_ir.FLAG_MASK_ZF
+    let cx16b = check_ok("f0 49 0f c7 48 10", 0x1000u64, .Cmpxchg16b, 1u8)
+    assert cx16b.is_lock() && cx16b.op_size_bits == 128u16
+    check_mem(cx16b.op(0u8), .R8, .None, 1u8, 0x10i64, .None, 16u8)
+    assert cx16b.gpr_read_mask == (rm(.RAX) | rm(.RBX) | rm(.RCX) | rm(.RDX) | rm(.R8))
+    assert cx16b.gpr_write_mask == (rm(.RAX) | rm(.RDX))
+}
+
+test "two byte system fences and multi byte nop" {
+    let ud = check_ok("0f 0b", 0x1000u64, .Ud2, 0u8)
+    assert ud.flow == .Exception
+    let sc = check_ok("0f 05", 0x1000u64, .Syscall, 0u8)
+    assert sc.flow == .Interrupt && sc.gpr_write_mask == (rm(.RCX) | rm(.R11))
+    let ts = check_ok("0f 31", 0x1000u64, .Rdtsc, 0u8)
+    assert ts.gpr_write_mask == (rm(.RAX) | rm(.RDX))
+    let tsp = check_ok("0f 01 f9", 0x1000u64, .Rdtscp, 0u8)
+    assert tsp.gpr_write_mask == (rm(.RAX) | rm(.RCX) | rm(.RDX))
+    let cp = check_ok("0f a2", 0x1000u64, .Cpuid, 0u8)
+    assert cp.gpr_read_mask == (rm(.RAX) | rm(.RCX))
+    assert cp.gpr_write_mask == (rm(.RAX) | rm(.RBX) | rm(.RCX) | rm(.RDX))
+    let _ = check_ok("0f ae e8", 0x1000u64, .Lfence, 0u8)
+    let _ = check_ok("0f ae f0", 0x1000u64, .Mfence, 0u8)
+    let _ = check_ok("0f ae f8", 0x1000u64, .Sfence, 0u8)
+    let _ = check_ok("f3 0f 1e fa", 0x1000u64, .Endbr64, 0u8)
+
+    let np1 = check_ok("66 0f 1f 04 00", 0x1000u64, .Nop, 1u8)
+    assert np1.gpr_read_mask == 0u16 && np1.gpr_write_mask == 0u16
+    let _ = check_ok("0f 1f 40 10", 0x1000u64, .Nop, 1u8)
+}
+
+// -----------------------------------------------------------------------------
+// SSE / SSE2
+// -----------------------------------------------------------------------------
+
+test "sse and sse2 moves and arithmetic" {
+    let m0 = check_ok("f3 0f 10 c1", 0x1000u64, .Movss, 2u8)
+    assert !m0.is_rep() && m0.op_size_bits == 32u16
+    check_reg(m0.op(0u8), .XMM0)
+    check_reg(m0.op(1u8), .XMM1)
+    let m1 = check_ok("f3 44 0f 10 40 04", 0x1000u64, .Movss, 2u8)
+    check_reg(m1.op(0u8), .XMM8)
+    check_mem(m1.op(1u8), .RAX, .None, 1u8, 4i64, .None, 4u8)
+    let m2 = check_ok("f3 44 0f 11 39", 0x1000u64, .Movss, 2u8)
+    check_mem(m2.op(0u8), .RCX, .None, 1u8, 0i64, .None, 4u8)
+    check_reg(m2.op(1u8), .XMM15)
+
+    let m3 = check_ok("f2 0f 10 d3", 0x1000u64, .Movsd, 2u8)
+    assert !m3.is_repne() && m3.op_size_bits == 64u16
+    check_reg(m3.op(0u8), .XMM2)
+    let m4 = check_ok("f2 0f 10 25 80 00 00 00", 0x1000u64, .Movsd, 2u8)
+    check_mem(m4.op(1u8), .RIP, .None, 1u8, 0x80i64, .None, 8u8)
+    let _ = check_ok("f2 0f 11 6c 24 08", 0x1000u64, .Movsd, 2u8)
+
+    let _ = check_ok("0f 28 c1", 0x1000u64, .Movaps, 2u8)
+    let _ = check_ok("0f 29 10", 0x1000u64, .Movaps, 2u8)
+    let _ = check_ok("0f 10 5b 10", 0x1000u64, .Movups, 2u8)
+    let _ = check_ok("66 0f 28 e5", 0x1000u64, .Movapd, 2u8)
+    let _ = check_ok("66 0f 10 31", 0x1000u64, .Movupd, 2u8)
+
+    let md0 = check_ok("66 0f 6e c0", 0x1000u64, .Movd, 2u8)
+    check_reg(md0.op(0u8), .XMM0)
+    check_reg(md0.op(1u8), .EAX)
+    let md1 = check_ok("66 0f 7e ca", 0x1000u64, .Movd, 2u8)
+    check_reg(md1.op(0u8), .EDX)
+    check_reg(md1.op(1u8), .XMM1)
+    assert md1.gpr_write_mask == rm(.RDX)
+    let mq0 = check_ok("66 48 0f 6e d0", 0x1000u64, .Movq, 2u8)
+    check_reg(mq0.op(0u8), .XMM2)
+    check_reg(mq0.op(1u8), .RAX)
+    let mq1 = check_ok("66 4d 0f 7e c8", 0x1000u64, .Movq, 2u8)
+    check_reg(mq1.op(0u8), .R8)
+    check_reg(mq1.op(1u8), .XMM9)
+    let mq2 = check_ok("f3 45 0f 7e d3", 0x1000u64, .Movq, 2u8)
+    check_reg(mq2.op(0u8), .XMM10)
+    check_reg(mq2.op(1u8), .XMM11)
+    let mq3 = check_ok("f3 0f 7e 18", 0x1000u64, .Movq, 2u8)
+    check_mem(mq3.op(1u8), .RAX, .None, 1u8, 0i64, .None, 8u8)
+    let mq4 = check_ok("66 0f d6 23", 0x1000u64, .Movq, 2u8)
+    check_mem(mq4.op(0u8), .RBX, .None, 1u8, 0i64, .None, 8u8)
+    check_reg(mq4.op(1u8), .XMM4)
+
+    let _ = check_ok("66 0f 6f 04 24", 0x1000u64, .Movdqa, 2u8)
+    let _ = check_ok("f3 0f 7f 3f", 0x1000u64, .Movdqu, 2u8)
+
+    let _ = check_ok("f3 0f 58 c1", 0x1000u64, .Addss, 2u8)
+    let _ = check_ok("f2 0f 58 10", 0x1000u64, .Addsd, 2u8)
+    let _ = check_ok("f3 0f 5c dc", 0x1000u64, .Subss, 2u8)
+    let _ = check_ok("f2 0f 5c ee", 0x1000u64, .Subsd, 2u8)
+    let _ = check_ok("f3 0f 59 c7", 0x1000u64, .Mulss, 2u8)
+    let _ = check_ok("f2 45 0f 59 c1", 0x1000u64, .Mulsd, 2u8)
+    let _ = check_ok("f3 0f 5e ca", 0x1000u64, .Divss, 2u8)
+    let _ = check_ok("f2 0f 5e dc", 0x1000u64, .Divsd, 2u8)
+    let _ = check_ok("f3 0f 51 c1", 0x1000u64, .Sqrtss, 2u8)
+    let _ = check_ok("f2 0f 51 11", 0x1000u64, .Sqrtsd, 2u8)
+    let _ = check_ok("f3 0f 5d c1", 0x1000u64, .Minss, 2u8)
+    let _ = check_ok("f2 0f 5d d3", 0x1000u64, .Minsd, 2u8)
+    let _ = check_ok("f3 0f 5f e5", 0x1000u64, .Maxss, 2u8)
+    let _ = check_ok("f2 0f 5f f7", 0x1000u64, .Maxsd, 2u8)
+    let _ = check_ok("0f 58 c1", 0x1000u64, .Addps, 2u8)
+    let _ = check_ok("66 0f 58 d3", 0x1000u64, .Addpd, 2u8)
+    let _ = check_ok("0f 5c e5", 0x1000u64, .Subps, 2u8)
+    let _ = check_ok("66 0f 59 f7", 0x1000u64, .Mulpd, 2u8)
+    let _ = check_ok("0f 5e c1", 0x1000u64, .Divps, 2u8)
+    let _ = check_ok("66 0f 51 d3", 0x1000u64, .Sqrtpd, 2u8)
+    let _ = check_ok("0f 5d e5", 0x1000u64, .Minps, 2u8)
+    let _ = check_ok("66 0f 5f f7", 0x1000u64, .Maxpd, 2u8)
+}
+
+test "sse and sse2 compares logic converts and shuffles" {
+    let u0 = check_ok("0f 2e c1", 0x1000u64, .Ucomiss, 2u8)
+    assert u0.flag_write_mask == x86_ir.FLAG_MASK_OSZAPC
+    let u1 = check_ok("66 0f 2e 10", 0x1000u64, .Ucomisd, 2u8)
+    check_mem(u1.op(1u8), .RAX, .None, 1u8, 0i64, .None, 8u8)
+    let _ = check_ok("0f 2f dc", 0x1000u64, .Comiss, 2u8)
+    let _ = check_ok("66 0f 2f ee", 0x1000u64, .Comisd, 2u8)
+
+    let _ = check_ok("0f 57 c0", 0x1000u64, .Xorps, 2u8)
+    let _ = check_ok("66 0f 57 ca", 0x1000u64, .Xorpd, 2u8)
+    let _ = check_ok("0f 54 1d 20 00 00 00", 0x1000u64, .Andps, 2u8)
+    let _ = check_ok("66 0f 54 e5", 0x1000u64, .Andpd, 2u8)
+    let _ = check_ok("0f 56 f7", 0x1000u64, .Orps, 2u8)
+    let _ = check_ok("66 45 0f 56 c1", 0x1000u64, .Orpd, 2u8)
+    let _ = check_ok("0f 55 c1", 0x1000u64, .Andnps, 2u8)
+    let _ = check_ok("66 0f 55 d3", 0x1000u64, .Andnpd, 2u8)
+    let _ = check_ok("66 0f ef c0", 0x1000u64, .Pxor, 2u8)
+    let _ = check_ok("66 0f eb ca", 0x1000u64, .Por, 2u8)
+    let _ = check_ok("66 0f db dc", 0x1000u64, .Pand, 2u8)
+    let _ = check_ok("66 0f df ee", 0x1000u64, .Pandn, 2u8)
+
+    let c0 = check_ok("f3 0f 2a c0", 0x1000u64, .Cvtsi2ss, 2u8)
+    check_reg(c0.op(0u8), .XMM0)
+    check_reg(c0.op(1u8), .EAX)
+    let c1 = check_ok("f3 48 0f 2a c9", 0x1000u64, .Cvtsi2ss, 2u8)
+    check_reg(c1.op(1u8), .RCX)
+    let _ = check_ok("f2 0f 2a d2", 0x1000u64, .Cvtsi2sd, 2u8)
+    let _ = check_ok("f2 49 0f 2a d8", 0x1000u64, .Cvtsi2sd, 2u8)
+    let c2 = check_ok("f2 48 0f 2a 20", 0x1000u64, .Cvtsi2sd, 2u8)
+    check_mem(c2.op(1u8), .RAX, .None, 1u8, 0i64, .None, 8u8)
+    let c3 = check_ok("f3 0f 2c c0", 0x1000u64, .Cvttss2si, 2u8)
+    check_reg(c3.op(0u8), .EAX)
+    assert c3.gpr_write_mask == rm(.RAX)
+    let c4 = check_ok("f3 48 0f 2c 03", 0x1000u64, .Cvttss2si, 2u8)
+    check_reg(c4.op(0u8), .RAX)
+    check_mem(c4.op(1u8), .RBX, .None, 1u8, 0i64, .None, 4u8)
+    let _ = check_ok("f2 0f 2c c9", 0x1000u64, .Cvttsd2si, 2u8)
+    let c5 = check_ok("f2 4c 0f 2c 09", 0x1000u64, .Cvttsd2si, 2u8)
+    check_reg(c5.op(0u8), .R9)
+    check_mem(c5.op(1u8), .RCX, .None, 1u8, 0i64, .None, 8u8)
+    let _ = check_ok("f3 0f 5a c1", 0x1000u64, .Cvtss2sd, 2u8)
+    let _ = check_ok("f2 0f 5a 12", 0x1000u64, .Cvtsd2ss, 2u8)
+
+    let stm = check_ok("0f ae 5c 24 14", 0x1000u64, .Stmxcsr, 1u8)
+    check_mem(stm.op(0u8), .RSP, .None, 1u8, 0x14i64, .None, 4u8)
+    let _ = check_ok("0f ae 54 24 14", 0x1000u64, .Ldmxcsr, 1u8)
+
+    let ps = check_ok("66 0f 70 c1 1b", 0x1000u64, .Pshufd, 3u8)
+    check_imm(ps.op(2u8), 0x1Bu64, 8u16)
+    let sp = check_ok("0f c6 d3 e4", 0x1000u64, .Shufps, 3u8)
+    check_imm(sp.op(2u8), 0xE4u64, 8u16)
+    let _ = check_ok("66 0f 74 00", 0x1000u64, .Pcmpeqb, 2u8)
+    let pm0 = check_ok("66 0f d7 c0", 0x1000u64, .Pmovmskb, 2u8)
+    check_reg(pm0.op(0u8), .EAX)
+    let pm1 = check_ok("66 49 0f d7 c7", 0x1000u64, .Pmovmskb, 2u8)
+    check_reg(pm1.op(0u8), .RAX)
+    check_reg(pm1.op(1u8), .XMM15)
+    let _ = check_ok("66 0f 60 c1", 0x1000u64, .Punpcklbw, 2u8)
+    let sl = check_ok("66 0f 73 f8 04", 0x1000u64, .Pslldq, 2u8)
+    check_imm(sl.op(1u8), 4u64, 8u16)
+    let _ = check_ok("66 0f 73 d9 08", 0x1000u64, .Psrldq, 2u8)
+    let _ = check_ok("66 0f fe d3", 0x1000u64, .Paddd, 2u8)
+    let _ = check_ok("66 0f fb e5", 0x1000u64, .Psubq, 2u8)
+    let _ = check_ok("f3 0f c2 c1 01", 0x1000u64, .Cmpss, 3u8)
+    let _ = check_ok("f2 0f c2 d3 02", 0x1000u64, .Cmpsd, 3u8)
+    let _ = check_ok("0f 16 c1", 0x1000u64, .Movlhps, 2u8)
+    let _ = check_ok("0f 12 d3", 0x1000u64, .Movhlps, 2u8)
+    let _ = check_ok("0f 12 00", 0x1000u64, .Movlps, 2u8)
+    let _ = check_ok("0f 17 08", 0x1000u64, .Movhps, 2u8)
+    let _ = check_ok("0f 14 c1", 0x1000u64, .Unpcklps, 2u8)
+    let _ = check_ok("0f 5b c1", 0x1000u64, .Cvtdq2ps, 2u8)
+    let _ = check_ok("f3 0f 5b d3", 0x1000u64, .Cvttps2dq, 2u8)
+    let _ = check_ok("f3 0f e6 20", 0x1000u64, .Cvtdq2pd, 2u8)
+}
+
+// -----------------------------------------------------------------------------
+// Prefix rules, decode_all, bounds, and error cases
+// -----------------------------------------------------------------------------
+
+test "prefix precedence ignored rex and decode all" {
+    // REX before a legacy prefix is ignored; 0x66 dominates -> add ax, ax
+    let ign = check_ok("48 66 01 c0", 0x1000u64, .Add, 2u8)
+    assert !ign.has_flag(x86_ir.InsnFlags.REX)
+    check_reg(ign.op(0u8), .AX)
+
+    // Consecutive REX: last wins (0x48 ignored, 0x41 applies -> add r8d, eax)
+    let dup = check_ok("48 41 01 c0", 0x1000u64, .Add, 2u8)
+    check_reg(dup.op(0u8), .R8D)
+    check_reg(dup.op(1u8), .EAX)
+
+    // F3 overrides 66 on SSE scalar
+    let _ = check_ok("66 f3 0f 58 c1", 0x1000u64, .Addss, 2u8)
+    let _ = check_ok("f3 66 0f 58 c1", 0x1000u64, .Addss, 2u8)
+    // Last of F2/F3 wins
+    let _ = check_ok("f3 f2 0f 58 c1", 0x1000u64, .Addsd, 2u8)
+
+    // decode_all on empty returns empty Vec
+    let empty: [u8; 0] = []
+    assert decode_all(empty, 0x1000u64)?.is_empty()
+
+    // Realistic Win64 function stream
+    let stream = from_hex("55 48 89 e5 48 83 ec 20 31 c0 48 83 c4 20 5d c3")
+    let insns = decode_all(stream.view_of(), 0x4000u64)?
+    assert insns.len() == 7u64
+    assert insns[0].mnemonic == .Push && insns[0].ip == 0x4000u64
+    assert insns[1].mnemonic == .Mov && insns[1].ip == 0x4001u64
+    assert insns[2].mnemonic == .Sub && insns[2].ip == 0x4004u64
+    assert insns[3].mnemonic == .Xor && insns[3].ip == 0x4008u64
+    assert insns[4].mnemonic == .Add && insns[4].ip == 0x400Au64
+    assert insns[5].mnemonic == .Pop && insns[5].ip == 0x400Eu64
+    assert insns[6].mnemonic == .Ret && insns[6].ip == 0x400Fu64
+
+    // Wrapping RIP in decode_all and near_branch
+    let wbuf = from_hex("90 eb fe")
+    let wrap = decode_all(wbuf.view_of(), std.u64.MAX)?
+    assert wrap[0].ip == std.u64.MAX && wrap[1].ip == 0u64 && wrap[1].op(0u8).imm == 0u64
+}
+
+test "length limit truncation and empty errors" {
+    let empty: [u8; 0] = []
+    let e0: DecodeError = try {
+        let _ = decode(empty, 0x1000u64)?
+        .TooLong { rip: 0u64 }
+    } catch {
+        e => e
+    }
+    assert e0 == .Empty
+
+    // Exactly 15 bytes: 14x 0x66 + 0x90 -> valid NOP
+    let ok15 = check_ok("66 66 66 66 66 66 66 66 66 66 66 66 66 66 90", 0x1000u64, .Nop, 0u8)
+    assert ok15.len == 15u8
+
+    // 16 bytes: 15x 0x66 + 0x90 -> TooLong
+    assert check_err("66 66 66 66 66 66 66 66 66 66 66 66 66 66 66 90", 0x2000u64) == .TooLong { rip: 0x2000u64 }
+    // 15 prefixes with no opcode cannot fit in 15 bytes -> TooLong
+    assert check_err("66 66 66 66 66 66 66 66 66 66 66 66 66 66 66", 0x2000u64) == .TooLong { rip: 0x2000u64 }
+    // 14 prefixes + mov eax, imm32 (needs 19) -> TooLong
+    assert check_err("66 66 66 66 66 66 66 66 66 66 66 66 66 66 b8", 0x2000u64) == .TooLong { rip: 0x2000u64 }
+    // 14 prefixes alone (needs 15, have 14) -> Truncated
+    assert check_err("66 66 66 66 66 66 66 66 66 66 66 66 66 66", 0x2000u64) == .Truncated { rip: 0x2000u64, need: 15u8, have: 14u8 }
+
+    // Truncated at opcode, ModRM, SIB, disp, imm
+    assert check_err("48", 0x10u64) == .Truncated { rip: 0x10u64, need: 2u8, have: 1u8 }
+    assert check_err("0f", 0x10u64) == .Truncated { rip: 0x10u64, need: 2u8, have: 1u8 }
+    assert check_err("48 8b", 0x10u64) == .Truncated { rip: 0x10u64, need: 3u8, have: 2u8 }
+    assert check_err("48 8b 04", 0x10u64) == .Truncated { rip: 0x10u64, need: 4u8, have: 3u8 }
+    assert check_err("48 8b 05 11 22", 0x10u64) == .Truncated { rip: 0x10u64, need: 7u8, have: 5u8 }
+    assert check_err("48 b8 01 02 03", 0x10u64) == .Truncated { rip: 0x10u64, need: 10u8, have: 5u8 }
+    assert check_err("e8 01 02", 0x10u64) == .Truncated { rip: 0x10u64, need: 5u8, have: 3u8 }
+    assert check_err("66 0f 70 c1", 0x10u64) == .Truncated { rip: 0x10u64, need: 5u8, have: 4u8 }
+}
+
+test "unsupported opcodes invalid modrm and invalid lock" {
+    // VEX, EVEX, x87
+    assert check_err("c4 e2 79 f7 c1", 0x100u64) == .UnsupportedOpcode { rip: 0x100u64, prefix: 0u8, opcode: 0xC4u8, opcode2: 0u8, has_0f: false }
+    assert check_err("c5 f8 77", 0x100u64) == .UnsupportedOpcode { rip: 0x100u64, prefix: 0u8, opcode: 0xC5u8, opcode2: 0u8, has_0f: false }
+    assert check_err("62 f1 7c 48 58 c1", 0x100u64) == .UnsupportedOpcode { rip: 0x100u64, prefix: 0u8, opcode: 0x62u8, opcode2: 0u8, has_0f: false }
+    for x87 in 0xD8u8..=0xDFu8 {
+        let bytes: [u8; 2] = [x87, 0xC0u8]
+        let err: DecodeError = try { let _ = decode(bytes, 0x100u64)?; .Empty } catch { e => e }
+        assert err == .UnsupportedOpcode { rip: 0x100u64, prefix: 0u8, opcode: x87, opcode2: 0u8, has_0f: false }
+    }
+
+    // 0F 38 and 0F 3A (with and without 3rd byte / 66 prefix)
+    assert check_err("66 0f 38 00 c1", 0x100u64) == .UnsupportedOpcode { rip: 0x100u64, prefix: 0x66u8, opcode: 0x38u8, opcode2: 0x00u8, has_0f: true }
+    assert check_err("66 0f 3a 0f c1 04", 0x100u64) == .UnsupportedOpcode { rip: 0x100u64, prefix: 0x66u8, opcode: 0x3Au8, opcode2: 0x0Fu8, has_0f: true }
+    assert check_err("0f 38", 0x100u64) == .UnsupportedOpcode { rip: 0x100u64, prefix: 0u8, opcode: 0x38u8, opcode2: 0u8, has_0f: true }
+    assert check_err("0f 3a", 0x100u64) == .UnsupportedOpcode { rip: 0x100u64, prefix: 0u8, opcode: 0x3Au8, opcode2: 0u8, has_0f: true }
+
+    // Invalid 64-bit / MMX / unsupported group extensions
+    assert check_err("06", 0x100u64) is .UnsupportedOpcode { .. }
+    assert check_err("60", 0x100u64) is .UnsupportedOpcode { .. }
+    assert check_err("82 c0 01", 0x100u64) is .UnsupportedOpcode { .. }
+    assert check_err("8f c8", 0x100u64) is .UnsupportedOpcode { .. }
+    assert check_err("c0 f0 01", 0x100u64) is .UnsupportedOpcode { .. }
+    assert check_err("c6 f8 01", 0x100u64) is .UnsupportedOpcode { .. }
+    assert check_err("f6 c8 01", 0x100u64) is .UnsupportedOpcode { .. }
+    assert check_err("fe d0", 0x100u64) is .UnsupportedOpcode { .. }
+    assert check_err("ff d8", 0x100u64) is .UnsupportedOpcode { .. }
+    assert check_err("0f 6e c0", 0x100u64) is .UnsupportedOpcode { .. }
+    assert check_err("0f ef c0", 0x100u64) is .UnsupportedOpcode { .. }
+    assert check_err("0f 01 c1", 0x100u64) is .UnsupportedOpcode { .. }
+    assert check_err("0f b8 c0", 0x100u64) is .UnsupportedOpcode { .. }
+    assert check_err("0f ba c0 01", 0x100u64) is .UnsupportedOpcode { .. }
+    assert check_err("0f c7 f0", 0x100u64) is .UnsupportedOpcode { .. }
+    assert check_err("f3 0f ae 10", 0x100u64) is .UnsupportedOpcode { .. }
+    assert check_err("66 0f c7 08", 0x100u64) is .UnsupportedOpcode { .. }
+
+    // InvalidModRm
+    assert check_err("8d c0", 0x100u64) == .InvalidModRm { rip: 0x100u64 }
+    assert check_err("0f c7 c8", 0x100u64) == .InvalidModRm { rip: 0x100u64 }
+    assert check_err("0f ae d0", 0x100u64) == .InvalidModRm { rip: 0x100u64 }
+    assert check_err("0f ae d8", 0x100u64) == .InvalidModRm { rip: 0x100u64 }
+    assert check_err("66 0f d7 00", 0x100u64) == .InvalidModRm { rip: 0x100u64 }
+    assert check_err("66 0f 12 c1", 0x100u64) == .InvalidModRm { rip: 0x100u64 }
+    assert check_err("66 0f 73 38 04", 0x100u64) == .InvalidModRm { rip: 0x100u64 }
+
+    // InvalidLock
+    assert check_err("f0 90", 0x100u64) == .InvalidLock { rip: 0x100u64 }
+    assert check_err("f0 01 c8", 0x100u64) == .InvalidLock { rip: 0x100u64 }
+    assert check_err("f0 03 08", 0x100u64) == .InvalidLock { rip: 0x100u64 }
+    assert check_err("f0 39 08", 0x100u64) == .InvalidLock { rip: 0x100u64 }
+    assert check_err("f0 83 38 01", 0x100u64) == .InvalidLock { rip: 0x100u64 }
+    assert check_err("f0 89 08", 0x100u64) == .InvalidLock { rip: 0x100u64 }
+    assert check_err("f0 0f a3 08", 0x100u64) == .InvalidLock { rip: 0x100u64 }
+    assert check_err("f0 0f b1 c8", 0x100u64) == .InvalidLock { rip: 0x100u64 }
+    assert check_err("f0 0f 10 08", 0x100u64) == .InvalidLock { rip: 0x100u64 }
+
+    // DecodeError Show smoke
+    let shown = std.text.show(DecodeError.TooLong { rip: 1u64 })
+    assert !shown.is_empty()
+}
+
+test "all 1-byte and 0f opcode slots are total" {
+    let ok1: u64 = 0
+    let ok2: u64 = 0
+    for i in 0u16..256u16 {
+        let b1: [u8; 1] = [i.to_u8()]
+        if (try decode(b1, 0u64)).is_ok() {
+            ok1 += 1
+        }
+        let b2: [u8; 2] = [0x0Fu8, i.to_u8()]
+        if (try decode(b2, 0u64)).is_ok() {
+            ok2 += 1
+        }
+    }
+    assert ok1 > 0u64 && ok2 > 0u64
+}
+
+test "additional sse2 variants and midstream decode_all error" {
+    let _ = check_ok("0f 11 00", 0x1000u64, .Movups, 2u8)
+    let _ = check_ok("66 0f 11 00", 0x1000u64, .Movupd, 2u8)
+    let _ = check_ok("66 0f 29 00", 0x1000u64, .Movapd, 2u8)
+    let _ = check_ok("0f 13 00", 0x1000u64, .Movlps, 2u8)
+    let _ = check_ok("66 0f 12 00", 0x1000u64, .Movlpd, 2u8)
+    let _ = check_ok("66 0f 13 00", 0x1000u64, .Movlpd, 2u8)
+    let _ = check_ok("0f 16 00", 0x1000u64, .Movhps, 2u8)
+    let _ = check_ok("66 0f 16 00", 0x1000u64, .Movhpd, 2u8)
+    let _ = check_ok("66 0f 17 00", 0x1000u64, .Movhpd, 2u8)
+    let _ = check_ok("66 0f 14 c1", 0x1000u64, .Unpcklpd, 2u8)
+    let _ = check_ok("0f 15 c1", 0x1000u64, .Unpckhps, 2u8)
+    let _ = check_ok("66 0f 15 c1", 0x1000u64, .Unpckhpd, 2u8)
+    let _ = check_ok("0f 50 c1", 0x1000u64, .Movmskps, 2u8)
+    let _ = check_ok("66 0f 50 c1", 0x1000u64, .Movmskpd, 2u8)
+    let _ = check_ok("f3 0f 2d c0", 0x1000u64, .Cvtss2si, 2u8)
+    let _ = check_ok("f2 48 0f 2d c0", 0x1000u64, .Cvtsd2si, 2u8)
+    let _ = check_ok("0f 5a c1", 0x1000u64, .Cvtps2pd, 2u8)
+    let _ = check_ok("66 0f 5a c1", 0x1000u64, .Cvtpd2ps, 2u8)
+    let _ = check_ok("66 0f 5b c1", 0x1000u64, .Cvtps2dq, 2u8)
+    let _ = check_ok("66 0f e6 c1", 0x1000u64, .Cvttpd2dq, 2u8)
+    let _ = check_ok("f2 0f e6 c1", 0x1000u64, .Cvtpd2dq, 2u8)
+    let _ = check_ok("f3 0f 6f 00", 0x1000u64, .Movdqu, 2u8)
+    let _ = check_ok("66 0f 7f 00", 0x1000u64, .Movdqa, 2u8)
+    let _ = check_ok("f3 0f 70 c1 00", 0x1000u64, .Pshufhw, 3u8)
+    let _ = check_ok("f2 0f 70 c1 00", 0x1000u64, .Pshuflw, 3u8)
+    let _ = check_ok("66 0f c6 c1 01", 0x1000u64, .Shufpd, 3u8)
+    let _ = check_ok("0f c2 c1 00", 0x1000u64, .Cmpps, 3u8)
+    let _ = check_ok("66 0f c2 c1 00", 0x1000u64, .Cmppd, 3u8)
+    let _ = check_ok("66 0f 61 c1", 0x1000u64, .Punpcklwd, 2u8)
+    let _ = check_ok("66 0f 62 c1", 0x1000u64, .Punpckldq, 2u8)
+    let _ = check_ok("66 0f 6c c1", 0x1000u64, .Punpcklqdq, 2u8)
+    let _ = check_ok("66 0f 64 c1", 0x1000u64, .Pcmpgtb, 2u8)
+    let _ = check_ok("66 0f 65 c1", 0x1000u64, .Pcmpgtw, 2u8)
+    let _ = check_ok("66 0f 66 c1", 0x1000u64, .Pcmpgtd, 2u8)
+    let _ = check_ok("66 0f 75 c1", 0x1000u64, .Pcmpeqw, 2u8)
+    let _ = check_ok("66 0f 76 c1", 0x1000u64, .Pcmpeqd, 2u8)
+    let _ = check_ok("66 0f fc c1", 0x1000u64, .Paddb, 2u8)
+    let _ = check_ok("66 0f fd c1", 0x1000u64, .Paddw, 2u8)
+    let _ = check_ok("66 0f d4 c1", 0x1000u64, .Paddq, 2u8)
+    let _ = check_ok("66 0f f8 c1", 0x1000u64, .Psubb, 2u8)
+    let _ = check_ok("66 0f f9 c1", 0x1000u64, .Psubw, 2u8)
+    let _ = check_ok("66 0f fa c1", 0x1000u64, .Psubd, 2u8)
+    let _ = check_ok("66 0f 71 d0 02", 0x1000u64, .Psrlw, 2u8)
+    let _ = check_ok("66 0f 71 e0 02", 0x1000u64, .Psraw, 2u8)
+    let _ = check_ok("66 0f 71 f0 02", 0x1000u64, .Psllw, 2u8)
+    let _ = check_ok("66 0f 72 d0 02", 0x1000u64, .Psrld, 2u8)
+    let _ = check_ok("66 0f 72 e0 02", 0x1000u64, .Psrad, 2u8)
+    let _ = check_ok("66 0f 72 f0 02", 0x1000u64, .Pslld, 2u8)
+    let _ = check_ok("66 0f 73 d0 02", 0x1000u64, .Psrlq, 2u8)
+    let _ = check_ok("66 0f 73 f0 02", 0x1000u64, .Psllq, 2u8)
+    let _ = check_ok("f3 0f 1e fb", 0x1000u64, .Endbr32, 0u8)
+
+    // Mid-stream error in decode_all reports the failing instruction's RIP (0x3000 + 4 = 0x3004)
+    let bad = from_hex("55 48 89 e5 c5 f8 77")
+    let err: DecodeError = try {
+        let _ = decode_all(bad.view_of(), 0x3000u64)?
+        .Empty
+    } catch {
+        e => e
+    }
+    assert err == .UnsupportedOpcode { rip: 0x3004u64, prefix: 0u8, opcode: 0xC5u8, opcode2: 0u8, has_0f: false }
+}

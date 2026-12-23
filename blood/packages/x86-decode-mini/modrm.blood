@@ -1,0 +1,182 @@
+/// ModRM/SIB/moffs decoding plus shared condition-code, ALU, and shift mnemonic tables.
+namespace x86_decode_mini
+
+@derive(Copy)
+priv struct ModRm {
+    raw: u8
+    reg: u8
+    reg_op: u8
+    rm: u8
+    is_mem: bool
+    mem: x86_ir.MemOp
+}
+
+priv fn decode_modrm(mut c: Cursor, pfx: Prefixes) -> ModRm fails { DecodeError } {
+    let raw = cur_u8(mut c)?
+    let md = (raw >> 6) & 3u8
+    let reg_op = (raw >> 3) & 7u8
+    let rm_low = raw & 7u8
+    let reg = reg_op | pfx.rex_r
+    let rm = rm_low | pfx.rex_b
+    if md == 3u8 {
+        return ModRm { raw, reg, reg_op, rm, is_mem: false, mem: x86_ir.MemOp.none() }
+    }
+
+    let a_size = addr_size(pfx)
+    let base: x86_ir.Reg = .None
+    let index: x86_ir.Reg = .None
+    let scale: u8 = 1u8
+    let disp: i64 = 0i64
+
+    if rm_low == 4u8 {
+        // SIB byte (REX.B does not suppress SIB when rm_low == 4).
+        let sib = cur_u8(mut c)?
+        let ss = (sib >> 6) & 3u8
+        let idx_ext = ((sib >> 3) & 7u8) | pfx.rex_x
+        let base_low = sib & 7u8
+        let base_ext = base_low | pfx.rex_b
+        if idx_ext != 4u8 {
+            index = addr_reg(idx_ext, a_size)
+            scale = 1u8 << ss
+        }
+        // base_low == 5 with mod == 00 encodes disp32 with no base (even when REX.B is set).
+        if base_low == 5u8 && md == 0u8 {
+            let d32 = cur_u32_le(mut c)?
+            disp = if a_size == 32u8 && index == .None {
+                d32.to_u64().cast_signed()
+            } else {
+                d32.to_i32().to_i64()
+            }
+        } else {
+            base = addr_reg(base_ext, a_size)
+            if md == 1u8 {
+                disp = cur_i8(mut c)?
+            } else if md == 2u8 {
+                disp = cur_i32_le(mut c)?
+            }
+        }
+    } else if rm_low == 5u8 && md == 0u8 {
+        // RIP/EIP-relative addressing (even when REX.B is set).
+        base = if a_size == 32u8 { .EIP } else { .RIP }
+        disp = cur_i32_le(mut c)?
+    } else {
+        base = addr_reg(rm, a_size)
+        if md == 1u8 {
+            disp = cur_i8(mut c)?
+        } else if md == 2u8 {
+            disp = cur_i32_le(mut c)?
+        }
+    }
+
+    ModRm {
+        raw
+        reg
+        reg_op
+        rm
+        is_mem: true
+        mem: x86_ir.MemOp { disp, base, index, scale, seg: pfx.seg, size_bytes: 0u8 }
+    }
+}
+
+priv fn rm_gpr(m: ModRm, bits: u16, has_rex: bool) -> x86_ir.Operand {
+    if m.is_mem {
+        let mem = m.mem
+        mem.size_bytes = (bits >> 3).to_u8()
+        x86_ir.Operand.mem(mem)
+    } else {
+        x86_ir.Operand.reg(gpr_reg(m.rm, bits, has_rex))
+    }
+}
+
+priv fn rm_xmm(m: ModRm, mem_bytes: u8) -> x86_ir.Operand {
+    if m.is_mem {
+        let mem = m.mem
+        mem.size_bytes = mem_bytes
+        x86_ir.Operand.mem(mem)
+    } else {
+        x86_ir.Operand.reg(xmm_reg(m.rm))
+    }
+}
+
+priv fn rm_mem_only(rip: u64, m: ModRm, mem_bytes: u8) -> x86_ir.Operand fails { DecodeError } {
+    if !m.is_mem {
+        fail .InvalidModRm { rip }
+    }
+    let mem = m.mem
+    mem.size_bytes = mem_bytes
+    x86_ir.Operand.mem(mem)
+}
+
+priv fn read_moffs(mut c: Cursor, pfx: Prefixes, size_bytes: u8) -> x86_ir.Operand fails { DecodeError } {
+    let disp = if addr_size(pfx) == 32u8 {
+        cur_u32_le(mut c)?.to_u64().cast_signed()
+    } else {
+        cur_u64_le(mut c)?.cast_signed()
+    }
+    x86_ir.Operand.mem(x86_ir.MemOp {
+        disp
+        base: .None
+        index: .None
+        scale: 1u8
+        seg: pfx.seg
+        size_bytes
+    })
+}
+
+priv const JCC_TABLE: [x86_ir.Mnemonic; 16] = [
+    .Jo, .Jno, .Jb, .Jae, .Je, .Jne, .Jbe, .Ja,
+    .Js, .Jns, .Jp, .Jnp, .Jl, .Jge, .Jle, .Jg
+]
+
+priv const CMOV_TABLE: [x86_ir.Mnemonic; 16] = [
+    .Cmovo, .Cmovno, .Cmovb, .Cmovae, .Cmove, .Cmovne, .Cmovbe, .Cmova,
+    .Cmovs, .Cmovns, .Cmovp, .Cmovnp, .Cmovl, .Cmovge, .Cmovle, .Cmovg
+]
+
+priv const SET_TABLE: [x86_ir.Mnemonic; 16] = [
+    .Seto, .Setno, .Setb, .Setae, .Sete, .Setne, .Setbe, .Seta,
+    .Sets, .Setns, .Setp, .Setnp, .Setl, .Setge, .Setle, .Setg
+]
+
+priv const COND_FLAG_TABLE: [u8; 16] = [
+    0x20u8, 0x20u8, 0x01u8, 0x01u8, 0x08u8, 0x08u8, 0x09u8, 0x09u8,
+    0x10u8, 0x10u8, 0x02u8, 0x02u8, 0x30u8, 0x30u8, 0x38u8, 0x38u8
+]
+
+priv const ALU_TABLE: [x86_ir.Mnemonic; 8] = [
+    .Add, .Or, .Adc, .Sbb, .And, .Sub, .Xor, .Cmp
+]
+
+priv const ALU_FLAG_READ: [u8; 8] = [
+    0u8, 0u8, x86_ir.FLAG_MASK_CF, x86_ir.FLAG_MASK_CF, 0u8, 0u8, 0u8, 0u8
+]
+
+priv fn shift_mnemonic(rip: u64, pfx: Prefixes, op: u8, m: ModRm) -> x86_ir.Mnemonic fails { DecodeError } {
+    match m.reg_op {
+        0u8 => .Rol
+        1u8 => .Ror
+        2u8 => .Rcl
+        3u8 => .Rcr
+        4u8 => .Shl
+        5u8 => .Shr
+        7u8 => .Sar
+        _ => fail fail_unsup(rip, pfx, op, m.raw, false)
+    }
+}
+
+priv fn shift_flag_read(reg_op: u8) -> u8 {
+    if reg_op == 2u8 || reg_op == 3u8 { x86_ir.FLAG_MASK_CF } else { 0u8 }
+}
+
+priv fn shift_flag_write(reg_op: u8) -> u8 {
+    if reg_op <= 3u8 { FM_OC } else { FM_OSZAPC }
+}
+
+priv fn finish_jcc(c: Cursor, pfx: Prefixes, nibble: u8, rel: i64) -> x86_ir.DecodedInsn fails { DecodeError } {
+    let cc = nibble.to_u64()
+    let d = draft_new(JCC_TABLE[cc], 64u16)
+    d.flow = .ConditionalBranch
+    d.cond = x86_ir.CondCode.from_x86_nibble(nibble) ?? .None
+    d.flag_read = COND_FLAG_TABLE[cc]
+    finish_rel(c, pfx, mut d, rel)?
+}

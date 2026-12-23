@@ -1,0 +1,446 @@
+/// Strict, table-driven, pure-Blood x86-64 (64-bit mode) decoder targeting `x86_ir.DecodedInsn`.
+///
+/// Covers baseline 1-byte and `0x0F` 2-byte x86-64 instructions plus scalar and core SSE/SSE2
+/// operations. Explicitly rejects `0x0F 0x38`, `0x0F 0x3A`, VEX (`0xC4`/`0xC5`), EVEX (`0x62`),
+/// x87 (`0xD8..=0xDF`), and any unimplemented opcode with `DecodeError.UnsupportedOpcode`.
+///
+/// Immediate convention: full-width immediates are zero-extended to `u64`; sign-extended
+/// narrower immediates (e.g. `imm8`/`imm32` into 64-bit, `imm8` into 16/32-bit) are
+/// sign-extended to the instruction's architectural operand width (`Operand.width_bits`).
+namespace x86_decode_mini
+
+/// Architectural maximum length of a single x86-64 instruction in bytes.
+pub const MAX_INSN_LEN: u64 = 15
+
+/// Typed failure returned when decoding x86-64 machine code.
+///
+/// For `UnsupportedOpcode`, `prefix` is the effective mandatory prefix (`0xF2`, `0xF3`, `0x66`,
+/// or `0x00`), `opcode` is the first opcode byte after an optional `0x0F` escape, and `opcode2`
+/// carries the third opcode byte for `0x0F 0x38`/`0x0F 0x3A` (or the `ModRM` byte for
+/// rejected group extensions), or `0x00` otherwise.
+@derive(Copy, Eq, Hash, Show)
+pub enum DecodeError {
+    Empty
+    Truncated { rip: u64, need: u8, have: u8 }
+    TooLong { rip: u64 }
+    UnsupportedOpcode { rip: u64, prefix: u8, opcode: u8, opcode2: u8, has_0f: bool }
+    InvalidModRm { rip: u64 }
+    InvalidLock { rip: u64 }
+}
+
+/// Decode a single x86-64 instruction starting at `bytes[0]` located at virtual address `rip`.
+pub fn decode(bytes: [u8], rip: u64) -> x86_ir.DecodedInsn fails { DecodeError } {
+    if bytes.is_empty() {
+        fail .Empty
+    }
+    let cur = cur_new(bytes, rip)
+    let pfx = read_prefixes(mut cur)?
+    let op = cur_u8(mut cur)?
+    if op == 0x0Fu8 {
+        let op2 = cur_u8(mut cur)?
+        decode_two_byte(mut cur, pfx, op2)?
+    } else {
+        decode_one_byte(mut cur, pfx, op)?
+    }
+}
+
+/// Decode every contiguous x86-64 instruction in `bytes` starting at `start_rip`.
+/// Returns an empty `Vec` when `bytes` is empty.
+pub fn decode_all(bytes: [u8], start_rip: u64) -> Vec<x86_ir.DecodedInsn> fails { DecodeError } {
+    let out: Vec<x86_ir.DecodedInsn> = []
+    let offset: u64 = 0
+    let rip = start_rip
+    let total = bytes.len()
+    while offset < total {
+        let ins = decode(bytes[offset..total], rip)?
+        let len = ins.len.to_u64()
+        out.push(move ins)
+        offset += len
+        rip = wrap_add_u64(rip, len)
+    }
+    out
+}
+
+// -----------------------------------------------------------------------------
+// Bounded 15-byte cursor
+// -----------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Cursor {
+    data: [u8]
+    pos: u64
+    rip: u64
+}
+
+priv fn cur_new(data: [u8], rip: u64) -> Cursor from { data } {
+    Cursor { data, pos: 0, rip }
+}
+
+priv fn cur_need(c: Cursor, n: u64) fails { DecodeError } {
+    let end = c.pos + n
+    if end > MAX_INSN_LEN {
+        fail .TooLong { rip: c.rip }
+    }
+    let avail = c.data.len()
+    if end > avail {
+        fail .Truncated { rip: c.rip, need: end.to_u8(), have: avail.to_u8() }
+    }
+}
+
+priv fn cur_u8(mut c: Cursor) -> u8 fails { DecodeError } {
+    cur_need(c, 1)?
+    let v = c.data[c.pos]
+    c.pos += 1
+    v
+}
+
+priv fn cur_i8(mut c: Cursor) -> i64 fails { DecodeError } {
+    cur_u8(mut c)?.to_i8().to_i64()
+}
+
+priv fn cur_u16_le(mut c: Cursor) -> u16 fails { DecodeError } {
+    cur_need(c, 2)?
+    let v = std.bytes.load_u16_le(c.data, c.pos)
+    c.pos += 2
+    v
+}
+
+priv fn cur_u32_le(mut c: Cursor) -> u32 fails { DecodeError } {
+    cur_need(c, 4)?
+    let v = std.bytes.load_u32_le(c.data, c.pos)
+    c.pos += 4
+    v
+}
+
+priv fn cur_i32_le(mut c: Cursor) -> i64 fails { DecodeError } {
+    cur_u32_le(mut c)?.to_i32().to_i64()
+}
+
+priv fn cur_u64_le(mut c: Cursor) -> u64 fails { DecodeError } {
+    cur_need(c, 8)?
+    let v = std.bytes.load_u64_le(c.data, c.pos)
+    c.pos += 8
+    v
+}
+
+priv fn cur_peek_or_zero(c: Cursor) -> u8 {
+    if c.pos < MAX_INSN_LEN && c.pos < c.data.len() {
+        c.data[c.pos]
+    } else {
+        0u8
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Legacy prefixes and REX
+// -----------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Prefixes {
+    has_lock: bool
+    has_66: bool
+    has_67: bool
+    has_rex: bool
+    rex_w: bool
+    rex_r: u8
+    rex_x: u8
+    rex_b: u8
+    rep_prefix: u8
+    mand_prefix: u8
+    seg: x86_ir.Reg
+}
+
+priv fn read_prefixes(mut c: Cursor) -> Prefixes fails { DecodeError } {
+    let p = Prefixes {
+        has_lock: false
+        has_66: false
+        has_67: false
+        has_rex: false
+        rex_w: false
+        rex_r: 0u8
+        rex_x: 0u8
+        rex_b: 0u8
+        rep_prefix: 0u8
+        mand_prefix: 0u8
+        seg: .None
+    }
+    let rex: u8 = 0u8
+    loop {
+        cur_need(c, 1)?
+        let b = c.data[c.pos]
+        let is_legacy = true
+        match b {
+            0xF0u8 => p.has_lock = true
+            0xF2u8 | 0xF3u8 => p.rep_prefix = b
+            0x66u8 => p.has_66 = true
+            0x67u8 => p.has_67 = true
+            0x2Eu8 => p.seg = .CS
+            0x36u8 => p.seg = .SS
+            0x3Eu8 => p.seg = .DS
+            0x26u8 => p.seg = .ES
+            0x64u8 => p.seg = .FS
+            0x65u8 => p.seg = .GS
+            _ => is_legacy = false
+        }
+        if is_legacy {
+            // A legacy prefix cancels any earlier REX byte in 64-bit mode.
+            p.has_rex = false
+            rex = 0u8
+        } else if b >= 0x40u8 && b <= 0x4Fu8 {
+            p.has_rex = true
+            rex = b
+        } else {
+            break
+        }
+        c.pos += 1
+    }
+    if p.has_rex {
+        p.rex_w = (rex & 0x08u8) != 0u8
+        p.rex_r = (rex & 0x04u8) << 1
+        p.rex_x = (rex & 0x02u8) << 2
+        p.rex_b = (rex & 0x01u8) << 3
+    }
+    p.mand_prefix = if p.rep_prefix != 0u8 {
+        p.rep_prefix
+    } else if p.has_66 {
+        0x66u8
+    } else {
+        0u8
+    }
+    p
+}
+
+priv fn op_size_d32(p: Prefixes) -> u16 {
+    if p.rex_w { 64u16 } else if p.has_66 { 16u16 } else { 32u16 }
+}
+
+priv fn op_size_d64(p: Prefixes) -> u16 {
+    if p.has_66 && !p.rex_w { 16u16 } else { 64u16 }
+}
+
+priv fn gpr_size_32_64(p: Prefixes) -> u16 {
+    if p.rex_w { 64u16 } else { 32u16 }
+}
+
+priv fn addr_size(p: Prefixes) -> u8 {
+    if p.has_67 { 32u8 } else { 64u8 }
+}
+
+// -----------------------------------------------------------------------------
+// Registers, immediates, and shared bitmasks
+// -----------------------------------------------------------------------------
+
+priv const BIT_RAX: u16 = 1u16 << 0
+priv const BIT_RCX: u16 = 1u16 << 1
+priv const BIT_RDX: u16 = 1u16 << 2
+priv const BIT_RBX: u16 = 1u16 << 3
+priv const BIT_RSP: u16 = 1u16 << 4
+priv const BIT_RBP: u16 = 1u16 << 5
+priv const BIT_RSI: u16 = 1u16 << 6
+priv const BIT_RDI: u16 = 1u16 << 7
+priv const BIT_R11: u16 = 1u16 << 11
+
+priv const FM_OSZAPC: u8 = x86_ir.FLAG_MASK_OSZAPC
+priv const FM_OSZAP: u8 = 0x3Eu8
+priv const FM_SZAPC: u8 = 0x1Fu8
+priv const FM_OSAPC: u8 = 0x37u8
+priv const FM_OC: u8 = x86_ir.FLAG_MASK_OF | x86_ir.FLAG_MASK_CF
+priv const FM_ALL: u8 = x86_ir.FLAG_MASK_OSZAPC | x86_ir.FLAG_MASK_DF
+
+@overflow(wrap)
+priv fn wrap_add_u64(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+priv fn width_mask(bits: u16) -> u64 {
+    match bits {
+        8u16 => 0xFFu64
+        16u16 => 0xFFFFu64
+        32u16 => 0xFFFF_FFFFu64
+        _ => std.u64.MAX
+    }
+}
+
+priv fn sext_to_width(val: i64, bits: u16) -> u64 {
+    val.to_u64() & width_mask(bits)
+}
+
+priv fn read_imm_z(mut c: Cursor, bits: u16) -> x86_ir.Operand fails { DecodeError } {
+    if bits == 16u16 {
+        x86_ir.Operand.imm(cur_u16_le(mut c)?.to_u64(), 16u16)
+    } else if bits == 32u16 {
+        x86_ir.Operand.imm(cur_u32_le(mut c)?.to_u64(), 32u16)
+    } else {
+        x86_ir.Operand.imm(cur_i32_le(mut c)?.to_u64(), 64u16)
+    }
+}
+
+priv fn read_imm_v(mut c: Cursor, bits: u16) -> x86_ir.Operand fails { DecodeError } {
+    if bits == 16u16 {
+        x86_ir.Operand.imm(cur_u16_le(mut c)?.to_u64(), 16u16)
+    } else if bits == 32u16 {
+        x86_ir.Operand.imm(cur_u32_le(mut c)?.to_u64(), 32u16)
+    } else {
+        x86_ir.Operand.imm(cur_u64_le(mut c)?, 64u16)
+    }
+}
+
+priv fn read_imm8_sext(mut c: Cursor, bits: u16) -> x86_ir.Operand fails { DecodeError } {
+    let v = cur_i8(mut c)?
+    x86_ir.Operand.imm(sext_to_width(v, bits), bits)
+}
+
+priv fn gpr_reg(idx: u8, bits: u16, has_rex: bool) -> x86_ir.Reg {
+    match bits {
+        64u16 => x86_ir.Reg.gpr64(idx) ?? .None
+        32u16 => x86_ir.Reg.gpr32(idx) ?? .None
+        16u16 => x86_ir.Reg.gpr16(idx) ?? .None
+        8u16 => if !has_rex && idx >= 4u8 && idx <= 7u8 {
+            x86_ir.Reg.gpr8_hi(idx - 4u8) ?? .None
+        } else {
+            x86_ir.Reg.gpr8_lo(idx) ?? .None
+        }
+        _ => .None
+    }
+}
+
+priv fn xmm_reg(idx: u8) -> x86_ir.Reg {
+    x86_ir.Reg.xmm(idx) ?? .None
+}
+
+priv fn addr_reg(idx: u8, a_size: u8) -> x86_ir.Reg {
+    if a_size == 32u8 {
+        x86_ir.Reg.gpr32(idx) ?? .None
+    } else {
+        x86_ir.Reg.gpr64(idx) ?? .None
+    }
+}
+
+priv fn fail_unsup(rip: u64, pfx: Prefixes, opcode: u8, opcode2: u8, has_0f: bool) -> DecodeError {
+    .UnsupportedOpcode { rip, prefix: pfx.mand_prefix, opcode, opcode2, has_0f }
+}
+
+// -----------------------------------------------------------------------------
+// Instruction builder & automatic LOCK/mask validation
+// -----------------------------------------------------------------------------
+
+priv struct Draft {
+    mnemonic: x86_ir.Mnemonic
+    op_count: u8
+    op0: x86_ir.Operand
+    op1: x86_ir.Operand
+    op2: x86_ir.Operand
+    flow: x86_ir.FlowControl
+    cond: x86_ir.CondCode
+    extra_flags: u32
+    op_size_bits: u16
+    gpr_read: u16
+    gpr_write: u16
+    flag_read: u8
+    flag_write: u8
+    lock_ok: bool
+}
+
+priv fn draft_new(mnemonic: x86_ir.Mnemonic, op_size_bits: u16) -> Draft {
+    Draft {
+        mnemonic
+        op_count: 0u8
+        op0: x86_ir.Operand.none()
+        op1: x86_ir.Operand.none()
+        op2: x86_ir.Operand.none()
+        flow: .Next
+        cond: .None
+        extra_flags: 0u32
+        op_size_bits
+        gpr_read: 0u16
+        gpr_write: 0u16
+        flag_read: 0u8
+        flag_write: 0u8
+        lock_ok: false
+    }
+}
+
+priv fn mem_addr_mask(m: x86_ir.MemOp) -> u16 {
+    m.base.gpr_bit_mask() | m.index.gpr_bit_mask()
+}
+
+priv fn note_read(mut d: Draft, op: x86_ir.Operand) {
+    if op.kind == .Reg {
+        d.gpr_read |= op.reg.gpr_bit_mask()
+    } else if op.kind == .Mem {
+        d.gpr_read |= mem_addr_mask(op.mem)
+    }
+}
+
+priv fn note_write(mut d: Draft, op: x86_ir.Operand) {
+    if op.kind == .Reg {
+        d.gpr_write |= op.reg.gpr_bit_mask()
+    } else if op.kind == .Mem {
+        d.gpr_read |= mem_addr_mask(op.mem)
+    }
+}
+
+priv fn note_rw(mut d: Draft, op: x86_ir.Operand) {
+    if op.kind == .Reg {
+        let mask = op.reg.gpr_bit_mask()
+        d.gpr_read |= mask
+        d.gpr_write |= mask
+    } else if op.kind == .Mem {
+        d.gpr_read |= mem_addr_mask(op.mem)
+    }
+}
+
+priv fn set_op1(mut d: Draft, a: x86_ir.Operand) {
+    d.op0 = a
+    d.op_count = 1u8
+}
+
+priv fn set_op2(mut d: Draft, a: x86_ir.Operand, b: x86_ir.Operand) {
+    d.op0 = a
+    d.op1 = b
+    d.op_count = 2u8
+}
+
+priv fn set_op3(mut d: Draft, a: x86_ir.Operand, b: x86_ir.Operand, c: x86_ir.Operand) {
+    d.op0 = a
+    d.op1 = b
+    d.op2 = c
+    d.op_count = 3u8
+}
+
+priv fn finish(c: Cursor, pfx: Prefixes, d: Draft) -> x86_ir.DecodedInsn fails { DecodeError } {
+    if pfx.has_lock && !d.lock_ok {
+        fail .InvalidLock { rip: c.rip }
+    }
+    let flags = d.extra_flags
+    if pfx.has_rex {
+        flags |= x86_ir.InsnFlags.REX
+    }
+    if pfx.has_lock {
+        flags |= x86_ir.InsnFlags.LOCK
+    }
+    x86_ir.DecodedInsn {
+        ip: c.rip
+        len: c.pos.to_u8()
+        mnemonic: d.mnemonic
+        op_count: d.op_count
+        ops: [d.op0, d.op1, d.op2, x86_ir.Operand.none(), x86_ir.Operand.none()]
+        flow: d.flow
+        cond: d.cond
+        flags
+        op_size_bits: d.op_size_bits
+        addr_size_bits: addr_size(pfx)
+        gpr_read_mask: d.gpr_read
+        gpr_write_mask: d.gpr_write
+        flag_read_mask: d.flag_read
+        flag_write_mask: d.flag_write
+        rounding_control: x86_ir.ROUNDING_NONE
+    }
+}
+
+priv fn finish_rel(c: Cursor, pfx: Prefixes, mut d: Draft, rel: i64) -> x86_ir.DecodedInsn fails { DecodeError } {
+    let next_ip = wrap_add_u64(c.rip, c.pos)
+    let target = wrap_add_u64(next_ip, rel.to_u64())
+    set_op1(mut d, x86_ir.Operand.near_branch(target, 64u16))
+    finish(c, pfx, d)?
+}
