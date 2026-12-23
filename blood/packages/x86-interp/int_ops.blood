@@ -1179,6 +1179,15 @@ priv fn exec_int_detail(
             write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
         }
         .Cpuid => cpu.cpuid(ctx.features, ctx.topo, ctx.apic_id)
+        .Xgetbv => {
+            if (cpu.gpr[x86_cpu.GPR_RCX] & 0xFFFF_FFFFu64) == 0u64 {
+                cpu.write_gpr(.EAX, x86_cpu.CPUID_XCR0.to_u64())
+                cpu.write_gpr(.EDX, 0u64)
+            } else {
+                cpu.rip = cur_ip
+                return .Some(.GeneralProtection { rip: cur_ip })
+            }
+        }
         .Rdtsc => {
             let t = read_tsc(ctx, false)
             cpu.write_gpr(.EAX, t & 0xFFFF_FFFFu64)

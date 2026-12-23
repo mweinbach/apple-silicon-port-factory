@@ -874,6 +874,50 @@ priv fn exec_avx_int(
         }
 
         // Bitwise
+        .Vpsignb | .Vpsignw | .Vpsignd => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let .Some((s1, w1)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+            if w1 != w { return .Unimplemented }
+            let s2_opt = read_vec_op(cpu, insn, 2u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = s2_opt else { return .Unimplemented }
+            let a = read_vec_reg(cpu, s1, w)
+            let eb: u8 = match mn {
+                .Vpsignb => 1u8
+                .Vpsignw => 2u8
+                _ => 4u8
+            }
+            let lo = lane_psign(a.lo_xmm(), b.lo_xmm(), eb)
+            let hi = if w.is_256() { lane_psign(a.hi_xmm(), b.hi_xmm(), eb) } else { Xmm.zero() }
+            write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+            .Handled
+        }
+        .Vpalignr => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let .Some((s1, w1)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+            if w1 != w { return .Unimplemented }
+            let s2_opt = read_vec_op(cpu, insn, 2u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = s2_opt else { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 3u8) else { return .Unimplemented }
+            let a = read_vec_reg(cpu, s1, w)
+            let lo = lane_palignr(a.lo_xmm(), b.lo_xmm(), imm.to_u64())
+            let hi = if w.is_256() { lane_palignr(a.hi_xmm(), b.hi_xmm(), imm.to_u64()) } else { Xmm.zero() }
+            write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+            .Handled
+        }
+        .Vphaddw | .Vphaddd | .Vphsubw | .Vphsubd => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let .Some((s1, w1)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+            if w1 != w { return .Unimplemented }
+            let s2_opt = read_vec_op(cpu, insn, 2u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = s2_opt else { return .Unimplemented }
+            let a = read_vec_reg(cpu, s1, w)
+            let is_d = mn == .Vphaddd || mn == .Vphsubd
+            let is_sub = mn == .Vphsubw || mn == .Vphsubd
+            let lo = lane_phop(a.lo_xmm(), b.lo_xmm(), is_d, is_sub)
+            let hi = if w.is_256() { lane_phop(a.hi_xmm(), b.hi_xmm(), is_d, is_sub) } else { Xmm.zero() }
+            write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+            .Handled
+        }
         .Vpand => exec_vbitwise(mut cpu, insn, 0u8, next_ip, cfg)
         .Vpandn => exec_vbitwise(mut cpu, insn, 1u8, next_ip, cfg)
         .Vpor => exec_vbitwise(mut cpu, insn, 2u8, next_ip, cfg)
@@ -1092,4 +1136,84 @@ priv fn exec_avx_int(
         }
         _ => .Unimplemented
     }
+}
+
+@overflow(wrap)
+priv fn lane_psign(a: Xmm, b: Xmm, eb: u8) -> Xmm {
+    let out = Xmm.zero()
+    if eb == 1u8 {
+        for i in 0u64..16u64 {
+            let av = xmm_get_u8(a, i)
+            let bv = xmm_get_u8(b, i)
+            let r: u8 = if bv == 0u8 { 0u8 } else if (bv & 0x80u8) != 0u8 { 0u8 - av } else { av }
+            out = xmm_set_u8(out, i, r)
+        }
+    } else if eb == 2u8 {
+        for i in 0u64..8u64 {
+            let av = xmm_get_u16(a, i)
+            let bv = xmm_get_u16(b, i)
+            let r: u16 = if bv == 0u16 { 0u16 } else if (bv & 0x8000u16) != 0u16 { 0u16 - av } else { av }
+            out = xmm_set_u16(out, i, r)
+        }
+    } else {
+        let la = [
+            (a.lo & 0xFFFF_FFFFu64).to_u32(), ((a.lo >> 32) & 0xFFFF_FFFFu64).to_u32(),
+            (a.hi & 0xFFFF_FFFFu64).to_u32(), ((a.hi >> 32) & 0xFFFF_FFFFu64).to_u32(),
+        ]
+        let lb = [
+            (b.lo & 0xFFFF_FFFFu64).to_u32(), ((b.lo >> 32) & 0xFFFF_FFFFu64).to_u32(),
+            (b.hi & 0xFFFF_FFFFu64).to_u32(), ((b.hi >> 32) & 0xFFFF_FFFFu64).to_u32(),
+        ]
+        let lr: [u32; 4] = [0u32; 4]
+        for i in 0u64..4u64 {
+            lr[i] = if lb[i] == 0u32 { 0u32 } else if (lb[i] & 0x8000_0000u32) != 0u32 { 0u32 - la[i] } else { la[i] }
+        }
+        out = Xmm.new(lr[0].to_u64() | (lr[1].to_u64() << 32), lr[2].to_u64() | (lr[3].to_u64() << 32))
+    }
+    out
+}
+
+priv fn lane_palignr(a: Xmm, b: Xmm, shift: u64) -> Xmm {
+    let out = Xmm.zero()
+    for i in 0u64..16u64 {
+        let idx = i + shift
+        let byte: u8 = if idx < 16u64 {
+            xmm_get_u8(b, idx)
+        } else if idx < 32u64 {
+            xmm_get_u8(a, idx - 16u64)
+        } else {
+            0u8
+        }
+        out = xmm_set_u8(out, i, byte)
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn lane_phop(a: Xmm, b: Xmm, is_d: bool, is_sub: bool) -> Xmm {
+    if !is_d {
+        let out = Xmm.zero()
+        for i in 0u64..4u64 {
+            let x = xmm_get_u16(a, i * 2u64)
+            let y = xmm_get_u16(a, i * 2u64 + 1u64)
+            out = xmm_set_u16(out, i, if is_sub { x - y } else { x + y })
+            let u = xmm_get_u16(b, i * 2u64)
+            let v = xmm_get_u16(b, i * 2u64 + 1u64)
+            out = xmm_set_u16(out, i + 4u64, if is_sub { u - v } else { u + v })
+        }
+        return out
+    }
+    let a0 = (a.lo & 0xFFFF_FFFFu64).to_u32()
+    let a1 = ((a.lo >> 32) & 0xFFFF_FFFFu64).to_u32()
+    let a2 = (a.hi & 0xFFFF_FFFFu64).to_u32()
+    let a3 = ((a.hi >> 32) & 0xFFFF_FFFFu64).to_u32()
+    let b0 = (b.lo & 0xFFFF_FFFFu64).to_u32()
+    let b1 = ((b.lo >> 32) & 0xFFFF_FFFFu64).to_u32()
+    let b2 = (b.hi & 0xFFFF_FFFFu64).to_u32()
+    let b3 = ((b.hi >> 32) & 0xFFFF_FFFFu64).to_u32()
+    let r0 = if is_sub { a0 - a1 } else { a0 + a1 }
+    let r1 = if is_sub { a2 - a3 } else { a2 + a3 }
+    let r2 = if is_sub { b0 - b1 } else { b0 + b1 }
+    let r3 = if is_sub { b2 - b3 } else { b2 + b3 }
+    Xmm.new(r0.to_u64() | (r1.to_u64() << 32), r2.to_u64() | (r3.to_u64() << 32))
 }

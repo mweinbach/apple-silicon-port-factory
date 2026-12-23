@@ -153,7 +153,7 @@ pub enum AvxOp {
 /// Classify `mn` into its `AvxOp` family, or `.None` if `mn` is not handled by `x86_avx`.
 pub fn AvxOp.classify(mn: x86_ir.Mnemonic) -> Option<AvxOp> {
     match mn {
-        .Vzeroupper | .Vzeroall => .Some(.State)
+        .Vzeroupper | .Vzeroall | .Vstmxcsr | .Vldmxcsr => .Some(.State)
 
         .Andn | .Bextr | .Blsi | .Blsmsk | .Blsr | .Tzcnt | .Lzcnt | .Popcnt | .Movbe
         | .Bzhi | .Mulx | .Pdep | .Pext | .Rorx | .Sarx | .Shrx | .Shlx => .Some(.Bmi)
@@ -182,6 +182,14 @@ pub fn AvxOp.classify(mn: x86_ir.Mnemonic) -> Option<AvxOp> {
         .Vcvtph2ps | .Vcvtps2ph => .Some(.F16c)
 
         .Vmovaps | .Vmovapd | .Vmovups | .Vmovupd | .Vmovdqa | .Vmovdqu
+        | .Vmovntdq | .Vmovntps | .Vmovntpd | .Vlddqu
+        | .Vmovd | .Vmovq | .Vmovss | .Vmovsd
+        | .Vmovlhps | .Vmovhlps | .Vmovlps | .Vmovhps | .Vmovlpd | .Vmovhpd
+        | .Vmovddup | .Vmovsldup | .Vmovshdup
+        | .Vucomiss | .Vucomisd | .Vcomiss | .Vcomisd
+        | .Vpinsrb | .Vpinsrw | .Vpinsrd | .Vpinsrq
+        | .Vpextrb | .Vpextrw | .Vpextrd | .Vpextrq
+        | .Vinsertps | .Vextractps
         | .Vbroadcastss | .Vbroadcastsd | .Vbroadcastf128 | .Vbroadcasti128
         | .Vpbroadcastb | .Vpbroadcastw | .Vpbroadcastd | .Vpbroadcastq
         | .Vinsertf128 | .Vextractf128 | .Vinserti128 | .Vextracti128
@@ -226,6 +234,8 @@ pub fn AvxOp.classify(mn: x86_ir.Mnemonic) -> Option<AvxOp> {
         | .Vpminsb | .Vpminsw | .Vpminsd | .Vpminub | .Vpminuw | .Vpminud
         | .Vpmaxsb | .Vpmaxsw | .Vpmaxsd | .Vpmaxub | .Vpmaxuw | .Vpmaxud
         | .Vpabsb | .Vpabsw | .Vpabsd | .Vpavgb | .Vpavgw | .Vpsadbw
+        | .Vpsignb | .Vpsignw | .Vpsignd | .Vpalignr
+        | .Vphaddw | .Vphaddd | .Vphsubw | .Vphsubd
         | .Vpshufb | .Vpshufd | .Vpshufhw | .Vpshuflw
         | .Vpunpcklbw | .Vpunpcklwd | .Vpunpckldq | .Vpunpcklqdq
         | .Vpunpckhbw | .Vpunpckhwd | .Vpunpckhdq | .Vpunpckhqdq
@@ -403,8 +413,17 @@ pub fn step_avx_with(
         .State => {
             if insn.mnemonic == .Vzeroupper {
                 vzeroupper(mut cpu)
-            } else {
+            } else if insn.mnemonic == .Vzeroall {
                 vzeroall(mut cpu)
+            } else if insn.mnemonic == .Vstmxcsr {
+                if insn.op_count < 1u8 || insn.op(0u8).kind != .Mem { return .Unimplemented }
+                let addr = avx_addr(cpu, insn, 0u8, next_ip, cfg)
+                mem_wr_u32(addr, cpu.mxcsr(), cfg.tso) catch { f => return .Fault(f) }
+            } else {
+                if insn.op_count < 1u8 || insn.op(0u8).kind != .Mem { return .Unimplemented }
+                let addr = avx_addr(cpu, insn, 0u8, next_ip, cfg)
+                let v = mem_rd_u32(addr, cfg.tso) catch { f => return .Fault(f) }
+                cpu.set_mxcsr(v & 0xFFFFu32)
             }
             .Handled
         }
@@ -513,6 +532,14 @@ priv fn mem_rd_vec(
     let hi = port_guest_mem.rd_u128(hi_addr) catch { e => fail map_mem_err(e) }
     if cfg.tso { port_guest_mem.fence(.Acquire) }
     Ymm.new(lo.lo, lo.hi, hi.lo, hi.hi)
+}
+
+priv fn mem_wr_u8(addr: u64, v: u8, tso: bool) needs { port_guest_mem.GuestMemSys } fails { AvxFault } {
+    if tso {
+        port_guest_mem.atomic_store_u8(addr, v, .Release) catch { e => fail map_mem_err(e) }
+    } else {
+        port_guest_mem.wr_u8(addr, v) catch { e => fail map_mem_err(e) }
+    }
 }
 
 priv fn mem_wr_u16(addr: u64, v: u16, tso: bool) needs { port_guest_mem.GuestMemSys } fails { AvxFault } {
