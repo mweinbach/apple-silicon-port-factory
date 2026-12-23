@@ -1,0 +1,912 @@
+namespace aot_format
+
+priv fn assert_aot_err<T>(res: Result<T, AotError>, expected: AotError) needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+priv fn put_u16(mut v: Vec<u8>, off: u64, val: u16) {
+    let n = v.len()
+    let s = v.slice_mut(0, n)
+    std.bytes.store_u16_le_slice(mut s, off, val)
+}
+
+priv fn put_u32(mut v: Vec<u8>, off: u64, val: u32) {
+    let n = v.len()
+    let s = v.slice_mut(0, n)
+    std.bytes.store_u32_le_slice(mut s, off, val)
+}
+
+priv fn put_u64(mut v: Vec<u8>, off: u64, val: u64) {
+    let n = v.len()
+    let s = v.slice_mut(0, n)
+    std.bytes.store_u64_le_slice(mut s, off, val)
+}
+
+priv fn make_pattern(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        out.push(((i * 131 + 17) & 0xFF).to_u8())
+    }
+    out
+}
+
+priv fn make_oracle_key() -> AotKey {
+    AotKey {
+        image_hash: [0x1111_2222_3333_4444, 0x5555_6666_7777_8888]
+        image_base: 0x0000_0001_8000_0000
+        image_size: 0x0000_0000_0010_0000
+        codegen_hash: 0xCAFE_BABE_DEAD_BEEF
+        knobs: 0x2A
+    }
+}
+
+priv fn make_oracle_v9_image(key: AotKey) -> Image {
+    let img = Image.new()
+    for i in 0u64..STUB_COUNT {
+        img.stubs.offsets[i] = (i * 16).to_u32()
+    }
+    img.blocks.push(BlockEnt {
+        ip: key.image_base + 0x1000
+        code_off: 4096u32
+        cold_off: 4104u32
+        words: 4u32
+        main: 2u32
+        guest: 3u32
+        host_entry: true
+        link_lo: 0u32
+        link_n: 1u32
+        reloc_lo: 0u32
+        reloc_n: 1u32
+        assume_lo: 0u32
+        assume_n: 1u32
+    })
+    img.links.push(LinkEnt {
+        site_off: 4096u32
+        fallback_off: 4100u32
+        cond_off: NO_COND_OFF
+        target: 0x1_8000_2000
+    })
+    img.relocs.push(RelocEnt {
+        slot_off: 4104u32
+        kind: RELOC_SLOT_VAL | RELOC_GOT_FLAG
+        bail: true
+        va: 0x9000
+        src: 0x1_8000_3000
+    })
+    img.assume.push((0x1_8000_4000, true))
+    img.code.push(ARM64_NOP)
+    img.code.push(0x1400_0001u32)
+    img.code.push(0xAA00_03E0u32)
+    img.code.push(0xD65F_03C0u32)
+    img
+}
+
+priv fn make_synth_pe() -> Vec<u8> {
+    let buf: Vec<u8> = Vec.filled(0x4000, 0u8)
+    let s = buf.slice_mut(0, buf.len())
+    // DOS header + e_lfanew = 0x40
+    std.bytes.store_u16_le_slice(mut s, 0, 0x5A4Du16)
+    std.bytes.store_u32_le_slice(mut s, 0x3C, 0x40u32)
+    // NT header @ 0x40: PE\0\0, AMD64, 2 sections, SizeOfOptionalHeader = 240
+    std.bytes.store_u32_le_slice(mut s, 0x40, 0x0000_4550u32)
+    std.bytes.store_u16_le_slice(mut s, 0x44, 0x8664u16)
+    std.bytes.store_u16_le_slice(mut s, 0x46, 2u16)
+    std.bytes.store_u16_le_slice(mut s, 0x54, 240u16)
+    // Optional header @ 0x58: PE32+, SizeOfHeaders = 0x400, NumberOfRvaAndSizes = 16
+    std.bytes.store_u16_le_slice(mut s, 0x58, 0x020Bu16)
+    std.bytes.store_u32_le_slice(mut s, 0x58 + 60, 0x400u32)
+    std.bytes.store_u32_le_slice(mut s, 0x58 + 108, 16u32)
+    // Section 0 (.text) @ 0x148: [0x1000..0x2000), RX|CNT_CODE
+    let t = 0x58 + 240
+    std.bytes.store_u32_le_slice(mut s, t + 8, 0x1000u32)
+    std.bytes.store_u32_le_slice(mut s, t + 12, 0x1000u32)
+    std.bytes.store_u32_le_slice(mut s, t + 16, 0x1000u32)
+    std.bytes.store_u32_le_slice(mut s, t + 36, 0x6000_0020u32)
+    // Section 1 (.data) @ 0x170: [0x2000..0x3000), RW|CNT_INIT_DATA
+    let d = t + 40
+    std.bytes.store_u32_le_slice(mut s, d + 8, 0x1000u32)
+    std.bytes.store_u32_le_slice(mut s, d + 12, 0x2000u32)
+    std.bytes.store_u32_le_slice(mut s, d + 16, 0x1000u32)
+    std.bytes.store_u32_le_slice(mut s, d + 36, 0xC000_0040u32)
+    // Sample x86-64 bytes at .text start: mov eax, 1; ret
+    s[0x1000] = 0xB8u8
+    s[0x1001] = 0x01u8
+    s[0x1005] = 0xC3u8
+    buf
+}
+
+test "format constants and stub counts match specification" {
+    assert std.bytes.eq(MAGIC, [0x41u8, 0x57, 0x32, 0x41, 0x4F, 0x54, 0x00, 0x01])
+    assert FORMAT_VERSION_V5 == 5u32
+    assert FORMAT_VERSION_V6 == 6u32
+    assert FORMAT_VERSION_V7 == 7u32
+    assert FORMAT_VERSION_V8 == 8u32
+    assert FORMAT_VERSION == 9u32
+    assert AOT_CODEGEN_VERSION == 6
+    assert AOT_STUBS_BYTES == 4096
+    assert RELOC_HOST_FN == 0u8
+    assert RELOC_SLOT_VAL == 1u8
+    assert RELOC_QPC_STATE == 2u8
+    assert RELOC_XINPUT_STATE == 3u8
+    assert RELOC_GOT_FLAG == 4u8
+    assert stub_count_for_version(5u32)? == 10
+    assert stub_count_for_version(6u32)? == 10
+    assert stub_count_for_version(7u32)? == 12
+    assert stub_count_for_version(8u32)? == 16
+    assert stub_count_for_version(9u32)? == 18
+    assert_aot_err(try stub_count_for_version(4u32), .UnsupportedVersion)
+    assert_aot_err(try stub_count_for_version(10u32), .UnsupportedVersion)
+}
+
+test "h128 matches rust oracle seeds words bytes and mixed stream" {
+    let seed_cases: [(u64, u64, u64, u64, u64); 6] = [
+        (0, 0x9ca066f1a4ab2eea, 0x7a56bc4729c7b09e, 0x9b1171957edfa0d7, 0xc23fbfb3341d8666),
+        (0xC5, 0xdc0febe0086e0696, 0x510b5f7cd300b2f1, 0x898a291b9d7f1e43, 0x6a00ceafce6ca1d7),
+        (0xA07, 0xd7aa49779a1d7c9e, 0xae12f705f8d424c1, 0xc0bbf7b2afafbc7a, 0x9b7cdd82cd9a54b0),
+        (6, 0xe8b34dc9dc73356c, 0x75d82a2d6031e195, 0x647c6e135e8b7800, 0x3528399cde77e1e3),
+        (std.u64.MAX, 0x3cd617bbbcc39640, 0x7a56bc4729c7b09e, 0xf35f6da7751f6653, 0x23c317a6c402baae),
+        (0x0123_4567_89AB_CDEF, 0x0a3f19cbbc4eb73d, 0xe0e32a4da0b70078, 0x4ec12b2e07696c82, 0x7738b35d9dffbc0a),
+    ]
+    for i in 0u64..6u64 {
+        let c = seed_cases[i]
+        let h = H128.new(c.0)
+        let e = h.finish()
+        assert e[0] == c.1 && e[1] == c.2
+        h.word(0)
+        h.word(1)
+        h.word(std.u64.MAX)
+        h.word(0xDEAD_BEEF_CAFE_BABE)
+        let w = h.finish()
+        assert w[0] == c.3 && w[1] == c.4
+    }
+
+    let byte_cases: [(u64, u64, u64); 16] = [
+        (0, 0x24d3b0107a77755e, 0x01a4c6f718316c81),
+        (1, 0xff2c26644c460814, 0xf92bdbb1800b85c3),
+        (2, 0xb774049a414011b5, 0xd04ce5b233412a2d),
+        (3, 0x1c1efe738fa77406, 0x8216990db33652b9),
+        (7, 0x8f08b3365ddf1b54, 0xb74147d150c347a5),
+        (8, 0x516657dcf495ea10, 0xdccb97ac5fddead4),
+        (9, 0x391d7fb45e44960a, 0xfd2a97d396356250),
+        (15, 0x933a7c4afa67799f, 0xb9648df7bb2990b0),
+        (16, 0x79e531d330b0b77f, 0x60ac6d393f1934c9),
+        (17, 0x5bd02b508d882ae8, 0x9c66ee0492aa4d04),
+        (31, 0x2be5e56cb6a2bd4a, 0xeb91f673c7a2c430),
+        (63, 0x097e98249c130bb0, 0xfe6bfebb562e909b),
+        (64, 0x3d22ad1a2388b2f1, 0xa84d34d06dbefd56),
+        (65, 0xe2221eea24c99319, 0x3841f9556ac11dab),
+        (128, 0x5d0d89f2808e505d, 0xd8a88baf1f8409cd),
+        (257, 0xf846988ebe9572f9, 0x115e4b1bae54acb1),
+    ]
+    for i in 0u64..16u64 {
+        let c = byte_cases[i]
+        let data = make_pattern(c.0)
+        let h = H128.new(0xC5)
+        h.bytes(data)
+        let f = h.finish()
+        assert f[0] == c.1 && f[1] == c.2
+        assert H128.checksum64(data) == c.1
+    }
+
+    let hm = codegen_hasher()
+    hm.bytes("hello")
+    hm.bytes("")
+    hm.bytes("0123456789abcdef!")
+    assert finish_codegen_hash(hm, 4096, 64) == 0x49889b1650c22fdf
+    hm.word(4096)
+    hm.word(64)
+    hm.word(9)
+    let fm = hm.finish()
+    assert fm[0] == 0x49889b1650c22fdf && fm[1] == 0xaa3f6a2305055478
+}
+
+test "checksum64 matches h128 lane zero across tail lengths" {
+    for len in 0u64..=128u64 {
+        let data = make_pattern(len)
+        let h = H128.new(0xC5)
+        h.bytes(data)
+        assert H128.checksum64(data) == h.finish()[0]
+    }
+    let extra_lens: [u64; 5] = [511, 512, 513, 4096, 8197]
+    for i in 0u64..5u64 {
+        let data = make_pattern(extra_lens[i])
+        let h = H128.new(0xC5)
+        h.bytes(data)
+        assert H128.checksum64(data) == h.finish()[0]
+    }
+}
+
+test "aot key id filenames and digest mixing" {
+    let key = make_oracle_key()
+    assert key.id() == 0x5e474ba36ad6a695
+    assert key.cache_filename("mod.dll") == "mod.dll-5e474ba36ad6a695.aot"
+    assert profile_filename("mod.dll", key.image_hash) == "mod.dll-1111222233334444.tsv"
+
+    assert mix_lse2_digest(0x2A, 0xDEAD_BEEF_1234_5678) == 0x1a2b3c000000002a
+    let k_mod = AotKey.from_module_key(
+        key.image_hash,
+        key.image_base,
+        key.image_size,
+        key.codegen_hash,
+        key.knobs,
+        .Some(0xDEAD_BEEF_1234_5678),
+    )
+    assert k_mod.knobs == 0x1a2b3c000000002a
+    assert k_mod.image_hash == key.image_hash
+
+    // Zero digests act as identity.
+    let k_id = AotKey.from_digests(
+        key.image_hash,
+        key.image_base,
+        key.image_size,
+        key.codegen_hash,
+        key.knobs,
+        (0, 0),
+        (0, 0),
+    )
+    assert k_id == key
+
+    // Non-zero volatile digest deterministically updates image_hash; lse2 lane 0 matches Rust.
+    let k_dig = AotKey.from_digests(
+        key.image_hash,
+        key.image_base,
+        key.image_size,
+        key.codegen_hash,
+        key.knobs,
+        (0x111, 0x222),
+        (0xDEAD_BEEF_1234_5678, 0x9999),
+    )
+    assert k_dig.knobs == 0x1a2b3c000000002a
+    assert k_dig.image_hash != key.image_hash
+    assert k_dig.image_hash == mix_volatile_digest(key.image_hash, (0x111, 0x222))
+}
+
+test "v9 and v5 encoding matches rust oracle bytes and checksums" {
+    let key = make_oracle_key()
+    let img = make_oracle_v9_image(key)
+    img.validate()?
+    assert img.is_valid()
+
+    let encoded = encode("m.dll", key, img, FLAG_VERIFY_PENDING)?
+    assert encoded.len() == 313
+    assert std.bytes.load_u64_le(encoded, 305) == 0x1a4194d37987a05a
+    assert H128.checksum64(encoded) == 0xee23f1ee76e7c91d
+
+    let dec = decode_with_version(encoded)?
+    assert dec.name == "m.dll"
+    assert dec.key == key
+    assert dec.flags == FLAG_VERIFY_PENDING
+    assert dec.version == FORMAT_VERSION
+    assert dec.code_byte_off == 305 - 16
+    assert dec.image.blocks.len() == 1
+    assert dec.image.blocks[0] == img.blocks[0]
+    assert dec.image.links[0] == img.links[0]
+    assert dec.image.relocs[0] == img.relocs[0]
+    assert dec.image.assume[0] == (0x1_8000_4000, true)
+    assert dec.image.code.len() == 4
+    assert dec.image.code_words_len == 4
+    assert dec.image.blocks_sorted
+    for i in 0u64..STUB_COUNT {
+        assert dec.image.stubs.offsets[i] == (i * 16).to_u32()
+    }
+    assert dec.image.stub_banks.len() == 1 && dec.image.stub_banks[0] == 0u32
+
+    // Slice accessors
+    assert dec.image.links_of(dec.image.blocks[0])?.len() == 1
+    assert dec.image.relocs_of(dec.image.blocks[0])?.len() == 1
+    assert dec.image.assume_of(dec.image.blocks[0])?.len() == 1
+    let hot = dec.image.hot_words_of(dec.image.blocks[0])?
+    assert hot.len() == 2 && hot[0] == ARM64_NOP && hot[1] == 0x1400_0001u32
+    let cold = dec.image.cold_words_of(dec.image.blocks[0])?
+    assert cold.len() == 2 && cold[0] == 0xAA00_03E0u32 && cold[1] == 0xD65F_03C0u32
+
+    // Minimal v5 oracle
+    let empty_img = Image.new()
+    for i in 0u64..10u64 {
+        empty_img.stubs.offsets[i] = (i + 1).to_u32()
+    }
+    let v5 = encode_with_version("", key, empty_img, 0u32, FORMAT_VERSION_V5)?
+    assert v5.len() == 140
+    assert std.bytes.load_u64_le(v5, 132) == 0xa31f7c9204661f22
+    let dec5 = decode(v5)?
+    assert dec5.version == FORMAT_VERSION_V5
+    assert dec5.name == ""
+    assert dec5.image.stub_banks.len() == 1 && dec5.image.stub_banks[0] == 0u32
+    for i in 0u64..10u64 { assert dec5.image.stubs.offsets[i] == (i + 1).to_u32() }
+    for i in 10u64..18u64 { assert dec5.image.stubs.offsets[i] == STUB_ABSENT }
+}
+
+test "v5 through v9 multi bank roundtrip and stub upgrading" {
+    let key = make_oracle_key()
+    let img = Image.new()
+    for i in 0u64..STUB_COUNT {
+        img.stubs.offsets[i] = (100 + i).to_u32()
+    }
+    // Bank 0: 4 words (16 bytes) at offset 4096..4112
+    for _ in 0u64..4u64 { img.code.push(ARM64_NOP) }
+    // Bank 1 starts at 4112 (16-byte aligned), reserves 4096B stubs + 32B slab
+    let b1 = img.start_new_bank(32)?
+    assert b1 == 4112
+    let b1_code = (b1 + AOT_STUBS_BYTES + 32).to_u32()
+    for _ in 0u64..4u64 { img.code.push(0xAA00_03E0u32) }
+    // Bank 2 with 1 odd word before it so start_new_bank pads to 16B alignment
+    img.code.push(0x1111_2222u32)
+    let b2 = img.start_new_bank(0)?
+    assert (b2 & 15) == 0 && b2 == b1_code.to_u64() + 32
+    let b2_code = (b2 + AOT_STUBS_BYTES).to_u32()
+    for _ in 0u64..2u64 { img.code.push(0xD65F_03C0u32) }
+
+    img.blocks.push(BlockEnt { ip: key.image_base + 0x100, code_off: 4096u32, cold_off: 4104u32, words: 4u32, main: 2u32 })
+    img.blocks.push(BlockEnt { ip: key.image_base + 0x200, code_off: b1_code, cold_off: b1_code + 8u32, words: 4u32, main: 2u32 })
+    img.blocks.push(BlockEnt { ip: key.image_base + 0x300, code_off: b2_code, cold_off: b2_code, words: 2u32, main: 2u32 })
+    img.validate()?
+
+    assert img.stub_banks.len() == 3
+    assert img.bank_index_of(0u32) == 0 && img.bank_index_of(4111u32) == 0
+    assert img.bank_index_of(4112u32) == 1 && img.bank_index_of(b1_code) == 1
+    assert img.bank_index_of(b2.to_u32()) == 2 && img.bank_index_of(b2_code + 100u32) == 2
+    assert img.bank_of_off(b1_code) == b1.to_u32()
+    assert img.bank_end(0) == b1
+    assert img.bank_end(1) == b2
+    assert img.bank_end(2) == AOT_STUBS_BYTES + img.code_bytes()
+
+    // Test v6, v7, v8, v9 multi-bank decode and STUB_ABSENT trailing fill.
+    let versions: [(u32, u64); 4] = [(6u32, 10), (7u32, 12), (8u32, 16), (9u32, 18)]
+    for vi in 0u64..4u64 {
+        let ver = versions[vi].0
+        let count = versions[vi].1
+        let raw = encode_with_version("multi.dll", key, img, 0u32, ver)?
+        let dec = decode(raw)?
+        assert dec.version == ver
+        assert dec.image.stub_banks.len() == 3
+        assert dec.image.stub_banks[0] == 0u32
+        assert dec.image.stub_banks[1] == b1.to_u32()
+        assert dec.image.stub_banks[2] == b2.to_u32()
+        assert dec.image.blocks.len() == 3
+        for si in 0u64..count { assert dec.image.stubs.offsets[si] == (100 + si).to_u32() }
+        for si in count..STUB_COUNT { assert dec.image.stubs.offsets[si] == STUB_ABSENT }
+    }
+
+    // Empty stub_banks defaults to implicit [0]; start_new_bank materializes [0, 4096].
+    let empty_banks = Image { stub_banks: [] }
+    assert empty_banks.bank_count() == 1
+    assert empty_banks.bank_at(0)? == 0u32
+    assert_aot_err(try empty_banks.bank_at(1), .OutOfBounds)
+    assert empty_banks.bank_index_of(4096u32) == 0
+    assert empty_banks.bank_of_off(4096u32) == 0u32
+    assert empty_banks.is_valid()
+    let eb_dec = decode(encode("eb", key, empty_banks, 0u32)?)?
+    assert eb_dec.image.stub_banks.len() == 1 && eb_dec.image.stub_banks[0] == 0u32
+    let nb1 = empty_banks.start_new_bank(0)?
+    assert nb1 == AOT_STUBS_BYTES && empty_banks.bank_count() == 2
+
+    // Block with no cold tail ignores cold_off and returns empty cold_words_of.
+    let hot_only = Image.new()
+    hot_only.code = Vec.filled(4, ARM64_NOP)
+    hot_only.blocks.push(BlockEnt { ip: key.image_base + 0x40, code_off: 4096u32, cold_off: 0u32, words: 4u32, main: 4u32 })
+    hot_only.relocs.push(RelocEnt { slot_off: 4096u32, kind: RELOC_QPC_STATE, bail: false, va: 0, src: 0 })
+    hot_only.relocs.push(RelocEnt { slot_off: 4104u32, kind: RELOC_XINPUT_STATE, bail: false, va: 0, src: 0 })
+    hot_only.validate()?
+    assert hot_only.cold_words_of(hot_only.blocks[0])?.len() == 0
+
+    // Invalid alignment on start_new_bank
+    assert_aot_err(try img.start_new_bank(8), .InvalidAlignment)
+    assert_aot_err(try encode_with_version("x", key, img, 0u32, 4u32), .UnsupportedVersion)
+    assert_aot_err(try encode_with_version("x", key, img, 0u32, 10u32), .UnsupportedVersion)
+}
+
+test "set flags peek header decode for runtime and release code heap" {
+    let key = make_oracle_key()
+    let img = make_oracle_v9_image(key)
+    let buf = encode("rt.dll", key, img, FLAG_VERIFY_PENDING)?
+
+    let peek = peek_header(buf.view_of()[0..100])?
+    assert peek.version == FORMAT_VERSION
+    assert peek.flags == FLAG_VERIFY_PENDING
+    assert peek.name == "rt.dll"
+    assert peek.key == key
+
+    // FLAG_VERIFY_PENDING retains code even when retain_code_if_clean == false.
+    let rt_pend = decode_for_runtime(buf, false)?
+    assert rt_pend.image.code.len() == 4
+    assert rt_pend.image.code_bytes() == 16
+
+    // Clear flags in place -> decode_for_runtime(..., false) skips copying code.
+    let slice = buf.slice_mut(0, buf.len())
+    set_flags(mut slice, 0u32)?
+    let rt_clean = decode_for_runtime(buf, false)?
+    assert rt_clean.flags == 0u32
+    assert rt_clean.image.code.is_empty()
+    assert rt_clean.image.code_words_len == 4
+    assert rt_clean.image.code_bytes() == 16
+    assert rt_clean.image.is_valid()
+    assert std.bytes.load_u32_le(buf, rt_clean.code_byte_off) == ARM64_NOP
+
+    let rt_keep = decode_for_runtime(buf, true)?
+    assert rt_keep.image.code.len() == 4
+
+    // release_code_heap preserves code_bytes and bank_end.
+    let before_bytes = rt_keep.image.code_bytes()
+    let before_end = rt_keep.image.bank_end(0)
+    rt_keep.image.release_code_heap()
+    assert rt_keep.image.code.is_empty()
+    assert rt_keep.image.code_bytes() == before_bytes
+    assert rt_keep.image.bank_end(0) == before_end
+
+    let tiny: [u8; 23] = [0; 23]
+    assert_aot_err(try set_flags(mut tiny, 0u32), .UnexpectedEof)
+    assert_aot_err(try decode_for_runtime(tiny[0..15], false), .UnexpectedEof)
+    assert_aot_err(try peek_header(tiny[0..4]), .UnexpectedEof)
+    let bad_hdr = buf.clone()
+    bad_hdr[0] = 'Z'
+    assert_aot_err(try peek_header(bad_hdr), .InvalidMagic)
+}
+
+test "decode rejects malformed magic version checksum utf8 stubs and banks" {
+    let key = make_oracle_key()
+    let img = make_oracle_v9_image(key)
+    let valid = encode("m.dll", key, img, 0u32)?
+
+    // Too short
+    assert_aot_err(try decode([]), .UnexpectedEof)
+    assert_aot_err(try decode(valid.view_of()[0..15]), .UnexpectedEof)
+
+    // Bad magic
+    let bad_magic = valid.clone()
+    bad_magic[0] = 'X'
+    assert_aot_err(try decode(bad_magic), .InvalidMagic)
+
+    // Bad version (4 and 10)
+    let bad_v4 = valid.clone()
+    put_u32(mut bad_v4, 8, 4u32)
+    assert_aot_err(try decode(bad_v4), .UnsupportedVersion)
+    let bad_v10 = valid.clone()
+    put_u32(mut bad_v10, 8, 10u32)
+    assert_aot_err(try decode(bad_v10), .UnsupportedVersion)
+
+    // Bad checksum (payload flip and checksum byte flip)
+    let bad_sum = valid.clone()
+    let last = bad_sum.len() - 1
+    bad_sum[last] ^= 1u8
+    assert_aot_err(try decode(bad_sum), .BadChecksum)
+    let bad_body = valid.clone()
+    bad_body[20] ^= 1u8
+    assert_aot_err(try decode(bad_body), .BadChecksum)
+
+    // Invalid UTF-8 in name (name starts at offset 8 + 4 + 4 + 48 + 4 = 68)
+    let bad_utf8 = valid.clone()
+    bad_utf8[68] = 0xFFu8
+    assert_aot_err(try decode(bad_utf8), .InvalidUtf8)
+
+    // Invalid stubs_bytes (offset 68 + 5 + 18*4 = 145)
+    let bad_sb = valid.clone()
+    put_u32(mut bad_sb, 145, 2048u32)
+    assert_aot_err(try decode(bad_sb), .InvalidStubsBytes)
+
+    // nbanks == 0 (offset 149)
+    let zero_banks = valid.clone()
+    put_u32(mut zero_banks, 149, 0u32)
+    assert_aot_err(try decode(zero_banks), .InvalidBankCount)
+
+    // nbanks truncated (0xFFFF_FFFF)
+    let huge_banks = valid.clone()
+    put_u32(mut huge_banks, 149, std.u32.MAX)
+    assert_aot_err(try decode(huge_banks), .UnexpectedEof)
+
+    // Every strict prefix truncation must fail cleanly without trapping.
+    for cut in 0u64..valid.len() {
+        assert (try decode(valid.view_of()[0..cut])).is_err()
+    }
+
+    // Trailing byte before checksum -> InvalidTableSize
+    let with_extra: Vec<u8> = Vec.with_capacity(valid.len() + 1)
+    with_extra.append_copy(valid)
+    with_extra.push(0u8)
+    let extra_len = with_extra.len()
+    let sum = H128.checksum64(with_extra.view_of()[0..extra_len - 8])
+    put_u64(mut with_extra, extra_len - 8, sum)
+    assert_aot_err(try decode(with_extra), .InvalidTableSize)
+
+    // Overflow counts: nc = 0x3FFF_FC01 crosses u32.MAX (offset 173), 0x3FFF_FBFF is EOF.
+    let ov_nc = valid.clone()
+    put_u32(mut ov_nc, 173, 0x3FFF_FC01u32)
+    assert_aot_err(try decode(ov_nc), .Overflow)
+    let fit_nc = valid.clone()
+    put_u32(mut fit_nc, 173, 0x3FFF_FBFFu32)
+    assert_aot_err(try decode(fit_nc), .UnexpectedEof)
+
+    // Huge nb = 0xFFFF_FFFF (offset 157) -> UnexpectedEof (exceeds remaining body)
+    let huge_nb = valid.clone()
+    put_u32(mut huge_nb, 157, std.u32.MAX)
+    assert_aot_err(try decode(huge_nb), .UnexpectedEof)
+}
+
+test "decode and validate reject bad bank block link and reloc invariants" {
+    let key = make_oracle_key()
+
+    // Bank 0 != 0
+    let b0 = Image.new()
+    b0.stub_banks = [16u32]
+    assert_aot_err(try b0.validate(), .InvalidBankLayout)
+    assert_aot_err(try decode(encode("m", key, b0, 0u32)?), .InvalidBankLayout)
+
+    // Unaligned secondary bank
+    let ba = Image.new()
+    ba.code = Vec.filled(2048, ARM64_NOP)
+    ba.stub_banks = [0u32, 4100u32]
+    assert_aot_err(try ba.validate(), .InvalidBankLayout)
+
+    // Non-ascending banks
+    let bd = Image.new()
+    bd.code = Vec.filled(4096, ARM64_NOP)
+    bd.stub_banks = [0u32, 8192u32, 4096u32]
+    assert_aot_err(try bd.validate(), .InvalidBankLayout)
+
+    // Bank missing room for AOT_STUBS_BYTES
+    let bs = Image.new()
+    bs.code = Vec.filled(16, ARM64_NOP)
+    bs.stub_banks = [0u32, 4112u32]
+    assert_aot_err(try bs.validate(), .InvalidBankLayout)
+
+    // Bank span exceeds 128 MiB ARM64 B/BL reach
+    let br = Image.new()
+    br.code_words_len = (AOT_BANK_MAX_REACH / CODE_WORD_BYTES)
+    assert_aot_err(try br.validate(), .InvalidBankLayout)
+
+    // Region end exceeds u32.MAX
+    let bo = Image.new()
+    bo.code_words_len = 0x4000_0000
+    assert_aot_err(try bo.validate(), .Overflow)
+
+    // Block with unaligned code_off
+    let blk = make_oracle_v9_image(key)
+    blk.blocks[0].code_off = 4098u32
+    assert_aot_err(try decode(encode("m", key, blk, 0u32)?), .InvalidBlock)
+
+    // Block with main > words
+    let blk2 = make_oracle_v9_image(key)
+    blk2.blocks[0].main = 5u32
+    assert_aot_err(try decode(encode("m", key, blk2, 0u32)?), .InvalidBlock)
+
+    // Block with out-of-range link slice
+    let blk3 = make_oracle_v9_image(key)
+    blk3.blocks[0].link_n = 2u32
+    assert_aot_err(try decode(encode("m", key, blk3, 0u32)?), .InvalidBlock)
+
+    // Block splitting hot and cold across different banks
+    let blk4 = Image.new()
+    for _ in 0u64..4u64 { blk4.code.push(ARM64_NOP) }
+    let b1 = blk4.start_new_bank(0)?
+    for _ in 0u64..4u64 { blk4.code.push(ARM64_NOP) }
+    blk4.blocks.push(BlockEnt {
+        ip: key.image_base + 0x10
+        code_off: 4096u32
+        cold_off: (b1 + AOT_STUBS_BYTES).to_u32()
+        words: 2u32
+        main: 1u32
+    })
+    assert_aot_err(try blk4.validate(), .InvalidBlock)
+
+    // Link inside stub area
+    let lnk = make_oracle_v9_image(key)
+    lnk.links[0].site_off = 0u32
+    assert_aot_err(try decode(encode("m", key, lnk, 0u32)?), .InvalidLink)
+
+    // Link with unaligned cond_off
+    let lnk2 = make_oracle_v9_image(key)
+    lnk2.links[0].cond_off = 4097u32
+    assert_aot_err(try decode(encode("m", key, lnk2, 0u32)?), .InvalidLink)
+
+    // Non-GOT reloc requires 8-byte alignment (4100 is 4-byte aligned -> rejected for non-GOT, ok for GOT)
+    let rel = make_oracle_v9_image(key)
+    rel.relocs[0] = RelocEnt { slot_off: 4100u32, kind: RELOC_HOST_FN, bail: false, va: 1, src: 0 }
+    assert_aot_err(try decode(encode("m", key, rel, 0u32)?), .InvalidReloc)
+    rel.relocs[0].kind = RELOC_HOST_FN | RELOC_GOT_FLAG
+    assert rel.is_valid()
+
+    // RELOC_SLOT_VAL requires src != 0
+    let rel2 = make_oracle_v9_image(key)
+    rel2.relocs[0] = RelocEnt { slot_off: 4096u32, kind: RELOC_SLOT_VAL, bail: false, va: 1, src: 0 }
+    assert_aot_err(try decode(encode("m", key, rel2, 0u32)?), .InvalidReloc)
+
+    // Unknown reloc kind
+    let rel3 = make_oracle_v9_image(key)
+    rel3.relocs[0] = RelocEnt { slot_off: 4096u32, kind: 8u8, bail: false, va: 1, src: 0 }
+    assert_aot_err(try decode(encode("m", key, rel3, 0u32)?), .InvalidReloc)
+
+    // Reserved high bits in encoded reloc flags word -> InvalidReloc
+    let raw = encode("m.dll", key, make_oracle_v9_image(key), 0u32)?
+    let reloc_fl_off = 177 + BLOCK_RECORD_BYTES + LINK_RECORD_BYTES + 4
+    put_u32(mut raw, reloc_fl_off, 0x0800u32)
+    let raw_len = raw.len()
+    let sum = H128.checksum64(raw.view_of()[0..raw_len - 8])
+    put_u64(mut raw, raw_len - 8, sum)
+    assert_aot_err(try decode(raw), .InvalidReloc)
+}
+
+test "block at offset unsorted flag word to off and reloc split" {
+    let key = make_oracle_key()
+    let img = Image.new()
+    img.code = Vec.filled(8, ARM64_NOP)
+    // Two blocks in one chunk where hot paths were reordered (block 1 placed before block 0)
+    // while cold tails remain monotone.
+    img.blocks.push(BlockEnt { ip: key.image_base + 0x200, code_off: 4104u32, cold_off: 4112u32, words: 4u32, main: 2u32 })
+    img.blocks.push(BlockEnt { ip: key.image_base + 0x100, code_off: 4096u32, cold_off: 4120u32, words: 4u32, main: 2u32 })
+    assert img.block_at_offset(0) is .None
+    assert img.block_at_offset(4096) is .Some((ip0, off0)) && ip0 == key.image_base + 0x100 && off0 == 0u32
+    assert img.block_at_offset(4100) is .Some((ip1, off1)) && ip1 == key.image_base + 0x100 && off1 == 4u32
+    assert img.block_at_offset(4104) is .Some((ip2, off2)) && ip2 == key.image_base + 0x200 && off2 == 0u32
+    assert img.block_at_offset(4116) is .Some((ip3, off3)) && ip3 == key.image_base + 0x200 && off3 == (COLD_OFFSET_FLAG | 4u32)
+    assert img.block_at_offset(4120) is .Some((ip4, off4)) && ip4 == key.image_base + 0x100 && off4 == COLD_OFFSET_FLAG
+    assert img.block_at_offset(4128) is .None
+
+    let dec = decode(encode("unsorted", key, img, 0u32)?)?
+    assert !dec.image.blocks_sorted
+
+    // Wrapping IP offset around u64.MAX round-trips faithfully.
+    let wrap_key = AotKey.new([1, 2], std.u64.MAX - 0x10, 0x100, 3, 4)
+    let wrap_img = Image.default()
+    wrap_img.code = [ARM64_NOP]
+    let wrap_ip = std.u64.wrapping_add(wrap_key.image_base, 0x40)
+    wrap_img.blocks.push(BlockEnt { ip: wrap_ip, code_off: 4096u32, cold_off: 4100u32, words: 1u32, main: 1u32 })
+    let wrap_dec = decode(encode("wrap", wrap_key, wrap_img, 0u32)?)?
+    assert wrap_dec.image.blocks[0].ip == wrap_ip
+
+    assert word_to_off(1u32, 3u32, 4096u32, 8192u32)? == 4100u32
+    assert word_to_off(4u32, 3u32, 4096u32, 8192u32)? == 8196u32
+    assert_aot_err(try word_to_off(0x4000_0000u32, 0u32, 4096u32, 8192u32), .Overflow)
+
+    let ok_rel = RelocEnt.of_split(4096u32, 8192u32, 4u32, AotReloc {
+        word: 2u32, kind: RELOC_HOST_FN | RELOC_GOT_FLAG, bail: false, va: 0x55, src: 0
+    })?
+    assert ok_rel.slot_off == 4104u32
+    // GOT pair starting at main - 1 straddles hot/cold split -> rejected; starting at main is ok.
+    assert_aot_err(try RelocEnt.of_split(4096u32, 8192u32, 4u32, AotReloc {
+        word: 3u32, kind: RELOC_HOST_FN | RELOC_GOT_FLAG, bail: false, va: 0x55, src: 0
+    }), .InvalidReloc)
+    let cold_rel = RelocEnt.of_split(4096u32, 8192u32, 4u32, AotReloc {
+        word: 4u32, kind: RELOC_HOST_FN | RELOC_GOT_FLAG, bail: false, va: 0x55, src: 0
+    })?
+    assert cold_rel.slot_off == 8192u32
+
+    // Accessors reject bad ranges without trapping.
+    let bad_ent = BlockEnt { code_off: 0u32, cold_off: 0u32, words: 1u32, main: 2u32, link_lo: 10u32, link_n: 1u32 }
+    assert_aot_err(try img.links_of(bad_ent), .OutOfBounds)
+    assert_aot_err(try img.hot_words_of(bad_ent), .OutOfBounds)
+    assert_aot_err(try img.cold_words_of(bad_ent), .InvalidBlock)
+}
+
+test "pe32 plus sections image hash and static image matching" {
+    let pe = make_synth_pe()
+    validate_pe32_plus(pe)?
+    let exec = exec_sections(pe)
+    assert exec.len() == 1 && exec[0] == (0x1000, 0x2000)
+    let rtxt = region_text(pe, true)
+    assert rtxt.len() == 1 && rtxt[0] == (0x1000, 0x2000)
+    assert region_text(pe, false).is_empty()
+    let data = data_sections(pe)
+    assert data.len() == 1 && data[0] == (0x2000, 0x3000)
+    assert region_ram(pe, true) is .Some((0x2000, 0x3000))
+    assert region_ram(pe, false).is_none()
+
+    // Exact Rust oracle hashes
+    let h_noreg = image_hash_pe(pe, .Base)
+    assert h_noreg == [0xd06b5d427cdce2c8, 0x6b2c5967635c303d]
+    let h_reg_noram = image_hash_pe(pe, .Regions)
+    assert h_reg_noram == [0x4ed42202637ea393, 0xba905dfc2c4edb4c]
+    let h_reg_ram = image_hash_pe(pe, .RegionsAndRam)
+    assert h_reg_ram == [0x7ac35edad4dd5e2c, 0xcecea717feff6991]
+    assert matches_static_image(pe, h_noreg)
+    assert matches_static_image(pe, h_reg_noram)
+    assert matches_static_image(pe, h_reg_ram)
+
+    let vranges: [(u32, u32); 1] = [(0x1000u32, 0x1100u32)]
+    let vaccess: [u32; 2] = [0x1000u32, 0x1004u32]
+    let h_vol = image_hash_pe_with_volatile(pe, .RegionsAndRam, vranges, vaccess)
+    assert h_vol == [0xfd2093b467e23348, 0xedd22a43ab7a175b]
+    assert matches_static_image_with_volatile(pe, h_vol, vranges, vaccess)
+    assert !matches_static_image(pe, h_vol)
+
+    // Non-private data section flags disable region_ram (and invalidate RegionsAndRam hash).
+    let bad_flags: [u32; 6] = [
+        0x4000_0040u32, 0x8000_0040u32, 0xE000_0040u32,
+        0xC200_0040u32, 0xC400_0040u32, 0xD000_0040u32,
+    ]
+    let data_ch_off: u64 = 0x58 + 240 + 40 + 36
+    for i in 0u64..6u64 {
+        let mut_pe = pe.clone()
+        put_u32(mut mut_pe, data_ch_off, bad_flags[i])
+        assert region_ram(mut_pe, true).is_none()
+        assert !matches_static_image(mut_pe, h_reg_ram)
+    }
+
+    // Non-null VolatileMetadataPointer in Load Config disables region_ram.
+    let lc_pe = pe.clone()
+    let dd10: u64 = 0x58 + 112 + 10 * 8
+    put_u32(mut lc_pe, dd10, 0x3011u32)
+    put_u32(mut lc_pe, dd10 + 4, 0x108u32)
+    put_u32(mut lc_pe, 0x3011, 0x108u32)
+    assert region_ram(lc_pe, true) is .Some((0x2000, 0x3000))
+    put_u32(mut lc_pe, 0x3011 + 0x100, 1u32)
+    assert region_ram(lc_pe, true).is_none()
+
+    // Overlapping data section invalidates region_text.
+    let s = pe.slice_mut(0, pe.len())
+    std.bytes.store_u32_le_slice(mut s, 0x58 + 240 + 40 + 12, 0x1FFFu32)
+    assert region_text(pe, true).is_empty()
+    assert exec_sections(pe).len() == 1
+    assert !matches_static_image(pe, h_reg_ram)
+    assert matches_static_image(pe, h_noreg)
+
+    // Bad PE headers
+    assert_aot_err(try validate_pe32_plus([]), .InvalidPe)
+    let bad_pe = make_synth_pe()
+    put_u16(mut bad_pe, 0x44, 0xAA64u16)
+    assert_aot_err(try validate_pe32_plus(bad_pe), .InvalidPe)
+    assert exec_sections(bad_pe).is_empty()
+}
+
+test "layout schedule handles unconditional branches host entries and sorting" {
+    let b_inst: u32 = 0x1400_0005
+    let bl_inst: u32 = 0x9400_0005
+    // Interleaved pairs: 0 -> 2, 1 -> 3, 2 -> outside, 3 -> outside
+    let chunk: Vec<aot_format.layout.ChunkBlock> = [
+        aot_format.layout.ChunkBlock {
+            ip: 0x1000
+            words: [ARM64_NOP, b_inst]
+            main: 2u32
+            links: [aot_format.layout.AotLink { site: 1u32, fallback: 1u32, cond: NO_COND_OFF, target: 0x1020 }]
+        },
+        aot_format.layout.ChunkBlock {
+            ip: 0x1010
+            words: [b_inst]
+            main: 1u32
+            links: [aot_format.layout.AotLink { site: 0u32, fallback: 0u32, cond: NO_COND_OFF, target: 0x1030 }]
+        },
+        aot_format.layout.ChunkBlock {
+            ip: 0x1020
+            words: [b_inst]
+            main: 1u32
+            links: [aot_format.layout.AotLink { site: 0u32, fallback: 0u32, cond: NO_COND_OFF, target: 0x9000 }]
+        },
+        aot_format.layout.ChunkBlock {
+            ip: 0x1030
+            words: [ARM64_NOP]
+            main: 1u32
+        },
+    ]
+    let res = aot_format.layout.schedule(chunk)
+    match res {
+        .Some((seq, extra)) => {
+            assert extra == 2
+            assert seq.len() == 4 && seq[0] == 0 && seq[1] == 2 && seq[2] == 1 && seq[3] == 3
+        }
+        .None => assert false
+    }
+
+    // BL, conditional branch, host_entry target, and unsorted IPs produce None.
+    let bl_chunk: Vec<aot_format.layout.ChunkBlock> = [
+        aot_format.layout.ChunkBlock {
+            ip: 0x1000
+            words: [bl_inst]
+            main: 1u32
+            links: [aot_format.layout.AotLink { site: 0u32, fallback: 0u32, cond: NO_COND_OFF, target: 0x1020 }]
+        },
+        aot_format.layout.ChunkBlock { ip: 0x1010, words: [ARM64_NOP], main: 1u32 },
+        aot_format.layout.ChunkBlock { ip: 0x1020, words: [ARM64_NOP], main: 1u32 },
+    ]
+    assert aot_format.layout.schedule(bl_chunk).is_none()
+
+    let host_chunk: Vec<aot_format.layout.ChunkBlock> = [
+        aot_format.layout.ChunkBlock {
+            ip: 0x1000
+            words: [b_inst]
+            main: 1u32
+            links: [aot_format.layout.AotLink { site: 0u32, fallback: 0u32, cond: NO_COND_OFF, target: 0x1020 }]
+        },
+        aot_format.layout.ChunkBlock { ip: 0x1010, words: [ARM64_NOP], main: 1u32 },
+        aot_format.layout.ChunkBlock { ip: 0x1020, words: [ARM64_NOP], main: 1u32, host_entry: true },
+    ]
+    assert aot_format.layout.schedule(host_chunk).is_none()
+
+    let unsorted: Vec<aot_format.layout.ChunkBlock> = [
+        aot_format.layout.ChunkBlock { ip: 0x2000, words: [b_inst], main: 1u32 },
+        aot_format.layout.ChunkBlock { ip: 0x1000, words: [b_inst], main: 1u32 },
+    ]
+    assert aot_format.layout.schedule(unsorted).is_none()
+
+    let cond_chunk: Vec<aot_format.layout.ChunkBlock> = [
+        aot_format.layout.ChunkBlock {
+            ip: 0x1000
+            words: [ARM64_NOP, b_inst]
+            main: 2u32
+            links: [aot_format.layout.AotLink { site: 1u32, fallback: 1u32, cond: 0u32, target: 0x1020 }]
+        },
+        aot_format.layout.ChunkBlock { ip: 0x1010, words: [ARM64_NOP], main: 1u32 },
+        aot_format.layout.ChunkBlock { ip: 0x1020, words: [ARM64_NOP], main: 1u32 },
+    ]
+    assert aot_format.layout.schedule(cond_chunk).is_none()
+    let dup_ip: Vec<aot_format.layout.ChunkBlock> = [
+        aot_format.layout.ChunkBlock { ip: 0x1000, words: [b_inst], main: 1u32 },
+        aot_format.layout.ChunkBlock { ip: 0x1000, words: [b_inst], main: 1u32 },
+    ]
+    assert aot_format.layout.schedule(dup_ip).is_none()
+    let empty_chunk: Vec<aot_format.layout.ChunkBlock> = []
+    assert aot_format.layout.schedule(empty_chunk).is_none()
+    let one_chunk: Vec<aot_format.layout.ChunkBlock> = [
+        aot_format.layout.ChunkBlock { ip: 0x1000, words: [b_inst], main: 1u32 },
+    ]
+    assert aot_format.layout.schedule(one_chunk).is_none()
+    assert aot_format.layout.order(2, [(0, 99), (99, 1)]).is_none()
+
+    // Malformed site past words.len() never traps.
+    let short_words: Vec<aot_format.layout.ChunkBlock> = [
+        aot_format.layout.ChunkBlock {
+            ip: 0x1000
+            words: []
+            main: 1u32
+            links: [aot_format.layout.AotLink { site: 0u32, fallback: 0u32, cond: NO_COND_OFF, target: 0x1020 }]
+        },
+        aot_format.layout.ChunkBlock { ip: 0x1010, words: [], main: 0u32 },
+        aot_format.layout.ChunkBlock { ip: 0x1020, words: [], main: 0u32 },
+    ]
+    assert aot_format.layout.schedule(short_words).is_none()
+}
+
+test "layout order keeps natural edges breaks loops and exhausts five nodes" {
+    assert aot_format.layout.order(4, [(0, 1), (1, 2), (2, 3), (3, 0)]).is_none()
+    assert aot_format.layout.order(3, [(2, 1), (0, 1), (1, 1)]).is_none()
+    let r = aot_format.layout.order(6, [(0, 2), (2, 3), (4, 5), (5, 1), (1, 0), (3, 4)])
+    match r {
+        .Some((seq, extra)) => {
+            assert extra == 2
+            assert seq.len() == 6
+            assert seq[0] == 1 && seq[1] == 0 && seq[2] == 2 && seq[3] == 3 && seq[4] == 4 && seq[5] == 5
+        }
+        .None => assert false
+    }
+
+    // Exhaust all 6^5 = 7776 graphs on 5 nodes with at most one outgoing edge per node.
+    let total: u64 = 7776
+    for code in 0u64..total {
+        let bits = code
+        let edges: Vec<(u64, u64)> = Vec.with_capacity(5)
+        for i in 0u64..5u64 {
+            let dst = bits % 6
+            bits /= 6
+            if dst < 5 {
+                edges.push((i, dst))
+            }
+        }
+        let seq: Vec<u64> = [0, 1, 2, 3, 4]
+        let added: u64 = 0
+        if aot_format.layout.order(5, edges) is .Some((s, a)) {
+            seq = s.clone()
+            added = a
+        }
+        assert seq.len() == 5
+        let seen: [bool; 5] = [false; 5]
+        for x in seq {
+            assert x < 5 && !seen[x]
+            seen[x] = true
+        }
+        let before: u64 = 0
+        let after: u64 = 0
+        for e in edges {
+            let is_nat = e.1 > e.0 && e.1 - e.0 == 1
+            if is_nat { before += 1 }
+            let adj = false
+            for k in 0u64..4u64 {
+                if seq[k] == e.0 && seq[k + 1] == e.1 {
+                    adj = true
+                }
+            }
+            if adj { after += 1 }
+            if is_nat { assert adj }
+        }
+        assert after == before + added
+    }
+}

@@ -1,0 +1,176 @@
+namespace aot_format.layout
+
+priv const ARM64_B_MASK: u32 = 0xFC00_0000
+priv const ARM64_B_OPCODE: u32 = 0x1400_0000
+priv const UNLINKED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Block-relative direct-link descriptor consumed by `schedule` (`(site, fallback, cond, target)`).
+@derive(Copy, Eq)
+pub struct AotLink {
+    pub site: u32
+    pub fallback: u32
+    pub cond: u32
+    pub target: u64
+}
+
+/// Minimal per-block input required by `schedule` to order hot main paths inside one AOT chunk.
+pub struct ChunkBlock {
+    pub ip: u64
+    pub words: Vec<u32>
+    pub main: u32
+    pub host_entry: bool = false
+    pub links: Vec<AotLink> = []
+}
+
+priv fn is_natural_edge(src: u64, dst: u64) -> bool {
+    dst > src && dst - src == 1
+}
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn cmp_edge(a: (u64, u64), b: (u64, u64)) -> Ordering {
+    let nat_a = is_natural_edge(a.0, a.1)
+    let nat_b = is_natural_edge(b.0, b.1)
+    if nat_a != nat_b {
+        return if nat_a { .Less } else { .Greater }
+    }
+    let dist_a = abs_diff_u64(a.0, a.1)
+    let dist_b = abs_diff_u64(b.0, b.1)
+    if dist_a < dist_b { return .Less }
+    if dist_a > dist_b { return .Greater }
+    if a.0 < b.0 { return .Less }
+    if a.0 > b.0 { return .Greater }
+    if a.1 < b.1 { return .Less }
+    if a.1 > b.1 { return .Greater }
+    .Equal
+}
+
+priv fn find_ip_index(chunk: [ChunkBlock], target: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = chunk.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let ip = chunk[mid].ip
+        if ip == target {
+            return .Some(mid)
+        } else if ip < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+priv fn order_vec(n: u64, mut edges: Vec<(u64, u64)>) -> Option<(Vec<u64>, u64)> {
+    let has_non_natural = false
+    for e in edges {
+        if e.0 < n && e.1 < n && !is_natural_edge(e.0, e.1) {
+            has_non_natural = true
+        }
+    }
+    if !has_non_natural { return .None }
+
+    // Keep all existing fallthroughs first; prefer shorter edges; break ties deterministically.
+    edges.sort_unstable_by { a, b => cmp_edge(a, b) }
+
+    let next: Vec<u64> = Vec.filled(n, UNLINKED)
+    let has_prev: Vec<bool> = Vec.filled(n, false)
+    let head: Vec<u64> = Vec.with_capacity(n)
+    let tail: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        head.push(i)
+        tail.push(i)
+    }
+
+    let extra: u64 = 0
+    for e in edges {
+        let src = e.0
+        let dst = e.1
+        if src >= n || dst >= n { continue }
+        if next[src] != UNLINKED || has_prev[dst] || head[src] == dst {
+            continue
+        }
+        next[src] = dst
+        has_prev[dst] = true
+        let hs = head[src]
+        let td = tail[dst]
+        head[td] = hs
+        tail[hs] = td
+        if !is_natural_edge(src, dst) {
+            extra += 1
+        }
+    }
+    if extra == 0 { return .None }
+
+    let ordered: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        if !has_prev[i] {
+            let j = i
+            while j != UNLINKED {
+                ordered.push(j)
+                j = next[j]
+            }
+        }
+    }
+    .Some((ordered, extra))
+}
+
+/// Compute a greedy fallthrough-preserving chain ordering for `n` blocks and directed `(src, dst)`
+/// edges, returning `.Some((permutation, extra_adjacent_edges))` when at least one non-natural
+/// edge becomes adjacent, or `.None` when the identity order is already optimal.
+/// Exact port of `crates/x86-runtime/src/emu/aot/layout.rs::order`. Out-of-range edges are ignored.
+pub fn order(n: u64, edges: [(u64, u64)]) -> Option<(Vec<u64>, u64)> {
+    let copy: Vec<(u64, u64)> = Vec.with_capacity(edges.len())
+    for e in edges {
+        copy.push(e)
+    }
+    order_vec(n, mut copy)
+}
+
+/// Return `(physical_hot_indices, extra_adjacent_edges)` for a strictly `ip`-sorted AOT chunk,
+/// or `.None` if fewer than 2 blocks are present, `ip` is not strictly ascending, or no new
+/// unconditional tail-`B` fallthrough edge can be formed without breaking existing fallthroughs
+/// or creating a cycle. Exact port of `crates/x86-runtime/src/emu/aot/layout.rs::schedule`.
+pub fn schedule(chunk: [ChunkBlock]) -> Option<(Vec<u64>, u64)> {
+    let n = chunk.len()
+    if n < 2 { return .None }
+    for i in 1u64..n {
+        if chunk[i - 1].ip >= chunk[i].ip {
+            return .None
+        }
+    }
+    let edges: Vec<(u64, u64)> = Vec.with_capacity(n)
+    for src in 0u64..n {
+        let b_main = chunk[src].main
+        let found = false
+        let site: u32 = 0
+        let target: u64 = 0
+        for link in chunk[src].links {
+            if link.site != std.u32.MAX && link.site + 1u32 == b_main && link.cond == std.u32.MAX {
+                site = link.site
+                target = link.target
+                found = true
+                break
+            }
+        }
+        if !found { continue }
+        let site_idx = site.to_u64()
+        if site_idx >= chunk[src].words.len() { continue }
+        if (chunk[src].words[site_idx] & ARM64_B_MASK) != ARM64_B_OPCODE {
+            continue
+        }
+        let dst_opt: Option<u64> = if src + 1 < n && chunk[src + 1].ip == target {
+            .Some(src + 1)
+        } else {
+            find_ip_index(chunk, target)
+        }
+        let .Some(dst) = dst_opt else { continue }
+        if src != dst && !chunk[dst].host_entry {
+            edges.push((src, dst))
+        }
+    }
+    order_vec(n, mut edges)
+}

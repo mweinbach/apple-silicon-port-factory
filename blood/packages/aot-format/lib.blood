@@ -1,0 +1,168 @@
+namespace aot_format
+
+/// Fixed 8-byte binary header magic for `.aot` translation cache files (`"AW2AOT\0\x01"`).
+pub const MAGIC: [u8; 8] = b"AW2AOT\x00\x01"
+
+/// Legacy single-bank format version (10 stub offsets, decoded and upgraded to 1-bank `[0]`).
+pub const FORMAT_VERSION_V5: u32 = 5
+
+/// Multi-bank format version (adds `stub_banks` table, 10 stub offsets).
+pub const FORMAT_VERSION_V6: u32 = 6
+
+/// Adds shared timestamp entry points in each bank's stub table (12 stub offsets).
+pub const FORMAT_VERSION_V7: u32 = 7
+
+/// Adds per-site IC lookup/RAS-miss stub entries (16 stub offsets).
+pub const FORMAT_VERSION_V8: u32 = 8
+
+/// Adds `plain_call_ic` and `plain_jmp_ic` stub entries (18 stub offsets).
+pub const FORMAT_VERSION_V9: u32 = 9
+
+/// Current emitted `.aot` format version.
+pub const FORMAT_VERSION: u32 = 9
+
+/// Stub offset count stored in v5 and v6 headers.
+pub const LEGACY_STUB_COUNT_V6: u64 = 10
+
+/// Stub offset count stored in v7 headers.
+pub const LEGACY_STUB_COUNT_V7: u64 = 12
+
+/// Stub offset count stored in v8 headers.
+pub const LEGACY_STUB_COUNT_V8: u64 = 16
+
+/// Stub offset count stored in v9 headers (`AotStubOffs` length).
+pub const STUB_COUNT: u64 = 18
+
+/// Seed bumped on any codegen-relevant change that embedded source hashes do not observe.
+pub const AOT_CODEGEN_VERSION: u64 = 6
+
+/// Bytes reserved for shared stubs at the start of every stub bank (`STUBS_BYTES`).
+pub const AOT_STUBS_BYTES: u64 = 4096
+
+/// Virtual region base used when emitting PC-relative AOT blocks (never mapped).
+pub const BUILD_VBASE: u64 = 0x2000_0000_0000
+
+/// Maximum byte span of one stub bank (112 MiB, inside ARM64's ±128 MiB `B`/`BL` reach).
+pub const AOT_BANK_SPAN: u64 = 112 << 20
+
+/// Hard ARM64 `±128 MiB` `B`/`BL` reach enforced per stub bank during structural validation.
+pub const AOT_BANK_MAX_REACH: u64 = 128 << 20
+
+/// Total code ceiling per module across all stub banks (2 GiB).
+pub const MAX_CODE: u64 = 2048 << 20
+
+/// Per-bank LSE2 unaligned-trap patch slab size in dynamic executable regions (256 KiB).
+pub const AOT_LSE2_SLAB: u64 = 256 << 10
+
+/// Inline NOP patch slab reserved after stubs in secondary banks of static-GOT images (512 KiB).
+pub const AOT_STATIC_LSE2_SLAB: u64 = 512 << 10
+
+/// Per-bank far-branch island slab size appended after each bank's LSE2 slab (128 KiB).
+pub const AOT_FAR_SLAB: u64 = 128 << 10
+
+/// Header flag: built asynchronously; verify on first load, then clear in place.
+pub const FLAG_VERIFY_PENDING: u32 = 1
+
+/// Relocation kind: slot holds the resolved inline host function pointer (`.1 == bail`).
+pub const RELOC_HOST_FN: u8 = 0
+
+/// Relocation kind: slot holds `va` directly (guest import slot value; requires `src != 0`).
+pub const RELOC_SLOT_VAL: u8 = 1
+
+/// Relocation kind: slot holds the fast monotonic clock state pointer.
+pub const RELOC_QPC_STATE: u8 = 2
+
+/// Relocation kind: slot holds the fast controller state table pointer.
+pub const RELOC_XINPUT_STATE: u8 = 3
+
+/// Flag OR'd into `kind` when `slot_off` references a 4-byte-aligned `adrp; ldr` GOT load pair
+/// instead of an 8-byte-aligned inline literal-pool slot.
+pub const RELOC_GOT_FLAG: u8 = 4
+
+/// Sentinel stub word offset meaning the stub was not emitted (or predates the file version).
+pub const STUB_ABSENT: u32 = 0xFFFF_FFFF
+
+/// Sentinel `LinkEnt.cond_off` meaning the link has no hot conditional branch to patch directly.
+pub const NO_COND_OFF: u32 = 0xFFFF_FFFF
+
+/// Bit set in `Image.block_at_offset`'s returned offset when the offset lies in a cold tail.
+pub const COLD_OFFSET_FLAG: u32 = 0x8000_0000
+
+/// ARM64 `NOP` encoding used to pad alignment gaps and reserve secondary stub-bank words.
+pub const ARM64_NOP: u32 = 0xD503_201F
+
+/// Serialized byte sizes of `.aot` table entries.
+pub const BLOCK_RECORD_BYTES: u64 = 52
+pub const LINK_RECORD_BYTES: u64 = 20
+pub const RELOC_RECORD_BYTES: u64 = 24
+pub const ASSUME_RECORD_BYTES: u64 = 16
+pub const CODE_WORD_BYTES: u64 = 4
+
+/// Shared stub table indices in `AotStubOffs`.
+pub const STUB_ENTER: u64 = 0
+pub const STUB_EXIT: u64 = 1
+pub const STUB_LOOKUP_RIP: u64 = 2
+pub const STUB_LOOKUP_JMP: u64 = 3
+pub const STUB_LOOKUP_CALL: u64 = 4
+pub const STUB_HOST_XFER: u64 = 5
+pub const STUB_RAS_MISS: u64 = 6
+pub const STUB_SPILL_XMM: u64 = 7
+pub const STUB_RELOAD_XMM: u64 = 8
+pub const STUB_CLEAR_YMM_HI: u64 = 9
+pub const STUB_RDTSC_SLOW: u64 = 10
+pub const STUB_RDTSCP_SLOW: u64 = 11
+pub const STUB_LOOKUP_RIP_IC: u64 = 12
+pub const STUB_LOOKUP_JMP_IC: u64 = 13
+pub const STUB_LOOKUP_CALL_IC: u64 = 14
+pub const STUB_RAS_MISS_IC: u64 = 15
+pub const STUB_PLAIN_CALL_IC: u64 = 16
+pub const STUB_PLAIN_JMP_IC: u64 = 17
+
+/// Typed error returned by `.aot` codec, validation, indexing, and PE32+ inspection helpers.
+@derive(Copy, Eq, Show)
+pub enum AotError {
+    UnexpectedEof
+    InvalidMagic
+    UnsupportedVersion
+    InvalidUtf8
+    InvalidStubsBytes
+    InvalidBankCount
+    InvalidTableSize
+    Overflow
+    BadChecksum
+    InvalidBankLayout
+    InvalidBlock
+    InvalidLink
+    InvalidReloc
+    InvalidAlignment
+    InvalidPe
+    OutOfBounds
+}
+
+/// Return the number of `u32` stub offsets stored on disk for `.aot` format `version` (`5..=9`).
+pub fn stub_count_for_version(version: u32) -> u64 fails { AotError } {
+    if version < FORMAT_VERSION_V5 || version > FORMAT_VERSION {
+        fail .UnsupportedVersion
+    }
+    if version <= FORMAT_VERSION_V6 {
+        LEGACY_STUB_COUNT_V6
+    } else if version == FORMAT_VERSION_V7 {
+        LEGACY_STUB_COUNT_V7
+    } else if version == FORMAT_VERSION_V8 {
+        LEGACY_STUB_COUNT_V8
+    } else {
+        STUB_COUNT
+    }
+}
+
+priv fn from_bytes_error(err: port_bytes.BytesError) -> AotError {
+    match err {
+        .UnexpectedEof => .UnexpectedEof
+        .InvalidUtf8 => .InvalidUtf8
+        .InvalidAlignment => .InvalidAlignment
+        .OutOfBounds => .OutOfBounds
+        .Overflow => .Overflow
+        .InvalidUtf16 => .InvalidUtf8
+        .InvalidGuid => .OutOfBounds
+    }
+}

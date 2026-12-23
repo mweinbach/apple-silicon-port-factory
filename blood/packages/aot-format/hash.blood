@@ -1,0 +1,259 @@
+namespace aot_format
+
+/// Domain separator streamed before PE volatile metadata ranges/access RVAs (`"VOLMETA1"`).
+pub const VOLMETA_DOMAIN: u64 = 0x564F_4C4D_4554_4131
+
+/// Domain separator used when folding a pre-digested `(u64, u64)` volatile digest into `image_hash`
+/// (`"VOLDIG01"`), distinct from `VOLMETA_DOMAIN` to avoid collisions with streamed raw tables.
+pub const VOLMETA_DIGEST_DOMAIN: u64 = 0x564F_4C44_4947_3031
+
+/// Low-bit mask of the LSE2 digest mixed into `AotKey.knobs` bits `[63:39]` (25 bits).
+pub const LSE2_KNOB_MASK: u64 = (1u64 << 25) - 1
+
+/// Bit position of the LSE2 digest slice inside `AotKey.knobs`.
+pub const LSE2_KNOB_SHIFT: u64 = 39
+
+priv const H128_INIT_A: u64 = 0x9E37_79B9_7F4A_7C15
+priv const H128_INIT_B: u64 = 0xC2B2_AE3D_27D4_EB4F
+priv const H128_MUL_A: u64 = 0x0000_0100_0000_01B3
+priv const H128_MUL_B: u64 = 0xFF51_AFD7_ED55_8CCD
+priv const H128_MIX_1: u64 = 0xFF51_AFD7_ED55_8CCD
+priv const H128_MIX_2: u64 = 0xC4CE_B9FE_1A85_EC53
+priv const CHECKSUM_SEED: u64 = 0xC5
+priv const KEY_ID_SEED: u64 = 0xA07
+
+/// Small 128-bit streaming hash used for `.aot` cache keys and file checksums (not cryptographic).
+/// Bit-exact with `crates/x86-runtime/src/emu/aot/format.rs::H128`.
+@derive(Copy, Eq)
+pub struct H128 {
+    priv a: u64
+    priv b: u64
+    priv n: u64
+}
+
+pub fn H128.new(seed: u64) -> H128 {
+    H128 {
+        a: H128_INIT_A ^ seed
+        b: H128_INIT_B ^ seed.rotate_left(32)
+        n: 0
+    }
+}
+
+@overflow(wrap)
+priv fn fmix64(x: u64) -> u64 {
+    let v = (x ^ (x >> 33)) * H128_MIX_1
+    let v2 = (v ^ (v >> 33)) * H128_MIX_2
+    v2 ^ (v2 >> 33)
+}
+
+@overflow(wrap)
+pub fn H128.word(mut h: H128, w: u64) {
+    h.a = ((h.a ^ w) * H128_MUL_A).rotate_left(29)
+    h.b = ((h.b + w) ^ (h.b >> 29)) * H128_MUL_B
+    h.n += 1
+}
+
+pub fn H128.bytes(mut h: H128, d: [u8]) {
+    let len = d.len()
+    let full = len & (std.u64.MAX ^ 7)
+    let i: u64 = 0
+    while i < full {
+        h.word(std.bytes.load_u64_le(d, i))
+        i += 8
+    }
+    let rem = len - full
+    if rem != 0 {
+        let tail: u64 = 0
+        for j in 0u64..rem {
+            tail |= d[full + j].to_u64() << (j * 8)
+        }
+        h.word(tail ^ (rem << 56))
+    }
+    h.word(len)
+}
+
+pub fn H128.finish(h: H128) -> [u64; 2] {
+    [fmix64(h.a ^ h.n), fmix64(h.b ^ h.a.rotate_left(17))]
+}
+
+/// Fast single-lane specialization of `H128.new(0xC5)` + `bytes(d)` + `finish()[0]`.
+@overflow(wrap)
+pub fn H128.checksum64(d: [u8]) -> u64 {
+    let a: u64 = H128_INIT_A ^ CHECKSUM_SEED
+    let len = d.len()
+    let full = len & (std.u64.MAX ^ 7)
+    let n = len >> 3
+    let i: u64 = 0
+    while i < full {
+        let w = std.bytes.load_u64_le(d, i)
+        a = ((a ^ w) * H128_MUL_A).rotate_left(29)
+        i += 8
+    }
+    let rem = len - full
+    if rem != 0 {
+        let tail: u64 = 0
+        for j in 0u64..rem {
+            tail |= d[full + j].to_u64() << (j * 8)
+        }
+        let w = tail ^ (rem << 56)
+        a = ((a ^ w) * H128_MUL_A).rotate_left(29)
+        n += 1
+    }
+    a = ((a ^ len) * H128_MUL_A).rotate_left(29)
+    n += 1
+    fmix64(a ^ n)
+}
+
+/// Start an `H128` stream seeded with `AOT_CODEGEN_VERSION` for hashing translator source blobs.
+pub fn codegen_hasher() -> H128 {
+    H128.new(AOT_CODEGEN_VERSION)
+}
+
+/// Finalize a codegen hash stream by appending `cpu_size`, `blk_max_insns`, and `FORMAT_VERSION`.
+/// Callers feed translator source byte slices first (keeps `aot_format` independent of runtime code).
+pub fn finish_codegen_hash(h: H128, cpu_size: u64, blk_max_insns: u64) -> u64 {
+    let state = h
+    state.word(cpu_size)
+    state.word(blk_max_insns)
+    state.word(FORMAT_VERSION.to_u64())
+    state.finish()[0]
+}
+
+/// Stream parsed PE volatile-metadata `ranges` (`(start_rva, end_rva)`) and `access_rvas` into `h`
+/// using the exact wire order of `format.rs::finish_image_hash_inner`.
+pub fn feed_volatile_meta(mut h: H128, ranges: [(u32, u32)], access_rvas: [u32]) {
+    h.word(VOLMETA_DOMAIN)
+    h.word(ranges.len())
+    for pair in ranges {
+        h.word((pair.0.to_u64() << 32) | pair.1.to_u64())
+    }
+    h.word(access_rvas.len())
+    for rva in access_rvas {
+        h.word(rva.to_u64())
+    }
+}
+
+/// Mix the low 25 bits of an LSE2 unaligned-RVA digest into `knobs` bits `[63:39]`.
+/// Matches `format.rs::module_key_hashed`.
+pub fn mix_lse2_digest(knobs: u64, digest: u64) -> u64 {
+    knobs ^ ((digest & LSE2_KNOB_MASK) << LSE2_KNOB_SHIFT)
+}
+
+/// Fold a non-zero caller-supplied 128-bit volatile-metadata digest into `image_hash`.
+/// When `volatile_digest` is `(0, 0)`, returns `image_hash` unchanged.
+/// Note: for bit-exact parity with `format.rs::image_hash` when volatile metadata is present,
+/// stream the raw `(ranges, access_rvas)` tables via `feed_volatile_meta` /
+/// `image_hash_pe_with_volatile` instead.
+pub fn mix_volatile_digest(image_hash: [u64; 2], volatile_digest: (u64, u64)) -> [u64; 2] {
+    if volatile_digest.0 == 0 && volatile_digest.1 == 0 {
+        return image_hash
+    }
+    let h = H128.new(VOLMETA_DIGEST_DOMAIN)
+    h.word(image_hash[0])
+    h.word(image_hash[1])
+    h.word(volatile_digest.0)
+    h.word(volatile_digest.1)
+    h.finish()
+}
+
+/// Cache identity for one translated module (6 `u64` words on disk).
+/// Any mismatch causes the caller to ignore the cached `.aot` file.
+@derive(Copy, Eq)
+pub struct AotKey {
+    /// 128-bit hash of the mapped executable sections (plus region/RAM/volatile bindings).
+    pub image_hash: [u64; 2] = [0, 0]
+    pub image_base: u64 = 0
+    pub image_size: u64 = 0
+    pub codegen_hash: u64 = 0
+    pub knobs: u64 = 0
+}
+
+pub fn AotKey.default() -> AotKey {
+    AotKey {}
+}
+
+pub fn AotKey.new(
+    image_hash: [u64; 2],
+    image_base: u64,
+    image_size: u64,
+    codegen_hash: u64,
+    knobs: u64,
+) -> AotKey {
+    AotKey { image_hash, image_base, image_size, codegen_hash, knobs }
+}
+
+/// Build an `AotKey` matching `format.rs::module_key_hashed` with an optional `u64` LSE2 digest.
+pub fn AotKey.from_module_key(
+    image_hash: [u64; 2],
+    image_base: u64,
+    image_size: u64,
+    codegen_hash: u64,
+    knobs: u64,
+    lse2_digest: Option<u64>,
+) -> AotKey {
+    let mixed = match lse2_digest {
+        .Some(d) => mix_lse2_digest(knobs, d)
+        .None => knobs
+    }
+    AotKey { image_hash, image_base, image_size, codegen_hash, knobs: mixed }
+}
+
+/// Build an `AotKey` from caller-supplied `(u64, u64)` `volatile_digest` and `lse2_digest` pairs
+/// so `aot_format` remains a pure leaf without importing volatile-metadata or LSE2 registries.
+/// Passing `(0, 0)` for either digest leaves the corresponding field unchanged.
+/// Only `lse2_digest.0`'s low 25 bits are mixed into `knobs[63:39]`, matching `format.rs`
+/// (which hashes LSE2 RVAs with `H128` and retains lane 0).
+pub fn AotKey.from_digests(
+    image_hash: [u64; 2],
+    image_base: u64,
+    image_size: u64,
+    codegen_hash: u64,
+    knobs: u64,
+    volatile_digest: (u64, u64),
+    lse2_digest: (u64, u64),
+) -> AotKey {
+    let hash = mix_volatile_digest(image_hash, volatile_digest)
+    let mixed = mix_lse2_digest(knobs, lse2_digest.0)
+    AotKey { image_hash: hash, image_base, image_size, codegen_hash, knobs: mixed }
+}
+
+pub fn AotKey.words(k: AotKey) -> [u64; 6] {
+    [
+        k.image_hash[0],
+        k.image_hash[1],
+        k.image_base,
+        k.image_size,
+        k.codegen_hash,
+        k.knobs,
+    ]
+}
+
+/// 64-bit cache identifier (`H128.new(0xA07)` over `k.words()`, lane 0).
+pub fn AotKey.id(k: AotKey) -> u64 {
+    let h = H128.new(KEY_ID_SEED)
+    let ws = k.words()
+    for i in 0u64..6u64 {
+        h.word(ws[i])
+    }
+    h.finish()[0]
+}
+
+/// Format the cache file basename `<name>-<id:016x>.aot` (pure string; no filesystem access).
+pub fn AotKey.cache_filename(k: AotKey, name: str) -> str {
+    let s: str = ""
+    s.push(name)
+    s.push("-")
+    std.text.push_hex_u64(mut s, k.id(), 16)
+    s.push(".aot")
+    s
+}
+
+/// Format the profile file basename `<name>-<image_hash[0]:016x>.tsv` (pure string).
+pub fn profile_filename(name: str, image_hash: [u64; 2]) -> str {
+    let s: str = ""
+    s.push(name)
+    s.push("-")
+    std.text.push_hex_u64(mut s, image_hash[0], 16)
+    s.push(".tsv")
+    s
+}

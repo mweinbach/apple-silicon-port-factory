@@ -1,0 +1,369 @@
+namespace aot_format
+
+priv const RELOC_FLAGS_ALLOWED_MASK: u32 = 0x7FF
+
+/// Result of decoding a `.aot` cache image.
+pub struct DecodedImage {
+    pub name: str
+    pub key: AotKey
+    pub image: Image
+    pub flags: u32
+    /// Format version read from the header (`5..=9`).
+    pub version: u32
+    /// Byte offset inside the input buffer where raw little-endian `u32` code words begin.
+    pub code_byte_off: u64
+}
+
+/// Header-only preview read without verifying the trailing checksum or reading tables.
+pub struct HeaderPeek {
+    pub version: u32
+    pub flags: u32
+    pub name: str
+    pub key: AotKey
+}
+
+priv fn checked_u32_len(n: u64) -> u32 fails { AotError } {
+    if n > std.u32.MAX.to_u64() { fail .Overflow }
+    n.to_u32()
+}
+
+priv fn read_header_prefix(
+    mut r: port_bytes.Reader,
+) -> (u32, u32, AotKey, str) fails { AotError } {
+    let magic = try { r.take(8)? } catch { err => fail from_bytes_error(err) }
+    if !std.bytes.eq(magic, MAGIC) { fail .InvalidMagic }
+    let version = try { r.u32_le()? } catch { err => fail from_bytes_error(err) }
+    if version < FORMAT_VERSION_V5 || version > FORMAT_VERSION {
+        fail .UnsupportedVersion
+    }
+    let flags = try { r.u32_le()? } catch { err => fail from_bytes_error(err) }
+    let h0 = try { r.u64_le()? } catch { err => fail from_bytes_error(err) }
+    let h1 = try { r.u64_le()? } catch { err => fail from_bytes_error(err) }
+    let image_base = try { r.u64_le()? } catch { err => fail from_bytes_error(err) }
+    let image_size = try { r.u64_le()? } catch { err => fail from_bytes_error(err) }
+    let codegen_hash = try { r.u64_le()? } catch { err => fail from_bytes_error(err) }
+    let knobs = try { r.u64_le()? } catch { err => fail from_bytes_error(err) }
+    let key = AotKey {
+        image_hash: [h0, h1]
+        image_base
+        image_size
+        codegen_hash
+        knobs
+    }
+    let nlen = (try { r.u32_le()? } catch { err => fail from_bytes_error(err) }).to_u64()
+    let name_bytes = try { r.take(nlen)? } catch { err => fail from_bytes_error(err) }
+    let name = try { std.text.from_utf8_slice(name_bytes)? } catch { std.Malformed { .. } => fail .InvalidUtf8 }
+    (version, flags, key, name)
+}
+
+/// Fast header-only read of `(version, flags, name, key)` from the leading bytes of a `.aot` file.
+/// Does not verify the trailing checksum or require the full body (pure equivalent of
+/// `format.rs::peek_cache_header`).
+pub fn peek_header(bytes: [u8]) -> HeaderPeek fails { AotError } {
+    let r = port_bytes.Reader.new(bytes)
+    let (version, flags, key, name) = read_header_prefix(mut r)?
+    HeaderPeek { version, flags, name, key }
+}
+
+/// Serialize `img` as a little-endian v9 `.aot` binary cache blob ending with its `H128.checksum64`.
+/// Matches `format.rs::encode` (does not reject structurally invalid records inside `img` so
+/// callers/tests can encode synthetic payloads; call `img.validate()` beforehand when required).
+pub fn encode(name: str, key: AotKey, img: Image, flags: u32) -> Vec<u8> fails { AotError } {
+    encode_with_version(name, key, img, flags, FORMAT_VERSION)?
+}
+
+/// Serialize `img` targeting explicit format `version` (`5..=9`).
+pub fn encode_with_version(
+    name: str,
+    key: AotKey,
+    img: Image,
+    flags: u32,
+    version: u32,
+) -> Vec<u8> fails { AotError } {
+    let stub_count = stub_count_for_version(version)?
+    let fallback_bank: [u32; 1] = [0u32]
+    let banks: [u32] = if img.stub_banks.is_empty() { fallback_bank } else { img.stub_banks.view_of() }
+    let name_len = checked_u32_len(name.len())?
+    let bank_len = checked_u32_len(banks.len())?
+    let nb = checked_u32_len(img.blocks.len())?
+    let nl = checked_u32_len(img.links.len())?
+    let nr = checked_u32_len(img.relocs.len())?
+    let na = checked_u32_len(img.assume.len())?
+    let nc = checked_u32_len(img.code.len())?
+
+    let cap: u64 = 256
+    cap = std.u64.saturating_add(cap, name.len())
+    cap = std.u64.saturating_add(cap, std.u64.saturating_mul(banks.len(), 4))
+    cap = std.u64.saturating_add(cap, std.u64.saturating_mul(img.blocks.len(), BLOCK_RECORD_BYTES))
+    cap = std.u64.saturating_add(cap, std.u64.saturating_mul(img.links.len(), LINK_RECORD_BYTES))
+    cap = std.u64.saturating_add(cap, std.u64.saturating_mul(img.relocs.len(), RELOC_RECORD_BYTES))
+    cap = std.u64.saturating_add(cap, std.u64.saturating_mul(img.assume.len(), ASSUME_RECORD_BYTES))
+    cap = std.u64.saturating_add(cap, std.u64.saturating_mul(img.code.len(), CODE_WORD_BYTES))
+
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_bytes(MAGIC)
+    port_bytes.append_u32_le(mut out, version)
+    port_bytes.append_u32_le(mut out, flags)
+    let kw = key.words()
+    for i in 0u64..6u64 {
+        port_bytes.append_u64_le(mut out, kw[i])
+    }
+    port_bytes.append_u32_le(mut out, name_len)
+    out.push_str(name)
+    for i in 0u64..stub_count {
+        port_bytes.append_u32_le(mut out, img.stubs.offsets[i])
+    }
+    port_bytes.append_u32_le(mut out, AOT_STUBS_BYTES.to_u32())
+    if version >= FORMAT_VERSION_V6 {
+        port_bytes.append_u32_le(mut out, bank_len)
+        for i in 0u64..banks.len() {
+            port_bytes.append_u32_le(mut out, banks[i])
+        }
+    }
+    port_bytes.append_u32_le(mut out, nb)
+    port_bytes.append_u32_le(mut out, nl)
+    port_bytes.append_u32_le(mut out, nr)
+    port_bytes.append_u32_le(mut out, na)
+    port_bytes.append_u32_le(mut out, nc)
+
+    let base = key.image_base
+    for b in img.blocks {
+        port_bytes.append_u32_le(mut out, std.u64.wrapping_sub(b.ip, base).to_u32())
+        port_bytes.append_u32_le(mut out, b.code_off)
+        port_bytes.append_u32_le(mut out, b.cold_off)
+        port_bytes.append_u32_le(mut out, b.words)
+        port_bytes.append_u32_le(mut out, b.main)
+        port_bytes.append_u32_le(mut out, b.guest)
+        port_bytes.append_u32_le(mut out, if b.host_entry { 1u32 } else { 0u32 })
+        port_bytes.append_u32_le(mut out, b.link_lo)
+        port_bytes.append_u32_le(mut out, b.link_n)
+        port_bytes.append_u32_le(mut out, b.reloc_lo)
+        port_bytes.append_u32_le(mut out, b.reloc_n)
+        port_bytes.append_u32_le(mut out, b.assume_lo)
+        port_bytes.append_u32_le(mut out, b.assume_n)
+    }
+    for l in img.links {
+        port_bytes.append_u32_le(mut out, l.site_off)
+        port_bytes.append_u32_le(mut out, l.fallback_off)
+        port_bytes.append_u32_le(mut out, l.cond_off)
+        port_bytes.append_u64_le(mut out, l.target)
+    }
+    for r in img.relocs {
+        let bail_bit: u32 = if r.bail { 1u32 } else { 0u32 }
+        port_bytes.append_u32_le(mut out, r.slot_off)
+        port_bytes.append_u32_le(mut out, bail_bit | (r.kind.to_u32() << 8))
+        port_bytes.append_u64_le(mut out, r.va)
+        port_bytes.append_u64_le(mut out, r.src)
+    }
+    for pair in img.assume {
+        port_bytes.append_u64_le(mut out, pair.0)
+        port_bytes.append_u64_le(mut out, if pair.1 { 1 } else { 0 })
+    }
+    for w in img.code {
+        port_bytes.append_u32_le(mut out, w)
+    }
+    let sum = H128.checksum64(out.view_of())
+    port_bytes.append_u64_le(mut out, sum)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Rewrite the header `flags` word of an encoded `.aot` slice in place and update its trailing
+/// checksum. Fails with `AotError.UnexpectedEof` if `bytes.len() < 24`.
+pub fn set_flags(mut bytes: [u8], flags: u32) fails { AotError } {
+    if bytes.len() < 24 { fail .UnexpectedEof }
+    try { port_bytes.write_u32_le(mut bytes, 12, flags)? } catch { err => fail from_bytes_error(err) }
+    let body_len = bytes.len() - 8
+    let sum = H128.checksum64(bytes[0..body_len])
+    try { port_bytes.write_u64_le(mut bytes, body_len, sum)? } catch { err => fail from_bytes_error(err) }
+}
+
+priv fn checked_mul_add(acc: u64, count: u64, elem_size: u64) -> u64 fails { AotError } {
+    let prod = try { port_bytes.checked_mul_u64(count, elem_size)? } catch { _ => fail .Overflow }
+    try { port_bytes.checked_add_u64(acc, prod)? } catch { _ => fail .Overflow }
+}
+
+priv fn decode_impl(bytes: [u8], copy_code: bool) -> DecodedImage fails { AotError } {
+    if bytes.len() < 16 { fail .UnexpectedEof }
+    let body_len = bytes.len() - 8
+    let body = bytes[0..body_len]
+    let expected_sum = std.bytes.load_u64_le(bytes, body_len)
+
+    let r = port_bytes.Reader.new(body)
+    let (version, flags, key, name) = read_header_prefix(mut r)?
+    let stub_count = stub_count_for_version(version)?
+
+    let stubs = AotStubOffs.absent()
+    for i in 0u64..stub_count {
+        stubs.offsets[i] = try { r.u32_le()? } catch { err => fail from_bytes_error(err) }
+    }
+    let stubs_bytes = (try { r.u32_le()? } catch { err => fail from_bytes_error(err) }).to_u64()
+    if stubs_bytes != AOT_STUBS_BYTES {
+        fail .InvalidStubsBytes
+    }
+
+    let stub_banks: Vec<u32> = []
+    if version >= FORMAT_VERSION_V6 {
+        let nbanks = (try { r.u32_le()? } catch { err => fail from_bytes_error(err) }).to_u64()
+        if nbanks == 0 { fail .InvalidBankCount }
+        let bank_bytes = try { port_bytes.checked_mul_u64(nbanks, 4)? } catch { _ => fail .Overflow }
+        if bank_bytes > r.remaining() { fail .UnexpectedEof }
+        stub_banks = Vec.with_capacity(nbanks)
+        for _ in 0u64..nbanks {
+            stub_banks.push(try { r.u32_le()? } catch { err => fail from_bytes_error(err) })
+        }
+    } else {
+        stub_banks.push(0u32)
+    }
+
+    let nb = (try { r.u32_le()? } catch { err => fail from_bytes_error(err) }).to_u64()
+    let nl = (try { r.u32_le()? } catch { err => fail from_bytes_error(err) }).to_u64()
+    let nr = (try { r.u32_le()? } catch { err => fail from_bytes_error(err) }).to_u64()
+    let na = (try { r.u32_le()? } catch { err => fail from_bytes_error(err) }).to_u64()
+    let nc = (try { r.u32_le()? } catch { err => fail from_bytes_error(err) }).to_u64()
+
+    let code_bytes = try { port_bytes.checked_mul_u64(nc, CODE_WORD_BYTES)? } catch { _ => fail .Overflow }
+    let end = try { port_bytes.checked_add_u64(AOT_STUBS_BYTES, code_bytes)? } catch { _ => fail .Overflow }
+    if end > std.u32.MAX.to_u64() { fail .Overflow }
+
+    let need: u64 = 0
+    need = checked_mul_add(need, nb, BLOCK_RECORD_BYTES)?
+    need = checked_mul_add(need, nl, LINK_RECORD_BYTES)?
+    need = checked_mul_add(need, nr, RELOC_RECORD_BYTES)?
+    need = checked_mul_add(need, na, ASSUME_RECORD_BYTES)?
+    need = try { port_bytes.checked_add_u64(need, code_bytes)? } catch { _ => fail .Overflow }
+
+    let rem = r.remaining()
+    if need > rem { fail .UnexpectedEof }
+    if need < rem { fail .InvalidTableSize }
+
+    validate_banks_in(stub_banks.view_of(), end)?
+
+    let blocks_off = r.pos()
+    let links_off = blocks_off + nb * BLOCK_RECORD_BYTES
+    let relocs_off = links_off + nl * LINK_RECORD_BYTES
+    let assume_off = relocs_off + nr * RELOC_RECORD_BYTES
+    let code_byte_off = assume_off + na * ASSUME_RECORD_BYTES
+
+    if H128.checksum64(body) != expected_sum {
+        fail .BadChecksum
+    }
+
+    let banks = stub_banks.view_of()
+    let blocks: Vec<BlockEnt> = Vec.with_capacity(nb)
+    let blocks_sorted = true
+    let has_prev = false
+    let prev_ip: u64 = 0
+    for i in 0u64..nb {
+        let p = blocks_off + i * BLOCK_RECORD_BYTES
+        let ip = std.u64.wrapping_add(key.image_base, std.bytes.load_u32_le(body, p).to_u64())
+        if has_prev && prev_ip > ip {
+            blocks_sorted = false
+        }
+        has_prev = true
+        prev_ip = ip
+        let b = BlockEnt {
+            ip
+            code_off: std.bytes.load_u32_le(body, p + 4)
+            cold_off: std.bytes.load_u32_le(body, p + 8)
+            words: std.bytes.load_u32_le(body, p + 12)
+            main: std.bytes.load_u32_le(body, p + 16)
+            guest: std.bytes.load_u32_le(body, p + 20)
+            host_entry: std.bytes.load_u32_le(body, p + 24) != 0u32
+            link_lo: std.bytes.load_u32_le(body, p + 28)
+            link_n: std.bytes.load_u32_le(body, p + 32)
+            reloc_lo: std.bytes.load_u32_le(body, p + 36)
+            reloc_n: std.bytes.load_u32_le(body, p + 40)
+            assume_lo: std.bytes.load_u32_le(body, p + 44)
+            assume_n: std.bytes.load_u32_le(body, p + 48)
+        }
+        if !validate_block_in(banks, end, b, nl, nr, na) {
+            fail .InvalidBlock
+        }
+        blocks.push(b)
+    }
+
+    let links: Vec<LinkEnt> = Vec.with_capacity(nl)
+    for i in 0u64..nl {
+        let p = links_off + i * LINK_RECORD_BYTES
+        let l = LinkEnt {
+            site_off: std.bytes.load_u32_le(body, p)
+            fallback_off: std.bytes.load_u32_le(body, p + 4)
+            cond_off: std.bytes.load_u32_le(body, p + 8)
+            target: std.bytes.load_u64_le(body, p + 12)
+        }
+        if !validate_link_in(banks, end, l) {
+            fail .InvalidLink
+        }
+        links.push(l)
+    }
+
+    let relocs: Vec<RelocEnt> = Vec.with_capacity(nr)
+    let forbidden_mask = std.u32.MAX ^ RELOC_FLAGS_ALLOWED_MASK
+    for i in 0u64..nr {
+        let p = relocs_off + i * RELOC_RECORD_BYTES
+        let slot_off = std.bytes.load_u32_le(body, p)
+        let fl = std.bytes.load_u32_le(body, p + 4)
+        let va = std.bytes.load_u64_le(body, p + 8)
+        let src = std.bytes.load_u64_le(body, p + 16)
+        if (fl & forbidden_mask) != 0u32 {
+            fail .InvalidReloc
+        }
+        let ent = RelocEnt {
+            slot_off
+            kind: (fl >> 8).to_u8()
+            bail: (fl & 1u32) != 0u32
+            va
+            src
+        }
+        if !validate_reloc_in(banks, end, ent) {
+            fail .InvalidReloc
+        }
+        relocs.push(ent)
+    }
+
+    let assume: Vec<(u64, bool)> = Vec.with_capacity(na)
+    for i in 0u64..na {
+        let p = assume_off + i * ASSUME_RECORD_BYTES
+        assume.push((std.bytes.load_u64_le(body, p), std.bytes.load_u64_le(body, p + 8) != 0))
+    }
+
+    let code: Vec<u32> = if copy_code { Vec.with_capacity(nc) } else { [] }
+    if copy_code {
+        for i in 0u64..nc {
+            code.push(std.bytes.load_u32_le(body, code_byte_off + i * CODE_WORD_BYTES))
+        }
+    }
+
+    let image = Image {
+        stubs
+        stub_banks
+        blocks
+        links
+        relocs
+        assume
+        code
+        code_words_len: nc
+        blocks_sorted
+    }
+    DecodedImage { name, key, image, flags, version, code_byte_off }
+}
+
+/// Decode and structurally validate a v5–v9 `.aot` cache image, copying `code` words.
+pub fn decode(bytes: [u8]) -> DecodedImage fails { AotError } {
+    decode_impl(bytes, true)?
+}
+
+/// Alias for `decode` matching `format.rs::decode_with_version` (`DecodedImage.version` holds `5..=9`).
+pub fn decode_with_version(bytes: [u8]) -> DecodedImage fails { AotError } {
+    decode_impl(bytes, true)?
+}
+
+/// Runtime `.aot` decoder: omits copying machine code into `image.code` (leaving `code_words_len`
+/// and `code_byte_off` populated for direct streaming) when `!retain_code_if_clean` and
+/// `FLAG_VERIFY_PENDING` is clear.
+pub fn decode_for_runtime(bytes: [u8], retain_code_if_clean: bool) -> DecodedImage fails { AotError } {
+    if bytes.len() < 16 { fail .UnexpectedEof }
+    let flags = std.bytes.load_u32_le(bytes, 12)
+    let copy_code = retain_code_if_clean || (flags & FLAG_VERIFY_PENDING) != 0u32
+    decode_impl(bytes, copy_code)?
+}

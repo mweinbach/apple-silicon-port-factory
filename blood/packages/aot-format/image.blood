@@ -1,0 +1,474 @@
+namespace aot_format
+
+/// Word offsets of the 18 shared stubs at the start of every AOT stub bank
+/// (`STUB_ABSENT` = `0xFFFF_FFFF` when not emitted or absent in an older format version).
+@derive(Eq)
+pub struct AotStubOffs {
+    pub offsets: [u32; 18] = [0u32; 18]
+}
+
+/// All-zero stub offset table matching Rust `AotStubOffs::default()`.
+pub fn AotStubOffs.default() -> AotStubOffs {
+    AotStubOffs { offsets: [0u32; 18] }
+}
+
+/// Stub offset table filled with `STUB_ABSENT` (`0xFFFF_FFFF`).
+pub fn AotStubOffs.absent() -> AotStubOffs {
+    AotStubOffs { offsets: [STUB_ABSENT; 18] }
+}
+
+/// Construct an `AotStubOffs` from a raw 18-word array.
+pub fn AotStubOffs.from_array(offsets: [u32; 18]) -> AotStubOffs {
+    AotStubOffs { offsets }
+}
+
+/// Build-time optimization counters attached to an in-memory `Image` (never serialized).
+@derive(Copy, Eq)
+pub struct OptStats {
+    pub regions: u64 = 0
+    pub joins: u64 = 0
+    pub decisions: u64 = 0
+    pub forward_slots: u64 = 0
+    pub folded: u64 = 0
+    pub removed: u64 = 0
+    pub branches: u64 = 0
+}
+
+pub fn OptStats.default() -> OptStats {
+    OptStats {}
+}
+
+/// Metadata entry for one translated basic block (52 bytes on disk; `ip` stored as 32-bit RVA).
+@derive(Copy, Eq)
+pub struct BlockEnt {
+    pub ip: u64 = 0
+    /// Byte offset of the block's hot main-path code (`main` words) from region start.
+    pub code_off: u32 = 0
+    /// Byte offset of the block's cold out-of-line code (`words - main` words) from region start.
+    pub cold_off: u32 = 0
+    pub words: u32 = 0
+    pub main: u32 = 0
+    pub guest: u32 = 0
+    pub host_entry: bool = false
+    pub link_lo: u32 = 0
+    pub link_n: u32 = 0
+    pub reloc_lo: u32 = 0
+    pub reloc_n: u32 = 0
+    pub assume_lo: u32 = 0
+    pub assume_n: u32 = 0
+}
+
+pub fn BlockEnt.default() -> BlockEnt {
+    BlockEnt {}
+}
+
+/// Direct-link site (`b`/`bl`) built pointing at its out-of-line fallback (20 bytes on disk).
+/// `cond_off != NO_COND_OFF` identifies a hot conditional branch eligible for direct patching.
+@derive(Copy, Eq)
+pub struct LinkEnt {
+    pub site_off: u32
+    pub fallback_off: u32
+    pub cond_off: u32
+    pub target: u64
+}
+
+/// Block-relative relocation descriptor produced by AOT translation (input to `RelocEnt.of_split`).
+@derive(Copy, Eq)
+pub struct AotReloc {
+    pub word: u32
+    pub kind: u8
+    pub bail: bool
+    pub va: u64
+    pub src: u64
+}
+
+/// Region-relative relocated 8-byte literal slot or GOT `adrp; ldr` pair (24 bytes on disk).
+@derive(Copy, Eq)
+pub struct RelocEnt {
+    pub slot_off: u32
+    pub kind: u8
+    pub bail: bool
+    pub va: u64
+    pub src: u64
+}
+
+/// Convert a block-relative word index `w` into a region-relative byte offset across the
+/// block's hot/cold split, failing with `AotError.Overflow` if the result exceeds `u32.MAX`.
+pub fn word_to_off(w: u32, main: u32, hot_off: u32, cold_off: u32) -> u32 fails { AotError } {
+    let rel = if w < main { w } else { w - main }
+    let base = if w < main { hot_off } else { cold_off }
+    let byte_off = try { port_bytes.checked_mul_u32(rel, 4u32)? } catch { _ => fail .Overflow }
+    try { port_bytes.checked_add_u32(base, byte_off)? } catch { _ => fail .Overflow }
+}
+
+/// Rebase a block-relative `AotReloc` onto the block's `(hot_off, cold_off)` split.
+/// Rejects 2-word GOT `adrp; ldr` pairs that straddle the hot/cold boundary (`[word, word + 2)`)
+/// with `AotError.InvalidReloc` (tighter than Rust's `debug_assert!(word + 1 <= main)`).
+pub fn RelocEnt.of_split(hot_off: u32, cold_off: u32, main: u32, r: AotReloc) -> RelocEnt fails { AotError } {
+    if (r.kind & RELOC_GOT_FLAG) != 0u8 {
+        if r.word == std.u32.MAX { fail .Overflow }
+        if !(r.word + 1u32 < main || r.word >= main) {
+            fail .InvalidReloc
+        }
+    }
+    let slot_off = word_to_off(r.word, main, hot_off, cold_off)?
+    RelocEnt { slot_off, kind: r.kind, bail: r.bail, va: r.va, src: r.src }
+}
+
+/// Decoded or assembled AOT translation image for a single module.
+///
+/// Deferred to `aot-builder` (Wave 3B, intentionally not stubbed here):
+/// - `split_and_rebase_block` (ARM64 branch/stub rebasing across hot/cold splits and JIT `AotBlock`)
+/// - `Image.push_chunk` (depends on `split_and_rebase_block` and JIT emitter options)
+/// - `codegen_hash()` (embeds translator source files and runtime `Cpu` size)
+/// - Filesystem/mmap/env cache helpers (`write_atomic`, `read_cache_file*`,
+///   `read_cached_preferred_base_in`, `aot_cached_preferred_base`, `AotBytes::Mmap`)
+pub struct Image {
+    /// Build diagnostics (never serialized).
+    pub opt: OptStats = OptStats {}
+    /// Build-order indices of blocks with an early conditional exit (never serialized).
+    pub decisions: Vec<u32> = []
+    /// Newly adjacent local branch targets added during layout (never serialized).
+    pub scheduled_edges: u64 = 0
+    pub stubs: AotStubOffs = AotStubOffs {}
+    /// Region byte offsets of every `AOT_STUBS_BYTES` stub bank (16-byte aligned, strictly
+    /// ascending, starting at `0`).
+    pub stub_banks: Vec<u32> = []
+    pub blocks: Vec<BlockEnt> = []
+    pub links: Vec<LinkEnt> = []
+    pub relocs: Vec<RelocEnt> = []
+    /// `(va, host_callable)` assumptions recorded during translation.
+    pub assume: Vec<(u64, bool)> = []
+    /// ARM64 code words; word 0 sits at region byte offset `AOT_STUBS_BYTES`.
+    /// May be empty after `release_code_heap` or zero-copy `decode_for_runtime`.
+    pub code: Vec<u32> = []
+    /// Retained word count of `code` when the heap copy is omitted or released.
+    pub code_words_len: u64 = 0
+    /// True when `blocks` is in non-decreasing `ip` order.
+    pub blocks_sorted: bool = true
+}
+
+pub fn Image.new() -> Image {
+    Image { stub_banks: [0u32] }
+}
+
+pub fn Image.default() -> Image {
+    Image.new()
+}
+
+/// Total byte size of the code region (retained even after `release_code_heap`).
+pub fn Image.code_bytes(img: Image) -> u64 {
+    let words = std.num.max(img.code.len(), img.code_words_len)
+    std.u64.saturating_mul(words, CODE_WORD_BYTES)
+}
+
+/// Drop the owned `code` buffer while preserving `code_words_len` for `code_bytes`/`bank_end`.
+pub fn Image.release_code_heap(mut img: Image) {
+    img.code_words_len = std.num.max(img.code.len(), img.code_words_len)
+    img.code = []
+}
+
+/// Borrow the stored `stub_banks` slice. An empty slice is treated as the implicit single bank `[0]`
+/// by `bank_count`, `bank_index_of`, `bank_of_off`, `bank_end`, `validate`, and `encode`.
+pub fn Image.stub_banks_view(img: Image) -> [u32] from { img } {
+    img.stub_banks.view_of()
+}
+
+/// Effective number of stub banks (always at least `1`; empty `stub_banks` means `[0]`).
+pub fn Image.bank_count(img: Image) -> u64 {
+    if img.stub_banks.is_empty() { 1 } else { img.stub_banks.len() }
+}
+
+/// Region byte offset of stub bank `bank_idx` (empty `stub_banks` yields `0` for index `0`).
+pub fn Image.bank_at(img: Image, bank_idx: u64) -> u32 fails { AotError } {
+    if img.stub_banks.is_empty() {
+        if bank_idx == 0 { return 0u32 }
+        fail .OutOfBounds
+    }
+    if bank_idx >= img.stub_banks.len() { fail .OutOfBounds }
+    img.stub_banks[bank_idx]
+}
+
+priv fn bank_index_in(banks: [u32], off: u32) -> u64 {
+    let n = banks.len()
+    if n <= 1 { return 0 }
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if banks[mid] <= off {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 { 0 } else { lo - 1 }
+}
+
+priv fn bank_start_in(banks: [u32], bi: u64) -> u32 {
+    if banks.is_empty() { 0u32 } else { banks[bi] }
+}
+
+priv fn bank_end_in(banks: [u32], end: u64, bi: u64) -> u64 {
+    let n = banks.len()
+    if n > 0 && bi < n - 1 {
+        banks[bi + 1].to_u64()
+    } else {
+        end
+    }
+}
+
+priv fn validate_banks_in(banks: [u32], end: u64) fails { AotError } {
+    let n = banks.len()
+    if n == 0 {
+        if AOT_STUBS_BYTES > end || end > AOT_BANK_MAX_REACH {
+            fail .InvalidBankLayout
+        }
+        return
+    }
+    if banks[0] != 0u32 {
+        fail .InvalidBankLayout
+    }
+    for bi in 0u64..n {
+        let bo = banks[bi]
+        if (bo & 15u32) != 0u32 {
+            fail .InvalidBankLayout
+        }
+        let bo64 = bo.to_u64()
+        let b_end = bank_end_in(banks, end, bi)
+        if bo64 + AOT_STUBS_BYTES > b_end || b_end > end {
+            fail .InvalidBankLayout
+        }
+        if bi > 0 && bo <= banks[bi - 1] {
+            fail .InvalidBankLayout
+        }
+        if b_end - bo64 > AOT_BANK_MAX_REACH {
+            fail .InvalidBankLayout
+        }
+    }
+}
+
+priv fn in_code_in(banks: [u32], end: u64, off: u32, len: u64, align: u32) -> bool {
+    if align == 0u32 || (off % align) != 0u32 {
+        return false
+    }
+    let bi = bank_index_in(banks, off)
+    let lo = bank_start_in(banks, bi).to_u64() + AOT_STUBS_BYTES
+    let hi = bank_end_in(banks, end, bi)
+    let off64 = off.to_u64()
+    off64 >= lo && off64 <= hi && len <= hi - off64
+}
+
+priv fn valid_subrange(lo: u32, count: u32, total: u64) -> bool {
+    lo.to_u64() + count.to_u64() <= total
+}
+
+priv fn validate_block_in(banks: [u32], end: u64, b: BlockEnt, nl: u64, nr: u64, na: u64) -> bool {
+    if b.main > b.words { return false }
+    if !in_code_in(banks, end, b.code_off, b.main.to_u64() * CODE_WORD_BYTES, 4u32) {
+        return false
+    }
+    if b.words != b.main {
+        let cold_len = (b.words - b.main).to_u64() * CODE_WORD_BYTES
+        if !in_code_in(banks, end, b.cold_off, cold_len, 4u32) {
+            return false
+        }
+        if bank_index_in(banks, b.code_off) != bank_index_in(banks, b.cold_off) {
+            return false
+        }
+    }
+    valid_subrange(b.link_lo, b.link_n, nl)
+        && valid_subrange(b.reloc_lo, b.reloc_n, nr)
+        && valid_subrange(b.assume_lo, b.assume_n, na)
+}
+
+priv fn validate_link_in(banks: [u32], end: u64, l: LinkEnt) -> bool {
+    in_code_in(banks, end, l.site_off, 4, 4u32)
+        && in_code_in(banks, end, l.fallback_off, 4, 4u32)
+        && (l.cond_off == NO_COND_OFF || in_code_in(banks, end, l.cond_off, 4, 4u32))
+}
+
+priv fn validate_reloc_in(banks: [u32], end: u64, r: RelocEnt) -> bool {
+    let is_got = (r.kind & RELOC_GOT_FLAG) != 0u8
+    let base_kind = r.kind & (0xFFu8 ^ RELOC_GOT_FLAG)
+    let align = if is_got { 4u32 } else { 8u32 }
+    in_code_in(banks, end, r.slot_off, 8, align)
+        && base_kind <= RELOC_XINPUT_STATE
+        && (base_kind != RELOC_SLOT_VAL || r.src != 0)
+}
+
+/// Bank index (`0..stub_banks_view().len()`) owning region byte offset `off`.
+pub fn Image.bank_index_of(img: Image, off: u32) -> u64 {
+    bank_index_in(img.stub_banks_view(), off)
+}
+
+/// Region byte offset of the stub bank owning region byte offset `off`.
+pub fn Image.bank_of_off(img: Image, off: u32) -> u32 {
+    let banks = img.stub_banks_view()
+    bank_start_in(banks, bank_index_in(banks, off))
+}
+
+/// Exclusive flat region byte offset ending bank `bank_idx`.
+pub fn Image.bank_end(img: Image, bank_idx: u64) -> u64 {
+    let end = std.u64.saturating_add(AOT_STUBS_BYTES, img.code_bytes())
+    bank_end_in(img.stub_banks_view(), end, bank_idx)
+}
+
+/// Open a new 16-byte-aligned stub bank at the current end of `img.code`, reserving
+/// `AOT_STUBS_BYTES + slab_bytes` of `ARM64_NOP` placeholder words.
+/// `slab_bytes` must be 16-byte aligned; returns the new bank's region byte offset.
+pub fn Image.start_new_bank(mut img: Image, slab_bytes: u64) -> u64 fails { AotError } {
+    if !port_bytes.is_aligned_u64(slab_bytes, 16) {
+        fail .InvalidAlignment
+    }
+    let pad_words = (4 - (img.code.len() & 3)) & 3
+    let cur_words = std.num.max(img.code.len() + pad_words, img.code_words_len)
+    let cur_bytes = try { port_bytes.checked_mul_u64(cur_words, CODE_WORD_BYTES)? } catch { _ => fail .Overflow }
+    let bank_off = try { port_bytes.checked_add_u64(AOT_STUBS_BYTES, cur_bytes)? } catch { _ => fail .Overflow }
+    if bank_off > std.u32.MAX.to_u64() || (bank_off & 15) != 0 {
+        fail .Overflow
+    }
+    let reserve_bytes = try { port_bytes.checked_add_u64(AOT_STUBS_BYTES, slab_bytes)? } catch { _ => fail .Overflow }
+    let new_end = try { port_bytes.checked_add_u64(bank_off, reserve_bytes)? } catch { _ => fail .Overflow }
+    if new_end > std.u32.MAX.to_u64() {
+        fail .Overflow
+    }
+    let reserve_words = reserve_bytes / CODE_WORD_BYTES
+    for _ in 0u64..pad_words {
+        img.code.push(ARM64_NOP)
+    }
+    if img.stub_banks.is_empty() {
+        img.stub_banks.push(0u32)
+    }
+    img.stub_banks.push(bank_off.to_u32())
+    img.code.reserve(reserve_words)
+    for _ in 0u64..reserve_words {
+        img.code.push(ARM64_NOP)
+    }
+    bank_off
+}
+
+/// Reverse-map a region byte offset `off` to `(guest_ip, sub_offset)` without requiring hot
+/// offsets to be sorted (cold offsets must be monotone per chunk). Cold-tail matches set
+/// `COLD_OFFSET_FLAG` (`0x8000_0000`) on `sub_offset`.
+pub fn Image.block_at_offset(img: Image, off: u64) -> Option<(u64, u32)> {
+    let n = img.blocks.len()
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if img.blocks[mid].cold_off.to_u64() <= off {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo > 0 {
+        let prev = img.blocks[lo - 1]
+        if prev.words >= prev.main {
+            let delta = off - prev.cold_off.to_u64()
+            let cold_bytes = (prev.words - prev.main).to_u64() * CODE_WORD_BYTES
+            if delta < cold_bytes {
+                return .Some((prev.ip, COLD_OFFSET_FLAG | delta.to_u32()))
+            }
+        }
+    }
+    if lo >= n { return .None }
+    let end = img.blocks[lo].cold_off
+    let i = lo
+    while i < n && img.blocks[i].code_off < end {
+        let b = img.blocks[i]
+        let code_off = b.code_off.to_u64()
+        if off >= code_off {
+            let delta = off - code_off
+            if delta < b.main.to_u64() * CODE_WORD_BYTES {
+                return .Some((b.ip, delta.to_u32()))
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Borrow the link entries belonging to block `b` (bounds-checked, never traps).
+pub fn Image.links_of(img: Image, b: BlockEnt) -> [LinkEnt] from { img } fails { AotError } {
+    let (s, e) = try { port_bytes.checked_range(b.link_lo.to_u64(), b.link_n.to_u64(), img.links.len())? } catch { err => fail from_bytes_error(err) }
+    img.links.view_of()[s..e]
+}
+
+/// Borrow the relocation entries belonging to block `b` (bounds-checked, never traps).
+pub fn Image.relocs_of(img: Image, b: BlockEnt) -> [RelocEnt] from { img } fails { AotError } {
+    let (s, e) = try { port_bytes.checked_range(b.reloc_lo.to_u64(), b.reloc_n.to_u64(), img.relocs.len())? } catch { err => fail from_bytes_error(err) }
+    img.relocs.view_of()[s..e]
+}
+
+/// Borrow the `(va, host_callable)` assumptions belonging to block `b` (bounds-checked, never traps).
+pub fn Image.assume_of(img: Image, b: BlockEnt) -> [(u64, bool)] from { img } fails { AotError } {
+    let (s, e) = try { port_bytes.checked_range(b.assume_lo.to_u64(), b.assume_n.to_u64(), img.assume.len())? } catch { err => fail from_bytes_error(err) }
+    img.assume.view_of()[s..e]
+}
+
+/// Borrow the hot main-path ARM64 words belonging to block `b` (alignment- and bounds-checked).
+pub fn Image.hot_words_of(img: Image, b: BlockEnt) -> [u32] from { img } fails { AotError } {
+    let off = b.code_off.to_u64()
+    if off < AOT_STUBS_BYTES || !port_bytes.is_aligned_u64(off, CODE_WORD_BYTES) {
+        fail .OutOfBounds
+    }
+    let w = (off - AOT_STUBS_BYTES) / CODE_WORD_BYTES
+    let (s, e) = try { port_bytes.checked_range(w, b.main.to_u64(), img.code.len())? } catch { err => fail from_bytes_error(err) }
+    img.code.view_of()[s..e]
+}
+
+/// Borrow the cold out-of-line ARM64 words belonging to block `b` (alignment- and bounds-checked).
+pub fn Image.cold_words_of(img: Image, b: BlockEnt) -> [u32] from { img } fails { AotError } {
+    if b.words < b.main { fail .InvalidBlock }
+    let cold_len = (b.words - b.main).to_u64()
+    if cold_len == 0 {
+        return img.code.view_of()[0..0]
+    }
+    let off = b.cold_off.to_u64()
+    if off < AOT_STUBS_BYTES || !port_bytes.is_aligned_u64(off, CODE_WORD_BYTES) {
+        fail .OutOfBounds
+    }
+    let w = (off - AOT_STUBS_BYTES) / CODE_WORD_BYTES
+    let (s, e) = try { port_bytes.checked_range(w, cold_len, img.code.len())? } catch { err => fail from_bytes_error(err) }
+    img.code.view_of()[s..e]
+}
+
+/// Validate all structural invariants of `img` (overflow-safe, never traps):
+/// total region fits `u32`, stub banks start at 0, are 16-byte aligned, strictly ascending,
+/// each fits `AOT_STUBS_BYTES` and stays within `AOT_BANK_MAX_REACH` (128 MiB), and every block,
+/// link, and relocation lies aligned inside its owning bank's code area.
+pub fn Image.validate(img: Image) fails { AotError } {
+    let words = std.num.max(img.code.len(), img.code_words_len)
+    let code_bytes = try { port_bytes.checked_mul_u64(words, CODE_WORD_BYTES)? } catch { _ => fail .Overflow }
+    let end = try { port_bytes.checked_add_u64(AOT_STUBS_BYTES, code_bytes)? } catch { _ => fail .Overflow }
+    if end > std.u32.MAX.to_u64() {
+        fail .Overflow
+    }
+    let banks = img.stub_banks_view()
+    validate_banks_in(banks, end)?
+    let nl = img.links.len()
+    let nr = img.relocs.len()
+    let na = img.assume.len()
+    for b in img.blocks {
+        if !validate_block_in(banks, end, b, nl, nr, na) {
+            fail .InvalidBlock
+        }
+    }
+    for l in img.links {
+        if !validate_link_in(banks, end, l) {
+            fail .InvalidLink
+        }
+    }
+    for r in img.relocs {
+        if !validate_reloc_in(banks, end, r) {
+            fail .InvalidReloc
+        }
+    }
+}
+
+/// Return `true` iff `img.validate()` succeeds.
+pub fn Image.is_valid(img: Image) -> bool {
+    (try img.validate()).is_ok()
+}
