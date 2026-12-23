@@ -128,7 +128,7 @@ fn add_summary(bytes: Vec<u8>, props: &BTreeMap<u32, SummaryProp>) -> MsiResult<
     // Edit a private copy. Keep every other stream and substorage intact.
     let data = encode_summary(props).ok_or(ERROR_FUNCTION_FAILED)?;
     let mut file =
-        cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|_| ERROR_INSTALL_TRANSFORM_FAILURE)?;
+        ms_cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|_| ERROR_INSTALL_TRANSFORM_FAILURE)?;
     if file.read_root_storage().any(|e| {
         e.name().eq_ignore_ascii_case("\u{5}DigitalSignature")
             || e.name().eq_ignore_ascii_case("\u{5}MsiDigitalSignatureEx")
@@ -473,7 +473,7 @@ mod tests {
         let guest = format!("{}\\signed.mst\0", dir.folder.trim_end_matches('\0'));
         for name in ["\u{5}DigitalSignature", "\u{5}MsiDigitalSignatureEx"] {
             let original = test_mst(&base.snapshot(), &changed.snapshot());
-            let mut file = cfb::CompoundFile::open(Cursor::new(original)).unwrap();
+            let mut file = ms_cfb::CompoundFile::open(Cursor::new(original)).unwrap();
             // The presence of a protected stream triggers the guard before
             // any modification. This test makes no signature-validity claim.
             file.create_new_stream(name)

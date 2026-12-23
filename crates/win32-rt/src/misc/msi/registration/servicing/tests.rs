@@ -31,7 +31,7 @@ fn base() -> MsiDatabase {
 // An actual MsiPatchMetadata table in the MSP itself. The Company key is
 // nullable and each physical table is stored column by column.
 fn metadata(bytes: Vec<u8>) -> Vec<u8> {
-    let mut file = cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
+    let mut file = ms_cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
     let mut pool = vec![0; 4];
     let mut data = Vec::new();
     for text in [

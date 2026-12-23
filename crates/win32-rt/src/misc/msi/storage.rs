@@ -635,7 +635,7 @@ mod tests {
             },
         );
         let mut file =
-            cfb::CompoundFile::open_strict(Cursor::new(compound::write::package(&db).unwrap()))
+            ms_cfb::CompoundFile::open_strict(Cursor::new(compound::write::package(&db).unwrap()))
                 .unwrap();
         let cab = compound::encode("Payload.cab", false).unwrap();
         file.create_new_stream(&cab)
@@ -672,7 +672,7 @@ mod tests {
         assert_eq!(storage.stream("Binary.Next", false).unwrap(), [2, 4, 6]);
         assert!(!storage.has_stream("Binary.Original", false));
         assert_eq!(storage.stream("Payload.cab", false).unwrap(), b"cabinet");
-        let mut file = cfb::CompoundFile::open_strict(Cursor::new(&saved)).unwrap();
+        let mut file = ms_cfb::CompoundFile::open_strict(Cursor::new(&saved)).unwrap();
         let mut inner = Vec::new();
         file.open_stream("Nested/Extra")
             .unwrap()
@@ -725,7 +725,7 @@ mod tests {
         assert!(copied.summary.is_empty());
         assert_eq!(copied.get_property("Code").as_deref(), Some("value"));
         assert_eq!(std::fs::read(&source).unwrap(), baseline);
-        let mut file = cfb::CompoundFile::open_strict(Cursor::new(baseline)).unwrap();
+        let mut file = ms_cfb::CompoundFile::open_strict(Cursor::new(baseline)).unwrap();
         file.create_new_stream("\u{5}DigitalSignature")
             .unwrap()
             .write_all(b"signature")

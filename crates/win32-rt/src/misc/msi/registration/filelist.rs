@@ -39,7 +39,7 @@ pub(in crate::misc::msi) fn stored_transform(
     if compound::Storage::open(bytes).ok_or(invalid)?.clsid() != root {
         return Err(invalid);
     }
-    let mut patch = cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|_| invalid)?;
+    let mut patch = ms_cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|_| invalid)?;
     let entry = patch.entry(name).map_err(|_| invalid)?;
     if !entry.is_storage() || entry.clsid().to_bytes_le() != TRANSFORM {
         return Err(invalid);

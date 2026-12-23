@@ -709,7 +709,7 @@ mod tests {
     // Hand-author a physical MsiPatchSequence table. A default family row
     // uses a nullable product key and the MSI 16-bit integer bias.
     fn with_family(bytes: Vec<u8>) -> Vec<u8> {
-        let mut file = cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
+        let mut file = ms_cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
         let mut pool = vec![0; 4];
         let mut data = Vec::new();
         for value in [
@@ -864,13 +864,13 @@ mod tests {
         assert!(xml.contains("<UpdatedLanguages>1036</UpdatedLanguages>"));
         assert_eq!(xml::parse(&xml), Ok(patch));
 
-        let mut bad = cfb::CompoundFile::open(Cursor::new(bytes.clone())).unwrap();
+        let mut bad = ms_cfb::CompoundFile::open(Cursor::new(bytes.clone())).unwrap();
         let key = format!("Update/{}", compound::encode("Property", true).unwrap());
         bad.create_stream(key).unwrap().write_all(&[0xff]).unwrap();
         bad.flush().unwrap();
         assert!(msp::decode(&bad.into_inner().into_inner()).is_none());
 
-        let mut incomplete = cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
+        let mut incomplete = ms_cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
         let props = BTreeMap::from([
             (1, SummaryProp::Int(1252)),
             (7, SummaryProp::Str(PRODUCT.into())),

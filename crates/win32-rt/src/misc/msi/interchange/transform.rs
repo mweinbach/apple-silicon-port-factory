@@ -794,7 +794,7 @@ mod tests {
         let mut base = MsiDatabase::new(None, false);
         base.set_property("Existing", Some("retained"));
         let package = compound::write::package(&base).unwrap();
-        let mut file = cfb::CompoundFile::open(std::io::Cursor::new(package)).unwrap();
+        let mut file = ms_cfb::CompoundFile::open(std::io::Cursor::new(package)).unwrap();
         let mst = compound::create(TRANSFORM).unwrap();
         for storage in ["Change", "Nested"] {
             file.create_storage(storage).unwrap();

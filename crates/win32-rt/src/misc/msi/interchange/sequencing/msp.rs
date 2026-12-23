@@ -135,7 +135,7 @@ fn targets_rtm(db: &MsiDatabase) -> Option<bool> {
     Some(false)
 }
 
-type PatchFile<'a> = cfb::CompoundFile<Cursor<&'a [u8]>>;
+type PatchFile<'a> = ms_cfb::CompoundFile<Cursor<&'a [u8]>>;
 
 fn child_stream(file: &mut PatchFile<'_>, key: &str, budget: &mut usize) -> Option<Vec<u8>> {
     let mut stream = file.open_stream(key).ok()?;
@@ -199,7 +199,7 @@ fn update_identity(
 // A transform path in PID_LASTAUTHOR names a direct child storage. A paired
 // child prefixed with '#' adds patch-specific rows, not a second target.
 fn transforms(bytes: &[u8], list: &str) -> Option<(Vec<Target>, Vec<String>)> {
-    let mut file = cfb::CompoundFile::open(Cursor::new(bytes)).ok()?;
+    let mut file = ms_cfb::CompoundFile::open(Cursor::new(bytes)).ok()?;
     let mut targets = Vec::new();
     let mut names = Vec::new();
     let mut seen = HashSet::new();
@@ -331,13 +331,13 @@ pub(in crate::misc::msi) fn test_msp(
             .unwrap();
     }
     for (name, input) in [(name.to_owned(), primary), (format!("#{name}"), companion)] {
-        let mut transform = cfb::CompoundFile::open(Cursor::new(input)).unwrap();
+        let mut transform = ms_cfb::CompoundFile::open(Cursor::new(input)).unwrap();
         file.create_storage(&name).unwrap();
         file.set_storage_clsid(&name, *transform.root_entry().clsid())
             .unwrap();
         let entries = transform
             .read_root_storage()
-            .filter(cfb::Entry::is_stream)
+            .filter(ms_cfb::Entry::is_stream)
             .map(|e| e.name().to_owned())
             .collect::<Vec<_>>();
         for entry in entries {

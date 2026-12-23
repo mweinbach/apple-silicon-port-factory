@@ -171,7 +171,7 @@ fn extended_metadata_uses_directory_filetimes_and_raw_names() {
     ]);
     let digest = Digest::Sha256.hash_slices(&[&metadata, b"inner", &compound::DATABASE]);
     let cms = envelope(&digest, true);
-    let mut file = cfb::CompoundFile::open(Cursor::new(original)).unwrap();
+    let mut file = ms_cfb::CompoundFile::open(Cursor::new(original)).unwrap();
     file.create_stream("\u{5}MsiDigitalSignatureEx")
         .unwrap()
         .write_all(&metadata)

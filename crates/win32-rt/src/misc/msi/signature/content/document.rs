@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const SIGNATURE: &str = "\u{5}DigitalSignature";
 const EXTENDED: &str = "\u{5}MsiDigitalSignatureEx";
 const TRANSFORM: [u8; 16] = guid("000c1082-0000-0000-c000-000000000046").to_bytes();
-type File<'a> = cfb::CompoundFile<Cursor<&'a [u8]>>;
+type File<'a> = ms_cfb::CompoundFile<Cursor<&'a [u8]>>;
 
 fn timestamp(t: SystemTime) -> Checked<[u8; 8]> {
     let elapsed = match t.duration_since(UNIX_EPOCH) {
@@ -21,7 +21,7 @@ fn timestamp(t: SystemTime) -> Checked<[u8; 8]> {
     Ok(ticks.to_le_bytes())
 }
 
-fn metadata(output: &mut IncrementalDigest, item: &cfb::Entry, name: &[u8]) -> Checked<()> {
+fn metadata(output: &mut IncrementalDigest, item: &ms_cfb::Entry, name: &[u8]) -> Checked<()> {
     if !item.is_root() {
         output.update(name);
     }
@@ -41,7 +41,7 @@ fn metadata(output: &mut IncrementalDigest, item: &cfb::Entry, name: &[u8]) -> C
 
 fn hash_stream(
     file: &mut File<'_>,
-    entry: &cfb::Entry,
+    entry: &ms_cfb::Entry,
     hash: &mut IncrementalDigest,
 ) -> Checked<()> {
     let mut stream = file.open_stream(entry.path()).map_err(|_| BAD_DIGEST)?;
@@ -65,7 +65,7 @@ struct Budget {
 
 fn visit(
     file: &mut File<'_>,
-    parent: &cfb::Entry,
+    parent: &ms_cfb::Entry,
     depth: usize,
     budget: &mut Budget,
     hash: &mut IncrementalDigest,
@@ -145,7 +145,7 @@ fn bytes(file: &mut File<'_>, name: &str, size: usize) -> Checked<Vec<u8>> {
 }
 
 pub(super) fn signature(data: &[u8]) -> Checked<Vec<u8>> {
-    let mut file = cfb::CompoundFile::open_strict(Cursor::new(data)).map_err(|_| FAILED)?;
+    let mut file = ms_cfb::CompoundFile::open_strict(Cursor::new(data)).map_err(|_| FAILED)?;
     let mut signature = None;
     let mut extended = None;
     for item in file.read_root_storage() {

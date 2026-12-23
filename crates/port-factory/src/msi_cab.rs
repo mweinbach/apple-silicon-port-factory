@@ -1,4 +1,4 @@
-//! Minimal read-only MSI table & embedded MS-CAB extractor (backed by `cfb`, system `libz`, and `lzxd`).
+//! Minimal read-only MSI table & embedded MS-CAB extractor (backed by `ms-cfb`, system `libz`, and `lzxd`).
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::fs::File;
 use std::io::Read;
@@ -132,7 +132,7 @@ impl Cell {
 }
 
 pub(crate) struct MsiPackage {
-    cfb: cfb::CompoundFile<File>,
+    cfb: ms_cfb::CompoundFile<File>,
     long_refs: bool,
     strings: Vec<String>,
     columns: Vec<(String, i32, String, ColType)>,
@@ -140,7 +140,7 @@ pub(crate) struct MsiPackage {
 
 impl MsiPackage {
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        let mut cfb = cfb::CompoundFile::open(
+        let mut cfb = ms_cfb::CompoundFile::open(
             File::open(path).with_context(|| format!("opening {}", path.display()))?,
         )
         .context("opening MSI compound file")?;
@@ -218,7 +218,7 @@ impl MsiPackage {
 }
 
 fn read_cfb_stream(
-    cfb: &mut cfb::CompoundFile<File>,
+    cfb: &mut ms_cfb::CompoundFile<File>,
     name: &str,
     is_table: bool,
 ) -> Result<Vec<u8>> {
@@ -607,7 +607,7 @@ pub(crate) fn build_test_msi(
         sd.extend_from_slice(s.as_bytes());
     }
 
-    let mut cfb = cfb::CompoundFile::create(File::create_new(path)?)?;
+    let mut cfb = ms_cfb::CompoundFile::create(File::create_new(path)?)?;
     for (name, bytes) in [
         ("_StringPool", &sp),
         ("_StringData", &sd),

@@ -62,7 +62,7 @@ fn transform_extraction_checks_storage_kind_and_copies_only_direct_streams() {
     let mut bytes = patch.into_inner().into_inner();
     for name in ["update", "#update"] {
         let data = embedded_transform(&bytes, name).unwrap();
-        let mut image = cfb::CompoundFile::open(Cursor::new(data)).unwrap();
+        let mut image = ms_cfb::CompoundFile::open(Cursor::new(data)).unwrap();
         assert_eq!(image.root_entry().clsid().to_bytes_le(), TRANSFORM);
         assert_eq!(image.read_root_storage().count(), 1);
         let mut data = String::new();
@@ -702,9 +702,9 @@ fn embedded_product_transform_establishes_the_registered_patch_baseline() {
     let mut changed = base.clone();
     changed.set_property("ProductVersion", Some("1.0.1"));
     let image = interchange::test_mst(&base, &changed);
-    let mut transform = cfb::CompoundFile::open(Cursor::new(image)).unwrap();
+    let mut transform = ms_cfb::CompoundFile::open(Cursor::new(image)).unwrap();
     let mut package =
-        cfb::CompoundFile::open(Cursor::new(compound::write::package(&base).unwrap())).unwrap();
+        ms_cfb::CompoundFile::open(Cursor::new(compound::write::package(&base).unwrap())).unwrap();
     package.create_storage("Baseline").unwrap();
     package
         .set_storage_clsid("Baseline", *transform.root_entry().clsid())

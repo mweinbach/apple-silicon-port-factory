@@ -10,7 +10,7 @@ use super::*;
 use interchange::{column_flags, encode_summary, StringPool};
 use std::io::Write;
 
-type Compound = cfb::CompoundFile<Cursor<Vec<u8>>>;
+type Compound = ms_cfb::CompoundFile<Cursor<Vec<u8>>>;
 
 const SUMMARY_STREAM: &str = "\u{5}SummaryInformation";
 
@@ -107,7 +107,7 @@ impl Image {
             return create(DATABASE);
         };
         let replace = source.replace.as_ref()?;
-        let mut file = cfb::CompoundFile::open(Cursor::new(source.data.clone())).ok()?;
+        let mut file = ms_cfb::CompoundFile::open(Cursor::new(source.data.clone())).ok()?;
         for name in replace {
             file.remove_stream(name).ok()?;
         }

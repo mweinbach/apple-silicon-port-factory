@@ -1,5 +1,5 @@
 //! Compound storage for Windows Installer databases and transforms.
-//! The cfb crate handles sectors, allocation chains and directories (MS-CFB).
+//! The `ms-cfb` crate handles sectors, allocation chains and directories (MS-CFB).
 //! Installer stream names, strings, tables and summary data adapted from
 //! Wine 12.0-rc2 dlls/msi/{table.c,string.c,suminfo.c,msipriv.h}.
 //! Copyright 2002-2005 Mike McCormack, 2007 Robert Shearman, 2010 Hans
@@ -63,7 +63,7 @@ struct Stream {
 /// A validated index of root-level streams. Embedded storages have their own
 /// directory trees and cannot shadow a table or signature in the parent.
 pub(super) struct Storage<'a> {
-    file: RefCell<cfb::CompoundFile<Cursor<&'a [u8]>>>,
+    file: RefCell<ms_cfb::CompoundFile<Cursor<&'a [u8]>>>,
     clsid: [u8; 16],
     tables: BTreeMap<String, Stream>,
     streams: BTreeMap<String, Stream>,
@@ -80,12 +80,12 @@ impl<'a> Storage<'a> {
         {
             return None;
         }
-        let file = cfb::CompoundFile::open(Cursor::new(bytes)).ok()?;
+        let file = ms_cfb::CompoundFile::open(Cursor::new(bytes)).ok()?;
         let clsid = file.root_entry().clsid().to_bytes_le();
         let mut tables = BTreeMap::new();
         let mut streams = BTreeMap::new();
         let mut remaining = bytes.len();
-        for entry in file.read_root_storage().filter(cfb::Entry::is_stream) {
+        for entry in file.read_root_storage().filter(ms_cfb::Entry::is_stream) {
             let (table, key) = decode_name(entry.name())?;
             let target = if table { &mut tables } else { &mut streams };
             let length = usize::try_from(entry.len()).ok()?;
@@ -151,9 +151,9 @@ impl<'a> Storage<'a> {
     }
 }
 
-pub(super) fn create(clsid: [u8; 16]) -> Option<cfb::CompoundFile<Cursor<Vec<u8>>>> {
+pub(super) fn create(clsid: [u8; 16]) -> Option<ms_cfb::CompoundFile<Cursor<Vec<u8>>>> {
     let mut file =
-        cfb::CompoundFile::create_with_version(cfb::Version::V3, Cursor::new(Vec::new())).ok()?;
+        ms_cfb::CompoundFile::create_with_version(ms_cfb::Version::V3, Cursor::new(Vec::new())).ok()?;
     let Guid { d1, d2, d3, d4 } = Guid::from_bytes(clsid);
     let id = format!("{d1:08x}{d2:04x}{d3:04x}{:016x}", u64::from_be_bytes(d4));
     file.set_storage_clsid("/", id.parse().ok()?).ok()?;

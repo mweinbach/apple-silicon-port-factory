@@ -141,14 +141,14 @@ impl Entries {
     }
 
     fn storages(&mut self, bytes: &[u8]) -> MsiResult<()> {
-        let file = cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|_| ERROR_INVALID_DATA)?;
+        let file = ms_cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|_| ERROR_INVALID_DATA)?;
         if !matches!(
             file.root_entry().clsid().to_bytes_le(),
             compound::DATABASE | compound::PATCH
         ) {
             return Err(ERROR_INVALID_DATA);
         }
-        for item in file.read_root_storage().filter(cfb::Entry::is_storage) {
+        for item in file.read_root_storage().filter(ms_cfb::Entry::is_storage) {
             // _Storages permits testing for existence only. A NULL field
             // makes MsiRecordReadStream return ERROR_INVALID_DATA and size 0.
             self.insert(item.name(), 0, || Ok(FieldVal::Null))?;
@@ -314,7 +314,7 @@ mod tests {
             },
         );
         let bytes = compound::write::package(&db).unwrap();
-        let mut file = cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
+        let mut file = ms_cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
         file.create_new_stream(compound::encode("cab.1", false).unwrap())
             .unwrap()
             .write_all(&[0xde, 0xad, 0xbe, 0xef])
