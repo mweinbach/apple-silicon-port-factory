@@ -1057,6 +1057,123 @@ priv fn src_width_128_or_256(insn: x86_ir.DecodedInsn, index: u8) -> Option<VecW
     }
 }
 
+@overflow(wrap)
+priv fn avx_wrap_add_u64(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+priv fn lane_hfp_ps(a: Xmm, b: Xmm, op: u8, mxcsr: u32) -> (Xmm, u32) {
+    let (r0, f0) = fp_bin32_mxcsr(op, xmm_get_u32(a, 0u64), xmm_get_u32(a, 1u64), mxcsr)
+    let (r1, f1) = fp_bin32_mxcsr(op, xmm_get_u32(a, 2u64), xmm_get_u32(a, 3u64), mxcsr)
+    let (r2, f2) = fp_bin32_mxcsr(op, xmm_get_u32(b, 0u64), xmm_get_u32(b, 1u64), mxcsr)
+    let (r3, f3) = fp_bin32_mxcsr(op, xmm_get_u32(b, 2u64), xmm_get_u32(b, 3u64), mxcsr)
+    (xmm_pack_u32x4(r0, r1, r2, r3), f0 | f1 | f2 | f3)
+}
+
+priv fn lane_addsub_ps(a: Xmm, b: Xmm, mxcsr: u32) -> (Xmm, u32) {
+    let (r0, f0) = fp_bin32_mxcsr(FP_SUB, xmm_get_u32(a, 0u64), xmm_get_u32(b, 0u64), mxcsr)
+    let (r1, f1) = fp_bin32_mxcsr(FP_ADD, xmm_get_u32(a, 1u64), xmm_get_u32(b, 1u64), mxcsr)
+    let (r2, f2) = fp_bin32_mxcsr(FP_SUB, xmm_get_u32(a, 2u64), xmm_get_u32(b, 2u64), mxcsr)
+    let (r3, f3) = fp_bin32_mxcsr(FP_ADD, xmm_get_u32(a, 3u64), xmm_get_u32(b, 3u64), mxcsr)
+    (xmm_pack_u32x4(r0, r1, r2, r3), f0 | f1 | f2 | f3)
+}
+
+priv fn lane_dp_ps(a: Xmm, b: Xmm, imm: u8, mxcsr: u32) -> (Xmm, u32) {
+    let (p0, f0) = if (imm & 0x10u8) != 0u8 { fp_bin32_mxcsr(FP_MUL, xmm_get_u32(a, 0u64), xmm_get_u32(b, 0u64), mxcsr) } else { (0u32, 0u32) }
+    let (p1, f1) = if (imm & 0x20u8) != 0u8 { fp_bin32_mxcsr(FP_MUL, xmm_get_u32(a, 1u64), xmm_get_u32(b, 1u64), mxcsr) } else { (0u32, 0u32) }
+    let (p2, f2) = if (imm & 0x40u8) != 0u8 { fp_bin32_mxcsr(FP_MUL, xmm_get_u32(a, 2u64), xmm_get_u32(b, 2u64), mxcsr) } else { (0u32, 0u32) }
+    let (p3, f3) = if (imm & 0x80u8) != 0u8 { fp_bin32_mxcsr(FP_MUL, xmm_get_u32(a, 3u64), xmm_get_u32(b, 3u64), mxcsr) } else { (0u32, 0u32) }
+    let (s01, fa) = fp_bin32_mxcsr(FP_ADD, p0, p1, mxcsr)
+    let (s23, fb) = fp_bin32_mxcsr(FP_ADD, p2, p3, mxcsr)
+    let (sum, fc) = fp_bin32_mxcsr(FP_ADD, s01, s23, mxcsr)
+    let out = xmm_pack_u32x4(
+        if (imm & 0x01u8) != 0u8 { sum } else { 0u32 },
+        if (imm & 0x02u8) != 0u8 { sum } else { 0u32 },
+        if (imm & 0x04u8) != 0u8 { sum } else { 0u32 },
+        if (imm & 0x08u8) != 0u8 { sum } else { 0u32 },
+    )
+    (out, f0 | f1 | f2 | f3 | fa | fb | fc)
+}
+
+priv fn exec_vmaskmov_bits(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    elem_bits: u32,
+    next_ip: u64,
+    cfg: AvxConfig,
+) -> AvxStepResult needs { port_guest_mem.GuestMemSys } {
+    if insn.op_count < 3u8 { return .Unimplemented }
+    let .Some((m_idx, w)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+    let mask = read_vec_reg(cpu, m_idx, w)
+    let is_64 = elem_bits == 64u32
+    let lanes: u64 = match (w.is_256(), is_64) {
+        (false, false) => 4u64
+        (true, false) => 8u64
+        (false, true) => 2u64
+        (true, true) => 4u64
+    }
+    let elem_bytes: u64 = if is_64 { 8u64 } else { 4u64 }
+    let op0 = insn.op(0u8)
+    let op2 = insn.op(2u8)
+    if op0.kind == .Reg && op2.kind == .Mem {
+        let .Some((d_idx, dw)) = vec16_info(op0.reg) else { return .Unimplemented }
+        if dw != w { return .Unimplemented }
+        let base = avx_addr(cpu, insn, 2u8, next_ip, cfg)
+        let lo = Xmm.zero()
+        let hi = Xmm.zero()
+        for i in 0u64..lanes {
+            let m_lane = if is_64 {
+                if i < 2u64 { xmm_get_u64(mask.lo_xmm(), i) } else { xmm_get_u64(mask.hi_xmm(), i - 2u64) }
+            } else {
+                let mv = if i < 4u64 { xmm_get_u32(mask.lo_xmm(), i) } else { xmm_get_u32(mask.hi_xmm(), i - 4u64) }
+                mv.to_u64() << 32
+            }
+            if (m_lane & 0x8000_0000_0000_0000u64) != 0u64 {
+                let ea = avx_wrap_add_u64(base, i * elem_bytes)
+                if is_64 {
+                    let v = mem_rd_u64(ea, cfg.tso) catch { f => return .Fault(f) }
+                    if i == 0u64 { lo = Xmm.new(v, lo.hi) }
+                    else if i == 1u64 { lo = Xmm.new(lo.lo, v) }
+                    else if i == 2u64 { hi = Xmm.new(v, hi.hi) }
+                    else { hi = Xmm.new(hi.lo, v) }
+                } else {
+                    let v = mem_rd_u32(ea, cfg.tso) catch { f => return .Fault(f) }
+                    if i < 4u64 { lo = xmm_set_u32(lo, i, v) }
+                    else { hi = xmm_set_u32(hi, i - 4u64, v) }
+                }
+            }
+        }
+        write_vec_vex(mut cpu, d_idx, w, Ymm.from_xmm(lo, hi))
+        return .Handled
+    }
+    if op0.kind == .Mem && op2.kind == .Reg {
+        let .Some((s_idx, sw)) = vec16_info(op2.reg) else { return .Unimplemented }
+        if sw != w { return .Unimplemented }
+        let src = read_vec_reg(cpu, s_idx, w)
+        let base = avx_addr(cpu, insn, 0u8, next_ip, cfg)
+        for i in 0u64..lanes {
+            let m_lane = if is_64 {
+                if i < 2u64 { xmm_get_u64(mask.lo_xmm(), i) } else { xmm_get_u64(mask.hi_xmm(), i - 2u64) }
+            } else {
+                let mv = if i < 4u64 { xmm_get_u32(mask.lo_xmm(), i) } else { xmm_get_u32(mask.hi_xmm(), i - 4u64) }
+                mv.to_u64() << 32
+            }
+            if (m_lane & 0x8000_0000_0000_0000u64) != 0u64 {
+                let ea = avx_wrap_add_u64(base, i * elem_bytes)
+                if is_64 {
+                    let v = if i < 2u64 { xmm_get_u64(src.lo_xmm(), i) } else { xmm_get_u64(src.hi_xmm(), i - 2u64) }
+                    mem_wr_u64(ea, v, cfg.tso) catch { f => return .Fault(f) }
+                } else {
+                    let v = if i < 4u64 { xmm_get_u32(src.lo_xmm(), i) } else { xmm_get_u32(src.hi_xmm(), i - 4u64) }
+                    mem_wr_u32(ea, v, cfg.tso) catch { f => return .Fault(f) }
+                }
+            }
+        }
+        return .Handled
+    }
+    .Unimplemented
+}
+
 priv fn exec_avx_fp(
     mut cpu: x86_cpu.Cpu,
     insn: x86_ir.DecodedInsn,
@@ -2144,6 +2261,137 @@ priv fn exec_avx_fp(
             let .Some(b) = b_opt else { return .Unimplemented }
             let sm = if mn == .Vtestps { 0x8000_0000_8000_0000u64 } else { 0x8000_0000_0000_0000u64 }
             set_test_flags(mut cpu, read_vec_reg(cpu, s1, w), b, sm, sm, w.is_256())
+            .Handled
+        }
+
+        // Horizontal FP, addsub, dot product, and masked FP loads/stores
+        .Vhaddps | .Vhsubps => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let .Some((s1, w1)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+            if w1 != w { return .Unimplemented }
+            let b_opt = read_vec_op(cpu, insn, 2u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let a = read_vec_reg(cpu, s1, w)
+            let op = if mn == .Vhaddps { FP_ADD } else { FP_SUB }
+            let mxcsr = cpu.mxcsr()
+            let (lo, fl) = lane_hfp_ps(a.lo_xmm(), b.lo_xmm(), op, mxcsr)
+            let (hi, fh) = if w.is_256() { lane_hfp_ps(a.hi_xmm(), b.hi_xmm(), op, mxcsr) } else { (Xmm.zero(), 0u32) }
+            or_mxcsr_flags(mut cpu, fl | fh)
+            write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+            .Handled
+        }
+        .Vhaddpd | .Vhsubpd => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let .Some((s1, w1)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+            if w1 != w { return .Unimplemented }
+            let b_opt = read_vec_op(cpu, insn, 2u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let a = read_vec_reg(cpu, s1, w)
+            let op = if mn == .Vhaddpd { FP_ADD } else { FP_SUB }
+            let mxcsr = cpu.mxcsr()
+            let (r0, f0) = fp_bin64_mxcsr(op, a.w0, a.w1, mxcsr)
+            let (r1, f1) = fp_bin64_mxcsr(op, b.w0, b.w1, mxcsr)
+            let flags = f0 | f1
+            let r2: u64 = 0u64
+            let r3: u64 = 0u64
+            if w.is_256() {
+                let (x2, f2) = fp_bin64_mxcsr(op, a.w2, a.w3, mxcsr)
+                let (x3, f3) = fp_bin64_mxcsr(op, b.w2, b.w3, mxcsr)
+                r2 = x2
+                r3 = x3
+                flags |= f2 | f3
+            }
+            or_mxcsr_flags(mut cpu, flags)
+            write_vec_vex(mut cpu, d, w, Ymm.new(r0, r1, r2, r3))
+            .Handled
+        }
+        .Vaddsubps => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let .Some((s1, w1)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+            if w1 != w { return .Unimplemented }
+            let b_opt = read_vec_op(cpu, insn, 2u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let a = read_vec_reg(cpu, s1, w)
+            let mxcsr = cpu.mxcsr()
+            let (lo, fl) = lane_addsub_ps(a.lo_xmm(), b.lo_xmm(), mxcsr)
+            let (hi, fh) = if w.is_256() { lane_addsub_ps(a.hi_xmm(), b.hi_xmm(), mxcsr) } else { (Xmm.zero(), 0u32) }
+            or_mxcsr_flags(mut cpu, fl | fh)
+            write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+            .Handled
+        }
+        .Vaddsubpd => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let .Some((s1, w1)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+            if w1 != w { return .Unimplemented }
+            let b_opt = read_vec_op(cpu, insn, 2u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let a = read_vec_reg(cpu, s1, w)
+            let mxcsr = cpu.mxcsr()
+            let (r0, f0) = fp_bin64_mxcsr(FP_SUB, a.w0, b.w0, mxcsr)
+            let (r1, f1) = fp_bin64_mxcsr(FP_ADD, a.w1, b.w1, mxcsr)
+            let flags = f0 | f1
+            let r2: u64 = 0u64
+            let r3: u64 = 0u64
+            if w.is_256() {
+                let (x2, f2) = fp_bin64_mxcsr(FP_SUB, a.w2, b.w2, mxcsr)
+                let (x3, f3) = fp_bin64_mxcsr(FP_ADD, a.w3, b.w3, mxcsr)
+                r2 = x2
+                r3 = x3
+                flags |= f2 | f3
+            }
+            or_mxcsr_flags(mut cpu, flags)
+            write_vec_vex(mut cpu, d, w, Ymm.new(r0, r1, r2, r3))
+            .Handled
+        }
+        .Vdpps => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let .Some((s1, w1)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+            if w1 != w { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 3u8) else { return .Unimplemented }
+            let b_opt = read_vec_op(cpu, insn, 2u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let a = read_vec_reg(cpu, s1, w)
+            let mxcsr = cpu.mxcsr()
+            let (lo, fl) = lane_dp_ps(a.lo_xmm(), b.lo_xmm(), imm, mxcsr)
+            let (hi, fh) = if w.is_256() { lane_dp_ps(a.hi_xmm(), b.hi_xmm(), imm, mxcsr) } else { (Xmm.zero(), 0u32) }
+            or_mxcsr_flags(mut cpu, fl | fh)
+            write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+            .Handled
+        }
+        .Vdppd => {
+            let .Some(d) = reg_xmm_op(insn, 0u8) else { return .Unimplemented }
+            let .Some(s1) = reg_xmm_op(insn, 1u8) else { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 3u8) else { return .Unimplemented }
+            let b_opt = read_vec_op(cpu, insn, 2u8, .W128, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = b_opt else { return .Unimplemented }
+            let a = read_xmm(cpu, s1)
+            let mxcsr = cpu.mxcsr()
+            let (p0, f0) = if (imm & 0x10u8) != 0u8 { fp_bin64_mxcsr(FP_MUL, a.lo, b.w0, mxcsr) } else { (0u64, 0u32) }
+            let (p1, f1) = if (imm & 0x20u8) != 0u8 { fp_bin64_mxcsr(FP_MUL, a.hi, b.w1, mxcsr) } else { (0u64, 0u32) }
+            let (sum, fs) = fp_bin64_mxcsr(FP_ADD, p0, p1, mxcsr)
+            or_mxcsr_flags(mut cpu, f0 | f1 | fs)
+            write_xmm_vex(
+                mut cpu, d,
+                Xmm.new(
+                    if (imm & 0x01u8) != 0u8 { sum } else { 0u64 },
+                    if (imm & 0x02u8) != 0u8 { sum } else { 0u64 },
+                ),
+            )
+            .Handled
+        }
+        .Vmaskmovps => exec_vmaskmov_bits(mut cpu, insn, 32u32, next_ip, cfg)
+        .Vmaskmovpd => exec_vmaskmov_bits(mut cpu, insn, 64u32, next_ip, cfg)
+        .Vmaskmovdqu => {
+            let .Some(s_idx) = reg_xmm_op(insn, 0u8) else { return .Unimplemented }
+            let .Some(m_idx) = reg_xmm_op(insn, 1u8) else { return .Unimplemented }
+            let src = read_xmm(cpu, s_idx)
+            let mask = read_xmm(cpu, m_idx)
+            let base = cpu.gpr[x86_cpu.GPR_RDI]
+            for i in 0u64..16u64 {
+                if (xmm_get_u8(mask, i) & 0x80u8) != 0u8 {
+                    mem_wr_u8(avx_wrap_add_u64(base, i), xmm_get_u8(src, i), cfg.tso) catch { f => return .Fault(f) }
+                }
+            }
             .Handled
         }
 

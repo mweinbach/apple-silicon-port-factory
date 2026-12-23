@@ -918,6 +918,49 @@ priv fn exec_avx_int(
             write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
             .Handled
         }
+        .Vphaddsw | .Vphsubsw => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let .Some((s1, w1)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+            if w1 != w { return .Unimplemented }
+            let s2_opt = read_vec_op(cpu, insn, 2u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = s2_opt else { return .Unimplemented }
+            let a = read_vec_reg(cpu, s1, w)
+            let dir: i32 = if mn == .Vphsubsw { -1i32 } else { 1i32 }
+            let lo = lane_phop_sw(a.lo_xmm(), b.lo_xmm(), dir)
+            let hi = if w.is_256() { lane_phop_sw(a.hi_xmm(), b.hi_xmm(), dir) } else { Xmm.zero() }
+            write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+            .Handled
+        }
+        .Vphminposuw => {
+            let .Some(d) = reg_xmm_op(insn, 0u8) else { return .Unimplemented }
+            let s_opt = read_vec_op(cpu, insn, 1u8, .W128, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(sv) = s_opt else { return .Unimplemented }
+            let lane = sv.lo_xmm()
+            let best_val: u16 = xmm_get_u16(lane, 0u64)
+            let best_idx: u64 = 0u64
+            for i in 1u64..8u64 {
+                let v = xmm_get_u16(lane, i)
+                if v < best_val {
+                    best_val = v
+                    best_idx = i
+                }
+            }
+            write_xmm_vex(mut cpu, d, Xmm.new(best_val.to_u64() | (best_idx << 16), 0u64))
+            .Handled
+        }
+        .Vmpsadbw => {
+            let .Some((d, w)) = reg_vec_op(insn, 0u8) else { return .Unimplemented }
+            let .Some((s1, w1)) = reg_vec_op(insn, 1u8) else { return .Unimplemented }
+            if w1 != w { return .Unimplemented }
+            let .Some(imm) = read_imm8(insn, 3u8) else { return .Unimplemented }
+            let s2_opt = read_vec_op(cpu, insn, 2u8, w, false, next_ip, cfg) catch { f => return .Fault(f) }
+            let .Some(b) = s2_opt else { return .Unimplemented }
+            let a = read_vec_reg(cpu, s1, w)
+            let lo = lane_mpsadbw(a.lo_xmm(), b.lo_xmm(), imm & 0x07u8)
+            let hi = if w.is_256() { lane_mpsadbw(a.hi_xmm(), b.hi_xmm(), (imm >> 3) & 0x07u8) } else { Xmm.zero() }
+            write_vec_vex(mut cpu, d, w, Ymm.from_xmm(lo, hi))
+            .Handled
+        }
         .Vpand => exec_vbitwise(mut cpu, insn, 0u8, next_ip, cfg)
         .Vpandn => exec_vbitwise(mut cpu, insn, 1u8, next_ip, cfg)
         .Vpor => exec_vbitwise(mut cpu, insn, 2u8, next_ip, cfg)
@@ -1064,7 +1107,9 @@ priv fn exec_avx_int(
             .Handled
         }
 
-        // Integer gathers (VSIB)
+        // Masked integer loads/stores and integer gathers (VSIB)
+        .Vpmaskmovd => exec_vmaskmov_bits(mut cpu, insn, 32u32, next_ip, cfg)
+        .Vpmaskmovq => exec_vmaskmov_bits(mut cpu, insn, 64u32, next_ip, cfg)
         .Vpgatherdd => exec_gather(mut cpu, insn, 32u32, 32u32, cfg)
         .Vpgatherdq => exec_gather(mut cpu, insn, 64u32, 32u32, cfg)
         .Vpgatherqd => exec_gather(mut cpu, insn, 32u32, 64u32, cfg)
@@ -1216,4 +1261,33 @@ priv fn lane_phop(a: Xmm, b: Xmm, is_d: bool, is_sub: bool) -> Xmm {
     let r2 = if is_sub { b0 - b1 } else { b0 + b1 }
     let r3 = if is_sub { b2 - b3 } else { b2 + b3 }
     Xmm.new(r0.to_u64() | (r1.to_u64() << 32), r2.to_u64() | (r3.to_u64() << 32))
+}
+
+priv fn lane_phop_sw(a: Xmm, b: Xmm, dir: i32) -> Xmm {
+    let out = Xmm.zero()
+    for i in 0u64..4u64 {
+        let x = sxt16(xmm_get_u16(a, i * 2u64))
+        let y = sxt16(xmm_get_u16(a, i * 2u64 + 1u64))
+        out = xmm_set_u16(out, i, sat_i16(if dir < 0i32 { x - y } else { x + y }))
+        let u = sxt16(xmm_get_u16(b, i * 2u64))
+        let v = sxt16(xmm_get_u16(b, i * 2u64 + 1u64))
+        out = xmm_set_u16(out, i + 4u64, sat_i16(if dir < 0i32 { u - v } else { u + v }))
+    }
+    out
+}
+
+priv fn lane_mpsadbw(a: Xmm, b: Xmm, sel: u8) -> Xmm {
+    let s2_off = (sel & 3u8).to_u64() * 4u64
+    let s1_off = ((sel >> 2) & 1u8).to_u64() * 4u64
+    let out = Xmm.zero()
+    for i in 0u64..8u64 {
+        let acc: u16 = 0u16
+        for k in 0u64..4u64 {
+            let av = xmm_get_u8(a, s1_off + i + k)
+            let bv = xmm_get_u8(b, s2_off + k)
+            acc += (if av >= bv { av - bv } else { bv - av }).to_u16()
+        }
+        out = xmm_set_u16(out, i, acc)
+    }
+    out
 }

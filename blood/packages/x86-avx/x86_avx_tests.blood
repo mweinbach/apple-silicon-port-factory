@@ -1235,3 +1235,102 @@ test "avx2 shuffles packs variable qword shifts scalar converts and aes appendix
         free_page(base, len)?
     }
 }
+
+test "avx horizontal dot-product masked-mov phaddsw phminposuw and mpsadbw" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_page()?
+        let cpu = x86_cpu.Cpu.new()
+        let a_lo = xmm_pack_u32x4(f32b(1.0f32), f32b(2.0f32), f32b(3.0f32), f32b(4.0f32))
+        let b_lo = xmm_pack_u32x4(f32b(5.0f32), f32b(6.0f32), f32b(7.0f32), f32b(8.0f32))
+        write_ymm(mut cpu, 1u8, Ymm.from_xmm(a_lo, b_lo))
+        write_ymm(mut cpu, 2u8, Ymm.from_xmm(b_lo, a_lo))
+
+        // vdpps 256-bit (mask 0x75: lanes 0,1,2 -> 1*5+2*6+3*7 = 38, write lanes 0 and 2).
+        assert step_avx(mut cpu, mk4(.Vdpps, r(.YMM0), r(.YMM1), r(.YMM2), x86_ir.Operand.imm(0x75u64, 8u16))) == .Handled
+        let exp_dp = xmm_pack_u32x4(f32b(38.0f32), 0u32, f32b(38.0f32), 0u32)
+        assert read_ymm(cpu, 0u8) == Ymm.from_xmm(exp_dp, exp_dp)
+
+        // vdppd 128-bit zeros upper YMM lane.
+        write_ymm(mut cpu, 1u8, Ymm.new(f64b(2.0f64), f64b(3.0f64), 9u64, 9u64))
+        write_ymm(mut cpu, 2u8, Ymm.new(f64b(4.0f64), f64b(5.0f64), 9u64, 9u64))
+        assert step_avx(mut cpu, mk4(.Vdppd, r(.XMM0), r(.XMM1), r(.XMM2), x86_ir.Operand.imm(0x32u64, 8u16))) == .Handled
+        assert read_ymm(cpu, 0u8) == Ymm.new(0u64, f64b(23.0f64), 0u64, 0u64)
+
+        // vhaddps / vhsubps / vaddsubps
+        write_ymm(mut cpu, 1u8, Ymm.from_xmm(a_lo, a_lo))
+        write_ymm(mut cpu, 2u8, Ymm.from_xmm(b_lo, b_lo))
+        assert step_avx(mut cpu, mk3(.Vhaddps, r(.XMM0), r(.XMM1), r(.XMM2))) == .Handled
+        assert read_ymm(cpu, 0u8) == Ymm.from_lo(xmm_pack_u32x4(f32b(3.0f32), f32b(7.0f32), f32b(11.0f32), f32b(15.0f32)))
+        assert step_avx(mut cpu, mk3(.Vhsubps, r(.XMM0), r(.XMM1), r(.XMM2))) == .Handled
+        assert read_ymm(cpu, 0u8) == Ymm.from_lo(xmm_pack_u32x4(f32b(-1.0f32), f32b(-1.0f32), f32b(-1.0f32), f32b(-1.0f32)))
+        assert step_avx(mut cpu, mk3(.Vaddsubps, r(.XMM0), r(.XMM1), r(.XMM2))) == .Handled
+        assert read_ymm(cpu, 0u8) == Ymm.from_lo(xmm_pack_u32x4(f32b(-4.0f32), f32b(8.0f32), f32b(-4.0f32), f32b(12.0f32)))
+
+        // vhaddpd / vaddsubpd
+        write_ymm(mut cpu, 1u8, Ymm.new(f64b(1.0f64), f64b(4.0f64), 0u64, 0u64))
+        write_ymm(mut cpu, 2u8, Ymm.new(f64b(2.0f64), f64b(5.0f64), 0u64, 0u64))
+        assert step_avx(mut cpu, mk3(.Vhaddpd, r(.XMM0), r(.XMM1), r(.XMM2))) == .Handled
+        assert read_ymm(cpu, 0u8) == Ymm.new(f64b(5.0f64), f64b(7.0f64), 0u64, 0u64)
+        assert step_avx(mut cpu, mk3(.Vaddsubpd, r(.XMM0), r(.XMM1), r(.XMM2))) == .Handled
+        assert read_ymm(cpu, 0u8) == Ymm.new(f64b(-1.0f64), f64b(9.0f64), 0u64, 0u64)
+
+        // vmaskmovps load suppresses fault on masked-off null lane (all-zero mask) and loads active lanes.
+        cpu.write_gpr(.RDI, 0u64)
+        write_ymm(mut cpu, 3u8, Ymm.zero())
+        write_ymm(mut cpu, 0u8, Ymm.new(1u64, 2u64, 3u64, 4u64))
+        assert step_avx(mut cpu, mk3(.Vmaskmovps, r(.XMM0), r(.XMM3), mb(.RDI, 16u8))) == .Handled
+        assert read_ymm(cpu, 0u8) == Ymm.zero()
+
+        cpu.write_gpr(.RDI, base + 128u64)
+        port_guest_mem.wr_u32(base + 128u64, 0xAAAA_BBBBu32)?
+        port_guest_mem.wr_u32(base + 132u64, 0xCCCC_DDDDu32)?
+        port_guest_mem.wr_u32(base + 136u64, 0x1111_2222u32)?
+        port_guest_mem.wr_u32(base + 140u64, 0x3333_4444u32)?
+        write_ymm(mut cpu, 3u8, Ymm.from_lo(xmm_pack_u32x4(0x8000_0000u32, 0u32, 0xFFFF_FFFFu32, 0x7FFF_FFFFu32)))
+        assert step_avx(mut cpu, mk3(.Vpmaskmovd, r(.XMM0), r(.XMM3), mb(.RDI, 16u8))) == .Handled
+        assert read_ymm(cpu, 0u8) == Ymm.from_lo(xmm_pack_u32x4(0xAAAA_BBBBu32, 0u32, 0x1111_2222u32, 0u32))
+
+        // vpmaskmovq store writes only lane 1.
+        port_guest_mem.wr_u64(base + 160u64, 0xDEADu64)?
+        port_guest_mem.wr_u64(base + 168u64, 0xBEEFu64)?
+        cpu.write_gpr(.RDI, base + 160u64)
+        write_ymm(mut cpu, 3u8, Ymm.new(0u64, 0x8000_0000_0000_0000u64, 0u64, 0u64))
+        write_ymm(mut cpu, 4u8, Ymm.new(0x1111u64, 0x2222u64, 0u64, 0u64))
+        assert step_avx(mut cpu, mk3(.Vpmaskmovq, mb(.RDI, 16u8), r(.XMM3), r(.XMM4))) == .Handled
+        assert port_guest_mem.rd_u64(base + 160u64)? == 0xDEADu64
+        assert port_guest_mem.rd_u64(base + 168u64)? == 0x2222u64
+
+        // vmaskmovdqu writes only bytes where mask bit 7 is set.
+        port_guest_mem.wr_u64(base + 192u64, 0u64)?
+        port_guest_mem.wr_u64(base + 200u64, 0u64)?
+        cpu.write_gpr(.RDI, base + 192u64)
+        write_ymm(mut cpu, 4u8, Ymm.new(0x00AA_00BB_00CC_00DDu64, 0xEE00_0000_0000_0000u64, 0u64, 0u64))
+        write_ymm(mut cpu, 3u8, Ymm.new(0x0080_0000_0080_0080u64, 0x8000_0000_0000_0000u64, 0u64, 0u64))
+        assert step_avx(mut cpu, mk2(.Vmaskmovdqu, r(.XMM4), r(.XMM3))) == .Handled
+        assert port_guest_mem.rd_u8(base + 192u64)? == 0xDDu8
+        assert port_guest_mem.rd_u8(base + 194u64)? == 0xCCu8
+        assert port_guest_mem.rd_u8(base + 196u64)? == 0x00u8
+        assert port_guest_mem.rd_u8(base + 198u64)? == 0xAAu8
+        assert port_guest_mem.rd_u8(base + 207u64)? == 0xEEu8
+
+        // vphaddsw saturates 30000 + 30000 -> 32767; vphminposuw picks lowest index on tie.
+        write_ymm(mut cpu, 1u8, Ymm.new(0x7530_7530u64, 0u64, 0u64, 0u64))
+        write_ymm(mut cpu, 2u8, Ymm.new(0x8AD0_8AD0u64, 0u64, 0u64, 0u64))
+        assert step_avx(mut cpu, mk3(.Vphaddsw, r(.XMM0), r(.XMM1), r(.XMM2))) == .Handled
+        assert (read_ymm(cpu, 0u8).w0 & 0xFFFFu64) == 0x7FFFu64
+        assert (read_ymm(cpu, 0u8).w1 & 0xFFFFu64) == 0x8000u64
+
+        write_ymm(mut cpu, 1u8, Ymm.new(0x0005_0010_0005_0020u64, 0xFFFF_FFFF_FFFF_FFFFu64, 1u64, 1u64))
+        assert step_avx(mut cpu, mk2(.Vphminposuw, r(.XMM0), r(.XMM1))) == .Handled
+        assert read_ymm(cpu, 0u8) == Ymm.new(0x0001_0005u64, 0u64, 0u64, 0u64)
+
+        // vmpsadbw 128-bit identity (all-zero difference at offset 0).
+        write_ymm(mut cpu, 1u8, Ymm.new(0x0403_0201_0403_0201u64, 0x0403_0201_0403_0201u64, 0u64, 0u64))
+        write_ymm(mut cpu, 2u8, Ymm.new(0x0000_0000_0403_0201u64, 0u64, 0u64, 0u64))
+        assert step_avx(mut cpu, mk4(.Vmpsadbw, r(.XMM0), r(.XMM1), r(.XMM2), x86_ir.Operand.imm(0u64, 8u16))) == .Handled
+        assert (read_ymm(cpu, 0u8).w0 & 0xFFFFu64) == 0u64
+        assert ((read_ymm(cpu, 0u8).w1) & 0xFFFFu64) == 0u64
+
+        free_page(base, len)?
+    }
+}
