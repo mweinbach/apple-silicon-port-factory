@@ -1,0 +1,2192 @@
+/// Repository-root auto-discovery and command handlers for `port-factory`.
+///
+/// All filesystem and environment access is injected via `needs { std.sys.Fs, std.sys.Env }`
+/// and outputs are returned in `CliOutput` so every command can be tested directly
+/// against `std.sys.MemFs` or `std.sys.SystemFs` without spawning subprocesses.
+namespace port_factory
+
+priv const MAX_ANCESTOR_DEPTH: u64 = 128
+
+priv struct CmdError {
+    code: i32
+    message: str
+}
+
+priv fn usage_error(message: str) -> CmdError {
+    CmdError { code: factory_json.exit_codes.USAGE_ERROR, message: message.clone() }
+}
+
+priv fn runtime_error(message: str) -> CmdError {
+    CmdError { code: factory_json.exit_codes.RUNTIME_ERROR, message: message.clone() }
+}
+
+priv fn verify_error(message: str) -> CmdError {
+    CmdError { code: factory_json.exit_codes.VERIFICATION_FAILED, message: message.clone() }
+}
+
+priv fn map_catalog(e: factory_catalogs.CatalogError) -> CmdError {
+    runtime_error(e.message)
+}
+
+priv fn map_doctor(e: factory_doctor.DoctorError) -> CmdError {
+    match e {
+        .FixBlocked { reason } => verify_error("fix blocked: $reason")
+        _ => runtime_error(e.to_string())
+    }
+}
+
+priv fn map_json(e: factory_json.JsonError) -> CmdError {
+    runtime_error("JSON error: ${e.format()}")
+}
+
+priv fn is_canonical_repo_root(dir: str) -> bool needs { std.sys.Fs } {
+    if !port_manifest.is_regular_file(std.path.join(dir, "db/win32_apis.tsv")) {
+        return false
+    }
+    port_manifest.is_regular_file(std.path.join(dir, "Cargo.toml"))
+        || port_manifest.is_regular_file(std.path.join(dir, "blood/workspace.blood"))
+}
+
+priv fn is_explicit_repo_root(dir: str) -> bool needs { std.sys.Fs } {
+    is_canonical_repo_root(dir)
+        || port_manifest.is_directory(std.path.join(dir, "crates/win32-rt"))
+        || port_manifest.is_directory(std.path.join(dir, "db"))
+}
+
+/// Resolve the repository root from explicit `--repo` or by walking ancestors
+/// from the current working directory looking for `db/win32_apis.tsv` alongside
+/// `Cargo.toml` or `blood/workspace.blood`.
+priv fn find_repo_root(explicit: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    if explicit is .Some(raw) {
+        if raw.is_empty() || !port_manifest.is_directory(raw) {
+            fail usage_error("invalid --repo '$raw': directory does not exist")
+        }
+        if !is_explicit_repo_root(raw) {
+            fail usage_error("invalid --repo '$raw': expected db/win32_apis.tsv, db/, or crates/win32-rt")
+        }
+        return .Some(raw.clone())
+    }
+    let start: str = match (try std.sys.Fs.resolve(".")) {
+        .Ok(p) => p
+        .Err(_) => std.sys.Env.var("PWD") ?? "."
+    }
+    let cur = start
+    for _ in 0..MAX_ANCESTOR_DEPTH {
+        if is_canonical_repo_root(cur) {
+            return .Some(cur)
+        }
+        let .Some(parent_v) = std.path.parent_view(cur) else { break }
+        if parent_v.is_empty() || parent_v == cur { break }
+        cur = parent_v.to_owned()
+    }
+    .None
+}
+
+priv fn require_repo_root(explicit: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    if find_repo_root(explicit)? is .Some(root) {
+        return root
+    }
+    fail usage_error("could not locate repository root (expected db/win32_apis.tsv and Cargo.toml or blood/workspace.blood); pass --repo <path>")
+}
+
+/// Parse and dispatch raw CLI arguments (excluding argv[0]), returning a
+/// complete `CliOutput` with canonical exit code, stdout, and stderr.
+pub fn run_args(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Env } {
+    let parsed = match (try parse_args(args)) {
+        .Ok(p) => p
+        .Err(e) => {
+            let err_opts = GlobalOptions { json: e.json, pretty: e.pretty, repo: .None }
+            if e.json {
+                return cli_error(e.command, factory_json.exit_codes.USAGE_ERROR, e.message, err_opts)
+            }
+            if e.message.starts_with("missing subcommand") {
+                return CliOutput.text(
+                    factory_json.exit_codes.USAGE_ERROR,
+                    "",
+                    "Error: ${e.message}\n\n${format_help(.None)}",
+                )
+            }
+            return cli_error(e.command, factory_json.exit_codes.USAGE_ERROR, e.message, err_opts)
+        }
+    }
+    run_parsed(parsed)
+}
+
+/// Dispatch an already-parsed CLI invocation.
+pub fn run_parsed(parsed: ParsedCli) -> CliOutput needs { std.sys.Fs, std.sys.Env } {
+    let opts = parsed.opts
+    match parsed.command {
+        .Help { topic } => {
+            let text = format_help(topic)
+            if opts.json {
+                let data = factory_json.JsonObj.with_capacity(2)
+                data.opt_str("topic", topic)
+                data.str("help", text)
+                CliOutput.from_envelope(factory_json.JsonEnvelope.ok("help", data.build()), opts.pretty)
+            } else {
+                CliOutput.ok_text(text)
+            }
+        }
+        .Version => {
+            let line = "port-factory $CLI_VERSION (blood)"
+            if opts.json {
+                let data = factory_json.JsonObj.with_capacity(3)
+                data.str("name", "port-factory")
+                data.str("version", CLI_VERSION)
+                data.str("implementation", "blood")
+                CliOutput.from_envelope(factory_json.JsonEnvelope.ok("version", data.build()), opts.pretty)
+            } else {
+                CliOutput.ok_text("$line\n")
+            }
+        }
+        .DeferredWave5 { command } => {
+            let msg = deferred_wave5_message(command)
+            cli_error(command, factory_json.exit_codes.USAGE_ERROR, msg, opts)
+        }
+        .Doctor { fix } => finish_cmd("doctor", opts, try cmd_doctor(opts, fix))
+        .Win32Sync { check, tsv_path } => finish_cmd("win32-sync", opts, try cmd_win32_sync(opts, check, tsv_path))
+        .Win32Audit { paths } => finish_cmd("win32-audit", opts, try cmd_win32_audit(opts, paths))
+        .StubSync { check, tsv_path } => finish_cmd("stub-sync", opts, try cmd_stub_sync(opts, check, tsv_path))
+        .StubBacklog { write, check, out_path } => finish_cmd("stub-backlog", opts, try cmd_stub_backlog(opts, write, check, out_path))
+        .OpsDb { sync, check, stats, tsv_path } => finish_cmd("ops-db", opts, try cmd_ops_db(opts, sync, check, stats, tsv_path))
+        .Stats { search } => finish_cmd("stats", opts, try cmd_stats(opts, search))
+        .Compatibility { app_id, store, target } => finish_cmd("compatibility", opts, try cmd_compatibility(opts, app_id, store, target))
+        .AuditGame { path, exe } => finish_cmd("audit-game", opts, try cmd_audit_game(opts, path, exe))
+        .AnticheatAudit { paths } => finish_cmd("anticheat-audit", opts, try cmd_anticheat_audit(opts, paths))
+        .DotnetAudit { paths, strip_r2r } => finish_cmd("dotnet-audit", opts, try cmd_dotnet_audit(opts, paths, strip_r2r))
+        .ReportDiff { old_path, new_path } => finish_cmd("report-diff", opts, try cmd_report_diff(opts, old_path, new_path))
+        .Knobs { filter } => finish_cmd("knobs", opts, try cmd_knobs(opts, filter))
+        .Status => finish_cmd("status", opts, try cmd_status(opts))
+    }
+}
+
+priv fn finish_cmd(
+    command: str,
+    opts: GlobalOptions,
+    move res: Result<CliOutput, CmdError>,
+) -> CliOutput {
+    match res {
+        .Ok(out) => out
+        .Err(e) => cli_error(command, e.code, e.message, opts)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared formatting & JSON helpers
+// ---------------------------------------------------------------------------
+
+priv fn append_object_fields(
+    base: factory_json.JsonValue,
+    move extra: Vec<factory_json.JsonMember>,
+) -> factory_json.JsonValue {
+    let entries: Vec<factory_json.JsonMember> = match base {
+        .Object { entries: existing } => {
+            let out: Vec<factory_json.JsonMember> = Vec.with_capacity(existing.len() + extra.len())
+            for m in existing {
+                out.push(m.clone())
+            }
+            out
+        }
+        _ => Vec.with_capacity(extra.len())
+    }
+    for m in extra {
+        entries.push(m.clone())
+    }
+    .Object { entries }
+}
+
+priv fn member(key: str, move value: factory_json.JsonValue) -> factory_json.JsonMember {
+    factory_json.JsonMember { key: key.clone(), value }
+}
+
+priv fn path_exists_any(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn base_file_name(path: str) -> str {
+    match std.path.file_name_view(path) {
+        .Some(v) => v.to_owned()
+        .None => path.clone()
+    }
+}
+
+priv fn split_pkg_target(path: str) -> (str, Option<str>) needs { std.sys.Fs } {
+    if port_manifest.is_directory(path) {
+        return (path.clone(), .None)
+    }
+    let name = base_file_name(path)
+    match std.path.parent_view(path) {
+        .Some(p) if !p.is_empty() => (p.to_owned(), .Some(name))
+        _ => (".", .Some(name))
+    }
+}
+
+priv struct ParityCheck {
+    status_tag: str
+    drifted: bool
+    summary: str
+    disk_lines: Option<u64>
+    expected_lines: u64
+    added_lines: u64
+    removed_lines: u64
+    first_diff_line: u64
+    sample_diffs: Vec<str>
+}
+
+priv fn check_text_parity(path: str, expected: str, label: str) -> ParityCheck needs { std.sys.Fs } fails { CmdError } {
+    let expected_lines = factory_doctor.count_lines(expected)
+    let disk = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                return ParityCheck {
+                    status_tag: "missing"
+                    drifted: true
+                    summary: "$label is missing at $path (expected $expected_lines lines)"
+                    disk_lines: .None
+                    expected_lines
+                    added_lines: expected_lines
+                    removed_lines: 0
+                    first_diff_line: 1
+                    sample_diffs: []
+                }
+            }
+            fail runtime_error("reading $path: ${factory_doctor.io_kind_str(kind)}")
+        }
+        std.Malformed { .. } => fail runtime_error("reading $path: invalid UTF-8")
+    }
+    if disk == expected {
+        return ParityCheck {
+            status_tag: "in_sync"
+            drifted: false
+            summary: "$label is in sync at $path ($expected_lines lines)"
+            disk_lines: .Some(expected_lines)
+            expected_lines
+            added_lines: 0
+            removed_lines: 0
+            first_diff_line: 0
+            sample_diffs: []
+        }
+    }
+    match factory_doctor.doctor.compute_tsv_diff(disk, expected) {
+        .Drifted { disk_lines, expected_lines: exp_l, added_lines, removed_lines, first_diff_line, sample_diffs } => {
+            ParityCheck {
+                status_tag: "drifted"
+                drifted: true
+                summary: "$label drifted at $path (disk=$disk_lines lines, expected=$exp_l lines, +$added_lines/-$removed_lines, first diff line $first_diff_line)"
+                disk_lines: .Some(disk_lines)
+                expected_lines: exp_l
+                added_lines
+                removed_lines
+                first_diff_line
+                sample_diffs
+            }
+        }
+        _ => {
+            let disk_lines = factory_doctor.count_lines(disk)
+            ParityCheck {
+                status_tag: "drifted"
+                drifted: true
+                summary: "$label drifted at $path (disk=$disk_lines lines, expected=$expected_lines lines)"
+                disk_lines: .Some(disk_lines)
+                expected_lines
+                added_lines: 0
+                removed_lines: 0
+                first_diff_line: 1
+                sample_diffs: []
+            }
+        }
+    }
+}
+
+priv fn push_parity_json(mut o: factory_json.JsonObj, p: ParityCheck) {
+    o.str("status", p.status_tag)
+    o.bool("drifted", p.drifted)
+    o.opt_str("summary", .Some(p.summary.clone()))
+    o.u64("expected_lines", p.expected_lines)
+    match p.disk_lines {
+        .Some(n) => o.u64("disk_lines", n)
+        .None => o.null("disk_lines")
+    }
+    if p.status_tag == "drifted" {
+        o.u64("added_lines", p.added_lines)
+        o.u64("removed_lines", p.removed_lines)
+        o.u64("first_diff_line", p.first_diff_line)
+        o.str_array("sample_diffs", p.sample_diffs)
+    }
+}
+
+priv fn collect_pe_files_checked(paths: [str], require_non_empty: bool) -> Vec<str> needs { std.sys.Fs } fails { CmdError } {
+    for p in paths {
+        if !path_exists_any(p) {
+            fail usage_error("path not found: $p")
+        }
+    }
+    let out: Vec<str> = []
+    let pe_opts = port_manifest.plugins.PeDiscoveryOptions {}
+    for p in paths {
+        let found = try {
+            port_manifest.plugins.collect_x64_pe_files(p, pe_opts)?
+        } catch {
+            e => fail runtime_error("scanning $p: ${factory_doctor.io_kind_str(e.kind)}")
+        }
+        for f in found {
+            out.push(f.clone())
+        }
+    }
+    out.sort()
+    factory_doctor.dedup_sorted_strs(mut out)
+    if require_non_empty && out.is_empty() {
+        fail usage_error("no valid x86-64 PE32+ binaries (.exe/.dll/.pyd/.node/.ocx) found")
+    }
+    out
+}
+
+priv fn contains_ci(haystack: str, needle_lower: str) -> bool {
+    port_manifest.to_ascii_lower(haystack).contains(needle_lower)
+}
+
+// ---------------------------------------------------------------------------
+// 1. doctor [--fix]
+// ---------------------------------------------------------------------------
+
+priv fn doctor_check_to_json(c: factory_doctor.doctor.DoctorCheck) -> factory_json.JsonValue {
+    let o = factory_json.JsonObj.with_capacity(14)
+    o.str("name", c.name)
+    o.str("label", c.label)
+    o.bool("ok", c.ok)
+    o.bool("blocking", c.blocking)
+    o.str("detail", c.detail)
+    o.str("message", c.message)
+    o.str("fix_cmd", c.fix_cmd)
+    o.opt_str("path", c.fix_path)
+    match c.status {
+        .Ok => {
+            o.str("status", "ok")
+            o.bool("drifted", false)
+        }
+        .Fixed => {
+            o.str("status", "fixed")
+            o.bool("drifted", false)
+        }
+        .Missing { expected_lines } => {
+            o.str("status", "missing")
+            o.bool("drifted", true)
+            o.u64("expected_lines", expected_lines)
+        }
+        .Drifted { disk_lines, expected_lines, added_lines, removed_lines, first_diff_line, sample_diffs } => {
+            o.str("status", "drifted")
+            o.bool("drifted", true)
+            o.u64("disk_lines", disk_lines)
+            o.u64("expected_lines", expected_lines)
+            o.u64("added_lines", added_lines)
+            o.u64("removed_lines", removed_lines)
+            o.u64("first_diff_line", first_diff_line)
+            o.str_array("sample_diffs", sample_diffs)
+        }
+        .Failed => {
+            o.str("status", "failed")
+            o.bool("drifted", false)
+        }
+        .Skipped { reason } => {
+            o.str("status", "skipped")
+            o.bool("drifted", false)
+            o.str("reason", reason)
+        }
+    }
+    o.build()
+}
+
+priv fn mark_fixed_checks(mut report: factory_doctor.doctor.DoctorReport, written: [str]) {
+    let set: Set<str> = Set.new()
+    for p in written {
+        let _ = set.insert(p.clone())
+    }
+    for i in 0..report.checks.len() {
+        let hit = if report.checks[i].fix_path is .Some(p) { set.contains(p) } else { false }
+        if hit {
+            let p_str = report.checks[i].fix_path.clone() ?? report.checks[i].name.clone()
+            let lines: u64 = match report.checks[i].expected_bytes {
+                .Some(b) => {
+                    match (try std.text.from_utf8_slice(b)) {
+                        .Ok(s) => factory_doctor.count_lines(s)
+                        .Err(_) => 0
+                    }
+                }
+                .None => 0
+            }
+            report.checks[i].ok = true
+            report.checks[i].status = .Fixed
+            report.checks[i].message = "$p_str ($lines lines updated)"
+            report.checks[i].expected_bytes = .None
+        }
+    }
+}
+
+priv fn cmd_doctor(opts: GlobalOptions, fix: bool) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let root = require_repo_root(opts.repo)?
+    let report = try {
+        factory_doctor.doctor.check_workspace_catalogs(root)?
+    } catch {
+        e => fail map_doctor(e)
+    }
+
+    let fixed_paths: Vec<str> = []
+    let fix_error: Option<str> = .None
+    if fix {
+        match (try factory_doctor.doctor.apply_fixes(report)) {
+            .Ok(written) => {
+                mark_fixed_checks(mut report, written)
+                fixed_paths = move written
+            }
+            .Err(e) => {
+                fix_error = .Some(e.to_string())
+            }
+        }
+    }
+
+    let clean_err: Option<str> = match (try report.ensure_clean()) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.to_string())
+    }
+    let err_msg: Option<str> = match fix_error {
+        .Some(msg) => .Some(msg)
+        .None => clean_err
+    }
+    let code: i32 = if err_msg.is_some() {
+        factory_json.exit_codes.VERIFICATION_FAILED
+    } else {
+        factory_json.exit_codes.OK
+    }
+
+    if opts.json {
+        let drifted_count: u64 = 0
+        let checks_json: Vec<factory_json.JsonValue> = Vec.with_capacity(report.checks.len())
+        for c in report.checks {
+            if c.status.is_drift() { drifted_count += 1 }
+            checks_json.push(doctor_check_to_json(c))
+        }
+        let data = factory_json.JsonObj.with_capacity(12)
+        data.str("mode", if fix { "fix" } else { "check" })
+        data.str("repo_root", root)
+        data.bool("db_clean", code == factory_json.exit_codes.OK)
+        data.u64("passed_count", report.passed_count())
+        data.u64("failed_count", report.failed_count())
+        data.u64("skipped_count", report.skipped_count())
+        data.u64("drifted_count", drifted_count)
+        data.bool("has_drift", report.has_drift())
+        data.bool("has_blocking_errors", report.has_blocking_errors())
+        data.str_array("fixed_paths", fixed_paths)
+        data.str_array("catalog_errors", report.catalog_errors)
+        data.val("checks", .Array { items: checks_json })
+        let env = factory_json.JsonEnvelope.with_status("doctor", code, data.build(), err_msg)
+        return CliOutput.from_envelope(env, opts.pretty)
+    }
+
+    let b = std.text.Builder.with_capacity(1024)
+    let mode_label = if fix { "fix mode" } else { "drift check" }
+    b.push_line("=== Port Factory Doctor ($mode_label) ===")
+    b.push_str(report.format_summary())
+    if !fixed_paths.is_empty() {
+        b.push_str("Updated ")
+        b.push_u64(fixed_paths.len())
+        b.push_line(" file(s).")
+    }
+    let stderr = match err_msg {
+        .Some(msg) => "Error: $msg\n"
+        .None => ""
+    }
+    CliOutput.text(code, b.finish(), stderr)
+}
+
+// ---------------------------------------------------------------------------
+// 2. win32-sync [--check]
+// ---------------------------------------------------------------------------
+
+priv fn count_unique_dlls(db: factory_catalogs.win32_db.Win32Database) -> u64 {
+    let set: Set<str> = Set.new()
+    for e in db.entries {
+        let _ = set.insert_str_view(e.dll)
+    }
+    set.len()
+}
+
+priv fn cmd_win32_sync(
+    opts: GlobalOptions,
+    check: bool,
+    tsv_path: Option<str>,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let root = require_repo_root(opts.repo)?
+    let path = tsv_path ?? std.path.join(root, "db/win32_apis.tsv")
+    let db = try {
+        factory_catalogs.win32_db.Win32Database.from_workspace_src(root)?
+    } catch {
+        e => fail map_catalog(e)
+    }
+    let expected = db.format_tsv()
+    let dll_count = count_unique_dlls(db)
+    let n_real = db.count_by_impl_kind(.Real)
+    let n_partial = db.count_by_impl_kind(.Partial)
+    let n_stub = db.count_by_impl_kind(.Stub)
+    let n_failing = db.count_by_impl_kind(.Failing)
+
+    let kind_obj = factory_json.JsonObj.with_capacity(4)
+    kind_obj.u64("real", n_real)
+    kind_obj.u64("partial", n_partial)
+    kind_obj.u64("stub", n_stub)
+    kind_obj.u64("failing", n_failing)
+
+    if check {
+        let parity = check_text_parity(path, expected, "db/win32_apis.tsv")?
+        let code = if parity.drifted { factory_json.exit_codes.VERIFICATION_FAILED } else { factory_json.exit_codes.OK }
+        let err_msg: Option<str> = if parity.drifted { .Some(parity.summary.clone()) } else { .None }
+        if opts.json {
+            let o = factory_json.JsonObj.with_capacity(14)
+            o.str("path", path)
+            o.bool("check", true)
+            o.u64("total_apis", db.entries.len())
+            o.u64("total_dlls", dll_count)
+            o.val("by_impl_kind", kind_obj.build())
+            push_parity_json(mut o, parity)
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.with_status("win32-sync", code, o.build(), err_msg), opts.pretty)
+        }
+        let b = std.text.Builder.new()
+        b.push_line(parity.summary)
+        for s in parity.sample_diffs {
+            b.push_str("  ")
+            b.push_line(s)
+        }
+        return CliOutput.text(code, b.finish(), "")
+    }
+
+    try {
+        db.write_tsv(path)?
+    } catch {
+        e => fail map_catalog(e)
+    }
+    let lines = factory_doctor.count_lines(expected)
+    if opts.json {
+        let o = factory_json.JsonObj.with_capacity(8)
+        o.str("path", path)
+        o.bool("check", false)
+        o.str("status", "synced")
+        o.bool("drifted", false)
+        o.u64("lines", lines)
+        o.u64("total_apis", db.entries.len())
+        o.u64("total_dlls", dll_count)
+        o.val("by_impl_kind", kind_obj.build())
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("win32-sync", o.build()), opts.pretty)
+    }
+    CliOutput.ok_text("synced ${db.entries.len()} Win32 API mappings across $dll_count Windows DLLs ($n_real real, $n_partial partial, $n_stub stub, $n_failing failing) -> $path\n")
+}
+
+// ---------------------------------------------------------------------------
+// 3. win32-audit <path...>
+// ---------------------------------------------------------------------------
+
+priv fn build_sibling_exports(
+    files: [str],
+    routes: port_manifest.dll_map.DllRoutingTable,
+) -> Map<(str, str), u32> needs { std.sys.Fs } {
+    let sib: Map<(str, str), u32> = Map.new()
+    for f in files {
+        let dll_name = pe_image.normalize_dll_name(base_file_name(f))
+        if routes.is_builtin_override(dll_name) || routes.is_disabled(dll_name) {
+            continue
+        }
+        let .Ok(bytes) = try std.sys.Fs.read(f) else { continue }
+        let .Ok(pe) = try pe_image.Pe.parse(bytes.view_of()) else { continue }
+        let .Ok(exps) = try pe.exports() else { continue }
+        for e in exps.entries {
+            let rva: u32 = match e.target {
+                .Rva(r) => r
+                .Forwarder(_) => 0
+            }
+            if e.name is .Some(n) {
+                sib.insert((dll_name.clone(), n.clone()), rva)
+            }
+            sib.insert((dll_name.clone(), "#${e.ordinal}"), rva)
+        }
+    }
+    sib
+}
+
+priv fn load_import_catalog(root: str) -> factory_doctor.readiness.ImportCatalog needs { std.sys.Fs } fails { CmdError } {
+    let db = try {
+        factory_catalogs.win32_db.Win32Database.runtime(root)?
+    } catch {
+        e => fail map_catalog(e)
+    }
+    let stub_path = std.path.join(root, "db/stub_inventory.tsv")
+    let stubs: Vec<factory_catalogs.stub_inventory.StubInventoryEntry> = match factory_catalogs.read_text_opt(stub_path) {
+        .Some(raw) => factory_catalogs.stub_inventory.parse_inventory_tsv(raw)
+        .None => []
+    }
+    let routes = port_manifest.dll_map.DllRoutingTable.new()
+    factory_doctor.readiness.ImportCatalog.from_parts(move db, stubs, move routes)
+}
+
+priv fn ranked_findings_to_json(findings: [factory_doctor.readiness.RankedImportFinding]) -> factory_json.JsonValue {
+    let items: Vec<factory_json.JsonValue> = Vec.with_capacity(findings.len())
+    for f in findings {
+        let o = factory_json.JsonObj.with_capacity(4)
+        o.str("kind", f.kind.label())
+        o.str("item", f.item)
+        o.u64("sites", f.sites)
+        o.str_array("images", f.images)
+        items.push(o.build())
+    }
+    .Array { items }
+}
+
+priv fn skipped_pairs_to_json(pairs: [(str, str)]) -> factory_json.JsonValue {
+    let items: Vec<factory_json.JsonValue> = Vec.with_capacity(pairs.len())
+    for pair in pairs {
+        let o = factory_json.JsonObj.with_capacity(2)
+        o.str("path", pair.0)
+        o.str("reason", pair.1)
+        items.push(o.build())
+    }
+    .Array { items }
+}
+
+priv fn run_readiness_for_paths(
+    paths: [str],
+    cat: factory_doctor.readiness.ImportCatalog,
+) -> (Vec<factory_doctor.readiness.RankedImportFinding>, Vec<(str, str)>, u64) needs { std.sys.Fs } {
+    let all_findings: Vec<factory_doctor.readiness.RankedImportFinding> = []
+    let all_unscanned: Vec<(str, str)> = []
+    let modules_scanned: u64 = 0
+    for p in paths {
+        let (pkg_root, single) = split_pkg_target(p)
+        match (try factory_doctor.readiness.ImportPackage.discover(pkg_root, single, cat)) {
+            .Ok(pkg) => {
+                let rep = factory_doctor.readiness.analyze_package_imports(pkg, cat)
+                modules_scanned += rep.modules_scanned
+                for rf in rep.ranked_findings {
+                    all_findings.push(rf.clone())
+                }
+                for sk in rep.unscanned {
+                    all_unscanned.push(sk.clone())
+                }
+            }
+            .Err(e) => {
+                all_unscanned.push((p.clone(), e.to_string()))
+            }
+        }
+    }
+    (move all_findings, move all_unscanned, modules_scanned)
+}
+
+priv fn cmd_win32_audit(opts: GlobalOptions, paths: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let files = collect_pe_files_checked(paths, true)?
+    let root = require_repo_root(opts.repo)?
+    let cat = load_import_catalog(root)?
+    let sib = build_sibling_exports(files, cat.routes)
+
+    let audits: Vec<factory_catalogs.win32_db.Win32ImportAudit> = []
+    let skipped: Vec<(str, str)> = []
+    let total_imports: u64 = 0
+    let total_resolved: u64 = 0
+    let total_unresolved: u64 = 0
+    for f in files {
+        let bytes = match (try std.sys.Fs.read(f)) {
+            .Ok(b) => b
+            .Err(e) => {
+                skipped.push((f.clone(), factory_doctor.io_kind_str(e.kind)))
+                continue
+            }
+        }
+        let name = base_file_name(f)
+        match (try factory_catalogs.win32_db.audit_pe_imports(name, bytes.view_of(), cat.apis, .Some(sib.clone()))) {
+            .Ok(a) => {
+                total_imports += a.total_imports
+                total_resolved += a.resolved_win32
+                total_unresolved += a.unresolved.len()
+                audits.push(move a)
+            }
+            .Err(e) => {
+                skipped.push((f.clone(), e.message.clone()))
+            }
+        }
+    }
+    if audits.is_empty() {
+        fail runtime_error("failed to parse any PE32+ binary from input paths")
+    }
+
+    let (ranked, readiness_unscanned, modules_scanned) = run_readiness_for_paths(paths, cat)
+    let missing_sites: u64 = 0
+    for rf in ranked {
+        if rf.kind is .Missing { missing_sites += rf.sites }
+    }
+    let has_unresolved = total_unresolved > 0 || missing_sites > 0
+    let code: i32 = if has_unresolved {
+        factory_json.exit_codes.UNRESOLVED_IMPORTS
+    } else {
+        factory_json.exit_codes.OK
+    }
+    let err_msg: Option<str> = if has_unresolved {
+        let n = if total_unresolved > 0 { total_unresolved } else { missing_sites }
+        .Some("$n unresolved Win32 import(s) across ${audits.len()} binary(s)")
+    } else {
+        .None
+    }
+
+    if opts.json {
+        let base = factory_json.win32_audit_data_json(audits)
+        let extra: Vec<factory_json.JsonMember> = [
+            member("cpu_scan_performed", .Bool { value: false }),
+            member("readiness_modules_scanned", .UInt { value: modules_scanned }),
+            member("ranked_findings", ranked_findings_to_json(ranked)),
+            member("skipped", skipped_pairs_to_json(skipped)),
+            member("readiness_unscanned", skipped_pairs_to_json(readiness_unscanned)),
+        ]
+        let data = append_object_fields(base, move extra)
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.with_status("win32-audit", code, move data, err_msg), opts.pretty)
+    }
+
+    let b = std.text.Builder.with_capacity(512)
+    for a in audits {
+        b.push_str(factory_catalogs.win32_db.format_audit_report(a))
+        b.push_byte('\n')
+    }
+    if audits.len() > 1 && total_imports > 0 {
+        let pct = std.text.fmt_f64_fixed_ties_even((total_resolved.to_f64() * 100.0) / total_imports.to_f64(), 2)
+        b.push_line("Aggregate: $total_resolved/$total_imports resolved ($pct%), $total_unresolved unresolved across ${audits.len()} binaries")
+    }
+    b.push_line("Note: cpu_scan_performed=false (static import audit only).")
+    CliOutput.text(code, b.finish(), "")
+}
+
+// ---------------------------------------------------------------------------
+// 4. stub-sync [--check]
+// ---------------------------------------------------------------------------
+
+priv fn stub_kind_counts(entries: [factory_catalogs.stub_inventory.StubInventoryEntry]) -> (u64, u64, u64) {
+    let n_stub: u64 = 0
+    let n_failing: u64 = 0
+    let n_mw: u64 = 0
+    for e in entries {
+        if e.kind == "stub" {
+            n_stub += 1
+        } else if e.kind == "failing" {
+            n_failing += 1
+        } else if e.kind == "middleware_stub" {
+            n_mw += 1
+        }
+    }
+    (n_stub, n_failing, n_mw)
+}
+
+priv fn cmd_stub_sync(
+    opts: GlobalOptions,
+    check: bool,
+    tsv_path: Option<str>,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let root = require_repo_root(opts.repo)?
+    let path = tsv_path ?? std.path.join(root, "db/stub_inventory.tsv")
+    let entries = try {
+        factory_catalogs.stub_inventory.scan_workspace_stubs(root)?
+    } catch {
+        e => fail map_catalog(e)
+    }
+
+    // Enforce zero-new-stub policy (never silently add a new stub).
+    if path_exists_any(path) {
+        try {
+            factory_catalogs.stub_inventory.check_no_new_stubs_against_file(path, entries)?
+        } catch {
+            e => fail verify_error(e.message)
+        }
+    }
+
+    let expected = factory_catalogs.stub_inventory.format_inventory_tsv(entries)
+    let (n_stub, n_failing, n_mw) = stub_kind_counts(entries)
+
+    if check {
+        let parity = check_text_parity(path, expected, "db/stub_inventory.tsv")?
+        let code = if parity.drifted { factory_json.exit_codes.VERIFICATION_FAILED } else { factory_json.exit_codes.OK }
+        let err_msg: Option<str> = if parity.drifted { .Some(parity.summary.clone()) } else { .None }
+        if opts.json {
+            let o = factory_json.JsonObj.with_capacity(14)
+            o.str("path", path)
+            o.bool("check", true)
+            o.u64("total_stubs", entries.len())
+            o.u64("stub", n_stub)
+            o.u64("failing", n_failing)
+            o.u64("middleware_stub", n_mw)
+            o.bool("zero_new_stub_ok", true)
+            push_parity_json(mut o, parity)
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.with_status("stub-sync", code, o.build(), err_msg), opts.pretty)
+        }
+        return CliOutput.text(code, "${parity.summary}\n", "")
+    }
+
+    try {
+        factory_catalogs.write_text_file(path, expected)?
+    } catch {
+        e => fail map_catalog(e)
+    }
+    if opts.json {
+        let o = factory_json.JsonObj.with_capacity(9)
+        o.str("path", path)
+        o.bool("check", false)
+        o.str("status", "synced")
+        o.bool("drifted", false)
+        o.bool("zero_new_stub_ok", true)
+        o.u64("total_stubs", entries.len())
+        o.u64("stub", n_stub)
+        o.u64("failing", n_failing)
+        o.u64("middleware_stub", n_mw)
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("stub-sync", o.build()), opts.pretty)
+    }
+    CliOutput.ok_text("synced ${entries.len()} stub sites (stub=$n_stub, failing=$n_failing, middleware_stub=$n_mw) -> $path\n")
+}
+
+// ---------------------------------------------------------------------------
+// 5. stub-backlog [--write] [--check]
+// ---------------------------------------------------------------------------
+
+priv fn cmd_stub_backlog(
+    opts: GlobalOptions,
+    write: bool,
+    check: bool,
+    out_path: Option<str>,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let root = require_repo_root(opts.repo)?
+    let path = out_path ?? std.path.join(root, "docs/stub-backlog.md")
+    let entries = try {
+        factory_catalogs.stub_inventory.scan_workspace_stubs(root)?
+    } catch {
+        e => fail map_catalog(e)
+    }
+    let md = try {
+        factory_catalogs.stub_inventory.render_stub_backlog_md(root, entries)?
+    } catch {
+        e => fail map_catalog(e)
+    }
+
+    if check {
+        let parity = check_text_parity(path, md, "docs/stub-backlog.md")?
+        let code = if parity.drifted { factory_json.exit_codes.VERIFICATION_FAILED } else { factory_json.exit_codes.OK }
+        let err_msg: Option<str> = if parity.drifted { .Some(parity.summary.clone()) } else { .None }
+        if opts.json {
+            let o = factory_json.JsonObj.with_capacity(12)
+            o.str("path", path)
+            o.str("mode", "check")
+            o.u64("stub_count", entries.len())
+            o.u64("byte_len", md.len())
+            push_parity_json(mut o, parity)
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.with_status("stub-backlog", code, o.build(), err_msg), opts.pretty)
+        }
+        return CliOutput.text(code, "${parity.summary}\n", "")
+    }
+
+    if write {
+        try {
+            factory_catalogs.write_text_file(path, md)?
+        } catch {
+            e => fail map_catalog(e)
+        }
+        if opts.json {
+            let o = factory_json.JsonObj.with_capacity(6)
+            o.str("path", path)
+            o.str("mode", "write")
+            o.str("status", "written")
+            o.u64("stub_count", entries.len())
+            o.u64("line_count", factory_doctor.count_lines(md))
+            o.u64("byte_len", md.len())
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("stub-backlog", o.build()), opts.pretty)
+        }
+        return CliOutput.ok_text("wrote $path (${entries.len()} remaining stub sites)\n")
+    }
+
+    if opts.json {
+        let o = factory_json.JsonObj.with_capacity(5)
+        o.str("mode", "print")
+        o.u64("stub_count", entries.len())
+        o.u64("line_count", factory_doctor.count_lines(md))
+        o.u64("byte_len", md.len())
+        o.str("markdown", md)
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("stub-backlog", o.build()), opts.pretty)
+    }
+    CliOutput.ok_text(md)
+}
+
+// ---------------------------------------------------------------------------
+// 6. ops-db [--sync] [--check] [--stats]
+// ---------------------------------------------------------------------------
+
+priv fn format_ops_stats_text(
+    st: factory_catalogs.ops_db.CatalogStats,
+    records: [factory_catalogs.ops_db.OpRecord],
+) -> str {
+    let b = std.text.Builder.with_capacity(2048)
+    b.push_line("=== x86-64 -> ARM64 Operation Translation Database ===")
+    b.push_line("  Op families          : ${st.total_records}")
+    b.push_line("  JIT_ARM64 families   : ${st.jit_arm64_records}")
+    b.push_line("  Unique x86 mnemonics : ${st.total_mnemonics}")
+    b.push_line("  Verified vectors     : ${st.total_verified_vectors}")
+    b.push_byte('\n')
+    factory_catalogs.push_pad_right(mut b, "  OP_ID", 30)
+    b.push_str("  ")
+    factory_catalogs.push_pad_left(mut b, "KIND", 6)
+    b.push_str("  ")
+    factory_catalogs.push_pad_left(mut b, "CATEGORY", 18)
+    b.push_str("  ")
+    b.push_line("ARM64_PATTERN")
+    for r in records {
+        b.push_str("  ")
+        factory_catalogs.push_pad_right(mut b, r.id, 28)
+        b.push_str("  ")
+        factory_catalogs.push_pad_left(mut b, "K_${r.fast_kind_id}", 6)
+        b.push_str("  ")
+        factory_catalogs.push_pad_left(mut b, r.category.as_str(), 18)
+        b.push_str("  ")
+        b.push_line(r.arm64_pattern)
+    }
+    b.finish()
+}
+
+priv fn cmd_ops_db(
+    opts: GlobalOptions,
+    sync: bool,
+    check: bool,
+    stats: bool,
+    tsv_path: Option<str>,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let records = factory_catalogs.ops_db.ops_catalog()
+    let st = factory_catalogs.ops_db.stats_for_records(records)
+    let expected = factory_catalogs.ops_db.format_records_tsv(records)
+
+    let target_path: Option<str> = if sync || check {
+        match tsv_path {
+            .Some(p) => .Some(p.clone())
+            .None => {
+                let root = require_repo_root(opts.repo)?
+                .Some(std.path.join(root, "db/ops_x86_to_arm64.tsv"))
+            }
+        }
+    } else {
+        .None
+    }
+
+    if check {
+        let path = target_path ?? "db/ops_x86_to_arm64.tsv"
+        let parity = check_text_parity(path, expected, "db/ops_x86_to_arm64.tsv")?
+        let code = if parity.drifted { factory_json.exit_codes.VERIFICATION_FAILED } else { factory_json.exit_codes.OK }
+        let err_msg: Option<str> = if parity.drifted { .Some(parity.summary.clone()) } else { .None }
+        if opts.json {
+            let o = factory_json.JsonObj.with_capacity(12)
+            o.str("mode", "check")
+            o.str("path", path)
+            push_parity_json(mut o, parity)
+            o.val("stats", factory_json.ops_stats_data_json(st, records))
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.with_status("ops-db", code, o.build(), err_msg), opts.pretty)
+        }
+        let b = std.text.Builder.new()
+        b.push_line(parity.summary)
+        if stats {
+            b.push_byte('\n')
+            b.push_str(format_ops_stats_text(st, records))
+        }
+        return CliOutput.text(code, b.finish(), "")
+    }
+
+    if sync {
+        let path = target_path ?? "db/ops_x86_to_arm64.tsv"
+        try {
+            factory_catalogs.write_text_file(path, expected)?
+        } catch {
+            e => fail map_catalog(e)
+        }
+        if opts.json {
+            let o = factory_json.JsonObj.with_capacity(6)
+            o.str("mode", "sync")
+            o.str("path", path)
+            o.str("status", "synced")
+            o.bool("drifted", false)
+            o.u64("line_count", factory_doctor.count_lines(expected))
+            o.val("stats", factory_json.ops_stats_data_json(st, records))
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("ops-db", o.build()), opts.pretty)
+        }
+        let b = std.text.Builder.new()
+        b.push_line("synced ${st.total_records} op families (${st.total_mnemonics} x86-64 mnemonics, ${st.total_verified_vectors} verified vectors) -> $path")
+        if stats {
+            b.push_byte('\n')
+            b.push_str(format_ops_stats_text(st, records))
+        }
+        return CliOutput.ok_text(b.finish())
+    }
+
+    if opts.json {
+        let o = factory_json.JsonObj.with_capacity(2)
+        o.str("mode", "stats")
+        o.val("stats", factory_json.ops_stats_data_json(st, records))
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("ops-db", o.build()), opts.pretty)
+    }
+    CliOutput.ok_text(format_ops_stats_text(st, records))
+}
+
+// ---------------------------------------------------------------------------
+// 7. stats [--search <q>]
+// ---------------------------------------------------------------------------
+
+priv fn cmd_stats(opts: GlobalOptions, search: Option<str>) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let root = require_repo_root(opts.repo)?
+    let ops_records = factory_catalogs.ops_db.ops_catalog()
+    let ops_st = factory_catalogs.ops_db.stats_for_records(ops_records)
+    let win_db = try {
+        factory_catalogs.win32_db.Win32Database.runtime(root)?
+    } catch {
+        e => fail map_catalog(e)
+    }
+
+    let stub_path = std.path.join(root, "db/stub_inventory.tsv")
+    let stub_raw_opt = factory_catalogs.read_text_opt(stub_path)
+    let stub_present = stub_raw_opt.is_some()
+    let stubs: Vec<factory_catalogs.stub_inventory.StubInventoryEntry> = match stub_raw_opt {
+        .Some(raw) => factory_catalogs.stub_inventory.parse_inventory_tsv(raw)
+        .None => []
+    }
+    let (n_stub, n_failing, n_mw) = stub_kind_counts(stubs)
+    let stub_dlls: Set<str> = Set.new()
+    for s in stubs {
+        let _ = stub_dlls.insert_str_view(s.dll)
+    }
+
+    let compat_path = std.path.join(root, "db/compatibility.tsv")
+    let compat_present = port_manifest.is_regular_file(compat_path)
+    let compat_records: Vec<factory_catalogs.compatibility.CatalogRecord> = if compat_present {
+        try {
+            factory_catalogs.compatibility.load_catalog(compat_path)?
+        } catch {
+            e => fail map_catalog(e)
+        }
+    } else {
+        []
+    }
+    let tier_counts: Map<str, u64> = Map.new()
+    for r in compat_records {
+        let k = r.tier.as_str()
+        let cur = tier_counts.get_cloned_str(k) ?? 0
+        tier_counts.insert(move k, cur + 1)
+    }
+
+    let gp_audits = factory_catalogs.game_profiles.audit_all_game_profiles(win_db)
+    let gp_ready: u64 = 0
+    for a in gp_audits {
+        if a.missing_dlls.is_empty() { gp_ready += 1 }
+    }
+
+    let win_json = factory_json.win32_stats_data_json(win_db.entries, search)
+    let ops_json = factory_json.ops_stats_data_json(ops_st, ops_records)
+    let dll_count = count_unique_dlls(win_db)
+
+    let q_lower_opt: Option<str> = match search {
+        .Some(q) => .Some(port_manifest.to_ascii_lower(q))
+        .None => .None
+    }
+
+    let ops_hits: Vec<str> = []
+    let stub_hits: Vec<str> = []
+    let compat_hits: Vec<str> = []
+    let gp_hits: Vec<str> = []
+    if q_lower_opt is .Some(ql) {
+        for r in ops_records {
+            if contains_ci(r.id, ql)
+                || contains_ci(r.fast_kind_name, ql)
+                || contains_ci(r.x86_mnemonics, ql)
+                || contains_ci(r.arm64_pattern, ql)
+                || contains_ci(r.semantics, ql)
+            {
+                ops_hits.push(r.id.clone())
+            }
+        }
+        for s in stubs {
+            if contains_ci(s.dll, ql)
+                || contains_ci(s.api, ql)
+                || contains_ci(s.kind, ql)
+                || contains_ci(s.file, ql)
+                || contains_ci(s.detail, ql)
+            {
+                stub_hits.push("${s.dll}!${s.api} (${s.kind})")
+            }
+        }
+        for c in compat_records {
+            if contains_ci(c.store, ql)
+                || contains_ci(c.app_id, ql)
+                || contains_ci(c.title, ql)
+                || contains_ci(c.platform, ql)
+                || contains_ci(c.tier.as_str(), ql)
+            {
+                compat_hits.push("${c.store}:${c.app_id} ${c.title} [${c.platform}/${c.tier.as_str()}]")
+            }
+        }
+        for a in gp_audits {
+            let p = a.profile
+            if contains_ci(p.profile_id, ql)
+                || contains_ci(p.engine_family, ql)
+                || contains_ci(p.representative_games, ql)
+            {
+                gp_hits.push("${p.profile_id} (${p.engine_family})")
+            }
+        }
+    }
+
+    if opts.json {
+        let totals = factory_json.JsonObj.with_capacity(5)
+        totals.u64("ops_families", ops_st.total_records)
+        totals.u64("win32_apis", win_db.entries.len())
+        totals.u64("stub_sites", stubs.len())
+        totals.u64("compatibility_records", compat_records.len())
+        totals.u64("game_profiles", gp_audits.len())
+
+        let stub_obj = factory_json.JsonObj.with_capacity(6)
+        stub_obj.bool("present", stub_present)
+        stub_obj.u64("total_sites", stubs.len())
+        stub_obj.u64("dll_count", stub_dlls.len())
+        stub_obj.u64("stub", n_stub)
+        stub_obj.u64("failing", n_failing)
+        stub_obj.u64("middleware_stub", n_mw)
+
+        let tier_obj = factory_json.JsonObj.with_capacity(tier_counts.len())
+        for tk in port_manifest.sorted_map_keys(tier_counts) {
+            tier_obj.u64(tk, tier_counts.get_cloned_str(tk) ?? 0)
+        }
+        let compat_obj = factory_json.JsonObj.with_capacity(3)
+        compat_obj.bool("present", compat_present)
+        compat_obj.u64("total_records", compat_records.len())
+        compat_obj.val("by_tier", tier_obj.build())
+
+        let gp_obj = factory_json.JsonObj.with_capacity(2)
+        gp_obj.u64("total_profiles", gp_audits.len())
+        gp_obj.u64("dll_ready_profiles", gp_ready)
+
+        let o = factory_json.JsonObj.with_capacity(9)
+        o.str("repo_root", root)
+        o.opt_str("search", search)
+        o.val("totals", totals.build())
+        o.val("ops", move ops_json)
+        o.val("win32", move win_json)
+        o.val("stubs", stub_obj.build())
+        o.val("compatibility", compat_obj.build())
+        o.val("game_profiles", gp_obj.build())
+        if search.is_some() {
+            let sm = factory_json.JsonObj.with_capacity(4)
+            sm.str_array("ops", ops_hits)
+            sm.str_array("stubs", stub_hits)
+            sm.str_array("compatibility", compat_hits)
+            sm.str_array("game_profiles", gp_hits)
+            o.val("search_matches", sm.build())
+        }
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("stats", o.build()), opts.pretty)
+    }
+
+    let b = std.text.Builder.with_capacity(512)
+    b.push_line("=== Port Factory Catalog Statistics ===")
+    b.push_line("  Repo root     : $root")
+    b.push_line("  Ops catalog   : ${ops_st.total_records} families (${ops_st.jit_arm64_records} JIT_ARM64, ${ops_st.total_mnemonics} mnemonics, ${ops_st.total_verified_vectors} verified vectors)")
+    b.push_line("  Win32 APIs    : ${win_db.entries.len()} exports across $dll_count DLLs (real=${win_db.count_by_impl_kind(.Real)}, partial=${win_db.count_by_impl_kind(.Partial)}, stub=${win_db.count_by_impl_kind(.Stub)}, failing=${win_db.count_by_impl_kind(.Failing)})")
+    b.push_line("  Stub sites    : ${stubs.len()} across ${stub_dlls.len()} DLLs (stub=$n_stub, failing=$n_failing, middleware_stub=$n_mw)")
+    b.push_line("  Compatibility : ${compat_records.len()} catalog record(s)")
+    b.push_line("  Game profiles : $gp_ready/${gp_audits.len()} engine profiles 100% DLL-ready")
+    if q_lower_opt is .Some(ql) {
+        let win_hits: Vec<str> = []
+        for e in win_db.entries {
+            if contains_ci(e.dll, ql) || contains_ci(e.symbol, ql) || contains_ci(e.rust_path, ql) {
+                win_hits.push("${e.dll}!${e.symbol} [${e.impl_kind.as_str()}]")
+            }
+        }
+        b.push_byte('\n')
+        b.push_line("Search matches for '${search ?? ""}': ops=${ops_hits.len()}, win32=${win_hits.len()}, stubs=${stub_hits.len()}, compatibility=${compat_hits.len()}, game_profiles=${gp_hits.len()}")
+        for h in ops_hits { b.push_line("  [op] $h") }
+        let win_cap: u64 = 50
+        let win_show = if win_hits.len() < win_cap { win_hits.len() } else { win_cap }
+        for wi in 0..win_show { b.push_line("  [win32] ${win_hits[wi]}") }
+        if win_hits.len() > win_cap {
+            b.push_line("  [win32] ... (${win_hits.len() - win_cap} more; use --json for full list)")
+        }
+        for h in stub_hits { b.push_line("  [stub] $h") }
+        for h in compat_hits { b.push_line("  [compat] $h") }
+        for h in gp_hits { b.push_line("  [profile] $h") }
+    }
+    CliOutput.ok_text(b.finish())
+}
+
+// ---------------------------------------------------------------------------
+// 8. compatibility [--app-id <id>]
+// ---------------------------------------------------------------------------
+
+priv fn find_matching_catalog_record(
+    records: [factory_catalogs.compatibility.CatalogRecord],
+    id: str,
+    store_opt: Option<str>,
+) -> Option<(str, str, str)> {
+    for r in records {
+        if store_opt is .Some(st) && r.store != st { continue }
+        if r.app_id == id || std.text.eq_ignore_ascii_case(r.title, id) {
+            return .Some((r.store.clone(), r.app_id.clone(), r.title.clone()))
+        }
+    }
+    .None
+}
+
+priv fn format_compatibility_table(records: [factory_catalogs.compatibility.CatalogRecord], path: str) -> str {
+    let b = std.text.Builder.with_capacity(512)
+    b.push_line("=== Compatibility Catalog ($path: ${records.len()} validated record(s)) ===")
+    factory_catalogs.push_pad_right(mut b, "STORE", 8)
+    b.push_str("  ")
+    factory_catalogs.push_pad_right(mut b, "APP_ID", 18)
+    b.push_str("  ")
+    factory_catalogs.push_pad_right(mut b, "PLATFORM", 8)
+    b.push_str("  ")
+    factory_catalogs.push_pad_right(mut b, "TIER", 12)
+    b.push_str("  ")
+    factory_catalogs.push_pad_right(mut b, "TITLE", 26)
+    b.push_str("  ")
+    b.push_line("SOURCE")
+    for r in records {
+        factory_catalogs.push_pad_right(mut b, r.store, 8)
+        b.push_str("  ")
+        factory_catalogs.push_pad_right(mut b, r.app_id, 18)
+        b.push_str("  ")
+        factory_catalogs.push_pad_right(mut b, r.platform, 8)
+        b.push_str("  ")
+        factory_catalogs.push_pad_right(mut b, r.tier.as_str(), 12)
+        b.push_str("  ")
+        factory_catalogs.push_pad_right(mut b, r.title, 26)
+        b.push_str("  ")
+        b.push_line(r.source)
+    }
+    b.finish()
+}
+
+priv fn format_compatibility_report_text(rep: factory_catalogs.compatibility.CompatibilityReport) -> str {
+    let b = std.text.Builder.with_capacity(256)
+    b.push_line("${rep.title} (${rep.store}:${rep.app_id})")
+    b.push_line("macOS  ${rep.compatibility.macos.tier.as_str()}")
+    for reason in rep.compatibility.macos.reasons {
+        b.push_line("  $reason")
+    }
+    b.push_line("iOS    ${rep.compatibility.ios.tier.as_str()}")
+    for reason in rep.compatibility.ios.reasons {
+        b.push_line("  $reason")
+    }
+    b.finish()
+}
+
+priv fn cmd_compatibility(
+    opts: GlobalOptions,
+    app_id: Option<str>,
+    store_opt: Option<str>,
+    target: Option<str>,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let root = require_repo_root(opts.repo)?
+    let compat_path = std.path.join(root, "db/compatibility.tsv")
+    let raw = try {
+        factory_catalogs.read_text_file(compat_path, "reading")?
+    } catch {
+        e => fail map_catalog(e)
+    }
+    try {
+        factory_catalogs.compatibility.validate_catalog(raw)?
+    } catch {
+        e => fail verify_error(e.message)
+    }
+    let records = try {
+        factory_catalogs.compatibility.parse_catalog(raw)?
+    } catch {
+        e => fail verify_error(e.message)
+    }
+
+    let query_opt: Option<str> = match app_id {
+        .Some(id) => .Some(id.clone())
+        .None => target.clone()
+    }
+
+    if query_opt is .Some(q) {
+        let is_local = path_exists_any(q)
+        let (store, matched_id, title) = match find_matching_catalog_record(records, q, store_opt) {
+            .Some(triple) => triple
+            .None => {
+                let inferred = match store_opt {
+                    .Some(s) => s.clone()
+                    .None => {
+                        if port_manifest.is_ascii_digits(q) {
+                            "steam"
+                        } else if is_local {
+                            "local"
+                        } else {
+                            "epic"
+                        }
+                    }
+                }
+                let lbl = if is_local { base_file_name(q) } else { q.clone() }
+                (move inferred, q.clone(), move lbl)
+            }
+        }
+        let platforms = factory_catalogs.compatibility.Platforms.from_catalog(
+            records,
+            store,
+            matched_id,
+            title,
+            is_local,
+            "",
+        )
+        let report = factory_catalogs.compatibility.CompatibilityReport {
+            schema_version: factory_json.SCHEMA_VERSION
+            store
+            app_id: matched_id
+            title
+            installed: is_local
+            compatibility: move platforms
+        }
+        if opts.json {
+            let data = factory_json.compatibility_report_json(report)
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("compatibility", move data), opts.pretty)
+        }
+        return CliOutput.ok_text(format_compatibility_report_text(report))
+    }
+
+    let filtered: Vec<factory_catalogs.compatibility.CatalogRecord> = []
+    for r in records {
+        if store_opt is .Some(st) && r.store != st { continue }
+        filtered.push(r.clone())
+    }
+    if opts.json {
+        let summary_reason = "Validated ${filtered.len()} record(s) in db/compatibility.tsv; pass --app-id <id> to inspect a single entry"
+        let mac = factory_catalogs.compatibility.PlatformCompatibility.empty()
+        mac.graphics_apis.push("unknown")
+        mac.reasons.push(summary_reason.clone())
+        let ios = factory_catalogs.compatibility.PlatformCompatibility.empty()
+        ios.graphics_apis.push("unknown")
+        ios.reasons.push(summary_reason)
+        let report = factory_catalogs.compatibility.CompatibilityReport {
+            schema_version: factory_json.SCHEMA_VERSION
+            store: store_opt.clone() ?? "catalog"
+            app_id: "all"
+            title: "db/compatibility.tsv"
+            installed: false
+            compatibility: factory_catalogs.compatibility.Platforms { macos: move mac, ios: move ios }
+        }
+        let data = factory_json.compatibility_report_json(report)
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("compatibility", move data), opts.pretty)
+    }
+    CliOutput.ok_text(format_compatibility_table(filtered, compat_path))
+}
+
+// ---------------------------------------------------------------------------
+// 9 & 10. anticheat-audit, dotnet-audit, audit-game
+// ---------------------------------------------------------------------------
+
+priv fn convert_ac_verdict(v: factory_doctor.anticheat.AntiCheatVerdict) -> factory_json.AntiCheatVerdict {
+    match v {
+        .CompatibleClean => .CompatibleClean
+        .CompatibleUserModeAc => .CompatibleUserModeAc
+        .CompatibleViaRuntimeUnpack => .CompatibleViaRuntimeUnpack
+        .RequiresKernelDriverFallback => .RequiresKernelDriverFallback
+    }
+}
+
+priv fn ac_severity_rank(v: factory_doctor.anticheat.AntiCheatVerdict) -> u64 {
+    match v {
+        .CompatibleClean => 0
+        .CompatibleUserModeAc => 1
+        .CompatibleViaRuntimeUnpack => 2
+        .RequiresKernelDriverFallback => 3
+    }
+}
+
+priv fn convert_ac_report(r: factory_doctor.anticheat.AntiCheatAuditReport) -> factory_json.AntiCheatAuditDto {
+    let ssns: Vec<factory_json.DecodedSsnDto> = Vec.with_capacity(r.decoded_ssns.len())
+    for pair in r.decoded_ssns {
+        ssns.push(factory_json.DecodedSsnDto {
+            ssn: pair.0
+            name: factory_doctor.anticheat.lookup_ssn_name(pair.0)
+            count: pair.1
+        })
+    }
+    let secs: Vec<factory_json.SectionSecurityDto> = Vec.with_capacity(r.sections.len())
+    for s in r.sections {
+        secs.push(factory_json.SectionSecurityDto {
+            name: s.name.clone()
+            virtual_size: s.virtual_size
+            entropy: s.entropy
+            is_exec: s.is_exec
+            is_write: s.is_write
+        })
+    }
+    factory_json.AntiCheatAuditDto {
+        binary_name: r.binary_name.clone()
+        verdict: convert_ac_verdict(r.verdict)
+        direct_syscalls: r.direct_syscalls
+        decoded_ssns: move ssns
+        ud2_count: r.ud2_count
+        int3_count: r.int3_count
+        cpuid_count: r.cpuid_count
+        rdtsc_count: r.rdtsc_count
+        xgetbv_count: r.xgetbv_count
+        gs_teb_peb_reads: r.gs_teb_peb_reads
+        kuser_shared_reads: r.kuser_shared_reads
+        sections: move secs
+        anti_debug_imports: r.anti_debug_imports.clone()
+        veh_seh_imports: r.veh_seh_imports.clone()
+        memory_unpack_imports: r.memory_unpack_imports.clone()
+        kernel_driver_imports: r.kernel_driver_imports.clone()
+    }
+}
+
+priv fn artifact_hits_to_json(hits: [factory_doctor.anticheat.AntiCheatArtifactHit]) -> factory_json.JsonValue {
+    let items: Vec<factory_json.JsonValue> = Vec.with_capacity(hits.len())
+    for h in hits {
+        let o = factory_json.JsonObj.with_capacity(4)
+        o.str("family", h.family)
+        o.str("kind", h.kind)
+        o.bool("is_kernel_driver", h.is_kernel_driver)
+        o.str("rel_path", h.rel_path)
+        items.push(o.build())
+    }
+    .Array { items }
+}
+
+priv fn cmd_anticheat_audit(opts: GlobalOptions, paths: [str]) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    let files = collect_pe_files_checked(paths, false)?
+    let artifacts: Vec<factory_doctor.anticheat.AntiCheatArtifactHit> = []
+    for p in paths {
+        if port_manifest.is_directory(p) {
+            let hits = try {
+                factory_doctor.anticheat.scan_anticheat_dir(p)?
+            } catch {
+                e => fail map_doctor(e)
+            }
+            for h in hits {
+                artifacts.push(h.clone())
+            }
+        }
+    }
+    if files.is_empty() && artifacts.is_empty() {
+        fail usage_error("no valid x86-64 PE32+ binaries (.exe/.dll/.pyd/.node/.ocx) found")
+    }
+
+    let reports: Vec<factory_doctor.anticheat.AntiCheatAuditReport> = []
+    let dtos: Vec<factory_json.AntiCheatAuditDto> = []
+    let skipped: Vec<(str, str)> = []
+    let blocked: u64 = 0
+    for f in files {
+        match (try factory_doctor.anticheat.audit_pe_anticheat(f)) {
+            .Ok(rep) => {
+                if rep.verdict is .RequiresKernelDriverFallback { blocked += 1 }
+                dtos.push(convert_ac_report(rep))
+                reports.push(move rep)
+            }
+            .Err(e) => {
+                skipped.push((f.clone(), e.to_string()))
+            }
+        }
+    }
+    let kernel_artifacts: u64 = 0
+    for h in artifacts {
+        if h.is_kernel_driver { kernel_artifacts += 1 }
+    }
+    let total_blockers = blocked + kernel_artifacts
+    let code: i32 = if total_blockers > 0 {
+        factory_json.exit_codes.INCOMPATIBLE
+    } else {
+        factory_json.exit_codes.OK
+    }
+    let err_msg: Option<str> = if total_blockers > 0 {
+        .Some("detected $total_blockers Ring-0 kernel driver blocker(s)")
+    } else {
+        .None
+    }
+
+    if opts.json {
+        let base = factory_json.anticheat_audit_data_json(dtos)
+        let extra: Vec<factory_json.JsonMember> = [
+            member("instruction_scan_performed", .Bool { value: false }),
+            member("artifact_hits", artifact_hits_to_json(artifacts)),
+            member("kernel_driver_artifacts", .UInt { value: kernel_artifacts }),
+            member("skipped", skipped_pairs_to_json(skipped)),
+        ]
+        let data = append_object_fields(base, move extra)
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.with_status("anticheat-audit", code, move data, err_msg), opts.pretty)
+    }
+
+    let b = std.text.Builder.with_capacity(512)
+    for r in reports {
+        b.push_str(factory_doctor.anticheat.format_anticheat_report(r))
+        b.push_byte('\n')
+    }
+    if !artifacts.is_empty() {
+        b.push_line("Anti-cheat directory artifacts (${artifacts.len()}):")
+        for h in artifacts {
+            let tag = if h.is_kernel_driver { "kernel" } else { "usermode" }
+            b.push_line("  [$tag] ${h.family} (${h.kind}): ${h.rel_path}")
+        }
+    }
+    b.push_line("Note: instruction_scan_performed=false (import, section-entropy, and signature audit only).")
+    CliOutput.text(code, b.finish(), "")
+}
+
+priv fn convert_dotnet_kind(k: factory_doctor.dotnet.DotNetRuntimeKind) -> factory_json.DotNetRuntimeKind {
+    match k {
+        .NativeNonDotNet => .NativeNonDotNet
+        .NetFrameworkManaged => .NetFrameworkManaged
+        .ModernCoreClrManaged => .ModernCoreClrManaged
+        .DotNetAppHostLauncher => .DotNetAppHostLauncher
+        .UnityMonoRuntime => .UnityMonoRuntime
+        .UnityIl2CppNative => .UnityIl2CppNative
+    }
+}
+
+priv fn convert_dotnet_summary(s: factory_doctor.dotnet.DotNetAuditSummary) -> factory_json.DotNetAuditDto {
+    let bins: Vec<factory_json.DotNetBinaryDto> = Vec.with_capacity(s.binaries.len())
+    for b in s.binaries {
+        let mode_str: Option<str> = match b.clr_mode {
+            .Some(m) => .Some(m.as_str())
+            .None => .None
+        }
+        bins.push(factory_json.DotNetBinaryDto {
+            path: b.path.clone()
+            file_name: b.file_name.clone()
+            is_pe32_plus: b.is_pe32_plus
+            machine: b.machine
+            kind: convert_dotnet_kind(b.kind)
+            clr_mode: move mode_str
+            metadata_version: b.metadata_version.clone()
+            metadata_streams: b.metadata_streams.clone()
+            clr_flags: b.clr_flags
+            is_ready_to_run: b.is_ready_to_run
+            is_strong_name_signed: b.is_strong_name_signed
+            imports_mscoree: b.imports_mscoree
+            imports_hostfxr: b.imports_hostfxr
+            imports_coreclr: b.imports_coreclr
+            imports_mono: b.imports_mono
+            il2cpp_exports: b.il2cpp_exports
+            runtime_config_json: b.runtime_config_json.clone()
+            recommendation: b.recommendation.clone()
+        })
+    }
+    factory_json.DotNetAuditDto {
+        binaries: move bins
+        pure_il_count: s.pure_il_count
+        r2r_count: s.r2r_count
+        mixed_mode_count: s.mixed_mode_count
+        apphost_count: s.apphost_count
+        unity_mono_count: s.unity_mono_count
+        unity_il2cpp_count: s.unity_il2cpp_count
+        native_non_dotnet_count: s.native_non_dotnet_count
+        runtime_configs: s.runtime_configs.clone()
+        global_metadata_dat: s.global_metadata_dat.clone()
+        host_coreclr_dylib: s.host_coreclr_dylib.clone()
+        host_hostfxr_dylib: s.host_hostfxr_dylib.clone()
+        host_mono_dylib: s.host_mono_dylib.clone()
+    }
+}
+
+priv fn cmd_dotnet_audit(
+    opts: GlobalOptions,
+    paths: [str],
+    strip_r2r: Option<str>,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    for p in paths {
+        if !path_exists_any(p) {
+            fail usage_error("path not found: $p")
+        }
+    }
+    if strip_r2r is .Some(out_file) {
+        if paths.len() != 1 || !port_manifest.is_regular_file(paths[0]) {
+            fail usage_error("--strip-r2r requires a single input .NET PE file")
+        }
+        let stripped = try {
+            factory_doctor.dotnet.strip_ready_to_run_file(paths[0], out_file)?
+        } catch {
+            e => fail map_doctor(e)
+        }
+        if opts.json {
+            let o = factory_json.JsonObj.with_capacity(3)
+            o.str("input", paths[0])
+            o.str("output", out_file)
+            o.bool("stripped", stripped)
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("dotnet-audit", o.build()), opts.pretty)
+        }
+        return CliOutput.ok_text("ReadyToRun header stripped=$stripped: ${paths[0]} -> $out_file\n")
+    }
+
+    let summary = try {
+        factory_doctor.dotnet.audit_dotnet_paths(paths, std.sys.Env.var("HOME"))?
+    } catch {
+        e => fail map_doctor(e)
+    }
+    if opts.json {
+        let base = factory_json.dotnet_audit_data_json(convert_dotnet_summary(summary))
+        let data = append_object_fields(base, [member("skipped", skipped_pairs_to_json(summary.skipped))])
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("dotnet-audit", move data), opts.pretty)
+    }
+
+    let b = std.text.Builder.with_capacity(512)
+    b.push_line("=== .NET / CLR / Unity Mono / IL2CPP Audit ===")
+    b.push_line("  Total PE binaries scanned : ${summary.binaries.len()}")
+    b.push_line("  Pure-IL assemblies        : ${summary.pure_il_count}")
+    b.push_line("  ReadyToRun hybrid         : ${summary.r2r_count}")
+    b.push_line("  Mixed-mode C++/CLI        : ${summary.mixed_mode_count}")
+    b.push_line("  .NET AppHost launchers    : ${summary.apphost_count}")
+    b.push_line("  Unity Mono binaries       : ${summary.unity_mono_count}")
+    b.push_line("  Unity IL2CPP binaries     : ${summary.unity_il2cpp_count}")
+    b.push_line("  Native non-.NET binaries  : ${summary.native_non_dotnet_count}")
+    if !summary.runtime_configs.is_empty() {
+        b.push_line("  .runtimeconfig.json files : ${summary.runtime_configs.len()}")
+    }
+    if !summary.global_metadata_dat.is_empty() {
+        b.push_line("  global-metadata.dat files : ${summary.global_metadata_dat.len()}")
+    }
+    for bin in summary.binaries {
+        let arch = if bin.is_pe32_plus { "PE32+" } else { "PE32" }
+        b.push_line("  * ${bin.file_name} [$arch] ${bin.kind.as_str()} — ${bin.recommendation}")
+    }
+    if !summary.skipped.is_empty() {
+        b.push_line("  Skipped                   : ${summary.skipped.len()}")
+    }
+    CliOutput.ok_text(b.finish())
+}
+
+priv fn select_main_exe(files: [str], exe_hint: Option<str>) -> Option<str> {
+    if exe_hint is .Some(hint) {
+        let hint_base = base_file_name(hint)
+        for f in files {
+            if f == hint || std.text.eq_ignore_ascii_case(base_file_name(f), hint_base) {
+                return .Some(f.clone())
+            }
+        }
+        return .Some(hint.clone())
+    }
+    for f in files {
+        if std.text.eq_ignore_ascii_case(std.path.extension_view(f) ?? "", "exe") {
+            return .Some(f.clone())
+        }
+    }
+    if !files.is_empty() { .Some(files[0].clone()) } else { .None }
+}
+
+priv fn cmd_audit_game(
+    opts: GlobalOptions,
+    path: str,
+    exe_hint: Option<str>,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    if !path_exists_any(path) {
+        fail usage_error("path not found: $path")
+    }
+    let root = require_repo_root(opts.repo)?
+    let cat = load_import_catalog(root)?
+    let is_dir = port_manifest.is_directory(path)
+
+    let pe32_exes: Vec<str> = []
+    if !is_dir {
+        if port_manifest.plugins.is_x86_pe32_exe(path) {
+            pe32_exes.push(path.clone())
+        }
+    } else if (try port_manifest.plugins.collect_windows_exes(path)) is .Ok(exes) {
+        for e in exes {
+            if port_manifest.plugins.is_x86_pe32_exe(e) {
+                pe32_exes.push(e.clone())
+            }
+        }
+    }
+
+    let files = collect_pe_files_checked([path.clone()], false)?
+    let artifacts: Vec<factory_doctor.anticheat.AntiCheatArtifactHit> = if is_dir {
+        try {
+            factory_doctor.anticheat.scan_anticheat_dir(path)?
+        } catch {
+            e => fail map_doctor(e)
+        }
+    } else {
+        []
+    }
+
+    if files.is_empty() && !pe32_exes.is_empty() {
+        let reason = factory_catalogs.compatibility.PE32_REASON
+        let code = factory_json.exit_codes.INCOMPATIBLE
+        if opts.json {
+            let o = factory_json.JsonObj.with_capacity(6)
+            o.str("path", path)
+            o.str("readiness", "BLOCKED")
+            o.bool("instruction_scan_performed", false)
+            o.bool("cpu_scan_performed", false)
+            o.str_array("pe32_executables", pe32_exes)
+            o.str_array("blockers", [reason.clone()])
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.with_status("audit-game", code, o.build(), .Some(reason)), opts.pretty)
+        }
+        return CliOutput.text(code, "Readiness: BLOCKED\n  $reason\n", "")
+    }
+    if files.is_empty() && artifacts.is_empty() {
+        fail usage_error("no valid x86-64 PE32+ binaries found in $path")
+    }
+
+    let main_exe = select_main_exe(files, exe_hint)
+    let (pkg_root, single) = split_pkg_target(path)
+    let readiness_rep = match (try factory_doctor.readiness.ImportPackage.discover(pkg_root, single, cat)) {
+        .Ok(pkg) => factory_doctor.readiness.analyze_package_imports(pkg, cat)
+        .Err(e) => factory_doctor.readiness.ImportReadinessReport {
+            cpu_scan_performed: false
+            ranked_findings: []
+            unscanned: [(path.clone(), e.to_string())]
+            modules_scanned: 0
+        }
+    }
+    let dotnet_summary = try {
+        factory_doctor.dotnet.audit_dotnet_paths([path.clone()], std.sys.Env.var("HOME"))?
+    } catch {
+        e => fail map_doctor(e)
+    }
+
+    let sib = build_sibling_exports(files, cat.routes)
+    let win32_audits: Vec<factory_catalogs.win32_db.Win32ImportAudit> = []
+    let ac_dtos: Vec<factory_json.AntiCheatAuditDto> = []
+    let worst_ac: factory_doctor.anticheat.AntiCheatVerdict = .CompatibleClean
+    let detected_profile: Option<factory_catalogs.game_profiles.GameEngineProfile> = .None
+    let total_unresolved: u64 = 0
+
+    for f in files {
+        let .Ok(bytes) = try std.sys.Fs.read(f) else { continue }
+        let .Ok(pe) = try pe_image.Pe.parse(bytes.view_of()) else { continue }
+        let name = base_file_name(f)
+        let wa = factory_catalogs.win32_db.audit_pe_imports_parsed(name, pe, cat.apis, .Some(sib.clone()))
+        total_unresolved += wa.unresolved.len()
+        win32_audits.push(move wa)
+        let ac = factory_doctor.anticheat.audit_pe_anticheat_parsed(name, pe)
+        if ac_severity_rank(ac.verdict) > ac_severity_rank(worst_ac) {
+            worst_ac = ac.verdict
+        }
+        ac_dtos.push(convert_ac_report(ac))
+        if detected_profile.is_none() {
+            if factory_catalogs.game_profiles.detect_pe_game_profile(pe) is .Some(prof) {
+                detected_profile = .Some(move prof)
+            }
+        }
+    }
+
+    let missing_sites: u64 = 0
+    let stub_or_failing_sites: u64 = 0
+    for rf in readiness_rep.ranked_findings {
+        if rf.kind is .Missing {
+            missing_sites += rf.sites
+        } else if rf.kind is .Stub | .Failing {
+            stub_or_failing_sites += rf.sites
+        }
+    }
+    let kernel_artifact = false
+    for h in artifacts {
+        if h.is_kernel_driver { kernel_artifact = true }
+    }
+
+    let has_pe64_exe = false
+    for f in files {
+        if std.text.eq_ignore_ascii_case(std.path.extension_view(f) ?? "", "exe") {
+            has_pe64_exe = true
+        }
+    }
+    let pe32_blocked = !pe32_exes.is_empty() && !has_pe64_exe
+
+    let blockers: Vec<str> = []
+    if !pe32_exes.is_empty() {
+        blockers.push(factory_catalogs.compatibility.PE32_REASON.clone())
+    }
+    if worst_ac is .RequiresKernelDriverFallback || kernel_artifact {
+        blockers.push("Ring-0 kernel driver dependency detected")
+    }
+    let unresolved_total = if total_unresolved > 0 { total_unresolved } else { missing_sites }
+    if unresolved_total > 0 {
+        blockers.push("$unresolved_total unresolved Win32 import(s)")
+    }
+
+    let (readiness_label, code): (str, i32) = if pe32_blocked || worst_ac is .RequiresKernelDriverFallback || kernel_artifact {
+        ("BLOCKED", factory_json.exit_codes.INCOMPATIBLE)
+    } else if unresolved_total > 0 {
+        ("NEEDS_WORK", factory_json.exit_codes.UNRESOLVED_IMPORTS)
+    } else if stub_or_failing_sites > 0 || (worst_ac is .CompatibleViaRuntimeUnpack) {
+        ("NEEDS_WORK", factory_json.exit_codes.OK)
+    } else {
+        ("READY", factory_json.exit_codes.OK)
+    }
+    let err_msg: Option<str> = match code {
+        5 => {
+            if pe32_blocked {
+                .Some(factory_catalogs.compatibility.PE32_REASON.clone())
+            } else {
+                .Some("Ring-0 kernel driver blocker detected")
+            }
+        }
+        3 => .Some("$unresolved_total unresolved Win32 import(s)")
+        _ => .None
+    }
+
+    if opts.json {
+        let rd_obj = factory_json.JsonObj.with_capacity(4)
+        rd_obj.bool("cpu_scan_performed", readiness_rep.cpu_scan_performed)
+        rd_obj.u64("modules_scanned", readiness_rep.modules_scanned)
+        rd_obj.val("ranked_findings", ranked_findings_to_json(readiness_rep.ranked_findings))
+        rd_obj.val("unscanned", skipped_pairs_to_json(readiness_rep.unscanned))
+
+        let ac_base = factory_json.anticheat_audit_data_json(ac_dtos)
+        let ac_obj = append_object_fields(ac_base, [
+            member("worst_verdict", .Str { value: worst_ac.as_str() }),
+            member("instruction_scan_performed", .Bool { value: false }),
+            member("artifact_hits", artifact_hits_to_json(artifacts)),
+        ])
+
+        let prof_val: factory_json.JsonValue = match detected_profile {
+            .Some(p) => {
+                let po = factory_json.JsonObj.with_capacity(4)
+                po.str("profile_id", p.profile_id)
+                po.str("engine_family", p.engine_family)
+                po.str("graphics_apis", p.graphics_apis)
+                po.str("platform_drm_anticheat", p.platform_drm_anticheat)
+                po.build()
+            }
+            .None => .Null
+        }
+
+        let o = factory_json.JsonObj.with_capacity(14)
+        o.str("path", path)
+        o.opt_str("main_exe", main_exe)
+        o.u64("binaries_scanned", files.len())
+        o.str("readiness", readiness_label)
+        o.bool("instruction_scan_performed", false)
+        o.bool("cpu_scan_performed", false)
+        o.bool("shader_scan_performed", false)
+        o.str_array("blockers", blockers)
+        o.val("engine_profile", move prof_val)
+        o.val("imports", factory_json.win32_audit_data_json(win32_audits))
+        o.val("import_readiness", rd_obj.build())
+        o.val("anticheat", move ac_obj)
+        o.val("dotnet", factory_json.dotnet_audit_data_json(convert_dotnet_summary(dotnet_summary)))
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.with_status("audit-game", code, o.build(), err_msg), opts.pretty)
+    }
+
+    let b = std.text.Builder.with_capacity(512)
+    b.push_line("=== Game Static Audit: $path ===")
+    b.push_line("  Main executable            : ${main_exe ?? "(none)"}")
+    b.push_line("  PE32+ binaries scanned     : ${files.len()}")
+    b.push_line("  Readiness                  : $readiness_label")
+    b.push_line("  Anti-cheat worst verdict   : ${worst_ac.as_str()}")
+    b.push_line("  Anti-cheat artifacts       : ${artifacts.len()}")
+    b.push_line("  Unresolved Win32 imports   : $unresolved_total")
+    b.push_line("  Stub/failing import sites  : $stub_or_failing_sites")
+    let prof_desc = match detected_profile {
+        .Some(p) => "${p.profile_id} (${p.engine_family})"
+        .None => "(none detected)"
+    }
+    b.push_line("  Detected engine profile    : $prof_desc")
+    b.push_line("  .NET binaries inspected    : ${dotnet_summary.binaries.len()}")
+    b.push_line("  instruction_scan_performed : false")
+    b.push_line("  cpu_scan_performed         : false")
+    for bl in blockers {
+        b.push_line("  [BLOCKER] $bl")
+    }
+    CliOutput.text(code, b.finish(), "")
+}
+
+// ---------------------------------------------------------------------------
+// 11. report-diff <old> <new>
+// ---------------------------------------------------------------------------
+
+priv fn boot_summary_json(r: factory_doctor.report_diff.BootReport) -> factory_json.JsonValue {
+    let o = factory_json.JsonObj.with_capacity(9)
+    o.str("exe", r.exe)
+    o.str("exit_kind", r.exit_kind)
+    match r.exit_code {
+        .Some(c) => o.u64("exit_code", c)
+        .None => o.null("exit_code")
+    }
+    o.u64("elapsed_ms", r.elapsed_ms)
+    o.u64("frames_presented", r.frames_presented)
+    o.str("graphics_api", r.graphics_api)
+    o.str("exec_mode", r.exec_mode)
+    o.u64("unresolved_imports_count", r.unresolved_imports.len())
+    o.u64("stub_total_hits", r.stubs.total_hits)
+    o.build()
+}
+
+priv fn count_pairs_json(pairs: [(str, u64)]) -> factory_json.JsonValue {
+    let items: Vec<factory_json.JsonValue> = Vec.with_capacity(pairs.len())
+    for p in pairs {
+        let o = factory_json.JsonObj.with_capacity(2)
+        o.str("name", p.0)
+        o.u64("count", p.1)
+        items.push(o.build())
+    }
+    .Array { items }
+}
+
+priv fn changed_triples_json(items_in: [(str, u64, u64)]) -> factory_json.JsonValue {
+    let items: Vec<factory_json.JsonValue> = Vec.with_capacity(items_in.len())
+    for t in items_in {
+        let o = factory_json.JsonObj.with_capacity(3)
+        o.str("name", t.0)
+        o.u64("before", t.1)
+        o.u64("after", t.2)
+        items.push(o.build())
+    }
+    .Array { items }
+}
+
+priv fn cmd_report_diff(
+    opts: GlobalOptions,
+    old_path: str,
+    new_path: str,
+) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+    if !path_exists_any(old_path) {
+        fail usage_error("report file not found: $old_path")
+    }
+    if !path_exists_any(new_path) {
+        fail usage_error("report file not found: $new_path")
+    }
+    let old_raw = try { factory_doctor.read_text_file(old_path)? } catch { e => fail map_doctor(e) }
+    let new_raw = try { factory_doctor.read_text_file(new_path)? } catch { e => fail map_doctor(e) }
+    let before = try { factory_doctor.report_diff.parse_boot_report(old_raw)? } catch { e => fail map_doctor(e) }
+    let after = try { factory_doctor.report_diff.parse_boot_report(new_raw)? } catch { e => fail map_doctor(e) }
+    let diff = factory_doctor.report_diff.diff_boot_reports(before, after)
+
+    if opts.json {
+        let has_regressions = !diff.new_fatal_blockers.is_empty() || !diff.new_unresolved_imports.is_empty()
+        let do_obj = factory_json.JsonObj.with_capacity(12)
+        do_obj.bool("has_regressions", has_regressions)
+        do_obj.str_array("new_fatal_blockers", diff.new_fatal_blockers)
+        do_obj.str_array("fixed_fatal_blockers", diff.fixed_fatal_blockers)
+        do_obj.str_array("new_unresolved_imports", diff.new_unresolved_imports)
+        do_obj.str_array("fixed_unresolved_imports", diff.fixed_unresolved_imports)
+        do_obj.val("new_mnemonics", count_pairs_json(diff.new_mnemonics))
+        do_obj.val("gone_mnemonics", count_pairs_json(diff.gone_mnemonics))
+        do_obj.val("changed_mnemonics", changed_triples_json(diff.changed_mnemonics))
+        do_obj.val("new_fallback_sites", count_pairs_json(diff.new_fallback_sites))
+        do_obj.val("gone_fallback_sites", count_pairs_json(diff.gone_fallback_sites))
+        do_obj.val("new_jit_compiles", count_pairs_json(diff.new_jit_compiles))
+        do_obj.val("gone_jit_compiles", count_pairs_json(diff.gone_jit_compiles))
+
+        let o = factory_json.JsonObj.with_capacity(5)
+        o.str("before_path", old_path)
+        o.str("after_path", new_path)
+        o.val("before", boot_summary_json(before))
+        o.val("after", boot_summary_json(after))
+        o.val("diff", do_obj.build())
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("report-diff", o.build()), opts.pretty)
+    }
+    CliOutput.ok_text(factory_doctor.report_diff.format_boot_report_diff(before, after))
+}
+
+// ---------------------------------------------------------------------------
+// 12. knobs [--filter <q>]
+// ---------------------------------------------------------------------------
+
+priv fn knob_matches(r: port_manifest.knobs.ResolvedKnob, ql: str) -> bool {
+    if contains_ci(r.spec.name, ql) || contains_ci(r.spec.description, ql) {
+        return true
+    }
+    for a in r.spec.aliases {
+        if contains_ci(a, ql) { return true }
+    }
+    for c in r.spec.crates {
+        if contains_ci(c, ql) { return true }
+    }
+    false
+}
+
+priv fn cmd_knobs(opts: GlobalOptions, filter: Option<str>) -> CliOutput needs { std.sys.Env } fails { CmdError } {
+    let all = port_manifest.knobs.resolve_all(.None)
+    let total_count = all.len()
+    let filtered: Vec<port_manifest.knobs.ResolvedKnob> = match filter {
+        .Some(q) => {
+            let ql = port_manifest.to_ascii_lower(q)
+            let out: Vec<port_manifest.knobs.ResolvedKnob> = []
+            for r in all {
+                if knob_matches(r, ql) {
+                    out.push(r.clone())
+                }
+            }
+            out
+        }
+        .None => all
+    }
+    if opts.json {
+        let aot_hash = port_manifest.knobs.aot_key_hash()
+        let raw_json = port_manifest.knobs.format_json(filtered, .None, aot_hash)
+        let base = try { factory_json.parse_json(raw_json)? } catch { e => fail map_json(e) }
+        let filter_val: factory_json.JsonValue = match filter {
+            .Some(q) => .Str { value: q.clone() }
+            .None => .Null
+        }
+        let extra: Vec<factory_json.JsonMember> = [
+            member("total_count", .UInt { value: total_count }),
+            member("filter", move filter_val),
+        ]
+        let data = append_object_fields(base, move extra)
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("knobs", move data), opts.pretty)
+    }
+    CliOutput.ok_text(port_manifest.knobs.format_table(filtered, .None))
+}
+
+// ---------------------------------------------------------------------------
+// 13. status
+// ---------------------------------------------------------------------------
+
+priv struct CatalogFileStatus {
+    rel_path: str
+    exists: bool
+    line_count: Option<u64>
+}
+
+priv fn probe_catalog_file(root: str, rel_path: str) -> CatalogFileStatus needs { std.sys.Fs } {
+    let full = std.path.join(root, rel_path)
+    match factory_catalogs.read_text_opt(full) {
+        .Some(raw) => CatalogFileStatus { rel_path: rel_path.clone(), exists: true, line_count: .Some(factory_doctor.count_lines(raw)) }
+        .None => CatalogFileStatus { rel_path: rel_path.clone(), exists: false, line_count: .None }
+    }
+}
+
+priv fn build_honest_store_status() -> factory_json.StoreStatusReport {
+    let warn = "store integration $DEFERRED_WAVE5_MSG"
+    factory_json.StoreStatusReport {
+        stores: [
+            factory_json.StoreStatusEntry {
+                store: "steam"
+                account: "none"
+                logged_in: false
+                state: "unported"
+                offline: true
+                tool_installed: false
+                username: .Null
+                steam_id64: .Null
+                local_client_remembered: .Present { value: false }
+                warning: .Present { value: warn.clone() }
+            },
+            factory_json.StoreStatusEntry {
+                store: "epic"
+                account: "none"
+                logged_in: false
+                state: "unported"
+                offline: true
+                tool_installed: false
+                display_name: .Null
+                warning: .Present { value: move warn }
+            },
+        ]
+    }
+}
+
+priv fn cmd_status(opts: GlobalOptions) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let root_opt = find_repo_root(opts.repo)?
+    let store_report = build_honest_store_status()
+    let ops_count = factory_catalogs.ops_db.ops_catalog().len()
+    let gp_count = factory_catalogs.game_profiles.top_game_profiles().len()
+    let knob_count = port_manifest.knobs.count()
+
+    let rel_files: [str; 6] = [
+        "db/ops_x86_to_arm64.tsv",
+        "db/win32_apis.tsv",
+        "db/stub_inventory.tsv",
+        "db/compatibility.tsv",
+        "db/game_profiles.tsv",
+        "docs/stub-backlog.md",
+    ]
+    let file_statuses: Vec<CatalogFileStatus> = []
+    if root_opt is .Some(root) {
+        for rf in rel_files {
+            file_statuses.push(probe_catalog_file(root, rf))
+        }
+    }
+
+    if opts.json {
+        let store_base = try {
+            factory_json.parse_json(store_report.to_json())?
+        } catch {
+            e => fail map_json(e)
+        }
+        let cli_obj = factory_json.JsonObj.with_capacity(3)
+        cli_obj.str("version", CLI_VERSION)
+        cli_obj.str("implementation", "blood")
+        cli_obj.u64("schema_version", factory_json.SCHEMA_VERSION.to_u64())
+
+        let ws_obj = factory_json.JsonObj.with_capacity(6)
+        match root_opt {
+            .Some(root) => {
+                ws_obj.bool("found", true)
+                ws_obj.str("root", root)
+                ws_obj.bool("has_cargo_toml", port_manifest.is_regular_file(std.path.join(root, "Cargo.toml")))
+                ws_obj.bool("has_blood_workspace", port_manifest.is_regular_file(std.path.join(root, "blood/workspace.blood")))
+                ws_obj.bool("has_win32_rt_src", port_manifest.is_directory(std.path.join(root, "crates/win32-rt/src")))
+                let cats: Vec<factory_json.JsonValue> = Vec.with_capacity(file_statuses.len())
+                for fs in file_statuses {
+                    let co = factory_json.JsonObj.with_capacity(3)
+                    co.str("path", fs.rel_path)
+                    co.bool("exists", fs.exists)
+                    match fs.line_count {
+                        .Some(n) => co.u64("line_count", n)
+                        .None => co.null("line_count")
+                    }
+                    cats.push(co.build())
+                }
+                ws_obj.val("catalog_files", .Array { items: cats })
+            }
+            .None => {
+                ws_obj.bool("found", false)
+                ws_obj.null("root")
+                ws_obj.val("catalog_files", .Array { items: [] })
+            }
+        }
+
+        let builtin_obj = factory_json.JsonObj.with_capacity(3)
+        builtin_obj.u64("ops_catalog_families", ops_count)
+        builtin_obj.u64("game_profiles", gp_count)
+        builtin_obj.u64("knobs", knob_count)
+
+        let ios_obj = factory_json.JsonObj.with_capacity(4)
+        ios_obj.bool("scanned", false)
+        ios_obj.str("state", "unported")
+        ios_obj.val("devices", .Array { items: [] })
+        ios_obj.str("warning", "iOS device discovery $DEFERRED_WAVE5_MSG")
+
+        let subs_obj = factory_json.JsonObj.with_capacity(2)
+        subs_obj.str_array("ported", [
+            "doctor", "win32-sync", "win32-audit", "stub-sync", "stub-backlog",
+            "ops-db", "stats", "compatibility", "audit-game", "anticheat-audit",
+            "dotnet-audit", "report-diff", "knobs", "status",
+        ])
+        subs_obj.str_array("deferred_wave5", [
+            "store", "accounts", "steam", "ios", "bundles", "aot", "shader",
+            "scan", "diagnostics", "launcher", "sdk",
+        ])
+
+        let data = append_object_fields(store_base, [
+            member("cli", cli_obj.build()),
+            member("workspace", ws_obj.build()),
+            member("builtin_catalogs", builtin_obj.build()),
+            member("ios_devices", ios_obj.build()),
+            member("subsystems", subs_obj.build()),
+        ])
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("status", move data), opts.pretty)
+    }
+
+    let b = std.text.Builder.with_capacity(512)
+    b.push_line("=== Port Factory Status ($CLI_VERSION, Blood) ===")
+    match root_opt {
+        .Some(root) => {
+            b.push_line("  Repository root : $root")
+            for fs in file_statuses {
+                match fs.line_count {
+                    .Some(n) => b.push_line("  [OK]      ${fs.rel_path} ($n lines)")
+                    .None => b.push_line("  [MISSING] ${fs.rel_path}")
+                }
+            }
+        }
+        .None => {
+            b.push_line("  Repository root : (not found; pass --repo <path>)")
+        }
+    }
+    b.push_line("  Built-in counts : $ops_count ops families, $gp_count game profiles, $knob_count knobs")
+    b.push_line("  Stores          : unported ($DEFERRED_WAVE5_MSG)")
+    b.push_line("  iOS devices     : unported ($DEFERRED_WAVE5_MSG)")
+    CliOutput.ok_text(b.finish())
+}

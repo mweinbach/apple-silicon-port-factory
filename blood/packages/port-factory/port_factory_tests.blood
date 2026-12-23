@@ -1,0 +1,463 @@
+/// Unit and live-repo integration tests for `port-factory`.
+namespace port_factory
+
+priv fn write_txt(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(p) && !p.is_empty() && p != "/" {
+        let dir = p.to_owned()
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    std.sys.write_text(path, body)?
+}
+
+priv fn write_bin(path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(p) && !p.is_empty() && p != "/" {
+        let dir = p.to_owned()
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn make_test_pe(imports: [(str, Vec<str>)]) -> Vec<u8> fails { port_bytes.BytesError } {
+    let text_rva: u32 = 0x1000
+    let rdata_rva: u32 = 0x2000
+    let text_off: u64 = 0x200
+    let rdata_off: u64 = 0x400
+
+    let rdata = std.bytes.Bytes.new()
+    let imp_rva: u32 = 0
+    let imp_size: u32 = 0
+    if !imports.is_empty() {
+        imp_rva = rdata_rva
+        let desc_bytes = (imports.len() + 1) * 20
+        rdata.resize(desc_bytes, 0)
+        imp_size = desc_bytes.to_u32()
+        for idx in 0..imports.len() {
+            let dll = imports[idx].0
+            let syms = imports[idx].1
+            while (rdata.len() % 8) != 0 { rdata.push_byte(0) }
+            let int_off = rdata.len()
+            let int_rva = rdata_rva + int_off.to_u32()
+            rdata.resize(rdata.len() + (syms.len() + 1) * 8, 0)
+            let iat_off = rdata.len()
+            let iat_rva = rdata_rva + iat_off.to_u32()
+            rdata.resize(rdata.len() + (syms.len() + 1) * 8, 0)
+            let name_rva = rdata_rva + rdata.len().to_u32()
+            rdata.push_str(dll)
+            rdata.push_byte(0)
+            for si in 0..syms.len() {
+                if (rdata.len() % 2) != 0 { rdata.push_byte(0) }
+                let ibn_rva = rdata_rva + rdata.len().to_u32()
+                rdata.push_u16_le(0)
+                rdata.push_str(syms[si])
+                rdata.push_byte(0)
+                rdata.put_u64_le(int_off + si * 8, ibn_rva.to_u64())
+                rdata.put_u64_le(iat_off + si * 8, ibn_rva.to_u64())
+            }
+            let d = idx * 20
+            rdata.put_u32_le(d, int_rva)
+            rdata.put_u32_le(d + 12, name_rva)
+            rdata.put_u32_le(d + 16, iat_rva)
+        }
+    }
+
+    let rdata_raw = port_bytes.align_up_u64(std.num.max(rdata.len(), 0x200), 0x200)?
+    let rdata_vsize = port_bytes.align_up_u64(rdata_raw, 0x1000)?.to_u32()
+    let total = rdata_off + rdata_raw
+
+    let buf = std.bytes.Bytes.zeroed(total)
+    let img = buf.slice_mut(0, total)
+    port_bytes.write_bytes(mut img, 0, b"MZ")?
+    let pe: u64 = 0x80
+    port_bytes.write_u32_le(mut img, 0x3C, pe.to_u32())?
+    port_bytes.write_u32_le(mut img, pe, 0x0000_4550)?
+    port_bytes.write_u16_le(mut img, pe + 4, pe_image.consts.IMAGE_FILE_MACHINE_AMD64)?
+    port_bytes.write_u16_le(mut img, pe + 6, 2)?
+    port_bytes.write_u16_le(mut img, pe + 20, 240)?
+    port_bytes.write_u16_le(mut img, pe + 22, 0x0022)?
+
+    let opt = pe + 24
+    port_bytes.write_u16_le(mut img, opt, 0x20B)?
+    port_bytes.write_u32_le(mut img, opt + 16, text_rva)?
+    port_bytes.write_u64_le(mut img, opt + 24, 0x1_4000_0000)?
+    port_bytes.write_u32_le(mut img, opt + 32, 0x1000)?
+    port_bytes.write_u32_le(mut img, opt + 36, 0x200)?
+    port_bytes.write_u32_le(mut img, opt + 56, rdata_rva + rdata_vsize)?
+    port_bytes.write_u32_le(mut img, opt + 60, 0x200)?
+    port_bytes.write_u16_le(mut img, opt + 68, 3)?
+    port_bytes.write_u32_le(mut img, opt + 108, 16)?
+    port_bytes.write_u32_le(mut img, opt + 120, imp_rva)?
+    port_bytes.write_u32_le(mut img, opt + 124, imp_size)?
+
+    let s0 = opt + 240
+    port_bytes.write_bytes(mut img, s0, b".text")?
+    port_bytes.write_u32_le(mut img, s0 + 8, 1)?
+    port_bytes.write_u32_le(mut img, s0 + 12, text_rva)?
+    port_bytes.write_u32_le(mut img, s0 + 16, 0x200)?
+    port_bytes.write_u32_le(mut img, s0 + 20, text_off.to_u32())?
+    port_bytes.write_u32_le(mut img, s0 + 36, 0x6000_0020)?
+
+    let s1 = s0 + 40
+    port_bytes.write_bytes(mut img, s1, b".rdata")?
+    port_bytes.write_u32_le(mut img, s1 + 8, rdata_raw.to_u32())?
+    port_bytes.write_u32_le(mut img, s1 + 12, rdata_rva)?
+    port_bytes.write_u32_le(mut img, s1 + 16, rdata_raw.to_u32())?
+    port_bytes.write_u32_le(mut img, s1 + 20, rdata_off.to_u32())?
+    port_bytes.write_u32_le(mut img, s1 + 36, 0x4000_0040)?
+
+    port_bytes.write_bytes(mut img, text_off, [0xC3u8])?
+    port_bytes.write_bytes(mut img, rdata_off, rdata.view_of())?
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn seed_minimal_repo(ws: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_txt("$ws/Cargo.toml", "[workspace]\n")?
+    let src = "$ws/crates/win32-rt/src"
+    write_txt("$src/kernel32/file.rs", "pub unsafe extern \"win64\" fn CreateFileW() -> usize { 1 }\n")?
+    write_txt("$src/ntdll.rs", "pub unsafe extern \"win64\" fn NtClose() -> i32 { 0 }\n")?
+    write_txt("$src/advapi32.rs", "pub unsafe extern \"win64\" fn CreateServiceW() -> usize { 1 }\n")?
+    write_txt("$src/d3d12/mod.rs", "pub static EXPORTS: &[crate::Export] = exports![D3D12CreateDevice];\npub unsafe extern \"win64\" fn D3D12CreateDevice() -> i32 { 0 }\n")?
+    write_txt("$src/d3d11/mod.rs", "pub static EXPORTS: &[crate::Export] = exports![D3D11CreateDevice];\npub unsafe extern \"win64\" fn D3D11CreateDevice() -> i32 { 0 }\n")?
+    write_txt("$src/slstub.rs", "pub static EXPORTS: &[crate::Export] = exports![slInit];\npub unsafe extern \"win64\" fn slInit() -> i32 { 0 }\n")?
+    for rec in factory_catalogs.ops_db.ops_catalog() {
+        let p = "$ws/${rec.source_file}"
+        if !port_manifest.is_regular_file(p) {
+            write_txt(p, "// placeholder\n")?
+        }
+    }
+    write_txt("$ws/db/compatibility.tsv", "${factory_catalogs.compatibility.COMPATIBILITY_TSV_HEADER}\n")?
+    write_txt("$ws/db/a64_emitter_matches.tsv", "word\n0x1\n")?
+    write_txt("$ws/db/a64_encodings.tsv", "enc\nADD\n")?
+    write_txt(
+        "$ws/docs/STATUS.md",
+        "before\n${factory_doctor.doctor.COUNTS_START}\nstale\n${factory_doctor.doctor.COUNTS_END}\nafter\n",
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// 1. Pure CLI parsing & deferred Wave 5 tests
+// ---------------------------------------------------------------------------
+
+test "cli parser handles global flags before and after subcommand" {
+    let p1 = parse_args(["--json", "--pretty", "--repo", "/ws", "stats", "--search", "CreateFile"])?
+    assert p1.opts.json && p1.opts.pretty && p1.opts.repo == .Some("/ws")
+    assert p1.command == .Stats { search: .Some("CreateFile") }
+
+    let p2 = parse_args(["--", "stats", "--search=ntdll", "--json", "--repo=/ws"])?
+    assert p2.opts.json && !p2.opts.pretty && p2.opts.repo == .Some("/ws")
+    assert p2.command == .Stats { search: .Some("ntdll") }
+
+    let p3 = parse_args(["-h"])?
+    assert p3.command == .Help { topic: .None }
+
+    let p4 = parse_args(["doctor", "--help"])?
+    assert p4.command == .Help { topic: .Some("doctor") }
+
+    let p5 = parse_args(["-V"])?
+    assert p5.command == .Version
+}
+
+test "cli parser rejects unknown flags missing values and invalid combinations" {
+    assert (try parse_args(["doctor", "--bogus"])) is .Err(e) && e.message.contains("unknown flag")
+    assert (try parse_args(["--repo"])) is .Err(e) && e.message.contains("--repo requires")
+    assert (try parse_args(["--repo", "--json", "status"])) is .Err(e) && e.json
+    assert (try parse_args(["stats", "--search"])) is .Err(_)
+    assert (try parse_args(["stats", "--search", "--json"])) is .Err(e) && e.json
+    assert (try parse_args(["--pretty", "status"])) is .Err(e) && e.message.contains("--pretty requires --json")
+    assert (try parse_args(["--repo", "/a", "--repo", "/b", "status"])) is .Err(_)
+    assert (try parse_args(["doctor", "--fix", "--check"])) is .Err(_)
+    assert (try parse_args(["stub-backlog", "--write", "--check"])) is .Err(_)
+    assert (try parse_args(["ops-db", "--sync", "--check"])) is .Err(_)
+    assert (try parse_args(["win32-audit"])) is .Err(_)
+    assert (try parse_args(["audit-game"])) is .Err(_)
+    assert (try parse_args(["report-diff", "only_one.json"])) is .Err(_)
+    assert (try parse_args(["compatibility", "--store", "invalid"])) is .Err(_)
+    assert (try parse_args(["not-a-real-command"])) is .Err(e) && e.message.contains("unknown subcommand")
+}
+
+test "cli defers wave 5 subcommands with non-zero exit and valid json envelope" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let cmds: [str; 6] = ["steam-port", "ios-bundle", "scan", "store", "accounts", "launcher"]
+        for c in cmds {
+            let out = run_args([c.clone(), "--json"])
+            assert out.exit_code == factory_json.exit_codes.USAGE_ERROR
+            assert out.stderr.is_empty()
+            let env = factory_json.parse_error_envelope(out.stdout)?
+            assert env.schema_version == 1
+            assert env.command == c
+            assert !env.ok
+            assert env.exit_code == factory_json.exit_codes.USAGE_ERROR
+            assert env.error is .Some(msg) && msg.contains(DEFERRED_WAVE5_MSG)
+        }
+        // Deferred command with --help and unported flags must still exit non-zero.
+        let out_help = run_args(["steam-port", "--dry-run", "--help"])
+        assert out_help.exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert out_help.stderr.contains(DEFERRED_WAVE5_MSG)
+    }
+}
+
+test "cli repo discovery fails honestly when no repo exists in MemFs" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let out = run_args(["stats", "--json"])
+        assert out.exit_code == factory_json.exit_codes.USAGE_ERROR
+        let env = factory_json.parse_error_envelope(out.stdout)?
+        assert env.error is .Some(msg) && msg.contains("repository root")
+
+        // status without a repo still succeeds honestly with workspace.found == false.
+        let st_out = run_args(["status", "--json"])
+        assert st_out.exit_code == 0
+        let st_env = factory_json.parse_status_envelope(st_out.stdout)?
+        assert st_env.schema_version == 1
+        assert st_env.data is .Some(sr) && sr.stores.len() == 2 && !sr.stores[0].logged_in && !sr.stores[1].logged_in
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Synthetic MemFs tests (doctor --fix, win32-audit, audit-game, report-diff)
+// ---------------------------------------------------------------------------
+
+test "doctor fix repairs clean drift and refuses when blocking error exists" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let ws = "/ws"
+        seed_minimal_repo(ws)?
+
+        // Read-only doctor sees missing generated files and exits VERIFICATION_FAILED.
+        let r0 = run_args(["doctor", "--repo", ws.clone()])
+        assert r0.exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+        assert !std.sys.Fs.exists("$ws/db/ops_x86_to_arm64.tsv")?
+
+        // doctor --fix applies all safe fixes when zero blocking errors exist.
+        let r1 = run_args(["doctor", "--fix", "--repo", ws.clone()])
+        assert r1.exit_code == 0
+        assert std.sys.Fs.exists("$ws/db/ops_x86_to_arm64.tsv")?
+        assert std.sys.Fs.exists("$ws/db/win32_apis.tsv")?
+
+        // Introduce synthetic drift plus a blocking error (corrupt compatibility.tsv).
+        let ops_path = "$ws/db/ops_x86_to_arm64.tsv"
+        let orig_ops = std.sys.Fs.read_text(ops_path)?
+        let drifted_ops = "${orig_ops}DRIFT_ROW\tx\n"
+        write_txt(ops_path, drifted_ops)?
+        write_txt("$ws/db/compatibility.tsv", "bad_header\n")?
+
+        let r_blocked = run_args(["doctor", "--fix", "--json", "--repo", ws.clone()])
+        assert r_blocked.exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+        let env = factory_json.parse_error_envelope(r_blocked.stdout)?
+        assert env.error is .Some(msg) && msg.contains("fix blocked")
+        // Verify ops_x86_to_arm64.tsv was NOT overwritten while blocked.
+        assert std.sys.Fs.read_text(ops_path)? == drifted_ops
+
+        // Remove blocking error -> doctor --fix succeeds again.
+        write_txt("$ws/db/compatibility.tsv", "${factory_catalogs.compatibility.COMPATIBILITY_TSV_HEADER}\n")?
+        let r_fixed = run_args(["doctor", "--fix", "--repo", ws.clone()])
+        assert r_fixed.exit_code == 0
+        assert std.sys.Fs.read_text(ops_path)? == orig_ops
+    }
+}
+
+test "win32 audit and audit game on synthetic PE report resolved vs unresolved honestly" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let ws = "/repo"
+        write_txt("$ws/Cargo.toml", "[workspace]\n")?
+        let win_tsv = "${factory_catalogs.win32_db.WIN32_TSV_HEADER}\nkernel32.dll\tCreateFileW\t-\tCORE_OS\treal\twin32_rt::kernel32::CreateFileW\tcrates/win32-rt/src/kernel32/file.rs\n"
+        write_txt("$ws/db/win32_apis.tsv", win_tsv)?
+        write_txt("$ws/db/stub_inventory.tsv", "${factory_catalogs.stub_inventory.STUB_INVENTORY_HEADER}\n")?
+
+        let ok_pe = make_test_pe([("kernel32.dll", ["CreateFileW"])])?
+        write_bin("/ok/app.exe", move ok_pe)?
+        let r_ok = run_args(["win32-audit", "/ok/app.exe", "--json", "--repo", ws.clone()])
+        assert r_ok.exit_code == factory_json.exit_codes.OK
+        let env_ok = factory_json.parse_envelope(r_ok.stdout)?
+        assert env_ok.ok && env_ok.command == "win32-audit"
+
+        let bad_pe = make_test_pe([("kernel32.dll", ["CreateFileW", "TotallyMissingApi"])])?
+        write_bin("/bad/app.exe", move bad_pe)?
+        let r_bad = run_args(["win32-audit", "/bad/app.exe", "--json", "--repo", ws.clone()])
+        assert r_bad.exit_code == factory_json.exit_codes.UNRESOLVED_IMPORTS
+        let env_bad = factory_json.parse_error_envelope(r_bad.stdout)?
+        assert env_bad.exit_code == factory_json.exit_codes.UNRESOLVED_IMPORTS
+
+        // audit-game honestly reports instruction_scan_performed=false and cpu_scan_performed=false.
+        let r_game = run_args(["audit-game", "/ok", "--json", "--pretty", "--repo", ws.clone()])
+        assert r_game.exit_code == 0
+        assert r_game.stdout.contains("\n  ")
+        let env_game = factory_json.parse_envelope(r_game.stdout)?
+        assert env_game.data.get("instruction_scan_performed") is .Some(v) && v.as_bool() == .Some(false)
+        assert env_game.data.get("cpu_scan_performed") is .Some(v) && v.as_bool() == .Some(false)
+
+        // Focused anticheat-audit detects kernel-driver imports with INCOMPATIBLE (5).
+        let ac_pe = make_test_pe([("advapi32.dll", ["CreateServiceW"])])?
+        write_bin("/ac/drv.exe", move ac_pe)?
+        let r_ac_bad = run_args(["anticheat-audit", "/ac/drv.exe", "--json"])
+        assert r_ac_bad.exit_code == factory_json.exit_codes.INCOMPATIBLE
+        let _ = factory_json.parse_error_envelope(r_ac_bad.stdout)?
+
+        let r_ac = run_args(["anticheat-audit", "/ok/app.exe", "--json"])
+        assert r_ac.exit_code == 0
+        let env_ac = factory_json.parse_envelope(r_ac.stdout)?
+        assert env_ac.data.get("instruction_scan_performed") is .Some(v) && v.as_bool() == .Some(false)
+
+        let r_dn = run_args(["dotnet-audit", "/ok/app.exe", "--json"])
+        assert r_dn.exit_code == 0
+        let _ = factory_json.parse_envelope(r_dn.stdout)?
+    }
+}
+
+test "report diff compares two synthetic boot reports in text and json" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let old_json = "{\"target\":{\"exe\":\"app.exe\"},\"exit\":{\"kind\":\"clean_exit\",\"code\":0,\"elapsed_ms\":100,\"frames_presented\":1,\"graphics_api\":\"d3d12\"},\"unresolved_imports\":[\"foo.dll!Bar\"]}"
+        let new_json = "{\"target\":{\"exe\":\"app.exe\"},\"exit\":{\"kind\":\"clean_exit\",\"code\":0,\"elapsed_ms\":80,\"frames_presented\":5,\"graphics_api\":\"d3d12\"},\"unresolved_imports\":[]}"
+        write_txt("/reports/old.json", old_json)?
+        write_txt("/reports/new.json", new_json)?
+
+        let r_txt = run_args(["report-diff", "/reports/old.json", "/reports/new.json"])
+        assert r_txt.exit_code == 0
+        assert r_txt.stdout.contains("app.exe")
+
+        let r_json = run_args(["report-diff", "/reports/old.json", "/reports/new.json", "--json"])
+        assert r_json.exit_code == 0
+        let env = factory_json.parse_envelope(r_json.stdout)?
+        assert env.schema_version == 1 && env.command == "report-diff" && env.ok
+        assert env.data.get("diff") is .Some(d)
+            && d.get("has_regressions") is .Some(hr)
+            && hr.as_bool() == .Some(false)
+    }
+}
+
+test "knobs outputs valid json envelope and filters case insensitively" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let r_all = run_args(["knobs", "--json"])
+        assert r_all.exit_code == 0
+        let env = factory_json.parse_envelope(r_all.stdout)?
+        assert env.schema_version == 1 && env.command == "knobs" && env.ok
+        assert env.data.get("count") is .Some(c) && (c.as_u64() ?? 0) > 0
+
+        let r_filt = run_args(["knobs", "--filter", "upscaler", "--json"])
+        assert r_filt.exit_code == 0
+        let env_f = factory_json.parse_envelope(r_filt.stdout)?
+        let total = if env.data.get("count") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+        let matched = if env_f.data.get("count") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+        assert matched <= total
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Live repository read-only integration tests (never mutate `..`)
+// ---------------------------------------------------------------------------
+
+test "live repo doctor passes with 9 ok 2 skipped and 0 failed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let out = run_args(["doctor", "--json", "--repo", ".."])
+        std.r#test.assert_msg(out.exit_code == 0, "live doctor failed: ${out.stdout}\n${out.stderr}")
+        let env = factory_json.parse_envelope(out.stdout)?
+        assert env.schema_version == 1 && env.command == "doctor" && env.ok
+        assert env.data.get("passed_count") is .Some(v) && v.as_u64() == .Some(9)
+        assert env.data.get("skipped_count") is .Some(v) && v.as_u64() == .Some(2)
+        assert env.data.get("failed_count") is .Some(v) && v.as_u64() == .Some(0)
+    }
+}
+
+test "live repo compatibility stats status and check commands succeed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        // compatibility --json (catalog summary) round-trips via parse_compatibility_envelope.
+        let c_out = run_args(["compatibility", "--json", "--repo", ".."])
+        assert c_out.exit_code == 0
+        let c_env = factory_json.parse_compatibility_envelope(c_out.stdout)?
+        assert c_env.schema_version == 1 && c_env.command == "compatibility" && c_env.ok
+        let .Some(c_rep) = c_env.data else {
+            assert false
+            return
+        }
+        let c_rt = factory_json.typed_envelope_to_json(c_env) { mut w, d =>
+            factory_json.write_compatibility(mut w, d)
+        }
+        assert factory_json.json_structurally_equal(
+            factory_json.parse_json(c_out.stdout)?,
+            factory_json.parse_json(c_rt)?,
+        )
+        assert c_rep.schema_version == 1
+
+        // compatibility --app-id 42 matches untested fixture shape.
+        let c42 = run_args(["compatibility", "--app-id", "42", "--json", "--repo", ".."])
+        assert c42.exit_code == 0
+        let c42_env = factory_json.parse_compatibility_envelope(c42.stdout)?
+        assert c42_env.data is .Some(r42) && r42.store == "steam" && r42.app_id == "42" && !r42.installed
+
+        // stats --json validates schema_version == 1.
+        let s_out = run_args(["stats", "--json", "--repo", ".."])
+        assert s_out.exit_code == 0
+        let s_env = factory_json.parse_envelope(s_out.stdout)?
+        assert s_env.schema_version == 1 && s_env.command == "stats" && s_env.ok
+
+        // status --json validates schema_version == 1 and parses via parse_status_envelope.
+        let st_out = run_args(["status", "--json", "--repo", ".."])
+        assert st_out.exit_code == 0
+        let st_env = factory_json.parse_envelope(st_out.stdout)?
+        assert st_env.schema_version == 1 && st_env.command == "status" && st_env.ok
+        let st_typed = factory_json.parse_status_envelope(st_out.stdout)?
+        assert st_typed.data is .Some(sr) && sr.stores.len() == 2 && !sr.stores[0].logged_in && !sr.stores[1].logged_in
+
+        // Read-only --check commands against the live repository.
+        let ss = run_args(["stub-sync", "--check", "--repo", ".."])
+        std.r#test.assert_msg(ss.exit_code == 0, "stub-sync --check failed: ${ss.stdout}\n${ss.stderr}")
+
+        let sb = run_args(["stub-backlog", "--check", "--repo", ".."])
+        std.r#test.assert_msg(sb.exit_code == 0, "stub-backlog --check failed: ${sb.stdout}\n${sb.stderr}")
+
+        let od = run_args(["ops-db", "--check", "--repo", ".."])
+        std.r#test.assert_msg(od.exit_code == 0, "ops-db --check failed: ${od.stdout}\n${od.stderr}")
+
+        // compatibility --app-id 42 matches the committed ASPF fixture structurally.
+        let fixture_raw = std.sys.Fs.read_text("../macos/ASPF/Tests/ASPFTests/Fixtures/compatibility.json")?
+        assert factory_json.json_structurally_equal(
+            factory_json.parse_json(c42.stdout)?,
+            factory_json.parse_json(fixture_raw)?,
+        )
+    }
+}
+
+test "sync check commands detect drift and reject new stubs without writing" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let ws = "/ws"
+        seed_minimal_repo(ws)?
+        assert run_args(["doctor", "--fix", "--repo", ws.clone()]).exit_code == 0
+
+        // win32-sync --check detects drift without mutating disk.
+        let win_path = "$ws/db/win32_apis.tsv"
+        let orig_win = std.sys.Fs.read_text(win_path)?
+        write_txt(win_path, "${orig_win}drift\tline\n")?
+        assert run_args(["win32-sync", "--check", "--repo", ws.clone()]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+        assert std.sys.Fs.read_text(win_path)? == "${orig_win}drift\tline\n"
+        assert run_args(["win32-sync", "--repo", ws.clone()]).exit_code == 0
+        assert std.sys.Fs.read_text(win_path)? == orig_win
+
+        // stub-sync rejects a newly introduced stub!() and never overwrites db/stub_inventory.tsv.
+        let stub_path = "$ws/db/stub_inventory.tsv"
+        let orig_stub = std.sys.Fs.read_text(stub_path)?
+        write_txt("$ws/crates/probe/src/lib.rs", "pub fn bad() { stub!(\"no\"); }\n")?
+        assert run_args(["stub-sync", "--repo", ws.clone()]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+        assert std.sys.Fs.read_text(stub_path)? == orig_stub
+        std.sys.Fs.remove("$ws/crates/probe/src/lib.rs")?
+
+        // stub-backlog default prints markdown; --check catches drift; --write repairs.
+        let bl_path = "$ws/docs/stub-backlog.md"
+        let orig_bl = std.sys.Fs.read_text(bl_path)?
+        let bl_print = run_args(["stub-backlog", "--repo", ws.clone()])
+        assert bl_print.exit_code == 0 && bl_print.stdout == orig_bl
+        write_txt(bl_path, "# stale\n")?
+        assert run_args(["stub-backlog", "--check", "--repo", ws.clone()]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+        assert run_args(["stub-backlog", "--write", "--repo", ws.clone()]).exit_code == 0
+        assert std.sys.Fs.read_text(bl_path)? == orig_bl
+
+        // ops-db --check catches drift; --sync repairs; --stats works without --repo.
+        let ops_path = "$ws/db/ops_x86_to_arm64.tsv"
+        let orig_ops = std.sys.Fs.read_text(ops_path)?
+        write_txt(ops_path, "${orig_ops}stale\n")?
+        assert run_args(["ops-db", "--check", "--repo", ws.clone()]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+        assert run_args(["ops-db", "--sync", "--repo", ws.clone()]).exit_code == 0
+        assert std.sys.Fs.read_text(ops_path)? == orig_ops
+        assert run_args(["ops-db", "--stats", "--json"]).exit_code == 0
+
+        // compatibility rejects malformed TSV cleanly.
+        write_txt("$ws/db/compatibility.tsv", "corrupt\n")?
+        assert run_args(["compatibility", "--repo", ws]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+    }
+}

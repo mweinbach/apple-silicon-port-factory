@@ -1,0 +1,791 @@
+/// Pure CLI argument parsing, canonical subcommand routing, Wave 5 deferral
+/// classification, and `help`/`version`/JSON-envelope formatting for `port-factory`.
+///
+/// Contains zero filesystem, environment, or stdio calls so parsing and
+/// error-envelope formatting stay pure and cacheable.
+namespace port_factory
+
+/// CLI semantic version (matches workspace `Cargo.toml`).
+pub const CLI_VERSION: str = "0.1.0"
+
+/// Standard message suffix for unported Wave 5 subcommands.
+pub const DEFERRED_WAVE5_MSG: str = "not yet ported to Blood port-factory (deferred to Wave 5; use cargo opsdb)"
+
+/// Global options accepted before or after any subcommand.
+@derive(Eq, Show)
+pub struct GlobalOptions {
+    pub json: bool = false
+    pub pretty: bool = false
+    pub repo: Option<str> = .None
+}
+
+/// Parsed CLI command with validated arguments and flags.
+@derive(Eq, Show)
+pub enum Command {
+    Help { topic: Option<str> }
+    Version
+    Doctor { fix: bool }
+    Win32Sync { check: bool, tsv_path: Option<str> }
+    Win32Audit { paths: Vec<str> }
+    StubSync { check: bool, tsv_path: Option<str> }
+    StubBacklog { write: bool, check: bool, out_path: Option<str> }
+    OpsDb { sync: bool, check: bool, stats: bool, tsv_path: Option<str> }
+    Stats { search: Option<str> }
+    Compatibility { app_id: Option<str>, store: Option<str>, target: Option<str> }
+    AuditGame { path: str, exe: Option<str> }
+    AnticheatAudit { paths: Vec<str> }
+    DotnetAudit { paths: Vec<str>, strip_r2r: Option<str> }
+    ReportDiff { old_path: str, new_path: str }
+    Knobs { filter: Option<str> }
+    Status
+    DeferredWave5 { command: str }
+}
+
+/// Successful parse result combining global options and the selected command.
+@derive(Eq, Show)
+pub struct ParsedCli {
+    pub opts: GlobalOptions
+    pub command: Command
+}
+
+/// Structured CLI parse/usage error retaining the global output options seen
+/// so `--json` always produces a valid `schema_version: 1` error envelope.
+@derive(Eq, Show)
+pub struct ParseError {
+    pub command: str
+    pub message: str
+    pub json: bool
+    pub pretty: bool
+}
+
+/// Captured CLI invocation outcome (returned instead of writing stdio directly
+/// or exiting so dispatch can be tested directly on `MemFs`).
+@derive(Eq, Show)
+pub struct CliOutput {
+    pub exit_code: i32
+    pub stdout: str
+    pub stderr: str
+}
+
+/// Construct a successful plain-text `CliOutput` (exit code `0`).
+pub fn CliOutput.ok_text(stdout: str) -> CliOutput {
+    CliOutput { exit_code: factory_json.exit_codes.OK, stdout: stdout.clone(), stderr: "" }
+}
+
+/// Construct a `CliOutput` carrying plain text with an explicit exit code.
+pub fn CliOutput.text(exit_code: i32, stdout: str, stderr: str) -> CliOutput {
+    CliOutput { exit_code, stdout: stdout.clone(), stderr: stderr.clone() }
+}
+
+/// Serialize a `factory_json.JsonEnvelope` respecting `pretty` (2-space indent
+/// when true, compact single-line when false) and append a trailing newline.
+pub fn encode_envelope(env: factory_json.JsonEnvelope, pretty: bool) -> str {
+    let body = if pretty { env.to_json_pretty() } else { env.to_json() }
+    "$body\n"
+}
+
+/// Construct a `CliOutput` containing a formatted `JsonEnvelope` on stdout.
+pub fn CliOutput.from_envelope(env: factory_json.JsonEnvelope, pretty: bool) -> CliOutput {
+    CliOutput {
+        exit_code: env.exit_code
+        stdout: encode_envelope(env, pretty)
+        stderr: ""
+    }
+}
+
+/// Construct an error `CliOutput` in either JSON envelope or plain stderr form.
+priv fn cli_error(command: str, exit_code: i32, message: str, opts: GlobalOptions) -> CliOutput {
+    if opts.json {
+        let env = factory_json.JsonEnvelope.error(command, exit_code, message)
+        CliOutput.from_envelope(env, opts.pretty)
+    } else {
+        CliOutput { exit_code, stdout: "", stderr: "Error: $message\n" }
+    }
+}
+
+/// Return the canonical subcommand name for aliases matching `crates/port-factory`.
+pub fn canonical_command_name(cmd: str) -> str {
+    match cmd {
+        "sync" => "ops-db"
+        "game-audit" => "audit-game"
+        "clr-audit" => "dotnet-audit"
+        "aot-prewarm" | "prewarm-aot" => "aot-prewarm"
+        "aot-coverage" | "coverage-aot" => "aot-coverage"
+        "pc-map" | "pcmap" => "pc-map"
+        "frame-report" | "breakdown-report" => "frame-report"
+        "pso-prewarm" | "prewarm-pso" | "prewarm-shaders" => "pso-prewarm"
+        "aot-static-obj" | "static-aot-obj" => "aot-static-obj"
+        "ios-bundle" | "ios-package" | "ios-ipa" => "ios-bundle"
+        "optimize-assets" | "storage-opt" | "opt-assets" => "optimize-assets"
+        "launcher" | "ui" | "gui" => "launcher"
+        "steam-scan" | "steam-library" | "steam-browser" => "steam-scan"
+        "steam-port" | "port" => "steam-port"
+        "bundles" | "bundle-list" => "bundles"
+        "bundle-verify" | "verify-bundle" => "bundle-verify"
+        "bundle-export" | "export-bundle" => "bundle-export"
+        "game-profiles" | "games-audit" => "game-profiles"
+        "app-audit" | "gpu-audit" => "app-audit"
+        "precompile-shaders" | "shader-precompile" => "precompile-shaders"
+        "runtime-audit" | "mxcsr-audit" | "hazard-audit" => "runtime-audit"
+        "graphics-audit" | "dx12-audit" => "graphics-audit"
+        "verify-x86" | "x86-verify" => "verify-x86"
+        "oracle" | "x86-oracle" => "oracle"
+        "bisect-runtime" | "bisect" => "bisect-runtime"
+        "live-probe" | "probe" => "live-probe"
+        "boot-triage" | "triage" => "boot-triage"
+        "bench" | "benchmark" => "bench"
+        _ => cmd.clone()
+    }
+}
+
+/// True when `canonical` is a recognized `crates/port-factory` subcommand that
+/// is intentionally deferred to Wave 5 rather than ported in this binary.
+pub fn is_deferred_wave5(canonical: str) -> bool {
+    match canonical {
+        "steam-port" | "steam-convert" | "steam-scan" | "steam-setup"
+            | "steam-update" | "steam-download" | "steam-postinstall"
+            | "ios-bundle" | "ios-verify" | "ios-devices" | "ios-identities" | "ios-install"
+            | "bundles" | "bundle-verify" | "bundle-export"
+            | "aot" | "aot-crate" | "aot-prewarm" | "aot-coverage" | "aot-static-obj"
+            | "pso-prewarm" | "pc-map" | "frame-report"
+            | "scan" | "readiness" | "verify-x86" | "oracle"
+            | "runtime-audit" | "graphics-audit" | "shader-audit" | "pso-audit"
+            | "cubin-audit" | "frame-audit" | "app-audit"
+            | "live-probe" | "bisect-runtime" | "nan-trace" | "boot-triage"
+            | "optimize-assets" | "estimate-storage"
+            | "store" | "accounts" | "launcher" | "launcher-app"
+            | "shader-formats" | "shader-capture-inspect" | "capture-shaders"
+            | "shader-inspect" | "shader-merge" | "shader-convert" | "precompile-shaders"
+            | "scaffold-op" | "scaffold-dll" | "vfs-resolve"
+            | "list" | "explain" | "isa-coverage" | "win32-stats" | "stub-diff"
+            | "game-profiles"
+            | "check-updates" | "sdk-install-update" | "sdk-refresh-manifest"
+            | "sdk-info" | "sdk-verify" | "setup-check" | "install-msc"
+            | "bench" => true
+        _ => false
+    }
+}
+
+/// Format the honest error message for a deferred Wave 5 subcommand.
+pub fn deferred_wave5_message(canonical: str) -> str {
+    "$canonical: $DEFERRED_WAVE5_MSG"
+}
+
+/// Render the concise top-level (or per-command) help text.
+pub fn format_help(topic: Option<str>) -> str {
+    if topic is .Some(raw) {
+        let name = canonical_command_name(raw)
+        return match name {
+            "doctor" => "usage: port-factory doctor [--check | --fix] [--repo DIR] [--json [--pretty]]\n\nVerify repository catalogs and docs against canonical generated output.\n  --check   Read-only drift check (default; exit 4 on drift or failure)\n  --fix     Apply planned fixes via apply_fixes only when zero blocking errors exist\n"
+            "win32-sync" => "usage: port-factory win32-sync [--check] [--tsv PATH] [--repo DIR] [--json [--pretty]]\n\nRegenerate db/win32_apis.tsv by scanning crates/win32-rt/src.\n  --check       Verify parity without writing (exit 4 on drift)\n  --tsv PATH    Override output/check TSV path\n"
+            "win32-audit" => "usage: port-factory win32-audit <PATH...> [--repo DIR] [--json [--pretty]]\n\nAudit x86-64 PE32+ file(s) or directory(s) against db/win32_apis.tsv and DllRoutingTable.\nExits 3 when unresolved imports remain.\n"
+            "stub-sync" => "usage: port-factory stub-sync [--check] [--tsv PATH] [--repo DIR] [--json [--pretty]]\n\nScan workspace stubs, enforce zero-new-stub policy, and sync or check db/stub_inventory.tsv.\n  --check       Verify parity without writing (exit 4 on drift or new stubs)\n  --tsv PATH    Override output/check TSV path\n"
+            "stub-backlog" => "usage: port-factory stub-backlog [--write | --check] [--out PATH] [--repo DIR] [--json [--pretty]]\n\nRender index-mode docs/stub-backlog.md from scanned workspace stubs.\n  --write       Write rendered markdown to disk\n  --check       Verify byte-for-byte parity without writing (exit 4 on drift)\n  --out PATH    Override output/check markdown path\n"
+            "ops-db" => "usage: port-factory ops-db [--sync | --check] [--stats] [--tsv PATH] [--repo DIR] [--json [--pretty]]\n\nFormat, sync, check, or inspect db/ops_x86_to_arm64.tsv and catalog_stats.\nAlias: sync (equivalent to ops-db --sync).\n"
+            "stats" => "usage: port-factory stats [--search QUERY] [--repo DIR] [--json [--pretty]]\n\nPrint repository catalog totals (ops, win32, stubs, compatibility, game profiles).\n  --search QUERY  Case-insensitive substring filter across catalog entries\n"
+            "compatibility" => "usage: port-factory compatibility [--app-id ID] [--store steam|epic|local] [--repo DIR] [--json [--pretty]]\n\nRead and validate db/compatibility.tsv and print a table or schema_version 1 envelope.\n  --app-id ID     Query a specific application identifier\n  --store NAME    Restrict/select storefront (steam, epic, or local)\n"
+            "audit-game" => "usage: port-factory audit-game <PATH> [--exe EXE] [--repo DIR] [--json [--pretty]]\n\nRun combined static readiness, .NET/CLR, anti-cheat, and game-profile audit.\nAlias: game-audit. Reports instruction_scan_performed=false and cpu_scan_performed=false.\n"
+            "anticheat-audit" => "usage: port-factory anticheat-audit <PATH...> [--json [--pretty]]\n\nStatic PE-import, section-entropy, and signature-path anti-cheat audit.\nExits 5 when a Ring-0 kernel driver blocker is detected.\n"
+            "dotnet-audit" => "usage: port-factory dotnet-audit <PATH...> [--strip-r2r OUT_FILE] [--json [--pretty]]\n\nInspect .NET CLR / CoreCLR / ReadyToRun / Unity Mono / IL2CPP binaries.\nAlias: clr-audit.\n"
+            "report-diff" => "usage: port-factory report-diff <OLD.json> <NEW.json> [--json [--pretty]]\n\nDiff two port-runner JSON boot reports.\n"
+            "knobs" => "usage: port-factory knobs [--filter QUERY] [--json [--pretty]]\n\nPrint the port_manifest runtime knob registry table or schema_version 1 JSON envelope.\n"
+            "status" => "usage: port-factory status [--repo DIR] [--json [--pretty]]\n\nReport local workspace/repository catalog status without fabricating accounts or devices.\n"
+            _ => "port-factory: no help available for '$raw'\n\n${format_help(.None)}"
+        }
+    }
+    let b = std.text.Builder.with_capacity(1400)
+    b.push_line("port-factory $CLI_VERSION (Blood) — Universal Port Factory CLI")
+    b.push_line("")
+    b.push_line("usage: port-factory [global options] <command> [command options]")
+    b.push_line("")
+    b.push_line("Global options (accepted before or after <command>):")
+    b.push_line("  --repo <path>          Repository root (auto-discovered from cwd if omitted)")
+    b.push_line("  --json                 Emit schema_version 1 JSON envelope on stdout")
+    b.push_line("  --pretty               Pretty-print JSON output (requires --json)")
+    b.push_line("  -h, --help             Show help text (or pass after <command>)")
+    b.push_line("  -V, --version          Show version information")
+    b.push_line("")
+    b.push_line("Commands:")
+    b.push_line("  doctor [--check|--fix]                Verify (or safely fix) repository catalogs & docs")
+    b.push_line("  win32-sync [--check] [--tsv PATH]     Regenerate or check db/win32_apis.tsv")
+    b.push_line("  win32-audit <path...>                 Audit PE imports against db/win32_apis.tsv (exit 3 if unresolved)")
+    b.push_line("  stub-sync [--check] [--tsv PATH]      Sync or check db/stub_inventory.tsv (zero-new-stub policy)")
+    b.push_line("  stub-backlog [--write|--check]        Render, write, or check docs/stub-backlog.md")
+    b.push_line("  ops-db [--sync|--check] [--stats]     Sync, check, or print stats for db/ops_x86_to_arm64.tsv")
+    b.push_line("  stats [--search <q>]                  Show repository catalog totals (optional case-insensitive filter)")
+    b.push_line("  compatibility [--app-id <id>]         Validate db/compatibility.tsv and print table or JSON report")
+    b.push_line("  audit-game <path> [--exe <exe>]       Combined static import, .NET, anti-cheat & profile audit")
+    b.push_line("  anticheat-audit <path...>             Static anti-cheat/packer/kernel-driver audit (exit 5 if blocked)")
+    b.push_line("  dotnet-audit <path...> [--strip-r2r]  Inspect .NET CLR / Mono / IL2CPP binaries")
+    b.push_line("  report-diff <old> <new>               Diff two port-runner JSON boot reports")
+    b.push_line("  knobs [--filter <q>]                  Show resolved runtime knob registry")
+    b.push_line("  status                                Show honest local workspace, catalog & subsystem status")
+    b.push_line("")
+    b.push_line("Exit codes: 0=ok, 1=runtime_error, 2=usage_error, 3=unresolved_imports, 4=verification_failed, 5=incompatible")
+    b.finish()
+}
+
+priv struct ScanHints {
+    json: bool
+    pretty: bool
+    cmd_hint: str
+}
+
+priv fn make_parse_err(hints: ScanHints, message: str) -> ParseError {
+    ParseError {
+        command: hints.cmd_hint.clone()
+        message: message.clone()
+        json: hints.json
+        pretty: hints.pretty
+    }
+}
+
+/// Read the value following a `--flag` token (rejecting missing values and
+/// accidental flag tokens; callers needing a leading `-` may use `--flag=-val`).
+priv fn take_flag_value(
+    tokens: [str],
+    mut idx: u64,
+    flag: str,
+    meta: str,
+    hints: ScanHints,
+) -> str fails { ParseError } {
+    if idx + 1 >= tokens.len() {
+        fail make_parse_err(hints, "$flag requires $meta")
+    }
+    let val = tokens[idx + 1]
+    if val.is_empty() || val.starts_with("-") {
+        fail make_parse_err(hints, "$flag requires $meta (use $flag=<value> if it starts with '-')")
+    }
+    idx += 1
+    val.clone()
+}
+
+priv struct FlagSpec {
+    flag: str
+    meta: str
+}
+
+/// Split `--flag=value` into `value`, returning `.None` if `tok` lacks `<flag>=`.
+priv fn strip_eq_flag(tok: str, spec: FlagSpec, hints: ScanHints) -> Option<str> fails { ParseError } {
+    let prefix = "${spec.flag}="
+    let .Some(rest) = port_manifest.strip_prefix_view(tok, prefix) else { return .None }
+    if rest.is_empty() {
+        fail make_parse_err(hints, "${spec.flag} requires a non-empty ${spec.meta}")
+    }
+    .Some(rest.to_owned())
+}
+
+/// Best-effort pre-scan of `--json`, `--pretty`, and the first subcommand token
+/// so parse failures still emit the right JSON envelope and `command` field.
+priv fn prescan_hints(args: [str]) -> ScanHints {
+    let json = false
+    let pretty = false
+    let cmd_hint = "port-factory"
+    let i: u64 = 0
+    while i < args.len() {
+        let tok = args[i]
+        if tok == "--" { break }
+        if tok == "--json" {
+            json = true
+        } else if tok == "--pretty" {
+            pretty = true
+        } else if (tok == "--repo" || tok == "--workspace") && i + 1 < args.len() {
+            let next = args[i + 1]
+            if !next.starts_with("-") { i += 1 }
+        } else if cmd_hint == "port-factory" && !tok.starts_with("-") {
+            cmd_hint = canonical_command_name(tok)
+        }
+        i += 1
+    }
+    ScanHints { json, pretty, cmd_hint }
+}
+
+priv struct StrippedArgs {
+    opts: GlobalOptions
+    saw_help: bool
+    saw_version: bool
+    cmd_args: Vec<str>
+    /// Index inside `cmd_args` where a `--` end-of-options marker occurred, if any.
+    end_of_opts: Option<u64>
+}
+
+priv fn strip_global_options(args: [str], hints: ScanHints) -> StrippedArgs fails { ParseError } {
+    let opts = GlobalOptions {}
+    let saw_help = false
+    let saw_version = false
+    let cmd_args: Vec<str> = Vec.with_capacity(args.len())
+    let end_of_opts: Option<u64> = .None
+    let after_sep = false
+    let i: u64 = 0
+    while i < args.len() {
+        let tok = args[i]
+        if after_sep {
+            cmd_args.push(tok.clone())
+            i += 1
+            continue
+        }
+        if tok == "--" {
+            after_sep = true
+            end_of_opts = .Some(cmd_args.len())
+            i += 1
+            continue
+        }
+        if tok == "--json" {
+            opts.json = true
+        } else if tok == "--pretty" {
+            opts.pretty = true
+        } else if tok == "-h" || tok == "--help" {
+            saw_help = true
+        } else if tok == "-V" || tok == "--version" {
+            saw_version = true
+        } else if tok == "--repo" || tok == "--workspace" {
+            if opts.repo.is_some() {
+                fail make_parse_err(hints, "duplicate $tok option (specify repository root at most once)")
+            }
+            let val = take_flag_value(args, mut i, tok, "<path>", hints)?
+            opts.repo = .Some(move val)
+        } else if strip_eq_flag(tok, FlagSpec { flag: "--repo", meta: "<path>" }, hints)? is .Some(val) {
+            if opts.repo.is_some() {
+                fail make_parse_err(hints, "duplicate --repo option (specify repository root at most once)")
+            }
+            opts.repo = .Some(move val)
+        } else if strip_eq_flag(tok, FlagSpec { flag: "--workspace", meta: "<path>" }, hints)? is .Some(val) {
+            if opts.repo.is_some() {
+                fail make_parse_err(hints, "duplicate --workspace option (specify repository root at most once)")
+            }
+            opts.repo = .Some(move val)
+        } else {
+            cmd_args.push(tok.clone())
+        }
+        i += 1
+    }
+    StrippedArgs { opts, saw_help, saw_version, cmd_args, end_of_opts }
+}
+
+priv fn is_flag_pos(idx: u64, rest_end_of_opts: Option<u64>, tok: str) -> bool {
+    if rest_end_of_opts is .Some(limit) && idx >= limit {
+        return false
+    }
+    tok.starts_with("-") && tok != "-"
+}
+
+priv fn set_once_opt(
+    mut slot: Option<str>,
+    flag: str,
+    move value: str,
+    hints: ScanHints,
+) fails { ParseError } {
+    if slot.is_some() {
+        fail make_parse_err(hints, "duplicate $flag option")
+    }
+    slot = .Some(move value)
+}
+
+/// Parse command-line arguments (excluding argv[0], matching `std.os.args()`).
+pub fn parse_args(raw_args: [str]) -> ParsedCli fails { ParseError } {
+    let start: u64 = if raw_args.len() > 0 && raw_args[0] == "--" { 1 } else { 0 }
+    let trimmed: Vec<str> = Vec.with_capacity(raw_args.len() - start)
+    for k in start..raw_args.len() {
+        trimmed.push(raw_args[k].clone())
+    }
+    let hints = prescan_hints(trimmed)
+    let stripped = strip_global_options(trimmed, hints)?
+
+    if stripped.opts.pretty && !stripped.opts.json {
+        fail make_parse_err(hints, "--pretty requires --json")
+    }
+
+    if stripped.cmd_args.is_empty() {
+        if stripped.saw_help {
+            return ParsedCli { opts: stripped.opts, command: .Help { topic: .None } }
+        }
+        if stripped.saw_version {
+            return ParsedCli { opts: stripped.opts, command: .Version }
+        }
+        fail make_parse_err(hints, "missing subcommand (run with --help to see available commands)")
+    }
+
+    let raw_cmd = stripped.cmd_args[0]
+    if is_flag_pos(0, stripped.end_of_opts, raw_cmd) {
+        fail make_parse_err(hints, "unknown global flag '$raw_cmd'")
+    }
+    let canonical = canonical_command_name(raw_cmd)
+    let cmd_hints = ScanHints { json: stripped.opts.json, pretty: stripped.opts.pretty, cmd_hint: canonical.clone() }
+
+    if raw_cmd == "help" {
+        if stripped.cmd_args.len() > 2 {
+            fail make_parse_err(cmd_hints, "usage: port-factory help [command]")
+        }
+        let topic: Option<str> = if stripped.cmd_args.len() == 2 {
+            .Some(stripped.cmd_args[1].clone())
+        } else {
+            .None
+        }
+        return ParsedCli { opts: stripped.opts, command: .Help { topic } }
+    }
+
+    // Never exit 0 for an unported Wave 5 subcommand (even if --help is passed).
+    if is_deferred_wave5(canonical) {
+        return ParsedCli { opts: stripped.opts, command: .DeferredWave5 { command: canonical } }
+    }
+
+    if stripped.saw_help {
+        return ParsedCli { opts: stripped.opts, command: .Help { topic: .Some(canonical) } }
+    }
+    if stripped.saw_version {
+        return ParsedCli { opts: stripped.opts, command: .Version }
+    }
+
+    let rest: Vec<str> = Vec.with_capacity(stripped.cmd_args.len() - 1)
+    for k in 1..stripped.cmd_args.len() {
+        rest.push(stripped.cmd_args[k].clone())
+    }
+    let eoo: Option<u64> = match stripped.end_of_opts {
+        .Some(pos) => if pos > 0 { .Some(pos - 1) } else { .Some(0) }
+        .None => .None
+    }
+
+    let command = match canonical {
+        "doctor" => parse_doctor(rest, eoo, cmd_hints)?
+        "win32-sync" => parse_win32_sync(rest, eoo, cmd_hints)?
+        "win32-audit" => parse_paths_cmd(rest, eoo, "win32-audit", cmd_hints)?
+        "stub-sync" => parse_stub_sync(rest, eoo, cmd_hints)?
+        "stub-backlog" => parse_stub_backlog(rest, eoo, cmd_hints)?
+        "ops-db" => parse_ops_db(rest, eoo, raw_cmd == "sync", cmd_hints)?
+        "stats" => parse_stats(rest, eoo, cmd_hints)?
+        "compatibility" => parse_compatibility(rest, eoo, cmd_hints)?
+        "audit-game" => parse_audit_game(rest, eoo, cmd_hints)?
+        "anticheat-audit" => parse_paths_cmd(rest, eoo, "anticheat-audit", cmd_hints)?
+        "dotnet-audit" => parse_dotnet_audit(rest, eoo, cmd_hints)?
+        "report-diff" => parse_report_diff(rest, eoo, cmd_hints)?
+        "knobs" => parse_knobs(rest, eoo, cmd_hints)?
+        "status" => {
+            if !rest.is_empty() {
+                let first = rest[0]
+                fail make_parse_err(cmd_hints, "unexpected argument '$first' for status")
+            }
+            Command.Status
+        }
+        _ => {
+            fail make_parse_err(cmd_hints, "unknown subcommand '$raw_cmd' (run with --help to see available commands)")
+        }
+    }
+    ParsedCli { opts: stripped.opts, command }
+}
+
+priv fn parse_doctor(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let saw_fix = false
+    let saw_check = false
+    for i in 0..rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if tok == "--fix" {
+                saw_fix = true
+            } else if tok == "--check" {
+                saw_check = true
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for doctor (expected --check or --fix)")
+            }
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for doctor")
+        }
+    }
+    if saw_fix && saw_check {
+        fail make_parse_err(hints, "doctor: --fix and --check cannot be combined")
+    }
+    .Doctor { fix: saw_fix }
+}
+
+priv fn parse_win32_sync(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let check = false
+    let tsv_path: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if tok == "--check" {
+                check = true
+            } else if tok == "--tsv" {
+                let val = take_flag_value(rest, mut i, "--tsv", "<path>", hints)?
+                set_once_opt(mut tsv_path, "--tsv", move val, hints)?
+            } else if strip_eq_flag(tok, FlagSpec { flag: "--tsv", meta: "<path>" }, hints)? is .Some(val) {
+                set_once_opt(mut tsv_path, "--tsv", move val, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for win32-sync (expected --check or --tsv)")
+            }
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for win32-sync")
+        }
+        i += 1
+    }
+    .Win32Sync { check, tsv_path }
+}
+
+priv fn parse_paths_cmd(rest: [str], eoo: Option<u64>, name: str, hints: ScanHints) -> Command fails { ParseError } {
+    let paths: Vec<str> = []
+    for i in 0..rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            fail make_parse_err(hints, "unknown flag '$tok' for $name")
+        }
+        paths.push(tok.clone())
+    }
+    if paths.is_empty() {
+        fail make_parse_err(hints, "usage: port-factory $name <path...>")
+    }
+    if name == "win32-audit" {
+        .Win32Audit { paths }
+    } else {
+        .AnticheatAudit { paths }
+    }
+}
+
+priv fn parse_stub_sync(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let check = false
+    let tsv_path: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if tok == "--check" {
+                check = true
+            } else if tok == "--tsv" {
+                let val = take_flag_value(rest, mut i, "--tsv", "<path>", hints)?
+                set_once_opt(mut tsv_path, "--tsv", move val, hints)?
+            } else if strip_eq_flag(tok, FlagSpec { flag: "--tsv", meta: "<path>" }, hints)? is .Some(val) {
+                set_once_opt(mut tsv_path, "--tsv", move val, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for stub-sync (expected --check or --tsv)")
+            }
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for stub-sync")
+        }
+        i += 1
+    }
+    .StubSync { check, tsv_path }
+}
+
+priv fn parse_stub_backlog(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let write = false
+    let check = false
+    let out_path: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if tok == "--write" {
+                write = true
+            } else if tok == "--check" {
+                check = true
+            } else if tok == "--out" {
+                let val = take_flag_value(rest, mut i, "--out", "<path>", hints)?
+                set_once_opt(mut out_path, "--out", move val, hints)?
+            } else if strip_eq_flag(tok, FlagSpec { flag: "--out", meta: "<path>" }, hints)? is .Some(val) {
+                set_once_opt(mut out_path, "--out", move val, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for stub-backlog (expected --write, --check, or --out)")
+            }
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for stub-backlog")
+        }
+        i += 1
+    }
+    if write && check {
+        fail make_parse_err(hints, "stub-backlog: --write and --check cannot be combined")
+    }
+    .StubBacklog { write, check, out_path }
+}
+
+priv fn parse_ops_db(
+    rest: [str],
+    eoo: Option<u64>,
+    default_sync: bool,
+    hints: ScanHints,
+) -> Command fails { ParseError } {
+    let sync = default_sync
+    let check = false
+    let stats = false
+    let tsv_path: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if tok == "--sync" {
+                sync = true
+            } else if tok == "--check" {
+                check = true
+            } else if tok == "--stats" {
+                stats = true
+            } else if tok == "--tsv" {
+                let val = take_flag_value(rest, mut i, "--tsv", "<path>", hints)?
+                set_once_opt(mut tsv_path, "--tsv", move val, hints)?
+            } else if strip_eq_flag(tok, FlagSpec { flag: "--tsv", meta: "<path>" }, hints)? is .Some(val) {
+                set_once_opt(mut tsv_path, "--tsv", move val, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for ops-db (expected --sync, --check, --stats, or --tsv)")
+            }
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for ops-db")
+        }
+        i += 1
+    }
+    if sync && check {
+        fail make_parse_err(hints, "ops-db: --sync and --check cannot be combined")
+    }
+    if !sync && !check {
+        stats = true
+    }
+    .OpsDb { sync, check, stats, tsv_path }
+}
+
+priv fn parse_stats(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let search: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if tok == "--search" {
+                let val = take_flag_value(rest, mut i, "--search", "<query>", hints)?
+                set_once_opt(mut search, "--search", move val, hints)?
+            } else if strip_eq_flag(tok, FlagSpec { flag: "--search", meta: "<query>" }, hints)? is .Some(val) {
+                set_once_opt(mut search, "--search", move val, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for stats (expected --search)")
+            }
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for stats")
+        }
+        i += 1
+    }
+    .Stats { search }
+}
+
+priv fn parse_compatibility(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let app_id: Option<str> = .None
+    let store: Option<str> = .None
+    let target: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if tok == "--app-id" {
+                let val = take_flag_value(rest, mut i, "--app-id", "<id>", hints)?
+                set_once_opt(mut app_id, "--app-id", move val, hints)?
+            } else if strip_eq_flag(tok, FlagSpec { flag: "--app-id", meta: "<id>" }, hints)? is .Some(val) {
+                set_once_opt(mut app_id, "--app-id", move val, hints)?
+            } else if tok == "--store" {
+                let val = take_flag_value(rest, mut i, "--store", "<store>", hints)?
+                set_once_opt(mut store, "--store", move val, hints)?
+            } else if strip_eq_flag(tok, FlagSpec { flag: "--store", meta: "<store>" }, hints)? is .Some(val) {
+                set_once_opt(mut store, "--store", move val, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for compatibility (expected --app-id or --store)")
+            }
+        } else if target.is_none() {
+            target = .Some(tok.clone())
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for compatibility")
+        }
+        i += 1
+    }
+    if app_id.is_some() && target.is_some() {
+        fail make_parse_err(hints, "compatibility: pass either --app-id <id> or a positional target, not both")
+    }
+    if store is .Some(s) {
+        if s != "steam" && s != "epic" && s != "local" {
+            fail make_parse_err(hints, "compatibility: invalid --store '$s' (expected steam, epic, or local)")
+        }
+    }
+    .Compatibility { app_id, store, target }
+}
+
+priv fn parse_audit_game(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let path: Option<str> = .None
+    let exe: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if tok == "--exe" {
+                let val = take_flag_value(rest, mut i, "--exe", "<exe>", hints)?
+                set_once_opt(mut exe, "--exe", move val, hints)?
+            } else if strip_eq_flag(tok, FlagSpec { flag: "--exe", meta: "<exe>" }, hints)? is .Some(val) {
+                set_once_opt(mut exe, "--exe", move val, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for audit-game (expected --exe)")
+            }
+        } else if path.is_none() {
+            path = .Some(tok.clone())
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for audit-game")
+        }
+        i += 1
+    }
+    let .Some(target) = path else {
+        fail make_parse_err(hints, "usage: port-factory audit-game <path> [--exe <exe>]")
+    }
+    .AuditGame { path: move target, exe }
+}
+
+priv fn parse_dotnet_audit(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let paths: Vec<str> = []
+    let strip_r2r: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if tok == "--strip-r2r" {
+                let val = take_flag_value(rest, mut i, "--strip-r2r", "<out-file>", hints)?
+                set_once_opt(mut strip_r2r, "--strip-r2r", move val, hints)?
+            } else if strip_eq_flag(tok, FlagSpec { flag: "--strip-r2r", meta: "<out-file>" }, hints)? is .Some(val) {
+                set_once_opt(mut strip_r2r, "--strip-r2r", move val, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for dotnet-audit (expected --strip-r2r)")
+            }
+        } else {
+            paths.push(tok.clone())
+        }
+        i += 1
+    }
+    if paths.is_empty() {
+        fail make_parse_err(hints, "usage: port-factory dotnet-audit <path...> [--strip-r2r <out-file>]")
+    }
+    .DotnetAudit { paths, strip_r2r }
+}
+
+priv fn parse_report_diff(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let pos: Vec<str> = []
+    for i in 0..rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            fail make_parse_err(hints, "unknown flag '$tok' for report-diff")
+        }
+        pos.push(tok.clone())
+    }
+    if pos.len() != 2 {
+        fail make_parse_err(hints, "usage: port-factory report-diff <old> <new>")
+    }
+    .ReportDiff { old_path: pos[0].clone(), new_path: pos[1].clone() }
+}
+
+priv fn parse_knobs(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let filter: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if tok == "--filter" {
+                let val = take_flag_value(rest, mut i, "--filter", "<query>", hints)?
+                set_once_opt(mut filter, "--filter", move val, hints)?
+            } else if strip_eq_flag(tok, FlagSpec { flag: "--filter", meta: "<query>" }, hints)? is .Some(val) {
+                set_once_opt(mut filter, "--filter", move val, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for knobs (expected --filter)")
+            }
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for knobs")
+        }
+        i += 1
+    }
+    .Knobs { filter }
+}
