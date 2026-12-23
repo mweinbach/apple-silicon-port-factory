@@ -1008,3 +1008,85 @@ test "live gpu resource pool caps cached textures and trims cleanly" {
         dev.commit_residency()
     }
 }
+
+test "live gpu pool pins cached samplers on timeout and rejects cross-device programs" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let dev = require_device()?
+        let cache = metal_core.pipeline.PipelineCache.open(
+            dev.dev,
+            pso_manifest.PipelineCacheConfig { dir: .None, max_archives: 0u64, flush_on_drop: false },
+        )?
+        defer cache.close()
+
+        // 1. `UploadSession.finish(..., pin_in_flight = true)` moves cached samplers into `pinned_handles`.
+        let pool = ResourcePool.new(dev)
+        let sdesc = port_metal4.SamplerDesc {
+            min_filter: port_metal4.SAMPLER_FILTER_NEAREST
+            mag_filter: port_metal4.SAMPLER_FILTER_NEAREST
+            mip_filter: port_metal4.SAMPLER_MIP_NOT_MIPMAPPED
+            s_addr: port_metal4.SAMPLER_ADDR_CLAMP_TO_EDGE
+            t_addr: port_metal4.SAMPLER_ADDR_CLAMP_TO_EDGE
+            r_addr: port_metal4.SAMPLER_ADDR_CLAMP_TO_EDGE
+            support_arg_buffers: 1
+        }
+        let smp = try { port_metal4.SamplerState.new(dev.dev, sdesc)? } catch { e => fail err_from_metal(e) }
+        let skey = SamplerKey {
+            wrap_s: 0x812Fu32
+            wrap_t: 0x812Fu32
+            min_filter: 0x2600u32
+            mag_filter: 0x2600u32
+        }
+        pool.state.samplers.insert(skey, smp)
+        assert pool.stats().cached_samplers == 1u64
+        let sess = UploadSession.begin(dev, mut pool.state)?
+        sess.finish(dev, mut pool.state, true)
+        assert pool.stats().cached_samplers == 0u64
+        // 2 argument tables + 1 cached sampler pinned.
+        assert pool.stats().pinned_handles == 3u64
+        pool.trim()
+        // `trim()` must leave pinned handles untouched.
+        assert pool.stats().pinned_handles == 3u64
+        pool.close()
+
+        // 2. Cross-device `Program` is rejected on draw and dispatch entry points.
+        let vs_msl = "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 vs_d(uint vid [[vertex_id]]) { return float4(0.0, 0.0, 0.0, 1.0); }\n"
+        let fs_msl = "#include <metal_stdlib>\nusing namespace metal;\nfragment float4 fs_d() { return float4(1.0); }\n"
+        let fm = make_empty_meta("fs_d", false)
+        fm.outputs.push(frag_rgba_output())
+        let gprog = Program.link_msl_on(dev, cache, [
+            make_msl_stage(.Vertex, "vs_d", vs_msl, make_empty_meta("vs_d", false), .None)
+            make_msl_stage(.Fragment, "fs_d", fs_msl, fm, .None)
+        ])?
+        defer gprog.close()
+        let wrong_g = gprog.retain()
+        defer wrong_g.close()
+        wrong_g.device_registry_id = dev.registry_id ^ 1u64
+
+        let px = make_filled_bytes(16u64, 0x11u8)
+        let pool2 = ResourcePool.new(dev)
+        defer pool2.close()
+        assert (try wrong_g.draw(base_draw(2u32, 2u32, 3u32), mut px, [], .None, Resources.empty())) is .Err(.InvalidInput { .. })
+        assert (try wrong_g.draw_with_pool(mut pool2, base_draw(2u32, 2u32, 3u32), mut px, [], .None, Resources.empty())) is .Err(.InvalidInput { .. })
+        let bad_submit = QueueSubmit {
+            queue: port_metal4.CommandQueue.null()
+            allocator: port_metal4.CommandAllocator.null()
+            command_buffer: port_metal4.CommandBuffer.null()
+            event: metal_core.sync.SharedEvent.new_on(dev.dev, 0, port_metal4.AtomicSlot.null())?
+            signal_value: 1u64
+            timeout_ms: 100u64
+        }
+        defer metal_core.sync.SharedEvent.close(move bad_submit.event)
+        assert (try wrong_g.draw_on_queue(mut pool2, bad_submit, base_draw(2u32, 2u32, 3u32), mut px, [], .None, Resources.empty())) is .Err(.InvalidInput { .. })
+
+        let cs_msl = "#include <metal_stdlib>\nusing namespace metal;\nkernel void cs_d() {}\n"
+        let cprog = Program.link_msl_on(dev, cache, [
+            make_msl_stage(.Compute, "cs_d", cs_msl, make_empty_meta("cs_d", false), .Compute { threadgroup_size: [1u32, 1u32, 1u32] })
+        ])?
+        defer cprog.close()
+        let wrong_c = cprog.retain()
+        defer wrong_c.close()
+        wrong_c.device_handle = port_metal4.MtlHandle.null()
+        assert (try wrong_c.dispatch([1u32, 1u32, 1u32], Resources.empty())) is .Err(.InvalidInput { .. })
+        assert (try wrong_c.dispatch_with_pool(mut pool2, [1u32, 1u32, 1u32], Resources.empty())) is .Err(.InvalidInput { .. })
+    }
+}

@@ -373,6 +373,18 @@ test "spsc ring wrap-around padding underrun and event slot atomic wakeup" {
         let tiny: [f32; 2] = [0.0; 2]
         assert (try s.write_f32(tiny, 2)) is .Err(.BufferTooSmall)
 
+        // Pulling preserves WAITERS/PULSE_GEN upper bits and clears AUTO_PULSE (bit 1).
+        let upper: u32 = (0x1234u32 << 16) | (0x0005u32 << 2)
+        assert (try port_guest_mem.atomic_store_u32(page, upper | 0x0000_0002u32, .Release)) is .Ok(())
+        let one: [f32; 2] = [0.0; 2]
+        assert (try s.start()) is .Ok(())
+        assert (try s.write_f32([0.0, 0.0], 1)) == .Ok(1)
+        assert (try s.pull_headless_f32(mut one, 1)) == .Ok(1)
+        assert (try port_guest_mem.atomic_load_u32(page, .Acquire)) == .Ok(upper | 0x0000_0001u32)
+        assert (try ev.try_wait()) == .Ok(true)
+        assert (try port_guest_mem.atomic_load_u32(page, .Acquire)) == .Ok(upper)
+        assert (try s.stop()) is .Ok(())
+
         assert (try s.set_event_slot(0)) is .Ok(())
         s.destroy()
         s.destroy() // idempotent

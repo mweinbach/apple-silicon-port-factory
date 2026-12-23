@@ -7,9 +7,10 @@
  *   zero syscalls. Audio frames cross from producer to callback through a
  *   power-of-two single-producer/single-consumer (SPSC) float32 ring buffer with
  *   cache-line-separated C11 _Atomic uint64_t read/write indices
- *   (acquire/release), and optional event-driven wakeup stores 1u with
- *   memory_order_release into a caller-owned, 4-byte-aligned _Atomic uint32_t
- *   slot matching win32_rt_base.Event.
+ *   (acquire/release), and optional event-driven wakeup atomically sets
+ *   `EVENT_SIGNALED_BIT` (clearing `EVENT_AUTO_PULSE_BIT`, preserving upper
+ *   `WAITERS` and `PULSE_GEN` bits) in a caller-owned, 4-byte-aligned
+ *   `_Atomic uint32_t` slot matching `win32_rt_base.Event`.
  *
  *   Stream handles are opaque 64-bit generational IDs `(gen << 32) | idx`
  *   (`gen != 0`) backed by a mutex-protected, refcounted slot table. Raw integer

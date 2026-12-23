@@ -417,7 +417,13 @@ pub fn vk_queue_submit(
                     }
                 }
             }
-            let seq = allocate_queue_seq(mut dev, queue)?
+            let seq = match (try allocate_queue_seq(mut dev, queue)) {
+                .Ok(s) => s
+                .Err(e) => {
+                    release_handles(keep)
+                    fail e
+                }
+            }
             let _ = inflight_slot.fetch_add(1)
             let commit_res: Result<(), port_metal4.MetalError> = dev.mtl.with_committed_residency() {
                 try q_mtl.commit(raw_cbs, inflight_slot, port_metal4.Semaphore.null())
@@ -530,9 +536,20 @@ pub fn vk_queue_submit_trivial(
     cb.begin(alloc)
     cb.end()
     for wi in 0u64..waits.len() {
-        semaphore_enqueue_wait(mut dev, waits[wi].semaphore, q_mtl, waits[wi].value)?
+        if (try semaphore_enqueue_wait(mut dev, waits[wi].semaphore, q_mtl, waits[wi].value)) is .Err(e) {
+            port_metal4.release(cb.handle())
+            port_metal4.release(alloc.handle())
+            fail e
+        }
     }
-    let seq = allocate_queue_seq(mut dev, queue)?
+    let seq = match (try allocate_queue_seq(mut dev, queue)) {
+        .Ok(s) => s
+        .Err(e) => {
+            port_metal4.release(cb.handle())
+            port_metal4.release(alloc.handle())
+            fail e
+        }
+    }
     let _ = inflight_slot.fetch_add(1)
     let cbs: [port_metal4.CommandBuffer; 1] = [cb]
     let commit_res: Result<(), port_metal4.MetalError> = dev.mtl.with_committed_residency() {
@@ -790,7 +807,17 @@ pub fn vk_queue_present_khr(
             results.push(vk_result(vulkan_types.VK_ERROR_DEVICE_LOST))
             continue
         }
-        let seq = allocate_queue_seq(mut dev, queue)?
+        let seq = match (try allocate_queue_seq(mut dev, queue)) {
+            .Ok(s) => s
+            .Err(e) => {
+                if layer_res is .Some(lr) { port_metal4.release(lr.handle()) }
+                port_metal4.release(cb.handle())
+                port_metal4.release(alloc.handle())
+                port_metal4.release(dst_tex.handle())
+                port_metal4.release(drawable.handle())
+                fail e
+            }
+        }
         let _ = inflight_slot.fetch_add(1)
         let cbs: [port_metal4.CommandBuffer; 1] = [cb]
         let commit_res: Result<(), port_metal4.MetalError> = dev.mtl.with_committed_residency() {

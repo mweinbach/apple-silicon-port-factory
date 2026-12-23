@@ -791,6 +791,16 @@ fn UploadSession.finish(
         for i in 0u64..s.in_use_samplers.len() {
             pool.pinned_handles.push(s.in_use_samplers[i].handle())
         }
+        // Move cached samplers into `pinned_handles` so `trim()` / `trim_global_pool()`
+        // cannot release bound `MTLSamplerState`s while timed-out GPU work is still running.
+        let sk = pool.samplers.keys_view()
+        for i in 0u64..sk.len() {
+            if pool.samplers.lookup(sk[i]) is .Some(smp) {
+                pool.pinned_handles.push(smp.handle())
+            }
+        }
+        let empty_smp: Map<SamplerKey, port_metal4.SamplerState> = Map.new()
+        pool.samplers = empty_smp
         if pool.tables is .Some(ts) {
             pool.pinned_handles.push(ts[0].handle())
             pool.pinned_handles.push(ts[1].handle())

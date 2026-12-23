@@ -723,10 +723,12 @@ test "multibyte and widechar conversion semantics" {
         assert multi_byte_to_wide_char(CP_UTF8, 0, src_mb, -1, dst_wc, 7) == 7
         assert win32_rt_base.read_wstr_u16(dst_wc, 16)? == "caf\u{00E9}\u{1F600}"
 
-        // WideCharToMultiByte round-trip + lpUsedDefaultChar on CP_UTF8 -> 1004.
+        // WideCharToMultiByte round-trip + lpDefaultChar/lpUsedDefaultChar on CP_UTF8 -> ERROR_INVALID_PARAMETER (87).
         let used_va = buf + 768
         assert wide_char_to_multi_byte(CP_UTF8, 0, dst_wc, -1, 0, 0, 0, used_va) == 0
-        assert get_last_error() == ERROR_INVALID_FLAGS
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert wide_char_to_multi_byte(CP_UTF8, 0, dst_wc, -1, 0, 0, used_va, 0) == 0
+        assert get_last_error() == ERROR_INVALID_PARAMETER
         let need_mb = wide_char_to_multi_byte(CP_UTF8, 0, dst_wc, -1, 0, 0, 0, 0)
         // 3 + 2 + 4 + 1 = 10 bytes.
         assert need_mb == 10
@@ -1012,5 +1014,101 @@ test "version startup info strings teb tls sync and edge cases" {
         assert calls.len() == 2
         assert calls[0].fn_va == 0x7777 && calls[0].arg1 == 0x12
         assert calls[1].fn_va == 0x8888 && calls[1].arg0 == 0x34
+    }
+}
+
+test "tls teb unregister pruning cap and init_once alignment errors" {
+    provide { port_guest_mem.GuestMemSys } {
+        let tls = save_tls()
+        let state = Kernel32State.with_cmdline("tls-test.exe")
+        let (teb1, teb1_len) = alloc_test_buf(win32_abi_core.TEB_SIZE)
+        let (teb2, teb2_len) = alloc_test_buf(win32_abi_core.TEB_SIZE)
+        let (teb3, teb3_len) = alloc_test_buf(win32_abi_core.TEB_SIZE)
+        let (teb4, teb4_len) = alloc_test_buf(win32_abi_core.TEB_SIZE)
+        let (buf, buf_len) = alloc_test_buf(4096)
+        assert teb1 != 0 && teb2 != 0 && teb3 != 0 && teb4 != 0 && buf != 0
+        let teb1_freed = false
+        defer {
+            if !teb1_freed { let _ = guest_vm_free(teb1, teb1_len) }
+            let _ = guest_vm_free(teb2, teb2_len)
+            let _ = guest_vm_free(teb3, teb3_len)
+            let _ = guest_vm_free(teb4, teb4_len)
+            let _ = guest_vm_free(buf, buf_len)
+            state.tls_seen_tebs.clear()
+            state.destroy()
+            restore_tls(tls)
+        }
+
+        // 1. Explicit `unregister_teb` removes `teb1` so freeing it before `tls_free` never faults.
+        win32_rt_base.tls_set_teb(teb1)
+        let s0 = tls_alloc(mut state)
+        assert tls_set_value(mut state, s0, 0xAAAA) == 1
+        assert state.tls_seen_tebs.contains(teb1)
+        unregister_teb(mut state, teb1)
+        assert !state.tls_seen_tebs.contains(teb1)
+        win32_rt_base.tls_set_teb(teb2)
+        assert guest_vm_free(teb1, teb1_len)
+        teb1_freed = true
+        assert tls_free(mut state, s0) == 1
+
+        // 2. `exit_thread` unregisters `cur_teb` and removes per-thread `tls_values`.
+        let s1 = tls_alloc(mut state)
+        assert tls_set_value(mut state, s1, 0xBBBB) == 1
+        assert state.tls_seen_tebs.contains(teb2)
+        let cb_log = std.sync.Shared.new_mutex(Vec.new())
+        let cb_arg = cb_log.share()
+        defer { cb_log.release_mutex() }
+        provide { GuestCallbackRunner.Recording(move cb_arg) } {
+            assert exit_thread(mut state, 3) == .TerminateThread(3)
+        }
+        assert !state.tls_seen_tebs.contains(teb2)
+
+        // 3. Reused non-current TEB with mismatched `TEB_SELF` is pruned without being overwritten.
+        win32_rt_base.tls_set_teb(teb3)
+        assert guest_write_u64(teb3 + win32_abi_core.TEB_SELF, teb3)
+        assert tls_set_value(mut state, s1, 0x1111) == 1
+        win32_rt_base.tls_set_teb(teb4)
+        assert guest_write_u64(teb3 + win32_abi_core.TEB_SELF, teb4)
+        assert tls_free(mut state, s1) == 1
+        assert (guest_read_u64(teb3 + win32_abi_core.TEB_TLS_SLOTS + s1.to_u64() * 8) ?? 0) == 0x1111
+        assert !state.tls_seen_tebs.contains(teb3)
+
+        // 4. Stale non-current TEB with unowned `TEB_TLS_EXPANSION_SLOTS` pointer is pruned, not dereferenced.
+        for _ in 0u32..65 {
+            let _ = tls_alloc(mut state)
+        }
+        assert guest_write_u64(teb3 + win32_abi_core.TEB_SELF, 0)
+        assert guest_write_u64(teb3 + win32_abi_core.TEB_TLS_EXPANSION_SLOTS, 0xDEAD_BEEF_CAFE_BABEu64)
+        remember_teb(mut state, teb3)
+        assert tls_free(mut state, 64) == 1
+        assert !state.tls_seen_tebs.contains(teb3)
+
+        // 5. `remember_teb` caps `tls_seen_tebs` at `MAX_TRACKED_TEBS`.
+        state.tls_seen_tebs.clear()
+        for i in 1u64..(MAX_TRACKED_TEBS + 16) {
+            remember_teb(mut state, i * 0x1000)
+        }
+        assert state.tls_seen_tebs.len() == MAX_TRACKED_TEBS
+        state.tls_seen_tebs.clear()
+
+        // 6. `INIT_ONCE` rejects unaligned/null addresses and propagates `MemError`.
+        let aligned_once = buf + 64
+        let pending_va = buf + 128
+        let ctx_va = buf + 136
+        let sentinel: u64 = 0x55AA_55AA_55AA_55AAu64
+        assert guest_write_u64(aligned_once, sentinel)
+        assert guest_write_u64(aligned_once + 8, sentinel)
+        init_once_initialize(aligned_once + 4)
+        assert (guest_read_u64(aligned_once) ?? 0) == sentinel
+        assert init_once_begin_initialize(aligned_once + 4, 0, pending_va, ctx_va) == 0
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert init_once_complete(aligned_once + 1, 0, 0) == 0
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert (try run_once_load(0)) is .Err(.NullAddress)
+        assert (try run_once_load(aligned_once + 4)) is .Err(.InvalidArgument)
+        assert (try run_once_cas(0, 0, 1)) is .Err(.NullAddress)
+        assert (try run_once_cas(aligned_once + 4, 0, 1)) is .Err(.InvalidArgument)
+        assert run_once_err_to_win32(.Fault) == ERROR_NOACCESS
+        assert run_once_err_to_win32(.InvalidArgument) == ERROR_INVALID_PARAMETER
     }
 }

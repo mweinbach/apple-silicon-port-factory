@@ -532,6 +532,16 @@ priv enum Executable {
 pub struct Program {
     priv layout: shader_types.OpenGlProgramLayout
     priv executable: Executable
+    priv device_registry_id: u64
+    priv device_handle: port_metal4.MtlHandle
+}
+
+priv fn Program.check_device(p: Program, dev: metal_core.device.Device) fails { OpenGlError } {
+    if p.device_registry_id != dev.registry_id || p.device_handle != dev.dev.handle() {
+        fail .InvalidInput {
+            message: "OpenGL program was linked for a different Metal device (program registry_id=${p.device_registry_id}, target registry_id=${dev.registry_id})"
+        }
+    }
 }
 
 /// Release the retained Metal 4 pipeline handle owned by `p`.
@@ -557,7 +567,12 @@ pub fn Program.retain(p: Program) -> Program needs { port_metal4.Metal4Ffi } {
             local_size: local_size
         }
     }
-    Program { layout: p.layout.clone(), executable: exe }
+    Program {
+        layout: p.layout.clone()
+        executable: exe
+        device_registry_id: p.device_registry_id
+        device_handle: p.device_handle
+    }
 }
 
 /// Validate and link precompiled OpenGL AIR (`MTLB`) `CompiledShader` stages
@@ -904,7 +919,12 @@ priv fn link_with_libraries(
     } else {
         fail .InvalidInput { message: "invalid OpenGL stage group" }
     }
-    Program { layout: layout.clone(), executable: exe }
+    Program {
+        layout: layout.clone()
+        executable: exe
+        device_registry_id: dev.registry_id
+        device_handle: dev.dev.handle()
+    }
 }
 
 /// Linked OpenGL program interface (attributes and sorted uniform entries).
@@ -1047,6 +1067,7 @@ pub fn Program.dispatch(
         return []
     }
     let dev = default_device()?
+    p.check_device(dev)?
     let g = global_pool(dev)?
     defer Shared.release_mutex(move g)
     let res: Result<Vec<BlockOutput>, OpenGlError> = Shared.with_mutex(g) { mut pool =>
@@ -1066,6 +1087,7 @@ pub fn Program.dispatch_with_pool(
     if pool.closed {
         fail .Unavailable { message: "ResourcePool is closed" }
     }
+    p.check_device(pool.dev)?
     dispatch_in_pool(p, pool.dev, mut pool.state, groups, resources)?
 }
 
@@ -1278,6 +1300,7 @@ pub fn Program.draw(
     }
     let _ = validate_rgba8_image_len(draw.width, draw.height, pixels.len())?
     let dev = default_device()?
+    p.check_device(dev)?
     let g = global_pool(dev)?
     defer Shared.release_mutex(move g)
     let res: Result<Vec<u8>, OpenGlError> = Shared.with_mutex(g) { mut pool =>
@@ -1307,6 +1330,7 @@ pub fn Program.draw_with_pool(
     if pool.closed {
         fail .Unavailable { message: "ResourcePool is closed" }
     }
+    p.check_device(pool.dev)?
     draw_in_pool(p, pool.dev, mut pool.state, draw, mut pixels, vertices, indices, resources)?
 }
 
@@ -1355,6 +1379,9 @@ pub fn Program.draw_on_queue(
     if pool.closed {
         fail .Unavailable { message: "ResourcePool is closed" }
     }
+    p.check_device(pool.dev)?
+    // Note: `port_metal4` currently exposes no owning-device getter on
+    // `CommandQueue`, `CommandAllocator`, `CommandBuffer`, or `SharedEvent`.
     if submit.queue.is_null()
         || submit.allocator.is_null()
         || submit.command_buffer.is_null()

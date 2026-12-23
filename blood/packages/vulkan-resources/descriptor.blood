@@ -151,6 +151,15 @@ priv fn release_descriptor_entry(e: DescriptorEntry) needs { port_metal4.Metal4F
     }
 }
 
+priv fn drain_descriptor_snap(mut snap: Vec<Option<DescriptorEntry>>) needs { port_metal4.Metal4Ffi } {
+    for elem in mut snap {
+        let leftover = std.mem.replace(mut elem, .None)
+        if leftover is .Some(le) {
+            release_descriptor_entry(le)
+        }
+    }
+}
+
 priv fn retain_descriptor_entry(e: DescriptorEntry) -> DescriptorEntry needs { port_metal4.Metal4Ffi } {
     DescriptorEntry {
         kind: e.kind
@@ -1088,10 +1097,15 @@ pub fn vk_update_descriptor_sets(
             let .Some(bi) = find_binding_index(sds.bindings, c.src_binding) else { fail .InvalidArgument }
             (sds.bindings[bi].descriptor_type, binding_allocated_count(sds.bindings[bi], sds.variable_descriptor_count))
         }
-        let (dst_dt, dst_alloc, dst_base_byte) = {
+        let (dst_dt, dst_alloc, dst_base_byte, dst_imm_samplers) = {
             let dds = dev.descriptor_sets.get_checked_view(c.dst_set.raw)?
             let .Some(bi) = find_binding_index(dds.bindings, c.dst_binding) else { fail .InvalidArgument }
-            (dds.bindings[bi].descriptor_type, binding_allocated_count(dds.bindings[bi], dds.variable_descriptor_count), dds.bindings[bi].arg_buffer_byte_offset)
+            let b = dds.bindings[bi]
+            let imm: Vec<RetainedSampler> = []
+            for j in 0u64..b.immutable_samplers.len() {
+                imm.push(b.immutable_samplers[j])
+            }
+            (b.descriptor_type, binding_allocated_count(b, dds.variable_descriptor_count), b.arg_buffer_byte_offset, move imm)
         }
         if src_dt != dst_dt {
             fail .InvalidArgument
@@ -1104,6 +1118,7 @@ pub fn vk_update_descriptor_sets(
         }
         // Snapshot before writing so overlapping self-copies behave deterministically.
         let snap: Vec<Option<DescriptorEntry>> = Vec.with_capacity(c.descriptor_count.to_u64())
+        defer drain_descriptor_snap(mut snap)
         {
             let sds = dev.descriptor_sets.get_checked_view(c.src_set.raw)?
             for j in 0u32..c.descriptor_count {
@@ -1119,13 +1134,39 @@ pub fn vk_update_descriptor_sets(
             let byte_off = checked_add_u64(dst_base_byte, dst_elem.to_u64() * DESCRIPTOR_STRIDE_BYTES)?
             let item = std.mem.replace(mut snap[j.to_u64()], .None)
             if item is .Some(ent) {
-                if (try apply_single_entry(mut dev, c.dst_set, c.dst_binding, dst_elem, byte_off, move ent)) is .Err(e) {
-                    for rem in (j + 1)..c.descriptor_count {
-                        let leftover = std.mem.replace(mut snap[rem.to_u64()], .None)
-                        if leftover is .Some(le) { release_descriptor_entry(le) }
+                let updated = if descriptor_type_is_sampler(dst_dt) && dst_elem.to_u64() < dst_imm_samplers.len() {
+                    // Vulkan spec: immutable samplers on the destination binding are preserved on copy.
+                    let rs = dst_imm_samplers[dst_elem.to_u64()]
+                    if !ent.sampler_mtl.is_null() {
+                        port_metal4.release(ent.sampler_mtl.handle())
                     }
-                    fail e
+                    let new_smp = rs.mtl.retain()
+                    let new_rid = rs.gpu_resource_id
+                    let (new_p, new_s) = if dst_dt == vulkan_types.VK_DESCRIPTOR_TYPE_SAMPLER {
+                        (new_rid, 0u64)
+                    } else if dst_dt == vulkan_types.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER {
+                        (ent.texture_rid, new_rid)
+                    } else {
+                        (ent.primary_word, ent.secondary_word)
+                    }
+                    DescriptorEntry {
+                        kind: ent.kind
+                        descriptor_type: ent.descriptor_type
+                        buffer_mtl: ent.buffer_mtl
+                        buffer_gpu_addr: ent.buffer_gpu_addr
+                        buffer_offset: ent.buffer_offset
+                        buffer_range: ent.buffer_range
+                        texture_mtl: ent.texture_mtl
+                        texture_rid: ent.texture_rid
+                        sampler_mtl: new_smp
+                        sampler_rid: new_rid
+                        primary_word: new_p
+                        secondary_word: new_s
+                    }
+                } else {
+                    move ent
                 }
+                apply_single_entry(mut dev, c.dst_set, c.dst_binding, dst_elem, byte_off, move updated)?
             }
         }
     }

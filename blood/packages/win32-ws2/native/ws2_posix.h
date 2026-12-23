@@ -108,8 +108,10 @@ int32_t aspf_ws2_recvmsg(
 );
 
 /* Starts a pure-C worker thread polling sock into C-owned staging buffers.
- * Never enters Blood. If signal_slot_va is non-zero and 4-byte aligned, resets
- * it to 0 before spawning and atomically stores 1 (release) on completion.
+ * Never enters Blood. If signal_slot_va is non-zero it must be 4-byte aligned
+ * (otherwise fails with EINVAL); its EVENT_SIGNALED_BIT and EVENT_AUTO_PULSE_BIT
+ * are cleared before spawning and EVENT_SIGNALED_BIT is atomically set (clearing
+ * EVENT_AUTO_PULSE_BIT) on completion while preserving upper WAITERS/PULSE_GEN bits.
  * Returns a non-zero generational async-op handle, or 0 on error. */
 uint64_t aspf_ws2_async_recvmsg_start(
     uint64_t sock, uint32_t flags, uint32_t data_cap, uint32_t name_cap,

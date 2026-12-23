@@ -100,13 +100,18 @@ pub fn MappedTrace.reader(t: MappedTrace) -> trace_format.Reader from { t } fail
     trace_format.Reader.new(t.bytes.view_of())?
 }
 
-/// Read raw bytes of the trace file at `path` over `std.sys.Fs`.
+/// Maximum trace file size accepted by `load_trace_bytes` (512 MiB).
+priv const MAX_TRACE_BYTES: u64 = 512 * 1024 * 1024
+
+/// Read raw bytes of a regular trace file at `path` over `std.sys.Fs` without
+/// following a final-component symlink, bounded to `MAX_TRACE_BYTES`.
 pub fn load_trace_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { LoadError } {
-    try {
-        std.sys.Fs.read(path)?
+    let buf = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, MAX_TRACE_BYTES)?
     } catch {
         std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), message: io_kind_str(kind) }
     }
+    std.bytes.Bytes.into_vec(move buf)
 }
 
 /// Open a streaming `trace_format.Reader` borrowing directly from `trace`.

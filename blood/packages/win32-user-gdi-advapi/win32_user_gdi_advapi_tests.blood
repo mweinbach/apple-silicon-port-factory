@@ -339,6 +339,16 @@ test "user32 class registration duplicates atoms and active window guard" {
         })
         assert child != 0 && child != parent
 
+        // Destroying a child prunes it from the live parent's `children` list.
+        let child_tmp = create_window_ex_w(mut u, CreateWindowExArgs {
+            class_name: a1.to_u64()
+            parent: parent
+        })
+        assert child_tmp != 0
+        assert u.get_window(parent) is .Some(pw) && pw.children.len() == 2
+        assert destroy_window(mut u, child_tmp) == WIN32_TRUE
+        assert u.get_window(parent) is .Some(pw) && pw.children.len() == 1 && pw.children[0] == child
+
         // Invalid parent rejected with 1400.
         assert create_window_ex_w(mut u, CreateWindowExArgs {
             class_name: a1.to_u64()

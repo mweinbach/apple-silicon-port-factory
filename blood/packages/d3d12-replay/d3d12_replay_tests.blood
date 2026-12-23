@@ -292,6 +292,12 @@ test "mapped trace loads bytes and validates headers over MemFs" {
         port_bytes.append_u32_le(mut ver_buf, 0u32)
         std.sys.Fs.write("/v99.trc", std.bytes.Bytes.into_vec(move ver_buf))?
         assert (try MappedTrace.open_validated("/v99.trc")) is .Err(.Trace(.UnsupportedVersion { found: 99, expected: 1 }))
+
+        // Symlinks and directories are rejected without following.
+        std.sys.Fs.make_dir_all("/dir.trc")?
+        assert (try MappedTrace.open("/dir.trc")) is .Err(.Io { .. })
+        std.sys.Fs.symlink("/clean.trc", "/link.trc")?
+        assert (try MappedTrace.open("/link.trc")) is .Err(.Io { .. })
     }
 }
 

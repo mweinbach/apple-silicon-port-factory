@@ -398,8 +398,6 @@ priv struct RuntimeState {
     pool: UploadPool
     pairs: Option<PairsIndex>
     cache_only_tls_key: Option<u32>
-    fallback_writer_init: bool
-    fallback_writer: Option<metal_core.recipes.RecipeWriter>
     last_capture_error: Option<str>
 }
 
@@ -409,8 +407,6 @@ priv fn runtime_state_new() -> RuntimeState {
         pool: upload_pool_new()
         pairs: .None
         cache_only_tls_key: .None
-        fallback_writer_init: false
-        fallback_writer: .None
         last_capture_error: .None
     }
 }
@@ -441,11 +437,6 @@ priv fn runtime_state_clear_handles(
     clear_live_cache(mut rt.live_cache)
     upload_pool_clear_handles(mut rt.pool, dev)
     rt.pairs = .None
-    if rt.fallback_writer is .Some(w) {
-        w.close()
-        rt.fallback_writer = .None
-    }
-    rt.fallback_writer_init = false
     rt.last_capture_error = .None
 }
 
@@ -1002,43 +993,6 @@ pub fn Shader.compile_words(
     Shader.compile(bytes, expected, optimize)?
 }
 
-/// Resolve the process-wide `RecipeWriter` without hitting the upstream re-entrant
-/// mutex lock in `metal_core.recipes.global_writer()` when `PORT_PSO_MANIFEST` and
-/// `AW2_PSO_MANIFEST` are both unset (`global_writer` holds `SLOT_RECIPES` while
-/// calling `RecipeWriter.from_env` -> `effective_pso_manifest_env`).
-priv fn resolve_global_writer(
-    box_id: u64,
-) -> Option<metal_core.recipes.RecipeWriter> needs { port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } {
-    if metal_core.env_var_pair(pso_manifest.ENV_PSO_MANIFEST, pso_manifest.ENV_PSO_MANIFEST_LEGACY).is_some() {
-        return metal_core.recipes.global_writer()
-    }
-    let .Some(cell) = metal_core.clone_shared_box<Mutex<RuntimeState>>(box_id) else {
-        return .None
-    }
-    let cached: Option<Option<metal_core.recipes.RecipeWriter>> = Shared.with_mutex(cell) { mut rt =>
-        if rt.fallback_writer_init { .Some(rt.fallback_writer) } else { .None }
-    }
-    if cached is .Some(w) {
-        Shared.release_mutex(move cell)
-        return w
-    }
-    let opened = metal_core.recipes.RecipeWriter.from_env()
-    let (chosen, loser): (Option<metal_core.recipes.RecipeWriter>, Option<metal_core.recipes.RecipeWriter>) = Shared.with_mutex(cell) { mut rt =>
-        if rt.fallback_writer_init {
-            (rt.fallback_writer, opened)
-        } else {
-            rt.fallback_writer = opened
-            rt.fallback_writer_init = true
-            (opened, .None)
-        }
-    }
-    Shared.release_mutex(move cell)
-    if loser is .Some(w) {
-        w.close()
-    }
-    chosen
-}
-
 /// Encode a single synchronous draw on the default Metal 4 device, waiting for
 /// command feedback before reading the shared target back into `pixels`.
 /// On failure, `pixels` remains byte-for-byte unchanged.
@@ -1057,7 +1011,7 @@ pub fn draw(
         e => fail err_from_core(e)
     }
     let box_id = global_state_box()?
-    let writer = resolve_global_writer(box_id)
+    let writer = metal_core.recipes.global_writer()
     draw_with(
         dev, cache, writer, box_id, sm13_requires_cache(),
         vs, vs_stage, ps, ps_stage, geometry, raster, target, mut pixels,

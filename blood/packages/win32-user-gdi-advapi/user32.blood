@@ -763,6 +763,24 @@ pub fn destroy_window(
         set_last_error(ERROR_INVALID_WINDOW_HANDLE)
         return WIN32_FALSE
     }
+    let parent_hwnd: u64 = match state.get_window(hwnd) {
+        .Some(win) => win.parent
+        .None => 0
+    }
+    if untag_handle(parent_hwnd, HWND_HANDLE_TAG) is .Some(p_raw) {
+        let _ = state.windows.get_mut(p_raw) { (mut p: WindowRecord) -> () =>
+            let i: u64 = 0
+            while i < p.children.len() {
+                if p.children[i] == hwnd {
+                    if (try p.children.swap_remove(i)) is .Err(_) {
+                        break
+                    }
+                } else {
+                    i += 1
+                }
+            }
+        }
+    }
     let stack: Vec<u64> = Vec.new()
     stack.push(hwnd)
     while stack.try_pop() is .Some(cur) {

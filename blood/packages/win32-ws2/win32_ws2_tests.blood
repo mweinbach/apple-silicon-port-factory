@@ -625,3 +625,90 @@ test "ipv6 loopback bind, socket options, and register_exports dispatch" {
         }
     }
 }
+
+test "async recvmsg rejects unaligned signal slot and preserves packed event upper bits" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { Ws2Sys } {
+            provide { EventSignaler.Noop } {
+                let page = port_guest_mem.vm_alloc(0, 16_384, port_guest_mem.PROT_RW, false)?
+                port_guest_mem.zero(page, 16_384)?
+                defer { let _ = try port_guest_mem.vm_free(page, 16_384) }
+
+                let st = Ws2State.new()
+                defer st.destroy()
+                assert st.wsa_startup(WINSOCK_VERSION_2_2, page) == 0
+
+                let udp = st.socket(AF_INET.to_i32(), SOCK_DGRAM, IPPROTO_UDP)
+                assert udp != INVALID_SOCKET
+                let addr_va = page + 0x200
+                let alen_va = page + 0x220
+                port_guest_mem.wr_u16(addr_va, AF_INET)?
+                port_guest_mem.wr_u16(addr_va + 2, 0u16)?
+                port_guest_mem.wr_u32(addr_va + 4, htonl(0x7F00_0001u32))?
+                assert st.bind(udp, addr_va, 16) == 0
+                port_guest_mem.wr_u32(alen_va, 16u32)?
+                assert st.getsockname(udp, addr_va, alen_va) == 0
+
+                let slot_va = page + 0x300
+                // Misaligned non-zero signal_slot_va is rejected with EINVAL (WSAEINVAL).
+                for off in 1u64..4u64 {
+                    let err: i32 = 0
+                    assert Ws2Sys.async_recvmsg_start(udp, 0u32, 16u32, 0u32, 0, slot_va + off, mut err) == 0
+                    assert Ws2Sys.errno_to_wsa(err) == WSAEINVAL
+                }
+
+                // Upper WAITERS (bits 2..15) and PULSE_GEN (bits 16..31) must survive both
+                // reset-on-start and signal-on-complete, while AUTO_PULSE (bit 1) is cleared.
+                let upper: u32 = (0x0042u32 << 16) | (0x0007u32 << 2)
+                port_guest_mem.atomic_store_u32(slot_va, upper | 0x0000_0003u32, .Release)?
+
+                let start_err: i32 = 0
+                let op = Ws2Sys.async_recvmsg_start(udp, 0u32, 16u32, 0u32, 0, slot_va, mut start_err)
+                assert op != 0 && start_err == 0
+                defer { let _ = Ws2Sys.async_cancel_and_free(op, 1) }
+                // Reset cleared SIGNALED | AUTO_PULSE without clobbering WAITERS | PULSE_GEN.
+                assert port_guest_mem.atomic_load_u32(slot_va, .Acquire)? == upper
+
+                // Re-arm AUTO_PULSE before completing; completion must set bit 0 and clear bit 1.
+                port_guest_mem.atomic_store_u32(slot_va, upper | 0x0000_0002u32, .Release)?
+
+                let payload_va = page + 0x400
+                port_guest_mem.wr_u8(payload_va, 'o')?
+                port_guest_mem.wr_u8(payload_va + 1, 'k')?
+                let wb_va = page + 0x410
+                let wb = WsaBuf { len: 2u32, buf: payload_va }
+                wb.write_guest(wb_va)
+                let msg_va = page + 0x440
+                let msg = WsaMsg {
+                    name: addr_va
+                    namelen: 16
+                    buffers: wb_va
+                    buffer_count: 1u32
+                    control: WsaBuf { len: 0u32, buf: 0 }
+                    flags: 0u32
+                }
+                msg.write_guest(msg_va)
+                let sent_va = page + 0x480
+                assert st.wsa_send_msg(udp, msg_va, 0u32, sent_va, 0, 0) == 0
+
+                let rx_data: [u8; 16] = [0; 16]
+                let rx_name: [u8; 28] = [0; 28]
+                let rx_ctrl: [u8; 16] = [0; 16]
+                let dlen: u32 = 0
+                let nlen: u32 = 0
+                let clen: u32 = 0
+                let ofl: u32 = 0
+                let werr: i32 = 0
+                assert Ws2Sys.async_wait(
+                    op, 5000,
+                    mut rx_data, 16u32, mut dlen,
+                    mut rx_name, 0u32, mut nlen,
+                    mut rx_ctrl, 0u32, mut clen,
+                    mut ofl, mut werr,
+                ) == 1
+                assert werr == 0 && dlen == 2u32 && rx_data[0] == 'o' && rx_data[1] == 'k'
+                assert port_guest_mem.atomic_load_u32(slot_va, .Acquire)? == (upper | 0x0000_0001u32)
+            }
+        }
+    }
+}

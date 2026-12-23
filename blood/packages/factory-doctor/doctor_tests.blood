@@ -93,18 +93,18 @@ test "doctor detects synthetic drift applies fixes and blocks new stubs in MemFs
         assert r_missing.find_check("stub_inventory.tsv") is .Some(c) && c.status is .Missing { .. }
         assert r_missing.find_check("docs/stub-backlog.md") is .Some(c) && c.status is .Missing { .. }
         assert r_missing.find_check("docs/STATUS.md") is .Some(c) && c.status is .Drifted { .. }
-        assert r_missing.find_check("shader_formats.tsv") is .Some(c) && c.status is .Skipped { .. }
+        assert r_missing.find_check("shader_formats.tsv") is .Some(c) && c.status is .Missing { .. }
         assert r_missing.find_check("isa_coverage.tsv") is .Some(c) && c.status is .Skipped { .. }
         assert !std.sys.Fs.exists("$ws/db/ops_x86_to_arm64.tsv")?
 
-        // 2. apply_fixes writes all 6 fixable files; re-check passes with 0 drift.
+        // 2. apply_fixes writes all 7 fixable files; re-check passes with 0 drift.
         let written = apply_fixes(r_missing)?
-        assert written.len() == 6
+        assert written.len() == 7
         let r_clean = check_workspace_catalogs(ws)?
         assert !r_clean.has_drift()
         r_clean.ensure_clean()?
-        assert r_clean.passed_count() == 9
-        assert r_clean.skipped_count() == 2
+        assert r_clean.passed_count() == 10
+        assert r_clean.skipped_count() == 1
         assert r_clean.failed_count() == 0
 
         // 3. Synthetic drift in ops_x86_to_arm64.tsv is detected read-only and repaired.
@@ -120,12 +120,16 @@ test "doctor detects synthetic drift applies fixes and blocks new stubs in MemFs
         assert fixed == [ops_path.clone()]
         assert std.sys.Fs.read_text(ops_path)? == orig_ops
 
-        // 4. Malformed shader_formats.tsv, isa_coverage.tsv, and compatibility.tsv fail cleanly.
-        write_txt("$ws/db/shader_formats.tsv", "wrong header\n")?
-        let r_bad_sf = check_workspace_catalogs(ws)?
-        assert r_bad_sf.find_check("shader_formats.tsv") is .Some(c) && c.status is .Failed
-        assert (try apply_fixes(r_bad_sf)) is .Err(.FixBlocked { .. })
-        std.sys.Fs.remove("$ws/db/shader_formats.tsv")?
+        // 4. Synthetic drift in shader_formats.tsv is detected and repaired; malformed isa_coverage.tsv fails cleanly.
+        let sf_path = "$ws/db/shader_formats.tsv"
+        let orig_sf = std.sys.Fs.read_text(sf_path)?
+        write_txt(sf_path, "wrong header\n")?
+        let r_drift_sf = check_workspace_catalogs(ws)?
+        assert r_drift_sf.drifted_names() == ["shader_formats.tsv"]
+        assert r_drift_sf.find_check("shader_formats.tsv") is .Some(c) && c.status is .Drifted { .. }
+        let fixed_sf = apply_fixes(r_drift_sf)?
+        assert fixed_sf == [sf_path.clone()]
+        assert std.sys.Fs.read_text(sf_path)? == orig_sf
 
         write_txt("$ws/db/isa_coverage.tsv", "code\tvariant\tmnemonic\tencoding\tcpuid_features\tcatalog_family\tlowering\tadvertised\texclusion_reason\nonly_two\tcols\n")?
         let r_bad_isa = check_workspace_catalogs(ws)?
@@ -164,11 +168,12 @@ test "doctor verifies live repository catalogs with zero drift" {
         std.r#test.assert_msg(!report.has_drift(), "live repo doctor reported drift:\n$summary")
         report.ensure_clean()?
 
-        let expected_ok: [str; 9] = [
+        let expected_ok: [str; 10] = [
             "source_links",
             "compatibility.tsv",
             "ops_x86_to_arm64.tsv",
             "win32_apis.tsv",
+            "shader_formats.tsv",
             "game_profiles.tsv",
             "stub_policy",
             "stub_inventory.tsv",
@@ -180,10 +185,10 @@ test "doctor verifies live repository catalogs with zero drift" {
             std.r#test.assert_msg(is_ok, "expected live check '$name' to be Ok:\n$summary")
         }
 
-        assert report.find_check("shader_formats.tsv") is .Some(sf) && sf.status is .Skipped { reason } && reason.contains("15 formats")
+        assert report.find_check("shader_formats.tsv") is .Some(sf) && sf.status is .Ok && sf.detail.contains("15 formats")
         assert report.find_check("isa_coverage.tsv") is .Some(ic) && ic.status is .Skipped { reason } && reason.contains("7999 forms")
-        assert report.passed_count() == 9
-        assert report.skipped_count() == 2
+        assert report.passed_count() == 10
+        assert report.skipped_count() == 1
         assert report.failed_count() == 0
     }
 }

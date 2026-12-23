@@ -5,7 +5,7 @@
 /// Mirrors `crates/port-factory/src/doctor.rs` while reporting structured
 /// `DoctorCheck` records and explicit `CheckStatus.Skipped { reason }` entries
 /// for catalogs whose canonical generators are not yet ported to Blood
-/// (`db/shader_formats.tsv` and `db/isa_coverage.tsv`), plus `docs/stub-backlog.md`
+/// (`db/isa_coverage.tsv`), plus `docs/stub-backlog.md`
 /// parity using `factory_catalogs.stub_inventory.render_stub_backlog_md`.
 namespace factory_doctor.doctor
 
@@ -14,8 +14,6 @@ pub const COUNTS_START: str = "<!-- opsdb:catalog -->"
 /// Marker closing the generated catalog totals block in `docs/STATUS.md`.
 pub const COUNTS_END: str = "<!-- /opsdb:catalog -->"
 
-priv const SHADER_FORMATS_HDR_1: str = "# Standardized Shader File Format & Native Metal Conversion Pipeline Database"
-priv const SHADER_FORMATS_HDR_2: str = "# format_code\tfamily\textensions\tmagic_signature\theader_layout\tinner_chunks_or_sections\tnative_metal_pipeline\tstatus"
 priv const ISA_COVERAGE_HDR: str = "code\tvariant\tmnemonic\tencoding\tcpuid_features\tcatalog_family\tlowering\tadvertised\texclusion_reason"
 priv const MAX_SAMPLE_DIFFS: u64 = 6
 
@@ -599,93 +597,6 @@ priv fn count_tabs(s: str, from: u64, to: u64) -> u64 {
     count
 }
 
-priv fn check_shader_formats_tsv(abs_path: str) -> DoctorCheck needs { std.sys.Fs } {
-    let missing_reason = "file absent; dxil_metal::formats::SHADER_FORMAT_CATALOG is not yet ported to Blood"
-    let text = try {
-        std.sys.Fs.read_text(abs_path)?
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is .NotFound {
-                return DoctorCheck {
-                    name: "shader_formats.tsv", label: "Shader Formats", ok: true,
-                    status: .Skipped { reason: missing_reason.clone() }, detail: "",
-                    message: missing_reason, fix_cmd: "cargo opsdb -- shader-formats --sync",
-                    fix_path: .None, expected_bytes: .None, blocking: false,
-                }
-            }
-            return DoctorCheck {
-                name: "shader_formats.tsv", label: "Shader Formats", ok: false,
-                status: .Failed, detail: "",
-                message: "reading $abs_path failed: ${factory_doctor.io_kind_str(kind)}",
-                fix_cmd: "cargo opsdb -- shader-formats --sync",
-                fix_path: .None, expected_bytes: .None, blocking: true,
-            }
-        }
-        std.Malformed { .. } => {
-            return DoctorCheck {
-                name: "shader_formats.tsv", label: "Shader Formats", ok: false,
-                status: .Failed, detail: "",
-                message: "$abs_path is not valid UTF-8",
-                fix_cmd: "cargo opsdb -- shader-formats --sync",
-                fix_path: .None, expected_bytes: .None, blocking: true,
-            }
-        }
-    }
-    let lines = factory_catalogs.split_lines(text)
-    if lines.len() < 2 || lines[0] != SHADER_FORMATS_HDR_1 || lines[1] != SHADER_FORMATS_HDR_2 {
-        return DoctorCheck {
-            name: "shader_formats.tsv", label: "Shader Formats", ok: false,
-            status: .Failed, detail: "",
-            message: "$abs_path has invalid canonical 2-line header",
-            fix_cmd: "cargo opsdb -- shader-formats --sync",
-            fix_path: .None, expected_bytes: .None, blocking: true,
-        }
-    }
-    let seen_codes: Set<str> = Set.new()
-    let rows: u64 = 0
-    for i in 2..lines.len() {
-        let line = lines[i]
-        let tabs = count_tabs(line, 0, line.len())
-        if tabs != 7 {
-            let line_no = i + 1
-            let cols = tabs + 1
-            return DoctorCheck {
-                name: "shader_formats.tsv", label: "Shader Formats", ok: false,
-                status: .Failed, detail: "",
-                message: "$abs_path line $line_no has $cols column(s), expected 8",
-                fix_cmd: "cargo opsdb -- shader-formats --sync",
-                fix_path: .None, expected_bytes: .None, blocking: true,
-            }
-        }
-        let first_tab = std.text.find_byte_in(line, 0, line.len(), '\t')
-        let code: view str = line[0..first_tab]
-        if code.is_empty() || !seen_codes.insert_str_view(code) {
-            let line_no = i + 1
-            return DoctorCheck {
-                name: "shader_formats.tsv", label: "Shader Formats", ok: false,
-                status: .Failed, detail: "",
-                message: "$abs_path line $line_no has empty or duplicate format_code '$code'",
-                fix_cmd: "cargo opsdb -- shader-formats --sync",
-                fix_path: .None, expected_bytes: .None, blocking: true,
-            }
-        }
-        rows += 1
-    }
-    let reason = "canonical generator dxil_metal::formats::SHADER_FORMAT_CATALOG is not yet ported to Blood; structural header and 8-column schema verified ($rows formats)"
-    DoctorCheck {
-        name: "shader_formats.tsv"
-        label: "Shader Formats"
-        ok: true
-        status: .Skipped { reason: reason.clone() }
-        detail: "$rows formats (schema only)"
-        message: move reason
-        fix_cmd: "cargo opsdb -- shader-formats --sync"
-        fix_path: .None
-        expected_bytes: .None
-        blocking: false
-    }
-}
-
 priv fn check_isa_coverage_tsv(abs_path: str) -> DoctorCheck needs { std.sys.Fs } {
     let missing_reason = "file absent; isa_coverage::analyze_isa_coverage requires iced_x86 and the ARM64 lowerer (not yet ported to Blood)"
     let text = try {
@@ -1034,8 +945,18 @@ pub fn check_catalogs(
         source_ok,
     ))
 
-    // 5. db/shader_formats.tsv (generator still in Rust dxil-metal; schema verified + Skipped)
-    checks.push(check_shader_formats_tsv(std.path.join(db_dir, "shader_formats.tsv")))
+    // 5. db/shader_formats.tsv
+    checks.push(check_generated_file(
+        GeneratedFileSpec {
+            name: "shader_formats.tsv"
+            abs_path: std.path.join(db_dir, "shader_formats.tsv")
+            label: "Shader Formats"
+            detail: "${shader_cache.SHADER_FORMAT_CATALOG.len()} formats"
+            fix_cmd: "cargo opsdb -- shader-formats --sync"
+        },
+        shader_cache.format_shader_formats_tsv(),
+        source_ok,
+    ))
 
     // 6. db/game_profiles.tsv
     let gp_expected = factory_catalogs.game_profiles.format_game_profiles_tsv()

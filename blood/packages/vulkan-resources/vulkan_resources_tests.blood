@@ -814,6 +814,33 @@ test "descriptor layout pool update packing and budget enforcement" {
         assert std.bytes.load_u64_le(slot, 0) == iv_rid
         assert std.bytes.load_u64_le(slot, 8) == imm_rid
 
+        // Copying from a mutable-sampler binding into an immutable-sampler binding preserves `dst` immutable sampler.
+        let dsl_mut = vk_create_descriptor_set_layout(mut dev, 0, [
+            LayoutBindingSpec { binding: 0, descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: 1 }
+        ])?
+        let pool_mut = vk_create_descriptor_pool(mut dev, VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, 1, [
+            VkDescriptorPoolSize { descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: 1 }
+        ])?
+        let mut_sets = vk_allocate_descriptor_sets(mut dev, pool_mut, [dsl_mut], [])?
+        let ds_mut = mut_sets[0]
+        vk_update_descriptor_sets(mut dev, [
+            DescriptorWrite {
+                dst_set: ds_mut, dst_binding: 0, descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                images: [vulkan_types.VkDescriptorImageInfo { sampler: smp.raw, image_view: iv.raw }]
+            }
+        ], [
+            DescriptorCopy {
+                src_set: ds_mut, src_binding: 0, src_array_element: 0
+                dst_set: ds1, dst_binding: 4, dst_array_element: 0
+                descriptor_count: 1
+            }
+        ])?
+        vk_read_descriptor_set_buffer(dev, ds1, 4 * DESCRIPTOR_STRIDE_BYTES, mut slot)?
+        assert std.bytes.load_u64_le(slot, 0) == iv_rid
+        assert std.bytes.load_u64_le(slot, 8) == imm_rid
+        vk_destroy_descriptor_pool(mut dev, pool_mut)?
+        vk_destroy_descriptor_set_layout(mut dev, dsl_mut)?
+
         vk_read_descriptor_set_buffer(dev, ds0, 5 * DESCRIPTOR_STRIDE_BYTES, mut slot)?
         assert std.bytes.load_u64_le(slot, 0) == bv_rid
 
@@ -1131,6 +1158,18 @@ test "linear buffer-backed image heap commitment pool reuse and strict errors" {
         let slot2: Option<ViewPoolSlot> = match dev.image_views.get_view(v2.raw) { .Some(v) => v.pool_slot, .None => .None }
         assert slot1 == slot2
         vk_destroy_image_view(mut dev, v2)?
+
+        // `TextureViewPoolAllocator.free_slot` ignores unallocated indices and double-frees.
+        let vp_alloc = TextureViewPoolAllocator.new()
+        let (sa, _) = vp_alloc.alloc_slot(dev.mtl.dev)?
+        assert vp_alloc.live_count == 1
+        vp_alloc.free_slot(ViewPoolSlot { chunk: sa.chunk, index: 999 })
+        assert vp_alloc.live_count == 1 && vp_alloc.chunks[0].free_slots.is_empty()
+        vp_alloc.free_slot(sa)
+        assert vp_alloc.live_count == 0 && vp_alloc.chunks[0].free_slots.len() == 1
+        vp_alloc.free_slot(sa)
+        assert vp_alloc.live_count == 0 && vp_alloc.chunks[0].free_slots.len() == 1
+        vp_alloc.destroy()
 
         // Non-transient image cannot bind to LAZILY_ALLOCATED memory.
         let lazy = vk_allocate_memory(mut dev, vulkan_types.VkMemoryAllocateInfo {

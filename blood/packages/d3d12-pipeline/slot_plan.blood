@@ -243,6 +243,11 @@ pub fn validate_root_signature_desc(desc: dxbc_core.RootSignatureDesc) -> (u32, 
     if (desc.flags & dxbc_core.RS_LOCAL_ROOT_SIGNATURE) != 0 {
         fail .NotImplemented { message: "local root signatures (DXR) are not implemented" }
     }
+    if desc.parameters.len() > MAX_ROOT_SIGNATURE_DWORDS.to_u64() {
+        fail .RootSignature {
+            message: "root signature parameter count ${desc.parameters.len()} exceeds D3D12 limit ($MAX_ROOT_SIGNATURE_DWORDS)"
+        }
+    }
     let cost: u32 = 0
     let const_bytes: u32 = 0
     let intervals: Vec<RegInterval> = []
@@ -253,6 +258,9 @@ pub fn validate_root_signature_desc(desc: dxbc_core.RootSignatureDesc) -> (u32, 
         }
         match p.kind {
             .Constants { shader_register, register_space, num_32bit_values } => {
+                if num_32bit_values == 0u32 {
+                    fail .RootSignature { message: "parameter $i root constants must have Num32BitValues > 0" }
+                }
                 cost = try { port_bytes.checked_add_u32(cost, num_32bit_values)? } catch {
                     be => fail err_from_bytes(be, "root signature cost")
                 }

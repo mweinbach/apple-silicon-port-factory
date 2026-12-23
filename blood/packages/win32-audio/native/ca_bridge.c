@@ -149,6 +149,26 @@ static void aspf_ca_set_err(int32_t *out_err, int32_t code) {
 
 #define ASPF_CA_FREE_END UINT32_MAX
 
+/* Bit layout of win32-rt-base/sync.blood's 4-byte `Event` state word:
+ * bit 0 = EVENT_SIGNALED_BIT (0x0000_0001), bit 1 = EVENT_AUTO_PULSE_BIT (0x0000_0002),
+ * bits 2..15 = EVENT_WAITERS_MASK, bits 16..31 = EVENT_PULSE_GEN_MASK. */
+#define ASPF_CA_EVENT_BIT_SIGNALED   0x00000001u
+#define ASPF_CA_EVENT_BIT_AUTO_PULSE 0x00000002u
+
+/* Lock-free `Event.set()` matching win32-rt-base/sync.blood: sets
+ * `EVENT_SIGNALED_BIT` and clears any pending `EVENT_AUTO_PULSE_BIT` without
+ * clobbering `EVENT_WAITERS_MASK` or `EVENT_PULSE_GEN_MASK`. */
+static void aspf_ca_signal_event_slot(_Atomic uint32_t *slot) {
+    uint32_t cur = atomic_load_explicit(slot, memory_order_acquire);
+    for (;;) {
+        uint32_t next = (cur & ~ASPF_CA_EVENT_BIT_AUTO_PULSE) | ASPF_CA_EVENT_BIT_SIGNALED;
+        if (atomic_compare_exchange_weak_explicit(
+                slot, &cur, next, memory_order_acq_rel, memory_order_acquire)) {
+            return;
+        }
+    }
+}
+
 typedef struct aspf_ca_stream {
     aspf_ca_ring_t ring;
     uint32_t sample_rate;
@@ -254,7 +274,7 @@ static uint32_t aspf_ca_render_pull_rt(
     uint64_t ev_va = atomic_load_explicit(&s->event_slot_va, memory_order_acquire);
     if (ev_va != 0u && (ev_va & 3u) == 0u) {
         _Atomic uint32_t *slot = (_Atomic uint32_t *)(uintptr_t)ev_va;
-        atomic_store_explicit(slot, 1u, memory_order_release);
+        aspf_ca_signal_event_slot(slot);
     }
 
     *out_all_silent = silent;
@@ -268,6 +288,8 @@ static OSStatus aspf_ca_render_cb(
     UInt32 inBusNumber,
     UInt32 inNumberFrames,
     AudioBufferList *ioData) {
+    (void)inTimeStamp;
+    (void)inBusNumber;
     aspf_ca_stream_t *s = (aspf_ca_stream_t *)inRefCon;
     if (s == NULL || ioData == NULL || ioData->mNumberBuffers == 0u) {
         return noErr;

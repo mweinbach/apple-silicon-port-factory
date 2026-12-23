@@ -432,14 +432,13 @@ test "steam parses library folders and app manifests and rejects traversal" {
     let updating = steam.parse_app_manifest("\"AppState\" { \"appid\" \"7\" \"name\" \"P\" \"installdir\" \"P\" \"StateFlags\" \"6\" }")?
     assert updating.is_fully_installed()
 
-    // Unsafe installdir rejection (traversal, separators, dots, drive prefix, empty, control).
-    let bad_dirs: [str; 9] = [
+    // Unsafe installdir rejection (traversal, separators, bare dots, drive prefix, empty, control).
+    let bad_dirs: [str; 8] = [
         "../escape",
         "..",
         ".",
         "sub/dir",
         "sub\\\\dir",
-        "foo..bar",
         "",
         "   ",
         "C:bad",
@@ -448,6 +447,11 @@ test "steam parses library folders and app manifests and rejects traversal" {
         let bad_acf = "\"AppState\" { \"appid\" \"9\" \"name\" \"Bad\" \"installdir\" \"$bd\" }"
         assert (try steam.parse_app_manifest(bad_acf)) is .Err(_)
     }
+    // Embedded ".." inside a single directory/file name is legitimate (not a ".." segment).
+    assert (try steam.validate_install_dir("foo..bar")) is .Ok(())
+    assert (try validate_single_dir_name("foo..bar.item")) is .Ok(())
+    let ok_dots = steam.parse_app_manifest("\"AppState\" { \"appid\" \"9\" \"name\" \"Ok\" \"installdir\" \"foo..bar\" }")?
+    assert ok_dots.install_dir == "foo..bar"
     assert (try steam.validate_install_dir("bad\0dir")) is .Err(.InvalidPath { .. })
     assert (try steam.validate_install_dir("bad\ndir")) is .Err(.InvalidPath { .. })
 

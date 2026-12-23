@@ -602,6 +602,38 @@ test "root signature slot plan validation and argument packing" {
     }
     assert (try SlotPlan.from_desc(too_big)) is .Err(.RootSignature { .. })
 
+    let zero_const = dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: 0
+        parameters: [dxbc_core.RootParameter {
+            visibility: 0
+            kind: .Constants { shader_register: 0, register_space: 0, num_32bit_values: 0 }
+        }]
+        static_samplers: []
+    }
+    assert (try SlotPlan.from_desc(zero_const)) is .Err(.RootSignature { .. })
+
+    let many_params: Vec<dxbc_core.RootParameter> = []
+    for ri in 0u32..65u32 {
+        many_params.push(dxbc_core.RootParameter {
+            visibility: 0
+            kind: .Constants { shader_register: ri, register_space: 0, num_32bit_values: 1 }
+        })
+    }
+    let too_many = dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: 0
+        parameters: move many_params
+        static_samplers: []
+    }
+    assert (try SlotPlan.from_desc(too_many)) is .Err(.RootSignature { .. })
+
+    // `next_generation` retires at `u32.MAX` (and `0`) instead of wrapping to `1`.
+    assert next_generation(0u32).is_none()
+    assert next_generation(1u32) == .Some(2u32)
+    assert next_generation(std.u32.MAX - 1u32) == .Some(std.u32.MAX)
+    assert next_generation(std.u32.MAX).is_none()
+
     let mixed = dxbc_core.RootSignatureDesc {
         version: .V1_1
         flags: 0

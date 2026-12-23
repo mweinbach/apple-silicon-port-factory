@@ -38,10 +38,12 @@ pub struct ComputePsoId {
 pub fn ComputePsoId.invalid() -> ComputePsoId { ComputePsoId { index: 0, generation: 0 } }
 pub fn ComputePsoId.is_valid(id: ComputePsoId) -> bool { id.generation != 0 }
 
-@overflow(wrap)
-priv fn next_generation(g: u32) -> u32 {
-    let n = g + 1u32
-    if n == 0u32 { 1u32 } else { n }
+priv fn next_generation(g: u32) -> Option<u32> {
+    if g == 0u32 || g == std.u32.MAX {
+        .None
+    } else {
+        .Some(g + 1u32)
+    }
 }
 
 priv struct RootSigSlot {
@@ -305,8 +307,16 @@ pub fn PipelineStore.release_root_signature(
     let key = s.root_sigs[idx].key
     let _ = s.root_sig_by_hash.remove(key)
     s.root_sigs[idx].ref_count = 0
-    s.root_sigs[idx].generation = next_generation(s.root_sigs[idx].generation)
-    s.root_sig_free.push(id.index)
+    match next_generation(s.root_sigs[idx].generation) {
+        .Some(ng) => {
+            s.root_sigs[idx].generation = ng
+            s.root_sig_free.push(id.index)
+        }
+        .None => {
+            // Retire slot permanently once generation reaches `u32.MAX`.
+            s.root_sigs[idx].generation = 0u32
+        }
+    }
     s.stats.root_sig_count -= 1
     if old is .Some(rs) {
         rs.close()
@@ -470,8 +480,16 @@ pub fn PipelineStore.release_graphics_pso(
     let key = s.graphics_psos[idx].key
     let _ = s.graphics_by_hash.remove(key)
     s.graphics_psos[idx].ref_count = 0
-    s.graphics_psos[idx].generation = next_generation(s.graphics_psos[idx].generation)
-    s.graphics_free.push(id.index)
+    match next_generation(s.graphics_psos[idx].generation) {
+        .Some(ng) => {
+            s.graphics_psos[idx].generation = ng
+            s.graphics_free.push(id.index)
+        }
+        .None => {
+            // Retire slot permanently once generation reaches `u32.MAX`.
+            s.graphics_psos[idx].generation = 0u32
+        }
+    }
     s.stats.graphics_pso_count -= 1
     if old is .Some(p) {
         p.close()
@@ -622,8 +640,16 @@ pub fn PipelineStore.release_compute_pso(
     let key = s.compute_psos[idx].key
     let _ = s.compute_by_hash.remove(key)
     s.compute_psos[idx].ref_count = 0
-    s.compute_psos[idx].generation = next_generation(s.compute_psos[idx].generation)
-    s.compute_free.push(id.index)
+    match next_generation(s.compute_psos[idx].generation) {
+        .Some(ng) => {
+            s.compute_psos[idx].generation = ng
+            s.compute_free.push(id.index)
+        }
+        .None => {
+            // Retire slot permanently once generation reaches `u32.MAX`.
+            s.compute_psos[idx].generation = 0u32
+        }
+    }
     s.stats.compute_pso_count -= 1
     if old is .Some(p) {
         p.close()
@@ -647,7 +673,7 @@ pub fn PipelineStore.destroy(mut s: PipelineStore) needs { port_metal4.Metal4Ffi
             p.close()
         }
         slot.ref_count = 0
-        slot.generation = next_generation(slot.generation)
+        slot.generation = next_generation(slot.generation) ?? 0u32
     }
     for slot in mut s.compute_psos {
         let empty: Option<ComputePipeline> = .None
@@ -655,7 +681,7 @@ pub fn PipelineStore.destroy(mut s: PipelineStore) needs { port_metal4.Metal4Ffi
             p.close()
         }
         slot.ref_count = 0
-        slot.generation = next_generation(slot.generation)
+        slot.generation = next_generation(slot.generation) ?? 0u32
     }
     for slot in mut s.root_sigs {
         let empty: Option<RootSignature> = .None
@@ -663,7 +689,7 @@ pub fn PipelineStore.destroy(mut s: PipelineStore) needs { port_metal4.Metal4Ffi
             rs.close()
         }
         slot.ref_count = 0
-        slot.generation = next_generation(slot.generation)
+        slot.generation = next_generation(slot.generation) ?? 0u32
     }
     let dk = s.depth_stencils.keys_view()
     for i in 0u64..dk.len() {

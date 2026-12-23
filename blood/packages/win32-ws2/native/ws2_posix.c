@@ -186,6 +186,33 @@ int32_t aspf_ws2_errno_is_canceled(int32_t err) {
 #define WS2_MAX_GEN   0x7FFFFFFEu
 #define WS2_TAG_OP    (1ULL << 63)
 
+/* Bit layout of win32-rt-base/sync.blood's 4-byte `Event` state word:
+ * bit 0 = EVENT_SIGNALED_BIT (0x0000_0001), bit 1 = EVENT_AUTO_PULSE_BIT (0x0000_0002),
+ * bits 2..15 = EVENT_WAITERS_MASK, bits 16..31 = EVENT_PULSE_GEN_MASK. */
+#define WS2_EVENT_BIT_SIGNALED   0x00000001u
+#define WS2_EVENT_BIT_AUTO_PULSE 0x00000002u
+
+/* Matches `Event.set()` in win32-rt-base/sync.blood: atomically sets
+ * `EVENT_SIGNALED_BIT` and clears any pending `EVENT_AUTO_PULSE_BIT` while
+ * preserving `EVENT_WAITERS_MASK` and `EVENT_PULSE_GEN_MASK`. */
+static void ws2_event_signal_slot(_Atomic uint32_t *slot) {
+    uint32_t cur = atomic_load_explicit(slot, memory_order_acquire);
+    for (;;) {
+        uint32_t next = (cur & ~WS2_EVENT_BIT_AUTO_PULSE) | WS2_EVENT_BIT_SIGNALED;
+        if (atomic_compare_exchange_weak_explicit(
+                slot, &cur, next, memory_order_acq_rel, memory_order_acquire)) {
+            return;
+        }
+    }
+}
+
+/* Matches `Event.reset()` in win32-rt-base/sync.blood: clears bits 0..1 while
+ * preserving `EVENT_WAITERS_MASK` and `EVENT_PULSE_GEN_MASK`. */
+static void ws2_event_reset_slot(_Atomic uint32_t *slot) {
+    (void)atomic_fetch_and_explicit(
+        slot, ~(WS2_EVENT_BIT_SIGNALED | WS2_EVENT_BIT_AUTO_PULSE), memory_order_acq_rel);
+}
+
 typedef struct {
     void *ptr;
     uint32_t gen;
@@ -655,9 +682,13 @@ static int32_t ws2_recv_once(
     uint8_t *out_ctrl, uint32_t ctrl_cap, uint32_t *out_ctrl_len,
     uint32_t req_flags, int32_t want_ctrl, uint32_t *out_flags, int32_t *out_errno
 ) {
+    if (data_cap > 0u && out_data == NULL) {
+        *out_errno = EFAULT;
+        return -1;
+    }
     uint8_t dummy = 0u;
     struct iovec iov;
-    iov.iov_base = (data_cap > 0u && out_data != NULL) ? (void *)out_data : (void *)&dummy;
+    iov.iov_base = (data_cap > 0u) ? (void *)out_data : (void *)&dummy;
     iov.iov_len = (size_t)data_cap;
 
     struct sockaddr_storage ss;
@@ -1201,7 +1232,7 @@ static void *ws2_async_worker(void *arg) {
     op->out_errno = rerr;
     op->done = 1u;
     if (op->suppress_signal == 0u && op->signal_slot_va != 0u && (op->signal_slot_va & 3u) == 0u) {
-        atomic_store_explicit((_Atomic uint32_t *)(uintptr_t)op->signal_slot_va, 1u, memory_order_release);
+        ws2_event_signal_slot((_Atomic uint32_t *)(uintptr_t)op->signal_slot_va);
     }
     (void)pthread_cond_broadcast(&op->cv);
     pthread_mutex_unlock(&op->mu);
@@ -1213,6 +1244,10 @@ uint64_t aspf_ws2_async_recvmsg_start(
     int32_t want_ctrl, uint64_t signal_slot_va, int32_t *out_errno
 ) {
     ws2_set_err(out_errno, 0);
+    if (signal_slot_va != 0u && (signal_slot_va & 3u) != 0u) {
+        ws2_set_err(out_errno, EINVAL);
+        return 0u;
+    }
     if (data_cap > ASPF_WS2_MAX_DATA_CAP) {
         data_cap = ASPF_WS2_MAX_DATA_CAP;
     }
@@ -1267,7 +1302,7 @@ uint64_t aspf_ws2_async_recvmsg_start(
         return 0u;
     }
     if (signal_slot_va != 0u && (signal_slot_va & 3u) == 0u) {
-        atomic_store_explicit((_Atomic uint32_t *)(uintptr_t)signal_slot_va, 0u, memory_order_release);
+        ws2_event_reset_slot((_Atomic uint32_t *)(uintptr_t)signal_slot_va);
     }
     int perr = pthread_create(&op->tid, NULL, ws2_async_worker, op);
     if (perr != 0) {
