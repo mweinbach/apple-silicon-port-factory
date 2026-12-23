@@ -1096,3 +1096,75 @@ test "perf core count reports positive apple silicon p-cores within logical widt
         }
     }
 }
+
+test "lse2 region registry validation generation handles recycling and capacity" {
+    provide { GuestMemSys } {
+        if !jit_probe_writable() {
+            return
+        }
+        // Invalid registrations return 0.
+        assert lse2_register_region(0u64, 0x2000u64, 0x2000u64, 0x2010u64) == 0u64
+        assert lse2_register_region(0x1000u64, 0x2000u64, 0u64, 0x10u64) == 0u64
+        assert lse2_register_region(0x1002u64, 0x2000u64, 0x2000u64, 0x2010u64) == 0u64
+        assert lse2_register_region(0x1000u64, 0x2002u64, 0x2004u64, 0x2014u64) == 0u64
+        assert lse2_register_region(0x1000u64, 0x2000u64, 0x2002u64, 0x2012u64) == 0u64
+        assert lse2_register_region(0x1000u64, 0x2000u64, 0x2000u64, 0x2012u64) == 0u64
+        assert lse2_register_region(0x1000u64, 0x1000u64, 0x2000u64, 0x2010u64) == 0u64
+        assert lse2_register_region(0x2000u64, 0x1000u64, 0x3000u64, 0x3010u64) == 0u64
+        assert lse2_register_region(0x1000u64, 0x2000u64, 0x2000u64, 0x200Cu64) == 0u64
+        assert lse2_register_region(0x1000u64, 0x2000u64, std.u64.MAX - 11u64, std.u64.MAX - 3u64) == 0u64
+        // Overlapping code and slab ranges return 0.
+        assert lse2_register_region(0x1000u64, 0x2004u64, 0x2000u64, 0x2010u64) == 0u64
+        assert lse2_register_region(0x2000u64, 0x3000u64, 0x1FF4u64, 0x2004u64) == 0u64
+        assert lse2_register_region(0x1000u64, 0x3000u64, 0x1800u64, 0x1810u64) == 0u64
+        assert lse2_register_region(0x1000u64, 0x1010u64, 0x1000u64, 0x2000u64) == 0u64
+
+        // Adjacent slab (both after and before code) succeeds and uses 1-based slot + non-zero gen.
+        let h_after = lse2_register_region(0x10_0000u64, 0x11_0000u64, 0x11_0000u64, 0x11_0010u64)
+        let h_before = lse2_register_region(0x21_0000u64, 0x22_0000u64, 0x20_FFF0u64, 0x21_0000u64)
+        assert h_after != 0u64 && h_before != 0u64 && h_after != h_before
+        assert (h_after & 0xFFFFu64) >= 1u64 && (h_after & 0xFFFFu64) <= LSE2_MAX_REGIONS
+        assert (h_after >> 16u64) >= 1u64
+
+        // Unregistering zero, OOB, and wrong-generation handles are no-ops.
+        lse2_unregister_region(0u64)
+        lse2_unregister_region(LSE2_MAX_REGIONS + 1u64)
+        lse2_unregister_region(h_after & 0xFFFFu64)
+        lse2_unregister_region(h_after ^ (1u64 << 20u64))
+
+        // Unregistering recycles the slot with a strictly higher generation.
+        let slot_after = h_after & 0xFFFFu64
+        let gen_after = h_after >> 16u64
+        lse2_unregister_region(h_after)
+        lse2_unregister_region(h_after)
+        let h_reused = lse2_register_region(0x30_0000u64, 0x31_0000u64, 0x31_0000u64, 0x31_0010u64)
+        assert (h_reused & 0xFFFFu64) == slot_after
+        assert (h_reused >> 16u64) == gen_after + 1u64
+
+        // Fill remaining slots to verify exact capacity and exhaustion returning 0.
+        let held: Vec<u64> = Vec.with_capacity(LSE2_MAX_REGIONS)
+        held.push(h_before)
+        held.push(h_reused)
+        defer {
+            for h in held {
+                lse2_unregister_region(h)
+            }
+        }
+        let i: u64 = 2u64
+        while i < LSE2_MAX_REGIONS {
+            let base = 0x100_0000u64 + i * 0x1000u64
+            let h = lse2_register_region(base, base + 0x100u64, base + 0x100u64, base + 0x110u64)
+            assert h != 0u64
+            held.push(h)
+            i += 1u64
+        }
+        assert lse2_register_region(0x9000_0000u64, 0x9000_0100u64, 0x9000_0100u64, 0x9000_0110u64) == 0u64
+        // Stale `h_after` must NOT evict `h_reused` while the table is full.
+        lse2_unregister_region(h_after)
+        assert lse2_register_region(0x9000_0000u64, 0x9000_0100u64, 0x9000_0100u64, 0x9000_0110u64) == 0u64
+
+        // Counters remain readable without faulting.
+        let _ = lse2_trap_count()
+        let _ = lse2_patch_count()
+    }
+}

@@ -40,8 +40,9 @@ enum {
 };
 
 enum {
-    ASPF_TLS_FAST_SLOTS = 32,
-    ASPF_GLOBAL_SLOTS   = 64
+    ASPF_TLS_FAST_SLOTS   = 32,
+    ASPF_GLOBAL_SLOTS     = 64,
+    ASPF_LSE2_MAX_REGIONS = 4096
 };
 
 enum {
@@ -165,6 +166,22 @@ int32_t  aspf_jit_free(uint64_t addr, uint64_t len);
 int32_t  aspf_jit_probe_writable(void);
 void     aspf_jit_write_protect(int32_t enable_exec);
 void     aspf_jit_icache_invalidate(uint64_t addr, uint64_t len);
+
+// Lock-free, async-signal-safe registry of writable MAP_JIT code regions and
+// paired 16-byte exact-TSO LSE2 self-patching island slabs.
+// `code` and `slab` must be non-null, 4-byte aligned, non-overlapping, with
+// `code_lo < code_hi` and `slab_lo + 16 <= slab_hi` (no wraparound).
+// Returns a non-zero generation-tagged handle `(gen << 16) | (slot + 1)`, or 0
+// on invalid input, overflow, full table, or unsupported platform (!macOS arm64).
+uint64_t aspf_mem_lse2_register_region(
+    uint64_t code_lo, uint64_t code_hi, uint64_t slab_lo, uint64_t slab_hi
+);
+// Retire a registered region, draining any active signal-handler patchers on the
+// slot before returning. Must be called BEFORE `aspf_jit_free` / `munmap`.
+// Zero, out-of-range, and stale-generation handles are ignored.
+void     aspf_mem_lse2_unregister_region(uint64_t handle);
+uint64_t aspf_mem_lse2_trap_count(void);
+uint64_t aspf_mem_lse2_patch_count(void);
 
 // Non-JIT VM mappings (for guest PE images, stacks, VirtualAlloc).
 uint64_t aspf_mem_vm_alloc(uint64_t hint, uint64_t len, uint32_t prot, int32_t fixed);

@@ -953,6 +953,47 @@ test "jit arena emit a64 call fenced overflow and exec mode errors" {
         assert bridge_trampoline_addr()? != 0u64
         assert_exec_err(try call_fenced(0u64, mut frame), .NullAddress)
         assert_exec_err(try call_plain(0u64, mut frame, false), .NullAddress)
+
+        // Small slabs (< 256 KiB) do not allocate or register an LSE2 patch slab.
+        assert arena.slab_lse2_handles.len() == 1u64
+        assert arena.slab_lse2_handles[0u64] == 0u64
+        assert arena.slab_map_lens[0u64] == arena.capacity_bytes()
+
+        // Slabs >= 256 KiB reserve a disjoint 64 KiB LSE2 tail while keeping `capacity_bytes()` equal
+        // to the requested rounded size, register on allocation, and recycle cleanly on `close()`.
+        let big = JitArena.new(JIT_LSE2_MIN_SLAB_BYTES)?
+        assert big.capacity_bytes() == JIT_LSE2_MIN_SLAB_BYTES
+        assert big.slab_map_lens.len() == 1u64
+        assert big.slab_map_lens[0u64] == JIT_LSE2_MIN_SLAB_BYTES + JIT_LSE2_SLAB_BYTES
+        let h_big = big.slab_lse2_handles[0u64]
+        assert h_big != 0u64
+        assert !big.contains(big.slabs[0u64].base + JIT_LSE2_MIN_SLAB_BYTES)
+        big.close()?
+        assert big.slab_lse2_handles.is_empty() && big.slab_map_lens.is_empty()
+
+        // Re-opening a qualifying arena reuses a retired slot with a higher generation.
+        let big2 = JitArena.new(JIT_LSE2_MIN_SLAB_BYTES)?
+        defer { let _ = try big2.close() }
+        let h_big2 = big2.slab_lse2_handles[0u64]
+        assert h_big2 != 0u64 && h_big2 != h_big
+        // Stale handle unregister must be a no-op; `close()` still unregisters `h_big2`.
+        port_guest_mem.lse2_unregister_region(h_big)
+
+        // Lazy `JitArena.empty()` defaults to `1 MiB` slabs and registers on first allocation.
+        let lazy_big = JitArena.empty()
+        defer { let _ = try lazy_big.close() }
+        let p_lazy = lazy_big.alloc_aligned(16u64, 16u64)?
+        assert p_lazy != 0u64
+        assert lazy_big.capacity_bytes() == DEFAULT_JIT_SLAB_SIZE
+        assert lazy_big.slab_map_lens[0u64] == DEFAULT_JIT_SLAB_SIZE + JIT_LSE2_SLAB_BYTES
+        assert lazy_big.slab_lse2_handles[0u64] != 0u64
+
+        // `new_without_lse2_slab` skips the trailing slab even when >= 256 KiB.
+        let raw_big = JitArena.new_without_lse2_slab(JIT_LSE2_MIN_SLAB_BYTES)?
+        defer { let _ = try raw_big.close() }
+        assert raw_big.capacity_bytes() == JIT_LSE2_MIN_SLAB_BYTES
+        assert raw_big.slab_map_lens[0u64] == JIT_LSE2_MIN_SLAB_BYTES
+        assert raw_big.slab_lse2_handles[0u64] == 0u64
     }
 }
 

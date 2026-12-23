@@ -10,6 +10,15 @@ namespace x86_exec
 /// Default per-slab allocation size in bytes (`1 MiB`, rounded up to host page size).
 pub const DEFAULT_JIT_SLAB_SIZE: u64 = 1024u64 * 1024u64
 
+/// Minimum rounded slab capacity (bytes) that receives an automatic trailing
+/// `JIT_LSE2_SLAB_BYTES` LSE2 self-patching island slab (`256 KiB`).
+pub const JIT_LSE2_MIN_SLAB_BYTES: u64 = 262_144u64
+
+/// Trailing `MAP_JIT` patch-island slab size appended to each qualifying `JitArena`
+/// slab (`64 KiB` = 4,096 16-byte exact-TSO islands). Kept disjoint from usable code
+/// capacity so `capacity_bytes()` continues to match the caller's rounded request.
+pub const JIT_LSE2_SLAB_BYTES: u64 = 65_536u64
+
 /// Return `true` iff this process can allocate writable+executable `MAP_JIT` pages.
 pub fn jit_available() -> bool needs { port_guest_mem.GuestMemSys } {
     port_guest_mem.jit_probe_writable()
@@ -70,9 +79,12 @@ pub struct JitSlab {
 @derive(Eq, Show)
 pub struct JitArena {
     priv slabs: Vec<JitSlab>
+    priv slab_map_lens: Vec<u64>
+    priv slab_lse2_handles: Vec<u64>
     priv slab_size: u64
     priv total_capacity: u64
     priv total_used: u64
+    priv auto_lse2: bool
     priv closed: bool
 }
 
@@ -81,18 +93,19 @@ pub struct JitArena {
 pub fn JitArena.empty() -> JitArena {
     JitArena {
         slabs: []
+        slab_map_lens: []
+        slab_lse2_handles: []
         slab_size: DEFAULT_JIT_SLAB_SIZE
         total_capacity: 0u64
         total_used: 0u64
+        auto_lse2: true
         closed: false
     }
 }
 
-/// Construct a `JitArena` with an initial slab of at least `slab_size` bytes
-/// (rounded up to host page size). Fails with `ExecError.JitUnavailable` when
-/// `MAP_JIT` is unavailable in this process.
-pub fn JitArena.new(
+priv fn new_jit_arena(
     slab_size: u64,
+    auto_lse2: bool,
 ) -> JitArena needs { port_guest_mem.GuestMemSys } fails { ExecError } {
     if slab_size == 0u64 {
         fail .InvalidArgument
@@ -102,15 +115,41 @@ pub fn JitArena.new(
     }
     let ps = host_page_size()
     let rounded = align_up(slab_size, ps)?
-    let base = alloc_jit_slab(rounded)?
+    let (base, map_len) = alloc_slab_mapping(rounded, ps, auto_lse2)?
+    let handle = register_slab_lse2(base, rounded, map_len)
     let slabs: Vec<JitSlab> = [JitSlab { base, len: rounded, used: 0u64 }]
+    let slab_map_lens: Vec<u64> = [map_len]
+    let slab_lse2_handles: Vec<u64> = [handle]
     JitArena {
         slabs: move slabs
+        slab_map_lens: move slab_map_lens
+        slab_lse2_handles: move slab_lse2_handles
         slab_size: rounded
         total_capacity: rounded
         total_used: 0u64
+        auto_lse2
         closed: false
     }
+}
+
+/// Construct a `JitArena` with an initial slab of at least `slab_size` bytes
+/// (rounded up to host page size). Slabs of at least `JIT_LSE2_MIN_SLAB_BYTES`
+/// also reserve a disjoint trailing `JIT_LSE2_SLAB_BYTES` LSE2 patch-island tail
+/// in the same `MAP_JIT` mapping and register it with `port_guest_mem`.
+/// Fails with `ExecError.JitUnavailable` when `MAP_JIT` is unavailable in this process.
+pub fn JitArena.new(
+    slab_size: u64,
+) -> JitArena needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    new_jit_arena(slab_size, true)?
+}
+
+/// Construct a `JitArena` like `JitArena.new`, but without attaching an automatic
+/// trailing LSE2 patch-island slab (for callers such as `x86_aot_cache` that place
+/// and register their own per-bank LSE2 slabs inside a contiguous mapping).
+pub fn JitArena.new_without_lse2_slab(
+    slab_size: u64,
+) -> JitArena needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    new_jit_arena(slab_size, false)?
 }
 
 /// Construct a `JitArena` using `DEFAULT_JIT_SLAB_SIZE` (`1 MiB`).
@@ -134,6 +173,37 @@ priv fn alloc_jit_slab(len: u64) -> u64 needs { port_guest_mem.GuestMemSys } fai
     // Keep the newly mapped slab strictly RX until a scoped `with_writable` call.
     port_guest_mem.jit_write_protect(true)
     base
+}
+
+priv fn alloc_slab_mapping(
+    rounded: u64,
+    ps: u64,
+    auto_lse2: bool,
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    let lse2_len: u64 = if auto_lse2 && rounded >= JIT_LSE2_MIN_SLAB_BYTES {
+        align_up(JIT_LSE2_SLAB_BYTES, ps)?
+    } else {
+        0u64
+    }
+    let map_len = add_u64(rounded, lse2_len)?
+    let base = alloc_jit_slab(map_len)?
+    (base, map_len)
+}
+
+priv fn register_slab_lse2(
+    base: u64,
+    code_len: u64,
+    map_len: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if map_len <= code_len || map_len - code_len < 16u64 {
+        return 0u64
+    }
+    if (try add_u64(base, map_len)) is .Err(_) {
+        return 0u64
+    }
+    let code_hi = base + code_len
+    let slab_hi = base + map_len
+    port_guest_mem.lse2_register_region(base, code_hi, code_hi, slab_hi)
 }
 
 priv fn ensure_slab_space(
@@ -168,17 +238,21 @@ priv fn ensure_slab_space(
     let min_slab = if arena.slab_size == 0u64 { DEFAULT_JIT_SLAB_SIZE } else { arena.slab_size }
     let need = if len > min_slab { len } else { min_slab }
     let rounded = align_up(need, ps)?
-    let base = alloc_jit_slab(rounded)?
+    let new_cap = add_u64(arena.total_capacity, rounded)?
+    let (base, map_len) = alloc_slab_mapping(rounded, ps, arena.auto_lse2)?
     if !port_bytes.is_aligned_u64(base, align) {
         try {
-            port_guest_mem.jit_free(base, rounded)?
+            port_guest_mem.jit_free(base, map_len)?
         } catch {
             e => fail map_mem_err(e)
         }
         fail .InvalidAlignment
     }
+    let handle = register_slab_lse2(base, rounded, map_len)
     arena.slabs.push(JitSlab { base, len: rounded, used: 0u64 })
-    arena.total_capacity = add_u64(arena.total_capacity, rounded)?
+    arena.slab_map_lens.push(map_len)
+    arena.slab_lse2_handles.push(handle)
+    arena.total_capacity = new_cap
     arena.slabs.len() - 1u64
 }
 
@@ -360,8 +434,17 @@ pub fn JitArena.close(mut arena: JitArena) needs { port_guest_mem.GuestMemSys } 
     let i: u64 = 0u64
     while i < n {
         let s = arena.slabs[i]
-        if s.base != 0u64 && s.len != 0u64 {
-            if (try port_guest_mem.jit_free(s.base, s.len)) is .Err(e) {
+        let handle = if i < arena.slab_lse2_handles.len() { arena.slab_lse2_handles[i] } else { 0u64 }
+        if handle != 0u64 {
+            port_guest_mem.lse2_unregister_region(handle)
+        }
+        let map_len = if i < arena.slab_map_lens.len() && arena.slab_map_lens[i] >= s.len {
+            arena.slab_map_lens[i]
+        } else {
+            s.len
+        }
+        if s.base != 0u64 && map_len != 0u64 {
+            if (try port_guest_mem.jit_free(s.base, map_len)) is .Err(e) {
                 if first_err.is_none() {
                     first_err = .Some(map_mem_err(e))
                 }
@@ -370,6 +453,8 @@ pub fn JitArena.close(mut arena: JitArena) needs { port_guest_mem.GuestMemSys } 
         i += 1u64
     }
     arena.slabs.clear()
+    arena.slab_map_lens.clear()
+    arena.slab_lse2_handles.clear()
     arena.total_capacity = 0u64
     arena.total_used = 0u64
     if first_err is .Some(err) {

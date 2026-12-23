@@ -14,6 +14,7 @@ priv const ARM64_BL_OP: u32 = 0x9400_0000u32
 priv const ARM64_LDR_X16_LIT_P8: u32 = 0x5800_0050u32
 priv const ARM64_BR_X16: u32 = 0xD61F_0200u32
 priv const FAR_ISLAND_BYTES: u64 = 16u64
+priv const AOT_LSE2_TAIL_BYTES: u64 = 65_536u64
 priv const CODE_COPY_CHUNK_WORDS: u64 = 65_536u64
 
 /// External helper stub and relocation bindings supplied when loading an AOT image.
@@ -645,6 +646,7 @@ pub struct LoadedAot {
     priv block_index: Map<u64, u64>
     priv blocks: Vec<LoadedBlock>
     priv bank_stubs: Vec<[u64; 18]>
+    priv lse2_handles: Vec<u64>
     priv stats_val: LoadStats
     priv destroyed: bool
 }
@@ -825,11 +827,14 @@ priv fn load_image_impl(
 
     let bank_count = img.bank_count()
     let want_far_slabs = is_pinned || bank_count > 1u64 || opts.force_far_links
+    let want_lse2_slabs = aot_format.knob_bit_set(key.knobs, aot_format.KNOB_BIT_LSE2_TRAP)
     let bank_flat_offs: Vec<u32> = Vec.with_capacity(bank_count)
     let bank_ends: Vec<u64> = Vec.with_capacity(bank_count)
     let bank_rt_offs: Vec<u64> = Vec.with_capacity(bank_count)
     let bank_shifts: Vec<u64> = Vec.with_capacity(bank_count)
     let far_plans: Vec<FarSlabPlan> = Vec.with_capacity(bank_count)
+    let lse2_lo_offs: Vec<u64> = Vec.with_capacity(bank_count)
+    let lse2_lens: Vec<u64> = Vec.with_capacity(bank_count)
     let cursor: u64 = 0u64
     for bi in 0u64..bank_count {
         let bo = try { img.bank_at(bi)? } catch { e => fail .Format(e) }
@@ -855,7 +860,21 @@ priv fn load_image_impl(
             0u64
         }
         far_plans.push(FarSlabPlan { lo_off: far_lo, len: far_len, used: 0u64, islands: Map.new() })
-        cursor = if far_len > 0u64 { far_hi } else { after_bank }
+        let after_far = if far_len > 0u64 { far_hi } else { after_bank }
+        let lse2_lo = try { port_bytes.align_up_u64(after_far, 16u64)? } catch { _ => fail .AddressOverflow }
+        let lse2_hi = checked_add_u64_err(lse2_lo, AOT_LSE2_TAIL_BYTES)?
+        let lse2_len: u64 = if want_lse2_slabs
+            && bank_len > aot_format.AOT_STUBS_BYTES
+            && lse2_hi > rt_off
+            && lse2_hi - rt_off <= aot_format.AOT_BANK_MAX_REACH
+        {
+            AOT_LSE2_TAIL_BYTES
+        } else {
+            0u64
+        }
+        lse2_lo_offs.push(lse2_lo)
+        lse2_lens.push(lse2_len)
+        cursor = if lse2_len > 0u64 { lse2_hi } else { after_far }
     }
     let total_bytes = cursor
 
@@ -1064,10 +1083,11 @@ priv fn load_image_impl(
         stub_page_buf = build_stub_trap_page()
     }
 
-    // Allocate the executable mapping via `JitArena` (starts strictly RX) and release it
-    // cleanly if any subsequent step fails.
+    // Allocate the executable mapping via `JitArena` without an automatic trailing
+    // LSE2 slab (each bank owns its own ±128 MiB-reachable tail when enabled) and
+    // release it cleanly if any subsequent step fails.
     let arena = try {
-        x86_exec.JitArena.new(total_bytes)?
+        x86_exec.JitArena.new_without_lse2_slab(total_bytes)?
     } catch {
         e => fail .Exec(e)
     }
@@ -1251,6 +1271,28 @@ priv fn load_image_impl(
         })
     }
 
+    // Register each bank's paired LSE2 patch-island tail after all fallible load
+    // steps have succeeded so no registration can leak on an error path.
+    let lse2_handles: Vec<u64> = []
+    if want_lse2_slabs {
+        for bi in 0u64..bank_count {
+            let slen = lse2_lens[bi]
+            if slen == 0u64 {
+                continue
+            }
+            let bbase = bank_bases[bi]
+            let bank_len = bank_ends[bi] - bank_flat_offs[bi].to_u64()
+            let code_lo = bbase + aot_format.AOT_STUBS_BYTES
+            let code_hi = bbase + bank_len
+            let slab_lo = region_base + lse2_lo_offs[bi]
+            let slab_hi = slab_lo + slen
+            let handle = port_guest_mem.lse2_register_region(code_lo, code_hi, slab_lo, slab_hi)
+            if handle != 0u64 {
+                lse2_handles.push(handle)
+            }
+        }
+    }
+
     LoadedAot {
         arena: move arena
         key_val: key
@@ -1265,6 +1307,7 @@ priv fn load_image_impl(
         block_index: move idx_map
         blocks: move loaded_blocks
         bank_stubs: move bank_stubs
+        lse2_handles: move lse2_handles
         stats_val: move stats
         destroyed: false
     }
@@ -1520,6 +1563,10 @@ pub fn LoadedAot.destroy(
     loaded.block_index = Map.new()
     loaded.blocks.clear()
     loaded.bank_stubs.clear()
+    for h in loaded.lse2_handles {
+        port_guest_mem.lse2_unregister_region(h)
+    }
+    loaded.lse2_handles.clear()
     try {
         loaded.arena.destroy()?
     } catch {

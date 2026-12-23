@@ -690,6 +690,301 @@ void aspf_jit_icache_invalidate(uint64_t addr, uint64_t len) {
 #endif
 }
 
+// ---------------------------------------------------------------------------
+// 3b. Lock-free MAP_JIT LSE2 self-patching region registry
+// ---------------------------------------------------------------------------
+static _Atomic uint64_t g_lse2_traps = 0u;
+static _Atomic uint64_t g_lse2_patched = 0u;
+
+#if defined(__APPLE__) && TARGET_OS_OSX && defined(__aarch64__)
+typedef struct {
+    // 3-state seqlock (mod 4): 0 = FREE (reusable), 1 = WRITING, 2 = LIVE,
+    // 3 = UNREGISTERING (draining `active_patchers` and clearing fields).
+    _Alignas(64) _Atomic uint64_t seq;
+    _Atomic uint64_t code_lo;
+    _Atomic uint64_t code_hi;
+    _Atomic uint64_t slab_cur;
+    _Atomic uint64_t slab_end;
+    _Atomic uint32_t active_patchers;
+} AspfLse2Region;
+
+static AspfLse2Region g_lse2_regions[ASPF_LSE2_MAX_REGIONS];
+static _Atomic uint32_t g_lse2_region_n = 0u;
+
+static inline uint64_t aspf_lse2_gen_from_seq(uint64_t s_live) {
+    return ((s_live >> 2u) + 1ull) & 0x0000FFFFFFFFFFFFull;
+}
+
+static inline int aspf_lse2_b_reach(uint64_t site, uint64_t target, int64_t *out_diff) {
+    if ((site & 3u) != 0u || (target & 3u) != 0u) {
+        return 0;
+    }
+    int64_t diff = 0;
+    if (target >= site) {
+        uint64_t d = target - site;
+        if (d >= (128ull << 20u)) {
+            return 0;
+        }
+        diff = (int64_t)d;
+    } else {
+        uint64_t d = site - target;
+        if (d > (128ull << 20u)) {
+            return 0;
+        }
+        diff = -(int64_t)d;
+    }
+    if (out_diff != NULL) {
+        *out_diff = diff;
+    }
+    return 1;
+}
+
+// Async-signal-safe, lock-free self-patching of a faulting
+// LDAPR/LDAPUR/STLR/STLUR inside a registered writable MAP_JIT region to a
+// 16-byte exact-TSO island (`ldur; dmb ishld; b pc+4` or
+// `dmb ishst; stur; b pc+4`). Caller passes 48-bit clean, 4-byte-aligned `pc`.
+static int aspf_lse2_try_patch(uint64_t pc, uint32_t insn) {
+    uint32_t size = (insn >> 30u) & 3u;
+    if (size == 0u) {
+        return 0;
+    }
+    uint32_t rn = (insn >> 5u) & 31u;
+    uint32_t rt = insn & 31u;
+    int is_load = 0;
+    uint32_t plain_word = 0u;
+    if ((insn & 0x3FFFFC00u) == 0x38BFC000u) {
+        // ldapr -> ldur rt, [rn, #0]
+        is_load = 1;
+        plain_word = 0x38400000u | (size << 30u) | (rn << 5u) | rt;
+    } else if ((insn & 0x3FE00C00u) == 0x19400000u) {
+        // ldapur -> ldur rt, [rn, #imm9]
+        uint32_t imm9 = (insn >> 12u) & 0x1FFu;
+        is_load = 1;
+        plain_word = 0x38400000u | (size << 30u) | (imm9 << 12u) | (rn << 5u) | rt;
+    } else if ((insn & 0x3FFFFC00u) == 0x089FFC00u) {
+        // stlr -> stur rt, [rn, #0]
+        is_load = 0;
+        plain_word = 0x38000000u | (size << 30u) | (rn << 5u) | rt;
+    } else if ((insn & 0x3FE00C00u) == 0x19000000u) {
+        // stlur -> stur rt, [rn, #imm9]
+        uint32_t imm9 = (insn >> 12u) & 0x1FFu;
+        is_load = 0;
+        plain_word = 0x38000000u | (size << 30u) | (imm9 << 12u) | (rn << 5u) | rt;
+    } else {
+        return 0;
+    }
+
+    uint32_t n = atomic_load_explicit(&g_lse2_region_n, memory_order_acquire);
+    if (n > (uint32_t)ASPF_LSE2_MAX_REGIONS) {
+        n = (uint32_t)ASPF_LSE2_MAX_REGIONS;
+    }
+    AspfLse2Region *found = NULL;
+    uint64_t seq_live = 0u;
+    uint64_t slab_end = 0u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        AspfLse2Region *r = &g_lse2_regions[i];
+        uint64_t s1 = atomic_load_explicit(&r->seq, memory_order_acquire);
+        if ((s1 & 3u) != 2u) {
+            continue;
+        }
+        uint64_t lo = atomic_load_explicit(&r->code_lo, memory_order_relaxed);
+        uint64_t hi = atomic_load_explicit(&r->code_hi, memory_order_relaxed);
+        if (hi == 0u || pc < lo || pc >= hi) {
+            continue;
+        }
+        uint64_t send = atomic_load_explicit(&r->slab_end, memory_order_relaxed);
+        atomic_thread_fence(memory_order_seq_cst);
+        uint64_t s2 = atomic_load_explicit(&r->seq, memory_order_relaxed);
+        if (s1 != s2) {
+            continue;
+        }
+        // Pin slot against concurrent unregister/munmap (Dekker seq_cst pair
+        // with `aspf_mem_lse2_unregister_region`).
+        (void)atomic_fetch_add_explicit(&r->active_patchers, 1u, memory_order_seq_cst);
+        if (atomic_load_explicit(&r->seq, memory_order_seq_cst) != s1) {
+            (void)atomic_fetch_sub_explicit(&r->active_patchers, 1u, memory_order_release);
+            continue;
+        }
+        found = r;
+        seq_live = s1;
+        slab_end = send;
+        break;
+    }
+    if (found == NULL) {
+        return 0;
+    }
+
+    int patched = 0;
+    _Atomic uint32_t *pc_atom = (_Atomic uint32_t *)(uintptr_t)pc;
+    if (atomic_load_explicit(pc_atom, memory_order_acquire) != insn) {
+        patched = 1;
+        goto out_unpin;
+    }
+
+    // Reserve a 16-byte island without wrapping `slab_cur` past `slab_end`.
+    uint64_t isl = atomic_load_explicit(&found->slab_cur, memory_order_acquire);
+    for (;;) {
+        if (atomic_load_explicit(&found->seq, memory_order_acquire) != seq_live) {
+            goto out_unpin;
+        }
+        if (isl > UINT64_MAX - 16ull || isl + 16ull > slab_end) {
+            goto out_unpin;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &found->slab_cur, &isl, isl + 16ull,
+                memory_order_acq_rel, memory_order_acquire)) {
+            break;
+        }
+    }
+    if (atomic_load_explicit(&found->seq, memory_order_acquire) != seq_live) {
+        goto out_unpin;
+    }
+    int64_t diff_to = 0;
+    int64_t diff_back = 0;
+    if (!aspf_lse2_b_reach(pc, isl, &diff_to) ||
+        !aspf_lse2_b_reach(isl + 8ull, pc + 4ull, &diff_back)) {
+        goto out_unpin;
+    }
+
+    uint32_t b_to_isl = 0x14000000u | ((uint32_t)(diff_to / 4) & 0x03FFFFFFu);
+    uint32_t b_back = 0x14000000u | ((uint32_t)(diff_back / 4) & 0x03FFFFFFu);
+
+    // `pc` was executing inside a registered MAP_JIT mapping so APRR is RX (1).
+    pthread_jit_write_protect_np(0);
+    uint32_t *p = (uint32_t *)(uintptr_t)isl;
+    if (is_load) {
+        p[0] = plain_word;
+        p[1] = 0xD50339BFu; // dmb ishld
+    } else {
+        p[0] = 0xD5033ABFu; // dmb ishst
+        p[1] = plain_word;
+    }
+    p[2] = b_back;
+    p[3] = 0xD503201Fu; // nop
+    sys_icache_invalidate((void *)(uintptr_t)isl, 16u);
+    uint32_t expected = insn;
+    if (atomic_compare_exchange_strong_explicit(
+            pc_atom, &expected, b_to_isl,
+            memory_order_release, memory_order_relaxed)) {
+        sys_icache_invalidate((void *)(uintptr_t)pc, 4u);
+        (void)atomic_fetch_add_explicit(&g_lse2_patched, 1ull, memory_order_relaxed);
+    }
+    pthread_jit_write_protect_np(1);
+    patched = 1;
+
+out_unpin:
+    (void)atomic_fetch_sub_explicit(&found->active_patchers, 1u, memory_order_release);
+    return patched;
+}
+#endif
+
+uint64_t aspf_mem_lse2_register_region(
+    uint64_t code_lo, uint64_t code_hi, uint64_t slab_lo, uint64_t slab_hi
+) {
+#if defined(__APPLE__) && TARGET_OS_OSX && defined(__aarch64__)
+    if (code_lo == 0u || slab_lo == 0u) {
+        return 0u;
+    }
+    if (((code_lo | code_hi | slab_lo | slab_hi) & 3u) != 0u) {
+        return 0u;
+    }
+    if (code_lo >= code_hi) {
+        return 0u;
+    }
+    if (slab_lo > UINT64_MAX - 16ull || slab_lo + 16ull > slab_hi) {
+        return 0u;
+    }
+    if (!(code_hi <= slab_lo || slab_hi <= code_lo)) {
+        return 0u;
+    }
+    for (uint32_t slot = 0u; slot < (uint32_t)ASPF_LSE2_MAX_REGIONS; ++slot) {
+        AspfLse2Region *r = &g_lse2_regions[slot];
+        uint64_t s = atomic_load_explicit(&r->seq, memory_order_acquire);
+        if ((s & 3u) != 0u) {
+            continue;
+        }
+        if (!atomic_compare_exchange_strong_explicit(
+                &r->seq, &s, s + 1ull,
+                memory_order_acq_rel, memory_order_relaxed)) {
+            continue;
+        }
+        atomic_store_explicit(&r->code_lo, code_lo, memory_order_relaxed);
+        atomic_store_explicit(&r->code_hi, code_hi, memory_order_relaxed);
+        atomic_store_explicit(&r->slab_cur, slab_lo, memory_order_relaxed);
+        atomic_store_explicit(&r->slab_end, slab_hi, memory_order_relaxed);
+        uint32_t want_n = slot + 1u;
+        uint32_t cur_n = atomic_load_explicit(&g_lse2_region_n, memory_order_relaxed);
+        while (cur_n < want_n) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &g_lse2_region_n, &cur_n, want_n,
+                    memory_order_release, memory_order_relaxed)) {
+                break;
+            }
+        }
+        uint64_t s_live = s + 2ull;
+        atomic_store_explicit(&r->seq, s_live, memory_order_release);
+        uint64_t gen = aspf_lse2_gen_from_seq(s_live);
+        return (gen << 16u) | (uint64_t)(slot + 1u);
+    }
+    return 0u;
+#else
+    (void)code_lo;
+    (void)code_hi;
+    (void)slab_lo;
+    (void)slab_hi;
+    return 0u;
+#endif
+}
+
+void aspf_mem_lse2_unregister_region(uint64_t handle) {
+#if defined(__APPLE__) && TARGET_OS_OSX && defined(__aarch64__)
+    uint64_t slot1 = handle & 0xFFFFull;
+    if (slot1 == 0u || slot1 > (uint64_t)ASPF_LSE2_MAX_REGIONS) {
+        return;
+    }
+    uint64_t want_gen = handle >> 16u;
+    AspfLse2Region *r = &g_lse2_regions[(uint32_t)(slot1 - 1u)];
+    uint64_t s = atomic_load_explicit(&r->seq, memory_order_acquire);
+    if ((s & 3u) != 2u || aspf_lse2_gen_from_seq(s) != want_gen) {
+        return;
+    }
+    // Transition LIVE (2) -> UNREGISTERING (3); seq_cst pairs with the reader's
+    // `active_patchers` fetch_add + `seq` load so no reader starts patching
+    // once we observe `active_patchers == 0`.
+    if (!atomic_compare_exchange_strong_explicit(
+            &r->seq, &s, s + 1ull,
+            memory_order_seq_cst, memory_order_relaxed)) {
+        return;
+    }
+    atomic_thread_fence(memory_order_seq_cst);
+    uint32_t spins = 0u;
+    while (atomic_load_explicit(&r->active_patchers, memory_order_seq_cst) != 0u) {
+        if (spins < 64u) {
+            aspf_cpu_yield();
+            spins++;
+        } else {
+            (void)sched_yield();
+        }
+    }
+    atomic_store_explicit(&r->code_lo, 0u, memory_order_relaxed);
+    atomic_store_explicit(&r->code_hi, 0u, memory_order_relaxed);
+    atomic_store_explicit(&r->slab_cur, 0u, memory_order_relaxed);
+    atomic_store_explicit(&r->slab_end, 0u, memory_order_relaxed);
+    // Transition UNREGISTERING (3) -> FREE (0) so a new registration may reclaim it.
+    atomic_store_explicit(&r->seq, s + 2ull, memory_order_release);
+#else
+    (void)handle;
+#endif
+}
+
+uint64_t aspf_mem_lse2_trap_count(void) {
+    return atomic_load_explicit(&g_lse2_traps, memory_order_relaxed);
+}
+
+uint64_t aspf_mem_lse2_patch_count(void) {
+    return atomic_load_explicit(&g_lse2_patched, memory_order_relaxed);
+}
+
 uint64_t aspf_mem_vm_alloc(uint64_t hint, uint64_t len, uint32_t prot, int32_t fixed) {
     if (len == 0) {
         errno = EINVAL;
@@ -2217,6 +2512,10 @@ int32_t aspf_sig_emulate_lse2_align(uint64_t *ss_regs, uint32_t esr) {
         }
     }
     ss_regs[32] = (raw_pc & 0xFFFF000000000000ull) | ((pc + 4ull) & 0x0000FFFFFFFFFFFFull);
+    (void)atomic_fetch_add_explicit(&g_lse2_traps, 1ull, memory_order_relaxed);
+#if TARGET_OS_OSX
+    (void)aspf_lse2_try_patch(pc, insn);
+#endif
     return 1;
 #else
     (void)ss_regs;

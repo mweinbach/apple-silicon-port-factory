@@ -15,6 +15,9 @@ pub const TLS_FAST_SLOTS: u32 = 32
 /// Number of atomic process-global `u64` slots.
 pub const GLOBAL_SLOTS: u32 = 64
 
+/// Maximum number of simultaneously registered `MAP_JIT` LSE2 patch regions.
+pub const LSE2_MAX_REGIONS: u64 = 4096
+
 /// VM protection flags (bitmask).
 pub const PROT_NONE: u32 = 0
 pub const PROT_READ: u32 = 1
@@ -297,6 +300,10 @@ pub shareable extern service GuestMemSys {
     fn jit_probe_writable() -> i32 = "aspf_jit_probe_writable"
     fn jit_write_protect(enable_exec: i32) = "aspf_jit_write_protect"
     fn jit_icache_invalidate(addr: u64, len: u64) = "aspf_jit_icache_invalidate"
+    fn lse2_register_region(code_lo: u64, code_hi: u64, slab_lo: u64, slab_hi: u64) -> u64 = "aspf_mem_lse2_register_region"
+    fn lse2_unregister_region(handle: u64) = "aspf_mem_lse2_unregister_region"
+    fn lse2_trap_count() -> u64 = "aspf_mem_lse2_trap_count"
+    fn lse2_patch_count() -> u64 = "aspf_mem_lse2_patch_count"
 
     fn vm_alloc(hint: u64, len: u64, prot: u32, fixed: i32) -> u64 = "aspf_mem_vm_alloc"
     fn vm_protect(addr: u64, len: u64, prot: u32) -> i32 = "aspf_mem_vm_protect"
@@ -821,6 +828,41 @@ pub fn jit_write_protect(enable_exec: bool) needs { GuestMemSys } {
 pub fn jit_icache_invalidate(addr: u64, len: u64) needs { GuestMemSys } {
     if addr == 0 || len == 0 { return }
     GuestMemSys.jit_icache_invalidate(addr, len)
+}
+
+/// Register a writable `MAP_JIT` code range `[code_lo, code_hi)` with a disjoint
+/// patch-island slab `[slab_lo, slab_hi)` (both non-null, 4-byte aligned,
+/// `code_lo < code_hi`, and `slab_lo + 16 <= slab_hi`) for async-signal-safe
+/// LSE2 alignment self-patching.
+///
+/// Returns a non-zero generation-tagged handle `(gen << 16) | (slot + 1)`, or `0`
+/// on invalid arguments, overflow, a full table, or platforms without `MAP_JIT`.
+pub fn lse2_register_region(
+    code_lo: u64,
+    code_hi: u64,
+    slab_lo: u64,
+    slab_hi: u64,
+) -> u64 needs { GuestMemSys } {
+    GuestMemSys.lse2_register_region(code_lo, code_hi, slab_lo, slab_hi)
+}
+
+/// Unregister a previously registered LSE2 patch region, waiting for any active
+/// signal-handler patchers on that slot to finish before retiring it for reuse.
+/// Must be called before `jit_free`. Zero, invalid, and stale handles are ignored.
+pub fn lse2_unregister_region(handle: u64) needs { GuestMemSys } {
+    if handle == 0u64 { return }
+    GuestMemSys.lse2_unregister_region(handle)
+}
+
+/// Return the cumulative count of emulated `FEAT_LSE2` alignment faults.
+pub fn lse2_trap_count() -> u64 needs { GuestMemSys } {
+    GuestMemSys.lse2_trap_count()
+}
+
+/// Return the cumulative count of `FEAT_LSE2` instructions patched in place to a
+/// `MAP_JIT` exact-TSO island.
+pub fn lse2_patch_count() -> u64 needs { GuestMemSys } {
+    GuestMemSys.lse2_patch_count()
 }
 
 pub fn vm_alloc(hint: u64, len: u64, prot: u32, fixed: bool) -> u64 needs { GuestMemSys } fails { MemError } {

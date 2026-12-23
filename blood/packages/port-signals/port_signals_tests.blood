@@ -516,6 +516,180 @@ priv fn check_live_jit_and_lse2(
     assert call_emu_lse2(regs_buf, (EC_DABT_LOW << 26u32) | 0x21u32)? == 0u64
 }
 
+priv fn decode_arm64_b_target(pc: u64, word: u32) -> u64 {
+    let imm26: u64 = (word & 0x03FF_FFFFu32).to_u64()
+    if (imm26 & 0x0200_0000u64) != 0u64 {
+        pc - ((0x0400_0000u64 - imm26) * 4u64)
+    } else {
+        pc + (imm26 * 4u64)
+    }
+}
+
+priv fn check_live_lse2_self_patch(
+    ps: u64,
+    rw_page: u64,
+) needs { port_guest_mem.GuestMemSys, SignalSyms, std.test.Asserts } fails { port_guest_mem.MemError, SignalError } {
+    let code_len = ps
+    let slab_len: u64 = if ps > 16_384u64 { ps } else { 16_384u64 }
+    let map_len = code_len + slab_len
+    let jit = port_guest_mem.jit_alloc(map_len)?
+    let unreg_jit = port_guest_mem.jit_alloc(ps)?
+    let slab = jit + code_len
+    let handle: u64 = 0u64
+    defer {
+        port_guest_mem.lse2_unregister_region(handle)
+        let _ = try port_guest_mem.jit_free(jit, map_len)
+        let _ = try port_guest_mem.jit_free(unreg_jit, ps)
+    }
+
+    port_guest_mem.jit_write_protect(false)
+    // +0x000: mov x1, x0; ldapur x0, [x1, #0]; ret
+    port_guest_mem.wr_u32(jit + 0x000u64, 0xAA00_03E1u32)?
+    port_guest_mem.wr_u32(jit + 0x004u64, 0xD940_0020u32)?
+    port_guest_mem.wr_u32(jit + 0x008u64, 0xD65F_03C0u32)?
+    // +0x020: ldr x2, [x0]; add x1, x0, #12; stlur x2, [x1, #0]; movz x0, #0x42; ret
+    port_guest_mem.wr_u32(jit + 0x020u64, 0xF940_0002u32)?
+    port_guest_mem.wr_u32(jit + 0x024u64, 0x9100_3001u32)?
+    port_guest_mem.wr_u32(jit + 0x028u64, 0xD900_0022u32)?
+    port_guest_mem.wr_u32(jit + 0x02Cu64, 0xD280_0840u32)?
+    port_guest_mem.wr_u32(jit + 0x030u64, 0xD65F_03C0u32)?
+    // +0x040: ldapr x0, [x0]; ret
+    port_guest_mem.wr_u32(jit + 0x040u64, 0xF8BF_C000u32)?
+    port_guest_mem.wr_u32(jit + 0x044u64, 0xD65F_03C0u32)?
+    // +0x050: ldr x2, [x0]; add x1, x0, #12; stlr x2, [x1]; movz x0, #0x43; ret
+    port_guest_mem.wr_u32(jit + 0x050u64, 0xF940_0002u32)?
+    port_guest_mem.wr_u32(jit + 0x054u64, 0x9100_3001u32)?
+    port_guest_mem.wr_u32(jit + 0x058u64, 0xC89F_FC22u32)?
+    port_guest_mem.wr_u32(jit + 0x05Cu64, 0xD280_0860u32)?
+    port_guest_mem.wr_u32(jit + 0x060u64, 0xD65F_03C0u32)?
+    // +0x070: mov x1, x0; ldapur x0, [x1, #0]; ret (kept unpatched until after unregister)
+    port_guest_mem.wr_u32(jit + 0x070u64, 0xAA00_03E1u32)?
+    port_guest_mem.wr_u32(jit + 0x074u64, 0xD940_0020u32)?
+    port_guest_mem.wr_u32(jit + 0x078u64, 0xD65F_03C0u32)?
+    // +0x090: ldapur x0, [x0, #-4]; ret (negative imm9)
+    port_guest_mem.wr_u32(jit + 0x090u64, 0xD95F_C000u32)?
+    port_guest_mem.wr_u32(jit + 0x094u64, 0xD65F_03C0u32)?
+    // Never-registered MAP_JIT page: mov x1, x0; ldapur x0, [x1, #0]; ret
+    port_guest_mem.wr_u32(unreg_jit + 0x000u64, 0xAA00_03E1u32)?
+    port_guest_mem.wr_u32(unreg_jit + 0x004u64, 0xD940_0020u32)?
+    port_guest_mem.wr_u32(unreg_jit + 0x008u64, 0xD65F_03C0u32)?
+    port_guest_mem.jit_write_protect(true)
+    port_guest_mem.jit_icache_invalidate(jit, map_len)
+    port_guest_mem.jit_icache_invalidate(unreg_jit, ps)
+    port_guest_mem.dsb_isb()
+
+    handle = port_guest_mem.lse2_register_region(jit, jit + code_len, slab, slab + slab_len)
+    assert handle != 0u64
+
+    let lbuf = rw_page + 0x400u64 // 16-byte aligned; +12 crosses a 16-byte boundary
+    port_guest_mem.zero(lbuf, 64u64)?
+    let t0 = port_guest_mem.lse2_trap_count()
+    let p0 = port_guest_mem.lse2_patch_count()
+
+    // 1. Cross-16B `ldapur x0, [x1, #0]` across 1,000 iterations: exactly 1 trap, 1 patch.
+    let i: u64 = 0u64
+    while i < 1000u64 {
+        let want = 0x1122_3344_5566_7700u64 + i
+        port_guest_mem.wr_u64(lbuf + 12u64, want)?
+        assert call_jit_trapped(jit + 0x000u64, lbuf + 12u64)? == .Returned { value: want }
+        i += 1u64
+    }
+    assert port_guest_mem.lse2_trap_count() - t0 == 1u64
+    assert port_guest_mem.lse2_patch_count() - p0 == 1u64
+    let ld_pc = jit + 0x004u64
+    let ld_word = port_guest_mem.rd_u32(ld_pc)?
+    assert (ld_word >> 26u32) == 0x05u32
+    let ld_isl = decode_arm64_b_target(ld_pc, ld_word)
+    assert ld_isl >= slab && ld_isl + 16u64 <= slab + slab_len
+    assert port_guest_mem.rd_u32(ld_isl + 0u64)? == 0xF840_0020u32 // ldur x0, [x1, #0]
+    assert port_guest_mem.rd_u32(ld_isl + 4u64)? == 0xD503_39BFu32 // dmb ishld
+    assert decode_arm64_b_target(ld_isl + 8u64, port_guest_mem.rd_u32(ld_isl + 8u64)?) == ld_pc + 4u64
+    assert port_guest_mem.rd_u32(ld_isl + 12u64)? == 0xD503_201Fu32 // nop
+
+    // 2. Cross-16B `stlur x2, [x1, #0]` across 1,000 iterations: exactly 1 trap, 1 patch.
+    i = 0u64
+    while i < 1000u64 {
+        let want = 0xAABB_CCDD_EEFF_0000u64 + i
+        port_guest_mem.wr_u64(lbuf, want)?
+        assert call_jit_trapped(jit + 0x020u64, lbuf)? == .Returned { value: 0x42u64 }
+        assert port_guest_mem.rd_u64(lbuf + 12u64)? == want
+        i += 1u64
+    }
+    assert port_guest_mem.lse2_trap_count() - t0 == 2u64
+    assert port_guest_mem.lse2_patch_count() - p0 == 2u64
+    let st_pc = jit + 0x028u64
+    let st_word = port_guest_mem.rd_u32(st_pc)?
+    assert (st_word >> 26u32) == 0x05u32
+    let st_isl = decode_arm64_b_target(st_pc, st_word)
+    assert st_isl >= slab && st_isl + 16u64 <= slab + slab_len && st_isl != ld_isl
+    assert port_guest_mem.rd_u32(st_isl + 0u64)? == 0xD503_3ABFu32 // dmb ishst
+    assert port_guest_mem.rd_u32(st_isl + 4u64)? == 0xF800_0022u32 // stur x2, [x1, #0]
+    assert decode_arm64_b_target(st_isl + 8u64, port_guest_mem.rd_u32(st_isl + 8u64)?) == st_pc + 4u64
+    assert port_guest_mem.rd_u32(st_isl + 12u64)? == 0xD503_201Fu32 // nop
+
+    // 3. Invalid/wrong-generation unregister calls must be no-ops while `handle` stays live.
+    port_guest_mem.lse2_unregister_region(0u64)
+    port_guest_mem.lse2_unregister_region(handle & 0xFFFFu64)
+    port_guest_mem.lse2_unregister_region(handle ^ (1u64 << 20u64))
+    port_guest_mem.lse2_unregister_region(port_guest_mem.LSE2_MAX_REGIONS + 1u64)
+
+    // `ldapr`, `stlr`, and negative-`imm9` `ldapur` also self-patch on first trap only.
+    for k in 0u64..8u64 {
+        let v = 0x55AA_0000_0000_0010u64 + k
+        port_guest_mem.wr_u64(lbuf, v)?
+        assert call_jit_trapped(jit + 0x050u64, lbuf)? == .Returned { value: 0x43u64 }
+        assert call_jit_trapped(jit + 0x040u64, lbuf + 12u64)? == .Returned { value: v }
+        assert call_jit_trapped(jit + 0x090u64, lbuf + 16u64)? == .Returned { value: v }
+    }
+    assert port_guest_mem.lse2_trap_count() - t0 == 5u64
+    assert port_guest_mem.lse2_patch_count() - p0 == 5u64
+    assert (port_guest_mem.rd_u32(jit + 0x040u64)? >> 26u32) == 0x05u32
+    assert (port_guest_mem.rd_u32(jit + 0x058u64)? >> 26u32) == 0x05u32
+    assert (port_guest_mem.rd_u32(jit + 0x090u64)? >> 26u32) == 0x05u32
+
+    // 4. Unregister cleanly (and double-unregister is a no-op); unpatched site now only emulates.
+    let stale_handle = handle
+    port_guest_mem.lse2_unregister_region(handle)
+    handle = 0u64
+    port_guest_mem.lse2_unregister_region(stale_handle)
+    let t1 = port_guest_mem.lse2_trap_count()
+    let p1 = port_guest_mem.lse2_patch_count()
+    for k in 0u64..8u64 {
+        let v = 0xCAFE_0000_0000_0000u64 + k
+        port_guest_mem.wr_u64(lbuf + 12u64, v)?
+        assert call_jit_trapped(jit + 0x070u64, lbuf + 12u64)? == .Returned { value: v }
+    }
+    assert port_guest_mem.lse2_trap_count() - t1 == 8u64
+    assert port_guest_mem.lse2_patch_count() == p1
+    assert port_guest_mem.rd_u32(jit + 0x074u64)? == 0xD940_0020u32
+
+    // 5. Never-registered MAP_JIT region also emulates with `patch_count` unchanged.
+    for k in 0u64..5u64 {
+        let v = 0xBEEF_0000_0000_0000u64 + k
+        port_guest_mem.wr_u64(lbuf + 12u64, v)?
+        assert call_jit_trapped(unreg_jit + 0x000u64, lbuf + 12u64)? == .Returned { value: v }
+    }
+    assert port_guest_mem.lse2_trap_count() - t1 == 13u64
+    assert port_guest_mem.lse2_patch_count() == p1
+    assert port_guest_mem.rd_u32(unreg_jit + 0x004u64)? == 0xD940_0020u32
+
+    // 6. Re-register reuses the slot with a new generation; stale handle cannot unregister it.
+    handle = port_guest_mem.lse2_register_region(jit, jit + code_len, slab, slab + slab_len)
+    assert handle != 0u64 && handle != stale_handle
+    port_guest_mem.lse2_unregister_region(stale_handle)
+    let t2 = port_guest_mem.lse2_trap_count()
+    let p2 = port_guest_mem.lse2_patch_count()
+    for k in 0u64..10u64 {
+        let v = 0xFEED_0000_0000_0000u64 + k
+        port_guest_mem.wr_u64(lbuf + 12u64, v)?
+        assert call_jit_trapped(jit + 0x070u64, lbuf + 12u64)? == .Returned { value: v }
+    }
+    assert port_guest_mem.lse2_trap_count() - t2 == 1u64
+    assert port_guest_mem.lse2_patch_count() - p2 == 1u64
+    assert (port_guest_mem.rd_u32(jit + 0x074u64)? >> 26u32) == 0x05u32
+    install_altstack(0u64)?
+}
+
 // ---------------------------------------------------------------------------
 // 1. Pure unit tests: constants, layouts, masks, ESR decoding, NTSTATUS, fmt
 // ---------------------------------------------------------------------------
@@ -1209,6 +1383,7 @@ test "live signal install probes traps consecutive nested and altstack recovery"
         //      cross-16-byte `LDAPUR`/`STLUR`/`LDAPR`/`STLR` SIGBUS emulation.
         if port_guest_mem.jit_probe_writable() {
             check_live_jit_and_lse2(ps, rw_page, ro_page, none_page, pair, guard_boundary)?
+            check_live_lse2_self_patch(ps, rw_page)?
         }
 
         restore()?

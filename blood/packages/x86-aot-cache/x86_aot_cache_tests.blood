@@ -3865,3 +3865,63 @@ test "opt_region prewarm respects skip_hook_vas and executes diamond, ccmp, and 
         assert cpu.gpr[x86_cpu.GPR_RSP] == rsp_init + 8u64
     }
 }
+
+test "loader appends and registers per-bank 64 KiB LSE2 tails only when KNOB_BIT_LSE2_TRAP is set" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        if !port_guest_mem.jit_probe_writable() {
+            return
+        }
+        let sb_ref = x86_jit.emit_pinned_stub_bank_words(aot_format.BUILD_VBASE)?
+        let base: u64 = 0x1_4000_0000u64
+        let mb = aot_format.Image.new()
+        mb.stubs = pinned_stub_offs(sb_ref.offs)
+        let stub_sz = aot_format.AOT_STUBS_BYTES.to_u32()
+        // Bank 0: `movz x0, #1; ret`
+        mb.code.push(0xD280_0020u32)
+        mb.code.push(0xD65F_03C0u32)
+        let bank1_flat = mb.start_new_bank(0u64)?
+        let b1_off = (bank1_flat + aot_format.AOT_STUBS_BYTES).to_u32()
+        // Bank 1: `movz x0, #2; ret`
+        mb.code.push(0xD280_0040u32)
+        mb.code.push(0xD65F_03C0u32)
+        mb.code_words_len = mb.code.len()
+        mb.blocks = [
+            aot_format.BlockEnt { ip: base, code_off: stub_sz, cold_off: stub_sz + 8u32, words: 2u32, main: 2u32, guest: 2u32 },
+            aot_format.BlockEnt { ip: base + 0x10u64, code_off: b1_off, cold_off: b1_off + 8u32, words: 2u32, main: 2u32, guest: 2u32 },
+        ]
+        let key_off = module_key_for_code(b"\x90", base, runner_aot_jit_opts_with_lse2(false), 91u64)
+        let key_on = module_key_for_code(b"\x90", base, runner_aot_jit_opts_with_lse2(true), 91u64)
+        assert !aot_format.knob_bit_set(key_off.knobs, aot_format.KNOB_BIT_LSE2_TRAP)
+        assert aot_format.knob_bit_set(key_on.knobs, aot_format.KNOB_BIT_LSE2_TRAP)
+
+        let l_off = load_image("mb_lse2_off", key_off, 9u32, mb, StubBindings.empty(), LoaderOptions.default())?
+        defer { let _ = try l_off.destroy() }
+        assert l_off.lse2_handles.is_empty()
+
+        let l_on = load_image("mb_lse2_on", key_on, 9u32, mb, StubBindings.empty(), LoaderOptions.default())?
+        assert l_on.lse2_handles.len() == 2u64
+        let h0 = l_on.lse2_handles[0u64]
+        let h1 = l_on.lse2_handles[1u64]
+        assert h0 != 0u64 && h1 != 0u64 && h0 != h1
+        assert l_on.region_size() == l_off.region_size() + (2u64 * AOT_LSE2_TAIL_BYTES)
+        assert l_on.bank_bases[1u64] == l_on.bank_bases[0u64]
+            + (l_off.bank_bases[1u64] - l_off.bank_bases[0u64])
+            + AOT_LSE2_TAIL_BYTES
+        l_on.destroy()?
+        assert l_on.lse2_handles.is_empty()
+
+        // Zero-copy mapped path also registers both bank tails and recycles slots cleanly.
+        let tmp = std.r#test.TempDir.with_prefix("x86_aot_lse2_zc_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = AotStore.new(tmp.path())?
+        let raw = aot_format.encode("mb_lse2_zc", key_on, mb, 0u32)?
+        let p = std.path.join(tmp.path(), "mb_lse2_zc.aot")
+        std.sys.Fs.write(p, raw)?
+        let l_zc = store.load_file_zero_copy(p, StubBindings.empty(), LoaderOptions.default())?
+        defer { let _ = try l_zc.destroy() }
+        assert l_zc.lse2_handles.len() == 2u64
+        assert l_zc.lse2_handles[0u64] != 0u64 && l_zc.lse2_handles[1u64] != 0u64
+        assert l_zc.lse2_handles[0u64] != h0 && l_zc.lse2_handles[1u64] != h1
+        assert l_zc.region_size() == l_off.region_size() + (2u64 * AOT_LSE2_TAIL_BYTES)
+    }
+}
