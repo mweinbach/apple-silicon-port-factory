@@ -1230,3 +1230,18 @@ pub fn sizeof_resource(h_res_info: u64) -> u32 needs { port_guest_mem.GuestMemSy
     if h_res_info == 0 { return 0 }
     guest_read_u32(h_res_info + 4) ?? 0u32
 }
+
+/// `kernelbase!IsApiSetImplemented(Contract)` — strict ASCII exact API-set presence query.
+pub fn is_api_set_implemented(contract_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if contract_va == 0 { return 0u32 }
+    let bytes: Vec<u8> = Vec.new()
+    for i in 0u64..512u64 {
+        let .Some(b) = guest_read_u8(contract_va + i) else { return 0u32 }
+        if b == 0u8 { break }
+        if b > 0x7Fu8 { return 0u32 }
+        bytes.push(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    let .Ok(s) = (try std.text.from_utf8(bytes)) else { return 0u32 }
+    let (_, present) = win32_ntdll.api_set_lookup_exact(s)
+    if present { 1u32 } else { 0u32 }
+}

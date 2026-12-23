@@ -38,6 +38,7 @@ pub enum DispatchTarget {
     Winmm(win32_winmm.Export)
     UserGdiAdvapi(u32)
     Ws2(win32_ws2.Ws2Export)
+    FwpSetSocketSecurity
     Registry(win32_registry.Export)
     ComShell(u32)
     ShellMisc(u64)
@@ -231,6 +232,9 @@ pub fn resolve_dispatch_va(va: u64) -> Option<DispatchTarget> {
             return .Some(.Ws2(e))
         }
     }
+    if va == BAND_WS2_BASE + WS2_SLOT_COUNT * BAND_STRIDE {
+        return .Some(.FwpSetSocketSecurity)
+    }
     if band_slot(va, BAND_REGISTRY_BASE, win32_registry.REGISTRY_EXPORT_COUNT) is .Some(i) {
         if win32_registry.Export.from_index(i) is .Some(e) {
             return .Some(.Registry(e))
@@ -266,6 +270,7 @@ pub fn dispatch_target_label(target: DispatchTarget) -> str {
             }
         }
         .Ws2(exp) => "ws2_32.dll!${exp.name()}"
+        .FwpSetSocketSecurity => "fwpuclnt.dll!WSASetSocketSecurity"
         .Registry(exp) => "advapi32.dll!${exp.name()}"
         .ComShell(id) => {
             let dll = win32_com_shell.primary_dll_for_id(id) ?? "ole32.dll"
@@ -415,6 +420,9 @@ pub fn register_builtin_bands_with_msvcp(
     }
     let kernel32_count = win32_kernel32.register_exports_table(mut reg, BAND_KERNEL32_BASE, BAND_STRIDE)
     let crt_entries = win32_crt.register_exports_table(mut reg, BAND_CRT_BASE, BAND_STRIDE)
+    let c_spec_va = BAND_CRT_BASE + win32_crt.EXP_C_SPECIFIC_HANDLER.to_u64() * BAND_STRIDE
+    reg.register_export("kernel32.dll", .Name("__C_specific_handler"), .FnPtr(c_spec_va))
+    reg.register_export("kernelbase.dll", .Name("__C_specific_handler"), .FnPtr(c_spec_va))
     let fmode_registered = false
     if fmode_va != 0u64 {
         reg.register_export(win32_crt.UCRTBASE_DLL_NAME, .Name("_fmode"), .DataPtr(fmode_va))
@@ -431,12 +439,16 @@ pub fn register_builtin_bands_with_msvcp(
     } catch {
         e => fail BandRegisterError { message: "failed to register win32-user-gdi-advapi: $e" }
     }
+    let ui_ctx_va = BAND_UGA_BASE + win32_user_gdi_advapi.EXPORT_GET_PROCESS_UI_CONTEXT_INFO.to_u64() * BAND_STRIDE
+    reg.register_export("user32.dll", .Ordinal(2521u16), .FnPtr(ui_ctx_va))
     let ws2_thunks = win32_ws2.register_exports(mut reg) { exp => ws2_export_va(exp) }
     for exp in win32_ws2.direct_exports() {
         if ws2_export_ordinal(exp) is .Some(ord) {
             reg.register_export("ws2_32.dll", .Ordinal(ord), .FnPtr(ws2_export_va(exp)))
         }
     }
+    let fwp_va = BAND_WS2_BASE + WS2_SLOT_COUNT * BAND_STRIDE
+    reg.register_export("fwpuclnt.dll", .Name("WSASetSocketSecurity"), .FnPtr(fwp_va))
     try {
         win32_registry.register_exports_at(mut reg, BAND_REGISTRY_BASE, BAND_STRIDE)?
     } catch {
@@ -467,7 +479,7 @@ pub fn register_builtin_bands_with_msvcp(
 }
 
 /// Canonical list of builtin DLL names synthesized across all 39 Win32/CRT packages.
-pub const BUILTIN_DLL_NAMES: [str; 123] = [
+pub const BUILTIN_DLL_NAMES: [str; 124] = [
     // Core 8 packages
     "ntdll.dll"
     "kernel32.dll"
@@ -481,6 +493,7 @@ pub const BUILTIN_DLL_NAMES: [str; 123] = [
     "gdi32.dll"
     "advapi32.dll"
     "ws2_32.dll"
+    "fwpuclnt.dll"
     "ole32.dll"
     "combase.dll"
     "oleaut32.dll"
@@ -678,6 +691,9 @@ pub fn register_mapper_builtin_exports_with_msvcp(
         append_builtin_export(mut lists, "kernel32.dll", port_builtin_pe.ImageExport.code(name, va))
         append_builtin_export(mut lists, "kernelbase.dll", port_builtin_pe.ImageExport.code(name, va))
     }
+    let c_spec_mapper_va = BAND_CRT_BASE + win32_crt.EXP_C_SPECIFIC_HANDLER.to_u64() * BAND_STRIDE
+    append_builtin_export(mut lists, "kernel32.dll", port_builtin_pe.ImageExport.code("__C_specific_handler", c_spec_mapper_va))
+    append_builtin_export(mut lists, "kernelbase.dll", port_builtin_pe.ImageExport.code("__C_specific_handler", c_spec_mapper_va))
 
     // 3. ucrtbase.dll / msvcrt.dll / vcruntime140.dll / vcruntime140_1.dll
     for i in 0u64..win32_crt.CRT_SYMBOL_COUNT.to_u64() {
@@ -708,8 +724,14 @@ pub fn register_mapper_builtin_exports_with_msvcp(
 
     // 5. user32.dll / gdi32.dll / advapi32.dll (token exports)
     for i in 0u64..win32_user_gdi_advapi.EXPORT_COUNT {
-        if win32_user_gdi_advapi.export_entry(i.to_u32()) is .Some(entry) {
-            append_builtin_export(mut lists, entry.dll, port_builtin_pe.ImageExport.code(entry.symbol, BAND_UGA_BASE + i * BAND_STRIDE))
+        let id = i.to_u32()
+        if win32_user_gdi_advapi.export_entry(id) is .Some(entry) {
+            let va = BAND_UGA_BASE + i * BAND_STRIDE
+            if id == win32_user_gdi_advapi.EXPORT_GET_PROCESS_UI_CONTEXT_INFO {
+                append_builtin_export(mut lists, entry.dll, port_builtin_pe.ImageExport.code_with_ordinals(.Some(entry.symbol), [2521u16], va))
+            } else {
+                append_builtin_export(mut lists, entry.dll, port_builtin_pe.ImageExport.code(entry.symbol, va))
+            }
         }
     }
 
@@ -722,6 +744,7 @@ pub fn register_mapper_builtin_exports_with_msvcp(
             .None => append_builtin_export(mut lists, "ws2_32.dll", port_builtin_pe.ImageExport.code(exp.name(), va))
         }
     }
+    append_builtin_export(mut lists, "fwpuclnt.dll", port_builtin_pe.ImageExport.code("WSASetSocketSecurity", BAND_WS2_BASE + WS2_SLOT_COUNT * BAND_STRIDE))
 
     // 7. advapi32.dll (21 Reg*) + kernelbase.dll (19 Reg*)
     for i in 0u64..win32_registry.REGISTRY_EXPORT_COUNT {
@@ -743,7 +766,11 @@ pub fn register_mapper_builtin_exports_with_msvcp(
                 continue
             }
             let name = win32_com_shell.COM_SHELL_EXPORT_NAMES[i]
-            append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code(name, BAND_COM_SHELL_BASE + i * BAND_STRIDE))
+            let va = BAND_COM_SHELL_BASE + i * BAND_STRIDE
+            match win32_com_shell.ordinal_for_id(id) {
+                .Some(ord) => append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code_with_ordinals(.Some(name), [ord], va))
+                .None => append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code(name, va))
+            }
         }
     }
     for i in 0u64..win32_com_shell.COMBASE_EXPORT_COUNT.to_u64() {
@@ -801,6 +828,7 @@ priv fn all_dispatch_vas() -> Vec<u64> {
     for i in 0u64..WS2_SLOT_COUNT {
         out.push(BAND_WS2_BASE + i * BAND_STRIDE)
     }
+    out.push(BAND_WS2_BASE + WS2_SLOT_COUNT * BAND_STRIDE)
     for i in 0u64..win32_registry.REGISTRY_EXPORT_COUNT {
         out.push(BAND_REGISTRY_BASE + i * BAND_STRIDE)
     }

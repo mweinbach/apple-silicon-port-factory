@@ -200,23 +200,31 @@ pub const EXP_GET_FILE_VERSION_INFO_W: u32 = 57
 pub const EXP_VER_QUERY_VALUE_A: u32 = 58
 pub const EXP_VER_QUERY_VALUE_W: u32 = 59
 pub const EXP_VAR_I4_FROM_R8: u32 = 60
+pub const EXP_VAR_I8_FROM_I1: u32 = 61
+pub const EXP_VAR_I8_FROM_UI2: u32 = 62
+pub const EXP_VAR_R8_ROUND: u32 = 63
+pub const EXP_VAR_UI1_FROM_I4: u32 = 64
+pub const EXP_PATH_BUILD_ROOT_W: u32 = 65
+pub const EXP_PATH_GET_DRIVE_NUMBER_W: u32 = 66
+pub const EXP_PATH_ADD_EXTENSION_W: u32 = 67
+pub const EXP_PATH_RENAME_EXTENSION_W: u32 = 68
 
 pub const OLE32_EXPORT_COUNT: u32 = 15
 pub const COMBASE_EXPORT_COUNT: u32 = 13
-pub const OLEAUT32_EXPORT_COUNT: u32 = 11
+pub const OLEAUT32_EXPORT_COUNT: u32 = 15
 pub const SHELL32_EXPORT_COUNT: u32 = 5
-pub const SHLWAPI_EXPORT_COUNT: u32 = 20
+pub const SHLWAPI_EXPORT_COUNT: u32 = 24
 pub const BCRYPT_EXPORT_COUNT: u32 = 3
 pub const BCRYPTPRIMITIVES_EXPORT_COUNT: u32 = 1
 pub const VERSION_EXPORT_COUNT: u32 = 6
 
-/// Number of unique dispatch IDs (`0..61`).
-pub const COM_SHELL_UNIQUE_EXPORT_COUNT: u32 = 61
-/// Total `(dll, symbol)` registrations across all 8 DLLs (`15+13+11+5+20+3+1+6 = 74`).
-pub const COM_SHELL_TOTAL_EXPORT_COUNT: u32 = 74
+/// Number of unique dispatch IDs (`0..69`).
+pub const COM_SHELL_UNIQUE_EXPORT_COUNT: u32 = 69
+/// Total `(dll, symbol)` registrations across all 8 DLLs (`15+13+15+5+24+3+1+6 = 82`).
+pub const COM_SHELL_TOTAL_EXPORT_COUNT: u32 = 82
 
 /// Canonical unique export names indexed by `EXP_*` (`0..61`).
-pub const COM_SHELL_EXPORT_NAMES: [str; 61] = [
+pub const COM_SHELL_EXPORT_NAMES: [str; 69] = [
     "CoInitialize",
     "CoInitializeEx",
     "CoUninitialize",
@@ -278,6 +286,14 @@ pub const COM_SHELL_EXPORT_NAMES: [str; 61] = [
     "VerQueryValueA",
     "VerQueryValueW",
     "VarI4FromR8",
+    "VarI8FromI1",
+    "VarI8FromUI2",
+    "VarR8Round",
+    "VarUI1FromI4",
+    "PathBuildRootW",
+    "PathGetDriveNumberW",
+    "PathAddExtensionW",
+    "PathRenameExtensionW",
 ]
 
 /// The 13 `ole32.dll` export IDs also exported directly by `combase.dll` on Windows 10/11.
@@ -306,8 +322,22 @@ pub fn primary_dll_for_id(id: u32) -> Option<str> {
     if id < 53 { return .Some(BCRYPT_DLL) }
     if id == 53 { return .Some(BCRYPTPRIMITIVES_DLL) }
     if id < 60 { return .Some(VERSION_DLL) }
-    if id == EXP_VAR_I4_FROM_R8 { return .Some(OLEAUT32_DLL) }
+    if id >= 60 && id <= 64 { return .Some(OLEAUT32_DLL) }
+    if id >= 65 && id <= 68 { return .Some(SHLWAPI_DLL) }
     .None
+}
+
+/// Canonical PE32+ ordinal for `oleaut32.dll` exports that callers resolve by ordinal.
+pub fn ordinal_for_id(id: u32) -> Option<u16> {
+    match id {
+        EXP_SYS_ALLOC_STRING => .Some(2u16)
+        EXP_SYS_FREE_STRING => .Some(6u16)
+        EXP_VARIANT_INIT => .Some(9u16)
+        EXP_VAR_I4_FROM_R8 => .Some(61u16)
+        EXP_VAR_I8_FROM_I1 => .Some(342u16)
+        EXP_VAR_I8_FROM_UI2 => .Some(343u16)
+        _ => .None
+    }
 }
 
 /// Look up the numeric export ID (`0..61`) for an exact Win32 export name.
@@ -339,7 +369,11 @@ pub fn register_exports(
         let id = i.to_u32()
         let .Some(dll) = primary_dll_for_id(id) else { continue }
         let name = COM_SHELL_EXPORT_NAMES[i].clone()
-        reg.register_export(dll, .Name(move name), .FnPtr(stub_va_for(id)))
+        let va = stub_va_for(id)
+        reg.register_export(dll, .Name(move name), .FnPtr(va))
+        if ordinal_for_id(id) is .Some(ord) {
+            reg.register_export(dll, .Ordinal(ord), .FnPtr(va))
+        }
         count += 1
     }
     for i in 0u64..COMBASE_EXPORT_COUNT.to_u64() {
@@ -529,6 +563,14 @@ pub fn dispatch_com_shell_by_id(
         EXP_VER_QUERY_VALUE_W => .Return(ver_query_value_w(
             args.arg(0), args.arg(1), args.arg(2), args.arg(3),
         ).cast_unsigned())
+        EXP_VAR_I8_FROM_I1 => .Return(hresult_to_u32(var_i8_from_i1(args.arg(0), args.arg(1))))
+        EXP_VAR_I8_FROM_UI2 => .Return(hresult_to_u32(var_i8_from_ui2(args.arg(0), args.arg(1))))
+        EXP_VAR_R8_ROUND => .Return(hresult_to_u32(var_r8_round(std.f64.from_bits(args.xmm0), args.u32(1).cast_signed(), args.arg(2))))
+        EXP_VAR_UI1_FROM_I4 => .Return(hresult_to_u32(var_ui1_from_i4(args.u32(0).cast_signed(), args.arg(1))))
+        EXP_PATH_BUILD_ROOT_W => .Return64(path_build_root_w(args.arg(0), args.u32(1).cast_signed()))
+        EXP_PATH_GET_DRIVE_NUMBER_W => .Return(path_get_drive_number_w(args.arg(0)).cast_unsigned())
+        EXP_PATH_ADD_EXTENSION_W => .Return(path_add_extension_w(args.arg(0), args.arg(1)).cast_unsigned())
+        EXP_PATH_RENAME_EXTENSION_W => .Return(path_rename_extension_w(args.arg(0), args.arg(1)).cast_unsigned())
 
         _ => .Unimplemented
     }

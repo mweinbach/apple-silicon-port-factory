@@ -4076,3 +4076,160 @@ pub fn gdip_draw_string(
     }
     GP_NOT_IMPLEMENTED
 }
+
+// ---------------------------------------------------------------------------
+// Pen unit, custom line caps, and encoder parameter lists
+// ---------------------------------------------------------------------------
+
+pub fn gdip_set_pen_unit(mut st: GdiplusState, pen_h: u64, unit: u32) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    // `UnitDisplay` (1) is disallowed for pens per GDI+ specification.
+    if unit == UNIT_DISPLAY || unit > UNIT_MILLIMETER { return GP_INVALID_PARAMETER }
+    let .Some((idx, p)) = take_pen(mut st, pen_h) else { return GP_INVALID_PARAMETER }
+    put_obj(mut st, idx, .Pen(PenObj { color: p.color, width: p.width, unit }))
+    GP_OK
+}
+
+priv fn take_line_cap(mut st: GdiplusState, h: u64) -> Option<(u64, CustomLineCapObj)> {
+    let (idx, obj) = take_obj(mut st, h, .CustomLineCap)?
+    match move obj {
+        .CustomLineCap(c) => .Some((idx, c))
+        other => {
+            put_obj(mut st, idx, move other)
+            .None
+        }
+    }
+}
+
+pub fn gdip_create_adjustable_arrow_cap(
+    mut st: GdiplusState,
+    height: f32,
+    width: f32,
+    is_filled: i32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_zero_out_ptr(out_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if out_va == 0 || !guest_span_ok(out_va, 8) || !std.f32.is_finite(height) || !std.f32.is_finite(width) {
+        return GP_INVALID_PARAMETER
+    }
+    let cap = CustomLineCapObj { height, width, filled: is_filled != 0, start_cap: 0, end_cap: 0 }
+    let .Some(h) = alloc_handle(mut st, .CustomLineCap(cap)) else { return GP_OUT_OF_MEMORY }
+    let _ = guest_wr_u64(out_va, h)
+    GP_OK
+}
+
+pub fn gdip_set_custom_line_cap_stroke_caps(
+    mut st: GdiplusState,
+    cap_h: u64,
+    start_cap: u32,
+    end_cap: u32,
+) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((idx, c)) = take_line_cap(mut st, cap_h) else { return GP_INVALID_PARAMETER }
+    put_obj(mut st, idx, .CustomLineCap(CustomLineCapObj {
+        height: c.height
+        width: c.width
+        filled: c.filled
+        start_cap
+        end_cap
+    }))
+    GP_OK
+}
+
+pub fn gdip_get_custom_line_cap_stroke_caps(
+    mut st: GdiplusState,
+    cap_h: u64,
+    start_out: u64,
+    end_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if start_out == 0 || end_out == 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, c)) = take_line_cap(mut st, cap_h) else { return GP_INVALID_PARAMETER }
+    put_obj(mut st, idx, .CustomLineCap(c))
+    if guest_wr_u32(start_out, c.start_cap) && guest_wr_u32(end_out, c.end_cap) {
+        GP_OK
+    } else {
+        GP_INVALID_PARAMETER
+    }
+}
+
+pub fn gdip_delete_custom_line_cap(mut st: GdiplusState, cap_h: u64) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if close_handle(mut st, cap_h, .CustomLineCap).is_none() { return GP_INVALID_PARAMETER }
+    GP_OK
+}
+
+priv const JPEG_ENCODER_PARAM_BYTES: u32 = 48u32
+
+priv fn is_jpeg_clsid(clsid_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if clsid_va == 0 || !guest_span_ok(clsid_va, 16) { return false }
+    let expected: [u8; 16] = [
+        0x01u8, 0xF4u8, 0x7Cu8, 0x55u8,
+        0x04u8, 0x1Au8,
+        0xD3u8, 0x11u8,
+        0x9Au8, 0x73u8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8,
+    ]
+    for i in 0u64..16u64 {
+        let b = (try port_guest_mem.rd_u8(clsid_va + i)).ok() ?? 0xFFu8
+        if b != expected[i] { return false }
+    }
+    true
+}
+
+pub fn gdip_get_encoder_parameter_list_size(
+    st: GdiplusState,
+    image_h: u64,
+    clsid_va: u64,
+    size_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if size_out == 0 || clsid_va == 0 || resolve_slot(st, image_h, .Bitmap).is_none() {
+        return GP_INVALID_PARAMETER
+    }
+    if !is_jpeg_clsid(clsid_va) {
+        return GP_NOT_IMPLEMENTED
+    }
+    if guest_wr_u32(size_out, JPEG_ENCODER_PARAM_BYTES) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_get_encoder_parameter_list(
+    st: GdiplusState,
+    image_h: u64,
+    clsid_va: u64,
+    size: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if clsid_va == 0 || buf_va == 0 || resolve_slot(st, image_h, .Bitmap).is_none() {
+        return GP_INVALID_PARAMETER
+    }
+    if !is_jpeg_clsid(clsid_va) {
+        return GP_NOT_IMPLEMENTED
+    }
+    if size < JPEG_ENCODER_PARAM_BYTES {
+        return GP_INSUFFICIENT_BUFFER
+    }
+    if !guest_span_ok(buf_va, JPEG_ENCODER_PARAM_BYTES.to_u64()) {
+        return GP_INVALID_PARAMETER
+    }
+    // Win64 EncoderParameters: Count @ +0, pad @ +4, EncoderParameter @ +8:
+    // Guid (+8..+24), NumberOfValues (+24), Type (+28), Value ptr (+32), [0, 100] @ +40.
+    let quality_guid: [u8; 16] = [
+        0xB5u8, 0xE4u8, 0x5Bu8, 0x1Du8,
+        0x4Au8, 0xFAu8,
+        0x2Du8, 0x45u8,
+        0x9Cu8, 0xDDu8, 0x5Du8, 0xB3u8, 0x51u8, 0x05u8, 0xE7u8, 0xEBu8,
+    ]
+    let _ = guest_wr_u32(buf_va, 1u32)
+    let _ = guest_wr_u32(buf_va + 4, 0u32)
+    for i in 0u64..16u64 {
+        let _ = (try port_guest_mem.wr_u8(buf_va + 8 + i, quality_guid[i])).is_ok()
+    }
+    let _ = guest_wr_u32(buf_va + 24, 1u32)
+    let _ = guest_wr_u32(buf_va + 28, 6u32)
+    let _ = guest_wr_u64(buf_va + 32, buf_va + 40)
+    let _ = guest_wr_u32(buf_va + 40, 0u32)
+    let _ = guest_wr_u32(buf_va + 44, 100u32)
+    GP_OK
+}

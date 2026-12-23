@@ -329,11 +329,16 @@ pub fn crt_callnewh(
     }
 }
 
+/// Return the active TLS or global invalid-parameter handler VA (`0` if unset).
+pub fn active_invalid_param_handler(state: CrtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tid = current_tid_u64()
+    state.tls_invalid_param_handlers.get_cloned(tid) ?? state.invalid_param_handler
+}
+
 pub fn crt_invalid_parameter_noinfo(
     state: CrtState,
 ) needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
-    let tid = current_tid_u64()
-    let handler = state.tls_invalid_param_handlers.get_cloned(tid) ?? state.invalid_param_handler
+    let handler = active_invalid_param_handler(state)
     if handler != 0 {
         let _ = (try x86_eh.GuestDispatch.call_guest4(handler, 0, 0, 0, 0)).is_ok()
     }
@@ -1083,13 +1088,12 @@ pub fn crt_mbstowcs_s(
     src: u64,
     max_count: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
-    if ret_val_va != 0 { let _ = guest_write_u64(ret_val_va, 0) }
     if (dst == 0 && dst_units != 0) || (dst != 0 && dst_units == 0) || src == 0 {
-        if dst != 0 && dst_units > 0 { let _ = guest_write_u16(dst, 0u16) }
         let _ = crt_set_errno(mut state, EINVAL)
         crt_invalid_parameter_noinfo(state)
         return EINVAL
     }
+    if ret_val_va != 0 { let _ = guest_write_u64(ret_val_va, 0) }
     let n = crt_strlen(src)
     let raw: Vec<u8> = Vec.with_capacity(n)
     for i in 0u64..n {

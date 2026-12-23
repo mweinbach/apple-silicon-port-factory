@@ -1047,3 +1047,22 @@ pub fn get_system_metrics(display: DisplayMetrics, index: i32) -> i32 {
         _ => 0
     }
 }
+
+/// Win32 `GetProcessUIContextInformation(hProcess, pProcessUIContextInformation)` (ordinal 2521).
+/// Reports `PROCESS_UICONTEXT_DESKTOP` (0) and `PROCESS_UIF_NONE` (0) (unaligned-safe).
+pub fn get_process_ui_context_information(
+    h_process: u64,
+    p_info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if p_info_va == 0 || !checked_va_span(p_info_va, 8u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if h_process != win32_abi_core.CURRENT_PROCESS_HANDLE {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let _ = guest_write_u32(p_info_va, 0u32)
+    let _ = guest_write_u32(p_info_va + 4, 0u32)
+    WIN32_TRUE
+}

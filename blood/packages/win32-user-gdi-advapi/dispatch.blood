@@ -25,10 +25,10 @@ pub const WIN64_STACK_ARG_BASE: u64 = 0x28
 pub const EXPORT_BASE_DEFAULT: u64 = 0x5735_0200_0000_0000
 
 /// Export counts per DLL and across the entire package.
-pub const USER32_EXPORT_COUNT: u64 = 11
-pub const GDI32_EXPORT_COUNT: u64 = 3
-pub const ADVAPI32_EXPORT_COUNT: u64 = 4
-pub const EXPORT_COUNT: u64 = 18
+pub const USER32_EXPORT_COUNT: u64 = 15
+pub const GDI32_EXPORT_COUNT: u64 = 5
+pub const ADVAPI32_EXPORT_COUNT: u64 = 8
+pub const EXPORT_COUNT: u64 = 28
 
 /// Dense zero-based export IDs (`0..18`).
 pub const EXPORT_REGISTER_CLASS_W: u32 = 0
@@ -51,6 +51,16 @@ pub const EXPORT_OPEN_PROCESS_TOKEN: u32 = 14
 pub const EXPORT_DUPLICATE_TOKEN: u32 = 15
 pub const EXPORT_GET_TOKEN_INFORMATION: u32 = 16
 pub const EXPORT_CHECK_TOKEN_MEMBERSHIP: u32 = 17
+pub const EXPORT_GET_PROCESS_UI_CONTEXT_INFO: u32 = 18
+pub const EXPORT_CREATE_ICON_FROM_RESOURCE_EX: u32 = 19
+pub const EXPORT_GET_ICON_INFO: u32 = 20
+pub const EXPORT_DESTROY_ICON: u32 = 21
+pub const EXPORT_GET_BITMAP_BITS: u32 = 22
+pub const EXPORT_DELETE_OBJECT: u32 = 23
+pub const EXPORT_IS_VALID_SID: u32 = 24
+pub const EXPORT_GET_LENGTH_SID: u32 = 25
+pub const EXPORT_ALLOCATE_AND_INIT_SID: u32 = 26
+pub const EXPORT_FREE_SID: u32 = 27
 
 /// Descriptor for one registered Win32 export.
 @derive(Eq, Show)
@@ -81,6 +91,16 @@ pub fn export_entry(id: u32) -> Option<ExportEntry> {
         EXPORT_DUPLICATE_TOKEN => .Some(ExportEntry { id, dll: DLL_ADVAPI32, symbol: "DuplicateToken" })
         EXPORT_GET_TOKEN_INFORMATION => .Some(ExportEntry { id, dll: DLL_ADVAPI32, symbol: "GetTokenInformation" })
         EXPORT_CHECK_TOKEN_MEMBERSHIP => .Some(ExportEntry { id, dll: DLL_ADVAPI32, symbol: "CheckTokenMembership" })
+        EXPORT_GET_PROCESS_UI_CONTEXT_INFO => .Some(ExportEntry { id, dll: DLL_USER32, symbol: "GetProcessUIContextInformation" })
+        EXPORT_CREATE_ICON_FROM_RESOURCE_EX => .Some(ExportEntry { id, dll: DLL_USER32, symbol: "CreateIconFromResourceEx" })
+        EXPORT_GET_ICON_INFO => .Some(ExportEntry { id, dll: DLL_USER32, symbol: "GetIconInfo" })
+        EXPORT_DESTROY_ICON => .Some(ExportEntry { id, dll: DLL_USER32, symbol: "DestroyIcon" })
+        EXPORT_GET_BITMAP_BITS => .Some(ExportEntry { id, dll: DLL_GDI32, symbol: "GetBitmapBits" })
+        EXPORT_DELETE_OBJECT => .Some(ExportEntry { id, dll: DLL_GDI32, symbol: "DeleteObject" })
+        EXPORT_IS_VALID_SID => .Some(ExportEntry { id, dll: DLL_ADVAPI32, symbol: "IsValidSid" })
+        EXPORT_GET_LENGTH_SID => .Some(ExportEntry { id, dll: DLL_ADVAPI32, symbol: "GetLengthSid" })
+        EXPORT_ALLOCATE_AND_INIT_SID => .Some(ExportEntry { id, dll: DLL_ADVAPI32, symbol: "AllocateAndInitializeSid" })
+        EXPORT_FREE_SID => .Some(ExportEntry { id, dll: DLL_ADVAPI32, symbol: "FreeSid" })
         _ => .None
     }
 }
@@ -332,6 +352,9 @@ pub fn dispatch_user32(
         "GetSystemMetrics" => {
             .Some(i32_to_rax(get_system_metrics(display, low_u32(args.rcx).cast_signed())))
         }
+        "GetProcessUIContextInformation" => {
+            .Some(i32_to_rax(get_process_ui_context_information(args.rcx, args.rdx)))
+        }
         _ => .None
     }
 }
@@ -343,7 +366,7 @@ pub fn dispatch_gdi32(
     display: DisplayMetrics,
     symbol: str,
     args: Win64Args,
-) -> Option<u64> {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
     match symbol {
         "CreateCompatibleDC" => {
             .Some(create_compatible_dc(mut state, args.rcx))
@@ -353,6 +376,12 @@ pub fn dispatch_gdi32(
         }
         "GetDeviceCaps" => {
             .Some(i32_to_rax(get_device_caps(state, display, args.rcx, low_u32(args.rdx).cast_signed())))
+        }
+        "GetBitmapBits" => {
+            .Some(i32_to_rax(get_bitmap_bits(state, args.rcx, args.arg_i32(1), args.r8)))
+        }
+        "DeleteObject" => {
+            .Some(i32_to_rax(delete_object(mut state, args.rcx)))
         }
         _ => .None
     }
@@ -390,6 +419,8 @@ pub fn dispatch_advapi32(
             let res = check_token_membership(state, args.rcx, args.rdx, args.r8)
             .Some(i32_to_rax(res))
         }
+        "IsValidSid" => .Some(i32_to_rax(is_valid_sid_guest(args.rcx)))
+        "GetLengthSid" => .Some(get_length_sid_guest(args.rcx).to_u64())
         _ => .None
     }
 }
@@ -400,6 +431,24 @@ pub fn dispatch_by_id(
     id: u32,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, GuestWndProc } {
+    if id == EXPORT_CREATE_ICON_FROM_RESOURCE_EX {
+        return .Some(create_icon_from_resource_ex(
+            mut state.gdi32,
+            args.rcx,
+            low_u32(args.rdx),
+            args.arg_i32(2),
+            low_u32(args.r9),
+            args.arg_i32(4),
+            args.arg_i32(5),
+            args.arg_u32(6),
+        ))
+    }
+    if id == EXPORT_GET_ICON_INFO {
+        return .Some(i32_to_rax(get_icon_info(mut state.gdi32, args.rcx, args.rdx)))
+    }
+    if id == EXPORT_DESTROY_ICON {
+        return .Some(i32_to_rax(destroy_icon(mut state.gdi32, args.rcx)))
+    }
     let .Some(entry) = export_entry(id) else { return .None }
     if entry.dll == DLL_USER32 {
         return dispatch_user32(mut state.user32, state.display, entry.symbol, args)

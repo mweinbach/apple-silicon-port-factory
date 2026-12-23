@@ -181,12 +181,20 @@ pub const EXP_LDR_REGISTER_DLL_NOTIFY: u32 = 80
 pub const EXP_LDR_UNREGISTER_DLL_NOTIFY: u32 = 81
 pub const EXP_NT_QUERY_INFO_PROCESS: u32 = 82
 pub const EXP_NT_QUERY_INFO_THREAD: u32 = 83
+pub const EXP_RTL_INIT_BITMAP: u32 = 84
+pub const EXP_RTL_FIND_CLEAR_BITS_AND_SET: u32 = 85
+pub const EXP_RTL_FIND_SET_BITS_AND_CLEAR: u32 = 86
+pub const EXP_RTL_NUMBER_OF_SET_BITS: u32 = 87
+pub const EXP_RTL_ALLOC_AND_INIT_SID: u32 = 88
+pub const EXP_RTL_FREE_SID: u32 = 89
+pub const EXP_APISET_QUERY_PRESENCE: u32 = 90
+pub const EXP_APISET_QUERY_PRESENCE_EX: u32 = 91
 
 /// Total number of implemented `ntdll.dll` exports registered by `register_exports`.
-pub const NTDLL_EXPORT_COUNT: u32 = 84
+pub const NTDLL_EXPORT_COUNT: u32 = 92
 
 /// Canonical ordered export names indexed by export ID (`0..NTDLL_EXPORT_COUNT`).
-pub const NTDLL_EXPORT_NAMES: [str; 84] = [
+pub const NTDLL_EXPORT_NAMES: [str; 92] = [
     "NtAllocateVirtualMemory",
     "NtFreeVirtualMemory",
     "NtProtectVirtualMemory",
@@ -271,6 +279,14 @@ pub const NTDLL_EXPORT_NAMES: [str; 84] = [
     "LdrUnregisterDllNotification",
     "NtQueryInformationProcess",
     "NtQueryInformationThread",
+    "RtlInitializeBitMap",
+    "RtlFindClearBitsAndSet",
+    "RtlFindSetBitsAndClear",
+    "RtlNumberOfSetBits",
+    "RtlAllocateAndInitializeSid",
+    "RtlFreeSid",
+    "ApiSetQueryApiSetPresence",
+    "ApiSetQueryApiSetPresenceEx",
 ]
 
 /// Look up the numeric export ID for an `ntdll.dll` symbol name.
@@ -559,6 +575,23 @@ pub fn dispatch_ntdll_by_id(
         EXP_NT_QUERY_INFO_THREAD => ret_st(nt_query_information_thread(
             state, args.arg(0), args.u32(1), args.arg(2), args.u32(3), args.arg(4),
         ))
+        EXP_RTL_INIT_BITMAP => {
+            rtl_initialize_bitmap(args.arg(0), args.arg(1), args.u32(2))
+            .Return(0)
+        }
+        EXP_RTL_FIND_CLEAR_BITS_AND_SET => .Return(rtl_find_clear_bits_and_set(args.arg(0), args.u32(1), args.u32(2)))
+        EXP_RTL_FIND_SET_BITS_AND_CLEAR => .Return(rtl_find_set_bits_and_clear(args.arg(0), args.u32(1), args.u32(2)))
+        EXP_RTL_NUMBER_OF_SET_BITS => .Return(rtl_number_of_set_bits(args.arg(0)))
+        EXP_RTL_ALLOC_AND_INIT_SID => {
+            let subs: [u32; 8] = [
+                args.u32(2), args.u32(3), args.u32(4), args.u32(5),
+                args.u32(6), args.u32(7), args.u32(8), args.u32(9),
+            ]
+            ret_st(rtl_allocate_and_initialize_sid(mut state, args.arg(0), (args.arg(1) & 0xFFu64).to_u8(), subs, args.arg(10)))
+        }
+        EXP_RTL_FREE_SID => .Return64(rtl_free_sid(mut state, args.arg(0)))
+        EXP_APISET_QUERY_PRESENCE => ret_st(api_set_query_presence(args.arg(0), args.arg(1)))
+        EXP_APISET_QUERY_PRESENCE_EX => ret_st(api_set_query_presence_ex(args.arg(0), args.arg(1), args.arg(2)))
         _ => .Unimplemented
     }
 }

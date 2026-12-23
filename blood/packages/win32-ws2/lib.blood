@@ -1132,6 +1132,31 @@ pub fn Ws2State.transmit_file(_st: Ws2State) -> i32 needs { port_guest_mem.Guest
     win32_abi_core.FALSE
 }
 
+/// `fwpuclnt.dll!WSASetSocketSecurity(Socket, SecuritySettings, SecuritySettingsLen,
+/// Overlapped, CompletionRoutine)` — validates socket and `SOCKET_SECURITY_SETTINGS`
+/// size (8 bytes), then returns `SOCKET_ERROR` with `WSAEOPNOTSUPP` (no IPsec provider).
+pub fn wsa_set_socket_security(
+    st: Ws2State,
+    sock: u64,
+    settings_va: u64,
+    settings_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if st.startup_count == 0u32 {
+        wsa_set_last_error(WSANOTINITIALISED)
+        return -1
+    }
+    if !st.sockets.contains(sock) {
+        wsa_set_last_error(WSAENOTSOCK)
+        return -1
+    }
+    if settings_va != 0u64 && settings_len < 8u32 {
+        wsa_set_last_error(10040u32)
+        return -1
+    }
+    wsa_set_last_error(WSAEOPNOTSUPP)
+    -1
+}
+
 /// Cancel and join all pending async ops, close all open sockets, and reset state.
 /// Safe to call more than once. Does not write to guest memory or signal slots.
 pub fn Ws2State.destroy(mut st: Ws2State) needs { Ws2Sys } {

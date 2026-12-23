@@ -1,0 +1,288 @@
+/// Clean-room MIT/Apache-2.0 `RTL_BITMAP`, `RtlAllocateAndInitializeSid` /
+/// `RtlFreeSid`, and Windows API-set presence query helpers for `win32_ntdll`.
+///
+/// All guest-memory reads and writes use unaligned-safe `port_guest_mem` helpers
+/// (`align 1`), so callers passing `map + 1` or unaligned `UNICODE_STRING` /
+/// `PSID *` pointers never trigger aligned-load UB or mutate adjacent guard bytes.
+namespace win32_ntdll
+
+// ---------------------------------------------------------------------------
+// `RTL_BITMAP` (x64: `SizeOfBitMap: u32` @ +0, pad @ +4, `Buffer: u64` @ +8)
+// ---------------------------------------------------------------------------
+
+pub const RTL_BITMAP_NOT_FOUND: u32 = 0xFFFF_FFFFu32
+
+priv fn read_bitmap_hdr(hdr_va: u64) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+    if hdr_va == 0u64 || hdr_va > std.u64.MAX - 16u64 {
+        return .None
+    }
+    let .Ok(size_bits) = (try port_guest_mem.rd_u32(hdr_va)) else { return .None }
+    let .Ok(buf_va) = (try port_guest_mem.rd_u64(hdr_va + 8u64)) else { return .None }
+    if size_bits > 0u32 && buf_va == 0u64 {
+        return .None
+    }
+    let byte_len = (size_bits.to_u64() + 7u64) / 8u64
+    if byte_len > 0u64 && buf_va > std.u64.MAX - byte_len {
+        return .None
+    }
+    .Some((size_bits, buf_va))
+}
+
+priv fn bitmap_get_bit(buf_va: u64, idx: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    let byte_off = (idx >> 3u32).to_u64()
+    let bit_mask = 1u8 << (idx & 7u32).to_u8()
+    let b = (try port_guest_mem.rd_u8(buf_va + byte_off)).ok() ?? 0u8
+    (b & bit_mask) != 0u8
+}
+
+priv fn bitmap_set_bit(buf_va: u64, idx: u32, val: bool) needs { port_guest_mem.GuestMemSys } {
+    let byte_off = (idx >> 3u32).to_u64()
+    let bit_mask = 1u8 << (idx & 7u32).to_u8()
+    let b = (try port_guest_mem.rd_u8(buf_va + byte_off)).ok() ?? 0u8
+    let next = if val { b | bit_mask } else { b & (bit_mask ^ 0xFFu8) }
+    let _ = (try port_guest_mem.wr_u8(buf_va + byte_off, next)).is_ok()
+}
+
+pub fn rtl_initialize_bitmap(
+    hdr_va: u64,
+    buf_va: u64,
+    size_of_bitmap: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    if hdr_va == 0u64 || hdr_va > std.u64.MAX - 16u64 {
+        return
+    }
+    let _ = (try port_guest_mem.wr_u32(hdr_va, size_of_bitmap)).is_ok()
+    let _ = (try port_guest_mem.wr_u64(hdr_va + 8u64, buf_va)).is_ok()
+}
+
+pub fn rtl_number_of_set_bits(hdr_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((size_bits, buf_va)) = read_bitmap_hdr(hdr_va) else { return 0u32 }
+    let count: u32 = 0u32
+    let full_bytes = (size_bits >> 3u32).to_u64()
+    for i in 0u64..full_bytes {
+        let b = (try port_guest_mem.rd_u8(buf_va + i)).ok() ?? 0u8
+        let v = b
+        while v != 0u8 {
+            v = v & (v - 1u8)
+            count += 1u32
+        }
+    }
+    let rem = size_bits & 7u32
+    if rem > 0u32 {
+        let mask = ((1u32 << rem) - 1u32).to_u8()
+        let v = ((try port_guest_mem.rd_u8(buf_va + full_bytes)).ok() ?? 0u8) & mask
+        while v != 0u8 {
+            v = v & (v - 1u8)
+            count += 1u32
+        }
+    }
+    count
+}
+
+@derive(Copy, Eq)
+priv enum BitTarget {
+    Clear
+    Set
+}
+
+priv fn find_and_flip_bits(
+    hdr_va: u64,
+    number_to_find: u32,
+    hint_index: u32,
+    target: BitTarget,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let target_is_set = target == .Set
+    let .Some((size_bits, buf_va)) = read_bitmap_hdr(hdr_va) else { return RTL_BITMAP_NOT_FOUND }
+    if number_to_find == 0u32 {
+        return if hint_index < size_bits { hint_index } else { 0u32 }
+    }
+    if number_to_find > size_bits {
+        return RTL_BITMAP_NOT_FOUND
+    }
+    let start_hint = if hint_index < size_bits { hint_index } else { 0u32 }
+    let found = RTL_BITMAP_NOT_FOUND
+    let max_start = size_bits - number_to_find
+    // Pass 1: [start_hint, max_start], Pass 2: [0, start_hint).
+    let pass: u32 = 0u32
+    while pass < 2u32 && found == RTL_BITMAP_NOT_FOUND {
+        let lo = if pass == 0u32 { start_hint } else { 0u32 }
+        let hi_incl = if pass == 0u32 {
+            max_start
+        } else if start_hint == 0u32 {
+            break
+        } else {
+            std.num.min(start_hint - 1u32, max_start)
+        }
+        let pos = lo
+        while pos <= hi_incl {
+            let run: u32 = 0u32
+            while run < number_to_find && bitmap_get_bit(buf_va, pos + run) == target_is_set {
+                run += 1u32
+            }
+            if run == number_to_find {
+                found = pos
+                break
+            }
+            pos += run + 1u32
+        }
+        pass += 1u32
+    }
+    if found == RTL_BITMAP_NOT_FOUND {
+        return RTL_BITMAP_NOT_FOUND
+    }
+    let new_val = !target_is_set
+    for k in 0u32..number_to_find {
+        bitmap_set_bit(buf_va, found + k, new_val)
+    }
+    found
+}
+
+pub fn rtl_find_clear_bits_and_set(
+    hdr_va: u64,
+    number_to_find: u32,
+    hint_index: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    find_and_flip_bits(hdr_va, number_to_find, hint_index, .Clear)
+}
+
+pub fn rtl_find_set_bits_and_clear(
+    hdr_va: u64,
+    number_to_find: u32,
+    hint_index: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    find_and_flip_bits(hdr_va, number_to_find, hint_index, .Set)
+}
+
+// ---------------------------------------------------------------------------
+// `RtlAllocateAndInitializeSid` / `RtlFreeSid`
+// ---------------------------------------------------------------------------
+
+pub fn rtl_allocate_and_initialize_sid(
+    mut state: NtdllState,
+    ident_auth_va: u64,
+    sub_count: u8,
+    subs: [u32; 8],
+    out_sid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ident_auth_va == 0u64 || out_sid_va == 0u64 || sub_count > 15u8
+        || ident_auth_va > std.u64.MAX - 6u64 || out_sid_va > std.u64.MAX - 8u64
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    let auth: [u8; 6] = [0u8; 6]
+    for i in 0u64..6u64 {
+        let .Ok(b) = (try port_guest_mem.rd_u8(ident_auth_va + i)) else { return STATUS_ACCESS_VIOLATION }
+        auth[i] = b
+    }
+    let n = sub_count.to_u64()
+    let sid_len = 8u64 + n * 4u64
+    let sid_va = rtl_allocate_heap(mut state, state.process_heap_handle(), 8u32, sid_len)
+    if sid_va == 0u64 {
+        return STATUS_NO_MEMORY
+    }
+    let _ = (try port_guest_mem.wr_u8(sid_va, 1u8)).is_ok()
+    let _ = (try port_guest_mem.wr_u8(sid_va + 1u64, sub_count)).is_ok()
+    for i in 0u64..6u64 {
+        let _ = (try port_guest_mem.wr_u8(sid_va + 2u64 + i, auth[i])).is_ok()
+    }
+    let copy_n = std.num.min(n, 8u64)
+    for i in 0u64..copy_n {
+        let _ = (try port_guest_mem.wr_u32(sid_va + 8u64 + i * 4u64, subs[i])).is_ok()
+    }
+    let _ = (try port_guest_mem.wr_u64(out_sid_va, sid_va)).is_ok()
+    STATUS_SUCCESS
+}
+
+pub fn rtl_free_sid(mut state: NtdllState, sid_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if sid_va != 0u64 {
+        let _ = rtl_free_heap(mut state, state.process_heap_handle(), 0u32, sid_va)
+    }
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// `ApiSetQueryApiSetPresence` / `ApiSetQueryApiSetPresenceEx`
+// ---------------------------------------------------------------------------
+
+priv fn read_unicode_string_ascii_lower(us_va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if us_va == 0u64 || us_va > std.u64.MAX - 16u64 {
+        return .None
+    }
+    let .Ok(byte_len) = (try port_guest_mem.rd_u16(us_va)) else { return .None }
+    let .Ok(buf_va) = (try port_guest_mem.rd_u64(us_va + 8u64)) else { return .None }
+    if byte_len == 0u16 || (byte_len & 1u16) != 0u16 || buf_va == 0u64 || byte_len > 1024u16 {
+        return .None
+    }
+    let units = (byte_len / 2u16).to_u64()
+    if buf_va > std.u64.MAX - byte_len.to_u64() {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(units)
+    for i in 0u64..units {
+        let .Ok(cu) = (try port_guest_mem.rd_u16(buf_va + i * 2u64)) else { return .None }
+        if cu > 0x7Fu16 {
+            return .None
+        }
+        let b = cu.to_u8()
+        out.push(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    (try std.text.from_utf8(out)).ok()
+}
+
+/// Exact API-set lookup returning `(is_known, is_present)`.
+pub fn api_set_lookup_exact(lower_name: str) -> (bool, bool) {
+    if lower_name.ends_with(".dll") {
+        return (false, false)
+    }
+    if !lower_name.starts_with("api-") && !lower_name.starts_with("ext-") {
+        return (false, false)
+    }
+    let entries = port_manifest.api_sets.entries()
+    for i in 0u64..entries.len() {
+        let (contract, host) = entries[i]
+        if contract == lower_name {
+            return (true, !host.is_empty())
+        }
+    }
+    (false, false)
+}
+
+/// `ApiSetQueryApiSetPresence(Namespace, Present)` — legacy query allowing `.dll`
+/// suffix and ignoring the final numeric revision.
+pub fn api_set_query_presence(
+    name_va: u64,
+    present_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0u64 || present_va == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(lower) = read_unicode_string_ascii_lower(name_va) else {
+        let _ = (try port_guest_mem.wr_u8(present_va, 0u8)).is_ok()
+        return STATUS_SUCCESS
+    }
+    let present = port_manifest.api_sets.host_for_normalized(lower).is_some()
+    let _ = (try port_guest_mem.wr_u8(present_va, if present { 1u8 } else { 0u8 })).is_ok()
+    STATUS_SUCCESS
+}
+
+/// `ApiSetQueryApiSetPresenceEx(Namespace, IsInSchema, Present)` — strict query
+/// rejecting `.dll` suffixes with `STATUS_INVALID_PARAMETER` without touching outputs.
+pub fn api_set_query_presence_ex(
+    name_va: u64,
+    is_known_va: u64,
+    present_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0u64 || is_known_va == 0u64 || present_va == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(lower) = read_unicode_string_ascii_lower(name_va) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    if lower.ends_with(".dll") {
+        return STATUS_INVALID_PARAMETER
+    }
+    let (known, present) = api_set_lookup_exact(lower)
+    let _ = (try port_guest_mem.wr_u8(is_known_va, if known { 1u8 } else { 0u8 })).is_ok()
+    let _ = (try port_guest_mem.wr_u8(present_va, if present { 1u8 } else { 0u8 })).is_ok()
+    STATUS_SUCCESS
+}

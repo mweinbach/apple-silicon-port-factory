@@ -425,12 +425,13 @@ pub const EXP_NEARBYINTF: u32 = 377
 pub const EXP_SCALBN: u32 = 378
 pub const EXP_NAN: u32 = 379
 pub const EXP_WTOF: u32 = 380
+pub const EXP_INVPARAM: u32 = 381
 
 /// Number of unique canonical CRT export symbols (`0..CRT_SYMBOL_COUNT`).
-pub const CRT_SYMBOL_COUNT: u32 = 381
+pub const CRT_SYMBOL_COUNT: u32 = 382
 
 /// Ordered catalog of unique CRT exports indexed by export ID.
-pub const CRT_EXPORTS: [CrtExportSpec; 381] = [
+pub const CRT_EXPORTS: [CrtExportSpec; 382] = [
     // Heap
     CrtExportSpec { name: "malloc", dll_mask: DLL_UCRT_MSVCRT },
     CrtExportSpec { name: "calloc", dll_mask: DLL_UCRT_MSVCRT },
@@ -819,6 +820,7 @@ pub const CRT_EXPORTS: [CrtExportSpec; 381] = [
     CrtExportSpec { name: "scalbn", dll_mask: DLL_MASK_UCRTBASE },
     CrtExportSpec { name: "nan", dll_mask: DLL_MASK_UCRTBASE },
     CrtExportSpec { name: "_wtof", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_invalid_parameter", dll_mask: DLL_UCRT_MSVCRT },
 ]
 
 /// Look up the numeric export ID for a CRT symbol name.
@@ -949,7 +951,11 @@ pub fn dispatch_crt_by_id(
         EXP_ALIGNED_REALLOC => .Return64(crt_aligned_realloc(mut state, args.rcx, args.rdx, args.r8))
         // Memory & strings
         EXP_MEMCPY => .Return64(crt_memcpy(args.rcx, args.rdx, args.r8))
-        EXP_MEMCPY_S => ret_i32(crt_memcpy_s(mut state, args.rcx, args.rdx, args.r8, args.r9))
+        EXP_MEMCPY_S => {
+            let r = crt_memcpy_s(mut state, args.rcx, args.rdx, args.r8, args.r9)
+            if r != 0 { crt_invalid_parameter_noinfo(state) }
+            ret_i32(r)
+        }
         EXP_MEMMOVE => .Return64(crt_memmove(args.rcx, args.rdx, args.r8))
         EXP_MEMMOVE_S => ret_i32(crt_memmove_s(mut state, args.rcx, args.rdx, args.r8, args.r9))
         EXP_MEMSET => .Return64(crt_memset(args.rcx, args.i32(1), args.r8))
@@ -1171,6 +1177,13 @@ pub fn dispatch_crt_by_id(
         EXP_SEH_FILTER_DLL | EXP_SEH_FILTER_EXE => .Return(0)
         EXP_INVPARAM_NOINFO => {
             crt_invalid_parameter_noinfo(state)
+            .Return(0)
+        }
+        EXP_INVPARAM => {
+            let h = active_invalid_param_handler(state)
+            if h != 0 {
+                let _ = (try x86_eh.GuestDispatch.call_guest4(h, args.rcx, args.rdx, args.r8, args.r9)).is_ok()
+            }
             .Return(0)
         }
         EXP_INVPARAM_NOINFO_NORETURN => crt_invalid_parameter_noinfo_noreturn(mut state)

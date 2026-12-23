@@ -384,3 +384,54 @@ pub fn var_i4_from_r8(
     }
     S_OK
 }
+
+/// `VarI8FromI1(cIn, pi64Out)` — sign-extends the low 8 bits of `c_raw` (ignoring
+/// non-canonical upper register bits per Win64 ABI).
+pub fn var_i8_from_i1(c_raw: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 || !is_valid_guest_span(out_va, 8) { return E_INVALIDARG }
+    let b = c_raw & 0xFFu64
+    let v: i64 = if b >= 0x80u64 { b.to_i64() - 256i64 } else { b.to_i64() }
+    if !guest_wr_u64(out_va, v.cast_unsigned()) { return E_INVALIDARG }
+    S_OK
+}
+
+/// `VarI8FromUI2(uiIn, pi64Out)` — zero-extends the low 16 bits of `w_raw`.
+pub fn var_i8_from_ui2(w_raw: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 || !is_valid_guest_span(out_va, 8) { return E_INVALIDARG }
+    if !guest_wr_u64(out_va, w_raw & 0xFFFFu64) { return E_INVALIDARG }
+    S_OK
+}
+
+/// `VarR8Round(dblIn, cDecimals, pdblOut)` — banker's rounding to `cDecimals` places.
+pub fn var_r8_round(dbl_in: f64, decimals: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 || !is_valid_guest_span(out_va, 8) || decimals < 0 { return E_INVALIDARG }
+    if dbl_in.is_nan() || !std.f64.is_finite(dbl_in) {
+        if !guest_wr_u64(out_va, std.f64.to_bits(dbl_in)) { return E_INVALIDARG }
+        return S_OK
+    }
+    let res = if decimals == 0 {
+        std.f64.round_ties_even(dbl_in)
+    } else if decimals > 300 {
+        dbl_in
+    } else {
+        let scale: f64 = 1.0f64
+        for _ in 0i32..decimals { scale = scale * 10.0f64 }
+        if !std.f64.is_finite(scale) || scale == 0.0f64 {
+            dbl_in
+        } else {
+            let scaled = dbl_in * scale
+            if !std.f64.is_finite(scaled) { dbl_in } else { std.f64.round_ties_even(scaled) / scale }
+        }
+    }
+    if !guest_wr_u64(out_va, std.f64.to_bits(res)) { return E_INVALIDARG }
+    S_OK
+}
+
+/// `VarUI1FromI4(lIn, pbOut)` — narrows `i32` to `u8`, returning `DISP_E_OVERFLOW`
+/// without writing `*pbOut` when outside `0..=255`.
+pub fn var_ui1_from_i4(l_in: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 || !is_valid_guest_span(out_va, 1) { return E_INVALIDARG }
+    if l_in < 0 || l_in > 255 { return DISP_E_OVERFLOW }
+    if !guest_wr_u8(out_va, l_in.to_u8()) { return E_INVALIDARG }
+    S_OK
+}

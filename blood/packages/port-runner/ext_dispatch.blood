@@ -527,6 +527,91 @@ priv fn finish_xmm_result(
     .Continue { rax }
 }
 
+priv fn take_shell_misc_mt(
+    h: RunnerHandle,
+) -> Option<win32_shell_misc.ShellMiscState> {
+    let spins: u32 = 0u32
+    loop {
+        match take_lazy(h.ext.shell_misc) {
+            .Ready(s) => return .Some(move s)
+            .Init => return .Some(win32_shell_misc.ShellMiscState.default_state())
+            .Busy => {
+                if spins > 50_000u32 || is_process_exiting(h) { return .None }
+                spins += 1u32
+                sleep_brief_ns(100_000u64)
+            }
+        }
+    }
+}
+
+priv fn shell_misc_install_inherited_tref(
+    h: RunnerHandle,
+    tref: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if take_shell_misc_mt(h) is .Some(st) {
+        win32_shell_misc.install_inherited_thread_ref_for_current(mut st, tref)
+        put_lazy(h.ext.shell_misc, move st)
+    }
+}
+
+priv fn shell_misc_release_com_refs(
+    h: RunnerHandle,
+    tref: u64,
+    pref: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    if take_shell_misc_mt(h) is .Some(st) {
+        provide { RunnerShellGuestCallHook(share_runner_handle(h)) } {
+            win32_shell_misc.release_shell_com_ref(mut st, pref)
+            win32_shell_misc.release_shell_com_ref(mut st, tref)
+        }
+        put_lazy(h.ext.shell_misc, move st)
+    }
+}
+
+priv fn shell_misc_cleanup_worker_refs(
+    h: RunnerHandle,
+    pref: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    if take_shell_misc_mt(h) is .Some(st) {
+        provide { RunnerShellGuestCallHook(share_runner_handle(h)) } {
+            let _ = win32_shell_misc.sh_release_thread_ref(mut st)
+            win32_shell_misc.release_shell_com_ref(mut st, pref)
+        }
+        put_lazy(h.ext.shell_misc, move st)
+    }
+}
+
+priv layer RunnerShellHostHook(
+    move h: RunnerHandle,
+): win32_shell_misc.ShellHostHook needs { port_guest_mem.GuestMemSys } {
+    defer close_runner_handle(move h)
+
+    fn spawn_shell_thread(
+        _thread_proc: u64,
+        _param: u64,
+        _flags: u32,
+        _sync_callback: u64,
+        _inherited_thread_ref: u64,
+        _inherited_process_ref: u64,
+    ) -> Option<u64> {
+        .None
+    }
+
+    fn mirror_icon(hicon: u64) -> Option<u64> {
+        let .Some(uga) = take_slot_mt(h, SLOT_UGA, h.uga) else { return .None }
+        let out = win32_user_gdi_advapi.mirror_icon_handle(mut uga.gdi32, hicon)
+        put_slot_mt(h, SLOT_UGA, h.uga, move uga)
+        out
+    }
+
+    fn destroy_icon(hicon: u64) {
+        if take_slot_mt(h, SLOT_UGA, h.uga) is .Some(uga) {
+            let _ = win32_user_gdi_advapi.destroy_icon(mut uga.gdi32, hicon)
+            put_slot_mt(h, SLOT_UGA, h.uga, move uga)
+        }
+    }
+}
+
 priv fn dispatch_ext_target(
     h: RunnerHandle,
     target: DispatchTarget,
@@ -544,17 +629,70 @@ priv fn dispatch_ext_target(
 
     match target {
         .ShellMisc(va) => {
-            let st = match take_lazy(h.ext.shell_misc) {
-                .Ready(s) => move s
-                .Init => win32_shell_misc.ShellMiscState.default_state()
-                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-shell-misc" })
+            if va == win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_IUNKNOWN_ATOMIC_RELEASE.to_u64() * BAND_STRIDE {
+                if rcx != 0u64 && rcx <= std.u64.MAX - 8u64 {
+                    if (try port_guest_mem.rd_u64(rcx)) is .Ok(old) {
+                        let _ = (try port_guest_mem.wr_u64(rcx, 0u64)).is_ok()
+                        if old != 0u64 && old <= std.u64.MAX - 8u64 {
+                            if (try port_guest_mem.rd_u64(old)) is .Ok(vtbl) && vtbl != 0u64 && vtbl <= std.u64.MAX - 24u64 {
+                                if (try port_guest_mem.rd_u64(vtbl + 16u64)) is .Ok(rel_fn) && rel_fn != 0u64 {
+                                    let _ = invoke_guest_callback(h, rel_fn, old, 0u64, 0u64, 0u64).is_ok()
+                                }
+                            }
+                        }
+                    }
+                }
+                return .Continue { rax: 0u64 }
+            }
+            if va == win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_SH_CREATE_THREAD_WITH_HANDLE.to_u64() * BAND_STRIDE {
+                let p_handle_va = x86_exec.read_win64_arg(cpu, 4u64) ?? 0u64
+                if p_handle_va != 0u64 {
+                    let _ = (try port_guest_mem.wr_u64(p_handle_va, 0u64)).is_ok()
+                }
+                if rcx == 0u64 {
+                    win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+                    return .Continue { rax: 0u64 }
+                }
+                let .Some(st) = take_shell_misc_mt(h) else {
+                    return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-shell-misc" })
+                }
+                let (tref, pref) = provide { RunnerShellGuestCallHook(share_runner_handle(h)) } {
+                    win32_shell_misc.prepare_shell_thread_refs(mut st, (r8 & 0xFFFF_FFFFu64).to_u32())
+                }
+                put_lazy(h.ext.shell_misc, move st)
+                match spawn_shell_guest_thread(h, rcx, rdx, r9, tref, pref) {
+                    .Started(th) => {
+                        if p_handle_va != 0u64 {
+                            let _ = (try port_guest_mem.wr_u64(p_handle_va, th)).is_ok()
+                        } else {
+                            let _ = close_thread_handle(h, th)
+                        }
+                        return .Continue { rax: 1u64 }
+                    }
+                    .NotDispatched => {
+                        shell_misc_release_com_refs(h, tref, pref)
+                        if p_handle_va != 0u64 {
+                            let _ = (try port_guest_mem.wr_u64(p_handle_va, 0u64)).is_ok()
+                        }
+                        return .Continue { rax: 0u64 }
+                    }
+                    .SyncFailed => {
+                        if p_handle_va != 0u64 {
+                            let _ = (try port_guest_mem.wr_u64(p_handle_va, 0u64)).is_ok()
+                        }
+                        return .Continue { rax: 0u64 }
+                    }
+                }
+            }
+            let .Some(st) = take_shell_misc_mt(h) else {
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-shell-misc" })
             }
             let args = win32_shell_misc.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
             let res = provide {
                 RunnerShellProcessQueryHook(share_runner_handle(h)),
                 RunnerShellSubclassCallback(share_runner_handle(h)),
                 RunnerShellGuestCallHook(share_runner_handle(h)),
-                win32_shell_misc.ShellHostHook.Unavailable,
+                RunnerShellHostHook(share_runner_handle(h)),
             } {
                 win32_shell_misc.dispatch_shell_misc(mut st, va, args)
             }

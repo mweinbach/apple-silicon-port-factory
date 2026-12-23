@@ -23,8 +23,8 @@ pub const DLL_DDRAW: str = "ddraw.dll"
 /// Byte offset from `rsp` to the 5th Win64 argument (`k = 0`) on `HostCall`.
 pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
 
-/// Exact `gdiplus.dll` export names (190, indices `0..190`).
-pub const GDIPLUS_EXPORT_NAMES: [str; 190] = [
+/// Exact `gdiplus.dll` export names (197, indices `0..197`).
+pub const GDIPLUS_EXPORT_NAMES: [str; 197] = [
     // Lifecycle (0..6)
     "GdiplusStartup"
     "GdiplusShutdown"
@@ -225,6 +225,13 @@ pub const GDIPLUS_EXPORT_NAMES: [str; 190] = [
     "GdipGetFamily"
     "GdipMeasureString"
     "GdipDrawString"
+    "GdipSetPenUnit"
+    "GdipCreateAdjustableArrowCap"
+    "GdipSetCustomLineCapStrokeCaps"
+    "GdipGetCustomLineCapStrokeCaps"
+    "GdipDeleteCustomLineCap"
+    "GdipGetEncoderParameterListSize"
+    "GdipGetEncoderParameterList"
 ]
 
 /// Exact `dcomp.dll` export names (8, indices `190..198`).
@@ -465,10 +472,24 @@ pub fn GdiplusState.is_gdiplus_va(st: GdiplusState, va: u64) -> bool {
     is_gdiplus_va_at(va, st.dispatch_base)
 }
 
+/// Canonical PE32+ ordinals for `gdiplus.dll` exports resolved by ordinal.
+pub fn gdiplus_ordinal_for_index(idx: u64) -> Option<u16> {
+    match idx {
+        190u64 => .Some(560u16) // GdipSetPenUnit
+        193u64 => .Some(241u16) // GdipGetCustomLineCapStrokeCaps
+        196u64 => .Some(249u16) // GdipGetEncoderParameterList
+        _ => .None
+    }
+}
+
 priv fn register_all_unchecked(mut reg: win32_abi_core.DllRegistry, base: u64, stride: u64) {
     let idx: u64 = 0
     for i in 0u64..GDIPLUS_EXPORT_COUNT {
-        reg.register_export(DLL_GDIPLUS, .Name(GDIPLUS_EXPORT_NAMES[i].clone()), .FnPtr(base + idx * stride))
+        let va = base + idx * stride
+        reg.register_export(DLL_GDIPLUS, .Name(GDIPLUS_EXPORT_NAMES[i].clone()), .FnPtr(va))
+        if gdiplus_ordinal_for_index(i) is .Some(ord) {
+            reg.register_export(DLL_GDIPLUS, .Ordinal(ord), .FnPtr(va))
+        }
         idx += 1
     }
     for i in 0u64..DCOMP_EXPORT_COUNT {
@@ -796,6 +817,13 @@ priv fn dispatch_gdiplus_idx(
             st, args.rcx, args.rdx, low_i32(args.r8), args.r9,
             args.arg(4), args.arg(5), args.arg(6),
         ))
+        190 => ret_gp(gdip_set_pen_unit(mut st, args.rcx, low_u32(args.rdx)))
+        191 => ret_gp(gdip_create_adjustable_arrow_cap(mut st, args.f32_arg(0), args.f32_arg(1), low_i32(args.r8), args.r9))
+        192 => ret_gp(gdip_set_custom_line_cap_stroke_caps(mut st, args.rcx, low_u32(args.rdx), low_u32(args.r8)))
+        193 => ret_gp(gdip_get_custom_line_cap_stroke_caps(mut st, args.rcx, args.rdx, args.r8))
+        194 => ret_gp(gdip_delete_custom_line_cap(mut st, args.rcx))
+        195 => ret_gp(gdip_get_encoder_parameter_list_size(st, args.rcx, args.rdx, args.r8))
+        196 => ret_gp(gdip_get_encoder_parameter_list(st, args.rcx, args.rdx, low_u32(args.r8), args.r9))
         _ => ret_gp(GP_NOT_IMPLEMENTED)
     }
 }

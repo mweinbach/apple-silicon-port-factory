@@ -349,6 +349,27 @@ priv fn runner_burst_trampoline(pkt: u64) needs { port_guest_mem.GuestMemSys } {
             out_c = 0u64
             break
         }
+        // Dispatch directly when execution enters on a hooked VA (e.g. a
+        // host-initiated COM vtable callback via `invoke_guest_callback` or
+        // direct fallthrough) without fetching the synthetic dispatch address.
+        if is_hook_target_raw(cur_rip, hook_ptr, hook_len) {
+            let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+            if rsp == 0u64 {
+                out_tag = STOP_MEM_FAULT
+                out_a = 0u64
+                out_c = cur_rip
+                break
+            }
+            let ret_addr = port_guest_mem.GuestMemSys.rd_u64(rsp)
+            cpu.write_gpr(.RSP, rsp + 8u64)
+            cpu.rip = ret_addr
+            steps += 1u64
+            out_tag = STOP_HOST_CALL
+            out_a = cur_rip
+            out_b = ret_addr
+            out_c = 0u64
+            break
+        }
         let have = fetch_insn_bytes(cur_rip, mut buf, page_sz, false)
         if have == 0u64 {
             out_tag = STOP_MEM_FAULT
@@ -1298,7 +1319,10 @@ priv layer RunnerGuestDispatch(
         if target_va == 0u64 {
             fail .NullAddress
         }
-        match invoke_guest_callback(h, target_va, rcx, rdx, r8, r9) {
+        // Pass a zero 5th stack slot so 5-arg callbacks (e.g. UCRT invalid-parameter
+        // handlers invoked from `_invalid_parameter_noinfo`) see `reserved == 0`.
+        let a: [u64; 5] = [rcx, rdx, r8, r9, 0u64]
+        match invoke_guest_callback_args(h, target_va, a) {
             .Ok(v) => v
             .Err(code) => fail .GuestDispatchFailed { code }
         }
@@ -2310,6 +2334,20 @@ priv fn dispatch_crt_call(
     x86_eh.GuestDispatch,
 } {
     // Stateless CRT routines that invoke guest callbacks or may run inside `qsort`/`atexit`.
+    if id == win32_crt.EXP_INVPARAM {
+        let handler: u64 = if take_slot_mt(h, SLOT_CRT, h.crt) is .Some(crt) {
+            let fn_va = win32_crt.active_invalid_param_handler(crt)
+            put_slot_mt(h, SLOT_CRT, h.crt, move crt)
+            fn_va
+        } else {
+            0u64
+        }
+        if handler != 0u64 {
+            let a: [u64; 5] = [args.rcx, args.rdx, args.r8, args.r9, args.arg(4u64)]
+            let _ = invoke_guest_callback_args(h, handler, a).is_ok()
+        }
+        return .Continue { rax: 0u64 }
+    }
     if id == win32_crt.EXP_INITTERM {
         win32_crt.crt_initterm(args.rcx, args.rdx)
         let ps = meta_get_pending(h)
@@ -2512,6 +2550,33 @@ priv fn dispatch_uga_call(
     // under the lock, then releasing the lock before invoking `GuestWndProc.call`
     // so a guest `WndProc` can freely re-enter `user32` (e.g. `DefWindowProcW`,
     // `PostMessageW`, `GetSystemMetrics`).
+    if id == win32_user_gdi_advapi.EXPORT_ALLOCATE_AND_INIT_SID {
+        let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
+            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant ntdll" })
+        }
+        let u_args = win32_user_gdi_advapi.Win64Args.from_regs(rcx, rdx, r8, r9, rsp - 8u64)
+        let subs: [u32; 8] = [
+            u_args.arg_u32(2), u_args.arg_u32(3), u_args.arg_u32(4), u_args.arg_u32(5),
+            u_args.arg_u32(6), u_args.arg_u32(7), u_args.arg_u32(8), u_args.arg_u32(9),
+        ]
+        let st = win32_ntdll.rtl_allocate_and_initialize_sid(
+            mut nt, rcx, (rdx & 0xFFu64).to_u8(), subs, u_args.arg_u64(10),
+        )
+        put_slot_mt(h, SLOT_NT, h.nt, move nt)
+        if st < 0 {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+            return .Continue { rax: 0u64 }
+        }
+        return .Continue { rax: 1u64 }
+    }
+    if id == win32_user_gdi_advapi.EXPORT_FREE_SID {
+        let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
+            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant ntdll" })
+        }
+        let _ = win32_ntdll.rtl_free_sid(mut nt, rcx)
+        put_slot_mt(h, SLOT_NT, h.nt, move nt)
+        return .Continue { rax: 0u64 }
+    }
     if id == win32_user_gdi_advapi.EXPORT_DISPATCH_MESSAGE_W {
         let msg_va = rcx
         if !win32_user_gdi_advapi.checked_va_span(msg_va, 48u64) {
@@ -2694,6 +2759,14 @@ priv fn dispatch_host_call(
             let rax = win32_ws2.dispatch_ws2(mut ws, exp, wargs)
             put_slot_mt(h, SLOT_WS2, h.ws2, move ws)
             .Continue { rax }
+        }
+        .FwpSetSocketSecurity => {
+            let .Some(ws) = take_slot_mt(h, SLOT_WS2, h.ws2) else {
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant ws2_32" })
+            }
+            let rc = win32_ws2.wsa_set_socket_security(ws, rcx, rdx, (r8 & 0xFFFF_FFFFu64).to_u32())
+            put_slot_mt(h, SLOT_WS2, h.ws2, move ws)
+            .Continue { rax: rc.cast_unsigned().to_u64() }
         }
         .Registry(exp) => {
             let r_args = win32_registry.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
@@ -3967,10 +4040,13 @@ pub fn run_config(
                 RunnerChainHooks(handle.share()),
             } {
                 if jit_enabled {
-                    let jit_state = x86_jit_exec.JitExecState.new()
+                    let jit_state = x86_jit_exec.JitExecState.new_tuned(32u32, 16384u32)
+                    let jit_obs = jit_state.share()
+                    defer jit_obs.destroy()
                     provide { x86_jit_exec.JitRunnerLive(move jit_state) } {
                         match (try x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)) {
                             .Ok(eng) => {
+                                eng.cache = x86_exec.DecodeCache.with_capacity(65536u64)
                                 eng.set_teb(teb_va)
                                 eng.set_tso(true)
                                 for va in all_dispatch_vas() {
@@ -3979,7 +4055,14 @@ pub fn run_config(
                                 sync_jit_hooks(handle, mut eng)
                                 put_slot(handle.jit_engine, move eng)
                                 defer destroy_jit_engine(handle)
-                                execute_mapped_guest(handle, teb_va, stack_base, entry_va)
+                                let run_res = execute_mapped_guest(handle, teb_va, stack_base, entry_va)
+                                if verbose {
+                                    let jt = jit_obs.totals()
+                                    let jc = jit_obs.cache_stats()
+                                    let je = jit_obs.ext_stats()
+                                    emit_stderr_line("jit stats: jit_insns=${jt.jit_insns} interp_insns=${jt.interp_insns} blocks=${jt.blocks_entered} bailouts=${jt.bailouts} cached=${jc.entries} hits=${jc.hits} misses=${jc.misses} links=${jc.links_patched} ext=${je.ext_blocks_compiled} ic_upd=${je.ic_updates} ic_miss=${je.ic_misses}")
+                                }
+                                run_res
                             }
                             .Err(e) => {
                                 let msg = e.to_string()

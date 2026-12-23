@@ -643,3 +643,78 @@ pub fn str_str_iw(psz_first: u64, psz_srch: u64) -> u64 needs { port_guest_mem.G
     }
     0
 }
+
+priv const SHLWAPI_MAX_PATH: u64 = 260u64
+
+pub fn path_build_root_w(sz_root: u64, i_drive: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if sz_root == 0 { return 0 }
+    if i_drive < 0 || i_drive > 25 {
+        let _ = guest_wr_u16(sz_root, 0u16)
+        return sz_root
+    }
+    let ch = (65u32 + i_drive.cast_unsigned()).to_u16()
+    let _ = guest_wr_u16(sz_root, ch)
+    let _ = guest_wr_u16(sz_root + 2, 58u16)
+    let _ = guest_wr_u16(sz_root + 4, 92u16)
+    let _ = guest_wr_u16(sz_root + 6, 0u16)
+    sz_root
+}
+
+pub fn path_get_drive_number_w(psz: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if psz == 0 { return -1 }
+    let .Some(c0) = guest_rd_u16(psz) else { return -1 }
+    let .Some(c1) = guest_rd_u16(psz + 2) else { return -1 }
+    if c1 != 58u16 { return -1 }
+    if c0 >= 65u16 && c0 <= 90u16 { return (c0 - 65u16).to_i32() }
+    if c0 >= 97u16 && c0 <= 122u16 { return (c0 - 97u16).to_i32() }
+    -1
+}
+
+priv fn find_ext_offset_w(units: [u16]) -> Option<u64> {
+    let n = units.len()
+    let dot: Option<u64> = .None
+    for i in 0u64..n {
+        let c = units[i]
+        if c == 92u16 || c == 47u16 || c == 58u16 {
+            dot = .None
+        } else if c == 46u16 {
+            dot = .Some(i)
+        }
+    }
+    dot
+}
+
+priv fn write_wstr_units(dst: u64, units: [u16]) -> bool needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..units.len() {
+        if !guest_wr_u16(dst + i * 2, units[i]) { return false }
+    }
+    guest_wr_u16(dst + units.len() * 2, 0u16)
+}
+
+pub fn path_add_extension_w(psz: u64, psz_ext: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if psz == 0 { return 0 }
+    let .Some(base) = guest_read_wstr_units(psz, SHLWAPI_MAX_PATH) else { return 0 }
+    if find_ext_offset_w(base.view_of()).is_some() { return 0 }
+    let ext: Vec<u16> = if psz_ext == 0 {
+        [46u16, 101u16, 120u16, 101u16]
+    } else {
+        let .Some(e) = guest_read_wstr_units(psz_ext, SHLWAPI_MAX_PATH) else { return 0 }
+        move e
+    }
+    if base.len() + ext.len() >= SHLWAPI_MAX_PATH { return 0 }
+    let out: Vec<u16> = move base
+    for c in ext { out.push(c) }
+    if write_wstr_units(psz, out.view_of()) { 1 } else { 0 }
+}
+
+pub fn path_rename_extension_w(psz: u64, psz_ext: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if psz == 0 || psz_ext == 0 { return 0 }
+    let .Some(base) = guest_read_wstr_units(psz, SHLWAPI_MAX_PATH) else { return 0 }
+    let .Some(ext) = guest_read_wstr_units(psz_ext, SHLWAPI_MAX_PATH) else { return 0 }
+    let cut = find_ext_offset_w(base.view_of()) ?? base.len()
+    if cut + ext.len() >= SHLWAPI_MAX_PATH { return 0 }
+    let out: Vec<u16> = Vec.with_capacity(cut + ext.len())
+    for i in 0u64..cut { out.push(base[i]) }
+    for c in ext { out.push(c) }
+    if write_wstr_units(psz, out.view_of()) { 1 } else { 0 }
+}

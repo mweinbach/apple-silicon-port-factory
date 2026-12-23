@@ -52,15 +52,37 @@ pub struct MemoryDc {
     pub source_hdc: u64
 }
 
-/// Owned `gdi32` state tracking live compatible memory device contexts.
+/// Owned in-memory DIB bitmap backing `HBITMAP` (top-down row order).
+pub struct BitmapObj {
+    pub width: u32
+    pub height: u32
+    pub bpp: u16
+    /// Row-packed pixel bytes with 2-byte-aligned rows (`((width * bpp + 15) / 16) * 2`).
+    pub bits: Vec<u8>
+}
+
+/// Owned in-memory icon backing `HICON` (holds independent XOR color and 1bpp AND mask bitmaps).
+pub struct IconObj {
+    pub is_icon: bool
+    pub x_hotspot: u32
+    pub y_hotspot: u32
+    pub color: BitmapObj
+    pub mask: BitmapObj
+}
+
+/// Owned `gdi32` state tracking live compatible memory device contexts, bitmaps, and icons.
 pub struct Gdi32State {
     priv dcs: win32_rt_base.HandleTable<MemoryDc>
+    priv bitmaps: win32_rt_base.HandleTable<BitmapObj>
+    priv icons: win32_rt_base.HandleTable<IconObj>
 }
 
 /// Create an empty `Gdi32State`.
 pub fn Gdi32State.new() -> Gdi32State {
     Gdi32State {
         dcs: win32_rt_base.HandleTable.new()
+        bitmaps: win32_rt_base.HandleTable.new()
+        icons: win32_rt_base.HandleTable.new()
     }
 }
 
@@ -139,4 +161,247 @@ pub fn get_device_caps(state: Gdi32State, display: DisplayMetrics, hdc: u64, ind
         VREFRESH => clamp_u32_to_i32(display.refresh_hz)
         _ => 0
     }
+}
+
+priv fn clone_bitmap_obj(b: BitmapObj) -> BitmapObj {
+    BitmapObj { width: b.width, height: b.height, bpp: b.bpp, bits: b.bits.clone() }
+}
+
+priv fn row_stride_16(width: u32, bpp: u16) -> u64 {
+    ((width.to_u64() * bpp.to_u64() + 15u64) / 16u64) * 2u64
+}
+
+priv fn row_stride_32(width: u32, bpp: u16) -> u64 {
+    ((width.to_u64() * bpp.to_u64() + 31u64) / 32u64) * 4u64
+}
+
+priv fn insert_bitmap(mut state: Gdi32State, move bmp: BitmapObj) -> u64 {
+    match (try state.bitmaps.insert(.Other, move bmp)) {
+        .Ok(raw) => tag_handle(HBITMAP_HANDLE_TAG, raw)
+        .Err(_) => 0u64
+    }
+}
+
+/// Win32 `GetBitmapBits(hbm, cb, lpvBits)`.
+pub fn get_bitmap_bits(
+    state: Gdi32State,
+    hbm: u64,
+    cb: i32,
+    lpv_bits: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if cb < 0 { return 0 }
+    let .Some(raw) = untag_handle(hbm, HBITMAP_HANDLE_TAG) else { return 0 }
+    let .Some(bmp) = state.bitmaps.get(raw) else { return 0 }
+    let total = bmp.bits.len()
+    if lpv_bits == 0 {
+        return clamp_u32_to_i32((total & 0xFFFF_FFFFu64).to_u32())
+    }
+    let n = std.num.min(total, cb.cast_unsigned().to_u64())
+    for i in 0u64..n {
+        let _ = (try port_guest_mem.wr_u8(lpv_bits + i, bmp.bits[i])).is_ok()
+    }
+    clamp_u32_to_i32((n & 0xFFFF_FFFFu64).to_u32())
+}
+
+/// Win32 `DeleteObject(ho)` — deletes a live `HBITMAP` or `HDC`.
+pub fn delete_object(mut state: Gdi32State, ho: u64) -> i32 {
+    if untag_handle(ho, HBITMAP_HANDLE_TAG) is .Some(raw) {
+        return match (try state.bitmaps.close(raw)) {
+            .Ok(_) => WIN32_TRUE
+            .Err(_) => WIN32_FALSE
+        }
+    }
+    if untag_handle(ho, HDC_HANDLE_TAG) is .Some(_) {
+        return delete_dc(mut state, ho)
+    }
+    WIN32_FALSE
+}
+
+priv fn read_dib_plane(
+    base_va: u64,
+    width: u32,
+    height: u32,
+    bpp: u16,
+    top_down: bool,
+) -> Option<BitmapObj> needs { port_guest_mem.GuestMemSys } {
+    let src_stride = row_stride_32(width, bpp)
+    let dst_stride = row_stride_16(width, bpp)
+    let total = dst_stride * height.to_u64()
+    if total > 16u64 * 1024u64 * 1024u64 { return .None }
+    let bits: Vec<u8> = Vec.with_capacity(total)
+    for y in 0u64..height.to_u64() {
+        let src_y = if top_down { y } else { height.to_u64() - 1u64 - y }
+        let row_va = base_va + src_y * src_stride
+        for x in 0u64..dst_stride {
+            let b = if x < src_stride {
+                let .Ok(v) = (try port_guest_mem.rd_u8(row_va + x)) else { return .None }
+                v
+            } else {
+                0u8
+            }
+            bits.push(b)
+        }
+    }
+    .Some(BitmapObj { width, height, bpp, bits: move bits })
+}
+
+/// Win32 `CreateIconFromResourceEx` supporting uncompressed DIB icon/cursor payloads.
+pub fn create_icon_from_resource_ex(
+    mut state: Gdi32State,
+    presbits: u64,
+    dw_res_size: u32,
+    f_icon: i32,
+    _dw_ver: u32,
+    _cx_desired: i32,
+    _cy_desired: i32,
+    _flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if presbits == 0 || dw_res_size < 40u32 || !checked_va_span(presbits, dw_res_size.to_u64()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let bi_size = (try port_guest_mem.rd_u32(presbits)).ok() ?? 0u32
+    let bi_w = (try port_guest_mem.rd_u32(presbits + 4)).ok() ?? 0u32
+    let bi_h_raw = ((try port_guest_mem.rd_u32(presbits + 8)).ok() ?? 0u32).cast_signed()
+    let bi_bpp = (try port_guest_mem.rd_u16(presbits + 14)).ok() ?? 0u16
+    let bi_clr_used = (try port_guest_mem.rd_u32(presbits + 32)).ok() ?? 0u32
+    let top_down = bi_h_raw < 0
+    let bi_h_abs = if top_down { (0 - bi_h_raw).cast_unsigned() } else { bi_h_raw.cast_unsigned() }
+    let h = bi_h_abs / 2u32
+    if bi_size < 40u32 || bi_w == 0u32 || h == 0u32 || bi_w > 4096u32 || h > 4096u32 || bi_bpp == 0u16 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let pal_entries: u64 = if bi_clr_used > 0u32 {
+        bi_clr_used.to_u64()
+    } else if bi_bpp <= 8u16 {
+        1u64 << bi_bpp.to_u64()
+    } else {
+        0u64
+    }
+    let xor_off = bi_size.to_u64() + pal_entries * 4u64
+    let xor_bytes = row_stride_32(bi_w, bi_bpp) * h.to_u64()
+    let and_off = xor_off + xor_bytes
+    let and_bytes = row_stride_32(bi_w, 1u16) * h.to_u64()
+    if and_off + and_bytes > dw_res_size.to_u64() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(color) = read_dib_plane(presbits + xor_off, bi_w, h, bi_bpp, top_down) else { return 0 }
+    let .Some(mask) = read_dib_plane(presbits + and_off, bi_w, h, 1u16, top_down) else { return 0 }
+    let icon = IconObj {
+        is_icon: f_icon != 0
+        x_hotspot: if f_icon != 0 { bi_w / 2u32 } else { 0u32 }
+        y_hotspot: if f_icon != 0 { h / 2u32 } else { 0u32 }
+        color: move color
+        mask: move mask
+    }
+    match (try state.icons.insert(.Other, move icon)) {
+        .Ok(raw) => tag_handle(HICON_HANDLE_TAG, raw)
+        .Err(_) => 0u64
+    }
+}
+
+/// Win32 `GetIconInfo(hIcon, piconinfo)` — writes 32-byte Win64 `ICONINFO` with cloned bitmaps.
+pub fn get_icon_info(
+    mut state: Gdi32State,
+    h_icon: u64,
+    pinfo_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pinfo_va == 0 || !checked_va_span(pinfo_va, 32u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(raw) = untag_handle(h_icon, HICON_HANDLE_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let (is_icon, x_hs, y_hs, mask_copy, color_copy) = match state.icons.get(raw) {
+        .Some(icon) => (icon.is_icon, icon.x_hotspot, icon.y_hotspot, clone_bitmap_obj(icon.mask), clone_bitmap_obj(icon.color))
+        .None => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return WIN32_FALSE
+        }
+    }
+    let h_mask = insert_bitmap(mut state, move mask_copy)
+    let h_color = insert_bitmap(mut state, move color_copy)
+    let _ = guest_write_u32(pinfo_va, if is_icon { 1u32 } else { 0u32 })
+    let _ = guest_write_u32(pinfo_va + 4, x_hs)
+    let _ = guest_write_u32(pinfo_va + 8, y_hs)
+    let _ = guest_write_u32(pinfo_va + 12, 0u32)
+    let _ = guest_write_u64(pinfo_va + 16, h_mask)
+    let _ = guest_write_u64(pinfo_va + 24, h_color)
+    WIN32_TRUE
+}
+
+/// Win32 `DestroyIcon(hIcon)`.
+pub fn destroy_icon(mut state: Gdi32State, h_icon: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = untag_handle(h_icon, HICON_HANDLE_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    match (try state.icons.close(raw)) {
+        .Ok(_) => WIN32_TRUE
+        .Err(_) => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            WIN32_FALSE
+        }
+    }
+}
+
+priv fn mirror_bitmap_horiz(b: BitmapObj) -> BitmapObj {
+    let w = b.width.to_u64()
+    let h = b.height.to_u64()
+    let stride = row_stride_16(b.width, b.bpp)
+    let out: Vec<u8> = Vec.with_capacity(b.bits.len())
+    for _ in 0u64..b.bits.len() { out.push(0u8) }
+    if b.bpp == 1u16 {
+        for y in 0u64..h {
+            let row = y * stride
+            for x in 0u64..w {
+                let sb = b.bits[row + (x >> 3u64)]
+                let bit = (sb >> (7u64 - (x & 7u64)).to_u8()) & 1u8
+                if bit != 0u8 {
+                    let dx = w - 1u64 - x
+                    let idx = row + (dx >> 3u64)
+                    out[idx] = out[idx] | (1u8 << (7u64 - (dx & 7u64)).to_u8())
+                }
+            }
+        }
+    } else if (b.bpp & 7u16) == 0u16 {
+        let bpp_bytes = (b.bpp / 8u16).to_u64()
+        for y in 0u64..h {
+            let row = y * stride
+            for x in 0u64..w {
+                let dx = w - 1u64 - x
+                for k in 0u64..bpp_bytes {
+                    out[row + dx * bpp_bytes + k] = b.bits[row + x * bpp_bytes + k]
+                }
+            }
+        }
+    } else {
+        return clone_bitmap_obj(b)
+    }
+    BitmapObj { width: b.width, height: b.height, bpp: b.bpp, bits: move out }
+}
+
+/// Horizontally mirror a live `HICON`, returning a new `HICON` handle (for `MirrorIcon` #414).
+pub fn mirror_icon_handle(mut state: Gdi32State, h_icon: u64) -> Option<u64> {
+    let raw = untag_handle(h_icon, HICON_HANDLE_TAG)?
+    let mirrored = match state.icons.get(raw) {
+        .Some(icon) => IconObj {
+            is_icon: icon.is_icon
+            x_hotspot: if icon.color.width > 0u32 && icon.x_hotspot < icon.color.width {
+                icon.color.width - 1u32 - icon.x_hotspot
+            } else {
+                icon.x_hotspot
+            }
+            y_hotspot: icon.y_hotspot
+            color: mirror_bitmap_horiz(icon.color)
+            mask: mirror_bitmap_horiz(icon.mask)
+        }
+        .None => return .None
+    }
+    let new_raw = (try state.icons.insert(.Other, move mirrored)).ok()?
+    .Some(tag_handle(HICON_HANDLE_TAG, new_raw))
 }

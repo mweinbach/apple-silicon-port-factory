@@ -456,6 +456,16 @@ priv fn register_ext_builtin_bands(
     if !win32_shell_misc.register_exports(mut reg) {
         fail BandRegisterError { message: "failed to register win32-shell-misc exports" }
     }
+    // Mirror shcore IStream_{Write,Reset,Size} onto shlwapi.dll (with canonical ordinals 212..214).
+    let ist_w = win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_ISTREAM_WRITE.to_u64() * BAND_STRIDE
+    let ist_r = win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_ISTREAM_RESET.to_u64() * BAND_STRIDE
+    let ist_s = win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_ISTREAM_SIZE.to_u64() * BAND_STRIDE
+    reg.register_export("shlwapi.dll", .Name("IStream_Write"), .FnPtr(ist_w))
+    reg.register_export("shlwapi.dll", .Ordinal(212u16), .FnPtr(ist_w))
+    reg.register_export("shlwapi.dll", .Name("IStream_Reset"), .FnPtr(ist_r))
+    reg.register_export("shlwapi.dll", .Ordinal(213u16), .FnPtr(ist_r))
+    reg.register_export("shlwapi.dll", .Name("IStream_Size"), .FnPtr(ist_s))
+    reg.register_export("shlwapi.dll", .Ordinal(214u16), .FnPtr(ist_s))
     // 11. win32-msi
     win32_msi.register_exports(mut reg)
     // 12. win32-vcomp (vcomp140 + vcomp100/110/120 aliases)
@@ -551,7 +561,12 @@ priv fn append_xinput_name(
 ) {
     let i = exp_id.to_u64()
     let va = win32_input.DISPATCH_BASE + i * win32_input.DISPATCH_STRIDE
-    append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code(win32_input.XINPUT_EXPORT_NAMES[i], va))
+    let name = win32_input.XINPUT_EXPORT_NAMES[i]
+    if exp_id == win32_input.EXP_XINPUT_GET_STATE {
+        append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code_with_ordinals(.Some(name), [win32_input.XINPUT_ORDINAL_2], va))
+    } else {
+        append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code(name, va))
+    }
 }
 
 priv fn append_ext_mapper_exports(
@@ -569,6 +584,10 @@ priv fn append_ext_mapper_exports(
     }
 
     // 10. win32-shell-misc (preserves fixed ordinals & ordinal-only exports)
+    append_builtin_export(mut lists, "uxtheme.dll", port_builtin_pe.ImageExport.ordinal_code(win32_shell_misc.ORD_UXTHEME_NONAME_17, TRAP_HANDLER_VA))
+    append_builtin_export(mut lists, "shlwapi.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some("IStream_Write"), [212u16], win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_ISTREAM_WRITE.to_u64() * s))
+    append_builtin_export(mut lists, "shlwapi.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some("IStream_Reset"), [213u16], win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_ISTREAM_RESET.to_u64() * s))
+    append_builtin_export(mut lists, "shlwapi.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some("IStream_Size"), [214u16], win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_ISTREAM_SIZE.to_u64() * s))
     for i in 0u64..win32_shell_misc.TOTAL_EXPORT_COUNT {
         let id = i.to_u32()
         let .Some(dll) = win32_shell_misc.dll_for_export_id(id) else { continue }
@@ -709,7 +728,15 @@ priv fn append_ext_mapper_exports(
     let _ = append_named_slice(mut lists, "nri.dll", win32_gpu_vendor.NRI_EXPORT_NAMES, win32_gpu_vendor.DISPATCH_BASE, gv_idx, s)
 
     // 27. win32-gdiplus
-    let gp_idx = append_named_slice(mut lists, "gdiplus.dll", win32_gdiplus.GDIPLUS_EXPORT_NAMES, win32_gdiplus.DISPATCH_BASE, 0u64, s)
+    for i in 0u64..win32_gdiplus.GDIPLUS_EXPORT_COUNT {
+        let va = win32_gdiplus.DISPATCH_BASE + i * s
+        let name = win32_gdiplus.GDIPLUS_EXPORT_NAMES[i]
+        match win32_gdiplus.gdiplus_ordinal_for_index(i) {
+            .Some(ord) => append_builtin_export(mut lists, "gdiplus.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some(name), [ord], va))
+            .None => append_builtin_export(mut lists, "gdiplus.dll", port_builtin_pe.ImageExport.code(name, va))
+        }
+    }
+    let gp_idx = win32_gdiplus.GDIPLUS_EXPORT_COUNT
     gp_idx = append_named_slice(mut lists, "dcomp.dll", win32_gdiplus.DCOMP_EXPORT_NAMES, win32_gdiplus.DISPATCH_BASE, gp_idx, s)
     gp_idx = append_named_slice(mut lists, "dxva2.dll", win32_gdiplus.DXVA2_EXPORT_NAMES, win32_gdiplus.DISPATCH_BASE, gp_idx, s)
     let _ = append_named_slice(mut lists, "ddraw.dll", win32_gdiplus.DDRAW_EXPORT_NAMES, win32_gdiplus.DISPATCH_BASE, gp_idx, s)

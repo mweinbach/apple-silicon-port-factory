@@ -637,6 +637,52 @@ pub fn sh_create_thread_with_handle(
     WIN32_TRUE
 }
 
+/// Snapshot and `AddRef` inherited `(thread_ref, process_ref)` according to `CTF_*` flags
+/// so a host runner can spawn the shell thread without holding `ShellMiscState` across
+/// synchronous callback execution or worker `SHReleaseThreadRef` calls.
+pub fn prepare_shell_thread_refs(
+    mut state: ShellMiscState,
+    dw_flags: u32,
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys, GuestCallHook } {
+    let tref: u64 = 0
+    if (dw_flags & CTF_THREAD_REF) != 0u32 {
+        let tid = current_tid()
+        if state.thread_refs.get_cloned(tid) is .Some(tr) && tr != 0 {
+            let _ = com_add_ref(mut state, tr)
+            tref = tr
+        }
+    }
+    let pref: u64 = 0
+    if (dw_flags & CTF_PROCESS_REF) != 0u32 && state.process_ref != 0 {
+        let _ = com_add_ref(mut state, state.process_ref)
+        pref = state.process_ref
+    }
+    (tref, pref)
+}
+
+/// Install an inherited thread reference for the calling worker thread's current TID.
+pub fn install_inherited_thread_ref_for_current(
+    mut state: ShellMiscState,
+    tref: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let tid = current_tid()
+    if tref == 0 {
+        let _ = state.inherited_thread_refs.remove(tid)
+    } else {
+        state.inherited_thread_refs.insert(tid, tref)
+    }
+}
+
+/// Release a COM interface pointer (either a local `SHCreateThreadRef` object or a guest pointer).
+pub fn release_shell_com_ref(
+    mut state: ShellMiscState,
+    punk: u64,
+) needs { port_guest_mem.GuestMemSys, GuestCallHook } {
+    if punk != 0 {
+        let _ = com_release(mut state, punk)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // `SHCreateMemStream` and `IStream_*` helpers
 // ---------------------------------------------------------------------------
