@@ -17,6 +17,8 @@ pub const CRT_PRINTF_LEGACY_THREE_DIGIT_EXPONENTS: u64 = 0x0010
 pub const CRT_PRINTF_STANDARD_ROUNDING: u64 = 0x0020
 
 priv const STDIO_CHUNK_BYTES: u64 = 4096
+/// Maximum aggregate byte length produced by a single `format_printf` call.
+priv const MAX_FMT_OUTPUT_BYTES: u64 = 4 * MAX_FMT_WIDTH
 
 // Win64 `_iobuf` field offsets (48 bytes total per entry).
 pub const IOB_OFF_PTR: u64 = 0x00
@@ -633,6 +635,7 @@ priv fn format_narrow_str(
     mut out: std.bytes.Bytes,
     s_va: u64,
     spec: FmtSpec,
+    max_emit: u64,
 ) needs { port_guest_mem.GuestMemSys } {
     let empty: [u8; 0] = []
     if s_va == 0 {
@@ -641,7 +644,8 @@ priv fn format_narrow_str(
         emit_padded(mut out, empty, raw.view_of()[0..take], spec, false)
         return
     }
-    let max_read = if spec.has_prec { std.num.min(spec.prec, MAX_STR_SCAN) } else { MAX_STR_SCAN }
+    let limit = std.num.min(MAX_STR_SCAN, max_emit)
+    let max_read = if spec.has_prec { std.num.min(spec.prec, limit) } else { limit }
     let len = crt_strnlen(s_va, max_read)
     let body = Vec.zeroed_u8(len)
     if len > 0 {
@@ -654,6 +658,7 @@ priv fn format_wide_str(
     mut out: std.bytes.Bytes,
     s_va: u64,
     spec: FmtSpec,
+    max_emit: u64,
 ) needs { port_guest_mem.GuestMemSys } {
     let empty: [u8; 0] = []
     if s_va == 0 {
@@ -662,7 +667,8 @@ priv fn format_wide_str(
         emit_padded(mut out, empty, raw.view_of()[0..take], spec, false)
         return
     }
-    let max_units = if spec.has_prec { std.num.min(spec.prec, MAX_STR_SCAN) } else { MAX_STR_SCAN }
+    let limit = std.num.min(MAX_STR_SCAN, max_emit)
+    let max_units = if spec.has_prec { std.num.min(spec.prec, limit) } else { limit }
     let units = crt_wcsnlen(s_va, max_units)
     let byte_len = checked_mul64(units, 2) ?? 0
     let utf16 = Vec.zeroed_u8(byte_len)
@@ -696,7 +702,7 @@ pub fn format_printf(
     mut args: PrintfArgs,
     options: u64,
 ) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys } {
-    let out = std.bytes.Bytes.with_capacity(fmt.len() + 16)
+    let out = std.bytes.Bytes.with_capacity(std.num.min(fmt.len(), MAX_FMT_OUTPUT_BYTES) + 16)
     let n = fmt.len()
     let i: u64 = 0
     let empty: [u8; 0] = []
@@ -704,6 +710,9 @@ pub fn format_printf(
     while i < n {
         let b = fmt[i]
         if b != '%' {
+            if out.len() >= MAX_FMT_OUTPUT_BYTES {
+                return .Err(ENOMEM)
+            }
             out.push_byte(b)
             i += 1
             continue
@@ -711,6 +720,9 @@ pub fn format_printf(
         i += 1
         if i >= n { break }
         if fmt[i] == '%' {
+            if out.len() >= MAX_FMT_OUTPUT_BYTES {
+                return .Err(ENOMEM)
+            }
             out.push_byte('%')
             i += 1
             continue
@@ -811,7 +823,21 @@ pub fn format_printf(
         if conv == 'n' {
             // Unconditionally reject `%n` write-what-where per MSVC default.
             return .Err(EINVAL)
-        } else if conv == 'd' || conv == 'i' {
+        }
+        let rem = if out.len() >= MAX_FMT_OUTPUT_BYTES { 0 } else { MAX_FMT_OUTPUT_BYTES - out.len() }
+        if spec.width > rem {
+            return .Err(ENOMEM)
+        }
+        if spec.has_prec
+            && conv != 's'
+            && conv != 'S'
+            && conv != 'g'
+            && conv != 'G'
+            && spec.prec > rem
+        {
+            return .Err(ENOMEM)
+        }
+        if conv == 'd' || conv == 'i' {
             format_signed_int(mut out, args.next_u64(), spec)
         } else if conv == 'u' {
             format_unsigned_int(mut out, args.next_u64(), spec, 10, false)
@@ -844,15 +870,18 @@ pub fn format_printf(
             let ptr = args.next_u64()
             let wide = (conv == 'S' && spec.len_mod != LEN_H) || (conv == 's' && spec.len_mod == LEN_L)
             if wide {
-                format_wide_str(mut out, ptr, spec)
+                format_wide_str(mut out, ptr, spec, rem + 1)
             } else {
-                format_narrow_str(mut out, ptr, spec)
+                format_narrow_str(mut out, ptr, spec, rem + 1)
             }
         } else if conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G' {
             format_float(mut out, args.next_u64(), spec, conv, options)
         } else {
             out.push_byte('%')
             out.push_byte(conv)
+        }
+        if out.len() > MAX_FMT_OUTPUT_BYTES {
+            return .Err(ENOMEM)
         }
     }
     .Ok(std.bytes.Bytes.into_vec(move out))

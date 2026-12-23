@@ -1787,3 +1787,205 @@ test "reject unaligned scalar offset duplicate location and bad atomic semantics
     b5.inst(spirv_decode.Op.FUNCTION_END, [])
     assert_unsupported(try translate(b5.finish(), TranslateOptions.default()))
 }
+
+test "audit 228 cyclic pointers constant composites dag blowup and depth caps" {
+    // Med #6: cyclic OpTypePointer (p1 -> p2 -> p1) rejected without stack overflow.
+    let bp = SpvBuilder.new(0x0001_0300u32)
+    let tv = bp.id()
+    let tf = bp.id()
+    let p1 = bp.id()
+    let p2 = bp.id()
+    let fm = bp.id()
+    let lm = bp.id()
+    bp.inst(spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.SHADER])
+    bp.inst(spirv_decode.Op.MEMORY_MODEL, [spirv_decode.AddressingModel.LOGICAL, spirv_decode.MemoryModel.GLSL450])
+    bp.inst_str(spirv_decode.Op.ENTRY_POINT, [spirv_decode.ExecutionModel.GL_COMPUTE, fm], "main", [])
+    bp.inst(spirv_decode.Op.TYPE_VOID, [tv])
+    bp.inst(spirv_decode.Op.TYPE_FUNCTION, [tf, tv])
+    bp.inst(spirv_decode.Op.TYPE_POINTER, [p1, spirv_decode.StorageClass.FUNCTION, p2])
+    bp.inst(spirv_decode.Op.TYPE_POINTER, [p2, spirv_decode.StorageClass.FUNCTION, p1])
+    bp.inst(spirv_decode.Op.FUNCTION, [tv, fm, 0, tf])
+    bp.inst(spirv_decode.Op.LABEL, [lm])
+    bp.inst(spirv_decode.Op.RETURN, [])
+    bp.inst(spirv_decode.Op.FUNCTION_END, [])
+    let cyc_words = bp.finish()
+    assert_invalid(try translate(cyc_words.view_of(), TranslateOptions.default()))
+
+    // Direct `mark_used_structs_rec` & `format_const_id` defense-in-depth (bypassing validate_module).
+    let bmin = SpvBuilder.new(0x0001_0300u32)
+    let mtv = bmin.id()
+    let mtf = bmin.id()
+    let mfm = bmin.id()
+    let mlm = bmin.id()
+    bmin.inst(spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.SHADER])
+    bmin.inst(spirv_decode.Op.MEMORY_MODEL, [spirv_decode.AddressingModel.LOGICAL, spirv_decode.MemoryModel.GLSL450])
+    bmin.inst_str(spirv_decode.Op.ENTRY_POINT, [spirv_decode.ExecutionModel.GL_COMPUTE, mfm], "main", [])
+    bmin.inst(spirv_decode.Op.TYPE_VOID, [mtv])
+    bmin.inst(spirv_decode.Op.TYPE_FUNCTION, [mtf, mtv])
+    bmin.inst(spirv_decode.Op.FUNCTION, [mtv, mfm, 0, mtf])
+    bmin.inst(spirv_decode.Op.LABEL, [mlm])
+    bmin.inst(spirv_decode.Op.RETURN, [])
+    bmin.inst(spirv_decode.Op.FUNCTION_END, [])
+    let raw_m = parse_module(bmin.finish())?
+    let t_base = raw_m.types.len()
+    raw_m.types.push(TypeDef { id: 100u32, kind: .Pointer { storage_class: spirv_decode.StorageClass.FUNCTION, pointee: 101u32 } })
+    raw_m.type_idx.insert(100u32, t_base)
+    raw_m.types.push(TypeDef { id: 101u32, kind: .Pointer { storage_class: spirv_decode.StorageClass.FUNCTION, pointee: 100u32 } })
+    raw_m.type_idx.insert(101u32, t_base + 1u64)
+    raw_m.types.push(TypeDef { id: 102u32, kind: .Struct { members: [102u32] } })
+    raw_m.type_idx.insert(102u32, t_base + 2u64)
+    let c_base = raw_m.consts.len()
+    raw_m.consts.push(ConstDef { id: 103u32, ty: 102u32, val: .Composite([103u32]), is_spec: false })
+    raw_m.const_idx.insert(103u32, c_base)
+    let seen: Set<u32> = Set.new()
+    let structs: Set<u32> = Set.new()
+    mark_used_structs_rec(raw_m, 100u32, 0u32, mut seen, mut structs)?
+    assert structs.is_empty()
+    let empty_regs = TypeRegistry {
+        host_shared_structs: Set.new()
+        iface_only_structs: Set.new()
+        struct_layouts: []
+        struct_layout_idx: Map.new()
+        struct_order: []
+        strided_arrays: []
+        strided_array_idx: Map.new()
+    }
+    assert_invalid(try format_const_id(raw_m, empty_regs, 103u32))
+
+    // Med #7a: self-referential OpConstantComposite rejected.
+    let bs = SpvBuilder.new(0x0001_0300u32)
+    let stv = bs.id()
+    let stf = bs.id()
+    let stu = bs.id()
+    let sc1 = bs.id()
+    let starr = bs.id()
+    let scyc = bs.id()
+    let sfm = bs.id()
+    let slm = bs.id()
+    bs.inst(spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.SHADER])
+    bs.inst(spirv_decode.Op.MEMORY_MODEL, [spirv_decode.AddressingModel.LOGICAL, spirv_decode.MemoryModel.GLSL450])
+    bs.inst_str(spirv_decode.Op.ENTRY_POINT, [spirv_decode.ExecutionModel.GL_COMPUTE, sfm], "main", [])
+    bs.inst(spirv_decode.Op.TYPE_VOID, [stv])
+    bs.inst(spirv_decode.Op.TYPE_FUNCTION, [stf, stv])
+    bs.inst(spirv_decode.Op.TYPE_INT, [stu, 32, 0])
+    bs.inst(spirv_decode.Op.CONSTANT, [stu, sc1, 1])
+    bs.inst(spirv_decode.Op.TYPE_ARRAY, [starr, stu, sc1])
+    bs.inst(spirv_decode.Op.CONSTANT_COMPOSITE, [starr, scyc, scyc])
+    bs.inst(spirv_decode.Op.FUNCTION, [stv, sfm, 0, stf])
+    bs.inst(spirv_decode.Op.LABEL, [slm])
+    bs.inst(spirv_decode.Op.RETURN, [])
+    bs.inst(spirv_decode.Op.FUNCTION_END, [])
+    assert_invalid(try translate(bs.finish(), TranslateOptions.default()))
+
+    // Med #7b: forward-referencing OpConstantComposite rejected.
+    let bf = SpvBuilder.new(0x0001_0300u32)
+    let ftv = bf.id()
+    let ftf = bf.id()
+    let ftu = bf.id()
+    let fc1 = bf.id()
+    let ftarr = bf.id()
+    let fcomp = bf.id()
+    let flate = bf.id()
+    let ffm = bf.id()
+    let flm = bf.id()
+    bf.inst(spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.SHADER])
+    bf.inst(spirv_decode.Op.MEMORY_MODEL, [spirv_decode.AddressingModel.LOGICAL, spirv_decode.MemoryModel.GLSL450])
+    bf.inst_str(spirv_decode.Op.ENTRY_POINT, [spirv_decode.ExecutionModel.GL_COMPUTE, ffm], "main", [])
+    bf.inst(spirv_decode.Op.TYPE_VOID, [ftv])
+    bf.inst(spirv_decode.Op.TYPE_FUNCTION, [ftf, ftv])
+    bf.inst(spirv_decode.Op.TYPE_INT, [ftu, 32, 0])
+    bf.inst(spirv_decode.Op.CONSTANT, [ftu, fc1, 1])
+    bf.inst(spirv_decode.Op.TYPE_ARRAY, [ftarr, ftu, fc1])
+    bf.inst(spirv_decode.Op.CONSTANT_COMPOSITE, [ftarr, fcomp, flate])
+    bf.inst(spirv_decode.Op.CONSTANT, [ftu, flate, 7])
+    bf.inst(spirv_decode.Op.FUNCTION, [ftv, ffm, 0, ftf])
+    bf.inst(spirv_decode.Op.LABEL, [flm])
+    bf.inst(spirv_decode.Op.RETURN, [])
+    bf.inst(spirv_decode.Op.FUNCTION_END, [])
+    assert_invalid(try translate(bf.finish(), TranslateOptions.default()))
+
+    // Med #7c: acyclic exponential constant-composite DAG (2^20 leaves) rejected cleanly.
+    let bd = SpvBuilder.new(0x0001_0300u32)
+    let dtv = bd.id()
+    let dtf = bd.id()
+    let dtu = bd.id()
+    let dc2 = bd.id()
+    let dfm = bd.id()
+    let dlm = bd.id()
+    bd.inst(spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.SHADER])
+    bd.inst(spirv_decode.Op.MEMORY_MODEL, [spirv_decode.AddressingModel.LOGICAL, spirv_decode.MemoryModel.GLSL450])
+    bd.inst_str(spirv_decode.Op.ENTRY_POINT, [spirv_decode.ExecutionModel.GL_COMPUTE, dfm], "main", [])
+    bd.inst(spirv_decode.Op.TYPE_VOID, [dtv])
+    bd.inst(spirv_decode.Op.TYPE_FUNCTION, [dtf, dtv])
+    bd.inst(spirv_decode.Op.TYPE_INT, [dtu, 32, 0])
+    bd.inst(spirv_decode.Op.CONSTANT, [dtu, dc2, 2])
+    let cur_ty = dtu
+    let cur_c = dc2
+    for _ in 0u32..20u32 {
+        let nt = bd.id()
+        let nc = bd.id()
+        bd.inst(spirv_decode.Op.TYPE_ARRAY, [nt, cur_ty, dc2])
+        bd.inst(spirv_decode.Op.CONSTANT_COMPOSITE, [nt, nc, cur_c, cur_c])
+        cur_ty = nt
+        cur_c = nc
+    }
+    bd.inst(spirv_decode.Op.FUNCTION, [dtv, dfm, 0, dtf])
+    bd.inst(spirv_decode.Op.LABEL, [dlm])
+    bd.inst(spirv_decode.Op.RETURN, [])
+    bd.inst(spirv_decode.Op.FUNCTION_END, [])
+    assert_unsupported(try translate(bd.finish(), TranslateOptions.default()))
+
+    // Low #14a: deep acyclic OpTypeArray chain exceeds MAX_TYPE_DEPTH.
+    let bt = SpvBuilder.new(0x0001_0300u32)
+    let ttv = bt.id()
+    let ttf = bt.id()
+    let ttu = bt.id()
+    let tc1 = bt.id()
+    let tfm = bt.id()
+    let tlm = bt.id()
+    bt.inst(spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.SHADER])
+    bt.inst(spirv_decode.Op.MEMORY_MODEL, [spirv_decode.AddressingModel.LOGICAL, spirv_decode.MemoryModel.GLSL450])
+    bt.inst_str(spirv_decode.Op.ENTRY_POINT, [spirv_decode.ExecutionModel.GL_COMPUTE, tfm], "main", [])
+    bt.inst(spirv_decode.Op.TYPE_VOID, [ttv])
+    bt.inst(spirv_decode.Op.TYPE_FUNCTION, [ttf, ttv])
+    bt.inst(spirv_decode.Op.TYPE_INT, [ttu, 32, 0])
+    bt.inst(spirv_decode.Op.CONSTANT, [ttu, tc1, 1])
+    let arr_ty = ttu
+    for _ in 0u32..(MAX_TYPE_DEPTH + 4u32) {
+        let nt = bt.id()
+        bt.inst(spirv_decode.Op.TYPE_ARRAY, [nt, arr_ty, tc1])
+        arr_ty = nt
+    }
+    bt.inst(spirv_decode.Op.FUNCTION, [ttv, tfm, 0, ttf])
+    bt.inst(spirv_decode.Op.LABEL, [tlm])
+    bt.inst(spirv_decode.Op.RETURN, [])
+    bt.inst(spirv_decode.Op.FUNCTION_END, [])
+    assert_unsupported(try translate(bt.finish(), TranslateOptions.default()))
+
+    // Low #14b: deep acyclic call chain exceeds MAX_CALL_DEPTH.
+    let bc = SpvBuilder.new(0x0001_0300u32)
+    let ctv = bc.id()
+    let ctf = bc.id()
+    let n_fns = MAX_CALL_DEPTH + 4u32
+    let fids: Vec<u32> = Vec.with_capacity(n_fns.to_u64())
+    for _ in 0u32..n_fns {
+        fids.push(bc.id())
+    }
+    bc.inst(spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.SHADER])
+    bc.inst(spirv_decode.Op.MEMORY_MODEL, [spirv_decode.AddressingModel.LOGICAL, spirv_decode.MemoryModel.GLSL450])
+    bc.inst_str(spirv_decode.Op.ENTRY_POINT, [spirv_decode.ExecutionModel.GL_COMPUTE, fids[0]], "main", [])
+    bc.inst(spirv_decode.Op.TYPE_VOID, [ctv])
+    bc.inst(spirv_decode.Op.TYPE_FUNCTION, [ctf, ctv])
+    for i in 0u64..fids.len() {
+        let lbl = bc.id()
+        bc.inst(spirv_decode.Op.FUNCTION, [ctv, fids[i], 0, ctf])
+        bc.inst(spirv_decode.Op.LABEL, [lbl])
+        if i + 1u64 < fids.len() {
+            let cres = bc.id()
+            bc.inst(spirv_decode.Op.FUNCTION_CALL, [ctv, cres, fids[i + 1u64]])
+        }
+        bc.inst(spirv_decode.Op.RETURN, [])
+        bc.inst(spirv_decode.Op.FUNCTION_END, [])
+    }
+    assert_unsupported(try translate(bc.finish(), TranslateOptions.default()))
+}

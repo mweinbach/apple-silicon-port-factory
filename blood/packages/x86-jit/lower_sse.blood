@@ -40,7 +40,8 @@ priv fn try_lower_sse(
             }
             .Some(lower_mov_scalar(mut em, ins, true))
         }
-        .Movaps | .Movups => .Some(lower_mov_128(mut em, ins))
+        .Movaps => .Some(lower_mov_128(mut em, ins, true, done_count))
+        .Movups => .Some(lower_mov_128(mut em, ins, false, done_count))
         .Movd => .Some(lower_movdq(mut em, ins, false))
         .Movq => .Some(lower_movdq(mut em, ins, true))
         .Addss => .Some(lower_scalar_arith(mut em, ins, 0u8, false, done_count))
@@ -132,7 +133,12 @@ priv fn lower_mov_scalar(mut em: Emitter, ins: x86_ir.DecodedInsn, is_sd: bool) 
     }
 }
 
-priv fn lower_mov_128(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
+priv fn lower_mov_128(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    require_align16: bool,
+    done_count: u32,
+) -> LowerStep {
     if ins.op_count != 2u8 {
         return .Bailout(.UnsupportedOperand)
     }
@@ -159,6 +165,9 @@ priv fn lower_mov_128(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
             em.a.str_v(128u32, V_T0, R_CPU, xmm_off(d))
         } else {
             emit_eff_addr(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
+            if require_align16 {
+                emit_align16_guard(mut em, R_ADDR, ins.ip, done_count)
+            }
             emit_load_mem128(mut em, R_ADDR, V_T0)
             em.a.str_v(128u32, V_T0, R_CPU, xmm_off(d))
         }
@@ -169,6 +178,9 @@ priv fn lower_mov_128(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
         }
         em.a.ldr_v(128u32, V_T0, R_CPU, xmm_off(s))
         emit_eff_addr(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
+        if require_align16 {
+            emit_align16_guard(mut em, R_ADDR, ins.ip, done_count)
+        }
         emit_store_mem128(mut em, R_ADDR, V_T0)
         .Continue
     }

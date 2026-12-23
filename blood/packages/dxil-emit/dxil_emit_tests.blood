@@ -402,6 +402,17 @@ test "emits parallel PHI cycle swap in structured loop and refines undef PHI edg
     })
     let ref_ok = plan_and_emit(sh2, hints)?
     assert ref_ok.msl.contains("const auto next$pv = 99u;")
+
+    // Proved-unobserved hint is strictly per-edge: wrong predecessor stays rejected,
+    // exact predecessor succeeds, emits verified-undef comment, and zero-initializes v<id>.
+    let wrong_unobs = dxil_bind.OptHints.empty()
+    wrong_unobs.record_unobserved_edge(pv, 2u64)
+    assert (try plan_and_emit(sh2, wrong_unobs)) is .Err(.Unsupported(_))
+    let ok_unobs = dxil_bind.OptHints.empty()
+    ok_unobs.record_unobserved_edge(pv, 1u64)
+    let unobs_em = plan_and_emit(sh2, ok_unobs)?
+    assert unobs_em.msl.contains("uint v$pv = {}; // unobserved phi")
+    assert unobs_em.msl.contains("// v$pv is unobserved on edge 1 -> 3 (verified undef)")
 }
 
 test "emits switch, scoped multi-exit loop, and block-selector fallback for irreducible CFG" {

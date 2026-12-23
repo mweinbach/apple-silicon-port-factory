@@ -973,3 +973,174 @@ test "register_exports across CRT DLLs and dispatch_crt HostCall stack args" {
         }
     }
 }
+
+priv layer NestedSehInnerDispatch(out_va: u64): x86_eh.GuestDispatch needs { port_guest_mem.GuestMemSys } {
+    fn call_guest4(_target_va: u64, rcx: u64, _rdx: u64, _r8: u64, _r9: u64) -> u64 fails { x86_eh.EhError } {
+        port_guest_mem.GuestMemSys.wr_u64(out_va + 0x28, rcx)
+        port_guest_mem.GuestMemSys.wr_u64(out_va + 0x30, port_guest_mem.GuestMemSys.rd_u64(rcx))
+        port_guest_mem.GuestMemSys.wr_u64(out_va + 0x38, port_guest_mem.GuestMemSys.rd_u64(rcx + 8))
+        0u64
+    }
+
+    fn is_executable_guest(addr: u64) -> bool { addr != 0 }
+}
+
+priv layer NestedSehDispatch(
+    state: CrtState,
+    inner_exc_va: u64,
+    inner_ctx_va: u64,
+    inner_dc_va: u64,
+    out_va: u64,
+    outer_filter_va: u64,
+): x86_eh.GuestDispatch needs { port_guest_mem.GuestMemSys } {
+    fn call_guest4(target_va: u64, rcx: u64, _rdx: u64, _r8: u64, _r9: u64) -> u64 fails { x86_eh.EhError } {
+        if target_va == outer_filter_va {
+            let before_exc = port_guest_mem.GuestMemSys.rd_u64(rcx)
+            let before_ctx = port_guest_mem.GuestMemSys.rd_u64(rcx + 8)
+            port_guest_mem.GuestMemSys.wr_u64(out_va + 0x00, rcx)
+            port_guest_mem.GuestMemSys.wr_u64(out_va + 0x08, before_exc)
+            port_guest_mem.GuestMemSys.wr_u64(out_va + 0x10, before_ctx)
+            provide { NestedSehInnerDispatch(out_va) } {
+                let _ = crt_c_specific_handler(state, inner_exc_va, 0x6000, inner_ctx_va, inner_dc_va)
+            }
+            let after_exc = port_guest_mem.GuestMemSys.rd_u64(rcx)
+            let after_ctx = port_guest_mem.GuestMemSys.rd_u64(rcx + 8)
+            port_guest_mem.GuestMemSys.wr_u64(out_va + 0x18, after_exc)
+            port_guest_mem.GuestMemSys.wr_u64(out_va + 0x20, after_ctx)
+            return 1u64
+        }
+        0u64
+    }
+
+    fn is_executable_guest(addr: u64) -> bool { addr != 0 }
+}
+
+test "audit 228 nested seh slot isolation fh4 unsigned rva printf aggregate cap and checked rsp" {
+    // Low #7: checked `rsp + offset` in `Win64Args`.
+    assert Win64Args.from_host_call(1, 2, 3, 4, std.u64.MAX - 0x10).stack_args_va == 0
+    assert Win64Args.from_host_call(1, 2, 3, 4, std.u64.MAX - 0x20).stack_args_va == std.u64.MAX
+    assert Win64Args.from_callee_entry(1, 2, 3, 4, std.u64.MAX - 0x20).stack_args_va == 0
+    assert Win64Args.from_callee_entry(1, 2, 3, 4, std.u64.MAX - 0x28).stack_args_va == std.u64.MAX
+
+    provide { port_guest_mem.GuestMemSys } {
+        // Low #6: aggregate printf output cap rejects multi-specifier amplification with ENOMEM.
+        let big_args = PrintfArgs.from_win64(Win64Args.from_regs(1, 2, 3, 4, 0), 0)
+        assert format_printf(b"%1048576d%1048576d%1048576d%1048576d%1048576d", mut big_args, 0) == .Err(ENOMEM)
+        let ok_args = PrintfArgs.from_win64(Win64Args.from_regs(7, 0, 0, 0, 0), 0)
+        assert (format_printf(b"%1048576d", mut ok_args, 0).ok() ?? []).len() == 1_048_576
+
+        // Med #5: nested `__C_specific_handler` filter gets isolated EXCEPTION_POINTERS slot.
+        let state = CrtState.default_state()?
+        let scratch = alloc_scratch(16384)
+        assert scratch != 0
+        defer {
+            free_scratch(scratch, 16384)
+            state.destroy()
+        }
+        let img = 0x0000_0001_9000_0000u64
+        let out_va = scratch
+        let exc1_va = scratch + 0x100
+        let exc2_va = scratch + 0x200
+        let ctx1_va = scratch + 0x300
+        let ctx2_va = scratch + 0x400
+        let dc1_va = scratch + 0x500
+        let dc2_va = scratch + 0x600
+        let sc1_va = scratch + 0x700
+        let sc2_va = scratch + 0x800
+        assert guest_write_u32(sc1_va, 1u32)
+        assert guest_write_u32(sc1_va + 4, 0x10u32)
+        assert guest_write_u32(sc1_va + 8, 0x40u32)
+        assert guest_write_u32(sc1_va + 12, 0x500u32) // outer filter RVA
+        assert guest_write_u32(sc1_va + 16, 0x600u32)
+        assert guest_write_u32(sc2_va, 1u32)
+        assert guest_write_u32(sc2_va + 4, 0x10u32)
+        assert guest_write_u32(sc2_va + 8, 0x40u32)
+        assert guest_write_u32(sc2_va + 12, 0x700u32) // inner filter RVA
+        assert guest_write_u32(sc2_va + 16, 0x800u32)
+        let e1 = win32_abi_core.ExceptionRecord.for_guest(0xC000_0005u32, img + 0x20, [])
+        let e2 = win32_abi_core.ExceptionRecord.for_guest(0xC000_0094u32, img + 0x20, [])
+        assert (try x86_eh.write_exception_record_raw(exc1_va, e1)).is_ok()
+        assert (try x86_eh.write_exception_record_raw(exc2_va, e2)).is_ok()
+        let dc1 = win32_abi_core.DispatcherContext {
+            control_pc: img + 0x20
+            image_base: img
+            establisher_frame: 0x5000
+            context_record: ctx1_va
+            handler_data: sc1_va
+            scope_index: 0u32
+        }
+        let dc2 = win32_abi_core.DispatcherContext {
+            control_pc: img + 0x20
+            image_base: img
+            establisher_frame: 0x6000
+            context_record: ctx2_va
+            handler_data: sc2_va
+            scope_index: 0u32
+        }
+        assert (try x86_eh.write_dispatcher_context_raw(dc1_va, dc1)).is_ok()
+        assert (try x86_eh.write_dispatcher_context_raw(dc2_va, dc2)).is_ok()
+
+        provide { NestedSehDispatch(state, exc2_va, ctx2_va, dc2_va, out_va, img + 0x500) } {
+            let res = crt_c_specific_handler(state, exc1_va, 0x5000, ctx1_va, dc1_va)
+            assert res is .UnwindToHandler(_)
+        }
+        let outer_slot = port_guest_mem.GuestMemSys.rd_u64(out_va + 0x00)
+        let inner_slot = port_guest_mem.GuestMemSys.rd_u64(out_va + 0x28)
+        assert outer_slot != 0 && inner_slot != 0 && outer_slot != inner_slot
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va + 0x08) == exc1_va
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va + 0x10) == ctx1_va
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va + 0x18) == exc1_va
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va + 0x20) == ctx1_va
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va + 0x30) == exc2_va
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va + 0x38) == ctx2_va
+        assert port_guest_mem.GuestMemSys.rd_u64(state.exc_ptrs_mask_va) == 0u64
+
+        // Fallback page path when all 64 pool bits are temporarily occupied.
+        assert guest_write_u64(state.exc_ptrs_mask_va, std.u64.MAX)
+        let log_va = scratch + 0x900
+        provide { RecordingGuestDispatch(log_va) } {
+            let _ = crt_c_specific_handler(state, exc2_va, 0x6000, ctx2_va, dc2_va)
+        }
+        let fb_slot = port_guest_mem.GuestMemSys.rd_u64(log_va + 0x18)
+        assert fb_slot != 0
+        assert fb_slot < state.exc_ptrs_va || fb_slot >= state.exc_ptrs_va + EXC_PTRS_POOL_SLOTS * 16
+        assert guest_write_u64(state.exc_ptrs_mask_va, 0u64)
+
+        // Low #5: `FuncInfo4` RVA is unsigned u32 (not sign-extended); overflow returns continue_search.
+        let high_rva: u32 = 0x8000_0000u32
+        if scratch >= high_rva.to_u64() {
+            let fi_va = scratch + 0xA00
+            let fake_base = fi_va - high_rva.to_u64()
+            let rf_va = scratch + 0xA20
+            let hd_va = scratch + 0xA40
+            assert guest_write_u32(rf_va, 0x10u32)
+            assert guest_write_u32(rf_va + 4, 0x40u32)
+            assert guest_write_u32(rf_va + 8, 0u32)
+            assert guest_write_u32(hd_va, high_rva)
+            assert guest_write_u8(fi_va, x86_eh.FH4_IS_NOEXCEPT)
+            assert guest_write_u32(fi_va + 1, 0u32)
+            let ce = win32_abi_core.ExceptionRecord.for_guest(win32_abi_core.CXX_EXCEPTION, fake_base + 0x20, [])
+            assert (try x86_eh.write_exception_record_raw(exc1_va, ce)).is_ok()
+            let dc4 = win32_abi_core.DispatcherContext {
+                control_pc: fake_base + 0x20
+                image_base: fake_base
+                function_entry: rf_va
+                establisher_frame: 0x6000
+                context_record: ctx1_va
+                handler_data: hd_va
+                scope_index: 0u32
+            }
+            assert (try x86_eh.write_dispatcher_context_raw(dc1_va, dc4)).is_ok()
+            provide { RecordingGuestDispatch(log_va) } {
+                assert crt_cxx_frame_handler4(exc1_va, 0x6000, ctx1_va, dc1_va) == .ExitProcess(CRT_ABORT_EXIT_CODE)
+                // Overflowing `image_base + fi_rva` returns continue_search cleanly.
+                dc4.image_base = std.u64.MAX - 0x100u64
+                dc4.control_pc = std.u64.MAX - 0x80u64
+                assert (try x86_eh.write_dispatcher_context_raw(dc1_va, dc4)).is_ok()
+                assert crt_cxx_frame_handler4(exc1_va, 0x6000, ctx1_va, dc1_va) == .Return(
+                    win32_abi_core.EXCEPTION_CONTINUE_SEARCH_DISP,
+                )
+            }
+        }
+    }
+}

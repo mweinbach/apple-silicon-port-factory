@@ -542,27 +542,26 @@ pub struct Win64Args {
 }
 
 /// Construct `Win64Args` from an `x86_interp.InterpStop.HostCall` state
-/// (`5th arg = [rsp + 0x20]`).
-@overflow(wrap)
+/// (`5th arg = [rsp + 0x20]`, or `0` on null/`u64` overflow).
 pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
     Win64Args {
         rcx
         rdx
         r8
         r9
-        stack_args_va: if rsp == 0 { 0 } else { rsp + WIN64_HOST_CALL_STACK_ARGS_OFFSET }
+        stack_args_va: if rsp == 0 { 0 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0 }
     }
 }
 
-/// Construct `Win64Args` from a raw Win64 callee entry frame (`5th arg = [rsp + 0x28]`).
-@overflow(wrap)
+/// Construct `Win64Args` from a raw Win64 callee entry frame
+/// (`5th arg = [rsp + 0x28]`, or `0` on null/`u64` overflow).
 pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
     Win64Args {
         rcx
         rdx
         r8
         r9
-        stack_args_va: if rsp == 0 { 0 } else { rsp + WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET }
+        stack_args_va: if rsp == 0 { 0 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0 }
     }
 }
 

@@ -748,6 +748,25 @@ test "reg v5 round-trip across all value types, escapes, MemFs, and malformed in
         let reloaded = load_file("/reg/user.reg")?
         assert format_reg_v5(reloaded) == text
         assert (try load_file("/reg/missing.reg")) is .Err(.Io { .. })
+        // Atomic overwrite replaces existing file contents cleanly.
+        let h2 = Hive.empty()
+        let k2 = h2.create_subkey(h2.root_ref(.CurrentUser), false, "Software\\Atomic", "", .NonVolatile, 0)?.node
+        h2.set_value(k2, "V", RegValue.dword(77u32))?
+        save_file(h2, "/reg/user.reg")?
+        let reloaded2 = load_file("/reg/user.reg")?
+        assert format_reg_v5(reloaded2) == format_reg_v5(h2)
+    }
+
+    // Bounded nofollow read refuses final-component symlink and atomic save works on SystemFs.
+    provide { std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "win32_reg_io_")?
+        defer { tmp.close_quiet() }
+        let reg_path = std.path.join(tmp.path(), "h.reg")
+        let link_path = std.path.join(tmp.path(), "h_link.reg")
+        save_file(hive, reg_path)?
+        assert format_reg_v5(load_file(reg_path)?) == text
+        std.sys.Fs.symlink(reg_path, link_path)?
+        assert (try load_file(link_path)) is .Err(.Io { .. })
     }
 
     // BOM, CRLF, comments, hex line continuation, and deletions.

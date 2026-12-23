@@ -1019,6 +1019,25 @@ test "version info parses synthetic pe32 plus rsrc and rejects truncated" {
         put_wstr(name_va, "C:\\absent.dll")
         assert get_file_version_info_size_w(state, name_va, 0) == 0
         assert win32_rt_base.tls_get_last_error() == ERROR_FILE_NOT_FOUND
+
+        // Final-component symlink is rejected (O_NOFOLLOW bounded read).
+        std.sys.Fs.symlink(std.path.join(root, "good.dll"), std.path.join(root, "link.dll"))?
+        put_wstr(name_va, "C:\\link.dll")
+        assert get_file_version_info_size_w(state, name_va, 0) == 0
+
+        // Deeply nested VS_VERSIONINFO under StringFileInfo is rejected without stack overflow.
+        let nested = build_ver_string("K", "V")
+        for _ in 0u64..(MAX_VERSION_NODE_DEPTH + 4) {
+            nested = build_ver_node("N", 0u16, 0u16, [], nested.view_of())
+        }
+        let sfi = build_ver_node("StringFileInfo", 0u16, 0u16, [], nested.view_of())
+        let deep_root = build_ver_node("VS_VERSION_INFO", 0u16, 0u16, [], sfi.view_of())
+        assert pack_version_block(deep_root.view_of()).is_none()
+        let deep_pe = build_pe64_with_rsrc(.Some(deep_root), .None)
+        std.sys.Fs.write(std.path.join(root, "deep.dll"), deep_pe)?
+        put_wstr(name_va, "C:\\deep.dll")
+        assert get_file_version_info_size_w(state, name_va, 0) == 0
+        assert win32_rt_base.tls_get_last_error() == ERROR_RESOURCE_DATA_NOT_FOUND
     }
 }
 

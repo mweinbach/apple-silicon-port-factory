@@ -928,6 +928,9 @@ int32_t aspf_win_create(const AspfWinDesc *desc, uint64_t *out_handle) {
                                                     styleMask:style
                                                       backing:NSBackingStoreBuffered
                                                         defer:NO];
+                if (win != nil) {
+                    win.releasedWhenClosed = NO;
+                }
                 view = [[AspfMetalView alloc] initWithFrame:NSMakeRect(0.0, 0.0, (CGFloat)desc->width, (CGFloat)desc->height)];
                 delegate = [AspfWindowDelegate new];
                 holder = [AspfWindowHolder new];
@@ -946,7 +949,6 @@ int32_t aspf_win_create(const AspfWinDesc *desc, uint64_t *out_handle) {
                     if (metalLayer == nil) {
                         rc = ASPF_WIN_ERR_OBJC;
                     } else {
-                        win.releasedWhenClosed = NO;
                         win.collectionBehavior = NSWindowCollectionBehaviorFullScreenNone;
                         win.acceptsMouseMovedEvents = YES;
                         win.title = title;
@@ -1065,14 +1067,21 @@ int32_t aspf_win_destroy(uint64_t handle) {
         AspfWindow *win = nil;
         AspfMetalView *view = nil;
         AspfWindowDelegate *delegate = nil;
+        if (entry->holder_cf != NULL) {
+            holder = (AspfWindowHolder *)CFBridgingRelease(entry->holder_cf);
+            entry->holder_cf = NULL;
+        }
         @try {
             if (entry->cursor_locked != 0u) {
                 entry->cursor_locked = 0u;
                 aspf_win_cursor_lock_release_one();
             }
-            if (entry->holder_cf != NULL) {
-                holder = (AspfWindowHolder *)CFBridgingRelease(entry->holder_cf);
-                entry->holder_cf = NULL;
+        } @catch (NSException *ex) {
+            (void)ex;
+            rc = ASPF_WIN_ERR_OBJC;
+        }
+        @try {
+            if (holder != nil) {
                 delegate = holder.delegate;
                 view = holder.view;
                 win = holder.window;

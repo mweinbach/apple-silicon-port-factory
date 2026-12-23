@@ -278,7 +278,20 @@ priv fn format_image_type(
     }
 }
 
-priv fn mark_host_shared_rec(m: SpvModule, tid: u32, mut set: Set<u32>) fails { SpirvMslError } {
+priv const MAX_TYPE_DEPTH: u32 = 128u32
+priv const MAX_CALL_DEPTH: u32 = 128u32
+priv const MAX_CONST_DEPTH: u32 = 128u32
+priv const MAX_CONST_EXPANSION_NODES: u64 = 65_536u64
+
+priv fn mark_host_shared_rec(
+    m: SpvModule,
+    tid: u32,
+    depth: u32,
+    mut set: Set<u32>,
+) fails { SpirvMslError } {
+    if depth > MAX_TYPE_DEPTH {
+        fail err_unsupported(0u32, "type nesting exceeds maximum depth $MAX_TYPE_DEPTH")
+    }
     let ti = get_type_idx(m, tid)?
     match m.types[ti].kind {
         .Struct { members } => {
@@ -286,32 +299,42 @@ priv fn mark_host_shared_rec(m: SpvModule, tid: u32, mut set: Set<u32>) fails { 
                 return
             }
             for mi in 0u64..members.len() {
-                mark_host_shared_rec(m, members[mi], mut set)?
+                mark_host_shared_rec(m, members[mi], depth + 1u32, mut set)?
             }
         }
         .Array { elem, .. } | .RuntimeArray { elem } => {
-            mark_host_shared_rec(m, elem, mut set)?
+            mark_host_shared_rec(m, elem, depth + 1u32, mut set)?
         }
         _ => {}
     }
 }
 
-priv fn mark_used_structs_rec(m: SpvModule, tid: u32, mut set: Set<u32>) fails { SpirvMslError } {
+priv fn mark_used_structs_rec(
+    m: SpvModule,
+    tid: u32,
+    depth: u32,
+    mut seen: Set<u32>,
+    mut set: Set<u32>,
+) fails { SpirvMslError } {
+    if !seen.insert(tid) {
+        return
+    }
+    if depth > MAX_TYPE_DEPTH {
+        fail err_unsupported(0u32, "type nesting exceeds maximum depth $MAX_TYPE_DEPTH")
+    }
     let ti = get_type_idx(m, tid)?
     match m.types[ti].kind {
         .Struct { members } => {
-            if !set.insert(tid) {
-                return
-            }
+            let _ = set.insert(tid)
             for mi in 0u64..members.len() {
-                mark_used_structs_rec(m, members[mi], mut set)?
+                mark_used_structs_rec(m, members[mi], depth + 1u32, mut seen, mut set)?
             }
         }
         .Array { elem, .. } | .RuntimeArray { elem } => {
-            mark_used_structs_rec(m, elem, mut set)?
+            mark_used_structs_rec(m, elem, depth + 1u32, mut seen, mut set)?
         }
         .Pointer { pointee, .. } => {
-            mark_used_structs_rec(m, pointee, mut set)?
+            mark_used_structs_rec(m, pointee, depth + 1u32, mut seen, mut set)?
         }
         _ => {}
     }
@@ -329,12 +352,13 @@ priv fn build_type_registry(m: SpvModule) -> TypeRegistry fails { SpirvMslError 
     }
     let iface_structs: Set<u32> = Set.new()
     let non_iface_structs: Set<u32> = Set.new()
+    let used_seen: Set<u32> = Set.new()
     for gi in 0u64..m.globals.len() {
         let g = m.globals[gi]
         let pt = pointee_type_of(m, g.ptr_ty)?
         if is_host_shared_sc(g.storage_class) {
-            mark_host_shared_rec(m, pt, mut regs.host_shared_structs)?
-            mark_used_structs_rec(m, pt, mut non_iface_structs)?
+            mark_host_shared_rec(m, pt, 0u32, mut regs.host_shared_structs)?
+            mark_used_structs_rec(m, pt, 0u32, mut used_seen, mut non_iface_structs)?
         } else if g.storage_class == spirv_decode.StorageClass.INPUT
             || g.storage_class == spirv_decode.StorageClass.OUTPUT
         {
@@ -343,17 +367,17 @@ priv fn build_type_registry(m: SpvModule) -> TypeRegistry fails { SpirvMslError 
                 let _ = iface_structs.insert(pt)
             }
         } else {
-            mark_used_structs_rec(m, pt, mut non_iface_structs)?
+            mark_used_structs_rec(m, pt, 0u32, mut used_seen, mut non_iface_structs)?
         }
     }
     for fi in 0u64..m.funcs.len() {
-        mark_used_structs_rec(m, m.funcs[fi].ret_ty, mut non_iface_structs)?
+        mark_used_structs_rec(m, m.funcs[fi].ret_ty, 0u32, mut used_seen, mut non_iface_structs)?
         for pi in 0u64..m.funcs[fi].params.len() {
-            mark_used_structs_rec(m, m.funcs[fi].params[pi].ty, mut non_iface_structs)?
+            mark_used_structs_rec(m, m.funcs[fi].params[pi].ty, 0u32, mut used_seen, mut non_iface_structs)?
         }
         for li in 0u64..m.funcs[fi].locals.len() {
             let pt = pointee_type_of(m, m.funcs[fi].locals[li].ptr_ty)?
-            mark_used_structs_rec(m, pt, mut non_iface_structs)?
+            mark_used_structs_rec(m, pt, 0u32, mut used_seen, mut non_iface_structs)?
         }
     }
     let iface_items = iface_structs.items_view()
@@ -363,12 +387,12 @@ priv fn build_type_registry(m: SpvModule) -> TypeRegistry fails { SpirvMslError 
             let _ = regs.iface_only_structs.insert(sid)
         }
     }
-    let visited: Set<u32> = Set.new()
+    let active: Set<u32> = Set.new()
     for ti in 0u64..m.types.len() {
         if m.types[ti].kind is .Struct { .. } {
             let sid = m.types[ti].id
             if !regs.iface_only_structs.contains(sid) {
-                ensure_struct_layout(m, sid, mut regs, mut visited)?
+                ensure_struct_layout(m, sid, 0u32, mut regs, mut active)?
             }
         }
     }
@@ -378,9 +402,13 @@ priv fn build_type_registry(m: SpvModule) -> TypeRegistry fails { SpirvMslError 
 priv fn ensure_strided_array(
     m: SpvModule,
     arr_ty: u32,
+    depth: u32,
     mut regs: TypeRegistry,
-    mut visited: Set<u32>,
+    mut active: Set<u32>,
 ) -> StridedArrayInfo fails { SpirvMslError } {
+    if depth > MAX_TYPE_DEPTH {
+        fail err_unsupported(0u32, "type nesting exceeds maximum depth $MAX_TYPE_DEPTH")
+    }
     if map_get_u64(regs.strided_array_idx, arr_ty) is .Some(idx) {
         return regs.strided_arrays[idx]
     }
@@ -389,7 +417,7 @@ priv fn ensure_strided_array(
         .Array { elem, .. } | .RuntimeArray { elem } => elem
         _ => fail err_invalid("expected array type for %$arr_ty")
     }
-    let nat = compute_type_layout(m, elem_ty, false, false, true, mut regs, mut visited)?
+    let nat = compute_type_layout(m, elem_ty, false, false, true, depth + 1u32, mut regs, mut active)?
     if nat.has_runtime_array {
         fail err_invalid("nested RuntimeArray is not allowed in %$arr_ty")
     }
@@ -515,9 +543,13 @@ priv fn compute_type_layout(
     packed: bool,
     row_major: bool,
     host_shared: bool,
+    depth: u32,
     mut regs: TypeRegistry,
-    mut visited: Set<u32>,
+    mut active: Set<u32>,
 ) -> LayoutInfo fails { SpirvMslError } {
+    if depth > MAX_TYPE_DEPTH {
+        fail err_unsupported(0u32, "type nesting exceeds maximum depth $MAX_TYPE_DEPTH")
+    }
     let ti = get_type_idx(m, tid)?
     match m.types[ti].kind {
         .Bool | .Int { .. } | .Float { .. } => {
@@ -551,11 +583,11 @@ priv fn compute_type_layout(
         .Array { elem, .. } => {
             let len = map_get_u32(m.array_lens, tid) ?? 1u32
             if host_shared {
-                let info = ensure_strided_array(m, tid, mut regs, mut visited)?
+                let info = ensure_strided_array(m, tid, depth + 1u32, mut regs, mut active)?
                 let total = checked_mul32(info.stride, len, "array size")?
                 LayoutInfo { size: total, align: info.elem_align, has_runtime_array: false }
             } else {
-                let el = compute_type_layout(m, elem, false, false, false, mut regs, mut visited)?
+                let el = compute_type_layout(m, elem, false, false, false, depth + 1u32, mut regs, mut active)?
                 let stride = align_up32(el.size, el.align, "array stride")?
                 let total = checked_mul32(stride, len, "array size")?
                 LayoutInfo { size: total, align: el.align, has_runtime_array: false }
@@ -563,15 +595,15 @@ priv fn compute_type_layout(
         }
         .RuntimeArray { elem } => {
             if host_shared {
-                let info = ensure_strided_array(m, tid, mut regs, mut visited)?
+                let info = ensure_strided_array(m, tid, depth + 1u32, mut regs, mut active)?
                 LayoutInfo { size: 0u32, align: info.elem_align, has_runtime_array: true }
             } else {
-                let el = compute_type_layout(m, elem, false, false, false, mut regs, mut visited)?
+                let el = compute_type_layout(m, elem, false, false, false, depth + 1u32, mut regs, mut active)?
                 LayoutInfo { size: 0u32, align: el.align, has_runtime_array: true }
             }
         }
         .Struct { .. } => {
-            ensure_struct_layout(m, tid, mut regs, mut visited)?
+            ensure_struct_layout(m, tid, depth + 1u32, mut regs, mut active)?
             let si = map_get_u64(regs.struct_layout_idx, tid) ?? 0u64
             let sl = regs.struct_layouts[si]
             LayoutInfo { size: sl.size, align: sl.align, has_runtime_array: sl.has_runtime_array }
@@ -583,13 +615,19 @@ priv fn compute_type_layout(
 priv fn ensure_struct_layout(
     m: SpvModule,
     sid: u32,
+    depth: u32,
     mut regs: TypeRegistry,
-    mut visited: Set<u32>,
+    mut active: Set<u32>,
 ) fails { SpirvMslError } {
     if regs.struct_layout_idx.contains(sid) {
         return
     }
-    let _ = visited.insert(sid)
+    if depth > MAX_TYPE_DEPTH {
+        fail err_unsupported(0u32, "type nesting exceeds maximum depth $MAX_TYPE_DEPTH")
+    }
+    if !active.insert(sid) {
+        fail err_invalid("cyclic struct type %$sid")
+    }
     let ti = get_type_idx(m, sid)?
     let member_ids = match m.types[ti].kind {
         .Struct { members } => copy_words(members)
@@ -699,7 +737,7 @@ priv fn ensure_struct_layout(
                 }
             }
         }
-        let lay = compute_type_layout(m, mty, use_packed, is_row_major, is_host, mut regs, mut visited)?
+        let lay = compute_type_layout(m, mty, use_packed, is_row_major, is_host, depth + 1u32, mut regs, mut active)?
         if lay.has_runtime_array {
             if pos + 1 != count {
                 fail err_invalid("RuntimeArray must be the last member of struct %$sid")
@@ -772,10 +810,23 @@ priv fn ensure_struct_layout(
     })
     regs.struct_layout_idx.insert(sid, idx)
     regs.struct_order.push(sid)
+    let _ = active.remove(sid)
 }
 
 /// Format an unpacked (value-domain) MSL type name for `tid`.
 priv fn format_msl_type(m: SpvModule, regs: TypeRegistry, tid: u32) -> str fails { SpirvMslError } {
+    format_msl_type_rec(m, regs, tid, 0u32)?
+}
+
+priv fn format_msl_type_rec(
+    m: SpvModule,
+    regs: TypeRegistry,
+    tid: u32,
+    depth: u32,
+) -> str fails { SpirvMslError } {
+    if depth > MAX_TYPE_DEPTH {
+        fail err_unsupported(0u32, "type nesting exceeds maximum depth $MAX_TYPE_DEPTH")
+    }
     let ti = get_type_idx(m, tid)?
     match m.types[ti].kind {
         .Void | .Bool | .Int { .. } | .Float { .. } => scalar_msl_name(m.types[ti].kind, 0u32)?
@@ -790,7 +841,7 @@ priv fn format_msl_type(m: SpvModule, regs: TypeRegistry, tid: u32) -> str fails
         }
         .Array { elem, .. } => {
             let len = map_get_u32(m.array_lens, tid) ?? 1u32
-            let et = format_msl_type(m, regs, elem)?
+            let et = format_msl_type_rec(m, regs, elem, depth + 1u32)?
             "array<$et, $len>"
         }
         .Struct { .. } => "s_$tid"
@@ -993,10 +1044,23 @@ priv fn fmt_zero_value(m: SpvModule, regs: TypeRegistry, tid: u32) -> str fails 
 }
 
 priv fn format_const_id(m: SpvModule, regs: TypeRegistry, cid: u32) -> str fails { SpirvMslError } {
+    let active: Set<u32> = Set.new()
+    let budget: u64 = MAX_CONST_EXPANSION_NODES
+    format_const_id_rec(m, regs, cid, 0u32, mut active, mut budget)?
+}
+
+priv fn format_const_id_rec(
+    m: SpvModule,
+    regs: TypeRegistry,
+    cid: u32,
+    depth: u32,
+    mut active: Set<u32>,
+    mut budget: u64,
+) -> str fails { SpirvMslError } {
     let .Some(ci) = map_get_u64(m.const_idx, cid) else {
         fail err_invalid("unknown constant ID %$cid")
     }
-    format_const_literal(m, regs, m.consts[ci], false)?
+    format_const_literal_rec(m, regs, m.consts[ci], false, depth, mut active, mut budget)?
 }
 
 priv fn format_const_literal(
@@ -1005,6 +1069,33 @@ priv fn format_const_literal(
     c: ConstDef,
     force_default: bool,
 ) -> str fails { SpirvMslError } {
+    let active: Set<u32> = Set.new()
+    let budget: u64 = MAX_CONST_EXPANSION_NODES
+    format_const_literal_rec(m, regs, c, force_default, 0u32, mut active, mut budget)?
+}
+
+priv fn format_const_literal_rec(
+    m: SpvModule,
+    regs: TypeRegistry,
+    c: ConstDef,
+    force_default: bool,
+    depth: u32,
+    mut active: Set<u32>,
+    mut budget: u64,
+) -> str fails { SpirvMslError } {
+    if depth > MAX_CONST_DEPTH {
+        fail err_unsupported(
+            spirv_decode.Op.CONSTANT_COMPOSITE,
+            "constant composite nesting exceeds maximum depth $MAX_CONST_DEPTH",
+        )
+    }
+    if budget == 0u64 {
+        fail err_unsupported(
+            spirv_decode.Op.CONSTANT_COMPOSITE,
+            "constant composite expansion exceeds maximum size $MAX_CONST_EXPANSION_NODES",
+        )
+    }
+    budget -= 1u64
     if c.is_spec && !force_default {
         if get_deco_opt(m, c.id) is .Some(di) && m.decos[di].spec_id.is_some() {
             return "v_${c.id}"
@@ -1054,12 +1145,16 @@ priv fn format_const_literal(
             }
         }
         .Composite(elems) => {
-            match m.types[ti].kind {
+            if !active.insert(c.id) {
+                fail err_invalid("cyclic constant composite involving %${c.id}")
+            }
+            let next_depth = depth + 1u32
+            let rendered: str = match m.types[ti].kind {
                 .Vector { .. } | .Matrix { .. } => {
                     let s = "${format_msl_type(m, regs, c.ty)?}("
                     for i in 0u64..elems.len() {
                         if i > 0 { s.push(", ") }
-                        s.push(format_const_id(m, regs, elems[i])?)
+                        s.push(format_const_id_rec(m, regs, elems[i], next_depth, mut active, mut budget)?)
                     }
                     s.push(")")
                     s
@@ -1068,7 +1163,7 @@ priv fn format_const_literal(
                     let s = "${format_msl_type(m, regs, c.ty)?}{"
                     for i in 0u64..elems.len() {
                         if i > 0 { s.push(", ") }
-                        s.push(format_const_id(m, regs, elems[i])?)
+                        s.push(format_const_id_rec(m, regs, elems[i], next_depth, mut active, mut budget)?)
                     }
                     s.push("}")
                     s
@@ -1095,7 +1190,7 @@ priv fn format_const_literal(
                                 if oi >= elems.len() {
                                     fail err_invalid("OpConstantComposite %${c.id} missing member $oi")
                                 }
-                                let ev = format_const_id(m, regs, elems[oi])?
+                                let ev = format_const_id_rec(m, regs, elems[oi], next_depth, mut active, mut budget)?
                                 if ml.is_packed {
                                     let mti = get_type_idx(m, ml.member_ty)?
                                     match m.types[mti].kind {
@@ -1116,7 +1211,7 @@ priv fn format_const_literal(
                     } else {
                         for i in 0u64..elems.len() {
                             if i > 0 { s.push(", ") }
-                            s.push(format_const_id(m, regs, elems[i])?)
+                            s.push(format_const_id_rec(m, regs, elems[i], next_depth, mut active, mut budget)?)
                         }
                     }
                     s.push("}")
@@ -1124,6 +1219,8 @@ priv fn format_const_literal(
                 }
                 _ => fail err_invalid("invalid OpConstantComposite type for %${c.id}")
             }
+            let _ = active.remove(c.id)
+            rendered
         }
     }
 }

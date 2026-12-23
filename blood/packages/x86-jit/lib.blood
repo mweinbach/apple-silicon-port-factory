@@ -329,13 +329,13 @@ pub fn compile_block_outcome(
     let i: u64 = 0u64
     while i < n && count < opts.max_insns {
         let ins = insns[i]
+        let ilen = ins.len.to_u32()
+        if guest_bytes > std.u32.MAX - ilen {
+            break
+        }
         let step = lower_one_insn(mut em, ins, count, expected_rip)
         match step {
             .Continue => {
-                let ilen = ins.len.to_u32()
-                if guest_bytes > std.u32.MAX - ilen {
-                    break
-                }
                 count += 1u32
                 guest_bytes += ilen
                 let nxt = ins.next_ip()
@@ -346,10 +346,7 @@ pub fn compile_block_outcome(
                 }
             }
             .Terminated { exit_reason: er, next_rip: nr, branch_target: bt } => {
-                let ilen = ins.len.to_u32()
-                if guest_bytes <= std.u32.MAX - ilen {
-                    guest_bytes += ilen
-                }
+                guest_bytes += ilen
                 count += 1u32
                 terminated = true
                 exit_reason = er

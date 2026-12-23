@@ -360,14 +360,22 @@ priv fn dedup_sorted_strs(mut xs: Vec<str>) {
     xs.truncate(write)
 }
 
-/// Read a file from `std.sys.Fs` as raw bytes, rejecting empty/NUL paths cleanly.
+/// Maximum file size read by `read_file_bytes` (512 MiB).
+priv const MAX_AUDIT_FILE_BYTES: u64 = 512 * 1024 * 1024
+
+/// Read a regular file from `std.sys.Fs` as raw bytes (bounded to
+/// `MAX_AUDIT_FILE_BYTES`, refusing a final-component symlink), rejecting
+/// empty/NUL paths cleanly.
 priv fn read_file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { AuditError } {
     if path.is_empty() || path_contains_nul(path) {
         fail .InvalidPath { path: path.clone(), reason: "empty or contains NUL byte" }
     }
-    try { std.sys.Fs.read(path)? } catch {
+    let buf = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, MAX_AUDIT_FILE_BYTES)?
+    } catch {
         e => fail map_io_err(path, "read", e)
     }
+    std.bytes.Bytes.into_vec(move buf)
 }
 
 /// Parse a PE32+ file buffer, mapping `pe_image.PeError` into `AuditError.Pe`.

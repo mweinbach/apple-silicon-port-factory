@@ -1145,10 +1145,18 @@ priv fn decode_bscd_selected(
             fail .InvalidInput { message: "non-zero reserved bytes in BSCD header" }
         }
     }
+    if header_count.to_u64() > BSCD_MAX_SHADERS {
+        fail .InvalidInput { message: "BSCD header shader_count $header_count exceeds maximum $BSCD_MAX_SHADERS" }
+    }
+    if !decode_all && requested.len() > BSCD_MAX_SHADERS {
+        fail .InvalidInput { message: "requested shader count exceeds BSCD maximum $BSCD_MAX_SHADERS" }
+    }
     let folders = decode_bscd_cab(archive[BSCD_HEADER_SIZE..archive.len()])?
     let max_plus_one: u64 = 0u64
+    let total_members: u64 = 0u64
     for folder in folders {
         for m in folder.members {
+            total_members = checked_add(total_members, 1u64, "BSCD member count")?
             let next = checked_add(m.shader_index.to_u64(), 1u64, "BSCD shader index")?
             if next > max_plus_one {
                 max_plus_one = next
@@ -1159,6 +1167,14 @@ priv fn decode_bscd_selected(
     if header_count != total {
         fail .InvalidInput {
             message: "BSCD header shader_count $header_count disagrees with members ($total)"
+        }
+    }
+    if total.to_u64() > BSCD_MAX_SHADERS {
+        fail .InvalidInput { message: "BSCD total shaders $total exceeds maximum $BSCD_MAX_SHADERS" }
+    }
+    if decode_all && total.to_u64() > total_members {
+        fail .InvalidInput {
+            message: "BSCD archive declares $total shaders with only $total_members members"
         }
     }
 
@@ -1514,6 +1530,7 @@ priv fn parse_rdef_chunk(
     }
 
     let cbuffers: Vec<ConstantBufferInfo> = []
+    let total_vars: u64 = 0u64
     if cb_count > 0 {
         let cb_bytes = checked_mul(cb_count, cb_stride, "RDEF constant buffers")?
         let _ = checked_span(cb_offset, cb_bytes, rdef.len(), "RDEF constant buffers")?
@@ -1522,8 +1539,9 @@ priv fn parse_rdef_chunk(
             let name = read_rdef_cstr(rdef, std.bytes.load_u32_le(rdef, o).to_u64(), "RDEF cbuffer name")?
             let var_count = std.bytes.load_u32_le(rdef, o + 4).to_u64()
             let var_off = std.bytes.load_u32_le(rdef, o + 8).to_u64()
-            if var_count > RDEF_MAX_RECORDS {
-                fail .InvalidInput { message: "RDEF cbuffer variable count exceeds limit" }
+            total_vars = checked_add(total_vars, var_count, "RDEF total cbuffer variables")?
+            if var_count > RDEF_MAX_RECORDS || total_vars > RDEF_MAX_RECORDS {
+                fail .InvalidInput { message: "RDEF cbuffer variable count exceeds limit $RDEF_MAX_RECORDS" }
             }
             let vars: Vec<ConstantBufferVariable> = []
             if var_count > 0 {

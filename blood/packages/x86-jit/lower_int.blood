@@ -315,11 +315,10 @@ priv fn store_op0_reuse_addr(mut em: Emitter, ins: x86_ir.DecodedInsn, bits: u32
     }
 }
 
-priv fn emit_add_sub_core(
+priv fn emit_add_sub_compute(
     mut em: Emitter,
     bits: u32,
     is_sub: bool,
-    write_cf: bool,
     a_reg: u32,
     b_reg: u32,
     res_reg: u32,
@@ -330,11 +329,40 @@ priv fn emit_add_sub_core(
         em.a.lsl_i(false, R_T4, b_reg, sh)
         em.a.addsub_rr(false, is_sub, true, R_T5, R_T3, R_T4, 0u32)
         em.a.lsr_i(false, res_reg, R_T5, sh)
-        emit_store_nzcv_flags(mut em, res_reg, write_cf, is_sub, true)
     } else {
         let x = bits == 64u32
         em.a.addsub_rr(x, is_sub, true, res_reg, a_reg, b_reg, 0u32)
-        emit_store_nzcv_flags(mut em, res_reg, write_cf, is_sub, true)
+    }
+}
+
+/// Commit a `.Mem` destination store before updating `Cpu` flags (preserving
+/// ARM64 `NZCV` in `R_TMP2` across TSO's alignment test) so a faulting store
+/// leaves architectural flags untouched.
+priv fn emit_store_then_nzcv_flags(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    bits: u32,
+    res_reg: u32,
+    write_dst: bool,
+    write_cf: bool,
+    invert_c: bool,
+    write_zf: bool,
+) {
+    if write_dst && ins.op(0u8).kind == .Mem {
+        let preserve_nzcv = em.opts.tso && bits != 8u32
+        if preserve_nzcv {
+            em.a.mrs_nzcv(R_TMP2)
+        }
+        emit_store_mem(mut em, R_ADDR, bits, res_reg)
+        if preserve_nzcv {
+            em.a.msr_nzcv(R_TMP2)
+        }
+        emit_store_nzcv_flags(mut em, res_reg, write_cf, invert_c, write_zf)
+    } else {
+        emit_store_nzcv_flags(mut em, res_reg, write_cf, invert_c, write_zf)
+        if write_dst {
+            store_op0_reuse_addr(mut em, ins, bits, res_reg)
+        }
     }
 }
 
@@ -348,10 +376,8 @@ priv fn lower_add_sub(
         .Ok(b) => b
         .Err(r) => return .Bailout(r)
     }
-    emit_add_sub_core(mut em, bits, is_sub, true, R_T0, R_T1, R_T2)
-    if write_dst {
-        store_op0_reuse_addr(mut em, ins, bits, R_T2)
-    }
+    emit_add_sub_compute(mut em, bits, is_sub, R_T0, R_T1, R_T2)
+    emit_store_then_nzcv_flags(mut em, ins, bits, R_T2, write_dst, true, is_sub, true)
     .Continue
 }
 
@@ -382,7 +408,7 @@ priv fn lower_adc_sbb(mut em: Emitter, ins: x86_ir.DecodedInsn, is_sbb: bool) ->
             em.a.sbcs(false, true, R_T5, R_T3, R_T4)
         }
         em.a.lsr_i(false, R_T2, R_T5, sh)
-        emit_store_nzcv_flags(mut em, R_T2, true, is_sbb, false)
+        emit_store_then_nzcv_flags(mut em, ins, bits, R_T2, true, true, is_sbb, false)
         em.a.addsub_ri(false, true, true, R_ZR, R_T2, 0u32, false)
         em.a.cset(R_TMP, a64_encode.EQ)
         em.a.str(8u32, R_TMP, R_CPU, O_ZF)
@@ -395,9 +421,8 @@ priv fn lower_adc_sbb(mut em: Emitter, ins: x86_ir.DecodedInsn, is_sbb: bool) ->
             em.a.addsub_rr(false, true, true, R_ZR, R_ZR, R_T5, 0u32)
             em.a.sbcs(x, true, R_T2, R_T0, R_T1)
         }
-        emit_store_nzcv_flags(mut em, R_T2, true, is_sbb, true)
+        emit_store_then_nzcv_flags(mut em, ins, bits, R_T2, true, true, is_sbb, true)
     }
-    store_op0_reuse_addr(mut em, ins, bits, R_T2)
     .Continue
 }
 
@@ -413,10 +438,10 @@ priv fn lower_logic(
     }
     let x = bits == 64u32
     em.a.logic_rr(x, opc, R_T2, R_T0, R_T1, 0u32, 0u32)
-    emit_set_logic_flags(mut em, R_T2, bits)
     if write_dst {
         store_op0_reuse_addr(mut em, ins, bits, R_T2)
     }
+    emit_set_logic_flags(mut em, R_T2, bits)
     .Continue
 }
 
@@ -434,8 +459,8 @@ priv fn lower_inc_dec(mut em: Emitter, ins: x86_ir.DecodedInsn, is_dec: bool) ->
     emit_read_int_op(mut em, ins, 0u8, bits, R_T0)
     em.a.movz(true, R_T1, 1u32, 0u32)
     // `INC`/`DEC` preserve `CF` while updating `ZF`/`SF`/`OF`/`PFV`.
-    emit_add_sub_core(mut em, bits, is_dec, false, R_T0, R_T1, R_T2)
-    store_op0_reuse_addr(mut em, ins, bits, R_T2)
+    emit_add_sub_compute(mut em, bits, is_dec, R_T0, R_T1, R_T2)
+    emit_store_then_nzcv_flags(mut em, ins, bits, R_T2, true, false, is_dec, true)
     .Continue
 }
 
@@ -452,8 +477,8 @@ priv fn lower_neg(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
     }
     emit_read_int_op(mut em, ins, 0u8, bits, R_T1)
     em.a.movz(true, R_T0, 0u32, 0u32)
-    emit_add_sub_core(mut em, bits, true, true, R_T0, R_T1, R_T2)
-    store_op0_reuse_addr(mut em, ins, bits, R_T2)
+    emit_add_sub_compute(mut em, bits, true, R_T0, R_T1, R_T2)
+    emit_store_then_nzcv_flags(mut em, ins, bits, R_T2, true, true, true, true)
     .Continue
 }
 
@@ -607,10 +632,10 @@ priv fn lower_shift(mut em: Emitter, ins: x86_ir.DecodedInsn, kind: u8) -> Lower
         emit_zext(mut em, R_T2, bits)
     }
 
+    store_op0_reuse_addr(mut em, ins, bits, R_T2)
     em.a.str(8u32, R_T3, R_CPU, O_CF)
     em.a.str(8u32, R_T4, R_CPU, O_OF)
     emit_set_szp(mut em, R_T2, bits)
-    store_op0_reuse_addr(mut em, ins, bits, R_T2)
 
     if bits == 32u32 && ins.op(0u8).kind == .Reg {
         let done = em.a.b()
@@ -642,9 +667,11 @@ priv fn lower_cmov(mut em: Emitter, ins: x86_ir.DecodedInsn, cc: x86_ir.CondCode
     if bits != 16u32 && bits != 32u32 && bits != 64u32 {
         return .Bailout(.UnsupportedWidth { bits })
     }
+    // Per Intel SDM, `CMOVcc` always reads its source operand (faulting on
+    // invalid `[mem]`) even when the condition evaluates false.
+    emit_read_int_op(mut em, ins, 1u8, bits, R_T0)
     emit_eval_cond(mut em, cc, R_T2)
     let untaken = em.a.cbz(false, R_T2)
-    emit_read_int_op(mut em, ins, 1u8, bits, R_T0)
     emit_store_gpr(mut em, op0.reg, R_T0)
     if bits == 32u32 {
         // Hardware zeroes the upper 32 bits of a 32-bit GPR dest even when untaken.

@@ -1503,10 +1503,14 @@ pub fn parse_reg_v5_into(mut hive: Hive, input: str) fails { RegParseError } {
     }
 }
 
-/// Read a `.reg` v5 file from `path` via `std.sys.Fs` and parse it into a `Hive`.
+priv const MAX_REG_FILE_BYTES: u64 = 64 * 1024 * 1024
+
+/// Read a regular `.reg` v5 file from `path` via `std.sys.Fs` (bounded to
+/// `MAX_REG_FILE_BYTES`, refusing a final-component symlink) and parse it into a `Hive`.
 pub fn load_file(path: str) -> Hive needs { std.sys.Fs } fails { RegFileError } {
     let raw = try {
-        std.sys.Fs.read_text(path)?
+        let buf = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_REG_FILE_BYTES)?
+        std.bytes.Bytes.into_str(move buf)?
     } catch {
         std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), detail: "$kind" }
         std.Malformed { .. } => fail .InvalidUtf8 { path: path.clone() }
@@ -1518,11 +1522,11 @@ pub fn load_file(path: str) -> Hive needs { std.sys.Fs } fails { RegFileError } 
     }
 }
 
-/// Serialize `hive` as `.reg` v5 text and write it to `path` via `std.sys.Fs`.
+/// Serialize `hive` as `.reg` v5 text and atomically replace `path` via `std.sys.Fs`.
 pub fn save_file(hive: Hive, path: str) needs { std.sys.Fs } fails { RegFileError } {
     let text = format_reg_v5(hive)
     try {
-        std.sys.write_text(path, text)?
+        std.sys.Fs.write_atomic(path, text)?
     } catch {
         std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), detail: "$kind" }
     }

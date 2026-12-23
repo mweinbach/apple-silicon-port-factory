@@ -242,7 +242,13 @@ priv fn unpatch_links_to_rip(
             while j < nl {
                 let link = cache.slots[i].block.links[j]
                 if link.target_rip == target_rip && link.patched_host_addr != 0u64 {
-                    let patch_addr = cache.slots[i].block.host_addr + link.word_offset.to_u64() * 4u64
+                    let byte_off = link.word_offset.to_u64() * 4u64
+                    let hbytes = cache.slots[i].block.host_bytes.to_u64()
+                    let haddr = cache.slots[i].block.host_addr
+                    if hbytes < 4u64 || byte_off > hbytes - 4u64 || haddr > std.u64.MAX - byte_off {
+                        fail .InvalidLinkIndex
+                    }
+                    let patch_addr = haddr + byte_off
                     write_patch_word(patch_addr, A64_NOP)?
                     cache.slots[i].block.links[j].patched_host_addr = 0u64
                     cache.links_unpatched += 1u64
@@ -309,8 +315,8 @@ pub fn JitCache.insert(
             cache.slots[old_idx] = CacheSlot { live: false, block: empty_block() }
             cache.live_count -= 1u64
             cache.invalidations += 1u64
-            unpatch_links_to_rip(mut cache, entry_rip)?
             cache.free_slots.push(old_idx)
+            unpatch_links_to_rip(mut cache, entry_rip)?
         }
     }
     let slot_idx: u64 = if (try cache.free_slots.pop()) is .Ok(idx) {

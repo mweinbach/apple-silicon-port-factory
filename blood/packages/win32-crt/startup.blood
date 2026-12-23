@@ -156,6 +156,7 @@ pub struct CrtState {
     priv wenviron_ptr_va: u64
     priv commode_va: u64
     priv fmode_va: u64
+    priv exc_ptrs_mask_va: u64
     priv exc_ptrs_va: u64
     priv errno_slots: Map<u64, u64>
     priv doserrno_slots: Map<u64, u64>
@@ -236,7 +237,11 @@ pub fn CrtState.new(
     let wenviron_ptr_va = arena_alloc_or_oom(mut arena, 8, 8)?
     let commode_va = arena_alloc_or_oom(mut arena, 8, 8)?
     let fmode_va = arena_alloc_or_oom(mut arena, 8, 8)?
-    let exc_ptrs_va = arena_alloc_or_oom(mut arena, win32_abi_core.EXCEPTION_POINTERS_SIZE, 16)?
+    let exc_ptrs_pool_bytes = 16 + EXC_PTRS_POOL_SLOTS * win32_abi_core.EXCEPTION_POINTERS_SIZE
+    let exc_ptrs_pool_va = arena_alloc_or_oom(mut arena, exc_ptrs_pool_bytes, 16)?
+    let exc_ptrs_mask_va = exc_ptrs_pool_va
+    let exc_ptrs_va = exc_ptrs_pool_va + 16
+    let _ = guest_write_u64(exc_ptrs_mask_va, 0)
     let empty_ptr_array_va = arena_alloc_or_oom(mut arena, 8, 8)?
 
     let .Some(argv_array_va) = alloc_narrow_str_array(mut arena, config.args.view_of()) else {
@@ -286,6 +291,7 @@ pub fn CrtState.new(
         wenviron_ptr_va
         commode_va
         fmode_va
+        exc_ptrs_mask_va
         exc_ptrs_va
         errno_slots: Map.new()
         doserrno_slots: Map.new()
@@ -355,6 +361,7 @@ pub fn CrtState.destroy(mut s: CrtState) needs { port_guest_mem.GuestMemSys } {
     s.wenviron_ptr_va = 0
     s.commode_va = 0
     s.fmode_va = 0
+    s.exc_ptrs_mask_va = 0
     s.exc_ptrs_va = 0
 }
 

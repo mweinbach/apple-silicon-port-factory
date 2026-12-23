@@ -53,6 +53,10 @@ pub const LOC_END_RENDER: u32 = 0x20u32
 pub const MAX_CALLBACK_HISTORY: u64 = 1024u64
 
 priv const MAX_EXT_PCM_CACHE: u64 = 64u64
+/// Upper bound on quantum count accepted by `NativeSoundEngine.render_frames` (~11.6 min @ 48 kHz).
+priv const MAX_RENDER_FRAMES: u64 = 65_536u64
+/// Upper bound on total interleaved `f32` samples returned by `render_frames` (64M samples = 256 MiB).
+priv const MAX_RENDER_SAMPLES: u64 = 67_108_864u64
 
 /// In-memory captured audio buffer returned by `stop_output_capture`.
 pub struct CapturedOutput {
@@ -631,8 +635,23 @@ pub fn NativeSoundEngine.render_frames<S: wwise_format.data.AudioDataSource>(
     mut eng: NativeSoundEngine<S>,
     count: u64
 ) -> Vec<f32> needs { wwise_dsp.VdspFfi } fails { wwise_engine.EngineError } {
-    let stride = wwise_engine.FRAME * eng.renderer.opts.out_channels
-    let all: Vec<f32> = Vec.with_capacity(count * stride)
+    if count > MAX_RENDER_FRAMES {
+        fail .Overflow { detail: "render_frames count $count exceeds limit $MAX_RENDER_FRAMES" }
+    }
+    let stride = try {
+        port_bytes.checked_mul_u64(wwise_engine.FRAME, eng.renderer.opts.out_channels)?
+    } catch {
+        _ => fail .Overflow { detail: "render_frames stride overflow" }
+    }
+    let total_samples = try {
+        port_bytes.checked_mul_u64(count, stride)?
+    } catch {
+        _ => fail .Overflow { detail: "render_frames sample count overflow" }
+    }
+    if total_samples > MAX_RENDER_SAMPLES {
+        fail .Overflow { detail: "render_frames sample count $total_samples exceeds limit $MAX_RENDER_SAMPLES" }
+    }
+    let all: Vec<f32> = Vec.with_capacity(total_samples)
     let frame_buf: Vec<f32> = Vec.with_capacity(stride)
     for _ in 0u64..count {
         eng.render_audio_into(mut frame_buf)?

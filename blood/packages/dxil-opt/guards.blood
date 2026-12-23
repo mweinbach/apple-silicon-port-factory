@@ -1087,6 +1087,7 @@ priv fn guards_refine(
         if shader.refined_control_points {
             fail .Unsupported("refined control points require tessellation (deferred)")
         }
+        sync_unobserved_hints(shader, refined_map, mut hints)
         return 0u64
     }
     let roots: Vec<u64> = Vec.with_capacity(cands.len())
@@ -1131,5 +1132,32 @@ priv fn guards_refine(
         hints.record_refinement(c.choice.clone())
         count += 1u64
     }
+    sync_unobserved_hints(shader, refined_map, mut hints)
     count
+}
+
+/// Synchronize `hints.unobserved_phi_edges` with every surviving unrefined
+/// `undef` PHI incoming edge after `analyze_undef_phis_impl` has proved all
+/// such edges unobserved (keeps predecessor indices exact after CFG pruning).
+priv fn sync_unobserved_hints(
+    shader: dxil_parse.Shader,
+    refined_map: Map<u64, dxil_bind.PhiRefinement>,
+    mut hints: dxil_bind.OptHints,
+) {
+    hints.unobserved_phi_edges = Set.new()
+    for b in 0u64..shader.blocks.len() {
+        for inst in shader.blocks[b].code {
+            let .Phi(preds) = inst.op else { break }
+            let .Some(phi_id) = inst.result else { continue }
+            for k in 0u64..preds.len() {
+                if k >= inst.args.len() {
+                    break
+                }
+                let v = inst.args[k]
+                if shader.undef(v) && !refined_map.contains(v) {
+                    hints.record_unobserved_edge(phi_id, preds[k])
+                }
+            }
+        }
+    }
 }

@@ -789,3 +789,61 @@ test "d3dcompiler bscd round trip on real dxil fixture" {
         assert out_c.program() == orig_c.program()
     }
 }
+
+test "audit 228 bscd shader count cap rdef total var cap and toolchain leading dash" {
+    // Leading-dash path arguments rejected by toolchain arg builders.
+    let opts = CompileOptions.default_macos()
+    assert (try build_metal_compile_args("-bad.metal", "out.air", opts)) is .Err(.InvalidInput { .. })
+    assert (try build_metal_compile_args("in.metal", "-out.air", opts)) is .Err(.InvalidInput { .. })
+    assert (try build_metallib_link_args(["-a.air"], "out.metallib")) is .Err(.InvalidInput { .. })
+    assert (try build_metallib_link_args(["a.air"], "-out.metallib")) is .Err(.InvalidInput { .. })
+
+    // Overlapping RDEF cbuffer variable tables capped by total variables across cbuffers.
+    let var_count: u32 = 3000u32
+    let var_off: u32 = 28u32 + 2u32 * 24u32 + 16u32
+    let rdef = std.bytes.Bytes.zeroed(var_off.to_u64() + var_count.to_u64() * 24u64)
+    rdef.put_u32_le(0, 2u32) // cb_count
+    rdef.put_u32_le(4, 28u32) // cb_offset
+    rdef.put_u32_le(24, 28u32 + 2u32 * 24u32) // creator_off -> empty NUL string
+    for i in 0u64..2u64 {
+        let o = 28u64 + i * 24u64
+        rdef.put_u32_le(o, 28u32 + 2u32 * 24u32) // name_off -> ""
+        rdef.put_u32_le(o + 4, var_count)
+        rdef.put_u32_le(o + 8, var_off)
+    }
+    assert (try parse_rdef_chunk(rdef.view_of())) is .Err(.InvalidInput { .. })
+
+    // Sparse 1-member BSCD with huge shader_index matching header_count rejected before alloc.
+    provide { port_zlib.Zlib } {
+        let huge_cab = encode_bscd_cab([ArchiveEntry {
+            tag: BSCD_RAW_TAG
+            shader_index: 1_000_000u32
+            data: [1u8, 2u8, 3u8, 4u8]
+        }])?
+        let huge_arc = std.bytes.Bytes.with_capacity(BSCD_HEADER_SIZE + huge_cab.len())
+        huge_arc.push_bytes(b"BSCD")
+        huge_arc.push_u32_le(BSCD_VERSION_1_1)
+        huge_arc.push_u32_le(0u32)
+        huge_arc.push_u32_le(1_000_001u32)
+        let z16: [u8; 16] = [0u8; 16]
+        huge_arc.push_bytes(z16)
+        huge_arc.push_bytes(huge_cab)
+        assert (try decompress_shaders(huge_arc.view_of())) is .Err(.InvalidInput { .. })
+        assert (try decompress_shaders_indexed(huge_arc.view_of(), [1_000_000u32])) is .Err(.InvalidInput { .. })
+
+        // 1-member BSCD with header_count == BSCD_MAX_SHADERS still rejected by decompress_shaders (total > total_members).
+        let sparse_cab = encode_bscd_cab([ArchiveEntry {
+            tag: BSCD_RAW_TAG
+            shader_index: 65_534u32
+            data: [1u8, 2u8, 3u8, 4u8]
+        }])?
+        let sparse_arc = std.bytes.Bytes.with_capacity(BSCD_HEADER_SIZE + sparse_cab.len())
+        sparse_arc.push_bytes(b"BSCD")
+        sparse_arc.push_u32_le(BSCD_VERSION_1_1)
+        sparse_arc.push_u32_le(0u32)
+        sparse_arc.push_u32_le(65_535u32)
+        sparse_arc.push_bytes(z16)
+        sparse_arc.push_bytes(sparse_cab)
+        assert (try decompress_shaders(sparse_arc.view_of())) is .Err(.InvalidInput { .. })
+    }
+}

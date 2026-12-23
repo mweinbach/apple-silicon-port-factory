@@ -4,7 +4,6 @@
 
 #include "ca_bridge.h"
 
-#include <errno.h>
 #include <limits.h>
 #include <math.h>
 #include <string.h>
@@ -995,7 +994,7 @@ int32_t aspf_ca_default_device_info(
     if (name_buf != NULL && name_cap > 0u) {
         name_buf[0] = 0u;
     }
-    return -ENOTSUP;
+    return ASPF_CA_ERR_UNSUPPORTED;
 }
 
 uint64_t aspf_ca_stream_create(
@@ -1015,34 +1014,34 @@ uint64_t aspf_ca_stream_create(
 int32_t aspf_ca_stream_set_event_slot(uint64_t handle, uint64_t slot_va) {
     (void)handle;
     (void)slot_va;
-    return -ENOTSUP;
+    return ASPF_CA_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_ca_stream_start(uint64_t handle) {
     (void)handle;
-    return -ENOTSUP;
+    return ASPF_CA_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_ca_stream_stop(uint64_t handle) {
     (void)handle;
-    return -ENOTSUP;
+    return ASPF_CA_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_ca_stream_reset(uint64_t handle) {
     (void)handle;
-    return -ENOTSUP;
+    return ASPF_CA_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_ca_stream_get_capacity(uint64_t handle, uint32_t *out_capacity) {
     (void)handle;
     (void)out_capacity;
-    return -ENOTSUP;
+    return ASPF_CA_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_ca_stream_get_padding(uint64_t handle, uint32_t *out_padding) {
     (void)handle;
     (void)out_padding;
-    return -ENOTSUP;
+    return ASPF_CA_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_ca_stream_get_position(
@@ -1052,7 +1051,7 @@ int32_t aspf_ca_stream_get_position(
     (void)handle;
     (void)out_frames_played;
     (void)out_underruns;
-    return -ENOTSUP;
+    return ASPF_CA_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_ca_stream_write_f32(
@@ -1064,13 +1063,13 @@ int32_t aspf_ca_stream_write_f32(
     (void)interleaved;
     (void)frames;
     (void)out_written;
-    return -ENOTSUP;
+    return ASPF_CA_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_ca_stream_write_silence(uint64_t handle, uint32_t frames) {
     (void)handle;
     (void)frames;
-    return -ENOTSUP;
+    return ASPF_CA_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_ca_stream_pull_headless_f32(
@@ -1082,21 +1081,21 @@ int32_t aspf_ca_stream_pull_headless_f32(
     (void)out_interleaved;
     (void)frames;
     (void)out_read;
-    return -ENOTSUP;
+    return ASPF_CA_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_ca_stream_set_volume(uint64_t handle, float vol, uint32_t muted) {
     (void)handle;
     (void)vol;
     (void)muted;
-    return -ENOTSUP;
+    return ASPF_CA_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_ca_stream_get_volume(uint64_t handle, float *out_vol, uint32_t *out_muted) {
     (void)handle;
     (void)out_vol;
     (void)out_muted;
-    return -ENOTSUP;
+    return ASPF_CA_ERR_UNSUPPORTED;
 }
 
 void aspf_ca_stream_destroy(uint64_t handle) {
@@ -1110,11 +1109,11 @@ int32_t aspf_ca_set_thread_realtime(
     (void)period_ns;
     (void)computation_ns;
     (void)constraint_ns;
-    return -ENOTSUP;
+    return ASPF_CA_ERR_UNSUPPORTED;
 }
 
 int32_t aspf_ca_revert_thread_standard(void) {
-    return -ENOTSUP;
+    return ASPF_CA_ERR_UNSUPPORTED;
 }
 
 #endif /* __APPLE__ */

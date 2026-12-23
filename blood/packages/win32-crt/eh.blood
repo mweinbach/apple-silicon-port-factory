@@ -263,6 +263,79 @@ pub fn crt_longjmp_anchor(
 // `__C_specific_handler`, `__CxxFrameHandler4`, `__CxxFrameHandler3`, `_CxxThrowException`
 // ---------------------------------------------------------------------------
 
+priv const EXC_PTRS_POOL_SLOTS: u64 = 64
+
+priv fn exc_ptrs_fallback_page_len() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    if ps < win32_abi_core.EXCEPTION_POINTERS_SIZE { GUEST_PAGE_SIZE } else { ps }
+}
+
+/// Acquire an isolated, 16-byte-aligned `EXCEPTION_POINTERS` slot in guest
+/// memory for one `__C_specific_handler` filter search (safe across both nested
+/// SEH filter exceptions and concurrent threads without new TLS slots).
+/// Uses a lock-free 64-slot bitmap inside `CrtState`'s arena and falls back to
+/// a dedicated `PROT_RW` page when all 64 slots are simultaneously active.
+priv fn acquire_exc_ptrs_slot(
+    state: CrtState,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    if state.exc_ptrs_mask_va != 0 && state.exc_ptrs_va != 0 {
+        let cur: u64 = 0u64
+        while cur != std.u64.MAX {
+            let bit: u64 = 0
+            while bit < EXC_PTRS_POOL_SLOTS && ((cur >> bit) & 1u64) != 0u64 {
+                bit += 1
+            }
+            if bit >= EXC_PTRS_POOL_SLOTS {
+                break
+            }
+            let desired = cur | (1u64 << bit)
+            match (try port_guest_mem.atomic_cas_u64(
+                state.exc_ptrs_mask_va,
+                cur,
+                desired,
+                .AcqRel,
+                .Acquire,
+            )) {
+                .Ok(res) => {
+                    if res.exchanged {
+                        return .Some((
+                            state.exc_ptrs_va + bit * win32_abi_core.EXCEPTION_POINTERS_SIZE,
+                            bit,
+                        ))
+                    }
+                    cur = res.previous
+                }
+                .Err(_) => return .None
+            }
+        }
+    }
+    let page_len = exc_ptrs_fallback_page_len()
+    let page_va = port_guest_mem.GuestMemSys.vm_alloc(0, page_len, port_guest_mem.PROT_RW, 0)
+    if page_va == 0 {
+        return .None
+    }
+    .Some((page_va, EXC_PTRS_POOL_SLOTS))
+}
+
+priv fn release_exc_ptrs_slot(
+    state: CrtState,
+    slot_va: u64,
+    tag: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if tag < EXC_PTRS_POOL_SLOTS {
+        if state.exc_ptrs_mask_va != 0 {
+            let _ = (try port_guest_mem.atomic_fetch_and_u64(
+                state.exc_ptrs_mask_va,
+                ~(1u64 << tag),
+                .Release,
+            )).is_ok()
+        }
+    } else if slot_va != 0 {
+        let page_len = exc_ptrs_fallback_page_len()
+        let _ = port_guest_mem.GuestMemSys.vm_free(slot_va, page_len)
+    }
+}
+
 priv fn add_disp_i32(base: u64, disp: i32) -> u64 {
     std.u64.wrapping_add(base, disp.to_i64().cast_unsigned())
 }
@@ -319,10 +392,13 @@ pub fn crt_c_specific_handler(
         return continue_search()
     }
 
-    let exc_ptrs_va = state.exc_ptrs_va
-    if exc_ptrs_va == 0 { return continue_search() }
-    let _ = guest_write_u64(exc_ptrs_va, exc_rec_va)
-    let _ = guest_write_u64(exc_ptrs_va + 8, ctx_va)
+    let .Some((exc_ptrs_va, slot_tag)) = acquire_exc_ptrs_slot(state) else {
+        return continue_search()
+    }
+    defer { release_exc_ptrs_slot(state, exc_ptrs_va, slot_tag) }
+    if !guest_write_u64(exc_ptrs_va, exc_rec_va) || !guest_write_u64(exc_ptrs_va + 8, ctx_va) {
+        return continue_search()
+    }
     let .Ok(action) = try x86_eh.c_specific_search_dispatch(
         table,
         dc.image_base,
@@ -366,7 +442,9 @@ pub fn crt_cxx_frame_handler4(
     let .Ok(rf) = try x86_eh.read_runtime_function_raw(dc.function_entry) else { return continue_search() }
     let .Some(fi_rva) = guest_read_u32(dc.handler_data) else { return continue_search() }
     if fi_rva == 0u32 { return continue_search() }
-    let fi_addr = add_disp_i32(dc.image_base, fi_rva.cast_signed())
+    let .Some(fi_addr) = checked_add64(dc.image_base, fi_rva.to_u64()) else {
+        return continue_search()
+    }
     let .Ok(fi) = try x86_eh.decode_func_info4_with(fi_addr, dc.image_base, rf.begin_rva) { a, mut dst =>
         guest_read_bytes(a, mut dst)
     } else {

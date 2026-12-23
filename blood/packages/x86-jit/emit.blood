@@ -198,6 +198,15 @@ priv fn emit_mxcsr_default_guard(mut em: Emitter, at_rip: u64, done_count: u32) 
     em.mxcsr_checked = true
 }
 
+/// Verify `addr` is 16-byte aligned (`(addr & 15) == 0`) for legacy aligned
+/// 128-bit SSE moves (`movaps`); otherwise bail out to `at_rip` charging only
+/// `done_count` so the interpreter delivers `#GP(0)` without touching state.
+priv fn emit_align16_guard(mut em: Emitter, addr: u32, at_rip: u64, done_count: u32) {
+    emit_logic_imm(mut em, true, 3u32, R_ZR, addr, 15u64, R_TMP) // tst addr, #15
+    let fail_br = em.a.bcond(a64_encode.NE)
+    em.bail_sites.push(BailSite { branch_pos: fail_br, at_rip, done_count })
+}
+
 // ---------------------------------------------------------------------------
 // Immediate logical helper (never unwraps `enc_logic_imm`)
 // ---------------------------------------------------------------------------

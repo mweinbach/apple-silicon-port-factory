@@ -139,6 +139,13 @@ priv fn validate_non_empty_arg(value: str, label: str) fails { ToolError } {
     }
 }
 
+priv fn validate_path_arg(value: str, label: str) fails { ToolError } {
+    validate_non_empty_arg(value, label)?
+    if value.starts_with("-") {
+        fail .InvalidInput { message: "$label must not start with '-'" }
+    }
+}
+
 /// Build the explicit argv list for compiling `src_path` (MSL) to `air_path` (AIR).
 ///
 /// Always emits `-std=...`, minimum OS version (`-mmacosx-version-min=...` /
@@ -150,8 +157,8 @@ pub fn build_metal_compile_args(
     air_path: str,
     opts: CompileOptions,
 ) -> Vec<str> fails { ToolError } {
-    validate_non_empty_arg(src_path, "src_path")?
-    validate_non_empty_arg(air_path, "air_path")?
+    validate_path_arg(src_path, "src_path")?
+    validate_path_arg(air_path, "air_path")?
     validate_non_empty_arg(opts.min_os_version, "min_os_version")?
     if has_ascii_whitespace(opts.min_os_version) {
         fail .InvalidInput { message: "min_os_version must not contain whitespace" }
@@ -205,10 +212,10 @@ pub fn build_metallib_link_args(air_paths: [str], out_path: str) -> Vec<str> fai
     if air_paths.is_empty() {
         fail .InvalidInput { message: "metallib link requires at least one AIR input" }
     }
-    validate_non_empty_arg(out_path, "out_path")?
+    validate_path_arg(out_path, "out_path")?
     let args: Vec<str> = Vec.with_capacity(air_paths.len() + 2)
     for p in air_paths {
-        validate_non_empty_arg(p, "air_path")?
+        validate_path_arg(p, "air_path")?
         args.push(p.clone())
     }
     args.push("-o")

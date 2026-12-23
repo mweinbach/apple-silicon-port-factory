@@ -1469,3 +1469,170 @@ test "parity direct branch chaining and invalidate range self modifying code" {
         assert c4.gpr[x86_cpu.GPR_RAX] == 99u64 && c4.rip == blk_b_rip + 5u64
     }
 }
+
+priv fn is_store_to_addr_reg(w: u32) -> bool {
+    let rn = (w >> 5) & 0x1Fu32
+    if rn != R_ADDR { return false }
+    // `strb/strh/str w/x [x6, #0]` (unsigned offset) or `stlrb/stlrh/stlr w/x [x6]`.
+    let is_str_uoff = (w & 0x3FC0_0000u32) == 0x3900_0000u32
+    let is_stlr = (w & 0x3FFF_FC00u32) == 0x089F_FC00u32
+    is_str_uoff || is_stlr
+}
+
+priv fn is_load_from_addr_reg(w: u32) -> bool {
+    let rn = (w >> 5) & 0x1Fu32
+    if rn != R_ADDR { return false }
+    let is_ldr_uoff = (w & 0x3FC0_0000u32) == 0x3940_0000u32
+    let is_ldapr = (w & 0x3FFF_FC00u32) == 0x38BF_C000u32
+    is_ldr_uoff || is_ldapr
+}
+
+priv fn is_cpu_flag_store(w: u32) -> bool {
+    let rn = (w >> 5) & 0x1Fu32
+    if rn != R_CPU { return false }
+    let is_strb = (w & 0xFFC0_0000u32) == 0x3900_0000u32
+    let is_strw = (w & 0xFFC0_0000u32) == 0xB900_0000u32
+    let imm12 = (w >> 10) & 0xFFFu32
+    if is_strb {
+        imm12 == O_CF || imm12 == O_ZF || imm12 == O_SF || imm12 == O_OF
+    } else if is_strw {
+        imm12 * 4u32 == O_PFV
+    } else {
+        false
+    }
+}
+
+priv fn assert_rmw_stores_before_flags(bytes: [u8], tso: bool) needs { std.test.Asserts } fails { x86_decode_mini.DecodeError, JitError } {
+    let ins = x86_decode_mini.decode(bytes, 0x4000u64)?
+    let opts = JitOptions.default()
+    opts.tso = tso
+    let blk = compile_block([ins], opts)?
+    let first_mem_store: u64 = std.u64.MAX
+    let first_flag_store: u64 = std.u64.MAX
+    for i in 0u64..blk.aot_words.len() {
+        let w = blk.aot_words[i]
+        if first_mem_store == std.u64.MAX && is_store_to_addr_reg(w) {
+            first_mem_store = i
+        }
+        if first_flag_store == std.u64.MAX && is_cpu_flag_store(w) {
+            first_flag_store = i
+        }
+    }
+    assert first_mem_store < std.u64.MAX
+    assert first_flag_store < std.u64.MAX
+    assert first_mem_store < first_flag_store
+}
+
+test "audit 228 movaps align16 cmovcc eager load rmw fault atomicity and cache free slot" {
+    // Low #9: `CMOVcc reg, [mem]` emits its memory read BEFORE the `cbz` branch.
+    let cmov_ins = x86_decode_mini.decode([0x48u8, 0x0Fu8, 0x45u8, 0x07u8], 0x4000u64)? // cmovne rax, [rdi]
+    let cmov_blk = compile_block([cmov_ins], JitOptions.default())?
+    let first_ldr: u64 = std.u64.MAX
+    let first_cbz: u64 = std.u64.MAX
+    for i in 0u64..cmov_blk.aot_words.len() {
+        let w = cmov_blk.aot_words[i]
+        if first_ldr == std.u64.MAX && is_load_from_addr_reg(w) {
+            first_ldr = i
+        }
+        if first_cbz == std.u64.MAX && (w & 0xFF00_0000u32) == 0x3400_0000u32 {
+            first_cbz = i
+        }
+    }
+    assert first_ldr < first_cbz
+
+    // Low #10: RMW ALU / shift stores to `[R_ADDR]` before writing `Cpu` flags (TSO on & off).
+    let rmw_cases: [Vec<u8>; 9] = [
+        [0x83u8, 0x07u8, 0x01u8],         // add dword ptr [rdi], 1
+        [0x80u8, 0x07u8, 0x01u8],         // add byte ptr [rdi], 1
+        [0x83u8, 0x17u8, 0x01u8],         // adc dword ptr [rdi], 1
+        [0x80u8, 0x17u8, 0x01u8],         // adc byte ptr [rdi], 1
+        [0x83u8, 0x0Fu8, 0x03u8],         // or dword ptr [rdi], 3
+        [0xFFu8, 0x07u8],                 // inc dword ptr [rdi]
+        [0xF7u8, 0x1Fu8],                 // neg dword ptr [rdi]
+        [0xC1u8, 0x27u8, 0x02u8],         // shl dword ptr [rdi], 2
+        [0x48u8, 0xC1u8, 0x2Fu8, 0x01u8], // shr qword ptr [rdi], 1
+    ]
+    for c in rmw_cases {
+        assert_rmw_stores_before_flags(c.view_of(), true)?
+        assert_rmw_stores_before_flags(c.view_of(), false)?
+    }
+
+    provide { port_guest_mem.GuestMemSys } {
+        let (data_pg, data_len) = alloc_rw_page()?
+        let arena = x86_exec.JitArena.new(64u64 * 1024u64)?
+        defer {
+            let _ = try arena.close()
+            let _ = try port_guest_mem.vm_free(data_pg, data_len)
+        }
+        port_guest_mem.fill(data_pg, 0x42u8, 64u64)?
+
+        // Low #8: `nop; movaps xmm0, [rdi+1]` bails out at `movaps` without modifying `xmm0`.
+        let ld_insns = x86_decode_mini.decode_all([0x90u8, 0x0Fu8, 0x28u8, 0x47u8, 0x01u8], 0x5000u64)?
+        let ld_blk = compile_block(ld_insns.view_of(), JitOptions.default())?
+        let _ = emit_block_to_arena(mut ld_blk, mut arena)?
+        let cpu = x86_cpu.Cpu.new()
+        cpu.write_gpr(.RDI, data_pg)
+        cpu.xmm_set(0u8, 0x1111_2222u64, 0x3333_4444u64)
+        let r_ld = exec_block(ld_blk, mut cpu, 16u64)?
+        assert r_ld.reason == .Bailout
+        assert cpu.rip == 0x5001u64
+        assert r_ld.insns_executed == 1u64
+        assert cpu.xmm[0u64] == 0x1111_2222u64 && cpu.xmm[1u64] == 0x3333_4444u64
+
+        // `nop; movaps [rdi+8], xmm0` bails out at `movaps` without modifying `[rdi+8]`.
+        let st_insns = x86_decode_mini.decode_all([0x90u8, 0x0Fu8, 0x29u8, 0x47u8, 0x08u8], 0x5100u64)?
+        let st_blk = compile_block(st_insns.view_of(), JitOptions.default())?
+        let _ = emit_block_to_arena(mut st_blk, mut arena)?
+        let cpu_s = x86_cpu.Cpu.new()
+        cpu_s.write_gpr(.RDI, data_pg)
+        cpu_s.xmm_set(0u8, 0x9999u64, 0xAAAAu64)
+        let r_st = exec_block(st_blk, mut cpu_s, 16u64)?
+        assert r_st.reason == .Bailout
+        assert cpu_s.rip == 0x5101u64
+        assert r_st.insns_executed == 1u64
+        assert port_guest_mem.rd_u8(data_pg + 8u64)? == 0x42u8
+
+        // Aligned `movaps [rdi+0x10], xmm0` and unaligned `movups xmm1, [rdi+1]` succeed.
+        let ok_insns = x86_decode_mini.decode_all([
+            0x0Fu8, 0x29u8, 0x47u8, 0x10u8, // movaps [rdi+0x10], xmm0
+            0x0Fu8, 0x10u8, 0x4Fu8, 0x01u8, // movups xmm1, [rdi+1]
+        ], 0x5200u64)?
+        let ok_blk = compile_block(ok_insns.view_of(), JitOptions.default())?
+        let _ = emit_block_to_arena(mut ok_blk, mut arena)?
+        let cpu_ok = x86_cpu.Cpu.new()
+        cpu_ok.write_gpr(.RDI, data_pg)
+        cpu_ok.xmm_set(0u8, 0xCAFE_BABEu64, 0xDEAD_BEEFu64)
+        let r_ok = exec_block(ok_blk, mut cpu_ok, 16u64)?
+        assert r_ok.reason == .Fallthrough && r_ok.insns_executed == 2u64
+        assert port_guest_mem.rd_u64(data_pg + 0x10u64)? == 0xCAFE_BABEu64
+
+        // Low #11: replacing an entry in `JitCache` pushes `old_idx` to `free_slots` even if `unpatch_links_to_rip` fails.
+        let jc = JitCache.with_chaining(true)
+        let b1 = empty_block()
+        b1.entry_rip = 0x6000u64
+        b1.guest_bytes = 1u32
+        b1.host_addr = 0x1000u64
+        b1.host_bytes = 4u32
+        let b2 = empty_block()
+        b2.entry_rip = 0x6100u64
+        b2.guest_bytes = 1u32
+        b2.host_addr = std.u64.MAX // triggers overflow/error when unpatching patched link
+        b2.host_bytes = 4u32
+        b2.links = [BlockLink {
+            word_offset: 1u32
+            kind: .DirectBranch
+            target_rip: 0x6000u64
+            patched_host_addr: 0x1010u64
+        }]
+        jc.slots.push(CacheSlot { live: true, block: move b1 })
+        jc.index.insert(0x6000u64, 0u64)
+        jc.live_count = 1u64
+        jc.slots.push(CacheSlot { live: true, block: move b2 })
+        jc.index.insert(0x6100u64, 1u64)
+        jc.live_count = 2u64
+        let rep = empty_block()
+        rep.entry_rip = 0x6000u64
+        assert (try jc.insert(move rep)) is .Err(.InvalidLinkIndex)
+        assert jc.free_slots.contains(0u64)
+    }
+}

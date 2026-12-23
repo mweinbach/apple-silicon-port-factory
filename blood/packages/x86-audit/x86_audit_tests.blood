@@ -986,6 +986,11 @@ test "directory audits walk temp tree skip symlink loops and clean up" {
             assert rt.reports.len() == 2
             assert rt.high_severity_binaries == 1
             assert rt.skipped.is_empty()
+
+            // Audit #228 Low #14: `read_file_bytes` refuses final-component symlinks.
+            let link_exe = std.path.join(root, "AppLink.exe")
+            std.sys.Fs.symlink(std.path.join(root, "App.exe"), link_exe)?
+            assert (try read_file_bytes(link_exe)) is .Err(.Io { .. })
             .None
         } catch {
             std.sys.IoError { kind, .. } => .Some(io_kind_label(kind))

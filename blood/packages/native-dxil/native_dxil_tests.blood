@@ -289,7 +289,11 @@ test "translate profiles, passes, request controls, inspect, and phi_refinements
 
         let masked = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/guard_masked.ps.dxil")?
         assert phi_refinements(masked)?.is_empty()
+        let masked_t = translate_strict(masked)?
+        assert masked_t.refined_phi_count == 0u64
+        assert masked_t.msl.contains("(verified undef)")
         let masked_info = inspect(masked)?
+        assert masked_info.supported
         assert masked_info.undef_phi_count >= 1u64
     }
 }
@@ -383,7 +387,7 @@ test "sweeps all 392 tracked dxil fixtures end-to-end" {
         let inspect_supported: u64 = 0u64
         let inspect_unsup: u64 = 0u64
 
-        // Strict `Unsupported` category counters (all 99 must classify cleanly).
+        // Strict `Unsupported` category counters (all 93 must classify cleanly).
         let unsup_stage: u64 = 0u64
         let unsup_wave: u64 = 0u64
         let unsup_conv_sync: u64 = 0u64
@@ -400,6 +404,7 @@ test "sweeps all 392 tracked dxil fixtures end-to-end" {
         let unsup_unclassified: u64 = 0u64
 
         let stats_sum = dxil_opt.OptStats.zero()
+        let guard_unobs_ok: u64 = 0u64
         let compat_opts = shader_types.CompileOptions.default()
         let tgt = default_target()
 
@@ -427,6 +432,18 @@ test "sweeps all 392 tracked dxil fixtures end-to-end" {
                     if t.refined_phi_count > 0u64 {
                         refined_shaders += 1u64
                         refined_edges += t.refined_phi_count
+                    }
+                    let is_guard_unobs = path.ends_with("/guard.dxil")
+                        || path.ends_with("/guard_carry.dxil")
+                        || path.ends_with("/guard_pick.dxil")
+                        || path.ends_with("/guard_publish.dxil")
+                        || path.ends_with("/guard_tint.dxil")
+                        || path.ends_with("/guard_masked.ps.dxil")
+                    if is_guard_unobs {
+                        assert t.refined_phi_count == 0u64
+                        assert t.msl.contains("(verified undef)")
+                        assert info.supported
+                        guard_unobs_ok += 1u64
                     }
                     ok_strict += 1u64
                     true
@@ -511,31 +528,32 @@ test "sweeps all 392 tracked dxil fixtures end-to-end" {
                 }
             }
         }
-        assert ok_strict == 293u64
-        assert unsup_strict == 99u64
+        assert ok_strict == 299u64
+        assert unsup_strict == 93u64
         assert inv_strict == 0u64
-        assert ok_unopt == 293u64
-        assert unsup_unopt == 99u64
+        assert ok_unopt == 299u64
+        assert unsup_unopt == 93u64
         assert inv_unopt == 0u64
-        assert ok_compat == 293u64
-        assert unsup_compat == 99u64
+        assert ok_compat == 299u64
+        assert unsup_compat == 93u64
         assert inv_compat == 0u64
-        assert inspect_supported == 293u64
-        assert inspect_unsup == 99u64
+        assert inspect_supported == 299u64
+        assert inspect_unsup == 93u64
+        assert guard_unobs_ok == 6u64
 
-        // All 6 `dxil_opt`-refined undef-PHI shaders (9 edges total) emit cleanly.
+        // All 6 `dxil_opt`-refined undef-PHI shaders (9 edges total) emit cleanly,
+        // and all 6 proved-unobserved `guard*.dxil` shaders emit cleanly via `unobserved_phi_edges`.
         assert refined_shaders == 6u64
         assert refined_edges == 9u64
         assert stats_sum.refined_phis == 9u64
-        assert stats_sum.rounds == 397u64
+        assert stats_sum.rounds == 403u64
 
-        // Exact `Unsupported` breakdown (6 remaining undef PHIs are proved unobserved
-        // by `dxil_opt` and honestly declined by `dxil_emit` without a separate hint).
+        // Exact `Unsupported` breakdown (all 6 proved-unobserved `undef` PHIs now emit cleanly).
         assert unsup_stage == 34u64
         assert unsup_wave == 31u64
         assert unsup_conv_sync == 4u64
         assert unsup_conv_deriv == 4u64
-        assert unsup_unobs_phi == 6u64
+        assert unsup_unobs_phi == 0u64
         assert unsup_no_pos_vs == 7u64
         assert unsup_sm68_bar == 4u64
         assert unsup_sm_gt_66 == 1u64

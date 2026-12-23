@@ -36,6 +36,7 @@ priv const RSRC_DATA_ENTRY_SIZE: u64 = 16
 priv const VERSION_NODE_HDR_SIZE: u64 = 6
 priv const LANG_EN_US: u32 = 0x0409
 priv const MAX_VERSION_FILE_BYTES: u64 = 256 * 1024 * 1024
+priv const MAX_VERSION_NODE_DEPTH: u64 = 16
 
 /// Magic (`"A8VT"`) marking the self-contained ANSI string pool appended to `pBlock`.
 priv const ANSI_POOL_MAGIC: u32 = 0x5456_3841
@@ -376,12 +377,16 @@ pub fn query_version_block(ver_bytes: [u8], sub_block: str) -> Option<VersionQue
 priv fn collect_string_entries(
     ver_bytes: [u8],
     parent: VersionNode,
+    depth: u64,
     mut out: Vec<AnsiPoolEntry>,
-) {
+) -> bool {
+    if depth >= MAX_VERSION_NODE_DEPTH {
+        return false
+    }
     let pos = parent.children_off
     while pos < parent.node_end {
         let .Some(child) = parse_version_node(ver_bytes, pos, parent.node_end) else {
-            return
+            return true
         }
         if child.w_type == 1u16 && child.children_off >= child.node_end {
             let trimmed_bytes = child.val_bytes
@@ -403,16 +408,19 @@ priv fn collect_string_entries(
             })
         } else {
             let child_end = child.node_end
-            collect_string_entries(ver_bytes, child, mut out)
-            let .Some(next) = align_up64(child_end, 4) else { return }
-            if next <= pos { return }
+            if !collect_string_entries(ver_bytes, child, depth + 1, mut out) {
+                return false
+            }
+            let .Some(next) = align_up64(child_end, 4) else { return true }
+            if next <= pos { return true }
             pos = next
             continue
         }
-        let .Some(next) = align_up64(child.node_end, 4) else { return }
-        if next <= pos { return }
+        let .Some(next) = align_up64(child.node_end, 4) else { return true }
+        if next <= pos { return true }
         pos = next
     }
+    true
 }
 
 /// Pack `raw_ver` followed by a 4-byte-aligned `"A8VT"` UTF-8/ANSI lookup trailer.
@@ -422,7 +430,9 @@ priv fn pack_version_block(raw_ver: [u8]) -> Option<Vec<u8>> {
     let entries: Vec<AnsiPoolEntry> = Vec.new()
     if parse_version_node(raw_ver, 0, raw_len) is .Some(root) {
         if find_child_node(raw_ver, root, "StringFileInfo") is .Some(sfi) {
-            collect_string_entries(raw_ver, sfi, mut entries)
+            if !collect_string_entries(raw_ver, sfi, 0, mut entries) {
+                return .None
+            }
         }
     }
     let count = entries.len()
@@ -465,21 +475,15 @@ priv fn load_packed_version_info(
     } catch {
         e => return .Err(e.win32_code())
     }
-    let st = try {
-        std.sys.Fs.stat(host_path)?
+    let pe_buf = try {
+        std.sys.Fs.read_regular_bounded_nofollow(host_path, MAX_VERSION_FILE_BYTES)?
     } catch {
+        std.sys.IoError { kind: .IsDir, .. } => return .Err(ERROR_FILE_NOT_FOUND)
         e => return .Err(map_io_err_win32(e))
     }
-    if st.kind != .File {
-        return .Err(ERROR_FILE_NOT_FOUND)
-    }
-    if st.len < 64 || st.len > MAX_VERSION_FILE_BYTES {
+    let pe_bytes = std.bytes.Bytes.into_vec(move pe_buf)
+    if pe_bytes.len() < 64 {
         return .Err(ERROR_RESOURCE_DATA_NOT_FOUND)
-    }
-    let pe_bytes = try {
-        std.sys.Fs.read(host_path)?
-    } catch {
-        e => return .Err(map_io_err_win32(e))
     }
     let .Some(raw_ver) = extract_pe_version_info(pe_bytes.view_of()) else {
         return .Err(ERROR_RESOURCE_DATA_NOT_FOUND)

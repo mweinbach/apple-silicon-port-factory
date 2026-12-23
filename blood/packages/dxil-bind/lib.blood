@@ -350,6 +350,10 @@ pub struct OptHints {
     pub discarded_atomics: Set<u64>
     /// Small private allocas promoted to scalar registers, mapping alloca ID to word count.
     pub scalar_locals: Map<u64, u32>
+    /// Proved-unobserved `undef` PHI incoming edges `(phi_ssa_id, predecessor_block)`.
+    /// Populated strictly by `dxil-opt` when guard analysis proves non-observation;
+    /// empty in `OptHints.empty()` so `dxil-emit` stays fail-closed by default.
+    pub unobserved_phi_edges: Set<(u64, u64)> = Set.new()
 }
 
 /// Construct an empty `OptHints` (for unoptimized emission).
@@ -362,6 +366,7 @@ pub fn OptHints.empty() -> OptHints {
         omitted_values: Set.new()
         discarded_atomics: Set.new()
         scalar_locals: Map.new()
+        unobserved_phi_edges: Set.new()
     }
 }
 
@@ -374,6 +379,7 @@ pub fn OptHints.is_empty(h: OptHints) -> bool {
         && h.omitted_values.is_empty()
         && h.discarded_atomics.is_empty()
         && h.scalar_locals.is_empty()
+        && h.unobserved_phi_edges.is_empty()
 }
 
 /// Record a narrowed 4-bit component read mask (`1..=15`, or `0` for dead) for SSA load `id`.
@@ -440,6 +446,17 @@ pub fn OptHints.refinement_for_edge(
         return .Some(r)
     }
     .None
+}
+
+/// Record a `(phi, predecessor)` `undef` PHI incoming edge proved unobserved.
+pub fn OptHints.record_unobserved_edge(mut h: OptHints, phi: u64, predecessor: u64) {
+    let _ = h.unobserved_phi_edges.insert((phi, predecessor))
+}
+
+/// Return `true` iff `(phi, predecessor)` was recorded as a proved-unobserved
+/// `undef` PHI incoming edge.
+pub fn OptHints.is_unobserved_edge(h: OptHints, phi: u64, predecessor: u64) -> bool {
+    h.unobserved_phi_edges.contains((phi, predecessor))
 }
 
 // --- Stage, shader-model, option, and feature admission ---

@@ -52,16 +52,21 @@ priv fn emit_phi_copies(
         if input == id {
             continue
         }
-        let rhs: str = if shader.undef(input) {
-            let .Some(r) = hints.refinement_for_edge(id, from) else {
+        let rhs: str = ""
+        if shader.undef(input) {
+            if hints.refinement_for_edge(id, from) is .Some(r) {
+                out.push_str("// refined undef PHI v$id on edge $from -> $to\n")
+                rhs = literal_for(shader_ty(shader, input)?, r.bits, native_half)?
+            } else if hints.is_unobserved_edge(id, from) {
+                out.push_str("// v$id is unobserved on edge $from -> $to (verified undef)\n")
+                continue
+            } else {
                 fail EmitError.Unsupported(
                     "unrefined undef PHI operand %$input for %$id on edge $from -> $to",
                 ).at(inst.loc.to_string())
             }
-            out.push_str("// refined undef PHI v$id on edge $from -> $to\n")
-            literal_for(shader_ty(shader, input)?, r.bits, native_half)?
         } else {
-            value_for(shader, input, native_half)?
+            rhs = value_for(shader, input, native_half)?
         }
         out.push_str("const auto next$id = $rhs;\n")
         ids.push(id)

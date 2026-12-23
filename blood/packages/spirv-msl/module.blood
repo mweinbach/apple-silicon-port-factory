@@ -1082,27 +1082,49 @@ priv fn const_u32_val(m: SpvModule, id: u32) -> u32 fails { SpirvMslError } {
     }
 }
 
-priv fn check_struct_acyclic(m: SpvModule, tid: u32, mut state: Map<u32, u32>) fails { SpirvMslError } {
+priv fn check_struct_acyclic(
+    m: SpvModule,
+    tid: u32,
+    depth: u32,
+    mut state: Map<u32, u32>,
+    mut height: Map<u32, u32>,
+) -> u32 fails { SpirvMslError } {
     if map_get_u32(state, tid) is .Some(st) {
         if st == 1u32 {
-            fail err_invalid("cyclic aggregate type involving %$tid")
+            fail err_invalid("cyclic type involving %$tid")
         }
-        return
+        return map_get_u32(height, tid) ?? 0u32
+    }
+    if depth > MAX_TYPE_DEPTH {
+        fail err_unsupported(0u32, "type nesting exceeds maximum depth $MAX_TYPE_DEPTH")
     }
     let ti = get_type_idx(m, tid)?
     state.insert(tid, 1u32)
+    let max_h: u32 = 0u32
     match m.types[ti].kind {
         .Struct { members } => {
             for mi in 0u64..members.len() {
-                check_struct_acyclic(m, members[mi], mut state)?
+                let ch = check_struct_acyclic(m, members[mi], depth + 1u32, mut state, mut height)?
+                if ch >= MAX_TYPE_DEPTH {
+                    fail err_unsupported(0u32, "type nesting exceeds maximum depth $MAX_TYPE_DEPTH")
+                }
+                if ch + 1u32 > max_h {
+                    max_h = ch + 1u32
+                }
             }
         }
-        .Array { elem, .. } | .RuntimeArray { elem } => {
-            check_struct_acyclic(m, elem, mut state)?
+        .Array { elem, .. } | .RuntimeArray { elem } | .Pointer { pointee: elem, .. } => {
+            let ch = check_struct_acyclic(m, elem, depth + 1u32, mut state, mut height)?
+            if ch >= MAX_TYPE_DEPTH {
+                fail err_unsupported(0u32, "type nesting exceeds maximum depth $MAX_TYPE_DEPTH")
+            }
+            max_h = ch + 1u32
         }
         _ => {}
     }
     state.insert(tid, 2u32)
+    height.insert(tid, max_h)
+    max_h
 }
 
 priv fn validate_var_type(m: SpvModule, v: VarDef) fails { SpirvMslError } {
@@ -1184,14 +1206,54 @@ priv fn validate_module(mut m: SpvModule) fails { SpirvMslError } {
         }
     }
     let visit: Map<u32, u32> = Map.new()
+    let heights: Map<u32, u32> = Map.new()
     for i in 0u64..m.types.len() {
-        check_struct_acyclic(m, m.types[i].id, mut visit)?
+        let _ = check_struct_acyclic(m, m.types[i].id, 0u32, mut visit, mut heights)?
     }
 
-    // Validate constants and resolve optional BuiltIn WorkgroupSize constant.
+    // Validate constants (rejecting cycles/forward refs and capping depth/expansion)
+    // and resolve optional BuiltIn WorkgroupSize constant.
+    let const_depth: Vec<u32> = Vec.with_capacity(m.consts.len())
+    let const_nodes: Vec<u64> = Vec.with_capacity(m.consts.len())
     for i in 0u64..m.consts.len() {
         let _ = get_type_idx(m, m.consts[i].ty)?
         let cid = m.consts[i].id
+        let c_depth: u32 = 0u32
+        let c_nodes: u64 = 1u64
+        if m.consts[i].val is .Composite(elems) {
+            for ei in 0u64..elems.len() {
+                let eid = elems[ei]
+                let .Some(eci) = map_get_u64(m.const_idx, eid) else {
+                    fail err_invalid("OpConstantComposite %$cid references unknown constant %$eid")
+                }
+                if eci == i {
+                    fail err_invalid("OpConstantComposite %$cid references itself")
+                }
+                if eci > i {
+                    fail err_invalid("OpConstantComposite %$cid forward-references constant %$eid")
+                }
+                let ed = const_depth[eci]
+                if ed >= MAX_CONST_DEPTH {
+                    fail err_unsupported(
+                        spirv_decode.Op.CONSTANT_COMPOSITE,
+                        "constant composite nesting exceeds maximum depth $MAX_CONST_DEPTH",
+                    )
+                }
+                if ed + 1u32 > c_depth {
+                    c_depth = ed + 1u32
+                }
+                let en = const_nodes[eci]
+                if en > MAX_CONST_EXPANSION_NODES || c_nodes > MAX_CONST_EXPANSION_NODES - en {
+                    fail err_unsupported(
+                        spirv_decode.Op.CONSTANT_COMPOSITE,
+                        "constant composite expansion exceeds maximum size $MAX_CONST_EXPANSION_NODES",
+                    )
+                }
+                c_nodes += en
+            }
+        }
+        const_depth.push(c_depth)
+        const_nodes.push(c_nodes)
         if map_get_u64(m.deco_idx, cid) is .Some(di) {
             if m.decos[di].built_in == .Some(spirv_decode.BuiltIn.WORKGROUP_SIZE) {
                 match m.consts[i].val {
@@ -1362,7 +1424,7 @@ priv fn build_call_graph(m: SpvModule, ep_idx: u64) -> CallGraph fails { SpirvMs
     }
     let state: Map<u32, u32> = Map.new()
     let order: Vec<u64> = []
-    visit_call_dfs(m, ep_fi, mut state, mut order, mut cg)?
+    visit_call_dfs(m, ep_fi, 0u32, mut state, mut order, mut cg)?
     for i in 0u64..order.len() {
         if order[i] != ep_fi {
             cg.helpers.push(order[i])
@@ -1380,6 +1442,7 @@ priv fn record_id_if_global(m: SpvModule, id: u32, mut set: Set<u32>) {
 priv fn visit_call_dfs(
     m: SpvModule,
     fi: u64,
+    depth: u32,
     mut state: Map<u32, u32>,
     mut order: Vec<u64>,
     mut cg: CallGraph,
@@ -1390,6 +1453,9 @@ priv fn visit_call_dfs(
             fail err_unsupported(spirv_decode.Op.FUNCTION_CALL, "recursive function calls are not supported in MSL")
         }
         return
+    }
+    if depth > MAX_CALL_DEPTH {
+        fail err_unsupported(spirv_decode.Op.FUNCTION_CALL, "call nesting exceeds maximum depth $MAX_CALL_DEPTH")
     }
     if m.funcs[fi].blocks.is_empty() {
         fail err_unsupported(spirv_decode.Op.FUNCTION, "called function %$fid has no body")
@@ -1524,7 +1590,7 @@ priv fn visit_call_dfs(
         let .Some(cfi) = map_get_u64(m.func_idx, callee_id) else {
             fail err_invalid("OpFunctionCall references unknown function %$callee_id")
         }
-        visit_call_dfs(m, cfi, mut state, mut order, mut cg)?
+        visit_call_dfs(m, cfi, depth + 1u32, mut state, mut order, mut cg)?
         if map_get_u64(cg.fn_globals_idx, callee_id) is .Some(cgi) {
             let items = cg.used_globals_sets[cgi].items_view()
             for k in 0u64..items.len() {

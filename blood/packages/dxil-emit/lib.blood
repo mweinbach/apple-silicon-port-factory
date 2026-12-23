@@ -503,6 +503,10 @@ priv fn emit_common_body(
     const_scope: str,
 ) -> ControlFlow fails { EmitError } {
     emit_local_declarations(mut out, plan, hints, st, const_scope)
+    let unobserved_phis: Set<u64> = Set.new()
+    for (phi_id, _) in hints.unobserved_phi_edges.items_view() {
+        let _ = unobserved_phis.insert(phi_id)
+    }
     let block_texts: Vec<str> = Vec.with_capacity(shader.blocks.len())
     for n in 0u64..shader.blocks.len() {
         let blk = shader.blocks[n]
@@ -522,7 +526,13 @@ priv fn emit_common_body(
                     || hints.discarded_atomics.contains(id)
                 if !skip_decl {
                     let mty = msl_type_for(ty, st.native_half)?
-                    out.push_str("  $mty v$id;\n")
+                    if inst.op is .Phi(_) && unobserved_phis.contains(id) {
+                        // Zero-initialize so any total copy/select touching the
+                        // proved-unobserved temporary never reads indeterminate bits.
+                        out.push_str("  $mty v$id = {}; // unobserved phi\n")
+                    } else {
+                        out.push_str("  $mty v$id;\n")
+                    }
                 }
             }
             try {
