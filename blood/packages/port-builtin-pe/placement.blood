@@ -1,0 +1,558 @@
+/// Bounded, non-executable (`PROT_READ | PROT_WRITE`) placement for synthetic
+/// builtin PE32+ images via `port_guest_mem`.
+///
+/// Adjacent images are spaced by Windows' 64 KiB allocation granularity
+/// (`ALLOC_GRANULARITY`, a multiple of both 4 KiB and 16 KiB host pages) so a
+/// guest changing page protections on one image never disturbs a neighbor.
+/// Data-bearing images must sit strictly below their lowest data export and
+/// within `u32.MAX` bytes of their highest data export so every data symbol is
+/// reachable via an unsigned 32-bit RVA.
+///
+/// Strict W^X: pages mapped here are always `PROT_READ | PROT_WRITE` (optionally
+/// sealed to `PROT_READ`) and are **never** mapped or transitioned executable.
+namespace port_builtin_pe
+
+/// Windows image allocation granularity (64 KiB), aligned to both 4 KiB and 16 KiB pages.
+pub const ALLOC_GRANULARITY: u64 = 0x1_0000
+
+/// Upper bound on a single `PlacementArena` non-executable RW reservation (16 MiB).
+pub const ARENA_CAPACITY: u64 = 16 * 1024 * 1024
+
+priv const GAP_PROBE_STEP: u64 = 0x10_0000
+priv const GAP_PROBE_MAX_STEPS: u64 = 256
+
+/// Round `value` up to the next multiple of `ALLOC_GRANULARITY`, returning `.None` on overflow.
+pub fn round_up_granularity(value: u64) -> Option<u64> {
+    (try port_bytes.align_up_u64(value, ALLOC_GRANULARITY)).ok()
+}
+
+/// Inclusive range `[first, last]` of all data-export target addresses for one image.
+/// Code exports (which go through `.text` thunks) and forwarders do not constrain placement.
+@derive(Copy, Eq, Show)
+pub struct DataRange {
+    pub first: u64
+    pub last: u64
+}
+
+/// Compute the bounding `DataRange` across all `ExportKind.Data` exports (including
+/// ordinal-only entries and aliases), or `.None` when the image exports no data.
+pub fn DataRange.of(exports: [ImageExport]) -> Option<DataRange> {
+    let found = false
+    let first: u64 = 0
+    let last: u64 = 0
+    for i in 0u64..exports.len() {
+        if exports[i].kind is .Data { target } {
+            if !found {
+                first = target
+                last = target
+                found = true
+            } else {
+                if target < first { first = target }
+                if target > last { last = target }
+            }
+        }
+    }
+    if found { .Some(DataRange { first, last }) } else { .None }
+}
+
+/// True when an image occupying `[base, base + size)` lies strictly below `r.first`
+/// and every address in `r` fits in an unsigned 32-bit RVA relative to `base`.
+pub fn DataRange.fits(r: DataRange, base: u64, size: u64) -> bool {
+    if base == 0 || size == 0 || r.first > r.last {
+        return false
+    }
+    let .Ok(end) = try port_bytes.checked_add_u64(base, size) else {
+        return false
+    }
+    if end > r.first {
+        return false
+    }
+    (r.last - base) <= std.u32.MAX_U64
+}
+
+/// A mapped virtual-address slot returned by `PlacementArena` or `map_anonymous_rw`.
+@derive(Copy, Eq, Show)
+pub struct MappedRegion {
+    pub base: u64
+    pub size: u64
+    /// `true` for standalone allocations owned directly by the caller (`unmap_region`
+    /// frees them); `false` for slices carved out of a `PlacementArena` (freed when
+    /// the arena itself is released via `PlacementArena.release`).
+    pub owned: bool
+}
+
+/// A synthesized PE32+ image copied into a live RW non-executable `MappedRegion`.
+pub struct MappedImage {
+    pub mapping: MappedRegion
+    pub image: BuiltImage
+}
+
+/// Bounded double-ended bump allocator over a 64 KiB-aligned RW non-executable
+/// reservation (at most `ARENA_CAPACITY` = 16 MiB).
+///
+/// Low-end slots are allocated first. When a data export sits slightly too far
+/// above the low end of the arena, the allocator carves the highest fitting slot
+/// instead so the free prefix remains available for nearer images.
+pub struct PlacementArena {
+    priv raw_base: u64
+    priv raw_len: u64
+    priv start: u64
+    priv end: u64
+    priv free_start: u64
+    priv free_end: u64
+    priv owned_vm: bool
+    priv slots: Vec<MappedRegion>
+}
+
+priv fn validate_arena_capacity(capacity: u64) fails { BuiltinPeError } {
+    if capacity == 0 {
+        fail .InvalidCapacity
+    }
+    if !port_bytes.is_aligned_u64(capacity, ALLOC_GRANULARITY) {
+        fail .InvalidAlignment
+    }
+    if capacity > ARENA_CAPACITY {
+        fail .ArenaCapacityExceeded { requested: capacity, limit: ARENA_CAPACITY }
+    }
+}
+
+priv fn map_mem_err(e: port_guest_mem.MemError) -> BuiltinPeError {
+    .Mem(e)
+}
+
+/// Best-effort unmap for rollback and rejected-probe cleanup paths where the
+/// caller must preserve its primary error (or continue probing).
+priv fn cleanup_vm(base: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if base == 0 || len == 0 {
+        return
+    }
+    let _rc = port_guest_mem.GuestMemSys.vm_free(base, len)
+}
+
+/// Best-effort unmap for a standalone (`owned == true`) `MappedRegion` during rollback.
+priv fn cleanup_region(mapping: MappedRegion) needs { port_guest_mem.GuestMemSys } {
+    if mapping.owned {
+        cleanup_vm(mapping.base, mapping.size)
+    }
+}
+
+/// Query the host page size, returning a safe default if an invalid value is reported.
+priv fn host_page_size() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    if ps == 0 || (ps & (ps - 1)) != 0 || ps > ALLOC_GRANULARITY {
+        return PAGE_SIZE
+    }
+    ps
+}
+
+/// Allocate `span` bytes (must be non-zero and a multiple of host page size) of
+/// `PROT_RW` memory whose base is aligned to `ALLOC_GRANULARITY` (64 KiB),
+/// trimming any leading/trailing alignment slack back to the OS when possible.
+priv fn alloc_granularity_aligned_rw(
+    hint: u64,
+    span: u64,
+) -> (u64, u64, u64) needs { port_guest_mem.GuestMemSys } fails { BuiltinPeError } {
+    let ps = host_page_size()
+    let padded = if ps < ALLOC_GRANULARITY {
+        try {
+            port_bytes.checked_add_u64(span, ALLOC_GRANULARITY - ps)?
+        } catch {
+            _ => fail .AddressOverflow
+        }
+    } else {
+        span
+    }
+    let raw_base = try {
+        port_guest_mem.vm_alloc(hint, padded, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail map_mem_err(e)
+    }
+    let raw_len = padded
+    let .Some(aligned) = round_up_granularity(raw_base) else {
+        cleanup_vm(raw_base, raw_len)
+        fail .AddressOverflow
+    }
+    let .Ok(aligned_end) = try port_bytes.checked_add_u64(aligned, span) else {
+        cleanup_vm(raw_base, raw_len)
+        fail .AddressOverflow
+    }
+    let .Ok(raw_end) = try port_bytes.checked_add_u64(raw_base, raw_len) else {
+        cleanup_vm(raw_base, raw_len)
+        fail .AddressOverflow
+    }
+    if aligned_end > raw_end {
+        cleanup_vm(raw_base, raw_len)
+        fail .AddressOverflow
+    }
+    let lead = aligned - raw_base
+    if lead > 0 {
+        if (try port_guest_mem.vm_free(raw_base, lead)).is_ok() {
+            raw_base = aligned
+            raw_len -= lead
+        }
+    }
+    let tail = raw_end - aligned_end
+    if tail > 0 {
+        if (try port_guest_mem.vm_free(aligned_end, tail)).is_ok() {
+            raw_len -= tail
+        }
+    }
+    (aligned, raw_base, raw_len)
+}
+
+/// Reserve a new OS-backed RW non-executable arena of the full default capacity (16 MiB).
+pub fn PlacementArena.new() -> PlacementArena needs { port_guest_mem.GuestMemSys } fails { BuiltinPeError } {
+    PlacementArena.with_capacity(ARENA_CAPACITY)?
+}
+
+/// Reserve a new OS-backed RW non-executable arena of `capacity` bytes (must be a
+/// non-zero multiple of `ALLOC_GRANULARITY` and at most `ARENA_CAPACITY`).
+pub fn PlacementArena.with_capacity(
+    capacity: u64,
+) -> PlacementArena needs { port_guest_mem.GuestMemSys } fails { BuiltinPeError } {
+    PlacementArena.with_capacity_hint(capacity, 0)?
+}
+
+/// Like `with_capacity`, forwarding a non-binding address `hint` to `port_guest_mem.vm_alloc`
+/// (always `fixed: false`; never overwrites existing mappings).
+pub fn PlacementArena.with_capacity_hint(
+    capacity: u64,
+    hint: u64,
+) -> PlacementArena needs { port_guest_mem.GuestMemSys } fails { BuiltinPeError } {
+    validate_arena_capacity(capacity)?
+    let (aligned, raw_base, raw_len) = alloc_granularity_aligned_rw(hint, capacity)?
+    PlacementArena {
+        raw_base
+        raw_len
+        start: aligned
+        end: aligned + capacity
+        free_start: aligned
+        free_end: aligned + capacity
+        owned_vm: true
+        slots: []
+    }
+}
+
+/// Construct a pure (non-VM-owning) arena over an externally managed 64 KiB-aligned
+/// range `[start, end)`. Intended for deterministic unit tests and caller-owned
+/// static linker reservations; `release` is a safe no-op.
+pub fn PlacementArena.from_range(start: u64, end: u64) -> PlacementArena fails { BuiltinPeError } {
+    if start == 0 || end < start {
+        fail .InvalidCapacity
+    }
+    if !port_bytes.is_aligned_u64(start, ALLOC_GRANULARITY)
+        || !port_bytes.is_aligned_u64(end, ALLOC_GRANULARITY)
+    {
+        fail .InvalidAlignment
+    }
+    let cap = end - start
+    validate_arena_capacity(cap)?
+    PlacementArena {
+        raw_base: start
+        raw_len: cap
+        start
+        end
+        free_start: start
+        free_end: end
+        owned_vm: false
+        slots: []
+    }
+}
+
+pub fn PlacementArena.start(a: PlacementArena) -> u64 { a.start }
+pub fn PlacementArena.end(a: PlacementArena) -> u64 { a.end }
+pub fn PlacementArena.free_start(a: PlacementArena) -> u64 { a.free_start }
+pub fn PlacementArena.free_end(a: PlacementArena) -> u64 { a.free_end }
+pub fn PlacementArena.capacity(a: PlacementArena) -> u64 { a.end - a.start }
+pub fn PlacementArena.remaining(a: PlacementArena) -> u64 { a.free_end - a.free_start }
+pub fn PlacementArena.used(a: PlacementArena) -> u64 { (a.end - a.start) - (a.free_end - a.free_start) }
+pub fn PlacementArena.slot_count(a: PlacementArena) -> u64 { a.slots.len() }
+pub fn PlacementArena.is_empty(a: PlacementArena) -> bool { a.free_start == a.free_end }
+pub fn PlacementArena.is_vm_owned(a: PlacementArena) -> bool { a.owned_vm }
+
+/// Release the underlying OS VM mapping if this arena owns one (idempotent).
+/// Invalidates all non-owned `MappedRegion` handles previously carved from it.
+pub fn PlacementArena.release(
+    mut a: PlacementArena,
+) needs { port_guest_mem.GuestMemSys } fails { BuiltinPeError } {
+    let was_owned = a.owned_vm
+    let base = a.raw_base
+    let len = a.raw_len
+    a.raw_base = 0
+    a.raw_len = 0
+    a.start = 0
+    a.end = 0
+    a.free_start = 0
+    a.free_end = 0
+    a.owned_vm = false
+    a.slots.clear()
+    if was_owned && base != 0 && len != 0 {
+        try {
+            port_guest_mem.vm_free(base, len)?
+        } catch {
+            e => fail map_mem_err(e)
+        }
+    }
+}
+
+/// Reserve a 64 KiB-aligned slot of exact aligned length `span` strictly inside this
+/// arena, without falling back to anonymous allocations. Rejections consume zero space.
+pub fn PlacementArena.reserve_aligned(
+    mut a: PlacementArena,
+    span: u64,
+    data: Option<DataRange>,
+) -> MappedRegion fails { BuiltinPeError } {
+    if span == 0 {
+        fail .EmptyImage
+    }
+    if !port_bytes.is_aligned_u64(span, ALLOC_GRANULARITY) {
+        fail .InvalidAlignment
+    }
+    if !port_bytes.is_aligned_u64(a.free_start, ALLOC_GRANULARITY)
+        || !port_bytes.is_aligned_u64(a.free_end, ALLOC_GRANULARITY)
+    {
+        fail .InvalidAlignment
+    }
+    let avail = a.free_end - a.free_start
+    if span > avail {
+        fail .PlacementExhausted { requested: span, available: avail }
+    }
+    let low = a.free_start
+    let high = a.free_end - span
+    let chosen = match data {
+        .None => {
+            if low == 0 {
+                fail .InvalidCapacity
+            }
+            a.free_start += span
+            MappedRegion { base: low, size: span, owned: false }
+        }
+        .Some(range) => {
+            if range.fits(low, span) {
+                a.free_start += span
+                MappedRegion { base: low, size: span, owned: false }
+            } else if range.fits(high, span) {
+                a.free_end = high
+                MappedRegion { base: high, size: span, owned: false }
+            } else {
+                fail .DataOutOfRvaRange {
+                    size: span
+                    data_first: range.first
+                    data_last: range.last
+                }
+            }
+        }
+    }
+    a.slots.push(chosen)
+    chosen
+}
+
+/// Reserve a slot inside this arena large enough for `size` bytes (rounded up to
+/// `ALLOC_GRANULARITY`), respecting `data` when present. Rejections consume zero space.
+pub fn PlacementArena.reserve_slot(
+    mut a: PlacementArena,
+    size: u64,
+    data: Option<DataRange>,
+) -> MappedRegion fails { BuiltinPeError } {
+    if size == 0 {
+        fail .EmptyImage
+    }
+    let .Some(span) = round_up_granularity(size) else {
+        fail .AddressOverflow
+    }
+    a.reserve_aligned(span, data)?
+}
+
+/// Reserve a slot inside this arena for an image of `size` bytes with `exports`.
+pub fn PlacementArena.reserve(
+    mut a: PlacementArena,
+    size: u64,
+    exports: [ImageExport],
+) -> MappedRegion fails { BuiltinPeError } {
+    a.reserve_slot(size, DataRange.of(exports))?
+}
+
+/// Allocate a standalone, 64 KiB-aligned, writable, non-executable (`PROT_RW`)
+/// anonymous mapping covering at least `size` bytes (rounded up to host page size).
+pub fn map_anonymous_rw(
+    size: u64,
+) -> MappedRegion needs { port_guest_mem.GuestMemSys } fails { BuiltinPeError } {
+    if size == 0 {
+        fail .EmptyImage
+    }
+    if size > std.u32.MAX_U64 {
+        fail .ImageTooLarge
+    }
+    let ps = host_page_size()
+    let span = try {
+        port_bytes.align_up_u64(size, ps)?
+    } catch {
+        _ => fail .AddressOverflow
+    }
+    let (aligned, raw_base, raw_len) = alloc_granularity_aligned_rw(0, span)?
+    if raw_base != aligned || raw_len != span {
+        // Retain exact base/len if the OS refused partial trim so unmap never leaks.
+        cleanup_vm(raw_base, raw_len)
+        fail .InvalidAlignment
+    }
+    MappedRegion { base: aligned, size: span, owned: true }
+}
+
+/// Best-effort non-overwriting probe for a 64 KiB-aligned RW non-executable gap
+/// satisfying `data.fits(base, span)`. Uses `fixed: false` strictly (never `MAP_FIXED`).
+priv fn probe_gap_rw(
+    size: u64,
+    data: DataRange,
+) -> Option<MappedRegion> needs { port_guest_mem.GuestMemSys } {
+    if size == 0 || data.first > data.last {
+        return .None
+    }
+    let ps = host_page_size()
+    let .Ok(span) = try port_bytes.align_up_u64(size, ps) else {
+        return .None
+    }
+    if data.first < span {
+        return .None
+    }
+    let mask = std.u64.MAX ^ (ALLOC_GRANULARITY - 1)
+    let highest = (data.first - span) & mask
+    if !data.fits(highest, span) {
+        return .None
+    }
+    let lower_raw = std.u64.saturating_sub(data.last, std.u32.MAX_U64)
+    let .Some(lower) = round_up_granularity(std.num.max(lower_raw, ALLOC_GRANULARITY)) else {
+        return .None
+    }
+    let cursor = highest
+    let step_idx: u64 = 0
+    while cursor >= lower && step_idx < GAP_PROBE_MAX_STEPS {
+        if (try port_guest_mem.vm_alloc(cursor, span, port_guest_mem.PROT_RW, false)) is .Ok(p) {
+            if port_bytes.is_aligned_u64(p, ALLOC_GRANULARITY) && data.fits(p, span) {
+                return .Some(MappedRegion { base: p, size: span, owned: true })
+            }
+            cleanup_vm(p, span)
+        }
+        if cursor < GAP_PROBE_STEP {
+            break
+        }
+        cursor -= GAP_PROBE_STEP
+        step_idx += 1
+    }
+    .None
+}
+
+/// Reserve a fresh, writable, non-executable (`PROT_RW`) slot for a builtin image.
+///
+/// - Code-only and forwarder-only images use `map_anonymous_rw` so they never
+///   consume the finite 16 MiB near-data `PlacementArena`.
+/// - Data-bearing images first allocate from `arena`; if the arena cannot reach
+///   `data` (or is full), a bounded non-overwriting hint probe searches below
+///   `data.first` before failing with `DataOutOfRvaRange` (or `PlacementExhausted`).
+pub fn PlacementArena.map_image(
+    mut a: PlacementArena,
+    size: u64,
+    exports: [ImageExport],
+) -> MappedRegion needs { port_guest_mem.GuestMemSys } fails { BuiltinPeError } {
+    if size == 0 {
+        fail .EmptyImage
+    }
+    let .Some(span) = round_up_granularity(size) else {
+        fail .AddressOverflow
+    }
+    let .Some(data) = DataRange.of(exports) else {
+        return map_anonymous_rw(size)?
+    }
+    if span > std.u32.MAX_U64 {
+        fail .ImageTooLarge
+    }
+    match (try a.reserve_aligned(span, .Some(data))) {
+        .Ok(slot) => slot
+        .Err(arena_err) => {
+            if probe_gap_rw(size, data) is .Some(slot) {
+                return slot
+            }
+            fail arena_err
+        }
+    }
+}
+
+/// Free a standalone (`owned == true`) `MappedRegion`. Arena-owned sub-slots are
+/// ignored because they are reclaimed together by `PlacementArena.release`.
+pub fn unmap_region(
+    mapping: MappedRegion,
+) needs { port_guest_mem.GuestMemSys } fails { BuiltinPeError } {
+    if !mapping.owned || mapping.base == 0 || mapping.size == 0 {
+        return
+    }
+    try {
+        port_guest_mem.vm_free(mapping.base, mapping.size)?
+    } catch {
+        e => fail map_mem_err(e)
+    }
+}
+
+/// Copy a synthesized `BuiltImage`'s bytes into `mapping` and zero any trailing
+/// alignment slack inside `mapping`. Keeps pages strictly non-executable.
+pub fn write_image_to_region(
+    mapping: MappedRegion,
+    image: BuiltImage,
+) needs { port_guest_mem.GuestMemSys } fails { BuiltinPeError } {
+    if mapping.base == 0 {
+        fail .UnmappedBase
+    }
+    let len = image.bytes.len()
+    if len == 0 {
+        fail .EmptyImage
+    }
+    if len > mapping.size {
+        fail .RegionTooSmall { required: len, available: mapping.size }
+    }
+    try {
+        port_guest_mem.write_from(mapping.base, image.bytes.view_of())?
+        if len < mapping.size {
+            port_guest_mem.zero(mapping.base + len, mapping.size - len)?
+        }
+    } catch {
+        e => fail map_mem_err(e)
+    }
+}
+
+/// Transition `mapping` to `PROT_READ` (read-only, strictly non-executable).
+pub fn seal_region_readonly(
+    mapping: MappedRegion,
+) needs { port_guest_mem.GuestMemSys } fails { BuiltinPeError } {
+    if mapping.base == 0 {
+        fail .UnmappedBase
+    }
+    if mapping.size == 0 {
+        fail .EmptyImage
+    }
+    try {
+        port_guest_mem.vm_protect(mapping.base, mapping.size, port_guest_mem.PROT_READ)?
+    } catch {
+        e => fail map_mem_err(e)
+    }
+}
+
+/// Two-pass helper: measure `exports`, reserve a non-executable RW region via
+/// `arena.map_image`, synthesize the image at the chosen base, and copy it in.
+/// Releases standalone mappings on failure.
+pub fn build_and_map(
+    mut arena: PlacementArena,
+    dll_name: str,
+    exports: [ImageExport],
+    options: BuildOptions,
+) -> MappedImage needs { port_guest_mem.GuestMemSys } fails { BuiltinPeError } {
+    let size = measure_size(dll_name, exports)?
+    let mapping = arena.map_image(size, exports)?
+    try {
+        let image = build_with_options(dll_name, mapping.base, exports, options)?
+        write_image_to_region(mapping, image)?
+        MappedImage { mapping, image: move image }
+    } catch {
+        e => {
+            cleanup_region(mapping)
+            fail e
+        }
+    }
+}

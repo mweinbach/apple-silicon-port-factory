@@ -1,0 +1,770 @@
+/// Minimal synthetic PE32+ image builder for builtin DLLs.
+///
+/// On Windows an `HMODULE` is the base of a mapped PE image, and middleware
+/// frequently resolves exports by walking `IMAGE_EXPORT_DIRECTORY` directly
+/// instead of calling `GetProcAddress`. Every builtin DLL therefore receives a
+/// compact, page-aligned PE32+ image whose file layout equals its mapped layout
+/// (`SectionAlignment == FileAlignment == 0x1000`):
+///
+/// ```text
+/// +0x0000  headers   DOS + NT headers, section headers, export data directory
+/// +0x1000  .rdata    IMAGE_EXPORT_DIRECTORY, AddressOfFunctions,
+///                    AddressOfNames (strictly sorted for binary search),
+///                    AddressOfNameOrdinals, DLL name, export names, forwarders
+/// +N       .text     one 16-byte stub per unique code export (un-deduplicated
+///                    for `ntdll.dll` so syscall / dispatcher stubs stay intact)
+/// +M       .mrdata   (`ntdll.dll` only) 8-byte `Wow64PrepareForException` slot
+/// ```
+///
+/// Explicit ordinals stay fixed. Synthetic ordinals for unnumbered named
+/// exports start strictly above every declared fixed slot and above the DLL's
+/// canonical `fixed_ordinal_limit`. Data exports get a direct unsigned 32-bit
+/// RVA when `target - base` lies in `[size, u32.MAX]` (never wrapping and never
+/// colliding with the export directory). Forwarder exports place their target
+/// string inside the export directory so `pe_image` decodes `ExportTarget.Forwarder`.
+namespace port_builtin_pe
+
+/// PE32+ section and header alignment (4 KiB).
+pub const PAGE_SIZE: u64 = 0x1000
+
+priv const DOS_MAGIC_MZ: u16 = 0x5A4D
+priv const PE_HEADER_OFFSET: u64 = 0x80
+priv const PE_SIGNATURE: u32 = 0x0000_4550
+priv const SIZEOF_OPTIONAL_HEADER64: u16 = 0xF0
+priv const COFF_CHARS_DLL64: u16 = 0x2022 // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE | DLL
+priv const DLL_CHARS_BUILTIN: u16 = 0x0160 // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT
+priv const SUBSYSTEM_CUI: u16 = 3
+priv const IMAGE_SCN_CNT_INITIALIZED_DATA: u32 = 0x0000_0040
+priv const MAX_EAT_FUNCTIONS: u64 = 0x1_0000
+priv const MAX_I32_U64: u64 = 0x7FFF_FFFF
+
+/// Errors returned by synthetic PE32+ synthesis, placement, and thunk helpers.
+@derive(Copy, Eq, Show)
+pub enum BuiltinPeError {
+    EmptyImage
+    EmptyExportName
+    EmptyForwarder
+    InteriorNul
+    UnnamedExportWithoutOrdinal
+    InvalidOrdinal { ordinal: u16 }
+    DuplicateOrdinal { ordinal: u16 }
+    OrdinalRangeOverflow
+    AddressOverflow
+    ImageTooLarge
+    InvalidAlignment
+    InvalidCapacity
+    ArenaCapacityExceeded { requested: u64, limit: u64 }
+    PlacementExhausted { requested: u64, available: u64 }
+    DataOutOfRvaRange { size: u64, data_first: u64, data_last: u64 }
+    RegionTooSmall { required: u64, available: u64 }
+    UnmappedBase
+    EmptyThunk
+    DuplicateThunkVa { va: u64 }
+    ThunkTableOverflow
+    FixedThunkPageOverflow { count: u64, max: u64 }
+    Bytes(port_bytes.BytesError)
+    Mem(port_guest_mem.MemError)
+}
+
+/// Target category for a single export in a synthetic builtin PE32+ image.
+@derive(Eq, Show)
+pub enum ExportKind {
+    /// Function export receiving a 16-byte `.text` thunk slot associated with `target`.
+    Code { pub target: u64 }
+    /// Data export receiving a direct unsigned RVA (`target - base`) when in `[size, u32.MAX]`.
+    Data { pub target: u64 }
+    /// PE export forwarder string (e.g. `"KERNELBASE.Sleep"` or `"NTDLL.#42"`).
+    Forwarder(str)
+}
+
+/// One export entry to place into a synthetic builtin PE32+ image.
+@derive(Eq, Show)
+pub struct ImageExport {
+    pub name: Option<str>
+    /// Explicit fixed ordinals (`1..=65535`) in declaration order. The first slot
+    /// owns `name` in `AddressOfNameOrdinals`; additional slots share the same
+    /// EAT entry without duplicating a thunk or forwarder string.
+    pub ordinals: Vec<u16>
+    pub kind: ExportKind
+}
+
+/// Construct a named code export with no explicit ordinal.
+pub fn ImageExport.code(name: str, target: u64) -> ImageExport {
+    ImageExport { name: .Some(name.clone()), ordinals: [], kind: .Code { target } }
+}
+
+/// Construct a code export with explicit `ordinals` (and optional `name`).
+pub fn ImageExport.code_with_ordinals(
+    name: Option<str>,
+    move ordinals: Vec<u16>,
+    target: u64,
+) -> ImageExport {
+    ImageExport { name: name.clone(), ordinals: move ordinals, kind: .Code { target } }
+}
+
+/// Construct a named data export with no explicit ordinal.
+pub fn ImageExport.data(name: str, target: u64) -> ImageExport {
+    ImageExport { name: .Some(name.clone()), ordinals: [], kind: .Data { target } }
+}
+
+/// Construct a data export with explicit `ordinals` (and optional `name`).
+pub fn ImageExport.data_with_ordinals(
+    name: Option<str>,
+    move ordinals: Vec<u16>,
+    target: u64,
+) -> ImageExport {
+    ImageExport { name: name.clone(), ordinals: move ordinals, kind: .Data { target } }
+}
+
+/// Construct a named forwarder export with no explicit ordinal.
+pub fn ImageExport.forwarder(name: str, target: str) -> ImageExport {
+    ImageExport { name: .Some(name.clone()), ordinals: [], kind: .Forwarder(target.clone()) }
+}
+
+/// Construct a forwarder export with explicit `ordinals` (and optional `name`).
+pub fn ImageExport.forwarder_with_ordinals(
+    name: Option<str>,
+    move ordinals: Vec<u16>,
+    target: str,
+) -> ImageExport {
+    ImageExport { name: name.clone(), ordinals: move ordinals, kind: .Forwarder(target.clone()) }
+}
+
+/// Construct an ordinal-only code export.
+pub fn ImageExport.ordinal_code(ordinal: u16, target: u64) -> ImageExport {
+    ImageExport { name: .None, ordinals: [ordinal], kind: .Code { target } }
+}
+
+/// Construct an ordinal-only data export.
+pub fn ImageExport.ordinal_data(ordinal: u16, target: u64) -> ImageExport {
+    ImageExport { name: .None, ordinals: [ordinal], kind: .Data { target } }
+}
+
+/// Construct an ordinal-only forwarder export.
+pub fn ImageExport.ordinal_forwarder(ordinal: u16, target: str) -> ImageExport {
+    ImageExport { name: .None, ordinals: [ordinal], kind: .Forwarder(target.clone()) }
+}
+
+/// Format a Windows PE forwarder string (`"MODULE.Symbol"` or `"MODULE.#12"`)
+/// from a target DLL name and `win32_abi_core.ExportKey`.
+pub fn format_forwarder(dll: str, key: win32_abi_core.ExportKey) -> str {
+    let norm = pe_image.normalize_dll_name(dll)
+    let stem: str = match port_manifest.strip_suffix_view(norm, ".dll") {
+        .Some(s) => port_manifest.to_ascii_upper(s.to_owned())
+        .None => port_manifest.to_ascii_upper(norm)
+    }
+    match key {
+        .Name(sym) => "$stem.$sym"
+        .Ordinal(ord) => "$stem.#$ord"
+    }
+}
+
+/// Convert a `win32_abi_core.ExportTarget` into an `ImageExport`. Returns `.None`
+/// for `WineStub` entries (callers must bind an explicit trap thunk VA first).
+pub fn ImageExport.from_registry_target(
+    name: Option<str>,
+    move ordinals: Vec<u16>,
+    target: win32_abi_core.ExportTarget,
+) -> Option<ImageExport> {
+    let kind: ExportKind = match target {
+        .FnPtr(addr) => .Code { target: addr }
+        .DataPtr(addr) => .Data { target: addr }
+        .Forward { dll, key } => .Forwarder(format_forwarder(dll, key))
+        .WineStub { .. } => return .None
+    }
+    .Some(ImageExport { name: name.clone(), ordinals: move ordinals, kind: move kind })
+}
+
+/// Options controlling thunk stub generation inside `build_with_options`.
+pub struct BuildOptions {
+    pub stub_arch: StubArch
+    /// Optional export name -> Windows x64 syscall number (SSN) map used only when
+    /// building `ntdll.dll` under `StubArch.Arm64Dispatch`.
+    pub ntdll_ssns: Map<str, u32>
+}
+
+/// Default options: `StubArch.Arm64Dispatch` with no custom `ntdll.dll` SSNs.
+pub fn BuildOptions.default() -> BuildOptions {
+    BuildOptions { stub_arch: .Arm64Dispatch, ntdll_ssns: Map.new() }
+}
+
+/// Half-open RVA range `[start, end)` inside a synthesized PE32+ image.
+@derive(Copy, Eq, Show)
+pub struct RvaRange {
+    pub start: u32
+    pub end: u32
+}
+
+/// Length of an `RvaRange` in bytes.
+pub fn RvaRange.len(r: RvaRange) -> u32 {
+    if r.end >= r.start { r.end - r.start } else { 0u32 }
+}
+
+/// Binding emitted for each unique `.text` thunk slot so callers can register
+/// dispatch entries without relying on hidden mutable global state.
+@derive(Eq, Show)
+pub struct ThunkBinding {
+    pub rva: u32
+    pub va: u64
+    pub target: u64
+    pub label: str
+}
+
+/// Result of laying out a synthetic builtin PE32+ image.
+pub struct BuiltImage {
+    pub base: u64
+    pub bytes: Vec<u8>
+    /// Total image size in memory (multiple of `PAGE_SIZE`).
+    pub size: u64
+    /// `.text` range `[start, end)` as RVAs.
+    pub text: RvaRange
+    /// Export directory range `[start, end)` as RVAs (`DataDirectory[0]`).
+    pub export_dir: RvaRange
+    /// Export name -> absolute address (`base + thunk_rva` for code, `target` for data).
+    pub by_name: Map<str, u64>
+    /// Declared ordinal -> absolute address (`base + thunk_rva` for code, `target` for data).
+    pub by_ordinal: Map<u16, u64>
+    /// Export name -> PE forwarder string (kept separate from callable addresses).
+    pub forwarders_by_name: Map<str, str>
+    /// Declared ordinal -> PE forwarder string.
+    pub forwarders_by_ordinal: Map<u16, str>
+    /// Thunk address (`base + rva`) -> primary export label (`#<ord>` if ordinal-only).
+    pub thunk_names: Map<u64, str>
+    /// All emitted `.text` thunk bindings in emission order.
+    pub thunk_bindings: Vec<ThunkBinding>
+    /// Data exports whose target could not be encoded as an RVA in `[size, u32.MAX]`.
+    pub unreachable_data: Vec<str>
+    /// Optional 8-byte `Wow64PrepareForException` VA inside `ntdll.dll`'s `.mrdata`
+    /// section (`.Some(base + mrdata)` only when `dll_name` is `ntdll.dll` and `base != 0`).
+    pub wow64_prepare_slot: Option<u64>
+    /// RVA of the `ntdll.dll` `.mrdata` slot when `dll_name` is `ntdll.dll`.
+    pub wow64_prepare_slot_rva: Option<u32>
+}
+
+priv fn has_nul(s: str) -> bool {
+    let raw: [u8] = s
+    std.bytes.find_byte(raw, 0, raw.len(), 0u8) < raw.len()
+}
+
+priv fn add_u64(a: u64, b: u64) -> u64 fails { BuiltinPeError } {
+    try { port_bytes.checked_add_u64(a, b)? } catch { _ => fail .AddressOverflow }
+}
+
+priv fn mul_u64(a: u64, b: u64) -> u64 fails { BuiltinPeError } {
+    try { port_bytes.checked_mul_u64(a, b)? } catch { _ => fail .AddressOverflow }
+}
+
+priv fn align_up(v: u64, a: u64) -> u64 fails { BuiltinPeError } {
+    try { port_bytes.align_up_u64(v, a)? } catch { _ => fail .AddressOverflow }
+}
+
+priv fn w16(mut img: [u8], off: u64, v: u16) fails { BuiltinPeError } {
+    try { port_bytes.write_u16_le(mut img, off, v)? } catch { e => fail .Bytes(e) }
+}
+
+priv fn w32(mut img: [u8], off: u64, v: u32) fails { BuiltinPeError } {
+    try { port_bytes.write_u32_le(mut img, off, v)? } catch { e => fail .Bytes(e) }
+}
+
+priv fn w64(mut img: [u8], off: u64, v: u64) fails { BuiltinPeError } {
+    try { port_bytes.write_u64_le(mut img, off, v)? } catch { e => fail .Bytes(e) }
+}
+
+priv fn wbytes(mut img: [u8], off: u64, src: [u8]) fails { BuiltinPeError } {
+    try { port_bytes.write_bytes(mut img, off, src)? } catch { e => fail .Bytes(e) }
+}
+
+priv fn cmp_opt_str(a: Option<str>, b: Option<str>) -> Ordering {
+    match a {
+        .None => match b {
+            .None => .Equal
+            .Some(_) => .Less
+        }
+        .Some(sa) => match b {
+            .None => .Greater
+            .Some(sb) => std.text.cmp(sa, sb)
+        }
+    }
+}
+
+priv struct PlannedLayout {
+    exps: Vec<ImageExport>
+    ords: Vec<u32>
+    named: Vec<u64>
+    ord_base: u32
+    n_funcs: u64
+    is_ntdll: bool
+    rdata: u64
+    funcs: u64
+    names: u64
+    name_ords: u64
+    dll_name_rva: u64
+    name_rvas: Vec<u64>
+    fwd_strings: Vec<(str, u64)>
+    fwd_rvas: Map<str, u32>
+    export_end: u64
+    text: u64
+    n_code: u64
+    text_end: u64
+    mrdata: u64
+    size: u64
+}
+
+priv fn plan_layout(dll_name: str, exports: [ImageExport]) -> PlannedLayout fails { BuiltinPeError } {
+    if has_nul(dll_name) {
+        fail .InteriorNul
+    }
+
+    // Deduplicate named exports (first wins, matching Rust `builtin_image.rs`).
+    let exps: Vec<ImageExport> = Vec.with_capacity(exports.len())
+    let seen_names: Set<str> = Set.with_capacity(exports.len())
+    let seen_ords: Set<u16> = Set.new()
+    for i in 0u64..exports.len() {
+        let e = exports[i]
+        if e.name is .Some(n) {
+            if n.is_empty() {
+                fail .EmptyExportName
+            }
+            if has_nul(n) {
+                fail .InteriorNul
+            }
+            if !seen_names.insert(n.clone()) {
+                continue
+            }
+        } else if e.ordinals.is_empty() {
+            fail .UnnamedExportWithoutOrdinal
+        }
+        if e.kind is .Forwarder(target) {
+            if target.is_empty() {
+                fail .EmptyForwarder
+            }
+            if has_nul(target) {
+                fail .InteriorNul
+            }
+        }
+        for j in 0u64..e.ordinals.len() {
+            let ord = e.ordinals[j]
+            if ord == 0u16 {
+                fail .InvalidOrdinal { ordinal: 0u16 }
+            }
+            if !seen_ords.insert(ord) {
+                fail .DuplicateOrdinal { ordinal: ord }
+            }
+        }
+        exps.push(e.clone())
+    }
+
+    // Stable sort: ordinal-only (`None`) first in original order, then named exports
+    // strictly ascending in lexicographical UTF-8 byte order (for binary search).
+    exps.sort_by { a, b => cmp_opt_str(a.name, b.name) }
+
+    let has_fixed = false
+    let min_fixed: u32 = 0u32
+    let max_fixed: u32 = 0u32
+    for i in 0u64..exps.len() {
+        let ords_list = exps[i].ordinals
+        for j in 0u64..ords_list.len() {
+            let o = ords_list[j].to_u32()
+            if !has_fixed {
+                min_fixed = o
+                max_fixed = o
+                has_fixed = true
+            } else {
+                if o < min_fixed { min_fixed = o }
+                if o > max_fixed { max_fixed = o }
+            }
+        }
+    }
+
+    let limit = fixed_ordinal_limit(dll_name)
+    let ord_base: u32 = if has_fixed {
+        std.num.max(min_fixed, 1u32)
+    } else {
+        std.num.max(limit + 1u32, 1u32)
+    }
+    let next: u32 = std.num.max(max_fixed, limit) + 1u32
+    let ords: Vec<u32> = Vec.with_capacity(exps.len())
+    let named: Vec<u64> = []
+    for i in 0u64..exps.len() {
+        let e = exps[i]
+        if e.name.is_some() {
+            named.push(i)
+        }
+        if !e.ordinals.is_empty() {
+            ords.push(e.ordinals[0].to_u32())
+        } else {
+            let auto = next
+            if next == std.u32.MAX {
+                fail .OrdinalRangeOverflow
+            }
+            next += 1u32
+            ords.push(auto)
+        }
+    }
+
+    let n_funcs = (next - ord_base).to_u64()
+    if n_funcs > MAX_EAT_FUNCTIONS {
+        fail .OrdinalRangeOverflow
+    }
+
+    // ---- .rdata layout ----------------------------------------------------
+    let rdata = PAGE_SIZE
+    let funcs = add_u64(rdata, 40)?
+    let names = add_u64(funcs, mul_u64(4, n_funcs)?)?
+    let name_ords = add_u64(names, mul_u64(4, named.len())?)?
+    let strings = align_up(add_u64(name_ords, mul_u64(2, named.len())?)?, 4)?
+    let dll_name_rva = strings
+    let dll_bytes: [u8] = dll_name
+    strings = add_u64(strings, add_u64(dll_bytes.len(), 1)?)?
+
+    let name_rvas: Vec<u64> = Vec.with_capacity(named.len())
+    for k in 0u64..named.len() {
+        let idx = named[k]
+        if exps[idx].name is .Some(n) {
+            name_rvas.push(strings)
+            let nb: [u8] = n
+            strings = add_u64(strings, add_u64(nb.len(), 1)?)?
+        }
+    }
+
+    // Place deduplicated forwarder strings inside [dir.rva, dir.rva + dir.size)
+    // so PE export walkers classify their EAT RVAs as forwarders.
+    let fwd_strings: Vec<(str, u64)> = []
+    let fwd_rvas: Map<str, u32> = Map.new()
+    for i in 0u64..exps.len() {
+        if exps[i].kind is .Forwarder(target) {
+            if !fwd_rvas.contains_str(target) {
+                if strings > std.u32.MAX_U64 {
+                    fail .ImageTooLarge
+                }
+                fwd_rvas.insert(target.clone(), strings.to_u32())
+                fwd_strings.push((target.clone(), strings))
+                let tb: [u8] = target
+                strings = add_u64(strings, add_u64(tb.len(), 1)?)?
+            }
+        }
+    }
+
+    let export_end = strings
+    let text = align_up(export_end, PAGE_SIZE)?
+    let is_ntdll = std.text.eq_ignore_ascii_case(dll_name, "ntdll.dll")
+    let n_code: u64 = 0
+    if is_ntdll {
+        for i in 0u64..exps.len() {
+            if exps[i].kind is .Code { .. } {
+                n_code += 1
+            }
+        }
+    } else {
+        let unique_targets: Set<u64> = Set.new()
+        for i in 0u64..exps.len() {
+            if exps[i].kind is .Code { target } {
+                let _ = unique_targets.insert(target)
+            }
+        }
+        n_code = unique_targets.len()
+    }
+    let code_bytes = mul_u64(n_code, THUNK_SIZE)?
+    let text_span = align_up(std.num.max(code_bytes, 1), PAGE_SIZE)?
+    let text_end = add_u64(text, text_span)?
+    let mrdata = text_end
+    let size = if is_ntdll { add_u64(mrdata, PAGE_SIZE)? } else { text_end }
+    if size > std.u32.MAX_U64 {
+        fail .ImageTooLarge
+    }
+    if is_ntdll && mrdata > MAX_I32_U64 {
+        fail .ImageTooLarge
+    }
+
+    PlannedLayout {
+        exps: move exps
+        ords: move ords
+        named: move named
+        ord_base
+        n_funcs
+        is_ntdll
+        rdata
+        funcs
+        names
+        name_ords
+        dll_name_rva
+        name_rvas: move name_rvas
+        fwd_strings: move fwd_strings
+        fwd_rvas: move fwd_rvas
+        export_end
+        text
+        n_code
+        text_end
+        mrdata
+        size
+    }
+}
+
+priv fn write_section_header(
+    mut img: [u8],
+    sh_base: u64,
+    index: u64,
+    name: [u8],
+    rva: u64,
+    virtual_size: u64,
+    characteristics: u32,
+) fails { BuiltinPeError } {
+    let s = sh_base + index * 40
+    let raw_size = align_up(virtual_size, PAGE_SIZE)?
+    wbytes(mut img, s, name)?
+    w32(mut img, s + 8, virtual_size.to_u32())?
+    w32(mut img, s + 12, rva.to_u32())?
+    w32(mut img, s + 16, raw_size.to_u32())?
+    w32(mut img, s + 20, rva.to_u32())?
+    w32(mut img, s + 36, characteristics)?
+}
+
+/// Compute the exact page-aligned size in bytes of the synthetic PE32+ image
+/// for `(dll_name, exports)` without allocating the image buffer.
+pub fn measure_size(dll_name: str, exports: [ImageExport]) -> u64 fails { BuiltinPeError } {
+    let plan = plan_layout(dll_name, exports)?
+    plan.size
+}
+
+/// Synthesize a minimal PE32+ builtin image for `dll_name` mapped at `base`
+/// using default options (`StubArch.Arm64Dispatch`).
+pub fn build(dll_name: str, base: u64, exports: [ImageExport]) -> BuiltImage fails { BuiltinPeError } {
+    build_with_options(dll_name, base, exports, BuildOptions.default())?
+}
+
+/// Synthesize a minimal PE32+ builtin image for `dll_name` mapped at `base`
+/// with explicit `BuildOptions`.
+pub fn build_with_options(
+    dll_name: str,
+    base: u64,
+    exports: [ImageExport],
+    options: BuildOptions,
+) -> BuiltImage fails { BuiltinPeError } {
+    let plan = plan_layout(dll_name, exports)?
+    let _ = add_u64(base, plan.size)?
+
+    let buf = std.bytes.Bytes.zeroed(plan.size)
+    let by_name: Map<str, u64> = Map.with_capacity(plan.named.len())
+    let by_ordinal: Map<u16, u64> = Map.new()
+    let forwarders_by_name: Map<str, str> = Map.new()
+    let forwarders_by_ordinal: Map<u16, str> = Map.new()
+    let thunk_names: Map<u64, str> = Map.with_capacity(plan.n_code)
+    let thunk_bindings: Vec<ThunkBinding> = Vec.with_capacity(plan.n_code)
+    let unreachable_data: Vec<str> = []
+
+    let img = buf.slice_mut(0, plan.size)
+
+    // ---- DOS / COFF / Optional PE32+ headers ------------------------------
+    w16(mut img, 0, DOS_MAGIC_MZ)?
+    w32(mut img, 0x3C, PE_HEADER_OFFSET.to_u32())?
+    w32(mut img, PE_HEADER_OFFSET, PE_SIGNATURE)?
+    let fh = PE_HEADER_OFFSET + 4
+    w16(mut img, fh, pe_image.consts.IMAGE_FILE_MACHINE_AMD64)?
+    w16(mut img, fh + 2, if plan.is_ntdll { 3u16 } else { 2u16 })?
+    w16(mut img, fh + 16, SIZEOF_OPTIONAL_HEADER64)?
+    w16(mut img, fh + 18, COFF_CHARS_DLL64)?
+
+    let oh = fh + 20
+    let init_data_size = (plan.text - plan.rdata) + if plan.is_ntdll { PAGE_SIZE } else { 0 }
+    w16(mut img, oh, pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC)?
+    w32(mut img, oh + 4, (plan.text_end - plan.text).to_u32())?
+    w32(mut img, oh + 8, init_data_size.to_u32())?
+    w32(mut img, oh + 20, plan.text.to_u32())?
+    w64(mut img, oh + 24, base)?
+    w32(mut img, oh + 32, PAGE_SIZE.to_u32())?
+    w32(mut img, oh + 36, PAGE_SIZE.to_u32())?
+    w16(mut img, oh + 40, 10u16)?
+    w16(mut img, oh + 48, 10u16)?
+    w32(mut img, oh + 56, plan.size.to_u32())?
+    w32(mut img, oh + 60, PAGE_SIZE.to_u32())?
+    w16(mut img, oh + 68, SUBSYSTEM_CUI)?
+    w16(mut img, oh + 70, DLL_CHARS_BUILTIN)?
+    w32(mut img, oh + 108, 16u32)?
+    // DataDirectory[0] = export table
+    let dir_size = plan.export_end - plan.rdata
+    w32(mut img, oh + 112, plan.rdata.to_u32())?
+    w32(mut img, oh + 116, dir_size.to_u32())?
+
+    // ---- Section headers --------------------------------------------------
+    let sh = oh + SIZEOF_OPTIONAL_HEADER64.to_u64()
+    let rdata_chars = IMAGE_SCN_CNT_INITIALIZED_DATA | pe_image.consts.IMAGE_SCN_MEM_READ
+    let text_chars = pe_image.consts.IMAGE_SCN_CNT_CODE
+        | pe_image.consts.IMAGE_SCN_MEM_EXECUTE
+        | pe_image.consts.IMAGE_SCN_MEM_READ
+    write_section_header(mut img, sh, 0, b".rdata", plan.rdata, dir_size, rdata_chars)?
+    write_section_header(mut img, sh, 1, b".text", plan.text, plan.n_code * THUNK_SIZE, text_chars)?
+    if plan.is_ntdll {
+        write_section_header(mut img, sh, 2, b".mrdata", plan.mrdata, PAGE_SIZE, rdata_chars)?
+    }
+
+    // ---- IMAGE_EXPORT_DIRECTORY -------------------------------------------
+    let dir = plan.rdata
+    w32(mut img, dir + 12, plan.dll_name_rva.to_u32())?
+    w32(mut img, dir + 16, plan.ord_base)?
+    w32(mut img, dir + 20, plan.n_funcs.to_u32())?
+    w32(mut img, dir + 24, plan.named.len().to_u32())?
+    w32(mut img, dir + 28, plan.funcs.to_u32())?
+    w32(mut img, dir + 32, plan.names.to_u32())?
+    w32(mut img, dir + 36, plan.name_ords.to_u32())?
+    let dll_bytes: [u8] = dll_name
+    wbytes(mut img, plan.dll_name_rva, dll_bytes)?
+
+    for i in 0u64..plan.fwd_strings.len() {
+        let pair = plan.fwd_strings[i]
+        let fb: [u8] = pair.0
+        wbytes(mut img, pair.1, fb)?
+    }
+
+    // ---- EAT & .text thunk emission ---------------------------------------
+    let thunk = plan.text
+    let code_rvas: Map<u64, u32> = Map.new()
+    for i in 0u64..plan.exps.len() {
+        let e = plan.exps[i]
+        let primary_ord = plan.ords[i]
+        let idx = (primary_ord - plan.ord_base).to_u64()
+        let label = match e.name {
+            .Some(n) => n.clone()
+            .None => "#$primary_ord"
+        }
+
+        match e.kind {
+            .Forwarder(fwd_target) => {
+                let fwd_rva = plan.fwd_rvas.get_view_str(fwd_target) ?? 0u32
+                w32(mut img, plan.funcs + 4 * idx, fwd_rva)?
+                if e.name is .Some(n) {
+                    forwarders_by_name.insert(n.clone(), fwd_target.clone())
+                }
+                for j in 0u64..e.ordinals.len() {
+                    let o = e.ordinals[j]
+                    forwarders_by_ordinal.insert(o, fwd_target.clone())
+                    let alias_idx = (o.to_u32() - plan.ord_base).to_u64()
+                    if alias_idx != idx {
+                        w32(mut img, plan.funcs + 4 * alias_idx, fwd_rva)?
+                    }
+                }
+            }
+            .Data { target } => {
+                let rva: u32 = if target >= base {
+                    let rel = target - base
+                    if rel >= plan.size && rel <= std.u32.MAX_U64 {
+                        rel.to_u32()
+                    } else {
+                        unreachable_data.push(label.clone())
+                        0u32
+                    }
+                } else {
+                    unreachable_data.push(label.clone())
+                    0u32
+                }
+                w32(mut img, plan.funcs + 4 * idx, rva)?
+                if e.name is .Some(n) {
+                    by_name.insert(n.clone(), target)
+                }
+                for j in 0u64..e.ordinals.len() {
+                    let o = e.ordinals[j]
+                    by_ordinal.insert(o, target)
+                    let alias_idx = (o.to_u32() - plan.ord_base).to_u64()
+                    if alias_idx != idx {
+                        w32(mut img, plan.funcs + 4 * alias_idx, rva)?
+                    }
+                }
+            }
+            .Code { target } => {
+                let rva: u32 = 0u32
+                let addr: u64 = 0
+                if !plan.is_ntdll && code_rvas.get_cloned(target) is .Some(existing) {
+                    rva = existing
+                    addr = base + existing.to_u64()
+                } else {
+                    let stub: [u8; 16] = match options.stub_arch {
+                        .X64DirectJump => encode_x64_jmp_thunk(target)
+                        .Arm64Dispatch => {
+                            let is_ki = plan.is_ntdll
+                                && e.name is .Some(n)
+                                && n == "KiUserExceptionDispatcher"
+                            if is_ki {
+                                let disp = (plan.mrdata - (thunk + 8)).to_u32().cast_signed()
+                                encode_ki_user_exception_dispatcher(disp)
+                            } else if plan.is_ntdll && e.name is .Some(n)
+                                && options.ntdll_ssns.get_view_str(n) is .Some(ssn)
+                            {
+                                encode_ntdll_syscall_stub(ssn)
+                            } else {
+                                encode_arm64_placeholder_thunk()
+                            }
+                        }
+                    }
+                    wbytes(mut img, thunk, stub)?
+                    rva = thunk.to_u32()
+                    addr = base + thunk
+                    if !plan.is_ntdll {
+                        code_rvas.insert(target, rva)
+                    }
+                    if !thunk_names.contains(addr) {
+                        thunk_names.insert(addr, label.clone())
+                    }
+                    thunk_bindings.push(ThunkBinding {
+                        rva
+                        va: addr
+                        target
+                        label: label.clone()
+                    })
+                    thunk += THUNK_SIZE
+                }
+                w32(mut img, plan.funcs + 4 * idx, rva)?
+                if e.name is .Some(n) {
+                    by_name.insert(n.clone(), addr)
+                }
+                for j in 0u64..e.ordinals.len() {
+                    let o = e.ordinals[j]
+                    by_ordinal.insert(o, addr)
+                    let alias_idx = (o.to_u32() - plan.ord_base).to_u64()
+                    if alias_idx != idx {
+                        w32(mut img, plan.funcs + 4 * alias_idx, rva)?
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- AddressOfNames & AddressOfNameOrdinals ---------------------------
+    for k in 0u64..plan.named.len() {
+        let idx = plan.named[k]
+        if plan.exps[idx].name is .Some(n) {
+            let name_rva = plan.name_rvas[k]
+            let ord_index = (plan.ords[idx] - plan.ord_base).to_u16()
+            w32(mut img, plan.names + 4 * k, name_rva.to_u32())?
+            w16(mut img, plan.name_ords + 2 * k, ord_index)?
+            let nb: [u8] = n
+            wbytes(mut img, name_rva, nb)?
+        }
+    }
+
+    let wow64_prepare_slot_rva: Option<u32> = if plan.is_ntdll {
+        .Some(plan.mrdata.to_u32())
+    } else {
+        .None
+    }
+    let wow64_prepare_slot: Option<u64> = if plan.is_ntdll && base != 0 {
+        .Some(base + plan.mrdata)
+    } else {
+        .None
+    }
+
+    BuiltImage {
+        base
+        bytes: std.bytes.Bytes.into_vec(move buf)
+        size: plan.size
+        text: RvaRange { start: plan.text.to_u32(), end: plan.text_end.to_u32() }
+        export_dir: RvaRange { start: plan.rdata.to_u32(), end: plan.export_end.to_u32() }
+        by_name: move by_name
+        by_ordinal: move by_ordinal
+        forwarders_by_name: move forwarders_by_name
+        forwarders_by_ordinal: move forwarders_by_ordinal
+        thunk_names: move thunk_names
+        thunk_bindings: move thunk_bindings
+        unreachable_data: move unreachable_data
+        wow64_prepare_slot
+        wow64_prepare_slot_rva
+    }
+}

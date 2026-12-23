@@ -1,0 +1,738 @@
+/// Dispatch thunk stub encoders, non-executable RW thunk arenas, thunk
+/// descriptor/slot tables, and immutable fixed single-page thunk tables.
+///
+/// Strict W^X: on Apple Silicon, x86-64 thunk bytes are never executed directly
+/// by the ARM64 CPU (calls dispatch through the VA dispatch table / emulator).
+/// All arenas allocated here use `PROT_READ | PROT_WRITE` (never `PROT_EXEC`).
+namespace port_builtin_pe
+
+/// Size in bytes of one synthesized `.text` or fixed-page export thunk slot.
+pub const THUNK_SIZE: u64 = 16
+
+/// Size in bytes of an x86-64 `jmp qword ptr [rip+0]; dq target` sequence.
+pub const ABS_JMP_SIZE: u64 = 14
+
+/// Alignment in bytes for allocations handed out by `ThunkArena`.
+pub const THUNK_ALIGN: u64 = 16
+
+/// Minimum chunk size (64 KiB) mapped by `ThunkArena`.
+pub const THUNK_CHUNK_SIZE: u64 = 0x1_0000
+
+/// Maximum signed distance kept for `rel32` near allocations (±2 GiB minus 1 MiB).
+pub const NEAR_RANGE_LIMIT: u64 = 0x7FF0_0000
+
+/// Maximum number of 16-byte slots that fit inside one `PAGE_SIZE` fixed thunk page.
+pub const MAX_FIXED_THUNKS_PER_PAGE: u64 = PAGE_SIZE / THUNK_SIZE
+
+/// Windows `STATUS_ENTRYPOINT_NOT_FOUND` (`0xC000_0139`) used by unimplemented trap thunks.
+pub const STATUS_ENTRYPOINT_NOT_FOUND: u32 = 0xC000_0139
+
+priv const NEAR_PROBE_STEP: u64 = 0x10_0000
+priv const NEAR_PROBE_COUNT: u64 = 2000
+
+/// Which machine-code stub encoding to emit for generic code export thunks.
+@derive(Copy, Eq, Show)
+pub enum StubArch {
+    /// ARM64-safe x86-64 placeholder (`sub rsp, 0x28; add rsp, 0x28; ret; int3*7`).
+    /// Contains **no** host pointers so guest import/hook scanners following
+    /// `jmp [rip+disp32]` never chase into non-PE Mach-O memory.
+    Arm64Dispatch
+    /// Direct x86-64 indirect jump (`jmp qword ptr [rip+0]; dq target; int3*2`).
+    X64DirectJump
+}
+
+/// Encode a 14-byte x86-64 `jmp qword ptr [rip+0]; dq target` sequence.
+pub fn abs_jmp(target: u64) -> [u8; 14] {
+    [
+        0xFFu8, 0x25u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        (target & 0xFF).to_u8(),
+        ((target >> 8) & 0xFF).to_u8(),
+        ((target >> 16) & 0xFF).to_u8(),
+        ((target >> 24) & 0xFF).to_u8(),
+        ((target >> 32) & 0xFF).to_u8(),
+        ((target >> 40) & 0xFF).to_u8(),
+        ((target >> 48) & 0xFF).to_u8(),
+        ((target >> 56) & 0xFF).to_u8(),
+    ]
+}
+
+/// Encode a 16-byte direct x86-64 jump thunk (`abs_jmp(target)` + two `int3` padding bytes).
+pub fn encode_x64_jmp_thunk(target: u64) -> [u8; 16] {
+    let j = abs_jmp(target)
+    [
+        j[0], j[1], j[2], j[3], j[4], j[5], j[6], j[7],
+        j[8], j[9], j[10], j[11], j[12], j[13], 0xCCu8, 0xCCu8,
+    ]
+}
+
+/// Encode the 16-byte pointer-free ARM64 dispatch placeholder stub.
+pub fn encode_arm64_placeholder_thunk() -> [u8; 16] {
+    [
+        0x48u8, 0x83u8, 0xECu8, 0x28u8, // sub rsp, 0x28
+        0x48u8, 0x83u8, 0xC4u8, 0x28u8, // add rsp, 0x28
+        0xC3u8,                         // ret
+        0xCCu8, 0xCCu8, 0xCCu8, 0xCCu8, 0xCCu8, 0xCCu8, 0xCCu8,
+    ]
+}
+
+/// Encode a canonical 16-byte Windows 10 x64 `ntdll.dll` syscall stub for `ssn`.
+pub fn encode_ntdll_syscall_stub(ssn: u32) -> [u8; 16] {
+    [
+        0x4Cu8, 0x8Bu8, 0xD1u8, // mov r10, rcx
+        0xB8u8,                 // mov eax, imm32
+        (ssn & 0xFF).to_u8(),
+        ((ssn >> 8) & 0xFF).to_u8(),
+        ((ssn >> 16) & 0xFF).to_u8(),
+        ((ssn >> 24) & 0xFF).to_u8(),
+        0x0Fu8, 0x05u8,         // syscall
+        0xC3u8,                 // ret
+        0x0Fu8, 0x1Fu8, 0x44u8, 0x00u8, 0x00u8, // 5-byte nop padding
+    ]
+}
+
+/// Encode the canonical 16-byte `ntdll!KiUserExceptionDispatcher` stub with RIP-relative
+/// displacement `disp32` pointing to `.mrdata`'s `Wow64PrepareForException` slot.
+pub fn encode_ki_user_exception_dispatcher(disp32: i32) -> [u8; 16] {
+    let u = disp32.cast_unsigned()
+    [
+        0xFCu8,                 // cld
+        0x48u8, 0x8Bu8, 0x05u8, // mov rax, [rip + disp32]
+        (u & 0xFF).to_u8(),
+        ((u >> 8) & 0xFF).to_u8(),
+        ((u >> 16) & 0xFF).to_u8(),
+        ((u >> 24) & 0xFF).to_u8(),
+        0x48u8, 0x85u8, 0xC0u8, // test rax, rax
+        0x74u8, 0x02u8,         // jz +2
+        0xFFu8, 0xD0u8,         // call rax
+        0xC3u8,                 // ret
+    ]
+}
+
+/// Encode the 63-byte x86-64 unimplemented-import trap thunk that pushes `r15..rax`
+/// and invokes `handler_va(import_id_va, return_addr, saved_regs)`.
+pub fn encode_trap_thunk_x64(import_id_va: u64, handler_va: u64) -> Vec<u8> {
+    let c = std.bytes.Bytes.with_capacity(64)
+    // push r15..r8
+    let i: u8 = 0
+    while i < 8u8 {
+        c.push_byte(0x41u8)
+        c.push_byte(0x57u8 - i)
+        i += 1u8
+    }
+    // push rdi, rsi, rbp, rbx, rdx, rcx, rax
+    c.push_bytes(b"\x57\x56\x55\x53\x52\x51\x50")
+    // mov r8, rsp
+    c.push_bytes(b"\x49\x89\xE0")
+    // mov rdx, [rsp+0x78]
+    c.push_bytes(b"\x48\x8B\x54\x24\x78")
+    // mov rcx, import_id_va
+    c.push_bytes(b"\x48\xB9")
+    c.push_u64_le(import_id_va)
+    // mov rax, handler_va
+    c.push_bytes(b"\x48\xB8")
+    c.push_u64_le(handler_va)
+    // and rsp, -16; sub rsp, 0x20; call rax; ud2
+    c.push_bytes(b"\x48\x83\xE4\xF0\x48\x83\xEC\x20\xFF\xD0\x0F\x0B")
+    std.bytes.Bytes.into_vec(move c)
+}
+
+/// Encode the 115-byte x86-64 trace thunk that preserves `rcx/rdx/r8/r9/xmm0..3`,
+/// calls `handler_va(import_id_va, return_addr, saved_args)`, and tail-jumps to `target_va`.
+pub fn encode_trace_thunk_x64(import_id_va: u64, handler_va: u64, target_va: u64) -> Vec<u8> {
+    let c = std.bytes.Bytes.with_capacity(120)
+    // push rcx; push rdx; push r8; push r9; sub rsp, 0x68
+    c.push_bytes(b"\x51\x52\x41\x50\x41\x51\x48\x83\xEC\x68")
+    for idx in 0u8..4u8 {
+        let disp = 0x20u8 + idx * 0x10u8
+        let modrm = 0x44u8 | (idx << 3)
+        c.push_byte(0xF3u8)
+        c.push_byte(0x0Fu8)
+        c.push_byte(0x7Fu8)
+        c.push_byte(modrm)
+        c.push_byte(0x24u8)
+        c.push_byte(disp)
+    }
+    // mov rcx, import_id_va
+    c.push_bytes(b"\x48\xB9")
+    c.push_u64_le(import_id_va)
+    // mov rdx, [rsp+0x88]; lea r8, [rsp+0x68]; mov rax, handler_va; call rax
+    c.push_bytes(b"\x48\x8B\x94\x24\x88\x00\x00\x00\x4C\x8D\x44\x24\x68\x48\xB8")
+    c.push_u64_le(handler_va)
+    c.push_bytes(b"\xFF\xD0")
+    for idx in 0u8..4u8 {
+        let disp = 0x20u8 + idx * 0x10u8
+        let modrm = 0x44u8 | (idx << 3)
+        c.push_byte(0xF3u8)
+        c.push_byte(0x0Fu8)
+        c.push_byte(0x6Fu8)
+        c.push_byte(modrm)
+        c.push_byte(0x24u8)
+        c.push_byte(disp)
+    }
+    // add rsp, 0x68; pop r9; pop r8; pop rdx; pop rcx; mov rax, target_va; jmp rax
+    c.push_bytes(b"\x48\x83\xC4\x68\x41\x59\x41\x58\x5A\x59\x48\xB8")
+    c.push_u64_le(target_va)
+    c.push_bytes(b"\xFF\xE0")
+    std.bytes.Bytes.into_vec(move c)
+}
+
+/// Overflow-safe check that `|a - b| < NEAR_RANGE_LIMIT` (safe for `rel32` branches).
+pub fn within_2gb(a: u64, b: u64) -> bool {
+    let diff = if a >= b { a - b } else { b - a }
+    diff < NEAR_RANGE_LIMIT
+}
+
+// ---------------------------------------------------------------------------
+// Non-executable RW thunk bump arena
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct BumpChunk {
+    base: u64
+    len: u64
+    cur: u64
+    end: u64
+}
+
+priv fn BumpChunk.try_bump(mut c: BumpChunk, aligned_len: u64) -> Option<u64> {
+    if c.cur == 0 || c.end < c.cur || aligned_len > c.end - c.cur {
+        return .None
+    }
+    let p = c.cur
+    c.cur += aligned_len
+    .Some(p)
+}
+
+priv fn map_rw_chunk(hint: u64, len: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.vm_alloc(hint, len, port_guest_mem.PROT_RW, false)).ok()
+}
+
+priv fn alloc_near_in_pool(
+    mut pool: Vec<BumpChunk>,
+    near: u64,
+    len: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if len == 0 {
+        return .None
+    }
+    let .Ok(aligned_len) = try port_bytes.align_up_u64(len, THUNK_ALIGN) else {
+        return .None
+    }
+    for i in 0u64..pool.len() {
+        let c = pool[i]
+        if within_2gb(c.cur, near) && within_2gb(c.end, near) {
+            if c.try_bump(aligned_len) is .Some(p) {
+                pool[i] = c
+                return .Some(p)
+            }
+        }
+    }
+    let .Ok(rounded) = try port_bytes.align_up_u64(aligned_len, THUNK_CHUNK_SIZE) else {
+        return .None
+    }
+    let size = std.num.max(THUNK_CHUNK_SIZE, rounded)
+    let .Ok(start) = try port_bytes.align_up_u64(near, THUNK_CHUNK_SIZE) else {
+        return .None
+    }
+    // Probe upwards from `near`, then downwards, in 1 MiB steps (never `MAP_FIXED`).
+    for i in 1u64..NEAR_PROBE_COUNT {
+        let delta = i * NEAR_PROBE_STEP
+        if (try port_bytes.checked_add_u64(start, delta)) is .Ok(hint) {
+            if within_2gb(hint, near) {
+                if map_rw_chunk(hint, size) is .Some(p) {
+                    if (try port_bytes.checked_add_u64(p, size)) is .Ok(end) {
+                        if within_2gb(p, near) && within_2gb(end, near) {
+                            let chunk = BumpChunk { base: p, len: size, cur: p, end }
+                            if chunk.try_bump(aligned_len) is .Some(slot) {
+                                pool.push(chunk)
+                                return .Some(slot)
+                            }
+                        }
+                    }
+                    cleanup_vm(p, size)
+                }
+            }
+        }
+    }
+    for i in 1u64..NEAR_PROBE_COUNT {
+        let delta = i * NEAR_PROBE_STEP
+        if delta >= start {
+            break
+        }
+        let hint = start - delta
+        if !within_2gb(hint, near) {
+            break
+        }
+        if map_rw_chunk(hint, size) is .Some(p) {
+            if (try port_bytes.checked_add_u64(p, size)) is .Ok(end) {
+                if within_2gb(p, near) && within_2gb(end, near) {
+                    let chunk = BumpChunk { base: p, len: size, cur: p, end }
+                    if chunk.try_bump(aligned_len) is .Some(slot) {
+                        pool.push(chunk)
+                        return .Some(slot)
+                    }
+                }
+            }
+            cleanup_vm(p, size)
+        }
+    }
+    .None
+}
+
+/// Instance-scoped chunked bump allocator for thunk stubs (`far` and `near`) and
+/// separate runtime-written `near_data` cells (so counters never share a page
+/// with thunk stubs). All chunks are mapped `PROT_READ | PROT_WRITE` (never exec).
+pub struct ThunkArena {
+    priv far: Vec<BumpChunk>
+    priv near: Vec<BumpChunk>
+    priv near_data: Vec<BumpChunk>
+}
+
+pub fn ThunkArena.new() -> ThunkArena {
+    ThunkArena { far: [], near: [], near_data: [] }
+}
+
+/// Copy `code` into a 16-byte-aligned slot in a far `PROT_RW` chunk and return its VA.
+pub fn ThunkArena.alloc_far(
+    mut arena: ThunkArena,
+    code: [u8],
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { BuiltinPeError } {
+    if code.is_empty() {
+        fail .EmptyThunk
+    }
+    let aligned_len = try {
+        port_bytes.align_up_u64(code.len(), THUNK_ALIGN)?
+    } catch {
+        _ => fail .AddressOverflow
+    }
+    let slot: u64 = 0
+    if !arena.far.is_empty() {
+        let last = arena.far.len() - 1
+        let c = arena.far[last]
+        if c.try_bump(aligned_len) is .Some(p) {
+            arena.far[last] = c
+            slot = p
+        }
+    }
+    if slot == 0 {
+        let rounded = try {
+            port_bytes.align_up_u64(aligned_len, THUNK_CHUNK_SIZE)?
+        } catch {
+            _ => fail .AddressOverflow
+        }
+        let size = std.num.max(THUNK_CHUNK_SIZE, rounded)
+        let base = try {
+            port_guest_mem.vm_alloc(0, size, port_guest_mem.PROT_RW, false)?
+        } catch {
+            e => fail .Mem(e)
+        }
+        let end = try {
+            port_bytes.checked_add_u64(base, size)?
+        } catch {
+            _ => {
+                cleanup_vm(base, size)
+                fail .AddressOverflow
+            }
+        }
+        let chunk = BumpChunk { base, len: size, cur: base + aligned_len, end }
+        arena.far.push(chunk)
+        slot = base
+    }
+    try {
+        port_guest_mem.write_from(slot, code)?
+    } catch {
+        e => fail .Mem(e)
+    }
+    slot
+}
+
+/// Reserve `len` bytes of `PROT_RW` stub storage within ±2 GiB of `near`.
+pub fn ThunkArena.alloc_near(
+    mut arena: ThunkArena,
+    near: u64,
+    len: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    alloc_near_in_pool(mut arena.near, near, len)
+}
+
+/// Reserve `len` zeroed bytes of `PROT_RW` data storage within ±2 GiB of `near`,
+/// kept strictly separate from `alloc_near` thunk stub chunks.
+pub fn ThunkArena.alloc_near_data(
+    mut arena: ThunkArena,
+    near: u64,
+    len: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    alloc_near_in_pool(mut arena.near_data, near, len)
+}
+
+/// Copy `bytes` into an already-allocated `PROT_RW` address `at`.
+pub fn write_thunk_bytes(
+    at: u64,
+    bytes: [u8],
+) needs { port_guest_mem.GuestMemSys } fails { BuiltinPeError } {
+    if at == 0 {
+        fail .UnmappedBase
+    }
+    if bytes.is_empty() {
+        fail .EmptyThunk
+    }
+    try {
+        port_guest_mem.write_from(at, bytes)?
+    } catch {
+        e => fail .Mem(e)
+    }
+}
+
+/// Total number of OS VM chunks currently owned across `far`, `near`, and `near_data`.
+pub fn ThunkArena.chunk_count(arena: ThunkArena) -> u64 {
+    arena.far.len() + arena.near.len() + arena.near_data.len()
+}
+
+/// Total mapped bytes currently owned across all chunks in this arena.
+pub fn ThunkArena.mapped_bytes(arena: ThunkArena) -> u64 {
+    let total: u64 = 0
+    for c in arena.far { total += c.len }
+    for c in arena.near { total += c.len }
+    for c in arena.near_data { total += c.len }
+    total
+}
+
+priv fn free_chunk_pool(
+    mut pool: Vec<BumpChunk>,
+) needs { port_guest_mem.GuestMemSys } fails { BuiltinPeError } {
+    for c in pool {
+        if c.base != 0 && c.len != 0 {
+            try {
+                port_guest_mem.vm_free(c.base, c.len)?
+            } catch {
+                e => fail .Mem(e)
+            }
+        }
+    }
+    pool.clear()
+}
+
+/// Release every OS VM chunk owned by this arena (idempotent).
+pub fn ThunkArena.release(
+    mut arena: ThunkArena,
+) needs { port_guest_mem.GuestMemSys } fails { BuiltinPeError } {
+    free_chunk_pool(mut arena.far)?
+    free_chunk_pool(mut arena.near)?
+    free_chunk_pool(mut arena.near_data)?
+}
+
+// ---------------------------------------------------------------------------
+// Fixed immutable single-page thunk table
+// ---------------------------------------------------------------------------
+
+/// Input entry for a closed, fixed single-page thunk table.
+@derive(Eq, Show)
+pub struct FixedThunkEntry {
+    pub name: str
+    pub target: u64
+}
+
+/// Resolved slot inside a materialized `FixedThunkPage`.
+@derive(Eq, Show)
+pub struct FixedThunkSlot {
+    pub va: u64
+    pub name: str
+    pub target: u64
+}
+
+/// Immutable, read-only, non-executable (`PROT_READ`) single-page thunk table
+/// for a fixed, closed list of internal host entry points (e.g. Winsock2 extensions).
+pub struct FixedThunkPage {
+    pub mapping: MappedRegion
+    pub base: u64
+    pub thunks: Vec<FixedThunkSlot>
+}
+
+/// Encode `entries` into a `PAGE_SIZE` byte buffer filled with `0xCC` (`int3`),
+/// placing each 16-byte stub at `i * THUNK_SIZE`.
+pub fn encode_fixed_thunk_page(
+    entries: [FixedThunkEntry],
+    stub_arch: StubArch,
+) -> Vec<u8> fails { BuiltinPeError } {
+    if entries.len() > MAX_FIXED_THUNKS_PER_PAGE {
+        fail .FixedThunkPageOverflow {
+            count: entries.len()
+            max: MAX_FIXED_THUNKS_PER_PAGE
+        }
+    }
+    let buf = std.bytes.Bytes.zeroed(PAGE_SIZE)
+    let page = buf.slice_mut(0, PAGE_SIZE)
+    for i in 0u64..PAGE_SIZE {
+        page[i] = 0xCCu8
+    }
+    for i in 0u64..entries.len() {
+        let stub = match stub_arch {
+            .Arm64Dispatch => encode_arm64_placeholder_thunk()
+            .X64DirectJump => encode_x64_jmp_thunk(entries[i].target)
+        }
+        try {
+            port_bytes.write_bytes(mut page, i * THUNK_SIZE, stub)?
+        } catch {
+            e => fail .Bytes(e)
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Allocate an anonymous `PAGE_SIZE` mapping, populate it with pointer-free
+/// ARM64 placeholder stubs, and seal the mapping to `PROT_READ` (strict W^X).
+pub fn build_fixed_thunk_page(
+    entries: [FixedThunkEntry],
+) -> FixedThunkPage needs { port_guest_mem.GuestMemSys } fails { BuiltinPeError } {
+    let bytes = encode_fixed_thunk_page(entries, .Arm64Dispatch)?
+    let mapping = map_anonymous_rw(PAGE_SIZE)?
+    if (try port_guest_mem.write_from(mapping.base, bytes.view_of())) is .Err(me) {
+        cleanup_region(mapping)
+        fail .Mem(me)
+    }
+    if (try seal_region_readonly(mapping)) is .Err(be) {
+        cleanup_region(mapping)
+        fail be
+    }
+    let thunks: Vec<FixedThunkSlot> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        thunks.push(FixedThunkSlot {
+            va: mapping.base + i * THUNK_SIZE
+            name: entries[i].name.clone()
+            target: entries[i].target
+        })
+    }
+    FixedThunkPage { mapping, base: mapping.base, thunks: move thunks }
+}
+
+/// Symbolize an address inside `page` (aligning down to `THUNK_SIZE`), or `.None`.
+pub fn FixedThunkPage.symbol_for(page: FixedThunkPage, addr: u64) -> Option<view str> from { page } {
+    if page.base == 0 || addr < page.base || addr - page.base >= PAGE_SIZE {
+        return .None
+    }
+    let aligned = addr & (std.u64.MAX ^ (THUNK_SIZE - 1))
+    for i in 0u64..page.thunks.len() {
+        if page.thunks[i].va == aligned {
+            return .Some(page.thunks[i].name)
+        }
+    }
+    .None
+}
+
+/// Free the underlying mapping owned by `page` (idempotent).
+pub fn FixedThunkPage.release(
+    mut page: FixedThunkPage,
+) needs { port_guest_mem.GuestMemSys } fails { BuiltinPeError } {
+    let mapping = page.mapping
+    page.mapping = MappedRegion { base: 0, size: 0, owned: false }
+    page.base = 0
+    page.thunks.clear()
+    unmap_region(mapping)?
+}
+
+// ---------------------------------------------------------------------------
+// Thunk descriptor & slot table
+// ---------------------------------------------------------------------------
+
+/// Identity of an imported symbol associated with a trap or trace thunk.
+@derive(Eq, Show)
+pub struct ImportId {
+    pub dll: str
+    pub name: str
+    pub importer: str
+}
+
+/// Classification of a registered dispatch thunk slot.
+@derive(Eq, Show)
+pub enum ThunkKind {
+    /// Normal builtin DLL export thunk dispatching to host `target`.
+    BuiltinExport { pub target: u64 }
+    /// Unimplemented-import trap thunk (`STATUS_ENTRYPOINT_NOT_FOUND`).
+    Trap { pub import_id: ImportId }
+    /// Call-logging trace thunk forwarding to `target`.
+    Trace { pub import_id: ImportId, pub target: u64 }
+    /// Fixed closed-table extension thunk dispatching to `target`.
+    FixedExtension { pub target: u64 }
+}
+
+/// Metadata recorded for a single registered thunk slot.
+@derive(Eq, Show)
+pub struct ThunkDescriptor {
+    pub slot_index: u32
+    pub va: u64
+    pub size: u32
+    pub label: str
+    pub kind: ThunkKind
+}
+
+/// Instance-scoped thunk descriptor and slot table mapping guest thunk VAs to
+/// their dispatch metadata and supporting exact/interior lookup and symbolization.
+pub struct ThunkTable {
+    priv entries: Vec<ThunkDescriptor>
+    priv by_va: Map<u64, u64>
+}
+
+pub fn ThunkTable.new() -> ThunkTable {
+    ThunkTable { entries: [], by_va: Map.new() }
+}
+
+pub fn ThunkTable.len(t: ThunkTable) -> u64 { t.entries.len() }
+pub fn ThunkTable.is_empty(t: ThunkTable) -> bool { t.entries.is_empty() }
+
+/// Register a thunk slot at `va` covering `size` bytes, returning its assigned `slot_index`.
+pub fn ThunkTable.register(
+    mut t: ThunkTable,
+    va: u64,
+    size: u32,
+    label: str,
+    move kind: ThunkKind,
+) -> u32 fails { BuiltinPeError } {
+    if va == 0 {
+        fail .UnmappedBase
+    }
+    if size == 0u32 {
+        fail .EmptyThunk
+    }
+    if t.by_va.contains(va) {
+        fail .DuplicateThunkVa { va }
+    }
+    let idx_u64 = t.entries.len()
+    if idx_u64 > std.u32.MAX_U64 {
+        fail .ThunkTableOverflow
+    }
+    let slot_index = idx_u64.to_u32()
+    t.by_va.insert(va, idx_u64)
+    t.entries.push(ThunkDescriptor {
+        slot_index
+        va
+        size
+        label: label.clone()
+        kind: move kind
+    })
+    slot_index
+}
+
+/// Register every emitted `.text` thunk binding from a mapped `BuiltImage`
+/// (`image.base` must be non-zero). Rejects atomically if any VA is already present.
+pub fn ThunkTable.register_builtin_image(
+    mut t: ThunkTable,
+    dll_name: str,
+    image: BuiltImage,
+) -> u64 fails { BuiltinPeError } {
+    if image.base == 0 {
+        fail .UnmappedBase
+    }
+    for i in 0u64..image.thunk_bindings.len() {
+        let va = image.thunk_bindings[i].va
+        if t.by_va.contains(va) {
+            fail .DuplicateThunkVa { va }
+        }
+    }
+    let count: u64 = 0
+    for i in 0u64..image.thunk_bindings.len() {
+        let b = image.thunk_bindings[i]
+        let label = "$dll_name!${b.label}"
+        let _ = t.register(
+            b.va,
+            THUNK_SIZE.to_u32(),
+            label,
+            .BuiltinExport { target: b.target },
+        )?
+        count += 1
+    }
+    count
+}
+
+/// Register every slot of a materialized `FixedThunkPage`. Rejects atomically on conflict.
+pub fn ThunkTable.register_fixed_page(
+    mut t: ThunkTable,
+    page: FixedThunkPage,
+) -> u64 fails { BuiltinPeError } {
+    if page.base == 0 {
+        fail .UnmappedBase
+    }
+    for i in 0u64..page.thunks.len() {
+        let va = page.thunks[i].va
+        if t.by_va.contains(va) {
+            fail .DuplicateThunkVa { va }
+        }
+    }
+    let count: u64 = 0
+    for i in 0u64..page.thunks.len() {
+        let s = page.thunks[i]
+        let _ = t.register(
+            s.va,
+            THUNK_SIZE.to_u32(),
+            s.name,
+            .FixedExtension { target: s.target },
+        )?
+        count += 1
+    }
+    count
+}
+
+/// Look up the descriptor whose starting address equals `va`.
+pub fn ThunkTable.lookup_exact(t: ThunkTable, va: u64) -> Option<view ThunkDescriptor> from { t } {
+    if t.by_va.get_view(va) is .Some(idx) {
+        t.entries.get_view(idx)
+    } else {
+        .None
+    }
+}
+
+/// Look up the descriptor whose byte span `[va, va + size)` contains `addr`.
+pub fn ThunkTable.lookup_containing(
+    t: ThunkTable,
+    addr: u64,
+) -> Option<view ThunkDescriptor> from { t } {
+    if t.by_va.get_view(addr) is .Some(idx) {
+        return t.entries.get_view(idx)
+    }
+    for i in 0u64..t.entries.len() {
+        let d = t.entries[i]
+        if addr >= d.va && (addr - d.va) < d.size.to_u64() {
+            return t.entries.get_view(i)
+        }
+    }
+    .None
+}
+
+/// Fetch a descriptor by its dense `slot_index`.
+pub fn ThunkTable.get_slot(
+    t: ThunkTable,
+    slot_index: u32,
+) -> Option<view ThunkDescriptor> from { t } {
+    t.entries.get_view(slot_index.to_u64())
+}
+
+/// Return the label of the thunk containing `addr`, if any.
+pub fn ThunkTable.symbol_for(t: ThunkTable, addr: u64) -> Option<view str> from { t } {
+    if t.lookup_containing(addr) is .Some(d) {
+        .Some(d.label)
+    } else {
+        .None
+    }
+}
+
+/// Return the dispatch target VA for an exact thunk entry, or `.None` for traps / misses.
+pub fn ThunkTable.target_for(t: ThunkTable, va: u64) -> Option<u64> {
+    let .Some(d) = t.lookup_exact(va) else { return .None }
+    match d.kind {
+        .BuiltinExport { target } => .Some(target)
+        .Trace { target, .. } => .Some(target)
+        .FixedExtension { target } => .Some(target)
+        .Trap { .. } => .None
+    }
+}
+
+/// Format an address using `t` when known, falling back to lowercase `0x...` hex.
+pub fn ThunkTable.format_addr(t: ThunkTable, addr: u64) -> str {
+    if t.lookup_containing(addr) is .Some(d) {
+        if addr == d.va {
+            return d.label.clone()
+        }
+        let off = win32_abi_core.format_hex_u64(addr - d.va)
+        return "${d.label}+$off"
+    }
+    win32_abi_core.format_hex_u64(addr)
+}

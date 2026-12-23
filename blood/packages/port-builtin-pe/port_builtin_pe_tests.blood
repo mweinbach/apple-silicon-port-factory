@@ -1,0 +1,839 @@
+/// Comprehensive unit, round-trip (`pe_image.Pe.parse_mapped`), placement,
+/// ordinal-limit, and thunk tests for `port_builtin_pe`.
+namespace port_builtin_pe
+
+priv fn assert_err<T>(res: Result<T, BuiltinPeError>, expected: BuiltinPeError) needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+/// Verify raw `AddressOfNames` is strictly lexicographically ascending (binary-search
+/// contract) and returns the expected name count.
+priv fn assert_names_strictly_sorted(
+    pe: pe_image.Pe,
+    expected_count: u32,
+) needs { std.test.Asserts } fails { pe_image.PeError } {
+    let dir = pe.headers.dir(pe_image.consts.IMAGE_DIRECTORY_ENTRY_EXPORT)
+    let n_names = pe.u32_at(dir.rva + 24u32)?
+    let names_rva = pe.u32_at(dir.rva + 32u32)?
+    assert n_names == expected_count
+    let has_prev = false
+    let prev: str = ""
+    for i in 0u32..n_names {
+        let name_rva = pe.u32_at(names_rva + i * 4u32)?
+        let cur = pe.cstr_at(name_rva)?
+        if has_prev {
+            assert std.text.cmp(prev, cur) == .Less
+        }
+        prev = move cur
+        has_prev = true
+    }
+}
+
+test "empty export list synthesizes valid mapped PE32+ image" {
+    let base: u64 = 0x1_0000_0000
+    let exports: Vec<ImageExport> = []
+    let img = build("empty.dll", base, exports)?
+    assert img.base == base
+    assert img.size == 3 * PAGE_SIZE
+    assert img.bytes.len() == img.size
+    assert measure_size("empty.dll", exports)? == img.size
+    assert img.text == RvaRange { start: 0x2000u32, end: 0x3000u32 }
+    assert img.wow64_prepare_slot.is_none()
+    assert img.wow64_prepare_slot_rva.is_none()
+    assert img.by_name.is_empty()
+    assert img.by_ordinal.is_empty()
+    assert img.thunk_bindings.is_empty()
+    assert img.unreachable_data.is_empty()
+
+    let pe = pe_image.Pe.parse_mapped(img.bytes)?
+    assert pe.headers.machine == pe_image.consts.IMAGE_FILE_MACHINE_AMD64
+    assert pe.headers.is_dll()
+    assert pe.headers.image_base == base
+    assert pe.headers.section_alignment == PAGE_SIZE.to_u32()
+    assert pe.headers.file_alignment == PAGE_SIZE.to_u32()
+    assert pe.headers.size_of_image == img.size.to_u32()
+    assert pe.headers.size_of_headers == PAGE_SIZE.to_u32()
+    assert pe.sections.len() == 2
+    assert pe.sections[0].name == ".rdata"
+    assert pe.sections[1].name == ".text"
+    assert_names_strictly_sorted(pe, 0u32)?
+
+    let table = pe.exports()?
+    assert table.dll_name == "empty.dll"
+    assert table.ordinal_base == 1u32
+    assert table.entries.is_empty()
+
+    // File layout == memory layout, so `Pe.parse` agrees too.
+    let pe_file = pe_image.Pe.parse(img.bytes)?
+    assert pe_file.exports()?.entries.is_empty()
+}
+
+test "full round trip covers named ordinal gaps aliases data and forwarders" {
+    let base: u64 = 0x2_0000_0000
+    let data_a: u64 = base + 0x0010_0000
+    let data_b: u64 = base + 0x0020_0043 // intentionally unaligned
+    let fn_1: u64 = 0x7FFF_0001_1000
+    let fn_2: u64 = 0x7FFF_0001_2000
+    let fn_ord: u64 = 0x7FFF_0001_3000
+
+    let exports: Vec<ImageExport> = [
+        ImageExport.code("zeta", fn_2),
+        ImageExport.code("Zeta", fn_2), // uppercase sorts before '_' and 'a'; shares fn_2 thunk
+        ImageExport.code_with_ordinals(.Some("_Alpha"), [10u16, 15u16], fn_1),
+        ImageExport.code("Alpha", fn_1), // unnumbered, shares fn_1 thunk
+        ImageExport.code("Alpha", 0xDEAD_BEEF), // duplicate name ignored (first wins)
+        ImageExport.ordinal_code(12u16, fn_ord),
+        ImageExport.data_with_ordinals(.Some("GlobalVal"), [20u16, 25u16], data_a),
+        ImageExport.ordinal_data(22u16, data_b),
+        ImageExport.forwarder_with_ordinals(.Some("FwdNamed"), [30u16, 33u16], "KERNELBASE.Sleep"),
+        ImageExport.forwarder("FwdDup", "KERNELBASE.Sleep"), // shares forwarder string bytes
+        ImageExport.ordinal_forwarder(31u16, "NTDLL.#42"),
+    ]
+
+    let measured = measure_size("sample_mix.dll", exports)?
+    let img = build("sample_mix.dll", base, exports)?
+    assert img.size == measured
+    assert img.unreachable_data.is_empty()
+    // Three unique code targets (fn_1, fn_2, fn_ord); forwarders and data consume no thunks.
+    assert img.thunk_bindings.len() == 3
+    assert img.thunk_names.len() == 3
+
+    let pe = pe_image.Pe.parse_mapped(img.bytes)?
+    assert_names_strictly_sorted(pe, 7u32)?
+
+    // Check exact binary-search order: Alpha < FwdDup < FwdNamed < GlobalVal < Zeta < _Alpha < zeta
+    let dir = pe.headers.dir(pe_image.consts.IMAGE_DIRECTORY_ENTRY_EXPORT)
+    let names_rva = pe.u32_at(dir.rva + 32u32)?
+    let expected_order: [str; 7] = ["Alpha", "FwdDup", "FwdNamed", "GlobalVal", "Zeta", "_Alpha", "zeta"]
+    for i in 0u64..7 {
+        let s = pe.cstr_at(pe.u32_at(names_rva + (i * 4).to_u32())?)?
+        assert s == expected_order[i]
+    }
+
+    let table = pe.exports()?
+    assert table.dll_name == "sample_mix.dll"
+    assert table.ordinal_base == 10u32
+    // Active EAT slots: 10, 12, 15, 20, 22, 25, 30, 31, 33 + 4 unnumbered (34, 35, 36, 37) = 13
+    assert table.entries.len() == 13
+
+    // Gaps in ordinals are genuinely absent.
+    let gaps: [u32; 6] = [1u32, 9u32, 11u32, 13u32, 14u32, 21u32]
+    for g in gaps {
+        assert table.by_ordinal(g).is_none()
+    }
+    assert table.by_ordinal(23u32).is_none()
+    assert table.by_ordinal(29u32).is_none()
+    assert table.by_ordinal(32u32).is_none()
+
+    // Named code + alias ordinals + thunk sharing.
+    let .Some(u_alpha) = table.by_name("_Alpha") else { assert false; return }
+    let .Some(alpha) = table.by_name("Alpha") else { assert false; return }
+    let .Some(u_alpha_alias) = table.by_ordinal(15u32) else { assert false; return }
+    assert u_alpha.ordinal == 10u32
+    assert alpha.ordinal > 33u32
+    assert u_alpha_alias.name.is_none()
+    let .Rva(rva_u_alpha) = u_alpha.target else { assert false; return }
+    let .Rva(rva_alpha) = alpha.target else { assert false; return }
+    let .Rva(rva_alias) = u_alpha_alias.target else { assert false; return }
+    assert rva_u_alpha == rva_alpha
+    assert rva_u_alpha == rva_alias
+    assert img.by_name.get_cloned_str("_Alpha") == .Some(base + rva_u_alpha.to_u64())
+    assert img.by_name.get_cloned_str("Alpha") == .Some(base + rva_alpha.to_u64())
+    assert img.by_ordinal.get_cloned(10u16) == .Some(base + rva_u_alpha.to_u64())
+    assert img.by_ordinal.get_cloned(15u16) == .Some(base + rva_u_alpha.to_u64())
+    // Auto-assigned ordinal must NOT appear in `by_ordinal`.
+    assert !img.by_ordinal.contains(alpha.ordinal.to_u16())
+
+    // Case-distinct names share one fn_2 thunk.
+    let .Some(z_up) = table.by_name("Zeta") else { assert false; return }
+    let .Some(z_lo) = table.by_name("zeta") else { assert false; return }
+    assert z_up.target == z_lo.target
+    assert z_up.ordinal != z_lo.ordinal
+
+    // Ordinal-only code export has no name and no `#12` leak.
+    let .Some(ord_code) = table.by_ordinal(12u32) else { assert false; return }
+    assert ord_code.name.is_none()
+    assert table.by_name("#12").is_none()
+    let .Rva(rva_ord_code) = ord_code.target else { assert false; return }
+    assert img.by_ordinal.get_cloned(12u16) == .Some(base + rva_ord_code.to_u64())
+    assert img.thunk_names.get_cloned(base + rva_ord_code.to_u64()) == .Some("#12")
+
+    // Data exports (named + alias + unaligned ordinal-only).
+    let .Some(gv) = table.by_name("GlobalVal") else { assert false; return }
+    let .Some(gv_alias) = table.by_ordinal(25u32) else { assert false; return }
+    assert gv.ordinal == 20u32
+    assert gv.target == .Rva(0x0010_0000u32)
+    assert gv_alias.target == .Rva(0x0010_0000u32)
+    assert gv_alias.name.is_none()
+    assert img.by_name.get_cloned_str("GlobalVal") == .Some(data_a)
+    assert img.by_ordinal.get_cloned(20u16) == .Some(data_a)
+    assert img.by_ordinal.get_cloned(25u16) == .Some(data_a)
+
+    let .Some(od) = table.by_ordinal(22u32) else { assert false; return }
+    assert od.name.is_none()
+    assert od.target == .Rva(0x0020_0043u32)
+    assert img.by_ordinal.get_cloned(22u16) == .Some(data_b)
+
+    // Forwarder exports (named + alias + deduplicated + ordinal-only).
+    let .Some(fwd) = table.by_name("FwdNamed") else { assert false; return }
+    let .Some(fwd_alias) = table.by_ordinal(33u32) else { assert false; return }
+    let .Some(fwd_dup) = table.by_name("FwdDup") else { assert false; return }
+    let .Some(fwd_ord) = table.by_ordinal(31u32) else { assert false; return }
+    assert fwd.ordinal == 30u32
+    assert fwd.target == .Forwarder("KERNELBASE.Sleep")
+    assert fwd_alias.target == .Forwarder("KERNELBASE.Sleep")
+    assert fwd_alias.name.is_none()
+    assert fwd_dup.target == .Forwarder("KERNELBASE.Sleep")
+    assert fwd_ord.target == .Forwarder("NTDLL.#42")
+    assert fwd_ord.name.is_none()
+    // Forwarders stay out of `by_name`/`by_ordinal` and live in `forwarders_by_*`.
+    assert !img.by_name.contains_str("FwdNamed")
+    assert !img.by_ordinal.contains(30u16)
+    assert img.forwarders_by_name.get_cloned_str("FwdNamed") == .Some("KERNELBASE.Sleep")
+    assert img.forwarders_by_name.get_cloned_str("FwdDup") == .Some("KERNELBASE.Sleep")
+    assert img.forwarders_by_ordinal.get_cloned(30u16) == .Some("KERNELBASE.Sleep")
+    assert img.forwarders_by_ordinal.get_cloned(33u16) == .Some("KERNELBASE.Sleep")
+    assert img.forwarders_by_ordinal.get_cloned(31u16) == .Some("NTDLL.#42")
+
+    // Default ARM64 thunk bytes contain NO host pointer bytes.
+    let expected_stub = encode_arm64_placeholder_thunk()
+    let raw_stub = pe.bytes_at(rva_u_alpha, THUNK_SIZE)?
+    for k in 0u64..THUNK_SIZE {
+        assert raw_stub[k] == expected_stub[k]
+    }
+}
+
+test "ordinal limits table is sorted canonicalized and guards synthetic ordinals" {
+    assert FIXED_ORDINAL_LIMITS.len() == FIXED_ORDINAL_LIMIT_COUNT
+    assert FIXED_ORDINAL_LIMIT_COUNT == 102
+    assert FIXED_ORDINAL_LIMITS[0].dll == "acledit.dll"
+    assert FIXED_ORDINAL_LIMITS[0].max_ordinal == 8u16
+    assert FIXED_ORDINAL_LIMITS[101].dll == "xpsprint.dll"
+    assert FIXED_ORDINAL_LIMITS[101].max_ordinal == 5u16
+    for i in 1u64..FIXED_ORDINAL_LIMIT_COUNT {
+        assert std.text.cmp(FIXED_ORDINAL_LIMITS[i - 1].dll, FIXED_ORDINAL_LIMITS[i].dll) == .Less
+        assert FIXED_ORDINAL_LIMITS[i].max_ordinal >= 1u16
+    }
+
+    // Normalization & canonical provider routing.
+    assert fixed_ordinal_limit("MSI.DLL") == 295u32
+    assert fixed_ordinal_limit("C:\\Windows\\System32\\msi") == 295u32
+    assert fixed_ordinal_limit("security.dll") == 2u32 // routes to secur32.dll
+    assert fixed_ordinal_limit("shfolder.dll") == 1217u32 // routes to shell32.dll
+    assert fixed_ordinal_limit("msvideo.dll") == 2u32 // routes to msvfw32.dll
+    assert fixed_ordinal_limit("iertutil.dll") == 455u32 // routes to urlmon.dll
+    assert fixed_ordinal_limit("windows.storage.dll") == 2009u32
+    assert fixed_ordinal_limit("windows_storage.dll") == 2009u32
+    assert fixed_ordinal_limit("api-ms-win-shcore-scaling-l1-1-1.dll") == 292u32
+    assert fixed_ordinal_limit("wmp.dll") == 3004u32
+    assert fixed_ordinal_limit("unlisted_custom.dll") == 0u32
+
+    assert !is_reserved_ordinal("msi.dll", 0u32)
+    assert is_reserved_ordinal("msi.dll", 1u32)
+    assert is_reserved_ordinal("msi.dll", 295u32)
+    assert !is_reserved_ordinal("msi.dll", 296u32)
+
+    let lmap = build_ordinal_limit_map()
+    assert lmap.get_cloned_str("msi.dll") == .Some(295u16)
+    assert lmap.get_cloned_str("windows_storage.dll") == .Some(2009u16)
+
+    // Matches Rust `aliases_share_a_thunk_and_synthetic_names_never_fill_reserved_ordinals`.
+    let exports: Vec<ImageExport> = [
+        ImageExport.code_with_ordinals(.Some("Alpha"), [101u16, 199u16], 0x1111),
+        ImageExport.code_with_ordinals(.Some("Alias"), [201u16], 0x1111),
+        ImageExport.code("Unnumbered", 0x1111),
+    ]
+    let img = build("MSI.DLL", 0, exports)?
+    let pe = pe_image.Pe.parse_mapped(img.bytes)?
+    let table = pe.exports()?
+    assert img.by_name.get_cloned_str("Alpha") == img.by_name.get_cloned_str("Alias")
+    assert img.by_name.get_cloned_str("Alias") == img.by_name.get_cloned_str("Unnumbered")
+    assert img.thunk_names.len() == 1
+    let .Some(e_alias) = table.by_name("Alias") else { assert false; return }
+    let .Some(e_alpha) = table.by_name("Alpha") else { assert false; return }
+    let .Some(e_unnum) = table.by_name("Unnumbered") else { assert false; return }
+    assert e_alias.ordinal == 201u32
+    assert e_alpha.ordinal == 101u32
+    assert e_unnum.ordinal > 295u32
+    assert table.by_ordinal(202u32).is_none()
+    assert table.by_ordinal(295u32).is_none()
+    for slot in [101u32, 199u32, 201u32] {
+        let .Some(e) = table.by_ordinal(slot) else { assert false; return }
+        let .Rva(rva) = e.target else { assert false; return }
+        assert img.by_name.get_cloned_str("Alpha") == .Some(rva.to_u64())
+    }
+
+    let checks: [(str, u32); 5] = [
+        ("msimg32.dll", 1u32),
+        ("secur32.dll", 2u32),
+        ("softpub.dll", 24u32),
+        ("mscat32.dll", 1u32),
+        ("sfc.dll", 9u32),
+    ]
+    for pair in checks {
+        let one: Vec<ImageExport> = [ImageExport.code("Unnumbered", 0x2222)]
+        let built = build(pair.0, 0, one)?
+        let parsed = pe_image.Pe.parse_mapped(built.bytes)?.exports()?
+        assert parsed.by_ordinal(pair.1).is_none()
+        let .Some(eu) = parsed.by_name("Unnumbered") else { assert false; return }
+        assert eu.ordinal > pair.1
+        assert built.by_ordinal.is_empty()
+    }
+}
+
+test "data RVAs never wrap or collide with export directory" {
+    let base: u64 = 0x1_0000_0000
+    let last: u64 = base + std.u32.MAX_U64
+    let exports: Vec<ImageExport> = [
+        ImageExport.data_with_ordinals(.Some("Before"), [3u16], base - 1),
+        ImageExport.data_with_ordinals(.Some("AtBase"), [4u16], base),
+        ImageExport.data_with_ordinals(.Some("InDirectory"), [5u16], base + PAGE_SIZE),
+        ImageExport.data_with_ordinals(.Some("Last"), [6u16], last),
+        ImageExport.data_with_ordinals(.Some("Overflow"), [7u16], last + 1),
+    ]
+    let img = build("limits.dll", base, exports)?
+    assert img.unreachable_data.len() == 4
+    assert img.unreachable_data[0] == "AtBase"
+    assert img.unreachable_data[1] == "Before"
+    assert img.unreachable_data[2] == "InDirectory"
+    assert img.unreachable_data[3] == "Overflow"
+
+    let table = pe_image.Pe.parse_mapped(img.bytes)?.exports()?
+    assert table.entries.len() == 1
+    assert table.by_name("Before").is_none()
+    assert table.by_ordinal(3u32).is_none()
+    assert table.by_name("AtBase").is_none()
+    assert table.by_ordinal(4u32).is_none()
+    assert table.by_name("InDirectory").is_none()
+    assert table.by_ordinal(5u32).is_none()
+    assert table.by_name("Overflow").is_none()
+    assert table.by_ordinal(7u32).is_none()
+    let .Some(e_last) = table.by_name("Last") else { assert false; return }
+    assert e_last.target == .Rva(std.u32.MAX)
+    assert img.by_ordinal.get_cloned(6u16) == .Some(last)
+
+    // Ordinal-only unreachable data gets `#<ord>` diagnostic label.
+    let ord_only: Vec<ImageExport> = [ImageExport.ordinal_data(9u16, base + 0x10)]
+    let img2 = build("limits_ord.dll", base, ord_only)?
+    assert img2.unreachable_data.len() == 1
+    assert img2.unreachable_data[0] == "#9"
+    assert pe_image.Pe.parse_mapped(img2.bytes)?.exports()?.entries.is_empty()
+}
+
+test "ntdll emits mrdata slot dispatcher disp32 and un-deduplicated syscall stubs" {
+    let base: u64 = 0x1000_0000
+    let exports: Vec<ImageExport> = [
+        ImageExport.code("KiUserExceptionDispatcher", 0x5000),
+        ImageExport.code("NtCreateSection", 0x4000),
+        ImageExport.code("ZwCreateSection", 0x4000), // same host target, distinct stub slot for ntdll
+        ImageExport.code("RtlGetVersion", 0x5000),
+    ]
+    let opts = BuildOptions.default()
+    opts.ntdll_ssns.insert("NtCreateSection", 0x4Au32)
+    opts.ntdll_ssns.insert("ZwCreateSection", 0x4Au32)
+
+    let img = build_with_options("ntdll.dll", base, exports, opts)?
+    assert img.thunk_bindings.len() == 4
+    let .Some(slot) = img.wow64_prepare_slot else { assert false; return }
+    let .Some(slot_rva) = img.wow64_prepare_slot_rva else { assert false; return }
+    assert slot == base + slot_rva.to_u64()
+
+    // Base 0 exposes slot RVA but not absolute VA.
+    let img_zero = build_with_options("ntdll.dll", 0, exports, opts)?
+    assert img_zero.wow64_prepare_slot.is_none()
+    assert img_zero.wow64_prepare_slot_rva == .Some(slot_rva)
+
+    let pe = pe_image.Pe.parse_mapped(img.bytes)?
+    assert pe.sections.len() == 3
+    assert pe.sections[2].name == ".mrdata"
+    assert pe.sections[2].rva == slot_rva
+    assert pe.sections[2].is_read()
+    assert !pe.sections[2].is_exec()
+    assert !pe.sections[2].is_write()
+
+    let table = pe.exports()?
+    assert table.entries.len() == 4
+    assert_names_strictly_sorted(pe, 4u32)?
+
+    let .Some(e_ki) = table.by_name("KiUserExceptionDispatcher") else { assert false; return }
+    let .Rva(ki_rva) = e_ki.target else { assert false; return }
+    let ki = pe.bytes_at(ki_rva, THUNK_SIZE)?
+    assert ki[0] == 0xFCu8 && ki[1] == 0x48u8 && ki[2] == 0x8Bu8 && ki[3] == 0x05u8
+    let disp = port_bytes.read_i32_le(ki, 4)?
+    let computed = (base.to_i64() + ki_rva.to_i64() + 8 + disp.to_i64()).to_u64()
+    assert computed == slot
+
+    let .Some(e_nt) = table.by_name("NtCreateSection") else { assert false; return }
+    let .Some(e_zw) = table.by_name("ZwCreateSection") else { assert false; return }
+    let .Rva(nt_rva) = e_nt.target else { assert false; return }
+    let .Rva(zw_rva) = e_zw.target else { assert false; return }
+    assert nt_rva != zw_rva
+    let expected_sys = encode_ntdll_syscall_stub(0x4Au32)
+    let nt_stub = pe.bytes_at(nt_rva, THUNK_SIZE)?
+    let zw_stub = pe.bytes_at(zw_rva, THUNK_SIZE)?
+    for k in 0u64..THUNK_SIZE {
+        assert nt_stub[k] == expected_sys[k]
+        assert zw_stub[k] == expected_sys[k]
+    }
+
+    let .Some(e_rtl) = table.by_name("RtlGetVersion") else { assert false; return }
+    let .Rva(rtl_rva) = e_rtl.target else { assert false; return }
+    let rtl_stub = pe.bytes_at(rtl_rva, THUNK_SIZE)?
+    let placeholder = encode_arm64_placeholder_thunk()
+    for k in 0u64..THUNK_SIZE {
+        assert rtl_stub[k] == placeholder[k]
+    }
+}
+
+test "x64 direct jump stub mode embeds indirect jump and target" {
+    let target: u64 = 0x0123_4567_89AB_CDEF
+    let opts = BuildOptions { stub_arch: .X64DirectJump, ntdll_ssns: Map.new() }
+    let img = build_with_options("direct.dll", 0x1000_0000, [ImageExport.code("Go", target)], opts)?
+    let pe = pe_image.Pe.parse_mapped(img.bytes)?
+    let exports_tbl = pe.exports()?
+    let .Some(e_go) = exports_tbl.by_name("Go") else { assert false; return }
+    let .Rva(rva) = e_go.target else { assert false; return }
+    let stub = pe.bytes_at(rva, THUNK_SIZE)?
+    let expected = encode_x64_jmp_thunk(target)
+    for k in 0u64..THUNK_SIZE {
+        assert stub[k] == expected[k]
+    }
+    assert port_bytes.read_u64_le(stub, 6)? == target
+}
+
+test "builder rejects invalid ordinals embedded nuls and address overflow" {
+    assert_err(try build("bad\x00.dll", 0, []), .InteriorNul)
+    assert_err(try build("ok.dll", 0, [ImageExport.code("", 1)]), .EmptyExportName)
+    assert_err(try build("ok.dll", 0, [ImageExport.code("a\x00b", 1)]), .InteriorNul)
+    assert_err(try build("ok.dll", 0, [ImageExport.forwarder("F", "")]), .EmptyForwarder)
+    assert_err(try build("ok.dll", 0, [ImageExport.forwarder("F", "A\x00B")]), .InteriorNul)
+    assert_err(
+        try build("ok.dll", 0, [ImageExport { name: .None, ordinals: [], kind: .Code { target: 1 } }]),
+        .UnnamedExportWithoutOrdinal,
+    )
+    assert_err(try build("ok.dll", 0, [ImageExport.ordinal_code(0u16, 1)]), .InvalidOrdinal { ordinal: 0u16 })
+    assert_err(
+        try build("ok.dll", 0, [ImageExport.code_with_ordinals(.Some("A"), [5u16, 5u16], 1)]),
+        .DuplicateOrdinal { ordinal: 5u16 },
+    )
+    assert_err(
+        try build("ok.dll", 0, [
+            ImageExport.code_with_ordinals(.Some("A"), [7u16], 1),
+            ImageExport.code_with_ordinals(.Some("B"), [7u16], 2),
+        ]),
+        .DuplicateOrdinal { ordinal: 7u16 },
+    )
+    // Duplicate name is ignored before ordinal checks.
+    let dup_ok = build("ok.dll", 0, [
+        ImageExport.code_with_ordinals(.Some("A"), [7u16], 1),
+        ImageExport.code_with_ordinals(.Some("A"), [7u16], 2),
+    ])?
+    assert dup_ok.by_ordinal.len() == 1
+
+    // AddressOfNameOrdinals is 16-bit: spanning > 65536 EAT slots must fail honestly.
+    assert_err(
+        try build("wide.dll", 0, [
+            ImageExport.code_with_ordinals(.Some("Low"), [1u16], 1),
+            ImageExport.code_with_ordinals(.Some("High"), [65535u16], 2),
+            ImageExport.code("Extra1", 3),
+            ImageExport.code("Extra2", 4),
+        ]),
+        .OrdinalRangeOverflow,
+    )
+    // Exactly 65536 slots (indices 0..=65535) succeeds and round-trips!
+    let max_span = build("wide_ok.dll", 0, [
+        ImageExport.code_with_ordinals(.Some("Low"), [1u16], 1),
+        ImageExport.code_with_ordinals(.Some("High"), [65535u16], 2),
+        ImageExport.code("Extra1", 3),
+    ])?
+    let wt = pe_image.Pe.parse_mapped(max_span.bytes)?.exports()?
+    assert wt.entries.len() == 3
+    let .Some(e_extra) = wt.by_name("Extra1") else { assert false; return }
+    assert e_extra.ordinal == 65536u32
+
+    // base + size overflow.
+    assert_err(try build("ov.dll", std.u64.MAX - 0x100, []), .AddressOverflow)
+}
+
+test "multi-page export table and code section round trip cleanly" {
+    let base: u64 = 0x3_0000_0000
+    let exports: Vec<ImageExport> = Vec.with_capacity(300)
+    // 300 distinct code exports (> 256 thunks per 4 KiB page) in reverse order.
+    let i: u64 = 300
+    while i > 0 {
+        i -= 1
+        let padded: str = ""
+        std.text.push_hex_u64(mut padded, i, 4)
+        let name = "Export_$padded"
+        exports.push(ImageExport.code(name, 0x9000_0000 + i * 16))
+    }
+    let img = build("many.dll", base, exports)?
+    assert img.text.len() == 2 * PAGE_SIZE.to_u32() // 300 * 16 = 4800 -> 2 pages
+    assert img.thunk_bindings.len() == 300
+
+    let pe = pe_image.Pe.parse_mapped(img.bytes)?
+    assert_names_strictly_sorted(pe, 300u32)?
+    let table = pe.exports()?
+    assert table.entries.len() == 300
+    let .Some(e_first) = table.by_name("Export_0000") else { assert false; return }
+    let .Some(e_end) = table.by_name("Export_012b") else { assert false; return }
+    assert e_first.ordinal == 1u32
+    assert e_end.ordinal == 300u32
+}
+
+test "win32_abi_core ExportTarget conversion and forwarder formatting" {
+    assert format_forwarder("kernelbase.dll", .Name("Sleep")) == "KERNELBASE.Sleep"
+    assert format_forwarder("C:\\Windows\\System32\\ntdll", .Ordinal(42u16)) == "NTDLL.#42"
+    assert STATUS_ENTRYPOINT_NOT_FOUND == win32_abi_core.STATUS_ENTRYPOINT_NOT_FOUND.cast_unsigned()
+
+    let .Some(c) = ImageExport.from_registry_target(.Some("F"), [1u16], .FnPtr(0x1000)) else {
+        assert false; return
+    }
+    assert c.kind == .Code { target: 0x1000 }
+    let .Some(d) = ImageExport.from_registry_target(.Some("D"), [], .DataPtr(0x2000)) else {
+        assert false; return
+    }
+    assert d.kind == .Data { target: 0x2000 }
+    let .Some(f) = ImageExport.from_registry_target(
+        .Some("Fwd"),
+        [],
+        .Forward { dll: "kernelbase.dll", key: .Name("CreateFileW") },
+    ) else {
+        assert false; return
+    }
+    assert f.kind == .Forwarder("KERNELBASE.CreateFileW")
+    let stub = ImageExport.from_registry_target(
+        .Some("S"),
+        [],
+        .WineStub { module: "m.dll", key: .Name("S"), syscall: false },
+    )
+    assert stub.is_none()
+}
+
+test "DataRange and pure PlacementArena bounds high-end carving and exhaustion" {
+    let base: u64 = 0x1_0000_0000
+    let named = ImageExport.data_with_ordinals(.Some("Data"), [7u16], base + ALLOC_GRANULARITY)
+    let hidden = ImageExport.data_with_ordinals(.None, [8u16, 9u16], base + std.u32.MAX_U64)
+    let code = ImageExport.code("Code", 1)
+    let fwd = ImageExport.forwarder("Fwd", "NTDLL.Foo")
+
+    assert DataRange.of([code.clone(), fwd.clone()]).is_none()
+    let .Some(data) = DataRange.of([code, fwd, hidden, named]) else { assert false; return }
+    assert data.fits(base, ALLOC_GRANULARITY)
+    assert !data.fits(base, ALLOC_GRANULARITY + 1)
+    assert !data.fits(base - 1, ALLOC_GRANULARITY)
+    assert !data.fits(0, ALLOC_GRANULARITY)
+    assert !data.fits(std.u64.MAX, ALLOC_GRANULARITY)
+    assert round_up_granularity(std.u64.MAX).is_none()
+    assert round_up_granularity(ALLOC_GRANULARITY + 1) == .Some(2 * ALLOC_GRANULARITY)
+
+    // Arena construction guards.
+    assert_err(try PlacementArena.from_range(0, ALLOC_GRANULARITY), .InvalidCapacity)
+    assert_err(try PlacementArena.from_range(ALLOC_GRANULARITY, 0), .InvalidCapacity)
+    assert_err(try PlacementArena.from_range(ALLOC_GRANULARITY, ALLOC_GRANULARITY), .InvalidCapacity)
+    assert_err(try PlacementArena.from_range(0x1000, ALLOC_GRANULARITY), .InvalidAlignment)
+    assert_err(try PlacementArena.from_range(ALLOC_GRANULARITY, ALLOC_GRANULARITY + 0x1000), .InvalidAlignment)
+    assert_err(
+        try PlacementArena.from_range(ALLOC_GRANULARITY, ALLOC_GRANULARITY + ARENA_CAPACITY + ALLOC_GRANULARITY),
+        .ArenaCapacityExceeded { requested: ARENA_CAPACITY + ALLOC_GRANULARITY, limit: ARENA_CAPACITY },
+    )
+
+    // Rejections consume zero space; 16 slots fill exclusively and the 17th exhausts.
+    let start = ALLOC_GRANULARITY
+    let end = 17 * ALLOC_GRANULARITY
+    let arena = PlacementArena.from_range(start, end)?
+    assert arena.capacity() == 16 * ALLOC_GRANULARITY
+    assert arena.remaining() == 16 * ALLOC_GRANULARITY
+    assert !arena.is_vm_owned()
+    let at_end = DataRange { first: end, last: end }
+    let below = DataRange { first: start, last: end }
+
+    assert_err(try arena.reserve_aligned(0, .Some(at_end)), .EmptyImage)
+    assert_err(try arena.reserve_aligned(1, .Some(at_end)), .InvalidAlignment)
+    assert_err(try arena.reserve_aligned(ALLOC_GRANULARITY - 1, .Some(at_end)), .InvalidAlignment)
+    assert_err(
+        try arena.reserve_aligned(17 * ALLOC_GRANULARITY, .Some(at_end)),
+        .PlacementExhausted { requested: 17 * ALLOC_GRANULARITY, available: 16 * ALLOC_GRANULARITY },
+    )
+    assert_err(try arena.reserve_slot(std.u64.MAX, .Some(at_end)), .AddressOverflow)
+    assert_err(
+        try arena.reserve_aligned(ALLOC_GRANULARITY, .Some(below)),
+        .DataOutOfRvaRange { size: ALLOC_GRANULARITY, data_first: start, data_last: end },
+    )
+    assert arena.remaining() == 16 * ALLOC_GRANULARITY
+
+    for i in 0u64..16 {
+        let r = arena.reserve_aligned(ALLOC_GRANULARITY, .Some(at_end))?
+        assert r.base == start + i * ALLOC_GRANULARITY
+        assert r.size == ALLOC_GRANULARITY
+        assert !r.owned
+    }
+    assert arena.is_empty()
+    assert arena.used() == 16 * ALLOC_GRANULARITY
+    assert_err(
+        try arena.reserve_aligned(ALLOC_GRANULARITY, .Some(at_end)),
+        .PlacementExhausted { requested: ALLOC_GRANULARITY, available: 0 },
+    )
+
+    // Distant object carves from the high end without wasting the free prefix.
+    let end2 = 9 * ALLOC_GRANULARITY
+    let arena2 = PlacementArena.from_range(ALLOC_GRANULARITY, end2)?
+    let local = DataRange { first: end2, last: end2 }
+    let mixed = DataRange { first: end2, last: end2 - 2 * ALLOC_GRANULARITY + std.u32.MAX_U64 }
+    assert (try arena2.reserve_aligned(3 * ALLOC_GRANULARITY, .Some(mixed))).is_err()
+    let hi_slot = arena2.reserve_aligned(2 * ALLOC_GRANULARITY, .Some(mixed))?
+    assert hi_slot.base == end2 - 2 * ALLOC_GRANULARITY
+    assert (try arena2.reserve_aligned(ALLOC_GRANULARITY, .Some(mixed))).is_err()
+    let lo_slot = arena2.reserve_aligned(6 * ALLOC_GRANULARITY, .Some(local))?
+    assert lo_slot.base == ALLOC_GRANULARITY
+    assert arena2.is_empty()
+}
+
+test "live RW PlacementArena allocates 16 MiB bound exhausts and round trips mapped bytes" {
+    provide { port_guest_mem.GuestMemSys } {
+        // Capacity bounds checked before calling vm_alloc.
+        assert_err(try PlacementArena.with_capacity(0), .InvalidCapacity)
+        assert_err(try PlacementArena.with_capacity(0x4000), .InvalidAlignment)
+        assert_err(
+            try PlacementArena.with_capacity(ARENA_CAPACITY + ALLOC_GRANULARITY),
+            .ArenaCapacityExceeded { requested: ARENA_CAPACITY + ALLOC_GRANULARITY, limit: ARENA_CAPACITY },
+        )
+
+        // Default 16 MiB bounded arena.
+        let full = PlacementArena.new()?
+        assert full.capacity() == ARENA_CAPACITY
+        assert full.is_vm_owned()
+        assert port_bytes.is_aligned_u64(full.start(), ALLOC_GRANULARITY)
+        let whole = full.reserve_slot(ARENA_CAPACITY, .None)?
+        assert whole.base == full.start()
+        assert full.is_empty()
+        assert_err(
+            try full.reserve_slot(PAGE_SIZE, .None),
+            .PlacementExhausted { requested: ALLOC_GRANULARITY, available: 0 },
+        )
+        full.release()?
+        full.release()? // idempotent
+
+        // Small live arena: code-only uses anonymous RW without consuming the arena.
+        let arena = PlacementArena.with_capacity(2 * ALLOC_GRANULARITY)?
+        assert_err(try arena.map_image(0, []), .EmptyImage)
+        let spread: Vec<ImageExport> = [
+            ImageExport.data("Low", 1u64 << 32),
+            ImageExport.data("High", 2u64 << 32),
+        ]
+        assert_err(
+            try arena.map_image(ALLOC_GRANULARITY, spread),
+            .DataOutOfRvaRange { size: ALLOC_GRANULARITY, data_first: 1u64 << 32, data_last: 2u64 << 32 },
+        )
+        assert_err(try arena.map_image(std.u64.MAX, spread), .AddressOverflow)
+
+        let code_exports: Vec<ImageExport> = [
+            ImageExport.code("Alpha", 0xAAAA),
+            ImageExport.forwarder("Beta", "KERNELBASE.Sleep"),
+            ImageExport.ordinal_code(5u16, 0xBBBB),
+        ]
+        let mapped = build_and_map(mut arena, "live_code.dll", code_exports, BuildOptions.default())?
+        assert mapped.mapping.owned
+        assert port_bytes.is_aligned_u64(mapped.mapping.base, ALLOC_GRANULARITY)
+        assert arena.remaining() == 2 * ALLOC_GRANULARITY // arena untouched
+
+        // Read live mapped bytes back via port_guest_mem and parse with `Pe.parse_mapped`.
+        let copy_buf = std.bytes.Bytes.zeroed(mapped.image.size)
+        port_guest_mem.read_into(mapped.mapping.base, mut copy_buf.slice_mut(0, mapped.image.size))?
+        let copy_vec = std.bytes.Bytes.into_vec(move copy_buf)
+        let pe = pe_image.Pe.parse_mapped(copy_vec)?
+        assert pe.headers.image_base == mapped.mapping.base
+        let table = pe.exports()?
+        assert table.entries.len() == 3
+        let .Some(e_beta) = table.by_name("Beta") else { assert false; return }
+        let .Some(e_ord5) = table.by_ordinal(5u32) else { assert false; return }
+        assert e_beta.target == .Forwarder("KERNELBASE.Sleep")
+        assert e_ord5.name.is_none()
+
+        // Seal read-only (still non-exec), confirm readable, then unmap.
+        seal_region_readonly(mapped.mapping)?
+        assert port_guest_mem.rd_u16(mapped.mapping.base)? == 0x5A4Du16
+        unmap_region(mapped.mapping)?
+
+        // Exhaustion of the 2-slot live arena via direct data-bearing `build_and_map` + `reserve_slot`.
+        let data_target = arena.end() + 0x1234
+        let data_exports: Vec<ImageExport> = [
+            ImageExport.code("Init", 0xCCCC),
+            ImageExport.data("SharedVar", data_target),
+        ]
+        let mapped_data = build_and_map(mut arena, "live_data.dll", data_exports, BuildOptions.default())?
+        assert !mapped_data.mapping.owned
+        assert mapped_data.mapping.base == arena.start()
+        assert arena.slot_count() == 1
+        assert arena.remaining() == ALLOC_GRANULARITY
+        assert mapped_data.image.unreachable_data.is_empty()
+        let dbuf = std.bytes.Bytes.zeroed(mapped_data.image.size)
+        port_guest_mem.read_into(mapped_data.mapping.base, mut dbuf.slice_mut(0, mapped_data.image.size))?
+        let dpe = pe_image.Pe.parse_mapped(std.bytes.Bytes.into_vec(move dbuf))?
+        let dex = dpe.exports()?
+        let .Some(e_var) = dex.by_name("SharedVar") else { assert false; return }
+        let .Rva(var_rva) = e_var.target else { assert false; return }
+        assert mapped_data.mapping.base + var_rva.to_u64() == data_target
+
+        let s2 = arena.reserve_slot(ALLOC_GRANULARITY, .None)?
+        assert mapped_data.mapping.base + ALLOC_GRANULARITY == s2.base
+        assert arena.slot_count() == 2
+        assert_err(
+            try arena.reserve_slot(1, .None),
+            .PlacementExhausted { requested: ALLOC_GRANULARITY, available: 0 },
+        )
+        // Guard checks on helpers.
+        assert_err(try map_anonymous_rw(0), .EmptyImage)
+        assert_err(try map_anonymous_rw(std.u32.MAX_U64 + 1), .ImageTooLarge)
+        assert_err(try write_image_to_region(MappedRegion { base: 0, size: PAGE_SIZE, owned: false }, mapped_data.image), .UnmappedBase)
+        assert_err(
+            try write_image_to_region(MappedRegion { base: mapped_data.mapping.base, size: 1, owned: false }, mapped_data.image),
+            .RegionTooSmall { required: mapped_data.image.size, available: 1 },
+        )
+        assert_err(try seal_region_readonly(MappedRegion { base: 0, size: PAGE_SIZE, owned: false }), .UnmappedBase)
+        assert_err(try seal_region_readonly(MappedRegion { base: mapped_data.mapping.base, size: 0, owned: false }), .EmptyImage)
+        // `unmap_region` is a safe no-op for non-owned arena sub-slots.
+        unmap_region(mapped_data.mapping)?
+        arena.release()?
+        assert arena.slot_count() == 0
+    }
+}
+
+test "thunk encoders ThunkTable FixedThunkPage and ThunkArena" {
+    // abs_jmp and x64 encoders match exact byte lengths and immediates.
+    let jmp = abs_jmp(0x1122_3344_5566_7788)
+    assert jmp[0] == 0xFFu8 && jmp[1] == 0x25u8
+    assert port_bytes.read_u64_le(jmp, 6)? == 0x1122_3344_5566_7788
+
+    let trap = encode_trap_thunk_x64(0xCAFE, 0xBEEF)
+    assert trap.len() == 63
+    assert trap[0] == 0x41u8 && trap[1] == 0x57u8 // push r15
+    assert trap[61] == 0x0Fu8 && trap[62] == 0x0Bu8 // ud2
+    assert port_bytes.read_u64_le(trap, 33)? == 0xCAFE
+    assert port_bytes.read_u64_le(trap, 43)? == 0xBEEF
+
+    let trace = encode_trace_thunk_x64(0x1111, 0x2222, 0x3333)
+    assert trace.len() == 115
+    assert trace[113] == 0xFFu8 && trace[114] == 0xE0u8 // jmp rax
+    assert port_bytes.read_u64_le(trace, 36)? == 0x1111
+    assert port_bytes.read_u64_le(trace, 59)? == 0x2222
+    assert port_bytes.read_u64_le(trace, 105)? == 0x3333
+
+    assert within_2gb(0x1_0000_0000, 0x1_0000_0000 + NEAR_RANGE_LIMIT - 1)
+    assert !within_2gb(0x1_0000_0000, 0x1_0000_0000 + NEAR_RANGE_LIMIT)
+    assert !within_2gb(0, std.u64.MAX)
+
+    // FixedThunkPage x64 encoding and overflow guard.
+    let x64_page = encode_fixed_thunk_page([FixedThunkEntry { name: "J", target: 0x5566_7788 }], .X64DirectJump)?
+    assert x64_page.len() == PAGE_SIZE
+    assert x64_page[0] == 0xFFu8 && x64_page[1] == 0x25u8
+    assert port_bytes.read_u64_le(x64_page, 6)? == 0x5566_7788
+    assert x64_page[16] == 0xCCu8
+
+    let too_many: Vec<FixedThunkEntry> = Vec.with_capacity(MAX_FIXED_THUNKS_PER_PAGE + 1)
+    for i in 0u64..(MAX_FIXED_THUNKS_PER_PAGE + 1) {
+        too_many.push(FixedThunkEntry { name: "E_$i", target: 0x100 + i })
+    }
+    assert_err(
+        try encode_fixed_thunk_page(too_many, .Arm64Dispatch),
+        .FixedThunkPageOverflow { count: 257, max: 256 },
+    )
+
+    // Apple link flags sequence parity.
+    assert APPLE_LINK_FLAGS[0] == "-rename_section"
+    assert APPLE_LINK_FLAGS[6] == "__TEXT_EXEC"
+    assert APPLE_LINK_FLAGS[7] == "rw"
+    assert APPLE_LINK_FLAGS[8] == "rw"
+    assert APPLE_LINK_FLAGS[16] == "r"
+    assert APPLE_LINK_FLAGS[17] == "r"
+
+    provide { port_guest_mem.GuestMemSys } {
+        let entries: Vec<FixedThunkEntry> = [
+            FixedThunkEntry { name: "ExtConnect", target: 0xAA01 },
+            FixedThunkEntry { name: "ExtAccept", target: 0xAA02 },
+        ]
+        let page = build_fixed_thunk_page(entries)?
+        assert page.thunks.len() == 2
+        assert page.symbol_for(page.base) == .Some("ExtConnect")
+        assert page.symbol_for(page.base + 7) == .Some("ExtConnect")
+        assert page.symbol_for(page.base + THUNK_SIZE) == .Some("ExtAccept")
+        assert page.symbol_for(page.base + 2 * THUNK_SIZE).is_none()
+        assert page.symbol_for(page.base - 1).is_none()
+        assert page.symbol_for(page.base + PAGE_SIZE).is_none()
+        // Unused trailing slot is padded with int3 (0xCC).
+        assert port_guest_mem.rd_u8(page.base + 2 * THUNK_SIZE)? == 0xCCu8
+
+        // ThunkTable registration, lookup, symbolization, and conflict guards.
+        let tbl = ThunkTable.new()
+        assert tbl.is_empty()
+        let unmapped = build("u.dll", 0, [ImageExport.code("X", 1)])?
+        assert_err(try tbl.register_builtin_image("u.dll", unmapped), .UnmappedBase)
+
+        let built = build("demo.dll", 0x4_0000_0000, [
+            ImageExport.code("Foo", 0xF001),
+            ImageExport.ordinal_code(3u16, 0xF002),
+        ])?
+        assert tbl.register_builtin_image("demo.dll", built)? == 2
+        assert tbl.register_fixed_page(page)? == 2
+        assert tbl.len() == 4
+        assert tbl.target_for(page.base) == .Some(0xAA01)
+        assert tbl.symbol_for(page.base + 4) == .Some("ExtConnect")
+        assert tbl.format_addr(page.base) == "ExtConnect"
+        assert tbl.format_addr(page.base + 4) == "ExtConnect+0x4"
+        assert tbl.format_addr(0x1234) == "0x1234"
+        let .Some(foo_va) = built.by_name.get_cloned_str("Foo") else { assert false; return }
+        assert tbl.symbol_for(foo_va) == .Some("demo.dll!Foo")
+        assert tbl.target_for(foo_va) == .Some(0xF001)
+        let .Some(ord_va) = built.by_ordinal.get_cloned(3u16) else { assert false; return }
+        assert tbl.symbol_for(ord_va) == .Some("demo.dll!#3")
+
+        // Atomic duplicate rejection leaves table unchanged.
+        assert_err(try tbl.register_fixed_page(page), .DuplicateThunkVa { va: page.base })
+        assert tbl.len() == 4
+
+        let trap_slot = tbl.register(
+            0x5_0000_0000,
+            63u32,
+            "missing.dll!Nope",
+            .Trap { import_id: ImportId { dll: "missing.dll", name: "Nope", importer: "app.exe" } },
+        )?
+        let .Some(e_trap) = tbl.get_slot(trap_slot) else { assert false; return }
+        assert e_trap.label == "missing.dll!Nope"
+        assert tbl.target_for(0x5_0000_0000).is_none()
+        assert tbl.symbol_for(0x5_0000_0020) == .Some("missing.dll!Nope")
+        assert_err(try tbl.register(0, 16u32, "Bad", .FixedExtension { target: 1 }), .UnmappedBase)
+        assert_err(try tbl.register(0x6_0000, 0u32, "Bad", .FixedExtension { target: 1 }), .EmptyThunk)
+
+        // ThunkArena far + near + near_data (all strictly RW non-exec).
+        let arena = ThunkArena.new()
+        assert_err(try arena.alloc_far([]), .EmptyThunk)
+        let p1 = arena.alloc_far(trap)?
+        let p2 = arena.alloc_far(trace)?
+        assert (p1 & 15) == 0 && (p2 & 15) == 0
+        assert p2 == p1 + 64 // 63 rounded up to 16-byte alignment
+        assert port_guest_mem.rd_u8(p1)? == 0x41u8
+        assert port_guest_mem.rd_u8(p2 + 114)? == 0xE0u8
+
+        let .Some(near_code) = arena.alloc_near(p1, 64) else { assert false; return }
+        let .Some(near_data) = arena.alloc_near_data(p1, 16) else { assert false; return }
+        assert within_2gb(near_code, p1)
+        assert within_2gb(near_data, p1)
+        // near_code and near_data live in separate 64 KiB chunks.
+        assert (near_code & (std.u64.MAX ^ (THUNK_CHUNK_SIZE - 1)))
+            != (near_data & (std.u64.MAX ^ (THUNK_CHUNK_SIZE - 1)))
+        write_thunk_bytes(near_code, jmp)?
+        assert port_guest_mem.rd_u64(near_code + 6)? == 0x1122_3344_5566_7788
+        assert port_guest_mem.rd_u64(near_data)? == 0
+        assert arena.chunk_count() == 3
+        assert arena.mapped_bytes() == 3 * THUNK_CHUNK_SIZE
+
+        arena.release()?
+        arena.release()?
+        assert arena.chunk_count() == 0
+        page.release()?
+        page.release()?
+    }
+}
