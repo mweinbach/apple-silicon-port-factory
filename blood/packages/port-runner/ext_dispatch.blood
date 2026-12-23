@@ -1,0 +1,967 @@
+/// Lazily allocated state container, VFS snapshotting, idempotent teardown,
+/// callback hook layers, and Win64/XMM dispatch for the 25 extended non-GPU
+/// Win32 packages in `port-runner`.
+namespace port_runner
+
+@derive(Copy)
+priv enum LazySlot<T> {
+    Uninit
+    Busy
+    Ready(T)
+}
+
+@derive(Copy)
+priv enum TakeLazy<T> {
+    Init
+    Busy
+    Ready(T)
+}
+
+priv fn take_lazy<T: std.Portable + std.Storable>(
+    cell: view std.sync.Shared<std.sync.Mutex<LazySlot<T>>>,
+) -> TakeLazy<T> {
+    std.sync.Shared.with_mutex(cell) { mut slot =>
+        match std.mem.replace(mut slot, .Busy) {
+            .Uninit => .Init
+            .Busy => .Busy
+            .Ready(v) => .Ready(move v)
+        }
+    }
+}
+
+priv fn put_lazy<T: std.Portable + std.Storable>(
+    cell: view std.sync.Shared<std.sync.Mutex<LazySlot<T>>>,
+    move val: T,
+) {
+    let box_val = std.sync.Shared.new_mutex(LazySlot<T>.Ready(move val))
+    std.sync.Shared.with_mutex(cell) { mut slot =>
+        slot = std.sync.Shared.with_mutex(box_val) { mut src => std.mem.replace(mut src, .Uninit) }
+    }
+    std.sync.Shared.release_mutex(move box_val)
+}
+
+priv fn release_lazy_uninit<T: std.Portable + std.Storable>(
+    cell: view std.sync.Shared<std.sync.Mutex<LazySlot<T>>>,
+) {
+    std.sync.Shared.with_mutex(cell) { mut slot =>
+        slot = .Uninit
+    }
+}
+
+priv fn take_lazy_opt<T: std.Portable + std.Storable>(
+    cell: view std.sync.Shared<std.sync.Mutex<LazySlot<T>>>,
+) -> Option<T> {
+    std.sync.Shared.with_mutex(cell) { mut slot =>
+        match std.mem.replace(mut slot, .Uninit) {
+            .Ready(v) => .Some(move v)
+            _ => .None
+        }
+    }
+}
+
+priv linear struct ExtStates {
+    shell_misc: std.sync.Shared<std.sync.Mutex<LazySlot<win32_shell_misc.ShellMiscState>>>
+    msi: std.sync.Shared<std.sync.Mutex<LazySlot<win32_msi.MsiState>>>
+    bcrypt: std.sync.Shared<std.sync.Mutex<LazySlot<win32_bcrypt.BcryptState>>>
+    vcomp: std.sync.Shared<std.sync.Mutex<win32_vcomp.VcompState>>
+    msvcp: std.sync.Shared<std.sync.Mutex<LazySlot<win32_msvcp.MsvcpState>>>
+    crypt32: std.sync.Shared<std.sync.Mutex<LazySlot<win32_crypt32.Crypt32State>>>
+    crypt_extra: std.sync.Shared<std.sync.Mutex<LazySlot<win32_crypt_extra.CryptExtraState>>>
+    cabinet: std.sync.Shared<std.sync.Mutex<LazySlot<win32_cabinet.CabinetState>>>
+    net: std.sync.Shared<std.sync.Mutex<LazySlot<win32_net.NetState>>>
+    dbghelp: std.sync.Shared<std.sync.Mutex<LazySlot<win32_dbghelp_imm.DbgImmState>>>
+    setupapi: std.sync.Shared<std.sync.Mutex<LazySlot<win32_setupapi.SetupApiState>>>
+    system_misc: std.sync.Shared<std.sync.Mutex<LazySlot<win32_system_misc.SystemMiscState>>>
+    d2d: std.sync.Shared<std.sync.Mutex<LazySlot<win32_d2d.D2dState>>>
+    mf: std.sync.Shared<std.sync.Mutex<LazySlot<win32_mf.MfState>>>
+    d3dcompiler: std.sync.Shared<std.sync.Mutex<LazySlot<win32_d3dcompiler.D3DCompilerState>>>
+    bink2: std.sync.Shared<std.sync.Mutex<LazySlot<win32_bink2.Bink2State>>>
+    d3dx: std.sync.Shared<std.sync.Mutex<LazySlot<win32_d3dx.D3dxState>>>
+    gpu_vendor: std.sync.Shared<std.sync.Mutex<LazySlot<win32_gpu_vendor.GpuVendorState>>>
+    gdiplus: std.sync.Shared<std.sync.Mutex<LazySlot<win32_gdiplus.GdiplusState>>>
+    media_extra: std.sync.Shared<std.sync.Mutex<LazySlot<win32_media_extra.MediaExtraState>>>
+    input: std.sync.Shared<std.sync.Mutex<LazySlot<win32_input.InputState>>>
+    dinput: std.sync.Shared<std.sync.Mutex<LazySlot<win32_dinput.DInputState>>>
+    xaudio2: std.sync.Shared<std.sync.Mutex<LazySlot<win32_xaudio2.XAudio2State>>>
+    dsound: std.sync.Shared<std.sync.Mutex<LazySlot<win32_dsound.DSoundAlState>>>
+    audio: std.sync.Shared<std.sync.Mutex<LazySlot<win32_audio.AudioState>>>
+}
+
+priv fn new_ext_states(
+    move msvcp: Option<win32_msvcp.MsvcpState>,
+) -> ExtStates needs { port_guest_mem.GuestMemSys } {
+    let msvcp_slot: LazySlot<win32_msvcp.MsvcpState> = match move msvcp {
+        .Some(s) => .Ready(move s)
+        .None => .Uninit
+    }
+    ExtStates {
+        shell_misc: std.sync.Shared.new_mutex(.Uninit)
+        msi: std.sync.Shared.new_mutex(.Uninit)
+        bcrypt: std.sync.Shared.new_mutex(.Uninit)
+        vcomp: std.sync.Shared.new_mutex(win32_vcomp.VcompState.new())
+        msvcp: std.sync.Shared.new_mutex(move msvcp_slot)
+        crypt32: std.sync.Shared.new_mutex(.Uninit)
+        crypt_extra: std.sync.Shared.new_mutex(.Uninit)
+        cabinet: std.sync.Shared.new_mutex(.Uninit)
+        net: std.sync.Shared.new_mutex(.Uninit)
+        dbghelp: std.sync.Shared.new_mutex(.Uninit)
+        setupapi: std.sync.Shared.new_mutex(.Uninit)
+        system_misc: std.sync.Shared.new_mutex(.Uninit)
+        d2d: std.sync.Shared.new_mutex(.Uninit)
+        mf: std.sync.Shared.new_mutex(.Uninit)
+        d3dcompiler: std.sync.Shared.new_mutex(.Uninit)
+        bink2: std.sync.Shared.new_mutex(.Uninit)
+        d3dx: std.sync.Shared.new_mutex(.Uninit)
+        gpu_vendor: std.sync.Shared.new_mutex(.Uninit)
+        gdiplus: std.sync.Shared.new_mutex(.Uninit)
+        media_extra: std.sync.Shared.new_mutex(.Uninit)
+        input: std.sync.Shared.new_mutex(.Uninit)
+        dinput: std.sync.Shared.new_mutex(.Uninit)
+        xaudio2: std.sync.Shared.new_mutex(.Uninit)
+        dsound: std.sync.Shared.new_mutex(.Uninit)
+        audio: std.sync.Shared.new_mutex(.Uninit)
+    }
+}
+
+priv fn share_ext_states(e: ExtStates) -> ExtStates {
+    ExtStates {
+        shell_misc: std.sync.Shared.share(e.shell_misc)
+        msi: std.sync.Shared.share(e.msi)
+        bcrypt: std.sync.Shared.share(e.bcrypt)
+        vcomp: std.sync.Shared.share(e.vcomp)
+        msvcp: std.sync.Shared.share(e.msvcp)
+        crypt32: std.sync.Shared.share(e.crypt32)
+        crypt_extra: std.sync.Shared.share(e.crypt_extra)
+        cabinet: std.sync.Shared.share(e.cabinet)
+        net: std.sync.Shared.share(e.net)
+        dbghelp: std.sync.Shared.share(e.dbghelp)
+        setupapi: std.sync.Shared.share(e.setupapi)
+        system_misc: std.sync.Shared.share(e.system_misc)
+        d2d: std.sync.Shared.share(e.d2d)
+        mf: std.sync.Shared.share(e.mf)
+        d3dcompiler: std.sync.Shared.share(e.d3dcompiler)
+        bink2: std.sync.Shared.share(e.bink2)
+        d3dx: std.sync.Shared.share(e.d3dx)
+        gpu_vendor: std.sync.Shared.share(e.gpu_vendor)
+        gdiplus: std.sync.Shared.share(e.gdiplus)
+        media_extra: std.sync.Shared.share(e.media_extra)
+        input: std.sync.Shared.share(e.input)
+        dinput: std.sync.Shared.share(e.dinput)
+        xaudio2: std.sync.Shared.share(e.xaudio2)
+        dsound: std.sync.Shared.share(e.dsound)
+        audio: std.sync.Shared.share(e.audio)
+    }
+}
+
+priv fn close_ext_states(move e: ExtStates) {
+    let ExtStates {
+        shell_misc, msi, bcrypt, vcomp, msvcp, crypt32, crypt_extra, cabinet,
+        net, dbghelp, setupapi, system_misc, d2d, mf, d3dcompiler, bink2,
+        d3dx, gpu_vendor, gdiplus, media_extra, input, dinput, xaudio2,
+        dsound, audio,
+    } = e
+    std.sync.Shared.release_mutex(move audio)
+    std.sync.Shared.release_mutex(move dsound)
+    std.sync.Shared.release_mutex(move xaudio2)
+    std.sync.Shared.release_mutex(move dinput)
+    std.sync.Shared.release_mutex(move input)
+    std.sync.Shared.release_mutex(move media_extra)
+    std.sync.Shared.release_mutex(move gdiplus)
+    std.sync.Shared.release_mutex(move gpu_vendor)
+    std.sync.Shared.release_mutex(move d3dx)
+    std.sync.Shared.release_mutex(move bink2)
+    std.sync.Shared.release_mutex(move d3dcompiler)
+    std.sync.Shared.release_mutex(move mf)
+    std.sync.Shared.release_mutex(move d2d)
+    std.sync.Shared.release_mutex(move system_misc)
+    std.sync.Shared.release_mutex(move setupapi)
+    std.sync.Shared.release_mutex(move dbghelp)
+    std.sync.Shared.release_mutex(move net)
+    std.sync.Shared.release_mutex(move cabinet)
+    std.sync.Shared.release_mutex(move crypt_extra)
+    std.sync.Shared.release_mutex(move crypt32)
+    std.sync.Shared.release_mutex(move msvcp)
+    std.sync.Shared.release_mutex(move vcomp)
+    std.sync.Shared.release_mutex(move bcrypt)
+    std.sync.Shared.release_mutex(move msi)
+    std.sync.Shared.release_mutex(move shell_misc)
+}
+
+priv fn destroy_ext_states(
+    e: ExtStates,
+) needs {
+    port_guest_mem.GuestMemSys,
+    win32_bcrypt.BcryptAppleFfi,
+    win32_audio.CoreAudioSys,
+} {
+    if take_lazy_opt(e.audio) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.dsound) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.xaudio2) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.dinput) is .Some(st) { st.destroy() }
+    let _ = take_lazy_opt(e.input)
+    if take_lazy_opt(e.media_extra) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.gdiplus) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.gpu_vendor) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.d3dx) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.bink2) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.d3dcompiler) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.mf) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.d2d) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.system_misc) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.setupapi) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.dbghelp) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.net) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.cabinet) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.crypt_extra) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.crypt32) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.msvcp) is .Some(st) { st.destroy() }
+    std.sync.Shared.with_mutex(e.vcomp) { mut st =>
+        st.destroy()
+    }
+    if take_lazy_opt(e.bcrypt) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.msi) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.shell_misc) is .Some(st) { st.destroy() }
+}
+
+/// Build an isolated `win32_rt_base.Vfs` mirroring `nt.vfs`'s current config,
+/// mounts, and working directory without holding `h.nt` across extended calls.
+priv fn make_vfs_snapshot(h: RunnerHandle) -> Option<win32_rt_base.Vfs> {
+    let snap: Option<(win32_rt_base.VfsConfig, Vec<(str, str)>, str)> =
+        std.sync.Shared.with_mutex(h.nt) { mut slot =>
+            let .Some(nt) = slot else { return .None }
+            let c = nt.vfs.config()
+            let gd: Option<str> = if c.game_dir is .Some(g) { .Some(g.clone()) } else { .None }
+            let cfg = win32_rt_base.VfsConfig {
+                drive_c: c.drive_c.clone()
+                cwd_win: c.cwd_win.clone()
+                game_dir: move gd
+            }
+            let mounts: Vec<(str, str)> = []
+            for m in nt.vfs.mounts() {
+                mounts.push((m.win_prefix.clone(), m.host_root.clone()))
+            }
+            let cwd = nt.vfs.cwd().to_owned()
+            .Some((move cfg, move mounts, move cwd))
+        }
+    let .Some((cfg, mounts, cwd)) = move snap else { return .None }
+    let .Ok(vfs) = try win32_rt_base.Vfs.new(move cfg) else { return .None }
+    for pair in mounts {
+        let _ = (try vfs.add_mount(pair.0, pair.1)).is_ok()
+    }
+    let _ = (try vfs.set_cwd(cwd)).is_ok()
+    .Some(move vfs)
+}
+
+// ---------------------------------------------------------------------------
+// Extended guest-callback & query service layers
+// ---------------------------------------------------------------------------
+
+priv fn invoke_guest_callback_args(
+    h: RunnerHandle,
+    fn_va: u64,
+    args: [u64],
+) -> Result<u64, u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    if fn_va == 0u64 {
+        return .Err(1u64)
+    }
+    let n = args.len()
+    if n <= 4u64 {
+        let rcx = if n > 0u64 { args[0] } else { 0u64 }
+        let rdx = if n > 1u64 { args[1] } else { 0u64 }
+        let r8 = if n > 2u64 { args[2] } else { 0u64 }
+        let r9 = if n > 3u64 { args[3] } else { 0u64 }
+        return invoke_guest_callback(h, fn_va, rcx, rdx, r8, r9)
+    }
+    let (depth, rsp, teb, stack_limit, stack_base) = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        (m.callback_depth, m.active_rsp, m.teb_va, m.stack_limit, m.stack_base)
+    }
+    if depth >= MAX_CALLBACK_DEPTH {
+        return .Err(win32_abi_core.STATUS_STACK_OVERFLOW.cast_unsigned().to_u64())
+    }
+    let .Some(cb_rsp) = callback_entry_rsp(rsp, stack_limit, stack_base) else {
+        return .Err(port_signals.EXCEPTION_STACK_OVERFLOW.to_u64())
+    }
+    let stack_args: Vec<u64> = Vec.with_capacity(n - 4u64)
+    for i in 4u64..n {
+        stack_args.push(args[i])
+    }
+    if validate_win64_frame_bounds(cb_rsp, stack_args.len(), stack_limit, stack_base).is_none() {
+        return .Err(port_signals.EXCEPTION_STACK_OVERFLOW.to_u64())
+    }
+    std.sync.Shared.with_mutex(h.meta) { mut m => m.callback_depth += 1u64 }
+    defer {
+        std.sync.Shared.with_mutex(h.meta) { mut m =>
+            if m.callback_depth > 0u64 { m.callback_depth -= 1u64 }
+        }
+    }
+    let cpu = x86_cpu.Cpu.new()
+    cpu.write_gpr(.RSP, cb_rsp)
+    cpu.jx.teb = teb
+    let ga = x86_exec.GuestArgs.with_stack(args[0], args[1], args[2], args[3], stack_args.view_of())
+    match run_guest_call(h, mut cpu, fn_va, move ga) {
+        .Returned { rax } => .Ok(rax)
+        .Stopped(ps) => {
+            meta_set_pending_if_none(h, ps)
+            .Err(2u64)
+        }
+    }
+}
+
+priv layer RunnerShellGuestCallHook(
+    move h: RunnerHandle,
+): win32_shell_misc.GuestCallHook needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn call4(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> Option<u64> {
+        if fn_va == 0u64 { return .None }
+        invoke_guest_callback(h, fn_va, a0, a1, a2, a3).ok()
+    }
+}
+
+priv layer RunnerShellSubclassCallback(
+    move h: RunnerHandle,
+): win32_shell_misc.SubclassCallback needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn call_subclass(
+        pfn_va: u64,
+        hwnd: u64,
+        msg: u32,
+        wparam: u64,
+        lparam: u64,
+        uid_subclass: u64,
+        ref_data: u64,
+    ) -> u64 {
+        if pfn_va == 0u64 { return 0u64 }
+        let a: [u64; 6] = [hwnd, msg.to_u64(), wparam, lparam, uid_subclass, ref_data]
+        invoke_guest_callback_args(h, pfn_va, a).ok() ?? 0u64
+    }
+
+    fn call_def_wnd_proc(hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> u64 {
+        win32_user_gdi_advapi.def_window_proc_w(hwnd, msg, wparam, lparam)
+    }
+}
+
+priv layer RunnerShellProcessQueryHook(
+    move h: RunnerHandle,
+): win32_shell_misc.ProcessQueryHook {
+    defer close_runner_handle(move h)
+
+    fn query_memory(_process_handle: u64) -> Option<win32_shell_misc.ProcessMemorySnapshot> { .None }
+    fn enum_processes() -> Option<Vec<u32>> { .None }
+    fn enum_modules(process_handle: u64, _filter_flag: u32) -> Option<Vec<win32_shell_misc.ModuleSnapshot>> {
+        if process_handle != win32_abi_core.CURRENT_PROCESS_HANDLE {
+            return .None
+        }
+        std.sync.Shared.with_mutex(h.mapper) { mut slot =>
+            let .Some(m) = slot else { return .None }
+            let out: Vec<win32_shell_misc.ModuleSnapshot> = []
+            let mods = m.modules()
+            for i in 0u64..mods.len() {
+                let lm = mods[i]
+                let entry = if lm.entry_rva != 0u32 { lm.base + lm.entry_rva.to_u64() } else { 0u64 }
+                out.push(win32_shell_misc.ModuleSnapshot {
+                    base_of_dll: lm.base
+                    size_of_image: lm.size_of_image
+                    entry_point: entry
+                    is_32bit: false
+                    base_name: lm.name.clone()
+                    file_name: lm.full_path.clone()
+                    nt_image_path: "\\??\\${lm.full_path}"
+                })
+            }
+            .Some(move out)
+        }
+    }
+    fn query_performance() -> Option<win32_shell_misc.PerformanceSnapshot> { .None }
+    fn is_valid_process_handle(process_handle: u64) -> Option<bool> {
+        .Some(process_handle == win32_abi_core.CURRENT_PROCESS_HANDLE)
+    }
+    fn snapshot_env() -> Vec<(str, str)> {
+        std.sync.Shared.with_mutex(h.k32) { mut slot =>
+            if slot is .Some(k32) {
+                return k32.env.clone()
+            }
+            []
+        }
+    }
+}
+
+priv layer RunnerOmpForkRunner(
+    move h: RunnerHandle,
+): win32_vcomp.OmpForkRunner needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn call_outlined(fn_va: u64, args: [u64]) -> () {
+        if fn_va == 0u64 { return }
+        let _ = invoke_guest_callback_args(h, fn_va, args).is_ok()
+    }
+}
+
+priv layer RunnerMsvcpCallbackRunner(
+    move h: RunnerHandle,
+): win32_msvcp.MsvcpCallbackRunner needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn atomic_are_equal(
+        fn_va: u64,
+        storage: u64,
+        comparand: u64,
+        size: u64,
+        param: u64,
+    ) -> bool fails { win32_msvcp.CallbackError } {
+        if fn_va == 0u64 { fail .Unavailable }
+        match invoke_guest_callback(h, fn_va, storage, comparand, size, param) {
+            .Ok(v) => (v & 0xFFu64) != 0u64
+            .Err(_) => fail .Unavailable
+        }
+    }
+
+    fn run_tp_work(
+        callback_va: u64,
+        instance_va: u64,
+        context_va: u64,
+        work_va: u64,
+    ) fails { win32_msvcp.CallbackError } {
+        if callback_va == 0u64 { fail .Unavailable }
+        match invoke_guest_callback(h, callback_va, instance_va, context_va, work_va, 0u64) {
+            .Ok(_) => {}
+            .Err(_) => fail .Unavailable
+        }
+    }
+}
+
+priv layer RunnerDInputCallback(
+    move h: RunnerHandle,
+): win32_dinput.DInputCallback needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn enum_device(cb_va: u64, inst_va: u64, ref_va: u64) -> u32 {
+        if cb_va == 0u64 { return win32_dinput.DIENUM_STOP }
+        let r = invoke_guest_callback(h, cb_va, inst_va, ref_va, 0u64, 0u64).ok() ?? 0u64
+        (r & 0xFFFF_FFFFu64).to_u32()
+    }
+
+    fn enum_object(cb_va: u64, obj_va: u64, ref_va: u64) -> u32 {
+        if cb_va == 0u64 { return win32_dinput.DIENUM_STOP }
+        let r = invoke_guest_callback(h, cb_va, obj_va, ref_va, 0u64, 0u64).ok() ?? 0u64
+        (r & 0xFFFF_FFFFu64).to_u32()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extended target dispatcher
+// ---------------------------------------------------------------------------
+
+priv fn low_u32_bits(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn finish_opt_u64(
+    h: RunnerHandle,
+    target: DispatchTarget,
+    res: Option<u64>,
+) -> DispatchAction needs { OutputSink } {
+    match res {
+        .Some(rax) => .Continue { rax }
+        .None => {
+            let lbl = dispatch_target_label(target)
+            log_unimpl_once(h, lbl, "")
+            .Stop(.Fault { exit_code: EXIT_UNIMPL, reason: "unimplemented $lbl" })
+        }
+    }
+}
+
+priv fn finish_xmm_result(
+    mut cpu: x86_cpu.Cpu,
+    rax: u64,
+    xmm0: u64,
+    returns_xmm0: bool,
+) -> DispatchAction {
+    if returns_xmm0 {
+        cpu.xmm_set(0u8, xmm0, 0u64)
+        return .Continue { rax: 0u64 }
+    }
+    .Continue { rax }
+}
+
+priv fn dispatch_ext_target(
+    h: RunnerHandle,
+    target: DispatchTarget,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let x0 = cpu.xmm_get(0u8).0
+    let x1 = cpu.xmm_get(1u8).0
+    let x2 = cpu.xmm_get(2u8).0
+    let x3 = cpu.xmm_get(3u8).0
+
+    match target {
+        .ShellMisc(va) => {
+            let st = match take_lazy(h.ext.shell_misc) {
+                .Ready(s) => move s
+                .Init => win32_shell_misc.ShellMiscState.default_state()
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-shell-misc" })
+            }
+            let args = win32_shell_misc.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+            let res = provide {
+                RunnerShellProcessQueryHook(share_runner_handle(h)),
+                RunnerShellSubclassCallback(share_runner_handle(h)),
+                RunnerShellGuestCallHook(share_runner_handle(h)),
+                win32_shell_misc.ShellHostHook.Unavailable,
+            } {
+                win32_shell_misc.dispatch_shell_misc(mut st, va, args)
+            }
+            put_lazy(h.ext.shell_misc, move st)
+            finish_opt_u64(h, target, res)
+        }
+        .Msi(va) => {
+            let st = match take_lazy(h.ext.msi) {
+                .Ready(s) => move s
+                .Init => {
+                    let .Some(vfs) = make_vfs_snapshot(h) else {
+                        release_lazy_uninit(h.ext.msi)
+                        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msi VFS unavailable" })
+                    }
+                    win32_msi.MsiState.with_vfs(move vfs)
+                }
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msi" })
+            }
+            let res = win32_msi.dispatch_msi_id(mut st, va, rcx, rdx, r8, r9, rsp)
+            put_lazy(h.ext.msi, move st)
+            finish_opt_u64(h, target, res)
+        }
+        .Bcrypt(va) => {
+            let st = match take_lazy(h.ext.bcrypt) {
+                .Ready(s) => move s
+                .Init => win32_bcrypt.BcryptState.new()
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-bcrypt" })
+            }
+            let args = win32_bcrypt.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+            let res = win32_bcrypt.dispatch_bcrypt_by_id(mut st, va, args)
+            put_lazy(h.ext.bcrypt, move st)
+            finish_opt_u64(h, target, res)
+        }
+        .Vcomp(va) => {
+            let .Some(name) = win32_vcomp.export_name_by_id(va) else {
+                return finish_opt_u64(h, target, .None)
+            }
+            let args = win32_vcomp.Win64Args.from_regs([rcx, rdx, r8, r9], [x0, x1, x2, x3], rsp)
+            let res = provide { RunnerOmpForkRunner(share_runner_handle(h)) } {
+                win32_vcomp.dispatch_vcomp_shared(h.ext.vcomp, name, args)
+            }
+            match res {
+                .Some(r) => finish_xmm_result(mut cpu, r.rax, r.xmm0, r.returns_xmm0)
+                .None => finish_opt_u64(h, target, .None)
+            }
+        }
+        .Msvcp(va) => {
+            let st = match take_lazy(h.ext.msvcp) {
+                .Ready(s) => move s
+                .Init => {
+                    let .Ok(s) = try win32_msvcp.MsvcpState.default_new() else {
+                        release_lazy_uninit(h.ext.msvcp)
+                        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp init failed" })
+                    }
+                    move s
+                }
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp" })
+            }
+            if win32_msvcp.dispatch_pmr_vcall(mut st, va, rcx, rdx, r8, r9) is .Some(pmr_out) {
+                put_lazy(h.ext.msvcp, move st)
+                return match move pmr_out {
+                    .Return(v) => .Continue { rax: v }
+                    .Throw { kind, msg } => {
+                        emit_stderr_line("UNHANDLED_EXCEPTION msvcp PMR $kind: $msg")
+                        .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp throw $kind" })
+                    }
+                    .Unsupported { symbol } => {
+                        log_unimpl_once(h, "msvcp140.dll!$symbol", "")
+                        .Stop(.Fault { exit_code: EXIT_UNIMPL, reason: "unimplemented msvcp140.dll!$symbol" })
+                    }
+                }
+            }
+            let .Some(id) = win32_msvcp.export_id_from_token(va) else {
+                put_lazy(h.ext.msvcp, move st)
+                return finish_opt_u64(h, target, .None)
+            }
+            if id == win32_msvcp.EXP_SMF_HYPOT3 || id == win32_msvcp.EXP_SMF_HYPOT3F {
+                let name = win32_msvcp.MSVCP_EXPORTS[id.to_u64()].name
+                let frame = port_guest_mem.CallFrame.zero()
+                frame.xmm[0] = x0
+                frame.xmm[2] = x1
+                frame.xmm[4] = x2
+                let out = win32_msvcp.dispatch_msvcp_frame(mut st, name, mut frame, 0u64)
+                put_lazy(h.ext.msvcp, move st)
+                if out is .Return(_) {
+                    cpu.xmm_set(0u8, frame.xmm[0], frame.xmm[1])
+                    return .Continue { rax: 0u64 }
+                }
+                return finish_opt_u64(h, target, .None)
+            }
+            let args = win32_msvcp.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+            let out = provide { RunnerMsvcpCallbackRunner(share_runner_handle(h)) } {
+                win32_msvcp.dispatch_msvcp_by_id_with_callbacks(mut st, id, args)
+            }
+            put_lazy(h.ext.msvcp, move st)
+            match move out {
+                .Return(v) => .Continue { rax: v }
+                .Throw { kind, msg } => {
+                    let lbl = dispatch_target_label(target)
+                    emit_stderr_line("UNHANDLED_EXCEPTION $lbl ($kind: $msg)")
+                    .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp throw $kind" })
+                }
+                .Unsupported { symbol } => {
+                    log_unimpl_once(h, "msvcp140.dll!$symbol", "")
+                    .Stop(.Fault { exit_code: EXIT_UNIMPL, reason: "unimplemented msvcp140.dll!$symbol" })
+                }
+            }
+        }
+        .Crypt32(va) => {
+            let st = match take_lazy(h.ext.crypt32) {
+                .Ready(s) => move s
+                .Init => {
+                    let s = win32_crypt32.Crypt32State.new()
+                    if make_vfs_snapshot(h) is .Some(vfs) {
+                        s.set_vfs(move vfs)
+                    }
+                    move s
+                }
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-crypt32" })
+            }
+            let args = win32_crypt32.Win64Args.new(rcx, rdx, r8, r9, rsp)
+            let res = win32_crypt32.dispatch_crypt32(mut st, va, args)
+            put_lazy(h.ext.crypt32, move st)
+            finish_opt_u64(h, target, res)
+        }
+        .CryptExtra(va) => {
+            let st = match take_lazy(h.ext.crypt_extra) {
+                .Ready(s) => move s
+                .Init => win32_crypt_extra.CryptExtraState.new()
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-crypt-extra" })
+            }
+            let args = win32_crypt_extra.Win64Args.from_regs(rcx, rdx, r8, r9, rsp)
+            let res = provide { win32_crypt_extra.DpapiKeyHook.Ephemeral } {
+                win32_crypt_extra.dispatch_va(mut st, va, args)
+            }
+            put_lazy(h.ext.crypt_extra, move st)
+            finish_opt_u64(h, target, res)
+        }
+        .Cabinet(va) => {
+            let .Some(vfs) = make_vfs_snapshot(h) else {
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "cabinet VFS unavailable" })
+            }
+            let st = match take_lazy(h.ext.cabinet) {
+                .Ready(s) => move s
+                .Init => win32_cabinet.CabinetState.new()
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-cabinet" })
+            }
+            let args = win32_cabinet.Win64Args.from_regs(rcx, rdx, r8, r9, rsp)
+            let res = provide { win32_cabinet.FdiCallbacks.Unavailable } {
+                win32_cabinet.dispatch_cabinet_id(mut st, vfs, va, args)
+            }
+            put_lazy(h.ext.cabinet, move st)
+            finish_opt_u64(h, target, res)
+        }
+        .Net(va) => {
+            let st = match take_lazy(h.ext.net) {
+                .Ready(s) => move s
+                .Init => win32_net.NetState.new()
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-net" })
+            }
+            let res = provide {
+                win32_net.HttpTransport.Offline,
+                win32_net.DnsResolver.Offline,
+            } {
+                win32_net.dispatch_net_id(mut st, va, rcx, rdx, r8, r9, rsp)
+            }
+            put_lazy(h.ext.net, move st)
+            finish_opt_u64(h, target, res)
+        }
+        .DbghelpImm(va) => {
+            let st = match take_lazy(h.ext.dbghelp) {
+                .Ready(s) => move s
+                .Init => {
+                    let .Ok(s) = try win32_dbghelp_imm.DbgImmState.new() else {
+                        release_lazy_uninit(h.ext.dbghelp)
+                        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "dbghelp init failed" })
+                    }
+                    move s
+                }
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-dbghelp-imm" })
+            }
+            let res = provide { win32_dbghelp_imm.DbgModuleHook.Empty } {
+                win32_dbghelp_imm.dispatch_dbghelp_imm_id(mut st, va, rcx, rdx, r8, r9, rsp)
+            }
+            put_lazy(h.ext.dbghelp, move st)
+            finish_opt_u64(h, target, res)
+        }
+        .SetupApi(va) => {
+            let .Some(vfs) = make_vfs_snapshot(h) else {
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "setupapi VFS unavailable" })
+            }
+            let st = match take_lazy(h.ext.setupapi) {
+                .Ready(s) => move s
+                .Init => win32_setupapi.SetupApiState.new()
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-setupapi" })
+            }
+            let args = win32_setupapi.Win64Args.from_regs(rcx, rdx, r8, r9, rsp)
+            let res = win32_setupapi.dispatch_setupapi_id(mut st, vfs, va, args)
+            put_lazy(h.ext.setupapi, move st)
+            finish_opt_u64(h, target, res)
+        }
+        .SystemMisc(va) => {
+            let st = match take_lazy(h.ext.system_misc) {
+                .Ready(s) => move s
+                .Init => win32_system_misc.SystemMiscState.new()
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-system-misc" })
+            }
+            let args = win32_system_misc.Win64Args.from_regs(rcx, rdx, r8, r9, rsp)
+            let res = provide { win32_system_misc.SurfaceBlitHook.Unavailable } {
+                win32_system_misc.dispatch_system_misc(mut st, va, args)
+            }
+            put_lazy(h.ext.system_misc, move st)
+            finish_opt_u64(h, target, res)
+        }
+        .D2d(va) => {
+            let st = match take_lazy(h.ext.d2d) {
+                .Ready(s) => move s
+                .Init => {
+                    match make_vfs_snapshot(h) {
+                        .Some(vfs) => win32_d2d.D2dState.with_vfs(move vfs)
+                        .None => win32_d2d.D2dState.new()
+                    }
+                }
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-d2d" })
+            }
+            let args = win32_d2d.Win64Args.from_regs_xmm(rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
+            let res = win32_d2d.dispatch_d2d(mut st, va, args)
+            put_lazy(h.ext.d2d, move st)
+            match res {
+                .Some(r) => finish_xmm_result(mut cpu, r.rax, r.xmm0, r.returns_xmm0)
+                .None => finish_opt_u64(h, target, .None)
+            }
+        }
+        .Mf(va) => {
+            let st = match take_lazy(h.ext.mf) {
+                .Ready(s) => move s
+                .Init => win32_mf.MfState.new()
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-mf" })
+            }
+            let args = win32_mf.Win64Args {
+                rcx, rdx, r8, r9, rsp
+                xmm0: x0, xmm1: x1, xmm2: x2, xmm3: x3
+            }
+            let res = win32_mf.dispatch_va(mut st, va, args)
+            put_lazy(h.ext.mf, move st)
+            finish_opt_u64(h, target, res)
+        }
+        .D3dCompiler(va) => {
+            let st = match take_lazy(h.ext.d3dcompiler) {
+                .Ready(s) => move s
+                .Init => {
+                    let .Ok(s) = try win32_d3dcompiler.D3DCompilerState.new() else {
+                        release_lazy_uninit(h.ext.d3dcompiler)
+                        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3dcompiler init failed" })
+                    }
+                    move s
+                }
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-d3dcompiler" })
+            }
+            let args = win32_d3dcompiler.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+            let res = win32_d3dcompiler.dispatch_token(mut st, va, args)
+            put_lazy(h.ext.d3dcompiler, move st)
+            finish_opt_u64(h, target, res)
+        }
+        .Bink2(va) => {
+            let st = match take_lazy(h.ext.bink2) {
+                .Ready(s) => move s
+                .Init => {
+                    match make_vfs_snapshot(h) {
+                        .Some(vfs) => win32_bink2.Bink2State.with_vfs(move vfs)
+                        .None => win32_bink2.Bink2State.new()
+                    }
+                }
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-bink2" })
+            }
+            let args = win32_bink2.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+            let res = win32_bink2.dispatch_va(mut st, va, args)
+            put_lazy(h.ext.bink2, move st)
+            finish_opt_u64(h, target, res)
+        }
+        .D3dx(va) => {
+            let st = match take_lazy(h.ext.d3dx) {
+                .Ready(s) => move s
+                .Init => {
+                    let .Ok(s) = try win32_d3dx.D3dxState.new() else {
+                        release_lazy_uninit(h.ext.d3dx)
+                        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3dx init failed" })
+                    }
+                    if make_vfs_snapshot(h) is .Some(vfs) {
+                        s.set_vfs(move vfs)
+                    }
+                    move s
+                }
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-d3dx" })
+            }
+            let args = win32_d3dx.Win64Args.from_host_call_xmm(rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
+            let res = win32_d3dx.dispatch_token_with_fs(mut st, va, args)
+            put_lazy(h.ext.d3dx, move st)
+            match res {
+                .Some(r) => finish_xmm_result(mut cpu, r.rax, r.xmm0, r.returns_xmm0)
+                .None => finish_opt_u64(h, target, .None)
+            }
+        }
+        .GpuVendor(va) => {
+            let st = match take_lazy(h.ext.gpu_vendor) {
+                .Ready(s) => move s
+                .Init => {
+                    let s = win32_gpu_vendor.GpuVendorState.new()
+                    if make_vfs_snapshot(h) is .Some(vfs) {
+                        s.set_vfs(move vfs)
+                    }
+                    move s
+                }
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-gpu-vendor" })
+            }
+            let args = win32_gpu_vendor.Win64Args {
+                rcx, rdx, r8, r9, rsp
+                xmm0: x0, xmm1: x1, xmm2: x2, xmm3: x3
+            }
+            let res = provide {
+                win32_gpu_vendor.DStorageGpuCopyHook.Unsupported,
+                win32_gpu_vendor.DStorageCodecHook.Unsupported,
+            } {
+                win32_gpu_vendor.dispatch_va(mut st, va, args)
+            }
+            put_lazy(h.ext.gpu_vendor, move st)
+            finish_opt_u64(h, target, res)
+        }
+        .Gdiplus(va) => {
+            let st = match take_lazy(h.ext.gdiplus) {
+                .Ready(s) => move s
+                .Init => {
+                    match make_vfs_snapshot(h) {
+                        .Some(vfs) => win32_gdiplus.GdiplusState.with_vfs(move vfs)
+                        .None => win32_gdiplus.GdiplusState.new()
+                    }
+                }
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-gdiplus" })
+            }
+            let args = win32_gdiplus.Win64Args.from_regs_xmm(rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
+            let res = win32_gdiplus.dispatch_gdiplus(mut st, va, args)
+            put_lazy(h.ext.gdiplus, move st)
+            match res {
+                .Some(r) => finish_xmm_result(mut cpu, r.rax, r.xmm0, r.returns_xmm0)
+                .None => finish_opt_u64(h, target, .None)
+            }
+        }
+        .MediaExtra(va) => {
+            let st = match take_lazy(h.ext.media_extra) {
+                .Ready(s) => move s
+                .Init => win32_media_extra.MediaExtraState.new()
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-media-extra" })
+            }
+            let args = win32_media_extra.Win64Args.from_regs(rcx, rdx, r8, r9, rsp)
+            let res = win32_media_extra.dispatch_va(mut st, va, args)
+            put_lazy(h.ext.media_extra, move st)
+            finish_opt_u64(h, target, res)
+        }
+        .Input(va) => {
+            let st = match take_lazy(h.ext.input) {
+                .Ready(s) => move s
+                .Init => win32_input.InputState.new()
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-input" })
+            }
+            let args = win32_input.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+            let res = win32_input.dispatch_token(mut st, va, args)
+            put_lazy(h.ext.input, move st)
+            finish_opt_u64(h, target, res)
+        }
+        .DInput(va) => {
+            let st = match take_lazy(h.ext.dinput) {
+                .Ready(s) => move s
+                .Init => win32_dinput.DInputState.new()
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-dinput" })
+            }
+            let res = provide { RunnerDInputCallback(share_runner_handle(h)) } {
+                win32_dinput.dispatch_va(mut st, va, rcx, rdx, r8, r9, rsp)
+            }
+            put_lazy(h.ext.dinput, move st)
+            finish_opt_u64(h, target, res)
+        }
+        .XAudio2(va) => {
+            let st = match take_lazy(h.ext.xaudio2) {
+                .Ready(s) => move s
+                .Init => win32_xaudio2.XAudio2State.new()
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-xaudio2" })
+            }
+            let args = win32_xaudio2.Win64Args {
+                rcx, rdx, r8, r9, rsp
+                xmm0: low_u32_bits(x0)
+                xmm1: low_u32_bits(x1)
+                xmm2: low_u32_bits(x2)
+                xmm3: low_u32_bits(x3)
+            }
+            let res = provide { win32_xaudio2.XAudio2VoiceCallback.Noop } {
+                win32_xaudio2.dispatch_va(mut st, va, args)
+            }
+            put_lazy(h.ext.xaudio2, move st)
+            finish_opt_u64(h, target, res)
+        }
+        .DSound(va) => {
+            let st = match take_lazy(h.ext.dsound) {
+                .Ready(s) => move s
+                .Init => {
+                    let .Ok(s) = try win32_dsound.DSoundAlState.new() else {
+                        release_lazy_uninit(h.ext.dsound)
+                        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "dsound init failed" })
+                    }
+                    move s
+                }
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-dsound" })
+            }
+            let args = win32_dsound.Win64Args {
+                rcx, rdx, r8, r9, rsp
+                xmm0_bits: low_u32_bits(x0)
+                xmm1_bits: low_u32_bits(x1)
+                xmm2_bits: low_u32_bits(x2)
+                xmm3_bits: low_u32_bits(x3)
+            }
+            let out = win32_dsound.dispatch_dsound_al_token(mut st, va, args)
+            put_lazy(h.ext.dsound, move st)
+            match out {
+                .Return(v) => .Continue { rax: v.to_u64() }
+                .Return64(v) => .Continue { rax: v }
+                .ReturnF32(f) => {
+                    cpu.xmm_set(0u8, std.f32.to_bits(f).to_u64(), 0u64)
+                    .Continue { rax: 0u64 }
+                }
+                .Unimplemented => finish_opt_u64(h, target, .None)
+            }
+        }
+        .Audio(va) => {
+            let st = match take_lazy(h.ext.audio) {
+                .Ready(s) => move s
+                .Init => win32_audio.AudioState.new_headless()
+                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-audio" })
+            }
+            let a: [u64; 6] = [
+                rcx,
+                rdx,
+                r8,
+                r9,
+                x86_exec.read_win64_arg(cpu, 4u64) ?? 0u64,
+                x86_exec.read_win64_arg(cpu, 5u64) ?? 0u64,
+            ]
+            let res = win32_audio.dispatch_by_id(mut st, va, a)
+            put_lazy(h.ext.audio, move st)
+            finish_opt_u64(h, target, res)
+        }
+        _ => finish_opt_u64(h, target, .None)
+    }
+}

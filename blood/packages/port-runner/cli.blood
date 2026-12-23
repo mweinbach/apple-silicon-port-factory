@@ -5,7 +5,7 @@ namespace port_runner
 /// Executable display name reported by `--version` and usage output.
 pub const RUNNER_NAME: str = "port-runner"
 /// Executable version string reported by `--version`.
-pub const RUNNER_VERSION: str = "0.1.0 (blood-m1)"
+pub const RUNNER_VERSION: str = "0.2.0 (blood)"
 
 /// Parsed command-line options for a single `port-runner` invocation.
 @derive(Eq, Show)
@@ -22,6 +22,7 @@ pub struct RunnerConfig {
     pub max_steps: Option<u64> = .None
     pub timeout_secs: Option<u64> = .None
     pub fail_on_unimpl_op: Option<bool> = .None
+    pub jit: Option<bool> = .None
     pub verbose: bool = false
     pub guest_args: Vec<str> = []
 }
@@ -78,6 +79,8 @@ pub fn format_help() -> str {
           --timeout-secs <n>      Wall-clock timeout in whole seconds (positive)
           --fail-on-unimpl-op     Abort on the first unsupported x86-64 opcode (default)
           --no-fail-on-unimpl-op  Record unsupported opcodes before stopping
+          --jit                   Enable baseline ARM64 block JIT with interp fallback
+          --no-jit                Force interpreter-only execution (default)
           -v, --verbose           Print verbose loader and dispatch diagnostics to stderr
           -h, --help              Print this help text and exit
           -V, --version           Print version information and exit
@@ -88,6 +91,7 @@ pub fn format_help() -> str {
           PORT_GAME_DIR                   Default game root directory
           PORT_MOUNTS                     Semicolon/comma-separated <win>=<host> mounts
           PORT_HEADLESS                   Headless mode flag (always headless in M1)
+          PORT_JIT                        1/true to enable baseline ARM64 block JIT
           PORT_FAIL_ON_UNIMPL_OP          1/true to fail on unsupported opcodes
           PORT_REPORT_JSON                Default JSON summary output path
           PORT_BUILTIN_OVERRIDES          Optional DLL routing override list
@@ -190,6 +194,14 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliError } {
             }
             "--no-fail-on-unimpl-op" => {
                 cfg.fail_on_unimpl_op = .Some(false)
+                i += 1u64
+            }
+            "--jit" => {
+                cfg.jit = .Some(true)
+                i += 1u64
+            }
+            "--no-jit" => {
+                cfg.jit = .Some(false)
                 i += 1u64
             }
             "-v" | "--verbose" => {

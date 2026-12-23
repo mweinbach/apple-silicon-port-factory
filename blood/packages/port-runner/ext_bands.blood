@@ -1,0 +1,798 @@
+/// Extended dispatch band registration, resolution, labeling, `ImageMapper`
+/// export-directory synthesis, and VA enumeration for the 25 non-GPU Win32
+/// packages wired alongside the core 8 `0xFFFF_57..` bands.
+///
+/// Every extended package retains its own verified disjoint `DISPATCH_BASE`
+/// inside `[0xFFFF_4155_4400_0000, 0xFFFF_5849_4E00_0000]` (with unique top 40
+/// bits, >= 16 MiB apart, and strictly disjoint from `0xFFFF_5700..0xFFFF_5707`
+/// and `TRAP_HANDLER_VA = 0xFFFF_57FF_0000_0000`). Keeping each package's native
+/// `DISPATCH_BASE` preserves internal COM vtable dispatch tokens (`shell-misc`,
+/// `msvcp` PMR, `crypt-extra` SSPI, `system-misc`, `d2d`, `mf`, `d3dcompiler`,
+/// `d3dx`, `gpu-vendor`, `dinput`, `xaudio2`, `dsound`) without rebasing.
+namespace port_runner
+
+priv const EXT_BAND_MASK: u64 = 0xFFFF_FFFF_FF00_0000u64
+
+priv fn in_aligned_range(va: u64, lo: u64, hi: u64, stride: u64) -> bool {
+    va >= lo && va < hi && ((va - lo) % stride) == 0u64
+}
+
+priv fn push_aligned_range(mut out: Vec<u64>, lo: u64, hi: u64, stride: u64) {
+    if hi <= lo || stride == 0u64 {
+        return
+    }
+    let cur = lo
+    while cur < hi {
+        out.push(cur)
+        cur += stride
+    }
+}
+
+priv fn push_band_slots(mut out: Vec<u64>, base: u64, count: u64, stride: u64) {
+    for i in 0u64..count {
+        out.push(base + i * stride)
+    }
+}
+
+priv fn d3dcompiler_com_end() -> u64 {
+    win32_d3dcompiler.DISPATCH_BASE
+        + win32_d3dcompiler.COM_DISPATCH_END_INDEX * win32_d3dcompiler.DISPATCH_STRIDE
+}
+
+priv fn d3dcompiler_com_base() -> u64 {
+    win32_d3dcompiler.DISPATCH_BASE
+        + win32_d3dcompiler.COM_BLOB_BASE_INDEX * win32_d3dcompiler.DISPATCH_STRIDE
+}
+
+priv fn d3dx_com_base() -> u64 {
+    win32_d3dx.DISPATCH_BASE + win32_d3dx.COM_BUFFER_BASE_INDEX * win32_d3dx.DISPATCH_STRIDE
+}
+
+priv fn msvcp_pmr_end() -> u64 {
+    win32_msvcp.PMR_VTABLE_BASE
+        + win32_msvcp.PMR_VT_COUNT.to_u64() * win32_msvcp.PMR_VTABLE_STRIDE
+}
+
+priv fn input_dispatch_end() -> u64 {
+    win32_input.DISPATCH_BASE + win32_input.TOTAL_EXPORT_COUNT * win32_input.DISPATCH_STRIDE
+}
+
+priv fn resolve_ext_dispatch_va(va: u64) -> Option<DispatchTarget> {
+    let hi = va & EXT_BAND_MASK
+    let s = BAND_STRIDE
+    match hi {
+        0xFFFF_4155_4400_0000u64 => {
+            if in_aligned_range(va, win32_audio.DISPATCH_BASE, win32_audio.DISPATCH_END, s) {
+                return .Some(.Audio(va))
+            }
+        }
+        0xFFFF_4243_5200_0000u64 => {
+            if in_aligned_range(va, win32_bcrypt.DISPATCH_BASE, win32_bcrypt.DISPATCH_END, s) {
+                return .Some(.Bcrypt(va))
+            }
+        }
+        0xFFFF_4249_4B00_0000u64 => {
+            if in_aligned_range(va, win32_bink2.DISPATCH_BASE, win32_bink2.DISPATCH_END, s) {
+                return .Some(.Bink2(va))
+            }
+        }
+        0xFFFF_4333_3200_0000u64 => {
+            if in_aligned_range(va, win32_crypt32.DISPATCH_BASE, win32_crypt32.DISPATCH_END, s) {
+                return .Some(.Crypt32(va))
+            }
+        }
+        0xFFFF_4341_4200_0000u64 => {
+            if in_aligned_range(va, win32_cabinet.DISPATCH_BASE, win32_cabinet.DISPATCH_END, s) {
+                return .Some(.Cabinet(va))
+            }
+        }
+        0xFFFF_4352_5800_0000u64 => {
+            if win32_crypt_extra.is_dispatch_va(va) {
+                return .Some(.CryptExtra(va))
+            }
+        }
+        0xFFFF_4432_4400_0000u64 => {
+            if in_aligned_range(va, win32_d2d.DISPATCH_BASE, win32_d2d.DISPATCH_END, s) {
+                return .Some(.D2d(va))
+            }
+        }
+        0xFFFF_4433_4300_0000u64 => {
+            if in_aligned_range(va, win32_d3dcompiler.DISPATCH_BASE, win32_d3dcompiler.EXPORT_DISPATCH_END, s)
+                || in_aligned_range(va, d3dcompiler_com_base(), d3dcompiler_com_end(), s)
+            {
+                return .Some(.D3dCompiler(va))
+            }
+        }
+        0xFFFF_4433_5800_0000u64 => {
+            if in_aligned_range(va, win32_d3dx.DISPATCH_BASE, win32_d3dx.EXPORT_DISPATCH_END, s)
+                || in_aligned_range(va, d3dx_com_base(), win32_d3dx.DISPATCH_END, s)
+            {
+                return .Some(.D3dx(va))
+            }
+        }
+        0xFFFF_4442_4700_0000u64 => {
+            if in_aligned_range(va, win32_dbghelp_imm.DISPATCH_BASE, win32_dbghelp_imm.DISPATCH_END, s) {
+                return .Some(.DbghelpImm(va))
+            }
+        }
+        0xFFFF_4449_3800_0000u64 => {
+            if in_aligned_range(va, win32_dinput.DISPATCH_BASE, win32_dinput.DISPATCH_BASE + win32_dinput.DINPUT8_EXPORT_COUNT * s, s)
+                || in_aligned_range(va, win32_dinput.VTBL_DI8A_BASE, win32_dinput.VTBL_DI8A_BASE + win32_dinput.IDIRECTINPUT8_VTABLE_SLOTS.to_u64() * s, s)
+                || in_aligned_range(va, win32_dinput.VTBL_DI8W_BASE, win32_dinput.VTBL_DI8W_BASE + win32_dinput.IDIRECTINPUT8_VTABLE_SLOTS.to_u64() * s, s)
+                || in_aligned_range(va, win32_dinput.VTBL_DEV8A_BASE, win32_dinput.VTBL_DEV8A_BASE + win32_dinput.IDIRECTINPUTDEVICE8_VTABLE_SLOTS.to_u64() * s, s)
+                || in_aligned_range(va, win32_dinput.VTBL_DEV8W_BASE, win32_dinput.VTBL_DEV8W_BASE + win32_dinput.IDIRECTINPUTDEVICE8_VTABLE_SLOTS.to_u64() * s, s)
+            {
+                return .Some(.DInput(va))
+            }
+        }
+        0xFFFF_4453_4E00_0000u64 => {
+            if in_aligned_range(va, win32_dsound.DISPATCH_BASE, win32_dsound.DISPATCH_END, s)
+                || in_aligned_range(va, win32_dsound.COM_DSOUND8_BASE, win32_dsound.COM_DSOUND8_BASE + win32_dsound.DSOUND8_VTBL_SLOTS * s, s)
+                || in_aligned_range(va, win32_dsound.COM_DSBUFFER8_BASE, win32_dsound.COM_DSBUFFER8_BASE + win32_dsound.DSBUFFER8_VTBL_SLOTS * s, s)
+                || in_aligned_range(va, win32_dsound.COM_DS3DLISTENER_BASE, win32_dsound.COM_DS3DLISTENER_BASE + win32_dsound.DS3DLISTENER_VTBL_SLOTS * s, s)
+                || in_aligned_range(va, win32_dsound.COM_DS3DBUFFER_BASE, win32_dsound.COM_DS3DBUFFER_BASE + win32_dsound.DS3DBUFFER_VTBL_SLOTS * s, s)
+            {
+                return .Some(.DSound(va))
+            }
+        }
+        0xFFFF_4744_5000_0000u64 => {
+            if in_aligned_range(va, win32_gdiplus.DISPATCH_BASE, win32_gdiplus.DISPATCH_END, s) {
+                return .Some(.Gdiplus(va))
+            }
+        }
+        0xFFFF_4750_5600_0000u64 => {
+            if in_aligned_range(va, win32_gpu_vendor.DISPATCH_BASE, win32_gpu_vendor.DISPATCH_END, s) {
+                return .Some(.GpuVendor(va))
+            }
+        }
+        0xFFFF_4D45_5800_0000u64 => {
+            if in_aligned_range(va, win32_media_extra.DISPATCH_BASE, win32_media_extra.DISPATCH_END, s) {
+                return .Some(.MediaExtra(va))
+            }
+        }
+        0xFFFF_4D46_5000_0000u64 => {
+            if in_aligned_range(va, win32_mf.DISPATCH_BASE, win32_mf.DISPATCH_END, s) {
+                return .Some(.Mf(va))
+            }
+        }
+        0xFFFF_4D53_4900_0000u64 => {
+            if in_aligned_range(va, win32_msi.DISPATCH_BASE, win32_msi.DISPATCH_END, s) {
+                return .Some(.Msi(va))
+            }
+        }
+        0xFFFF_4D53_5600_0000u64 => {
+            if in_aligned_range(va, win32_msvcp.DISPATCH_BASE, win32_msvcp.DISPATCH_END, s)
+                || in_aligned_range(va, win32_msvcp.PMR_VTABLE_BASE, msvcp_pmr_end(), s)
+            {
+                return .Some(.Msvcp(va))
+            }
+        }
+        0xFFFF_4E45_5400_0000u64 => {
+            if in_aligned_range(va, win32_net.DISPATCH_BASE, win32_net.DISPATCH_END, s) {
+                return .Some(.Net(va))
+            }
+        }
+        0xFFFF_5345_5400_0000u64 => {
+            if in_aligned_range(va, win32_setupapi.DISPATCH_BASE, win32_setupapi.DISPATCH_END, s) {
+                return .Some(.SetupApi(va))
+            }
+        }
+        0xFFFF_5348_4D00_0000u64 => {
+            if in_aligned_range(va, win32_shell_misc.DISPATCH_BASE, win32_shell_misc.DISPATCH_END, s)
+                || in_aligned_range(va, win32_shell_misc.DISPATCH_COM_BASE, win32_shell_misc.DISPATCH_COM_END, s)
+            {
+                return .Some(.ShellMisc(va))
+            }
+        }
+        0xFFFF_5359_4D00_0000u64 => {
+            if in_aligned_range(va, win32_system_misc.DISPATCH_BASE, win32_system_misc.EXPORT_DISPATCH_END, s)
+                || in_aligned_range(va, win32_system_misc.VTBL_IPROPERTYSTORE_BASE, win32_system_misc.VTBL_IPROPERTYSTORE_BASE + win32_system_misc.IPROPERTYSTORE_VTABLE_SLOTS.to_u64() * s, s)
+                || in_aligned_range(va, win32_system_misc.VTBL_IMONIKER_BASE, win32_system_misc.VTBL_IMONIKER_BASE + win32_system_misc.IMONIKER_VTABLE_SLOTS.to_u64() * s, s)
+            {
+                return .Some(.SystemMisc(va))
+            }
+        }
+        0xFFFF_5643_4D00_0000u64 => {
+            if in_aligned_range(va, win32_vcomp.DISPATCH_BASE, win32_vcomp.DISPATCH_END, s) {
+                return .Some(.Vcomp(va))
+            }
+        }
+        0xFFFF_5841_3200_0000u64 => {
+            if in_aligned_range(va, win32_xaudio2.DISPATCH_BASE, win32_xaudio2.DISPATCH_BASE + win32_xaudio2.XAUDIO2_ALL_EXPORT_SLOTS * s, s)
+                || in_aligned_range(va, win32_xaudio2.IXAUDIO2_VTBL_DISPATCH_BASE, win32_xaudio2.IXAUDIO2_VTBL_DISPATCH_BASE + win32_xaudio2.IXAUDIO2_VTBL_SLOTS * s, s)
+                || in_aligned_range(va, win32_xaudio2.SOURCE_VOICE_VTBL_DISPATCH_BASE, win32_xaudio2.SOURCE_VOICE_VTBL_DISPATCH_BASE + win32_xaudio2.IXAUDIO2_SOURCE_VOICE_VTBL_SLOTS * s, s)
+                || in_aligned_range(va, win32_xaudio2.SUBMIX_VOICE_VTBL_DISPATCH_BASE, win32_xaudio2.SUBMIX_VOICE_VTBL_DISPATCH_BASE + win32_xaudio2.IXAUDIO2_SUBMIX_VOICE_VTBL_SLOTS * s, s)
+                || in_aligned_range(va, win32_xaudio2.MASTERING_VOICE_VTBL_DISPATCH_BASE, win32_xaudio2.DISPATCH_END, s)
+            {
+                return .Some(.XAudio2(va))
+            }
+        }
+        0xFFFF_5849_4E00_0000u64 => {
+            if in_aligned_range(va, win32_input.DISPATCH_BASE, input_dispatch_end(), s) {
+                return .Some(.Input(va))
+            }
+        }
+        _ => {}
+    }
+    .None
+}
+
+priv fn fmt_pkg_va(pkg: str, va: u64) -> str {
+    "$pkg!${win32_abi_core.format_hex_u64(va)}"
+}
+
+priv fn ext_dispatch_target_label(target: DispatchTarget) -> str {
+    match target {
+        .ShellMisc(va) => {
+            if win32_shell_misc.export_id_from_va(win32_shell_misc.DISPATCH_BASE, win32_shell_misc.DISPATCH_STRIDE, va) is .Some(id) {
+                let dll = win32_shell_misc.dll_for_export_id(id) ?? "comctl32.dll"
+                return "$dll!${win32_shell_misc.EXPORT_NAMES[id.to_u64()]}"
+            }
+            fmt_pkg_va("shell_misc.com", va)
+        }
+        .Msi(va) => {
+            if win32_msi.Export.from_id(va) is .Some(e) {
+                return "msi.dll!${e.name()}"
+            }
+            fmt_pkg_va("msi.dll", va)
+        }
+        .Bcrypt(va) => {
+            if win32_bcrypt.BcryptExport.from_id(va) is .Some(e) {
+                return "${e.dll()}!${e.name()}"
+            }
+            fmt_pkg_va("bcrypt.dll", va)
+        }
+        .Vcomp(va) => {
+            let name = win32_vcomp.export_name_by_id(va) ?? win32_abi_core.format_hex_u64(va)
+            "vcomp140.dll!$name"
+        }
+        .Msvcp(va) => {
+            if win32_msvcp.export_id_from_token(va) is .Some(id) {
+                let spec = win32_msvcp.MSVCP_EXPORTS[id.to_u64()]
+                return "${msvcp_dll_name(spec.dll_id)}!${spec.name}"
+            }
+            fmt_pkg_va("msvcp140.pmr", va)
+        }
+        .Crypt32(va) => {
+            if band_slot(va, win32_crypt32.DISPATCH_BASE, win32_crypt32.TOTAL_EXPORT_COUNT) is .Some(i) {
+                if win32_crypt32.Export.from_index(i) is .Some(e) {
+                    return "crypt32!${std.text.show(e)}"
+                }
+            }
+            fmt_pkg_va("crypt32.dll", va)
+        }
+        .CryptExtra(va) => fmt_pkg_va("crypt_extra", va)
+        .Cabinet(va) => {
+            if band_slot(va, win32_cabinet.DISPATCH_BASE, win32_cabinet.EXPORT_COUNT) is .Some(i) {
+                return "cabinet!${win32_cabinet.ALL_EXPORT_NAMES[i]}"
+            }
+            fmt_pkg_va("cabinet.dll", va)
+        }
+        .Net(va) => {
+            if band_slot(va, win32_net.DISPATCH_BASE, win32_net.NET_EXPORT_COUNT) is .Some(i) {
+                return "net!${win32_net.NET_EXPORT_NAMES[i]}"
+            }
+            fmt_pkg_va("winhttp.dll", va)
+        }
+        .DbghelpImm(va) => {
+            if band_slot(va, win32_dbghelp_imm.DISPATCH_BASE, win32_dbghelp_imm.TOTAL_EXPORT_COUNT) is .Some(i) {
+                let dll = win32_dbghelp_imm.dll_for_export_index(i) ?? "dbghelp.dll"
+                return "$dll!${win32_dbghelp_imm.EXPORT_NAMES[i]}"
+            }
+            fmt_pkg_va("dbghelp.dll", va)
+        }
+        .SetupApi(va) => {
+            if band_slot(va, win32_setupapi.DISPATCH_BASE, win32_setupapi.SETUPAPI_EXPORT_COUNT) is .Some(i) {
+                return "setupapi.dll!${win32_setupapi.SETUPAPI_EXPORT_NAMES[i]}"
+            }
+            fmt_pkg_va("setupapi.dll", va)
+        }
+        .SystemMisc(va) => {
+            if band_slot(va, win32_system_misc.DISPATCH_BASE, win32_system_misc.EXPORT_COUNT) is .Some(i) {
+                let dll = win32_system_misc.dll_name_for_index(i) ?? "system_misc"
+                return "$dll!${win32_system_misc.EXPORT_NAMES[i]}"
+            }
+            fmt_pkg_va("system_misc.com", va)
+        }
+        .D2d(va) => fmt_pkg_va("d2d1", va)
+        .Mf(va) => fmt_pkg_va("mfplat", va)
+        .D3dCompiler(va) => {
+            if band_slot(va, win32_d3dcompiler.DISPATCH_BASE, win32_d3dcompiler.D3DCOMPILER_EXPORT_COUNT) is .Some(i) {
+                return "d3dcompiler_47.dll!${win32_d3dcompiler.D3DCOMPILER_EXPORT_NAMES[i]}"
+            }
+            fmt_pkg_va("d3dcompiler_47.com", va)
+        }
+        .Bink2(va) => {
+            if band_slot(va, win32_bink2.DISPATCH_BASE, win32_bink2.EXPORT_COUNT) is .Some(i) {
+                return "bink2w64.dll!${win32_bink2.EXPORT_NAMES[i]}"
+            }
+            fmt_pkg_va("bink2w64.dll", va)
+        }
+        .D3dx(va) => {
+            if band_slot(va, win32_d3dx.DISPATCH_BASE, win32_d3dx.EXPORT_COUNT) is .Some(i) {
+                return "d3dx!${win32_d3dx.EXPORT_NAMES[i]}"
+            }
+            fmt_pkg_va("d3dx.com", va)
+        }
+        .GpuVendor(va) => fmt_pkg_va("gpu_vendor", va)
+        .Gdiplus(va) => fmt_pkg_va("gdiplus", va)
+        .MediaExtra(va) => {
+            if band_slot(va, win32_media_extra.DISPATCH_BASE, win32_media_extra.EXPORT_COUNT) is .Some(i) {
+                let dll = win32_media_extra.dll_name_for_index(i) ?? "media_extra"
+                return "$dll!${win32_media_extra.EXPORT_NAMES[i]}"
+            }
+            fmt_pkg_va("media_extra", va)
+        }
+        .Input(va) => {
+            if band_slot(va, win32_input.DISPATCH_BASE, win32_input.TOTAL_EXPORT_COUNT) is .Some(i) {
+                if i < win32_input.XINPUT_EXPORT_COUNT {
+                    return "xinput1_4.dll!${win32_input.XINPUT_EXPORT_NAMES[i]}"
+                }
+                return "hid.dll!${win32_input.HID_EXPORT_NAMES[i - win32_input.XINPUT_EXPORT_COUNT]}"
+            }
+            fmt_pkg_va("input", va)
+        }
+        .DInput(va) => fmt_pkg_va("dinput8.dll", va)
+        .XAudio2(va) => fmt_pkg_va("xaudio2", va)
+        .DSound(va) => {
+            if band_slot(va, win32_dsound.DISPATCH_BASE, win32_dsound.UNIQUE_EXPORT_COUNT) is .Some(i) {
+                return "dsound!${win32_dsound.EXPORT_NAMES[i]}"
+            }
+            fmt_pkg_va("dsound.com", va)
+        }
+        .Audio(va) => {
+            if win32_audio.Export.from_id(va) is .Some(e) {
+                return "${e.dll()}!${e.name()}"
+            }
+            fmt_pkg_va("mmdevapi.dll", va)
+        }
+        _ => "<unknown>"
+    }
+}
+
+priv fn msvcp_dll_name(dll_id: u8) -> str {
+    match dll_id {
+        win32_msvcp.DLL_ID_MSVCP140 => win32_msvcp.MSVCP140_DLL
+        win32_msvcp.DLL_ID_MSVCP140_1 => win32_msvcp.MSVCP140_1_DLL
+        win32_msvcp.DLL_ID_MSVCP140_2 => win32_msvcp.MSVCP140_2_DLL
+        win32_msvcp.DLL_ID_MSVCP140_ATOMIC_WAIT => win32_msvcp.MSVCP140_ATOMIC_WAIT_DLL
+        _ => win32_msvcp.CONCRT140_DLL
+    }
+}
+
+priv fn dsound_ordinal_for(id: u64) -> Option<u16> {
+    match id {
+        0u64 => .Some(1u16)
+        1u64 => .Some(11u16)
+        2u64 => .Some(2u16)
+        3u64 => .Some(3u16)
+        4u64 => .Some(6u16)
+        5u64 => .Some(12u16)
+        6u64 => .Some(7u16)
+        7u64 => .Some(8u16)
+        8u64 => .Some(9u16)
+        9u64 => .Some(2u16)
+        10u64 => .Some(1u16)
+        _ => .None
+    }
+}
+
+/// Register all 25 extended non-GPU Win32 packages into `reg` at their native
+/// disjoint `DISPATCH_BASE` bands. Must be called AFTER `win32_com_shell` so
+/// the full 21-export `win32_bcrypt` overwrites `bcrypt.dll` / `bcryptprimitives.dll`.
+priv fn register_ext_builtin_bands(
+    mut reg: win32_abi_core.DllRegistry,
+    byte_reverse_table_va: u64,
+) fails { BandRegisterError } {
+    // 9. win32-bcrypt (MUST run after win32-com-shell to overwrite bcrypt/bcryptprimitives)
+    let _ = win32_bcrypt.register_exports(mut reg)
+    // 10. win32-shell-misc
+    if !win32_shell_misc.register_exports(mut reg) {
+        fail BandRegisterError { message: "failed to register win32-shell-misc exports" }
+    }
+    // 11. win32-msi
+    win32_msi.register_exports(mut reg)
+    // 12. win32-vcomp (vcomp140 + vcomp100/110/120 aliases)
+    win32_vcomp.register_exports(mut reg)
+    // 13. win32-msvcp (msvcp140/1/2/atomic_wait + concrt140 + _Byte_reverse_table DataPtr)
+    try {
+        let _ = win32_msvcp.register_exports_at(
+            mut reg,
+            win32_msvcp.DISPATCH_BASE,
+            win32_msvcp.DISPATCH_STRIDE,
+            byte_reverse_table_va,
+        )?
+    } catch {
+        e => fail BandRegisterError { message: "failed to register win32-msvcp: $e" }
+    }
+    // 14. win32-crypt32 (crypt32 + wintrust + secur32 + sspicli forwards)
+    win32_crypt32.register_exports(mut reg)
+    // 15. win32-crypt-extra (cryptsp/dpapi/msasn1/schannel/cryptnet/credui + advapi32 forwards)
+    win32_crypt_extra.register_exports(mut reg)
+    win32_crypt_extra.register_advapi32_crypt_forwards(mut reg)
+    // 16. win32-cabinet (cabinet + lz32 + 5 ntdll Rtl*Compress* exports)
+    win32_cabinet.register_all_exports(mut reg)
+    // 17. win32-net (winhttp + wininet + dnsapi)
+    win32_net.register_exports(mut reg)
+    // 18. win32-dbghelp-imm (dbghelp + imm32 + powrprof + wtsapi32)
+    let _ = win32_dbghelp_imm.register_exports(mut reg)
+    // 19. win32-setupapi (setupapi + cfgmgr32)
+    win32_setupapi.register_exports(mut reg)
+    // 20. win32-system-misc (netapi32/mpr/winspool/msimg32/comdlg32/propsys/urlmon)
+    win32_system_misc.register_exports(mut reg)
+    // 21. win32-d2d (d2d1 + dwrite + windowscodecs)
+    win32_d2d.register_exports(mut reg)
+    // 22. win32-mf (mfplat + mfreadwrite + mf)
+    win32_mf.register_exports(mut reg)
+    // 23. win32-d3dcompiler (d3dcompiler_47)
+    win32_d3dcompiler.register_exports(mut reg)
+    // 24. win32-bink2 (bink2w64)
+    win32_bink2.register_exports(mut reg)
+    // 25. win32-d3dx (d3dx9_43 + d3dx10_43 + d3dx11_43)
+    win32_d3dx.register_exports(mut reg)
+    // 26. win32-gpu-vendor (dstorage/directml/amd_ags/libxess/nvngx_dlss/nrd/nri)
+    win32_gpu_vendor.register_exports(mut reg)
+    // 27. win32-gdiplus (gdiplus + dcomp + dxva2 + ddraw)
+    win32_gdiplus.register_exports(mut reg)
+    // 28. win32-media-extra (normaliz/msacm32/usp10/wintypes/xapofx1_5/gameinput/xmllite/msxml6/riched20/mscoree)
+    win32_media_extra.register_exports(mut reg)
+    // 29. win32-input (xinput1_4/1_3/1_2/1_1/9_1_0/uap + hid)
+    if !win32_input.register_exports(mut reg) {
+        fail BandRegisterError { message: "failed to register win32-input exports" }
+    }
+    // 30. win32-dinput (dinput8)
+    win32_dinput.register_exports(mut reg)
+    // 31. win32-xaudio2 (xaudio2_9redist/9/8)
+    win32_xaudio2.register_exports(mut reg)
+    // 32. win32-dsound (dsound + x3daudio1_7 + openal32 + soft_oal)
+    win32_dsound.register_exports(mut reg)
+    // 33. win32-audio (mmdevapi + avrt)
+    win32_audio.register_exports(mut reg)
+}
+
+priv fn append_named_slice(
+    mut lists: Map<str, Vec<port_builtin_pe.ImageExport>>,
+    dll: str,
+    names: [str],
+    base: u64,
+    start_idx: u64,
+    stride: u64,
+) -> u64 {
+    let idx = start_idx
+    for name in names {
+        append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code(name, base + idx * stride))
+        idx += 1u64
+    }
+    idx
+}
+
+priv fn append_xinput_name(
+    mut lists: Map<str, Vec<port_builtin_pe.ImageExport>>,
+    dll: str,
+    exp_id: u32,
+) {
+    let i = exp_id.to_u64()
+    let va = win32_input.DISPATCH_BASE + i * win32_input.DISPATCH_STRIDE
+    append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code(win32_input.XINPUT_EXPORT_NAMES[i], va))
+}
+
+priv fn append_ext_mapper_exports(
+    mut lists: Map<str, Vec<port_builtin_pe.ImageExport>>,
+    byte_reverse_table_va: u64,
+) {
+    let s = BAND_STRIDE
+
+    // 9. win32-bcrypt
+    for exp in win32_bcrypt.all_exports() {
+        append_builtin_export(mut lists, exp.dll(), port_builtin_pe.ImageExport.code(exp.name(), exp.id()))
+        if exp is .SystemFunction036 {
+            append_builtin_export(mut lists, "advapi32.dll", port_builtin_pe.ImageExport.code(exp.name(), exp.id()))
+        }
+    }
+
+    // 10. win32-shell-misc (preserves fixed ordinals & ordinal-only exports)
+    for i in 0u64..win32_shell_misc.TOTAL_EXPORT_COUNT {
+        let id = i.to_u32()
+        let .Some(dll) = win32_shell_misc.dll_for_export_id(id) else { continue }
+        let va = win32_shell_misc.DISPATCH_BASE + i * s
+        let ord_only = win32_shell_misc.is_ordinal_only_export(id)
+        let ord_opt = win32_shell_misc.ordinal_for_export_id(id)
+        match ord_opt {
+            .Some(ord) => {
+                if ord_only {
+                    append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.ordinal_code(ord, va))
+                } else {
+                    append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code_with_ordinals(.Some(win32_shell_misc.EXPORT_NAMES[i]), [ord], va))
+                }
+            }
+            .None => {
+                if !ord_only {
+                    append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code(win32_shell_misc.EXPORT_NAMES[i], va))
+                }
+            }
+        }
+    }
+
+    // 11. win32-msi (51 named exports, 14 with fixed ordinals)
+    for i in 0u64..win32_msi.MSI_EXPORT_COUNT {
+        let .Some(exp) = win32_msi.Export.from_index(i) else { continue }
+        let va = win32_msi.DISPATCH_BASE + i * s
+        match exp.ordinal() {
+            .Some(ord) => append_builtin_export(mut lists, "msi.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some(exp.name()), [ord], va))
+            .None => append_builtin_export(mut lists, "msi.dll", port_builtin_pe.ImageExport.code(exp.name(), va))
+        }
+    }
+
+    // 12. win32-vcomp (vcomp140.dll; vcomp100/110/120 canonicalize to vcomp140.dll)
+    let _ = append_named_slice(mut lists, "vcomp140.dll", win32_vcomp.VCOMP_EXPORT_NAMES, win32_vcomp.DISPATCH_BASE, 0u64, s)
+
+    // 13. win32-msvcp
+    for i in 0u64..win32_msvcp.MSVCP_FN_EXPORT_COUNT {
+        let spec = win32_msvcp.MSVCP_EXPORTS[i]
+        let dll = msvcp_dll_name(spec.dll_id)
+        append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code(spec.name, win32_msvcp.DISPATCH_BASE + i * s))
+    }
+    if byte_reverse_table_va != 0u64 {
+        append_builtin_export(
+            mut lists,
+            win32_msvcp.CONCRT140_DLL,
+            port_builtin_pe.ImageExport.data(win32_msvcp.CONCRT_BYTE_REVERSE_TABLE_SYMBOL, byte_reverse_table_va),
+        )
+    }
+
+    // 14. win32-crypt32 (crypt32 + wintrust + secur32 + sspicli)
+    let c32_idx = append_named_slice(mut lists, "crypt32.dll", win32_crypt32.CRYPT32_EXPORT_NAMES, win32_crypt32.DISPATCH_BASE, 0u64, s)
+    c32_idx = append_named_slice(mut lists, "wintrust.dll", win32_crypt32.WINTRUST_EXPORT_NAMES, win32_crypt32.DISPATCH_BASE, c32_idx, s)
+    let sec_start = c32_idx
+    let _ = append_named_slice(mut lists, "secur32.dll", win32_crypt32.SECUR32_EXPORT_NAMES, win32_crypt32.DISPATCH_BASE, sec_start, s)
+    let _ = append_named_slice(mut lists, "sspicli.dll", win32_crypt32.SECUR32_EXPORT_NAMES, win32_crypt32.DISPATCH_BASE, sec_start, s)
+
+    // 15. win32-crypt-extra (plus advapi32 Crypt* mirror entries)
+    for i in 0u64..win32_crypt_extra.TOTAL_EXPORT_COUNT {
+        let .Some(dll) = win32_crypt_extra.dll_name_for_index(i) else { continue }
+        let name = win32_crypt_extra.EXPORT_NAMES[i]
+        let va = win32_crypt_extra.DISPATCH_BASE + i * s
+        append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code(name, va))
+        if i < win32_crypt_extra.CRYPTSP_EXPORT_COUNT {
+            append_builtin_export(mut lists, "advapi32.dll", port_builtin_pe.ImageExport.code(name, va))
+        }
+    }
+
+    // 16. win32-cabinet (cabinet + lz32 [merges into kernel32] + 5 ntdll compression)
+    let _ = append_named_slice(mut lists, "cabinet.dll", win32_cabinet.CABINET_EXPORT_NAMES, win32_cabinet.DISPATCH_BASE, 0u64, s)
+    let _ = append_named_slice(mut lists, "lz32.dll", win32_cabinet.LZ32_EXPORT_NAMES, win32_cabinet.DISPATCH_BASE, win32_cabinet.LZ32_FIRST_INDEX, s)
+    let _ = append_named_slice(mut lists, "ntdll.dll", win32_cabinet.NTDLL_COMPRESSION_EXPORT_NAMES, win32_cabinet.DISPATCH_BASE, win32_cabinet.NTDLL_COMPRESSION_FIRST_INDEX, s)
+
+    // 17. win32-net
+    for i in 0u64..win32_net.NET_EXPORT_COUNT {
+        let .Some(exp) = win32_net.Export.from_index(i) else { continue }
+        append_builtin_export(mut lists, exp.dll(), port_builtin_pe.ImageExport.code(exp.name(), win32_net.DISPATCH_BASE + i * s))
+    }
+
+    // 18. win32-dbghelp-imm
+    for i in 0u64..win32_dbghelp_imm.TOTAL_EXPORT_COUNT {
+        let .Some(dll) = win32_dbghelp_imm.dll_for_export_index(i) else { continue }
+        append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code(win32_dbghelp_imm.EXPORT_NAMES[i], win32_dbghelp_imm.DISPATCH_BASE + i * s))
+    }
+
+    // 19. win32-setupapi (setupapi + cfgmgr32)
+    let _ = append_named_slice(mut lists, "setupapi.dll", win32_setupapi.SETUPAPI_EXPORT_NAMES, win32_setupapi.DISPATCH_BASE, 0u64, s)
+    let _ = append_named_slice(mut lists, "cfgmgr32.dll", win32_setupapi.CFGMGR32_EXPORT_NAMES, win32_setupapi.DISPATCH_BASE, win32_setupapi.CFGMGR32_FIRST_INDEX, s)
+
+    // 20. win32-system-misc
+    for i in 0u64..win32_system_misc.EXPORT_COUNT {
+        let .Some(dll) = win32_system_misc.dll_name_for_index(i) else { continue }
+        append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code(win32_system_misc.EXPORT_NAMES[i], win32_system_misc.DISPATCH_BASE + i * s))
+    }
+
+    // 21. win32-d2d
+    let d2d_idx = append_named_slice(mut lists, "d2d1.dll", win32_d2d.D2D1_EXPORT_NAMES, win32_d2d.DISPATCH_BASE, 0u64, s)
+    d2d_idx = append_named_slice(mut lists, "dwrite.dll", win32_d2d.DWRITE_EXPORT_NAMES, win32_d2d.DISPATCH_BASE, d2d_idx, s)
+    let _ = append_named_slice(mut lists, "windowscodecs.dll", win32_d2d.WIC_EXPORT_NAMES, win32_d2d.DISPATCH_BASE, d2d_idx, s)
+
+    // 22. win32-mf
+    let mf_idx = append_named_slice(mut lists, "mfplat.dll", win32_mf.MFPLAT_EXPORT_NAMES, win32_mf.DISPATCH_BASE, 0u64, s)
+    mf_idx = append_named_slice(mut lists, "mfreadwrite.dll", win32_mf.MFREADWRITE_EXPORT_NAMES, win32_mf.DISPATCH_BASE, mf_idx, s)
+    let _ = append_named_slice(mut lists, "mf.dll", win32_mf.MF_EXPORT_NAMES, win32_mf.DISPATCH_BASE, mf_idx, s)
+    if win32_mf.export_va("MFCreateSourceResolver") is .Some(sr_va) {
+        append_builtin_export(mut lists, "mfplat.dll", port_builtin_pe.ImageExport.code("MFCreateSourceResolver", sr_va))
+    }
+
+    // 23. win32-d3dcompiler
+    let _ = append_named_slice(mut lists, "d3dcompiler_47.dll", win32_d3dcompiler.D3DCOMPILER_EXPORT_NAMES, win32_d3dcompiler.DISPATCH_BASE, 0u64, s)
+
+    // 24. win32-bink2
+    let _ = append_named_slice(mut lists, "bink2w64.dll", win32_bink2.EXPORT_NAMES, win32_bink2.DISPATCH_BASE, 0u64, s)
+
+    // 25. win32-d3dx
+    for i in 0u64..win32_d3dx.D3DX9_EXPORT_COUNT {
+        let va = win32_d3dx.DISPATCH_BASE + i * s
+        let name = win32_d3dx.EXPORT_NAMES[i]
+        append_builtin_export(mut lists, "d3dx9_43.dll", port_builtin_pe.ImageExport.code(name, va))
+        if i < win32_d3dx.SHARED_EXPORT_COUNT {
+            append_builtin_export(mut lists, "d3dx10_43.dll", port_builtin_pe.ImageExport.code(name, va))
+        }
+    }
+    for i in win32_d3dx.D3DX9_EXPORT_COUNT..win32_d3dx.D3DX11_FIRST_INDEX {
+        append_builtin_export(mut lists, "d3dx10_43.dll", port_builtin_pe.ImageExport.code(win32_d3dx.EXPORT_NAMES[i], win32_d3dx.DISPATCH_BASE + i * s))
+    }
+    for i in win32_d3dx.D3DX11_FIRST_INDEX..win32_d3dx.EXPORT_COUNT {
+        append_builtin_export(mut lists, "d3dx11_43.dll", port_builtin_pe.ImageExport.code(win32_d3dx.EXPORT_NAMES[i], win32_d3dx.DISPATCH_BASE + i * s))
+    }
+
+    // 26. win32-gpu-vendor
+    let gv_idx = append_named_slice(mut lists, "dstorage.dll", win32_gpu_vendor.DSTORAGE_EXPORT_NAMES, win32_gpu_vendor.DISPATCH_BASE, 0u64, s)
+    gv_idx = append_named_slice(mut lists, "directml.dll", win32_gpu_vendor.DIRECTML_EXPORT_NAMES, win32_gpu_vendor.DISPATCH_BASE, gv_idx, s)
+    gv_idx = append_named_slice(mut lists, "amd_ags_x64.dll", win32_gpu_vendor.AMD_AGS_EXPORT_NAMES, win32_gpu_vendor.DISPATCH_BASE, gv_idx, s)
+    gv_idx = append_named_slice(mut lists, "libxess.dll", win32_gpu_vendor.LIBXESS_EXPORT_NAMES, win32_gpu_vendor.DISPATCH_BASE, gv_idx, s)
+    gv_idx = append_named_slice(mut lists, "libxess_dx11.dll", win32_gpu_vendor.LIBXESS_DX11_EXPORT_NAMES, win32_gpu_vendor.DISPATCH_BASE, gv_idx, s)
+    gv_idx = append_named_slice(mut lists, "nvngx_dlss.dll", win32_gpu_vendor.NVNGX_DLSS_EXPORT_NAMES, win32_gpu_vendor.DISPATCH_BASE, gv_idx, s)
+    gv_idx = append_named_slice(mut lists, "nrd.dll", win32_gpu_vendor.NRD_EXPORT_NAMES, win32_gpu_vendor.DISPATCH_BASE, gv_idx, s)
+    let _ = append_named_slice(mut lists, "nri.dll", win32_gpu_vendor.NRI_EXPORT_NAMES, win32_gpu_vendor.DISPATCH_BASE, gv_idx, s)
+
+    // 27. win32-gdiplus
+    let gp_idx = append_named_slice(mut lists, "gdiplus.dll", win32_gdiplus.GDIPLUS_EXPORT_NAMES, win32_gdiplus.DISPATCH_BASE, 0u64, s)
+    gp_idx = append_named_slice(mut lists, "dcomp.dll", win32_gdiplus.DCOMP_EXPORT_NAMES, win32_gdiplus.DISPATCH_BASE, gp_idx, s)
+    gp_idx = append_named_slice(mut lists, "dxva2.dll", win32_gdiplus.DXVA2_EXPORT_NAMES, win32_gdiplus.DISPATCH_BASE, gp_idx, s)
+    let _ = append_named_slice(mut lists, "ddraw.dll", win32_gdiplus.DDRAW_EXPORT_NAMES, win32_gdiplus.DISPATCH_BASE, gp_idx, s)
+
+    // 28. win32-media-extra
+    for i in 0u64..win32_media_extra.EXPORT_COUNT {
+        let .Some(dll) = win32_media_extra.dll_name_for_index(i) else { continue }
+        append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code(win32_media_extra.EXPORT_NAMES[i], win32_media_extra.DISPATCH_BASE + i * s))
+    }
+
+    // 29. win32-input (XInput + ordinal 100 + HID)
+    let xi_ex_va = win32_input.DISPATCH_BASE + win32_input.EXP_XINPUT_GET_STATE_EX.to_u64() * s
+    for dll in ["xinput1_4.dll", "xinputuap.dll"] {
+        append_xinput_name(mut lists, dll, win32_input.EXP_XINPUT_GET_STATE)
+        append_xinput_name(mut lists, dll, win32_input.EXP_XINPUT_SET_STATE)
+        append_xinput_name(mut lists, dll, win32_input.EXP_XINPUT_GET_CAPABILITIES)
+        append_xinput_name(mut lists, dll, win32_input.EXP_XINPUT_ENABLE)
+        append_xinput_name(mut lists, dll, win32_input.EXP_XINPUT_GET_BATTERY_INFORMATION)
+        append_xinput_name(mut lists, dll, win32_input.EXP_XINPUT_GET_KEYSTROKE)
+        append_xinput_name(mut lists, dll, win32_input.EXP_XINPUT_GET_AUDIO_DEVICE_IDS)
+        append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.ordinal_code(win32_input.XINPUT_ORDINAL_100, xi_ex_va))
+    }
+    append_xinput_name(mut lists, "xinput1_3.dll", win32_input.EXP_XINPUT_GET_STATE)
+    append_xinput_name(mut lists, "xinput1_3.dll", win32_input.EXP_XINPUT_SET_STATE)
+    append_xinput_name(mut lists, "xinput1_3.dll", win32_input.EXP_XINPUT_GET_CAPABILITIES)
+    append_xinput_name(mut lists, "xinput1_3.dll", win32_input.EXP_XINPUT_ENABLE)
+    append_xinput_name(mut lists, "xinput1_3.dll", win32_input.EXP_XINPUT_GET_DSOUND_AUDIO_DEVICE_GUIDS)
+    append_xinput_name(mut lists, "xinput1_3.dll", win32_input.EXP_XINPUT_GET_BATTERY_INFORMATION)
+    append_xinput_name(mut lists, "xinput1_3.dll", win32_input.EXP_XINPUT_GET_KEYSTROKE)
+    append_builtin_export(mut lists, "xinput1_3.dll", port_builtin_pe.ImageExport.ordinal_code(win32_input.XINPUT_ORDINAL_100, xi_ex_va))
+    for dll in ["xinput1_2.dll", "xinput1_1.dll"] {
+        append_xinput_name(mut lists, dll, win32_input.EXP_XINPUT_GET_STATE)
+        append_xinput_name(mut lists, dll, win32_input.EXP_XINPUT_SET_STATE)
+        append_xinput_name(mut lists, dll, win32_input.EXP_XINPUT_GET_CAPABILITIES)
+        append_xinput_name(mut lists, dll, win32_input.EXP_XINPUT_ENABLE)
+        append_xinput_name(mut lists, dll, win32_input.EXP_XINPUT_GET_DSOUND_AUDIO_DEVICE_GUIDS)
+    }
+    append_xinput_name(mut lists, "xinput9_1_0.dll", win32_input.EXP_XINPUT_GET_STATE)
+    append_xinput_name(mut lists, "xinput9_1_0.dll", win32_input.EXP_XINPUT_SET_STATE)
+    append_xinput_name(mut lists, "xinput9_1_0.dll", win32_input.EXP_XINPUT_GET_CAPABILITIES)
+    append_xinput_name(mut lists, "xinput9_1_0.dll", win32_input.EXP_XINPUT_GET_DSOUND_AUDIO_DEVICE_GUIDS)
+    let _ = append_named_slice(mut lists, "hid.dll", win32_input.HID_EXPORT_NAMES, win32_input.DISPATCH_BASE, win32_input.XINPUT_EXPORT_COUNT, s)
+
+    // 30. win32-dinput
+    let _ = append_named_slice(mut lists, "dinput8.dll", win32_dinput.DINPUT8_EXPORT_NAMES, win32_dinput.DISPATCH_BASE, 0u64, s)
+
+    // 31. win32-xaudio2
+    for i in 0u64..win32_xaudio2.XAUDIO2_EXPORT_COUNT {
+        let name = win32_xaudio2.XAUDIO2_EXPORT_NAMES[i]
+        let va = win32_xaudio2.DISPATCH_BASE + i * s
+        let ord = (i + 1u64).to_u16()
+        append_builtin_export(mut lists, "xaudio2_9redist.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some(name.clone()), [ord], va))
+        append_builtin_export(mut lists, "xaudio2_9.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some(name.clone()), [ord], va))
+        append_builtin_export(mut lists, "xaudio2_8.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some(name), [ord], va))
+    }
+    let xa_ver_va = win32_xaudio2.DISPATCH_BASE + win32_xaudio2.Export.XAudio2CreateWithVersionInfo.index() * s
+    for dll in ["xaudio2_9.dll", "xaudio2_8.dll"] {
+        append_builtin_export(
+            mut lists,
+            dll,
+            port_builtin_pe.ImageExport.code_with_ordinals(.Some(win32_xaudio2.EXPORT_NAME_CREATE_WITH_VERSION_INFO), [7u16], xa_ver_va),
+        )
+    }
+
+    // 32. win32-dsound (dsound + x3daudio1_7 + openal32 + soft_oal)
+    for i in 0u64..win32_dsound.UNIQUE_EXPORT_COUNT {
+        let name = win32_dsound.EXPORT_NAMES[i]
+        let va = win32_dsound.DISPATCH_BASE + i * s
+        if i < win32_dsound.DSOUND_EXPORT_COUNT {
+            match dsound_ordinal_for(i) {
+                .Some(ord) => append_builtin_export(mut lists, "dsound.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some(name), [ord], va))
+                .None => append_builtin_export(mut lists, "dsound.dll", port_builtin_pe.ImageExport.code(name, va))
+            }
+        } else if i < win32_dsound.DSOUND_EXPORT_COUNT + win32_dsound.X3DAUDIO_EXPORT_COUNT {
+            match dsound_ordinal_for(i) {
+                .Some(ord) => append_builtin_export(mut lists, "x3daudio1_7.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some(name), [ord], va))
+                .None => append_builtin_export(mut lists, "x3daudio1_7.dll", port_builtin_pe.ImageExport.code(name, va))
+            }
+        } else {
+            append_builtin_export(mut lists, "openal32.dll", port_builtin_pe.ImageExport.code(name, va))
+            append_builtin_export(mut lists, "soft_oal.dll", port_builtin_pe.ImageExport.code(name, va))
+        }
+    }
+
+    // 33. win32-audio (mmdevapi + avrt)
+    for i in 0u64..win32_audio.AUDIO_EXPORT_COUNT {
+        let .Some(exp) = win32_audio.Export.from_index(i) else { continue }
+        let va = exp.id()
+        if exp is .ActivateAudioInterfaceAsync {
+            append_builtin_export(
+                mut lists,
+                exp.dll(),
+                port_builtin_pe.ImageExport.code_with_ordinals(.Some(exp.name()), [win32_audio.MMDEVAPI_ORD_ACTIVATE_ASYNC], va),
+            )
+        } else {
+            append_builtin_export(mut lists, exp.dll(), port_builtin_pe.ImageExport.code(exp.name(), va))
+        }
+    }
+}
+
+priv fn push_ext_dispatch_vas(mut out: Vec<u64>) {
+    let s = BAND_STRIDE
+    push_aligned_range(mut out, win32_audio.DISPATCH_BASE, win32_audio.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_bcrypt.DISPATCH_BASE, win32_bcrypt.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_bink2.DISPATCH_BASE, win32_bink2.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_crypt32.DISPATCH_BASE, win32_crypt32.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_cabinet.DISPATCH_BASE, win32_cabinet.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_crypt_extra.DISPATCH_BASE, win32_crypt_extra.EXPORT_DISPATCH_END, s)
+    for i in 0u64..win32_crypt_extra.SSPI_TABLE_SLOT_COUNT.to_u64() {
+        let va_a = win32_crypt_extra.SSPI_TABLE_A_BASE + i * s
+        if win32_crypt_extra.is_dispatch_va(va_a) { out.push(va_a) }
+        let va_w = win32_crypt_extra.SSPI_TABLE_W_BASE + i * s
+        if win32_crypt_extra.is_dispatch_va(va_w) { out.push(va_w) }
+    }
+    push_aligned_range(mut out, win32_d2d.DISPATCH_BASE, win32_d2d.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_d3dcompiler.DISPATCH_BASE, win32_d3dcompiler.EXPORT_DISPATCH_END, s)
+    push_aligned_range(mut out, d3dcompiler_com_base(), d3dcompiler_com_end(), s)
+    push_aligned_range(mut out, win32_d3dx.DISPATCH_BASE, win32_d3dx.EXPORT_DISPATCH_END, s)
+    push_aligned_range(mut out, d3dx_com_base(), win32_d3dx.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_dbghelp_imm.DISPATCH_BASE, win32_dbghelp_imm.DISPATCH_END, s)
+    push_band_slots(mut out, win32_dinput.DISPATCH_BASE, win32_dinput.DINPUT8_EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_dinput.VTBL_DI8A_BASE, win32_dinput.IDIRECTINPUT8_VTABLE_SLOTS.to_u64(), s)
+    push_band_slots(mut out, win32_dinput.VTBL_DI8W_BASE, win32_dinput.IDIRECTINPUT8_VTABLE_SLOTS.to_u64(), s)
+    push_band_slots(mut out, win32_dinput.VTBL_DEV8A_BASE, win32_dinput.IDIRECTINPUTDEVICE8_VTABLE_SLOTS.to_u64(), s)
+    push_band_slots(mut out, win32_dinput.VTBL_DEV8W_BASE, win32_dinput.IDIRECTINPUTDEVICE8_VTABLE_SLOTS.to_u64(), s)
+    push_aligned_range(mut out, win32_dsound.DISPATCH_BASE, win32_dsound.DISPATCH_END, s)
+    push_band_slots(mut out, win32_dsound.COM_DSOUND8_BASE, win32_dsound.DSOUND8_VTBL_SLOTS, s)
+    push_band_slots(mut out, win32_dsound.COM_DSBUFFER8_BASE, win32_dsound.DSBUFFER8_VTBL_SLOTS, s)
+    push_band_slots(mut out, win32_dsound.COM_DS3DLISTENER_BASE, win32_dsound.DS3DLISTENER_VTBL_SLOTS, s)
+    push_band_slots(mut out, win32_dsound.COM_DS3DBUFFER_BASE, win32_dsound.DS3DBUFFER_VTBL_SLOTS, s)
+    push_aligned_range(mut out, win32_gdiplus.DISPATCH_BASE, win32_gdiplus.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_gpu_vendor.DISPATCH_BASE, win32_gpu_vendor.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_media_extra.DISPATCH_BASE, win32_media_extra.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_mf.DISPATCH_BASE, win32_mf.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_msi.DISPATCH_BASE, win32_msi.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_msvcp.DISPATCH_BASE, win32_msvcp.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_msvcp.PMR_VTABLE_BASE, msvcp_pmr_end(), s)
+    push_aligned_range(mut out, win32_net.DISPATCH_BASE, win32_net.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_setupapi.DISPATCH_BASE, win32_setupapi.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_shell_misc.DISPATCH_BASE, win32_shell_misc.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_shell_misc.DISPATCH_COM_BASE, win32_shell_misc.DISPATCH_COM_END, s)
+    push_aligned_range(mut out, win32_system_misc.DISPATCH_BASE, win32_system_misc.EXPORT_DISPATCH_END, s)
+    push_band_slots(mut out, win32_system_misc.VTBL_IPROPERTYSTORE_BASE, win32_system_misc.IPROPERTYSTORE_VTABLE_SLOTS.to_u64(), s)
+    push_band_slots(mut out, win32_system_misc.VTBL_IMONIKER_BASE, win32_system_misc.IMONIKER_VTABLE_SLOTS.to_u64(), s)
+    push_aligned_range(mut out, win32_vcomp.DISPATCH_BASE, win32_vcomp.DISPATCH_END, s)
+    push_band_slots(mut out, win32_xaudio2.DISPATCH_BASE, win32_xaudio2.XAUDIO2_ALL_EXPORT_SLOTS, s)
+    push_band_slots(mut out, win32_xaudio2.IXAUDIO2_VTBL_DISPATCH_BASE, win32_xaudio2.IXAUDIO2_VTBL_SLOTS, s)
+    push_band_slots(mut out, win32_xaudio2.SOURCE_VOICE_VTBL_DISPATCH_BASE, win32_xaudio2.IXAUDIO2_SOURCE_VOICE_VTBL_SLOTS, s)
+    push_band_slots(mut out, win32_xaudio2.SUBMIX_VOICE_VTBL_DISPATCH_BASE, win32_xaudio2.IXAUDIO2_SUBMIX_VOICE_VTBL_SLOTS, s)
+    push_aligned_range(mut out, win32_xaudio2.MASTERING_VOICE_VTBL_DISPATCH_BASE, win32_xaudio2.DISPATCH_END, s)
+    push_aligned_range(mut out, win32_input.DISPATCH_BASE, input_dispatch_end(), s)
+}
+
+/// True iff `dll` (case-insensitive) belongs to a wired builtin DLL.
+pub fn is_wired_builtin_dll(dll: str) -> bool {
+    let norm = port_manifest.normalize_dll_name(dll)
+    let canon = port_manifest.dll_map.canonical_dll(norm)
+    for b in BUILTIN_DLL_NAMES {
+        if b == norm || b == canon || port_manifest.dll_map.canonical_dll(b) == canon {
+            return true
+        }
+    }
+    false
+}

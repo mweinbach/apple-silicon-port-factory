@@ -181,8 +181,9 @@ test "cli parses flags, guest args, help, version, and rejects invalid inputs" {
     assert parse_args(["-h"])? is .Help
     assert parse_args(["--version"])? is .Version
     assert parse_args(["-V"])? is .Version
-    assert format_version().contains("port-runner")
+    assert format_version() == "port-runner 0.2.0 (blood)\n"
     assert format_help().contains("--pe <path>")
+    assert format_help().contains("--jit")
 
     let act = parse_args([
         "--pe", "app.exe",
@@ -192,6 +193,7 @@ test "cli parses flags, guest args, help, version, and rejects invalid inputs" {
         "--max-steps", "5000",
         "--timeout-secs", "10",
         "--verbose",
+        "--jit",
         "--", "--guest-flag", "hello world",
     ])?
     let .Run(cfg) = act else { assert false }
@@ -202,6 +204,10 @@ test "cli parses flags, guest args, help, version, and rejects invalid inputs" {
     assert cfg.max_steps == .Some(5000u64)
     assert cfg.timeout_secs == .Some(10u64)
     assert cfg.verbose
+    assert cfg.jit == .Some(true)
+    let act_nojit = parse_args(["--pe", "app.exe", "--jit", "--no-jit"])?
+    let .Run(cfg_nojit) = act_nojit else { assert false }
+    assert cfg_nojit.jit == .Some(false)
     assert cfg.guest_args.len() == 2u64
     assert cfg.guest_args[0] == "--guest-flag"
     assert cfg.guest_args[1] == "hello world"
@@ -251,7 +257,7 @@ test "env drive-c precedence, mount parsing, and run limits" {
 // 2. Disjoint VA bands, DllRegistry registration (0 collisions), `_fmode`, forwards
 // ---------------------------------------------------------------------------
 
-test "dispatch VA bands are strictly disjoint with zero collisions and resolve all 8 packages" {
+test "dispatch VA bands are strictly disjoint with zero collisions and resolve all 33 packages" {
     let vas = all_dispatch_vas()
     let seen: Set<u64> = Set.new()
     for va in vas {
@@ -262,23 +268,25 @@ test "dispatch VA bands are strictly disjoint with zero collisions and resolve a
     }
     // Check unaligned / out-of-band addresses do not resolve.
     assert resolve_dispatch_va(BAND_NTDLL_BASE + 1u64).is_none()
-    assert resolve_dispatch_va(BAND_WINMM_BASE + 99u64 * BAND_STRIDE).is_none()
+    assert resolve_dispatch_va(BAND_WINMM_BASE + (win32_winmm.WINMM_EXPORT_COUNT + 99u64) * BAND_STRIDE).is_none()
     assert resolve_dispatch_va(0x1000u64).is_none()
 
-    // Register all 8 packages + `_fmode` DataPtr + verify versioned forwards override precedence.
+    // Register all 33 packages + `_fmode` DataPtr + verify versioned forwards override precedence.
     let reg = win32_abi_core.DllRegistry.new()
     let fmode_va: u64 = 0x0000_7000_1234_0000u64
     let sample_fwd = "dll\tsymbol\tordinal\ttarget_dll\ttarget_key\nkernel32.dll\tExitProcess\t-\tfake.dll\tNope\nkernel32.dll\tAliasExit\t-\tkernel32.dll\tExitProcess\n"
     let _ = reg.load_versioned_forwards_tsv(sample_fwd)?
-    let sum = register_builtin_bands(mut reg, fmode_va)?
-    assert sum.ntdll_count == 84u64
+    let sum = register_builtin_bands_with_msvcp(mut reg, fmode_va, 0u64)?
+    assert sum.ntdll_count == win32_ntdll.NTDLL_EXPORT_COUNT.to_u64()
     assert sum.kernel32_count == win32_kernel32.KERNEL32_EXPORT_COUNT.to_u64()
     assert sum.crt_entries == win32_crt.total_export_entries()
-    assert sum.winmm_count == 5u64
-    assert sum.uga_count == 18u64
-    assert sum.ws2_direct_count == 17u64
-    assert sum.registry_count == 21u64
+    assert sum.winmm_count == win32_winmm.WINMM_EXPORT_COUNT
+    assert sum.uga_count == win32_user_gdi_advapi.EXPORT_COUNT
+    assert sum.ws2_direct_count == win32_ws2.DIRECT_EXPORT_COUNT
+    assert sum.registry_count == win32_registry.REGISTRY_EXPORT_COUNT
     assert sum.com_shell_entries == win32_com_shell.COM_SHELL_TOTAL_EXPORT_COUNT.to_u64()
+    assert sum.total_dlls == reg.dll_count()
+    assert sum.total_builtins == reg.builtin_count()
     assert sum.fmode_registered
 
     // Concrete ExitProcess overwrote the forwarder, and AliasExit follows to concrete ExitProcess.
@@ -297,7 +305,16 @@ test "dispatch VA bands are strictly disjoint with zero collisions and resolve a
     assert reg.resolve_name("kernelbase.dll", "RegOpenKeyExW")? is .FnPtr(_)
     assert reg.resolve_name("ws2_32.dll", "WSAStartup")? is .FnPtr(_)
     assert reg.resolve_name("ole32.dll", "CoInitializeEx")? is .FnPtr(_)
-    assert reg.resolve_name("bcrypt.dll", "BCryptGenRandom")? is .FnPtr(_)
+    assert reg.resolve_name("bcrypt.dll", "BCryptGenRandom")? is .FnPtr(bc_va) && resolve_dispatch_va(bc_va) is .Some(.Bcrypt(_))
+    assert reg.resolve_name("bcryptprimitives.dll", "ProcessPrng")? is .FnPtr(pp_va) && resolve_dispatch_va(pp_va) is .Some(.Bcrypt(_))
+    assert reg.resolve_name("comctl32.dll", "InitCommonControlsEx")? is .FnPtr(cc_va) && resolve_dispatch_va(cc_va) is .Some(.ShellMisc(_))
+    assert reg.resolve_name("msi.dll", "MsiCloseHandle")? is .FnPtr(msi_va) && resolve_dispatch_va(msi_va) is .Some(.Msi(_))
+    let .FnPtr(vc_va) = reg.resolve_name("vcomp140.dll", "omp_get_thread_num")? else { assert false }
+    assert resolve_dispatch_va(vc_va) is .Some(.Vcomp(_))
+    assert reg.resolve_name("vcomp120.dll", "omp_get_thread_num")? == .FnPtr(vc_va)
+    assert reg.resolve_name("msvcp140.dll", "_Thrd_id")? is .FnPtr(cp_va) && resolve_dispatch_va(cp_va) is .Some(.Msvcp(_))
+    assert reg.resolve_name("ntdll.dll", "RtlDecompressBuffer")? is .FnPtr(cab_va) && resolve_dispatch_va(cab_va) is .Some(.Cabinet(_))
+    assert reg.resolve_name("lz32.dll", "LZClose")? is .FnPtr(lz_va) && resolve_dispatch_va(lz_va) is .Some(.Cabinet(_))
     assert reg.resolve_name("version.dll", "VerQueryValueW")? is .FnPtr(_)
 
     // Check `ExtensionThunks` has all 6 WSAID_* entries populated and distinct.
@@ -372,7 +389,10 @@ test "synthetic PE32+ executes ExitProcess(42) and returns exit code 42" {
         x86_eh.EhCallbackSyms,
         RunnerSyms,
         win32_ws2.Ws2Sys,
-        win32_com_shell.BcryptRngSys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
     } {
         let tmp = std.r#test.TempDir.with_prefix("port-runner-exit42-")?
         defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
@@ -411,7 +431,10 @@ test "synthetic PE32+ calls ucrtbase!strlen then kernel32!ExitProcess" {
         x86_eh.EhCallbackSyms,
         RunnerSyms,
         win32_ws2.Ws2Sys,
-        win32_com_shell.BcryptRngSys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
     } {
         let tmp = std.r#test.TempDir.with_prefix("port-runner-strlen-")?
         defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
@@ -467,7 +490,10 @@ test "synthetic PE32+ ops-report --no-run and honest unimplemented import failur
         x86_eh.EhCallbackSyms,
         RunnerSyms,
         win32_ws2.Ws2Sys,
-        win32_com_shell.BcryptRngSys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
     } {
         let tmp = std.r#test.TempDir.with_prefix("port-runner-unimpl-")?
         defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
@@ -508,7 +534,10 @@ test "synthetic PE32+ hardware SIGSEGV is caught cleanly by port_signals fault t
         x86_eh.EhCallbackSyms,
         RunnerSyms,
         win32_ws2.Ws2Sys,
-        win32_com_shell.BcryptRngSys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
     } {
         let tmp = std.r#test.TempDir.with_prefix("port-runner-fault-")?
         defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
@@ -536,7 +565,10 @@ test "run_args handles help, version, usage error, report-json, and mapper share
         x86_eh.EhCallbackSyms,
         RunnerSyms,
         win32_ws2.Ws2Sys,
-        win32_com_shell.BcryptRngSys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
     } {
         let h = run_args(["--help"], RunnerEnv {})
         assert h.exit_code == EXIT_OK && h.stdout.contains("Usage: port-runner")
@@ -551,12 +583,12 @@ test "run_args handles help, version, usage error, report-json, and mapper share
         defer crt.destroy()
         let fmode_va = crt.fmode_va()
         let reg = win32_abi_core.DllRegistry.new()
-        let _ = register_builtin_bands(mut reg, fmode_va)?
+        let _ = register_builtin_bands_with_msvcp(mut reg, fmode_va, 0u64)?
         let mcfg = port_mapper.MapperConfig.default()
         mcfg.strict_builtin_data_rva = false
         let mapper = port_mapper.ImageMapper.new(move mcfg, port_manifest.dll_map.DllRoutingTable.new(), move reg)?
         defer { let _ = (try mapper.unload_all()).is_ok() }
-        register_mapper_builtin_exports(mut mapper, fmode_va)
+        register_mapper_builtin_exports_with_msvcp(mut mapper, fmode_va, 0u64)
 
         let adv_idx = mapper.load_builtin("advapi32.dll")?
         let adv_base = mapper.modules()[adv_idx].base
@@ -571,6 +603,47 @@ test "run_args handles help, version, usage error, report-json, and mapper share
         let ms_idx = mapper.load_builtin("msvcrt.dll")?
         let ms_base = mapper.modules()[ms_idx].base
         assert mapper.resolve_export(ms_base, .Name("_fmode"))? == .Some(fmode_va)
+
+        // Verify folded / extended builtin catalogs remain intact (`lz32` -> `kernel32`, `ntdll` compression, `bcrypt`, `msi`).
+        let k32_idx = mapper.load_builtin("kernel32.dll")?
+        let k32_base = mapper.modules()[k32_idx].base
+        assert mapper.resolve_export(k32_base, .Name("ExitProcess"))?.is_some()
+        assert mapper.resolve_export(k32_base, .Name("LZClose"))?.is_some()
+
+        let nt_idx = mapper.load_builtin("ntdll.dll")?
+        let nt_base = mapper.modules()[nt_idx].base
+        assert mapper.resolve_export(nt_base, .Name("RtlDecompressBuffer"))?.is_some()
+
+        let bc_idx = mapper.load_builtin("bcrypt.dll")?
+        let bc_base = mapper.modules()[bc_idx].base
+        let .Some(bc_thunk_va) = mapper.resolve_export(bc_base, .Name("BCryptGenRandom"))? else { assert false }
+        let tt = mapper.thunk_table()
+        let bc_target_ok = for ti in 0u64..tt.len() {
+            if tt.get_slot(ti.to_u32()) is .Some(d) && d.va == bc_thunk_va {
+                if d.kind is .BuiltinExport { target } {
+                    break resolve_dispatch_va(target) is .Some(.Bcrypt(_))
+                }
+            }
+        } else {
+            false
+        }
+        assert bc_target_ok
+        assert mapper.resolve_export(bc_base, .Name("ProcessPrng"))?.is_some()
+
+        let msi_idx = mapper.load_builtin("msi.dll")?
+        let msi_base = mapper.modules()[msi_idx].base
+        let msi_ord_checked = false
+        for mi in 0u64..win32_msi.MSI_EXPORT_COUNT {
+            if win32_msi.Export.from_index(mi) is .Some(me) {
+                if me.ordinal() is .Some(ord) {
+                    let by_name = mapper.resolve_export(msi_base, .Name(me.name()))?
+                    let by_ord = mapper.resolve_export(msi_base, .Ordinal(ord))?
+                    assert by_name.is_some() && by_name == by_ord
+                    msi_ord_checked = true
+                }
+            }
+        }
+        assert msi_ord_checked
 
         // Verify `--report-json` writes schema_version 1 JSON on `--no-run`.
         let tmp = std.r#test.TempDir.with_prefix("port-runner-json-")?
@@ -750,7 +823,10 @@ test "mid-burst SIGSEGV preserves exact faulting RIP, registers, and step count"
         x86_eh.EhCallbackSyms,
         RunnerSyms,
         win32_ws2.Ws2Sys,
-        win32_com_shell.BcryptRngSys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
     } {
         let tmp = std.r#test.TempDir.with_prefix("port-runner-midfault-")?
         defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
@@ -883,7 +959,10 @@ test "guest DLL loading stays strictly inside VFS and rejects symlinks, search_p
         x86_eh.EhCallbackSyms,
         RunnerSyms,
         win32_ws2.Ws2Sys,
-        win32_com_shell.BcryptRngSys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
     } {
         let tmp = std.r#test.TempDir.with_prefix("port-runner-vfsdll-")?
         defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
@@ -993,4 +1072,99 @@ test "build_ops_report skips overflowing image_base plus section rva without tra
     let (rep, _) = build_ops_report("overflow.exe", pe_bytes.view_of(), reg)
     assert rep.contains("ops-report")
     assert rep.contains("decoded_instructions: 0")
+}
+
+test "synthetic PE32+ XMM0 dispatch (sqrt and VarI4FromR8) works in interp and --jit / PORT_JIT" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-xmm0-jit-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+
+        // DLL 0: ucrtbase.dll -> sqrt (IAT 0x2100)
+        // DLL 1: oleaut32.dll -> VarI4FromR8 (IAT 0x2110)
+        // DLL 2: kernel32.dll -> ExitProcess (IAT 0x2120)
+        // rodata @ 0x2400: 81.0_f64 (0x4054_4000_0000_0000 LE)
+        let ro: [u8; 8] = [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x40u8, 0x54u8, 0x40u8]
+        // 0x1000: sub rsp, 0x38               (48 83 EC 38)
+        // 0x1004: movsd xmm0, [rip + disp]    (F2 0F 10 05 disp32) next=0x100C
+        // 0x100C: call [rip + disp_sqrt]      (FF 15 disp32)       next=0x1012
+        // 0x1012: lea rdx, [rsp + 0x20]       (48 8D 54 24 20)     next=0x1017
+        // 0x1017: call [rip + disp_var]       (FF 15 disp32)       next=0x101D
+        // 0x101D: mov ecx, [rsp + 0x20]       (8B 4C 24 20)        next=0x1021
+        // 0x1021: test eax, eax               (85 C0)              next=0x1023
+        // 0x1023: jz +5                       (74 05)              next=0x1025
+        // 0x1025: mov ecx, 99                 (B9 63 00 00 00)     next=0x102A
+        // 0x102A: call [rip + disp_exit]      (FF 15 disp32)       next=0x1030
+        // 0x1030: int3                        (CC)
+        let code: Vec<u8> = [0x48u8, 0x83u8, 0xECu8, 0x38u8, 0xF2u8, 0x0Fu8, 0x10u8, 0x05u8]
+        push_u32_le(mut code, TEST_RODATA_RVA - 0x100Cu32)
+        code.push(0xFFu8)
+        code.push(0x15u8)
+        push_u32_le(mut code, TEST_IAT_RVA - 0x1012u32)
+        code.push(0x48u8)
+        code.push(0x8Du8)
+        code.push(0x54u8)
+        code.push(0x24u8)
+        code.push(0x20u8)
+        code.push(0xFFu8)
+        code.push(0x15u8)
+        push_u32_le(mut code, (TEST_IAT_RVA + 0x10u32) - 0x101Du32)
+        code.push(0x8Bu8)
+        code.push(0x4Cu8)
+        code.push(0x24u8)
+        code.push(0x20u8)
+        code.push(0x85u8)
+        code.push(0xC0u8)
+        code.push(0x74u8)
+        code.push(0x05u8)
+        code.push(0xB9u8)
+        code.push(99u8)
+        code.push(0u8)
+        code.push(0u8)
+        code.push(0u8)
+        code.push(0xFFu8)
+        code.push(0x15u8)
+        push_u32_le(mut code, (TEST_IAT_RVA + 0x20u32) - 0x1030u32)
+        code.push(0xCCu8)
+
+        let crt_syms: Vec<str> = ["sqrt"]
+        let oa_syms: Vec<str> = ["VarI4FromR8"]
+        let k32_syms: Vec<str> = ["ExitProcess"]
+        let (pe_bytes, iat_rvas) = build_synthetic_pe(
+            code.view_of(),
+            [("ucrtbase.dll", move crt_syms), ("oleaut32.dll", move oa_syms), ("kernel32.dll", move k32_syms)],
+            ro,
+        )
+        assert iat_rvas[0] == TEST_IAT_RVA
+        assert iat_rvas[1] == TEST_IAT_RVA + 0x10u32
+        assert iat_rvas[2] == TEST_IAT_RVA + 0x20u32
+
+        let pe_path = std.path.join(tmp.path(), "xmm0.exe")
+        let drive_c = std.path.join(tmp.path(), "drive_c")
+        std.sys.Fs.write(pe_path, pe_bytes)?
+
+        let out_interp = run_args(["--pe", pe_path.clone(), "--drive-c", drive_c.clone()], RunnerEnv {})
+        assert out_interp.exit_code == 9u8
+        assert out_interp.host_calls >= 3u64
+
+        let out_jit = run_args(["--pe", pe_path.clone(), "--drive-c", drive_c.clone(), "--jit"], RunnerEnv {})
+        assert out_jit.exit_code == 9u8
+        assert out_jit.host_calls >= 3u64
+
+        let out_env_jit = run_args(["--pe", pe_path, "--drive-c", drive_c], RunnerEnv { jit: .Some(true) })
+        assert out_env_jit.exit_code == 9u8
+        assert out_env_jit.host_calls >= 3u64
+    }
 }

@@ -7,9 +7,11 @@ namespace port_runner
 /// Byte stride between adjacent synthetic dispatch VAs inside each band.
 pub const BAND_STRIDE: u64 = 16u64
 
-/// Inclusive lower and exclusive upper bounds of the reserved dispatch range.
-pub const DISPATCH_RANGE_LO: u64 = 0xFFFF_5700_0000_0000u64
-pub const DISPATCH_RANGE_HI: u64 = 0xFFFF_5800_0000_0000u64
+/// Inclusive lower and exclusive upper bounds of the reserved dispatch range
+/// (covers all 25 extended `0xFFFF_4155..0xFFFF_5849` package bases, the core 8
+/// `0xFFFF_5700..0xFFFF_5707` bands, and `TRAP_HANDLER_VA = 0xFFFF_57FF_0000_0000`).
+pub const DISPATCH_RANGE_LO: u64 = 0xFFFF_4000_0000_0000u64
+pub const DISPATCH_RANGE_HI: u64 = 0xFFFF_5900_0000_0000u64
 
 /// Non-overlapping 4 GiB-spaced band bases inside `0xFFFF_57..` (high non-guest space).
 pub const BAND_NTDLL_BASE: u64 = 0xFFFF_5700_0000_0000u64
@@ -27,7 +29,7 @@ pub const TRAP_HANDLER_VA: u64 = 0xFFFF_57FF_0000_0000u64
 /// Total distinct `win32_ws2` slots (17 direct + 5 extension-only; `WSASendMsg` is shared).
 pub const WS2_SLOT_COUNT: u64 = 22u64
 
-/// Resolved dispatch band target for a `0xFFFF_57..` VA.
+/// Resolved dispatch band target for a reserved synthetic dispatch VA.
 @derive(Copy, Eq, Show)
 pub enum DispatchTarget {
     Ntdll(u32)
@@ -38,10 +40,35 @@ pub enum DispatchTarget {
     Ws2(win32_ws2.Ws2Export)
     Registry(win32_registry.Export)
     ComShell(u32)
+    ShellMisc(u64)
+    Msi(u64)
+    Bcrypt(u64)
+    Vcomp(u64)
+    Msvcp(u64)
+    Crypt32(u64)
+    CryptExtra(u64)
+    Cabinet(u64)
+    Net(u64)
+    DbghelpImm(u64)
+    SetupApi(u64)
+    SystemMisc(u64)
+    D2d(u64)
+    Mf(u64)
+    D3dCompiler(u64)
+    Bink2(u64)
+    D3dx(u64)
+    GpuVendor(u64)
+    Gdiplus(u64)
+    MediaExtra(u64)
+    Input(u64)
+    DInput(u64)
+    XAudio2(u64)
+    DSound(u64)
+    Audio(u64)
     TrapHandler
 }
 
-/// Summary returned after populating a `DllRegistry` with all 8 builtin packages.
+/// Summary returned after populating a `DllRegistry` with all 33 builtin packages.
 @derive(Eq, Show)
 pub struct RegistryInitSummary {
     pub ntdll_count: u64
@@ -52,6 +79,8 @@ pub struct RegistryInitSummary {
     pub ws2_direct_count: u64
     pub registry_count: u64
     pub com_shell_entries: u64
+    pub total_dlls: u64
+    pub total_builtins: u64
     pub forwards_rows: u64
     pub wine_rows: u64
     pub fmode_registered: bool
@@ -184,7 +213,7 @@ pub fn resolve_dispatch_va(va: u64) -> Option<DispatchTarget> {
     if band_slot(va, BAND_COM_SHELL_BASE, win32_com_shell.COM_SHELL_UNIQUE_EXPORT_COUNT.to_u64()) is .Some(i) {
         return .Some(.ComShell(i.to_u32()))
     }
-    .None
+    resolve_ext_dispatch_va(va)
 }
 
 /// Return a human-readable `"dll!symbol"` label for a `DispatchTarget`.
@@ -218,6 +247,7 @@ pub fn dispatch_target_label(target: DispatchTarget) -> str {
             "$dll!$name"
         }
         .TrapHandler => "<trap>"
+        other => ext_dispatch_target_label(other)
     }
 }
 
@@ -262,13 +292,25 @@ priv fn find_first_existing(candidates: [str]) -> Option<str> needs { std.sys.Fs
 }
 
 /// Populate `reg` with optional `versioned_forwards.tsv` (first) and optional
-/// `db/wine12_exports.tsv` (second), then register all 8 concrete builtin
+/// `db/wine12_exports.tsv` (second), then register all 33 concrete builtin
 /// packages so concrete `FnPtr`/`DataPtr` entries overwrite any forward or stub.
 /// (In `win32_abi_core.DllRegistry`, `load_*_tsv` uses `table_insert_if_absent`
 /// while `register_export` overwrites existing builtin slots.)
 pub fn populate_dll_registry(
     mut reg: win32_abi_core.DllRegistry,
     fmode_va: u64,
+    repo_root_opt: Option<str>,
+    verbose: bool,
+) -> RegistryInitSummary needs { std.sys.Fs, OutputSink } fails { BandRegisterError } {
+    populate_dll_registry_with_msvcp(mut reg, fmode_va, 0u64, repo_root_opt, verbose)?
+}
+
+/// Like `populate_dll_registry`, also registering `concrt140.dll!_Byte_reverse_table`
+/// when `byte_reverse_table_va != 0`.
+pub fn populate_dll_registry_with_msvcp(
+    mut reg: win32_abi_core.DllRegistry,
+    fmode_va: u64,
+    byte_reverse_table_va: u64,
     repo_root_opt: Option<str>,
     verbose: bool,
 ) -> RegistryInitSummary needs { std.sys.Fs, OutputSink } fails { BandRegisterError } {
@@ -314,7 +356,7 @@ pub fn populate_dll_registry(
         }
     }
 
-    let summary = register_builtin_bands(mut reg, fmode_va)?
+    let summary = register_builtin_bands_with_msvcp(mut reg, fmode_va, byte_reverse_table_va)?
     RegistryInitSummary {
         ntdll_count: summary.ntdll_count
         kernel32_count: summary.kernel32_count
@@ -324,6 +366,8 @@ pub fn populate_dll_registry(
         ws2_direct_count: summary.ws2_direct_count
         registry_count: summary.registry_count
         com_shell_entries: summary.com_shell_entries
+        total_dlls: reg.dll_count()
+        total_builtins: reg.builtin_count()
         forwards_rows
         wine_rows
         fmode_registered: summary.fmode_registered
@@ -331,12 +375,13 @@ pub fn populate_dll_registry(
     }
 }
 
-/// Pure registration of all 8 concrete Win32/CRT builtin packages into `reg`
-/// using the disjoint `0xFFFF_57..` bands. Overwrites any prior builtin forward
-/// or stub for the same `(dll, name)`.
-pub fn register_builtin_bands(
+/// Pure registration of all 33 concrete Win32/CRT builtin packages into `reg`
+/// using disjoint dispatch bands. Overwrites any prior builtin forward or stub
+/// for the same `(dll, name)`.
+pub fn register_builtin_bands_with_msvcp(
     mut reg: win32_abi_core.DllRegistry,
     fmode_va: u64,
+    byte_reverse_table_va: u64,
 ) -> RegistryInitSummary fails { BandRegisterError } {
     let ntdll_count = win32_ntdll.register_exports_table(mut reg, BAND_NTDLL_BASE, BAND_STRIDE)
     if ntdll_count != win32_ntdll.NTDLL_EXPORT_COUNT.to_u64() {
@@ -371,6 +416,7 @@ pub fn register_builtin_bands(
     } catch {
         e => fail BandRegisterError { message: "failed to register win32-com-shell: $e" }
     }
+    register_ext_builtin_bands(mut reg, byte_reverse_table_va)?
     RegistryInitSummary {
         ntdll_count
         kernel32_count
@@ -380,6 +426,8 @@ pub fn register_builtin_bands(
         ws2_direct_count: win32_ws2.DIRECT_EXPORT_COUNT
         registry_count: win32_registry.REGISTRY_EXPORT_COUNT
         com_shell_entries
+        total_dlls: reg.dll_count()
+        total_builtins: reg.builtin_count()
         forwards_rows: 0u64
         wine_rows: 0u64
         fmode_registered
@@ -387,8 +435,9 @@ pub fn register_builtin_bands(
     }
 }
 
-/// Canonical list of builtin DLL names synthesized for our 8 Win32/CRT packages.
-pub const BUILTIN_DLL_NAMES: [str; 20] = [
+/// Canonical list of builtin DLL names synthesized across all 33 Win32/CRT packages.
+pub const BUILTIN_DLL_NAMES: [str; 117] = [
+    // Core 8 packages
     "ntdll.dll"
     "kernel32.dll"
     "kernelbase.dll"
@@ -409,6 +458,128 @@ pub const BUILTIN_DLL_NAMES: [str; 20] = [
     "bcrypt.dll"
     "bcryptprimitives.dll"
     "version.dll"
+    // win32-bcrypt
+    "cryptbase.dll"
+    // win32-shell-misc
+    "comctl32.dll"
+    "shcore.dll"
+    "userenv.dll"
+    "uxtheme.dll"
+    "dwmapi.dll"
+    "iphlpapi.dll"
+    "psapi.dll"
+    // win32-msi
+    "msi.dll"
+    // win32-vcomp
+    "vcomp140.dll"
+    "vcomp120.dll"
+    "vcomp110.dll"
+    "vcomp100.dll"
+    // win32-msvcp
+    "msvcp140.dll"
+    "msvcp140_1.dll"
+    "msvcp140_2.dll"
+    "msvcp140_atomic_wait.dll"
+    "concrt140.dll"
+    // win32-crypt32
+    "crypt32.dll"
+    "wintrust.dll"
+    "secur32.dll"
+    "sspicli.dll"
+    // win32-crypt-extra
+    "cryptsp.dll"
+    "dpapi.dll"
+    "msasn1.dll"
+    "schannel.dll"
+    "cryptnet.dll"
+    "credui.dll"
+    // win32-cabinet
+    "cabinet.dll"
+    "lz32.dll"
+    // win32-net
+    "winhttp.dll"
+    "wininet.dll"
+    "dnsapi.dll"
+    // win32-dbghelp-imm
+    "dbghelp.dll"
+    "imm32.dll"
+    "powrprof.dll"
+    "wtsapi32.dll"
+    // win32-setupapi
+    "setupapi.dll"
+    "cfgmgr32.dll"
+    // win32-system-misc
+    "netapi32.dll"
+    "mpr.dll"
+    "winspool.drv"
+    "winspool_drv.dll"
+    "msimg32.dll"
+    "comdlg32.dll"
+    "propsys.dll"
+    "urlmon.dll"
+    // win32-d2d
+    "d2d1.dll"
+    "dwrite.dll"
+    "windowscodecs.dll"
+    // win32-mf
+    "mfplat.dll"
+    "mfreadwrite.dll"
+    "mf.dll"
+    // win32-d3dcompiler
+    "d3dcompiler_47.dll"
+    // win32-bink2
+    "bink2w64.dll"
+    // win32-d3dx
+    "d3dx9_43.dll"
+    "d3dx10_43.dll"
+    "d3dx11_43.dll"
+    // win32-gpu-vendor
+    "dstorage.dll"
+    "directml.dll"
+    "amd_ags_x64.dll"
+    "libxess.dll"
+    "libxess_dx11.dll"
+    "nvngx_dlss.dll"
+    "nrd.dll"
+    "nri.dll"
+    // win32-gdiplus
+    "gdiplus.dll"
+    "dcomp.dll"
+    "dxva2.dll"
+    "ddraw.dll"
+    // win32-media-extra
+    "normaliz.dll"
+    "msacm32.dll"
+    "usp10.dll"
+    "wintypes.dll"
+    "xapofx1_5.dll"
+    "gameinput.dll"
+    "xmllite.dll"
+    "msxml6.dll"
+    "riched20.dll"
+    "mscoree.dll"
+    // win32-input
+    "xinput1_4.dll"
+    "xinput1_3.dll"
+    "xinput1_2.dll"
+    "xinput1_1.dll"
+    "xinput9_1_0.dll"
+    "xinputuap.dll"
+    "hid.dll"
+    // win32-dinput
+    "dinput8.dll"
+    // win32-xaudio2
+    "xaudio2_9redist.dll"
+    "xaudio2_9.dll"
+    "xaudio2_8.dll"
+    // win32-dsound
+    "dsound.dll"
+    "x3daudio1_7.dll"
+    "openal32.dll"
+    "soft_oal.dll"
+    // win32-audio
+    "mmdevapi.dll"
+    "avrt.dll"
 ]
 
 priv fn append_builtin_export(
@@ -416,21 +587,43 @@ priv fn append_builtin_export(
     dll: str,
     move exp: port_builtin_pe.ImageExport,
 ) {
-    let cur = match lists.remove(dll) {
+    // Key by `canonical_dll` so aliases that `ImageMapper.register_builtin_exports`
+    // folds together (e.g. `lz32.dll` -> `kernel32.dll`, `bcryptprimitives.dll` ->
+    // `bcrypt.dll`, `winspool.drv` -> `winspool_drv.dll`) merge rather than overwrite.
+    let canon = port_manifest.dll_map.canonical_dll(dll)
+    let cur = match lists.remove(canon) {
         .Some(v) => move v
         .None => []
     }
-    cur.push(move exp)
-    lists.insert(dll.clone(), move cur)
+    if exp.name is .Some(n) {
+        let replaced = for i in 0u64..cur.len() {
+            if cur[i].name is .Some(en) && en == n {
+                cur[i] = port_builtin_pe.ImageExport {
+                    name: exp.name.clone()
+                    ordinals: exp.ordinals.clone()
+                    kind: exp.kind.clone()
+                }
+                break true
+            }
+        } else {
+            false
+        }
+        if !replaced {
+            cur.push(move exp)
+        }
+    } else {
+        cur.push(move exp)
+    }
+    lists.insert(canon, move cur)
 }
 
 /// Register the explicit `port_builtin_pe.ImageExport` catalog for every builtin
-/// DLL on `mapper` so synthesized fake PE export directories mirror `DllRegistry`.
-/// Shared DLLs (`kernelbase.dll`, `advapi32.dll`) combine all contributing
-/// packages before a single `mapper.register_builtin_exports` call.
-pub fn register_mapper_builtin_exports(
+/// DLL on `mapper` so synthesized fake PE export directories mirror `DllRegistry`,
+/// also exporting `concrt140.dll!_Byte_reverse_table` when `byte_reverse_table_va != 0`.
+pub fn register_mapper_builtin_exports_with_msvcp(
     mut mapper: port_mapper.ImageMapper,
     fmode_va: u64,
+    byte_reverse_table_va: u64,
 ) {
     let lists: Map<str, Vec<port_builtin_pe.ImageExport>> = Map.new()
 
@@ -499,10 +692,14 @@ pub fn register_mapper_builtin_exports(
         }
     }
 
-    // 8. ole32 / combase / oleaut32 / shell32 / shlwapi / bcrypt / bcryptprimitives / version
+    // 8. ole32 / combase / oleaut32 / shell32 / shlwapi / version
+    //    (skip bcrypt/bcryptprimitives so full 21-export `win32-bcrypt` owns them)
     for i in 0u64..win32_com_shell.COM_SHELL_UNIQUE_EXPORT_COUNT.to_u64() {
         let id = i.to_u32()
         if win32_com_shell.primary_dll_for_id(id) is .Some(dll) {
+            if dll == win32_com_shell.BCRYPT_DLL || dll == win32_com_shell.BCRYPTPRIMITIVES_DLL {
+                continue
+            }
             let name = win32_com_shell.COM_SHELL_EXPORT_NAMES[i]
             append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code(name, BAND_COM_SHELL_BASE + i * BAND_STRIDE))
         }
@@ -513,18 +710,37 @@ pub fn register_mapper_builtin_exports(
         append_builtin_export(mut lists, "combase.dll", port_builtin_pe.ImageExport.code(name, BAND_COM_SHELL_BASE + id.to_u64() * BAND_STRIDE))
     }
 
+    // 9..33. Extended non-GPU Win32 packages
+    append_ext_mapper_exports(mut lists, byte_reverse_table_va)
+
+    let registered: Set<str> = Set.new()
     for dll in BUILTIN_DLL_NAMES {
-        if lists.remove(dll) is .Some(exps) {
-            mapper.register_builtin_exports(dll, move exps)
+        let canon = port_manifest.dll_map.canonical_dll(dll)
+        if !registered.insert(canon.clone()) {
+            continue
+        }
+        if lists.remove(canon) is .Some(exps) {
+            mapper.register_builtin_exports(canon, move exps)
         } else {
-            mapper.mark_known_builtin(dll)
+            mapper.mark_known_builtin(canon)
+        }
+    }
+    // Flush any remaining canonical DLL bucket not listed directly above.
+    let leftover = lists.keys_view()
+    let extra_keys: Vec<str> = []
+    for k in leftover {
+        extra_keys.push(k.clone())
+    }
+    for k in extra_keys {
+        if lists.remove(k) is .Some(exps) {
+            mapper.register_builtin_exports(k, move exps)
         }
     }
 }
 
-/// Return all distinct dispatch slots across all 8 bands plus `TRAP_HANDLER_VA`.
+/// Return all distinct dispatch slots across all 33 packages plus `TRAP_HANDLER_VA`.
 priv fn all_dispatch_vas() -> Vec<u64> {
-    let out: Vec<u64> = Vec.with_capacity(600u64)
+    let out: Vec<u64> = Vec.with_capacity(4500u64)
     for i in 0u64..win32_ntdll.NTDLL_EXPORT_COUNT.to_u64() {
         out.push(BAND_NTDLL_BASE + i * BAND_STRIDE)
     }
@@ -549,6 +765,7 @@ priv fn all_dispatch_vas() -> Vec<u64> {
     for i in 0u64..win32_com_shell.COM_SHELL_UNIQUE_EXPORT_COUNT.to_u64() {
         out.push(BAND_COM_SHELL_BASE + i * BAND_STRIDE)
     }
+    push_ext_dispatch_vas(mut out)
     out.push(TRAP_HANDLER_VA)
     out
 }
