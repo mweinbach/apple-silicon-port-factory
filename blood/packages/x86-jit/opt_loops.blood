@@ -1,0 +1,741 @@
+/// Phase 3 opt-in counted self-loop optimizer (`opt_loops`), gated on
+/// `JitOptions.opt_region == true`.
+///
+/// Detects compact (`2..=12` insns) single-block bottom-tested counted self-loops
+/// (`add`/`sub`/`inc`/`dec` induction GPR + `cmp`/`test` + backward `jcc` to entry `rip`,
+/// or flag-setting `add`/`sub`/`inc`/`dec` + backward `jcc`), with zero `call`, indirect
+/// branches, `LOCK`, system ops, `x87`/`AVX-512`, or writes to `RSP`.
+///
+/// Emits a safe **2x unrolled** inner body guarded by an exact pre-check for both
+/// `trips >= 2` (using the exact wrapped post-iter-0 `iv' = iv +/- step` comparison)
+/// and `budget >= 2 * n`, paired with a scalar remainder iteration for odd counts or
+/// low remaining budget. Every iteration executes in exact program order with exact
+/// per-iteration budget accounting, exact fault/bailout `rip` and `done_count`, and
+/// strictly zero store-to-load forwarding (100% TSO-safe).
+///
+/// Also hoists loop-invariant constants (`mov r, imm`), RIP/invariant-base `lea`, and
+/// read-only `[ro_base, ro_end)` RIP-relative loads that precede the first memory or
+/// potentially-bailing instruction (and skips invariant `mov`/`lea`/`ro_rip` reloads on
+/// the second unrolled copy even when placed later in the body).
+namespace x86_jit
+
+/// Maximum number of x86-64 instructions in a single-block counted self-loop.
+pub const OPT_LOOP_MAX_INSNS: u64 = 12u64
+
+/// Classification of the loop backedge test in a detected counted self-loop.
+@repr(u8)
+@derive(Copy, Eq, Hash, Show)
+pub enum LoopTestKind {
+    /// Separate `cmp iv, bound` at `n - 2` (after `add`/`sub`/`inc`/`dec` of `iv`).
+    Cmp
+    /// Separate `test iv, iv` at `n - 2`.
+    TestZero
+    /// Flag-setting `add`/`sub`/`inc`/`dec` of `iv` directly at `n - 2`.
+    UpdateFlags
+}
+
+/// Detected counted self-loop metadata (`<= 64 B`, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct CountedLoopPlan {
+    pub insn_count: u8
+    pub iv_idx: u8
+    pub iv_reg: x86_ir.Reg
+    pub iv_bits: u8
+    pub iv_is_sub: bool
+    pub iv_is_incdec: bool
+    pub test_kind: LoopTestKind
+    pub bound_is_reg: bool
+    pub bound_reg: x86_ir.Reg
+    pub cc: x86_ir.CondCode
+    /// Bitmask of instruction indices (`0..n-1`) hoistable before the loop header
+    /// (loop-invariant `mov imm` / `lea` / `ro_rip mov` preceding the first fault/bail op).
+    pub hoist_mask: u16
+    /// Bitmask of instruction indices (`0..n-1`) safe to skip on the 2nd unrolled iteration
+    /// (superset of `hoist_mask`).
+    pub inv_mask: u16
+    pub step_imm: u64
+    pub bound_imm: u64
+}
+
+priv fn loop_insn_allowed(ins: x86_ir.DecodedInsn, opts: JitOptions, is_last: bool) -> bool {
+    if check_insn_common(ins).is_some() || ins.is_lock() || has_disallowed_gs(ins, opts, true) {
+        return false
+    }
+    if is_last {
+        let cc = x86_interp.jcc_cond(ins.mnemonic)
+        return cc_has_no_parity(cc)
+            && ins.op_count == 1u8
+            && (ins.op(0u8).kind == .NearBranch || ins.op(0u8).kind == .Imm)
+    }
+    if ins.flow != .Next {
+        return false
+    }
+    match ins.mnemonic {
+        .Nop | .Mov | .Movzx | .Movsx | .Movsxd | .Lea
+        | .Add | .Sub | .Cmp | .And | .Or | .Xor | .Test | .Inc | .Dec | .Neg | .Not
+        | .Adc | .Sbb | .Bswap | .Cbw | .Cwde | .Cdqe | .Cwd | .Cdq | .Cqo | .Xchg
+        | .Shl | .Sal | .Shr | .Sar | .Rol | .Ror
+        | .Movss | .Movsd | .Movups | .Movupd | .Movdqu | .Movaps | .Movapd | .Movdqa
+        | .Addss | .Subss | .Mulss | .Divss | .Sqrtss
+        | .Addsd | .Subsd | .Mulsd | .Divsd | .Sqrtsd
+        | .Addps | .Subps | .Mulps | .Divps | .Addpd | .Subpd | .Mulpd | .Divpd
+        | .Andps | .Andpd | .Orps | .Orpd | .Xorps | .Xorpd
+        | .Pand | .Pandn | .Por | .Pxor | .Paddb | .Paddw | .Paddd | .Paddq => {
+            if ins.mnemonic == .Xchg && insn_has_mem_op(ins) {
+                return false
+            }
+            if ins.mnemonic == .Movsd && ins.op(0u8).kind != .Reg && ins.op(1u8).kind != .Reg {
+                return false
+            }
+            true
+        }
+        .Imul => ins.op_count == 2u8 || ins.op_count == 3u8
+        _ => !x86_interp.cmov_cond(ins.mnemonic).is_none() || !x86_interp.setcc_cond(ins.mnemonic).is_none()
+    }
+}
+
+priv fn loop_insn_write_mask(ins: x86_ir.DecodedInsn) -> u16 {
+    let mn = ins.mnemonic
+    match mn {
+        .Nop | .Cmp | .Test => 0u16
+        .Cbw | .Cwde | .Cdqe => 1u16 << x86_cpu.GPR_RAX.to_u16()
+        .Cwd | .Cdq | .Cqo => 1u16 << x86_cpu.GPR_RDX.to_u16()
+        .Xchg => {
+            let m: u16 = 0u16
+            if ins.op_count >= 1u8 && ins.op(0u8).kind == .Reg && ins.op(0u8).reg.is_gpr() {
+                m |= 1u16 << ins.op(0u8).reg.index().to_u16()
+            }
+            if ins.op_count >= 2u8 && ins.op(1u8).kind == .Reg && ins.op(1u8).reg.is_gpr() {
+                m |= 1u16 << ins.op(1u8).reg.index().to_u16()
+            }
+            m
+        }
+        _ => {
+            if ins.op_count >= 1u8 && ins.op(0u8).kind == .Reg && ins.op(0u8).reg.is_gpr() {
+                1u16 << ins.op(0u8).reg.index().to_u16()
+            } else {
+                0u16
+            }
+        }
+    }
+}
+
+priv fn loop_insn_read_mask(ins: x86_ir.DecodedInsn) -> u16 {
+    let m: u16 = 0u16
+    let mn = ins.mnemonic
+    let start_op: u8 = if mn == .Mov || mn == .Movzx || mn == .Movsx || mn == .Movsxd || mn == .Lea
+        || (mn == .Imul && ins.op_count == 3u8)
+        || !x86_interp.setcc_cond(mn).is_none()
+    {
+        if ins.op_count >= 1u8 && ins.op(0u8).kind == .Mem { 0u8 } else { 1u8 }
+    } else {
+        0u8
+    }
+    for oi in start_op..ins.op_count {
+        let op = ins.op(oi)
+        if op.kind == .Reg && op.reg.is_gpr() {
+            m |= 1u16 << op.reg.index().to_u16()
+        } else if op.kind == .Mem {
+            if !op.mem.base.is_none() && op.mem.base.is_gpr() {
+                m |= 1u16 << op.mem.base.index().to_u16()
+            }
+            if !op.mem.index.is_none() && op.mem.index.is_gpr() {
+                m |= 1u16 << op.mem.index.index().to_u16()
+            }
+        }
+    }
+    match mn {
+        .Cbw | .Cwde | .Cdqe | .Cwd | .Cdq | .Cqo => m |= 1u16 << x86_cpu.GPR_RAX.to_u16()
+        _ => {}
+    }
+    m
+}
+
+priv fn loop_insn_may_fault_or_bail(ins: x86_ir.DecodedInsn) -> bool {
+    if ins.mnemonic != .Lea && insn_has_mem_op(ins) {
+        return true
+    }
+    match ins.mnemonic {
+        .Addss | .Subss | .Mulss | .Divss | .Sqrtss
+        | .Addsd | .Subsd | .Mulsd | .Divsd | .Sqrtsd
+        | .Addps | .Subps | .Mulps | .Divps | .Addpd | .Subpd | .Mulpd | .Divpd => true
+        _ => false
+    }
+}
+
+priv fn parse_iv_update(ins: x86_ir.DecodedInsn) -> Option<(x86_ir.Reg, u8, bool, bool, u64)> {
+    let mn = ins.mnemonic
+    if mn == .Inc || mn == .Dec {
+        if ins.op_count != 1u8 || ins.op(0u8).kind != .Reg || !ins.op(0u8).reg.is_gpr() {
+            return .None
+        }
+        let r = ins.op(0u8).reg
+        let bits = r.bit_width().to_u32()
+        if (bits != 32u32 && bits != 64u32) || r.index() == RSP_IDX {
+            return .None
+        }
+        return .Some((r, bits.to_u8(), mn == .Dec, true, 1u64))
+    }
+    if mn == .Add || mn == .Sub {
+        if ins.op_count != 2u8 || ins.op(0u8).kind != .Reg || ins.op(1u8).kind != .Imm {
+            return .None
+        }
+        let r = ins.op(0u8).reg
+        if !r.is_gpr() || r.index() == RSP_IDX {
+            return .None
+        }
+        let bits = r.bit_width().to_u32()
+        if bits != 32u32 && bits != 64u32 {
+            return .None
+        }
+        let step = eval_imm(ins.op(1u8), bits)
+        if step == 0u64 {
+            return .None
+        }
+        return .Some((r, bits.to_u8(), mn == .Sub, false, step))
+    }
+    .None
+}
+
+priv fn is_loop_invariant_load_or_const(
+    ins: x86_ir.DecodedInsn,
+    all_written: u16,
+    write_count: [u8; 16],
+    opts: JitOptions,
+) -> Option<(u8, bool)> {
+    let mn = ins.mnemonic
+    if ins.op_count != 2u8 || ins.op(0u8).kind != .Reg || !ins.op(0u8).reg.is_gpr() {
+        return .None
+    }
+    let dst = ins.op(0u8).reg
+    let dbits = dst.bit_width().to_u32()
+    if (dbits != 32u32 && dbits != 64u32) || dst.index() == RSP_IDX {
+        return .None
+    }
+    let d_idx = dst.index()
+    if write_count[d_idx.to_u64()] != 1u8 {
+        return .None
+    }
+    let op1 = ins.op(1u8)
+    if mn == .Mov && op1.kind == .Imm {
+        return .Some((d_idx, false))
+    }
+    if mn == .Lea && op1.kind == .Mem {
+        let m = op1.mem
+        if validate_mem(ins, m, true).is_some() {
+            return .None
+        }
+        let base_ok = m.base.is_none()
+            || m.base == .RIP
+            || m.base == .EIP
+            || (m.base.is_gpr() && (all_written & (1u16 << m.base.index().to_u16())) == 0u16)
+        let idx_ok = m.index.is_none()
+            || (m.index.is_gpr() && (all_written & (1u16 << m.index.index().to_u16())) == 0u16)
+        if base_ok && idx_ok {
+            return .Some((d_idx, false))
+        }
+    }
+    if (mn == .Mov || mn == .Movzx || mn == .Movsx || mn == .Movsxd) && op1.kind == .Mem {
+        let sbits = x86_interp.op_bits(ins, 1u8)
+        if is_valid_scalar_width(sbits)
+            && is_ro_rip_mem(opts, op1.mem, ins.addr_size_bits, ins.next_ip(), (sbits / 8u32).to_u64())
+        {
+            return .Some((d_idx, true))
+        }
+    }
+    .None
+}
+
+/// Detect whether `insns` is an eligible single-block counted self-loop (`2..=12` insns).
+pub fn detect_counted_loop(insns: [x86_ir.DecodedInsn], opts: JitOptions) -> Option<CountedLoopPlan> {
+    let n = insns.len()
+    if n < 2u64 || n > OPT_LOOP_MAX_INSNS || n > opts.max_insns.to_u64() {
+        return .None
+    }
+    let entry_rip = insns[0u64].ip
+    let exp_rip = entry_rip
+    let all_written: u16 = 0u16
+    let write_count: [u8; 16] = [0u8; 16]
+    let rsp_bit: u16 = 1u16 << RSP_IDX.to_u16()
+
+    for i in 0u64..n {
+        let ins = insns[i]
+        let is_last = i + 1u64 == n
+        if ins.ip != exp_rip || !loop_insn_allowed(ins, opts, is_last) {
+            return .None
+        }
+        let nxt = ins.next_ip()
+        if nxt <= ins.ip {
+            return .None
+        }
+        exp_rip = nxt
+        if !is_last {
+            let wm = loop_insn_write_mask(ins)
+            if (wm & rsp_bit) != 0u16 {
+                return .None
+            }
+            all_written = all_written | wm
+            for r in 0u8..16u8 {
+                if (wm & (1u16 << r.to_u16())) != 0u16 {
+                    write_count[r.to_u64()] += 1u8
+                }
+            }
+        }
+    }
+
+    let jcc_ins = insns[n - 1u64]
+    let target = jcc_ins.op(0u8).imm
+    if target != entry_rip {
+        return .None
+    }
+    let cc = x86_interp.jcc_cond(jcc_ins.mnemonic)
+    if !cc_has_no_parity(cc) {
+        return .None
+    }
+
+    let test_ins = insns[n - 2u64]
+    let test_kind: LoopTestKind = .UpdateFlags
+    let iv_idx: u8 = 0u8
+    let iv_reg: x86_ir.Reg = .None
+    let iv_bits: u8 = 0u8
+    let iv_is_sub = false
+    let iv_is_incdec = false
+    let step_imm: u64 = 0u64
+    let bound_is_reg = false
+    let bound_reg: x86_ir.Reg = .None
+    let bound_imm: u64 = 0u64
+
+    if n >= 3u64 && (test_ins.mnemonic == .Cmp || test_ins.mnemonic == .Test) && test_ins.op_count == 2u8 {
+        let op0 = test_ins.op(0u8)
+        let op1 = test_ins.op(1u8)
+        if op0.kind != .Reg || !op0.reg.is_gpr() || op0.reg.index() == RSP_IDX {
+            return .None
+        }
+        let tb = op0.reg.bit_width().to_u32()
+        if tb != 32u32 && tb != 64u32 {
+            return .None
+        }
+        if test_ins.mnemonic == .Test {
+            if op1.kind != .Reg || op1.reg != op0.reg {
+                return .None
+            }
+            if cc == .O || cc == .NO || cc == .B || cc == .AE {
+                return .None
+            }
+            test_kind = .TestZero
+        } else {
+            test_kind = .Cmp
+            if op1.kind == .Imm {
+                bound_imm = eval_imm(op1, tb)
+            } else if op1.kind == .Reg && op1.reg.is_gpr() && op1.reg.bit_width().to_u32() == tb && op1.reg.index() != op0.reg.index() && op1.reg.index() != RSP_IDX {
+                if (all_written & (1u16 << op1.reg.index().to_u16())) != 0u16 {
+                    return .None
+                }
+                bound_is_reg = true
+                bound_reg = op1.reg
+            } else {
+                return .None
+            }
+        }
+        let want_reg_idx = op0.reg.index()
+        if write_count[want_reg_idx.to_u64()] != 1u8 {
+            return .None
+        }
+        let found = for i in 0u64..(n - 2u64) {
+            if parse_iv_update(insns[i]) is .Some((r, rb, is_sub, is_id, st)) {
+                if r.index() == want_reg_idx && rb.to_u32() == tb {
+                    iv_idx = i.to_u8()
+                    iv_reg = r
+                    iv_bits = rb
+                    iv_is_sub = is_sub
+                    iv_is_incdec = is_id
+                    step_imm = st
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if !found {
+            return .None
+        }
+    } else if parse_iv_update(test_ins) is .Some((r, rb, is_sub, is_id, st)) {
+        if write_count[r.index().to_u64()] != 1u8 {
+            return .None
+        }
+        if is_id && (cc == .B || cc == .AE || cc == .BE || cc == .A) {
+            return .None
+        }
+        if !is_sub && (cc == .BE || cc == .A) {
+            return .None
+        }
+        test_kind = .UpdateFlags
+        iv_idx = (n - 2u64).to_u8()
+        iv_reg = r
+        iv_bits = rb
+        iv_is_sub = is_sub
+        iv_is_incdec = is_id
+        step_imm = st
+    } else {
+        return .None
+    }
+
+    // Identify hoistable prefix instructions and 2nd-copy-skippable invariants.
+    let hoist_mask: u16 = 0u16
+    let inv_mask: u16 = 0u16
+    let read_so_far: u16 = 0u16
+    let seen_fault_or_bail = false
+    for i in 0u64..(n - 1u64) {
+        let ins = insns[i]
+        let bit: u16 = 1u16 << i.to_u16()
+        if i != iv_idx.to_u64() && !(test_kind != .UpdateFlags && i == n - 2u64) {
+            if is_loop_invariant_load_or_const(ins, all_written, write_count, opts) is .Some((d_idx, is_ro_load)) {
+                let d_bit: u16 = 1u16 << d_idx.to_u16()
+                let read_before = (read_so_far & d_bit) != 0u16
+                if !read_before && !seen_fault_or_bail && !is_ro_load {
+                    hoist_mask |= bit
+                    inv_mask |= bit
+                } else if !read_before && !seen_fault_or_bail && is_ro_load {
+                    // First mem op is a read-only RIP-relative load: hoisting above loop_header
+                    // keeps exact fault point on iter 0 and avoids reloading every iteration.
+                    hoist_mask |= bit
+                    inv_mask |= bit
+                } else if !read_before {
+                    inv_mask |= bit
+                }
+            }
+        }
+        read_so_far = read_so_far | loop_insn_read_mask(ins)
+        if loop_insn_may_fault_or_bail(ins) {
+            seen_fault_or_bail = true
+        }
+    }
+
+    .Some(CountedLoopPlan {
+        insn_count: n.to_u8()
+        iv_idx
+        iv_reg
+        iv_bits
+        iv_is_sub
+        iv_is_incdec
+        test_kind
+        bound_is_reg
+        bound_reg
+        cc
+        hoist_mask
+        inv_mask
+        step_imm
+        bound_imm
+    })
+}
+
+/// Map x86 `cc` to the ARM64 condition code (0..13) representing `cc == true`
+/// given `FlagSrc` (`.Sub`, `.Add`, `.IncDec`, `.Logic`).
+priv fn loop_a64_cond(plan: CountedLoopPlan) -> u32 {
+    match plan.test_kind {
+        .Cmp => sub_cond_code(plan.cc)
+        .TestZero => sub_cond_code(plan.cc)
+        .UpdateFlags => {
+            if plan.iv_is_sub {
+                sub_cond_code(plan.cc)
+            } else {
+                match plan.cc {
+                    .B => a64_encode.HS
+                    .AE => a64_encode.LO
+                    _ => sub_cond_code(plan.cc)
+                }
+            }
+        }
+    }
+}
+
+/// Emit the exact pre-iteration-0 check testing whether iteration 0's `jcc` will be
+/// taken (meaning at least 2 iterations remain). Returns the branch position jumping to
+/// `scalar_iter` when iteration 0 will NOT loop back. Clobbers `R_T0`, `R_T1`, `R_T2`, `NZCV`.
+priv fn emit_trips_ge2_check(mut em: Emitter, plan: CountedLoopPlan) -> u64 {
+    let is_64 = plan.iv_bits == 64u8
+    let rw: a64_encode.RegWidth = if is_64 { .W64 } else { .W32 }
+    let aop: a64_encode.AddSubOp = if plan.iv_is_sub { .Sub } else { .Add }
+    let iv_r: u32 = if em.opts.pin_regs {
+        hg(plan.iv_reg.index())
+    } else {
+        emit_load_gpr(mut em, plan.iv_reg, R_T0)
+        R_T0
+    }
+    let set_f: a64_encode.SetFlags = if plan.test_kind == .UpdateFlags { .Yes } else { .No }
+    if plan.step_imm < 4096u64 {
+        em.a.addsub_ri(rw, aop, set_f, R_T2, iv_r, plan.step_imm.to_u32(), .Lsl0)
+    } else {
+        em.a.mov_imm(is_64, R_T1, plan.step_imm)
+        em.a.addsub_rr(rw, aop, set_f, R_T2, iv_r, R_T1, 0u32)
+    }
+    match plan.test_kind {
+        .TestZero => {
+            em.a.addsub_ri(rw, .Sub, .Yes, R_ZR, R_T2, 0u32, .Lsl0)
+        }
+        .Cmp => {
+            if plan.bound_is_reg {
+                let br: u32 = if em.opts.pin_regs {
+                    hg(plan.bound_reg.index())
+                } else {
+                    emit_load_gpr(mut em, plan.bound_reg, R_T1)
+                    R_T1
+                }
+                em.a.addsub_rr(rw, .Sub, .Yes, R_ZR, R_T2, br, 0u32)
+            } else if plan.bound_imm < 4096u64 {
+                em.a.addsub_ri(rw, .Sub, .Yes, R_ZR, R_T2, plan.bound_imm.to_u32(), .Lsl0)
+            } else {
+                em.a.mov_imm(is_64, R_T1, plan.bound_imm)
+                em.a.addsub_rr(rw, .Sub, .Yes, R_ZR, R_T2, R_T1, 0u32)
+            }
+        }
+        .UpdateFlags => {}
+    }
+    let cont_cc = loop_a64_cond(plan)
+    em.a.bcond(cont_cc ^ 1u32)
+}
+
+/// Emit the body instructions `0..n-1` of a counted loop, skipping indices in `skip_mask`.
+/// Returns `false` if any instruction unexpectedly fails to lower (triggering fallback).
+priv fn emit_loop_body_copy(
+    mut em: Emitter,
+    insns: [x86_ir.DecodedInsn],
+    n: u64,
+    live: [u8],
+    skip_mask: u16,
+    mut facts: OptFacts,
+    mut stats: RegionStats,
+) -> bool {
+    let body_n = n - 1u64
+    for i in 0u64..body_n {
+        let bit: u16 = 1u16 << i.to_u16()
+        if (skip_mask & bit) != 0u16 {
+            continue
+        }
+        let ins = insns[i]
+        let step = opt_emit_non_term(
+            mut em,
+            ins,
+            live[i + 1u64],
+            false,
+            i.to_u32(),
+            ins.ip,
+            mut facts,
+            mut stats,
+        )
+        if step != .Continue {
+            return false
+        }
+    }
+    true
+}
+
+/// Compile a detected single-block counted self-loop into a safe 2x unrolled ARM64 block.
+/// Returns `.None` on any unexpected bailout/overflow so the caller falls back cleanly.
+priv fn compile_counted_loop(
+    insns: [x86_ir.DecodedInsn],
+    plan: CountedLoopPlan,
+    opts: JitOptions,
+    exit_live_flags: u8,
+    stub_opts: StubCompileOptions,
+) -> Option<CompiledRegion> {
+    let n = plan.insn_count.to_u64()
+    if n < 2u64 || n > OPT_LOOP_MAX_INSNS || n > insns.len() {
+        return .None
+    }
+    let n32 = n.to_u32()
+    let entry_rip = insns[0u64].ip
+    let fall_rip = insns[n - 1u64].next_ip()
+    let guest_bytes = insns_byte_span(insns, n)
+    if guest_bytes > std.u32.MAX.to_u64() {
+        return .None
+    }
+    let exit_mask = exit_live_flags & F_ALL
+
+    // Compute exact liveness for a single iteration ending at `jcc`:
+    // - `iter1_live` and `scalar_live` keep `F_ALL` live at `jcc` exit so cold `StepLimit`
+    //   exits to `entry_rip` can flush exact flags (hot backedge only flushes `entry_live_in`).
+    let iter1_live = compute_block_liveness(insns[0u64..n], opts, F_ALL)
+    let entry_live_in = if iter1_live.is_empty() { F_ALL } else { iter1_live[0u64] & F_ALL }
+    // `iter0` omits the `jcc` and flows directly into `iter1`, so its live-out is `entry_live_in`.
+    let iter0_live = compute_block_liveness(insns[0u64..(n - 1u64)], opts, entry_live_in)
+
+    let em = emitter_new(entry_rip, opts)
+    em.stub_opts = stub_opts
+    let is_pinned = opts.pin_regs
+    if is_pinned {
+        let (uses_xmm, _) = prescan_pinned_block(insns[0u64..n], n32)
+        // Always guard entry budget on loops (`has_backedge == true`), even under `budget_light`.
+        emit_pinned_prologue(mut em, uses_xmm, true)
+    } else {
+        emit_prologue(mut em)
+    }
+
+    let stats = RegionStats {}
+    let hoist_facts = opt_facts_top()
+    // 1. Emit hoistable prefix (loop-invariant `mov imm` / `lea` / `ro_rip mov` before first fault/bail).
+    if plan.hoist_mask != 0u16 {
+        for i in 0u64..(n - 1u64) {
+            let bit: u16 = 1u16 << i.to_u16()
+            if (plan.hoist_mask & bit) != 0u16 {
+                let ins = insns[i]
+                let step = opt_emit_non_term(mut em, ins, F_ALL, false, i.to_u32(), ins.ip, mut hoist_facts, mut stats)
+                if step != .Continue {
+                    return .None
+                }
+            }
+        }
+    }
+
+    // 2. Unrolled loop header: verify `trips >= 2` and `budget >= 2 * n`.
+    let unroll_check_pos = em.a.pos()
+    em.flags = flag_state_mem_all()
+    em.mxcsr_checked = false
+    em.mxcsr_no_daz_checked = false
+    em.ymm_clean_mask = 0u16
+    let not_two = emit_trips_ge2_check(mut em, plan)
+    let low_bud: u64 = if is_pinned {
+        // Entry (or backedge) already pre-debited `n * 8`; need another `n * 8` for iter 1.
+        em.a.addsub_ri(.W64, .Sub, .Yes, R_ZR, PINNED_BUDGET_REG, n32 * 8u32, .Lsl0)
+        em.a.bcond(a64_encode.LT)
+    } else {
+        // Unpinned has not yet debited iter 0; need `2 * n` total.
+        em.a.addsub_ri(.W64, .Sub, .Yes, R_ZR, R_BUDGET, n32 * 2u32, .Lsl0)
+        em.a.bcond(a64_encode.LT)
+    }
+
+    // 3. Unrolled iteration 0 (omits `jcc`; `cmp` is also elided when `entry_live_in == 0`).
+    let f0 = clone_facts(hoist_facts)
+    f0.flags = flag_known_none()
+    if !emit_loop_body_copy(mut em, insns, n, iter0_live.view_of(), plan.hoist_mask, mut f0, mut stats) {
+        return .None
+    }
+    // Commit iter 0's budget (and pre-debit iter 1's budget in pinned mode) without touching `NZCV`.
+    if is_pinned {
+        em.a.addsub_ri(.W64, .Sub, .No, PINNED_BUDGET_REG, PINNED_BUDGET_REG, n32 * 8u32, .Lsl0)
+    } else {
+        em.a.addsub_ri(.W64, .Sub, .No, R_BUDGET, R_BUDGET, n32, .Lsl0)
+    }
+
+    // 4. Unrolled iteration 1 (also skips any later loop-invariant reloads in `inv_mask`).
+    let f1 = clone_facts(f0)
+    if !emit_loop_body_copy(mut em, insns, n, iter1_live.view_of(), plan.inv_mask, mut f1, mut stats) {
+        return .None
+    }
+
+    // Evaluate loop continuation condition after iter 1.
+    let ec1 = eval_cond_live(mut em, plan.cc, R_T2)
+    let exit_fall_br1: u64 = match ec1 {
+        .Host(a64_cc) => em.a.bcond(a64_cc ^ 1u32)
+        .Reg { reg, inv } => if inv { em.a.cbnz(false, reg) } else { em.a.cbz(false, reg) }
+        .Const(true) => std.u64.MAX
+        .Const(false) => em.a.b()
+    }
+    let iter1_flag_snap = em.flags
+    let back_exit_br: u64 = if ec1 != .Const(false) {
+        if is_pinned {
+            em.a.addsub_ri(.W64, .Sub, .No, PINNED_BUDGET_REG, PINNED_BUDGET_REG, n32 * 8u32, .Lsl0)
+            let be = em.a.tbnz(PINNED_BUDGET_REG, 63u32)
+            flush_and_clobber_nzcv(mut em, entry_live_in)
+            let back = em.a.b()
+            em.a.patch(back, unroll_check_pos)
+            be
+        } else {
+            // Subtract `2 * n` without `S` (preserving `NZCV` for cold `back_exit` flush):
+            // negative iff remaining budget after iter 1 is `< n`.
+            em.a.addsub_ri(.W64, .Sub, .No, R_BUDGET, R_BUDGET, n32 * 2u32, .Lsl0)
+            let be = em.a.tbnz(R_BUDGET, 63u32)
+            em.a.addsub_ri(.W64, .Add, .No, R_BUDGET, R_BUDGET, n32, .Lsl0)
+            flush_and_clobber_nzcv(mut em, entry_live_in)
+            let back = em.a.b()
+            em.a.patch(back, unroll_check_pos)
+            be
+        }
+    } else {
+        std.u64.MAX
+    }
+
+    // 5. Cold exit when iter 1 looped back but budget ran out.
+    if back_exit_br != std.u64.MAX {
+        em.a.bind(back_exit_br)
+        em.flags = iter1_flag_snap
+        flush_and_clobber_nzcv(mut em, F_ALL)
+        if is_pinned {
+            em.a.addsub_ri(.W64, .Add, .No, PINNED_BUDGET_REG, PINNED_BUDGET_REG, n32 * 8u32, .Lsl0)
+        } else {
+            // Restore the speculative second `n` subtracted above (net debit = `n` for iter 1).
+            em.a.addsub_ri(.W64, .Add, .No, R_BUDGET, R_BUDGET, n32, .Lsl0)
+        }
+        emit_static_exit(mut em, entry_rip, .CondBranch, .CondTaken)
+    }
+
+    // 6. Normal fallthrough exit from iter 1.
+    if exit_fall_br1 != std.u64.MAX {
+        em.a.bind(exit_fall_br1)
+        em.flags = iter1_flag_snap
+        flush_and_clobber_nzcv(mut em, exit_mask)
+        if !is_pinned {
+            em.a.addsub_ri(.W64, .Sub, .No, R_BUDGET, R_BUDGET, n32, .Lsl0)
+        }
+        emit_static_exit(mut em, fall_rip, .Fallthrough, .CondFallthrough)
+    }
+
+    // 7. Scalar remainder / low-budget iteration.
+    em.a.bind(not_two)
+    em.a.bind(low_bud)
+    em.flags = flag_state_mem_all()
+    em.mxcsr_checked = false
+    em.mxcsr_no_daz_checked = false
+    em.ymm_clean_mask = 0u16
+    let fs = clone_facts(hoist_facts)
+    fs.flags = flag_known_none()
+    if !emit_loop_body_copy(mut em, insns, n, iter1_live.view_of(), plan.hoist_mask, mut fs, mut stats) {
+        return .None
+    }
+    let ecs = eval_cond_live(mut em, plan.cc, R_T2)
+    let scalar_flag_snap = em.flags
+    let taken_br_s: u64 = match ecs {
+        .Host(a64_cc) => em.a.bcond(a64_cc)
+        .Reg { reg, inv } => if inv { em.a.cbz(false, reg) } else { em.a.cbnz(false, reg) }
+        .Const(true) => em.a.b()
+        .Const(false) => std.u64.MAX
+    }
+    if ecs != .Const(true) {
+        flush_and_clobber_nzcv(mut em, exit_mask)
+        if !is_pinned {
+            em.a.addsub_ri(.W64, .Sub, .No, R_BUDGET, R_BUDGET, n32, .Lsl0)
+        }
+        emit_static_exit(mut em, fall_rip, .Fallthrough, .CondFallthrough)
+    }
+    if taken_br_s != std.u64.MAX {
+        em.a.bind(taken_br_s)
+        em.flags = scalar_flag_snap
+        flush_and_clobber_nzcv(mut em, F_ALL)
+        if !is_pinned {
+            em.a.addsub_ri(.W64, .Sub, .No, R_BUDGET, R_BUDGET, n32, .Lsl0)
+        }
+        emit_static_exit(mut em, entry_rip, .CondBranch, .CondTaken)
+    }
+
+    emit_epilogue_and_patch(mut em, n32)
+    if em.a.overflow() {
+        return .None
+    }
+    let stub_sites = std.mem.replace(mut em.stub_sites, [])
+    let is_guarded = em.has_guarded_ind_call
+    let meta = match move (try em.finish_block(guest_bytes.to_u32(), n32, .CondBranch, fall_rip, entry_rip)) {
+        .Ok(m) => move m
+        .Err(_) => return .None
+    }
+    stats.loops_unrolled = 1u32
+    .Some(CompiledRegion {
+        stub_block: CompiledStubBlock {
+            block: move meta.block
+            stub_sites: move stub_sites
+            is_guarded_indirect_call: is_guarded
+            bail_kinds: move meta.bail_kinds
+        }
+        stats
+        entry_insn_count: n32
+    })
+}

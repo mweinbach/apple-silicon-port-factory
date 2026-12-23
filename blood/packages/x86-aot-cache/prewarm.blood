@@ -140,6 +140,10 @@ pub struct PrewarmOptions {
     /// When `jit.use_stubs` is `true`, probe before pushing the return address on indirect
     /// `call r/m64` (`W6-H3` host-hook safety; defaults to `true` for offline AOT).
     pub guard_indirect_calls: bool = true
+    /// Optional guest hook VAs excluded from Phase 3 `opt_region` multi-block merging,
+    /// leaf-call inlining, 1-hop inter-block flag peeking, and trailing `b next` trimming
+    /// (sorted internally so callers may pass VAs in any order).
+    pub skip_hook_vas: Vec<u64> = []
 }
 
 /// Default `PrewarmOptions` (`x86_jit.JitOptions.default()`, `standard_stub_offs()`,
@@ -164,6 +168,7 @@ pub fn PrewarmOptions.default() -> PrewarmOptions {
         threads: default_prewarm_threads()
         profile_roots: []
         guard_indirect_calls: true
+        skip_hook_vas: []
     }
 }
 
@@ -218,6 +223,8 @@ pub struct PrewarmStats {
     pub host_code_words: u64 = 0u64
     pub links_emitted: u64 = 0u64
     pub scheduled_edges: u64 = 0u64
+    pub trimmed_tail_branches: u64 = 0u64
+    pub trimmed_tail_words: u64 = 0u64
     pub stub_banks: u64 = 0u64
     pub truncated_by_limit: bool = false
 }
@@ -543,10 +550,12 @@ priv struct BatchOutcome {
     kind: ItemOutcomeKind
     edges: Vec<EdgeSpec>
     jt_found: bool
+    opt_stats: x86_jit.RegionStats
 }
 
 priv struct PrewarmState {
     stats: PrewarmStats
+    opt: aot_format.OptStats
     skipped: Vec<SkippedBlock>
     visited: Set<u64>
     queue: Vec<QueueItem>
@@ -725,6 +734,7 @@ priv fn schedule_chunk_order(
     order: [(u64, u64)],
     chunk_lo: u64,
     chunk_len: u64,
+    include_cond_fall: bool = false,
 ) -> Option<(Vec<u64>, u64)> {
     if chunk_len < 2u64 {
         return .None
@@ -771,6 +781,15 @@ priv fn schedule_chunk_order(
                 break
             }
         }
+        if !has_target && include_cond_fall {
+            for l in blk.links {
+                if l.kind == .CondFallthrough {
+                    target = l.target_rip
+                    has_target = true
+                    break
+                }
+            }
+        }
         if !has_target {
             continue
         }
@@ -784,11 +803,189 @@ priv fn schedule_chunk_order(
     aot_format.layout.order(chunk_len, edges.view_of())
 }
 
+priv fn is_exit_mov_imm_word(w: u32) -> bool {
+    let rd = w & 0x1Fu32
+    if rd != 0u32 && rd != 6u32 {
+        return false
+    }
+    let is_movz = (w & 0x7F80_0000u32) == 0x5280_0000u32
+    let is_movk = (w & 0x7F80_0000u32) == 0x7280_0000u32
+    let is_movn = (w & 0x7F80_0000u32) == 0x1280_0000u32
+    let is_orr_zr = (w & 0x7F80_03E0u32) == 0x3200_03E0u32
+    is_movz || is_movk || is_movn || is_orr_zr
+}
+
+/// Return `true` iff no PC-relative branch in `words[0..limit]` jumps strictly past `limit`
+/// and no `ADR`/`ADRP`/literal load references `>= limit` (where `limit` becomes the
+/// immediately-following adjacent block's entry after tail trimming).
+@overflow(wrap)
+priv fn no_pc_rel_past_limit(words: [u32], limit: u64) -> bool {
+    let lim_i = limit.to_i64()
+    for i in 0u64..limit {
+        let w = words[i]
+        let ii = i.to_i64()
+        if (w & 0x7C00_0000u32) == 0x1400_0000u32 {
+            let tgt = ii + sign_extend_u32(w & 0x03FF_FFFFu32, 26u32)
+            if tgt < 0i64 || tgt > lim_i {
+                return false
+            }
+        } else if (w & 0xFF00_0010u32) == 0x5400_0000u32 || (w & 0x7E00_0000u32) == 0x3400_0000u32 {
+            let tgt = ii + sign_extend_u32((w >> 5) & 0x0007_FFFFu32, 19u32)
+            if tgt < 0i64 || tgt > lim_i {
+                return false
+            }
+        } else if (w & 0x7E00_0000u32) == 0x3600_0000u32 {
+            let tgt = ii + sign_extend_u32((w >> 5) & 0x3FFFu32, 14u32)
+            if tgt < 0i64 || tgt > lim_i {
+                return false
+            }
+        } else if (w & 0x9F00_0000u32) == 0x1000_0000u32 {
+            let imm21 = (((w >> 5) & 0x0007_FFFFu32) << 2) | ((w >> 29) & 3u32)
+            let tgt_b = ii * 4i64 + sign_extend_u32(imm21, 21u32)
+            if tgt_b < 0i64 || tgt_b >= lim_i * 4i64 {
+                return false
+            }
+        } else if (w & 0x9F00_0000u32) == 0x9000_0000u32 {
+            return false
+        } else if (w & 0x3B00_0000u32) == 0x1800_0000u32 {
+            let tgt = ii + sign_extend_u32((w >> 5) & 0x0007_FFFFu32, 19u32)
+            if tgt < 0i64 || tgt >= lim_i {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// If `prev_blk` (pinned) is placed immediately before `next_blk` (pinned,
+/// `chain_entry_offset == 0`) in the same bank and `next_blk` is not in `skip_hook_vas`,
+/// check whether `prev_blk` ends with either:
+/// 1. a single unconditional `B` (`0x1400_0000`) at `wlen - 1` linked to `next_blk.entry_rip`, or
+/// 2. a pinned `x86_jit` static exit tail `[NOP (link -> next_blk); mov_imm x0[, w6]; B stub]`
+///    at `site..wlen` with `site >= 1`.
+/// Returns `.Some((new_word_len, dropped_link_idx))` when trimming is strictly semantics-preserving.
+priv fn check_trimmable_tail(
+    prev_blk: x86_jit.CompiledBlock,
+    prev_sites: [x86_jit.StubPatchSite],
+    next_blk: x86_jit.CompiledBlock,
+    has_stub_offs: bool,
+    skip_hook_vas: [u64],
+) -> Option<(u64, u64)> {
+    if !prev_blk.is_pinned || !next_blk.is_pinned || next_blk.chain_entry_offset != 0u32 {
+        return .None
+    }
+    if prev_blk.entry_rip == next_blk.entry_rip {
+        return .None
+    }
+    if !skip_hook_vas.is_empty()
+        && aot_format.range_hits_sorted_va(skip_hook_vas, next_blk.entry_rip, next_blk.guest_bytes)
+    {
+        return .None
+    }
+    let words = prev_blk.aot_words.view_of()
+    let wlen = words.len()
+    if wlen < 2u64 || wlen > std.u32.MAX.to_u64() {
+        return .None
+    }
+    let links = prev_blk.links.view_of()
+    let target = next_blk.entry_rip
+
+    // Case 1: trailing unconditional `B` at `wlen - 1`.
+    let last_idx = wlen - 1u64
+    let last_w = words[last_idx]
+    if (last_w & 0xFC00_0000u32) == 0x1400_0000u32 {
+        let match_li = std.u64.MAX
+        for li in 0u64..links.len() {
+            let l = links[li]
+            if l.word_offset.to_u64() == last_idx {
+                if match_li == std.u64.MAX
+                    && (l.kind == .Fallthrough || l.kind == .DirectBranch)
+                    && l.target_rip == target
+                {
+                    match_li = li
+                } else {
+                    return .None
+                }
+            }
+        }
+        if match_li != std.u64.MAX {
+            for s in prev_sites {
+                if s.word_offset.to_u64() >= last_idx {
+                    return .None
+                }
+            }
+            if no_pc_rel_past_limit(words, last_idx) {
+                return .Some((last_idx, match_li))
+            }
+        }
+    }
+
+    // Case 2: pinned `emit_static_exit` tail `NOP; mov_imm x0[, movz w6]; B stub`.
+    if !has_stub_offs || wlen < 4u64 || last_w != x86_jit.A64_NOP {
+        return .None
+    }
+    let tail_stub_ok = false
+    let tail_stub_idx = std.u64.MAX
+    for si in 0u64..prev_sites.len() {
+        let s = prev_sites[si]
+        if s.word_offset.to_u64() == last_idx {
+            if s.kind == .BudgetExit || s.kind == .Exit {
+                tail_stub_ok = true
+                tail_stub_idx = si
+            } else {
+                return .None
+            }
+        }
+    }
+    if !tail_stub_ok {
+        return .None
+    }
+    let match_li = std.u64.MAX
+    let site: u64 = 0u64
+    for li in 0u64..links.len() {
+        let l = links[li]
+        if l.orig_word == x86_jit.A64_NOP
+            && (l.kind == .Fallthrough || l.kind == .DirectBranch)
+            && l.target_rip == target
+            && l.word_offset.to_u64() >= 1u64
+            && l.word_offset.to_u64() + 2u64 <= last_idx
+        {
+            if match_li == std.u64.MAX || l.word_offset.to_u64() > site {
+                match_li = li
+                site = l.word_offset.to_u64()
+            }
+        }
+    }
+    if match_li == std.u64.MAX || words[site] != x86_jit.A64_NOP {
+        return .None
+    }
+    for li in 0u64..links.len() {
+        if li != match_li && links[li].word_offset.to_u64() >= site {
+            return .None
+        }
+    }
+    for si in 0u64..prev_sites.len() {
+        if si != tail_stub_idx && prev_sites[si].word_offset.to_u64() >= site {
+            return .None
+        }
+    }
+    for wi in (site + 1u64)..last_idx {
+        if !is_exit_mov_imm_word(words[wi]) {
+            return .None
+        }
+    }
+    if !no_pc_rel_past_limit(words, site) {
+        return .None
+    }
+    .Some((site, match_li))
+}
+
 priv fn emit_block_words_into_bank(
     mut img: aot_format.Image,
     mut compiled: Vec<x86_jit.CompiledBlock>,
     mut stub_sites: Vec<Vec<x86_jit.StubPatchSite>>,
     idx: u64,
+    emit_wlen: u64,
     cur_bank_off: u64,
     stub_offs_opt: Option<x86_jit.StubBankOffsets>,
 ) -> (u32, u32) fails { AotCacheError } {
@@ -799,17 +996,22 @@ priv fn emit_block_words_into_bank(
     if off > std.u32.MAX.to_u64() {
         fail .Format(.Overflow)
     }
-    let wlen = compiled[idx].aot_words.len()
+    let orig_wlen = compiled[idx].aot_words.len()
+    let wlen = std.num.min(emit_wlen, orig_wlen)
     if wlen > std.u32.MAX.to_u64() {
         fail .Format(.Overflow)
     }
-    for w in compiled[idx].aot_words {
-        img.code.push(w)
+    for wi in 0u64..wlen {
+        img.code.push(compiled[idx].aot_words[wi])
     }
     if stub_offs_opt is .Some(soffs) && idx < stub_sites.len() && !stub_sites[idx].is_empty() {
         for site in stub_sites[idx] {
             let swo = site.word_offset.to_u64()
             if swo >= wlen {
+                if swo < orig_wlen {
+                    // Trimmed unreachable fallback stub site.
+                    continue
+                }
                 fail .Format(.InvalidLink)
             }
             let site_region_off = checked_add_u64_err(off, swo * aot_format.CODE_WORD_BYTES)?
@@ -834,7 +1036,8 @@ priv fn pack_image(
     schedule_layout: bool,
 ) -> aot_format.Image fails { AotCacheError } {
     let empty_sites: Vec<Vec<x86_jit.StubPatchSite>> = []
-    pack_image_with_stubs(mut compiled, mut empty_sites, stubs, .None, mut stats, schedule_layout)?
+    let empty_skip: [u64; 0] = []
+    pack_image_full(mut compiled, mut empty_sites, stubs, .None, mut stats, schedule_layout, false, empty_skip)?
 }
 
 priv fn pack_image_with_stubs(
@@ -844,6 +1047,20 @@ priv fn pack_image_with_stubs(
     stub_offs_opt: Option<x86_jit.StubBankOffsets>,
     mut stats: PrewarmStats,
     schedule_layout: bool,
+) -> aot_format.Image fails { AotCacheError } {
+    let empty_skip: [u64; 0] = []
+    pack_image_full(mut compiled, mut stub_sites, stubs, stub_offs_opt, mut stats, schedule_layout, false, empty_skip)?
+}
+
+priv fn pack_image_full(
+    mut compiled: Vec<x86_jit.CompiledBlock>,
+    mut stub_sites: Vec<Vec<x86_jit.StubPatchSite>>,
+    stubs: aot_format.AotStubOffs,
+    stub_offs_opt: Option<x86_jit.StubBankOffsets>,
+    mut stats: PrewarmStats,
+    schedule_layout: bool,
+    opt_region: bool,
+    skip_hook_vas: [u64],
 ) -> aot_format.Image fails { AotCacheError } {
     let img = aot_format.Image.new()
     let stub_offs: [u32; 18] = [0u32; 18]
@@ -917,44 +1134,68 @@ priv fn pack_image_with_stubs(
 
         let chunk_len = pos - chunk_start
         let perm_opt: Option<(Vec<u64>, u64)> = if schedule_layout {
-            schedule_chunk_order(compiled.view_of(), order.view_of(), chunk_start, chunk_len)
+            schedule_chunk_order(compiled.view_of(), order.view_of(), chunk_start, chunk_len, opt_region)
         } else {
             .None
         }
 
-        let hot_offs: Vec<u32> = Vec.filled(chunk_len, 0u32)
-        let word_counts: Vec<u32> = Vec.filled(chunk_len, 0u32)
+        let phys: Vec<u64> = Vec.with_capacity(chunk_len)
         if perm_opt is .Some((perm, extra)) {
             img.scheduled_edges += extra
             stats.scheduled_edges += extra
             for p in 0u64..perm.len() {
-                let bi = perm[p]
-                let idx = order[chunk_start + bi].1
-                let (off32, wlen32) = emit_block_words_into_bank(
-                    mut img,
-                    mut compiled,
-                    mut stub_sites,
-                    idx,
-                    cur_bank_off,
-                    stub_offs_opt,
-                )?
-                hot_offs[bi] = off32
-                word_counts[bi] = wlen32
+                phys.push(perm[p])
             }
         } else {
             for bi in 0u64..chunk_len {
-                let idx = order[chunk_start + bi].1
-                let (off32, wlen32) = emit_block_words_into_bank(
-                    mut img,
-                    mut compiled,
-                    mut stub_sites,
-                    idx,
-                    cur_bank_off,
-                    stub_offs_opt,
-                )?
-                hot_offs[bi] = off32
-                word_counts[bi] = wlen32
+                phys.push(bi)
             }
+        }
+
+        let trim_lens: Vec<u64> = Vec.with_capacity(chunk_len)
+        let drop_link: Vec<u64> = Vec.filled(chunk_len, std.u64.MAX)
+        for bi in 0u64..chunk_len {
+            trim_lens.push(compiled[order[chunk_start + bi].1].aot_words.len())
+        }
+        if opt_region && phys.len() >= 2u64 {
+            let has_soffs = stub_offs_opt.is_some()
+            let empty_sv: Vec<x86_jit.StubPatchSite> = []
+            for p in 0u64..(phys.len() - 1u64) {
+                let prev_bi = phys[p]
+                let next_bi = phys[p + 1u64]
+                let prev_idx = order[chunk_start + prev_bi].1
+                let next_idx = order[chunk_start + next_bi].1
+                let ps_view = if prev_idx < stub_sites.len() {
+                    stub_sites[prev_idx].view_of()
+                } else {
+                    empty_sv.view_of()
+                }
+                if check_trimmable_tail(compiled[prev_idx], ps_view, compiled[next_idx], has_soffs, skip_hook_vas) is .Some((new_len, dli)) {
+                    let old_len = trim_lens[prev_bi]
+                    trim_lens[prev_bi] = new_len
+                    drop_link[prev_bi] = dli
+                    stats.trimmed_tail_branches += 1u64
+                    stats.trimmed_tail_words += old_len - new_len
+                }
+            }
+        }
+
+        let hot_offs: Vec<u32> = Vec.filled(chunk_len, 0u32)
+        let word_counts: Vec<u32> = Vec.filled(chunk_len, 0u32)
+        for p in 0u64..phys.len() {
+            let bi = phys[p]
+            let idx = order[chunk_start + bi].1
+            let (off32, wlen32) = emit_block_words_into_bank(
+                mut img,
+                mut compiled,
+                mut stub_sites,
+                idx,
+                trim_lens[bi],
+                cur_bank_off,
+                stub_offs_opt,
+            )?
+            hot_offs[bi] = off32
+            word_counts[bi] = wlen32
         }
 
         // Shared monotone `cold_off` preserves `Image.block_at_offset` even when hot
@@ -980,6 +1221,9 @@ priv fn pack_image_with_stubs(
             let blks_links = compiled[idx].links.view_of()
             let n_lk = blks_links.len()
             for li in 0u64..n_lk {
+                if li == drop_link[bi] {
+                    continue
+                }
                 let l = blks_links[li]
                 if l.orig_word != x86_jit.A64_NOP {
                     // Direct `±1 MiB` `b.cond`/`cbz`/`cbnz` `CondTaken` links are paired onto
@@ -1064,6 +1308,7 @@ priv fn skip_or_reanalyze(va: u64, reanalyze: bool, rip: u64, reason: SkipReason
         kind: if reanalyze { .Reanalyzed } else { .Skipped { rip, reason } }
         edges: []
         jt_found: false
+        opt_stats: x86_jit.RegionStats {}
     }
 }
 
@@ -1099,8 +1344,12 @@ priv fn target_entry_live_flags(
     pdata: [PdataRange],
     cfg: CompileConfig,
     cur_root: Option<u32>,
+    skip_hook_vas: [u64],
     target_va: u64,
 ) -> u8 {
+    if !skip_hook_vas.is_empty() && aot_format.range_hits_sorted_va(skip_hook_vas, target_va, 1u32) {
+        return x86_jit.FLAG_ALL
+    }
     let .Some(dst_rva) = va_to_exec_rva(spans, cfg.base_va, target_va) else {
         return x86_jit.FLAG_ALL
     }
@@ -1157,6 +1406,7 @@ priv fn compute_exit_live_flags(
     pdata: [PdataRange],
     cfg: CompileConfig,
     cur_root: Option<u32>,
+    skip_hook_vas: [u64],
     insns: [x86_ir.DecodedInsn],
 ) -> u8 {
     if !cfg.jit.pin_regs || insns.is_empty() {
@@ -1173,14 +1423,14 @@ priv fn compute_exit_live_flags(
         .Next => {
             let nxt = last.next_ip()
             if nxt > last.ip {
-                target_entry_live_flags(data, spans, pdata, cfg, cur_root, nxt)
+                target_entry_live_flags(data, spans, pdata, cfg, cur_root, skip_hook_vas, nxt)
             } else {
                 x86_jit.FLAG_ALL
             }
         }
         .UnconditionalBranch => {
             if last_tgt != 0u64 {
-                target_entry_live_flags(data, spans, pdata, cfg, cur_root, last_tgt)
+                target_entry_live_flags(data, spans, pdata, cfg, cur_root, skip_hook_vas, last_tgt)
             } else {
                 x86_jit.FLAG_ALL
             }
@@ -1188,18 +1438,192 @@ priv fn compute_exit_live_flags(
         .ConditionalBranch => {
             let nxt = last.next_ip()
             let fall_live = if nxt > last.ip {
-                target_entry_live_flags(data, spans, pdata, cfg, cur_root, nxt)
+                target_entry_live_flags(data, spans, pdata, cfg, cur_root, skip_hook_vas, nxt)
             } else {
                 x86_jit.FLAG_ALL
             }
             if fall_live == x86_jit.FLAG_ALL || last_tgt == 0u64 {
                 x86_jit.FLAG_ALL
             } else {
-                fall_live | target_entry_live_flags(data, spans, pdata, cfg, cur_root, last_tgt)
+                fall_live | target_entry_live_flags(data, spans, pdata, cfg, cur_root, skip_hook_vas, last_tgt)
             }
         }
         _ => x86_jit.FLAG_ALL
     }
+}
+
+/// Pure, order-independent BFS candidate gatherer for Phase 3 `opt_region` compilation
+/// (up to 16 decoded candidate blocks within the same `.pdata` function root — plus
+/// `.pdata`-less or same-root pure leaf-call targets — respecting `skip_hook_vas`).
+priv fn gather_region_candidates(
+    data: [u8],
+    spans: [CodeSpan],
+    pdata: [PdataRange],
+    cfg: CompileConfig,
+    cur_root: Option<u32>,
+    skip_hook_vas: [u64],
+    entry_va: u64,
+    entry_insns: [x86_ir.DecodedInsn],
+) -> Vec<x86_jit.RegionBlock> {
+    let out: Vec<x86_jit.RegionBlock> = []
+    if entry_insns.is_empty() {
+        return out
+    }
+    let q_va: Vec<u64> = []
+    let q_leaf: Vec<bool> = []
+    let seen: Set<u64> = Set.new()
+    let _ = seen.insert(entry_va)
+    let entry_end = entry_insns[entry_insns.len() - 1u64].next_ip()
+    match x86_jit.classify_region_term(entry_insns, entry_insns.len()) {
+        .Fallthrough { next_rip } => {
+            if next_rip >= entry_end && seen.insert(next_rip) {
+                q_va.push(next_rip)
+                q_leaf.push(false)
+            }
+        }
+        .Jump { target } => {
+            if target >= entry_end && seen.insert(target) {
+                q_va.push(target)
+                q_leaf.push(false)
+            }
+        }
+        .Cond { fall_rip, taken_rip, .. } => {
+            if fall_rip >= entry_end && seen.insert(fall_rip) {
+                q_va.push(fall_rip)
+                q_leaf.push(false)
+            }
+            if taken_rip >= entry_end && seen.insert(taken_rip) {
+                q_va.push(taken_rip)
+                q_leaf.push(false)
+            }
+        }
+        .Call { target, ret_rip } => {
+            if seen.insert(target) {
+                q_va.push(target)
+                q_leaf.push(true)
+            }
+            if ret_rip >= entry_end && seen.insert(ret_rip) {
+                q_va.push(ret_rip)
+                q_leaf.push(false)
+            }
+        }
+        .Ret | .Other => return out
+    }
+
+    let qi: u64 = 0u64
+    let max_cands: u64 = 16u64
+    while qi < q_va.len() && out.len() < max_cands {
+        let c_va = q_va[qi]
+        let is_leaf = q_leaf[qi]
+        qi += 1u64
+        if !skip_hook_vas.is_empty() && aot_format.range_hits_sorted_va(skip_hook_vas, c_va, 1u32) {
+            continue
+        }
+        let .Some(c_rva) = va_to_exec_rva(spans, cfg.base_va, c_va) else {
+            continue
+        }
+        let .Some(csi) = find_span_idx(spans, c_rva) else {
+            continue
+        }
+        let csp = spans[csi]
+        let c_rva_end = csp.rva_end
+        if !pdata.is_empty() {
+            let dpr_opt = find_pdata_range(pdata, c_rva)
+            let dst_root: Option<u32> = match dpr_opt {
+                .Some(pr) => .Some(pr.root_rva)
+                .None => .None
+            }
+            if is_leaf {
+                if dst_root != cur_root && dst_root.is_some() {
+                    continue
+                }
+            } else if dst_root != cur_root {
+                continue
+            }
+            if dpr_opt is .Some(pr) {
+                let pe = pr.end_rva.to_u64()
+                if pe < c_rva_end {
+                    c_rva_end = pe
+                }
+            }
+        }
+        let c_start = csp.data_off + (c_rva - csp.rva_start)
+        let c_end = csp.data_off + (c_rva_end - csp.rva_start)
+        if c_start >= c_end || c_end > data.len() {
+            continue
+        }
+        let raw_cap: u32 = if is_leaf {
+            x86_jit.OPT_LEAF_MAX_INSNS.to_u32()
+        } else {
+            x86_jit.OPT_REGION_MAX_CLONED.to_u32()
+        }
+        let decode_cap = if cfg.jit.max_insns > 0u32 && cfg.jit.max_insns < raw_cap {
+            cfg.jit.max_insns
+        } else {
+            raw_cap
+        }
+        let .Ok(c_insns) = try decode_slice_block(data[c_start..c_end], c_va, decode_cap, cfg.max_block_bytes) else {
+            continue
+        }
+        if c_insns.is_empty() {
+            continue
+        }
+        if is_leaf {
+            if !x86_jit.is_inlinable_leaf_callee(c_insns.view_of()) {
+                continue
+            }
+        } else {
+            let c_last_end = c_insns[c_insns.len() - 1u64].next_ip()
+            match x86_jit.classify_region_term(c_insns.view_of(), c_insns.len()) {
+                .Fallthrough { next_rip } => {
+                    if next_rip >= c_last_end && seen.insert(next_rip) {
+                        q_va.push(next_rip)
+                        q_leaf.push(false)
+                    }
+                }
+                .Jump { target } => {
+                    if target >= c_last_end && seen.insert(target) {
+                        q_va.push(target)
+                        q_leaf.push(false)
+                    }
+                }
+                .Cond { fall_rip, taken_rip, .. } => {
+                    if fall_rip >= c_last_end && seen.insert(fall_rip) {
+                        q_va.push(fall_rip)
+                        q_leaf.push(false)
+                    }
+                    if taken_rip >= c_last_end && seen.insert(taken_rip) {
+                        q_va.push(taken_rip)
+                        q_leaf.push(false)
+                    }
+                }
+                _ => {}
+            }
+        }
+        let c_exit_live = compute_exit_live_flags(data, spans, pdata, cfg, cur_root, skip_hook_vas, c_insns.view_of())
+        out.push(x86_jit.RegionBlock {
+            entry_rip: c_va
+            insns: move c_insns
+            exit_live_flags: c_exit_live
+            is_leaf_callee: is_leaf
+        })
+    }
+    out
+}
+
+priv fn add_region_opt_stats(mut dst: aot_format.OptStats, src: x86_jit.RegionStats) {
+    if src.blocks_merged > 0u32 || src.leaves_inlined > 0u32 || src.loops_unrolled > 0u32
+        || src.consts_folded > 0u32 || src.copies_propagated > 0u32
+        || src.branches_folded > 0u32 || src.ccmp_merged > 0u32
+        || src.redundant_elided > 0u32 || src.rsp_alias_hits > 0u32
+    {
+        dst.regions += 1u64
+    }
+    dst.joins += src.blocks_merged.to_u64() + src.leaves_inlined.to_u64()
+    dst.decisions += src.ccmp_merged.to_u64()
+    dst.folded += src.consts_folded.to_u64()
+    dst.removed += src.redundant_elided.to_u64() + src.copies_propagated.to_u64()
+    dst.branches += src.branches_folded.to_u64()
 }
 
 priv fn compile_one_item(
@@ -1208,6 +1632,7 @@ priv fn compile_one_item(
     ro_spans: [CodeSpan],
     pdata: [PdataRange],
     cfg: CompileConfig,
+    skip_hook_vas: [u64],
     item: WaveItem,
     wave_hints: [JtRegs],
 ) -> BatchOutcome {
@@ -1316,6 +1741,7 @@ priv fn compile_one_item(
             kind: .Reanalyzed
             edges: move edges
             jt_found
+            opt_stats: x86_jit.RegionStats {}
         }
     }
 
@@ -1329,7 +1755,7 @@ priv fn compile_one_item(
         0u64
     }
 
-    let exit_live = compute_exit_live_flags(data, spans, pdata, cfg, cur_root, insns.view_of())
+    let exit_live = compute_exit_live_flags(data, spans, pdata, cfg, cur_root, skip_hook_vas, insns.view_of())
     let stub_opts = if cfg.use_direct_stubs {
         x86_jit.StubCompileOptions {
             mode: .Direct
@@ -1340,7 +1766,41 @@ priv fn compile_one_item(
     } else {
         x86_jit.StubCompileOptions.default()
     }
-    match (try x86_jit.compile_block_outcome_with_stubs(insns.view_of(), cfg.jit, exit_live, stub_opts)) {
+    let compile_res: Result<x86_jit.CompileRegionOutcome, x86_jit.JitError> = if cfg.jit.opt_region {
+        let cands = gather_region_candidates(
+            data,
+            spans,
+            pdata,
+            cfg,
+            cur_root,
+            skip_hook_vas,
+            va,
+            insns.view_of(),
+        )
+        let pdata_end_va = std.u64.saturating_add(base_va, span_rva_end)
+        let reg = x86_jit.build_forward_region(
+            insns.view_of(),
+            cands.view_of(),
+            pdata_end_va,
+            skip_hook_vas,
+            exit_live,
+        )
+        try x86_jit.compile_region_outcome_with_stats(reg, cfg.jit, stub_opts)
+    } else {
+        match move (try x86_jit.compile_block_outcome_with_stubs(insns.view_of(), cfg.jit, exit_live, stub_opts)) {
+            .Err(e) => .Err(e)
+            .Ok(.Bailout { at_rip, reason }) => .Ok(.Bailout { at_rip, reason })
+            .Ok(.Compiled(sb)) => {
+                let ec = sb.block.insn_count
+                .Ok(.Compiled(x86_jit.CompiledRegion {
+                    stub_block: move sb
+                    stats: x86_jit.RegionStats {}
+                    entry_insn_count: ec
+                }))
+            }
+        }
+    }
+    match move compile_res {
         .Err(je) => skip_or_reanalyze(va, false, va, .CompileError(je))
         .Ok(.Bailout { at_rip, reason }) => {
             let edges: Vec<EdgeSpec> = []
@@ -1382,22 +1842,24 @@ priv fn compile_one_item(
                 kind: .Skipped { rip: at_rip, reason: .Bailout(reason) }
                 edges: move edges
                 jt_found
+                opt_stats: x86_jit.RegionStats {}
             }
         }
-        .Ok(.Compiled(sb)) => {
-            let block = move sb.block
-            let sites = move sb.stub_sites
+        .Ok(.Compiled(cr)) => {
+            let block = move cr.stub_block.block
+            let sites = move cr.stub_block.stub_sites
+            let opt_stats = cr.stats
+            let entry_compiled_n = std.num.min(cr.entry_insn_count.to_u64(), insns.len()).to_u32()
             let edges: Vec<EdgeSpec> = []
             let jt_found = false
-            let compiled_n = block.insn_count
             if item.depth < cur_limit {
                 let nd = item.depth + 1u32
                 let taken_hint: Option<JtRegs> = .None
                 let fall_hint: Option<JtRegs> = .None
-                if cur_root is .Some(root_rva) && compiled_n > 0u32 {
+                if cur_root is .Some(root_rva) && entry_compiled_n > 0u32 {
                     let analysis = analyze_block_jt(
                         insns.view_of(),
-                        compiled_n.to_u64(),
+                        entry_compiled_n.to_u64(),
                         in_regs,
                         data,
                         spans,
@@ -1414,32 +1876,47 @@ priv fn compile_one_item(
                         jt_found = append_jt_targets(analysis.jt_targets.view_of(), nd, mut edges)
                     }
                 }
-                match block.exit_reason {
-                    .Fallthrough => {
-                        push_intra_edge(spans, pdata, base_va, cur_root, block.next_rip, nd, move fall_hint, mut edges)
+                // Always discover the entry block's own outgoing edges (so merged forward blocks
+                // and inlined leaf callees remain compiled as independent entry points).
+                if entry_compiled_n > 0u32 {
+                    let entry_term = x86_jit.classify_region_term(insns.view_of(), entry_compiled_n.to_u64())
+                    match entry_term {
+                        .Fallthrough { next_rip } => {
+                            push_intra_edge(spans, pdata, base_va, cur_root, next_rip, nd, move fall_hint, mut edges)
+                        }
+                        .Jump { target } => {
+                            push_direct_branch_edge(data, spans, pdata, base_va, cur_root, target, nd, move taken_hint, mut edges)
+                        }
+                        .Cond { fall_rip, taken_rip, .. } => {
+                            push_intra_edge(spans, pdata, base_va, cur_root, fall_rip, nd, move fall_hint, mut edges)
+                            push_intra_edge(spans, pdata, base_va, cur_root, taken_rip, nd, move taken_hint, mut edges)
+                        }
+                        .Call { target, ret_rip } => {
+                            push_intra_edge(spans, pdata, base_va, cur_root, ret_rip, nd, move fall_hint, mut edges)
+                            push_call_edge(spans, pdata, base_va, cur_root, target, item.depth, cfg.leaf_limit, mut edges)
+                        }
+                        .Ret | .Other => {
+                            if block.exit_reason == .Call {
+                                push_intra_edge(spans, pdata, base_va, cur_root, block.next_rip, nd, move fall_hint, mut edges)
+                            } else if block.exit_reason == .CondBranch {
+                                push_intra_edge(spans, pdata, base_va, cur_root, block.next_rip, nd, move fall_hint, mut edges)
+                                push_intra_edge(spans, pdata, base_va, cur_root, block.branch_target, nd, move taken_hint, mut edges)
+                            } else if block.exit_reason == .Fallthrough {
+                                push_intra_edge(spans, pdata, base_va, cur_root, block.next_rip, nd, move fall_hint, mut edges)
+                            }
+                        }
                     }
-                    .DirectBranch => {
-                        push_direct_branch_edge(data, spans, pdata, base_va, cur_root, block.branch_target, nd, move taken_hint, mut edges)
-                    }
-                    .CondBranch => {
-                        push_intra_edge(spans, pdata, base_va, cur_root, block.next_rip, nd, move fall_hint, mut edges)
-                        push_intra_edge(spans, pdata, base_va, cur_root, block.branch_target, nd, move taken_hint, mut edges)
-                    }
-                    .Call => {
-                        push_intra_edge(spans, pdata, base_va, cur_root, block.next_rip, nd, move fall_hint, mut edges)
-                        push_call_edge(spans, pdata, base_va, cur_root, block.branch_target, item.depth, cfg.leaf_limit, mut edges)
-                    }
-                    _ => {}
                 }
             }
             BatchOutcome {
                 va
                 reanalyze: false
                 in_pdata: cur_root.is_some()
-                analyzed_insns: compiled_n
+                analyzed_insns: entry_compiled_n
                 kind: .Compiled { block: move block, stub_sites: move sites }
                 edges: move edges
                 jt_found
+                opt_stats
             }
         }
     }
@@ -1451,6 +1928,7 @@ priv fn compile_batch(
     ro_spans: [CodeSpan],
     pdata: [PdataRange],
     cfg: CompileConfig,
+    skip_hook_vas: [u64],
     wave_items: [WaveItem],
     wave_hints: [JtRegs],
     lo: u64,
@@ -1459,7 +1937,7 @@ priv fn compile_batch(
     let out: Vec<BatchOutcome> = Vec.with_capacity(hi - lo)
     let i = lo
     while i < hi {
-        out.push(compile_one_item(data, spans, ro_spans, pdata, cfg, wave_items[i], wave_hints))
+        out.push(compile_one_item(data, spans, ro_spans, pdata, cfg, skip_hook_vas, wave_items[i], wave_hints))
         i += 1u64
     }
     out
@@ -1471,6 +1949,7 @@ priv fn compile_wave_seq(
     ro_spans: [CodeSpan],
     pdata: [PdataRange],
     cfg: CompileConfig,
+    skip_hook_vas: [u64],
     wave_items: [WaveItem],
     wave_hints: [JtRegs],
 ) -> Vec<Vec<BatchOutcome>> {
@@ -1480,7 +1959,7 @@ priv fn compile_wave_seq(
     for bi in 0u64..n_batches {
         let lo = bi * PARALLEL_BATCH_BLOCKS
         let hi = std.num.min(lo + PARALLEL_BATCH_BLOCKS, total)
-        batches.push(compile_batch(data, spans, ro_spans, pdata, cfg, wave_items, wave_hints, lo, hi))
+        batches.push(compile_batch(data, spans, ro_spans, pdata, cfg, skip_hook_vas, wave_items, wave_hints, lo, hi))
     }
     batches
 }
@@ -1491,19 +1970,20 @@ priv fn compile_wave_par(
     ro_spans: [CodeSpan],
     pdata: [PdataRange],
     cfg: CompileConfig,
+    skip_hook_vas: [u64],
     wave_items: [WaveItem],
     wave_hints: [JtRegs],
     workers: u32,
 ) -> Vec<Vec<BatchOutcome>> needs { std.tasks.Tasks } {
     let total = wave_items.len()
     if workers <= 1u32 || total < PARALLEL_MIN_BLOCKS {
-        return compile_wave_seq(data, spans, ro_spans, pdata, cfg, wave_items, wave_hints)
+        return compile_wave_seq(data, spans, ro_spans, pdata, cfg, skip_hook_vas, wave_items, wave_hints)
     }
     let n_batches = (total + PARALLEL_BATCH_BLOCKS - 1u64) / PARALLEL_BATCH_BLOCKS
     std.tasks.for_n_bounded(n_batches, workers.to_u64()) { bi =>
         let lo = bi * PARALLEL_BATCH_BLOCKS
         let hi = std.num.min(lo + PARALLEL_BATCH_BLOCKS, total)
-        compile_batch(data, spans, ro_spans, pdata, cfg, wave_items, wave_hints, lo, hi)
+        compile_batch(data, spans, ro_spans, pdata, cfg, skip_hook_vas, wave_items, wave_hints, lo, hi)
     }
 }
 
@@ -1551,6 +2031,7 @@ priv fn init_prewarm_state(
 
     PrewarmState {
         stats
+        opt: aot_format.OptStats.default()
         skipped: []
         visited
         queue
@@ -1632,6 +2113,7 @@ priv fn apply_wave_batches(
                     kind: .Reanalyzed
                     edges: []
                     jt_found: false
+                    opt_stats: x86_jit.RegionStats {}
                 },
             )
             if !outcome.reanalyze {
@@ -1665,6 +2147,7 @@ priv fn apply_wave_batches(
                         state.stats.blocks_compiled += 1u64
                         state.stats.insns_compiled += block.insn_count.to_u64()
                         state.stats.guest_bytes_compiled += block.guest_bytes.to_u64()
+                        add_region_opt_stats(mut state.opt, outcome.opt_stats)
                         state.compiled.push(move block)
                         state.stub_sites.push(move stub_sites)
                     }
@@ -1734,6 +2217,7 @@ priv fn finish_prewarm(
     key: aot_format.AotKey,
     move state: PrewarmState,
     opts: PrewarmOptions,
+    skip_hook_vas: [u64],
 ) -> PrewarmResult fails { AotCacheError } {
     // Release BFS discovery structures before packing/encoding `aot_format.Image`.
     state.visited = Set.new()
@@ -1764,14 +2248,17 @@ priv fn finish_prewarm(
         eff_stubs = unpinned_stub_offs(sb_img.offs)
         stub_offs_opt = .Some(sb_img.offs)
     }
-    let image = pack_image_with_stubs(
+    let image = pack_image_full(
         mut compiled,
         mut stub_sites,
         eff_stubs,
         stub_offs_opt,
         mut state.stats,
         opts.schedule_layout,
+        opts.jit.opt_region,
+        skip_hook_vas,
     )?
+    image.opt = state.opt
     compiled = []
     stub_sites = []
     let flags = 0u32
@@ -1806,6 +2293,18 @@ priv fn make_compile_config(opts: PrewarmOptions, base_va: u64, pref_base: u64, 
     }
 }
 
+priv fn sort_skip_hook_vas(vas: [u64]) -> Vec<u64> {
+    if vas.is_empty() {
+        return []
+    }
+    let out: Vec<u64> = Vec.with_capacity(vas.len())
+    for v in vas {
+        out.push(v)
+    }
+    out.sort_unstable()
+    out
+}
+
 priv fn prewarm_spans_seq(
     name: str,
     key: aot_format.AotKey,
@@ -1825,17 +2324,18 @@ priv fn prewarm_spans_seq(
     validate_prewarm_opts(opts)?
     let state = init_prewarm_state(mut seeds, pdata_functions, pdata_chained)
     let cfg = make_compile_config(opts, base_va, pref_base, img_size)
+    let skip_sorted = sort_skip_hook_vas(opts.skip_hook_vas.view_of())
     while true {
         let (wave_items, wave_hints) = take_next_wave(mut state, opts.max_blocks)
         if wave_items.is_empty() {
             break
         }
-        let batches = compile_wave_seq(data, spans, ro_spans, pdata, cfg, wave_items.view_of(), wave_hints.view_of())
+        let batches = compile_wave_seq(data, spans, ro_spans, pdata, cfg, skip_sorted.view_of(), wave_items.view_of(), wave_hints.view_of())
         if apply_wave_batches(mut state, move batches, opts.max_blocks, opts.max_host_code_bytes, opts.max_skipped_records) {
             break
         }
     }
-    finish_prewarm(name, key, move state, opts)?
+    finish_prewarm(name, key, move state, opts, skip_sorted.view_of())?
 }
 
 priv fn prewarm_spans_par(
@@ -1858,17 +2358,18 @@ priv fn prewarm_spans_par(
     let workers = clamp_prewarm_threads(opts.threads)
     let state = init_prewarm_state(mut seeds, pdata_functions, pdata_chained)
     let cfg = make_compile_config(opts, base_va, pref_base, img_size)
+    let skip_sorted = sort_skip_hook_vas(opts.skip_hook_vas.view_of())
     while true {
         let (wave_items, wave_hints) = take_next_wave(mut state, opts.max_blocks)
         if wave_items.is_empty() {
             break
         }
-        let batches = compile_wave_par(data, spans, ro_spans, pdata, cfg, wave_items.view_of(), wave_hints.view_of(), workers)
+        let batches = compile_wave_par(data, spans, ro_spans, pdata, cfg, skip_sorted.view_of(), wave_items.view_of(), wave_hints.view_of(), workers)
         if apply_wave_batches(mut state, move batches, opts.max_blocks, opts.max_host_code_bytes, opts.max_skipped_records) {
             break
         }
     }
-    finish_prewarm(name, key, move state, opts)?
+    finish_prewarm(name, key, move state, opts, skip_sorted.view_of())?
 }
 
 priv fn prepare_code_seeds(

@@ -42,6 +42,21 @@ pub const ABI_VERSION: u32 = 1u32
 /// mixing the generated `CODEGEN_SOURCE_DIGEST_{LO,HI}` into `compute_codegen_hash_128`.
 pub const CACHE_SCHEMA_VERSION: u64 = 4u64
 
+/// Explicit `AotKey.knobs` bit marking `JitOptions.opt_region == true` (Phase 3
+/// optimizing forward-region translator and counted-loop unroller).
+///
+/// Every bit in `[38:0]` is already allocated in Rust's `aot_knob_bits()`
+/// (`crates/x86-runtime/src/emu/jit/aot.rs`), which folds `PORT_AOT_OPT` only into
+/// the 25-bit high digest `[63:39]` via `aot_key_hash()`. In Blood, bits `[63:39]`
+/// are XOR-mixed with `pe_meta_hash` and `lse2_digest`, so we assign bit `29`
+/// (Rust's constant-`1` `KNOB_BIT_CODEGEN_REV` marker, unread by
+/// `StubCfg::from_aot_knobs`, `HostFeatures::can_run`, `pc_map`, `factory_bundle`,
+/// and `x86_aot_cache`, and always `0` when `opt_region == false`) AND also fold
+/// `jit_opts.opt_region` into both the `[63:39]` digest and `compute_codegen_hash_128`.
+/// Thus `opt_region = true` and `opt_region = false` `.aot` keys never collide even
+/// under arbitrary `lse2_digest` / PE metadata mixing.
+pub const KNOB_BIT_OPT_REGION: u64 = aot_format.KNOB_BIT_CODEGEN_REV
+
 /// Environment variable overriding the primary writable `.aot` cache directory.
 pub const ENV_AOT_DIR: str = "PORT_AOT_DIR"
 
@@ -292,6 +307,7 @@ pub fn compute_codegen_hash_128(jit_opts: x86_jit.JitOptions, version_salt: u64)
     h.word(if jit_opts.pin_regs { 1u64 } else { 0u64 })
     h.word(if jit_opts.lse2_tso { 1u64 } else { 0u64 })
     h.word(if jit_opts.budget_light { 1u64 } else { 0u64 })
+    h.word(if jit_opts.opt_region { 1u64 } else { 0u64 })
     h.word(if ro_plain { 1u64 } else { 0u64 })
     h.word(ro_lo)
     h.word(ro_hi)
@@ -319,10 +335,17 @@ pub fn runner_aot_jit_opts() -> x86_jit.JitOptions {
 
 /// Like `runner_aot_jit_opts()`, optionally enabling `lse2_tso` (callers must only pass
 /// `true` when the host reports `CPU_FEAT_LSE2 | CPU_FEAT_LRCPC2` and the async-signal-safe
-/// `SIGBUS` `DFSC == 0x21` alignment-fixup handler is installed).
+/// `SIGBUS` `DFSC == 0x21` alignment-fixup handler is installed). Leaves `opt_region = false`.
 pub fn runner_aot_jit_opts_with_lse2(lse2: bool) -> x86_jit.JitOptions {
+    runner_aot_jit_opts_with_flags(lse2, false)
+}
+
+/// Like `runner_aot_jit_opts()`, independently controlling `lse2_tso` and opt-in Phase 3
+/// `opt_region` (bounded forward-region optimization + 2x counted-loop unrolling).
+pub fn runner_aot_jit_opts_with_flags(lse2_tso: bool, opt_region: bool) -> x86_jit.JitOptions {
     let opts = x86_jit.JitOptions.new_pinned()
-    opts.lse2_tso = lse2
+    opts.lse2_tso = lse2_tso
+    opts.opt_region = opt_region
     opts
 }
 
@@ -380,6 +403,7 @@ pub fn encode_jit_knobs(
     if jit_opts.track_last_bits { low |= 1u64 << aot_format.KNOB_BIT_LAST_BITS }
     if jit_opts.lse2_tso { low |= 1u64 << aot_format.KNOB_BIT_LSE2_TRAP }
     if jit_opts.budget_light { low |= 1u64 << aot_format.KNOB_BIT_BUDGET_LIGHT }
+    if jit_opts.opt_region { low |= 1u64 << KNOB_BIT_OPT_REGION }
     let h = aot_format.H128.new(JIT_KNOB_DOMAIN)
     h.word(if jit_opts.tso { 1u64 } else { 0u64 })
     h.word(if jit_opts.stack_tso { 1u64 } else { 0u64 })
@@ -392,6 +416,7 @@ pub fn encode_jit_knobs(
     h.word(if jit_opts.pin_regs { 1u64 } else { 0u64 })
     h.word(if jit_opts.lse2_tso { 1u64 } else { 0u64 })
     h.word(if jit_opts.budget_light { 1u64 } else { 0u64 })
+    h.word(if jit_opts.opt_region { 1u64 } else { 0u64 })
     h.word(if ro_plain { 1u64 } else { 0u64 })
     h.word(ro_lo)
     h.word(ro_hi)

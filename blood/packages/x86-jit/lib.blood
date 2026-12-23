@@ -234,6 +234,13 @@ pub struct JitOptions {
     /// (`ECV`, `CRC32`, `AES`, `SHA256`). Defaults to `0` so AOT output stays
     /// strictly portable unless the caller opts in.
     pub cpu_feats: u32 = 0u32
+    /// Opt-in Phase 3 optimizing translator: enables single-block / bounded forward
+    /// multi-block region optimizations (known-bits, copy propagation, constant and
+    /// branch folding, `rsp_alias` stack-access TSO elision, `CCMP` two-branch
+    /// merging, bounded pure leaf-call inlining, cross-region dead-flag elimination)
+    /// and safe 2x counted-loop unrolling. Strictly preserves x86-64 TSO (never
+    /// forwards stores to loads) and exact fault/bailout architectural state.
+    pub opt_region: bool = false
 }
 
 priv fn opts_has_ecv(opts: JitOptions) -> bool {
@@ -273,6 +280,7 @@ pub fn JitOptions.default() -> JitOptions {
         pin_regs: false
         lse2_tso: false
         budget_light: false
+        opt_region: false
     }
 }
 
@@ -297,6 +305,7 @@ pub fn JitOptions.new_tuned() -> JitOptions {
         pin_regs: false
         lse2_tso: false
         budget_light: false
+        opt_region: false
     }
 }
 
@@ -321,6 +330,7 @@ pub fn JitOptions.new_pinned() -> JitOptions {
         pin_regs: true
         lse2_tso: false
         budget_light: true
+        opt_region: false
     }
 }
 
@@ -776,6 +786,9 @@ priv fn compile_block_outcome_impl(
     }
     if insns.is_empty() {
         fail .EmptyBlock
+    }
+    if opts.opt_region {
+        return compile_single_block_opt_entry(insns, opts, exit_live_flags, stub_opts)?
     }
 
     let exit_mask = exit_live_flags & F_ALL

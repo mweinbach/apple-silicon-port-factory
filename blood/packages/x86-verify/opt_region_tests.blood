@@ -1,0 +1,1181 @@
+/// Phase 3 differential verification suite (`opt_region` & `opt_loops`).
+///
+/// Compares `x86_interp` against `x86_jit` (`opt_region = false` AND `opt_region = true`,
+/// both unpinned and pinned) across 44 independent tests covering:
+/// - Known-bits & constant tracking (imm, xor/sub self, and/or/xor/shl/shr/sar, movzx/movsx/
+///   movsxd, lea, 32-bit zero-ext, high-8 partial writes, add/sub carry propagation)
+/// - Copy propagation, redundant move/imm/zext elision, re-rooting, and invalidation
+/// - Constant & constant-branch folding (exact constants, known-bits unsigned/signed/test,
+///   dead-flag `cmp` elision vs live-flag preservation)
+/// - Bounded 2–4 block diamond/triangle forward regions, dead-arm elimination, cross-region
+///   dead-flag liveness, and bounds enforcement (`<= 4` blocks, `<= 32` total, `<= 12` cloned,
+///   `.pdata` end, `skip_vas`, no backward edges)
+/// - `CCMP` 2-branch merging (all 4 truth-table combinations for OR and AND-not, signed,
+///   unsigned, `test r, r`, `imm > 31`, reg-reg, exact budget, live-flag rejection)
+/// - `rsp_alias` tracking (`mov rbp, rsp`, `lea rbp, [rsp-8]`, invalidation on `sub rsp`,
+///   `mov rbp, rsi`, `call`, `stack_tso = true`, 32-bit `mov ebp, esp`)
+/// - Bounded pure leaf-call inlining (without `[rsp]` push/pop, continuation fold, 7-insn
+///   leaf, plus rejection of 9-insn, `[rsp]`-reading, memory-reading, `rip`-rel, `div`, hook)
+/// - Counted-loop 2x unrolling (0, 1, 2, 3, 4, 7, 16 iters, odd remainder, `budget == 1` and
+///   mid-loop boundaries, 32-bit wraparound, `step = 2`, `add -1`, `test`, `jl`/`jle`/`jb`,
+///   `adc` carry-preserving loop, `budget`-bounded `rcx == 0` wrap, faulting `movaps` `#GP`
+///   on iter 3, loop-invariant hoisting of `movabs`/`lea`/`ro_rip`, late-invariant non-hoist)
+/// - Strict x86-64 TSO non-forwarding of store-to-load (register and immediate stores)
+/// - Safe bailout of `x87` (`fldz`) and `AVX-512` (EVEX)
+/// - Exact ARM64 code-size reduction measurement (`opt_region = false` vs `true`)
+/// - `x86_aot_cache.prewarm_code` `opt_region = true` determinism & Tier 4 execution parity
+namespace x86_verify
+
+priv const OR_SENTINEL: u64 = 0xDEAD_BEEF_CAFE_0000u64
+
+priv fn or_require_jit() -> bool needs { std.sys.Env, port_guest_mem.GuestMemSys, std.r#test.Asserts } {
+    let avail = jit_available()
+    assert !require_jit_from_env() || avail
+    avail
+}
+
+priv fn or_base_cpu() -> x86_cpu.Cpu {
+    let c = x86_cpu.Cpu.new()
+    c.gpr[x86_cpu.GPR_RAX] = 0x1111_2222_3333_4444u64
+    c.gpr[x86_cpu.GPR_RBX] = 0x0102_0304_0506_0708u64
+    c.gpr[x86_cpu.GPR_RCX] = 0x0000_0000_0000_0005u64
+    c.gpr[x86_cpu.GPR_RDX] = 0x0000_0000_0000_0009u64
+    c.gpr[x86_cpu.GPR_RSI] = 0x0000_0000_0000_0003u64
+    c.gpr[x86_cpu.GPR_RDI] = 0x0000_0000_0000_0007u64
+    c.gpr[x86_cpu.GPR_R8] = 0xAAAA_BBBB_CCCC_DDDDu64
+    c.gpr[x86_cpu.GPR_R9] = 0x1234_5678u64
+    c.gpr[x86_cpu.GPR_R10] = 0xDEAD_BEEFu64
+    c.cf = true
+    c.zf = false
+    c.sf = true
+    c.of = false
+    c.set_pf(true)
+    c
+}
+
+priv fn or_has_ccmp(words: [u32]) -> bool {
+    for w in words {
+        if (w & 0x7FE0_0410u32) == 0x7A40_0000u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn or_count_tso_ops(words: [u32]) -> u64 {
+    let n: u64 = 0u64
+    for w in words {
+        let is_ldapr = (w & 0x3FFF_FC00u32) == 0x38BF_C000u32
+        let is_stlr = (w & 0x3FFF_FC00u32) == 0x089F_FC00u32
+        let is_dmb = (w & 0xFFFF_F0FFu32) == 0xD503_30BFu32
+        if is_ldapr || is_stlr || is_dmb {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn or_count_bcond(words: [u32]) -> u64 {
+    let n: u64 = 0u64
+    for w in words {
+        if (w & 0xFF00_0010u32) == 0x5400_0000u32 {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn or_has_load_non_cpu(words: [u32], cpu_reg: u32) -> bool {
+    for w in words {
+        let rn = (w >> 5) & 0x1Fu32
+        if rn == cpu_reg {
+            continue
+        }
+        let is_ldr_uimm = (w & 0x3FC0_0000u32) == 0x3940_0000u32
+        let is_ldur = (w & 0x3FE0_0C00u32) == 0x3840_0000u32
+        let is_ldapr = (w & 0x3FFF_FC00u32) == 0x38BF_C000u32
+        let is_ldapur = (w & 0x3FE0_0C00u32) == 0x1940_0000u32
+        if is_ldr_uimm || is_ldur || is_ldapr || is_ldapur {
+            return true
+        }
+    }
+    false
+}
+
+priv fn or_decode_all_blocks(
+    code_va: u64,
+    code_len: u64,
+    entry_va: u64,
+    mut dc: x86_exec.DecodeCache,
+) -> Vec<x86_jit.RegionBlock> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<x86_jit.RegionBlock> = []
+    let seen: Set<u64> = Set.new()
+    let q: Vec<u64> = [entry_va]
+    let _ = seen.insert(entry_va)
+    let qi: u64 = 0u64
+    let end_va = code_va + code_len
+    while qi < q.len() && out.len() < 32u64 {
+        let va = q[qi]
+        qi += 1u64
+        if va < code_va || va >= end_va {
+            continue
+        }
+        let insns: Vec<x86_ir.DecodedInsn> = []
+        let cur = va
+        while insns.len() < 32u64 && cur < end_va {
+            let .Ok(ins) = (try dc.decode_guest(cur)) else { break }
+            if !ins.is_valid() || ins.len == 0u8 || ins.mnemonic == .Int3 {
+                break
+            }
+            let flow = ins.flow
+            let nxt = ins.next_ip()
+            if nxt > end_va || nxt <= cur {
+                break
+            }
+            insns.push(move ins)
+            cur = nxt
+            if flow != .Next {
+                break
+            }
+        }
+        if insns.is_empty() {
+            continue
+        }
+        match x86_jit.classify_region_term(insns.view_of(), insns.len()) {
+            .Fallthrough { next_rip } => if seen.insert(next_rip) { q.push(next_rip) }
+            .Jump { target } => if seen.insert(target) { q.push(target) }
+            .Cond { fall_rip, taken_rip, .. } => {
+                if seen.insert(fall_rip) { q.push(fall_rip) }
+                if seen.insert(taken_rip) { q.push(taken_rip) }
+            }
+            .Call { target, ret_rip } => {
+                if seen.insert(target) { q.push(target) }
+                if seen.insert(ret_rip) { q.push(ret_rip) }
+            }
+            _ => {}
+        }
+        out.push(x86_jit.RegionBlock {
+            entry_rip: va
+            insns: move insns
+            exit_live_flags: x86_jit.FLAG_ALL
+            is_leaf_callee: false
+        })
+    }
+    out
+}
+
+priv fn or_make_opts(pinned: bool, opt_region: bool, stack_tso: bool, budget_light: bool) -> x86_jit.JitOptions {
+    let o = if pinned { x86_jit.JitOptions.new_pinned() } else { x86_jit.JitOptions.default() }
+    o.stack_tso = stack_tso
+    o.budget_light = budget_light
+    o.track_last_bits = false
+    o.opt_region = opt_region
+    o
+}
+
+/// Run `code` through `x86_interp` and compare against `x86_aot_cache.prewarm_code` +
+/// `load_bytes` + `LoadedAot.run_with_interp` across all 4 modes:
+/// `(unpinned, opt=false)`, `(unpinned, opt=true)`, `(pinned, opt=false)`, `(pinned, opt=true)`.
+/// When `check_live_stack_only` is `true`, compares stack `[RSP..stack_top)` (skipping dead
+/// bytes strictly below `RSP`, where inlined pure leaf calls omit `[RSP-8]` push/pop).
+priv fn or_diff_4way(
+    tag: str,
+    code: [u8],
+    init_cpu: x86_cpu.Cpu,
+    scratch_init: [u8],
+    scratch_regs: u16,
+    step_limit: u64,
+    stack_tso: bool,
+    budget_light: bool,
+    check_live_stack_only: bool,
+    check_flags: bool,
+    ro_len_after_code: u64,
+) needs { std.sys.Env, port_guest_mem.GuestMemSys, std.r#test.Asserts } fails { port_guest_mem.MemError, x86_exec.ExecError, x86_aot_cache.AotCacheError } {
+    if !or_require_jit() {
+        return
+    }
+    let ps = port_guest_mem.page_size()
+    let code_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+    let scratch_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+    let stack_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+    defer {
+        let _ = try port_guest_mem.vm_free(code_pg, ps)
+        let _ = try port_guest_mem.vm_free(scratch_pg, ps)
+        let _ = try port_guest_mem.vm_free(stack_pg, ps)
+    }
+    port_guest_mem.fill(code_pg, 0xCCu8, ps)?
+    port_guest_mem.write_from(code_pg, code)?
+    if ro_len_after_code > 0u64 {
+        // Place deterministic constant 64-bit value at `code_pg + 0x27` (for `mov r10, [rip+0x20]` at len 7).
+        port_guest_mem.wr_u64(code_pg + 7u64 + 0x20u64, 0x0000_0000_0001_0007u64)?
+    }
+
+    let rsp_init = stack_pg + ps - 0x200u64
+    let ctx = x86_interp.InterpCtx.default()
+    ctx.return_sentinel = OR_SENTINEL
+    let fm: u32 = 0x8D5u32 & (0xFFFF_FFFFu32 ^ 0x10u32) // CF|PF|ZF|SF|OF (AF is untracked by JIT)
+
+    // Reference interpreter execution.
+    port_guest_mem.zero(scratch_pg, ps)?
+    if !scratch_init.is_empty() {
+        port_guest_mem.write_from(scratch_pg, scratch_init)?
+    }
+    port_guest_mem.zero(stack_pg, ps)?
+    port_guest_mem.wr_u64(rsp_init, OR_SENTINEL)?
+    let icpu = clone_cpu(init_cpu)
+    icpu.rip = code_pg
+    icpu.write_gpr(.RSP, rsp_init)
+    for r in 0u64..16u64 {
+        if (scratch_regs & (1u16 << r.to_u16())) != 0u16 {
+            icpu.gpr[r] = scratch_pg + icpu.gpr[r]
+        }
+    }
+    let i_stop = run_interp_with(mut icpu, ctx, step_limit) { _ => false }?
+    let imem: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let istk: Vec<u8> = Vec.filled(4096u64, 0u8)
+    port_guest_mem.read_into(scratch_pg, mut imem.items.slice_mut(0u64, 4096u64))?
+    port_guest_mem.read_into(stack_pg + ps - 4096u64, mut istk.items.slice_mut(0u64, 4096u64))?
+
+    let roots: [u64; 1] = [code_pg]
+    for pinned in [false, true] {
+        for opt_on in [false, true] {
+            let po = x86_aot_cache.PrewarmOptions.default()
+            po.jit = or_make_opts(pinned, opt_on, stack_tso, budget_light)
+            if ro_len_after_code > 0u64 {
+                po.jit.ro_base = code_pg
+                po.jit.ro_end = code_pg + 0x100u64
+            }
+            let pre = x86_aot_cache.prewarm_code("or", code, code_pg, roots, po)?
+            let loaded = x86_aot_cache.load_bytes(pre.bytes.view_of(), x86_aot_cache.StubBindings.empty(), x86_aot_cache.LoaderOptions.default())?
+            defer { let _ = try loaded.destroy() }
+
+            port_guest_mem.zero(scratch_pg, ps)?
+            if !scratch_init.is_empty() {
+                port_guest_mem.write_from(scratch_pg, scratch_init)?
+            }
+            port_guest_mem.zero(stack_pg, ps)?
+            port_guest_mem.wr_u64(rsp_init, OR_SENTINEL)?
+            let jcpu = clone_cpu(init_cpu)
+            jcpu.rip = code_pg
+            jcpu.write_gpr(.RSP, rsp_init)
+            for r in 0u64..16u64 {
+                if (scratch_regs & (1u16 << r.to_u16())) != 0u16 {
+                    jcpu.gpr[r] = scratch_pg + jcpu.gpr[r]
+                }
+            }
+            let dc = x86_exec.DecodeCache.new()
+            let jr = loaded.run_with_interp(mut jcpu, ctx, step_limit, mut dc)?
+            let mtag = "${tag}[pin=$pinned,opt=$opt_on]"
+            let exp_ret = i_stop.stop == .Returned
+            let act_ret = jr.stop == .Returned
+            std.r#test.assert_msg(exp_ret == act_ret, "$mtag: stop exp=${std.text.show(i_stop.stop)} act=${std.text.show(jr.stop)}")
+            std.r#test.assert_msg(icpu.rip == jcpu.rip, "$mtag: rip exp=${hex_u64(icpu.rip)} act=${hex_u64(jcpu.rip)}")
+            for r in 0u64..16u64 {
+                std.r#test.assert_msg(
+                    icpu.gpr[r] == jcpu.gpr[r],
+                    "$mtag: gpr[$r] exp=${hex_u64(icpu.gpr[r])} act=${hex_u64(jcpu.gpr[r])}",
+                )
+            }
+            if check_flags {
+                let ifl = icpu.rflags() & fm
+                let jfl = jcpu.rflags() & fm
+                std.r#test.assert_msg(ifl == jfl, "$mtag: rflags exp=${hex_u32(ifl)} act=${hex_u32(jfl)}")
+            }
+            let jmem: Vec<u8> = Vec.filled(4096u64, 0u8)
+            port_guest_mem.read_into(scratch_pg, mut jmem.items.slice_mut(0u64, 4096u64))?
+            std.r#test.assert_msg(std.bytes.eq(imem.view_of(), jmem.view_of()), "$mtag: scratch memory mismatch")
+            let jstk: Vec<u8> = Vec.filled(4096u64, 0u8)
+            let stk_base = stack_pg + ps - 4096u64
+            port_guest_mem.read_into(stk_base, mut jstk.items.slice_mut(0u64, 4096u64))?
+            let cmp_lo: u64 = if check_live_stack_only && icpu.gpr[x86_cpu.GPR_RSP] >= stk_base {
+                icpu.gpr[x86_cpu.GPR_RSP] - stk_base
+            } else {
+                0u64
+            }
+            if cmp_lo < 4096u64 {
+                std.r#test.assert_msg(
+                    std.bytes.eq(istk.view_of()[cmp_lo..4096u64], jstk.view_of()[cmp_lo..4096u64]),
+                    "$mtag: stack memory mismatch",
+                )
+            }
+        }
+    }
+}
+
+priv fn or_diff_simple(tag: str, code: [u8], cpu: x86_cpu.Cpu) needs { std.sys.Env, port_guest_mem.GuestMemSys, std.r#test.Asserts } fails { port_guest_mem.MemError, x86_exec.ExecError, x86_aot_cache.AotCacheError } {
+    let empty: [u8; 0] = []
+    or_diff_4way(tag, code, cpu, empty, 0u16, 256u64, false, false, false, true, 0u64)?
+}
+
+priv fn or_compile_region_at(
+    code: [u8],
+    base_va: u64,
+    pdata_end: u64,
+    skip_vas: [u64],
+    exit_live: u8,
+    opts: x86_jit.JitOptions,
+) -> (x86_jit.Region, x86_jit.CompiledRegion) needs { port_guest_mem.GuestMemSys, std.r#test.Asserts } fails { port_guest_mem.MemError, x86_jit.JitError } {
+    let ps = port_guest_mem.page_size()
+    let pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+    defer { let _ = try port_guest_mem.vm_free(pg, ps) }
+    port_guest_mem.fill(pg, 0xCCu8, ps)?
+    port_guest_mem.write_from(pg, code)?
+    let dc = x86_exec.DecodeCache.new()
+    let blks = or_decode_all_blocks(pg, code.len(), pg, mut dc)
+    let _ = base_va
+    let cands: Vec<x86_jit.RegionBlock> = []
+    for i in 1u64..blks.len() {
+        let b = blks[i]
+        let iv: Vec<x86_ir.DecodedInsn> = Vec.with_capacity(b.insns.len())
+        for k in 0u64..b.insns.len() {
+            iv.push(x86_jit.clone_decoded_insn(b.insns[k]))
+        }
+        cands.push(x86_jit.RegionBlock { entry_rip: b.entry_rip, insns: move iv, exit_live_flags: exit_live, is_leaf_callee: false })
+    }
+    let abs_pdata = if pdata_end == 0u64 { 0u64 } else { pg + pdata_end }
+    let abs_skip: Vec<u64> = Vec.with_capacity(skip_vas.len())
+    for s in skip_vas { abs_skip.push(pg + s) }
+    let reg = x86_jit.build_forward_region(blks[0u64].insns.view_of(), cands.view_of(), abs_pdata, abs_skip.view_of(), exit_live)
+    let .Compiled(cr) = move x86_jit.compile_region_outcome_with_stats(reg, opts, x86_jit.StubCompileOptions.default())? else {
+        std.r#test.assert_msg(false, "expected region compile success")
+        fail .EmptyBlock
+    }
+    (move reg, move cr)
+}
+
+// ---------------------------------------------------------------------------
+// 1–10: Known-bits, copy propagation, constant & redundant-op folding
+// ---------------------------------------------------------------------------
+
+test "opt01 known-bits constant chain mov shl or and movzx add" {
+    let code: [u8; 27] = [0xB8u8, 0x12u8, 0x00u8, 0x00u8, 0x00u8, 0xC1u8, 0xE0u8, 0x04u8, 0x83u8, 0xC8u8, 0x05u8, 0x25u8, 0xFFu8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x0Fu8, 0xB6u8, 0xD8u8, 0x83u8, 0xC3u8, 0x03u8, 0x48u8, 0x89u8, 0xD8u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        or_diff_simple("kb_chain", code, or_base_cpu())?
+        let no_s: [u64; 0] = []
+        let (_, cr) = or_compile_region_at(code, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, false))?
+        assert cr.stats.consts_folded >= 3u32
+    }
+}
+
+test "opt02 known-bits unsigned branch fold and 0xFF cmp 0x100 jb" {
+    let code: [u8; 24] = [0x25u8, 0xFFu8, 0x00u8, 0x00u8, 0x00u8, 0x3Du8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x72u8, 0x06u8, 0xB8u8, 0x63u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8, 0xB8u8, 0x07u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        or_diff_simple("kb_fold_jb", code, or_base_cpu())?
+        let no_s: [u64; 0] = []
+        let (_, cr_on) = or_compile_region_at(code, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, false))?
+        let ret_only: [u8; 1] = [0xC3u8]
+        let (_, cr_ret) = or_compile_region_at(ret_only, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, false))?
+        let (_, cr_on_unpin) = or_compile_region_at(code, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(false, true, false, false))?
+        let (_, cr_ret_unpin) = or_compile_region_at(ret_only, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(false, true, false, false))?
+        let (_, cr_off_unpin) = or_compile_region_at(code, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(false, false, false, false))?
+        assert cr_on.stats.branches_folded >= 1u32
+        // Entry chain-budget / pinned `ret` guard keeps its own `b.cond`; `jb` itself is completely gone.
+        assert or_count_bcond(cr_on.stub_block.block.aot_words.view_of()) == or_count_bcond(cr_ret.stub_block.block.aot_words.view_of())
+        assert or_count_bcond(cr_on_unpin.stub_block.block.aot_words.view_of()) == or_count_bcond(cr_ret_unpin.stub_block.block.aot_words.view_of())
+        assert or_count_bcond(cr_on_unpin.stub_block.block.aot_words.view_of()) < or_count_bcond(cr_off_unpin.stub_block.block.aot_words.view_of())
+    }
+}
+
+test "opt03 known-bits test branch fold or 4 test 4 jnz" {
+    let code: [u8; 19] = [0x83u8, 0xC8u8, 0x04u8, 0xA9u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x75u8, 0x03u8, 0x31u8, 0xC0u8, 0xC3u8, 0xB8u8, 0x0Bu8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let c = or_base_cpu()
+        c.gpr[x86_cpu.GPR_RAX] = 0u64
+        or_diff_simple("kb_fold_jnz", code, c)?
+        let no_s: [u64; 0] = []
+        let (_, cr) = or_compile_region_at(code, 0u64, 0u64, no_s, 0u8, or_make_opts(true, true, false, true))?
+        assert cr.stats.branches_folded >= 1u32
+    }
+}
+
+test "opt04 known-bits signed branch fold and 0x7F cmp 0 jge" {
+    let code: [u8; 20] = [0x83u8, 0xE0u8, 0x7Fu8, 0x83u8, 0xF8u8, 0x00u8, 0x7Du8, 0x06u8, 0xB8u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8, 0xB8u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let c = or_base_cpu()
+        c.gpr[x86_cpu.GPR_RAX] = 0xFFFF_FFFF_FFFF_FFFFu64
+        or_diff_simple("kb_fold_jge", code, c)?
+        let no_s: [u64; 0] = []
+        let (_, cr) = or_compile_region_at(code, 0u64, 0u64, no_s, 0u8, or_make_opts(true, true, false, true))?
+        assert cr.stats.branches_folded >= 1u32
+    }
+}
+
+test "opt05 copy propagation chain and redundant self-copy elision" {
+    let code: [u8; 13] = [0x48u8, 0x89u8, 0xC3u8, 0x48u8, 0x89u8, 0xD9u8, 0x48u8, 0x89u8, 0xC8u8, 0x48u8, 0x89u8, 0xCAu8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        or_diff_simple("copy_prop", code, or_base_cpu())?
+        let no_s: [u64; 0] = []
+        let (_, cr_off) = or_compile_region_at(code, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, false, false, true))?
+        let (_, cr_on) = or_compile_region_at(code, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, true))?
+        assert cr_on.stats.copies_propagated >= 2u32
+        assert cr_on.stub_block.block.aot_words.len() < cr_off.stub_block.block.aot_words.len()
+    }
+}
+
+test "opt06 copy propagation re-roots group when original source redefined" {
+    let code: [u8; 20] = [0x48u8, 0x89u8, 0xFBu8, 0x48u8, 0x89u8, 0xD9u8, 0x48u8, 0xC7u8, 0xC7u8, 0x63u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x89u8, 0xC8u8, 0x48u8, 0x01u8, 0xD8u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        or_diff_simple("copy_reroot", code, or_base_cpu())?
+    }
+}
+
+test "opt07 copy propagation invalidates on 32-bit zero-extending mov" {
+    let code: [u8; 9] = [0x48u8, 0x89u8, 0xFBu8, 0x89u8, 0xDBu8, 0x48u8, 0x89u8, 0xD8u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let c = or_base_cpu()
+        c.gpr[x86_cpu.GPR_RDI] = 0xDEAD_BEEF_1234_5678u64
+        or_diff_simple("copy_inval_32", code, c)?
+    }
+}
+
+test "opt08 copy equality folds cmp rbx rdi je" {
+    let code: [u8; 20] = [0x48u8, 0x89u8, 0xFBu8, 0x48u8, 0x39u8, 0xFBu8, 0x74u8, 0x06u8, 0xB8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8, 0xB8u8, 0x2Au8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        or_diff_simple("copy_cmp_fold", code, or_base_cpu())?
+        let no_s: [u64; 0] = []
+        let (_, cr) = or_compile_region_at(code, 0u64, 0u64, no_s, 0u8, or_make_opts(true, true, false, true))?
+        assert cr.stats.branches_folded >= 1u32
+    }
+}
+
+test "opt09 redundant movabs imm64 and redundant movzx and mask elision" {
+    let code: [u8; 39] = [0x48u8, 0xB8u8, 0xF0u8, 0xDEu8, 0xBCu8, 0x9Au8, 0x78u8, 0x56u8, 0x34u8, 0x12u8, 0x48u8, 0xB8u8, 0xF0u8, 0xDEu8, 0xBCu8, 0x9Au8, 0x78u8, 0x56u8, 0x34u8, 0x12u8, 0x40u8, 0x0Fu8, 0xB6u8, 0xCFu8, 0x48u8, 0x0Fu8, 0xB6u8, 0xC9u8, 0x48u8, 0x81u8, 0xE1u8, 0xFFu8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x01u8, 0xC8u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        or_diff_simple("redundant_imm_zext", code, or_base_cpu())?
+        let no_s: [u64; 0] = []
+        let (_, cr_off) = or_compile_region_at(code, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, false, false, true))?
+        let (_, cr_on) = or_compile_region_at(code, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, true))?
+        assert cr_on.stats.redundant_elided >= 3u32
+        assert cr_on.stub_block.block.aot_words.len() < cr_off.stub_block.block.aot_words.len()
+    }
+}
+
+test "opt10 high-8 partial write ah sar shr movsx movsxd sub-self lea-fold" {
+    let c_hi: [u8; 12] = [0xB8u8, 0x34u8, 0x12u8, 0x00u8, 0x00u8, 0xB4u8, 0x56u8, 0x48u8, 0x0Fu8, 0xB7u8, 0xD8u8, 0xC3u8]
+    let c_sx: [u8; 29] = [0xB8u8, 0xF0u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xC1u8, 0xF8u8, 0x02u8, 0x48u8, 0x63u8, 0xD8u8, 0xB9u8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x0Fu8, 0xBEu8, 0xD1u8, 0xC1u8, 0xE9u8, 0x03u8, 0x48u8, 0x01u8, 0xD3u8, 0x48u8, 0x01u8, 0xCBu8, 0xC3u8]
+    let c_sub: [u8; 9] = [0x31u8, 0xC0u8, 0x48u8, 0x29u8, 0xDBu8, 0x48u8, 0x01u8, 0xD8u8, 0xC3u8]
+    let c_lea: [u8; 17] = [0xB8u8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8, 0xB9u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x8Du8, 0x54u8, 0x88u8, 0x02u8, 0x89u8, 0xD0u8, 0xC3u8]
+    let c_z32: [u8; 24] = [0x48u8, 0xB8u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x89u8, 0xC3u8, 0x48u8, 0x89u8, 0xD9u8, 0x81u8, 0xE1u8, 0xFFu8, 0x00u8, 0x00u8, 0x00u8, 0x89u8, 0xC8u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        or_diff_simple("part_hi8", c_hi, or_base_cpu())?
+        or_diff_simple("sar_shr_movsx", c_sx, or_base_cpu())?
+        or_diff_simple("sub_self_xor_self", c_sub, or_base_cpu())?
+        or_diff_simple("lea_const_fold", c_lea, or_base_cpu())?
+        or_diff_simple("mov32_zext", c_z32, or_base_cpu())?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11–16: Multi-block forward regions, diamond/triangle, bounds, dead flags
+// ---------------------------------------------------------------------------
+
+test "opt11 4-block diamond forward region both arms and join" {
+    let code: [u8; 25] = [0x83u8, 0xFFu8, 0x00u8, 0x74u8, 0x09u8, 0xB8u8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0xF0u8, 0xEBu8, 0x07u8, 0xB8u8, 0x14u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0xF0u8, 0x83u8, 0xC0u8, 0x01u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        for edi in [0u64, 1u64, 99u64] {
+            let c = or_base_cpu()
+            c.gpr[x86_cpu.GPR_RDI] = edi
+            or_diff_simple("diamond_4", code, c)?
+        }
+        let no_s: [u64; 0] = []
+        let (reg, cr) = or_compile_region_at(code, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, false))?
+        assert reg.blocks.len() == 4u64
+        assert cr.stats.blocks_merged == 3u32
+    }
+}
+
+test "opt12 3-block triangle forward region taken and fallthrough" {
+    let code: [u8; 13] = [0x89u8, 0xF0u8, 0x85u8, 0xFFu8, 0x74u8, 0x03u8, 0x83u8, 0xC0u8, 0x05u8, 0x83u8, 0xC0u8, 0x01u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        for edi in [0u64, 7u64] {
+            let c = or_base_cpu()
+            c.gpr[x86_cpu.GPR_RDI] = edi
+            or_diff_simple("triangle_3", code, c)?
+        }
+        let no_s: [u64; 0] = []
+        let (reg, cr) = or_compile_region_at(code, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, false))?
+        assert reg.blocks.len() == 3u64
+        assert cr.stats.blocks_merged == 2u32
+    }
+}
+
+test "opt13 diamond constant-branch fold eliminates dead arm completely" {
+    let code: [u8; 26] = [0xBFu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x83u8, 0xFFu8, 0x00u8, 0x74u8, 0x07u8, 0xB8u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0xEBu8, 0x05u8, 0xB8u8, 0x14u8, 0x00u8, 0x00u8, 0x00u8, 0x83u8, 0xC0u8, 0x02u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        or_diff_simple("diamond_const_fold", code, or_base_cpu())?
+        let no_s: [u64; 0] = []
+        let (reg, cr) = or_compile_region_at(code, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, true))?
+        assert reg.blocks.len() == 4u64
+        assert cr.stats.branches_folded >= 1u32
+        // Dead arm B1 (`10`) and its unreferenced join split B3 (`22`) are skipped; only B2 (`17..ret`) emits.
+        assert cr.stats.blocks_merged == 1u32
+    }
+}
+
+test "opt14 5-block chain respects OPT_REGION_MAX_BLOCKS=4 bound" {
+    let code: [u8; 28] = [0x83u8, 0xC0u8, 0x01u8, 0xEBu8, 0x01u8, 0x90u8, 0x83u8, 0xC0u8, 0x02u8, 0xEBu8, 0x01u8, 0x90u8, 0x83u8, 0xC0u8, 0x03u8, 0xEBu8, 0x01u8, 0x90u8, 0x83u8, 0xC0u8, 0x04u8, 0xEBu8, 0x01u8, 0x90u8, 0x83u8, 0xC0u8, 0x05u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        or_diff_simple("chain_5_blocks", code, or_base_cpu())?
+        let no_s: [u64; 0] = []
+        let (reg, _) = or_compile_region_at(code, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, true))?
+        assert reg.blocks.len() == x86_jit.OPT_REGION_MAX_BLOCKS
+        assert reg.cloned_insns <= x86_jit.OPT_REGION_MAX_CLONED
+        assert reg.total_insns <= x86_jit.OPT_REGION_MAX_INSNS
+    }
+}
+
+test "opt15 build_forward_region enforces pdata_end and skip_vas boundaries" {
+    let code: [u8; 28] = [0x83u8, 0xC0u8, 0x01u8, 0xEBu8, 0x01u8, 0x90u8, 0x83u8, 0xC0u8, 0x02u8, 0xEBu8, 0x01u8, 0x90u8, 0x83u8, 0xC0u8, 0x03u8, 0xEBu8, 0x01u8, 0x90u8, 0x83u8, 0xC0u8, 0x04u8, 0xEBu8, 0x01u8, 0x90u8, 0x83u8, 0xC0u8, 0x05u8, 0xC3u8]
+    provide { port_guest_mem.GuestMemSys } {
+        let no_s: [u64; 0] = []
+        let (r_pd, _) = or_compile_region_at(code, 0u64, 12u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, true))?
+        assert r_pd.blocks.len() == 2u64
+        let skip: [u64; 1] = [6u64]
+        let (r_sk, _) = or_compile_region_at(code, 0u64, 0u64, skip, x86_jit.FLAG_ALL, or_make_opts(true, true, false, true))?
+        assert r_sk.blocks.len() == 1u64
+    }
+}
+
+test "opt16 cross-region dead-flag elimination omits trailing flag stores" {
+    let code: [u8; 26] = [0x01u8, 0xF8u8, 0x83u8, 0xE8u8, 0x03u8, 0xEBu8, 0x01u8, 0x90u8, 0x31u8, 0xD2u8, 0x83u8, 0xF8u8, 0x05u8, 0x74u8, 0x03u8, 0x31u8, 0xC9u8, 0xC3u8, 0xB8u8, 0x09u8, 0x00u8, 0x00u8, 0x00u8, 0x31u8, 0xC9u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        for eax in [1u64, 5u64] {
+            let c = or_base_cpu()
+            c.gpr[x86_cpu.GPR_RAX] = eax
+            or_diff_simple("dead_flags_cross", code, c)?
+        }
+        let no_s: [u64; 0] = []
+        let (_, cr_on) = or_compile_region_at(code, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, true))?
+        let (_, cr_on_dead) = or_compile_region_at(code, 0u64, 0u64, no_s, 0u8, or_make_opts(true, true, false, true))?
+        let off_sum: u64 = 0u64
+        for off_va in [0u64, 8u64, 15u64, 18u64] {
+            let (_, cb) = or_compile_region_at(code, off_va, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, false, false, true))?
+            off_sum += x86_jit.compile_stats(cb.stub_block.block).flag_stores
+        }
+        let st_on = x86_jit.compile_stats(cr_on.stub_block.block)
+        let st_on_dead = x86_jit.compile_stats(cr_on_dead.stub_block.block)
+        assert off_sum >= 20u64
+        assert cr_on.stats.blocks_merged >= 3u32
+        assert st_on.flag_stores < off_sum
+        assert st_on_dead.flag_stores == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 17–24: `CCMP` two-branch merging (all 4 truth-table cases + signed/unsigned)
+// ---------------------------------------------------------------------------
+
+test "opt17 ccmp OR merge case (F, F)" {
+    let code: [u8; 23] = [0x83u8, 0xFFu8, 0x01u8, 0x74u8, 0x0Au8, 0x83u8, 0xFEu8, 0x02u8, 0x74u8, 0x05u8, 0x31u8, 0xC0u8, 0x31u8, 0xD2u8, 0xC3u8, 0xB8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x31u8, 0xD2u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let c = or_base_cpu()
+        c.gpr[x86_cpu.GPR_RDI] = 9u64
+        c.gpr[x86_cpu.GPR_RSI] = 9u64
+        or_diff_simple("ccmp_or_ff", code, c)?
+        let no_s: [u64; 0] = []
+        let (_, cr) = or_compile_region_at(code, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, false))?
+        assert cr.stats.ccmp_merged == 1u32
+        assert or_has_ccmp(cr.stub_block.block.aot_words.view_of())
+    }
+}
+
+test "opt18 ccmp OR merge case (F, T)" {
+    let code: [u8; 23] = [0x83u8, 0xFFu8, 0x01u8, 0x74u8, 0x0Au8, 0x83u8, 0xFEu8, 0x02u8, 0x74u8, 0x05u8, 0x31u8, 0xC0u8, 0x31u8, 0xD2u8, 0xC3u8, 0xB8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x31u8, 0xD2u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let c = or_base_cpu()
+        c.gpr[x86_cpu.GPR_RDI] = 9u64
+        c.gpr[x86_cpu.GPR_RSI] = 2u64
+        or_diff_simple("ccmp_or_ft", code, c)?
+    }
+}
+
+test "opt19 ccmp OR merge case (T, F)" {
+    let code: [u8; 23] = [0x83u8, 0xFFu8, 0x01u8, 0x74u8, 0x0Au8, 0x83u8, 0xFEu8, 0x02u8, 0x74u8, 0x05u8, 0x31u8, 0xC0u8, 0x31u8, 0xD2u8, 0xC3u8, 0xB8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x31u8, 0xD2u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let c = or_base_cpu()
+        c.gpr[x86_cpu.GPR_RDI] = 1u64
+        c.gpr[x86_cpu.GPR_RSI] = 9u64
+        or_diff_simple("ccmp_or_tf", code, c)?
+    }
+}
+
+test "opt20 ccmp OR merge case (T, T) and exact budget on pinned budget_light=false" {
+    let code: [u8; 23] = [0x83u8, 0xFFu8, 0x01u8, 0x74u8, 0x0Au8, 0x83u8, 0xFEu8, 0x02u8, 0x74u8, 0x05u8, 0x31u8, 0xC0u8, 0x31u8, 0xD2u8, 0xC3u8, 0xB8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x31u8, 0xD2u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let c = or_base_cpu()
+        c.gpr[x86_cpu.GPR_RDI] = 1u64
+        c.gpr[x86_cpu.GPR_RSI] = 2u64
+        or_diff_simple("ccmp_or_tt", code, c)?
+        let empty: [u8; 0] = []
+        // Also test tight `budget = 5` (T takes 2 + 3 = 5, F takes 4 + 3 = 7) with `budget_light = false`.
+        or_diff_4way("ccmp_or_tt_b5", code, c, empty, 0u16, 5u64, false, false, false, true, 0u64)?
+        // And `budget_light = true` (pure 3-word `cmp; ccmp; b.cond` without cset budget adjust).
+        or_diff_4way("ccmp_or_tt_bl", code, c, empty, 0u16, 64u64, false, true, false, true, 0u64)?
+    }
+}
+
+test "opt21 ccmp AND-not merge (taken1 == fall2) all 4 truth-table cases" {
+    let code: [u8; 19] = [0x83u8, 0xFFu8, 0x05u8, 0x74u8, 0x05u8, 0x83u8, 0xFEu8, 0x09u8, 0x7Fu8, 0x03u8, 0x31u8, 0xC0u8, 0xC3u8, 0x31u8, 0xC0u8, 0x83u8, 0xC0u8, 0x07u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        for pair in [(5u64, 0u64), (5u64, 20u64), (1u64, 0u64), (1u64, 20u64)] {
+            let c = or_base_cpu()
+            c.gpr[x86_cpu.GPR_RDI] = pair.0
+            c.gpr[x86_cpu.GPR_RSI] = pair.1
+            or_diff_simple("ccmp_and", code, c)?
+        }
+        let no_s: [u64; 0] = []
+        let (_, cr) = or_compile_region_at(code, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, true))?
+        assert cr.stats.ccmp_merged == 1u32
+    }
+}
+
+test "opt22 ccmp signed jl/jge across negative and INT_MIN/INT_MAX values" {
+    let code: [u8; 19] = [0x83u8, 0xFFu8, 0xFDu8, 0x7Cu8, 0x08u8, 0x83u8, 0xFEu8, 0x0Au8, 0x7Du8, 0x03u8, 0x31u8, 0xC0u8, 0xC3u8, 0x31u8, 0xC0u8, 0x83u8, 0xC0u8, 0x01u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let neg5: u64 = 0xFFFF_FFFBu64
+        let neg3: u64 = 0xFFFF_FFFDu64
+        let imin: u64 = 0x8000_0000u64
+        let imax: u64 = 0x7FFF_FFFFu64
+        for pair in [(neg5, 0u64), (neg5, 10u64), (neg3, 9u64), (neg3, 10u64), (imin, imin), (imax, imax)] {
+            let c = or_base_cpu()
+            c.gpr[x86_cpu.GPR_RDI] = pair.0
+            c.gpr[x86_cpu.GPR_RSI] = pair.1
+            or_diff_simple("ccmp_signed", code, c)?
+        }
+        let no_s: [u64; 0] = []
+        let (_, cr) = or_compile_region_at(code, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, false))?
+        assert cr.stats.ccmp_merged == 1u32
+    }
+}
+
+test "opt23 ccmp unsigned ja + test r,r and reg-reg jb/jbe and imm > 31" {
+    let c_u: [u8; 18] = [0x83u8, 0xFFu8, 0x64u8, 0x77u8, 0x07u8, 0x85u8, 0xF6u8, 0x74u8, 0x03u8, 0x31u8, 0xC0u8, 0xC3u8, 0x31u8, 0xC0u8, 0x83u8, 0xC0u8, 0x01u8, 0xC3u8]
+    let c_rr: [u8; 19] = [0x48u8, 0x39u8, 0xF7u8, 0x72u8, 0x08u8, 0x48u8, 0x39u8, 0xCAu8, 0x76u8, 0x03u8, 0x31u8, 0xC0u8, 0xC3u8, 0x31u8, 0xC0u8, 0x83u8, 0xC0u8, 0x01u8, 0xC3u8]
+    let c_big: [u8; 25] = [0x81u8, 0xFFu8, 0xE8u8, 0x03u8, 0x00u8, 0x00u8, 0x74u8, 0x0Bu8, 0x81u8, 0xFEu8, 0xD0u8, 0x07u8, 0x00u8, 0x00u8, 0x74u8, 0x03u8, 0x31u8, 0xC0u8, 0xC3u8, 0x31u8, 0xC0u8, 0x83u8, 0xC0u8, 0x09u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        for pair in [(50u64, 1u64), (50u64, 0u64), (200u64, 1u64), (0xFFFF_FFFFu64, 5u64)] {
+            let c = or_base_cpu()
+            c.gpr[x86_cpu.GPR_RDI] = pair.0
+            c.gpr[x86_cpu.GPR_RSI] = pair.1
+            or_diff_simple("ccmp_u", c_u, c)?
+        }
+        for pair in [(1u64, 2u64), (5u64, 2u64)] {
+            let c = or_base_cpu()
+            c.gpr[x86_cpu.GPR_RDI] = pair.0
+            c.gpr[x86_cpu.GPR_RSI] = pair.1
+            c.gpr[x86_cpu.GPR_RDX] = 3u64
+            c.gpr[x86_cpu.GPR_RCX] = 3u64
+            or_diff_simple("ccmp_rr", c_rr, c)?
+        }
+        for pair in [(1000u64, 0u64), (0u64, 2000u64), (0u64, 0u64)] {
+            let c = or_base_cpu()
+            c.gpr[x86_cpu.GPR_RDI] = pair.0
+            c.gpr[x86_cpu.GPR_RSI] = pair.1
+            or_diff_simple("ccmp_big", c_big, c)?
+        }
+        let no_s: [u64; 0] = []
+        let (_, cr_u) = or_compile_region_at(c_u, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, true))?
+        let (_, cr_rr) = or_compile_region_at(c_rr, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, true))?
+        let (_, cr_big) = or_compile_region_at(c_big, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, true))?
+        assert cr_u.stats.ccmp_merged == 1u32
+        assert cr_rr.stats.ccmp_merged == 1u32
+        assert cr_big.stats.ccmp_merged == 1u32
+    }
+}
+
+test "opt24 ccmp rejected when successor reads flags (setg al)" {
+    let code: [u8; 18] = [0x83u8, 0xFFu8, 0x01u8, 0x74u8, 0x09u8, 0x83u8, 0xFEu8, 0x02u8, 0x74u8, 0x04u8, 0x0Fu8, 0x9Fu8, 0xC0u8, 0xC3u8, 0x0Fu8, 0x9Fu8, 0xC0u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        for pair in [(1u64, 9u64), (9u64, 2u64), (9u64, 9u64)] {
+            let c = or_base_cpu()
+            c.gpr[x86_cpu.GPR_RDI] = pair.0
+            c.gpr[x86_cpu.GPR_RSI] = pair.1
+            or_diff_simple("ccmp_live", code, c)?
+        }
+        let no_s: [u64; 0] = []
+        let (_, cr) = or_compile_region_at(code, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, true))?
+        assert cr.stats.ccmp_merged == 0u32
+        assert !or_has_ccmp(cr.stub_block.block.aot_words.view_of())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 25–28: `rsp_alias` frame-pointer plain access & invalidation
+// ---------------------------------------------------------------------------
+
+test "opt25 rsp_alias mov rbp rsp emits plain load/store without TSO barriers" {
+    let code: [u8; 12] = [0x48u8, 0x89u8, 0xE5u8, 0x48u8, 0x89u8, 0x7Du8, 0xF8u8, 0x48u8, 0x8Bu8, 0x45u8, 0xF8u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        or_diff_simple("rsp_alias_plain", code, or_base_cpu())?
+        let no_s: [u64; 0] = []
+        let (_, cr_off) = or_compile_region_at(code, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, false, false, true))?
+        let (_, cr_on) = or_compile_region_at(code, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, true))?
+        assert cr_on.stats.rsp_alias_hits == 2u32
+        assert or_count_tso_ops(cr_off.stub_block.block.aot_words.view_of()) >= 2u64
+        assert or_count_tso_ops(cr_on.stub_block.block.aot_words.view_of()) == 0u64
+        assert cr_on.stub_block.block.aot_words.len() < cr_off.stub_block.block.aot_words.len()
+        // With `stack_tso = true`, TSO barriers remain even when `opt_region = true`.
+        let (_, cr_stso) = or_compile_region_at(code, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, true, true))?
+        assert cr_stso.stats.rsp_alias_hits == 0u32
+        assert or_count_tso_ops(cr_stso.stub_block.block.aot_words.view_of()) >= 2u64
+    }
+}
+
+test "opt26 rsp_alias lea rbp [rsp - 8] emits plain load/store" {
+    let code: [u8; 14] = [0x48u8, 0x8Du8, 0x6Cu8, 0x24u8, 0xF8u8, 0x48u8, 0x89u8, 0x7Du8, 0x00u8, 0x48u8, 0x8Bu8, 0x45u8, 0x00u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        or_diff_simple("rsp_alias_lea", code, or_base_cpu())?
+        let no_s: [u64; 0] = []
+        let (_, cr_on) = or_compile_region_at(code, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, true))?
+        assert cr_on.stats.rsp_alias_hits == 2u32
+        assert or_count_tso_ops(cr_on.stub_block.block.aot_words.view_of()) == 0u64
+    }
+}
+
+test "opt27 rsp_alias invalidated immediately on sub rsp and mov rbp rsi" {
+    let c_sub: [u8; 20] = [0x48u8, 0x89u8, 0xE5u8, 0x48u8, 0x83u8, 0xECu8, 0x10u8, 0x48u8, 0x89u8, 0x7Du8, 0xF8u8, 0x48u8, 0x8Bu8, 0x45u8, 0xF8u8, 0x48u8, 0x83u8, 0xC4u8, 0x10u8, 0xC3u8]
+    let c_rbp: [u8; 11] = [0x48u8, 0x89u8, 0xE5u8, 0x48u8, 0x89u8, 0xF5u8, 0x48u8, 0x8Bu8, 0x45u8, 0x00u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        or_diff_simple("rsp_alias_inval_rsp", c_sub, or_base_cpu())?
+        let c = or_base_cpu()
+        c.gpr[x86_cpu.GPR_RSI] = 0x10u64
+        let scr: [u8; 24] = [0x5Au8; 24]
+        or_diff_4way("rsp_alias_inval_rbp", c_rbp, c, scr, 1u16 << x86_cpu.GPR_RSI.to_u16(), 256u64, false, false, false, true, 0u64)?
+        let no_s: [u64; 0] = []
+        let (_, cr_sub) = or_compile_region_at(c_sub, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, true))?
+        let (_, cr_rbp) = or_compile_region_at(c_rbp, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, true))?
+        assert cr_sub.stats.rsp_alias_hits == 0u32
+        assert or_count_tso_ops(cr_sub.stub_block.block.aot_words.view_of()) >= 2u64
+        assert cr_rbp.stats.rsp_alias_hits == 0u32
+        assert or_count_tso_ops(cr_rbp.stub_block.block.aot_words.view_of()) >= 1u64
+    }
+}
+
+test "opt28 rsp_alias invalidated on call and ignores 32-bit mov ebp esp" {
+    let c_call: [u8; 19] = [0x48u8, 0x89u8, 0xE5u8, 0xE8u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x8Bu8, 0x45u8, 0xF8u8, 0xC3u8, 0xB9u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]
+    provide { port_guest_mem.GuestMemSys } {
+        let no_s: [u64; 0] = []
+        let (_, cr) = or_compile_region_at(c_call, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, true))?
+        assert cr.stats.leaves_inlined == 1u32
+        assert cr.stats.rsp_alias_hits == 0u32
+        assert or_count_tso_ops(cr.stub_block.block.aot_words.view_of()) >= 1u64
+        // `mov ebp, esp; mov rax, [rbp]` -> not a 64-bit alias.
+        let c_32: [u8; 8] = [0x89u8, 0xE5u8, 0x48u8, 0x8Bu8, 0x45u8, 0x00u8, 0xC3u8, 0x90u8]
+        let (_, cr32) = or_compile_region_at(c_32, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, true))?
+        assert cr32.stats.rsp_alias_hits == 0u32
+        assert or_count_tso_ops(cr32.stub_block.block.aot_words.view_of()) >= 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 29–31: Bounded pure leaf-call inlining & rejection
+// ---------------------------------------------------------------------------
+
+test "opt29 pure leaf-call inlining omits push/pop and folds continuation" {
+    let code: [u8; 22] = [0x48u8, 0xC7u8, 0xC7u8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8, 0xE8u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x83u8, 0xC0u8, 0x01u8, 0xC3u8, 0x48u8, 0x8Du8, 0x47u8, 0x05u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let empty: [u8; 0] = []
+        or_diff_4way("leaf_pure", code, or_base_cpu(), empty, 0u16, 64u64, false, false, true, true, 0u64)?
+        let no_s: [u64; 0] = []
+        let (_, cr) = or_compile_region_at(code, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, true))?
+        assert cr.stats.leaves_inlined == 1u32
+        assert cr.stats.consts_folded >= 1u32
+    }
+}
+
+test "opt30 7-insn pure leaf-call inlining parity across 4 modes" {
+    let code: [u8; 28] = [0xE8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8, 0x48u8, 0x89u8, 0xF8u8, 0x48u8, 0x83u8, 0xC0u8, 0x03u8, 0x48u8, 0xD1u8, 0xE0u8, 0x48u8, 0x31u8, 0xF0u8, 0x48u8, 0x83u8, 0xC0u8, 0x07u8, 0x48u8, 0x83u8, 0xE8u8, 0x02u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let empty: [u8; 0] = []
+        or_diff_4way("leaf_7insns", code, or_base_cpu(), empty, 0u16, 64u64, false, false, true, true, 0u64)?
+        let no_s: [u64; 0] = []
+        let (_, cr) = or_compile_region_at(code, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, true))?
+        assert cr.stats.leaves_inlined == 1u32
+    }
+}
+
+test "opt31 rejects leaf-call touching rsp, memory, rip-rel, div, or >8 insns" {
+    let c_rsp: [u8; 11] = [0xE8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8, 0x48u8, 0x8Bu8, 0x04u8, 0x24u8, 0xC3u8]
+    let c_mem: [u8; 10] = [0xE8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8, 0x48u8, 0x8Bu8, 0x07u8, 0xC3u8]
+    let c_rip: [u8; 14] = [0xE8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8, 0x48u8, 0x8Du8, 0x05u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]
+    let c_9: [u8; 38] = [0xE8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8, 0x48u8, 0x89u8, 0xF8u8, 0x48u8, 0x83u8, 0xC0u8, 0x01u8, 0x48u8, 0x83u8, 0xC0u8, 0x01u8, 0x48u8, 0x83u8, 0xC0u8, 0x01u8, 0x48u8, 0x83u8, 0xC0u8, 0x01u8, 0x48u8, 0x83u8, 0xC0u8, 0x01u8, 0x48u8, 0x83u8, 0xC0u8, 0x01u8, 0x48u8, 0x83u8, 0xC0u8, 0x01u8, 0xC3u8]
+    let c_div: [u8; 13] = [0xE8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8, 0x31u8, 0xD2u8, 0x89u8, 0xF8u8, 0xF7u8, 0xF6u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let no_s: [u64; 0] = []
+        let po = or_make_opts(true, true, false, true)
+        assert or_compile_region_at(c_rsp, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, po)?.1.stats.leaves_inlined == 0u32
+        assert or_compile_region_at(c_mem, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, po)?.1.stats.leaves_inlined == 0u32
+        assert or_compile_region_at(c_rip, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, po)?.1.stats.leaves_inlined == 0u32
+        assert or_compile_region_at(c_9, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, po)?.1.stats.leaves_inlined == 0u32
+        assert or_compile_region_at(c_div, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, po)?.1.stats.leaves_inlined == 0u32
+        // Still execute `c_rsp` and `c_div` identically to interpreter.
+        or_diff_simple("leaf_reads_rsp", c_rsp, or_base_cpu())?
+        or_diff_simple("leaf_div", c_div, or_base_cpu())?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 32–40: Counted-loop 2x unrolling, budget, wraparound, faults, hoisting
+// ---------------------------------------------------------------------------
+
+test "opt32 counted-loop dec/jne 0 1 2 3 4 7 16 iterations" {
+    let guarded: [u8; 14] = [0x48u8, 0x85u8, 0xC9u8, 0x74u8, 0x08u8, 0x48u8, 0x01u8, 0xC8u8, 0x48u8, 0xFFu8, 0xC9u8, 0x75u8, 0xF8u8, 0xC3u8]
+    let raw: [u8; 9] = [0x48u8, 0x01u8, 0xC8u8, 0x48u8, 0xFFu8, 0xC9u8, 0x75u8, 0xF8u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        for iters in [0u64, 1u64, 2u64, 3u64, 4u64, 7u64, 16u64] {
+            let c = or_base_cpu()
+            c.gpr[x86_cpu.GPR_RAX] = 0u64
+            c.gpr[x86_cpu.GPR_RCX] = iters
+            or_diff_simple("loop_dec_$iters", guarded, c)?
+        }
+        for iters in [1u64, 2u64, 3u64, 4u64, 7u64, 16u64] {
+            let c = or_base_cpu()
+            c.gpr[x86_cpu.GPR_RAX] = 0u64
+            c.gpr[x86_cpu.GPR_RCX] = iters
+            or_diff_simple("loop_raw_$iters", raw, c)?
+        }
+        let no_s: [u64; 0] = []
+        let (_, cr) = or_compile_region_at(raw, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, true))?
+        assert cr.stats.loops_unrolled == 1u32
+    }
+}
+
+test "opt33 counted-loop memory array sum cmp/jb 1 2 3 4 7 iters" {
+    let code: [u8; 14] = [0x48u8, 0x03u8, 0x04u8, 0xCEu8, 0x48u8, 0x83u8, 0xC1u8, 0x01u8, 0x48u8, 0x39u8, 0xD1u8, 0x72u8, 0xF3u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let scr = std.bytes.Bytes.with_capacity(64u64)
+        for i in 0u64..8u64 {
+            let v = (i + 1u64) * 10u64
+            scr.push_u64_le(v)
+        }
+        for n in [1u64, 2u64, 3u64, 4u64, 7u64] {
+            let c = or_base_cpu()
+            c.gpr[x86_cpu.GPR_RAX] = 0u64
+            c.gpr[x86_cpu.GPR_RCX] = 0u64
+            c.gpr[x86_cpu.GPR_RDX] = n
+            c.gpr[x86_cpu.GPR_RSI] = 0u64
+            or_diff_4way("loop_jb_$n", code, c, scr.view_of(), 1u16 << x86_cpu.GPR_RSI.to_u16(), 256u64, false, false, false, true, 0u64)?
+        }
+        let no_s: [u64; 0] = []
+        assert or_compile_region_at(code, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, or_make_opts(true, true, false, true))?.1.stats.loops_unrolled == 1u32
+    }
+}
+
+test "opt34 counted-loop signed jl/jle and test/jne and add -1 and step=2" {
+    let c_jl: [u8; 9] = [0x01u8, 0xC8u8, 0xFFu8, 0xC1u8, 0x39u8, 0xD1u8, 0x7Cu8, 0xF8u8, 0xC3u8]
+    let c_jle: [u8; 10] = [0x01u8, 0xC8u8, 0x83u8, 0xC1u8, 0x01u8, 0x39u8, 0xD1u8, 0x7Eu8, 0xF7u8, 0xC3u8]
+    let c_tst: [u8; 14] = [0x48u8, 0x83u8, 0xC0u8, 0x03u8, 0x48u8, 0x83u8, 0xE9u8, 0x01u8, 0x48u8, 0x85u8, 0xC9u8, 0x75u8, 0xF3u8, 0xC3u8]
+    let c_neg: [u8; 10] = [0x48u8, 0x01u8, 0xC8u8, 0x48u8, 0x83u8, 0xC1u8, 0xFFu8, 0x75u8, 0xF7u8, 0xC3u8]
+    let c_s2: [u8; 10] = [0x01u8, 0xC8u8, 0x83u8, 0xC1u8, 0x02u8, 0x39u8, 0xD1u8, 0x72u8, 0xF7u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let c = or_base_cpu()
+        c.gpr[x86_cpu.GPR_RAX] = 0u64
+        c.gpr[x86_cpu.GPR_RCX] = 0xFFFF_FFFCu64 // -4
+        c.gpr[x86_cpu.GPR_RDX] = 3u64
+        or_diff_simple("loop_jl", c_jl, c)?
+        or_diff_simple("loop_jle", c_jle, c)?
+        for n in [1u64, 2u64, 5u64] {
+            let ct = or_base_cpu()
+            ct.gpr[x86_cpu.GPR_RAX] = 0u64
+            ct.gpr[x86_cpu.GPR_RCX] = n
+            or_diff_simple("loop_tst_$n", c_tst, ct)?
+            or_diff_simple("loop_neg_$n", c_neg, ct)?
+        }
+        let cs = or_base_cpu()
+        cs.gpr[x86_cpu.GPR_RAX] = 0u64
+        cs.gpr[x86_cpu.GPR_RCX] = 0u64
+        cs.gpr[x86_cpu.GPR_RDX] = 7u64
+        or_diff_simple("loop_s2", c_s2, cs)?
+        let no_s: [u64; 0] = []
+        let po = or_make_opts(true, true, false, true)
+        assert or_compile_region_at(c_jl, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, po)?.1.stats.loops_unrolled == 1u32
+        assert or_compile_region_at(c_tst, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, po)?.1.stats.loops_unrolled == 1u32
+        assert or_compile_region_at(c_s2, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, po)?.1.stats.loops_unrolled == 1u32
+    }
+}
+
+test "opt35 counted-loop exact budget == 1 and mid-loop StepLimit boundaries" {
+    let raw: [u8; 9] = [0x48u8, 0x01u8, 0xC8u8, 0x48u8, 0xFFu8, 0xC9u8, 0x75u8, 0xF8u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let empty: [u8; 0] = []
+        for bud in [1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64] {
+            let c = or_base_cpu()
+            c.gpr[x86_cpu.GPR_RAX] = 0u64
+            c.gpr[x86_cpu.GPR_RCX] = 10u64
+            or_diff_4way("loop_bud_$bud", raw, c, empty, 0u16, bud, false, false, false, true, 0u64)?
+            // Pinned `budget_light = true` must STILL enforce exact backedge budget.
+            or_diff_4way("loop_bud_bl_$bud", raw, c, empty, 0u16, bud, false, true, false, true, 0u64)?
+        }
+    }
+}
+
+test "opt36 counted-loop 32-bit wraparound and rcx=0 infinite-loop budget guard" {
+    let c_wrap: [u8; 12] = [0x83u8, 0xC0u8, 0x01u8, 0x83u8, 0xC1u8, 0x01u8, 0x83u8, 0xF9u8, 0x02u8, 0x75u8, 0xF5u8, 0xC3u8]
+    let raw: [u8; 9] = [0x48u8, 0x01u8, 0xC8u8, 0x48u8, 0xFFu8, 0xC9u8, 0x75u8, 0xF8u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let cw = or_base_cpu()
+        cw.gpr[x86_cpu.GPR_RAX] = 0u64
+        cw.gpr[x86_cpu.GPR_RCX] = 0xFFFF_FFFDu64
+        or_diff_simple("loop_wrap32", c_wrap, cw)?
+        // `rcx == 0` decrements to `u64.MAX`; must terminate cleanly at `step_limit = 15`.
+        let cz = or_base_cpu()
+        cz.gpr[x86_cpu.GPR_RAX] = 0u64
+        cz.gpr[x86_cpu.GPR_RCX] = 0u64
+        let empty: [u8; 0] = []
+        or_diff_4way("loop_zero_wrap", raw, cz, empty, 0u16, 15u64, false, true, false, true, 0u64)?
+    }
+}
+
+test "opt37 counted-loop adc preserves CF across unrolled iterations" {
+    let c_adc: [u8; 9] = [0x48u8, 0x11u8, 0xC8u8, 0x48u8, 0xFFu8, 0xC9u8, 0x75u8, 0xF8u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        for cf_init in [false, true] {
+            for n in [1u64, 2u64, 5u64] {
+                let c = or_base_cpu()
+                c.gpr[x86_cpu.GPR_RAX] = 0xFFFF_FFFF_FFFF_FFFEu64
+                c.gpr[x86_cpu.GPR_RCX] = n
+                c.cf = cf_init
+                or_diff_simple("loop_adc_${cf_init}_$n", c_adc, c)?
+            }
+        }
+    }
+}
+
+test "opt38 counted-loop faulting movaps #GP on iteration 3 stops at exact rip/gpr/budget" {
+    let code: [u8; 21] = [0x4Cu8, 0x8Bu8, 0x06u8, 0x41u8, 0x0Fu8, 0x28u8, 0x00u8, 0x48u8, 0x83u8, 0xC6u8, 0x08u8, 0x48u8, 0x83u8, 0xC0u8, 0x01u8, 0x48u8, 0xFFu8, 0xC9u8, 0x75u8, 0xECu8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        if !or_require_jit() {
+            return
+        }
+        let ps = port_guest_mem.page_size()
+        let code_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        let data_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        let cpu_buf = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        let arena = x86_exec.JitArena.new(64u64 * 1024u64)?
+        defer {
+            let _ = try arena.destroy()
+            let _ = try port_guest_mem.vm_free(code_pg, ps)
+            let _ = try port_guest_mem.vm_free(data_pg, ps)
+            let _ = try port_guest_mem.vm_free(cpu_buf, ps)
+        }
+        port_guest_mem.write_from(code_pg, code)?
+        // Pointer table at `data_pg + 0..40`: iters 0,1,2 aligned (`+0x100`), iter 3 misaligned (`+0x104`), iter 4 aligned.
+        port_guest_mem.zero(data_pg, ps)?
+        port_guest_mem.wr_u64(data_pg + 0u64, data_pg + 0x100u64)?
+        port_guest_mem.wr_u64(data_pg + 8u64, data_pg + 0x100u64)?
+        port_guest_mem.wr_u64(data_pg + 16u64, data_pg + 0x100u64)?
+        port_guest_mem.wr_u64(data_pg + 24u64, data_pg + 0x104u64)?
+        port_guest_mem.wr_u64(data_pg + 32u64, data_pg + 0x100u64)?
+
+        let dc = x86_exec.DecodeCache.new()
+        let insns = x86_jit.decode_guest_block(code_pg, 16u32, 64u32, mut dc)?
+        let pbank = x86_jit.emit_pinned_stub_bank(mut arena)?
+        for pinned in [false, true] {
+            let opts = or_make_opts(pinned, true, false, false)
+            opts.use_stubs = pinned
+            assert x86_jit.detect_counted_loop(insns.view_of(), opts).is_some()
+            let blk = x86_jit.compile_block(insns.view_of(), opts)?
+            let _ = x86_jit.emit_block_to_arena(mut blk, mut arena)?
+            let cpu = or_base_cpu()
+            cpu.rip = code_pg
+            cpu.gpr[x86_cpu.GPR_RAX] = 0u64
+            cpu.gpr[x86_cpu.GPR_RCX] = 5u64
+            cpu.gpr[x86_cpu.GPR_RSI] = data_pg
+            let res = if pinned {
+                x86_jit.exec_block_pinned_with_buf(pbank.enter(), blk.host_addr, cpu_buf, mut cpu, 100u64)?
+            } else {
+                x86_jit.exec_block_with_buf(blk.host_addr, cpu_buf, mut cpu, 100u64)?
+            }
+            assert res.reason == .Bailout
+            assert res.raw_x0 == x86_jit.EXIT_BAILOUT
+            assert cpu.rip == code_pg + 3u64 // exact `movaps xmm0, [r8]` address
+            assert cpu.gpr[x86_cpu.GPR_RAX] == 3u64 // iters 0, 1, 2 completed
+            assert cpu.gpr[x86_cpu.GPR_RCX] == 2u64
+            assert cpu.gpr[x86_cpu.GPR_R8] == data_pg + 0x104u64
+            assert res.insns_executed == 19u64 // 3 * 6 + 1
+        }
+    }
+}
+
+test "opt39 counted-loop invariant hoisting of movabs, lea rip, and ro_rip load" {
+    let c_h: [u8; 29] = [0x49u8, 0xBAu8, 0x88u8, 0x77u8, 0x66u8, 0x55u8, 0x44u8, 0x33u8, 0x22u8, 0x11u8, 0x4Cu8, 0x8Du8, 0x1Du8, 0x10u8, 0x00u8, 0x00u8, 0x00u8, 0x4Cu8, 0x01u8, 0xD0u8, 0x4Cu8, 0x31u8, 0xD8u8, 0x48u8, 0xFFu8, 0xC9u8, 0x75u8, 0xE4u8, 0xC3u8]
+    let c_ro: [u8; 16] = [0x4Cu8, 0x8Bu8, 0x15u8, 0x20u8, 0x00u8, 0x00u8, 0x00u8, 0x4Cu8, 0x01u8, 0xD0u8, 0x48u8, 0xFFu8, 0xC9u8, 0x75u8, 0xF1u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let empty: [u8; 0] = []
+        for n in [1u64, 2u64, 5u64] {
+            let c = or_base_cpu()
+            c.gpr[x86_cpu.GPR_RAX] = 0u64
+            c.gpr[x86_cpu.GPR_RCX] = n
+            or_diff_simple("loop_hoist_$n", c_h, c)?
+            or_diff_4way("loop_hoist_ro_$n", c_ro, c, empty, 0u16, 256u64, false, false, false, true, 0x40u64)?
+        }
+        let ps = port_guest_mem.page_size()
+        let pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = try port_guest_mem.vm_free(pg, ps) }
+        port_guest_mem.write_from(pg, c_h)?
+        let dc = x86_exec.DecodeCache.new()
+        let ins_h = x86_jit.decode_guest_block(pg, 16u32, 64u32, mut dc)?
+        let .Some(ph) = x86_jit.detect_counted_loop(ins_h.view_of(), or_make_opts(true, true, false, true)) else {
+            assert false
+            return
+        }
+        assert (ph.hoist_mask & 3u16) == 3u16
+        port_guest_mem.write_from(pg + 0x100u64, c_ro)?
+        let ins_ro = x86_jit.decode_guest_block(pg + 0x100u64, 16u32, 64u32, mut dc)?
+        let ro_opts = or_make_opts(true, true, false, true)
+        ro_opts.ro_base = pg + 0x100u64
+        ro_opts.ro_end = pg + 0x200u64
+        let .Some(pro) = x86_jit.detect_counted_loop(ins_ro.view_of(), ro_opts) else {
+            assert false
+            return
+        }
+        assert (pro.hoist_mask & 1u16) == 1u16
+    }
+}
+
+test "opt40 counted-loop does NOT hoist invariant mov past faulting movaps on iter 0" {
+    let code: [u8; 20] = [0x0Fu8, 0x28u8, 0x06u8, 0x49u8, 0xC7u8, 0xC2u8, 0x55u8, 0x55u8, 0x00u8, 0x00u8, 0x48u8, 0x83u8, 0xC6u8, 0x10u8, 0x48u8, 0xFFu8, 0xC9u8, 0x75u8, 0xEDu8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        if !or_require_jit() {
+            return
+        }
+        let ps = port_guest_mem.page_size()
+        let pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        let data_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        let cpu_buf = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        let arena = x86_exec.JitArena.new(64u64 * 1024u64)?
+        defer {
+            let _ = try arena.destroy()
+            let _ = try port_guest_mem.vm_free(pg, ps)
+            let _ = try port_guest_mem.vm_free(data_pg, ps)
+            let _ = try port_guest_mem.vm_free(cpu_buf, ps)
+        }
+        port_guest_mem.write_from(pg, code)?
+        let dc = x86_exec.DecodeCache.new()
+        let insns = x86_jit.decode_guest_block(pg, 16u32, 64u32, mut dc)?
+        let opts = or_make_opts(false, true, false, false)
+        let .Some(plan) = x86_jit.detect_counted_loop(insns.view_of(), opts) else {
+            assert false
+            return
+        }
+        assert plan.hoist_mask == 0u16
+        assert (plan.inv_mask & 2u16) == 2u16
+        let blk = x86_jit.compile_block(insns.view_of(), opts)?
+        let _ = x86_jit.emit_block_to_arena(mut blk, mut arena)?
+        let cpu = or_base_cpu()
+        cpu.rip = pg
+        cpu.gpr[x86_cpu.GPR_RSI] = data_pg + 4u64 // misaligned on iter 0
+        cpu.gpr[x86_cpu.GPR_RCX] = 4u64
+        cpu.gpr[x86_cpu.GPR_R10] = 0xDEAD_BEEFu64
+        let res = x86_jit.exec_block_with_buf(blk.host_addr, cpu_buf, mut cpu, 100u64)?
+        assert res.reason == .Bailout
+        assert cpu.rip == pg
+        assert res.insns_executed == 0u64
+        assert cpu.gpr[x86_cpu.GPR_R10] == 0xDEAD_BEEFu64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 41–44: TSO non-forwarding, x87/AVX-512 bailout, code-size delta, prewarm E2E
+// ---------------------------------------------------------------------------
+
+test "opt41 TSO never forwards store-to-load (register and immediate stores)" {
+    let c_reg: [u8; 14] = [0x48u8, 0xC7u8, 0xC0u8, 0x42u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x89u8, 0x07u8, 0x48u8, 0x8Bu8, 0x1Fu8, 0xC3u8]
+    let c_imm: [u8; 11] = [0x48u8, 0xC7u8, 0x07u8, 0x99u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x8Bu8, 0x1Fu8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let scr: [u8; 16] = [0u8; 16]
+        let c = or_base_cpu()
+        c.gpr[x86_cpu.GPR_RDI] = 0u64
+        or_diff_4way("tso_nofwd_reg", c_reg, c, scr, 1u16 << x86_cpu.GPR_RDI.to_u16(), 64u64, false, false, false, true, 0u64)?
+        or_diff_4way("tso_nofwd_imm", c_imm, c, scr, 1u16 << x86_cpu.GPR_RDI.to_u16(), 64u64, false, false, false, true, 0u64)?
+        let no_s: [u64; 0] = []
+        let po = or_make_opts(true, true, false, true)
+        let (_, cr_reg) = or_compile_region_at(c_reg, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, po)?
+        let (_, cr_imm) = or_compile_region_at(c_imm, 0u64, 0u64, no_s, x86_jit.FLAG_ALL, po)?
+        // Both must emit an actual memory load from `[rdi]` and full TSO acquire+release ops.
+        assert or_has_load_non_cpu(cr_reg.stub_block.block.aot_words.view_of(), x86_jit.PINNED_CPU_REG)
+        assert or_has_load_non_cpu(cr_imm.stub_block.block.aot_words.view_of(), x86_jit.PINNED_CPU_REG)
+        assert or_count_tso_ops(cr_reg.stub_block.block.aot_words.view_of()) >= 2u64
+        assert or_count_tso_ops(cr_imm.stub_block.block.aot_words.view_of()) >= 2u64
+        assert cr_reg.stats.consts_folded == 0u32
+        assert cr_imm.stats.consts_folded == 0u32
+    }
+}
+
+test "opt42 x87 and AVX-512 (EVEX) safely bail out under opt_region=true" {
+    let x87_ins = x86_ir.DecodedInsn {
+        ip: 0x1000u64
+        len: 2u8
+        mnemonic: .Fldz
+        op_count: 0u8
+        ops: [x86_ir.Operand.none(); 5]
+        flow: .Next
+        cond: .None
+        flags: 0u32
+        op_size_bits: 0u16
+        addr_size_bits: 64u8
+        gpr_read_mask: 0u16
+        gpr_write_mask: 0u16
+        flag_read_mask: 0u8
+        flag_write_mask: 0u8
+        rounding_control: x86_ir.ROUNDING_NONE
+    }
+    let evex_ins = x86_ir.DecodedInsn {
+        ip: 0x2000u64
+        len: 6u8
+        mnemonic: .Vaddps
+        op_count: 0u8
+        ops: [x86_ir.Operand.none(); 5]
+        flow: .Next
+        cond: .None
+        flags: x86_ir.InsnFlags.EVEX
+        op_size_bits: 512u16
+        addr_size_bits: 64u8
+        gpr_read_mask: 0u16
+        gpr_write_mask: 0u16
+        flag_read_mask: 0u8
+        flag_write_mask: 0u8
+        rounding_control: x86_ir.ROUNDING_NONE
+    }
+    let opts = or_make_opts(true, true, false, true)
+    assert (x86_jit.compile_block_outcome([move x87_ins], opts)?) is .Bailout { .. }
+    assert (x86_jit.compile_block_outcome([move evex_ins], opts)?) is .Bailout { .. }
+}
+
+test "opt43 code-size reduction measurement across opt_region=false vs true" {
+    let bench: [u8; 92] = [0x48u8, 0xB8u8, 0xF0u8, 0xDEu8, 0xBCu8, 0x9Au8, 0x78u8, 0x56u8, 0x34u8, 0x12u8, 0x48u8, 0xB8u8, 0xF0u8, 0xDEu8, 0xBCu8, 0x9Au8, 0x78u8, 0x56u8, 0x34u8, 0x12u8, 0x48u8, 0x89u8, 0xFBu8, 0x48u8, 0x89u8, 0xD9u8, 0x48u8, 0x89u8, 0xCFu8, 0x40u8, 0x0Fu8, 0xB6u8, 0xD6u8, 0x48u8, 0x0Fu8, 0xB6u8, 0xD2u8, 0x48u8, 0x81u8, 0xE2u8, 0xFFu8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x89u8, 0xE5u8, 0x48u8, 0x89u8, 0x55u8, 0xF8u8, 0x4Cu8, 0x8Bu8, 0x45u8, 0xF8u8, 0x4Cu8, 0x01u8, 0xC0u8, 0x48u8, 0x83u8, 0xE2u8, 0x7Fu8, 0x48u8, 0x81u8, 0xFAu8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x72u8, 0x06u8, 0xB8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8, 0xE8u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x83u8, 0xC0u8, 0x01u8, 0xC3u8, 0x48u8, 0x8Du8, 0x40u8, 0x07u8, 0xC3u8]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let empty: [u8; 0] = []
+        or_diff_4way("bench_e2e", bench, or_base_cpu(), empty, 0u16, 256u64, false, false, true, true, 0u64)?
+        let base: u64 = 0x1_4000_0000u64
+        let roots: [u64; 1] = [base]
+        let po_off = x86_aot_cache.PrewarmOptions.default()
+        po_off.jit = x86_aot_cache.runner_aot_jit_opts()
+        let po_on = x86_aot_cache.PrewarmOptions.default()
+        po_on.jit = x86_aot_cache.runner_aot_jit_opts_with_flags(false, true)
+        let r_off = x86_aot_cache.prewarm_code("bench", bench, base, roots, po_off)?
+        let r_on = x86_aot_cache.prewarm_code("bench", bench, base, roots, po_on)?
+        let w_off = r_off.stats.host_code_words
+        let w_on = r_on.stats.host_code_words
+        // Emit measurable delta on failure/show-output and assert strict shrink.
+        std.r#test.assert_msg(w_on < w_off, "expected bench host_code_words shrink: off=$w_off on=$w_on")
+        // Also compare entry-block single-block + multi-block word count via `prewarm_code`.
+        let b0_off = r_off.image.blocks[0u64].words
+        let b0_on = r_on.image.blocks[0u64].words
+        std.r#test.assert_msg(b0_on < b0_off, "expected bench entry block shrink: off=$b0_off on=$b0_on")
+    }
+}
+
+test "opt44 prewarm_code opt_region=true determinism and Tier 4 round-trip on multi-pattern code" {
+    let bench: [u8; 92] = [0x48u8, 0xB8u8, 0xF0u8, 0xDEu8, 0xBCu8, 0x9Au8, 0x78u8, 0x56u8, 0x34u8, 0x12u8, 0x48u8, 0xB8u8, 0xF0u8, 0xDEu8, 0xBCu8, 0x9Au8, 0x78u8, 0x56u8, 0x34u8, 0x12u8, 0x48u8, 0x89u8, 0xFBu8, 0x48u8, 0x89u8, 0xD9u8, 0x48u8, 0x89u8, 0xCFu8, 0x40u8, 0x0Fu8, 0xB6u8, 0xD6u8, 0x48u8, 0x0Fu8, 0xB6u8, 0xD2u8, 0x48u8, 0x81u8, 0xE2u8, 0xFFu8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x89u8, 0xE5u8, 0x48u8, 0x89u8, 0x55u8, 0xF8u8, 0x4Cu8, 0x8Bu8, 0x45u8, 0xF8u8, 0x4Cu8, 0x01u8, 0xC0u8, 0x48u8, 0x83u8, 0xE2u8, 0x7Fu8, 0x48u8, 0x81u8, 0xFAu8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x72u8, 0x06u8, 0xB8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8, 0xE8u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x83u8, 0xC0u8, 0x01u8, 0xC3u8, 0x48u8, 0x8Du8, 0x40u8, 0x07u8, 0xC3u8]
+    let base: u64 = 0x1_4000_2000u64
+    let roots: [u64; 1] = [base]
+    let po = x86_aot_cache.PrewarmOptions.default()
+    po.jit = x86_aot_cache.runner_aot_jit_opts_with_flags(false, true)
+    let r1 = x86_aot_cache.prewarm_code("det", bench, base, roots, po)?
+    let r2 = x86_aot_cache.prewarm_code("det", bench, base, roots, po)?
+    assert std.bytes.eq(r1.bytes.view_of(), r2.bytes.view_of())
+    assert r1.stats == r2.stats
+    assert r1.image.opt == r2.image.opt
+    assert aot_format.knob_bit_set(r1.key.knobs, x86_aot_cache.KNOB_BIT_OPT_REGION)
+}

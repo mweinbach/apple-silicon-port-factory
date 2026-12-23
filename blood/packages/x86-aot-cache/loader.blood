@@ -927,7 +927,13 @@ priv fn load_image_impl(
                 x86_jit.encode_link_branch(orig, site_va, dst_va)
             }
             if direct_opt is .Some(patched) {
-                word_patches.push(PlannedWordWrite { off: site_rt, word: patched })
+                let is_opt_region = aot_format.knob_bit_set(key.knobs, KNOB_BIT_OPT_REGION)
+                let final_word = if is_opt_region && !is_bl && (is_nop || is_b) && site_rt + 4u64 == dst_rt {
+                    aot_format.ARM64_NOP
+                } else {
+                    patched
+                }
+                word_patches.push(PlannedWordWrite { off: site_rt, word: final_word })
                 if l.cond_off != aot_format.NO_COND_OFF {
                     let cond_word = read_code_word(code, raw_code, use_raw, mapped_code_addr, use_mapped, word_count, l.cond_off)?
                     if !is_cond_branch_word(cond_word) {

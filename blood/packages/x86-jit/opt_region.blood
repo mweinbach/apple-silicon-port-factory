@@ -1,0 +1,3205 @@
+/// Phase 3 opt-in bounded forward multi-block region translator (`opt_region`).
+///
+/// Strictly gated on `JitOptions.opt_region == true` (`false` by default).
+/// Preserves x86-64 TSO (NEVER forwards stores to loads), exact architectural
+/// state at every faulting instruction, side exit, and runtime bailout, and
+/// exact instruction-budget accounting (`budget_light == false` and unpinned
+/// are exact on every path; pinned `budget_light == true` charges forward edges
+/// without stalling on entry while keeping every backedge strictly guarded).
+/// Never touches `x18` (Darwin platform register) or `v8..v15`.
+///
+/// # Region Bounds
+/// - Up to `OPT_REGION_MAX_BLOCKS` (`4`) CFG blocks.
+/// - Up to `OPT_REGION_MAX_INSNS` (`32`) total instruction slots (including cloned tails
+///   and inlined leaf callees).
+/// - Up to `OPT_REGION_MAX_CLONED` (`12`) cloned instruction slots beyond the entry block.
+/// - Strictly forward CFG edges (no cycles; self-loops are handled by `opt_loops.blood`).
+/// - Never crosses `pdata_end`, indirect jumps/calls, or any VA in `skip_vas`.
+/// - Pure, non-faulting leaf-call inlining (`<= 8` insns including `ret`, zero stack/memory
+///   access, zero `RSP`/`RIP`-relative reads) omits the return-address push/pop while
+///   preserving exact GPRs, `RSP`, flags, and live stack `[RSP..]`.
+namespace x86_jit
+
+/// Maximum number of CFG basic blocks admitted into one forward region.
+pub const OPT_REGION_MAX_BLOCKS: u64 = 4u64
+
+/// Maximum total x86-64 instruction slots across one forward region.
+pub const OPT_REGION_MAX_INSNS: u64 = 32u64
+
+/// Maximum cloned x86-64 instruction slots (non-entry blocks + inlined leaf callees).
+pub const OPT_REGION_MAX_CLONED: u64 = 12u64
+
+/// Maximum total x86-64 instructions in an inlinable pure leaf callee (including `ret`).
+pub const OPT_LEAF_MAX_INSNS: u64 = 8u64
+
+priv const NO_COPY_ROOT: u8 = 0xFFu8
+priv const RSP_IDX: u8 = 4u8
+
+/// One basic block participating in a pure forward `Region`.
+pub struct RegionBlock {
+    pub entry_rip: u64
+    pub insns: Vec<x86_ir.DecodedInsn>
+    /// Architectural flag bitmask (`FLAG_*`) assumed live at external exits of this block.
+    pub exit_live_flags: u8 = FLAG_ALL
+    /// `true` when supplied as an eligible standalone leaf-call target candidate.
+    pub is_leaf_callee: bool = false
+}
+
+/// Summary of optimization events fired during one region compilation (`40 B`, `Copy`).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct RegionStats {
+    pub blocks_merged: u32 = 0u32
+    pub insns_cloned: u32 = 0u32
+    pub consts_folded: u32 = 0u32
+    pub copies_propagated: u32 = 0u32
+    pub branches_folded: u32 = 0u32
+    pub ccmp_merged: u32 = 0u32
+    pub leaves_inlined: u32 = 0u32
+    pub redundant_elided: u32 = 0u32
+    pub rsp_alias_hits: u32 = 0u32
+    pub loops_unrolled: u32 = 0u32
+}
+
+/// Classified static terminator of a `RegionBlock`.
+@derive(Copy, Eq, Hash, Show)
+pub enum RegionTerm {
+    Fallthrough { next_rip: u64 }
+    Jump { target: u64 }
+    Cond { cc: x86_ir.CondCode, fall_rip: u64, taken_rip: u64 }
+    Call { target: u64, ret_rip: u64 }
+    Ret
+    Other
+}
+
+/// Pure, zero-FFI bounded forward multi-block region descriptor.
+/// `blocks[0]` is always the entry block at `entry_rip`; remaining blocks are sorted
+/// by strictly ascending `entry_rip` (topological order of the forward DAG).
+pub struct Region {
+    pub entry_rip: u64
+    pub blocks: Vec<RegionBlock>
+    pub leaf_callees: Vec<RegionBlock>
+    pub total_insns: u64
+    pub cloned_insns: u64
+    /// Exclusive upper VA of the enclosing `.pdata` range (`0` = unbounded).
+    pub pdata_end: u64
+    pub exit_live_flags: u8
+}
+
+/// Compiled region paired with its exact optimization telemetry.
+pub struct CompiledRegion {
+    pub stub_block: CompiledStubBlock
+    pub stats: RegionStats
+    /// Number of guest instructions from the entry block (`blocks[0]`) lowered.
+    pub entry_insn_count: u32
+}
+
+/// Outcome of `compile_region_outcome_with_stats`.
+pub enum CompileRegionOutcome {
+    Compiled(CompiledRegion)
+    Bailout { at_rip: u64, reason: BailoutReason }
+}
+
+/// Clone a non-`Copy` `x86_ir.DecodedInsn` without allocating.
+pub fn clone_decoded_insn(ins: x86_ir.DecodedInsn) -> x86_ir.DecodedInsn {
+    x86_ir.DecodedInsn {
+        ip: ins.ip
+        len: ins.len
+        mnemonic: ins.mnemonic
+        op_count: ins.op_count
+        ops: [ins.ops[0u64], ins.ops[1u64], ins.ops[2u64], ins.ops[3u64], ins.ops[4u64]]
+        flow: ins.flow
+        cond: ins.cond
+        flags: ins.flags
+        op_size_bits: ins.op_size_bits
+        addr_size_bits: ins.addr_size_bits
+        gpr_read_mask: ins.gpr_read_mask
+        gpr_write_mask: ins.gpr_write_mask
+        flag_read_mask: ins.flag_read_mask
+        flag_write_mask: ins.flag_write_mask
+        rounding_control: ins.rounding_control
+    }
+}
+
+priv fn clone_insn_slice(insns: [x86_ir.DecodedInsn], count: u64) -> Vec<x86_ir.DecodedInsn> {
+    let out: Vec<x86_ir.DecodedInsn> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        out.push(clone_decoded_insn(insns[i]))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Sorted VA / terminator / candidate helpers
+// ---------------------------------------------------------------------------
+
+priv fn sorted_va_contains(vas: [u64], target: u64) -> bool {
+    let lo: u64 = 0u64
+    let hi = vas.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = vas[mid]
+        if v == target {
+            return true
+        } else if v < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+/// Return `true` iff any VA in ascending-sorted `skip_vas` falls in `[start, start + byte_len)`.
+priv fn range_hits_skip_vas(skip_vas: [u64], start: u64, byte_len: u64) -> bool {
+    if skip_vas.is_empty() || byte_len == 0u64 {
+        return false
+    }
+    let end = std.u64.saturating_add(start, byte_len)
+    let lo: u64 = 0u64
+    let hi = skip_vas.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if skip_vas[mid] < start {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo < skip_vas.len() && skip_vas[lo] < end
+}
+
+/// Return `true` iff `ins` stops a basic block (terminator or invalid/wraparound).
+priv fn insn_is_block_terminator(ins: x86_ir.DecodedInsn) -> bool {
+    if !ins.is_valid() || ins.len == 0u8 || ins.flow != .Next {
+        return true
+    }
+    match ins.mnemonic {
+        .Jmp | .Call | .Ret | .Jrcxz | .Jecxz | .Loop | .Loope | .Loopne => true
+        _ => !x86_interp.jcc_cond(ins.mnemonic).is_none()
+    }
+}
+
+/// Length of the first contiguous basic block in `insns`, capped by `max_insns`.
+priv fn find_single_block_len(insns: [x86_ir.DecodedInsn], max_insns: u32) -> u64 {
+    let n = insns.len()
+    let cap = max_insns.to_u64()
+    let limit = if n < cap { n } else { cap }
+    if limit == 0u64 {
+        return 0u64
+    }
+    let gbytes: u32 = 0u32
+    let exp_rip = insns[0u64].ip
+    let k: u64 = 0u64
+    while k < limit {
+        let ins = insns[k]
+        let ilen = ins.len.to_u32()
+        if !ins.is_valid() || ilen == 0u32 || ins.op_count.to_u64() > x86_ir.MAX_OPERANDS {
+            if k == 0u64 {
+                return 1u64
+            }
+            break
+        }
+        if gbytes > std.u32.MAX - ilen || (k > 0u64 && ins.ip != exp_rip) {
+            break
+        }
+        gbytes += ilen
+        let nxt = ins.next_ip()
+        k += 1u64
+        if insn_is_block_terminator(ins) || nxt <= ins.ip {
+            break
+        }
+        exp_rip = nxt
+    }
+    k
+}
+
+priv fn insns_byte_span(insns: [x86_ir.DecodedInsn], count: u64) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..count {
+        total += insns[i].len.to_u64()
+    }
+    total
+}
+
+/// Classify the terminator of a non-empty instruction slice `insns[0..count]`.
+pub fn classify_region_term(insns: [x86_ir.DecodedInsn], count: u64) -> RegionTerm {
+    if count == 0u64 || count > insns.len() {
+        return .Other
+    }
+    let last = insns[count - 1u64]
+    if !last.is_valid() || last.len == 0u8 || last.is_lock() {
+        return .Other
+    }
+    let nxt = last.next_ip()
+    if last.mnemonic == .Ret {
+        return .Ret
+    }
+    if last.mnemonic == .Jmp {
+        if last.op_count == 1u8 {
+            let op0 = last.op(0u8)
+            if op0.kind == .NearBranch || op0.kind == .Imm {
+                return .Jump { target: op0.imm }
+            }
+        }
+        return .Other
+    }
+    if last.mnemonic == .Call {
+        if last.op_count == 1u8 && nxt > last.ip {
+            let op0 = last.op(0u8)
+            if op0.kind == .NearBranch || op0.kind == .Imm {
+                return .Call { target: op0.imm, ret_rip: nxt }
+            }
+        }
+        return .Other
+    }
+    let cc = x86_interp.jcc_cond(last.mnemonic)
+    if !cc.is_none() {
+        if last.op_count == 1u8 && nxt > last.ip {
+            let op0 = last.op(0u8)
+            if op0.kind == .NearBranch || op0.kind == .Imm {
+                return .Cond { cc, fall_rip: nxt, taken_rip: op0.imm }
+            }
+        }
+        return .Other
+    }
+    if last.flow == .Next && nxt > last.ip {
+        return .Fallthrough { next_rip: nxt }
+    }
+    .Other
+}
+
+/// Conservative admissibility check for a non-entry candidate block instruction.
+priv fn insn_region_candidate_ok(ins: x86_ir.DecodedInsn) -> bool {
+    if check_insn_common(ins).is_some() || ins.is_lock() {
+        return false
+    }
+    match ins.mnemonic {
+        .Invalid | .Int3 | .Ud2 | .Hlt | .Syscall | .Cpuid | .Rdtsc | .Rdtscp
+        | .Div | .Idiv | .Ldmxcsr | .Stmxcsr | .Cmpxchg16b => return false
+        _ => {}
+    }
+    for oi in 0u8..ins.op_count {
+        let op = ins.op(oi)
+        if op.kind == .Mem && op.mem.seg == .FS {
+            return false
+        }
+    }
+    true
+}
+
+priv fn gpr_is_rsp(r: x86_ir.Reg) -> bool {
+    r.is_gpr() && r.index() == RSP_IDX
+}
+
+/// Return `true` iff `ins` is a strictly pure, non-faulting, non-bailing, non-`RSP`,
+/// non-`RIP`-relative register/immediate instruction suitable for leaf-call inlining.
+priv fn is_pure_leaf_body_insn(ins: x86_ir.DecodedInsn) -> bool {
+    if check_insn_common(ins).is_some() || ins.is_lock() || ins.flow != .Next {
+        return false
+    }
+    let mn = ins.mnemonic
+    let is_lea = mn == .Lea
+    let allowed = match mn {
+        .Nop | .Mov | .Movzx | .Movsx | .Movsxd | .Lea
+        | .Add | .Sub | .Cmp | .And | .Or | .Xor | .Test | .Inc | .Dec | .Neg | .Not
+        | .Cbw | .Cwde | .Cdqe | .Cwd | .Cdq | .Cqo | .Bswap | .Xchg
+        | .Shl | .Sal | .Shr | .Sar | .Adc | .Sbb => true
+        .Imul => ins.op_count == 2u8 || ins.op_count == 3u8
+        _ => !x86_interp.cmov_cond(mn).is_none() || !x86_interp.setcc_cond(mn).is_none()
+    }
+    if !allowed {
+        return false
+    }
+    for oi in 0u8..ins.op_count {
+        let op = ins.op(oi)
+        match op.kind {
+            .Reg => {
+                if !op.reg.is_gpr() || gpr_is_rsp(op.reg) {
+                    return false
+                }
+            }
+            .Imm => {}
+            .Mem => {
+                if !is_lea || oi != 1u8 {
+                    return false
+                }
+                let m = op.mem
+                if m.base == .RIP || m.base == .EIP || validate_mem(ins, m, true).is_some() {
+                    return false
+                }
+                if !m.base.is_none() && gpr_is_rsp(m.base) {
+                    return false
+                }
+                if !m.index.is_none() && gpr_is_rsp(m.index) {
+                    return false
+                }
+            }
+            _ => return false
+        }
+    }
+    if mn == .Shl || mn == .Sal || mn == .Shr || mn == .Sar {
+        if ins.op_count != 2u8 || ins.op(1u8).kind != .Imm {
+            return false
+        }
+    }
+    true
+}
+
+/// Return `true` iff `insns[0..count]` is an eligible pure non-faulting leaf callee:
+/// `1 <= count <= OPT_LEAF_MAX_INSNS`, contiguous, ending in bare `ret` (`op_count == 0`),
+/// with every preceding instruction satisfying `is_pure_leaf_body_insn`.
+pub fn is_inlinable_leaf_callee(insns: [x86_ir.DecodedInsn]) -> bool {
+    let n = insns.len()
+    if n == 0u64 || n > OPT_LEAF_MAX_INSNS {
+        return false
+    }
+    let exp = insns[0u64].ip
+    for i in 0u64..n {
+        let ins = insns[i]
+        if !ins.is_valid() || ins.len == 0u8 || ins.ip != exp {
+            return false
+        }
+        let nxt = ins.next_ip()
+        if nxt <= ins.ip {
+            return false
+        }
+        exp = nxt
+        if i + 1u64 == n {
+            if check_insn_common(ins).is_some() || ins.is_lock() || ins.mnemonic != .Ret || ins.op_count != 0u8 {
+                return false
+            }
+        } else if !is_pure_leaf_body_insn(ins) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_candidate_idx(candidates: [RegionBlock], rip: u64) -> Option<u64> {
+    for i in 0u64..candidates.len() {
+        if candidates[i].entry_rip == rip && !candidates[i].insns.is_empty() {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn region_has_rip(blocks: [RegionBlock], rip: u64) -> bool {
+    for i in 0u64..blocks.len() {
+        if blocks[i].entry_rip == rip {
+            return true
+        }
+    }
+    false
+}
+
+priv fn region_find_block(blocks: [RegionBlock], rip: u64) -> Option<u64> {
+    for i in 0u64..blocks.len() {
+        if blocks[i].entry_rip == rip {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn candidate_block_ok(insns: [x86_ir.DecodedInsn], count: u64) -> bool {
+    if count == 0u64 {
+        return false
+    }
+    let exp = insns[0u64].ip
+    for i in 0u64..count {
+        let ins = insns[i]
+        if ins.ip != exp || !insn_region_candidate_ok(ins) {
+            return false
+        }
+        let nxt = ins.next_ip()
+        if nxt <= ins.ip {
+            return false
+        }
+        exp = nxt
+    }
+    true
+}
+
+/// Build a bounded, deterministic, strictly-forward multi-block `Region` rooted at
+/// `entry_insns` from pure `candidates`.
+///
+/// `skip_vas` must be sorted strictly/weakly ascending (matching `LoaderOptions.skip_hook_vas`).
+/// `pdata_end == 0` disables the `.pdata` upper-bound check; otherwise non-entry CFG blocks
+/// must satisfy `entry_rip < block.entry_rip` and `block_end <= pdata_end`.
+pub fn build_forward_region(
+    entry_insns: [x86_ir.DecodedInsn],
+    candidates: [RegionBlock],
+    pdata_end: u64,
+    skip_vas: [u64],
+    exit_live_flags: u8,
+) -> Region {
+    let exit_mask = exit_live_flags & F_ALL
+    if entry_insns.is_empty() {
+        return Region {
+            entry_rip: 0u64
+            blocks: []
+            leaf_callees: []
+            total_insns: 0u64
+            cloned_insns: 0u64
+            pdata_end
+            exit_live_flags: exit_mask
+        }
+    }
+    let entry_rip = entry_insns[0u64].ip
+    let entry_cap = if entry_insns.len() > std.u32.MAX.to_u64() {
+        std.u32.MAX
+    } else {
+        entry_insns.len().to_u32()
+    }
+    let entry_len = find_single_block_len(entry_insns, entry_cap)
+    if entry_len == 0u64 {
+        return Region {
+            entry_rip
+            blocks: []
+            leaf_callees: []
+            total_insns: 0u64
+            cloned_insns: 0u64
+            pdata_end
+            exit_live_flags: exit_mask
+        }
+    }
+    let blocks: Vec<RegionBlock> = []
+    blocks.push(RegionBlock {
+        entry_rip
+        insns: clone_insn_slice(entry_insns, entry_len)
+        exit_live_flags: exit_mask
+        is_leaf_callee: false
+    })
+    let leaf_callees: Vec<RegionBlock> = []
+    let total_insns = entry_len
+    let cloned_insns: u64 = 0u64
+
+    // Bounded deterministic BFS expansion over strictly forward targets.
+    let head: u64 = 0u64
+    while head < blocks.len() {
+        let cur_n = blocks[head].insns.len()
+        let cur_end = blocks[head].insns[cur_n - 1u64].next_ip()
+        let cur_rip = blocks[head].entry_rip
+        let term = classify_region_term(blocks[head].insns.view_of(), cur_n)
+        let want: Vec<u64> = []
+        match term {
+            .Fallthrough { next_rip } => want.push(next_rip)
+            .Jump { target } => want.push(target)
+            .Cond { fall_rip, taken_rip, .. } => {
+                want.push(fall_rip)
+                if taken_rip != fall_rip {
+                    want.push(taken_rip)
+                }
+            }
+            .Call { target, ret_rip } => {
+                if target != entry_rip && target != cur_rip && !sorted_va_contains(skip_vas, target) {
+                    if !region_has_rip(leaf_callees.view_of(), target) {
+                        if find_candidate_idx(candidates, target) is .Some(ci) {
+                            let c_view = candidates[ci].insns.view_of()
+                            let c_n = find_single_block_len(c_view, OPT_LEAF_MAX_INSNS.to_u32())
+                            let c_slice = c_view[0u64..c_n]
+                            if c_n >= 1u64
+                                && c_n <= OPT_LEAF_MAX_INSNS
+                                && is_inlinable_leaf_callee(c_slice)
+                                && total_insns + c_n <= OPT_REGION_MAX_INSNS
+                                && cloned_insns + c_n <= OPT_REGION_MAX_CLONED
+                            {
+                                let c_bytes = insns_byte_span(c_slice, c_n)
+                                let c_end = std.u64.saturating_add(target, c_bytes)
+                                let pdata_ok = candidates[ci].is_leaf_callee
+                                    || pdata_end == 0u64
+                                    || (target >= entry_rip && c_end <= pdata_end)
+                                if pdata_ok && !range_hits_skip_vas(skip_vas, target, c_bytes) {
+                                    leaf_callees.push(RegionBlock {
+                                        entry_rip: target
+                                        insns: clone_insn_slice(c_slice, c_n)
+                                        exit_live_flags: F_ALL
+                                        is_leaf_callee: true
+                                    })
+                                    total_insns += c_n
+                                    cloned_insns += c_n
+                                    want.push(ret_rip)
+                                }
+                            }
+                        }
+                    } else {
+                        want.push(ret_rip)
+                    }
+                }
+            }
+            .Ret | .Other => {}
+        }
+
+        for wi in 0u64..want.len() {
+            let tgt = want[wi]
+            if blocks.len() >= OPT_REGION_MAX_BLOCKS {
+                break
+            }
+            if tgt < cur_end || tgt <= entry_rip || region_has_rip(blocks.view_of(), tgt) {
+                continue
+            }
+            if sorted_va_contains(skip_vas, tgt) {
+                continue
+            }
+            if pdata_end != 0u64 && tgt >= pdata_end {
+                continue
+            }
+            let .Some(ci) = find_candidate_idx(candidates, tgt) else {
+                continue
+            }
+            let c_view = candidates[ci].insns.view_of()
+            let rem_clone = OPT_REGION_MAX_CLONED - cloned_insns
+            let rem_total = OPT_REGION_MAX_INSNS - total_insns
+            let rem = std.num.min(rem_clone, rem_total)
+            if rem == 0u64 {
+                continue
+            }
+            let c_n = find_single_block_len(c_view, OPT_REGION_MAX_CLONED.to_u32())
+            if c_n == 0u64 || c_n > rem || !candidate_block_ok(c_view, c_n) {
+                continue
+            }
+            let c_bytes = insns_byte_span(c_view, c_n)
+            let c_end = std.u64.saturating_add(tgt, c_bytes)
+            if c_end <= tgt {
+                continue
+            }
+            if pdata_end != 0u64 && c_end > pdata_end {
+                continue
+            }
+            if range_hits_skip_vas(skip_vas, tgt, c_bytes) {
+                continue
+            }
+            blocks.push(RegionBlock {
+                entry_rip: tgt
+                insns: clone_insn_slice(c_view, c_n)
+                exit_live_flags: candidates[ci].exit_live_flags & F_ALL
+                is_leaf_callee: false
+            })
+            total_insns += c_n
+            cloned_insns += c_n
+        }
+        head += 1u64
+    }
+
+    // Insertion-sort blocks[1..] and leaf_callees by ascending `entry_rip` (len <= 4/8).
+    let bi: u64 = 2u64
+    while bi < blocks.len() {
+        let bj = bi
+        while bj > 1u64 && blocks[bj].entry_rip < blocks[bj - 1u64].entry_rip {
+            blocks.swap(bj, bj - 1u64)
+            bj -= 1u64
+        }
+        bi += 1u64
+    }
+    let li: u64 = 1u64
+    while li < leaf_callees.len() {
+        let lj = li
+        while lj > 0u64 && leaf_callees[lj].entry_rip < leaf_callees[lj - 1u64].entry_rip {
+            leaf_callees.swap(lj, lj - 1u64)
+            lj -= 1u64
+        }
+        li += 1u64
+    }
+
+    Region {
+        entry_rip
+        blocks: move blocks
+        leaf_callees: move leaf_callees
+        total_insns
+        cloned_insns
+        pdata_end
+        exit_live_flags: exit_mask
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Known-bits, copy-propagation, `rsp_alias`, and constant-flag abstract state
+// ---------------------------------------------------------------------------
+
+/// Per-flag known-zero/known-one bitmasks (`F_CF..F_OF`) plus relational signed
+/// comparison knowledge (`-1` = always `<`, `+1` = always `>=`, `0` = unknown)
+/// for folding signed `Jcc` when `SF`/`OF` individually are unknown.
+@derive(Copy, Eq)
+priv struct FlagKnown {
+    kz: u8
+    ko: u8
+    /// `1` = `SF == OF` (i.e. `>=` signed), `2` = `SF != OF` (i.e. `<` signed), `0` = unknown.
+    signed_rel: u8
+}
+
+priv fn flag_known_none() -> FlagKnown {
+    FlagKnown { kz: 0u8, ko: 0u8, signed_rel: 0u8 }
+}
+
+priv fn flag_known_join(a: FlagKnown, b: FlagKnown) -> FlagKnown {
+    FlagKnown {
+        kz: a.kz & b.kz
+        ko: a.ko & b.ko
+        signed_rel: if a.signed_rel == b.signed_rel { a.signed_rel } else { 0u8 }
+    }
+}
+
+/// Non-`Copy` per-program-point abstract state (`> 64 B` to respect Blood's `Copy` cap).
+/// NEVER tracks memory values (preserves strict x86-64 TSO: zero store-to-load forwarding).
+priv struct OptFacts {
+    kz: [u64; 16]
+    ko: [u64; 16]
+    copy_of: [u8; 16]
+    rsp_alias_mask: u16
+    flags: FlagKnown
+}
+
+priv fn opt_facts_top() -> OptFacts {
+    OptFacts {
+        kz: [0u64; 16]
+        ko: [0u64; 16]
+        copy_of: [NO_COPY_ROOT; 16]
+        rsp_alias_mask: 0u16
+        flags: flag_known_none()
+    }
+}
+
+priv fn clone_facts(f: OptFacts) -> OptFacts {
+    let kz: [u64; 16] = [0u64; 16]
+    let ko: [u64; 16] = [0u64; 16]
+    let co: [u8; 16] = [NO_COPY_ROOT; 16]
+    for i in 0u64..16u64 {
+        kz[i] = f.kz[i]
+        ko[i] = f.ko[i]
+        co[i] = f.copy_of[i]
+    }
+    OptFacts {
+        kz
+        ko
+        copy_of: co
+        rsp_alias_mask: f.rsp_alias_mask
+        flags: f.flags
+    }
+}
+
+priv fn copy_root(f: OptFacts, r: u8) -> u8 {
+    let cur = r & 15u8
+    let steps: u32 = 0u32
+    while steps < 16u32 {
+        let p = f.copy_of[cur.to_u64()]
+        if p == NO_COPY_ROOT || p >= 16u8 || p == cur {
+            return cur
+        }
+        cur = p
+        steps += 1u32
+    }
+    cur
+}
+
+priv fn same_copy_group(f: OptFacts, a: u8, b: u8) -> bool {
+    copy_root(f, a) == copy_root(f, b)
+}
+
+priv fn detach_copy(mut f: OptFacts, idx: u8) {
+    let r = idx & 15u8
+    f.copy_of[r.to_u64()] = NO_COPY_ROOT
+    let new_root = NO_COPY_ROOT
+    for k in 0u8..16u8 {
+        if k != r && f.copy_of[k.to_u64()] == r {
+            if new_root == NO_COPY_ROOT {
+                new_root = k
+                f.copy_of[k.to_u64()] = NO_COPY_ROOT
+            } else {
+                f.copy_of[k.to_u64()] = new_root
+            }
+        }
+    }
+}
+
+priv fn link_copy(mut f: OptFacts, dst: u8, src: u8) {
+    let d = dst & 15u8
+    let root = copy_root(f, src)
+    if root == d {
+        return
+    }
+    detach_copy(mut f, d)
+    f.copy_of[d.to_u64()] = root
+}
+
+priv fn fact_const_val(f: OptFacts, idx: u8) -> Option<u64> {
+    let i = (idx & 15u8).to_u64()
+    if (f.kz[i] | f.ko[i]) == std.u64.MAX {
+        .Some(f.ko[i])
+    } else {
+        .None
+    }
+}
+
+priv fn fact_is_zero_ext(f: OptFacts, idx: u8, bits: u32) -> bool {
+    if bits >= 64u32 {
+        return true
+    }
+    let hi_mask = std.u64.MAX ^ x86_interp.width_mask(bits)
+    (f.kz[(idx & 15u8).to_u64()] & hi_mask) == hi_mask
+}
+
+priv fn facts_clear_gpr(mut f: OptFacts, idx: u8) {
+    let r = idx & 15u8
+    detach_copy(mut f, r)
+    f.kz[r.to_u64()] = 0u64
+    f.ko[r.to_u64()] = 0u64
+    if r == RSP_IDX {
+        f.rsp_alias_mask = 0u16
+    } else {
+        f.rsp_alias_mask = f.rsp_alias_mask & (0xFFFFu16 ^ (1u16 << r.to_u16()))
+    }
+}
+
+priv fn facts_clear_all_gprs(mut f: OptFacts) {
+    for i in 0u64..16u64 {
+        f.kz[i] = 0u64
+        f.ko[i] = 0u64
+        f.copy_of[i] = NO_COPY_ROOT
+    }
+    f.rsp_alias_mask = 0u16
+}
+
+priv fn facts_set_gpr(mut f: OptFacts, reg: x86_ir.Reg, kz_raw: u64, ko_raw: u64) {
+    if !reg.is_gpr() {
+        return
+    }
+    let idx = reg.index()
+    let i = idx.to_u64()
+    let bits = reg.bit_width().to_u32()
+    let kz_in = kz_raw & (std.u64.MAX ^ ko_raw)
+    let ko_in = ko_raw & (std.u64.MAX ^ kz_raw)
+    detach_copy(mut f, idx)
+    if idx == RSP_IDX {
+        f.rsp_alias_mask = 0u16
+    } else {
+        f.rsp_alias_mask = f.rsp_alias_mask & (0xFFFFu16 ^ (1u16 << idx.to_u16()))
+    }
+    if bits == 64u32 {
+        f.kz[i] = kz_in
+        f.ko[i] = ko_in
+    } else if bits == 32u32 {
+        f.kz[i] = (kz_in & 0xFFFF_FFFFu64) | 0xFFFF_FFFF_0000_0000u64
+        f.ko[i] = ko_in & 0xFFFF_FFFFu64
+    } else if bits == 16u32 {
+        let m = 0xFFFFu64
+        let keep = std.u64.MAX ^ m
+        f.kz[i] = (f.kz[i] & keep) | (kz_in & m)
+        f.ko[i] = (f.ko[i] & keep) | (ko_in & m)
+    } else if reg.is_high8() {
+        let m = 0xFF00u64
+        let keep = std.u64.MAX ^ m
+        f.kz[i] = (f.kz[i] & keep) | ((kz_in & 0xFFu64) << 8)
+        f.ko[i] = (f.ko[i] & keep) | ((ko_in & 0xFFu64) << 8)
+    } else {
+        let m = 0xFFu64
+        let keep = std.u64.MAX ^ m
+        f.kz[i] = (f.kz[i] & keep) | (kz_in & m)
+        f.ko[i] = (f.ko[i] & keep) | (ko_in & m)
+    }
+}
+
+priv fn facts_read_gpr(f: OptFacts, reg: x86_ir.Reg) -> (u64, u64) {
+    if !reg.is_gpr() {
+        return (0u64, 0u64)
+    }
+    let i = reg.index().to_u64()
+    let bits = reg.bit_width().to_u32()
+    if bits == 8u32 && reg.is_high8() {
+        let hi_z = std.u64.MAX ^ 0xFFu64
+        (((f.kz[i] >> 8) & 0xFFu64) | hi_z, (f.ko[i] >> 8) & 0xFFu64)
+    } else {
+        let m = x86_interp.width_mask(bits)
+        ((f.kz[i] & m) | (std.u64.MAX ^ m), f.ko[i] & m)
+    }
+}
+
+priv fn facts_read_op(f: OptFacts, ins: x86_ir.DecodedInsn, idx: u8, bits: u32) -> (u64, u64) {
+    let m = x86_interp.width_mask(bits)
+    let hi_z = std.u64.MAX ^ m
+    let op = ins.op(idx)
+    match op.kind {
+        .Reg => {
+            let (z, o) = facts_read_gpr(f, op.reg)
+            ((z & m) | hi_z, o & m)
+        }
+        .Imm => {
+            let v = eval_imm(op, bits) & m
+            ((m ^ v) | hi_z, v)
+        }
+        // TSO: NEVER forward stored memory values into loads.
+        _ => (hi_z, 0u64)
+    }
+}
+
+priv fn join_facts(a: OptFacts, b: OptFacts) -> OptFacts {
+    let kz: [u64; 16] = [0u64; 16]
+    let ko: [u64; 16] = [0u64; 16]
+    let co: [u8; 16] = [NO_COPY_ROOT; 16]
+    for i in 0u64..16u64 {
+        kz[i] = a.kz[i] & b.kz[i]
+        ko[i] = a.ko[i] & b.ko[i]
+    }
+    for r in 0u8..16u8 {
+        for s in 0u8..r {
+            if same_copy_group(a, r, s) && same_copy_group(b, r, s) {
+                co[r.to_u64()] = s
+                break
+            }
+        }
+    }
+    OptFacts {
+        kz
+        ko
+        copy_of: co
+        rsp_alias_mask: a.rsp_alias_mask & b.rsp_alias_mask
+        flags: flag_known_join(a.flags, b.flags)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exact known-bits arithmetic & shift transfer functions
+// ---------------------------------------------------------------------------
+
+priv fn kb_mask(z: u64, o: u64, bits: u32) -> (u64, u64) {
+    let m = x86_interp.width_mask(bits)
+    ((z & m) | (std.u64.MAX ^ m), o & m)
+}
+
+@overflow(wrap)
+priv fn kb_add(az: u64, ao: u64, bz: u64, bo: u64) -> (u64, u64) {
+    let a_max = std.u64.MAX ^ az
+    let b_max = std.u64.MAX ^ bz
+    let sum_max = a_max + b_max
+    let sum_min = ao + bo
+    let carry_z = std.u64.MAX ^ (sum_max ^ a_max ^ b_max)
+    let carry_o = sum_min ^ ao ^ bo
+    let known = (az | ao) & (bz | bo) & (carry_z | carry_o)
+    ((std.u64.MAX ^ sum_max) & known, sum_min & known)
+}
+
+@overflow(wrap)
+priv fn kb_sub(az: u64, ao: u64, bz: u64, bo: u64) -> (u64, u64) {
+    let a_max = std.u64.MAX ^ az
+    let nb_max = std.u64.MAX ^ bo
+    let sum_max = a_max + nb_max + 1u64
+    let sum_min = ao + bz + 1u64
+    let carry_z = std.u64.MAX ^ (sum_max ^ a_max ^ nb_max)
+    let carry_o = sum_min ^ ao ^ bz
+    let known = (az | ao) & (bz | bo) & (carry_z | carry_o)
+    ((std.u64.MAX ^ sum_max) & known, sum_min & known)
+}
+
+@overflow(wrap)
+priv fn kb_shl(az: u64, ao: u64, cnt: u32, bits: u32) -> (u64, u64) {
+    if cnt == 0u32 {
+        return kb_mask(az, ao, bits)
+    }
+    if cnt >= bits {
+        return (std.u64.MAX, 0u64)
+    }
+    let low_z = (1u64 << cnt) - 1u64
+    kb_mask((az << cnt) | low_z, ao << cnt, bits)
+}
+
+@overflow(wrap)
+priv fn kb_shr(az: u64, ao: u64, cnt: u32, bits: u32) -> (u64, u64) {
+    let (mz, mo) = kb_mask(az, ao, bits)
+    if cnt == 0u32 {
+        return (mz, mo)
+    }
+    if cnt >= bits {
+        return (std.u64.MAX, 0u64)
+    }
+    let hi_z = std.u64.MAX ^ ((1u64 << (bits - cnt)) - 1u64)
+    kb_mask((mz >> cnt) | hi_z, mo >> cnt, bits)
+}
+
+@overflow(wrap)
+priv fn kb_sar(az: u64, ao: u64, cnt: u32, bits: u32) -> (u64, u64) {
+    let (mz, mo) = kb_mask(az, ao, bits)
+    if cnt == 0u32 {
+        return (mz, mo)
+    }
+    let sb = bits - 1u32
+    let fill_z = ((mz >> sb) & 1u64) != 0u64
+    let fill_o = ((mo >> sb) & 1u64) != 0u64
+    let m = x86_interp.width_mask(bits)
+    let eff = if cnt >= bits { bits } else { cnt }
+    let rz = if eff >= bits { 0u64 } else { (mz & m) >> eff }
+    let ro = if eff >= bits { 0u64 } else { (mo & m) >> eff }
+    let keep_mask = if eff >= bits { 0u64 } else { (1u64 << (bits - eff)) - 1u64 }
+    let top_mask = m ^ keep_mask
+    if fill_z {
+        rz = rz | top_mask
+    } else if fill_o {
+        ro = ro | top_mask
+    }
+    kb_mask(rz, ro, bits)
+}
+
+@overflow(wrap)
+priv fn kb_sext(az: u64, ao: u64, src_bits: u32) -> (u64, u64) {
+    if src_bits >= 64u32 {
+        return (az, ao)
+    }
+    let m = x86_interp.width_mask(src_bits)
+    let hi = std.u64.MAX ^ m
+    let sb = src_bits - 1u32
+    let rz = az & m
+    let ro = ao & m
+    if ((az >> sb) & 1u64) != 0u64 {
+        rz = rz | hi
+    } else if ((ao >> sb) & 1u64) != 0u64 {
+        ro = ro | hi
+    }
+    (rz, ro)
+}
+
+@overflow(wrap)
+priv fn kb_lea(f: OptFacts, mem: x86_ir.MemOp, addr_size_bits: u8, next_ip: u64) -> (u64, u64) {
+    let base_is_gpr = !mem.base.is_none() && mem.base != .RIP && mem.base != .EIP
+    let has_index = !mem.index.is_none()
+    let is_a32 = addr_size_bits == 32u8
+        || mem.base == .EIP
+        || (base_is_gpr && mem.base.is_gpr() && mem.base.bit_width() == 32u16)
+        || (has_index && mem.index.is_gpr() && mem.index.bit_width() == 32u16)
+    let disp_u = mem.disp.cast_unsigned()
+    let (rz, ro): (u64, u64) = (std.u64.MAX ^ disp_u, disp_u)
+    if mem.base == .RIP || mem.base == .EIP {
+        let bip = if mem.base == .EIP { next_ip & 0xFFFF_FFFFu64 } else { next_ip }
+        let (nz, no) = kb_add(rz, ro, std.u64.MAX ^ bip, bip)
+        rz = nz
+        ro = no
+    } else if base_is_gpr {
+        let (bz, bo) = facts_read_gpr(f, mem.base)
+        let (nz, no) = kb_add(rz, ro, bz, bo)
+        rz = nz
+        ro = no
+    }
+    if has_index {
+        let (iz, io) = facts_read_gpr(f, mem.index)
+        let sh: u32 = match mem.scale {
+            2u8 => 1u32
+            4u8 => 2u32
+            8u8 => 3u32
+            _ => 0u32
+        }
+        let (sz, so) = kb_shl(iz, io, sh, 64u32)
+        let (nz, no) = kb_add(rz, ro, sz, so)
+        rz = nz
+        ro = no
+    }
+    if is_a32 { kb_mask(rz, ro, 32u32) } else { (rz, ro) }
+}
+
+priv fn kb_is_const(z: u64, o: u64) -> Option<u64> {
+    if (z | o) == std.u64.MAX { .Some(o) } else { .None }
+}
+
+priv fn even_parity_u8(v: u64) -> bool {
+    let x = v & 0xFFu64
+    x = x ^ (x >> 4)
+    x = x ^ (x >> 2)
+    x = x ^ (x >> 1)
+    (x & 1u64) == 0u64
+}
+
+priv fn flag_known_logic(rz: u64, ro: u64, bits: u32) -> FlagKnown {
+    let m = x86_interp.width_mask(bits)
+    let sb = 1u64 << (bits - 1u32)
+    let kz: u8 = F_CF | F_OF
+    let ko: u8 = 0u8
+    if (ro & m) != 0u64 {
+        kz = kz | F_ZF
+    } else if (rz & m) == m {
+        ko = ko | F_ZF
+    }
+    let srel: u8 = 0u8
+    if (ro & sb) != 0u64 {
+        ko = ko | F_SF
+        srel = 2u8 // SF=1 != OF=0
+    } else if (rz & sb) != 0u64 {
+        kz = kz | F_SF
+        srel = 1u8 // SF=0 == OF=0
+    }
+    if ((rz | ro) & 0xFFu64) == 0xFFu64 {
+        if even_parity_u8(ro) {
+            ko = ko | F_PF
+        } else {
+            kz = kz | F_PF
+        }
+    }
+    FlagKnown { kz, ko, signed_rel: srel }
+}
+
+priv fn signed_order_bounds(z: u64, o: u64, bits: u32) -> (u64, u64) {
+    let m = x86_interp.width_mask(bits)
+    let sb = 1u64 << (bits - 1u32)
+    let lo = o & m
+    let hi = (m ^ (z & m))
+    let slo = if (lo & sb) != 0u64 {
+        lo ^ sb
+    } else if (z & sb) != 0u64 {
+        lo | sb
+    } else {
+        lo & (m ^ sb)
+    }
+    let shi = if (z & sb) != 0u64 {
+        hi | sb
+    } else if (lo & sb) != 0u64 {
+        hi ^ sb
+    } else {
+        hi | sb
+    }
+    (slo, shi)
+}
+
+@overflow(wrap)
+priv fn flag_known_sub_cmp(az: u64, ao: u64, bz: u64, bo: u64, bits: u32, same_val: bool) -> FlagKnown {
+    if same_val {
+        return FlagKnown {
+            kz: F_CF | F_SF | F_OF
+            ko: F_ZF | F_PF
+            signed_rel: 1u8
+        }
+    }
+    let m = x86_interp.width_mask(bits)
+    let sb = 1u64 << (bits - 1u32)
+    let amz = (az & m) | (std.u64.MAX ^ m)
+    let amo = ao & m
+    let bmz = (bz & m) | (std.u64.MAX ^ m)
+    let bmo = bo & m
+    if kb_is_const(amz, amo) is .Some(a) && kb_is_const(bmz, bmo) is .Some(b) {
+        let r = (a - b) & m
+        let cf = a < b
+        let zf = r == 0u64
+        let sf = (r & sb) != 0u64
+        let of = (((a ^ b) & (a ^ r)) & sb) != 0u64
+        let pf = even_parity_u8(r)
+        let kz: u8 = 0u8
+        let ko: u8 = 0u8
+        if cf { ko |= F_CF } else { kz |= F_CF }
+        if zf { ko |= F_ZF } else { kz |= F_ZF }
+        if sf { ko |= F_SF } else { kz |= F_SF }
+        if of { ko |= F_OF } else { kz |= F_OF }
+        if pf { ko |= F_PF } else { kz |= F_PF }
+        return FlagKnown { kz, ko, signed_rel: if sf == of { 1u8 } else { 2u8 } }
+    }
+    let kz: u8 = 0u8
+    let ko: u8 = 0u8
+    if ((amo & bmz) | (amz & bmo)) & m != 0u64 {
+        kz |= F_ZF
+    }
+    let a_max = m ^ (amz & m)
+    let b_max = m ^ (bmz & m)
+    if a_max < bmo {
+        ko |= F_CF
+        kz |= F_ZF
+    } else if amo >= b_max {
+        kz |= F_CF
+        if amo > b_max {
+            kz |= F_ZF
+        }
+    }
+    let (sa_lo, sa_hi) = signed_order_bounds(amz, amo, bits)
+    let (sb_lo, sb_hi) = signed_order_bounds(bmz, bmo, bits)
+    let srel: u8 = 0u8
+    if sa_hi < sb_lo {
+        srel = 2u8
+        kz |= F_ZF
+    } else if sa_lo >= sb_hi {
+        srel = 1u8
+        if sa_lo > sb_hi {
+            kz |= F_ZF
+        }
+    }
+    FlagKnown { kz, ko, signed_rel: srel }
+}
+
+priv fn flag_bit_const(fk: FlagKnown, f: u8) -> Option<bool> {
+    if (fk.ko & f) != 0u8 {
+        .Some(true)
+    } else if (fk.kz & f) != 0u8 {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+priv fn eval_jcc_const(fk: FlagKnown, cc: x86_ir.CondCode) -> Option<bool> {
+    match cc {
+        .O => flag_bit_const(fk, F_OF)
+        .NO => match flag_bit_const(fk, F_OF) { .Some(v) => .Some(!v), .None => .None }
+        .B => flag_bit_const(fk, F_CF)
+        .AE => match flag_bit_const(fk, F_CF) { .Some(v) => .Some(!v), .None => .None }
+        .E => flag_bit_const(fk, F_ZF)
+        .NE => match flag_bit_const(fk, F_ZF) { .Some(v) => .Some(!v), .None => .None }
+        .S => flag_bit_const(fk, F_SF)
+        .NS => match flag_bit_const(fk, F_SF) { .Some(v) => .Some(!v), .None => .None }
+        .P => flag_bit_const(fk, F_PF)
+        .NP => match flag_bit_const(fk, F_PF) { .Some(v) => .Some(!v), .None => .None }
+        .BE => {
+            let cf = flag_bit_const(fk, F_CF)
+            let zf = flag_bit_const(fk, F_ZF)
+            if cf == .Some(true) || zf == .Some(true) {
+                .Some(true)
+            } else if cf == .Some(false) && zf == .Some(false) {
+                .Some(false)
+            } else {
+                .None
+            }
+        }
+        .A => match eval_jcc_const(fk, .BE) { .Some(v) => .Some(!v), .None => .None }
+        .L => {
+            if fk.signed_rel == 2u8 {
+                .Some(true)
+            } else if fk.signed_rel == 1u8 {
+                .Some(false)
+            } else if flag_bit_const(fk, F_SF) is .Some(sf) && flag_bit_const(fk, F_OF) is .Some(of) {
+                .Some(sf != of)
+            } else {
+                .None
+            }
+        }
+        .GE => match eval_jcc_const(fk, .L) { .Some(v) => .Some(!v), .None => .None }
+        .LE => {
+            let zf = flag_bit_const(fk, F_ZF)
+            let lt = eval_jcc_const(fk, .L)
+            if zf == .Some(true) || lt == .Some(true) {
+                .Some(true)
+            } else if zf == .Some(false) && lt == .Some(false) {
+                .Some(false)
+            } else {
+                .None
+            }
+        }
+        .G => match eval_jcc_const(fk, .LE) { .Some(v) => .Some(!v), .None => .None }
+        .None => .None
+    }
+}
+
+priv fn ops_same_gpr_val(f: OptFacts, op0: x86_ir.Operand, op1: x86_ir.Operand) -> bool {
+    if op0.kind != .Reg || op1.kind != .Reg || !op0.reg.is_gpr() || !op1.reg.is_gpr() {
+        return false
+    }
+    if op0.reg == op1.reg {
+        return true
+    }
+    if op0.reg.bit_width() != op1.reg.bit_width() || op0.reg.is_high8() || op1.reg.is_high8() {
+        return false
+    }
+    same_copy_group(f, op0.reg.index(), op1.reg.index())
+}
+
+priv fn reg_is_rsp_or_alias(f: OptFacts, r: x86_ir.Reg) -> bool {
+    if !r.is_gpr() || r.bit_width() != 64u16 {
+        return false
+    }
+    let idx = r.index()
+    idx == RSP_IDX || (f.rsp_alias_mask & (1u16 << idx.to_u16())) != 0u16
+}
+
+priv fn compute_cmp_test_flags(f: OptFacts, ins: x86_ir.DecodedInsn) -> FlagKnown {
+    if ins.op_count != 2u8 {
+        return flag_known_none()
+    }
+    let bits = x86_interp.op_bits(ins, 0u8)
+    if !is_valid_scalar_width(bits) {
+        return flag_known_none()
+    }
+    let (az, ao) = facts_read_op(f, ins, 0u8, bits)
+    let (bz, bo) = facts_read_op(f, ins, 1u8, bits)
+    if ins.mnemonic == .Cmp {
+        let same = ops_same_gpr_val(f, ins.op(0u8), ins.op(1u8))
+        flag_known_sub_cmp(az, ao, bz, bo, bits, same)
+    } else if ins.mnemonic == .Test {
+        flag_known_logic(az | bz, ao & bo, bits)
+    } else {
+        flag_known_none()
+    }
+}
+
+/// Update `f` soundly after executing non-terminator `ins`.
+priv fn facts_update(mut f: OptFacts, ins: x86_ir.DecodedInsn) {
+    if ins.is_lock() || ins.is_vex() || ins.is_evex() {
+        if ins.is_vex() && !ins.is_lock() {
+            match ins.mnemonic {
+                .Vmovups | .Vmovupd | .Vmovdqu | .Vmovss | .Vmovsd
+                | .Vmovaps | .Vmovapd | .Vmovdqa | .Vzeroupper
+                | .Vxorps | .Vxorpd | .Vpxor | .Vandps | .Vandpd | .Vpand
+                | .Vandnps | .Vandnpd | .Vpandn | .Vorps | .Vorpd | .Vpor
+                | .Vaddss | .Vsubss | .Vmulss | .Vdivss
+                | .Vaddsd | .Vsubsd | .Vmulsd | .Vdivsd
+                | .Vaddps | .Vsubps | .Vmulps | .Vdivps
+                | .Vaddpd | .Vsubpd | .Vmulpd | .Vdivpd => return
+                _ => {}
+            }
+        }
+        facts_clear_all_gprs(mut f)
+        f.flags = flag_known_none()
+        return
+    }
+    let mn = ins.mnemonic
+    match mn {
+        .Nop | .Lfence | .Sfence | .Mfence | .Pause | .Stmxcsr | .Ldmxcsr => return
+        .Cmp | .Test => {
+            f.flags = compute_cmp_test_flags(f, ins)
+            return
+        }
+        .Mov => {
+            if ins.op_count == 2u8 && ins.op(0u8).kind == .Reg && ins.op(0u8).reg.is_gpr() {
+                let dst = ins.op(0u8).reg
+                let bits = dst.bit_width().to_u32()
+                let op1 = ins.op(1u8)
+                if op1.kind == .Reg
+                    && op1.reg == dst
+                    && (bits == 64u32 || (bits == 32u32 && fact_is_zero_ext(f, dst.index(), 32u32)))
+                {
+                    return
+                }
+                let (sz, so) = facts_read_op(f, ins, 1u8, bits)
+                let was_rsp_alias = bits == 64u32 && op1.kind == .Reg && reg_is_rsp_or_alias(f, op1.reg)
+                let can_copy = op1.kind == .Reg
+                    && op1.reg.is_gpr()
+                    && !op1.reg.is_high8()
+                    && (bits == 64u32 || (bits == 32u32 && fact_is_zero_ext(f, op1.reg.index(), 32u32)))
+                let src_root = if can_copy { copy_root(f, op1.reg.index()) } else { NO_COPY_ROOT }
+                facts_set_gpr(mut f, dst, sz, so)
+                if can_copy && src_root != dst.index() {
+                    link_copy(mut f, dst.index(), src_root)
+                }
+                if was_rsp_alias && dst.index() != RSP_IDX {
+                    f.rsp_alias_mask = f.rsp_alias_mask | (1u16 << dst.index().to_u16())
+                }
+            }
+            return
+        }
+        .Movzx => {
+            if ins.op_count == 2u8 && ins.op(0u8).kind == .Reg && ins.op(0u8).reg.is_gpr() {
+                let dst = ins.op(0u8).reg
+                let sbits = x86_interp.op_bits(ins, 1u8)
+                if is_valid_scalar_width(sbits) {
+                    let op1 = ins.op(1u8)
+                    let (sz, so) = facts_read_op(f, ins, 1u8, sbits)
+                    let can_copy = dst.bit_width() >= 32u16
+                        && op1.kind == .Reg
+                        && op1.reg.is_gpr()
+                        && !op1.reg.is_high8()
+                        && fact_is_zero_ext(f, op1.reg.index(), sbits)
+                    let src_root = if can_copy { copy_root(f, op1.reg.index()) } else { NO_COPY_ROOT }
+                    facts_set_gpr(mut f, dst, sz, so)
+                    if can_copy && src_root != dst.index() {
+                        link_copy(mut f, dst.index(), src_root)
+                    }
+                    return
+                }
+                facts_clear_gpr(mut f, dst.index())
+            }
+            return
+        }
+        .Movsx | .Movsxd => {
+            if ins.op_count == 2u8 && ins.op(0u8).kind == .Reg && ins.op(0u8).reg.is_gpr() {
+                let dst = ins.op(0u8).reg
+                let sbits = x86_interp.op_bits(ins, 1u8)
+                if is_valid_scalar_width(sbits) {
+                    let (sz, so) = facts_read_op(f, ins, 1u8, sbits)
+                    let (ez, eo) = kb_sext(sz, so, sbits)
+                    facts_set_gpr(mut f, dst, ez, eo)
+                    return
+                }
+                facts_clear_gpr(mut f, dst.index())
+            }
+            return
+        }
+        .Lea => {
+            if ins.op_count == 2u8 && ins.op(0u8).kind == .Reg && ins.op(1u8).kind == .Mem {
+                let dst = ins.op(0u8).reg
+                let m = ins.op(1u8).mem
+                let is_alias = dst.bit_width() == 64u16
+                    && ins.addr_size_bits == 64u8
+                    && m.index.is_none()
+                    && reg_is_rsp_or_alias(f, m.base)
+                let (ez, eo) = kb_lea(f, m, ins.addr_size_bits, ins.next_ip())
+                facts_set_gpr(mut f, dst, ez, eo)
+                if is_alias && dst.index() != RSP_IDX {
+                    f.rsp_alias_mask = f.rsp_alias_mask | (1u16 << dst.index().to_u16())
+                }
+            }
+            return
+        }
+        .Not => {
+            if ins.op_count == 1u8 && ins.op(0u8).kind == .Reg && ins.op(0u8).reg.is_gpr() {
+                let dst = ins.op(0u8).reg
+                let bits = dst.bit_width().to_u32()
+                let (az, ao) = facts_read_gpr(f, dst)
+                let (nz, no) = kb_mask(ao, az, bits)
+                facts_set_gpr(mut f, dst, nz, no)
+            }
+            return
+        }
+        .Neg => {
+            f.flags = flag_known_none()
+            if ins.op_count == 1u8 && ins.op(0u8).kind == .Reg && ins.op(0u8).reg.is_gpr() {
+                let dst = ins.op(0u8).reg
+                let (az, ao) = facts_read_gpr(f, dst)
+                let (nz, no) = kb_sub(std.u64.MAX, 0u64, az, ao)
+                facts_set_gpr(mut f, dst, nz, no)
+            }
+            return
+        }
+        .Add | .Sub => {
+            if ins.op_count == 2u8 && ins.op(0u8).kind == .Reg && ins.op(0u8).reg.is_gpr() {
+                let dst = ins.op(0u8).reg
+                let bits = dst.bit_width().to_u32()
+                let keep_alias = bits == 64u32
+                    && dst.index() != RSP_IDX
+                    && reg_is_rsp_or_alias(f, dst)
+                    && ins.op(1u8).kind == .Imm
+                let (az, ao) = facts_read_op(f, ins, 0u8, bits)
+                let (bz, bo) = facts_read_op(f, ins, 1u8, bits)
+                let same = mn == .Sub && ops_same_gpr_val(f, ins.op(0u8), ins.op(1u8))
+                let (nz, no) = if same {
+                    (std.u64.MAX, 0u64)
+                } else if mn == .Add {
+                    kb_add(az, ao, bz, bo)
+                } else {
+                    kb_sub(az, ao, bz, bo)
+                }
+                let fk = if mn == .Sub {
+                    flag_known_sub_cmp(az, ao, bz, bo, bits, same)
+                } else {
+                    flag_known_none()
+                }
+                facts_set_gpr(mut f, dst, nz, no)
+                if keep_alias {
+                    f.rsp_alias_mask = f.rsp_alias_mask | (1u16 << dst.index().to_u16())
+                }
+                f.flags = fk
+                return
+            }
+            f.flags = flag_known_none()
+            return
+        }
+        .Inc | .Dec => {
+            let saved_cf_z = f.flags.kz & F_CF
+            let saved_cf_o = f.flags.ko & F_CF
+            f.flags = FlagKnown { kz: saved_cf_z, ko: saved_cf_o, signed_rel: 0u8 }
+            if ins.op_count == 1u8 && ins.op(0u8).kind == .Reg && ins.op(0u8).reg.is_gpr() {
+                let dst = ins.op(0u8).reg
+                let keep_alias = dst.bit_width() == 64u16
+                    && dst.index() != RSP_IDX
+                    && reg_is_rsp_or_alias(f, dst)
+                let (az, ao) = facts_read_gpr(f, dst)
+                let (nz, no) = if mn == .Inc {
+                    kb_add(az, ao, std.u64.MAX ^ 1u64, 1u64)
+                } else {
+                    kb_sub(az, ao, std.u64.MAX ^ 1u64, 1u64)
+                }
+                facts_set_gpr(mut f, dst, nz, no)
+                if keep_alias {
+                    f.rsp_alias_mask = f.rsp_alias_mask | (1u16 << dst.index().to_u16())
+                }
+            }
+            return
+        }
+        .And | .Or | .Xor => {
+            if ins.op_count == 2u8 && ins.op(0u8).kind == .Reg && ins.op(0u8).reg.is_gpr() {
+                let dst = ins.op(0u8).reg
+                let bits = dst.bit_width().to_u32()
+                let (az, ao) = facts_read_op(f, ins, 0u8, bits)
+                let (bz, bo) = facts_read_op(f, ins, 1u8, bits)
+                let (nz, no) = if mn == .Xor && ops_same_gpr_val(f, ins.op(0u8), ins.op(1u8)) {
+                    (std.u64.MAX, 0u64)
+                } else if mn == .And {
+                    (az | bz, ao & bo)
+                } else if mn == .Or {
+                    (az & bz, ao | bo)
+                } else {
+                    ((az & bz) | (ao & bo), (az & bo) | (ao & bz))
+                }
+                let (mz, mo) = kb_mask(nz, no, bits)
+                facts_set_gpr(mut f, dst, mz, mo)
+                f.flags = flag_known_logic(mz, mo, bits)
+                return
+            }
+            f.flags = flag_known_none()
+            return
+        }
+        .Shl | .Sal | .Shr | .Sar => {
+            f.flags = flag_known_none()
+            if ins.op_count == 2u8 && ins.op(0u8).kind == .Reg && ins.op(0u8).reg.is_gpr() {
+                let dst = ins.op(0u8).reg
+                let bits = dst.bit_width().to_u32()
+                if ins.op(1u8).kind == .Imm {
+                    let cm: u64 = if bits == 64u32 { 63u64 } else { 31u64 }
+                    let cnt = (ins.op(1u8).imm & 0xFFu64 & cm).to_u32()
+                    let (az, ao) = facts_read_gpr(f, dst)
+                    let (nz, no) = if mn == .Shr {
+                        kb_shr(az, ao, cnt, bits)
+                    } else if mn == .Sar {
+                        kb_sar(az, ao, cnt, bits)
+                    } else {
+                        kb_shl(az, ao, cnt, bits)
+                    }
+                    facts_set_gpr(mut f, dst, nz, no)
+                    return
+                }
+                facts_clear_gpr(mut f, dst.index())
+            }
+            return
+        }
+        .Push => {
+            facts_clear_gpr(mut f, RSP_IDX)
+            return
+        }
+        .Pop => {
+            facts_clear_gpr(mut f, RSP_IDX)
+            if ins.op_count >= 1u8 && ins.op(0u8).kind == .Reg && ins.op(0u8).reg.is_gpr() {
+                facts_clear_gpr(mut f, ins.op(0u8).reg.index())
+            }
+            return
+        }
+        .Leave => {
+            facts_clear_gpr(mut f, RSP_IDX)
+            facts_clear_gpr(mut f, x86_cpu.GPR_RBP.to_u8())
+            return
+        }
+        .Xchg => {
+            if ins.op_count == 2u8 && ins.op(0u8).kind == .Reg && ins.op(1u8).kind == .Reg {
+                facts_clear_gpr(mut f, ins.op(0u8).reg.index())
+                facts_clear_gpr(mut f, ins.op(1u8).reg.index())
+            } else {
+                facts_clear_all_gprs(mut f)
+            }
+            return
+        }
+        .Cbw | .Cwde | .Cdqe => {
+            facts_clear_gpr(mut f, x86_cpu.GPR_RAX.to_u8())
+            return
+        }
+        .Cwd | .Cdq | .Cqo => {
+            facts_clear_gpr(mut f, x86_cpu.GPR_RDX.to_u8())
+            return
+        }
+        .Bswap => {
+            if ins.op_count >= 1u8 && ins.op(0u8).kind == .Reg && ins.op(0u8).reg.is_gpr() {
+                facts_clear_gpr(mut f, ins.op(0u8).reg.index())
+            }
+            return
+        }
+        .Adc | .Sbb | .Rol | .Ror | .Shld | .Shrd | .Popcnt | .Lzcnt | .Tzcnt | .Bsf | .Bsr
+        | .Bt | .Bts | .Btr | .Btc => {
+            f.flags = flag_known_none()
+            if ins.op_count >= 1u8 && ins.op(0u8).kind == .Reg && ins.op(0u8).reg.is_gpr() {
+                facts_clear_gpr(mut f, ins.op(0u8).reg.index())
+            }
+            return
+        }
+        .Imul => {
+            f.flags = flag_known_none()
+            if (ins.op_count == 2u8 || ins.op_count == 3u8) && ins.op(0u8).kind == .Reg {
+                facts_clear_gpr(mut f, ins.op(0u8).reg.index())
+            } else {
+                facts_clear_all_gprs(mut f)
+            }
+            return
+        }
+        .Movss | .Movsd | .Movups | .Movupd | .Movdqu | .Lddqu
+        | .Movaps | .Movapd | .Movdqa | .Addss | .Subss | .Mulss | .Divss | .Sqrtss
+        | .Addsd | .Subsd | .Mulsd | .Divsd | .Sqrtsd | .Addps | .Subps | .Mulps | .Divps
+        | .Addpd | .Subpd | .Mulpd | .Divpd | .Andps | .Andpd | .Orps | .Orpd | .Xorps | .Xorpd
+        | .Pand | .Pandn | .Por | .Pxor | .Paddb | .Paddw | .Paddd | .Paddq => {
+            // Only preserve GPRs when the instruction has a register or non-string form.
+            if ins.mnemonic == .Movsd && ins.op(0u8).kind != .Reg && ins.op(1u8).kind != .Reg {
+                facts_clear_all_gprs(mut f)
+            }
+            return
+        }
+        .Ucomiss | .Comiss | .Ucomisd | .Comisd => {
+            f.flags = flag_known_none()
+            return
+        }
+        _ => {
+            if !x86_interp.cmov_cond(mn).is_none() || !x86_interp.setcc_cond(mn).is_none() {
+                if ins.op_count >= 1u8 && ins.op(0u8).kind == .Reg && ins.op(0u8).reg.is_gpr() {
+                    facts_clear_gpr(mut f, ins.op(0u8).reg.index())
+                }
+                return
+            }
+            facts_clear_all_gprs(mut f)
+            f.flags = flag_known_none()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Immediate cost helpers & optimized single-instruction emission
+// ---------------------------------------------------------------------------
+
+priv fn mov_imm_words(v: u64, is_64: bool) -> u32 {
+    let val = if is_64 { v } else { v & 0xFFFF_FFFFu64 }
+    if a64_encode.enc_logic_imm(val, is_64).is_some() {
+        return 1u32
+    }
+    let lanes: u32 = if is_64 { 4u32 } else { 2u32 }
+    let nz: u32 = 0u32
+    let nf: u32 = 0u32
+    for i in 0u32..lanes {
+        let h = (val >> (i * 16u32)) & 0xFFFFu64
+        if h != 0u64 {
+            nz += 1u32
+        }
+        if h != 0xFFFFu64 {
+            nf += 1u32
+        }
+    }
+    if nz == 0u32 || nf == 0u32 {
+        1u32
+    } else if nz < nf {
+        nz
+    } else {
+        nf
+    }
+}
+
+priv fn emit_write_gpr_const32_64(mut em: Emitter, dst: x86_ir.Reg, full_c: u64) {
+    let d_idx = dst.index()
+    let bits = dst.bit_width()
+    if em.opts.pin_regs {
+        em.a.mov_imm(bits == 64u16, hg(d_idx), full_c)
+    } else {
+        em.a.mov_imm(true, R_T0, full_c)
+        em.a.str(64u32, R_T0, R_CPU, gpr_off(d_idx))
+    }
+    emit_store_last_bits_if_tracked(mut em, d_idx, bits, false)
+}
+
+priv fn emit_mov_gpr_gpr32_64(mut em: Emitter, dst: x86_ir.Reg, src_idx: u8) {
+    let d_idx = dst.index()
+    let bits = dst.bit_width()
+    let is_64 = bits == 64u16
+    if em.opts.pin_regs {
+        let d_hr = hg(d_idx)
+        let s_hr = hg(src_idx)
+        if !is_64 || d_hr != s_hr {
+            em.a.mov_rr(is_64, d_hr, s_hr)
+        }
+    } else {
+        emit_load_gpr64_idx(mut em, src_idx, R_T0)
+        if !is_64 {
+            em.a.mov_rr(false, R_T0, R_T0)
+        }
+        em.a.str(64u32, R_T0, R_CPU, gpr_off(d_idx))
+    }
+    emit_store_last_bits_if_tracked(mut em, d_idx, bits, false)
+}
+
+/// Try to emit a simplified version of non-terminator `ins` using `facts`.
+/// Returns `true` if `ins` was completely handled (and `facts` updated).
+priv fn try_opt_emit_non_term(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    cur_live: u8,
+    skip_cmp_for_folded_jcc: bool,
+    mut facts: OptFacts,
+    mut stats: RegionStats,
+) -> bool {
+    if check_insn_common(ins).is_some() || ins.is_lock() || has_disallowed_gs(ins, em.opts, true) {
+        return false
+    }
+    let mn = ins.mnemonic
+    // Skip dead register-only `cmp`/`test` immediately preceding a constant-folded `jcc`.
+    if skip_cmp_for_folded_jcc && (mn == .Cmp || mn == .Test) && !insn_has_mem_op(ins) {
+        facts_update(mut facts, ins)
+        em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
+        stats.redundant_elided += 1u32
+        return true
+    }
+
+    let max_fold_words: u32 = if em.opts.pin_regs { 1u32 } else { 2u32 }
+    if mn == .Mov && ins.op_count == 2u8 && ins.op(0u8).kind == .Reg && ins.op(0u8).reg.is_gpr() {
+        let dst = ins.op(0u8).reg
+        let bits = dst.bit_width().to_u32()
+        let op1 = ins.op(1u8)
+        if (bits == 32u32 || bits == 64u32) && (op1.kind == .Imm || (op1.kind == .Reg && op1.reg.is_gpr() && !op1.reg.is_high8())) {
+            let (sz, so) = facts_read_op(facts, ins, 1u8, bits)
+            if kb_is_const(sz, so) is .Some(c) {
+                let full_c = if bits == 32u32 { c & 0xFFFF_FFFFu64 } else { c }
+                if fact_const_val(facts, dst.index()) == .Some(full_c) {
+                    emit_store_last_bits_if_tracked(mut em, dst.index(), bits.to_u16(), false)
+                    facts_update(mut facts, ins)
+                    stats.redundant_elided += 1u32
+                    return true
+                }
+                if op1.kind == .Reg && mov_imm_words(full_c, bits == 64u32) <= 1u32 {
+                    emit_write_gpr_const32_64(mut em, dst, full_c)
+                    facts_update(mut facts, ins)
+                    stats.consts_folded += 1u32
+                    return true
+                }
+            }
+            if op1.kind == .Reg {
+                let s_idx = op1.reg.index()
+                if same_copy_group(facts, dst.index(), s_idx)
+                    && (bits == 64u32 || fact_is_zero_ext(facts, s_idx, 32u32))
+                {
+                    emit_store_last_bits_if_tracked(mut em, dst.index(), bits.to_u16(), false)
+                    facts_update(mut facts, ins)
+                    stats.copies_propagated += 1u32
+                    stats.redundant_elided += 1u32
+                    return true
+                }
+                let root = copy_root(facts, s_idx)
+                if root != s_idx && root != dst.index() {
+                    emit_mov_gpr_gpr32_64(mut em, dst, root)
+                    facts_update(mut facts, ins)
+                    stats.copies_propagated += 1u32
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    if mn == .Movzx && ins.op_count == 2u8 && ins.op(0u8).kind == .Reg && ins.op(1u8).kind == .Reg {
+        let dst = ins.op(0u8).reg
+        let src = ins.op(1u8).reg
+        let dbits = dst.bit_width().to_u32()
+        let sbits = src.bit_width().to_u32()
+        if dst.is_gpr() && src.is_gpr() && (dbits == 32u32 || dbits == 64u32) && (sbits == 8u32 || sbits == 16u32) {
+            let (sz, so) = facts_read_gpr(facts, src)
+            if kb_is_const(sz, so) is .Some(c) {
+                if fact_const_val(facts, dst.index()) == .Some(c) {
+                    emit_store_last_bits_if_tracked(mut em, dst.index(), dbits.to_u16(), false)
+                    facts_update(mut facts, ins)
+                    stats.redundant_elided += 1u32
+                    return true
+                }
+                emit_write_gpr_const32_64(mut em, dst, c)
+                facts_update(mut facts, ins)
+                stats.consts_folded += 1u32
+                return true
+            }
+            if !src.is_high8() && fact_is_zero_ext(facts, src.index(), sbits) {
+                if same_copy_group(facts, dst.index(), src.index()) {
+                    emit_store_last_bits_if_tracked(mut em, dst.index(), dbits.to_u16(), false)
+                    facts_update(mut facts, ins)
+                    stats.redundant_elided += 1u32
+                    return true
+                }
+                emit_mov_gpr_gpr32_64(mut em, dst, copy_root(facts, src.index()))
+                facts_update(mut facts, ins)
+                stats.redundant_elided += 1u32
+                return true
+            }
+        }
+        return false
+    }
+
+    if (mn == .Movsx || mn == .Movsxd) && ins.op_count == 2u8 && ins.op(0u8).kind == .Reg && ins.op(1u8).kind == .Reg {
+        let dst = ins.op(0u8).reg
+        let src = ins.op(1u8).reg
+        let dbits = dst.bit_width().to_u32()
+        let sbits = src.bit_width().to_u32()
+        if dst.is_gpr() && src.is_gpr() && (dbits == 32u32 || dbits == 64u32) && is_valid_scalar_width(sbits) {
+            let (sz, so) = facts_read_gpr(facts, src)
+            let (ez, eo) = kb_sext(sz, so, sbits)
+            let (mz, mo) = kb_mask(ez, eo, dbits)
+            if kb_is_const(mz, mo) is .Some(c) {
+                if fact_const_val(facts, dst.index()) == .Some(c) {
+                    emit_store_last_bits_if_tracked(mut em, dst.index(), dbits.to_u16(), false)
+                    facts_update(mut facts, ins)
+                    stats.redundant_elided += 1u32
+                    return true
+                }
+                if mov_imm_words(c, dbits == 64u32) <= max_fold_words {
+                    emit_write_gpr_const32_64(mut em, dst, c)
+                    facts_update(mut facts, ins)
+                    stats.consts_folded += 1u32
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    if mn == .Lea && ins.op_count == 2u8 && ins.op(0u8).kind == .Reg && ins.op(1u8).kind == .Mem {
+        let dst = ins.op(0u8).reg
+        let dbits = dst.bit_width().to_u32()
+        if dst.is_gpr() && (dbits == 32u32 || dbits == 64u32) && validate_mem(ins, ins.op(1u8).mem, true).is_none() {
+            let (ez, eo) = kb_lea(facts, ins.op(1u8).mem, ins.addr_size_bits, ins.next_ip())
+            let (mz, mo) = kb_mask(ez, eo, dbits)
+            if kb_is_const(mz, mo) is .Some(c) {
+                if fact_const_val(facts, dst.index()) == .Some(c) {
+                    emit_store_last_bits_if_tracked(mut em, dst.index(), dbits.to_u16(), false)
+                    facts_update(mut facts, ins)
+                    stats.redundant_elided += 1u32
+                    return true
+                }
+                if mov_imm_words(c, dbits == 64u32) <= max_fold_words {
+                    emit_write_gpr_const32_64(mut em, dst, c)
+                    facts_update(mut facts, ins)
+                    stats.consts_folded += 1u32
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    // Pure 32/64-bit register ALU constant folding & redundant-mask elision when flags are dead.
+    let flags_dead = cur_live == 0u8 || mn == .Not
+    if !flags_dead || ins.op_count < 1u8 || ins.op(0u8).kind != .Reg || !ins.op(0u8).reg.is_gpr() {
+        return false
+    }
+    let dst = ins.op(0u8).reg
+    let bits = dst.bit_width().to_u32()
+    if bits != 32u32 && bits != 64u32 {
+        return false
+    }
+    if ins.op_count == 2u8 && ins.op(1u8).kind == .Mem {
+        return false
+    }
+    let is_alu = match mn {
+        .Add | .Sub | .And | .Or | .Xor | .Shl | .Sal | .Shr | .Sar
+        | .Inc | .Dec | .Neg | .Not => true
+        _ => false
+    }
+    if !is_alu {
+        return false
+    }
+    let (az, ao) = facts_read_gpr(facts, dst)
+    let (nz, no): (u64, u64) = match mn {
+        .Not => kb_mask(ao, az, bits)
+        .Neg => kb_sub(std.u64.MAX, 0u64, az, ao)
+        .Inc => kb_add(az, ao, std.u64.MAX ^ 1u64, 1u64)
+        .Dec => kb_sub(az, ao, std.u64.MAX ^ 1u64, 1u64)
+        .Add | .Sub | .And | .Or | .Xor => {
+            if ins.op_count != 2u8 {
+                return false
+            }
+            let (bz, bo) = facts_read_op(facts, ins, 1u8, bits)
+            if (mn == .Xor || mn == .Sub) && ops_same_gpr_val(facts, ins.op(0u8), ins.op(1u8)) {
+                (std.u64.MAX, 0u64)
+            } else if mn == .Add {
+                kb_add(az, ao, bz, bo)
+            } else if mn == .Sub {
+                kb_sub(az, ao, bz, bo)
+            } else if mn == .And {
+                (az | bz, ao & bo)
+            } else if mn == .Or {
+                (az & bz, ao | bo)
+            } else {
+                ((az & bz) | (ao & bo), (az & bo) | (ao & bz))
+            }
+        }
+        .Shl | .Sal | .Shr | .Sar => {
+            if ins.op_count != 2u8 || ins.op(1u8).kind != .Imm {
+                return false
+            }
+            let cm: u64 = if bits == 64u32 { 63u64 } else { 31u64 }
+            let cnt = (ins.op(1u8).imm & 0xFFu64 & cm).to_u32()
+            if mn == .Shr {
+                kb_shr(az, ao, cnt, bits)
+            } else if mn == .Sar {
+                kb_sar(az, ao, cnt, bits)
+            } else {
+                kb_shl(az, ao, cnt, bits)
+            }
+        }
+        _ => return false
+    }
+    let (mz, mo) = kb_mask(nz, no, bits)
+    if kb_is_const(mz, mo) is .Some(full_c) {
+        if fact_const_val(facts, dst.index()) == .Some(full_c) {
+            emit_store_last_bits_if_tracked(mut em, dst.index(), bits.to_u16(), false)
+            if mn != .Not {
+                em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
+            }
+            facts_update(mut facts, ins)
+            stats.redundant_elided += 1u32
+            return true
+        }
+        if mov_imm_words(full_c, bits == 64u32) <= max_fold_words {
+            emit_write_gpr_const32_64(mut em, dst, full_c)
+            if mn != .Not {
+                em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
+            }
+            facts_update(mut facts, ins)
+            stats.consts_folded += 1u32
+            return true
+        }
+    }
+    // Redundant bitwise/identity immediate elision when flags are dead.
+    if ins.op_count == 2u8 && ins.op(1u8).kind == .Imm && (bits == 64u32 || fact_is_zero_ext(facts, dst.index(), 32u32)) {
+        let m = x86_interp.width_mask(bits)
+        let iv = eval_imm(ins.op(1u8), bits) & m
+        let is_noop = match mn {
+            .And => ((m ^ iv) & (m ^ (facts.kz[dst.index().to_u64()] & m))) == 0u64
+            .Or => (iv & facts.ko[dst.index().to_u64()]) == iv
+            .Xor | .Add | .Sub => iv == 0u64
+            _ => false
+        }
+        if is_noop {
+            emit_store_last_bits_if_tracked(mut em, dst.index(), bits.to_u16(), false)
+            em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
+            facts_update(mut facts, ins)
+            stats.redundant_elided += 1u32
+            return true
+        }
+    }
+    false
+}
+
+/// Record whether `ins` uses an `rsp_alias`-tracked memory operand (for `RegionStats`).
+priv fn note_rsp_alias_hit(em: Emitter, ins: x86_ir.DecodedInsn, mut stats: RegionStats) {
+    if em.rsp_alias_mask == 0u16 || !em.opts.tso || em.opts.stack_tso || ins.mnemonic == .Lea {
+        return
+    }
+    for oi in 0u8..ins.op_count {
+        let op = ins.op(oi)
+        if op.kind == .Mem && op.mem.base != .RSP && is_stack_mem_alias(op.mem, em.rsp_alias_mask) {
+            stats.rsp_alias_hits += 1u32
+            return
+        }
+    }
+}
+
+/// Emit one non-terminator instruction using `facts` (falling back to `lower_one_insn`).
+priv fn opt_emit_non_term(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    cur_live: u8,
+    skip_cmp_for_folded_jcc: bool,
+    done_count: u32,
+    expected_rip: u64,
+    mut facts: OptFacts,
+    mut stats: RegionStats,
+) -> LowerStep {
+    if done_count > 0u32 && ins.ip != expected_rip {
+        return .Bailout(.NonContiguousInsn { expected: expected_rip, actual: ins.ip })
+    }
+    em.rsp_alias_mask = if em.opts.opt_region && !em.opts.stack_tso { facts.rsp_alias_mask } else { 0u16 }
+    em.cur_live_out = cur_live
+    if try_opt_emit_non_term(mut em, ins, cur_live, skip_cmp_for_folded_jcc, mut facts, mut stats) {
+        return .Continue
+    }
+    note_rsp_alias_hit(em, ins, mut stats)
+    let step = lower_one_insn(mut em, ins, done_count, expected_rip)
+    if step == .Continue {
+        facts_update(mut facts, ins)
+    }
+    step
+}
+
+// ---------------------------------------------------------------------------
+// `CCMP` two-branch merge helpers
+// ---------------------------------------------------------------------------
+
+priv fn nzcv_making_true(a64_cc: u32) -> u32 {
+    // ARM64 `nzcv` bit layout: N=8, Z=4, C=2, V=1.
+    match a64_cc {
+        0u32 | 13u32 => 4u32 // EQ, LE -> Z=1
+        2u32 | 8u32 => 2u32  // HS, HI -> C=1, Z=0
+        4u32 | 11u32 => 8u32 // MI, LT -> N=1, V=0
+        6u32 => 1u32         // VS     -> V=1
+        _ => 0u32            // NE, LO, PL, VC, LS, GE, GT -> 0
+    }
+}
+
+priv fn cc_has_no_parity(cc: x86_ir.CondCode) -> bool {
+    cc != .None && cc != .P && cc != .NP
+}
+
+priv fn is_pure_ccmp_cmp1(ins: x86_ir.DecodedInsn, cc1: x86_ir.CondCode) -> bool {
+    if !cc_has_no_parity(cc1) || check_insn_common(ins).is_some() || ins.is_lock() || ins.op_count != 2u8 {
+        return false
+    }
+    if ins.mnemonic != .Cmp && ins.mnemonic != .Test {
+        return false
+    }
+    if insn_has_mem_op(ins) {
+        return false
+    }
+    if ins.mnemonic == .Test && (cc1 == .O || cc1 == .NO || cc1 == .B || cc1 == .AE) {
+        return false
+    }
+    let bits = x86_interp.op_bits(ins, 0u8)
+    bits == 32u32 || bits == 64u32
+}
+
+priv fn is_pure_ccmp_cmp2(ins: x86_ir.DecodedInsn, cc2: x86_ir.CondCode) -> bool {
+    if !cc_has_no_parity(cc2) || check_insn_common(ins).is_some() || ins.is_lock() || ins.op_count != 2u8 {
+        return false
+    }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    if op0.kind != .Reg || !op0.reg.is_gpr() || op0.reg.is_high8() {
+        return false
+    }
+    let bits = op0.reg.bit_width().to_u32()
+    if bits != 32u32 && bits != 64u32 {
+        return false
+    }
+    if ins.mnemonic == .Cmp {
+        if op1.kind == .Reg {
+            op1.reg.is_gpr() && !op1.reg.is_high8() && op1.reg.bit_width().to_u32() == bits
+        } else {
+            op1.kind == .Imm
+        }
+    } else if ins.mnemonic == .Test {
+        op1.kind == .Reg && op1.reg == op0.reg
+    } else {
+        false
+    }
+}
+
+/// Emit `ccmp` for `cmp2` (preserving `NZCV` across operand loads; `inv_cc1` runs `cmp2`).
+priv fn emit_ccmp_for_cmp2(mut em: Emitter, cmp2: x86_ir.DecodedInsn, nzcv: u32, inv_cc1: u32) {
+    let op0 = cmp2.op(0u8)
+    let op1 = cmp2.op(1u8)
+    let bits = op0.reg.bit_width().to_u32()
+    let is_64 = bits == 64u32
+    let rw: a64_encode.RegWidth = if is_64 { .W64 } else { .W32 }
+    let rn: u32 = if em.opts.pin_regs {
+        hg(op0.reg.index())
+    } else {
+        emit_load_gpr(mut em, op0.reg, R_T0)
+        R_T0
+    }
+    if cmp2.mnemonic == .Test {
+        em.a.ccmp(rw, rn, 0u32, .Imm, nzcv, inv_cc1)
+        return
+    }
+    if op1.kind == .Imm {
+        let iv = eval_imm(op1, bits)
+        if iv <= 31u64 {
+            em.a.ccmp(rw, rn, iv.to_u32(), .Imm, nzcv, inv_cc1)
+        } else {
+            em.a.mov_imm(is_64, R_T1, iv)
+            em.a.ccmp(rw, rn, R_T1, .Reg, nzcv, inv_cc1)
+        }
+    } else {
+        let rm: u32 = if em.opts.pin_regs {
+            hg(op1.reg.index())
+        } else {
+            emit_load_gpr(mut em, op1.reg, R_T1)
+            R_T1
+        }
+        em.a.ccmp(rw, rn, rm, .Reg, nzcv, inv_cc1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single-block & multi-block compilation entry points
+// ---------------------------------------------------------------------------
+
+priv fn region_uses_xmm(reg: Region) -> bool {
+    for bi in 0u64..reg.blocks.len() {
+        let insns = reg.blocks[bi].insns.view_of()
+        for k in 0u64..insns.len() {
+            let ins = insns[k]
+            if ins.mnemonic == .Vzeroupper {
+                continue
+            }
+            for oi in 0u8..ins.op_count {
+                let op = ins.op(oi)
+                if op.kind == .Reg
+                    && (x86_interp.xmm16_index(op.reg).is_some() || ymm16_index(op.reg).is_some())
+                {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn region_has_backedge(reg: Region) -> bool {
+    for bi in 0u64..reg.blocks.len() {
+        let insns = reg.blocks[bi].insns.view_of()
+        if insns.is_empty() {
+            continue
+        }
+        let last = insns[insns.len() - 1u64]
+        if last.mnemonic == .Jmp
+            || last.mnemonic == .Call
+            || last.mnemonic == .Jrcxz
+            || last.mnemonic == .Jecxz
+            || last.mnemonic == .Loop
+            || last.mnemonic == .Loope
+            || last.mnemonic == .Loopne
+            || !x86_interp.jcc_cond(last.mnemonic).is_none()
+        {
+            if last.op_count == 1u8 {
+                let op0 = last.op(0u8)
+                if (op0.kind == .NearBranch || op0.kind == .Imm) && op0.imm <= last.ip {
+                    // An inlined pure leaf callee is acyclic and does not emit a backedge.
+                    if last.mnemonic == .Call && region_find_block(reg.leaf_callees.view_of(), op0.imm).is_some() {
+                        continue
+                    }
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct PendingJump {
+    br_pos: u64
+    target_blk: u64
+}
+
+priv fn emit_budget_adjust(mut em: Emitter, delta_insns: i64) {
+    if delta_insns == 0i64 {
+        return
+    }
+    if em.opts.pin_regs {
+        em.a.add_imm(true, PINNED_BUDGET_REG, PINNED_BUDGET_REG, delta_insns * 8i64)
+    } else {
+        em.a.add_imm(true, R_BUDGET, R_BUDGET, delta_insns)
+    }
+}
+
+priv fn edge_budget_delta(em: Emitter, rem_max_b: u32, exec_k: u32, rem_max_dst: u32) -> i64 {
+    if em.opts.pin_regs && em.budget_debited_at_entry {
+        rem_max_b.to_i64() - exec_k.to_i64() - rem_max_dst.to_i64()
+    } else {
+        -(exec_k.to_i64())
+    }
+}
+
+priv fn bail_done_for(em: Emitter, max_path: u32, rem_max_b: u32, d: u32) -> u32 {
+    if em.opts.pin_regs && em.budget_debited_at_entry {
+        max_path - rem_max_b + d
+    } else {
+        d
+    }
+}
+
+/// Emit an unconditional transfer to `target_rip` (internal block if `dst_blk` is `.Some`,
+/// otherwise external `emit_static_exit`).
+priv fn emit_region_goto(
+    mut em: Emitter,
+    target_rip: u64,
+    dst_blk: Option<u64>,
+    next_emit_blk: Option<u64>,
+    flush_mask: u8,
+    budget_delta: i64,
+    ext_reason: BlockExitReason,
+    ext_kind: LinkKind,
+    mut pending: Vec<PendingJump>,
+) {
+    if dst_blk is .Some(db) {
+        flush_and_clobber_nzcv(mut em, flush_mask)
+        emit_budget_adjust(mut em, budget_delta)
+        if next_emit_blk != .Some(db) {
+            let jp = em.a.b()
+            pending.push(PendingJump { br_pos: jp, target_blk: db })
+        }
+    } else {
+        flush_flags(mut em, flush_mask)
+        emit_budget_adjust(mut em, budget_delta)
+        emit_static_exit(mut em, target_rip, ext_reason, ext_kind)
+    }
+}
+
+/// Compute `live_in[0]` and per-insn liveness for a pure leaf callee's body (`0..len-1`).
+priv fn compute_leaf_body_liveness(
+    leaf_insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    ret_live_in: u8,
+) -> Vec<u8> {
+    let body_len = if leaf_insns.len() > 0u64 { leaf_insns.len() - 1u64 } else { 0u64 }
+    compute_block_liveness(leaf_insns[0u64..body_len], opts, ret_live_in & F_ALL)
+}
+
+/// Emit a single optimized basic block (`compile_block_outcome` when `opts.opt_region == true`,
+/// and fallback for `compile_region_outcome_with_stats`).
+priv fn compile_single_block_opt_with_stats(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    exit_live_flags: u8,
+    stub_opts: StubCompileOptions,
+) -> CompileRegionOutcome fails { JitError } {
+    if opts.max_insns == 0u32 || opts.max_words == 0u64 {
+        fail .InvalidOptions
+    }
+    if insns.is_empty() {
+        fail .EmptyBlock
+    }
+    let exit_mask = exit_live_flags & F_ALL
+    let slice_len = insns.len()
+    loop {
+        let cur_slice = insns[0u64..slice_len]
+        let entry_rip = cur_slice[0u64].ip
+        let live = compute_block_liveness(cur_slice, opts, exit_mask)
+        let em = emitter_new(entry_rip, opts)
+        em.stub_opts = stub_opts
+        if opts.pin_regs {
+            let (uses_xmm, has_backedge) = prescan_pinned_block(cur_slice, opts.max_insns)
+            emit_pinned_prologue(mut em, uses_xmm, !opts.budget_light || has_backedge)
+        } else {
+            emit_prologue(mut em)
+        }
+
+        let facts = opt_facts_top()
+        let stats = RegionStats {}
+        let count: u32 = 0u32
+        let guest_bytes: u32 = 0u32
+        let expected_rip = entry_rip
+        let terminated = false
+        let exit_reason: BlockExitReason = .Fallthrough
+        let next_rip = entry_rip
+        let branch_target: u64 = 0u64
+        let retry_prefix = false
+
+        let i: u64 = 0u64
+        while i < slice_len && count < opts.max_insns {
+            let ins = cur_slice[i]
+            let ilen = ins.len.to_u32()
+            if guest_bytes > std.u32.MAX - ilen {
+                if count > 0u32 && live[i] != F_ALL {
+                    slice_len = i
+                    exit_mask = F_ALL
+                    retry_prefix = true
+                }
+                exit_mask = F_ALL
+                break
+            }
+
+            // Check if `ins` is a `jcc` whose outcome is already known from `facts.flags`.
+            let jcc = x86_interp.jcc_cond(ins.mnemonic)
+            if !jcc.is_none()
+                && check_insn_common(ins).is_none()
+                && !ins.is_lock()
+                && ins.op_count == 1u8
+                && (ins.op(0u8).kind == .NearBranch || ins.op(0u8).kind == .Imm)
+                && (count == 0u32 || ins.ip == expected_rip)
+            {
+                if eval_jcc_const(facts.flags, jcc) is .Some(taken) {
+                    let target = ins.op(0u8).imm
+                    let fall = ins.next_ip()
+                    let total = count + 1u32
+                    flush_flags(mut em, live[i + 1u64])
+                    emit_sub_budget(mut em, total)
+                    if taken {
+                        emit_static_exit(mut em, target, .CondBranch, .CondTaken)
+                    } else {
+                        emit_static_exit(mut em, fall, .Fallthrough, .CondFallthrough)
+                    }
+                    stats.branches_folded += 1u32
+                    guest_bytes += ilen
+                    count = total
+                    terminated = true
+                    exit_reason = .CondBranch
+                    next_rip = fall
+                    branch_target = target
+                    break
+                }
+            }
+
+            // Check if `ins` is `cmp`/`test` immediately before a `jcc` that folds with dead flags.
+            let skip_cmp = false
+            if i + 1u64 < slice_len
+                && count + 1u32 < opts.max_insns
+                && (ins.mnemonic == .Cmp || ins.mnemonic == .Test)
+                && !insn_has_mem_op(ins)
+                && check_insn_common(ins).is_none()
+                && !ins.is_lock()
+                && live[i + 2u64] == 0u8
+                && (count == 0u32 || ins.ip == expected_rip)
+            {
+                let ins2 = cur_slice[i + 1u64]
+                let cc2 = x86_interp.jcc_cond(ins2.mnemonic)
+                if !cc2.is_none()
+                    && ins.next_ip() == ins2.ip
+                    && ins2.next_ip() > ins2.ip
+                    && check_insn_common(ins2).is_none()
+                    && !ins2.is_lock()
+                {
+                    let fk = compute_cmp_test_flags(facts, ins)
+                    if eval_jcc_const(fk, cc2).is_some() {
+                        skip_cmp = true
+                    }
+                }
+            }
+
+            // Fuse `cmp reg, #0; je/jne` / `test reg, reg; je/jne` -> `cbz`/`cbnz` when dead.
+            if !skip_cmp
+                && i + 1u64 < slice_len
+                && count + 1u32 < opts.max_insns
+                && (count == 0u32 || ins.ip == expected_rip)
+                && live[i + 2u64] == 0u8
+            {
+                let ins2 = cur_slice[i + 1u64]
+                let ilen2 = ins2.len.to_u32()
+                if ilen <= std.u32.MAX - ilen2 && guest_bytes <= std.u32.MAX - (ilen + ilen2) {
+                    if try_lower_fused_zero_jcc(mut em, ins, ins2, count) is .Some(step2) {
+                        match step2 {
+                            .Terminated { exit_reason: er, next_rip: nr, branch_target: bt } => {
+                                guest_bytes += ilen + ilen2
+                                count += 2u32
+                                terminated = true
+                                exit_reason = er
+                                next_rip = nr
+                                branch_target = bt
+                                break
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            let step = opt_emit_non_term(
+                mut em,
+                ins,
+                live[i + 1u64],
+                skip_cmp,
+                count,
+                expected_rip,
+                mut facts,
+                mut stats,
+            )
+            match step {
+                .Continue => {
+                    count += 1u32
+                    guest_bytes += ilen
+                    let nxt = ins.next_ip()
+                    expected_rip = nxt
+                    if nxt <= ins.ip {
+                        break
+                    }
+                }
+                .Terminated { exit_reason: er, next_rip: nr, branch_target: bt } => {
+                    guest_bytes += ilen
+                    count += 1u32
+                    terminated = true
+                    exit_reason = er
+                    next_rip = nr
+                    branch_target = bt
+                    break
+                }
+                .Bailout(reason) => {
+                    if count == 0u32 {
+                        return .Bailout { at_rip: ins.ip, reason }
+                    }
+                    if live[i] != F_ALL {
+                        slice_len = i
+                        exit_mask = F_ALL
+                        retry_prefix = true
+                    } else {
+                        exit_mask = F_ALL
+                    }
+                    break
+                }
+            }
+            i += 1u64
+        }
+
+        if retry_prefix {
+            continue
+        }
+        if count == 0u32 {
+            return .Bailout { at_rip: entry_rip, reason: .InvalidInstruction }
+        }
+        if !terminated {
+            let final_live = if i < slice_len { F_ALL } else { live[count.to_u64()] }
+            flush_flags(mut em, exit_mask | final_live)
+            emit_sub_budget(mut em, count)
+            emit_static_exit(mut em, expected_rip, .Fallthrough, .Fallthrough)
+            exit_reason = .Fallthrough
+            next_rip = expected_rip
+            branch_target = 0u64
+        }
+        emit_epilogue_and_patch(mut em, count)
+        let stub_sites = std.mem.replace(mut em.stub_sites, [])
+        let is_guarded = em.has_guarded_ind_call
+        let meta = em.finish_block(guest_bytes, count, exit_reason, next_rip, branch_target)?
+        return .Compiled(CompiledRegion {
+            stub_block: CompiledStubBlock {
+                block: move meta.block
+                stub_sites: move stub_sites
+                is_guarded_indirect_call: is_guarded
+                bail_kinds: move meta.bail_kinds
+            }
+            stats
+            entry_insn_count: count
+        })
+    }
+}
+
+/// Entry hook invoked by `compile_block_outcome_impl` when `opts.opt_region == true`.
+priv fn compile_single_block_opt_entry(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    exit_live_flags: u8,
+    stub_opts: StubCompileOptions,
+) -> CompileStubOutcome fails { JitError } {
+    let single_len = find_single_block_len(insns, opts.max_insns)
+    if single_len >= 2u64 && single_len <= OPT_LOOP_MAX_INSNS {
+        let single_slice = insns[0u64..single_len]
+        if detect_counted_loop(single_slice, opts) is .Some(plan) {
+            if move compile_counted_loop(single_slice, plan, opts, exit_live_flags, stub_opts) is .Some(cr) {
+                return .Compiled(move cr.stub_block)
+            }
+        }
+    }
+    match move compile_single_block_opt_with_stats(insns, opts, exit_live_flags, stub_opts)? {
+        .Compiled(cr) => .Compiled(move cr.stub_block)
+        .Bailout { at_rip, reason } => .Bailout { at_rip, reason }
+    }
+}
+
+priv fn find_next_live_block(
+    start: u64,
+    nb: u64,
+    consumed: [bool],
+    reachable: [bool],
+) -> Option<u64> {
+    let k = start
+    while k < nb {
+        if !consumed[k] && reachable[k] {
+            return .Some(k)
+        }
+        k += 1u64
+    }
+    .None
+}
+
+/// Internal multi-block DAG compiler. Returns `.None` to signal a clean fallback to
+/// single-block compilation of `region.blocks[0]`.
+priv fn try_compile_multi_block_region(
+    reg: Region,
+    opts: JitOptions,
+    stub_opts: StubCompileOptions,
+) -> Option<CompiledRegion> {
+    let nb = reg.blocks.len()
+    if nb == 0u64 || nb > OPT_REGION_MAX_BLOCKS {
+        return .None
+    }
+    let b_view = reg.blocks.view_of()
+    let l_view = reg.leaf_callees.view_of()
+    let entry_rip = b_view[0u64].entry_rip
+
+    // Verify every block is non-empty and sorted strictly ascending by `entry_rip`.
+    for bi in 0u64..nb {
+        if b_view[bi].insns.is_empty() {
+            return .None
+        }
+        if bi > 0u64 && b_view[bi].entry_rip <= b_view[bi - 1u64].entry_rip {
+            return .None
+        }
+    }
+
+    // 1. Classify terminators, internal target indices, in-degrees, and leaf-inline links.
+    let terms: Vec<RegionTerm> = Vec.with_capacity(nb)
+    let in_deg: Vec<u32> = Vec.filled(nb, 0u32)
+    let inline_leaf: Vec<u64> = Vec.filled(nb, std.u64.MAX)
+    for bi in 0u64..nb {
+        let t = classify_region_term(b_view[bi].insns.view_of(), b_view[bi].insns.len())
+        terms.push(t)
+        match t {
+            .Fallthrough { next_rip } => {
+                if region_find_block(b_view, next_rip) is .Some(d) && d > bi {
+                    in_deg[d] += 1u32
+                }
+            }
+            .Jump { target } => {
+                if region_find_block(b_view, target) is .Some(d) && d > bi {
+                    in_deg[d] += 1u32
+                }
+            }
+            .Cond { fall_rip, taken_rip, .. } => {
+                if region_find_block(b_view, fall_rip) is .Some(df) && df > bi {
+                    in_deg[df] += 1u32
+                }
+                if region_find_block(b_view, taken_rip) is .Some(dt) && dt > bi {
+                    in_deg[dt] += 1u32
+                }
+            }
+            .Call { target, ret_rip } => {
+                if region_find_block(l_view, target) is .Some(li) {
+                    inline_leaf[bi] = li
+                    if region_find_block(b_view, ret_rip) is .Some(dr) && dr > bi {
+                        in_deg[dr] += 1u32
+                    }
+                }
+            }
+            .Ret | .Other => {}
+        }
+    }
+
+    // 2. Cross-region backward flag liveness (reverse topological order).
+    let blk_live_in: Vec<u8> = Vec.filled(nb, F_ALL)
+    let blk_live_out: Vec<u8> = Vec.filled(nb, F_ALL)
+    let blk_live_vecs: Vec<Vec<u8>> = Vec.with_capacity(nb)
+    for _ in 0u64..nb {
+        blk_live_vecs.push([])
+    }
+    let rev = nb
+    while rev > 0u64 {
+        rev -= 1u64
+        let ext_live = b_view[rev].exit_live_flags & F_ALL
+        let lo: u8 = match terms[rev] {
+            .Fallthrough { next_rip } => {
+                if region_find_block(b_view, next_rip) is .Some(d) && d > rev {
+                    blk_live_in[d]
+                } else {
+                    ext_live
+                }
+            }
+            .Jump { target } => {
+                if region_find_block(b_view, target) is .Some(d) && d > rev {
+                    blk_live_in[d]
+                } else {
+                    ext_live
+                }
+            }
+            .Cond { fall_rip, taken_rip, .. } => {
+                let lf = if region_find_block(b_view, fall_rip) is .Some(df) && df > rev {
+                    blk_live_in[df]
+                } else {
+                    ext_live
+                }
+                let lt = if region_find_block(b_view, taken_rip) is .Some(dt) && dt > rev {
+                    blk_live_in[dt]
+                } else {
+                    ext_live
+                }
+                lf | lt
+            }
+            .Call { ret_rip, .. } => {
+                let li = inline_leaf[rev]
+                if li != std.u64.MAX {
+                    let ret_in = if region_find_block(b_view, ret_rip) is .Some(dr) && dr > rev {
+                        blk_live_in[dr]
+                    } else {
+                        ext_live
+                    }
+                    let ll = compute_leaf_body_liveness(l_view[li].insns.view_of(), opts, ret_in)
+                    if ll.is_empty() { ret_in } else { ll[0u64] & F_ALL }
+                } else {
+                    ext_live
+                }
+            }
+            .Ret | .Other => ext_live
+        }
+        blk_live_out[rev] = lo
+        let lv = compute_block_liveness(b_view[rev].insns.view_of(), opts, lo)
+        blk_live_in[rev] = if lv.is_empty() { F_ALL } else { lv[0u64] & F_ALL }
+        blk_live_vecs[rev] = move lv
+    }
+
+    // 3. Longest-path instruction count `rem_max[bi]` from entry of `bi` to any exit.
+    let eff_k: Vec<u32> = Vec.with_capacity(nb)
+    for bi in 0u64..nb {
+        let base_k = b_view[bi].insns.len().to_u32()
+        let li = inline_leaf[bi]
+        if li != std.u64.MAX {
+            eff_k.push(base_k + l_view[li].insns.len().to_u32())
+        } else {
+            eff_k.push(base_k)
+        }
+    }
+    let rem_max: Vec<u32> = Vec.filled(nb, 0u32)
+    let ri = nb
+    while ri > 0u64 {
+        ri -= 1u64
+        let succ_max: u32 = match terms[ri] {
+            .Fallthrough { next_rip } => {
+                if region_find_block(b_view, next_rip) is .Some(d) && d > ri { rem_max[d] } else { 0u32 }
+            }
+            .Jump { target } => {
+                if region_find_block(b_view, target) is .Some(d) && d > ri { rem_max[d] } else { 0u32 }
+            }
+            .Cond { fall_rip, taken_rip, .. } => {
+                let sf = if region_find_block(b_view, fall_rip) is .Some(df) && df > ri { rem_max[df] } else { 0u32 }
+                let st = if region_find_block(b_view, taken_rip) is .Some(dt) && dt > ri { rem_max[dt] } else { 0u32 }
+                if sf > st { sf } else { st }
+            }
+            .Call { ret_rip, .. } => {
+                if inline_leaf[ri] != std.u64.MAX {
+                    if region_find_block(b_view, ret_rip) is .Some(dr) && dr > ri { rem_max[dr] } else { 0u32 }
+                } else {
+                    0u32
+                }
+            }
+            .Ret | .Other => 0u32
+        }
+        rem_max[ri] = eff_k[ri] + succ_max
+    }
+    let max_path = rem_max[0u64]
+    if max_path == 0u32 || max_path > 511u32 {
+        return .None
+    }
+
+    // 4. Emit prologue and initialize per-block forward dataflow join slots.
+    let em = emitter_new(entry_rip, opts)
+    em.stub_opts = stub_opts
+    if opts.pin_regs {
+        let uses_xmm = region_uses_xmm(reg)
+        let has_backedge = region_has_backedge(reg)
+        emit_pinned_prologue(mut em, uses_xmm, !opts.budget_light || has_backedge)
+    } else {
+        emit_prologue(mut em)
+    }
+
+    let blk_pos: Vec<u64> = Vec.filled(nb, 0u64)
+    let blk_emitted: Vec<bool> = Vec.filled(nb, false)
+    let blk_reachable: Vec<bool> = Vec.filled(nb, false)
+    let blk_has_facts: Vec<bool> = Vec.filled(nb, false)
+    let blk_consumed: Vec<bool> = Vec.filled(nb, false)
+    let blk_facts: Vec<OptFacts> = Vec.with_capacity(nb)
+    for _ in 0u64..nb {
+        blk_facts.push(opt_facts_top())
+    }
+    let blk_mxcsr: Vec<bool> = Vec.filled(nb, false)
+    let blk_nodaz: Vec<bool> = Vec.filled(nb, false)
+    let blk_ymm: Vec<u16> = Vec.filled(nb, 0u16)
+    blk_reachable[0u64] = true
+    blk_has_facts[0u64] = true
+
+    let pending: Vec<PendingJump> = []
+    let stats = RegionStats {}
+    let entry_guest_bytes = insns_byte_span(b_view[0u64].insns.view_of(), b_view[0u64].insns.len())
+    if entry_guest_bytes > std.u32.MAX.to_u64() {
+        return .None
+    }
+    let entry_n = b_view[0u64].insns.len().to_u32()
+
+    // Track `blocks[0]` exit metadata for `CompiledBlock` (matches baseline contract).
+    let out_exit_reason: BlockExitReason = .Fallthrough
+    let out_next_rip: u64 = entry_rip + entry_guest_bytes
+    let out_branch_target: u64 = 0u64
+    match terms[0u64] {
+        .Fallthrough { next_rip } => {
+            out_exit_reason = .Fallthrough
+            out_next_rip = next_rip
+        }
+        .Jump { target } => {
+            out_exit_reason = .DirectBranch
+            out_next_rip = target
+            out_branch_target = target
+        }
+        .Cond { fall_rip, taken_rip, .. } => {
+            out_exit_reason = .CondBranch
+            out_next_rip = fall_rip
+            out_branch_target = taken_rip
+        }
+        .Call { target, ret_rip } => {
+            if inline_leaf[0u64] != std.u64.MAX {
+                out_exit_reason = .Fallthrough
+                out_next_rip = ret_rip
+            } else {
+                out_exit_reason = .Call
+                out_next_rip = ret_rip
+                out_branch_target = target
+            }
+        }
+        .Ret => {
+            out_exit_reason = .Ret
+            out_next_rip = 0u64
+        }
+        .Other => {
+            out_exit_reason = .IndirectBranch
+            out_next_rip = 0u64
+        }
+    }
+
+    // 5. Emit blocks in topological (ascending `entry_rip`) order.
+    for bi in 0u64..nb {
+        if blk_consumed[bi] || !blk_reachable[bi] {
+            continue
+        }
+        blk_pos[bi] = em.a.pos()
+        blk_emitted[bi] = true
+        if bi > 0u64 {
+            stats.blocks_merged += 1u32
+            stats.insns_cloned += b_view[bi].insns.len().to_u32()
+        }
+        let insns = b_view[bi].insns.view_of()
+        let k_len = insns.len()
+        let live = blk_live_vecs[bi].view_of()
+        let facts = clone_facts(blk_facts[bi])
+        em.flags = flag_state_mem_all()
+        em.mxcsr_checked = blk_mxcsr[bi]
+        em.mxcsr_no_daz_checked = blk_nodaz[bi]
+        em.ymm_clean_mask = blk_ymm[bi]
+
+        let term = terms[bi]
+        let has_explicit_term = match term {
+            .Fallthrough { .. } => false
+            _ => true
+        }
+        let body_end = if has_explicit_term { k_len - 1u64 } else { k_len }
+
+        // Detect eligible `CCMP` two-branch merge with `fall1` block `bj`.
+        let ccmp_bj: Option<u64> = .None
+        let ccmp_shared_taken = false
+        if term is .Cond { cc: cc1, fall_rip: fall1, taken_rip: taken1 } && body_end >= 1u64 && taken1 != fall1 {
+            if region_find_block(b_view, fall1) is .Some(bj) && bj > bi && in_deg[bj] == 1u32 && !blk_consumed[bj] {
+                let bj_insns = b_view[bj].insns.view_of()
+                if bj_insns.len() == 2u64 {
+                    if terms[bj] is .Cond { cc: cc2, fall_rip: fall2, taken_rip: taken2 } {
+                        let same_t = taken1 == taken2
+                        let same_f = taken1 == fall2
+                        if (same_t || same_f) && is_pure_ccmp_cmp1(insns[body_end - 1u64], cc1) && is_pure_ccmp_cmp2(bj_insns[0u64], cc2) {
+                            let ext_i = b_view[bi].exit_live_flags & F_ALL
+                            let t1_live = if region_find_block(b_view, taken1) is .Some(dt) && dt > bi {
+                                blk_live_in[dt]
+                            } else {
+                                ext_i
+                            }
+                            if t1_live == 0u8 && blk_live_out[bj] == 0u8 {
+                                ccmp_bj = .Some(bj)
+                                ccmp_shared_taken = same_t
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Emit body instructions (stopping before `cmp1` if `CCMP` is armed and non-constant).
+        let stop_before_cmp1 = ccmp_bj.is_some()
+        let limit_i = if stop_before_cmp1 { body_end - 1u64 } else { body_end }
+        let exp_rip = insns[0u64].ip
+        for i in 0u64..limit_i {
+            let ins = insns[i]
+            let skip_cmp = false
+            if i + 1u64 == k_len - 1u64
+                && term is .Cond { cc, .. }
+                && (ins.mnemonic == .Cmp || ins.mnemonic == .Test)
+                && !insn_has_mem_op(ins)
+                && check_insn_common(ins).is_none()
+                && !ins.is_lock()
+                && live[k_len] == 0u8
+            {
+                let fk = compute_cmp_test_flags(facts, ins)
+                if eval_jcc_const(fk, cc).is_some() {
+                    skip_cmp = true
+                }
+            }
+            let d_done = bail_done_for(em, max_path, rem_max[bi], i.to_u32())
+            let step = opt_emit_non_term(
+                mut em,
+                ins,
+                live[i + 1u64],
+                skip_cmp,
+                d_done,
+                if i == 0u64 { ins.ip } else { exp_rip },
+                mut facts,
+                mut stats,
+            )
+            if step != .Continue {
+                return .None
+            }
+            exp_rip = ins.next_ip()
+        }
+
+        // Emit `CCMP` merged two-branch decision when `cmp1; jcc1` is not already constant.
+        if stop_before_cmp1 {
+            let cmp1 = insns[body_end - 1u64]
+            let .Some(bj) = ccmp_bj else { return .None }
+            let .Cond { cc: cc1, .. } = term else { return .None }
+            let fk1 = compute_cmp_test_flags(facts, cmp1)
+            let folded1 = eval_jcc_const(fk1, cc1)
+            if folded1.is_some() {
+                // Constant-branch folding wins over `CCMP`!
+                let skip_cmp = live[k_len] == 0u8
+                let d_done = bail_done_for(em, max_path, rem_max[bi], (body_end - 1u64).to_u32())
+                let step = opt_emit_non_term(
+                    mut em,
+                    cmp1,
+                    live[body_end],
+                    skip_cmp,
+                    d_done,
+                    if body_end - 1u64 == 0u64 { cmp1.ip } else { exp_rip },
+                    mut facts,
+                    mut stats,
+                )
+                if step != .Continue {
+                    return .None
+                }
+            } else {
+                let cmp1_done = bail_done_for(em, max_path, rem_max[bi], (body_end - 1u64).to_u32())
+                em.cur_live_out = F_NZCV
+                em.rsp_alias_mask = 0u16
+                let step = lower_one_insn(
+                    mut em,
+                    cmp1,
+                    cmp1_done,
+                    if body_end - 1u64 == 0u64 { cmp1.ip } else { exp_rip },
+                )
+                if step != .Continue {
+                    return .None
+                }
+                facts_update(mut facts, cmp1)
+                let ec1 = eval_cond_live(mut em, cc1, R_T2)
+                if ec1 is .Host(a64_cc1) && a64_cc1 < 14u32 {
+                    let bj_insns = b_view[bj].insns.view_of()
+                    let cmp2 = bj_insns[0u64]
+                    let .Cond { cc: cc2, fall_rip: fall2, taken_rip: taken2 } = terms[bj] else { return .None }
+                    let inv_cc1 = a64_cc1 ^ 1u32
+                    let a64_cc2 = sub_cond_code(cc2)
+                    let nzcv_target_cc = if ccmp_shared_taken { a64_cc2 } else { a64_cc2 ^ 1u32 }
+                    let nzcv_imm = nzcv_making_true(nzcv_target_cc)
+                    let exact_bud = !(em.opts.pin_regs && em.opts.budget_light)
+                    if exact_bud {
+                        if em.opts.pin_regs && em.budget_debited_at_entry {
+                            em.a.cset(R_TMP, a64_cc1)
+                            em.a.addsub_rr(.W64, .Add, .No, PINNED_BUDGET_REG, PINNED_BUDGET_REG, R_TMP, 4u32)
+                        } else if em.opts.pin_regs {
+                            em.a.cset(R_TMP, inv_cc1)
+                            em.a.addsub_rr(.W64, .Sub, .No, PINNED_BUDGET_REG, PINNED_BUDGET_REG, R_TMP, 4u32)
+                        } else {
+                            em.a.cset(R_TMP, inv_cc1)
+                            em.a.addsub_rr(.W64, .Sub, .No, R_BUDGET, R_BUDGET, R_TMP, 1u32)
+                        }
+                    }
+                    emit_ccmp_for_cmp2(mut em, cmp2, nzcv_imm, inv_cc1)
+                    em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
+                    facts.flags = flag_known_none()
+                    blk_consumed[bj] = true
+                    stats.ccmp_merged += 1u32
+                    stats.blocks_merged += 1u32
+                    stats.insns_cloned += 2u32
+
+                    let exec_k = if em.opts.pin_regs && (em.budget_debited_at_entry || em.opts.budget_light) {
+                        k_len.to_u32() + 2u32
+                    } else {
+                        k_len.to_u32()
+                    }
+                    let df_opt: Option<u64> = match region_find_block(b_view, fall2) {
+                        .Some(d) if d > bi => .Some(d)
+                        _ => .None
+                    }
+                    let dt_opt: Option<u64> = match region_find_block(b_view, taken2) {
+                        .Some(d) if d > bi => .Some(d)
+                        _ => .None
+                    }
+                    let rem_f = if df_opt is .Some(d) { rem_max[d] } else { 0u32 }
+                    let rem_t = if dt_opt is .Some(d) { rem_max[d] } else { 0u32 }
+                    let delta_f = edge_budget_delta(em, rem_max[bi], exec_k, rem_f)
+                    let delta_t = edge_budget_delta(em, rem_max[bi], exec_k, rem_t)
+
+                    if df_opt is .Some(d) {
+                        blk_reachable[d] = true
+                        if !blk_has_facts[d] {
+                            blk_facts[d] = clone_facts(facts)
+                            blk_mxcsr[d] = em.mxcsr_checked
+                            blk_nodaz[d] = em.mxcsr_no_daz_checked
+                            blk_ymm[d] = em.ymm_clean_mask
+                            blk_has_facts[d] = true
+                        } else {
+                            blk_facts[d] = join_facts(blk_facts[d], facts)
+                            blk_mxcsr[d] = blk_mxcsr[d] && em.mxcsr_checked
+                            blk_nodaz[d] = blk_nodaz[d] && em.mxcsr_no_daz_checked
+                            blk_ymm[d] = blk_ymm[d] & em.ymm_clean_mask
+                        }
+                    }
+                    if dt_opt is .Some(d) {
+                        blk_reachable[d] = true
+                        if !blk_has_facts[d] {
+                            blk_facts[d] = clone_facts(facts)
+                            blk_mxcsr[d] = em.mxcsr_checked
+                            blk_nodaz[d] = em.mxcsr_no_daz_checked
+                            blk_ymm[d] = em.ymm_clean_mask
+                            blk_has_facts[d] = true
+                        } else {
+                            blk_facts[d] = join_facts(blk_facts[d], facts)
+                            blk_mxcsr[d] = blk_mxcsr[d] && em.mxcsr_checked
+                            blk_nodaz[d] = blk_nodaz[d] && em.mxcsr_no_daz_checked
+                            blk_ymm[d] = blk_ymm[d] & em.ymm_clean_mask
+                        }
+                    }
+
+                    let common_bud = if delta_f == delta_t { delta_f } else { 0i64 }
+                    emit_budget_adjust(mut em, common_bud)
+                    let rem_df = delta_f - common_bud
+                    let rem_dt = delta_t - common_bud
+                    let taken_br = em.a.bcond(a64_cc2)
+                    let next_emit = find_next_live_block(bi + 1u64, nb, blk_consumed.view_of(), blk_reachable.view_of())
+                    emit_region_goto(mut em, fall2, df_opt, if dt_opt.is_none() || rem_dt != 0i64 { .None } else { next_emit }, 0u8, rem_df, .Fallthrough, .CondFallthrough, mut pending)
+                    em.a.bind(taken_br)
+                    if dt_opt.is_none() && rem_dt == 0i64 {
+                        record_direct_cond_link(mut em, taken_br, taken2)
+                    }
+                    if dt_opt is .Some(dt) && rem_dt == 0i64 {
+                        pending.push(PendingJump { br_pos: taken_br, target_blk: dt })
+                    } else {
+                        let next_after = find_next_live_block(bi + 1u64, nb, blk_consumed.view_of(), blk_reachable.view_of())
+                        emit_region_goto(mut em, taken2, dt_opt, next_after, 0u8, rem_dt, .CondBranch, .CondTaken, mut pending)
+                    }
+                    continue
+                }
+            }
+        }
+
+        // Emit block terminator.
+        let ext_live = b_view[bi].exit_live_flags & F_ALL
+        let k32 = eff_k[bi]
+        match term {
+            .Fallthrough { next_rip } => {
+                let d_opt: Option<u64> = match region_find_block(b_view, next_rip) {
+                    .Some(d) if d > bi => .Some(d)
+                    _ => .None
+                }
+                let (fl, rm) = if d_opt is .Some(d) {
+                    blk_reachable[d] = true
+                    if !blk_has_facts[d] {
+                        blk_facts[d] = clone_facts(facts)
+                        blk_mxcsr[d] = em.mxcsr_checked
+                        blk_nodaz[d] = em.mxcsr_no_daz_checked
+                        blk_ymm[d] = em.ymm_clean_mask
+                        blk_has_facts[d] = true
+                    } else {
+                        blk_facts[d] = join_facts(blk_facts[d], facts)
+                        blk_mxcsr[d] = blk_mxcsr[d] && em.mxcsr_checked
+                        blk_nodaz[d] = blk_nodaz[d] && em.mxcsr_no_daz_checked
+                        blk_ymm[d] = blk_ymm[d] & em.ymm_clean_mask
+                    }
+                    (blk_live_in[d], rem_max[d])
+                } else {
+                    (ext_live, 0u32)
+                }
+                let next_emit = find_next_live_block(bi + 1u64, nb, blk_consumed.view_of(), blk_reachable.view_of())
+                let delta = edge_budget_delta(em, rem_max[bi], k32, rm)
+                emit_region_goto(mut em, next_rip, d_opt, next_emit, fl, delta, .Fallthrough, .Fallthrough, mut pending)
+            }
+            .Jump { target } => {
+                let d_opt: Option<u64> = match region_find_block(b_view, target) {
+                    .Some(d) if d > bi => .Some(d)
+                    _ => .None
+                }
+                let (fl, rm) = if d_opt is .Some(d) {
+                    blk_reachable[d] = true
+                    if !blk_has_facts[d] {
+                        blk_facts[d] = clone_facts(facts)
+                        blk_mxcsr[d] = em.mxcsr_checked
+                        blk_nodaz[d] = em.mxcsr_no_daz_checked
+                        blk_ymm[d] = em.ymm_clean_mask
+                        blk_has_facts[d] = true
+                    } else {
+                        blk_facts[d] = join_facts(blk_facts[d], facts)
+                        blk_mxcsr[d] = blk_mxcsr[d] && em.mxcsr_checked
+                        blk_nodaz[d] = blk_nodaz[d] && em.mxcsr_no_daz_checked
+                        blk_ymm[d] = blk_ymm[d] & em.ymm_clean_mask
+                    }
+                    (blk_live_in[d], rem_max[d])
+                } else {
+                    (ext_live, 0u32)
+                }
+                let next_emit = find_next_live_block(bi + 1u64, nb, blk_consumed.view_of(), blk_reachable.view_of())
+                let delta = edge_budget_delta(em, rem_max[bi], k32, rm)
+                emit_region_goto(mut em, target, d_opt, next_emit, fl, delta, .DirectBranch, .DirectBranch, mut pending)
+            }
+            .Cond { cc, fall_rip, taken_rip } => {
+                let const_dir = eval_jcc_const(facts.flags, cc)
+                let ec = match const_dir {
+                    .Some(v) => {
+                        stats.branches_folded += 1u32
+                        EvalCond.Const(v)
+                    }
+                    .None => eval_cond_live(mut em, cc, R_T2)
+                }
+                let df_opt: Option<u64> = match region_find_block(b_view, fall_rip) {
+                    .Some(d) if d > bi => .Some(d)
+                    _ => .None
+                }
+                let dt_opt: Option<u64> = match region_find_block(b_view, taken_rip) {
+                    .Some(d) if d > bi => .Some(d)
+                    _ => .None
+                }
+                let fl_f = if df_opt is .Some(d) { blk_live_in[d] } else { ext_live }
+                let fl_t = if dt_opt is .Some(d) { blk_live_in[d] } else { ext_live }
+                let rm_f = if df_opt is .Some(d) { rem_max[d] } else { 0u32 }
+                let rm_t = if dt_opt is .Some(d) { rem_max[d] } else { 0u32 }
+                let df_bud = edge_budget_delta(em, rem_max[bi], k32, rm_f)
+                let dt_bud = edge_budget_delta(em, rem_max[bi], k32, rm_t)
+                let live_fall = ec != .Const(true)
+                let live_taken = ec != .Const(false)
+                if live_fall {
+                    if df_opt is .Some(d) {
+                        blk_reachable[d] = true
+                        if !blk_has_facts[d] {
+                            blk_facts[d] = clone_facts(facts)
+                            blk_mxcsr[d] = em.mxcsr_checked
+                            blk_nodaz[d] = em.mxcsr_no_daz_checked
+                            blk_ymm[d] = em.ymm_clean_mask
+                            blk_has_facts[d] = true
+                        } else {
+                            blk_facts[d] = join_facts(blk_facts[d], facts)
+                            blk_mxcsr[d] = blk_mxcsr[d] && em.mxcsr_checked
+                            blk_nodaz[d] = blk_nodaz[d] && em.mxcsr_no_daz_checked
+                            blk_ymm[d] = blk_ymm[d] & em.ymm_clean_mask
+                        }
+                    }
+                }
+                if live_taken {
+                    if dt_opt is .Some(d) {
+                        blk_reachable[d] = true
+                        if !blk_has_facts[d] {
+                            blk_facts[d] = clone_facts(facts)
+                            blk_mxcsr[d] = em.mxcsr_checked
+                            blk_nodaz[d] = em.mxcsr_no_daz_checked
+                            blk_ymm[d] = em.ymm_clean_mask
+                            blk_has_facts[d] = true
+                        } else {
+                            blk_facts[d] = join_facts(blk_facts[d], facts)
+                            blk_mxcsr[d] = blk_mxcsr[d] && em.mxcsr_checked
+                            blk_nodaz[d] = blk_nodaz[d] && em.mxcsr_no_daz_checked
+                            blk_ymm[d] = blk_ymm[d] & em.ymm_clean_mask
+                        }
+                    }
+                }
+                let next_emit = find_next_live_block(bi + 1u64, nb, blk_consumed.view_of(), blk_reachable.view_of())
+                match ec {
+                    .Const(true) => {
+                        emit_region_goto(mut em, taken_rip, dt_opt, next_emit, fl_t, dt_bud, .CondBranch, .CondTaken, mut pending)
+                    }
+                    .Const(false) => {
+                        emit_region_goto(mut em, fall_rip, df_opt, next_emit, fl_f, df_bud, .Fallthrough, .CondFallthrough, mut pending)
+                    }
+                    .Host(a64_cc) => {
+                        flush_flags(mut em, fl_f | fl_t)
+                        let common = if df_bud == dt_bud { df_bud } else { 0i64 }
+                        emit_budget_adjust(mut em, common)
+                        let rem_df = df_bud - common
+                        let rem_dt = dt_bud - common
+                        let taken_br = em.a.bcond(a64_cc)
+                        let taken_needs_stub = !(dt_opt is .Some(_) && rem_dt == 0i64)
+                        emit_region_goto(mut em, fall_rip, df_opt, if taken_needs_stub { .None } else { next_emit }, 0u8, rem_df, .Fallthrough, .CondFallthrough, mut pending)
+                        em.a.bind(taken_br)
+                        if dt_opt is .Some(dt) && rem_dt == 0i64 {
+                            pending.push(PendingJump { br_pos: taken_br, target_blk: dt })
+                        } else {
+                            if dt_opt.is_none() && rem_dt == 0i64 {
+                                record_direct_cond_link(mut em, taken_br, taken_rip)
+                            }
+                            emit_region_goto(mut em, taken_rip, dt_opt, next_emit, 0u8, rem_dt, .CondBranch, .CondTaken, mut pending)
+                        }
+                    }
+                    .Reg { reg: cond_reg, inv } => {
+                        flush_flags(mut em, fl_f | fl_t)
+                        let common = if df_bud == dt_bud { df_bud } else { 0i64 }
+                        emit_budget_adjust(mut em, common)
+                        let rem_df = df_bud - common
+                        let rem_dt = dt_bud - common
+                        let taken_br = if inv { em.a.cbz(false, cond_reg) } else { em.a.cbnz(false, cond_reg) }
+                        let taken_needs_stub = !(dt_opt is .Some(_) && rem_dt == 0i64)
+                        emit_region_goto(mut em, fall_rip, df_opt, if taken_needs_stub { .None } else { next_emit }, 0u8, rem_df, .Fallthrough, .CondFallthrough, mut pending)
+                        em.a.bind(taken_br)
+                        if dt_opt is .Some(dt) && rem_dt == 0i64 {
+                            pending.push(PendingJump { br_pos: taken_br, target_blk: dt })
+                        } else {
+                            if dt_opt.is_none() && rem_dt == 0i64 {
+                                record_direct_cond_link(mut em, taken_br, taken_rip)
+                            }
+                            emit_region_goto(mut em, taken_rip, dt_opt, next_emit, 0u8, rem_dt, .CondBranch, .CondTaken, mut pending)
+                        }
+                    }
+                }
+            }
+            .Call { ret_rip, .. } => {
+                let li = inline_leaf[bi]
+                if li != std.u64.MAX {
+                    // Inline pure non-faulting leaf callee without pushing/popping `[RSP]`.
+                    facts.rsp_alias_mask = 0u16
+                    em.rsp_alias_mask = 0u16
+                    let dr_opt: Option<u64> = match region_find_block(b_view, ret_rip) {
+                        .Some(d) if d > bi => .Some(d)
+                        _ => .None
+                    }
+                    let ret_live = if dr_opt is .Some(d) { blk_live_in[d] } else { ext_live }
+                    let leaf_insns = l_view[li].insns.view_of()
+                    let leaf_body_n = leaf_insns.len() - 1u64
+                    let leaf_live = compute_leaf_body_liveness(leaf_insns, opts, ret_live)
+                    for lj in 0u64..leaf_body_n {
+                        let lins = leaf_insns[lj]
+                        let step = opt_emit_non_term(
+                            mut em,
+                            lins,
+                            leaf_live[lj + 1u64],
+                            false,
+                            0u32,
+                            lins.ip,
+                            mut facts,
+                            mut stats,
+                        )
+                        if step != .Continue {
+                            return .None
+                        }
+                    }
+                    stats.leaves_inlined += 1u32
+                    stats.insns_cloned += leaf_insns.len().to_u32()
+                    let rm_r = if dr_opt is .Some(d) {
+                        blk_reachable[d] = true
+                        if !blk_has_facts[d] {
+                            blk_facts[d] = clone_facts(facts)
+                            blk_mxcsr[d] = em.mxcsr_checked
+                            blk_nodaz[d] = em.mxcsr_no_daz_checked
+                            blk_ymm[d] = em.ymm_clean_mask
+                            blk_has_facts[d] = true
+                        } else {
+                            blk_facts[d] = join_facts(blk_facts[d], facts)
+                            blk_mxcsr[d] = blk_mxcsr[d] && em.mxcsr_checked
+                            blk_nodaz[d] = blk_nodaz[d] && em.mxcsr_no_daz_checked
+                            blk_ymm[d] = blk_ymm[d] & em.ymm_clean_mask
+                        }
+                        rem_max[d]
+                    } else {
+                        0u32
+                    }
+                    let next_emit = find_next_live_block(bi + 1u64, nb, blk_consumed.view_of(), blk_reachable.view_of())
+                    let delta = edge_budget_delta(em, rem_max[bi], k32, rm_r)
+                    emit_region_goto(mut em, ret_rip, dr_opt, next_emit, ret_live, delta, .Fallthrough, .Fallthrough, mut pending)
+                } else {
+                    facts.rsp_alias_mask = 0u16
+                    em.rsp_alias_mask = 0u16
+                    let tins = insns[k_len - 1u64]
+                    let td = bail_done_for(em, max_path, rem_max[bi], (k_len - 1u64).to_u32())
+                    em.cur_live_out = ext_live
+                    // For pinned pre-debit mode, refund any unused tail relative to `rem_max[bi] - k32`.
+                    if em.opts.pin_regs && em.budget_debited_at_entry && rem_max[bi] > k32 {
+                        emit_budget_adjust(mut em, (rem_max[bi] - k32).to_i64())
+                    }
+                    let step = lower_one_insn(mut em, tins, td, if k_len == 1u64 { tins.ip } else { exp_rip })
+                    if !(step is .Terminated { .. }) {
+                        return .None
+                    }
+                }
+            }
+            .Ret | .Other => {
+                em.rsp_alias_mask = if em.opts.opt_region && !em.opts.stack_tso { facts.rsp_alias_mask } else { 0u16 }
+                let tins = insns[k_len - 1u64]
+                let td = bail_done_for(em, max_path, rem_max[bi], (k_len - 1u64).to_u32())
+                em.cur_live_out = ext_live
+                if em.opts.pin_regs && em.budget_debited_at_entry && rem_max[bi] > k32 {
+                    emit_budget_adjust(mut em, (rem_max[bi] - k32).to_i64())
+                }
+                let step = lower_one_insn(mut em, tins, td, if k_len == 1u64 { tins.ip } else { exp_rip })
+                if !(step is .Terminated { .. }) {
+                    return .None
+                }
+            }
+        }
+    }
+
+    // 6. Patch internal forward branches to their emitted block entry offsets.
+    for pj in pending {
+        if pj.target_blk >= nb || !blk_emitted[pj.target_blk] {
+            return .None
+        }
+        em.a.patch(pj.br_pos, blk_pos[pj.target_blk])
+    }
+
+    emit_epilogue_and_patch(mut em, max_path)
+    if em.a.overflow() {
+        return .None
+    }
+    let stub_sites = std.mem.replace(mut em.stub_sites, [])
+    let is_guarded = em.has_guarded_ind_call
+    let meta = match move (try em.finish_block(entry_guest_bytes.to_u32(), max_path, out_exit_reason, out_next_rip, out_branch_target)) {
+        .Ok(m) => move m
+        .Err(_) => return .None
+    }
+    .Some(CompiledRegion {
+        stub_block: CompiledStubBlock {
+            block: move meta.block
+            stub_sites: move stub_sites
+            is_guarded_indirect_call: is_guarded
+            bail_kinds: move meta.bail_kinds
+        }
+        stats
+        entry_insn_count: entry_n
+    })
+}
+
+/// Compile a `Region` with explicit `StubCompileOptions`, returning both the compiled
+/// block and `RegionStats`. When `opts.opt_region == false`, compiles only `region.blocks[0]`
+/// via the baseline `compile_block_outcome_with_stubs` path.
+pub fn compile_region_outcome_with_stats(
+    reg: Region,
+    opts: JitOptions,
+    stub_opts: StubCompileOptions,
+) -> CompileRegionOutcome fails { JitError } {
+    if opts.max_insns == 0u32 || opts.max_words == 0u64 {
+        fail .InvalidOptions
+    }
+    if reg.blocks.is_empty() || reg.blocks[0u64].insns.is_empty() {
+        fail .EmptyBlock
+    }
+    let eff_stub = if opts.use_stubs { stub_opts } else { StubCompileOptions.default() }
+    if !opts.opt_region {
+        let entry = reg.blocks[0u64].insns.view_of()
+        return match move compile_block_outcome_impl(entry, opts, reg.exit_live_flags, eff_stub)? {
+            .Bailout { at_rip, reason } => .Bailout { at_rip, reason }
+            .Compiled(sb) => {
+                let ec = sb.block.insn_count
+                .Compiled(CompiledRegion { stub_block: move sb, stats: RegionStats {}, entry_insn_count: ec })
+            }
+        }
+    }
+    let entry = reg.blocks[0u64].insns.view_of()
+    let single_len = find_single_block_len(entry, opts.max_insns)
+    if single_len >= 2u64 && single_len <= OPT_LOOP_MAX_INSNS {
+        let single_slice = entry[0u64..single_len]
+        if detect_counted_loop(single_slice, opts) is .Some(plan) {
+            if move compile_counted_loop(single_slice, plan, opts, reg.exit_live_flags, eff_stub) is .Some(cr) {
+                return .Compiled(move cr)
+            }
+        }
+    }
+    if reg.blocks.len() == 1u64 && reg.leaf_callees.is_empty() {
+        return compile_single_block_opt_with_stats(entry, opts, reg.exit_live_flags, eff_stub)?
+    }
+    if move try_compile_multi_block_region(reg, opts, eff_stub) is .Some(cr) {
+        return .Compiled(move cr)
+    }
+    compile_single_block_opt_with_stats(
+        reg.blocks[0u64].insns.view_of(),
+        opts,
+        reg.exit_live_flags,
+        eff_stub,
+    )?
+}
+
+/// Compile a `Region` with explicit `StubCompileOptions` (convenience wrapper for `x86_aot_cache`).
+pub fn compile_region_outcome_with_stubs(
+    reg: Region,
+    opts: JitOptions,
+    stub_opts: StubCompileOptions,
+) -> CompileStubOutcome fails { JitError } {
+    match move compile_region_outcome_with_stats(reg, opts, stub_opts)? {
+        .Compiled(cr) => .Compiled(move cr.stub_block)
+        .Bailout { at_rip, reason } => .Bailout { at_rip, reason }
+    }
+}
+
+/// Pure ARM64 region compiler returning `CompileOutcome` without `MAP_JIT` allocation.
+pub fn compile_region_outcome(
+    reg: Region,
+    opts: JitOptions,
+) -> CompileOutcome fails { JitError } {
+    match move compile_region_outcome_with_stats(reg, opts, StubCompileOptions.default())? {
+        .Compiled(cr) => .Compiled(move cr.stub_block.block)
+        .Bailout { at_rip, reason } => .Bailout { at_rip, reason }
+    }
+}
+
+/// Pure ARM64 region compiler returning `CompiledBlock` or failing with `JitError.Bailout`.
+pub fn compile_region(
+    reg: Region,
+    opts: JitOptions,
+) -> CompiledBlock fails { JitError } {
+    match move compile_region_outcome(reg, opts)? {
+        .Compiled(blk) => blk
+        .Bailout { at_rip, reason } => fail .Bailout { at_rip, reason }
+    }
+}
