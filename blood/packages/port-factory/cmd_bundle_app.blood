@@ -260,6 +260,73 @@ priv fn copy_dir_cow(src: str, dst: str) -> bool needs { std.sys.Process } fails
     false
 }
 
+/// Default to `--aot-max-blocks 0` (full 4,000,000 cap in `port-runner`) unless the
+/// caller explicitly supplied a non-zero block cap.
+priv fn effective_bundle_aot_max_blocks(explicit: Option<u64>) -> u64 {
+    explicit ?? 0u64
+}
+
+/// Build the `port-runner` CLI arguments for offline bundle AOT prewarm / static-o emission.
+priv fn build_bundle_prewarm_args(
+    manifest_dst: str,
+    game_dst: str,
+    scratch: str,
+    static_aot: bool,
+    aot_max_blocks: Option<u64>,
+) -> Vec<str> {
+    let rargs: Vec<str> = [
+        "--manifest", manifest_dst.clone(),
+        "--game-dir", game_dst.clone(),
+    ]
+    if static_aot {
+        rargs.push("--emit-static-o")
+        rargs.push(scratch.clone())
+        rargs.push("--static-platform")
+        rargs.push("macos")
+    } else {
+        rargs.push("--prewarm-aot")
+        rargs.push("--aot-dir")
+        rargs.push(scratch.clone())
+    }
+    let max_blocks = effective_bundle_aot_max_blocks(aot_max_blocks)
+    rargs.push("--aot-max-blocks")
+    rargs.push("$max_blocks")
+    rargs
+}
+
+/// Format the macOS deployment target matching `factory_bundle.default_static_aot_minos(.MacOs)`
+/// (`14.0`) so linked `libaot_*.dylib` images match the emitted `.aot.o` `LC_BUILD_VERSION`.
+priv fn static_aot_dylib_min_macos() -> str {
+    let packed = factory_bundle.default_static_aot_minos(.MacOs)
+    let major = (packed >> 16) & 0xFFFFu32
+    let minor = (packed >> 8) & 0xFFu32
+    let patch = packed & 0xFFu32
+    if patch == 0u32 {
+        "$major.$minor"
+    } else {
+        "$major.$minor.$patch"
+    }
+}
+
+/// Build the `xcrun` argument list linking a relocatable `.aot.o` into `libaot_*.dylib`.
+priv fn build_static_aot_link_args(
+    obj_path: str,
+    dylib_path: str,
+    dylib_name: str,
+) -> Vec<str> {
+    let min_macos = static_aot_dylib_min_macos()
+    [
+        "clang",
+        "-arch", "arm64",
+        "-mmacosx-version-min=$min_macos",
+        "-dynamiclib",
+        obj_path.clone(),
+        "-o", dylib_path.clone(),
+        "-install_name", "@rpath/$dylib_name",
+        "-Wl,-U,_port_static_aot_register_desc",
+    ]
+}
+
 priv fn cmd_bundle_app(
     opts: GlobalOptions,
     a: BundleAppArgs,
@@ -454,24 +521,13 @@ priv fn cmd_bundle_app(
         }
         defer remove_tree_best_effort(scratch)
 
-        let rargs: Vec<str> = [
-            "--manifest", manifest_dst.clone(),
-            "--game-dir", game_dst.clone(),
-        ]
-        if a.static_aot {
-            rargs.push("--emit-static-o")
-            rargs.push(scratch.clone())
-            rargs.push("--static-platform")
-            rargs.push("macos")
-        } else {
-            rargs.push("--prewarm-aot")
-            rargs.push("--aot-dir")
-            rargs.push(scratch.clone())
-        }
-        if a.aot_max_blocks is .Some(mb) {
-            rargs.push("--aot-max-blocks")
-            rargs.push("$mb")
-        }
+        let rargs = build_bundle_prewarm_args(
+            manifest_dst,
+            game_dst,
+            scratch,
+            a.static_aot,
+            a.aot_max_blocks,
+        )
         let _ = run_tool_checked(runner_dst, rargs.view_of(), "offline AOT prewarm")?
 
         let .Ok(entries) = try std.sys.Fs.list(scratch) else {
@@ -490,19 +546,8 @@ priv fn cmd_bundle_app(
                 let stem = sanitize_dylib_stem(fname)
                 let dylib_name = "libaot_$stem.dylib"
                 let dylib_path = std.path.join(fw_dir, dylib_name)
-                let _ = run_tool_checked(
-                    "xcrun",
-                    [
-                        "clang",
-                        "-arch", "arm64",
-                        "-dynamiclib",
-                        obj_path.clone(),
-                        "-o", dylib_path.clone(),
-                        "-install_name", "@rpath/$dylib_name",
-                        "-Wl,-U,_port_static_aot_register_desc",
-                    ],
-                    "link $dylib_name",
-                )?
+                let link_args = build_static_aot_link_args(obj_path, dylib_path, dylib_name)
+                let _ = run_tool_checked("xcrun", link_args.view_of(), "link $dylib_name")?
                 if !a.no_sign {
                     let cs_args: Vec<str> = ["--force", "--sign", sign_id.clone()]
                     if sign_id != "-" {

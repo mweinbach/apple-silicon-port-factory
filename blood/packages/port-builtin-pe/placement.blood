@@ -9,7 +9,9 @@
 /// reachable via an unsigned 32-bit RVA.
 ///
 /// Strict W^X: pages mapped here are always `PROT_READ | PROT_WRITE` (optionally
-/// sealed to `PROT_READ`) and are **never** mapped or transitioned executable.
+/// sealed to `PROT_READ`), have their Mach maximum protection capped strictly at
+/// `PROT_RW` via `port_guest_mem.vm_protect_max`, and are **never** mapped or
+/// transitioned executable.
 namespace port_builtin_pe
 
 /// Windows image allocation granularity (64 KiB), aligned to both 4 KiB and 16 KiB pages.
@@ -18,8 +20,9 @@ pub const ALLOC_GRANULARITY: u64 = 0x1_0000
 /// Upper bound on a single `PlacementArena` non-executable RW reservation (16 MiB).
 pub const ARENA_CAPACITY: u64 = 16 * 1024 * 1024
 
-priv const GAP_PROBE_STEP: u64 = 0x10_0000
-priv const GAP_PROBE_MAX_STEPS: u64 = 256
+/// Maximum `vm_find_gap` -> non-overwriting `vm_alloc` retry attempts across the
+/// unsigned 32-bit RVA (up to 4 GiB) window when another thread races into a gap.
+priv const GAP_ALLOC_MAX_ATTEMPTS: u64 = 256
 
 /// Round `value` up to the next multiple of `ALLOC_GRANULARITY`, returning `.None` on overflow.
 pub fn round_up_granularity(value: u64) -> Option<u64> {
@@ -188,6 +191,20 @@ priv fn cleanup_region(mapping: MappedRegion) needs { port_guest_mem.GuestMemSys
     }
 }
 
+/// Cap maximum and current VM protection of `[base, base + len)` strictly at
+/// `PROT_RW` so builtin PE pages can never be upgraded to `PROT_EXEC`, while
+/// still allowing `cur_prot` to drop to `PROT_READ` via `seal_region_readonly`.
+priv fn restrict_to_rw(
+    base: u64,
+    len: u64,
+) needs { port_guest_mem.GuestMemSys } fails { BuiltinPeError } {
+    try {
+        port_guest_mem.vm_protect_max(base, len, port_guest_mem.PROT_RW, port_guest_mem.PROT_RW)?
+    } catch {
+        e => fail map_mem_err(e)
+    }
+}
+
 /// Query the host page size, returning a safe default if an invalid value is reported.
 priv fn host_page_size() -> u64 needs { port_guest_mem.GuestMemSys } {
     let ps = port_guest_mem.page_size()
@@ -248,6 +265,10 @@ priv fn alloc_granularity_aligned_rw(
         if (try port_guest_mem.vm_free(aligned_end, tail)).is_ok() {
             raw_len -= tail
         }
+    }
+    if (try restrict_to_rw(raw_base, raw_len)) is .Err(e) {
+        cleanup_vm(raw_base, raw_len)
+        fail e
     }
     (aligned, raw_base, raw_len)
 }
@@ -454,8 +475,11 @@ pub fn map_anonymous_rw(
     MappedRegion { base: aligned, size: span, owned: true }
 }
 
-/// Best-effort non-overwriting probe for a 64 KiB-aligned RW non-executable gap
-/// satisfying `data.fits(base, span)`. Uses `fixed: false` strictly (never `MAP_FIXED`).
+/// Best-effort non-overwriting search for a 64 KiB-aligned RW non-executable gap
+/// across the full unsigned 32-bit RVA window (up to 4 GiB) via
+/// `port_guest_mem.vm_find_gap`, capping maximum protection strictly at `PROT_RW`.
+/// Uses `fixed: false` strictly (never `MAP_FIXED`) and returns `.None` when
+/// `vm_find_gap` reports `0` (not found / unavailable).
 priv fn probe_gap_rw(
     size: u64,
     data: DataRange,
@@ -470,29 +494,47 @@ priv fn probe_gap_rw(
     if data.first < span {
         return .None
     }
-    let mask = std.u64.MAX ^ (ALLOC_GRANULARITY - 1)
-    let highest = (data.first - span) & mask
-    if !data.fits(highest, span) {
-        return .None
-    }
     let lower_raw = std.u64.saturating_sub(data.last, std.u32.MAX_U64)
     let .Some(lower) = round_up_granularity(std.num.max(lower_raw, ALLOC_GRANULARITY)) else {
         return .None
     }
-    let cursor = highest
-    let step_idx: u64 = 0
-    while cursor >= lower && step_idx < GAP_PROBE_MAX_STEPS {
-        if (try port_guest_mem.vm_alloc(cursor, span, port_guest_mem.PROT_RW, false)) is .Ok(p) {
-            if port_bytes.is_aligned_u64(p, ALLOC_GRANULARITY) && data.fits(p, span) {
-                return .Some(MappedRegion { base: p, size: span, owned: true })
-            }
-            cleanup_vm(p, span)
+    let max_addr = data.first
+    if lower > max_addr - span || !data.fits(lower, span) {
+        return .None
+    }
+    let cursor = lower
+    let attempt: u64 = 0
+    while cursor <= max_addr - span && attempt < GAP_ALLOC_MAX_ATTEMPTS {
+        let gap = match (try port_guest_mem.vm_find_gap(cursor, max_addr, span, ALLOC_GRANULARITY)) {
+            .Ok(addr) => addr
+            .Err(_) => return .None
         }
-        if cursor < GAP_PROBE_STEP {
+        if gap == 0 || gap < cursor {
+            return .None
+        }
+        if port_bytes.is_aligned_u64(gap, ALLOC_GRANULARITY) && data.fits(gap, span) {
+            if (try port_guest_mem.vm_alloc(gap, span, port_guest_mem.PROT_RW, false)) is .Ok(p) {
+                if port_bytes.is_aligned_u64(p, ALLOC_GRANULARITY) && data.fits(p, span) {
+                    if (try restrict_to_rw(p, span)).is_ok() {
+                        return .Some(MappedRegion { base: p, size: span, owned: true })
+                    }
+                    cleanup_vm(p, span)
+                    return .None
+                }
+                cleanup_vm(p, span)
+            }
+        }
+        let .Ok(stepped) = try port_bytes.checked_add_u64(gap, ALLOC_GRANULARITY) else {
             break
         }
-        cursor -= GAP_PROBE_STEP
-        step_idx += 1
+        let .Some(next) = round_up_granularity(stepped) else {
+            break
+        }
+        if next <= cursor {
+            break
+        }
+        cursor = next
+        attempt += 1
     }
     .None
 }

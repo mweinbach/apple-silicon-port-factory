@@ -1051,3 +1051,115 @@ test "arm64 dispatch ntdll and normal builtin metadata snapshot and slack releas
         slack_arena.release()?
     }
 }
+
+priv fn assert_exec_capped_at_rw(
+    addr: u64,
+    len: u64,
+) needs { port_guest_mem.GuestMemSys, std.test.Asserts } fails { port_guest_mem.MemError } {
+    assert (try port_guest_mem.vm_protect(addr, len, port_guest_mem.PROT_RWX))
+        is .Err(.Os { code: 13 })
+    assert (try port_guest_mem.vm_protect(addr, len, port_guest_mem.PROT_RX))
+        is .Err(.Os { code: 13 })
+    assert (try port_guest_mem.vm_protect(addr, len, port_guest_mem.PROT_EXEC))
+        is .Err(.Os { code: 13 })
+    assert (try port_guest_mem.vm_protect_max(addr, len, port_guest_mem.PROT_RW, port_guest_mem.PROT_RWX))
+        is .Err(.Os { code: 13 })
+    port_guest_mem.vm_protect(addr, len, port_guest_mem.PROT_READ)?
+    port_guest_mem.vm_protect(addr, len, port_guest_mem.PROT_RW)?
+}
+
+test "PlacementArena vm_find_gap 4 GiB window and max_prot RW capping" {
+    provide { port_guest_mem.GuestMemSys } {
+        // 1. Both PlacementArena and map_anonymous_rw strictly cap max_prot at PROT_RW.
+        let arena = PlacementArena.with_capacity(ALLOC_GRANULARITY)?
+        defer { let _ = (try arena.release()).is_ok() }
+        assert_exec_capped_at_rw(arena.start(), ALLOC_GRANULARITY)?
+
+        let anon = map_anonymous_rw(ALLOC_GRANULARITY)?
+        defer { let _ = (try unmap_region(anon)).is_ok() }
+        assert_exec_capped_at_rw(anon.base, anon.size)?
+        seal_region_readonly(anon)?
+        assert (try port_guest_mem.vm_protect(anon.base, anon.size, port_guest_mem.PROT_RWX))
+            is .Err(.Os { code: 13 })
+
+        // Exhaust arena so data-bearing `map_image` calls exercise `probe_gap_rw`.
+        let _ = arena.reserve_slot(ALLOC_GRANULARITY, .None)?
+
+        // 2. Occupied unique slot is never overwritten; carved middle hole is claimed cleanly.
+        let slab_len = 5 * ALLOC_GRANULARITY
+        let slab = port_guest_mem.vm_alloc(0, slab_len, port_guest_mem.PROT_RW, false)?
+        let .Some(gap) = round_up_granularity(slab + ALLOC_GRANULARITY) else {
+            let _ = try port_guest_mem.vm_free(slab, slab_len)
+            assert false
+            return
+        }
+        let right = gap + ALLOC_GRANULARITY
+        let gap_unmapped = false
+        defer {
+            if gap_unmapped {
+                if gap > slab {
+                    let _ = try port_guest_mem.vm_free(slab, gap - slab)
+                }
+                let slab_end = slab + slab_len
+                if slab_end > right {
+                    let _ = try port_guest_mem.vm_free(right, slab_end - right)
+                }
+            } else {
+                let _ = try port_guest_mem.vm_free(slab, slab_len)
+            }
+        }
+        port_guest_mem.wr_u8(gap, 0x63u8)?
+        port_guest_mem.wr_u8(gap + ALLOC_GRANULARITY - 1, 0xA5u8)?
+        port_guest_mem.wr_u8(gap - 1, 0x12u8)?
+        port_guest_mem.wr_u8(right, 0x34u8)?
+        let only_gap: Vec<ImageExport> = [
+            ImageExport.data("Right", right),
+            ImageExport.data("Far", gap + std.u32.MAX_U64),
+        ]
+        assert (try arena.map_image(ALLOC_GRANULARITY, only_gap.view_of())).is_err()
+        assert port_guest_mem.rd_u8(gap)? == 0x63u8
+        assert port_guest_mem.rd_u8(gap + ALLOC_GRANULARITY - 1)? == 0xA5u8
+
+        port_guest_mem.vm_free(gap, ALLOC_GRANULARITY)?
+        gap_unmapped = true
+        let claimed = arena.map_image(ALLOC_GRANULARITY, only_gap.view_of())?
+        defer { let _ = (try unmap_region(claimed)).is_ok() }
+        assert claimed.base == gap && claimed.owned
+        port_guest_mem.wr_u8(claimed.base, 0x56u8)?
+        assert port_guest_mem.rd_u8(gap - 1)? == 0x12u8
+        assert port_guest_mem.rd_u8(right)? == 0x34u8
+        assert port_guest_mem.rd_u8(claimed.base)? == 0x56u8
+        assert_exec_capped_at_rw(claimed.base, claimed.size)?
+
+        // 3. Full 4 GiB window lookup skips past a 300 MiB blocker (> old 256 MiB probe).
+        let blocker_len: u64 = 300 * 1024 * 1024
+        let total_win = blocker_len + 2 * ALLOC_GRANULARITY
+        let win = port_guest_mem.vm_find_gap(0x90_0000_0000u64, 0xF0_0000_0000u64, total_win, ALLOC_GRANULARITY)?
+        assert win != 0
+        let blocker_hint = win + ALLOC_GRANULARITY
+        let blocker = port_guest_mem.vm_alloc(blocker_hint, blocker_len, port_guest_mem.PROT_NONE, false)?
+        defer { let _ = try port_guest_mem.vm_free(blocker, blocker_len) }
+        assert blocker == blocker_hint
+        let data_first = blocker + blocker_len
+
+        // Exact unique slot `win` sitting 300 MiB + 64 KiB below `data_first`.
+        let far_exact = arena.map_image(ALLOC_GRANULARITY, [
+            ImageExport.data("Lo", data_first),
+            ImageExport.data("Hi", win + std.u32.MAX_U64),
+        ])?
+        assert far_exact.base == win && far_exact.owned
+        assert_exec_capped_at_rw(far_exact.base, far_exact.size)?
+        unmap_region(far_exact)?
+
+        // Unconstrained single-point 4 GiB window skips the entire 300 MiB blocker.
+        let far_win = arena.map_image(ALLOC_GRANULARITY, [ImageExport.data("Only", data_first)])?
+        defer { let _ = (try unmap_region(far_win)).is_ok() }
+        assert far_win.owned && port_bytes.is_aligned_u64(far_win.base, ALLOC_GRANULARITY)
+        assert far_win.base + far_win.size <= blocker
+        assert data_first - far_win.base <= std.u32.MAX_U64
+        assert_exec_capped_at_rw(far_win.base, far_win.size)?
+
+        // 4. `vm_find_gap` returning `0` inside PAGEZERO fails cleanly without mapping.
+        assert (try arena.map_image(ALLOC_GRANULARITY, [ImageExport.data("Zero", 0x1_0000_0000u64)])).is_err()
+    }
+}

@@ -157,7 +157,13 @@ pub enum Command {
         as_tsv: bool
     }
     MachoInspect { paths: Vec<str>, symbols: bool, static_aot: bool }
-    AotStaticObj { input: str, out_path: Option<str>, platform: str, minos: Option<str> }
+    AotStaticObj {
+        input: str
+        out_path: Option<str>
+        platform: str
+        minos: Option<str>
+        chain_entry_offset: u32
+    }
     BundlePlan { args: BundlePlanArgs }
     BundleApp { args: BundleAppArgs }
     IosBundlePlan { args: IosBundlePlanArgs }
@@ -268,7 +274,7 @@ pub fn canonical_command_name(cmd: str) -> str {
         "pc-map" | "pcmap" => "pc-map"
         "frame-report" | "breakdown-report" => "frame-report"
         "pso-prewarm" | "prewarm-pso" | "prewarm-shaders" => "pso-prewarm"
-        "aot-static-obj" | "static-aot-obj" => "aot-static-obj"
+        "aot-static-obj" | "static-aot-obj" | "aot-to-o" => "aot-static-obj"
         "ios-bundle" | "ios-package" | "ios-ipa" => "ios-bundle"
         "optimize-assets" | "storage-opt" | "opt-assets" => "optimize-assets"
         "launcher" | "ui" | "gui" => "launcher"
@@ -371,9 +377,9 @@ pub fn format_help(topic: Option<str>) -> str {
             "isa-coverage" => "usage: port-factory isa-coverage <PATH...> [--max-bytes N] [--tsv] [--json [--pretty]]\n\nCompute per-binary static ISA coverage via x86-decode-ext (exhaustive db/isa_coverage.tsv --sync requires iced-x86 + ARM64 lowerer).\n"
             "aot-coverage" => "usage: port-factory aot-coverage <PE> (--aot <FILE.aot> | --aot-dir <DIR>) [--max-residuals N] [--strict] [--tsv] [--json [--pretty]]\n\nMeasure .pdata function coverage of a PE32+ image by a v5-v9 .aot cache image.\n"
             "macho-inspect" => "usage: port-factory macho-inspect <FILE...> [--symbols] [--static-aot] [--json [--pretty]]\n\nInspect 64-bit Mach-O and universal fat binaries (load commands, dylibs, rpaths, UUID, build versions, optional symbols/static AOT IDs).\n"
-            "aot-static-obj" => "usage: port-factory aot-static-obj <FILE.aot> [--out <FILE.aot.o>] [--platform ios|ios-sim|macos] [--minos <VER>] [--json [--pretty]]\n\nEmit a relocatable ARM64 Mach-O .aot.o object from a v5-v9 .aot cache file (use aot-prewarm first to compile a PE32+ image to .aot).\n"
+            "aot-static-obj" => "usage: port-factory aot-static-obj <FILE.aot> [--out <FILE.aot.o>] [--platform ios|ios-sim|macos] [--minos <VER>] [--chain-entry-offset <N>] [--json [--pretty]]\n       port-factory aot-to-o <IN.aot> [<OUT.o>] [--platform ios|ios-sim|macos] [--minos <VER>] [--chain-entry-offset <N>] [--json [--pretty]]\n\nEmit a relocatable ARM64 Mach-O .aot.o object (StaticAotModuleDesc v7) from a v5-v9 .aot cache file (use aot-prewarm first to compile a PE32+ image to .aot). Aliases: static-aot-obj, aot-to-o.\n"
             "bundle-plan" => "usage: port-factory bundle-plan --out-dir <DIR> --exe-src <FILE> --name <TITLE> --bundle-id <ID> [--exe <NAME>] [--platform macos|ios|ios-sim] [--app-name <STEM>] [--version <V>] [--short-version <V>] [--min-os <V>] [--sign <ID>] [--entitlements <PATH>] [--static-aot-modules <N>] [--no-pkg-info] [--json [--pretty]]\n\nCompute a pure macOS/iOS .app bundle assembly plan without writing files or spawning codesign/install_name_tool.\n"
-            "bundle-app" | "steam-convert" => "usage: port-factory bundle-app <SOURCE> --out <APP.app> [--manifest <TOML>] [--runner <BIN>] [--exe <NAME>] [--name <TITLE>] [--bundle-id <ID>] [--min-os <VER>] [--sign <ID> | --no-sign] [--prewarm-aot | --no-prewarm-aot] [--static-aot] [--aot-max-blocks <N>] [--symlink-game] [--no-verify] [--no-codesign-verify] [--force] [--json [--pretty]]\n\nPackage a self-contained macOS .app bundle using APFS CoW cloning, offline AOT prewarming (or signed Frameworks/libaot_*.dylib with --static-aot), codesign, and bundle verification.\n"
+            "bundle-app" | "steam-convert" => "usage: port-factory bundle-app <SOURCE> --out <APP.app> [--manifest <TOML>] [--runner <BIN>] [--exe <NAME>] [--name <TITLE>] [--bundle-id <ID>] [--min-os <VER>] [--sign <ID> | --no-sign] [--prewarm-aot | --no-prewarm-aot] [--static-aot] [--aot-max-blocks <N>] [--symlink-game] [--no-verify] [--no-codesign-verify] [--force] [--json [--pretty]]\n\nPackage a self-contained macOS .app bundle using APFS CoW cloning, offline AOT prewarming (default --aot-max-blocks 0 = full 4,000,000 cap; or signed Frameworks/libaot_*.dylib with --static-aot), codesign, and bundle verification.\n"
             "ios-bundle" => "usage: port-factory ios-bundle <SOURCE> --plan [--out <PATH.app|.ipa>] [--target device|sim] [--title <NAME>] [--bundle-id <ID>] [--exe <NAME>] [--deployment-target <VER>] [--team-id <TEAM>] [--sign <ID>] [--allow-adhoc-offline] [--provisioning-profile <FILE>] [--static-aot <FILE.aot.o>...] [--require-static-aot] [--increased-memory-limit] [--extended-virtual-addressing] [--profile <P>] [--json [--pretty]]\n\nOffline iOS .app/.ipa bundle planner (--plan) via factory-ios-sign with strict reverse-DNS validation, zero-MAP_JIT entitlements XML preview, and optional .mobileprovision inspection (cms_signature_verified: false). Building, linking, and signing runnable bundles without --plan requires Xcode/Cargo/codesign and exits 2.\n"
             "pso-prewarm" => "usage: port-factory pso-prewarm --plan --manifest <DIR|records.p2m> (--index <DIR|precompiled.tsv> | --cache-dir <DIR>) [--platform macos|ios|ios-simulator] [--min-os <VER>] [--namespace <NS>] [--verify-files] [--verify-hashes] [--allow-torn-tail] [--allow-geometry] [--allow-tessellation] [--allow-emulation] [--no-exact-min-os] [--json [--pretty]]\n\nOffline PSO prewarm planner (--plan) via factory-ios-sign (always reports archive_compiled: false). Live Metal 4 MTL4Archive compilation without --plan exits 2.\n"
             "provisioning-inspect" => "usage: port-factory provisioning-inspect <FILE.mobileprovision> [--bundle-id <ID>] [--udid <UDID>] [--json [--pretty]]\n\nExtract and inspect the embedded XML plist inside a .mobileprovision profile via factory-ios-sign (cms_signature_verified is always false).\n"
@@ -398,7 +404,7 @@ pub fn format_help(topic: Option<str>) -> str {
             "win32-stats" => "usage: port-factory win32-stats [--search <Q>] [--tsv <PATH>] [--repo DIR] [--json [--pretty]]\n\nPrint per-category and per-DLL breakdown of db/win32_apis.tsv via factory-catalogs.win32_db.\n"
             "stub-diff" => "usage: port-factory stub-diff [BEFORE [AFTER]] [--check] [--repo DIR] [--json [--pretty]]\n\nDiff db/stub_inventory.tsv against live scanned workspace stubs, compare two static .tsv inventories, or compare two runtime stub JSON snapshots via factory-catalogs.stub_inventory.\n"
             "game-profiles" => "usage: port-factory game-profiles [PE_OR_DIR...] [--sync | --check] [--tsv <PATH>] [--repo DIR] [--json [--pretty]]\n\nAudit canonical engine profiles against db/win32_apis.tsv via factory-catalogs.game_profiles and inspect repository games/*/game.toml manifests. Alias: games-audit.\n"
-            "aot-prewarm" => "usage: port-factory aot-prewarm <PE_FILE> [--out <FILE.aot> | --aot-dir <DIR> | --dry-run] [--max-blocks <N>] [--max-depth <N>] [--name <NAME>] [--no-schedule] [--json [--pretty]]\n\nOffline-prewarm a PE32+ image into a v9 .aot ARM64 cache file via x86-aot-cache. Alias: prewarm-aot.\n"
+            "aot-prewarm" => "usage: port-factory aot-prewarm <PE_FILE> [--out <FILE.aot> | --aot-dir <DIR> | --dry-run] [--max-blocks <N>] [--max-depth <N>] [--name <NAME>] [--mapped-base <HEX>] [--no-schedule] [--json [--pretty]]\n\nOffline-prewarm a PE32+ image into a v9 .aot ARM64 cache file via x86-aot-cache. Alias: prewarm-aot.\n"
             "verify-x86" => "usage: port-factory verify-x86 [--corpus] [--fuzz <N>] [--seed <U64>] [--tier 1|2|3|4|all] [--no-chaining] [--json [--pretty]]\n       port-factory verify-x86 <PE_FILE> [--max-blocks <N>] [--strict] [--json [--pretty]]\n\nRun the 4-tier x86-64 differential verifier via x86-verify (exit 0 iff diverged == 0 && errors == 0, else exit 4). Passing a PE file runs a non-executing decode + JIT compile-eligibility audit. --oracle (Rosetta 2) is not implemented (exit 2). Alias: x86-verify.\n"
             _ => "port-factory: no help available for '$raw'\n\n${format_help(.None)}"
         }
@@ -442,7 +448,8 @@ pub fn format_help(topic: Option<str>) -> str {
     b.push_line("  aot-prewarm <pe> [--out|--aot-dir]    Offline-prewarm a PE32+ image into a v9 .aot cache")
     b.push_line("  verify-x86 [--corpus|--fuzz N|<pe>]   Run 4-tier x86-64 differential verifier (exit 4 on mismatch)")
     b.push_line("  macho-inspect <file...> [--symbols]   Inspect 64-bit Mach-O and universal fat binaries")
-    b.push_line("  aot-static-obj <file.aot> [--out O]   Emit relocatable ARM64 Mach-O .aot.o from a v5-v9 .aot file")
+    b.push_line("  aot-static-obj <file.aot> [--out O]   Emit relocatable ARM64 Mach-O .aot.o (v7 desc) from a .aot file")
+    b.push_line("  aot-to-o <in.aot> [<out.o>]           Alias for aot-static-obj (accepts positional output path)")
     b.push_line("  bundle-plan --out-dir D --exe-src F.. Pure macOS/iOS .app bundle layout & command plan")
     b.push_line("  bundle-app <src> --out App.app [..]   Build, AOT-prewarm, sign, and verify a macOS .app bundle")
     b.push_line("  steam-convert <src> --format app [..] Alias for bundle-app (macOS .app packaging)")
@@ -720,7 +727,7 @@ pub fn parse_args(raw_args: [str]) -> ParsedCli fails { ParseError } {
         "isa-coverage" => parse_isa_coverage(rest, eoo, cmd_hints)?
         "aot-coverage" => parse_aot_coverage(rest, eoo, cmd_hints)?
         "macho-inspect" => parse_macho_inspect(rest, eoo, cmd_hints)?
-        "aot-static-obj" => parse_aot_static_obj(rest, eoo, cmd_hints)?
+        "aot-static-obj" => parse_aot_static_obj(rest, eoo, raw_cmd == "aot-to-o", cmd_hints)?
         "bundle-plan" => parse_bundle_plan(rest, eoo, cmd_hints)?
         "bundle-app" => parse_bundle_app(rest, eoo, "bundle-app", cmd_hints)?
         "steam-convert" => parse_bundle_app(rest, eoo, "steam-convert", cmd_hints)?
@@ -1288,17 +1295,24 @@ priv fn parse_macho_inspect(rest: [str], eoo: Option<u64>, hints: ScanHints) -> 
     .MachoInspect { paths, symbols, static_aot }
 }
 
-priv fn parse_aot_static_obj(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+priv fn parse_aot_static_obj(
+    rest: [str],
+    eoo: Option<u64>,
+    allow_positional_out: bool,
+    hints: ScanHints,
+) -> Command fails { ParseError } {
+    let label = if allow_positional_out { "aot-to-o" } else { "aot-static-obj" }
     let input: Option<str> = .None
     let out_path: Option<str> = .None
     let platform = "ios"
     let minos: Option<str> = .None
+    let chain_entry_opt: Option<u32> = .None
     let i: u64 = 0
     while i < rest.len() {
         let tok = rest[i]
         if is_flag_pos(i, eoo, tok) {
             if tok == "--manifest" || tok == "--game-dir" || tok == "--max-funcs" || tok == "--aot-max-funcs" {
-                fail make_parse_err(hints, "aot-static-obj $tok is not implemented (run `aot-prewarm` first to compile a PE32+ image to .aot); pass a v5-v9 .aot file")
+                fail make_parse_err(hints, "$label $tok is not implemented (run `aot-prewarm` first to compile a PE32+ image to .aot); pass a v5-v9 .aot file")
             } else if take_opt_val(rest, mut i, "--out", "<path>", hints)? is .Some(v) {
                 set_once_opt(mut out_path, "--out", move v, hints)?
             } else if take_opt_val(rest, mut i, "-o", "<path>", hints)? is .Some(v) {
@@ -1309,20 +1323,31 @@ priv fn parse_aot_static_obj(rest: [str], eoo: Option<u64>, hints: ScanHints) ->
                 platform = move v
             } else if take_opt_val(rest, mut i, "--minos", "<ver>", hints)? is .Some(v) {
                 set_once_opt(mut minos, "--minos", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--chain-entry-offset", "<n>", hints)? is .Some(v) {
+                if chain_entry_opt.is_some() {
+                    fail make_parse_err(hints, "duplicate --chain-entry-offset option")
+                }
+                chain_entry_opt = .Some(parse_u32_flag(v, "--chain-entry-offset", hints)?)
             } else {
-                fail make_parse_err(hints, "unknown flag '$tok' for aot-static-obj")
+                fail make_parse_err(hints, "unknown flag '$tok' for $label")
             }
         } else if input.is_none() {
             input = .Some(tok.clone())
+        } else if allow_positional_out && out_path.is_none() {
+            set_once_opt(mut out_path, "--out", tok.clone(), hints)?
         } else {
-            fail make_parse_err(hints, "unexpected argument '$tok' for aot-static-obj")
+            fail make_parse_err(hints, "unexpected argument '$tok' for $label")
         }
         i += 1
     }
     let .Some(inp) = input else {
-        fail make_parse_err(hints, "usage: port-factory aot-static-obj <file.aot> [--out <file.aot.o>] [--platform ios|ios-sim|macos] [--minos <ver>]")
+        if allow_positional_out {
+            fail make_parse_err(hints, "usage: port-factory aot-to-o <in.aot> [<out.o>] [--platform ios|ios-sim|macos] [--minos <ver>] [--chain-entry-offset <n>]")
+        }
+        fail make_parse_err(hints, "usage: port-factory aot-static-obj <file.aot> [--out <file.aot.o>] [--platform ios|ios-sim|macos] [--minos <ver>] [--chain-entry-offset <n>]")
     }
-    .AotStaticObj { input: move inp, out_path, platform, minos }
+    let chain_entry_offset = chain_entry_opt ?? factory_bundle.DEFAULT_CHAIN_ENTRY_OFFSET
+    .AotStaticObj { input: move inp, out_path, platform, minos, chain_entry_offset }
 }
 
 priv fn take_sign_identity(rest: [str], mut i: u64, flag: str, hints: ScanHints) -> Option<str> fails { ParseError } {
@@ -2317,6 +2342,7 @@ priv fn parse_aot_prewarm(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Co
     let max_blocks: Option<u64> = .None
     let max_depth: Option<u32> = .None
     let module_name: Option<str> = .None
+    let mapped_base: Option<u64> = .None
     let no_schedule = false
     let i: u64 = 0
     while i < rest.len() {
@@ -2348,6 +2374,15 @@ priv fn parse_aot_prewarm(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Co
                 max_depth = .Some(parse_u32_flag(v, "--max-depth", hints)?)
             } else if take_opt_val(rest, mut i, "--name", "<name>", hints)? is .Some(v) {
                 set_once_opt(mut module_name, "--name", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--mapped-base", "<hex>", hints)? is .Some(v) {
+                if mapped_base.is_some() {
+                    fail make_parse_err(hints, "duplicate --mapped-base option")
+                }
+                let parsed_base = parse_u64_hex_or_dec(v, "--mapped-base", hints)?
+                if parsed_base == 0u64 {
+                    fail make_parse_err(hints, "--mapped-base must be non-zero")
+                }
+                mapped_base = .Some(parsed_base)
             } else {
                 fail make_parse_err(hints, "unknown flag '$tok' for aot-prewarm")
             }
@@ -2373,6 +2408,7 @@ priv fn parse_aot_prewarm(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Co
             max_blocks
             max_depth
             module_name
+            mapped_base
             no_schedule
         }
     }

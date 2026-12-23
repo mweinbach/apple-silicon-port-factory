@@ -690,6 +690,46 @@ priv fn cmd_isa_coverage(
 //              [--max-residuals N] [--strict] [--tsv] [--json]
 // ---------------------------------------------------------------------------
 
+/// Header-only nofollow peek of an arbitrary `.aot` file (at most
+/// `x86_aot_cache.PEEK_HEADER_BYTES` = 512 bytes), mirroring `AotStore.peek`
+/// for directory scans where the full `AotKey` is not yet known.
+priv fn peek_aot_header_nofollow(path: str) -> Option<aot_format.HeaderPeek> needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.lstat(path) else { return .None }
+    if st.kind != .File {
+        return .None
+    }
+    let opened: Result<std.os.Fd, std.sys.IoError> = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    }
+    let fd = match move opened {
+        .Ok(f) => move f
+        .Err(_) => return .None
+    }
+    let read_res: Result<Vec<u8>, std.sys.IoError> = try {
+        let fst = std.sys.Fs.stat_fd(fd)?
+        if fst.kind != .File {
+            fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+        }
+        let want = std.num.min(fst.len, x86_aot_cache.PEEK_HEADER_BYTES)
+        let buf = std.bytes.Bytes.with_capacity(want)
+        let off: u64 = 0u64
+        while off < want {
+            let n = std.sys.Fs.read_at(fd, off, want - off, mut buf)?
+            if n == 0u64 {
+                break
+            }
+            off += n
+        }
+        std.bytes.Bytes.into_vec(move buf)
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let .Ok(prefix) = move read_res else { return .None }
+    match (try aot_format.peek_header(prefix.view_of())) {
+        .Ok(hdr) => .Some(move hdr)
+        .Err(_) => .None
+    }
+}
+
 priv fn find_aot_for_pe_in_dir(aot_dir: str, pe_name: str) -> Option<str> needs { std.sys.Fs } {
     let .Ok(entries) = try std.sys.Fs.list(aot_dir) else { return .None }
     let names: Vec<str> = []
@@ -701,11 +741,9 @@ priv fn find_aot_for_pe_in_dir(aot_dir: str, pe_name: str) -> Option<str> needs 
     names.sort()
     for n in names {
         let full = std.path.join(aot_dir, n)
-        if (try factory_doctor.read_bytes_file(full)) is .Ok(bytes) {
-            if (try aot_format.peek_header(bytes.view_of())) is .Ok(hdr) {
-                if std.text.eq_ignore_ascii_case(hdr.name, pe_name) {
-                    return .Some(move full)
-                }
+        if peek_aot_header_nofollow(full) is .Some(hdr) {
+            if std.text.eq_ignore_ascii_case(hdr.name, pe_name) {
+                return .Some(move full)
             }
         }
     }

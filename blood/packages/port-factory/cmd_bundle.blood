@@ -193,7 +193,9 @@ priv fn cmd_macho_inspect(
 
 // ---------------------------------------------------------------------------
 // aot-static-obj <FILE.aot> [--out <FILE.aot.o>] [--platform ios|ios-sim|macos]
-//                [--minos <VER>] [--json]
+//                [--minos <VER>] [--chain-entry-offset <N>] [--json]
+// aot-to-o <IN.aot> [<OUT.o>] [--platform ...] [--minos <VER>]
+//          [--chain-entry-offset <N>] [--json]
 // ---------------------------------------------------------------------------
 
 priv fn default_aot_obj_out(input: str) -> str {
@@ -210,6 +212,7 @@ priv fn cmd_aot_static_obj(
     out_path: Option<str>,
     platform_raw: str,
     minos_raw: Option<str>,
+    chain_entry_offset: u32,
 ) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
     if !port_manifest.is_regular_file(input) {
         fail usage_error("aot-static-obj: input file not found: $input")
@@ -230,7 +233,12 @@ priv fn cmd_aot_static_obj(
         fail usage_error("aot-static-obj: '$input' is not a v5-v9 .aot cache file (run `aot-prewarm` first to compile a PE32+ image to .aot)")
     }
 
-    let emit_opts = factory_bundle.StaticAotEmitOptions { platform, minos }
+    let emit_opts = factory_bundle.StaticAotEmitOptions {
+        platform
+        minos
+        codegen_hash_hi: 0u64
+        chain_entry_offset
+    }
     let (obj_bytes, rep) = try {
         factory_bundle.emit_static_aot_object_from_aot_bytes(bytes.view_of(), emit_opts)?
     } catch {
@@ -244,13 +252,17 @@ priv fn cmd_aot_static_obj(
         e => fail runtime_error("writing $dest: ${e.message()}")
     }
 
+    let desc_ver = factory_bundle.STATIC_AOT_DESC_VERSION
     if opts.json {
-        let o = factory_json.JsonObj.with_capacity(14)
+        let o = factory_json.JsonObj.with_capacity(17)
         o.str("input", input)
         o.str("output", dest)
         o.str("module_name", rep.module_name)
         o.str("symbol_id", rep.symbol_id)
         o.str("platform", rep.platform.as_str())
+        o.u64("desc_version", desc_ver.to_u64())
+        o.u64("desc_bytes", factory_bundle.STATIC_AOT_DESC_BYTES)
+        o.u64("chain_entry_offset", chain_entry_offset.to_u64())
         o.str("image_base", factory_json.fmt_hex_prefixed(rep.image_base, 16))
         o.u64("image_size", rep.image_size)
         o.u64("total_blocks", rep.total_blocks)
@@ -264,8 +276,8 @@ priv fn cmd_aot_static_obj(
     }
 
     let b = std.text.Builder.new()
-    b.push_line("Emitted ARM64 static AOT Mach-O object -> $dest")
-    b.push_line("  Module   : ${rep.module_name} (symbol=${rep.symbol_id}, platform=${rep.platform.as_str()})")
+    b.push_line("Emitted ARM64 static AOT Mach-O object (desc v$desc_ver) -> $dest")
+    b.push_line("  Module   : ${rep.module_name} (symbol=${rep.symbol_id}, platform=${rep.platform.as_str()}, chain_entry_offset=$chain_entry_offset)")
     b.push_line("  Blocks   : ${rep.emitted_blocks}/${rep.total_blocks} emitted (skipped_reloc=${rep.skipped_reloc_blocks}, direct=${rep.linked_direct}, cond=${rep.linked_cond})")
     b.push_line("  Size     : text=${rep.text_bytes} B, object=${rep.object_bytes} B, got=${rep.got_count}")
     CliOutput.ok_text(b.finish())

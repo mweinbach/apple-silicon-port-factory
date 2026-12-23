@@ -49,7 +49,8 @@ priv fn write_output_file_nofollow(dest: str, bytes: [u8]) needs { std.sys.Fs } 
 
 // ---------------------------------------------------------------------------
 // aot-prewarm <PE_FILE> [--out FILE.aot | --aot-dir DIR | --dry-run]
-//             [--max-blocks N] [--max-depth N] [--name NAME] [--no-schedule] [--json]
+//             [--max-blocks N] [--max-depth N] [--name NAME]
+//             [--mapped-base HEX] [--no-schedule] [--json]
 // ---------------------------------------------------------------------------
 
 @derive(Eq, Show)
@@ -61,6 +62,7 @@ priv struct AotPrewarmArgs {
     max_blocks: Option<u64>
     max_depth: Option<u32>
     module_name: Option<str>
+    mapped_base: Option<u64>
     no_schedule: bool
 }
 
@@ -81,8 +83,14 @@ priv fn cmd_aot_prewarm(
         e => fail runtime_error("reading ${a.pe_path}: ${e.message()}")
     }
 
-    let mod_name = a.module_name.clone() ?? base_file_name(a.pe_path)
+    let raw_name = a.module_name.clone() ?? base_file_name(a.pe_path)
+    let mod_name = x86_aot_cache.normalize_module_name(raw_name)
     let pre_opts = x86_aot_cache.PrewarmOptions.default()
+    pre_opts.jit = x86_aot_cache.runner_aot_jit_opts()
+    pre_opts.max_host_code_bytes = std.num.min(
+        x86_aot_cache.DEFAULT_MAX_AOT_CODE_BYTES,
+        aot_format.MAX_CODE,
+    )
     if a.max_blocks is .Some(mb) { pre_opts.max_blocks = mb }
     if a.max_depth is .Some(md) { pre_opts.max_closure_depth = md }
     if a.no_schedule { pre_opts.schedule_layout = false }
@@ -93,7 +101,7 @@ priv fn cmd_aot_prewarm(
             mod_name,
             pe_bytes.view_of(),
             .File,
-            .None,
+            a.mapped_base,
             no_roots,
             pre_opts,
         )?
@@ -106,14 +114,24 @@ priv fn cmd_aot_prewarm(
     if !a.dry_run {
         match a.out_path {
             .Some(dest) => {
+                if res.bytes.len() > x86_aot_cache.DEFAULT_MAX_AOT_BYTES {
+                    fail runtime_error(
+                        "aot-prewarm: encoded .aot size ${res.bytes.len()} exceeds limit ${x86_aot_cache.DEFAULT_MAX_AOT_BYTES}",
+                    )
+                }
                 write_output_file_nofollow(dest, res.bytes.view_of())?
                 output_path = .Some(dest.clone())
                 written = true
             }
             .None => {
-                let store = match a.aot_dir {
-                    .Some(dir) => try { x86_aot_cache.AotStore.new(dir)? } catch { e => fail map_aot_cache(e) }
-                    .None => try { x86_aot_cache.AotStore.from_env()? } catch { e => fail map_aot_cache(e) }
+                let store_dir = match a.aot_dir {
+                    .Some(dir) => dir.clone()
+                    .None => try { x86_aot_cache.resolve_cache_dir()? } catch { e => fail map_aot_cache(e) }
+                }
+                let store = try {
+                    x86_aot_cache.AotStore.with_limit(store_dir, x86_aot_cache.DEFAULT_MAX_AOT_BYTES)?
+                } catch {
+                    e => fail map_aot_cache(e)
                 }
                 let saved = try { store.save_prewarmed(res)? } catch { e => fail map_aot_cache(e) }
                 output_path = .Some(move saved)
@@ -124,11 +142,13 @@ priv fn cmd_aot_prewarm(
 
     let st = res.stats
     let key_id = x86_aot_cache.key_id_hex(res.key)
+    let base_hex = factory_json.fmt_hex_prefixed(res.key.image_base, 16)
     if opts.json {
-        let o = factory_json.JsonObj.with_capacity(24)
+        let o = factory_json.JsonObj.with_capacity(29)
         o.str("pe_path", a.pe_path)
         o.str("module_name", res.name)
         o.str("key_id", key_id)
+        o.str("image_base", base_hex)
         o.u64("format_version", x86_aot_cache.EMITTED_VERSION.to_u64())
         o.bool("written", written)
         o.opt_str("output_path", output_path)
@@ -158,7 +178,7 @@ priv fn cmd_aot_prewarm(
     }
 
     let b = std.text.Builder.with_capacity(512)
-    b.push_line("=== AOT Prewarm: ${res.name} (key=$key_id, v${x86_aot_cache.EMITTED_VERSION}) ===")
+    b.push_line("=== AOT Prewarm: ${res.name} (key=$key_id, base=$base_hex, v${x86_aot_cache.EMITTED_VERSION}) ===")
     match output_path {
         .Some(p) => b.push_line("  Output              : $p (${res.bytes.len()} bytes)")
         .None => b.push_line("  Output              : (dry-run; ${res.bytes.len()} bytes encoded, not written)")
