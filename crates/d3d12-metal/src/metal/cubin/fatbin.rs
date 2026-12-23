@@ -149,6 +149,57 @@ fn looks_like_ptx(bytes: &[u8]) -> bool {
     probe.windows(8).any(|w| w == b".version")
 }
 
+/// Compression breakdown for PTX entries inside a CUDA fatbin.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FatbinCompressionCounts {
+    pub uncompressed: usize,
+    pub lz4: usize,
+    pub zstd: usize,
+}
+
+/// Count compression kinds used by PTX entries inside a single fatbin v1 slice
+/// without decompressing payloads.
+pub fn count_ptx_compressions(blob: &[u8]) -> FatbinCompressionCounts {
+    let mut counts = FatbinCompressionCounts::default();
+    if blob.len() < 16 || rd_u32(blob, 0) != Some(FATBIN_MAGIC) {
+        return counts;
+    }
+    let ver = rd_u16(blob, 4).unwrap_or(0);
+    let hsz = rd_u16(blob, 6).unwrap_or(0) as usize;
+    let body_sz = rd_u64(blob, 8).unwrap_or(0) as usize;
+    if ver != 1 || hsz < 16 || hsz.saturating_add(body_sz) > blob.len() {
+        return counts;
+    }
+    let mut cur = hsz;
+    let end = hsz + body_sz;
+    while cur + 16 <= end {
+        let kind = rd_u16(blob, cur).unwrap();
+        let ehsz = rd_u32(blob, cur + 4).unwrap() as usize;
+        let psz = rd_u64(blob, cur + 8).unwrap() as usize;
+        if ehsz < 16 || cur.saturating_add(ehsz).saturating_add(psz) > end {
+            break;
+        }
+        if kind == FATBIN_KIND_PTX {
+            let csz = if ehsz >= 20 { rd_u32(blob, cur + 16).unwrap() as usize } else { psz };
+            let flags = if ehsz >= 24 { rd_u32(blob, cur + 20).unwrap() } else { 0 };
+            let decsz = if ehsz >= 64 { rd_u32(blob, cur + 56).unwrap() as usize } else { 0 };
+            if (flags & (FATBIN_FLAG_COMPRESSED | FATBIN_FLAG_COMPRESSED_2)) != 0 && decsz > 0 {
+                let pay = &blob[cur + ehsz..cur + ehsz + psz];
+                let slice = if csz > 0 && csz <= pay.len() { &pay[..csz] } else { pay };
+                if slice.starts_with(&ZSTD_FRAME_MAGIC) {
+                    counts.zstd += 1;
+                } else {
+                    counts.lz4 += 1;
+                }
+            } else {
+                counts.uncompressed += 1;
+            }
+        }
+        cur += ehsz + psz;
+    }
+    counts
+}
+
 /// Extract all PTX entries from a CUDA fatbin (or a standalone PTX text blob).
 pub fn extract_ptx_entries(blob: &[u8]) -> Result<Vec<PtxEntry>, String> {
     if blob.is_empty() {

@@ -383,6 +383,36 @@ cargo runner -- --pe /path/to/Game.exe --no-run --ops-report --json
 
 ---
 
+## 5b. Graphics, Shader, PSO, Cubin & Frame Hazard Auditing
+
+Alongside the CPU toolkit above, `port-factory`, `d3d12-metal`, and `d3d12-replay` expose
+game-agnostic scanners for D3D12-to-Metal 4 hazards (concurrent compute-encoder races,
+special-float raster outputs, PSO/static-linking mismatches, and PTX/cubin regressions):
+
+```sh
+# Unified auto-detecting scan (game dirs, shaders, manifests, DLLs/cubins, PNGs, boot reports)
+cargo opsdb -- graphics-audit /path/to/GameDir /path/to/ShaderCache/manifests/<id> --deep --json
+
+# Individual offline scanners (all support --json and --fail-on error|warn)
+cargo opsdb -- shader-audit /path/to/ShaderCache/manifests/<id> --deep [--profile strict|compat|both] [--compile-msl] [--embedded]
+cargo opsdb -- pso-audit /path/to/pso_manifest --verify-blobs [--check-native]
+cargo opsdb -- cubin-audit /path/to/GameDir [--no-compile] [--nax auto|0|1|both]
+cargo opsdb -- frame-audit /path/to/captures/ [--ref /path/to/baseline/] [--tile 64]
+
+# Single-frame live compute barrier/resource hazard audit (zero overhead when off)
+PORT_DIAG_HAZARD_AUDIT=120 PORT_DIAG_HAZARD_AUDIT_LOG=out/hazard.log \
+  cargo runner -- --manifest games/<id>/game.toml --game-dir /path/to/Game --report-json out/report.json
+
+# Offline D3D12 binary call-trace barrier/view/resource/PSO audit
+cargo run -p d3d12-replay -- out/d3d12.trace --audit-barriers [--json]
+```
+
+- `port-runner --report-json` also records deduplicated `shaders.pso_failure_samples`
+  (plus `pso_create_failures`) whenever D3D12 PSO or DXR state-object creation fails,
+  and embeds `hazard_audit` when a `PORT_DIAG_HAZARD_AUDIT` frame completes.
+
+---
+
 ## 6. Source Files
 
 | Tool | Source |
@@ -390,6 +420,9 @@ cargo runner -- --pe /path/to/Game.exe --no-run --ops-report --json
 | Shared JSON output schema & exit-code table | `crates/port-factory/src/json_output.rs` |
 | Bounded run limits & present hook seam | `crates/port-loader/src/run_limits.rs` |
 | Static hazard auditor & CLI integration | `crates/port-factory/src/diag_toolkit.rs`, `crates/port-factory/src/bin/port-factory.rs` |
+| Graphics/shader/PSO/cubin/frame hazard scanners | `crates/port-factory/src/gpu_audit/`, `crates/port-factory/src/bin/port_factory/gpu_audit.rs` |
+| Live single-frame barrier auditor & PSO failure telemetry | `crates/d3d12-metal/src/metal/hazard_audit.rs` |
+| Offline trace barrier/resource auditor | `crates/d3d12-replay/src/audit.rs` |
 | Headless boot-triage runner & blocker classifier | `crates/port-factory/src/boot_triage.rs`, `crates/port-factory/src/bin/port_factory/diag.rs` |
 | Offline 4-tier PE/DLL verifier (`x86-verify`) | `crates/x86-runtime/src/emu/verify.rs`, `crates/x86-runtime/src/bin/x86-verify.rs` |
 | Live `NaN`-birth / watchpoint / host tracer | `crates/x86-runtime/src/diag.rs` |

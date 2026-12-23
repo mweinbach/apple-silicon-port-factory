@@ -16,6 +16,7 @@
 
 #![cfg(target_os = "macos")]
 
+pub mod audit;
 pub mod bench;
 pub mod dispatch;
 pub mod golden;

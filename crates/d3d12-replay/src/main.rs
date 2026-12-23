@@ -71,6 +71,7 @@ dispatch snapshots:
 modes (default: --stats):
   --stats               per-op counts, frames, draws, object churn
   --dump                one line per record
+  --audit-barriers      offline barrier, view, resource, and PSO hazard audit (supports --json)
   --shaders             build every root signature, convert every shader stage (fills the
                         shader cache), translate PSO state; report failures and unsupported
                         features
@@ -96,11 +97,11 @@ fn run() -> anyhow::Result<()> {
     use std::path::PathBuf;
 
     use anyhow::{bail, Context};
-    use d3d12_replay::{bench, golden, mapped, metal_backend, replay, shaders, stats, synthetic};
+    use d3d12_replay::{audit, bench, golden, mapped, metal_backend, replay, shaders, stats, synthetic};
 
     let mut path = None;
-    let (mut do_stats, mut do_dump, mut do_shaders, mut do_replay, mut do_bench) =
-        (false, false, false, false, false);
+    let (mut do_stats, mut do_dump, mut do_audit, mut do_json, mut do_shaders, mut do_replay, mut do_bench) =
+        (false, false, false, false, false, false, false);
     let mut backend_name: Option<String> = None;
     let mut golden_path: Option<PathBuf> = None;
     let mut write_golden_path: Option<PathBuf> = None;
@@ -187,6 +188,8 @@ fn run() -> anyhow::Result<()> {
         match a.as_str() {
             "--stats" => do_stats = true,
             "--dump" => do_dump = true,
+            "--audit-barriers" => do_audit = true,
+            "--json" => do_json = true,
             "--shaders" => do_shaders = true,
             "--replay" => do_replay = true,
             "--bench" => do_bench = true,
@@ -249,7 +252,7 @@ fn run() -> anyhow::Result<()> {
     if wants_golden && !(do_bench || do_replay) {
         do_replay = true;
     }
-    if !(do_dump || do_shaders || do_replay || do_bench) {
+    if !(do_dump || do_audit || do_shaders || do_replay || do_bench) {
         do_stats = true;
     }
     if (do_bench || wants_golden) && backend_kind != "metal" {
@@ -267,6 +270,14 @@ fn run() -> anyhow::Result<()> {
     }
     if do_stats {
         print!("{}", stats::stats(&data, until)?);
+    }
+    if do_audit {
+        let rep = audit::audit(&data, until)?;
+        if do_json {
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+        } else {
+            print!("{rep}");
+        }
     }
 
     let mut captured_backend: Option<metal_backend::MetalBackend> = None;

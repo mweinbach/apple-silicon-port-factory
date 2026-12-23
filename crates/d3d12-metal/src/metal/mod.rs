@@ -15,6 +15,7 @@ pub mod fence;
 pub mod framegen;
 pub use metal_core::gpucapture;
 pub mod gpunan;
+pub mod hazard_audit;
 pub mod heap;
 pub mod indirect;
 pub mod indirect_icb;

@@ -588,6 +588,9 @@ impl CommandList {
                     );
                 }
                 e.endEncoding();
+                if crate::metal::hazard_audit::is_capturing() {
+                    crate::metal::hazard_audit::on_compute_encoder_close(self as *const Self as usize);
+                }
                 if let Some(i) = boundary_end {
                     self.pt_stamp_boundary(i);
                 }
@@ -1377,6 +1380,13 @@ impl CommandList {
                     st,
                     MTL4VisibilityOptions::Device,
                 );
+                if crate::metal::hazard_audit::is_capturing() {
+                    crate::metal::hazard_audit::on_compute_encoder_barrier(
+                        self as *const Self as usize,
+                        st,
+                        st,
+                    );
+                }
                 stats::inc(&stats::c::enc_barrier);
                 self.ib_reset_tight();
             } else if !self.ib.ib_obl_tight.is_empty()
@@ -1769,6 +1779,13 @@ impl CommandList {
                         before_enc,
                         MTL4VisibilityOptions::Device,
                     );
+                    if crate::metal::hazard_audit::is_capturing() {
+                        crate::metal::hazard_audit::on_compute_encoder_barrier(
+                            self as *const Self as usize,
+                            need_after,
+                            before_enc,
+                        );
+                    }
                     stats::inc(&stats::c::enc_barrier);
                     if need_after != COMPUTE_STAGES || before_enc != COMPUTE_STAGES {
                         stats::inc(&stats::c::ib_masked);
@@ -1808,6 +1825,9 @@ impl CommandList {
         self.bar.opening_compute_stage = prev_opening;
         e.setArgumentTable(Some(&self.table));
         self.enc = Encoder::Compute(e.clone());
+        if crate::metal::hazard_audit::is_capturing() {
+            crate::metal::hazard_audit::on_compute_encoder_open(self as *const Self as usize);
+        }
         self.bar.cs_mid_v3_items.clear();
         self.bar.cs_mid_v3_poisoned = if self.render_split_sync_active() {
             if self.opts.opt_cs_mid_qb_unpoison_v4 {
@@ -2066,6 +2086,13 @@ impl CommandList {
                     st,
                     MTL4VisibilityOptions::Device,
                 );
+                if crate::metal::hazard_audit::is_capturing() {
+                    crate::metal::hazard_audit::on_compute_encoder_barrier(
+                        self as *const Self as usize,
+                        st,
+                        st,
+                    );
+                }
                 stats::inc(&stats::c::enc_barrier);
                 self.ib.ib_obl.clear();
                 self.ib.ib_obl_all = false;
@@ -2084,6 +2111,9 @@ impl CommandList {
         self.begin_barrier(ProtocolObject::from_ref(&*e), &[], false, 0);
         e.setArgumentTable(Some(&self.table));
         self.enc = Encoder::Compute(e.clone());
+        if crate::metal::hazard_audit::is_capturing() {
+            crate::metal::hazard_audit::on_compute_encoder_open(self as *const Self as usize);
+        }
         self.bar.cs_mid_v3_items.clear();
         self.bar.cs_mid_v3_poisoned = if self.render_split_sync_active() {
             if self.opts.opt_cs_mid_qb_unpoison_v4 {

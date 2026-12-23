@@ -542,6 +542,9 @@ impl CommandList {
         if self.open {
             return Err("command list is already open".into());
         }
+        if super::hazard_audit::is_capturing() {
+            super::hazard_audit::on_cmdlist_reset(self as *const Self as usize);
+        }
         let sv = super::device::shader_validation_enabled();
         let primary_alloc_key = Retained::as_ptr(&alloc.a) as usize;
         let mut extra_alloc: Option<Retained<MtlAllocator>> = None;

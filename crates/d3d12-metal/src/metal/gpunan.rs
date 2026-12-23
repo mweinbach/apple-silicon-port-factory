@@ -601,6 +601,7 @@ pub fn encode_scan_resource(
 /// * If armed (or `PORT_DIAG_GPU_NAN == n + 1`), transitions to `CAPTURING` for frame `n + 1`.
 /// * If currently `CAPTURING`, stops capturing, waits for `queue` to finish, and logs the report.
 pub fn on_present(n: u64, queue: &Queue) {
+    super::hazard_audit::on_present(n);
     if let Some(target) = env_target_frame() {
         if n + 1 == target {
             let mut st = state().lock().unwrap();

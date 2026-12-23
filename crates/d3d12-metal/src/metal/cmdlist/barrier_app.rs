@@ -2264,6 +2264,9 @@ impl CommandList {
         {
             self.sanitize_f16_barriers(items);
         }
+        if crate::metal::hazard_audit::is_capturing() && self.open && self.kind != ListType::Copy {
+            crate::metal::hazard_audit::on_barriers(self as *const Self as usize, items);
+        }
         if crate::metal::gpunan::is_capturing() && self.open && self.kind != ListType::Copy {
             let mut scanned_any = false;
             for item in items {

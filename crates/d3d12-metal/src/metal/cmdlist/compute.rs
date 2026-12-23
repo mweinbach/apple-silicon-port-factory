@@ -946,6 +946,18 @@ impl CommandList {
                 op_exact.then_some(scratch_op.as_slice()),
                 exact,
             );
+            if crate::metal::hazard_audit::is_capturing() {
+                crate::metal::hazard_audit::on_compute_dispatch(
+                    self as *const Self as usize,
+                    pso.shader.key as u64,
+                    &pso.shader.function_name,
+                    uav_exact.then_some(scratch_uav.as_slice()),
+                    (full_read_exact || bounded_read_exact).then_some(scratch_read.as_slice()),
+                    pso.access.uav_classes,
+                    pso.access.read_classes,
+                    self.opts.opt_cs_implicit_uav_barrier,
+                );
+            }
             self.ib.ib_scratch_uav = scratch_uav;
             self.ib.ib_scratch_read = scratch_read;
             self.ib.ib_scratch_op = scratch_op;
@@ -953,7 +965,20 @@ impl CommandList {
             self.ib.ib_scratch_read_spans = scratch_read_spans;
             enc.ok_or("compute encoder")?
         } else {
-            self.compute().ok_or("compute encoder")?
+            let enc = self.compute().ok_or("compute encoder")?;
+            if crate::metal::hazard_audit::is_capturing() {
+                crate::metal::hazard_audit::on_compute_dispatch(
+                    self as *const Self as usize,
+                    pso.shader.key as u64,
+                    &pso.shader.function_name,
+                    None,
+                    None,
+                    pso.access.uav_classes,
+                    pso.access.read_classes,
+                    self.opts.opt_cs_implicit_uav_barrier,
+                );
+            }
+            enc
         };
         // Keep the original root, barriers and indirect state intact. Switch both the
         // PSO and slot 2 only after every live guard succeeds. The table address cache

@@ -12,6 +12,18 @@ use crate::types::*;
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 
+fn pso_fail(hr: HRESULT, api: &str, args: std::fmt::Arguments<'_>) -> HRESULT {
+    let msg = format!("{args}");
+    d3d12_metal::metal::hazard_audit::record_pipeline_failure(api, &msg);
+    super::fail(format_args!("{api}{msg}"), hr)
+}
+
+macro_rules! pso_failed {
+    ($hr:expr, $api:expr, $($arg:tt)*) => {
+        pso_fail($hr, $api, format_args!($($arg)*))
+    };
+}
+
 pub struct RootSignature {
     pub rs: Arc<dxil_metal::root_signature::RootSignature>,
 }
@@ -228,7 +240,7 @@ pub unsafe fn create_compute_pipeline(desc: *const ComputePipelineDesc, riid: *c
     let scope = crate::hitch::Scope::enter(crate::hitch::ActKind::PsoCompile, cs.len() as u64);
     let p = match d3d12_metal::metal::pipeline::ComputePipeline::new(rs.rs.clone(), cs, "") {
         Ok(p) => p,
-        Err(e) => return failed!(E_INVALIDARG, "CreateComputePipelineState({} byte CS): {e}", cs.len()),
+        Err(e) => return pso_failed!(E_INVALIDARG, "CreateComputePipelineState", "({} byte CS): {e}", cs.len()),
     };
     let stats_after = d3d12_metal::metal::pipeline::shader_report_stats_if_initialized();
     let compiled = stats_after.tier1_compiles > stats_before.tier1_compiles
@@ -569,7 +581,7 @@ unsafe fn create_graphics_inner(g: GfxParts, what: &str, riid: *const Guid, out:
         let scope = crate::hitch::Scope::enter(crate::hitch::ActKind::PsoCompile, bytes.len() as u64);
         let p = match d3d12_metal::metal::pipeline::ComputePipeline::new(rs.rs.clone(), bytes, "") {
             Ok(p) => p,
-            Err(e) => return failed!(E_INVALIDARG, "{what}({} byte CS): {e}", bytes.len()),
+            Err(e) => return pso_failed!(E_INVALIDARG, what, "({} byte CS): {e}", bytes.len()),
         };
         let stats_after = d3d12_metal::metal::pipeline::shader_report_stats_if_initialized();
         let compiled = stats_after.tier1_compiles > stats_before.tier1_compiles
@@ -614,7 +626,7 @@ unsafe fn create_graphics_inner(g: GfxParts, what: &str, riid: *const Guid, out:
         let scope = crate::hitch::Scope::enter(crate::hitch::ActKind::PsoCompile, ms.len() as u64);
         let p = match d3d12_metal::mesh::MeshPipeline::new(rs.rs.clone(), &desc, "") {
             Ok(p) => p,
-            Err(e) => return failed!(E_INVALIDARG, "{what}(AS {} bytes, MS {} bytes): {e}", desc.amplification.map_or(0, |b| b.len()), ms.len()),
+            Err(e) => return pso_failed!(E_INVALIDARG, what, "(AS {} bytes, MS {} bytes): {e}", desc.amplification.map_or(0, |b| b.len()), ms.len()),
         };
         let stats_after = d3d12_metal::metal::pipeline::shader_report_stats_if_initialized();
         let compiled = stats_after.tier1_compiles > stats_before.tier1_compiles
@@ -666,9 +678,10 @@ unsafe fn create_graphics_inner(g: GfxParts, what: &str, riid: *const Guid, out:
             "",
         ) {
             Ok(p) => (if gs.is_some() { "VS+HS+DS+GS+PS" } else { "VS+HS+DS+PS" }, p),
-            Err(e) => return failed!(
+            Err(e) => return pso_failed!(
                 E_INVALIDARG,
-                "{what}(VS {} bytes, HS {} bytes, DS {} bytes, GS {} bytes, PS {} bytes, RTs {:?}, DSV {}): {e}",
+                what,
+                "(VS {} bytes, HS {} bytes, DS {} bytes, GS {} bytes, PS {} bytes, RTs {:?}, DSV {}): {e}",
                 vs.len(),
                 hs.len(),
                 ds.len(),
@@ -680,11 +693,11 @@ unsafe fn create_graphics_inner(g: GfxParts, what: &str, riid: *const Guid, out:
         },
         (None, None, Some(gs)) => match d3d12_metal::metal::pipeline::GraphicsPipeline::new_with_geometry(rs.rs.clone(), &desc, gs, "") {
             Ok(p) => ("VS+GS+PS", p),
-            Err(e) => return failed!(E_INVALIDARG, "{what}(VS {} bytes, GS {} bytes, PS {} bytes, RTs {:?}, DSV {}): {e}", vs.len(), gs.len(), desc.ps.map_or(0, |b| b.len()), desc.rtv_formats, desc.dsv_format),
+            Err(e) => return pso_failed!(E_INVALIDARG, what, "(VS {} bytes, GS {} bytes, PS {} bytes, RTs {:?}, DSV {}): {e}", vs.len(), gs.len(), desc.ps.map_or(0, |b| b.len()), desc.rtv_formats, desc.dsv_format),
         },
         (None, None, None) => match d3d12_metal::metal::pipeline::GraphicsPipeline::new(rs.rs.clone(), &desc, "") {
             Ok(p) => ("VS+PS", p),
-            Err(e) => return failed!(E_INVALIDARG, "{what}(VS {} bytes, PS {} bytes, RTs {:?}, DSV {}): {e}", vs.len(), desc.ps.map_or(0, |b| b.len()), desc.rtv_formats, desc.dsv_format),
+            Err(e) => return pso_failed!(E_INVALIDARG, what, "(VS {} bytes, PS {} bytes, RTs {:?}, DSV {}): {e}", vs.len(), desc.ps.map_or(0, |b| b.len()), desc.rtv_formats, desc.dsv_format),
         },
         _ => unreachable!(),
     };
@@ -878,14 +891,14 @@ pub unsafe fn create_state_object(
         |p| state_object_from_ptr(p).map(|s| s.clone()),
     ) {
         Ok(d) => d,
-        Err(e) => return failed!(E_INVALIDARG, "CreateStateObject: {e}"),
+        Err(e) => return pso_failed!(E_INVALIDARG, "CreateStateObject", ": {e}"),
     };
     if out.is_null() {
         return S_FALSE;
     }
     let so = match d3d12_metal::rt::pipeline::StateObject::new(parsed) {
         Ok(s) => s,
-        Err(e) => return failed!(E_INVALIDARG, "CreateStateObject: {e}"),
+        Err(e) => return pso_failed!(E_INVALIDARG, "CreateStateObject", ": {e}"),
     };
     let (num_exports, num_hit_groups) = (so.desc.exports.len() as u32, so.desc.hit_groups.len() as u32);
     log::debug!(
@@ -937,14 +950,14 @@ pub unsafe fn add_to_state_object(
         |p| state_object_from_ptr(p).map(|s| s.clone()),
     ) {
         Ok(d) => d,
-        Err(e) => return failed!(E_INVALIDARG, "AddToStateObject: {e}"),
+        Err(e) => return pso_failed!(E_INVALIDARG, "AddToStateObject", ": {e}"),
     };
     if out.is_null() {
         return S_FALSE;
     }
     let so = match d3d12_metal::rt::pipeline::StateObject::new(parsed) {
         Ok(s) => s,
-        Err(e) => return failed!(E_INVALIDARG, "AddToStateObject: {e}"),
+        Err(e) => return pso_failed!(E_INVALIDARG, "AddToStateObject", ": {e}"),
     };
     let (num_exports, num_hit_groups) = (so.desc.exports.len() as u32, so.desc.hit_groups.len() as u32);
     log::debug!(

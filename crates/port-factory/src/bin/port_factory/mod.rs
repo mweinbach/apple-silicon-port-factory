@@ -5,6 +5,7 @@ pub mod bench;
 pub mod bundle;
 pub mod db;
 pub mod diag;
+pub mod gpu_audit;
 pub mod scan;
 pub mod shader;
 pub mod steam;
@@ -174,6 +175,16 @@ pub fn usage() -> ! {
          Diagnostic & Verification Toolkit (Any Windows Game / DLL):\n\
            runtime-audit <PE_FILE_OR_DIR...> [--only SUBSTR] [--json]\n\
                                                 Static audit for MXCSR/FPCR, x87, AVX narrowing, approx-FP, lock-RMW, WaitOnAddress & RWX hazards\n\
+           graphics-audit <TARGET...> [--deep] [--profile strict|compat|both] [--compile-msl] [--verify-blobs] [--no-compile] [--nax auto|0|1|both] [--ref DIR] [--report FILE] [--fail-on LEVEL] [--json]\n\
+                                                Unified graphics hazard scan across game dirs, shaders, PSO manifests, CUDA/DLSS cubins, PNG frames & boot reports\n\
+           shader-audit <FILE_OR_DIR...> [--deep] [--profile strict|compat|both] [--compile-msl] [--embedded] [--jobs N] [--fail-on LEVEL] [--json]\n\
+                                                Scan DXIL/DXBC shaders & records.aw2m manifests for SFI0/wave/UAV/Inf-NaN hazards & native translation gaps\n\
+           pso-audit <MANIFEST_OR_DIR...> [--verify-blobs] [--check-native] [--fail-on LEVEL] [--json]\n\
+                                                Audit records.p2m PSO manifests for blob integrity, DXR hit-stage collisions, blend/format & mesh readiness\n\
+           cubin-audit <FILE_OR_DIR...> [--no-compile] [--nax auto|0|1|both] [--fail-on LEVEL] [--json]\n\
+                                                Sweep DLLs/cubins with CUDA fatbins through PTX-to-MSL & inventory graphics middleware DLL versions\n\
+           frame-audit <PNG_OR_DIR...> [--ref PNG_OR_DIR] [--tile N] [--flicker-thresh F] [--diff-thresh F] [--fail-on LEVEL] [--json]\n\
+                                                Detect flickering tiles, isolated black/NaN tiles, stuck frames & A/B diffs in 8-bit PNG captures\n\
            verify-x86 <PE_FILE_OR_DIR...> [--oracle] [--oracle-sample N] [--rebuild] [--json] [x86-verify flags...]\n\
                                                 Offline 4-tier differential verifier (exit 4 on critical mismatch)\n\
            oracle <SNAP_OR_DIR...> [--max N] [--mxcsr HEX] [--quiet-matches] [--json]\n\

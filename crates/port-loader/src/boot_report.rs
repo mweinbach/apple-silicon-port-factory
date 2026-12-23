@@ -100,6 +100,14 @@ pub fn write_report_with_override(
     let shaders = d3d12_metal::metal::pipeline::shader_report_stats_if_initialized();
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let shaders = d3d12_metal::metal::pipeline::ShaderReportStats::default();
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let pso_fail_snap = d3d12_metal::metal::hazard_audit::pipeline_failure_snapshot();
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let pso_fail_snap = d3d12_metal::metal::hazard_audit::PipelineFailureSnapshot::default();
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let hazard_snap = d3d12_metal::metal::hazard_audit::last_summary();
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let hazard_snap = d3d12_metal::metal::hazard_audit::HazardAuditSummary::default();
 
     let unresolved_imports: Vec<String> = crate::loader::try_get()
         .and_then(|l| l.unresolved.try_lock().ok().map(|u| u.iter().cloned().collect()))
@@ -141,15 +149,45 @@ pub fn write_report_with_override(
             detail: format!("{} Tier-1 shader conversion failure(s)", shaders.tier1_failures),
         });
     }
-    if shaders.pso_failures > 0 {
+    if shaders.pso_failures > 0 || pso_fail_snap.total > 0 {
+        let count = shaders.pso_failures.max(pso_fail_snap.total);
+        let top = pso_fail_snap
+            .samples
+            .first()
+            .map(|(m, c)| format!("; top (x{c}): {m}"))
+            .unwrap_or_default();
         blockers.push(Blocker {
             severity: "error",
             category: "pso_compile_failure".into(),
             symbol: "metal4-pso".into(),
-            count: shaders.pso_failures,
+            count,
             first_frame: 0,
             first_caller: String::new(),
-            detail: format!("{} Metal 4 PSO compile failure(s)", shaders.pso_failures),
+            detail: format!("{count} Metal 4 / D3D12 PSO creation failure(s){top}"),
+        });
+    }
+    if hazard_snap.captured
+        && (hazard_snap.same_enc_uav_uav_exact > 0 || hazard_snap.same_enc_uav_srv_exact > 0)
+    {
+        let count = hazard_snap.same_enc_uav_uav_exact + hazard_snap.same_enc_uav_srv_exact;
+        let top = hazard_snap
+            .top_hazards
+            .first()
+            .map(|h| format!("; top: {h}"))
+            .unwrap_or_default();
+        blockers.push(Blocker {
+            severity: "warning",
+            category: "compute_barrier_hazard".into(),
+            symbol: "hazard_audit".into(),
+            count,
+            first_frame: hazard_snap.frame,
+            first_caller: String::new(),
+            detail: format!(
+                "{} same-encoder UAV->UAV and {} UAV->SRV overlap(s) without barrier on frame #{}{top}",
+                hazard_snap.same_enc_uav_uav_exact,
+                hazard_snap.same_enc_uav_srv_exact,
+                hazard_snap.frame,
+            ),
         });
     }
     for e in &stub_snap.entries {
@@ -357,8 +395,108 @@ pub fn write_report_with_override(
     let _ = writeln!(out, "    \"pso_archive_hits\": {},", shaders.pso_archive_hits);
     let _ = writeln!(out, "    \"pso_compiles\": {},", shaders.pso_compiles);
     let _ = writeln!(out, "    \"pso_failures\": {},", shaders.pso_failures);
-    let _ = writeln!(out, "    \"pso_compile_ms\": {}", shaders.pso_compile_ms);
+    let _ = writeln!(out, "    \"pso_compile_ms\": {},", shaders.pso_compile_ms);
+    let _ = writeln!(out, "    \"pso_create_failures\": {},", pso_fail_snap.total);
+    let _ = writeln!(out, "    \"pso_create_failures_truncated\": {},", pso_fail_snap.truncated);
+    let _ = writeln!(out, "    \"pso_failure_samples\": [");
+    for (idx, (msg, count)) in pso_fail_snap.samples.iter().enumerate() {
+        let comma = if idx + 1 < pso_fail_snap.samples.len() { "," } else { "" };
+        let _ = writeln!(
+            out,
+            "      {{\"message\":{},\"count\":{}}}{comma}",
+            json_quote(msg),
+            count
+        );
+    }
+    let _ = writeln!(out, "    ]");
     let _ = writeln!(out, "  }},");
+
+    // Optional single-frame runtime hazard audit (`PORT_DIAG_HAZARD_AUDIT`)
+    if hazard_snap.captured {
+        let _ = writeln!(out, "  \"hazard_audit\": {{");
+        let _ = writeln!(out, "    \"frame\": {},", hazard_snap.frame);
+        let _ = writeln!(
+            out,
+            "    \"implicit_uav_barrier_enabled\": {},",
+            hazard_snap.implicit_uav_barrier_enabled
+        );
+        let _ = writeln!(out, "    \"dispatches\": {},", hazard_snap.dispatches);
+        let _ = writeln!(out, "    \"compute_encoders\": {},", hazard_snap.compute_encoders);
+        let _ = writeln!(out, "    \"encoder_barriers\": {},", hazard_snap.encoder_barriers);
+        let _ = writeln!(out, "    \"d3d_barrier_items\": {},", hazard_snap.d3d_barrier_items);
+        let _ = writeln!(
+            out,
+            "    \"same_enc_uav_uav_exact\": {},",
+            hazard_snap.same_enc_uav_uav_exact
+        );
+        let _ = writeln!(
+            out,
+            "    \"same_enc_uav_uav_unknown\": {},",
+            hazard_snap.same_enc_uav_uav_unknown
+        );
+        let _ = writeln!(
+            out,
+            "    \"same_enc_uav_srv_exact\": {},",
+            hazard_snap.same_enc_uav_srv_exact
+        );
+        let _ = writeln!(
+            out,
+            "    \"same_enc_srv_uav_exact\": {},",
+            hazard_snap.same_enc_srv_uav_exact
+        );
+        let _ = writeln!(
+            out,
+            "    \"cross_enc_uav_uav_exact\": {},",
+            hazard_snap.cross_enc_uav_uav_exact
+        );
+        let _ = writeln!(
+            out,
+            "    \"cross_enc_uav_srv_exact\": {},",
+            hazard_snap.cross_enc_uav_srv_exact
+        );
+        let _ = writeln!(
+            out,
+            "    \"redundant_transitions\": {},",
+            hazard_snap.redundant_transitions
+        );
+        let _ = writeln!(
+            out,
+            "    \"uav_to_uav_transitions\": {},",
+            hazard_snap.uav_to_uav_transitions
+        );
+        let _ = writeln!(
+            out,
+            "    \"duplicate_batch_barriers\": {},",
+            hazard_snap.duplicate_batch_barriers
+        );
+        let _ = writeln!(
+            out,
+            "    \"global_uav_barriers\": {},",
+            hazard_snap.global_uav_barriers
+        );
+        let _ = writeln!(
+            out,
+            "    \"unmatched_split_begins\": {},",
+            hazard_snap.unmatched_split_begins
+        );
+        let _ = writeln!(
+            out,
+            "    \"unmatched_split_ends\": {},",
+            hazard_snap.unmatched_split_ends
+        );
+        let _ = writeln!(
+            out,
+            "    \"narrow_float_uav_or_rt_transitions\": {},",
+            hazard_snap.narrow_float_uav_or_rt_transitions
+        );
+        let _ = writeln!(out, "    \"top_hazards\": [");
+        for (idx, h) in hazard_snap.top_hazards.iter().enumerate() {
+            let comma = if idx + 1 < hazard_snap.top_hazards.len() { "," } else { "" };
+            let _ = writeln!(out, "      {}{comma}", json_quote(h));
+        }
+        let _ = writeln!(out, "    ]");
+        let _ = writeln!(out, "  }},");
+    }
 
     // Unresolved static imports
     let _ = writeln!(out, "  \"unresolved_imports\": [");

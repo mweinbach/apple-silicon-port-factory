@@ -11,7 +11,7 @@
 mod port_factory;
 
 use ::port_factory::json_output::{exit_codes, JsonEnvelope};
-use port_factory::{bench, bundle, db, diag, scan, shader, steam, usage, usage_err, UsageError};
+use port_factory::{bench, bundle, db, diag, gpu_audit, scan, shader, steam, usage, usage_err, UsageError};
 
 fn canonical_command_name(cmd: &str) -> &str {
     match cmd {
@@ -35,6 +35,7 @@ fn canonical_command_name(cmd: &str) -> &str {
         "dotnet-audit" | "clr-audit" => "dotnet-audit",
         "precompile-shaders" | "shader-precompile" => "precompile-shaders",
         "runtime-audit" | "mxcsr-audit" | "hazard-audit" => "runtime-audit",
+        "graphics-audit" | "dx12-audit" => "graphics-audit",
         "audit-game" | "game-audit" => "audit-game",
         "verify-x86" | "x86-verify" => "verify-x86",
         "oracle" | "x86-oracle" => "oracle",
@@ -146,6 +147,11 @@ fn main() {
         "anticheat-audit" => scan::cmd_anticheat_audit(rest),
         "doctor" => db::cmd_doctor(rest),
         "runtime-audit" | "mxcsr-audit" | "hazard-audit" => diag::cmd_runtime_audit(rest),
+        "graphics-audit" | "dx12-audit" => gpu_audit::cmd_graphics_audit(rest),
+        "shader-audit" => gpu_audit::cmd_shader_audit(rest),
+        "pso-audit" => gpu_audit::cmd_pso_audit(rest),
+        "cubin-audit" => gpu_audit::cmd_cubin_audit(rest),
+        "frame-audit" => gpu_audit::cmd_frame_audit(rest),
         "verify-x86" | "x86-verify" => diag::cmd_verify_x86(rest),
         "oracle" | "x86-oracle" => diag::cmd_oracle(rest),
         "bisect-runtime" | "bisect" => diag::cmd_bisect_runtime(rest),

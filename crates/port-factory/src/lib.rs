@@ -36,6 +36,7 @@ pub mod doctor;
 pub mod dotnet;
 pub mod frame_report;
 pub mod game_profiles;
+pub mod gpu_audit;
 pub mod gpu_shaders;
 pub mod ios_bundle;
 mod static_aot;

@@ -835,30 +835,87 @@ pub(crate) fn encode_launch(
     Ok(())
 }
 
+/// Options controlling [`audit_dll_with_options`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CubinAuditOptions {
+    /// Compile each translated MSL kernel into a Metal library and compute PSO.
+    pub compile: bool,
+    /// Override NAX `matmul2d` emission (`None` uses [`nax_mma_enabled`]).
+    pub nax: Option<bool>,
+    /// Override FP8 NAX emission (`None` uses host neural-accelerator capability when `nax` is active).
+    pub fp8_nax: Option<bool>,
+}
+
 /// Summary of scanning and optionally compiling every fatbin inside a PE image.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DllAuditReport {
     pub fatbins: usize,
     pub entries_total: usize,
     pub translated_ok: usize,
     pub compiled_ok: usize,
+    pub nax_mma_entries: usize,
+    pub use_nax_mma: bool,
+    pub archs: std::collections::BTreeMap<u32, usize>,
+    pub compressions: std::collections::BTreeMap<String, usize>,
+    pub ptx_versions: std::collections::BTreeMap<String, usize>,
     pub failures: Vec<String>,
+}
+
+fn parse_ptx_version(ptx: &str) -> Option<String> {
+    for line in ptx.lines().take(64) {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix(".version") {
+            let ver = rest.split_whitespace().next()?;
+            if !ver.is_empty() {
+                return Some(ver.trim_end_matches(';').to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Inspect (and optionally compile with Metal) every fatbin PTX entry in `dll_path`.
 pub fn audit_dll(dll_path: &Path, compile: bool) -> Result<DllAuditReport, String> {
+    audit_dll_with_options(
+        dll_path,
+        &CubinAuditOptions {
+            compile,
+            nax: None,
+            fp8_nax: None,
+        },
+    )
+}
+
+/// Inspect (and optionally compile with Metal) every fatbin PTX entry in `dll_path`
+/// with explicit NAX/compile options.
+pub fn audit_dll_with_options(
+    dll_path: &Path,
+    opts: &CubinAuditOptions,
+) -> Result<DllAuditReport, String> {
     let bytes = std::fs::read(dll_path)
         .map_err(|e| format!("read {}: {e}", dll_path.display()))?;
     let fbs = fatbin::scan_all_fatbins(&bytes);
+    let use_nax_mma = opts.nax.unwrap_or_else(nax_mma_enabled);
+    let use_fp8_nax = opts.fp8_nax.unwrap_or_else(|| {
+        use_nax_mma && super::device().is_some_and(|d| d.has_neural_accelerators())
+    });
     let mut rep = DllAuditReport {
         fatbins: fbs.len(),
-        entries_total: 0,
-        translated_ok: 0,
-        compiled_ok: 0,
-        failures: Vec::new(),
+        use_nax_mma,
+        ..Default::default()
     };
     let mut to_compile: Vec<(String, String, String, [u32; 3])> = Vec::new();
     for (idx, (off, slice)) in fbs.iter().enumerate() {
+        let cc = fatbin::count_ptx_compressions(slice);
+        if cc.uncompressed > 0 {
+            *rep.compressions.entry("uncompressed".into()).or_insert(0) += cc.uncompressed;
+        }
+        if cc.lz4 > 0 {
+            *rep.compressions.entry("lz4".into()).or_insert(0) += cc.lz4;
+        }
+        if cc.zstd > 0 {
+            *rep.compressions.entry("zstd".into()).or_insert(0) += cc.zstd;
+        }
         let ptx_entries = match fatbin::extract_ptx_entries(slice) {
             Ok(v) => v,
             Err(e) => {
@@ -867,6 +924,10 @@ pub fn audit_dll(dll_path: &Path, compile: bool) -> Result<DllAuditReport, Strin
             }
         };
         for pe in &ptx_entries {
+            *rep.archs.entry(pe.arch).or_insert(0) += 1;
+            if let Some(ver) = parse_ptx_version(&pe.ptx) {
+                *rep.ptx_versions.entry(ver).or_insert(0) += 1;
+            }
             let siblings: Vec<&str> = if ptx_entries.len() > 1 {
                 ptx_entries
                     .iter()
@@ -877,15 +938,13 @@ pub fn audit_dll(dll_path: &Path, compile: bool) -> Result<DllAuditReport, Strin
                 Vec::new()
             };
             let names = ptx::list_entries(&pe.ptx);
-            let use_nax_mma = nax_mma_enabled();
             for nm in names {
                 rep.entries_total += 1;
                 let mut topts = ptx::TranslateOpts {
                     force_device_shared: false,
                     extra_func_ptx: &siblings,
                     use_nax_mma,
-                    use_fp8_nax: use_nax_mma
-                        && super::device().is_some_and(|d| d.has_neural_accelerators()),
+                    use_fp8_nax: use_nax_mma && use_fp8_nax,
                     block_warps: 1,
                 };
                 match ptx::translate_entry_with_opts(&pe.ptx, Some(&nm), &topts).and_then(|tk| {
@@ -904,6 +963,9 @@ pub fn audit_dll(dll_path: &Path, compile: bool) -> Result<DllAuditReport, Strin
                 }) {
                     Ok((tk, block)) => {
                         rep.translated_ok += 1;
+                        if tk.uses_nax_mma {
+                            rep.nax_mma_entries += 1;
+                        }
                         if let Some(dir) = dump_dir() {
                             let _ = std::fs::create_dir_all(&dir);
                             let s_dev = if tk.uses_device_shared { "_devsmem" } else { "" };
@@ -911,7 +973,7 @@ pub fn audit_dll(dll_path: &Path, compile: bool) -> Result<DllAuditReport, Strin
                             let fname = format!("fb{idx}_sm{}_{}{s_dev}{s_nax}.metal", pe.arch, tk.entry_name);
                             let _ = std::fs::write(dir.join(fname), &tk.msl);
                         }
-                        if compile {
+                        if opts.compile {
                             let label = format!("fb[{idx}]@{off:#x}:sm_{}:{nm}", pe.arch);
                             to_compile.push((label, tk.msl, tk.msl_name, block));
                         }
@@ -924,7 +986,7 @@ pub fn audit_dll(dll_path: &Path, compile: bool) -> Result<DllAuditReport, Strin
             }
         }
     }
-    if compile && !to_compile.is_empty() {
+    if opts.compile && !to_compile.is_empty() {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get().clamp(1, 8))
             .unwrap_or(1)
