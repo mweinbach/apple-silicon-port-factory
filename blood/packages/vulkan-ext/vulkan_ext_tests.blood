@@ -1,0 +1,1310 @@
+/// Unit and live Metal 4 GPU tests for `vulkan_ext` verifying:
+/// 1. Query pool lifecycle, bounds/overflow checks, state-machine transitions,
+///    `VK_NOT_READY`, flag packing (`64_BIT`/`32_BIT`/`WITH_AVAILABILITY_BIT`/`PARTIAL_BIT`),
+///    honest `UnsupportedBridge` for unbacked query types, and live Metal 4 occlusion
+///    queries (counting + GPU copy + host/GPU reset + multi-chunk boundary).
+/// 2. Live Metal 4 utility commands: `vkCmdFillBuffer`, `vkCmdUpdateBuffer`,
+///    `vkCmdBlitImage` (nearest/linear/flip/format conversion), `vkCmdClearColorImage`,
+///    `vkCmdClearDepthStencilImage`, `vkCmdResolveImage` (4x MSAA full-slice hardware &
+///    sub-region shader), `vkCmdPushDescriptorSetKHR` (incremental + snapshot semantics),
+///    `vkCmdBeginRendering`/`EndRendering`, extended dynamic state, timeline semaphores,
+///    and `VK_EXT_debug_utils` (including `non_empty_label` guard on `""`).
+/// 3. `VkAccelerationStructureInstanceKHR` exact 64-byte bitfield pack/unpack & byte
+///    round-trip, SBT alignment validation, AS descriptor validation, and honest
+///    `UnsupportedBridge` for every unbacked ray-tracing entrypoint.
+/// 4. Cross-device rejection (both `vk_create_device` and `open_default`), extension
+///    registry honesty, and idempotent `.destroy()`.
+namespace vulkan_ext
+
+priv fn assert_ext_err<T>(res: Result<T, ExtError>) {
+    assert res.is_err()
+}
+
+priv fn assert_unsupported<T>(res: Result<T, ExtError>, expected_selector: str) {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e.is_unsupported_bridge(expected_selector)
+    }
+}
+
+priv fn assert_invalid_query_state<T>(res: Result<T, ExtError>) {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => match e {
+            .InvalidQueryState { .. } => {}
+            _ => assert false
+        }
+    }
+}
+
+priv fn assert_vk_err<T>(res: Result<T, ExtError>, expected: vulkan_types.VkError) {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => match e {
+            .Vk(v) => assert v == expected
+            _ => assert false
+        }
+    }
+}
+
+priv fn alloc_host_buf(
+    mut dev: vulkan_resources.VulkanDevice,
+    size: u64,
+    usage: u32,
+) -> (vulkan_types.VkBuffer, vulkan_types.VkDeviceMemory) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let buf = vulkan_resources.vk_create_buffer(mut dev, vulkan_types.VkBufferCreateInfo {
+        size: size
+        usage: usage
+    })?
+    let req = vulkan_resources.vk_get_buffer_memory_requirements(dev, buf)?
+    let mem = vulkan_resources.vk_allocate_memory(mut dev, vulkan_types.VkMemoryAllocateInfo {
+        allocation_size: req.size
+        memory_type_index: vulkan_resources.MEM_TYPE_HOST_COHERENT
+    })?
+    vulkan_resources.vk_bind_buffer_memory(mut dev, buf, mem, 0)?
+    (buf, mem)
+}
+
+priv fn alloc_img_2d(
+    mut dev: vulkan_resources.VulkanDevice,
+    format: u32,
+    width: u32,
+    height: u32,
+    usage: u32,
+    aspect_mask: u32,
+    samples: u32,
+) -> (vulkan_types.VkImage, vulkan_types.VkDeviceMemory, vulkan_types.VkImageView) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let img = vulkan_resources.vk_create_image(mut dev, vulkan_types.VkImageCreateInfo {
+        image_type: vulkan_types.VK_IMAGE_TYPE_2D
+        format: format
+        extent: vulkan_types.VkExtent3D { width, height, depth: 1 }
+        mip_levels: 1
+        array_layers: 1
+        samples: samples
+        tiling: vulkan_types.VK_IMAGE_TILING_OPTIMAL
+        usage: usage
+    })?
+    let req = vulkan_resources.vk_get_image_memory_requirements(dev, img)?
+    let mem = vulkan_resources.vk_allocate_memory(mut dev, vulkan_types.VkMemoryAllocateInfo {
+        allocation_size: req.size
+        memory_type_index: vulkan_resources.MEM_TYPE_PRIVATE
+    })?
+    vulkan_resources.vk_bind_image_memory(mut dev, img, mem, 0)?
+    let view = vulkan_resources.vk_create_image_view(mut dev, vulkan_types.VkImageViewCreateInfo {
+        image: img.raw
+        view_type: vulkan_types.VK_IMAGE_VIEW_TYPE_2D
+        format: format
+        subresource_range: vulkan_types.VkImageSubresourceRange {
+            aspect_mask: aspect_mask
+            base_mip_level: 0
+            level_count: 1
+            base_array_layer: 0
+            layer_count: 1
+        }
+    })?
+    (img, mem, view)
+}
+
+priv fn submit_ext_and_wait(
+    mut ext: VulkanExtState,
+    mut pstate: vulkan_pipeline.VulkanPipelineState,
+    mut dev: vulkan_resources.VulkanDevice,
+    queue: vulkan_types.VkQueue,
+    cb: vulkan_types.VkCommandBuffer,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtError } {
+    let fence = try { vulkan_resources.vk_create_fence(mut dev, vulkan_types.VkFenceCreateInfo {})? } catch {
+        e => fail .Vk(e)
+    }
+    vk_queue_submit_ext(mut ext, mut pstate, mut dev, queue, [], [cb], [], fence)?
+    let wr = try { vulkan_resources.vk_wait_for_fences(mut dev, [fence], true, 10_000_000_000u64)? } catch {
+        e => fail .Vk(e)
+    }
+    assert wr.raw == vulkan_types.VK_SUCCESS
+    try { vulkan_resources.vk_destroy_fence(mut dev, fence)? } catch { e => fail .Vk(e) }
+}
+
+priv fn color_copy_2d(width: u32, height: u32) -> vulkan_types.VkBufferImageCopy {
+    vulkan_types.VkBufferImageCopy {
+        buffer_offset: 0
+        image_subresource: vulkan_types.VkImageSubresourceLayers {
+            aspect_mask: vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT
+            mip_level: 0
+            base_array_layer: 0
+            layer_count: 1
+        }
+        image_offset: vulkan_types.VkOffset3D {}
+        image_extent: vulkan_types.VkExtent3D { width, height, depth: 1 }
+    }
+}
+
+priv fn px(buf: [u8], width: u64, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let off = (y * width + x) * 4
+    (buf[off], buf[off + 1], buf[off + 2], buf[off + 3])
+}
+
+priv fn has_ext(list: [vulkan_resources.ExtensionInfo], name: str) -> bool {
+    for i in 0u64..list.len() {
+        if list[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// 1. Query pools: lifecycle, state machine, overflow, packing & live GPU
+// ---------------------------------------------------------------------------
+
+test "query pool lifecycle validation unsupported types and live gpu occlusion" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, vulkan_pipeline.SpirvTranslator.Unavailable } {
+        assert ABI_VERSION == 1
+        let dev = try { vulkan_resources.VulkanDevice.open_default()? } catch { e => fail ExtError.Vk(e) }
+        let pstate = try { vulkan_pipeline.VulkanPipelineState.new(dev)? } catch { e => fail ExtError.Vk(e) }
+        let ext = VulkanExtState.new(dev)?
+        let queue = try { dev.get_queue(0, 0)? } catch { e => fail ExtError.Vk(e) }
+
+        // Timestamp period helper uses real `port_metal4.Device.timestamp_frequency`.
+        if vk_get_timestamp_period_ns(dev) is .Some(period_ns) {
+            assert period_ns > 0.0
+        }
+
+        // `VkQueryType` round-trip.
+        assert VkQueryType.from_raw(0) == .Some(.Occlusion)
+        assert VkQueryType.from_raw(1) == .Some(.PipelineStatistics)
+        assert VkQueryType.from_raw(2) == .Some(.Timestamp)
+        assert VkQueryType.from_raw(VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) == .Some(.TransformFeedbackStream)
+        assert VkQueryType.from_raw(vulkan_types.VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR) ==
+            .Some(.AccelerationStructureCompactedSize)
+        assert VkQueryType.from_raw(VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR) ==
+            .Some(.AccelerationStructureSerializationSize)
+        assert VkQueryType.from_raw(999).is_none()
+        assert VkQueryType.Occlusion.to_raw() == 0
+
+        // Unbacked query pool types return exact `UnsupportedBridge` selectors.
+        assert_unsupported(
+            try vk_create_query_pool(mut ext, dev, QueryPoolCreateInfo { query_type: .Timestamp, query_count: 4 }),
+            SEL_COUNTER_HEAP_NEW,
+        )
+        assert_unsupported(
+            try vk_create_query_pool(mut ext, dev, QueryPoolCreateInfo {
+                query_type: .PipelineStatistics, query_count: 4, pipeline_statistics: 1,
+            }),
+            SEL_COUNTER_SET_STATISTICS,
+        )
+        assert_unsupported(
+            try vk_create_query_pool(mut ext, dev, QueryPoolCreateInfo {
+                query_type: .TransformFeedbackStream, query_count: 2,
+            }),
+            SEL_TRANSFORM_FEEDBACK_QUERY,
+        )
+        assert_unsupported(
+            try vk_create_query_pool(mut ext, dev, QueryPoolCreateInfo {
+                query_type: .AccelerationStructureCompactedSize, query_count: 2,
+            }),
+            SEL_WRITE_AS_COMPACTED_SIZE,
+        )
+        assert_unsupported(
+            try vk_create_query_pool(mut ext, dev, QueryPoolCreateInfo {
+                query_type: .AccelerationStructureSerializationSize, query_count: 2,
+            }),
+            SEL_WRITE_AS_SERIALIZED_SIZE,
+        )
+        // Zero count and unknown flags rejected.
+        assert_vk_err(
+            try vk_create_query_pool(mut ext, dev, QueryPoolCreateInfo { query_type: .Occlusion, query_count: 0 }),
+            .InvalidArgument,
+        )
+        assert_vk_err(
+            try vk_create_query_pool(mut ext, dev, QueryPoolCreateInfo {
+                flags: 1, query_type: .Occlusion, query_count: 4,
+            }),
+            .InvalidArgument,
+        )
+        // Destroying `VK_NULL_HANDLE` is a valid no-op.
+        vk_destroy_query_pool(mut ext, dev, vulkan_types.VkQueryPool { raw: 0 })?
+
+        // Create occlusion pool via raw C-ABI descriptor (`count = 4`).
+        let qp = vk_create_query_pool_raw(mut ext, dev, vulkan_types.VkQueryPoolCreateInfo {
+            query_type: vulkan_types.VK_QUERY_TYPE_OCCLUSION
+            query_count: 4
+        })?
+        assert ext.live_object_counts().query_pools == 1
+        assert vk_query_pool_state(ext, dev, qp, 0)? == .Uninitialized
+
+        // Overflow-safe bounds checks (`u32::MAX + 1`, OOB).
+        assert_vk_err(try vk_reset_query_pool(mut ext, dev, qp, std.u32.MAX, 2), .Overflow)
+        assert_vk_err(try vk_reset_query_pool(mut ext, dev, qp, 3, 2), .InvalidArgument)
+        let scratch: [u8; 64] = [0xCC; 64]
+        assert_vk_err(try vk_get_query_pool_results(ext, dev, qp, std.u32.MAX, 2, mut scratch, 8, 0), .Overflow)
+        assert_vk_err(try vk_get_query_pool_results(ext, dev, qp, 2, 3, mut scratch, 8, 0), .InvalidArgument)
+        // Stride validation (strict Vulkan 1.3 spec).
+        assert_vk_err(
+            try vk_get_query_pool_results(ext, dev, qp, 0, 2, mut scratch, 0, 0),
+            .InvalidArgument,
+        )
+        assert_vk_err(
+            try vk_get_query_pool_results(ext, dev, qp, 0, 2, mut scratch, 4, vulkan_types.VK_QUERY_RESULT_64_BIT),
+            .InvalidAlignment,
+        )
+        assert_vk_err(
+            try vk_get_query_pool_results(
+                ext, dev, qp, 0, 2, mut scratch, 8,
+                vulkan_types.VK_QUERY_RESULT_64_BIT | vulkan_types.VK_QUERY_RESULT_WITH_AVAILABILITY_BIT,
+            ),
+            .InvalidArgument,
+        )
+        // Single query with `stride == 0` is allowed.
+        let r0 = vk_get_query_pool_results(ext, dev, qp, 0, 1, mut scratch, 0, vulkan_types.VK_QUERY_RESULT_64_BIT)?
+        assert r0.raw == vulkan_types.VK_NOT_READY
+        // Without `PARTIAL_BIT`, unavailable result bytes stay untouched (`0xCC`).
+        assert scratch[0] == 0xCCu8 && scratch[7] == 0xCCu8
+
+        // `WITH_AVAILABILITY_BIT` without `PARTIAL_BIT`: leaves result `0xCC`, writes availability `0`.
+        let r_avail = vk_get_query_pool_results(
+            ext, dev, qp, 0, 1, mut scratch, 0,
+            vulkan_types.VK_QUERY_RESULT_64_BIT | vulkan_types.VK_QUERY_RESULT_WITH_AVAILABILITY_BIT,
+        )?
+        assert r_avail.raw == vulkan_types.VK_NOT_READY
+        assert scratch[0] == 0xCCu8
+        assert std.bytes.load_u64_le(scratch, 8) == 0u64
+
+        // `PARTIAL_BIT | WITH_AVAILABILITY_BIT`: writes `0` value and `0` availability, still `VK_NOT_READY`.
+        let r_part = vk_get_query_pool_results(
+            ext, dev, qp, 0, 1, mut scratch, 0,
+            vulkan_types.VK_QUERY_RESULT_64_BIT | vulkan_types.VK_QUERY_RESULT_PARTIAL_BIT
+                | vulkan_types.VK_QUERY_RESULT_WITH_AVAILABILITY_BIT,
+        )?
+        assert r_part.raw == vulkan_types.VK_NOT_READY
+        assert std.bytes.load_u64_le(scratch, 0) == 0u64
+        assert std.bytes.load_u64_le(scratch, 8) == 0u64
+
+        // Allocate command buffer & 4x4 RGBA8 target + fullscreen triangle pipeline.
+        let cpool = try {
+            vulkan_pipeline.vk_create_command_pool(mut pstate, dev, vulkan_pipeline.CommandPoolCreateInfo {
+                flags: vulkan_pipeline.VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
+            })?
+        } catch {
+            e => fail ExtError.Vk(e)
+        }
+        let cbs = try {
+            vulkan_pipeline.vk_allocate_command_buffers(mut pstate, dev, vulkan_pipeline.CommandBufferAllocateInfo {
+                command_pool: cpool, command_buffer_count: 1
+            })?
+        } catch {
+            e => fail ExtError.Vk(e)
+        }
+        let cb = cbs[0]
+        let msl = """
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 occ_vs(uint vid [[vertex_id]]) {
+    const float2 p[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    return float4(p[vid], 0.0, 1.0);
+}
+fragment float4 occ_fs() { return float4(0.0, 1.0, 0.0, 1.0); }
+"""
+        let sm = try { vulkan_pipeline.vk_create_shader_module(mut pstate, dev, .Msl(msl))? } catch { e => fail ExtError.Vk(e) }
+        let pl = try { vulkan_resources.vk_create_pipeline_layout(mut dev, 0, [], [])? } catch { e => fail ExtError.Vk(e) }
+        let gpos = try {
+            vulkan_pipeline.vk_create_graphics_pipelines(
+                mut pstate, dev, vulkan_types.VkPipelineCache { raw: 0 },
+                [vulkan_pipeline.GraphicsPipelineCreateInfo {
+                    stages: [
+                        vulkan_pipeline.ShaderStageCreateInfo {
+                            stage: vulkan_types.VK_SHADER_STAGE_VERTEX_BIT, module: sm, entry: "occ_vs",
+                        },
+                        vulkan_pipeline.ShaderStageCreateInfo {
+                            stage: vulkan_types.VK_SHADER_STAGE_FRAGMENT_BIT, module: sm, entry: "occ_fs",
+                        },
+                    ]
+                    color_blend: vulkan_pipeline.ColorBlendState {
+                        attachments: [vulkan_pipeline.color_blend_attachment_opaque()]
+                    }
+                    dynamic_states: [
+                        vulkan_types.VK_DYNAMIC_STATE_VIEWPORT,
+                        vulkan_types.VK_DYNAMIC_STATE_SCISSOR,
+                    ]
+                    layout: pl
+                    rendering: .Some(vulkan_pipeline.PipelineRenderingInfo {
+                        color_attachment_formats: [vulkan_types.VK_FORMAT_R8G8B8A8_UNORM]
+                    })
+                }],
+            )?
+        } catch {
+            e => fail ExtError.Vk(e)
+        }
+        let gfx_pso = gpos[0]
+        let rt_usage = vulkan_types.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vulkan_types.VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+        let (_rt_img, _rt_mem, rt_view) = try {
+            alloc_img_2d(mut dev, vulkan_types.VK_FORMAT_R8G8B8A8_UNORM, 4, 4, rt_usage, vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT, 1)?
+        } catch {
+            e => fail ExtError.Vk(e)
+        }
+        let (copy_buf, _cmem) = try {
+            alloc_host_buf(mut dev, 128, vulkan_types.VK_BUFFER_USAGE_TRANSFER_DST_BIT | vulkan_types.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)?
+        } catch {
+            e => fail ExtError.Vk(e)
+        }
+        // Seed `copy_buf` with `0xEE` to verify unready slot stays untouched on GPU copy without `PARTIAL_BIT`.
+        let seed: [u8; 128] = [0xEE; 128]
+        try { vulkan_resources.vk_write_buffer(dev, copy_buf, 0, seed)? } catch { e => fail ExtError.Vk(e) }
+
+        vk_begin_command_buffer_ext(mut ext, mut pstate, mut dev, cb, vulkan_pipeline.CommandBufferBeginInfo {})?
+        // State machine: cannot begin `Uninitialized` query.
+        assert_invalid_query_state(try vk_cmd_begin_query(mut ext, pstate, dev, cb, qp, 0, 0))
+        // Host-reset queries 0..4 (`Uninitialized -> Reset`).
+        vk_reset_query_pool(mut ext, dev, qp, 0, 4)?
+        assert vk_query_pool_state(ext, dev, qp, 0)? == .Reset
+        // Cannot end a `Reset` query.
+        assert_invalid_query_state(try vk_cmd_end_query(mut ext, pstate, dev, cb, qp, 0))
+        // `vkCmdWriteTimestamp` / `vkCmdWriteTimestamp2` reject occlusion pool with `InvalidArgument`
+        // and return exact `UnsupportedBridge` for a non-occlusion timestamp handle.
+        assert_vk_err(
+            try vk_cmd_write_timestamp(ext, pstate, dev, cb, vulkan_pipeline.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 0),
+            .InvalidArgument,
+        )
+        let fake_ts_pool = vulkan_types.VkQueryPool { raw: 0x1300_0000_0000_0001u64 }
+        assert_unsupported(
+            try vk_cmd_write_timestamp(ext, pstate, dev, cb, vulkan_pipeline.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fake_ts_pool, 0),
+            SEL_CB_WRITE_TIMESTAMP,
+        )
+        assert_unsupported(
+            try vk_cmd_write_timestamp2(ext, pstate, dev, cb, vulkan_pipeline.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, fake_ts_pool, 0),
+            SEL_CB_WRITE_TIMESTAMP,
+        )
+
+        // Begin dynamic rendering and run two occlusion queries:
+        // q=0 draws fullscreen triangle (4x4 = 16 pixels, PRECISE counting mode).
+        // q=1 draws nothing (0 pixels, PRECISE counting mode).
+        // q=2 stays Reset (unavailable).
+        let rinfo = vulkan_pipeline.RenderingInfo {
+            render_area: vulkan_types.VkRect2D { extent: vulkan_types.VkExtent2D { width: 4, height: 4 } }
+            layer_count: 1
+            color_attachments: [vulkan_pipeline.RenderingAttachmentInfo {
+                image_view: rt_view
+                load_op: vulkan_types.VK_ATTACHMENT_LOAD_OP_CLEAR
+                store_op: vulkan_types.VK_ATTACHMENT_STORE_OP_STORE
+                clear_value: vulkan_pipeline.ClearValue.color_f32(0.0, 0.0, 0.0, 1.0)
+            }]
+        }
+        vk_cmd_begin_rendering(mut ext, mut pstate, dev, cb, rinfo)?
+        // Debug label scoped inside dynamic rendering (and reject ending rendering with it open).
+        vk_cmd_begin_debug_utils_label_ext(mut ext, pstate, dev, cb, DebugUtilsLabel { label_name: "occ-scope" })?
+        vk_cmd_insert_debug_utils_label_ext(mut ext, pstate, dev, cb, DebugUtilsLabel { label_name: "" })?
+        assert_vk_err(try vk_cmd_end_rendering(mut ext, mut pstate, dev, cb), .InvalidArgument)
+        vk_cmd_end_debug_utils_label_ext(mut ext, pstate, dev, cb)?
+        // `vkCmdResetQueryPool` forbidden inside render pass.
+        assert_vk_err(try vk_cmd_reset_query_pool(mut ext, pstate, dev, cb, qp, 0, 1), .InvalidArgument)
+
+        vk_cmd_begin_query(mut ext, pstate, dev, cb, qp, 0, vulkan_types.VK_QUERY_CONTROL_PRECISE_BIT)?
+        assert vk_query_pool_state(ext, dev, qp, 0)? == .Active
+        // Cannot begin a second occlusion query simultaneously, nor end dynamic rendering, nor host-reset active query.
+        assert_invalid_query_state(try vk_cmd_begin_query(mut ext, pstate, dev, cb, qp, 1, 0))
+        assert_invalid_query_state(try vk_cmd_end_rendering(mut ext, mut pstate, dev, cb))
+        assert_invalid_query_state(try vk_reset_query_pool(mut ext, dev, qp, 0, 1))
+        assert_invalid_query_state(try vk_cmd_end_query(mut ext, pstate, dev, cb, qp, 1))
+
+        try {
+            vulkan_pipeline.vk_cmd_bind_pipeline(mut pstate, cb, vulkan_types.VK_PIPELINE_BIND_POINT_GRAPHICS, gfx_pso)?
+            vulkan_pipeline.vk_cmd_set_viewport(mut pstate, cb, 0, [vulkan_types.VkViewport {
+                width: 4.0f32, height: 4.0f32, max_depth: 1.0f32,
+            }])?
+            vulkan_pipeline.vk_cmd_set_scissor(mut pstate, cb, 0, [vulkan_types.VkRect2D {
+                extent: vulkan_types.VkExtent2D { width: 4, height: 4 },
+            }])?
+            vulkan_pipeline.vk_cmd_draw(mut pstate, cb, 3, 1, 0, 0)?
+        } catch {
+            e => fail ExtError.Vk(e)
+        }
+        vk_cmd_end_query(mut ext, pstate, dev, cb, qp, 0)?
+        assert vk_query_pool_state(ext, dev, qp, 0)? == .Ended
+        // Cannot re-begin `Ended` query without resetting first.
+        assert_invalid_query_state(try vk_cmd_begin_query(mut ext, pstate, dev, cb, qp, 0, 0))
+
+        // q=1: empty query (0 fragments).
+        vk_cmd_begin_query(mut ext, pstate, dev, cb, qp, 1, vulkan_types.VK_QUERY_CONTROL_PRECISE_BIT)?
+        vk_cmd_end_query(mut ext, pstate, dev, cb, qp, 1)?
+        vk_cmd_end_rendering(mut ext, mut pstate, dev, cb)?
+
+        // Copy queries 0..3 on GPU (64-bit + availability, stride 16) into `copy_buf` at offset 0.
+        assert_vk_err(
+            try vk_cmd_copy_query_pool_results(
+                mut ext, pstate, dev, cb, qp, 0, 2, copy_buf, 4, 16,
+                vulkan_types.VK_QUERY_RESULT_64_BIT,
+            ),
+            .InvalidAlignment,
+        )
+        vk_cmd_copy_query_pool_results(
+            mut ext, pstate, dev, cb, qp, 0, 3, copy_buf, 0, 16,
+            vulkan_types.VK_QUERY_RESULT_64_BIT | vulkan_types.VK_QUERY_RESULT_WITH_AVAILABILITY_BIT
+                | vulkan_types.VK_QUERY_RESULT_WAIT_BIT,
+        )?
+        // Also copy queries 0..2 as 32-bit + availability (stride 8) at offset 64.
+        vk_cmd_copy_query_pool_results(
+            mut ext, pstate, dev, cb, qp, 0, 2, copy_buf, 64, 8,
+            vulkan_types.VK_QUERY_RESULT_WITH_AVAILABILITY_BIT,
+        )?
+        vk_end_command_buffer_ext(mut ext, mut pstate, dev, cb)?
+
+        // Submit & wait using `vk_get_query_pool_results(..., VK_QUERY_RESULT_WAIT_BIT)` directly!
+        vk_queue_submit_ext(mut ext, mut pstate, mut dev, queue, [], [cb], [], vulkan_types.VkFence { raw: 0 })?
+        let out64: [u8; 48] = [0xAA; 48]
+        let res01 = vk_get_query_pool_results(
+            ext, dev, qp, 0, 2, mut out64, 16,
+            vulkan_types.VK_QUERY_RESULT_64_BIT | vulkan_types.VK_QUERY_RESULT_WAIT_BIT
+                | vulkan_types.VK_QUERY_RESULT_WITH_AVAILABILITY_BIT,
+        )?
+        assert res01.raw == vulkan_types.VK_SUCCESS
+        assert std.bytes.load_u64_le(out64, 0) == 16u64
+        assert std.bytes.load_u64_le(out64, 8) == 1u64
+        assert std.bytes.load_u64_le(out64, 16) == 0u64
+        assert std.bytes.load_u64_le(out64, 24) == 1u64
+
+        // Reading 0..3 returns `VK_NOT_READY` because q=2 was never written (slot 2 value stays `0xAA`, avail = `0`).
+        let res02 = vk_get_query_pool_results(
+            ext, dev, qp, 0, 3, mut out64, 16,
+            vulkan_types.VK_QUERY_RESULT_64_BIT | vulkan_types.VK_QUERY_RESULT_WITH_AVAILABILITY_BIT,
+        )?
+        assert res02.raw == vulkan_types.VK_NOT_READY
+        assert out64[32] == 0xAAu8
+        assert std.bytes.load_u64_le(out64, 40) == 0u64
+
+        // 32-bit host readback.
+        let out32: [u8; 16] = [0; 16]
+        let res32 = vk_get_query_pool_results(
+            ext, dev, qp, 0, 2, mut out32, 8,
+            vulkan_types.VK_QUERY_RESULT_WITH_AVAILABILITY_BIT,
+        )?
+        assert res32.raw == vulkan_types.VK_SUCCESS
+        assert std.bytes.load_u32_le(out32, 0) == 16u32
+        assert std.bytes.load_u32_le(out32, 4) == 1u32
+        assert std.bytes.load_u32_le(out32, 8) == 0u32
+        assert std.bytes.load_u32_le(out32, 12) == 1u32
+
+        // Wait idle so GPU copy buffer readback is guaranteed complete.
+        try { dev.wait_idle()? } catch { e => fail ExtError.Vk(e) }
+        let gpu_rb: [u8; 128] = [0; 128]
+        try { vulkan_resources.vk_read_buffer(dev, copy_buf, 0, mut gpu_rb)? } catch { e => fail ExtError.Vk(e) }
+        assert std.bytes.load_u64_le(gpu_rb, 0) == 16u64
+        assert std.bytes.load_u64_le(gpu_rb, 8) == 1u64
+        assert std.bytes.load_u64_le(gpu_rb, 16) == 0u64
+        assert std.bytes.load_u64_le(gpu_rb, 24) == 1u64
+        // q=2 untouched (`0xEE`) without `PARTIAL_BIT`, availability written `0`.
+        assert gpu_rb[32] == 0xEEu8
+        assert std.bytes.load_u64_le(gpu_rb, 40) == 0u64
+        // 32-bit GPU copy at offset 64.
+        assert std.bytes.load_u32_le(gpu_rb, 64) == 16u32
+        assert std.bytes.load_u32_le(gpu_rb, 68) == 1u32
+        assert std.bytes.load_u32_le(gpu_rb, 72) == 0u32
+        assert std.bytes.load_u32_le(gpu_rb, 76) == 1u32
+        assert ext.live_object_counts().has_copy_query_pipeline
+
+        // GPU `vkCmdResetQueryPool` makes q=0 unavailable again; unended query fails `vk_end_command_buffer_ext`.
+        vk_begin_command_buffer_ext(mut ext, mut pstate, mut dev, cb, vulkan_pipeline.CommandBufferBeginInfo {})?
+        vk_cmd_reset_query_pool(mut ext, pstate, dev, cb, qp, 0, 2)?
+        vk_end_command_buffer_ext(mut ext, mut pstate, dev, cb)?
+        submit_ext_and_wait(mut ext, mut pstate, mut dev, queue, cb)?
+        let r_after = vk_get_query_pool_results(ext, dev, qp, 0, 1, mut out64, 0, vulkan_types.VK_QUERY_RESULT_64_BIT)?
+        assert r_after.raw == vulkan_types.VK_NOT_READY
+
+        vk_begin_command_buffer_ext(mut ext, mut pstate, mut dev, cb, vulkan_pipeline.CommandBufferBeginInfo {})?
+        vk_cmd_begin_query(mut ext, pstate, dev, cb, qp, 0, 0)?
+        assert_invalid_query_state(try vk_end_command_buffer_ext(mut ext, mut pstate, dev, cb))
+        // Unbalanced debug label fails `vk_end_command_buffer_ext`.
+        vk_begin_command_buffer_ext(mut ext, mut pstate, mut dev, cb, vulkan_pipeline.CommandBufferBeginInfo {})?
+        vk_cmd_begin_debug_utils_label_ext(mut ext, pstate, dev, cb, DebugUtilsLabel { label_name: "unclosed" })?
+        assert_vk_err(try vk_end_command_buffer_ext(mut ext, mut pstate, dev, cb), .InvalidArgument)
+        vk_destroy_query_pool(mut ext, dev, qp)?
+        assert ext.live_object_counts().query_pools == 0
+        assert_vk_err(try vk_destroy_query_pool(mut ext, dev, qp), .StaleHandle)
+
+        // Multi-chunk occlusion pool (`32_768 + 2` entries -> 2 visibility chunks).
+        let (ci0, li0, bo0) = occlusion_chunk_coords(MAX_VIS_CHUNK_ENTRIES - 1)
+        let (ci1, li1, bo1) = occlusion_chunk_coords(MAX_VIS_CHUNK_ENTRIES)
+        assert ci0 == 0 && li0 == 32_767 && bo0 == 32_767u64 * 8
+        assert ci1 == 1 && li1 == 0 && bo1 == 0
+        let big_qp = vk_create_query_pool(mut ext, dev, QueryPoolCreateInfo {
+            query_type: .Occlusion, query_count: MAX_VIS_CHUNK_ENTRIES + 2,
+        })?
+        let s0 = vk_query_pool_occlusion_chunk(ext, dev, big_qp, MAX_VIS_CHUNK_ENTRIES - 1)?
+        let s1 = vk_query_pool_occlusion_chunk(ext, dev, big_qp, MAX_VIS_CHUNK_ENTRIES)?
+        assert s0.chunk_index == 0 && s1.chunk_index == 1 && s1.byte_offset == 0
+        vk_reset_query_pool_ext(mut ext, dev, big_qp, MAX_VIS_CHUNK_ENTRIES - 1, 2)?
+        vk_begin_command_buffer_ext(mut ext, mut pstate, mut dev, cb, vulkan_pipeline.CommandBufferBeginInfo {})?
+        vk_cmd_reset_query_pool(mut ext, pstate, dev, cb, big_qp, MAX_VIS_CHUNK_ENTRIES - 1, 3)?
+        vk_end_command_buffer_ext(mut ext, mut pstate, dev, cb)?
+        submit_ext_and_wait(mut ext, mut pstate, mut dev, queue, cb)?
+        vk_destroy_query_pool(mut ext, dev, big_qp)?
+
+        ext.destroy()
+        pstate.destroy()
+        dev.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Live Metal 4 utility ops, MSAA resolve, push descriptors & debug utils
+// ---------------------------------------------------------------------------
+
+test "live gpu fill update blit clear resolve push descriptors and debug utils" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, vulkan_pipeline.SpirvTranslator.Unavailable } {
+        let dev = try { vulkan_resources.VulkanDevice.open_default()? } catch { e => fail ExtError.Vk(e) }
+        let pstate = try { vulkan_pipeline.VulkanPipelineState.new(dev)? } catch { e => fail ExtError.Vk(e) }
+        let ext = VulkanExtState.new(dev)?
+        let queue = try { dev.get_queue(0, 0)? } catch { e => fail ExtError.Vk(e) }
+
+        let cpool = try {
+            vulkan_pipeline.vk_create_command_pool(mut pstate, dev, vulkan_pipeline.CommandPoolCreateInfo {
+                flags: vulkan_pipeline.VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
+            })?
+        } catch {
+            e => fail ExtError.Vk(e)
+        }
+        let cbs = try {
+            vulkan_pipeline.vk_allocate_command_buffers(mut pstate, dev, vulkan_pipeline.CommandBufferAllocateInfo {
+                command_pool: cpool, command_buffer_count: 1
+            })?
+        } catch {
+            e => fail ExtError.Vk(e)
+        }
+        let cb = cbs[0]
+
+        let buf_usage = vulkan_types.VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+            | vulkan_types.VK_BUFFER_USAGE_TRANSFER_DST_BIT
+            | vulkan_types.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+        let (buf, _bm) = try { alloc_host_buf(mut dev, 128, buf_usage)? } catch { e => fail ExtError.Vk(e) }
+        let (rb_blit, _rbm) = try { alloc_host_buf(mut dev, 64, buf_usage)? } catch { e => fail ExtError.Vk(e) }
+        let (rb_clr, _rcm) = try { alloc_host_buf(mut dev, 64, buf_usage)? } catch { e => fail ExtError.Vk(e) }
+        let (rb_res_hw, _rhm) = try { alloc_host_buf(mut dev, 64, buf_usage)? } catch { e => fail ExtError.Vk(e) }
+        let (rb_res_sub, _rsm) = try { alloc_host_buf(mut dev, 64, buf_usage)? } catch { e => fail ExtError.Vk(e) }
+
+        // `non_empty_label` guard & `vkSetDebugUtilsObjectNameEXT`.
+        assert non_empty_label("", "fallback") == "fallback"
+        assert non_empty_label("", "") == "vk-ext"
+        assert non_empty_label("hero", "fallback") == "hero"
+        vk_set_debug_utils_object_name_ext(mut ext, pstate, dev, DebugUtilsObjectNameInfo {
+            object_type: VK_OBJECT_TYPE_BUFFER, object_handle: buf.raw, object_name: "staging-buf",
+        })?
+        assert vk_get_debug_utils_object_name_ext(ext, dev, buf.raw)? == .Some("staging-buf")
+        // Empty string falls back to non-empty label (never `""` passed to Metal).
+        vk_set_debug_utils_object_name_ext(mut ext, pstate, dev, DebugUtilsObjectNameInfo {
+            object_type: VK_OBJECT_TYPE_COMMAND_BUFFER, object_handle: cb.raw, object_name: "",
+        })?
+        assert vk_get_debug_utils_object_name_ext(ext, dev, cb.raw)? == .Some("vk-object")
+        assert_vk_err(try vk_set_debug_utils_object_name_ext(mut ext, pstate, dev, DebugUtilsObjectNameInfo {
+            object_type: VK_OBJECT_TYPE_BUFFER, object_handle: 0, object_name: "bad",
+        }), .InvalidArgument)
+
+        // Blit region clamping & `primitive_count_and_arity`.
+        let sub_layers = vulkan_types.VkImageSubresourceLayers {
+            aspect_mask: vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT, mip_level: 0, base_array_layer: 0, layer_count: 1,
+        }
+        let clamped = clamp_blit_region(
+            vulkan_types.VkImageBlit {
+                src_subresource: sub_layers
+                src_offsets: [vulkan_types.VkOffset3D { x: -2, y: -1, z: 0 }, vulkan_types.VkOffset3D { x: 10, y: 8, z: 3 }]
+                dst_subresource: sub_layers
+                dst_offsets: [vulkan_types.VkOffset3D { x: 0, y: 0, z: 0 }, vulkan_types.VkOffset3D { x: 4, y: 4, z: 1 }]
+            },
+            vulkan_types.VkExtent3D { width: 4, height: 4, depth: 1 },
+            vulkan_types.VkExtent3D { width: 4, height: 4, depth: 1 },
+        )
+        assert clamped.is_some()
+        if clamped is .Some(cr) {
+            assert cr.src_offsets[0].x == 0 && cr.src_offsets[1].x == 4 && cr.src_offsets[1].z == 1
+        }
+        assert clamp_blit_region(
+            vulkan_types.VkImageBlit {
+                src_subresource: sub_layers
+                src_offsets: [vulkan_types.VkOffset3D { x: 4, y: 0, z: 0 }, vulkan_types.VkOffset3D { x: 8, y: 4, z: 1 }]
+                dst_subresource: sub_layers
+                dst_offsets: [vulkan_types.VkOffset3D {}, vulkan_types.VkOffset3D { x: 4, y: 4, z: 1 }]
+            },
+            vulkan_types.VkExtent3D { width: 4, height: 4, depth: 1 },
+            vulkan_types.VkExtent3D { width: 4, height: 4, depth: 1 },
+        ).is_none()
+        assert primitive_count_and_arity(3, 9) == .Some((3, 3))
+        assert primitive_count_and_arity(4, 5) == .Some((3, 3))
+        assert primitive_count_and_arity(99, 3).is_none()
+
+        // Create color + BGRA8 + 4x MSAA + depth images.
+        let iu = vulkan_types.VK_IMAGE_USAGE_TRANSFER_SRC_BIT | vulkan_types.VK_IMAGE_USAGE_TRANSFER_DST_BIT
+            | vulkan_types.VK_IMAGE_USAGE_SAMPLED_BIT | vulkan_types.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+        let (img_rgba, _m1, _) = try { alloc_img_2d(mut dev, vulkan_types.VK_FORMAT_R8G8B8A8_UNORM, 4, 4, iu, vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT, 1)? } catch { e => fail ExtError.Vk(e) }
+        let (img_bgra, _m2, _) = try { alloc_img_2d(mut dev, vulkan_types.VK_FORMAT_B8G8R8A8_UNORM, 4, 4, iu, vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT, 1)? } catch { e => fail ExtError.Vk(e) }
+        let (img_ms4, _m3, _) = try { alloc_img_2d(mut dev, vulkan_types.VK_FORMAT_R8G8B8A8_UNORM, 4, 4, iu, vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT, 4)? } catch { e => fail ExtError.Vk(e) }
+        let (img_res_hw, _m4, _) = try { alloc_img_2d(mut dev, vulkan_types.VK_FORMAT_R8G8B8A8_UNORM, 4, 4, iu, vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT, 1)? } catch { e => fail ExtError.Vk(e) }
+        let (img_res_sub, _m5, _) = try { alloc_img_2d(mut dev, vulkan_types.VK_FORMAT_R8G8B8A8_UNORM, 4, 4, iu, vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT, 1)? } catch { e => fail ExtError.Vk(e) }
+        let du = vulkan_types.VK_IMAGE_USAGE_TRANSFER_DST_BIT | vulkan_types.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+        let (img_d32, _md, _) = try { alloc_img_2d(mut dev, vulkan_types.VK_FORMAT_D32_SFLOAT, 4, 4, du, vulkan_types.VK_IMAGE_ASPECT_DEPTH_BIT, 1)? } catch { e => fail ExtError.Vk(e) }
+
+        vk_begin_command_buffer_ext(mut ext, mut pstate, mut dev, cb, vulkan_pipeline.CommandBufferBeginInfo {})?
+        // Debug label guard: empty string sanitized; underflow rejected.
+        assert_vk_err(try vk_cmd_end_debug_utils_label_ext(mut ext, pstate, dev, cb), .InvalidArgument)
+        vk_cmd_begin_debug_utils_label_ext(mut ext, pstate, dev, cb, DebugUtilsLabel { label_name: "" })?
+        vk_cmd_insert_debug_utils_label_ext(mut ext, pstate, dev, cb, DebugUtilsLabel { label_name: "util-pass" })?
+
+        // Fill & update validation (4-byte alignment & `<= 65536` B).
+        assert_vk_err(try vk_cmd_fill_buffer(ext, mut pstate, dev, cb, buf, 2, 4, 0), .InvalidAlignment)
+        assert_vk_err(try vk_cmd_fill_buffer(ext, mut pstate, dev, cb, buf, 0, 6, 0), .InvalidAlignment)
+        assert_vk_err(try vk_cmd_update_buffer(ext, mut pstate, dev, cb, buf, 2, [1, 2, 3, 4]), .InvalidAlignment)
+        assert_vk_err(try vk_cmd_update_buffer(ext, mut pstate, dev, cb, buf, 0, [1, 2]), .InvalidAlignment)
+        assert_vk_err(try vk_cmd_update_buffer(ext, mut pstate, dev, cb, buf, 0, []), .InvalidArgument)
+        let too_big: Vec<u8> = Vec.with_capacity(65540)
+        for _ in 0u64..65540 { too_big.push(0u8) }
+        assert_vk_err(try vk_cmd_update_buffer(ext, mut pstate, dev, cb, buf, 0, too_big), .InvalidArgument)
+
+        // Fill non-uniform `0xDEADBEEF` (0..32), uniform `0x55555555` (32..64), update pixel (0,0) to `(0x10,0x40,0xC0,0xFF)`.
+        vk_cmd_fill_buffer(ext, mut pstate, dev, cb, buf, 0, 32, 0xDEAD_BEEFu32)?
+        vk_cmd_fill_buffer(ext, mut pstate, dev, cb, buf, 32, 32, 0x5555_5555u32)?
+        vk_cmd_update_buffer(ext, mut pstate, dev, cb, buf, 0, [0x10u8, 0x40u8, 0xC0u8, 0xFFu8])?
+        try {
+            vulkan_pipeline.vk_cmd_copy_buffer_to_image(
+                mut pstate, dev, cb, buf, img_rgba, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                [color_copy_2d(4, 4)],
+            )?
+        } catch {
+            e => fail ExtError.Vk(e)
+        }
+        // Format-converting RGBA8 -> BGRA8 blit (Y-flipped).
+        vk_cmd_blit_image(
+            ext, mut pstate, dev, cb,
+            img_rgba, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            img_bgra, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            [vulkan_types.VkImageBlit {
+                src_subresource: sub_layers
+                src_offsets: [vulkan_types.VkOffset3D {}, vulkan_types.VkOffset3D { x: 4, y: 4, z: 1 }]
+                dst_subresource: sub_layers
+                dst_offsets: [vulkan_types.VkOffset3D { x: 0, y: 4, z: 0 }, vulkan_types.VkOffset3D { x: 4, y: 0, z: 1 }]
+            }],
+            vulkan_types.VK_FILTER_NEAREST,
+        )?
+        try {
+            vulkan_pipeline.vk_cmd_copy_image_to_buffer(
+                mut pstate, dev, cb, img_bgra, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                rb_blit, [color_copy_2d(4, 4)],
+            )?
+        } catch {
+            e => fail ExtError.Vk(e)
+        }
+
+        // Clear color & depth/stencil validation + execution.
+        let full_color_range = vulkan_types.VkImageSubresourceRange {
+            aspect_mask: vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT, base_mip_level: 0, level_count: 1,
+            base_array_layer: 0, layer_count: 1,
+        }
+        assert_vk_err(
+            try vk_cmd_clear_color_image(
+                ext, mut pstate, dev, cb, img_rgba, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .Float(0.0, 0.0, 0.0, 1.0),
+                [vulkan_types.VkImageSubresourceRange {
+                    aspect_mask: vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT, base_mip_level: 2, level_count: 1,
+                    base_array_layer: 0, layer_count: 1,
+                }],
+            ),
+            .InvalidArgument,
+        )
+        vk_cmd_clear_color_image(
+            ext, mut pstate, dev, cb, img_rgba, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .Float(0.0f32, 1.0f32, 0.0f32, 1.0f32), [full_color_range],
+        )?
+        vk_cmd_clear_depth_stencil_image(
+            ext, mut pstate, dev, cb, img_d32, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            vulkan_types.VkClearDepthStencilValue { depth: 0.25f32, stencil: 0 },
+            [vulkan_types.VkImageSubresourceRange {
+                aspect_mask: vulkan_types.VK_IMAGE_ASPECT_DEPTH_BIT, base_mip_level: 0, level_count: 1,
+                base_array_layer: 0, layer_count: 1,
+            }],
+        )?
+        try {
+            vulkan_pipeline.vk_cmd_copy_image_to_buffer(
+                mut pstate, dev, cb, img_rgba, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                rb_clr, [color_copy_2d(4, 4)],
+            )?
+        } catch {
+            e => fail ExtError.Vk(e)
+        }
+
+        // MSAA resolve validation rejections: 1x->1x, self-resolve, format mismatch, OOB.
+        assert_vk_err(
+            try vk_cmd_resolve_image(
+                mut ext, pstate, dev, cb, img_rgba, 0, img_res_hw, 0,
+                [vulkan_types.VkImageResolve {
+                    src_subresource: sub_layers, dst_subresource: sub_layers,
+                    extent: vulkan_types.VkExtent3D { width: 4, height: 4, depth: 1 },
+                }],
+            ),
+            .InvalidArgument,
+        )
+        assert_vk_err(
+            try vk_cmd_resolve_image(mut ext, pstate, dev, cb, img_ms4, 0, img_ms4, 0, []),
+            .InvalidArgument,
+        )
+        assert_vk_err(
+            try vk_cmd_resolve_image(mut ext, pstate, dev, cb, img_ms4, 0, img_bgra, 0, []),
+            .InvalidArgument,
+        )
+        assert_vk_err(
+            try vk_cmd_resolve_image(
+                mut ext, pstate, dev, cb, img_ms4, 0, img_res_hw, 0,
+                [vulkan_types.VkImageResolve {
+                    src_subresource: sub_layers, dst_subresource: sub_layers,
+                    dst_offset: vulkan_types.VkOffset3D { x: 3, y: 0, z: 0 },
+                    extent: vulkan_types.VkExtent3D { width: 2, height: 2, depth: 1 },
+                }],
+            ),
+            .InvalidArgument,
+        )
+
+        // Clear 4x MSAA to blue `(0, 0, 255, 255)` and `img_res_sub` to red `(255, 0, 0, 255)`.
+        vk_cmd_clear_color_image(ext, mut pstate, dev, cb, img_ms4, 0, .Float(0.0, 0.0, 1.0, 1.0), [full_color_range])?
+        vk_cmd_clear_color_image(ext, mut pstate, dev, cb, img_res_sub, 0, .Float(1.0, 0.0, 0.0, 1.0), [full_color_range])?
+        // Full-slice hardware resolve -> `img_res_hw`.
+        vk_cmd_resolve_image(
+            mut ext, pstate, dev, cb, img_ms4, 0, img_res_hw, 0,
+            [vulkan_types.VkImageResolve {
+                src_subresource: sub_layers, dst_subresource: sub_layers,
+                extent: vulkan_types.VkExtent3D { width: 4, height: 4, depth: 1 },
+            }],
+        )?
+        // Sub-region 2x2 shader resolve -> `img_res_sub` at `(2, 2)`.
+        vk_cmd_resolve_image(
+            mut ext, pstate, dev, cb, img_ms4, 0, img_res_sub, 0,
+            [vulkan_types.VkImageResolve {
+                src_subresource: sub_layers, dst_subresource: sub_layers,
+                src_offset: vulkan_types.VkOffset3D { x: 1, y: 1, z: 0 },
+                dst_offset: vulkan_types.VkOffset3D { x: 2, y: 2, z: 0 },
+                extent: vulkan_types.VkExtent3D { width: 2, height: 2, depth: 1 },
+            }],
+        )?
+        try {
+            vulkan_pipeline.vk_cmd_copy_image_to_buffer(mut pstate, dev, cb, img_res_hw, 0, rb_res_hw, [color_copy_2d(4, 4)])?
+            vulkan_pipeline.vk_cmd_copy_image_to_buffer(mut pstate, dev, cb, img_res_sub, 0, rb_res_sub, [color_copy_2d(4, 4)])?
+        } catch {
+            e => fail ExtError.Vk(e)
+        }
+
+        // Extended dynamic state helpers.
+        vk_cmd_set_viewport_with_count(ext, mut pstate, dev, cb, [vulkan_types.VkViewport { width: 4.0, height: 4.0, max_depth: 1.0 }])?
+        vk_cmd_set_scissor_with_count(ext, mut pstate, dev, cb, [vulkan_types.VkRect2D { extent: vulkan_types.VkExtent2D { width: 4, height: 4 } }])?
+        vk_cmd_set_cull_mode(ext, mut pstate, dev, cb, vulkan_types.VK_CULL_MODE_BACK_BIT)?
+        vk_cmd_set_front_face(ext, mut pstate, dev, cb, vulkan_types.VK_FRONT_FACE_CLOCKWISE)?
+        vk_cmd_set_primitive_topology(ext, mut pstate, dev, cb, vulkan_types.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)?
+
+        // `VK_KHR_push_descriptor` live compute dispatch: `out[0] = a[0] + b[0]`.
+        let push_dsl = vk_create_descriptor_set_layout_ext(
+            mut ext, mut dev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+            [
+                vulkan_resources.LayoutBindingSpec {
+                    binding: 0, descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    descriptor_count: 1, stage_flags: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT,
+                },
+                vulkan_resources.LayoutBindingSpec {
+                    binding: 1, descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    descriptor_count: 1, stage_flags: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT,
+                },
+            ],
+        )?
+        // Reject push layout with dynamic buffer or > 32 descriptors or UPDATE_AFTER_BIND.
+        assert_vk_err(
+            try vk_create_descriptor_set_layout_ext(
+                mut ext, mut dev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+                [vulkan_resources.LayoutBindingSpec {
+                    binding: 0, descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+                    descriptor_count: 1, stage_flags: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT,
+                }],
+            ),
+            .InvalidArgument,
+        )
+        assert_vk_err(
+            try vk_create_descriptor_set_layout_ext(
+                mut ext, mut dev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+                [vulkan_resources.LayoutBindingSpec {
+                    binding: 0, descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    descriptor_count: 33, stage_flags: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT,
+                }],
+            ),
+            .InvalidArgument,
+        )
+        let push_pl = try { vulkan_resources.vk_create_pipeline_layout(mut dev, 0, [push_dsl], [])? } catch { e => fail ExtError.Vk(e) }
+        let comp_msl = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void push_add(device const uint* src [[buffer(0)]], device uint* dst [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+    if (gid == 0u) { dst[0] = src[0] + 7u; }
+}
+"""
+        let csm = try { vulkan_pipeline.vk_create_shader_module(mut pstate, dev, .Msl(comp_msl))? } catch { e => fail ExtError.Vk(e) }
+        let cpsos = try {
+            vulkan_pipeline.vk_create_compute_pipelines(mut pstate, dev, vulkan_types.VkPipelineCache { raw: 0 }, [
+                vulkan_pipeline.ComputePipelineCreateInfo {
+                    stage: vulkan_pipeline.ShaderStageCreateInfo {
+                        stage: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT, module: csm, entry: "push_add",
+                    }
+                    layout: push_pl
+                    local_size: [1, 1, 1]
+                },
+            ])?
+        } catch {
+            e => fail ExtError.Vk(e)
+        }
+        let (p_in1, _pm1) = try { alloc_host_buf(mut dev, 16, buf_usage)? } catch { e => fail ExtError.Vk(e) }
+        let (p_in2, _pm2) = try { alloc_host_buf(mut dev, 16, buf_usage)? } catch { e => fail ExtError.Vk(e) }
+        let (p_out1, _pm3) = try { alloc_host_buf(mut dev, 16, buf_usage)? } catch { e => fail ExtError.Vk(e) }
+        let (p_out2, _pm4) = try { alloc_host_buf(mut dev, 16, buf_usage)? } catch { e => fail ExtError.Vk(e) }
+        let b10: [u8; 4] = [10, 0, 0, 0]
+        let b35: [u8; 4] = [35, 0, 0, 0]
+        try {
+            vulkan_resources.vk_write_buffer(dev, p_in1, 0, b10)?
+            vulkan_resources.vk_write_buffer(dev, p_in2, 0, b35)?
+            vulkan_pipeline.vk_cmd_bind_pipeline(mut pstate, cb, vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE, cpsos[0])?
+        } catch {
+            e => fail ExtError.Vk(e)
+        }
+        // First push binds both binding 0 (`p_in1`) and binding 1 (`p_out1`).
+        vk_cmd_push_descriptor_set_khr(
+            mut ext, mut pstate, mut dev, cb, vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE, push_pl, 0,
+            [
+                vulkan_resources.DescriptorWrite {
+                    dst_binding: 0, descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    buffers: [vulkan_types.VkDescriptorBufferInfo { buffer: p_in1.raw, offset: 0, range: 16 }],
+                },
+                vulkan_resources.DescriptorWrite {
+                    dst_binding: 1, descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    buffers: [vulkan_types.VkDescriptorBufferInfo { buffer: p_out1.raw, offset: 0, range: 16 }],
+                },
+            ],
+        )?
+        try { vulkan_pipeline.vk_cmd_dispatch(mut pstate, cb, 1, 1, 1)? } catch { e => fail ExtError.Vk(e) }
+        // Second push updates only binding 0 (`p_in2`) and binding 1 (`p_out2`) in separate incremental calls!
+        vk_cmd_push_descriptor_set_khr(
+            mut ext, mut pstate, mut dev, cb, vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE, push_pl, 0,
+            [vulkan_resources.DescriptorWrite {
+                dst_binding: 0, descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                buffers: [vulkan_types.VkDescriptorBufferInfo { buffer: p_in2.raw, offset: 0, range: 16 }],
+            }],
+        )?
+        vk_cmd_push_descriptor_set_khr(
+            mut ext, mut pstate, mut dev, cb, vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE, push_pl, 0,
+            [vulkan_resources.DescriptorWrite {
+                dst_binding: 1, descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                buffers: [vulkan_types.VkDescriptorBufferInfo { buffer: p_out2.raw, offset: 0, range: 16 }],
+            }],
+        )?
+        try { vulkan_pipeline.vk_cmd_dispatch(mut pstate, cb, 1, 1, 1)? } catch { e => fail ExtError.Vk(e) }
+
+        vk_cmd_end_debug_utils_label_ext(mut ext, pstate, dev, cb)?
+        vk_end_command_buffer_ext(mut ext, mut pstate, dev, cb)?
+        submit_ext_and_wait(mut ext, mut pstate, mut dev, queue, cb)?
+
+        // Verify exact GPU readbacks.
+        let got_buf: [u8; 64] = [0; 64]
+        try { vulkan_resources.vk_read_buffer(dev, buf, 0, mut got_buf)? } catch { e => fail ExtError.Vk(e) }
+        assert got_buf[0] == 0x10u8 && got_buf[1] == 0x40u8 && got_buf[2] == 0xC0u8 && got_buf[3] == 0xFFu8
+        assert std.bytes.load_u32_le(got_buf, 4) == 0xDEAD_BEEFu32
+        assert std.bytes.load_u32_le(got_buf, 32) == 0x5555_5555u32
+
+        let got_blit: [u8; 64] = [0; 64]
+        try { vulkan_resources.vk_read_buffer(dev, rb_blit, 0, mut got_blit)? } catch { e => fail ExtError.Vk(e) }
+        // RGBA (0x10, 0x40, 0xC0, 0xFF) at (0,0) -> BGRA bytes (0xC0, 0x40, 0x10, 0xFF) at Y-flipped (0,3).
+        assert px(got_blit, 4, 0, 3) == (0xC0u8, 0x40u8, 0x10u8, 0xFFu8)
+
+        let got_clr: [u8; 64] = [0; 64]
+        try { vulkan_resources.vk_read_buffer(dev, rb_clr, 0, mut got_clr)? } catch { e => fail ExtError.Vk(e) }
+        assert px(got_clr, 4, 2, 2) == (0u8, 255u8, 0u8, 255u8)
+
+        let got_hw: [u8; 64] = [0; 64]
+        try { vulkan_resources.vk_read_buffer(dev, rb_res_hw, 0, mut got_hw)? } catch { e => fail ExtError.Vk(e) }
+        assert px(got_hw, 4, 0, 0) == (0u8, 0u8, 255u8, 255u8)
+        assert px(got_hw, 4, 3, 3) == (0u8, 0u8, 255u8, 255u8)
+
+        let got_sub: [u8; 64] = [0; 64]
+        try { vulkan_resources.vk_read_buffer(dev, rb_res_sub, 0, mut got_sub)? } catch { e => fail ExtError.Vk(e) }
+        assert px(got_sub, 4, 0, 0) == (255u8, 0u8, 0u8, 255u8)
+        assert px(got_sub, 4, 2, 2) == (0u8, 0u8, 255u8, 255u8)
+        assert px(got_sub, 4, 3, 3) == (0u8, 0u8, 255u8, 255u8)
+        assert ext.live_object_counts().util_resolve_pipelines == 1
+
+        let got_p1: [u8; 4] = [0; 4]
+        let got_p2: [u8; 4] = [0; 4]
+        try {
+            vulkan_resources.vk_read_buffer(dev, p_out1, 0, mut got_p1)?
+            vulkan_resources.vk_read_buffer(dev, p_out2, 0, mut got_p2)?
+        } catch {
+            e => fail ExtError.Vk(e)
+        }
+        assert std.bytes.load_u32_le(got_p1, 0) == 17u32
+        assert std.bytes.load_u32_le(got_p2, 0) == 42u32
+
+        // Timeline semaphore forwarding helpers.
+        let tl = try {
+            vulkan_resources.vk_create_semaphore_with_type(
+                mut dev, 0, vulkan_types.VkSemaphoreTypeCreateInfo {
+                    semaphore_type: vulkan_types.VK_SEMAPHORE_TYPE_TIMELINE
+                    initial_value: 5
+                },
+            )?
+        } catch {
+            e => fail ExtError.Vk(e)
+        }
+        assert vk_get_semaphore_counter_value(ext, dev, tl)? == 5u64
+        vk_signal_semaphore(ext, mut dev, tl, 9u64)?
+        assert vk_wait_semaphores(ext, dev, [tl], [9u64], 0, 1_000_000u64)?.raw == vulkan_types.VK_SUCCESS
+
+        // Non-ext fast-path `vk_end_command_buffer_ext` (zero `ExtCmd`s -> delegates directly to `vulkan_pipeline`).
+        vk_begin_command_buffer_ext(mut ext, mut pstate, mut dev, cb, vulkan_pipeline.CommandBufferBeginInfo {})?
+        vk_cmd_fill_buffer(ext, mut pstate, dev, cb, buf, 0, 16, 0x1234_5678u32)?
+        vk_cmd_update_buffer(ext, mut pstate, dev, cb, buf, 4, [0x9Au8, 0xBCu8, 0xDEu8, 0xF0u8])?
+        vk_end_command_buffer_ext(mut ext, mut pstate, dev, cb)?
+        submit_ext_and_wait(mut ext, mut pstate, mut dev, queue, cb)?
+        let fast_rb: [u8; 8] = [0; 8]
+        try { vulkan_resources.vk_read_buffer(dev, buf, 0, mut fast_rb)? } catch { e => fail ExtError.Vk(e) }
+        assert std.bytes.load_u32_le(fast_rb, 0) == 0x1234_5678u32
+        assert std.bytes.load_u32_le(fast_rb, 4) == 0xF0DE_BC9Au32
+
+        vk_destroy_descriptor_set_layout_ext(mut ext, mut dev, push_dsl)?
+        ext.destroy_with_device(mut dev)?
+        ext.destroy_with_device(mut dev)?
+        pstate.destroy()
+        dev.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Ray tracing descriptors, 64-byte instance bitfields & SBT alignment
+// ---------------------------------------------------------------------------
+
+test "raytracing instance 64-byte bitfields sbt alignment and unsupported bridge" {
+    // Exact C-ABI size & alignment.
+    assert std.mem.size_of<vulkan_types.VkAccelerationStructureInstanceKHR>() == 64
+    assert std.mem.align_of<vulkan_types.VkAccelerationStructureInstanceKHR>() == 8
+    assert std.mem.size_of<vulkan_types.VkStridedDeviceAddressRegionKHR>() == 24
+    assert std.mem.align_of<vulkan_types.VkStridedDeviceAddressRegionKHR>() == 8
+
+    // Exact 64-byte bitfield pack/unpack + little-endian byte serialization round-trip.
+    let fields = AccelerationStructureInstanceFields {
+        transform: [
+            [1.0f32, 2.0f32, 3.0f32, 4.0f32],
+            [5.0f32, -6.5f32, 7.25f32, 8.0f32],
+            [0.0f32, 0.0f32, 1.0f32, 12.0f32],
+        ]
+        instance_custom_index: 0x0012_3456u32
+        mask: 0xA5u8
+        instance_sbt_record_offset: 0x00FE_DCBAu32
+        flags: VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR
+            | VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR
+        acceleration_structure_reference: 0x0123_4567_89AB_CDEFu64
+    }
+    let packed = pack_as_instance(fields)?
+    assert packed.instance_custom_index_and_mask == 0xA512_3456u32
+    assert packed.sbt_offset_and_flags == 0x05FE_DCBAu32
+    assert packed.acceleration_structure_reference == 0x0123_4567_89AB_CDEFu64
+
+    let raw_bytes = encode_as_instance_bytes(packed)
+    assert raw_bytes.len() == 64
+    assert std.bytes.load_u32_le(raw_bytes, 0) == std.f32.to_bits(1.0f32)
+    assert std.bytes.load_u32_le(raw_bytes, 44) == std.f32.to_bits(12.0f32)
+    assert std.bytes.load_u32_le(raw_bytes, 48) == 0xA512_3456u32
+    assert std.bytes.load_u32_le(raw_bytes, 52) == 0x05FE_DCBAu32
+    assert std.bytes.load_u64_le(raw_bytes, 56) == 0x0123_4567_89AB_CDEFu64
+    let decoded = decode_as_instance_bytes(raw_bytes)?
+    let unpacked = unpack_as_instance(decoded)
+    assert unpacked == fields
+
+    // Reject 24-bit field overflow and wrong byte lengths.
+    assert_vk_err(
+        try pack_as_instance(AccelerationStructureInstanceFields { instance_custom_index: 0x0100_0000 }),
+        .InvalidArgument,
+    )
+    assert_vk_err(
+        try pack_as_instance(AccelerationStructureInstanceFields { instance_sbt_record_offset: 0x0100_0000 }),
+        .InvalidArgument,
+    )
+    assert_vk_err(try decode_as_instance_bytes([0u8; 63]), .InvalidArgument)
+
+    // 32-byte ray group handle encode/decode.
+    let gh = encode_ray_group_handle(0xCAFE_BABEu64, 7u32)
+    assert gh.len() == 32
+    assert decode_ray_group_handle(gh) == .Some((0xCAFE_BABEu64, 7u32))
+
+    // SBT region alignment checks (64 B base, 32 B stride, raygen size == stride).
+    let good_rg = vulkan_types.VkStridedDeviceAddressRegionKHR { device_address: 64, stride: 32, size: 32 }
+    let good_hit = vulkan_types.VkStridedDeviceAddressRegionKHR { device_address: 128, stride: 64, size: 192 }
+    let empty_r = vulkan_types.VkStridedDeviceAddressRegionKHR {}
+    validate_sbt_region(good_rg, true)?
+    validate_sbt_region(good_hit, false)?
+    validate_sbt_region(empty_r, true)?
+    assert_vk_err(try validate_sbt_region(vulkan_types.VkStridedDeviceAddressRegionKHR {
+        device_address: 32, stride: 32, size: 32,
+    }, true), .InvalidAlignment)
+    assert_vk_err(try validate_sbt_region(vulkan_types.VkStridedDeviceAddressRegionKHR {
+        device_address: 64, stride: 16, size: 32,
+    }, false), .InvalidAlignment)
+    assert_vk_err(try validate_sbt_region(vulkan_types.VkStridedDeviceAddressRegionKHR {
+        device_address: 64, stride: 32, size: 64,
+    }, true), .InvalidArgument)
+    assert_vk_err(try validate_sbt_region(vulkan_types.VkStridedDeviceAddressRegionKHR {
+        device_address: 64, stride: 64, size: 32,
+    }, false), .InvalidArgument)
+    assert_vk_err(try validate_sbt_region(vulkan_types.VkStridedDeviceAddressRegionKHR {
+        device_address: 64, stride: 4128, size: 4128,
+    }, false), .InvalidArgument)
+    assert_vk_err(try validate_sbt_region(vulkan_types.VkStridedDeviceAddressRegionKHR {
+        device_address: std.u64.MAX - 63, stride: 32, size: 128,
+    }, false), .Overflow)
+
+    // Descriptor validation + live `UnsupportedBridge` checks.
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, vulkan_pipeline.SpirvTranslator.Unavailable } {
+        let dev = try { vulkan_resources.VulkanDevice.open_default()? } catch { e => fail ExtError.Vk(e) }
+        let pstate = try { vulkan_pipeline.VulkanPipelineState.new(dev)? } catch { e => fail ExtError.Vk(e) }
+        let ext = VulkanExtState.new(dev)?
+
+        let tri_info = AccelerationStructureBuildGeometryInfo {
+            ty: vulkan_types.VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR
+            flags: vulkan_types.VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
+            mode: vulkan_types.VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR
+            geometries: [AccelerationStructureGeometryInfo {
+                flags: vulkan_types.VK_GEOMETRY_OPAQUE_BIT_KHR
+                geometry: .Triangles(AccelerationStructureTriangles {
+                    vertex_format: vulkan_types.VK_FORMAT_R32G32B32_SFLOAT
+                    vertex_data: 0x1000
+                    vertex_stride: 12
+                    max_vertex: 2
+                    index_type: vulkan_types.VK_INDEX_TYPE_UINT32
+                    index_data: 0x2000
+                })
+            }]
+            dst_acceleration_structure: vulkan_types.VkAccelerationStructureKHR { raw: 1 }
+            scratch_data: 0x4000
+        }
+        let bnd = validate_as_build_geometry_info(tri_info, [1], true)?
+        assert bnd.total_primitives == 1 && bnd.vertex_or_aabb_bytes == 36 && bnd.index_bytes == 12
+
+        // Reject TLAS with triangle geometry, invalid AABB stride, and UPDATE without ALLOW_UPDATE.
+        assert_vk_err(try validate_as_build_geometry_info(AccelerationStructureBuildGeometryInfo {
+            ty: vulkan_types.VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR
+            geometries: [AccelerationStructureGeometryInfo {
+                geometry: .Triangles(AccelerationStructureTriangles { vertex_stride: 12 })
+            }]
+        }, [1], false), .InvalidArgument)
+        assert_vk_err(try validate_as_build_geometry_info(AccelerationStructureBuildGeometryInfo {
+            ty: vulkan_types.VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR
+            geometries: [AccelerationStructureGeometryInfo {
+                geometry: .Aabbs(AccelerationStructureAabbs { stride: 16 })
+            }]
+        }, [1], false), .InvalidArgument)
+        assert_vk_err(try validate_as_build_geometry_info(AccelerationStructureBuildGeometryInfo {
+            ty: vulkan_types.VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR
+            mode: vulkan_types.VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
+            flags: 0
+            geometries: []
+        }, [], false), .InvalidArgument)
+
+        assert_unsupported(
+            try vk_get_acceleration_structure_build_sizes_khr(
+                ext, dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, tri_info, [1],
+            ),
+            SEL_DEVICE_AS_SIZES,
+        )
+        let (as_buf, _am) = try {
+            alloc_host_buf(mut dev, 1024, vulkan_types.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)?
+        } catch {
+            e => fail ExtError.Vk(e)
+        }
+        assert_vk_err(
+            try vk_create_acceleration_structure_khr(ext, dev, vulkan_types.VkAccelerationStructureCreateInfoKHR {
+                buffer: as_buf.raw, offset: 64, size: 256,
+                ty: vulkan_types.VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+            }),
+            .InvalidAlignment,
+        )
+        assert_unsupported(
+            try vk_create_acceleration_structure_khr(ext, dev, vulkan_types.VkAccelerationStructureCreateInfoKHR {
+                buffer: as_buf.raw, offset: 0, size: 256,
+                ty: vulkan_types.VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+            }),
+            SEL_AS_NEW,
+        )
+        vk_destroy_acceleration_structure_khr(mut ext, dev, vulkan_types.VkAccelerationStructureKHR { raw: 0 })?
+        assert_unsupported(
+            try vk_get_acceleration_structure_device_address_khr(
+                ext, dev, vulkan_types.VkAccelerationStructureDeviceAddressInfoKHR { acceleration_structure: 1 },
+            ),
+            SEL_AS_GPU_RESOURCE_ID,
+        )
+
+        let cpool = try { vulkan_pipeline.vk_create_command_pool(mut pstate, dev, vulkan_pipeline.CommandPoolCreateInfo {})? } catch { e => fail ExtError.Vk(e) }
+        let cbs = try {
+            vulkan_pipeline.vk_allocate_command_buffers(mut pstate, dev, vulkan_pipeline.CommandBufferAllocateInfo {
+                command_pool: cpool, command_buffer_count: 1
+            })?
+        } catch {
+            e => fail ExtError.Vk(e)
+        }
+        let cb = cbs[0]
+        vk_begin_command_buffer_ext(mut ext, mut pstate, mut dev, cb, vulkan_pipeline.CommandBufferBeginInfo {})?
+        assert_unsupported(
+            try vk_cmd_build_acceleration_structures_khr(
+                ext, pstate, dev, cb, [tri_info],
+                [[vulkan_types.VkAccelerationStructureBuildRangeInfoKHR { primitive_count: 1 }]],
+            ),
+            SEL_COMPUTE_BUILD_AS,
+        )
+        let upd_info = AccelerationStructureBuildGeometryInfo {
+            ty: vulkan_types.VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR
+            flags: vulkan_types.VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR
+            mode: vulkan_types.VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
+            src_acceleration_structure: vulkan_types.VkAccelerationStructureKHR { raw: 1 }
+            dst_acceleration_structure: vulkan_types.VkAccelerationStructureKHR { raw: 1 }
+            geometries: [AccelerationStructureGeometryInfo {
+                geometry: .Triangles(AccelerationStructureTriangles {
+                    vertex_format: vulkan_types.VK_FORMAT_R32G32B32_SFLOAT
+                    vertex_data: 0x1000
+                    vertex_stride: 12
+                    max_vertex: 2
+                    index_type: vulkan_types.VK_INDEX_TYPE_NONE_KHR
+                })
+            }]
+            scratch_data: 0x4000
+        }
+        assert_unsupported(
+            try vk_cmd_build_acceleration_structures_khr(
+                ext, pstate, dev, cb, [upd_info],
+                [[vulkan_types.VkAccelerationStructureBuildRangeInfoKHR { primitive_count: 1 }]],
+            ),
+            SEL_COMPUTE_REFIT_AS,
+        )
+        assert_unsupported(
+            try vk_cmd_trace_rays_khr(ext, pstate, dev, cb, good_rg, empty_r, good_hit, empty_r, 8, 8, 1),
+            SEL_RT_PIPELINE_DISPATCH,
+        )
+
+        let pl = try { vulkan_resources.vk_create_pipeline_layout(mut dev, 0, [], [])? } catch { e => fail ExtError.Vk(e) }
+        let sm = try {
+            vulkan_pipeline.vk_create_shader_module(mut pstate, dev, .Msl("kernel void k() {}"))?
+        } catch {
+            e => fail ExtError.Vk(e)
+        }
+        assert_unsupported(
+            try vk_create_ray_tracing_pipelines_khr(ext, pstate, dev, [RayTracingPipelineCreateInfo {
+                stages: [vulkan_pipeline.ShaderStageCreateInfo {
+                    stage: vulkan_types.VK_SHADER_STAGE_RAYGEN_BIT_KHR, module: sm, entry: "rgen",
+                }]
+                groups: [RayTracingShaderGroupInfo { general_shader: 0 }]
+                layout: pl
+            }]),
+            SEL_DEVICE_SUPPORTS_RAYTRACING,
+        )
+        let hbuf: [u8; 32] = [0; 32]
+        assert_unsupported(
+            try vk_get_ray_tracing_shader_group_handles_khr(
+                ext, pstate, dev, vulkan_types.VkPipeline { raw: 1 }, 0, 1, hbuf,
+            ),
+            SEL_DEVICE_SUPPORTS_RAYTRACING,
+        )
+        assert RT_MISSING_SELECTORS.len() == 11
+        assert MISSING_PORT_METAL4_SELECTORS.len() == 21
+
+        ext.destroy()
+        pstate.destroy()
+        dev.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Cross-device rejection, extension registry honesty & idempotent destroy
+// ---------------------------------------------------------------------------
+
+test "cross-device rejection extension registry honesty and idempotent destroy" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, vulkan_pipeline.SpirvTranslator.Unavailable } {
+        let inst = try { vulkan_resources.vk_create_instance(vulkan_resources.InstanceCreateOptions {})? } catch {
+            e => fail ExtError.Vk(e)
+        }
+        let pds = vulkan_resources.vk_enumerate_physical_devices(inst)
+        let pd = pds[0]
+        let dev1 = try { vulkan_resources.vk_create_device(mut inst, pd, vulkan_resources.DeviceCreateOptions {})? } catch {
+            e => fail ExtError.Vk(e)
+        }
+        let dev2 = try { vulkan_resources.vk_create_device(mut inst, pd, vulkan_resources.DeviceCreateOptions {})? } catch {
+            e => fail ExtError.Vk(e)
+        }
+        let dev_a = try { vulkan_resources.VulkanDevice.open_default()? } catch { e => fail ExtError.Vk(e) }
+        let dev_b = try { vulkan_resources.VulkanDevice.open_default()? } catch { e => fail ExtError.Vk(e) }
+
+        let pstate1 = try { vulkan_pipeline.VulkanPipelineState.new(dev1)? } catch { e => fail ExtError.Vk(e) }
+        let ext1 = VulkanExtState.new(dev1)?
+        let ext_a = VulkanExtState.new(dev_a)?
+
+        let qp1 = vk_create_query_pool(mut ext1, dev1, QueryPoolCreateInfo { query_type: .Occlusion, query_count: 2 })?
+        // Cross-device rejection via distinct `VkDevice` handles AND distinct `open_default()` residency sets.
+        assert_vk_err(try vk_reset_query_pool(mut ext1, dev2, qp1, 0, 1), .InvalidHandle)
+        assert_vk_err(try vk_destroy_query_pool(mut ext1, dev2, qp1), .InvalidHandle)
+        assert_vk_err(try vk_create_query_pool(mut ext_a, dev_b, QueryPoolCreateInfo {
+            query_type: .Occlusion, query_count: 1,
+        }), .InvalidHandle)
+        let buf2 = try {
+            vulkan_resources.vk_create_buffer(mut dev2, vulkan_types.VkBufferCreateInfo {
+                size: 16, usage: vulkan_types.VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            })?
+        } catch {
+            e => fail ExtError.Vk(e)
+        }
+        assert_ext_err(try vk_set_debug_utils_object_name_ext(mut ext1, pstate1, dev1, DebugUtilsObjectNameInfo {
+            object_type: VK_OBJECT_TYPE_BUFFER, object_handle: buf2.raw, object_name: "wrong-dev",
+        }))
+
+        // Extension registry honesty.
+        let iexts = supported_instance_extensions()
+        assert has_ext(iexts, "VK_EXT_debug_utils")
+        let dexts = supported_device_extensions(dev1.mtl, dev1.config)
+        assert has_ext(dexts, "VK_EXT_host_query_reset")
+        assert has_ext(dexts, "VK_KHR_push_descriptor")
+        assert !has_ext(dexts, "VK_KHR_ray_tracing_pipeline")
+        assert !has_ext(dexts, "VK_KHR_acceleration_structure")
+        assert !has_ext(dexts, "VK_KHR_ray_query")
+        assert !has_ext(dexts, "VK_KHR_deferred_host_operations")
+        assert !has_ext(dexts, "VK_EXT_mesh_shader")
+        assert !has_ext(dexts, "VK_EXT_transform_feedback")
+        assert !has_ext(iexts, "VK_EXT_mesh_shader")
+
+        // `ext_proc_names()` contains only genuinely backed procs and no duplicates.
+        let procs = ext_proc_names()
+        assert procs.len() == 19
+        for i in 0u64..procs.len() {
+            assert vk_get_ext_proc_name(procs[i]).is_some()
+            for j in (i + 1)..procs.len() {
+                assert procs[i] != procs[j]
+            }
+            assert vk_get_instance_proc_name_ext(inst.handle, ["VK_EXT_debug_utils"], procs[i]).is_some()
+        }
+        assert vk_get_ext_proc_name("vkCmdTraceRaysKHR").is_none()
+        assert vk_get_ext_proc_name("vkCmdBuildAccelerationStructuresKHR").is_none()
+        assert vk_get_ext_proc_name("vkCreateRayTracingPipelinesKHR").is_none()
+        assert vk_get_ext_proc_name("vkCmdDrawMeshTasksEXT").is_none()
+        assert vk_get_ext_proc_name("vkCmdWriteTimestamp").is_none()
+        assert vk_get_ext_proc_name("vkCmdWriteTimestamp2").is_none()
+        // Extension enablement gating on device proc lookup.
+        assert vk_get_device_proc_name_ext(dev1.handle, [], "vkCmdPushDescriptorSetKHR").is_none()
+        assert vk_get_device_proc_name_ext(dev1.handle, ["VK_KHR_push_descriptor"], "vkCmdPushDescriptorSetKHR").is_some()
+        assert vk_get_device_proc_name_ext(dev1.handle, [], "vkResetQueryPoolEXT").is_none()
+        assert vk_get_device_proc_name_ext(dev1.handle, ["VK_EXT_host_query_reset"], "vkResetQueryPoolEXT").is_some()
+        assert vk_get_instance_proc_name_ext(inst.handle, [], "vkSetDebugUtilsObjectNameEXT").is_none()
+
+        // Idempotent `.destroy()` and post-destroy rejection.
+        assert !ext1.is_destroyed()
+        ext1.destroy()
+        assert ext1.is_destroyed()
+        assert ext1.live_object_counts().total() == 0
+        ext1.destroy()
+        assert ext1.is_destroyed()
+        assert_vk_err(try vk_reset_query_pool(mut ext1, dev1, qp1, 0, 1), .InvalidHandle)
+
+        ext_a.destroy()
+        pstate1.destroy()
+        dev1.destroy()
+        dev2.destroy()
+        dev_a.destroy()
+        dev_b.destroy()
+        inst.destroy()
+    }
+}

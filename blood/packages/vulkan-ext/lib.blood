@@ -1,0 +1,604 @@
+/// Core error type (`ExtError`), owned per-device `VulkanExtState` (zero global/TLS
+/// slots, idempotent `.destroy()`), cross-device validation, `non_empty_label` guard,
+/// missing `port-metal4` bridge selector catalog, and shared arithmetic helpers for
+/// `vulkan_ext`.
+namespace vulkan_ext
+
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical error type for `vulkan_ext` operations.
+///
+/// Operations requiring a Metal 4 selector absent from `port_metal4` fail honestly
+/// with `ExtError.UnsupportedBridge("port_metal4::<exact_missing_op>")` — never by
+/// fabricating timestamps, pixel counts, or acceleration-structure sizes.
+@derive(Eq, Show)
+pub enum ExtError {
+    /// Underlying Vulkan 1.0-1.3 handle, bounds, alignment, or status-code error.
+    Vk(vulkan_types.VkError)
+    /// Requested operation requires a `port_metal4` selector not yet exposed.
+    UnsupportedBridge(str)
+    /// Invalid Vulkan query pool state transition (e.g. begin before reset).
+    InvalidQueryState { message: str }
+    /// Underlying `port_metal4` bridge error.
+    Metal(port_metal4.MetalError)
+    /// Underlying `metal_core` error.
+    Core(metal_core.CoreError)
+}
+
+/// Map an `ExtError` to a representative negative Vulkan `VkResult` code.
+pub fn ExtError.to_vk_result(err: ExtError) -> i32 {
+    match err {
+        .Vk(e) => e.to_vk_result()
+        .UnsupportedBridge(_) => vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT
+        .InvalidQueryState { .. } => vulkan_types.VK_ERROR_UNKNOWN
+        .Metal(e) => vulkan_resources.err_from_metal(e).to_vk_result()
+        .Core(e) => vulkan_resources.err_from_core(e).to_vk_result()
+    }
+}
+
+/// Return the missing bridge selector string when `err` is `UnsupportedBridge`.
+pub fn ExtError.bridge_selector(err: ExtError) -> Option<str> {
+    match err {
+        .UnsupportedBridge(sel) => .Some(sel.clone())
+        _ => .None
+    }
+}
+
+/// Return `true` iff `err` is `UnsupportedBridge(expected)`.
+pub fn ExtError.is_unsupported_bridge(err: ExtError, expected: str) -> bool {
+    match err {
+        .UnsupportedBridge(sel) => sel == expected
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Missing `port_metal4` bridge selector constants & honest gap catalog
+// ---------------------------------------------------------------------------
+
+pub const SEL_COUNTER_HEAP_NEW: str = "port_metal4::counter_heap_new"
+pub const SEL_CB_WRITE_TIMESTAMP: str = "port_metal4::cb_write_timestamp_into_heap"
+pub const SEL_ENC_WRITE_TIMESTAMP: str = "port_metal4::enc_write_timestamp_into_heap"
+pub const SEL_COMPUTE_RESOLVE_COUNTER_HEAP: str = "port_metal4::compute_enc_resolve_counter_heap"
+pub const SEL_COUNTER_SET_STATISTICS: str = "port_metal4::counter_set_statistics"
+pub const SEL_TRANSFORM_FEEDBACK_QUERY: str = "port_metal4::transform_feedback_query"
+pub const SEL_WRITE_AS_COMPACTED_SIZE: str = "port_metal4::compute_enc_write_compacted_acceleration_structure_size"
+pub const SEL_WRITE_AS_SERIALIZED_SIZE: str = "port_metal4::compute_enc_write_serialized_acceleration_structure_size"
+pub const SEL_RENDER_PASS_MULTI_VIS_BUF: str = "port_metal4::render_pass_multi_visibility_buffer"
+pub const SEL_CB_INSERT_DEBUG_SIGNPOST: str = "port_metal4::cb_insert_debug_signpost"
+pub const SEL_DEVICE_SUPPORTS_RAYTRACING: str = "port_metal4::device_supports_raytracing"
+pub const SEL_DEVICE_AS_SIZES: str = "port_metal4::device_acceleration_structure_sizes"
+pub const SEL_AS_NEW: str = "port_metal4::acceleration_structure_new"
+pub const SEL_AS_GPU_RESOURCE_ID: str = "port_metal4::acceleration_structure_gpu_resource_id"
+pub const SEL_COMPUTE_BUILD_AS: str = "port_metal4::compute_enc_build_acceleration_structure"
+pub const SEL_COMPUTE_REFIT_AS: str = "port_metal4::compute_enc_refit_acceleration_structure"
+pub const SEL_COMPUTE_COPY_AS: str = "port_metal4::compute_enc_copy_acceleration_structure"
+pub const SEL_COMPUTE_COMPACT_AS: str = "port_metal4::compute_enc_compact_acceleration_structure"
+pub const SEL_VISIBLE_FN_TABLE_NEW: str = "port_metal4::visible_function_table_new"
+pub const SEL_INTERSECTION_FN_TABLE_NEW: str = "port_metal4::intersection_function_table_new"
+pub const SEL_RT_PIPELINE_DISPATCH: str = "port_metal4::rt_pipeline_dispatch"
+
+/// Record documenting one missing `port_metal4` bridge selector and the Metal /
+/// Vulkan APIs blocked by it.
+@derive(Eq)
+pub struct BridgeSelectorGap {
+    pub selector: str
+    pub metal_api: str
+    pub vulkan_ops: str
+}
+
+/// Complete, exact catalog of missing `port_metal4` selectors encountered by `vulkan_ext`.
+pub const MISSING_PORT_METAL4_SELECTORS: [BridgeSelectorGap; 21] = [
+    BridgeSelectorGap {
+        selector: SEL_CB_INSERT_DEBUG_SIGNPOST
+        metal_api: "-[MTL4CommandBuffer insertDebugSignpost:] (outside-encoder labels emulate via push/pop debug group)"
+        vulkan_ops: "vkCmdInsertDebugUtilsLabelEXT (outside an active encoder)"
+    },
+    BridgeSelectorGap {
+        selector: SEL_COUNTER_HEAP_NEW
+        metal_api: "-[MTLDevice newCounterHeapWithDescriptor:error:]"
+        vulkan_ops: "vkCreateQueryPool(VK_QUERY_TYPE_TIMESTAMP)"
+    },
+    BridgeSelectorGap {
+        selector: SEL_CB_WRITE_TIMESTAMP
+        metal_api: "-[MTL4CommandBuffer writeTimestampIntoHeap:atIndex:]"
+        vulkan_ops: "vkCmdWriteTimestamp, vkCmdWriteTimestamp2"
+    },
+    BridgeSelectorGap {
+        selector: SEL_ENC_WRITE_TIMESTAMP
+        metal_api: "-[MTL4CommandEncoder writeTimestampIntoHeap:atIndex:]"
+        vulkan_ops: "vkCmdWriteTimestamp (inside active render/compute encoder)"
+    },
+    BridgeSelectorGap {
+        selector: SEL_COMPUTE_RESOLVE_COUNTER_HEAP
+        metal_api: "-[MTL4ComputeCommandEncoder resolveCounterHeap:withRange:intoBuffer:waitFence:updateFence:]"
+        vulkan_ops: "vkGetQueryPoolResults / vkCmdCopyQueryPoolResults (Timestamp)"
+    },
+    BridgeSelectorGap {
+        selector: SEL_COUNTER_SET_STATISTICS
+        metal_api: "-[MTLDevice counterSets] / MTLCommonCounterSetStatistic"
+        vulkan_ops: "vkCreateQueryPool(VK_QUERY_TYPE_PIPELINE_STATISTICS)"
+    },
+    BridgeSelectorGap {
+        selector: SEL_TRANSFORM_FEEDBACK_QUERY
+        metal_api: "No native Metal transform-feedback stream counter API"
+        vulkan_ops: "vkCreateQueryPool(VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT)"
+    },
+    BridgeSelectorGap {
+        selector: SEL_WRITE_AS_COMPACTED_SIZE
+        metal_api: "-[MTL4ComputeCommandEncoder writeCompactedAccelerationStructureSize:toBuffer:]"
+        vulkan_ops: "vkCreateQueryPool(VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR)"
+    },
+    BridgeSelectorGap {
+        selector: SEL_WRITE_AS_SERIALIZED_SIZE
+        metal_api: "No native Metal 4 bridge selector for AS serialization size"
+        vulkan_ops: "vkCreateQueryPool(VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR)"
+    },
+    BridgeSelectorGap {
+        selector: SEL_RENDER_PASS_MULTI_VIS_BUF
+        metal_api: "MTL4RenderPassDescriptor supports a single visibilityResultBuffer per pass"
+        vulkan_ops: "Multiple occlusion queries spanning >32768-entry chunks in one render pass"
+    },
+    BridgeSelectorGap {
+        selector: SEL_DEVICE_SUPPORTS_RAYTRACING
+        metal_api: "-[MTLDevice supportsRaytracing]"
+        vulkan_ops: "vkCreateRayTracingPipelinesKHR, vkGetRayTracingShaderGroupHandlesKHR"
+    },
+    BridgeSelectorGap {
+        selector: SEL_DEVICE_AS_SIZES
+        metal_api: "-[MTLDevice accelerationStructureSizesWithDescriptor:]"
+        vulkan_ops: "vkGetAccelerationStructureBuildSizesKHR"
+    },
+    BridgeSelectorGap {
+        selector: SEL_AS_NEW
+        metal_api: "-[MTLDevice newAccelerationStructureWithSize:]"
+        vulkan_ops: "vkCreateAccelerationStructureKHR"
+    },
+    BridgeSelectorGap {
+        selector: SEL_AS_GPU_RESOURCE_ID
+        metal_api: "-[MTLAccelerationStructure gpuResourceID]"
+        vulkan_ops: "vkGetAccelerationStructureDeviceAddressKHR"
+    },
+    BridgeSelectorGap {
+        selector: SEL_COMPUTE_BUILD_AS
+        metal_api: "-[MTL4ComputeCommandEncoder buildAccelerationStructure:descriptor:scratchBuffer:]"
+        vulkan_ops: "vkCmdBuildAccelerationStructuresKHR (BUILD)"
+    },
+    BridgeSelectorGap {
+        selector: SEL_COMPUTE_REFIT_AS
+        metal_api: "-[MTL4ComputeCommandEncoder refitAccelerationStructure:descriptor:destination:scratchBuffer:]"
+        vulkan_ops: "vkCmdBuildAccelerationStructuresKHR (UPDATE)"
+    },
+    BridgeSelectorGap {
+        selector: SEL_COMPUTE_COPY_AS
+        metal_api: "-[MTL4ComputeCommandEncoder copyAccelerationStructure:toAccelerationStructure:]"
+        vulkan_ops: "vkCmdCopyAccelerationStructureKHR (CLONE)"
+    },
+    BridgeSelectorGap {
+        selector: SEL_COMPUTE_COMPACT_AS
+        metal_api: "-[MTL4ComputeCommandEncoder copyAndCompactAccelerationStructure:toAccelerationStructure:]"
+        vulkan_ops: "vkCmdCopyAccelerationStructureKHR (COMPACT)"
+    },
+    BridgeSelectorGap {
+        selector: SEL_VISIBLE_FN_TABLE_NEW
+        metal_api: "-[MTLComputePipelineState newVisibleFunctionTableWithDescriptor:]"
+        vulkan_ops: "VK_KHR_ray_tracing_pipeline SBT function tables"
+    },
+    BridgeSelectorGap {
+        selector: SEL_INTERSECTION_FN_TABLE_NEW
+        metal_api: "-[MTLComputePipelineState newIntersectionFunctionTableWithDescriptor:]"
+        vulkan_ops: "VK_KHR_ray_tracing_pipeline procedural intersection tables"
+    },
+    BridgeSelectorGap {
+        selector: SEL_RT_PIPELINE_DISPATCH
+        metal_api: "Linked RT pipeline / MTLVisibleFunctionTable / MTLIntersectionFunctionTable dispatch"
+        vulkan_ops: "vkCmdTraceRaysKHR"
+    },
+]
+
+// ---------------------------------------------------------------------------
+// Shared guards, error conversions, and overflow-checked arithmetic
+// ---------------------------------------------------------------------------
+
+/// Return `label` if non-empty, otherwise `fallback` (never passes `""` to Metal).
+/// If both are empty, returns `"vk-ext"`.
+pub fn non_empty_label(label: str, fallback: str) -> str {
+    if !label.is_empty() {
+        return label.clone()
+    }
+    if !fallback.is_empty() {
+        return fallback.clone()
+    }
+    "vk-ext"
+}
+
+priv fn checked_add_u64(a: u64, b: u64) -> u64 fails { ExtError } {
+    try { std.u64.checked_add(a, b)? } catch { std.Overflow { .. } => fail .Vk(.Overflow) }
+}
+
+priv fn checked_mul_u64(a: u64, b: u64) -> u64 fails { ExtError } {
+    try { std.u64.checked_mul(a, b)? } catch { std.Overflow { .. } => fail .Vk(.Overflow) }
+}
+
+priv fn checked_add_u32(a: u32, b: u32) -> u32 fails { ExtError } {
+    try { std.u32.checked_add(a, b)? } catch { std.Overflow { .. } => fail .Vk(.Overflow) }
+}
+
+priv fn checked_add_i32_to_u32(base: i32, len: u32) -> u64 fails { ExtError } {
+    if base < 0 {
+        fail .Vk(.InvalidArgument)
+    }
+    checked_add_u64(base.to_u64(), len.to_u64())?
+}
+
+priv fn resolve_remaining_u32(total: u32, base: u32, count: u32, sentinel: u32) -> u32 fails { ExtError } {
+    if base >= total {
+        fail .Vk(.InvalidArgument)
+    }
+    let resolved = if count == sentinel { total - base } else { count }
+    if resolved == 0 {
+        fail .Vk(.InvalidArgument)
+    }
+    let end = checked_add_u32(base, resolved)?
+    if end > total {
+        fail .Vk(.InvalidArgument)
+    }
+    resolved
+}
+
+priv fn alloc_zeroed_shared_buffer(
+    mtl: metal_core.device.Device,
+    bytes: u64,
+    label: str,
+) -> port_metal4.Buffer needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtError } {
+    let alloc_len = std.num.max(bytes, 16u64)
+    let opts = port_metal4.RESOURCE_STORAGE_SHARED | port_metal4.RESOURCE_HAZARD_UNTRACKED
+    let safe_lbl = non_empty_label(label, "vk-ext-buf")
+    let buf = try { port_metal4.Buffer.new(mtl.dev, alloc_len, opts, safe_lbl)? } catch {
+        e => fail .Metal(e)
+    }
+    zero_shared_buffer_range(buf, 0, alloc_len)?
+    mtl.add_resident(buf.handle())
+    buf
+}
+
+priv fn zero_shared_buffer_range(
+    buf: port_metal4.Buffer,
+    offset: u64,
+    len: u64,
+) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    if len == 0 {
+        return
+    }
+    let zeros: [u8; 4096] = [0; 4096]
+    let pos: u64 = 0
+    while pos < len {
+        let take = std.num.min(len - pos, 4096u64)
+        let res = try buf.write(offset + pos, zeros[0..take])
+        if res is .Err(e) {
+            fail .Metal(e)
+        }
+        pos += take
+    }
+}
+
+/// Verify `ext` is alive and belongs to `dev` (checking both logical `VkDevice`
+/// handle and per-device `MTLResidencySet` identity so even two standalone
+/// `VulkanDevice.open_default()` instances cannot alias).
+pub fn ensure_state_device(
+    ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+) fails { ExtError } {
+    if ext.destroyed {
+        fail .Vk(.InvalidHandle)
+    }
+    if ext.device_handle.raw != dev.handle.raw
+        || ext.residency_bits != dev.mtl.residency.handle().bits() {
+        fail .Vk(.InvalidHandle)
+    }
+}
+
+priv fn ensure_pipeline_device(
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+) fails { ExtError } {
+    if pstate.is_destroyed() || pstate.device_handle.raw != dev.handle.raw {
+        fail .Vk(.InvalidHandle)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-command-buffer recorded extension commands & push-descriptor tracking
+// ---------------------------------------------------------------------------
+
+/// Extension command recorded alongside `vulkan_pipeline.CommandBufferObj.commands`.
+pub enum ExtCmd {
+    ResetQueryPool {
+        pool: vulkan_types.VkQueryPool
+        first_query: u32
+        query_count: u32
+    }
+    BeginQuery {
+        pool: vulkan_types.VkQueryPool
+        query: u32
+        flags: u32
+    }
+    EndQuery {
+        pool: vulkan_types.VkQueryPool
+        query: u32
+    }
+    CopyQueryPoolResults {
+        pool: vulkan_types.VkQueryPool
+        first_query: u32
+        query_count: u32
+        dst_buffer: vulkan_types.VkBuffer
+        dst_offset: u64
+        stride: u64
+        flags: u32
+    }
+    ResolveImage {
+        src_image: vulkan_types.VkImage
+        dst_image: vulkan_types.VkImage
+        regions: Vec<vulkan_types.VkImageResolve>
+    }
+    BeginDebugLabel {
+        label: str
+    }
+    EndDebugLabel
+    InsertDebugLabel {
+        label: str
+    }
+}
+
+/// Extension command anchored immediately before `commands[at_index]`.
+pub struct AnchoredExtCmd {
+    pub at_index: u64
+    pub cmd: ExtCmd
+}
+
+/// Currently active occlusion query on a recording command buffer.
+@derive(Copy, Eq, Show)
+pub struct ActiveQuery {
+    pub pool: vulkan_types.VkQueryPool
+    pub query: u32
+    pub opened_in_rp: bool
+}
+
+/// Key identifying a `(bind_point, set)` push-descriptor slot on a command buffer.
+@derive(Copy, Eq, Hash, Show)
+pub struct PushSetSlotKey {
+    pub bind_point: u32
+    pub set: u32
+}
+
+/// Single push-descriptor set snapshot allocated from an internal pool.
+@derive(Copy, Eq, Show)
+pub struct OwnedPushSet {
+    pub pool: vulkan_types.VkDescriptorPool
+    pub set: vulkan_types.VkDescriptorSet
+}
+
+/// Per-command-buffer extension recording state held inside `VulkanExtState`.
+pub struct ExtCbState {
+    pub cmds: Vec<AnchoredExtCmd> = []
+    pub active_occlusion: Option<ActiveQuery> = .None
+    pub debug_label_depth: u32 = 0
+    pub rp_debug_label_base: u32 = 0
+    pub finalized: bool = false
+    pub last_cmd_len: u64 = 0
+    pub touched_pools: Vec<u64> = []
+    pub current_push_sets: Map<PushSetSlotKey, vulkan_types.VkDescriptorSet> = Map.new()
+    pub owned_push_sets: Vec<OwnedPushSet> = []
+}
+
+/// Lazily compiled internal MSL utility pipelines owned by `VulkanExtState`.
+pub struct UtilPipelineCache {
+    pub library: port_metal4.Library
+    pub copy_query_pso: port_metal4.ComputePipeline
+    pub fill_u32_pso: port_metal4.ComputePipeline
+    pub blit_pipelines: Map<u64, port_metal4.RenderPipeline>
+    pub resolve_pipelines: Map<u64, port_metal4.RenderPipeline>
+    pub depth_write_dss: port_metal4.DepthStencilState
+}
+
+pub fn UtilPipelineCache.empty() -> UtilPipelineCache {
+    UtilPipelineCache {
+        library: port_metal4.Library.null()
+        copy_query_pso: port_metal4.ComputePipeline.null()
+        fill_u32_pso: port_metal4.ComputePipeline.null()
+        blit_pipelines: Map.new()
+        resolve_pipelines: Map.new()
+        depth_write_dss: port_metal4.DepthStencilState.null()
+    }
+}
+
+/// Snapshot of live tracked object counts inside `VulkanExtState` (72 B; intentionally non-`Copy`).
+@derive(Default, Eq, Show)
+pub struct LiveExtCounts {
+    pub query_pools: u64 = 0
+    pub acceleration_structures: u64 = 0
+    pub push_descriptor_layouts: u64 = 0
+    pub push_descriptor_pools: u64 = 0
+    pub tracked_command_buffers: u64 = 0
+    pub debug_object_names: u64 = 0
+    pub util_blit_pipelines: u64 = 0
+    pub util_resolve_pipelines: u64 = 0
+    pub has_copy_query_pipeline: bool = false
+    pub has_fill_pipeline: bool = false
+    pub has_util_library: bool = false
+}
+
+/// Return total live tracked entries and cached pipelines inside `c`.
+pub fn LiveExtCounts.total(c: LiveExtCounts) -> u64 {
+    let extra: u64 = (if c.has_copy_query_pipeline { 1u64 } else { 0u64 })
+        + (if c.has_fill_pipeline { 1u64 } else { 0u64 })
+        + (if c.has_util_library { 1u64 } else { 0u64 })
+    c.query_pools + c.acceleration_structures + c.push_descriptor_layouts
+        + c.push_descriptor_pools + c.tracked_command_buffers + c.debug_object_names
+        + c.util_blit_pipelines + c.util_resolve_pipelines + extra
+}
+
+/// Owned per-device state for `vulkan_ext`.
+///
+/// Holds zero global or TLS slots. Call `ext.destroy()` (or `ext.destroy_with_device(mut dev)`
+/// to also reclaim internal push-descriptor pools before `dev.destroy()`) prior to
+/// `VulkanPipelineState.destroy()` and `VulkanDevice.destroy()` while idle.
+pub struct VulkanExtState {
+    pub device_handle: vulkan_types.VkDevice
+    priv residency_bits: u64
+    pub compiler: port_metal4.Compiler
+    pub query_pools: vulkan_types.HandleTable<QueryPoolObj>
+    pub acceleration_structures: vulkan_types.HandleTable<AccelerationStructureObj>
+    pub push_descriptor_layouts: Map<u64, Vec<vulkan_resources.VkDescriptorPoolSize>>
+    pub push_descriptor_pools: Vec<vulkan_types.VkDescriptorPool>
+    pub cb_states: Map<u64, ExtCbState>
+    pub object_names: Map<u64, str>
+    pub util_cache: UtilPipelineCache
+    /// Resident 16-byte shared buffer holding little-endian `1u64` at offset `0`
+    /// for GPU-ordered query availability writes via `ComputeEncoder.copy_buffer`.
+    pub one_u64_buf: port_metal4.Buffer
+    priv mtl: metal_core.device.Device
+    priv destroyed: bool
+}
+
+/// Create a fresh `VulkanExtState` bound to `dev`.
+pub fn VulkanExtState.new(
+    dev: vulkan_resources.VulkanDevice,
+) -> VulkanExtState needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtError } {
+    let compiler = try { port_metal4.Compiler.new(dev.mtl.dev)? } catch {
+        e => fail .Metal(e)
+    }
+    let one_buf = match (try alloc_zeroed_shared_buffer(dev.mtl, 16, "vk-ext-one-u64")) {
+        .Ok(b) => b
+        .Err(e) => {
+            port_metal4.release(compiler.handle())
+            fail e
+        }
+    }
+    let one_bytes: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut one_bytes, 0, 1u64)
+    if (try one_buf.write(0, one_bytes)) is .Err(e) {
+        dev.mtl.remove_resident(one_buf.handle())
+        port_metal4.release(one_buf.handle())
+        port_metal4.release(compiler.handle())
+        fail .Metal(e)
+    }
+    VulkanExtState {
+        device_handle: dev.handle
+        residency_bits: dev.mtl.residency.handle().bits()
+        compiler: compiler
+        query_pools: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_QUERY_POOL)
+        acceleration_structures: vulkan_types.HandleTable.with_tag(
+            vulkan_types.HANDLE_TAG_ACCELERATION_STRUCTURE,
+        )
+        push_descriptor_layouts: Map.new()
+        push_descriptor_pools: []
+        cb_states: Map.new()
+        object_names: Map.new()
+        util_cache: UtilPipelineCache.empty()
+        one_u64_buf: one_buf
+        mtl: dev.mtl.clone()
+        destroyed: false
+    }
+}
+
+/// Return `true` after `.destroy()` has been called.
+pub fn VulkanExtState.is_destroyed(ext: VulkanExtState) -> bool {
+    ext.destroyed
+}
+
+/// Return live tracked counts inside `ext`.
+pub fn VulkanExtState.live_object_counts(ext: VulkanExtState) -> LiveExtCounts {
+    LiveExtCounts {
+        query_pools: ext.query_pools.len()
+        acceleration_structures: ext.acceleration_structures.len()
+        push_descriptor_layouts: ext.push_descriptor_layouts.len()
+        push_descriptor_pools: ext.push_descriptor_pools.len()
+        tracked_command_buffers: ext.cb_states.len()
+        debug_object_names: ext.object_names.len()
+        util_blit_pipelines: ext.util_cache.blit_pipelines.len()
+        util_resolve_pipelines: ext.util_cache.resolve_pipelines.len()
+        has_copy_query_pipeline: !ext.util_cache.copy_query_pso.is_null()
+        has_fill_pipeline: !ext.util_cache.fill_u32_pso.is_null()
+        has_util_library: !ext.util_cache.library.is_null()
+    }
+}
+
+/// Idempotently release internal push-descriptor pools owned on `dev`, then call
+/// `ext.destroy()`. Propagates the first `VkError` encountered while destroying
+/// internal pools only after completing `ext.destroy()`.
+pub fn VulkanExtState.destroy_with_device(
+    mut ext: VulkanExtState,
+    mut dev: vulkan_resources.VulkanDevice,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtError } {
+    if ext.destroyed {
+        return
+    }
+    let first_err: Option<vulkan_types.VkError> = .None
+    if ext.device_handle.raw == dev.handle.raw
+        && ext.residency_bits == dev.mtl.residency.handle().bits() {
+        for i in 0u64..ext.push_descriptor_pools.len() {
+            let pool = ext.push_descriptor_pools[i]
+            if dev.descriptor_pools.contains(pool.raw) {
+                match (try vulkan_resources.vk_destroy_descriptor_pool(mut dev, pool)) {
+                    .Ok(_) => {}
+                    .Err(e) => if first_err.is_none() {
+                        first_err = .Some(e)
+                    }
+                }
+            }
+        }
+    }
+    ext.destroy()
+    if first_err is .Some(e) {
+        fail .Vk(e)
+    }
+}
+
+/// Idempotently release every Metal handle, residency registration, query pool,
+/// cached utility pipeline, and handle-table entry owned by `ext`.
+pub fn VulkanExtState.destroy(
+    mut ext: VulkanExtState,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if ext.destroyed {
+        return
+    }
+    ext.destroyed = true
+
+    let qhs = ext.query_pools.handles()
+    for i in 0u64..qhs.len() {
+        if ext.query_pools.remove(qhs[i]) is .Some(qp) {
+            release_query_pool_obj(ext.mtl, move qp)
+        }
+    }
+    let ahs = ext.acceleration_structures.handles()
+    for i in 0u64..ahs.len() {
+        if ext.acceleration_structures.remove(ahs[i]) is .Some(as_obj) {
+            release_acceleration_structure_obj(ext.mtl, move as_obj)
+        }
+    }
+
+    let empty_layouts: Map<u64, Vec<vulkan_resources.VkDescriptorPoolSize>> = Map.new()
+    ext.push_descriptor_layouts = move empty_layouts
+    ext.push_descriptor_pools = []
+
+    let empty_cbs: Map<u64, ExtCbState> = Map.new()
+    ext.cb_states = move empty_cbs
+
+    let empty_names: Map<u64, str> = Map.new()
+    ext.object_names = move empty_names
+
+    let uc = std.mem.replace(mut ext.util_cache, UtilPipelineCache.empty())
+    release_util_pipeline_cache(move uc)
+
+    if !ext.one_u64_buf.is_null() {
+        ext.mtl.remove_resident(ext.one_u64_buf.handle())
+        port_metal4.release(ext.one_u64_buf.handle())
+        ext.one_u64_buf = port_metal4.Buffer.null()
+    }
+    if !ext.compiler.is_null() {
+        port_metal4.release(ext.compiler.handle())
+        ext.compiler = port_metal4.Compiler.null()
+    }
+    ext.mtl.commit_residency()
+}

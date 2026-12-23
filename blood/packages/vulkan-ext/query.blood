@@ -1,0 +1,876 @@
+/// Vulkan 1.0-1.3 query pools (`VkQueryPool`) backed by Metal 4 visibility-result
+/// buffers (`Occlusion`) and honest `ExtError.UnsupportedBridge` rejections for query
+/// types whose `port_metal4` selectors (`MTL4CounterHeap`, `MTLCommonCounterSetStatistic`,
+/// transform-feedback counters, acceleration-structure size queries) are absent.
+///
+/// Follows Vulkan 1.3 specification strictly:
+/// - Overflow-safe `first_query + query_count <= count` checks.
+/// - Per-query state machine (`Uninitialized -> Reset -> Active -> Ended`).
+/// - Occlusion visibility buffers chunked at `MAX_VIS_CHUNK_ENTRIES` (`32_768` entries,
+///   256 KiB) to avoid Apple AGX's 15-bit `setVisibilityResultMode:offset:` truncation.
+/// - Strict `stride` alignment (`8` for `64_BIT`, `4` otherwise) and `stride >= needed`
+///   when `query_count > 1` (does NOT replicate `query.rs`'s `stride == 0` quirk).
+namespace vulkan_ext
+
+/// Maximum occlusion visibility entries per `MTLBuffer` (256 KiB; avoids AGX 15-bit offset limit).
+pub const MAX_VIS_CHUNK_ENTRIES: u32 = 32_768
+/// Maximum entries per `MTL4CounterHeap` (for when `port_metal4::counter_heap_new` lands).
+pub const MAX_COUNTER_HEAP_ENTRIES: u32 = 4_096
+/// Number of core Vulkan 1.0 pipeline-statistic counter slots (`bits 0..=10`).
+pub const PIPELINE_STAT_SLOTS: u32 = 11
+
+/// `VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT` (extension 29, offset 4).
+pub const VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: u32 = 1_000_028_004
+/// `VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR` (extension 151, offset 1).
+pub const VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR: u32 = 1_000_150_001
+
+priv const ALL_QUERY_RESULT_FLAGS: u32 = vulkan_types.VK_QUERY_RESULT_64_BIT
+    | vulkan_types.VK_QUERY_RESULT_WAIT_BIT
+    | vulkan_types.VK_QUERY_RESULT_WITH_AVAILABILITY_BIT
+    | vulkan_types.VK_QUERY_RESULT_PARTIAL_BIT
+
+/// Typed Vulkan `VkQueryType` enum covering all 6 query pool kinds.
+@derive(Copy, Eq, Hash, Show)
+pub enum VkQueryType {
+    Occlusion
+    PipelineStatistics
+    Timestamp
+    TransformFeedbackStream
+    AccelerationStructureCompactedSize
+    AccelerationStructureSerializationSize
+}
+
+/// Convert a raw Vulkan `VkQueryType` (`u32`) constant into `VkQueryType`.
+pub fn VkQueryType.from_raw(raw: u32) -> Option<VkQueryType> {
+    if raw == vulkan_types.VK_QUERY_TYPE_OCCLUSION {
+        return .Some(.Occlusion)
+    }
+    if raw == vulkan_types.VK_QUERY_TYPE_PIPELINE_STATISTICS {
+        return .Some(.PipelineStatistics)
+    }
+    if raw == vulkan_types.VK_QUERY_TYPE_TIMESTAMP {
+        return .Some(.Timestamp)
+    }
+    if raw == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT {
+        return .Some(.TransformFeedbackStream)
+    }
+    if raw == vulkan_types.VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR {
+        return .Some(.AccelerationStructureCompactedSize)
+    }
+    if raw == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR {
+        return .Some(.AccelerationStructureSerializationSize)
+    }
+    .None
+}
+
+/// Convert `VkQueryType` back to its raw Vulkan `VkQueryType` (`u32`) value.
+pub fn VkQueryType.to_raw(qt: VkQueryType) -> u32 {
+    match qt {
+        .Occlusion => vulkan_types.VK_QUERY_TYPE_OCCLUSION
+        .PipelineStatistics => vulkan_types.VK_QUERY_TYPE_PIPELINE_STATISTICS
+        .Timestamp => vulkan_types.VK_QUERY_TYPE_TIMESTAMP
+        .TransformFeedbackStream => VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT
+        .AccelerationStructureCompactedSize =>
+            vulkan_types.VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR
+        .AccelerationStructureSerializationSize =>
+            VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR
+    }
+}
+
+/// Lifecycle state of an individual query slot inside a `VkQueryPool`.
+///
+/// Valid transitions:
+/// - `Uninitialized -> Reset` (`vkResetQueryPool` / `vkCmdResetQueryPool`)
+/// - `Reset -> Active` (`vkCmdBeginQuery`)
+/// - `Active -> Ended` (`vkCmdEndQuery`)
+/// - `Ended -> Reset` (`vkResetQueryPool` / `vkCmdResetQueryPool`)
+/// - `Reset -> Reset` (idempotent reset)
+@derive(Copy, Eq, Hash, Show)
+pub enum QueryState {
+    Uninitialized
+    Reset
+    Active
+    Ended
+}
+
+/// Typed creation descriptor for `vk_create_query_pool`.
+@derive(Copy, Eq, Show)
+pub struct QueryPoolCreateInfo {
+    pub flags: u32 = 0
+    pub query_type: VkQueryType = .Occlusion
+    pub query_count: u32 = 0
+    pub pipeline_statistics: u32 = 0
+}
+
+/// Latest queue timeline submission that wrote to a `VkQueryPool` (72 B; intentionally non-`Copy`).
+@derive(Eq)
+pub struct QuerySubmitRef {
+    pub timeline: metal_core.sync.SharedEvent
+    pub seq: u64
+}
+
+/// Owned `VkQueryPool` backing storage and per-query state machine.
+pub struct QueryPoolObj {
+    pub query_type: VkQueryType
+    pub count: u32
+    pub pipeline_statistics: u32
+    /// Chunked shared, resident `MTLBuffer`s (`u64` per entry, `<= 32_768` entries/chunk).
+    pub vis_chunks: Vec<port_metal4.Buffer>
+    /// Shared, resident `count * 8` byte buffer (`0` = unavailable, `1` = available).
+    pub availability: port_metal4.Buffer
+    /// Tracked host-side/recording-side query state machine (`len == count`).
+    pub states: Vec<QueryState>
+    /// Retained latest queue timeline `(event, seq)` for `VK_QUERY_RESULT_WAIT_BIT`.
+    pub last_submit: Option<QuerySubmitRef>
+}
+
+/// Location of one occlusion query slot inside its 256 KiB visibility chunk.
+@derive(Copy, Eq)
+pub struct OcclusionChunkSlot {
+    pub chunk_index: u32
+    pub buffer: port_metal4.Buffer
+    pub local_index: u32
+    pub byte_offset: u64
+}
+
+priv fn release_query_pool_obj(
+    mtl: metal_core.device.Device,
+    move qp: QueryPoolObj,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if qp.last_submit is .Some(sr) {
+        metal_core.sync.SharedEvent.close(move sr.timeline)
+    }
+    for i in 0u64..qp.vis_chunks.len() {
+        let h = qp.vis_chunks[i].handle()
+        if !h.is_null() {
+            mtl.remove_resident(h)
+            port_metal4.release(h)
+        }
+    }
+    if !qp.availability.is_null() {
+        mtl.remove_resident(qp.availability.handle())
+        port_metal4.release(qp.availability.handle())
+    }
+}
+
+/// Query GPU timestamp period in nanoseconds/tick via `port_metal4.Device.timestamp_frequency`,
+/// returning `.None` if the runtime reports `0` Hz.
+pub fn vk_get_timestamp_period_ns(
+    dev: vulkan_resources.VulkanDevice,
+) -> Option<f64> needs { port_metal4.Metal4Ffi } {
+    let freq = dev.mtl.dev.timestamp_frequency()
+    if freq == 0 {
+        return .None
+    }
+    .Some(1_000_000_000.0 / freq.to_f64())
+}
+
+priv fn check_query_range(total: u32, first_query: u32, query_count: u32) -> u32 fails { ExtError } {
+    let end = checked_add_u32(first_query, query_count)?
+    if end > total {
+        fail .Vk(.InvalidArgument)
+    }
+    end
+}
+
+priv fn validate_query_result_layout(
+    query_count: u32,
+    stride: u64,
+    flags: u32,
+) -> (u64, u64) fails { ExtError } {
+    if (flags & (std.u32.MAX ^ ALL_QUERY_RESULT_FLAGS)) != 0 {
+        fail .Vk(.InvalidArgument)
+    }
+    let is_64 = (flags & vulkan_types.VK_QUERY_RESULT_64_BIT) != 0
+    let with_avail = (flags & vulkan_types.VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0
+    let elem: u64 = if is_64 { 8 } else { 4 }
+    let needed: u64 = if with_avail { elem * 2 } else { elem }
+    if query_count == 0 {
+        return (needed, 0)
+    }
+    if stride != 0 && (stride % elem) != 0 {
+        fail .Vk(.InvalidAlignment)
+    }
+    if query_count > 1 {
+        if stride < needed {
+            fail .Vk(.InvalidArgument)
+        }
+        let step_span = checked_mul_u64((query_count - 1).to_u64(), stride)?
+        let total = checked_add_u64(step_span, needed)?
+        return (needed, total)
+    }
+    (needed, needed)
+}
+
+/// Resolve `(chunk_index, buffer, local_index, byte_offset)` for occlusion query `query`.
+pub fn vk_query_pool_occlusion_chunk(
+    ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+    query_pool: vulkan_types.VkQueryPool,
+    query: u32,
+) -> OcclusionChunkSlot fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    let _ = try { ext.query_pools.validate(query_pool.raw)? } catch { e => fail .Vk(e) }
+    let .Some(qp) = ext.query_pools.get_view(query_pool.raw) else { fail .Vk(.InvalidHandle) }
+    if qp.query_type != .Occlusion {
+        fail .Vk(.InvalidArgument)
+    }
+    if query >= qp.count {
+        fail .Vk(.InvalidArgument)
+    }
+    let idx = query / MAX_VIS_CHUNK_ENTRIES
+    let local = query % MAX_VIS_CHUNK_ENTRIES
+    OcclusionChunkSlot {
+        chunk_index: idx
+        buffer: qp.vis_chunks[idx.to_u64()]
+        local_index: local
+        byte_offset: local.to_u64() * 8
+    }
+}
+
+/// Compute chunk index and local byte offset for a raw query index (pure helper).
+pub fn occlusion_chunk_coords(query: u32) -> (u32, u32, u64) {
+    let idx = query / MAX_VIS_CHUNK_ENTRIES
+    let local = query % MAX_VIS_CHUNK_ENTRIES
+    (idx, local, local.to_u64() * 8)
+}
+
+/// Create a `VkQueryPool` from a typed `QueryPoolCreateInfo`.
+///
+/// `Occlusion` is backed by chunked 256 KiB shared/resident Metal 4 visibility-result
+/// buffers and a shared availability buffer. Unbacked query types return honest
+/// `ExtError.UnsupportedBridge("port_metal4::<exact_missing_op>")`.
+pub fn vk_create_query_pool(
+    mut ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+    info: QueryPoolCreateInfo,
+) -> vulkan_types.VkQueryPool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    if info.flags != 0 || info.query_count == 0 {
+        fail .Vk(.InvalidArgument)
+    }
+    match info.query_type {
+        .Occlusion => {}
+        .Timestamp => fail .UnsupportedBridge(SEL_COUNTER_HEAP_NEW)
+        .PipelineStatistics => fail .UnsupportedBridge(SEL_COUNTER_SET_STATISTICS)
+        .TransformFeedbackStream => fail .UnsupportedBridge(SEL_TRANSFORM_FEEDBACK_QUERY)
+        .AccelerationStructureCompactedSize => fail .UnsupportedBridge(SEL_WRITE_AS_COMPACTED_SIZE)
+        .AccelerationStructureSerializationSize => fail .UnsupportedBridge(SEL_WRITE_AS_SERIALIZED_SIZE)
+    }
+
+    let chunks: Vec<port_metal4.Buffer> = []
+    let rem = info.query_count
+    while rem > 0 {
+        let take = std.num.min(rem, MAX_VIS_CHUNK_ENTRIES)
+        let bytes = checked_mul_u64(take.to_u64(), 8)?
+        let res = try alloc_zeroed_shared_buffer(dev.mtl, bytes, "vk-query-vis")
+        match res {
+            .Ok(b) => chunks.push(b)
+            .Err(e) => {
+                for i in 0u64..chunks.len() {
+                    dev.mtl.remove_resident(chunks[i].handle())
+                    port_metal4.release(chunks[i].handle())
+                }
+                fail e
+            }
+        }
+        rem -= take
+    }
+    let avail_bytes = checked_mul_u64(info.query_count.to_u64(), 8)?
+    let avail = match (try alloc_zeroed_shared_buffer(dev.mtl, avail_bytes, "vk-query-avail")) {
+        .Ok(b) => b
+        .Err(e) => {
+            for i in 0u64..chunks.len() {
+                dev.mtl.remove_resident(chunks[i].handle())
+                port_metal4.release(chunks[i].handle())
+            }
+            fail e
+        }
+    }
+    let states: Vec<QueryState> = Vec.with_capacity(info.query_count.to_u64())
+    for _ in 0u32..info.query_count {
+        states.push(.Uninitialized)
+    }
+    let obj = QueryPoolObj {
+        query_type: .Occlusion
+        count: info.query_count
+        pipeline_statistics: 0
+        vis_chunks: move chunks
+        availability: avail
+        states: move states
+        last_submit: .None
+    }
+    let raw = try { ext.query_pools.insert(move obj)? } catch { e => fail .Vk(e) }
+    vulkan_types.VkQueryPool { raw }
+}
+
+/// Create a `VkQueryPool` from a raw C-ABI `vulkan_types.VkQueryPoolCreateInfo`.
+pub fn vk_create_query_pool_raw(
+    mut ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+    info: vulkan_types.VkQueryPoolCreateInfo,
+) -> vulkan_types.VkQueryPool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    let .Some(qt) = VkQueryType.from_raw(info.query_type) else {
+        fail .Vk(vulkan_resources.err_feature_not_present())
+    }
+    vk_create_query_pool(mut ext, dev, QueryPoolCreateInfo {
+        flags: info.flags
+        query_type: qt
+        query_count: info.query_count
+        pipeline_statistics: info.pipeline_statistics
+    })?
+}
+
+/// Destroy `query_pool` (`VK_NULL_HANDLE` is a valid no-op per Vulkan spec).
+pub fn vk_destroy_query_pool(
+    mut ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+    query_pool: vulkan_types.VkQueryPool,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    if query_pool.raw == vulkan_types.VK_NULL_HANDLE {
+        return
+    }
+    let qp = try { ext.query_pools.remove_checked(query_pool.raw)? } catch { e => fail .Vk(e) }
+    let _ = ext.object_names.remove(query_pool.raw)
+    release_query_pool_obj(dev.mtl, move qp)
+}
+
+/// Inspect the tracked `QueryState` of `query` inside `query_pool`.
+pub fn vk_query_pool_state(
+    ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+    query_pool: vulkan_types.VkQueryPool,
+    query: u32,
+) -> QueryState fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    let _ = try { ext.query_pools.validate(query_pool.raw)? } catch { e => fail .Vk(e) }
+    let .Some(qp) = ext.query_pools.get_view(query_pool.raw) else { fail .Vk(.InvalidHandle) }
+    if query >= qp.count {
+        fail .Vk(.InvalidArgument)
+    }
+    qp.states[query.to_u64()]
+}
+
+/// Record that `queue`'s timeline sequence `seq` may write to `query_pool`
+/// (used by `VK_QUERY_RESULT_WAIT_BIT`).
+pub fn vk_query_pool_note_submit(
+    mut ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+    query_pool: vulkan_types.VkQueryPool,
+    timeline: metal_core.sync.SharedEvent,
+    seq: u64,
+) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    let _ = try { ext.query_pools.validate(query_pool.raw)? } catch { e => fail .Vk(e) }
+    let shared = timeline.share()
+    let incoming: Option<QuerySubmitRef> = .Some(QuerySubmitRef { timeline: shared, seq })
+    let prev: Option<QuerySubmitRef> = ext.query_pools.with_mut(query_pool.raw) { mut qp =>
+        let next = std.mem.replace(mut incoming, .None)
+        std.mem.replace(mut qp.last_submit, move next)
+    } ?? .None
+    if prev is .Some(old) {
+        metal_core.sync.SharedEvent.close(move old.timeline)
+    }
+}
+
+/// Vulkan 1.2 host-side `vkResetQueryPool` (`VK_EXT_host_query_reset`).
+///
+/// Zeroes `availability[first..end]` and backing visibility slots, and transitions
+/// those queries to `QueryState.Reset`. Rejects overflow, OOB, and resetting any
+/// currently `Active` query.
+pub fn vk_reset_query_pool(
+    mut ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+    query_pool: vulkan_types.VkQueryPool,
+    first_query: u32,
+    query_count: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    let (avail_buf, end, chunks_to_zero): (port_metal4.Buffer, u32, Vec<(port_metal4.Buffer, u64, u64)>) = {
+        let _ = try { ext.query_pools.validate(query_pool.raw)? } catch { e => fail .Vk(e) }
+        let .Some(qp) = ext.query_pools.get_view(query_pool.raw) else { fail .Vk(.InvalidHandle) }
+        let e = check_query_range(qp.count, first_query, query_count)?
+        for q in first_query..e {
+            if qp.states[q.to_u64()] == .Active {
+                fail .InvalidQueryState { message: "cannot host-reset an active query" }
+            }
+        }
+        let spans: Vec<(port_metal4.Buffer, u64, u64)> = []
+        let q = first_query
+        while q < e {
+            let idx = q / MAX_VIS_CHUNK_ENTRIES
+            let local = q % MAX_VIS_CHUNK_ENTRIES
+            let take = std.num.min(e - q, MAX_VIS_CHUNK_ENTRIES - local)
+            spans.push((qp.vis_chunks[idx.to_u64()], local.to_u64() * 8, take.to_u64() * 8))
+            q += take
+        }
+        (qp.availability, e, move spans)
+    }
+    if query_count == 0 {
+        return
+    }
+    zero_shared_buffer_range(avail_buf, first_query.to_u64() * 8, query_count.to_u64() * 8)?
+    for i in 0u64..chunks_to_zero.len() {
+        let (buf, off, len) = chunks_to_zero[i]
+        zero_shared_buffer_range(buf, off, len)?
+    }
+    let _ = ext.query_pools.with_mut(query_pool.raw) { mut qp =>
+        for q in first_query..end {
+            qp.states[q.to_u64()] = .Reset
+        }
+    }
+}
+
+/// Alias for `vk_reset_query_pool` (`VK_EXT_host_query_reset`).
+pub fn vk_reset_query_pool_ext(
+    mut ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+    query_pool: vulkan_types.VkQueryPool,
+    first_query: u32,
+    query_count: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    vk_reset_query_pool(mut ext, dev, query_pool, first_query, query_count)?
+}
+
+priv fn take_or_init_cb_state(
+    mut ext: VulkanExtState,
+    cb_raw: u64,
+    cur_cmd_len: u64,
+) -> ExtCbState {
+    match ext.cb_states.remove(cb_raw) {
+        .Some(st) => {
+            if st.finalized || cur_cmd_len < st.last_cmd_len {
+                // Command buffer was reset/re-begun directly via `vulkan_pipeline`.
+                ExtCbState {
+                    last_cmd_len: cur_cmd_len
+                    owned_push_sets: move st.owned_push_sets
+                }
+            } else {
+                move st
+            }
+        }
+        .None => ExtCbState { last_cmd_len: cur_cmd_len }
+    }
+}
+
+priv fn note_touched_pool(mut st: ExtCbState, pool_raw: u64) {
+    for i in 0u64..st.touched_pools.len() {
+        if st.touched_pools[i] == pool_raw {
+            return
+        }
+    }
+    st.touched_pools.push(pool_raw)
+}
+
+/// Record `vkCmdResetQueryPool` onto `cb` (must be recording outside a render pass).
+pub fn vk_cmd_reset_query_pool(
+    mut ext: VulkanExtState,
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    query_pool: vulkan_types.VkQueryPool,
+    first_query: u32,
+    query_count: u32,
+) fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    ensure_pipeline_device(pstate, dev)?
+    let (cb_st, in_rp, cmd_len) = {
+        let obj = try { pstate.command_buffers.get_checked_view(cb.raw)? } catch { e => fail .Vk(e) }
+        (obj.state, obj.in_render_pass, obj.commands.len())
+    }
+    if cb_st != .Recording || in_rp {
+        fail .Vk(.InvalidArgument)
+    }
+    let end = {
+        let _ = try { ext.query_pools.validate(query_pool.raw)? } catch { e => fail .Vk(e) }
+        let .Some(qp) = ext.query_pools.get_view(query_pool.raw) else { fail .Vk(.InvalidHandle) }
+        let e = check_query_range(qp.count, first_query, query_count)?
+        for q in first_query..e {
+            if qp.states[q.to_u64()] == .Active {
+                fail .InvalidQueryState { message: "cannot reset an active query" }
+            }
+        }
+        e
+    }
+    let _ = ext.query_pools.with_mut(query_pool.raw) { mut qp =>
+        for q in first_query..end {
+            qp.states[q.to_u64()] = .Reset
+        }
+    }
+    if query_count == 0 {
+        return
+    }
+    let st = take_or_init_cb_state(mut ext, cb.raw, cmd_len)
+    st.last_cmd_len = cmd_len
+    note_touched_pool(mut st, query_pool.raw)
+    st.cmds.push(AnchoredExtCmd {
+        at_index: cmd_len
+        cmd: .ResetQueryPool { pool: query_pool, first_query, query_count }
+    })
+    ext.cb_states.insert(cb.raw, move st)
+}
+
+/// Record `vkCmdBeginQuery` onto `cb` (`Reset -> Active`).
+///
+/// Enforces Vulkan 1.3 state rules: the query must be in `Reset` state (never
+/// `Uninitialized`, `Active`, or `Ended`), and at most one occlusion query may be
+/// active at a time on `cb`.
+pub fn vk_cmd_begin_query(
+    mut ext: VulkanExtState,
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    query_pool: vulkan_types.VkQueryPool,
+    query: u32,
+    flags: u32,
+) fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    ensure_pipeline_device(pstate, dev)?
+    if (flags & (std.u32.MAX ^ vulkan_types.VK_QUERY_CONTROL_PRECISE_BIT)) != 0 {
+        fail .Vk(.InvalidArgument)
+    }
+    let (cb_st, in_rp, cmd_len) = {
+        let obj = try { pstate.command_buffers.get_checked_view(cb.raw)? } catch { e => fail .Vk(e) }
+        (obj.state, obj.in_render_pass, obj.commands.len())
+    }
+    if cb_st != .Recording {
+        fail .Vk(.InvalidArgument)
+    }
+    {
+        let _ = try { ext.query_pools.validate(query_pool.raw)? } catch { e => fail .Vk(e) }
+        let .Some(qp) = ext.query_pools.get_view(query_pool.raw) else { fail .Vk(.InvalidHandle) }
+        if query >= qp.count {
+            fail .Vk(.InvalidArgument)
+        }
+        if qp.states[query.to_u64()] != .Reset {
+            fail .InvalidQueryState { message: "query must be in Reset state before vkCmdBeginQuery" }
+        }
+    }
+    let st = take_or_init_cb_state(mut ext, cb.raw, cmd_len)
+    if st.active_occlusion.is_some() {
+        ext.cb_states.insert(cb.raw, move st)
+        fail .InvalidQueryState { message: "an occlusion query is already active on this command buffer" }
+    }
+    let _ = ext.query_pools.with_mut(query_pool.raw) { mut qp =>
+        qp.states[query.to_u64()] = .Active
+    }
+    st.last_cmd_len = cmd_len
+    st.active_occlusion = .Some(ActiveQuery {
+        pool: query_pool
+        query: query
+        opened_in_rp: in_rp
+    })
+    note_touched_pool(mut st, query_pool.raw)
+    st.cmds.push(AnchoredExtCmd {
+        at_index: cmd_len
+        cmd: .BeginQuery { pool: query_pool, query, flags }
+    })
+    ext.cb_states.insert(cb.raw, move st)
+}
+
+/// Record `vkCmdEndQuery` onto `cb` (`Active -> Ended`).
+pub fn vk_cmd_end_query(
+    mut ext: VulkanExtState,
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    query_pool: vulkan_types.VkQueryPool,
+    query: u32,
+) fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    ensure_pipeline_device(pstate, dev)?
+    let (cb_st, in_rp, cmd_len) = {
+        let obj = try { pstate.command_buffers.get_checked_view(cb.raw)? } catch { e => fail .Vk(e) }
+        (obj.state, obj.in_render_pass, obj.commands.len())
+    }
+    if cb_st != .Recording {
+        fail .Vk(.InvalidArgument)
+    }
+    {
+        let _ = try { ext.query_pools.validate(query_pool.raw)? } catch { e => fail .Vk(e) }
+        let .Some(qp) = ext.query_pools.get_view(query_pool.raw) else { fail .Vk(.InvalidHandle) }
+        if query >= qp.count {
+            fail .Vk(.InvalidArgument)
+        }
+    }
+    let st = take_or_init_cb_state(mut ext, cb.raw, cmd_len)
+    let .Some(act) = st.active_occlusion else {
+        ext.cb_states.insert(cb.raw, move st)
+        fail .InvalidQueryState { message: "no active query to end on this command buffer" }
+    }
+    if act.pool.raw != query_pool.raw || act.query != query {
+        ext.cb_states.insert(cb.raw, move st)
+        fail .InvalidQueryState { message: "vkCmdEndQuery does not match active query" }
+    }
+    if act.opened_in_rp != in_rp {
+        ext.cb_states.insert(cb.raw, move st)
+        fail .InvalidQueryState { message: "query must begin and end in the same render pass scope" }
+    }
+    let _ = ext.query_pools.with_mut(query_pool.raw) { mut qp =>
+        qp.states[query.to_u64()] = .Ended
+    }
+    st.last_cmd_len = cmd_len
+    st.active_occlusion = .None
+    st.cmds.push(AnchoredExtCmd {
+        at_index: cmd_len
+        cmd: .EndQuery { pool: query_pool, query }
+    })
+    ext.cb_states.insert(cb.raw, move st)
+}
+
+/// Record `vkCmdWriteTimestamp` onto `cb`.
+///
+/// Validates device, command buffer recording state, and rejects non-timestamp live
+/// pools before returning honest `ExtError.UnsupportedBridge("port_metal4::cb_write_timestamp_into_heap")`.
+pub fn vk_cmd_write_timestamp(
+    ext: VulkanExtState,
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    pipeline_stage: u32,
+    query_pool: vulkan_types.VkQueryPool,
+    query: u32,
+) fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    ensure_pipeline_device(pstate, dev)?
+    let cb_st = {
+        let obj = try { pstate.command_buffers.get_checked_view(cb.raw)? } catch { e => fail .Vk(e) }
+        obj.state
+    }
+    if cb_st != .Recording {
+        fail .Vk(.InvalidArgument)
+    }
+    // Vulkan 1.0: `pipelineStage` must be a single valid stage bit.
+    if std.u32.popcount(pipeline_stage) != 1 {
+        fail .Vk(.InvalidArgument)
+    }
+    if query_pool.raw == vulkan_types.VK_NULL_HANDLE {
+        fail .Vk(.NullHandle)
+    }
+    if ext.query_pools.get_view(query_pool.raw) is .Some(qp) {
+        if qp.query_type != .Timestamp {
+            fail .Vk(.InvalidArgument)
+        }
+        if query >= qp.count {
+            fail .Vk(.InvalidArgument)
+        }
+    }
+    fail .UnsupportedBridge(SEL_CB_WRITE_TIMESTAMP)
+}
+
+/// Record Vulkan 1.3 `vkCmdWriteTimestamp2` onto `cb`.
+///
+/// Validates device, command buffer recording state, single stage bit (or `NONE`), and
+/// live pool type before returning honest
+/// `ExtError.UnsupportedBridge("port_metal4::cb_write_timestamp_into_heap")`.
+pub fn vk_cmd_write_timestamp2(
+    ext: VulkanExtState,
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    stage: u64,
+    query_pool: vulkan_types.VkQueryPool,
+    query: u32,
+) fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    ensure_pipeline_device(pstate, dev)?
+    let cb_st = {
+        let obj = try { pstate.command_buffers.get_checked_view(cb.raw)? } catch { e => fail .Vk(e) }
+        obj.state
+    }
+    if cb_st != .Recording {
+        fail .Vk(.InvalidArgument)
+    }
+    if std.u64.popcount(stage) > 1 {
+        fail .Vk(.InvalidArgument)
+    }
+    if query_pool.raw == vulkan_types.VK_NULL_HANDLE {
+        fail .Vk(.NullHandle)
+    }
+    if ext.query_pools.get_view(query_pool.raw) is .Some(qp) {
+        if qp.query_type != .Timestamp {
+            fail .Vk(.InvalidArgument)
+        }
+        if query >= qp.count {
+            fail .Vk(.InvalidArgument)
+        }
+    }
+    fail .UnsupportedBridge(SEL_CB_WRITE_TIMESTAMP)
+}
+
+/// Record `vkCmdCopyQueryPoolResults` onto `cb` (must be recording outside a render pass).
+///
+/// During `vk_end_command_buffer_ext`, dispatches the lazily compiled
+/// `vk_ext_copy_query_results` MSL compute kernel respecting `64_BIT`,
+/// `WITH_AVAILABILITY_BIT`, `PARTIAL_BIT`, and `stride`, across chunk boundaries.
+pub fn vk_cmd_copy_query_pool_results(
+    mut ext: VulkanExtState,
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    query_pool: vulkan_types.VkQueryPool,
+    first_query: u32,
+    query_count: u32,
+    dst_buffer: vulkan_types.VkBuffer,
+    dst_offset: u64,
+    stride: u64,
+    flags: u32,
+) fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    ensure_pipeline_device(pstate, dev)?
+    let (cb_st, in_rp, cmd_len) = {
+        let obj = try { pstate.command_buffers.get_checked_view(cb.raw)? } catch { e => fail .Vk(e) }
+        (obj.state, obj.in_render_pass, obj.commands.len())
+    }
+    if cb_st != .Recording || in_rp {
+        fail .Vk(.InvalidArgument)
+    }
+    let is_64 = (flags & vulkan_types.VK_QUERY_RESULT_64_BIT) != 0
+    let align: u64 = if is_64 { 8 } else { 4 }
+    if (dst_offset % align) != 0 {
+        fail .Vk(.InvalidAlignment)
+    }
+    let (_, span) = validate_query_result_layout(query_count, stride, flags)?
+    {
+        let _ = try { ext.query_pools.validate(query_pool.raw)? } catch { e => fail .Vk(e) }
+        let .Some(qp) = ext.query_pools.get_view(query_pool.raw) else { fail .Vk(.InvalidHandle) }
+        let _ = check_query_range(qp.count, first_query, query_count)?
+    }
+    {
+        let b = try { dev.buffers.get_checked_view(dst_buffer.raw)? } catch { e => fail .Vk(e) }
+        if b.mtl.is_none() {
+            fail .Vk(.InvalidArgument)
+        }
+        let end = checked_add_u64(dst_offset, span)?
+        if end > b.size {
+            fail .Vk(.InvalidArgument)
+        }
+    }
+    if query_count == 0 {
+        return
+    }
+    let st = take_or_init_cb_state(mut ext, cb.raw, cmd_len)
+    st.last_cmd_len = cmd_len
+    note_touched_pool(mut st, query_pool.raw)
+    st.cmds.push(AnchoredExtCmd {
+        at_index: cmd_len
+        cmd: .CopyQueryPoolResults {
+            pool: query_pool
+            first_query: first_query
+            query_count: query_count
+            dst_buffer: dst_buffer
+            dst_offset: dst_offset
+            stride: stride
+            flags: flags
+        }
+    })
+    ext.cb_states.insert(cb.raw, move st)
+}
+
+/// Host-side `vkGetQueryPoolResults` writing little-endian results into `dst`.
+///
+/// Returns `VK_SUCCESS` when all queries in `[first_query, first_query + query_count)`
+/// are available, or `VK_NOT_READY` when one or more queries are not yet available.
+/// Unavailable slots are left untouched unless `VK_QUERY_RESULT_PARTIAL_BIT` is set;
+/// when `VK_QUERY_RESULT_WITH_AVAILABILITY_BIT` is set, `0` or `1` is always written.
+pub fn vk_get_query_pool_results(
+    ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+    query_pool: vulkan_types.VkQueryPool,
+    first_query: u32,
+    query_count: u32,
+    mut dst: [u8],
+    stride: u64,
+    flags: u32,
+) -> vulkan_types.VkResult needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    let (_, span) = validate_query_result_layout(query_count, stride, flags)?
+    let (avail_buf, last_sub, vis_reads): (
+        port_metal4.Buffer,
+        Option<QuerySubmitRef>,
+        Vec<(port_metal4.Buffer, u64)>,
+    ) = {
+        let _ = try { ext.query_pools.validate(query_pool.raw)? } catch { e => fail .Vk(e) }
+        let .Some(qp) = ext.query_pools.get_view(query_pool.raw) else { fail .Vk(.InvalidHandle) }
+        let _ = check_query_range(qp.count, first_query, query_count)?
+        let reads: Vec<(port_metal4.Buffer, u64)> = Vec.with_capacity(query_count.to_u64())
+        for i in 0u32..query_count {
+            let q = first_query + i
+            let idx = q / MAX_VIS_CHUNK_ENTRIES
+            let local = q % MAX_VIS_CHUNK_ENTRIES
+            reads.push((qp.vis_chunks[idx.to_u64()], local.to_u64() * 8))
+        }
+        let ls: Option<QuerySubmitRef> = match qp.last_submit {
+            .Some(sr) => .Some(QuerySubmitRef { timeline: sr.timeline.share(), seq: sr.seq })
+            .None => .None
+        }
+        (qp.availability, ls, move reads)
+    }
+    defer {
+        if last_sub is .Some(sr) {
+            metal_core.sync.SharedEvent.close(move sr.timeline)
+        }
+    }
+    if query_count == 0 {
+        return vulkan_resources.vk_success()
+    }
+    if span > dst.len() {
+        fail .Vk(.InvalidArgument)
+    }
+
+    let is_64 = (flags & vulkan_types.VK_QUERY_RESULT_64_BIT) != 0
+    let wait = (flags & vulkan_types.VK_QUERY_RESULT_WAIT_BIT) != 0
+    let with_avail = (flags & vulkan_types.VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0
+    let partial = (flags & vulkan_types.VK_QUERY_RESULT_PARTIAL_BIT) != 0
+    let elem: u64 = if is_64 { 8 } else { 4 }
+
+    if wait {
+        if last_sub is .Some(sr) {
+            if sr.timeline.completed() < sr.seq {
+                let _ = sr.timeline.wait_cpu(sr.seq, std.u64.MAX)
+            }
+        }
+    }
+
+    let all_ready = true
+    let tmp: [u8; 8] = [0; 8]
+    for i in 0u32..query_count {
+        let q = first_query + i
+        if (try avail_buf.read(q.to_u64() * 8, mut tmp)) is .Err(e) {
+            fail .Metal(e)
+        }
+        let avail = std.bytes.load_u64_le(tmp, 0)
+        let ready = avail != 0
+        let out_off = i.to_u64() * stride
+        if ready || partial {
+            let (vbuf, voff) = vis_reads[i.to_u64()]
+            if (try vbuf.read(voff, mut tmp)) is .Err(e) {
+                fail .Metal(e)
+            }
+            let val = std.bytes.load_u64_le(tmp, 0)
+            if is_64 {
+                std.bytes.store_u64_le_slice(mut dst, out_off, val)
+            } else {
+                std.bytes.store_u32_le_slice(mut dst, out_off, (val & 0xFFFF_FFFFu64).to_u32())
+            }
+        }
+        if !ready {
+            all_ready = false
+        }
+        if with_avail {
+            let a_u64: u64 = if ready { 1 } else { 0 }
+            if is_64 {
+                std.bytes.store_u64_le_slice(mut dst, out_off + elem, a_u64)
+            } else {
+                std.bytes.store_u32_le_slice(mut dst, out_off + elem, a_u64.to_u32())
+            }
+        }
+    }
+    if all_ready {
+        vulkan_resources.vk_success()
+    } else {
+        vulkan_resources.vk_result(vulkan_types.VK_NOT_READY)
+    }
+}

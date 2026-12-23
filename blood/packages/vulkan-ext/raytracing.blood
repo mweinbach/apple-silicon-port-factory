@@ -1,0 +1,765 @@
+/// `VK_KHR_acceleration_structure` and `VK_KHR_ray_tracing_pipeline` safe typed
+/// descriptors, exact 64-byte `VkAccelerationStructureInstanceKHR` C-ABI bitfield
+/// packing/unpacking, shader-binding-table (SBT) alignment validation, input byte-bound
+/// checks, and honest `ExtError.UnsupportedBridge` rejections where `port_metal4` lacks
+/// ray-tracing / acceleration-structure selectors.
+namespace vulkan_ext
+
+/// `VkPhysicalDeviceRayTracingPipelinePropertiesKHR::shaderGroupHandleSize` (32 B).
+pub const RT_SHADER_GROUP_HANDLE_SIZE: u64 = 32
+/// `VkPhysicalDeviceRayTracingPipelinePropertiesKHR::shaderGroupHandleAlignment` (32 B).
+pub const RT_SHADER_GROUP_HANDLE_ALIGNMENT: u64 = 32
+/// `VkPhysicalDeviceRayTracingPipelinePropertiesKHR::shaderGroupBaseAlignment` (64 B).
+pub const RT_SHADER_GROUP_BASE_ALIGNMENT: u64 = 64
+/// `VkPhysicalDeviceRayTracingPipelinePropertiesKHR::maxShaderGroupStride` (4096 B).
+pub const RT_MAX_SHADER_GROUP_STRIDE: u64 = 4096
+/// Minimum ray-tracing scratch buffer offset/size alignment (256 B).
+pub const RT_MIN_SCRATCH_ALIGNMENT: u64 = 256
+/// Acceleration structure buffer offset alignment required by Vulkan 1.3 (256 B).
+pub const RT_AS_BUFFER_OFFSET_ALIGNMENT: u64 = 256
+/// Exact C-ABI byte size of `VkAccelerationStructureInstanceKHR` (64 B).
+pub const RT_INSTANCE_STRIDE_BYTES: u64 = 64
+/// Minimum byte stride of `VkAabbPositionsKHR` (6 x `f32` = 24 B).
+pub const RT_AABB_STRIDE_MIN_BYTES: u64 = 24
+/// Byte size of `VkTransformMatrixKHR` (3 x 4 `f32` = 48 B).
+pub const RT_TRANSFORM_MATRIX_BYTES: u64 = 48
+/// Maximum 24-bit unsigned value (`(1 << 24) - 1`).
+pub const RT_MAX_U24: u32 = 0x00FF_FFFF
+/// Maximum supported ray recursion depth when RT pipelines are enabled.
+pub const RT_MAX_RAY_RECURSION_DEPTH: u32 = 31
+/// Magic header `"PFRT"` matching `crates/vulkan-metal/src/programs.rs`.
+pub const RAY_HANDLE_MAGIC: u32 = 0x5046_5254
+
+/// `VkGeometryInstanceFlagBitsKHR` constants.
+pub const VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR: u8 = 0x01
+pub const VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR: u8 = 0x02
+pub const VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR: u8 = 0x04
+pub const VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR: u8 = 0x08
+
+/// `VkAccelerationStructureBuildTypeKHR` constants.
+pub const VK_ACCELERATION_STRUCTURE_BUILD_TYPE_HOST_KHR: u32 = 0
+pub const VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR: u32 = 1
+pub const VK_ACCELERATION_STRUCTURE_BUILD_TYPE_HOST_OR_DEVICE_KHR: u32 = 2
+
+/// `VK_KHR_acceleration_structure` / `VK_KHR_ray_tracing_pipeline` buffer usage bits.
+pub const VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR: u32 = 0x0000_0400
+pub const VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR: u32 = 0x0008_0000
+pub const VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR: u32 = 0x0010_0000
+
+priv const ALL_BUILD_AS_FLAGS: u32 = vulkan_types.VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR
+    | vulkan_types.VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR
+    | vulkan_types.VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
+    | vulkan_types.VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR
+
+priv const ALL_GEOMETRY_FLAGS: u32 = vulkan_types.VK_GEOMETRY_OPAQUE_BIT_KHR
+    | vulkan_types.VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR
+
+priv const ALL_RT_SHADER_STAGES: u32 = vulkan_types.VK_SHADER_STAGE_RAYGEN_BIT_KHR
+    | vulkan_types.VK_SHADER_STAGE_ANY_HIT_BIT_KHR
+    | vulkan_types.VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR
+    | vulkan_types.VK_SHADER_STAGE_MISS_BIT_KHR
+    | vulkan_types.VK_SHADER_STAGE_INTERSECTION_BIT_KHR
+    | vulkan_types.VK_SHADER_STAGE_CALLABLE_BIT_KHR
+
+// ---------------------------------------------------------------------------
+// Owned handle-table record (populated only once `port_metal4` AS ops exist)
+// ---------------------------------------------------------------------------
+
+/// Owned `VkAccelerationStructureKHR` record stored in `VulkanExtState` (64 B).
+@derive(Copy)
+pub struct AccelerationStructureObj {
+    pub ty: u32
+    pub size: u64
+    pub backing_buffer: vulkan_types.VkBuffer
+    pub backing_offset: u64
+    pub resource_id: u64
+    pub mtl: port_metal4.MtlHandle
+    pub header: Option<port_metal4.Buffer>
+}
+
+priv fn release_acceleration_structure_obj(
+    mtl: metal_core.device.Device,
+    move obj: AccelerationStructureObj,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if !obj.mtl.is_null() {
+        mtl.remove_resident(obj.mtl)
+        port_metal4.release(obj.mtl)
+    }
+    if obj.header is .Some(h) {
+        mtl.remove_resident(h.handle())
+        port_metal4.release(h.handle())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Safe pointer-free / union-free acceleration-structure descriptors
+// ---------------------------------------------------------------------------
+
+/// Safe typed `VkAccelerationStructureGeometryTrianglesDataKHR` (48 B).
+@derive(Copy, Default, Eq, Show)
+pub struct AccelerationStructureTriangles {
+    pub vertex_format: u32 = vulkan_types.VK_FORMAT_R32G32B32_SFLOAT
+    pub vertex_data: u64 = 0
+    pub vertex_stride: u64 = 0
+    pub max_vertex: u32 = 0
+    pub index_type: u32 = vulkan_types.VK_INDEX_TYPE_NONE_KHR
+    pub index_data: u64 = 0
+    pub transform_data: u64 = 0
+}
+
+/// Safe typed `VkAccelerationStructureGeometryAabbsDataKHR` (16 B).
+@derive(Copy, Default, Eq, Show)
+pub struct AccelerationStructureAabbs {
+    pub data: u64 = 0
+    pub stride: u64 = RT_AABB_STRIDE_MIN_BYTES
+}
+
+/// Safe typed `VkAccelerationStructureGeometryInstancesDataKHR` (16 B).
+@derive(Copy, Default, Eq, Show)
+pub struct AccelerationStructureInstances {
+    pub array_of_pointers: bool = false
+    pub data: u64 = 0
+}
+
+/// Safe tagged geometry union matching `VkAccelerationStructureGeometryKHR`.
+@derive(Copy, Eq, Show)
+pub enum AccelerationStructureGeometry {
+    Triangles(AccelerationStructureTriangles)
+    Aabbs(AccelerationStructureAabbs)
+    Instances(AccelerationStructureInstances)
+}
+
+/// Safe typed `VkAccelerationStructureGeometryKHR` (56 B).
+@derive(Copy, Eq, Show)
+pub struct AccelerationStructureGeometryInfo {
+    pub flags: u32 = 0
+    pub geometry: AccelerationStructureGeometry =
+        .Triangles(AccelerationStructureTriangles {})
+}
+
+/// Safe typed `VkAccelerationStructureBuildGeometryInfoKHR`.
+pub struct AccelerationStructureBuildGeometryInfo {
+    pub ty: u32 = vulkan_types.VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR
+    pub flags: u32 = 0
+    pub mode: u32 = vulkan_types.VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR
+    pub src_acceleration_structure: vulkan_types.VkAccelerationStructureKHR =
+        vulkan_types.VkAccelerationStructureKHR { raw: 0 }
+    pub dst_acceleration_structure: vulkan_types.VkAccelerationStructureKHR =
+        vulkan_types.VkAccelerationStructureKHR { raw: 0 }
+    pub geometries: Vec<AccelerationStructureGeometryInfo> = []
+    pub scratch_data: u64 = 0
+}
+
+/// Unpacked logical fields of the 64-byte `VkAccelerationStructureInstanceKHR`.
+/// Intentionally non-`Copy` (> 64 bytes unpacked).
+@derive(Eq)
+pub struct AccelerationStructureInstanceFields {
+    pub transform: [[f32; 4]; 3] = [
+        [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+    ]
+    /// 24-bit unsigned instance custom index (`0..=0x00FF_FFFF`).
+    pub instance_custom_index: u32 = 0
+    /// 8-bit visibility cull mask.
+    pub mask: u8 = 0xFF
+    /// 24-bit unsigned SBT record offset (`0..=0x00FF_FFFF`).
+    pub instance_sbt_record_offset: u32 = 0
+    /// 8-bit `VkGeometryInstanceFlagsKHR`.
+    pub flags: u8 = 0
+    /// 64-bit BLAS device address (`0` denotes an inactive instance).
+    pub acceleration_structure_reference: u64 = 0
+}
+
+/// Pack logical instance fields into the exact 64-byte `@repr(C)`
+/// `vulkan_types.VkAccelerationStructureInstanceKHR` (little-endian C bitfields:
+/// `instanceCustomIndex:24 | mask:8`, `instanceShaderBindingTableRecordOffset:24 | flags:8`).
+pub fn pack_as_instance(
+    fields: AccelerationStructureInstanceFields,
+) -> vulkan_types.VkAccelerationStructureInstanceKHR fails { ExtError } {
+    if fields.instance_custom_index > RT_MAX_U24 || fields.instance_sbt_record_offset > RT_MAX_U24 {
+        fail .Vk(.InvalidArgument)
+    }
+    let idx_and_mask = (fields.instance_custom_index & RT_MAX_U24) | (fields.mask.to_u32() << 24)
+    let sbt_and_flags = (fields.instance_sbt_record_offset & RT_MAX_U24) | (fields.flags.to_u32() << 24)
+    vulkan_types.VkAccelerationStructureInstanceKHR {
+        transform: fields.transform
+        instance_custom_index_and_mask: idx_and_mask
+        sbt_offset_and_flags: sbt_and_flags
+        acceleration_structure_reference: fields.acceleration_structure_reference
+    }
+}
+
+/// Unpack a 64-byte `vulkan_types.VkAccelerationStructureInstanceKHR` into logical fields.
+pub fn unpack_as_instance(
+    raw: vulkan_types.VkAccelerationStructureInstanceKHR,
+) -> AccelerationStructureInstanceFields {
+    AccelerationStructureInstanceFields {
+        transform: raw.transform
+        instance_custom_index: raw.instance_custom_index_and_mask & RT_MAX_U24
+        mask: ((raw.instance_custom_index_and_mask >> 24) & 0xFF).to_u8()
+        instance_sbt_record_offset: raw.sbt_offset_and_flags & RT_MAX_U24
+        flags: ((raw.sbt_offset_and_flags >> 24) & 0xFF).to_u8()
+        acceleration_structure_reference: raw.acceleration_structure_reference
+    }
+}
+
+/// Serialize `raw` to its exact 64-byte little-endian C-ABI representation without raw pointers.
+pub fn encode_as_instance_bytes(
+    raw: vulkan_types.VkAccelerationStructureInstanceKHR,
+) -> [u8; 64] {
+    let out: [u8; 64] = [0; 64]
+    let off: u64 = 0
+    for r in 0u64..3 {
+        for c in 0u64..4 {
+            std.bytes.store_u32_le_slice(mut out, off, std.f32.to_bits(raw.transform[r][c]))
+            off += 4
+        }
+    }
+    std.bytes.store_u32_le_slice(mut out, 48, raw.instance_custom_index_and_mask)
+    std.bytes.store_u32_le_slice(mut out, 52, raw.sbt_offset_and_flags)
+    std.bytes.store_u64_le_slice(mut out, 56, raw.acceleration_structure_reference)
+    out
+}
+
+/// Deserialize a 64-byte little-endian `VkAccelerationStructureInstanceKHR` slice.
+pub fn decode_as_instance_bytes(
+    bytes: [u8],
+) -> vulkan_types.VkAccelerationStructureInstanceKHR fails { ExtError } {
+    if bytes.len() != RT_INSTANCE_STRIDE_BYTES {
+        fail .Vk(.InvalidArgument)
+    }
+    let mat: [[f32; 4]; 3] = [[0.0f32; 4]; 3]
+    let off: u64 = 0
+    for r in 0u64..3 {
+        for c in 0u64..4 {
+            mat[r][c] = std.f32.from_bits(std.bytes.load_u32_le(bytes, off))
+            off += 4
+        }
+    }
+    vulkan_types.VkAccelerationStructureInstanceKHR {
+        transform: mat
+        instance_custom_index_and_mask: std.bytes.load_u32_le(bytes, 48)
+        sbt_offset_and_flags: std.bytes.load_u32_le(bytes, 52)
+        acceleration_structure_reference: std.bytes.load_u64_le(bytes, 56)
+    }
+}
+
+/// Encode a 32-byte deterministic ray-tracing shader group handle (`"PFRT"`).
+pub fn encode_ray_group_handle(pipeline_id: u64, group_index: u32) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    std.bytes.store_u32_le_slice(mut out, 0, RAY_HANDLE_MAGIC)
+    std.bytes.store_u32_le_slice(mut out, 4, group_index)
+    std.bytes.store_u64_le_slice(mut out, 8, pipeline_id)
+    out
+}
+
+/// Decode a 32-byte ray-tracing shader group handle, returning `(pipeline_id, group_index)`.
+pub fn decode_ray_group_handle(bytes: [u8]) -> Option<(u64, u32)> {
+    if bytes.len() < RT_SHADER_GROUP_HANDLE_SIZE {
+        return .None
+    }
+    if std.bytes.load_u32_le(bytes, 0) != RAY_HANDLE_MAGIC {
+        return .None
+    }
+    let group_index = std.bytes.load_u32_le(bytes, 4)
+    let pipeline_id = std.bytes.load_u64_le(bytes, 8)
+    .Some((pipeline_id, group_index))
+}
+
+// ---------------------------------------------------------------------------
+// SBT alignment & acceleration-structure descriptor validation
+// ---------------------------------------------------------------------------
+
+/// Validate a `VkStridedDeviceAddressRegionKHR` against Vulkan 1.3 SBT rules:
+/// - `size == 0` requires `device_address == 0` and `stride == 0` (or unused empty region).
+/// - `size > 0` requires non-zero `device_address` aligned to 64 B (`shaderGroupBaseAlignment`),
+///   `stride` aligned to 32 B (`shaderGroupHandleAlignment`), `32 <= stride <= 4096`,
+///   `size >= stride`, and non-overflowing `device_address + size`.
+/// - When `is_raygen` and `size > 0`, `size == stride` is required by the Vulkan spec.
+pub fn validate_sbt_region(
+    sbt: vulkan_types.VkStridedDeviceAddressRegionKHR,
+    is_raygen: bool,
+) fails { ExtError } {
+    if sbt.size == 0 {
+        if sbt.device_address == 0 && sbt.stride == 0 {
+            return
+        }
+        // Vulkan permits non-zero address/stride only when aligned; reject null address + stride.
+        if sbt.device_address == 0 && sbt.stride != 0 {
+            fail .Vk(.InvalidArgument)
+        }
+        if sbt.device_address != 0 && (sbt.device_address % RT_SHADER_GROUP_BASE_ALIGNMENT) != 0 {
+            fail .Vk(.InvalidAlignment)
+        }
+        if sbt.stride != 0 && (sbt.stride % RT_SHADER_GROUP_HANDLE_ALIGNMENT) != 0 {
+            fail .Vk(.InvalidAlignment)
+        }
+        if sbt.stride > RT_MAX_SHADER_GROUP_STRIDE {
+            fail .Vk(.InvalidArgument)
+        }
+        return
+    }
+    if sbt.device_address == 0 || sbt.stride == 0 {
+        fail .Vk(.InvalidArgument)
+    }
+    if (sbt.device_address % RT_SHADER_GROUP_BASE_ALIGNMENT) != 0 {
+        fail .Vk(.InvalidAlignment)
+    }
+    if (sbt.stride % RT_SHADER_GROUP_HANDLE_ALIGNMENT) != 0 {
+        fail .Vk(.InvalidAlignment)
+    }
+    if sbt.stride < RT_SHADER_GROUP_HANDLE_SIZE || sbt.stride > RT_MAX_SHADER_GROUP_STRIDE {
+        fail .Vk(.InvalidArgument)
+    }
+    if is_raygen {
+        if sbt.size != sbt.stride {
+            fail .Vk(.InvalidArgument)
+        }
+    } else if sbt.size < sbt.stride {
+        fail .Vk(.InvalidArgument)
+    }
+    let _ = checked_add_u64(sbt.device_address, sbt.size)?
+}
+
+/// Validated pure input byte requirements computed from `AccelerationStructureBuildGeometryInfo`
+/// (strictly input geometry byte counts — never fabricated Metal BVH/scratch build sizes).
+@derive(Copy, Default, Eq, Show)
+pub struct AsInputByteBounds {
+    pub total_primitives: u64 = 0
+    pub vertex_or_aabb_bytes: u64 = 0
+    pub index_bytes: u64 = 0
+    pub instance_bytes: u64 = 0
+}
+
+priv fn validate_as_type(ty: u32) fails { ExtError } {
+    if ty != vulkan_types.VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR
+        && ty != vulkan_types.VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR
+        && ty != vulkan_types.VK_ACCELERATION_STRUCTURE_TYPE_GENERIC_KHR {
+        fail .Vk(.InvalidArgument)
+    }
+}
+
+/// Validate `info` and `max_primitive_counts`, returning overflow-checked input byte bounds.
+pub fn validate_as_build_geometry_info(
+    info: AccelerationStructureBuildGeometryInfo,
+    max_primitive_counts: [u32],
+    require_addresses: bool,
+) -> AsInputByteBounds fails { ExtError } {
+    validate_as_type(info.ty)?
+    if (info.flags & (std.u32.MAX ^ ALL_BUILD_AS_FLAGS)) != 0 {
+        fail .Vk(.InvalidArgument)
+    }
+    if info.mode != vulkan_types.VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR
+        && info.mode != vulkan_types.VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR {
+        fail .Vk(.InvalidArgument)
+    }
+    if info.mode == vulkan_types.VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR {
+        if (info.flags & vulkan_types.VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) == 0 {
+            fail .Vk(.InvalidArgument)
+        }
+        if require_addresses && info.src_acceleration_structure.raw == vulkan_types.VK_NULL_HANDLE {
+            fail .Vk(.NullHandle)
+        }
+    }
+    if require_addresses {
+        if info.dst_acceleration_structure.raw == vulkan_types.VK_NULL_HANDLE {
+            fail .Vk(.NullHandle)
+        }
+        if info.scratch_data == 0 {
+            fail .Vk(.InvalidArgument)
+        }
+        if (info.scratch_data % RT_MIN_SCRATCH_ALIGNMENT) != 0 {
+            fail .Vk(.InvalidAlignment)
+        }
+    }
+    if info.geometries.len() != max_primitive_counts.len() {
+        fail .Vk(.InvalidArgument)
+    }
+    if info.ty == vulkan_types.VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR
+        && info.geometries.len() > 1 {
+        fail .Vk(.InvalidArgument)
+    }
+
+    let bounds = AsInputByteBounds {}
+    for i in 0u64..info.geometries.len() {
+        let g = info.geometries[i]
+        let prims = max_primitive_counts[i].to_u64()
+        if (g.flags & (std.u32.MAX ^ ALL_GEOMETRY_FLAGS)) != 0 {
+            fail .Vk(.InvalidArgument)
+        }
+        bounds.total_primitives = checked_add_u64(bounds.total_primitives, prims)?
+        match g.geometry {
+            .Triangles(t) => {
+                if info.ty == vulkan_types.VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR {
+                    fail .Vk(.InvalidArgument)
+                }
+                let .Some(attr) = vulkan_types.vk_format_to_mtl_attribute(t.vertex_format) else {
+                    fail .Vk(.UnsupportedFormat)
+                }
+                let elem = attr.byte_size
+                if t.vertex_stride < elem || t.vertex_stride > std.u32.MAX.to_u64() {
+                    fail .Vk(.InvalidArgument)
+                }
+                let idx_elem: u64 = if t.index_type == vulkan_types.VK_INDEX_TYPE_UINT16 {
+                    2
+                } else if t.index_type == vulkan_types.VK_INDEX_TYPE_UINT32 {
+                    4
+                } else if t.index_type == vulkan_types.VK_INDEX_TYPE_NONE_KHR {
+                    0
+                } else {
+                    fail .Vk(.InvalidArgument)
+                }
+                if prims > 0 {
+                    let v_count = if idx_elem == 0 {
+                        std.num.max(t.max_vertex.to_u64() + 1, checked_mul_u64(prims, 3)?)
+                    } else {
+                        t.max_vertex.to_u64() + 1
+                    }
+                    let v_span = checked_add_u64(checked_mul_u64(v_count - 1, t.vertex_stride)?, elem)?
+                    bounds.vertex_or_aabb_bytes = checked_add_u64(bounds.vertex_or_aabb_bytes, v_span)?
+                    if require_addresses && t.vertex_data == 0 {
+                        fail .Vk(.InvalidArgument)
+                    }
+                    if idx_elem > 0 {
+                        let i_cnt = checked_mul_u64(prims, 3)?
+                        let i_span = checked_mul_u64(i_cnt, idx_elem)?
+                        bounds.index_bytes = checked_add_u64(bounds.index_bytes, i_span)?
+                        if require_addresses {
+                            if t.index_data == 0 {
+                                fail .Vk(.InvalidArgument)
+                            }
+                            if (t.index_data % idx_elem) != 0 {
+                                fail .Vk(.InvalidAlignment)
+                            }
+                        }
+                    }
+                    if require_addresses && t.transform_data != 0 && (t.transform_data % 16) != 0 {
+                        fail .Vk(.InvalidAlignment)
+                    }
+                }
+            }
+            .Aabbs(a) => {
+                if info.ty == vulkan_types.VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR {
+                    fail .Vk(.InvalidArgument)
+                }
+                if a.stride < RT_AABB_STRIDE_MIN_BYTES {
+                    fail .Vk(.InvalidArgument)
+                }
+                if (a.stride % 8) != 0 {
+                    fail .Vk(.InvalidAlignment)
+                }
+                if prims > 0 {
+                    let span = checked_add_u64(
+                        checked_mul_u64(prims - 1, a.stride)?,
+                        RT_AABB_STRIDE_MIN_BYTES,
+                    )?
+                    bounds.vertex_or_aabb_bytes = checked_add_u64(bounds.vertex_or_aabb_bytes, span)?
+                    if require_addresses {
+                        if a.data == 0 {
+                            fail .Vk(.InvalidArgument)
+                        }
+                        if (a.data % 8) != 0 {
+                            fail .Vk(.InvalidAlignment)
+                        }
+                    }
+                }
+            }
+            .Instances(inst) => {
+                if info.ty == vulkan_types.VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR {
+                    fail .Vk(.InvalidArgument)
+                }
+                if prims > 0 {
+                    let stride = if inst.array_of_pointers { 8u64 } else { RT_INSTANCE_STRIDE_BYTES }
+                    let span = checked_mul_u64(prims, stride)?
+                    bounds.instance_bytes = checked_add_u64(bounds.instance_bytes, span)?
+                    if require_addresses {
+                        if inst.data == 0 {
+                            fail .Vk(.InvalidArgument)
+                        }
+                        let req_align = if inst.array_of_pointers { 8u64 } else { 16u64 }
+                        if (inst.data % req_align) != 0 {
+                            fail .Vk(.InvalidAlignment)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bounds
+}
+
+/// Safe typed `VkRayTracingShaderGroupCreateInfoKHR` (20 B).
+@derive(Copy, Eq, Show)
+pub struct RayTracingShaderGroupInfo {
+    pub ty: u32 = vulkan_types.VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR
+    pub general_shader: u32 = vulkan_types.VK_SHADER_UNUSED_KHR
+    pub closest_hit_shader: u32 = vulkan_types.VK_SHADER_UNUSED_KHR
+    pub any_hit_shader: u32 = vulkan_types.VK_SHADER_UNUSED_KHR
+    pub intersection_shader: u32 = vulkan_types.VK_SHADER_UNUSED_KHR
+}
+
+/// Safe typed `VkRayTracingPipelineCreateInfoKHR`.
+pub struct RayTracingPipelineCreateInfo {
+    pub flags: u32 = 0
+    pub stages: Vec<vulkan_pipeline.ShaderStageCreateInfo> = []
+    pub groups: Vec<RayTracingShaderGroupInfo> = []
+    pub max_pipeline_ray_recursion_depth: u32 = 1
+    pub layout: vulkan_types.VkPipelineLayout = vulkan_types.VkPipelineLayout { raw: 0 }
+}
+
+priv fn check_rt_shader_index(idx: u32, stage_count: u64) fails { ExtError } {
+    if idx != vulkan_types.VK_SHADER_UNUSED_KHR && idx.to_u64() >= stage_count {
+        fail .Vk(.InvalidArgument)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vulkan KHR entrypoints (strict validation + honest `UnsupportedBridge`)
+// ---------------------------------------------------------------------------
+
+/// `vkGetAccelerationStructureBuildSizesKHR`.
+///
+/// Validates device, `build_type`, and geometry descriptors, then returns honest
+/// `ExtError.UnsupportedBridge("port_metal4::device_acceleration_structure_sizes")`.
+pub fn vk_get_acceleration_structure_build_sizes_khr(
+    ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+    build_type: u32,
+    info: AccelerationStructureBuildGeometryInfo,
+    max_primitive_counts: [u32],
+) -> vulkan_types.VkAccelerationStructureBuildSizesInfoKHR fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    if build_type > VK_ACCELERATION_STRUCTURE_BUILD_TYPE_HOST_OR_DEVICE_KHR {
+        fail .Vk(.InvalidArgument)
+    }
+    let _ = validate_as_build_geometry_info(info, max_primitive_counts, false)?
+    fail .UnsupportedBridge(SEL_DEVICE_AS_SIZES)
+}
+
+/// `vkCreateAccelerationStructureKHR`.
+///
+/// Validates device, `VkAccelerationStructureCreateInfoKHR` type/flags/offset alignment
+/// (256 B) and backing `VkBuffer` bounds, then returns honest
+/// `ExtError.UnsupportedBridge("port_metal4::acceleration_structure_new")`.
+pub fn vk_create_acceleration_structure_khr(
+    ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+    info: vulkan_types.VkAccelerationStructureCreateInfoKHR,
+) -> vulkan_types.VkAccelerationStructureKHR fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    validate_as_type(info.ty)?
+    if info.size == 0 {
+        fail .Vk(.InvalidArgument)
+    }
+    if (info.offset % RT_AS_BUFFER_OFFSET_ALIGNMENT) != 0 {
+        fail .Vk(.InvalidAlignment)
+    }
+    let b = try { dev.buffers.get_checked_view(info.buffer)? } catch { e => fail .Vk(e) }
+    if b.mtl.is_none() {
+        fail .Vk(.InvalidArgument)
+    }
+    if checked_add_u64(info.offset, info.size)? > b.size {
+        fail .Vk(.InvalidArgument)
+    }
+    fail .UnsupportedBridge(SEL_AS_NEW)
+}
+
+/// `vkDestroyAccelerationStructureKHR` (`VK_NULL_HANDLE` is a valid no-op per Vulkan spec).
+pub fn vk_destroy_acceleration_structure_khr(
+    mut ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+    acceleration_structure: vulkan_types.VkAccelerationStructureKHR,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    if acceleration_structure.raw == vulkan_types.VK_NULL_HANDLE {
+        return
+    }
+    let obj = try {
+        ext.acceleration_structures.remove_checked(acceleration_structure.raw)?
+    } catch {
+        e => fail .Vk(e)
+    }
+    let _ = ext.object_names.remove(acceleration_structure.raw)
+    release_acceleration_structure_obj(dev.mtl, move obj)
+}
+
+/// `vkGetAccelerationStructureDeviceAddressKHR`.
+pub fn vk_get_acceleration_structure_device_address_khr(
+    ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+    info: vulkan_types.VkAccelerationStructureDeviceAddressInfoKHR,
+) -> u64 fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    if info.acceleration_structure == vulkan_types.VK_NULL_HANDLE {
+        fail .Vk(.NullHandle)
+    }
+    fail .UnsupportedBridge(SEL_AS_GPU_RESOURCE_ID)
+}
+
+/// `vkCmdBuildAccelerationStructuresKHR`.
+///
+/// Validates device, command buffer recording state (outside a render pass), and every
+/// build descriptor + range array, then returns honest
+/// `ExtError.UnsupportedBridge("port_metal4::compute_enc_build_acceleration_structure")`
+/// (or `refit` for `UPDATE`).
+pub fn vk_cmd_build_acceleration_structures_khr(
+    ext: VulkanExtState,
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    infos: [AccelerationStructureBuildGeometryInfo],
+    ranges: [Vec<vulkan_types.VkAccelerationStructureBuildRangeInfoKHR>],
+) fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    ensure_pipeline_device(pstate, dev)?
+    let (cb_st, in_rp) = {
+        let obj = try { pstate.command_buffers.get_checked_view(cb.raw)? } catch { e => fail .Vk(e) }
+        (obj.state, obj.in_render_pass)
+    }
+    if cb_st != .Recording || in_rp {
+        fail .Vk(.InvalidArgument)
+    }
+    if infos.is_empty() || infos.len() != ranges.len() {
+        fail .Vk(.InvalidArgument)
+    }
+    let is_update = false
+    for i in 0u64..infos.len() {
+        let info = infos[i]
+        let rs = ranges[i]
+        let counts: Vec<u32> = Vec.with_capacity(rs.len())
+        for j in 0u64..rs.len() {
+            counts.push(rs[j].primitive_count)
+        }
+        let _ = validate_as_build_geometry_info(info, counts, true)?
+        if info.mode == vulkan_types.VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR {
+            is_update = true
+        }
+    }
+    if is_update {
+        fail .UnsupportedBridge(SEL_COMPUTE_REFIT_AS)
+    }
+    fail .UnsupportedBridge(SEL_COMPUTE_BUILD_AS)
+}
+
+/// `vkCmdTraceRaysKHR`.
+///
+/// Validates device, command buffer recording state (outside a render pass), and all
+/// four SBT regions (64 B base alignment, 32 B handle/stride alignment, raygen
+/// `size == stride`), then returns honest
+/// `ExtError.UnsupportedBridge("port_metal4::rt_pipeline_dispatch")`.
+pub fn vk_cmd_trace_rays_khr(
+    ext: VulkanExtState,
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    raygen_sbt: vulkan_types.VkStridedDeviceAddressRegionKHR,
+    miss_sbt: vulkan_types.VkStridedDeviceAddressRegionKHR,
+    hit_sbt: vulkan_types.VkStridedDeviceAddressRegionKHR,
+    callable_sbt: vulkan_types.VkStridedDeviceAddressRegionKHR,
+    _width: u32,
+    _height: u32,
+    _depth: u32,
+) fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    ensure_pipeline_device(pstate, dev)?
+    let (cb_st, in_rp) = {
+        let obj = try { pstate.command_buffers.get_checked_view(cb.raw)? } catch { e => fail .Vk(e) }
+        (obj.state, obj.in_render_pass)
+    }
+    if cb_st != .Recording || in_rp {
+        fail .Vk(.InvalidArgument)
+    }
+    validate_sbt_region(raygen_sbt, true)?
+    validate_sbt_region(miss_sbt, false)?
+    validate_sbt_region(hit_sbt, false)?
+    validate_sbt_region(callable_sbt, false)?
+    fail .UnsupportedBridge(SEL_RT_PIPELINE_DISPATCH)
+}
+
+/// `vkCreateRayTracingPipelinesKHR`.
+///
+/// Validates device, non-empty `infos`, pipeline layouts, RT shader stage masks/modules,
+/// shader group indices, and recursion depth before returning honest
+/// `ExtError.UnsupportedBridge("port_metal4::device_supports_raytracing")`.
+pub fn vk_create_ray_tracing_pipelines_khr(
+    ext: VulkanExtState,
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    infos: [RayTracingPipelineCreateInfo],
+) -> Vec<vulkan_types.VkPipeline> fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    ensure_pipeline_device(pstate, dev)?
+    if infos.is_empty() {
+        fail .Vk(.InvalidArgument)
+    }
+    for i in 0u64..infos.len() {
+        let info = infos[i]
+        let _ = try { dev.pipeline_layouts.validate(info.layout.raw)? } catch { e => fail .Vk(e) }
+        if info.stages.is_empty() || info.groups.is_empty() {
+            fail .Vk(.InvalidArgument)
+        }
+        if info.max_pipeline_ray_recursion_depth > RT_MAX_RAY_RECURSION_DEPTH {
+            fail .Vk(.InvalidArgument)
+        }
+        for si in 0u64..info.stages.len() {
+            let st = info.stages[si]
+            if std.u32.popcount(st.stage) != 1 || (st.stage & (std.u32.MAX ^ ALL_RT_SHADER_STAGES)) != 0 {
+                fail .Vk(.InvalidArgument)
+            }
+            if st.entry.is_empty() {
+                fail .Vk(.InvalidArgument)
+            }
+            let _ = try { pstate.shader_modules.validate(st.module.raw)? } catch { e => fail .Vk(e) }
+        }
+        let sc = info.stages.len()
+        for gi in 0u64..info.groups.len() {
+            let g = info.groups[gi]
+            if g.ty > vulkan_types.VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR {
+                fail .Vk(.InvalidArgument)
+            }
+            check_rt_shader_index(g.general_shader, sc)?
+            check_rt_shader_index(g.closest_hit_shader, sc)?
+            check_rt_shader_index(g.any_hit_shader, sc)?
+            check_rt_shader_index(g.intersection_shader, sc)?
+        }
+    }
+    fail .UnsupportedBridge(SEL_DEVICE_SUPPORTS_RAYTRACING)
+}
+
+/// `vkGetRayTracingShaderGroupHandlesKHR`.
+pub fn vk_get_ray_tracing_shader_group_handles_khr(
+    ext: VulkanExtState,
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    pipeline: vulkan_types.VkPipeline,
+    _first_group: u32,
+    group_count: u32,
+    data: [u8],
+) fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    ensure_pipeline_device(pstate, dev)?
+    if pipeline.raw == vulkan_types.VK_NULL_HANDLE {
+        fail .Vk(.NullHandle)
+    }
+    let need = checked_mul_u64(group_count.to_u64(), RT_SHADER_GROUP_HANDLE_SIZE)?
+    if data.len() < need {
+        fail .Vk(.InvalidArgument)
+    }
+    fail .UnsupportedBridge(SEL_DEVICE_SUPPORTS_RAYTRACING)
+}
+
+/// Return the list of missing `port_metal4` selectors specifically blocking ray tracing.
+pub const RT_MISSING_SELECTORS: [str; 11] = [
+    SEL_DEVICE_SUPPORTS_RAYTRACING,
+    SEL_DEVICE_AS_SIZES,
+    SEL_AS_NEW,
+    SEL_AS_GPU_RESOURCE_ID,
+    SEL_COMPUTE_BUILD_AS,
+    SEL_COMPUTE_REFIT_AS,
+    SEL_COMPUTE_COPY_AS,
+    SEL_COMPUTE_COMPACT_AS,
+    SEL_VISIBLE_FN_TABLE_NEW,
+    SEL_INTERSECTION_FN_TABLE_NEW,
+    SEL_RT_PIPELINE_DISPATCH,
+]
