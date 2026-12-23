@@ -694,6 +694,59 @@ pub fn exec_block_with_buf(
     }
 }
 
+/// Execute a committed block starting at `host_addr` directly against a `Cpu`
+/// image already resident in `cpu_buf_addr` (`>= x86_cpu.CPU_SIZE_BYTES`),
+/// reusing `frame` and syncing only the 4 JIT-control words (`budget`, `target`,
+/// `ic_table`, `ctx_entry`) and `rip` instead of marshaling the full 912-byte
+/// `Cpu` struct. Returns `(result, missed_ic)`.
+pub fn exec_block_in_place(
+    host_addr: u64,
+    cpu_buf_addr: u64,
+    ic_table: u64,
+    budget: u64,
+    mut frame: port_guest_mem.CallFrame,
+) -> (BlockExecResult, u64) needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    if host_addr == 0u64 {
+        fail .BlockNotEmitted
+    }
+    if cpu_buf_addr == 0u64 {
+        fail map_exec_err(.NullAddress)
+    }
+    let clamped = if budget > MAX_JIT_BUDGET { MAX_JIT_BUDGET } else { budget }
+    port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_BUDGET, clamped)
+    port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_TARGET, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_IC_TABLE, ic_table)
+    port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_CTX_ENTRY, 0u64)
+    frame.gpr[0u64] = cpu_buf_addr
+    try {
+        port_guest_mem.call_fenced(host_addr, mut frame)?
+    } catch {
+        e => fail map_mem_err(e)
+    }
+    let raw_x0 = frame.gpr[0u64]
+    let next_rip = port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_RIP)
+    let raw_target = port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_TARGET)
+    let after = port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_BUDGET).cast_signed()
+    let missed_ic = port_guest_mem.GuestMemSys.rd_u64(cpu_buf_addr + x86_cpu.OFF_CTX_ENTRY)
+    let reason = BlockExitReason.from_u64(raw_target) ?? .Bailout
+    let executed = if after >= 0i64 && after.cast_unsigned() <= clamped {
+        clamped - after.cast_unsigned()
+    } else if after < 0i64 {
+        clamped + std.i64.unsigned_abs(after)
+    } else {
+        0u64
+    }
+    (
+        BlockExecResult {
+            raw_x0
+            next_rip
+            reason
+            insns_executed: executed
+        },
+        missed_ic,
+    )
+}
+
 /// Execute a single committed `CompiledBlock` against `cpu`, allocating and freeing
 /// a temporary page-aligned `Cpu` scratch buffer automatically.
 pub fn exec_block(

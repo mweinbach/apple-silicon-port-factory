@@ -728,6 +728,12 @@ priv fn destroy_runner_state(
             }
         }
         meta.burst_pages.clear()
+        for tid_k in meta.eh_unwind_pages.keys_view() {
+            if meta.eh_unwind_pages.get_cloned(tid_k) is .Some(p) && p.0 != 0u64 && p.1 != 0u64 {
+                let _ = (try port_guest_mem.vm_free(p.0, p.1)).is_ok()
+            }
+        }
+        meta.eh_unwind_pages = Map.new()
         if meta.hook_buf_va != 0u64 && meta.hook_buf_bytes != 0u64 {
             let _ = (try port_guest_mem.vm_free(meta.hook_buf_va, meta.hook_buf_bytes)).is_ok()
             meta.hook_buf_va = 0u64
@@ -3484,6 +3490,25 @@ priv fn is_fast_leaf_crt_id(id: u32) -> bool {
         || id == win32_crt.EXP_MEMCHR
         || id == win32_crt.EXP_LOCK_LOCALES
         || id == win32_crt.EXP_UNLOCK_LOCALES
+        || id == win32_crt.EXP_ISNAN
+        || id == win32_crt.EXP_FMAXF
+        || id == win32_crt.EXP_FMAX
+        || id == win32_crt.EXP_FMINF
+        || id == win32_crt.EXP_FMIN
+        || id == win32_crt.EXP_ROUNDF
+        || id == win32_crt.EXP_ROUND
+        || id == win32_crt.EXP_TRUNCF
+        || id == win32_crt.EXP_TRUNC
+        || id == win32_crt.EXP_FABSF
+        || id == win32_crt.EXP_FABS
+        || id == win32_crt.EXP_EXP2F
+        || id == win32_crt.EXP_EXP2
+        || id == win32_crt.EXP_LOG2F
+        || id == win32_crt.EXP_LOG2
+        || id == win32_crt.EXP_SINF
+        || id == win32_crt.EXP_COSF
+        || id == win32_crt.EXP_POWF
+        || id == win32_crt.EXP_ATAN2F
 }
 
 /// Execute the hottest lock-free, callback-free `ucrtbase`/`msvcrt` exports
@@ -3722,6 +3747,112 @@ priv fn try_fast_leaf_crt(
         cpu.write_gpr(.RAX, win32_crt.crt_memchr(rcx, rdx.to_u32().cast_signed(), r8))
         return true
     }
+    if id == win32_crt.EXP_ISNAN {
+        cpu.write_gpr(.RAX, if std.f64.is_nan(std.f64.from_bits(cpu.xmm_get(0u8).0)) { 1u64 } else { 0u64 })
+        return true
+    }
+    if id == win32_crt.EXP_FMAXF {
+        let a = std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())
+        let b = std.f32.from_bits(cpu.xmm_get(1u8).0.to_u32())
+        cpu.xmm_set(0u8, std.f32.max(a, b).to_bits().to_u64(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_FMAX {
+        let a = std.f64.from_bits(cpu.xmm_get(0u8).0)
+        let b = std.f64.from_bits(cpu.xmm_get(1u8).0)
+        cpu.xmm_set(0u8, std.f64.max(a, b).to_bits(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_FMINF {
+        let a = std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())
+        let b = std.f32.from_bits(cpu.xmm_get(1u8).0.to_u32())
+        cpu.xmm_set(0u8, std.f32.min(a, b).to_bits().to_u64(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_FMIN {
+        let a = std.f64.from_bits(cpu.xmm_get(0u8).0)
+        let b = std.f64.from_bits(cpu.xmm_get(1u8).0)
+        cpu.xmm_set(0u8, std.f64.min(a, b).to_bits(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_ROUNDF {
+        cpu.xmm_set(0u8, std.f32.round(std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())).to_bits().to_u64(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_ROUND {
+        cpu.xmm_set(0u8, std.f64.round(std.f64.from_bits(cpu.xmm_get(0u8).0)).to_bits(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_TRUNCF {
+        cpu.xmm_set(0u8, std.f32.trunc(std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())).to_bits().to_u64(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_TRUNC {
+        cpu.xmm_set(0u8, std.f64.trunc(std.f64.from_bits(cpu.xmm_get(0u8).0)).to_bits(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_FABSF {
+        cpu.xmm_set(0u8, std.f32.abs(std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())).to_bits().to_u64(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_FABS {
+        cpu.xmm_set(0u8, std.f64.abs(std.f64.from_bits(cpu.xmm_get(0u8).0)).to_bits(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_EXP2F {
+        cpu.xmm_set(0u8, std.f32.exp2(std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())).to_bits().to_u64(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_EXP2 {
+        cpu.xmm_set(0u8, std.f64.exp2(std.f64.from_bits(cpu.xmm_get(0u8).0)).to_bits(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_LOG2F {
+        cpu.xmm_set(0u8, std.f32.log2(std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())).to_bits().to_u64(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_LOG2 {
+        cpu.xmm_set(0u8, std.f64.log2(std.f64.from_bits(cpu.xmm_get(0u8).0)).to_bits(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_SINF {
+        cpu.xmm_set(0u8, std.f32.sin(std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())).to_bits().to_u64(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_COSF {
+        cpu.xmm_set(0u8, std.f32.cos(std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())).to_bits().to_u64(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_POWF {
+        let a = std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())
+        let b = std.f32.from_bits(cpu.xmm_get(1u8).0.to_u32())
+        cpu.xmm_set(0u8, std.f32.pow(a, b).to_bits().to_u64(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
+    if id == win32_crt.EXP_ATAN2F {
+        let a = std.f32.from_bits(cpu.xmm_get(0u8).0.to_u32())
+        let b = std.f32.from_bits(cpu.xmm_get(1u8).0.to_u32())
+        cpu.xmm_set(0u8, std.f32.atan2(a, b).to_bits().to_u64(), 0u64)
+        cpu.write_gpr(.RAX, 0u64)
+        return true
+    }
     if id == win32_crt.EXP_LOCK_LOCALES || id == win32_crt.EXP_UNLOCK_LOCALES {
         cpu.write_gpr(.RAX, 0u64)
         return true
@@ -3794,7 +3925,7 @@ priv fn run_guest_call_jit(
         }
         let now_ns = std.sys.Clock.now()
         let cur_rsp = cpu.gpr[x86_cpu.GPR_RSP]
-        let (burst_cap, tripped, hook_delta) = {
+        let (burst_cap, tripped, hook_delta, k32_total, crt_total, d3d_total) = {
             let os_tid = port_guest_mem.thr_self_id()
             let jtid = if os_tid == 0u64 { 1u64 } else { os_tid }
             std.sync.Shared.with_mutex(h.meta) { mut m =>
@@ -3822,7 +3953,7 @@ priv fn run_guest_call_jit(
                 } else {
                     []
                 }
-                (cap, tr, delta)
+                (cap, tr, delta, m.leaf_k32_thunks.len(), m.leaf_crt_thunks.len(), m.d3d12_thunks.len())
             }
         }
         if burst_cap == 0u64 {
@@ -3854,7 +3985,11 @@ priv fn run_guest_call_jit(
                 let _ = (try jslot.eng.hooks.register(va, "thunk", "dispatch", x86_exec.HOOK_FLAG_NONE)).is_ok()
             }
         }
-        if !verbose_mode {
+        if !verbose_mode
+            && (jslot.leaf_synced < k32_total
+                || jslot.leaf_crt_synced < crt_total
+                || jslot.d3d12_synced < d3d_total)
+        {
             let (need_leaf, need_crt, need_d3d) = (jslot.leaf_synced, jslot.leaf_crt_synced, jslot.d3d12_synced)
             let (leaf_delta, crt_delta, d3d_delta) = std.sync.Shared.with_mutex(h.meta) { mut m =>
                 let ld: Vec<(u64, u32)> = if need_leaf < m.leaf_k32_thunks.len() {
