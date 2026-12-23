@@ -2612,9 +2612,7 @@ priv fn dispatch_uga_call(
         }
         let wndproc_va: u64 = std.sync.Shared.with_mutex(h.uga) { mut slot =>
             if slot is .Some(st) {
-                if st.user32.get_window(msg.hwnd) is .Some(win) {
-                    return win.wndproc_va
-                }
+                return win32_user_gdi_advapi.effective_wndproc(st, msg.hwnd)
             }
             0u64
         }
@@ -2626,6 +2624,57 @@ priv fn dispatch_uga_call(
     }
     if id == win32_user_gdi_advapi.EXPORT_DEF_WINDOW_PROC_W {
         return .Continue { rax: win32_user_gdi_advapi.def_window_proc_w(rcx, win32_user_gdi_advapi.low_u32(rdx), r8, r9) }
+    }
+    if id == win32_user_gdi_advapi.EXPORT_CALL_WINDOW_PROC_W {
+        let a4 = make_uga_args(rcx, rdx, r8, r9, rsp).arg_u64(4)
+        return .Continue { rax: if rcx != 0u64 { win32_user_gdi_advapi.GuestWndProc.call(rcx, rdx, win32_user_gdi_advapi.low_u32(r8), r9, a4) } else { 0u64 } }
+    }
+    if id == win32_user_gdi_advapi.EXPORT_SEND_MESSAGE_A {
+        let vp: u64 = std.sync.Shared.with_mutex(h.uga) { mut slot =>
+            if slot is .Some(st) { win32_user_gdi_advapi.effective_wndproc(st, rcx) } else { 0u64 }
+        }
+        return .Continue { rax: if vp != 0u64 { win32_user_gdi_advapi.GuestWndProc.call(vp, rcx, win32_user_gdi_advapi.low_u32(rdx), r8, r9) } else { 0u64 } }
+    }
+    if id == win32_user_gdi_advapi.EXPORT_ENUM_DISPLAY_MONITORS {
+        if r8 == 0u64 { return .Continue { rax: 0u64 } }
+        let (dw, dh) = std.sync.Shared.with_mutex(h.uga) { mut slot =>
+            if slot is .Some(st) { (st.display.width, st.display.height) } else { (1920u32, 1080u32) }
+        }
+        let rect_va = win32_crt.CrtAllocator.alloc(16u64, true)
+        if rect_va != 0u64 {
+            port_guest_mem.GuestMemSys.wr_u32(rect_va + 8u64, dw)
+            port_guest_mem.GuestMemSys.wr_u32(rect_va + 12u64, dh)
+        }
+        let _ = invoke_guest_callback(h, r8, win32_user_gdi_advapi.HMONITOR_PRIMARY_PSEUDO, 0u64, rect_va, r9).is_ok()
+        if rect_va != 0u64 {
+            let _ = win32_crt.CrtAllocator.free(rect_va)
+        }
+        return .Continue { rax: 1u64 }
+    }
+    if id == win32_user_gdi_advapi.EXPORT_MESSAGE_BOX_W {
+        let text = if rdx != 0u64 { (try win32_rt_base.read_wstr_u16_lossy(rdx, 512u64)).ok() ?? "" } else { "" }
+        let cap = if r8 != 0u64 { (try win32_rt_base.read_wstr_u16_lossy(r8, 128u64)).ok() ?? "" } else { "" }
+        emit_stderr_line("[MessageBoxW] $cap: $text")
+        return .Continue { rax: 1u64 }
+    }
+    if id == win32_user_gdi_advapi.EXPORT_MSG_WAIT_FOR_MULTIPLE_OBJECTS_EX {
+        let count = (rcx & 0xFFFF_FFFFu64).to_u32()
+        let timeout = (r8 & 0xFFFF_FFFFu64).to_u32()
+        let flags = ((make_uga_args(rcx, rdx, r8, r9, rsp).arg_u32(4)) & 0xFFFFFFFFu32)
+        let wait_all = if (flags & 1u32) != 0u32 { 1u32 } else { 0u32 }
+        let alertable = if (flags & 2u32) != 0u32 { 1u32 } else { 0u32 }
+        if count == 0u32 {
+            return match sleep_unlocked(h, if timeout > 10u32 { 10u32 } else { timeout }) {
+                .Done(_) => .Continue { rax: 258u64 }
+                .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in MsgWaitForMultipleObjectsEx" })
+                .Exiting => .Stop(.ThreadExit { code: 0u32 })
+            }
+        }
+        return match wait_multiple_unlocked(h, count, rdx, wait_all, timeout, alertable) {
+            .Done(rc) => .Continue { rax: rc.to_u64() }
+            .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in MsgWaitForMultipleObjectsEx" })
+            .Exiting => .Stop(.ThreadExit { code: 0u32 })
+        }
     }
     let uga_args = make_uga_args(rcx, rdx, r8, r9, rsp)
     let .Some(uga) = take_slot_mt(h, SLOT_UGA, h.uga) else {

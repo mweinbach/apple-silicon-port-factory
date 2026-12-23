@@ -25,10 +25,10 @@ pub const WIN64_STACK_ARG_BASE: u64 = 0x28
 pub const EXPORT_BASE_DEFAULT: u64 = 0x5735_0200_0000_0000
 
 /// Export counts per DLL and across the entire package.
-pub const USER32_EXPORT_COUNT: u64 = 15
-pub const GDI32_EXPORT_COUNT: u64 = 5
-pub const ADVAPI32_EXPORT_COUNT: u64 = 8
-pub const EXPORT_COUNT: u64 = 28
+pub const USER32_EXPORT_COUNT: u64 = 15 + BOOT_USER32_COUNT
+pub const GDI32_EXPORT_COUNT: u64 = 5 + BOOT_GDI32_COUNT
+pub const ADVAPI32_EXPORT_COUNT: u64 = 8 + BOOT_ADVAPI32_COUNT
+pub const EXPORT_COUNT: u64 = 28 + BOOT_EXPORT_COUNT
 
 /// Dense zero-based export IDs (`0..18`).
 pub const EXPORT_REGISTER_CLASS_W: u32 = 0
@@ -101,7 +101,14 @@ pub fn export_entry(id: u32) -> Option<ExportEntry> {
         EXPORT_GET_LENGTH_SID => .Some(ExportEntry { id, dll: DLL_ADVAPI32, symbol: "GetLengthSid" })
         EXPORT_ALLOCATE_AND_INIT_SID => .Some(ExportEntry { id, dll: DLL_ADVAPI32, symbol: "AllocateAndInitializeSid" })
         EXPORT_FREE_SID => .Some(ExportEntry { id, dll: DLL_ADVAPI32, symbol: "FreeSid" })
-        _ => .None
+        _ => {
+            if id >= BOOT_EXPORT_BASE {
+                if boot_export_spec((id - BOOT_EXPORT_BASE).to_u64()) is .Some((dll, symbol)) {
+                    return .Some(ExportEntry { id, dll, symbol })
+                }
+            }
+            .None
+        }
     }
 }
 
@@ -450,6 +457,9 @@ pub fn dispatch_by_id(
         return .Some(i32_to_rax(destroy_icon(mut state.gdi32, args.rcx)))
     }
     let .Some(entry) = export_entry(id) else { return .None }
+    if id >= BOOT_EXPORT_BASE {
+        return dispatch_boot_export(mut state, entry.symbol, args)
+    }
     if entry.dll == DLL_USER32 {
         return dispatch_user32(mut state.user32, state.display, entry.symbol, args)
     }
@@ -472,13 +482,16 @@ pub fn dispatch_export(
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, GuestWndProc } {
     let norm = ascii_lower(dll)
     if norm == "user32" || norm == DLL_USER32 {
-        return dispatch_user32(mut state.user32, state.display, symbol, args)
+        if dispatch_user32(mut state.user32, state.display, symbol, args) is .Some(v) { return .Some(v) }
+        return dispatch_boot_export(mut state, symbol, args)
     }
     if norm == "gdi32" || norm == DLL_GDI32 {
-        return dispatch_gdi32(mut state.gdi32, state.display, symbol, args)
+        if dispatch_gdi32(mut state.gdi32, state.display, symbol, args) is .Some(v) { return .Some(v) }
+        return dispatch_boot_export(mut state, symbol, args)
     }
     if norm == "advapi32" || norm == DLL_ADVAPI32 {
-        return dispatch_advapi32(mut state.advapi32, symbol, args)
+        if dispatch_advapi32(mut state.advapi32, symbol, args) is .Some(v) { return .Some(v) }
+        return dispatch_boot_export(mut state, symbol, args)
     }
     .None
 }
