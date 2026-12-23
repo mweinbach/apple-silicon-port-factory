@@ -513,7 +513,7 @@ priv fn emit_epilogue_and_patch(mut em: ExtEmitter, insn_count: u32) {
     // Chained entry: branch to `body` iff `x27 >= insn_count` (signed).
     em.asm.bind(em.chain_branch_pos)
     em.asm.mov_imm(true, R_TMP, insn_count.to_u64())
-    em.asm.addsub_rr(true, true, true, R_ZR, R_BUDGET, R_TMP, 0u32)
+    em.asm.addsub_rr(.W64, .Sub, .Yes, R_ZR, R_BUDGET, R_TMP, 0u32)
     let ok = em.asm.bcond(a64_encode.GE)
     em.asm.patch(ok, em.body_pos)
     em.asm.mov_imm(true, R_T0, em.entry_rip)
@@ -762,17 +762,17 @@ priv fn emit_eff_addr(
     if !mem.base.is_none() {
         if mem.base == .RIP {
             em.asm.mov_imm(true, R_TMP, next_ip)
-            em.asm.addsub_rr(true, false, false, dst, dst, R_TMP, 0u32)
+            em.asm.addsub_rr(.W64, .Add, .No, dst, dst, R_TMP, 0u32)
         } else if mem.base == .EIP {
             em.asm.mov_imm(false, R_TMP, next_ip & 0xFFFF_FFFFu64)
-            em.asm.addsub_rr(true, false, false, dst, dst, R_TMP, 0u32)
+            em.asm.addsub_rr(.W64, .Add, .No, dst, dst, R_TMP, 0u32)
             is_a32 = true
         } else {
             if mem.base.is_gpr() && mem.base.bit_width() == 32u16 {
                 is_a32 = true
             }
             emit_load_gpr(mut em, mem.base, R_TMP)
-            em.asm.addsub_rr(true, false, false, dst, dst, R_TMP, 0u32)
+            em.asm.addsub_rr(.W64, .Add, .No, dst, dst, R_TMP, 0u32)
         }
     }
     if !mem.index.is_none() {
@@ -786,7 +786,7 @@ priv fn emit_eff_addr(
             8u8 => 3u32
             _ => 0u32
         }
-        em.asm.addsub_rr(true, false, false, dst, dst, R_TMP, shift)
+        em.asm.addsub_rr(.W64, .Add, .No, dst, dst, R_TMP, shift)
     }
     if is_a32 {
         em.asm.mov_rr(false, dst, dst)
@@ -929,11 +929,11 @@ priv fn emit_add_sub_core(
         let sh = 32u32 - bits
         em.asm.lsl_i(false, R_T3, a_reg, sh)
         em.asm.lsl_i(false, R_T4, b_reg, sh)
-        em.asm.addsub_rr(false, is_sub, true, R_T5, R_T3, R_T4, 0u32)
+        em.asm.addsub_rr(.W32, if is_sub { .Sub } else { .Add }, .Yes, R_T5, R_T3, R_T4, 0u32)
         em.asm.lsr_i(false, res_reg, R_T5, sh)
         emit_store_nzcv_flags(mut em, res_reg, write_cf, is_sub)
     } else {
-        em.asm.addsub_rr(bits == 64u32, is_sub, true, res_reg, a_reg, b_reg, 0u32)
+        em.asm.addsub_rr(if bits == 64u32 { .W64 } else { .W32 }, if is_sub { .Sub } else { .Add }, .Yes, res_reg, a_reg, b_reg, 0u32)
         emit_store_nzcv_flags(mut em, res_reg, write_cf, is_sub)
     }
 }

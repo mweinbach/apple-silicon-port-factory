@@ -139,7 +139,7 @@ priv fn call4(
     rdx: u64,
     r8: u64,
     r9: u64,
-) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, Win32SurfaceHook } {
+) -> u64 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook } {
     dispatch_va(mut st, va, Win64Args.from_host_call(rcx, rdx, r8, r9, 0u64)) ?? 0xDEAD_BEEFu64
 }
 
@@ -152,7 +152,7 @@ priv fn call_stack(
     r8: u64,
     r9: u64,
     extra: [u64],
-) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, Win32SurfaceHook } {
+) -> u64 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook } {
     set_stack(rsp, extra)
     dispatch_va(mut st, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)) ?? 0xDEAD_BEEFu64
 }
@@ -164,7 +164,7 @@ priv fn vk_res4(
     rdx: u64,
     r8: u64,
     r9: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, Win32SurfaceHook } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook } {
     vk_from_ret(call4(mut st, va, rcx, rdx, r8, r9))
 }
 
@@ -177,7 +177,7 @@ priv fn vk_res_stack(
     r8: u64,
     r9: u64,
     extra: [u64],
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, Win32SurfaceHook } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook } {
     vk_from_ret(call_stack(mut st, rsp, va, rcx, rdx, r8, r9, extra))
 }
 
@@ -420,7 +420,7 @@ priv fn create_instance_guest(
     mut st: VulkanBridgeState,
     mut g: GuestBump,
     exts: [str],
-) -> (i32, u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, Win32SurfaceHook } {
+) -> (i32, u64) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook } {
     let p_ci = g.alloc(64u64)
     port_guest_mem.GuestMemSys.wr_u32(p_ci + 0u64, vulkan_types.VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO)
     port_guest_mem.GuestMemSys.wr_u32(p_ci + 48u64, exts.len().to_u32())
@@ -438,7 +438,7 @@ priv fn pick_first_pd_guest(
     mut st: VulkanBridgeState,
     mut g: GuestBump,
     inst: u64,
-) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, Win32SurfaceHook } {
+) -> u64 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook } {
     let fn_enum = vk_get_instance_proc_addr(st, inst, "vkEnumeratePhysicalDevices")
     let p_cnt = g.alloc(4u64)
     let _ = vk_res4(mut st, fn_enum, inst, p_cnt, 0u64, 0u64)
@@ -456,7 +456,7 @@ priv fn create_device_guest(
     inst: u64,
     pd: u64,
     exts: [str],
-) -> (i32, u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, Win32SurfaceHook } {
+) -> (i32, u64) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook } {
     let p_prio = g.alloc(4u64)
     port_guest_mem.GuestMemSys.wr_u32(p_prio, std.f32.to_bits(1.0f32))
     let p_qci = g.alloc(40u64)
@@ -501,7 +501,7 @@ priv fn create_host_buffer_guest(
     mem_props_va: u64,
     size: u64,
     usage: u32,
-) -> (u64, u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, Win32SurfaceHook, std.test.Asserts } {
+) -> (u64, u64) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook, std.test.Asserts } {
     let fn_create = vk_get_device_proc_addr(st, dev, "vkCreateBuffer")
     let fn_reqs = vk_get_device_proc_addr(st, dev, "vkGetBufferMemoryRequirements")
     let fn_alloc = vk_get_device_proc_addr(st, dev, "vkAllocateMemory")
@@ -608,7 +608,7 @@ test "abi constants copy struct sizes and serialized byte lengths" {
 // ---------------------------------------------------------------------------
 
 test "dll registry registration dispatch va bounds and win64 stack args" {
-    provide { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, Win32SurfaceHook.Headless } {
+    provide { port_guest_mem.GuestMemSys, vulkan_resources.GpuSys, Win32SurfaceHook.Headless } {
         let reg = win32_abi_core.DllRegistry.new()
         register_exports(mut reg)
         assert reg.builtin_count() == VULKAN_EXPORT_COUNT
@@ -671,7 +671,7 @@ test "dll registry registration dispatch va bounds and win64 stack args" {
 // ---------------------------------------------------------------------------
 
 test "instance version layer and extension enumeration at odd guest offset" {
-    provide { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, Win32SurfaceHook.Headless } {
+    provide { port_guest_mem.GuestMemSys, vulkan_resources.GpuSys, Win32SurfaceHook.Headless } {
         let (base, len) = alloc_scratch(4u64)
         assert base != 0u64
         defer free_scratch(base, len)
@@ -731,7 +731,7 @@ test "instance version layer and extension enumeration at odd guest offset" {
 // ---------------------------------------------------------------------------
 
 test "proc address lookup gating aliases and deferred procs" {
-    provide { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, Win32SurfaceHook.Headless } {
+    provide { port_guest_mem.GuestMemSys, vulkan_resources.GpuSys, Win32SurfaceHook.Headless } {
         let (base, len) = alloc_scratch(8u64)
         assert base != 0u64
         defer free_scratch(base, len)
@@ -865,7 +865,7 @@ test "spirv msl layer translation entry lookup and error handling" {
 // ---------------------------------------------------------------------------
 
 test "live end to end spirv compute pipeline on gpu via unaligned win64 calls" {
-    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless } {
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless } {
         let (base, len) = alloc_scratch(16u64)
         assert base != 0u64
         defer free_scratch(base, len)
@@ -1133,7 +1133,7 @@ test "live end to end spirv compute pipeline on gpu via unaligned win64 calls" {
 // ---------------------------------------------------------------------------
 
 test "live spirv compute push constants and queue submit2 buffer ops" {
-    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless } {
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless } {
         let (base, len) = alloc_scratch(16u64)
         assert base != 0u64
         defer free_scratch(base, len)
@@ -1381,7 +1381,7 @@ test "live spirv compute push constants and queue submit2 buffer ops" {
 // ---------------------------------------------------------------------------
 
 test "win32 surface headless swapchain lifecycle and custom hook" {
-    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless } {
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless } {
         let (base, len) = alloc_scratch(12u64)
         assert base != 0u64
         defer free_scratch(base, len)
@@ -1545,7 +1545,7 @@ test "win32 surface headless swapchain lifecycle and custom hook" {
 // ---------------------------------------------------------------------------
 
 test "properties2 queries events and timeline semaphores" {
-    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless } {
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless } {
         let (base, len) = alloc_scratch(8u64)
         assert base != 0u64
         defer free_scratch(base, len)

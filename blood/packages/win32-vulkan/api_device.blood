@@ -22,7 +22,7 @@ pub fn api_allocate_memory(
     p_alloc_info: u64,
     _p_allocator: u64,
     p_memory: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         if !guest_range_ok(p_memory, 8u64) { fail vulkan_types.VkError.InvalidArgument }
         let p_next = check_struct_header(p_alloc_info, 32u64, vulkan_types.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)?
@@ -47,7 +47,7 @@ pub fn api_free_memory(
     device: u64,
     memory: u64,
     _p_allocator: u64,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if memory == vulkan_types.VK_NULL_HANDLE { return }
     let .Ok(de) = (try checkout_device(mut st, device)) else { return }
     let _ = (try vulkan_resources.vk_free_memory(mut de.dev, vulkan_types.VkDeviceMemory { raw: memory })).ok()
@@ -62,7 +62,7 @@ pub fn api_map_memory(
     size: u64,
     flags: u32,
     pp_data: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         if !guest_range_ok(pp_data, 8u64) { fail vulkan_types.VkError.InvalidArgument }
         let de = checkout_device(mut st, device)?
@@ -79,7 +79,7 @@ pub fn api_map_memory2(
     device: u64,
     p_info: u64,
     pp_data: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         if !guest_range_ok(pp_data, 8u64) { fail vulkan_types.VkError.InvalidArgument }
         let p_next = check_struct_header(p_info, 48u64, STYPE_MEMORY_MAP_INFO)?
@@ -189,7 +189,7 @@ pub fn api_get_device_memory_commitment(
     device: u64,
     memory: u64,
     p_out: u64,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let _ = (try {
         if !guest_range_ok(p_out, 8u64) { fail vulkan_types.VkError.InvalidArgument }
         let de = checkout_device(mut st, device)?
@@ -209,7 +209,7 @@ pub fn api_create_buffer(
     p_info: u64,
     _p_allocator: u64,
     p_buffer: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         if !guest_range_ok(p_buffer, 8u64) { fail vulkan_types.VkError.InvalidArgument }
         let info = read_buffer_create_info(p_info)?
@@ -226,7 +226,7 @@ pub fn api_destroy_buffer(
     device: u64,
     buffer: u64,
     _p_allocator: u64,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if buffer == vulkan_types.VK_NULL_HANDLE { return }
     let .Ok(de) = (try checkout_device(mut st, device)) else { return }
     let _ = (try vulkan_resources.vk_destroy_buffer(mut de.dev, vulkan_types.VkBuffer { raw: buffer })).ok()
@@ -272,7 +272,7 @@ pub fn api_get_device_buffer_memory_requirements(
     device: u64,
     p_info: u64,
     p_reqs2: u64,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let _ = (try {
         let pn = check_struct_header(p_info, 24u64, STYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS)?
         reject_deferred_pnext(pn)?
@@ -292,7 +292,7 @@ pub fn api_bind_buffer_memory(
     buffer: u64,
     memory: u64,
     offset: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         let de = checkout_device(mut st, device)?
         let res = try vulkan_resources.vk_bind_buffer_memory(
@@ -312,7 +312,7 @@ pub fn api_bind_buffer_memory2(
     device: u64,
     count: u32,
     p_infos: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         let n = count.to_u64()
         check_guest_array(p_infos, n, 40u64)?
@@ -362,7 +362,7 @@ pub fn api_create_buffer_view(
     p_info: u64,
     _p_allocator: u64,
     p_view: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         if !guest_range_ok(p_view, 8u64) { fail vulkan_types.VkError.InvalidArgument }
         let info = read_buffer_view_create_info(p_info)?
@@ -379,7 +379,7 @@ pub fn api_destroy_buffer_view(
     device: u64,
     view: u64,
     _p_allocator: u64,
-) needs { port_metal4.Metal4Ffi } {
+) needs { vulkan_resources.GpuSys } {
     if view == vulkan_types.VK_NULL_HANDLE { return }
     let .Ok(de) = (try checkout_device(mut st, device)) else { return }
     let _ = (try vulkan_resources.vk_destroy_buffer_view(mut de.dev, vulkan_types.VkBufferView { raw: view })).ok()
@@ -396,7 +396,7 @@ pub fn api_create_image(
     p_info: u64,
     _p_allocator: u64,
     p_image: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         if !guest_range_ok(p_image, 8u64) { fail vulkan_types.VkError.InvalidArgument }
         let info = read_image_create_info(p_info)?
@@ -413,7 +413,7 @@ pub fn api_destroy_image(
     device: u64,
     image: u64,
     _p_allocator: u64,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if image == vulkan_types.VK_NULL_HANDLE { return }
     let .Ok(de) = (try checkout_device(mut st, device)) else { return }
     let _ = (try vulkan_resources.vk_destroy_image(mut de.dev, vulkan_types.VkImage { raw: image })).ok()
@@ -459,7 +459,7 @@ pub fn api_get_device_image_memory_requirements(
     device: u64,
     p_info: u64,
     p_reqs2: u64,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let _ = (try {
         let pn = check_struct_header(p_info, 32u64, STYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS)?
         reject_deferred_pnext(pn)?
@@ -479,7 +479,7 @@ pub fn api_bind_image_memory(
     image: u64,
     memory: u64,
     offset: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         let de = checkout_device(mut st, device)?
         let res = try vulkan_resources.vk_bind_image_memory(
@@ -499,7 +499,7 @@ pub fn api_bind_image_memory2(
     device: u64,
     count: u32,
     p_infos: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         let n = count.to_u64()
         check_guest_array(p_infos, n, 40u64)?
@@ -528,7 +528,7 @@ pub fn api_get_image_subresource_layout(
     image: u64,
     p_sub: u64,
     p_layout: u64,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let _ = (try {
         if !guest_range_ok(p_sub, 12u64) { fail vulkan_types.VkError.InvalidArgument }
         let sub = vulkan_types.VkImageSubresource {
@@ -549,7 +549,7 @@ pub fn api_create_image_view(
     p_info: u64,
     _p_allocator: u64,
     p_view: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         if !guest_range_ok(p_view, 8u64) { fail vulkan_types.VkError.InvalidArgument }
         let (info, min_lod) = read_image_view_create_info(p_info)?
@@ -566,7 +566,7 @@ pub fn api_destroy_image_view(
     device: u64,
     view: u64,
     _p_allocator: u64,
-) needs { port_metal4.Metal4Ffi } {
+) needs { vulkan_resources.GpuSys } {
     if view == vulkan_types.VK_NULL_HANDLE { return }
     let .Ok(de) = (try checkout_device(mut st, device)) else { return }
     let _ = (try vulkan_resources.vk_destroy_image_view(mut de.dev, vulkan_types.VkImageView { raw: view })).ok()
@@ -579,7 +579,7 @@ pub fn api_create_sampler(
     p_info: u64,
     _p_allocator: u64,
     p_sampler: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         if !guest_range_ok(p_sampler, 8u64) { fail vulkan_types.VkError.InvalidArgument }
         let (info, opts) = read_sampler_create_info(p_info)?
@@ -596,7 +596,7 @@ pub fn api_destroy_sampler(
     device: u64,
     sampler: u64,
     _p_allocator: u64,
-) needs { port_metal4.Metal4Ffi } {
+) needs { vulkan_resources.GpuSys } {
     if sampler == vulkan_types.VK_NULL_HANDLE { return }
     let .Ok(de) = (try checkout_device(mut st, device)) else { return }
     let _ = (try vulkan_resources.vk_destroy_sampler(mut de.dev, vulkan_types.VkSampler { raw: sampler })).ok()
@@ -613,7 +613,7 @@ pub fn api_create_fence(
     p_info: u64,
     _p_allocator: u64,
     p_fence: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         if !guest_range_ok(p_fence, 8u64) { fail vulkan_types.VkError.InvalidArgument }
         let pn = check_struct_header(p_info, 24u64, vulkan_types.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO)?
@@ -634,7 +634,7 @@ pub fn api_destroy_fence(
     device: u64,
     fence: u64,
     _p_allocator: u64,
-) needs { port_metal4.Metal4Ffi } {
+) needs { vulkan_resources.GpuSys } {
     if fence == vulkan_types.VK_NULL_HANDLE { return }
     let .Ok(de) = (try checkout_device(mut st, device)) else { return }
     let _ = (try vulkan_resources.vk_destroy_fence(mut de.dev, vulkan_types.VkFence { raw: fence })).ok()
@@ -653,7 +653,7 @@ pub fn api_reset_fences(
     device: u64,
     count: u32,
     p_fences: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         let fences = rd_fences(count, p_fences)?
         let de = checkout_device(mut st, device)?
@@ -668,7 +668,7 @@ pub fn api_get_fence_status(
     mut st: VulkanBridgeState,
     device: u64,
     fence: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         let de = checkout_device(mut st, device)?
         let res = try vulkan_resources.vk_get_fence_status(mut de.dev, vulkan_types.VkFence { raw: fence })
@@ -684,7 +684,7 @@ pub fn api_wait_for_fences(
     p_fences: u64,
     wait_all: u32,
     timeout: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         let fences = rd_fences(count, p_fences)?
         let de = checkout_device(mut st, device)?
@@ -700,7 +700,7 @@ pub fn api_create_semaphore(
     p_info: u64,
     _p_allocator: u64,
     p_sem: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         if !guest_range_ok(p_sem, 8u64) { fail vulkan_types.VkError.InvalidArgument }
         let p_next = check_struct_header(p_info, 24u64, vulkan_types.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO)?
@@ -736,7 +736,7 @@ pub fn api_destroy_semaphore(
     device: u64,
     sem: u64,
     _p_allocator: u64,
-) needs { port_metal4.Metal4Ffi } {
+) needs { vulkan_resources.GpuSys } {
     if sem == vulkan_types.VK_NULL_HANDLE { return }
     let .Ok(de) = (try checkout_device(mut st, device)) else { return }
     let _ = (try vulkan_resources.vk_destroy_semaphore(mut de.dev, vulkan_types.VkSemaphore { raw: sem })).ok()
@@ -748,7 +748,7 @@ pub fn api_get_semaphore_counter_value(
     device: u64,
     sem: u64,
     p_value: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         if !guest_range_ok(p_value, 8u64) { fail vulkan_types.VkError.InvalidArgument }
         let de = checkout_device(mut st, device)?
@@ -763,7 +763,7 @@ pub fn api_signal_semaphore(
     mut st: VulkanBridgeState,
     device: u64,
     p_info: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         let pn = check_struct_header(p_info, 32u64, STYPE_SEMAPHORE_SIGNAL_INFO)?
         reject_deferred_pnext(pn)?
@@ -784,7 +784,7 @@ pub fn api_wait_semaphores(
     device: u64,
     p_info: u64,
     timeout: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         let pn = check_struct_header(p_info, 40u64, STYPE_SEMAPHORE_WAIT_INFO)?
         reject_deferred_pnext(pn)?
@@ -906,7 +906,7 @@ pub fn api_destroy_shader_module(
     device: u64,
     module: u64,
     _p_allocator: u64,
-) needs { port_metal4.Metal4Ffi } {
+) needs { vulkan_resources.GpuSys } {
     if module == vulkan_types.VK_NULL_HANDLE { return }
     let .Ok(de) = (try checkout_device(mut st, device)) else { return }
     let _ = (try vulkan_pipeline.vk_destroy_shader_module(mut de.pipeline, de.dev, vulkan_types.VkShaderModule { raw: module })).ok()
@@ -923,7 +923,7 @@ pub fn api_create_descriptor_set_layout(
     p_info: u64,
     _p_allocator: u64,
     p_layout: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         if !guest_range_ok(p_layout, 8u64) { fail vulkan_types.VkError.InvalidArgument }
         let p_next = check_struct_header(p_info, 32u64, vulkan_types.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO)?
@@ -980,7 +980,7 @@ pub fn api_destroy_descriptor_set_layout(
     device: u64,
     layout: u64,
     _p_allocator: u64,
-) needs { port_metal4.Metal4Ffi } {
+) needs { vulkan_resources.GpuSys } {
     if layout == vulkan_types.VK_NULL_HANDLE { return }
     let .Ok(de) = (try checkout_device(mut st, device)) else { return }
     let _ = (try vulkan_resources.vk_destroy_descriptor_set_layout(mut de.dev, vulkan_types.VkDescriptorSetLayout { raw: layout })).ok()
@@ -1073,7 +1073,7 @@ pub fn api_destroy_descriptor_pool(
     device: u64,
     pool: u64,
     _p_allocator: u64,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if pool == vulkan_types.VK_NULL_HANDLE { return }
     let .Ok(de) = (try checkout_device(mut st, device)) else { return }
     let _ = (try vulkan_resources.vk_destroy_descriptor_pool(mut de.dev, vulkan_types.VkDescriptorPool { raw: pool })).ok()
@@ -1085,7 +1085,7 @@ pub fn api_reset_descriptor_pool(
     device: u64,
     pool: u64,
     flags: u32,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         let de = checkout_device(mut st, device)?
         let res = try vulkan_resources.vk_reset_descriptor_pool(mut de.dev, vulkan_types.VkDescriptorPool { raw: pool }, flags)
@@ -1100,7 +1100,7 @@ pub fn api_allocate_descriptor_sets(
     device: u64,
     p_info: u64,
     p_sets: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         let p_next = check_struct_header(p_info, 40u64, vulkan_types.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO)?
         let pool = port_guest_mem.GuestMemSys.rd_u64(p_info + 16u64)
@@ -1145,7 +1145,7 @@ pub fn api_free_descriptor_sets(
     pool: u64,
     count: u32,
     p_sets: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         let raw = rd_u64_array(p_sets, count)?
         let sets: Vec<vulkan_types.VkDescriptorSet> = Vec.with_capacity(raw.len())
@@ -1185,7 +1185,7 @@ pub fn api_update_descriptor_sets(
     p_writes: u64,
     copy_count: u32,
     p_copies: u64,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let _ = (try {
         check_guest_array(p_writes, write_count.to_u64(), 64u64)?
         let writes: Vec<vulkan_resources.DescriptorWrite> = Vec.with_capacity(write_count.to_u64())
@@ -1285,7 +1285,7 @@ pub fn api_create_render_pass(
     p_info: u64,
     _p_allocator: u64,
     p_rp: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         if !guest_range_ok(p_rp, 8u64) { fail vulkan_types.VkError.InvalidArgument }
         let pn = check_struct_header(p_info, 64u64, vulkan_types.VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO)?
@@ -1392,7 +1392,7 @@ pub fn api_create_framebuffer(
     p_info: u64,
     _p_allocator: u64,
     p_fb: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         if !guest_range_ok(p_fb, 8u64) { fail vulkan_types.VkError.InvalidArgument }
         let pn = check_struct_header(p_info, 64u64, vulkan_types.VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO)?
@@ -1423,7 +1423,7 @@ pub fn api_destroy_framebuffer(
     device: u64,
     fb: u64,
     _p_allocator: u64,
-) needs { port_metal4.Metal4Ffi } {
+) needs { vulkan_resources.GpuSys } {
     if fb == vulkan_types.VK_NULL_HANDLE { return }
     let .Ok(de) = (try checkout_device(mut st, device)) else { return }
     let _ = (try vulkan_pipeline.vk_destroy_framebuffer(mut de.pipeline, de.dev, vulkan_types.VkFramebuffer { raw: fb })).ok()
@@ -1466,7 +1466,7 @@ pub fn api_destroy_pipeline_cache(
     device: u64,
     cache: u64,
     _p_allocator: u64,
-) needs { port_metal4.Metal4Ffi } {
+) needs { vulkan_resources.GpuSys } {
     if cache == vulkan_types.VK_NULL_HANDLE { return }
     let .Ok(de) = (try checkout_device(mut st, device)) else { return }
     let _ = (try vulkan_pipeline.vk_destroy_pipeline_cache(mut de.pipeline, de.dev, vulkan_types.VkPipelineCache { raw: cache })).ok()
@@ -1479,7 +1479,7 @@ pub fn api_get_pipeline_cache_data(
     cache: u64,
     p_data_size: u64,
     p_data: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         if !guest_range_ok(p_data_size, 8u64) { fail vulkan_types.VkError.InvalidArgument }
         let de = checkout_device(mut st, device)?
@@ -1505,7 +1505,7 @@ pub fn api_merge_pipeline_caches(
     dst_cache: u64,
     src_count: u32,
     p_srcs: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         let raw = rd_u64_array(p_srcs, src_count)?
         let srcs: Vec<vulkan_types.VkPipelineCache> = Vec.with_capacity(raw.len())
@@ -1584,7 +1584,7 @@ pub fn api_create_compute_pipelines(
     p_infos: u64,
     _p_allocator: u64,
     p_pipelines: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         let n = count.to_u64()
         if n == 0u64 { return vulkan_types.VK_SUCCESS }
@@ -1909,7 +1909,7 @@ pub fn api_create_graphics_pipelines(
     p_infos: u64,
     _p_allocator: u64,
     p_pipelines: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         let n = count.to_u64()
         if n == 0u64 { return vulkan_types.VK_SUCCESS }
@@ -1971,7 +1971,7 @@ pub fn api_destroy_pipeline(
     device: u64,
     pipeline: u64,
     _p_allocator: u64,
-) needs { port_metal4.Metal4Ffi } {
+) needs { vulkan_resources.GpuSys } {
     if pipeline == vulkan_types.VK_NULL_HANDLE { return }
     let .Ok(de) = (try checkout_device(mut st, device)) else { return }
     let _ = (try vulkan_pipeline.vk_destroy_pipeline(mut de.pipeline, de.dev, vulkan_types.VkPipeline { raw: pipeline })).ok()
@@ -2010,7 +2010,7 @@ pub fn api_destroy_command_pool(
     device: u64,
     pool: u64,
     _p_allocator: u64,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if pool == vulkan_types.VK_NULL_HANDLE { return }
     let .Ok(de) = (try checkout_device(mut st, device)) else { return }
     let res = try vulkan_pipeline.vk_destroy_command_pool(mut de.pipeline, de.dev, vulkan_types.VkCommandPool { raw: pool })
@@ -2034,7 +2034,7 @@ pub fn api_reset_command_pool(
     device: u64,
     pool: u64,
     flags: u32,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         let de = checkout_device(mut st, device)?
         let res = try vulkan_pipeline.vk_reset_command_pool(mut de.pipeline, de.dev, vulkan_types.VkCommandPool { raw: pool }, flags)
@@ -2049,7 +2049,7 @@ pub fn api_allocate_command_buffers(
     device: u64,
     p_info: u64,
     p_cbs: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         let pn = check_struct_header(p_info, 32u64, vulkan_types.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO)?
         reject_deferred_pnext(pn)?
@@ -2105,7 +2105,7 @@ pub fn api_free_command_buffers(
     pool: u64,
     count: u32,
     p_cbs: u64,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Ok(raw) = (try rd_u64_array(p_cbs, count)) else { return }
     let backend: Vec<vulkan_types.VkCommandBuffer> = Vec.with_capacity(raw.len())
     let to_remove: Vec<u64> = Vec.with_capacity(raw.len())
@@ -2133,7 +2133,7 @@ pub fn api_begin_command_buffer(
     mut st: VulkanBridgeState,
     cb_raw: u64,
     p_info: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         let pn = check_struct_header(p_info, 32u64, vulkan_types.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)?
         reject_deferred_pnext(pn)?
@@ -2153,7 +2153,7 @@ pub fn api_begin_command_buffer(
 pub fn api_end_command_buffer(
     mut st: VulkanBridgeState,
     cb_raw: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         let cref = st.command_buffers.get_checked_view(cb_raw)?.to_owned()
         let de = checkout_device(mut st, cref.device)?
@@ -2168,7 +2168,7 @@ pub fn api_reset_command_buffer(
     mut st: VulkanBridgeState,
     cb_raw: u64,
     flags: u32,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         let cref = st.command_buffers.get_checked_view(cb_raw)?.to_owned()
         let de = checkout_device(mut st, cref.device)?
@@ -2186,7 +2186,7 @@ pub fn api_reset_command_buffer(
 priv fn create_headless_swapchain(
     mut dev: vulkan_resources.VulkanDevice,
     info: vulkan_types.VkSwapchainCreateInfoKHR,
-) -> HeadlessSwapchain needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+) -> HeadlessSwapchain needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
     if info.image_extent.width == 0u32 || info.image_extent.height == 0u32
         || info.image_extent.width > 16384u32 || info.image_extent.height > 16384u32
         || info.min_image_count == 0u32
@@ -2266,7 +2266,7 @@ pub fn api_create_swapchain_khr(
     p_info: u64,
     _p_allocator: u64,
     p_swapchain: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         if !guest_range_ok(p_swapchain, 8u64) { fail vulkan_types.VkError.InvalidArgument }
         let info = read_swapchain_create_info(p_info)?
@@ -2338,7 +2338,7 @@ pub fn api_destroy_swapchain_khr(
     device: u64,
     swapchain: u64,
     _p_allocator: u64,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if swapchain == vulkan_types.VK_NULL_HANDLE { return }
     let .Ok(de) = (try checkout_device(mut st, device)) else { return }
     if de.swapchains.remove(swapchain) is .Some(sc) {
@@ -2386,7 +2386,7 @@ pub fn api_acquire_next_image_khr(
     semaphore: u64,
     fence: u64,
     p_image_index: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         if !guest_range_ok(p_image_index, 4u64) { fail vulkan_types.VkError.InvalidArgument }
         let de = checkout_device(mut st, device)?
@@ -2464,7 +2464,7 @@ pub fn api_acquire_next_image2_khr(
     device: u64,
     p_info: u64,
     p_image_index: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let tuple = match (try {
         let pn = check_struct_header(p_info, 56u64, STYPE_ACQUIRE_NEXT_IMAGE_INFO_KHR)?
         reject_deferred_pnext(pn)?
@@ -2497,7 +2497,7 @@ pub fn api_queue_submit(
     submit_count: u32,
     p_submits: u64,
     fence_raw: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         let qref = st.queues.get_checked_view(queue_raw)?.to_owned()
         let n = submit_count.to_u64()
@@ -2596,7 +2596,7 @@ pub fn api_queue_submit2(
     submit_count: u32,
     p_submits: u64,
     fence_raw: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         let qref = st.queues.get_checked_view(queue_raw)?.to_owned()
         let n = submit_count.to_u64()
@@ -2676,7 +2676,7 @@ pub fn api_queue_submit2(
 pub fn api_queue_wait_idle(
     mut st: VulkanBridgeState,
     queue_raw: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         let qref = st.queues.get_checked_view(queue_raw)?.to_owned()
         let de = checkout_device(mut st, qref.device)?
@@ -2691,7 +2691,7 @@ pub fn api_queue_present_khr(
     mut st: VulkanBridgeState,
     queue_raw: u64,
     p_info: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         let pn = check_struct_header(p_info, 64u64, vulkan_types.VK_STRUCTURE_TYPE_PRESENT_INFO_KHR)?
         reject_deferred_pnext(pn)?

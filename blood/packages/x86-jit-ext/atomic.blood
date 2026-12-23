@@ -181,7 +181,7 @@ priv fn lower_lock_cmpxchg(
     em.asm.dmb_ish()
     // `R_T0` holds zero-extended previous memory value; `R_T2` holds zero-extended `acc`.
     emit_add_sub_core(mut em, bits, true, true, R_T2, R_T0, R_T3)
-    em.asm.addsub_rr(true, true, true, R_ZR, R_T2, R_T0, 0u32)
+    em.asm.addsub_rr(.W64, .Sub, .Yes, R_ZR, R_T2, R_T0, 0u32)
     let matched = em.asm.bcond(a64_encode.EQ)
     emit_store_gpr(mut em, acc, R_T0)
     em.asm.bind(matched)
@@ -253,7 +253,7 @@ priv fn lower_lock_alu_bin(
             emit_add_sub_core(mut em, bits, false, true, R_T0, R_T1, R_T2)
         }
         1u8 => {
-            em.asm.addsub_rr(x, true, false, R_T2, R_ZR, R_T1, 0u32)
+            em.asm.addsub_rr(if x { .W64 } else { .W32 }, .Sub, .No, R_T2, R_ZR, R_T1, 0u32)
             em.asm.ldaddal(bits, R_T2, R_T0, R_ADDR)
             em.asm.dmb_ish()
             emit_add_sub_core(mut em, bits, true, true, R_T0, R_T1, R_T2)
@@ -334,9 +334,9 @@ priv fn lower_lock_neg(
     em.asm.ldr(bits, R_T0, R_ADDR, 0u32)
     let retry = em.asm.pos()
     em.asm.mov_rr(x, R_T2, R_T0)
-    em.asm.addsub_rr(x, true, false, R_T1, R_ZR, R_T0, 0u32)
+    em.asm.addsub_rr(if x { .W64 } else { .W32 }, .Sub, .No, R_T1, R_ZR, R_T0, 0u32)
     em.asm.casal(bits, R_T0, R_T1, R_ADDR)
-    em.asm.addsub_rr(x, true, true, R_ZR, R_T0, R_T2, 0u32)
+    em.asm.addsub_rr(if x { .W64 } else { .W32 }, .Sub, .Yes, R_ZR, R_T0, R_T2, 0u32)
     let failed = em.asm.bcond(a64_encode.NE)
     em.asm.patch(failed, retry)
     em.asm.dmb_ish()

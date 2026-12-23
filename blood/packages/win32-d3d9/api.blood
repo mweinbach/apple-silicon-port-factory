@@ -442,7 +442,7 @@ pub fn d3d9_create_device_common(
     behavior_flags: u32,
     p_pp: u64,
     pp_dev: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs } {
+) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Fs } {
     if pp_dev == 0 || !write_guest_u64(pp_dev, 0) {
         return D3DERR_INVALIDCALL
     }
@@ -718,7 +718,7 @@ pub fn dev_get_creation_parameters(st: D3d9State, this_va: u64, p_params: u64) -
     }
 }
 
-pub fn dev_reset(mut st: D3d9State, this_va: u64, p_pp: u64) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+pub fn dev_reset(mut st: D3d9State, this_va: u64, p_pp: u64) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(dev_h) = resolve_device(st, this_va) else { return D3DERR_INVALIDCALL }
     if p_pp == 0 { return D3DERR_INVALIDCALL }
     let .Some(raw_pp) = D3dPresentParameters.read_guest(p_pp) else { return D3DERR_INVALIDCALL }
@@ -899,7 +899,7 @@ pub fn dev_create_texture(
     pool: u32,
     pp_tex: u64,
     p_shared: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys } {
     if pp_tex == 0 || !write_guest_u64(pp_tex, 0) { return D3DERR_INVALIDCALL }
     let .Some(dev_h) = resolve_device(st, this_va) else { return D3DERR_INVALIDCALL }
     if width == 0 || height == 0 || width > sm13_metal.MAX_TEXTURE_DIM || height > sm13_metal.MAX_TEXTURE_DIM {
@@ -1193,7 +1193,7 @@ pub fn dev_get_render_target_data(st: D3d9State, this_va: u64, rt_va: u64, dst_v
     D3D_OK
 }
 
-pub fn dev_set_render_target(mut st: D3d9State, this_va: u64, rt_idx: u32, rt_va: u64) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+pub fn dev_set_render_target(mut st: D3d9State, this_va: u64, rt_idx: u32, rt_va: u64) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(dev_h) = resolve_device(st, this_va) else { return D3DERR_INVALIDCALL }
     let idx = rt_idx.to_u64()
     if idx >= D3D_MAX_SIMULTANEOUS_RENDERTARGETS { return D3DERR_INVALIDCALL }
@@ -1255,7 +1255,7 @@ pub fn dev_get_render_target(mut st: D3d9State, this_va: u64, rt_idx: u32, pp_rt
     D3D_OK
 }
 
-pub fn dev_set_depth_stencil_surface(mut st: D3d9State, this_va: u64, ds_va: u64) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+pub fn dev_set_depth_stencil_surface(mut st: D3d9State, this_va: u64, ds_va: u64) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(dev_h) = resolve_device(st, this_va) else { return D3DERR_INVALIDCALL }
     if ds_va != 0 {
         let .Some(ds_h) = resolve_kind(st, ds_va, .Surface9) else { return D3DERR_INVALIDCALL }
@@ -1631,7 +1631,7 @@ pub fn dev_get_sampler_state(st: D3d9State, this_va: u64, sampler: u32, stype: u
     if write_guest_u32(p_val, val) { D3D_OK } else { D3DERR_INVALIDCALL }
 }
 
-pub fn dev_set_texture(mut st: D3d9State, this_va: u64, stage: u32, tex_va: u64) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+pub fn dev_set_texture(mut st: D3d9State, this_va: u64, stage: u32, tex_va: u64) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(dev_h) = resolve_device(st, this_va) else { return D3DERR_INVALIDCALL }
     let .Some(slot) = texture_slot_index(stage) else { return D3DERR_INVALIDCALL }
     if tex_va != 0 {
@@ -1817,7 +1817,7 @@ pub fn dev_create_vertex_declaration(
     }
 }
 
-pub fn dev_set_vertex_declaration(mut st: D3d9State, this_va: u64, decl_va: u64) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+pub fn dev_set_vertex_declaration(mut st: D3d9State, this_va: u64, decl_va: u64) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(dev_h) = resolve_device(st, this_va) else { return D3DERR_INVALIDCALL }
     if decl_va != 0 {
         let .Some(dh) = resolve_kind(st, decl_va, .VertexDecl9) else { return D3DERR_INVALIDCALL }
@@ -1972,7 +1972,7 @@ pub fn dev_create_shader(
     is_pixel: bool,
     func_va: u64,
     pp_shader: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, sm13_metal.Sm13ArtifactStore } {
+) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Env, sm13_metal.Sm13ArtifactStore } {
     if pp_shader == 0 || !write_guest_u64(pp_shader, 0) { return D3DERR_INVALIDCALL }
     let .Some(dev_h) = resolve_device(st, this_va) else { return D3DERR_INVALIDCALL }
     let .Some(words) = read_guest_shader_words(func_va, is_pixel) else { return D3DERR_INVALIDCALL }
@@ -2028,7 +2028,7 @@ pub fn dev_create_shader(
     D3D_OK
 }
 
-pub fn dev_set_shader(mut st: D3d9State, this_va: u64, is_pixel: bool, sh_va: u64) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+pub fn dev_set_shader(mut st: D3d9State, this_va: u64, is_pixel: bool, sh_va: u64) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(dev_h) = resolve_device(st, this_va) else { return D3DERR_INVALIDCALL }
     let want: ComKind = if is_pixel { .PixelShader9 } else { .VertexShader9 }
     if sh_va != 0 {
@@ -2238,7 +2238,7 @@ pub fn dev_get_const_b(st: D3d9State, this_va: u64, is_pixel: bool, start: u32, 
     }
 }
 
-pub fn dev_set_stream_source(mut st: D3d9State, this_va: u64, stream_num: u32, vb_va: u64, offset: u32, stride: u32) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+pub fn dev_set_stream_source(mut st: D3d9State, this_va: u64, stream_num: u32, vb_va: u64, offset: u32, stride: u32) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(dev_h) = resolve_device(st, this_va) else { return D3DERR_INVALIDCALL }
     let idx = stream_num.to_u64()
     if idx >= D3D_MAX_STREAMS { return D3DERR_INVALIDCALL }
@@ -2326,7 +2326,7 @@ pub fn dev_get_stream_source_freq(st: D3d9State, this_va: u64, stream_num: u32, 
     if write_guest_u32(p_setting, freq) { D3D_OK } else { D3DERR_INVALIDCALL }
 }
 
-pub fn dev_set_indices(mut st: D3d9State, this_va: u64, ib_va: u64) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+pub fn dev_set_indices(mut st: D3d9State, this_va: u64, ib_va: u64) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(dev_h) = resolve_device(st, this_va) else { return D3DERR_INVALIDCALL }
     if ib_va != 0 {
         let .Some(ih) = resolve_kind(st, ib_va, .IndexBuffer9) else { return D3DERR_INVALIDCALL }
@@ -2809,7 +2809,7 @@ priv fn execute_draw_with_entries(
     raster: sm13_metal.Raster,
     target: sm13_metal.TargetDesc,
     mut pixels: [u8],
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, sm13_metal.Sm13ArtifactStore } {
+) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, sm13_metal.Sm13ArtifactStore } {
     match vs_entry.payload {
         .Shader9(vsd) => match vsd.compiled {
             .Some(vs_sh) => match ps_entry.payload {
@@ -2835,7 +2835,7 @@ priv fn run_device_draw(
     prim_type: u32,
     prim_count: u32,
     src: DrawSource,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, sm13_metal.Sm13ArtifactStore } {
+) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, sm13_metal.Sm13ArtifactStore } {
     if dev.vs_va == 0 || dev.ps_va == 0 { return D3DERR_NOTAVAILABLE }
     if dev.streams[0].freq != 1 { return D3DERR_NOTAVAILABLE }
     for i in 1u64..D3D_MAX_SIMULTANEOUS_RENDERTARGETS {
@@ -2966,7 +2966,7 @@ priv fn dev_submit_draw(
     prim_type: u32,
     prim_count: u32,
     src: DrawSource,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, sm13_metal.Sm13ArtifactStore } {
+) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, sm13_metal.Sm13ArtifactStore } {
     let .Some(dev_h) = resolve_device(st, this_va) else { return D3DERR_INVALIDCALL }
     let .Some(entry) = com_take_entry(mut st, dev_h) else { return D3DERR_INVALIDCALL }
     let hr = D3DERR_INVALIDCALL
@@ -3006,7 +3006,7 @@ pub fn dev_draw_primitive(
     prim_type: u32,
     start_vertex: u32,
     prim_count: u32,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, sm13_metal.Sm13ArtifactStore } {
+) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, sm13_metal.Sm13ArtifactStore } {
     dev_submit_draw(mut st, this_va, prim_type, prim_count, .Bound { start_vertex })
 }
 
@@ -3019,7 +3019,7 @@ pub fn dev_draw_indexed_primitive(
     num_vertices: u32,
     start_index: u32,
     prim_count: u32,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, sm13_metal.Sm13ArtifactStore } {
+) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, sm13_metal.Sm13ArtifactStore } {
     dev_submit_draw(mut st, this_va, prim_type, prim_count, .Indexed { base_vertex, min_vertex, num_vertices, start_index })
 }
 
@@ -3030,7 +3030,7 @@ pub fn dev_draw_primitive_up(
     prim_count: u32,
     data_va: u64,
     stride: u32,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, sm13_metal.Sm13ArtifactStore } {
+) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, sm13_metal.Sm13ArtifactStore } {
     dev_submit_draw(mut st, this_va, prim_type, prim_count, .Up { data_va, stride })
 }
 
@@ -3045,7 +3045,7 @@ pub fn dev_draw_indexed_primitive_up(
     index_fmt: u32,
     data_va: u64,
     stride: u32,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, sm13_metal.Sm13ArtifactStore } {
+) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, sm13_metal.Sm13ArtifactStore } {
     dev_submit_draw(mut st, this_va, prim_type, prim_count, .IndexedUp { min_vertex, num_vertices, indices_va, index_fmt, data_va, stride })
 }
 

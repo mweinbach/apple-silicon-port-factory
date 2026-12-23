@@ -550,6 +550,30 @@ pub fn JitRunConfig.default() -> JitRunConfig {
     }
 }
 
+priv fn is_indirect_call(ins: x86_ir.DecodedInsn) -> bool {
+    if ins.mnemonic != .Call {
+        return false
+    }
+    if ins.op_count != 1u8 {
+        return true
+    }
+    let op0 = ins.op(0u8)
+    op0.kind != .NearBranch && op0.kind != .Imm
+}
+
+priv fn step_interp_insn(
+    mut cpu: x86_cpu.Cpu,
+    ins: x86_ir.DecodedInsn,
+    ctx: x86_interp.InterpCtx,
+    is_host_target: u64 -> bool,
+) -> x86_interp.InterpStop needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    try {
+        x86_interp.step_with(mut cpu, ins, ctx, is_host_target)?
+    } catch {
+        e => fail map_mem_err(e)
+    }
+}
+
 priv fn step_interp_one(
     mut cpu: x86_cpu.Cpu,
     ctx: x86_interp.InterpCtx,
@@ -562,11 +586,7 @@ priv fn step_interp_one(
         x86_exec.ExecError.Decode(de) => fail .Decode(de)
         e => fail map_exec_err(e)
     }
-    try {
-        x86_interp.step_with(mut cpu, ins, ctx, is_host_target)?
-    } catch {
-        e => fail map_mem_err(e)
-    }
+    step_interp_insn(mut cpu, ins, ctx, is_host_target)?
 }
 
 /// Execute guest code starting at `cpu.rip` using compiled blocks from `cache`
@@ -582,7 +602,7 @@ pub fn run_jit_loop(
     mut arena: x86_exec.JitArena,
     mut cache: JitCache,
 ) -> JitRunResult needs { port_guest_mem.GuestMemSys } fails { JitError } {
-    run_jit_loop_with(
+    run_jit_loop_impl(
         mut cpu,
         ctx,
         step_limit,
@@ -590,6 +610,7 @@ pub fn run_jit_loop(
         mut decode_cache,
         mut arena,
         mut cache,
+        false,
     ) { _ => false }?
 }
 
@@ -605,6 +626,31 @@ pub fn run_jit_loop_with(
     mut decode_cache: x86_exec.DecodeCache,
     mut arena: x86_exec.JitArena,
     mut cache: JitCache,
+    is_host_target: u64 -> bool,
+) -> JitRunResult needs { port_guest_mem.GuestMemSys } fails { JitError } {
+    run_jit_loop_impl(
+        mut cpu,
+        ctx,
+        step_limit,
+        cfg,
+        mut decode_cache,
+        mut arena,
+        mut cache,
+        true,
+        is_host_target,
+    )?
+}
+
+@overflow(wrap)
+priv fn run_jit_loop_impl(
+    mut cpu: x86_cpu.Cpu,
+    ctx: x86_interp.InterpCtx,
+    step_limit: u64,
+    cfg: JitRunConfig,
+    mut decode_cache: x86_exec.DecodeCache,
+    mut arena: x86_exec.JitArena,
+    mut cache: JitCache,
+    allow_host_targets: bool,
     is_host_target: u64 -> bool,
 ) -> JitRunResult needs { port_guest_mem.GuestMemSys } fails { JitError } {
     if cfg.max_block_insns == 0u32 || cfg.max_block_bytes == 0u32 {
@@ -647,24 +693,61 @@ pub fn run_jit_loop_with(
         let host_addr: u64 = 0u64
         let blk_insns: u32 = 0u32
         let blk_static_host_call = false
+        let blk_indirect_call = false
         let found = false
         if cache.lookup(rip) is .Some(blk) {
             host_addr = blk.host_addr
             blk_insns = blk.insn_count
-            blk_static_host_call = blk.exit_reason == .Call
+            blk_static_host_call = allow_host_targets
+                && blk.exit_reason == .Call
                 && blk.branch_target != 0u64
                 && is_host_target(blk.branch_target)
+            blk_indirect_call = allow_host_targets
+                && blk.exit_reason == .Call
+                && blk.branch_target == 0u64
             found = true
         }
         if !found {
-            let outcome = compile_from_guest_with_opts(
-                rip,
-                cfg.max_block_insns,
-                cfg.max_block_bytes,
-                eff_opts,
-                mut decode_cache,
-                mut arena,
-            )?
+            let outcome: CompileOutcome = if allow_host_targets {
+                let insns = decode_guest_block(rip, eff_opts.max_insns, cfg.max_block_bytes, mut decode_cache)?
+                let n = insns.len()
+                if n == 0u64 {
+                    .Bailout { at_rip: rip, reason: .ByteLimitExceeded }
+                } else if n == 1u64 && is_indirect_call(insns[0u64]) {
+                    // Step indirect `call` directly via `x86_interp.step_with` without
+                    // caching it (so predecessor blocks cannot chain into it). That
+                    // checks `is_host_target` before pushing `return_rip`, leaving
+                    // `[RSP - 8 .. RSP)` untouched (and guard-page safe) on host calls.
+                    let stop = step_interp_insn(mut cpu, insns[0u64], ctx, is_host_target)?
+                    steps += 1u64
+                    interp_insns += 1u64
+                    if stop != .Step {
+                        return JitRunResult { stop, steps, blocks_entered, jit_insns, interp_insns, bailouts }
+                    }
+                    continue
+                } else {
+                    // Keep all instructions before a trailing indirect `call` compiled
+                    // and chainable in JIT, stopping right at the indirect `call`.
+                    let compile_n = if is_indirect_call(insns[n - 1u64]) { n - 1u64 } else { n }
+                    let co = compile_block_outcome(insns.view_of()[0u64..compile_n], eff_opts)?
+                    match move co {
+                        .Bailout { at_rip, reason } => .Bailout { at_rip, reason }
+                        .Compiled(block) => {
+                            let _ = emit_block_to_arena(mut block, mut arena)?
+                            .Compiled(move block)
+                        }
+                    }
+                }
+            } else {
+                compile_from_guest_with_opts(
+                    rip,
+                    cfg.max_block_insns,
+                    cfg.max_block_bytes,
+                    eff_opts,
+                    mut decode_cache,
+                    mut arena,
+                )?
+            }
             match move outcome {
                 .Bailout { .. } => {
                     bailouts += 1u64
@@ -679,18 +762,28 @@ pub fn run_jit_loop_with(
                 .Compiled(blk) => {
                     host_addr = blk.host_addr
                     blk_insns = blk.insn_count
-                    blk_static_host_call = blk.exit_reason == .Call
+                    blk_static_host_call = allow_host_targets
+                        && blk.exit_reason == .Call
                         && blk.branch_target != 0u64
                         && is_host_target(blk.branch_target)
+                    blk_indirect_call = allow_host_targets
+                        && blk.exit_reason == .Call
+                        && blk.branch_target == 0u64
                     cache.insert(move blk)?
                 }
             }
         }
 
-        // If fewer steps remain than this block's full length (or a direct `call`
-        // targets a host hook and `step_with` should handle it without pushing
-        // `return_rip`), step cleanly with `x86_interp` for instruction-exact parity.
-        if host_addr == 0u64 || blk_insns == 0u32 || remaining < blk_insns.to_u64() || blk_static_host_call {
+        // If fewer steps remain than this block's full length, a direct `call`
+        // targets a host hook, or a pre-cached block ends in an indirect `call`
+        // while host interception is active, step cleanly with `x86_interp` for
+        // instruction-exact parity without pushing `return_rip` below `RSP`.
+        if host_addr == 0u64
+            || blk_insns == 0u32
+            || remaining < blk_insns.to_u64()
+            || blk_static_host_call
+            || blk_indirect_call
+        {
             let stop = step_interp_one(mut cpu, ctx, mut decode_cache, is_host_target)?
             steps += 1u64
             interp_insns += 1u64

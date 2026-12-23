@@ -46,7 +46,7 @@ priv fn call_vtbl(
     r8: u64,
     r9: u64,
     rsp: u64,
-) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, sm13_metal.Sm13ArtifactStore, D3d9PresentHook } {
+) -> u64 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, sm13_metal.Sm13ArtifactStore, D3d9PresentHook } {
     let va = read_vtbl_slot(obj_va, slot)
     dispatch_va(mut st, va, Win64Args.from_host_call(obj_va, rdx, r8, r9, rsp)) ?? 0xDEAD_BEEF_CAFEu64
 }
@@ -82,7 +82,7 @@ priv fn make_test_pp(w: u32, h: u32, fmt: u32, hwnd: u64) -> D3dPresentParameter
     }
 }
 
-priv fn has_metal4_device() -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs } {
+priv fn has_metal4_device() -> bool needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Fs } {
     match (try sm13_metal.Context.open_memory(.None)) {
         .Ok(c) => {
             c.close()
@@ -201,7 +201,7 @@ test "d3d9 abi sizes iids vtable counts and registry wiring" {
 // ---------------------------------------------------------------------------
 
 test "unaligned guest structs factory methods qi refcount and stale va rejection" {
-    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env.Test, std.sys.SystemFs, sm13_metal.Sm13ArtifactStore.Unavailable, D3d9PresentHook.Headless } {
+    provide { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Env.Test, std.sys.SystemFs, sm13_metal.Sm13ArtifactStore.Unavailable, D3d9PresentHook.Headless } {
         let (scratch, slen) = alloc_scratch(2)?
         defer free_scratch(scratch, slen)
         let u = scratch + 1 // deliberately misaligned (+1)
@@ -354,7 +354,7 @@ test "unaligned guest structs factory methods qi refcount and stale va rejection
 // ---------------------------------------------------------------------------
 
 test "live sm20 com draw primitive verifies exact pixels on metal 4 gpu" {
-    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env.Test, std.sys.SystemFs, sm13_metal.Sm13ArtifactStore.Unavailable, TestAcceptPresent } {
+    provide { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Env.Test, std.sys.SystemFs, sm13_metal.Sm13ArtifactStore.Unavailable, TestAcceptPresent } {
         if !has_metal4_device() { return }
         let (scratch, slen) = alloc_scratch(2)?
         defer free_scratch(scratch, slen)
@@ -547,7 +547,7 @@ test "live sm20 com draw primitive verifies exact pixels on metal 4 gpu" {
 // ---------------------------------------------------------------------------
 
 test "live textured indexed draw up draws private data and state destroy" {
-    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env.Test, std.sys.SystemFs, sm13_metal.Sm13ArtifactStore.Unavailable, D3d9PresentHook.Headless } {
+    provide { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Env.Test, std.sys.SystemFs, sm13_metal.Sm13ArtifactStore.Unavailable, D3d9PresentHook.Headless } {
         if !has_metal4_device() { return }
         let (scratch, slen) = alloc_scratch(2)?
         defer free_scratch(scratch, slen)

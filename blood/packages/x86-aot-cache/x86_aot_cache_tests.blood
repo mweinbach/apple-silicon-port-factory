@@ -1115,5 +1115,44 @@ test "file layout pe prewarm max blocks cap stem load peek and chained self loop
         let miss_res = uloaded.run(mut ucpu, x86_cpu.RET_SENTINEL, 10u64)?
         assert miss_res.stop == .Miss { rip: code_pg + 15u64 }
         assert miss_res.misses == 1u64
+
+        // Mid-block step limit regression: 3-insn block (`add rax, 1; add rcx, 2; ret`)
+        // must not overshoot when `step_limit < blk_insns`.
+        let three: [u8; 9] = [
+            0x48u8, 0x83u8, 0xC0u8, 0x01u8,
+            0x48u8, 0x83u8, 0xC1u8, 0x02u8,
+            0xC3u8,
+        ]
+        port_guest_mem.write_from(code_pg, three)?
+        let tpre = prewarm_code("three_insns", three, code_pg, no_roots, PrewarmOptions.default())?
+        let tloaded = load_bytes(tpre.bytes.view_of(), StubBindings.empty(), LoaderOptions.default())?
+        defer { let _ = try tloaded.destroy() }
+        let .Some(tinfo) = tloaded.block_info(code_pg) else {
+            assert false
+            return
+        }
+        assert tinfo.insn_count == 3u32
+
+        // `run` returns `.StepLimit` cleanly without invoking the 3-insn block.
+        let rcpu = x86_cpu.Cpu.new()
+        rcpu.rip = code_pg
+        let rres = tloaded.run(mut rcpu, x86_cpu.RET_SENTINEL, 1u64)?
+        assert rres.stop == .StepLimit && rres.steps == 0u64 && rres.aot_entries == 0u64
+        assert rcpu.rip == code_pg && rcpu.gpr[x86_cpu.GPR_RAX] == 0u64 && rcpu.gpr[x86_cpu.GPR_RCX] == 0u64
+
+        // `run_with_interp` steps exactly 1 (and 2) instructions via `x86_interp`.
+        let ctx = x86_interp.InterpCtx.default()
+        let dc = x86_exec.DecodeCache.new()
+        let icpu1 = x86_cpu.Cpu.new()
+        icpu1.rip = code_pg
+        let ires1 = tloaded.run_with_interp(mut icpu1, ctx, 1u64, mut dc)?
+        assert ires1.stop == .StepLimit && ires1.steps == 1u64 && ires1.aot_entries == 0u64 && ires1.interp_insns == 1u64
+        assert icpu1.rip == code_pg + 4u64 && icpu1.gpr[x86_cpu.GPR_RAX] == 1u64 && icpu1.gpr[x86_cpu.GPR_RCX] == 0u64
+
+        let icpu2 = x86_cpu.Cpu.new()
+        icpu2.rip = code_pg
+        let ires2 = tloaded.run_with_interp(mut icpu2, ctx, 2u64, mut dc)?
+        assert ires2.stop == .StepLimit && ires2.steps == 2u64 && ires2.aot_entries == 0u64 && ires2.interp_insns == 2u64
+        assert icpu2.rip == code_pg + 8u64 && icpu2.gpr[x86_cpu.GPR_RAX] == 1u64 && icpu2.gpr[x86_cpu.GPR_RCX] == 2u64
     }
 }

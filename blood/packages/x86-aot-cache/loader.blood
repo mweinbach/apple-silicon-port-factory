@@ -114,6 +114,7 @@ pub struct LoadedBlock {
     pub chain_addr: u64
     pub host_bytes: u32
     pub guest_bytes: u32
+    pub insn_count: u32 = 1u32
     pub host_entry: bool
 }
 
@@ -206,6 +207,137 @@ priv struct PlannedStub {
     off: u32
     target: u64
     slot_words: u32
+}
+
+priv fn sign_extend_u32(val: u32, bits: u32) -> i64 {
+    let mask = (1u64 << bits) - 1u64
+    let v = val.to_u64() & mask
+    let sign = 1u64 << (bits - 1u32)
+    if (v & sign) != 0u64 {
+        v.to_i64() - (1u64 << bits).to_i64()
+    } else {
+        v.to_i64()
+    }
+}
+
+@overflow(wrap)
+priv fn decode_logic_imm64(enc: u32) -> Option<u64> {
+    let n = (enc >> 12) & 1u32
+    let immr = (enc >> 6) & 0x3Fu32
+    let imms = enc & 0x3Fu32
+    let len: u32 = if n == 1u32 {
+        6u32
+    } else {
+        let inv = imms ^ 0x3Fu32
+        if inv == 0u32 {
+            return .None
+        }
+        31u32 - std.u32.leading_zeros(inv)
+    }
+    if len == 0u32 {
+        return .None
+    }
+    let esize = 1u32 << len
+    let levels = esize - 1u32
+    let s = imms & levels
+    let r = immr & levels
+    if s == levels {
+        return .None
+    }
+    let welem = (1u64 << (s + 1u32)) - 1u64
+    let emask = if esize == 64u32 { std.u64.MAX } else { (1u64 << esize) - 1u64 }
+    let rot = if r == 0u32 { welem } else { ((welem >> r) | (welem << (esize - r))) & emask }
+    let out: u64 = 0u64
+    let pos: u32 = 0u32
+    while pos < 64u32 {
+        out = out | (rot << pos)
+        pos += esize
+    }
+    .Some(out)
+}
+
+/// Extract the x86 instruction count embedded in an `x86_jit` block's chained-entry
+/// budget check (`word 4: b chain_check` -> `mov_imm x9, #n; subs xzr, x27, x9; b.ge #5`).
+/// Returns `1` for raw/synthetic blocks that do not carry the standard prologue.
+priv fn parse_chain_budget_insns(
+    code: [u32],
+    b: aot_format.BlockEnt,
+    chain_entry_offset: u32,
+) -> u32 {
+    if chain_entry_offset != x86_jit.CHAIN_ENTRY_BYTE_OFFSET.to_u32() || b.main < 8u32 {
+        return 1u32
+    }
+    let off64 = b.code_off.to_u64()
+    if off64 < aot_format.AOT_STUBS_BYTES || (off64 & 3u64) != 0u64 {
+        return 1u32
+    }
+    let base_idx = (off64 - aot_format.AOT_STUBS_BYTES) / aot_format.CODE_WORD_BYTES
+    let main_n = b.main.to_u64()
+    if base_idx > code.len() || main_n > code.len() - base_idx {
+        return 1u32
+    }
+    // Word 3 must be `b +2` (skipping word 4 straight to body at word 5).
+    if code[base_idx + 3u64] != 0x1400_0002u32 {
+        return 1u32
+    }
+    // Word 4 must be `b chain_check` targeting within `[5, main_n - 3]`.
+    let w4 = code[base_idx + 4u64]
+    if (w4 & ARM64_B_MASK) != ARM64_B_OP {
+        return 1u32
+    }
+    let cc_signed = 4i64 + sign_extend_u32(w4 & 0x03FF_FFFFu32, 26u32)
+    if cc_signed < 5i64 || cc_signed.to_u64() + 2u64 >= main_n {
+        return 1u32
+    }
+    let cc = cc_signed.to_u64()
+    let wc = code[base_idx + cc]
+    let val: u64 = 0u64
+    let cmp_rel: u64 = cc + 1u64
+    if (wc & 0xFF80_001Fu32) == 0xD280_0009u32 {
+        // `movz x9, #imm16, lsl #(hw * 16)`
+        let hw = (wc >> 21) & 3u32
+        if hw > 1u32 {
+            return 1u32
+        }
+        val = ((wc >> 5) & 0xFFFFu32).to_u64() << (hw * 16u32)
+        if cc + 3u64 < main_n {
+            let wn = code[base_idx + cc + 1u64]
+            if (wn & 0xFF80_001Fu32) == 0xF280_0009u32 {
+                let hw2 = (wn >> 21) & 3u32
+                if hw2 > 1u32 {
+                    return 1u32
+                }
+                let mask2 = 0xFFFFu64 << (hw2 * 16u32)
+                val = (val & (std.u64.MAX ^ mask2)) | (((wn >> 5) & 0xFFFFu32).to_u64() << (hw2 * 16u32))
+                cmp_rel = cc + 2u64
+            }
+        }
+    } else if (wc & 0xFF80_03FFu32) == 0xB200_03E9u32 {
+        // `orr x9, xzr, #imm`
+        let .Some(decoded) = decode_logic_imm64((wc >> 10) & 0x1FFFu32) else {
+            return 1u32
+        }
+        val = decoded
+    } else {
+        return 1u32
+    }
+    if cmp_rel + 1u64 >= main_n || val == 0u64 || val > std.u32.MAX.to_u64() {
+        return 1u32
+    }
+    // `subs xzr, x27, x9` (`cmp x27, x9`)
+    if code[base_idx + cmp_rel] != 0xEB09_037Fu32 {
+        return 1u32
+    }
+    // `b.ge body` targeting word 5.
+    let wb = code[base_idx + cmp_rel + 1u64]
+    if (wb & 0xFF00_001Fu32) != 0x5400_000Au32 {
+        return 1u32
+    }
+    let target = (cmp_rel + 1u64).to_i64() + sign_extend_u32((wb >> 5) & 0x0007_FFFFu32, 19u32)
+    if target != 5i64 {
+        return 1u32
+    }
+    val.to_u32()
 }
 
 priv fn read_code_word(code: [u32], region_off: u32) -> u32 fails { AotCacheError } {
@@ -620,6 +752,7 @@ pub fn load_image(
             chain_addr
             host_bytes: b.words * 4u32
             guest_bytes: b.guest
+            insn_count: parse_chain_budget_insns(code, b, opts.chain_entry_offset)
             host_entry: b.host_entry
         })
     }
@@ -852,14 +985,21 @@ pub fn LoadedAot.run(
             return out
         }
         let rip = cpu.rip
-        let .Some(host_addr) = loaded.lookup(rip) else {
+        let .Some(blk) = loaded.block_info(rip) else {
             out.misses += 1u64
             out.stop = .Miss { rip }
             return out
         }
         let remaining = step_limit - out.steps
+        let blk_insns = if blk.insn_count == 0u32 { 1u64 } else { blk.insn_count.to_u64() }
+        // `exec_block_with_buf` enters at word 0 (bypassing the chained-entry budget
+        // guard), so stop cleanly before executing a block that exceeds `remaining`.
+        if remaining < blk_insns {
+            out.stop = .StepLimit
+            return out
+        }
         let res = try {
-            x86_jit.exec_block_with_buf(host_addr, cpu_buf, mut cpu, remaining)?
+            x86_jit.exec_block_with_buf(blk.host_addr, cpu_buf, mut cpu, remaining)?
         } catch {
             e => fail .Jit(e)
         }
@@ -908,27 +1048,34 @@ pub fn LoadedAot.run_with_interp(
         }
         let rip = cpu.rip
         let need_interp = false
-        if loaded.lookup(rip) is .Some(host_addr) {
+        if loaded.block_info(rip) is .Some(blk) {
             let remaining = step_limit - out.steps
-            let res = try {
-                x86_jit.exec_block_with_buf(host_addr, cpu_buf, mut cpu, remaining)?
-            } catch {
-                e => fail .Jit(e)
-            }
-            out.aot_entries += 1u64
-            out.steps += res.insns_executed
-            out.aot_insns += res.insns_executed
-            if res.reason == .Bailout || res.raw_x0 == x86_jit.EXIT_BAILOUT {
-                out.bailouts += 1u64
-                if cpu.rip == ctx.return_sentinel {
-                    out.stop = .Returned
-                    return out
-                }
-                if out.steps >= step_limit {
-                    out.stop = .StepLimit
-                    return out
-                }
+            let blk_insns = if blk.insn_count == 0u32 { 1u64 } else { blk.insn_count.to_u64() }
+            // When fewer steps remain than this block's full length, step via
+            // `x86_interp` instead of entering word 0 (which bypasses `chain_check`).
+            if remaining < blk_insns {
                 need_interp = true
+            } else {
+                let res = try {
+                    x86_jit.exec_block_with_buf(blk.host_addr, cpu_buf, mut cpu, remaining)?
+                } catch {
+                    e => fail .Jit(e)
+                }
+                out.aot_entries += 1u64
+                out.steps += res.insns_executed
+                out.aot_insns += res.insns_executed
+                if res.reason == .Bailout || res.raw_x0 == x86_jit.EXIT_BAILOUT {
+                    out.bailouts += 1u64
+                    if cpu.rip == ctx.return_sentinel {
+                        out.stop = .Returned
+                        return out
+                    }
+                    if out.steps >= step_limit {
+                        out.stop = .StepLimit
+                        return out
+                    }
+                    need_interp = true
+                }
             }
         } else {
             out.misses += 1u64

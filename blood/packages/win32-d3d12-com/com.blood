@@ -766,13 +766,13 @@ priv fn put_backend(mut st: D3d12ComState, move be: D3d12Backend) {
     st.backend = .Some(move be)
 }
 
-priv fn destroy_backend(move be: D3d12Backend) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+priv fn destroy_backend(move be: D3d12Backend) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     be.cmd.destroy()
     be.psos.destroy()
     be.dev.destroy()
 }
 
-priv fn maybe_destroy_owned_backend(mut st: D3d12ComState) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+priv fn maybe_destroy_owned_backend(mut st: D3d12ComState) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if st.external_backend || st.device_va != 0 || st.live_device_children != 0 {
         return
     }
@@ -1065,7 +1065,7 @@ priv fn com_finalize_payload(
     mut st: D3d12ComState,
     guest_va: u64,
     move payload: ComPayload,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     match move payload {
         .Device(_) => {
             if guest_va != 0 && st.device_va == guest_va {
@@ -1150,7 +1150,7 @@ priv fn com_finalize_entry(
     mut st: D3d12ComState,
     move entry: ComEntry,
     mut to_release: Vec<u64>,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     release_private_interfaces(entry.private_data, mut to_release)
     com_finalize_payload(mut st, entry.guest_va, move entry.payload)
 }
@@ -1158,7 +1158,7 @@ priv fn com_finalize_entry(
 priv fn com_drain_release_queue(
     mut st: D3d12ComState,
     mut queue: Vec<u64>,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let cursor: u64 = 0
     while cursor < queue.len() {
         let target_va = queue[cursor]
@@ -1186,7 +1186,7 @@ priv fn com_finish_create(
     move payload: ComPayload,
     riid_va: u64,
     ppv_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let (_h, obj_va) = match com_alloc_object_res(mut st, device_va, device_handle, move payload) {
         .Ok(pair) => pair
         .Err(unused) => {
@@ -1218,7 +1218,7 @@ pub fn com_add_ref(mut st: D3d12ComState, this_va: u64) -> u32 needs { port_gues
 }
 
 /// `IUnknown::Release` (slot 2).
-pub fn com_release(mut st: D3d12ComState, this_va: u64) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+pub fn com_release(mut st: D3d12ComState, this_va: u64) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(h) = st.resolve_handle(this_va) else { return 0 }
     let .Some(entry) = com_take_entry(mut st, h) else { return 0 }
     if entry.ref_count > 1 {
@@ -1363,7 +1363,7 @@ pub fn d3d12_object_set_private_data(
     guid_va: u64,
     data_size: u32,
     data_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(key) = Guid.read_guest(guid_va) else { return E_INVALIDARG }
     let sz = data_size.to_u64()
     if sz > 0 && (data_va == 0 || !guest_range_ok(data_va, sz)) {
@@ -1387,7 +1387,7 @@ priv fn set_private_data_bytes_internal(
     h: ComHandle,
     key: Guid,
     move payload_opt: Option<Vec<u8>>,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(entry) = com_take_entry(mut st, h) else { return E_INVALIDARG }
     let old_iface: Option<u64> = if find_private_data_index(entry.private_data, key) is .Some(idx) {
         remove_private_data_at(mut entry.private_data, idx)
@@ -1412,7 +1412,7 @@ pub fn d3d12_object_set_private_data_interface(
     this_va: u64,
     guid_va: u64,
     data_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(key) = Guid.read_guest(guid_va) else { return E_INVALIDARG }
     let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
     if data_va != 0 {
@@ -1449,7 +1449,7 @@ pub fn d3d12_object_set_name(
     mut st: D3d12ComState,
     this_va: u64,
     name_wstr_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
     let key = wkpdid_d3d_debug_object_name_w()
     if name_wstr_va == 0 {
@@ -1479,7 +1479,7 @@ priv fn apply_debug_label(
     mut st: D3d12ComState,
     h: ComHandle,
     label: str,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let res_id: Option<d3d12_resources.ResourceId> = match st.slots[h.index.to_u64()].entry {
         .Some(e) => match e.payload {
             .Resource(r) => .Some(r.id)
@@ -1560,7 +1560,7 @@ pub fn d3d12_device_child_get_device(
 /// arenas, and the shared vtable page. Idempotent.
 pub fn D3d12ComState.destroy(
     mut st: D3d12ComState,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if st.destroyed {
         return
     }

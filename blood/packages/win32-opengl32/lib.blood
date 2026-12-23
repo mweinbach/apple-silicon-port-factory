@@ -398,7 +398,7 @@ fn GlProgram.new() -> GlProgram {
     }
 }
 
-fn close_program_executable(mut prog: GlProgram) needs { port_metal4.Metal4Ffi } {
+fn close_program_executable(mut prog: GlProgram) needs { opengl_metal.GpuSys } {
     if std.mem.replace(mut prog.executable, .None) is .Some(exe) {
         opengl_metal.Program.close(move exe)
     }
@@ -437,7 +437,7 @@ fn ShareGroup.is_empty_objects(sg: ShareGroup) -> bool {
         && sg.programs.is_empty()
 }
 
-fn close_share_group(mut sg: ShareGroup) needs { port_metal4.Metal4Ffi } {
+fn close_share_group(mut sg: ShareGroup) needs { opengl_metal.GpuSys } {
     let keys = sg.programs.keys()
     for i in 0u64..keys.len() {
         if sg.programs.remove(keys[i]) is .Some(prog) {
@@ -600,7 +600,7 @@ fn ctx_resize_fb(mut ctx: GlContext, width: u32, height: u32) -> bool {
     true
 }
 
-fn close_ctx_pool(mut ctx: GlContext) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+fn close_ctx_pool(mut ctx: GlContext) -> bool needs { opengl_metal.GpuSys, port_guest_mem.GuestMemSys } {
     if std.mem.replace(mut ctx.pool, .None) is .Some(pool) {
         opengl_metal.ResourcePool.close(move pool)
         return true
@@ -759,7 +759,7 @@ priv fn alloc_share_group(mut st: OpenGl32State) -> u64 {
 priv fn release_share_group(
     mut st: OpenGl32State,
     sg_idx: u64,
-) needs { port_metal4.Metal4Ffi } {
+) needs { opengl_metal.GpuSys } {
     if sg_idx >= st.share_groups.len() {
         return
     }
@@ -773,7 +773,7 @@ priv fn release_share_group(
     st.free_sg_slots.push(sg_idx)
 }
 
-priv fn commit_residency_if_available() needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+priv fn commit_residency_if_available() needs { opengl_metal.GpuSys, port_guest_mem.GuestMemSys } {
     if metal_core.device() is .Some(dev) {
         dev.commit_residency()
     }
@@ -783,7 +783,7 @@ priv fn commit_residency_if_available() needs { port_metal4.Metal4Ffi, port_gues
 /// `opengl_metal.Program`, and the cached guest string page. Idempotent.
 pub fn OpenGl32State.destroy(
     mut st: OpenGl32State,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { opengl_metal.GpuSys, port_guest_mem.GuestMemSys } {
     if st.destroyed {
         return
     }
@@ -893,7 +893,7 @@ pub fn register_msl_stages(
     mut st: OpenGl32State,
     prog_id: u32,
     stages: [shader_types.CompiledShader],
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } fails { opengl_metal.OpenGlError } {
+) needs { opengl_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } fails { opengl_metal.OpenGlError } {
     let .Some(c_idx) = current_ctx_idx(st) else {
         fail .InvalidInput { message: "register_msl_stages requires a current OpenGL context" }
     }
@@ -943,7 +943,7 @@ pub fn register_msl_program(
     varyings: [shader_types.OpenGlVariable],
     vs_uniforms: [shader_types.OpenGlUniformBinding],
     fs_uniforms: [shader_types.OpenGlUniformBinding],
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } fails { opengl_metal.OpenGlError } {
+) needs { opengl_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } fails { opengl_metal.OpenGlError } {
     let raw = std.bytes.of_str(msl)
     let orig_hash = shader_types.hash128(raw.view_of())
 
@@ -1011,7 +1011,7 @@ pub fn register_msl_compute(
     uniforms: [shader_types.OpenGlUniformBinding],
     blocks: [shader_types.OpenGlBlock],
     sizes_words: u32,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } fails { opengl_metal.OpenGlError } {
+) needs { opengl_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs } fails { opengl_metal.OpenGlError } {
     let raw = std.bytes.of_str(msl)
     let orig_hash = shader_types.hash128(raw.view_of())
     let cs_u: Vec<shader_types.OpenGlUniformBinding> = Vec.with_capacity(uniforms.len())
@@ -1107,7 +1107,7 @@ pub fn wgl_create_context_attribs_arb(
     hdc: u64,
     share_hglrc: u64,
     attrib_list_va: u64,
-) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u64 needs { opengl_metal.GpuSys, port_guest_mem.GuestMemSys } {
     if st.destroyed || hdc == 0u64 {
         set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
         return 0u64
@@ -1222,7 +1222,7 @@ pub fn wgl_create_context_attribs_arb(
 pub fn wgl_delete_context(
     mut st: OpenGl32State,
     hglrc: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { opengl_metal.GpuSys, port_guest_mem.GuestMemSys } {
     wgl_delete_context_on_tid(mut st, current_tid(), hglrc)
 }
 
@@ -1231,7 +1231,7 @@ pub fn wgl_delete_context_on_tid(
     mut st: OpenGl32State,
     tid: u64,
     hglrc: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { opengl_metal.GpuSys, port_guest_mem.GuestMemSys } {
     if st.destroyed {
         set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
         return win32_abi_core.FALSE
@@ -1392,7 +1392,7 @@ pub fn wgl_share_lists(
     mut st: OpenGl32State,
     hglrc1: u64,
     hglrc2: u64,
-) -> i32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> i32 needs { opengl_metal.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(i1) = resolve_hglrc_idx(st, hglrc1) else {
         set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
         return win32_abi_core.FALSE

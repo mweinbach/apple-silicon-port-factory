@@ -278,14 +278,14 @@ pub struct D3d11State {
 }
 
 /// Open a live `D3d11State` at the default `DISPATCH_BASE`.
-pub fn D3d11State.new() -> D3d11State needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d11Error } {
+pub fn D3d11State.new() -> D3d11State needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } fails { D3d11Error } {
     D3d11State.new_at(DISPATCH_BASE)?
 }
 
 /// Open a live `D3d11State` at a caller-supplied `dispatch_base`.
 pub fn D3d11State.new_at(
     dispatch_base: u64,
-) -> D3d11State needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d11Error } {
+) -> D3d11State needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } fails { D3d11Error } {
     if dispatch_base == 0u64 {
         fail .InvalidArgument { message: "dispatch_base must be non-zero" }
     }
@@ -511,7 +511,7 @@ priv fn next_uid(mut st: D3d11State) -> u64 {
 pub fn D3d11State.destroy_res_quiet(
     mut st: D3d11State,
     id: d3d12_resources.ResourceId,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if id.is_null() || st.dev.is_destroyed() { return }
     match (try st.dev.destroy_resource(id)) {
         .Ok(_) => {}
@@ -522,7 +522,7 @@ pub fn D3d11State.destroy_res_quiet(
 pub fn D3d11State.unmap_res_quiet(
     mut st: D3d11State,
     id: d3d12_resources.ResourceId,
-) needs { port_metal4.Metal4Ffi } {
+) needs { d3d12_resources.GpuSys } {
     if id.is_null() || st.dev.is_destroyed() { return }
     match (try st.dev.unmap_resource(id, 0u32)) {
         .Ok(_) => {}
@@ -533,7 +533,7 @@ pub fn D3d11State.unmap_res_quiet(
 priv fn D3d11State.reap_retired_up_to(
     mut st: D3d11State,
     completed: u64,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if st.retired_resources.is_empty() || st.dev.is_destroyed() {
         return
     }
@@ -553,7 +553,7 @@ priv fn D3d11State.reap_retired_up_to(
 pub fn D3d11State.retire_resource(
     mut st: D3d11State,
     id: d3d12_resources.ResourceId,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if id.is_null() || st.dev.is_destroyed() {
         return
     }
@@ -571,7 +571,7 @@ pub fn D3d11State.retire_resource(
 
 pub fn D3d11State.wait_gpu_idle(
     mut st: D3d11State,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if st.destroyed || st.dev.is_destroyed() || st.rt.is_destroyed() {
         return
     }
@@ -599,7 +599,7 @@ pub fn D3d11State.wait_gpu_idle(
 pub fn D3d11State.flush_cmds(
     mut st: D3d11State,
     wait_idle: bool,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if st.destroyed || st.dev.is_destroyed() || st.rt.is_destroyed() {
         return
     }
@@ -694,7 +694,7 @@ pub fn D3d11State.transition_all_to(
     rid: d3d12_resources.ResourceId,
     is_default_heap: bool,
     desired: u32,
-) needs { port_metal4.Metal4Ffi } {
+) needs { d3d12_resources.GpuSys } {
     if !is_default_heap || rid.is_null() || !st.cmd_open {
         return
     }
@@ -739,7 +739,7 @@ pub fn D3d11State.ensure_shader_visible_heaps_bound(
 pub fn D3d11State.alloc_gpu_srv_uav_range(
     mut st: D3d11State,
     count: u32,
-) -> Option<u32> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> Option<u32> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if count == 0u32 { return .Some(st.gpu_srv_uav_cursor) }
     if count > GPU_SRV_UAV_CAPACITY { return .None }
     if st.gpu_srv_uav_cursor.to_u64() + count.to_u64() > GPU_SRV_UAV_CAPACITY.to_u64() {
@@ -754,7 +754,7 @@ pub fn D3d11State.alloc_gpu_srv_uav_range(
 pub fn D3d11State.alloc_gpu_sampler_range(
     mut st: D3d11State,
     count: u32,
-) -> Option<u32> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> Option<u32> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if count == 0u32 { return .Some(st.gpu_sampler_cursor) }
     if count > GPU_SAMPLER_CAPACITY { return .None }
     if st.gpu_sampler_cursor.to_u64() + count.to_u64() > GPU_SAMPLER_CAPACITY.to_u64() {
@@ -771,7 +771,7 @@ pub fn D3d11State.alloc_gpu_sampler_range(
 /// Safe to call more than once.
 pub fn D3d11State.destroy(
     mut st: D3d11State,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if st.destroyed {
         return
     }

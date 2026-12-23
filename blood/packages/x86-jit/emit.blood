@@ -141,7 +141,7 @@ priv fn emit_epilogue_and_patch(mut em: Emitter, insn_count: u32) {
     // Chained entry check: branch back to `body` iff `x27 >= insn_count` (signed).
     em.a.bind(em.chain_branch_pos)
     em.a.mov_imm(true, R_TMP, insn_count.to_u64())
-    em.a.addsub_rr(true, true, true, R_ZR, R_BUDGET, R_TMP, 0u32)
+    em.a.addsub_rr(.W64, .Sub, .Yes, R_ZR, R_BUDGET, R_TMP, 0u32)
     let ok = em.a.bcond(a64_encode.GE)
     em.a.patch(ok, em.body_pos)
     // Budget exhausted before executing this chained block: report `entry_rip` cleanly.
@@ -340,17 +340,17 @@ priv fn emit_eff_addr(
     if !mem.base.is_none() {
         if mem.base == .RIP {
             em.a.mov_imm(true, R_TMP, next_ip)
-            em.a.addsub_rr(true, false, false, dst, dst, R_TMP, 0u32)
+            em.a.addsub_rr(.W64, .Add, .No, dst, dst, R_TMP, 0u32)
         } else if mem.base == .EIP {
             em.a.mov_imm(false, R_TMP, next_ip & 0xFFFF_FFFFu64)
-            em.a.addsub_rr(true, false, false, dst, dst, R_TMP, 0u32)
+            em.a.addsub_rr(.W64, .Add, .No, dst, dst, R_TMP, 0u32)
             is_a32 = true
         } else {
             if mem.base.is_gpr() && mem.base.bit_width() == 32u16 {
                 is_a32 = true
             }
             emit_load_gpr(mut em, mem.base, R_TMP)
-            em.a.addsub_rr(true, false, false, dst, dst, R_TMP, 0u32)
+            em.a.addsub_rr(.W64, .Add, .No, dst, dst, R_TMP, 0u32)
         }
     }
     if !mem.index.is_none() {
@@ -364,7 +364,7 @@ priv fn emit_eff_addr(
             8u8 => 3u32
             _ => 0u32
         }
-        em.a.addsub_rr(true, false, false, dst, dst, R_TMP, shift)
+        em.a.addsub_rr(.W64, .Add, .No, dst, dst, R_TMP, shift)
     }
     if is_a32 {
         em.a.mov_rr(false, dst, dst)

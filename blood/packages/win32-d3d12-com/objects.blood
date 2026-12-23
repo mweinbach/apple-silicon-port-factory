@@ -43,7 +43,7 @@ pub fn queue_execute_command_lists(
     this_va: u64,
     num_lists: u32,
     lists_va: u64,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(q) = lookup_queue(st, this_va) else { return }
     let n = num_lists.to_u64()
     if n == 0 {
@@ -82,7 +82,7 @@ pub fn queue_signal(
     this_va: u64,
     fence_va: u64,
     value: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(q) = lookup_queue(st, this_va) else { return E_INVALIDARG }
     let .Some(f) = lookup_fence(st, fence_va) else { return E_INVALIDARG }
     let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
@@ -100,7 +100,7 @@ pub fn queue_wait(
     this_va: u64,
     fence_va: u64,
     value: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(q) = lookup_queue(st, this_va) else { return E_INVALIDARG }
     let .Some(f) = lookup_fence(st, fence_va) else { return E_INVALIDARG }
     let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
@@ -164,7 +164,7 @@ priv fn dispatch_queue_slots(
     mut st: D3d12ComState,
     slot: u64,
     args: Win64Args,
-) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     match slot {
         8 | 9 => E_NOTIMPL.to_u64() // UpdateTileMappings, CopyTileMappings
         10 => {
@@ -189,7 +189,7 @@ priv fn dispatch_queue_slots(
 pub fn allocator_reset(
     mut st: D3d12ComState,
     this_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(aid) = resolve_allocator_id(st, this_va) else { return E_INVALIDARG }
     let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
     let hr = match (try be.cmd.reset_command_allocator(be.dev, aid)) {
@@ -396,7 +396,7 @@ pub fn resource_write_to_subresource(
     src_va: u64,
     src_row_pitch: u32,
     src_depth_pitch: u32,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(r) = lookup_resource(st, this_va) else { return E_INVALIDARG }
     let box_opt: Option<d3d12_resources.SubresourceBox> = if box_va == 0 {
         .None
@@ -448,7 +448,7 @@ pub fn resource_read_from_subresource(
     dst_depth_pitch: u32,
     subresource: u32,
     box_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(r) = lookup_resource(st, this_va) else { return E_INVALIDARG }
     let box_opt: Option<d3d12_resources.SubresourceBox> = if box_va == 0 {
         .None
@@ -525,7 +525,7 @@ priv fn dispatch_resource_slots(
     mut st: D3d12ComState,
     slot: u64,
     args: Win64Args,
-) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     match slot {
         8 => resource_map(mut st, args.rcx, args.u32(1), args.r8, args.r9).to_u64()
         9 => {
@@ -672,7 +672,7 @@ priv fn dispatch_desc_heap_slots(
 pub fn fence_get_completed_value(
     mut st: D3d12ComState,
     this_va: u64,
-) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(f) = lookup_fence(st, this_va) else { return std.u64.MAX }
     let .Some(be) = take_backend(mut st) else { return std.u64.MAX }
     let v = match (try be.dev.fence_completed_value(f.id)) {
@@ -692,7 +692,7 @@ pub fn fence_set_event_on_completion(
     this_va: u64,
     value: u64,
     event_handle: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(f) = lookup_fence(st, this_va) else { return E_INVALIDARG }
     if event_handle != 0 {
         return E_NOTIMPL
@@ -711,7 +711,7 @@ pub fn fence_signal(
     mut st: D3d12ComState,
     this_va: u64,
     value: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(f) = lookup_fence(st, this_va) else { return E_INVALIDARG }
     let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
     let hr = match (try be.dev.fence_signal_cpu(f.id, value)) {
@@ -737,7 +737,7 @@ priv fn dispatch_fence_slots(
     mut st: D3d12ComState,
     slot: u64,
     args: Win64Args,
-) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     match slot {
         8 => fence_get_completed_value(mut st, args.rcx)
         9 => fence_set_event_on_completion(mut st, args.rcx, args.rdx, args.r8).to_u64()

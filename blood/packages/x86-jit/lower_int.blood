@@ -150,7 +150,7 @@ priv fn lower_push(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
     // Read value using old `RSP` first so `push rsp` and `push [rsp+disp]` match x86.
     emit_read_int_op(mut em, ins, 0u8, bits, R_T0)
     emit_load_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_ADDR)
-    em.a.addsub_ri(true, true, false, R_ADDR, R_ADDR, bytes, false)
+    em.a.addsub_ri(.W64, .Sub, .No, R_ADDR, R_ADDR, bytes, .Lsl0)
     emit_store_mem(mut em, R_ADDR, bits, R_T0)
     emit_store_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_ADDR)
     .Continue
@@ -169,7 +169,7 @@ priv fn lower_pop(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
     // so `pop rsp` and `pop [rsp+disp]` match x86 and `x86_interp`.
     emit_load_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_ADDR)
     emit_load_mem(mut em, R_ADDR, bits, R_T0)
-    em.a.addsub_ri(true, false, false, R_T1, R_ADDR, bytes, false)
+    em.a.addsub_ri(.W64, .Add, .No, R_T1, R_ADDR, bytes, .Lsl0)
     emit_store_gpr64_idx(mut em, x86_cpu.GPR_RSP.to_u8(), R_T1)
     emit_write_int_op(mut em, ins, 0u8, bits, R_T0)
     .Continue
@@ -327,11 +327,11 @@ priv fn emit_add_sub_compute(
         let sh = 32u32 - bits
         em.a.lsl_i(false, R_T3, a_reg, sh)
         em.a.lsl_i(false, R_T4, b_reg, sh)
-        em.a.addsub_rr(false, is_sub, true, R_T5, R_T3, R_T4, 0u32)
+        em.a.addsub_rr(.W32, if is_sub { .Sub } else { .Add }, .Yes, R_T5, R_T3, R_T4, 0u32)
         em.a.lsr_i(false, res_reg, R_T5, sh)
     } else {
         let x = bits == 64u32
-        em.a.addsub_rr(x, is_sub, true, res_reg, a_reg, b_reg, 0u32)
+        em.a.addsub_rr(if x { .W64 } else { .W32 }, if is_sub { .Sub } else { .Add }, .Yes, res_reg, a_reg, b_reg, 0u32)
     }
 }
 
@@ -398,28 +398,28 @@ priv fn lower_adc_sbb(mut em: Emitter, ins: x86_ir.DecodedInsn, is_sbb: bool) ->
             let low_ones = (1u64 << sh.to_u64()) - 1u64
             emit_logic_imm(mut em, false, 1u32, R_T3, R_T3, low_ones, R_TMP)
             // Set ARM64 `C = x86 CF` (`w_cf >= 1`).
-            em.a.addsub_ri(false, true, true, R_ZR, R_T5, 1u32, false)
-            em.a.adcs(false, true, R_T5, R_T3, R_T4)
+            em.a.addsub_ri(.W32, .Sub, .Yes, R_ZR, R_T5, 1u32, .Lsl0)
+            em.a.adcs(.W32, .Yes, R_T5, R_T3, R_T4)
         } else {
             // With low `sh` bits of both operands equal to 0, subtracting borrow `1`
             // borrows 1 from bit `sh`. `ZF` is computed after shifting down.
             // Set ARM64 `C = !x86 CF` (`0 >= w_cf`).
-            em.a.addsub_rr(false, true, true, R_ZR, R_ZR, R_T5, 0u32)
-            em.a.sbcs(false, true, R_T5, R_T3, R_T4)
+            em.a.addsub_rr(.W32, .Sub, .Yes, R_ZR, R_ZR, R_T5, 0u32)
+            em.a.sbcs(.W32, .Yes, R_T5, R_T3, R_T4)
         }
         em.a.lsr_i(false, R_T2, R_T5, sh)
         emit_store_then_nzcv_flags(mut em, ins, bits, R_T2, true, true, is_sbb, false)
-        em.a.addsub_ri(false, true, true, R_ZR, R_T2, 0u32, false)
+        em.a.addsub_ri(.W32, .Sub, .Yes, R_ZR, R_T2, 0u32, .Lsl0)
         em.a.cset(R_TMP, a64_encode.EQ)
         em.a.str(8u32, R_TMP, R_CPU, O_ZF)
     } else {
         let x = bits == 64u32
         if !is_sbb {
-            em.a.addsub_ri(false, true, true, R_ZR, R_T5, 1u32, false)
-            em.a.adcs(x, true, R_T2, R_T0, R_T1)
+            em.a.addsub_ri(.W32, .Sub, .Yes, R_ZR, R_T5, 1u32, .Lsl0)
+            em.a.adcs(if x { .W64 } else { .W32 }, .Yes, R_T2, R_T0, R_T1)
         } else {
-            em.a.addsub_rr(false, true, true, R_ZR, R_ZR, R_T5, 0u32)
-            em.a.sbcs(x, true, R_T2, R_T0, R_T1)
+            em.a.addsub_rr(.W32, .Sub, .Yes, R_ZR, R_ZR, R_T5, 0u32)
+            em.a.sbcs(if x { .W64 } else { .W32 }, .Yes, R_T2, R_T0, R_T1)
         }
         emit_store_then_nzcv_flags(mut em, ins, bits, R_T2, true, true, is_sbb, true)
     }
@@ -537,20 +537,20 @@ priv fn lower_imul(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
             emit_sext32(mut em, R_T1, 16u32)
             em.a.mul(false, R_T2, R_T0, R_T1)
             em.a.sbfm(false, R_T3, R_T2, 0u32, 15u32)
-            em.a.addsub_rr(false, true, true, R_ZR, R_T2, R_T3, 0u32)
+            em.a.addsub_rr(.W32, .Sub, .Yes, R_ZR, R_T2, R_T3, 0u32)
         }
         32u32 => {
             emit_sext64(mut em, R_T0, 32u32)
             emit_sext64(mut em, R_T1, 32u32)
             em.a.mul(true, R_T2, R_T0, R_T1)
             em.a.sbfm(true, R_T3, R_T2, 0u32, 31u32)
-            em.a.addsub_rr(true, true, true, R_ZR, R_T2, R_T3, 0u32)
+            em.a.addsub_rr(.W64, .Sub, .Yes, R_ZR, R_T2, R_T3, 0u32)
         }
         _ => {
             em.a.mul(true, R_T2, R_T0, R_T1)
             em.a.smulh(R_T3, R_T0, R_T1)
             em.a.asr_i(true, R_T4, R_T2, 63u32)
-            em.a.addsub_rr(true, true, true, R_ZR, R_T3, R_T4, 0u32)
+            em.a.addsub_rr(.W64, .Sub, .Yes, R_ZR, R_T3, R_T4, 0u32)
         }
     }
     // `CF = OF = overflowed`; `ZF`/`SF`/`PFV` remain untouched (matches `x86_interp`).
@@ -606,7 +606,7 @@ priv fn lower_shift(mut em: Emitter, ins: x86_ir.DecodedInsn, kind: u8) -> Lower
         } else {
             // `cnt` is in `1..=63`, so `64 - cnt` is in `1..=63`.
             em.a.movz(true, R_T4, 64u32, 0u32)
-            em.a.addsub_rr(true, true, false, R_T4, R_T4, R_T1, 0u32)
+            em.a.addsub_rr(.W64, .Sub, .No, R_T4, R_T4, R_T1, 0u32)
             em.a.shiftv(true, 9u32, R_T3, R_T0, R_T4)
             em.a.ubfx(R_T3, R_T3, 0u32, 1u32)
         }
@@ -616,7 +616,7 @@ priv fn lower_shift(mut em: Emitter, ins: x86_ir.DecodedInsn, kind: u8) -> Lower
     } else if kind == 1u8 {
         // SHR
         em.a.shiftv(true, 9u32, R_T2, R_T0, R_T1) // lsrv x2, x0, x1
-        em.a.addsub_ri(true, true, false, R_T4, R_T1, 1u32, false)
+        em.a.addsub_ri(.W64, .Sub, .No, R_T4, R_T1, 1u32, .Lsl0)
         em.a.shiftv(true, 9u32, R_T3, R_T0, R_T4)
         em.a.ubfx(R_T3, R_T3, 0u32, 1u32)
         // `OF = msb(src)`.
@@ -625,7 +625,7 @@ priv fn lower_shift(mut em: Emitter, ins: x86_ir.DecodedInsn, kind: u8) -> Lower
         // SAR
         emit_sext64(mut em, R_T0, bits)
         em.a.shiftv(true, 10u32, R_T2, R_T0, R_T1) // asrv x2, x0, x1
-        em.a.addsub_ri(true, true, false, R_T4, R_T1, 1u32, false)
+        em.a.addsub_ri(.W64, .Sub, .No, R_T4, R_T1, 1u32, .Lsl0)
         em.a.shiftv(true, 10u32, R_T3, R_T0, R_T4)
         em.a.ubfx(R_T3, R_T3, 0u32, 1u32)
         em.a.movz(false, R_T4, 0u32, 0u32) // `OF = 0`.

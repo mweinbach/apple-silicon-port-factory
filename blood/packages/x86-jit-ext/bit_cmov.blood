@@ -176,7 +176,7 @@ priv fn lower_popcnt(mut em: ExtEmitter, ins: x86_ir.DecodedInsn) -> ExtLowerSte
     em.asm.v_addv_8b(V_T0, V_T0)
     em.asm.v_umov_elem(0u32, R_T1, V_T0, 0u32)
     emit_store_gpr(mut em, ins.op(0u8).reg, R_T1)
-    em.asm.addsub_ri(false, true, true, R_ZR, R_T1, 0u32, false)
+    em.asm.addsub_ri(.W32, .Sub, .Yes, R_ZR, R_T1, 0u32, .Lsl0)
     em.asm.cset(R_TMP, a64_encode.EQ)
     em.asm.str(8u32, R_TMP, R_CPU, O_ZF)
     em.asm.str(8u32, R_ZR, R_CPU, O_CF)
@@ -189,10 +189,10 @@ priv fn lower_popcnt(mut em: ExtEmitter, ins: x86_ir.DecodedInsn) -> ExtLowerSte
 }
 
 priv fn emit_store_cnt_flags(mut em: ExtEmitter, res_reg: u32, bits: u32) {
-    em.asm.addsub_ri(false, true, true, R_ZR, res_reg, bits, false)
+    em.asm.addsub_ri(.W32, .Sub, .Yes, R_ZR, res_reg, bits, .Lsl0)
     em.asm.cset(R_TMP, a64_encode.EQ)
     em.asm.str(8u32, R_TMP, R_CPU, O_CF)
-    em.asm.addsub_ri(false, true, true, R_ZR, res_reg, 0u32, false)
+    em.asm.addsub_ri(.W32, .Sub, .Yes, R_ZR, res_reg, 0u32, .Lsl0)
     em.asm.cset(R_TMP, a64_encode.EQ)
     em.asm.str(8u32, R_TMP, R_CPU, O_ZF)
 }
@@ -251,7 +251,7 @@ priv fn lower_bsf_bsr(mut em: ExtEmitter, ins: x86_ir.DecodedInsn, is_bsr: bool)
         em.asm.clz(x, R_T1, R_T0)
         let top: u32 = if x { 63u32 } else { 31u32 }
         em.asm.movz(false, R_T2, top, 0u32)
-        em.asm.addsub_rr(false, true, false, R_T1, R_T2, R_T1, 0u32)
+        em.asm.addsub_rr(.W32, .Sub, .No, R_T1, R_T2, R_T1, 0u32)
     } else {
         em.asm.rbit(x, R_T1, R_T0)
         em.asm.clz(x, R_T1, R_T1)
@@ -313,7 +313,7 @@ priv fn lower_bit_test(
             let bit_sh: u32 = if bits == 16u32 { 4u32 } else if bits == 32u32 { 5u32 } else { 6u32 }
             let byte_sh: u32 = bit_sh - 3u32
             em.asm.asr_i(true, R_T2, R_T1, bit_sh)
-            em.asm.addsub_rr(true, false, false, R_ADDR, R_ADDR, R_T2, byte_sh)
+            em.asm.addsub_rr(.W64, .Add, .No, R_ADDR, R_ADDR, R_T2, byte_sh)
             emit_logic_imm(mut em, true, 0u32, R_T1, R_T1, mask_imm, R_TMP)
         } else {
             em.asm.movz(true, R_T1, (op1.imm & mask_imm).to_u32(), 0u32)
@@ -409,7 +409,7 @@ priv fn lower_rotate(mut em: ExtEmitter, ins: x86_ir.DecodedInsn, is_right: bool
     if is_right {
         em.asm.rorv(x, R_T2, R_T0, R_T1)
     } else {
-        em.asm.addsub_rr(x, true, false, R_T3, R_ZR, R_T1, 0u32)
+        em.asm.addsub_rr(if x { .W64 } else { .W32 }, .Sub, .No, R_T3, R_ZR, R_T1, 0u32)
         em.asm.rorv(x, R_T2, R_T0, R_T3)
     }
     emit_zext(mut em, R_T2, bits)
@@ -482,12 +482,12 @@ priv fn lower_double_shift(mut em: ExtEmitter, ins: x86_ir.DecodedInsn, is_right
     let zero_cnt = em.asm.cbz(false, R_T2)
     let x = bits == 64u32
     em.asm.movz(false, R_T3, bits, 0u32)
-    em.asm.addsub_rr(false, true, false, R_T3, R_T3, R_T2, 0u32) // inv = bits - cnt (1..=bits-1)
+    em.asm.addsub_rr(.W32, .Sub, .No, R_T3, R_T3, R_T2, 0u32) // inv = bits - cnt (1..=bits-1)
     if is_right {
         em.asm.shiftv(x, 9u32, R_T4, R_T0, R_T2) // dst >> cnt
         em.asm.shiftv(x, 8u32, R_T5, R_T1, R_T3) // src << (bits - cnt)
         em.asm.logic_rr(x, 1u32, R_T4, R_T4, R_T5, 0u32, 0u32)
-        em.asm.addsub_ri(false, true, false, R_T5, R_T2, 1u32, false)
+        em.asm.addsub_ri(.W32, .Sub, .No, R_T5, R_T2, 1u32, .Lsl0)
         em.asm.shiftv(x, 9u32, R_T5, R_T0, R_T5)
         em.asm.ubfx(R_T5, R_T5, 0u32, 1u32) // CF = (dst >> (cnt - 1)) & 1
     } else {
@@ -547,7 +547,7 @@ priv fn lower_cmov(mut em: ExtEmitter, ins: x86_ir.DecodedInsn, cc: x86_ir.CondC
     emit_read_int_op(mut em, ins, 1u8, bits, R_T0)
     emit_load_gpr(mut em, op0.reg, R_T1)
     emit_eval_cond(mut em, cc, R_T2)
-    em.asm.addsub_ri(false, true, true, R_ZR, R_T2, 0u32, false)
+    em.asm.addsub_ri(.W32, .Sub, .Yes, R_ZR, R_T2, 0u32, .Lsl0)
     em.asm.csel(bits == 64u32, R_T0, R_T0, R_T1, a64_encode.NE)
 
     let idx = op0.reg.index()

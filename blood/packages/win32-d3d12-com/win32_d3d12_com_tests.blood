@@ -33,7 +33,7 @@ priv fn call_export(
     r8: u64,
     r9: u64,
     rsp: u64,
-) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     dispatch_va(mut st, export_va(index), Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)) ?? 0xDEAD_BEEF
 }
 
@@ -45,7 +45,7 @@ priv fn call_vtbl(
     r8: u64,
     r9: u64,
     rsp: u64,
-) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let va = read_vtbl_slot(obj_va, slot)
     dispatch_va(mut st, va, Win64Args.from_host_call(obj_va, rdx, r8, r9, rsp)) ?? 0xDEAD_BEEF
 }
@@ -78,7 +78,7 @@ priv fn write_heap_props(addr: u64, heap_type: u32) needs { port_guest_mem.Guest
     let _ = write_heap_properties(addr, p)
 }
 
-priv fn create_test_device(mut st: D3d12ComState, scratch: u64, rsp: u64) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+priv fn create_test_device(mut st: D3d12ComState, scratch: u64, rsp: u64) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let iid_va = scratch + 0x10
     let out_va = scratch + 0x20
     assert iid_id3d12_device().write_guest(iid_va)
@@ -96,7 +96,7 @@ priv fn create_test_buffer(
     heap_type: u32,
     width: u64,
     initial_state: u32,
-) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let hp_va = scratch + 0x40
     let rd_va = scratch + 0x60
     let iid_va = scratch + 0xA0
@@ -217,7 +217,7 @@ test "dispatch band bounds win64 args and dll registry wiring" {
 // ---------------------------------------------------------------------------
 
 test "stub exports and invalid dispatch return codes" {
-    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
         let st = D3d12ComState.new()?
         defer st.destroy()
         assert st.vtbl_sealed
@@ -290,7 +290,7 @@ priv fn write_sample_root_sig_v10(base: u64) -> u64 needs { port_guest_mem.Guest
 }
 
 test "root signature serialize and deserialize round trip" {
-    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
         let st = D3d12ComState.new()?
         defer st.destroy()
         let (base, len) = alloc_scratch(4)?
@@ -365,7 +365,7 @@ test "root signature serialize and deserialize round trip" {
 // ---------------------------------------------------------------------------
 
 test "live gpu com device queries feature support and qi lifecycle" {
-    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
         let st = D3d12ComState.new()?
         defer st.destroy()
         let (base, len) = alloc_scratch(4)?
@@ -461,7 +461,7 @@ test "live gpu com device queries feature support and qi lifecycle" {
 }
 
 test "live gpu com end to end upload default readback copy and fence" {
-    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
         let st = D3d12ComState.new()?
         defer st.destroy()
         let (base, len) = alloc_scratch(6)?
@@ -596,7 +596,7 @@ test "live gpu com end to end upload default readback copy and fence" {
 }
 
 test "live gpu com descriptors heap rootsig subresource and footprints" {
-    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
         let st = D3d12ComState.new()?
         defer st.destroy()
         let (base, len) = alloc_scratch(6)?
@@ -717,7 +717,7 @@ test "live gpu com descriptors heap rootsig subresource and footprints" {
 }
 
 test "live gpu com private data set name and retired va quarantine" {
-    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
         let st = D3d12ComState.new()?
         defer st.destroy()
         let (base, len) = alloc_scratch(4)?
@@ -786,7 +786,7 @@ test "live gpu com private data set name and retired va quarantine" {
 }
 
 test "live gpu com rootsig state binding and void error diagnostics" {
-    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
         let st = D3d12ComState.new()?
         defer st.destroy()
         let (base, len) = alloc_scratch(4)?

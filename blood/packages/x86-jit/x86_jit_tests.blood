@@ -1104,7 +1104,8 @@ test "parity mixed supported and bailout blocks and host target hooks" {
         let (rsys, _) = run_parity([0xB8u8, 42u8, 0u8, 0u8, 0u8, 0x0Fu8, 0x05u8], x86_cpu.Cpu.new(), empty, ctx, 16u64, true)?
         assert rsys.stop is .Syscall { .. } && rsys.steps == 2u64
 
-        // Host-target interception via indirect `call rax` and direct `jmp` tail call.
+        // Host-target interception via indirect `call rax` must leave `[RSP - 8]` untouched
+        // (while still JIT-compiling the preceding `movabs rax, hook_va` instruction).
         let hook_va: u64 = 0x7FFE_0000_2000u64
         let hc: Vec<u8> = [0x48u8, 0xB8u8]
         push_u64_le(mut hc, hook_va)
@@ -1112,6 +1113,7 @@ test "parity mixed supported and bailout blocks and host target hooks" {
         port_guest_mem.write_from(code_pg, hc.view_of())?
         let rsp_top = stack_pg + stack_len - 0x40u64
         port_guest_mem.wr_u64(rsp_top, ctx.return_sentinel)?
+        port_guest_mem.wr_u64(rsp_top - 8u64, 0x5A5A_5A5A_5A5A_5A5Au64)?
         let hcpu = x86_cpu.Cpu.new()
         hcpu.rip = code_pg
         hcpu.write_gpr(.RSP, rsp_top)
@@ -1123,8 +1125,10 @@ test "parity mixed supported and bailout blocks and host target hooks" {
             va == hook_va
         }?
         assert hr.stop == .HostCall { target_va: hook_va, return_rip: code_pg + 12u64 }
+        assert hr.steps == 2u64 && hr.jit_insns == 1u64 && hr.interp_insns == 1u64
         assert hcpu.gpr[x86_cpu.GPR_RSP] == rsp_top
         assert hcpu.rip == code_pg + 12u64
+        assert port_guest_mem.rd_u64(rsp_top - 8u64)? == 0x5A5A_5A5A_5A5A_5A5Au64
 
         // Direct `call` to host target falls back cleanly without mutating `[RSP - 8]`.
         port_guest_mem.wr_u64(rsp_top - 8u64, 0xFEED_FACE_1111_2222u64)?

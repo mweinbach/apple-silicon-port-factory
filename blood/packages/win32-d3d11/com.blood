@@ -757,7 +757,7 @@ priv fn com_finalize_entry(
     mut st: D3d11State,
     move entry: ComEntry,
     mut queue: Vec<u64>,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     for i in 0u64..entry.private_data.len() {
         if entry.private_data[i].value is .Interface(iva) && iva != 0u64 {
             queue.push(iva)
@@ -804,7 +804,7 @@ priv fn com_finalize_entry(
 priv fn com_drain_release_queue(
     mut st: D3d11State,
     mut queue: Vec<u64>,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let cursor: u64 = 0u64
     while cursor < queue.len() {
         let target_va = queue[cursor]
@@ -826,7 +826,7 @@ priv fn com_drain_release_queue(
 pub fn com_release(
     mut st: D3d11State,
     this_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(h) = st.resolve_handle(this_va) else { return 0u32 }
     let .Some(entry) = com_take_entry(mut st, h) else { return 0u32 }
     if entry.ref_count > 1u64 {
@@ -986,7 +986,7 @@ pub fn com_set_private_data(
     guid_va: u64,
     data_size: u32,
     data_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(key) = win32_dxgi.Guid.read_guest(guid_va) else { return E_INVALIDARG }
     let sz = data_size.to_u64()
     if sz > 0u64 && (data_va == 0u64 || !guest_range_ok(data_va, sz)) { return E_INVALIDARG }
@@ -1022,7 +1022,7 @@ pub fn com_set_private_data_interface(
     this_va: u64,
     guid_va: u64,
     unknown_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(key) = win32_dxgi.Guid.read_guest(guid_va) else { return E_INVALIDARG }
     let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
     if unknown_va != 0u64 {
@@ -1178,7 +1178,7 @@ pub fn dxgi_device_get_parent(
     this_va: u64,
     riid_va: u64,
     pp_parent_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if pp_parent_va == 0u64 || !guest_wr_u64(pp_parent_va, 0u64) { return E_POINTER }
     if !st.is_live_kind(this_va, .DxgiDevice) { return E_INVALIDARG }
     let .Some(riid) = win32_dxgi.Guid.read_guest(riid_va) else { return E_INVALIDARG }
@@ -1197,7 +1197,7 @@ pub fn dxgi_device_get_adapter(
     mut st: D3d11State,
     this_va: u64,
     pp_adapter_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if pp_adapter_va == 0u64 || !guest_wr_u64(pp_adapter_va, 0u64) { return E_INVALIDARG }
     if !st.is_live_kind(this_va, .DxgiDevice) { return E_INVALIDARG }
     let .Some(sp) = st.scratch_page else { return E_OUTOFMEMORY }

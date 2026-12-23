@@ -140,7 +140,7 @@ priv fn create_upload_buffer(
     mut st: D3d11State,
     size: u64,
     label: str,
-) -> Result<d3d12_resources.ResourceId, u32> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> Result<d3d12_resources.ResourceId, u32> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let desc = d3d12_resources.buffer_desc(std.num.max(size, 1u64), d3d12_types.RESOURCE_FLAG_NONE)
     match (try st.dev.create_committed_resource(
         d3d12_resources.heap_props_upload(),
@@ -159,7 +159,7 @@ priv fn create_readback_buffer(
     mut st: D3d11State,
     size: u64,
     label: str,
-) -> Result<d3d12_resources.ResourceId, u32> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> Result<d3d12_resources.ResourceId, u32> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let desc = d3d12_resources.buffer_desc(std.num.max(size, 1u64), d3d12_types.RESOURCE_FLAG_NONE)
     match (try st.dev.create_committed_resource(
         d3d12_resources.heap_props_readback(),
@@ -180,7 +180,7 @@ priv fn copy_guest_to_linear_buffer(
     dst_offset: u64,
     src_va: u64,
     len: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if len == 0u64 { return S_OK }
     if src_va == 0u64 || !guest_range_ok(src_va, len) { return E_INVALIDARG }
     let tmp = Vec.zeroed_u8(len)
@@ -198,7 +198,7 @@ priv fn populate_linear_subresources_from_init(
     buf_id: d3d12_resources.ResourceId,
     layouts: [d3d12_types.SubresourceLayout],
     init_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let n = layouts.len()
     let arr_bytes = n * D3D11_SUBRESOURCE_DATA_SIZE
     if init_va == 0u64 || !guest_range_ok(init_va, arr_bytes) {
@@ -270,7 +270,7 @@ priv fn d3d11_create_texture_common(
     pp_out_va: u64,
     com_kind: ComKind,
     label: str,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let v_hr = validate_usage_flags(usage, bind_flags, cpu_access, init_va != 0u64)
     if v_hr != S_OK { return v_hr }
     let (layouts, total_bytes) = match (try d3d12_resources.get_copyable_footprints(d12_desc, 0u32, num_subs, 0u64)) {
@@ -419,7 +419,7 @@ pub fn d3d11_create_device(
     pp_device_va: u64,
     p_feature_level_va: u64,
     pp_ctx_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if pp_device_va != 0u64 { let _ = guest_wr_u64(pp_device_va, 0u64) }
     if pp_ctx_va != 0u64 { let _ = guest_wr_u64(pp_ctx_va, 0u64) }
     if p_feature_level_va != 0u64 { let _ = guest_wr_u32(p_feature_level_va, 0u32) }
@@ -470,7 +470,7 @@ pub fn d3d11_create_device_and_swap_chain(
     pp_device_va: u64,
     p_feature_level_va: u64,
     pp_ctx_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if pp_sc_va != 0u64 { let _ = guest_wr_u64(pp_sc_va, 0u64) }
     if pp_device_va != 0u64 { let _ = guest_wr_u64(pp_device_va, 0u64) }
     if pp_ctx_va != 0u64 { let _ = guest_wr_u64(pp_ctx_va, 0u64) }
@@ -536,7 +536,7 @@ pub fn device_create_buffer(
     p_desc_va: u64,
     p_init_va: u64,
     pp_buf_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if pp_buf_va != 0u64 { let _ = guest_wr_u64(pp_buf_va, 0u64) }
     if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
     let .Some(desc) = BufferDesc.read_guest(p_desc_va) else { return E_INVALIDARG }
@@ -646,7 +646,7 @@ pub fn device_create_texture1d(
     p_desc_va: u64,
     p_init_va: u64,
     pp_tex_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if pp_tex_va != 0u64 { let _ = guest_wr_u64(pp_tex_va, 0u64) }
     if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
     let .Some(raw) = Texture1dDesc.read_guest(p_desc_va) else { return E_INVALIDARG }
@@ -672,7 +672,7 @@ pub fn device_create_texture2d(
     p_desc_va: u64,
     p_init_va: u64,
     pp_tex_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if pp_tex_va != 0u64 { let _ = guest_wr_u64(pp_tex_va, 0u64) }
     if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
     let .Some(raw) = Texture2dDesc.read_guest(p_desc_va) else { return E_INVALIDARG }
@@ -701,7 +701,7 @@ pub fn device_create_texture3d(
     p_desc_va: u64,
     p_init_va: u64,
     pp_tex_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if pp_tex_va != 0u64 { let _ = guest_wr_u64(pp_tex_va, 0u64) }
     if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
     let .Some(raw) = Texture3dDesc.read_guest(p_desc_va) else { return E_INVALIDARG }
@@ -1047,7 +1047,7 @@ pub fn device_create_srv(
     res_va: u64,
     p_desc_va: u64,
     pp_view_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if pp_view_va != 0u64 { let _ = guest_wr_u64(pp_view_va, 0u64) }
     if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
     let .Some(info) = read_res_view_info(st, res_va) else { return E_INVALIDARG }
@@ -1097,7 +1097,7 @@ pub fn device_create_uav(
     res_va: u64,
     p_desc_va: u64,
     pp_view_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if pp_view_va != 0u64 { let _ = guest_wr_u64(pp_view_va, 0u64) }
     if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
     let .Some(info) = read_res_view_info(st, res_va) else { return E_INVALIDARG }
@@ -1456,7 +1456,7 @@ pub fn device_create_rasterizer_state(
 
 pub fn device_create_sampler_state(
     mut st: D3d11State, this_va: u64, p_desc_va: u64, pp_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if pp_va != 0u64 { let _ = guest_wr_u64(pp_va, 0u64) }
     if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
     let .Some(desc) = read_guest_sampler_desc(p_desc_va) else { return E_INVALIDARG }

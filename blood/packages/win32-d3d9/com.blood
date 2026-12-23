@@ -601,7 +601,7 @@ priv fn com_finalize_entry(
     mut st: D3d9State,
     move entry: ComEntry,
     mut to_release: Vec<u64>,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys } {
     for i in 0u64..entry.private_data.len() {
         if entry.private_data[i].value is .Interface(iva) && iva != 0 {
             to_release.push(iva)
@@ -654,7 +654,7 @@ priv fn com_finalize_entry(
 priv fn com_drain_release_queue(
     mut st: D3d9State,
     mut queue: Vec<u64>,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys } {
     let cursor: u64 = 0
     while cursor < queue.len() {
         let target_va = queue[cursor]
@@ -689,7 +689,7 @@ pub fn com_add_ref(mut st: D3d9State, this_va: u64) -> u32 needs { port_guest_me
 
 /// `IUnknown::Release`. Closes owned GPU handles (`sm13_metal.Context` / `Shader`),
 /// frees `GuestHeap` backing bytes, and releases retained child references iteratively.
-pub fn com_release(mut st: D3d9State, this_va: u64) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+pub fn com_release(mut st: D3d9State, this_va: u64) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(h) = st.resolve_handle(this_va) else { return 0 }
     let .Some(entry) = com_take_entry(mut st, h) else { return 0 }
     if entry.ref_count > 1 {
@@ -759,7 +759,7 @@ pub fn resource_set_private_data(
     data_va: u64,
     data_size: u32,
     flags: u32,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys } {
     if (flags & (~D3DSPD_IUNKNOWN)) != 0 { return D3DERR_INVALIDCALL }
     let .Some(key) = Guid.read_guest(guid_va) else { return D3DERR_INVALIDCALL }
     let .Some(h) = resolve_resource(st, this_va) else { return D3DERR_INVALIDCALL }
@@ -854,7 +854,7 @@ pub fn resource_free_private_data(
     mut st: D3d9State,
     this_va: u64,
     guid_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(key) = Guid.read_guest(guid_va) else { return D3DERR_INVALIDCALL }
     let .Some(h) = resolve_resource(st, this_va) else { return D3DERR_INVALIDCALL }
     let .Some(entry) = com_take_entry(mut st, h) else { return D3DERR_INVALIDCALL }

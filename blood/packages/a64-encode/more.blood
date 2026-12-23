@@ -6,10 +6,12 @@ priv const BIT_PERMUTE_MOVE_REGS: [u32; 6] = [3, 4, 5, 6, 7, 1]
 
 /// `PDEP` / `PEXT` with the original source in `T0` and the mask in `T1`.
 /// None of the emitted instructions touch NZCV.
-pub fn Asm.bit_permute(mut a: Asm, wide: bool, extract: bool) {
-    a.addsub_rr(true, true, false, T3, ZR, T1, 0u32)
+pub fn Asm.bit_permute(mut a: Asm, w: RegWidth, mode: BitPermuteMode) {
+    let wide = w == .W64
+    let extract = mode == .Extract
+    a.addsub_rr(.W64, .Sub, .No, T3, ZR, T1, 0u32)
     a.logic_rr(true, 0u32, T3, T1, T3, 0u32, 0u32)
-    a.addsub_rr(true, false, false, T4, T1, T3, 0u32)
+    a.addsub_rr(.W64, .Add, .No, T4, T1, T3, 0u32)
     a.logic_rr(true, 0u32, T4, T4, T1, 0u32, 0u32)
     let scattered = a.cbnz(true, T4)
     a.rbit(true, T3, T3)
@@ -24,7 +26,7 @@ pub fn Asm.bit_permute(mut a: Asm, wide: bool, extract: bool) {
     let done = a.b()
     a.bind(scattered)
     a.permute_masks(wide, T1)
-    a.permute_value(wide, extract, T0, T1)
+    a.permute_value(w, mode, T0, T1)
     a.bind(done)
 }
 
@@ -47,7 +49,9 @@ pub fn Asm.permute_masks(mut a: Asm, wide: bool, selection: u32) {
 
 /// Apply the move masks produced by `Asm.permute_masks`. Only `v0`, `v2`, `T0`, and `T2` change.
 @overflow(wrap)
-pub fn Asm.permute_value(mut a: Asm, wide: bool, extract: bool, src: u32, selection: u32) {
+pub fn Asm.permute_value(mut a: Asm, w: RegWidth, mode: BitPermuteMode, src: u32, selection: u32) {
+    let wide = w == .W64
+    let extract = mode == .Extract
     let count: u64 = if wide { 6 } else { 5 }
     if extract {
         a.logic_rr(wide, 0u32, T0, src, selection, 0u32, 0u32)
@@ -224,9 +228,9 @@ pub fn Asm.clrex(mut a: Asm) {
 }
 
 @overflow(wrap)
-pub fn Asm.ldr_reg(mut a: Asm, bits: u32, signed: bool, rt: u32, rn: u32, rm: u32, shift: bool) {
+pub fn Asm.ldr_reg(mut a: Asm, bits: u32, sign: Signedness, rt: u32, rn: u32, rm: u32, scale: IndexScale) {
     let sz = std.u32.trailing_zeros(bits / 8u32)
-    let opc = if signed { 0b10u32 } else { 0b01u32 }
-    let s = b32(shift) << 12
+    let opc = if sign == .Signed { 0b10u32 } else { 0b01u32 }
+    let s = b32(scale == .Scaled) << 12
     a.emit(0x3820_6800u32 | (sz << 30) | (opc << 22) | (rm << 16) | s | (rn << 5) | rt)
 }

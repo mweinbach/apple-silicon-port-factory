@@ -32,7 +32,7 @@ ok()   { echo "  [OK]   $*"; }
 echo "=== Apple Silicon Port Factory — Repo Hygiene Audit ==="
 
 # 1. Zero git submodules / gitlinks & third_party untracked
-echo "[1/8] Checking submodules, gitlinks, third_party, and legal notices..."
+echo "[1/9] Checking submodules, gitlinks, third_party, and legal notices..."
 if [[ -f .gitmodules ]]; then
     fail ".gitmodules exists (repo must stay single-repo with zero submodules)"
 else
@@ -58,7 +58,7 @@ done
 
 # 2. db/*.tsv storage: catalogs are plain text (reviewable diffs, no Git LFS needed to build,
 #    test or run doctor); only large analysis tables go to Git LFS.
-echo "[2/8] Checking db/*.tsv storage (plain-text catalogs, Git LFS for large tables)..."
+echo "[2/9] Checking db/*.tsv storage (plain-text catalogs, Git LFS for large tables)..."
 LFS_BAD=0
 LFS_LIMIT=$((1024 * 1024))
 PLAIN_CATALOGS=" db/ops_x86_to_arm64.tsv db/isa_coverage.tsv db/win32_apis.tsv db/shader_formats.tsv db/game_profiles.tsv db/stub_inventory.tsv "
@@ -84,7 +84,7 @@ done < <(git ls-files 'db/*.tsv')
 [[ $LFS_BAD -eq 0 ]] && ok "db catalogs are plain text; tables over 1 MiB are in Git LFS"
 
 # 3. Hard crate boundaries & banned platform footguns
-echo "[3/8] Checking crate architectural boundaries & banned platform footguns..."
+echo "[3/9] Checking crate architectural boundaries & banned platform footguns..."
 BOUNDARY_HITS="$(python3 - <<'PY'
 import glob, re
 hits = []
@@ -169,7 +169,7 @@ else
 fi
 
 # 4. Copyrighted game binaries, assets, bundles & captures
-echo "[4/8] Checking for tracked game binaries, assets, bundles, or captures..."
+echo "[4/9] Checking for tracked game binaries, assets, bundles, or captures..."
 if [[ $STAGED -eq 1 ]]; then
     FILE_LIST_CMD=(git diff --cached --name-only --diff-filter=ACMR)
 else
@@ -184,7 +184,7 @@ else
 fi
 
 # 5. Hardcoded personal paths & Steam64 IDs (excluding doc placeholders, /Users/Shared, and .agents/mcp_config.json)
-echo "[5/8] Scanning tracked text files for hardcoded personal paths & Steam64 IDs..."
+echo "[5/9] Scanning tracked text files for hardcoded personal paths & Steam64 IDs..."
 PATH_HITS="$(python3 - "$STAGED" <<'PY'
 import re, subprocess, sys
 staged = sys.argv[1] == "1"
@@ -230,7 +230,7 @@ else
 fi
 
 # 6. Zero-new-stub regression guard against db/stub_inventory.tsv
-echo "[6/8] Checking zero-new-stub policy against db/stub_inventory.tsv..."
+echo "[6/9] Checking zero-new-stub policy against db/stub_inventory.tsv..."
 if [[ -f db/stub_inventory.tsv ]]; then
     NEW_STUBS="$(python3 - <<'PY'
 import glob, re
@@ -483,18 +483,18 @@ fi
 
 # 7. Optional catalog drift check
 if [[ $RUN_DOCTOR -eq 1 ]]; then
-    echo "[7/8] Running cargo opsdb -- doctor..."
+    echo "[7/9] Running cargo opsdb -- doctor..."
     if cargo opsdb -- doctor; then
         ok "All canonical db/*.tsv catalogs are in sync"
     else
         fail "cargo opsdb -- doctor reported drift (run cargo opsdb -- doctor --fix)"
     fi
 else
-    echo "[7/8] Skipping cargo opsdb -- doctor (pass --doctor to include)"
+    echo "[7/9] Skipping cargo opsdb -- doctor (pass --doctor to include)"
 fi
 
 # 8. Blood win32-* package manifests must remain free of direct Metal/objc2 references
-echo "[8/8] Checking blood/packages/win32-*/package.blood for direct Metal/objc2 references..."
+echo "[8/9] Checking blood/packages/win32-*/package.blood for direct Metal/objc2 references..."
 WIN32_METAL_HITS="$(python3 - <<'PY'
 import glob, re
 
@@ -531,6 +531,142 @@ if [[ -n "$WIN32_METAL_HITS" ]]; then
     echo "$WIN32_METAL_HITS" | sed 's/^/         /'
 else
     ok "Zero non-comment port_metal4/Metal/MetalFX/objc2 lines in blood/packages/win32-*/package.blood"
+fi
+
+# 9. Blood win32-* top-byte handle tags must be unique across all win32-* packages
+echo "[9/9] Checking blood/packages/win32-*/ for duplicate top-byte handle tags..."
+HANDLE_TAG_HITS="$(python3 - <<'PY'
+import glob, re
+from collections import defaultdict
+
+def strip_line_comment(line):
+    in_s, esc = False, False
+    for i, ch in enumerate(line):
+        if in_s:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_s = False
+        elif ch == '"':
+            in_s = True
+        elif ch == "/" and i + 1 < len(line) and line[i + 1] == "/":
+            return line[:i]
+    return line
+
+# Intentional cross-package alias: `win32-window`'s AppKit shim emits `'W'` (`0x57`)
+# `HWND` handles matching `win32-user-gdi-advapi`'s `HWND_HANDLE_TAG`.
+INTENTIONAL_ALIASES = {
+    ("blood/packages/win32-window/native/window_appkit.m", "ASPF_WIN_TAG_WINDOW", 0x57),
+}
+
+const_re = re.compile(r"^\s*(?:pub\s+|priv\s+)?const\s+([A-Z0-9_]+)\s*:\s*(u8|u64)\s*=\s*(.+?)\s*$")
+define_re = re.compile(r"^\s*#\s*define\s+([A-Z0-9_]+)\s+(.+?)\s*$")
+hex_re = re.compile(r"^0[xX]([0-9a-fA-F_]+)(?:u64|u8|ULL|UL|U)?$")
+shift_re = re.compile(r"^\(?\s*(0[xX][0-9a-fA-F_]+|[0-9]+|'(.)')(?:u64|ULL|UL|U)?\s*<<\s*(5[6-9]|6[0-3])\s*\)?$")
+
+def parse_top_byte(expr):
+    e = expr.strip()
+    while e.startswith("(") and e.endswith(")"):
+        e = e[1:-1].strip()
+    m = hex_re.match(e)
+    if m:
+        raw_hex = m.group(1).replace("_", "")
+        if len(raw_hex) == 16:
+            val = int(raw_hex, 16)
+            top = (val >> 56) & 0xFF
+            # Full 64-bit top-byte tag (`0xXX00_0000_0000_0000`).
+            if (val & 0x00FF_FFFF_FFFF_FFFF) == 0:
+                return top, None
+            # 32-bit ASCII token prefix (`0xXXXX_XXXX_0000_0000`, e.g. `win32-vcomp` `"VCCS"`).
+            if (val & 0x0000_0000_FFFF_FFFF) == 0:
+                return top, (val >> 32) & 0xFFFF_FFFF
+        return None, None
+    m = shift_re.match(e)
+    if m:
+        base = ord(m.group(2)) if m.group(2) is not None else int(m.group(1).replace("_", ""), 0)
+        sh = int(m.group(3))
+        top = ((base << sh) >> 56) & 0xFF
+        return top, None
+    return None, None
+
+seen_top = defaultdict(list)       # top_byte -> [(pkg, rel, line, name, sub32)]
+seen_sub32 = defaultdict(list)     # (pkg, sub32) -> [(rel, line, name)]
+tag_bytes = {}                     # (rel, name) -> (line, byte_val)
+tag_u64s = {}                      # (rel, name) -> (line, top_byte)
+
+for f in sorted(glob.glob("blood/packages/win32-*/**/*", recursive=True)):
+    rel = f.replace("\\", "/")
+    if not rel.endswith((".blood", ".c", ".h", ".m")):
+        continue
+    if rel.endswith("_tests.blood") or "/tests/" in rel:
+        continue
+    pkg = rel.split("/")[2]
+    with open(f, encoding="utf-8", errors="ignore") as fh:
+        for idx, line in enumerate(fh, 1):
+            code = strip_line_comment(line)
+            mc = const_re.match(code)
+            if mc:
+                name, ty, expr = mc.group(1), mc.group(2), mc.group(3)
+                if ty == "u8" and name.endswith("_TAG_BYTE"):
+                    mh = hex_re.match(expr.strip())
+                    if mh:
+                        tag_bytes[(rel, name)] = (idx, int(mh.group(1).replace("_", ""), 16))
+                    continue
+                if ty != "u64" or not name.endswith("_TAG"):
+                    continue
+                top, sub32 = parse_top_byte(expr)
+            else:
+                md = define_re.match(code)
+                if not md:
+                    continue
+                name, expr = md.group(1), md.group(2)
+                if "TAG" not in name or any(s in name for s in ("MASK", "SHIFT", "BITS", "SIZE")):
+                    continue
+                top, sub32 = parse_top_byte(expr)
+            if top is None or top in (0x00, 0xFF):
+                continue
+            if (rel, name, top) in INTENTIONAL_ALIASES:
+                continue
+            tag_u64s[(rel, name)] = (idx, top)
+            if sub32 is not None:
+                seen_sub32[(pkg, sub32)].append((rel, idx, name))
+            seen_top[top].append((pkg, rel, idx, name, sub32))
+
+hits = []
+for top in sorted(seen_top):
+    entries = seen_top[top]
+    # Allow a single package to subdivide its own exclusive top byte using distinct 32-bit
+    # prefixes (e.g. `win32-vcomp` `"VCCS"`/`"VCLK"`/`"VCNL"` under `0x56`).
+    pkgs = {e[0] for e in entries}
+    if len(entries) > 1 and not (len(pkgs) == 1 and all(e[4] is not None for e in entries)):
+        ch = chr(top) if 32 <= top < 127 else "?"
+        locs = ", ".join(f"{e[1]}:{e[2]} ({e[3]})" for e in entries)
+        hits.append(f"duplicate top-byte tag 0x{top:02X} ('{ch}'): {locs}")
+
+for (pkg, sub32), entries in sorted(seen_sub32.items()):
+    if len(entries) > 1:
+        locs = ", ".join(f"{e[0]}:{e[1]} ({e[2]})" for e in entries)
+        hits.append(f"duplicate 32-bit tag 0x{sub32:08X} in {pkg}: {locs}")
+
+for (rel, bname), (bidx, bval) in sorted(tag_bytes.items()):
+    stem = bname[:-len("_TAG_BYTE")]
+    for cand in (f"{stem}_HANDLE_TAG", f"{stem}_TAG"):
+        if (rel, cand) in tag_u64s:
+            tidx, tval = tag_u64s[(rel, cand)]
+            if bval != tval:
+                hits.append(f"{rel}:{bidx}: {bname}=0x{bval:02X} disagrees with {cand} top byte 0x{tval:02X} (line {tidx})")
+
+for h in hits[:30]:
+    print(h)
+PY
+)"
+if [[ -n "$HANDLE_TAG_HITS" ]]; then
+    fail "Duplicate or inconsistent win32-* handle tag(s):"
+    echo "$HANDLE_TAG_HITS" | sed 's/^/         /'
+else
+    ok "Zero duplicate top-byte handle tags across blood/packages/win32-*/"
 fi
 
 echo

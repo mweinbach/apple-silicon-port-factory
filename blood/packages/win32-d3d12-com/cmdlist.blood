@@ -88,7 +88,7 @@ pub fn cmdlist_get_type(st: D3d12ComState, this_va: u64) -> u32 needs { port_gue
 pub fn cmdlist_close(
     mut st: D3d12ComState,
     this_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return E_INVALIDARG }
     if !cl.is_open {
         return DXGI_ERROR_INVALID_CALL
@@ -121,7 +121,7 @@ pub fn cmdlist_reset(
     this_va: u64,
     alloc_va: u64,
     pso_va: u64,
-) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return E_INVALIDARG }
     let .Some(alloc_id) = resolve_allocator_id(st, alloc_va) else { return E_INVALIDARG }
     let .Some(pso_id) = resolve_pso_id(st, pso_va) else { return E_INVALIDARG }
@@ -154,7 +154,7 @@ pub fn cmdlist_clear_state(
     mut st: D3d12ComState,
     this_va: u64,
     pso_va: u64,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return }
     let .Some(pso_id) = resolve_pso_id(st, pso_va) else {
         latch_cmdlist_error(mut st, h, E_INVALIDARG)
@@ -227,7 +227,7 @@ priv fn cmdlist_copy_buffer_region(
     src_va: u64,
     src_off: u64,
     num_bytes: u64,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return }
     let .Some(dst_id) = resolve_resource_id(st, dst_va) else {
         latch_cmdlist_error(mut st, h, E_INVALIDARG)
@@ -252,7 +252,7 @@ priv fn cmdlist_copy_texture_region(
     dst_z: u32,
     src_loc_va: u64,
     src_box_va: u64,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return }
     let .Some(dst) = read_texture_copy_location(st, dst_loc_va) else {
         latch_cmdlist_error(mut st, h, E_INVALIDARG)
@@ -282,7 +282,7 @@ priv fn cmdlist_copy_resource(
     this_va: u64,
     dst_va: u64,
     src_va: u64,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return }
     let .Some(dst_id) = resolve_resource_id(st, dst_va) else {
         latch_cmdlist_error(mut st, h, E_INVALIDARG)
@@ -303,7 +303,7 @@ priv fn cmdlist_resource_barrier(
     this_va: u64,
     num_u32: u32,
     barriers_va: u64,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return }
     let n = num_u32.to_u64()
     if n == 0 {
@@ -440,7 +440,7 @@ priv fn cmdlist_om_set_render_targets(
     rtvs_va: u64,
     single_handle: u32,
     dsv_va: u64,
-) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return }
     let n = num_rtvs_u32.to_u64()
     if n > d3d12_cmdlist.MAX_RENDER_TARGETS.to_u64() {
@@ -499,7 +499,7 @@ priv fn dispatch_cmdlist_slots(
     mut st: D3d12ComState,
     slot: u64,
     args: Win64Args,
-) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     match slot {
         8 => cmdlist_get_type(st, args.rcx).to_u64()
         9 => cmdlist_close(mut st, args.rcx).to_u64()

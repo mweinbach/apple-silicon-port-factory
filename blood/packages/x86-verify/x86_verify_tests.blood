@@ -293,72 +293,12 @@ test "verify pe blocks audits executable section without executing code" {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Explicit known divergences in untouched sibling packages (TEST-ONLY)
+// 2. Zero-divergence suite assertion helper
 // ---------------------------------------------------------------------------
 
-/// `SuiteReport.diverged` ALWAYS counts every divergence honestly. This table is
-/// used strictly by the test assertions below to distinguish documented upstream
-/// bugs in read-only sibling packages (`x86-jit`, `x86-aot-cache`) from new
-/// regressions.
-@derive(Eq)
-priv struct KnownDivergence {
-    tier: VerifyTier
-    case_name: str
-    expected_diffs: u64
-    reason: str
-}
-
-priv fn known_divergences() -> Vec<KnownDivergence> {
-    [
-        // REAL DIVERGENCE in `blood/packages/x86-jit/cache.blood` (`run_jit_loop_with`):
-        // Direct `call rel32` to a host target sets `blk_static_host_call = true` and
-        // delegates to `x86_interp.step_with`, leaving `[RSP - 8 .. RSP)` untouched.
-        // Indirect `call r/m64` (e.g. `call rax`, `FF D0`) has `branch_target == 0`, so
-        // `run_jit_loop_with` enters the JIT block, which runs `emit_push_return_rip`
-        // (writing the 8-byte `return_rip` to `[RSP - 8 .. RSP)`), then pops it and
-        // restores `RSP += 8`. `RSP`, `RIP`, GPRs, and `StopReason.HostCall` match,
-        // but the 8 stack bytes immediately below `RSP` remain clobbered vs `x86_interp`.
-        KnownDivergence {
-            tier: .Tier3JitLoop
-            case_name: "hostcall_indirect_rax"
-            expected_diffs: 8u64
-            reason: "x86-jit run_jit_loop_with clobbers [RSP-8..RSP) on indirect call HostCall"
-        },
-    ]
-}
-
-priv fn expected_known_diffs(tier: VerifyTier, name: str) -> Option<u64> {
-    let list = known_divergences()
-    for i in 0u64..list.len() {
-        if list[i].tier == tier && list[i].case_name == name && !list[i].reason.is_empty() {
-            return .Some(list[i].expected_diffs)
-        }
-    }
-    .None
-}
-
-priv fn assert_report_only_known_divergences(report: SuiteReport) needs { std.r#test.Asserts } {
+priv fn assert_zero_divergences(report: SuiteReport) needs { std.r#test.Asserts } {
     std.r#test.assert_msg(report.errors == 0u64, report.format_text())
-    let matched_known: u64 = 0u64
-    for i in 0u64..report.cases.len() {
-        let c = report.cases[i]
-        if c.verdict is .Diverged { diffs, .. } {
-            if expected_known_diffs(report.tier, c.name) is .Some(exp_n) {
-                std.r#test.assert_msg(diffs.len() == exp_n, report.format_text())
-                if c.name == "hostcall_indirect_rax" {
-                    let base = STACK_REGION_LOGICAL_OFFSET + DEFAULT_STACK_WATCH_BYTES - DEFAULT_STACK_HEADROOM - 8u64
-                    for di in 0u64..diffs.len() {
-                        assert diffs[di] is .Memory { offset, expected: 0x5Au8, actual: _ } && offset == base + di
-                    }
-                }
-                matched_known += 1u64
-            } else {
-                std.r#test.fail_msg("unexpected divergence:\n${report.format_text()}")
-            }
-        }
-    }
-    // Honest accounting: `SuiteReport.diverged` still equals every divergence observed.
-    assert report.diverged == matched_known
+    std.r#test.assert_msg(report.diverged == 0u64, "unexpected divergence:\n${report.format_text()}")
 }
 
 // ---------------------------------------------------------------------------
@@ -381,7 +321,7 @@ test "curated corpus passes tier 2 single block interp vs jit" {
         assert_jit_gate(rep)
         assert rep.total() == 207u64
         if rep.skipped_no_jit == 0u64 {
-            assert_report_only_known_divergences(rep)
+            assert_zero_divergences(rep)
             assert rep.passed == 193u64
             assert rep.skipped_unsupported == 14u64
             assert rep.diverged == 0u64
@@ -399,9 +339,9 @@ test "curated corpus passes tier 3 multi block jit loop with chaining and hostca
         assert_jit_gate(rep)
         assert rep.total() == 207u64
         if rep.skipped_no_jit == 0u64 {
-            assert_report_only_known_divergences(rep)
-            assert rep.passed == 206u64
-            assert rep.diverged == 1u64
+            assert_zero_divergences(rep)
+            assert rep.passed == 207u64
+            assert rep.diverged == 0u64
             assert rep.skipped_unsupported == 0u64
             assert rep.errors == 0u64
         }
@@ -409,9 +349,9 @@ test "curated corpus passes tier 3 multi block jit loop with chaining and hostca
         let rep_nc = run_tier3_suite(corpus.view_of(), false)
         assert_jit_gate(rep_nc)
         if rep_nc.skipped_no_jit == 0u64 {
-            assert_report_only_known_divergences(rep_nc)
-            assert rep_nc.passed == 206u64
-            assert rep_nc.diverged == 1u64
+            assert_zero_divergences(rep_nc)
+            assert rep_nc.passed == 207u64
+            assert rep_nc.diverged == 0u64
             assert rep_nc.skipped_unsupported == 0u64
             assert rep_nc.errors == 0u64
         }
@@ -427,7 +367,7 @@ test "curated corpus passes tier 4 aot serialize decode wx load round trip" {
         assert_jit_gate(rep)
         assert rep.total() == 207u64
         if rep.skipped_no_jit == 0u64 {
-            assert_report_only_known_divergences(rep)
+            assert_zero_divergences(rep)
             assert rep.passed == 204u64
             assert rep.skipped_unsupported == 3u64
             assert rep.diverged == 0u64
@@ -467,7 +407,7 @@ test "deterministic seeded fuzz suite 240 cases passes tiers 1 2 and 3" {
     }
 }
 
-test "midblock step limit matches on tier 2 and tier 3 and exposes aot overshoot" {
+test "midblock step limit matches across tiers 2 3 and 4" {
     provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
         let tls = snap_tls()
         let avail = jit_available()
@@ -481,11 +421,7 @@ test "midblock step limit matches on tier 2 and tier 3 and exposes aot overshoot
         if avail {
             assert v2 == .Pass
             assert v3 == .Pass
-            // REAL DIVERGENCE in `blood/packages/x86-aot-cache/loader.blood` (`LoadedAot.run_with_interp`):
-            // Unlike `x86_jit.run_jit_loop_with`, it does not check `remaining < blk_insns`
-            // before calling `exec_block_with_buf`, which enters at word 0 (skipping the
-            // chained-entry budget check) and runs all 3 instructions instead of 1.
-            assert v4 is .Diverged { diffs, steps: 3u64 } && diffs.len() >= 4u64
+            assert v4 == .Pass
         } else {
             assert v2 == .SkippedNoJit
             assert v3 == .SkippedNoJit

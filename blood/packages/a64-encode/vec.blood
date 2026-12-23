@@ -3,13 +3,13 @@ namespace a64_encode
 // NEON and extended integer/FP encodings ported from `crates/x86-runtime/src/emu/jit/vec.rs`.
 
 @overflow(wrap)
-pub fn Asm.adcs(mut a: Asm, x: bool, s: bool, d: u32, n: u32, m: u32) {
-    a.emit(0x1A00_0000u32 | sf(x) | (b32(s) << 29) | (m << 16) | (n << 5) | d)
+pub fn Asm.adcs(mut a: Asm, w: RegWidth, flags: SetFlags, d: u32, n: u32, m: u32) {
+    a.emit(0x1A00_0000u32 | sf(w == .W64) | (b32(flags == .Yes) << 29) | (m << 16) | (n << 5) | d)
 }
 
 @overflow(wrap)
-pub fn Asm.sbcs(mut a: Asm, x: bool, s: bool, d: u32, n: u32, m: u32) {
-    a.emit(0x5A00_0000u32 | sf(x) | (b32(s) << 29) | (m << 16) | (n << 5) | d)
+pub fn Asm.sbcs(mut a: Asm, w: RegWidth, flags: SetFlags, d: u32, n: u32, m: u32) {
+    a.emit(0x5A00_0000u32 | sf(w == .W64) | (b32(flags == .Yes) << 29) | (m << 16) | (n << 5) | d)
 }
 
 @overflow(wrap)
@@ -405,31 +405,31 @@ pub fn Asm.v_fcvtzs_4s(mut a: Asm, vd: u32, vn: u32) {
     a.emit(0x4EA1_B800u32 | (vn << 5) | vd)
 }
 
-/// Vector `frint32{z,x}` (`.4s` when `!is_f64`, `.2d` when `is_f64`; `FEAT_FRINTTS`).
+/// Vector `frint32{z,x}` (`.4s` when `.F32`, `.2d` when `.F64`; `FEAT_FRINTTS`).
 @overflow(wrap)
-pub fn Asm.v_frint32_ts(mut a: Asm, is_f64: bool, is_x: bool, vd: u32, vn: u32) {
-    a.emit(0x4E21_E800u32 | (b32(is_x) << 29) | (b32(is_f64) << 22) | (vn << 5) | vd)
+pub fn Asm.v_frint32_ts(mut a: Asm, flt_w: FloatWidth, mode: RoundMode, vd: u32, vn: u32) {
+    a.emit(0x4E21_E800u32 | (b32(mode == .Current) << 29) | (b32(flt_w == .F64) << 22) | (vn << 5) | vd)
 }
 
 /// Emit a variable shift (`VS_PSRLW..=VS_PSLLQ`) on `v0` by the 64-bit count in `v1.d[0]`
 /// without touching host NZCV.
-pub fn Asm.flush_flags_and_shift_vec(mut a: Asm, size: u32, ebits: u64, left: bool, arith: bool) {
+pub fn Asm.flush_flags_and_shift_vec(mut a: Asm, size: u32, ebits: u64, kind: VecShiftKind) {
     a.fmov_fg(true, T0, 1u32) // T0 = count (u64)
-    if arith {
+    if kind == .ShrArith {
         let sh = std.u64.trailing_zeros(ebits).to_u32()
         a.lsr_i(true, T1, T0, sh)
         let in_range = a.cbz(true, T1)
         a.movz(true, T0, (ebits - 1u64).to_u32(), 0u32)
         a.bind(in_range)
-        a.addsub_rr(false, true, false, T0, ZR, T0, 0u32)
+        a.addsub_rr(.W32, .Sub, .No, T0, ZR, T0, 0u32)
         a.v_dup(size, 2u32, T0)
         a.neon_3same(false, size, 8u32, 0u32, 0u32, 2u32) // sshl
     } else {
         let sh = std.u64.trailing_zeros(ebits).to_u32()
         a.lsr_i(true, T1, T0, sh)
         let out_of_range = a.cbnz(true, T1)
-        if !left {
-            a.addsub_rr(false, true, false, T0, ZR, T0, 0u32)
+        if kind == .ShrLogical {
+            a.addsub_rr(.W32, .Sub, .No, T0, ZR, T0, 0u32)
         }
         a.v_dup(size, 2u32, T0)
         a.neon_3same(true, size, 8u32, 0u32, 0u32, 2u32) // ushl

@@ -30,6 +30,98 @@ pub const LT: u32 = 11
 pub const GT: u32 = 12
 pub const LE: u32 = 13
 
+/// General-purpose or integer register width (`W32` = 32-bit, `W64` = 64-bit).
+@derive(Copy, Eq)
+pub enum RegWidth {
+    W32
+    W64
+}
+
+/// Scalar or vector floating-point element width (`F32` = 32-bit, `F64` = 64-bit).
+@derive(Copy, Eq)
+pub enum FloatWidth {
+    F32
+    F64
+}
+
+/// Operation selector for ARM64 `add{s}`/`sub{s}` encodings.
+@derive(Copy, Eq)
+pub enum AddSubOp {
+    Add
+    Sub
+}
+
+/// Whether an arithmetic or logical encoding updates architectural `NZCV` flags.
+@derive(Copy, Eq)
+pub enum SetFlags {
+    No
+    Yes
+}
+
+/// Optional 12-bit left shift on a 12-bit `add{s}`/`sub{s}` immediate.
+@derive(Copy, Eq)
+pub enum ImmShift {
+    Lsl0
+    Lsl12
+}
+
+/// Operand kind for conditional compare (`ccmp`) RHS (`Rm` register vs `#uimm5`).
+@derive(Copy, Eq)
+pub enum CcmpRhs {
+    Reg
+    Imm
+}
+
+/// Transfer direction for register-offset load/store encodings.
+@derive(Copy, Eq)
+pub enum MemDir {
+    Store
+    Load
+}
+
+/// Signedness selector for sign-extending loads and NEON lengthening encodings.
+@derive(Copy, Eq)
+pub enum Signedness {
+    Signed
+    Unsigned
+}
+
+/// Whether a register-offset index is scaled by the access size (`lsl #size`).
+@derive(Copy, Eq)
+pub enum IndexScale {
+    Unscaled
+    Scaled
+}
+
+/// Source vector half selected by NEON lengthening encodings (`Low` = `tl`, `High` = `tl2`).
+@derive(Copy, Eq)
+pub enum VecHalf {
+    Low
+    High
+}
+
+/// Rounding mode for `FEAT_FRINTTS` `frint{32,64}{z,x}` (`Trunc` = `z`, `Current` = `x`).
+@derive(Copy, Eq)
+pub enum RoundMode {
+    Trunc
+    Current
+}
+
+/// Direction of the `PDEP`/`PEXT` parallel bit-permutation helpers.
+@derive(Copy, Eq)
+pub enum BitPermuteMode {
+    Deposit
+    Extract
+}
+
+/// Variable vector shift kind for `flush_flags_and_shift_vec` (left-arithmetic is unrepresentable).
+@derive(Copy, Eq)
+pub enum VecShiftKind {
+    Shl
+    ShrLogical
+    ShrArith
+}
+
 priv fn b32(flag: bool) -> u32 {
     if flag { 1u32 } else { 0u32 }
 }
@@ -211,19 +303,47 @@ pub fn Asm.bind(mut a: Asm, at: u64) {
 // --- data processing ---
 
 @overflow(wrap)
-pub fn Asm.addsub_rr(mut a: Asm, x: bool, sub: bool, s: bool, d: u32, n: u32, m: u32, lsl: u32) {
-    a.emit(0x0B00_0000u32 | sf(x) | (b32(sub) << 30) | (b32(s) << 29) | (m << 16) | (lsl << 10) | (n << 5) | d)
+pub fn Asm.addsub_rr(
+    mut a: Asm,
+    w: RegWidth,
+    op: AddSubOp,
+    flags: SetFlags,
+    d: u32,
+    n: u32,
+    m: u32,
+    lsl: u32,
+) {
+    a.emit(
+        0x0B00_0000u32
+            | sf(w == .W64)
+            | (b32(op == .Sub) << 30)
+            | (b32(flags == .Yes) << 29)
+            | (m << 16)
+            | (lsl << 10)
+            | (n << 5)
+            | d
+    )
 }
 
 /// `add{s}/sub{s}` (extended register): `option` = 0 uxtb, 1 uxth, 2 uxtw, 3 uxtx, 4 sxtb, 5 sxth, 6 sxtw, 7 sxtx.
 @overflow(wrap)
-pub fn Asm.addsub_rx(mut a: Asm, x: bool, sub: bool, s: bool, d: u32, n: u32, m: u32, option: u32, shift: u32) {
+pub fn Asm.addsub_rx(
+    mut a: Asm,
+    w: RegWidth,
+    op: AddSubOp,
+    flags: SetFlags,
+    d: u32,
+    n: u32,
+    m: u32,
+    option: u32,
+    shift: u32,
+) {
     assert option < 8u32 && shift <= 4u32
     a.emit(
         0x0B20_0000u32
-            | sf(x)
-            | (b32(sub) << 30)
-            | (b32(s) << 29)
+            | sf(w == .W64)
+            | (b32(op == .Sub) << 30)
+            | (b32(flags == .Yes) << 29)
             | (m << 16)
             | (option << 13)
             | (shift << 10)
@@ -233,13 +353,22 @@ pub fn Asm.addsub_rx(mut a: Asm, x: bool, sub: bool, s: bool, d: u32, n: u32, m:
 }
 
 @overflow(wrap)
-pub fn Asm.addsub_ri(mut a: Asm, x: bool, sub: bool, s: bool, d: u32, n: u32, imm12: u32, sh12: bool) {
+pub fn Asm.addsub_ri(
+    mut a: Asm,
+    w: RegWidth,
+    op: AddSubOp,
+    flags: SetFlags,
+    d: u32,
+    n: u32,
+    imm12: u32,
+    shift: ImmShift,
+) {
     a.emit(
         0x1100_0000u32
-            | sf(x)
-            | (b32(sub) << 30)
-            | (b32(s) << 29)
-            | (b32(sh12) << 22)
+            | sf(w == .W64)
+            | (b32(op == .Sub) << 30)
+            | (b32(flags == .Yes) << 29)
+            | (b32(shift == .Lsl12) << 22)
             | ((imm12 & 0xFFFu32) << 10)
             | (n << 5)
             | d
@@ -248,9 +377,17 @@ pub fn Asm.addsub_ri(mut a: Asm, x: bool, sub: bool, s: bool, d: u32, n: u32, im
 
 /// Conditional compare. Both forms use a five-bit operand at [20:16].
 @overflow(wrap)
-pub fn Asm.ccmp(mut a: Asm, x: bool, n: u32, rhs: u32, immediate: bool, nzcv: u32, cond: u32) {
+pub fn Asm.ccmp(
+    mut a: Asm,
+    w: RegWidth,
+    n: u32,
+    rhs: u32,
+    rhs_kind: CcmpRhs,
+    nzcv: u32,
+    cond: u32,
+) {
     assert n < 32u32 && rhs < 32u32 && nzcv < 16u32 && cond < 14u32
-    a.emit(0x7A40_0000u32 | sf(x) | (rhs << 16) | (cond << 12) | (b32(immediate) << 11) | (n << 5) | nzcv)
+    a.emit(0x7A40_0000u32 | sf(w == .W64) | (rhs << 16) | (cond << 12) | (b32(rhs_kind == .Imm) << 11) | (n << 5) | nzcv)
 }
 
 /// `opc`: 0 and, 1 orr, 2 eor, 3 ands; `shift`: 0 lsl, 1 lsr, 2 asr, 3 ror.
@@ -481,8 +618,8 @@ pub fn Asm.fmov_fg(mut a: Asm, is_f64: bool, d: u32, vn: u32) {
 }
 
 @overflow(wrap)
-pub fn Asm.scvtf_gp(mut a: Asm, x: bool, is_f64: bool, vd: u32, n: u32) {
-    a.emit(0x1E22_0000u32 | sf(x) | (b32(is_f64) << 22) | (n << 5) | vd)
+pub fn Asm.scvtf_gp(mut a: Asm, int_w: RegWidth, flt_w: FloatWidth, vd: u32, n: u32) {
+    a.emit(0x1E22_0000u32 | sf(int_w == .W64) | (b32(flt_w == .F64) << 22) | (n << 5) | vd)
 }
 
 @overflow(wrap)
@@ -535,14 +672,14 @@ pub fn Asm.frintz_d(mut a: Asm, vd: u32, vn: u32) {
     a.emit(0x1E65_C000u32 | (vn << 5) | vd)
 }
 
-/// Scalar `frint{32,64}{z,x}` (`FEAT_FRINTTS`). `is_x`: current `FPCR.RMode` (else trunc).
+/// Scalar `frint{32,64}{z,x}` (`FEAT_FRINTTS`). `mode`: `.Current` (`FPCR.RMode`) or `.Trunc`.
 @overflow(wrap)
-pub fn Asm.s_frint_ts(mut a: Asm, is_f64: bool, is_i64: bool, is_x: bool, vd: u32, vn: u32) {
+pub fn Asm.s_frint_ts(mut a: Asm, flt_w: FloatWidth, int_w: RegWidth, mode: RoundMode, vd: u32, vn: u32) {
     a.emit(
         0x1E28_4000u32
-            | (b32(is_f64) << 22)
-            | (b32(is_i64) << 16)
-            | (b32(is_x) << 15)
+            | (b32(flt_w == .F64) << 22)
+            | (b32(int_w == .W64) << 16)
+            | (b32(mode == .Current) << 15)
             | (vn << 5)
             | vd
     )
@@ -563,16 +700,16 @@ pub fn Asm.add_imm(mut a: Asm, x: bool, d: u32, n: u32, v: i64) {
     let sub = v < 0i64
     let mag = if sub { std.i64.unsigned_abs(v) } else { v.to_u64() }
     if mag < 4096u64 {
-        a.addsub_ri(x, sub, false, d, n, mag.to_u32(), false)
+        a.addsub_ri(if x { .W64 } else { .W32 }, if sub { .Sub } else { .Add }, .No, d, n, mag.to_u32(), .Lsl0)
     } else if mag < (1u64 << 24) {
-        a.addsub_ri(x, sub, false, d, n, (mag >> 12).to_u32(), true)
+        a.addsub_ri(if x { .W64 } else { .W32 }, if sub { .Sub } else { .Add }, .No, d, n, (mag >> 12).to_u32(), .Lsl12)
         let lo = (mag & 0xFFFu64).to_u32()
         if lo != 0u32 {
-            a.addsub_ri(x, sub, false, d, d, lo, false)
+            a.addsub_ri(if x { .W64 } else { .W32 }, if sub { .Sub } else { .Add }, .No, d, d, lo, .Lsl0)
         }
     } else {
         a.mov_imm(x, XS, v.to_u64())
-        a.addsub_rr(x, false, false, d, n, XS, 0u32)
+        a.addsub_rr(if x { .W64 } else { .W32 }, .Add, .No, d, n, XS, 0u32)
     }
 }
 
@@ -675,15 +812,16 @@ pub fn Asm.ldur_stur(mut a: Asm, ld: bool, bits: u32, t: u32, n: u32, off: i32) 
 
 /// `ldr{b,h,}`/`str{b,h,}` with 64-bit register offset `[xn, xm{, lsl #size}]` (plain non-TSO).
 @overflow(wrap)
-pub fn Asm.ldst_reg(mut a: Asm, ld: bool, bits: u32, t: u32, n: u32, m: u32, scaled: bool) {
+pub fn Asm.ldst_reg(mut a: Asm, dir: MemDir, bits: u32, t: u32, n: u32, m: u32, scale: IndexScale) {
     let size = match bits {
         8u32 => 0u32
         16u32 => 1u32
         32u32 => 2u32
         _ => 3u32
     }
+    let scaled = scale == .Scaled
     assert size > 0u32 || !scaled
-    let opc = if ld { 0x0040_0000u32 } else { 0u32 }
+    let opc = if dir == .Load { 0x0040_0000u32 } else { 0u32 }
     let s = if scaled { 0x0000_1000u32 } else { 0u32 }
     a.emit(0x3820_6800u32 | (size << 30) | opc | (m << 16) | s | (n << 5) | t)
 }
@@ -783,7 +921,7 @@ pub fn Asm.call_with_host_fpcr(mut a: Asm, stack_slot: u32, off_host_fpcr: u32) 
     let tmp: u32 = 9
     a.mrs_fpcr(XS)
     a.ldr(64u32, tmp, XCPU, off_host_fpcr)
-    a.addsub_rr(true, true, true, ZR, XS, tmp, 0u32) // cmp x17, x9
+    a.addsub_rr(.W64, .Sub, .Yes, ZR, XS, tmp, 0u32) // cmp x17, x9
     let same = a.bcond(EQ)
     a.str(64u32, XS, 31u32, stack_slot)
     a.msr_fpcr(tmp)
