@@ -1,0 +1,336 @@
+/// Lock-free, immutable, flat open-addressed `ProbeTab` for `AotCodeTable` stored
+/// strictly in `PROT_RW` (non-executable) `port_guest_mem.vm_alloc` memory.
+///
+/// # Raw Memory ABI (page-aligned, `>= 16`-byte aligned base `va`)
+///
+/// - **Header (32 bytes, `PROBE_TAB_HEADER_BYTES = 0x20`):**
+///   - `+0x00` (`PROBE_TAB_OFF_SHIFT`): `shift: u64 = 64 - log2(cap)`
+///   - `+0x08` (`PROBE_TAB_OFF_MASK`):  `mask: u64 = cap - 1` (`cap` is a power of 2 in
+///     `[PROBE_TAB_MIN_CAP, PROBE_TAB_MAX_CAP]`, i.e. `[1024, 16_777_216]`)
+///   - `+0x10` (`PROBE_TAB_OFF_COUNT`): `count: u64` (number of populated slots)
+///   - `+0x18` (`PROBE_TAB_OFF_GEN`):   `gen: u64` (table generation at publication)
+/// - **Entries (`+0x20`, `cap * 16` bytes, `PROBE_TAB_ENTRIES_OFF = 0x20`):**
+///   - Slot `i` at `va + 0x20 + i * 16`:
+///     - `+0x00`: `guest_rip: u64` (`0` = empty sentinel ending the linear probe chain)
+///     - `+0x08`: `host_code: u64` (`AotBlockEntry.host_addr` for direct-safe,
+///       in-range entries; `0` = miss/fallback sentinel whenever `static_host_call`,
+///       `unguarded_ind_call`, or `PROBE_META_FLAG_FALLBACK` is set, so an inline
+///       ARM64 `AOT_PROBE` stub only needs `cbz x_code, miss` without reading `meta`)
+/// - **Packed metadata (`+0x20 + cap * 16`, `cap * 8` bytes):**
+///   - Word `i` at `va + 0x20 + (mask + 1) * 16 + i * 8`:
+///     - `bits  0..15`: `insn_count` (`u16`)
+///     - `bits 16..31`: `guest_bytes` (`u16`)
+///     - `bits 32..47`: `chain_delta` (`chain_addr - host_addr`, `u16`; `16` today,
+///       `0` when unified; inline ARM64 stubs targeting the chained entry add this)
+///     - `bit  48`:     `PROBE_META_FLAG_STATIC_HOST`
+///     - `bit  49`:     `PROBE_META_FLAG_UNGUARDED_IC`
+///     - `bit  50`:     `PROBE_META_FLAG_FALLBACK` (caller must fall back to the
+///       mutex-guarded backing `Map` for exact `AotBlockEntry` fields)
+///     - `bits 51..63`: reserved (`0`)
+///
+/// # Hash & Probing
+///
+/// Fibonacci hashing: `idx0 = ((guest_rip * PROBE_TAB_FIB_MULT) >> shift) & mask`
+/// with linear probing `idx = (idx + 1) & mask`. Load factor stays `<= 60%`
+/// (`cap = next_pow2(max(PROBE_TAB_MIN_CAP, (count * 5) / 3 + 1))`), leaving at
+/// least 40% empty slots so every probe chain terminates.
+///
+/// # Immutability & Safe Retirement
+///
+/// Buffers are strictly immutable once published and are never leaked: superseded
+/// buffers are pushed onto `AotTableInner.retired`, freed via `vm_free` immediately
+/// when `readers == 0` (ordered with `SeqCst` against reader pin acquisition), and
+/// otherwise deferred until `AotCodeTable.reclaim_retired` or the final
+/// `AotCodeTable.destroy`.
+namespace x86_jit_exec
+
+/// Byte offset of `shift: u64` (`64 - log2(cap)`) in a `ProbeTab` header.
+pub const PROBE_TAB_OFF_SHIFT: u64 = 0x00u64
+
+/// Byte offset of `mask: u64` (`cap - 1`) in a `ProbeTab` header.
+pub const PROBE_TAB_OFF_MASK: u64 = 0x08u64
+
+/// Byte offset of `count: u64` (populated entries) in a `ProbeTab` header.
+pub const PROBE_TAB_OFF_COUNT: u64 = 0x10u64
+
+/// Byte offset of `gen: u64` (table generation) in a `ProbeTab` header.
+pub const PROBE_TAB_OFF_GEN: u64 = 0x18u64
+
+/// Total size in bytes of the 16-byte-aligned `ProbeTab` header.
+pub const PROBE_TAB_HEADER_BYTES: u64 = 0x20u64
+
+/// Byte offset where the contiguous 16-byte `(guest_rip, host_code)` array begins.
+pub const PROBE_TAB_ENTRIES_OFF: u64 = 0x20u64
+
+/// Stride in bytes of one `(guest_rip, host_code)` slot in `ProbeTab`.
+pub const PROBE_TAB_ENTRY_BYTES: u64 = 16u64
+
+/// Stride in bytes of one packed 64-bit metadata word following the entry array.
+pub const PROBE_TAB_META_BYTES: u64 = 8u64
+
+/// 64-bit golden-ratio Fibonacci hash multiplier shared with the ARM64 probe stub.
+pub const PROBE_TAB_FIB_MULT: u64 = 0x9E37_79B9_7F4A_7C15u64
+
+/// Minimum slot capacity of a non-empty `ProbeTab` (power of two).
+pub const PROBE_TAB_MIN_CAP: u64 = 1024u64
+
+/// Maximum slot capacity of a `ProbeTab` (power of two; `16_777_216`).
+pub const PROBE_TAB_MAX_CAP: u64 = 16_777_216u64
+
+/// Bit shift of `insn_count` inside a packed 64-bit metadata word (`bits 0..15`).
+pub const PROBE_META_INSN_SHIFT: u32 = 0u32
+
+/// Unshifted mask of `insn_count` inside a packed 64-bit metadata word.
+pub const PROBE_META_INSN_MASK: u64 = 0xFFFFu64
+
+/// Bit shift of `guest_bytes` inside a packed 64-bit metadata word (`bits 16..31`).
+pub const PROBE_META_BYTES_SHIFT: u32 = 16u32
+
+/// Unshifted mask of `guest_bytes` inside a packed 64-bit metadata word.
+pub const PROBE_META_BYTES_MASK: u64 = 0xFFFFu64
+
+/// Bit shift of `chain_delta` (`chain_addr - host_addr`) inside `meta` (`bits 32..47`).
+pub const PROBE_META_CHAIN_SHIFT: u32 = 32u32
+
+/// Unshifted mask of `chain_delta` inside a packed 64-bit metadata word.
+pub const PROBE_META_CHAIN_MASK: u64 = 0xFFFFu64
+
+/// Packed-metadata flag: block ends in a static host call (slot `host_code` is `0`).
+pub const PROBE_META_FLAG_STATIC_HOST: u64 = 1u64 << 48
+
+/// Packed-metadata flag: block ends in an unguarded indirect call (slot `host_code` is `0`).
+pub const PROBE_META_FLAG_UNGUARDED_IC: u64 = 1u64 << 49
+
+/// Packed-metadata flag: caller must fall back to the mutex-guarded backing `Map`
+/// (set when `static_host_call`, `unguarded_ind_call`, or when `insn_count`,
+/// `guest_bytes`, or `chain_delta` overflows 16 bits or `chain_addr < host_addr`).
+pub const PROBE_META_FLAG_FALLBACK: u64 = 1u64 << 50
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ProbeTabBuf {
+    va: u64
+    byte_len: u64
+    cap: u64
+    max_probe_dist: u64
+}
+
+@derive(Copy)
+priv enum ProbeLookup {
+    Hit(AotBlockEntry)
+    Miss
+    Fallback
+}
+
+priv fn empty_probe_tab_buf() -> ProbeTabBuf {
+    ProbeTabBuf {
+        va: 0u64
+        byte_len: 0u64
+        cap: 0u64
+        max_probe_dist: 0u64
+    }
+}
+
+priv fn probe_round_up_page(need: u64, ps: u64) -> Option<u64> {
+    let page = if ps == 0u64 { 4096u64 } else { ps }
+    if need > std.u64.MAX - (page - 1u64) {
+        return .None
+    }
+    .Some(((need + page - 1u64) / page) * page)
+}
+
+/// Compute `(cap, shift)` for `count` live entries at load factor `<= 60%`
+/// (`cap = next_pow2(max(PROBE_TAB_MIN_CAP, (count * 5) / 3 + 1))`), returning
+/// `.None` when `count == 0` or the required capacity exceeds `PROBE_TAB_MAX_CAP`.
+pub fn probe_tab_capacity_for(count: u64) -> Option<(u64, u64)> {
+    if count == 0u64 || count >= PROBE_TAB_MAX_CAP {
+        return .None
+    }
+    // `count < 16_777_216`, so `count * 5` cannot overflow `u64`.
+    let need_raw = (count * 5u64) / 3u64 + 1u64
+    let need = if need_raw < PROBE_TAB_MIN_CAP { PROBE_TAB_MIN_CAP } else { need_raw }
+    let cap = PROBE_TAB_MIN_CAP
+    let log2: u64 = 10u64
+    while cap < need {
+        if cap >= PROBE_TAB_MAX_CAP {
+            return .None
+        }
+        cap = cap << 1u32
+        log2 += 1u64
+    }
+    if cap > PROBE_TAB_MAX_CAP {
+        return .None
+    }
+    .Some((cap, 64u64 - log2))
+}
+
+/// Compute the initial Fibonacci-hashed slot index for `guest_rip`, matching the
+/// ARM64 inline probe formula `(guest_rip * PROBE_TAB_FIB_MULT) >> shift`.
+@overflow(wrap)
+pub fn probe_tab_hash(guest_rip: u64, shift: u64, mask: u64) -> u64 {
+    if shift >= 64u64 {
+        return 0u64
+    }
+    (std.u64.wrapping_mul(guest_rip, PROBE_TAB_FIB_MULT) >> shift.to_u32()) & mask
+}
+
+/// Return the byte offset of the packed metadata word array for slot capacity `cap`.
+pub fn probe_tab_meta_offset(cap: u64) -> u64 {
+    PROBE_TAB_ENTRIES_OFF + cap * PROBE_TAB_ENTRY_BYTES
+}
+
+priv fn probe_tab_pack(ent: AotBlockEntry) -> (u64, u64) {
+    let flags: u64 = (if ent.static_host_call { PROBE_META_FLAG_STATIC_HOST } else { 0u64 })
+        | (if ent.unguarded_ind_call { PROBE_META_FLAG_UNGUARDED_IC } else { 0u64 })
+    let unsafe_direct = ent.static_host_call || ent.unguarded_ind_call
+    let chain_ok = ent.chain_addr >= ent.host_addr
+        && (ent.chain_addr - ent.host_addr) <= PROBE_META_CHAIN_MASK
+    let insn_ok = ent.insn_count.to_u64() <= PROBE_META_INSN_MASK
+    let bytes_ok = ent.guest_bytes.to_u64() <= PROBE_META_BYTES_MASK
+    if unsafe_direct || !chain_ok || !insn_ok || !bytes_ok || ent.host_addr == 0u64 {
+        return (0u64, flags | PROBE_META_FLAG_FALLBACK)
+    }
+    let chain_delta = ent.chain_addr - ent.host_addr
+    let meta = (ent.insn_count.to_u64() << PROBE_META_INSN_SHIFT)
+        | (ent.guest_bytes.to_u64() << PROBE_META_BYTES_SHIFT)
+        | (chain_delta << PROBE_META_CHAIN_SHIFT)
+        | flags
+    (ent.host_addr, meta)
+}
+
+priv fn probe_tab_free_raw(va: u64, byte_len: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 && byte_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(va, byte_len)).is_ok()
+    }
+}
+
+/// Build a fresh, private, zero-initialized `PROT_RW` `ProbeTab` snapshot from
+/// `entries` tagged with generation `gen`. Returns `.None` if `entries` is empty,
+/// exceeds `PROBE_TAB_MAX_CAP` at 60% load, or `vm_alloc` fails.
+priv fn probe_tab_build(
+    entries: Map<u64, AotBlockEntry>,
+    gen: u64,
+) -> Option<ProbeTabBuf> needs { port_guest_mem.GuestMemSys } {
+    let keys = entries.keys_view()
+    let vals = entries.values_view()
+    let n = keys.len()
+    if n == 0u64 || vals.len() != n {
+        return .None
+    }
+    let .Some((cap, shift)) = probe_tab_capacity_for(n) else {
+        return .None
+    }
+    let mask = cap - 1u64
+    let entries_bytes = cap * PROBE_TAB_ENTRY_BYTES
+    let meta_bytes = cap * PROBE_TAB_META_BYTES
+    let raw_bytes = PROBE_TAB_HEADER_BYTES + entries_bytes + meta_bytes
+    let .Some(byte_len) = probe_round_up_page(raw_bytes, port_guest_mem.page_size()) else {
+        return .None
+    }
+    let .Ok(va) = try port_guest_mem.vm_alloc(0u64, byte_len, port_guest_mem.PROT_RW, false) else {
+        return .None
+    }
+    // `vm_alloc` maps anonymous memory (`MAP_PRIVATE | MAP_ANON`), which the OS
+    // delivers zero-filled and page-aligned; untouched slots stay `(0, 0)`.
+    let entries_base = va + PROBE_TAB_ENTRIES_OFF
+    let meta_base = entries_base + entries_bytes
+    let written: u64 = 0u64
+    let max_dist: u64 = 0u64
+    for i in 0u64..n {
+        let rip = keys[i]
+        if rip == 0u64 {
+            continue
+        }
+        let (host_code, meta) = probe_tab_pack(vals[i])
+        let idx = probe_tab_hash(rip, shift, mask)
+        let dist: u64 = 0u64
+        loop {
+            if dist >= cap {
+                probe_tab_free_raw(va, byte_len)
+                return .None
+            }
+            let slot = entries_base + idx * PROBE_TAB_ENTRY_BYTES
+            let cur = port_guest_mem.GuestMemSys.rd_u64(slot)
+            if cur == 0u64 {
+                port_guest_mem.GuestMemSys.wr_u64(slot + 8u64, host_code)
+                port_guest_mem.GuestMemSys.wr_u64(meta_base + idx * PROBE_TAB_META_BYTES, meta)
+                port_guest_mem.GuestMemSys.wr_u64(slot, rip)
+                written += 1u64
+                if dist > max_dist {
+                    max_dist = dist
+                }
+                break
+            }
+            if cur == rip {
+                port_guest_mem.GuestMemSys.wr_u64(slot + 8u64, host_code)
+                port_guest_mem.GuestMemSys.wr_u64(meta_base + idx * PROBE_TAB_META_BYTES, meta)
+                break
+            }
+            idx = (idx + 1u64) & mask
+            dist += 1u64
+        }
+    }
+    if written == 0u64 {
+        probe_tab_free_raw(va, byte_len)
+        return .None
+    }
+    port_guest_mem.GuestMemSys.wr_u64(va + PROBE_TAB_OFF_SHIFT, shift)
+    port_guest_mem.GuestMemSys.wr_u64(va + PROBE_TAB_OFF_MASK, mask)
+    port_guest_mem.GuestMemSys.wr_u64(va + PROBE_TAB_OFF_COUNT, written)
+    port_guest_mem.GuestMemSys.wr_u64(va + PROBE_TAB_OFF_GEN, gen)
+    .Some(ProbeTabBuf {
+        va
+        byte_len
+        cap
+        max_probe_dist: max_dist
+    })
+}
+
+/// Probe an immutable published `ProbeTab` mapped at `base` (must stay pinned for
+/// the duration of the call). Uses unaligned `GuestMemSys.rd_u64` reads only.
+@overflow(wrap)
+priv fn probe_tab_lookup_raw(
+    base: u64,
+    rip: u64,
+) -> ProbeLookup needs { port_guest_mem.GuestMemSys } {
+    if base == 0u64 || rip == 0u64 {
+        return .Miss
+    }
+    let shift = port_guest_mem.GuestMemSys.rd_u64(base + PROBE_TAB_OFF_SHIFT)
+    let mask = port_guest_mem.GuestMemSys.rd_u64(base + PROBE_TAB_OFF_MASK)
+    let cap = std.u64.wrapping_add(mask, 1u64)
+    if shift >= 64u64 || cap == 0u64 || (cap & mask) != 0u64 || cap > PROBE_TAB_MAX_CAP {
+        return .Fallback
+    }
+    let entries_base = base + PROBE_TAB_ENTRIES_OFF
+    let meta_base = entries_base + cap * PROBE_TAB_ENTRY_BYTES
+    let idx = probe_tab_hash(rip, shift, mask)
+    let steps: u64 = 0u64
+    while steps < cap {
+        let slot = entries_base + idx * PROBE_TAB_ENTRY_BYTES
+        let k = port_guest_mem.GuestMemSys.rd_u64(slot)
+        if k == 0u64 {
+            return .Miss
+        }
+        if k == rip {
+            let host_code = port_guest_mem.GuestMemSys.rd_u64(slot + 8u64)
+            let meta = port_guest_mem.GuestMemSys.rd_u64(meta_base + idx * PROBE_TAB_META_BYTES)
+            if host_code == 0u64 || (meta & PROBE_META_FLAG_FALLBACK) != 0u64 {
+                return .Fallback
+            }
+            let insn_count = ((meta >> PROBE_META_INSN_SHIFT) & PROBE_META_INSN_MASK).to_u32()
+            let guest_bytes = ((meta >> PROBE_META_BYTES_SHIFT) & PROBE_META_BYTES_MASK).to_u32()
+            let chain_delta = (meta >> PROBE_META_CHAIN_SHIFT) & PROBE_META_CHAIN_MASK
+            return .Hit(AotBlockEntry {
+                host_addr: host_code
+                chain_addr: std.u64.wrapping_add(host_code, chain_delta)
+                insn_count
+                guest_bytes
+                static_host_call: (meta & PROBE_META_FLAG_STATIC_HOST) != 0u64
+                unguarded_ind_call: (meta & PROBE_META_FLAG_UNGUARDED_IC) != 0u64
+            })
+        }
+        idx = (idx + 1u64) & mask
+        steps += 1u64
+    }
+    .Fallback
+}

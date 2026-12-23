@@ -2392,3 +2392,317 @@ test "fpcr cache skips redundant writes and supports has_afp and exec config" {
         }
     }
 }
+
+priv fn sim_arm64_probe(
+    base: u64,
+    guest_rip: u64,
+) -> (bool, u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let shift = port_guest_mem.rd_u64(base + PROBE_TAB_OFF_SHIFT)?
+    let mask = port_guest_mem.rd_u64(base + PROBE_TAB_OFF_MASK)?
+    let cap = mask + 1u64
+    let entries_base = base + PROBE_TAB_ENTRIES_OFF
+    let meta_base = entries_base + cap * PROBE_TAB_ENTRY_BYTES
+    let idx = probe_tab_hash(guest_rip, shift, mask)
+    for _ in 0u64..cap {
+        let slot = entries_base + idx * PROBE_TAB_ENTRY_BYTES
+        let k = port_guest_mem.rd_u64(slot)?
+        if k == 0u64 {
+            return (false, 0u64, 0u64)
+        }
+        if k == guest_rip {
+            let code = port_guest_mem.rd_u64(slot + 8u64)?
+            let meta = port_guest_mem.rd_u64(meta_base + idx * PROBE_TAB_META_BYTES)?
+            return (true, code, meta)
+        }
+        idx = (idx + 1u64) & mask
+    }
+    (false, 0u64, 0u64)
+}
+
+test "probe_tab capacity math raw ABI header 1200 entries lock-free and fallbacks" {
+    provide { port_guest_mem.GuestMemSys } {
+        // Capacity boundaries (load factor <= 60%, power of two in [1024, 16_777_216]).
+        assert probe_tab_capacity_for(0u64).is_none()
+        assert probe_tab_capacity_for(1u64) == .Some((1024u64, 54u64))
+        assert probe_tab_capacity_for(614u64) == .Some((1024u64, 54u64))
+        assert probe_tab_capacity_for(615u64) == .Some((2048u64, 53u64))
+        assert probe_tab_capacity_for(1000u64) == .Some((2048u64, 53u64))
+        assert probe_tab_capacity_for(10_066_329u64) == .Some((16_777_216u64, 40u64))
+        assert probe_tab_capacity_for(10_066_330u64).is_none()
+        assert probe_tab_capacity_for(PROBE_TAB_MAX_CAP).is_none()
+        assert probe_tab_meta_offset(2048u64) == 0x20u64 + 2048u64 * 16u64
+
+        let tbl = AotCodeTable.new()
+        defer tbl.release()
+        assert tbl.probe_tab_ptr() == 0u64
+        assert tbl.lookup(0u64).is_none()
+        assert tbl.lookup(0x14000_1000u64).is_none()
+        assert tbl.probe_tab_max_dist() == 0u64
+
+        let items: Vec<(u64, AotBlockEntry)> = []
+        // Invalid rows that must be rejected/ignored.
+        items.push((0u64, AotBlockEntry { host_addr: 0x2000_0000u64, chain_addr: 0x2000_0010u64, insn_count: 1u32 }))
+        items.push((0x14000_0001u64, AotBlockEntry { host_addr: 0u64, chain_addr: 0u64, insn_count: 1u32 }))
+        items.push((0x14000_0002u64, AotBlockEntry { host_addr: 0x2000_0002u64, chain_addr: 0x2000_0012u64, insn_count: 1u32 }))
+        items.push((0x14000_0003u64, AotBlockEntry { host_addr: 0x2000_0004u64, chain_addr: 0x2000_0014u64, insn_count: 0u32 }))
+
+        // 1,200 direct-safe entries exercising chain deltas 16, 0, and 32.
+        let n_safe: u64 = 1200u64
+        for i in 0u64..n_safe {
+            let rip = 0x1_4000_1000u64 + i * 0x10u64
+            let host = 0x3_0000_0000u64 + i * 0x40u64
+            let delta: u64 = match i % 3u64 {
+                0u64 => 16u64
+                1u64 => 0u64
+                _ => 32u64
+            }
+            items.push((rip, AotBlockEntry {
+                host_addr: host
+                chain_addr: host + delta
+                insn_count: (1u64 + (i % 64u64)).to_u32()
+                guest_bytes: (1u64 + (i % 512u64)).to_u32()
+            }))
+        }
+        // Duplicate of entry 0 (must be ignored).
+        items.push((0x1_4000_1000u64, AotBlockEntry { host_addr: 0x9_0000_0000u64, chain_addr: 0x9_0000_0010u64, insn_count: 9u32 }))
+
+        // 7 fallback entries: static_host_call, unguarded_ind_call, chain_delta overflow,
+        // chain_addr < host_addr, chain_addr == 0, insn_count > u16::MAX, guest_bytes > u16::MAX.
+        let rip_sh: u64 = 0x1_5000_0010u64
+        let ent_sh = AotBlockEntry { host_addr: 0x4_0000_0010u64, chain_addr: 0x4_0000_0020u64, insn_count: 4u32, guest_bytes: 12u32, static_host_call: true }
+        let rip_ui: u64 = 0x1_5000_0020u64
+        let ent_ui = AotBlockEntry { host_addr: 0x4_0000_0040u64, chain_addr: 0x4_0000_0050u64, insn_count: 5u32, guest_bytes: 18u32, unguarded_ind_call: true }
+        let rip_co: u64 = 0x1_5000_0030u64
+        let ent_co = AotBlockEntry { host_addr: 0x4_0000_0080u64, chain_addr: 0x4_0002_0080u64, insn_count: 3u32, guest_bytes: 9u32 }
+        let rip_cl: u64 = 0x1_5000_0040u64
+        let ent_cl = AotBlockEntry { host_addr: 0x4_0000_0100u64, chain_addr: 0x4_0000_00F0u64, insn_count: 2u32, guest_bytes: 7u32 }
+        let rip_cz: u64 = 0x1_5000_0050u64
+        let ent_cz = AotBlockEntry { host_addr: 0x4_0000_0140u64, chain_addr: 0u64, insn_count: 2u32, guest_bytes: 6u32 }
+        let rip_io: u64 = 0x1_5000_0060u64
+        let ent_io = AotBlockEntry { host_addr: 0x4_0000_0180u64, chain_addr: 0x4_0000_0190u64, insn_count: 70_000u32, guest_bytes: 16u32 }
+        let rip_bo: u64 = 0x1_5000_0070u64
+        let ent_bo = AotBlockEntry { host_addr: 0x4_0000_01C0u64, chain_addr: 0x4_0000_01D0u64, insn_count: 6u32, guest_bytes: 80_000u32 }
+        items.push((rip_sh, ent_sh))
+        items.push((rip_ui, ent_ui))
+        items.push((rip_co, ent_co))
+        items.push((rip_cl, ent_cl))
+        items.push((rip_cz, ent_cz))
+        items.push((rip_io, ent_io))
+        items.push((rip_bo, ent_bo))
+
+        let total = n_safe + 7u64
+        assert tbl.insert_batch(items.view_of()) == total
+        assert tbl.len() == total
+        let (pubs, freed, cap) = aot_table_stats_for_test(tbl)
+        assert pubs == 1u64 && freed == 0u64 && cap == 2048u64
+
+        // Exact raw header layout via `port_guest_mem.rd_u64`.
+        let base = tbl.probe_tab_ptr()
+        assert base != 0u64 && (base & 15u64) == 0u64
+        assert port_guest_mem.rd_u64(base + 0x00u64)? == 53u64
+        assert port_guest_mem.rd_u64(base + 0x08u64)? == 2047u64
+        assert port_guest_mem.rd_u64(base + 0x10u64)? == total
+        assert port_guest_mem.rd_u64(base + 0x18u64)? == tbl.generation()
+        assert total * 5u64 <= cap * 3u64
+        assert tbl.probe_tab_max_dist() >= 1u64 && tbl.probe_tab_max_dist() < cap
+
+        // Every direct-safe entry matches raw ARM64 probe, raw lock-free lookup, and `AotCodeTable.lookup`.
+        for i in 0u64..n_safe {
+            let rip = 0x1_4000_1000u64 + i * 0x10u64
+            let host = 0x3_0000_0000u64 + i * 0x40u64
+            let delta: u64 = match i % 3u64 {
+                0u64 => 16u64
+                1u64 => 0u64
+                _ => 32u64
+            }
+            let want = AotBlockEntry {
+                host_addr: host
+                chain_addr: host + delta
+                insn_count: (1u64 + (i % 64u64)).to_u32()
+                guest_bytes: (1u64 + (i % 512u64)).to_u32()
+            }
+            let (found_raw, raw_code, raw_meta) = sim_arm64_probe(base, rip)?
+            assert found_raw && raw_code == host
+            assert (raw_meta & PROBE_META_FLAG_FALLBACK) == 0u64
+            assert probe_tab_lookup_raw(base, rip) is .Hit(got_raw) && got_raw == want
+            assert tbl.lookup(rip) == .Some(want)
+        }
+
+        // Prove zero mutex acquisition on both hit and miss paths by holding `tbl.inner`.
+        assert aot_table_lookup_while_locked_for_test(tbl, 0x1_4000_1000u64) == .Some(AotBlockEntry {
+            host_addr: 0x3_0000_0000u64
+            chain_addr: 0x3_0000_0010u64
+            insn_count: 1u32
+            guest_bytes: 1u32
+        })
+        assert aot_table_lookup_while_locked_for_test(tbl, 0x1_4000_1008u64).is_none()
+        assert aot_table_lookup_while_locked_for_test(tbl, 0u64).is_none()
+
+        // Rejected RIP `0` and absent keys miss cleanly.
+        assert tbl.lookup(0u64).is_none()
+        assert probe_tab_lookup_raw(base, 0u64) is .Miss
+        assert probe_tab_lookup_raw(base, 0x1_9999_0000u64) is .Miss
+        assert !(sim_arm64_probe(base, 0x1_9999_0000u64)?).0
+
+        // Fallback entries expose `host_code == 0` to ARM64 `AOT_PROBE` (safe `cbz` miss)
+        // and resolve to exact `AotBlockEntry` via `AotCodeTable.lookup`.
+        let fb_cases = [
+            (rip_sh, ent_sh, PROBE_META_FLAG_STATIC_HOST),
+            (rip_ui, ent_ui, PROBE_META_FLAG_UNGUARDED_IC),
+            (rip_co, ent_co, 0u64),
+            (rip_cl, ent_cl, 0u64),
+            (rip_cz, ent_cz, 0u64),
+            (rip_io, ent_io, 0u64),
+            (rip_bo, ent_bo, 0u64),
+        ]
+        for fc in fb_cases {
+            let (found_fb, code_fb, meta_fb) = sim_arm64_probe(base, fc.0)?
+            assert found_fb && code_fb == 0u64
+            assert (meta_fb & PROBE_META_FLAG_FALLBACK) != 0u64
+            assert (meta_fb & fc.2) == fc.2
+            assert probe_tab_lookup_raw(base, fc.0) is .Fallback
+            assert tbl.lookup(fc.0) == .Some(fc.1)
+        }
+        assert aot_table_reader_count_for_test(tbl) == 0u64
+    }
+}
+
+test "probe_tab invalidate retirement atomic slot and defer_publish" {
+    provide { port_guest_mem.GuestMemSys } {
+        {
+            let tbl = AotCodeTable.new()
+            defer tbl.release()
+            let .Some(cell) = tbl.probe_tab_atomic_slot() else {
+                assert false
+                return
+            }
+            {
+                let clone = tbl.share()
+                defer clone.release()
+                assert (cell & 7u64) == 0u64
+                assert tbl.probe_tab_atomic_slot() == .Some(cell)
+                assert port_guest_mem.atomic_load_u64(cell, .Acquire)? == 0u64
+
+                // Deferred publish batches 5 `insert_batch` calls into 1 `ProbeTab` build.
+                tbl.set_defer_publish(true)
+                for b in 0u64..5u64 {
+                    let batch: Vec<(u64, AotBlockEntry)> = []
+                    for j in 0u64..10u64 {
+                        let idx = b * 10u64 + j
+                        let rip = 0x1_6000_0000u64 + idx * 0x20u64
+                        let host = 0x5_0000_0000u64 + idx * 0x40u64
+                        batch.push((rip, AotBlockEntry { host_addr: host, chain_addr: host + 16u64, insn_count: 2u32, guest_bytes: 8u32 }))
+                    }
+                    assert tbl.insert_batch(batch.view_of()) == 10u64
+                    assert tbl.probe_tab_ptr() == 0u64
+                    assert port_guest_mem.atomic_load_u64(cell, .Acquire)? == 0u64
+                }
+                assert tbl.len() == 50u64
+                assert aot_table_stats_for_test(tbl).0 == 0u64
+                // Fallback lookup still sees deferred entries before `publish()`.
+                assert tbl.lookup(0x1_6000_0000u64) is .Some(e0) && e0.host_addr == 0x5_0000_0000u64
+
+                tbl.publish()
+                let p1 = tbl.probe_tab_ptr()
+                assert p1 != 0u64
+                assert port_guest_mem.atomic_load_u64(cell, .Acquire)? == p1
+                assert port_guest_mem.rd_u64(p1 + PROBE_TAB_OFF_COUNT)? == 50u64
+                assert aot_table_stats_for_test(tbl).0 == 1u64
+                // Idempotent second `publish()` and turning defer off while clean.
+                tbl.publish()
+                tbl.set_defer_publish(false)
+                assert aot_table_stats_for_test(tbl).0 == 1u64
+
+                // Deferred update after an active publish unpublishes stale tab and publishes once on `set_defer_publish(false)`.
+                tbl.set_defer_publish(true)
+                assert tbl.insert_batch([(0x1_6000_2000u64, AotBlockEntry { host_addr: 0x5_0001_0000u64, chain_addr: 0x5_0001_0010u64, insn_count: 3u32, guest_bytes: 10u32 })]) == 1u64
+                assert tbl.probe_tab_ptr() == 0u64
+                assert port_guest_mem.atomic_load_u64(cell, .Acquire)? == 0u64
+                assert tbl.lookup(0x1_6000_2000u64).is_some()
+                tbl.set_defer_publish(false)
+                let p2 = tbl.probe_tab_ptr()
+                assert p2 != 0u64 && port_guest_mem.atomic_load_u64(cell, .Acquire)? == p2
+                assert port_guest_mem.rd_u64(p2 + PROBE_TAB_OFF_COUNT)? == 51u64
+                assert aot_table_stats_for_test(tbl).0 == 2u64
+                // `p1` was freed immediately because `readers == 0`.
+                assert tbl.retired_count() == 0u64
+                assert aot_table_stats_for_test(tbl).1 == 1u64
+
+                // Pin a reader on `p2`, then run two `invalidate_range` calls.
+                let g_p2 = port_guest_mem.rd_u64(p2 + PROBE_TAB_OFF_GEN)?
+                clone.reader_enter()
+                assert tbl.invalidate_range(0x1_6000_0000u64, 0x100u64) == 8u64
+                let p3 = tbl.probe_tab_ptr()
+                assert p3 != 0u64 && p3 != p2
+                assert port_guest_mem.atomic_load_u64(cell, .Acquire)? == p3
+                assert port_guest_mem.rd_u64(p3 + PROBE_TAB_OFF_COUNT)? == 43u64
+                assert port_guest_mem.rd_u64(p3 + PROBE_TAB_OFF_GEN)? != g_p2
+                assert tbl.retired_count() == 1u64
+                assert tbl.reclaim_retired() == 0u64
+                // Pinned `p2` remains valid and still contains the invalidated entry.
+                assert port_guest_mem.rd_u64(p2 + PROBE_TAB_OFF_GEN)? == g_p2
+                assert probe_tab_lookup_raw(p2, 0x1_6000_0000u64) is .Hit(_)
+                // Current table removed the first 8 entries and preserved the rest.
+                assert tbl.lookup(0x1_6000_0000u64).is_none()
+                assert tbl.lookup(0x1_6000_0100u64).is_some()
+                assert tbl.lookup(0x1_6000_2000u64).is_some()
+
+                assert tbl.invalidate_range(0x1_6000_2000u64, 10u64) == 1u64
+                assert tbl.retired_count() == 2u64
+                assert tbl.reclaim_retired() == 0u64
+
+                clone.reader_exit()
+                clone.reader_exit()
+                assert aot_table_reader_count_for_test(tbl) == 0u64
+                assert tbl.reclaim_retired() == 2u64
+                assert tbl.retired_count() == 0u64
+                assert aot_table_stats_for_test(tbl).1 == 3u64
+
+                // `clear()` unpublishes immediately even when `defer_publish` is enabled.
+                tbl.set_defer_publish(true)
+                tbl.clear()
+                assert tbl.len() == 0u64
+                assert tbl.probe_tab_ptr() == 0u64
+                assert port_guest_mem.atomic_load_u64(cell, .Acquire)? == 0u64
+                assert tbl.probe_tab_atomic_slot() == .Some(cell)
+                assert aot_table_stats_for_test(tbl).1 == 4u64
+                tbl.publish()
+                assert tbl.probe_tab_ptr() == 0u64
+
+                // Re-insert, pin a retired buffer, then let `clone` drop while 1 retired buffer stays queued.
+                tbl.set_defer_publish(false)
+                assert tbl.insert_batch([(0x1_7000_0000u64, AotBlockEntry { host_addr: 0x6_0000_0000u64, chain_addr: 0x6_0000_0010u64, insn_count: 1u32, guest_bytes: 4u32 })]) == 1u64
+                tbl.reader_enter()
+                assert tbl.invalidate_range(0u64, 0u64) == 1u64
+                assert tbl.probe_tab_ptr() == 0u64
+                assert port_guest_mem.atomic_load_u64(cell, .Acquire)? == 0u64
+                assert tbl.retired_count() == 1u64
+                tbl.reader_exit()
+            }
+            // Dropping `clone` did not reclaim `tbl`; the final `defer tbl.release()` frees the retired buffer and `cell`.
+            assert tbl.retired_count() == 1u64
+            assert port_guest_mem.atomic_load_u64(cell, .Acquire)? == 0u64
+        }
+
+        // `probe_tab_atomic_slot()` requested *after* insertion is initialized to current `probe_tab_ptr()`,
+        // and `dispose_probe_tab()` unmaps active + `ptr_cell` cleanly before pure `destroy()`.
+        let tbl2 = AotCodeTable.new()
+        assert tbl2.insert_batch([(0x1_8000_0000u64, AotBlockEntry { host_addr: 0x7_0000_0000u64, chain_addr: 0x7_0000_0010u64, insn_count: 2u32, guest_bytes: 6u32 })]) == 1u64
+        let p_after = tbl2.probe_tab_ptr()
+        assert p_after != 0u64
+        let cell2_opt = tbl2.probe_tab_atomic_slot()
+        assert cell2_opt.is_some()
+        if cell2_opt is .Some(cell2) {
+            assert port_guest_mem.GuestMemSys.atomic_load_u64(cell2, port_guest_mem.Ordering.Acquire.to_u32()) == p_after
+            // While a reader is pinned, `dispose_probe_tab()` unpublishes to `0` but defers unmapping.
+            tbl2.reader_enter()
+            assert !tbl2.dispose_probe_tab()
+            assert port_guest_mem.GuestMemSys.atomic_load_u64(cell2, port_guest_mem.Ordering.Acquire.to_u32()) == 0u64
+            tbl2.reader_exit()
+        }
+        assert tbl2.dispose_probe_tab()
+        assert tbl2.probe_tab_ptr() == 0u64
+        assert tbl2.retired_count() == 0u64
+        tbl2.destroy()
+    }
+}

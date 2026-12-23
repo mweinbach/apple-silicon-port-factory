@@ -125,7 +125,7 @@ priv const HOT_COUNTER_MASK: u64 = 65535u64
 priv const HOT_COUNTER_SHIFT: u32 = 48u32
 priv const FAST_MAP_SLOTS: u64 = 65536u64
 priv const FAST_MAP_SHIFT: u32 = 48u32
-priv const FAST_MAP_MUL: u64 = 0x9E37_79B9_7F4A_7C15u64
+priv const FAST_MAP_MUL: u64 = PROBE_TAB_FIB_MULT
 priv const FAST_FLAG_BAILOUT: u8 = 1u8
 priv const FAST_FLAG_EXT: u8 = 2u8
 priv const FAST_FLAG_STATIC_HOST: u8 = 4u8
@@ -152,6 +152,14 @@ pub struct AotBlockEntry {
 priv struct AotTableInner {
     entries: Map<u64, AotBlockEntry>
     gen: u64
+    active_tab: ProbeTabBuf
+    retired: Vec<(u64, u64)>
+    ptr_cell_va: u64
+    ptr_cell_len: u64
+    defer_publish: bool
+    probe_dirty: bool
+    publish_count: u64
+    freed_count: u64
 }
 
 /// Thread-safe shared lookup table of precompiled AOT blocks (`guest_rip -> entry`)
@@ -159,6 +167,10 @@ priv struct AotTableInner {
 /// been compiled with the same `JitOptions` (`hw_fpcr`, `gs_teb`, `tso`, `max_insns`)
 /// as the consuming `JitExecState`.
 ///
+/// Steady-state lookups query an immutable, lock-free, `PROT_RW` flat `ProbeTab`
+/// (see `probe_tab.blood`) without acquiring the backing map mutex; mutations
+/// (`insert_batch`, `invalidate_range`, `clear`) rebuild and atomically publish a
+/// fresh snapshot under the mutex, retiring old buffers safely once `readers == 0`.
 /// `gen` and `count` are mirrored in lock-free atomics so `run_burst_locked` checks
 /// invalidation generations without acquiring the backing map mutex.
 /// Call `destroy(move table)` when done; call `clear()` before unmapping any backing
@@ -167,6 +179,9 @@ pub linear struct AotCodeTable {
     priv inner: std.sync.Shared<std.sync.Mutex<AotTableInner>>
     priv gen: std.sync.Shared<std.sync.Atomic<u64>>
     priv count: std.sync.Shared<std.sync.Atomic<u64>>
+    priv probe_ptr: std.sync.Shared<std.sync.Atomic<u64>>
+    priv ptr_cell: std.sync.Shared<std.sync.Atomic<u64>>
+    priv readers: std.sync.Shared<std.sync.Atomic<u64>>
 }
 
 priv fn aot_bump_gen_locked(mut st: AotTableInner) -> u64 {
@@ -182,6 +197,98 @@ priv fn aot_publish_meta(table: AotCodeTable, count_val: u64, gen_val: u64) {
     // before `count` Acquire observe the updated entry count for that generation.
     std.sync.Shared.with(table.count) { c => c.store(count_val, .Release) }
     std.sync.Shared.with(table.gen) { g => g.store(gen_val, .Release) }
+}
+
+priv fn aot_reclaim_retired_locked(
+    mut st: AotTableInner,
+    readers: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.retired.is_empty() {
+        return 0u64
+    }
+    let active_readers = std.sync.Shared.with(readers) { r => r.load(.SeqCst) }
+    if active_readers != 0u64 {
+        return 0u64
+    }
+    let freed: u64 = 0u64
+    for pair in st.retired {
+        probe_tab_free_raw(pair.0, pair.1)
+        freed += 1u64
+    }
+    st.retired.clear()
+    st.freed_count += freed
+    freed
+}
+
+priv fn aot_install_probe_locked(
+    table: AotCodeTable,
+    mut st: AotTableInner,
+    next: ProbeTabBuf,
+) needs { port_guest_mem.GuestMemSys } {
+    let old = st.active_tab
+    if st.ptr_cell_va != 0u64 {
+        port_guest_mem.GuestMemSys.atomic_store_u64(
+            st.ptr_cell_va,
+            next.va,
+            port_guest_mem.Ordering.SeqCst.to_u32(),
+        )
+    }
+    std.sync.Shared.with(table.probe_ptr) { p => p.store(next.va, .SeqCst) }
+    st.active_tab = next
+    if next.va != 0u64 {
+        st.publish_count += 1u64
+    }
+    if old.va != 0u64 {
+        st.retired.push((old.va, old.byte_len))
+    }
+    let _ = aot_reclaim_retired_locked(mut st, table.readers)
+}
+
+priv fn aot_publish_probe_locked(
+    table: AotCodeTable,
+    mut st: AotTableInner,
+) needs { port_guest_mem.GuestMemSys } {
+    if st.entries.is_empty() {
+        if st.active_tab.va != 0u64 || !st.retired.is_empty() {
+            aot_install_probe_locked(table, mut st, empty_probe_tab_buf())
+        }
+        st.probe_dirty = false
+        return
+    }
+    let next = match probe_tab_build(st.entries, st.gen) {
+        .Some(buf) => buf
+        .None => empty_probe_tab_buf()
+    }
+    aot_install_probe_locked(table, mut st, next)
+    st.probe_dirty = false
+}
+
+priv fn aot_unpublish_probe_locked(
+    table: AotCodeTable,
+    mut st: AotTableInner,
+) needs { port_guest_mem.GuestMemSys } {
+    if st.active_tab.va != 0u64 {
+        aot_install_probe_locked(table, mut st, empty_probe_tab_buf())
+    }
+    st.probe_dirty = !st.entries.is_empty()
+}
+
+priv fn free_aot_table_inner(move st: AotTableInner) needs { port_guest_mem.GuestMemSys } {
+    if st.active_tab.va == 0u64 && st.retired.is_empty() && st.ptr_cell_va == 0u64 {
+        return
+    }
+    if st.ptr_cell_va != 0u64 {
+        port_guest_mem.GuestMemSys.atomic_store_u64(
+            st.ptr_cell_va,
+            0u64,
+            port_guest_mem.Ordering.SeqCst.to_u32(),
+        )
+    }
+    probe_tab_free_raw(st.active_tab.va, st.active_tab.byte_len)
+    for pair in st.retired {
+        probe_tab_free_raw(pair.0, pair.1)
+    }
+    probe_tab_free_raw(st.ptr_cell_va, st.ptr_cell_len)
 }
 
 priv fn aot_ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
@@ -212,9 +319,20 @@ pub fn AotCodeTable.new() -> AotCodeTable {
         inner: std.sync.Shared.new_mutex(AotTableInner {
             entries: Map.new()
             gen: 0u64
+            active_tab: empty_probe_tab_buf()
+            retired: []
+            ptr_cell_va: 0u64
+            ptr_cell_len: 0u64
+            defer_publish: false
+            probe_dirty: false
+            publish_count: 0u64
+            freed_count: 0u64
         })
         gen: std.sync.Shared.new_atomic(0u64)
         count: std.sync.Shared.new_atomic(0u64)
+        probe_ptr: std.sync.Shared.new_atomic(0u64)
+        ptr_cell: std.sync.Shared.new_atomic(0u64)
+        readers: std.sync.Shared.new_atomic(0u64)
     }
 }
 
@@ -224,13 +342,21 @@ pub fn AotCodeTable.share(table: AotCodeTable) -> AotCodeTable {
         inner: std.sync.Shared.share(table.inner)
         gen: std.sync.Shared.share(table.gen)
         count: std.sync.Shared.share(table.count)
+        probe_ptr: std.sync.Shared.share(table.probe_ptr)
+        ptr_cell: std.sync.Shared.share(table.ptr_cell)
+        readers: std.sync.Shared.share(table.readers)
     }
 }
 
-/// Insert a batch of `(guest_rip, entry)` records (skipping zero `host_addr`,
-/// zero `insn_count`, or already-present `guest_rip`) and bump the table generation
-/// when at least one entry is added. Returns the number of newly inserted blocks.
-pub fn AotCodeTable.insert_batch(table: AotCodeTable, items: [(u64, AotBlockEntry)]) -> u64 {
+/// Insert a batch of `(guest_rip, entry)` records (skipping zero `guest_rip`,
+/// zero/unaligned `host_addr`, zero `insn_count`, or already-present `guest_rip`),
+/// bump the table generation, and publish a fresh `ProbeTab` once at the end of
+/// the batch (unless `set_defer_publish(true)` is active) when at least one entry
+/// is added. Returns the number of newly inserted blocks.
+pub fn AotCodeTable.insert_batch(
+    table: AotCodeTable,
+    items: [(u64, AotBlockEntry)],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
     if items.is_empty() {
         return 0u64
     }
@@ -249,6 +375,11 @@ pub fn AotCodeTable.insert_batch(table: AotCodeTable, items: [(u64, AotBlockEntr
         }
         if added > 0u64 {
             let new_gen = aot_bump_gen_locked(mut st)
+            if st.defer_publish {
+                aot_unpublish_probe_locked(table, mut st)
+            } else {
+                aot_publish_probe_locked(table, mut st)
+            }
             aot_publish_meta(table, st.entries.len(), new_gen)
         }
         added
@@ -273,7 +404,11 @@ pub fn AotCodeTable.len(table: AotCodeTable) -> u64 {
 /// `generation` (so attached threads flush their `fast_map` on their next sync).
 /// Any other call with `len == 0` is a no-op returning `0`.
 /// Returns the number of removed entries.
-pub fn AotCodeTable.invalidate_range(table: AotCodeTable, base: u64, len: u64) -> u64 {
+pub fn AotCodeTable.invalidate_range(
+    table: AotCodeTable,
+    base: u64,
+    len: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
     let full_clear = base == 0u64 && len == 0u64
     if len == 0u64 && !full_clear {
         return 0u64
@@ -288,6 +423,7 @@ pub fn AotCodeTable.invalidate_range(table: AotCodeTable, base: u64, len: u64) -
                 st.entries = Map.new()
             }
             let new_gen = aot_bump_gen_locked(mut st)
+            aot_publish_probe_locked(table, mut st)
             aot_publish_meta(table, 0u64, new_gen)
             return removed
         }
@@ -313,32 +449,260 @@ pub fn AotCodeTable.invalidate_range(table: AotCodeTable, base: u64, len: u64) -
                 let _ = st.entries.remove(rip)
             }
             let new_gen = aot_bump_gen_locked(mut st)
+            if st.defer_publish {
+                aot_unpublish_probe_locked(table, mut st)
+            } else {
+                aot_publish_probe_locked(table, mut st)
+            }
             aot_publish_meta(table, st.entries.len(), new_gen)
         }
         removed
     }
 }
 
-/// Remove all entries and bump the generation (call before unmapping backing arenas).
-pub fn AotCodeTable.clear(table: AotCodeTable) {
+/// Remove all entries, unpublish `ProbeTab` (setting `probe_tab_ptr` and any
+/// `ptr_cell_va` to `0` immediately even when `defer_publish` is active), and bump
+/// the generation (call before unmapping backing arenas).
+pub fn AotCodeTable.clear(table: AotCodeTable) needs { port_guest_mem.GuestMemSys } {
     std.sync.Shared.with_mutex(table.inner) { mut st =>
         if !st.entries.is_empty() {
             st.entries = Map.new()
             let new_gen = aot_bump_gen_locked(mut st)
+            aot_publish_probe_locked(table, mut st)
             aot_publish_meta(table, 0u64, new_gen)
+        } else if st.active_tab.va != 0u64 || !st.retired.is_empty() {
+            aot_publish_probe_locked(table, mut st)
         }
     }
 }
 
-/// Release this handle to the shared `AotCodeTable`.
+/// Unpublish the active `ProbeTab`, free all active and retired `ProbeTab`
+/// buffers, and (when `readers == 0`) also unmap the lazily allocated `ptr_cell`
+/// slot. Call once all guest readers/stubs have stopped referencing `ptr_cell`
+/// and before dropping the final handle via `destroy(move table)` in a context
+/// without `GuestMemSys`. Returns `true` iff no `vm_alloc` buffer remains live
+/// or deferred.
+pub fn AotCodeTable.dispose_probe_tab(table: AotCodeTable) -> bool needs { port_guest_mem.GuestMemSys } {
+    std.sync.Shared.with_mutex(table.inner) { mut st =>
+        if !st.entries.is_empty() {
+            st.entries = Map.new()
+            let new_gen = aot_bump_gen_locked(mut st)
+            aot_publish_probe_locked(table, mut st)
+            aot_publish_meta(table, 0u64, new_gen)
+        } else if st.active_tab.va != 0u64 || !st.retired.is_empty() {
+            aot_publish_probe_locked(table, mut st)
+        }
+        let active_readers = std.sync.Shared.with(table.readers) { r => r.load(.SeqCst) }
+        if active_readers == 0u64 && st.ptr_cell_va != 0u64 {
+            std.sync.Shared.with(table.ptr_cell) { c => c.store(0u64, .SeqCst) }
+            port_guest_mem.GuestMemSys.atomic_store_u64(
+                st.ptr_cell_va,
+                0u64,
+                port_guest_mem.Ordering.SeqCst.to_u32(),
+            )
+            probe_tab_free_raw(st.ptr_cell_va, st.ptr_cell_len)
+            st.ptr_cell_va = 0u64
+            st.ptr_cell_len = 0u64
+            st.freed_count += 1u64
+        }
+        st.active_tab.va == 0u64 && st.retired.is_empty() && st.ptr_cell_va == 0u64
+    }
+}
+
+/// Enable or disable deferred `ProbeTab` publication for bulk multi-module loads.
+/// While `defer_flag` is `true`, mutations unpublish any stale `ProbeTab`
+/// (retiring it) and leave rebuilding until `publish()` or
+/// `set_defer_publish(false)`. Turning deferral off immediately publishes once if
+/// pending mutations exist.
+pub fn AotCodeTable.set_defer_publish(
+    table: AotCodeTable,
+    defer_flag: bool,
+) needs { port_guest_mem.GuestMemSys } {
+    std.sync.Shared.with_mutex(table.inner) { mut st =>
+        st.defer_publish = defer_flag
+        if !defer_flag && st.probe_dirty {
+            aot_publish_probe_locked(table, mut st)
+        }
+    }
+}
+
+/// Explicitly rebuild and publish a fresh `ProbeTab` snapshot if pending mutations
+/// exist (or if non-empty and currently unpublished, e.g. after a transient OOM).
+/// Idempotent no-op when the published `ProbeTab` is already current.
+pub fn AotCodeTable.publish(table: AotCodeTable) needs { port_guest_mem.GuestMemSys } {
+    std.sync.Shared.with_mutex(table.inner) { mut st =>
+        if st.entries.is_empty() {
+            if st.active_tab.va != 0u64 || !st.retired.is_empty() {
+                aot_publish_probe_locked(table, mut st)
+            }
+            st.probe_dirty = false
+        } else if st.probe_dirty || st.active_tab.va == 0u64 {
+            aot_publish_probe_locked(table, mut st)
+        }
+    }
+}
+
+/// Return the base VA of the currently published `PROT_RW` `ProbeTab` buffer via a
+/// lock-free atomic `Acquire` load (`0` when empty or unpublished).
+pub fn AotCodeTable.probe_tab_ptr(table: AotCodeTable) -> u64 {
+    std.sync.Shared.with(table.probe_ptr) { p => p.load(.Acquire) }
+}
+
+/// Return the stable VA of a 64-bit `PROT_RW` pointer cell (lazily allocated once
+/// per `AotCodeTable`, freed on final `release` or `dispose_probe_tab`) whose
+/// value is atomically updated to the current `ProbeTab` VA on every publish
+/// (and `0` on clear/unpublish). Returns `.None` only if `vm_alloc` fails.
+pub fn AotCodeTable.probe_tab_atomic_slot(
+    table: AotCodeTable,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let existing = std.sync.Shared.with(table.ptr_cell) { c => c.load(.Acquire) }
+    if existing != 0u64 {
+        return .Some(existing)
+    }
+    std.sync.Shared.with_mutex(table.inner) { mut st =>
+        if st.ptr_cell_va != 0u64 {
+            return .Some(st.ptr_cell_va)
+        }
+        let ps = port_guest_mem.page_size()
+        let len = if ps == 0u64 { 4096u64 } else { ps }
+        let .Ok(va) = try port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false) else {
+            return .None
+        }
+        port_guest_mem.GuestMemSys.atomic_store_u64(
+            va,
+            st.active_tab.va,
+            port_guest_mem.Ordering.Release.to_u32(),
+        )
+        st.ptr_cell_va = va
+        st.ptr_cell_len = len
+        std.sync.Shared.with(table.ptr_cell) { c => c.store(va, .Release) }
+        .Some(va)
+    }
+}
+
+/// Return the maximum linear-probe displacement observed while building the
+/// currently published `ProbeTab` (`0` when empty or unpublished).
+pub fn AotCodeTable.probe_tab_max_dist(table: AotCodeTable) -> u64 {
+    std.sync.Shared.with_mutex(table.inner) { mut st =>
+        st.active_tab.max_probe_dist
+    }
+}
+
+/// Free all deferred retired `ProbeTab` buffers via `vm_free` if no reader is
+/// currently pinned (`readers == 0`). Returns the number of buffers freed.
+pub fn AotCodeTable.reclaim_retired(table: AotCodeTable) -> u64 needs { port_guest_mem.GuestMemSys } {
+    std.sync.Shared.with_mutex(table.inner) { mut st =>
+        if st.retired.is_empty() {
+            return 0u64
+        }
+        aot_reclaim_retired_locked(mut st, table.readers)
+    }
+}
+
+/// Return the number of superseded `ProbeTab` buffers currently awaiting
+/// reclamation (deferred while readers were active).
+pub fn AotCodeTable.retired_count(table: AotCodeTable) -> u64 {
+    std.sync.Shared.with_mutex(table.inner) { mut st =>
+        st.retired.len()
+    }
+}
+
+/// Pin a reader against concurrent reclamation of `ProbeTab` buffers loaded after
+/// this call (`SeqCst`). Every call must be paired with `reader_exit`.
+pub fn AotCodeTable.reader_enter(table: AotCodeTable) {
+    std.sync.Shared.with(table.readers) { r =>
+        let _ = r.fetch_add(1u64, .SeqCst)
+    }
+}
+
+/// Release a reader pin acquired with `reader_enter` (`Release`).
+pub fn AotCodeTable.reader_exit(table: AotCodeTable) {
+    std.sync.Shared.with(table.readers) { r =>
+        loop {
+            let cur = r.load(.Acquire)
+            if cur == 0u64 {
+                return
+            }
+            let (_, ok) = r.compare_exchange(cur, cur - 1u64, .Release, .Relaxed)
+            if ok {
+                return
+            }
+        }
+    }
+}
+
+/// Look up `rip` in `table`, querying the immutable lock-free `ProbeTab` first
+/// (zero mutex on normal hits and misses) and falling back to the mutex-guarded
+/// backing map only for `PROBE_META_FLAG_FALLBACK` entries or when unpublished.
+pub fn AotCodeTable.lookup(
+    table: AotCodeTable,
+    rip: u64,
+) -> Option<AotBlockEntry> needs { port_guest_mem.GuestMemSys } {
+    aot_table_lookup(table, rip)
+}
+
+/// Release this handle to the shared `AotCodeTable`, freeing the active `ProbeTab`,
+/// every retired `ProbeTab`, and any allocated `ptr_cell` via `vm_free` once the
+/// last handle drops (race-free via `Shared.release_mutex_with`).
+pub fn AotCodeTable.release(move table: AotCodeTable) needs { port_guest_mem.GuestMemSys } {
+    let AotCodeTable { inner, gen, count, probe_ptr, ptr_cell, readers } = table
+    std.sync.Shared.release_mutex_with(move inner) { move st =>
+        free_aot_table_inner(move st)
+    }
+    std.sync.Shared.release_atomic(move gen)
+    std.sync.Shared.release_atomic(move count)
+    std.sync.Shared.release_atomic(move probe_ptr)
+    std.sync.Shared.release_atomic(move ptr_cell)
+    std.sync.Shared.release_atomic(move readers)
+}
+
+/// Release this handle to the shared `AotCodeTable` without requiring
+/// `GuestMemSys` (for callers whose teardown helper is effect-free, such as
+/// `JitExecState.destroy` or `RunnerHandle.close`). Call `release(move table)`
+/// when `GuestMemSys` is in scope, or call `clear()` (and `dispose_probe_tab()`
+/// if `probe_tab_atomic_slot()` was allocated) before dropping the final handle
+/// here so no `vm_alloc` mapping remains unfreed.
 pub fn AotCodeTable.destroy(move table: AotCodeTable) {
-    let AotCodeTable { inner, gen, count } = table
+    let AotCodeTable { inner, gen, count, probe_ptr, ptr_cell, readers } = table
     std.sync.Shared.release_mutex(move inner)
     std.sync.Shared.release_atomic(move gen)
     std.sync.Shared.release_atomic(move count)
+    std.sync.Shared.release_atomic(move probe_ptr)
+    std.sync.Shared.release_atomic(move ptr_cell)
+    std.sync.Shared.release_atomic(move readers)
 }
 
-priv fn aot_table_lookup(table: AotCodeTable, rip: u64) -> Option<AotBlockEntry> {
+priv fn aot_table_lookup(
+    table: AotCodeTable,
+    rip: u64,
+) -> Option<AotBlockEntry> needs { port_guest_mem.GuestMemSys } {
+    if rip == 0u64 {
+        return .None
+    }
+    // `SeqCst` pin before `SeqCst` load of `probe_ptr` pairs with the writer's
+    // `SeqCst` store of `probe_ptr` before `SeqCst` load of `readers`.
+    std.sync.Shared.with(table.readers) { r =>
+        let _ = r.fetch_add(1u64, .SeqCst)
+    }
+    let base = std.sync.Shared.with(table.probe_ptr) { p => p.load(.SeqCst) }
+    if base != 0u64 {
+        let res = probe_tab_lookup_raw(base, rip)
+        std.sync.Shared.with(table.readers) { r =>
+            let _ = r.fetch_sub(1u64, .Release)
+        }
+        match res {
+            .Hit(ent) => return .Some(ent)
+            .Miss => return .None
+            .Fallback => {}
+        }
+    } else {
+        std.sync.Shared.with(table.readers) { r =>
+            let _ = r.fetch_sub(1u64, .Release)
+        }
+        if table.len() == 0u64 {
+            return .None
+        }
+    }
     std.sync.Shared.with_mutex(table.inner) { mut st =>
         st.entries.lookup(rip)
     }
@@ -754,7 +1118,9 @@ priv fn runner_release_and_destroy(move state: JitExecState) needs { port_guest_
             slot.ic_dirty = false
         }
     }
-    state.destroy()
+    let JitExecState { inner, aot } = state
+    aot.release()
+    std.sync.Shared.release_mutex(move inner)
 }
 
 // ---------------------------------------------------------------------------
@@ -2041,6 +2407,25 @@ priv fn invalidate_state_range(
 }
 
 // Private white-box inspection helpers used solely by `x86_jit_exec_tests.blood`.
+priv fn aot_table_stats_for_test(table: AotCodeTable) -> (u64, u64, u64) {
+    std.sync.Shared.with_mutex(table.inner) { mut st =>
+        (st.publish_count, st.freed_count, st.active_tab.cap)
+    }
+}
+
+priv fn aot_table_reader_count_for_test(table: AotCodeTable) -> u64 {
+    std.sync.Shared.with(table.readers) { r => r.load(.Acquire) }
+}
+
+priv fn aot_table_lookup_while_locked_for_test(
+    table: AotCodeTable,
+    rip: u64,
+) -> Option<AotBlockEntry> needs { port_guest_mem.GuestMemSys } {
+    std.sync.Shared.with_mutex(table.inner) { mut _st =>
+        table.lookup(rip)
+    }
+}
+
 priv fn state_jit_opts(state: JitExecState) -> x86_jit.JitOptions {
     std.sync.Shared.with_mutex(state.inner) { mut slot =>
         slot.cfg.opts
