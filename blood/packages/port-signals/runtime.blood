@@ -54,6 +54,9 @@ priv const SS_OFF_SP: u64 = 0xF8 // ss_regs[31]
 priv const SS_OFF_PC: u64 = 0x100 // ss_regs[32]
 priv const SS_OFF_CPSR: u64 = 0x108 // __cpsr (u32)
 
+// Darwin `__darwin_arm_neon_state64` byte offset of `__v[16]` (verified in guest_mem.c).
+priv const NS_OFF_V16: u64 = 256
+
 /// PSTATE bits cleared when redirecting execution to `aspf_portsig_recover`:
 /// `IL` (bit 20, Illegal Execution state) and `SS` (bit 21, Software Step).
 priv const CPSR_CLEAR_MASK: u32 = 0x0030_0000
@@ -113,11 +116,14 @@ priv const TRAP_OFF_BODY_FN: u64 = 0x148
 priv const TRAP_OFF_BODY_ARG: u64 = 0x150
 priv const TRAP_OFF_BODY_RESULT: u64 = 0x158
 
-// Optional trailing slot (immediately after `GUARD_TRAP_SIZE`) populated ONLY
-// by internal 512-byte stack frames when `armed == TRAP_ARMED_WITH_REGS`.
+// Optional trailing slots (immediately after `GUARD_TRAP_SIZE`) populated ONLY
+// by internal 512-byte stack frames when `armed` is `TRAP_ARMED_WITH_REGS` or
+// `TRAP_ARMED_WITH_STATE`.
 priv const TRAP_ARMED_PLAIN: u32 = 1
 priv const TRAP_ARMED_WITH_REGS: u32 = 2
+priv const TRAP_ARMED_WITH_STATE: u32 = 3
 priv const TRAP_OFF_REGS_OUT: u64 = 0x160
+priv const TRAP_OFF_XMM_OUT: u64 = 0x168
 priv const JIT_FRAME_OFF_PKT: u64 = 0x170
 priv const JIT_IO_RETURNED: u64 = 1
 priv const JIT_IO_FAULTED: u64 = 2
@@ -244,7 +250,7 @@ priv fn portsig_handler(
     fault_addr: u64,
     esr: u32,
     ss_regs: std.ffi.MutPtr<u64>,
-    _ns_regs: std.ffi.MutPtr<u8>,
+    ns_regs: std.ffi.MutPtr<u8>,
     _uctx: std.ffi.MutPtr<u8>,
 ) needs { port_guest_mem.GuestMemSys } {
     let ss_base = ss_regs.raw()
@@ -288,7 +294,10 @@ priv fn portsig_handler(
                         0u32,
                         ORD_ACQ_REL,
                     )
-                    if was_armed == TRAP_ARMED_PLAIN || was_armed == TRAP_ARMED_WITH_REGS {
+                    if was_armed == TRAP_ARMED_PLAIN
+                        || was_armed == TRAP_ARMED_WITH_REGS
+                        || was_armed == TRAP_ARMED_WITH_STATE
+                    {
                         matched = cur
                         matched_armed = was_armed
                         break
@@ -305,10 +314,30 @@ priv fn portsig_handler(
                     // `with_fault_trap_impl` restores `prev_trap` upon landing.
                     port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_SIG_TRAP, 0u64)
 
-                    if matched_armed == TRAP_ARMED_WITH_REGS {
+                    if matched_armed == TRAP_ARMED_WITH_REGS
+                        || matched_armed == TRAP_ARMED_WITH_STATE
+                    {
                         let regs_out = port_guest_mem.GuestMemSys.rd_u64(matched + TRAP_OFF_REGS_OUT)
                         if regs_out != 0u64 && (regs_out & 7u64) == 0u64 {
                             port_guest_mem.GuestMemSys.copy(regs_out, ss_base, JIT_REGS_SNAP_BYTES)
+                            if matched_armed == TRAP_ARMED_WITH_STATE {
+                                let raw_cpsr = port_guest_mem.GuestMemSys.rd_u32(ss_base + SS_OFF_CPSR)
+                                port_guest_mem.GuestMemSys.wr_u64(
+                                    regs_out + JIT_REGS_SNAP_BYTES,
+                                    raw_cpsr.to_u64(),
+                                )
+                            }
+                        }
+                        if matched_armed == TRAP_ARMED_WITH_STATE {
+                            let xmm_out = port_guest_mem.GuestMemSys.rd_u64(matched + TRAP_OFF_XMM_OUT)
+                            let ns_base = ns_regs.raw()
+                            if xmm_out != 0u64 && (xmm_out & 15u64) == 0u64 && ns_base != 0u64 {
+                                port_guest_mem.GuestMemSys.copy(
+                                    xmm_out,
+                                    ns_base + NS_OFF_V16,
+                                    JIT_XMM_SNAP_BYTES,
+                                )
+                            }
                         }
                     }
 
@@ -399,7 +428,13 @@ priv fn portsig_trap_thunk(trap_addr: u64) needs { port_guest_mem.GuestMemSys } 
     let prev_trap = port_guest_mem.GuestMemSys.rd_u64(trap_addr + TRAP_OFF_PREV_TRAP)
     let arm_mode = port_guest_mem.GuestMemSys.rd_u64(trap_addr + TRAP_OFF_BODY_RESULT)
     port_guest_mem.GuestMemSys.wr_u64(trap_addr + TRAP_OFF_BODY_RESULT, 0u64)
-    let armed_val = if arm_mode != 0u64 { TRAP_ARMED_WITH_REGS } else { TRAP_ARMED_PLAIN }
+    let armed_val = if arm_mode == TRAP_ARMED_WITH_STATE.to_u64() {
+        TRAP_ARMED_WITH_STATE
+    } else if arm_mode == TRAP_ARMED_WITH_REGS.to_u64() {
+        TRAP_ARMED_WITH_REGS
+    } else {
+        TRAP_ARMED_PLAIN
+    }
     let cf = port_guest_mem.CallFrame.zero()
     cf.gpr[0] = body_arg
     port_guest_mem.GuestMemSys.atomic_store_u32(trap_addr + TRAP_OFF_ARMED, armed_val, ORD_RELEASE)
@@ -427,6 +462,8 @@ priv fn portsig_jit_enter(
     let code_addr = port_guest_mem.GuestMemSys.rd_u64(io_va + 0u64)
     let cpu_addr = port_guest_mem.GuestMemSys.rd_u64(io_va + 8u64)
     let regs_out_va = port_guest_mem.GuestMemSys.rd_u64(io_va + 16u64)
+    let xmm_out_va = port_guest_mem.GuestMemSys.rd_u64(io_va + 24u64)
+    let capture_ext = port_guest_mem.GuestMemSys.rd_u64(io_va + 32u64) != 0u64
     let pkt_va = frame_va + JIT_FRAME_OFF_PKT
     port_guest_mem.GuestMemSys.wr_u64(pkt_va + 0u64, code_addr)
     port_guest_mem.GuestMemSys.wr_u64(pkt_va + 8u64, cpu_addr)
@@ -437,6 +474,8 @@ priv fn portsig_jit_enter(
         jit_thunk.raw(),
         pkt_va,
         regs_out_va,
+        xmm_out_va,
+        capture_ext,
     )) {
         .Ok(.Ok(val)) => {
             port_guest_mem.GuestMemSys.wr_u64(io_va + 0u64, JIT_IO_RETURNED)
@@ -806,6 +845,8 @@ priv fn with_fault_trap_raw(
     body_raw: u64,
     arg: u64,
     regs_out_va: u64,
+    xmm_out_va: u64,
+    capture_ext: bool,
 ) -> GuardOutcome<u64> needs { port_guest_mem.GuestMemSys } fails { SignalError } {
     validate_trap_addr(trap_addr)?
     if body_raw == 0u64 {
@@ -822,9 +863,21 @@ priv fn with_fault_trap_raw(
     port_guest_mem.GuestMemSys.wr_u64(trap_addr + TRAP_OFF_SIG_MASK, mask)
     port_guest_mem.GuestMemSys.wr_u64(trap_addr + TRAP_OFF_BODY_FN, body_raw)
     port_guest_mem.GuestMemSys.wr_u64(trap_addr + TRAP_OFF_BODY_ARG, arg)
-    if regs_out_va != 0u64 {
+    if capture_ext {
+        if regs_out_va != 0u64 || xmm_out_va != 0u64 {
+            port_guest_mem.GuestMemSys.wr_u64(trap_addr + TRAP_OFF_REGS_OUT, regs_out_va)
+            port_guest_mem.GuestMemSys.wr_u64(trap_addr + TRAP_OFF_XMM_OUT, xmm_out_va)
+            port_guest_mem.GuestMemSys.wr_u64(
+                trap_addr + TRAP_OFF_BODY_RESULT,
+                TRAP_ARMED_WITH_STATE.to_u64(),
+            )
+        }
+    } else if regs_out_va != 0u64 {
         port_guest_mem.GuestMemSys.wr_u64(trap_addr + TRAP_OFF_REGS_OUT, regs_out_va)
-        port_guest_mem.GuestMemSys.wr_u64(trap_addr + TRAP_OFF_BODY_RESULT, 1u64)
+        port_guest_mem.GuestMemSys.wr_u64(
+            trap_addr + TRAP_OFF_BODY_RESULT,
+            TRAP_ARMED_WITH_REGS.to_u64(),
+        )
     }
 
     let landed = try {
@@ -872,7 +925,7 @@ pub fn with_fault_trap(
     body: std.ffi.CFn<fn(u64) -> ()>,
     arg: u64,
 ) -> GuardOutcome<()> needs { port_guest_mem.GuestMemSys, SignalSyms } fails { SignalError } {
-    match with_fault_trap_raw(trap_addr, mask, SignalSyms.trap_thunk(), body.raw(), arg, 0u64)? {
+    match with_fault_trap_raw(trap_addr, mask, SignalSyms.trap_thunk(), body.raw(), arg, 0u64, 0u64, false)? {
         .Ok(_) => .Ok(())
         .Faulted(info) => .Faulted(info)
     }
@@ -885,7 +938,7 @@ pub fn with_fault_trap_u64(
     body: std.ffi.CFn<fn(u64) -> u64>,
     arg: u64,
 ) -> GuardOutcome<u64> needs { port_guest_mem.GuestMemSys, SignalSyms } fails { SignalError } {
-    with_fault_trap_raw(trap_addr, mask, SignalSyms.trap_thunk(), body.raw(), arg, 0u64)?
+    with_fault_trap_raw(trap_addr, mask, SignalSyms.trap_thunk(), body.raw(), arg, 0u64, 0u64, false)?
 }
 
 /// Variant of `with_fault_trap_u64` that maps a non-faulting `u64` return value
@@ -897,7 +950,7 @@ pub fn with_fault_trap_map<T>(
     arg: u64,
     on_ok: u64 -> T,
 ) -> GuardOutcome<T> needs { port_guest_mem.GuestMemSys, SignalSyms } fails { SignalError } {
-    with_fault_trap_raw(trap_addr, mask, SignalSyms.trap_thunk(), body.raw(), arg, 0u64)?.map(on_ok)
+    with_fault_trap_raw(trap_addr, mask, SignalSyms.trap_thunk(), body.raw(), arg, 0u64, 0u64, false)?.map(on_ok)
 }
 
 priv fn decode_jit_io_err(code: u64, sub: u64) -> SignalError {
@@ -918,20 +971,12 @@ priv fn decode_jit_io_err(code: u64, sub: u64) -> SignalError {
     }
 }
 
-/// Invoke an AAPCS64-clean JIT/AOT block (`code_addr(cpu_addr) -> u64`) under a
-/// zero-heap, stack-allocated `GuardTrap` covering `SIG_MASK_ALL`.
-///
-/// When `regs_out_va != 0` (must be 8-byte aligned and point to at least
-/// `JIT_REGS_SNAP_BYTES` = 264 writable bytes), a trapped fault copies the
-/// faulting thread's `ss_regs[0..33]` (`x0..x28`, `fp`, `lr`, `sp`, `pc`) into
-/// `regs_out_va` before redirecting `sigreturn` to the recovery trampoline (so
-/// callers can flush pinned guest GPRs back into `Cpu` on SEH/fault dispatch).
-/// `FEAT_LSE2` cross-16-byte `LDAPR`/`STLR`/`LDAPUR`/`STLUR` faults on mapped
-/// memory are emulated transparently in place without unwinding.
-pub fn call_jit_trapped_with_regs(
+priv fn call_jit_trapped_impl(
     code_addr: u64,
     cpu_addr: u64,
     regs_out_va: u64,
+    xmm_out_va: u64,
+    capture_ext: bool,
 ) -> JitTrapOutcome needs { port_guest_mem.GuestMemSys, SignalSyms } fails { SignalError } {
     if code_addr == 0u64 {
         fail .NullAddress
@@ -940,8 +985,19 @@ pub fn call_jit_trapped_with_regs(
         if (regs_out_va & 7u64) != 0u64 {
             fail .InvalidAlignment
         }
+        let regs_len = if capture_ext { JIT_REGS_SNAP_EXT_BYTES } else { JIT_REGS_SNAP_BYTES }
         try {
-            let _ = std.u64.checked_add(regs_out_va, JIT_REGS_SNAP_BYTES)?
+            let _ = std.u64.checked_add(regs_out_va, regs_len)?
+        } catch {
+            std.Overflow { .. } => fail .Overflow
+        }
+    }
+    if capture_ext && xmm_out_va != 0u64 {
+        if (xmm_out_va & 15u64) != 0u64 {
+            fail .InvalidAlignment
+        }
+        try {
+            let _ = std.u64.checked_add(xmm_out_va, JIT_XMM_SNAP_BYTES)?
         } catch {
             std.Overflow { .. } => fail .Overflow
         }
@@ -949,7 +1005,8 @@ pub fn call_jit_trapped_with_regs(
     if !is_installed() {
         fail .NotInstalled
     }
-    let io: [u64; 8] = [code_addr, cpu_addr, regs_out_va, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let ext_flag = if capture_ext { 1u64 } else { 0u64 }
+    let io: [u64; 8] = [code_addr, cpu_addr, regs_out_va, xmm_out_va, ext_flag, 0u64, 0u64, 0u64]
     port_guest_mem.GuestMemSys.sig_with_trap_frame(
         SignalSyms.jit_enter(),
         mut io,
@@ -978,6 +1035,49 @@ pub fn call_jit_trapped_with_regs(
         fail decode_jit_io_err(io[1], io[2])
     }
     fail .InvalidArgument
+}
+
+/// Invoke an AAPCS64-clean JIT/AOT block (`code_addr(cpu_addr) -> u64`) under a
+/// zero-heap, stack-allocated `GuardTrap` covering `SIG_MASK_ALL`.
+///
+/// When `regs_out_va != 0` (must be 8-byte aligned and point to at least
+/// `JIT_REGS_SNAP_BYTES` = 264 writable bytes), a trapped fault copies the
+/// faulting thread's `ss_regs[0..33]` (`x0..x28`, `fp`, `lr`, `sp`, `pc`) into
+/// `regs_out_va` before redirecting `sigreturn` to the recovery trampoline (so
+/// callers can flush pinned guest GPRs back into `Cpu` on SEH/fault dispatch).
+/// Strictly writes 264 bytes; use `call_jit_trapped_with_state` to also capture
+/// `cpsr` (`NZCV`) and pinned `v16..v31` (`XMM0..15`).
+/// `FEAT_LSE2` cross-16-byte `LDAPR`/`STLR`/`LDAPUR`/`STLUR` faults on mapped
+/// memory are emulated transparently in place without unwinding.
+pub fn call_jit_trapped_with_regs(
+    code_addr: u64,
+    cpu_addr: u64,
+    regs_out_va: u64,
+) -> JitTrapOutcome needs { port_guest_mem.GuestMemSys, SignalSyms } fails { SignalError } {
+    call_jit_trapped_impl(code_addr, cpu_addr, regs_out_va, 0u64, false)?
+}
+
+/// Invoke an AAPCS64-clean JIT/AOT block (`code_addr(cpu_addr) -> u64`) under a
+/// zero-heap, stack-allocated `GuardTrap` covering `SIG_MASK_ALL`, capturing
+/// full pinned-register state on a trapped synchronous fault.
+///
+/// - When `regs_out_va != 0` (must be 8-byte aligned and point to at least
+///   `JIT_REGS_SNAP_EXT_BYTES` = 272 writable bytes), copies `ss_regs[0..33]`
+///   (`x0..x28`, `fp`, `lr`, `sp`, `pc`) plus the faulting thread's `cpsr`
+///   (`u32` at `ss_base + 0x108`, zero-extended to `u64`, carrying live `NZCV`
+///   in bits `31..28`) into `regs_out_va + 264` prior to `sigreturn` fixup.
+/// - When `xmm_out_va != 0` (must be 16-byte aligned and point to at least
+///   `JIT_XMM_SNAP_BYTES` = 256 writable bytes) and `ns_regs` is non-null,
+///   copies `ns_regs[256..512]` (host `v16..v31`, pinning `XMM0..15`).
+/// - Both copies run async-signal-safely inside `aspf_portsig_handler`;
+///   `release_held_atomic_stripes` runs in normal context after `anchor_jump`.
+pub fn call_jit_trapped_with_state(
+    code_addr: u64,
+    cpu_addr: u64,
+    regs_out_va: u64,
+    xmm_out_va: u64,
+) -> JitTrapOutcome needs { port_guest_mem.GuestMemSys, SignalSyms } fails { SignalError } {
+    call_jit_trapped_impl(code_addr, cpu_addr, regs_out_va, xmm_out_va, true)?
 }
 
 /// Invoke an AAPCS64-clean JIT/AOT block (`code_addr(cpu_addr) -> u64`) under a

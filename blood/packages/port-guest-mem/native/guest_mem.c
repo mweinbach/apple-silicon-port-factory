@@ -72,6 +72,11 @@ _Static_assert(offsetof(struct __darwin_arm_thread_state64, __fp) == 29u * 8u, "
 _Static_assert(offsetof(struct __darwin_arm_thread_state64, __lr) == 30u * 8u, "ss.__lr offset");
 _Static_assert(offsetof(struct __darwin_arm_thread_state64, __sp) == 31u * 8u, "ss.__sp offset");
 _Static_assert(offsetof(struct __darwin_arm_thread_state64, __pc) == 32u * 8u, "ss.__pc offset");
+_Static_assert(offsetof(struct __darwin_arm_thread_state64, __cpsr) == 0x108u, "ss.__cpsr offset");
+_Static_assert(sizeof(((struct __darwin_arm_thread_state64 *)0)->__cpsr) == sizeof(uint32_t), "ss.__cpsr size");
+_Static_assert(offsetof(struct __darwin_arm_neon_state64, __v) == 0, "ns.__v offset");
+_Static_assert(offsetof(struct __darwin_arm_neon_state64, __v[16]) == 256u, "ns.__v[16] offset");
+_Static_assert(sizeof(((struct __darwin_arm_neon_state64 *)0)->__v) == 512u, "ns.__v size");
 #endif
 
 // ---------------------------------------------------------------------------
@@ -1107,6 +1112,19 @@ int32_t aspf_mem_reexec_self(uint32_t next_attempt) {
 uint64_t aspf_mem_page_size(void) {
     long ps = sysconf(_SC_PAGESIZE);
     return (ps > 0) ? (uint64_t)ps : 4096u;
+}
+
+uint32_t aspf_mem_perf_core_count(void) {
+#if defined(__APPLE__)
+    int32_t val = 0;
+    size_t len = sizeof(val);
+    if (sysctlbyname("hw.perflevel0.logicalcpu", &val, &len, NULL, 0) == 0
+        && len == sizeof(val)
+        && val > 0) {
+        return (uint32_t)val;
+    }
+#endif
+    return 0u;
 }
 
 int32_t aspf_mem_shm_create(uint64_t size) {

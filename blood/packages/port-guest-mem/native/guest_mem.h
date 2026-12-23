@@ -180,6 +180,9 @@ int32_t  aspf_mem_can_reserve_exact(uint64_t addr, uint64_t len);
 // set to next_attempt (capped at <= 16). Returns -1 on error (sets errno).
 int32_t  aspf_mem_reexec_self(uint32_t next_attempt);
 uint64_t aspf_mem_page_size(void);
+// Returns the host performance-core (P-core) logical CPU count
+// (`hw.perflevel0.logicalcpu` on Apple platforms), or 0 when unavailable.
+uint32_t aspf_mem_perf_core_count(void);
 
 // Anonymous & file-backed shared/private VM mappings (for Win32 FileMapping).
 int32_t  aspf_mem_shm_create(uint64_t size);

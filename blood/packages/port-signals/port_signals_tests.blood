@@ -300,8 +300,20 @@ priv fn emit_live_jit_snippets(jit: u64) needs { port_guest_mem.GuestMemSys } fa
     port_guest_mem.wr_u32(jit + 0x14Cu64, 0xD940_C3E0u32)?
     port_guest_mem.wr_u32(jit + 0x150u64, 0x9100_83FFu32)?
     port_guest_mem.wr_u32(jit + 0x154u64, 0xD65F_03C0u32)?
+    // +0x160: ldr q16,[x0,#0]; ldr q31,[x0,#16]; movz x19,#0x5a19;
+    //         movk x19,#0xa519,lsl #16; ldr x1,[x0,#40]; msr nzcv,x1;
+    //         ldr x2,[x0,#32]; ldr x3,[x2]; ret
+    port_guest_mem.wr_u32(jit + 0x160u64, 0x3DC0_0010u32)?
+    port_guest_mem.wr_u32(jit + 0x164u64, 0x3DC0_041Fu32)?
+    port_guest_mem.wr_u32(jit + 0x168u64, 0xD28B_4333u32)?
+    port_guest_mem.wr_u32(jit + 0x16Cu64, 0xF2B4_A333u32)?
+    port_guest_mem.wr_u32(jit + 0x170u64, 0xF940_1401u32)?
+    port_guest_mem.wr_u32(jit + 0x174u64, 0xD51B_4201u32)?
+    port_guest_mem.wr_u32(jit + 0x178u64, 0xF940_1002u32)?
+    port_guest_mem.wr_u32(jit + 0x17Cu64, 0xF940_0043u32)?
+    port_guest_mem.wr_u32(jit + 0x180u64, 0xD65F_03C0u32)?
     port_guest_mem.jit_write_protect(true)
-    port_guest_mem.jit_icache_invalidate(jit, 0x160u64)
+    port_guest_mem.jit_icache_invalidate(jit, 0x200u64)
     port_guest_mem.dsb_isb()
 }
 
@@ -334,7 +346,10 @@ priv fn check_live_jit_and_lse2(
     assert active_trap_head() == 0u64
 
     // Read fault into PROT_NONE page with full ss_regs[0..33] capture.
-    port_guest_mem.zero(regs_buf, JIT_REGS_SNAP_BYTES)?
+    // Must strictly write 264 bytes and leave the trailing guard slot intact.
+    port_guest_mem.zero(regs_buf, JIT_REGS_SNAP_EXT_BYTES)?
+    let guard_sentinel: u64 = 0xDEAD_C0DE_1234_5678u64
+    port_guest_mem.wr_u64(regs_buf + JIT_REGS_SNAP_BYTES, guard_sentinel)?
     let jit_none = none_page + 0x440u64
     match call_jit_trapped_with_regs(jit + 0x010u64, jit_none, regs_buf)? {
         .Returned { .. } => assert false
@@ -352,6 +367,65 @@ priv fn check_live_jit_and_lse2(
     assert port_guest_mem.rd_u64(regs_buf + (19u64 * 8u64))? == 0x1119u64
     assert port_guest_mem.rd_u64(regs_buf + (20u64 * 8u64))? == 0x2220u64
     assert port_guest_mem.rd_u64(regs_buf + (32u64 * 8u64))? == jit + 0x020u64
+    assert port_guest_mem.rd_u64(regs_buf + JIT_REGS_SNAP_BYTES)? == guard_sentinel
+    assert active_trap_head() == 0u64
+    install_altstack(0u64)?
+
+    // Read fault with pinned-state snapshot (`x19`, `v16`, `v31`, and `cpsr` NZCV).
+    let xmm_buf = regs_buf + 0x200u64 // 16-byte aligned
+    let state_in = rw_page + 0x300u64 // 16-byte aligned
+    let v16_lo: u64 = 0x0123_4567_89AB_CDEFu64
+    let v16_hi: u64 = 0xFEDC_BA98_7654_3210u64
+    let v31_lo: u64 = 0xCAFE_BABE_DEAD_BEEFu64
+    let v31_hi: u64 = 0x1357_9BDF_2468_ACE0u64
+    let state_none = none_page + 0x550u64
+    port_guest_mem.wr_u64(state_in + 0u64, v16_lo)?
+    port_guest_mem.wr_u64(state_in + 8u64, v16_hi)?
+    port_guest_mem.wr_u64(state_in + 16u64, v31_lo)?
+    port_guest_mem.wr_u64(state_in + 24u64, v31_hi)?
+    port_guest_mem.wr_u64(state_in + 32u64, state_none)?
+    port_guest_mem.wr_u64(state_in + 40u64, 0xA000_0000u64)? // N=1, Z=0, C=1, V=0
+    port_guest_mem.zero(regs_buf, JIT_REGS_SNAP_EXT_BYTES)?
+    port_guest_mem.wr_u64(regs_buf + JIT_REGS_SNAP_BYTES, std.u64.MAX)?
+    port_guest_mem.zero(xmm_buf, JIT_XMM_SNAP_BYTES + 8u64)?
+    port_guest_mem.wr_u64(xmm_buf + JIT_XMM_SNAP_BYTES, guard_sentinel)?
+    // Normal return does not touch snapshot buffers.
+    assert call_jit_trapped_with_state(jit + 0x000u64, 100u64, regs_buf, xmm_buf)? == .Returned { value: 142u64 }
+    assert port_guest_mem.rd_u64(regs_buf + JIT_REGS_SNAP_BYTES)? == std.u64.MAX
+    // Fault captures GPRs, zero-extended CPSR (with NZCV), and v16..v31.
+    match call_jit_trapped_with_state(jit + 0x160u64, state_in, regs_buf, xmm_buf)? {
+        .Faulted { sig, fault_addr, pc, is_write, is_lse2_align, .. } => {
+            assert (sig == SIGSEGV || sig == SIGBUS)
+                && fault_addr == state_none
+                && pc == jit + 0x17Cu64
+                && !is_write
+                && !is_lse2_align
+        }
+        _ => assert false
+    }
+    assert port_guest_mem.rd_u64(regs_buf + (19u64 * 8u64))? == 0xA519_5A19u64
+    let cpsr_a = port_guest_mem.rd_u64(regs_buf + JIT_REGS_SNAP_BYTES)?
+    assert (cpsr_a >> 32u64) == 0u64
+    assert (cpsr_a & 0xF000_0000u64) == 0xA000_0000u64
+    assert port_guest_mem.rd_u64(xmm_buf + 0u64)? == v16_lo
+    assert port_guest_mem.rd_u64(xmm_buf + 8u64)? == v16_hi
+    assert port_guest_mem.rd_u64(xmm_buf + 240u64)? == v31_lo
+    assert port_guest_mem.rd_u64(xmm_buf + 248u64)? == v31_hi
+    assert port_guest_mem.rd_u64(xmm_buf + JIT_XMM_SNAP_BYTES)? == guard_sentinel
+
+    // Complementary NZCV (0x5000_0000: N=0, Z=1, C=0, V=1) with regs-only, and xmm-only.
+    port_guest_mem.wr_u64(state_in + 40u64, 0x5000_0000u64)?
+    port_guest_mem.wr_u64(regs_buf + JIT_REGS_SNAP_BYTES, std.u64.MAX)?
+    assert call_jit_trapped_with_state(jit + 0x160u64, state_in, regs_buf, 0u64)? is .Faulted { .. }
+    let cpsr_b = port_guest_mem.rd_u64(regs_buf + JIT_REGS_SNAP_BYTES)?
+    assert (cpsr_b >> 32u64) == 0u64
+    assert (cpsr_b & 0xF000_0000u64) == 0x5000_0000u64
+    port_guest_mem.zero(xmm_buf, JIT_XMM_SNAP_BYTES)?
+    assert call_jit_trapped_with_state(jit + 0x160u64, state_in, 0u64, xmm_buf)? is .Faulted { .. }
+    assert port_guest_mem.rd_u64(xmm_buf + 0u64)? == v16_lo
+    assert port_guest_mem.rd_u64(xmm_buf + 8u64)? == v16_hi
+    assert port_guest_mem.rd_u64(xmm_buf + 240u64)? == v31_lo
+    assert port_guest_mem.rd_u64(xmm_buf + 248u64)? == v31_hi
     assert active_trap_head() == 0u64
     install_altstack(0u64)?
 
@@ -539,6 +613,8 @@ test "arm64 esr decoding and ntstatus classification" {
     assert !esr_is_write(0x5600_0080u32)
     assert std.mem.size_of<JitTrapOutcome>() <= 64
     assert JIT_REGS_SNAP_COUNT == 33u64 && JIT_REGS_SNAP_BYTES == 264u64
+    assert JIT_REGS_SNAP_EXT_COUNT == 34u64 && JIT_REGS_SNAP_EXT_BYTES == 272u64
+    assert JIT_XMM_SNAP_BYTES == 256u64
     assert classify_fault(SIGBUS, 0x1001u64, 0x2000u64, dabt_aln)
         == ClassifiedFault { ntstatus: EXCEPTION_DATATYPE_MISALIGNMENT, access_kind: .Write }
 
@@ -751,6 +827,13 @@ test "live signal install probes traps consecutive nested and altstack recovery"
         assert_sig_err(try call_jit_trapped(0u64, 0u64), .NullAddress)
         assert_sig_err(try call_jit_trapped_with_regs(0x1000u64, 0u64, 3u64), .InvalidAlignment)
         assert_sig_err(try call_jit_trapped_with_regs(0x1000u64, 0u64, std.u64.MAX - 7u64), .Overflow)
+        assert_sig_err(try call_jit_trapped_with_regs(0x1000u64, 0u64, std.u64.MAX - 271u64), .NotInstalled)
+        assert_sig_err(try call_jit_trapped_with_state(0u64, 0u64, 0u64, 0u64), .NullAddress)
+        assert_sig_err(try call_jit_trapped_with_state(0x1000u64, 0u64, 4u64, 0u64), .InvalidAlignment)
+        assert_sig_err(try call_jit_trapped_with_state(0x1000u64, 0u64, std.u64.MAX - 271u64, 0u64), .Overflow)
+        assert_sig_err(try call_jit_trapped_with_state(0x1000u64, 0u64, 0u64, 8u64), .InvalidAlignment)
+        assert_sig_err(try call_jit_trapped_with_state(0x1000u64, 0u64, 0u64, std.u64.MAX - 255u64), .Overflow)
+        assert_sig_err(try call_jit_trapped_with_state(0x1000u64, 0u64, 0u64, 0u64), .NotInstalled)
         assert_sig_err(try call_jit_trapped(0x1000u64, 0u64), .NotInstalled)
 
         // Install altstack + signal handlers (both idempotent).
@@ -1135,6 +1218,13 @@ test "live signal install probes traps consecutive nested and altstack recovery"
         assert_sig_err(try call_jit_trapped(0u64, 0u64), .NullAddress)
         assert_sig_err(try call_jit_trapped_with_regs(0x1000u64, 0u64, 3u64), .InvalidAlignment)
         assert_sig_err(try call_jit_trapped_with_regs(0x1000u64, 0u64, std.u64.MAX - 7u64), .Overflow)
+        assert_sig_err(try call_jit_trapped_with_regs(0x1000u64, 0u64, std.u64.MAX - 271u64), .NotInstalled)
+        assert_sig_err(try call_jit_trapped_with_state(0u64, 0u64, 0u64, 0u64), .NullAddress)
+        assert_sig_err(try call_jit_trapped_with_state(0x1000u64, 0u64, 4u64, 0u64), .InvalidAlignment)
+        assert_sig_err(try call_jit_trapped_with_state(0x1000u64, 0u64, std.u64.MAX - 271u64, 0u64), .Overflow)
+        assert_sig_err(try call_jit_trapped_with_state(0x1000u64, 0u64, 0u64, 8u64), .InvalidAlignment)
+        assert_sig_err(try call_jit_trapped_with_state(0x1000u64, 0u64, 0u64, std.u64.MAX - 255u64), .Overflow)
+        assert_sig_err(try call_jit_trapped_with_state(0x1000u64, 0u64, 0u64, 0u64), .NotInstalled)
         assert_sig_err(try call_jit_trapped(0x1000u64, 0u64), .NotInstalled)
     }
 }
