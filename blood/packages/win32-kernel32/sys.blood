@@ -1,0 +1,909 @@
+/// Win32 time, system/topology/memory info, character-set conversion, legacy
+/// string helpers, and Win64 SEH/unwind forwarding exports:
+/// - `QueryPerformanceCounter`, `QueryPerformanceFrequency`, `GetTickCount`, `GetTickCount64`
+/// - `GetSystemTimeAsFileTime`, `GetSystemTimePreciseAsFileTime`, `GetSystemTime`,
+///   `GetLocalTime`, `FileTimeToSystemTime`, `SystemTimeToFileTime`, `CompareFileTime`
+/// - `GetSystemInfo`, `GetNativeSystemInfo`, `GetLogicalProcessorInformationEx`,
+///   `GlobalMemoryStatusEx`
+/// - `MultiByteToWideChar`, `WideCharToMultiByte`
+/// - `lstrlenA`, `lstrlenW`, `lstrcpynA`, `lstrcpynW`
+/// - `RtlLookupFunctionEntry`, `RtlVirtualUnwind`, `RtlCaptureContext`, `RtlUnwindEx`,
+///   `RtlAddFunctionTable`, `RtlDeleteFunctionTable`, `RaiseException`
+namespace win32_kernel32
+
+/// Days between 1601-01-01 (Windows `FILETIME` epoch) and 1970-01-01 (Unix epoch).
+priv const DAYS_1601_TO_1970: i64 = 134_774
+priv const FILETIME_MAX_VALID: u64 = 0x7FFF_FFFF_FFFF_FFFF
+priv const HNS_PER_SECOND: u64 = 10_000_000
+priv const HNS_PER_MS: u64 = 10_000
+priv const SECONDS_PER_DAY: u64 = 86_400
+
+// ---------------------------------------------------------------------------
+// QPC, tick counts, and FILETIME / SYSTEMTIME conversions
+// ---------------------------------------------------------------------------
+
+/// `QueryPerformanceCounter(lpPerformanceCount)`.
+pub fn query_performance_counter(
+    counter_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if counter_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let st = win32_ntdll.nt_query_performance_counter(counter_va, 0)
+    if st < 0 { set_last_error_from_nt(st); return 0 }
+    1
+}
+
+/// `QueryPerformanceFrequency(lpFrequency)`.
+pub fn query_performance_frequency(
+    mut state: Kernel32State,
+    freq_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if freq_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(scratch) = ensure_scratch(mut state, 8) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let st = win32_ntdll.nt_query_performance_counter(scratch, freq_va)
+    if st < 0 { set_last_error_from_nt(st); return 0 }
+    1
+}
+
+/// `GetTickCount64()`.
+/// Overflow-safe conversion of ARM64 `cntvct / cntfrq` to milliseconds.
+pub fn get_tick_count64() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let q = port_guest_mem.cntvct_ordered()
+    let f = port_guest_mem.cntfrq()
+    if f == 0 { return 0 }
+    let whole = std.u64.saturating_mul(q / f, 1000)
+    let rem = q % f
+    let frac = if rem <= (std.u64.MAX / 1000) {
+        (rem * 1000) / f
+    } else {
+        rem / (f / 1000)
+    }
+    std.u64.saturating_add(whole, frac)
+}
+
+/// `GetTickCount()`.
+pub fn get_tick_count() -> u32 needs { port_guest_mem.GuestMemSys } {
+    (get_tick_count64() & 0xFFFF_FFFF).to_u32()
+}
+
+/// `GetSystemTimeAsFileTime(lpSystemTimeAsFileTime)`.
+pub fn get_system_time_as_file_time(
+    ft_va: u64,
+) needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    if ft_va == 0 { return }
+    let _ = win32_ntdll.nt_query_system_time(ft_va)
+}
+
+/// `GetSystemTimePreciseAsFileTime(lpSystemTimeAsFileTime)`.
+pub fn get_system_time_precise_as_file_time(
+    ft_va: u64,
+) needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    if ft_va == 0 { return }
+    let _ = win32_ntdll.nt_query_system_time(ft_va)
+}
+
+priv fn filetime_to_system_time_value(ft: u64) -> Option<win32_abi_core.SystemTime> {
+    if ft > FILETIME_MAX_VALID {
+        return .None
+    }
+    let total_ms = ft / HNS_PER_MS
+    let ms = (total_ms % 1000).to_u16()
+    let total_secs = total_ms / 1000
+    let second = (total_secs % 60).to_u16()
+    let total_mins = total_secs / 60
+    let minute = (total_mins % 60).to_u16()
+    let total_hours = total_mins / 60
+    let hour = (total_hours % 24).to_u16()
+    let days_since_1601 = (total_hours / 24).cast_signed()
+    let days_since_1970 = days_since_1601 - DAYS_1601_TO_1970
+    if days_since_1970 < std.time.CIVIL_MIN_DAY || days_since_1970 > std.time.CIVIL_MAX_DAY {
+        return .None
+    }
+    let d = std.time.civil_from_days(days_since_1970)
+    if d.year < 1601 || d.year > 30_827 {
+        return .None
+    }
+    // 1601-01-01 was a Monday (`1`); Windows `SYSTEMTIME.wDayOfWeek` uses Sunday = `0`.
+    let dow = ((days_since_1601 + 1) % 7).to_u16()
+    .Some(win32_abi_core.SystemTime {
+        year: d.year.to_u16()
+        month: d.month.to_u16()
+        day_of_week: dow
+        day: d.day.to_u16()
+        hour
+        minute
+        second
+        milliseconds: ms
+    })
+}
+
+priv fn write_system_time(
+    st_va: u64,
+    st: win32_abi_core.SystemTime,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 16] = [0u8; 16]
+    if (try st.write_le(mut buf, 0)).is_err() { return false }
+    guest_write_bytes(st_va, buf)
+}
+
+/// `FileTimeToSystemTime(lpFileTime, lpSystemTime)`.
+pub fn file_time_to_system_time(
+    ft_va: u64,
+    st_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if ft_va == 0 || st_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(ft) = guest_read_u64(ft_va) else {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    let .Some(st) = filetime_to_system_time_value(ft) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if !write_system_time(st_va, st) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    1
+}
+
+/// `SystemTimeToFileTime(lpSystemTime, lpFileTime)`.
+pub fn system_time_to_file_time(
+    st_va: u64,
+    ft_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if st_va == 0 || ft_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let buf: [u8; 16] = [0u8; 16]
+    if !guest_read_bytes(st_va, mut buf) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    let .Ok(st) = try win32_abi_core.SystemTime.read_le(buf, 0) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if st.year < 1601 || st.year > 30_827 || st.hour > 23 || st.minute > 59 || st.second > 59 || st.milliseconds > 999 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(month) = std.time.Month.check(st.month.to_u8()) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(day) = std.time.Day.check(st.day.to_u8()) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Ok(date) = try std.time.date(st.year.to_i32(), month, day) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let days_since_1601 = (std.time.days_from_civil(date) + DAYS_1601_TO_1970).cast_unsigned()
+    let total_secs = days_since_1601 * SECONDS_PER_DAY
+        + st.hour.to_u64() * 3600
+        + st.minute.to_u64() * 60
+        + st.second.to_u64()
+    let ft = total_secs * HNS_PER_SECOND + st.milliseconds.to_u64() * HNS_PER_MS
+    if ft > FILETIME_MAX_VALID {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if !guest_write_u64(ft_va, ft) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    1
+}
+
+/// `GetSystemTime(lpSystemTime)`.
+pub fn get_system_time(
+    st_va: u64,
+) needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    if st_va == 0 { return }
+    let ft = win32_ntdll.current_system_filetime()
+    if filetime_to_system_time_value(ft) is .Some(st) {
+        let _ = write_system_time(st_va, st)
+    }
+}
+
+/// `GetLocalTime(lpSystemTime)`.
+/// Applies the host clock's local UTC offset when available, defaulting to UTC.
+pub fn get_local_time(
+    st_va: u64,
+) needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    if st_va == 0 { return }
+    let ft = win32_ntdll.current_system_filetime()
+    let ts = if ft >= win32_abi_core.EPOCH_DIFF_100NS {
+        let diff_hns = ft - win32_abi_core.EPOCH_DIFF_100NS
+        if diff_hns <= (std.i64.MAX.cast_unsigned() / 100) {
+            std.time.Timestamp { ns: (diff_hns * 100).cast_signed() }
+        } else {
+            std.time.Timestamp { ns: 0 }
+        }
+    } else {
+        std.time.Timestamp { ns: 0 }
+    }
+    let offset_secs = (try std.sys.Clock.zone_offset(ts)).ok() ?? 0
+    let local_ft = if offset_secs >= 0 {
+        std.u64.saturating_add(ft, offset_secs.cast_unsigned() * HNS_PER_SECOND)
+    } else {
+        let mag = (0i64.saturating_sub(offset_secs)).cast_unsigned()
+        let delta = std.u64.saturating_mul(mag, HNS_PER_SECOND)
+        if delta >= ft { 0u64 } else { ft - delta }
+    }
+    if filetime_to_system_time_value(std.num.min(local_ft, FILETIME_MAX_VALID)) is .Some(st) {
+        let _ = write_system_time(st_va, st)
+    }
+}
+
+/// `CompareFileTime(lpFileTime1, lpFileTime2)`. Returns `-1`, `0`, or `1`.
+pub fn compare_file_time(
+    ft1_va: u64,
+    ft2_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let a = guest_read_u64(ft1_va) ?? 0
+    let b = guest_read_u64(ft2_va) ?? 0
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+// ---------------------------------------------------------------------------
+// System, processor topology, and memory status (`system_time.c` extras)
+// ---------------------------------------------------------------------------
+
+priv fn clamped_ncpu(nt: win32_ntdll.NtdllState) -> u32 {
+    let n = nt.config.processor_count
+    if n == 0 { 1 } else if n > 64 { 64 } else { n }
+}
+
+priv fn active_proc_mask(ncpu: u32) -> u64 {
+    if ncpu >= 64 { std.u64.MAX } else { (1u64 << ncpu) - 1u64 }
+}
+
+/// `GetSystemInfo(lpSystemInfo)`. Strictly unaligned-safe 48-byte Win64 `SYSTEM_INFO`.
+pub fn get_system_info(
+    nt: win32_ntdll.NtdllState,
+    info_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if info_va == 0 { return }
+    let ncpu = clamped_ncpu(nt)
+    let buf: [u8; 48] = [0u8; 48]
+    std.bytes.store_u16_le_slice(mut buf, 0, win32_abi_core.PROCESSOR_ARCHITECTURE_AMD64)
+    std.bytes.store_u16_le_slice(mut buf, 2, 0u16)
+    std.bytes.store_u32_le_slice(mut buf, 4, win32_ntdll.GUEST_PAGE_SIZE.to_u32())
+    std.bytes.store_u64_le_slice(mut buf, 8, USER_MIN_ADDRESS)
+    std.bytes.store_u64_le_slice(mut buf, 16, USER_MAX_ADDRESS)
+    std.bytes.store_u64_le_slice(mut buf, 24, active_proc_mask(ncpu))
+    std.bytes.store_u32_le_slice(mut buf, 32, ncpu)
+    std.bytes.store_u32_le_slice(mut buf, 36, PROCESSOR_AMD_X8664)
+    std.bytes.store_u32_le_slice(mut buf, 40, win32_ntdll.ALLOCATION_GRANULARITY.to_u32())
+    std.bytes.store_u16_le_slice(mut buf, 44, 6u16)
+    std.bytes.store_u16_le_slice(mut buf, 46, 0u16)
+    let _ = guest_write_bytes(info_va, buf[0..SYSTEM_INFO_SIZE])
+}
+
+/// `GetNativeSystemInfo(lpSystemInfo)`. Strictly unaligned-safe 48-byte Win64 `SYSTEM_INFO`.
+pub fn get_native_system_info(
+    nt: win32_ntdll.NtdllState,
+    info_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    get_system_info(nt, info_va)
+}
+
+priv fn append_proc_rel_record(
+    mut out: std.bytes.Bytes,
+    relationship: u32,
+    mask: u64,
+) {
+    let rec: [u8; 48] = [0u8; 48]
+    std.bytes.store_u32_le_slice(mut rec, 0, relationship)
+    std.bytes.store_u32_le_slice(mut rec, 4, LOGICAL_PROC_CORE_RECORD_SIZE.to_u32())
+    // `PROCESSOR_RELATIONSHIP`: Flags(+8)=0, EfficiencyClass(+9)=0, Reserved[20](+10)=0, GroupCount(+30)=1.
+    std.bytes.store_u16_le_slice(mut rec, 30, 1u16)
+    // `GROUP_AFFINITY`: Mask(+32), Group(+40)=0, Reserved[3](+42)=0.
+    std.bytes.store_u64_le_slice(mut rec, 32, mask)
+    out.push_bytes(rec)
+}
+
+priv fn append_group_rel_record(
+    mut out: std.bytes.Bytes,
+    ncpu: u32,
+    mask: u64,
+) {
+    let rec: [u8; 80] = [0u8; 80]
+    std.bytes.store_u32_le_slice(mut rec, 0, RELATION_GROUP)
+    std.bytes.store_u32_le_slice(mut rec, 4, LOGICAL_PROC_GROUP_RECORD_SIZE.to_u32())
+    // `GROUP_RELATIONSHIP`: MaxGroupCount(+8)=1, ActiveGroupCount(+10)=1, Reserved[20](+12)=0.
+    std.bytes.store_u16_le_slice(mut rec, 8, 1u16)
+    std.bytes.store_u16_le_slice(mut rec, 10, 1u16)
+    // `PROCESSOR_GROUP_INFO`: MaxProc(+32)=ncpu, ActiveProc(+33)=ncpu, Reserved[38](+34)=0, Mask(+72).
+    rec[32] = ncpu.to_u8()
+    rec[33] = ncpu.to_u8()
+    std.bytes.store_u64_le_slice(mut rec, 72, mask)
+    out.push_bytes(rec)
+}
+
+/// `GetLogicalProcessorInformationEx(RelationshipType, Buffer, ReturnedLength)`.
+/// Validates `RelationshipType` before probing `ReturnedLength` / `Buffer`.
+pub fn get_logical_processor_information_ex(
+    nt: win32_ntdll.NtdllState,
+    relationship: u32,
+    buffer_va: u64,
+    returned_len_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if returned_len_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let valid = relationship == RELATION_PROCESSOR_CORE
+        || relationship == RELATION_PROCESSOR_PACKAGE
+        || relationship == RELATION_GROUP
+        || relationship == RELATION_ALL
+    if !valid {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(cap) = guest_read_u32(returned_len_va) else {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    let ncpu = clamped_ncpu(nt)
+    let mask = active_proc_mask(ncpu)
+    let out = std.bytes.Bytes.new()
+    if relationship == RELATION_PROCESSOR_CORE || relationship == RELATION_ALL {
+        for i in 0u32..ncpu {
+            append_proc_rel_record(mut out, RELATION_PROCESSOR_CORE, 1u64 << i)
+        }
+    }
+    if relationship == RELATION_PROCESSOR_PACKAGE || relationship == RELATION_ALL {
+        append_proc_rel_record(mut out, RELATION_PROCESSOR_PACKAGE, mask)
+    }
+    if relationship == RELATION_GROUP || relationship == RELATION_ALL {
+        append_group_rel_record(mut out, ncpu, mask)
+    }
+    let needed = out.len().to_u32()
+    let _ = guest_write_u32(returned_len_va, needed)
+    if buffer_va == 0 || cap < needed {
+        set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+        return 0
+    }
+    if !guest_write_bytes(buffer_va, out.view_of()) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    1
+}
+
+/// `GlobalMemoryStatusEx(lpBuffer)`. Strictly validates `dwLength == 64`.
+pub fn global_memory_status_ex(
+    state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(dw_len) = guest_read_u32(buf_va) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if dw_len.to_u64() != MEMORYSTATUSEX_SIZE {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let total_phys = if state.config.total_phys_bytes >= win32_ntdll.GUEST_PAGE_SIZE {
+        state.config.total_phys_bytes
+    } else {
+        nt.config.physical_memory_bytes
+    }
+    let committed = nt.vm.committed_bytes()
+    let avail_phys = if committed >= total_phys { 0u64 } else { total_phys - committed }
+    let total_pages = std.num.max(total_phys / win32_ntdll.GUEST_PAGE_SIZE, 1)
+    let comm_pages = committed / win32_ntdll.GUEST_PAGE_SIZE
+    let load = std.num.min(std.u64.saturating_mul(comm_pages, 100) / total_pages, 100).to_u32()
+    let total_page_file = std.u64.saturating_add(total_phys, total_phys / 4)
+    let avail_page_file = if committed >= total_page_file { 0u64 } else { total_page_file - committed }
+    let total_virtual = USER_MAX_ADDRESS - USER_MIN_ADDRESS
+    let avail_virtual = if committed >= total_virtual { 0u64 } else { total_virtual - committed }
+
+    let buf: [u8; 64] = [0u8; 64]
+    std.bytes.store_u32_le_slice(mut buf, 0, MEMORYSTATUSEX_SIZE.to_u32())
+    std.bytes.store_u32_le_slice(mut buf, 4, load)
+    std.bytes.store_u64_le_slice(mut buf, 8, total_phys)
+    std.bytes.store_u64_le_slice(mut buf, 16, avail_phys)
+    std.bytes.store_u64_le_slice(mut buf, 24, total_page_file)
+    std.bytes.store_u64_le_slice(mut buf, 32, avail_page_file)
+    std.bytes.store_u64_le_slice(mut buf, 40, total_virtual)
+    std.bytes.store_u64_le_slice(mut buf, 48, avail_virtual)
+    std.bytes.store_u64_le_slice(mut buf, 56, 0u64)
+    if !guest_write_bytes(buf_va, buf[0..MEMORYSTATUSEX_SIZE]) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    1
+}
+
+// ---------------------------------------------------------------------------
+// `MultiByteToWideChar` and `WideCharToMultiByte`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum CodePageKind {
+    Utf8StrictFlags
+    Utf8CompatFlags
+    Win1252
+}
+
+priv fn classify_code_page(cp: u32) -> Option<CodePageKind> {
+    match cp {
+        CP_UTF8 => .Some(.Utf8StrictFlags)
+        CP_ACP | CP_OEMCP | CP_THREAD_ACP => .Some(.Utf8CompatFlags)
+        CP_WIN1252 => .Some(.Win1252)
+        _ => .None
+    }
+}
+
+priv fn scalar_to_win1252(cp: u32) -> Option<u8> {
+    if cp <= 0x7F || (cp >= 0xA0 && cp <= 0xFF) {
+        return .Some(cp.to_u8())
+    }
+    if cp == 0x81 || cp == 0x8D || cp == 0x8F || cp == 0x90 || cp == 0x9D {
+        return .Some(cp.to_u8())
+    }
+    match cp {
+        0x20AC => .Some(0x80)
+        0x201A => .Some(0x82)
+        0x0192 => .Some(0x83)
+        0x201E => .Some(0x84)
+        0x2026 => .Some(0x85)
+        0x2020 => .Some(0x86)
+        0x2021 => .Some(0x87)
+        0x02C6 => .Some(0x88)
+        0x2030 => .Some(0x89)
+        0x0160 => .Some(0x8A)
+        0x2039 => .Some(0x8B)
+        0x0152 => .Some(0x8C)
+        0x017D => .Some(0x8E)
+        0x2018 => .Some(0x91)
+        0x2019 => .Some(0x92)
+        0x201C => .Some(0x93)
+        0x201D => .Some(0x94)
+        0x2022 => .Some(0x95)
+        0x2013 => .Some(0x96)
+        0x2014 => .Some(0x97)
+        0x02DC => .Some(0x98)
+        0x2122 => .Some(0x99)
+        0x0161 => .Some(0x9A)
+        0x203A => .Some(0x9B)
+        0x0153 => .Some(0x9C)
+        0x017E => .Some(0x9E)
+        0x0178 => .Some(0x9F)
+        _ => .None
+    }
+}
+
+/// `MultiByteToWideChar(CodePage, dwFlags, lpMultiByteStr, cbMultiByte, lpWideCharStr, cchWideChar)`.
+pub fn multi_byte_to_wide_char(
+    code_page: u32,
+    dw_flags: u32,
+    mb_va: u64,
+    cb_multi_byte: i32,
+    wc_va: u64,
+    cch_wide_char: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if mb_va == 0 || cb_multi_byte == 0 || cb_multi_byte < -1 || cch_wide_char < 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if cch_wide_char > 0 && (wc_va == 0 || wc_va == mb_va) {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(kind) = classify_code_page(code_page) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    match kind {
+        .Utf8StrictFlags => {
+            if (dw_flags & (std.u32.MAX ^ MB_ERR_INVALID_CHARS)) != 0 {
+                set_last_error_raw(ERROR_INVALID_FLAGS)
+                return 0
+            }
+        }
+        .Utf8CompatFlags | .Win1252 => {
+            let allowed = MB_PRECOMPOSED | MB_COMPOSITE | MB_USEGLYPHCHARS | MB_ERR_INVALID_CHARS
+            if (dw_flags & (std.u32.MAX ^ allowed)) != 0 {
+                set_last_error_raw(ERROR_INVALID_FLAGS)
+                return 0
+            }
+            if (dw_flags & MB_PRECOMPOSED) != 0 && (dw_flags & MB_COMPOSITE) != 0 {
+                set_last_error_raw(ERROR_INVALID_FLAGS)
+                return 0
+            }
+        }
+    }
+
+    let raw: Vec<u8> = if cb_multi_byte == -1 {
+        let len_no_nul = try {
+            win32_rt_base.cstr_len_u8(mb_va, MAX_CONV_ELEMENTS)?
+        } catch {
+            e => {
+                set_last_error_raw(e.win32_code())
+                return 0
+            }
+        }
+        let buf = Vec.zeroed_u8(len_no_nul + 1)
+        if !guest_read_bytes(mb_va, mut buf.view_of_mut()) {
+            set_last_error_raw(ERROR_NOACCESS)
+            return 0
+        }
+        buf
+    } else {
+        let n = cb_multi_byte.cast_unsigned().to_u64()
+        if n > MAX_CONV_ELEMENTS {
+            set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+            return 0
+        }
+        let buf = Vec.zeroed_u8(n)
+        if !guest_read_bytes(mb_va, mut buf.view_of_mut()) {
+            set_last_error_raw(ERROR_NOACCESS)
+            return 0
+        }
+        buf
+    }
+
+    let strict = (dw_flags & MB_ERR_INVALID_CHARS) != 0
+    let decoded: str = match kind {
+        .Utf8StrictFlags | .Utf8CompatFlags => {
+            if strict {
+                try {
+                    std.text.from_utf8_slice(raw.view_of())?
+                } catch {
+                    std.Malformed { .. } => {
+                        set_last_error_raw(ERROR_NO_UNICODE_TRANSLATION)
+                        return 0
+                    }
+                }
+            } else {
+                std.text.from_utf8_lossy(raw.view_of())
+            }
+        }
+        .Win1252 => std.text.from_windows_1252(raw.view_of())
+    }
+
+    let utf16 = win32_rt_base.utf8_to_utf16le(decoded)
+    let needed = utf16.len() >> 1
+    if needed > std.i32.MAX.cast_unsigned().to_u64() {
+        set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+        return 0
+    }
+    if cch_wide_char == 0 {
+        return needed.to_u32().cast_signed()
+    }
+    if cch_wide_char.cast_unsigned().to_u64() < needed {
+        set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+        return 0
+    }
+    if !guest_write_bytes(wc_va, utf16.view_of()) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    needed.to_u32().cast_signed()
+}
+
+/// `WideCharToMultiByte(CodePage, dwFlags, lpWideCharStr, cchWideChar, lpMultiByteStr, cbMultiByte, lpDefaultChar, lpUsedDefaultChar)`.
+pub fn wide_char_to_multi_byte(
+    code_page: u32,
+    dw_flags: u32,
+    wc_va: u64,
+    cch_wide_char: i32,
+    mb_va: u64,
+    cb_multi_byte: i32,
+    default_char_va: u64,
+    used_default_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if wc_va == 0 || cch_wide_char == 0 || cch_wide_char < -1 || cb_multi_byte < 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if cb_multi_byte > 0 && (mb_va == 0 || mb_va == wc_va) {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(kind) = classify_code_page(code_page) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    match kind {
+        .Utf8StrictFlags => {
+            if default_char_va != 0 || used_default_va != 0 {
+                set_last_error_raw(ERROR_INVALID_FLAGS)
+                return 0
+            }
+            if (dw_flags & (std.u32.MAX ^ WC_ERR_INVALID_CHARS)) != 0 {
+                set_last_error_raw(ERROR_INVALID_FLAGS)
+                return 0
+            }
+        }
+        .Utf8CompatFlags => {
+            let allowed = WC_ERR_INVALID_CHARS | WC_NO_BEST_FIT_CHARS | WC_DEFAULTCHAR
+            if (dw_flags & (std.u32.MAX ^ allowed)) != 0 {
+                set_last_error_raw(ERROR_INVALID_FLAGS)
+                return 0
+            }
+        }
+        .Win1252 => {
+            let allowed = WC_ERR_INVALID_CHARS | WC_NO_BEST_FIT_CHARS | WC_DEFAULTCHAR
+            if (dw_flags & (std.u32.MAX ^ allowed)) != 0 {
+                set_last_error_raw(ERROR_INVALID_FLAGS)
+                return 0
+            }
+        }
+    }
+
+    let units: u64 = if cch_wide_char == -1 {
+        let len_no_nul = try {
+            win32_rt_base.wstr_len_u16(wc_va, MAX_CONV_ELEMENTS)?
+        } catch {
+            e => {
+                set_last_error_raw(e.win32_code())
+                return 0
+            }
+        }
+        len_no_nul + 1
+    } else {
+        let n = cch_wide_char.cast_unsigned().to_u64()
+        if n > MAX_CONV_ELEMENTS {
+            set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+            return 0
+        }
+        n
+    }
+    let raw_bytes = Vec.zeroed_u8(units * 2)
+    if !guest_read_bytes(wc_va, mut raw_bytes.view_of_mut()) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    let strict = (dw_flags & WC_ERR_INVALID_CHARS) != 0
+    let decoded = if strict {
+        let dec_res = try win32_rt_base.utf16le_to_utf8(raw_bytes.view_of())
+        match dec_res {
+            .Ok(s) => s
+            .Err(e) => {
+                let _ = e.win32_code()
+                set_last_error_raw(ERROR_NO_UNICODE_TRANSLATION)
+                return 0
+            }
+        }
+    } else {
+        let dec_res = try win32_rt_base.utf16le_to_utf8_lossy(raw_bytes.view_of())
+        match dec_res {
+            .Ok(s) => s
+            .Err(e) => {
+                let _ = e.win32_code()
+                set_last_error_raw(ERROR_NO_UNICODE_TRANSLATION)
+                return 0
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    let used_default = false
+    match kind {
+        .Utf8StrictFlags | .Utf8CompatFlags => {
+            out.push_str(decoded)
+        }
+        .Win1252 => {
+            let def_byte: u8 = if default_char_va != 0 {
+                let .Some(b) = guest_read_u8(default_char_va) else {
+                    set_last_error_raw(ERROR_NOACCESS)
+                    return 0
+                }
+                b
+            } else {
+                '?'
+            }
+            for cp in decoded.chars() {
+                match scalar_to_win1252(cp) {
+                    .Some(b) => out.push_byte(b)
+                    .None => {
+                        out.push_byte(def_byte)
+                        used_default = true
+                    }
+                }
+            }
+        }
+    }
+    if !(kind is .Utf8StrictFlags) {
+        guest_write_opt_u32(used_default_va, bool_u32(used_default))
+    }
+    let needed = out.len()
+    if needed > std.i32.MAX.cast_unsigned().to_u64() {
+        set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+        return 0
+    }
+    if cb_multi_byte == 0 {
+        return needed.to_u32().cast_signed()
+    }
+    if cb_multi_byte.cast_unsigned().to_u64() < needed {
+        set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+        return 0
+    }
+    if !guest_write_bytes(mb_va, out.view_of()) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    needed.to_u32().cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// Legacy string helpers (`lstrlen{A,W}`, `lstrcpyn{A,W}`)
+// ---------------------------------------------------------------------------
+
+/// `lstrlenA(lpString)`. Returns `0` for `NULL`.
+pub fn lstrlen_a(s_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0 { return 0 }
+    let n = (try win32_rt_base.cstr_len_u8(s_va, MAX_CONV_ELEMENTS)).ok() ?? 0
+    n.to_u32().cast_signed()
+}
+
+/// `lstrlenW(lpString)`. Returns `0` for `NULL`.
+pub fn lstrlen_w(s_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0 { return 0 }
+    let n = (try win32_rt_base.wstr_len_u16(s_va, MAX_CONV_ELEMENTS)).ok() ?? 0
+    n.to_u32().cast_signed()
+}
+
+/// `lstrcpynA(lpString1, lpString2, iMaxLength)`.
+/// Copies at most `iMaxLength - 1` bytes and always writes a trailing NUL when `iMaxLength > 0`.
+pub fn lstrcpyn_a(
+    dst_va: u64,
+    src_va: u64,
+    max_len: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst_va == 0 || src_va == 0 { return 0 }
+    if max_len <= 0 { return dst_va }
+    let limit = (max_len - 1).cast_unsigned().to_u64()
+    let i: u64 = 0
+    while i < limit {
+        let b = guest_read_u8(src_va + i) ?? 0u8
+        if b == 0u8 { break }
+        let _ = guest_write_u8(dst_va + i, b)
+        i += 1
+    }
+    let _ = guest_write_u8(dst_va + i, 0u8)
+    dst_va
+}
+
+/// `lstrcpynW(lpString1, lpString2, iMaxLength)`.
+/// Copies at most `iMaxLength - 1` UTF-16 code units and always writes a trailing NUL when `iMaxLength > 0`.
+pub fn lstrcpyn_w(
+    dst_va: u64,
+    src_va: u64,
+    max_len: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst_va == 0 || src_va == 0 { return 0 }
+    if max_len <= 0 { return dst_va }
+    let limit = (max_len - 1).cast_unsigned().to_u64()
+    let i: u64 = 0
+    while i < limit {
+        let unit = guest_read_u16(src_va + i * 2) ?? 0u16
+        if unit == 0u16 { break }
+        let _ = guest_write_u16(dst_va + i * 2, unit)
+        i += 1
+    }
+    let _ = guest_write_u16(dst_va + i * 2, 0u16)
+    dst_va
+}
+
+// ---------------------------------------------------------------------------
+// SEH / unwind forwarding and `RaiseException`
+// ---------------------------------------------------------------------------
+
+pub fn rtl_lookup_function_entry(
+    mut nt: win32_ntdll.NtdllState,
+    control_pc: u64,
+    image_base_out_va: u64,
+    history_table_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    win32_ntdll.rtl_lookup_function_entry(mut nt, control_pc, image_base_out_va, history_table_va)
+}
+
+pub fn rtl_virtual_unwind(
+    handler_type: u32,
+    image_base: u64,
+    control_pc: u64,
+    fn_entry_va: u64,
+    ctx_va: u64,
+    handler_data_out_va: u64,
+    establisher_frame_out_va: u64,
+    ctx_ptrs_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    win32_ntdll.rtl_virtual_unwind(
+        handler_type,
+        image_base,
+        control_pc,
+        fn_entry_va,
+        ctx_va,
+        handler_data_out_va,
+        establisher_frame_out_va,
+        ctx_ptrs_va,
+    )
+}
+
+pub fn rtl_capture_context(
+    ctx_va: u64,
+) needs { port_guest_mem.GuestMemSys, x86_eh.ChainHooks } {
+    win32_ntdll.rtl_capture_context(ctx_va)
+}
+
+pub fn rtl_unwind_ex(
+    mut nt: win32_ntdll.NtdllState,
+    target_frame: u64,
+    target_ip: u64,
+    exc_rec_va: u64,
+    return_value: u64,
+    orig_ctx_va: u64,
+    history_table_va: u64,
+) -> K32CallOutcome needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    map_nt_outcome(win32_ntdll.rtl_unwind_ex(
+        mut nt,
+        target_frame,
+        target_ip,
+        exc_rec_va,
+        return_value,
+        orig_ctx_va,
+        history_table_va,
+    ))
+}
+
+pub fn rtl_add_function_table(
+    mut nt: win32_ntdll.NtdllState,
+    table_addr: u64,
+    entry_count: u32,
+    base_addr: u64,
+) -> u32 {
+    win32_ntdll.rtl_add_function_table(mut nt, table_addr, entry_count, base_addr).to_u32()
+}
+
+pub fn rtl_delete_function_table(
+    mut nt: win32_ntdll.NtdllState,
+    table_or_id: u64,
+) -> u32 {
+    win32_ntdll.rtl_delete_function_table(mut nt, table_or_id).to_u32()
+}
+
+/// `RaiseException(dwExceptionCode, dwExceptionFlags, nNumberOfArguments, lpArguments)`.
+/// Masks `dwExceptionFlags` to `EXCEPTION_NONCONTINUABLE` and caps arguments at `15`.
+pub fn raise_exception(
+    code: u32,
+    flags: u32,
+    num_args: u32,
+    args_va: u64,
+) -> K32CallOutcome needs { port_guest_mem.GuestMemSys } {
+    let req = RaiseExceptionRequest.zeroed()
+    req.code = code
+    req.flags = flags & win32_abi_core.EXCEPTION_NONCONTINUABLE
+    if args_va != 0 && num_args > 0 {
+        let count = std.num.min(num_args.to_u64(), win32_abi_core.EXCEPTION_MAXIMUM_PARAMETERS)
+        let copied: u64 = 0
+        for i in 0..count {
+            let .Some(slot_va) = checked_add64(args_va, i * 8) else { break }
+            let .Some(val) = guest_read_u64(slot_va) else { break }
+            req.args[i] = val
+            copied += 1
+        }
+        req.num_args = copied.to_u32()
+    }
+    .RaiseException(req)
+}

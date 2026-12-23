@@ -1,0 +1,1016 @@
+namespace win32_kernel32
+
+@derive(Copy, Eq)
+priv struct SavedTls {
+    s0: u64
+    s1: u64
+    s2: u64
+    s3: u64
+    s8: u64
+    s9: u64
+    s10: u64
+}
+
+priv fn save_tls() -> SavedTls needs { port_guest_mem.GuestMemSys } {
+    SavedTls {
+        s0: win32_rt_base.tls_get_teb()
+        s1: win32_rt_base.tls_get_cur_cpu()
+        s2: win32_rt_base.tls_get_call_ctx()
+        s3: port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_LAST_ERROR)
+        s8: port_guest_mem.GuestMemSys.tls_get(x86_eh.TLS_SLOT_EH_CHAIN)
+        s9: port_guest_mem.GuestMemSys.tls_get(x86_eh.TLS_SLOT_ANCHOR_HEAD)
+        s10: port_guest_mem.GuestMemSys.tls_get(x86_eh.TLS_SLOT_FH4_STATE_OVERRIDE)
+    }
+}
+
+priv fn restore_tls(saved: SavedTls) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_TEB, saved.s0)
+    port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_CUR_CPU, saved.s1)
+    port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_CALL_CTX, saved.s2)
+    port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_LAST_ERROR, saved.s3)
+    port_guest_mem.GuestMemSys.tls_set(x86_eh.TLS_SLOT_EH_CHAIN, saved.s8)
+    port_guest_mem.GuestMemSys.tls_set(x86_eh.TLS_SLOT_ANCHOR_HEAD, saved.s9)
+    port_guest_mem.GuestMemSys.tls_set(x86_eh.TLS_SLOT_FH4_STATE_OVERRIDE, saved.s10)
+}
+
+priv fn alloc_test_buf(min_bytes: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    guest_vm_alloc_rw(min_bytes) ?? (0, 0)
+}
+
+priv fn write_wstr(addr: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(text)
+    assert guest_write_bytes(addr, enc.view_of())
+}
+
+priv fn write_cstr(addr: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    if !raw.is_empty() {
+        assert guest_write_bytes(addr, raw.view_of())
+    }
+    assert guest_write_u8(addr + raw.len(), 0u8)
+}
+
+@derive(Copy, Eq, Show)
+priv struct RecordedCall {
+    fn_va: u64
+    arg0: u64
+    arg1: u64
+    arg2: u64
+}
+
+priv layer ExternalHandleHook.TestToken(
+    token_handle: u64,
+    move log: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+): ExternalHandleHook {
+    fn try_close(h: u64) -> bool {
+        if h == token_handle {
+            log.with_mutex { mut v => v.push(h) }
+            return true
+        }
+        false
+    }
+}
+
+priv layer GuestCallbackRunner.Recording(
+    move log: std.sync.Shared<std.sync.Mutex<Vec<RecordedCall>>>,
+): GuestCallbackRunner {
+    fn run_callback(fn_va: u64, arg0: u64, arg1: u64, arg2: u64) -> u64 {
+        log.with_mutex { mut v => v.push(RecordedCall { fn_va, arg0, arg1, arg2 }) }
+        if fn_va == 0x2004 { 0 } else { 1 }
+    }
+}
+
+priv layer LoaderHooks.TestStub: win32_ntdll.LoaderHooks {
+    fn load_dll(_search_path: Option<str>, _flags: u32, module_name: str) -> u64 fails { win32_ntdll.LoaderError } {
+        if module_name == "sample.dll" { return 0x7001_0000 }
+        fail .DllNotFound
+    }
+
+    fn unload_dll(module_handle: u64) fails { win32_ntdll.LoaderError } {
+        if module_handle == 0x7001_0000 { return }
+        fail .DllNotFound
+    }
+
+    fn get_dll_handle(_search_path: Option<str>, module_name: str) -> u64 fails { win32_ntdll.LoaderError } {
+        if module_name == "sample.dll" { return 0x7001_0000 }
+        fail .DllNotFound
+    }
+
+    fn get_procedure_address(
+        module_handle: u64,
+        key: win32_abi_core.ExportKey,
+        _flags: u32,
+    ) -> u64 fails { win32_ntdll.LoaderError } {
+        if module_handle != 0x7001_0000 { fail .InvalidHandle }
+        match key {
+            .Name(n) => if n == "EntryA" { 0x7001_1234 } else { fail .ProcedureNotFound }
+            .Ordinal(o) => if o == 7 { 0x7001_5678 } else { fail .OrdinalNotFound }
+        }
+    }
+}
+
+priv layer ModuleInfoHooks.TestStub(
+    move refs: std.sync.Shared<std.sync.Mutex<u64>>,
+): ModuleInfoHooks {
+    fn get_module_file_name(module_handle: u64) -> Option<str> {
+        if module_handle == 0x7001_0000 { return .Some("C:\\Windows\\System32\\sample.dll") }
+        .None
+    }
+
+    fn module_from_address(addr: u64) -> Option<u64> {
+        if addr >= 0x7001_0000 && addr < 0x7002_0000 { return .Some(0x7001_0000) }
+        .None
+    }
+
+    fn add_ref(module_handle: u64) -> bool {
+        if module_handle == 0x7001_0000 {
+            refs.with_mutex { mut n => n += 1 }
+            return true
+        }
+        false
+    }
+}
+
+test "virtual memory and heap operations round trip" {
+    provide { port_guest_mem.GuestMemSys, std.sys.Fs.Empty } {
+        let tls = save_tls()
+        let nt = win32_ntdll.NtdllState.with_drive_c("/tmp")?
+        let state = Kernel32State.with_cmdline("app.exe")
+        let (buf, buf_len) = alloc_test_buf(4096)
+        assert buf != 0
+        defer {
+            let _ = guest_vm_free(buf, buf_len)
+            state.destroy()
+            nt.destroy()
+            restore_tls(tls)
+        }
+
+        let page = win32_ntdll.GUEST_PAGE_SIZE
+        let base = virtual_alloc(mut state, mut nt, 0, 3 * page, win32_ntdll.MEM_RESERVE, win32_ntdll.PAGE_READWRITE)
+        assert base != 0 && (base % win32_ntdll.ALLOCATION_GRANULARITY) == 0
+
+        let mbi = buf
+        let old_va = buf + 64
+        assert virtual_query(mut state, nt, base, mbi, 48) == 48
+        assert (guest_read_u32(mbi + 32) ?? 0) == win32_ntdll.MEM_RESERVE
+        assert (guest_read_u64(mbi + 8) ?? 0) == base
+
+        let p = virtual_alloc(mut state, mut nt, base + page, page, win32_ntdll.MEM_COMMIT, win32_ntdll.PAGE_READWRITE)
+        assert p == base + page && (guest_read_u8(p) ?? 1) == 0
+
+        let _ = guest_write_u32(old_va, 0x1234_5678)
+        assert virtual_protect(mut state, mut nt, base, 2 * page, win32_ntdll.PAGE_READONLY, old_va) == 0
+        assert (guest_read_u32(old_va) ?? 0) == 0x1234_5678
+
+        let _ = guest_write_u8(p, 42)
+        assert virtual_protect(mut state, mut nt, p, page, win32_ntdll.PAGE_READONLY, old_va) == 1
+        assert (guest_read_u32(old_va) ?? 0) == win32_ntdll.PAGE_READWRITE
+        assert virtual_query(mut state, nt, p, mbi, 48) == 48
+        assert (guest_read_u32(mbi + 36) ?? 0) == win32_ntdll.PAGE_READONLY
+        assert virtual_free(mut state, mut nt, p, page, win32_ntdll.MEM_DECOMMIT) == 1
+        assert virtual_free(mut state, mut nt, base, page, win32_ntdll.MEM_RELEASE) == 0
+        assert virtual_free(mut state, mut nt, base, 0, win32_ntdll.MEM_RELEASE) == 1
+
+        // Heap APIs + ERROR_NOT_ENOUGH_MEMORY on OOM.
+        let pheap = get_process_heap(nt)
+        assert pheap != 0
+        assert heap_destroy(mut nt, pheap) == 0
+        let h = heap_create(mut nt, 0, 0, 0)
+        assert h != 0 && h != pheap
+        let a = heap_alloc(mut nt, h, win32_ntdll.HEAP_ZERO_MEMORY, 64)
+        assert a != 0 && (guest_read_u64(a) ?? 1) == 0
+        assert heap_size(nt, h, 0, a) == 64
+        assert heap_validate(nt, h, 0, a) == 1
+        let _ = guest_write_u64(a, 0xCAFE_BABE_1234_5678)
+        let b = heap_re_alloc(mut nt, h, win32_ntdll.HEAP_ZERO_MEMORY, a, 256)
+        assert b != 0 && (guest_read_u64(b) ?? 0) == 0xCAFE_BABE_1234_5678
+        assert heap_size(nt, h, 0, b) == 256
+        set_last_error(0)
+        assert heap_alloc(mut nt, h, 0, std.u64.MAX) == 0
+        assert get_last_error() == ERROR_NOT_ENOUGH_MEMORY
+        set_last_error(0)
+        assert heap_re_alloc(mut nt, h, 0, b, std.u64.MAX) == 0
+        assert get_last_error() == ERROR_NOT_ENOUGH_MEMORY
+        assert heap_free(mut nt, h, 0, b) == 1
+        assert heap_destroy(mut nt, h) == 1
+
+        // LocalAlloc / GlobalAlloc fixed wrappers.
+        let loc = local_alloc(mut nt, LPTR, 32)
+        assert loc != 0 && (guest_read_u64(loc) ?? 1) == 0
+        assert local_free(mut nt, loc) == 0
+        assert local_free(mut nt, 0) == 0
+        let glob = global_alloc(mut nt, GPTR, 48)
+        assert glob != 0 && (guest_read_u64(glob) ?? 1) == 0
+        assert global_free(mut nt, glob) == 0
+        // Moveable flag is honestly rejected.
+        assert local_alloc(mut nt, 0x0002, 16) == 0
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+    }
+}
+
+test "file io already exists stdio sink external handle hook and dirs" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tls = save_tls()
+        let tmp = std.r#test.TempDir.with_prefix("win32_k32_io_")?
+        defer { tmp.close_quiet() }
+        let nt = win32_ntdll.NtdllState.with_drive_c(tmp.path())?
+        let state = Kernel32State.with_cmdline("io.exe")
+        let (buf, buf_len) = alloc_test_buf(8192)
+        assert buf != 0
+        defer {
+            let _ = guest_vm_free(buf, buf_len)
+            state.destroy()
+            nt.destroy()
+            restore_tls(tls)
+        }
+
+        let stdio_shared = std.sync.Shared.new_mutex(StdioBuffer.new())
+        let stdio_layer_arg = stdio_shared.share()
+        defer { stdio_shared.release_mutex() }
+        let ext_shared = std.sync.Shared.new_mutex(Vec.new())
+        let ext_layer_arg = ext_shared.share()
+        defer { ext_shared.release_mutex() }
+        let fake_token: u64 = 0x00C0_0004
+
+        provide {
+            StdioSink.Buffer(move stdio_layer_arg),
+            ExternalHandleHook.TestToken(fake_token, move ext_layer_arg),
+        } {
+            // CreateDirectoryW / SetCurrentDirectoryW / GetCurrentDirectoryW.
+            let dir_va = buf + 0
+            write_wstr(dir_va, "C:\\SubDir")
+            assert create_directory_w(nt, dir_va, 0) == 1
+            assert set_current_directory_w(mut nt, dir_va) == 1
+            let cwd_va = buf + 256
+            let cwd_len = get_current_directory_w(nt, 64, cwd_va)
+            assert cwd_len == 9
+            assert win32_rt_base.read_wstr_u16(cwd_va, 64)? == "C:\\SubDir"
+
+            // GetFullPathNameW + lpFilePart.
+            let rel_va = buf + 512
+            let full_va = buf + 640
+            let part_ptr_va = buf + 896
+            write_wstr(rel_va, "hello.bin")
+            let full_len = get_full_path_name_w(nt, rel_va, 64, full_va, part_ptr_va)
+            assert full_len == 19
+            assert win32_rt_base.read_wstr_u16(full_va, 64)? == "C:\\SubDir\\hello.bin"
+            let part_va = guest_read_u64(part_ptr_va) ?? 0
+            assert win32_rt_base.read_wstr_u16(part_va, 64)? == "hello.bin"
+
+            // CreateFileW (CREATE_ALWAYS fresh -> 0, CREATE_NEW dup -> 80, CREATE_ALWAYS overwrite -> 183).
+            let path_va = buf + 1024
+            write_wstr(path_va, "C:\\SubDir\\hello.bin")
+            let rw = win32_ntdll.GENERIC_READ | win32_ntdll.GENERIC_WRITE
+            let f1 = create_file_w(mut state, mut nt, path_va, rw, 0, 0, CREATE_ALWAYS, 0x80, 0)
+            assert f1 != INVALID_HANDLE_VALUE
+            assert get_last_error() == ERROR_SUCCESS
+            assert get_file_type(nt, f1) == FILE_TYPE_DISK
+
+            let data_va = buf + 1280
+            let count_va = buf + 1344
+            write_cstr(data_va, "hello world!")
+            assert write_file(mut state, mut nt, f1, data_va, 12, count_va, 0) == 1
+            assert (guest_read_u32(count_va) ?? 0) == 12
+            assert flush_file_buffers(nt, f1) == 1
+
+            let size_va = buf + 1360
+            assert get_file_size_ex(mut state, nt, f1, size_va) == 1
+            assert (guest_read_u64(size_va) ?? 0) == 12
+
+            let pos_va = buf + 1368
+            assert set_file_pointer_ex(mut state, mut nt, f1, 6, pos_va, FILE_BEGIN) == 1
+            assert (guest_read_u64(pos_va) ?? 0) == 6
+            let read_va = buf + 1408
+            assert read_file(mut state, mut nt, f1, read_va, 6, count_va, 0) == 1
+            assert (guest_read_u32(count_va) ?? 0) == 6
+            let _ = guest_write_u8(read_va + 6, 0)
+            assert win32_rt_base.read_cstr_u8(read_va, 16)? == "world!"
+            // Synchronous EOF returns TRUE (1) with 0 bytes read.
+            assert read_file(mut state, mut nt, f1, read_va, 6, count_va, 0) == 1
+            assert (guest_read_u32(count_va) ?? 99) == 0
+
+            // SetHandleInformation protect-from-close + DuplicateHandle.
+            let info_flags_va = buf + 1440
+            assert set_handle_information(mut nt, f1, win32_rt_base.HANDLE_FLAG_PROTECT_FROM_CLOSE, win32_rt_base.HANDLE_FLAG_PROTECT_FROM_CLOSE) == 1
+            assert get_handle_information(nt, f1, info_flags_va) == 1
+            assert (guest_read_u32(info_flags_va) ?? 0) == win32_rt_base.HANDLE_FLAG_PROTECT_FROM_CLOSE
+            assert close_handle(mut nt, f1) == 0
+            let dup_out_va = buf + 1448
+            assert duplicate_handle(mut nt, CURRENT_PROCESS_HANDLE, f1, CURRENT_PROCESS_HANDLE, dup_out_va, 0, 0, win32_ntdll.DUPLICATE_SAME_ACCESS) == 1
+            let dup_h = guest_read_u64(dup_out_va) ?? 0
+            assert dup_h != 0 && dup_h != f1
+            assert close_handle(mut nt, dup_h) == 1
+            assert set_handle_information(mut nt, f1, win32_rt_base.HANDLE_FLAG_PROTECT_FROM_CLOSE, 0) == 1
+            assert close_handle(mut nt, f1) == 1
+
+            // CREATE_NEW on existing fails with ERROR_FILE_EXISTS (80).
+            assert create_file_w(mut state, mut nt, path_va, rw, 0, 0, CREATE_NEW, 0x80, 0) == INVALID_HANDLE_VALUE
+            assert get_last_error() == ERROR_FILE_EXISTS
+
+            // OPEN_ALWAYS on existing succeeds with ERROR_ALREADY_EXISTS (183).
+            let f_open = create_file_w(mut state, mut nt, path_va, rw, 0, 0, OPEN_ALWAYS, 0x80, 0)
+            assert f_open != INVALID_HANDLE_VALUE && get_last_error() == ERROR_ALREADY_EXISTS
+            assert close_handle(mut nt, f_open) == 1
+
+            // CREATE_ALWAYS on existing truncates and succeeds with ERROR_ALREADY_EXISTS (183).
+            let f2 = create_file_w(mut state, mut nt, path_va, rw, 0, 0, CREATE_ALWAYS, 0x80, 0)
+            assert f2 != INVALID_HANDLE_VALUE && get_last_error() == ERROR_ALREADY_EXISTS
+            assert get_file_size(mut state, nt, f2, 0) == 0
+            assert close_handle(mut nt, f2) == 1
+
+            // GetFileAttributesW & DeleteFileW & RemoveDirectoryW (non-empty rejected first).
+            let attr_va = buf + 1500
+            assert get_file_attributes_w(nt, path_va) == win32_ntdll.FILE_ATTRIBUTE_NORMAL
+            assert get_file_attributes_ex_w(nt, path_va, GET_FILE_EX_INFO_STANDARD, attr_va) == 1
+            assert (guest_read_u32(attr_va) ?? 0) == win32_ntdll.FILE_ATTRIBUTE_NORMAL
+            assert remove_directory_w(nt, dir_va) == 0
+            assert get_last_error() == ERROR_DIR_NOT_EMPTY
+            assert delete_file_w(nt, path_va) == 1
+            assert remove_directory_w(nt, dir_va) == 1
+
+            // GetTempPathW returns trailing backslash and respects TMP override.
+            let tmp_out = buf + 1600
+            let tlen = get_temp_path_w(state, nt, 64, tmp_out)
+            assert win32_rt_base.read_wstr_u16(tmp_out, 64)? == "C:\\Temp\\"
+            assert tlen == 8
+
+            // Stdout WriteFile + WriteConsoleW + stderr -> StdioSink.Buffer.
+            let hout = get_std_handle(state, STD_OUTPUT_HANDLE)
+            let herr = get_std_handle(state, STD_ERROR_HANDLE)
+            assert get_file_type(nt, hout) == FILE_TYPE_CHAR
+            write_cstr(data_va, "out:")
+            assert write_file(mut state, mut nt, hout, data_va, 4, count_va, 0) == 1
+            write_wstr(data_va + 32, "ok")
+            assert write_console_w(hout, data_va + 32, 2, count_va, 0) == 1
+            assert (guest_read_u32(count_va) ?? 0) == 2
+            write_cstr(buf + 1700, "err!")
+            assert write_file(mut state, mut nt, herr, buf + 1700, 4, count_va, 0) == 1
+            assert get_acp() == 65001 && get_oemcp() == 65001 && get_console_cp() == 65001 && get_console_output_cp() == 65001
+
+            // ExternalHandleHook.try_close intercepts foreign token handles.
+            assert close_handle(mut nt, fake_token) == 1
+        }
+
+        let closed_tokens = ext_shared.with_mutex { mut v => v.clone() }
+        assert closed_tokens.len() == 1 && closed_tokens[0] == fake_token
+
+        let (out_str, err_str) = stdio_shared.with_mutex { mut b =>
+            let os = std.text.from_utf8_lossy(b.stdout.view_of())
+            let es = std.text.from_utf8_lossy(b.stderr.view_of())
+            (os, es)
+        }
+        assert out_str == "out:ok"
+        assert err_str == "err!"
+    }
+}
+
+test "cmdline env vars env strings and pointer encoding" {
+    provide { port_guest_mem.GuestMemSys } {
+        let tls = save_tls()
+        let state = Kernel32State.with_cmdline("C:\\app.exe --flag value")
+        let (buf, buf_len) = alloc_test_buf(4096)
+        assert buf != 0
+        defer {
+            let _ = guest_vm_free(buf, buf_len)
+            state.destroy()
+            assert state.is_destroyed()
+            assert state.live_env_block_count() == 0
+            restore_tls(tls)
+        }
+
+        let cmd_a = get_command_line_a(mut state)
+        let cmd_w = get_command_line_w(mut state)
+        assert cmd_a != 0 && cmd_a == get_command_line_a(mut state)
+        assert cmd_w != 0 && cmd_w == get_command_line_w(mut state)
+        assert win32_rt_base.read_cstr_u8(cmd_a, 128)? == "C:\\app.exe --flag value"
+        assert win32_rt_base.read_wstr_u16(cmd_w, 128)? == "C:\\app.exe --flag value"
+
+        let k1 = buf + 0
+        let k_up = buf + 64
+        let k_lo = buf + 128
+        let v1 = buf + 192
+        let out = buf + 256
+        write_wstr(k1, "CorpusValue")
+        write_wstr(k_up, "CORPUSVALUE")
+        write_wstr(k_lo, "corpusvalue")
+        write_wstr(v1, "CaseTest")
+
+        assert set_environment_variable_w(mut state, k1, v1) == 1
+        assert get_environment_variable_w(state, k_up, 0, 0) == 9
+        assert get_environment_variable_w(state, k_lo, out, 32) == 8
+        assert win32_rt_base.read_wstr_u16(out, 32)? == "CaseTest"
+
+        // Narrow lookup & update.
+        write_cstr(k_lo, "CORPUSVALUE")
+        assert get_environment_variable_a(state, k_lo, out, 32) == 8
+        assert win32_rt_base.read_cstr_u8(out, 32)? == "CaseTest"
+
+        // GetEnvironmentStringsW double-NUL-terminated block + FreeEnvironmentStringsW.
+        let env_w = get_environment_strings_w(mut state)
+        assert env_w != 0 && state.live_env_block_count() == 1
+        let first_entry = win32_rt_base.read_wstr_u16(env_w, 128)?
+        assert first_entry == "CorpusValue=CaseTest"
+        // Confirm second NUL terminator immediately follows the first entry.
+        assert (guest_read_u16(env_w + (first_entry.len() + 1) * 2) ?? 1u16) == 0u16
+        assert free_environment_strings_w(mut state, env_w) == 1
+        assert state.live_env_block_count() == 0
+        assert free_environment_strings_w(mut state, env_w) == 0
+
+        // Unset variable -> ERROR_ENVVAR_NOT_FOUND (203).
+        assert set_environment_variable_w(mut state, k1, 0) == 1
+        assert get_environment_variable_w(state, k1, out, 32) == 0
+        assert get_last_error() == ERROR_ENVVAR_NOT_FOUND
+
+        // EncodePointer / DecodePointer round trip.
+        let raw_ptr: u64 = 0x0000_7FF6_1234_5678
+        let enc = encode_pointer(state, raw_ptr)
+        assert enc != raw_ptr
+        assert decode_pointer(state, enc) == raw_ptr
+        assert decode_pointer(state, encode_pointer(state, 0)) == 0
+    }
+}
+
+test "tls and fls clear last error support 1088 slots and run destructors" {
+    provide { port_guest_mem.GuestMemSys } {
+        let tls = save_tls()
+        let state = Kernel32State.with_cmdline("tls.exe")
+        let (buf, buf_len) = alloc_test_buf(8192)
+        assert buf != 0
+        defer {
+            let _ = guest_vm_free(buf, buf_len)
+            state.destroy()
+            restore_tls(tls)
+        }
+
+        // TLS allocation, value set/get, and LastError clearing even when stored value is 0.
+        let slot0 = tls_alloc(mut state)
+        assert slot0 == 0
+        set_last_error(ERROR_ACCESS_DENIED)
+        assert tls_get_value(state, slot0) == 0
+        assert get_last_error() == ERROR_SUCCESS
+        assert tls_set_value(mut state, slot0, 0x1122_3344_5566_7788) == 1
+        set_last_error(ERROR_FILE_NOT_FOUND)
+        assert tls_get_value(state, slot0) == 0x1122_3344_5566_7788
+        assert get_last_error() == ERROR_SUCCESS
+
+        // Exhaust remaining 1,087 slots (64 inline + 1,024 expansion = 1,088 total).
+        for _ in 1u32..TLS_TOTAL_SLOTS {
+            let s = tls_alloc(mut state)
+            assert s != TLS_OUT_OF_INDEXES
+        }
+        assert tls_alloc(mut state) == TLS_OUT_OF_INDEXES
+        assert tls_set_value(mut state, 1087, 0xBEEF) == 1
+        assert tls_get_value(state, 1087) == 0xBEEF
+        assert tls_free(mut state, 70) == 1
+        assert tls_alloc(mut state) == 70
+        assert tls_get_value(state, 70) == 0
+
+        // Invalid / unallocated index fails with ERROR_INVALID_PARAMETER.
+        assert tls_free(mut state, 5000) == 0
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        // FLS with destructor callback invoked on FlsFree.
+        let fls_log = std.sync.Shared.new_mutex(Vec.new())
+        let fls_log_arg = fls_log.share()
+        defer { fls_log.release_mutex() }
+        provide { GuestCallbackRunner.Recording(move fls_log_arg) } {
+            let f_idx = fls_alloc(mut state, 0x3333_0000)
+            assert f_idx != FLS_OUT_OF_INDEXES
+            assert state.fls_callback(f_idx) == .Some(0x3333_0000)
+            set_last_error(ERROR_ACCESS_DENIED)
+            assert fls_get_value(state, f_idx) == 0
+            assert get_last_error() == ERROR_SUCCESS
+            assert fls_set_value(mut state, f_idx, 0x9999) == 1
+            assert fls_get_value(state, f_idx) == 0x9999
+            assert fls_free(mut state, f_idx) == 1
+        }
+        let fls_calls = fls_log.with_mutex { mut v => v.clone() }
+        assert fls_calls.len() == 1
+        assert fls_calls[0].fn_va == 0x3333_0000 && fls_calls[0].arg0 == 0x9999
+    }
+}
+
+test "events timers init once and threadpool work" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+    } {
+        let tls = save_tls()
+        let nt = win32_ntdll.NtdllState.with_drive_c("/tmp")?
+        let state = Kernel32State.with_cmdline("sync.exe")
+        let (buf, buf_len) = alloc_test_buf(8192)
+        assert buf != 0
+        defer {
+            let _ = guest_vm_free(buf, buf_len)
+            state.destroy()
+            nt.destroy()
+            restore_tls(tls)
+        }
+
+        let cb_log = std.sync.Shared.new_mutex(Vec.new())
+        let cb_log_arg = cb_log.share()
+        defer { cb_log.release_mutex() }
+        provide { GuestCallbackRunner.Recording(move cb_log_arg), ExternalHandleHook.None } {
+            // Events & WaitForSingleObject / WaitForMultipleObjects + named OpenEventW.
+            let name_va = buf + 1024
+            write_wstr(name_va, "Local\\TestEvent1")
+            let e1 = create_event_w(mut state, mut nt, 0, 1, 0, name_va)
+            let e2 = create_event_w(mut state, mut nt, 0, 0, 1, 0)
+            assert e1 != 0 && e2 != 0
+            let e1_dup = open_event_w(mut state, mut nt, 0x1F_0003, 0, name_va)
+            assert e1_dup != 0 && e1_dup != e1
+
+            assert wait_for_single_object(mut state, mut nt, e1, 0) == WAIT_TIMEOUT
+            assert set_event(nt, e1_dup) == 1
+            assert wait_for_single_object(mut state, mut nt, e1, 0) == WAIT_OBJECT_0
+
+            let arr_va = buf + 1100
+            let _ = guest_write_u64(arr_va, e1)
+            let _ = guest_write_u64(arr_va + 8, e2)
+            assert wait_for_multiple_objects(mut state, mut nt, 2, arr_va, 1, 0) == WAIT_OBJECT_0
+            // e2 was auto-reset so it is now unsignaled; e1 stays signaled.
+            assert wait_for_single_object(mut state, mut nt, e2, 0) == WAIT_TIMEOUT
+            assert wait_for_multiple_objects(mut state, mut nt, 2, arr_va, 0, 0) == WAIT_OBJECT_0
+
+            // Waitable timer.
+            let timer = create_waitable_timer_w(mut state, mut nt, 0, 0, 0)
+            assert timer != 0
+            let due_va = buf + 1200
+            let _ = guest_write_u64(due_va, (-50_000i64).cast_unsigned()) // 5 ms relative
+            assert set_waitable_timer(mut nt, timer, due_va, 0, 0, 0, 0) == 1
+            assert wait_for_single_object(mut state, mut nt, timer, 5000) == WAIT_OBJECT_0
+            assert wait_for_single_object(mut state, mut nt, timer, 0) == WAIT_TIMEOUT
+            assert cancel_waitable_timer(mut nt, timer) == 1
+            assert close_handle(mut nt, timer) == 1
+            assert close_handle(mut nt, e1_dup) == 1
+            assert close_handle(mut nt, e1) == 1
+            assert close_handle(mut nt, e2) == 1
+
+            // InitOnceBeginInitialize / InitOnceComplete exact `sync_timer.c` sequence.
+            let once_va = buf + 1280
+            let pending_va = buf + 1288
+            let ctx_va = buf + 1296
+            init_once_initialize(once_va)
+            assert init_once_begin_initialize(once_va, INIT_ONCE_CHECK_ONLY, pending_va, ctx_va) == 0
+            assert init_once_begin_initialize(once_va, INIT_ONCE_ASYNC, pending_va, 0) == 1
+            assert (guest_read_u32(pending_va) ?? 0) == 1
+            assert init_once_begin_initialize(once_va, INIT_ONCE_ASYNC, pending_va, 0) == 1
+            assert init_once_begin_initialize(once_va, 0, pending_va, 0) == 0
+            assert init_once_complete(once_va, INIT_ONCE_ASYNC | INIT_ONCE_INIT_FAILED, 0) == 0
+            assert init_once_complete(once_va, INIT_ONCE_ASYNC, 1) == 0
+            assert init_once_complete(once_va, INIT_ONCE_ASYNC, 0x104) == 1
+            assert init_once_complete(once_va, INIT_ONCE_ASYNC, 0x108) == 0
+            assert init_once_begin_initialize(once_va, INIT_ONCE_CHECK_ONLY, pending_va, ctx_va) == 1
+            assert (guest_read_u32(pending_va) ?? 1) == 0
+            assert (guest_read_u64(ctx_va) ?? 0) == 0x104
+
+            // InitOnceExecuteOnce retries after failure, then runs once on success.
+            let once2_va = buf + 1312
+            let ctx2_va = buf + 1320
+            init_once_initialize(once2_va)
+            assert init_once_execute_once(once2_va, 0x2004, 0x11, ctx2_va) == 0
+            assert init_once_execute_once(once2_va, 0x2000, 0x77, ctx2_va) == 1
+            assert init_once_execute_once(once2_va, 0x2000, 0x77, ctx2_va) == 1
+
+            // Threadpool work + QueueUserWorkItem.
+            let work = create_threadpool_work(mut state, 0x5000, 0xABCD, 0)
+            assert work != 0
+            submit_threadpool_work(mut state, work)
+            submit_threadpool_work(mut state, work)
+            assert state.pending_work_count(work) == 2
+            wait_for_threadpool_work_callbacks(mut state, work, 0)
+            assert state.pending_work_count(work) == 0
+            // Cancel pending work skips callback.
+            submit_threadpool_work(mut state, work)
+            assert state.pending_work_count(work) == 1
+            wait_for_threadpool_work_callbacks(mut state, work, 1)
+            assert state.pending_work_count(work) == 0
+            close_threadpool_work(mut state, work)
+
+            assert queue_user_work_item(0x6000, 0x42, 0) == 1
+        }
+        let calls = cb_log.with_mutex { mut v => v.clone() }
+        assert calls.len() == 5
+        assert calls[0].fn_va == 0x2004 && calls[1].fn_va == 0x2000 && calls[1].arg1 == 0x77
+        assert calls[2].fn_va == 0x5000 && calls[2].arg1 == 0xABCD
+        assert calls[3].fn_va == 0x5000 && calls[3].arg1 == 0xABCD
+        assert calls[4].fn_va == 0x6000 && calls[4].arg0 == 0x42
+    }
+}
+
+test "system info unaligned topology memory status and time" {
+    let fixed_ft = win32_abi_core.EPOCH_DIFF_100NS + 1_700_000_000u64 * 10_000_000u64
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Fixed(0, .Some(fixed_ft)),
+    } {
+        let tls = save_tls()
+        let nt_cfg = win32_ntdll.NtdllConfig.with_drive_c("/tmp")
+        nt_cfg.processor_count = 4
+        let nt = win32_ntdll.NtdllState.new(move nt_cfg)?
+        let state = Kernel32State.with_cmdline("sys.exe")
+        let (buf, buf_len) = alloc_test_buf(8192)
+        assert buf != 0
+        defer {
+            let _ = guest_vm_free(buf, buf_len)
+            state.destroy()
+            nt.destroy()
+            restore_tls(tls)
+        }
+
+        // GetSystemInfo on aligned vs odd +1 unaligned buffer.
+        let si_aligned = buf + 0
+        let si_odd = buf + 129 // odd +1 offset!
+        get_system_info(nt, si_aligned)
+        get_system_info(nt, si_odd)
+        assert (guest_read_u16(si_aligned) ?? 0) == win32_abi_core.PROCESSOR_ARCHITECTURE_AMD64
+        assert (guest_read_u32(si_aligned + 4) ?? 0) == 4096
+        assert (guest_read_u64(si_aligned + 24) ?? 0) == 0xF
+        assert (guest_read_u32(si_aligned + 32) ?? 0) == 4
+        assert (guest_read_u32(si_aligned + 40) ?? 0) == 65536
+        for i in 0u64..SYSTEM_INFO_SIZE {
+            assert (guest_read_u8(si_aligned + i) ?? 0) == (guest_read_u8(si_odd + i) ?? 255)
+        }
+
+        // GetLogicalProcessorInformationEx: short buffer -> 122, invalid -> 87, valid disjoint masks.
+        let len_va = buf + 256
+        let _ = guest_write_u32(len_va, 0)
+        assert get_logical_processor_information_ex(nt, RELATION_PROCESSOR_CORE, 0, len_va) == 0
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        let need = guest_read_u32(len_va) ?? 0
+        assert need == 4 * 48
+        let topo_va = buf + 512
+        assert get_logical_processor_information_ex(nt, RELATION_PROCESSOR_CORE, topo_va, len_va) == 1
+        let seen: u64 = 0
+        let pos: u64 = 0
+        while pos < need.to_u64() {
+            assert (guest_read_u32(topo_va + pos) ?? 99) == RELATION_PROCESSOR_CORE
+            let sz = guest_read_u32(topo_va + pos + 4) ?? 0
+            assert sz == 48
+            assert (guest_read_u16(topo_va + pos + 30) ?? 0) == 1
+            let mask = guest_read_u64(topo_va + pos + 32) ?? 0
+            assert (seen & mask) == 0
+            seen = seen | mask
+            pos += sz.to_u64()
+        }
+        assert seen == 0xF
+
+        assert get_logical_processor_information_ex(nt, 0x12345, 0, len_va) == 0
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        // GlobalMemoryStatusEx: bad dwLength -> 87, dwLength == 64 -> valid stats.
+        let mem_va = buf + 1024
+        let _ = guest_write_u32(mem_va, 32)
+        assert global_memory_status_ex(state, nt, mem_va) == 0
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        let _ = guest_write_u32(mem_va, 64)
+        assert global_memory_status_ex(state, nt, mem_va) == 1
+        let total_phys = guest_read_u64(mem_va + 8) ?? 0
+        let avail_phys = guest_read_u64(mem_va + 16) ?? 0
+        assert total_phys == win32_ntdll.DEFAULT_PHYSICAL_MEMORY_BYTES
+        assert avail_phys > 0 && avail_phys <= total_phys
+
+        // GetSystemTimePreciseAsFileTime, CompareFileTime, FileTime <-> SystemTime, GetTickCount64.
+        let ft_a = buf + 1200
+        let ft_b = buf + 1208
+        get_system_time_precise_as_file_time(ft_a)
+        get_system_time_precise_as_file_time(ft_b)
+        assert compare_file_time(ft_a, ft_b) <= 0
+        assert (guest_read_u32(ft_a + 4) ?? 0) != 0
+        let t1 = get_tick_count64()
+        let t2 = get_tick_count64()
+        assert t2 >= t1
+
+        // 1970-01-01T00:00:00.123Z is Thursday (wDayOfWeek = 4).
+        let _ = guest_write_u64(ft_a, win32_abi_core.EPOCH_DIFF_100NS + 123 * 10_000)
+        let st_va = buf + 1220
+        assert file_time_to_system_time(ft_a, st_va) == 1
+        assert (guest_read_u16(st_va + 0) ?? 0) == 1970
+        assert (guest_read_u16(st_va + 2) ?? 0) == 1
+        assert (guest_read_u16(st_va + 4) ?? 0) == 4
+        assert (guest_read_u16(st_va + 6) ?? 0) == 1
+        assert (guest_read_u16(st_va + 14) ?? 0) == 123
+        assert system_time_to_file_time(st_va, ft_b) == 1
+        assert compare_file_time(ft_a, ft_b) == 0
+    }
+}
+
+test "multibyte and widechar conversion semantics" {
+    provide { port_guest_mem.GuestMemSys } {
+        let tls = save_tls()
+        let (buf, buf_len) = alloc_test_buf(4096)
+        assert buf != 0
+        defer {
+            let _ = guest_vm_free(buf, buf_len)
+            restore_tls(tls)
+        }
+
+        // UTF-8 multi-byte ("café😀") -> UTF-16LE with cb == -1 (NUL-inclusive).
+        let src_mb = buf + 0
+        let dst_wc = buf + 256
+        let dst_mb = buf + 512
+        write_cstr(src_mb, "caf\u{00E9}\u{1F600}")
+        let need_wc = multi_byte_to_wide_char(CP_UTF8, 0, src_mb, -1, 0, 0)
+        // 'c'(1) + 'a'(1) + 'f'(1) + 'é'(1) + surrogate pair(2) + NUL(1) = 7 code units.
+        assert need_wc == 7
+        // Short buffer -> ERROR_INSUFFICIENT_BUFFER (122).
+        assert multi_byte_to_wide_char(CP_UTF8, 0, src_mb, -1, dst_wc, 4) == 0
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        assert multi_byte_to_wide_char(CP_UTF8, 0, src_mb, -1, dst_wc, 7) == 7
+        assert win32_rt_base.read_wstr_u16(dst_wc, 16)? == "caf\u{00E9}\u{1F600}"
+
+        // WideCharToMultiByte round-trip + lpUsedDefaultChar on CP_UTF8 -> 1004.
+        let used_va = buf + 768
+        assert wide_char_to_multi_byte(CP_UTF8, 0, dst_wc, -1, 0, 0, 0, used_va) == 0
+        assert get_last_error() == ERROR_INVALID_FLAGS
+        let need_mb = wide_char_to_multi_byte(CP_UTF8, 0, dst_wc, -1, 0, 0, 0, 0)
+        // 3 + 2 + 4 + 1 = 10 bytes.
+        assert need_mb == 10
+        assert wide_char_to_multi_byte(CP_UTF8, 0, dst_wc, -1, dst_mb, 5, 0, 0) == 0
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        assert wide_char_to_multi_byte(CP_UTF8, 0, dst_wc, -1, dst_mb, 10, 0, 0) == 10
+        assert win32_rt_base.read_cstr_u8(dst_mb, 16)? == "caf\u{00E9}\u{1F600}"
+
+        // Invalid UTF-8 with MB_ERR_INVALID_CHARS -> ERROR_NO_UNICODE_TRANSLATION (1113).
+        let bad_va = buf + 1024
+        let _ = guest_write_u8(bad_va, 0xFF)
+        let _ = guest_write_u8(bad_va + 1, 0xFE)
+        assert multi_byte_to_wide_char(CP_UTF8, MB_ERR_INVALID_CHARS, bad_va, 2, dst_wc, 8) == 0
+        assert get_last_error() == ERROR_NO_UNICODE_TRANSLATION
+
+        // Windows-1252 round-trip for Euro sign (0x80 <-> U+20AC) and default char replacement.
+        let _ = guest_write_u8(bad_va, 0x80)
+        assert multi_byte_to_wide_char(CP_WIN1252, 0, bad_va, 1, dst_wc, 4) == 1
+        assert (guest_read_u16(dst_wc) ?? 0) == 0x20AC
+        assert wide_char_to_multi_byte(CP_WIN1252, 0, dst_wc, 1, dst_mb, 4, 0, used_va) == 1
+        assert (guest_read_u8(dst_mb) ?? 0) == 0x80
+        assert (guest_read_u32(used_va) ?? 1) == 0
+        let _ = guest_write_u16(dst_wc, 0x3042) // 'あ' not in CP1252
+        assert wide_char_to_multi_byte(CP_WIN1252, 0, dst_wc, 1, dst_mb, 4, 0, used_va) == 1
+        assert (guest_read_u8(dst_mb) ?? 0) == '?'
+        assert (guest_read_u32(used_va) ?? 0) == 1
+    }
+}
+
+test "modules register exports on both dlls and dispatch round trip" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        LoaderHooks.TestStub,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+        StdioSink.Noop,
+        ExternalHandleHook.None,
+        GuestCallbackRunner.Unavailable,
+    } {
+        let tls = save_tls()
+        let nt = win32_ntdll.NtdllState.with_drive_c("/tmp")?
+        let cfg = Kernel32Config.new("dispatch.exe")
+        cfg.image_base = 0x0000_0001_0000_0000
+        cfg.exe_path = "C:\\dispatch.exe"
+        let state = Kernel32State.new(move cfg)
+        let (buf, buf_len) = alloc_test_buf(4096)
+        assert buf != 0
+        defer {
+            let _ = guest_vm_free(buf, buf_len)
+            state.destroy()
+            nt.destroy()
+            restore_tls(tls)
+        }
+
+        let ref_shared = std.sync.Shared.new_mutex(0u64)
+        let ref_arg = ref_shared.share()
+        defer { ref_shared.release_mutex() }
+        provide { ModuleInfoHooks.TestStub(move ref_arg) } {
+            // Export registration on BOTH kernel32.dll and kernelbase.dll.
+            let reg = win32_abi_core.DllRegistry.new()
+            let base_va: u64 = 0x0000_0001_9000_0000
+            let stride: u64 = 16
+            let count = register_exports_table(mut reg, base_va, stride)
+            assert count == KERNEL32_EXPORT_COUNT.to_u64()
+            assert count == 191
+            assert reg.builtin_count() == count * 2
+            for i in 0u64..count {
+                let name = KERNEL32_EXPORT_NAMES[i]
+                assert export_id_by_name(name) == .Some(i.to_u32())
+                let expected = win32_abi_core.ExportTarget.FnPtr(base_va + i * stride)
+                assert reg.resolve_name("kernel32.dll", name)? == expected
+                assert reg.resolve_name("kernelbase.dll", name)? == expected
+            }
+
+            // Module APIs (name, ordinal, FROM_ADDRESS, truncation, main exe handle).
+            let name_w = buf + 64
+            let sym_a = buf + 128
+            let out_h = buf + 192
+            let path_out = buf + 256
+            write_wstr(name_w, "sample.dll")
+            write_cstr(sym_a, "EntryA")
+            let hmod = load_library_w(name_w)
+            assert hmod == 0x7001_0000
+            assert get_module_handle_w(state, 0) == 0x0000_0001_0000_0000
+            assert get_proc_address(hmod, sym_a) == 0x7001_1234
+            assert get_proc_address(hmod, 7) == 0x7001_5678
+            assert get_module_handle_ex_w(
+                mut state,
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                0x7001_1234,
+                out_h,
+            ) == 1
+            assert (guest_read_u64(out_h) ?? 0) == hmod
+            assert get_module_file_name_w(state, hmod, path_out, 5) == 5
+            assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+            assert free_library(state, hmod) == 1
+
+            // Dispatch round-trip: SetLastError / GetLastError with dirty upper bits.
+            let dirty_err = 0xDEAD_BEEF_0000_0000u64 | 1234u64
+            assert dispatch_kernel32(mut state, mut nt, "SetLastError", win32_ntdll.Win64Args.from_host_call(dirty_err, 0, 0, 0, 0))
+                == .Return64(0)
+            assert dispatch_kernel32(mut state, mut nt, "GetLastError", win32_ntdll.Win64Args.from_host_call(0, 0, 0, 0, 0))
+                == .Return64(1234)
+
+            // Dispatch CreateThread -> SpawnThread, ExitProcess -> TerminateProcess, RaiseException.
+            let fake_rsp = buf + 1024
+            let _ = guest_write_u64(fake_rsp + 0x20, CREATE_SUSPENDED.to_u64())
+            let _ = guest_write_u64(fake_rsp + 0x28, buf + 512)
+            let ct = dispatch_kernel32(
+                mut state,
+                mut nt,
+                "CreateThread",
+                win32_ntdll.Win64Args.from_host_call(0, 65536, 0x4000, 0x99, fake_rsp),
+            )
+            assert ct == .SpawnThread(SpawnThreadRequest {
+                security_attrs_va: 0
+                stack_size: 65536
+                start_va: 0x4000
+                param: 0x99
+                flags: CREATE_SUSPENDED
+                thread_id_out_va: buf + 512
+            })
+
+            let ex = dispatch_kernel32(mut state, mut nt, "ExitProcess", win32_ntdll.Win64Args.from_host_call(42, 0, 0, 0, 0))
+            assert ex == .TerminateProcess(42)
+
+            let args_va = buf + 600
+            let _ = guest_write_u64(args_va, 0xAABB)
+            let rx = dispatch_kernel32(
+                mut state,
+                mut nt,
+                "RaiseException",
+                win32_ntdll.Win64Args.from_host_call(0xE06D_7363, 0xFF, 1, args_va, 0),
+            )
+            let expected_rx = RaiseExceptionRequest.zeroed()
+            expected_rx.code = 0xE06D_7363
+            expected_rx.flags = win32_abi_core.EXCEPTION_NONCONTINUABLE
+            expected_rx.num_args = 1
+            expected_rx.args[0] = 0xAABB
+            assert rx == .RaiseException(expected_rx)
+
+            // Unknown export returns Unimplemented.
+            assert dispatch_kernel32(mut state, mut nt, "NoSuchKernel32Export", win32_ntdll.Win64Args.from_host_call(0, 0, 0, 0, 0))
+                == .Unimplemented
+        }
+    }
+}
+
+test "version startup info strings teb tls sync and edge cases" {
+    let fixed_ft = win32_abi_core.EPOCH_DIFF_100NS + 1_700_000_000u64 * 10_000_000u64
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Fixed(0, .Some(fixed_ft)),
+        ExternalHandleHook.None,
+    } {
+        let tls = save_tls()
+        let nt = win32_ntdll.NtdllState.with_drive_c("/tmp")?
+        let cfg = Kernel32Config.new("edge.exe")
+        cfg.threadpool_inline_on_submit = true
+        let state = Kernel32State.new(move cfg)
+        let (buf, buf_len) = alloc_test_buf(16384)
+        let (teb_va, teb_len) = alloc_test_buf(win32_abi_core.TEB_SIZE)
+        assert buf != 0 && teb_va != 0
+        defer {
+            let _ = guest_vm_free(teb_va, teb_len)
+            let _ = guest_vm_free(buf, buf_len)
+            state.destroy()
+            nt.destroy()
+            restore_tls(tls)
+        }
+
+        // GetVersion / GetVersionEx{A,W} / IsDebuggerPresent / IsProcessorFeaturePresent.
+        assert is_debugger_present() == 0
+        assert get_version() == ((19045u32 << 16) | 10u32)
+        let ver_va = buf + 0
+        let _ = guest_write_u32(ver_va, 100)
+        assert get_version_ex_a(ver_va) == 0 && get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        let _ = guest_write_u32(ver_va, OSVERSIONINFOEXA_SIZE)
+        assert get_version_ex_a(ver_va) == 1
+        assert (guest_read_u32(ver_va + 4) ?? 0) == 10 && (guest_read_u32(ver_va + 12) ?? 0) == 19045
+        let _ = guest_write_u32(ver_va, OSVERSIONINFOEXW_SIZE)
+        assert get_version_ex_w(ver_va) == 1
+        assert (guest_read_u32(ver_va + 4) ?? 0) == 10 && (guest_read_u32(ver_va + 12) ?? 0) == 19045
+        assert is_processor_feature_present(10) == 1 // SSE2
+        assert is_processor_feature_present(14) == 1 // CMPXCHG16B
+        assert is_processor_feature_present(999) == 0
+
+        // GetStartupInfoW & GetExitCodeProcess & OutputDebugString & GetCPInfo.
+        let si_va = buf + 512
+        get_startup_info_w(state, si_va)
+        assert (guest_read_u32(si_va) ?? 0) == STARTUPINFOW_SIZE.to_u32()
+        assert (guest_read_u64(si_va + 88) ?? 0) == DEFAULT_STDOUT_HANDLE
+        let code_va = buf + 640
+        assert get_exit_code_process(nt, CURRENT_PROCESS_HANDLE, code_va) == 1
+        assert (guest_read_u32(code_va) ?? 0) == STILL_ACTIVE
+        let dbg_va = buf + 656
+        write_wstr(dbg_va, "trace-msg")
+        output_debug_string_w(mut state, dbg_va)
+        assert state.last_debug_string == "trace-msg" && state.debug_string_count == 1
+        let cp_va = buf + 704
+        assert get_cp_info(CP_UTF8, cp_va) == 1 && (guest_read_u32(cp_va) ?? 0) == 4
+        assert get_cp_info(CP_WIN1252, cp_va) == 1 && (guest_read_u32(cp_va) ?? 0) == 1
+        assert get_cp_info(99999, cp_va) == 0
+
+        // lstrlen{A,W} and lstrcpyn{A,W}.
+        let s_a = buf + 768
+        let d_a = buf + 800
+        write_cstr(s_a, "abcdef")
+        assert lstrlen_a(0) == 0 && lstrlen_a(s_a) == 6
+        assert lstrcpyn_a(d_a, s_a, 4) == d_a
+        assert win32_rt_base.read_cstr_u8(d_a, 16)? == "abc"
+        let s_w = buf + 832
+        let d_w = buf + 864
+        write_wstr(s_w, "abcdef")
+        assert lstrlen_w(0) == 0 && lstrlen_w(s_w) == 6
+        assert lstrcpyn_w(d_w, s_w, 3) == d_w
+        assert win32_rt_base.read_wstr_u16(d_w, 16)? == "ab"
+
+        // RelationGroup topology record (80 bytes).
+        let len_va = buf + 900
+        let grp_va = buf + 912
+        let _ = guest_write_u32(len_va, 0)
+        assert get_logical_processor_information_ex(nt, RELATION_GROUP, 0, len_va) == 0
+        assert (guest_read_u32(len_va) ?? 0) == 80
+        assert get_logical_processor_information_ex(nt, RELATION_GROUP, grp_va, len_va) == 1
+        assert (guest_read_u16(grp_va + 8) ?? 0) == 1 && (guest_read_u16(grp_va + 10) ?? 0) == 1
+
+        // TLS mirroring into installed TEB inline + expansion slots.
+        win32_rt_base.tls_set_teb(teb_va)
+        for _ in 0u32..65 {
+            let _ = tls_alloc(mut state)
+        }
+        assert tls_set_value(mut state, 2, 0x1234) == 1
+        assert (guest_read_u64(teb_va + win32_abi_core.TEB_TLS_SLOTS + 16) ?? 0) == 0x1234
+        assert tls_set_value(mut state, 64, 0x5678) == 1
+        let exp_ptr = guest_read_u64(teb_va + win32_abi_core.TEB_TLS_EXPANSION_SLOTS) ?? 0
+        assert exp_ptr != 0 && (guest_read_u64(exp_ptr) ?? 0) == 0x5678
+        assert tls_free(mut state, 64) == 1 && (guest_read_u64(exp_ptr) ?? 1) == 0
+
+        // Mutex, semaphore, critsec, SRW lock, thread id, Sleep(0), SwitchToThread.
+        assert get_current_thread_id() != 0
+        sleep_ms(mut state, 0)
+        let _ = switch_to_thread()
+        let mtx = create_mutex_w(mut state, mut nt, 0, 1, 0)
+        assert mtx != 0 && release_mutex(nt, mtx) == 1 && close_handle(mut nt, mtx) == 1
+        let sem = create_semaphore_w(mut state, mut nt, 0, 0, 2, 0)
+        let prev_va = buf + 1024
+        assert sem != 0 && release_semaphore(nt, sem, 1, prev_va) == 1
+        assert (guest_read_u32(prev_va) ?? 99) == 0
+        assert close_handle(mut nt, sem) == 1
+        let cs_va = buf + 1088
+        assert initialize_critical_section_ex(cs_va, 100, 0) == 1
+        enter_critical_section(cs_va)
+        assert try_enter_critical_section(cs_va) == 1
+        leave_critical_section(cs_va)
+        leave_critical_section(cs_va)
+        delete_critical_section(cs_va)
+        let srw_va = buf + 1152
+        initialize_srw_lock(srw_va)
+        assert try_acquire_srw_lock_exclusive(srw_va) == 1
+        release_srw_lock_exclusive(srw_va)
+
+        // Inline-on-submit threadpool mode + ExitThread FLS destructor.
+        let cb_log = std.sync.Shared.new_mutex(Vec.new())
+        let cb_arg = cb_log.share()
+        defer { cb_log.release_mutex() }
+        provide { GuestCallbackRunner.Recording(move cb_arg) } {
+            let w = create_threadpool_work(mut state, 0x7777, 0x12, 0)
+            submit_threadpool_work(mut state, w)
+            assert state.pending_work_count(w) == 0
+            close_threadpool_work(mut state, w)
+
+            let f = fls_alloc(mut state, 0x8888)
+            assert fls_set_value(mut state, f, 0x34) == 1
+            assert exit_thread(mut state, 7) == .TerminateThread(7)
+        }
+        let calls = cb_log.with_mutex { mut v => v.clone() }
+        assert calls.len() == 2
+        assert calls[0].fn_va == 0x7777 && calls[0].arg1 == 0x12
+        assert calls[1].fn_va == 0x8888 && calls[1].arg0 == 0x34
+    }
+}

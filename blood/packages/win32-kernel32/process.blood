@@ -1,0 +1,457 @@
+/// Win32 process, command-line, environment, error, startup info, pointer
+/// encoding, version, and processor-feature exports:
+/// - `ExitProcess`, `TerminateProcess`, `GetCurrentProcess`, `GetCurrentProcessId`,
+///   `GetExitCodeProcess`
+/// - `GetCommandLine{A,W}`
+/// - `GetEnvironmentVariable{A,W}`, `SetEnvironmentVariable{A,W}`,
+///   `GetEnvironmentStrings{,A,W}`, `FreeEnvironmentStrings{A,W}`
+/// - `GetLastError`, `SetLastError`
+/// - `IsDebuggerPresent`, `OutputDebugString{A,W}`, `GetStartupInfoW`
+/// - `EncodePointer`, `DecodePointer`
+/// - `GetVersion`, `GetVersionEx{A,W}`, `IsProcessorFeaturePresent`
+namespace win32_kernel32
+
+priv const SW_SHOWNORMAL: u16 = 1
+priv const VER_NT_WORKSTATION: u8 = 1
+
+// ---------------------------------------------------------------------------
+// Process lifecycle & identity
+// ---------------------------------------------------------------------------
+
+/// `ExitProcess(uExitCode)`. Never terminates the host process.
+pub fn exit_process(
+    mut nt: win32_ntdll.NtdllState,
+    u_exit_code: u32,
+) -> K32CallOutcome {
+    map_nt_outcome(win32_ntdll.nt_terminate_process(mut nt, CURRENT_PROCESS_HANDLE, u_exit_code))
+}
+
+/// `TerminateProcess(hProcess, uExitCode)`. Never terminates the host process.
+pub fn terminate_process(
+    mut nt: win32_ntdll.NtdllState,
+    h_process: u64,
+    u_exit_code: u32,
+) -> K32CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if h_process == CURRENT_PROCESS_HANDLE {
+        return map_nt_outcome(win32_ntdll.nt_terminate_process(mut nt, h_process, u_exit_code))
+    }
+    set_last_error_raw(ERROR_INVALID_HANDLE)
+    .Return64(0)
+}
+
+/// `GetCurrentProcess()`. Returns pseudo-handle `-1`.
+pub fn get_current_process() -> u64 {
+    CURRENT_PROCESS_HANDLE
+}
+
+/// `GetCurrentProcessId()`.
+pub fn get_current_process_id(
+    state: Kernel32State,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0 {
+        if guest_read_u64(teb_va + win32_abi_core.TEB_CLIENT_ID_PROCESS) is .Some(pid) && pid != 0 {
+            let low = (pid & 0xFFFF_FFFF).to_u32()
+            if low != 0 {
+                return low
+            }
+        }
+    }
+    state.config.pid
+}
+
+/// `GetExitCodeProcess(hProcess, lpExitCode)`.
+pub fn get_exit_code_process(
+    nt: win32_ntdll.NtdllState,
+    h_process: u64,
+    exit_code_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if exit_code_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if h_process != CURRENT_PROCESS_HANDLE {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let code = nt.exit_code ?? STILL_ACTIVE
+    if !guest_write_u32(exit_code_va, code) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    1
+}
+
+// ---------------------------------------------------------------------------
+// Command line (lazily cached in guest memory, freed by `Kernel32State.destroy`)
+// ---------------------------------------------------------------------------
+
+/// `GetCommandLineA()`.
+pub fn get_command_line_a(
+    mut state: Kernel32State,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.cmdline_a_va != 0 {
+        return state.cmdline_a_va
+    }
+    let raw = std.bytes.of_str(state.config.cmdline)
+    let .Some(need) = checked_add64(raw.len(), 1) else { return 0 }
+    let .Some((va, mapped)) = guest_vm_alloc_rw(need) else { return 0 }
+    if !raw.is_empty() {
+        let _ = guest_write_bytes(va, raw.view_of())
+    }
+    let _ = guest_write_u8(va + raw.len(), 0u8)
+    state.cmdline_a_va = va
+    state.cmdline_a_len = mapped
+    va
+}
+
+/// `GetCommandLineW()`.
+pub fn get_command_line_w(
+    mut state: Kernel32State,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.cmdline_w_va != 0 {
+        return state.cmdline_w_va
+    }
+    let encoded = win32_rt_base.utf8_to_utf16le_z(state.config.cmdline)
+    let .Some((va, mapped)) = guest_vm_alloc_rw(encoded.len()) else { return 0 }
+    let _ = guest_write_bytes(va, encoded.view_of())
+    state.cmdline_w_va = va
+    state.cmdline_w_len = mapped
+    va
+}
+
+// ---------------------------------------------------------------------------
+// Environment variables and environment blocks
+// ---------------------------------------------------------------------------
+
+/// `GetEnvironmentVariableA(lpName, lpBuffer, nSize)`.
+pub fn get_environment_variable_a(
+    state: Kernel32State,
+    lp_name: u64,
+    lp_buffer: u64,
+    n_size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(name) = read_guest_cstr(lp_name, ERROR_ENVVAR_NOT_FOUND) else { return 0 }
+    if name.is_empty() || contains_equals(name) {
+        set_last_error_raw(ERROR_ENVVAR_NOT_FOUND)
+        return 0
+    }
+    let .Some(idx) = env_find_index(state, name) else {
+        set_last_error_raw(ERROR_ENVVAR_NOT_FOUND)
+        return 0
+    }
+    let val = state.env[idx].1.clone()
+    write_sized_cstr(lp_buffer, n_size, val, true)
+}
+
+/// `GetEnvironmentVariableW(lpName, lpBuffer, nSize)`.
+pub fn get_environment_variable_w(
+    state: Kernel32State,
+    lp_name: u64,
+    lp_buffer: u64,
+    n_size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(name) = read_guest_wstr(lp_name, ERROR_ENVVAR_NOT_FOUND) else { return 0 }
+    if name.is_empty() || contains_equals(name) {
+        set_last_error_raw(ERROR_ENVVAR_NOT_FOUND)
+        return 0
+    }
+    let .Some(idx) = env_find_index(state, name) else {
+        set_last_error_raw(ERROR_ENVVAR_NOT_FOUND)
+        return 0
+    }
+    let val = state.env[idx].1.clone()
+    write_sized_wstr(lp_buffer, n_size, val, true)
+}
+
+priv fn set_env_str(
+    mut state: Kernel32State,
+    name: str,
+    value: Option<str>,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if name.is_empty() || contains_equals(name) {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    match value {
+        .None => {
+            if env_find_index(state, name) is .Some(idx) {
+                if (try state.env.remove(idx)).is_err() {
+                    set_last_error_raw(ERROR_GEN_FAILURE)
+                    return 0
+                }
+            }
+            1
+        }
+        .Some(val) => {
+            if env_find_index(state, name) is .Some(idx) {
+                let kept_key = state.env[idx].0.clone()
+                if (try state.env.replace(idx, (kept_key, val.clone()))).is_err() {
+                    set_last_error_raw(ERROR_GEN_FAILURE)
+                    return 0
+                }
+            } else {
+                state.env.push((name.clone(), val.clone()))
+            }
+            1
+        }
+    }
+}
+
+/// `SetEnvironmentVariableA(lpName, lpValue)`.
+pub fn set_environment_variable_a(
+    mut state: Kernel32State,
+    lp_name: u64,
+    lp_value: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(name) = read_guest_cstr(lp_name, ERROR_INVALID_PARAMETER) else { return 0 }
+    if lp_value == 0 {
+        return set_env_str(mut state, name, .None)
+    }
+    let .Some(val) = read_guest_cstr(lp_value, ERROR_INVALID_PARAMETER) else { return 0 }
+    set_env_str(mut state, name, .Some(val))
+}
+
+/// `SetEnvironmentVariableW(lpName, lpValue)`.
+pub fn set_environment_variable_w(
+    mut state: Kernel32State,
+    lp_name: u64,
+    lp_value: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(name) = read_guest_wstr(lp_name, ERROR_INVALID_PARAMETER) else { return 0 }
+    if lp_value == 0 {
+        return set_env_str(mut state, name, .None)
+    }
+    let .Some(val) = read_guest_wstr(lp_value, ERROR_INVALID_PARAMETER) else { return 0 }
+    set_env_str(mut state, name, .Some(val))
+}
+
+/// `GetEnvironmentStrings()` / `GetEnvironmentStringsA()`.
+/// Allocates a double-NUL-terminated narrow block in guest memory; release with
+/// `FreeEnvironmentStringsA` (or `Kernel32State.destroy`).
+pub fn get_environment_strings_a(
+    mut state: Kernel32State,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let out = std.bytes.Bytes.new()
+    if state.env.is_empty() {
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+    } else {
+        for i in 0..state.env.len() {
+            out.push_str(state.env[i].0)
+            out.push_byte('=')
+            out.push_str(state.env[i].1)
+            out.push_byte(0u8)
+        }
+        out.push_byte(0u8)
+    }
+    let .Some((va, mapped)) = guest_vm_alloc_rw(out.len()) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let _ = guest_write_bytes(va, out.view_of())
+    state.env_blocks.insert(va, mapped)
+    va
+}
+
+/// `GetEnvironmentStringsW()`.
+/// Allocates a double-NUL-terminated UTF-16LE block in guest memory; release with
+/// `FreeEnvironmentStringsW` (or `Kernel32State.destroy`).
+pub fn get_environment_strings_w(
+    mut state: Kernel32State,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let out = std.bytes.Bytes.new()
+    if state.env.is_empty() {
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+    } else {
+        for i in 0..state.env.len() {
+            port_bytes.encode_utf16_le_into(state.env[i].0, mut out)
+            out.push_u16_le(0x003Du16)
+            port_bytes.encode_utf16_le_into(state.env[i].1, mut out)
+            out.push_u16_le(0u16)
+        }
+        out.push_u16_le(0u16)
+    }
+    let .Some((va, mapped)) = guest_vm_alloc_rw(out.len()) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let _ = guest_write_bytes(va, out.view_of())
+    state.env_blocks.insert(va, mapped)
+    va
+}
+
+priv fn free_env_block(
+    mut state: Kernel32State,
+    block_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if block_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(mapped) = state.env_blocks.remove(block_va) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let _ = guest_vm_free(block_va, mapped)
+    1
+}
+
+/// `FreeEnvironmentStringsA(penv)`.
+pub fn free_environment_strings_a(
+    mut state: Kernel32State,
+    penv: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    free_env_block(mut state, penv)
+}
+
+/// `FreeEnvironmentStringsW(penv)`.
+pub fn free_environment_strings_w(
+    mut state: Kernel32State,
+    penv: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    free_env_block(mut state, penv)
+}
+
+// ---------------------------------------------------------------------------
+// Last error, diagnostics, startup info, pointers, version, CPU features
+// ---------------------------------------------------------------------------
+
+/// `GetLastError()`.
+pub fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_ntdll.rtl_get_last_win32_error()
+}
+
+/// `SetLastError(dwErrCode)`.
+pub fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_ntdll.rtl_set_last_win32_error(code)
+}
+
+/// `IsDebuggerPresent()`. Always returns `0`.
+pub fn is_debugger_present() -> u32 { 0 }
+
+/// `OutputDebugStringA(lpOutputString)`.
+pub fn output_debug_string_a(
+    mut state: Kernel32State,
+    lp_output: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if lp_output == 0 { return }
+    if (try win32_rt_base.read_cstr_u8_lossy(lp_output, MAX_DEBUG_STRING_UNITS)) is .Ok(text) {
+        state.last_debug_string = move text
+        state.debug_string_count += 1
+    }
+}
+
+/// `OutputDebugStringW(lpOutputString)`.
+pub fn output_debug_string_w(
+    mut state: Kernel32State,
+    lp_output: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if lp_output == 0 { return }
+    if (try win32_rt_base.read_wstr_u16_lossy(lp_output, MAX_DEBUG_STRING_UNITS)) is .Ok(text) {
+        state.last_debug_string = move text
+        state.debug_string_count += 1
+    }
+}
+
+/// `GetStartupInfoW(lpStartupInfo)` (104-byte Win64 `STARTUPINFOW`).
+pub fn get_startup_info_w(
+    state: Kernel32State,
+    info_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if info_va == 0 { return }
+    let buf: [u8; 104] = [0u8; 104]
+    std.bytes.store_u32_le_slice(mut buf, 0, STARTUPINFOW_SIZE.to_u32())
+    std.bytes.store_u16_le_slice(mut buf, 64, SW_SHOWNORMAL)
+    std.bytes.store_u64_le_slice(mut buf, 80, state.std_in)
+    std.bytes.store_u64_le_slice(mut buf, 88, state.std_out)
+    std.bytes.store_u64_le_slice(mut buf, 96, state.std_err)
+    let _ = guest_write_bytes(info_va, buf[0..STARTUPINFOW_SIZE])
+}
+
+/// `EncodePointer(Ptr)`.
+pub fn encode_pointer(state: Kernel32State, ptr: u64) -> u64 {
+    ptr ^ state.pointer_cookie
+}
+
+/// `DecodePointer(Ptr)`.
+pub fn decode_pointer(state: Kernel32State, ptr: u64) -> u64 {
+    ptr ^ state.pointer_cookie
+}
+
+/// `GetVersion()`. Reports Windows 10 22H2 (`10.0.19045`).
+pub fn get_version() -> u32 {
+    (win32_abi_core.OS_BUILD << 16)
+        | (win32_abi_core.OS_MINOR << 8)
+        | win32_abi_core.OS_MAJOR
+}
+
+/// `GetVersionExW(lpVersionInformation)`.
+/// Strictly requires `dwOSVersionInfoSize` of `276` (`OSVERSIONINFOW`) or `284` (`OSVERSIONINFOEXW`).
+pub fn get_version_ex_w(
+    ver_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(size) = guest_read_u32(ver_va) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if size != OSVERSIONINFOW_SIZE && size != OSVERSIONINFOEXW_SIZE {
+        set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+        return 0
+    }
+    let st = win32_ntdll.rtl_get_version(ver_va)
+    if st < 0 {
+        set_last_error_from_nt(st)
+        return 0
+    }
+    1
+}
+
+/// `GetVersionExA(lpVersionInformation)`.
+/// Strictly requires `dwOSVersionInfoSize` of `148` (`OSVERSIONINFOA`) or `156` (`OSVERSIONINFOEXA`).
+pub fn get_version_ex_a(
+    ver_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(size) = guest_read_u32(ver_va) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if size != OSVERSIONINFOA_SIZE && size != OSVERSIONINFOEXA_SIZE {
+        set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+        return 0
+    }
+    let buf: [u8; 156] = [0u8; 156]
+    std.bytes.store_u32_le_slice(mut buf, 0, size)
+    std.bytes.store_u32_le_slice(mut buf, 4, win32_abi_core.OS_MAJOR)
+    std.bytes.store_u32_le_slice(mut buf, 8, win32_abi_core.OS_MINOR)
+    std.bytes.store_u32_le_slice(mut buf, 12, win32_abi_core.OS_BUILD)
+    std.bytes.store_u32_le_slice(mut buf, 16, win32_abi_core.OS_PLATFORM_WIN32_NT)
+    if size == OSVERSIONINFOEXA_SIZE {
+        std.bytes.store_u16_le_slice(mut buf, 152, win32_abi_core.VER_SUITE_SINGLEUSERTS.to_u16())
+        buf[154] = VER_NT_WORKSTATION
+    }
+    if !guest_write_bytes(ver_va, buf[0..size.to_u64()]) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    1
+}
+
+/// `IsProcessorFeaturePresent(ProcessorFeature)`.
+/// Reports an honest baseline Win64 x86-64 / SSE2 / CMPXCHG16B feature set.
+pub fn is_processor_feature_present(feature: u32) -> u32 {
+    match feature {
+        2 // PF_COMPARE_EXCHANGE_DOUBLE
+        | 3 // PF_MMX_INSTRUCTIONS_AVAILABLE
+        | 6 // PF_XMMI_INSTRUCTIONS_AVAILABLE (SSE)
+        | 8 // PF_RDTSC_INSTRUCTION_AVAILABLE
+        | 9 // PF_PAE_ENABLED
+        | 10 // PF_XMMI64_INSTRUCTIONS_AVAILABLE (SSE2)
+        | 12 // PF_NX_ENABLED
+        | 14 // PF_COMPARE_EXCHANGE128 (CMPXCHG16B)
+        | 23 // PF_FASTFAIL_AVAILABLE
+        => 1
+        _ => 0
+    }
+}

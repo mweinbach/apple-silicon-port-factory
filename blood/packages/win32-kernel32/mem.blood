@@ -1,0 +1,295 @@
+/// Win32 virtual memory and heap exports delegating strictly to `win32_ntdll`:
+/// - `VirtualAlloc`, `VirtualFree`, `VirtualProtect`, `VirtualQuery`
+/// - `GetProcessHeap`, `HeapCreate`, `HeapDestroy`, `HeapAlloc`, `HeapReAlloc`,
+///   `HeapFree`, `HeapSize`, `HeapValidate`
+/// - `LocalAlloc`, `LocalFree`, `GlobalAlloc`, `GlobalFree` (fixed-flag wrappers)
+namespace win32_kernel32
+
+priv const FIXED_ALLOC_VALID_FLAGS: u32 = LMEM_ZEROINIT
+
+/// `VirtualAlloc(lpAddress, dwSize, flAllocationType, flProtect)`.
+pub fn virtual_alloc(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    lp_address: u64,
+    dw_size: u64,
+    fl_allocation_type: u32,
+    fl_protect: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(scratch) = ensure_scratch(mut state, 16) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let base_va = scratch
+    let size_va = scratch + 8
+    let _ = guest_write_u64(base_va, lp_address)
+    let _ = guest_write_u64(size_va, dw_size)
+    let st = win32_ntdll.nt_allocate_virtual_memory(
+        mut nt,
+        CURRENT_PROCESS_HANDLE,
+        base_va,
+        0,
+        size_va,
+        fl_allocation_type,
+        fl_protect,
+    )
+    if st < 0 {
+        set_last_error_from_nt(st)
+        return 0
+    }
+    guest_read_u64(base_va) ?? 0
+}
+
+/// `VirtualFree(lpAddress, dwSize, dwFreeType)`. Returns `1` on success, `0` on failure.
+pub fn virtual_free(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    lp_address: u64,
+    dw_size: u64,
+    dw_free_type: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if lp_address == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(scratch) = ensure_scratch(mut state, 16) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let base_va = scratch
+    let size_va = scratch + 8
+    let _ = guest_write_u64(base_va, lp_address)
+    let _ = guest_write_u64(size_va, dw_size)
+    let st = win32_ntdll.nt_free_virtual_memory(
+        mut nt,
+        CURRENT_PROCESS_HANDLE,
+        base_va,
+        size_va,
+        dw_free_type,
+    )
+    if st < 0 {
+        set_last_error_from_nt(st)
+        return 0
+    }
+    1
+}
+
+/// `VirtualProtect(lpAddress, dwSize, flNewProtect, lpflOldProtect)`.
+pub fn virtual_protect(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    lp_address: u64,
+    dw_size: u64,
+    fl_new_protect: u32,
+    lpfl_old_protect: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(scratch) = ensure_scratch(mut state, 16) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let base_va = scratch
+    let size_va = scratch + 8
+    let _ = guest_write_u64(base_va, lp_address)
+    let _ = guest_write_u64(size_va, dw_size)
+    let st = win32_ntdll.nt_protect_virtual_memory(
+        mut nt,
+        CURRENT_PROCESS_HANDLE,
+        base_va,
+        size_va,
+        fl_new_protect,
+        lpfl_old_protect,
+    )
+    if st < 0 {
+        set_last_error_from_nt(st)
+        return 0
+    }
+    1
+}
+
+/// `VirtualQuery(lpAddress, lpBuffer, dwLength)`.
+/// Returns the number of bytes written (`48`), or `0` on failure.
+pub fn virtual_query(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    lp_address: u64,
+    lp_buffer: u64,
+    dw_length: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(scratch) = ensure_scratch(mut state, 8) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let ret_va = scratch
+    let _ = guest_write_u64(ret_va, 0)
+    let st = win32_ntdll.nt_query_virtual_memory(
+        nt,
+        CURRENT_PROCESS_HANDLE,
+        lp_address,
+        win32_ntdll.MEMORY_BASIC_INFORMATION_CLASS,
+        lp_buffer,
+        dw_length,
+        ret_va,
+    )
+    if st < 0 {
+        set_last_error_from_nt(st)
+        return 0
+    }
+    guest_read_u64(ret_va) ?? 0
+}
+
+/// `GetProcessHeap()`.
+pub fn get_process_heap(nt: win32_ntdll.NtdllState) -> u64 {
+    nt.process_heap_handle()
+}
+
+/// `HeapCreate(flOptions, dwInitialSize, dwMaximumSize)`.
+pub fn heap_create(
+    mut nt: win32_ntdll.NtdllState,
+    fl_options: u32,
+    dw_initial_size: u64,
+    dw_maximum_size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    // Note: `RtlCreateHeap` parameter order is `(Flags, HeapBase, ReserveSize, CommitSize, ...)`.
+    win32_ntdll.rtl_create_heap(mut nt, fl_options, 0, dw_maximum_size, dw_initial_size, 0, 0)
+}
+
+/// `HeapDestroy(hHeap)`. Returns `1` on success, `0` on failure.
+pub fn heap_destroy(
+    mut nt: win32_ntdll.NtdllState,
+    h_heap: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    bool_u32(win32_ntdll.rtl_destroy_heap(mut nt, h_heap) == 0)
+}
+
+/// Ensure null `HeapAlloc` / `HeapReAlloc` failures report `ERROR_NOT_ENOUGH_MEMORY`
+/// while preserving specific invalid-handle / invalid-address errors.
+priv fn normalize_heap_alloc_error() needs { port_guest_mem.GuestMemSys } {
+    let err = win32_ntdll.rtl_get_last_win32_error()
+    if err != ERROR_INVALID_HANDLE && err != ERROR_INVALID_ADDRESS && err != ERROR_INVALID_PARAMETER {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+    }
+}
+
+/// `HeapAlloc(hHeap, dwFlags, dwBytes)`.
+pub fn heap_alloc(
+    mut nt: win32_ntdll.NtdllState,
+    h_heap: u64,
+    dw_flags: u32,
+    dw_bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ptr = win32_ntdll.rtl_allocate_heap(mut nt, h_heap, dw_flags, dw_bytes)
+    if ptr == 0 {
+        normalize_heap_alloc_error()
+    }
+    ptr
+}
+
+/// `HeapReAlloc(hHeap, dwFlags, lpMem, dwBytes)`.
+pub fn heap_re_alloc(
+    mut nt: win32_ntdll.NtdllState,
+    h_heap: u64,
+    dw_flags: u32,
+    lp_mem: u64,
+    dw_bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ptr = win32_ntdll.rtl_re_allocate_heap(mut nt, h_heap, dw_flags, lp_mem, dw_bytes)
+    if ptr == 0 {
+        normalize_heap_alloc_error()
+    }
+    ptr
+}
+
+/// `HeapFree(hHeap, dwFlags, lpMem)`. Returns `1` on success, `0` on failure.
+pub fn heap_free(
+    mut nt: win32_ntdll.NtdllState,
+    h_heap: u64,
+    dw_flags: u32,
+    lp_mem: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_ntdll.rtl_free_heap(mut nt, h_heap, dw_flags, lp_mem).to_u32()
+}
+
+/// `HeapSize(hHeap, dwFlags, lpMem)`. Returns `(SIZE_T)-1` on failure.
+pub fn heap_size(
+    nt: win32_ntdll.NtdllState,
+    h_heap: u64,
+    dw_flags: u32,
+    lp_mem: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    win32_ntdll.rtl_size_heap(nt, h_heap, dw_flags, lp_mem)
+}
+
+/// `HeapValidate(hHeap, dwFlags, lpMem)`. Returns `1` if valid, `0` otherwise.
+pub fn heap_validate(
+    nt: win32_ntdll.NtdllState,
+    h_heap: u64,
+    dw_flags: u32,
+    lp_mem: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_ntdll.rtl_validate_heap(nt, h_heap, dw_flags, lp_mem).to_u32()
+}
+
+priv fn alloc_fixed_process_heap(
+    mut nt: win32_ntdll.NtdllState,
+    u_flags: u32,
+    u_bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if (u_flags & (std.u32.MAX ^ FIXED_ALLOC_VALID_FLAGS)) != 0 {
+        set_last_error_raw(ERROR_NOT_SUPPORTED)
+        return 0
+    }
+    let heap_flags = if (u_flags & LMEM_ZEROINIT) != 0 {
+        win32_ntdll.HEAP_ZERO_MEMORY
+    } else {
+        0u32
+    }
+    heap_alloc(mut nt, nt.process_heap_handle(), heap_flags, u_bytes)
+}
+
+priv fn free_fixed_process_heap(
+    mut nt: win32_ntdll.NtdllState,
+    h_mem: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if h_mem == 0 {
+        return 0
+    }
+    if heap_free(mut nt, nt.process_heap_handle(), 0, h_mem) != 0 {
+        0
+    } else {
+        h_mem
+    }
+}
+
+/// `LocalAlloc(uFlags, uBytes)` (supports fixed flags `LMEM_FIXED` and `LMEM_ZEROINIT`).
+pub fn local_alloc(
+    mut nt: win32_ntdll.NtdllState,
+    u_flags: u32,
+    u_bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    alloc_fixed_process_heap(mut nt, u_flags, u_bytes)
+}
+
+/// `LocalFree(hMem)`. Returns `0` (`NULL`) on success, or `hMem` on failure.
+pub fn local_free(
+    mut nt: win32_ntdll.NtdllState,
+    h_mem: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    free_fixed_process_heap(mut nt, h_mem)
+}
+
+/// `GlobalAlloc(uFlags, dwBytes)` (supports fixed flags `GMEM_FIXED` and `GMEM_ZEROINIT`).
+pub fn global_alloc(
+    mut nt: win32_ntdll.NtdllState,
+    u_flags: u32,
+    dw_bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    alloc_fixed_process_heap(mut nt, u_flags, dw_bytes)
+}
+
+/// `GlobalFree(hMem)`. Returns `0` (`NULL`) on success, or `hMem` on failure.
+pub fn global_free(
+    mut nt: win32_ntdll.NtdllState,
+    h_mem: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    free_fixed_process_heap(mut nt, h_mem)
+}

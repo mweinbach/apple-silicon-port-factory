@@ -1,0 +1,1485 @@
+/// Win32 thread, TLS/FLS, synchronization, timer, one-time initialization,
+/// and minimal threadpool exports delegating core objects to `win32_ntdll`:
+/// - `GetCurrentThread`, `GetCurrentThreadId`, `ExitThread`, `Sleep`, `SleepEx`,
+///   `SwitchToThread`, `CreateThread`
+/// - `TlsAlloc`, `TlsFree`, `TlsGetValue`, `TlsSetValue` (1,088 slots: 64 + 1,024)
+/// - `FlsAlloc`, `FlsFree`, `FlsGetValue`, `FlsSetValue` (4,080 slots + destructors)
+/// - `CreateEvent{A,W,ExA,ExW}`, `OpenEventW`, `SetEvent`, `ResetEvent`, `PulseEvent`
+/// - `CreateMutex{A,W,ExW}`, `ReleaseMutex`
+/// - `CreateSemaphore{A,W,ExW}`, `ReleaseSemaphore`
+/// - `CreateWaitableTimer{W,ExW}`, `SetWaitableTimer`, `CancelWaitableTimer`
+/// - `WaitForSingleObject{,Ex}`, `WaitForMultipleObjects{,Ex}`
+/// - `InitializeCriticalSection{,AndSpinCount,Ex}`, `EnterCriticalSection`,
+///   `TryEnterCriticalSection`, `LeaveCriticalSection`, `DeleteCriticalSection`
+/// - `InitializeSRWLock`, `AcquireSRWLock{Exclusive,Shared}`,
+///   `TryAcquireSRWLock{Exclusive,Shared}`, `ReleaseSRWLock{Exclusive,Shared}`
+/// - `InitOnceInitialize`, `InitOnceExecuteOnce`, `InitOnceBeginInitialize`,
+///   `InitOnceComplete`
+/// - `CreateThreadpoolWork`, `SubmitThreadpoolWork`, `WaitForThreadpoolWorkCallbacks`,
+///   `CloseThreadpoolWork`, `QueueUserWorkItem`
+namespace win32_kernel32
+
+priv const CREATE_THREAD_VALID_FLAGS: u32 = CREATE_SUSPENDED | STACK_SIZE_PARAM_IS_A_RESERVATION
+priv const CREATE_EVENT_VALID_FLAGS: u32 = CREATE_EVENT_INITIAL_SET | CREATE_EVENT_MANUAL_RESET
+priv const CREATE_TIMER_VALID_FLAGS: u32 =
+    CREATE_WAITABLE_TIMER_MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+priv const TLS_INLINE_SLOTS: u32 = 64
+priv const TLS_EXPANSION_BYTES: u64 = 1024 * 8
+priv const TP_WORK_HANDLE_STRIDE: u64 = 0x10
+
+// `RTL_RUN_ONCE` / `INIT_ONCE` low 2-bit state tags.
+priv const RUN_ONCE_STATE_MASK: u64 = 0x3
+priv const RUN_ONCE_UNINIT: u64 = 0x0
+priv const RUN_ONCE_SYNC_IN_PROGRESS: u64 = 0x1
+priv const RUN_ONCE_COMPLETE: u64 = 0x2
+priv const RUN_ONCE_ASYNC_IN_PROGRESS: u64 = 0x3
+priv const RUN_ONCE_SPIN_ITERS: u32 = 64
+priv const RUN_ONCE_SLEEP_NS: u64 = 100_000
+
+// ---------------------------------------------------------------------------
+// Threads and delays
+// ---------------------------------------------------------------------------
+
+/// `GetCurrentThread()`. Returns pseudo-handle `-2`.
+pub fn get_current_thread() -> u64 {
+    CURRENT_THREAD_HANDLE
+}
+
+/// `GetCurrentThreadId()`. Truncates/maps `port_guest_mem.thr_self_id()` to a non-zero `u32`.
+pub fn get_current_thread_id() -> u32 needs { port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.thr_self_id()
+    let low = (raw & 0xFFFF_FFFF).to_u32()
+    if low != 0 {
+        return low
+    }
+    let hi = ((raw >> 32) & 0xFFFF_FFFF).to_u32()
+    if hi != 0 { hi } else { 1 }
+}
+
+/// `ExitThread(dwExitCode)`. Runs the calling thread's FLS destructors and returns
+/// `K32CallOutcome.TerminateThread(dwExitCode)` without terminating the host thread.
+pub fn exit_thread(
+    mut state: Kernel32State,
+    dw_exit_code: u32,
+) -> K32CallOutcome needs { port_guest_mem.GuestMemSys, GuestCallbackRunner } {
+    run_fls_destructors_for_current_thread(mut state)
+    map_nt_outcome(win32_ntdll.nt_terminate_thread(CURRENT_THREAD_HANDLE, dw_exit_code))
+}
+
+/// Convert Win32 milliseconds (`0..=INFINITE`) into a relative negative NT 100ns `i64`
+/// (with `INFINITE` mapping to `i64.MIN` for `SleepEx`).
+@overflow(wrap)
+priv fn ms_to_nt_relative_100ns(ms: u32) -> u64 {
+    if ms == 0 {
+        return 0
+    }
+    if ms == INFINITE {
+        return 0x8000_0000_0000_0000u64
+    }
+    0u64 - (ms.to_u64() * 10_000)
+}
+
+/// `SleepEx(dwMilliseconds, bAlertable)`.
+pub fn sleep_ex(
+    mut state: Kernel32State,
+    dw_milliseconds: u32,
+    b_alertable: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    if dw_milliseconds == 0 && b_alertable == 0 {
+        let _ = win32_ntdll.nt_yield_execution()
+        return 0
+    }
+    let .Some(scratch) = ensure_scratch(mut state, 8) else { return 0 }
+    let _ = guest_write_u64(scratch, ms_to_nt_relative_100ns(dw_milliseconds))
+    let st = win32_ntdll.nt_delay_execution(if b_alertable != 0 { 1 } else { 0 }, scratch)
+    if st == win32_ntdll.STATUS_USER_APC { WAIT_IO_COMPLETION } else { 0 }
+}
+
+/// `Sleep(dwMilliseconds)`.
+pub fn sleep_ms(
+    mut state: Kernel32State,
+    dw_milliseconds: u32,
+) needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    let _ = sleep_ex(mut state, dw_milliseconds, 0)
+}
+
+/// `SwitchToThread()`.
+pub fn switch_to_thread() -> u32 needs { port_guest_mem.GuestMemSys } {
+    bool_u32(win32_ntdll.nt_yield_execution() == win32_ntdll.STATUS_SUCCESS)
+}
+
+/// `CreateThread(lpThreadAttributes, dwStackSize, lpStartAddress, lpParameter, dwCreationFlags, lpThreadId)`.
+/// Validates arguments and emits `K32CallOutcome.SpawnThread` for the embedding runner
+/// (which either creates a real thread or returns `0` with `ERROR_NOT_SUPPORTED`).
+pub fn create_thread(
+    security_attrs_va: u64,
+    stack_size: u64,
+    start_va: u64,
+    param: u64,
+    flags: u32,
+    thread_id_out_va: u64,
+) -> K32CallOutcome needs { port_guest_mem.GuestMemSys } {
+    if start_va == 0 || (flags & (std.u32.MAX ^ CREATE_THREAD_VALID_FLAGS)) != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return .Return64(0)
+    }
+    .SpawnThread(SpawnThreadRequest {
+        security_attrs_va
+        stack_size
+        start_va
+        param
+        flags
+        thread_id_out_va
+    })
+}
+
+// ---------------------------------------------------------------------------
+// TLS (`TlsAlloc`, `TlsFree`, `TlsGetValue`, `TlsSetValue` — 1,088 slots)
+// ---------------------------------------------------------------------------
+
+priv fn tls_is_allocated(state: Kernel32State, idx: u32) -> bool {
+    if idx >= TLS_TOTAL_SLOTS { return false }
+    let word = (idx >> 6).to_u64()
+    let bit = 1u64 << (idx & 63)
+    (state.tls_bits[word] & bit) != 0
+}
+
+priv fn remember_teb(mut state: Kernel32State, teb_va: u64) {
+    if teb_va == 0 { return }
+    if !state.tls_seen_tebs.contains(teb_va) {
+        state.tls_seen_tebs.push(teb_va)
+    }
+}
+
+priv fn ensure_teb_tls_expansion(
+    mut state: Kernel32State,
+    teb_va: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let field_va = teb_va + win32_abi_core.TEB_TLS_EXPANSION_SLOTS
+    if guest_read_u64(field_va) is .Some(existing) && existing != 0 {
+        return .Some(existing)
+    }
+    let .Some((va, mapped)) = guest_vm_alloc_rw(TLS_EXPANSION_BYTES) else { return .None }
+    if (try port_guest_mem.zero(va, TLS_EXPANSION_BYTES)).is_err() {
+        let _ = guest_vm_free(va, mapped)
+        return .None
+    }
+    let _ = guest_write_u64(field_va, va)
+    state.tls_expansion_allocs.push((va, mapped))
+    .Some(va)
+}
+
+priv fn write_teb_tls_slot(
+    mut state: Kernel32State,
+    teb_va: u64,
+    idx: u32,
+    val: u64,
+    allocate_expansion: bool,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if teb_va == 0 { return true }
+    remember_teb(mut state, teb_va)
+    if idx < TLS_INLINE_SLOTS {
+        return guest_write_u64(teb_va + win32_abi_core.TEB_TLS_SLOTS + idx.to_u64() * 8, val)
+    }
+    let exp_va = if allocate_expansion {
+        let .Some(p) = ensure_teb_tls_expansion(mut state, teb_va) else { return false }
+        p
+    } else {
+        let .Some(p) = guest_read_u64(teb_va + win32_abi_core.TEB_TLS_EXPANSION_SLOTS) else { return true }
+        if p == 0 { return true }
+        p
+    }
+    guest_write_u64(exp_va + (idx - TLS_INLINE_SLOTS).to_u64() * 8, val)
+}
+
+priv fn read_teb_tls_slot(teb_va: u64, idx: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if idx < TLS_INLINE_SLOTS {
+        return guest_read_u64(teb_va + win32_abi_core.TEB_TLS_SLOTS + idx.to_u64() * 8) ?? 0
+    }
+    let .Some(exp_va) = guest_read_u64(teb_va + win32_abi_core.TEB_TLS_EXPANSION_SLOTS) else { return 0 }
+    if exp_va == 0 { return 0 }
+    guest_read_u64(exp_va + (idx - TLS_INLINE_SLOTS).to_u64() * 8) ?? 0
+}
+
+priv fn clear_tls_slot_everywhere(
+    mut state: Kernel32State,
+    idx: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let tids = state.tls_values.keys()
+    for tid in tids {
+        if state.tls_values.remove(tid) is .Some(slots) {
+            let _ = slots.remove(idx)
+            if !slots.is_empty() {
+                state.tls_values.insert(tid, move slots)
+            }
+        }
+    }
+    let cur_teb = win32_rt_base.tls_get_teb()
+    if cur_teb != 0 {
+        let _ = write_teb_tls_slot(mut state, cur_teb, idx, 0, false)
+    }
+    let tebs: Vec<u64> = Vec.with_capacity(state.tls_seen_tebs.len())
+    for t in state.tls_seen_tebs {
+        tebs.push(t)
+    }
+    for t in tebs {
+        let _ = write_teb_tls_slot(mut state, t, idx, 0, false)
+    }
+}
+
+/// `TlsAlloc()`. Returns `TLS_OUT_OF_INDEXES` (`0xFFFF_FFFF`) when all 1,088 slots are in use.
+pub fn tls_alloc(
+    mut state: Kernel32State,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    for w in 0u64..17 {
+        let bits = state.tls_bits[w]
+        if bits != std.u64.MAX {
+            for b in 0u32..64 {
+                let mask = 1u64 << b
+                if (bits & mask) == 0 {
+                    let idx = (w.to_u32() * 64) + b
+                    state.tls_bits[w] = bits | mask
+                    clear_tls_slot_everywhere(mut state, idx)
+                    return idx
+                }
+            }
+        }
+    }
+    set_last_error_raw(ERROR_NO_MORE_ITEMS)
+    TLS_OUT_OF_INDEXES
+}
+
+/// `TlsFree(dwTlsIndex)`.
+pub fn tls_free(
+    mut state: Kernel32State,
+    idx: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !tls_is_allocated(state, idx) {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    clear_tls_slot_everywhere(mut state, idx)
+    let word = (idx >> 6).to_u64()
+    let bit = 1u64 << (idx & 63)
+    state.tls_bits[word] = state.tls_bits[word] & (std.u64.MAX ^ bit)
+    1
+}
+
+/// `TlsGetValue(dwTlsIndex)`.
+/// Per Microsoft Learn, clears `LastError` to `0` (`ERROR_SUCCESS`) on success even
+/// when the stored value is `0`.
+pub fn tls_get_value(
+    state: Kernel32State,
+    idx: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !tls_is_allocated(state, idx) {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    set_last_error_raw(ERROR_SUCCESS)
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0 {
+        return read_teb_tls_slot(teb_va, idx)
+    }
+    let tid = current_tid_u64()
+    let .Some(slots) = state.tls_values.get_view(tid) else { return 0 }
+    slots.get_cloned(idx) ?? 0
+}
+
+/// `TlsSetValue(dwTlsIndex, lpTlsValue)`.
+pub fn tls_set_value(
+    mut state: Kernel32State,
+    idx: u32,
+    val: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !tls_is_allocated(state, idx) {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0 {
+        if !write_teb_tls_slot(mut state, teb_va, idx, val, val != 0) {
+            set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+            return 0
+        }
+    }
+    let tid = current_tid_u64()
+    let slots = match state.tls_values.remove(tid) {
+        .Some(existing) => move existing
+        .None => Map.new()
+    }
+    slots.insert(idx, val)
+    state.tls_values.insert(tid, move slots)
+    1
+}
+
+// ---------------------------------------------------------------------------
+// FLS (`FlsAlloc`, `FlsFree`, `FlsGetValue`, `FlsSetValue` — 4,080 slots)
+// ---------------------------------------------------------------------------
+
+priv fn fls_is_allocated(state: Kernel32State, idx: u32) -> bool {
+    if idx >= FLS_MAXIMUM_AVAILABLE { return false }
+    let word = (idx >> 6).to_u64()
+    let bit = 1u64 << (idx & 63)
+    (state.fls_bits[word] & bit) != 0
+}
+
+/// Return the registered destructor callback VA for an allocated FLS slot, if any.
+pub fn Kernel32State.fls_callback(state: Kernel32State, idx: u32) -> Option<u64> {
+    if !fls_is_allocated(state, idx) { return .None }
+    state.fls_callbacks.get_cloned(idx)
+}
+
+/// Invoke optional FLS destructors for all non-zero FLS slots owned by the calling thread,
+/// clearing the calling thread's FLS table first.
+pub fn run_fls_destructors_for_current_thread(
+    mut state: Kernel32State,
+) needs { port_guest_mem.GuestMemSys, GuestCallbackRunner } {
+    let tid = current_tid_u64()
+    let .Some(slots) = state.fls_values.remove(tid) else { return }
+    let pending: Vec<(u64, u64)> = Vec.new()
+    let keys = slots.keys()
+    for idx in keys {
+        if slots.get_cloned(idx) is .Some(val) && val != 0 {
+            if state.fls_callbacks.get_cloned(idx) is .Some(cb) && cb != 0 {
+                pending.push((cb, val))
+            }
+        }
+    }
+    for item in pending {
+        let _ = GuestCallbackRunner.run_callback(item.0, item.1, 0, 0)
+    }
+}
+
+/// `FlsAlloc(lpCallback)`. Returns `FLS_OUT_OF_INDEXES` (`0xFFFF_FFFF`) when exhausted.
+pub fn fls_alloc(
+    mut state: Kernel32State,
+    lp_callback: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    for w in 0u64..64 {
+        let bits = state.fls_bits[w]
+        if bits != std.u64.MAX {
+            for b in 0u32..64 {
+                let idx = (w.to_u32() * 64) + b
+                if idx >= FLS_MAXIMUM_AVAILABLE {
+                    set_last_error_raw(ERROR_NO_MORE_ITEMS)
+                    return FLS_OUT_OF_INDEXES
+                }
+                let mask = 1u64 << b
+                if (bits & mask) == 0 {
+                    state.fls_bits[w] = bits | mask
+                    if lp_callback != 0 {
+                        state.fls_callbacks.insert(idx, lp_callback)
+                    } else {
+                        let _ = state.fls_callbacks.remove(idx)
+                    }
+                    return idx
+                }
+            }
+        }
+    }
+    set_last_error_raw(ERROR_NO_MORE_ITEMS)
+    FLS_OUT_OF_INDEXES
+}
+
+/// `FlsFree(dwFlsIndex)`.
+/// Invokes the slot's destructor callback (if any) for every thread holding a non-null value.
+pub fn fls_free(
+    mut state: Kernel32State,
+    idx: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, GuestCallbackRunner } {
+    if !fls_is_allocated(state, idx) {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let cb = state.fls_callbacks.remove(idx) ?? 0
+    let values_to_destroy: Vec<u64> = Vec.new()
+    let tids = state.fls_values.keys()
+    for tid in tids {
+        if state.fls_values.remove(tid) is .Some(slots) {
+            if slots.remove(idx) is .Some(val) && val != 0 && cb != 0 {
+                values_to_destroy.push(val)
+            }
+            if !slots.is_empty() {
+                state.fls_values.insert(tid, move slots)
+            }
+        }
+    }
+    let word = (idx >> 6).to_u64()
+    let bit = 1u64 << (idx & 63)
+    state.fls_bits[word] = state.fls_bits[word] & (std.u64.MAX ^ bit)
+    for val in values_to_destroy {
+        let _ = GuestCallbackRunner.run_callback(cb, val, 0, 0)
+    }
+    1
+}
+
+/// `FlsGetValue(dwFlsIndex)`. Clears `LastError` to `0` on success.
+pub fn fls_get_value(
+    state: Kernel32State,
+    idx: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !fls_is_allocated(state, idx) {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    set_last_error_raw(ERROR_SUCCESS)
+    let tid = current_tid_u64()
+    let .Some(slots) = state.fls_values.get_view(tid) else { return 0 }
+    slots.get_cloned(idx) ?? 0
+}
+
+/// `FlsSetValue(dwFlsIndex, lpFlsData)`.
+pub fn fls_set_value(
+    mut state: Kernel32State,
+    idx: u32,
+    val: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !fls_is_allocated(state, idx) {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let tid = current_tid_u64()
+    let slots = match state.fls_values.remove(tid) {
+        .Some(existing) => move existing
+        .None => Map.new()
+    }
+    slots.insert(idx, val)
+    state.fls_values.insert(tid, move slots)
+    1
+}
+
+// ---------------------------------------------------------------------------
+// Named sync object table helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum NamedLookup {
+    NotFound
+    TypeMismatch
+    Opened(u64)
+}
+
+priv fn try_open_named_sync(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    name: str,
+    expected_kind: win32_rt_base.HandleKind,
+    inherit: bool,
+) -> NamedLookup needs { port_guest_mem.GuestMemSys } {
+    let .Some(entry) = state.named_sync.remove(name) else {
+        return .NotFound
+    }
+    let live: Vec<u64> = Vec.with_capacity(entry.handles.len() + 1)
+    for h in entry.handles {
+        if nt.handles.is_live(h) {
+            live.push(h)
+        }
+    }
+    if live.is_empty() {
+        return .NotFound
+    }
+    if entry.kind != expected_kind {
+        state.named_sync.insert(name.clone(), NamedSyncEntry { kind: entry.kind, handles: move live })
+        return .TypeMismatch
+    }
+    let flags = if inherit { win32_rt_base.HANDLE_FLAG_INHERIT } else { 0u32 }
+    let dup = try {
+        nt.handles.duplicate_with_flags(live[0], flags)?
+    } catch {
+        e => {
+            state.named_sync.insert(name.clone(), NamedSyncEntry { kind: entry.kind, handles: move live })
+            set_last_error_raw(e.win32_code())
+            return .Opened(0)
+        }
+    }
+    live.push(dup)
+    state.named_sync.insert(name.clone(), NamedSyncEntry { kind: entry.kind, handles: move live })
+    .Opened(dup)
+}
+
+priv fn register_named_sync(
+    mut state: Kernel32State,
+    name: str,
+    kind: win32_rt_base.HandleKind,
+    handle: u64,
+) {
+    let handles: Vec<u64> = Vec.with_capacity(2)
+    handles.push(handle)
+    state.named_sync.insert(name.clone(), NamedSyncEntry { kind, handles: move handles })
+}
+
+priv fn read_opt_sync_name(
+    name_va: u64,
+    is_wide: bool,
+) -> Result<Option<str>, ()> needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0 {
+        return .Ok(.None)
+    }
+    let opt = if is_wide {
+        read_guest_wstr(name_va, ERROR_INVALID_PARAMETER)
+    } else {
+        read_guest_cstr(name_va, ERROR_INVALID_PARAMETER)
+    }
+    match opt {
+        .Some(s) => .Ok(if s.is_empty() { .None } else { .Some(s) })
+        .None => .Err(())
+    }
+}
+
+priv fn write_opt_sync_oa(
+    scratch: u64,
+    inherit: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !inherit { return 0 }
+    let oa_va = scratch + 16
+    let _ = write_object_attrs(oa_va, 0, win32_ntdll.OBJ_INHERIT)
+    oa_va
+}
+
+// ---------------------------------------------------------------------------
+// Events, mutexes, semaphores, waitable timers
+// ---------------------------------------------------------------------------
+
+priv fn create_event_common(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    sa_va: u64,
+    manual_reset: bool,
+    initial_state: bool,
+    name_va: u64,
+    desired_access: u32,
+    is_wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(name_opt) = read_opt_sync_name(name_va, is_wide) else { return 0 }
+    let inherit = security_attrs_inherit(sa_va)
+    if name_opt is .Some(name) {
+        match try_open_named_sync(mut state, mut nt, name, .Event, inherit) {
+            .Opened(h) => {
+                if h != 0 {
+                    set_last_error_raw(ERROR_ALREADY_EXISTS)
+                }
+                return h
+            }
+            .TypeMismatch => {
+                set_last_error_raw(ERROR_INVALID_HANDLE)
+                return 0
+            }
+            .NotFound => {}
+        }
+    }
+    let .Some(scratch) = ensure_scratch(mut state, 64) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let out_va = scratch
+    let oa_va = write_opt_sync_oa(scratch, inherit)
+    let ev_type = if manual_reset {
+        win32_ntdll.EVENT_TYPE_NOTIFICATION
+    } else {
+        win32_ntdll.EVENT_TYPE_SYNCHRONIZATION
+    }
+    let st = win32_ntdll.nt_create_event(
+        mut nt,
+        out_va,
+        desired_access,
+        oa_va,
+        ev_type,
+        if initial_state { 1 } else { 0 },
+    )
+    if st < 0 {
+        set_last_error_from_nt(st)
+        return 0
+    }
+    let handle = guest_read_u64(out_va) ?? 0
+    if name_opt is .Some(name) && handle != 0 {
+        register_named_sync(mut state, name, .Event, handle)
+    }
+    set_last_error_raw(ERROR_SUCCESS)
+    handle
+}
+
+/// `CreateEventA(lpEventAttributes, bManualReset, bInitialState, lpName)`.
+pub fn create_event_a(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    sa_va: u64,
+    manual_reset: u32,
+    initial_state: u32,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    create_event_common(mut state, mut nt, sa_va, manual_reset != 0, initial_state != 0, name_va, 0x1F_0003, false)
+}
+
+/// `CreateEventW(lpEventAttributes, bManualReset, bInitialState, lpName)`.
+pub fn create_event_w(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    sa_va: u64,
+    manual_reset: u32,
+    initial_state: u32,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    create_event_common(mut state, mut nt, sa_va, manual_reset != 0, initial_state != 0, name_va, 0x1F_0003, true)
+}
+
+/// `CreateEventExA(lpEventAttributes, lpName, dwFlags, dwDesiredAccess)`.
+pub fn create_event_ex_a(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    sa_va: u64,
+    name_va: u64,
+    flags: u32,
+    desired_access: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if (flags & (std.u32.MAX ^ CREATE_EVENT_VALID_FLAGS)) != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    create_event_common(
+        mut state,
+        mut nt,
+        sa_va,
+        (flags & CREATE_EVENT_MANUAL_RESET) != 0,
+        (flags & CREATE_EVENT_INITIAL_SET) != 0,
+        name_va,
+        desired_access,
+        false,
+    )
+}
+
+/// `CreateEventExW(lpEventAttributes, lpName, dwFlags, dwDesiredAccess)`.
+pub fn create_event_ex_w(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    sa_va: u64,
+    name_va: u64,
+    flags: u32,
+    desired_access: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if (flags & (std.u32.MAX ^ CREATE_EVENT_VALID_FLAGS)) != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    create_event_common(
+        mut state,
+        mut nt,
+        sa_va,
+        (flags & CREATE_EVENT_MANUAL_RESET) != 0,
+        (flags & CREATE_EVENT_INITIAL_SET) != 0,
+        name_va,
+        desired_access,
+        true,
+    )
+}
+
+/// `OpenEventW(dwDesiredAccess, bInheritHandle, lpName)`.
+pub fn open_event_w(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    _desired_access: u32,
+    inherit_handle: u32,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(name) = read_guest_wstr(name_va, ERROR_INVALID_PARAMETER) else { return 0 }
+    if name.is_empty() {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    match try_open_named_sync(mut state, mut nt, name, .Event, inherit_handle != 0) {
+        .Opened(h) => h
+        .TypeMismatch => {
+            set_last_error_raw(ERROR_INVALID_HANDLE)
+            0
+        }
+        .NotFound => {
+            set_last_error_raw(ERROR_FILE_NOT_FOUND)
+            0
+        }
+    }
+}
+
+/// `SetEvent(hEvent)`.
+pub fn set_event(nt: win32_ntdll.NtdllState, h_event: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let st = win32_ntdll.nt_set_event(nt, h_event, 0)
+    if st < 0 { set_last_error_from_nt(st); return 0 }
+    1
+}
+
+/// `ResetEvent(hEvent)`.
+pub fn reset_event(nt: win32_ntdll.NtdllState, h_event: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let st = win32_ntdll.nt_reset_event(nt, h_event, 0)
+    if st < 0 { set_last_error_from_nt(st); return 0 }
+    1
+}
+
+/// `PulseEvent(hEvent)`.
+pub fn pulse_event(nt: win32_ntdll.NtdllState, h_event: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let st = win32_ntdll.nt_pulse_event(nt, h_event, 0)
+    if st < 0 { set_last_error_from_nt(st); return 0 }
+    1
+}
+
+priv fn create_mutex_common(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    sa_va: u64,
+    initial_owner: bool,
+    name_va: u64,
+    desired_access: u32,
+    is_wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(name_opt) = read_opt_sync_name(name_va, is_wide) else { return 0 }
+    let inherit = security_attrs_inherit(sa_va)
+    if name_opt is .Some(name) {
+        match try_open_named_sync(mut state, mut nt, name, .Mutex, inherit) {
+            .Opened(h) => {
+                if h != 0 { set_last_error_raw(ERROR_ALREADY_EXISTS) }
+                return h
+            }
+            .TypeMismatch => { set_last_error_raw(ERROR_INVALID_HANDLE); return 0 }
+            .NotFound => {}
+        }
+    }
+    let .Some(scratch) = ensure_scratch(mut state, 64) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let out_va = scratch
+    let oa_va = write_opt_sync_oa(scratch, inherit)
+    let st = win32_ntdll.nt_create_mutant(mut nt, out_va, desired_access, oa_va, if initial_owner { 1 } else { 0 })
+    if st < 0 { set_last_error_from_nt(st); return 0 }
+    let handle = guest_read_u64(out_va) ?? 0
+    if name_opt is .Some(name) && handle != 0 {
+        register_named_sync(mut state, name, .Mutex, handle)
+    }
+    set_last_error_raw(ERROR_SUCCESS)
+    handle
+}
+
+/// `CreateMutexA(lpMutexAttributes, bInitialOwner, lpName)`.
+pub fn create_mutex_a(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    sa_va: u64,
+    initial_owner: u32,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    create_mutex_common(mut state, mut nt, sa_va, initial_owner != 0, name_va, 0x1F_0001, false)
+}
+
+/// `CreateMutexW(lpMutexAttributes, bInitialOwner, lpName)`.
+pub fn create_mutex_w(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    sa_va: u64,
+    initial_owner: u32,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    create_mutex_common(mut state, mut nt, sa_va, initial_owner != 0, name_va, 0x1F_0001, true)
+}
+
+/// `CreateMutexExW(lpMutexAttributes, lpName, dwFlags, dwDesiredAccess)`.
+pub fn create_mutex_ex_w(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    sa_va: u64,
+    name_va: u64,
+    flags: u32,
+    desired_access: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if (flags & (std.u32.MAX ^ CREATE_MUTEX_INITIAL_OWNER)) != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    create_mutex_common(mut state, mut nt, sa_va, (flags & CREATE_MUTEX_INITIAL_OWNER) != 0, name_va, desired_access, true)
+}
+
+/// `ReleaseMutex(hMutex)`.
+pub fn release_mutex(nt: win32_ntdll.NtdllState, h_mutex: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let st = win32_ntdll.nt_release_mutant(nt, h_mutex, 0)
+    if st < 0 { set_last_error_from_nt(st); return 0 }
+    1
+}
+
+priv fn create_semaphore_common(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    sa_va: u64,
+    initial_count: i32,
+    max_count: i32,
+    name_va: u64,
+    desired_access: u32,
+    is_wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if max_count <= 0 || initial_count < 0 || initial_count > max_count {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Ok(name_opt) = read_opt_sync_name(name_va, is_wide) else { return 0 }
+    let inherit = security_attrs_inherit(sa_va)
+    if name_opt is .Some(name) {
+        match try_open_named_sync(mut state, mut nt, name, .Semaphore, inherit) {
+            .Opened(h) => {
+                if h != 0 { set_last_error_raw(ERROR_ALREADY_EXISTS) }
+                return h
+            }
+            .TypeMismatch => { set_last_error_raw(ERROR_INVALID_HANDLE); return 0 }
+            .NotFound => {}
+        }
+    }
+    let .Some(scratch) = ensure_scratch(mut state, 64) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let out_va = scratch
+    let oa_va = write_opt_sync_oa(scratch, inherit)
+    let st = win32_ntdll.nt_create_semaphore(mut nt, out_va, desired_access, oa_va, initial_count, max_count)
+    if st < 0 { set_last_error_from_nt(st); return 0 }
+    let handle = guest_read_u64(out_va) ?? 0
+    if name_opt is .Some(name) && handle != 0 {
+        register_named_sync(mut state, name, .Semaphore, handle)
+    }
+    set_last_error_raw(ERROR_SUCCESS)
+    handle
+}
+
+/// `CreateSemaphoreA(lpSemaphoreAttributes, lInitialCount, lMaximumCount, lpName)`.
+pub fn create_semaphore_a(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    sa_va: u64,
+    initial_count: i32,
+    max_count: i32,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    create_semaphore_common(mut state, mut nt, sa_va, initial_count, max_count, name_va, 0x1F_0003, false)
+}
+
+/// `CreateSemaphoreW(lpSemaphoreAttributes, lInitialCount, lMaximumCount, lpName)`.
+pub fn create_semaphore_w(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    sa_va: u64,
+    initial_count: i32,
+    max_count: i32,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    create_semaphore_common(mut state, mut nt, sa_va, initial_count, max_count, name_va, 0x1F_0003, true)
+}
+
+/// `CreateSemaphoreExW(lpSemaphoreAttributes, lInitialCount, lMaximumCount, lpName, dwFlags, dwDesiredAccess)`.
+pub fn create_semaphore_ex_w(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    sa_va: u64,
+    initial_count: i32,
+    max_count: i32,
+    name_va: u64,
+    flags: u32,
+    desired_access: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if flags != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    create_semaphore_common(mut state, mut nt, sa_va, initial_count, max_count, name_va, desired_access, true)
+}
+
+/// `ReleaseSemaphore(hSemaphore, lReleaseCount, lpPreviousCount)`.
+pub fn release_semaphore(
+    nt: win32_ntdll.NtdllState,
+    h_semaphore: u64,
+    release_count: i32,
+    prev_count_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let st = win32_ntdll.nt_release_semaphore(nt, h_semaphore, release_count, prev_count_va)
+    if st < 0 { set_last_error_from_nt(st); return 0 }
+    1
+}
+
+priv fn create_timer_common(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    sa_va: u64,
+    manual_reset: bool,
+    name_va: u64,
+    desired_access: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(name_opt) = read_opt_sync_name(name_va, true) else { return 0 }
+    let inherit = security_attrs_inherit(sa_va)
+    if name_opt is .Some(name) {
+        match try_open_named_sync(mut state, mut nt, name, .Timer, inherit) {
+            .Opened(h) => {
+                if h != 0 { set_last_error_raw(ERROR_ALREADY_EXISTS) }
+                return h
+            }
+            .TypeMismatch => { set_last_error_raw(ERROR_INVALID_HANDLE); return 0 }
+            .NotFound => {}
+        }
+    }
+    let .Some(scratch) = ensure_scratch(mut state, 64) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let out_va = scratch
+    let oa_va = write_opt_sync_oa(scratch, inherit)
+    let timer_type = if manual_reset {
+        win32_ntdll.TIMER_TYPE_NOTIFICATION
+    } else {
+        win32_ntdll.TIMER_TYPE_SYNCHRONIZATION
+    }
+    let st = win32_ntdll.nt_create_timer(mut nt, out_va, desired_access, oa_va, timer_type)
+    if st < 0 { set_last_error_from_nt(st); return 0 }
+    let handle = guest_read_u64(out_va) ?? 0
+    if name_opt is .Some(name) && handle != 0 {
+        register_named_sync(mut state, name, .Timer, handle)
+    }
+    set_last_error_raw(ERROR_SUCCESS)
+    handle
+}
+
+/// `CreateWaitableTimerW(lpTimerAttributes, bManualReset, lpTimerName)`.
+pub fn create_waitable_timer_w(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    sa_va: u64,
+    manual_reset: u32,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    create_timer_common(mut state, mut nt, sa_va, manual_reset != 0, name_va, 0x1F_0003)
+}
+
+/// `CreateWaitableTimerExW(lpTimerAttributes, lpTimerName, dwFlags, dwDesiredAccess)`.
+pub fn create_waitable_timer_ex_w(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    sa_va: u64,
+    name_va: u64,
+    flags: u32,
+    desired_access: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if (flags & (std.u32.MAX ^ CREATE_TIMER_VALID_FLAGS)) != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    create_timer_common(mut state, mut nt, sa_va, (flags & CREATE_WAITABLE_TIMER_MANUAL_RESET) != 0, name_va, desired_access)
+}
+
+/// `SetWaitableTimer(hTimer, lpDueTime, lPeriod, pfnCompletionRoutine, lpArgToCompletionRoutine, fResume)`.
+pub fn set_waitable_timer(
+    mut nt: win32_ntdll.NtdllState,
+    h_timer: u64,
+    due_time_va: u64,
+    period_ms: i32,
+    completion_routine: u64,
+    completion_arg: u64,
+    f_resume: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    let st = win32_ntdll.nt_set_timer(
+        mut nt,
+        h_timer,
+        due_time_va,
+        completion_routine,
+        completion_arg,
+        if f_resume != 0 { 1 } else { 0 },
+        period_ms,
+        0,
+    )
+    if st < 0 {
+        set_last_error_from_nt(st)
+        return 0
+    }
+    if f_resume != 0 {
+        set_last_error_raw(ERROR_NOT_SUPPORTED)
+    } else {
+        set_last_error_raw(ERROR_SUCCESS)
+    }
+    1
+}
+
+/// `CancelWaitableTimer(hTimer)`.
+pub fn cancel_waitable_timer(
+    mut nt: win32_ntdll.NtdllState,
+    h_timer: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let st = win32_ntdll.nt_cancel_timer(mut nt, h_timer, 0)
+    if st < 0 { set_last_error_from_nt(st); return 0 }
+    1
+}
+
+// ---------------------------------------------------------------------------
+// Wait routines
+// ---------------------------------------------------------------------------
+
+priv fn prepare_wait_timeout(
+    mut state: Kernel32State,
+    timeout_ms: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if timeout_ms == INFINITE {
+        return .Some(0)
+    }
+    let .Some(scratch) = ensure_scratch(mut state, 8) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return .None
+    }
+    let _ = guest_write_u64(scratch, ms_to_nt_relative_100ns(timeout_ms))
+    .Some(scratch)
+}
+
+/// `WaitForSingleObjectEx(hHandle, dwMilliseconds, bAlertable)`.
+pub fn wait_for_single_object_ex(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    h_handle: u64,
+    timeout_ms: u32,
+    alertable: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    let .Some(timeout_va) = prepare_wait_timeout(mut state, timeout_ms) else {
+        return WAIT_FAILED
+    }
+    let st = win32_ntdll.nt_wait_for_single_object(
+        mut nt,
+        h_handle,
+        if alertable != 0 { 1 } else { 0 },
+        timeout_va,
+    )
+    if st < 0 {
+        set_last_error_from_nt(st)
+        return WAIT_FAILED
+    }
+    st.cast_unsigned()
+}
+
+/// `WaitForSingleObject(hHandle, dwMilliseconds)`.
+pub fn wait_for_single_object(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    h_handle: u64,
+    timeout_ms: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    wait_for_single_object_ex(mut state, mut nt, h_handle, timeout_ms, 0)
+}
+
+/// `WaitForMultipleObjectsEx(nCount, lpHandles, bWaitAll, dwMilliseconds, bAlertable)`.
+pub fn wait_for_multiple_objects_ex(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    count: u32,
+    handles_va: u64,
+    wait_all: u32,
+    timeout_ms: u32,
+    alertable: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    let .Some(timeout_va) = prepare_wait_timeout(mut state, timeout_ms) else {
+        return WAIT_FAILED
+    }
+    let wait_type = if wait_all != 0 { win32_ntdll.WAIT_ALL } else { win32_ntdll.WAIT_ANY }
+    let st = win32_ntdll.nt_wait_for_multiple_objects(
+        mut nt,
+        count,
+        handles_va,
+        wait_type,
+        if alertable != 0 { 1 } else { 0 },
+        timeout_va,
+    )
+    if st < 0 {
+        set_last_error_from_nt(st)
+        return WAIT_FAILED
+    }
+    st.cast_unsigned()
+}
+
+/// `WaitForMultipleObjects(nCount, lpHandles, bWaitAll, dwMilliseconds)`.
+pub fn wait_for_multiple_objects(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    count: u32,
+    handles_va: u64,
+    wait_all: u32,
+    timeout_ms: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    wait_for_multiple_objects_ex(mut state, mut nt, count, handles_va, wait_all, timeout_ms, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Critical sections and SRW locks (forwarded to `win32_ntdll`)
+// ---------------------------------------------------------------------------
+
+pub fn initialize_critical_section(cs_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = win32_ntdll.rtl_initialize_critical_section(cs_va)
+}
+
+pub fn initialize_critical_section_and_spin_count(
+    cs_va: u64,
+    spin_count: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let st = win32_ntdll.rtl_initialize_critical_section_and_spin_count(cs_va, spin_count)
+    if st < 0 { set_last_error_from_nt(st); return 0 }
+    1
+}
+
+pub fn initialize_critical_section_ex(
+    cs_va: u64,
+    spin_count: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let st = win32_ntdll.rtl_initialize_critical_section_ex(cs_va, spin_count, flags)
+    if st < 0 { set_last_error_from_nt(st); return 0 }
+    1
+}
+
+pub fn enter_critical_section(cs_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = win32_ntdll.rtl_enter_critical_section(cs_va)
+}
+
+pub fn try_enter_critical_section(cs_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_ntdll.rtl_try_enter_critical_section(cs_va)
+}
+
+pub fn leave_critical_section(cs_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = win32_ntdll.rtl_leave_critical_section(cs_va)
+}
+
+pub fn delete_critical_section(cs_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = win32_ntdll.rtl_delete_critical_section(cs_va)
+}
+
+pub fn initialize_srw_lock(lock_va: u64) needs { port_guest_mem.GuestMemSys } {
+    win32_ntdll.rtl_initialize_srw_lock(lock_va)
+}
+
+pub fn acquire_srw_lock_exclusive(lock_va: u64) needs { port_guest_mem.GuestMemSys } {
+    win32_ntdll.rtl_acquire_srw_lock_exclusive(lock_va)
+}
+
+pub fn try_acquire_srw_lock_exclusive(lock_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_ntdll.rtl_try_acquire_srw_lock_exclusive(lock_va).to_u32()
+}
+
+pub fn release_srw_lock_exclusive(lock_va: u64) needs { port_guest_mem.GuestMemSys } {
+    win32_ntdll.rtl_release_srw_lock_exclusive(lock_va)
+}
+
+pub fn acquire_srw_lock_shared(lock_va: u64) needs { port_guest_mem.GuestMemSys } {
+    win32_ntdll.rtl_acquire_srw_lock_shared(lock_va)
+}
+
+pub fn try_acquire_srw_lock_shared(lock_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_ntdll.rtl_try_acquire_srw_lock_shared(lock_va).to_u32()
+}
+
+pub fn release_srw_lock_shared(lock_va: u64) needs { port_guest_mem.GuestMemSys } {
+    win32_ntdll.rtl_release_srw_lock_shared(lock_va)
+}
+
+// ---------------------------------------------------------------------------
+// One-time initialization (`INIT_ONCE`)
+// ---------------------------------------------------------------------------
+
+priv fn run_once_load(addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if (addr & 7) == 0 {
+        return (try port_guest_mem.atomic_load_u64(addr, .Acquire)).ok() ?? 0
+    }
+    guest_read_u64(addr) ?? 0
+}
+
+priv fn run_once_cas(addr: u64, expected: u64, desired: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if (addr & 7) == 0 {
+        if (try port_guest_mem.atomic_cas_u64(addr, expected, desired, .AcqRel, .Acquire)) is .Ok(res) {
+            return res.exchanged
+        }
+        return false
+    }
+    let cur = guest_read_u64(addr) ?? 0
+    if cur != expected { return false }
+    guest_write_u64(addr, desired)
+}
+
+/// `InitOnceInitialize(InitOnce)`.
+pub fn init_once_initialize(once_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if once_va == 0 { return }
+    if (once_va & 7) == 0 {
+        if (try port_guest_mem.atomic_store_u64(once_va, RUN_ONCE_UNINIT, .Release)).is_err() {
+            let _ = guest_write_u64(once_va, RUN_ONCE_UNINIT)
+        }
+    } else {
+        let _ = guest_write_u64(once_va, RUN_ONCE_UNINIT)
+    }
+}
+
+/// `InitOnceBeginInitialize(lpInitOnce, dwFlags, fPending, lpContext)`.
+pub fn init_once_begin_initialize(
+    once_va: u64,
+    dw_flags: u32,
+    pending_va: u64,
+    context_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if once_va == 0 || pending_va == 0 || checked_add64(once_va, 8).is_none() {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let valid_mask = INIT_ONCE_CHECK_ONLY | INIT_ONCE_ASYNC
+    if (dw_flags & (std.u32.MAX ^ valid_mask)) != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let check_only = (dw_flags & INIT_ONCE_CHECK_ONLY) != 0
+    let want_async = (dw_flags & INIT_ONCE_ASYNC) != 0
+    if check_only && want_async {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let spin: u32 = 0
+    loop {
+        let cur = run_once_load(once_va)
+        let tag = cur & RUN_ONCE_STATE_MASK
+        if tag == RUN_ONCE_COMPLETE {
+            let _ = guest_write_u32(pending_va, 0)
+            guest_write_opt_u64(context_va, cur & (std.u64.MAX ^ RUN_ONCE_STATE_MASK))
+            return 1
+        }
+        if check_only {
+            let _ = guest_write_u32(pending_va, 0)
+            set_last_error_raw(ERROR_GEN_FAILURE)
+            return 0
+        }
+        if tag == RUN_ONCE_UNINIT {
+            let next = if want_async { RUN_ONCE_ASYNC_IN_PROGRESS } else { RUN_ONCE_SYNC_IN_PROGRESS }
+            if run_once_cas(once_va, cur, next) {
+                let _ = guest_write_u32(pending_va, 1)
+                return 1
+            }
+            continue
+        }
+        if tag == RUN_ONCE_ASYNC_IN_PROGRESS {
+            if want_async {
+                let _ = guest_write_u32(pending_va, 1)
+                return 1
+            }
+            set_last_error_raw(ERROR_INVALID_PARAMETER)
+            return 0
+        }
+        // `RUN_ONCE_SYNC_IN_PROGRESS`: cannot begin async init concurrently; wait for sync owner.
+        if want_async {
+            set_last_error_raw(ERROR_INVALID_PARAMETER)
+            return 0
+        }
+        if spin < RUN_ONCE_SPIN_ITERS {
+            port_guest_mem.fence(.Acquire)
+            spin += 1
+        } else {
+            let flag = std.sync.WaitFlag.new()
+            let _ = flag.wait_timeout(RUN_ONCE_SLEEP_NS)
+            flag.close()
+        }
+    }
+}
+
+/// `InitOnceComplete(lpInitOnce, dwFlags, lpContext)`.
+pub fn init_once_complete(
+    once_va: u64,
+    dw_flags: u32,
+    context: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if once_va == 0 || checked_add64(once_va, 8).is_none() {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let valid_mask = INIT_ONCE_ASYNC | INIT_ONCE_INIT_FAILED
+    if (dw_flags & (std.u32.MAX ^ valid_mask)) != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let is_async = (dw_flags & INIT_ONCE_ASYNC) != 0
+    let is_failed = (dw_flags & INIT_ONCE_INIT_FAILED) != 0
+    if is_async && is_failed {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if (context & RUN_ONCE_STATE_MASK) != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if is_failed && context != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let expected = if is_async { RUN_ONCE_ASYNC_IN_PROGRESS } else { RUN_ONCE_SYNC_IN_PROGRESS }
+    let desired = if is_failed { RUN_ONCE_UNINIT } else { context | RUN_ONCE_COMPLETE }
+    if run_once_cas(once_va, expected, desired) {
+        return 1
+    }
+    set_last_error_raw(ERROR_INVALID_PARAMETER)
+    0
+}
+
+/// `InitOnceExecuteOnce(InitOnce, InitFn, Parameter, Context)`.
+/// Allocates a temporary guest slot for the callback's output `Context` so the
+/// callback can safely re-enter `win32_kernel32` without clobbering shared scratch.
+pub fn init_once_execute_once(
+    once_va: u64,
+    init_fn: u64,
+    parameter: u64,
+    context_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GuestCallbackRunner } {
+    if once_va == 0 || init_fn == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some((tmp_va, tmp_len)) = guest_vm_alloc_rw(16) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    defer {
+        let _ = guest_vm_free(tmp_va, tmp_len)
+    }
+    let pending_va = tmp_va
+    let out_ctx_va = tmp_va + 8
+    let _ = guest_write_u32(pending_va, 0)
+    let _ = guest_write_u64(out_ctx_va, 0)
+    if init_once_begin_initialize(once_va, 0, pending_va, context_va) == 0 {
+        return 0
+    }
+    if (guest_read_u32(pending_va) ?? 0) == 0 {
+        return 1
+    }
+    let cb_ret = GuestCallbackRunner.run_callback(init_fn, once_va, parameter, out_ctx_va)
+    if (cb_ret & 0xFFFF_FFFF) == 0 {
+        let _ = init_once_complete(once_va, INIT_ONCE_INIT_FAILED, 0)
+        return 0
+    }
+    let ctx_val = guest_read_u64(out_ctx_va) ?? 0
+    if init_once_complete(once_va, 0, ctx_val) == 0 {
+        let _ = init_once_complete(once_va, INIT_ONCE_INIT_FAILED, 0)
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    guest_write_opt_u64(context_va, ctx_val)
+    1
+}
+
+// ---------------------------------------------------------------------------
+// Minimal deterministic M1 threadpool (`PTP_WORK` + `QueueUserWorkItem`)
+// ---------------------------------------------------------------------------
+
+/// `CreateThreadpoolWork(pfnwk, pv, pcbe)`.
+pub fn create_threadpool_work(
+    mut state: Kernel32State,
+    callback_va: u64,
+    context: u64,
+    _env_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if callback_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let handle = state.next_tp_work
+    let .Some(next) = checked_add64(handle, TP_WORK_HANDLE_STRIDE) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    state.next_tp_work = next
+    state.tp_works.insert(handle, ThreadpoolWork {
+        callback_va
+        context
+        pending: 0
+        closed: false
+    })
+    handle
+}
+
+priv fn drain_work_item(
+    mut state: Kernel32State,
+    pwk: u64,
+) needs { GuestCallbackRunner } {
+    loop {
+        let .Some(work) = state.tp_works.get_cloned(pwk) else { return }
+        if work.pending == 0 {
+            if work.closed {
+                let _ = state.tp_works.remove(pwk)
+            }
+            return
+        }
+        let updated = ThreadpoolWork {
+            callback_va: work.callback_va
+            context: work.context
+            pending: work.pending - 1
+            closed: work.closed
+        }
+        state.tp_works.insert(pwk, updated)
+        let _ = GuestCallbackRunner.run_callback(work.callback_va, 0, work.context, pwk)
+    }
+}
+
+/// `SubmitThreadpoolWork(pwk)`.
+pub fn submit_threadpool_work(
+    mut state: Kernel32State,
+    pwk: u64,
+) needs { GuestCallbackRunner } {
+    let .Some(work) = state.tp_works.get_cloned(pwk) else { return }
+    if work.closed { return }
+    let .Some(next_pending) = checked_add64(work.pending, 1) else { return }
+    state.tp_works.insert(pwk, ThreadpoolWork {
+        callback_va: work.callback_va
+        context: work.context
+        pending: next_pending
+        closed: false
+    })
+    if state.config.threadpool_inline_on_submit {
+        drain_work_item(mut state, pwk)
+    }
+}
+
+/// `WaitForThreadpoolWorkCallbacks(pwk, fCancelPendingCallbacks)`.
+pub fn wait_for_threadpool_work_callbacks(
+    mut state: Kernel32State,
+    pwk: u64,
+    cancel_pending: u32,
+) needs { GuestCallbackRunner } {
+    let .Some(work) = state.tp_works.get_cloned(pwk) else { return }
+    if cancel_pending != 0 {
+        state.tp_works.insert(pwk, ThreadpoolWork {
+            callback_va: work.callback_va
+            context: work.context
+            pending: 0
+            closed: work.closed
+        })
+        if work.closed {
+            let _ = state.tp_works.remove(pwk)
+        }
+        return
+    }
+    drain_work_item(mut state, pwk)
+}
+
+/// `CloseThreadpoolWork(pwk)`.
+/// Drains any uncancelled pending submissions before removing the work object.
+pub fn close_threadpool_work(
+    mut state: Kernel32State,
+    pwk: u64,
+) needs { GuestCallbackRunner } {
+    let .Some(work) = state.tp_works.get_cloned(pwk) else { return }
+    state.tp_works.insert(pwk, ThreadpoolWork {
+        callback_va: work.callback_va
+        context: work.context
+        pending: work.pending
+        closed: true
+    })
+    drain_work_item(mut state, pwk)
+}
+
+/// `QueueUserWorkItem(Function, Context, Flags)`.
+/// Executes inline via `GuestCallbackRunner` in deterministic M1 single-thread mode.
+pub fn queue_user_work_item(
+    function_va: u64,
+    context: u64,
+    _flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, GuestCallbackRunner } {
+    if function_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let _ = GuestCallbackRunner.run_callback(function_va, context, 0, 0)
+    1
+}

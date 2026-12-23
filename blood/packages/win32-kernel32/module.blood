@@ -1,0 +1,385 @@
+/// Win32 module-loading and export-lookup routines delegating to
+/// `win32_ntdll.LoaderHooks` / `ldr_unload_dll` and `ModuleInfoHooks`:
+/// - `LoadLibrary{A,W}`, `LoadLibraryEx{A,W}`
+/// - `FreeLibrary`, `FreeLibraryAndExitThread`
+/// - `GetModuleHandle{A,W}`, `GetModuleHandleEx{A,W}`
+/// - `GetModuleFileName{A,W}`
+/// - `GetProcAddress` (ASCII name and 16-bit ordinal `<= 0xFFFF`)
+namespace win32_kernel32
+
+priv const GET_MODULE_HANDLE_EX_VALID_FLAGS: u32 =
+    GET_MODULE_HANDLE_EX_FLAG_PIN
+        | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT
+        | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+
+priv fn resolve_main_module_handle(
+    state: Kernel32State,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.config.image_base != 0 {
+        return .Some(state.config.image_base)
+    }
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0 {
+        if guest_read_u64(teb_va + win32_abi_core.TEB_PEB) is .Some(peb_va) && peb_va != 0 {
+            if guest_read_u64(peb_va + win32_abi_core.PEB_IMAGE_BASE) is .Some(base) && base != 0 {
+                return .Some(base)
+            }
+        }
+    }
+    .None
+}
+
+priv fn load_library_str(
+    name: str,
+    h_file: u64,
+    dw_flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_ntdll.LoaderHooks } {
+    if h_file != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if name.is_empty() {
+        set_last_error_raw(ERROR_MOD_NOT_FOUND)
+        return 0
+    }
+    try {
+        win32_ntdll.LoaderHooks.load_dll(.None, dw_flags, name)?
+    } catch {
+        e => {
+            set_last_error_from_nt(e.to_ntstatus())
+            0
+        }
+    }
+}
+
+/// `LoadLibraryExA(lpLibFileName, hFile, dwFlags)`.
+pub fn load_library_ex_a(
+    lp_lib_name: u64,
+    h_file: u64,
+    dw_flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_ntdll.LoaderHooks } {
+    if h_file != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(name) = read_guest_cstr(lp_lib_name, ERROR_MOD_NOT_FOUND) else { return 0 }
+    load_library_str(name, h_file, dw_flags)
+}
+
+/// `LoadLibraryExW(lpLibFileName, hFile, dwFlags)`.
+pub fn load_library_ex_w(
+    lp_lib_name: u64,
+    h_file: u64,
+    dw_flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_ntdll.LoaderHooks } {
+    if h_file != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(name) = read_guest_wstr(lp_lib_name, ERROR_MOD_NOT_FOUND) else { return 0 }
+    load_library_str(name, h_file, dw_flags)
+}
+
+/// `LoadLibraryA(lpLibFileName)`.
+pub fn load_library_a(
+    lp_lib_name: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_ntdll.LoaderHooks } {
+    load_library_ex_a(lp_lib_name, 0, 0)
+}
+
+/// `LoadLibraryW(lpLibFileName)`.
+pub fn load_library_w(
+    lp_lib_name: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_ntdll.LoaderHooks } {
+    load_library_ex_w(lp_lib_name, 0, 0)
+}
+
+/// `FreeLibrary(hLibModule)`.
+pub fn free_library(
+    state: Kernel32State,
+    h_lib_module: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_ntdll.LoaderHooks } {
+    if h_lib_module == 0 {
+        set_last_error_raw(ERROR_MOD_NOT_FOUND)
+        return 0
+    }
+    if state.pinned_modules.contains(h_lib_module) {
+        return 1
+    }
+    if resolve_main_module_handle(state) == .Some(h_lib_module) {
+        return 1
+    }
+    let st = win32_ntdll.ldr_unload_dll(h_lib_module)
+    if st < 0 {
+        set_last_error_from_nt(st)
+        return 0
+    }
+    1
+}
+
+/// `FreeLibraryAndExitThread(hLibModule, dwExitCode)`.
+pub fn free_library_and_exit_thread(
+    state: Kernel32State,
+    h_lib_module: u64,
+    dw_exit_code: u32,
+) -> K32CallOutcome needs { port_guest_mem.GuestMemSys, win32_ntdll.LoaderHooks } {
+    let _ = free_library(state, h_lib_module)
+    .TerminateThread(dw_exit_code)
+}
+
+priv fn lookup_module_by_name(
+    name: str,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_ntdll.LoaderHooks } {
+    if name.is_empty() {
+        set_last_error_raw(ERROR_MOD_NOT_FOUND)
+        return .None
+    }
+    try {
+        .Some(win32_ntdll.LoaderHooks.get_dll_handle(.None, name)?)
+    } catch {
+        e => {
+            set_last_error_from_nt(e.to_ntstatus())
+            .None
+        }
+    }
+}
+
+/// `GetModuleHandleA(lpModuleName)`.
+pub fn get_module_handle_a(
+    state: Kernel32State,
+    lp_module_name: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_ntdll.LoaderHooks } {
+    if lp_module_name == 0 {
+        let .Some(base) = resolve_main_module_handle(state) else {
+            set_last_error_raw(ERROR_MOD_NOT_FOUND)
+            return 0
+        }
+        return base
+    }
+    let .Some(name) = read_guest_cstr(lp_module_name, ERROR_MOD_NOT_FOUND) else { return 0 }
+    lookup_module_by_name(name) ?? 0
+}
+
+/// `GetModuleHandleW(lpModuleName)`.
+pub fn get_module_handle_w(
+    state: Kernel32State,
+    lp_module_name: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_ntdll.LoaderHooks } {
+    if lp_module_name == 0 {
+        let .Some(base) = resolve_main_module_handle(state) else {
+            set_last_error_raw(ERROR_MOD_NOT_FOUND)
+            return 0
+        }
+        return base
+    }
+    let .Some(name) = read_guest_wstr(lp_module_name, ERROR_MOD_NOT_FOUND) else { return 0 }
+    lookup_module_by_name(name) ?? 0
+}
+
+priv fn get_module_handle_ex_common(
+    mut state: Kernel32State,
+    dw_flags: u32,
+    lp_module_name: u64,
+    ph_module: u64,
+    is_wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_ntdll.LoaderHooks, ModuleInfoHooks } {
+    if ph_module == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if !guest_write_u64(ph_module, 0) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    if (dw_flags & (std.u32.MAX ^ GET_MODULE_HANDLE_EX_VALID_FLAGS)) != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let pin = (dw_flags & GET_MODULE_HANDLE_EX_FLAG_PIN) != 0
+    let unchanged = (dw_flags & GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT) != 0
+    let from_addr = (dw_flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) != 0
+    if pin && unchanged {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let found: Option<u64> = if from_addr {
+        if lp_module_name == 0 {
+            set_last_error_raw(ERROR_MOD_NOT_FOUND)
+            .None
+        } else {
+            match ModuleInfoHooks.module_from_address(lp_module_name) {
+                .Some(h) if h != 0 => .Some(h)
+                _ => {
+                    set_last_error_raw(ERROR_MOD_NOT_FOUND)
+                    .None
+                }
+            }
+        }
+    } else if lp_module_name == 0 {
+        match resolve_main_module_handle(state) {
+            .Some(base) => .Some(base)
+            .None => {
+                set_last_error_raw(ERROR_MOD_NOT_FOUND)
+                .None
+            }
+        }
+    } else {
+        let name_opt = if is_wide {
+            read_guest_wstr(lp_module_name, ERROR_MOD_NOT_FOUND)
+        } else {
+            read_guest_cstr(lp_module_name, ERROR_MOD_NOT_FOUND)
+        }
+        match name_opt {
+            .Some(name) => lookup_module_by_name(name)
+            .None => .None
+        }
+    }
+    let .Some(handle) = found else { return 0 }
+    if pin {
+        let _ = state.pinned_modules.insert(handle)
+    } else if !unchanged && resolve_main_module_handle(state) != .Some(handle) {
+        let _ = ModuleInfoHooks.add_ref(handle)
+    }
+    let _ = guest_write_u64(ph_module, handle)
+    1
+}
+
+/// `GetModuleHandleExA(dwFlags, lpModuleName, phModule)`.
+pub fn get_module_handle_ex_a(
+    mut state: Kernel32State,
+    dw_flags: u32,
+    lp_module_name: u64,
+    ph_module: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_ntdll.LoaderHooks, ModuleInfoHooks } {
+    get_module_handle_ex_common(mut state, dw_flags, lp_module_name, ph_module, false)
+}
+
+/// `GetModuleHandleExW(dwFlags, lpModuleName, phModule)`.
+pub fn get_module_handle_ex_w(
+    mut state: Kernel32State,
+    dw_flags: u32,
+    lp_module_name: u64,
+    ph_module: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_ntdll.LoaderHooks, ModuleInfoHooks } {
+    get_module_handle_ex_common(mut state, dw_flags, lp_module_name, ph_module, true)
+}
+
+priv fn resolve_module_file_name(
+    state: Kernel32State,
+    h_module: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, ModuleInfoHooks } {
+    if ModuleInfoHooks.get_module_file_name(h_module) is .Some(p) {
+        return .Some(p)
+    }
+    let is_main = h_module == 0 || resolve_main_module_handle(state) == .Some(h_module)
+    if is_main && !state.config.exe_path.is_empty() {
+        return .Some(state.config.exe_path.clone())
+    }
+    .None
+}
+
+/// `GetModuleFileNameA(hModule, lpFilename, nSize)`.
+pub fn get_module_file_name_a(
+    state: Kernel32State,
+    h_module: u64,
+    lp_filename: u64,
+    n_size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, ModuleInfoHooks } {
+    if n_size > 0 && lp_filename == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(path) = resolve_module_file_name(state, h_module) else {
+        set_last_error_raw(ERROR_MOD_NOT_FOUND)
+        return 0
+    }
+    if n_size == 0 {
+        set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+        return 0
+    }
+    let outcome = try {
+        win32_rt_base.write_cstr_u8_trunc(lp_filename, n_size.to_u64(), path)?
+    } catch {
+        e => {
+            set_last_error_raw(e.win32_code())
+            return 0
+        }
+    }
+    if outcome.truncated {
+        set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+        n_size
+    } else {
+        set_last_error_raw(ERROR_SUCCESS)
+        outcome.written.to_u32()
+    }
+}
+
+/// `GetModuleFileNameW(hModule, lpFilename, nSize)`.
+pub fn get_module_file_name_w(
+    state: Kernel32State,
+    h_module: u64,
+    lp_filename: u64,
+    n_size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, ModuleInfoHooks } {
+    if n_size > 0 && lp_filename == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(path) = resolve_module_file_name(state, h_module) else {
+        set_last_error_raw(ERROR_MOD_NOT_FOUND)
+        return 0
+    }
+    if n_size == 0 {
+        set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+        return 0
+    }
+    let outcome = try {
+        win32_rt_base.write_wstr_u16_trunc(lp_filename, n_size.to_u64(), path)?
+    } catch {
+        e => {
+            set_last_error_raw(e.win32_code())
+            return 0
+        }
+    }
+    if outcome.truncated {
+        set_last_error_raw(ERROR_INSUFFICIENT_BUFFER)
+        n_size
+    } else {
+        set_last_error_raw(ERROR_SUCCESS)
+        outcome.written.to_u32()
+    }
+}
+
+/// `GetProcAddress(hModule, lpProcName)`.
+/// Supports both ASCII/UTF-8 symbol names and 16-bit ordinals (`1..=0xFFFF` via `MAKEINTRESOURCEA`).
+pub fn get_proc_address(
+    h_module: u64,
+    lp_proc_name: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_ntdll.LoaderHooks } {
+    if h_module == 0 {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if lp_proc_name == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let key: win32_abi_core.ExportKey = if lp_proc_name <= 0xFFFF {
+        .Ordinal(lp_proc_name.to_u16())
+    } else {
+        let .Some(name) = read_guest_cstr(lp_proc_name, ERROR_INVALID_PARAMETER) else { return 0 }
+        if name.is_empty() {
+            set_last_error_raw(ERROR_PROC_NOT_FOUND)
+            return 0
+        }
+        .Name(name)
+    }
+    try {
+        win32_ntdll.LoaderHooks.get_procedure_address(h_module, key, 0)?
+    } catch {
+        e => {
+            set_last_error_from_nt(e.to_ntstatus())
+            0
+        }
+    }
+}

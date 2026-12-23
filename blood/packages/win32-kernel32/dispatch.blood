@@ -1,0 +1,906 @@
+/// `kernel32.dll` and `kernelbase.dll` export registry registration and Win64 ABI dispatcher.
+///
+/// Reuses `win32_ntdll.Win64Args` (`from_host_call` / `from_callee_entry` / `from_regs`).
+/// `register_exports` binds every implemented export on **both** `kernel32.dll` and
+/// `kernelbase.dll` (which canonicalize independently in `win32_abi_core.DllRegistry`).
+namespace win32_kernel32
+
+// ---------------------------------------------------------------------------
+// Export IDs and name catalog (191 implemented `kernel32`/`kernelbase` exports)
+// ---------------------------------------------------------------------------
+
+// Memory & heap (0..15)
+pub const EXP_VIRTUAL_ALLOC: u32 = 0
+pub const EXP_VIRTUAL_FREE: u32 = 1
+pub const EXP_VIRTUAL_PROTECT: u32 = 2
+pub const EXP_VIRTUAL_QUERY: u32 = 3
+pub const EXP_GET_PROCESS_HEAP: u32 = 4
+pub const EXP_HEAP_CREATE: u32 = 5
+pub const EXP_HEAP_DESTROY: u32 = 6
+pub const EXP_HEAP_ALLOC: u32 = 7
+pub const EXP_HEAP_RE_ALLOC: u32 = 8
+pub const EXP_HEAP_FREE: u32 = 9
+pub const EXP_HEAP_SIZE: u32 = 10
+pub const EXP_HEAP_VALIDATE: u32 = 11
+pub const EXP_LOCAL_ALLOC: u32 = 12
+pub const EXP_LOCAL_FREE: u32 = 13
+pub const EXP_GLOBAL_ALLOC: u32 = 14
+pub const EXP_GLOBAL_FREE: u32 = 15
+
+// Files, handles, console I/O, code pages, directories (16..59)
+pub const EXP_CLOSE_HANDLE: u32 = 16
+pub const EXP_DUPLICATE_HANDLE: u32 = 17
+pub const EXP_GET_HANDLE_INFORMATION: u32 = 18
+pub const EXP_SET_HANDLE_INFORMATION: u32 = 19
+pub const EXP_CREATE_FILE_A: u32 = 20
+pub const EXP_CREATE_FILE_W: u32 = 21
+pub const EXP_READ_FILE: u32 = 22
+pub const EXP_WRITE_FILE: u32 = 23
+pub const EXP_SET_FILE_POINTER: u32 = 24
+pub const EXP_SET_FILE_POINTER_EX: u32 = 25
+pub const EXP_GET_FILE_SIZE: u32 = 26
+pub const EXP_GET_FILE_SIZE_EX: u32 = 27
+pub const EXP_SET_END_OF_FILE: u32 = 28
+pub const EXP_GET_FILE_TYPE: u32 = 29
+pub const EXP_GET_FILE_ATTRIBUTES_A: u32 = 30
+pub const EXP_GET_FILE_ATTRIBUTES_W: u32 = 31
+pub const EXP_GET_FILE_ATTRIBUTES_EX_A: u32 = 32
+pub const EXP_GET_FILE_ATTRIBUTES_EX_W: u32 = 33
+pub const EXP_DELETE_FILE_A: u32 = 34
+pub const EXP_DELETE_FILE_W: u32 = 35
+pub const EXP_CREATE_DIRECTORY_A: u32 = 36
+pub const EXP_CREATE_DIRECTORY_W: u32 = 37
+pub const EXP_REMOVE_DIRECTORY_A: u32 = 38
+pub const EXP_REMOVE_DIRECTORY_W: u32 = 39
+pub const EXP_FLUSH_FILE_BUFFERS: u32 = 40
+pub const EXP_GET_STD_HANDLE: u32 = 41
+pub const EXP_SET_STD_HANDLE: u32 = 42
+pub const EXP_WRITE_CONSOLE_A: u32 = 43
+pub const EXP_WRITE_CONSOLE_W: u32 = 44
+pub const EXP_GET_CONSOLE_MODE: u32 = 45
+pub const EXP_SET_CONSOLE_MODE: u32 = 46
+pub const EXP_GET_CONSOLE_CP: u32 = 47
+pub const EXP_GET_CONSOLE_OUTPUT_CP: u32 = 48
+pub const EXP_GET_ACP: u32 = 49
+pub const EXP_GET_OEMCP: u32 = 50
+pub const EXP_GET_CP_INFO: u32 = 51
+pub const EXP_GET_CURRENT_DIRECTORY_A: u32 = 52
+pub const EXP_GET_CURRENT_DIRECTORY_W: u32 = 53
+pub const EXP_SET_CURRENT_DIRECTORY_A: u32 = 54
+pub const EXP_SET_CURRENT_DIRECTORY_W: u32 = 55
+pub const EXP_GET_FULL_PATH_NAME_A: u32 = 56
+pub const EXP_GET_FULL_PATH_NAME_W: u32 = 57
+pub const EXP_GET_TEMP_PATH_A: u32 = 58
+pub const EXP_GET_TEMP_PATH_W: u32 = 59
+
+// Modules (60..72)
+pub const EXP_LOAD_LIBRARY_A: u32 = 60
+pub const EXP_LOAD_LIBRARY_W: u32 = 61
+pub const EXP_LOAD_LIBRARY_EX_A: u32 = 62
+pub const EXP_LOAD_LIBRARY_EX_W: u32 = 63
+pub const EXP_FREE_LIBRARY: u32 = 64
+pub const EXP_FREE_LIBRARY_AND_EXIT_THREAD: u32 = 65
+pub const EXP_GET_MODULE_HANDLE_A: u32 = 66
+pub const EXP_GET_MODULE_HANDLE_W: u32 = 67
+pub const EXP_GET_MODULE_HANDLE_EX_A: u32 = 68
+pub const EXP_GET_MODULE_HANDLE_EX_W: u32 = 69
+pub const EXP_GET_MODULE_FILE_NAME_A: u32 = 70
+pub const EXP_GET_MODULE_FILE_NAME_W: u32 = 71
+pub const EXP_GET_PROC_ADDRESS: u32 = 72
+
+// Process, environment, command line, error, version (73..100)
+pub const EXP_EXIT_PROCESS: u32 = 73
+pub const EXP_TERMINATE_PROCESS: u32 = 74
+pub const EXP_GET_CURRENT_PROCESS: u32 = 75
+pub const EXP_GET_CURRENT_PROCESS_ID: u32 = 76
+pub const EXP_GET_EXIT_CODE_PROCESS: u32 = 77
+pub const EXP_GET_COMMAND_LINE_A: u32 = 78
+pub const EXP_GET_COMMAND_LINE_W: u32 = 79
+pub const EXP_GET_ENVIRONMENT_VARIABLE_A: u32 = 80
+pub const EXP_GET_ENVIRONMENT_VARIABLE_W: u32 = 81
+pub const EXP_SET_ENVIRONMENT_VARIABLE_A: u32 = 82
+pub const EXP_SET_ENVIRONMENT_VARIABLE_W: u32 = 83
+pub const EXP_GET_ENVIRONMENT_STRINGS: u32 = 84
+pub const EXP_GET_ENVIRONMENT_STRINGS_A: u32 = 85
+pub const EXP_GET_ENVIRONMENT_STRINGS_W: u32 = 86
+pub const EXP_FREE_ENVIRONMENT_STRINGS_A: u32 = 87
+pub const EXP_FREE_ENVIRONMENT_STRINGS_W: u32 = 88
+pub const EXP_GET_LAST_ERROR: u32 = 89
+pub const EXP_SET_LAST_ERROR: u32 = 90
+pub const EXP_IS_DEBUGGER_PRESENT: u32 = 91
+pub const EXP_OUTPUT_DEBUG_STRING_A: u32 = 92
+pub const EXP_OUTPUT_DEBUG_STRING_W: u32 = 93
+pub const EXP_GET_STARTUP_INFO_W: u32 = 94
+pub const EXP_ENCODE_POINTER: u32 = 95
+pub const EXP_DECODE_POINTER: u32 = 96
+pub const EXP_GET_VERSION: u32 = 97
+pub const EXP_GET_VERSION_EX_A: u32 = 98
+pub const EXP_GET_VERSION_EX_W: u32 = 99
+pub const EXP_IS_PROCESSOR_FEATURE_PRESENT: u32 = 100
+
+// Threads, TLS/FLS, sync, timers, InitOnce, threadpool (101..162)
+pub const EXP_GET_CURRENT_THREAD: u32 = 101
+pub const EXP_GET_CURRENT_THREAD_ID: u32 = 102
+pub const EXP_EXIT_THREAD: u32 = 103
+pub const EXP_SLEEP: u32 = 104
+pub const EXP_SLEEP_EX: u32 = 105
+pub const EXP_SWITCH_TO_THREAD: u32 = 106
+pub const EXP_CREATE_THREAD: u32 = 107
+pub const EXP_TLS_ALLOC: u32 = 108
+pub const EXP_TLS_FREE: u32 = 109
+pub const EXP_TLS_GET_VALUE: u32 = 110
+pub const EXP_TLS_SET_VALUE: u32 = 111
+pub const EXP_FLS_ALLOC: u32 = 112
+pub const EXP_FLS_FREE: u32 = 113
+pub const EXP_FLS_GET_VALUE: u32 = 114
+pub const EXP_FLS_SET_VALUE: u32 = 115
+pub const EXP_CREATE_EVENT_A: u32 = 116
+pub const EXP_CREATE_EVENT_W: u32 = 117
+pub const EXP_CREATE_EVENT_EX_A: u32 = 118
+pub const EXP_CREATE_EVENT_EX_W: u32 = 119
+pub const EXP_OPEN_EVENT_W: u32 = 120
+pub const EXP_SET_EVENT: u32 = 121
+pub const EXP_RESET_EVENT: u32 = 122
+pub const EXP_PULSE_EVENT: u32 = 123
+pub const EXP_CREATE_MUTEX_A: u32 = 124
+pub const EXP_CREATE_MUTEX_W: u32 = 125
+pub const EXP_CREATE_MUTEX_EX_W: u32 = 126
+pub const EXP_RELEASE_MUTEX: u32 = 127
+pub const EXP_CREATE_SEMAPHORE_A: u32 = 128
+pub const EXP_CREATE_SEMAPHORE_W: u32 = 129
+pub const EXP_CREATE_SEMAPHORE_EX_W: u32 = 130
+pub const EXP_RELEASE_SEMAPHORE: u32 = 131
+pub const EXP_CREATE_WAITABLE_TIMER_W: u32 = 132
+pub const EXP_CREATE_WAITABLE_TIMER_EX_W: u32 = 133
+pub const EXP_SET_WAITABLE_TIMER: u32 = 134
+pub const EXP_CANCEL_WAITABLE_TIMER: u32 = 135
+pub const EXP_WAIT_FOR_SINGLE_OBJECT: u32 = 136
+pub const EXP_WAIT_FOR_SINGLE_OBJECT_EX: u32 = 137
+pub const EXP_WAIT_FOR_MULTIPLE_OBJECTS: u32 = 138
+pub const EXP_WAIT_FOR_MULTIPLE_OBJECTS_EX: u32 = 139
+pub const EXP_INIT_CRITSEC: u32 = 140
+pub const EXP_INIT_CRITSEC_SPIN: u32 = 141
+pub const EXP_INIT_CRITSEC_EX: u32 = 142
+pub const EXP_ENTER_CRITSEC: u32 = 143
+pub const EXP_TRY_ENTER_CRITSEC: u32 = 144
+pub const EXP_LEAVE_CRITSEC: u32 = 145
+pub const EXP_DELETE_CRITSEC: u32 = 146
+pub const EXP_INIT_SRW_LOCK: u32 = 147
+pub const EXP_ACQUIRE_SRW_EXCL: u32 = 148
+pub const EXP_TRY_ACQUIRE_SRW_EXCL: u32 = 149
+pub const EXP_RELEASE_SRW_EXCL: u32 = 150
+pub const EXP_ACQUIRE_SRW_SHARED: u32 = 151
+pub const EXP_TRY_ACQUIRE_SRW_SHARED: u32 = 152
+pub const EXP_RELEASE_SRW_SHARED: u32 = 153
+pub const EXP_INIT_ONCE_INITIALIZE: u32 = 154
+pub const EXP_INIT_ONCE_EXECUTE_ONCE: u32 = 155
+pub const EXP_INIT_ONCE_BEGIN_INITIALIZE: u32 = 156
+pub const EXP_INIT_ONCE_COMPLETE: u32 = 157
+pub const EXP_CREATE_THREADPOOL_WORK: u32 = 158
+pub const EXP_SUBMIT_THREADPOOL_WORK: u32 = 159
+pub const EXP_WAIT_FOR_THREADPOOL_WORK_CALLBACKS: u32 = 160
+pub const EXP_CLOSE_THREADPOOL_WORK: u32 = 161
+pub const EXP_QUEUE_USER_WORK_ITEM: u32 = 162
+
+// System info, time, strings, SEH/unwind (163..190)
+pub const EXP_QUERY_PERF_COUNTER: u32 = 163
+pub const EXP_QUERY_PERF_FREQUENCY: u32 = 164
+pub const EXP_GET_TICK_COUNT: u32 = 165
+pub const EXP_GET_TICK_COUNT64: u32 = 166
+pub const EXP_GET_SYSTEM_TIME_AS_FILE_TIME: u32 = 167
+pub const EXP_GET_SYSTEM_TIME_PRECISE_AS_FILE_TIME: u32 = 168
+pub const EXP_GET_SYSTEM_TIME: u32 = 169
+pub const EXP_GET_LOCAL_TIME: u32 = 170
+pub const EXP_FILE_TIME_TO_SYSTEM_TIME: u32 = 171
+pub const EXP_SYSTEM_TIME_TO_FILE_TIME: u32 = 172
+pub const EXP_COMPARE_FILE_TIME: u32 = 173
+pub const EXP_GET_SYSTEM_INFO: u32 = 174
+pub const EXP_GET_NATIVE_SYSTEM_INFO: u32 = 175
+pub const EXP_GET_LOGICAL_PROC_INFO_EX: u32 = 176
+pub const EXP_GLOBAL_MEMORY_STATUS_EX: u32 = 177
+pub const EXP_MULTI_BYTE_TO_WIDE_CHAR: u32 = 178
+pub const EXP_WIDE_CHAR_TO_MULTI_BYTE: u32 = 179
+pub const EXP_LSTRLEN_A: u32 = 180
+pub const EXP_LSTRLEN_W: u32 = 181
+pub const EXP_LSTRCPYN_A: u32 = 182
+pub const EXP_LSTRCPYN_W: u32 = 183
+pub const EXP_RTL_LOOKUP_FUNCTION_ENTRY: u32 = 184
+pub const EXP_RTL_VIRTUAL_UNWIND: u32 = 185
+pub const EXP_RTL_CAPTURE_CONTEXT: u32 = 186
+pub const EXP_RTL_UNWIND_EX: u32 = 187
+pub const EXP_RTL_ADD_FUNCTION_TABLE: u32 = 188
+pub const EXP_RTL_DELETE_FUNCTION_TABLE: u32 = 189
+pub const EXP_RAISE_EXCEPTION: u32 = 190
+
+/// Total number of distinct implemented `kernel32`/`kernelbase` exports.
+pub const KERNEL32_EXPORT_COUNT: u32 = 191
+
+/// Canonical ordered export names indexed by export ID (`0..KERNEL32_EXPORT_COUNT`).
+pub const KERNEL32_EXPORT_NAMES: [str; 191] = [
+    "VirtualAlloc",
+    "VirtualFree",
+    "VirtualProtect",
+    "VirtualQuery",
+    "GetProcessHeap",
+    "HeapCreate",
+    "HeapDestroy",
+    "HeapAlloc",
+    "HeapReAlloc",
+    "HeapFree",
+    "HeapSize",
+    "HeapValidate",
+    "LocalAlloc",
+    "LocalFree",
+    "GlobalAlloc",
+    "GlobalFree",
+    "CloseHandle",
+    "DuplicateHandle",
+    "GetHandleInformation",
+    "SetHandleInformation",
+    "CreateFileA",
+    "CreateFileW",
+    "ReadFile",
+    "WriteFile",
+    "SetFilePointer",
+    "SetFilePointerEx",
+    "GetFileSize",
+    "GetFileSizeEx",
+    "SetEndOfFile",
+    "GetFileType",
+    "GetFileAttributesA",
+    "GetFileAttributesW",
+    "GetFileAttributesExA",
+    "GetFileAttributesExW",
+    "DeleteFileA",
+    "DeleteFileW",
+    "CreateDirectoryA",
+    "CreateDirectoryW",
+    "RemoveDirectoryA",
+    "RemoveDirectoryW",
+    "FlushFileBuffers",
+    "GetStdHandle",
+    "SetStdHandle",
+    "WriteConsoleA",
+    "WriteConsoleW",
+    "GetConsoleMode",
+    "SetConsoleMode",
+    "GetConsoleCP",
+    "GetConsoleOutputCP",
+    "GetACP",
+    "GetOEMCP",
+    "GetCPInfo",
+    "GetCurrentDirectoryA",
+    "GetCurrentDirectoryW",
+    "SetCurrentDirectoryA",
+    "SetCurrentDirectoryW",
+    "GetFullPathNameA",
+    "GetFullPathNameW",
+    "GetTempPathA",
+    "GetTempPathW",
+    "LoadLibraryA",
+    "LoadLibraryW",
+    "LoadLibraryExA",
+    "LoadLibraryExW",
+    "FreeLibrary",
+    "FreeLibraryAndExitThread",
+    "GetModuleHandleA",
+    "GetModuleHandleW",
+    "GetModuleHandleExA",
+    "GetModuleHandleExW",
+    "GetModuleFileNameA",
+    "GetModuleFileNameW",
+    "GetProcAddress",
+    "ExitProcess",
+    "TerminateProcess",
+    "GetCurrentProcess",
+    "GetCurrentProcessId",
+    "GetExitCodeProcess",
+    "GetCommandLineA",
+    "GetCommandLineW",
+    "GetEnvironmentVariableA",
+    "GetEnvironmentVariableW",
+    "SetEnvironmentVariableA",
+    "SetEnvironmentVariableW",
+    "GetEnvironmentStrings",
+    "GetEnvironmentStringsA",
+    "GetEnvironmentStringsW",
+    "FreeEnvironmentStringsA",
+    "FreeEnvironmentStringsW",
+    "GetLastError",
+    "SetLastError",
+    "IsDebuggerPresent",
+    "OutputDebugStringA",
+    "OutputDebugStringW",
+    "GetStartupInfoW",
+    "EncodePointer",
+    "DecodePointer",
+    "GetVersion",
+    "GetVersionExA",
+    "GetVersionExW",
+    "IsProcessorFeaturePresent",
+    "GetCurrentThread",
+    "GetCurrentThreadId",
+    "ExitThread",
+    "Sleep",
+    "SleepEx",
+    "SwitchToThread",
+    "CreateThread",
+    "TlsAlloc",
+    "TlsFree",
+    "TlsGetValue",
+    "TlsSetValue",
+    "FlsAlloc",
+    "FlsFree",
+    "FlsGetValue",
+    "FlsSetValue",
+    "CreateEventA",
+    "CreateEventW",
+    "CreateEventExA",
+    "CreateEventExW",
+    "OpenEventW",
+    "SetEvent",
+    "ResetEvent",
+    "PulseEvent",
+    "CreateMutexA",
+    "CreateMutexW",
+    "CreateMutexExW",
+    "ReleaseMutex",
+    "CreateSemaphoreA",
+    "CreateSemaphoreW",
+    "CreateSemaphoreExW",
+    "ReleaseSemaphore",
+    "CreateWaitableTimerW",
+    "CreateWaitableTimerExW",
+    "SetWaitableTimer",
+    "CancelWaitableTimer",
+    "WaitForSingleObject",
+    "WaitForSingleObjectEx",
+    "WaitForMultipleObjects",
+    "WaitForMultipleObjectsEx",
+    "InitializeCriticalSection",
+    "InitializeCriticalSectionAndSpinCount",
+    "InitializeCriticalSectionEx",
+    "EnterCriticalSection",
+    "TryEnterCriticalSection",
+    "LeaveCriticalSection",
+    "DeleteCriticalSection",
+    "InitializeSRWLock",
+    "AcquireSRWLockExclusive",
+    "TryAcquireSRWLockExclusive",
+    "ReleaseSRWLockExclusive",
+    "AcquireSRWLockShared",
+    "TryAcquireSRWLockShared",
+    "ReleaseSRWLockShared",
+    "InitOnceInitialize",
+    "InitOnceExecuteOnce",
+    "InitOnceBeginInitialize",
+    "InitOnceComplete",
+    "CreateThreadpoolWork",
+    "SubmitThreadpoolWork",
+    "WaitForThreadpoolWorkCallbacks",
+    "CloseThreadpoolWork",
+    "QueueUserWorkItem",
+    "QueryPerformanceCounter",
+    "QueryPerformanceFrequency",
+    "GetTickCount",
+    "GetTickCount64",
+    "GetSystemTimeAsFileTime",
+    "GetSystemTimePreciseAsFileTime",
+    "GetSystemTime",
+    "GetLocalTime",
+    "FileTimeToSystemTime",
+    "SystemTimeToFileTime",
+    "CompareFileTime",
+    "GetSystemInfo",
+    "GetNativeSystemInfo",
+    "GetLogicalProcessorInformationEx",
+    "GlobalMemoryStatusEx",
+    "MultiByteToWideChar",
+    "WideCharToMultiByte",
+    "lstrlenA",
+    "lstrlenW",
+    "lstrcpynA",
+    "lstrcpynW",
+    "RtlLookupFunctionEntry",
+    "RtlVirtualUnwind",
+    "RtlCaptureContext",
+    "RtlUnwindEx",
+    "RtlAddFunctionTable",
+    "RtlDeleteFunctionTable",
+    "RaiseException",
+]
+
+/// Look up the numeric export ID for a `kernel32`/`kernelbase` symbol name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..KERNEL32_EXPORT_COUNT.to_u64() {
+        if KERNEL32_EXPORT_NAMES[i] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Look up the symbol name for a numeric export ID.
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    if id >= KERNEL32_EXPORT_COUNT {
+        return .None
+    }
+    .Some(KERNEL32_EXPORT_NAMES[id.to_u64()].clone())
+}
+
+/// Register every implemented export on **both** `kernel32.dll` and `kernelbase.dll`
+/// using `stub_va_for(id)`. Returns the count of distinct exports (`KERNEL32_EXPORT_COUNT`);
+/// `2 * KERNEL32_EXPORT_COUNT` total registry entries are inserted.
+pub fn register_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    stub_va_for: u32 -> u64,
+) -> u64 {
+    let count = KERNEL32_EXPORT_COUNT.to_u64()
+    for i in 0u64..count {
+        let id = i.to_u32()
+        let name = KERNEL32_EXPORT_NAMES[i]
+        let va = stub_va_for(id)
+        reg.register_export(KERNEL32_DLL_NAME, .Name(name.clone()), .FnPtr(va))
+        reg.register_export(KERNELBASE_DLL_NAME, .Name(name.clone()), .FnPtr(va))
+    }
+    count
+}
+
+/// Register every implemented export at consecutive addresses `base_va + id * stride`
+/// on both `kernel32.dll` and `kernelbase.dll`.
+pub fn register_exports_table(
+    mut reg: win32_abi_core.DllRegistry,
+    base_va: u64,
+    stride: u64,
+) -> u64 {
+    register_exports(mut reg) { id => base_va + id.to_u64() * stride }
+}
+
+priv fn ret32(v: u32) -> K32CallOutcome {
+    .Return64(v.to_u64())
+}
+
+priv fn reti32(v: i32) -> K32CallOutcome {
+    .Return64(v.cast_unsigned().to_u64())
+}
+
+/// Dispatch a `kernel32`/`kernelbase` export by numeric ID (`0..KERNEL32_EXPORT_COUNT`).
+pub fn dispatch_kernel32_by_id(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    id: u32,
+    args: win32_ntdll.Win64Args,
+) -> K32CallOutcome needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Fs,
+    std.sys.Clock,
+    win32_abi_core.RuntimeClock,
+    win32_ntdll.LoaderHooks,
+    x86_eh.GuestDispatch,
+    x86_eh.ChainHooks,
+    Kernel32Hooks,
+} {
+    match id {
+        EXP_VIRTUAL_ALLOC => .Return64(virtual_alloc(
+            mut state, mut nt, args.arg(0), args.arg(1), args.u32(2), args.u32(3),
+        ))
+        EXP_VIRTUAL_FREE => ret32(virtual_free(
+            mut state, mut nt, args.arg(0), args.arg(1), args.u32(2),
+        ))
+        EXP_VIRTUAL_PROTECT => ret32(virtual_protect(
+            mut state, mut nt, args.arg(0), args.arg(1), args.u32(2), args.arg(3),
+        ))
+        EXP_VIRTUAL_QUERY => .Return64(virtual_query(
+            mut state, nt, args.arg(0), args.arg(1), args.arg(2),
+        ))
+        EXP_GET_PROCESS_HEAP => .Return64(get_process_heap(nt))
+        EXP_HEAP_CREATE => .Return64(heap_create(mut nt, args.u32(0), args.arg(1), args.arg(2)))
+        EXP_HEAP_DESTROY => ret32(heap_destroy(mut nt, args.arg(0)))
+        EXP_HEAP_ALLOC => .Return64(heap_alloc(mut nt, args.arg(0), args.u32(1), args.arg(2)))
+        EXP_HEAP_RE_ALLOC => .Return64(heap_re_alloc(
+            mut nt, args.arg(0), args.u32(1), args.arg(2), args.arg(3),
+        ))
+        EXP_HEAP_FREE => ret32(heap_free(mut nt, args.arg(0), args.u32(1), args.arg(2)))
+        EXP_HEAP_SIZE => .Return64(heap_size(nt, args.arg(0), args.u32(1), args.arg(2)))
+        EXP_HEAP_VALIDATE => ret32(heap_validate(nt, args.arg(0), args.u32(1), args.arg(2)))
+        EXP_LOCAL_ALLOC => .Return64(local_alloc(mut nt, args.u32(0), args.arg(1)))
+        EXP_LOCAL_FREE => .Return64(local_free(mut nt, args.arg(0)))
+        EXP_GLOBAL_ALLOC => .Return64(global_alloc(mut nt, args.u32(0), args.arg(1)))
+        EXP_GLOBAL_FREE => .Return64(global_free(mut nt, args.arg(0)))
+
+        EXP_CLOSE_HANDLE => ret32(close_handle(mut nt, args.arg(0)))
+        EXP_DUPLICATE_HANDLE => ret32(duplicate_handle(
+            mut nt, args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+            args.u32(4), args.u32(5), args.u32(6),
+        ))
+        EXP_GET_HANDLE_INFORMATION => ret32(get_handle_information(nt, args.arg(0), args.arg(1)))
+        EXP_SET_HANDLE_INFORMATION => ret32(set_handle_information(
+            mut nt, args.arg(0), args.u32(1), args.u32(2),
+        ))
+        EXP_CREATE_FILE_A => .Return64(create_file_a(
+            mut state, mut nt, args.arg(0), args.u32(1), args.u32(2), args.arg(3),
+            args.u32(4), args.u32(5), args.arg(6),
+        ))
+        EXP_CREATE_FILE_W => .Return64(create_file_w(
+            mut state, mut nt, args.arg(0), args.u32(1), args.u32(2), args.arg(3),
+            args.u32(4), args.u32(5), args.arg(6),
+        ))
+        EXP_READ_FILE => ret32(read_file(
+            mut state, mut nt, args.arg(0), args.arg(1), args.u32(2), args.arg(3), args.arg(4),
+        ))
+        EXP_WRITE_FILE => ret32(write_file(
+            mut state, mut nt, args.arg(0), args.arg(1), args.u32(2), args.arg(3), args.arg(4),
+        ))
+        EXP_SET_FILE_POINTER => ret32(set_file_pointer(
+            mut state, mut nt, args.arg(0), args.i32(1), args.arg(2), args.u32(3),
+        ))
+        EXP_SET_FILE_POINTER_EX => ret32(set_file_pointer_ex(
+            mut state, mut nt, args.arg(0), args.arg(1).cast_signed(), args.arg(2), args.u32(3),
+        ))
+        EXP_GET_FILE_SIZE => ret32(get_file_size(mut state, nt, args.arg(0), args.arg(1)))
+        EXP_GET_FILE_SIZE_EX => ret32(get_file_size_ex(mut state, nt, args.arg(0), args.arg(1)))
+        EXP_SET_END_OF_FILE => ret32(set_end_of_file(mut state, mut nt, args.arg(0)))
+        EXP_GET_FILE_TYPE => ret32(get_file_type(nt, args.arg(0)))
+        EXP_GET_FILE_ATTRIBUTES_A => ret32(get_file_attributes_a(nt, args.arg(0)))
+        EXP_GET_FILE_ATTRIBUTES_W => ret32(get_file_attributes_w(nt, args.arg(0)))
+        EXP_GET_FILE_ATTRIBUTES_EX_A => ret32(get_file_attributes_ex_a(
+            nt, args.arg(0), args.u32(1), args.arg(2),
+        ))
+        EXP_GET_FILE_ATTRIBUTES_EX_W => ret32(get_file_attributes_ex_w(
+            nt, args.arg(0), args.u32(1), args.arg(2),
+        ))
+        EXP_DELETE_FILE_A => ret32(delete_file_a(nt, args.arg(0)))
+        EXP_DELETE_FILE_W => ret32(delete_file_w(nt, args.arg(0)))
+        EXP_CREATE_DIRECTORY_A => ret32(create_directory_a(nt, args.arg(0), args.arg(1)))
+        EXP_CREATE_DIRECTORY_W => ret32(create_directory_w(nt, args.arg(0), args.arg(1)))
+        EXP_REMOVE_DIRECTORY_A => ret32(remove_directory_a(nt, args.arg(0)))
+        EXP_REMOVE_DIRECTORY_W => ret32(remove_directory_w(nt, args.arg(0)))
+        EXP_FLUSH_FILE_BUFFERS => ret32(flush_file_buffers(nt, args.arg(0)))
+        EXP_GET_STD_HANDLE => .Return64(get_std_handle(state, args.u32(0)))
+        EXP_SET_STD_HANDLE => ret32(set_std_handle(mut state, args.u32(0), args.arg(1)))
+        EXP_WRITE_CONSOLE_A => ret32(write_console_a(
+            args.arg(0), args.arg(1), args.u32(2), args.arg(3), args.arg(4),
+        ))
+        EXP_WRITE_CONSOLE_W => ret32(write_console_w(
+            args.arg(0), args.arg(1), args.u32(2), args.arg(3), args.arg(4),
+        ))
+        EXP_GET_CONSOLE_MODE => ret32(get_console_mode(state, args.arg(0), args.arg(1)))
+        EXP_SET_CONSOLE_MODE => ret32(set_console_mode(mut state, args.arg(0), args.u32(1)))
+        EXP_GET_CONSOLE_CP => ret32(get_console_cp())
+        EXP_GET_CONSOLE_OUTPUT_CP => ret32(get_console_output_cp())
+        EXP_GET_ACP => ret32(get_acp())
+        EXP_GET_OEMCP => ret32(get_oemcp())
+        EXP_GET_CP_INFO => ret32(get_cp_info(args.u32(0), args.arg(1)))
+        EXP_GET_CURRENT_DIRECTORY_A => ret32(get_current_directory_a(nt, args.u32(0), args.arg(1)))
+        EXP_GET_CURRENT_DIRECTORY_W => ret32(get_current_directory_w(nt, args.u32(0), args.arg(1)))
+        EXP_SET_CURRENT_DIRECTORY_A => ret32(set_current_directory_a(mut nt, args.arg(0)))
+        EXP_SET_CURRENT_DIRECTORY_W => ret32(set_current_directory_w(mut nt, args.arg(0)))
+        EXP_GET_FULL_PATH_NAME_A => ret32(get_full_path_name_a(
+            nt, args.arg(0), args.u32(1), args.arg(2), args.arg(3),
+        ))
+        EXP_GET_FULL_PATH_NAME_W => ret32(get_full_path_name_w(
+            nt, args.arg(0), args.u32(1), args.arg(2), args.arg(3),
+        ))
+        EXP_GET_TEMP_PATH_A => ret32(get_temp_path_a(state, nt, args.u32(0), args.arg(1)))
+        EXP_GET_TEMP_PATH_W => ret32(get_temp_path_w(state, nt, args.u32(0), args.arg(1)))
+
+        EXP_LOAD_LIBRARY_A => .Return64(load_library_a(args.arg(0)))
+        EXP_LOAD_LIBRARY_W => .Return64(load_library_w(args.arg(0)))
+        EXP_LOAD_LIBRARY_EX_A => .Return64(load_library_ex_a(args.arg(0), args.arg(1), args.u32(2)))
+        EXP_LOAD_LIBRARY_EX_W => .Return64(load_library_ex_w(args.arg(0), args.arg(1), args.u32(2)))
+        EXP_FREE_LIBRARY => ret32(free_library(state, args.arg(0)))
+        EXP_FREE_LIBRARY_AND_EXIT_THREAD => free_library_and_exit_thread(state, args.arg(0), args.u32(1))
+        EXP_GET_MODULE_HANDLE_A => .Return64(get_module_handle_a(state, args.arg(0)))
+        EXP_GET_MODULE_HANDLE_W => .Return64(get_module_handle_w(state, args.arg(0)))
+        EXP_GET_MODULE_HANDLE_EX_A => ret32(get_module_handle_ex_a(
+            mut state, args.u32(0), args.arg(1), args.arg(2),
+        ))
+        EXP_GET_MODULE_HANDLE_EX_W => ret32(get_module_handle_ex_w(
+            mut state, args.u32(0), args.arg(1), args.arg(2),
+        ))
+        EXP_GET_MODULE_FILE_NAME_A => ret32(get_module_file_name_a(
+            state, args.arg(0), args.arg(1), args.u32(2),
+        ))
+        EXP_GET_MODULE_FILE_NAME_W => ret32(get_module_file_name_w(
+            state, args.arg(0), args.arg(1), args.u32(2),
+        ))
+        EXP_GET_PROC_ADDRESS => .Return64(get_proc_address(args.arg(0), args.arg(1)))
+
+        EXP_EXIT_PROCESS => exit_process(mut nt, args.u32(0))
+        EXP_TERMINATE_PROCESS => terminate_process(mut nt, args.arg(0), args.u32(1))
+        EXP_GET_CURRENT_PROCESS => .Return64(get_current_process())
+        EXP_GET_CURRENT_PROCESS_ID => ret32(get_current_process_id(state))
+        EXP_GET_EXIT_CODE_PROCESS => ret32(get_exit_code_process(nt, args.arg(0), args.arg(1)))
+        EXP_GET_COMMAND_LINE_A => .Return64(get_command_line_a(mut state))
+        EXP_GET_COMMAND_LINE_W => .Return64(get_command_line_w(mut state))
+        EXP_GET_ENVIRONMENT_VARIABLE_A => ret32(get_environment_variable_a(
+            state, args.arg(0), args.arg(1), args.u32(2),
+        ))
+        EXP_GET_ENVIRONMENT_VARIABLE_W => ret32(get_environment_variable_w(
+            state, args.arg(0), args.arg(1), args.u32(2),
+        ))
+        EXP_SET_ENVIRONMENT_VARIABLE_A => ret32(set_environment_variable_a(
+            mut state, args.arg(0), args.arg(1),
+        ))
+        EXP_SET_ENVIRONMENT_VARIABLE_W => ret32(set_environment_variable_w(
+            mut state, args.arg(0), args.arg(1),
+        ))
+        EXP_GET_ENVIRONMENT_STRINGS | EXP_GET_ENVIRONMENT_STRINGS_A => .Return64(get_environment_strings_a(mut state))
+        EXP_GET_ENVIRONMENT_STRINGS_W => .Return64(get_environment_strings_w(mut state))
+        EXP_FREE_ENVIRONMENT_STRINGS_A => ret32(free_environment_strings_a(mut state, args.arg(0)))
+        EXP_FREE_ENVIRONMENT_STRINGS_W => ret32(free_environment_strings_w(mut state, args.arg(0)))
+        EXP_GET_LAST_ERROR => ret32(get_last_error())
+        EXP_SET_LAST_ERROR => {
+            set_last_error(args.u32(0))
+            .Return64(0)
+        }
+        EXP_IS_DEBUGGER_PRESENT => ret32(is_debugger_present())
+        EXP_OUTPUT_DEBUG_STRING_A => {
+            output_debug_string_a(mut state, args.arg(0))
+            .Return64(0)
+        }
+        EXP_OUTPUT_DEBUG_STRING_W => {
+            output_debug_string_w(mut state, args.arg(0))
+            .Return64(0)
+        }
+        EXP_GET_STARTUP_INFO_W => {
+            get_startup_info_w(state, args.arg(0))
+            .Return64(0)
+        }
+        EXP_ENCODE_POINTER => .Return64(encode_pointer(state, args.arg(0)))
+        EXP_DECODE_POINTER => .Return64(decode_pointer(state, args.arg(0)))
+        EXP_GET_VERSION => ret32(get_version())
+        EXP_GET_VERSION_EX_A => ret32(get_version_ex_a(args.arg(0)))
+        EXP_GET_VERSION_EX_W => ret32(get_version_ex_w(args.arg(0)))
+        EXP_IS_PROCESSOR_FEATURE_PRESENT => ret32(is_processor_feature_present(args.u32(0)))
+
+        EXP_GET_CURRENT_THREAD => .Return64(get_current_thread())
+        EXP_GET_CURRENT_THREAD_ID => ret32(get_current_thread_id())
+        EXP_EXIT_THREAD => exit_thread(mut state, args.u32(0))
+        EXP_SLEEP => {
+            sleep_ms(mut state, args.u32(0))
+            .Return64(0)
+        }
+        EXP_SLEEP_EX => ret32(sleep_ex(mut state, args.u32(0), args.u32(1)))
+        EXP_SWITCH_TO_THREAD => ret32(switch_to_thread())
+        EXP_CREATE_THREAD => create_thread(
+            args.arg(0), args.arg(1), args.arg(2), args.arg(3), args.u32(4), args.arg(5),
+        )
+        EXP_TLS_ALLOC => ret32(tls_alloc(mut state))
+        EXP_TLS_FREE => ret32(tls_free(mut state, args.u32(0)))
+        EXP_TLS_GET_VALUE => .Return64(tls_get_value(state, args.u32(0)))
+        EXP_TLS_SET_VALUE => ret32(tls_set_value(mut state, args.u32(0), args.arg(1)))
+        EXP_FLS_ALLOC => ret32(fls_alloc(mut state, args.arg(0)))
+        EXP_FLS_FREE => ret32(fls_free(mut state, args.u32(0)))
+        EXP_FLS_GET_VALUE => .Return64(fls_get_value(state, args.u32(0)))
+        EXP_FLS_SET_VALUE => ret32(fls_set_value(mut state, args.u32(0), args.arg(1)))
+        EXP_CREATE_EVENT_A => .Return64(create_event_a(
+            mut state, mut nt, args.arg(0), args.u32(1), args.u32(2), args.arg(3),
+        ))
+        EXP_CREATE_EVENT_W => .Return64(create_event_w(
+            mut state, mut nt, args.arg(0), args.u32(1), args.u32(2), args.arg(3),
+        ))
+        EXP_CREATE_EVENT_EX_A => .Return64(create_event_ex_a(
+            mut state, mut nt, args.arg(0), args.arg(1), args.u32(2), args.u32(3),
+        ))
+        EXP_CREATE_EVENT_EX_W => .Return64(create_event_ex_w(
+            mut state, mut nt, args.arg(0), args.arg(1), args.u32(2), args.u32(3),
+        ))
+        EXP_OPEN_EVENT_W => .Return64(open_event_w(
+            mut state, mut nt, args.u32(0), args.u32(1), args.arg(2),
+        ))
+        EXP_SET_EVENT => ret32(set_event(nt, args.arg(0)))
+        EXP_RESET_EVENT => ret32(reset_event(nt, args.arg(0)))
+        EXP_PULSE_EVENT => ret32(pulse_event(nt, args.arg(0)))
+        EXP_CREATE_MUTEX_A => .Return64(create_mutex_a(
+            mut state, mut nt, args.arg(0), args.u32(1), args.arg(2),
+        ))
+        EXP_CREATE_MUTEX_W => .Return64(create_mutex_w(
+            mut state, mut nt, args.arg(0), args.u32(1), args.arg(2),
+        ))
+        EXP_CREATE_MUTEX_EX_W => .Return64(create_mutex_ex_w(
+            mut state, mut nt, args.arg(0), args.arg(1), args.u32(2), args.u32(3),
+        ))
+        EXP_RELEASE_MUTEX => ret32(release_mutex(nt, args.arg(0)))
+        EXP_CREATE_SEMAPHORE_A => .Return64(create_semaphore_a(
+            mut state, mut nt, args.arg(0), args.i32(1), args.i32(2), args.arg(3),
+        ))
+        EXP_CREATE_SEMAPHORE_W => .Return64(create_semaphore_w(
+            mut state, mut nt, args.arg(0), args.i32(1), args.i32(2), args.arg(3),
+        ))
+        EXP_CREATE_SEMAPHORE_EX_W => .Return64(create_semaphore_ex_w(
+            mut state, mut nt, args.arg(0), args.i32(1), args.i32(2), args.arg(3),
+            args.u32(4), args.u32(5),
+        ))
+        EXP_RELEASE_SEMAPHORE => ret32(release_semaphore(
+            nt, args.arg(0), args.i32(1), args.arg(2),
+        ))
+        EXP_CREATE_WAITABLE_TIMER_W => .Return64(create_waitable_timer_w(
+            mut state, mut nt, args.arg(0), args.u32(1), args.arg(2),
+        ))
+        EXP_CREATE_WAITABLE_TIMER_EX_W => .Return64(create_waitable_timer_ex_w(
+            mut state, mut nt, args.arg(0), args.arg(1), args.u32(2), args.u32(3),
+        ))
+        EXP_SET_WAITABLE_TIMER => ret32(set_waitable_timer(
+            mut nt, args.arg(0), args.arg(1), args.i32(2), args.arg(3), args.arg(4), args.u32(5),
+        ))
+        EXP_CANCEL_WAITABLE_TIMER => ret32(cancel_waitable_timer(mut nt, args.arg(0)))
+        EXP_WAIT_FOR_SINGLE_OBJECT => ret32(wait_for_single_object(
+            mut state, mut nt, args.arg(0), args.u32(1),
+        ))
+        EXP_WAIT_FOR_SINGLE_OBJECT_EX => ret32(wait_for_single_object_ex(
+            mut state, mut nt, args.arg(0), args.u32(1), args.u32(2),
+        ))
+        EXP_WAIT_FOR_MULTIPLE_OBJECTS => ret32(wait_for_multiple_objects(
+            mut state, mut nt, args.u32(0), args.arg(1), args.u32(2), args.u32(3),
+        ))
+        EXP_WAIT_FOR_MULTIPLE_OBJECTS_EX => ret32(wait_for_multiple_objects_ex(
+            mut state, mut nt, args.u32(0), args.arg(1), args.u32(2), args.u32(3), args.u32(4),
+        ))
+        EXP_INIT_CRITSEC => {
+            initialize_critical_section(args.arg(0))
+            .Return64(0)
+        }
+        EXP_INIT_CRITSEC_SPIN => ret32(initialize_critical_section_and_spin_count(
+            args.arg(0), args.u32(1),
+        ))
+        EXP_INIT_CRITSEC_EX => ret32(initialize_critical_section_ex(
+            args.arg(0), args.u32(1), args.u32(2),
+        ))
+        EXP_ENTER_CRITSEC => {
+            enter_critical_section(args.arg(0))
+            .Return64(0)
+        }
+        EXP_TRY_ENTER_CRITSEC => ret32(try_enter_critical_section(args.arg(0)))
+        EXP_LEAVE_CRITSEC => {
+            leave_critical_section(args.arg(0))
+            .Return64(0)
+        }
+        EXP_DELETE_CRITSEC => {
+            delete_critical_section(args.arg(0))
+            .Return64(0)
+        }
+        EXP_INIT_SRW_LOCK => {
+            initialize_srw_lock(args.arg(0))
+            .Return64(0)
+        }
+        EXP_ACQUIRE_SRW_EXCL => {
+            acquire_srw_lock_exclusive(args.arg(0))
+            .Return64(0)
+        }
+        EXP_TRY_ACQUIRE_SRW_EXCL => ret32(try_acquire_srw_lock_exclusive(args.arg(0)))
+        EXP_RELEASE_SRW_EXCL => {
+            release_srw_lock_exclusive(args.arg(0))
+            .Return64(0)
+        }
+        EXP_ACQUIRE_SRW_SHARED => {
+            acquire_srw_lock_shared(args.arg(0))
+            .Return64(0)
+        }
+        EXP_TRY_ACQUIRE_SRW_SHARED => ret32(try_acquire_srw_lock_shared(args.arg(0)))
+        EXP_RELEASE_SRW_SHARED => {
+            release_srw_lock_shared(args.arg(0))
+            .Return64(0)
+        }
+        EXP_INIT_ONCE_INITIALIZE => {
+            init_once_initialize(args.arg(0))
+            .Return64(0)
+        }
+        EXP_INIT_ONCE_EXECUTE_ONCE => ret32(init_once_execute_once(
+            args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+        ))
+        EXP_INIT_ONCE_BEGIN_INITIALIZE => ret32(init_once_begin_initialize(
+            args.arg(0), args.u32(1), args.arg(2), args.arg(3),
+        ))
+        EXP_INIT_ONCE_COMPLETE => ret32(init_once_complete(
+            args.arg(0), args.u32(1), args.arg(2),
+        ))
+        EXP_CREATE_THREADPOOL_WORK => .Return64(create_threadpool_work(
+            mut state, args.arg(0), args.arg(1), args.arg(2),
+        ))
+        EXP_SUBMIT_THREADPOOL_WORK => {
+            submit_threadpool_work(mut state, args.arg(0))
+            .Return64(0)
+        }
+        EXP_WAIT_FOR_THREADPOOL_WORK_CALLBACKS => {
+            wait_for_threadpool_work_callbacks(mut state, args.arg(0), args.u32(1))
+            .Return64(0)
+        }
+        EXP_CLOSE_THREADPOOL_WORK => {
+            close_threadpool_work(mut state, args.arg(0))
+            .Return64(0)
+        }
+        EXP_QUEUE_USER_WORK_ITEM => ret32(queue_user_work_item(
+            args.arg(0), args.arg(1), args.u32(2),
+        ))
+
+        EXP_QUERY_PERF_COUNTER => ret32(query_performance_counter(args.arg(0)))
+        EXP_QUERY_PERF_FREQUENCY => ret32(query_performance_frequency(mut state, args.arg(0)))
+        EXP_GET_TICK_COUNT => ret32(get_tick_count())
+        EXP_GET_TICK_COUNT64 => .Return64(get_tick_count64())
+        EXP_GET_SYSTEM_TIME_AS_FILE_TIME => {
+            get_system_time_as_file_time(args.arg(0))
+            .Return64(0)
+        }
+        EXP_GET_SYSTEM_TIME_PRECISE_AS_FILE_TIME => {
+            get_system_time_precise_as_file_time(args.arg(0))
+            .Return64(0)
+        }
+        EXP_GET_SYSTEM_TIME => {
+            get_system_time(args.arg(0))
+            .Return64(0)
+        }
+        EXP_GET_LOCAL_TIME => {
+            get_local_time(args.arg(0))
+            .Return64(0)
+        }
+        EXP_FILE_TIME_TO_SYSTEM_TIME => ret32(file_time_to_system_time(args.arg(0), args.arg(1)))
+        EXP_SYSTEM_TIME_TO_FILE_TIME => ret32(system_time_to_file_time(args.arg(0), args.arg(1)))
+        EXP_COMPARE_FILE_TIME => reti32(compare_file_time(args.arg(0), args.arg(1)))
+        EXP_GET_SYSTEM_INFO => {
+            get_system_info(nt, args.arg(0))
+            .Return64(0)
+        }
+        EXP_GET_NATIVE_SYSTEM_INFO => {
+            get_native_system_info(nt, args.arg(0))
+            .Return64(0)
+        }
+        EXP_GET_LOGICAL_PROC_INFO_EX => ret32(get_logical_processor_information_ex(
+            nt, args.u32(0), args.arg(1), args.arg(2),
+        ))
+        EXP_GLOBAL_MEMORY_STATUS_EX => ret32(global_memory_status_ex(state, nt, args.arg(0)))
+        EXP_MULTI_BYTE_TO_WIDE_CHAR => reti32(multi_byte_to_wide_char(
+            args.u32(0), args.u32(1), args.arg(2), args.i32(3), args.arg(4), args.i32(5),
+        ))
+        EXP_WIDE_CHAR_TO_MULTI_BYTE => reti32(wide_char_to_multi_byte(
+            args.u32(0), args.u32(1), args.arg(2), args.i32(3), args.arg(4), args.i32(5),
+            args.arg(6), args.arg(7),
+        ))
+        EXP_LSTRLEN_A => reti32(lstrlen_a(args.arg(0)))
+        EXP_LSTRLEN_W => reti32(lstrlen_w(args.arg(0)))
+        EXP_LSTRCPYN_A => .Return64(lstrcpyn_a(args.arg(0), args.arg(1), args.i32(2)))
+        EXP_LSTRCPYN_W => .Return64(lstrcpyn_w(args.arg(0), args.arg(1), args.i32(2)))
+        EXP_RTL_LOOKUP_FUNCTION_ENTRY => .Return64(rtl_lookup_function_entry(
+            mut nt, args.arg(0), args.arg(1), args.arg(2),
+        ))
+        EXP_RTL_VIRTUAL_UNWIND => .Return64(rtl_virtual_unwind(
+            args.u32(0), args.arg(1), args.arg(2), args.arg(3),
+            args.arg(4), args.arg(5), args.arg(6), args.arg(7),
+        ))
+        EXP_RTL_CAPTURE_CONTEXT => {
+            rtl_capture_context(args.arg(0))
+            .Return64(0)
+        }
+        EXP_RTL_UNWIND_EX => rtl_unwind_ex(
+            mut nt, args.arg(0), args.arg(1), args.arg(2), args.arg(3), args.arg(4), args.arg(5),
+        )
+        EXP_RTL_ADD_FUNCTION_TABLE => ret32(rtl_add_function_table(
+            mut nt, args.arg(0), args.u32(1), args.arg(2),
+        ))
+        EXP_RTL_DELETE_FUNCTION_TABLE => ret32(rtl_delete_function_table(mut nt, args.arg(0)))
+        EXP_RAISE_EXCEPTION => raise_exception(
+            args.u32(0), args.u32(1), args.u32(2), args.arg(3),
+        )
+        _ => .Unimplemented
+    }
+}
+
+/// Dispatch a `kernel32`/`kernelbase` export by symbol name.
+pub fn dispatch_kernel32(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    name: str,
+    args: win32_ntdll.Win64Args,
+) -> K32CallOutcome needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Fs,
+    std.sys.Clock,
+    win32_abi_core.RuntimeClock,
+    win32_ntdll.LoaderHooks,
+    x86_eh.GuestDispatch,
+    x86_eh.ChainHooks,
+    Kernel32Hooks,
+} {
+    let .Some(id) = export_id_by_name(name) else { return .Unimplemented }
+    dispatch_kernel32_by_id(mut state, mut nt, id, args)
+}

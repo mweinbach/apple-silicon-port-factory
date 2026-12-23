@@ -1,0 +1,933 @@
+/// Clean-room MIT/Apache-2.0 Win32/Win64 `kernel32.dll` and `kernelbase.dll` core.
+///
+/// Owns all per-process Win32 kernel32 state inside `Kernel32State` (zero new
+/// `port_guest_mem` TLS or global slots; reuses `win32_rt_base` TLS `0..3`).
+/// Callers must invoke `Kernel32State.destroy()` to release cached guest
+/// command-line strings, unfreed environment blocks, TLS expansion slot arrays,
+/// and the internal call scratch page.
+namespace win32_kernel32
+
+/// Package ABI version for `win32_kernel32`.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical `kernel32.dll` name registered in `win32_abi_core.DllRegistry`.
+pub const KERNEL32_DLL_NAME: str = "kernel32.dll"
+/// Canonical `kernelbase.dll` name registered in `win32_abi_core.DllRegistry`.
+pub const KERNELBASE_DLL_NAME: str = "kernelbase.dll"
+
+// ---------------------------------------------------------------------------
+// Core handle, sentinel, and Win32 error constants
+// ---------------------------------------------------------------------------
+
+pub const INVALID_HANDLE_VALUE: u64 = win32_abi_core.INVALID_HANDLE_VALUE
+pub const CURRENT_PROCESS_HANDLE: u64 = win32_abi_core.CURRENT_PROCESS_HANDLE
+pub const CURRENT_THREAD_HANDLE: u64 = win32_abi_core.CURRENT_THREAD_HANDLE
+pub const INVALID_FILE_SIZE: u32 = 0xFFFF_FFFF
+pub const INVALID_SET_FILE_POINTER: u32 = 0xFFFF_FFFF
+pub const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF
+pub const TLS_OUT_OF_INDEXES: u32 = win32_abi_core.TLS_OUT_OF_INDEXES
+pub const FLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF
+pub const INFINITE: u32 = win32_abi_core.INFINITE
+pub const WAIT_OBJECT_0: u32 = win32_abi_core.WAIT_OBJECT_0
+pub const WAIT_ABANDONED_0: u32 = win32_abi_core.WAIT_ABANDONED_0
+pub const WAIT_IO_COMPLETION: u32 = win32_abi_core.WAIT_IO_COMPLETION
+pub const WAIT_TIMEOUT: u32 = win32_abi_core.WAIT_TIMEOUT
+pub const WAIT_FAILED: u32 = win32_abi_core.WAIT_FAILED
+pub const STILL_ACTIVE: u32 = 259
+
+pub const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6
+pub const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5
+pub const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4
+
+/// Default synthetic console handles (4-byte aligned, `< HANDLE_BASE = 0x100`,
+/// strictly disjoint from `0`, pseudo-handles, `HandleTable`, and `HeapTable`).
+pub const DEFAULT_STDIN_HANDLE: u64 = 0x10
+pub const DEFAULT_STDOUT_HANDLE: u64 = 0x14
+pub const DEFAULT_STDERR_HANDLE: u64 = 0x18
+
+pub const FILE_TYPE_UNKNOWN: u32 = 0
+pub const FILE_TYPE_DISK: u32 = 1
+pub const FILE_TYPE_CHAR: u32 = 2
+
+pub const CREATE_NEW: u32 = 1
+pub const CREATE_ALWAYS: u32 = 2
+pub const OPEN_EXISTING: u32 = 3
+pub const OPEN_ALWAYS: u32 = 4
+pub const TRUNCATE_EXISTING: u32 = 5
+
+pub const FILE_BEGIN: u32 = 0
+pub const FILE_CURRENT: u32 = 1
+pub const FILE_END: u32 = 2
+
+pub const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000
+pub const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000
+pub const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000
+pub const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000
+pub const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000
+pub const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000
+pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000
+
+pub const GET_FILE_EX_INFO_STANDARD: u32 = 0
+
+pub const LMEM_FIXED: u32 = 0x0000
+pub const LMEM_ZEROINIT: u32 = 0x0040
+pub const LPTR: u32 = LMEM_FIXED | LMEM_ZEROINIT
+pub const GMEM_FIXED: u32 = 0x0000
+pub const GMEM_ZEROINIT: u32 = 0x0040
+pub const GPTR: u32 = GMEM_FIXED | GMEM_ZEROINIT
+
+pub const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x1
+pub const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x2
+pub const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4
+
+pub const CREATE_SUSPENDED: u32 = 0x0000_0004
+pub const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x0001_0000
+
+pub const CREATE_EVENT_INITIAL_SET: u32 = 0x1
+pub const CREATE_EVENT_MANUAL_RESET: u32 = 0x2
+pub const CREATE_MUTEX_INITIAL_OWNER: u32 = 0x1
+pub const CREATE_WAITABLE_TIMER_MANUAL_RESET: u32 = 0x1
+pub const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x2
+
+pub const INIT_ONCE_CHECK_ONLY: u32 = 0x1
+pub const INIT_ONCE_ASYNC: u32 = 0x2
+pub const INIT_ONCE_INIT_FAILED: u32 = 0x4
+
+pub const CP_ACP: u32 = 0
+pub const CP_OEMCP: u32 = 1
+pub const CP_THREAD_ACP: u32 = 3
+pub const CP_WIN1252: u32 = 1252
+pub const CP_UTF8: u32 = 65001
+
+pub const MB_PRECOMPOSED: u32 = 0x1
+pub const MB_COMPOSITE: u32 = 0x2
+pub const MB_USEGLYPHCHARS: u32 = 0x4
+pub const MB_ERR_INVALID_CHARS: u32 = 0x8
+
+pub const WC_ERR_INVALID_CHARS: u32 = 0x80
+pub const WC_NO_BEST_FIT_CHARS: u32 = 0x400
+pub const WC_DEFAULTCHAR: u32 = 0x40
+
+pub const RELATION_PROCESSOR_CORE: u32 = 0
+pub const RELATION_NUMA_NODE: u32 = 1
+pub const RELATION_CACHE: u32 = 2
+pub const RELATION_PROCESSOR_PACKAGE: u32 = 3
+pub const RELATION_GROUP: u32 = 4
+pub const RELATION_ALL: u32 = 0xFFFF
+
+pub const PROCESSOR_AMD_X8664: u32 = 8664
+pub const SYSTEM_INFO_SIZE: u64 = 48
+pub const MEMORYSTATUSEX_SIZE: u64 = 64
+pub const LOGICAL_PROC_CORE_RECORD_SIZE: u64 = 48
+pub const LOGICAL_PROC_GROUP_RECORD_SIZE: u64 = 80
+pub const STARTUPINFOW_SIZE: u64 = 104
+pub const CPINFO_SIZE: u64 = 20
+pub const OSVERSIONINFOA_SIZE: u32 = 148
+pub const OSVERSIONINFOEXA_SIZE: u32 = 156
+pub const OSVERSIONINFOW_SIZE: u32 = 276
+pub const OSVERSIONINFOEXW_SIZE: u32 = 284
+
+pub const DEFAULT_CONSOLE_INPUT_MODE: u32 = 0x0007
+pub const DEFAULT_CONSOLE_OUTPUT_MODE: u32 = 0x0003
+pub const DEFAULT_PROCESS_ID: u32 = 1000
+pub const DEFAULT_TEMP_DIR: str = "C:\\Temp\\"
+pub const DEFAULT_EXE_PATH: str = "C:\\app.exe"
+
+/// Total Win64 TLS slots: 64 inline (`TEB.TlsSlots`) + 1,024 expansion (`TEB.TlsExpansionSlots`).
+pub const TLS_TOTAL_SLOTS: u32 = 1088
+/// Total Win64 FLS slots (Windows 10 1903+ limit).
+pub const FLS_MAXIMUM_AVAILABLE: u32 = 4080
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_INVALID_FUNCTION: u32 = win32_abi_core.ERROR_INVALID_FUNCTION
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_PATH_NOT_FOUND: u32 = win32_abi_core.ERROR_PATH_NOT_FOUND
+pub const ERROR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_GEN_FAILURE: u32 = win32_abi_core.ERROR_GEN_FAILURE
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_FILE_EXISTS: u32 = win32_abi_core.ERROR_FILE_EXISTS
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_INVALID_NAME: u32 = win32_abi_core.ERROR_INVALID_NAME
+pub const ERROR_MOD_NOT_FOUND: u32 = win32_abi_core.ERROR_MOD_NOT_FOUND
+pub const ERROR_PROC_NOT_FOUND: u32 = win32_abi_core.ERROR_PROC_NOT_FOUND
+pub const ERROR_NEGATIVE_SEEK: u32 = win32_abi_core.ERROR_NEGATIVE_SEEK
+pub const ERROR_DIR_NOT_EMPTY: u32 = win32_abi_core.ERROR_DIR_NOT_EMPTY
+pub const ERROR_ALREADY_EXISTS: u32 = win32_abi_core.ERROR_ALREADY_EXISTS
+pub const ERROR_ENVVAR_NOT_FOUND: u32 = win32_abi_core.ERROR_ENVVAR_NOT_FOUND
+pub const ERROR_FILENAME_EXCED_RANGE: u32 = win32_ntdll.ERROR_FILENAME_EXCED_RANGE
+pub const ERROR_NO_MORE_ITEMS: u32 = win32_abi_core.ERROR_NO_MORE_ITEMS
+pub const ERROR_DIRECTORY: u32 = win32_ntdll.ERROR_DIRECTORY
+pub const ERROR_INVALID_ADDRESS: u32 = win32_abi_core.ERROR_INVALID_ADDRESS
+pub const ERROR_NOACCESS: u32 = win32_abi_core.ERROR_NOACCESS
+pub const ERROR_INVALID_FLAGS: u32 = win32_abi_core.ERROR_INVALID_FLAGS
+pub const ERROR_NO_UNICODE_TRANSLATION: u32 = win32_abi_core.ERROR_NO_UNICODE_TRANSLATION
+
+priv const DEFAULT_SCRATCH_BYTES: u64 = 4096
+priv const MAX_GUEST_STRING_UNITS: u64 = 32_767
+priv const MAX_GUEST_STRING_BYTES: u64 = 65_535
+priv const MAX_CONV_ELEMENTS: u64 = 16 * 1024 * 1024
+priv const MAX_DEBUG_STRING_UNITS: u64 = 65_536
+priv const USER_MIN_ADDRESS: u64 = 0x0000_0000_0001_0000
+priv const USER_MAX_ADDRESS: u64 = 0x0000_7FFE_FFFF_0000
+
+// ---------------------------------------------------------------------------
+// Decoupled cross-layer hook services
+// ---------------------------------------------------------------------------
+
+/// Captured standard-output and standard-error bytes for `StdioSink.Buffer`.
+@derive(Eq, Show)
+pub struct StdioBuffer {
+    pub stdout: Vec<u8>
+    pub stderr: Vec<u8>
+}
+
+/// Construct an empty `StdioBuffer`.
+pub fn StdioBuffer.new() -> StdioBuffer {
+    StdioBuffer { stdout: Vec.new(), stderr: Vec.new() }
+}
+
+/// Decoupled sink receiving writes to the default standard output/error handles
+/// (`WriteFile`, `WriteConsoleA`, `WriteConsoleW`).
+pub service StdioSink default StdioSink.Noop {
+    fn write_stdout(bytes: [u8])
+    fn write_stderr(bytes: [u8])
+}
+
+/// Default no-op `StdioSink` for headless callers and unit tests.
+pub layer StdioSink.Noop: StdioSink {
+    fn write_stdout(_bytes: [u8]) {}
+    fn write_stderr(_bytes: [u8]) {}
+}
+
+/// Buffered `StdioSink` capturing stdout and stderr into a shared mutex-guarded `StdioBuffer`.
+pub layer StdioSink.Buffer(
+    move buf: std.sync.Shared<std.sync.Mutex<StdioBuffer>>,
+): StdioSink {
+    fn write_stdout(bytes: [u8]) {
+        buf.with_mutex { mut b =>
+            for byte in bytes {
+                b.stdout.push(byte)
+            }
+        }
+    }
+
+    fn write_stderr(bytes: [u8]) {
+        buf.with_mutex { mut b =>
+            for byte in bytes {
+                b.stderr.push(byte)
+            }
+        }
+    }
+}
+
+/// Hook checked first by `CloseHandle` so `port-runner` can close handles owned
+/// by sibling DLLs (such as `advapi32` token handles) cleanly without coupling
+/// `win32_kernel32` to those packages.
+pub service ExternalHandleHook default ExternalHandleHook.None {
+    fn try_close(h: u64) -> bool
+}
+
+/// Default `ExternalHandleHook` declining every handle.
+pub layer ExternalHandleHook.None: ExternalHandleHook {
+    fn try_close(_h: u64) -> bool {
+        false
+    }
+}
+
+/// Hook invoked by `kernel32` routines that execute guest callbacks
+/// (`ThreadpoolWork`, `QueueUserWorkItem`, `InitOnceExecuteOnce`, and
+/// `FlsFree` / thread-exit FLS destructors).
+pub service GuestCallbackRunner default GuestCallbackRunner.Unavailable {
+    fn run_callback(fn_va: u64, arg0: u64, arg1: u64, arg2: u64) -> u64
+}
+
+/// Default fail-closed `GuestCallbackRunner` returning `0` without running guest code.
+pub layer GuestCallbackRunner.Unavailable: GuestCallbackRunner {
+    fn run_callback(_fn_va: u64, _arg0: u64, _arg1: u64, _arg2: u64) -> u64 {
+        0
+    }
+}
+
+/// Supplementary module metadata hook complementing `win32_ntdll.LoaderHooks`
+/// for `GetModuleFileName{A,W}`, `GetModuleHandleEx{A,W}` (`FROM_ADDRESS` and
+/// reference-count increments), and `GetModuleHandle{A,W}(NULL)`.
+pub service ModuleInfoHooks default ModuleInfoHooks.Unavailable {
+    fn get_module_file_name(module_handle: u64) -> Option<str>
+    fn module_from_address(addr: u64) -> Option<u64>
+    fn add_ref(module_handle: u64) -> bool
+}
+
+/// Default fail-closed `ModuleInfoHooks` when no PE mapper metadata is attached.
+pub layer ModuleInfoHooks.Unavailable: ModuleInfoHooks {
+    fn get_module_file_name(_module_handle: u64) -> Option<str> { .None }
+    fn module_from_address(_addr: u64) -> Option<u64> { .None }
+    fn add_ref(_module_handle: u64) -> bool { false }
+}
+
+/// Combined bundle of `win32_kernel32`-specific hook services.
+pub bundle Kernel32Hooks = {
+    StdioSink,
+    ExternalHandleHook,
+    GuestCallbackRunner,
+    ModuleInfoHooks,
+}
+
+/// Combined default stateless layers matching `Kernel32Hooks`.
+pub bundle Kernel32HooksDefault = {
+    StdioSink.Noop,
+    ExternalHandleHook.None,
+    GuestCallbackRunner.Unavailable,
+    ModuleInfoHooks.Unavailable,
+}
+
+// ---------------------------------------------------------------------------
+// Call outcomes
+// ---------------------------------------------------------------------------
+
+/// Payload emitted by `CreateThread` for the runner to spawn a real guest thread
+/// (or reject with `ERROR_NOT_SUPPORTED` when multithreading is unattached).
+@derive(Copy, Default, Eq, Show)
+pub struct SpawnThreadRequest {
+    pub security_attrs_va: u64 = 0
+    pub stack_size: u64 = 0
+    pub start_va: u64 = 0
+    pub param: u64 = 0
+    pub flags: u32 = 0
+    pub thread_id_out_va: u64 = 0
+}
+
+/// Payload emitted by `RaiseException` for the runner's SEH dispatcher.
+@derive(Eq)
+pub struct RaiseExceptionRequest {
+    pub code: u32
+    pub flags: u32
+    pub num_args: u32
+    pub args: [u64; 15]
+}
+
+/// Construct a zeroed `RaiseExceptionRequest`.
+pub fn RaiseExceptionRequest.zeroed() -> RaiseExceptionRequest {
+    RaiseExceptionRequest { code: 0, flags: 0, num_args: 0, args: [0u64; 15] }
+}
+
+/// Outcome returned by `dispatch_kernel32` / `dispatch_kernel32_by_id` and
+/// control-transfer routines (never terminates the host process or thread).
+@derive(Eq)
+pub enum K32CallOutcome {
+    /// Normal return delivering a 64-bit value (zero-extended for 32-bit types) in `RAX`.
+    Return64(u64)
+    /// Terminate the guest process with `exit_code`.
+    TerminateProcess(u32)
+    /// Terminate the guest thread with `exit_code`.
+    TerminateThread(u32)
+    /// Transfer guest control flow after `RtlUnwindEx`.
+    Unwind(win32_ntdll.UnwindTarget)
+    /// Raise a guest SEH exception.
+    RaiseException(RaiseExceptionRequest)
+    /// Spawn a new guest thread via the embedding runner.
+    SpawnThread(SpawnThreadRequest)
+    /// Requested export is not implemented by `win32_kernel32`.
+    Unimplemented
+}
+
+/// Convert a normal `Return64` outcome to its `RAX` value.
+pub fn K32CallOutcome.to_rax(outcome: K32CallOutcome) -> Option<u64> {
+    match outcome {
+        .Return64(v) => .Some(v)
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configuration and owned `Kernel32State`
+// ---------------------------------------------------------------------------
+
+/// Game-agnostic per-process configuration for `Kernel32State`.
+@derive(Eq, Show)
+pub struct Kernel32Config {
+    /// Guest process identifier reported by `GetCurrentProcessId` (default `1000`).
+    pub pid: u32
+    /// Raw command line exposed by `GetCommandLineA` and `GetCommandLineW`.
+    pub cmdline: str
+    /// Main executable image base returned by `GetModuleHandle{A,W}(NULL)` (`0` if unset).
+    pub image_base: u64
+    /// Main executable Windows path returned by `GetModuleFileName{A,W}(NULL, ...)`.
+    pub exe_path: str
+    /// Fallback Windows temporary directory returned by `GetTempPath{A,W}`.
+    pub temp_dir: str
+    /// Optional override for `GlobalMemoryStatusEx.ullTotalPhys` (`0` uses `NtdllState.config.physical_memory_bytes`).
+    pub total_phys_bytes: u64
+    /// When `true`, `SubmitThreadpoolWork` executes callbacks inline immediately instead
+    /// of queuing them until `WaitForThreadpoolWorkCallbacks` / `CloseThreadpoolWork`.
+    pub threadpool_inline_on_submit: bool
+}
+
+/// Construct a default `Kernel32Config` with a given command line.
+pub fn Kernel32Config.new(cmdline: str) -> Kernel32Config {
+    Kernel32Config {
+        pid: DEFAULT_PROCESS_ID
+        cmdline: cmdline.clone()
+        image_base: 0
+        exe_path: DEFAULT_EXE_PATH.clone()
+        temp_dir: DEFAULT_TEMP_DIR.clone()
+        total_phys_bytes: 0
+        threadpool_inline_on_submit: false
+    }
+}
+
+/// One queued/active threadpool work object (`CreateThreadpoolWork`).
+@derive(Copy, Eq, Show)
+pub struct ThreadpoolWork {
+    pub callback_va: u64
+    pub context: u64
+    pub pending: u64
+    pub closed: bool
+}
+
+/// Entry tracking a named kernel synchronization object (case-sensitive per Win32).
+priv struct NamedSyncEntry {
+    kind: win32_rt_base.HandleKind
+    handles: Vec<u64>
+}
+
+/// Owned per-process `kernel32.dll` / `kernelbase.dll` runtime state.
+pub struct Kernel32State {
+    pub config: Kernel32Config
+    /// Process-local cookie used by `EncodePointer` / `DecodePointer`.
+    pub pointer_cookie: u64
+    /// Current standard handles (default `DEFAULT_STD*_HANDLE`).
+    pub std_in: u64
+    pub std_out: u64
+    pub std_err: u64
+    /// Console mode flags for default standard handles.
+    pub console_mode_in: u32
+    pub console_mode_out: u32
+    pub console_mode_err: u32
+    /// Process environment entries `(name, value)` preserving insertion key casing.
+    pub env: Vec<(str, str)>
+    /// Most recent string passed to `OutputDebugString{A,W}`.
+    pub last_debug_string: str
+    /// Total count of `OutputDebugString{A,W}` calls observed.
+    pub debug_string_count: u64
+    /// Module handles pinned via `GET_MODULE_HANDLE_EX_FLAG_PIN`.
+    pub pinned_modules: Set<u64>
+    /// TLS allocation bitmap (`17 * 64 = 1,088` bits).
+    priv tls_bits: [u64; 17]
+    /// Fallback per-thread TLS slot values (keyed by OS TID -> slot index -> value).
+    priv tls_values: Map<u64, Map<u32, u64>>
+    /// Guest `vm_alloc` mappings created for `TEB.TlsExpansionSlots` (`1024 * 8` bytes).
+    priv tls_expansion_allocs: Vec<(u64, u64)>
+    /// Tracked TEB addresses observed during TLS operations (cleared on `TlsFree`).
+    priv tls_seen_tebs: Vec<u64>
+    /// FLS allocation bitmap (`64 * 64 = 4,096` bits, capped at `FLS_MAXIMUM_AVAILABLE`).
+    priv fls_bits: [u64; 64]
+    /// Optional non-zero FLS destructor callback VAs (keyed by FLS index).
+    priv fls_callbacks: Map<u32, u64>
+    /// Per-thread FLS slot values (keyed by OS TID -> FLS index -> value).
+    priv fls_values: Map<u64, Map<u32, u64>>
+    /// Named synchronization objects keyed by Win32 object name.
+    priv named_sync: Map<str, NamedSyncEntry>
+    /// Threadpool work objects keyed by opaque handle.
+    priv tp_works: Map<u64, ThreadpoolWork>
+    priv next_tp_work: u64
+    /// Lazily-allocated guest `GetCommandLineA` buffer `(va, mapped_len)`.
+    priv cmdline_a_va: u64
+    priv cmdline_a_len: u64
+    /// Lazily-allocated guest `GetCommandLineW` buffer `(va, mapped_len)`.
+    priv cmdline_w_va: u64
+    priv cmdline_w_len: u64
+    /// Live guest blocks returned by `GetEnvironmentStrings{,A,W}` (`va -> mapped_len`).
+    priv env_blocks: Map<u64, u64>
+    /// Lazily-allocated internal `PROT_RW` scratch page for `win32_ntdll` out-params.
+    priv scratch_va: u64
+    priv scratch_len: u64
+    priv destroyed: bool
+}
+
+/// Derive a deterministic, non-zero 64-bit pointer-encoding cookie from `pid`.
+@overflow(wrap)
+priv fn pointer_cookie_for_pid(pid: u32) -> u64 {
+    let lo = win32_abi_core.kuser_cookie_for_pid(pid)
+    let hi = ((lo ^ 0xA5A5_5A5Au32) * 0x85EB_CA6Bu32) | 1u32
+    (hi.to_u64() << 32) | lo.to_u64()
+}
+
+/// Create a fresh `Kernel32State` from `config`.
+pub fn Kernel32State.new(move config: Kernel32Config) -> Kernel32State {
+    let pid = if config.pid == 0 { DEFAULT_PROCESS_ID } else { config.pid }
+    let norm = Kernel32Config {
+        pid
+        cmdline: move config.cmdline
+        image_base: config.image_base
+        exe_path: move config.exe_path
+        temp_dir: move config.temp_dir
+        total_phys_bytes: config.total_phys_bytes
+        threadpool_inline_on_submit: config.threadpool_inline_on_submit
+    }
+    Kernel32State {
+        config: move norm
+        pointer_cookie: pointer_cookie_for_pid(pid)
+        std_in: DEFAULT_STDIN_HANDLE
+        std_out: DEFAULT_STDOUT_HANDLE
+        std_err: DEFAULT_STDERR_HANDLE
+        console_mode_in: DEFAULT_CONSOLE_INPUT_MODE
+        console_mode_out: DEFAULT_CONSOLE_OUTPUT_MODE
+        console_mode_err: DEFAULT_CONSOLE_OUTPUT_MODE
+        env: Vec.new()
+        last_debug_string: ""
+        debug_string_count: 0
+        pinned_modules: Set.new()
+        tls_bits: [0u64; 17]
+        tls_values: Map.new()
+        tls_expansion_allocs: Vec.new()
+        tls_seen_tebs: Vec.new()
+        fls_bits: [0u64; 64]
+        fls_callbacks: Map.new()
+        fls_values: Map.new()
+        named_sync: Map.new()
+        tp_works: Map.new()
+        next_tp_work: 0x0080_0000
+        cmdline_a_va: 0
+        cmdline_a_len: 0
+        cmdline_w_va: 0
+        cmdline_w_len: 0
+        env_blocks: Map.new()
+        scratch_va: 0
+        scratch_len: 0
+        destroyed: false
+    }
+}
+
+/// Convenience constructor with default config and the given command line.
+pub fn Kernel32State.with_cmdline(cmdline: str) -> Kernel32State {
+    Kernel32State.new(Kernel32Config.new(cmdline))
+}
+
+/// Return `true` after `Kernel32State.destroy()` has completed.
+pub fn Kernel32State.is_destroyed(state: Kernel32State) -> bool {
+    state.destroyed
+}
+
+/// Update `config.cmdline` and release any previously cached guest command-line buffers.
+pub fn Kernel32State.set_cmdline(
+    mut state: Kernel32State,
+    cmdline: str,
+) needs { port_guest_mem.GuestMemSys } {
+    state.config.cmdline = cmdline.clone()
+    if state.cmdline_a_va != 0 {
+        let _ = guest_vm_free(state.cmdline_a_va, state.cmdline_a_len)
+        state.cmdline_a_va = 0
+        state.cmdline_a_len = 0
+    }
+    if state.cmdline_w_va != 0 {
+        let _ = guest_vm_free(state.cmdline_w_va, state.cmdline_w_len)
+        state.cmdline_w_va = 0
+        state.cmdline_w_len = 0
+    }
+}
+
+/// Number of unfreed guest environment blocks currently tracked by `state`.
+pub fn Kernel32State.live_env_block_count(state: Kernel32State) -> u64 {
+    state.env_blocks.len()
+}
+
+/// Number of queued (pending) callbacks for threadpool work handle `pwk` (`0` if invalid).
+pub fn Kernel32State.pending_work_count(state: Kernel32State, pwk: u64) -> u64 {
+    match state.tp_works.get_cloned(pwk) {
+        .Some(w) => w.pending
+        .None => 0
+    }
+}
+
+/// Release all guest allocations owned by `Kernel32State` (cached command-line
+/// strings, unfreed environment blocks, TLS expansion arrays, and the internal
+/// scratch page). Safe to call more than once and independent of `NtdllState.destroy()`.
+pub fn Kernel32State.destroy(
+    mut state: Kernel32State,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    if state.cmdline_a_va != 0 {
+        let _ = guest_vm_free(state.cmdline_a_va, state.cmdline_a_len)
+        state.cmdline_a_va = 0
+        state.cmdline_a_len = 0
+    }
+    if state.cmdline_w_va != 0 {
+        let _ = guest_vm_free(state.cmdline_w_va, state.cmdline_w_len)
+        state.cmdline_w_va = 0
+        state.cmdline_w_len = 0
+    }
+    let env_keys = state.env_blocks.keys()
+    for va in env_keys {
+        if state.env_blocks.remove(va) is .Some(len) {
+            let _ = guest_vm_free(va, len)
+        }
+    }
+    state.env_blocks.clear()
+    for mapping in state.tls_expansion_allocs {
+        let _ = guest_vm_free(mapping.0, mapping.1)
+    }
+    state.tls_expansion_allocs.clear()
+    state.tls_seen_tebs.clear()
+    state.tls_values.clear()
+    state.fls_callbacks.clear()
+    state.fls_values.clear()
+    state.named_sync.clear()
+    state.tp_works.clear()
+    state.env.clear()
+    state.pinned_modules.clear()
+    if state.scratch_va != 0 {
+        let _ = guest_vm_free(state.scratch_va, state.scratch_len)
+        state.scratch_va = 0
+        state.scratch_len = 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal error, scratch, and unaligned-safe guest memory helpers
+// ---------------------------------------------------------------------------
+
+priv fn set_last_error_raw(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_ntdll.rtl_set_last_win32_error(code)
+}
+
+priv fn set_last_error_from_nt(status: i32) needs { port_guest_mem.GuestMemSys } {
+    let dos = win32_ntdll.rtl_nt_status_to_dos_error(status)
+    win32_ntdll.rtl_set_last_win32_error(dos)
+}
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+priv fn align_up64(val: u64, align: u64) -> Option<u64> {
+    (try port_bytes.align_up_u64(val, align)).ok()
+}
+
+priv fn host_page_size() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    if ps == 0 { DEFAULT_SCRATCH_BYTES } else { ps }
+}
+
+priv fn guest_vm_alloc_rw(min_bytes: u64) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let ps = host_page_size()
+    let want = if min_bytes == 0 { ps } else { min_bytes }
+    let .Some(mapped) = align_up64(want, ps) else { return .None }
+    let va = port_guest_mem.GuestMemSys.vm_alloc(0, mapped, port_guest_mem.PROT_RW, 0)
+    if va == 0 { .None } else { .Some((va, mapped)) }
+}
+
+priv fn guest_vm_free(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || len == 0 { return false }
+    port_guest_mem.GuestMemSys.vm_free(addr, len) == 0
+}
+
+priv fn ensure_scratch(
+    mut state: Kernel32State,
+    min_bytes: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let want = std.num.max(min_bytes, DEFAULT_SCRATCH_BYTES)
+    if state.scratch_va != 0 && state.scratch_len >= want {
+        return .Some(state.scratch_va)
+    }
+    let .Some((va, mapped)) = guest_vm_alloc_rw(want) else { return .None }
+    if state.scratch_va != 0 {
+        let _ = guest_vm_free(state.scratch_va, state.scratch_len)
+    }
+    state.scratch_va = va
+    state.scratch_len = mapped
+    .Some(va)
+}
+
+priv fn guest_read_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+priv fn guest_read_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 2).is_none() { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+priv fn guest_read_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 4).is_none() { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn guest_read_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 8).is_none() { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn guest_write_u8(addr: u64, val: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, val)
+    true
+}
+
+priv fn guest_write_u16(addr: u64, val: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 2).is_none() { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, val)
+    true
+}
+
+priv fn guest_write_u32(addr: u64, val: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 4).is_none() { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, val)
+    true
+}
+
+priv fn guest_write_u64(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 8).is_none() { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, val)
+    true
+}
+
+priv fn guest_write_opt_u32(addr: u64, val: u32) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0 {
+        let _ = guest_write_u32(addr, val)
+    }
+}
+
+priv fn guest_write_opt_u64(addr: u64, val: u64) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0 {
+        let _ = guest_write_u64(addr, val)
+    }
+}
+
+priv fn guest_write_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if n == 0 { return true }
+    if addr == 0 || checked_add64(addr, n).is_none() { return false }
+    port_guest_mem.GuestMemSys.write_from(addr, src, n)
+    true
+}
+
+priv fn guest_read_bytes(addr: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = dst.len()
+    if n == 0 { return true }
+    if addr == 0 || checked_add64(addr, n).is_none() { return false }
+    port_guest_mem.GuestMemSys.read_into(addr, mut dst, n)
+    true
+}
+
+/// Inspect optional Win64 `SECURITY_ATTRIBUTES` (`+0 nLength`, `+16 bInheritHandle`)
+/// and return `true` iff `bInheritHandle` is non-zero.
+priv fn security_attrs_inherit(sa_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if sa_va == 0 { return false }
+    let .Some(len) = guest_read_u32(sa_va) else { return false }
+    if len < 24 { return false }
+    let .Some(inherit) = guest_read_u32(sa_va + 16) else { return false }
+    inherit != 0
+}
+
+/// Write a 48-byte Win64 `OBJECT_ATTRIBUTES` header into `oa_va`.
+priv fn write_object_attrs(
+    oa_va: u64,
+    object_name_va: u64,
+    attributes: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 48] = [0u8; 48]
+    std.bytes.store_u32_le_slice(mut buf, 0, win32_ntdll.OBJECT_ATTRIBUTES_SIZE.to_u32())
+    std.bytes.store_u64_le_slice(mut buf, 16, object_name_va)
+    std.bytes.store_u32_le_slice(mut buf, 24, attributes)
+    guest_write_bytes(oa_va, buf)
+}
+
+/// Write a 16-byte Win64 `UNICODE_STRING` header into `us_va`.
+priv fn write_unicode_string(
+    us_va: u64,
+    length: u16,
+    max_length: u16,
+    buffer: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 16] = [0u8; 16]
+    std.bytes.store_u16_le_slice(mut buf, 0, length)
+    std.bytes.store_u16_le_slice(mut buf, 2, max_length)
+    std.bytes.store_u64_le_slice(mut buf, 8, buffer)
+    guest_write_bytes(us_va, buf)
+}
+
+/// Read the calling thread's OS thread ID normalized to a non-zero `u64`.
+priv fn current_tid_u64() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tid = port_guest_mem.thr_self_id()
+    if tid == 0 { 1 } else { tid }
+}
+
+/// Read a NUL-terminated UTF-8 string from guest memory, mapping errors to `LastError`.
+priv fn read_guest_cstr(addr: u64, null_err: u32) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 {
+        set_last_error_raw(null_err)
+        return .None
+    }
+    try {
+        .Some(win32_rt_base.read_cstr_u8(addr, MAX_GUEST_STRING_BYTES)?)
+    } catch {
+        e => {
+            set_last_error_raw(e.win32_code())
+            .None
+        }
+    }
+}
+
+/// Read a NUL-terminated UTF-16LE string from guest memory, mapping errors to `LastError`.
+priv fn read_guest_wstr(addr: u64, null_err: u32) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 {
+        set_last_error_raw(null_err)
+        return .None
+    }
+    try {
+        .Some(win32_rt_base.read_wstr_u16(addr, MAX_GUEST_STRING_UNITS)?)
+    } catch {
+        e => {
+            set_last_error_raw(e.win32_code())
+            .None
+        }
+    }
+}
+
+/// Write a Win32 NUL-terminated narrow string following the `(len_without_nul, len_with_nul)`
+/// sizing protocol used by `GetCurrentDirectoryA`, `GetFullPathNameA`, `GetTempPathA`,
+/// and `GetEnvironmentVariableA`.
+priv fn write_sized_cstr(
+    buf_va: u64,
+    cap_bytes: u32,
+    text: str,
+    clear_err_on_ok: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let n = text.len()
+    let .Some(req) = checked_add64(n, 1) else {
+        set_last_error_raw(ERROR_FILENAME_EXCED_RANGE)
+        return 0
+    }
+    if req > std.u32.MAX_U64 {
+        set_last_error_raw(ERROR_FILENAME_EXCED_RANGE)
+        return 0
+    }
+    if buf_va == 0 && cap_bytes > 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if cap_bytes.to_u64() < req {
+        return req.to_u32()
+    }
+    try {
+        let written = win32_rt_base.write_cstr_u8(buf_va, cap_bytes.to_u64(), text)?
+        if clear_err_on_ok {
+            set_last_error_raw(ERROR_SUCCESS)
+        }
+        written.to_u32()
+    } catch {
+        e => {
+            set_last_error_raw(e.win32_code())
+            0
+        }
+    }
+}
+
+/// Write a Win32 NUL-terminated UTF-16LE string following the `(len_without_nul, len_with_nul)`
+/// sizing protocol used by `GetCurrentDirectoryW`, `GetFullPathNameW`, `GetTempPathW`,
+/// and `GetEnvironmentVariableW`.
+priv fn write_sized_wstr(
+    buf_va: u64,
+    cap_units: u32,
+    text: str,
+    clear_err_on_ok: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let units = win32_rt_base.utf16_code_unit_len(text)
+    let .Some(req) = checked_add64(units, 1) else {
+        set_last_error_raw(ERROR_FILENAME_EXCED_RANGE)
+        return 0
+    }
+    if req > std.u32.MAX_U64 {
+        set_last_error_raw(ERROR_FILENAME_EXCED_RANGE)
+        return 0
+    }
+    if buf_va == 0 && cap_units > 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if cap_units.to_u64() < req {
+        return req.to_u32()
+    }
+    try {
+        let written = win32_rt_base.write_wstr_u16(buf_va, cap_units.to_u64(), text)?
+        if clear_err_on_ok {
+            set_last_error_raw(ERROR_SUCCESS)
+        }
+        written.to_u32()
+    } catch {
+        e => {
+            set_last_error_raw(e.win32_code())
+            0
+        }
+    }
+}
+
+/// Map a `std.sys.IoError` to its Win32 `ERROR_*` code.
+priv fn map_io_error(e: std.sys.IoError) -> u32 {
+    match e.kind {
+        .NotFound => ERROR_FILE_NOT_FOUND
+        .Denied => ERROR_ACCESS_DENIED
+        .Exists => ERROR_ALREADY_EXISTS
+        .NotDir => ERROR_PATH_NOT_FOUND
+        .IsDir => ERROR_ACCESS_DENIED
+        .Invalid => ERROR_INVALID_PARAMETER
+        .NotEmpty => ERROR_DIR_NOT_EMPTY
+        .TimedOut => win32_abi_core.ERROR_TIMEOUT
+        .BrokenPipe => win32_abi_core.ERROR_BROKEN_PIPE
+        .UnexpectedEof => win32_abi_core.ERROR_HANDLE_EOF
+        .WouldBlock => win32_abi_core.ERROR_IO_PENDING
+        .Other { .. } => ERROR_GEN_FAILURE
+    }
+}
+
+/// Map a `win32_rt_base.VfsError` to its Win32 `ERROR_*` code and update `LastError`.
+priv fn fail_vfs(e: win32_rt_base.VfsError) needs { port_guest_mem.GuestMemSys } {
+    set_last_error_raw(e.win32_code())
+}
+
+/// Convert a `win32_ntdll.NtdllCallOutcome` to `K32CallOutcome`.
+priv fn map_nt_outcome(outcome: win32_ntdll.NtdllCallOutcome) -> K32CallOutcome {
+    match outcome {
+        .Return(v) => .Return64(v.to_u64())
+        .Return64(v) => .Return64(v)
+        .TerminateProcess(code) => .TerminateProcess(code)
+        .TerminateThread(code) => .TerminateThread(code)
+        .Unwind(target) => .Unwind(target)
+        .Unimplemented => .Unimplemented
+    }
+}
+
+/// Encode a `bool` as Win32 `BOOL` (`1` or `0`).
+priv fn bool_u32(v: bool) -> u32 {
+    if v { 1 } else { 0 }
+}
+
+/// Return `true` iff `s` contains ASCII `'='`.
+priv fn contains_equals(s: str) -> bool {
+    std.text.find_byte_in(s, 0, s.len(), '=') != s.len()
+}
+
+/// Case-insensitive ASCII environment lookup inside `state.env`.
+priv fn env_find_index(state: Kernel32State, name: str) -> Option<u64> {
+    for i in 0..state.env.len() {
+        if win32_rt_base.ascii_eq_ignore_case(state.env[i].0, name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Return `true` iff `h` is one of the default synthetic standard handles.
+priv fn is_default_stdin(h: u64) -> bool { h == DEFAULT_STDIN_HANDLE }
+priv fn is_default_stdout(h: u64) -> bool { h == DEFAULT_STDOUT_HANDLE }
+priv fn is_default_stderr(h: u64) -> bool { h == DEFAULT_STDERR_HANDLE }
+priv fn is_default_std_handle(h: u64) -> bool {
+    h == DEFAULT_STDIN_HANDLE || h == DEFAULT_STDOUT_HANDLE || h == DEFAULT_STDERR_HANDLE
+}

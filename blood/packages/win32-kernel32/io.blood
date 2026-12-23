@@ -1,0 +1,1481 @@
+/// Win32 file, handle, console I/O, code page, and directory/path exports:
+/// - `CloseHandle`, `DuplicateHandle`, `GetHandleInformation`, `SetHandleInformation`
+/// - `CreateFile{A,W}`, `ReadFile`, `WriteFile`, `SetFilePointer{,Ex}`,
+///   `GetFileSize{,Ex}`, `SetEndOfFile`, `GetFileType`, `FlushFileBuffers`
+/// - `GetFileAttributes{A,W}`, `GetFileAttributesEx{A,W}`, `DeleteFile{A,W}`,
+///   `CreateDirectory{A,W}`, `RemoveDirectory{A,W}`
+/// - `GetStdHandle`, `SetStdHandle`, `WriteConsole{A,W}`, `GetConsoleMode`,
+///   `SetConsoleMode`, `GetConsoleCP`, `GetConsoleOutputCP`, `GetACP`, `GetOEMCP`,
+///   `GetCPInfo`
+/// - `GetCurrentDirectory{A,W}`, `SetCurrentDirectory{A,W}`, `GetFullPathName{A,W}`,
+///   `GetTempPath{A,W}`
+namespace win32_kernel32
+
+priv const STDIO_CHUNK_BYTES: u64 = 64 * 1024
+priv const DUP_VALID_WIN32_OPTIONS: u32 = win32_ntdll.DUPLICATE_CLOSE_SOURCE | win32_ntdll.DUPLICATE_SAME_ACCESS
+priv const FILE_BASIC_ATTR_MASK: u32 = 0x0000_7FFF
+priv const MAX_UNICODE_PATH_UNITS: u64 = 0x7FFE
+priv const WIN32_FILE_ATTR_DATA_SIZE: u64 = 36
+
+// ---------------------------------------------------------------------------
+// Handle management
+// ---------------------------------------------------------------------------
+
+/// `CloseHandle(hObject)`.
+/// Checks `ExternalHandleHook.try_close` first, treats the default synthetic
+/// console handles as a no-op success, and delegates all other handles to `NtClose`.
+pub fn close_handle(
+    mut nt: win32_ntdll.NtdllState,
+    h_object: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs, ExternalHandleHook } {
+    if ExternalHandleHook.try_close(h_object) {
+        return 1
+    }
+    if h_object == 0 {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if is_default_std_handle(h_object) {
+        return 1
+    }
+    let st = win32_ntdll.nt_close(mut nt, h_object)
+    if st < 0 {
+        set_last_error_from_nt(st)
+        return 0
+    }
+    1
+}
+
+/// `DuplicateHandle(hSourceProcessHandle, hSourceHandle, hTargetProcessHandle, lpTargetHandle, dwDesiredAccess, bInheritHandle, dwOptions)`.
+pub fn duplicate_handle(
+    mut nt: win32_ntdll.NtdllState,
+    src_process: u64,
+    src_handle: u64,
+    dst_process: u64,
+    dst_handle_va: u64,
+    desired_access: u32,
+    inherit_handle: u32,
+    options: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if (options & (std.u32.MAX ^ DUP_VALID_WIN32_OPTIONS)) != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let attrs = if inherit_handle != 0 { win32_ntdll.OBJ_INHERIT } else { 0u32 }
+    let st = win32_ntdll.nt_duplicate_object(
+        mut nt,
+        src_process,
+        src_handle,
+        dst_process,
+        dst_handle_va,
+        desired_access,
+        attrs,
+        options,
+    )
+    if st < 0 {
+        set_last_error_from_nt(st)
+        return 0
+    }
+    1
+}
+
+/// `GetHandleInformation(hObject, lpdwFlags)`.
+pub fn get_handle_information(
+    nt: win32_ntdll.NtdllState,
+    h_object: u64,
+    flags_out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if flags_out_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(flags) = nt.handles.flags(h_object) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if !guest_write_u32(flags_out_va, flags) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    1
+}
+
+/// `SetHandleInformation(hObject, dwMask, dwFlags)`.
+pub fn set_handle_information(
+    mut nt: win32_ntdll.NtdllState,
+    h_object: u64,
+    dw_mask: u32,
+    dw_flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let res = try nt.handles.set_flags(h_object, dw_mask, dw_flags)
+    match res {
+        .Ok(()) => 1
+        .Err(e) => {
+            set_last_error_raw(e.win32_code())
+            0
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File creation and synchronous I/O
+// ---------------------------------------------------------------------------
+
+priv fn map_creation_disposition(disp: u32, desired_access: u32) -> Option<u32> {
+    match disp {
+        CREATE_NEW => .Some(win32_ntdll.FILE_CREATE)
+        CREATE_ALWAYS => .Some(win32_ntdll.FILE_OVERWRITE_IF)
+        OPEN_EXISTING => .Some(win32_ntdll.FILE_OPEN)
+        OPEN_ALWAYS => .Some(win32_ntdll.FILE_OPEN_IF)
+        TRUNCATE_EXISTING => {
+            let can_write = (desired_access & (
+                win32_ntdll.GENERIC_WRITE | win32_ntdll.GENERIC_ALL | win32_ntdll.FILE_WRITE_DATA
+            )) != 0
+            if can_write { .Some(win32_ntdll.FILE_OVERWRITE) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn build_create_options(flags_and_attrs: u32) -> u32 {
+    let opts: u32 = 0
+    if (flags_and_attrs & FILE_FLAG_OVERLAPPED) == 0 {
+        opts = opts | win32_ntdll.FILE_SYNCHRONOUS_IO_NONALERT
+    }
+    if (flags_and_attrs & FILE_FLAG_BACKUP_SEMANTICS) == 0 {
+        opts = opts | win32_ntdll.FILE_NON_DIRECTORY_FILE
+    }
+    if (flags_and_attrs & FILE_FLAG_DELETE_ON_CLOSE) != 0 {
+        opts = opts | win32_ntdll.FILE_DELETE_ON_CLOSE
+    }
+    if (flags_and_attrs & FILE_FLAG_WRITE_THROUGH) != 0 {
+        opts = opts | win32_ntdll.FILE_WRITE_THROUGH
+    }
+    if (flags_and_attrs & FILE_FLAG_NO_BUFFERING) != 0 {
+        opts = opts | win32_ntdll.FILE_NO_INTERMEDIATE_BUFFERING
+    }
+    if (flags_and_attrs & FILE_FLAG_RANDOM_ACCESS) != 0 {
+        opts = opts | win32_ntdll.FILE_RANDOM_ACCESS
+    }
+    if (flags_and_attrs & FILE_FLAG_SEQUENTIAL_SCAN) != 0 {
+        opts = opts | win32_ntdll.FILE_SEQUENTIAL_ONLY
+    }
+    opts
+}
+
+priv fn create_file_with_utf16_va(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    name_va: u64,
+    units: u64,
+    desired_access: u32,
+    share_mode: u32,
+    security_attrs_va: u64,
+    creation_disposition: u32,
+    flags_and_attrs: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if units == 0 {
+        set_last_error_raw(ERROR_PATH_NOT_FOUND)
+        return INVALID_HANDLE_VALUE
+    }
+    if units > MAX_UNICODE_PATH_UNITS {
+        set_last_error_raw(ERROR_FILENAME_EXCED_RANGE)
+        return INVALID_HANDLE_VALUE
+    }
+    let .Some(nt_disp) = map_creation_disposition(creation_disposition, desired_access) else {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return INVALID_HANDLE_VALUE
+    }
+    let .Some(scratch) = ensure_scratch(mut state, 96) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return INVALID_HANDLE_VALUE
+    }
+    let us_va = scratch
+    let oa_va = scratch + 16
+    let iosb_va = scratch + 64
+    let handle_va = scratch + 80
+    let byte_len = (units * 2).to_u16()
+    let _ = write_unicode_string(us_va, byte_len, byte_len + 2u16, name_va)
+    let oa_attrs = win32_ntdll.OBJ_CASE_INSENSITIVE | if security_attrs_inherit(security_attrs_va) {
+        win32_ntdll.OBJ_INHERIT
+    } else {
+        0u32
+    }
+    let _ = write_object_attrs(oa_va, us_va, oa_attrs)
+    let _ = guest_write_u64(handle_va, 0)
+
+    let nt_access = desired_access | win32_ntdll.FILE_READ_ATTRIBUTES | if (flags_and_attrs & FILE_FLAG_OVERLAPPED) == 0 {
+        win32_ntdll.SYNCHRONIZE
+    } else {
+        0u32
+    }
+    let create_opts = build_create_options(flags_and_attrs)
+    let file_attrs = flags_and_attrs & FILE_BASIC_ATTR_MASK
+
+    let st = win32_ntdll.nt_create_file(
+        mut nt,
+        handle_va,
+        nt_access,
+        oa_va,
+        iosb_va,
+        0,
+        file_attrs,
+        share_mode,
+        nt_disp,
+        create_opts,
+        0,
+        0,
+    )
+    if st < 0 {
+        if creation_disposition == CREATE_NEW && st == win32_ntdll.STATUS_OBJECT_NAME_COLLISION {
+            set_last_error_raw(ERROR_FILE_EXISTS)
+        } else {
+            set_last_error_from_nt(st)
+        }
+        return INVALID_HANDLE_VALUE
+    }
+    let info = guest_read_u64(iosb_va + 8) ?? 0
+    if creation_disposition == CREATE_ALWAYS {
+        if info == win32_ntdll.FILE_OVERWRITTEN || info == win32_ntdll.FILE_SUPERSEDED {
+            set_last_error_raw(ERROR_ALREADY_EXISTS)
+        } else {
+            set_last_error_raw(ERROR_SUCCESS)
+        }
+    } else if creation_disposition == OPEN_ALWAYS {
+        if info == win32_ntdll.FILE_OPENED {
+            set_last_error_raw(ERROR_ALREADY_EXISTS)
+        } else {
+            set_last_error_raw(ERROR_SUCCESS)
+        }
+    } else {
+        set_last_error_raw(ERROR_SUCCESS)
+    }
+    guest_read_u64(handle_va) ?? INVALID_HANDLE_VALUE
+}
+
+/// `CreateFileW(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes, dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile)`.
+pub fn create_file_w(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    lp_file_name: u64,
+    desired_access: u32,
+    share_mode: u32,
+    security_attrs_va: u64,
+    creation_disposition: u32,
+    flags_and_attrs: u32,
+    _template_file: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if lp_file_name == 0 {
+        set_last_error_raw(ERROR_PATH_NOT_FOUND)
+        return INVALID_HANDLE_VALUE
+    }
+    let units = try {
+        win32_rt_base.wstr_len_u16(lp_file_name, MAX_UNICODE_PATH_UNITS + 2)?
+    } catch {
+        win32_rt_base.StringError.Unterminated | win32_rt_base.StringError.Overflow => {
+            set_last_error_raw(ERROR_FILENAME_EXCED_RANGE)
+            return INVALID_HANDLE_VALUE
+        }
+        e => {
+            set_last_error_raw(e.win32_code())
+            return INVALID_HANDLE_VALUE
+        }
+    }
+    create_file_with_utf16_va(
+        mut state,
+        mut nt,
+        lp_file_name,
+        units,
+        desired_access,
+        share_mode,
+        security_attrs_va,
+        creation_disposition,
+        flags_and_attrs,
+    )
+}
+
+/// `CreateFileA(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes, dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile)`.
+pub fn create_file_a(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    lp_file_name: u64,
+    desired_access: u32,
+    share_mode: u32,
+    security_attrs_va: u64,
+    creation_disposition: u32,
+    flags_and_attrs: u32,
+    _template_file: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_cstr(lp_file_name, ERROR_PATH_NOT_FOUND) else {
+        return INVALID_HANDLE_VALUE
+    }
+    let encoded = win32_rt_base.utf8_to_utf16le_z(path)
+    let units = if encoded.len() >= 2 { (encoded.len() - 2) >> 1 } else { 0u64 }
+    let .Some((tmp_va, tmp_len)) = guest_vm_alloc_rw(encoded.len()) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return INVALID_HANDLE_VALUE
+    }
+    let _ = guest_write_bytes(tmp_va, encoded.view_of())
+    let handle = create_file_with_utf16_va(
+        mut state,
+        mut nt,
+        tmp_va,
+        units,
+        desired_access,
+        share_mode,
+        security_attrs_va,
+        creation_disposition,
+        flags_and_attrs,
+    )
+    let _ = guest_vm_free(tmp_va, tmp_len)
+    handle
+}
+
+priv fn stream_guest_to_stdio(
+    buffer_va: u64,
+    len: u64,
+    to_stderr: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, StdioSink } {
+    if len == 0 {
+        return true
+    }
+    if buffer_va == 0 || checked_add64(buffer_va, len).is_none() {
+        set_last_error_raw(ERROR_NOACCESS)
+        return false
+    }
+    let chunk_cap = std.num.min(len, STDIO_CHUNK_BYTES)
+    let tmp = Vec.zeroed_u8(chunk_cap)
+    let off: u64 = 0
+    while off < len {
+        let take = std.num.min(len - off, STDIO_CHUNK_BYTES)
+        port_guest_mem.GuestMemSys.read_into(buffer_va + off, mut tmp.view_of_mut(), take)
+        let slice: [u8] = tmp.view_of()[0..take]
+        if to_stderr {
+            StdioSink.write_stderr(slice)
+        } else {
+            StdioSink.write_stdout(slice)
+        }
+        off += take
+    }
+    true
+}
+
+/// `ReadFile(hFile, lpBuffer, nNumberOfBytesToRead, lpNumberOfBytesRead, lpOverlapped)`.
+/// Returns `1` with `*lpNumberOfBytesRead = 0` at synchronous EOF per Win32 semantics.
+pub fn read_file(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    lp_buffer: u64,
+    n_bytes: u32,
+    bytes_read_va: u64,
+    lp_overlapped: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if lp_overlapped != 0 {
+        set_last_error_raw(ERROR_NOT_SUPPORTED)
+        return 0
+    }
+    if bytes_read_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let _ = guest_write_u32(bytes_read_va, 0)
+    if is_default_stdin(h_file) {
+        return 1
+    }
+    if is_default_stdout(h_file) || is_default_stderr(h_file) {
+        set_last_error_raw(ERROR_ACCESS_DENIED)
+        return 0
+    }
+    let .Some(scratch) = ensure_scratch(mut state, 16) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let st = win32_ntdll.nt_read_file(
+        mut nt,
+        h_file,
+        0,
+        0,
+        0,
+        scratch,
+        lp_buffer,
+        n_bytes,
+        0,
+        0,
+    )
+    if st == win32_ntdll.STATUS_END_OF_FILE {
+        let _ = guest_write_u32(bytes_read_va, 0)
+        return 1
+    }
+    if st < 0 {
+        set_last_error_from_nt(st)
+        return 0
+    }
+    let got = guest_read_u64(scratch + 8) ?? 0
+    let _ = guest_write_u32(bytes_read_va, (got & 0xFFFF_FFFF).to_u32())
+    1
+}
+
+/// `WriteFile(hFile, lpBuffer, nNumberOfBytesToWrite, lpNumberOfBytesWritten, lpOverlapped)`.
+/// Routes writes targeting the default stdout/stderr console handles to `StdioSink`.
+pub fn write_file(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    lp_buffer: u64,
+    n_bytes: u32,
+    bytes_written_va: u64,
+    lp_overlapped: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs, StdioSink } {
+    if lp_overlapped != 0 {
+        set_last_error_raw(ERROR_NOT_SUPPORTED)
+        return 0
+    }
+    if bytes_written_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let _ = guest_write_u32(bytes_written_va, 0)
+    if is_default_stdout(h_file) {
+        if !stream_guest_to_stdio(lp_buffer, n_bytes.to_u64(), false) {
+            return 0
+        }
+        let _ = guest_write_u32(bytes_written_va, n_bytes)
+        return 1
+    }
+    if is_default_stderr(h_file) {
+        if !stream_guest_to_stdio(lp_buffer, n_bytes.to_u64(), true) {
+            return 0
+        }
+        let _ = guest_write_u32(bytes_written_va, n_bytes)
+        return 1
+    }
+    if is_default_stdin(h_file) {
+        set_last_error_raw(ERROR_ACCESS_DENIED)
+        return 0
+    }
+    let .Some(scratch) = ensure_scratch(mut state, 16) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let st = win32_ntdll.nt_write_file(
+        mut nt,
+        h_file,
+        0,
+        0,
+        0,
+        scratch,
+        lp_buffer,
+        n_bytes,
+        0,
+        0,
+    )
+    if st < 0 {
+        set_last_error_from_nt(st)
+        return 0
+    }
+    let written = guest_read_u64(scratch + 8) ?? 0
+    let _ = guest_write_u32(bytes_written_va, (written & 0xFFFF_FFFF).to_u32())
+    1
+}
+
+priv fn query_file_position(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(scratch) = ensure_scratch(mut state, 24) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return .None
+    }
+    let iosb_va = scratch
+    let pos_va = scratch + 16
+    let st = win32_ntdll.nt_query_information_file(
+        nt,
+        h_file,
+        iosb_va,
+        pos_va,
+        win32_ntdll.FILE_POSITION_INFORMATION_SIZE.to_u32(),
+        win32_ntdll.FILE_POSITION_INFORMATION_CLASS,
+    )
+    if st < 0 {
+        set_last_error_from_nt(st)
+        return .None
+    }
+    .Some(guest_read_u64(pos_va) ?? 0)
+}
+
+priv fn query_file_eof(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(scratch) = ensure_scratch(mut state, 48) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return .None
+    }
+    let iosb_va = scratch
+    let std_va = scratch + 16
+    let st = win32_ntdll.nt_query_information_file(
+        nt,
+        h_file,
+        iosb_va,
+        std_va,
+        win32_ntdll.FILE_STANDARD_INFORMATION_SIZE.to_u32(),
+        win32_ntdll.FILE_STANDARD_INFORMATION_CLASS,
+    )
+    if st < 0 {
+        set_last_error_from_nt(st)
+        return .None
+    }
+    // `FILE_STANDARD_INFORMATION.EndOfFile` is at offset +8.
+    .Some(guest_read_u64(std_va + 8) ?? 0)
+}
+
+priv fn seek_file(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    distance: i64,
+    move_method: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let base: u64 = match move_method {
+        FILE_BEGIN => 0u64
+        FILE_CURRENT => {
+            let .Some(p) = query_file_position(mut state, nt, h_file) else { return .None }
+            p
+        }
+        FILE_END => {
+            let .Some(e) = query_file_eof(mut state, nt, h_file) else { return .None }
+            e
+        }
+        _ => {
+            set_last_error_raw(ERROR_INVALID_PARAMETER)
+            return .None
+        }
+    }
+    let target_i64 = try {
+        std.i64.checked_add(base.cast_signed(), distance)?
+    } catch {
+        std.Overflow { .. } => {
+            set_last_error_raw(ERROR_NEGATIVE_SEEK)
+            return .None
+        }
+    }
+    if target_i64 < 0 {
+        set_last_error_raw(ERROR_NEGATIVE_SEEK)
+        return .None
+    }
+    let target = target_i64.cast_unsigned()
+    let .Some(scratch) = ensure_scratch(mut state, 24) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return .None
+    }
+    let iosb_va = scratch
+    let pos_va = scratch + 16
+    let _ = guest_write_u64(pos_va, target)
+    let st = win32_ntdll.nt_set_information_file(
+        mut nt,
+        h_file,
+        iosb_va,
+        pos_va,
+        win32_ntdll.FILE_POSITION_INFORMATION_SIZE.to_u32(),
+        win32_ntdll.FILE_POSITION_INFORMATION_CLASS,
+    )
+    if st < 0 {
+        set_last_error_from_nt(st)
+        return .None
+    }
+    .Some(target)
+}
+
+/// `SetFilePointer(hFile, lDistanceToMove, lpDistanceToMoveHigh, dwMoveMethod)`.
+pub fn set_file_pointer(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    dist_low: i32,
+    dist_high_va: u64,
+    move_method: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let dist: i64 = if dist_high_va != 0 {
+        let .Some(hi) = guest_read_u32(dist_high_va) else {
+            set_last_error_raw(ERROR_NOACCESS)
+            return INVALID_SET_FILE_POINTER
+        }
+        ((hi.to_u64() << 32) | dist_low.cast_unsigned().to_u64()).cast_signed()
+    } else {
+        dist_low.to_i64()
+    }
+    let .Some(new_pos) = seek_file(mut state, mut nt, h_file, dist, move_method) else {
+        return INVALID_SET_FILE_POINTER
+    }
+    if dist_high_va != 0 {
+        let _ = guest_write_u32(dist_high_va, ((new_pos >> 32) & 0xFFFF_FFFF).to_u32())
+    }
+    set_last_error_raw(ERROR_SUCCESS)
+    (new_pos & 0xFFFF_FFFF).to_u32()
+}
+
+/// `SetFilePointerEx(hFile, liDistanceToMove, lpNewFilePointer, dwMoveMethod)`.
+pub fn set_file_pointer_ex(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    distance: i64,
+    new_pos_va: u64,
+    move_method: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(new_pos) = seek_file(mut state, mut nt, h_file, distance, move_method) else {
+        return 0
+    }
+    guest_write_opt_u64(new_pos_va, new_pos)
+    1
+}
+
+/// `GetFileSize(hFile, lpFileSizeHigh)`.
+pub fn get_file_size(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    size_high_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(eof) = query_file_eof(mut state, nt, h_file) else {
+        return INVALID_FILE_SIZE
+    }
+    guest_write_opt_u32(size_high_va, ((eof >> 32) & 0xFFFF_FFFF).to_u32())
+    set_last_error_raw(ERROR_SUCCESS)
+    (eof & 0xFFFF_FFFF).to_u32()
+}
+
+/// `GetFileSizeEx(hFile, lpFileSize)`.
+pub fn get_file_size_ex(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    size_out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if size_out_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(eof) = query_file_eof(mut state, nt, h_file) else {
+        return 0
+    }
+    if !guest_write_u64(size_out_va, eof) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    1
+}
+
+/// `SetEndOfFile(hFile)`.
+pub fn set_end_of_file(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    h_file: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(pos) = query_file_position(mut state, nt, h_file) else {
+        return 0
+    }
+    let .Some(scratch) = ensure_scratch(mut state, 24) else {
+        set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+        return 0
+    }
+    let iosb_va = scratch
+    let eof_va = scratch + 16
+    let _ = guest_write_u64(eof_va, pos)
+    let st = win32_ntdll.nt_set_information_file(
+        mut nt,
+        h_file,
+        iosb_va,
+        eof_va,
+        win32_ntdll.FILE_END_OF_FILE_INFORMATION_SIZE.to_u32(),
+        win32_ntdll.FILE_END_OF_FILE_INFORMATION_CLASS,
+    )
+    if st < 0 {
+        set_last_error_from_nt(st)
+        return 0
+    }
+    1
+}
+
+/// `GetFileType(hFile)`.
+pub fn get_file_type(
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if h_file == 0 || h_file == INVALID_HANDLE_VALUE {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return FILE_TYPE_UNKNOWN
+    }
+    if is_default_std_handle(h_file) {
+        set_last_error_raw(ERROR_SUCCESS)
+        return FILE_TYPE_CHAR
+    }
+    if nt.handles.contains_kind(h_file, .File) {
+        set_last_error_raw(ERROR_SUCCESS)
+        return FILE_TYPE_DISK
+    }
+    set_last_error_raw(ERROR_INVALID_HANDLE)
+    FILE_TYPE_UNKNOWN
+}
+
+/// `FlushFileBuffers(hFile)`.
+pub fn flush_file_buffers(
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if is_default_stdout(h_file) || is_default_stderr(h_file) {
+        return 1
+    }
+    if is_default_stdin(h_file) {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let .Some(obj) = nt.handles.get(h_file) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let .File(f) = obj else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if f.is_dir || f.raw_fd < 0 {
+        return 1
+    }
+    let fd = std.os.from_raw(f.raw_fd)
+    let res = try std.sys.Fs.sync(fd, .Ordered)
+    let _ = std.os.into_raw(move fd)
+    match res {
+        .Ok(()) => 1
+        .Err(e) => {
+            set_last_error_raw(map_io_error(e))
+            0
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File attributes, deletion, and directory mutations
+// ---------------------------------------------------------------------------
+
+priv fn file_attrs_from_stat(meta: std.sys.Stat) -> u32 {
+    if meta.kind is .Dir {
+        return win32_ntdll.FILE_ATTRIBUTE_DIRECTORY
+    }
+    if meta.mode != 0 && (meta.mode & 0o222) == 0 {
+        return win32_ntdll.FILE_ATTRIBUTE_READONLY
+    }
+    win32_ntdll.FILE_ATTRIBUTE_NORMAL
+}
+
+priv fn get_file_attributes_str(
+    nt: win32_ntdll.NtdllState,
+    path: str,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let host = try {
+        nt.vfs.resolve_case_insensitive(path)?
+    } catch {
+        e => {
+            fail_vfs(e)
+            return INVALID_FILE_ATTRIBUTES
+        }
+    }
+    let meta = try {
+        std.sys.Fs.stat(host)?
+    } catch {
+        e => {
+            set_last_error_raw(map_io_error(e))
+            return INVALID_FILE_ATTRIBUTES
+        }
+    }
+    file_attrs_from_stat(meta)
+}
+
+/// `GetFileAttributesA(lpFileName)`.
+pub fn get_file_attributes_a(
+    nt: win32_ntdll.NtdllState,
+    lp_file_name: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_cstr(lp_file_name, ERROR_PATH_NOT_FOUND) else {
+        return INVALID_FILE_ATTRIBUTES
+    }
+    get_file_attributes_str(nt, path)
+}
+
+/// `GetFileAttributesW(lpFileName)`.
+pub fn get_file_attributes_w(
+    nt: win32_ntdll.NtdllState,
+    lp_file_name: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_wstr(lp_file_name, ERROR_PATH_NOT_FOUND) else {
+        return INVALID_FILE_ATTRIBUTES
+    }
+    get_file_attributes_str(nt, path)
+}
+
+priv fn get_file_attributes_ex_str(
+    nt: win32_ntdll.NtdllState,
+    path: str,
+    info_level: u32,
+    info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if info_level != GET_FILE_EX_INFO_STANDARD || info_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let host = try {
+        nt.vfs.resolve_case_insensitive(path)?
+    } catch {
+        e => {
+            fail_vfs(e)
+            return 0
+        }
+    }
+    let meta = try {
+        std.sys.Fs.stat(host)?
+    } catch {
+        e => {
+            set_last_error_raw(map_io_error(e))
+            return 0
+        }
+    }
+    let attrs = file_attrs_from_stat(meta)
+    let mtime = win32_ntdll.timestamp_to_filetime(meta.modified)
+    let ctime = if meta.changed.ns != 0 { win32_ntdll.timestamp_to_filetime(meta.changed) } else { mtime }
+    let size = if meta.kind is .Dir { 0u64 } else { meta.len }
+    let buf: [u8; 36] = [0u8; 36]
+    std.bytes.store_u32_le_slice(mut buf, 0, attrs)
+    std.bytes.store_u64_le_slice(mut buf, 4, ctime)
+    std.bytes.store_u64_le_slice(mut buf, 12, mtime)
+    std.bytes.store_u64_le_slice(mut buf, 20, mtime)
+    std.bytes.store_u32_le_slice(mut buf, 28, ((size >> 32) & 0xFFFF_FFFF).to_u32())
+    std.bytes.store_u32_le_slice(mut buf, 32, (size & 0xFFFF_FFFF).to_u32())
+    if !guest_write_bytes(info_va, buf[0..WIN32_FILE_ATTR_DATA_SIZE]) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    1
+}
+
+/// `GetFileAttributesExA(lpFileName, fInfoLevelId, lpFileInformation)`.
+pub fn get_file_attributes_ex_a(
+    nt: win32_ntdll.NtdllState,
+    lp_file_name: u64,
+    info_level: u32,
+    info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_cstr(lp_file_name, ERROR_PATH_NOT_FOUND) else { return 0 }
+    get_file_attributes_ex_str(nt, path, info_level, info_va)
+}
+
+/// `GetFileAttributesExW(lpFileName, fInfoLevelId, lpFileInformation)`.
+pub fn get_file_attributes_ex_w(
+    nt: win32_ntdll.NtdllState,
+    lp_file_name: u64,
+    info_level: u32,
+    info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_wstr(lp_file_name, ERROR_PATH_NOT_FOUND) else { return 0 }
+    get_file_attributes_ex_str(nt, path, info_level, info_va)
+}
+
+priv fn delete_file_str(
+    nt: win32_ntdll.NtdllState,
+    path: str,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let host = try {
+        nt.vfs.resolve_case_insensitive(path)?
+    } catch {
+        e => {
+            fail_vfs(e)
+            return 0
+        }
+    }
+    let meta = try {
+        std.sys.Fs.stat(host)?
+    } catch {
+        e => {
+            set_last_error_raw(map_io_error(e))
+            return 0
+        }
+    }
+    if meta.kind is .Dir {
+        set_last_error_raw(ERROR_ACCESS_DENIED)
+        return 0
+    }
+    let res = try std.sys.Fs.remove(host)
+    match res {
+        .Ok(()) => 1
+        .Err(e) => {
+            set_last_error_raw(map_io_error(e))
+            0
+        }
+    }
+}
+
+/// `DeleteFileA(lpFileName)`.
+pub fn delete_file_a(
+    nt: win32_ntdll.NtdllState,
+    lp_file_name: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_cstr(lp_file_name, ERROR_PATH_NOT_FOUND) else { return 0 }
+    delete_file_str(nt, path)
+}
+
+/// `DeleteFileW(lpFileName)`.
+pub fn delete_file_w(
+    nt: win32_ntdll.NtdllState,
+    lp_file_name: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_wstr(lp_file_name, ERROR_PATH_NOT_FOUND) else { return 0 }
+    delete_file_str(nt, path)
+}
+
+priv fn create_directory_str(
+    nt: win32_ntdll.NtdllState,
+    path: str,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let host = try {
+        nt.vfs.resolve_case_insensitive(path)?
+    } catch {
+        e => {
+            fail_vfs(e)
+            return 0
+        }
+    }
+    let res = try std.sys.Fs.create_dir_mode(host, 0o755)
+    match res {
+        .Ok(()) => 1
+        .Err(e) => {
+            if e.kind is .NotFound {
+                set_last_error_raw(ERROR_PATH_NOT_FOUND)
+            } else {
+                set_last_error_raw(map_io_error(e))
+            }
+            0
+        }
+    }
+}
+
+/// `CreateDirectoryA(lpPathName, lpSecurityAttributes)`.
+pub fn create_directory_a(
+    nt: win32_ntdll.NtdllState,
+    lp_path_name: u64,
+    _security_attrs_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_cstr(lp_path_name, ERROR_PATH_NOT_FOUND) else { return 0 }
+    create_directory_str(nt, path)
+}
+
+/// `CreateDirectoryW(lpPathName, lpSecurityAttributes)`.
+pub fn create_directory_w(
+    nt: win32_ntdll.NtdllState,
+    lp_path_name: u64,
+    _security_attrs_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_wstr(lp_path_name, ERROR_PATH_NOT_FOUND) else { return 0 }
+    create_directory_str(nt, path)
+}
+
+priv fn remove_directory_str(
+    nt: win32_ntdll.NtdllState,
+    path: str,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let norm = try {
+        nt.vfs.normalize(path)?
+    } catch {
+        e => {
+            fail_vfs(e)
+            return 0
+        }
+    }
+    // Never allow removing a virtual drive root (e.g. `C:\`).
+    if norm.len() <= 3 && norm.ends_with("\\") {
+        set_last_error_raw(ERROR_ACCESS_DENIED)
+        return 0
+    }
+    let host = try {
+        nt.vfs.resolve_case_insensitive(norm)?
+    } catch {
+        e => {
+            fail_vfs(e)
+            return 0
+        }
+    }
+    let meta = try {
+        std.sys.Fs.stat(host)?
+    } catch {
+        e => {
+            set_last_error_raw(map_io_error(e))
+            return 0
+        }
+    }
+    if !(meta.kind is .Dir) {
+        set_last_error_raw(ERROR_DIRECTORY)
+        return 0
+    }
+    let entries = try {
+        std.sys.Fs.list(host)?
+    } catch {
+        e => {
+            set_last_error_raw(map_io_error(e))
+            return 0
+        }
+    }
+    if !entries.is_empty() {
+        set_last_error_raw(ERROR_DIR_NOT_EMPTY)
+        return 0
+    }
+    let res = try std.sys.Fs.remove(host)
+    match res {
+        .Ok(()) => 1
+        .Err(e) => {
+            if e.kind is .IsDir | .Denied | .Invalid {
+                let res2 = try std.sys.Fs.remove_tree(host)
+                match res2 {
+                    .Ok(()) => return 1
+                    .Err(e2) => {
+                        set_last_error_raw(map_io_error(e2))
+                        return 0
+                    }
+                }
+            }
+            set_last_error_raw(map_io_error(e))
+            0
+        }
+    }
+}
+
+/// `RemoveDirectoryA(lpPathName)`.
+pub fn remove_directory_a(
+    nt: win32_ntdll.NtdllState,
+    lp_path_name: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_cstr(lp_path_name, ERROR_PATH_NOT_FOUND) else { return 0 }
+    remove_directory_str(nt, path)
+}
+
+/// `RemoveDirectoryW(lpPathName)`.
+pub fn remove_directory_w(
+    nt: win32_ntdll.NtdllState,
+    lp_path_name: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_wstr(lp_path_name, ERROR_PATH_NOT_FOUND) else { return 0 }
+    remove_directory_str(nt, path)
+}
+
+// ---------------------------------------------------------------------------
+// Console handles, I/O, and code pages
+// ---------------------------------------------------------------------------
+
+/// `GetStdHandle(nStdHandle)`.
+pub fn get_std_handle(
+    state: Kernel32State,
+    n_std_handle: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match n_std_handle {
+        STD_INPUT_HANDLE => state.std_in
+        STD_OUTPUT_HANDLE => state.std_out
+        STD_ERROR_HANDLE => state.std_err
+        _ => {
+            set_last_error_raw(ERROR_INVALID_HANDLE)
+            INVALID_HANDLE_VALUE
+        }
+    }
+}
+
+/// `SetStdHandle(nStdHandle, hHandle)`.
+pub fn set_std_handle(
+    mut state: Kernel32State,
+    n_std_handle: u32,
+    h_handle: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    match n_std_handle {
+        STD_INPUT_HANDLE => {
+            state.std_in = h_handle
+            1
+        }
+        STD_OUTPUT_HANDLE => {
+            state.std_out = h_handle
+            1
+        }
+        STD_ERROR_HANDLE => {
+            state.std_err = h_handle
+            1
+        }
+        _ => {
+            set_last_error_raw(ERROR_INVALID_HANDLE)
+            0
+        }
+    }
+}
+
+/// `WriteConsoleA(hConsoleOutput, lpBuffer, nNumberOfCharsToWrite, lpNumberOfCharsWritten, lpReserved)`.
+pub fn write_console_a(
+    h_console: u64,
+    lp_buffer: u64,
+    n_chars: u32,
+    written_va: u64,
+    reserved: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, StdioSink } {
+    if reserved != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let to_stderr = if is_default_stdout(h_console) {
+        false
+    } else if is_default_stderr(h_console) {
+        true
+    } else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if !stream_guest_to_stdio(lp_buffer, n_chars.to_u64(), to_stderr) {
+        return 0
+    }
+    guest_write_opt_u32(written_va, n_chars)
+    1
+}
+
+/// `WriteConsoleW(hConsoleOutput, lpBuffer, nNumberOfCharsToWrite, lpNumberOfCharsWritten, lpReserved)`.
+pub fn write_console_w(
+    h_console: u64,
+    lp_buffer: u64,
+    n_chars: u32,
+    written_va: u64,
+    reserved: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, StdioSink } {
+    if reserved != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let to_stderr = if is_default_stdout(h_console) {
+        false
+    } else if is_default_stderr(h_console) {
+        true
+    } else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let units = n_chars.to_u64()
+    if units > 0 {
+        let .Some(byte_len) = (try std.u64.checked_mul(units, 2)).ok() else {
+            set_last_error_raw(ERROR_INVALID_PARAMETER)
+            return 0
+        }
+        if lp_buffer == 0 || checked_add64(lp_buffer, byte_len).is_none() {
+            set_last_error_raw(ERROR_NOACCESS)
+            return 0
+        }
+        let raw = Vec.zeroed_u8(byte_len)
+        port_guest_mem.GuestMemSys.read_into(lp_buffer, mut raw.view_of_mut(), byte_len)
+        let text_res = try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())
+        let text = match text_res {
+            .Ok(s) => s
+            .Err(e) => {
+                set_last_error_raw(e.win32_code())
+                return 0
+            }
+        }
+        let utf8 = std.bytes.of_str(text)
+        if to_stderr {
+            StdioSink.write_stderr(utf8.view_of())
+        } else {
+            StdioSink.write_stdout(utf8.view_of())
+        }
+    }
+    guest_write_opt_u32(written_va, n_chars)
+    1
+}
+
+/// `GetConsoleMode(hConsoleHandle, lpMode)`.
+pub fn get_console_mode(
+    state: Kernel32State,
+    h_console: u64,
+    mode_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if mode_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let mode = if is_default_stdin(h_console) {
+        state.console_mode_in
+    } else if is_default_stdout(h_console) {
+        state.console_mode_out
+    } else if is_default_stderr(h_console) {
+        state.console_mode_err
+    } else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if !guest_write_u32(mode_va, mode) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    1
+}
+
+/// `SetConsoleMode(hConsoleHandle, dwMode)`.
+pub fn set_console_mode(
+    mut state: Kernel32State,
+    h_console: u64,
+    dw_mode: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if is_default_stdin(h_console) {
+        state.console_mode_in = dw_mode
+        1
+    } else if is_default_stdout(h_console) {
+        state.console_mode_out = dw_mode
+        1
+    } else if is_default_stderr(h_console) {
+        state.console_mode_err = dw_mode
+        1
+    } else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        0
+    }
+}
+
+/// `GetConsoleCP()`.
+pub fn get_console_cp() -> u32 { CP_UTF8 }
+/// `GetConsoleOutputCP()`.
+pub fn get_console_output_cp() -> u32 { CP_UTF8 }
+/// `GetACP()`.
+pub fn get_acp() -> u32 { CP_UTF8 }
+/// `GetOEMCP()`.
+pub fn get_oemcp() -> u32 { CP_UTF8 }
+
+/// `GetCPInfo(CodePage, lpCPInfo)`.
+pub fn get_cp_info(
+    code_page: u32,
+    info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if info_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let max_char_size: u32 = match code_page {
+        CP_ACP | CP_OEMCP | CP_THREAD_ACP | CP_UTF8 => 4u32
+        CP_WIN1252 => 1u32
+        _ => {
+            set_last_error_raw(ERROR_INVALID_PARAMETER)
+            return 0
+        }
+    }
+    let buf: [u8; 20] = [0u8; 20]
+    std.bytes.store_u32_le_slice(mut buf, 0, max_char_size)
+    buf[4] = '?'
+    if !guest_write_bytes(info_va, buf[0..CPINFO_SIZE]) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    1
+}
+
+// ---------------------------------------------------------------------------
+// Working directory, full path, and temporary path queries
+// ---------------------------------------------------------------------------
+
+/// `GetCurrentDirectoryA(nBufferLength, lpBuffer)`.
+pub fn get_current_directory_a(
+    nt: win32_ntdll.NtdllState,
+    buf_len: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let cwd = nt.vfs.cwd().to_owned()
+    write_sized_cstr(buf_va, buf_len, cwd, false)
+}
+
+/// `GetCurrentDirectoryW(nBufferLength, lpBuffer)`.
+pub fn get_current_directory_w(
+    nt: win32_ntdll.NtdllState,
+    buf_len: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let cwd = nt.vfs.cwd().to_owned()
+    write_sized_wstr(buf_va, buf_len, cwd, false)
+}
+
+priv fn set_current_directory_str(
+    mut nt: win32_ntdll.NtdllState,
+    path: str,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let norm = try {
+        nt.vfs.normalize(path)?
+    } catch {
+        e => {
+            fail_vfs(e)
+            return 0
+        }
+    }
+    let host = try {
+        nt.vfs.resolve_case_insensitive(norm)?
+    } catch {
+        e => {
+            fail_vfs(e)
+            return 0
+        }
+    }
+    let meta = try {
+        std.sys.Fs.stat(host)?
+    } catch {
+        e => {
+            set_last_error_raw(map_io_error(e))
+            return 0
+        }
+    }
+    if !(meta.kind is .Dir) {
+        set_last_error_raw(ERROR_DIRECTORY)
+        return 0
+    }
+    let res = try nt.vfs.set_cwd(norm)
+    match res {
+        .Ok(()) => 1
+        .Err(e) => {
+            fail_vfs(e)
+            0
+        }
+    }
+}
+
+/// `SetCurrentDirectoryA(lpPathName)`.
+pub fn set_current_directory_a(
+    mut nt: win32_ntdll.NtdllState,
+    lp_path_name: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_cstr(lp_path_name, ERROR_PATH_NOT_FOUND) else { return 0 }
+    set_current_directory_str(mut nt, path)
+}
+
+/// `SetCurrentDirectoryW(lpPathName)`.
+pub fn set_current_directory_w(
+    mut nt: win32_ntdll.NtdllState,
+    lp_path_name: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_wstr(lp_path_name, ERROR_PATH_NOT_FOUND) else { return 0 }
+    set_current_directory_str(mut nt, path)
+}
+
+priv fn normalize_full_path(
+    nt: win32_ntdll.NtdllState,
+    raw: str,
+) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    let trailing_sep = raw.len() > 0 && (raw.byte(raw.len() - 1) == '\\' || raw.byte(raw.len() - 1) == '/')
+    let norm = try {
+        nt.vfs.normalize(raw)?
+    } catch {
+        e => {
+            fail_vfs(e)
+            return .None
+        }
+    }
+    if trailing_sep && !norm.ends_with("\\") {
+        let out = norm.clone()
+        out.push("\\")
+        return .Some(out)
+    }
+    .Some(norm)
+}
+
+priv fn last_backslash_byte(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '\\' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// `GetFullPathNameA(lpFileName, nBufferLength, lpBuffer, lpFilePart)`.
+pub fn get_full_path_name_a(
+    nt: win32_ntdll.NtdllState,
+    lp_file_name: u64,
+    buf_len: u32,
+    buf_va: u64,
+    file_part_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_write_opt_u64(file_part_va, 0)
+    let .Some(raw) = read_guest_cstr(lp_file_name, ERROR_INVALID_PARAMETER) else { return 0 }
+    let .Some(full) = normalize_full_path(nt, raw) else { return 0 }
+    let ret = write_sized_cstr(buf_va, buf_len, full, false)
+    if ret > 0 && ret.to_u64() < buf_len.to_u64() && file_part_va != 0 {
+        if last_backslash_byte(full) is .Some(sep) && sep + 1 < full.len() {
+            let _ = guest_write_u64(file_part_va, buf_va + sep + 1)
+        }
+    }
+    ret
+}
+
+/// `GetFullPathNameW(lpFileName, nBufferLength, lpBuffer, lpFilePart)`.
+pub fn get_full_path_name_w(
+    nt: win32_ntdll.NtdllState,
+    lp_file_name: u64,
+    buf_len: u32,
+    buf_va: u64,
+    file_part_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    guest_write_opt_u64(file_part_va, 0)
+    let .Some(raw) = read_guest_wstr(lp_file_name, ERROR_INVALID_PARAMETER) else { return 0 }
+    let .Some(full) = normalize_full_path(nt, raw) else { return 0 }
+    let ret = write_sized_wstr(buf_va, buf_len, full, false)
+    if ret > 0 && ret.to_u64() < buf_len.to_u64() && file_part_va != 0 {
+        if last_backslash_byte(full) is .Some(sep) && sep + 1 < full.len() {
+            let prefix_units = win32_rt_base.utf16_code_unit_len(full[0..sep + 1])
+            let _ = guest_write_u64(file_part_va, buf_va + prefix_units * 2)
+        }
+    }
+    ret
+}
+
+priv fn resolve_temp_dir(state: Kernel32State, nt: win32_ntdll.NtdllState) -> str {
+    let raw: str = ""
+    let keys: [str; 3] = ["TMP", "TEMP", "USERPROFILE"]
+    for k in keys {
+        if env_find_index(state, k) is .Some(idx) {
+            let v = state.env[idx].1
+            if !v.is_empty() {
+                raw = v.clone()
+                break
+            }
+        }
+    }
+    if raw.is_empty() {
+        raw = if state.config.temp_dir.is_empty() {
+            DEFAULT_TEMP_DIR.clone()
+        } else {
+            state.config.temp_dir.clone()
+        }
+    }
+    let norm = (try nt.vfs.normalize(raw)).ok() ?? DEFAULT_TEMP_DIR.clone()
+    if norm.ends_with("\\") {
+        norm
+    } else {
+        let out = norm.clone()
+        out.push("\\")
+        out
+    }
+}
+
+/// `GetTempPathA(nBufferLength, lpBuffer)`.
+pub fn get_temp_path_a(
+    state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    buf_len: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    write_sized_cstr(buf_va, buf_len, resolve_temp_dir(state, nt), false)
+}
+
+/// `GetTempPathW(nBufferLength, lpBuffer)`.
+pub fn get_temp_path_w(
+    state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    buf_len: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    write_sized_wstr(buf_va, buf_len, resolve_temp_dir(state, nt), false)
+}
