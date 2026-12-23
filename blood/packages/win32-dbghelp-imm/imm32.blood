@@ -1,0 +1,586 @@
+/// Clean-room MIT/Apache-2.0 `imm32.dll` implementation (Microsoft Learn Win64
+/// ABI) backed by generational `win32_rt_base.HandleTable<ImcContext>` handles
+/// tagged with ASCII `'M'` (`0x4D << 56`).
+namespace win32_dbghelp_imm
+
+// ---------------------------------------------------------------------------
+// IMM32 constants (`imm.h` / Microsoft Learn)
+// ---------------------------------------------------------------------------
+
+pub const IACE_CHILDREN: u32 = 0x0001
+pub const IACE_DEFAULT: u32 = 0x0010
+pub const IACE_IGNORENOCONTEXT: u32 = 0x0020
+
+pub const GCS_COMPREADSTR: u32 = 0x0001
+pub const GCS_COMPREADATTR: u32 = 0x0002
+pub const GCS_COMPREADCLAUSE: u32 = 0x0004
+pub const GCS_COMPSTR: u32 = 0x0008
+pub const GCS_COMPATTR: u32 = 0x0010
+pub const GCS_COMPCLAUSE: u32 = 0x0020
+pub const GCS_CURSORPOS: u32 = 0x0080
+pub const GCS_DELTASTART: u32 = 0x0100
+pub const GCS_RESULTREADSTR: u32 = 0x0200
+pub const GCS_RESULTREADCLAUSE: u32 = 0x0400
+pub const GCS_RESULTSTR: u32 = 0x0800
+pub const GCS_RESULTCLAUSE: u32 = 0x1000
+
+pub const IMM_ERROR_NODATA: i32 = -1
+pub const IMM_ERROR_GENERAL: i32 = -2
+
+pub const NI_OPENCANDIDATE: u32 = 0x0010
+pub const NI_CLOSECANDIDATE: u32 = 0x0011
+pub const NI_COMPOSITIONSTR: u32 = 0x0015
+
+pub const CPS_COMPLETE: u32 = 0x0001
+pub const CPS_CONVERT: u32 = 0x0002
+pub const CPS_REVERT: u32 = 0x0003
+pub const CPS_CANCEL: u32 = 0x0004
+
+/// Byte size of `COMPOSITIONFORM` (`dwStyle` + `POINT` + `RECT`).
+pub const COMPOSITIONFORM_SIZE: u64 = 28
+/// Byte size of `CANDIDATEFORM` (`dwIndex` + `dwStyle` + `POINT` + `RECT`).
+pub const CANDIDATEFORM_SIZE: u64 = 32
+/// Number of candidate list slots (`0..3`) supported per `HIMC`.
+pub const MAX_CANDIDATE_WINDOWS: u64 = 4
+
+priv struct ImcContext {
+    user_created: bool
+    open: bool
+    conversion: u32
+    sentence: u32
+    comp_str: str
+    result_str: str
+    cursor_pos: u32
+    comp_window: [u8; 28]
+    candidate_windows: [[u8; 32]; 4]
+}
+
+priv fn ImcContext.new(user_created: bool) -> ImcContext {
+    ImcContext {
+        user_created
+        open: false
+        conversion: 0u32
+        sentence: 0u32
+        comp_str: ""
+        result_str: ""
+        cursor_pos: 0u32
+        comp_window: [0u8; 28]
+        candidate_windows: [[0u8; 32]; 4]
+    }
+}
+
+priv fn is_imm_disabled_here(state: DbgImmState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.imm_disabled_all || state.imm_tfs_disabled_all {
+        return true
+    }
+    let tid = current_tid_u32()
+    state.imm_disabled_threads.contains(tid) || state.imm_tfs_disabled_threads.contains(tid)
+}
+
+priv fn alloc_imc(mut state: DbgImmState, user_created: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match (try state.imc_table.insert(.Other, ImcContext.new(user_created))) {
+        .Ok(raw) => tag_handle(HIMC_HANDLE_TAG, raw)
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            0
+        }
+    }
+}
+
+priv fn get_or_create_default_himc(
+    mut state: DbgImmState,
+    hwnd: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.hwnd_default_himc.get_cloned(hwnd) is .Some(existing) {
+        if untag_handle(existing, HIMC_HANDLE_TAG) is .Some(raw) && state.imc_table.is_live(raw) {
+            return existing
+        }
+    }
+    let created = alloc_imc(mut state, false)
+    if created != 0 {
+        state.hwnd_default_himc.insert(hwnd, created)
+    }
+    created
+}
+
+priv fn resolve_live_imc(state: DbgImmState, himc: u64) -> Option<u64> {
+    let .Some(raw) = untag_handle(himc, HIMC_HANDLE_TAG) else { return .None }
+    if state.imc_table.is_live(raw) { .Some(raw) } else { .None }
+}
+
+/// Host helper to inject an active composition string and cursor position
+/// (in characters) into `himc`. Returns `false` if `himc` is invalid/stale.
+pub fn DbgImmState.imm_set_composition_string(
+    mut state: DbgImmState,
+    himc: u64,
+    text: str,
+    cursor_pos: u32,
+) -> bool {
+    let .Some(raw) = resolve_live_imc(state, himc) else { return false }
+    let copy = text.clone()
+    state.imc_table.get_mut(raw) { mut ctx =>
+        ctx.comp_str = copy.clone()
+        ctx.cursor_pos = cursor_pos
+    }.is_some()
+}
+
+/// Host helper to inject a committed result string (`GCS_RESULTSTR`) into `himc`.
+pub fn DbgImmState.imm_set_result_string(
+    mut state: DbgImmState,
+    himc: u64,
+    text: str,
+) -> bool {
+    let .Some(raw) = resolve_live_imc(state, himc) else { return false }
+    let copy = text.clone()
+    state.imc_table.get_mut(raw) { mut ctx =>
+        ctx.result_str = copy.clone()
+    }.is_some()
+}
+
+/// `ImmGetContext(hWnd)`.
+pub fn imm_get_context(
+    mut state: DbgImmState,
+    hwnd: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || hwnd == 0 || is_imm_disabled_here(state) {
+        return 0
+    }
+    if state.hwnd_to_himc.get_cloned(hwnd) is .Some(assoc) {
+        if assoc == 0 {
+            return 0
+        }
+        if resolve_live_imc(state, assoc).is_some() {
+            return assoc
+        }
+        state.hwnd_to_himc.insert(hwnd, 0)
+        return 0
+    }
+    let def_himc = get_or_create_default_himc(mut state, hwnd)
+    if def_himc != 0 {
+        state.hwnd_to_himc.insert(hwnd, def_himc)
+    }
+    def_himc
+}
+
+/// `ImmReleaseContext(hWnd, hIMC)`.
+pub fn imm_release_context(
+    state: DbgImmState,
+    hwnd: u64,
+    himc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if hwnd == 0 || resolve_live_imc(state, himc).is_none() {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// `ImmCreateContext()`.
+pub fn imm_create_context(mut state: DbgImmState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    alloc_imc(mut state, true)
+}
+
+/// `ImmDestroyContext(hIMC)`: destroys a context created by `ImmCreateContext`.
+/// Rejects system-owned default contexts created by `ImmGetContext`.
+pub fn imm_destroy_context(
+    mut state: DbgImmState,
+    himc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = resolve_live_imc(state, himc) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let can_destroy = state.imc_table.get_mut(raw) { mut ctx => ctx.user_created } ?? false
+    if !can_destroy {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if (try state.imc_table.close(raw)).is_err() {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let hwnds = state.hwnd_to_himc.keys()
+    for hwnd in move hwnds {
+        if state.hwnd_to_himc.get_cloned(hwnd) == .Some(himc) {
+            state.hwnd_to_himc.insert(hwnd, 0)
+        }
+    }
+    WIN32_TRUE
+}
+
+/// `ImmAssociateContext(hWnd, hIMC)`: returns the previously associated `HIMC`.
+pub fn imm_associate_context(
+    mut state: DbgImmState,
+    hwnd: u64,
+    himc: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || hwnd == 0 {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return 0
+    }
+    if himc != 0 && resolve_live_imc(state, himc).is_none() {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let prev = state.hwnd_to_himc.get_cloned(hwnd) ?? 0
+    state.hwnd_to_himc.insert(hwnd, himc)
+    prev
+}
+
+/// `ImmAssociateContextEx(hWnd, hIMC, dwFlags)`.
+pub fn imm_associate_context_ex(
+    mut state: DbgImmState,
+    hwnd: u64,
+    himc: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || hwnd == 0 {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return WIN32_FALSE
+    }
+    let valid_mask = IACE_CHILDREN | IACE_DEFAULT | IACE_IGNORENOCONTEXT
+    if (flags & (std.u32.MAX ^ valid_mask)) != 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if (flags & IACE_IGNORENOCONTEXT) != 0u32 {
+        let cur = state.hwnd_to_himc.get_cloned(hwnd) ?? 0
+        if cur == 0 {
+            return WIN32_TRUE
+        }
+    }
+    if (flags & IACE_DEFAULT) != 0u32 {
+        let def_himc = get_or_create_default_himc(mut state, hwnd)
+        if def_himc == 0 {
+            return WIN32_FALSE
+        }
+        state.hwnd_to_himc.insert(hwnd, def_himc)
+        return WIN32_TRUE
+    }
+    if himc != 0 && resolve_live_imc(state, himc).is_none() {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    state.hwnd_to_himc.insert(hwnd, himc)
+    WIN32_TRUE
+}
+
+/// `ImmGetOpenStatus(hIMC)`.
+pub fn imm_get_open_status(mut state: DbgImmState, himc: u64) -> i32 {
+    let .Some(raw) = resolve_live_imc(state, himc) else { return WIN32_FALSE }
+    let is_open = state.imc_table.get_mut(raw) { mut ctx => ctx.open } ?? false
+    if is_open { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `ImmSetOpenStatus(hIMC, fOpen)`.
+pub fn imm_set_open_status(
+    mut state: DbgImmState,
+    himc: u64,
+    open: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = resolve_live_imc(state, himc) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let val = open != 0
+    let _ = state.imc_table.get_mut(raw) { mut ctx => ctx.open = val }
+    WIN32_TRUE
+}
+
+/// `ImmGetConversionStatus(hIMC, lpfdwConversion, lpfdwSentence)`.
+pub fn imm_get_conversion_status(
+    mut state: DbgImmState,
+    himc: u64,
+    conv_out: u64,
+    sent_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = resolve_live_imc(state, himc) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some((conv, sent)) = state.imc_table.get_mut(raw) { mut ctx => (ctx.conversion, ctx.sentence) } else {
+        return WIN32_FALSE
+    }
+    if conv_out != 0 && !guest_wr_u32(conv_out, conv) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if sent_out != 0 && !guest_wr_u32(sent_out, sent) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// `ImmSetConversionStatus(hIMC, fdwConversion, fdwSentence)`.
+pub fn imm_set_conversion_status(
+    mut state: DbgImmState,
+    himc: u64,
+    conv: u32,
+    sent: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = resolve_live_imc(state, himc) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let _ = state.imc_table.get_mut(raw) { mut ctx =>
+        ctx.conversion = conv
+        ctx.sentence = sent
+    }
+    WIN32_TRUE
+}
+
+priv fn imm_get_comp_string_impl(
+    mut state: DbgImmState,
+    himc: u64,
+    index: u32,
+    buf_va: u64,
+    buf_len: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = resolve_live_imc(state, himc) else {
+        return IMM_ERROR_GENERAL
+    }
+    if index == GCS_CURSORPOS {
+        let pos = state.imc_table.get_mut(raw) { mut ctx => ctx.cursor_pos } ?? 0u32
+        return if pos > 0x7FFF_FFFFu32 { std.i32.MAX } else { pos.cast_signed() }
+    }
+    if buf_len > 0u32 && buf_va == 0 {
+        return IMM_ERROR_GENERAL
+    }
+    let text: str = if index == GCS_COMPSTR {
+        state.imc_table.get_mut(raw) { mut ctx => ctx.comp_str.clone() } ?? ""
+    } else if index == GCS_RESULTSTR {
+        state.imc_table.get_mut(raw) { mut ctx => ctx.result_str.clone() } ?? ""
+    } else {
+        return 0
+    }
+    if wide {
+        let encoded = win32_rt_base.utf8_to_utf16le(text)
+        let total_bytes = encoded.len()
+        if buf_len == 0u32 {
+            return if total_bytes > 0x7FFF_FFFF { std.i32.MAX } else { total_bytes.to_i32() }
+        }
+        let max_bytes = std.num.min(total_bytes, buf_len.to_u64()) & (std.u64.MAX ^ 1)
+        let copy_bytes = max_bytes
+        if copy_bytes >= 2 && copy_bytes < total_bytes {
+            let last = std.bytes.load_u16_le(encoded.view_of(), copy_bytes - 2)
+            if last >= 0xD800u16 && last <= 0xDBFFu16 {
+                copy_bytes -= 2
+            }
+        }
+        if copy_bytes > 0 && !guest_write_bytes(buf_va, encoded.view_range(0, copy_bytes)) {
+            return IMM_ERROR_GENERAL
+        }
+        return copy_bytes.to_i32()
+    }
+    let total_bytes = text.len()
+    if buf_len == 0u32 {
+        return if total_bytes > 0x7FFF_FFFF { std.i32.MAX } else { total_bytes.to_i32() }
+    }
+    let copy_bytes = if total_bytes <= buf_len.to_u64() {
+        total_bytes
+    } else {
+        text.floor_char_boundary(buf_len.to_u64())
+    }
+    if copy_bytes > 0 {
+        let raw_bytes: [u8] = text[0..copy_bytes]
+        if !guest_write_bytes(buf_va, raw_bytes) {
+            return IMM_ERROR_GENERAL
+        }
+    }
+    copy_bytes.to_i32()
+}
+
+/// `ImmGetCompositionStringA(hIMC, dwIndex, lpBuf, dwBufLen)`: returns byte
+/// count (excluding NUL), supporting two-call length queries (`dwBufLen == 0`).
+pub fn imm_get_composition_string_a(
+    mut state: DbgImmState,
+    himc: u64,
+    index: u32,
+    buf_va: u64,
+    buf_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    imm_get_comp_string_impl(mut state, himc, index, buf_va, buf_len, false)
+}
+
+/// `ImmGetCompositionStringW(hIMC, dwIndex, lpBuf, dwBufLen)`: returns byte
+/// count of UTF-16LE data (excluding NUL), per Microsoft Learn.
+pub fn imm_get_composition_string_w(
+    mut state: DbgImmState,
+    himc: u64,
+    index: u32,
+    buf_va: u64,
+    buf_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    imm_get_comp_string_impl(mut state, himc, index, buf_va, buf_len, true)
+}
+
+/// `ImmSetCompositionWindow(hIMC, lpCompForm)`.
+pub fn imm_set_composition_window(
+    mut state: DbgImmState,
+    himc: u64,
+    comp_form_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = resolve_live_imc(state, himc) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if comp_form_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let buf: [u8; 28] = [0u8; 28]
+    if !guest_read_bytes(comp_form_va, mut buf) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let _ = state.imc_table.get_mut(raw) { mut ctx => ctx.comp_window = buf }
+    WIN32_TRUE
+}
+
+/// `ImmGetCompositionWindow(hIMC, lpCompForm)`.
+pub fn imm_get_composition_window(
+    mut state: DbgImmState,
+    himc: u64,
+    comp_form_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = resolve_live_imc(state, himc) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if comp_form_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(buf) = state.imc_table.get_mut(raw) { mut ctx => ctx.comp_window } else {
+        return WIN32_FALSE
+    }
+    if !guest_write_bytes(comp_form_va, buf) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// `ImmSetCandidateWindow(hIMC, lpCandidate)`.
+pub fn imm_set_candidate_window(
+    mut state: DbgImmState,
+    himc: u64,
+    cand_form_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = resolve_live_imc(state, himc) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if cand_form_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let buf: [u8; 32] = [0u8; 32]
+    if !guest_read_bytes(cand_form_va, mut buf) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let slot = std.bytes.load_u32_le(buf, 0).to_u64()
+    if slot >= MAX_CANDIDATE_WINDOWS {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let _ = state.imc_table.get_mut(raw) { mut ctx => ctx.candidate_windows[slot] = buf }
+    WIN32_TRUE
+}
+
+/// `ImmNotifyIME(hIMC, dwAction, dwIndex, dwValue)`.
+pub fn imm_notify_ime(
+    mut state: DbgImmState,
+    himc: u64,
+    action: u32,
+    index: u32,
+    _value: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = resolve_live_imc(state, himc) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if action == NI_COMPOSITIONSTR {
+        let _ = state.imc_table.get_mut(raw) { mut ctx =>
+            if index == CPS_COMPLETE {
+                ctx.result_str = ctx.comp_str.clone()
+                ctx.comp_str = ""
+                ctx.cursor_pos = 0u32
+            } else if index == CPS_CANCEL {
+                ctx.comp_str = ""
+                ctx.cursor_pos = 0u32
+            }
+        }
+    }
+    WIN32_TRUE
+}
+
+/// `ImmGetDefaultIMEWnd(hWnd)`: returns `0` in this headless IME layer.
+pub fn imm_get_default_ime_wnd(_hwnd: u64) -> u64 {
+    0
+}
+
+/// `ImmDisableIME(idThread)`: disables IME for all threads (`0xFFFF_FFFF`),
+/// the calling thread (`0`), or the specified thread ID.
+pub fn imm_disable_ime(
+    mut state: DbgImmState,
+    thread_id: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if thread_id == std.u32.MAX {
+        state.imm_disabled_all = true
+    } else {
+        let tid = if thread_id == 0u32 { current_tid_u32() } else { thread_id }
+        let _ = state.imm_disabled_threads.insert(tid)
+    }
+    WIN32_TRUE
+}
+
+/// `ImmDisableTextFrameService(idThread)`.
+pub fn imm_disable_text_frame_service(
+    mut state: DbgImmState,
+    thread_id: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if thread_id == std.u32.MAX {
+        state.imm_tfs_disabled_all = true
+    } else {
+        let tid = if thread_id == 0u32 { current_tid_u32() } else { thread_id }
+        let _ = state.imm_tfs_disabled_threads.insert(tid)
+    }
+    WIN32_TRUE
+}
+
+/// `ImmIsIME(hKL)`: returns `FALSE` (no IME keyboard layout installed).
+pub fn imm_is_ime(_hkl: u64) -> i32 {
+    WIN32_FALSE
+}
+
+/// `ImmGetDescriptionA(hKL, lpszDescription, uBufLen)`.
+pub fn imm_get_description_a(
+    _hkl: u64,
+    desc_va: u64,
+    buf_len: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if desc_va != 0 && buf_len > 0u32 {
+        let _ = guest_wr_u8(desc_va, 0u8)
+    }
+    0u32
+}
+
+/// `ImmGetDescriptionW(hKL, lpszDescription, uBufLen)`.
+pub fn imm_get_description_w(
+    _hkl: u64,
+    desc_va: u64,
+    buf_len: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if desc_va != 0 && buf_len > 0u32 {
+        let _ = guest_wr_u16(desc_va, 0u16)
+    }
+    0u32
+}

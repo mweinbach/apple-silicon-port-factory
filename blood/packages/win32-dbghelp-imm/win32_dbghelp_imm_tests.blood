@@ -1,0 +1,1004 @@
+/// Comprehensive unit tests for `win32_dbghelp_imm` (`dbghelp.dll`, `imm32.dll`,
+/// `powrprof.dll`, `wtsapi32.dll`, `DllRegistry` registration, and Win64 dispatch).
+namespace win32_dbghelp_imm
+
+priv fn alloc_scratch() -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let page = if ps == 0 { 4096 } else { ps }
+    let len = page * 8
+    let base = port_guest_mem.vm_alloc(0, len, port_guest_mem.PROT_RW, false)?
+    (base, len)
+}
+
+priv fn put_a(addr: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try win32_rt_base.write_cstr_u8(addr, text.len() + 1, text)).is_ok()
+}
+
+priv fn put_w(addr: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let units = win32_rt_base.utf16_code_unit_len(text)
+    let _ = (try win32_rt_base.write_wstr_u16(addr, units + 1, text)).is_ok()
+}
+
+priv fn get_a(addr: u64) -> str needs { port_guest_mem.GuestMemSys } fails { win32_rt_base.StringError } {
+    win32_rt_base.read_cstr_u8(addr, 4096)?
+}
+
+priv fn get_w(addr: u64) -> str needs { port_guest_mem.GuestMemSys } fails { win32_rt_base.StringError } {
+    win32_rt_base.read_wstr_u16(addr, 4096)?
+}
+
+priv fn wr_sec_name(sec_va: u64, name: str) needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8] = name
+    let n = std.num.min(raw.len(), 8)
+    for i in 0u64..n {
+        let _ = guest_wr_u8(sec_va + i, raw[i])
+    }
+}
+
+/// Build a minimal valid PE32+ image in `base` (at least `0x4000` bytes).
+/// - `e_lfanew = 0x80`, `SizeOfOptionalHeader = 0xF0` (240), 16 data dirs.
+/// - Section 0 `.text`:  RVA `0x1000`, VSize `0x1000`, RawPtr `0x0200`, RawSize `0x0200`.
+/// - Section 1 `.rdata`: RVA `0x2000`, VSize `0x1000`, RawPtr `0x0400`, RawSize `0x0400`.
+/// - Section 2 `.pdata`: RVA `0x3000`, VSize `0x0200`, RawPtr `0x0800`, RawSize `0x0200`.
+/// - Export directory (index 0): RVA `0x2000`, Size `0x0100` (mapped: `base+0x2000`, file: `base+0x0400`).
+///   Populates a mapped export directory at `base + 0x2000` containing:
+///   - `Alpha` at RVA `0x1010` (ordinal 1)
+///   - `?Add@Math@@YAHHH@Z` at RVA `0x1050` (ordinal 2)
+///   - `Forwarded` pointing to `0x20A0` (inside export dir, must be skipped; ordinal 3)
+/// - Exception directory (index 3): RVA `0x3000`, Size `12` (`1` `RUNTIME_FUNCTION`).
+priv fn build_synthetic_pe(base: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_zero(base, 0x4000)
+    let _ = guest_wr_u16(base + 0x00, IMAGE_DOS_SIGNATURE)
+    let _ = guest_wr_u32(base + 0x3C, 0x80u32)
+
+    let nt = base + 0x80
+    let _ = guest_wr_u32(nt + 0x00, IMAGE_NT_SIGNATURE)
+    // COFF FileHeader
+    let _ = guest_wr_u16(nt + 0x04, pe_image.consts.IMAGE_FILE_MACHINE_AMD64)
+    let _ = guest_wr_u16(nt + 0x06, 3u16)          // NumberOfSections
+    let _ = guest_wr_u32(nt + 0x08, 0x6543_2100u32) // TimeDateStamp
+    let _ = guest_wr_u16(nt + 0x14, 0xF0u16)       // SizeOfOptionalHeader
+    let _ = guest_wr_u16(nt + 0x16, pe_image.consts.IMAGE_FILE_DLL)
+
+    // OptionalHeader64 at nt + 0x18 (0x98)
+    let opt = nt + 0x18
+    let _ = guest_wr_u16(opt + 0x00, pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+    let _ = guest_wr_u32(opt + 0x38, 0x4000u32)    // SizeOfImage
+    let _ = guest_wr_u32(opt + 0x3C, 0x0200u32)    // SizeOfHeaders
+    let _ = guest_wr_u32(opt + 0x40, 0xABCD_1234u32) // CheckSum
+    let _ = guest_wr_u32(opt + 0x6C, 16u32)        // NumberOfRvaAndSizes
+    // DataDirectory[0] = Export
+    let _ = guest_wr_u32(opt + 0x70, 0x2000u32)
+    let _ = guest_wr_u32(opt + 0x74, 0x0100u32)
+    // DataDirectory[3] = Exception (.pdata)
+    let _ = guest_wr_u32(opt + 0x88, 0x3000u32)
+    let _ = guest_wr_u32(opt + 0x8C, 12u32)
+
+    // Section table at nt + 0x18 + 0xF0 = nt + 0x108
+    let s0 = nt + 0x108
+    wr_sec_name(s0, ".text")
+    let _ = guest_wr_u32(s0 + 8, 0x1000u32)
+    let _ = guest_wr_u32(s0 + 12, 0x1000u32)
+    let _ = guest_wr_u32(s0 + 16, 0x0200u32)
+    let _ = guest_wr_u32(s0 + 20, 0x0200u32)
+    let _ = guest_wr_u32(s0 + 36, pe_image.consts.IMAGE_SCN_CNT_CODE | pe_image.consts.IMAGE_SCN_MEM_READ)
+
+    let s1 = s0 + 40
+    wr_sec_name(s1, ".rdata")
+    let _ = guest_wr_u32(s1 + 8, 0x1000u32)
+    let _ = guest_wr_u32(s1 + 12, 0x2000u32)
+    let _ = guest_wr_u32(s1 + 16, 0x0400u32)
+    let _ = guest_wr_u32(s1 + 20, 0x0400u32)
+    let _ = guest_wr_u32(s1 + 36, pe_image.consts.IMAGE_SCN_CNT_INITIALIZED_DATA | pe_image.consts.IMAGE_SCN_MEM_READ)
+
+    let s2 = s1 + 40
+    wr_sec_name(s2, ".pdata")
+    let _ = guest_wr_u32(s2 + 8, 0x0200u32)
+    let _ = guest_wr_u32(s2 + 12, 0x3000u32)
+    let _ = guest_wr_u32(s2 + 16, 0x0200u32)
+    let _ = guest_wr_u32(s2 + 20, 0x0800u32)
+    let _ = guest_wr_u32(s2 + 36, pe_image.consts.IMAGE_SCN_CNT_INITIALIZED_DATA | pe_image.consts.IMAGE_SCN_MEM_READ)
+
+    // Mapped export directory at RVA 0x2000
+    let exp = base + 0x2000
+    let _ = guest_wr_u32(exp + 16, 1u32)        // Base (ordinal base)
+    let _ = guest_wr_u32(exp + 20, 3u32)        // NumberOfFunctions
+    let _ = guest_wr_u32(exp + 24, 3u32)        // NumberOfNames
+    let _ = guest_wr_u32(exp + 28, 0x2030u32)   // AddressOfFunctions
+    let _ = guest_wr_u32(exp + 32, 0x2040u32)   // AddressOfNames
+    let _ = guest_wr_u32(exp + 36, 0x2050u32)   // AddressOfNameOrdinals
+    // Functions
+    let _ = guest_wr_u32(base + 0x2030, 0x1010u32)
+    let _ = guest_wr_u32(base + 0x2034, 0x1050u32)
+    let _ = guest_wr_u32(base + 0x2038, 0x20A0u32) // forwarder inside [0x2000, 0x2100)
+    // Names
+    let _ = guest_wr_u32(base + 0x2040, 0x2060u32)
+    let _ = guest_wr_u32(base + 0x2044, 0x2070u32)
+    let _ = guest_wr_u32(base + 0x2048, 0x2090u32)
+    // Ordinals
+    let _ = guest_wr_u16(base + 0x2050, 0u16)
+    let _ = guest_wr_u16(base + 0x2052, 1u16)
+    let _ = guest_wr_u16(base + 0x2054, 2u16)
+    // Strings
+    put_a(base + 0x2060, "Alpha")
+    put_a(base + 0x2070, "?Add@Math@@YAHHH@Z")
+    put_a(base + 0x2090, "Forwarded")
+    put_a(base + 0x20A0, "other.Target")
+
+    // Sentinel marker at file-layout offset 0x0400 vs mapped offset 0x2000
+    let _ = guest_wr_u32(base + 0x0400, 0x1122_3344u32)
+
+    // .pdata RUNTIME_FUNCTION: [0x1050, 0x1090) -> UNWIND_INFO at RVA 0x2200
+    let _ = guest_wr_u32(base + 0x3000, 0x1050u32)
+    let _ = guest_wr_u32(base + 0x3004, 0x1090u32)
+    let _ = guest_wr_u32(base + 0x3008, 0x2200u32)
+
+    // UNWIND_INFO at RVA 0x2200: version=1, flags=0, prolog=5, count=2, fpreg=0
+    // code[0]: offset=5, UWOP_ALLOC_SMALL (2), info=3 -> (3+1)*8 = 0x20 bytes
+    // code[1]: offset=1, UWOP_PUSH_NONVOL (0), info=3 -> RBX
+    let ui = base + 0x2200
+    let _ = guest_wr_u8(ui + 0, 1u8)
+    let _ = guest_wr_u8(ui + 1, 5u8)
+    let _ = guest_wr_u8(ui + 2, 2u8)
+    let _ = guest_wr_u8(ui + 3, 0u8)
+    let _ = guest_wr_u8(ui + 4, 5u8)
+    let _ = guest_wr_u8(ui + 5, 0x32u8)
+    let _ = guest_wr_u8(ui + 6, 1u8)
+    let _ = guest_wr_u8(ui + 7, 0x30u8)
+    // Non-epilog instruction bytes at RVA 0x1060 (`nop; nop; nop; nop`)
+    let _ = guest_wr_u32(base + 0x1060, 0x9090_9090u32)
+}
+
+layer StubModuleHook: DbgModuleHook {
+    fn list_modules(_process: u64) -> Vec<HookModuleInfo> {
+        [
+            HookModuleInfo {
+                base: 0x0000_0001_8000_0000
+                size: 0x0002_0000u32
+                time_date_stamp: 0x1111_2222u32
+                checksum: 0x3333_4444u32
+                name: "sample"
+                image_path: "C:\\bin\\sample.dll"
+                has_mapped_pe: false
+            }
+        ]
+    }
+    fn module_by_addr(_process: u64, addr: u64) -> Option<HookModuleInfo> {
+        if addr >= 0x0000_0001_8000_0000 && addr < 0x0000_0001_8002_0000 {
+            return .Some(HookModuleInfo {
+                base: 0x0000_0001_8000_0000
+                size: 0x0002_0000u32
+                time_date_stamp: 0x1111_2222u32
+                checksum: 0x3333_4444u32
+                name: "sample"
+                image_path: "C:\\bin\\sample.dll"
+                has_mapped_pe: false
+            })
+        }
+        .None
+    }
+    fn module_by_name(_process: u64, name: str) -> Option<HookModuleInfo> {
+        if std.text.eq_ignore_ascii_case(name, "sample") || std.text.eq_ignore_ascii_case(name, "sample.dll") {
+            return .Some(HookModuleInfo {
+                base: 0x0000_0001_8000_0000
+                size: 0x0002_0000u32
+                time_date_stamp: 0x1111_2222u32
+                checksum: 0x3333_4444u32
+                name: "sample"
+                image_path: "C:\\bin\\sample.dll"
+                has_mapped_pe: false
+            })
+        }
+        .None
+    }
+    fn nearest_symbol(_process: u64, addr: u64) -> Option<HookSymbolInfo> {
+        if addr >= 0x0000_0001_8000_4000 && addr < 0x0000_0001_8000_5000 {
+            return .Some(HookSymbolInfo {
+                name: "HookedWorker"
+                address: 0x0000_0001_8000_4000
+                size: 0x100u32
+                mod_base: 0x0000_0001_8000_0000
+            })
+        }
+        .None
+    }
+    fn symbol_by_name(_process: u64, name: str) -> Option<HookSymbolInfo> {
+        if name == "HookedWorker" || name == "sample!HookedWorker" {
+            return .Some(HookSymbolInfo {
+                name: "HookedWorker"
+                address: 0x0000_0001_8000_4000
+                size: 0x100u32
+                mod_base: 0x0000_0001_8000_0000
+            })
+        }
+        .None
+    }
+    fn runtime_function(_process: u64, _addr: u64) -> Option<u64> { .None }
+}
+
+test "abi constants and struct sizes match win64 spec" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4442_4700_0000
+    assert DISPATCH_STRIDE == 16
+    assert HIMC_HANDLE_TAG == (0x4Du64 << 56)
+    assert POWER_NOTIFY_HANDLE_TAG == (0x50u64 << 56)
+    assert DBGHELP_EXPORT_COUNT == 34
+    assert IMM32_EXPORT_COUNT == 22
+    assert POWRPROF_EXPORT_COUNT == 7
+    assert WTSAPI32_EXPORT_COUNT == 7
+    assert TOTAL_EXPORT_COUNT == 70
+    assert SYMBOL_INFO_SIZE == 88u32
+    assert IMAGEHLP_SYMBOL64_SIZE == 32u32
+    assert IMAGEHLP_MODULE64_V1_SIZE == 584u32
+    assert IMAGEHLP_MODULE64_V2_SIZE == 1664u32
+    assert IMAGEHLP_MODULE64_V3_SIZE == 1672u32
+    assert IMAGEHLP_MODULE64_V4_SIZE == 1680u32
+    assert IMAGEHLP_MODULEW64_V1_SIZE == 1128u32
+    assert IMAGEHLP_MODULEW64_V2_SIZE == 3248u32
+    assert IMAGEHLP_MODULEW64_V3_SIZE == 3256u32
+    assert IMAGEHLP_MODULEW64_V4_SIZE == 3264u32
+    assert IMAGEHLP_LINE64_SIZE == 40u32
+    assert STACKFRAME64_SIZE == 264
+    assert COMPOSITIONFORM_SIZE == 28
+    assert CANDIDATEFORM_SIZE == 32
+    assert PROCESSOR_POWER_INFORMATION_SIZE == 24
+    assert SYSTEM_BATTERY_STATE_SIZE == 32
+    assert SYSTEM_POWER_CAPABILITIES_SIZE == 76
+    assert WTS_SESSION_INFO_SIZE == 24
+    assert guid_min_power_savings().to_string() == "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
+}
+
+test "pe32 plus helpers cover mapped vs file layout and unaligned plus one base" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (buf, len) = alloc_scratch()?
+        let pe = buf + 1 // unaligned +1 base pointer
+        build_synthetic_pe(pe)
+        let size_out = buf + 0x4501
+        let sec_out = buf + 0x4511
+        let last_sec = buf + 0x4521
+
+        assert image_nt_header(0) == 0
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        let nt = image_nt_header(pe)
+        assert nt == pe + 0x80
+
+        let s_text = nt + 0x108
+        let s_rdata = s_text + 40
+        assert image_rva_to_section(nt, pe, 0x1010u32) == s_text
+        assert image_rva_to_section(nt, pe, 0x2010u32) == s_rdata
+        // Inside .text virtual tail (0x1500 >= raw_size 0x200) -> not file-backed
+        assert image_rva_to_section(nt, pe, 0x1500u32) == 0
+        assert image_rva_to_section(nt, pe, 0x9000u32) == 0
+
+        // ImageRvaToVa translates via PointerToRawData and caches LastRvaSection
+        let _ = guest_wr_u64(last_sec, 0)
+        assert image_rva_to_va(nt, pe, 0x2014u32, last_sec) == pe + 0x0414
+        assert guest_rd_u64(last_sec) == .Some(s_rdata)
+        // Cached hit
+        assert image_rva_to_va(nt, pe, 0x2020u32, last_sec) == pe + 0x0420
+        // Section switch updates cache
+        assert image_rva_to_va(nt, pe, 0x1008u32, last_sec) == pe + 0x0208
+        assert guest_rd_u64(last_sec) == .Some(s_text)
+
+        // Mapped layout: RVA 0x2000 -> pe + 0x2000
+        let mapped_va = image_directory_entry_to_data_ex(pe, 1u8, 0u16, size_out, sec_out)
+        assert mapped_va == pe + 0x2000
+        assert guest_rd_u32(size_out) == .Some(0x0100u32)
+        assert guest_rd_u64(sec_out) == .Some(s_rdata)
+
+        // File layout: RVA 0x2000 -> pe + 0x0400
+        let file_va = image_directory_entry_to_data(pe, 0u8, 0u16, size_out)
+        assert file_va == pe + 0x0400
+        assert guest_rd_u32(file_va) == .Some(0x1122_3344u32)
+        assert guest_rd_u32(size_out) == .Some(0x0100u32)
+
+        // Absent directory & out-of-range directory
+        assert image_directory_entry_to_data(pe, 1u8, 1u16, size_out) == 0
+        assert guest_rd_u32(size_out) == .Some(0u32)
+        assert image_directory_entry_to_data(pe, 1u8, 99u16, size_out) == 0
+
+        // Reject PE32 magic, negative e_lfanew, overlapping e_lfanew, bad DOS magic
+        let _ = guest_wr_u16(nt + 0x18, pe_image.consts.IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+        assert image_nt_header(pe) == 0
+        assert get_last_error() == ERROR_BAD_EXE_FORMAT
+        let _ = guest_wr_u16(nt + 0x18, pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+        let _ = guest_wr_u32(pe + 0x3C, 0x20u32) // overlaps DOS header
+        assert image_nt_header(pe) == 0
+        let _ = guest_wr_u32(pe + 0x3C, 0xFFFF_FFF0u32) // negative
+        assert image_nt_header(pe) == 0
+        let _ = guest_wr_u32(pe + 0x3C, 0x80u32)
+        let _ = guest_wr_u16(pe, 0x0000u16)
+        assert image_nt_header(pe) == 0
+
+        port_guest_mem.vm_free(buf, len)?
+    }
+}
+
+test "symbol session load module info and SymFromAddr resolution" {
+    provide { port_guest_mem.GuestMemSys, DbgModuleHook.Empty } {
+        let (buf, len) = alloc_scratch()?
+        let pe = buf + 0x1000
+        build_synthetic_pe(pe)
+        let state = DbgImmState.new()?
+        let proc = win32_abi_core.CURRENT_PROCESS_HANDLE
+
+        // Options
+        assert sym_get_options(state) == DEFAULT_SYM_OPTIONS
+        assert sym_set_options(mut state, SYMOPT_CASE_INSENSITIVE | SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS)
+            == (SYMOPT_CASE_INSENSITIVE | SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS)
+
+        // Uninitialized rejection
+        assert sym_cleanup(mut state, proc) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        assert sym_initialize(mut state, 0, 0, 0) == WIN32_FALSE
+
+        // Initialize + search path round-trip
+        let sp_in = buf + 0x0101
+        let sp_out = buf + 0x0201
+        put_a(sp_in, "C:\\symbols;C:\\alt")
+        assert sym_initialize(mut state, proc, sp_in, 0) == WIN32_TRUE
+        assert sym_initialize(mut state, proc, 0, 0) == WIN32_FALSE // already initialized
+        assert sym_get_search_path(state, proc, sp_out, 4u32) == WIN32_FALSE
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        assert sym_get_search_path(state, proc, sp_out, 64u32) == WIN32_TRUE
+        assert get_a(sp_out)? == "C:\\symbols;C:\\alt"
+
+        put_w(sp_in, "C:\\wide_syms")
+        assert sym_set_search_path_w(mut state, proc, sp_in) == WIN32_TRUE
+        assert sym_get_search_path_w(state, proc, sp_out, 64u32) == WIN32_TRUE
+        assert get_w(sp_out)? == "C:\\wide_syms"
+
+        // Load synthetic PE via SymLoadModuleExW
+        let img_w = buf + 0x0301
+        put_w(img_w, "C:\\bin\\demo.dll")
+        assert sym_load_module_ex_w(mut state, proc, 0, img_w, 0, pe, 0x4000u32, 0, 0u32) == pe
+        // Duplicate load returns 0 with ERROR_SUCCESS per spec
+        assert sym_load_module_ex_w(mut state, proc, 0, img_w, 0, pe, 0x4000u32, 0, 0u32) == 0
+        assert get_last_error() == ERROR_SUCCESS
+        assert sym_get_module_base_64(state, proc, pe + 0x1020) == pe
+        assert sym_get_module_base_64(state, proc, 0x0000_0007_0000_0000) == 0
+        assert get_last_error() == ERROR_MOD_NOT_FOUND
+
+        // SymGetModuleInfo64 & W64 exact SizeOfStruct validation
+        let mod_info = buf + 0x5101
+        let _ = guest_wr_u32(mod_info, 1679u32)
+        assert sym_get_module_info_64(state, proc, pe + 0x10, mod_info) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        let _ = guest_wr_u32(mod_info, 1681u32)
+        assert sym_get_module_info_64(state, proc, pe + 0x10, mod_info) == WIN32_FALSE
+        let _ = guest_wr_u32(mod_info, IMAGEHLP_MODULE64_V4_SIZE)
+        assert sym_get_module_info_64(state, proc, pe + 0x10, mod_info) == WIN32_TRUE
+        assert guest_rd_u64(mod_info + 0x008) == .Some(pe)
+        assert guest_rd_u32(mod_info + 0x010) == .Some(0x4000u32)
+        assert guest_rd_u32(mod_info + 0x020) == .Some(SYM_TYPE_DEFERRED)
+        assert get_a(mod_info + 0x024)? == "demo"
+        assert get_a(mod_info + 0x044)? == "C:\\bin\\demo.dll"
+        assert guest_rd_u32(mod_info + 0x688) == .Some(pe_image.consts.IMAGE_FILE_MACHINE_AMD64.to_u32())
+
+        let _ = guest_wr_u32(mod_info, 3263u32)
+        assert sym_get_module_info_w64(state, proc, pe + 0x10, mod_info) == WIN32_FALSE
+        let _ = guest_wr_u32(mod_info, IMAGEHLP_MODULEW64_V4_SIZE)
+        assert sym_get_module_info_w64(state, proc, pe + 0x10, mod_info) == WIN32_TRUE
+        assert get_w(mod_info + 0x024)? == "demo"
+
+        // SymFromAddr on unaligned +1 buffer (triggers deferred export load)
+        let sym = buf + 0x6001
+        let disp = buf + 0x6201
+        let _ = guest_wr_u32(sym, 80u32) // bad SizeOfStruct
+        assert sym_from_addr(mut state, proc, pe + 0x1018, disp, sym) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        let _ = guest_zero(sym, 256)
+        let _ = guest_wr_u32(sym, SYMBOL_INFO_SIZE)
+        let _ = guest_wr_u32(sym + 0x50, 128u32)
+        assert sym_from_addr(mut state, proc, pe + 0x1018, disp, sym) == WIN32_TRUE
+        assert guest_rd_u64(disp) == .Some(0x8)
+        assert guest_rd_u64(sym + 0x20) == .Some(pe)
+        assert guest_rd_u64(sym + 0x38) == .Some(pe + 0x1010)
+        assert guest_rd_u32(sym + 0x4C) == .Some(5u32)
+        assert get_a(sym + SYMBOL_INFO_NAME_OFFSET)? == "Alpha"
+
+        // Decorated export nearest match via SymFromAddrW
+        let _ = guest_zero(sym, 512)
+        let _ = guest_wr_u32(sym, SYMBOL_INFO_SIZE)
+        let _ = guest_wr_u32(sym + 0x50, 128u32)
+        assert sym_from_addr_w(mut state, proc, pe + 0x1064, disp, sym) == WIN32_TRUE
+        assert guest_rd_u64(disp) == .Some(0x14)
+        assert get_w(sym + SYMBOL_INFO_NAME_OFFSET)? == "int __cdecl Math::Add(int,int)"
+
+        // Truncated MaxNameLen preserves NUL terminator
+        let _ = guest_wr_u32(sym + 0x50, 4u32)
+        assert sym_from_addr(mut state, proc, pe + 0x1010, disp, sym) == WIN32_TRUE
+        assert guest_rd_u32(sym + 0x4C) == .Some(3u32)
+        assert get_a(sym + SYMBOL_INFO_NAME_OFFSET)? == "Alp"
+
+        // Address inside module before first export -> ERROR_INVALID_ADDRESS
+        let _ = guest_wr_u32(sym + 0x50, 64u32)
+        assert sym_from_addr(mut state, proc, pe + 0x0010, disp, sym) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_ADDRESS
+        // Address outside any module -> ERROR_MOD_NOT_FOUND
+        assert sym_from_addr(mut state, proc, 0x0000_0007_1234_0000, disp, sym) == WIN32_FALSE
+        assert get_last_error() == ERROR_MOD_NOT_FOUND
+
+        // SymGetSymFromAddr64
+        let old_sym = buf + 0x6301
+        let _ = guest_zero(old_sym, 128)
+        let _ = guest_wr_u32(old_sym, IMAGEHLP_SYMBOL64_SIZE)
+        let _ = guest_wr_u32(old_sym + 0x18, 64u32)
+        assert sym_get_sym_from_addr_64(mut state, proc, pe + 0x1012, disp, old_sym) == WIN32_TRUE
+        assert guest_rd_u64(disp) == .Some(2)
+        assert guest_rd_u64(old_sym + 0x08) == .Some(pe + 0x1010)
+        assert get_a(old_sym + IMAGEHLP_SYMBOL64_NAME_OFFSET)? == "Alpha"
+
+        // SymFromName (case-insensitive + module!symbol) & forwarder skipped
+        let q = buf + 0x6401
+        put_a(q, "DEMO!alpha")
+        assert sym_from_name(mut state, proc, q, sym) == WIN32_TRUE
+        assert guest_rd_u64(sym + 0x38) == .Some(pe + 0x1010)
+        put_w(q, "Math::Add")
+        assert sym_from_name_w(mut state, proc, q, sym) == WIN32_TRUE
+        assert guest_rd_u64(sym + 0x38) == .Some(pe + 0x1050)
+        put_a(q, "Forwarded")
+        assert sym_from_name(mut state, proc, q, sym) == WIN32_FALSE
+        assert get_last_error() == ERROR_NOT_FOUND
+
+        // After deferred load, SymGetModuleInfo64 reports SymExport and 2 symbols
+        let _ = guest_wr_u32(mod_info, IMAGEHLP_MODULE64_V4_SIZE)
+        assert sym_get_module_info_64(state, proc, pe, mod_info) == WIN32_TRUE
+        assert guest_rd_u32(mod_info + 0x01C) == .Some(2u32)
+        assert guest_rd_u32(mod_info + 0x020) == .Some(SYM_TYPE_EXPORT)
+
+        // SymGetLineFromAddr64 / W64 -> honest FALSE + ERROR_NOT_FOUND
+        let line = buf + 0x6501
+        let line_disp = buf + 0x6541
+        let _ = guest_wr_u32(line, 12u32)
+        assert sym_get_line_from_addr_64(state, proc, pe + 0x1010, line_disp, line) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        let _ = guest_wr_u32(line, IMAGEHLP_LINE64_SIZE)
+        assert sym_get_line_from_addr_64(state, proc, pe + 0x1010, line_disp, line) == WIN32_FALSE
+        assert get_last_error() == ERROR_NOT_FOUND
+        assert sym_get_line_from_addr_w64(state, proc, pe + 0x1010, line_disp, line) == WIN32_FALSE
+        assert get_last_error() == ERROR_NOT_FOUND
+
+        // Unload & cleanup
+        assert sym_unload_module_64(mut state, proc, pe) == WIN32_TRUE
+        assert sym_unload_module_64(mut state, proc, pe) == WIN32_FALSE
+        assert get_last_error() == ERROR_MOD_NOT_FOUND
+        assert sym_cleanup(mut state, proc) == WIN32_TRUE
+        assert state.session_count() == 0
+
+        state.destroy()
+        port_guest_mem.vm_free(buf, len)?
+    }
+}
+
+test "DbgModuleHook supplies live modules and symbols without reading sentinel base" {
+    provide { port_guest_mem.GuestMemSys, StubModuleHook } {
+        let (buf, len) = alloc_scratch()?
+        let state = DbgImmState.new()?
+        let proc: u64 = 0x42
+        assert sym_initialize(mut state, proc, 0, 1) == WIN32_TRUE
+        assert sym_get_module_base_64(state, proc, 0x0000_0001_8000_4020) == 0x0000_0001_8000_0000
+
+        let sym = buf + 0x100
+        let disp = buf + 0x300
+        let _ = guest_wr_u32(sym, SYMBOL_INFO_SIZE)
+        let _ = guest_wr_u32(sym + 0x50, 64u32)
+        assert sym_from_addr(mut state, proc, 0x0000_0001_8000_4020, disp, sym) == WIN32_TRUE
+        assert guest_rd_u64(disp) == .Some(0x20)
+        assert get_a(sym + SYMBOL_INFO_NAME_OFFSET)? == "HookedWorker"
+
+        // Unmapped sentinel base with no symbol at 0x100 -> ERROR_INVALID_ADDRESS (no crash)
+        assert sym_from_addr(mut state, proc, 0x0000_0001_8000_0100, disp, sym) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_ADDRESS
+        assert sym_refresh_module_list(mut state, proc) == WIN32_TRUE
+
+        state.destroy()
+        port_guest_mem.vm_free(buf, len)?
+    }
+}
+
+test "UnDecorateSymbolName decodes basic MSVC names and falls back cleanly" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (buf, len) = alloc_scratch()?
+        let src = buf + 0x01
+        let dst = buf + 0x201
+
+        put_a(src, "PlainExport")
+        assert undecorate_symbol_name(src, dst, 64u32, UNDNAME_COMPLETE) == 11u32
+        assert get_a(dst)? == "PlainExport"
+
+        put_a(src, "?Add@Math@@YAHHH@Z")
+        let n1 = undecorate_symbol_name(src, dst, 128u32, UNDNAME_COMPLETE)
+        assert get_a(dst)? == "int __cdecl Math::Add(int,int)"
+        assert n1 == 30u32
+        assert undecorate_symbol_name(src, dst, 128u32, UNDNAME_NAME_ONLY) == 9u32
+        assert get_a(dst)? == "Math::Add"
+
+        put_a(src, "?Foo@Bar@Baz@@YAXXZ")
+        let _ = undecorate_symbol_name(src, dst, 128u32, UNDNAME_COMPLETE)
+        assert get_a(dst)? == "void __cdecl Baz::Bar::Foo(void)"
+
+        put_a(src, "??0Widget@@QEAA@XZ")
+        let _ = undecorate_symbol_name(src, dst, 128u32, UNDNAME_COMPLETE)
+        assert get_a(dst)? == "public: __cdecl Widget::Widget(void)"
+
+        put_w(src, "??1Widget@@QEAA@XZ")
+        let _ = undecorate_symbol_name_w(src, dst, 128u32, UNDNAME_NAME_ONLY)
+        assert get_w(dst)? == "Widget::~Widget"
+
+        put_a(src, "?Get@Box@@QEBAHXZ")
+        let _ = undecorate_symbol_name(src, dst, 128u32, UNDNAME_COMPLETE)
+        assert get_a(dst)? == "public: int __cdecl Box::Get(void) const"
+
+        // Back-reference: ?Foo@0@@YAXXZ -> Foo::Foo
+        put_a(src, "?Foo@0@@YAXXZ")
+        let _ = undecorate_symbol_name(src, dst, 128u32, UNDNAME_NAME_ONLY)
+        assert get_a(dst)? == "Foo::Foo"
+
+        // Malformed mangled name falls back to raw copy
+        put_a(src, "?@malformed")
+        assert undecorate_symbol_name(src, dst, 64u32, UNDNAME_COMPLETE) == 11u32
+        assert get_a(dst)? == "?@malformed"
+
+        // Invalid arguments
+        assert undecorate_symbol_name(0, dst, 16u32, 0u32) == 0u32
+        assert undecorate_symbol_name(src, dst, 0u32, 0u32) == 0u32
+
+        port_guest_mem.vm_free(buf, len)?
+    }
+}
+
+test "StackWalk64 unwinds leaf and pdata frames and MiniDumpWriteDump fails honestly" {
+    provide { port_guest_mem.GuestMemSys, DbgModuleHook.Empty } {
+        let (buf, len) = alloc_scratch()?
+        let pe = buf + 0x1000
+        build_synthetic_pe(pe)
+        let state = DbgImmState.new()?
+        let proc = win32_abi_core.CURRENT_PROCESS_HANDLE
+        let amd64 = pe_image.consts.IMAGE_FILE_MACHINE_AMD64.to_u32()
+
+        // Leaf-only unwind on unaligned +1 STACKFRAME64 and stack (0x3000 -> 0x2000 -> 0x1000 -> 0)
+        let sp0 = buf + 0x0101
+        let _ = guest_wr_u64(sp0 + 0, 0x2000)
+        let _ = guest_wr_u64(sp0 + 8, 0x1000)
+        let _ = guest_wr_u64(sp0 + 16, 0)
+        let sf = buf + 0x0201
+        let _ = guest_zero(sf, STACKFRAME64_SIZE)
+        let _ = guest_wr_u64(sf + SF_OFF_ADDR_PC, 0x3000)
+        let _ = guest_wr_u32(sf + SF_OFF_ADDR_PC + 12, ADDR_MODE_FLAT)
+        let _ = guest_wr_u64(sf + SF_OFF_ADDR_FRAME, sp0 + 0x40)
+        let _ = guest_wr_u32(sf + SF_OFF_ADDR_FRAME + 12, ADDR_MODE_FLAT)
+        let _ = guest_wr_u64(sf + SF_OFF_ADDR_STACK, sp0)
+        let _ = guest_wr_u32(sf + SF_OFF_ADDR_STACK + 12, ADDR_MODE_FLAT)
+
+        assert stack_walk_64(state, amd64, proc, 0, sf, 0, 0, 0, 0, 0) == WIN32_TRUE
+        assert guest_rd_u64(sf + SF_OFF_ADDR_PC) == .Some(0x3000)
+        assert guest_rd_u64(sf + SF_OFF_ADDR_RETURN) == .Some(0x2000)
+
+        assert stack_walk_64(state, amd64, proc, 0, sf, 0, 0, 0, 0, 0) == WIN32_TRUE
+        assert guest_rd_u64(sf + SF_OFF_ADDR_PC) == .Some(0x2000)
+        assert guest_rd_u64(sf + SF_OFF_ADDR_STACK) == .Some(sp0 + 8)
+        assert guest_rd_u64(sf + SF_OFF_ADDR_RETURN) == .Some(0x1000)
+
+        assert stack_walk_64(state, amd64, proc, 0, sf, 0, 0, 0, 0, 0) == WIN32_TRUE
+        assert guest_rd_u64(sf + SF_OFF_ADDR_PC) == .Some(0x1000)
+        assert guest_rd_u64(sf + SF_OFF_ADDR_STACK) == .Some(sp0 + 16)
+        assert guest_rd_u64(sf + SF_OFF_ADDR_RETURN) == .Some(0)
+
+        assert stack_walk_64(state, amd64, proc, 0, sf, 0, 0, 0, 0, 0) == WIN32_FALSE
+        assert guest_rd_u64(sf + SF_OFF_ADDR_PC) == .Some(0)
+
+        // Unsupported architecture rejected
+        assert stack_walk_64(state, pe_image.consts.IMAGE_FILE_MACHINE_I386.to_u32(), proc, 0, sf, 0, 0, 0, 0, 0)
+            == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        // .pdata virtual unwind via x86_eh (ALLOC_SMALL 0x20 + PUSH_NONVOL rbx)
+        assert sym_initialize(mut state, proc, 0, 0) == WIN32_TRUE
+        assert sym_load_module_64(mut state, proc, 0, 0, 0, pe, 0x4000u32) == pe
+        assert sym_function_table_access_64(state, proc, pe + 0x1060) == pe + 0x3000
+        assert sym_function_table_access_64(state, proc, pe + 0x1010) == 0
+
+        let psp = buf + 0x0500
+        let _ = guest_wr_u64(psp + 0x20, 0xCAFE_BABE_1234_5678) // saved rbx
+        let _ = guest_wr_u64(psp + 0x28, 0x0000_0000_0004_0000) // caller rip (leaf)
+        let _ = guest_wr_u64(psp + 0x30, 0)                     // terminate
+        let ctx_va = buf + 0x5101 // unaligned +1 CONTEXT
+        let ctx = win32_abi_core.Context.zeroed()
+        ctx.context_flags = win32_abi_core.CONTEXT_FULL
+        ctx.rip = pe + 0x1060
+        ctx.gpr[win32_abi_core.RSP] = psp
+        ctx.gpr[win32_abi_core.RBX] = 0x1111
+        x86_eh.write_context_raw(ctx_va, ctx) catch { _ => assert false }
+
+        let _ = guest_zero(sf, STACKFRAME64_SIZE)
+        let _ = guest_wr_u64(sf + SF_OFF_ADDR_PC, pe + 0x1060)
+        let _ = guest_wr_u32(sf + SF_OFF_ADDR_PC + 12, ADDR_MODE_FLAT)
+        let _ = guest_wr_u64(sf + SF_OFF_ADDR_STACK, psp)
+        let _ = guest_wr_u32(sf + SF_OFF_ADDR_STACK + 12, ADDR_MODE_FLAT)
+        let _ = guest_wr_u32(sf + SF_OFF_ADDR_FRAME + 12, ADDR_MODE_FLAT)
+
+        assert stack_walk_64(state, amd64, proc, 0, sf, ctx_va, 0, 0, 0, 0) == WIN32_TRUE
+        assert guest_rd_u64(sf + SF_OFF_ADDR_PC) == .Some(pe + 0x1060)
+        assert guest_rd_u64(sf + SF_OFF_ADDR_RETURN) == .Some(0x0000_0000_0004_0000)
+        assert guest_rd_u64(sf + SF_OFF_FUNC_TABLE_ENTRY) == .Some(pe + 0x3000)
+
+        assert stack_walk_64(state, amd64, proc, 0, sf, ctx_va, 0, 0, 0, 0) == WIN32_TRUE
+        assert guest_rd_u64(sf + SF_OFF_ADDR_PC) == .Some(0x0000_0000_0004_0000)
+        assert guest_rd_u64(sf + SF_OFF_ADDR_STACK) == .Some(psp + 0x30)
+        let unwound = x86_eh.read_context_raw(ctx_va) catch {
+            _ => {
+                assert false
+                win32_abi_core.Context.zeroed()
+            }
+        }
+        assert unwound.gpr[win32_abi_core.RBX] == 0xCAFE_BABE_1234_5678
+        assert stack_walk_64(state, amd64, proc, 0, sf, ctx_va, 0, 0, 0, 0) == WIN32_FALSE
+
+        // MiniDumpWriteDump
+        set_last_error(ERROR_SUCCESS)
+        assert mini_dump_write_dump(proc, 123u32, 0x100, 0u32, 0, 0, 0) == WIN32_FALSE
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+
+        state.destroy()
+        port_guest_mem.vm_free(buf, len)?
+    }
+}
+
+test "imm32 context lifecycle composition string and windows" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (buf, len) = alloc_scratch()?
+        let state = DbgImmState.new()?
+        let hwnd: u64 = 0x5700_0000_0000_0100
+
+        let def_h = imm_get_context(mut state, hwnd)
+        assert def_h != 0
+        assert has_handle_tag(def_h, HIMC_HANDLE_TAG)
+        assert imm_get_context(mut state, hwnd) == def_h
+        assert imm_release_context(state, hwnd, def_h) == WIN32_TRUE
+        // Default context cannot be destroyed via ImmDestroyContext
+        assert imm_destroy_context(mut state, def_h) == WIN32_FALSE
+
+        let custom = imm_create_context(mut state)
+        assert custom != 0 && custom != def_h
+        assert has_handle_tag(custom, HIMC_HANDLE_TAG)
+        assert imm_associate_context(mut state, hwnd, custom) == def_h
+        assert imm_get_context(mut state, hwnd) == custom
+
+        // Disassociate with NULL, then restore with IACE_DEFAULT
+        assert imm_associate_context(mut state, hwnd, 0) == custom
+        assert imm_get_context(mut state, hwnd) == 0
+        assert imm_associate_context_ex(mut state, hwnd, 0, IACE_DEFAULT) == WIN32_TRUE
+        assert imm_get_context(mut state, hwnd) == def_h
+
+        // Open and conversion status
+        assert imm_get_open_status(mut state, custom) == WIN32_FALSE
+        assert imm_set_open_status(mut state, custom, 1) == WIN32_TRUE
+        assert imm_get_open_status(mut state, custom) == WIN32_TRUE
+        let conv_out = buf + 0x11
+        let sent_out = buf + 0x21
+        assert imm_set_conversion_status(mut state, custom, 0x09u32, 0x08u32) == WIN32_TRUE
+        assert imm_get_conversion_status(mut state, custom, conv_out, sent_out) == WIN32_TRUE
+        assert guest_rd_u32(conv_out) == .Some(0x09u32)
+        assert guest_rd_u32(sent_out) == .Some(0x08u32)
+
+        // Composition string: empty -> 0, injected -> two-call byte sizing
+        let out_va = buf + 0x101
+        assert imm_get_composition_string_w(mut state, custom, GCS_COMPSTR, 0, 0u32) == 0
+        assert imm_get_composition_string_a(mut state, custom, GCS_COMPSTR, 0, 0u32) == 0
+        assert state.imm_set_composition_string(custom, "ab", 2u32)
+        assert imm_get_composition_string_a(mut state, custom, GCS_COMPSTR, 0, 0u32) == 2
+        assert imm_get_composition_string_w(mut state, custom, GCS_COMPSTR, 0, 0u32) == 4
+        assert imm_get_composition_string_w(mut state, custom, GCS_CURSORPOS, 0, 0u32) == 2
+        assert imm_get_composition_string_w(mut state, custom, GCS_COMPSTR, out_va, 4u32) == 4
+        assert guest_rd_u16(out_va) == .Some(0x0061u16)
+        assert guest_rd_u16(out_va + 2) == .Some(0x0062u16)
+
+        // CPS_COMPLETE moves comp_str -> result_str
+        assert imm_notify_ime(mut state, custom, NI_COMPOSITIONSTR, CPS_COMPLETE, 0u32) == WIN32_TRUE
+        assert imm_get_composition_string_w(mut state, custom, GCS_COMPSTR, 0, 0u32) == 0
+        assert imm_get_composition_string_a(mut state, custom, GCS_RESULTSTR, out_va, 8u32) == 2
+        assert guest_rd_u8(out_va) == .Some('a')
+        assert guest_rd_u8(out_va + 1) == .Some('b')
+
+        // Composition and candidate window on unaligned +1 buffers
+        let cf_in = buf + 0x201
+        let cf_out = buf + 0x241
+        let _ = guest_wr_u32(cf_in + 0, 0x02u32)
+        let _ = guest_wr_u32(cf_in + 4, 120u32)
+        let _ = guest_wr_u32(cf_in + 8, 240u32)
+        assert imm_set_composition_window(mut state, custom, cf_in) == WIN32_TRUE
+        assert imm_get_composition_window(mut state, custom, cf_out) == WIN32_TRUE
+        assert guest_rd_u32(cf_out + 4) == .Some(120u32)
+        assert guest_rd_u32(cf_out + 8) == .Some(240u32)
+
+        let cand = buf + 0x281
+        let _ = guest_wr_u32(cand, 0u32)
+        assert imm_set_candidate_window(mut state, custom, cand) == WIN32_TRUE
+        let _ = guest_wr_u32(cand, 4u32) // out of range (0..3)
+        assert imm_set_candidate_window(mut state, custom, cand) == WIN32_FALSE
+
+        // Destroy custom context and reject stale handle
+        assert imm_destroy_context(mut state, custom) == WIN32_TRUE
+        assert imm_destroy_context(mut state, custom) == WIN32_FALSE
+        assert imm_get_composition_string_w(mut state, custom, GCS_COMPSTR, 0, 0u32) == IMM_ERROR_GENERAL
+
+        // Misc queries and ImmDisableIME
+        assert imm_get_default_ime_wnd(hwnd) == 0
+        assert imm_is_ime(0x0409) == WIN32_FALSE
+        let desc = buf + 0x301
+        let _ = guest_wr_u16(desc, 0xFFFFu16)
+        assert imm_get_description_a(0x0409, desc, 8u32) == 0u32
+        assert guest_rd_u8(desc) == .Some(0u8)
+        assert imm_get_description_w(0x0409, desc, 8u32) == 0u32
+        assert guest_rd_u16(desc) == .Some(0u16)
+        assert imm_disable_text_frame_service(mut state, 99999u32) == WIN32_TRUE
+        assert imm_disable_ime(mut state, std.u32.MAX) == WIN32_TRUE
+        assert imm_get_context(mut state, hwnd) == 0
+
+        state.destroy()
+        port_guest_mem.vm_free(buf, len)?
+    }
+}
+
+test "powrprof platform role power info scheme and notifications" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (buf, len) = alloc_scratch()?
+        let cfg = DbgImmConfig { platform_role: PLATFORM_ROLE_DESKTOP, logical_cpus: 4u32, cpu_mhz: 3500u32 }
+        let state = DbgImmState.with_config(cfg)?
+
+        assert power_determine_platform_role(state) == PLATFORM_ROLE_DESKTOP
+        state.set_platform_role(PLATFORM_ROLE_MOBILE)
+        assert power_determine_platform_role(state) == PLATFORM_ROLE_MOBILE
+        state.set_platform_role(PLATFORM_ROLE_SLATE)
+        assert power_determine_platform_role_ex(state, POWER_PLATFORM_ROLE_V1) == PLATFORM_ROLE_MOBILE
+        assert power_determine_platform_role_ex(state, POWER_PLATFORM_ROLE_V2) == PLATFORM_ROLE_SLATE
+        assert power_determine_platform_role_ex(state, 99u32) == PLATFORM_ROLE_UNSPECIFIED
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        // ProcessorInformation two-call sizing (4 * 24 = 96 bytes) on unaligned +1 buffer
+        let out = buf + 0x101
+        assert call_nt_power_information(state, POWER_INFO_PROCESSOR_INFORMATION, 0, 0u32, 0, 0u32)
+            == STATUS_BUFFER_TOO_SMALL
+        assert call_nt_power_information(state, POWER_INFO_PROCESSOR_INFORMATION, 0, 0u32, out, 95u32)
+            == STATUS_BUFFER_TOO_SMALL
+        assert call_nt_power_information(state, POWER_INFO_PROCESSOR_INFORMATION, 0, 0u32, out, 96u32)
+            == STATUS_SUCCESS
+        for i in 0u64..4u64 {
+            let rec = out + i * PROCESSOR_POWER_INFORMATION_SIZE
+            assert guest_rd_u32(rec + 0) == .Some(i.to_u32())
+            assert guest_rd_u32(rec + 4) == .Some(3500u32)
+            assert guest_rd_u32(rec + 8) == .Some(3500u32)
+            assert guest_rd_u32(rec + 12) == .Some(3500u32)
+            assert guest_rd_u32(rec + 16) == .Some(1u32)
+            assert guest_rd_u32(rec + 20) == .Some(0u32)
+        }
+
+        // SystemBatteryState (32 B)
+        assert call_nt_power_information(state, POWER_INFO_SYSTEM_BATTERY_STATE, 0, 0u32, out, 31u32)
+            == STATUS_BUFFER_TOO_SMALL
+        assert call_nt_power_information(state, POWER_INFO_SYSTEM_BATTERY_STATE, 0, 0u32, out, 32u32)
+            == STATUS_SUCCESS
+        assert guest_rd_u8(out + 0) == .Some(1u8) // AcOnLine
+        assert guest_rd_u8(out + 1) == .Some(0u8) // BatteryPresent
+
+        // SystemPowerCapabilities (76 B)
+        assert call_nt_power_information(state, POWER_INFO_SYSTEM_POWER_CAPABILITIES, 0, 0u32, out, 75u32)
+            == STATUS_BUFFER_TOO_SMALL
+        assert call_nt_power_information(state, POWER_INFO_SYSTEM_POWER_CAPABILITIES, 0, 0u32, out, 76u32)
+            == STATUS_SUCCESS
+        assert guest_rd_u8(out + 0x00) == .Some(1u8) // PowerButtonPresent
+        assert guest_rd_u8(out + 0x07) == .Some(1u8) // SystemS5
+
+        // Unsupported class
+        assert call_nt_power_information(state, 99u32, 0, 0u32, out, 64u32) == STATUS_NOT_IMPLEMENTED
+
+        // PowerGetActiveScheme
+        let p_guid = buf + 0x301
+        assert power_get_active_scheme(mut state, 0, p_guid) == ERROR_SUCCESS
+        let guid_va = guest_rd_u64(p_guid) ?? 0
+        assert guid_va != 0 && (guid_va & 15) == 0
+        let raw_g: [u8; 16] = [0u8; 16]
+        assert guest_read_bytes(guid_va, mut raw_g)
+        assert port_bytes.Guid.from_le_bytes(raw_g) == guid_min_power_savings()
+        assert state.power_alloc_count() == 1
+        assert state.free_power_alloc(guid_va)
+        assert !state.free_power_alloc(guid_va)
+        assert state.power_alloc_count() == 0
+
+        // Suspend/resume notifications
+        let reg_out = buf + 0x321
+        assert power_register_suspend_resume_notification(mut state, DEVICE_NOTIFY_WINDOW_HANDLE, 0x1234, reg_out)
+            == ERROR_SUCCESS
+        let reg_h = guest_rd_u64(reg_out) ?? 0
+        assert has_handle_tag(reg_h, POWER_NOTIFY_HANDLE_TAG)
+        assert state.power_notify_count() == 1
+        assert power_unregister_suspend_resume_notification(mut state, reg_h) == ERROR_SUCCESS
+        assert power_unregister_suspend_resume_notification(mut state, reg_h) == ERROR_INVALID_HANDLE
+        assert state.power_notify_count() == 0
+
+        // PowerReadACValueIndex
+        assert power_read_ac_value_index(0, 0, 0, 0, 0) == ERROR_FILE_NOT_FOUND
+
+        state.destroy()
+        port_guest_mem.vm_free(buf, len)?
+    }
+}
+
+test "wtsapi32 queries are game agnostic and free memory cleanly" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (buf, len) = alloc_scratch()?
+        let state = DbgImmState.new()?
+        let pp = buf + 0x101
+        let cb = buf + 0x111
+
+        assert wts_query_session_information_w(mut state, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_USER_NAME, pp, cb)
+            == WIN32_TRUE
+        let p_user = guest_rd_u64(pp) ?? 0
+        assert guest_rd_u32(cb) == .Some(10u32) // "user\0" = 5 UTF-16 units = 10 bytes
+        assert get_w(p_user)? == "user"
+        assert state.wts_alloc_count() == 1
+        wts_free_memory(mut state, p_user)
+        wts_free_memory(mut state, p_user) // idempotent double-free guard
+        wts_free_memory(mut state, 0xDEAD_BEEF) // foreign pointer ignored
+        assert state.wts_alloc_count() == 0
+
+        assert wts_query_session_information_w(mut state, 0, WTS_DEFAULT_SESSION_ID, WTS_DOMAIN_NAME, pp, cb) == WIN32_TRUE
+        let p_dom = guest_rd_u64(pp) ?? 0
+        assert get_w(p_dom)? == "WORKGROUP"
+        wts_free_memory(mut state, p_dom)
+
+        assert wts_query_session_information_a(mut state, 0, WTS_CURRENT_SESSION, WTS_CLIENT_NAME, pp, cb) == WIN32_TRUE
+        let p_cli = guest_rd_u64(pp) ?? 0
+        assert guest_rd_u32(cb) == .Some(8u32)
+        assert get_a(p_cli)? == "CONSOLE"
+        wts_free_memory(mut state, p_cli)
+
+        assert wts_query_session_information_w(mut state, 0, WTS_CURRENT_SESSION, WTS_WIN_STATION_NAME, pp, cb) == WIN32_TRUE
+        let p_ws = guest_rd_u64(pp) ?? 0
+        assert get_w(p_ws)? == "Console"
+        wts_free_memory(mut state, p_ws)
+
+        assert wts_query_session_information_w(mut state, 0, WTS_CURRENT_SESSION, WTS_SESSION_ID, pp, cb) == WIN32_TRUE
+        let p_sid = guest_rd_u64(pp) ?? 0
+        assert guest_rd_u32(cb) == .Some(4u32)
+        assert guest_rd_u32(p_sid) == .Some(1u32)
+        wts_free_memory(mut state, p_sid)
+
+        assert wts_query_session_information_w(mut state, 0, WTS_CURRENT_SESSION, WTS_CONNECT_STATE, pp, cb) == WIN32_TRUE
+        let p_cs = guest_rd_u64(pp) ?? 0
+        assert guest_rd_u32(p_cs) == .Some(WTS_ACTIVE)
+        wts_free_memory(mut state, p_cs)
+
+        assert wts_query_session_information_w(mut state, 0, WTS_CURRENT_SESSION, WTS_IS_REMOTE_SESSION, pp, cb) == WIN32_TRUE
+        let p_rem = guest_rd_u64(pp) ?? 0
+        assert guest_rd_u32(cb) == .Some(1u32)
+        assert guest_rd_u8(p_rem) == .Some(0u8)
+        wts_free_memory(mut state, p_rem)
+
+        // Error paths
+        assert wts_query_session_information_w(mut state, 1, WTS_CURRENT_SESSION, WTS_USER_NAME, pp, cb) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        assert wts_query_session_information_w(mut state, 0, 99u32, WTS_USER_NAME, pp, cb) == WIN32_FALSE
+        assert get_last_error() == ERROR_CTX_WINSTATION_NOT_FOUND
+        assert wts_query_session_information_w(mut state, 0, WTS_CURRENT_SESSION, 99u32, pp, cb) == WIN32_FALSE
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+
+        // WTSEnumerateSessionsW + WTSFreeMemory
+        let p_cnt = buf + 0x131
+        assert wts_enumerate_sessions_w(mut state, 0, 0u32, 1u32, pp, p_cnt) == WIN32_TRUE
+        assert guest_rd_u32(p_cnt) == .Some(1u32)
+        let info = guest_rd_u64(pp) ?? 0
+        assert guest_rd_u32(info + 0x00) == .Some(1u32)
+        let station_va = guest_rd_u64(info + 0x08) ?? 0
+        assert get_w(station_va)? == "Console"
+        assert guest_rd_u32(info + 0x10) == .Some(WTS_ACTIVE)
+        wts_free_memory(mut state, info)
+        assert state.wts_alloc_count() == 0
+
+        // Session notifications
+        let hwnd: u64 = 0x5700_0000_0000_0104
+        assert wts_register_session_notification(mut state, hwnd, NOTIFY_FOR_THIS_SESSION) == WIN32_TRUE
+        assert state.wts_notify_count() == 1
+        assert wts_unregister_session_notification(mut state, hwnd) == WIN32_TRUE
+        assert wts_unregister_session_notification(mut state, hwnd) == WIN32_FALSE
+        assert state.wts_notify_count() == 0
+
+        state.destroy()
+        port_guest_mem.vm_free(buf, len)?
+    }
+}
+
+test "dispatch registration stack args and state destroy" {
+    provide { port_guest_mem.GuestMemSys, DbgModuleHook.Empty } {
+        let reg = win32_abi_core.DllRegistry.new()
+        assert register_exports(mut reg) == 70
+        assert reg.builtin_count() == 70
+        assert reg.dll_count() == 4
+
+        // Every export resolves to its exact DISPATCH_BASE + i * 16 token
+        for i in 0u64..TOTAL_EXPORT_COUNT {
+            let .Some(dll) = dll_for_export_index(i) else { assert false; return }
+            let name = EXPORT_NAMES[i]
+            let .Ok(target) = (try reg.resolve_name(dll, name)) else { assert false; return }
+            assert target == .FnPtr(DISPATCH_BASE + i * DISPATCH_STRIDE)
+            assert export_index_from_id(DISPATCH_BASE + i * DISPATCH_STRIDE) == .Some(i)
+        }
+        assert export_index_from_id(DISPATCH_BASE - 16).is_none()
+        assert export_index_from_id(DISPATCH_BASE + 1).is_none()
+        assert export_index_from_id(DISPATCH_END).is_none()
+
+        // API-set routing resolves transparently through DllRegistry
+        assert (try reg.resolve_name("api-ms-win-power-base-l1-1-0.dll", "CallNtPowerInformation")).is_ok()
+        assert (try reg.resolve_name("ext-ms-win-imm-l1-1-2.dll", "ImmGetContext")).is_ok()
+        assert (try reg.resolve_name("ext-ms-win-session-wtsapi32-l1-1-0.dll", "WTSFreeMemory")).is_ok()
+
+        // register_exports_at range validation
+        let reg2 = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut reg2, 0, 16)) is .Err(.NullBase)
+        assert (try register_exports_at(mut reg2, 0x1000, 0)) is .Err(.ZeroStride)
+        assert (try register_exports_at(mut reg2, std.u64.MAX - 8, 16)) is .Err(.AddressOverflow)
+        assert reg2.builtin_count() == 0
+
+        // Dispatch reading 5th stack arg from [rsp + 0x20 + 0 * 8] (unaligned +1 rsp)
+        let (buf, len) = alloc_scratch()?
+        let state = DbgImmState.new()?
+        let rsp = buf + 0x101
+        let pp = buf + 0x201
+        let cb = buf + 0x211
+        let _ = guest_wr_u64(rsp + 0x20, cb)
+        let wts_res = dispatch_dbghelp_imm(
+            mut state,
+            "WTSQuerySessionInformationW",
+            0,
+            WTS_CURRENT_SESSION.to_u64(),
+            WTS_USER_NAME.to_u64(),
+            pp,
+            rsp,
+        )
+        assert wts_res == .Some(1)
+        let p_user = guest_rd_u64(pp) ?? 0
+        assert get_w(p_user)? == "user"
+        assert guest_rd_u32(cb) == .Some(10u32)
+
+        // Dispatch CallNtPowerInformation 5th arg [rsp + 0x20]
+        let _ = guest_wr_u64(rsp + 0x20, 32)
+        let pwr_out = buf + 0x301
+        let .Some(pwr_id) = export_id_for_index(58) else { assert false; return }
+        let pwr_res = dispatch_dbghelp_imm_id(
+            mut state,
+            pwr_id,
+            POWER_INFO_SYSTEM_BATTERY_STATE.to_u64(),
+            0,
+            0,
+            pwr_out,
+            rsp,
+        )
+        assert pwr_res == .Some(0)
+        assert guest_rd_u8(pwr_out) == .Some(1u8)
+
+        // Unknown symbol returns .None
+        assert dispatch_dbghelp_imm(mut state, "NoSuchExport", 0, 0, 0, 0, rsp).is_none()
+
+        // MiniDumpWriteDump via dispatch
+        assert dispatch_dbghelp_imm(mut state, "MiniDumpWriteDump", 1, 2, 3, 0, rsp) == .Some(0)
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+
+        // Destroy unmaps GuestHeap and is idempotent
+        assert state.heap_stats().mapped_bytes > 0
+        assert !state.is_destroyed()
+        state.destroy()
+        assert state.is_destroyed()
+        assert state.heap_stats().mapped_bytes == 0
+        assert state.wts_alloc_count() == 0
+        assert state.power_alloc_count() == 0
+        assert state.session_count() == 0
+        assert state.imc_count() == 0
+        assert state.power_notify_count() == 0
+        state.destroy() // idempotent
+        assert power_get_active_scheme(mut state, 0, pp) == ERROR_INVALID_HANDLE
+
+        port_guest_mem.vm_free(buf, len)?
+    }
+}

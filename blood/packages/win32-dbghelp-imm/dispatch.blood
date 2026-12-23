@@ -1,0 +1,399 @@
+/// `DllRegistry` export registration and Win64 ABI dispatch across
+/// `dbghelp.dll` (34), `imm32.dll` (22), `powrprof.dll` (7), and
+/// `wtsapi32.dll` (7) — 70 unique exports total.
+///
+/// # Win64 `HostCall` stack-argument convention
+/// Arguments `0..4` arrive in `(rcx, rdx, r8, r9)`. Stack argument `k >= 0`
+/// (overall 0-based Win64 argument `4 + k`, starting at the 5th parameter) is
+/// read from `[rsp + 0x20 + k * 8]` (directly past the 32-byte Win64 shadow
+/// space, matching `x86_interp.InterpStop.HostCall`). All stack reads use
+/// unaligned-safe `port_guest_mem` helpers.
+namespace win32_dbghelp_imm
+
+pub const DBGHELP_EXPORT_COUNT: u64 = 34
+pub const IMM32_EXPORT_COUNT: u64 = 22
+pub const POWRPROF_EXPORT_COUNT: u64 = 7
+pub const WTSAPI32_EXPORT_COUNT: u64 = 7
+pub const TOTAL_EXPORT_COUNT: u64 = 70
+
+/// Exclusive upper bound of the default tagged dispatch token range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (TOTAL_EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Offset from `RSP` to the 5th Win64 argument (`k = 0`) at `HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20
+/// Offset from `RSP` to the 5th Win64 argument on raw callee entry (return VA at `[RSP]`).
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28
+
+/// Exact Win32 export names in canonical dispatch order (`0..TOTAL_EXPORT_COUNT`).
+pub const EXPORT_NAMES: [str; 70] = [
+    // dbghelp.dll (0..34)
+    "ImageNtHeader"
+    "ImageRvaToSection"
+    "ImageRvaToVa"
+    "ImageDirectoryEntryToData"
+    "ImageDirectoryEntryToDataEx"
+    "SymSetOptions"
+    "SymGetOptions"
+    "SymInitialize"
+    "SymInitializeW"
+    "SymCleanup"
+    "SymRefreshModuleList"
+    "SymLoadModule64"
+    "SymLoadModuleEx"
+    "SymLoadModuleExW"
+    "SymUnloadModule64"
+    "SymGetModuleBase64"
+    "SymGetModuleInfo64"
+    "SymGetModuleInfoW64"
+    "SymFromAddr"
+    "SymFromAddrW"
+    "SymGetSymFromAddr64"
+    "SymFromName"
+    "SymFromNameW"
+    "SymGetLineFromAddr64"
+    "SymGetLineFromAddrW64"
+    "SymSetSearchPath"
+    "SymSetSearchPathW"
+    "SymGetSearchPath"
+    "SymGetSearchPathW"
+    "UnDecorateSymbolName"
+    "UnDecorateSymbolNameW"
+    "StackWalk64"
+    "SymFunctionTableAccess64"
+    "MiniDumpWriteDump"
+    // imm32.dll (34..56)
+    "ImmGetContext"
+    "ImmReleaseContext"
+    "ImmCreateContext"
+    "ImmDestroyContext"
+    "ImmAssociateContext"
+    "ImmAssociateContextEx"
+    "ImmGetOpenStatus"
+    "ImmSetOpenStatus"
+    "ImmGetConversionStatus"
+    "ImmSetConversionStatus"
+    "ImmGetCompositionStringA"
+    "ImmGetCompositionStringW"
+    "ImmSetCompositionWindow"
+    "ImmGetCompositionWindow"
+    "ImmSetCandidateWindow"
+    "ImmNotifyIME"
+    "ImmGetDefaultIMEWnd"
+    "ImmDisableIME"
+    "ImmDisableTextFrameService"
+    "ImmIsIME"
+    "ImmGetDescriptionA"
+    "ImmGetDescriptionW"
+    // powrprof.dll (56..63)
+    "PowerDeterminePlatformRole"
+    "PowerDeterminePlatformRoleEx"
+    "CallNtPowerInformation"
+    "PowerGetActiveScheme"
+    "PowerRegisterSuspendResumeNotification"
+    "PowerUnregisterSuspendResumeNotification"
+    "PowerReadACValueIndex"
+    // wtsapi32.dll (63..70)
+    "WTSQuerySessionInformationA"
+    "WTSQuerySessionInformationW"
+    "WTSFreeMemory"
+    "WTSRegisterSessionNotification"
+    "WTSUnRegisterSessionNotification"
+    "WTSEnumerateSessionsA"
+    "WTSEnumerateSessionsW"
+]
+
+/// Errors returned by `register_exports_at` when a caller-supplied range is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Return the canonical DLL name owning dense export index `idx` (`0..TOTAL_EXPORT_COUNT`).
+pub fn dll_for_export_index(idx: u64) -> Option<str> {
+    if idx < 34 { return .Some(DBGHELP_DLL) }
+    if idx < 56 { return .Some(IMM32_DLL) }
+    if idx < 63 { return .Some(POWRPROF_DLL) }
+    if idx < 70 { return .Some(WTSAPI32_DLL) }
+    .None
+}
+
+/// Return the default tagged `FnPtr` token assigned to dense export index `idx`.
+pub fn export_id_for_index(idx: u64) -> Option<u64> {
+    if idx >= TOTAL_EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE)
+}
+
+/// Decode a default tagged `FnPtr` token back to its dense export index (`0..TOTAL_EXPORT_COUNT`).
+pub fn export_index_from_id(id: u64) -> Option<u64> {
+    if id < DISPATCH_BASE || id >= DISPATCH_END { return .None }
+    let offset = id - DISPATCH_BASE
+    if (offset % DISPATCH_STRIDE) != 0 { return .None }
+    .Some(offset / DISPATCH_STRIDE)
+}
+
+/// Look up the dense export index (`0..TOTAL_EXPORT_COUNT`) for an exact Win32 export name.
+pub fn export_index_by_name(name: str) -> Option<u64> {
+    for i in 0u64..TOTAL_EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Register all 70 exports across `dbghelp.dll`, `imm32.dll`, `powrprof.dll`,
+/// and `wtsapi32.dll` using `DISPATCH_BASE` and `DISPATCH_STRIDE` (`16`).
+/// Returns `TOTAL_EXPORT_COUNT` (`70`).
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    for i in 0u64..TOTAL_EXPORT_COUNT {
+        let .Some(dll) = dll_for_export_index(i) else { continue }
+        let name = EXPORT_NAMES[i].clone()
+        let target = DISPATCH_BASE + i * DISPATCH_STRIDE
+        reg.register_export(dll, .Name(move name), .FnPtr(target))
+    }
+    TOTAL_EXPORT_COUNT
+}
+
+/// Register all 70 exports at `base + i * stride` after validating the entire
+/// range atomically before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    if base == 0 { fail .NullBase }
+    if stride == 0 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(TOTAL_EXPORT_COUNT - 1, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    for i in 0u64..TOTAL_EXPORT_COUNT {
+        let .Some(dll) = dll_for_export_index(i) else { continue }
+        let name = EXPORT_NAMES[i].clone()
+        let target = base + i * stride
+        reg.register_export(dll, .Name(move name), .FnPtr(target))
+    }
+    TOTAL_EXPORT_COUNT
+}
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument reader
+// ---------------------------------------------------------------------------
+
+/// Win64 integer/pointer argument frame for one inbound call.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    /// Guest VA of stack argument `k = 0` (5th Win64 argument, index `4`).
+    pub stack_args_va: u64 = 0
+}
+
+/// Construct `Win64Args` for a `HostCall` frame (`5th arg = [rsp + 0x20 + k * 8]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0 { 0 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Construct `Win64Args` for a raw Win64 callee entry frame (`5th arg = [rsp + 0x28 + k * 8]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0 { 0 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index` (`0` if wrapping/null).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => a.rcx
+        1 => a.rdx
+        2 => a.r8
+        3 => a.r9
+        _ => {
+            if a.stack_args_va == 0 { return 0 }
+            let k = index - 4
+            let .Some(off) = checked_mul64(k, 8) else { return 0 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0 }
+            guest_rd_u64(va) ?? 0
+        }
+    }
+}
+
+/// Read the low 32 bits of Win64 argument `index`.
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+/// Read the low 32 bits of Win64 argument `index` as signed `i32`.
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+/// Read the low 16 bits of Win64 argument `index`.
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(index))
+}
+
+/// Read the low 8 bits of Win64 argument `index`.
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    low_u8(a.arg(index))
+}
+
+// ---------------------------------------------------------------------------
+// Dispatchers
+// ---------------------------------------------------------------------------
+
+/// Dispatch an export by dense index (`0..TOTAL_EXPORT_COUNT`) using `args`.
+pub fn dispatch_dbghelp_imm_index(
+    mut state: DbgImmState,
+    idx: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    let ret: u64 = match idx {
+        // dbghelp.dll
+        0 => image_nt_header(args.arg(0))
+        1 => image_rva_to_section(args.arg(0), args.arg(1), args.u32(2))
+        2 => image_rva_to_va(args.arg(0), args.arg(1), args.u32(2), args.arg(3))
+        3 => image_directory_entry_to_data(args.arg(0), args.u8(1), args.u16(2), args.arg(3))
+        4 => image_directory_entry_to_data_ex(args.arg(0), args.u8(1), args.u16(2), args.arg(3), args.arg(4))
+        5 => sym_set_options(mut state, args.u32(0)).to_u64()
+        6 => sym_get_options(state).to_u64()
+        7 => i32_to_rax(sym_initialize(mut state, args.arg(0), args.arg(1), args.i32(2)))
+        8 => i32_to_rax(sym_initialize_w(mut state, args.arg(0), args.arg(1), args.i32(2)))
+        9 => i32_to_rax(sym_cleanup(mut state, args.arg(0)))
+        10 => i32_to_rax(sym_refresh_module_list(mut state, args.arg(0)))
+        11 => sym_load_module_64(
+            mut state, args.arg(0), args.arg(1), args.arg(2), args.arg(3), args.arg(4), args.u32(5),
+        )
+        12 => sym_load_module_ex(
+            mut state, args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+            args.arg(4), args.u32(5), args.arg(6), args.u32(7),
+        )
+        13 => sym_load_module_ex_w(
+            mut state, args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+            args.arg(4), args.u32(5), args.arg(6), args.u32(7),
+        )
+        14 => i32_to_rax(sym_unload_module_64(mut state, args.arg(0), args.arg(1)))
+        15 => sym_get_module_base_64(state, args.arg(0), args.arg(1))
+        16 => i32_to_rax(sym_get_module_info_64(state, args.arg(0), args.arg(1), args.arg(2)))
+        17 => i32_to_rax(sym_get_module_info_w64(state, args.arg(0), args.arg(1), args.arg(2)))
+        18 => i32_to_rax(sym_from_addr(mut state, args.arg(0), args.arg(1), args.arg(2), args.arg(3)))
+        19 => i32_to_rax(sym_from_addr_w(mut state, args.arg(0), args.arg(1), args.arg(2), args.arg(3)))
+        20 => i32_to_rax(sym_get_sym_from_addr_64(mut state, args.arg(0), args.arg(1), args.arg(2), args.arg(3)))
+        21 => i32_to_rax(sym_from_name(mut state, args.arg(0), args.arg(1), args.arg(2)))
+        22 => i32_to_rax(sym_from_name_w(mut state, args.arg(0), args.arg(1), args.arg(2)))
+        23 => i32_to_rax(sym_get_line_from_addr_64(state, args.arg(0), args.arg(1), args.arg(2), args.arg(3)))
+        24 => i32_to_rax(sym_get_line_from_addr_w64(state, args.arg(0), args.arg(1), args.arg(2), args.arg(3)))
+        25 => i32_to_rax(sym_set_search_path(mut state, args.arg(0), args.arg(1)))
+        26 => i32_to_rax(sym_set_search_path_w(mut state, args.arg(0), args.arg(1)))
+        27 => i32_to_rax(sym_get_search_path(state, args.arg(0), args.arg(1), args.u32(2)))
+        28 => i32_to_rax(sym_get_search_path_w(state, args.arg(0), args.arg(1), args.u32(2)))
+        29 => undecorate_symbol_name(args.arg(0), args.arg(1), args.u32(2), args.u32(3)).to_u64()
+        30 => undecorate_symbol_name_w(args.arg(0), args.arg(1), args.u32(2), args.u32(3)).to_u64()
+        31 => i32_to_rax(stack_walk_64(
+            state, args.u32(0), args.arg(1), args.arg(2), args.arg(3),
+            args.arg(4), args.arg(5), args.arg(6), args.arg(7), args.arg(8),
+        ))
+        32 => sym_function_table_access_64(state, args.arg(0), args.arg(1))
+        33 => i32_to_rax(mini_dump_write_dump(
+            args.arg(0), args.u32(1), args.arg(2), args.u32(3),
+            args.arg(4), args.arg(5), args.arg(6),
+        ))
+        // imm32.dll
+        34 => imm_get_context(mut state, args.arg(0))
+        35 => i32_to_rax(imm_release_context(state, args.arg(0), args.arg(1)))
+        36 => imm_create_context(mut state)
+        37 => i32_to_rax(imm_destroy_context(mut state, args.arg(0)))
+        38 => imm_associate_context(mut state, args.arg(0), args.arg(1))
+        39 => i32_to_rax(imm_associate_context_ex(mut state, args.arg(0), args.arg(1), args.u32(2)))
+        40 => i32_to_rax(imm_get_open_status(mut state, args.arg(0)))
+        41 => i32_to_rax(imm_set_open_status(mut state, args.arg(0), args.i32(1)))
+        42 => i32_to_rax(imm_get_conversion_status(mut state, args.arg(0), args.arg(1), args.arg(2)))
+        43 => i32_to_rax(imm_set_conversion_status(mut state, args.arg(0), args.u32(1), args.u32(2)))
+        44 => i32_to_rax(imm_get_composition_string_a(mut state, args.arg(0), args.u32(1), args.arg(2), args.u32(3)))
+        45 => i32_to_rax(imm_get_composition_string_w(mut state, args.arg(0), args.u32(1), args.arg(2), args.u32(3)))
+        46 => i32_to_rax(imm_set_composition_window(mut state, args.arg(0), args.arg(1)))
+        47 => i32_to_rax(imm_get_composition_window(mut state, args.arg(0), args.arg(1)))
+        48 => i32_to_rax(imm_set_candidate_window(mut state, args.arg(0), args.arg(1)))
+        49 => i32_to_rax(imm_notify_ime(mut state, args.arg(0), args.u32(1), args.u32(2), args.u32(3)))
+        50 => imm_get_default_ime_wnd(args.arg(0))
+        51 => i32_to_rax(imm_disable_ime(mut state, args.u32(0)))
+        52 => i32_to_rax(imm_disable_text_frame_service(mut state, args.u32(0)))
+        53 => i32_to_rax(imm_is_ime(args.arg(0)))
+        54 => imm_get_description_a(args.arg(0), args.arg(1), args.u32(2)).to_u64()
+        55 => imm_get_description_w(args.arg(0), args.arg(1), args.u32(2)).to_u64()
+        // powrprof.dll
+        56 => power_determine_platform_role(state).to_u64()
+        57 => power_determine_platform_role_ex(state, args.u32(0)).to_u64()
+        58 => i32_to_rax(call_nt_power_information(
+            state, args.u32(0), args.arg(1), args.u32(2), args.arg(3), args.u32(4),
+        ))
+        59 => power_get_active_scheme(mut state, args.arg(0), args.arg(1)).to_u64()
+        60 => power_register_suspend_resume_notification(mut state, args.u32(0), args.arg(1), args.arg(2)).to_u64()
+        61 => power_unregister_suspend_resume_notification(mut state, args.arg(0)).to_u64()
+        62 => power_read_ac_value_index(args.arg(0), args.arg(1), args.arg(2), args.arg(3), args.arg(4)).to_u64()
+        // wtsapi32.dll
+        63 => i32_to_rax(wts_query_session_information_a(
+            mut state, args.arg(0), args.u32(1), args.u32(2), args.arg(3), args.arg(4),
+        ))
+        64 => i32_to_rax(wts_query_session_information_w(
+            mut state, args.arg(0), args.u32(1), args.u32(2), args.arg(3), args.arg(4),
+        ))
+        65 => {
+            wts_free_memory(mut state, args.arg(0))
+            0
+        }
+        66 => i32_to_rax(wts_register_session_notification(mut state, args.arg(0), args.u32(1)))
+        67 => i32_to_rax(wts_unregister_session_notification(mut state, args.arg(0)))
+        68 => i32_to_rax(wts_enumerate_sessions_a(
+            mut state, args.arg(0), args.u32(1), args.u32(2), args.arg(3), args.arg(4),
+        ))
+        69 => i32_to_rax(wts_enumerate_sessions_w(
+            mut state, args.arg(0), args.u32(1), args.u32(2), args.arg(3), args.arg(4),
+        ))
+        _ => return .None
+    }
+    .Some(ret)
+}
+
+/// Dispatch an export by exact Win32 `name` using a pre-built `Win64Args`.
+pub fn dispatch_dbghelp_imm_args(
+    mut state: DbgImmState,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    let .Some(idx) = export_index_by_name(name) else { return .None }
+    dispatch_dbghelp_imm_index(mut state, idx, args)
+}
+
+/// Dispatch an export by exact Win32 `name` using the `HostCall` convention
+/// (`rcx, rdx, r8, r9`, 5th+ stack argument `k` at `[rsp + 0x20 + k * 8]`).
+pub fn dispatch_dbghelp_imm(
+    mut state: DbgImmState,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    let args = Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    dispatch_dbghelp_imm_args(mut state, name, args)
+}
+
+/// Dispatch an export by its default `register_exports` `FnPtr` token using
+/// the `HostCall` convention (`[rsp + 0x20 + k * 8]`).
+pub fn dispatch_dbghelp_imm_id(
+    mut state: DbgImmState,
+    id: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    let .Some(idx) = export_index_from_id(id) else { return .None }
+    let args = Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    dispatch_dbghelp_imm_index(mut state, idx, args)
+}

@@ -1,0 +1,492 @@
+/// Clean-room MIT/Apache-2.0 `powrprof.dll` and `wtsapi32.dll` implementation
+/// (Microsoft Learn Win64 ABI).
+///
+/// Strictly game-agnostic and privacy-safe: never reads or exposes the host
+/// username, hostname, or local user profile (`WTSUserName` = `"user"`,
+/// `WTSDomainName` = `"WORKGROUP"`, `WTSClientName` = `"CONSOLE"`,
+/// `WTSWinStationName` = `"Console"`).
+///
+/// Note on `PROCESSOR_POWER_INFORMATION`: per Microsoft Learn (`powrprof.h`),
+/// the structure contains six 32-bit `ULONG` fields (`Number`, `MaxMhz`,
+/// `CurrentMhz`, `MhzLimit`, `MaxIdleState`, `CurrentIdleState`) = **24 bytes**
+/// per logical CPU on both Win32 and Win64 (not 32 bytes).
+namespace win32_dbghelp_imm
+
+// ---------------------------------------------------------------------------
+// `powrprof.dll` constants
+// ---------------------------------------------------------------------------
+
+pub const PLATFORM_ROLE_UNSPECIFIED: u32 = 0
+pub const PLATFORM_ROLE_DESKTOP: u32 = 1
+pub const PLATFORM_ROLE_MOBILE: u32 = 2
+pub const PLATFORM_ROLE_WORKSTATION: u32 = 3
+pub const PLATFORM_ROLE_ENTERPRISE_SERVER: u32 = 4
+pub const PLATFORM_ROLE_SOHO_SERVER: u32 = 5
+pub const PLATFORM_ROLE_APPLIANCE_PC: u32 = 6
+pub const PLATFORM_ROLE_PERFORMANCE_SERVER: u32 = 7
+pub const PLATFORM_ROLE_SLATE: u32 = 8
+
+pub const POWER_PLATFORM_ROLE_V1: u32 = 1
+pub const POWER_PLATFORM_ROLE_V2: u32 = 2
+
+pub const POWER_INFO_SYSTEM_POWER_CAPABILITIES: u32 = 4
+pub const POWER_INFO_SYSTEM_BATTERY_STATE: u32 = 5
+pub const POWER_INFO_PROCESSOR_INFORMATION: u32 = 11
+
+/// Exact Windows ABI byte size of `PROCESSOR_POWER_INFORMATION` (6 x `ULONG`).
+pub const PROCESSOR_POWER_INFORMATION_SIZE: u64 = 24
+/// Exact Windows ABI byte size of `SYSTEM_BATTERY_STATE`.
+pub const SYSTEM_BATTERY_STATE_SIZE: u64 = 32
+/// Exact Windows ABI byte size of `SYSTEM_POWER_CAPABILITIES`.
+pub const SYSTEM_POWER_CAPABILITIES_SIZE: u64 = 76
+
+pub const DEVICE_NOTIFY_WINDOW_HANDLE: u32 = 0
+pub const DEVICE_NOTIFY_CALLBACK: u32 = 2
+
+/// `GUID_MIN_POWER_SAVINGS` (High Performance):
+/// `{8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c}`.
+pub fn guid_min_power_savings() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x8C5E_7FDAu32
+        data2: 0xE8BFu16
+        data3: 0x4A96u16
+        data4: [0x9Au8, 0x85u8, 0xA6u8, 0xE2u8, 0x3Au8, 0x8Cu8, 0x63u8, 0x5Cu8]
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct PowerNotifyReg {
+    flags: u32
+    recipient: u64
+}
+
+// ---------------------------------------------------------------------------
+// `powrprof.dll` APIs
+// ---------------------------------------------------------------------------
+
+priv fn clamp_role_v1(role: u32) -> u32 {
+    if role == PLATFORM_ROLE_SLATE {
+        return PLATFORM_ROLE_MOBILE
+    }
+    if role > PLATFORM_ROLE_PERFORMANCE_SERVER {
+        return PLATFORM_ROLE_UNSPECIFIED
+    }
+    role
+}
+
+/// `PowerDeterminePlatformRole()`.
+pub fn power_determine_platform_role(state: DbgImmState) -> u32 {
+    clamp_role_v1(state.platform_role)
+}
+
+/// `PowerDeterminePlatformRoleEx(Version)`.
+pub fn power_determine_platform_role_ex(
+    state: DbgImmState,
+    version: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if version == POWER_PLATFORM_ROLE_V1 {
+        return clamp_role_v1(state.platform_role)
+    }
+    if version == POWER_PLATFORM_ROLE_V2 {
+        return if state.platform_role <= PLATFORM_ROLE_SLATE {
+            state.platform_role
+        } else {
+            PLATFORM_ROLE_UNSPECIFIED
+        }
+    }
+    set_last_error(ERROR_INVALID_PARAMETER)
+    PLATFORM_ROLE_UNSPECIFIED
+}
+
+/// `CallNtPowerInformation(InformationLevel, InputBuffer, InputBufferLength,
+/// OutputBuffer, OutputBufferLength)`.
+pub fn call_nt_power_information(
+    state: DbgImmState,
+    level: u32,
+    _input_buf: u64,
+    _input_len: u32,
+    output_buf: u64,
+    output_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if level == POWER_INFO_PROCESSOR_INFORMATION {
+        let count = state.logical_cpus.to_u64()
+        let required = count * PROCESSOR_POWER_INFORMATION_SIZE
+        if output_len.to_u64() < required {
+            return STATUS_BUFFER_TOO_SMALL
+        }
+        if output_buf == 0 || !is_valid_guest_span(output_buf, required) {
+            return STATUS_INVALID_PARAMETER
+        }
+        let rec: [u8; 24] = [0u8; 24]
+        std.bytes.store_u32_le_slice(mut rec, 4, state.cpu_mhz)   // MaxMhz
+        std.bytes.store_u32_le_slice(mut rec, 8, state.cpu_mhz)   // CurrentMhz
+        std.bytes.store_u32_le_slice(mut rec, 12, state.cpu_mhz)  // MhzLimit
+        std.bytes.store_u32_le_slice(mut rec, 16, 1u32)           // MaxIdleState
+        std.bytes.store_u32_le_slice(mut rec, 20, 0u32)           // CurrentIdleState
+        for i in 0u64..count {
+            std.bytes.store_u32_le_slice(mut rec, 0, i.to_u32())  // Number
+            let dst = output_buf + i * PROCESSOR_POWER_INFORMATION_SIZE
+            if !guest_write_bytes(dst, rec) {
+                return STATUS_INVALID_PARAMETER
+            }
+        }
+        return STATUS_SUCCESS
+    }
+    if level == POWER_INFO_SYSTEM_BATTERY_STATE {
+        if output_len.to_u64() < SYSTEM_BATTERY_STATE_SIZE {
+            return STATUS_BUFFER_TOO_SMALL
+        }
+        if output_buf == 0 || !is_valid_guest_span(output_buf, SYSTEM_BATTERY_STATE_SIZE) {
+            return STATUS_INVALID_PARAMETER
+        }
+        let buf: [u8; 32] = [0u8; 32]
+        buf[0] = 1u8 // AcOnLine
+        if !guest_write_bytes(output_buf, buf) {
+            return STATUS_INVALID_PARAMETER
+        }
+        return STATUS_SUCCESS
+    }
+    if level == POWER_INFO_SYSTEM_POWER_CAPABILITIES {
+        if output_len.to_u64() < SYSTEM_POWER_CAPABILITIES_SIZE {
+            return STATUS_BUFFER_TOO_SMALL
+        }
+        if output_buf == 0 || !is_valid_guest_span(output_buf, SYSTEM_POWER_CAPABILITIES_SIZE) {
+            return STATUS_INVALID_PARAMETER
+        }
+        let buf: [u8; 76] = [0u8; 76]
+        buf[0x00] = 1u8 // PowerButtonPresent
+        if state.platform_role == PLATFORM_ROLE_MOBILE {
+            buf[0x02] = 1u8 // LidPresent
+        }
+        buf[0x07] = 1u8    // SystemS5
+        buf[0x0F] = 100u8  // ProcessorMinThrottle
+        buf[0x10] = 100u8  // ProcessorMaxThrottle
+        if !guest_write_bytes(output_buf, buf) {
+            return STATUS_INVALID_PARAMETER
+        }
+        return STATUS_SUCCESS
+    }
+    STATUS_NOT_IMPLEMENTED
+}
+
+/// `PowerGetActiveScheme(UserRootPowerKey, ActivePolicyGuid)`: allocates
+/// `GUID_MIN_POWER_SAVINGS` in `state.heap` and writes its VA to
+/// `active_policy_guid_out`.
+pub fn power_get_active_scheme(
+    mut state: DbgImmState,
+    _user_root_power_key: u64,
+    active_policy_guid_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if active_policy_guid_out == 0 || !is_valid_guest_span(active_policy_guid_out, 8) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let raw_guid = guid_min_power_savings().to_le_bytes()
+    let ptr = match alloc_guest_bytes(mut state, raw_guid) {
+        .Ok(p) => p
+        .Err(err) => return err
+    }
+    let _ = state.power_allocs.insert(ptr)
+    let _ = guest_wr_u64(active_policy_guid_out, ptr)
+    ERROR_SUCCESS
+}
+
+/// `PowerRegisterSuspendResumeNotification(Flags, Recipient, RegistrationHandle)`.
+pub fn power_register_suspend_resume_notification(
+    mut state: DbgImmState,
+    flags: u32,
+    recipient: u64,
+    registration_handle_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return ERROR_INVALID_HANDLE
+    }
+    if (flags != DEVICE_NOTIFY_WINDOW_HANDLE && flags != DEVICE_NOTIFY_CALLBACK)
+        || recipient == 0
+        || registration_handle_out == 0
+        || !is_valid_guest_span(registration_handle_out, 8)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let raw = match (try state.power_notifies.insert(.Other, PowerNotifyReg { flags, recipient })) {
+        .Ok(h) => h
+        .Err(e) => return e.win32_code()
+    }
+    let tagged = tag_handle(POWER_NOTIFY_HANDLE_TAG, raw)
+    let _ = guest_wr_u64(registration_handle_out, tagged)
+    ERROR_SUCCESS
+}
+
+/// `PowerUnregisterSuspendResumeNotification(RegistrationHandle)`.
+pub fn power_unregister_suspend_resume_notification(
+    mut state: DbgImmState,
+    registration_handle: u64,
+) -> u32 {
+    let .Some(raw) = untag_handle(registration_handle, POWER_NOTIFY_HANDLE_TAG) else {
+        return ERROR_INVALID_HANDLE
+    }
+    match (try state.power_notifies.close(raw)) {
+        .Ok(_) => ERROR_SUCCESS
+        .Err(e) => e.win32_code()
+    }
+}
+
+/// `PowerReadACValueIndex(...)`: honest `ERROR_FILE_NOT_FOUND`.
+pub fn power_read_ac_value_index(
+    _root_power_key: u64,
+    _scheme_guid: u64,
+    _subgroup_guid: u64,
+    _setting_guid: u64,
+    _ac_value_index_out: u64,
+) -> u32 {
+    ERROR_FILE_NOT_FOUND
+}
+
+// ---------------------------------------------------------------------------
+// `wtsapi32.dll` constants & APIs
+// ---------------------------------------------------------------------------
+
+pub const WTS_CURRENT_SERVER_HANDLE: u64 = 0
+pub const WTS_CURRENT_SESSION: u32 = 0xFFFF_FFFF
+pub const WTS_DEFAULT_SESSION_ID: u32 = 1
+
+pub const WTS_ACTIVE: u32 = 0
+
+pub const WTS_SESSION_ID: u32 = 4
+pub const WTS_USER_NAME: u32 = 5
+pub const WTS_WIN_STATION_NAME: u32 = 6
+pub const WTS_DOMAIN_NAME: u32 = 7
+pub const WTS_CONNECT_STATE: u32 = 8
+pub const WTS_CLIENT_NAME: u32 = 10
+pub const WTS_IS_REMOTE_SESSION: u32 = 29
+
+pub const NOTIFY_FOR_THIS_SESSION: u32 = 0
+pub const NOTIFY_FOR_ALL_SESSIONS: u32 = 1
+
+/// Exact Win64 byte size of `WTS_SESSION_INFOA` and `WTS_SESSION_INFOW`.
+pub const WTS_SESSION_INFO_SIZE: u64 = 24
+
+pub const WTS_USER_NAME_VALUE: str = "user"
+pub const WTS_DOMAIN_NAME_VALUE: str = "WORKGROUP"
+pub const WTS_CLIENT_NAME_VALUE: str = "CONSOLE"
+pub const WTS_WIN_STATION_NAME_VALUE: str = "Console"
+
+priv fn encode_wts_string(text: str, wide: bool) -> Vec<u8> {
+    if wide {
+        return win32_rt_base.utf8_to_utf16le_z(text)
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1)
+    out.push_str(text)
+    out.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn encode_u32_le_vec(v: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4)
+    out.push_u32_le(v)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn wts_query_session_info_impl(
+    mut state: DbgImmState,
+    server: u64,
+    session_id: u32,
+    info_class: u32,
+    pp_buffer: u64,
+    p_bytes_returned: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if server != WTS_CURRENT_SERVER_HANDLE {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if pp_buffer == 0
+        || p_bytes_returned == 0
+        || !is_valid_guest_span(pp_buffer, 8)
+        || !is_valid_guest_span(p_bytes_returned, 4)
+    {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let _ = guest_wr_u64(pp_buffer, 0)
+    let _ = guest_wr_u32(p_bytes_returned, 0u32)
+    if session_id != WTS_CURRENT_SESSION && session_id != WTS_DEFAULT_SESSION_ID {
+        set_last_error(ERROR_CTX_WINSTATION_NOT_FOUND)
+        return WIN32_FALSE
+    }
+    let payload: Vec<u8> = match info_class {
+        WTS_USER_NAME => encode_wts_string(WTS_USER_NAME_VALUE, wide)
+        WTS_DOMAIN_NAME => encode_wts_string(WTS_DOMAIN_NAME_VALUE, wide)
+        WTS_CLIENT_NAME => encode_wts_string(WTS_CLIENT_NAME_VALUE, wide)
+        WTS_WIN_STATION_NAME => encode_wts_string(WTS_WIN_STATION_NAME_VALUE, wide)
+        WTS_SESSION_ID => encode_u32_le_vec(WTS_DEFAULT_SESSION_ID)
+        WTS_CONNECT_STATE => encode_u32_le_vec(WTS_ACTIVE)
+        WTS_IS_REMOTE_SESSION => [0u8]
+        _ => {
+            set_last_error(ERROR_NOT_SUPPORTED)
+            return WIN32_FALSE
+        }
+    }
+    let len = payload.len()
+    let ptr = match alloc_guest_bytes(mut state, payload.view_of()) {
+        .Ok(p) => p
+        .Err(err) => {
+            set_last_error(err)
+            return WIN32_FALSE
+        }
+    }
+    let _ = state.wts_allocs.insert(ptr)
+    let _ = guest_wr_u64(pp_buffer, ptr)
+    let _ = guest_wr_u32(p_bytes_returned, low_u32(len))
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+/// `WTSQuerySessionInformationA(hServer, SessionId, WTSInfoClass, ppBuffer, pBytesReturned)`.
+pub fn wts_query_session_information_a(
+    mut state: DbgImmState,
+    server: u64,
+    session_id: u32,
+    info_class: u32,
+    pp_buffer: u64,
+    p_bytes_returned: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    wts_query_session_info_impl(mut state, server, session_id, info_class, pp_buffer, p_bytes_returned, false)
+}
+
+/// `WTSQuerySessionInformationW(hServer, SessionId, WTSInfoClass, ppBuffer, pBytesReturned)`.
+pub fn wts_query_session_information_w(
+    mut state: DbgImmState,
+    server: u64,
+    session_id: u32,
+    info_class: u32,
+    pp_buffer: u64,
+    p_bytes_returned: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    wts_query_session_info_impl(mut state, server, session_id, info_class, pp_buffer, p_bytes_returned, true)
+}
+
+/// `WTSFreeMemory(pMemory)`: frees a buffer allocated by `wtsapi32.dll`.
+/// Null, foreign, or already-freed pointers are safely ignored.
+pub fn wts_free_memory(
+    mut state: DbgImmState,
+    memory_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || memory_va == 0 {
+        return
+    }
+    if state.wts_allocs.remove(memory_va) {
+        let _ = (try state.heap.free(memory_va)).is_ok()
+    }
+}
+
+/// `WTSRegisterSessionNotification(hWnd, dwFlags)`.
+pub fn wts_register_session_notification(
+    mut state: DbgImmState,
+    hwnd: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if hwnd == 0 || (flags != NOTIFY_FOR_THIS_SESSION && flags != NOTIFY_FOR_ALL_SESSIONS) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    state.wts_notify_hwnds.insert(hwnd, flags)
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+/// `WTSUnRegisterSessionNotification(hWnd)`.
+pub fn wts_unregister_session_notification(
+    mut state: DbgImmState,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if hwnd == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if state.wts_notify_hwnds.remove(hwnd).is_some() {
+        set_last_error(ERROR_SUCCESS)
+        WIN32_TRUE
+    } else {
+        set_last_error(ERROR_NOT_FOUND)
+        WIN32_FALSE
+    }
+}
+
+priv fn wts_enumerate_sessions_impl(
+    mut state: DbgImmState,
+    server: u64,
+    reserved: u32,
+    version: u32,
+    pp_session_info: u64,
+    p_count: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if server != WTS_CURRENT_SERVER_HANDLE {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if reserved != 0u32
+        || version != 1u32
+        || pp_session_info == 0
+        || p_count == 0
+        || !is_valid_guest_span(pp_session_info, 8)
+        || !is_valid_guest_span(p_count, 4)
+    {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let _ = guest_wr_u64(pp_session_info, 0)
+    let _ = guest_wr_u32(p_count, 0u32)
+    let name_bytes = encode_wts_string(WTS_WIN_STATION_NAME_VALUE, wide)
+    let total = WTS_SESSION_INFO_SIZE + name_bytes.len()
+    let alloc_va = match (try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, total)) {
+        .Ok(p) => p
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            return WIN32_FALSE
+        }
+    }
+    let name_va = alloc_va + WTS_SESSION_INFO_SIZE
+    let ok = guest_wr_u32(alloc_va + 0x00, WTS_DEFAULT_SESSION_ID)
+        && guest_wr_u64(alloc_va + 0x08, name_va)
+        && guest_wr_u32(alloc_va + 0x10, WTS_ACTIVE)
+        && guest_write_bytes(name_va, name_bytes.view_of())
+    if !ok {
+        let _ = (try state.heap.free(alloc_va)).is_ok()
+        set_last_error(ERROR_INVALID_ADDRESS)
+        return WIN32_FALSE
+    }
+    let _ = state.wts_allocs.insert(alloc_va)
+    let _ = guest_wr_u64(pp_session_info, alloc_va)
+    let _ = guest_wr_u32(p_count, 1u32)
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+/// `WTSEnumerateSessionsA(hServer, Reserved, Version, ppSessionInfo, pCount)`.
+pub fn wts_enumerate_sessions_a(
+    mut state: DbgImmState,
+    server: u64,
+    reserved: u32,
+    version: u32,
+    pp_session_info: u64,
+    p_count: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    wts_enumerate_sessions_impl(mut state, server, reserved, version, pp_session_info, p_count, false)
+}
+
+/// `WTSEnumerateSessionsW(hServer, Reserved, Version, ppSessionInfo, pCount)`.
+pub fn wts_enumerate_sessions_w(
+    mut state: DbgImmState,
+    server: u64,
+    reserved: u32,
+    version: u32,
+    pp_session_info: u64,
+    p_count: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    wts_enumerate_sessions_impl(mut state, server, reserved, version, pp_session_info, p_count, true)
+}

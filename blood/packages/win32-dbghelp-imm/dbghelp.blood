@@ -1,0 +1,2410 @@
+/// Clean-room MIT/Apache-2.0 `dbghelp.dll` implementation (Microsoft Learn
+/// Win64 ABI):
+/// - PE32+ in-memory header helpers (`ImageNtHeader`, `ImageRvaToSection`,
+///   `ImageRvaToVa`, `ImageDirectoryEntryToData`, `ImageDirectoryEntryToDataEx`).
+/// - Per-process symbol sessions, module loading/querying, export-table &
+///   `DbgModuleHook` resolution (`Sym*`), and basic MSVC `?name@scope@@...`
+///   name undecoration (`UnDecorateSymbolName{,W}`).
+/// - `StackWalk64` (`IMAGE_FILE_MACHINE_AMD64`) reusing `x86_eh` `.pdata`
+///   virtual unwind with a leaf `[rsp]` fallback, `SymFunctionTableAccess64`,
+///   and honest `MiniDumpWriteDump` (`FALSE` + `ERROR_NOT_SUPPORTED`).
+///
+/// Note on Windows export names: per `dbghelp.h` and Microsoft Learn, the wide
+/// 64-bit module and line functions are `SymGetModuleInfoW64` and
+/// `SymGetLineFromAddrW64` (not `*64W`).
+namespace win32_dbghelp_imm
+
+// ---------------------------------------------------------------------------
+// PE32+ header constants (complementing `pe_image.consts`)
+// ---------------------------------------------------------------------------
+
+pub const IMAGE_DOS_SIGNATURE: u16 = 0x5A4D
+pub const IMAGE_DOS_HEADER_SIZE: u64 = 0x40
+pub const IMAGE_NT_SIGNATURE: u32 = 0x0000_4550
+pub const IMAGE_FILE_HEADER_SIZE: u64 = 20
+pub const IMAGE_OPTIONAL_HDR64_MIN_SIZE: u64 = 112
+pub const IMAGE_NUMBEROF_DIRECTORY_ENTRIES: u64 = 16
+/// Upper bound on `e_lfanew` (256 MiB) preventing wrap/runaway probing.
+priv const MAX_E_LFANEW: u64 = 0x1000_0000
+priv const MAX_EXPORT_COUNT: u32 = 65_536
+priv const MAX_PDATA_ENTRIES: u64 = 1_000_000
+priv const IMAGE_EXPORT_DIRECTORY_SIZE: u64 = 40
+
+// ---------------------------------------------------------------------------
+// DbgHelp option, module-load, symbol, line, undecorate, and stack constants
+// ---------------------------------------------------------------------------
+
+pub const SYMOPT_CASE_INSENSITIVE: u32 = 0x0000_0001
+pub const SYMOPT_UNDNAME: u32 = 0x0000_0002
+pub const SYMOPT_DEFERRED_LOADS: u32 = 0x0000_0004
+pub const SYMOPT_NO_CPP: u32 = 0x0000_0008
+pub const SYMOPT_LOAD_LINES: u32 = 0x0000_0010
+pub const SYMOPT_OMAP_FIND_NEAREST: u32 = 0x0000_0020
+pub const SYMOPT_LOAD_ANYTHING: u32 = 0x0000_0040
+pub const SYMOPT_FAIL_CRITICAL_ERRORS: u32 = 0x0000_0200
+pub const SYMOPT_EXACT_SYMBOLS: u32 = 0x0000_0400
+pub const SYMOPT_IGNORE_NT_SYMPATH: u32 = 0x0000_1000
+pub const SYMOPT_PUBLICS_ONLY: u32 = 0x0000_4000
+pub const SYMOPT_NO_PUBLICS: u32 = 0x0000_8000
+pub const SYMOPT_AUTO_PUBLICS: u32 = 0x0001_0000
+pub const SYMOPT_NO_IMAGE_SEARCH: u32 = 0x0002_0000
+pub const SYMOPT_DEBUG: u32 = 0x8000_0000
+pub const DEFAULT_SYM_OPTIONS: u32 = SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS
+
+pub const SLMFLAG_VIRTUAL: u32 = 0x1
+pub const SLMFLAG_ALT_INDEX: u32 = 0x2
+pub const SLMFLAG_NO_SYMBOLS: u32 = 0x4
+
+pub const MAX_SYM_NAME: u32 = 2000
+
+pub const SYM_TYPE_NONE: u32 = 0
+pub const SYM_TYPE_COFF: u32 = 1
+pub const SYM_TYPE_CV: u32 = 2
+pub const SYM_TYPE_PDB: u32 = 3
+pub const SYM_TYPE_EXPORT: u32 = 4
+pub const SYM_TYPE_DEFERRED: u32 = 5
+pub const SYM_TYPE_SYM: u32 = 6
+pub const SYM_TYPE_DIA: u32 = 7
+pub const SYM_TYPE_VIRTUAL: u32 = 8
+
+pub const SYMFLAG_EXPORT: u32 = 0x0000_0200
+pub const SYMFLAG_FUNCTION: u32 = 0x0000_0800
+pub const SYMTAG_FUNCTION: u32 = 5
+
+/// Exact Win64 byte size of `SYMBOL_INFO` and `SYMBOL_INFOW` (`Name` at `+0x54`).
+pub const SYMBOL_INFO_SIZE: u32 = 88
+pub const SYMBOL_INFO_NAME_OFFSET: u64 = 0x54
+
+/// Exact Win64 byte size of `IMAGEHLP_SYMBOL64` (`Name` at `+0x1C`).
+pub const IMAGEHLP_SYMBOL64_SIZE: u32 = 32
+pub const IMAGEHLP_SYMBOL64_NAME_OFFSET: u64 = 0x1C
+
+/// Exact Win64 `IMAGEHLP_MODULE64` versioned sizes (`dbghelp.h`, 8-byte packing).
+pub const IMAGEHLP_MODULE64_V1_SIZE: u32 = 584
+pub const IMAGEHLP_MODULE64_V2_SIZE: u32 = 1664
+pub const IMAGEHLP_MODULE64_V3_SIZE: u32 = 1672
+pub const IMAGEHLP_MODULE64_V4_SIZE: u32 = 1680
+pub const IMAGEHLP_MODULE64_SIZE: u32 = IMAGEHLP_MODULE64_V4_SIZE
+
+/// Exact Win64 `IMAGEHLP_MODULEW64` versioned sizes (`dbghelp.h`, 8-byte packing).
+pub const IMAGEHLP_MODULEW64_V1_SIZE: u32 = 1128
+pub const IMAGEHLP_MODULEW64_V2_SIZE: u32 = 3248
+pub const IMAGEHLP_MODULEW64_V3_SIZE: u32 = 3256
+pub const IMAGEHLP_MODULEW64_V4_SIZE: u32 = 3264
+pub const IMAGEHLP_MODULEW64_SIZE: u32 = IMAGEHLP_MODULEW64_V4_SIZE
+
+/// Exact Win64 byte size of `IMAGEHLP_LINE64` and `IMAGEHLP_LINEW64`.
+pub const IMAGEHLP_LINE64_SIZE: u32 = 40
+
+pub const UNDNAME_COMPLETE: u32 = 0x0000
+pub const UNDNAME_NO_LEADING_UNDERSCORES: u32 = 0x0001
+pub const UNDNAME_NO_MS_KEYWORDS: u32 = 0x0002
+pub const UNDNAME_NO_FUNCTION_RETURNS: u32 = 0x0004
+pub const UNDNAME_NO_ACCESS_SPECIFIERS: u32 = 0x0080
+pub const UNDNAME_NO_MEMBER_TYPE: u32 = 0x0200
+pub const UNDNAME_NAME_ONLY: u32 = 0x1000
+pub const UNDNAME_NO_ARGUMENTS: u32 = 0x2000
+
+pub const ADDR_MODE_1616: u32 = 0
+pub const ADDR_MODE_1632: u32 = 1
+pub const ADDR_MODE_REAL: u32 = 2
+pub const ADDR_MODE_FLAT: u32 = 3
+
+/// Exact Win64 byte size of `STACKFRAME64` (`0x108` = 264 bytes).
+pub const STACKFRAME64_SIZE: u64 = 0x108
+pub const SF_OFF_ADDR_PC: u64 = 0x00
+pub const SF_OFF_ADDR_RETURN: u64 = 0x10
+pub const SF_OFF_ADDR_FRAME: u64 = 0x20
+pub const SF_OFF_ADDR_STACK: u64 = 0x30
+pub const SF_OFF_FUNC_TABLE_ENTRY: u64 = 0x50
+pub const SF_OFF_FAR: u64 = 0x78
+pub const SF_OFF_VIRTUAL: u64 = 0x7C
+pub const SF_OFF_RESERVED0: u64 = 0x80
+pub const SF_OFF_RESERVED1: u64 = 0x88
+pub const SF_OFF_RESERVED2: u64 = 0x90
+
+/// Sentinel stored in `STACKFRAME64.Reserved[0]` (reserved for `StackWalk64`)
+/// after emitting the initial frame on the first call.
+priv const STACKWALK_STARTED_MAGIC: u64 = 0x5354_574B_0000_0001
+priv const MAX_SYMBOL_PATH: u64 = 32_768
+priv const MAX_UNDECORATE_LEN: u64 = 4096
+
+// ---------------------------------------------------------------------------
+// Internal session & module records
+// ---------------------------------------------------------------------------
+
+/// One exported symbol entry extracted from a module's PE32+ export directory.
+@derive(Eq, Show)
+pub struct ExportSym {
+    pub name: str
+    pub rva: u32
+    pub ordinal: u32
+}
+
+priv struct LoadedSymModule {
+    base: u64
+    size: u32
+    time_date_stamp: u32
+    checksum: u32
+    machine_type: u32
+    sym_type: u32
+    flags: u32
+    name: str
+    image_name: str
+    has_mapped_pe: bool
+    exports_loaded: bool
+    exports: Vec<ExportSym>
+}
+
+priv struct SymSession {
+    process: u64
+    search_path: str
+    modules: Vec<LoadedSymModule>
+}
+
+@derive(Eq, Show)
+priv struct ResolvedSym {
+    name: str
+    address: u64
+    size: u32
+    mod_base: u64
+    flags: u32
+    index: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct PeNtSummary {
+    nt_va: u64
+    first_sec_va: u64
+    num_sections: u16
+    size_of_opt: u16
+    machine: u16
+    time_date_stamp: u32
+    checksum: u32
+    size_of_image: u32
+    size_of_headers: u32
+    num_rva_and_sizes: u32
+}
+
+// ---------------------------------------------------------------------------
+// PE32+ in-memory header helpers
+// ---------------------------------------------------------------------------
+
+priv fn inspect_nt_headers_at(nt_va: u64) -> Option<PeNtSummary> needs { port_guest_mem.GuestMemSys } {
+    let min_nt = 4 + IMAGE_FILE_HEADER_SIZE
+    if !is_valid_guest_span(nt_va, min_nt) { return .None }
+    let .Some(sig) = guest_rd_u32(nt_va) else { return .None }
+    if sig != IMAGE_NT_SIGNATURE { return .None }
+    let coff_va = nt_va + 4
+    let .Some(machine) = guest_rd_u16(coff_va) else { return .None }
+    let .Some(num_sections) = guest_rd_u16(coff_va + 2) else { return .None }
+    let .Some(time_date_stamp) = guest_rd_u32(coff_va + 4) else { return .None }
+    let .Some(size_of_opt) = guest_rd_u16(coff_va + 16) else { return .None }
+    let opt_va = nt_va + min_nt
+    if size_of_opt.to_u64() < IMAGE_OPTIONAL_HDR64_MIN_SIZE { return .None }
+    if !is_valid_guest_span(opt_va, size_of_opt.to_u64()) { return .None }
+    let .Some(magic) = guest_rd_u16(opt_va) else { return .None }
+    if magic != pe_image.consts.IMAGE_NT_OPTIONAL_HDR64_MAGIC { return .None }
+    let .Some(size_of_image) = guest_rd_u32(opt_va + 56) else { return .None }
+    let .Some(size_of_headers) = guest_rd_u32(opt_va + 60) else { return .None }
+    let .Some(checksum) = guest_rd_u32(opt_va + 64) else { return .None }
+    let .Some(num_rva_and_sizes) = guest_rd_u32(opt_va + 108) else { return .None }
+    let .Some(first_sec_va) = checked_add64(opt_va, size_of_opt.to_u64()) else { return .None }
+    let .Some(sec_bytes) = checked_mul64(num_sections.to_u64(), pe_image.consts.IMAGE_SIZEOF_SECTION_HEADER) else {
+        return .None
+    }
+    if !is_valid_guest_span(first_sec_va, sec_bytes) { return .None }
+    .Some(PeNtSummary {
+        nt_va
+        first_sec_va
+        num_sections
+        size_of_opt
+        machine
+        time_date_stamp
+        checksum
+        size_of_image
+        size_of_headers
+        num_rva_and_sizes
+    })
+}
+
+priv fn inspect_pe_base(base: u64) -> Option<PeNtSummary> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(base, IMAGE_DOS_HEADER_SIZE) { return .None }
+    let .Some(magic) = guest_rd_u16(base) else { return .None }
+    if magic != IMAGE_DOS_SIGNATURE { return .None }
+    let .Some(lfanew_raw) = guest_rd_u32(base + 0x3C) else { return .None }
+    let lfanew_signed = lfanew_raw.cast_signed()
+    if lfanew_signed < 0 { return .None }
+    let lfanew = lfanew_raw.to_u64()
+    if lfanew < IMAGE_DOS_HEADER_SIZE || lfanew > MAX_E_LFANEW { return .None }
+    let .Some(nt_va) = checked_add64(base, lfanew) else { return .None }
+    let .Some(summary) = inspect_nt_headers_at(nt_va) else { return .None }
+    if summary.size_of_image != 0u32 {
+        let img_len = summary.size_of_image.to_u64()
+        if !is_valid_guest_span(base, img_len) { return .None }
+        let hdr_end = lfanew + 4 + IMAGE_FILE_HEADER_SIZE + summary.size_of_opt.to_u64()
+        if hdr_end > img_len { return .None }
+    }
+    .Some(summary)
+}
+
+/// `ImageNtHeader(Base)`: locate and validate `IMAGE_NT_HEADERS64` from an
+/// in-memory PE32+ base pointer. Returns `0` on invalid headers.
+pub fn image_nt_header(base: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if base == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    match inspect_pe_base(base) {
+        .Some(s) => s.nt_va
+        .None => {
+            set_last_error(ERROR_BAD_EXE_FORMAT)
+            0
+        }
+    }
+}
+
+priv fn section_contains_rva(
+    sec_va: u64,
+    rva: u32,
+    mapped_as_image: bool,
+) -> Option<(u32, u32, u32)> needs { port_guest_mem.GuestMemSys } {
+    let .Some(virt_size) = guest_rd_u32(sec_va + 8) else { return .None }
+    let .Some(virt_addr) = guest_rd_u32(sec_va + 12) else { return .None }
+    let .Some(raw_size) = guest_rd_u32(sec_va + 16) else { return .None }
+    let .Some(raw_ptr) = guest_rd_u32(sec_va + 20) else { return .None }
+    let span = if mapped_as_image {
+        std.num.max(virt_size, raw_size)
+    } else {
+        raw_size
+    }
+    if rva >= virt_addr && (rva - virt_addr) < span {
+        .Some((virt_addr, raw_size, raw_ptr))
+    } else {
+        .None
+    }
+}
+
+priv fn find_section_summary(
+    summary: PeNtSummary,
+    rva: u32,
+    mapped_as_image: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let stride = pe_image.consts.IMAGE_SIZEOF_SECTION_HEADER
+    for i in 0u64..summary.num_sections.to_u64() {
+        let sec_va = summary.first_sec_va + i * stride
+        if section_contains_rva(sec_va, rva, mapped_as_image).is_some() {
+            return sec_va
+        }
+    }
+    0
+}
+
+/// `ImageRvaToSection(NtHeaders, Base, Rva)`: locate the file-backed
+/// `IMAGE_SECTION_HEADER` containing `rva` (`base` is reserved per spec).
+pub fn image_rva_to_section(
+    nt_headers: u64,
+    _base: u64,
+    rva: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(summary) = inspect_nt_headers_at(nt_headers) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    find_section_summary(summary, rva, false)
+}
+
+/// `ImageRvaToVa(NtHeaders, Base, Rva, LastRvaSection)`: translate `rva` in a
+/// PE32+ image mapped as a raw file into its address relative to `base`.
+pub fn image_rva_to_va(
+    nt_headers: u64,
+    base: u64,
+    rva: u32,
+    last_rva_section_ptr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if base == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(summary) = inspect_nt_headers_at(nt_headers) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let stride = pe_image.consts.IMAGE_SIZEOF_SECTION_HEADER
+    let sec_total = summary.num_sections.to_u64() * stride
+    let sec_va: u64 = 0
+    if last_rva_section_ptr != 0 {
+        if guest_rd_u64(last_rva_section_ptr) is .Some(cached) {
+            if cached >= summary.first_sec_va {
+                let off = cached - summary.first_sec_va
+                if off < sec_total && (off % stride) == 0 {
+                    if section_contains_rva(cached, rva, false).is_some() {
+                        sec_va = cached
+                    }
+                }
+            }
+        }
+    }
+    if sec_va == 0 {
+        sec_va = find_section_summary(summary, rva, false)
+        if sec_va == 0 {
+            return 0
+        }
+        if last_rva_section_ptr != 0 {
+            let _ = guest_wr_u64(last_rva_section_ptr, sec_va)
+        }
+    }
+    let .Some((virt_addr, raw_size, raw_ptr)) = section_contains_rva(sec_va, rva, false) else {
+        return 0
+    }
+    let delta = rva - virt_addr
+    if delta >= raw_size { return 0 }
+    let .Some(file_off) = checked_add32(raw_ptr, delta) else { return 0 }
+    checked_add64(base, file_off.to_u64()) ?? 0
+}
+
+/// `ImageDirectoryEntryToDataEx(Base, MappedAsImage, DirectoryEntry, Size, FoundHeader)`.
+pub fn image_directory_entry_to_data_ex(
+    base: u64,
+    mapped_as_image: u8,
+    dir_entry: u16,
+    size_out: u64,
+    found_header_out: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if size_out != 0 {
+        let _ = guest_wr_u32(size_out, 0u32)
+    }
+    if found_header_out != 0 {
+        let _ = guest_wr_u64(found_header_out, 0)
+    }
+    if base == 0 || size_out == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(summary) = inspect_pe_base(base) else {
+        set_last_error(ERROR_BAD_EXE_FORMAT)
+        return 0
+    }
+    let idx = dir_entry.to_u64()
+    let max_dirs = std.num.min(summary.num_rva_and_sizes.to_u64(), IMAGE_NUMBEROF_DIRECTORY_ENTRIES)
+    if idx >= max_dirs { return 0 }
+    let opt_rel = IMAGE_OPTIONAL_HDR64_MIN_SIZE + idx * 8
+    if opt_rel + 8 > summary.size_of_opt.to_u64() { return 0 }
+    let dir_va = summary.nt_va + 4 + IMAGE_FILE_HEADER_SIZE + opt_rel
+    let .Some(dir_rva) = guest_rd_u32(dir_va) else { return 0 }
+    let .Some(dir_size) = guest_rd_u32(dir_va + 4) else { return 0 }
+    if dir_rva == 0u32 { return 0 }
+
+    if mapped_as_image != 0u8 {
+        let rva64 = dir_rva.to_u64()
+        let size64 = dir_size.to_u64()
+        if summary.size_of_image != 0u32 {
+            let img_len = summary.size_of_image.to_u64()
+            let .Some(end_rva) = checked_add64(rva64, size64) else { return 0 }
+            if rva64 >= img_len || end_rva > img_len { return 0 }
+        }
+        let .Some(target_va) = checked_add64(base, rva64) else { return 0 }
+        if found_header_out != 0 {
+            let sec = find_section_summary(summary, dir_rva, true)
+            let _ = guest_wr_u64(found_header_out, sec)
+        }
+        let _ = guest_wr_u32(size_out, dir_size)
+        return target_va
+    }
+
+    // Security directory (4) stores a raw file offset rather than an RVA per PE spec.
+    if idx == pe_image.consts.IMAGE_DIRECTORY_ENTRY_SECURITY
+        || (summary.size_of_headers != 0u32 && dir_rva < summary.size_of_headers)
+    {
+        let .Some(target_va) = checked_add64(base, dir_rva.to_u64()) else { return 0 }
+        let _ = guest_wr_u32(size_out, dir_size)
+        return target_va
+    }
+
+    let sec = find_section_summary(summary, dir_rva, false)
+    if sec == 0 { return 0 }
+    let .Some((virt_addr, raw_size, raw_ptr)) = section_contains_rva(sec, dir_rva, false) else {
+        return 0
+    }
+    let delta = dir_rva - virt_addr
+    if delta >= raw_size { return 0 }
+    let .Some(file_off) = checked_add32(raw_ptr, delta) else { return 0 }
+    let .Some(target_va) = checked_add64(base, file_off.to_u64()) else { return 0 }
+    if found_header_out != 0 {
+        let _ = guest_wr_u64(found_header_out, sec)
+    }
+    let _ = guest_wr_u32(size_out, dir_size)
+    target_va
+}
+
+/// `ImageDirectoryEntryToData(Base, MappedAsImage, DirectoryEntry, Size)`.
+pub fn image_directory_entry_to_data(
+    base: u64,
+    mapped_as_image: u8,
+    dir_entry: u16,
+    size_out: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    image_directory_entry_to_data_ex(base, mapped_as_image, dir_entry, size_out, 0)
+}
+
+// ---------------------------------------------------------------------------
+// In-memory PE32+ export directory & `.pdata` parsing
+// ---------------------------------------------------------------------------
+
+priv fn cmp_u32_ord(a: u32, b: u32) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn read_data_dir(summary: PeNtSummary, idx: u64) -> Option<(u32, u32)> needs { port_guest_mem.GuestMemSys } {
+    let max_dirs = std.num.min(summary.num_rva_and_sizes.to_u64(), IMAGE_NUMBEROF_DIRECTORY_ENTRIES)
+    if idx >= max_dirs { return .None }
+    let opt_rel = IMAGE_OPTIONAL_HDR64_MIN_SIZE + idx * 8
+    if opt_rel + 8 > summary.size_of_opt.to_u64() { return .None }
+    let dir_va = summary.nt_va + 4 + IMAGE_FILE_HEADER_SIZE + opt_rel
+    let .Some(rva) = guest_rd_u32(dir_va) else { return .None }
+    let .Some(size) = guest_rd_u32(dir_va + 4) else { return .None }
+    if rva == 0u32 || size == 0u32 { return .None }
+    .Some((rva, size))
+}
+
+priv struct ParsedPeMeta {
+    size_of_image: u32
+    time_date_stamp: u32
+    checksum: u32
+    machine: u16
+    exports: Vec<ExportSym>
+}
+
+priv fn parse_guest_pe_exports(
+    base: u64,
+    max_size: u32,
+) -> Option<ParsedPeMeta> needs { port_guest_mem.GuestMemSys } {
+    let .Some(summary) = inspect_pe_base(base) else { return .None }
+    let bound: u64 = if summary.size_of_image != 0u32 && max_size != 0u32 {
+        std.num.min(summary.size_of_image.to_u64(), max_size.to_u64())
+    } else if summary.size_of_image != 0u32 {
+        summary.size_of_image.to_u64()
+    } else {
+        max_size.to_u64()
+    }
+    let exports: Vec<ExportSym> = []
+    if bound >= IMAGE_EXPORT_DIRECTORY_SIZE {
+        if read_data_dir(summary, pe_image.consts.IMAGE_DIRECTORY_ENTRY_EXPORT) is .Some((dir_rva, dir_size)) {
+            let d64 = dir_rva.to_u64()
+            let s64 = dir_size.to_u64()
+            if s64 >= IMAGE_EXPORT_DIRECTORY_SIZE && d64 <= bound && s64 <= bound - d64 {
+                if checked_add64(base, d64) is .Some(dir_va) {
+                    let ord_base = guest_rd_u32(dir_va + 16) ?? 0u32
+                    let n_funcs = guest_rd_u32(dir_va + 20) ?? 0u32
+                    let n_names = guest_rd_u32(dir_va + 24) ?? 0u32
+                    let funcs_rva = guest_rd_u32(dir_va + 28) ?? 0u32
+                    let names_rva = guest_rd_u32(dir_va + 32) ?? 0u32
+                    let ords_rva = guest_rd_u32(dir_va + 36) ?? 0u32
+                    if n_funcs <= MAX_EXPORT_COUNT && n_names <= MAX_EXPORT_COUNT {
+                        let f_bytes = n_funcs.to_u64() * 4
+                        let n_bytes = n_names.to_u64() * 4
+                        let o_bytes = n_names.to_u64() * 2
+                        let f_ok = funcs_rva.to_u64() <= bound && f_bytes <= bound - funcs_rva.to_u64()
+                        let n_ok = names_rva.to_u64() <= bound && n_bytes <= bound - names_rva.to_u64()
+                        let o_ok = ords_rva.to_u64() <= bound && o_bytes <= bound - ords_rva.to_u64()
+                        if f_ok && n_ok && o_ok {
+                            for i in 0u64..n_names.to_u64() {
+                                let .Some(ord_idx) = guest_rd_u16(base + ords_rva.to_u64() + i * 2) else { continue }
+                                if ord_idx.to_u32() >= n_funcs { continue }
+                                let .Some(fn_rva) = guest_rd_u32(base + funcs_rva.to_u64() + ord_idx.to_u64() * 4) else {
+                                    continue
+                                }
+                                if fn_rva == 0u32 { continue }
+                                // Skip forwarder RVAs pointing inside the export directory itself.
+                                if fn_rva >= dir_rva && (fn_rva - dir_rva) < dir_size { continue }
+                                let .Some(name_rva) = guest_rd_u32(base + names_rva.to_u64() + i * 4) else { continue }
+                                if name_rva.to_u64() >= bound { continue }
+                                let avail = std.num.min(bound - name_rva.to_u64(), MAX_SYM_NAME.to_u64() + 1)
+                                if read_guest_cstr(base + name_rva.to_u64(), avail) is .Some(name) {
+                                    if !name.is_empty() {
+                                        let ordinal = std.u32.wrapping_add(ord_base, ord_idx.to_u32())
+                                        exports.push(ExportSym { name, rva: fn_rva, ordinal })
+                                    }
+                                }
+                            }
+                            exports.sort_unstable_by { a, b =>
+                                let c = cmp_u32_ord(a.rva, b.rva)
+                                if c == .Equal { cmp_u32_ord(a.ordinal, b.ordinal) } else { c }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Some(ParsedPeMeta {
+        size_of_image: summary.size_of_image
+        time_date_stamp: summary.time_date_stamp
+        checksum: summary.checksum
+        machine: summary.machine
+        exports: move exports
+    })
+}
+
+priv fn lookup_pe_pdata(
+    base: u64,
+    mod_size: u32,
+    addr: u64,
+) -> Option<(pe_image.RuntimeFunction, u64)> needs { port_guest_mem.GuestMemSys } {
+    if base == 0 || addr < base { return .None }
+    let rel = addr - base
+    if rel > std.u32.MAX_U64 { return .None }
+    let .Some(summary) = inspect_pe_base(base) else { return .None }
+    let bound: u64 = if summary.size_of_image != 0u32 && mod_size != 0u32 {
+        std.num.min(summary.size_of_image.to_u64(), mod_size.to_u64())
+    } else if summary.size_of_image != 0u32 {
+        summary.size_of_image.to_u64()
+    } else {
+        mod_size.to_u64()
+    }
+    let .Some((dir_rva, dir_size)) = read_data_dir(summary, pe_image.consts.IMAGE_DIRECTORY_ENTRY_EXCEPTION) else {
+        return .None
+    }
+    let d64 = dir_rva.to_u64()
+    let s64 = dir_size.to_u64()
+    if bound != 0 && (d64 > bound || s64 > bound - d64) { return .None }
+    let count = std.num.min(s64 / x86_eh.RUNTIME_FUNCTION_SIZE, MAX_PDATA_ENTRIES)
+    if count == 0 { return .None }
+    let .Some(table_va) = checked_add64(base, d64) else { return .None }
+    let rva = rel.to_u32()
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let entry_va = table_va + mid * x86_eh.RUNTIME_FUNCTION_SIZE
+        let .Ok(rf) = (try x86_eh.read_runtime_function_raw(entry_va)) else { return .None }
+        if rf.begin_rva <= rva {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 { return .None }
+    let hit_va = table_va + (lo - 1) * x86_eh.RUNTIME_FUNCTION_SIZE
+    let .Ok(rf) = (try x86_eh.read_runtime_function_raw(hit_va)) else { return .None }
+    if rva < rf.end_rva {
+        .Some((rf, hit_va))
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session, options, search path, and module helpers
+// ---------------------------------------------------------------------------
+
+priv fn session_index(state: DbgImmState, process: u64) -> Option<u64> {
+    if process == 0 { return .None }
+    for i in 0u64..state.sessions.len() {
+        if state.sessions[i].process == process {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn module_contains(base: u64, size: u32, addr: u64) -> bool {
+    if base == 0 || addr < base { return false }
+    if size == 0u32 { return addr == base }
+    (addr - base) < size.to_u64()
+}
+
+priv fn find_module_index_by_addr(state: DbgImmState, sidx: u64, addr: u64) -> Option<u64> {
+    let mods = state.sessions[sidx].modules
+    for i in 0u64..mods.len() {
+        if module_contains(mods[i].base, mods[i].size, addr) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_module_index_by_base(state: DbgImmState, sidx: u64, base: u64) -> Option<u64> {
+    let mods = state.sessions[sidx].modules
+    for i in 0u64..mods.len() {
+        if mods[i].base == base {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn derive_module_name(image_name: str, explicit_name: str) -> str {
+    if !explicit_name.is_empty() {
+        return explicit_name.clone()
+    }
+    let raw: [u8] = image_name
+    let start: u64 = 0
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == '\\' || b == '/' {
+            start = i + 1
+        }
+    }
+    let end = raw.len()
+    let i = raw.len()
+    while i > start {
+        i -= 1
+        if raw[i] == '.' {
+            end = i
+            break
+        }
+    }
+    if end <= start {
+        return ""
+    }
+    // `start` and `end` are immediately after/at ASCII separators (`\\`, `/`, `.`),
+    // so both are guaranteed UTF-8 character boundaries.
+    let seg: view str = image_name[start..end]
+    seg.to_owned()
+}
+
+priv fn ensure_module_exports_loaded(
+    mut state: DbgImmState,
+    sidx: u64,
+    midx: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.sessions[sidx].modules[midx].exports_loaded {
+        return
+    }
+    state.sessions[sidx].modules[midx].exports_loaded = true
+    let flags = state.sessions[sidx].modules[midx].flags
+    if (flags & (SLMFLAG_VIRTUAL | SLMFLAG_NO_SYMBOLS)) != 0u32 {
+        return
+    }
+    if !state.sessions[sidx].modules[midx].has_mapped_pe {
+        return
+    }
+    let base = state.sessions[sidx].modules[midx].base
+    let size = state.sessions[sidx].modules[midx].size
+    if parse_guest_pe_exports(base, size) is .Some(meta) {
+        if state.sessions[sidx].modules[midx].size == 0u32 && meta.size_of_image != 0u32 {
+            state.sessions[sidx].modules[midx].size = meta.size_of_image
+        }
+        if meta.time_date_stamp != 0u32 {
+            state.sessions[sidx].modules[midx].time_date_stamp = meta.time_date_stamp
+        }
+        if meta.checksum != 0u32 {
+            state.sessions[sidx].modules[midx].checksum = meta.checksum
+        }
+        if meta.machine != 0u16 {
+            state.sessions[sidx].modules[midx].machine_type = meta.machine.to_u32()
+        }
+        let has_any = !meta.exports.is_empty()
+        state.sessions[sidx].modules[midx].exports = move meta.exports
+        state.sessions[sidx].modules[midx].sym_type = if has_any { SYM_TYPE_EXPORT } else { SYM_TYPE_NONE }
+    } else if state.sessions[sidx].modules[midx].sym_type == SYM_TYPE_DEFERRED {
+        state.sessions[sidx].modules[midx].sym_type = SYM_TYPE_NONE
+    }
+}
+
+priv fn insert_hook_module(
+    mut state: DbgImmState,
+    sidx: u64,
+    hm: HookModuleInfo,
+) needs { port_guest_mem.GuestMemSys } {
+    if hm.base == 0 || find_module_index_by_base(state, sidx, hm.base).is_some() {
+        return
+    }
+    let deferred = (state.sym_options & SYMOPT_DEFERRED_LOADS) != 0u32
+    let mod_name = derive_module_name(hm.image_path, hm.name)
+    let sym_type = if hm.has_mapped_pe && deferred { SYM_TYPE_DEFERRED } else { SYM_TYPE_NONE }
+    let midx = state.sessions[sidx].modules.len()
+    state.sessions[sidx].modules.push(LoadedSymModule {
+        base: hm.base
+        size: hm.size
+        time_date_stamp: hm.time_date_stamp
+        checksum: hm.checksum
+        machine_type: pe_image.consts.IMAGE_FILE_MACHINE_AMD64.to_u32()
+        sym_type
+        flags: 0u32
+        name: move mod_name
+        image_name: hm.image_path.clone()
+        has_mapped_pe: hm.has_mapped_pe
+        exports_loaded: false
+        exports: []
+    })
+    if !deferred && hm.has_mapped_pe {
+        ensure_module_exports_loaded(mut state, sidx, midx)
+    }
+}
+
+/// `SymSetOptions(SymOptions)`: set global DbgHelp option flags and return the
+/// current (new) mask per Microsoft Learn.
+pub fn sym_set_options(mut state: DbgImmState, options: u32) -> u32 {
+    state.sym_options = options
+    state.sym_options
+}
+
+/// `SymGetOptions()`: return the current DbgHelp option mask.
+pub fn sym_get_options(state: DbgImmState) -> u32 {
+    state.sym_options
+}
+
+priv fn sym_initialize_str(
+    mut state: DbgImmState,
+    process: u64,
+    move search_path: str,
+    invade_process: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    if process == 0 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if session_index(state, process).is_some() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let sidx = state.sessions.len()
+    state.sessions.push(SymSession {
+        process
+        search_path: move search_path
+        modules: []
+    })
+    if invade_process != 0 {
+        let hook_mods = DbgModuleHook.list_modules(process)
+        for hm in move hook_mods {
+            insert_hook_module(mut state, sidx, hm)
+        }
+    }
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+/// `SymInitialize(hProcess, UserSearchPath, fInvadeProcess)`.
+pub fn sym_initialize(
+    mut state: DbgImmState,
+    process: u64,
+    user_search_path: u64,
+    invade_process: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    let path = if user_search_path == 0 {
+        ""
+    } else {
+        read_guest_cstr(user_search_path, MAX_SYMBOL_PATH) ?? ""
+    }
+    sym_initialize_str(mut state, process, move path, invade_process)
+}
+
+/// `SymInitializeW(hProcess, UserSearchPath, fInvadeProcess)`.
+pub fn sym_initialize_w(
+    mut state: DbgImmState,
+    process: u64,
+    user_search_path: u64,
+    invade_process: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    let path = if user_search_path == 0 {
+        ""
+    } else {
+        read_guest_wstr(user_search_path, MAX_SYMBOL_PATH) ?? ""
+    }
+    sym_initialize_str(mut state, process, move path, invade_process)
+}
+
+/// `SymCleanup(hProcess)`.
+pub fn sym_cleanup(mut state: DbgImmState, process: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sidx) = session_index(state, process) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let _ = (try state.sessions.swap_remove(sidx)).is_ok()
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+/// `SymRefreshModuleList(hProcess)`.
+pub fn sym_refresh_module_list(
+    mut state: DbgImmState,
+    process: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    let .Some(sidx) = session_index(state, process) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let hook_mods = DbgModuleHook.list_modules(process)
+    for hm in move hook_mods {
+        insert_hook_module(mut state, sidx, hm)
+    }
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+priv fn sym_load_module_impl(
+    mut state: DbgImmState,
+    process: u64,
+    move image_name: str,
+    move module_name: str,
+    base_in: u64,
+    dll_size_in: u32,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    let .Some(sidx) = session_index(state, process) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let base = base_in
+    let dll_size = dll_size_in
+    let time_date_stamp: u32 = 0u32
+    let checksum: u32 = 0u32
+    let from_hook = false
+    let hook_mapped_pe = false
+    if base == 0 && !image_name.is_empty() {
+        if DbgModuleHook.module_by_name(process, image_name) is .Some(hm) {
+            base = hm.base
+            if dll_size == 0u32 { dll_size = hm.size }
+            time_date_stamp = hm.time_date_stamp
+            checksum = hm.checksum
+            from_hook = true
+            hook_mapped_pe = hm.has_mapped_pe
+        }
+    }
+    if base == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    // Per Microsoft Learn: loading an already-loaded module returns 0 with ERROR_SUCCESS.
+    if find_module_index_by_base(state, sidx, base).is_some() {
+        set_last_error(ERROR_SUCCESS)
+        return 0
+    }
+    if dll_size != 0u32 && !is_valid_guest_span(base, dll_size.to_u64()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let is_virtual = (flags & SLMFLAG_VIRTUAL) != 0u32
+    let no_symbols = (flags & SLMFLAG_NO_SYMBOLS) != 0u32
+    if !from_hook && !is_virtual {
+        if DbgModuleHook.module_by_addr(process, base) is .Some(hm) && hm.base == base {
+            if dll_size == 0u32 { dll_size = hm.size }
+            time_date_stamp = hm.time_date_stamp
+            checksum = hm.checksum
+            from_hook = true
+            hook_mapped_pe = hm.has_mapped_pe
+        }
+    }
+    let has_mapped_pe = if is_virtual {
+        false
+    } else if from_hook {
+        hook_mapped_pe
+    } else {
+        true
+    }
+    let machine_type = pe_image.consts.IMAGE_FILE_MACHINE_AMD64.to_u32()
+    if has_mapped_pe && dll_size == 0u32 {
+        if inspect_pe_base(base) is .Some(summary) {
+            dll_size = summary.size_of_image
+            time_date_stamp = summary.time_date_stamp
+            checksum = summary.checksum
+            machine_type = summary.machine.to_u32()
+        }
+    }
+    let deferred = (state.sym_options & SYMOPT_DEFERRED_LOADS) != 0u32
+    let sym_type = if is_virtual {
+        SYM_TYPE_VIRTUAL
+    } else if no_symbols {
+        SYM_TYPE_NONE
+    } else if deferred && has_mapped_pe {
+        SYM_TYPE_DEFERRED
+    } else {
+        SYM_TYPE_NONE
+    }
+    let derived_name = derive_module_name(image_name, module_name)
+    let midx = state.sessions[sidx].modules.len()
+    state.sessions[sidx].modules.push(LoadedSymModule {
+        base
+        size: dll_size
+        time_date_stamp
+        checksum
+        machine_type
+        sym_type
+        flags
+        name: move derived_name
+        image_name: move image_name
+        has_mapped_pe
+        exports_loaded: is_virtual || no_symbols
+        exports: []
+    })
+    if has_mapped_pe && !is_virtual && !no_symbols && !deferred {
+        ensure_module_exports_loaded(mut state, sidx, midx)
+    }
+    set_last_error(ERROR_SUCCESS)
+    base
+}
+
+/// `SymLoadModuleEx(hProcess, hFile, ImageName, ModuleName, BaseOfDll, DllSize, Data, Flags)`.
+pub fn sym_load_module_ex(
+    mut state: DbgImmState,
+    process: u64,
+    _file: u64,
+    image_name_va: u64,
+    module_name_va: u64,
+    base_of_dll: u64,
+    dll_size: u32,
+    _data: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    let img = if image_name_va == 0 { "" } else { read_guest_cstr(image_name_va, MAX_GUEST_CSTR_BYTES) ?? "" }
+    let name = if module_name_va == 0 { "" } else { read_guest_cstr(module_name_va, MAX_GUEST_CSTR_BYTES) ?? "" }
+    sym_load_module_impl(mut state, process, move img, move name, base_of_dll, dll_size, flags)
+}
+
+/// `SymLoadModuleExW(hProcess, hFile, ImageName, ModuleName, BaseOfDll, DllSize, Data, Flags)`.
+pub fn sym_load_module_ex_w(
+    mut state: DbgImmState,
+    process: u64,
+    _file: u64,
+    image_name_va: u64,
+    module_name_va: u64,
+    base_of_dll: u64,
+    dll_size: u32,
+    _data: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    let img = if image_name_va == 0 { "" } else { read_guest_wstr(image_name_va, MAX_GUEST_WSTR_UNITS) ?? "" }
+    let name = if module_name_va == 0 { "" } else { read_guest_wstr(module_name_va, MAX_GUEST_WSTR_UNITS) ?? "" }
+    sym_load_module_impl(mut state, process, move img, move name, base_of_dll, dll_size, flags)
+}
+
+/// `SymLoadModule64(hProcess, hFile, ImageName, ModuleName, BaseOfDll, SizeOfDll)`.
+pub fn sym_load_module_64(
+    mut state: DbgImmState,
+    process: u64,
+    file: u64,
+    image_name_va: u64,
+    module_name_va: u64,
+    base_of_dll: u64,
+    size_of_dll: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    sym_load_module_ex(mut state, process, file, image_name_va, module_name_va, base_of_dll, size_of_dll, 0, 0u32)
+}
+
+/// `SymUnloadModule64(hProcess, BaseOfDll)`.
+pub fn sym_unload_module_64(
+    mut state: DbgImmState,
+    process: u64,
+    base_of_dll: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sidx) = session_index(state, process) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(midx) = find_module_index_by_base(state, sidx, base_of_dll) else {
+        set_last_error(ERROR_MOD_NOT_FOUND)
+        return WIN32_FALSE
+    }
+    let _ = (try state.sessions[sidx].modules.swap_remove(midx)).is_ok()
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+/// `SymGetModuleBase64(hProcess, qwAddr)`.
+pub fn sym_get_module_base_64(
+    state: DbgImmState,
+    process: u64,
+    addr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    let .Some(sidx) = session_index(state, process) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if find_module_index_by_addr(state, sidx, addr) is .Some(midx) {
+        return state.sessions[sidx].modules[midx].base
+    }
+    if DbgModuleHook.module_by_addr(process, addr) is .Some(hm) && hm.base != 0 {
+        return hm.base
+    }
+    set_last_error(ERROR_MOD_NOT_FOUND)
+    0
+}
+
+priv struct ModInfoSnapshot {
+    base: u64
+    size: u32
+    time_date_stamp: u32
+    checksum: u32
+    num_syms: u32
+    sym_type: u32
+    machine_type: u32
+    name: str
+    image_name: str
+}
+
+priv fn lookup_mod_info(
+    state: DbgImmState,
+    process: u64,
+    sidx: u64,
+    addr: u64,
+) -> Option<ModInfoSnapshot> needs { DbgModuleHook } {
+    if find_module_index_by_addr(state, sidx, addr) is .Some(midx) {
+        let m = state.sessions[sidx].modules[midx]
+        return .Some(ModInfoSnapshot {
+            base: m.base
+            size: m.size
+            time_date_stamp: m.time_date_stamp
+            checksum: m.checksum
+            num_syms: m.exports.len().to_u32()
+            sym_type: m.sym_type
+            machine_type: m.machine_type
+            name: m.name.clone()
+            image_name: m.image_name.clone()
+        })
+    }
+    if DbgModuleHook.module_by_addr(process, addr) is .Some(hm) && hm.base != 0 {
+        let name = derive_module_name(hm.image_path, hm.name)
+        return .Some(ModInfoSnapshot {
+            base: hm.base
+            size: hm.size
+            time_date_stamp: hm.time_date_stamp
+            checksum: hm.checksum
+            num_syms: 0u32
+            sym_type: SYM_TYPE_NONE
+            machine_type: pe_image.consts.IMAGE_FILE_MACHINE_AMD64.to_u32()
+            name: move name
+            image_name: hm.image_path
+        })
+    }
+    .None
+}
+
+/// `SymGetModuleInfo64(hProcess, qwAddr, ModuleInfo)`: validates `SizeOfStruct`
+/// strictly against Win64 `IMAGEHLP_MODULE64` V1/V2/V3/V4 sizes (`584`, `1664`,
+/// `1672`, `1680`).
+pub fn sym_get_module_info_64(
+    state: DbgImmState,
+    process: u64,
+    addr: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    let .Some(sidx) = session_index(state, process) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if info_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(sz) = guest_rd_u32(info_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let valid = sz == IMAGEHLP_MODULE64_V1_SIZE
+        || sz == IMAGEHLP_MODULE64_V2_SIZE
+        || sz == IMAGEHLP_MODULE64_V3_SIZE
+        || sz == IMAGEHLP_MODULE64_V4_SIZE
+    if !valid || !is_valid_guest_span(info_va, sz.to_u64()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(m) = lookup_mod_info(state, process, sidx, addr) else {
+        set_last_error(ERROR_MOD_NOT_FOUND)
+        return WIN32_FALSE
+    }
+    let _ = guest_zero(info_va, sz.to_u64())
+    let _ = guest_wr_u32(info_va + 0x000, sz)
+    let _ = guest_wr_u64(info_va + 0x008, m.base)
+    let _ = guest_wr_u32(info_va + 0x010, m.size)
+    let _ = guest_wr_u32(info_va + 0x014, m.time_date_stamp)
+    let _ = guest_wr_u32(info_va + 0x018, m.checksum)
+    let _ = guest_wr_u32(info_va + 0x01C, m.num_syms)
+    let _ = guest_wr_u32(info_va + 0x020, m.sym_type)
+    let _ = (try win32_rt_base.write_cstr_u8_trunc(info_va + 0x024, 32, m.name)).is_ok()
+    let _ = (try win32_rt_base.write_cstr_u8_trunc(info_va + 0x044, 256, m.image_name)).is_ok()
+    let _ = (try win32_rt_base.write_cstr_u8_trunc(info_va + 0x144, 256, m.image_name)).is_ok()
+    if sz >= IMAGEHLP_MODULE64_V3_SIZE && m.num_syms > 0u32 {
+        let _ = guest_wr_u32(info_va + 0x684, 1u32) // Publics
+    }
+    if sz >= IMAGEHLP_MODULE64_V4_SIZE {
+        let _ = guest_wr_u32(info_va + 0x688, m.machine_type)
+    }
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+/// `SymGetModuleInfoW64(hProcess, qwAddr, ModuleInfo)`: validates `SizeOfStruct`
+/// strictly against Win64 `IMAGEHLP_MODULEW64` V1/V2/V3/V4 sizes (`1128`,
+/// `3248`, `3256`, `3264`).
+pub fn sym_get_module_info_w64(
+    state: DbgImmState,
+    process: u64,
+    addr: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    let .Some(sidx) = session_index(state, process) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if info_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(sz) = guest_rd_u32(info_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let valid = sz == IMAGEHLP_MODULEW64_V1_SIZE
+        || sz == IMAGEHLP_MODULEW64_V2_SIZE
+        || sz == IMAGEHLP_MODULEW64_V3_SIZE
+        || sz == IMAGEHLP_MODULEW64_V4_SIZE
+    if !valid || !is_valid_guest_span(info_va, sz.to_u64()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(m) = lookup_mod_info(state, process, sidx, addr) else {
+        set_last_error(ERROR_MOD_NOT_FOUND)
+        return WIN32_FALSE
+    }
+    let _ = guest_zero(info_va, sz.to_u64())
+    let _ = guest_wr_u32(info_va + 0x000, sz)
+    let _ = guest_wr_u64(info_va + 0x008, m.base)
+    let _ = guest_wr_u32(info_va + 0x010, m.size)
+    let _ = guest_wr_u32(info_va + 0x014, m.time_date_stamp)
+    let _ = guest_wr_u32(info_va + 0x018, m.checksum)
+    let _ = guest_wr_u32(info_va + 0x01C, m.num_syms)
+    let _ = guest_wr_u32(info_va + 0x020, m.sym_type)
+    let _ = (try win32_rt_base.write_wstr_u16_trunc(info_va + 0x024, 32, m.name)).is_ok()
+    let _ = (try win32_rt_base.write_wstr_u16_trunc(info_va + 0x064, 256, m.image_name)).is_ok()
+    let _ = (try win32_rt_base.write_wstr_u16_trunc(info_va + 0x264, 256, m.image_name)).is_ok()
+    if sz >= IMAGEHLP_MODULEW64_V3_SIZE && m.num_syms > 0u32 {
+        let _ = guest_wr_u32(info_va + 0xCB0, 1u32) // Publics
+    }
+    if sz >= IMAGEHLP_MODULEW64_V4_SIZE {
+        let _ = guest_wr_u32(info_va + 0xCB4, m.machine_type)
+    }
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+/// `SymSetSearchPath(hProcess, SearchPath)`.
+pub fn sym_set_search_path(
+    mut state: DbgImmState,
+    process: u64,
+    search_path_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sidx) = session_index(state, process) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    state.sessions[sidx].search_path = if search_path_va == 0 {
+        ""
+    } else {
+        read_guest_cstr(search_path_va, MAX_SYMBOL_PATH) ?? ""
+    }
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+/// `SymSetSearchPathW(hProcess, SearchPath)`.
+pub fn sym_set_search_path_w(
+    mut state: DbgImmState,
+    process: u64,
+    search_path_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sidx) = session_index(state, process) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    state.sessions[sidx].search_path = if search_path_va == 0 {
+        ""
+    } else {
+        read_guest_wstr(search_path_va, MAX_SYMBOL_PATH) ?? ""
+    }
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+/// `SymGetSearchPath(hProcess, SearchPath, SearchPathLength)`.
+pub fn sym_get_search_path(
+    state: DbgImmState,
+    process: u64,
+    buf_va: u64,
+    buf_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sidx) = session_index(state, process) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if buf_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if buf_len == 0u32 {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    match (try win32_rt_base.write_cstr_u8(buf_va, buf_len.to_u64(), state.sessions[sidx].search_path)) {
+        .Ok(_) => {
+            set_last_error(ERROR_SUCCESS)
+            WIN32_TRUE
+        }
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            WIN32_FALSE
+        }
+    }
+}
+
+/// `SymGetSearchPathW(hProcess, SearchPath, SearchPathLength)`.
+pub fn sym_get_search_path_w(
+    state: DbgImmState,
+    process: u64,
+    buf_va: u64,
+    buf_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sidx) = session_index(state, process) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if buf_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if buf_len == 0u32 {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    match (try win32_rt_base.write_wstr_u16(buf_va, buf_len.to_u64(), state.sessions[sidx].search_path)) {
+        .Ok(_) => {
+            set_last_error(ERROR_SUCCESS)
+            WIN32_TRUE
+        }
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            WIN32_FALSE
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Symbol resolution (`SymFromAddr{,W}`, `SymGetSymFromAddr64`, `SymFromName{,W}`)
+// ---------------------------------------------------------------------------
+
+priv fn format_sym_name(options: u32, raw_name: str) -> str {
+    if (options & SYMOPT_UNDNAME) != 0u32 && raw_name.starts_with("?") {
+        let flags = if (options & SYMOPT_NO_CPP) != 0u32 { UNDNAME_NAME_ONLY } else { UNDNAME_COMPLETE }
+        return undecorate_msvc_name(raw_name, flags)
+    }
+    raw_name.clone()
+}
+
+priv fn nearest_export_in_module(
+    state: DbgImmState,
+    sidx: u64,
+    midx: u64,
+    addr: u64,
+) -> Option<ResolvedSym> {
+    let base = state.sessions[sidx].modules[midx].base
+    if addr < base { return .None }
+    let rel = addr - base
+    if rel > std.u32.MAX_U64 { return .None }
+    let rva = rel.to_u32()
+    let exports = state.sessions[sidx].modules[midx].exports
+    if exports.is_empty() { return .None }
+    let lo: u64 = 0
+    let hi = exports.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if exports[mid].rva <= rva {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 { return .None }
+    let hit = exports[lo - 1]
+    .Some(ResolvedSym {
+        name: hit.name.clone()
+        address: base + hit.rva.to_u64()
+        size: 0u32
+        mod_base: base
+        flags: SYMFLAG_EXPORT | SYMFLAG_FUNCTION
+        index: hit.ordinal
+    })
+}
+
+priv fn resolve_symbol_at_addr(
+    mut state: DbgImmState,
+    process: u64,
+    sidx: u64,
+    addr: u64,
+) -> Result<ResolvedSym, u32> needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    let hook_hit: Option<ResolvedSym> = match DbgModuleHook.nearest_symbol(process, addr) {
+        .Some(hs) => {
+            if !hs.name.is_empty() && hs.address <= addr {
+                .Some(ResolvedSym {
+                    name: hs.name
+                    address: hs.address
+                    size: hs.size
+                    mod_base: hs.mod_base
+                    flags: SYMFLAG_FUNCTION
+                    index: 0u32
+                })
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+
+    let mod_hit: Option<ResolvedSym> = .None
+    let has_module = false
+    if find_module_index_by_addr(state, sidx, addr) is .Some(midx) {
+        has_module = true
+        ensure_module_exports_loaded(mut state, sidx, midx)
+        mod_hit = nearest_export_in_module(state, sidx, midx, addr)
+    } else if DbgModuleHook.module_by_addr(process, addr) is .Some(hm) && hm.base != 0 {
+        has_module = true
+    }
+
+    match (move hook_hit, move mod_hit) {
+        (.Some(h), .Some(m)) => {
+            // Prefer the closer match; break ties in favor of the hook (may hold debug names).
+            if m.address > h.address { .Ok(move m) } else { .Ok(move h) }
+        }
+        (.Some(h), .None) => .Ok(move h)
+        (.None, .Some(m)) => .Ok(move m)
+        (.None, .None) => {
+            if has_module { .Err(ERROR_INVALID_ADDRESS) } else { .Err(ERROR_MOD_NOT_FOUND) }
+        }
+    }
+}
+
+priv fn write_symbol_info(
+    sym_va: u64,
+    wide: bool,
+    options: u32,
+    sym: ResolvedSym,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(sym_va, SYMBOL_INFO_SIZE.to_u64()) { return false }
+    let .Some(max_name_len) = guest_rd_u32(sym_va + 0x50) else { return false }
+    let display_name = format_sym_name(options, sym.name)
+    let _ = guest_wr_u32(sym_va + 0x04, 0u32) // TypeIndex
+    let _ = guest_wr_u64(sym_va + 0x08, 0)    // Reserved[0]
+    let _ = guest_wr_u64(sym_va + 0x10, 0)    // Reserved[1]
+    let _ = guest_wr_u32(sym_va + 0x18, sym.index)
+    let _ = guest_wr_u32(sym_va + 0x1C, sym.size)
+    let _ = guest_wr_u64(sym_va + 0x20, sym.mod_base)
+    let _ = guest_wr_u32(sym_va + 0x28, sym.flags)
+    let _ = guest_wr_u32(sym_va + 0x2C, 0u32) // pad
+    let _ = guest_wr_u64(sym_va + 0x30, 0)    // Value
+    let _ = guest_wr_u64(sym_va + 0x38, sym.address)
+    let _ = guest_wr_u32(sym_va + 0x40, 0u32) // Register
+    let _ = guest_wr_u32(sym_va + 0x44, 0u32) // Scope
+    let _ = guest_wr_u32(sym_va + 0x48, SYMTAG_FUNCTION)
+    let name_len_written: u32 = 0u32
+    if max_name_len > 0u32 {
+        let name_va = sym_va + SYMBOL_INFO_NAME_OFFSET
+        let written: u64 = if wide {
+            match (try win32_rt_base.write_wstr_u16_trunc(name_va, max_name_len.to_u64(), display_name)) {
+                .Ok(out) => out.written
+                .Err(_) => return false
+            }
+        } else {
+            match (try win32_rt_base.write_cstr_u8_trunc(name_va, max_name_len.to_u64(), display_name)) {
+                .Ok(out) => out.written
+                .Err(_) => return false
+            }
+        }
+        name_len_written = low_u32(written)
+    }
+    let _ = guest_wr_u32(sym_va + 0x4C, name_len_written)
+    true
+}
+
+priv fn sym_from_addr_impl(
+    mut state: DbgImmState,
+    process: u64,
+    addr: u64,
+    displacement_out: u64,
+    sym_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    let .Some(sidx) = session_index(state, process) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if sym_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(sz) = guest_rd_u32(sym_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if sz != SYMBOL_INFO_SIZE {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let sym = match resolve_symbol_at_addr(mut state, process, sidx, addr) {
+        .Ok(s) => move s
+        .Err(err) => {
+            set_last_error(err)
+            return WIN32_FALSE
+        }
+    }
+    let disp = addr - sym.address
+    if !write_symbol_info(sym_va, wide, state.sym_options, sym) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if displacement_out != 0 {
+        let _ = guest_wr_u64(displacement_out, disp)
+    }
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+/// `SymFromAddr(hProcess, Address, Displacement, Symbol)`.
+pub fn sym_from_addr(
+    mut state: DbgImmState,
+    process: u64,
+    addr: u64,
+    displacement_out: u64,
+    sym_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    sym_from_addr_impl(mut state, process, addr, displacement_out, sym_va, false)
+}
+
+/// `SymFromAddrW(hProcess, Address, Displacement, Symbol)`.
+pub fn sym_from_addr_w(
+    mut state: DbgImmState,
+    process: u64,
+    addr: u64,
+    displacement_out: u64,
+    sym_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    sym_from_addr_impl(mut state, process, addr, displacement_out, sym_va, true)
+}
+
+/// `SymGetSymFromAddr64(hProcess, qwAddr, pdwDisplacement, Symbol)`.
+pub fn sym_get_sym_from_addr_64(
+    mut state: DbgImmState,
+    process: u64,
+    addr: u64,
+    displacement_out: u64,
+    sym_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    let .Some(sidx) = session_index(state, process) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if sym_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(sz) = guest_rd_u32(sym_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if sz != IMAGEHLP_SYMBOL64_SIZE || !is_valid_guest_span(sym_va, IMAGEHLP_SYMBOL64_SIZE.to_u64()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(max_len) = guest_rd_u32(sym_va + 0x18) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let sym = match resolve_symbol_at_addr(mut state, process, sidx, addr) {
+        .Ok(s) => move s
+        .Err(err) => {
+            set_last_error(err)
+            return WIN32_FALSE
+        }
+    }
+    let disp = addr - sym.address
+    let display_name = format_sym_name(state.sym_options, sym.name)
+    let _ = guest_wr_u64(sym_va + 0x08, sym.address)
+    let _ = guest_wr_u32(sym_va + 0x10, sym.size)
+    let _ = guest_wr_u32(sym_va + 0x14, sym.flags)
+    if max_len > 0u32 {
+        let name_va = sym_va + IMAGEHLP_SYMBOL64_NAME_OFFSET
+        if (try win32_rt_base.write_cstr_u8_trunc(name_va, max_len.to_u64(), display_name)).is_err() {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+    }
+    if displacement_out != 0 {
+        let _ = guest_wr_u64(displacement_out, disp)
+    }
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+priv fn sym_names_match(candidate: str, query: str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        std.text.eq_ignore_ascii_case(candidate, query)
+    } else {
+        candidate == query
+    }
+}
+
+priv fn sym_from_name_impl(
+    mut state: DbgImmState,
+    process: u64,
+    query: str,
+    sym_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    let .Some(sidx) = session_index(state, process) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if sym_va == 0 || query.is_empty() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(sz) = guest_rd_u32(sym_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if sz != SYMBOL_INFO_SIZE {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+
+    // Optional `module!symbol` filter (`!` is ASCII, guaranteed UTF-8 boundary).
+    let raw: [u8] = query
+    let bang = std.bytes.find_byte(raw, 0, raw.len(), '!')
+    let mod_filter: Option<str> = if bang < raw.len() {
+        let mv: view str = query[0..bang]
+        .Some(mv.to_owned())
+    } else {
+        .None
+    }
+    let sym_query: str = if bang < raw.len() {
+        let sv: view str = query[bang + 1..raw.len()]
+        sv.to_owned()
+    } else {
+        query.clone()
+    }
+    if sym_query.is_empty() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+
+    let ci = (state.sym_options & SYMOPT_CASE_INSENSITIVE) != 0u32
+    let mod_count = state.sessions[sidx].modules.len()
+    let matched_any_mod = false
+    for midx in 0u64..mod_count {
+        if mod_filter is .Some(mf) {
+            let mname = state.sessions[sidx].modules[midx].name
+            let mstem = derive_module_name(state.sessions[sidx].modules[midx].image_name, "")
+            if !std.text.eq_ignore_ascii_case(mname, mf) && !std.text.eq_ignore_ascii_case(mstem, mf) {
+                continue
+            }
+        }
+        matched_any_mod = true
+        ensure_module_exports_loaded(mut state, sidx, midx)
+        let base = state.sessions[sidx].modules[midx].base
+        let n_exp = state.sessions[sidx].modules[midx].exports.len()
+        for eidx in 0u64..n_exp {
+            let exp_name = state.sessions[sidx].modules[midx].exports[eidx].name
+            let hit = sym_names_match(exp_name, sym_query, ci)
+                || (exp_name.starts_with("?") && sym_names_match(undecorate_msvc_name(exp_name, UNDNAME_NAME_ONLY), sym_query, ci))
+            if hit {
+                let rva = state.sessions[sidx].modules[midx].exports[eidx].rva
+                let ord = state.sessions[sidx].modules[midx].exports[eidx].ordinal
+                let resolved = ResolvedSym {
+                    name: exp_name.clone()
+                    address: base + rva.to_u64()
+                    size: 0u32
+                    mod_base: base
+                    flags: SYMFLAG_EXPORT | SYMFLAG_FUNCTION
+                    index: ord
+                }
+                if !write_symbol_info(sym_va, wide, state.sym_options, resolved) {
+                    set_last_error(ERROR_INVALID_PARAMETER)
+                    return WIN32_FALSE
+                }
+                set_last_error(ERROR_SUCCESS)
+                return WIN32_TRUE
+            }
+        }
+    }
+
+    if DbgModuleHook.symbol_by_name(process, query) is .Some(hs) && !hs.name.is_empty() {
+        let resolved = ResolvedSym {
+            name: hs.name
+            address: hs.address
+            size: hs.size
+            mod_base: hs.mod_base
+            flags: SYMFLAG_FUNCTION
+            index: 0u32
+        }
+        if !write_symbol_info(sym_va, wide, state.sym_options, resolved) {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        set_last_error(ERROR_SUCCESS)
+        return WIN32_TRUE
+    }
+
+    if mod_filter.is_some() && !matched_any_mod {
+        set_last_error(ERROR_MOD_NOT_FOUND)
+    } else if mod_count == 0 {
+        set_last_error(ERROR_MOD_NOT_FOUND)
+    } else {
+        set_last_error(ERROR_NOT_FOUND)
+    }
+    WIN32_FALSE
+}
+
+/// `SymFromName(hProcess, Name, Symbol)`.
+pub fn sym_from_name(
+    mut state: DbgImmState,
+    process: u64,
+    name_va: u64,
+    sym_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    let .Some(q) = read_guest_cstr(name_va, MAX_UNDECORATE_LEN) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    sym_from_name_impl(mut state, process, q, sym_va, false)
+}
+
+/// `SymFromNameW(hProcess, Name, Symbol)`.
+pub fn sym_from_name_w(
+    mut state: DbgImmState,
+    process: u64,
+    name_va: u64,
+    sym_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    let .Some(q) = read_guest_wstr(name_va, MAX_UNDECORATE_LEN) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    sym_from_name_impl(mut state, process, q, sym_va, true)
+}
+
+priv fn sym_get_line_from_addr_impl(
+    state: DbgImmState,
+    process: u64,
+    displacement_out: u64,
+    line_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if session_index(state, process).is_none() {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if displacement_out == 0 || line_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(sz) = guest_rd_u32(line_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if sz != IMAGEHLP_LINE64_SIZE {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    // Honest failure: no PDB line-number stream is loaded.
+    set_last_error(ERROR_NOT_FOUND)
+    WIN32_FALSE
+}
+
+/// `SymGetLineFromAddr64(hProcess, qwAddr, pdwDisplacement, Line64)`.
+pub fn sym_get_line_from_addr_64(
+    state: DbgImmState,
+    process: u64,
+    _addr: u64,
+    displacement_out: u64,
+    line_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    sym_get_line_from_addr_impl(state, process, displacement_out, line_va)
+}
+
+/// `SymGetLineFromAddrW64(hProcess, qwAddr, pdwDisplacement, Line)`.
+pub fn sym_get_line_from_addr_w64(
+    state: DbgImmState,
+    process: u64,
+    _addr: u64,
+    displacement_out: u64,
+    line_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    sym_get_line_from_addr_impl(state, process, displacement_out, line_va)
+}
+
+// ---------------------------------------------------------------------------
+// Basic clean-room MSVC C++ decorated-name decoder
+// ---------------------------------------------------------------------------
+
+priv fn decode_msvc_primitive(raw: [u8], pos: u64) -> Option<(str, u64)> {
+    let n = raw.len()
+    if pos >= n { return .None }
+    let b = raw[pos]
+    if b == '_' {
+        if pos + 1 >= n { return .None }
+        let b2 = raw[pos + 1]
+        let ty: str = match b2 {
+            'N' => "bool"
+            'J' => "__int64"
+            'K' => "unsigned __int64"
+            'W' => "wchar_t"
+            _ => return .None
+        }
+        return .Some((ty, pos + 2))
+    }
+    let ty: str = match b {
+        'X' => "void"
+        'C' => "signed char"
+        'D' => "char"
+        'E' => "unsigned char"
+        'F' => "short"
+        'G' => "unsigned short"
+        'H' => "int"
+        'I' => "unsigned int"
+        'J' => "long"
+        'K' => "unsigned long"
+        'M' => "float"
+        'N' => "double"
+        'O' => "long double"
+        _ => return .None
+    }
+    .Some((ty, pos + 1))
+}
+
+priv fn decode_msvc_operator(raw: [u8], pos: u64) -> Option<(str, u8, u64)> {
+    // Returns `(label, kind, next_pos)` where kind: 0 = normal, 1 = ctor, 2 = dtor.
+    let n = raw.len()
+    if pos >= n { return .None }
+    let b = raw[pos]
+    if b == '0' { return .Some(("", 1u8, pos + 1)) }
+    if b == '1' { return .Some(("", 2u8, pos + 1)) }
+    if b == '_' {
+        if pos + 1 >= n { return .None }
+        let label: str = match raw[pos + 1] {
+            'U' => "operator new[]"
+            'V' => "operator delete[]"
+            '7' => "`vftable'"
+            '8' => "`vbtable'"
+            _ => return .None
+        }
+        return .Some((label, 0u8, pos + 2))
+    }
+    let label: str = match b {
+        '2' => "operator new"
+        '3' => "operator delete"
+        '4' => "operator="
+        '5' => "operator>>"
+        '6' => "operator<<"
+        '7' => "operator!"
+        '8' => "operator=="
+        '9' => "operator!="
+        'A' => "operator[]"
+        'C' => "operator->"
+        'D' => "operator*"
+        'E' => "operator++"
+        'F' => "operator--"
+        'G' => "operator-"
+        'H' => "operator+"
+        'R' => "operator()"
+        _ => return .None
+    }
+    .Some((label, 0u8, pos + 1))
+}
+
+priv fn read_msvc_ident(name: str, raw: [u8], pos: u64) -> Option<(str, u64)> {
+    let n = raw.len()
+    if pos >= n { return .None }
+    let at = std.bytes.find_byte(raw, pos, n, '@')
+    if at == n || at == pos { return .None }
+    // `pos` and `at` delimit ASCII `@`/`?` boundaries (verified valid UTF-8).
+    if !name.is_char_boundary(pos) || !name.is_char_boundary(at) { return .None }
+    let seg: view str = name[pos..at]
+    .Some((seg.to_owned(), at + 1))
+}
+
+/// Decode a basic MSVC-decorated C++ symbol (`?name@scope@@...`). Falls back
+/// cleanly to returning the raw input when `name` is unmangled or uses
+/// unsupported syntax.
+pub fn undecorate_msvc_name(name: str, flags: u32) -> str {
+    let raw: [u8] = name
+    let n = raw.len()
+    if n < 3 || raw[0] != '?' {
+        if (flags & UNDNAME_NO_LEADING_UNDERSCORES) != 0u32 && n > 1 && raw[0] == '_' {
+            let tail: view str = name[1..n]
+            return tail.to_owned()
+        }
+        return name.clone()
+    }
+    let pos: u64 = 1
+    let kind: u8 = 0u8
+    let backrefs: Vec<str> = []
+    let parts: Vec<str> = []
+
+    if raw[pos] == '?' {
+        let .Some((label, op_kind, next)) = decode_msvc_operator(raw, pos + 1) else {
+            return name.clone()
+        }
+        kind = op_kind
+        if op_kind == 0u8 {
+            parts.push(label)
+        }
+        pos = next
+    } else if pos + 1 < n && raw[pos] == '$' {
+        return name.clone()
+    } else {
+        let .Some((ident, next)) = read_msvc_ident(name, raw, pos) else {
+            return name.clone()
+        }
+        backrefs.push(ident.clone())
+        parts.push(move ident)
+        pos = next
+    }
+
+    // Read enclosing scope fragments until the terminating `@` (completing `@@`).
+    let saw_end = false
+    let guard: u64 = 0
+    while pos < n && guard < 128 {
+        guard += 1
+        let b = raw[pos]
+        if b == '@' {
+            saw_end = true
+            pos += 1
+            break
+        }
+        if b >= '0' && b <= '9' {
+            let idx = (b - '0').to_u64()
+            if idx >= backrefs.len() { return name.clone() }
+            parts.push(backrefs[idx].clone())
+            pos += 1
+            continue
+        }
+        if b == '?' {
+            // Anonymous / template / local nested scopes: fall back safely.
+            return name.clone()
+        }
+        let .Some((seg, next)) = read_msvc_ident(name, raw, pos) else {
+            return name.clone()
+        }
+        if backrefs.len() < 10 {
+            backrefs.push(seg.clone())
+        }
+        parts.push(move seg)
+        pos = next
+    }
+    if !saw_end || parts.is_empty() {
+        return name.clone()
+    }
+
+    // Build `outer::inner::leaf` (handling ctor/dtor from innermost class scope).
+    let qbuf = std.bytes.Bytes.new()
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        if qbuf.len() > 0 {
+            qbuf.push_str("::")
+        }
+        qbuf.push_str(parts[i])
+    }
+    if kind == 1u8 {
+        qbuf.push_str("::")
+        qbuf.push_str(parts[0])
+    } else if kind == 2u8 {
+        qbuf.push_str("::~")
+        qbuf.push_str(parts[0])
+    }
+    let qualified = std.bytes.Bytes.into_str(move qbuf) ?? name.clone()
+
+    if (flags & (UNDNAME_NAME_ONLY | UNDNAME_NO_ARGUMENTS)) != 0u32 || pos >= n {
+        return qualified
+    }
+
+    // Parse optional basic function type signature after `@@`.
+    let storage = raw[pos]
+    pos += 1
+    let access: str = ""
+    let member_kind: str = ""
+    let has_this = false
+    if storage == 'Y' {
+        has_this = false
+    } else if storage == 'Q' || storage == 'R' || storage == 'S' || storage == 'U' {
+        access = "public: "
+        if storage == 'S' {
+            member_kind = "static "
+        } else {
+            has_this = true
+            if storage == 'U' { member_kind = "virtual " }
+        }
+    } else if storage == 'I' || storage == 'J' || storage == 'K' || storage == 'M' {
+        access = "protected: "
+        if storage == 'K' {
+            member_kind = "static "
+        } else {
+            has_this = true
+            if storage == 'M' { member_kind = "virtual " }
+        }
+    } else if storage == 'A' || storage == 'B' || storage == 'C' || storage == 'E' {
+        access = "private: "
+        if storage == 'C' {
+            member_kind = "static "
+        } else {
+            has_this = true
+            if storage == 'E' { member_kind = "virtual " }
+        }
+    } else {
+        return qualified
+    }
+
+    let is_const_this = false
+    if has_this {
+        if pos < n && raw[pos] == 'E' {
+            pos += 1 // Win64 `__ptr64`
+        }
+        if pos >= n { return qualified }
+        let cv = raw[pos]
+        if cv == 'A' {
+            pos += 1
+        } else if cv == 'B' {
+            is_const_this = true
+            pos += 1
+        } else {
+            return qualified
+        }
+    }
+
+    if pos >= n { return qualified }
+    let cc: str = match raw[pos] {
+        'A' => "__cdecl"
+        'E' => "__thiscall"
+        'G' => "__stdcall"
+        'I' => "__fastcall"
+        'Q' => "__vectorcall"
+        _ => return qualified
+    }
+    pos += 1
+
+    let ret_type: str = ""
+    let has_ret = false
+    if kind == 1u8 || kind == 2u8 {
+        if pos >= n || raw[pos] != '@' { return qualified }
+        pos += 1
+    } else {
+        let .Some((rt, next_pos)) = decode_msvc_primitive(raw, pos) else {
+            return qualified
+        }
+        ret_type = rt
+        has_ret = true
+        pos = next_pos
+    }
+
+    let params: Vec<str> = []
+    if pos < n && raw[pos] == 'X' {
+        params.push("void")
+        pos += 1
+    } else {
+        let done = false
+        let pguard: u64 = 0
+        while pos < n && pguard < 64 {
+            pguard += 1
+            if raw[pos] == '@' {
+                pos += 1
+                done = true
+                break
+            }
+            if raw[pos] == 'Z' {
+                params.push("...")
+                pos += 1
+                done = true
+                break
+            }
+            let .Some((pt, next_pos)) = decode_msvc_primitive(raw, pos) else {
+                return qualified
+            }
+            params.push(pt)
+            pos = next_pos
+        }
+        if !done { return qualified }
+    }
+
+    // Expect trailing throw spec (`Z` or `X`).
+    if pos >= n || (raw[pos] != 'Z' && raw[pos] != 'X') {
+        return qualified
+    }
+
+    let out = std.bytes.Bytes.new()
+    if !access.is_empty() && (flags & UNDNAME_NO_ACCESS_SPECIFIERS) == 0u32 {
+        out.push_str(access)
+    }
+    if !member_kind.is_empty() && (flags & UNDNAME_NO_MEMBER_TYPE) == 0u32 {
+        out.push_str(member_kind)
+    }
+    if has_ret && (flags & UNDNAME_NO_FUNCTION_RETURNS) == 0u32 {
+        out.push_str(ret_type)
+        out.push_byte(' ')
+    }
+    if (flags & UNDNAME_NO_MS_KEYWORDS) == 0u32 {
+        out.push_str(cc)
+        out.push_byte(' ')
+    }
+    out.push_str(qualified)
+    out.push_byte('(')
+    for pi in 0u64..params.len() {
+        if pi > 0 { out.push_byte(',') }
+        out.push_str(params[pi])
+    }
+    out.push_byte(')')
+    if is_const_this {
+        out.push_str(" const")
+    }
+    std.bytes.Bytes.into_str(move out) ?? qualified
+}
+
+/// `UnDecorateSymbolName(name, outputString, maxStringLength, flags)`.
+pub fn undecorate_symbol_name(
+    name_va: u64,
+    output_va: u64,
+    max_len: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0 || output_va == 0 || max_len == 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(input) = read_guest_cstr(name_va, MAX_UNDECORATE_LEN) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let decoded = undecorate_msvc_name(input, flags)
+    match (try win32_rt_base.write_cstr_u8_trunc(output_va, max_len.to_u64(), decoded)) {
+        .Ok(out) => {
+            set_last_error(ERROR_SUCCESS)
+            low_u32(out.written)
+        }
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            0u32
+        }
+    }
+}
+
+/// `UnDecorateSymbolNameW(name, outputString, maxStringLength, flags)`.
+pub fn undecorate_symbol_name_w(
+    name_va: u64,
+    output_va: u64,
+    max_len: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0 || output_va == 0 || max_len == 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(input) = read_guest_wstr(name_va, MAX_UNDECORATE_LEN) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let decoded = undecorate_msvc_name(input, flags)
+    match (try win32_rt_base.write_wstr_u16_trunc(output_va, max_len.to_u64(), decoded)) {
+        .Ok(out) => {
+            set_last_error(ERROR_SUCCESS)
+            low_u32(out.written)
+        }
+        .Err(e) => {
+            set_last_error(e.win32_code())
+            0u32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `SymFunctionTableAccess64`, `StackWalk64`, and `MiniDumpWriteDump`
+// ---------------------------------------------------------------------------
+
+priv fn lookup_runtime_function_full(
+    state: DbgImmState,
+    process: u64,
+    addr: u64,
+) -> Option<(u64, pe_image.RuntimeFunction, u64)> needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    if addr == 0 { return .None }
+    if state.function_tables.lookup_raw(addr) is .Some(fl) {
+        return .Some((fl.image_base, fl.entry, fl.entry_addr))
+    }
+    if DbgModuleHook.runtime_function(process, addr) is .Some(rf_va) && rf_va != 0 {
+        if (try x86_eh.read_runtime_function_raw(rf_va)) is .Ok(rf) {
+            let base: u64 = if DbgModuleHook.module_by_addr(process, addr) is .Some(hm) {
+                hm.base
+            } else {
+                0
+            }
+            if base == 0 {
+                if session_index(state, process) is .Some(sidx) {
+                    if find_module_index_by_addr(state, sidx, addr) is .Some(midx) {
+                        base = state.sessions[sidx].modules[midx].base
+                    }
+                }
+            }
+            if base != 0 {
+                return .Some((base, rf, rf_va))
+            }
+        }
+    }
+    if session_index(state, process) is .Some(sidx) {
+        if find_module_index_by_addr(state, sidx, addr) is .Some(midx) {
+            let m = state.sessions[sidx].modules[midx]
+            if m.has_mapped_pe && (m.flags & SLMFLAG_VIRTUAL) == 0u32 {
+                if lookup_pe_pdata(m.base, m.size, addr) is .Some((rf, rf_va)) {
+                    return .Some((m.base, rf, rf_va))
+                }
+            }
+        }
+    }
+    if DbgModuleHook.module_by_addr(process, addr) is .Some(hm) && hm.has_mapped_pe {
+        if lookup_pe_pdata(hm.base, hm.size, addr) is .Some((rf, rf_va)) {
+            return .Some((hm.base, rf, rf_va))
+        }
+    }
+    .None
+}
+
+/// `SymFunctionTableAccess64(hProcess, AddrBase)`: return the guest VA of the
+/// `RUNTIME_FUNCTION` entry covering `addr_base`, or `0` for leaf / unknown frames.
+pub fn sym_function_table_access_64(
+    state: DbgImmState,
+    process: u64,
+    addr_base: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    if process == 0 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if DbgModuleHook.runtime_function(process, addr_base) is .Some(rf_va) && rf_va != 0 {
+        return rf_va
+    }
+    match lookup_runtime_function_full(state, process, addr_base) {
+        .Some((_, _, rf_va)) => rf_va
+        .None => 0
+    }
+}
+
+priv fn write_address64(base_va: u64, offset: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u64(base_va + 0x00, offset)
+    let _ = guest_wr_u16(base_va + 0x08, 0u16)
+    let _ = guest_wr_u16(base_va + 0x0A, 0u16)
+    let _ = guest_wr_u32(base_va + 0x0C, ADDR_MODE_FLAT)
+}
+
+@derive(Copy, Eq, Show)
+priv struct UnwindStep {
+    ok: bool
+    next_pc: u64
+    next_sp: u64
+    next_fp: u64
+    establisher: u64
+    rf_va: u64
+}
+
+priv fn unwind_one_amd64_frame(
+    state: DbgImmState,
+    process: u64,
+    mut ctx: win32_abi_core.Context,
+    is_return_addr: bool,
+) -> UnwindStep needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    let pc = ctx.rip
+    let sp = ctx.gpr[win32_abi_core.RSP]
+    let fp = ctx.gpr[win32_abi_core.RBP]
+    if pc == 0 || sp == 0 {
+        return UnwindStep { ok: false, next_pc: 0, next_sp: sp, next_fp: fp, establisher: fp, rf_va: 0 }
+    }
+    let lookup_pc = if is_return_addr && pc > 1 { pc - 1 } else { pc }
+    if lookup_runtime_function_full(state, process, lookup_pc) is .Some((img_base, rf, rf_va)) {
+        let trial = x86_eh.clone_context(ctx)
+        let res = try {
+            x86_eh.virtual_unwind_with(
+                win32_abi_core.UNW_FLAG_NHANDLER,
+                img_base,
+                pc,
+                rf,
+                mut trial,
+                !is_return_addr,
+            ) { addr, mut dst => guest_read_bytes(addr, mut dst) }?
+        }
+        if res is .Ok(info) {
+            let nsp = trial.gpr[win32_abi_core.RSP]
+            let nfp = trial.gpr[win32_abi_core.RBP]
+            let npc = trial.rip
+            let est = if info.establisher_frame != 0 { info.establisher_frame } else { fp }
+            ctx = move trial
+            return UnwindStep { ok: true, next_pc: npc, next_sp: nsp, next_fp: nfp, establisher: est, rf_va }
+        }
+    }
+    // Leaf-function fallback: pop return address from `[rsp]`.
+    let .Some(ret_pc) = guest_rd_u64(sp) else {
+        return UnwindStep { ok: false, next_pc: 0, next_sp: sp, next_fp: fp, establisher: fp, rf_va: 0 }
+    }
+    let .Some(next_sp) = checked_add64(sp, 8) else {
+        return UnwindStep { ok: false, next_pc: 0, next_sp: sp, next_fp: fp, establisher: fp, rf_va: 0 }
+    }
+    ctx.rip = ret_pc
+    ctx.gpr[win32_abi_core.RSP] = next_sp
+    UnwindStep { ok: true, next_pc: ret_pc, next_sp, next_fp: fp, establisher: fp, rf_va: 0 }
+}
+
+/// `StackWalk64(MachineType, hProcess, hThread, StackFrame, ContextRecord,
+/// ReadMemoryRoutine, FunctionTableAccessRoutine, GetModuleBaseRoutine,
+/// TranslateAddress)`.
+///
+/// Supports `IMAGE_FILE_MACHINE_AMD64` (`0x8664`) using the standard Win64
+/// `StackWalk64` protocol: call 1 emits the initial frame (`AddrPC`) and
+/// pre-populates `AddrReturn`; subsequent calls advance via `x86_eh` `.pdata`
+/// virtual unwind (or leaf `[rsp]` pop when no `RUNTIME_FUNCTION` matches),
+/// updating `AddrPC`, `AddrFrame`, `AddrStack`, `AddrReturn`, and the optional
+/// `ContextRecord` until `0` (returning `FALSE`). Custom guest callback
+/// function pointers are not invoked directly from pure Blood; built-in
+/// `port_guest_mem`, `x86_eh`, and `DbgModuleHook` lookups are used instead.
+pub fn stack_walk_64(
+    state: DbgImmState,
+    machine_type: u32,
+    process: u64,
+    _thread: u64,
+    stack_frame_va: u64,
+    context_va: u64,
+    _read_mem_cb: u64,
+    _fn_table_cb: u64,
+    _mod_base_cb: u64,
+    _translate_cb: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DbgModuleHook } {
+    if machine_type != pe_image.consts.IMAGE_FILE_MACHINE_AMD64.to_u32() || stack_frame_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !is_valid_guest_span(stack_frame_va, STACKFRAME64_SIZE) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(cur_pc) = guest_rd_u64(stack_frame_va + SF_OFF_ADDR_PC) else { return WIN32_FALSE }
+    let .Some(cur_ret) = guest_rd_u64(stack_frame_va + SF_OFF_ADDR_RETURN) else { return WIN32_FALSE }
+    let .Some(cur_fp) = guest_rd_u64(stack_frame_va + SF_OFF_ADDR_FRAME) else { return WIN32_FALSE }
+    let .Some(cur_sp) = guest_rd_u64(stack_frame_va + SF_OFF_ADDR_STACK) else { return WIN32_FALSE }
+    let .Some(started) = guest_rd_u64(stack_frame_va + SF_OFF_RESERVED0) else { return WIN32_FALSE }
+
+    let has_ctx = context_va != 0
+    let ctx = if has_ctx {
+        match (try x86_eh.read_context_raw(context_va)) {
+            .Ok(c) => move c
+            .Err(_) => {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return WIN32_FALSE
+            }
+        }
+    } else {
+        let c = win32_abi_core.Context.zeroed()
+        c.context_flags = win32_abi_core.CONTEXT_AMD64
+        c.rip = cur_pc
+        c.gpr[win32_abi_core.RSP] = cur_sp
+        c.gpr[win32_abi_core.RBP] = cur_fp
+        move c
+    }
+
+    if started != STACKWALK_STARTED_MAGIC {
+        // First call: emit the initial frame and peek one unwind step for `AddrReturn`.
+        let pc = if cur_pc != 0 { cur_pc } else { ctx.rip }
+        let sp = if cur_sp != 0 { cur_sp } else { ctx.gpr[win32_abi_core.RSP] }
+        let fp = if cur_fp != 0 { cur_fp } else { ctx.gpr[win32_abi_core.RBP] }
+        if pc == 0 {
+            write_address64(stack_frame_va + SF_OFF_ADDR_PC, 0)
+            write_address64(stack_frame_va + SF_OFF_ADDR_RETURN, 0)
+            return WIN32_FALSE
+        }
+        ctx.context_flags = ctx.context_flags & (std.u32.MAX ^ win32_abi_core.CONTEXT_UNWOUND_TO_CALL)
+        ctx.rip = pc
+        ctx.gpr[win32_abi_core.RSP] = sp
+        ctx.gpr[win32_abi_core.RBP] = fp
+        let peek = x86_eh.clone_context(ctx)
+        let step = unwind_one_amd64_frame(state, process, mut peek, false)
+        let ret_pc = if step.ok { step.next_pc } else { 0 }
+        write_address64(stack_frame_va + SF_OFF_ADDR_PC, pc)
+        write_address64(stack_frame_va + SF_OFF_ADDR_RETURN, ret_pc)
+        write_address64(stack_frame_va + SF_OFF_ADDR_FRAME, if step.rf_va != 0 { step.establisher } else { fp })
+        write_address64(stack_frame_va + SF_OFF_ADDR_STACK, sp)
+        let _ = guest_wr_u64(stack_frame_va + SF_OFF_FUNC_TABLE_ENTRY, step.rf_va)
+        let _ = guest_wr_u32(stack_frame_va + SF_OFF_FAR, 0u32)
+        let _ = guest_wr_u32(stack_frame_va + SF_OFF_VIRTUAL, 0u32)
+        let _ = guest_wr_u64(stack_frame_va + SF_OFF_RESERVED0, STACKWALK_STARTED_MAGIC)
+        let _ = guest_wr_u64(stack_frame_va + SF_OFF_RESERVED1, step.next_sp)
+        let _ = guest_wr_u64(stack_frame_va + SF_OFF_RESERVED2, step.next_fp)
+        if has_ctx {
+            let _ = (try x86_eh.write_context_raw(context_va, ctx)).is_ok()
+        }
+        set_last_error(ERROR_SUCCESS)
+        return WIN32_TRUE
+    }
+
+    // Subsequent call: advance from the previous frame to its caller.
+    if cur_pc == 0 || cur_ret == 0 {
+        write_address64(stack_frame_va + SF_OFF_ADDR_PC, 0)
+        write_address64(stack_frame_va + SF_OFF_ADDR_RETURN, 0)
+        let _ = guest_wr_u64(stack_frame_va + SF_OFF_RESERVED0, 0)
+        return WIN32_FALSE
+    }
+    let next_pc: u64 = 0
+    let next_sp: u64 = 0
+    let next_fp: u64 = 0
+    if has_ctx {
+        ctx.rip = cur_pc
+        ctx.gpr[win32_abi_core.RSP] = cur_sp
+        let prev_was_ret = (ctx.context_flags & win32_abi_core.CONTEXT_UNWOUND_TO_CALL) != 0u32
+        let adv = unwind_one_amd64_frame(state, process, mut ctx, prev_was_ret)
+        if !adv.ok {
+            write_address64(stack_frame_va + SF_OFF_ADDR_PC, 0)
+            write_address64(stack_frame_va + SF_OFF_ADDR_RETURN, 0)
+            let _ = guest_wr_u64(stack_frame_va + SF_OFF_RESERVED0, 0)
+            return WIN32_FALSE
+        }
+        next_pc = adv.next_pc
+        next_sp = adv.next_sp
+        next_fp = adv.next_fp
+        ctx.context_flags = ctx.context_flags | win32_abi_core.CONTEXT_UNWOUND_TO_CALL
+    } else {
+        next_pc = cur_ret
+        next_sp = guest_rd_u64(stack_frame_va + SF_OFF_RESERVED1) ?? 0
+        next_fp = guest_rd_u64(stack_frame_va + SF_OFF_RESERVED2) ?? cur_fp
+        ctx.rip = next_pc
+        ctx.gpr[win32_abi_core.RSP] = next_sp
+        ctx.gpr[win32_abi_core.RBP] = next_fp
+    }
+
+    // Stop cleanly at `0` or on a non-advancing corrupt stack pointer.
+    if next_pc == 0 || next_sp < cur_sp || (next_sp == cur_sp && next_pc == cur_pc) {
+        write_address64(stack_frame_va + SF_OFF_ADDR_PC, 0)
+        write_address64(stack_frame_va + SF_OFF_ADDR_RETURN, 0)
+        let _ = guest_wr_u64(stack_frame_va + SF_OFF_RESERVED0, 0)
+        return WIN32_FALSE
+    }
+
+    let peek = x86_eh.clone_context(ctx)
+    let peek_step = unwind_one_amd64_frame(state, process, mut peek, true)
+    let next_ret = if peek_step.ok { peek_step.next_pc } else { 0 }
+    write_address64(stack_frame_va + SF_OFF_ADDR_PC, next_pc)
+    write_address64(stack_frame_va + SF_OFF_ADDR_RETURN, next_ret)
+    write_address64(stack_frame_va + SF_OFF_ADDR_FRAME, if peek_step.rf_va != 0 { peek_step.establisher } else { next_fp })
+    write_address64(stack_frame_va + SF_OFF_ADDR_STACK, next_sp)
+    let _ = guest_wr_u64(stack_frame_va + SF_OFF_FUNC_TABLE_ENTRY, peek_step.rf_va)
+    let _ = guest_wr_u64(stack_frame_va + SF_OFF_RESERVED1, peek_step.next_sp)
+    let _ = guest_wr_u64(stack_frame_va + SF_OFF_RESERVED2, peek_step.next_fp)
+    if has_ctx {
+        let _ = (try x86_eh.write_context_raw(context_va, ctx)).is_ok()
+    }
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+/// `MiniDumpWriteDump(...)`: honest `FALSE` + `ERROR_NOT_SUPPORTED` (never
+/// fabricates an empty or invalid `MDMP` stream claiming success).
+pub fn mini_dump_write_dump(
+    _process: u64,
+    _process_id: u32,
+    _file: u64,
+    _dump_type: u32,
+    _exception_param: u64,
+    _user_stream_param: u64,
+    _callback_param: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERROR_NOT_SUPPORTED)
+    WIN32_FALSE
+}

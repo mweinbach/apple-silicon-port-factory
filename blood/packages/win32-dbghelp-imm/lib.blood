@@ -1,0 +1,523 @@
+/// Clean-room MIT/Apache-2.0 runtime core for `dbghelp.dll`, `imm32.dll`,
+/// `powrprof.dll`, and `wtsapi32.dll` (`win32_dbghelp_imm`).
+///
+/// All mutable state resides in caller-owned `DbgImmState` — zero mutable
+/// globals and zero new `port_guest_mem` TLS or global slots (Win32 `LastError`
+/// reuses `win32_rt_base.tls_set_last_error`, fast TLS slot `3`). Call
+/// `DbgImmState.destroy()` when tearing down a guest process to unmap the
+/// owned `GuestHeap` and clear tracked handles, sessions, and notifications.
+///
+/// Every guest-memory access treats guest addresses as unaligned (`align 1`)
+/// via `port_guest_mem` and `win32_rt_base` helpers with overflow-checked spans.
+namespace win32_dbghelp_imm
+
+/// Package ABI contract version for `win32_dbghelp_imm`.
+pub const ABI_VERSION: u32 = 1
+
+/// Default tagged `FnPtr` base used by `register_exports` (high non-user
+/// address tagged with ASCII `"DBG"`, disjoint from user space and sibling
+/// Win32 packages).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4442_4700_0000
+
+/// Byte stride between adjacent default dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Canonical lowercase DLL names registered by this package.
+pub const DBGHELP_DLL: str = "dbghelp.dll"
+pub const IMM32_DLL: str = "imm32.dll"
+pub const POWRPROF_DLL: str = "powrprof.dll"
+pub const WTSAPI32_DLL: str = "wtsapi32.dll"
+
+// ---------------------------------------------------------------------------
+// Tagged handle bit layout (disjoint from kernel, pseudo, HWND/HDC/T/R tags)
+// ---------------------------------------------------------------------------
+
+/// Mask selecting the 8-bit subsystem tag in bits `56..63`.
+pub const HANDLE_TAG_MASK: u64 = 0xFF00_0000_0000_0000
+/// Mask selecting the underlying 56-bit `win32_rt_base.HandleTable` handle.
+pub const HANDLE_PAYLOAD_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF
+
+/// Subsystem tag for `imm32` `HIMC` contexts (ASCII `'M'`, `0x4D << 56`).
+pub const HIMC_HANDLE_TAG: u64 = 0x4D00_0000_0000_0000
+/// Subsystem tag for `powrprof` `HPOWERNOTIFY` registrations (ASCII `'P'`, `0x50 << 56`).
+pub const POWER_NOTIFY_HANDLE_TAG: u64 = 0x5000_0000_0000_0000
+
+// ---------------------------------------------------------------------------
+// Shared Win32 / NTSTATUS constants
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_MOD_NOT_FOUND: u32 = win32_abi_core.ERROR_MOD_NOT_FOUND
+pub const ERROR_BAD_EXE_FORMAT: u32 = win32_abi_core.ERROR_BAD_EXE_FORMAT
+pub const ERROR_INVALID_ADDRESS: u32 = win32_abi_core.ERROR_INVALID_ADDRESS
+pub const ERROR_NOT_FOUND: u32 = win32_abi_core.ERROR_NOT_FOUND
+pub const ERROR_INVALID_WINDOW_HANDLE: u32 = win32_abi_core.ERROR_INVALID_WINDOW_HANDLE
+/// `ERROR_CTX_WINSTATION_NOT_FOUND` (`winerror.h`).
+pub const ERROR_CTX_WINSTATION_NOT_FOUND: u32 = 7022
+
+pub const STATUS_SUCCESS: i32 = win32_abi_core.STATUS_SUCCESS
+pub const STATUS_NOT_IMPLEMENTED: i32 = win32_abi_core.STATUS_NOT_IMPLEMENTED
+pub const STATUS_INVALID_PARAMETER: i32 = win32_abi_core.STATUS_INVALID_PARAMETER
+pub const STATUS_BUFFER_TOO_SMALL: i32 = win32_abi_core.STATUS_BUFFER_TOO_SMALL
+
+priv const LOW_U32_MASK: u64 = 0xFFFF_FFFF
+priv const LOW_U16_MASK: u64 = 0xFFFF
+priv const LOW_U8_MASK: u64 = 0xFF
+priv const MAX_GUEST_CSTR_BYTES: u64 = 65_536
+priv const MAX_GUEST_WSTR_UNITS: u64 = 32_768
+
+// ---------------------------------------------------------------------------
+// Pluggable module & symbol lookup hook (for `port_runner` -> `port_mapper`)
+// ---------------------------------------------------------------------------
+
+/// Module descriptor returned by `DbgModuleHook`.
+///
+/// Set `has_mapped_pe` to `true` only when `base` points to readable mapped
+/// guest PE32+ headers so standalone or synthetic test hooks with unmapped
+/// sentinel bases are never dereferenced.
+@derive(Eq, Show)
+pub struct HookModuleInfo {
+    pub base: u64
+    pub size: u32
+    pub time_date_stamp: u32 = 0
+    pub checksum: u32 = 0
+    pub name: str
+    pub image_path: str
+    pub has_mapped_pe: bool = false
+}
+
+/// Resolved symbol descriptor returned by `DbgModuleHook`.
+@derive(Eq, Show)
+pub struct HookSymbolInfo {
+    pub name: str
+    pub address: u64
+    pub size: u32 = 0
+    pub mod_base: u64
+}
+
+/// Optional host module and symbol resolution hook allowing a runner to wire
+/// live `port_mapper` state into `dbghelp.dll` without a circular dependency.
+pub service DbgModuleHook default DbgModuleHook.Empty {
+    fn list_modules(process: u64) -> Vec<HookModuleInfo>
+    fn module_by_addr(process: u64, addr: u64) -> Option<HookModuleInfo>
+    fn module_by_name(process: u64, name: str) -> Option<HookModuleInfo>
+    fn nearest_symbol(process: u64, addr: u64) -> Option<HookSymbolInfo>
+    fn symbol_by_name(process: u64, name: str) -> Option<HookSymbolInfo>
+    fn runtime_function(process: u64, addr: u64) -> Option<u64>
+}
+
+/// Default empty `DbgModuleHook` reporting no external modules or symbols.
+pub layer DbgModuleHook.Empty: DbgModuleHook {
+    fn list_modules(_process: u64) -> Vec<HookModuleInfo> { [] }
+    fn module_by_addr(_process: u64, _addr: u64) -> Option<HookModuleInfo> { .None }
+    fn module_by_name(_process: u64, _name: str) -> Option<HookModuleInfo> { .None }
+    fn nearest_symbol(_process: u64, _addr: u64) -> Option<HookSymbolInfo> { .None }
+    fn symbol_by_name(_process: u64, _name: str) -> Option<HookSymbolInfo> { .None }
+    fn runtime_function(_process: u64, _addr: u64) -> Option<u64> { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Configuration and owned subsystem state
+// ---------------------------------------------------------------------------
+
+/// Default logical CPU count reported by `CallNtPowerInformation(ProcessorInformation)`.
+pub const DEFAULT_LOGICAL_CPUS: u32 = 8
+/// Default nominal CPU clock frequency (MHz) reported by `ProcessorInformation`.
+pub const DEFAULT_CPU_MHZ: u32 = 3200
+/// Upper cap on `logical_cpus` accepted by `DbgImmConfig` (guards overflow/DoS).
+pub const MAX_LOGICAL_CPUS: u32 = 1024
+
+/// Host-configurable platform power parameters for `DbgImmState`.
+@derive(Copy, Eq, Show)
+pub struct DbgImmConfig {
+    /// `POWER_PLATFORM_ROLE` returned by `PowerDeterminePlatformRole*`
+    /// (`PLATFORM_ROLE_DESKTOP = 1` or `PLATFORM_ROLE_MOBILE = 2`).
+    pub platform_role: u32 = PLATFORM_ROLE_DESKTOP
+    /// Logical processor count reported by `ProcessorInformation` (clamped to `1..=1024`).
+    pub logical_cpus: u32 = DEFAULT_LOGICAL_CPUS
+    /// Nominal CPU frequency in MHz reported by `ProcessorInformation`.
+    pub cpu_mhz: u32 = DEFAULT_CPU_MHZ
+}
+
+/// Return the default `DbgImmConfig` (desktop role, 8 logical CPUs, 3200 MHz).
+pub fn DbgImmConfig.default_config() -> DbgImmConfig {
+    DbgImmConfig {
+        platform_role: PLATFORM_ROLE_DESKTOP
+        logical_cpus: DEFAULT_LOGICAL_CPUS
+        cpu_mhz: DEFAULT_CPU_MHZ
+    }
+}
+
+/// Owned, global-free runtime state for `dbghelp.dll`, `imm32.dll`,
+/// `powrprof.dll`, and `wtsapi32.dll` for one guest process instance.
+pub struct DbgImmState {
+    /// Owned 16-byte-aligned guest heap backing `PowerGetActiveScheme`,
+    /// `WTSQuerySessionInformation{A,W}`, and `WTSEnumerateSessions{A,W}`.
+    pub heap: win32_rt_base.GuestHeap
+    /// Dynamic/static `.pdata` function tables consulted by
+    /// `SymFunctionTableAccess64` and `StackWalk64`.
+    pub function_tables: x86_eh.FunctionTableRegistry
+    /// Global DbgHelp symbol option bitmask (`SYMOPT_*`).
+    pub sym_options: u32
+    /// Reported `POWER_PLATFORM_ROLE` value.
+    pub platform_role: u32
+    /// Reported logical processor count (`1..=MAX_LOGICAL_CPUS`).
+    pub logical_cpus: u32
+    /// Reported nominal processor clock frequency in MHz.
+    pub cpu_mhz: u32
+    priv sessions: Vec<SymSession>
+    priv imc_table: win32_rt_base.HandleTable<ImcContext>
+    priv hwnd_to_himc: Map<u64, u64>
+    priv hwnd_default_himc: Map<u64, u64>
+    priv imm_disabled_all: bool
+    priv imm_disabled_threads: Set<u32>
+    priv imm_tfs_disabled_all: bool
+    priv imm_tfs_disabled_threads: Set<u32>
+    priv power_notifies: win32_rt_base.HandleTable<PowerNotifyReg>
+    priv power_allocs: Set<u64>
+    priv wts_allocs: Set<u64>
+    priv wts_notify_hwnds: Map<u64, u32>
+    priv destroyed: bool
+}
+
+/// Create a new `DbgImmState` with `DbgImmConfig.default_config()`.
+pub fn DbgImmState.new() -> DbgImmState needs { port_guest_mem.GuestMemSys } fails { win32_rt_base.HeapError } {
+    DbgImmState.with_config(DbgImmConfig.default_config())?
+}
+
+/// Create a new `DbgImmState` using caller-supplied `config`.
+pub fn DbgImmState.with_config(
+    config: DbgImmConfig,
+) -> DbgImmState needs { port_guest_mem.GuestMemSys } fails { win32_rt_base.HeapError } {
+    let heap = win32_rt_base.GuestHeap.create(0, 0, 0)?
+    let cpus = clamp_logical_cpus(config.logical_cpus)
+    let mhz = if config.cpu_mhz == 0u32 { DEFAULT_CPU_MHZ } else { config.cpu_mhz }
+    DbgImmState {
+        heap: move heap
+        function_tables: x86_eh.FunctionTableRegistry.new()
+        sym_options: DEFAULT_SYM_OPTIONS
+        platform_role: config.platform_role
+        logical_cpus: cpus
+        cpu_mhz: mhz
+        sessions: []
+        imc_table: win32_rt_base.HandleTable.with_capacity(16)
+        hwnd_to_himc: Map.new()
+        hwnd_default_himc: Map.new()
+        imm_disabled_all: false
+        imm_disabled_threads: Set.new()
+        imm_tfs_disabled_all: false
+        imm_tfs_disabled_threads: Set.new()
+        power_notifies: win32_rt_base.HandleTable.with_capacity(8)
+        power_allocs: Set.new()
+        wts_allocs: Set.new()
+        wts_notify_hwnds: Map.new()
+        destroyed: false
+    }
+}
+
+priv fn clamp_logical_cpus(cpus: u32) -> u32 {
+    if cpus == 0u32 {
+        return 1u32
+    }
+    if cpus > MAX_LOGICAL_CPUS {
+        return MAX_LOGICAL_CPUS
+    }
+    cpus
+}
+
+/// Update the reported `POWER_PLATFORM_ROLE`.
+pub fn DbgImmState.set_platform_role(mut state: DbgImmState, role: u32) {
+    state.platform_role = role
+}
+
+/// Update the reported logical processor count (clamped to `1..=MAX_LOGICAL_CPUS`).
+pub fn DbgImmState.set_logical_cpus(mut state: DbgImmState, cpus: u32) {
+    state.logical_cpus = clamp_logical_cpus(cpus)
+}
+
+/// True after `DbgImmState.destroy()` has run.
+pub fn DbgImmState.is_destroyed(state: DbgImmState) -> bool {
+    state.destroyed
+}
+
+/// Number of currently active `dbghelp` symbol sessions.
+pub fn DbgImmState.session_count(state: DbgImmState) -> u64 {
+    state.sessions.len()
+}
+
+/// Number of currently live `imm32` `HIMC` contexts (default and user-created).
+pub fn DbgImmState.imc_count(state: DbgImmState) -> u64 {
+    state.imc_table.handle_count()
+}
+
+/// Number of currently registered `powrprof` suspend/resume notifications.
+pub fn DbgImmState.power_notify_count(state: DbgImmState) -> u64 {
+    state.power_notifies.handle_count()
+}
+
+/// Number of live `PowerGetActiveScheme` GUID blocks awaiting `free_power_alloc`.
+pub fn DbgImmState.power_alloc_count(state: DbgImmState) -> u64 {
+    state.power_allocs.len()
+}
+
+/// Number of live `wtsapi32` heap allocations awaiting `WTSFreeMemory`.
+pub fn DbgImmState.wts_alloc_count(state: DbgImmState) -> u64 {
+    state.wts_allocs.len()
+}
+
+/// Number of windows currently registered via `WTSRegisterSessionNotification`.
+pub fn DbgImmState.wts_notify_count(state: DbgImmState) -> u64 {
+    state.wts_notify_hwnds.len()
+}
+
+/// Free a GUID buffer previously returned by `PowerGetActiveScheme` (for
+/// wiring `LocalFree` in a host runner). Returns `true` if owned and freed.
+pub fn DbgImmState.free_power_alloc(
+    mut state: DbgImmState,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || ptr == 0 {
+        return false
+    }
+    if !state.power_allocs.remove(ptr) {
+        return false
+    }
+    (try state.heap.free(ptr)).is_ok()
+}
+
+/// Return current accounting statistics for `state`'s owned `GuestHeap`.
+pub fn DbgImmState.heap_stats(state: DbgImmState) -> win32_rt_base.HeapStats {
+    state.heap.stats()
+}
+
+/// Unmap the owned `GuestHeap` and clear all sessions, function tables, `HIMC`
+/// contexts, power notifications, and tracked WTS/power allocations. Idempotent.
+pub fn DbgImmState.destroy(mut state: DbgImmState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.sessions.clear()
+    state.function_tables.clear()
+    state.imc_table = win32_rt_base.HandleTable.new()
+    state.hwnd_to_himc.clear()
+    state.hwnd_default_himc.clear()
+    state.imm_disabled_all = false
+    state.imm_disabled_threads.clear()
+    state.imm_tfs_disabled_all = false
+    state.imm_tfs_disabled_threads.clear()
+    state.power_notifies = win32_rt_base.HandleTable.new()
+    state.power_allocs.clear()
+    state.wts_allocs.clear()
+    state.wts_notify_hwnds.clear()
+    if (try state.heap.destroy()) is .Err(e) {
+        set_last_error(e.win32_code())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic, handle tagging, thread/error, and unaligned guest I/O
+// ---------------------------------------------------------------------------
+
+priv fn low_u32(v: u64) -> u32 {
+    (v & LOW_U32_MASK).to_u32()
+}
+
+priv fn low_u16(v: u64) -> u16 {
+    (v & LOW_U16_MASK).to_u16()
+}
+
+priv fn low_u8(v: u64) -> u8 {
+    (v & LOW_U8_MASK).to_u8()
+}
+
+/// Encode a Win32 32-bit `BOOL` / `LONG` / `NTSTATUS` return value into Win64 `RAX`.
+pub fn i32_to_rax(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+/// Record a Win32 error code into `win32_rt_base`'s `TLS_SLOT_LAST_ERROR` (slot `3`).
+pub fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+/// Read the calling thread's Win32 error code from `TLS_SLOT_LAST_ERROR` (slot `3`).
+pub fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+priv fn current_tid_u32() -> u32 needs { port_guest_mem.GuestMemSys } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0 {
+        if checked_add64(teb_va, win32_abi_core.TEB_CLIENT_ID_THREAD) is .Some(tid_va) {
+            if guest_rd_u64(tid_va) is .Some(tid) {
+                let t32 = low_u32(tid)
+                if t32 != 0u32 && t32 != std.u32.MAX {
+                    return t32
+                }
+            }
+        }
+    }
+    let os_tid = low_u32(port_guest_mem.thr_self_id())
+    if os_tid == 0u32 || os_tid == std.u32.MAX { 1u32 } else { os_tid }
+}
+
+priv fn tag_handle(tag: u64, raw: u64) -> u64 {
+    tag | (raw & HANDLE_PAYLOAD_MASK)
+}
+
+/// Return `true` iff `h` carries `tag` in bits `56..63` and valid underlying
+/// `win32_rt_base.HandleTable` bits in `0..56`.
+pub fn has_handle_tag(h: u64, tag: u64) -> bool {
+    (h & HANDLE_TAG_MASK) == tag && win32_rt_base.is_valid_handle_bits(h & HANDLE_PAYLOAD_MASK)
+}
+
+priv fn untag_handle(h: u64, tag: u64) -> Option<u64> {
+    if !has_handle_tag(h, tag) {
+        return .None
+    }
+    .Some(h & HANDLE_PAYLOAD_MASK)
+}
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+priv fn checked_add32(a: u32, b: u32) -> Option<u32> {
+    (try port_bytes.checked_add_u32(a, b)).ok()
+}
+
+/// Return `true` iff `[addr, addr + len)` is non-null (when `len > 0`) and
+/// does not wrap `u64`.
+pub fn is_valid_guest_span(addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return true
+    }
+    if addr == 0 {
+        return false
+    }
+    checked_add64(addr, len - 1).is_some()
+}
+
+/// Read a byte from raw guest address `addr` (unaligned-safe).
+pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+/// Read a little-endian `u16` from unaligned raw guest address `addr`.
+pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 2) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+/// Read a little-endian `u32` from unaligned raw guest address `addr`.
+pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+/// Read a little-endian `u64` from unaligned raw guest address `addr`.
+pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+/// Write a byte to raw guest address `addr` (unaligned-safe).
+pub fn guest_wr_u8(addr: u64, val: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, val)
+    true
+}
+
+/// Write a little-endian `u16` to unaligned raw guest address `addr`.
+pub fn guest_wr_u16(addr: u64, val: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 2) { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, val)
+    true
+}
+
+/// Write a little-endian `u32` to unaligned raw guest address `addr`.
+pub fn guest_wr_u32(addr: u64, val: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, val)
+    true
+}
+
+/// Write a little-endian `u64` to unaligned raw guest address `addr`.
+pub fn guest_wr_u64(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, val)
+    true
+}
+
+/// Read `dst.len()` bytes from unaligned raw guest address `addr`.
+pub fn guest_read_bytes(addr: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = dst.len()
+    if !is_valid_guest_span(addr, n) { return false }
+    if n > 0 {
+        port_guest_mem.GuestMemSys.read_into(addr, mut dst, n)
+    }
+    true
+}
+
+/// Write `src` to unaligned raw guest address `addr`.
+pub fn guest_write_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if !is_valid_guest_span(addr, n) { return false }
+    if n > 0 {
+        port_guest_mem.GuestMemSys.write_from(addr, src, n)
+    }
+    true
+}
+
+/// Zero `len` bytes at raw guest address `addr`.
+pub fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, len) { return false }
+    if len > 0 {
+        port_guest_mem.GuestMemSys.zero(addr, len)
+    }
+    true
+}
+
+priv fn read_guest_cstr(addr: u64, max_bytes: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return .None }
+    (try win32_rt_base.read_cstr_u8_lossy(addr, max_bytes)).ok()
+}
+
+priv fn read_guest_wstr(addr: u64, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return .None }
+    (try win32_rt_base.read_wstr_u16_lossy(addr, max_units)).ok()
+}
+
+priv fn alloc_guest_bytes(
+    mut state: DbgImmState,
+    data: [u8],
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    let ptr = match (try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, data.len())) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e.win32_code())
+    }
+    if !guest_write_bytes(ptr, data) {
+        let _ = (try state.heap.free(ptr)).is_ok()
+        return .Err(ERROR_INVALID_ADDRESS)
+    }
+    .Ok(ptr)
+}
