@@ -1444,18 +1444,54 @@ test "shaders report classifies DXBC, unsupported, invalid, and DXIL blobs and c
         let trc_path = "${tmp.path()}/ok.trc"
         std.sys.Fs.write(trc_path, ok_trace)?
 
+        let has_metal_tc = discover_metal_toolchain_safe() is .Ok(_)
         let crep = inspect_and_compile_shaders(ok_trace.view_of(), ShaderOptions { compile_metallib: true })?
         assert crep.translated == 3u64
-        assert crep.metallib_compiled == 3u64
-        assert crep.metallib_failed == 0u64
-        assert crep.toolchain_error is .None
-        for i in 0u64..crep.entries.len() {
-            assert crep.entries[i].metallib_bytes is .Some(n) && n > 0u64
-        }
+        if has_metal_tc {
+            assert crep.metallib_compiled == 3u64
+            assert crep.metallib_failed == 0u64
+            assert crep.toolchain_error is .None
+            for i in 0u64..crep.entries.len() {
+                assert crep.entries[i].metallib_bytes is .Some(n) && n > 0u64
+            }
 
-        let cli_ok = run_args([trc_path, "--shaders", "--compile-metallib", "--strict"])
-        assert cli_ok.exit_code == EXIT_OK
-        assert cli_ok.stdout.contains("metallib=")
+            let cli_ok = run_args([trc_path, "--shaders", "--compile-metallib", "--strict"])
+            assert cli_ok.exit_code == EXIT_OK
+            assert cli_ok.stdout.contains("metallib=")
+        } else {
+            // Do not silently skip if `xcrun` reports both `metal` and `metallib` installed.
+            let m_cmd = std.sys.command("xcrun")
+            std.sys.arg(mut m_cmd, "-sdk")
+            std.sys.arg(mut m_cmd, "macosx")
+            std.sys.arg(mut m_cmd, "-f")
+            std.sys.arg(mut m_cmd, "metal")
+            let m_ok = match (try std.sys.Process.run_status(m_cmd)) {
+                .Ok(out) => match out.status { .Code { code } => code == 0u8, _ => false }
+                .Err(_) => false
+            }
+            let l_cmd = std.sys.command("xcrun")
+            std.sys.arg(mut l_cmd, "-sdk")
+            std.sys.arg(mut l_cmd, "macosx")
+            std.sys.arg(mut l_cmd, "-f")
+            std.sys.arg(mut l_cmd, "metallib")
+            let l_ok = match (try std.sys.Process.run_status(l_cmd)) {
+                .Ok(out) => match out.status { .Code { code } => code == 0u8, _ => false }
+                .Err(_) => false
+            }
+            assert !(m_ok && l_ok)
+
+            // CLT-only host without Xcode `metal`/`metallib`: assert honest failure.
+            assert crep.metallib_compiled == 0u64
+            assert crep.metallib_failed == 3u64
+            assert crep.toolchain_error is .Some(_)
+            for i in 0u64..crep.entries.len() {
+                assert crep.entries[i].metallib_bytes is .None
+            }
+
+            let cli_missing = run_args([trc_path, "--shaders", "--compile-metallib", "--strict"])
+            assert cli_missing.exit_code == EXIT_RUNTIME_ERROR
+            assert cli_missing.stderr.contains("metallib_failed=3")
+        }
 
         // Verify DXIL SM 6.x container classification & translation on repository fixture.
         let fx_candidates: [str; 3] = [
