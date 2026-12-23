@@ -79,12 +79,48 @@ priv struct IcSiteRecord {
     insn_rip: u64
 }
 
+priv const HOT_COUNTER_SLOTS: u64 = 8192u64
+priv const HOT_COUNTER_MASK: u64 = 8191u64
+priv const FAST_MAP_SLOTS: u64 = 8192u64
+priv const FAST_MAP_SHIFT: u32 = 51u32
+priv const FAST_MAP_MUL: u64 = 0x9E37_79B9_7F4A_7C15u64
+priv const FAST_FLAG_BAILOUT: u8 = 1u8
+priv const FAST_FLAG_EXT: u8 = 2u8
+priv const FAST_FLAG_STATIC_HOST: u8 = 4u8
+priv const FAST_FLAG_UNGUARDED_IC: u8 = 8u8
+
+@derive(Copy, Eq, Hash, Show)
+priv struct FastBlockSlot {
+    rip: u64
+    host_addr: u64
+    chain_addr: u64
+    gen: u32
+    insns: u32
+    flags: u8
+}
+
+priv fn empty_fast_slot() -> FastBlockSlot {
+    FastBlockSlot {
+        rip: 0u64
+        host_addr: 0u64
+        chain_addr: 0u64
+        gen: 0u32
+        insns: 0u32
+        flags: 0u8
+    }
+}
+
 priv struct JitExecInner {
     cache: x86_jit.JitCache
     cfg: x86_jit.JitRunConfig
     totals: x86_exec.JitBurstStats
     enable_ext: bool
     ic_capacity: u32
+    hot_threshold: u32
+    hot_counts: Vec<u32>
+    fast_map: Vec<FastBlockSlot>
+    fast_gen: u32
+    bailout_rips: Map<u64, bool>
     // 0 or 1 lazily allocated `PROT_RW` inline-cache table (in-place mutable slot).
     ic_table: Vec<x86_jit_ext.IcTable>
     ic_dirty: bool
@@ -154,6 +190,11 @@ priv fn state_with_ic_capacity(
             totals: x86_exec.JitBurstStats.zero()
             enable_ext: ext == .Enabled
             ic_capacity
+            hot_threshold: 0u32
+            hot_counts: Vec.new()
+            fast_map: Vec.new()
+            fast_gen: 1u32
+            bailout_rips: Map.new()
             ic_table: []
             ic_dirty: false
             ic_table_reset_needed: false
@@ -184,6 +225,50 @@ priv fn state_with_ic_capacity(
 /// counters outside the `JitRunnerLive` layer).
 pub fn JitExecState.share(state: JitExecState) -> JitExecState {
     JitExecState { inner: std.sync.Shared.share(state.inner) }
+}
+
+/// Require a cold block entry RIP to be reached `threshold` times before
+/// JIT-compiling it (`0` compiles on first execution, preserving eager mode).
+pub fn JitExecState.set_hot_threshold(state: JitExecState, threshold: u32) {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        slot.hot_threshold = threshold
+        if threshold > 0u32 && slot.hot_counts.is_empty() {
+            let v: Vec<u32> = Vec.with_capacity(HOT_COUNTER_SLOTS)
+            for _ in 0u64..HOT_COUNTER_SLOTS {
+                v.push(0u32)
+            }
+            slot.hot_counts = move v
+        }
+        if threshold > 0u32 && slot.fast_map.is_empty() {
+            let fm: Vec<FastBlockSlot> = Vec.with_capacity(FAST_MAP_SLOTS)
+            for _ in 0u64..FAST_MAP_SLOTS {
+                fm.push(empty_fast_slot())
+            }
+            slot.fast_map = move fm
+            if slot.fast_gen == 0u32 {
+                slot.fast_gen = 1u32
+            }
+        }
+    }
+}
+
+/// Construct a `JitExecState` with explicit inline-cache site capacity.
+pub fn JitExecState.with_ic_capacity(
+    cfg: x86_jit.JitRunConfig,
+    chaining: ChainingMode,
+    ext: ExtMode,
+    ic_capacity: u32,
+) -> JitExecState {
+    state_with_ic_capacity(cfg, chaining, ext, ic_capacity)
+}
+
+/// Construct a default `JitExecState` tuned with `hot_threshold` and `ic_capacity`.
+pub fn JitExecState.new_tuned(hot_threshold: u32, ic_capacity: u32) -> JitExecState {
+    let st = state_with_ic_capacity(x86_jit.JitRunConfig.default(), .Enabled, .Enabled, ic_capacity)
+    if hot_threshold > 0u32 {
+        st.set_hot_threshold(hot_threshold)
+    }
+    st
 }
 
 /// Return a snapshot of the underlying `x86_jit.JitCacheStats`.
@@ -308,6 +393,45 @@ priv fn runner_release_and_destroy(move state: JitExecState) needs { port_guest_
 // Internal helpers, `IcTable` lifecycle, and block compilation dispatch
 // ---------------------------------------------------------------------------
 
+@overflow(wrap)
+priv fn fast_map_idx(rip: u64) -> u64 {
+    (std.u64.wrapping_mul(rip, FAST_MAP_MUL) >> FAST_MAP_SHIFT) & (FAST_MAP_SLOTS - 1u64)
+}
+
+priv fn bump_fast_gen(mut slot: JitExecInner) {
+    let next = std.u32.wrapping_add(slot.fast_gen, 1u32)
+    if next == 0u32 {
+        slot.fast_gen = 1u32
+        for elem in mut slot.fast_map {
+            elem = empty_fast_slot()
+        }
+    } else {
+        slot.fast_gen = next
+    }
+}
+
+priv fn fast_map_store(
+    mut slot: JitExecInner,
+    rip: u64,
+    host_addr: u64,
+    chain_addr: u64,
+    insns: u32,
+    flags: u8,
+) {
+    if slot.fast_map.len() != FAST_MAP_SLOTS {
+        return
+    }
+    let idx = fast_map_idx(rip)
+    slot.fast_map[idx] = FastBlockSlot {
+        rip
+        host_addr
+        chain_addr
+        gen: slot.fast_gen
+        insns
+        flags
+    }
+}
+
 priv fn clear_meta_only(mut slot: JitExecInner) {
     slot.ext_block_rips = Map.new()
     slot.ext_block_list.clear()
@@ -316,6 +440,8 @@ priv fn clear_meta_only(mut slot: JitExecInner) {
     slot.ic_site_by_id = Map.new()
     slot.ic_site_list.clear()
     slot.free_ic_sites.clear()
+    slot.bailout_rips = Map.new()
+    bump_fast_gen(mut slot)
 }
 
 priv fn clear_locked_with_mem(
@@ -376,6 +502,7 @@ priv fn prune_evicted_metadata(mut slot: JitExecInner) needs { port_guest_mem.Gu
     }
     slot.ic_site_by_id = move new_ic_map
     slot.ic_site_list = move new_ic_list
+    bump_fast_gen(mut slot)
 
     if !slot.ic_table.is_empty() {
         match (try slot.ic_table[0u64].invalidate_all()) {
@@ -922,7 +1049,28 @@ priv fn run_burst_locked(
         let blk_static_host_call = false
         let blk_unguarded_ind_call = false
         let found = false
-        if slot.cache.lookup(rip) is .Some(blk) {
+        if slot.fast_map.len() == FAST_MAP_SLOTS {
+            let fe = slot.fast_map[fast_map_idx(rip)]
+            if fe.gen == slot.fast_gen && fe.rip == rip {
+                if (fe.flags & FAST_FLAG_BAILOUT) != 0u8 {
+                    pending_ic_site = .None
+                    if step_interp_detail(mut cpu, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                        return done
+                    }
+                    continue
+                }
+                host_addr = fe.host_addr
+                chain_addr = fe.chain_addr
+                blk_insns = fe.insns
+                blk_static_host_call = (fe.flags & FAST_FLAG_STATIC_HOST) != 0u8
+                blk_unguarded_ind_call = (fe.flags & FAST_FLAG_UNGUARDED_IC) != 0u8
+                if (fe.flags & FAST_FLAG_EXT) != 0u8 {
+                    slot.ext_block_hits += 1u64
+                }
+                found = true
+            }
+        }
+        if !found && slot.cache.lookup(rip) is .Some(blk) {
             host_addr = blk.host_addr
             chain_addr = blk.chain_entry_addr()
             blk_insns = blk.insn_count
@@ -934,12 +1082,37 @@ priv fn run_burst_locked(
                 && blk.exit_reason == .Call
                 && blk.branch_target == 0u64
                 && !slot.guarded_ic_call_rips.contains(rip)
-            if slot.ext_block_rips.contains(rip) {
+            let is_ext_hit = slot.ext_block_rips.contains(rip)
+            if is_ext_hit {
                 slot.ext_block_hits += 1u64
             }
+            let fflags: u8 = (if is_ext_hit { FAST_FLAG_EXT } else { 0u8 })
+                | (if blk_static_host_call { FAST_FLAG_STATIC_HOST } else { 0u8 })
+                | (if blk_unguarded_ind_call { FAST_FLAG_UNGUARDED_IC } else { 0u8 })
+            fast_map_store(mut slot, rip, host_addr, chain_addr, blk_insns, fflags)
             found = true
         }
         if !found {
+            if slot.bailout_rips.contains(rip) {
+                fast_map_store(mut slot, rip, 0u64, 0u64, 0u32, FAST_FLAG_BAILOUT)
+                pending_ic_site = .None
+                if step_interp_detail(mut cpu, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                    return done
+                }
+                continue
+            }
+            if slot.hot_threshold > 0u32 && slot.hot_counts.len() == HOT_COUNTER_SLOTS {
+                let hidx = (rip >> 2u64) & HOT_COUNTER_MASK
+                let hc = slot.hot_counts[hidx]
+                if hc < slot.hot_threshold {
+                    slot.hot_counts[hidx] = hc + 1u32
+                    pending_ic_site = .None
+                    if step_interp_detail(mut cpu, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+                        return done
+                    }
+                    continue
+                }
+            }
             let insns = match move (try x86_jit.decode_guest_block(
                 rip,
                 eff_opts.max_insns,
@@ -1007,6 +1180,8 @@ priv fn run_burst_locked(
                 .Error(e) => return .Error { err: e, stats }
                 .StepInterp => {
                     pending_ic_site = .None
+                    slot.bailout_rips.insert(rip, true)
+                    fast_map_store(mut slot, rip, 0u64, 0u64, 0u32, FAST_FLAG_BAILOUT)
                     if step_interp_detail(mut cpu, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                         return done
                     }
@@ -1014,6 +1189,8 @@ priv fn run_burst_locked(
                 }
                 .Bailout => {
                     pending_ic_site = .None
+                    slot.bailout_rips.insert(rip, true)
+                    fast_map_store(mut slot, rip, 0u64, 0u64, 0u32, FAST_FLAG_BAILOUT)
                     stats.bailouts += 1u64
                     if step_interp_detail(mut cpu, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                         return done
@@ -1214,6 +1391,10 @@ priv fn invalidate_state_range(
         if slot.ic_dirty || slot.ic_table_reset_needed {
             clear_locked_with_mem(mut slot, true)
         }
+        if len > 0u64 && !slot.bailout_rips.is_empty() {
+            slot.bailout_rips = Map.new()
+            bump_fast_gen(mut slot)
+        }
         if len == 0u64 || slot.cache.is_empty() {
             return (0u64, .None)
         }
@@ -1275,6 +1456,7 @@ priv fn state_insert_block_for_test(
     hook_va: u64,
 ) needs { port_guest_mem.GuestMemSys } fails { x86_exec.ExecError } {
     let err_opt: Option<x86_exec.ExecError> = std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        bump_fast_gen(mut slot)
         match (try slot.cache.insert_with(move block, true) { va => va == hook_va }) {
             .Ok(_) => .None
             .Err(e) => .Some(map_jit_err(e))

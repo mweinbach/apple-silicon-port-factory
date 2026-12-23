@@ -61,6 +61,10 @@ pub struct HookRegistry {
     priv entries: Map<u64, HookEntry>
     priv next_id: u64
     priv gen: u64
+    priv low_min: u64
+    priv low_max: u64
+    priv high_min: u64
+    priv high_max: u64
 }
 
 /// Create an empty `HookRegistry` (`next_id` starts at `1`).
@@ -69,7 +73,41 @@ pub fn HookRegistry.new() -> HookRegistry {
         entries: Map.new()
         next_id: 1u64
         gen: 1u64
+        low_min: std.u64.MAX
+        low_max: 0u64
+        high_min: std.u64.MAX
+        high_max: 0u64
     }
+}
+
+priv fn record_va_bounds(mut reg: HookRegistry, va: u64) {
+    if va < 0x8000_0000_0000_0000u64 {
+        if va < reg.low_min { reg.low_min = va }
+        if va > reg.low_max { reg.low_max = va }
+    } else {
+        if va < reg.high_min { reg.high_min = va }
+        if va > reg.high_max { reg.high_max = va }
+    }
+}
+
+priv fn rebuild_va_bounds(mut reg: HookRegistry) {
+    let lmin = std.u64.MAX
+    let lmax = 0u64
+    let hmin = std.u64.MAX
+    let hmax = 0u64
+    for va in reg.entries.keys_view() {
+        if va < 0x8000_0000_0000_0000u64 {
+            if va < lmin { lmin = va }
+            if va > lmax { lmax = va }
+        } else {
+            if va < hmin { hmin = va }
+            if va > hmax { hmax = va }
+        }
+    }
+    reg.low_min = lmin
+    reg.low_max = lmax
+    reg.high_min = hmin
+    reg.high_max = hmax
 }
 
 priv fn bump_local_gen(mut reg: HookRegistry) {
@@ -108,6 +146,7 @@ pub fn HookRegistry.register(
         flags
     }
     reg.entries.insert(va, HookEntry { meta: move meta, callback: .None })
+    record_va_bounds(mut reg, va)
     bump_local_gen(mut reg)
     id
 }
@@ -134,6 +173,7 @@ pub fn HookRegistry.register_meta(
         reg.next_id = if id.raw == std.u64.MAX { 0u64 } else { id.raw + 1u64 }
     }
     reg.entries.insert(va, HookEntry { meta: move meta, callback: .None })
+    record_va_bounds(mut reg, va)
     bump_local_gen(mut reg)
     id
 }
@@ -174,6 +214,7 @@ pub fn HookRegistry.register_callback(
         flags: flags | HOOK_FLAG_ANCHORED_CB
     }
     reg.entries.insert(va, HookEntry { meta: move meta, callback: .Some(callback) })
+    record_va_bounds(mut reg, va)
     bump_local_gen(mut reg)
     id
 }
@@ -182,6 +223,9 @@ pub fn HookRegistry.register_callback(
 pub fn HookRegistry.unregister(mut reg: HookRegistry, va: u64) -> bool {
     let removed = reg.entries.remove(va).is_some()
     if removed {
+        if va == reg.low_min || va == reg.low_max || va == reg.high_min || va == reg.high_max {
+            rebuild_va_bounds(mut reg)
+        }
         bump_local_gen(mut reg)
     }
     removed
@@ -191,6 +235,10 @@ pub fn HookRegistry.unregister(mut reg: HookRegistry, va: u64) -> bool {
 pub fn HookRegistry.clear(mut reg: HookRegistry) {
     if !reg.entries.is_empty() {
         reg.entries = Map.new()
+        reg.low_min = std.u64.MAX
+        reg.low_max = 0u64
+        reg.high_min = std.u64.MAX
+        reg.high_max = 0u64
         bump_local_gen(mut reg)
     }
 }
@@ -199,6 +247,13 @@ pub fn HookRegistry.clear(mut reg: HookRegistry) {
 /// `is_host_target: u64 -> bool` predicate signature).
 pub fn HookRegistry.is_host_target(reg: HookRegistry, va: u64) -> bool {
     if va == 0u64 || reg.entries.is_empty() {
+        return false
+    }
+    if va < 0x8000_0000_0000_0000u64 {
+        if va < reg.low_min || va > reg.low_max {
+            return false
+        }
+    } else if va < reg.high_min || va > reg.high_max {
         return false
     }
     reg.entries.contains(va)

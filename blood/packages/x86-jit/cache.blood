@@ -44,6 +44,7 @@ priv fn empty_block() -> CompiledBlock {
 /// `arena.close()` once execution finishes.
 pub struct JitCache {
     priv index: Map<u64, u64>
+    priv incoming: Map<u64, Vec<u64>>
     priv slots: Vec<CacheSlot>
     priv free_slots: Vec<u64>
     priv live_count: u64
@@ -65,6 +66,7 @@ pub fn JitCache.new() -> JitCache {
 pub fn JitCache.with_chaining(enable_chaining: bool) -> JitCache {
     JitCache {
         index: Map.new()
+        incoming: Map.new()
         slots: []
         free_slots: []
         live_count: 0u64
@@ -266,25 +268,59 @@ priv fn unpatch_slot_link(
     cache.links_unpatched += 1u64
 }
 
+priv fn record_incoming_edges(mut cache: JitCache, slot_idx: u64) {
+    let nl = cache.slots[slot_idx].block.links.len()
+    let j: u64 = 0u64
+    while j < nl {
+        let target_rip = cache.slots[slot_idx].block.links[j].target_rip
+        let list: Vec<u64> = cache.incoming.remove(target_rip) ?? []
+        if list.is_empty() || list[list.len() - 1u64] != slot_idx {
+            list.push(slot_idx)
+        }
+        cache.incoming.insert(target_rip, move list)
+        j += 1u64
+    }
+}
+
 priv fn unpatch_links_to_rip(
     mut cache: JitCache,
     target_rip: u64,
 ) needs { port_guest_mem.GuestMemSys } fails { JitError } {
-    let n = cache.slots.len()
-    let i: u64 = 0u64
-    while i < n {
-        if cache.slots[i].live && cache.slots[i].block.is_emitted() {
+    let .Ok(srcs) = try cache.incoming.get(target_rip) else {
+        return
+    }
+    let keep: Vec<u64> = Vec.with_capacity(srcs.len())
+    let pruned = false
+    for i in srcs {
+        if i < cache.slots.len() && cache.slots[i].live && cache.slots[i].block.is_emitted() {
             let nl = cache.slots[i].block.links.len()
+            let has_edge = false
             let j: u64 = 0u64
             while j < nl {
                 let link = cache.slots[i].block.links[j]
-                if link.target_rip == target_rip && link.patched_host_addr != 0u64 {
-                    unpatch_slot_link(mut cache, i, j)?
+                if link.target_rip == target_rip {
+                    has_edge = true
+                    if link.patched_host_addr != 0u64 {
+                        unpatch_slot_link(mut cache, i, j)?
+                    }
                 }
                 j += 1u64
             }
+            if has_edge {
+                keep.push(i)
+            } else {
+                pruned = true
+            }
+        } else {
+            pruned = true
         }
-        i += 1u64
+    }
+    if pruned {
+        if keep.is_empty() {
+            let _ = cache.incoming.remove(target_rip)
+        } else {
+            cache.incoming.insert(target_rip, move keep)
+        }
     }
 }
 
@@ -389,24 +425,45 @@ priv fn chain_slot_edges_with(
         j += 1u64
     }
 
-    // 2. Patch incoming links from other live blocks targeting `entry_rip`.
-    let n = cache.slots.len()
-    let i: u64 = 0u64
-    while i < n {
-        if i != slot_idx && cache.slots[i].live && cache.slots[i].block.is_emitted() {
-            let m = cache.slots[i].block.links.len()
-            let k: u64 = 0u64
-            while k < m {
-                let link = cache.slots[i].block.links[k]
-                if link.target_rip == entry_rip
-                    && !(self_is_host_entry && is_host_xfer_link(link.kind))
-                {
-                    try_patch_slot_link(mut cache, i, k, chain_addr)?
+    // 2. Patch incoming links from other live blocks targeting `entry_rip` (O(in-degree)).
+    if (try cache.incoming.get(entry_rip)) is .Ok(srcs) {
+        let keep: Vec<u64> = Vec.with_capacity(srcs.len())
+        let pruned = false
+        for i in srcs {
+            if i == slot_idx {
+                keep.push(i)
+                continue
+            }
+            if i < cache.slots.len() && cache.slots[i].live && cache.slots[i].block.is_emitted() {
+                let m = cache.slots[i].block.links.len()
+                let has_edge = false
+                let k: u64 = 0u64
+                while k < m {
+                    let link = cache.slots[i].block.links[k]
+                    if link.target_rip == entry_rip {
+                        has_edge = true
+                        if !(self_is_host_entry && is_host_xfer_link(link.kind)) {
+                            try_patch_slot_link(mut cache, i, k, chain_addr)?
+                        }
+                    }
+                    k += 1u64
                 }
-                k += 1u64
+                if has_edge {
+                    keep.push(i)
+                } else {
+                    pruned = true
+                }
+            } else {
+                pruned = true
             }
         }
-        i += 1u64
+        if pruned {
+            if keep.is_empty() {
+                let _ = cache.incoming.remove(entry_rip)
+            } else {
+                cache.incoming.insert(entry_rip, move keep)
+            }
+        }
     }
 }
 
@@ -438,6 +495,7 @@ priv fn insert_with_impl(
     cache.index.insert(entry_rip, slot_idx)
     cache.live_count += 1u64
     cache.inserts += 1u64
+    record_incoming_edges(mut cache, slot_idx)
     chain_slot_edges_with(mut cache, slot_idx, allow_host_targets, is_host_target)?
 }
 
@@ -543,6 +601,7 @@ pub fn JitCache.invalidate_range(
 pub fn JitCache.clear(mut cache: JitCache) {
     cache.invalidations += cache.live_count
     cache.index = Map.new()
+    cache.incoming = Map.new()
     cache.slots.clear()
     cache.free_slots.clear()
     cache.live_count = 0u64
