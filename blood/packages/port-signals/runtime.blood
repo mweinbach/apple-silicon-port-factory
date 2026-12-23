@@ -25,9 +25,14 @@ namespace port_signals
 // Lifecycle state-machine & C11 atomic constants (matching guest_mem.h)
 // ---------------------------------------------------------------------------
 
-priv const LIFE_UNINSTALLED: u64 = 0
-priv const LIFE_TRANSITIONING: u64 = 1
-priv const LIFE_INSTALLED: u64 = 2
+// `GLOBAL_SLOT_SIG_LIFECYCLE` layout:
+// - Bit 0 (`LIFE_LOCK_BIT`): transition mutex bit held by `install()`/`restore()`.
+// - Bits `SIG_MASK_ALL` (4, 5, 8, 10, 11): per-signal installed bitmask.
+//   Step C clears a signal's bit atomically via lock-free CAS after
+//   `sig_restore_async(sig)` so `is_installed()`/`install()` stay accurate if
+//   the restored handler resumes execution, and `restore()` clears each signal's
+//   bit independently without rolling back to all-installed on partial failure.
+priv const LIFE_LOCK_BIT: u64 = 1u64
 
 priv const ORD_ACQUIRE: u32 = 1
 priv const ORD_RELEASE: u32 = 2
@@ -82,31 +87,31 @@ pub struct SignalState {
 }
 
 // ---------------------------------------------------------------------------
-// Per-scope `GuardTrap` layout (304 bytes, 16-byte aligned)
+// Per-scope `GuardTrap` layout (352 bytes, 16-byte aligned)
 // ---------------------------------------------------------------------------
 
 /// Required alignment (bytes) for caller-supplied `GuardTrap` storage.
 pub const GUARD_TRAP_ALIGN: u64 = 16
 
-/// Total byte size of `GuardTrap` (`0x130` = 304 bytes, 16-byte aligned).
-pub const GUARD_TRAP_SIZE: u64 = 0x130
+/// Total byte size of `GuardTrap` (`0x160` = 352 bytes, 16-byte aligned).
+pub const GUARD_TRAP_SIZE: u64 = 0x160
 
 pub const TRAP_OFF_ANCHOR: u64 = 0x000
-pub const TRAP_OFF_PREV_TRAP: u64 = 0x0D0
-pub const TRAP_OFF_SIG_MASK: u64 = 0x0D8
-pub const TRAP_OFF_ARMED: u64 = 0x0E0
-pub const TRAP_OFF_FAULT_VALID: u64 = 0x0E4
-pub const TRAP_OFF_FAULT_SIG: u64 = 0x0E8
-pub const TRAP_OFF_FAULT_ESR: u64 = 0x0EC
-pub const TRAP_OFF_FAULT_NTSTATUS: u64 = 0x0F0
-pub const TRAP_OFF_FAULT_ACCESS_KIND: u64 = 0x0F4
-pub const TRAP_OFF_FAULT_ADDR: u64 = 0x0F8
-pub const TRAP_OFF_FAULT_PC: u64 = 0x100
-pub const TRAP_OFF_FAULT_LR: u64 = 0x108
-pub const TRAP_OFF_FAULT_SP: u64 = 0x110
-priv const TRAP_OFF_BODY_FN: u64 = 0x118
-priv const TRAP_OFF_BODY_ARG: u64 = 0x120
-priv const TRAP_OFF_BODY_RESULT: u64 = 0x128
+pub const TRAP_OFF_PREV_TRAP: u64 = 0x100
+pub const TRAP_OFF_SIG_MASK: u64 = 0x108
+pub const TRAP_OFF_ARMED: u64 = 0x110
+pub const TRAP_OFF_FAULT_VALID: u64 = 0x114
+pub const TRAP_OFF_FAULT_SIG: u64 = 0x118
+pub const TRAP_OFF_FAULT_ESR: u64 = 0x11C
+pub const TRAP_OFF_FAULT_NTSTATUS: u64 = 0x120
+pub const TRAP_OFF_FAULT_ACCESS_KIND: u64 = 0x124
+pub const TRAP_OFF_FAULT_ADDR: u64 = 0x128
+pub const TRAP_OFF_FAULT_PC: u64 = 0x130
+pub const TRAP_OFF_FAULT_LR: u64 = 0x138
+pub const TRAP_OFF_FAULT_SP: u64 = 0x140
+priv const TRAP_OFF_BODY_FN: u64 = 0x148
+priv const TRAP_OFF_BODY_ARG: u64 = 0x150
+priv const TRAP_OFF_BODY_RESULT: u64 = 0x158
 
 /// 16-byte-aligned fault-trap frame embedding `x86_eh.AnchorNode` at offset `0`
 /// so its base VA can be passed directly to `x86_eh.anchor_enter_chained` and
@@ -277,7 +282,20 @@ priv fn portsig_handler(
                     port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_SIG_TRAP, 0u64)
 
                     let sp = port_guest_mem.GuestMemSys.rd_u64(ss_base + SS_OFF_SP)
-                    let packed = classify_fault_packed(sig, fault_addr, pc, esr)
+                    let esr_ec = (esr >> 26u32) & 0x3Fu32
+                    let is_abort = esr_ec == EC_DABT_LOW
+                        || esr_ec == EC_DABT_CUR
+                        || esr_ec == EC_IABT_LOW
+                        || esr_ec == EC_IABT_CUR
+                    let eff_fault_addr = if esr_matches_signal(sig, esr)
+                        && is_abort
+                        && (esr & ESR_DABT_FNV_BIT) != 0u32
+                    {
+                        0u64
+                    } else {
+                        fault_addr
+                    }
+                    let packed = classify_fault_packed(sig, eff_fault_addr, pc, esr)
                     let nt = (packed & 0xFFFF_FFFFu64).to_u32()
                     let kind_raw = (packed >> 32u64).to_u32()
 
@@ -285,7 +303,7 @@ priv fn portsig_handler(
                     port_guest_mem.GuestMemSys.wr_u32(matched + TRAP_OFF_FAULT_ESR, esr)
                     port_guest_mem.GuestMemSys.wr_u32(matched + TRAP_OFF_FAULT_NTSTATUS, nt)
                     port_guest_mem.GuestMemSys.wr_u32(matched + TRAP_OFF_FAULT_ACCESS_KIND, kind_raw)
-                    port_guest_mem.GuestMemSys.wr_u64(matched + TRAP_OFF_FAULT_ADDR, fault_addr)
+                    port_guest_mem.GuestMemSys.wr_u64(matched + TRAP_OFF_FAULT_ADDR, eff_fault_addr)
                     port_guest_mem.GuestMemSys.wr_u64(matched + TRAP_OFF_FAULT_PC, pc)
                     port_guest_mem.GuestMemSys.wr_u64(matched + TRAP_OFF_FAULT_LR, lr)
                     port_guest_mem.GuestMemSys.wr_u64(matched + TRAP_OFF_FAULT_SP, sp)
@@ -314,8 +332,27 @@ priv fn portsig_handler(
         }
     }
 
-    // Step C: Unhandled signal — restore prior/default action and never swallow.
+    // Step C: Unhandled signal — restore prior/default action, clear its bit in
+    // `GLOBAL_SLOT_SIG_LIFECYCLE`, and never swallow.
     port_guest_mem.GuestMemSys.sig_restore_async(sig)
+    let cbit = sig_mask_bit(sig)
+    if cbit != 0u64 {
+        let keep_mask = 0xFFFF_FFFF_FFFF_FFFFu64 ^ cbit
+        let cur_life = port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_SIG_LIFECYCLE)
+        let tries: u64 = 0u64
+        while (cur_life & cbit) != 0u64 && tries < 64u64 {
+            let exp = cur_life
+            if port_guest_mem.GuestMemSys.global_cas(
+                GLOBAL_SLOT_SIG_LIFECYCLE,
+                mut exp,
+                cur_life & keep_mask,
+            ) != 0i32 {
+                break
+            }
+            cur_life = exp
+            tries += 1u64
+        }
+    }
     if should_reraise_unhandled(sig, esr) {
         let _ = port_guest_mem.GuestMemSys.sig_raise(sig)
     }
@@ -356,7 +393,8 @@ priv fn ensure_signal_state() -> u64 needs { port_guest_mem.GuestMemSys, SignalS
     }
     let bounds = port_guest_mem.probe_bounds()
     let recover_fn = SignalSyms.recover().raw()
-    let ps = port_guest_mem.page_size()
+    let raw_ps = port_guest_mem.page_size()
+    let ps = if raw_ps == 0u64 { 4096u64 } else { raw_ps }
     let page = try {
         port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
     } catch {
@@ -396,80 +434,180 @@ pub fn install_altstack(bytes: u64) needs { port_guest_mem.GuestMemSys } fails {
     }
 }
 
+priv fn lifecycle_backoff(
+    spin: u32,
+    mut flag_opt: Option<std.sync.WaitFlag>,
+) needs { port_guest_mem.GuestMemSys } {
+    if spin < 64u32 {
+        port_guest_mem.fence(.Acquire)
+        return
+    }
+    let taken = std.mem.replace(mut flag_opt, .None)
+    let flag = match move taken {
+        .Some(f) => move f
+        .None => std.sync.WaitFlag.new()
+    }
+    let _ = flag.wait_timeout(1_000u64)
+    flag_opt = .Some(move flag)
+}
+
+priv fn close_lifecycle_flag(mut flag_opt: Option<std.sync.WaitFlag>) {
+    if move std.mem.replace(mut flag_opt, .None) is .Some(flag) {
+        flag.close()
+    }
+}
+
+priv fn lifecycle_set_bits(bits: u64) needs { port_guest_mem.GuestMemSys } {
+    let cur = port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_SIG_LIFECYCLE)
+    while true {
+        let desired = cur | bits
+        if desired == cur {
+            return
+        }
+        let exp = cur
+        if port_guest_mem.GuestMemSys.global_cas(GLOBAL_SLOT_SIG_LIFECYCLE, mut exp, desired) != 0i32 {
+            return
+        }
+        cur = exp
+    }
+}
+
+priv fn lifecycle_clear_bits(bits: u64) needs { port_guest_mem.GuestMemSys } {
+    let keep = std.u64.MAX ^ bits
+    let cur = port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_SIG_LIFECYCLE)
+    while true {
+        let desired = cur & keep
+        if desired == cur {
+            return
+        }
+        let exp = cur
+        if port_guest_mem.GuestMemSys.global_cas(GLOBAL_SLOT_SIG_LIFECYCLE, mut exp, desired) != 0i32 {
+            return
+        }
+        cur = exp
+    }
+}
+
 /// Install the `port_signals` handler for `SIGSEGV`, `SIGBUS`, `SIGILL`,
 /// `SIGFPE`, and `SIGTRAP`.
 ///
 /// Idempotent and synchronized across concurrent callers via
 /// `GLOBAL_SLOT_SIG_LIFECYCLE`. Publishes the immutable `SignalState`
 /// (`probe_begin`, `probe_end`, `recover_fn`) into `GLOBAL_SLOT_SIG_STATE`
-/// before calling `aspf_sig_install`. Also primes the calling thread's fast TLS
-/// slot; worker threads should call `install_altstack(0)` before executing
+/// before calling `aspf_sig_install_one`. Also primes the calling thread's fast
+/// TLS slot; worker threads should call `install_altstack(0)` before executing
 /// faulting code.
 pub fn install() needs { port_guest_mem.GuestMemSys, SignalSyms } fails { SignalError } {
     prime_thread_tls()
+    let wait_flag: Option<std.sync.WaitFlag> = .None
+    defer close_lifecycle_flag(mut wait_flag)
+    let spin: u32 = 0u32
     while true {
-        let expected: u64 = LIFE_UNINSTALLED
+        let cur = port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_SIG_LIFECYCLE)
+        if (cur & LIFE_LOCK_BIT) != 0u64 {
+            lifecycle_backoff(spin, mut wait_flag)
+            spin = if spin < 64u32 { spin + 1u32 } else { spin }
+            continue
+        }
+        if (cur & SIG_MASK_ALL) == SIG_MASK_ALL {
+            return
+        }
+        let expected = cur
         if port_guest_mem.GuestMemSys.global_cas(
             GLOBAL_SLOT_SIG_LIFECYCLE,
             mut expected,
-            LIFE_TRANSITIONING,
+            cur | LIFE_LOCK_BIT,
         ) != 0i32 {
             break
         }
-        if expected == LIFE_INSTALLED {
-            return
-        }
     }
-    try {
-        let _ = ensure_signal_state()?
-    } catch {
-        e => {
-            port_guest_mem.GuestMemSys.global_store(GLOBAL_SLOT_SIG_LIFECYCLE, LIFE_UNINSTALLED)
-            fail e
-        }
-    }
+    defer lifecycle_clear_bits(LIFE_LOCK_BIT)
+    let _ = ensure_signal_state()?
     let handler_fn = SignalSyms.handler()
-    try {
-        port_guest_mem.sig_install(.Some(handler_fn))?
-    } catch {
-        e => {
-            port_guest_mem.GuestMemSys.global_store(GLOBAL_SLOT_SIG_LIFECYCLE, LIFE_UNINSTALLED)
-            fail .Mem(e)
+    let sigs: [i32; 5] = [SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP]
+    let newly: [i32; 5] = [0i32; 5]
+    let newly_count: u64 = 0u64
+    for i in 0u64..5u64 {
+        let sig = sigs[i]
+        let bit = sig_mask_bit(sig)
+        if (port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_SIG_LIFECYCLE) & bit) != 0u64 {
+            continue
+        }
+        // Set bit before installing so a concurrent Step C arriving immediately
+        // after `sig_install_one` clears it cleanly rather than racing ahead.
+        lifecycle_set_bits(bit)
+        match (try port_guest_mem.sig_install_one(sig, .Some(handler_fn))) {
+            .Ok(_) => {
+                newly[newly_count] = sig
+                newly_count += 1u64
+            }
+            .Err(e) => {
+                lifecycle_clear_bits(bit)
+                let j = newly_count
+                while j > 0u64 {
+                    j -= 1u64
+                    let prev_sig = newly[j]
+                    if (try port_guest_mem.sig_restore_one(prev_sig)).is_ok() {
+                        lifecycle_clear_bits(sig_mask_bit(prev_sig))
+                    }
+                }
+                fail .Mem(e)
+            }
         }
     }
-    port_guest_mem.GuestMemSys.global_store(GLOBAL_SLOT_SIG_LIFECYCLE, LIFE_INSTALLED)
 }
 
 /// Restore the previously saved (or default) handlers for all five managed
-/// signals. Idempotent and synchronized across concurrent callers.
+/// signals. Idempotent and synchronized across concurrent callers. On partial
+/// failure, preserves only the bits of signals that failed to restore so
+/// `is_installed()` and subsequent `install()`/`restore()` calls stay accurate.
 pub fn restore() needs { port_guest_mem.GuestMemSys } fails { SignalError } {
+    let wait_flag: Option<std.sync.WaitFlag> = .None
+    defer close_lifecycle_flag(mut wait_flag)
+    let spin: u32 = 0u32
     while true {
-        let expected: u64 = LIFE_INSTALLED
+        let cur = port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_SIG_LIFECYCLE)
+        if (cur & LIFE_LOCK_BIT) != 0u64 {
+            lifecycle_backoff(spin, mut wait_flag)
+            spin = if spin < 64u32 { spin + 1u32 } else { spin }
+            continue
+        }
+        if (cur & SIG_MASK_ALL) == 0u64 {
+            return
+        }
+        let expected = cur
         if port_guest_mem.GuestMemSys.global_cas(
             GLOBAL_SLOT_SIG_LIFECYCLE,
             mut expected,
-            LIFE_TRANSITIONING,
+            cur | LIFE_LOCK_BIT,
         ) != 0i32 {
             break
         }
-        if expected == LIFE_UNINSTALLED {
-            return
+    }
+    defer lifecycle_clear_bits(LIFE_LOCK_BIT)
+    let sigs: [i32; 5] = [SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP]
+    let first_err: Option<port_guest_mem.MemError> = .None
+    for i in 0u64..5u64 {
+        let sig = sigs[i]
+        match (try port_guest_mem.sig_restore_one(sig)) {
+            .Ok(_) => lifecycle_clear_bits(sig_mask_bit(sig))
+            .Err(e) => {
+                if first_err.is_none() {
+                    first_err = .Some(e)
+                }
+            }
         }
     }
-    try {
-        port_guest_mem.sig_install(.None)?
-    } catch {
-        e => {
-            port_guest_mem.GuestMemSys.global_store(GLOBAL_SLOT_SIG_LIFECYCLE, LIFE_INSTALLED)
-            fail .Mem(e)
-        }
+    if first_err is .Some(err) {
+        fail .Mem(err)
     }
-    port_guest_mem.GuestMemSys.global_store(GLOBAL_SLOT_SIG_LIFECYCLE, LIFE_UNINSTALLED)
 }
 
-/// Return `true` iff the `port_signals` handler is currently installed.
+/// Return `true` iff the `port_signals` handler is currently installed for all
+/// five managed signals and no transition is in flight.
 pub fn is_installed() -> bool needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_SIG_LIFECYCLE) == LIFE_INSTALLED
+    (port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_SIG_LIFECYCLE) & (LIFE_LOCK_BIT | SIG_MASK_ALL))
+        == SIG_MASK_ALL
 }
 
 /// Return the cached guarded-probe bounds stored in `GLOBAL_SLOT_SIG_STATE`,

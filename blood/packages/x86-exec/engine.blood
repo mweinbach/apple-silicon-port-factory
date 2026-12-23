@@ -165,6 +165,21 @@ pub fn ExecEngine.close(mut engine: ExecEngine) needs { port_guest_mem.GuestMemS
         engine.call_arena_base = 0u64
         engine.call_arena_bytes = 0u64
         engine.call_arena_slots = 0u64
+        // Clear any stale fast TLS slots on this thread pointing at the arena being freed
+        // (for instance after a non-local `anchor_jump` skipped `exec_loop`'s `defer`).
+        if port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CALL_ARENA) == base {
+            port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_ARENA, 0u64)
+            port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_ARENA_CAP, 0u64)
+            port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_DEPTH, 0u64)
+        }
+        let tls_cpu = port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CUR_CPU)
+        if tls_cpu >= base && tls_cpu - base < bytes {
+            port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CUR_CPU, 0u64)
+        }
+        let tls_ctx = port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CALL_CTX)
+        if tls_ctx >= base && tls_ctx - base < bytes {
+            port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_CTX, 0u64)
+        }
         if (try port_guest_mem.vm_free(base, bytes)) is .Err(e) {
             if first_err.is_none() {
                 first_err = .Some(map_mem_err(e))
@@ -378,6 +393,13 @@ priv fn run_anchored_callback(
     (.Some(outcome), .None)
 }
 
+@derive(Copy)
+priv enum ApplyResult {
+    Continue
+    Redirected { new_rip: u64 }
+    Stop(ExecStop)
+}
+
 priv fn apply_outcome(
     outcome: HostCallOutcome,
     call: HostCall,
@@ -387,7 +409,7 @@ priv fn apply_outcome(
     orig_rsp: u64,
     steps: u64,
     allow_anchored: bool,
-) -> Option<ExecStop> needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+) -> ApplyResult needs { port_guest_mem.GuestMemSys } fails { ExecError } {
     match outcome {
         .Return { rax } => {
             cpu.write_gpr(.RAX, rax)
@@ -395,30 +417,30 @@ priv fn apply_outcome(
             // Note: do NOT adjust `RSP`; `x86_interp` leaves `RSP` at shadow-space base
             // for both `call` and tail `jmp`/`jcc`.
             if call.return_rip == sentinel {
-                return .Some(make_returned_stop(mut cpu, orig_rsp, steps))
+                return .Stop(make_returned_stop(mut cpu, orig_rsp, steps))
             }
-            .None
+            .Continue
         }
         .ReturnXmm { rax, xmm0_lo, xmm0_hi } => {
             cpu.write_gpr(.RAX, rax)
             cpu.xmm_set(0u8, xmm0_lo, xmm0_hi)
             cpu.rip = call.return_rip
             if call.return_rip == sentinel {
-                return .Some(make_returned_stop(mut cpu, orig_rsp, steps))
+                return .Stop(make_returned_stop(mut cpu, orig_rsp, steps))
             }
-            .None
+            .Continue
         }
         .ReturnCpu => {
             cpu.rip = call.return_rip
             if call.return_rip == sentinel {
-                return .Some(make_returned_stop(mut cpu, orig_rsp, steps))
+                return .Stop(make_returned_stop(mut cpu, orig_rsp, steps))
             }
-            .None
+            .Continue
         }
         .Redirect { new_rip } => {
             if new_rip == 0u64 {
                 cpu.rip = 0u64
-                return .Some(.Fault {
+                return .Stop(.Fault {
                     status: win32_abi_core.EXCEPTION_ACCESS_VIOLATION
                     addr: 0u64
                     rip: call.call_rip
@@ -427,9 +449,9 @@ priv fn apply_outcome(
             }
             cpu.rip = new_rip
             if new_rip == sentinel {
-                return .Some(make_returned_stop(mut cpu, orig_rsp, steps))
+                return .Stop(make_returned_stop(mut cpu, orig_rsp, steps))
             }
-            .None
+            .Redirected { new_rip }
         }
         .CallAnchored { callback, user_ctx } => {
             if !allow_anchored {
@@ -437,18 +459,18 @@ priv fn apply_outcome(
             }
             let (opt_out, opt_stop) = run_anchored_callback(slot, call, callback, user_ctx, mut cpu, steps)?
             if opt_stop is .Some(stop) {
-                return .Some(stop)
+                return .Stop(stop)
             }
             if opt_out is .Some(inner) {
                 return apply_outcome(inner, call, slot, mut cpu, sentinel, orig_rsp, steps, false)?
             }
             fail .InvalidHostOutcome { tag: OUTCOME_TAG_UNSET }
         }
-        .Exit { code } => .Some(.Exited { code, steps })
-        .Fault { status, addr } => .Some(.Fault { status, addr, rip: call.call_rip, steps })
+        .Exit { code } => .Stop(.Exited { code, steps })
+        .Fault { status, addr } => .Stop(.Fault { status, addr, rip: call.call_rip, steps })
         .Unwind { code } => {
             let norm = if code == 0u64 { 1u64 } else { code }
-            .Some(.Unwound { code: norm, steps })
+            .Stop(.Unwound { code: norm, steps })
         }
     }
 }
@@ -469,6 +491,7 @@ priv fn exec_loop(
     let page_sz = host_page_size()
     let saved = SavedTls.capture()
     let (slot, arena_base, arena_cap) = acquire_call_slot(mut engine, saved.depth, page_sz)?
+    let orig_rip = cpu.rip
     let orig_rsp = setup_win64_frame(mut cpu, entry_rip, args, sentinel)?
 
     let teb = if cpu.jx.teb != 0u64 {
@@ -480,9 +503,17 @@ priv fn exec_loop(
     }
     let ctx_addr = slot
     let cpu_addr = slot + CALL_SLOT_OFF_CPU
-    write_cpu_raw(cpu_addr, cpu)?
-    let call_ctx = CallCtx.new(teb, sentinel, max_steps, entry_rip)
-    let _ = call_ctx.enter_tls(ctx_addr, cpu_addr)?
+    try {
+        write_cpu_raw(cpu_addr, cpu)?
+        let call_ctx = CallCtx.new(teb, sentinel, max_steps, entry_rip)
+        let _ = call_ctx.enter_tls(ctx_addr, cpu_addr)?
+    } catch {
+        e => {
+            cpu.write_gpr(.RSP, orig_rsp)
+            cpu.rip = orig_rip
+            fail e
+        }
+    }
     if saved.arena == 0u64 {
         port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_ARENA, arena_base)
         port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_ARENA_CAP, arena_cap)
@@ -551,26 +582,40 @@ priv fn exec_loop(
                     }
                     .Unimplemented { rip, mnemonic } => return .Unimplemented { rip, mnemonic, steps }
                     .HostCall { target_va, return_rip } => {
-                        let hook_id = engine.hooks.lookup_id(target_va) ?? HookId.none()
-                        let call = HostCall {
-                            target_va
-                            return_rip
-                            call_rip: cur_rip
-                            hook_id
-                        }
-                        // Publish live `Cpu` snapshot and step count for `x86_eh` / inspection.
-                        write_cpu_raw(cpu_addr, cpu)?
-                        port_guest_mem.GuestMemSys.wr_u64(ctx_addr + CALL_CTX_OFF_STEPS, steps)
-                        let outcome = if use_registered {
-                            let .Some((cb, user_ctx)) = engine.hooks.lookup_callback(target_va) else {
-                                fail .NoCallbackRegistered { va: target_va }
+                        let cur_target = target_va
+                        loop {
+                            let hook_id = engine.hooks.lookup_id(cur_target) ?? HookId.none()
+                            let call = HostCall {
+                                target_va: cur_target
+                                return_rip
+                                call_rip: cur_rip
+                                hook_id
                             }
-                            HostCallOutcome.CallAnchored { callback: cb, user_ctx }
-                        } else {
-                            handler(call, mut cpu)
-                        }
-                        if apply_outcome(outcome, call, slot, mut cpu, sentinel, orig_rsp, steps, true)? is .Some(term) {
-                            return term
+                            // Publish live `Cpu` snapshot and step count for `x86_eh` / inspection.
+                            write_cpu_raw(cpu_addr, cpu)?
+                            port_guest_mem.GuestMemSys.wr_u64(ctx_addr + CALL_CTX_OFF_STEPS, steps)
+                            let outcome = if use_registered {
+                                let .Some((cb, user_ctx)) = engine.hooks.lookup_callback(cur_target) else {
+                                    fail .NoCallbackRegistered { va: cur_target }
+                                }
+                                HostCallOutcome.CallAnchored { callback: cb, user_ctx }
+                            } else {
+                                handler(call, mut cpu)
+                            }
+                            match apply_outcome(outcome, call, slot, mut cpu, sentinel, orig_rsp, steps, true)? {
+                                .Stop(term) => return term
+                                .Continue => break
+                                .Redirected { new_rip } => {
+                                    if !engine.hooks.is_host_target(new_rip) {
+                                        break
+                                    }
+                                    if steps >= max_steps {
+                                        return .StepLimit { rip: new_rip, steps }
+                                    }
+                                    steps += 1u64
+                                    cur_target = new_rip
+                                }
+                            }
                         }
                     }
                 }

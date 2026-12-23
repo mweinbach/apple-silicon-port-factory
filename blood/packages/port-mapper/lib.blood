@@ -51,8 +51,19 @@ priv struct PendingForwardPatch {
     iat_rva: u32
 }
 
-/// Saved batch watermark for rolling back a failed `load_exe` / `load_dll` cleanly.
-@derive(Copy)
+/// Reversible side effect recorded against pre-existing mapper state or guest
+/// memory while a load / delay-load batch is active.
+priv enum BatchUndo {
+    ByName { mod_idx: u64, name: str }
+    ByOrdinal { mod_idx: u64, ordinal: u16 }
+    ThunkName { mod_idx: u64, va: u64 }
+    DataSym { target: u64, prev: Option<str> }
+    GuestU64 { addr: u64, prev: u64 }
+    IatCount { mod_idx: u64, prev: u64 }
+}
+
+/// Saved batch watermark for rolling back a failed `load_exe` / `load_dll` /
+/// `load_builtin` / `resolve_delay_import` cleanly.
 priv struct BatchMark {
     mod_count: u64
     tls_count: u64
@@ -60,8 +71,15 @@ priv struct BatchMark {
     init_count: u64
     unresolved_count: u64
     thunk_count: u64
+    undo_count: u64
     had_exe: bool
     old_exe_index: Option<u64>
+    old_peb_image_base: u64
+    old_peb_subsystem: u32
+    old_pp_img_lo: u64
+    old_pp_img_hi: u64
+    old_pp_cmd_lo: u64
+    old_pp_cmd_hi: u64
 }
 
 /// Stateful PE32+ image mapper owning the `LoaderState`, routing policy, builtin
@@ -82,6 +100,8 @@ pub struct ImageMapper {
     priv image_syms: Map<str, ImageSymbols>
     priv next_tls: u32
     priv next_trap_id: u64
+    priv undo_depth: u32
+    priv undo_log: Vec<BatchUndo>
 }
 
 /// Create a new `ImageMapper`, initializing its `PEB`, `PEB_LDR_DATA`,
@@ -124,6 +144,8 @@ pub fn ImageMapper.new(
         image_syms: Map.new()
         next_tls: 0u32
         next_trap_id: 1
+        undo_depth: 0u32
+        undo_log: []
     }
 }
 
@@ -342,8 +364,17 @@ pub fn ImageMapper.allocate_thread_teb(
         best_effort_vm_free(teb_va, teb_size)
         fail me
     }
+    let tracked_before = m.tracked_vm.len()
     m.tracked_vm.push(port_builtin_pe.MappedRegion { base: teb_va, size: teb_size, owned: true })
-    m.attach_thread_tls(teb_va)?
+    if (try m.attach_thread_tls(teb_va)) is .Err(e) {
+        let i = m.tracked_vm.len()
+        while i > tracked_before {
+            i -= 1
+            best_effort_unmap_region(m.tracked_vm[i])
+        }
+        m.tracked_vm.truncate(tracked_before)
+        fail e
+    }
     teb_va
 }
 
@@ -485,6 +516,8 @@ pub fn ImageMapper.unload_all(
     m.by_name.clear()
     m.by_base.clear()
     m.next_tls = 0u32
+    m.undo_depth = 0u32
+    m.undo_log.clear()
 
     if first_err is .Some(err) {
         fail err
@@ -532,29 +565,43 @@ priv fn alloc_aligned_image_rw(
             fail e
         }
     }
-    let raw_end = raw_base + raw_len
-    let lead = aligned - raw_base
-    let trim_ok = true
+    let raw_end = try {
+        checked_add(raw_base, raw_len)?
+    } catch {
+        e => {
+            best_effort_vm_free(raw_base, raw_len)
+            fail e
+        }
+    }
+    if aligned_end > raw_end {
+        best_effort_vm_free(raw_base, raw_len)
+        fail .AddressOverflow
+    }
+    let cur_base = raw_base
+    let cur_len = raw_len
+    let lead = aligned - cur_base
     if lead > 0 {
-        if (try port_guest_mem.vm_free(raw_base, lead)).is_ok() {
-            raw_base = aligned
-            raw_len -= lead
-        } else {
-            trim_ok = false
+        match (try port_guest_mem.vm_free(cur_base, lead)) {
+            .Ok(_) => {
+                cur_base = aligned
+                cur_len -= lead
+            }
+            .Err(e) => {
+                // Fail honestly instead of returning an unaligned `raw_base`.
+                best_effort_vm_free(cur_base, cur_len)
+                fail mem_err(e)
+            }
         }
     }
     let tail = raw_end - aligned_end
-    if tail > 0 && trim_ok {
+    if tail > 0 {
         if (try port_guest_mem.vm_free(aligned_end, tail)).is_ok() {
-            raw_len -= tail
+            cur_len -= tail
         }
     }
-    if trim_ok {
-        port_builtin_pe.MappedRegion { base: aligned, size: mapped_size, owned: true }
-    } else {
-        // Retain exact full unmap span if partial trim failed so `unload_all` never leaks.
-        port_builtin_pe.MappedRegion { base: raw_base, size: raw_len, owned: true }
-    }
+    // `cur_base == aligned` (64 KiB-aligned). If trailing trim failed, `cur_len`
+    // retains `mapped_size + tail` so `unload_all` never leaks the tail pages.
+    port_builtin_pe.MappedRegion { base: cur_base, size: cur_len, owned: true }
 }
 
 /// Reserve non-executable `PROT_RW` memory for a guest PE32+ image, hinting `pref`
@@ -855,13 +902,20 @@ priv fn map_single_guest_pe(
         fail .InvalidImage { reason: "expected executable PE32+, got IMAGE_FILE_DLL" }
     }
 
+    let relocatable = !m.config.honor_relocs_stripped || !h.relocs_stripped()
+    if !relocatable {
+        if forced_base is .Some(fb) && fb != h.image_base {
+            fail .RelocationsStripped { preferred: h.image_base, actual: fb }
+        }
+    }
     let pref = match forced_base {
         .Some(fb) => fb
         .None => h.image_base
     }
-    let relocatable = !m.config.honor_relocs_stripped || !h.relocs_stripped()
     let reg = map_guest_image_memory(pref, h.size_of_image, relocatable)?
     let base = reg.base
+    let saved_next_tls = m.next_tls
+    let ldr_entry_va: u64 = 0
 
     try {
         // Explicitly zero the mapped image span before copying so BSS tails are guaranteed zero.
@@ -963,7 +1017,7 @@ priv fn map_single_guest_pe(
         }
 
         let entry_va = if h.entry_rva != 0u32 { base + h.entry_rva.to_u64() } else { 0 }
-        let ldr_entry_va = ldr_add_entry(
+        ldr_entry_va = ldr_add_entry(
             m.state.env,
             mut m.arena,
             base,
@@ -984,6 +1038,7 @@ priv fn map_single_guest_pe(
             size_of_image: h.size_of_image
             entry_rva: h.entry_rva
             is_builtin: false
+            force_empty: false
             is_dll: h.is_dll()
             tls_index
             tls_callbacks: move tls_callbacks
@@ -1035,6 +1090,9 @@ priv fn map_single_guest_pe(
         (mod_idx, move pending)
     } catch {
         e => {
+            ldr_unlink_entry(ldr_entry_va)
+            clear_tls_slots_from(m.state.env, saved_next_tls, m.next_tls)
+            m.next_tls = saved_next_tls
             best_effort_vm_free(base, reg.size)
             fail e
         }
@@ -1200,6 +1258,7 @@ priv fn materialize_builtin(
     canon: str,
     discovered_keys: [win32_abi_core.ExportKey],
     pinned: bool,
+    force_empty: bool,
 ) -> u64 needs { port_guest_mem.GuestMemSys } fails { MapperError } {
     if m.by_name.get_cloned_str(canon) is .Some(existing) {
         return existing
@@ -1209,7 +1268,7 @@ priv fn materialize_builtin(
     let exports: Vec<port_builtin_pe.ImageExport> = []
     let seen_names: Set<str> = Set.new()
     let seen_ords: Set<u16> = Set.new()
-    if m.builtin_specs.get_view_str(canon) is .Some(spec_list) {
+    if !force_empty && m.builtin_specs.get_view_str(canon) is .Some(spec_list) {
         for i in 0u64..spec_list.len() {
             let e = spec_list[i]
             if e.name is .Some(n) {
@@ -1221,7 +1280,8 @@ priv fn materialize_builtin(
             exports.push(e.clone())
         }
     }
-    for i in 0u64..discovered_keys.len() {
+    if !force_empty {
+        for i in 0u64..discovered_keys.len() {
         let key = discovered_keys[i]
         let skip = match key {
             .Name(n) => n.is_empty() || seen_names.contains(n)
@@ -1265,6 +1325,7 @@ priv fn materialize_builtin(
             }
             let _ = added
         }
+        }
     }
 
     let build_opts = port_builtin_pe.BuildOptions {
@@ -1302,6 +1363,11 @@ priv fn materialize_builtin(
         fail .BuiltinPe(.DataOutOfRvaRange { size: img.size, data_first: df, data_last: dl })
     }
 
+    let saved_thunk_count = m.state.thunk_table.len()
+    let saved_undo_count = m.undo_log.len()
+    let added_data_syms: Vec<(u64, Option<str>)> = []
+    let ldr_entry_va: u64 = 0
+
     try {
         let _ = try {
             m.state.thunk_table.register_builtin_image(canon, img)?
@@ -1324,14 +1390,17 @@ priv fn materialize_builtin(
                         "$canon!#$o"
                     }
                 }
+                let prev = m.state.data_symbols.get_cloned(target)
                 m.state.data_symbols.insert(target, move label)
+                added_data_syms.push((target, prev.clone()))
+                record_undo(mut m, .DataSym { target, prev })
             }
         }
         let full_path = join_win_path(m.config.system_dir, canon)
         let size32 = img.size.to_u32()
         let is_core = canon == "ntdll.dll" || canon == "kernel32.dll" || canon == "kernelbase.dll"
         let is_pinned = pinned || is_core
-        let ldr_entry_va = ldr_add_entry(
+        ldr_entry_va = ldr_add_entry(
             m.state.env,
             mut m.arena,
             reg.base,
@@ -1366,6 +1435,7 @@ priv fn materialize_builtin(
             size_of_image: size32
             entry_rva: 0u32
             is_builtin: true
+            force_empty
             is_dll: true
             tls_index: .None
             tls_callbacks: []
@@ -1402,6 +1472,20 @@ priv fn materialize_builtin(
         mod_idx
     } catch {
         e => {
+            ldr_unlink_entry(ldr_entry_va)
+            truncate_thunk_table(mut m.state.thunk_table, saved_thunk_count)
+            if m.undo_log.len() > saved_undo_count {
+                m.undo_log.truncate(saved_undo_count)
+            }
+            let di = added_data_syms.len()
+            while di > 0 {
+                di -= 1
+                let target = added_data_syms[di].0
+                match added_data_syms[di].1 {
+                    .Some(old) => m.state.data_symbols.insert(target, old.clone())
+                    .None => { let _ = m.state.data_symbols.remove(target) }
+                }
+            }
             best_effort_unmap_region(reg)
             fail e
         }
@@ -1440,10 +1524,17 @@ priv fn alloc_dynamic_builtin_thunk(
         e => fail builtin_err(e)
     }
     match key {
-        .Name(n) => m.state.modules[mod_idx].builtin_by_name.insert(n.clone(), va)
-        .Ordinal(o) => m.state.modules[mod_idx].builtin_by_ordinal.insert(o, va)
+        .Name(n) => {
+            m.state.modules[mod_idx].builtin_by_name.insert(n.clone(), va)
+            record_undo(mut m, .ByName { mod_idx, name: n.clone() })
+        }
+        .Ordinal(o) => {
+            m.state.modules[mod_idx].builtin_by_ordinal.insert(o, va)
+            record_undo(mut m, .ByOrdinal { mod_idx, ordinal: o })
+        }
     }
     m.state.modules[mod_idx].builtin_thunk_names.insert(va, move sym_label)
+    record_undo(mut m, .ThunkName { mod_idx, va })
     va
 }
 
@@ -1543,6 +1634,9 @@ priv fn resolve_export_step(
         let mod_base = m.state.modules[cur_idx].base
 
         if is_builtin {
+            if m.state.modules[cur_idx].force_empty {
+                return .Missing { dll: mod_name, key: cur_key, is_wine_stub: false }
+            }
             let direct: Option<u64> = match cur_key {
                 .Name(n) => m.state.modules[cur_idx].builtin_by_name.get_cloned_str(n)
                 .Ordinal(o) => m.state.modules[cur_idx].builtin_by_ordinal.get_cloned(o)
@@ -1579,12 +1673,20 @@ priv fn resolve_export_step(
                         }
                         .DataPtr(target) => {
                             match cur_key {
-                                .Name(n) => m.state.modules[cur_idx].builtin_by_name.insert(n.clone(), target)
-                                .Ordinal(o) => m.state.modules[cur_idx].builtin_by_ordinal.insert(o, target)
+                                .Name(n) => {
+                                    m.state.modules[cur_idx].builtin_by_name.insert(n.clone(), target)
+                                    record_undo(mut m, .ByName { mod_idx: cur_idx, name: n.clone() })
+                                }
+                                .Ordinal(o) => {
+                                    m.state.modules[cur_idx].builtin_by_ordinal.insert(o, target)
+                                    record_undo(mut m, .ByOrdinal { mod_idx: cur_idx, ordinal: o })
+                                }
                             }
                             if target != 0 {
                                 let sym_label = std.text.show(cur_key)
+                                let prev = m.state.data_symbols.get_cloned(target)
                                 m.state.data_symbols.insert(target, "$mod_name!$sym_label")
+                                record_undo(mut m, .DataSym { target, prev })
                             }
                             return .Resolved { va: target }
                         }
@@ -1657,27 +1759,137 @@ pub fn ImageMapper.resolve_export(
     }
 }
 
-/// Capture a watermark before mutating `ImageMapper` for a load batch.
-priv fn mark_batch(m: ImageMapper) -> BatchMark {
-    BatchMark {
+priv fn record_undo(mut m: ImageMapper, move entry: BatchUndo) {
+    if m.undo_depth > 0u32 {
+        m.undo_log.push(move entry)
+    }
+}
+
+priv fn truncate_thunk_table(mut tbl: port_builtin_pe.ThunkTable, keep: u64) {
+    if tbl.len() > keep {
+        let rebuilt = port_builtin_pe.ThunkTable.new()
+        for si in 0u64..keep {
+            if tbl.get_slot(si.to_u32()) is .Some(d) {
+                if (try rebuilt.register(d.va, d.size, d.label.clone(), d.kind.clone())) is .Err(_) {
+                    break
+                }
+            }
+        }
+        tbl = move rebuilt
+    }
+}
+
+priv fn clear_tls_slots_from(
+    env: ProcessEnv,
+    from_idx: u32,
+    to_idx: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    if to_idx <= from_idx {
+        return
+    }
+    let arr_va = if env.tls_array_va != 0 {
+        env.tls_array_va
+    } else if env.teb_va != 0 {
+        port_guest_mem.GuestMemSys.rd_u64(env.teb_va + win32_abi_core.TEB_TLS_POINTER)
+    } else {
+        0
+    }
+    if arr_va == 0 {
+        return
+    }
+    let ti = from_idx
+    while ti < to_idx {
+        port_guest_mem.GuestMemSys.wr_u64(arr_va + ti.to_u64() * 8, 0)
+        ti += 1u32
+    }
+}
+
+/// Capture a watermark and open a nested undo scope before mutating `ImageMapper`.
+priv fn begin_batch(mut m: ImageMapper) -> BatchMark needs { port_guest_mem.GuestMemSys } {
+    let peb = m.state.env.peb_va
+    let pp = m.state.env.process_params_va
+    let mark = BatchMark {
         mod_count: m.state.modules.len()
         tls_count: m.state.tls_modules.len()
         next_tls: m.next_tls
         init_count: m.state.init_plan.len()
         unresolved_count: m.state.unresolved.len()
         thunk_count: m.state.thunk_table.len()
+        undo_count: m.undo_log.len()
         had_exe: m.state.exe_index.is_some()
         old_exe_index: m.state.exe_index
+        old_peb_image_base: if peb != 0 { port_guest_mem.GuestMemSys.rd_u64(peb + win32_abi_core.PEB_IMAGE_BASE) } else { 0 }
+        old_peb_subsystem: if peb != 0 { port_guest_mem.GuestMemSys.rd_u32(peb + win32_abi_core.PEB_IMAGE_SUBSYSTEM) } else { 0u32 }
+        old_pp_img_lo: if pp != 0 { port_guest_mem.GuestMemSys.rd_u64(pp + win32_abi_core.PP_IMAGE_PATH_NAME) } else { 0 }
+        old_pp_img_hi: if pp != 0 { port_guest_mem.GuestMemSys.rd_u64(pp + win32_abi_core.PP_IMAGE_PATH_NAME + 8) } else { 0 }
+        old_pp_cmd_lo: if pp != 0 { port_guest_mem.GuestMemSys.rd_u64(pp + win32_abi_core.PP_COMMAND_LINE) } else { 0 }
+        old_pp_cmd_hi: if pp != 0 { port_guest_mem.GuestMemSys.rd_u64(pp + win32_abi_core.PP_COMMAND_LINE + 8) } else { 0 }
+    }
+    m.undo_depth += 1u32
+    mark
+}
+
+/// Commit the innermost batch scope, discarding undo entries once the outermost completes.
+priv fn commit_batch(mut m: ImageMapper) {
+    if m.undo_depth > 0u32 {
+        m.undo_depth -= 1u32
+    }
+    if m.undo_depth == 0u32 {
+        m.undo_log.clear()
     }
 }
 
 /// Roll back all modules, loader-list links, TLS registrations, thunk descriptors,
-/// data-symbol entries, init entries, and unresolved records appended since `mark`
-/// (preserves the caller's primary error).
+/// dynamic thunk caches on pre-existing builtins, data-symbol entries, PEB/process-param
+/// fields, delay-import guest writes, init entries, and unresolved records appended since
+/// `mark` (preserves the caller's primary error).
 priv fn rollback_batch(
     mut m: ImageMapper,
     mark: BatchMark,
 ) needs { port_guest_mem.GuestMemSys } {
+    // Replay undo entries in reverse before unmapping/truncating modules.
+    let ui = m.undo_log.len()
+    while ui > mark.undo_count {
+        ui -= 1
+        match m.undo_log[ui] {
+            .ByName { mod_idx, name } => {
+                if mod_idx < m.state.modules.len() {
+                    let _ = m.state.modules[mod_idx].builtin_by_name.remove(name)
+                }
+            }
+            .ByOrdinal { mod_idx, ordinal } => {
+                if mod_idx < m.state.modules.len() {
+                    let _ = m.state.modules[mod_idx].builtin_by_ordinal.remove(ordinal)
+                }
+            }
+            .ThunkName { mod_idx, va } => {
+                if mod_idx < m.state.modules.len() {
+                    let _ = m.state.modules[mod_idx].builtin_thunk_names.remove(va)
+                }
+            }
+            .DataSym { target, prev } => {
+                match prev {
+                    .Some(old) => m.state.data_symbols.insert(target, old.clone())
+                    .None => { let _ = m.state.data_symbols.remove(target) }
+                }
+            }
+            .GuestU64 { addr, prev } => {
+                if addr != 0 {
+                    port_guest_mem.GuestMemSys.wr_u64(addr, prev)
+                }
+            }
+            .IatCount { mod_idx, prev } => {
+                if mod_idx < m.state.modules.len() {
+                    m.state.modules[mod_idx].iat_slots_patched = prev
+                }
+            }
+        }
+    }
+    m.undo_log.truncate(mark.undo_count)
+    if m.undo_depth > 0u32 {
+        m.undo_depth -= 1u32
+    }
+
     let i = m.state.modules.len()
     while i > mark.mod_count {
         i -= 1
@@ -1687,37 +1899,31 @@ priv fn rollback_batch(
         if reg.owned {
             best_effort_vm_free(reg.base, reg.size)
         }
-        if m.state.modules[i].tls_index is .Some(ti) && m.state.env.tls_array_va != 0 {
-            let slot_va = m.state.env.tls_array_va + ti.to_u64() * 8
-            port_guest_mem.GuestMemSys.wr_u64(slot_va, 0)
-        }
         let name = m.state.modules[i].name.clone()
         let base = m.state.modules[i].base
-        let was_builtin = m.state.modules[i].is_builtin
         let _ = m.by_name.remove(name)
         let _ = m.by_base.remove(base)
-        if was_builtin && !m.state.data_symbols.is_empty() {
-            let prefix = "$name!"
-            m.state.data_symbols.retain { _, label => !label.starts_with(prefix) }
-        }
     }
-    if m.state.thunk_table.len() > mark.thunk_count {
-        let rebuilt = port_builtin_pe.ThunkTable.new()
-        for si in 0u64..mark.thunk_count {
-            if m.state.thunk_table.get_slot(si.to_u32()) is .Some(d) {
-                if (try rebuilt.register(d.va, d.size, d.label.clone(), d.kind.clone())) is .Err(_) {
-                    break
-                }
-            }
-        }
-        m.state.thunk_table = move rebuilt
-    }
+    clear_tls_slots_from(m.state.env, mark.next_tls, m.next_tls)
+    truncate_thunk_table(mut m.state.thunk_table, mark.thunk_count)
     m.state.modules.truncate(mark.mod_count)
     m.state.tls_modules.truncate(mark.tls_count)
     m.next_tls = mark.next_tls
     m.state.init_plan.truncate(mark.init_count)
     m.state.unresolved.truncate(mark.unresolved_count)
     m.state.exe_index = if mark.had_exe { mark.old_exe_index } else { .None }
+    let peb = m.state.env.peb_va
+    if peb != 0 {
+        port_guest_mem.GuestMemSys.wr_u64(peb + win32_abi_core.PEB_IMAGE_BASE, mark.old_peb_image_base)
+        port_guest_mem.GuestMemSys.wr_u32(peb + win32_abi_core.PEB_IMAGE_SUBSYSTEM, mark.old_peb_subsystem)
+    }
+    let pp = m.state.env.process_params_va
+    if pp != 0 {
+        port_guest_mem.GuestMemSys.wr_u64(pp + win32_abi_core.PP_IMAGE_PATH_NAME, mark.old_pp_img_lo)
+        port_guest_mem.GuestMemSys.wr_u64(pp + win32_abi_core.PP_IMAGE_PATH_NAME + 8, mark.old_pp_img_hi)
+        port_guest_mem.GuestMemSys.wr_u64(pp + win32_abi_core.PP_COMMAND_LINE, mark.old_pp_cmd_lo)
+        port_guest_mem.GuestMemSys.wr_u64(pp + win32_abi_core.PP_COMMAND_LINE + 8, mark.old_pp_cmd_hi)
+    }
 }
 
 /// Validate and write a single resolved IAT slot at `base + iat_rva`.
@@ -1874,14 +2080,21 @@ priv fn load_pe_batch(
         }
     }
 
-    let mark = mark_batch(m)
+    let mark = begin_batch(mut m)
     let forced = if is_exe {
         m.config.forced_exe_base
     } else {
         m.config.forced_bases.get_cloned_str(root_norm)
     }
 
-    errdefer rollback_batch(mut m, mark)
+    let committed = false
+    defer {
+        if committed {
+            commit_batch(mut m)
+        } else {
+            rollback_batch(mut m, mark)
+        }
+    }
 
     let (root_idx, root_imports) = map_single_guest_pe(
         mut m,
@@ -1907,7 +2120,7 @@ priv fn load_pe_batch(
             if !m.by_name.contains_str(core)
                 && (m.builtin_specs.contains_str(core) || m.known_builtins.contains(core))
             {
-                let _ = materialize_builtin(mut m, core, [], true)?
+                let _ = materialize_builtin(mut m, core, [], true, false)?
             }
         }
     }
@@ -1993,10 +2206,10 @@ priv fn load_pe_batch(
                 continue
             }
             if empty_builtins.contains(canon) {
-                let _ = materialize_builtin(mut m, canon, [], true)?
+                let _ = materialize_builtin(mut m, canon, [], true, true)?
             } else {
                 let disc = pending_builtins.remove(canon) ?? []
-                let _ = materialize_builtin(mut m, canon, disc.view_of(), true)?
+                let _ = materialize_builtin(mut m, canon, disc.view_of(), true, false)?
             }
         }
         pending_builtin_order.clear()
@@ -2175,6 +2388,7 @@ priv fn load_pe_batch(
             m.config.command_line,
         )?
     }
+    committed = true
     root_idx
 }
 
@@ -2250,7 +2464,21 @@ pub fn ImageMapper.load_builtin(
 ) -> u64 needs { port_guest_mem.GuestMemSys } fails { MapperError } {
     if m.state.unloaded { fail .UnloadedMapper }
     let canon = m.registry.canonical_dll(dll_name)
-    materialize_builtin(mut m, canon, [], true)?
+    if m.by_name.get_cloned_str(canon) is .Some(existing) {
+        return existing
+    }
+    let mark = begin_batch(mut m)
+    let committed = false
+    defer {
+        if committed {
+            commit_batch(mut m)
+        } else {
+            rollback_batch(mut m, mark)
+        }
+    }
+    let idx = materialize_builtin(mut m, canon, [], true, false)?
+    committed = true
+    idx
 }
 
 /// Lazily resolve a single delay-load import group `delay_index` on the module mapped at
@@ -2274,8 +2502,20 @@ pub fn ImageMapper.resolve_delay_import(
     let entries = m.state.modules[mod_idx].delay_imports[delay_index].entries.clone()
     let desc_opt = m.state.modules[mod_idx].delay_imports[delay_index].delay
     let importer = m.state.modules[mod_idx].name.clone()
+    let image_size = m.state.modules[mod_idx].size_of_image.to_u64()
     let norm = pe_image.normalize_dll_name(raw_dll)
     let keys = entries_to_keys(entries.view_of())
+
+    let mark = begin_batch(mut m)
+    let committed = false
+    defer {
+        if committed {
+            commit_batch(mut m)
+        } else {
+            rollback_batch(mut m, mark)
+        }
+    }
+    record_undo(mut m, .IatCount { mod_idx, prev: m.state.modules[mod_idx].iat_slots_patched })
 
     let dep_idx: u64 = if m.find_module_index(norm) is .Some(existing) {
         existing
@@ -2286,9 +2526,9 @@ pub fn ImageMapper.resolve_delay_import(
             .AlreadyLoaded { module_index } => module_index
             .Builtin { canon, force_empty } => {
                 if force_empty {
-                    materialize_builtin(mut m, canon, [], false)?
+                    materialize_builtin(mut m, canon, [], false, true)?
                 } else {
-                    materialize_builtin(mut m, canon, keys.view_of(), false)?
+                    materialize_builtin(mut m, canon, keys.view_of(), false, false)?
                 }
             }
             .GuestPe { norm: gnorm } => {
@@ -2304,65 +2544,73 @@ pub fn ImageMapper.resolve_delay_import(
 
     let dep_base = m.state.modules[dep_idx].base
     if desc_opt is .Some(desc) && desc.module_handle_rva != 0u32 {
-        let image_size = m.state.modules[mod_idx].size_of_image.to_u64()
         let mh_off = desc.module_handle_rva.to_u64()
         if mh_off > image_size || image_size - mh_off < 8 {
             fail .ImportOutOfBounds { dll: raw_dll, iat_rva: desc.module_handle_rva, image_size }
         }
-        gm_wr_u64(module_base + mh_off, dep_base)?
+        let mh_addr = module_base + mh_off
+        let prev_mh = gm_rd_u64(mh_addr)?
+        gm_wr_u64(mh_addr, dep_base)?
+        record_undo(mut m, .GuestU64 { addr: mh_addr, prev: prev_mh })
     }
 
+    let ffetched: Map<str, Option<Vec<u8>>> = Map.new()
     for i in 0u64..entries.len() {
-        let key = import_name_to_key(entries[i].name)
+        let orig_key = import_name_to_key(entries[i].name)
         let iat_rva = entries[i].iat_rva
-        match resolve_export_step(mut m, dep_idx, key)? {
-            .Resolved { va } => patch_iat_slot(mut m, mod_idx, raw_dll, iat_rva, va)?
-            .NeedsModule { dll, key: fkey } => {
-                let fkeys: Vec<win32_abi_core.ExportKey> = [fkey.clone()]
-                let ffetched: Map<str, Option<Vec<u8>>> = Map.new()
-                let fcls = classify_dep(m, dll, fkeys.view_of(), mut ffetched, load_dll)?
-                let fidx: u64 = match move fcls {
-                    .AlreadyLoaded { module_index } => module_index
-                    .Builtin { canon, force_empty } => {
-                        if force_empty {
-                            materialize_builtin(mut m, canon, [], false)?
-                        } else {
-                            materialize_builtin(mut m, canon, fkeys.view_of(), false)?
-                        }
-                    }
-                    .GuestPe { norm: gnorm } => {
-                        let fb: Vec<u8> = match ffetched.remove(gnorm) {
-                            .Some(.Some(b)) => move b
-                            _ => fail .ModuleNotFound { name: gnorm.clone() }
-                        }
-                        let fp = join_win_path(m.config.win_dir, gnorm)
-                        load_pe_batch(mut m, gnorm, fp, fb.view_of(), false, load_dll)?
-                    }
+        let fwd_rounds: u64 = 0
+        let resolved_va: u64 = 0
+        loop {
+            match resolve_export_step(mut m, dep_idx, orig_key)? {
+                .Resolved { va } => {
+                    resolved_va = va
+                    break
                 }
-                match resolve_export_step(mut m, fidx, fkey)? {
-                    .Resolved { va } => patch_iat_slot(mut m, mod_idx, raw_dll, iat_rva, va)?
-                    .NeedsModule { dll: d2, key: k2 } => {
-                        fail .ForwarderDepthExceeded { dll: d2, key: k2 }
+                .NeedsModule { dll, key: fkey } => {
+                    if fwd_rounds >= MAX_FORWARD_DEPTH {
+                        fail .ForwarderDepthExceeded { dll, key: fkey }
                     }
-                    .Missing { dll: d2, key: k2, is_wine_stub } => {
-                        if !m.config.strict || (is_wine_stub && m.config.allow_wine_stubs) {
-                            let trap_va = alloc_trap_thunk(mut m, importer, d2, k2, is_wine_stub)?
-                            patch_iat_slot(mut m, mod_idx, raw_dll, iat_rva, trap_va)?
-                        } else {
-                            fail .UnresolvedImport { dll: d2, key: k2 }
+                    fwd_rounds += 1
+                    let fkeys: Vec<win32_abi_core.ExportKey> = [fkey.clone()]
+                    let fcls = classify_dep(m, dll, fkeys.view_of(), mut ffetched, load_dll)?
+                    match move fcls {
+                        .AlreadyLoaded { .. } => {}
+                        .Builtin { canon, force_empty } => {
+                            if force_empty {
+                                let _ = materialize_builtin(mut m, canon, [], false, true)?
+                            } else {
+                                let _ = materialize_builtin(mut m, canon, fkeys.view_of(), false, false)?
+                            }
+                        }
+                        .GuestPe { norm: gnorm } => {
+                            let fb: Vec<u8> = match ffetched.remove(gnorm) {
+                                .Some(.Some(b)) => move b
+                                _ => fail .ModuleNotFound { name: gnorm.clone() }
+                            }
+                            let fp = join_win_path(m.config.win_dir, gnorm)
+                            let _ = load_pe_batch(mut m, gnorm, fp, fb.view_of(), false, load_dll)?
                         }
                     }
                 }
-            }
-            .Missing { dll, key: mkey, is_wine_stub } => {
-                if !m.config.strict || (is_wine_stub && m.config.allow_wine_stubs) {
-                    let trap_va = alloc_trap_thunk(mut m, importer, dll, mkey, is_wine_stub)?
-                    patch_iat_slot(mut m, mod_idx, raw_dll, iat_rva, trap_va)?
-                } else {
-                    fail .UnresolvedImport { dll, key: mkey }
+                .Missing { dll, key: mkey, is_wine_stub } => {
+                    if !m.config.strict || (is_wine_stub && m.config.allow_wine_stubs) {
+                        resolved_va = alloc_trap_thunk(mut m, importer, dll, mkey, is_wine_stub)?
+                        break
+                    } else {
+                        fail .UnresolvedImport { dll, key: mkey }
+                    }
                 }
             }
         }
+        let off = iat_rva.to_u64()
+        if off > image_size || image_size - off < 8 {
+            fail .ImportOutOfBounds { dll: raw_dll, iat_rva, image_size }
+        }
+        let slot_addr = module_base + off
+        let prev_slot = gm_rd_u64(slot_addr)?
+        patch_iat_slot(mut m, mod_idx, raw_dll, iat_rva, resolved_va)?
+        record_undo(mut m, .GuestU64 { addr: slot_addr, prev: prev_slot })
     }
+    committed = true
     dep_base
 }

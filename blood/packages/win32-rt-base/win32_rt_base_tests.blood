@@ -797,3 +797,162 @@ test "stub slab emits arm64 thunks toggles wx verifies words and frees" {
         slab.free()?
     }
 }
+
+priv fn test_sleep_ms(ms: u64) {
+    let f = std.sync.WaitFlag.new()
+    let _ = f.wait_timeout(ms * 1_000_000)
+    f.close()
+}
+
+test "audit 142 mutex abandoned heap oom slab vfs utf8 symlink strings overflow and event pulse" {
+    // 1. VFS UTF-8 boundary, `/??/` rejection, `from_env` whitespace trimming.
+    assert_vfs_err(try normalize_win_path("\\\\?\\\u{1F600}", "C:\\"), .UnsupportedPath)
+    assert normalize_win_path("/??/C:\\foo", "C:\\")? == "C:\\??\\C:\\foo"
+
+    let ws_env = std.sys.EnvMap.from([
+        ("TRANSLATOR_HOME", "   \t  "),
+        ("AW2_DRIVE_C", "  /opt/trimmed  "),
+    ])?
+    provide { std.sys.Env.Fixed(move ws_env) } {
+        let cfg = VfsConfig.from_env("  /opt/fb  ", "C:\\", .None)?
+        assert cfg.drive_c == "/opt/trimmed"
+    }
+
+    // 2. VFS symlink containment in `resolve_case_insensitive`.
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/root/sub")?
+        std.sys.Fs.make_dir_all("/root2")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.write("/outside/secret.txt", b"s")?
+        std.sys.Fs.write("/root2/sib.txt", b"s")?
+        std.sys.Fs.write("/root/ok.txt", b"o")?
+        std.sys.Fs.symlink("/outside/secret.txt", "/root/escape.txt")?
+        std.sys.Fs.symlink("/root2/sib.txt", "/root/sibling.txt")?
+        std.sys.Fs.symlink("/outside", "/root/escape_dir")?
+        std.sys.Fs.symlink("/root/loop_b", "/root/loop_a")?
+        std.sys.Fs.symlink("/root/loop_a", "/root/loop_b")?
+        std.sys.Fs.symlink("/root/ok.txt", "/root/in_root_link.txt")?
+
+        let vfs = Vfs.new(VfsConfig { drive_c: "/root", cwd_win: "C:\\", game_dir: .None })?
+        assert_vfs_err(try vfs.resolve_case_insensitive("C:\\escape.txt"), .EscapesRoot)
+        assert_vfs_err(try vfs.resolve_case_insensitive("C:\\sibling.txt"), .EscapesRoot)
+        assert_vfs_err(try vfs.resolve_case_insensitive("C:\\escape_dir\\secret.txt"), .EscapesRoot)
+        assert_vfs_err(try vfs.resolve_case_insensitive("C:\\loop_a"), .EscapesRoot)
+        assert vfs.resolve_case_insensitive("C:\\IN_ROOT_LINK.TXT")? == "/root/in_root_link.txt"
+    }
+
+    provide { std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+        // 3. Upfront `addr + required` overflow checks in `strings.blood`.
+        assert_str_err(try write_cstr_u8(std.u64.MAX - 1, 10, "abc"), .Overflow)
+        assert_str_err(try write_wstr_u16(std.u64.MAX - 3, 10, "ab"), .Overflow)
+        assert_str_err(try write_cstr_u8_trunc(std.u64.MAX, 10, "abc"), .Overflow)
+        assert_str_err(try write_wstr_u16_trunc(std.u64.MAX - 1, 10, "abc"), .Overflow)
+
+        // 4. `GuestHeap.alloc` slab OOM must not pop/leak a recycled slot.
+        let h = GuestHeap.create(0, 64, 64)?
+        defer { let _ = try h.destroy() }
+        let a = h.alloc(0, 40)? // slot_size = 64
+        h.free(a)? // recycled into 64-byte bin
+        let b = h.alloc(0, 12)? // slot_size = 32 (live = 32)
+        assert_heap_err(try h.alloc(0, 40), .OutOfMemory) // 32 + 64 > 64; must NOT pop `a`
+        h.free(b)?
+        let a2 = h.alloc(0, 40)?
+        assert a2 == a
+        h.free(a2)?
+
+        let arena = SyncRegion.create(4096)?
+        defer { let _ = try arena.destroy() }
+
+        // 5. `Mutex.mark_abandoned` does not store `MUTEX_OFF_RECURSION = 0` post-CAS,
+        //    and `recursion_count()` reports `0` while abandoned.
+        let m_addr = arena.alloc_slot(MUTEX_STATE_SIZE, 8)?
+        let mtx = Mutex.init_at_tid(m_addr, 77)?
+        assert mtx.try_acquire_as(77) == .Object0(0)
+        assert mtx.recursion_count()? == 2
+        assert mtx.mark_abandoned(77)?
+        assert mtx.recursion_count()? == 0
+        assert port_guest_mem.rd_u32(m_addr + MUTEX_OFF_RECURSION)? == 2
+        assert mtx.try_acquire_as(88) == .Abandoned(0)
+        assert mtx.recursion_count()? == 1
+
+        // 6. `Event.pulse` wakes sleeping waiters (manual: all; auto: exactly one).
+        let ev_man = Event.init_at(arena.alloc_slot(EVENT_STATE_SIZE, 4)?, .Manual, false)?
+        let ready1 = arena.alloc_slot(4, 4)?
+        let ready2 = arena.alloc_slot(4, 4)?
+        port_guest_mem.atomic_store_u32(ready1, 0u32, .Release)?
+        port_guest_mem.atomic_store_u32(ready2, 0u32, .Release)?
+        let mr1 = WaitResult.Failed
+        let mr2 = WaitResult.Failed
+        let mp_ok = false
+        scope {
+            let t1 = fork {
+                port_guest_mem.GuestMemSys.atomic_store_u32(ready1, 1u32, ORD_RELEASE)
+                ev_man.wait(2000)
+            }
+            let t2 = fork {
+                port_guest_mem.GuestMemSys.atomic_store_u32(ready2, 1u32, ORD_RELEASE)
+                ev_man.wait(2000)
+            }
+            for _ in 0..500 {
+                if port_guest_mem.GuestMemSys.atomic_load_u32(ready1, ORD_ACQUIRE) != 0u32
+                    && port_guest_mem.GuestMemSys.atomic_load_u32(ready2, ORD_ACQUIRE) != 0u32
+                {
+                    break
+                }
+                test_sleep_ms(1)
+            }
+            test_sleep_ms(5)
+            mp_ok = (try ev_man.pulse()).is_ok()
+            mr1 = std.tasks.Task.join_ok(move t1)
+            mr2 = std.tasks.Task.join_ok(move t2)
+        }
+        assert mp_ok && mr1 == .Object0(0) && mr2 == .Object0(0)
+        assert !ev_man.is_signaled()?
+
+        let ev_auto = Event.init_at(arena.alloc_slot(EVENT_STATE_SIZE, 4)?, .Auto, false)?
+        let ar1 = WaitResult.Failed
+        let ar2 = WaitResult.Failed
+        let ap_ok = false
+        scope {
+            let t1 = fork { ev_auto.wait(100) }
+            let t2 = fork { ev_auto.wait(100) }
+            for _ in 0..500 {
+                let w = (port_guest_mem.GuestMemSys.atomic_load_u32(ev_auto.addr, ORD_ACQUIRE) & EVENT_WAITERS_MASK) >> EVENT_WAITERS_SHIFT
+                if w >= 2u32 { break }
+                test_sleep_ms(1)
+            }
+            test_sleep_ms(5)
+            ap_ok = (try ev_auto.pulse()).is_ok()
+            ar1 = std.tasks.Task.join_ok(move t1)
+            ar2 = std.tasks.Task.join_ok(move t2)
+        }
+        assert ap_ok
+        let woke: u32 = (if ar1 == .Object0(0) { 1u32 } else { 0u32 })
+            + (if ar2 == .Object0(0) { 1u32 } else { 0u32 })
+        assert woke == 1u32
+        assert !ev_auto.is_signaled()?
+
+        // 7. `SrwLock` sets `SRW_WRITER_WAIT_BIT` while writer waits and clears on timeout.
+        let srw = SrwLock.init(arena.alloc_slot(SRWLOCK_SIZE, 8)?)?
+        assert srw.try_acquire_shared()?
+        let saw_blocked = false
+        let w_acquired = false
+        scope {
+            let wt = fork { (try srw.acquire_exclusive_timeout(50)).ok() ?? false }
+            for _ in 0..40 {
+                if !((try srw.try_acquire_shared()).ok() ?? true) {
+                    saw_blocked = true
+                    break
+                }
+                let _ = (try srw.release_shared()).is_ok()
+                test_sleep_ms(1)
+            }
+            w_acquired = std.tasks.Task.join_ok(move wt)
+        }
+        assert saw_blocked && !w_acquired
+        // Timed-out writer must clear `SRW_WRITER_WAIT_BIT` so readers can enter again.
+        assert srw.try_acquire_shared()?
+        srw.release_shared()?
+        srw.release_shared()?
+    }
+}

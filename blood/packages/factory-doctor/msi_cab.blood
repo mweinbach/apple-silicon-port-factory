@@ -468,6 +468,7 @@ priv struct CabFolder {
 }
 
 priv struct ParsedCab {
+    pub cb_cabinet: u64
     pub cb_data_reserve: u64
     pub folders: Vec<CabFolder>
     pub files: Vec<CabFileEntry>
@@ -508,25 +509,33 @@ priv fn parse_cab(cab: [u8]) -> ParsedCab fails { factory_doctor.DoctorError } {
     let num_files = rd_u16(cab, 28)?.to_u64()
     let flags = rd_u16(cab, 30)?
 
+    let cab_body = cab[0..cb_cabinet]
     let pos: u64 = 36
     let cb_folder: u64 = 0
     let cb_data: u64 = 0
     if (flags & 0x0004) != 0 {
-        let cb_header = rd_u16(cab, pos)?.to_u64()
-        cb_folder = rd_u8(cab, pos + 2)?.to_u64()
-        cb_data = rd_u8(cab, pos + 3)?.to_u64()
-        pos = chk_add(pos, chk_add(4, cb_header, "CAB header reserve")?, "CAB header reserve")?
+        let res_hdr_end = chk_add(pos, 4, "CAB header reserve")?
+        if res_hdr_end > cb_cabinet {
+            fail factory_doctor.DoctorError.InvalidArchive { message: "CAB header reserve out of bounds" }
+        }
+        let cb_header = rd_u16(cab_body, pos)?.to_u64()
+        cb_folder = rd_u8(cab_body, pos + 2)?.to_u64()
+        cb_data = rd_u8(cab_body, pos + 3)?.to_u64()
+        pos = chk_add(res_hdr_end, cb_header, "CAB header reserve")?
         if pos > cb_cabinet {
             fail factory_doctor.DoctorError.InvalidArchive { message: "CAB header reserve out of bounds" }
         }
     }
     if (flags & 0x0001) != 0 {
-        let _ = read_cstr(cab, mut pos)?
-        let _ = read_cstr(cab, mut pos)?
+        let _ = read_cstr(cab_body, mut pos)?
+        let _ = read_cstr(cab_body, mut pos)?
     }
     if (flags & 0x0002) != 0 {
-        let _ = read_cstr(cab, mut pos)?
-        let _ = read_cstr(cab, mut pos)?
+        let _ = read_cstr(cab_body, mut pos)?
+        let _ = read_cstr(cab_body, mut pos)?
+    }
+    if pos > cb_cabinet {
+        fail factory_doctor.DoctorError.InvalidArchive { message: "CAB header extends past cbCabinet" }
     }
 
     let folder_stride = chk_add(8, cb_folder, "CAB folder stride")?
@@ -577,7 +586,7 @@ priv fn parse_cab(cab: [u8]) -> ParsedCab fails { factory_doctor.DoctorError } {
         })
     }
 
-    ParsedCab { cb_data_reserve: cb_data, folders: move folders, files: move files }
+    ParsedCab { cb_cabinet, cb_data_reserve: cb_data, folders: move folders, files: move files }
 }
 
 /// List all file entries inside an in-memory MS-CAB archive (pure, no decompression).
@@ -629,16 +638,21 @@ priv fn find_cab_target(
 
 priv fn verify_cfdata_block(
     cab: [u8],
+    cb_cabinet: u64,
     bpos: u64,
     cb_data: u64,
 ) -> ([u8], u64, u64) from { cab } fails { factory_doctor.DoctorError } {
+    let limit = std.num.min(cb_cabinet, cab.len())
+    let res_start = chk_add(bpos, 8, "CAB CFDATA header")?
+    if res_start > limit {
+        fail factory_doctor.DoctorError.InvalidArchive { message: "CAB CFDATA header out of bounds" }
+    }
     let csum = rd_u32(cab, bpos)?
     let comp_len = rd_u16(cab, bpos + 4)?.to_u64()
     let uncomp_len = rd_u16(cab, bpos + 6)?.to_u64()
-    let res_start = chk_add(bpos, 8, "CAB CFDATA header")?
     let data_start = chk_add(res_start, cb_data, "CAB CFDATA reserve")?
     let data_end = chk_add(data_start, comp_len, "CAB CFDATA payload")?
-    if data_end > cab.len() {
+    if data_end > limit {
         fail factory_doctor.DoctorError.InvalidArchive { message: "CAB CFDATA payload out of bounds" }
     }
     if csum != 0 {
@@ -782,12 +796,12 @@ pub fn extract_cab_file_uncompressed(
         }
     }
     let want_end = chk_add(uoff, cb_file, "CAB member offset")?
-    let out = std.bytes.Bytes.with_capacity(cb_file)
+    let out = std.bytes.Bytes.with_capacity(std.num.min(cb_file, 65536))
     let bpos = folder.data_offset
     let folder_off: u64 = 0
     for _ in 0..folder.num_blocks {
         if out.len() == cb_file { break }
-        let (payload, uncomp_len, next_bpos) = verify_cfdata_block(cab, bpos, parsed.cb_data_reserve)?
+        let (payload, uncomp_len, next_bpos) = verify_cfdata_block(cab, parsed.cb_cabinet, bpos, parsed.cb_data_reserve)?
         if payload.len() != uncomp_len {
             fail factory_doctor.DoctorError.InvalidArchive { message: "CAB uncompressed block size mismatch" }
         }
@@ -825,13 +839,13 @@ pub fn extract_cab_file(
         }
     }
     let want_end = chk_add(uoff, cb_file, "CAB member offset")?
-    let out = std.bytes.Bytes.with_capacity(cb_file)
+    let out = std.bytes.Bytes.with_capacity(std.num.min(cb_file, 65536))
     let history: Vec<u8> = []
     let bpos = folder.data_offset
     let folder_off: u64 = 0
     for _ in 0..folder.num_blocks {
         if out.len() == cb_file { break }
-        let (payload, uncomp_len, next_bpos) = verify_cfdata_block(cab, bpos, parsed.cb_data_reserve)?
+        let (payload, uncomp_len, next_bpos) = verify_cfdata_block(cab, parsed.cb_cabinet, bpos, parsed.cb_data_reserve)?
         if uncomp_len > MSZIP_WINDOW_LEN {
             fail factory_doctor.DoctorError.InvalidArchive {
                 message: "MSZIP CFDATA uncompressed length $uncomp_len exceeds 32768"

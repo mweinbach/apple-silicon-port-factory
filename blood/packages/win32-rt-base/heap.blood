@@ -391,9 +391,15 @@ pub fn GuestHeap.alloc(
         check_budget(h, map_len)?
         let base = map_rw(map_len)?
         let user_va = base + HEAP_HEADER_SIZE
-        write_header(user_va, BLOCK_TAG_LARGE, size)?
+        if (try write_header(user_va, BLOCK_TAG_LARGE, size)) is .Err(e) {
+            let _ = port_guest_mem.GuestMemSys.vm_free(base, map_len)
+            fail e
+        }
         if want_zero && size > 0 {
-            try { port_guest_mem.zero(user_va, size)? } catch { e => fail .Memory { cause: e } }
+            if (try port_guest_mem.zero(user_va, size)) is .Err(e) {
+                let _ = port_guest_mem.GuestMemSys.vm_free(base, map_len)
+                fail .Memory { cause: e }
+            }
         }
         h.blocks.insert(user_va, BlockRecord {
             tag: BLOCK_TAG_LARGE
@@ -409,19 +415,21 @@ pub fn GuestHeap.alloc(
     }
 
     if slab_class_for(aligned_total) is .Some(cls) {
+        if cls >= h.slab_bins.len() { fail .OutOfMemory }
+        let slot_size = h.slab_bins[cls].slot_size
+        // Check budget before popping a recycled slot so OOM never leaks it.
+        check_budget(h, slot_size)?
         let bin = try {
             h.slab_bins.replace(cls, SlabBin { slot_size: 0, free_ptrs: Vec.new() })?
         } catch {
             NotFound => fail .OutOfMemory
         }
-        let slot_size = bin.slot_size
         let recycled = bin.free_ptrs.try_pop()
         let _ = try {
             h.slab_bins.replace(cls, move bin)?
         } catch {
             NotFound => SlabBin { slot_size: 0, free_ptrs: Vec.new() }
         }
-        check_budget(h, slot_size)?
         let hdr_va = match recycled {
             .Some(va) => va
             .None => {
@@ -430,9 +438,27 @@ pub fn GuestHeap.alloc(
             }
         }
         let user_va = hdr_va + HEAP_HEADER_SIZE
-        write_header(user_va, BLOCK_TAG_SLAB, size)?
-        if want_zero && size > 0 {
-            try { port_guest_mem.zero(user_va, size)? } catch { e => fail .Memory { cause: e } }
+        let init_res: Result<(), HeapError> = try {
+            write_header(user_va, BLOCK_TAG_SLAB, size)?
+            if want_zero && size > 0 {
+                try { port_guest_mem.zero(user_va, size)? } catch { e => fail .Memory { cause: e } }
+            }
+        }
+        if init_res is .Err(e) {
+            let rbin = try {
+                h.slab_bins.replace(cls, SlabBin { slot_size: 0, free_ptrs: Vec.new() })?
+            } catch {
+                NotFound => SlabBin { slot_size: 0, free_ptrs: Vec.new() }
+            }
+            if rbin.slot_size != 0 {
+                rbin.free_ptrs.push(hdr_va)
+                let _ = try {
+                    h.slab_bins.replace(cls, move rbin)?
+                } catch {
+                    NotFound => SlabBin { slot_size: 0, free_ptrs: Vec.new() }
+                }
+            }
+            fail e
         }
         h.blocks.insert(user_va, BlockRecord {
             tag: BLOCK_TAG_SLAB
@@ -448,9 +474,28 @@ pub fn GuestHeap.alloc(
     check_budget(h, aligned_total)?
     let (seg_idx, hdr_va) = alloc_in_segments(mut h, aligned_total)?
     let user_va = hdr_va + HEAP_HEADER_SIZE
-    write_header(user_va, BLOCK_TAG_SEG, size)?
-    if want_zero && size > 0 {
-        try { port_guest_mem.zero(user_va, size)? } catch { e => fail .Memory { cause: e } }
+    let seg_init_res: Result<(), HeapError> = try {
+        write_header(user_va, BLOCK_TAG_SEG, size)?
+        if want_zero && size > 0 {
+            try { port_guest_mem.zero(user_va, size)? } catch { e => fail .Memory { cause: e } }
+        }
+    }
+    if seg_init_res is .Err(e) {
+        let si = seg_idx.to_u64()
+        let rseg = try {
+            h.segments.replace(si, HeapSegment { base: 0, len: 0, bump: 0, free_ranges: Vec.new() })?
+        } catch {
+            NotFound => HeapSegment { base: 0, len: 0, bump: 0, free_ranges: Vec.new() }
+        }
+        if rseg.base != 0 {
+            insert_and_coalesce(mut rseg, hdr_va - rseg.base, aligned_total)
+            let _ = try {
+                h.segments.replace(si, move rseg)?
+            } catch {
+                NotFound => HeapSegment { base: 0, len: 0, bump: 0, free_ranges: Vec.new() }
+            }
+        }
+        fail e
     }
     h.blocks.insert(user_va, BlockRecord {
         tag: BLOCK_TAG_SEG
@@ -579,6 +624,9 @@ pub fn GuestHeap.realloc(
 
     // Allocate-copy-free fallback; zero only the newly added tail.
     let new_ptr = h.alloc(flags & (std.u32.MAX ^ HEAP_ZERO_MEMORY), new_size)?
+    errdefer {
+        let _ = (try h.free(new_ptr)).is_ok()
+    }
     let copy_len = if old_size < new_size { old_size } else { new_size }
     if copy_len > 0 {
         try { port_guest_mem.copy(new_ptr, ptr, copy_len)? } catch { e => fail .Memory { cause: e } }
@@ -596,8 +644,8 @@ pub fn GuestHeap.free(mut h: GuestHeap, ptr: u64) needs { port_guest_mem.GuestMe
     if ptr == 0 { return }
     let .Some(rec) = h.blocks.get_cloned(ptr) else { fail .InvalidPointer }
     if !check_header(ptr, rec) { fail .InvalidPointer }
-    let _ = h.blocks.remove(ptr)
     poison_header(ptr)?
+    let _ = h.blocks.remove(ptr)
 
     h.live_requested_bytes -= rec.requested_size
     h.live_slot_bytes -= rec.slot_len
@@ -685,17 +733,22 @@ pub fn GuestHeap.validate(h: GuestHeap, ptr: u64) -> bool needs { port_guest_mem
 pub fn GuestHeap.destroy(mut h: GuestHeap) needs { port_guest_mem.GuestMemSys } fails { HeapError } {
     if h.destroyed { return }
     h.destroyed = true
+    let first_err: Option<HeapError> = .None
     let keys = h.blocks.keys()
     for ptr in keys {
         if h.blocks.get_cloned(ptr) is .Some(rec) && rec.tag == BLOCK_TAG_LARGE {
-            unmap_rw(ptr - HEAP_HEADER_SIZE, rec.slot_len)?
+            if (try unmap_rw(ptr - HEAP_HEADER_SIZE, rec.slot_len)) is .Err(e) {
+                if first_err.is_none() { first_err = .Some(e) }
+            }
         }
     }
     h.blocks.clear()
     for i in 0..h.segments.len() {
         let seg = h.segments[i]
         if seg.base != 0 && seg.len != 0 {
-            unmap_rw(seg.base, seg.len)?
+            if (try unmap_rw(seg.base, seg.len)) is .Err(e) {
+                if first_err.is_none() { first_err = .Some(e) }
+            }
         }
     }
     h.segments.clear()
@@ -711,6 +764,9 @@ pub fn GuestHeap.destroy(mut h: GuestHeap) needs { port_guest_mem.GuestMemSys } 
     h.live_slot_bytes = 0
     h.large_count = 0
     h.mapped_bytes = 0
+    if first_err is .Some(err) {
+        fail err
+    }
 }
 
 /// Return current accounting counters for `h`.

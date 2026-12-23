@@ -68,7 +68,71 @@ test "readiness parses forwarders strictly and resolves shipped catalog and cycl
         std.sys.Fs.write("/pkg/app.exe", app_pe)?
         std.sys.Fs.write("/pkg/helper.dll", helper_pe)?
         assert (try ImportPackage.discover("/pkg", .Some("../evil.exe"), d3d_cat)) is .Err(.PathTraversal { .. })
+        assert (try ImportPackage.discover("/pkg", .Some("sub/../evil.exe"), d3d_cat)) is .Err(.PathTraversal { .. })
         let disc = ImportPackage.discover("/pkg", .None, d3d_cat)?
         assert disc.modules.len() == 2
+
+        // `single` inside a subdirectory indexes sibling DLLs in that subdir, and
+        // valid filenames containing `..` (not a path segment) are accepted.
+        std.sys.Fs.make_dir_all("/subpkg/bin")?
+        std.sys.Fs.write("/subpkg/bin/app.exe", app_pe)?
+        std.sys.Fs.write("/subpkg/bin/helper.dll", helper_pe)?
+        let sub_disc = ImportPackage.discover("/subpkg", .Some("bin/app.exe"), d3d_cat)?
+        assert sub_disc.modules.contains_str("bin/app.exe")
+        assert sub_disc.modules.contains_str("bin/helper.dll")
+
+        std.sys.Fs.write("/subpkg/foo..bar.exe", app_pe)?
+        let dots_disc = ImportPackage.discover("/subpkg", .Some("foo..bar.exe"), d3d_cat)?
+        assert dots_disc.modules.contains_str("foo..bar.exe")
+
+        // Forwarder limit parity: 8 hops (h0 -> h1 -> ... -> h8) succeed; 9th hop fails.
+        std.sys.Fs.make_dir_all("/fwd")?
+        let entry_pe = factory_doctor.test_make_pe(
+            b"\xC3",
+            [("h0.dll", ["Go8"]), ("j0.dll", ["Go9"])],
+            [],
+            factory_doctor.TestPeFlags {},
+        )?
+        std.sys.Fs.write("/fwd/app.exe", entry_pe)?
+        for i in 0u64..8u64 {
+            let nxt = i + 1u64
+            let hpe = factory_doctor.test_make_pe(
+                b"\xC3",
+                [],
+                [("Go8", 0, "h$nxt.Go8")],
+                factory_doctor.TestPeFlags { is_dll: true },
+            )?
+            std.sys.Fs.write("/fwd/h$i.dll", hpe)?
+        }
+        let h8 = factory_doctor.test_make_pe(
+            b"\xC3",
+            [],
+            [("Go8", 0x1000, "")],
+            factory_doctor.TestPeFlags { is_dll: true },
+        )?
+        std.sys.Fs.write("/fwd/h8.dll", h8)?
+        for i in 0u64..9u64 {
+            let nxt = i + 1u64
+            let jpe = factory_doctor.test_make_pe(
+                b"\xC3",
+                [],
+                [("Go9", 0, "j$nxt.Go9")],
+                factory_doctor.TestPeFlags { is_dll: true },
+            )?
+            std.sys.Fs.write("/fwd/j$i.dll", jpe)?
+        }
+        let j9 = factory_doctor.test_make_pe(
+            b"\xC3",
+            [],
+            [("Go9", 0x1000, "")],
+            factory_doctor.TestPeFlags { is_dll: true },
+        )?
+        std.sys.Fs.write("/fwd/j9.dll", j9)?
+        let fpkg = ImportPackage.discover("/fwd", .Some("app.exe"), d3d_cat)?
+        assert fpkg.modules.contains_str("h8.dll")
+        assert !fpkg.modules.contains_str("j9.dll")
+        assert d3d_cat.resolve(fpkg, "app.exe", "h0.dll", .Name { hint: 0, name: "Go8" }).finding == .Shipped
+        let over = d3d_cat.resolve(fpkg, "app.exe", "j0.dll", .Name { hint: 0, name: "Go9" })
+        assert over.finding == .Missing && over.provider.contains("limit")
     }
 }

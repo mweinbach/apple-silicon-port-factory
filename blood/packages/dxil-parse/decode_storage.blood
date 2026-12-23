@@ -291,14 +291,37 @@ priv fn import_initializers(mut r: Import, module: StreamBlock) fails { DxilPars
     }
 }
 
-/// Flatten a constant initializer `id` of LLVM type `ty` into 32-bit storage words.
-pub fn Import.flatten_initializer(r: Import, ty: u64, id: u64, mut out: Vec<u32>) fails { DxilParseError } {
+priv const MAX_INITIALIZER_DEPTH: u64 = 48u64
+priv const MAX_INITIALIZER_WORDS: u64 = 1u64 << 20
+
+priv fn flatten_initializer_rec(
+    r: Import,
+    ty: u64,
+    id: u64,
+    depth: u64,
+    mut remaining: u64,
+    mut visiting: Set<u64>,
+    mut out: Vec<u32>,
+) fails { DxilParseError } {
+    if depth > MAX_INITIALIZER_DEPTH {
+        fail .Unsupported("nested or recursive constant initializer")
+    }
     if id >= r.value_types.len() || r.value_types[id] != ty {
         fail .Invalid("initializer field type")
+    }
+    if !visiting.insert(id) {
+        fail .Unsupported("recursive constant initializer")
+    }
+    defer {
+        let _ = visiting.remove(id)
     }
     let val_data = r.ir.value(id)?.data.clone()
     if val_data is .Zero {
         let count = (storage_bytes(r.types, ty)? / 4u32).to_u64()
+        if count > remaining {
+            fail .Unsupported("constant storage expansion limit")
+        }
+        remaining -= count
         for _ in 0u64..count {
             out.push(0u32)
         }
@@ -310,10 +333,18 @@ pub fn Import.flatten_initializer(r: Import, ty: u64, id: u64, mut out: Vec<u32>
     let cur = storage_get_type(r.types, ty)?
     match cur {
         .Plain(s) if (s == UINT || s == FLOAT || s == MIN_FLOAT) && val_data is .Bits(_) => {
+            if remaining == 0u64 {
+                fail .Unsupported("constant storage expansion limit")
+            }
+            remaining -= 1u64
             out.push(r.ir.uint(id)?)
         }
         .Array(elem, n) | .Vector(elem, n) => match val_data {
             .Packed(words) if n == words.len() => {
+                if n > remaining {
+                    fail .Unsupported("constant storage expansion limit")
+                }
+                remaining -= n
                 let es = r.shape(elem)?
                 if es != UINT && es != FLOAT && es != MIN_FLOAT {
                     fail .Invalid("initializer shape or constant kind")
@@ -328,7 +359,7 @@ pub fn Import.flatten_initializer(r: Import, ty: u64, id: u64, mut out: Vec<u32>
             }
             .Aggregate(fields) if n == fields.len() => {
                 for v in fields {
-                    r.flatten_initializer(elem, v, mut out)?
+                    flatten_initializer_rec(r, elem, v, depth + 1u64, mut remaining, mut visiting, mut out)?
                 }
             }
             _ => fail .Invalid("initializer shape or constant kind")
@@ -336,13 +367,20 @@ pub fn Import.flatten_initializer(r: Import, ty: u64, id: u64, mut out: Vec<u32>
         .Struct(_, field_types) => match val_data {
             .Aggregate(fields) if field_types.len() == fields.len() => {
                 for i in 0u64..field_types.len() {
-                    r.flatten_initializer(field_types[i], fields[i], mut out)?
+                    flatten_initializer_rec(r, field_types[i], fields[i], depth + 1u64, mut remaining, mut visiting, mut out)?
                 }
             }
             _ => fail .Invalid("initializer shape or constant kind")
         }
         _ => fail .Invalid("initializer shape or constant kind")
     }
+}
+
+/// Flatten a constant initializer `id` of LLVM type `ty` into 32-bit storage words.
+pub fn Import.flatten_initializer(r: Import, ty: u64, id: u64, mut out: Vec<u32>) fails { DxilParseError } {
+    let remaining = MAX_INITIALIZER_WORDS
+    let visiting: Set<u64> = Set.new()
+    flatten_initializer_rec(r, ty, id, 0u64, mut remaining, mut visiting, mut out)?
 }
 
 priv fn import_constant_address(r: Import, dest: u64, rec: StreamRecord) -> Data fails { DxilParseError } {

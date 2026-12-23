@@ -71,16 +71,31 @@ priv fn push_quoted_arg(mut out: str, arg: str) {
         out.push(arg)
         return
     }
-    let buf = std.bytes.Bytes.with_capacity(out.len() + arg.len() + 4)
+    let buf = std.bytes.Bytes.with_capacity(arg.len() * 2 + 2)
     buf.push_byte('"')
+    // Follow Windows `CommandLineToArgvW` quoting: double backslashes immediately
+    // preceding a `"` (plus an escaping `\`) and immediately before the closing `"`.
+    let bs_run: u64 = 0
     for i in 0u64..arg.len() {
         let b = arg.byte(i)
-        if b == '"' {
-            buf.push_byte('\\')
+        if b == '\\' {
+            bs_run += 1
+        } else if b == '"' {
+            for _ in 0u64..(bs_run * 2 + 1) {
+                buf.push_byte('\\')
+            }
             buf.push_byte('"')
+            bs_run = 0
         } else {
+            for _ in 0u64..bs_run {
+                buf.push_byte('\\')
+            }
             buf.push_byte(b)
+            bs_run = 0
         }
+    }
+    for _ in 0u64..(bs_run * 2) {
+        buf.push_byte('\\')
     }
     buf.push_byte('"')
     let quoted = std.bytes.Bytes.into_str(move buf) ?? "\"\""

@@ -146,6 +146,33 @@ priv fn test_raise_sig(sig: u64) needs { port_guest_mem.GuestMemSys } {
     let _ = port_guest_mem.GuestMemSys.sig_raise(sig.to_i32())
 }
 
+// `arg`: pointer to `[inner_trap, outer_anchor]`.
+// Enters `inner_trap`, clobbers runtime TLS slots 1, 2, 4, 5, 6, 8, 10, and
+// jumps directly to `outer_anchor` (skipping `with_fault_trap`'s normal exit).
+@c_fn("aspf_portsig_test_inner_jump_outer")
+priv fn test_inner_jump_outer(outer_anchor: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.tls_set(1u32, 0xBAD1u64)
+    port_guest_mem.GuestMemSys.tls_set(2u32, 0xBAD2u64)
+    port_guest_mem.GuestMemSys.tls_set(4u32, 0xBAD4u64)
+    port_guest_mem.GuestMemSys.tls_set(5u32, 0xBAD5u64)
+    port_guest_mem.GuestMemSys.tls_set(6u32, 0xBAD6u64)
+    port_guest_mem.GuestMemSys.tls_set(8u32, 0xBAD8u64)
+    port_guest_mem.GuestMemSys.tls_set(10u32, 0xBADAu64)
+    port_guest_mem.GuestMemSys.anchor_jump(outer_anchor, 0xCAFEu64)
+}
+
+@c_fn("aspf_portsig_test_outer_wrap_trap")
+priv fn test_outer_wrap_trap(ctx: u64) needs { port_guest_mem.GuestMemSys, SignalSyms, TestSigSyms } {
+    let inner_trap = port_guest_mem.GuestMemSys.rd_u64(ctx + 0u64)
+    let outer_anchor = port_guest_mem.GuestMemSys.rd_u64(ctx + 8u64)
+    let _ = try with_fault_trap(
+        inner_trap,
+        SIG_MASK_MEMORY,
+        TestSigSyms.inner_jump_outer(),
+        outer_anchor,
+    )
+}
+
 priv shareable extern service TestSigSyms {
     @c_symbol("aspf_portsig_test_ok_u64") fn ok_u64() -> std.ffi.CFn<fn(u64) -> u64>
     @c_symbol("aspf_portsig_test_fault_read") fn fault_read() -> std.ffi.CFn<fn(u64) -> ()>
@@ -157,6 +184,8 @@ priv shareable extern service TestSigSyms {
     @c_symbol("aspf_portsig_test_worker") fn worker() -> std.ffi.CFn<fn(u64) -> ()>
     @c_symbol("aspf_portsig_test_push_eh_and_fault") fn push_eh_and_fault() -> std.ffi.CFn<fn(u64) -> ()>
     @c_symbol("aspf_portsig_test_raise_sig") fn raise_sig() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_portsig_test_inner_jump_outer") fn inner_jump_outer() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_portsig_test_outer_wrap_trap") fn outer_wrap_trap() -> std.ffi.CFn<fn(u64) -> ()>
 }
 
 // ---------------------------------------------------------------------------
@@ -668,6 +697,106 @@ test "live signal install probes traps consecutive nested and altstack recovery"
         assert port_guest_mem.rd_u64(scratch + 40u64)? == 1u64
 
         // 12. Restore cleanly (and verify idempotency + NotInstalled gate).
+        // First verify FEAT_LPA2 level -1 external abort FSCs (0x13, 0x1B).
+        assert is_external_abort_fsc(0x13u32)
+        assert is_external_abort_fsc(0x1Bu32)
+        assert x86_eh.ANCHOR_NODE_SIZE == 0x100u64
+        assert GUARD_TRAP_SIZE == 0x160u64
+
+        // 11b. Live integration: non-local `anchor_jump` across a nested
+        //      `with_fault_trap` restores TLS slots 1, 2, 4, 5, 6, 8, 9, 10, 12
+        //      and leaves the abandoned inner GuardTrap cleanly unlinked.
+        let outer_anchor = slab + 0xC00u64
+        let inner_trap = slab + 0xE00u64
+        port_guest_mem.GuestMemSys.zero(outer_anchor, x86_eh.ANCHOR_NODE_SIZE)
+        port_guest_mem.GuestMemSys.zero(inner_trap, GUARD_TRAP_SIZE)
+        let saved_slots: [u64; 9] = [
+            port_guest_mem.GuestMemSys.tls_get(1u32),
+            port_guest_mem.GuestMemSys.tls_get(2u32),
+            port_guest_mem.GuestMemSys.tls_get(4u32),
+            port_guest_mem.GuestMemSys.tls_get(5u32),
+            port_guest_mem.GuestMemSys.tls_get(6u32),
+            port_guest_mem.GuestMemSys.tls_get(8u32),
+            port_guest_mem.GuestMemSys.tls_get(9u32),
+            port_guest_mem.GuestMemSys.tls_get(10u32),
+            port_guest_mem.GuestMemSys.tls_get(12u32),
+        ]
+        defer {
+            port_guest_mem.GuestMemSys.tls_set(1u32, saved_slots[0u64])
+            port_guest_mem.GuestMemSys.tls_set(2u32, saved_slots[1u64])
+            port_guest_mem.GuestMemSys.tls_set(4u32, saved_slots[2u64])
+            port_guest_mem.GuestMemSys.tls_set(5u32, saved_slots[3u64])
+            port_guest_mem.GuestMemSys.tls_set(6u32, saved_slots[4u64])
+            port_guest_mem.GuestMemSys.tls_set(8u32, saved_slots[5u64])
+            port_guest_mem.GuestMemSys.tls_set(9u32, saved_slots[6u64])
+            port_guest_mem.GuestMemSys.tls_set(10u32, saved_slots[7u64])
+            port_guest_mem.GuestMemSys.tls_set(12u32, saved_slots[8u64])
+        }
+        port_guest_mem.GuestMemSys.tls_set(1u32, 0x1001u64)
+        port_guest_mem.GuestMemSys.tls_set(2u32, 0x2002u64)
+        port_guest_mem.GuestMemSys.tls_set(4u32, 0x0003u64)
+        port_guest_mem.GuestMemSys.tls_set(5u32, 0x5000u64)
+        port_guest_mem.GuestMemSys.tls_set(6u32, 0x0040u64)
+        port_guest_mem.GuestMemSys.tls_set(8u32, eh_rec)
+        port_guest_mem.GuestMemSys.tls_set(10u32, 0x0007u64)
+        port_guest_mem.GuestMemSys.tls_set(12u32, 0u64)
+        port_guest_mem.wr_u64(scratch + 0u64, inner_trap)?
+        port_guest_mem.wr_u64(scratch + 8u64, outer_anchor)?
+        let landed = x86_eh.anchor_enter_chained(outer_anchor, TestSigSyms.outer_wrap_trap(), scratch)?
+        assert landed == 0xCAFEu64
+        assert port_guest_mem.GuestMemSys.tls_get(1u32) == 0x1001u64
+        assert port_guest_mem.GuestMemSys.tls_get(2u32) == 0x2002u64
+        assert port_guest_mem.GuestMemSys.tls_get(4u32) == 0x0003u64
+        assert port_guest_mem.GuestMemSys.tls_get(5u32) == 0x5000u64
+        assert port_guest_mem.GuestMemSys.tls_get(6u32) == 0x0040u64
+        assert port_guest_mem.GuestMemSys.tls_get(8u32) == eh_rec
+        assert port_guest_mem.GuestMemSys.tls_get(9u32) == saved_slots[6u64]
+        assert port_guest_mem.GuestMemSys.tls_get(10u32) == 0x0007u64
+        assert port_guest_mem.GuestMemSys.tls_get(12u32) == 0u64
+        // Subsequent real fault trap still works cleanly on the unlinked thread.
+        let after_out = with_fault_trap(trap0, SIG_MASK_MEMORY, TestSigSyms.fault_read(), none_page + 0x20u64)?
+        assert after_out is .Faulted(fi) && fi.fault_addr == none_page + 0x20u64
+        port_guest_mem.GuestMemSys.tls_set(8u32, saved_slots[5u64])
+        port_guest_mem.GuestMemSys.tls_set(10u32, saved_slots[7u64])
+        port_guest_mem.GuestMemSys.tls_set(1u32, saved_slots[0u64])
+        port_guest_mem.GuestMemSys.tls_set(2u32, saved_slots[1u64])
+        port_guest_mem.GuestMemSys.tls_set(4u32, saved_slots[2u64])
+        port_guest_mem.GuestMemSys.tls_set(5u32, saved_slots[3u64])
+        port_guest_mem.GuestMemSys.tls_set(6u32, saved_slots[4u64])
+
+        // 11c. Synthetic FnV (FAR not valid) clears `fault_addr` to 0 in `GuardTrap`.
+        let ss_buf = slab + 0x1000u64
+        if ps > 0x1200u64 {
+            port_guest_mem.GuestMemSys.zero(ss_buf, 0x120u64)
+            port_guest_mem.GuestMemSys.zero(trap2, GUARD_TRAP_SIZE)
+            port_guest_mem.GuestMemSys.wr_u64(trap2 + ANCHOR_OFF_LR, 0x1234u64)
+            port_guest_mem.GuestMemSys.wr_u64(trap2 + ANCHOR_OFF_SP, 0x2000u64)
+            port_guest_mem.GuestMemSys.wr_u64(trap2 + TRAP_OFF_SIG_MASK, SIG_MASK_SEGV)
+            port_guest_mem.GuestMemSys.atomic_store_u32(trap2 + TRAP_OFF_ARMED, 1u32, ORD_RELEASE)
+            port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_SIG_TRAP, trap2)
+            let fnv_esr = (EC_DABT_LOW << 26u32) | ESR_IL_BIT | ESR_DABT_FNV_BIT | 0x07u32
+            let hcf = port_guest_mem.CallFrame.zero()
+            hcf.gpr[0] = SIGSEGV.to_u64()
+            hcf.gpr[1] = 0xDEAD_BEEFu64
+            hcf.gpr[2] = fnv_esr.to_u64()
+            hcf.gpr[3] = ss_buf
+            hcf.gpr[4] = ss_buf
+            hcf.gpr[5] = ss_buf
+            port_guest_mem.GuestMemSys.call_plain(SignalSyms.handler().raw(), mut hcf, 0i32)
+            assert port_guest_mem.GuestMemSys.atomic_load_u32(trap2 + TRAP_OFF_FAULT_VALID, ORD_ACQUIRE) == 1u32
+            assert port_guest_mem.GuestMemSys.rd_u64(trap2 + TRAP_OFF_FAULT_ADDR) == 0u64
+            port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_SIG_TRAP, 0u64)
+        }
+
+        // 11d. Per-signal lifecycle mask: clearing one signal bit (as Step C does)
+        //      makes `is_installed()` false, and `install()` reinstalls it cleanly.
+        assert is_installed()
+        let cur_mask = port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_SIG_LIFECYCLE)
+        port_guest_mem.GuestMemSys.global_store(GLOBAL_SLOT_SIG_LIFECYCLE, cur_mask & (std.u64.MAX ^ SIG_MASK_SEGV))
+        assert !is_installed()
+        install()?
+        assert is_installed()
+
         restore()?
         assert !is_installed()
         restore()?

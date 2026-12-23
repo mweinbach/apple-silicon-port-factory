@@ -268,4 +268,23 @@ test "vector intrinsics require original profile name and result shape" {
         assert false
         return
     }
+
+    // `dx_load_element` rejects out-of-bounds value id instead of trapping.
+    let .Err(oob_err) = try dx_load_element(r, 9999u64) else {
+        assert false
+        return
+    }
+    assert !oob_err.is_unsupported()
+
+    // `Import.flatten_initializer` rejects recursive/cyclic aggregates directly.
+    let arr_ty = r.intern(.Array(0u64, 1u64))?
+    let cyc_id = r.push(arr_ty, .Zero)?
+    r.types[arr_ty] = .Array(arr_ty, 1u64)
+    r.ir.values[cyc_id].data = .Aggregate([cyc_id])
+    let flat: Vec<u32> = []
+    let .Err(cyc_err) = try r.flatten_initializer(arr_ty, cyc_id, mut flat) else {
+        assert false
+        return
+    }
+    assert cyc_err.is_unsupported()
 }

@@ -216,6 +216,7 @@ pub fn write_cstr_u8(
     if addr == 0 || cap_bytes < required {
         fail .InsufficientBuffer { required }
     }
+    let _ = try { std.u64.checked_add(addr, required)? } catch { std.Overflow { .. } => fail .Overflow }
     if n > 0 {
         let raw = std.bytes.of_str(text)
         try {
@@ -224,7 +225,7 @@ pub fn write_cstr_u8(
             e => fail .Memory { cause: e }
         }
     }
-    let nul_addr = try { std.u64.checked_add(addr, n)? } catch { std.Overflow { .. } => fail .Overflow }
+    let nul_addr = addr + n
     try { port_guest_mem.wr_u8(nul_addr, 0u8)? } catch { e => fail .Memory { cause: e } }
     n
 }
@@ -247,6 +248,8 @@ pub fn write_wstr_u16(
     if addr == 0 || cap_units < required {
         fail .InsufficientBuffer { required }
     }
+    let req_bytes = try { std.u64.checked_mul(required, 2)? } catch { std.Overflow { .. } => fail .Overflow }
+    let _ = try { std.u64.checked_add(addr, req_bytes)? } catch { std.Overflow { .. } => fail .Overflow }
     let encoded = utf8_to_utf16le_z(text)
     try {
         port_guest_mem.write_from(addr, encoded.view_of())?
@@ -270,6 +273,8 @@ pub fn write_cstr_u8_trunc(
     }
     let max_payload = cap_bytes - 1
     let cut = if n <= max_payload { n } else { text.floor_char_boundary(max_payload) }
+    let write_bytes = try { std.u64.checked_add(cut, 1)? } catch { std.Overflow { .. } => fail .Overflow }
+    let _ = try { std.u64.checked_add(addr, write_bytes)? } catch { std.Overflow { .. } => fail .Overflow }
     if cut > 0 {
         let prefix = std.bytes.of_str(text[0..cut])
         try {
@@ -278,7 +283,7 @@ pub fn write_cstr_u8_trunc(
             e => fail .Memory { cause: e }
         }
     }
-    let nul_addr = try { std.u64.checked_add(addr, cut)? } catch { std.Overflow { .. } => fail .Overflow }
+    let nul_addr = addr + cut
     try { port_guest_mem.wr_u8(nul_addr, 0u8)? } catch { e => fail .Memory { cause: e } }
     WriteOutcome { written: cut, required, truncated: cut < n }
 }
@@ -306,7 +311,9 @@ pub fn write_wstr_u16_trunc(
             take_units -= 1
         }
     }
-    let out = std.bytes.Bytes.with_capacity((take_units + 1) * 2)
+    let write_bytes = try { std.u64.checked_mul(take_units + 1, 2)? } catch { std.Overflow { .. } => fail .Overflow }
+    let _ = try { std.u64.checked_add(addr, write_bytes)? } catch { std.Overflow { .. } => fail .Overflow }
+    let out = std.bytes.Bytes.with_capacity(write_bytes)
     if take_units > 0 {
         out.push_bytes(encoded.view_range(0, take_units * 2))
     }

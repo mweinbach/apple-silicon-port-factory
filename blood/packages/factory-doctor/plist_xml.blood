@@ -354,6 +354,21 @@ priv fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe.to_i64() - 719_468
 }
 
+priv fn parse_ascii_digits(s: str, start: u64, len: u64) -> Option<u64> {
+    if start > s.len() || len > s.len() - start {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 0u64..len {
+        let b = s.byte(start + i)
+        if !std.text.is_ascii_digit(b) {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+    }
+    .Some(val)
+}
+
 /// Parse an ISO-8601 UTC or offset plist date string (e.g. `2026-01-06T01:20:42Z`).
 pub fn parse_iso_date(raw: str) -> PlistDate fails { factory_doctor.DoctorError } {
     let s = std.text.trim_view(raw)
@@ -363,12 +378,14 @@ pub fn parse_iso_date(raw: str) -> PlistDate fails { factory_doctor.DoctorError 
     if s.byte(4) != '-' || s.byte(7) != '-' || s.byte(10) != 'T' || s.byte(13) != ':' || s.byte(16) != ':' {
         fail plist_err("invalid plist date '$s'")
     }
-    let .Some(yu) = port_manifest.parse_u32_strict(s[0..4]) else { fail plist_err("invalid year in date '$s'") }
-    let .Some(mo) = port_manifest.parse_u32_strict(s[5..7]) else { fail plist_err("invalid month in date '$s'") }
-    let .Some(d) = port_manifest.parse_u32_strict(s[8..10]) else { fail plist_err("invalid day in date '$s'") }
-    let .Some(h) = port_manifest.parse_u64_strict(s[11..13]) else { fail plist_err("invalid hour in date '$s'") }
-    let .Some(mi) = port_manifest.parse_u64_strict(s[14..16]) else { fail plist_err("invalid minute in date '$s'") }
-    let .Some(se) = port_manifest.parse_u64_strict(s[17..19]) else { fail plist_err("invalid second in date '$s'") }
+    let .Some(yu) = parse_ascii_digits(s, 0, 4) else { fail plist_err("invalid year in date '$s'") }
+    let .Some(mo_u) = parse_ascii_digits(s, 5, 2) else { fail plist_err("invalid month in date '$s'") }
+    let .Some(d_u) = parse_ascii_digits(s, 8, 2) else { fail plist_err("invalid day in date '$s'") }
+    let .Some(h) = parse_ascii_digits(s, 11, 2) else { fail plist_err("invalid hour in date '$s'") }
+    let .Some(mi) = parse_ascii_digits(s, 14, 2) else { fail plist_err("invalid minute in date '$s'") }
+    let .Some(se) = parse_ascii_digits(s, 17, 2) else { fail plist_err("invalid second in date '$s'") }
+    let mo = mo_u.to_u32()
+    let d = d_u.to_u32()
     let y = yu.to_i64()
     if mo < 1 || mo > 12 || d < 1 || d > days_in_month(y, mo) || h >= 24 || mi >= 60 || se > 60 {
         fail plist_err("out-of-range plist date '$s'")
@@ -395,10 +412,10 @@ pub fn parse_iso_date(raw: str) -> PlistDate fails { factory_doctor.DoctorError 
     if tail == "Z" {
         offset_secs = 0
     } else if tail.len() == 6 && (tail.byte(0) == '+' || tail.byte(0) == '-') && tail.byte(3) == ':' {
-        let .Some(oh) = port_manifest.parse_u64_strict(tail[1..3]) else {
+        let .Some(oh) = parse_ascii_digits(tail, 1, 2) else {
             fail plist_err("invalid timezone hour in plist date '$s'")
         }
-        let .Some(om) = port_manifest.parse_u64_strict(tail[4..6]) else {
+        let .Some(om) = parse_ascii_digits(tail, 4, 2) else {
             fail plist_err("invalid timezone minute in plist date '$s'")
         }
         if oh >= 24 || om >= 60 {
@@ -456,6 +473,9 @@ priv fn push_indent(mut out: std.text.Builder, depth: u64) {
 }
 
 priv fn write_value_xml(v: PlistValue, mut out: std.text.Builder, depth: u64) fails { factory_doctor.DoctorError } {
+    if depth >= MAX_DEPTH {
+        fail plist_err("plist nesting depth exceeded $MAX_DEPTH")
+    }
     push_indent(mut out, depth)
     match v {
         .Dictionary(d) => {
@@ -564,8 +584,14 @@ priv fn p_skip_ws(mut p: Parser) {
 
 priv fn p_starts_with(p: Parser, lit: str) -> bool {
     let n = p.src.len()
-    if lit.len() > n - p.pos { return false }
-    p.src[p.pos..p.pos + lit.len()] == lit
+    let ln = lit.len()
+    if ln > n - p.pos { return false }
+    for i in 0u64..ln {
+        if p.src.byte(p.pos + i) != lit.byte(i) {
+            return false
+        }
+    }
+    true
 }
 
 priv fn p_skip_ws_and_comments(mut p: Parser) fails { factory_doctor.DoctorError } {

@@ -285,3 +285,43 @@ test "msi reads tables with long string refs and embedded cab" {
         assert factory_doctor.bytes_eq(extracted, b"embedded-ok")
     }
 }
+
+test "cab enforces cb_cabinet bounds and avoids eager huge cb_file allocation" {
+    // 1. PREV_CABINET string unterminated within cb_cabinet must not read trailing bytes.
+    let prev_b = std.bytes.Bytes.new()
+    prev_b.push_bytes(b"MSCF")
+    prev_b.push_u32_le(0)
+    prev_b.push_u32_le(38) // cbCabinet = 38 (only 2 bytes after header: "ab", no NUL)
+    prev_b.push_u32_le(0)
+    prev_b.push_u32_le(38) // coffFiles
+    prev_b.push_u32_le(0)
+    prev_b.push_byte(3)
+    prev_b.push_byte(1)
+    prev_b.push_u16_le(0) // cFolders
+    prev_b.push_u16_le(0) // cFiles
+    prev_b.push_u16_le(0x0001) // PREV_CABINET
+    prev_b.push_u16_le(0)
+    prev_b.push_u16_le(0)
+    prev_b.push_bytes(b"ab") // inside cbCabinet (36..38)
+    prev_b.push_bytes(b"\0disk\0") // trailing bytes past cbCabinet
+    assert (try list_cab_files(prev_b.view_of())) is .Err(.InvalidArchive { .. })
+
+    // 2. CFDATA extending past cb_cabinet into trailing bytes must be rejected.
+    let base_cab = build_cab_with_ctype(
+        [("f", factory_doctor.slice_to_vec(b"hello"))],
+        [(factory_doctor.slice_to_vec(b"hello"), 5u16)],
+        TCOMP_TYPE_NONE,
+    )
+    let shrunk = base_cab.clone()
+    let orig_cb = std.bytes.load_u32_le(shrunk.view_of(), 8)
+    let sh_sl = shrunk.view_of_mut()
+    std.bytes.store_u32_le_slice(mut sh_sl, 8, orig_cb - 1)
+    assert (try extract_cab_file_uncompressed(shrunk, "f", 64)) is .Err(.InvalidArchive { .. })
+
+    // 3. Huge declared cb_file in a tiny CAB fails truncated without eager 4 GiB alloc.
+    let huge = base_cab.clone()
+    let coff_files = std.bytes.load_u32_le(huge.view_of(), 16).to_u64()
+    let hg_sl = huge.view_of_mut()
+    std.bytes.store_u32_le_slice(mut hg_sl, coff_files, std.u32.MAX)
+    assert (try extract_cab_file_uncompressed(huge, "f", std.u32.MAX.to_u64())) is .Err(.InvalidArchive { .. })
+}

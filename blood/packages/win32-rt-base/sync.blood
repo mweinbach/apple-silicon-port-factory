@@ -49,6 +49,14 @@ pub const SRWLOCK_SIZE: u64 = 8
 /// Initial unlocked `SRWLOCK` word value.
 pub const SRWLOCK_INIT: u64 = 0
 
+priv const EVENT_SIGNALED_BIT: u32 = 0x0000_0001
+priv const EVENT_AUTO_PULSE_BIT: u32 = 0x0000_0002
+priv const EVENT_WAITERS_SHIFT: u32 = 2
+priv const EVENT_WAITERS_MASK: u32 = 0x0000_FFFC
+priv const EVENT_MAX_WAITERS: u32 = 0x3FFF
+priv const EVENT_PULSE_GEN_STEP: u32 = 0x0001_0000
+priv const EVENT_PULSE_GEN_MASK: u32 = 0xFFFF_0000
+
 priv const MUTEX_OFF_OWNER: u64 = 0
 priv const MUTEX_OFF_RECURSION: u64 = 8
 priv const MUTEX_ABANDONED: u64 = std.u64.MAX
@@ -171,18 +179,36 @@ priv fn remaining_ns(has_deadline: bool, deadline: u64, freq: u64) -> Option<u64
     .Some(if ns == 0 { 1 } else { ns })
 }
 
-priv fn wait_backoff(has_deadline: bool, deadline: u64, freq: u64, spin: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn close_wait_flag(mut flag_opt: Option<std.sync.WaitFlag>) {
+    let taken = std.mem.replace(mut flag_opt, .None)
+    if move taken is .Some(flag) {
+        flag.close()
+    }
+}
+
+priv fn wait_backoff_with(
+    has_deadline: bool,
+    deadline: u64,
+    freq: u64,
+    spin: u32,
+    spin_limit: u32,
+    mut flag_opt: Option<std.sync.WaitFlag>,
+) -> bool needs { port_guest_mem.GuestMemSys } {
     let .Some(rem) = remaining_ns(has_deadline, deadline, freq) else {
         return false
     }
-    if spin < SPIN_ITERS_BEFORE_SLEEP {
+    if spin < spin_limit {
         port_guest_mem.fence(.Acquire)
         return true
     }
     let slice = if rem < MAX_SLEEP_SLICE_NS { rem } else { MAX_SLEEP_SLICE_NS }
-    let flag = std.sync.WaitFlag.new()
+    let taken = std.mem.replace(mut flag_opt, .None)
+    let flag = match move taken {
+        .Some(f) => move f
+        .None => std.sync.WaitFlag.new()
+    }
     let _ = flag.wait_timeout(slice)
-    flag.close()
+    flag_opt = .Some(move flag)
     true
 }
 
@@ -206,14 +232,15 @@ pub struct Event {
     pub reset_mode: EventReset
 }
 
-/// Initialize a Win32 `Event` at `addr` (4 bytes).
+/// Initialize a Win32 `Event` at `addr` (4 bytes: bit 0 signaled, bit 1 pending
+/// auto-reset pulse, bits 2..15 waiter count, bits 16..31 pulse generation).
 pub fn Event.init_at(
     addr: u64,
     reset_mode: EventReset,
     initial_signaled: bool,
 ) -> Event needs { port_guest_mem.GuestMemSys } fails { SyncError } {
     if addr == 0 { fail .InvalidAddress }
-    let v: u32 = if initial_signaled { 1 } else { 0 }
+    let v: u32 = if initial_signaled { EVENT_SIGNALED_BIT } else { 0 }
     port_guest_mem.GuestMemSys.atomic_store_u32(addr, v, ORD_RELEASE)
     Event { addr, reset_mode }
 }
@@ -232,35 +259,108 @@ pub fn Event.is_manual_reset(ev: Event) -> bool {
 /// Signal the event (`SetEvent`). Returns `true` if it was previously unsignaled.
 pub fn Event.set(ev: Event) -> bool needs { port_guest_mem.GuestMemSys } fails { SyncError } {
     if ev.addr == 0 { fail .InvalidAddress }
-    let prev = try { port_guest_mem.atomic_xchg_u32(ev.addr, 1, .AcqRel)? } catch { e => fail .Memory { cause: e } }
-    prev == 0
+    let clear_auto = std.u32.MAX ^ EVENT_AUTO_PULSE_BIT
+    loop {
+        let cur = try { port_guest_mem.atomic_load_u32(ev.addr, .Acquire)? } catch { e => fail .Memory { cause: e } }
+        let next = (cur & clear_auto) | EVENT_SIGNALED_BIT
+        let cas = try {
+            port_guest_mem.atomic_cas_u32(ev.addr, cur, next, .AcqRel, .Acquire)?
+        } catch {
+            e => fail .Memory { cause: e }
+        }
+        if cas.exchanged {
+            return (cur & EVENT_SIGNALED_BIT) == 0
+        }
+    }
 }
 
-/// Reset the event to unsignaled (`ResetEvent`).
+/// Reset the event to unsignaled (`ResetEvent`), preserving waiter count and pulse generation.
 pub fn Event.reset(ev: Event) needs { port_guest_mem.GuestMemSys } fails { SyncError } {
     if ev.addr == 0 { fail .InvalidAddress }
-    port_guest_mem.GuestMemSys.atomic_store_u32(ev.addr, 0, ORD_RELEASE)
+    let keep = std.u32.MAX ^ (EVENT_SIGNALED_BIT | EVENT_AUTO_PULSE_BIT)
+    loop {
+        let cur = try { port_guest_mem.atomic_load_u32(ev.addr, .Acquire)? } catch { e => fail .Memory { cause: e } }
+        let next = cur & keep
+        if next == cur { return }
+        let cas = try {
+            port_guest_mem.atomic_cas_u32(ev.addr, cur, next, .AcqRel, .Acquire)?
+        } catch {
+            e => fail .Memory { cause: e }
+        }
+        if cas.exchanged { return }
+    }
 }
 
-/// Pulse the event (`PulseEvent`): marks signaled then resets back to unsignaled.
+/// Pulse the event (`PulseEvent`): atomically advances the monotonic pulse
+/// generation for currently waiting threads and clears the signaled state so
+/// sleeping waiters never miss the pulse (all waiters for manual-reset; one
+/// waiter for auto-reset when waiters are present).
+@overflow(wrap)
 pub fn Event.pulse(ev: Event) needs { port_guest_mem.GuestMemSys } fails { SyncError } {
-    let _ = ev.set()?
-    port_guest_mem.fence(.SeqCst)
-    ev.reset()?
+    if ev.addr == 0 { fail .InvalidAddress }
+    let manual = ev.reset_mode is .Manual
+    let keep_no_sig = 0xFFFF_FFFFu32 ^ (EVENT_SIGNALED_BIT | EVENT_AUTO_PULSE_BIT)
+    loop {
+        let cur = try { port_guest_mem.atomic_load_u32(ev.addr, .Acquire)? } catch { e => fail .Memory { cause: e } }
+        let next = if manual {
+            let next_gen = (cur + EVENT_PULSE_GEN_STEP) & EVENT_PULSE_GEN_MASK
+            (cur & EVENT_WAITERS_MASK) | next_gen
+        } else {
+            let waiters = (cur & EVENT_WAITERS_MASK) >> EVENT_WAITERS_SHIFT
+            if waiters == 0 {
+                cur & keep_no_sig
+            } else {
+                let next_gen = (cur + EVENT_PULSE_GEN_STEP) & EVENT_PULSE_GEN_MASK
+                (cur & EVENT_WAITERS_MASK) | next_gen | EVENT_AUTO_PULSE_BIT
+            }
+        }
+        let cas = try {
+            port_guest_mem.atomic_cas_u32(ev.addr, cur, next, .AcqRel, .Acquire)?
+        } catch {
+            e => fail .Memory { cause: e }
+        }
+        if cas.exchanged { return }
+    }
 }
 
 /// Return `true` iff the event is currently signaled (non-consuming).
 pub fn Event.is_signaled(ev: Event) -> bool needs { port_guest_mem.GuestMemSys } fails { SyncError } {
     if ev.addr == 0 { fail .InvalidAddress }
-    port_guest_mem.GuestMemSys.atomic_load_u32(ev.addr, ORD_ACQUIRE) != 0
+    (port_guest_mem.GuestMemSys.atomic_load_u32(ev.addr, ORD_ACQUIRE) & EVENT_SIGNALED_BIT) != 0
 }
 
 priv fn event_try_wait_nonnull(ev: Event) -> bool needs { port_guest_mem.GuestMemSys } {
     if ev.reset_mode is .Manual {
-        return port_guest_mem.GuestMemSys.atomic_load_u32(ev.addr, ORD_ACQUIRE) != 0
+        return (port_guest_mem.GuestMemSys.atomic_load_u32(ev.addr, ORD_ACQUIRE) & EVENT_SIGNALED_BIT) != 0
     }
-    let expected: u32 = 1
-    port_guest_mem.GuestMemSys.atomic_cas_u32(ev.addr, mut expected, 0, ORD_ACQ_REL, ORD_ACQUIRE) != 0
+    let keep = std.u32.MAX ^ EVENT_SIGNALED_BIT
+    loop {
+        let cur = port_guest_mem.GuestMemSys.atomic_load_u32(ev.addr, ORD_ACQUIRE)
+        if (cur & EVENT_SIGNALED_BIT) == 0 { return false }
+        let expected = cur
+        if port_guest_mem.GuestMemSys.atomic_cas_u32(ev.addr, mut expected, cur & keep, ORD_ACQ_REL, ORD_ACQUIRE) != 0 {
+            return true
+        }
+    }
+}
+
+priv fn event_unregister_auto_waiter(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    let keep_non_waiters = std.u32.MAX ^ EVENT_WAITERS_MASK
+    let clear_auto = std.u32.MAX ^ EVENT_AUTO_PULSE_BIT
+    loop {
+        let cur = port_guest_mem.GuestMemSys.atomic_load_u32(addr, ORD_ACQUIRE)
+        let w = (cur & EVENT_WAITERS_MASK) >> EVENT_WAITERS_SHIFT
+        if w == 0 { return }
+        let nw = w - 1
+        let next = (cur & keep_non_waiters) | (nw << EVENT_WAITERS_SHIFT)
+        if nw == 0 {
+            next = next & clear_auto
+        }
+        let expected = cur
+        if port_guest_mem.GuestMemSys.atomic_cas_u32(addr, mut expected, next, ORD_ACQ_REL, ORD_ACQUIRE) != 0 {
+            return
+        }
+    }
 }
 
 /// Attempt to satisfy a wait immediately without blocking.
@@ -273,13 +373,90 @@ pub fn Event.try_wait(ev: Event) -> bool needs { port_guest_mem.GuestMemSys } fa
 /// Wait until the event is signaled or `timeout_ms` elapses (`INFINITE` waits indefinitely).
 pub fn Event.wait(ev: Event, timeout_ms: u32) -> WaitResult needs { port_guest_mem.GuestMemSys } {
     if ev.addr == 0 { return .Failed }
-    if event_try_wait_nonnull(ev) { return .Object0(0) }
-    if timeout_ms == 0 { return .Timeout }
+    if timeout_ms == 0 {
+        return if event_try_wait_nonnull(ev) { .Object0(0) } else { .Timeout }
+    }
+    if ev.reset_mode is .Manual {
+        let snap = port_guest_mem.GuestMemSys.atomic_load_u32(ev.addr, ORD_ACQUIRE)
+        if (snap & EVENT_SIGNALED_BIT) != 0 { return .Object0(0) }
+        let snap_gen = snap & EVENT_PULSE_GEN_MASK
+        let (has_dl, dl, freq) = make_deadline(timeout_ms)
+        let spin: u32 = 0
+        let wait_flag: Option<std.sync.WaitFlag> = .None
+        defer close_wait_flag(mut wait_flag)
+        while wait_backoff_with(has_dl, dl, freq, spin, SPIN_ITERS_BEFORE_SLEEP, mut wait_flag) {
+            spin = if spin < SPIN_ITERS_BEFORE_SLEEP { spin + 1 } else { spin }
+            let cur = port_guest_mem.GuestMemSys.atomic_load_u32(ev.addr, ORD_ACQUIRE)
+            if (cur & EVENT_SIGNALED_BIT) != 0 || (cur & EVENT_PULSE_GEN_MASK) != snap_gen {
+                return .Object0(0)
+            }
+        }
+        return .Timeout
+    }
+
+    // Auto-reset: register as a waiter and snapshot pulse generation atomically
+    // (or consume an already-signaled bit immediately).
+    let clear_sig = std.u32.MAX ^ EVENT_SIGNALED_BIT
+    let clear_auto = std.u32.MAX ^ EVENT_AUTO_PULSE_BIT
+    let keep_non_waiters = std.u32.MAX ^ EVENT_WAITERS_MASK
+    let registered = false
+    let snap_gen: u32 = 0
+    loop {
+        let cur = port_guest_mem.GuestMemSys.atomic_load_u32(ev.addr, ORD_ACQUIRE)
+        if (cur & EVENT_SIGNALED_BIT) != 0 {
+            let expected = cur
+            if port_guest_mem.GuestMemSys.atomic_cas_u32(ev.addr, mut expected, cur & clear_sig, ORD_ACQ_REL, ORD_ACQUIRE) != 0 {
+                return .Object0(0)
+            }
+            continue
+        }
+        let w = (cur & EVENT_WAITERS_MASK) >> EVENT_WAITERS_SHIFT
+        if w < EVENT_MAX_WAITERS {
+            let next = (cur & keep_non_waiters) | ((w + 1) << EVENT_WAITERS_SHIFT)
+            let expected = cur
+            if port_guest_mem.GuestMemSys.atomic_cas_u32(ev.addr, mut expected, next, ORD_ACQ_REL, ORD_ACQUIRE) != 0 {
+                registered = true
+                snap_gen = cur & EVENT_PULSE_GEN_MASK
+                break
+            }
+        } else {
+            snap_gen = cur & EVENT_PULSE_GEN_MASK
+            break
+        }
+    }
+    defer {
+        if registered {
+            event_unregister_auto_waiter(ev.addr)
+        }
+    }
     let (has_dl, dl, freq) = make_deadline(timeout_ms)
     let spin: u32 = 0
-    while wait_backoff(has_dl, dl, freq, spin) {
+    let wait_flag: Option<std.sync.WaitFlag> = .None
+    defer close_wait_flag(mut wait_flag)
+    while wait_backoff_with(has_dl, dl, freq, spin, SPIN_ITERS_BEFORE_SLEEP, mut wait_flag) {
         spin = if spin < SPIN_ITERS_BEFORE_SLEEP { spin + 1 } else { spin }
-        if event_try_wait_nonnull(ev) { return .Object0(0) }
+        loop {
+            let cur = port_guest_mem.GuestMemSys.atomic_load_u32(ev.addr, ORD_ACQUIRE)
+            if (cur & EVENT_SIGNALED_BIT) != 0 {
+                let expected = cur
+                if port_guest_mem.GuestMemSys.atomic_cas_u32(ev.addr, mut expected, cur & clear_sig, ORD_ACQ_REL, ORD_ACQUIRE) != 0 {
+                    return .Object0(0)
+                }
+            } else if (cur & EVENT_PULSE_GEN_MASK) != snap_gen {
+                if (cur & EVENT_AUTO_PULSE_BIT) != 0 {
+                    let expected = cur
+                    if port_guest_mem.GuestMemSys.atomic_cas_u32(ev.addr, mut expected, cur & clear_auto, ORD_ACQ_REL, ORD_ACQUIRE) != 0 {
+                        return .Object0(0)
+                    }
+                } else {
+                    // Another waiting thread already claimed this pulse generation.
+                    snap_gen = cur & EVENT_PULSE_GEN_MASK
+                    break
+                }
+            } else {
+                break
+            }
+        }
     }
     .Timeout
 }
@@ -340,10 +517,17 @@ pub fn Mutex.is_abandoned(m: Mutex) -> bool needs { port_guest_mem.GuestMemSys }
     v == MUTEX_ABANDONED
 }
 
-/// Return the current recursion depth (`0` when unowned).
+/// Return the current recursion depth (`0` when unowned or abandoned).
 pub fn Mutex.recursion_count(m: Mutex) -> u32 needs { port_guest_mem.GuestMemSys } fails { SyncError } {
     if m.addr == 0 { fail .InvalidAddress }
-    try { port_guest_mem.atomic_load_u32(m.addr + MUTEX_OFF_RECURSION, .Acquire)? } catch { e => fail .Memory { cause: e } }
+    loop {
+        let owner1 = try { port_guest_mem.atomic_load_u64(m.addr + MUTEX_OFF_OWNER, .Acquire)? } catch { e => fail .Memory { cause: e } }
+        if owner1 == 0 || owner1 == MUTEX_ABANDONED { return 0 }
+        let rec = try { port_guest_mem.atomic_load_u32(m.addr + MUTEX_OFF_RECURSION, .Acquire)? } catch { e => fail .Memory { cause: e } }
+        let owner2 = try { port_guest_mem.atomic_load_u64(m.addr + MUTEX_OFF_OWNER, .Acquire)? } catch { e => fail .Memory { cause: e } }
+        if owner2 == 0 || owner2 == MUTEX_ABANDONED { return 0 }
+        if owner1 == owner2 { return rec }
+    }
 }
 
 /// Non-blocking mutex acquisition on behalf of `tid` (supports recursion and abandonment).
@@ -387,7 +571,9 @@ pub fn Mutex.wait_as(m: Mutex, tid: u64, timeout_ms: u32) -> WaitResult needs { 
     }
     let (has_dl, dl, freq) = make_deadline(timeout_ms)
     let spin: u32 = 0
-    while wait_backoff(has_dl, dl, freq, spin) {
+    let wait_flag: Option<std.sync.WaitFlag> = .None
+    defer close_wait_flag(mut wait_flag)
+    while wait_backoff_with(has_dl, dl, freq, spin, SPIN_ITERS_BEFORE_SLEEP, mut wait_flag) {
         spin = if spin < SPIN_ITERS_BEFORE_SLEEP { spin + 1 } else { spin }
         let r = m.try_acquire_as(tid)
         if !(r is .Timeout) {
@@ -437,9 +623,9 @@ pub fn Mutex.mark_abandoned(m: Mutex, tid: u64) -> bool needs { port_guest_mem.G
     } catch {
         e => fail .Memory { cause: e }
     }
-    if cas.exchanged {
-        try { port_guest_mem.atomic_store_u32(m.addr + MUTEX_OFF_RECURSION, 0, .Release)? } catch { e => fail .Memory { cause: e } }
-    }
+    // Do not write `MUTEX_OFF_RECURSION` after publishing `MUTEX_ABANDONED`: a
+    // racing `try_acquire_as` may already own the mutex and have set recursion >= 1.
+    // `recursion_count()` reports `0` whenever owner is `0` or `MUTEX_ABANDONED`.
     cas.exchanged
 }
 
@@ -514,7 +700,9 @@ pub fn Semaphore.wait(s: Semaphore, timeout_ms: u32) -> WaitResult needs { port_
     if timeout_ms == 0 { return .Timeout }
     let (has_dl, dl, freq) = make_deadline(timeout_ms)
     let spin: u32 = 0
-    while wait_backoff(has_dl, dl, freq, spin) {
+    let wait_flag: Option<std.sync.WaitFlag> = .None
+    defer close_wait_flag(mut wait_flag)
+    while wait_backoff_with(has_dl, dl, freq, spin, SPIN_ITERS_BEFORE_SLEEP, mut wait_flag) {
         spin = if spin < SPIN_ITERS_BEFORE_SLEEP { spin + 1 } else { spin }
         if sem_try_acquire_nonnull(s) { return .Object0(0) }
     }
@@ -649,10 +837,13 @@ pub fn CritSec.enter_timeout_as(
 ) -> bool needs { port_guest_mem.GuestMemSys } fails { SyncError } {
     if cs.try_enter_as(tid)? { return true }
     if timeout_ms == 0 { return false }
+    let spin_limit = cs.spin_count()?
     let (has_dl, dl, freq) = make_deadline(timeout_ms)
     let spin: u32 = 0
-    while wait_backoff(has_dl, dl, freq, spin) {
-        spin = if spin < SPIN_ITERS_BEFORE_SLEEP { spin + 1 } else { spin }
+    let wait_flag: Option<std.sync.WaitFlag> = .None
+    defer close_wait_flag(mut wait_flag)
+    while wait_backoff_with(has_dl, dl, freq, spin, spin_limit, mut wait_flag) {
+        spin = if spin < spin_limit { spin + 1 } else { spin }
         if cs.try_enter_as(tid)? { return true }
     }
     false
@@ -748,6 +939,53 @@ pub fn SrwLock.try_acquire_exclusive(l: SrwLock) -> bool needs { port_guest_mem.
     cas.exchanged
 }
 
+priv fn srw_try_acquire_exclusive_waiting(
+    addr: u64,
+    mut set_wait_bit: bool,
+) -> bool needs { port_guest_mem.GuestMemSys } fails { SyncError } {
+    let busy_mask = SRW_EXCLUSIVE_BIT | SRW_READER_MASK
+    loop {
+        let cur = try { port_guest_mem.atomic_load_u64(addr, .Acquire)? } catch { e => fail .Memory { cause: e } }
+        if (cur & busy_mask) != 0 {
+            if !set_wait_bit && (cur & SRW_WRITER_WAIT_BIT) == 0 {
+                let cas = try {
+                    port_guest_mem.atomic_cas_u64(addr, cur, cur | SRW_WRITER_WAIT_BIT, .AcqRel, .Acquire)?
+                } catch {
+                    e => fail .Memory { cause: e }
+                }
+                if cas.exchanged {
+                    set_wait_bit = true
+                    return false
+                }
+                continue
+            }
+            return false
+        }
+        // Unlocked (0 or `SRW_WRITER_WAIT_BIT`): claim exclusive and clear waiter bit.
+        let cas = try {
+            port_guest_mem.atomic_cas_u64(addr, cur, SRW_EXCLUSIVE_BIT, .AcqRel, .Acquire)?
+        } catch {
+            e => fail .Memory { cause: e }
+        }
+        if cas.exchanged {
+            set_wait_bit = false
+            return true
+        }
+    }
+}
+
+priv fn srw_clear_writer_wait(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    let keep = std.u64.MAX ^ SRW_WRITER_WAIT_BIT
+    loop {
+        let cur = port_guest_mem.GuestMemSys.atomic_load_u64(addr, ORD_ACQUIRE)
+        if (cur & SRW_WRITER_WAIT_BIT) == 0 { return }
+        let expected = cur
+        if port_guest_mem.GuestMemSys.atomic_cas_u64(addr, mut expected, cur & keep, ORD_ACQ_REL, ORD_ACQUIRE) != 0 {
+            return
+        }
+    }
+}
+
 /// Acquire exclusively, returning `false` if `timeout_ms` expires.
 pub fn SrwLock.acquire_exclusive_timeout(
     l: SrwLock,
@@ -755,11 +993,20 @@ pub fn SrwLock.acquire_exclusive_timeout(
 ) -> bool needs { port_guest_mem.GuestMemSys } fails { SyncError } {
     if l.try_acquire_exclusive()? { return true }
     if timeout_ms == 0 { return false }
+    let set_wait_bit = false
+    defer {
+        if set_wait_bit {
+            srw_clear_writer_wait(l.addr)
+        }
+    }
+    if srw_try_acquire_exclusive_waiting(l.addr, mut set_wait_bit)? { return true }
     let (has_dl, dl, freq) = make_deadline(timeout_ms)
     let spin: u32 = 0
-    while wait_backoff(has_dl, dl, freq, spin) {
+    let wait_flag: Option<std.sync.WaitFlag> = .None
+    defer close_wait_flag(mut wait_flag)
+    while wait_backoff_with(has_dl, dl, freq, spin, SPIN_ITERS_BEFORE_SLEEP, mut wait_flag) {
         spin = if spin < SPIN_ITERS_BEFORE_SLEEP { spin + 1 } else { spin }
-        if l.try_acquire_exclusive()? { return true }
+        if srw_try_acquire_exclusive_waiting(l.addr, mut set_wait_bit)? { return true }
     }
     false
 }
@@ -817,7 +1064,9 @@ pub fn SrwLock.acquire_shared_timeout(
     if timeout_ms == 0 { return false }
     let (has_dl, dl, freq) = make_deadline(timeout_ms)
     let spin: u32 = 0
-    while wait_backoff(has_dl, dl, freq, spin) {
+    let wait_flag: Option<std.sync.WaitFlag> = .None
+    defer close_wait_flag(mut wait_flag)
+    while wait_backoff_with(has_dl, dl, freq, spin, SPIN_ITERS_BEFORE_SLEEP, mut wait_flag) {
         spin = if spin < SPIN_ITERS_BEFORE_SLEEP { spin + 1 } else { spin }
         if l.try_acquire_shared()? { return true }
     }
@@ -853,6 +1102,10 @@ pub fn SrwLock.release_shared(l: SrwLock) needs { port_guest_mem.GuestMemSys } f
 
 /// `PROT_RW` backing slab for allocating aligned `Event`/`Mutex`/`Semaphore`/
 /// `CritSec`/`SrwLock` state slots without mapping one page per primitive.
+// NOTE(Wave 5): `@derive(Copy)` is retained here because `win32-ntdll/sync.blood`
+// (`SyncPool.alloc_slot`) copies `pool.slabs[n - 1]` by value. Once `win32-ntdll`
+// migrates to `Vec.replace` / mutable indexing, remove `Copy` (and consider `linear`)
+// to prevent aliasing `alloc_slot` calls or double-`destroy`.
 @derive(Copy, Eq, Show)
 pub struct SyncRegion {
     priv base: u64
@@ -872,7 +1125,10 @@ pub fn SyncRegion.create(min_bytes: u64) -> SyncRegion needs { port_guest_mem.Gu
     } catch {
         e => fail .Memory { cause: e }
     }
-    try { port_guest_mem.zero(base, len)? } catch { e => fail .Memory { cause: e } }
+    if (try port_guest_mem.zero(base, len)) is .Err(e) {
+        let _ = port_guest_mem.GuestMemSys.vm_free(base, len)
+        fail .Memory { cause: e }
+    }
     SyncRegion { base, len, cursor: 0, freed: false }
 }
 

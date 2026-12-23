@@ -90,18 +90,31 @@ pub fn resolve_drive_c_from(
     .None
 }
 
+priv fn trim_non_empty(opt: Option<str>) -> Option<str> {
+    if opt is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
 /// Build a `VfsConfig` by consulting `TRANSLATOR_HOME`, `AW2_DRIVE_C`, and `HOME`
-/// (falling back to `home_fallback` when `HOME` is unset or empty).
+/// (falling back to `home_fallback` when `HOME` is unset, empty, or whitespace-only).
 pub fn VfsConfig.from_env(
     home_fallback: str,
     cwd_win: str,
     game_dir: Option<str>,
 ) -> VfsConfig needs { std.sys.Env } fails { VfsError } {
-    let t_home = std.sys.Env.var_non_empty(ENV_TRANSLATOR_HOME)
-    let legacy = std.sys.Env.var_non_empty(ENV_LEGACY_DRIVE_C)
-    let env_home: Option<str> = match std.sys.Env.var_non_empty("HOME") {
+    let t_home = trim_non_empty(std.sys.Env.var_non_empty(ENV_TRANSLATOR_HOME))
+    let legacy = trim_non_empty(std.sys.Env.var_non_empty(ENV_LEGACY_DRIVE_C))
+    let env_home: Option<str> = match trim_non_empty(std.sys.Env.var_non_empty("HOME")) {
         .Some(h) => .Some(h)
-        .None => if home_fallback.is_empty() { .None } else { .Some(home_fallback.clone()) }
+        .None => {
+            let fb = home_fallback.trim()
+            if fb.is_empty() { .None } else { .Some(fb) }
+        }
     }
     let .Some(drive_c) = resolve_drive_c_from(t_home, legacy, env_home) else {
         fail .InvalidMountRoot
@@ -175,7 +188,7 @@ priv fn strip_win_device_prefix_end(raw: str) -> (bool, u64) {
     if n >= 4 && is_sep(raw.byte(0)) && is_sep(raw.byte(1)) && (raw.byte(2) == '?' || raw.byte(2) == '.') && is_sep(raw.byte(3)) {
         return (true, 4)
     }
-    if n >= 4 && is_sep(raw.byte(0)) && raw.byte(1) == '?' && raw.byte(2) == '?' && is_sep(raw.byte(3)) {
+    if n >= 4 && raw.byte(0) == '\\' && raw.byte(1) == '?' && raw.byte(2) == '?' && raw.byte(3) == '\\' {
         return (true, 4)
     }
     (false, 0)
@@ -267,7 +280,13 @@ pub fn normalize_win_path(raw: str, cwd_win: str) -> str fails { VfsError } {
 
     if had_prefix {
         // Reject UNC extended paths like `\\?\UNC\server\share` and raw device names.
-        if body.len() >= 4 && ascii_eq_ignore_case(body[0..3], "UNC") && is_sep(body.byte(3)) {
+        // Compare raw bytes (never slice `body[0..3]`) so multi-byte UTF-8 never traps.
+        if body.len() >= 4
+            && is_sep(body.byte(3))
+            && ascii_upper_byte(body.byte(0)) == 'U'
+            && ascii_upper_byte(body.byte(1)) == 'N'
+            && ascii_upper_byte(body.byte(2)) == 'C'
+        {
             fail .UnsupportedPath
         }
         let .Some((drive, rooted, rest_off)) = parse_drive_prefix(body) else {
@@ -489,8 +508,60 @@ priv fn join_host_segments(host_root: str, rel_win: str) -> str fails { VfsError
     normalized
 }
 
+priv fn path_has_symlink_under_root(host_root: str, candidate: str) -> bool needs { std.sys.Fs } {
+    if !is_within_root(candidate, host_root) {
+        return true
+    }
+    let rn = host_root.len()
+    let cn = candidate.len()
+    if cn <= rn {
+        return false
+    }
+    let pos = if host_root == "/" { 1u64 } else { rn + 1 }
+    let cur = host_root.clone()
+    while pos < cn {
+        let sep = std.text.find_byte_in(candidate, pos, cn, '/')
+        let seg: view str = candidate[pos..sep]
+        pos = if sep < cn { sep + 1 } else { cn }
+        if seg.is_empty() { continue }
+        cur = std.path.join(cur, seg.to_owned())
+        match (try std.sys.Fs.lstat(cur)) {
+            .Ok(st) => if st.kind == .Symlink { return true }
+            .Err(_) => return false
+        }
+    }
+    false
+}
+
+priv fn check_symlink_containment(
+    canon_root: str,
+    host_root: str,
+    candidate: str,
+) needs { std.sys.Fs } fails { VfsError } {
+    match (try std.sys.Fs.resolve(candidate)) {
+        .Ok(resolved) => {
+            let canon = trim_trailing_posix_slashes(resolved)
+            if !is_within_root(canon, canon_root) {
+                fail .EscapesRoot
+            }
+        }
+        .Err(e) => {
+            if path_has_symlink_under_root(host_root, candidate) {
+                fail .EscapesRoot
+            }
+            match e.kind {
+                .NotFound | .NotDir => {}
+                _ => fail .Io
+            }
+        }
+    }
+}
+
 /// Translate `win_path` to its case-preserving host POSIX path without touching disk.
-/// Blocks any `..` escape outside the drive/mount root and rejects unmounted drives.
+/// Blocks any lexical `..` escape outside the drive/mount root and rejects unmounted
+/// drives. Because this function does not take `std.sys.Fs`, callers performing host
+/// filesystem access that require on-disk symlink containment should use
+/// `Vfs.resolve_case_insensitive` (or verify containment via `std.sys.Fs.resolve`).
 pub fn Vfs.resolve(vfs: Vfs, win_path: str) -> str fails { VfsError } {
     let (mount_idx, rel_win) = find_mount_and_rel(vfs, win_path)?
     let m = vfs.mounts[mount_idx]
@@ -499,13 +570,21 @@ pub fn Vfs.resolve(vfs: Vfs, win_path: str) -> str fails { VfsError } {
 
 /// Translate `win_path` to a host POSIX path, scanning existing directories
 /// ASCII-case-insensitively so the returned path matches the true on-disk casing
-/// on both case-sensitive and case-insensitive host filesystems.
+/// on both case-sensitive and case-insensitive host filesystems, and verifying
+/// via `std.sys.Fs.resolve` that no symlink escapes the mount root.
 /// Preserves the caller's casing for any non-existent trailing component.
 pub fn Vfs.resolve_case_insensitive(vfs: Vfs, win_path: str) -> str needs { std.sys.Fs } fails { VfsError } {
     let (mount_idx, rel_win) = find_mount_and_rel(vfs, win_path)?
     let host_root = vfs.mounts[mount_idx].host_root.clone()
     let exact = join_host_segments(host_root, rel_win)?
+    let canon_root: Option<str> = match (try std.sys.Fs.resolve(host_root)) {
+        .Ok(r) => .Some(trim_trailing_posix_slashes(r))
+        .Err(_) => .None
+    }
     if rel_win.is_empty() {
+        if canon_root is .Some(cr) {
+            check_symlink_containment(cr, host_root, exact)?
+        }
         return exact
     }
     let cur = host_root.clone()
@@ -538,10 +617,16 @@ pub fn Vfs.resolve_case_insensitive(vfs: Vfs, win_path: str) -> str needs { std.
             .Some(found) => std.path.join(cur, found)
             .None => direct
         }
+        if canon_root is .Some(cr) {
+            check_symlink_containment(cr, host_root, cur)?
+        }
     }
     let final_path = trim_trailing_posix_slashes(cur)
     if !is_within_root(final_path, host_root) {
         fail .EscapesRoot
+    }
+    if canon_root is .Some(cr) {
+        check_symlink_containment(cr, host_root, final_path)?
     }
     final_path
 }

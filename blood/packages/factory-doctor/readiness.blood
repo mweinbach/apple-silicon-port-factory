@@ -171,22 +171,105 @@ pub fn ImportPackage.neighbor(pkg: ImportPackage, requester: str, dll: str) -> O
     pkg.files.get_cloned_str(file_index_key("", name))
 }
 
+priv fn has_parent_dir_segment(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (s.byte(i) == '/' || s.byte(i) == '\\') {
+            i += 1
+        }
+        let start = i
+        while i < n && s.byte(i) != '/' && s.byte(i) != '\\' {
+            i += 1
+        }
+        if i - start == 2 && s.byte(start) == '.' && s.byte(start + 1) == '.' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn normalize_single_rel(s: str) -> str {
+    let parts: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (s.byte(i) == '/' || s.byte(i) == '\\') {
+            i += 1
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && s.byte(i) != '/' && s.byte(i) != '\\' {
+            i += 1
+        }
+        let seg: view str = s[start..i]
+        if seg == "." { continue }
+        parts.push(seg.to_owned())
+    }
+    std.text.join(parts, "/")
+}
+
+/// Check each directory prefix of `rel_dir` under `root` without following symlinks.
+/// Returns `1` if every prefix is a real directory, `-1` if any prefix is a symlink,
+/// and `0` otherwise (e.g. missing or non-directory).
+priv fn inspect_rel_dir_no_symlink(root: str, rel_dir: str) -> i32 needs { std.sys.Fs } {
+    let cur = root.clone()
+    let n = rel_dir.len()
+    let pos: u64 = 0
+    while pos < n {
+        let sep = std.text.find_byte_in(rel_dir, pos, n, '/')
+        let seg: view str = rel_dir[pos..sep]
+        pos = if sep < n { sep + 1 } else { n }
+        if seg.is_empty() { continue }
+        cur = std.path.join(cur, seg.to_owned())
+        match (try std.sys.Fs.lstat(cur)) {
+            .Ok(st) => match st.kind {
+                .Symlink => return -1i32
+                .Dir => {}
+                .File | .Other => return 0i32
+            }
+            .Err(_) => return 0i32
+        }
+    }
+    1i32
+}
+
 /// Discover shipped PE files under `root` (or the dependency closure of `single`).
 pub fn ImportPackage.discover(
     root: str,
     single: Option<str>,
     catalog: ImportCatalog,
 ) -> ImportPackage needs { std.sys.Fs } fails { factory_doctor.DoctorError } {
+    let single_norm: Option<str> = .None
     if single is .Some(s) {
-        if s.is_empty() || s.starts_with("/") || s.starts_with("\\") || s.contains("..") || factory_doctor.contains_nul(s) {
+        if s.is_empty() || s.starts_with("/") || s.starts_with("\\") || has_parent_dir_segment(s) || factory_doctor.contains_nul(s) {
             fail factory_doctor.DoctorError.PathTraversal {
                 path: s.clone()
                 reason: "single target must be a safe relative path under package root"
             }
         }
+        let norm = normalize_single_rel(s)
+        if norm.is_empty() {
+            fail factory_doctor.DoctorError.PathTraversal {
+                path: s.clone()
+                reason: "single target must be a safe relative path under package root"
+            }
+        }
+        single_norm = .Some(move norm)
     }
     let pkg = ImportPackage.new()
     let dirs: Vec<str> = [""]
+    if single_norm is .Some(sn) {
+        let sdir = rel_dir_of(sn)
+        if !sdir.is_empty() {
+            let status = inspect_rel_dir_no_symlink(root, sdir)
+            if status == 1i32 {
+                dirs.push(move sdir)
+            } else if status == -1i32 {
+                pkg.skipped.insert(sn.clone(), "symlink skipped")
+            }
+        }
+    }
     let pending: Vec<(str, Option<(pe_image.ImportName, u64)>)> = []
 
     while !dirs.is_empty() {
@@ -239,8 +322,8 @@ pub fn ImportPackage.discover(
         }
     }
 
-    if single is .Some(s) {
-        pending.push((std.text.replace_ascii_byte(s, '\\', '/'), .None))
+    if single_norm is .Some(sn) {
+        pending.push((sn.clone(), .None))
     }
     if pending.is_empty() {
         fail factory_doctor.DoctorError.NotFound { item: "no PE candidates found under $root" }
@@ -271,6 +354,7 @@ pub fn ImportPackage.discover(
             }
         }
         let .Some((symbol, depth)) = request else { continue }
+        // Allow up to `FORWARDER_LIMIT` forwarder hops (`depth` 0..=8 loaded; reject 9th hop).
         if depth >= FORWARDER_LIMIT { continue }
         let fwd_target: Option<str> = if pkg.modules.get_view_str(rel) is .Some(m) {
             match m.exports.lookup(symbol) {
@@ -436,6 +520,11 @@ priv fn resolve_at(
                         return missing_binding("absent from $path")
                     }
                     .Forwarder(target) => {
+                        // Match `discover`: allow up to `FORWARDER_LIMIT` hops (`depth` 0..=8),
+                        // failing before taking the (`FORWARDER_LIMIT + 1`)th hop.
+                        if depth >= FORWARDER_LIMIT {
+                            return missing_binding("forwarder chain exceeded loader limit")
+                        }
                         let target_owned = target.clone()
                         match parse_forwarder(target_owned) {
                             .Some((next_dll, next_name)) => {

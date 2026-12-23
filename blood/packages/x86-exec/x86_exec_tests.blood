@@ -177,10 +177,37 @@ priv fn test_cb_nested_outer(pkt: u64) needs { port_guest_mem.GuestMemSys, TestE
     pkt_return_rax(pkt, 0u64)
 }
 
+// Callback for `#151` outer-anchor escape across `call_guest_anchored`:
+// clobbers TLS slots 8, 10, 12 and jumps straight to the outer anchor passed in `user_ctx`.
+@c_fn("aspf_exec_test_cb_escape_outer")
+priv fn test_cb_escape_outer(pkt: u64) needs { port_guest_mem.GuestMemSys } {
+    let outer_anchor = pkt_user_ctx(pkt)
+    port_guest_mem.GuestMemSys.tls_set(8u32, 0xEE08u64)
+    port_guest_mem.GuestMemSys.tls_set(10u32, 0xEE0Au64)
+    port_guest_mem.GuestMemSys.tls_set(12u32, 0xEE0Cu64)
+    port_guest_mem.GuestMemSys.anchor_jump(outer_anchor, 0xBEEFu64)
+}
+
+// `ctx`: `[outer_anchor, entry_rip, hook_va, rsp]`
+@c_fn("aspf_exec_test_outer_call_guest")
+priv fn test_outer_call_guest(ctx: u64) needs { port_guest_mem.GuestMemSys, TestExecSyms } {
+    let outer_anchor = port_guest_mem.GuestMemSys.rd_u64(ctx + 0u64)
+    let entry_rip = port_guest_mem.GuestMemSys.rd_u64(ctx + 8u64)
+    let hook_va = port_guest_mem.GuestMemSys.rd_u64(ctx + 16u64)
+    let rsp = port_guest_mem.GuestMemSys.rd_u64(ctx + 24u64)
+    let eng = ExecEngine.with_cache_capacity(0u64)
+    let _ = try eng.hooks.register(hook_va, "test.dll", "escape", HOOK_FLAG_NONE)
+    let cpu = x86_cpu.Cpu.new()
+    cpu.write_gpr(.RSP, rsp)
+    let _ = try eng.call_guest_anchored(mut cpu, entry_rip, GuestArgs.empty(), 100u64, TestExecSyms.escape_outer(), outer_anchor)
+}
+
 priv shareable extern service TestExecSyms {
     @c_symbol("aspf_exec_test_cb_sum_or_unwind") fn sum_or_unwind() -> std.ffi.CFn<fn(u64) -> ()>
     @c_symbol("aspf_exec_test_cb_nested_outer") fn nested_outer() -> std.ffi.CFn<fn(u64) -> ()>
     @c_symbol("aspf_exec_test_cb_nested_inner") fn nested_inner() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_exec_test_cb_escape_outer") fn escape_outer() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_exec_test_outer_call_guest") fn outer_call_guest() -> std.ffi.CFn<fn(u64) -> ()>
 }
 
 // ---------------------------------------------------------------------------
@@ -1029,5 +1056,120 @@ test "exe unaligned helpers bounded strings stack cpu roundtrip and hooks" {
         assert va_gen() != before_vg
         set_exec_mode_override(.Some(.AotOnly))
         assert exec_mode_override() == .Some(.AotOnly)
+    }
+}
+
+test "outer anchor jump across call_guest restores tls and close clears stale arena tls" {
+    assert CALL_SLOT_OFF_ANCHOR + x86_eh.ANCHOR_NODE_SIZE <= CALL_SLOT_OFF_CPU
+    provide { port_guest_mem.GuestMemSys, TestExecSyms } {
+        let before = snap_tls()
+        let before12 = port_guest_mem.GuestMemSys.tls_get(12u32)
+        let (code, code_len) = alloc_rw_page()?
+        let (stack, stack_len) = alloc_rw_page()?
+        let (scratch, scratch_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code, code_len)
+            let _ = try port_guest_mem.vm_free(stack, stack_len)
+            let _ = try port_guest_mem.vm_free(scratch, scratch_len)
+            port_guest_mem.GuestMemSys.tls_set(12u32, before12)
+            assert_tls_eq(before)
+        }
+
+        // 1. Pre-seed an outer call arena so `outer_call_guest` borrows it with zero VM leak.
+        let host_eng = ExecEngine.new()
+        let dummy_ret = code + 0x200u64
+        wr_bytes(dummy_ret, [0xC3u8])?
+        let warm_cpu = x86_cpu.Cpu.new()
+        warm_cpu.write_gpr(.RSP, stack + 0x800u64)
+        assert host_eng.call_guest_no_hooks(mut warm_cpu, dummy_ret, GuestArgs.empty(), 16u64)? is .Returned { .. }
+        let arena_base = host_eng.call_arena_base
+        let arena_bytes = host_eng.call_arena_bytes
+        assert arena_base != 0u64 && arena_bytes != 0u64
+
+        let hook_va: u64 = 0x7FFF_1234_0000u64
+        let _ = emit_caller_6args(code, hook_va)?
+        let outer_anchor = scratch + 0x000u64
+        let ctx_buf = scratch + 0x200u64
+        port_guest_mem.GuestMemSys.zero(outer_anchor, x86_eh.ANCHOR_NODE_SIZE)
+        port_guest_mem.GuestMemSys.wr_u64(ctx_buf + 0u64, outer_anchor)
+        port_guest_mem.GuestMemSys.wr_u64(ctx_buf + 8u64, code)
+        port_guest_mem.GuestMemSys.wr_u64(ctx_buf + 16u64, hook_va)
+        port_guest_mem.GuestMemSys.wr_u64(ctx_buf + 24u64, stack + 0x800u64)
+
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CUR_CPU, 0x1110u64)
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_CTX, 0x2220u64)
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_DEPTH, 1u64)
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_ARENA, arena_base)
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_ARENA_CAP, DEFAULT_CALL_ARENA_SLOTS)
+        port_guest_mem.GuestMemSys.tls_set(x86_eh.TLS_SLOT_EH_CHAIN, 0x8880u64)
+        port_guest_mem.GuestMemSys.tls_set(x86_eh.TLS_SLOT_FH4_STATE_OVERRIDE, 0xAAA0u64)
+        port_guest_mem.GuestMemSys.tls_set(12u32, 0xCCC0u64)
+
+        let landed = x86_eh.anchor_enter_chained(outer_anchor, TestExecSyms.outer_call_guest(), ctx_buf)?
+        assert landed == 0xBEEFu64
+        assert port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CUR_CPU) == 0x1110u64
+        assert port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CALL_CTX) == 0x2220u64
+        assert port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CALL_DEPTH) == 1u64
+        assert port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CALL_ARENA) == arena_base
+        assert port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CALL_ARENA_CAP) == DEFAULT_CALL_ARENA_SLOTS
+        assert port_guest_mem.GuestMemSys.tls_get(x86_eh.TLS_SLOT_EH_CHAIN) == 0x8880u64
+        assert port_guest_mem.GuestMemSys.tls_get(x86_eh.TLS_SLOT_ANCHOR_HEAD) == before.slots[9u64]
+        assert port_guest_mem.GuestMemSys.tls_get(x86_eh.TLS_SLOT_FH4_STATE_OVERRIDE) == 0xAAA0u64
+        assert port_guest_mem.GuestMemSys.tls_get(12u32) == 0xCCC0u64
+
+        // 2. `ExecEngine.close()` clears stale TLS 1, 2, 4, 5, 6 pointing into the freed arena.
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CUR_CPU, arena_base + CALL_SLOT_OFF_CPU)
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_CTX, arena_base)
+        host_eng.close()?
+        assert port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CALL_ARENA) == 0u64
+        assert port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CALL_ARENA_CAP) == 0u64
+        assert port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CALL_DEPTH) == 0u64
+        assert port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CUR_CPU) == 0u64
+        assert port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CALL_CTX) == 0u64
+
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CUR_CPU, before.slots[1u64])
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_CTX, before.slots[2u64])
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_DEPTH, before.slots[4u64])
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_ARENA, before.slots[5u64])
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_ARENA_CAP, before.slots[6u64])
+        port_guest_mem.GuestMemSys.tls_set(x86_eh.TLS_SLOT_EH_CHAIN, before.slots[8u64])
+        port_guest_mem.GuestMemSys.tls_set(x86_eh.TLS_SLOT_FH4_STATE_OVERRIDE, before.slots[10u64])
+        port_guest_mem.GuestMemSys.tls_set(12u32, before12)
+
+        // 3. Subsequent `call_guest` on a fresh engine succeeds cleanly and `.Redirect`
+        //    to another unmapped hooked stub VA dispatches the hook directly.
+        let eng2 = ExecEngine.new()
+        defer { let _ = try eng2.close() }
+        let hook_b: u64 = 0x7FFF_5678_0000u64
+        let _ = eng2.hooks.register(hook_va, "a.dll", "FwdA", HOOK_FLAG_NONE)?
+        let _ = eng2.hooks.register(hook_b, "b.dll", "RealB", HOOK_FLAG_NONE)?
+        let cpu2 = x86_cpu.Cpu.new()
+        cpu2.write_gpr(.RSP, stack + 0x800u64)
+        let stop2 = eng2.call_guest(mut cpu2, code, GuestArgs.empty(), 100u64) { call, mut _c =>
+            if call.target_va == hook_va {
+                .Redirect { new_rip: hook_b }
+            } else if call.target_va == hook_b {
+                .Return { rax: 41u64 }
+            } else {
+                .Fault { status: EXCEPTION_ILLEGAL_INSTRUCTION, addr: call.target_va }
+            }
+        }?
+        // `emit_caller_6args` adds 1 to rax after `call rax`.
+        assert stop2 is .Returned { rax: 42u64, .. }
+
+        // 4. `JitArena.build_a64` rejects `asm.reset` exceeding `max_words`.
+        if jit_available() {
+            let ja = JitArena.empty()
+            defer { let _ = try ja.close() }
+            let over_res = try ja.build_a64(1u64) { mut asm =>
+                let base = asm.vbase()
+                asm.reset(base, 8u64)
+                asm.emit(0xD503_201Fu32)
+                asm.emit(0xD503_201Fu32)
+                asm.emit(0xD65F_03C0u32)
+            }
+            assert_exec_err(over_res, .AssemblerOverflow)
+            assert ja.used_bytes() == 0u64
+        }
     }
 }

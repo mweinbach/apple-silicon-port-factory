@@ -25,8 +25,35 @@ pub const ANCHOR_NODE_OFF_SAVED_FH4: u64 = 0xC0
 /// Byte offset of `reserved` padding inside `AnchorNode`.
 pub const ANCHOR_NODE_OFF_RESERVED: u64 = 0xC8
 
-/// Total byte size of an `AnchorNode` (`208` bytes, 16-byte aligned).
-pub const ANCHOR_NODE_SIZE: u64 = 0xD0
+/// Byte offset of `saved_cur_cpu` (TLS slot `1`) inside `AnchorNode`.
+pub const ANCHOR_NODE_OFF_SAVED_CUR_CPU: u64 = 0xD0
+
+/// Byte offset of `saved_call_ctx` (TLS slot `2`) inside `AnchorNode`.
+pub const ANCHOR_NODE_OFF_SAVED_CALL_CTX: u64 = 0xD8
+
+/// Byte offset of `saved_call_depth` (TLS slot `4`) inside `AnchorNode`.
+pub const ANCHOR_NODE_OFF_SAVED_CALL_DEPTH: u64 = 0xE0
+
+/// Byte offset of `saved_call_arena` (TLS slot `5`) inside `AnchorNode`.
+pub const ANCHOR_NODE_OFF_SAVED_CALL_ARENA: u64 = 0xE8
+
+/// Byte offset of `saved_call_arena_cap` (TLS slot `6`) inside `AnchorNode`.
+pub const ANCHOR_NODE_OFF_SAVED_CALL_ARENA_CAP: u64 = 0xF0
+
+/// Byte offset of `saved_sig_trap` (TLS slot `12`) inside `AnchorNode`.
+pub const ANCHOR_NODE_OFF_SAVED_SIG_TRAP: u64 = 0xF8
+
+/// Total byte size of an `AnchorNode` (`256` bytes, 16-byte aligned).
+pub const ANCHOR_NODE_SIZE: u64 = 0x100
+
+// Runtime fast TLS slots managed by sibling packages (`x86_exec` and `port_signals`)
+// that must be restored on non-local `anchor_jump` when `defer` frames are skipped.
+priv const TLS_SLOT_RT_CUR_CPU: u32 = 1
+priv const TLS_SLOT_RT_CALL_CTX: u32 = 2
+priv const TLS_SLOT_RT_CALL_DEPTH: u32 = 4
+priv const TLS_SLOT_RT_CALL_ARENA: u32 = 5
+priv const TLS_SLOT_RT_CALL_ARENA_CAP: u32 = 6
+priv const TLS_SLOT_RT_SIG_TRAP: u32 = 12
 
 /// Required alignment (bytes) for `Anchor` and `AnchorNode` backing storage.
 pub const ANCHOR_ALIGN: u64 = 16
@@ -41,6 +68,12 @@ pub struct AnchorNode {
     pub saved_eh_head: u64
     pub saved_fh4_override: u64
     pub reserved: u64
+    pub saved_cur_cpu: u64
+    pub saved_call_ctx: u64
+    pub saved_call_depth: u64
+    pub saved_call_arena: u64
+    pub saved_call_arena_cap: u64
+    pub saved_sig_trap: u64
 }
 
 pub fn AnchorNode.zeroed() -> AnchorNode {
@@ -50,6 +83,12 @@ pub fn AnchorNode.zeroed() -> AnchorNode {
         saved_eh_head: 0
         saved_fh4_override: 0
         reserved: 0
+        saved_cur_cpu: 0
+        saved_call_ctx: 0
+        saved_call_depth: 0
+        saved_call_arena: 0
+        saved_call_arena_cap: 0
+        saved_sig_trap: 0
     }
 }
 
@@ -80,9 +119,10 @@ pub fn anchor_depth() -> u64 needs { port_guest_mem.GuestMemSys } {
 ///
 /// - On normal return (`0`), restores `TLS_SLOT_ANCHOR_HEAD` to the outer link.
 /// - On non-local jump (`!= 0`), restores `TLS_SLOT_ANCHOR_HEAD`,
-///   `TLS_SLOT_EH_CHAIN`, and `TLS_SLOT_FH4_STATE_OVERRIDE` to the values saved
-///   at entry, cleanly discarding any inner anchors and `EhLink` records pushed
-///   by skipped frames.
+///   `TLS_SLOT_EH_CHAIN`, `TLS_SLOT_FH4_STATE_OVERRIDE`, and the runtime TLS
+///   slots `1, 2, 4, 5, 6` (`x86_exec`) and `12` (`port_signals`) to the values
+///   saved at entry, cleanly discarding any inner anchors, `EhLink` records,
+///   `GuardTrap` frames, and `CallCtx` state owned by skipped frames.
 pub fn anchor_enter_chained(
     node_addr: u64,
     f: std.ffi.CFn<fn(u64) -> ()>,
@@ -99,10 +139,22 @@ pub fn anchor_enter_chained(
     }
     let saved_eh = port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_EH_CHAIN)
     let saved_fh4 = port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_FH4_STATE_OVERRIDE)
+    let saved_cur_cpu = port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_RT_CUR_CPU)
+    let saved_call_ctx = port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_RT_CALL_CTX)
+    let saved_call_depth = port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_RT_CALL_DEPTH)
+    let saved_call_arena = port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_RT_CALL_ARENA)
+    let saved_call_arena_cap = port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_RT_CALL_ARENA_CAP)
+    let saved_sig_trap = port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_RT_SIG_TRAP)
     port_guest_mem.GuestMemSys.wr_u64(node_addr + ANCHOR_NODE_OFF_PREV, prev_anchor)
     port_guest_mem.GuestMemSys.wr_u64(node_addr + ANCHOR_NODE_OFF_SAVED_EH, saved_eh)
     port_guest_mem.GuestMemSys.wr_u64(node_addr + ANCHOR_NODE_OFF_SAVED_FH4, saved_fh4)
     port_guest_mem.GuestMemSys.wr_u64(node_addr + ANCHOR_NODE_OFF_RESERVED, 0)
+    port_guest_mem.GuestMemSys.wr_u64(node_addr + ANCHOR_NODE_OFF_SAVED_CUR_CPU, saved_cur_cpu)
+    port_guest_mem.GuestMemSys.wr_u64(node_addr + ANCHOR_NODE_OFF_SAVED_CALL_CTX, saved_call_ctx)
+    port_guest_mem.GuestMemSys.wr_u64(node_addr + ANCHOR_NODE_OFF_SAVED_CALL_DEPTH, saved_call_depth)
+    port_guest_mem.GuestMemSys.wr_u64(node_addr + ANCHOR_NODE_OFF_SAVED_CALL_ARENA, saved_call_arena)
+    port_guest_mem.GuestMemSys.wr_u64(node_addr + ANCHOR_NODE_OFF_SAVED_CALL_ARENA_CAP, saved_call_arena_cap)
+    port_guest_mem.GuestMemSys.wr_u64(node_addr + ANCHOR_NODE_OFF_SAVED_SIG_TRAP, saved_sig_trap)
     port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_ANCHOR_HEAD, node_addr)
 
     let landed = port_guest_mem.GuestMemSys.anchor_enter(node_addr, f, arg)
@@ -111,6 +163,12 @@ pub fn anchor_enter_chained(
     if landed != 0 {
         port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_EH_CHAIN, saved_eh)
         port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_FH4_STATE_OVERRIDE, saved_fh4)
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_RT_CUR_CPU, saved_cur_cpu)
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_RT_CALL_CTX, saved_call_ctx)
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_RT_CALL_DEPTH, saved_call_depth)
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_RT_CALL_ARENA, saved_call_arena)
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_RT_CALL_ARENA_CAP, saved_call_arena_cap)
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_RT_SIG_TRAP, saved_sig_trap)
     }
     landed
 }

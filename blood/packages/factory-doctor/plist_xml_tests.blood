@@ -87,4 +87,18 @@ test "plist xml rejects malformed tags nesting entities and invalid dates" {
     for _ in 0..70 { deep.push_str("</array>") }
     deep.push_str("</plist>")
     assert (try parse_xml(deep.finish())) is .Err(.InvalidPlist { .. })
+
+    // Multi-byte UTF-8 straddling probe lengths / date digit offsets must never trap.
+    assert (try parse_xml("<plist>ab\u{1F600}</plist>")) is .Err(.InvalidPlist { .. })
+    assert (try parse_xml("<plist>a\u{1F600}")) is .Err(.InvalidPlist { .. })
+    assert (try parse_xml("ab\u{1F600}")) is .Err(.InvalidPlist { .. })
+    assert (try parse_iso_date("2026-01-06T01:20:\u{1F600}Z")) is .Err(.InvalidPlist { .. })
+    assert (try parse_iso_date("2026-01-06T01:20:00+0\u{1F600}")) is .Err(.InvalidPlist { .. })
+
+    // Hand-built trees exceeding MAX_DEPTH are rejected on emit instead of overflowing stack.
+    let nested = PlistValue.Boolean(true)
+    for _ in 0..70 {
+        nested = PlistValue.Array([move nested])
+    }
+    assert (try nested.to_xml_string()) is .Err(.InvalidPlist { .. })
 }

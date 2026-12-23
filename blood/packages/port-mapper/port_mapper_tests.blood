@@ -1312,3 +1312,218 @@ test "edge cases routing cycles native authoritative unreachable data forwarder 
         m5.unload_all()?
     }
 }
+
+priv fn repeat_char(ch: u8, n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n { b.push_byte(ch) }
+    std.bytes.Bytes.into_str(move b) ?? ""
+}
+
+test "audit 142 rollback force_empty delay_import forwarders tls relocs_stripped and quoting" {
+    // 1. `CommandLineToArgvW` backslash doubling in `push_quoted_arg`.
+    let tc = TargetConfig.parse("[runtime]\nargs = []\n")
+    let out_q: str = ""
+    push_quoted_arg(mut out_q, "C:\\Program Files\\")
+    assert out_q == "\"C:\\Program Files\\\\\""
+    let out_q2: str = ""
+    push_quoted_arg(mut out_q2, "a\\\"b")
+    assert out_q2 == "\"a\\\\\\\"b\""
+    let _ = tc
+
+    // 2. `symbols.blood` handles huge `count=` hint without eager giant allocation.
+    let huge_sym = ImageSymbols.parse("# v1 image=test.exe base=0x140000000 count=999999999\n0x1000\t0x10\thost\tok\tMain\n")?
+    assert huge_sym.syms.len() == 1
+
+    provide { port_guest_mem.GuestMemSys } {
+        let too_long = repeat_char('a', MAX_UNICODE_STRING_BYTES / 2 + 16)
+
+        // 3. `map_single_guest_pe` failure after `setup_module_tls` (StringTooLong full_path)
+        //    clears `tls_array[0]`, restores `next_tls`, and leaves LDR list clean.
+        let m_tls = ImageMapper.default()?
+        defer { let _ = try m_tls.unload_all() }
+        let tls_b = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        tls_b.tls = .Some(TestTlsSpec {
+            template: [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+            zero_fill: 16u32
+            align_pow2: 4u32
+            callback_rvas: []
+            relocate_ptrs: true
+        })
+        let tls_pe = build_test_pe(tls_b)?
+        assert (try m_tls.load_exe("t.exe", too_long.clone(), tls_pe.bytes.view_of()) { _ => .None }) is .Err(.StringTooLong { .. })
+        assert m_tls.modules().is_empty()
+        assert walk_ldr_list(m_tls.state.env.in_load_order_head(), win32_abi_core.LDR_IN_LOAD_ORDER, 16)?.is_empty()
+        if m_tls.tls_array_va() != 0 {
+            assert port_guest_mem.rd_u64(m_tls.tls_array_va())? == 0
+        }
+        assert m_tls.next_tls == 0u32
+
+        // 4. `load_builtin` rollback on failure (StringTooLong `system_dir`) reverts
+        //    `thunk_table`, `data_symbols`, `modules`, and LDR.
+        let data_page = port_guest_mem.vm_alloc(0, 4096, port_guest_mem.PROT_RW, false)?
+        defer { let _ = try port_guest_mem.vm_free(data_page, 4096) }
+        let cfg_lb = MapperConfig.default()
+        cfg_lb.system_dir = too_long.clone()
+        cfg_lb.strict_builtin_data_rva = false
+        let m_lb = ImageMapper.new(move cfg_lb, port_manifest.dll_map.DllRoutingTable.new(), win32_abi_core.DllRegistry.new())?
+        defer { let _ = try m_lb.unload_all() }
+        m_lb.register_builtin_exports("lb.dll", [
+            port_builtin_pe.ImageExport.code("Fn1", 0x1111_0000),
+            port_builtin_pe.ImageExport.data("Dat1", data_page),
+        ])
+        assert (try m_lb.load_builtin("lb.dll")) is .Err(.StringTooLong { .. })
+        assert m_lb.modules().is_empty()
+        assert m_lb.thunk_table().len() == 0
+        assert !m_lb.state.data_symbols.contains(data_page)
+        assert walk_ldr_list(m_lb.state.env.in_load_order_head(), win32_abi_core.LDR_IN_LOAD_ORDER, 16)?.is_empty()
+
+        // 5. `update_process_env_exe` failure leaves PEB.ImageBaseAddress/ImageSubsystem intact.
+        let cfg_peb = MapperConfig.default()
+        cfg_peb.image_subsystem = 2u32
+        cfg_peb.command_line = ""
+        let m_peb = ImageMapper.new(move cfg_peb, port_manifest.dll_map.DllRoutingTable.new(), win32_abi_core.DllRegistry.new())?
+        defer { let _ = try m_peb.unload_all() }
+        m_peb.config.command_line = too_long.clone()
+        let peb_b = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        peb_b.subsystem = 3u16
+        let peb_pe = build_test_pe(peb_b)?
+        assert (try m_peb.load_exe("p.exe", "C:\\App\\p.exe", peb_pe.bytes.view_of()) { _ => .None }) is .Err(.StringTooLong { .. })
+        assert port_guest_mem.rd_u64(m_peb.peb_va() + win32_abi_core.PEB_IMAGE_BASE)? == 0
+        assert port_guest_mem.rd_u32(m_peb.peb_va() + win32_abi_core.PEB_IMAGE_SUBSYSTEM)? == 2u32
+
+        // 6. Rollback clears dynamic thunk & data entries cached on pre-existing builtins.
+        let m_dyn = ImageMapper.default()?
+        defer { let _ = try m_dyn.unload_all() }
+        m_dyn.mark_known_builtin("dyn.dll")
+        let dyn_idx = m_dyn.load_builtin("dyn.dll")?
+        m_dyn.registry.register_export("dyn.dll", .Name("FnA"), .FnPtr(0x2222_0000))
+        m_dyn.registry.register_export("dyn.dll", .Name("DataA"), .DataPtr(data_page))
+        let bad_b = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        bad_b.imports = [
+            TestImportGroup { dll: "dyn.dll", syms: [.ByName("FnA"), .ByName("DataA"), .ByName("Missing")], delay: false, override_iat_rva: .None },
+        ]
+        let bad_pe = build_test_pe(bad_b)?
+        assert (try m_dyn.load_exe("bad.exe", "C:\\App\\bad.exe", bad_pe.bytes.view_of()) { _ => .None }) is .Err(.UnresolvedImport { .. })
+        assert !m_dyn.modules()[dyn_idx].builtin_by_name.contains_str("FnA")
+        assert !m_dyn.modules()[dyn_idx].builtin_by_name.contains_str("DataA")
+        assert m_dyn.modules()[dyn_idx].builtin_thunk_names.len() == 0
+        assert m_dyn.thunk_table().len() == 0
+        assert !m_dyn.state.data_symbols.contains(data_page)
+
+        // 7. `force_empty` prevents disabled/missing-GuestOnly builtins from leaking
+        //    `builtin_specs` or falling through to `DllRegistry`.
+        let cfg_fe = MapperConfig.default()
+        cfg_fe.strict = false
+        let rt_fe = port_manifest.dll_map.DllRoutingTable.from_legacy_override_spec(.Some("dis.dll=disabled"))
+        let reg_fe = win32_abi_core.DllRegistry.new()
+        reg_fe.register_export("dis.dll", .Name("RegLeak"), .FnPtr(0x3333_0000))
+        let m_fe = ImageMapper.new(move cfg_fe, move rt_fe, move reg_fe)?
+        defer { let _ = try m_fe.unload_all() }
+        m_fe.register_builtin_exports("dis.dll", [port_builtin_pe.ImageExport.code("SpecLeak", 0x4444_0000)])
+        let fe_b = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        fe_b.imports = [
+            TestImportGroup { dll: "dis.dll", syms: [.ByName("SpecLeak"), .ByName("RegLeak")], delay: false, override_iat_rva: .None },
+        ]
+        let fe_pe = build_test_pe(fe_b)?
+        let _ = m_fe.load_exe("fe.exe", "C:\\App\\fe.exe", fe_pe.bytes.view_of()) { _ => .None }?
+        assert m_fe.unresolved_imports().len() == 2
+        let .Some(dis_idx) = m_fe.find_module_index("dis.dll") else { assert false; return }
+        assert m_fe.modules()[dis_idx].force_empty
+        let dis_base = m_fe.modules()[dis_idx].base
+        assert m_fe.resolve_export(dis_base, .Name("SpecLeak"))?.is_none()
+        assert m_fe.resolve_export(dis_base, .Name("RegLeak"))?.is_none()
+
+        // 8. `resolve_delay_import` rolls back newly loaded DLL, `module_handle_rva`, and
+        //    partial delay IAT writes on failure.
+        let m_dl = ImageMapper.default()?
+        defer { let _ = try m_dl.unload_all() }
+        let d_good_b = TestPeBuilder.new(true, RELOC_TRIGGER_BASE, 0x1020u32)
+        d_good_b.dll_name = "dpart.dll"
+        d_good_b.exports = [TestExport { name: .Some("Good"), ordinal: 1u16, rva: 0x1030u32, forwarder: .None }]
+        let d_good_pe = build_test_pe(d_good_b)?
+        let dl_exe_b = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        dl_exe_b.imports = [
+            TestImportGroup { dll: "dpart.dll", syms: [.ByName("Good"), .ByName("Missing")], delay: true, override_iat_rva: .None },
+        ]
+        let dl_exe_pe = build_test_pe(dl_exe_b)?
+        let dl_idx = m_dl.load_exe("dl.exe", "C:\\App\\dl.exe", dl_exe_pe.bytes.view_of()) { _ => .None }?
+        let dl_base = m_dl.modules()[dl_idx].base
+        let (mh_rva, d_iats) = dl_exe_pe.delay_iat_rvas[0]
+        let orig_mh = port_guest_mem.rd_u64(dl_base + mh_rva.to_u64())?
+        let orig_iat0 = port_guest_mem.rd_u64(dl_base + d_iats[0].to_u64())?
+        let orig_patched = m_dl.modules()[dl_idx].iat_slots_patched
+        assert (try m_dl.resolve_delay_import(dl_base, 0) { name =>
+            if name == "dpart.dll" { .Some(d_good_pe.bytes.clone()) } else { .None }
+        }) is .Err(.UnresolvedImport { .. })
+        assert m_dl.modules().len() == 1
+        assert port_guest_mem.rd_u64(dl_base + mh_rva.to_u64())? == orig_mh
+        assert port_guest_mem.rd_u64(dl_base + d_iats[0].to_u64())? == orig_iat0
+        assert m_dl.modules()[dl_idx].iat_slots_patched == orig_patched
+
+        // 9. `resolve_delay_import` follows multi-hop unloaded forwarder chains (A -> B -> C).
+        let hop3_b = TestPeBuilder.new(true, RELOC_TRIGGER_BASE, 0x1010u32)
+        hop3_b.dll_name = "hop3.dll"
+        hop3_b.exports = [TestExport { name: .Some("Leaf"), ordinal: 1u16, rva: 0x1040u32, forwarder: .None }]
+        let hop3_pe = build_test_pe(hop3_b)?
+        let hop2_b = TestPeBuilder.new(true, RELOC_TRIGGER_BASE, 0x1010u32)
+        hop2_b.dll_name = "hop2.dll"
+        hop2_b.exports = [TestExport { name: .Some("Mid"), ordinal: 1u16, rva: 0u32, forwarder: .Some("hop3.Leaf") }]
+        let hop2_pe = build_test_pe(hop2_b)?
+        let hop1_b = TestPeBuilder.new(true, RELOC_TRIGGER_BASE, 0x1010u32)
+        hop1_b.dll_name = "hop1.dll"
+        hop1_b.exports = [TestExport { name: .Some("Top"), ordinal: 1u16, rva: 0u32, forwarder: .Some("hop2.Mid") }]
+        let hop1_pe = build_test_pe(hop1_b)?
+        let m_fh = ImageMapper.default()?
+        defer { let _ = try m_fh.unload_all() }
+        let fh_exe_b = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        fh_exe_b.imports = [
+            TestImportGroup { dll: "hop1.dll", syms: [.ByName("Top")], delay: true, override_iat_rva: .None },
+        ]
+        let fh_exe_pe = build_test_pe(fh_exe_b)?
+        let fh_idx = m_fh.load_exe("fh.exe", "C:\\App\\fh.exe", fh_exe_pe.bytes.view_of()) { _ => .None }?
+        let fh_base = m_fh.modules()[fh_idx].base
+        let _ = m_fh.resolve_delay_import(fh_base, 0) { name =>
+            if name == "hop1.dll" { .Some(hop1_pe.bytes.clone()) }
+            else if name == "hop2.dll" { .Some(hop2_pe.bytes.clone()) }
+            else if name == "hop3.dll" { .Some(hop3_pe.bytes.clone()) }
+            else { .None }
+        }?
+        let .Some(h3_idx) = m_fh.find_module_index("hop3.dll") else { assert false; return }
+        let expected_leaf = m_fh.modules()[h3_idx].base + 0x1040
+        assert port_guest_mem.rd_u64(fh_base + fh_exe_pe.delay_iat_rvas[0].1[0].to_u64())? == expected_leaf
+
+        // 10. `attach_thread_tls` preserves non-zero `tls_array[0]` after a late `load_dll`.
+        let m_wt = ImageMapper.default()?
+        defer { let _ = try m_wt.unload_all() }
+        let _ = m_wt.load_exe("t.exe", "C:\\App\\t.exe", tls_pe.bytes.view_of()) { _ => .None }?
+        let worker_teb = m_wt.allocate_thread_teb(0x2000, 0, 0)?
+        let w_arr = port_guest_mem.rd_u64(worker_teb + win32_abi_core.TEB_TLS_POINTER)?
+        let slot0_before = port_guest_mem.rd_u64(w_arr)?
+        assert slot0_before != 0
+        port_guest_mem.wr_u32(slot0_before, 0xCAFE_1234u32)?
+        let tls_dll_b = TestPeBuilder.new(true, RELOC_TRIGGER_BASE, 0x1000u32)
+        tls_dll_b.dll_name = "t2.dll"
+        tls_dll_b.tls = .Some(TestTlsSpec {
+            template: [0x55u8, 0x66u8, 0x77u8, 0x88u8]
+            zero_fill: 16u32
+            align_pow2: 4u32
+            callback_rvas: []
+            relocate_ptrs: true
+        })
+        let tls_dll_pe = build_test_pe(tls_dll_b)?
+        let _ = m_wt.load_dll("t2.dll", "C:\\App\\t2.dll", tls_dll_pe.bytes.view_of()) { _ => .None }?
+        m_wt.attach_thread_tls(worker_teb)?
+        assert port_guest_mem.rd_u64(w_arr)? == slot0_before
+        assert port_guest_mem.rd_u32(slot0_before)? == 0xCAFE_1234u32
+        assert port_guest_mem.rd_u64(w_arr + 8)? != 0
+
+        // 11. `RELOCS_STRIPPED` rejects `forced_exe_base != h.image_base`.
+        let m_rs = ImageMapper.default()?
+        defer { let _ = try m_rs.unload_all() }
+        let rs_b = TestPeBuilder.new(false, RELOC_TRIGGER_BASE, 0x1000u32)
+        rs_b.extra_chars = pe_image.consts.IMAGE_FILE_RELOCS_STRIPPED
+        let rs_pe = build_test_pe(rs_b)?
+        m_rs.config.forced_exe_base = .Some(RELOC_TRIGGER_BASE + 0x10_0000)
+        assert (try m_rs.load_exe("rs.exe", "C:\\App\\rs.exe", rs_pe.bytes.view_of()) { _ => .None }) is .Err(.RelocationsStripped { .. })
+    }
+}
