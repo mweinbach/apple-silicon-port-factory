@@ -1,0 +1,1547 @@
+namespace ms_cfb
+
+priv struct RawEntry {
+    name: str
+    obj_type: u8
+    color: u8
+    left: u32
+    right: u32
+    child: u32
+    clsid: Uuid
+    state_bits: u32
+    created: u64
+    modified: u64
+    start_sector: u32
+    size: u64
+}
+
+priv enum StreamData {
+    Disk { start_sector: u32, len: u64 }
+    Owned { buf: Vec<u8> }
+}
+
+priv enum NodeKind {
+    Storage { children: Vec<u64> }
+    Stream { data: StreamData }
+}
+
+priv struct Node {
+    name: str
+    obj_type: u8
+    clsid: Uuid
+    state_bits: u32
+    created: u64
+    modified: u64
+    kind: NodeKind
+}
+
+priv struct EntrySlot {
+    node: Option<Node>
+    generation: u64
+}
+
+priv struct ParseCtx {
+    raw: Vec<RawEntry>
+    fat: Vec<u32>
+    mini_fat: Vec<u32>
+    num_sectors: u64
+    num_mini_sectors: u64
+    sector_size: u64
+    strict: bool
+    visited: Vec<bool>
+    used_sectors: Vec<bool>
+    used_mini: Vec<bool>
+    slots: Vec<EntrySlot>
+}
+
+/// An open MS-CFB compound file backed by storage `F`.
+pub struct CompoundFile<F> {
+    priv inner: F
+    priv version: Version
+    priv entries: Vec<EntrySlot>
+    priv fat: Vec<u32>
+    priv mini_fat: Vec<u32>
+    priv mini_stream_sectors: Vec<u32>
+    priv num_sectors: u64
+    priv num_mini_sectors: u64
+    priv min_sectors: u64
+    priv next_generation: u64
+    priv dirty: bool
+}
+
+/// Readable stream handle borrowing a `CompoundFile`.
+///
+/// Finish using the `Stream` before mutating the enclosing `CompoundFile`.
+pub struct Stream<F> {
+    priv file: view CompoundFile<F>
+    priv entry_id: u64
+    priv stream_len: u64
+    priv stream_pos: u64
+    priv sectors: Vec<u32>
+    priv is_mini: bool
+    priv is_owned: bool
+}
+
+/// Generational handle identifying a stream created or truncated via
+/// `CompoundFile.create_stream` or `CompoundFile.create_new_stream`.
+///
+/// Pass the owning `CompoundFile` to `WriteStream.write` or `WriteStream.write_all`
+/// (writes go directly into the compound file buffer and cannot be silently dropped).
+/// Handles are invalidated if the stream is removed, truncated, or replaced.
+@derive(Copy, Eq)
+pub struct WriteStream {
+    priv entry_id: u64
+    priv generation: u64
+}
+
+// --- Low-level sector and chain helpers ---
+
+priv fn stream_data_len(data: StreamData) -> u64 {
+    match data {
+        .Disk { len, .. } => len
+        .Owned { buf } => buf.len()
+    }
+}
+
+priv fn node_to_entry(node: Node, move path: str) -> Entry {
+    let len = match node.kind {
+        .Storage { .. } => 0
+        .Stream { data } => stream_data_len(data)
+    }
+    make_entry(
+        node.name.clone(),
+        move path,
+        node.obj_type,
+        len,
+        node.clsid,
+        node.state_bits,
+        node.created,
+        node.modified,
+    )
+}
+
+priv fn parse_raw_entry(raw: [u8], version: Version) -> RawEntry fails { CfbError } {
+    if raw.len() < DIR_ENTRY_SIZE { fail .Truncated }
+    let obj_type = raw[66]
+    let color = raw[67]
+    let left = rd_u32(raw, 68)?
+    let right = rd_u32(raw, 72)?
+    let child = rd_u32(raw, 76)?
+    let clsid = rd_guid(raw, 80)?
+    let state_bits = rd_u32(raw, 96)?
+    let created = rd_u64(raw, 100)?
+    let modified = rd_u64(raw, 108)?
+    let start_sector = rd_u32(raw, 116)?
+    let size = match version {
+        .V3 => rd_u32(raw, 120)?.to_u64()
+        .V4 => rd_u64(raw, 120)?
+    }
+    let name = if obj_type == OBJ_UNKNOWN {
+        ""
+    } else {
+        decode_dir_name(raw)?
+    }
+    RawEntry {
+        name
+        obj_type
+        color
+        left
+        right
+        child
+        clsid
+        state_bits
+        created
+        modified
+        start_sector
+        size
+    }
+}
+
+priv fn read_sector_into<F: ReadAt>(
+    inner: F,
+    sector_size: u64,
+    sector: u32,
+    mut buf: [u8],
+) fails { CfbError } {
+    let off = checked_mul_u64(sector.to_u64() + 1, sector_size)?
+    inner.read_exact_at(off, mut buf)?
+}
+
+priv fn read_fat_chain_bytes<F: ReadAt>(
+    inner: F,
+    sector_size: u64,
+    sectors: [u32],
+) -> Vec<u8> fails { CfbError } {
+    let total = checked_mul_u64(sectors.len(), sector_size)?
+    let out = Vec.zeroed_u8(total)
+    for i in 0..sectors.len() {
+        let start = i * sector_size
+        let dst = out.slice_mut(start, start + sector_size)
+        read_sector_into(inner, sector_size, sectors[i], mut dst)?
+    }
+    out
+}
+
+/// Walk a FAT or mini-FAT chain with cycle, overlap, marker, and length guards.
+///
+/// In strict mode, `global_used` enforces globally disjoint, acyclic chains and exact length.
+/// In non-strict mode, Brent's algorithm plus the pigeonhole bound catches cycles in O(1)
+/// extra space (no hashing, no HashDoS risk), and chains must be at least `expected_len`.
+priv fn follow_chain(
+    table: [u32],
+    start: u32,
+    max_id: u64,
+    mut global_used: [bool],
+    strict: bool,
+    expected_len: Option<u64>,
+    collect: bool,
+) -> Vec<u32> fails { CfbError } {
+    if expected_len is .Some(need) && need > max_id {
+        fail .ChainLengthMismatch
+    }
+    let chain: Vec<u32> = []
+    if collect {
+        if expected_len is .Some(need) {
+            let cap = if need < 65_536 { need } else { 65_536 }
+            chain.reserve(cap)
+        }
+    }
+    let count: u64 = 0
+    let has_tortoise = false
+    let tortoise: u32 = 0
+    let power: u64 = 1
+    let lam: u64 = 0
+    let cur = start
+    while cur != ENDOFCHAIN {
+        if cur > MAXREGSECT {
+            fail .InvalidSectorMarker
+        }
+        let idx = cur.to_u64()
+        if idx >= max_id || idx >= table.len() {
+            fail .SectorOutOfRange
+        }
+        if strict {
+            if idx >= global_used.len() || global_used[idx] {
+                fail .CyclicOrOverlappingChain
+            }
+            global_used[idx] = true
+        } else {
+            if count >= max_id {
+                fail .CyclicChain
+            }
+            if has_tortoise && cur == tortoise {
+                fail .CyclicChain
+            }
+            if !has_tortoise {
+                tortoise = cur
+                has_tortoise = true
+                power = 1
+                lam = 0
+            } else {
+                lam += 1
+                if lam == power {
+                    tortoise = cur
+                    power *= 2
+                    lam = 0
+                }
+            }
+        }
+        if collect {
+            chain.push(cur)
+        }
+        count += 1
+        cur = table[idx]
+    }
+    if expected_len is .Some(need) {
+        if strict {
+            if count != need {
+                fail .ChainLengthMismatch
+            }
+        } else if count < need {
+            fail .TruncatedChain
+        }
+    }
+    chain
+}
+
+priv fn read_chain_range<F: ReadAt>(
+    inner: F,
+    sector_size: u64,
+    mini_stream_sectors: [u32],
+    sectors: [u32],
+    is_mini: bool,
+    start_pos: u64,
+    mut dst: [u8],
+) fails { CfbError } {
+    let minis_per_sector = sector_size / MINI_SECTOR_SIZE
+    let pos = start_pos
+    let written: u64 = 0
+    let total = dst.len()
+    while written < total {
+        let rem = total - written
+        let file_off: u64 = 0
+        let take: u64 = 0
+        if is_mini {
+            let idx = pos / MINI_SECTOR_SIZE
+            let in_mini = pos % MINI_SECTOR_SIZE
+            if idx >= sectors.len() { fail .SectorOutOfRange }
+            let mini_sect = sectors[idx].to_u64()
+            let outer_idx = mini_sect / minis_per_sector
+            let outer_in = (mini_sect % minis_per_sector) * MINI_SECTOR_SIZE + in_mini
+            if outer_idx >= mini_stream_sectors.len() { fail .SectorOutOfRange }
+            let outer_sect = mini_stream_sectors[outer_idx].to_u64()
+            let base = checked_mul_u64(outer_sect + 1, sector_size)?
+            file_off = checked_add_u64(base, outer_in)?
+            let avail = MINI_SECTOR_SIZE - in_mini
+            take = if avail < rem { avail } else { rem }
+        } else {
+            let idx = pos / sector_size
+            let in_sect = pos % sector_size
+            if idx >= sectors.len() { fail .SectorOutOfRange }
+            let sect = sectors[idx].to_u64()
+            let base = checked_mul_u64(sect + 1, sector_size)?
+            file_off = checked_add_u64(base, in_sect)?
+            let avail = sector_size - in_sect
+            take = if avail < rem { avail } else { rem }
+        }
+        inner.read_exact_at(file_off, mut dst[written..written + take])?
+        pos += take
+        written += take
+    }
+}
+
+priv fn sort_raw_indices(raw: [RawEntry], mut indices: Vec<u64>) {
+    indices.sort_by { a, b => cmp_name(raw[a].name, raw[b].name) }
+}
+
+priv fn sort_slot_indices(slots: [EntrySlot], mut indices: Vec<u64>) {
+    indices.sort_by { a, b =>
+        match (slots[a].node, slots[b].node) {
+            (.Some(na), .Some(nb)) => cmp_name(na.name, nb.name)
+            (.None, .Some(_)) => .Less
+            (.Some(_), .None) => .Greater
+            (.None, .None) => .Equal
+        }
+    }
+}
+
+priv fn walk_siblings(
+    mut ctx: ParseCtx,
+    id: u32,
+    parent_red: bool,
+    depth: u64,
+    mut prev_idx: Option<u64>,
+    mut out: Vec<u64>,
+) fails { CfbError } {
+    if id == NOSTREAM { return }
+    if depth >= MAX_TREE_DEPTH { fail .TreeDepthExceeded }
+    let idx = id.to_u64()
+    if idx >= ctx.raw.len() || ctx.visited[idx] {
+        fail .InvalidOrCyclicDirectoryLink
+    }
+    ctx.visited[idx] = true
+    let obj_type = ctx.raw[idx].obj_type
+    let color = ctx.raw[idx].color
+    let left = ctx.raw[idx].left
+    let right = ctx.raw[idx].right
+    if obj_type != OBJ_STORAGE && obj_type != OBJ_STREAM {
+        fail .InvalidDirectoryEntry
+    }
+    if ctx.strict {
+        if color != COLOR_RED && color != COLOR_BLACK {
+            fail .InvalidDirectoryEntry
+        }
+        if parent_red && color == COLOR_RED {
+            fail .AdjacentRedNodes
+        }
+        try { validate_entry_name(ctx.raw[idx].name)? } catch { _ => fail .InvalidDirectoryEntry }
+    } else {
+        let nlen = utf16_len(ctx.raw[idx].name)
+        if nlen == 0 || nlen > MAX_DIR_NAME_UNITS {
+            fail .InvalidDirectoryEntry
+        }
+    }
+    let is_red = color == COLOR_RED
+    walk_siblings(mut ctx, left, is_red, depth + 1, mut prev_idx, mut out)?
+    if ctx.strict {
+        if prev_idx is .Some(prev) {
+            if cmp_name(ctx.raw[prev].name, ctx.raw[idx].name) != .Less {
+                fail .DirectoryNotOrdered
+            }
+        }
+        prev_idx = .Some(idx)
+    }
+    out.push(idx)
+    // Real-world writers do not always rebalance black-height after deletions, so strict
+    // mode verifies BST ordering, color validity, and no adjacent red nodes rather than
+    // equal black-height.
+    walk_siblings(mut ctx, right, is_red, depth + 1, mut prev_idx, mut out)?
+}
+
+priv fn build_storage(
+    mut ctx: ParseCtx,
+    child_root: u32,
+    storage_depth: u64,
+) -> Vec<u64> fails { CfbError } {
+    if storage_depth >= MAX_TREE_DEPTH { fail .TreeDepthExceeded }
+    let children: Vec<u64> = []
+    let prev_idx: Option<u64> = .None
+    walk_siblings(mut ctx, child_root, false, 0, mut prev_idx, mut children)?
+    if !ctx.strict {
+        sort_raw_indices(ctx.raw, mut children)
+        for i in 1..children.len() {
+            let prev = children[i - 1]
+            let cur = children[i]
+            if cmp_name(ctx.raw[prev].name, ctx.raw[cur].name) == .Equal {
+                fail .DuplicateEntryName
+            }
+        }
+    }
+    for i in 0..children.len() {
+        let idx = children[i]
+        let obj_type = ctx.raw[idx].obj_type
+        let size = ctx.raw[idx].size
+        let start_sector = ctx.raw[idx].start_sector
+        let child = ctx.raw[idx].child
+        let clsid = ctx.raw[idx].clsid
+        let state_bits = ctx.raw[idx].state_bits
+        let created = ctx.raw[idx].created
+        let modified = ctx.raw[idx].modified
+        let name = ctx.raw[idx].name.clone()
+        if obj_type == OBJ_STORAGE {
+            if ctx.strict && (size != 0 || start_sector != 0) {
+                fail .InvalidDirectoryEntry
+            }
+            let sub = build_storage(mut ctx, child, storage_depth + 1)?
+            let node = Node {
+                name
+                obj_type
+                clsid
+                state_bits
+                created
+                modified
+                kind: .Storage { children: move sub }
+            }
+            ctx.slots[idx] = EntrySlot { node: .Some(move node), generation: 1 }
+        } else {
+            if ctx.strict && (child != NOSTREAM || clsid != Uuid.nil() || created != 0 || modified != 0) {
+                fail .InvalidDirectoryEntry
+            }
+            if size == 0 {
+                if start_sector != ENDOFCHAIN {
+                    // Some legacy writers store FREESECT or 0 for empty streams in non-strict mode.
+                    if ctx.strict || (start_sector != FREESECT && start_sector != 0) {
+                        fail .InvalidDirectoryEntry
+                    }
+                }
+            } else if size < MINI_STREAM_CUTOFF {
+                let need = div_ceil_u64(size, MINI_SECTOR_SIZE)
+                let used = ctx.used_mini.view_of_mut()
+                let _ = follow_chain(ctx.mini_fat, start_sector, ctx.num_mini_sectors, mut used, ctx.strict, .Some(need), false)?
+            } else {
+                let need = div_ceil_u64(size, ctx.sector_size)
+                let used = ctx.used_sectors.view_of_mut()
+                let _ = follow_chain(ctx.fat, start_sector, ctx.num_sectors, mut used, ctx.strict, .Some(need), false)?
+            }
+            let node = Node {
+                name
+                obj_type
+                clsid
+                state_bits
+                created
+                modified
+                kind: .Stream { data: .Disk { start_sector, len: size } }
+            }
+            ctx.slots[idx] = EntrySlot { node: .Some(move node), generation: 1 }
+        }
+    }
+    children
+}
+
+priv fn all_zero(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        if bytes[i] != 0 { return false }
+    }
+    true
+}
+
+priv fn open_inner<F: ReadAt>(move inner: F, strict: bool) -> CompoundFile<F> fails { CfbError } {
+    let file_len = inner.byte_len()?
+    if file_len < 512 { fail .Truncated }
+    let header: [u8; 512] = [0; 512]
+    inner.read_exact_at(0, mut header)?
+    if !std.bytes.eq(header[0..8], MAGIC) { fail .InvalidSignature }
+    if rd_u16(header, 28)? != 0xFFFE { fail .InvalidByteOrder }
+    let major = rd_u16(header, 26)?
+    let shift = rd_u16(header, 30)?
+    let version = if major == 3 && shift == 9 {
+        Version.V3
+    } else if major == 4 && shift == 12 {
+        Version.V4
+    } else {
+        fail .UnsupportedVersion
+    }
+    let sector_size = version.sector_size()
+    if rd_u16(header, 32)? != MINI_SECTOR_SHIFT { fail .UnsupportedMiniSectorShift }
+    if rd_u32(header, 56)?.to_u64() != MINI_STREAM_CUTOFF { fail .UnsupportedMiniStreamCutoff }
+    if file_len < sector_size { fail .Truncated }
+    if strict {
+        if file_len % sector_size != 0 { fail .UnalignedFileLength }
+        if !all_zero(header[8..24]) || !all_zero(header[34..40]) { fail .NonZeroReserved }
+        if version == .V4 {
+            let pad = Vec.zeroed_u8(sector_size - 512)
+            inner.read_exact_at(512, mut pad.view_of_mut())?
+            if !all_zero(pad) { fail .NonZeroReserved }
+        }
+    }
+    let num_sectors = file_len / sector_size - 1
+    if num_sectors == 0 { fail .NoSectors }
+
+    let num_dir_sectors = rd_u32(header, 40)?.to_u64()
+    let num_fat_sectors = rd_u32(header, 44)?.to_u64()
+    let first_dir_sector = rd_u32(header, 48)?
+    let first_minifat_sector = rd_u32(header, 60)?
+    let num_minifat_sectors = rd_u32(header, 64)?.to_u64()
+    let first_difat_sector = rd_u32(header, 68)?
+    let num_difat_sectors = rd_u32(header, 72)?.to_u64()
+
+    if version == .V3 && num_dir_sectors != 0 { fail .InvalidSectorCount }
+    if strict && version == .V4 && num_dir_sectors == 0 { fail .InvalidSectorCount }
+    if num_fat_sectors == 0 || num_fat_sectors > num_sectors { fail .InvalidSectorCount }
+    if num_difat_sectors > num_sectors || num_minifat_sectors > num_sectors { fail .InvalidSectorCount }
+
+    let entries_per_sect = sector_size / 4
+    let extra_difat = checked_mul_u64(num_difat_sectors, entries_per_sect - 1)?
+    let difat_cap = checked_add_u64(HEADER_DIFAT_ENTRIES, extra_difat)?
+    let difat_slots: Vec<u32> = Vec.with_capacity(if difat_cap < 65_536 { difat_cap } else { 65_536 })
+    for i in 0..HEADER_DIFAT_ENTRIES {
+        difat_slots.push(rd_u32(header, 76 + i * 4)?)
+    }
+
+    let used_sectors: Vec<bool> = Vec.filled(num_sectors, false)
+    let difat_sectors: Vec<u32> = Vec.with_capacity(if num_difat_sectors < 65_536 { num_difat_sectors } else { 65_536 })
+    let sect_buf = Vec.zeroed_u8(sector_size)
+    if num_difat_sectors > 0 {
+        let cur = first_difat_sector
+        for _ in 0..num_difat_sectors {
+            if cur > MAXREGSECT { fail .InvalidDifat }
+            let idx = cur.to_u64()
+            if idx >= num_sectors || used_sectors[idx] { fail .InvalidDifat }
+            used_sectors[idx] = true
+            difat_sectors.push(cur)
+            read_sector_into(inner, sector_size, cur, mut sect_buf.view_of_mut())?
+            let sview = sect_buf.view_of()
+            for i in 0..(entries_per_sect - 1) {
+                difat_slots.push(rd_u32(sview, i * 4)?)
+            }
+            cur = rd_u32(sview, (entries_per_sect - 1) * 4)?
+        }
+        if strict && cur != ENDOFCHAIN { fail .InvalidDifat }
+    } else if strict && first_difat_sector != ENDOFCHAIN && first_difat_sector != FREESECT {
+        fail .InvalidDifat
+    }
+    if num_fat_sectors > difat_slots.len() { fail .InvalidDifat }
+
+    let fat_sectors: Vec<u32> = Vec.with_capacity(if num_fat_sectors < 65_536 { num_fat_sectors } else { 65_536 })
+    for i in 0..num_fat_sectors {
+        let sect = difat_slots[i]
+        if sect > MAXREGSECT { fail .InvalidFat }
+        let idx = sect.to_u64()
+        if idx >= num_sectors || used_sectors[idx] { fail .InvalidFat }
+        used_sectors[idx] = true
+        fat_sectors.push(sect)
+    }
+    if strict {
+        for i in num_fat_sectors..difat_slots.len() {
+            if difat_slots[i] != FREESECT { fail .InvalidDifat }
+        }
+    }
+
+    let fat_total = checked_mul_u64(num_fat_sectors, entries_per_sect)?
+    let fat: Vec<u32> = Vec.with_capacity(if fat_total < 1_048_576 { fat_total } else { 1_048_576 })
+    for i in 0..fat_sectors.len() {
+        read_sector_into(inner, sector_size, fat_sectors[i], mut sect_buf.view_of_mut())?
+        let sview = sect_buf.view_of()
+        for j in 0..entries_per_sect {
+            fat.push(std.bytes.load_u32_le(sview, j * 4))
+        }
+    }
+    if fat.len() < num_sectors { fail .InvalidFat }
+    if strict {
+        for i in 0..difat_sectors.len() {
+            if fat[difat_sectors[i].to_u64()] != DIFSECT { fail .InvalidFat }
+        }
+        for i in 0..fat_sectors.len() {
+            if fat[fat_sectors[i].to_u64()] != FATSECT { fail .InvalidFat }
+        }
+    }
+
+    let dir_expected: Option<u64> = if strict && version == .V4 { .Some(num_dir_sectors) } else { .None }
+    let dir_sectors = follow_chain(fat, first_dir_sector, num_sectors, mut used_sectors.view_of_mut(), strict, dir_expected, true)?
+    if dir_sectors.len() == 0 { fail .NoDirectory }
+    let dir_bytes = read_fat_chain_bytes(inner, sector_size, dir_sectors)?
+    let entry_count = dir_bytes.len() / DIR_ENTRY_SIZE
+    let raw_entries: Vec<RawEntry> = Vec.with_capacity(entry_count)
+    let dir_view = dir_bytes.view_of()
+    for i in 0..entry_count {
+        let off = i * DIR_ENTRY_SIZE
+        raw_entries.push(parse_raw_entry(dir_view[off..off + DIR_ENTRY_SIZE], version)?)
+    }
+    if raw_entries.len() == 0 || raw_entries[0].obj_type != OBJ_ROOT {
+        fail .InvalidRootEntry
+    }
+    let root_left = raw_entries[0].left
+    let root_right = raw_entries[0].right
+    let root_child = raw_entries[0].child
+    let root_color = raw_entries[0].color
+    let root_clsid = raw_entries[0].clsid
+    let root_state_bits = raw_entries[0].state_bits
+    let root_created = raw_entries[0].created
+    let root_modified = raw_entries[0].modified
+    let root_start = raw_entries[0].start_sector
+    let root_size = raw_entries[0].size
+    if root_left != NOSTREAM || root_right != NOSTREAM { fail .InvalidRootEntry }
+    if strict && (raw_entries[0].name != ROOT_DIR_NAME || root_color != COLOR_BLACK) {
+        fail .InvalidRootEntry
+    }
+
+    let mini_fat: Vec<u32> = []
+    if num_minifat_sectors > 0 {
+        let mf_expected: Option<u64> = if strict { .Some(num_minifat_sectors) } else { .None }
+        let mf_sectors = follow_chain(fat, first_minifat_sector, num_sectors, mut used_sectors.view_of_mut(), strict, mf_expected, true)?
+        let mf_bytes = read_fat_chain_bytes(inner, sector_size, mf_sectors)?
+        let mf_view = mf_bytes.view_of()
+        let mf_count = mf_view.len() / 4
+        mini_fat.reserve(mf_count)
+        for i in 0..mf_count {
+            mini_fat.push(std.bytes.load_u32_le(mf_view, i * 4))
+        }
+    } else if strict && first_minifat_sector != ENDOFCHAIN {
+        fail .InvalidMiniFat
+    }
+
+    let mini_stream_sectors: Vec<u32> = []
+    let num_mini_sectors: u64 = 0
+    if root_size > 0 {
+        if strict && root_size % MINI_SECTOR_SIZE != 0 { fail .InvalidMiniFat }
+        let ms_need = div_ceil_u64(root_size, sector_size)
+        mini_stream_sectors = follow_chain(fat, root_start, num_sectors, mut used_sectors.view_of_mut(), strict, .Some(ms_need), true)?
+        let cap = checked_mul_u64(mini_stream_sectors.len(), sector_size / MINI_SECTOR_SIZE)?
+        let raw_count = root_size / MINI_SECTOR_SIZE
+        num_mini_sectors = if raw_count < cap { raw_count } else { cap }
+        if strict && mini_fat.len() < num_mini_sectors { fail .InvalidMiniFat }
+    } else if strict && root_start != ENDOFCHAIN {
+        fail .InvalidMiniFat
+    }
+
+    let visited: Vec<bool> = Vec.filled(entry_count, false)
+    visited[0] = true
+    let used_mini: Vec<bool> = Vec.filled(num_mini_sectors, false)
+    let slots: Vec<EntrySlot> = Vec.with_capacity(entry_count)
+    for _ in 0..entry_count {
+        slots.push(EntrySlot { node: .None, generation: 0 })
+    }
+    let ctx = ParseCtx {
+        raw: move raw_entries
+        fat: move fat
+        mini_fat: move mini_fat
+        num_sectors
+        num_mini_sectors
+        sector_size
+        strict
+        visited: move visited
+        used_sectors: move used_sectors
+        used_mini: move used_mini
+        slots: move slots
+    }
+    let root_children = build_storage(mut ctx, root_child, 0)?
+    if strict {
+        for i in 0..entry_count {
+            if !ctx.visited[i] && ctx.raw[i].obj_type != OBJ_UNKNOWN {
+                fail .InvalidDirectoryEntry
+            }
+        }
+    }
+    let root_node = Node {
+        name: ROOT_DIR_NAME.clone()
+        obj_type: OBJ_ROOT
+        clsid: root_clsid
+        state_bits: root_state_bits
+        created: root_created
+        modified: root_modified
+        kind: .Storage { children: move root_children }
+    }
+    ctx.slots[0] = EntrySlot { node: .Some(move root_node), generation: 1 }
+
+    CompoundFile {
+        inner: move inner
+        version
+        entries: move ctx.slots
+        fat: move ctx.fat
+        mini_fat: move ctx.mini_fat
+        mini_stream_sectors: move mini_stream_sectors
+        num_sectors
+        num_mini_sectors
+        min_sectors: num_sectors
+        next_generation: 2
+        dirty: false
+    }
+}
+
+// --- Tree lookup & mutation helpers (free priv fns stay home for CompoundFile/Stream/WriteStream) ---
+
+priv fn resolve_chain<F>(cf: CompoundFile<F>, start_sector: u32, len: u64) -> (Vec<u32>, bool) fails { CfbError } {
+    if len == 0 {
+        let empty: Vec<u32> = []
+        return (move empty, false)
+    }
+    let unused: [bool; 0] = []
+    if len < MINI_STREAM_CUTOFF {
+        let need = div_ceil_u64(len, MINI_SECTOR_SIZE)
+        let chain = follow_chain(cf.mini_fat, start_sector, cf.num_mini_sectors, mut unused, false, .Some(need), true)?
+        chain.truncate(need)
+        (move chain, true)
+    } else {
+        let need = div_ceil_u64(len, cf.version.sector_size())
+        let chain = follow_chain(cf.fat, start_sector, cf.num_sectors, mut unused, false, .Some(need), true)?
+        chain.truncate(need)
+        (move chain, false)
+    }
+}
+
+priv fn find_child(entries: [EntrySlot], parent_id: u64, name: str) -> Option<u64> {
+    match entries[parent_id].node {
+        .Some(node) => match node.kind {
+            .Storage { children } => {
+                for i in 0..children.len() {
+                    let cid = children[i]
+                    if entries[cid].node is .Some(cn) && cmp_name(cn.name, name) == .Equal {
+                        return .Some(cid)
+                    }
+                }
+                .None
+            }
+            .Stream { .. } => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn lookup_with_path(entries: [EntrySlot], path: str) -> (u64, str) fails { CfbError } {
+    let parts = split_path(path)?
+    let cur: u64 = 0
+    let full: str = "/"
+    for i in 0..parts.len() {
+        let .Some(next) = find_child(entries, cur, parts[i]) else { fail .NotFound }
+        let .Some(node) = entries[next].node else { fail .NotFound }
+        full = join_entry_path(full, node.name)
+        cur = next
+    }
+    (cur, move full)
+}
+
+priv fn lookup_parent(entries: [EntrySlot], parts: [view str]) -> (u64, view str) from { parts } fails { CfbError } {
+    if parts.len() == 0 { fail .InvalidPath }
+    let leaf_idx = parts.len() - 1
+    let cur: u64 = 0
+    for i in 0..leaf_idx {
+        let .Some(next) = find_child(entries, cur, parts[i]) else { fail .NotFound }
+        let .Some(node) = entries[next].node else { fail .NotFound }
+        if !(node.kind is .Storage { .. }) { fail .InvalidPath }
+        cur = next
+    }
+    (cur, parts[leaf_idx])
+}
+
+priv fn alloc_slot<F>(mut cf: CompoundFile<F>, move node: Node) -> (u64, u64) fails { CfbError } {
+    let gen = cf.next_generation
+    cf.next_generation = checked_add_u64(gen, 1)?
+    for i in 0..cf.entries.len() {
+        if cf.entries[i].node is .None {
+            cf.entries[i] = EntrySlot { node: .Some(move node), generation: gen }
+            return (i, gen)
+        }
+    }
+    let id = cf.entries.len()
+    if id >= NOSTREAM.to_u64() { fail .Overflow }
+    cf.entries.push(EntrySlot { node: .Some(move node), generation: gen })
+    (id, gen)
+}
+
+priv fn add_child_id(mut entries: Vec<EntrySlot>, parent: u64, child_id: u64) {
+    let old = std.mem.replace(mut entries[parent], EntrySlot { node: .None, generation: 0 })
+    let EntrySlot { node, generation } = move old
+    match move node {
+        .Some(n) => {
+            let Node { name, obj_type, clsid, state_bits, created, modified, kind } = move n
+            match move kind {
+                .Storage { children } => {
+                    let next_children = move children
+                    next_children.push(child_id)
+                    let updated = Node { name, obj_type, clsid, state_bits, created, modified, kind: .Storage { children: move next_children } }
+                    entries[parent] = EntrySlot { node: .Some(move updated), generation }
+                }
+                .Stream { data } => {
+                    let restored = Node { name, obj_type, clsid, state_bits, created, modified, kind: .Stream { data } }
+                    entries[parent] = EntrySlot { node: .Some(move restored), generation }
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn remove_child_id(mut entries: Vec<EntrySlot>, parent: u64, child_id: u64) {
+    let old = std.mem.replace(mut entries[parent], EntrySlot { node: .None, generation: 0 })
+    let EntrySlot { node, generation } = move old
+    match move node {
+        .Some(n) => {
+            let Node { name, obj_type, clsid, state_bits, created, modified, kind } = move n
+            match move kind {
+                .Storage { children } => {
+                    let next_children = move children
+                    next_children.retain { cid => cid != child_id }
+                    let updated = Node { name, obj_type, clsid, state_bits, created, modified, kind: .Storage { children: move next_children } }
+                    entries[parent] = EntrySlot { node: .Some(move updated), generation }
+                }
+                .Stream { data } => {
+                    let restored = Node { name, obj_type, clsid, state_bits, created, modified, kind: .Stream { data } }
+                    entries[parent] = EntrySlot { node: .Some(move restored), generation }
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn create_stream_inner<F>(
+    mut cf: CompoundFile<F>,
+    path: str,
+    overwrite: bool,
+    initial: [u8],
+) -> WriteStream fails { CfbError } {
+    let parts = split_path(path)?
+    let (parent, leaf) = lookup_parent(cf.entries, parts)?
+    if find_child(cf.entries, parent, leaf) is .Some(existing) {
+        if !overwrite { fail .AlreadyExists }
+        let .Some(existing_node) = cf.entries[existing].node else { fail .NotFound }
+        if existing_node.obj_type != OBJ_STREAM { fail .AlreadyExists }
+        let gen = cf.next_generation
+        cf.next_generation = checked_add_u64(gen, 1)?
+        let buf: Vec<u8> = []
+        if initial.len() > 0 { buf.push_bytes(initial) }
+        let old = std.mem.replace(mut cf.entries[existing], EntrySlot { node: .None, generation: 0 })
+        let EntrySlot { node, .. } = move old
+        match move node {
+            .Some(n) => {
+                let Node { name, obj_type, clsid, state_bits, created, modified, .. } = move n
+                let updated = Node { name, obj_type, clsid, state_bits, created, modified, kind: .Stream { data: .Owned { buf: move buf } } }
+                cf.entries[existing] = EntrySlot { node: .Some(move updated), generation: gen }
+            }
+            .None => {}
+        }
+        cf.dirty = true
+        return WriteStream { entry_id: existing, generation: gen }
+    }
+    let buf: Vec<u8> = []
+    if initial.len() > 0 { buf.push_bytes(initial) }
+    let node = Node {
+        name: leaf.to_owned()
+        obj_type: OBJ_STREAM
+        clsid: Uuid.nil()
+        state_bits: 0
+        created: 0
+        modified: 0
+        kind: .Stream { data: .Owned { buf: move buf } }
+    }
+    let (id, gen) = alloc_slot(mut cf, move node)?
+    add_child_id(mut cf.entries, parent, id)
+    cf.dirty = true
+    WriteStream { entry_id: id, generation: gen }
+}
+
+priv fn append_to_write_stream<F>(
+    mut cf: CompoundFile<F>,
+    ws: WriteStream,
+    data: [u8],
+) -> u64 fails { CfbError } {
+    if ws.entry_id >= cf.entries.len() { fail .StaleWriteStream }
+    if cf.entries[ws.entry_id].generation != ws.generation { fail .StaleWriteStream }
+    let .Some(existing) = cf.entries[ws.entry_id].node else { fail .StaleWriteStream }
+    if existing.obj_type != OBJ_STREAM { fail .StaleWriteStream }
+    if data.len() == 0 { return 0 }
+    let old = std.mem.replace(mut cf.entries[ws.entry_id], EntrySlot { node: .None, generation: 0 })
+    let EntrySlot { node, generation } = move old
+    match move node {
+        .Some(n) => {
+            let Node { name, obj_type, clsid, state_bits, created, modified, kind } = move n
+            match move kind {
+                .Stream { data: sdata } => match move sdata {
+                    .Owned { buf } => {
+                        let next_buf = move buf
+                        next_buf.push_bytes(data)
+                        let updated = Node { name, obj_type, clsid, state_bits, created, modified, kind: .Stream { data: .Owned { buf: move next_buf } } }
+                        cf.entries[ws.entry_id] = EntrySlot { node: .Some(move updated), generation }
+                        cf.dirty = true
+                        return data.len()
+                    }
+                    .Disk { start_sector, len } => {
+                        let restored = Node { name, obj_type, clsid, state_bits, created, modified, kind: .Stream { data: .Disk { start_sector, len } } }
+                        cf.entries[ws.entry_id] = EntrySlot { node: .Some(move restored), generation }
+                        fail .UnmaterializedStream
+                    }
+                }
+                .Storage { children } => {
+                    let restored = Node { name, obj_type, clsid, state_bits, created, modified, kind: .Storage { children } }
+                    cf.entries[ws.entry_id] = EntrySlot { node: .Some(move restored), generation }
+                }
+            }
+        }
+        .None => {}
+    }
+    fail .StaleWriteStream
+}
+
+priv fn children_entries<F>(cf: CompoundFile<F>, id: u64, parent_path: str) -> Vec<Entry> {
+    let sorted: Vec<u64> = []
+    if cf.entries[id].node is .Some(node) {
+        if node.kind is .Storage { children } {
+            sorted.append_copy(children)
+        }
+    }
+    sort_slot_indices(cf.entries, mut sorted)
+    let out: Vec<Entry> = Vec.with_capacity(sorted.len())
+    for i in 0..sorted.len() {
+        let cid = sorted[i]
+        if cf.entries[cid].node is .Some(cnode) {
+            let full = join_entry_path(parent_path, cnode.name)
+            out.push(node_to_entry(cnode, move full))
+        }
+    }
+    out
+}
+
+priv fn alloc_contiguous(count: u64, mut fat: Vec<u32>) -> u32 fails { CfbError } {
+    if fat.len() > MAXREGSECT.to_u64() { fail .Overflow }
+    let end = checked_add_u64(fat.len(), count)?
+    if end > MAXREGSECT.to_u64() + 1 { fail .Overflow }
+    let start = fat.len().to_u32()
+    fat.reserve(count)
+    for i in 0..count {
+        let next = if i + 1 == count {
+            ENDOFCHAIN
+        } else {
+            start + i.to_u32() + 1
+        }
+        fat.push(next)
+    }
+    start
+}
+
+priv fn write_serialized<F: WriteAll>(mut cf: CompoundFile<F>) fails { CfbError } {
+    let sector_size = cf.version.sector_size()
+    let entries_per_sect = sector_size / 4
+    let dir_per_sect = sector_size / DIR_ENTRY_SIZE
+    let difat_per_sect = entries_per_sect - 1
+
+    let dir_len: u64 = 1
+    for i in 0..cf.entries.len() {
+        if cf.entries[i].node is .Some(_) {
+            dir_len = i + 1
+        }
+    }
+    if dir_len >= NOSTREAM.to_u64() { fail .Overflow }
+    let dir_sectors_raw = div_ceil_u64(dir_len, dir_per_sect)
+    let dir_sectors = if dir_sectors_raw > 0 { dir_sectors_raw } else { 1 }
+    if dir_sectors > std.u32.MAX.to_u64() { fail .Overflow }
+
+    let fat: Vec<u32> = []
+    // Place directory sectors first starting at sector 0 so first_dir_sector stays stable.
+    let first_dir_sector = alloc_contiguous(dir_sectors, mut fat)?
+
+    let entry_start: Vec<u32> = Vec.filled(dir_len, 0)
+    let entry_size: Vec<u64> = Vec.filled(dir_len, 0)
+    let regular_starts: Vec<u32> = []
+    let regular_ids: Vec<u64> = []
+    let mini_stream: Vec<u8> = []
+    let mini_fat: Vec<u32> = []
+
+    for id in 0..dir_len {
+        let .Some(node) = cf.entries[id].node else { continue }
+        let .Stream { data } = node.kind else { continue }
+        let .Owned { buf } = data else { fail .UnmaterializedStream }
+        let len = buf.len()
+        if cf.version == .V3 && len > std.u32.MAX.to_u64() { fail .StreamTooLarge }
+        entry_size[id] = len
+        if len == 0 {
+            entry_start[id] = ENDOFCHAIN
+        } else if len < MINI_STREAM_CUTOFF {
+            let count = div_ceil_u64(len, MINI_SECTOR_SIZE)
+            let start = alloc_contiguous(count, mut mini_fat)?
+            mini_stream.push_bytes(buf)
+            mini_stream.resize_u8(mini_fat.len() * MINI_SECTOR_SIZE, 0)
+            entry_start[id] = start
+        } else {
+            let count = div_ceil_u64(len, sector_size)
+            let start = alloc_contiguous(count, mut fat)?
+            entry_start[id] = start
+            regular_starts.push(start)
+            regular_ids.push(id)
+        }
+    }
+
+    let root_start: u32 = ENDOFCHAIN
+    let root_size: u64 = 0
+    let first_minifat_sector: u32 = ENDOFCHAIN
+    let num_minifat_sectors: u64 = 0
+    let mini_stream_sectors: Vec<u32> = []
+    if mini_stream.len() > 0 {
+        let ms_count = div_ceil_u64(mini_stream.len(), sector_size)
+        let ms_start = alloc_contiguous(ms_count, mut fat)?
+        let mf_raw = div_ceil_u64(mini_fat.len(), entries_per_sect)
+        let mf_count = if mf_raw > 0 { mf_raw } else { 1 }
+        if mf_count > std.u32.MAX.to_u64() { fail .Overflow }
+        let mf_start = alloc_contiguous(mf_count, mut fat)?
+        mini_stream_sectors.reserve(ms_count)
+        for i in 0..ms_count {
+            mini_stream_sectors.push(ms_start + i.to_u32())
+        }
+        root_start = ms_start
+        root_size = mini_stream.len()
+        first_minifat_sector = mf_start
+        num_minifat_sectors = mf_count
+    }
+    entry_start[0] = root_start
+    entry_size[0] = root_size
+
+    let data_sectors = fat.len()
+    let num_fat: u64 = 1
+    let num_difat: u64 = 0
+    let total_sectors = loop {
+        let sum_a = checked_add_u64(data_sectors, num_fat)?
+        let sum_b = checked_add_u64(sum_a, num_difat)?
+        let total = if sum_b > cf.min_sectors { sum_b } else { cf.min_sectors }
+        let need_fat_raw = div_ceil_u64(total, entries_per_sect)
+        let need_fat = if need_fat_raw > 0 { need_fat_raw } else { 1 }
+        let need_difat = if need_fat > HEADER_DIFAT_ENTRIES {
+            div_ceil_u64(need_fat - HEADER_DIFAT_ENTRIES, difat_per_sect)
+        } else {
+            0
+        }
+        if need_fat == num_fat && need_difat == num_difat {
+            break total
+        }
+        num_fat = need_fat
+        num_difat = need_difat
+    }
+    if total_sectors > MAXREGSECT.to_u64() + 1 { fail .Overflow }
+    if num_fat > std.u32.MAX.to_u64() || num_difat > std.u32.MAX.to_u64() { fail .Overflow }
+
+    let fat_padded_len = checked_mul_u64(num_fat, entries_per_sect)?
+    let fat_start = fat.len().to_u32()
+    fat.reserve(num_fat + num_difat)
+    for _ in 0..num_fat { fat.push(FATSECT) }
+    let difat_start = fat.len().to_u32()
+    for _ in 0..num_difat { fat.push(DIFSECT) }
+    if fat_padded_len > fat.len() {
+        fat.reserve(fat_padded_len - fat.len())
+        while fat.len() < fat_padded_len { fat.push(FREESECT) }
+    }
+
+    // Build balanced, valid MS-CFB §2.6.4 red-black trees for every storage's children.
+    let left_link: Vec<u32> = Vec.filled(dir_len, NOSTREAM)
+    let right_link: Vec<u32> = Vec.filled(dir_len, NOSTREAM)
+    let child_link: Vec<u32> = Vec.filled(dir_len, NOSTREAM)
+    let color: Vec<u8> = Vec.filled(dir_len, COLOR_RED)
+    color[0] = COLOR_BLACK
+    for id in 0..dir_len {
+        let .Some(node) = cf.entries[id].node else { continue }
+        let .Storage { children } = node.kind else { continue }
+        if children.len() == 0 { continue }
+        let sorted: Vec<u64> = []
+        sorted.append_copy(children)
+        sort_slot_indices(cf.entries, mut sorted)
+        let max_depth = rb_max_depth(sorted.len())
+        child_link[id] = build_rbtree(
+            sorted,
+            0,
+            max_depth,
+            mut left_link.view_of_mut(),
+            mut right_link.view_of_mut(),
+            mut color.view_of_mut(),
+        )
+    }
+
+    let image_sectors = checked_add_u64(total_sectors, 1)?
+    let image_len = checked_mul_u64(image_sectors, sector_size)?
+    let image = Vec.zeroed_u8(image_len)
+    image.copy_from_slice(0, MAGIC, 0, 8)
+    image.put_u16_le(24, 0x003E)
+    image.put_u16_le(26, cf.version.major())
+    image.put_u16_le(28, 0xFFFE)
+    image.put_u16_le(30, cf.version.sector_shift())
+    image.put_u16_le(32, MINI_SECTOR_SHIFT)
+    image.put_u32_le(40, if cf.version == .V4 { dir_sectors.to_u32() } else { 0 })
+    image.put_u32_le(44, num_fat.to_u32())
+    image.put_u32_le(48, first_dir_sector)
+    image.put_u32_le(56, MINI_STREAM_CUTOFF.to_u32())
+    image.put_u32_le(60, first_minifat_sector)
+    image.put_u32_le(64, num_minifat_sectors.to_u32())
+    image.put_u32_le(68, if num_difat > 0 { difat_start } else { ENDOFCHAIN })
+    image.put_u32_le(72, num_difat.to_u32())
+    for i in 0..HEADER_DIFAT_ENTRIES {
+        let val = if i < num_fat { fat_start + i.to_u32() } else { FREESECT }
+        image.put_u32_le(76 + i * 4, val)
+    }
+
+    let dir_base = (first_dir_sector.to_u64() + 1) * sector_size
+    let total_dir_slots = dir_sectors * dir_per_sect
+    let name_buf: Vec<u16> = []
+    for id in 0..total_dir_slots {
+        let off = dir_base + id * DIR_ENTRY_SIZE
+        if id < cf.entries.len() && cf.entries[id].node is .Some(node) {
+            name_buf.clear()
+            std.utf16.utf8_to_utf16_into(node.name, mut name_buf)
+            for i in 0..name_buf.len() {
+                image.put_u16_le(off + i * 2, name_buf[i])
+            }
+            image.put_u16_le(off + name_buf.len() * 2, 0)
+            image.put_u16_le(off + 64, ((name_buf.len() + 1) * 2).to_u16())
+            image[off + 66] = node.obj_type
+            image[off + 67] = color[id]
+            image.put_u32_le(off + 68, left_link[id])
+            image.put_u32_le(off + 72, right_link[id])
+            image.put_u32_le(off + 76, child_link[id])
+            let clsid_bytes = node.clsid.to_bytes_le()
+            image.copy_from_slice(off + 80, clsid_bytes, 0, 16)
+            image.put_u32_le(off + 96, node.state_bits)
+            image.put_u64_le(off + 100, node.created)
+            image.put_u64_le(off + 108, node.modified)
+            image.put_u32_le(off + 116, entry_start[id])
+            image.put_u64_le(off + 120, entry_size[id])
+        } else {
+            image.put_u32_le(off + 68, NOSTREAM)
+            image.put_u32_le(off + 72, NOSTREAM)
+            image.put_u32_le(off + 76, NOSTREAM)
+        }
+    }
+
+    for i in 0..regular_ids.len() {
+        let start = regular_starts[i]
+        let id = regular_ids[i]
+        if cf.entries[id].node is .Some(node) {
+            if node.kind is .Stream { data } {
+                if data is .Owned { buf } {
+                    let off = (start.to_u64() + 1) * sector_size
+                    image.copy_from_slice(off, buf, 0, buf.len())
+                }
+            }
+        }
+    }
+
+    if mini_stream.len() > 0 {
+        let ms_off = (root_start.to_u64() + 1) * sector_size
+        image.copy_from_slice(ms_off, mini_stream, 0, mini_stream.len())
+        let mf_off = (first_minifat_sector.to_u64() + 1) * sector_size
+        let mf_slots = num_minifat_sectors * entries_per_sect
+        for i in 0..mf_slots {
+            let val = if i < mini_fat.len() { mini_fat[i] } else { FREESECT }
+            image.put_u32_le(mf_off + i * 4, val)
+        }
+    }
+
+    let fat_off = (fat_start.to_u64() + 1) * sector_size
+    for i in 0..fat.len() {
+        image.put_u32_le(fat_off + i * 4, fat[i])
+    }
+
+    for d in 0..num_difat {
+        let off = (difat_start.to_u64() + d + 1) * sector_size
+        let base_fat_idx = HEADER_DIFAT_ENTRIES + d * difat_per_sect
+        for i in 0..difat_per_sect {
+            let idx = base_fat_idx + i
+            let val = if idx < num_fat { fat_start + idx.to_u32() } else { FREESECT }
+            image.put_u32_le(off + i * 4, val)
+        }
+        let next = if d + 1 == num_difat { ENDOFCHAIN } else { difat_start + d.to_u32() + 1 }
+        image.put_u32_le(off + difat_per_sect * 4, next)
+    }
+
+    cf.inner.write_image(image)?
+    cf.inner.flush()?
+
+    cf.num_mini_sectors = mini_fat.len()
+    cf.fat = move fat
+    cf.mini_fat = move mini_fat
+    cf.mini_stream_sectors = move mini_stream_sectors
+    cf.num_sectors = total_sectors
+    cf.min_sectors = total_sectors
+    cf.dirty = false
+}
+
+priv fn stream_read_owned<F>(cf: CompoundFile<F>, entry_id: u64, start: u64, mut dst: [u8]) {
+    if cf.entries[entry_id].node is .Some(node) {
+        if node.kind is .Stream { data } {
+            if data is .Owned { buf } {
+                let _ = std.slice.copy_bytes(mut dst, buf.view_of()[start..start + dst.len()])
+            }
+        }
+    }
+}
+
+priv fn stream_read_disk<F: ReadAt>(
+    cf: CompoundFile<F>,
+    sectors: [u32],
+    is_mini: bool,
+    pos: u64,
+    mut dst: [u8],
+) fails { CfbError } {
+    read_chain_range(
+        cf.inner,
+        cf.version.sector_size(),
+        cf.mini_stream_sectors,
+        sectors,
+        is_mini,
+        pos,
+        mut dst,
+    )?
+}
+
+// --- Public CompoundFile API ---
+
+/// Open an existing compound file with lenient validation (matching real-world legacy writers).
+pub fn CompoundFile.open<F: ReadAt>(move inner: F) -> CompoundFile<F> fails { CfbError } {
+    open_inner(move inner, false)?
+}
+
+/// Open an existing compound file with strict MS-CFB header, allocation, and
+/// red-black directory tree validation.
+pub fn CompoundFile.open_strict<F: ReadAt>(move inner: F) -> CompoundFile<F> fails { CfbError } {
+    open_inner(move inner, true)?
+}
+
+/// Create a new empty MS-CFB v3 compound file and write its initial empty container.
+pub fn CompoundFile.create<F: WriteAll>(move inner: F) -> CompoundFile<F> fails { CfbError } {
+    CompoundFile.create_with_version(.V3, move inner)?
+}
+
+/// Create a new empty compound file with the given `Version` and write its initial container.
+pub fn CompoundFile.create_with_version<F: WriteAll>(
+    version: Version,
+    move inner: F,
+) -> CompoundFile<F> fails { CfbError } {
+    let root = Node {
+        name: ROOT_DIR_NAME.clone()
+        obj_type: OBJ_ROOT
+        clsid: Uuid.nil()
+        state_bits: 0
+        created: 0
+        modified: 0
+        kind: .Storage { children: [] }
+    }
+    let entries: Vec<EntrySlot> = []
+    entries.push(EntrySlot { node: .Some(move root), generation: 1 })
+    let cf = CompoundFile {
+        inner: move inner
+        version
+        entries: move entries
+        fat: []
+        mini_fat: []
+        mini_stream_sectors: []
+        num_sectors: 0
+        num_mini_sectors: 0
+        min_sectors: 0
+        next_generation: 2
+        dirty: true
+    }
+    write_serialized(mut cf)?
+    cf
+}
+
+/// Return the container format major version (`V3` or `V4`).
+pub fn CompoundFile.version<F>(cf: CompoundFile<F>) -> Version {
+    cf.version
+}
+
+/// Return metadata for the root storage entry.
+pub fn CompoundFile.root_entry<F>(cf: CompoundFile<F>) -> Entry {
+    match cf.entries[0].node {
+        .Some(node) => node_to_entry(node, "/")
+        .None => make_entry(ROOT_DIR_NAME.clone(), "/", OBJ_ROOT, 0, Uuid.nil(), 0, 0, 0)
+    }
+}
+
+/// Return metadata for the entry at `path`.
+pub fn CompoundFile.entry<F>(cf: CompoundFile<F>, path: str) -> Entry fails { CfbError } {
+    let (id, full) = lookup_with_path(cf.entries, path)?
+    let .Some(node) = cf.entries[id].node else { fail .NotFound }
+    node_to_entry(node, move full)
+}
+
+/// List direct children of the root storage in MS-CFB name order.
+pub fn CompoundFile.read_root_storage<F>(cf: CompoundFile<F>) -> Vec<Entry> {
+    children_entries(cf, 0, "/")
+}
+
+/// List direct children of the storage at `path` in MS-CFB name order.
+pub fn CompoundFile.read_storage<F>(cf: CompoundFile<F>, path: str) -> Vec<Entry> fails { CfbError } {
+    let (id, full) = lookup_with_path(cf.entries, path)?
+    let .Some(node) = cf.entries[id].node else { fail .NotFound }
+    if !(node.kind is .Storage { .. }) { fail .NotAStorage }
+    children_entries(cf, id, full)
+}
+
+/// Open an existing stream for reading.
+pub fn CompoundFile.open_stream<F>(cf: CompoundFile<F>, path: str) -> Stream<F> from { cf } fails { CfbError } {
+    let (id, _) = lookup_with_path(cf.entries, path)?
+    let .Some(node) = cf.entries[id].node else { fail .NotFound }
+    let .Stream { data } = node.kind else { fail .NotAStream }
+    match data {
+        .Owned { buf } => Stream {
+            file: cf
+            entry_id: id
+            stream_len: buf.len()
+            stream_pos: 0
+            sectors: []
+            is_mini: false
+            is_owned: true
+        }
+        .Disk { start_sector, len } => {
+            let (sectors, is_mini) = resolve_chain(cf, start_sector, len)?
+            Stream {
+                file: cf
+                entry_id: id
+                stream_len: len
+                stream_pos: 0
+                sectors: move sectors
+                is_mini
+                is_owned: false
+            }
+        }
+    }
+}
+
+/// Create a new empty storage at `path`.
+pub fn CompoundFile.create_storage<F>(mut cf: CompoundFile<F>, path: str) fails { CfbError } {
+    let parts = split_path(path)?
+    let (parent, leaf) = lookup_parent(cf.entries, parts)?
+    if find_child(cf.entries, parent, leaf) is .Some(_) { fail .AlreadyExists }
+    let node = Node {
+        name: leaf.to_owned()
+        obj_type: OBJ_STORAGE
+        clsid: Uuid.nil()
+        state_bits: 0
+        created: 0
+        modified: 0
+        kind: .Storage { children: [] }
+    }
+    let (id, _) = alloc_slot(mut cf, move node)?
+    add_child_id(mut cf.entries, parent, id)
+    cf.dirty = true
+}
+
+/// Set the CLSID of the root or a storage at `path`.
+pub fn CompoundFile.set_storage_clsid<F>(mut cf: CompoundFile<F>, path: str, clsid: Uuid) fails { CfbError } {
+    let (id, _) = lookup_with_path(cf.entries, path)?
+    let .Some(existing) = cf.entries[id].node else { fail .NotFound }
+    if existing.obj_type != OBJ_ROOT && existing.obj_type != OBJ_STORAGE { fail .NotAStorage }
+    let old = std.mem.replace(mut cf.entries[id], EntrySlot { node: .None, generation: 0 })
+    let EntrySlot { node, generation } = move old
+    match move node {
+        .Some(n) => {
+            let updated = Node { clsid, ..n }
+            cf.entries[id] = EntrySlot { node: .Some(move updated), generation }
+        }
+        .None => {}
+    }
+    cf.dirty = true
+}
+
+/// Create or truncate a stream at `path`, returning a `WriteStream` handle.
+pub fn CompoundFile.create_stream<F>(mut cf: CompoundFile<F>, path: str) -> WriteStream fails { CfbError } {
+    create_stream_inner(mut cf, path, true, [])?
+}
+
+/// Create a new stream at `path`, failing with `CfbError.AlreadyExists` if an entry exists there.
+pub fn CompoundFile.create_new_stream<F>(mut cf: CompoundFile<F>, path: str) -> WriteStream fails { CfbError } {
+    create_stream_inner(mut cf, path, false, [])?
+}
+
+/// Create or replace a stream at `path` with the exact contents of `data`.
+pub fn CompoundFile.write_stream<F>(mut cf: CompoundFile<F>, path: str, data: [u8]) fails { CfbError } {
+    let _ = create_stream_inner(mut cf, path, true, data)?
+}
+
+/// Create a new stream at `path` with the exact contents of `data`,
+/// failing with `CfbError.AlreadyExists` if an entry already exists there.
+pub fn CompoundFile.write_new_stream<F>(mut cf: CompoundFile<F>, path: str, data: [u8]) fails { CfbError } {
+    let _ = create_stream_inner(mut cf, path, false, data)?
+}
+
+/// Remove an existing stream at `path`.
+pub fn CompoundFile.remove_stream<F>(mut cf: CompoundFile<F>, path: str) fails { CfbError } {
+    let parts = split_path(path)?
+    let (parent, leaf) = lookup_parent(cf.entries, parts)?
+    let .Some(id) = find_child(cf.entries, parent, leaf) else { fail .NotFound }
+    let .Some(node) = cf.entries[id].node else { fail .NotFound }
+    if node.obj_type != OBJ_STREAM { fail .NotAStream }
+    remove_child_id(mut cf.entries, parent, id)
+    cf.entries[id] = EntrySlot { node: .None, generation: 0 }
+    cf.dirty = true
+}
+
+/// Flush any pending changes to the underlying storage.
+///
+/// Surviving disk-backed streams are materialized before rewriting from offset 0.
+/// Newly created files have no disk-backed streams, so `ReadAt` is never called on them.
+pub fn CompoundFile.flush<F: ReadAt + WriteAll>(mut cf: CompoundFile<F>) fails { CfbError } {
+    if !cf.dirty {
+        cf.inner.flush()?
+        return
+    }
+    let disk_ids: Vec<u64> = []
+    let disk_starts: Vec<u32> = []
+    let disk_lens: Vec<u64> = []
+    for id in 0..cf.entries.len() {
+        if cf.entries[id].node is .Some(node) {
+            if node.kind is .Stream { data } {
+                if data is .Disk { start_sector, len } {
+                    disk_ids.push(id)
+                    disk_starts.push(start_sector)
+                    disk_lens.push(len)
+                }
+            }
+        }
+    }
+    for i in 0..disk_ids.len() {
+        let id = disk_ids[i]
+        let start_sector = disk_starts[i]
+        let len = disk_lens[i]
+        let (sectors, is_mini) = resolve_chain(cf, start_sector, len)?
+        let buf = Vec.zeroed_u8(len)
+        read_chain_range(
+            cf.inner,
+            cf.version.sector_size(),
+            cf.mini_stream_sectors,
+            sectors,
+            is_mini,
+            0,
+            mut buf.view_of_mut(),
+        )?
+        let old = std.mem.replace(mut cf.entries[id], EntrySlot { node: .None, generation: 0 })
+        let EntrySlot { node, generation } = move old
+        match move node {
+            .Some(n) => {
+                let Node { name, obj_type, clsid, state_bits, created, modified, .. } = move n
+                let updated = Node { name, obj_type, clsid, state_bits, created, modified, kind: .Stream { data: .Owned { buf: move buf } } }
+                cf.entries[id] = EntrySlot { node: .Some(move updated), generation }
+            }
+            .None => {}
+        }
+    }
+    write_serialized(mut cf)?
+}
+
+/// Borrow the underlying storage backend.
+pub fn CompoundFile.inner<F>(cf: CompoundFile<F>) -> view F from { cf } {
+    cf.inner
+}
+
+/// Consume the compound file and return the underlying storage backend.
+pub fn CompoundFile.into_inner<F>(move cf: CompoundFile<F>) -> F {
+    cf.inner
+}
+
+// --- Public Stream API ---
+
+/// Total byte length of the stream.
+pub fn Stream.len<F>(s: Stream<F>) -> u64 {
+    s.stream_len
+}
+
+/// Whether the stream has zero bytes.
+pub fn Stream.is_empty<F>(s: Stream<F>) -> bool {
+    s.stream_len == 0
+}
+
+/// Current byte cursor position within the stream.
+pub fn Stream.pos<F>(s: Stream<F>) -> u64 {
+    s.stream_pos
+}
+
+/// Move the stream cursor to `style`, returning the new offset from the start of the stream.
+pub fn Stream.seek<F>(mut s: Stream<F>, style: SeekFrom) -> u64 fails { CfbError } {
+    let target = match style {
+        .Start(n) => {
+            if n > s.stream_len { fail .SeekOutOfBounds }
+            n
+        }
+        .End(n) => apply_seek_offset(s.stream_len, n, s.stream_len)?
+        .Current(n) => apply_seek_offset(s.stream_pos, n, s.stream_len)?
+    }
+    s.stream_pos = target
+    target
+}
+
+/// Read up to `dst.len()` bytes into `dst`, returning the number of bytes read (`0` at EOF).
+pub fn Stream.read<F: ReadAt>(mut s: Stream<F>, mut dst: [u8]) -> u64 fails { CfbError } {
+    if s.stream_pos >= s.stream_len || dst.len() == 0 {
+        return 0
+    }
+    let rem = s.stream_len - s.stream_pos
+    let avail = if rem < dst.len() { rem } else { dst.len() }
+    if s.is_owned {
+        stream_read_owned(s.file, s.entry_id, s.stream_pos, mut dst[0..avail])
+    } else {
+        stream_read_disk(s.file, s.sectors, s.is_mini, s.stream_pos, mut dst[0..avail])?
+    }
+    s.stream_pos += avail
+    avail
+}
+
+/// Fill `dst` completely from the stream, failing with `CfbError.Truncated` if EOF is reached early.
+pub fn Stream.read_exact<F: ReadAt>(mut s: Stream<F>, mut dst: [u8]) fails { CfbError } {
+    let total = dst.len()
+    let rem = s.stream_len - s.stream_pos
+    if total > rem { fail .Truncated }
+    let done: u64 = 0
+    while done < total {
+        let n = s.read(mut dst[done..total])?
+        if n == 0 { fail .Truncated }
+        done += n
+    }
+}
+
+/// Append all remaining bytes of the stream to `out`, returning the number of bytes appended.
+/// On failure, `out` is restored to its original length.
+pub fn Stream.read_to_end<F: ReadAt>(mut s: Stream<F>, mut out: Vec<u8>) -> u64 fails { CfbError } {
+    let rem = s.stream_len - s.stream_pos
+    if rem == 0 { return 0 }
+    let old_len = out.len()
+    let new_len = checked_add_u64(old_len, rem)?
+    out.resize_u8(new_len, 0)
+    try {
+        s.read_exact(mut out.slice_mut(old_len, new_len))?
+    } catch {
+        e => {
+            out.truncate(old_len)
+            fail e
+        }
+    }
+    rem
+}
+
+// --- Public WriteStream API ---
+
+/// Append `data` to the stream on its owning `CompoundFile`, returning `data.len()`.
+pub fn WriteStream.write<F>(ws: WriteStream, mut cf: CompoundFile<F>, data: [u8]) -> u64 fails { CfbError } {
+    append_to_write_stream(mut cf, ws, data)?
+}
+
+/// Append all bytes of `data` to the stream on its owning `CompoundFile`.
+pub fn WriteStream.write_all<F>(ws: WriteStream, mut cf: CompoundFile<F>, data: [u8]) fails { CfbError } {
+    let _ = append_to_write_stream(mut cf, ws, data)?
+}
+
+/// No-op stream flush (mirrors Rust `WriteStream::flush`; call `CompoundFile.flush` to commit).
+pub fn WriteStream.flush(_ws: WriteStream) {}

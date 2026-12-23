@@ -1,0 +1,127 @@
+namespace ms_cfb
+
+/// Positional random-access read backend for a `CompoundFile`.
+///
+/// Operations take `Self` by shared read borrow (matching `pread` / `std.sys.Fs.read_at`)
+/// so a `Stream` can borrow the enclosing `CompoundFile` without requiring mutable aliasing.
+pub trait ReadAt {
+    /// Total length of the backing storage in bytes.
+    fn byte_len(s: Self) -> u64 fails { CfbError }
+
+    /// Fill `dst` completely starting at byte `offset`, failing with `CfbError.Truncated`
+    /// if fewer than `dst.len()` bytes remain or `CfbError.Overflow` if `offset + dst.len()` wraps.
+    fn read_exact_at(s: Self, offset: u64, mut dst: [u8]) fails { CfbError }
+}
+
+/// Whole-image write backend for creating or flushing a `CompoundFile`.
+pub trait WriteAll {
+    /// Write the full serialized container image starting at byte offset `0`.
+    /// Existing bytes at `0..data.len()` are overwritten; the backend grows if needed.
+    fn write_image(mut s: Self, data: [u8]) fails { CfbError }
+
+    /// Flush any buffered writes to the underlying sink.
+    fn flush(mut s: Self) fails { CfbError }
+}
+
+/// Owned, growable in-memory byte buffer implementing both `ReadAt` and `WriteAll`.
+@derive(Eq)
+pub struct Buffer {
+    priv data: Vec<u8>
+}
+
+/// Create an empty `Buffer`.
+pub fn Buffer.new() -> Buffer {
+    Buffer { data: [] }
+}
+
+/// Wrap an existing `Vec<u8>` as a `Buffer`.
+pub fn Buffer.from_vec(move data: Vec<u8>) -> Buffer {
+    Buffer { data }
+}
+
+/// Borrow the buffer's current bytes.
+pub fn Buffer.as_bytes(b: Buffer) -> [u8] from { b } {
+    b.data.view_of()
+}
+
+/// Return the buffer's length in bytes.
+pub fn Buffer.len(b: Buffer) -> u64 {
+    b.data.len()
+}
+
+/// Whether the buffer contains zero bytes.
+pub fn Buffer.is_empty(b: Buffer) -> bool {
+    b.data.len() == 0
+}
+
+/// Consume the `Buffer` and return its underlying `Vec<u8>`.
+pub fn Buffer.into_vec(move b: Buffer) -> Vec<u8> {
+    b.data
+}
+
+impl ReadAt for Buffer {
+    fn byte_len(b: Buffer) -> u64 fails { CfbError } {
+        b.data.len()
+    }
+
+    fn read_exact_at(b: Buffer, offset: u64, mut dst: [u8]) fails { CfbError } {
+        let end = checked_add_u64(offset, dst.len())?
+        if end > b.data.len() { fail .Truncated }
+        if dst.len() > 0 {
+            let _ = std.slice.copy_bytes(mut dst, b.data.view_of()[offset..end])
+        }
+    }
+}
+
+impl WriteAll for Buffer {
+    fn write_image(mut b: Buffer, data: [u8]) fails { CfbError } {
+        if data.len() > b.data.len() {
+            b.data.resize_u8(data.len(), 0)
+        }
+        if data.len() > 0 {
+            b.data.copy_from_slice(0, data, 0, data.len())
+        }
+    }
+
+    fn flush(mut _b: Buffer) fails { CfbError } {}
+}
+
+/// Borrowed read-only byte slice implementing `ReadAt`.
+@derive(Copy)
+pub struct Slice {
+    priv data: [u8]
+}
+
+/// Wrap a borrowed byte slice for read-only access by `CompoundFile`.
+pub fn Slice.new(data: [u8]) -> Slice from { data } {
+    Slice { data }
+}
+
+/// Return the underlying borrowed byte slice.
+pub fn Slice.as_bytes(s: Slice) -> [u8] from { s } {
+    s.data
+}
+
+/// Return the slice length in bytes.
+pub fn Slice.len(s: Slice) -> u64 {
+    s.data.len()
+}
+
+/// Whether the slice is empty.
+pub fn Slice.is_empty(s: Slice) -> bool {
+    s.data.len() == 0
+}
+
+impl ReadAt for Slice {
+    fn byte_len(s: Slice) -> u64 fails { CfbError } {
+        s.data.len()
+    }
+
+    fn read_exact_at(s: Slice, offset: u64, mut dst: [u8]) fails { CfbError } {
+        let end = checked_add_u64(offset, dst.len())?
+        if end > s.data.len() { fail .Truncated }
+        if dst.len() > 0 {
+            let _ = std.slice.copy_bytes(mut dst, s.data[offset..end])
+        }
+    }
+}

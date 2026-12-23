@@ -1,0 +1,179 @@
+namespace ms_cfb
+
+/// MS-CFB §2.6.4 simple 1-to-1 uppercase conversion on BMP UTF-16 code units.
+priv fn cfb_upper_u16(u: u16) -> u16 {
+    if u >= 'a' && u <= 'z' {
+        return u - 32
+    }
+    if u < 0x80 {
+        return u
+    }
+    if u >= 0xD800 && u <= 0xDFFF {
+        return u
+    }
+    let .Some(ch) = std.text.Char.check(u.to_u32()) else { return u }
+    let up = std.text.upper_char(ch)
+    let code: u32 = up
+    if code <= 0xFFFF { code.to_u16() } else { u }
+}
+
+/// Count UTF-16 code units required to encode UTF-8 string `s`.
+priv fn utf16_len(s: str) -> u64 {
+    let count: u64 = 0
+    for cp in s.chars() {
+        let code: u32 = cp
+        count += if code <= 0xFFFF { 1 } else { 2 }
+    }
+    count
+}
+
+priv struct Utf16Cursor {
+    chars: std.text.Chars
+    pending: u16
+}
+
+priv fn utf16_cursor(s: str) -> Utf16Cursor from { s } {
+    Utf16Cursor { chars: std.text.chars(s), pending: 0 }
+}
+
+priv fn next_utf16(mut c: Utf16Cursor) -> Option<u16> {
+    if c.pending != 0 {
+        let lo = c.pending
+        c.pending = 0
+        return .Some(lo)
+    }
+    let .Some(ch) = c.chars.next() else { return .None }
+    let code: u32 = ch
+    if code <= 0xFFFF {
+        .Some(code.to_u16())
+    } else {
+        let adj = code - 0x1_0000
+        let hi = (0xD800 + (adj >> 10)).to_u16()
+        c.pending = (0xDC00 + (adj & 0x3FF)).to_u16()
+        .Some(hi)
+    }
+}
+
+/// MS-CFB §2.6.4 directory entry ordering: shorter UTF-16 length first, then
+/// lexicographical by simple-uppercased UTF-16 code unit.
+pub fn cmp_name(a: str, b: str) -> Ordering {
+    let alen = utf16_len(a)
+    let blen = utf16_len(b)
+    if alen < blen { return .Less }
+    if alen > blen { return .Greater }
+    let ca = utf16_cursor(a)
+    let cb = utf16_cursor(b)
+    while true {
+        match (next_utf16(mut ca), next_utf16(mut cb)) {
+            (.Some(ua), .Some(ub)) => {
+                let fa = cfb_upper_u16(ua)
+                let fb = cfb_upper_u16(ub)
+                if fa < fb { return .Less }
+                if fa > fb { return .Greater }
+            }
+            (.None, .Some(_)) => return .Less
+            (.Some(_), .None) => return .Greater
+            (.None, .None) => return .Equal
+        }
+    }
+    .Equal
+}
+
+priv fn validate_entry_name(name: str) fails { CfbError } {
+    let len = utf16_len(name)
+    if len == 0 || len > MAX_DIR_NAME_UNITS {
+        fail .InvalidName
+    }
+    let raw: [u8] = name
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == '/' || b == '\\' || b == ':' || b == '!' || b == '\0' {
+            fail .InvalidName
+        }
+    }
+}
+
+priv fn split_path(path: str) -> Vec<view str> from { path } fails { CfbError } {
+    let raw: [u8] = path
+    let n = raw.len()
+    let parts: Vec<view str> = []
+    let start: u64 = 0
+    for i in 0..=n {
+        if i == n || raw[i] == '/' {
+            if i > start {
+                let part: view str = path[start..i]
+                if part == ".." {
+                    fail .InvalidPath
+                }
+                if part != "." {
+                    validate_entry_name(part)?
+                    parts.push(part)
+                }
+            }
+            start = i + 1
+        }
+    }
+    parts
+}
+
+priv fn join_entry_path(parent: str, name: str) -> str {
+    let s = parent.clone()
+    if !s.ends_with("/") {
+        s.push("/")
+    }
+    s.push(name)
+    s
+}
+
+priv fn decode_dir_name(raw: [u8]) -> str fails { CfbError } {
+    let byte_len = rd_u16(raw, 64)?.to_u64()
+    if byte_len < 4 || byte_len > 64 || (byte_len & 1) != 0 {
+        fail .InvalidDirectoryEntry
+    }
+    let text_bytes = byte_len - 2
+    let off: u64 = 0
+    while off < text_bytes {
+        if rd_u16(raw, off)? == 0 {
+            fail .InvalidDirectoryEntry
+        }
+        off += 2
+    }
+    if rd_u16(raw, text_bytes)? != 0 {
+        fail .InvalidDirectoryEntry
+    }
+    try { port_bytes.decode_utf16_le(raw[0..text_bytes])? } catch { e => fail map_bytes_err(e) }
+}
+
+priv fn rb_max_depth(n: u64) -> u64 {
+    if n <= 1 {
+        0
+    } else {
+        let half = n / 2
+        let left_d = rb_max_depth(half)
+        let right_d = rb_max_depth(n - 1 - half)
+        1 + if left_d > right_d { left_d } else { right_d }
+    }
+}
+
+priv fn build_rbtree(
+    sorted: [u64],
+    depth: u64,
+    max_depth: u64,
+    mut left: [u32],
+    mut right: [u32],
+    mut color: [u8],
+) -> u32 {
+    if sorted.len() == 0 {
+        return NOSTREAM
+    }
+    let mid = sorted.len() / 2
+    let id = sorted[mid]
+    left[id] = build_rbtree(sorted[0..mid], depth + 1, max_depth, mut left, mut right, mut color)
+    right[id] = build_rbtree(sorted[mid + 1..sorted.len()], depth + 1, max_depth, mut left, mut right, mut color)
+    color[id] = if max_depth > 0 && depth == max_depth {
+        COLOR_RED
+    } else {
+        COLOR_BLACK
+    }
+    id.to_u32()
+}

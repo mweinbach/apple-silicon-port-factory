@@ -1,0 +1,900 @@
+namespace ms_cfb
+
+priv fn assert_err<T>(res: Result<T, CfbError>, expected: CfbError) needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+priv fn assert_any_err<T>(res: Result<T, CfbError>) needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => assert false
+        .Err(_) => assert true
+    }
+}
+
+priv fn assert_open_err(data: [u8], strict: bool, expected: CfbError) needs { std.test.Asserts } {
+    try {
+        if strict {
+            let _ = CompoundFile.open_strict(Slice.new(data))?
+        } else {
+            let _ = CompoundFile.open(Slice.new(data))?
+        }
+        assert false
+    } catch {
+        e => assert e == expected
+    }
+}
+
+priv fn assert_parse_uuid_err(res: Result<Uuid, ParseUuidError>) needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => assert false
+        .Err(_) => assert true
+    }
+}
+
+priv fn assert_bytes_eq(a: [u8], b: [u8]) needs { std.test.Asserts } {
+    assert a.len() == b.len()
+    assert std.bytes.eq(a, b)
+}
+
+priv fn make_sample_cfb(version: Version) -> Vec<u8> fails { CfbError } {
+    let cf = CompoundFile.create_with_version(version, Buffer.new())?
+    cf.write_new_stream("Small", b"mini payload")?
+    let big = Vec.filled(4096, 0x5Au8)
+    cf.write_new_stream("Regular", big)?
+    cf.flush()?
+    cf.into_inner().into_vec()
+}
+
+/// Write-only test backend whose `ReadAt` impl fails with `Io` if ever invoked.
+priv struct WriteOnlyBuffer {
+    data: Vec<u8>
+}
+
+impl ReadAt for WriteOnlyBuffer {
+    fn byte_len(_b: WriteOnlyBuffer) -> u64 fails { CfbError } {
+        fail .Io { code: 9 }
+    }
+
+    fn read_exact_at(_b: WriteOnlyBuffer, _offset: u64, mut _dst: [u8]) fails { CfbError } {
+        fail .Io { code: 9 }
+    }
+}
+
+impl WriteAll for WriteOnlyBuffer {
+    fn write_image(mut b: WriteOnlyBuffer, data: [u8]) fails { CfbError } {
+        if data.len() > b.data.len() {
+            b.data.resize_u8(data.len(), 0)
+        }
+        if data.len() > 0 {
+            b.data.copy_from_slice(0, data, 0, data.len())
+        }
+    }
+
+    fn flush(mut _b: WriteOnlyBuffer) fails { CfbError } {}
+}
+
+// --- 1. Ported from Rust test: uuid_parse_and_roundtrip ---
+
+test "uuid parse roundtrip and port_bytes guid bridge" {
+    let u = Uuid.parse("000c108400000000c000000000000046")?
+    let expected: [u8; 16] = [
+        0x84, 0x10, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+    ]
+    assert_bytes_eq(u.to_bytes_le(), expected)
+    assert Uuid.from_bytes_le(expected) == u
+
+    let h = Uuid.parse("{000C1084-0000-0000-C000-000000000046}")?
+    assert h == u
+    assert u.to_string() == "000c1084-0000-0000-c000-000000000046"
+
+    let g = u.to_guid()
+    assert g == port_bytes.Guid.from_le_bytes(expected)
+    assert Uuid.from_guid(g) == u
+    assert Uuid.nil() == Uuid.from_guid(port_bytes.Guid.nil())
+    assert std.text.show(ParseUuidError {}) == "invalid UUID string"
+    assert std.text.show(u) == "000c1084-0000-0000-c000-000000000046"
+
+    assert_parse_uuid_err(try Uuid.parse("not-a-uuid"))
+    assert_parse_uuid_err(try Uuid.parse("000c1084-00000000-c000-000000000046"))
+    assert_parse_uuid_err(try Uuid.parse("{000c1084-0000-0000-c000-000000000046"))
+    assert_parse_uuid_err(try Uuid.parse("000c1084-0000-0000-c000-000000000046}"))
+}
+
+// --- 2. Ported from Rust test: filetime_roundtrips_with_unix_epoch_conversion ---
+
+test "filetime roundtrips with unix epoch conversion" {
+    let cases: [u64; 7] = [
+        0,
+        5,
+        FILETIME_UNIX_EPOCH_TICKS - 1,
+        FILETIME_UNIX_EPOCH_TICKS,
+        FILETIME_UNIX_EPOCH_TICKS + 1,
+        133_500_000_001_234_567,
+        std.u64.MAX,
+    ]
+    for i in 0..cases.len() {
+        let ticks = cases[i]
+        let ut = filetime_to_unix(ticks)
+        assert ut.nanos < 1_000_000_000
+        let .Some(back) = unix_to_filetime(ut) else { assert false; return }
+        assert back == ticks
+    }
+    let epoch = filetime_to_unix(FILETIME_UNIX_EPOCH_TICKS)
+    assert epoch.secs == 0 && epoch.nanos == 0
+    let before = filetime_to_unix(FILETIME_UNIX_EPOCH_TICKS - 1)
+    assert before.secs == -1 && before.nanos == 999_999_900
+    assert unix_to_filetime(UnixTime { secs: 0, nanos: 1_000_000_000 }).is_none()
+    assert unix_to_filetime(UnixTime { secs: -UNIX_EPOCH_FILETIME_SECS - 1, nanos: 0 }).is_none()
+    assert unix_to_filetime(UnixTime { secs: std.i64.MAX, nanos: 0 }).is_none()
+}
+
+// --- 3. Ported from Rust test: rbtree_invariants_hold_for_zero_through_128_siblings ---
+
+priv fn check_rbtree_node(
+    id: u32,
+    parent_red: bool,
+    left: [u32],
+    right: [u32],
+    color: [u8],
+    mut order: Vec<u64>,
+) -> u64 needs { std.test.Asserts } {
+    if id == NOSTREAM { return 0 }
+    let i = id.to_u64()
+    let is_red = color[i] == COLOR_RED
+    assert color[i] == COLOR_RED || color[i] == COLOR_BLACK
+    assert !(parent_red && is_red)
+    let lh = check_rbtree_node(left[i], is_red, left, right, color, mut order)
+    order.push(i)
+    let rh = check_rbtree_node(right[i], is_red, left, right, color, mut order)
+    assert lh == rh
+    lh + if is_red { 0 } else { 1 }
+}
+
+test "rbtree invariants hold for zero through 128 siblings" {
+    for n in 0u64..=128u64 {
+        let left: Vec<u32> = Vec.filled(n, NOSTREAM)
+        let right: Vec<u32> = Vec.filled(n, NOSTREAM)
+        let color: Vec<u8> = Vec.filled(n, COLOR_RED)
+        let sorted: Vec<u64> = []
+        for i in 0..n { sorted.push(i) }
+        let root = build_rbtree(
+            sorted,
+            0,
+            rb_max_depth(n),
+            mut left.view_of_mut(),
+            mut right.view_of_mut(),
+            mut color.view_of_mut(),
+        )
+        if n == 0 {
+            assert root == NOSTREAM
+            continue
+        }
+        assert color[root.to_u64()] == COLOR_BLACK
+        let order: Vec<u64> = []
+        let _ = check_rbtree_node(root, false, left, right, color, mut order)
+        assert order.len() == n
+        for i in 0..n {
+            assert order[i] == i
+        }
+    }
+}
+
+// --- 4. Ported from Rust test: roundtrip_v3_and_v4_streams_storages_rmw_and_shrink ---
+
+@overflow(wrap)
+priv fn pattern_byte(i: u32) -> u8 {
+    ((i * 73) ^ (i >> 3)).to_u8()
+}
+
+priv fn check_roundtrip_version(version: Version) needs { std.test.Asserts } fails { CfbError, ParseUuidError } {
+    let empty_cf = CompoundFile.create_with_version(version, Buffer.new())?
+    let empty = empty_cf.into_inner().into_vec()
+    let empty_open = CompoundFile.open_strict(Slice.new(empty))?
+    assert empty_open.version() == version
+    assert empty_open.read_root_storage().len() == 0
+
+    let ours = CompoundFile.create_with_version(version, Buffer.new())?
+    let clsid = Uuid.parse("000c1084-0000-0000-c000-000000000046")?
+    ours.set_storage_clsid("/", clsid)?
+    let _ = ours.create_new_stream("Empty")?
+    let ws_small = ours.create_new_stream("Small")?
+    ws_small.write_all(mut ours, b"mini ")?
+    ws_small.write_all(mut ours, b"payload")?
+    ws_small.flush()
+    ours.write_new_stream("caf\u{00e9}", b"u")?
+    ours.write_new_stream("\u{00df}", b"s")?
+    let big = Vec.with_capacity_u8(12_345)
+    for i in 0u32..12_345u32 {
+        big.push(pattern_byte(i))
+    }
+    ours.write_new_stream("\u{4840}Table", big)?
+    ours.create_storage("Sub")?
+    let sub_clsid = Uuid.parse("000c108200000000c000000000000046")?
+    ours.set_storage_clsid("Sub", sub_clsid)?
+    for i in 0u64..20u64 {
+        let name: str = if i < 10 { "Sub/item_0$i" } else { "Sub/item_$i" }
+        let body: str = "v$i"
+        ours.write_new_stream(name, body)?
+    }
+    ours.flush()?
+    let bytes = ours.into_inner().into_vec()
+    assert bytes.len() % version.sector_size() == 0
+    assert rd_u32(bytes, 48)? == 0
+
+    let reopened = CompoundFile.open_strict(Buffer.from_vec(move bytes))?
+    assert reopened.root_entry().is_root()
+    assert reopened.root_entry().is_storage()
+    assert !reopened.root_entry().is_stream()
+    assert reopened.root_entry().path() == "/"
+    assert_bytes_eq(reopened.root_entry().clsid().to_bytes_le(), clsid.to_bytes_le())
+    assert_bytes_eq(reopened.entry("Sub")?.clsid().to_bytes_le(), sub_clsid.to_bytes_le())
+    assert reopened.read_storage("Sub")?.len() == 20
+
+    let got: Vec<u8> = []
+    let s_big = reopened.open_stream("\u{4840}Table")?
+    assert s_big.len() == 12_345 && !s_big.is_empty()
+    let _ = s_big.read_to_end(mut got)?
+    assert_bytes_eq(got, big)
+
+    got.clear()
+    let s_small = reopened.open_stream("Small")?
+    let chunk: [u8; 5] = [0; 5]
+    loop {
+        let n = s_small.read(mut chunk)?
+        if n == 0 { break }
+        got.push_bytes(chunk[0..n])
+    }
+    assert_bytes_eq(got, b"mini payload")
+
+    got.clear()
+    let s_cafe = reopened.open_stream("CAF\u{00c9}")?
+    let _ = s_cafe.read_to_end(mut got)?
+    assert_bytes_eq(got, b"u")
+
+    got.clear()
+    let s_empty = reopened.open_stream("Empty")?
+    assert s_empty.len() == 0 && s_empty.is_empty()
+    let _ = s_empty.read_to_end(mut got)?
+    assert got.len() == 0
+
+    // Remove stream, overwrite existing stream, and add a new 4096-byte regular stream.
+    reopened.remove_stream("\u{4840}Table")?
+    reopened.write_stream("Small", b"replaced")?
+    let added_payload = Vec.filled(4096, 0x5Au8)
+    reopened.write_new_stream("Added", added_payload)?
+    reopened.flush()?
+    let bytes2 = reopened.into_inner().into_vec()
+    assert rd_u32(bytes2, 48)? == 0
+
+    let verified = CompoundFile.open_strict(Slice.new(bytes2))?
+    assert_err(try verified.open_stream("\u{4840}Table"), .NotFound)
+    got.clear()
+    let c_small = verified.open_stream("Small")?
+    let _ = c_small.read_to_end(mut got)?
+    assert_bytes_eq(got, b"replaced")
+
+    got.clear()
+    let c_added = verified.open_stream("Added")?
+    let _ = c_added.read_to_end(mut got)?
+    assert_bytes_eq(got, added_payload)
+
+    got.clear()
+    let c_sub = verified.open_stream("Sub/item_19")?
+    let _ = c_sub.read_to_end(mut got)?
+    assert_bytes_eq(got, b"v19")
+}
+
+test "roundtrip v3 and v4 streams storages rmw and shrink" {
+    check_roundtrip_version(.V3)?
+    check_roundtrip_version(.V4)?
+}
+
+// --- 5. Ported from Rust test: difat_chain_over_109_fat_sectors_roundtrips ---
+
+test "difat chain over 109 fat sectors roundtrips" {
+    // 110 FAT sectors in v3 hold 110 * 128 = 14080 sectors (~7.2 MiB), requiring >= 1 DIFAT sector.
+    let payload_len: u64 = 110 * 128 * 512
+    let payload = Vec.with_capacity_u8(payload_len)
+    payload.resize_u8(payload_len, 0x3C)
+    let ours = CompoundFile.create_with_version(.V3, Buffer.new())?
+    ours.write_new_stream("Huge", payload)?
+    ours.flush()?
+    let bytes = ours.into_inner().into_vec()
+    assert rd_u32(bytes, 44)? > 109
+    assert rd_u32(bytes, 72)? >= 1
+
+    let back = CompoundFile.open_strict(Slice.new(bytes))?
+    let got: Vec<u8> = []
+    let s = back.open_stream("Huge")?
+    let _ = s.read_to_end(mut got)?
+    assert_bytes_eq(got, payload)
+}
+
+// --- 6. Ported from Rust test: case_insensitive_names_and_strict_rejections ---
+
+test "case insensitive names strict rejections and write only backend" {
+    let cf = CompoundFile.create(Buffer.new())?
+    cf.write_new_stream("Alpha", b"1")?
+    assert_err(try cf.create_new_stream("ALPHA"), .AlreadyExists)
+    cf.write_stream("alpha", b"2")?
+    cf.flush()?
+    let bytes = cf.into_inner().into_vec()
+
+    let reopened = CompoundFile.open_strict(Slice.new(bytes))?
+    assert reopened.entry("AlPhA")?.name() == "Alpha"
+    let s = reopened.open_stream("ALPHA")?
+    assert s.len() == 1
+    let one: [u8; 1] = [0; 1]
+    s.read_exact(mut one)?
+    assert_bytes_eq(one, b"2")
+
+    // Corrupt reserved byte -> open_strict rejects, lenient open accepts.
+    let bad_hdr = bytes.clone()
+    bad_hdr[10] = 1
+    assert_open_err(bad_hdr, true, .NonZeroReserved)
+    let _ = CompoundFile.open(Slice.new(bad_hdr))?
+
+    // Corrupt FAT to form a cycle on directory sector 0 -> both open and open_strict reject.
+    let fat_sect = rd_u32(bytes, 76)?.to_u64()
+    let bad_fat = bytes.clone()
+    wr_u32(mut bad_fat.view_of_mut(), (fat_sect + 1) * 512, 0)?
+    assert_open_err(bad_fat, false, .CyclicChain)
+    assert_open_err(bad_fat, true, .CyclicOrOverlappingChain)
+
+    // Write-only backend must succeed without ever invoking ReadAt.
+    let wo = WriteOnlyBuffer { data: [] }
+    let wcf = CompoundFile.create(move wo)?
+    wcf.write_stream("Only", b"write-only")?
+    wcf.flush()?
+    let written = wcf.into_inner()
+    let r = CompoundFile.open_strict(Slice.new(written.data))?
+    let out: Vec<u8> = []
+    let rs = r.open_stream("Only")?
+    let _ = rs.read_to_end(mut out)?
+    assert_bytes_eq(out, b"write-only")
+}
+
+// --- Extra edge-case and error-path tests ---
+
+test "mini stream cutoff boundary 4095 4096 4097 and multi mini sector reads" {
+    for version in [Version.V3, Version.V4] {
+        let cf = CompoundFile.create_with_version(version, Buffer.new())?
+        let b4095 = Vec.with_capacity_u8(4095)
+        for i in 0u32..4095u32 { b4095.push((i % 251).to_u8()) }
+        let b4096 = Vec.with_capacity_u8(4096)
+        for i in 0u32..4096u32 { b4096.push(((i + 7) % 251).to_u8()) }
+        let b4097 = Vec.with_capacity_u8(4097)
+        for i in 0u32..4097u32 { b4097.push(((i + 19) % 251).to_u8()) }
+
+        cf.write_new_stream("M4095", b4095)?
+        cf.write_new_stream("R4096", b4096)?
+        cf.write_new_stream("R4097", b4097)?
+        cf.flush()?
+        let bytes = cf.into_inner().into_vec()
+
+        // Mini-stream must be present (64 mini-sectors = 4096 bytes for M4095), so num_minifat >= 1.
+        assert rd_u32(bytes, 64)? >= 1
+
+        let open = CompoundFile.open_strict(Slice.new(bytes))?
+        assert open.root_entry().len() == 0
+
+        // Unaligned 37-byte chunk reads crossing 64-byte mini-sector and sector boundaries.
+        let s1 = open.open_stream("M4095")?
+        let got: Vec<u8> = []
+        let buf: [u8; 37] = [0; 37]
+        loop {
+            let n = s1.read(mut buf)?
+            if n == 0 { break }
+            got.push_bytes(buf[0..n])
+        }
+        assert_bytes_eq(got, b4095)
+
+        got.clear()
+        let s2 = open.open_stream("R4096")?
+        let _ = s2.read_to_end(mut got)?
+        assert_bytes_eq(got, b4096)
+
+        got.clear()
+        let s3 = open.open_stream("R4097")?
+        let _ = s3.read_to_end(mut got)?
+        assert_bytes_eq(got, b4097)
+    }
+}
+
+test "stream seeking and overflow guards on owned and disk streams" {
+    let cf = CompoundFile.create(Buffer.new())?
+    cf.write_new_stream("Data", b"0123456789")?
+    // Read from in-memory owned stream before flush.
+    let s_mem = cf.open_stream("Data")?
+    assert s_mem.seek(.Start(4))? == 4
+    let two: [u8; 2] = [0; 2]
+    s_mem.read_exact(mut two)?
+    assert_bytes_eq(two, b"45")
+    assert s_mem.seek(.Current(-3))? == 3
+    s_mem.read_exact(mut two)?
+    assert_bytes_eq(two, b"34")
+    assert s_mem.seek(.End(-2))? == 8
+    s_mem.read_exact(mut two)?
+    assert_bytes_eq(two, b"89")
+    assert s_mem.pos() == 10
+    assert s_mem.read(mut two)? == 0
+    assert_err(try s_mem.read_exact(mut two), .Truncated)
+    assert_err(try s_mem.seek(.Start(11)), .SeekOutOfBounds)
+    assert_err(try s_mem.seek(.End(1)), .SeekOutOfBounds)
+    assert_err(try s_mem.seek(.End(-11)), .SeekOutOfBounds)
+    assert_err(try s_mem.seek(.End(std.i64.MIN)), .SeekOutOfBounds)
+    assert_err(try s_mem.seek(.Current(std.i64.MAX)), .SeekOutOfBounds)
+    assert_err(try s_mem.seek(.Current(-11)), .SeekOutOfBounds)
+    assert s_mem.seek(.Start(10))? == 10
+
+    // Now flush and exercise seek on a disk-backed stream (also test 0-byte read).
+    cf.flush()?
+    let bytes = cf.into_inner().into_vec()
+    let open = CompoundFile.open_strict(Slice.new(bytes))?
+    let s_disk = open.open_stream("Data")?
+    let zero: [u8; 0] = []
+    assert s_disk.read(mut zero)? == 0
+    assert s_disk.seek(.End(-4))? == 6
+    let tail: Vec<u8> = []
+    let n = s_disk.read_to_end(mut tail)?
+    assert n == 4
+    assert_bytes_eq(tail, b"6789")
+}
+
+test "multi sector difat chain in v3 (two difat sectors)" {
+    // 109 header FAT slots + 127 in DIFAT sector 1 = 236 FAT sectors.
+    // 236 * 128 = 30208 sectors (~15.46 MiB). Use 237 * 128 * 512 bytes to force >= 2 DIFAT sectors.
+    let payload_len: u64 = 237 * 128 * 512
+    let payload = Vec.zeroed_u8(payload_len)
+    payload[0] = 0xAA
+    payload[payload_len / 2] = 0x55
+    payload[payload_len - 1] = 0xEE
+
+    let cf = CompoundFile.create_with_version(.V3, Buffer.new())?
+    cf.write_new_stream("TwoDifat", payload)?
+    cf.flush()?
+    let bytes = cf.into_inner().into_vec()
+    assert rd_u32(bytes, 44)? > 236
+    assert rd_u32(bytes, 72)? >= 2
+
+    let open = CompoundFile.open_strict(Slice.new(bytes))?
+    let s = open.open_stream("TwoDifat")?
+    let one: [u8; 1] = [0; 1]
+    s.read_exact(mut one)?
+    assert one[0] == 0xAA
+    assert s.seek(.Start(payload_len / 2))? == payload_len / 2
+    s.read_exact(mut one)?
+    assert one[0] == 0x55
+    assert s.seek(.End(-1))? == payload_len - 1
+    s.read_exact(mut one)?
+    assert one[0] == 0xEE
+}
+
+test "header corruption and truncation checks" {
+    assert_open_err([], false, .Truncated)
+    let short_hdr = Vec.zeroed_u8(511)
+    assert_open_err(short_hdr, false, .Truncated)
+
+    let v3 = make_sample_cfb(.V3)?
+    let v4 = make_sample_cfb(.V4)?
+
+    // Bad signature
+    let bad_sig = v3.clone()
+    bad_sig[0] = 0x00
+    assert_open_err(bad_sig, false, .InvalidSignature)
+
+    // Bad byte order
+    let bad_bo = v3.clone()
+    wr_u16(mut bad_bo.view_of_mut(), 28, 0xFEFF)?
+    assert_open_err(bad_bo, false, .InvalidByteOrder)
+
+    // Bad version / mismatched sector shift
+    let bad_ver = v3.clone()
+    wr_u16(mut bad_ver.view_of_mut(), 26, 5)?
+    assert_open_err(bad_ver, false, .UnsupportedVersion)
+
+    let bad_shift = v3.clone()
+    wr_u16(mut bad_shift.view_of_mut(), 30, 12)?
+    assert_open_err(bad_shift, false, .UnsupportedVersion)
+
+    // Bad mini-sector shift
+    let bad_mshift = v3.clone()
+    wr_u16(mut bad_mshift.view_of_mut(), 32, 7)?
+    assert_open_err(bad_mshift, false, .UnsupportedMiniSectorShift)
+
+    // Bad mini-stream cutoff
+    let bad_cutoff = v3.clone()
+    wr_u32(mut bad_cutoff.view_of_mut(), 56, 2048)?
+    assert_open_err(bad_cutoff, false, .UnsupportedMiniStreamCutoff)
+
+    // V4 shorter than 4096-byte header sector
+    assert_open_err(v4.view_of()[0..1024], false, .Truncated)
+
+    // Unaligned trailing byte: strict rejects, lenient accepts
+    let unaligned = v3.clone()
+    unaligned.push(0x00)
+    assert_open_err(unaligned, true, .UnalignedFileLength)
+    let _ = CompoundFile.open(Slice.new(unaligned))?
+
+    // V4 non-zero header padding: strict rejects, lenient accepts
+    let bad_v4_pad = v4.clone()
+    bad_v4_pad[600] = 0x42
+    assert_open_err(bad_v4_pad, true, .NonZeroReserved)
+    let _ = CompoundFile.open(Slice.new(bad_v4_pad))?
+
+    // Header-only file (no sectors)
+    assert_open_err(v3.view_of()[0..512], false, .NoSectors)
+
+    // V3 with non-zero num_dir_sectors
+    let bad_v3_dir = v3.clone()
+    wr_u32(mut bad_v3_dir.view_of_mut(), 40, 1)?
+    assert_open_err(bad_v3_dir, false, .InvalidSectorCount)
+
+    // V4 with zero num_dir_sectors: strict rejects, lenient accepts
+    let bad_v4_dir = v4.clone()
+    wr_u32(mut bad_v4_dir.view_of_mut(), 40, 0)?
+    assert_open_err(bad_v4_dir, true, .InvalidSectorCount)
+    let _ = CompoundFile.open(Slice.new(bad_v4_dir))?
+
+    // Zero or huge FAT count
+    let zero_fat = v3.clone()
+    wr_u32(mut zero_fat.view_of_mut(), 44, 0)?
+    assert_open_err(zero_fat, false, .InvalidSectorCount)
+
+    let huge_fat = v3.clone()
+    wr_u32(mut huge_fat.view_of_mut(), 44, 9999)?
+    assert_open_err(huge_fat, false, .InvalidSectorCount)
+
+    // Non-FREE trailing DIFAT slot in header: strict rejects
+    let bad_difat_tail = v3.clone()
+    wr_u32(mut bad_difat_tail.view_of_mut(), 76 + 4, 0)?
+    assert_open_err(bad_difat_tail, true, .InvalidDifat)
+
+    // Unexpected first_difat_sector when num_difat_sectors == 0
+    let bad_difat_start = v3.clone()
+    wr_u32(mut bad_difat_start.view_of_mut(), 68, 0)?
+    assert_open_err(bad_difat_start, true, .InvalidDifat)
+}
+
+test "fat minifat and directory corruption checks" {
+    let v3 = make_sample_cfb(.V3)?
+    let fat_sect = rd_u32(v3, 76)?.to_u64()
+    let fat_off = (fat_sect + 1) * 512
+    let dir_off: u64 = 512 // first_dir_sector == 0
+
+    // FAT sector not marked FATSECT -> strict rejects
+    let bad_fat_mark = v3.clone()
+    wr_u32(mut bad_fat_mark.view_of_mut(), fat_off + fat_sect * 4, FREESECT)?
+    assert_open_err(bad_fat_mark, true, .InvalidFat)
+
+    // Invalid special sector marker in directory chain
+    let bad_marker = v3.clone()
+    wr_u32(mut bad_marker.view_of_mut(), fat_off, FREESECT)?
+    assert_open_err(bad_marker, false, .InvalidSectorMarker)
+
+    // Out-of-range sector in directory chain
+    let oob_sect = v3.clone()
+    wr_u32(mut oob_sect.view_of_mut(), fat_off, 1234)?
+    assert_open_err(oob_sect, false, .SectorOutOfRange)
+
+    // Overlapping regular stream chain (point Regular stream at sector 0 = directory)
+    let reg_off = dir_off + 2 * DIR_ENTRY_SIZE
+    let overlap = v3.clone()
+    wr_u32(mut overlap.view_of_mut(), reg_off + 116, 0)?
+    assert_open_err(overlap, true, .CyclicOrOverlappingChain)
+
+    // Truncated regular stream chain (set Regular's start sector's next to ENDOFCHAIN)
+    let reg_start = rd_u32(v3, reg_off + 116)?.to_u64()
+    let trunc_chain = v3.clone()
+    wr_u32(mut trunc_chain.view_of_mut(), fat_off + reg_start * 4, ENDOFCHAIN)?
+    assert_open_err(trunc_chain, false, .TruncatedChain)
+    assert_open_err(trunc_chain, true, .ChainLengthMismatch)
+
+    // Mini-FAT cycle on Small stream
+    let mf_sect = rd_u32(v3, 60)?.to_u64()
+    let mf_off = (mf_sect + 1) * 512
+    let small_off = dir_off + DIR_ENTRY_SIZE
+    let small_start = rd_u32(v3, small_off + 116)?.to_u64()
+    let mf_cycle = v3.clone()
+    wr_u32(mut mf_cycle.view_of_mut(), mf_off + small_start * 4, small_start.to_u32())?
+    assert_open_err(mf_cycle, false, .CyclicChain)
+    assert_open_err(mf_cycle, true, .CyclicOrOverlappingChain)
+
+    // Root entry with non-NOSTREAM sibling
+    let root_sib = v3.clone()
+    wr_u32(mut root_sib.view_of_mut(), dir_off + 68, 1)?
+    assert_open_err(root_sib, false, .InvalidRootEntry)
+
+    // Root entry not OBJ_ROOT
+    let bad_root = v3.clone()
+    bad_root[dir_off + 66] = OBJ_STORAGE
+    assert_open_err(bad_root, false, .InvalidRootEntry)
+
+    // Root entry red -> strict rejects
+    let red_root = v3.clone()
+    red_root[dir_off + 67] = COLOR_RED
+    assert_open_err(red_root, true, .InvalidRootEntry)
+
+    // Adjacent red nodes -> strict rejects, lenient accepts
+    let root_child = rd_u32(v3, dir_off + 76)?.to_u64()
+    let adj_red = v3.clone()
+    adj_red[dir_off + root_child * DIR_ENTRY_SIZE + 67] = COLOR_RED
+    assert_open_err(adj_red, true, .AdjacentRedNodes)
+    let _ = CompoundFile.open(Slice.new(adj_red))?
+
+    // Cyclic directory sibling link
+    let dir_cycle = v3.clone()
+    wr_u32(mut dir_cycle.view_of_mut(), dir_off + root_child * DIR_ENTRY_SIZE + 68, root_child.to_u32())?
+    assert_open_err(dir_cycle, false, .InvalidOrCyclicDirectoryLink)
+
+    // Unreferenced non-empty directory entry -> strict rejects
+    let orphan = v3.clone()
+    let orphan_off = dir_off + 3 * DIR_ENTRY_SIZE
+    wr_u16(mut orphan.view_of_mut(), orphan_off, 'X')?
+    wr_u16(mut orphan.view_of_mut(), orphan_off + 2, 0)?
+    wr_u16(mut orphan.view_of_mut(), orphan_off + 64, 4)?
+    orphan[orphan_off + 66] = OBJ_STREAM
+    assert_open_err(orphan, true, .InvalidDirectoryEntry)
+
+    // Unpaired UTF-16 surrogate in directory entry name
+    let bad_utf16 = v3.clone()
+    wr_u16(mut bad_utf16.view_of_mut(), small_off, 0xD800)?
+    assert_open_err(bad_utf16, false, .InvalidDirectoryEntry)
+
+    // Missing NUL terminator in directory entry name
+    let bad_nul = v3.clone()
+    let name_len = rd_u16(v3, small_off + 64)?.to_u64()
+    wr_u16(mut bad_nul.view_of_mut(), small_off + name_len - 2, 'Z')?
+    assert_open_err(bad_nul, false, .InvalidDirectoryEntry)
+
+    // Interior NUL in directory entry name
+    let mid_nul = v3.clone()
+    wr_u16(mut mid_nul.view_of_mut(), small_off + 2, 0)?
+    assert_open_err(mid_nul, false, .InvalidDirectoryEntry)
+
+    // Invalid empty stream start sector: strict requires ENDOFCHAIN, lenient allows 0 and FREESECT
+    let ecf = CompoundFile.create(Buffer.new())?
+    let _ = ecf.create_new_stream("E")?
+    ecf.flush()?
+    let ebytes = ecf.into_inner().into_vec()
+    let e_zero = ebytes.clone()
+    wr_u32(mut e_zero.view_of_mut(), 512 + DIR_ENTRY_SIZE + 116, 0)?
+    assert_open_err(e_zero, true, .InvalidDirectoryEntry)
+    let _ = CompoundFile.open(Slice.new(e_zero))?
+    let e_free = ebytes.clone()
+    wr_u32(mut e_free.view_of_mut(), 512 + DIR_ENTRY_SIZE + 116, FREESECT)?
+    assert_open_err(e_free, true, .InvalidDirectoryEntry)
+    let _ = CompoundFile.open(Slice.new(e_free))?
+    let e_bad = ebytes.clone()
+    wr_u32(mut e_bad.view_of_mut(), 512 + DIR_ENTRY_SIZE + 116, 42)?
+    assert_open_err(e_bad, false, .InvalidDirectoryEntry)
+}
+
+test "name ordering unicode case folding and path validation" {
+    // Shorter UTF-16 length comes before longer regardless of code point value.
+    assert cmp_name("z", "aa") == .Less
+    assert cmp_name("aa", "z") == .Greater
+    // Supplementary scalar (2 UTF-16 code units) is longer than 1 BMP unit.
+    assert cmp_name("\u{1F600}", "Z") == .Greater
+    assert cmp_name("caf\u{00e9}", "CAF\u{00c9}") == .Equal
+    // Simple 1-to-1 uppercase: sharp s stays sharp s (does not expand to "SS").
+    assert cfb_upper_u16(0x00DF) == 0x00DF
+    assert cfb_upper_u16(0x00E9) == 0x00C9
+    assert cmp_name("\u{00df}", "SS") == .Less
+
+    let cf = CompoundFile.create(Buffer.new())?
+    cf.write_new_stream("bb", b"1")?
+    cf.write_new_stream("Z", b"2")?
+    cf.write_new_stream("a", b"3")?
+    let entries = cf.read_root_storage()
+    assert entries.len() == 3
+    assert entries[0].name() == "a"
+    assert entries[1].name() == "Z"
+    assert entries[2].name() == "bb"
+
+    // Forbidden characters and length bounds
+    assert_err(try cf.create_new_stream("bad\\name"), .InvalidName)
+    assert_err(try cf.create_new_stream("bad:name"), .InvalidName)
+    assert_err(try cf.create_new_stream("bad!name"), .InvalidName)
+    assert_err(try cf.create_new_stream("bad\0name"), .InvalidName)
+    let ok31: str = "1234567890123456789012345678901"
+    let bad32: str = "12345678901234567890123456789012"
+    cf.write_new_stream(ok31, b"ok")?
+    assert_err(try cf.create_new_stream(bad32), .InvalidName)
+
+    // Path normalization & invalid paths
+    assert cf.entry("/./a/")?.path() == "/a"
+    assert_err(try cf.entry("../a"), .InvalidPath)
+    assert_err(try cf.create_storage("/"), .InvalidPath)
+    assert_err(try cf.create_storage("a/child"), .InvalidPath)
+    assert_err(try cf.create_storage("missing/child"), .NotFound)
+    assert_err(try cf.set_storage_clsid("a", Uuid.nil()), .NotAStorage)
+    assert_err(try cf.read_storage("a"), .NotAStorage)
+    assert_err(try cf.open_stream("/"), .NotAStream)
+    assert_err(try cf.remove_stream("/"), .InvalidPath)
+    assert_err(try cf.remove_stream("missing"), .NotFound)
+
+    cf.create_storage("Dir")?
+    assert_err(try cf.create_storage("dir"), .AlreadyExists)
+    assert_err(try cf.create_stream("Dir"), .AlreadyExists)
+    assert_err(try cf.open_stream("Dir"), .NotAStream)
+    assert_err(try cf.remove_stream("Dir"), .NotAStream)
+}
+
+test "stale write stream handle slot reuse and metadata preservation" {
+    let cf = CompoundFile.create(Buffer.new())?
+    let ws1 = cf.create_new_stream("One")?
+    assert ws1.write(mut cf, b"abc")? == 3
+
+    // Overwriting invalidates ws1.
+    let ws2 = cf.create_stream("One")?
+    assert_err(try ws1.write(mut cf, b"stale"), .StaleWriteStream)
+    ws2.write_all(mut cf, b"xyz")?
+
+    // Removing and reusing the slot invalidates ws2.
+    cf.remove_stream("One")?
+    assert_err(try ws2.write(mut cf, b"stale"), .StaleWriteStream)
+    let ws3 = cf.create_new_stream("Two")?
+    assert_err(try ws2.write(mut cf, b"still-stale"), .StaleWriteStream)
+    ws3.write_all(mut cf, b"fresh")?
+
+    // Clean flush after dirty flush is a safe no-op.
+    cf.flush()?
+    cf.flush()?
+
+    // Verify metadata (state_bits, created, modified) survives reopen & rmw flush on a storage.
+    let bytes = cf.into_inner().into_vec()
+    let cf2 = CompoundFile.open_strict(Buffer.from_vec(move bytes))?
+    cf2.create_storage("Meta")?
+    cf2.flush()?
+    let raw = cf2.into_inner().into_vec()
+    let meta_off = 512 + 2 * DIR_ENTRY_SIZE
+    wr_u32(mut raw.view_of_mut(), meta_off + 96, 0x1234_5678)?
+    wr_u64(mut raw.view_of_mut(), meta_off + 100, FILETIME_UNIX_EPOCH_TICKS + 10)?
+    wr_u64(mut raw.view_of_mut(), meta_off + 108, FILETIME_UNIX_EPOCH_TICKS + 20)?
+
+    let cf3 = CompoundFile.open_strict(Buffer.from_vec(move raw))?
+    let m = cf3.entry("Meta")?
+    assert m.state_bits() == 0x1234_5678
+    assert m.created() == FILETIME_UNIX_EPOCH_TICKS + 10
+    assert m.modified() == FILETIME_UNIX_EPOCH_TICKS + 20
+    // Modify something else and flush: Meta's metadata and Two's surviving disk stream persist.
+    cf3.write_new_stream("Meta/K", b"V")?
+    cf3.flush()?
+    let final_bytes = cf3.into_inner().into_vec()
+    let cf4 = CompoundFile.open_strict(Slice.new(final_bytes))?
+    let m4 = cf4.entry("Meta")?
+    assert m4.state_bits() == 0x1234_5678
+    assert m4.created() == FILETIME_UNIX_EPOCH_TICKS + 10
+    assert m4.modified() == FILETIME_UNIX_EPOCH_TICKS + 20
+    let got: Vec<u8> = []
+    let s_two = cf4.open_stream("Two")?
+    let _ = s_two.read_to_end(mut got)?
+    assert_bytes_eq(got, b"fresh")
+    assert_any_err(try cf4.open_stream("One"))
+}
+
+test "directory ordering duplicate color strict metadata and v3 high size" {
+    let cf = CompoundFile.create(Buffer.new())?
+    cf.write_new_stream("A", b"1")?
+    cf.write_new_stream("B", b"2")?
+    cf.create_storage("Sub")?
+    cf.flush()?
+    let bytes = cf.inner().as_bytes()
+    assert bytes.len() == cf.inner().len() && !cf.inner().is_empty()
+    let raw = cf.into_inner().into_vec()
+    let dir_off: u64 = 512
+    // Sorted order: A (slot 1), B (slot 2), Sub (slot 3).
+    // Root child = slot 2 (B, black), left = 1 (A, black), right = 3 (Sub, black).
+    let a_off = dir_off + 1 * DIR_ENTRY_SIZE
+    let b_off = dir_off + 2 * DIR_ENTRY_SIZE
+    let sub_off = dir_off + 3 * DIR_ENTRY_SIZE
+
+    // Swap left and right of B -> unsorted: strict rejects, lenient accepts and sorts.
+    let unsorted = raw.clone()
+    wr_u32(mut unsorted.view_of_mut(), b_off + 68, 3)?
+    wr_u32(mut unsorted.view_of_mut(), b_off + 72, 1)?
+    assert_open_err(unsorted, true, .DirectoryNotOrdered)
+    let uopen = CompoundFile.open(Slice.new(unsorted))?
+    let ulist = uopen.read_root_storage()
+    assert ulist.len() == 3 && ulist[0].name() == "A" && ulist[1].name() == "B" && ulist[2].name() == "Sub"
+
+    // Duplicate sibling name (case-insensitive) -> strict rejects ordering, lenient rejects duplicate.
+    let dup = raw.clone()
+    wr_u16(mut dup.view_of_mut(), b_off, 'a')?
+    assert_open_err(dup, true, .DirectoryNotOrdered)
+    assert_open_err(dup, false, .DuplicateEntryName)
+
+    // Invalid directory color (2) -> strict rejects.
+    let bad_color = raw.clone()
+    bad_color[a_off + 67] = 2
+    assert_open_err(bad_color, true, .InvalidDirectoryEntry)
+
+    // Non-zero stream size or start_sector on storage -> strict rejects.
+    let bad_st = raw.clone()
+    wr_u32(mut bad_st.view_of_mut(), sub_off + 120, 4)?
+    assert_open_err(bad_st, true, .InvalidDirectoryEntry)
+
+    // Non-nil CLSID, timestamp, or child on stream -> strict rejects.
+    let bad_clsid = raw.clone()
+    bad_clsid[a_off + 80] = 1
+    assert_open_err(bad_clsid, true, .InvalidDirectoryEntry)
+    let bad_ts = raw.clone()
+    wr_u64(mut bad_ts.view_of_mut(), a_off + 100, 1)?
+    assert_open_err(bad_ts, true, .InvalidDirectoryEntry)
+    let bad_child = raw.clone()
+    wr_u32(mut bad_child.view_of_mut(), a_off + 76, 3)?
+    assert_open_err(bad_child, true, .InvalidDirectoryEntry)
+
+    // V3 ignores upper 32 bits of stream size (offset 124..128).
+    let hi_size = raw.clone()
+    wr_u32(mut hi_size.view_of_mut(), a_off + 124, 0xDEAD_BEEF)?
+    let hopen = CompoundFile.open_strict(Slice.new(hi_size))?
+    let ea = hopen.entry("A")?
+    assert ea.is_stream() && !ea.is_storage() && !ea.is_root() && ea.len() == 1 && !ea.is_empty()
+}
+
+test "minifat and difat strict corruption checks" {
+    // Empty container: no mini-FAT, no mini-stream.
+    let empty_cf = CompoundFile.create(Buffer.new())?
+    let empty = empty_cf.into_inner().into_vec()
+
+    let bad_mf_start = empty.clone()
+    wr_u32(mut bad_mf_start.view_of_mut(), 60, 0)?
+    assert_open_err(bad_mf_start, true, .InvalidMiniFat)
+
+    let bad_ms_start = empty.clone()
+    wr_u32(mut bad_ms_start.view_of_mut(), 512 + 116, 0)?
+    assert_open_err(bad_ms_start, true, .InvalidMiniFat)
+
+    // Sample with mini-stream: unaligned root mini-stream size (not multiple of 64) -> strict rejects.
+    let v3 = make_sample_cfb(.V3)?
+    let bad_ms_size = v3.clone()
+    wr_u32(mut bad_ms_size.view_of_mut(), 512 + 120, 65)?
+    assert_open_err(bad_ms_size, true, .InvalidMiniFat)
+    let _ = CompoundFile.open(Slice.new(bad_ms_size))?
+
+    // Single DIFAT sector corruption: bad terminator, self-cycle, missing DIFSECT marker.
+    let payload_len: u64 = 110 * 128 * 512
+    let payload = Vec.zeroed_u8(payload_len)
+    let cf = CompoundFile.create_with_version(.V3, Buffer.new())?
+    cf.write_new_stream("D", payload)?
+    cf.flush()?
+    let bytes = cf.into_inner().into_vec()
+    let difat_sect = rd_u32(bytes, 68)?.to_u64()
+    let difat_off = (difat_sect + 1) * 512
+
+    // Bad DIFAT chain terminator (FREESECT instead of ENDOFCHAIN) -> strict rejects, lenient accepts.
+    let bad_term = bytes.clone()
+    wr_u32(mut bad_term.view_of_mut(), difat_off + 127 * 4, FREESECT)?
+    assert_open_err(bad_term, true, .InvalidDifat)
+    let _ = CompoundFile.open(Slice.new(bad_term))?
+
+    // Self-cyclic DIFAT pointer (point first_difat_sector at itself with num_difat_sectors = 2).
+    let difat_cycle = bytes.clone()
+    wr_u32(mut difat_cycle.view_of_mut(), 72, 2)?
+    wr_u32(mut difat_cycle.view_of_mut(), difat_off + 127 * 4, difat_sect.to_u32())?
+    assert_open_err(difat_cycle, false, .InvalidDifat)
+
+    // DIFAT sector not marked DIFSECT in FAT -> strict rejects.
+    let fat_idx = difat_sect / 128
+    let fat_in = difat_sect % 128
+    let fat_sect_id = if fat_idx < 109 {
+        rd_u32(bytes, 76 + fat_idx * 4)?.to_u64()
+    } else {
+        rd_u32(bytes, difat_off + (fat_idx - 109) * 4)?.to_u64()
+    }
+    let bad_difsect = bytes.clone()
+    wr_u32(mut bad_difsect.view_of_mut(), (fat_sect_id + 1) * 512 + fat_in * 4, FATSECT)?
+    assert_open_err(bad_difsect, true, .InvalidFat)
+
+    // Slice metadata helpers.
+    let sl = Slice.new(empty)
+    assert sl.len() == empty.len() && !sl.is_empty() && sl.as_bytes().len() == empty.len()
+    let b0 = Buffer.new()
+    assert b0.is_empty() && b0.len() == 0
+}

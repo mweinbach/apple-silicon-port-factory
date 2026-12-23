@@ -1,0 +1,417 @@
+namespace ms_cfb
+
+const MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
+const MAXREGSECT: u32 = 0xFFFF_FFFA
+const DIFSECT: u32 = 0xFFFF_FFFC
+const FATSECT: u32 = 0xFFFF_FFFD
+const ENDOFCHAIN: u32 = 0xFFFF_FFFE
+const FREESECT: u32 = 0xFFFF_FFFF
+const NOSTREAM: u32 = 0xFFFF_FFFF
+
+const HEADER_DIFAT_ENTRIES: u64 = 109
+const DIR_ENTRY_SIZE: u64 = 128
+const MINI_SECTOR_SIZE: u64 = 64
+const MINI_SECTOR_SHIFT: u16 = 6
+const MINI_STREAM_CUTOFF: u64 = 4096
+const ROOT_DIR_NAME: str = "Root Entry"
+
+/// Number of 100-nanosecond Windows FILETIME ticks between 1601-01-01T00:00:00Z
+/// and the Unix epoch (1970-01-01T00:00:00Z).
+pub const FILETIME_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000
+const TICKS_PER_SECOND: u64 = 10_000_000
+const UNIX_EPOCH_FILETIME_SECS: i64 = 11_644_473_600
+const MAX_DIR_NAME_UNITS: u64 = 31
+
+const OBJ_UNKNOWN: u8 = 0
+const OBJ_STORAGE: u8 = 1
+const OBJ_STREAM: u8 = 2
+const OBJ_ROOT: u8 = 5
+
+const COLOR_RED: u8 = 0
+const COLOR_BLACK: u8 = 1
+
+const MAX_TREE_DEPTH: u64 = 4096
+
+/// Typed error returned by MS-CFB parsing, validation, navigation, and serialization.
+@derive(Copy, Eq, Show)
+pub enum CfbError {
+    /// Input ended before the expected header, sector, or stream bytes.
+    Truncated
+    /// File header does not begin with the 8-byte MS-CFB signature.
+    InvalidSignature
+    /// File header byte-order marker is not `0xFFFE`.
+    InvalidByteOrder
+    /// Major version and sector shift pair is neither v3 (3, 9) nor v4 (4, 12).
+    UnsupportedVersion
+    /// Header mini-sector shift is not 6 (64 bytes).
+    UnsupportedMiniSectorShift
+    /// Header mini-stream cutoff size is not 4096 bytes.
+    UnsupportedMiniStreamCutoff
+    /// Strict mode: file length is not an exact multiple of the sector size.
+    UnalignedFileLength
+    /// Strict mode: reserved header bytes or v4 header padding are non-zero.
+    NonZeroReserved
+    /// File contains no sectors after the header sector.
+    NoSectors
+    /// Header sector count (directory, FAT, DIFAT, or mini-FAT) is invalid or exceeds file size.
+    InvalidSectorCount
+    /// DIFAT sector pointer, chain termination, capacity, or trailing free slots are invalid.
+    InvalidDifat
+    /// FAT sector pointer, coverage, or strict FATSECT/DIFSECT marking is invalid.
+    InvalidFat
+    /// Sector chain encountered a reserved special sector marker other than `ENDOFCHAIN`.
+    InvalidSectorMarker
+    /// Sector index lies outside the container or allocation table bounds.
+    SectorOutOfRange
+    /// Non-strict mode: sector chain contains a cycle.
+    CyclicChain
+    /// Strict mode: sector chain overlaps another allocation or contains a cycle.
+    CyclicOrOverlappingChain
+    /// Non-strict mode: sector chain ended with fewer sectors than required.
+    TruncatedChain
+    /// Strict mode: sector chain length does not match expected sector count.
+    ChainLengthMismatch
+    /// Mini-FAT or root mini-stream metadata, alignment, or coverage is invalid.
+    InvalidMiniFat
+    /// Directory sector chain is empty.
+    NoDirectory
+    /// Directory entry 0 is missing, not a root storage, has siblings, or fails strict checks.
+    InvalidRootEntry
+    /// A directory entry has an invalid name, type, color, metadata, or is unreferenced in strict mode.
+    InvalidDirectoryEntry
+    /// Directory sibling tree or storage nesting exceeded `MAX_TREE_DEPTH`.
+    TreeDepthExceeded
+    /// Sibling directory link is out of range or visits an already-visited entry.
+    InvalidOrCyclicDirectoryLink
+    /// Strict mode: red-black directory tree contains adjacent red nodes.
+    AdjacentRedNodes
+    /// Strict mode: directory tree in-order traversal is not strictly ordered by MS-CFB rules.
+    DirectoryNotOrdered
+    /// Non-strict mode: two sibling entries share the same name under MS-CFB comparison.
+    DuplicateEntryName
+    /// Integer overflow while computing a sector offset, count, or byte length.
+    Overflow
+    /// Stream exceeds the MS-CFB v3 32-bit (`u32.MAX`) size limit.
+    StreamTooLarge
+    /// Attempted to serialize a disk-backed stream before materializing its bytes.
+    UnmaterializedStream
+    /// Caller-supplied entry name is empty, longer than 31 UTF-16 code units, or uses a forbidden character.
+    InvalidName
+    /// Caller-supplied path contains `..`, targets root where disallowed, or traverses a non-storage.
+    InvalidPath
+    /// Requested storage or stream does not exist.
+    NotFound
+    /// An entry already exists at the requested path.
+    AlreadyExists
+    /// Expected a stream entry, but found a storage.
+    NotAStream
+    /// Expected a storage entry, but found a stream.
+    NotAStorage
+    /// Requested stream seek position is negative, overflows, or exceeds stream length.
+    SeekOutOfBounds
+    /// `WriteStream` handle refers to an entry that was removed, truncated, or replaced.
+    StaleWriteStream
+    /// Underlying storage backend reported an I/O failure.
+    Io { code: i32 }
+}
+
+/// MS-CFB container format major version.
+@derive(Copy, Eq, Hash, Show)
+pub enum Version {
+    /// Version 3 (512-byte sectors, 32-bit stream sizes).
+    V3
+    /// Version 4 (4096-byte sectors, 64-bit stream sizes).
+    V4
+}
+
+/// Numeric major version recorded in the MS-CFB header (`3` or `4`).
+pub fn Version.major(v: Version) -> u16 {
+    match v {
+        .V3 => 3
+        .V4 => 4
+    }
+}
+
+/// Base-2 logarithm of the sector size (`9` for v3, `12` for v4).
+pub fn Version.sector_shift(v: Version) -> u16 {
+    match v {
+        .V3 => 9
+        .V4 => 12
+    }
+}
+
+/// Sector size in bytes (`512` for v3, `4096` for v4).
+pub fn Version.sector_size(v: Version) -> u64 {
+    match v {
+        .V3 => 512
+        .V4 => 4096
+    }
+}
+
+/// Error returned when parsing a `Uuid` string fails.
+@derive(Copy, Eq)
+pub struct ParseUuidError {}
+
+impl std.Show for ParseUuidError {
+    fn show(_e: ParseUuidError, mut s: str) {
+        s.push("invalid UUID string")
+    }
+}
+
+/// 128-bit Windows CLSID/UUID in MS-CFB mixed-endian layout, backed by `port_bytes.Guid`.
+@derive(Copy, Eq, Hash)
+pub struct Uuid {
+    priv guid: port_bytes.Guid
+}
+
+/// The all-zero UUID.
+pub fn Uuid.nil() -> Uuid {
+    Uuid { guid: port_bytes.Guid.nil() }
+}
+
+/// Construct from 16 Windows mixed-endian bytes (as stored in MS-CFB directory entries).
+pub fn Uuid.from_bytes_le(bytes: [u8; 16]) -> Uuid {
+    Uuid { guid: port_bytes.Guid.from_le_bytes(bytes) }
+}
+
+/// Return the 16 Windows mixed-endian bytes (as stored in MS-CFB directory entries).
+pub fn Uuid.to_bytes_le(u: Uuid) -> [u8; 16] {
+    u.guid.to_le_bytes()
+}
+
+/// Wrap a `port_bytes.Guid` as a `Uuid`.
+pub fn Uuid.from_guid(guid: port_bytes.Guid) -> Uuid {
+    Uuid { guid }
+}
+
+/// Convert this `Uuid` into its underlying `port_bytes.Guid`.
+pub fn Uuid.to_guid(u: Uuid) -> port_bytes.Guid {
+    u.guid
+}
+
+/// Parse a UUID string (32 hex digits or hyphenated `8-4-4-4-12`, with optional matching `{...}`).
+pub fn Uuid.parse(s: str) -> Uuid fails { ParseUuidError } {
+    let g = try { port_bytes.Guid.parse(s)? } catch { _ => fail ParseUuidError {} }
+    Uuid { guid: g }
+}
+
+/// Format as canonical lowercase `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
+pub fn Uuid.to_string(u: Uuid) -> str {
+    u.guid.to_string()
+}
+
+impl std.Default for Uuid {
+    fn default() -> Uuid {
+        Uuid.nil()
+    }
+}
+
+impl std.Show for Uuid {
+    fn show(u: Uuid, mut s: str) {
+        s.push(u.to_string())
+    }
+}
+
+/// Signed Unix timestamp representing `secs + nanos * 1e-9` seconds from 1970-01-01T00:00:00Z,
+/// with `0 <= nanos < 1_000_000_000`.
+///
+/// Represents the entire 64-bit Windows FILETIME range losslessly (including timestamps before
+/// 1677 where `std.time.Timestamp`'s signed 64-bit nanosecond counter overflows).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct UnixTime {
+    pub secs: i64
+    pub nanos: u32
+}
+
+/// Convert a Windows FILETIME tick count (100ns intervals since 1601-01-01T00:00:00Z)
+/// to a `UnixTime`.
+pub fn filetime_to_unix(ticks: u64) -> UnixTime {
+    let whole_secs = (ticks / TICKS_PER_SECOND).to_i64()
+    let rem_ticks = ticks % TICKS_PER_SECOND
+    UnixTime {
+        secs: whole_secs - UNIX_EPOCH_FILETIME_SECS
+        nanos: (rem_ticks * 100).to_u32()
+    }
+}
+
+/// Convert a `UnixTime` back to Windows FILETIME ticks (truncating sub-100ns precision),
+/// returning `.None` if `nanos >= 1_000_000_000` or the timestamp falls outside `u64` FILETIME range.
+pub fn unix_to_filetime(t: UnixTime) -> Option<u64> {
+    if t.nanos >= 1_000_000_000 { return .None }
+    if t.secs < -UNIX_EPOCH_FILETIME_SECS { return .None }
+    let shifted_secs = try { std.i64.checked_add(t.secs, UNIX_EPOCH_FILETIME_SECS)? } catch { std.Overflow { .. } => return .None }
+    let base_ticks = try { std.u64.checked_mul(shifted_secs.to_u64(), TICKS_PER_SECOND)? } catch { std.Overflow { .. } => return .None }
+    let extra = (t.nanos / 100).to_u64()
+    let total = try { std.u64.checked_add(base_ticks, extra)? } catch { std.Overflow { .. } => return .None }
+    .Some(total)
+}
+
+/// Target offset for `Stream.seek`.
+@derive(Copy, Eq, Show)
+pub enum SeekFrom {
+    /// Byte offset from the start of the stream.
+    Start(u64)
+    /// Signed byte offset from the end of the stream.
+    End(i64)
+    /// Signed byte offset from the current cursor position.
+    Current(i64)
+}
+
+/// Metadata for a single entry (root, storage, or stream) in a `CompoundFile`.
+@derive(Eq, Show)
+pub struct Entry {
+    priv entry_name: str
+    priv entry_path: str
+    priv obj_type: u8
+    priv entry_len: u64
+    priv entry_clsid: Uuid
+    priv entry_state_bits: u32
+    priv entry_created: u64
+    priv entry_modified: u64
+}
+
+/// Construct an `Entry` from package-internal node fields.
+priv fn make_entry(
+    move entry_name: str,
+    move entry_path: str,
+    obj_type: u8,
+    entry_len: u64,
+    entry_clsid: Uuid,
+    entry_state_bits: u32,
+    entry_created: u64,
+    entry_modified: u64,
+) -> Entry {
+    Entry {
+        entry_name
+        entry_path
+        obj_type
+        entry_len
+        entry_clsid
+        entry_state_bits
+        entry_created
+        entry_modified
+    }
+}
+
+/// Entry's base name within its parent storage.
+pub fn Entry.name(e: Entry) -> view str from { e } {
+    e.entry_name
+}
+
+/// Absolute path of the entry inside the compound file (rooted at `/`).
+pub fn Entry.path(e: Entry) -> view str from { e } {
+    e.entry_path
+}
+
+/// Whether this entry is the root storage.
+pub fn Entry.is_root(e: Entry) -> bool {
+    e.obj_type == OBJ_ROOT
+}
+
+/// Whether this entry is a stream.
+pub fn Entry.is_stream(e: Entry) -> bool {
+    e.obj_type == OBJ_STREAM
+}
+
+/// Whether this entry is a storage (including the root storage).
+pub fn Entry.is_storage(e: Entry) -> bool {
+    e.obj_type == OBJ_ROOT || e.obj_type == OBJ_STORAGE
+}
+
+/// Byte length of the stream (or `0` for storages).
+pub fn Entry.len(e: Entry) -> u64 {
+    e.entry_len
+}
+
+/// Whether the entry has zero byte length.
+pub fn Entry.is_empty(e: Entry) -> bool {
+    e.entry_len == 0
+}
+
+/// Storage CLSID (nil for streams).
+pub fn Entry.clsid(e: Entry) -> Uuid {
+    e.entry_clsid
+}
+
+/// Directory entry `dwStateBits` field.
+pub fn Entry.state_bits(e: Entry) -> u32 {
+    e.entry_state_bits
+}
+
+/// Raw Windows FILETIME creation timestamp (100ns ticks since 1601-01-01T00:00:00Z).
+/// Use `filetime_to_unix` to convert to a signed Unix timestamp.
+pub fn Entry.created(e: Entry) -> u64 {
+    e.entry_created
+}
+
+/// Raw Windows FILETIME modification timestamp (100ns ticks since 1601-01-01T00:00:00Z).
+/// Use `filetime_to_unix` to convert to a signed Unix timestamp.
+pub fn Entry.modified(e: Entry) -> u64 {
+    e.entry_modified
+}
+
+// --- Internal checked arithmetic and bounds-checked LE helpers ---
+
+priv fn map_bytes_err(e: port_bytes.BytesError) -> CfbError {
+    match e {
+        .Overflow => .Overflow
+        .InvalidUtf16 => .InvalidDirectoryEntry
+        .UnexpectedEof => .Truncated
+        .OutOfBounds => .Truncated
+        _ => .InvalidDirectoryEntry
+    }
+}
+
+priv fn checked_add_u64(a: u64, b: u64) -> u64 fails { CfbError } {
+    try { port_bytes.checked_add_u64(a, b)? } catch { e => fail map_bytes_err(e) }
+}
+
+priv fn checked_mul_u64(a: u64, b: u64) -> u64 fails { CfbError } {
+    try { port_bytes.checked_mul_u64(a, b)? } catch { e => fail map_bytes_err(e) }
+}
+
+priv fn div_ceil_u64(a: u64, b: u64) -> u64 requires b > 0 {
+    if a == 0 { 0 } else { (a - 1) / b + 1 }
+}
+
+priv fn rd_u16(b: [u8], off: u64) -> u16 fails { CfbError } {
+    try { port_bytes.read_u16_le(b, off)? } catch { e => fail map_bytes_err(e) }
+}
+
+priv fn rd_u32(b: [u8], off: u64) -> u32 fails { CfbError } {
+    try { port_bytes.read_u32_le(b, off)? } catch { e => fail map_bytes_err(e) }
+}
+
+priv fn rd_u64(b: [u8], off: u64) -> u64 fails { CfbError } {
+    try { port_bytes.read_u64_le(b, off)? } catch { e => fail map_bytes_err(e) }
+}
+
+priv fn rd_guid(b: [u8], off: u64) -> Uuid fails { CfbError } {
+    let g = try { port_bytes.read_guid_le(b, off)? } catch { e => fail map_bytes_err(e) }
+    Uuid.from_guid(g)
+}
+
+priv fn wr_u16(mut b: [u8], off: u64, v: u16) fails { CfbError } {
+    try { port_bytes.write_u16_le(mut b, off, v)? } catch { e => fail map_bytes_err(e) }
+}
+
+priv fn wr_u32(mut b: [u8], off: u64, v: u32) fails { CfbError } {
+    try { port_bytes.write_u32_le(mut b, off, v)? } catch { e => fail map_bytes_err(e) }
+}
+
+priv fn wr_u64(mut b: [u8], off: u64, v: u64) fails { CfbError } {
+    try { port_bytes.write_u64_le(mut b, off, v)? } catch { e => fail map_bytes_err(e) }
+}
+
+priv fn apply_seek_offset(base: u64, offset: i64, limit: u64) -> u64 fails { CfbError } {
+    if offset >= 0 {
+        let target = try { port_bytes.checked_add_u64(base, offset.to_u64())? } catch { _ => fail .SeekOutOfBounds }
+        if target > limit { fail .SeekOutOfBounds }
+        target
+    } else {
+        // Compute |offset| safely without overflowing i64.MIN.
+        let mag = (-(offset + 1)).to_u64() + 1
+        if mag > base { fail .SeekOutOfBounds }
+        base - mag
+    }
+}
