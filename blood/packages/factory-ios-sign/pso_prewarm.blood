@@ -1,0 +1,885 @@
+/// Pure offline PSO prewarm planner over `pso_manifest.PortablePsoManifest`
+/// and `shader_cache.PrecompileIndex`.
+///
+/// Deduplicates pipeline descriptors by deterministic `Hash128` key, inspects
+/// whether referenced shader blobs are present, missing, or stale in the
+/// precompile index (and optionally on disk via `needs { std.sys.Fs }`), flags
+/// unsupported pipeline stages for the target platform/options, estimates the
+/// resulting binary archive size, and emits a deterministic `PrewarmPlan` and
+/// RFC 8259 JSON report.
+///
+/// `PrewarmPlan.archive_compiled` is **always** `false`: compiling an actual
+/// `MTL4Archive` requires a GPU runtime backend and is never fabricated here.
+namespace factory_ios_sign
+
+/// Estimated per-pipeline metadata overhead inside a binary archive (bytes).
+priv const EST_COMPUTE_OVERHEAD: u64 = 4096
+priv const EST_RENDER_OVERHEAD: u64 = 8192
+priv const EST_COMPLEX_OVERHEAD: u64 = 16384
+
+/// Minimum Apple GPU family supporting mesh shaders (`Apple7 = 1007`).
+priv const APPLE7_GPU_FAMILY: u32 = 1007u32
+
+/// Maximum size accepted when reading a `records.p2m` file (256 MiB).
+pub const MAX_PSO_RECORDS_BYTES: u64 = 256u64 << 20
+
+/// Planning status of one deduplicated `PrewarmJob`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PrewarmJobStatus {
+    Ready
+    MissingShaders
+    StaleShaders
+    UnsupportedStage
+}
+
+/// Canonical lowercase tag for `PrewarmJobStatus`.
+pub fn PrewarmJobStatus.as_str(s: PrewarmJobStatus) -> str {
+    match s {
+        .Ready => "ready"
+        .MissingShaders => "missing_shaders"
+        .StaleShaders => "stale_shaders"
+        .UnsupportedStage => "unsupported_stage"
+    }
+}
+
+/// One deterministically ordered pipeline job inside a `PrewarmPlan`.
+@derive(Eq, Show)
+pub struct PrewarmJob {
+    pub key: shader_types.Hash128
+    pub renderer_key: shader_types.Hash128
+    pub kind: str
+    pub status: PrewarmJobStatus
+    pub already_archived: bool = false
+    pub required_shaders: Vec<shader_types.Hash128> = []
+    pub present_shaders: Vec<shader_types.Hash128> = []
+    pub missing_shaders: Vec<shader_types.Hash128> = []
+    pub stale_shaders: Vec<shader_types.Hash128> = []
+    pub unsupported_stages: Vec<str> = []
+    pub estimated_bytes: u64 = 0
+    pub reason: Option<str> = .None
+}
+
+/// Complete offline PSO prewarm plan.
+///
+/// `archive_compiled` is unconditionally `false` because no `MTL4Archive` is
+/// compiled or written by this pure planner.
+@derive(Eq, Show)
+pub struct PrewarmPlan {
+    pub archive_compiled: bool
+    pub manifest_dir: str
+    pub manifest_clean_tail: bool
+    pub manifest_digest: shader_types.Hash128
+    pub index_namespace: str
+    pub index_platform: shader_types.ApplePlatform
+    pub index_minimum_os: str
+    pub total_records: u64
+    pub unique_records: u64
+    pub duplicate_records: u64
+    pub ready_count: u64
+    pub missing_count: u64
+    pub stale_count: u64
+    pub unsupported_count: u64
+    pub missing_shaders: Vec<shader_types.Hash128> = []
+    pub stale_shaders: Vec<shader_types.Hash128> = []
+    pub unsupported_stages: Vec<str> = []
+    pub estimated_archive_bytes: u64
+    pub jobs: Vec<PrewarmJob> = []
+}
+
+/// True iff every unique pipeline recipe is `Ready` with zero missing/stale shaders
+/// and zero unsupported stages.
+pub fn PrewarmPlan.is_complete(p: PrewarmPlan) -> bool {
+    p.ready_count == p.unique_records
+        && p.missing_shaders.is_empty()
+        && p.stale_shaders.is_empty()
+        && p.unsupported_stages.is_empty()
+}
+
+/// Options controlling `plan_pso_prewarm` and `plan_pso_prewarm_from_dir`.
+pub struct PrewarmOptions {
+    /// Expected deployment platform (defaults to `index.platform`).
+    pub target_platform: Option<shader_types.ApplePlatform> = .None
+    /// Expected minimum OS version (defaults to `index.minimum_os`).
+    pub target_min_os: Option<str> = .None
+    /// Optional expected compiler namespace; mismatch marks indexed entries stale.
+    pub expected_namespace: Option<str> = .None
+    /// Optional expected `game.toml` digest; non-zero mismatch marks indexed entries stale.
+    pub expected_game_toml_hash: Option<shader_types.Hash128> = .None
+    /// Reject manifests with a torn or corrupt trailing frame (`!manifest.clean_tail`).
+    pub require_clean_tail: bool = true
+    /// Require exact `(major, minor, patch)` equality between index and target OS version.
+    pub require_exact_min_os: bool = true
+    /// Allow geometry-stage recipes (false by default because no native stage exists without emulation).
+    pub allow_geometry: bool = false
+    /// Allow tessellation-stage recipes (false by default because no native stage exists without emulation).
+    pub allow_tessellation: bool = false
+    /// Allow ray-tracing recipes on non-simulator targets.
+    pub allow_raytracing: bool = true
+    /// Allow mesh-shader recipes on Apple7+ targets.
+    pub allow_mesh: bool = true
+    /// Optional Tier-1 `records.aw2m` entries used to map Direct3D `dxil_hash -> compiled key`.
+    pub shader_manifest_entries: Vec<pso_manifest.ShaderManifestEntry> = []
+    /// Optional decoded `M4IX` archive indexes used to flag `already_archived` jobs.
+    pub existing_archives: Vec<pso_manifest.ArchiveIndex> = []
+    /// Optional caller-supplied set of shader keys known to be stale.
+    pub stale_keys: Set<shader_types.Hash128> = Set.new()
+    /// When using `plan_pso_prewarm_from_dir`, stat each referenced entry and check its size.
+    pub verify_disk_files: bool = false
+    /// When using `plan_pso_prewarm_from_dir`, also re-hash referenced entries with `hash128`.
+    pub verify_disk_hashes: bool = false
+}
+
+/// Construct `PrewarmOptions` enabling emulated geometry and tessellation stages.
+pub fn PrewarmOptions.with_emulation() -> PrewarmOptions {
+    PrewarmOptions {
+        allow_geometry: true
+        allow_tessellation: true
+    }
+}
+
+@derive(Copy, Eq)
+priv enum DiskEntryState {
+    Ok
+    Missing
+    Stale
+}
+
+priv struct ShaderReq {
+    pub display_hash: shader_types.Hash128
+    pub derived_keys: Vec<shader_types.Hash128>
+    pub blob_hash: Option<shader_types.Hash128>
+    pub is_portable_naga: bool
+}
+
+priv fn push_unique_hash(mut xs: Vec<shader_types.Hash128>, h: shader_types.Hash128) {
+    for i in 0u64..xs.len() {
+        if xs[i] == h { return }
+    }
+    xs.push(h)
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, s: str) {
+    for i in 0u64..xs.len() {
+        if xs[i] == s { return }
+    }
+    xs.push(s.clone())
+}
+
+priv fn recipe_overhead_bytes(r: pso_manifest.PsoRecipe) -> u64 {
+    match r {
+        .Compute { .. } => EST_COMPUTE_OVERHEAD
+        .Geometry { .. } | .Tessellation { .. } | .Raytracing { .. } => EST_COMPLEX_OVERHEAD
+        _ => EST_RENDER_OVERHEAD
+    }
+}
+
+priv fn is_compute_archive_recipe(r: pso_manifest.PsoRecipe) -> bool {
+    match r {
+        .Compute { .. } | .Raytracing { .. } => true
+        .OpenGl { state } => state.view().is_compute()
+        .Vulkan { state } => state.view().is_compute()
+        _ => false
+    }
+}
+
+priv fn archive_contains_key(archives: [pso_manifest.ArchiveIndex], needle: pso_manifest.ExpectedCacheKey) -> bool {
+    for i in 0u64..archives.len() {
+        if archives[i].contains(needle) { return true }
+    }
+    false
+}
+
+priv fn check_unsupported_stages(
+    r: pso_manifest.PsoRecipe,
+    target_platform: shader_types.ApplePlatform,
+    gpu_family: u32,
+    opts: PrewarmOptions,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    let is_sim = target_platform is .IosSimulator
+    let low_gpu = gpu_family != 0u32 && gpu_family < APPLE7_GPU_FAMILY
+    match r {
+        .Compute { .. } | .Graphics { .. } => {}
+        .Mesh { .. } => {
+            if !opts.allow_mesh || low_gpu {
+                push_unique_str(mut out, "mesh")
+            }
+        }
+        .Geometry { .. } => {
+            if !opts.allow_geometry {
+                push_unique_str(mut out, "geometry")
+            }
+        }
+        .Tessellation { gs_hash, .. } => {
+            if !opts.allow_tessellation {
+                push_unique_str(mut out, "tessellation")
+            }
+            if gs_hash.is_some() && !opts.allow_geometry {
+                push_unique_str(mut out, "geometry")
+            }
+        }
+        .Raytracing { .. } => {
+            if !opts.allow_raytracing || is_sim {
+                push_unique_str(mut out, "raytracing")
+            }
+        }
+        .Sm13 { state } => {
+            if (try state.view().check_state()).is_err() {
+                push_unique_str(mut out, "invalid_sm13_state")
+            }
+        }
+        .OpenGl { .. } => {}
+        .Vulkan { state } => {
+            let vk = state.view()
+            match vk {
+                .Compute { .. } | .Graphics { .. } => {}
+                .Mesh { .. } => {
+                    if !opts.allow_mesh || low_gpu {
+                        push_unique_str(mut out, "mesh")
+                    }
+                }
+                .Geometry { .. } => {
+                    if !opts.allow_geometry {
+                        push_unique_str(mut out, "geometry")
+                    }
+                }
+                .Tessellation { .. } => {
+                    if !opts.allow_tessellation {
+                        push_unique_str(mut out, "tessellation")
+                    }
+                }
+                .TessellationGeometry { .. } => {
+                    if !opts.allow_tessellation {
+                        push_unique_str(mut out, "tessellation")
+                    }
+                    if !opts.allow_geometry {
+                        push_unique_str(mut out, "geometry")
+                    }
+                }
+                .RayTracing { .. } => {
+                    if !opts.allow_raytracing || is_sim {
+                        push_unique_str(mut out, "raytracing")
+                    }
+                }
+            }
+            let refs = vk.stage_refs()
+            for i in 0u64..refs.len() {
+                let st = refs[i].stage
+                if st is .Invalid | .StreamOut {
+                    push_unique_str(mut out, "invalid_vulkan_stage")
+                }
+            }
+        }
+    }
+    out.sort()
+    factory_doctor.dedup_sorted_strs(mut out)
+    out
+}
+
+priv fn add_d3d_blob_req(
+    mut reqs: Vec<ShaderReq>,
+    h: shader_types.Hash128,
+    d3d_map: Map<shader_types.Hash128, Vec<shader_types.Hash128>>,
+) {
+    let derived: Vec<shader_types.Hash128> = match d3d_map.get_view(h) {
+        .Some(ks) => {
+            let copy: Vec<shader_types.Hash128> = Vec.with_capacity(ks.len())
+            for i in 0u64..ks.len() {
+                copy.push(ks[i])
+            }
+            copy
+        }
+        .None => []
+    }
+    reqs.push(ShaderReq {
+        display_hash: h
+        derived_keys: move derived
+        blob_hash: .Some(h)
+        is_portable_naga: false
+    })
+}
+
+priv fn collect_recipe_requirements(
+    r: pso_manifest.PsoRecipe,
+    ns: str,
+    d3d_map: Map<shader_types.Hash128, Vec<shader_types.Hash128>>,
+) -> Vec<ShaderReq> {
+    let reqs: Vec<ShaderReq> = []
+    match r {
+        .Sm13 { state } => {
+            let s = state.view()
+            let vs_key = shader_types.sm13_request_key(ns, s.vs.hash, .Vertex, s.vs.optimize)
+            let ps_key = shader_types.sm13_request_key(ns, s.ps.hash, .Fragment, s.ps.optimize)
+            reqs.push(ShaderReq {
+                display_hash: vs_key
+                derived_keys: [vs_key]
+                blob_hash: .Some(s.vs.hash)
+                is_portable_naga: false
+            })
+            reqs.push(ShaderReq {
+                display_hash: ps_key
+                derived_keys: [ps_key]
+                blob_hash: .Some(s.ps.hash)
+                is_portable_naga: false
+            })
+        }
+        .OpenGl { state } => {
+            match state.view() {
+                .Graphics { vertex, fragment } => {
+                    let vk = shader_types.opengl_request_key(ns, vertex.source_hash, .Vertex, vertex.optimize)
+                    let fk = shader_types.opengl_request_key(ns, fragment.source_hash, .Fragment, fragment.optimize)
+                    reqs.push(ShaderReq {
+                        display_hash: vk
+                        derived_keys: [vk]
+                        blob_hash: .Some(vertex.source_hash)
+                        is_portable_naga: true
+                    })
+                    reqs.push(ShaderReq {
+                        display_hash: fk
+                        derived_keys: [fk]
+                        blob_hash: .Some(fragment.source_hash)
+                        is_portable_naga: true
+                    })
+                }
+                .Compute { compute } => {
+                    let ck = shader_types.opengl_request_key(ns, compute.source_hash, .Compute, compute.optimize)
+                    reqs.push(ShaderReq {
+                        display_hash: ck
+                        derived_keys: [ck]
+                        blob_hash: .Some(compute.source_hash)
+                        is_portable_naga: true
+                    })
+                }
+            }
+        }
+        .Vulkan { state } => {
+            let vk = state.view()
+            match vk {
+                .Compute { .. } | .Graphics { .. } | .Mesh { .. } => {
+                    let refs = vk.stage_refs()
+                    for i in 0u64..refs.len() {
+                        let sr = refs[i]
+                        let derived: Vec<shader_types.Hash128> = match (try sr.stage_ref.options()) {
+                            .Ok(vopts) => [shader_types.vulkan_request_key(ns, sr.stage_ref.spirv_hash, sr.stage, vopts)]
+                            .Err(_) => []
+                        }
+                        let disp = if derived.is_empty() { sr.stage_ref.spirv_hash } else { derived[0] }
+                        reqs.push(ShaderReq {
+                            display_hash: disp
+                            derived_keys: move derived
+                            blob_hash: .Some(sr.stage_ref.spirv_hash)
+                            is_portable_naga: true
+                        })
+                    }
+                }
+                _ => {
+                    let akeys: Vec<shader_types.Hash128> = match (try vk.artifact_keys(ns)) {
+                        .Ok(ks) => ks
+                        .Err(_) => []
+                    }
+                    let blobs = r.blob_hashes()
+                    if !akeys.is_empty() {
+                        for i in 0u64..akeys.len() {
+                            let bh: Option<shader_types.Hash128> = if i < blobs.len() { .Some(blobs[i]) } else { .None }
+                            reqs.push(ShaderReq {
+                                display_hash: akeys[i]
+                                derived_keys: [akeys[i]]
+                                blob_hash: bh
+                                is_portable_naga: true
+                            })
+                        }
+                    } else {
+                        for i in 0u64..blobs.len() {
+                            reqs.push(ShaderReq {
+                                display_hash: blobs[i]
+                                derived_keys: []
+                                blob_hash: .Some(blobs[i])
+                                is_portable_naga: true
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        .Compute { rs_hash, cs_hash, .. } => {
+            if !rs_hash.is_zero() { add_d3d_blob_req(mut reqs, rs_hash, d3d_map) }
+            add_d3d_blob_req(mut reqs, cs_hash, d3d_map)
+        }
+        .Graphics { rs_hash, vs_hash, ps_hash, .. } => {
+            if !rs_hash.is_zero() { add_d3d_blob_req(mut reqs, rs_hash, d3d_map) }
+            add_d3d_blob_req(mut reqs, vs_hash, d3d_map)
+            if ps_hash is .Some(h) { add_d3d_blob_req(mut reqs, h, d3d_map) }
+        }
+        .Mesh { rs_hash, as_hash, ms_hash, ps_hash, .. } => {
+            if !rs_hash.is_zero() { add_d3d_blob_req(mut reqs, rs_hash, d3d_map) }
+            if as_hash is .Some(h) { add_d3d_blob_req(mut reqs, h, d3d_map) }
+            add_d3d_blob_req(mut reqs, ms_hash, d3d_map)
+            if ps_hash is .Some(h) { add_d3d_blob_req(mut reqs, h, d3d_map) }
+        }
+        .Geometry { rs_hash, vs_hash, gs_hash, ps_hash, .. } => {
+            if !rs_hash.is_zero() { add_d3d_blob_req(mut reqs, rs_hash, d3d_map) }
+            add_d3d_blob_req(mut reqs, vs_hash, d3d_map)
+            add_d3d_blob_req(mut reqs, gs_hash, d3d_map)
+            if ps_hash is .Some(h) { add_d3d_blob_req(mut reqs, h, d3d_map) }
+        }
+        .Tessellation { rs_hash, vs_hash, hs_hash, ds_hash, gs_hash, ps_hash, .. } => {
+            if !rs_hash.is_zero() { add_d3d_blob_req(mut reqs, rs_hash, d3d_map) }
+            add_d3d_blob_req(mut reqs, vs_hash, d3d_map)
+            add_d3d_blob_req(mut reqs, hs_hash, d3d_map)
+            add_d3d_blob_req(mut reqs, ds_hash, d3d_map)
+            if gs_hash is .Some(h) { add_d3d_blob_req(mut reqs, h, d3d_map) }
+            if ps_hash is .Some(h) { add_d3d_blob_req(mut reqs, h, d3d_map) }
+        }
+        .Raytracing { .. } => {
+            let blobs = r.blob_hashes()
+            for i in 0u64..blobs.len() {
+                if !blobs[i].is_zero() {
+                    add_d3d_blob_req(mut reqs, blobs[i], d3d_map)
+                }
+            }
+        }
+    }
+    reqs
+}
+
+priv fn lookup_req_in_index(
+    req: ShaderReq,
+    by_shader_key: Map<shader_types.Hash128, u64>,
+    by_rel_path: Map<str, u64>,
+) -> Option<u64> {
+    for i in 0u64..req.derived_keys.len() {
+        if by_shader_key.lookup(req.derived_keys[i]) is .Some(idx) {
+            return .Some(idx)
+        }
+    }
+    if req.blob_hash is .Some(bh) {
+        if by_shader_key.lookup(bh) is .Some(idx) {
+            return .Some(idx)
+        }
+        let blob_rel = pso_manifest.blob_rel_path(bh)
+        let dxil_rel = pso_manifest.dxil_rel_path(bh)
+        let rs_rel = pso_manifest.rs_rel_path(bh)
+        let candidates: [str; 7] = [
+            "${pso_manifest.PRECOMPILED_RECIPES}/$blob_rel",
+            blob_rel,
+            "manifest/$dxil_rel",
+            dxil_rel,
+            "manifest/inputs/${bh.shard_prefix()}/${bh.to_hex()}.bin",
+            "manifest/$rs_rel",
+            rs_rel,
+        ]
+        for ci in 0u64..7u64 {
+            if by_rel_path.lookup(candidates[ci]) is .Some(idx) {
+                return .Some(idx)
+            }
+        }
+    }
+    .None
+}
+
+priv fn check_index_staleness(
+    index: shader_cache.PrecompileIndex,
+    target_platform: shader_types.ApplePlatform,
+    target_min_os: str,
+    opts: PrewarmOptions,
+) -> Option<str> fails { IosSignError } {
+    let idx_ver = try { shader_types.parse_os_version(index.minimum_os)? } catch {
+        e => fail .InvalidCache { message: e.message() }
+    }
+    let tgt_ver = try { shader_types.parse_os_version(target_min_os)? } catch {
+        e => fail .InvalidConfig { message: e.message() }
+    }
+    if index.platform != target_platform {
+        return .Some("index targets ${index.platform.as_str()}, expected ${target_platform.as_str()}")
+    }
+    if opts.require_exact_min_os {
+        if idx_ver != tgt_ver {
+            return .Some("index minimum_os ${index.minimum_os} differs from target $target_min_os")
+        }
+    } else if shader_types.os_version_gt(idx_ver, tgt_ver) {
+        return .Some("index minimum_os ${index.minimum_os} exceeds target $target_min_os")
+    }
+    if opts.expected_namespace is .Some(want_ns) && !want_ns.is_empty() && index.bundle.ns != want_ns {
+        return .Some("index namespace '${index.bundle.ns}' differs from expected '$want_ns'")
+    }
+    if opts.expected_game_toml_hash is .Some(want_h) && !want_h.is_zero() && index.game_toml_hash != want_h {
+        return .Some("index game.toml hash mismatch")
+    }
+    .None
+}
+
+priv fn plan_pso_prewarm_inner(
+    manifest: pso_manifest.PortablePsoManifest,
+    index: shader_cache.PrecompileIndex,
+    opts: PrewarmOptions,
+    disk_states: Map<u64, DiskEntryState>,
+) -> PrewarmPlan fails { IosSignError } {
+    if opts.require_clean_tail && !manifest.clean_tail {
+        fail .InvalidManifest {
+            message: "manifest '${manifest.dir}' has a torn or corrupt trailing record"
+        }
+    }
+    let target_platform = opts.target_platform ?? index.platform
+    let target_min_os = match opts.target_min_os {
+        .Some(v) if !v.is_empty() => v.clone()
+        _ => index.minimum_os.clone()
+    }
+    let index_stale_reason = check_index_staleness(index, target_platform, target_min_os, opts)?
+
+    // Build lookup indexes over `index.entries`.
+    let by_shader_key: Map<shader_types.Hash128, u64> = Map.with_capacity(index.entries.len())
+    let by_rel_path: Map<str, u64> = Map.with_capacity(index.entries.len())
+    for i in 0u64..index.entries.len() {
+        let ent = index.entries[i]
+        by_rel_path.insert(ent.rel_path.clone(), i)
+        if ent.shader_key is .Some(sk) {
+            by_shader_key.insert(sk, i)
+        }
+    }
+
+    // Build optional Direct3D dxil_hash -> compiled shader key mapping from `records.aw2m`.
+    let d3d_map: Map<shader_types.Hash128, Vec<shader_types.Hash128>> = Map.new()
+    for i in 0u64..opts.shader_manifest_entries.len() {
+        let sme = opts.shader_manifest_entries[i]
+        if sme.kind is .Direct3D {
+            let list = d3d_map.get_cloned(sme.dxil_hash) ?? []
+            push_unique_hash(mut list, sme.key)
+            d3d_map.insert(sme.dxil_hash, move list)
+        }
+    }
+
+    let total_records = manifest.entries.len()
+    let deduped = pso_manifest.ManifestIndex.from_manifest(manifest)
+    let unique_records = deduped.len()
+    let duplicate_records = total_records - unique_records
+    let manifest_digest = deduped.content_digest()
+
+    let jobs: Vec<PrewarmJob> = Vec.with_capacity(unique_records)
+    let all_missing: Vec<shader_types.Hash128> = []
+    let all_stale: Vec<shader_types.Hash128> = []
+    let all_unsupported: Vec<str> = []
+    let ready_count: u64 = 0
+    let missing_count: u64 = 0
+    let stale_count: u64 = 0
+    let unsupported_count: u64 = 0
+    let ready_overhead_total: u64 = 0
+    let ready_entry_indices: Set<u64> = Set.new()
+    let ready_blob_bytes_total: u64 = 0
+
+    let entries = deduped.entries_view()
+    for ei in 0u64..entries.len() {
+        let entry = entries[ei]
+        let r = entry.recipe
+        let kind = r.kind_name()
+        let renderer_key = r.renderer_key()
+        let unsupported = check_unsupported_stages(r, target_platform, index.bundle.gpu_family, opts)
+        let reqs = collect_recipe_requirements(r, index.bundle.ns, d3d_map)
+
+        let required: Vec<shader_types.Hash128> = []
+        let present: Vec<shader_types.Hash128> = []
+        let missing: Vec<shader_types.Hash128> = []
+        let stale: Vec<shader_types.Hash128> = []
+        let job_matched_entries: Set<u64> = Set.new()
+        let job_blob_bytes: u64 = 0
+        let stale_reason: Option<str> = .None
+
+        for ri in 0u64..reqs.len() {
+            let req = reqs[ri]
+            push_unique_hash(mut required, req.display_hash)
+            match lookup_req_in_index(req, by_shader_key, by_rel_path) {
+                .None => {
+                    push_unique_hash(mut missing, req.display_hash)
+                    push_unique_hash(mut all_missing, req.display_hash)
+                }
+                .Some(idx) => {
+                    let ient = index.entries[idx]
+                    let dstate = disk_states.lookup(idx) ?? .Ok
+                    if dstate is .Missing {
+                        push_unique_hash(mut missing, req.display_hash)
+                        push_unique_hash(mut all_missing, req.display_hash)
+                        continue
+                    }
+                    let is_stale = false
+                    if dstate is .Stale {
+                        is_stale = true
+                        if stale_reason.is_none() { stale_reason = .Some("on-disk shader differs from precompile index") }
+                    } else if opts.stale_keys.contains(req.display_hash)
+                        || (ient.shader_key is .Some(sk) && opts.stale_keys.contains(sk))
+                    {
+                        is_stale = true
+                        if stale_reason.is_none() { stale_reason = .Some("shader key marked stale") }
+                    } else if index_stale_reason is .Some(reason) {
+                        is_stale = true
+                        if stale_reason.is_none() { stale_reason = .Some(reason.clone()) }
+                    } else if ient.size_bytes == 0 {
+                        is_stale = true
+                        if stale_reason.is_none() { stale_reason = .Some("indexed shader entry has zero size") }
+                    } else if ient.producer is .Some(prod) {
+                        let allowed_naga = req.is_portable_naga && prod == .Naga && index.policy != .Msc
+                        if !allowed_naga && !index.policy.accepts(prod) {
+                            is_stale = true
+                            if stale_reason.is_none() {
+                                stale_reason = .Some("producer '${prod.as_str()}' incompatible with policy '${index.policy.as_str()}'")
+                            }
+                        }
+                    }
+                    if is_stale {
+                        push_unique_hash(mut stale, req.display_hash)
+                        push_unique_hash(mut all_stale, req.display_hash)
+                    } else {
+                        push_unique_hash(mut present, req.display_hash)
+                        if job_matched_entries.insert(idx) {
+                            job_blob_bytes = std.u64.saturating_add(job_blob_bytes, ient.size_bytes)
+                        }
+                    }
+                }
+            }
+        }
+
+        required.sort_unstable()
+        present.sort_unstable()
+        missing.sort_unstable()
+        stale.sort_unstable()
+
+        for ui in 0u64..unsupported.len() {
+            push_unique_str(mut all_unsupported, unsupported[ui])
+        }
+
+        let arch_key: pso_manifest.ExpectedCacheKey = if is_compute_archive_recipe(r) {
+            .Compute { key: entry.key }
+        } else {
+            .Render { key: entry.key }
+        }
+        let already_archived = archive_contains_key(opts.existing_archives.view_of(), arch_key)
+
+        let status: PrewarmJobStatus = .Ready
+        let reason: Option<str> = .None
+        let est_bytes: u64 = 0
+        if !unsupported.is_empty() {
+            status = .UnsupportedStage
+            unsupported_count += 1
+            reason = .Some("unsupported stage(s): ${std.text.join(unsupported, ", ")}")
+        } else if !missing.is_empty() {
+            status = .MissingShaders
+            missing_count += 1
+            reason = .Some("${missing.len()} required shader blob(s) missing from precompile index")
+        } else if !stale.is_empty() {
+            status = .StaleShaders
+            stale_count += 1
+            reason = stale_reason
+        } else {
+            status = .Ready
+            ready_count += 1
+            let overhead = recipe_overhead_bytes(r)
+            est_bytes = std.u64.saturating_add(overhead, job_blob_bytes)
+            ready_overhead_total = std.u64.saturating_add(ready_overhead_total, overhead)
+            for matched_idx in job_matched_entries.items_view() {
+                if ready_entry_indices.insert(matched_idx) {
+                    ready_blob_bytes_total = std.u64.saturating_add(
+                        ready_blob_bytes_total,
+                        index.entries[matched_idx].size_bytes,
+                    )
+                }
+            }
+        }
+
+        jobs.push(PrewarmJob {
+            key: entry.key
+            renderer_key
+            kind
+            status
+            already_archived
+            required_shaders: move required
+            present_shaders: move present
+            missing_shaders: move missing
+            stale_shaders: move stale
+            unsupported_stages: move unsupported
+            estimated_bytes: est_bytes
+            reason
+        })
+    }
+
+    jobs.sort_by { a, b =>
+        if a.key < b.key {
+            .Less
+        } else if a.key > b.key {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    all_missing.sort_unstable()
+    all_missing.dedup()
+    all_stale.sort_unstable()
+    all_stale.dedup()
+    all_unsupported.sort()
+    factory_doctor.dedup_sorted_strs(mut all_unsupported)
+
+    PrewarmPlan {
+        archive_compiled: false
+        manifest_dir: manifest.dir.clone()
+        manifest_clean_tail: manifest.clean_tail
+        manifest_digest
+        index_namespace: index.bundle.ns.clone()
+        index_platform: index.platform
+        index_minimum_os: index.minimum_os.clone()
+        total_records
+        unique_records
+        duplicate_records
+        ready_count
+        missing_count
+        stale_count
+        unsupported_count
+        missing_shaders: move all_missing
+        stale_shaders: move all_stale
+        unsupported_stages: move all_unsupported
+        estimated_archive_bytes: std.u64.saturating_add(ready_overhead_total, ready_blob_bytes_total)
+        jobs
+    }
+}
+
+/// Produce a deterministic `PrewarmPlan` from a parsed `PortablePsoManifest` and `PrecompileIndex`.
+/// Never touches the filesystem or compiles an `MTL4Archive` (`archive_compiled` is always `false`).
+pub fn plan_pso_prewarm(
+    manifest: pso_manifest.PortablePsoManifest,
+    index: shader_cache.PrecompileIndex,
+    opts: PrewarmOptions,
+) -> PrewarmPlan fails { IosSignError } {
+    plan_pso_prewarm_inner(manifest, index, opts, Map.new())?
+}
+
+/// Pure helper parsing `records.p2m` bytes and `precompiled.tsv` text, then invoking `plan_pso_prewarm`.
+pub fn plan_pso_prewarm_from_bytes(
+    manifest_dir: str,
+    records_bytes: [u8],
+    precompiled_root: str,
+    index_text: str,
+    opts: PrewarmOptions,
+) -> PrewarmPlan fails { IosSignError } {
+    let manifest = pso_manifest.PortablePsoManifest.from_bytes(manifest_dir, records_bytes)
+    let index = try { shader_cache.PrecompileIndex.parse(precompiled_root, index_text)? } catch {
+        e => fail map_cache_err(e)
+    }
+    plan_pso_prewarm(manifest, index, opts)?
+}
+
+/// Load `<manifest_dir>/records.p2m` and `<precompiled_root>/precompiled.tsv` via bounded
+/// no-follow I/O, optionally verify referenced on-disk entry sizes/hashes, and emit a `PrewarmPlan`.
+pub fn plan_pso_prewarm_from_dir(
+    manifest_dir: str,
+    precompiled_root: str,
+    opts: PrewarmOptions,
+) -> PrewarmPlan needs { std.sys.Fs } fails { IosSignError } {
+    validate_cli_path(manifest_dir)?
+    validate_cli_path(precompiled_root)?
+    if !shader_cache.is_dir_nofollow(manifest_dir) {
+        fail .InvalidManifest { message: "manifest directory not found or is a symlink: '$manifest_dir'" }
+    }
+    let records_path = std.path.join(manifest_dir, pso_manifest.RECORDS_FILE)
+    let records_bytes = read_regular_bounded(records_path, MAX_PSO_RECORDS_BYTES)?
+    let manifest = pso_manifest.PortablePsoManifest.from_bytes(manifest_dir, records_bytes.view_of())
+    let index = try { shader_cache.PrecompileIndex.load(precompiled_root)? } catch {
+        e => fail map_cache_err(e)
+    }
+
+    let disk_states: Map<u64, DiskEntryState> = Map.new()
+    if opts.verify_disk_files || opts.verify_disk_hashes {
+        for i in 0u64..index.entries.len() {
+            let ent = index.entries[i]
+            let full = try { shader_cache.join_safe_relative(precompiled_root, ent.rel_path)? } catch {
+                e => fail map_cache_err(e)
+            }
+            match (try std.sys.Fs.lstat(full)) {
+                .Err(e) if e.kind is .NotFound => disk_states.insert(i, .Missing)
+                .Err(e) => fail map_io_err(full, "lstat", e)
+                .Ok(st) if !(st.kind is .File) => disk_states.insert(i, .Stale)
+                .Ok(st) if st.len != ent.size_bytes => disk_states.insert(i, .Stale)
+                .Ok(_) => {
+                    if opts.verify_disk_hashes {
+                        let raw = try {
+                            shader_cache.read_regular_bytes(full, shader_cache.MAX_CACHE_ENTRY_BYTES)?
+                        } catch {
+                            e => fail map_cache_err(e)
+                        }
+                        if shader_types.hash128(raw.view_of()) != ent.hash {
+                            disk_states.insert(i, .Stale)
+                        } else {
+                            disk_states.insert(i, .Ok)
+                        }
+                    } else {
+                        disk_states.insert(i, .Ok)
+                    }
+                }
+            }
+        }
+    }
+    plan_pso_prewarm_inner(manifest, index, opts, disk_states)?
+}
+
+// --- RFC 8259 JSON serialization (via `std.json.Writer` & `factory_json`) ---
+
+priv fn write_hash_array(mut w: std.json.Writer, key: str, hashes: [shader_types.Hash128]) {
+    w.key(key)
+    w.begin_array()
+    for i in 0u64..hashes.len() {
+        w.str(hashes[i].to_hex())
+    }
+    w.end_array()
+}
+
+/// Write `plan` into a `std.json.Writer` as a deterministic RFC 8259 JSON object.
+pub fn write_prewarm_plan_json(mut w: std.json.Writer, plan: PrewarmPlan) {
+    w.begin_object()
+    w.field_bool("archive_compiled", false)
+    w.field_str("manifest_dir", plan.manifest_dir)
+    w.field_bool("manifest_clean_tail", plan.manifest_clean_tail)
+    w.field_str("manifest_digest", plan.manifest_digest.to_hex())
+    w.field_str("index_namespace", plan.index_namespace)
+    w.field_str("index_platform", plan.index_platform.as_str())
+    w.field_str("index_minimum_os", plan.index_minimum_os)
+    w.field_u64("total_records", plan.total_records)
+    w.field_u64("unique_records", plan.unique_records)
+    w.field_u64("duplicate_records", plan.duplicate_records)
+    w.field_u64("ready_count", plan.ready_count)
+    w.field_u64("missing_count", plan.missing_count)
+    w.field_u64("stale_count", plan.stale_count)
+    w.field_u64("unsupported_count", plan.unsupported_count)
+    w.field_bool("complete", plan.is_complete())
+    write_hash_array(mut w, "missing_shaders", plan.missing_shaders.view_of())
+    write_hash_array(mut w, "stale_shaders", plan.stale_shaders.view_of())
+    factory_json.write_str_array(mut w, "unsupported_stages", plan.unsupported_stages.view_of())
+    w.field_u64("estimated_archive_bytes", plan.estimated_archive_bytes)
+    w.key("jobs")
+    w.begin_array()
+    for i in 0u64..plan.jobs.len() {
+        let job = plan.jobs[i]
+        w.begin_object()
+        w.field_str("key", job.key.to_hex())
+        w.field_str("renderer_key", job.renderer_key.to_hex())
+        w.field_str("kind", job.kind)
+        w.field_str("status", job.status.as_str())
+        w.field_bool("already_archived", job.already_archived)
+        write_hash_array(mut w, "required_shaders", job.required_shaders.view_of())
+        write_hash_array(mut w, "present_shaders", job.present_shaders.view_of())
+        write_hash_array(mut w, "missing_shaders", job.missing_shaders.view_of())
+        write_hash_array(mut w, "stale_shaders", job.stale_shaders.view_of())
+        factory_json.write_str_array(mut w, "unsupported_stages", job.unsupported_stages.view_of())
+        w.field_u64("estimated_bytes", job.estimated_bytes)
+        factory_json.write_nullable_str(mut w, "reason", job.reason)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// Serialize `plan` to compact single-line RFC 8259 JSON.
+pub fn PrewarmPlan.to_json(plan: PrewarmPlan) -> str {
+    let w = std.json.Writer.with_capacity(512 + plan.jobs.len() * 256)
+    write_prewarm_plan_json(mut w, plan)
+    w.finish()
+}
+
+/// Serialize `plan` to 2-space pretty-printed RFC 8259 JSON.
+pub fn PrewarmPlan.to_json_pretty(plan: PrewarmPlan) -> str {
+    factory_json.pretty_from_compact(plan.to_json())
+}

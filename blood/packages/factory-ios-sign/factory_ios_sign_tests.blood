@@ -1,0 +1,1075 @@
+/// Unit and temporary-directory tests for `factory_ios_sign`.
+///
+/// Uses strictly synthetic identities, Team IDs (`TEAM000001`), UUIDs, UDIDs,
+/// CMS wrappers, Mach-O headers, PE32+ headers, and shader digests — zero
+/// personal identifiers, zero real certificates, zero subprocess execution.
+namespace factory_ios_sign
+
+// --- Synthetic test fixture helpers ---
+
+priv fn push_u32_le(mut b: std.bytes.Bytes, v: u32) {
+    b.push_byte((v & 0xFFu32).to_u8())
+    b.push_byte(((v >> 8) & 0xFFu32).to_u8())
+    b.push_byte(((v >> 16) & 0xFFu32).to_u8())
+    b.push_byte(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn make_build_version(platform: u32, minos: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(24)
+    push_u32_le(mut b, factory_bundle.LC_BUILD_VERSION)
+    push_u32_le(mut b, 24u32)
+    push_u32_le(mut b, platform)
+    push_u32_le(mut b, minos)
+    push_u32_le(mut b, minos)
+    push_u32_le(mut b, 0u32)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_load_dylib(name: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_u32_le(mut b, factory_bundle.LC_LOAD_DYLIB)
+    push_u32_le(mut b, 0u32)
+    push_u32_le(mut b, 24u32)
+    push_u32_le(mut b, 0u32)
+    push_u32_le(mut b, 0x0001_0000u32)
+    push_u32_le(mut b, 0x0001_0000u32)
+    b.push_str(name)
+    b.push_byte(0u8)
+    let rem = b.len() & 7
+    if rem != 0 {
+        for _ in 0u64..(8 - rem) {
+            b.push_byte(0u8)
+        }
+    }
+    let sz = b.len().to_u32()
+    let raw = std.bytes.Bytes.into_vec(move b)
+    let s = raw.items.slice_mut(0, raw.len())
+    std.bytes.store_u32_le_slice(mut s, 4, sz)
+    raw
+}
+
+priv fn make_macho(cputype: u32, filetype: u32, cmds: [Vec<u8>]) -> Vec<u8> {
+    let sizeofcmds: u32 = 0u32
+    for i in 0u64..cmds.len() {
+        sizeofcmds += cmds[i].len().to_u32()
+    }
+    let b = std.bytes.Bytes.with_capacity(32 + sizeofcmds.to_u64())
+    push_u32_le(mut b, factory_bundle.MH_MAGIC_64)
+    push_u32_le(mut b, cputype)
+    push_u32_le(mut b, factory_bundle.CPU_SUBTYPE_ARM64_ALL)
+    push_u32_le(mut b, filetype)
+    push_u32_le(mut b, cmds.len().to_u32())
+    push_u32_le(mut b, sizeofcmds)
+    push_u32_le(mut b, 0u32)
+    push_u32_le(mut b, 0u32)
+    for i in 0u64..cmds.len() {
+        b.push_bytes(cmds[i].view_of())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_minimal_pe64(is_dll: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.resize(0x200, 0u8)
+    let v = std.bytes.Bytes.into_vec(move b)
+    let s = v.items.slice_mut(0, v.len())
+    s[0] = 'M'
+    s[1] = 'Z'
+    std.bytes.store_u32_le_slice(mut s, 0x3C, 0x80u32) // e_lfanew
+    s[0x80] = 'P'
+    s[0x81] = 'E'
+    std.bytes.store_u16_le_slice(mut s, 0x84, 0x8664u16) // AMD64
+    std.bytes.store_u16_le_slice(mut s, 0x86, 0u16) // NumberOfSections
+    std.bytes.store_u16_le_slice(mut s, 0x94, 0xF0u16) // SizeOfOptionalHeader
+    let chars: u16 = if is_dll { 0x2022u16 } else { 0x0022u16 }
+    std.bytes.store_u16_le_slice(mut s, 0x96, chars)
+    std.bytes.store_u16_le_slice(mut s, 0x98, 0x020Bu16) // PE32+
+    std.bytes.store_u32_le_slice(mut s, 0x98 + 32, 0x1000u32) // SectionAlignment
+    std.bytes.store_u32_le_slice(mut s, 0x98 + 36, 0x200u32) // FileAlignment
+    std.bytes.store_u32_le_slice(mut s, 0x98 + 56, 0x2000u32) // SizeOfImage
+    std.bytes.store_u32_le_slice(mut s, 0x98 + 60, 0x200u32) // SizeOfHeaders
+    std.bytes.store_u32_le_slice(mut s, 0x98 + 108, 16u32) // NumberOfRvaAndSizes
+    v
+}
+
+priv fn make_synthetic_mobileprovision(plist_xml: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    // Synthetic opaque CMS-like DER prefix (not a real certificate or signature).
+    b.push_bytes([0x30u8, 0x82u8, 0x04u8, 0x00u8, 0x06u8, 0x09u8, 0x2Au8, 0x86u8, 0x48u8, 0x00u8, 0xFFu8])
+    b.push_str(plist_xml)
+    // Trailing synthetic ASN.1 padding bytes.
+    b.push_bytes([0x31u8, 0x00u8, 0x00u8, 0xDEu8, 0xADu8])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_compute_entry(rs: shader_types.Hash128, cs: shader_types.Hash128) -> pso_manifest.PsoManifestEntry {
+    let recipe = pso_manifest.PsoRecipe.Compute {
+        rs_hash: rs
+        cs_hash: cs
+        pin_tg: false
+        immut_opt: false
+    }
+    let payload = pso_manifest.encode_recipe(recipe)
+    pso_manifest.PsoManifestEntry {
+        key: shader_types.hash128(payload.view_of())
+        recipe
+    }
+}
+
+priv fn make_geometry_entry(
+    rs: shader_types.Hash128,
+    vs: shader_types.Hash128,
+    gs: shader_types.Hash128,
+) -> pso_manifest.PsoManifestEntry {
+    let recipe = pso_manifest.PsoRecipe.Geometry {
+        rs_hash: rs
+        vs_hash: vs
+        gs_hash: gs
+        ps_hash: .None
+        blend: pso_manifest.PortableBlendDesc.default()
+        sample_mask: std.u32.MAX
+        input_layout: []
+        strip_cut: 0u32
+        topology_type: 3u32
+        rtv_formats: [28u32]
+        dsv_format: 0u32
+        sample_count: 1u32
+        immut_opt: false
+        pso_opt_v2: false
+    }
+    let payload = pso_manifest.encode_recipe(recipe)
+    pso_manifest.PsoManifestEntry {
+        key: shader_types.hash128(payload.view_of())
+        recipe
+    }
+}
+
+priv fn make_test_index(
+    ns: str,
+    platform: shader_types.ApplePlatform,
+    min_os: str,
+    entries: [shader_cache.PrecompileEntry],
+) -> shader_cache.PrecompileIndex fails { shader_cache.CacheError } {
+    let bundle = pso_manifest.PrecompiledBundle {
+        root: "cache"
+        ns: ns.clone()
+        gpu_family: 1009u32
+        moltenvk: false
+        requests: 0
+        recipes: 0
+    }
+    shader_cache.PrecompileIndex.new(
+        .V2,
+        bundle,
+        min_os,
+        shader_types.Hash128.zero(),
+        .Native,
+        platform,
+        entries,
+    )?
+}
+
+priv fn make_shader_entry(
+    ns: str,
+    key: shader_types.Hash128,
+    size_bytes: u64,
+    content_hash: shader_types.Hash128,
+    producer: shader_types.ShaderProducer,
+) -> shader_cache.PrecompileEntry {
+    shader_cache.PrecompileEntry {
+        hash: content_hash
+        size_bytes
+        rel_path: "$ns/${key.shard_prefix()}/${key.to_hex()}.aw2s"
+        producer: .Some(producer)
+        shader_key: .Some(key)
+    }
+}
+
+// --- 1. Bundle ID, Team ID, and CLI path safety ---
+
+test "bundle id validation enforces apple reverse dns rules" {
+    assert is_valid_reverse_dns_bundle_id("com.example.demo")
+    assert is_valid_reverse_dns_bundle_id("org.example.sub-app.v2")
+    assert is_valid_reverse_dns_bundle_id("com.portfactory.standalone.101")
+    assert is_valid_reverse_dns_bundle_id("io.Example.App")
+
+    assert !is_valid_reverse_dns_bundle_id("")
+    assert !is_valid_reverse_dns_bundle_id("singlelabel")
+    assert !is_valid_reverse_dns_bundle_id(".com.example")
+    assert !is_valid_reverse_dns_bundle_id("com.example.")
+    assert !is_valid_reverse_dns_bundle_id("com..example")
+    assert !is_valid_reverse_dns_bundle_id("com.-bad.app")
+    assert !is_valid_reverse_dns_bundle_id("com.bad-.app")
+    assert !is_valid_reverse_dns_bundle_id("123.example.app")
+    assert !is_valid_reverse_dns_bundle_id("com.example.*")
+    assert !is_valid_reverse_dns_bundle_id("com.example_app")
+    assert !is_valid_reverse_dns_bundle_id("com.example app")
+    assert (try validate_bundle_id("com.example.*")) is .Err(.InvalidBundleId { .. })
+    assert (try validate_bundle_id("com.bad-.app")) is .Err(.InvalidBundleId { .. })
+
+    assert is_valid_team_id("TEAM000001")
+    assert !is_valid_team_id("")
+    assert !is_valid_team_id("team000001")
+    assert !is_valid_team_id("TEAM-00001")
+}
+
+test "cli path validator rejects leading dash nul and control chars" {
+    assert (try validate_cli_path("build/Demo.app")).is_ok()
+    assert (try validate_cli_path("path/with spaces/App.ipa")).is_ok()
+    assert (try validate_cli_path("")).is_err()
+    assert (try validate_cli_path("-rf")).is_err()
+    assert (try validate_cli_path("--force")).is_err()
+    assert (try validate_cli_path("bad\x00path")).is_err()
+    assert (try validate_cli_path("bad\npath")).is_err()
+    assert (try ditto_command("-bad", "dst")).is_err()
+    assert (try ditto_command("src", "-bad")).is_err()
+    assert (try zip_ipa_command("-stage", "Payload", "out/App.ipa")).is_err()
+    assert (try zip_ipa_command("stage", "../Payload", "out/App.ipa")).is_err()
+    assert (try zip_ipa_command("stage", "Payload", "out/App.zip")).is_err()
+    assert (try zip_ipa_command("stage", "Payload", "-out.ipa")).is_err()
+}
+
+// --- 2. iOS Info.plist, entitlements, and bundle planner ---
+
+test "ios info plist renders required keys escapes xml and honors families" {
+    let cfg = IosBundleConfig {
+        app_name: "Demo & <Sample>"
+        bundle_id: "com.example.demo"
+        version: "4.2.1"
+        short_version: "1.2"
+        min_ios_version: "26.0"
+        device_families: [.IPhone]
+        game_mode: false
+        supported_game_controllers: ["MicroGamepad", "ExtendedGamepad"]
+        pe_path: "games/demo/App.exe"
+        static_aot_objects: ["aot/app.exe.aot.o"]
+        game_dir: "games/demo"
+        shader_namespace: .Some("pf2-native-0123456789abcdef0123456789abcdef")
+    }
+    let xml = render_ios_info_plist(cfg)?
+    assert xml.contains("<string>Demo &amp; &lt;Sample&gt;</string>")
+    assert xml.contains("<key>LSRequiresIPhoneOS</key>")
+    assert xml.contains("<string>arm64</string>")
+    assert xml.contains("<string>metal</string>")
+    assert xml.contains("<key>UIApplicationSupportsIndirectInputEvents</key>")
+    assert xml.contains("<key>GCSupportedGameControllers</key>")
+    assert xml.contains("<key>ProfileName</key>")
+    assert xml.contains("<string>ExtendedGamepad</string>")
+    assert xml.contains("<key>GCSupportsControllerUserInteraction</key>")
+    assert xml.contains("<key>GCSupportsGameMode</key>\n\t<false/>")
+    assert xml.contains("<key>LSSupportsGameMode</key>\n\t<false/>")
+    assert xml.contains("<key>UISupportedInterfaceOrientations</key>")
+    assert !xml.contains("UISupportedInterfaceOrientations~ipad")
+    assert xml.contains("<key>PortStaticAOTModules</key>\n\t<string>1</string>")
+    assert xml.contains("<key>PortShaderNamespace</key>")
+    // Round-trip through strict XML plist parser.
+    let parsed = factory_doctor.plist_xml.parse_xml(xml)?
+    let .Some(dict) = parsed.as_dict() else {
+        assert false
+        return
+    }
+    assert dict.get("CFBundleDisplayName") is .Some(.String("Demo & <Sample>"))
+    let .Some(.Array(fams)) = dict.get("UIDeviceFamily") else {
+        assert false
+        return
+    }
+    assert fams.len() == 1
+    assert fams[0].as_int() == .Some(1i64)
+
+    // Reserved flat executable name collision gets renamed automatically, explicit collision rejected.
+    assert derive_ios_executable_name("Game") == "GameHost"
+    assert derive_ios_executable_name("Info.plist") == "Infoplist"
+    let bad_ver = IosBundleConfig {
+        app_name: "Demo"
+        bundle_id: "com.example.demo"
+        min_ios_version: "18.5"
+        pe_path: "games/demo/App.exe"
+        game_dir: "games/demo"
+    }
+    assert (try render_ios_info_plist(bad_ver)).is_err()
+}
+
+test "entitlements reject allow jit on ios and render deterministic sorted xml" {
+    // iOS rejects allow-jit, allow-unsigned-executable-memory, disable-library-validation, hardened_runtime.
+    let jit_ios = EntitlementsSpec { platform: .IOs, allow_jit: true }
+    assert (try jit_ios.render_xml()) is .Err(.ForbiddenEntitlement { .. })
+    let uem_ios = EntitlementsSpec { platform: .IOs, allow_unsigned_executable_memory: true }
+    assert (try uem_ios.render_xml()) is .Err(.ForbiddenEntitlement { .. })
+    let jit_sim = EntitlementsSpec { platform: .IOsSimulator, allow_jit: true }
+    assert (try jit_sim.render_xml()) is .Err(.ForbiddenEntitlement { .. })
+    let extra_jit = EntitlementsSpec {
+        platform: .IOs
+        extra_bools: [("com.apple.security.cs.allow-jit", false)]
+    }
+    assert (try extra_jit.render_xml()) is .Err(.ForbiddenEntitlement { .. })
+    let dlv_ios = EntitlementsSpec { platform: .IOs, disable_library_validation: true }
+    assert (try dlv_ios.render_xml()) is .Err(.ForbiddenEntitlement { .. })
+    let hr_ios = EntitlementsSpec { platform: .IOs, hardened_runtime: true }
+    assert (try hr_ios.render_xml()).is_err()
+
+    // Valid iOS entitlements render sorted keys with strict XML escaping.
+    let ios_ent = EntitlementsSpec.ios("TEAM000001", "com.example.demo")?
+    ios_ent.get_task_allow = .Some(true)
+    ios_ent.increased_memory_limit = true
+    ios_ent.extended_virtual_addressing = true
+    ios_ent.extra_strings = [("com.example.note", "a & b < c")]
+    let ios_xml = ios_ent.render_xml()?
+    let p_app = ios_xml.find("<key>application-identifier</key>")?
+    let p_ext = ios_xml.find("<key>com.apple.developer.kernel.extended-virtual-addressing</key>")?
+    let p_inc = ios_xml.find("<key>com.apple.developer.kernel.increased-memory-limit</key>")?
+    let p_team = ios_xml.find("<key>com.apple.developer.team-identifier</key>")?
+    let p_gta = ios_xml.find("<key>get-task-allow</key>")?
+    assert p_app < p_ext && p_ext < p_inc && p_inc < p_team && p_team < p_gta
+    assert ios_xml.contains("<string>TEAM000001.com.example.demo</string>")
+    assert ios_xml.contains("<string>a &amp; b &lt; c</string>")
+
+    // macOS permits allow-jit, allow-unsigned-executable-memory, disable-library-validation.
+    let mac_ent = EntitlementsSpec.macos()
+    mac_ent.allow_jit = true
+    mac_ent.allow_unsigned_executable_memory = true
+    mac_ent.disable_library_validation = true
+    let mac_xml = mac_ent.render_xml()?
+    assert mac_xml.contains(ENT_ALLOW_JIT)
+    assert mac_xml.contains(ENT_ALLOW_UNSIGNED_EXEC_MEM)
+    assert mac_xml.contains(ENT_DISABLE_LIBRARY_VALIDATION)
+    // macOS rejects iOS-only kernel memory entitlement.
+    mac_ent.increased_memory_limit = true
+    assert (try mac_ent.render_xml()) is .Err(.ForbiddenEntitlement { .. })
+}
+
+test "plan ios bundle produces deterministic ipa layout and rejects invalid inputs" {
+    let manifest = port_manifest.manifest.GameManifest.parse(
+        "[app]\nid = \"sample\"\nexe = \"Bin/App.exe\"\n[launch_env]\nLANG = \"en\"\n",
+    )
+    let cfg = IosBundleConfig {
+        app_name: "SampleApp"
+        bundle_id: "com.example.sample"
+        manifest: .Some(manifest)
+        pe_path: "games/sample/Bin/App.exe"
+        static_aot_objects: ["aot/b.dll.aot.o", "aot/a.exe.aot.o"]
+        game_dir: "games/sample"
+        game_files: ["data/z.bin", "Bin/App.exe", "data/a.bin"]
+        output_dir: "dist"
+        output_mode: .Ipa
+        team_id: .Some("TEAM000001")
+        increased_memory_limit: true
+        supports_extended_virtual_addressing: true
+        provisioning_profile_path: .Some("profiles/dev.mobileprovision")
+        signing_identity: .Some("Apple Development: Example Signer (TEAM000001)")
+        include_ditto_commands: true
+    }
+    let plan = plan_ios_bundle(cfg)?
+    assert plan.bundle_rel_root == "Payload/SampleApp.app"
+    assert plan.output_path == "dist/SampleApp.ipa"
+    assert plan.static_aot_objects == ["aot/a.exe.aot.o", "aot/b.dll.aot.o"]
+    assert plan.directories.contains("dist/SampleApp.stage/Payload")
+    assert plan.directories.contains("dist/SampleApp.stage/Payload/SampleApp.app/Game/Bin")
+    assert plan.directories.contains("dist/SampleApp.stage/Payload/SampleApp.app/Game/data")
+    assert plan.entitlements_xml.is_some()
+    // Last two commands: codesign then zip.
+    let ncmd = plan.commands.len()
+    assert ncmd >= 2
+    assert plan.commands[ncmd - 2].program == "codesign"
+    assert plan.commands[ncmd - 1].program == "/usr/bin/zip"
+    assert plan.commands[ncmd - 1].cwd == .Some("dist/SampleApp.stage")
+    assert plan.commands[ncmd - 1].args == ["-ryq", "../SampleApp.ipa", "Payload"]
+
+    // Empty static_aot_objects rejected when require_static_aot is true.
+    let no_aot = IosBundleConfig {
+        app_name: "SampleApp"
+        bundle_id: "com.example.sample"
+        pe_path: "games/sample/App.exe"
+        game_dir: "games/sample"
+    }
+    assert (try plan_ios_bundle(no_aot)).is_err()
+
+    // allow_dynamic_jit rejected.
+    let jit_cfg = IosBundleConfig {
+        app_name: "SampleApp"
+        bundle_id: "com.example.sample"
+        pe_path: "games/sample/App.exe"
+        static_aot_objects: ["aot/app.exe.aot.o"]
+        allow_dynamic_jit: true
+        game_dir: "games/sample"
+    }
+    assert (try plan_ios_bundle(jit_cfg)) is .Err(.ForbiddenEntitlement { .. })
+
+    // Forbidden extra entitlement key rejected.
+    let bad_extra = IosBundleConfig {
+        app_name: "SampleApp"
+        bundle_id: "com.example.sample"
+        pe_path: "games/sample/App.exe"
+        static_aot_objects: ["aot/app.exe.aot.o"]
+        game_dir: "games/sample"
+        extra_entitlement_keys: ["com.apple.security.cs.allow-jit"]
+    }
+    assert (try plan_ios_bundle(bad_extra)) is .Err(.ForbiddenEntitlement { .. })
+
+    // Non-.aot.o extension and secret launch_env rejected.
+    let bad_ext = IosBundleConfig {
+        app_name: "SampleApp"
+        bundle_id: "com.example.sample"
+        pe_path: "games/sample/App.exe"
+        static_aot_objects: ["aot/app.o"]
+        game_dir: "games/sample"
+    }
+    assert (try plan_ios_bundle(bad_ext)).is_err()
+
+    let secret_manifest = port_manifest.manifest.GameManifest.parse(
+        "[launch_env]\nAPI_TOKEN = \"placeholder\"\n",
+    )
+    let bad_env = IosBundleConfig {
+        app_name: "SampleApp"
+        bundle_id: "com.example.sample"
+        manifest: .Some(secret_manifest)
+        pe_path: "games/sample/App.exe"
+        static_aot_objects: ["aot/app.exe.aot.o"]
+        game_dir: "games/sample"
+    }
+    assert (try plan_ios_bundle(bad_env)).is_err()
+}
+
+test "static aot macho platform minos and pe validation" {
+    let ios_obj = make_macho(
+        factory_bundle.CPU_TYPE_ARM64,
+        factory_bundle.MH_OBJECT,
+        [make_build_version(factory_bundle.PLATFORM_IOS, 26u32 << 16)],
+    )
+    let ok = validate_static_aot_object_bytes("app.exe.aot.o", ios_obj.view_of(), .IOs, "26.0")?
+    assert ok.is_arm64 && ok.is_object
+    assert ok.platform_id == factory_bundle.PLATFORM_IOS
+    assert ok.platform_name == "iOS"
+    assert ok.minos_str == "26.0.0"
+
+    // macOS .aot.o rejected for iOS target.
+    let mac_obj = make_macho(
+        factory_bundle.CPU_TYPE_ARM64,
+        factory_bundle.MH_OBJECT,
+        [make_build_version(factory_bundle.PLATFORM_MACOS, 26u32 << 16)],
+    )
+    assert (try validate_static_aot_object_bytes("mac.aot.o", mac_obj.view_of(), .IOs, "26.0")) is .Err(.InvalidMacho { .. })
+
+    // iOS minos below 26.0 rejected; minos above target rejected.
+    let old_ios = make_macho(
+        factory_bundle.CPU_TYPE_ARM64,
+        factory_bundle.MH_OBJECT,
+        [make_build_version(factory_bundle.PLATFORM_IOS, 18u32 << 16)],
+    )
+    assert (try validate_static_aot_object_bytes("old.aot.o", old_ios.view_of(), .IOs, "26.0")) is .Err(.InvalidMacho { .. })
+    let new_ios = make_macho(
+        factory_bundle.CPU_TYPE_ARM64,
+        factory_bundle.MH_OBJECT,
+        [make_build_version(factory_bundle.PLATFORM_IOS, 27u32 << 16)],
+    )
+    assert (try validate_static_aot_object_bytes("new.aot.o", new_ios.view_of(), .IOs, "26.0")) is .Err(.InvalidMacho { .. })
+
+    // Executable leaking AppKit is rejected.
+    let leaky_exe = make_macho(
+        factory_bundle.CPU_TYPE_ARM64,
+        factory_bundle.MH_EXECUTE,
+        [
+            make_build_version(factory_bundle.PLATFORM_IOS, 26u32 << 16),
+            make_load_dylib("/System/Library/Frameworks/AppKit.framework/AppKit"),
+        ],
+    )
+    assert (try validate_ios_executable_bytes("Host", leaky_exe.view_of(), .IOs, "26.0")) is .Err(.InvalidMacho { .. })
+
+    // PE32+ executable accepted; DLL rejected.
+    assert (try validate_ios_pe_bytes("App.exe", make_minimal_pe64(false).view_of())).is_ok()
+    assert (try validate_ios_pe_bytes("Lib.dll", make_minimal_pe64(true).view_of())) is .Err(.InvalidPe { .. })
+}
+
+// --- 3. `security find-identity`, `devicectl`, and `.mobileprovision` parsers ---
+
+test "security find identity parser handles valid expired and deduplicates sections" {
+    let stdout = std.text.join([
+        "Policy: Code Signing",
+        "  1) 0123456789abcdef0123456789abcdef01234567 \"Apple Development: Example Signer (TEAM000001)\"",
+        "  2) AAAABBBBCCCCDDDDEEEEFFFF0000111122223333 \"Developer ID Application: Example Org (TEAM000001)\" (CSSMERR_TP_CERT_EXPIRED)",
+        "  3) 1111222233334444555566667777888899990000 \"Apple Distribution: Example Org (TEAM000001)\"",
+        "  not-an-entry) 0123456789abcdef0123456789abcdef01234567 \"Ignored\"",
+        "  4) SHORT \"Ignored\"",
+        "     3 identities found",
+        "",
+        "Valid identities only",
+        "  1) 0123456789abcdef0123456789abcdef01234567 \"Apple Development: Example Signer (TEAM000001)\"",
+        "  2) 1111222233334444555566667777888899990000 \"Apple Distribution: Example Org (TEAM000001)\"",
+        "     2 valid identities found",
+    ], "\n")
+    let ids = parse_find_identity_output(stdout)
+    assert ids.len() == 3
+    assert ids[0].sha1_hex == "0123456789ABCDEF0123456789ABCDEF01234567"
+    assert ids[0].valid && (ids[0].kind is .AppleDevelopment)
+    assert ids[1].sha1_hex == "AAAABBBBCCCCDDDDEEEEFFFF0000111122223333"
+    assert !ids[1].valid && (ids[1].kind is .DeveloperIdApplication)
+    assert ids[1].status == .Some("CSSMERR_TP_CERT_EXPIRED")
+    assert ids[2].valid && (ids[2].kind is .AppleDistribution)
+}
+
+test "devicectl json parser handles both coredevice schemas and preflight" {
+    let json = std.text.join([
+        "{\"result\":{\"devices\":[",
+        "{\"identifier\":\"00000000-0000-4000-8000-000000000001\",",
+        "\"properties\":{",
+        "\"hardware\":{\"fidelity\":\"physical\",\"osPlatform\":\"iOS\",\"marketingName\":\"Example Phone\",\"productType\":\"iPhone17,1\",\"udid\":\"00000000-000000000000001A\",\"internalStorageCapacity\":999999},",
+        "\"connection\":{\"pairingState\":\"paired\",\"state\":\"connected\",\"transportType\":\"wired\"},",
+        "\"software\":{\"osVersionNumber\":{\"stringValue\":\"26.1\"}},",
+        "\"state\":{\"name\":\"Test Phone\",\"developerModeStatus\":{\"enabled\":{\"mode\":1}},\"availableStorageCapacity\":4096}}},",
+        "{\"identifier\":\"00000000-0000-4000-8000-000000000002\",",
+        "\"connectionProperties\":{\"pairingState\":\"paired\",\"tunnelState\":\"unavailable\",\"transportType\":\"wired\"},",
+        "\"hardwareProperties\":{\"reality\":\"physical\",\"platform\":\"iOS\",\"marketingName\":\"Legacy Pad\",\"udid\":\"00000000-000000000000002B\"},",
+        "\"deviceProperties\":{\"name\":\"Old Pad\",\"osVersionNumber\":\"26.0\",\"developerModeStatus\":\"disabled\"}}",
+        "]}}",
+    ], "")
+    let devs = parse_devicectl_devices_json(json)?
+    assert devs.len() == 2
+    assert devs[0].udid == "00000000-000000000000001A"
+    assert devs[0].name == "Test Phone"
+    assert devs[0].model == "Example Phone"
+    assert devs[0].os_version == "26.1"
+    assert devs[0].state == "connected"
+    assert devs[0].free_bytes == .Some(4096u64)
+    assert (try devs[0].validate_for_install("26.0", 2048u64)).is_ok()
+    assert (try devs[0].validate_for_install("26.0", 8192u64)) is .Err(.DeviceRejected { .. })
+    assert (try devs[0].validate_for_install("27.0", 0u64)) is .Err(.DeviceRejected { .. })
+
+    assert devs[1].udid == "00000000-000000000000002B"
+    assert devs[1].model == "Legacy Pad"
+    assert devs[1].state == "unavailable"
+    assert (try devs[1].validate_for_install("26.0", 0u64)) is .Err(.DeviceRejected { .. })
+
+    // Invalid JSON rejected.
+    assert (try parse_devicectl_devices_json("{}")).is_err()
+    assert (try parse_devicectl_devices_json("{\"result\":{\"devices\":\"nope\"}}")).is_err()
+}
+
+test "mobileprovision extraction wildcard matching udid check and unverified cms flag" {
+    let plist = std.text.join([
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
+        "<plist version=\"1.0\">",
+        "<dict>",
+        "  <key>AppIDName</key><string>Example Wildcard</string>",
+        "  <key>CreationDate</key><date>2026-01-01T00:00:00Z</date>",
+        "  <key>DeveloperCertificates</key><array><data>AAAA</data></array>",
+        "  <key>Entitlements</key>",
+        "  <dict>",
+        "    <key>application-identifier</key><string>TEAM000001.com.example.*</string>",
+        "    <key>com.apple.developer.team-identifier</key><string>TEAM000001</string>",
+        "    <key>get-task-allow</key><true/>",
+        "  </dict>",
+        "  <key>ExpirationDate</key><date>2027-01-01T00:00:00Z</date>",
+        "  <key>Name</key><string>Example Dev Profile</string>",
+        "  <key>ProvisionedDevices</key><array><string>00000000-000000000000001A</string></array>",
+        "  <key>TeamIdentifier</key><array><string>TEAM000001</string></array>",
+        "  <key>TeamName</key><string>Example Organization</string>",
+        "  <key>UUID</key><string>00000000-0000-4000-8000-000000000009</string>",
+        "</dict>",
+        "</plist>",
+    ], "\n")
+    let wrapped = make_synthetic_mobileprovision(plist)
+    let prof = parse_mobileprovision_bytes(wrapped.view_of())?
+    assert !prof.cms_signature_verified
+    assert prof.name == "Example Dev Profile"
+    assert prof.team_name == "Example Organization"
+    assert prof.team_id() == .Some("TEAM000001")
+    assert prof.uuid == "00000000-0000-4000-8000-000000000009"
+    assert prof.app_id_name == "Example Wildcard"
+    assert prof.creation_date_iso == .Some("2026-01-01T00:00:00Z")
+    assert prof.expiration_date_iso == .Some("2027-01-01T00:00:00Z")
+    assert prof.developer_certificate_count == 1
+    assert prof.entitlement_keys().len() == 3
+
+    // Wildcard matching (exact segment boundary, no prefix spoofing).
+    assert prof.matches_bundle_id("com.example.demo")
+    assert prof.matches_bundle_id("com.example.sub.demo")
+    assert !prof.matches_bundle_id("com.example")
+    assert !prof.matches_bundle_id("com.example2.demo")
+    assert !prof.matches_bundle_id("org.other.demo")
+    assert prof.matches_bundle_id_with_prefix("TEAM000001", "com.example.demo")
+    assert !prof.matches_bundle_id_with_prefix("TEAM999999", "com.example.demo")
+
+    assert matches_app_id_pattern("TEAM000001.*", "com.anything.app")
+    assert matches_app_id_pattern("TEAM000001.com.example.exact", "com.example.exact")
+    assert !matches_app_id_pattern("TEAM000001.com.example.exact", "com.example.other")
+    assert !matches_app_id_pattern("TEAM000001.com.example*", "com.example2")
+    assert !matches_app_id_pattern("TEAM000001.com.*.app", "com.example.app")
+    assert !matches_app_id_pattern("TEAM*.com.example.*", "com.example.app")
+
+    // UDID membership (case-insensitive).
+    assert prof.includes_device("00000000-000000000000001a")
+    assert prof.includes_device("00000000-000000000000001A")
+    assert !prof.includes_device("00000000-000000000000002B")
+    assert !prof.includes_device("")
+
+    // Missing plist rejected.
+    assert (try parse_mobileprovision_bytes(b"not a provisioning profile at all")) is .Err(.InvalidProvisioningProfile { .. })
+    // Decoy <?xml prefix before real plist still succeeds via bounded retry.
+    let decoy = std.bytes.Bytes.new()
+    decoy.push_str("<?xml garbage ")
+    decoy.push_byte(0xFFu8)
+    decoy.push_str(plist)
+    decoy.push_bytes([0x00u8, 0x01u8])
+    let decoy_prof = parse_mobileprovision_bytes(std.bytes.Bytes.into_vec(move decoy).view_of())?
+    assert !decoy_prof.cms_signature_verified && decoy_prof.uuid == "00000000-0000-4000-8000-000000000009"
+}
+
+// --- 4. `codesign`, `devicectl`, `xcodebuild` argv builders & verify parser ---
+
+test "codesign devicectl and xcodebuild builders validate and reject adhoc ios" {
+    // macOS Developer ID with runtime + timestamp + entitlements.
+    let mac_cmd = codesign_sign_command(CodesignRequest {
+        platform: .MacOs
+        target_path: "dist/Demo.app"
+        identity: "Developer ID Application: Example Org (TEAM000001)"
+        entitlements_path: .Some("stage/demo.entitlements")
+        hardened_runtime: true
+        timestamp: true
+    })?
+    assert mac_cmd.program == "codesign"
+    assert mac_cmd.args == [
+        "--force", "--sign", "Developer ID Application: Example Org (TEAM000001)",
+        "--options", "runtime", "--timestamp",
+        "--entitlements", "stage/demo.entitlements", "dist/Demo.app",
+    ]
+
+    // Physical iOS rejects ad-hoc "-" by default, allows when explicitly offline, rejects --options runtime.
+    assert (try codesign_sign_command(CodesignRequest {
+        platform: .IOs
+        target_path: "dist/Demo.app"
+        identity: "-"
+    })) is .Err(.InvalidSigningConfig { .. })
+    assert (try codesign_sign_command(CodesignRequest {
+        platform: .IOs
+        target_path: "dist/Demo.app"
+        identity: "-"
+        allow_adhoc_ios_offline: true
+    })).is_ok()
+    assert (try codesign_sign_command(CodesignRequest {
+        platform: .IOs
+        target_path: "dist/Demo.app"
+        identity: "Apple Development: Example Signer (TEAM000001)"
+        hardened_runtime: true
+    })) is .Err(.InvalidSigningConfig { .. })
+    // Ad-hoc + timestamp rejected; leading-dash identity rejected; leading-dash target rejected.
+    assert (try codesign_sign_command(CodesignRequest {
+        platform: .MacOs
+        target_path: "dist/Demo.app"
+        identity: "-"
+        timestamp: true
+    })) is .Err(.InvalidSigningConfig { .. })
+    assert (try codesign_sign_command(CodesignRequest {
+        platform: .MacOs
+        target_path: "dist/Demo.app"
+        identity: "--force"
+    })) is .Err(.InvalidSigningConfig { .. })
+    assert (try codesign_sign_command(CodesignRequest {
+        platform: .MacOs
+        target_path: "-evil.app"
+        identity: "-"
+    })) is .Err(.InvalidPath { .. })
+
+    let vcmd = codesign_verify_command("dist/Demo.app")?
+    assert vcmd.args == ["--verify", "--deep", "--strict", "--verbose=2", "dist/Demo.app"]
+    assert (try codesign_verify_command("-dist/Demo.app")).is_err()
+
+    // devicectl install & launch.
+    let icmd = devicectl_install_app_command("00000000-000000000000001A", "dist/Demo.app", false)?
+    assert icmd.program == "xcrun"
+    assert icmd.args == ["devicectl", "device", "install", "app", "--device", "00000000-000000000000001A", "dist/Demo.app"]
+    assert (try devicectl_install_app_command("00000000-000000000000001A", "dist/Demo.app", true)) is .Err(.InvalidSigningConfig { .. })
+    assert (try devicectl_install_app_command("-dev", "dist/Demo.app", false)).is_err()
+
+    let lcmd = devicectl_launch_app_command("00000000-000000000000001A", "com.example.demo", ["--mode", "test"])?
+    assert lcmd.args == [
+        "devicectl", "device", "process", "launch",
+        "--device", "00000000-000000000000001A", "com.example.demo",
+        "--", "--mode", "test",
+    ]
+    assert (try devicectl_launch_app_command("00000000-000000000000001A", "not_a_bundle_id", [])).is_err()
+
+    // xcodebuild builder.
+    let xcmd = xcodebuild_command(XcodebuildSpec {
+        project_path: "ios/PortHost/PortHost.xcodeproj"
+        scheme: "PortHost"
+        derived_data_path: "stage/DerivedData"
+        output_dir: "stage/products"
+        product_name: "Demo"
+        bundle_id: "com.example.demo"
+        team_id: .Some("TEAM000001")
+    })?
+    assert xcmd.program == "xcodebuild"
+    assert xcmd.args.contains("DEVELOPMENT_TEAM=TEAM000001")
+    assert xcmd.args.contains("PRODUCT_BUNDLE_IDENTIFIER=com.example.demo")
+    assert xcmd.args[xcmd.args.len() - 1] == "build"
+    assert (try xcodebuild_command(XcodebuildSpec {
+        project_path: "-bad.xcodeproj"
+        scheme: "PortHost"
+        derived_data_path: "stage/DerivedData"
+        output_dir: "stage/products"
+        product_name: "Demo"
+        bundle_id: "com.example.demo"
+    })).is_err()
+}
+
+test "parse codesign verify output handles ok failures and empty fail closed" {
+    let ok_out = std.text.join([
+        "--prepared:dist/Demo.app/Frameworks/liba.dylib",
+        "--validated:dist/Demo.app/Frameworks/liba.dylib",
+        "dist/Demo.app: valid on disk",
+        "dist/Demo.app: satisfies its Designated Requirement",
+    ], "\n")
+    let ok_rep = parse_codesign_verify_output(ok_out)
+    assert ok_rep.ok && ok_rep.valid_on_disk && ok_rep.satisfies_requirement
+    assert ok_rep.is_fully_verified()
+    assert ok_rep.prepared_paths == ["dist/Demo.app/Frameworks/liba.dylib"]
+    assert ok_rep.validated_paths == ["dist/Demo.app/Frameworks/liba.dylib"]
+    assert ok_rep.errors.is_empty()
+
+    let bad_out = std.text.join([
+        "dist/Demo.app: a sealed resource is missing or invalid",
+        "file added: dist/Demo.app/extra.txt",
+        "file modified: dist/Demo.app/Info.plist",
+        "file missing: dist/Demo.app/gone.txt",
+    ], "\n")
+    let bad_rep = parse_codesign_verify_output(bad_out)
+    assert !bad_rep.ok && bad_rep.errors.len() == 4
+    assert bad_rep.errors[0].kind is .SealedResourceIssue
+    assert bad_rep.errors[1].kind is .FileAdded
+    assert bad_rep.errors[2].kind is .FileModified
+    assert bad_rep.errors[3].kind is .FileMissing
+
+    let unsigned = parse_codesign_verify_output("dist/Demo.app: code object is not signed at all\nIn architecture: arm64\n")
+    assert !unsigned.ok && unsigned.errors.len() == 1 && (unsigned.errors[0].kind is .NotSigned)
+
+    // Empty output is fail-closed.
+    assert !parse_codesign_verify_output("   \n").ok
+}
+
+// --- 5. PSO prewarm planner & JSON report ---
+
+test "pso prewarm deduplicates accounts missing stale unsupported and emits json" {
+    let ns = "pf2-native-0123456789abcdef0123456789abcdef"
+    let h_cs_ok = shader_types.Hash128.from_u64(0x101u64)
+    let h_cs_missing = shader_types.Hash128.from_u64(0x202u64)
+    let h_cs_stale = shader_types.Hash128.from_u64(0x303u64)
+    let h_vs = shader_types.Hash128.from_u64(0x404u64)
+    let h_gs = shader_types.Hash128.from_u64(0x505u64)
+    let zero = shader_types.Hash128.zero()
+
+    let e_ok = make_compute_entry(zero, h_cs_ok)
+    let e_ok_dup = make_compute_entry(zero, h_cs_ok)
+    let e_miss = make_compute_entry(zero, h_cs_missing)
+    let e_stale = make_compute_entry(zero, h_cs_stale)
+    let e_geom = make_geometry_entry(zero, h_vs, h_gs)
+
+    let manifest = pso_manifest.PortablePsoManifest {
+        dir: "pso"
+        entries: [e_geom, e_stale, e_miss, e_ok_dup, e_ok]
+        clean_tail: true
+        records_file_bytes: 0
+    }
+    let idx = make_test_index(
+        ns,
+        .Ios,
+        "26.0",
+        [
+            make_shader_entry(ns, h_cs_ok, 1200u64, shader_types.Hash128.from_u64(1u64), .NativeDxil),
+            make_shader_entry(ns, h_cs_stale, 800u64, shader_types.Hash128.from_u64(2u64), .NativeDxil),
+            make_shader_entry(ns, h_vs, 500u64, shader_types.Hash128.from_u64(3u64), .NativeDxil),
+            make_shader_entry(ns, h_gs, 500u64, shader_types.Hash128.from_u64(4u64), .NativeDxil),
+        ],
+    )?
+    let stale_set: Set<shader_types.Hash128> = Set.new()
+    let _ = stale_set.insert(h_cs_stale)
+    let opts = PrewarmOptions { stale_keys: move stale_set }
+    let plan = plan_pso_prewarm(manifest, idx, opts)?
+
+    assert !plan.archive_compiled
+    assert !plan.is_complete()
+    assert plan.total_records == 5
+    assert plan.unique_records == 4
+    assert plan.duplicate_records == 1
+    assert plan.ready_count == 1
+    assert plan.missing_count == 1
+    assert plan.stale_count == 1
+    assert plan.unsupported_count == 1
+    assert plan.missing_shaders == [h_cs_missing]
+    assert plan.stale_shaders == [h_cs_stale]
+    assert plan.unsupported_stages == ["geometry"]
+    assert plan.estimated_archive_bytes == 4096u64 + 1200u64
+    // Jobs are strictly sorted ascending by key.
+    for i in 1u64..plan.jobs.len() {
+        assert plan.jobs[i - 1].key < plan.jobs[i].key
+    }
+
+    // Enabling emulation moves geometry job from unsupported to ready.
+    let emu_plan = plan_pso_prewarm(manifest, idx, PrewarmOptions.with_emulation())?
+    assert emu_plan.unsupported_count == 0
+    assert emu_plan.ready_count == 3
+
+    // JSON report parses cleanly via factory_json and reports archive_compiled: false.
+    let json_text = plan.to_json()
+    let parsed = factory_json.parse_json(json_text)?
+    assert parsed.get("archive_compiled") is .Some(.Bool { value: false })
+    assert parsed.get("total_records") is .Some(.UInt { value: 5u64 })
+    assert parsed.get("ready_count") is .Some(.UInt { value: 1u64 })
+    assert parsed.get("estimated_archive_bytes") is .Some(.UInt { value: 5296u64 })
+    let .Some(.Array(jarr)) = parsed.get("jobs") else {
+        assert false
+        return
+    }
+    assert jarr.len() == 4
+    assert !plan.to_json_pretty().is_empty()
+
+    // Torn manifest rejected by default.
+    let torn = pso_manifest.PortablePsoManifest {
+        dir: "pso"
+        entries: []
+        clean_tail: false
+        records_file_bytes: 3
+    }
+    assert (try plan_pso_prewarm(torn, idx, PrewarmOptions {})) is .Err(.InvalidManifest { .. })
+}
+
+test "pso prewarm detects platform mismatch and disk file staleness" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("factory_ios_sign_pso_")?
+        let root = tmp.path().clone()
+        {
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let ns = "pf2-native-0123456789abcdef0123456789abcdef"
+            let mdir = std.path.join(root, "pso")
+            let cdir = std.path.join(root, "cache")
+            std.sys.Fs.make_dir_all(mdir)?
+            let key = shader_types.Hash128.from_u64(0xABCDu64)
+            let blob_bytes = b"synthetic-shader-payload"
+            let rel = "$ns/${key.shard_prefix()}/${key.to_hex()}.aw2s"
+            let full = std.path.join(cdir, rel)
+            std.sys.Fs.make_dir_all(std.path.join(cdir, "$ns/${key.shard_prefix()}"))?
+            std.sys.Fs.write(full, factory_doctor.slice_to_vec(blob_bytes))?
+
+            let entry = make_compute_entry(shader_types.Hash128.zero(), key)
+            let framed = pso_manifest.encode_framed_payload(pso_manifest.encode_recipe(entry.recipe).view_of())
+            std.sys.Fs.write(std.path.join(mdir, pso_manifest.RECORDS_FILE), framed)?
+
+            let idx = shader_cache.PrecompileIndex.new(
+                .V2,
+                pso_manifest.PrecompiledBundle {
+                    root: cdir.clone()
+                    ns: ns.clone()
+                    gpu_family: 1009u32
+                    moltenvk: false
+                    requests: 0
+                    recipes: 1
+                },
+                "26.0",
+                shader_types.Hash128.zero(),
+                .Native,
+                .Ios,
+                [make_shader_entry(ns, key, blob_bytes.len(), shader_types.hash128(blob_bytes), .NativeDxil)],
+            )?
+            let _ = idx.save()?
+
+            let plan_ok = plan_pso_prewarm_from_dir(mdir, cdir, PrewarmOptions { verify_disk_hashes: true })?
+            assert !plan_ok.archive_compiled && plan_ok.is_complete() && plan_ok.ready_count == 1
+
+            // Corrupt the on-disk file (same length, different content) -> stale.
+            std.sys.Fs.write(full, factory_doctor.slice_to_vec(b"SYNTHETIC-shader-payload"))?
+            let plan_stale = plan_pso_prewarm_from_dir(mdir, cdir, PrewarmOptions { verify_disk_hashes: true })?
+            assert plan_stale.stale_count == 1 && plan_stale.stale_shaders == [key]
+
+            // Wrong target platform -> stale.
+            let plan_plat = plan_pso_prewarm_from_dir(mdir, cdir, PrewarmOptions { target_platform: .Some(.IosSimulator) })?
+            assert plan_plat.stale_count == 1
+        }
+        assert !std.sys.Fs.exists(root)?
+    }
+}
+
+test "pso prewarm handles portable request keys archives simulator and from bytes" {
+    let ns = "pf2-native-0123456789abcdef0123456789abcdef"
+    let gl_src = shader_types.hash128(b"void main() {}")
+    let gl_key = shader_types.opengl_request_key(ns, gl_src, .Compute, true)
+    let gl_recipe = pso_manifest.PsoRecipe.OpenGl {
+        state: Box.new(pso_manifest.OpenGlRecipe.Compute {
+            compute: pso_manifest.OpenGlStage { source_hash: gl_src, optimize: true }
+        })
+    }
+    let gl_payload = pso_manifest.encode_recipe(gl_recipe)
+    let gl_entry_key = shader_types.hash128(gl_payload.view_of())
+
+    let sm_vs = shader_types.Hash128.from_u64(0x11u64)
+    let sm_ps = shader_types.Hash128.from_u64(0x22u64)
+    let sm_vs_key = shader_types.sm13_request_key(ns, sm_vs, .Vertex, false)
+    let sm_ps_key = shader_types.sm13_request_key(ns, sm_ps, .Fragment, false)
+    let sm_recipe = pso_manifest.PsoRecipe.Sm13 {
+        state: Box.new(pso_manifest.Sm13Recipe {
+            vs: pso_manifest.Sm13StageRequest { hash: sm_vs, optimize: false }
+            ps: pso_manifest.Sm13StageRequest { hash: sm_ps, optimize: false }
+            attributes: []
+            target_format: 21u32
+            write_mask: 15u8
+            blend: .None
+        })
+    }
+    let sm_payload = pso_manifest.encode_recipe(sm_recipe)
+
+    let dx_hash = shader_types.Hash128.from_u64(0x77u64)
+    let dx_compiled = shader_types.Hash128.from_u64(0x88u64)
+    let dx_entry = make_compute_entry(shader_types.Hash128.zero(), dx_hash)
+    let dx_payload = pso_manifest.encode_recipe(dx_entry.recipe)
+
+    let records = std.bytes.Bytes.new()
+    records.push_bytes(pso_manifest.encode_framed_payload(gl_payload.view_of()).view_of())
+    records.push_bytes(pso_manifest.encode_framed_payload(sm_payload.view_of()).view_of())
+    records.push_bytes(pso_manifest.encode_framed_payload(dx_payload.view_of()).view_of())
+    let records_vec = std.bytes.Bytes.into_vec(move records)
+
+    let idx = make_test_index(
+        ns,
+        .Ios,
+        "26.0",
+        [
+            make_shader_entry(ns, gl_key, 300u64, shader_types.Hash128.from_u64(1u64), .Naga),
+            make_shader_entry(ns, sm_vs_key, 400u64, shader_types.Hash128.from_u64(2u64), .NativeSm13),
+            make_shader_entry(ns, sm_ps_key, 450u64, shader_types.Hash128.from_u64(3u64), .NativeSm13),
+            make_shader_entry(ns, dx_compiled, 600u64, shader_types.Hash128.from_u64(4u64), .NativeDxil),
+        ],
+    )?
+    let arch = pso_manifest.ArchiveIndex {
+        keys: [.Compute { key: gl_entry_key }]
+        has_unkeyed: .Some(false)
+    }
+    let sme = pso_manifest.ShaderManifestEntry {
+        kind: .Direct3D
+        key: dx_compiled
+        dxil_hash: dx_hash
+        root_signature: .None
+        local_root_signature: .None
+        entry_point: .None
+        expected_stage: .Some(.Compute)
+        options: shader_types.CompileOptions.for_family(.Apple9)
+    }
+    let opts = PrewarmOptions {
+        shader_manifest_entries: [sme]
+        existing_archives: [arch]
+    }
+    let plan = plan_pso_prewarm_from_bytes("pso", records_vec.view_of(), "cache", idx.encode(), opts)?
+    assert !plan.archive_compiled && plan.is_complete() && plan.ready_count == 3
+    let archived_hits: u64 = 0
+    for job in plan.jobs {
+        if job.already_archived { archived_hits += 1 }
+    }
+    assert archived_hits == 1
+
+    // Simulator rejects raytracing; Apple6 rejects mesh.
+    let vk_rt = pso_manifest.PsoRecipe.Vulkan {
+        state: Box.new(pso_manifest.VulkanRecipe.RayTracing {
+            stages: []
+            groups: []
+            max_recursion_depth: 1u32
+        })
+    }
+    let rt_payload = pso_manifest.encode_recipe(vk_rt)
+    let rt_manifest = pso_manifest.PortablePsoManifest {
+        dir: "pso"
+        entries: [pso_manifest.PsoManifestEntry { key: shader_types.hash128(rt_payload.view_of()), recipe: vk_rt }]
+        clean_tail: true
+        records_file_bytes: 0
+    }
+    let sim_idx = make_test_index(ns, .IosSimulator, "26.0", [])?
+    let sim_plan = plan_pso_prewarm(rt_manifest, sim_idx, PrewarmOptions {})?
+    assert sim_plan.unsupported_count == 1 && sim_plan.unsupported_stages == ["raytracing"]
+}
+
+test "bundle app mode entitlement override file wrappers and symlink rejection" {
+    // Explicit EntitlementsSpec with allow_jit rejected inside plan_ios_bundle.
+    let bad_ent_cfg = IosBundleConfig {
+        app_name: "Demo"
+        bundle_id: "com.example.demo"
+        pe_path: "games/demo/App.exe"
+        static_aot_objects: ["aot/app.exe.aot.o"]
+        game_dir: "games/demo"
+        entitlements: .Some(EntitlementsSpec { platform: .IOs, allow_jit: true })
+    }
+    assert (try plan_ios_bundle(bad_ent_cfg)) is .Err(.ForbiddenEntitlement { .. })
+
+    // Simulator .app mode allows ad-hoc "-" without allow_adhoc_offline and produces flat <App>.app.
+    let sim_cfg = IosBundleConfig {
+        app_name: "SimDemo"
+        bundle_id: "com.example.simdemo"
+        target_platform: .IOsSimulator
+        pe_path: "games/demo/App.exe"
+        static_aot_objects: ["aot/app.exe.aot.o"]
+        game_dir: "games/demo"
+        output_dir: "dist"
+        output_mode: .App
+        signing_identity: .Some("-")
+    }
+    let sim_plan = plan_ios_bundle(sim_cfg)?
+    assert sim_plan.bundle_rel_root == "SimDemo.app"
+    assert sim_plan.output_path == "dist/SimDemo.app"
+    assert sim_plan.commands.len() == 1 && sim_plan.commands[0].program == "codesign"
+
+    // CommandSpec helpers for security & devicectl list.
+    assert security_find_identity_command(true).args == ["find-identity", "-v", "-p", "codesigning"]
+    assert security_find_identity_command(false).args == ["find-identity", "-p", "codesigning"]
+    assert devicectl_list_devices_command().args == ["devicectl", "list", "devices", "--json-output", "-"]
+
+    // valid on disk followed by an error remains fail-closed.
+    let mixed = parse_codesign_verify_output(
+        "dist/Demo.app: valid on disk\ndist/Demo.app: code failed to satisfy specified code requirement(s)\nIn subcomponent: dist/Demo.app/Frameworks/libx.dylib\n",
+    )
+    assert !mixed.ok && mixed.valid_on_disk && !mixed.is_fully_verified()
+    assert mixed.errors.len() == 1 && (mixed.errors[0].kind is .RequirementFailed)
+
+    // Clean iOS executable accepted.
+    let ok_exe = make_macho(
+        factory_bundle.CPU_TYPE_ARM64,
+        factory_bundle.MH_EXECUTE,
+        [make_build_version(factory_bundle.PLATFORM_IOS, 26u32 << 16)],
+    )
+    assert (try validate_ios_executable_bytes("SimDemo", ok_exe.view_of(), .IOs, "26.0")).is_ok()
+
+    // File wrappers read regular files and reject symlinks.
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("factory_ios_sign_io_")?
+        let root = tmp.path().clone()
+        {
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let obj_path = std.path.join(root, "mod.aot.o")
+            let obj_link = std.path.join(root, "link.aot.o")
+            let obj = make_macho(
+                factory_bundle.CPU_TYPE_ARM64,
+                factory_bundle.MH_OBJECT,
+                [make_build_version(factory_bundle.PLATFORM_IOS, 26u32 << 16)],
+            )
+            std.sys.Fs.write(obj_path, obj)?
+            std.sys.Fs.symlink(obj_path, obj_link)?
+            assert (try validate_static_aot_object_file(obj_path, .IOs, "26.0")).is_ok()
+            assert (try validate_static_aot_object_file(obj_link, .IOs, "26.0")) is .Err(.InvalidPath { .. })
+
+            let ent_plist = std.text.join([
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+                "<plist version=\"1.0\"><dict>",
+                "<key>Name</key><string>Enterprise Profile</string>",
+                "<key>UUID</key><string>00000000-0000-4000-8000-000000000010</string>",
+                "<key>TeamIdentifier</key><array><string>TEAM000001</string></array>",
+                "<key>ProvisionsAllDevices</key><true/>",
+                "<key>ExpirationDate</key><date>2026-06-01T00:00:00Z</date>",
+                "<key>Entitlements</key><dict><key>application-identifier</key><string>TEAM000001.*</string></dict>",
+                "</dict></plist>",
+            ], "\n")
+            let prof_path = std.path.join(root, "ent.mobileprovision")
+            std.sys.Fs.write(prof_path, make_synthetic_mobileprovision(ent_plist))?
+            let prof = parse_mobileprovision_file(prof_path)?
+            assert !prof.cms_signature_verified
+            assert prof.provisions_all_devices
+            assert prof.includes_device("00000000-00000000000000FF")
+            assert prof.is_expired_at(1_700_000_000i64) == .Some(false)
+            assert prof.is_expired_at(1_900_000_000i64) == .Some(true)
+        }
+        assert !std.sys.Fs.exists(root)?
+    }
+}

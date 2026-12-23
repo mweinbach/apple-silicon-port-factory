@@ -1,0 +1,1022 @@
+/// Pure iOS / iPadOS `.app` and `.ipa` bundle planner, `Info.plist` builder,
+/// static `.aot.o` Mach-O platform/minimum-OS validator, PE32+ validator, and
+/// `xcodebuild` / `ditto` / `zip` `CommandSpec` argv builders.
+///
+/// Reuses `factory_bundle` (`BundleLayout`, `CopySpec`, `GeneratedFile`,
+/// `CommandSpec`, `build_info_plist_dict`, `inspect_arm64_image`,
+/// `linked_static_aot_module_ids`, `PKG_INFO_BYTES`) and
+/// `factory_doctor.plist_xml` (strict XML 1.0 escaping & sorted-key emission).
+///
+/// Enforces strict zero-`MAP_JIT` / static-`.aot.o` rules on iOS: rejects
+/// dynamic JIT requests, empty `.aot.o` lists (unless `require_static_aot` is
+/// explicitly disabled), non-`.aot.o` entries, and any `allow-jit` /
+/// `allow-unsigned-executable-memory` entitlement.
+namespace factory_ios_sign
+
+/// `Info.plist` key pinning the sealed iOS shader namespace.
+pub const SHADER_NAMESPACE_PLIST_KEY: str = "PortShaderNamespace"
+
+priv const RESERVED_IOS_FLAT_NAMES: [str; 7] = [
+    "Game",
+    "ShaderCache",
+    "Frameworks",
+    "PkgInfo",
+    "Info.plist",
+    "Licenses",
+    "embedded.mobileprovision",
+]
+
+priv const FORBIDDEN_MACOS_FRAMEWORKS: [str; 3] = [
+    "AppKit.framework",
+    "IOKit.framework",
+    "CoreAudio.framework",
+]
+
+/// Target iOS device family (`UIDeviceFamily` `1` = iPhone, `2` = iPad).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DeviceFamily {
+    IPhone
+    IPad
+}
+
+/// Numeric `UIDeviceFamily` integer (`1` for iPhone, `2` for iPad).
+pub fn DeviceFamily.to_plist_int(f: DeviceFamily) -> i64 {
+    match f {
+        .IPhone => 1i64
+        .IPad => 2i64
+    }
+}
+
+/// Packaging output mode for `IosBundleConfig`.
+@derive(Copy, Eq, Hash, Show)
+pub enum IosOutputMode {
+    App
+    Ipa
+}
+
+/// Declarative input describing an iOS / iPadOS `.app` or `.ipa` bundle plan.
+pub struct IosBundleConfig {
+    pub app_name: str
+    pub bundle_id: str
+    pub version: str = "1"
+    pub short_version: str = "1.0"
+    pub min_ios_version: str = "26.0"
+    pub target_platform: factory_bundle.Platform = .IOs
+    pub device_families: Vec<DeviceFamily> = [.IPhone, .IPad]
+    pub supports_extended_virtual_addressing: bool = false
+    pub increased_memory_limit: bool = false
+    pub game_mode: bool = true
+    pub supports_controller_user_interaction: bool = true
+    pub supported_game_controllers: Vec<str> = ["ExtendedGamepad"]
+    pub manifest: Option<port_manifest.manifest.GameManifest> = .None
+    pub pe_path: str
+    pub executable_name: Option<str> = .None
+    pub executable_src: Option<str> = .None
+    pub static_aot_objects: Vec<str> = []
+    /// Require at least one `.aot.o` static AOT object (default `true` for zero-JIT iOS).
+    pub require_static_aot: bool = true
+    /// Must stay `false` on iOS; setting `true` is unconditionally rejected.
+    pub allow_dynamic_jit: bool = false
+    pub game_dir: str
+    /// Optional explicit relative file paths under `game_dir` to enumerate individually.
+    pub game_files: Vec<str> = []
+    pub output_dir: str = "out"
+    pub output_mode: IosOutputMode = .Ipa
+    pub staging_dir: Option<str> = .None
+    pub shader_cache_dir: Option<str> = .None
+    pub shader_namespace: Option<str> = .None
+    pub icon_name: Option<str> = .None
+    pub development_region: str = "en"
+    pub include_pkg_info: bool = true
+    pub provisioning_profile_path: Option<str> = .None
+    pub signing_identity: Option<str> = .None
+    pub team_id: Option<str> = .None
+    /// Permits ad-hoc `"-"` signing on `.IOs` strictly for offline local inspection.
+    pub allow_adhoc_offline: bool = false
+    pub entitlements: Option<EntitlementsSpec> = .None
+    pub extra_entitlement_keys: Vec<str> = []
+    pub extra_plist_strings: Vec<(str, str)> = []
+    /// When `true`, emit `/usr/bin/ditto` commands for staged copies ahead of `codesign`.
+    pub include_ditto_commands: bool = false
+}
+
+/// Deterministic, side-effect-free iOS `.app` / `.ipa` assembly plan.
+@derive(Eq)
+pub struct IosBundlePlan {
+    pub app_name: str
+    pub display_name: str
+    pub bundle_id: str
+    pub executable_name: str
+    pub target_platform: factory_bundle.Platform
+    pub min_ios_version: str
+    pub output_mode: IosOutputMode
+    pub layout: factory_bundle.BundleLayout
+    pub stage_root: str
+    /// Relative bundle root (`"Payload/<App>.app"` for `.ipa`, `"<App>.app"` for `.app`).
+    pub bundle_rel_root: str
+    pub output_path: str
+    pub directories: Vec<str> = []
+    pub copied_assets: Vec<factory_bundle.CopySpec> = []
+    pub generated_files: Vec<factory_bundle.GeneratedFile> = []
+    pub info_plist_xml: str
+    pub entitlements_xml: Option<str> = .None
+    pub static_aot_objects: Vec<str> = []
+    pub commands: Vec<factory_bundle.CommandSpec> = []
+    pub warnings: Vec<str> = []
+}
+
+/// Derive a safe flat-bundle executable identifier from `app_name` (or explicit override),
+/// appending `"Host"` if it collides with a reserved flat iOS bundle entry.
+pub fn derive_ios_executable_name(app_name: str) -> str {
+    let b = std.text.Builder.with_capacity(app_name.len())
+    for i in 0u64..app_name.len() {
+        let ch = app_name.byte(i)
+        if ch < 128u8 && (std.text.is_ascii_alnum(ch) || ch == '_' || (ch == '-' && !b.is_empty())) {
+            b.push_byte(ch)
+        }
+    }
+    let clean = b.finish()
+    let base = if clean.is_empty() { "PortHost" } else { move clean }
+    for reserved in RESERVED_IOS_FLAT_NAMES {
+        if std.text.eq_ignore_ascii_case(base, reserved) {
+            return "${base}Host"
+        }
+    }
+    base
+}
+
+priv fn normalize_device_families(raw: [DeviceFamily]) -> Vec<DeviceFamily> fails { IosSignError } {
+    if raw.is_empty() {
+        fail .InvalidConfig { message: "device_families must include at least one target family (IPhone or IPad)" }
+    }
+    let has_iphone = false
+    let has_ipad = false
+    for i in 0u64..raw.len() {
+        match raw[i] {
+            .IPhone => has_iphone = true
+            .IPad => has_ipad = true
+        }
+    }
+    let out: Vec<DeviceFamily> = []
+    if has_iphone { out.push(.IPhone) }
+    if has_ipad { out.push(.IPad) }
+    out
+}
+
+/// Remove a key from a `PlistDict` in place (preserving sorted order of remaining entries).
+priv fn plist_dict_remove(mut d: factory_doctor.plist_xml.PlistDict, key: str) {
+    let n = d.entries.len()
+    let i: u64 = 0
+    while i < n {
+        if d.entries[i].0 == key {
+            let j = i
+            while j + 1 < n {
+                d.entries.swap(j, j + 1)
+                j += 1
+            }
+            d.entries.truncate(n - 1)
+            return
+        }
+        i += 1
+    }
+}
+
+/// Render a deterministic, strictly XML-1.0-escaped iOS `Info.plist` for `cfg`.
+pub fn render_ios_info_plist(cfg: IosBundleConfig) -> str fails { IosSignError } {
+    if !cfg.target_platform.is_ios_family() {
+        fail .InvalidConfig { message: "IosBundleConfig.target_platform must be IOs or IOsSimulator" }
+    }
+    let display_name = std.text.trim_view(cfg.app_name).to_owned()
+    if display_name.is_empty() {
+        fail .InvalidConfig { message: "app_name must not be empty" }
+    }
+    validate_bundle_id(cfg.bundle_id)?
+    let _ = validate_ios_min_os(cfg.min_ios_version)?
+    let families = normalize_device_families(cfg.device_families.view_of())?
+
+    let exec_name = match cfg.executable_name {
+        .Some(custom) => {
+            validate_non_flag_single_name("executable_name", custom)?
+            for reserved in RESERVED_IOS_FLAT_NAMES {
+                if std.text.eq_ignore_ascii_case(custom, reserved) {
+                    fail .InvalidConfig { message: "executable_name '$custom' collides with reserved iOS bundle entry" }
+                }
+            }
+            custom.clone()
+        }
+        .None => derive_ios_executable_name(display_name)
+    }
+
+    let trimmed_ver = std.text.trim_view(cfg.version).to_owned()
+    if !factory_bundle.is_valid_bundle_version(trimmed_ver) {
+        fail .InvalidConfig { message: "invalid CFBundleVersion '${cfg.version}' (expected 1..=3 dot-separated integers)" }
+    }
+    let short_ver = std.text.trim_view(cfg.short_version).to_owned()
+    if short_ver.is_empty() || factory_doctor.contains_nul(short_ver) {
+        fail .InvalidConfig { message: "short_version must be non-empty" }
+    }
+
+    for pair in cfg.extra_plist_strings {
+        if pair.0 == "UIFileSharingEnabled"
+            || pair.0 == "LSSupportsOpeningDocumentsInPlace"
+            || pair.0 == "CFBundleExecutable"
+            || pair.0 == "CFBundleIdentifier"
+        {
+            fail .InvalidConfig {
+                message: "Info.plist key '${pair.0}' cannot be overridden via extra_plist_strings"
+            }
+        }
+    }
+
+    let static_count: Option<u64> = if cfg.static_aot_objects.is_empty() {
+        .None
+    } else {
+        .Some(cfg.static_aot_objects.len())
+    }
+    let info_cfg = factory_bundle.InfoPlistConfig {
+        platform: cfg.target_platform
+        display_name
+        executable: exec_name
+        bundle_id: cfg.bundle_id.clone()
+        version: trimmed_ver
+        short_version: short_ver
+        min_os_version: std.text.trim_view(cfg.min_ios_version).to_owned()
+        development_region: cfg.development_region.clone()
+        static_aot_modules: static_count
+        extra_strings: cfg.extra_plist_strings.clone()
+    }
+    let dict = try { factory_bundle.build_info_plist_dict(info_cfg)? } catch {
+        e => fail map_bundle_err(e)
+    }
+
+    // Override UIDeviceFamily with caller's requested families (and drop ~ipad orientations if iPhone-only).
+    let fam_vals: Vec<factory_doctor.plist_xml.PlistValue> = Vec.with_capacity(families.len())
+    let has_ipad = false
+    for f in families {
+        if f is .IPad { has_ipad = true }
+        fam_vals.push(.Integer(f.to_plist_int()))
+    }
+    dict.insert("UIDeviceFamily", .Array(move fam_vals))
+    if !has_ipad {
+        plist_dict_remove(mut dict, "UISupportedInterfaceOrientations~ipad")
+    }
+
+    // Override game mode & controller settings.
+    dict.insert("GCSupportsGameMode", .Boolean(cfg.game_mode))
+    dict.insert("LSSupportsGameMode", .Boolean(cfg.game_mode))
+    dict.insert("GCSupportsControllerUserInteraction", .Boolean(cfg.supports_controller_user_interaction))
+
+    if !cfg.supported_game_controllers.is_empty() {
+        let profiles: Vec<factory_doctor.plist_xml.PlistValue> = Vec.with_capacity(cfg.supported_game_controllers.len())
+        let seen_ctrl: Set<str> = Set.new()
+        let sorted_ctrls: Vec<str> = []
+        for c in cfg.supported_game_controllers {
+            let trimmed = std.text.trim_view(c).to_owned()
+            if trimmed.is_empty() {
+                fail .InvalidConfig { message: "supported_game_controllers contains an empty profile name" }
+            }
+            if seen_ctrl.insert(trimmed.clone()) {
+                sorted_ctrls.push(move trimmed)
+            }
+        }
+        sorted_ctrls.sort()
+        for profile_name in sorted_ctrls {
+            let entry = factory_doctor.plist_xml.PlistDict.new()
+            entry.insert("ProfileName", .String(profile_name.clone()))
+            profiles.push(.Dictionary(move entry))
+        }
+        dict.insert("GCSupportedGameControllers", .Array(move profiles))
+    }
+
+    if cfg.shader_namespace is .Some(ns) {
+        validate_non_flag_arg("shader_namespace", ns)?
+        dict.insert(SHADER_NAMESPACE_PLIST_KEY.clone(), .String(ns.clone()))
+    }
+    if cfg.icon_name is .Some(icon) {
+        validate_non_flag_single_name("icon_name", icon)?
+        dict.insert("CFBundleIconName", .String(icon.clone()))
+    }
+
+    let wrapped = factory_doctor.plist_xml.PlistValue.Dictionary(move dict)
+    try { wrapped.to_xml_string()? } catch { e => fail map_plist_err(e) }
+}
+
+priv fn validate_static_aot_list(
+    objects: [str],
+    require_non_empty: bool,
+) -> Vec<str> fails { IosSignError } {
+    if require_non_empty && objects.is_empty() {
+        fail .InvalidConfig {
+            message: "iOS requires at least one static '.aot.o' object (dynamic JIT / MAP_JIT is unavailable)"
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity(objects.len())
+    let seen_paths: Set<str> = Set.new()
+    let seen_names: Set<str> = Set.new()
+    for i in 0u64..objects.len() {
+        let p = objects[i]
+        validate_cli_path(p)?
+        if !ends_with_ignore_ascii_case(p, ".aot.o") {
+            fail .InvalidPath { path: p.clone(), reason: "static AOT object must end with '.aot.o'" }
+        }
+        let base = factory_bundle.basename_view(p).to_owned()
+        if !factory_bundle.is_safe_single_name(base) {
+            fail .InvalidPath { path: p.clone(), reason: "invalid static AOT object filename" }
+        }
+        if !seen_paths.insert(p.clone()) {
+            fail .InvalidConfig { message: "duplicate static AOT object path '$p'" }
+        }
+        let lower_base = port_manifest.to_ascii_lower(base)
+        if !seen_names.insert(move lower_base) {
+            fail .InvalidConfig { message: "duplicate static AOT object filename '$base'" }
+        }
+        out.push(p.clone())
+    }
+    out.sort()
+    out
+}
+
+priv fn validate_embedded_manifest(m: port_manifest.manifest.GameManifest) fails { IosSignError } {
+    if m.exe is .Some(exe_rel) {
+        let _ = validate_safe_cli_rel_path(exe_rel)?
+    }
+    if m.working_dir is .Some(wd) && wd != "." {
+        let _ = validate_safe_cli_rel_path(wd)?
+    }
+    let env_keys = port_manifest.sorted_map_keys(m.launch_env)
+    for k in env_keys {
+        if m.launch_env.get_view(k) is .Some(v) {
+            if !port_manifest.launch_env.safe_env_entry(k, v) {
+                fail .InvalidConfig { message: "unsafe launch_env entry '$k' cannot be embedded in iOS game.toml" }
+            }
+        }
+    }
+    for pair in m.ios_seed_files {
+        let _ = validate_safe_cli_rel_path(pair.0)?
+        let _ = validate_safe_cli_rel_path(pair.1)?
+    }
+}
+
+priv fn add_parent_dirs(
+    root: str,
+    rel_file: str,
+    mut dirs: Vec<str>,
+    mut seen_dirs: Set<str>,
+) {
+    let parts = rel_file.split("/")
+    if parts.len() <= 1 { return }
+    let cur = root.clone()
+    for i in 0u64..(parts.len() - 1) {
+        cur = std.path.join(cur, parts[i])
+        if seen_dirs.insert(cur.clone()) {
+            dirs.push(cur.clone())
+        }
+    }
+}
+
+priv fn split_clean_components(path: str) -> Vec<str> {
+    let norm = std.path.normalize(path)
+    let out: Vec<str> = []
+    for part in norm.split("/") {
+        if !part.is_empty() && part != "." {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+priv fn resolve_zip_output_arg(stage_root: str, output_path: str) -> str fails { IosSignError } {
+    let stage_abs = stage_root.starts_with("/")
+    let out_abs = output_path.starts_with("/")
+    if out_abs {
+        return output_path.clone()
+    }
+    if stage_abs {
+        fail .InvalidConfig {
+            message: "output_dir must be absolute when staging_dir is absolute (cannot resolve relative .ipa path from zip cwd)"
+        }
+    }
+    let from_parts = split_clean_components(stage_root)
+    let to_parts = split_clean_components(output_path)
+    let common: u64 = 0
+    while common < from_parts.len() && common < to_parts.len() && from_parts[common] == to_parts[common] {
+        common += 1
+    }
+    let rel: Vec<str> = []
+    for _ in common..from_parts.len() {
+        rel.push("..")
+    }
+    for i in common..to_parts.len() {
+        rel.push(to_parts[i].clone())
+    }
+    if rel.is_empty() {
+        fail .InvalidConfig { message: "output_path collides with stage_root" }
+    }
+    std.text.join(rel, "/")
+}
+
+/// Build a deterministic `IosBundlePlan` for an iOS / iPadOS `.app` or `.ipa` bundle.
+pub fn plan_ios_bundle(cfg: IosBundleConfig) -> IosBundlePlan fails { IosSignError } {
+    if !cfg.target_platform.is_ios_family() {
+        fail .InvalidConfig { message: "target_platform must be IOs or IOsSimulator" }
+    }
+    if cfg.allow_dynamic_jit {
+        fail .ForbiddenEntitlement {
+            key: ENT_ALLOW_JIT.clone()
+            reason: "dynamic JIT / MAP_JIT is strictly forbidden on iOS"
+        }
+    }
+    for k in cfg.extra_entitlement_keys {
+        validate_ios_entitlement_key(k)?
+    }
+
+    let display_name = std.text.trim_view(cfg.app_name).to_owned()
+    if display_name.is_empty() {
+        fail .InvalidConfig { message: "app_name must not be empty" }
+    }
+    let sanitized_name = factory_bundle.sanitize_app_name(display_name)
+    if sanitized_name.byte(0) == '-' {
+        fail .InvalidConfig { message: "sanitized app_name '$sanitized_name' must not start with '-'" }
+    }
+    validate_bundle_id(cfg.bundle_id)?
+    let _ = validate_ios_min_os(cfg.min_ios_version)?
+    validate_cli_path(cfg.pe_path)?
+    validate_cli_path(cfg.game_dir)?
+    validate_cli_path(cfg.output_dir)?
+
+    if cfg.team_id is .Some(tid) {
+        validate_team_id(tid)?
+    }
+    if cfg.executable_src is .Some(esrc) {
+        validate_cli_path(esrc)?
+    }
+    if cfg.shader_cache_dir is .Some(sc) {
+        validate_cli_path(sc)?
+    }
+    if cfg.provisioning_profile_path is .Some(pp) {
+        validate_cli_path(pp)?
+        if !ends_with_ignore_ascii_case(pp, ".mobileprovision") {
+            fail .InvalidPath { path: pp.clone(), reason: "provisioning profile must end with '.mobileprovision'" }
+        }
+    }
+    if cfg.signing_identity is .Some(sid) {
+        validate_signing_identity(sid)?
+    }
+
+    let static_aot_objects = validate_static_aot_list(
+        cfg.static_aot_objects.view_of(),
+        cfg.require_static_aot,
+    )?
+
+    if cfg.manifest is .Some(m) {
+        validate_embedded_manifest(m)?
+    }
+
+    // Validate & render optional entitlements (rejecting any JIT entitlement on iOS).
+    let entitlements_xml: Option<str> = match cfg.entitlements {
+        .Some(ent) => {
+            if !ent.platform.is_ios_family() {
+                fail .InvalidEntitlement {
+                    message: "iOS bundle requires an iOS/iOS Simulator EntitlementsSpec"
+                }
+            }
+            if ent.platform != cfg.target_platform {
+                fail .InvalidEntitlement {
+                    message: "entitlements platform differs from bundle target_platform"
+                }
+            }
+            .Some(ent.render_xml()?)
+        }
+        .None => {
+            if cfg.increased_memory_limit || cfg.supports_extended_virtual_addressing || cfg.team_id.is_some() {
+                let app_id: Option<str> = match cfg.team_id {
+                    .Some(tid) => .Some("$tid.${cfg.bundle_id}")
+                    .None => .None
+                }
+                let built = EntitlementsSpec {
+                    platform: cfg.target_platform
+                    team_identifier: cfg.team_id.clone()
+                    application_identifier: app_id
+                    increased_memory_limit: cfg.increased_memory_limit
+                    extended_virtual_addressing: cfg.supports_extended_virtual_addressing
+                }
+                .Some(built.render_xml()?)
+            } else {
+                .None
+            }
+        }
+    }
+
+    let info_plist_xml = render_ios_info_plist(cfg)?
+    let exec_name = match cfg.executable_name {
+        .Some(custom) => custom.clone()
+        .None => derive_ios_executable_name(display_name)
+    }
+
+    let out_dir = strip_trailing_slashes_owned(cfg.output_dir)
+    let is_ipa = cfg.output_mode is .Ipa
+    let bundle_rel_root = if is_ipa { "Payload/$sanitized_name.app" } else { "$sanitized_name.app" }
+    let output_path = if is_ipa {
+        std.path.join(out_dir, "$sanitized_name.ipa")
+    } else {
+        std.path.join(out_dir, "$sanitized_name.app")
+    }
+    let stage_root = match cfg.staging_dir {
+        .Some(sd) => {
+            validate_cli_path(sd)?
+            strip_trailing_slashes_owned(sd)
+        }
+        .None => {
+            if is_ipa {
+                std.path.join(out_dir, "$sanitized_name.stage")
+            } else {
+                out_dir.clone()
+            }
+        }
+    }
+    let app_root = std.path.join(stage_root, bundle_rel_root)
+    let layout = try {
+        factory_bundle.BundleLayout.for_app(app_root, exec_name, cfg.target_platform)?
+    } catch {
+        e => fail map_bundle_err(e)
+    }
+
+    let directories: Vec<str> = []
+    let seen_dirs: Set<str> = Set.new()
+    if is_ipa {
+        let payload_dir = std.path.join(stage_root, "Payload")
+        let _ = seen_dirs.insert(payload_dir.clone())
+        directories.push(move payload_dir)
+    }
+    for d in layout.required_dirs() {
+        if seen_dirs.insert(d.clone()) {
+            directories.push(d.clone())
+        }
+    }
+    let game_dst = std.path.join(layout.app_root, "Game")
+    let shader_dst = std.path.join(layout.app_root, "ShaderCache")
+    let licenses_dst = std.path.join(layout.app_root, "Licenses")
+    for extra_d in [game_dst.clone(), shader_dst.clone(), licenses_dst] {
+        if seen_dirs.insert(extra_d.clone()) {
+            directories.push(extra_d.clone())
+        }
+    }
+
+    let copied_assets: Vec<factory_bundle.CopySpec> = []
+    let warnings: Vec<str> = []
+    if cfg.executable_src is .Some(esrc) {
+        copied_assets.push(factory_bundle.CopySpec {
+            src: esrc.clone()
+            dst: layout.executable_path.clone()
+            executable: true
+        })
+    }
+
+    if cfg.game_files.is_empty() {
+        copied_assets.push(factory_bundle.CopySpec {
+            src: strip_trailing_slashes_owned(cfg.game_dir)
+            dst: game_dst.clone()
+            executable: false
+        })
+    } else {
+        let rels: Vec<str> = Vec.with_capacity(cfg.game_files.len())
+        let seen_rel: Set<str> = Set.new()
+        for raw_rel in cfg.game_files {
+            let norm = validate_safe_cli_rel_path(raw_rel)?
+            if seen_rel.insert(norm.clone()) {
+                rels.push(move norm)
+            }
+        }
+        rels.sort()
+        let src_base = strip_trailing_slashes_owned(cfg.game_dir)
+        for rel in rels {
+            add_parent_dirs(game_dst, rel, mut directories, mut seen_dirs)
+            copied_assets.push(factory_bundle.CopySpec {
+                src: std.path.join(src_base, rel)
+                dst: std.path.join(game_dst, rel)
+                executable: false
+            })
+        }
+    }
+
+    if cfg.shader_cache_dir is .Some(sc) {
+        copied_assets.push(factory_bundle.CopySpec {
+            src: strip_trailing_slashes_owned(sc)
+            dst: shader_dst
+            executable: false
+        })
+    }
+    if cfg.provisioning_profile_path is .Some(pp) {
+        copied_assets.push(factory_bundle.CopySpec {
+            src: pp.clone()
+            dst: std.path.join(layout.app_root, "embedded.mobileprovision")
+            executable: false
+        })
+    }
+
+    if cfg.manifest is .Some(m) && !m.ios_seed_files.is_empty() {
+        let seeds: Vec<(str, str)> = Vec.with_capacity(m.ios_seed_files.len())
+        let src_base = strip_trailing_slashes_owned(cfg.game_dir)
+        for pair in m.ios_seed_files {
+            let s_rel = validate_safe_cli_rel_path(pair.0)?
+            let d_rel = validate_safe_cli_rel_path(pair.1)?
+            seeds.push((s_rel, d_rel))
+        }
+        seeds.sort_by { a, b =>
+            match std.text.cmp(a.1, b.1) {
+                .Equal => std.text.cmp(a.0, b.0)
+                other => other
+            }
+        }
+        for pair in seeds {
+            add_parent_dirs(layout.app_root, pair.1, mut directories, mut seen_dirs)
+            copied_assets.push(factory_bundle.CopySpec {
+                src: std.path.join(src_base, pair.0)
+                dst: std.path.join(layout.app_root, pair.1)
+                executable: false
+            })
+        }
+    }
+
+    // Sort copied_assets deterministically by destination path (then source path).
+    copied_assets.sort_by { a, b =>
+        match std.text.cmp(a.dst, b.dst) {
+            .Equal => std.text.cmp(a.src, b.src)
+            other => other
+        }
+    }
+
+    let generated_files: Vec<factory_bundle.GeneratedFile> = [
+        factory_bundle.GeneratedFile {
+            path: layout.info_plist_path.clone()
+            bytes: std.bytes.of_str(info_plist_xml)
+        }
+    ]
+    if cfg.include_pkg_info {
+        generated_files.push(factory_bundle.GeneratedFile {
+            path: std.path.join(layout.app_root, "PkgInfo")
+            bytes: factory_doctor.slice_to_vec(factory_bundle.PKG_INFO_BYTES)
+        })
+    }
+    if cfg.manifest is .Some(m) {
+        generated_files.push(factory_bundle.GeneratedFile {
+            path: std.path.join(layout.app_root, "game.toml")
+            bytes: std.bytes.of_str(m.to_toml())
+        })
+    }
+    let ent_path: Option<str> = match entitlements_xml {
+        .Some(xml) => {
+            let p = std.path.join(stage_root, "$sanitized_name.entitlements.plist")
+            generated_files.push(factory_bundle.GeneratedFile {
+                path: p.clone()
+                bytes: std.bytes.of_str(xml)
+            })
+            .Some(move p)
+        }
+        .None => .None
+    }
+    generated_files.sort_by { a, b => std.text.cmp(a.path, b.path) }
+
+    let commands: Vec<factory_bundle.CommandSpec> = []
+    if cfg.include_ditto_commands {
+        for c in copied_assets {
+            commands.push(ditto_command(c.src, c.dst)?)
+        }
+    }
+    if cfg.signing_identity is .Some(sid) {
+        if (cfg.target_platform is .IOs) && sid == "-" && cfg.allow_adhoc_offline {
+            warnings.push("ad-hoc ('-') signed iOS bundle is for offline inspection only and cannot install on a physical device")
+        }
+        commands.push(codesign_sign_command(CodesignRequest {
+            platform: cfg.target_platform
+            target_path: layout.app_root.clone()
+            identity: sid.clone()
+            entitlements_path: ent_path
+            is_executable: true
+            force: true
+            hardened_runtime: false
+            timestamp: false
+            allow_adhoc_ios_offline: cfg.allow_adhoc_offline
+        })?)
+    }
+    if is_ipa {
+        let zip_out_arg = resolve_zip_output_arg(stage_root, output_path)?
+        commands.push(zip_ipa_command(stage_root, "Payload", zip_out_arg)?)
+    }
+
+    IosBundlePlan {
+        app_name: sanitized_name
+        display_name
+        bundle_id: cfg.bundle_id.clone()
+        executable_name: exec_name
+        target_platform: cfg.target_platform
+        min_ios_version: std.text.trim_view(cfg.min_ios_version).to_owned()
+        output_mode: cfg.output_mode
+        layout
+        stage_root
+        bundle_rel_root
+        output_path
+        directories
+        copied_assets
+        generated_files
+        info_plist_xml
+        entitlements_xml
+        static_aot_objects
+        commands
+        warnings
+    }
+}
+
+// --- `ditto`, `zip`, and `xcodebuild` `CommandSpec` argv builders ---
+
+/// Build `/usr/bin/ditto <src> <dst>`, rejecting leading-`'-'` or NUL/control paths.
+pub fn ditto_command(src: str, dst: str) -> factory_bundle.CommandSpec fails { IosSignError } {
+    validate_cli_path(src)?
+    validate_cli_path(dst)?
+    factory_bundle.CommandSpec.new("/usr/bin/ditto", [src.clone(), dst.clone()])
+}
+
+/// Build `/usr/bin/zip -ryq <output_ipa> <payload_dir>` rooted at `stage_root`.
+pub fn zip_ipa_command(
+    stage_root: str,
+    payload_dir: str,
+    output_ipa: str,
+) -> factory_bundle.CommandSpec fails { IosSignError } {
+    validate_cli_path(stage_root)?
+    let clean_payload = validate_safe_cli_rel_path(payload_dir)?
+    validate_cli_path(output_ipa)?
+    if !ends_with_ignore_ascii_case(output_ipa, ".ipa") {
+        fail .InvalidPath { path: output_ipa.clone(), reason: "output archive must end with '.ipa'" }
+    }
+    factory_bundle.CommandSpec.with_cwd(
+        "/usr/bin/zip",
+        ["-ryq", output_ipa.clone(), clean_payload],
+        stage_root.clone(),
+    )
+}
+
+/// Declarative input for `xcodebuild_command`.
+@derive(Eq, Show)
+pub struct XcodebuildSpec {
+    pub project_path: str
+    pub scheme: str
+    pub configuration: str = "Release"
+    pub destination: str = "generic/platform=iOS"
+    pub derived_data_path: str
+    pub output_dir: str
+    pub product_name: str
+    pub bundle_id: str
+    pub deployment_target: str = "26.0"
+    pub team_id: Option<str> = .None
+    pub port_input: Option<str> = .None
+    pub entitlements_path: Option<str> = .None
+    pub allow_provisioning_updates: bool = false
+    pub allow_provisioning_device_registration: bool = false
+    pub action: str = "build"
+}
+
+/// Build an argv-only `xcodebuild` `CommandSpec` (never a shell string), strictly
+/// validating all paths, bundle ID, deployment target, and optional Team ID.
+pub fn xcodebuild_command(spec: XcodebuildSpec) -> factory_bundle.CommandSpec fails { IosSignError } {
+    validate_cli_path(spec.project_path)?
+    validate_non_flag_arg("scheme", spec.scheme)?
+    validate_non_flag_arg("configuration", spec.configuration)?
+    validate_non_flag_arg("destination", spec.destination)?
+    validate_cli_path(spec.derived_data_path)?
+    validate_cli_path(spec.output_dir)?
+    validate_non_flag_single_name("product_name", spec.product_name)?
+    validate_bundle_id(spec.bundle_id)?
+    let _ = validate_ios_min_os(spec.deployment_target)?
+    validate_non_flag_arg("action", spec.action)?
+    if spec.team_id is .Some(tid) {
+        validate_team_id(tid)?
+    }
+    if spec.port_input is .Some(inp) {
+        validate_cli_path(inp)?
+    }
+    if spec.entitlements_path is .Some(ent) {
+        validate_cli_path(ent)?
+    }
+
+    let args: Vec<str> = [
+        "-project", spec.project_path.clone(),
+        "-scheme", spec.scheme.clone(),
+        "-configuration", spec.configuration.clone(),
+        "-destination", spec.destination.clone(),
+    ]
+    if spec.allow_provisioning_updates {
+        args.push("-allowProvisioningUpdates")
+    }
+    if spec.allow_provisioning_device_registration {
+        args.push("-allowProvisioningDeviceRegistration")
+    }
+    args.push("-derivedDataPath")
+    args.push(spec.derived_data_path.clone())
+    args.push("CONFIGURATION_BUILD_DIR=${spec.output_dir}")
+    if spec.port_input is .Some(inp) {
+        args.push("PORT_INPUT=$inp")
+    }
+    args.push("PRODUCT_NAME=${spec.product_name}")
+    args.push("PRODUCT_BUNDLE_IDENTIFIER=${spec.bundle_id}")
+    if spec.team_id is .Some(tid) {
+        args.push("DEVELOPMENT_TEAM=$tid")
+        args.push("CODE_SIGN_STYLE=Automatic")
+    }
+    let min_trimmed = std.text.trim_view(spec.deployment_target)
+    args.push("IPHONEOS_DEPLOYMENT_TARGET=$min_trimmed")
+    if spec.entitlements_path is .Some(ent) {
+        args.push("CODE_SIGN_ENTITLEMENTS=$ent")
+    }
+    args.push(spec.action.clone())
+    factory_bundle.CommandSpec.new("xcodebuild", move args)
+}
+
+// --- Static `.aot.o` Mach-O & PE32+ validation (via `factory_bundle.macho` & `pe_image`) ---
+
+/// Result of validating a relocatable ARM64 `.aot.o` Mach-O object against a target platform.
+@derive(Eq, Show)
+pub struct StaticAotValidation {
+    pub label: str
+    pub is_arm64: bool
+    pub is_object: bool
+    pub platform_id: u32
+    pub platform_name: str
+    pub minos_packed: u32
+    pub minos_str: str
+    pub module_ids: Vec<str> = []
+}
+
+priv fn check_macho_build_version(
+    label: str,
+    info: factory_bundle.MachoInfo,
+    expected_platform: factory_bundle.Platform,
+    target_min_os: str,
+) -> (u32, str, u32, str) fails { IosSignError } {
+    let want_plat = expected_platform.macho_platform_id()
+    let target_packed = if expected_platform.is_ios_family() {
+        validate_ios_min_os(target_min_os)?
+    } else {
+        let .Some(p) = factory_bundle.parse_dotted_version_u32(target_min_os) else {
+            fail .InvalidConfig { message: "invalid minimum OS version '$target_min_os'" }
+        }
+        p
+    }
+    if info.build_versions.is_empty() {
+        fail .InvalidMacho {
+            label: label.clone()
+            message: "missing LC_BUILD_VERSION load command (expected ${factory_bundle.macho_platform_name(want_plat)})"
+        }
+    }
+    let matched_bv: Option<factory_bundle.BuildVersion> = .None
+    for bv in info.build_versions {
+        if bv.platform == want_plat {
+            matched_bv = .Some(bv.clone())
+            break
+        }
+    }
+    let .Some(bv) = matched_bv else {
+        let got_id = info.build_versions[0].platform
+        let got_name = factory_bundle.macho_platform_name(got_id)
+        let want_name = factory_bundle.macho_platform_name(want_plat)
+        fail .InvalidMacho {
+            label: label.clone()
+            message: "LC_BUILD_VERSION platform is $got_name ($got_id), expected $want_name ($want_plat)"
+        }
+    }
+    let minos_str = factory_bundle.format_packed_version_u32(bv.minos)
+    if expected_platform.is_ios_family() {
+        let floor = MIN_IOS_MAJOR << 16
+        if bv.minos < floor {
+            fail .InvalidMacho {
+                label: label.clone()
+                message: "LC_BUILD_VERSION minos $minos_str is below minimum iOS $MIN_IOS_MAJOR.0.0"
+            }
+        }
+    }
+    if bv.minos > target_packed {
+        let want_str = factory_bundle.format_packed_version_u32(target_packed)
+        fail .InvalidMacho {
+            label: label.clone()
+            message: "LC_BUILD_VERSION minos $minos_str exceeds target deployment version $want_str"
+        }
+    }
+    (bv.platform, factory_bundle.macho_platform_name(bv.platform), bv.minos, minos_str)
+}
+
+/// Validate a relocatable ARM64 `.aot.o` Mach-O object (`MH_OBJECT`) via `factory_bundle.macho`,
+/// verifying CPU type, `LC_BUILD_VERSION` platform (`PLATFORM_IOS` vs `PLATFORM_MACOS` vs
+/// `PLATFORM_IOSSIMULATOR`), minimum OS version compatibility, and paired static AOT symbols
+/// when a symbol table is present.
+pub fn validate_static_aot_object_bytes(
+    label: str,
+    data: [u8],
+    expected_platform: factory_bundle.Platform,
+    target_min_os: str,
+) -> StaticAotValidation fails { IosSignError } {
+    let info = try { factory_bundle.inspect_arm64_image(data)? } catch {
+        e => fail .InvalidMacho { label: label.clone(), message: e.to_string() }
+    }
+    if !info.is_object() {
+        fail .InvalidMacho {
+            label: label.clone()
+            message: "expected relocatable MH_OBJECT (${factory_bundle.MH_OBJECT}), got filetype ${info.filetype}"
+        }
+    }
+    let (platform_id, platform_name, minos_packed, minos_str) = check_macho_build_version(
+        label,
+        info,
+        expected_platform,
+        target_min_os,
+    )?
+    let module_ids = try { factory_bundle.linked_static_aot_module_ids(data)? } catch {
+        e => fail .InvalidMacho { label: label.clone(), message: e.to_string() }
+    }
+    StaticAotValidation {
+        label: label.clone()
+        is_arm64: info.is_arm64()
+        is_object: info.is_object()
+        platform_id
+        platform_name
+        minos_packed
+        minos_str
+        module_ids
+    }
+}
+
+/// Read and validate a `.aot.o` file from disk via bounded no-follow I/O.
+pub fn validate_static_aot_object_file(
+    path: str,
+    expected_platform: factory_bundle.Platform,
+    target_min_os: str,
+) -> StaticAotValidation needs { std.sys.Fs } fails { IosSignError } {
+    let bytes = read_regular_bounded(path, MAX_BINARY_INSPECT_BYTES)?
+    validate_static_aot_object_bytes(path, bytes.view_of(), expected_platform, target_min_os)?
+}
+
+/// Validate a linked ARM64 iOS `MH_EXECUTE` binary against platform tag, minimum OS,
+/// and macOS-only framework leaks (`AppKit`, `IOKit`, `CoreAudio`).
+pub fn validate_ios_executable_bytes(
+    label: str,
+    data: [u8],
+    expected_platform: factory_bundle.Platform,
+    target_min_os: str,
+) -> StaticAotValidation fails { IosSignError } {
+    if !expected_platform.is_ios_family() {
+        fail .InvalidConfig { message: "validate_ios_executable_bytes requires IOs or IOsSimulator" }
+    }
+    let info = try { factory_bundle.inspect_arm64_image(data)? } catch {
+        e => fail .InvalidMacho { label: label.clone(), message: e.to_string() }
+    }
+    if !info.is_executable() {
+        fail .InvalidMacho {
+            label: label.clone()
+            message: "expected MH_EXECUTE (${factory_bundle.MH_EXECUTE}), got filetype ${info.filetype}"
+        }
+    }
+    let (platform_id, platform_name, minos_packed, minos_str) = check_macho_build_version(
+        label,
+        info,
+        expected_platform,
+        target_min_os,
+    )?
+    let deps = info.all_dep_dylibs()
+    let leaks: Vec<str> = []
+    for dep in deps {
+        for fw in FORBIDDEN_MACOS_FRAMEWORKS {
+            if dep.contains(fw) {
+                leaks.push(fw.clone())
+            }
+        }
+    }
+    if !leaks.is_empty() {
+        leaks.sort()
+        factory_doctor.dedup_sorted_strs(mut leaks)
+        fail .InvalidMacho {
+            label: label.clone()
+            message: "links macOS-only framework(s): ${std.text.join(leaks, ", ")}"
+        }
+    }
+    let module_ids = try { factory_bundle.linked_static_aot_module_ids(data)? } catch {
+        e => fail .InvalidMacho { label: label.clone(), message: e.to_string() }
+    }
+    StaticAotValidation {
+        label: label.clone()
+        is_arm64: info.is_arm64()
+        is_object: false
+        platform_id
+        platform_name
+        minos_packed
+        minos_str
+        module_ids
+    }
+}
+
+/// Validate that `data` is a well-formed AMD64 PE32+ executable (not a DLL) via `pe_image`.
+pub fn validate_ios_pe_bytes(label: str, data: [u8]) fails { IosSignError } {
+    let pe = try { pe_image.Pe.parse(data)? } catch {
+        e => fail .InvalidPe { label: label.clone(), message: e.to_string() }
+    }
+    if pe.headers.is_dll() {
+        fail .InvalidPe { label: label.clone(), message: "primary PE must be an executable, not a DLL" }
+    }
+}

@@ -1,0 +1,1334 @@
+/// Pure Apple code-signing, entitlements, identity, CoreDevice (`devicectl`),
+/// and CMS-wrapped `.mobileprovision` helpers for macOS and iOS.
+///
+/// Zero cryptography, zero TLS, and zero subprocess execution:
+/// - `parse_mobileprovision_bytes` extracts the embedded `<?xml ... </plist>`
+///   payload with bounded search and **always** sets `cms_signature_verified: false`.
+///   Cryptographic CMS/PKCS#7 verification belongs to Apple's `Security` tooling.
+/// - `codesign`, `security`, and `xcrun devicectl` invocations are emitted as
+///   pure, argv-only `factory_bundle.CommandSpec` records (no shell strings,
+///   leading `'-'` paths rejected, ad-hoc `'-'` rejected on physical iOS devices).
+/// - `EntitlementsSpec` strictly forbids dynamic-JIT entitlements on iOS and
+///   iOS Simulator, and renders deterministic sorted-key XML 1.0 plists via
+///   `factory_doctor.plist_xml`.
+namespace factory_ios_sign
+
+// --- Standard Apple entitlement keys ---
+
+pub const ENT_ALLOW_JIT: str = "com.apple.security.cs.allow-jit"
+pub const ENT_ALLOW_UNSIGNED_EXEC_MEM: str = "com.apple.security.cs.allow-unsigned-executable-memory"
+pub const ENT_DISABLE_LIBRARY_VALIDATION: str = "com.apple.security.cs.disable-library-validation"
+pub const ENT_DISABLE_EXEC_PAGE_PROTECTION: str = "com.apple.security.cs.disable-executable-page-protection"
+pub const ENT_ALLOW_DYLD_ENV_VARS: str = "com.apple.security.cs.allow-dyld-environment-variables"
+pub const ENT_DYNAMIC_CODESIGNING: str = "dynamic-codesigning"
+pub const ENT_GET_TASK_ALLOW: str = "get-task-allow"
+pub const ENT_APPLICATION_IDENTIFIER: str = "application-identifier"
+pub const ENT_TEAM_IDENTIFIER: str = "com.apple.developer.team-identifier"
+pub const ENT_INCREASED_MEMORY_LIMIT: str = "com.apple.developer.kernel.increased-memory-limit"
+pub const ENT_EXTENDED_VIRTUAL_ADDRESSING: str = "com.apple.developer.kernel.extended-virtual-addressing"
+
+priv const FORBIDDEN_IOS_ENTITLEMENTS: [str; 6] = [
+    ENT_ALLOW_JIT,
+    ENT_ALLOW_UNSIGNED_EXEC_MEM,
+    ENT_DISABLE_LIBRARY_VALIDATION,
+    ENT_DISABLE_EXEC_PAGE_PROTECTION,
+    ENT_ALLOW_DYLD_ENV_VARS,
+    ENT_DYNAMIC_CODESIGNING,
+]
+
+priv const MAX_CMS_XML_CANDIDATES: u64 = 16
+
+/// Return `true` iff `key` is a macOS/JIT entitlement forbidden on iOS and iOS Simulator.
+pub fn is_forbidden_ios_entitlement(key: str) -> bool {
+    let trimmed = std.text.trim_view(key)
+    for bad in FORBIDDEN_IOS_ENTITLEMENTS {
+        if trimmed == bad { return true }
+    }
+    trimmed.starts_with("com.apple.security.cs.")
+}
+
+/// Reject any entitlement key forbidden on iOS (notably `allow-jit` and
+/// `allow-unsigned-executable-memory`).
+pub fn validate_ios_entitlement_key(key: str) fails { IosSignError } {
+    if key.is_empty() || factory_doctor.contains_nul(key) || has_ascii_control(key) {
+        fail .InvalidEntitlement { message: "entitlement key '$key' is empty or contains control bytes" }
+    }
+    if is_forbidden_ios_entitlement(key) {
+        fail .ForbiddenEntitlement {
+            key: key.clone()
+            reason: "dynamic JIT / Hardened Runtime entitlement is forbidden on iOS"
+        }
+    }
+}
+
+/// Declarative entitlement specification for macOS or iOS/iOS Simulator signing.
+///
+/// On iOS and iOS Simulator, `allow_jit`, `allow_unsigned_executable_memory`,
+/// `disable_library_validation`, `hardened_runtime`, and any `com.apple.security.cs.*`
+/// or `dynamic-codesigning` entry in `extra_*` are explicitly rejected.
+@derive(Eq, Show)
+pub struct EntitlementsSpec {
+    pub platform: factory_bundle.Platform = .IOs
+    // macOS Hardened Runtime entitlements
+    pub allow_jit: bool = false
+    pub allow_unsigned_executable_memory: bool = false
+    pub disable_library_validation: bool = false
+    /// Controls `codesign --options runtime` on macOS (not serialized as a plist key).
+    pub hardened_runtime: bool = false
+    // iOS entitlements
+    pub get_task_allow: Option<bool> = .None
+    pub application_identifier: Option<str> = .None
+    pub team_identifier: Option<str> = .None
+    pub increased_memory_limit: bool = false
+    pub extended_virtual_addressing: bool = false
+    // Additional caller-supplied entries (validated for XML 1.0, duplicates, and platform rules)
+    pub extra_bools: Vec<(str, bool)> = []
+    pub extra_strings: Vec<(str, str)> = []
+    pub extra_string_arrays: Vec<(str, Vec<str>)> = []
+}
+
+/// Construct a default macOS `EntitlementsSpec` with Hardened Runtime enabled.
+pub fn EntitlementsSpec.macos() -> EntitlementsSpec {
+    EntitlementsSpec {
+        platform: .MacOs
+        hardened_runtime: true
+    }
+}
+
+/// Construct an iOS `EntitlementsSpec` bound to `team_id` and `bundle_id`.
+pub fn EntitlementsSpec.ios(team_id: str, bundle_id: str) -> EntitlementsSpec fails { IosSignError } {
+    validate_team_id(team_id)?
+    validate_bundle_id(bundle_id)?
+    EntitlementsSpec {
+        platform: .IOs
+        team_identifier: .Some(team_id.clone())
+        application_identifier: .Some("$team_id.$bundle_id")
+    }
+}
+
+/// Validate a concrete `<AppIDPrefix>.<bundle-id>` `application-identifier` entitlement value.
+priv fn validate_concrete_app_id(app_id: str) fails { IosSignError } {
+    let .Some((prefix, bundle)) = port_manifest.split_once_opt(app_id, ".") else {
+        fail .InvalidEntitlement {
+            message: "application-identifier '$app_id' must have '<TEAMID>.<bundle-id>' format"
+        }
+    }
+    let prefix_owned = prefix.to_owned()
+    let bundle_owned = bundle.to_owned()
+    validate_team_id(prefix_owned)?
+    validate_bundle_id(bundle_owned)?
+}
+
+/// Validate `spec` against macOS vs iOS entitlement rules and return a sorted-key `PlistDict`.
+pub fn EntitlementsSpec.to_plist_dict(
+    spec: EntitlementsSpec,
+) -> factory_doctor.plist_xml.PlistDict fails { IosSignError } {
+    let is_ios = spec.platform.is_ios_family()
+    let d = factory_doctor.plist_xml.PlistDict.new()
+    let seen: Set<str> = Set.new()
+
+    if is_ios {
+        if spec.allow_jit {
+            fail .ForbiddenEntitlement {
+                key: ENT_ALLOW_JIT.clone()
+                reason: "MAP_JIT / allow-jit is strictly forbidden on iOS"
+            }
+        }
+        if spec.allow_unsigned_executable_memory {
+            fail .ForbiddenEntitlement {
+                key: ENT_ALLOW_UNSIGNED_EXEC_MEM.clone()
+                reason: "unsigned executable memory is strictly forbidden on iOS"
+            }
+        }
+        if spec.disable_library_validation {
+            fail .ForbiddenEntitlement {
+                key: ENT_DISABLE_LIBRARY_VALIDATION.clone()
+                reason: "Hardened Runtime library validation toggle is only valid on macOS"
+            }
+        }
+        if spec.hardened_runtime {
+            fail .InvalidEntitlement {
+                message: "hardened_runtime (--options runtime) is only valid on macOS"
+            }
+        }
+        if spec.get_task_allow is .Some(debug) {
+            let _ = seen.insert(ENT_GET_TASK_ALLOW.clone())
+            d.insert(ENT_GET_TASK_ALLOW.clone(), .Boolean(debug))
+        }
+        if spec.application_identifier is .Some(app_id) {
+            validate_concrete_app_id(app_id)?
+            let _ = seen.insert(ENT_APPLICATION_IDENTIFIER.clone())
+            d.insert(ENT_APPLICATION_IDENTIFIER.clone(), .String(app_id.clone()))
+        }
+        if spec.team_identifier is .Some(team) {
+            validate_team_id(team)?
+            let _ = seen.insert(ENT_TEAM_IDENTIFIER.clone())
+            d.insert(ENT_TEAM_IDENTIFIER.clone(), .String(team.clone()))
+        }
+        if spec.increased_memory_limit {
+            let _ = seen.insert(ENT_INCREASED_MEMORY_LIMIT.clone())
+            d.insert(ENT_INCREASED_MEMORY_LIMIT.clone(), .Boolean(true))
+        }
+        if spec.extended_virtual_addressing {
+            let _ = seen.insert(ENT_EXTENDED_VIRTUAL_ADDRESSING.clone())
+            d.insert(ENT_EXTENDED_VIRTUAL_ADDRESSING.clone(), .Boolean(true))
+        }
+    } else {
+        if spec.increased_memory_limit {
+            fail .ForbiddenEntitlement {
+                key: ENT_INCREASED_MEMORY_LIMIT.clone()
+                reason: "iOS kernel memory entitlement is not valid on macOS"
+            }
+        }
+        if spec.extended_virtual_addressing {
+            fail .ForbiddenEntitlement {
+                key: ENT_EXTENDED_VIRTUAL_ADDRESSING.clone()
+                reason: "iOS extended virtual addressing entitlement is not valid on macOS"
+            }
+        }
+        if spec.allow_jit {
+            let _ = seen.insert(factory_bundle.ENTITLEMENT_ALLOW_JIT.clone())
+            d.insert(factory_bundle.ENTITLEMENT_ALLOW_JIT.clone(), .Boolean(true))
+        }
+        if spec.allow_unsigned_executable_memory {
+            let _ = seen.insert(ENT_ALLOW_UNSIGNED_EXEC_MEM.clone())
+            d.insert(ENT_ALLOW_UNSIGNED_EXEC_MEM.clone(), .Boolean(true))
+        }
+        if spec.disable_library_validation {
+            let _ = seen.insert(factory_bundle.ENTITLEMENT_DISABLE_LIBRARY_VALIDATION.clone())
+            d.insert(factory_bundle.ENTITLEMENT_DISABLE_LIBRARY_VALIDATION.clone(), .Boolean(true))
+        }
+        if spec.get_task_allow is .Some(debug) {
+            let _ = seen.insert(ENT_GET_TASK_ALLOW.clone())
+            d.insert(ENT_GET_TASK_ALLOW.clone(), .Boolean(debug))
+        }
+        if spec.application_identifier is .Some(app_id) {
+            validate_concrete_app_id(app_id)?
+            let _ = seen.insert("com.apple.application-identifier")
+            d.insert("com.apple.application-identifier", .String(app_id.clone()))
+        }
+        if spec.team_identifier is .Some(team) {
+            validate_team_id(team)?
+            let _ = seen.insert(ENT_TEAM_IDENTIFIER.clone())
+            d.insert(ENT_TEAM_IDENTIFIER.clone(), .String(team.clone()))
+        }
+    }
+
+    for pair in spec.extra_bools {
+        cs_check_extra_key(pair.0, is_ios, mut seen)?
+        d.insert(pair.0.clone(), .Boolean(pair.1))
+    }
+    for pair in spec.extra_strings {
+        cs_check_extra_key(pair.0, is_ios, mut seen)?
+        let _ = try { factory_bundle.xml_escape(pair.1)? } catch { e => fail map_bundle_err(e) }
+        d.insert(pair.0.clone(), .String(pair.1.clone()))
+    }
+    for pair in spec.extra_string_arrays {
+        cs_check_extra_key(pair.0, is_ios, mut seen)?
+        let items: Vec<factory_doctor.plist_xml.PlistValue> = Vec.with_capacity(pair.1.len())
+        for item in pair.1 {
+            let _ = try { factory_bundle.xml_escape(item)? } catch { e => fail map_bundle_err(e) }
+            items.push(.String(item.clone()))
+        }
+        d.insert(pair.0.clone(), .Array(move items))
+    }
+    d
+}
+
+priv fn cs_check_extra_key(key: str, is_ios: bool, mut seen: Set<str>) fails { IosSignError } {
+    if is_ios {
+        validate_ios_entitlement_key(key)?
+    } else if key.is_empty() || factory_doctor.contains_nul(key) || has_ascii_control(key) {
+        fail .InvalidEntitlement { message: "entitlement key '$key' is empty or contains control bytes" }
+    }
+    let _ = try { factory_bundle.xml_escape(key)? } catch { e => fail map_bundle_err(e) }
+    if !seen.insert(key.clone()) {
+        fail .InvalidEntitlement { message: "duplicate entitlement key '$key'" }
+    }
+}
+
+/// Validate `spec` without rendering XML.
+pub fn EntitlementsSpec.validate(spec: EntitlementsSpec) fails { IosSignError } {
+    let _ = spec.to_plist_dict()?
+}
+
+/// Render `spec` as a deterministic, sorted-key, strictly XML-1.0-escaped Apple plist.
+pub fn EntitlementsSpec.render_xml(spec: EntitlementsSpec) -> str fails { IosSignError } {
+    let dict = spec.to_plist_dict()?
+    let val = factory_doctor.plist_xml.PlistValue.Dictionary(move dict)
+    try { val.to_xml_string()? } catch { e => fail map_plist_err(e) }
+}
+
+// --- `security find-identity` parser ---
+
+/// Classification of an Apple code-signing identity parsed from `security find-identity`.
+@derive(Copy, Eq, Hash, Show)
+pub enum IdentityKind {
+    AppleDevelopment
+    AppleDistribution
+    DeveloperIdApplication
+    DeveloperIdInstaller
+    MacDevelopment
+    MacAppDistribution
+    IosDevelopment
+    IosDistribution
+    AdHoc
+    Other
+}
+
+/// One parsed code-signing identity from `security find-identity [-v] -p codesigning`.
+@derive(Eq, Show)
+pub struct Identity {
+    pub sha1_hex: str
+    pub name: str
+    pub valid: bool
+    pub kind: IdentityKind
+    /// Optional trailing diagnostic marker such as `"CSSMERR_TP_CERT_EXPIRED"`.
+    pub status: Option<str> = .None
+}
+
+/// Classify a signing identity display name.
+pub fn classify_identity_name(name: str) -> IdentityKind {
+    if name == "-" { return .AdHoc }
+    if name.starts_with("Apple Development") { return .AppleDevelopment }
+    if name.starts_with("Apple Distribution") { return .AppleDistribution }
+    if name.starts_with("Developer ID Application") { return .DeveloperIdApplication }
+    if name.starts_with("Developer ID Installer") { return .DeveloperIdInstaller }
+    if name.starts_with("Mac Developer") { return .MacDevelopment }
+    if name.starts_with("3rd Party Mac Developer")
+        || name.starts_with("Mac Installer Distribution")
+    {
+        return .MacAppDistribution
+    }
+    if name.starts_with("iPhone Developer") || name.starts_with("iOS Development") {
+        return .IosDevelopment
+    }
+    if name.starts_with("iPhone Distribution") || name.starts_with("iOS Distribution") {
+        return .IosDistribution
+    }
+    .Other
+}
+
+priv fn parse_quoted_identity_name(s: str, open_quote: u64) -> Option<(str, u64)> {
+    let n = s.len()
+    if open_quote >= n || s.byte(open_quote) != '"' { return .None }
+    let out = std.text.Builder.new()
+    let i = open_quote + 1
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' && i + 1 < n {
+            let next = s.byte(i + 1)
+            if next == '"' || next == '\\' {
+                out.push_byte(next)
+                i += 2
+                continue
+            }
+        }
+        if b == '"' {
+            return .Some((out.finish(), i + 1))
+        }
+        if b < 128u8 {
+            out.push_byte(b)
+            i += 1
+        } else {
+            let start = i
+            i += 1
+            while i < n && !s.is_char_boundary(i) {
+                i += 1
+            }
+            out.push_str(s[start..i])
+        }
+    }
+    .None
+}
+
+priv fn parse_identity_line(line: str) -> Option<Identity> {
+    let trimmed = std.text.trim_view(line)
+    if trimmed.is_empty() { return .None }
+    let .Some((idx_part, after_paren)) = port_manifest.split_once_opt(trimmed, ") ") else {
+        return .None
+    }
+    if idx_part.is_empty() || !port_manifest.is_ascii_digits(idx_part) {
+        return .None
+    }
+    let rest = std.text.trim_view(after_paren).to_owned()
+    if rest.len() < 43 { return .None }
+    let sha_view: view str = rest[0..40]
+    if !is_sha1_hex(sha_view) { return .None }
+    let pos: u64 = 40
+    if !std.text.is_ascii_space(rest.byte(pos)) { return .None }
+    while pos < rest.len() && std.text.is_ascii_space(rest.byte(pos)) {
+        pos += 1
+    }
+    let .Some((name, after_quote)) = parse_quoted_identity_name(rest, pos) else {
+        return .None
+    }
+    let tail = std.text.trim_view(rest[after_quote..rest.len()]).to_owned()
+    let status: Option<str> = if tail.is_empty() {
+        .None
+    } else if tail.starts_with("(") && tail.ends_with(")") && tail.len() >= 2 {
+        let inner = std.text.trim_view(tail[1..tail.len() - 1]).to_owned()
+        if inner.is_empty() { .None } else { .Some(move inner) }
+    } else {
+        .Some(move tail)
+    }
+    let valid = status.is_none()
+    let sha1_hex = port_manifest.to_ascii_upper(sha_view.to_owned())
+    let kind = classify_identity_name(name)
+    .Some(Identity { sha1_hex, name, valid, kind, status })
+}
+
+/// Parse stdout of `security find-identity [-v] -p codesigning` into structured
+/// `Identity` entries, preserving first-seen order and deduplicating identities
+/// repeated in the `Valid identities only` section when `-v` is omitted.
+pub fn parse_find_identity_output(stdout: str) -> Vec<Identity> {
+    let out: Vec<Identity> = []
+    let index_by_key: Map<str, u64> = Map.new()
+    let in_valid_section = false
+    port_manifest.for_each_line(stdout) { line =>
+        let trimmed = std.text.trim_view(line)
+        if std.text.eq_ignore_ascii_case(trimmed, "Valid identities only") {
+            in_valid_section = true
+            return
+        }
+        if parse_identity_line(line) is .Some(ident) {
+            let dedup_key = "${ident.sha1_hex}\t${ident.name}"
+            match index_by_key.lookup(dedup_key) {
+                .Some(existing) => {
+                    if in_valid_section && ident.valid {
+                        out[existing].valid = true
+                        out[existing].status = .None
+                    }
+                }
+                .None => {
+                    let pos = out.len()
+                    index_by_key.insert(move dedup_key, pos)
+                    out.push(move ident)
+                }
+            }
+        }
+    }
+    out
+}
+
+// --- `xcrun devicectl list devices --json-output -` parser ---
+
+/// Parsed iOS/CoreDevice descriptor from `xcrun devicectl list devices --json-output -`.
+@derive(Eq, Show)
+pub struct IosDevice {
+    pub identifier: str
+    pub udid: str
+    pub name: str
+    pub model: str
+    pub product_type: str = "unknown"
+    pub platform: str = "unknown"
+    pub fidelity: str = "unknown"
+    pub os_version: str
+    pub state: str
+    pub transport: str = "unknown"
+    pub pairing: str = "unknown"
+    pub developer_mode: str = "unknown"
+    pub free_bytes: Option<u64> = .None
+}
+
+priv fn j_str1(n: std.json.DocNode, k: str) -> Option<str> {
+    if !n.is_object() { return .None }
+    let .Some(c) = n.get(k) else { return .None }
+    c.as_str()
+}
+
+priv fn j_str2(n: std.json.DocNode, k1: str, k2: str) -> Option<str> {
+    if !n.is_object() { return .None }
+    let .Some(c1) = n.get(k1) else { return .None }
+    j_str1(c1, k2)
+}
+
+priv fn j_str3(n: std.json.DocNode, k1: str, k2: str, k3: str) -> Option<str> {
+    if !n.is_object() { return .None }
+    let .Some(c1) = n.get(k1) else { return .None }
+    j_str2(c1, k2, k3)
+}
+
+priv fn j_str_os_string_value(v: std.json.DocNode) -> Option<str> {
+    let .Some(props) = v.get("properties") else { return .None }
+    if !props.is_object() { return .None }
+    j_str3(props, "software", "osVersionNumber", "stringValue")
+}
+
+priv fn pick_str2(a: Option<str>, b: Option<str>) -> str {
+    match a {
+        .Some(s) if !s.is_empty() => s.clone()
+        _ => match b {
+            .Some(s) if !s.is_empty() => s.clone()
+            _ => "unknown"
+        }
+    }
+}
+
+priv fn j_u64_node(child: std.json.DocNode) -> Option<u64> {
+    if !child.is_number() { return .None }
+    let raw = child.raw_bytes()
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == '.' || b == 'e' || b == 'E' || b == '-' { return .None }
+    }
+    child.as_u64()
+}
+
+priv fn j_u64_2(n: std.json.DocNode, k1: str, k2: str) -> Option<u64> {
+    if !n.is_object() { return .None }
+    let .Some(c1) = n.get(k1) else { return .None }
+    if !c1.is_object() { return .None }
+    let .Some(c2) = c1.get(k2) else { return .None }
+    j_u64_node(c2)
+}
+
+priv fn j_u64_3(n: std.json.DocNode, k1: str, k2: str, k3: str) -> Option<u64> {
+    if !n.is_object() { return .None }
+    let .Some(c1) = n.get(k1) else { return .None }
+    j_u64_2(c1, k2, k3)
+}
+
+priv fn find_free_storage_in_device(v: std.json.DocNode) -> Option<u64> {
+    let keys: [str; 3] = ["availableStorageCapacity", "availableStorage", "freeDiskSpace"]
+    for ki in 0u64..3u64 {
+        let k = keys[ki]
+        if j_u64_3(v, "properties", "state", k) is .Some(x) { return .Some(x) }
+        if j_u64_2(v, "deviceProperties", k) is .Some(x) { return .Some(x) }
+        if j_u64_3(v, "properties", "hardware", k) is .Some(x) { return .Some(x) }
+        if j_u64_2(v, "hardwareProperties", k) is .Some(x) { return .Some(x) }
+    }
+    .None
+}
+
+priv fn parse_dev_mode_in_device(v: std.json.DocNode) -> str {
+    if v.get("properties") is .Some(props) && props.is_object() {
+        if props.get("state") is .Some(st) && st.is_object() {
+            if st.get("developerModeStatus") is .Some(mode) {
+                if mode.is_object() {
+                    if mode.get("enabled") is .Some(en) && !en.is_null() && en.as_bool() != .Some(false) {
+                        return "enabled"
+                    }
+                    if mode.get("disabled") is .Some(dis) && !dis.is_null() && dis.as_bool() != .Some(false) {
+                        return "disabled"
+                    }
+                }
+                if mode.as_str() is .Some(s) && !s.is_empty() {
+                    return s
+                }
+            }
+        }
+    }
+    pick_str2(j_str2(v, "deviceProperties", "developerModeStatus"), .None)
+}
+
+/// Strictly parse `xcrun devicectl list devices --json-output -` JSON via `std.json`.
+/// Supports both current CoreDevice `properties.*` and legacy `*Properties` schemas.
+pub fn parse_devicectl_devices_json(json: str) -> Vec<IosDevice> fails { IosSignError } {
+    let doc = try { factory_json.parse_doc(json)? } catch { e => fail map_json_err(e) }
+    let root = doc.root()
+    try { factory_json.expect_object(root, "$")? } catch { e => fail map_json_err(e) }
+    let result = try { factory_json.req_field(root, "result", "$")? } catch { e => fail map_json_err(e) }
+    try { factory_json.expect_object(result, "$.result")? } catch { e => fail map_json_err(e) }
+    let devices_node = try { factory_json.req_field(result, "devices", "$.result")? } catch { e => fail map_json_err(e) }
+    try { factory_json.expect_array(devices_node, "$.result.devices")? } catch { e => fail map_json_err(e) }
+
+    let out: Vec<IosDevice> = Vec.with_capacity(devices_node.len())
+    let it = devices_node.elems()
+    let idx: u64 = 0
+    loop {
+        let .Some(v) = it.next(devices_node) else { break }
+        if !v.is_object() {
+            fail .InvalidJson { message: "$.result.devices[$idx]: expected JSON object" }
+        }
+        let identifier = pick_str2(j_str1(v, "identifier"), .None)
+        let udid = pick_str2(j_str3(v, "properties", "hardware", "udid"), j_str2(v, "hardwareProperties", "udid"))
+        let name = pick_str2(j_str3(v, "properties", "state", "name"), j_str2(v, "deviceProperties", "name"))
+        let model = pick_str2(
+            j_str3(v, "properties", "hardware", "marketingName"),
+            j_str2(v, "hardwareProperties", "marketingName"),
+        )
+        let product_type = pick_str2(
+            j_str3(v, "properties", "hardware", "productType"),
+            j_str2(v, "hardwareProperties", "productType"),
+        )
+        let new_plat: Option<str> = match j_str3(v, "properties", "hardware", "osPlatform") {
+            .Some(p) if !p.is_empty() => Option.Some(p)
+            _ => j_str3(v, "properties", "hardware", "platform")
+        }
+        let platform = pick_str2(new_plat, j_str2(v, "hardwareProperties", "platform"))
+        let fidelity = pick_str2(
+            j_str3(v, "properties", "hardware", "fidelity"),
+            j_str2(v, "hardwareProperties", "reality"),
+        )
+        let state = pick_str2(
+            j_str3(v, "properties", "connection", "state"),
+            j_str2(v, "connectionProperties", "tunnelState"),
+        )
+        let transport = pick_str2(
+            j_str3(v, "properties", "connection", "transportType"),
+            j_str2(v, "connectionProperties", "transportType"),
+        )
+        let pairing = pick_str2(
+            j_str3(v, "properties", "connection", "pairingState"),
+            j_str2(v, "connectionProperties", "pairingState"),
+        )
+        let developer_mode = parse_dev_mode_in_device(v)
+        let os_new: Option<str> = match j_str3(v, "properties", "software", "osVersionNumber") {
+            .Some(s) if !s.is_empty() => Option.Some(s)
+            _ => j_str_os_string_value(v)
+        }
+        let os_version = pick_str2(os_new, j_str2(v, "deviceProperties", "osVersionNumber"))
+        let free_bytes = find_free_storage_in_device(v)
+
+        out.push(IosDevice {
+            identifier
+            udid
+            name
+            model
+            product_type
+            platform
+            fidelity
+            os_version
+            state
+            transport
+            pairing
+            developer_mode
+            free_bytes
+        })
+        idx += 1
+    }
+    out
+}
+
+/// Validate that `dev` is a paired, connected physical iOS device with Developer Mode
+/// enabled, OS version `>= max(min_ios, 26.0)`, and enough free storage (when reported).
+pub fn IosDevice.validate_for_install(
+    dev: IosDevice,
+    min_ios: str,
+    required_bytes: u64,
+) fails { IosSignError } {
+    if dev.fidelity != "physical" || dev.platform != "iOS" || dev.udid == "unknown" || dev.udid.is_empty() {
+        fail .DeviceRejected { reason: "select a physical iPhone or iPad with a valid UDID" }
+    }
+    if dev.pairing != "paired" {
+        fail .DeviceRejected { reason: "device '${dev.name}' is not paired (pairing=${dev.pairing})" }
+    }
+    if dev.state != "available" && dev.state != "connected" {
+        fail .DeviceRejected { reason: "device '${dev.name}' is not connected or available (state=${dev.state})" }
+    }
+    if dev.developer_mode != "enabled" {
+        fail .DeviceRejected { reason: "Developer Mode is not enabled on '${dev.name}'" }
+    }
+    let min_ver = validate_ios_min_os(min_ios)?
+    let .Some(dev_ver) = factory_bundle.parse_dotted_version_u32(dev.os_version) else {
+        fail .DeviceRejected { reason: "unparseable device OS version '${dev.os_version}'" }
+    }
+    if dev_ver < min_ver {
+        fail .DeviceRejected {
+            reason: "device runs iOS ${dev.os_version}, requires $min_ios or newer"
+        }
+    }
+    if dev.free_bytes is .Some(free) && free < required_bytes {
+        fail .DeviceRejected {
+            reason: "insufficient free storage: $free bytes available, $required_bytes required"
+        }
+    }
+}
+
+// --- CMS-wrapped `.mobileprovision` parser ---
+
+/// Decoded Apple `.mobileprovision` payload.
+///
+/// `cms_signature_verified` is **always** `false`: this pure parser locates and
+/// parses the embedded XML 1.0 plist without performing CMS/PKCS#7 cryptographic
+/// signature verification or certificate chain validation.
+pub struct ProvisioningProfile {
+    pub cms_signature_verified: bool
+    pub name: str
+    pub team_name: str
+    pub team_identifiers: Vec<str>
+    pub uuid: str
+    pub app_id_name: str
+    pub entitlements: factory_doctor.plist_xml.PlistDict
+    pub application_identifier: Option<str>
+    pub provisioned_devices: Vec<str>
+    pub provisions_all_devices: bool
+    pub creation_date: Option<factory_doctor.plist_xml.PlistDate>
+    pub expiration_date: Option<factory_doctor.plist_xml.PlistDate>
+    pub creation_date_iso: Option<str>
+    pub expiration_date_iso: Option<str>
+    pub developer_certificate_count: u64
+}
+
+/// Return the primary (first) `TeamIdentifier`, if present.
+pub fn ProvisioningProfile.team_id(p: ProvisioningProfile) -> Option<str> {
+    if p.team_identifiers.is_empty() { .None } else { .Some(p.team_identifiers[0].clone()) }
+}
+
+/// Return the sorted entitlement keys recorded inside the profile's `Entitlements` dictionary.
+pub fn ProvisioningProfile.entitlement_keys(p: ProvisioningProfile) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(p.entitlements.entries.len())
+    for i in 0u64..p.entitlements.entries.len() {
+        out.push(p.entitlements.entries[i].0.clone())
+    }
+    out
+}
+
+/// Look up a single entitlement value by key in `p.entitlements`.
+pub fn ProvisioningProfile.get_entitlement(
+    p: ProvisioningProfile,
+    key: str,
+) -> Option<view factory_doctor.plist_xml.PlistValue> from { p } {
+    p.entitlements.get(key)
+}
+
+/// Check whether `bundle_id` matches an Apple provisioning `application-identifier`
+/// pattern such as `TEAM000001.com.example.*`, `TEAM000001.*`, or `TEAM000001.com.example.app`.
+///
+/// Rejects malformed bundle IDs, wildcards in the App ID prefix, mid-string wildcards
+/// (e.g. `TEAM000001.com.*.app`), and non-dot-delimited prefix wildcards
+/// (e.g. `TEAM000001.com.example*`).
+pub fn matches_app_id_pattern(pattern: str, bundle_id: str) -> bool {
+    if !is_valid_reverse_dns_bundle_id(bundle_id) { return false }
+    let .Some((prefix, rest)) = port_manifest.split_once_opt(pattern, ".") else {
+        return false
+    }
+    let prefix_owned = prefix.to_owned()
+    if !is_valid_team_id(prefix_owned) { return false }
+    if rest == "*" { return true }
+    let rest_owned = rest.to_owned()
+    if rest_owned.ends_with(".*") {
+        let base_len = rest_owned.len() - 2
+        if base_len == 0 { return false }
+        let base: view str = rest_owned[0..base_len]
+        if base.contains("*") { return false }
+        let labels = base.to_owned().split(".")
+        for i in 0u64..labels.len() {
+            if !is_valid_bundle_label(labels[i], i == 0) {
+                return false
+            }
+        }
+        return bundle_id.len() > base_len + 1
+            && bundle_id.starts_with(base)
+            && bundle_id.byte(base_len) == '.'
+    }
+    if rest_owned.contains("*") { return false }
+    is_valid_reverse_dns_bundle_id(rest_owned) && bundle_id == rest_owned
+}
+
+/// Return `true` iff `p`'s `Entitlements["application-identifier"]` authorizes `bundle_id`.
+pub fn ProvisioningProfile.matches_bundle_id(p: ProvisioningProfile, bundle_id: str) -> bool {
+    let .Some(pattern) = p.application_identifier else { return false }
+    matches_app_id_pattern(pattern, bundle_id)
+}
+
+/// Return `true` iff `p` authorizes `bundle_id` under the exact App ID prefix `expected_prefix`.
+pub fn ProvisioningProfile.matches_bundle_id_with_prefix(
+    p: ProvisioningProfile,
+    expected_prefix: str,
+    bundle_id: str,
+) -> bool {
+    let .Some(pattern) = p.application_identifier else { return false }
+    let .Some((prefix, _)) = port_manifest.split_once_opt(pattern, ".") else { return false }
+    prefix == expected_prefix && matches_app_id_pattern(pattern, bundle_id)
+}
+
+/// Return `true` iff `udid` is provisioned by `p` (ASCII case-insensitive),
+/// or `p.provisions_all_devices` is `true` (enterprise distribution profile).
+pub fn ProvisioningProfile.includes_device(p: ProvisioningProfile, udid: str) -> bool {
+    if udid.is_empty() || factory_doctor.contains_nul(udid) || has_ascii_ws(udid) {
+        return false
+    }
+    if p.provisions_all_devices { return true }
+    for entry in p.provisioned_devices {
+        if std.text.eq_ignore_ascii_case(entry, udid) {
+            return true
+        }
+    }
+    false
+}
+
+/// Return `.Some(true)` if `p` is expired at `now_unix_secs`, `.Some(false)` if still
+/// valid at that instant, or `.None` if `ExpirationDate` is absent.
+pub fn ProvisioningProfile.is_expired_at(p: ProvisioningProfile, now_unix_secs: i64) -> Option<bool> {
+    match p.expiration_date {
+        .Some(exp) => .Some(exp.unix_secs <= now_unix_secs)
+        .None => .None
+    }
+}
+
+priv fn expect_plist_string_vec(
+    field: str,
+    val: factory_doctor.plist_xml.PlistValue,
+) -> Vec<str> fails { IosSignError } {
+    match val {
+        .Array(xs) => {
+            let out: Vec<str> = Vec.with_capacity(xs.len())
+            for i in 0u64..xs.len() {
+                match xs[i] {
+                    .String(s) => out.push(s.clone())
+                    _ => fail .InvalidProvisioningProfile { message: "'$field' contains a non-<string> element" }
+                }
+            }
+            out
+        }
+        _ => fail .InvalidProvisioningProfile { message: "'$field' must be an <array> of <string>" }
+    }
+}
+
+/// Locate the embedded `<?xml ... </plist>` payload inside CMS-wrapped `.mobileprovision`
+/// bytes and parse it strictly as an Apple XML 1.0 property list.
+///
+/// Uses bounded scanning (`MAX_MOBILEPROVISION_BYTES`, `MAX_MOBILEPROVISION_PLIST_BYTES`,
+/// `MAX_CMS_XML_CANDIDATES`) and **always** sets `cms_signature_verified: false`.
+pub fn parse_mobileprovision_bytes(bytes: [u8]) -> ProvisioningProfile fails { IosSignError } {
+    let total = bytes.len()
+    if total > MAX_MOBILEPROVISION_BYTES {
+        fail .LimitExceeded {
+            context: "mobileprovision"
+            actual: total
+            limit: MAX_MOBILEPROVISION_BYTES
+        }
+    }
+    if total < 16 {
+        fail .InvalidProvisioningProfile { message: "payload too short to contain embedded XML plist" }
+    }
+
+    let xml_open = b"<?xml"
+    let plist_close = b"</plist>"
+    let parsed_root: Option<factory_doctor.plist_xml.PlistDict> = .None
+    let last_err = "no embedded '<?xml ... </plist>' payload found"
+    let search_from: u64 = 0
+    let attempts: u64 = 0
+
+    while attempts < MAX_CMS_XML_CANDIDATES && search_from < total {
+        let .Some(start) = find_sub_bytes(bytes, search_from, total, xml_open) else { break }
+        attempts += 1
+        let window_end = if total - start > MAX_MOBILEPROVISION_PLIST_BYTES {
+            start + MAX_MOBILEPROVISION_PLIST_BYTES
+        } else {
+            total
+        }
+        let .Some(close_pos) = find_sub_bytes(bytes, start + 5, window_end, plist_close) else {
+            last_err = "found '<?xml' header without matching '</plist>' within bounded window"
+            break
+        }
+        let end = close_pos + 8
+        let candidate = bytes[start..end]
+        if std.bytes.find_byte(candidate, 0, candidate.len(), 0u8) == candidate.len() {
+            match (try std.text.from_utf8_slice(candidate)) {
+                .Ok(xml_text) => {
+                    match (try factory_doctor.plist_xml.parse_xml(xml_text)) {
+                        .Ok(.Dictionary(d)) => {
+                            parsed_root = .Some(move d)
+                            break
+                        }
+                        .Ok(_) => {
+                            last_err = "embedded plist root must be a <dict>"
+                        }
+                        .Err(e) => {
+                            last_err = e.to_string()
+                        }
+                    }
+                }
+                .Err(_) => {
+                    last_err = "embedded plist payload is not valid UTF-8"
+                }
+            }
+        } else {
+            last_err = "embedded plist payload contains NUL byte"
+        }
+        search_from = start + 5
+    }
+
+    let .Some(root_dict) = parsed_root else {
+        fail .InvalidProvisioningProfile { message: last_err }
+    }
+
+    let name_opt: Option<str> = .None
+    let team_name = ""
+    let team_ids_opt: Option<Vec<str>> = .None
+    let uuid_opt: Option<str> = .None
+    let app_id_name = ""
+    let entitlements_opt: Option<factory_doctor.plist_xml.PlistDict> = .None
+    let provisioned_devices: Vec<str> = []
+    let provisions_all_devices = false
+    let creation_date: Option<factory_doctor.plist_xml.PlistDate> = .None
+    let expiration_date: Option<factory_doctor.plist_xml.PlistDate> = .None
+    let dev_cert_count: u64 = 0
+
+    for entry in move root_dict.entries {
+        let (k, v) = entry
+        match k {
+            "Name" => match v {
+                .String(s) => name_opt = .Some(move s)
+                _ => fail .InvalidProvisioningProfile { message: "'Name' must be a <string>" }
+            }
+            "TeamName" => match v {
+                .String(s) => team_name = move s
+                _ => fail .InvalidProvisioningProfile { message: "'TeamName' must be a <string>" }
+            }
+            "TeamIdentifier" => {
+                team_ids_opt = .Some(expect_plist_string_vec("TeamIdentifier", v)?)
+            }
+            "UUID" => match v {
+                .String(s) => uuid_opt = .Some(move s)
+                _ => fail .InvalidProvisioningProfile { message: "'UUID' must be a <string>" }
+            }
+            "AppIDName" => match v {
+                .String(s) => app_id_name = move s
+                _ => fail .InvalidProvisioningProfile { message: "'AppIDName' must be a <string>" }
+            }
+            "Entitlements" => match v {
+                .Dictionary(ed) => entitlements_opt = .Some(move ed)
+                _ => fail .InvalidProvisioningProfile { message: "'Entitlements' must be a <dict>" }
+            }
+            "ProvisionedDevices" => {
+                provisioned_devices = expect_plist_string_vec("ProvisionedDevices", v)?
+            }
+            "ProvisionsAllDevices" => match v {
+                .Boolean(b) => provisions_all_devices = b
+                _ => fail .InvalidProvisioningProfile { message: "'ProvisionsAllDevices' must be a boolean" }
+            }
+            "CreationDate" => match v {
+                .Date(dt) => creation_date = .Some(dt)
+                _ => fail .InvalidProvisioningProfile { message: "'CreationDate' must be a <date>" }
+            }
+            "ExpirationDate" => match v {
+                .Date(dt) => expiration_date = .Some(dt)
+                _ => fail .InvalidProvisioningProfile { message: "'ExpirationDate' must be a <date>" }
+            }
+            "DeveloperCertificates" => match v {
+                .Array(certs) => dev_cert_count = certs.len()
+                _ => fail .InvalidProvisioningProfile { message: "'DeveloperCertificates' must be an <array>" }
+            }
+            _ => {}
+        }
+    }
+
+    let .Some(name) = name_opt else {
+        fail .InvalidProvisioningProfile { message: "missing required 'Name' key" }
+    }
+    let .Some(uuid) = uuid_opt else {
+        fail .InvalidProvisioningProfile { message: "missing required 'UUID' key" }
+    }
+    let .Some(team_identifiers) = team_ids_opt else {
+        fail .InvalidProvisioningProfile { message: "missing required 'TeamIdentifier' key" }
+    }
+    if team_identifiers.is_empty() {
+        fail .InvalidProvisioningProfile { message: "'TeamIdentifier' array must not be empty" }
+    }
+    let .Some(entitlements) = entitlements_opt else {
+        fail .InvalidProvisioningProfile { message: "missing required 'Entitlements' dictionary" }
+    }
+    let application_identifier: Option<str> = match entitlements.get(ENT_APPLICATION_IDENTIFIER) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => .Some(s.to_owned())
+            .None => fail .InvalidProvisioningProfile { message: "Entitlements 'application-identifier' must be a <string>" }
+        }
+        .None => .None
+    }
+    let creation_date_iso: Option<str> = match creation_date {
+        .Some(dt) => .Some(dt.to_iso8601())
+        .None => .None
+    }
+    let expiration_date_iso: Option<str> = match expiration_date {
+        .Some(dt) => .Some(dt.to_iso8601())
+        .None => .None
+    }
+
+    ProvisioningProfile {
+        cms_signature_verified: false
+        name
+        team_name
+        team_identifiers
+        uuid
+        app_id_name
+        entitlements
+        application_identifier
+        provisioned_devices
+        provisions_all_devices
+        creation_date
+        expiration_date
+        creation_date_iso
+        expiration_date_iso
+        developer_certificate_count: dev_cert_count
+    }
+}
+
+/// Read and parse a `.mobileprovision` file via bounded no-follow I/O (`cms_signature_verified: false`).
+pub fn parse_mobileprovision_file(path: str) -> ProvisioningProfile needs { std.sys.Fs } fails { IosSignError } {
+    let bytes = read_regular_bounded(path, MAX_MOBILEPROVISION_BYTES)?
+    parse_mobileprovision_bytes(bytes.view_of())?
+}
+
+// --- `codesign`, `security`, and `devicectl` `CommandSpec` argv builders ---
+
+/// Declarative input for `codesign_sign_command`.
+@derive(Eq, Show)
+pub struct CodesignRequest {
+    pub platform: factory_bundle.Platform = .MacOs
+    pub target_path: str
+    pub identity: str
+    pub entitlements_path: Option<str> = .None
+    pub is_executable: bool = true
+    pub force: bool = true
+    pub hardened_runtime: bool = false
+    pub timestamp: bool = false
+    /// Must remain `false` for physical iOS device deployment; setting `true` permits
+    /// ad-hoc `"-"` on `.IOs` strictly for offline local inspection.
+    pub allow_adhoc_ios_offline: bool = false
+    pub deep: bool = false
+}
+
+/// Validate a `codesign --sign` identity (exact `"-"` for ad-hoc, or non-empty without
+/// leading `'-'`, NUL, or ASCII control bytes).
+pub fn validate_signing_identity(identity: str) fails { IosSignError } {
+    if identity.is_empty() {
+        fail .InvalidSigningConfig { message: "signing identity must not be empty" }
+    }
+    if factory_doctor.contains_nul(identity) || has_ascii_control(identity) {
+        fail .InvalidSigningConfig { message: "signing identity contains NUL or ASCII control character" }
+    }
+    if identity != "-" && identity.byte(0) == '-' {
+        fail .InvalidSigningConfig { message: "signing identity '$identity' must not start with '-' (use '-' for ad-hoc)" }
+    }
+}
+
+/// Build a pure `codesign` signing `CommandSpec` (no shell string, no subprocess execution).
+///
+/// Rejects ad-hoc `"-"` on `.IOs` unless `allow_adhoc_ios_offline` is `true`, rejects
+/// `--options runtime` on iOS/iOS Simulator, rejects `--timestamp` on ad-hoc signatures,
+/// and rejects leading-`'-'` or NUL paths.
+pub fn codesign_sign_command(req: CodesignRequest) -> factory_bundle.CommandSpec fails { IosSignError } {
+    validate_cli_path(req.target_path)?
+    validate_signing_identity(req.identity)?
+    let is_adhoc = req.identity == "-"
+
+    if (req.platform is .IOs) && is_adhoc && !req.allow_adhoc_ios_offline {
+        fail .InvalidSigningConfig {
+            message: "ad-hoc signing ('-') is rejected for physical iOS device deployment"
+        }
+    }
+    if req.platform.is_ios_family() && req.hardened_runtime {
+        fail .InvalidSigningConfig {
+            message: "hardened runtime (--options runtime) is only supported on macOS"
+        }
+    }
+    if is_adhoc && req.timestamp {
+        fail .InvalidSigningConfig {
+            message: "secure timestamp (--timestamp) cannot be used with ad-hoc signing ('-')"
+        }
+    }
+    if req.entitlements_path is .Some(ent) {
+        validate_cli_path(ent)?
+    }
+
+    if req.force && !req.deep {
+        let opts = factory_bundle.SignOptions {
+            identity: req.identity.clone()
+            hardened_runtime: req.hardened_runtime
+            timestamp: req.timestamp
+        }
+        return factory_bundle.codesign_command(
+            req.target_path,
+            opts,
+            req.entitlements_path,
+            req.is_executable,
+        )
+    }
+
+    let args: Vec<str> = []
+    if req.force {
+        args.push("--force")
+    }
+    if req.deep {
+        args.push("--deep")
+    }
+    args.push("--sign")
+    args.push(req.identity.clone())
+    if req.is_executable && req.hardened_runtime {
+        args.push("--options")
+        args.push("runtime")
+    }
+    if req.timestamp {
+        args.push("--timestamp")
+    }
+    if req.is_executable {
+        if req.entitlements_path is .Some(ent) {
+            args.push("--entitlements")
+            args.push(ent.clone())
+        }
+    }
+    args.push(req.target_path.clone())
+    factory_bundle.CommandSpec.new("codesign", move args)
+}
+
+/// Build `codesign --verify --deep --strict --verbose=2 <target_path>`.
+pub fn codesign_verify_command(target_path: str) -> factory_bundle.CommandSpec fails { IosSignError } {
+    validate_cli_path(target_path)?
+    factory_bundle.CommandSpec.new(
+        "codesign",
+        ["--verify", "--deep", "--strict", "--verbose=2", target_path.clone()],
+    )
+}
+
+/// Build `security find-identity [-v] -p codesigning`.
+pub fn security_find_identity_command(valid_only: bool) -> factory_bundle.CommandSpec {
+    if valid_only {
+        factory_bundle.CommandSpec.new("security", ["find-identity", "-v", "-p", "codesigning"])
+    } else {
+        factory_bundle.CommandSpec.new("security", ["find-identity", "-p", "codesigning"])
+    }
+}
+
+/// Build `xcrun devicectl list devices --json-output -`.
+pub fn devicectl_list_devices_command() -> factory_bundle.CommandSpec {
+    factory_bundle.CommandSpec.new(
+        "xcrun",
+        ["devicectl", "list", "devices", "--json-output", "-"],
+    )
+}
+
+priv fn validate_device_id(device_id: str) fails { IosSignError } {
+    validate_non_flag_arg("device_id", device_id)?
+    if has_ascii_ws(device_id) || std.text.eq_ignore_ascii_case(device_id, "unknown") {
+        fail .InvalidArgument { name: "device_id", reason: "must be a valid CoreDevice identifier or UDID" }
+    }
+}
+
+/// Build `xcrun devicectl device install app --device <device_id> <app_path>`.
+/// Rejects ad-hoc signatures when `is_adhoc` is `true`, leading-`'-'` paths,
+/// and paths that do not end with `.app` or `.ipa`.
+pub fn devicectl_install_app_command(
+    device_id: str,
+    app_path: str,
+    is_adhoc: bool,
+) -> factory_bundle.CommandSpec fails { IosSignError } {
+    if is_adhoc {
+        fail .InvalidSigningConfig {
+            message: "ad-hoc ('-') signed bundle cannot be installed on a physical iOS device"
+        }
+    }
+    validate_device_id(device_id)?
+    validate_cli_path(app_path)?
+    let clean_app = strip_trailing_slashes_owned(app_path)
+    if !ends_with_ignore_ascii_case(clean_app, ".app") && !ends_with_ignore_ascii_case(clean_app, ".ipa") {
+        fail .InvalidPath { path: app_path.clone(), reason: "install target must end with '.app' or '.ipa'" }
+    }
+    factory_bundle.CommandSpec.new(
+        "xcrun",
+        ["devicectl", "device", "install", "app", "--device", device_id.clone(), clean_app],
+    )
+}
+
+/// Build `xcrun devicectl device process launch --device <device_id> <bundle_id> [-- <launch_args...>]`.
+pub fn devicectl_launch_app_command(
+    device_id: str,
+    bundle_id: str,
+    launch_args: [str],
+) -> factory_bundle.CommandSpec fails { IosSignError } {
+    validate_device_id(device_id)?
+    validate_bundle_id(bundle_id)?
+    let args: Vec<str> = [
+        "devicectl",
+        "device",
+        "process",
+        "launch",
+        "--device",
+        device_id.clone(),
+        bundle_id.clone(),
+    ]
+    if !launch_args.is_empty() {
+        args.push("--")
+        for i in 0u64..launch_args.len() {
+            let a = launch_args[i]
+            if factory_doctor.contains_nul(a) || has_ascii_control(a) {
+                fail .InvalidArgument { name: "launch_args", reason: "contains NUL or ASCII control character" }
+            }
+            args.push(a.clone())
+        }
+    }
+    factory_bundle.CommandSpec.new("xcrun", move args)
+}
+
+// --- `codesign --verify` diagnostic parser ---
+
+/// Classification of one line emitted by `codesign --verify --deep --strict --verbose=2`.
+@derive(Copy, Eq, Hash, Show)
+pub enum VerifyDiagnosticKind {
+    ValidOnDisk
+    SatisfiesRequirement
+    Prepared
+    Validated
+    NotSigned
+    InvalidSignature
+    SealedResourceIssue
+    FileAdded
+    FileModified
+    FileMissing
+    RequirementFailed
+    Subcomponent
+    Architecture
+    NotFound
+    OtherError
+}
+
+/// One structured diagnostic line from `codesign --verify`.
+@derive(Eq, Show)
+pub struct VerifyDiagnostic {
+    pub kind: VerifyDiagnosticKind
+    pub path: Option<str> = .None
+    pub message: str
+}
+
+/// Structured summary of `codesign --verify --deep --strict --verbose=2` output.
+///
+/// Fail-closed: empty output produces `ok == false`, and any error line forces
+/// `ok == false` even if an earlier line printed `valid on disk`.
+@derive(Eq, Show)
+pub struct CodesignVerifyReport {
+    pub valid_on_disk: bool
+    pub satisfies_requirement: bool
+    pub ok: bool
+    pub prepared_paths: Vec<str> = []
+    pub validated_paths: Vec<str> = []
+    pub errors: Vec<VerifyDiagnostic> = []
+    pub diagnostics: Vec<VerifyDiagnostic> = []
+}
+
+/// True iff `valid_on_disk && satisfies_requirement && errors.is_empty()`.
+pub fn CodesignVerifyReport.is_fully_verified(r: CodesignVerifyReport) -> bool {
+    r.valid_on_disk && r.satisfies_requirement && r.errors.is_empty()
+}
+
+priv fn push_verify_diag(
+    mut diags: Vec<VerifyDiagnostic>,
+    mut errs: Vec<VerifyDiagnostic>,
+    kind: VerifyDiagnosticKind,
+    path: Option<str>,
+    message: str,
+    is_error: bool,
+) {
+    let d = VerifyDiagnostic { kind, path: path.clone(), message: message.clone() }
+    if is_error {
+        errs.push(d.clone())
+    }
+    diags.push(move d)
+}
+
+/// Parse stdout/stderr from `codesign --verify --deep --strict --verbose=2`.
+pub fn parse_codesign_verify_output(output: str) -> CodesignVerifyReport {
+    let valid_on_disk = false
+    let satisfies_requirement = false
+    let prepared_paths: Vec<str> = []
+    let validated_paths: Vec<str> = []
+    let errors: Vec<VerifyDiagnostic> = []
+    let diagnostics: Vec<VerifyDiagnostic> = []
+
+    port_manifest.for_each_line(output) { raw_line =>
+        let line = std.text.trim_view(raw_line).to_owned()
+        if line.is_empty() { return }
+
+        if port_manifest.strip_prefix_view(line, "--prepared:") is .Some(p) {
+            let owned = p.to_owned()
+            prepared_paths.push(owned.clone())
+            push_verify_diag(mut diagnostics, mut errors, .Prepared, .Some(owned), line, false)
+            return
+        }
+        if port_manifest.strip_prefix_view(line, "--validated:") is .Some(p) {
+            let owned = p.to_owned()
+            validated_paths.push(owned.clone())
+            push_verify_diag(mut diagnostics, mut errors, .Validated, .Some(owned), line, false)
+            return
+        }
+        if port_manifest.strip_prefix_view(line, "In architecture: ") is .Some(arch) {
+            push_verify_diag(mut diagnostics, mut errors, .Architecture, .None, arch.to_owned(), false)
+            return
+        }
+        if port_manifest.strip_prefix_view(line, "In subcomponent: ") is .Some(sub) {
+            let owned = sub.to_owned()
+            push_verify_diag(mut diagnostics, mut errors, .Subcomponent, .Some(owned), line, false)
+            return
+        }
+        if port_manifest.strip_prefix_view(line, "file added: ") is .Some(p) {
+            let owned = p.to_owned()
+            push_verify_diag(mut diagnostics, mut errors, .FileAdded, .Some(owned), line, true)
+            return
+        }
+        if port_manifest.strip_prefix_view(line, "file modified: ") is .Some(p) {
+            let owned = p.to_owned()
+            push_verify_diag(mut diagnostics, mut errors, .FileModified, .Some(owned), line, true)
+            return
+        }
+        if port_manifest.strip_prefix_view(line, "file missing: ") is .Some(p) {
+            let owned = p.to_owned()
+            push_verify_diag(mut diagnostics, mut errors, .FileMissing, .Some(owned), line, true)
+            return
+        }
+
+        if port_manifest.split_once_opt(line, ": ") is .Some((target_v, msg_v)) {
+            let target = target_v.to_owned()
+            let msg = msg_v.to_owned()
+            if msg == "valid on disk" {
+                valid_on_disk = true
+                push_verify_diag(mut diagnostics, mut errors, .ValidOnDisk, .Some(target), msg, false)
+                return
+            }
+            if msg == "satisfies its Designated Requirement" || msg == "explicit requirement satisfied" {
+                satisfies_requirement = true
+                push_verify_diag(mut diagnostics, mut errors, .SatisfiesRequirement, .Some(target), msg, false)
+                return
+            }
+            if contains_ignore_ascii_case(msg, "not signed") {
+                push_verify_diag(mut diagnostics, mut errors, .NotSigned, .Some(target), msg, true)
+                return
+            }
+            if contains_ignore_ascii_case(msg, "sealed resource")
+                || contains_ignore_ascii_case(msg, "code has no resources")
+                || contains_ignore_ascii_case(msg, "resource envelope")
+                || contains_ignore_ascii_case(msg, "resource missing")
+            {
+                push_verify_diag(mut diagnostics, mut errors, .SealedResourceIssue, .Some(target), msg, true)
+                return
+            }
+            if contains_ignore_ascii_case(msg, "failed to satisfy")
+                || contains_ignore_ascii_case(msg, "does not satisfy")
+            {
+                push_verify_diag(mut diagnostics, mut errors, .RequirementFailed, .Some(target), msg, true)
+                return
+            }
+            if contains_ignore_ascii_case(msg, "no such file or directory") {
+                push_verify_diag(mut diagnostics, mut errors, .NotFound, .Some(target), msg, true)
+                return
+            }
+            if contains_ignore_ascii_case(msg, "invalid signature")
+                || contains_ignore_ascii_case(msg, "have been modified")
+                || contains_ignore_ascii_case(msg, "failed strict validation")
+                || contains_ignore_ascii_case(msg, "embedded framework")
+                || contains_ignore_ascii_case(msg, "unsealed contents")
+                || contains_ignore_ascii_case(msg, "bundle format")
+                || msg.contains("CSSMERR_")
+            {
+                push_verify_diag(mut diagnostics, mut errors, .InvalidSignature, .Some(target), msg, true)
+                return
+            }
+            push_verify_diag(mut diagnostics, mut errors, .OtherError, .Some(target), msg, true)
+            return
+        }
+
+        push_verify_diag(mut diagnostics, mut errors, .OtherError, .None, line, true)
+    }
+
+    let ok = valid_on_disk && errors.is_empty()
+    CodesignVerifyReport {
+        valid_on_disk
+        satisfies_requirement
+        ok
+        prepared_paths
+        validated_paths
+        errors
+        diagnostics
+    }
+}

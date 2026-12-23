@@ -1,0 +1,400 @@
+/// Shared error types, Apple reverse-DNS bundle-ID & Team-ID validators,
+/// CLI-argument safety guards (rejecting NUL, newlines, and leading `'-'`),
+/// bounded byte scanning, and bounded no-follow file-reading helpers for
+/// `factory_ios_sign`.
+///
+/// Files in `namespace factory_ios_sign`:
+/// - `lib.blood`: `IosSignError`, validators, bounded byte/file helpers
+/// - `ios_bundle.blood`: `IosBundleConfig`, `IosBundlePlan`, `Info.plist`
+///   generation, static `.aot.o` Mach-O platform/minos & PE32+ validation,
+///   and `xcodebuild` / `ditto` / `zip` `CommandSpec` argv builders
+/// - `codesign.blood`: `EntitlementsSpec` (macOS vs iOS, rejecting JIT on iOS),
+///   `security find-identity` parser, `devicectl` JSON parser, CMS-wrapped
+///   `.mobileprovision` parser (`cms_signature_verified: false`), `codesign` &
+///   `devicectl` `CommandSpec` builders, and `parse_codesign_verify_output`
+/// - `pso_prewarm.blood`: `PrewarmPlan` & `PrewarmJob` planner over
+///   `pso_manifest.PortablePsoManifest` and `shader_cache.PrecompileIndex`
+///   (`archive_compiled: false`) plus deterministic RFC 8259 JSON report
+///
+/// External commands reuse `factory_bundle.CommandSpec` directly; plist XML
+/// parsing/escaping reuses `factory_doctor.plist_xml` and `factory_bundle`;
+/// JSON parsing/serialization reuses `std.json` and `factory_json`.
+namespace factory_ios_sign
+
+/// Maximum byte size accepted when reading a `.aot.o`, Mach-O binary, or PE32+ file (512 MiB).
+pub const MAX_BINARY_INSPECT_BYTES: u64 = 512u64 << 20
+
+/// Maximum byte size accepted when reading a CMS-wrapped `.mobileprovision` file (16 MiB).
+pub const MAX_MOBILEPROVISION_BYTES: u64 = 16u64 << 20
+
+/// Maximum byte length of an embedded `<?xml ... </plist>` payload inside `.mobileprovision` (4 MiB).
+pub const MAX_MOBILEPROVISION_PLIST_BYTES: u64 = 4u64 << 20
+
+/// Maximum byte length of an Apple reverse-DNS `CFBundleIdentifier` (RFC 1035 DNS limit).
+pub const MAX_BUNDLE_ID_LEN: u64 = 255
+
+/// Maximum byte length of a single dot-separated bundle-ID label.
+pub const MAX_BUNDLE_ID_LABEL_LEN: u64 = 63
+
+/// Maximum byte length of a synthetic or Apple Developer Team ID.
+pub const MAX_TEAM_ID_LEN: u64 = 32
+
+/// Minimum iOS major version required by the bundled runtime target (`26.0`).
+pub const MIN_IOS_MAJOR: u32 = 26u32
+
+/// Typed, recoverable error returned across `factory_ios_sign`.
+@derive(Eq)
+pub enum IosSignError {
+    InvalidBundleId { value: str, reason: str }
+    InvalidTeamId { value: str, reason: str }
+    InvalidPath { path: str, reason: str }
+    PathTraversal { path: str, reason: str }
+    InvalidArgument { name: str, reason: str }
+    InvalidConfig { message: str }
+    ForbiddenEntitlement { key: str, reason: str }
+    InvalidEntitlement { message: str }
+    InvalidSigningConfig { message: str }
+    InvalidPlist { message: str }
+    InvalidProvisioningProfile { message: str }
+    InvalidMacho { label: str, message: str }
+    InvalidPe { label: str, message: str }
+    InvalidJson { message: str }
+    InvalidManifest { message: str }
+    InvalidCache { message: str }
+    DeviceRejected { reason: str }
+    LimitExceeded { context: str, actual: u64, limit: u64 }
+    Io { path: str, message: str }
+}
+
+/// Format an `IosSignError` as a concise human-readable diagnostic string.
+pub fn IosSignError.to_string(err: IosSignError) -> str {
+    match err {
+        .InvalidBundleId { value, reason } => "invalid bundle identifier '$value': $reason"
+        .InvalidTeamId { value, reason } => "invalid team identifier '$value': $reason"
+        .InvalidPath { path, reason } => "invalid path '$path': $reason"
+        .PathTraversal { path, reason } => "path traversal rejected '$path': $reason"
+        .InvalidArgument { name, reason } => "invalid argument '$name': $reason"
+        .InvalidConfig { message } => "invalid configuration: $message"
+        .ForbiddenEntitlement { key, reason } => "forbidden entitlement '$key': $reason"
+        .InvalidEntitlement { message } => "invalid entitlement: $message"
+        .InvalidSigningConfig { message } => "invalid signing configuration: $message"
+        .InvalidPlist { message } => "invalid plist XML: $message"
+        .InvalidProvisioningProfile { message } => "invalid provisioning profile: $message"
+        .InvalidMacho { label, message } => {
+            if label.is_empty() { "invalid Mach-O: $message" } else { "$label: invalid Mach-O: $message" }
+        }
+        .InvalidPe { label, message } => {
+            if label.is_empty() { "invalid PE32+: $message" } else { "$label: invalid PE32+: $message" }
+        }
+        .InvalidJson { message } => "invalid JSON: $message"
+        .InvalidManifest { message } => "invalid PSO manifest: $message"
+        .InvalidCache { message } => "invalid shader cache: $message"
+        .DeviceRejected { reason } => "device incompatible: $reason"
+        .LimitExceeded { context, actual, limit } => "$context exceeds limit ($actual > $limit)"
+        .Io { path, message } => {
+            if path.is_empty() { "I/O error: $message" } else { "$path: $message" }
+        }
+    }
+}
+
+impl std.Show for IosSignError {
+    fn show(x: IosSignError, mut s: str) {
+        s.push(x.to_string())
+    }
+}
+
+// --- Apple identifier validators ---
+
+priv fn is_valid_bundle_label(label: str, is_first: bool) -> bool {
+    let n = label.len()
+    if n == 0 || n > MAX_BUNDLE_ID_LABEL_LEN { return false }
+    let first = label.byte(0)
+    let last = label.byte(n - 1)
+    if first == '-' || last == '-' { return false }
+    if is_first && !std.text.is_ascii_alpha(first) { return false }
+    for i in 0u64..n {
+        let b = label.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' { return false }
+    }
+    true
+}
+
+/// True iff `id` satisfies Apple reverse-DNS `CFBundleIdentifier` syntax:
+/// 2..=N dot-separated `[A-Za-z0-9-]` labels (each 1..=63 bytes, no leading or
+/// trailing `'-'`, first reverse-DNS label beginning with an ASCII letter),
+/// total length `<= 255`, no NUL, no wildcards.
+pub fn is_valid_reverse_dns_bundle_id(id: str) -> bool {
+    if id.is_empty() || id.len() > MAX_BUNDLE_ID_LEN { return false }
+    if !factory_bundle.is_valid_bundle_id(id) { return false }
+    let parts = id.split(".")
+    if parts.len() < 2 { return false }
+    for i in 0u64..parts.len() {
+        if !is_valid_bundle_label(parts[i], i == 0) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validate `id` as a concrete Apple reverse-DNS `CFBundleIdentifier`.
+pub fn validate_bundle_id(id: str) fails { IosSignError } {
+    if id.is_empty() {
+        fail .InvalidBundleId { value: "", reason: "must not be empty" }
+    }
+    if factory_doctor.contains_nul(id) {
+        fail .InvalidBundleId { value: id.clone(), reason: "contains NUL byte" }
+    }
+    if id.len() > MAX_BUNDLE_ID_LEN {
+        fail .InvalidBundleId { value: id.clone(), reason: "exceeds $MAX_BUNDLE_ID_LEN characters" }
+    }
+    if id.contains("*") {
+        fail .InvalidBundleId { value: id.clone(), reason: "wildcards are not allowed in concrete bundle identifiers" }
+    }
+    if id.byte(0) == '.' || id.byte(id.len() - 1) == '.' {
+        fail .InvalidBundleId { value: id.clone(), reason: "must not start or end with '.'" }
+    }
+    let parts = id.split(".")
+    if parts.len() < 2 {
+        fail .InvalidBundleId { value: id.clone(), reason: "must contain at least two dot-separated reverse-DNS labels" }
+    }
+    for i in 0u64..parts.len() {
+        let label = parts[i]
+        if label.is_empty() {
+            fail .InvalidBundleId { value: id.clone(), reason: "contains empty label ('..')" }
+        }
+        if label.len() > MAX_BUNDLE_ID_LABEL_LEN {
+            fail .InvalidBundleId { value: id.clone(), reason: "label '$label' exceeds $MAX_BUNDLE_ID_LABEL_LEN characters" }
+        }
+        if label.byte(0) == '-' || label.byte(label.len() - 1) == '-' {
+            fail .InvalidBundleId { value: id.clone(), reason: "label '$label' must not start or end with '-'" }
+        }
+        if i == 0 && !std.text.is_ascii_alpha(label.byte(0)) {
+            fail .InvalidBundleId { value: id.clone(), reason: "leading reverse-DNS label '$label' must start with an ASCII letter" }
+        }
+        for ci in 0u64..label.len() {
+            let b = label.byte(ci)
+            if !std.text.is_ascii_alnum(b) && b != '-' {
+                fail .InvalidBundleId { value: id.clone(), reason: "label '$label' contains disallowed character" }
+            }
+        }
+    }
+}
+
+/// True iff `team` is a non-empty uppercase ASCII alphanumeric Apple Team / App ID prefix.
+pub fn is_valid_team_id(team: str) -> bool {
+    let n = team.len()
+    if n == 0 || n > MAX_TEAM_ID_LEN { return false }
+    for i in 0u64..n {
+        let b = team.byte(i)
+        let is_upper = b >= 'A' && b <= 'Z'
+        let is_digit = b >= '0' && b <= '9'
+        if !is_upper && !is_digit { return false }
+    }
+    true
+}
+
+/// Validate an Apple Team / App ID prefix (`[A-Z0-9]{1..=32}`).
+pub fn validate_team_id(team: str) fails { IosSignError } {
+    if team.is_empty() {
+        fail .InvalidTeamId { value: "", reason: "must not be empty" }
+    }
+    if !is_valid_team_id(team) {
+        fail .InvalidTeamId {
+            value: team.clone()
+            reason: "must be 1..=$MAX_TEAM_ID_LEN uppercase ASCII alphanumeric characters"
+        }
+    }
+}
+
+/// True iff `s` is exactly `40` ASCII hexadecimal digits (SHA-1 certificate fingerprint).
+pub fn is_sha1_hex(s: str) -> bool {
+    if s.len() != 40 { return false }
+    for i in 0u64..40u64 {
+        if std.enc.hex_nibble(s.byte(i)).is_none() {
+            return false
+        }
+    }
+    true
+}
+
+/// Parse an iOS deployment target requiring `major >= 26`, `minor <= 255`, `patch <= 255`,
+/// returning the packed Mach-O `(major << 16) | (minor << 8) | patch` integer.
+pub fn validate_ios_min_os(version: str) -> u32 fails { IosSignError } {
+    let trimmed = std.text.trim_view(version)
+    let .Some(packed) = factory_bundle.parse_dotted_version_u32(trimmed) else {
+        fail .InvalidConfig { message: "invalid iOS version '$version' (expected major[.minor[.patch]])" }
+    }
+    if (packed >> 16) < MIN_IOS_MAJOR {
+        fail .InvalidConfig { message: "iOS deployment target '$version' must be $MIN_IOS_MAJOR.0 or newer" }
+    }
+    packed
+}
+
+/// Return true iff `s` contains ASCII control bytes (`0x00..=0x1F` or `0x7F`).
+priv fn has_ascii_control(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 { return true }
+    }
+    false
+}
+
+/// Return true iff `s` contains any ASCII whitespace byte.
+priv fn has_ascii_ws(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if std.text.is_ascii_space(s.byte(i)) { return true }
+    }
+    false
+}
+
+/// Return true iff `s` ends with ASCII `suffix` ignoring case.
+priv fn ends_with_ignore_ascii_case(s: str, suffix: str) -> bool {
+    if suffix.len() > s.len() { return false }
+    let start = s.len() - suffix.len()
+    std.text.eq_ignore_ascii_case(s[start..s.len()], suffix)
+}
+
+/// Return true iff `s` contains ASCII `needle` ignoring case.
+priv fn contains_ignore_ascii_case(s: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    let lower_s = port_manifest.to_ascii_lower(s)
+    let lower_n = port_manifest.to_ascii_lower(needle)
+    lower_s.contains(lower_n)
+}
+
+// --- CLI path & argv safety guards ---
+
+/// Validate a filesystem path passed as an argv element to an external tool
+/// (`codesign`, `xcodebuild`, `ditto`, `zip`, `devicectl`).
+/// Rejects empty strings, NUL/control characters (including `\r`/`\n`), and
+/// leading `'-'` (preventing option injection).
+pub fn validate_cli_path(path: str) fails { IosSignError } {
+    if path.is_empty() {
+        fail .InvalidPath { path: "", reason: "path must not be empty" }
+    }
+    if factory_doctor.contains_nul(path) {
+        fail .InvalidPath { path: path.clone(), reason: "path contains NUL byte" }
+    }
+    if has_ascii_control(path) {
+        fail .InvalidPath { path: path.clone(), reason: "path contains ASCII control character" }
+    }
+    if path.byte(0) == '-' {
+        fail .InvalidPath { path: path.clone(), reason: "path must not start with '-'" }
+    }
+}
+
+/// Validate a safe relative path (reusing `factory_bundle.validate_safe_relative_path`)
+/// and also reject leading `'-'` and ASCII control bytes.
+pub fn validate_safe_cli_rel_path(path: str) -> str fails { IosSignError } {
+    validate_cli_path(path)?
+    let norm = try { factory_bundle.validate_safe_relative_path(path)? } catch {
+        e => fail map_bundle_err(e)
+    }
+    if !norm.is_empty() && norm.byte(0) == '-' {
+        fail .InvalidPath { path: path.clone(), reason: "relative path must not start with '-'" }
+    }
+    norm
+}
+
+/// Validate a non-empty CLI flag value or positional token that must not start with `'-'`
+/// or contain NUL/control characters.
+pub fn validate_non_flag_arg(name: str, value: str) fails { IosSignError } {
+    if value.is_empty() {
+        fail .InvalidArgument { name: name.clone(), reason: "must not be empty" }
+    }
+    if factory_doctor.contains_nul(value) || has_ascii_control(value) {
+        fail .InvalidArgument { name: name.clone(), reason: "contains NUL or ASCII control character" }
+    }
+    if value.byte(0) == '-' {
+        fail .InvalidArgument { name: name.clone(), reason: "must not start with '-'" }
+    }
+}
+
+/// Validate a single safe filename/segment that must also not start with `'-'`.
+pub fn validate_non_flag_single_name(name: str, value: str) fails { IosSignError } {
+    validate_non_flag_arg(name, value)?
+    try { factory_bundle.validate_safe_single_name(value)? } catch {
+        e => fail map_bundle_err(e)
+    }
+}
+
+/// Validate a path contains no NUL bytes (for internal error-mapping consistency).
+priv fn strip_trailing_slashes_owned(s: str) -> str {
+    let end = s.len()
+    while end > 1 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == s.len() { s.clone() } else { s[0..end].clone() }
+}
+
+/// Search `data[from..to]` for the first occurrence of `needle` (bounded, overflow-safe).
+priv fn find_sub_bytes(
+    data: [u8],
+    from: u64,
+    to: u64,
+    needle: [u8],
+) -> Option<u64> requires from <= to && to <= data.len() {
+    let nlen = needle.len()
+    if nlen == 0 { return .Some(from) }
+    if nlen > to - from { return .None }
+    let first = needle[0]
+    let limit = to - nlen
+    let pos = from
+    while pos <= limit {
+        let hit = std.bytes.find_byte(data, pos, limit + 1, first)
+        if hit > limit { return .None }
+        if factory_doctor.bytes_eq(data[hit..hit + nlen], needle) {
+            return .Some(hit)
+        }
+        pos = hit + 1
+    }
+    .None
+}
+
+// --- Internal error mapping & bounded Fs helpers ---
+
+priv fn map_bundle_err(err: factory_bundle.BundleError) -> IosSignError {
+    match err {
+        .InvalidPath { path, reason } => .InvalidPath { path: path.clone(), reason: reason.clone() }
+        .PathTraversal { path, reason } => .PathTraversal { path: path.clone(), reason: reason.clone() }
+        .InvalidPlist { message } => .InvalidPlist { message: message.clone() }
+        .InvalidMacho { offset, message } => .InvalidMacho { label: "", message: "offset $offset: $message" }
+        .InvalidConfig { message } => .InvalidConfig { message: message.clone() }
+        .Io { path, message } => .Io { path: path.clone(), message: message.clone() }
+        other => .InvalidConfig { message: other.to_string() }
+    }
+}
+
+priv fn map_plist_err(err: factory_doctor.DoctorError) -> IosSignError {
+    .InvalidPlist { message: err.to_string() }
+}
+
+priv fn map_json_err(err: factory_json.JsonError) -> IosSignError {
+    .InvalidJson { message: err.format() }
+}
+
+priv fn map_cache_err(err: shader_cache.CacheError) -> IosSignError {
+    .InvalidCache { message: err.message() }
+}
+
+priv fn map_io_err(path: str, action: str, err: std.sys.IoError) -> IosSignError {
+    .Io { path: path.clone(), message: "$action: ${factory_doctor.io_kind_str(err.kind)}" }
+}
+
+/// Read a regular file without following a final-component symlink, bounded to `max_bytes`.
+priv fn read_regular_bounded(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { IosSignError } {
+    validate_cli_path(path)?
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        e => fail map_io_err(path, "lstat", e)
+    }
+    if !(st.kind is .File) {
+        fail .InvalidPath { path: path.clone(), reason: "must be a regular file (not a directory or symlink)" }
+    }
+    if st.len > max_bytes {
+        fail .LimitExceeded { context: path.clone(), actual: st.len, limit: max_bytes }
+    }
+    let buf = try { std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)? } catch {
+        e => fail map_io_err(path, "read", e)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
