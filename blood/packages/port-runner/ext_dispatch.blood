@@ -621,8 +621,16 @@ priv fn d3d12_va_label(va: u64) -> str {
 
 priv fn log_gpu_err_once(h: RunnerHandle, label: str, hr: u64, call_rip: u64, detail: str) needs { OutputSink } {
     let hr_hex = win32_abi_core.format_hex_u64(hr)
-    let key = "$label:$hr_hex"
-    let first = std.sync.Shared.with_mutex(h.meta) { mut m => m.gpu_err_logged.insert(key) }
+    let dedup = if detail.starts_with("msg=\"") {
+        let end = (try detail.find("\" rdx=")).ok() ?? detail.len()
+        detail[0..end].clone()
+    } else {
+        ""
+    }
+    let key = "$label:$hr_hex:$dedup"
+    let first = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        if m.gpu_err_logged.len() >= 128u64 { false } else { m.gpu_err_logged.insert(key) }
+    }
     if first {
         let sym = symbolize_addr(h, call_rip)
         if detail.is_empty() {
@@ -1806,7 +1814,7 @@ priv fn dispatch_ext_target(
                         m.gpu_presents += 1u64
                         m.gpu_presents
                     }
-                    if n <= 5u64 || (n % 60u64) == 0u64 {
+                    if n <= 15u64 || (n % 30u64) == 0u64 {
                         emit_stderr_line("[gpu] DXGI Present #$n hr=${win32_abi_core.format_hex_u64(res ?? 0u64)}")
                     }
                 } else if res is .Some(v) && v >= 0x8000_0000u64 && v <= 0xFFFF_FFFFu64 {
@@ -1856,8 +1864,8 @@ priv fn dispatch_ext_target(
                     }
                 }
                 if res is .Some(v) && v >= 0x8000_0000u64 && v <= 0xFFFF_FFFFu64 {
-                    let extra = if err_msg.is_empty() { "" } else { " msg=\"$err_msg\"" }
-                    log_gpu_err_once(h, d3d12_va_label(va), v, cpu.rip, "rdx=${win32_abi_core.format_hex_u64(rdx)} r8=${win32_abi_core.format_hex_u64(r8)} r9=${win32_abi_core.format_hex_u64(r9)}$extra")
+                    let msg_part = if err_msg.is_empty() { "" } else { "msg=\"$err_msg\" " }
+                    log_gpu_err_once(h, d3d12_va_label(va), v, cpu.rip, "${msg_part}rdx=${win32_abi_core.format_hex_u64(rdx)} r8=${win32_abi_core.format_hex_u64(r8)} r9=${win32_abi_core.format_hex_u64(r9)}")
                 }
             }
             finish_opt_u64(h, target, res)

@@ -553,6 +553,8 @@ priv struct SharedMeta {
     destroying: bool
     process_exiting: bool
     thread_frames: Map<u64, ThreadFrame>
+    eh_raise_ctx_vas: Map<u64, Vec<u64>>
+    eh_unwind_pages: Map<u64, (u64, u64)>
     threads: Map<u64, GuestThreadInfo>
     next_thread_seq: u64
     next_tid: u32
@@ -877,12 +879,16 @@ priv fn sync_mapper_artifacts(h: RunnerHandle) needs { port_guest_mem.GuestMemSy
         }
     }
 
+    let pdata_synced = true
     if !new_pdata.is_empty() {
-        std.sync.Shared.with_mutex(h.nt) { mut slot =>
+        pdata_synced = std.sync.Shared.with_mutex(h.nt) { mut slot =>
             if slot is .Some(nt) {
                 for pd in move new_pdata {
                     let _ = nt.fn_tables.add_static_table(pd.0, pd.1, move pd.2)
                 }
+                true
+            } else {
+                false
             }
         }
     }
@@ -912,7 +918,9 @@ priv fn sync_mapper_artifacts(h: RunnerHandle) needs { port_guest_mem.GuestMemSy
                 meta.trap_map.insert(tr.0, move tr.1)
             }
             meta.synced_thunk_count = next_thunks
-            meta.synced_fn_tables = next_mods
+            if pdata_synced {
+                meta.synced_fn_tables = next_mods
+            }
             meta.unresolved_labels = move unres_labels
         }
     }
@@ -1988,6 +1996,13 @@ priv fn dispatch_ntdll_call(
         let st = win32_ntdll.ldr_get_procedure_address_ex(args.arg(0u64), args.arg(1u64), args.u32(2u64), args.arg(3u64), args.u32(4u64))
         return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
     }
+    if id == win32_ntdll.EXP_RTL_UNWIND_EX {
+        return runner_rtl_unwind_ex(
+            h, cpu,
+            args.arg(0u64), args.arg(1u64), args.arg(2u64),
+            args.arg(3u64), args.arg(4u64), args.arg(5u64),
+        )
+    }
     let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
         let name = win32_ntdll.export_name_by_id(id) ?? "#$id"
         emit_stderr_line("error: re-entrant ntdll.dll!$name while NtdllState unavailable")
@@ -2088,8 +2103,19 @@ priv fn dispatch_kernel32_call(
     if id == win32_kernel32.EXP_ENTER_CRITSEC {
         return acquire_guest_lock_unlocked(h, 0u8, args.arg(0u64), "EnterCriticalSection")
     }
-    if id == win32_kernel32.EXP_GET_CURRENT_THREAD_ID {
-        return .Continue { rax: win32_kernel32.get_current_thread_id().to_u64() }
+    if id == win32_kernel32.EXP_RTL_UNWIND_EX {
+        return runner_rtl_unwind_ex(
+            h, cpu,
+            args.arg(0u64), args.arg(1u64), args.arg(2u64),
+            args.arg(3u64), args.arg(4u64), args.arg(5u64),
+        )
+    }
+    if id == win32_kernel32.EXP_RTL_UNWIND {
+        return runner_rtl_unwind_ex(
+            h, cpu,
+            args.arg(0u64), args.arg(1u64), args.arg(2u64),
+            args.arg(3u64), 0u64, 0u64,
+        )
     }
     if id == win32_kernel32.EXP_TRY_ENTER_CRITSEC {
         return .Continue { rax: win32_kernel32.try_enter_critical_section(args.arg(0u64)).to_u64() }
@@ -2412,7 +2438,12 @@ priv fn dispatch_kernel32_call(
     put_slot_mt(h, SLOT_NT, h.nt, move nt)
     put_slot_mt(h, SLOT_K32, h.k32, move k32)
     match outcome {
-        .Return64(v) => .Continue { rax: v }
+        .Return64(v) => {
+            if v == 0u64 && meta_trace_gpu(h) && (id == win32_kernel32.EXP_VIRTUAL_ALLOC || id == win32_kernel32.EXP_HEAP_ALLOC) {
+                emit_stderr_line("[oom] k32 alloc id=$id rcx=${win32_abi_core.format_hex_u64(args.rcx)} rdx=${win32_abi_core.format_hex_u64(args.rdx)} r8=${args.r8} r9=${win32_abi_core.format_hex_u64(args.r9)} @ ${symbolize_addr(h, cpu.rip)}")
+            }
+            .Continue { rax: v }
+        }
         .TerminateProcess(code) => {
             mark_process_exiting(h)
             .Stop(.Exit { code, reason: "ExitProcess($code)" })
@@ -2424,14 +2455,7 @@ priv fn dispatch_kernel32_call(
         }
         .SpawnThread(req) => .Continue { rax: spawn_guest_thread(h, req) }
         .RaiseException(req) => {
-            if req.code == win32_abi_core.MS_VC_EXCEPTION_SET_THREAD_NAME && req.flags == 0u32 {
-                // Continuable MSVC SetThreadName debugger notification; safe no-op without a debugger.
-                return .Continue { rax: 0u64 }
-            }
-            let code_hex = win32_abi_core.format_hex_u64(req.code.to_u64())
-            let rip_sym = symbolize_addr(h, cpu.rip)
-            emit_stderr_line("UNHANDLED_EXCEPTION code=$code_hex flags=${req.flags} rip=$rip_sym")
-            .Stop(.Fault { exit_code: EXIT_FAULT, reason: "RaiseException($code_hex)" })
+            dispatch_guest_exception(h, mut cpu, req.code, req.flags, req.num_args, req.args)
         }
         .Unimplemented => {
             let name = win32_kernel32.export_name_by_id(id) ?? "#$id"
@@ -2638,6 +2662,40 @@ priv fn dispatch_crt_call(
     if id == win32_crt.EXP_STRNICMP { return .Continue { rax: win32_crt.crt_strnicmp(args.rcx, args.rdx, args.r8).cast_unsigned().to_u64() } }
     if id == win32_crt.EXP_WCSLEN { return .Continue { rax: win32_crt.crt_wcslen(args.rcx) } }
     if id == win32_crt.EXP_WCSCMP { return .Continue { rax: win32_crt.crt_wcscmp(args.rcx, args.rdx).cast_unsigned().to_u64() } }
+    if id == win32_crt.EXP_MALLOC || id == win32_crt.EXP_OP_NEW || id == win32_crt.EXP_OP_NEW_ARR {
+        let p = win32_crt.CrtAllocator.alloc(args.rcx, false)
+        if p != 0u64 {
+            return .Continue { rax: p }
+        }
+        if meta_trace_gpu(h) {
+            emit_stderr_line("[oom] crt_malloc(size=${args.rcx}) == 0 @ ${symbolize_addr(h, cpu.rip)}")
+        }
+    }
+    if id == win32_crt.EXP_CALLOC {
+        let ok_sz = (try port_bytes.checked_mul_u64(args.rcx, args.rdx)).ok()
+        if ok_sz is .Some(total) {
+            let p = win32_crt.CrtAllocator.alloc(total, true)
+            if p != 0u64 {
+                return .Continue { rax: p }
+            }
+            if meta_trace_gpu(h) {
+                emit_stderr_line("[oom] crt_calloc(n=${args.rcx}, sz=${args.rdx}) == 0 @ ${symbolize_addr(h, cpu.rip)}")
+            }
+        }
+    }
+    if id == win32_crt.EXP_REALLOC && args.rdx != 0u64 {
+        let p = if args.rcx == 0u64 {
+            win32_crt.CrtAllocator.alloc(args.rdx, false)
+        } else {
+            win32_crt.CrtAllocator.realloc(args.rcx, args.rdx)
+        }
+        if p != 0u64 {
+            return .Continue { rax: p }
+        }
+        if meta_trace_gpu(h) {
+            emit_stderr_line("[oom] crt_realloc(ptr=${win32_abi_core.format_hex_u64(args.rcx)}, sz=${args.rdx}) == 0 @ ${symbolize_addr(h, cpu.rip)}")
+        }
+    }
     if id == win32_crt.EXP_FREE
         || id == win32_crt.EXP_OP_DELETE
         || id == win32_crt.EXP_OP_DELETE_SIZED
@@ -2697,9 +2755,12 @@ priv fn dispatch_crt_call(
             .ContinueCpu
         }
         .RaiseException(rt) => {
-            let code_hex = win32_abi_core.format_hex_u64(rt.code.to_u64())
-            emit_stderr_line("UNHANDLED_EXCEPTION code=$code_hex (CRT _CxxThrowException)")
-            .Stop(.Fault { exit_code: EXIT_FAULT, reason: "CxxThrowException($code_hex)" })
+            let ea: [u64; 15] = [0u64; 15]
+            ea[0] = rt.param0
+            ea[1] = rt.param1
+            ea[2] = rt.param2
+            ea[3] = rt.param3
+            dispatch_guest_exception(h, mut cpu, rt.code, rt.flags, rt.param_count, ea)
         }
         .Unimplemented => {
             let name = win32_crt.export_name_by_id(id) ?? "#$id"
@@ -3268,6 +3329,7 @@ priv fn handle_host_call_result(
                 .Unwind { target } => {
                     if target.target_frame == 0u64 || target.target_frame <= orig_rsp {
                         apply_unwind_target(mut cpu, target)
+                        eh_free_temp_unwind_page(h)
                         std.sync.Shared.with_mutex(h.meta) { mut m => m.pending_stop = .None }
                         return .None
                     }
@@ -4155,6 +4217,8 @@ priv fn make_empty_meta(
         destroying: false
         process_exiting: false
         thread_frames: Map.new()
+        eh_raise_ctx_vas: Map.new()
+        eh_unwind_pages: Map.new()
         threads: Map.new()
         next_thread_seq: 1u64
         next_tid: 2u32

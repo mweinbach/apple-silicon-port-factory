@@ -1,0 +1,621 @@
+/// Windows x64 SEH / MSVC C++ exception dispatch (`RaiseException`) and
+/// re-entrancy-safe `RtlUnwindEx` (with `STATUS_UNWIND_CONSOLIDATE` support).
+///
+/// Both routines release `SLOT_NT` and `SLOT_K32` before invoking any guest
+/// language handler, termination handler, or `__CxxCallCatchBlock` consolidate
+/// callback so handlers can freely call `RtlLookupFunctionEntry`,
+/// `RtlVirtualUnwind`, `RtlUnwindEx`, and heap/CRT routines.
+///
+/// Because nested guest callbacks execute on fresh `run_guest_call` frames with
+/// `DEFAULT_RETURN_SENTINEL` at `[cb_rsp]`, `eh_raise_ctx_vas` records a
+/// per-OS-thread stack of guest `CONTEXT` VAs bridging across callback boundaries
+/// during unwinding, and `invoke_guest_callback_eh` returns `.Unwind(target)`
+/// directly instead of setting process-global `pending_stop`.
+namespace port_runner
+
+priv const EH_OFF_ORIG_CTX: u64 = 0x000
+priv const EH_OFF_EXC_REC: u64 = 0x500
+priv const EH_OFF_WALK_CTX: u64 = 0x600
+priv const EH_OFF_DISP_CTX: u64 = 0xB00
+priv const EH_OFF_HIST_TBL: u64 = 0xC00
+priv const EH_OFF_IMG_BASE: u64 = 0xE00
+priv const EH_OFF_CONS_CTX: u64 = 0x1000
+priv const EH_MAX_FRAMES: u64 = 128
+
+priv enum EhCallbackResult {
+    Returned { rax: u64 }
+    Unwind { target: win32_ntdll.UnwindTarget }
+    Stopped { stop: PendingStop }
+}
+
+priv fn eh_push_bridge(h: RunnerHandle, ctx_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let os_tid = port_guest_mem.thr_self_id()
+    std.sync.Shared.with_mutex(h.meta) { mut m =>
+        let stack = m.eh_raise_ctx_vas.remove(os_tid) ?? []
+        stack.push(ctx_va)
+        m.eh_raise_ctx_vas.insert(os_tid, move stack)
+    }
+}
+
+priv fn eh_pop_bridge(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
+    let os_tid = port_guest_mem.thr_self_id()
+    std.sync.Shared.with_mutex(h.meta) { mut m =>
+        if m.eh_raise_ctx_vas.remove(os_tid) is .Some(stack) {
+            if !stack.is_empty() {
+                let _ = (try stack.pop()).is_ok()
+            }
+            if !stack.is_empty() {
+                m.eh_raise_ctx_vas.insert(os_tid, move stack)
+            }
+        }
+    }
+}
+
+priv fn eh_snapshot_bridges(h: RunnerHandle) -> Vec<u64> needs { port_guest_mem.GuestMemSys } {
+    let os_tid = port_guest_mem.thr_self_id()
+    std.sync.Shared.with_mutex(h.meta) { mut m =>
+        match m.eh_raise_ctx_vas.get_view(os_tid) {
+            .Some(v) => {
+                let out: Vec<u64> = Vec.with_capacity(v.len())
+                for i in 0u64..v.len() {
+                    out.push(v[i])
+                }
+                out
+            }
+            .None => []
+        }
+    }
+}
+
+priv fn eh_store_temp_unwind_page(h: RunnerHandle, va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    let os_tid = port_guest_mem.thr_self_id()
+    let prev = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        let old = m.eh_unwind_pages.remove(os_tid)
+        m.eh_unwind_pages.insert(os_tid, (va, len))
+        old
+    }
+    if prev is .Some(p) {
+        let _ = (try port_guest_mem.vm_free(p.0, p.1)).is_ok()
+    }
+}
+
+priv fn eh_free_temp_unwind_page(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
+    let os_tid = port_guest_mem.thr_self_id()
+    let prev = std.sync.Shared.with_mutex(h.meta) { mut m => m.eh_unwind_pages.remove(os_tid) }
+    if prev is .Some(p) {
+        let _ = (try port_guest_mem.vm_free(p.0, p.1)).is_ok()
+    }
+}
+
+priv fn invoke_guest_callback_eh(
+    h: RunnerHandle,
+    fn_va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) -> EhCallbackResult needs { RunnerHostServices, RunnerBaseLayers } {
+    if fn_va == 0u64 {
+        return .Stopped { stop: .Fault { exit_code: EXIT_FAULT, reason: "null EH handler" } }
+    }
+    let tf = get_thread_frame(h)
+    let depth = std.sync.Shared.with_mutex(h.meta) { mut m => m.callback_depth }
+    if depth >= MAX_CALLBACK_DEPTH {
+        return .Stopped { stop: .Fault { exit_code: EXIT_FAULT, reason: "EH callback depth exceeded" } }
+    }
+    let .Some(cb_rsp) = callback_entry_rsp(tf.active_rsp, tf.stack_limit, tf.stack_base) else {
+        return .Stopped { stop: .Fault { exit_code: EXIT_FAULT, reason: "EH callback RSP outside stack" } }
+    }
+    std.sync.Shared.with_mutex(h.meta) { mut m => m.callback_depth += 1u64 }
+    defer {
+        std.sync.Shared.with_mutex(h.meta) { mut m =>
+            if m.callback_depth > 0u64 { m.callback_depth -= 1u64 }
+        }
+    }
+    let cb_cpu = x86_cpu.Cpu.new()
+    cb_cpu.write_gpr(.RSP, cb_rsp)
+    cb_cpu.jx.teb = tf.teb_va
+    let args = x86_exec.GuestArgs.regs(rcx, rdx, r8, r9)
+    match run_guest_call(h, mut cb_cpu, fn_va, move args) {
+        .Returned { rax } => .Returned { rax }
+        .Stopped(.Unwind { target }) => .Unwind { target }
+        .Stopped(other) => .Stopped { stop: other }
+    }
+}
+
+priv fn eh_lookup_fn(
+    h: RunnerHandle,
+    pc: u64,
+    img_base_out_va: u64,
+    hist_va: u64,
+) -> Option<(u64, u64, u64, pe_image.RuntimeFunction)> needs {
+    RunnerHostServices,
+    RunnerBaseLayers,
+    x86_eh.GuestDispatch,
+} {
+    let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else { return .None }
+    let lookup_pc = pc
+    let rf_va = win32_ntdll.rtl_lookup_function_entry(mut nt, pc, img_base_out_va, hist_va)
+    if rf_va == 0u64 && pc > 1u64 {
+        let prev_va = win32_ntdll.rtl_lookup_function_entry(mut nt, pc - 1u64, img_base_out_va, hist_va)
+        if prev_va != 0u64 {
+            rf_va = prev_va
+            lookup_pc = pc - 1u64
+        }
+    }
+    put_slot_mt(h, SLOT_NT, h.nt, move nt)
+    if rf_va != 0u64 {
+        let img_base = port_guest_mem.GuestMemSys.rd_u64(img_base_out_va)
+        let .Ok(rf) = try x86_eh.read_runtime_function_raw(rf_va) else { return .None }
+        return .Some((img_base, rf_va, lookup_pc, rf))
+    }
+    // Fallback directly to `ImageMapper` `.pdata` in case `sync_mapper_artifacts`
+    // raced with a concurrent `SLOT_NT` holder when a DLL was loaded.
+    let mapped: Option<(u64, u64, pe_image.RuntimeFunction)> = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
+        let out: Option<(u64, u64, pe_image.RuntimeFunction)> = .None
+        if slot is .Some(m) {
+            if m.lookup_function_entry(pc) is .Some(hit) {
+                out = .Some((hit.0, pc, hit.1))
+            } else if pc > 1u64 {
+                if m.lookup_function_entry(pc - 1u64) is .Some(hit) {
+                    out = .Some((hit.0, pc - 1u64, hit.1))
+                }
+            }
+        }
+        out
+    }
+    if mapped is .Some((img_base, lpc, rf)) {
+        let synth_rf_va = img_base_out_va + 16u64
+        port_guest_mem.GuestMemSys.wr_u32(synth_rf_va, rf.begin_rva)
+        port_guest_mem.GuestMemSys.wr_u32(synth_rf_va + 4u64, rf.end_rva)
+        port_guest_mem.GuestMemSys.wr_u32(synth_rf_va + 8u64, rf.unwind_rva)
+        return .Some((img_base, synth_rf_va, lpc, rf))
+    }
+    .None
+}
+
+priv fn eh_read_cstr_bounded(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || max_len == 0u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(64)
+    let i: u64 = 0u64
+    while i < max_len {
+        let b = port_guest_mem.GuestMemSys.rd_u8(va + i)
+        if b == 0u8 {
+            break
+        }
+        if b >= 0x20u8 && b < 0x7Fu8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte('?')
+        }
+        i += 1u64
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn eh_describe_cxx(
+    code: u32,
+    num_args: u32,
+    args: [u64; 15],
+) -> str needs { port_guest_mem.GuestMemSys } {
+    if code != win32_abi_core.CXX_EXCEPTION || num_args < 3u32 {
+        return ""
+    }
+    let throw_info = args[2]
+    let img_base = if num_args >= 4u32 { args[3] } else { 0u64 }
+    if throw_info == 0u64 || img_base == 0u64 {
+        return ""
+    }
+    let cta_rva = port_guest_mem.GuestMemSys.rd_u32(throw_info + 12u64).to_u64()
+    if cta_rva == 0u64 {
+        return ""
+    }
+    let cta_va = img_base + cta_rva
+    let n_types = port_guest_mem.GuestMemSys.rd_u32(cta_va)
+    if n_types == 0u32 {
+        return ""
+    }
+    let ct_rva = port_guest_mem.GuestMemSys.rd_u32(cta_va + 4u64).to_u64()
+    if ct_rva == 0u64 {
+        return ""
+    }
+    let td_rva = port_guest_mem.GuestMemSys.rd_u32(img_base + ct_rva + 4u64).to_u64()
+    if td_rva == 0u64 {
+        return ""
+    }
+    let name = eh_read_cstr_bounded(img_base + td_rva + 16u64, 128u64)
+    if name.is_empty() { "" } else { " cxx_type=\"$name\"" }
+}
+
+/// Dispatch `RaiseException` / `_CxxThrowException` through registered guest
+/// `.pdata` / dynamic exception handlers (`UNW_FLAG_EHANDLER`).
+/// Caller MUST NOT hold `SLOT_NT` or `SLOT_K32`.
+priv fn dispatch_guest_exception(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    code: u32,
+    flags: u32,
+    num_args: u32,
+    args: [u64; 15],
+) -> DispatchAction needs {
+    RunnerHostServices,
+    RunnerBaseLayers,
+    x86_eh.GuestDispatch,
+} {
+    if code == win32_abi_core.MS_VC_EXCEPTION_SET_THREAD_NAME && flags == 0u32 {
+        return .Continue { rax: 0u64 }
+    }
+    if code == win32_abi_core.DBG_PRINTEXCEPTION_C || code == win32_abi_core.DBG_PRINTEXCEPTION_WIDE_C {
+        return .Continue { rax: 0u64 }
+    }
+
+    let ps = host_page_bytes()
+    let .Ok(page) = try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false) else {
+        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "EH page alloc failed" })
+    }
+    defer { let _ = (try port_guest_mem.vm_free(page, ps)).is_ok() }
+
+    let orig_ctx_va = page + EH_OFF_ORIG_CTX
+    let exc_va = page + EH_OFF_EXC_REC
+    let dc_va = page + EH_OFF_DISP_CTX
+    let hist_va = page + EH_OFF_HIST_TBL
+    let img_base_va = page + EH_OFF_IMG_BASE
+
+    let n = std.num.min(num_args, 15u32)
+    let exc = win32_abi_core.ExceptionRecord {
+        code
+        flags: flags & win32_abi_core.EXCEPTION_NONCONTINUABLE
+        record: 0u64
+        address: cpu.rip
+        number_parameters: n
+        reserved: 0u32
+        information: args
+    }
+    let orig_ctx = cpu_to_context(cpu)
+    let _ = (try x86_eh.write_context_raw(orig_ctx_va, orig_ctx)).is_ok()
+    let _ = (try x86_eh.write_exception_record_raw(exc_va, exc)).is_ok()
+
+    let tf = get_thread_frame(h)
+    let prev_rsp = tf.active_rsp
+    set_thread_active_rsp(h, cpu.gpr[x86_cpu.GPR_RSP])
+    eh_push_bridge(h, orig_ctx_va)
+    defer {
+        eh_pop_bridge(h)
+        set_thread_active_rsp(h, prev_rsp)
+    }
+
+    let walk_ctx = orig_ctx
+    let trace_frames: Vec<str> = []
+    let steps: u64 = 0u64
+    let nested_frame: u64 = 0u64
+    let sentinel = x86_exec.DEFAULT_RETURN_SENTINEL
+
+    while steps < EH_MAX_FRAMES && walk_ctx.rip != 0u64 && walk_ctx.rip != sentinel {
+        steps += 1u64
+        let frame_pc = walk_ctx.rip
+        let frame_sp = walk_ctx.gpr[win32_abi_core.RSP]
+        match eh_lookup_fn(h, frame_pc, img_base_va, hist_va) {
+            .None => {
+                if trace_frames.len() < 12u64 {
+                    trace_frames.push("${symbolize_addr(h, frame_pc)} sp=${win32_abi_core.format_hex_u64(frame_sp)} [leaf]")
+                }
+                let sp = frame_sp
+                if (tf.stack_limit != 0u64 || tf.stack_base != 0u64)
+                    && (sp < tf.stack_limit || sp + 8u64 > tf.stack_base)
+                {
+                    break
+                }
+                let ret_rip = port_guest_mem.GuestMemSys.rd_u64(sp)
+                walk_ctx.gpr[win32_abi_core.RSP] = sp + 8u64
+                walk_ctx.rip = ret_rip
+            }
+            .Some((img_base, rf_va, lookup_pc, rf)) => {
+                if trace_frames.len() < 12u64 {
+                    trace_frames.push("${symbolize_addr(h, frame_pc)} sp=${win32_abi_core.format_hex_u64(frame_sp)} [rf=${win32_abi_core.format_hex_u64(rf_va)}]")
+                }
+                let next_ctx = walk_ctx.clone()
+                let unw = match (try x86_eh.virtual_unwind(
+                    win32_abi_core.UNW_FLAG_EHANDLER,
+                    img_base,
+                    lookup_pc,
+                    rf,
+                    mut next_ctx,
+                )) {
+                    .Ok(u) => u
+                    .Err(ue) => {
+                        trace_frames.push("  <virtual_unwind err: $ue>")
+                        break
+                    }
+                }
+                let frame = unw.establisher_frame
+                if (tf.stack_limit != 0u64 || tf.stack_base != 0u64)
+                    && (frame < tf.stack_limit || frame > tf.stack_base)
+                {
+                    exc.flags |= win32_abi_core.EXCEPTION_STACK_INVALID
+                    break
+                }
+                if unw.handler is .Some(handler_va) {
+                    let _ = (try x86_eh.write_exception_record_raw(exc_va, exc)).is_ok()
+                    let dc = win32_abi_core.DispatcherContext {
+                        control_pc: frame_pc
+                        image_base: img_base
+                        function_entry: rf_va
+                        establisher_frame: frame
+                        target_ip: 0u64
+                        context_record: orig_ctx_va
+                        language_handler: handler_va
+                        handler_data: unw.handler_data
+                        history_table: hist_va
+                        scope_index: 0u32
+                        fill0: 0u32
+                    }
+                    let _ = (try x86_eh.write_dispatcher_context_raw(dc_va, dc)).is_ok()
+                    match invoke_guest_callback_eh(h, handler_va, exc_va, frame, orig_ctx_va, dc_va) {
+                        .Unwind { target } => return .Stop(.Unwind { target })
+                        .Stopped { stop } => return .Stop(stop)
+                        .Returned { rax } => {
+                            if nested_frame == frame {
+                                exc.flags &= (std.u32.MAX ^ win32_abi_core.EXCEPTION_NESTED_CALL)
+                                nested_frame = 0u64
+                            }
+                            let disp = (rax & 0xFFFF_FFFFu64).to_u32()
+                            if disp == win32_abi_core.EXCEPTION_CONTINUE_EXECUTION_DISP {
+                                if (exc.flags & win32_abi_core.EXCEPTION_NONCONTINUABLE) != 0u32 {
+                                    break
+                                }
+                                if (try x86_eh.read_context_raw(orig_ctx_va)) is .Ok(resumed) {
+                                    apply_context_to_cpu(mut cpu, resumed)
+                                }
+                                return .ContinueCpu
+                            }
+                            if disp == win32_abi_core.EXCEPTION_NESTED_EXCEPTION_DISP {
+                                exc.flags |= win32_abi_core.EXCEPTION_NESTED_CALL
+                                if (try x86_eh.read_dispatcher_context_raw(dc_va)) is .Ok(ndc) {
+                                    nested_frame = ndc.establisher_frame
+                                }
+                            } else if disp == win32_abi_core.EXCEPTION_COLLIDED_UNWIND_DISP {
+                                if (try x86_eh.read_dispatcher_context_raw(dc_va)) is .Ok(ndc) {
+                                    if ndc.context_record != 0u64 {
+                                        if (try x86_eh.read_context_raw(ndc.context_record)) is .Ok(nc) {
+                                            walk_ctx = nc
+                                            continue
+                                        }
+                                    }
+                                    walk_ctx.rip = ndc.control_pc
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+                walk_ctx = next_ctx
+            }
+        }
+    }
+
+    let code_hex = win32_abi_core.format_hex_u64(code.to_u64())
+    let rip_sym = symbolize_addr(h, cpu.rip)
+    let cxx_desc = eh_describe_cxx(code, n, args)
+    emit_stderr_line("UNHANDLED_EXCEPTION code=$code_hex flags=$flags rip=$rip_sym rsp=${win32_abi_core.format_hex_u64(cpu.gpr[x86_cpu.GPR_RSP])} stack=[${win32_abi_core.format_hex_u64(tf.stack_limit)}..${win32_abi_core.format_hex_u64(tf.stack_base)}]$cxx_desc")
+    let fi: u64 = 0u64
+    while fi < trace_frames.len() {
+        emit_stderr_line("  #$fi ${trace_frames[fi]}")
+        fi += 1u64
+    }
+    let dump_sp = cpu.gpr[x86_cpu.GPR_RSP]
+    let si: u64 = 0u64
+    while si < 24u64 {
+        let addr = dump_sp + si * 8u64
+        if (tf.stack_limit != 0u64 || tf.stack_base != 0u64) && (addr < tf.stack_limit || addr + 8u64 > tf.stack_base) {
+            break
+        }
+        let val = port_guest_mem.GuestMemSys.rd_u64(addr)
+        let s = symbolize_addr(h, val)
+        if !s.starts_with("0x") {
+            emit_stderr_line("  [rsp+${win32_abi_core.format_hex_u64(si * 8u64)}] = $s")
+        }
+        si += 1u64
+    }
+    .Stop(.Fault { exit_code: EXIT_FAULT, reason: "RaiseException($code_hex)" })
+}
+
+/// Re-entrancy-safe `RtlUnwindEx` / `RtlUnwind` supporting callback-boundary
+/// bridges and `STATUS_UNWIND_CONSOLIDATE` (`__CxxCallCatchBlock`).
+/// Caller MUST NOT hold `SLOT_NT` or `SLOT_K32`.
+priv fn runner_rtl_unwind_ex(
+    h: RunnerHandle,
+    cpu: x86_cpu.Cpu,
+    target_frame: u64,
+    target_ip: u64,
+    exc_rec_va_in: u64,
+    return_value: u64,
+    orig_ctx_va_in: u64,
+    history_table_va: u64,
+) -> DispatchAction needs {
+    RunnerHostServices,
+    RunnerBaseLayers,
+    x86_eh.GuestDispatch,
+} {
+    let ps = host_page_bytes()
+    let .Ok(page) = try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false) else {
+        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "RtlUnwindEx page alloc failed" })
+    }
+    defer { let _ = (try port_guest_mem.vm_free(page, ps)).is_ok() }
+
+    let exc_va = if exc_rec_va_in != 0u64 { exc_rec_va_in } else { page + EH_OFF_EXC_REC }
+    let dc_va = page + EH_OFF_DISP_CTX
+    let img_base_va = page + EH_OFF_IMG_BASE
+    let ctx_scratch_va = if orig_ctx_va_in != 0u64 { orig_ctx_va_in } else { page + EH_OFF_WALK_CTX }
+    let cons_ctx_va = page + EH_OFF_CONS_CTX
+
+    let cur_ctx = cpu_to_context(cpu)
+    let exc = if exc_rec_va_in != 0u64 {
+        (try x86_eh.read_exception_record_raw(exc_rec_va_in)).ok() ?? win32_abi_core.ExceptionRecord.zeroed()
+    } else {
+        let s = win32_abi_core.ExceptionRecord.zeroed()
+        s.code = win32_ntdll.status_to_u32(win32_abi_core.STATUS_UNWIND)
+        s.address = cur_ctx.rip
+        s
+    }
+    let base_flags = exc.flags | win32_abi_core.EXCEPTION_UNWINDING | if target_frame == 0u64 && target_ip == 0u64 {
+        win32_abi_core.EXCEPTION_EXIT_UNWIND
+    } else {
+        0u32
+    }
+
+    let tf = get_thread_frame(h)
+    let prev_rsp = tf.active_rsp
+    set_thread_active_rsp(h, cpu.gpr[x86_cpu.GPR_RSP])
+    defer { set_thread_active_rsp(h, prev_rsp) }
+
+    let bridges = eh_snapshot_bridges(h)
+    let bridge_rem = bridges.len()
+    let sentinel = x86_exec.DEFAULT_RETURN_SENTINEL
+    let steps: u64 = 0u64
+
+    while steps < EH_MAX_FRAMES {
+        if cur_ctx.rip == 0u64 || cur_ctx.rip == sentinel {
+            if bridge_rem == 0u64 {
+                break
+            }
+            bridge_rem -= 1u64
+            let bva = bridges[bridge_rem]
+            if (try x86_eh.read_context_raw(bva)) is .Ok(bctx) {
+                cur_ctx = bctx
+                continue
+            }
+            break
+        }
+        steps += 1u64
+        let frame_pc = cur_ctx.rip
+        match eh_lookup_fn(h, frame_pc, img_base_va, history_table_va) {
+            .None => {
+                let sp = cur_ctx.gpr[win32_abi_core.RSP]
+                if target_frame != 0u64 && sp >= target_frame {
+                    break
+                }
+                if (tf.stack_limit != 0u64 || tf.stack_base != 0u64)
+                    && (sp < tf.stack_limit || sp + 8u64 > tf.stack_base)
+                {
+                    break
+                }
+                let ret_rip = port_guest_mem.GuestMemSys.rd_u64(sp)
+                cur_ctx.gpr[win32_abi_core.RSP] = sp + 8u64
+                cur_ctx.rip = ret_rip
+            }
+            .Some((img_base, rf_va, lookup_pc, rf)) => {
+                let .Ok(unw) = try x86_eh.virtual_unwind(
+                    win32_abi_core.UNW_FLAG_UHANDLER,
+                    img_base,
+                    lookup_pc,
+                    rf,
+                    mut cur_ctx,
+                ) else {
+                    break
+                }
+                let frame = unw.establisher_frame
+                if target_frame != 0u64 && frame > target_frame {
+                    break
+                }
+                let is_target = target_frame != 0u64 && frame == target_frame
+                if unw.handler is .Some(handler_va) {
+                    exc.flags = if is_target {
+                        base_flags | win32_abi_core.EXCEPTION_TARGET_UNWIND
+                    } else {
+                        base_flags & (std.u32.MAX ^ win32_abi_core.EXCEPTION_TARGET_UNWIND)
+                    }
+                    let _ = (try x86_eh.write_exception_record_raw(exc_va, exc)).is_ok()
+                    let _ = (try x86_eh.write_context_raw(ctx_scratch_va, cur_ctx)).is_ok()
+                    let dc = win32_abi_core.DispatcherContext {
+                        control_pc: frame_pc
+                        image_base: img_base
+                        function_entry: rf_va
+                        establisher_frame: frame
+                        target_ip
+                        context_record: ctx_scratch_va
+                        language_handler: handler_va
+                        handler_data: unw.handler_data
+                        history_table: history_table_va
+                        scope_index: 0u32
+                        fill0: 0u32
+                    }
+                    let _ = (try x86_eh.write_dispatcher_context_raw(dc_va, dc)).is_ok()
+                    match invoke_guest_callback_eh(h, handler_va, exc_va, frame, ctx_scratch_va, dc_va) {
+                        .Unwind { target } => return .Stop(.Unwind { target })
+                        .Stopped { stop } => return .Stop(stop)
+                        .Returned { rax } => {
+                            let disp = (rax & 0xFFFF_FFFFu64).to_u32()
+                            if disp == win32_abi_core.EXCEPTION_COLLIDED_UNWIND_DISP {
+                                if (try x86_eh.read_dispatcher_context_raw(dc_va)) is .Ok(ndc) {
+                                    if ndc.context_record != 0u64 {
+                                        if (try x86_eh.read_context_raw(ndc.context_record)) is .Ok(nc) {
+                                            cur_ctx = nc
+                                            continue
+                                        }
+                                    }
+                                    cur_ctx.rip = ndc.control_pc
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+                if is_target {
+                    break
+                }
+            }
+        }
+    }
+
+    let consolidate_code = win32_abi_core.STATUS_UNWIND_CONSOLIDATE.cast_unsigned()
+    if exc.code == consolidate_code && exc.number_parameters >= 1u32 && exc.information[0] != 0u64 {
+        let cb_va = exc.information[0]
+        if target_ip != 0u64 {
+            cur_ctx.rip = target_ip
+        }
+        cur_ctx.gpr[win32_abi_core.RAX] = return_value
+        let _ = (try x86_eh.write_context_raw(cons_ctx_va, cur_ctx)).is_ok()
+        let _ = (try x86_eh.write_exception_record_raw(exc_va, exc)).is_ok()
+        eh_push_bridge(h, cons_ctx_va)
+        let cb_res = invoke_guest_callback_eh(h, cb_va, exc_va, 0u64, 0u64, 0u64)
+        eh_pop_bridge(h)
+        match cb_res {
+            .Returned { rax } => {
+                cur_ctx.rip = rax
+            }
+            .Unwind { target } => return .Stop(.Unwind { target })
+            .Stopped { stop } => return .Stop(stop)
+        }
+    } else {
+        if target_ip != 0u64 {
+            cur_ctx.rip = target_ip
+        }
+        cur_ctx.gpr[win32_abi_core.RAX] = return_value
+    }
+
+    let out_ctx_va = if orig_ctx_va_in != 0u64 {
+        let _ = (try x86_eh.write_context_raw(orig_ctx_va_in, cur_ctx)).is_ok()
+        orig_ctx_va_in
+    } else {
+        match (try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)) {
+            .Ok(tva) => {
+                let _ = (try x86_eh.write_context_raw(tva, cur_ctx)).is_ok()
+                eh_store_temp_unwind_page(h, tva, ps)
+                tva
+            }
+            .Err(_) => 0u64
+        }
+    }
+
+    .Stop(.Unwind {
+        target: win32_ntdll.UnwindTarget {
+            rip: cur_ctx.rip
+            rsp: cur_ctx.gpr[win32_abi_core.RSP]
+            return_value: cur_ctx.gpr[win32_abi_core.RAX]
+            target_frame
+            context_va: out_ctx_va
+        }
+    })
+}

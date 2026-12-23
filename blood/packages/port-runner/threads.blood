@@ -698,13 +698,15 @@ priv fn wait_tp_group_inflight(h: RunnerHandle, group: u64) {
 priv fn spawn_guest_thread(
     h: RunnerHandle,
     req: win32_kernel32.SpawnThreadRequest,
-) -> u64 needs { RunnerHostServices } {
+) -> u64 needs { RunnerHostServices, OutputSink } {
     let .Some(k32) = take_slot_mt(h, SLOT_K32, h.k32) else {
+        if meta_trace_gpu(h) { emit_stderr_line("[thread-fail] SLOT_K32 busy") }
         win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
         return 0u64
     }
     let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else {
         put_slot_mt(h, SLOT_K32, h.k32, move k32)
+        if meta_trace_gpu(h) { emit_stderr_line("[thread-fail] SLOT_NT busy") }
         win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
         return 0u64
     }
@@ -718,6 +720,7 @@ priv fn spawn_guest_thread(
     put_slot_mt(h, SLOT_NT, h.nt, move nt)
     put_slot_mt(h, SLOT_K32, h.k32, move k32)
     if done_event == 0u64 || (suspended && resume_event == 0u64) {
+        if meta_trace_gpu(h) { emit_stderr_line("[thread-fail] create_event_w failed") }
         win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
         return 0u64
     }
@@ -759,6 +762,8 @@ priv fn spawn_guest_thread(
     match h.spawn_tx.try_send(msg) {
         .Ok(_) => handle
         .Err(_) => {
+            let n_thr = std.sync.Shared.with_mutex(h.meta) { mut m => m.threads.len() }
+            if meta_trace_gpu(h) { emit_stderr_line("[thread-fail] spawn_tx.try_send failed (threads=$n_thr)") }
             let _ = close_thread_handle(h, handle)
             win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
             0u64
@@ -1052,7 +1057,11 @@ priv fn run_worker_task(
     defer {
         win32_rt_base.tls_set_teb(prev_teb)
         win32_rt_base.tls_set_last_error(prev_err)
-        std.sync.Shared.with_mutex(h.meta) { mut m => let _ = m.thread_frames.remove(os_tid) }
+        std.sync.Shared.with_mutex(h.meta) { mut m =>
+            let _ = m.thread_frames.remove(os_tid)
+            let _ = m.eh_raise_ctx_vas.remove(os_tid)
+        }
+        eh_free_temp_unwind_page(h)
         // Wait for any in-progress `attach_tls_to_all_live_threads` (which holds
         // `h.mapper` while populating live TEBs) before unmapping `teb_va`.
         std.sync.Shared.with_mutex(h.mapper) { _ => {} }
