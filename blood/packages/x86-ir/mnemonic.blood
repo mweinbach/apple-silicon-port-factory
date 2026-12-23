@@ -1,0 +1,6120 @@
+namespace x86_ir
+
+/// Total number of distinct mnemonics (id `0` = `Invalid` plus all 1,893 instruction
+/// mnemonics extracted directly from `db/isa_coverage.tsv`).
+pub const MNEMONIC_COUNT: u64 = 1894
+
+/// Decoder-agnostic x86-64 mnemonic covering every distinct entry in `db/isa_coverage.tsv`.
+/// `Invalid` has discriminator `0`; all remaining `1..MNEMONIC_COUNT` are sorted in
+/// ascending ASCII lowercase order for O(log N) lookup via `Mnemonic.from_name`.
+@repr(u16)
+@derive(Copy, Eq, Hash)
+pub enum Mnemonic {
+    Invalid
+    Aaa
+    Aad
+    Aadd
+    Aam
+    Aand
+    Aas
+    Adc
+    Adcx
+    Add
+    Addpd
+    Addps
+    Addsd
+    Addss
+    Addsubpd
+    Addsubps
+    Adox
+    Aesdec
+    Aesdec128kl
+    Aesdec256kl
+    Aesdeclast
+    Aesdecwide128kl
+    Aesdecwide256kl
+    Aesenc
+    Aesenc128kl
+    Aesenc256kl
+    Aesenclast
+    Aesencwide128kl
+    Aesencwide256kl
+    Aesimc
+    Aeskeygenassist
+    Altinst
+    And
+    Andn
+    Andnpd
+    Andnps
+    Andpd
+    Andps
+    Aor
+    Arpl
+    Axor
+    Bb0Reset
+    Bb1Reset
+    Bextr
+    Blcfill
+    Blci
+    Blcic
+    Blcmsk
+    Blcs
+    Blendpd
+    Blendps
+    Blendvpd
+    Blendvps
+    Blsfill
+    Blsi
+    Blsic
+    Blsmsk
+    Blsr
+    Bndcl
+    Bndcn
+    Bndcu
+    Bndldx
+    Bndmk
+    Bndmov
+    Bndstx
+    Bound
+    Bsf
+    Bsr
+    Bswap
+    Bt
+    Btc
+    Btr
+    Bts
+    Bzhi
+    Call
+    Cbw
+    CcsEncrypt
+    CcsHash
+    Cdq
+    Cdqe
+    Cl1invmb
+    Clac
+    Clc
+    Cld
+    Cldemote
+    Clevict0
+    Clevict1
+    Clflush
+    Clflushopt
+    Clgi
+    Cli
+    Clrssbsy
+    Clts
+    Clui
+    Clwb
+    Clzero
+    Cmc
+    Cmova
+    Cmovae
+    Cmovb
+    Cmovbe
+    Cmove
+    Cmovg
+    Cmovge
+    Cmovl
+    Cmovle
+    Cmovne
+    Cmovno
+    Cmovnp
+    Cmovns
+    Cmovo
+    Cmovp
+    Cmovs
+    Cmp
+    Cmpbexadd
+    Cmpbxadd
+    Cmplexadd
+    Cmplxadd
+    Cmpnbexadd
+    Cmpnbxadd
+    Cmpnlexadd
+    Cmpnlxadd
+    Cmpnoxadd
+    Cmpnpxadd
+    Cmpnsxadd
+    Cmpnzxadd
+    Cmpoxadd
+    Cmppd
+    Cmpps
+    Cmppxadd
+    Cmpsb
+    Cmpsd
+    Cmpsq
+    Cmpss
+    Cmpsw
+    Cmpsxadd
+    Cmpxchg
+    Cmpxchg16b
+    Cmpxchg8b
+    Cmpzxadd
+    Comisd
+    Comiss
+    CpuRead
+    CpuWrite
+    Cpuid
+    Cqo
+    Crc32
+    Cvtdq2pd
+    Cvtdq2ps
+    Cvtpd2dq
+    Cvtpd2pi
+    Cvtpd2ps
+    Cvtpi2pd
+    Cvtpi2ps
+    Cvtps2dq
+    Cvtps2pd
+    Cvtps2pi
+    Cvtsd2si
+    Cvtsd2ss
+    Cvtsi2sd
+    Cvtsi2ss
+    Cvtss2sd
+    Cvtss2si
+    Cvttpd2dq
+    Cvttpd2pi
+    Cvttps2dq
+    Cvttps2pi
+    Cvttsd2si
+    Cvttss2si
+    Cwd
+    Cwde
+    Daa
+    Das
+    Db
+    Dd
+    Dec
+    Delay
+    Div
+    Divpd
+    Divps
+    Divsd
+    Divss
+    Dmint
+    Dppd
+    Dpps
+    Dq
+    Dw
+    Emms
+    Encls
+    Enclu
+    Enclv
+    Encodekey128
+    Encodekey256
+    Endbr32
+    Endbr64
+    Enqcmd
+    Enqcmds
+    Enter
+    Erets
+    Eretu
+    Extractps
+    Extrq
+    F2xm1
+    Fabs
+    Fadd
+    Faddp
+    Fbld
+    Fbstp
+    Fchs
+    Fclex
+    Fcmovb
+    Fcmovbe
+    Fcmove
+    Fcmovnb
+    Fcmovnbe
+    Fcmovne
+    Fcmovnu
+    Fcmovu
+    Fcom
+    Fcomi
+    Fcomip
+    Fcomp
+    Fcompp
+    Fcos
+    Fdecstp
+    Fdisi
+    Fdiv
+    Fdivp
+    Fdivr
+    Fdivrp
+    Femms
+    Feni
+    Ffree
+    Ffreep
+    Fiadd
+    Ficom
+    Ficomp
+    Fidiv
+    Fidivr
+    Fild
+    Fimul
+    Fincstp
+    Finit
+    Fist
+    Fistp
+    Fisttp
+    Fisub
+    Fisubr
+    Fld
+    Fld1
+    Fldcw
+    Fldenv
+    Fldl2e
+    Fldl2t
+    Fldlg2
+    Fldln2
+    Fldpi
+    Fldz
+    Fmul
+    Fmulp
+    Fnclex
+    Fndisi
+    Fneni
+    Fninit
+    Fnop
+    Fnsave
+    Fnsetpm
+    Fnstcw
+    Fnstdw
+    Fnstenv
+    Fnstsg
+    Fnstsw
+    Fpatan
+    Fprem
+    Fprem1
+    Fptan
+    Frichop
+    Frinear
+    Frint2
+    Frndint
+    Frstor
+    Frstpm
+    Fsave
+    Fscale
+    Fsetpm
+    Fsin
+    Fsincos
+    Fsqrt
+    Fst
+    Fstcw
+    Fstdw
+    Fstenv
+    Fstp
+    Fstpnce
+    Fstsg
+    Fstsw
+    Fsub
+    Fsubp
+    Fsubr
+    Fsubrp
+    Ftst
+    Ftstp
+    Fucom
+    Fucomi
+    Fucomip
+    Fucomp
+    Fucompp
+    Fxam
+    Fxch
+    Fxrstor
+    Fxrstor64
+    Fxsave
+    Fxsave64
+    Fxtract
+    Fyl2x
+    Fyl2xp1
+    Getsec
+    Getsecq
+    Gf2p8affineinvqb
+    Gf2p8affineqb
+    Gf2p8mulb
+    Haddpd
+    Haddps
+    Hlt
+    Hreset
+    Hsubpd
+    Hsubps
+    Ibts
+    Idiv
+    Imul
+    In
+    Inc
+    Incsspd
+    Incsspq
+    Insb
+    Insd
+    Insertps
+    Insertq
+    Insw
+    Int
+    Int1
+    Int3
+    Into
+    Invd
+    Invept
+    Invlpg
+    Invlpga
+    Invlpgb
+    Invpcid
+    Invvpid
+    Iret
+    Iretd
+    Iretq
+    Ja
+    Jae
+    Jb
+    Jbe
+    Jcxz
+    Je
+    Jecxz
+    Jg
+    Jge
+    Jknzd
+    Jkzd
+    Jl
+    Jle
+    Jmp
+    Jmpe
+    Jne
+    Jno
+    Jnp
+    Jns
+    Jo
+    Jp
+    Jrcxz
+    Js
+    Kaddb
+    Kaddd
+    Kaddq
+    Kaddw
+    Kand
+    Kandb
+    Kandd
+    Kandn
+    Kandnb
+    Kandnd
+    Kandnq
+    Kandnr
+    Kandnw
+    Kandq
+    Kandw
+    Kconcath
+    Kconcatl
+    Kextract
+    Kmerge2l1h
+    Kmerge2l1l
+    Kmov
+    Kmovb
+    Kmovd
+    Kmovq
+    Kmovw
+    Knot
+    Knotb
+    Knotd
+    Knotq
+    Knotw
+    Kor
+    Korb
+    Kord
+    Korq
+    Kortest
+    Kortestb
+    Kortestd
+    Kortestq
+    Kortestw
+    Korw
+    Kshiftlb
+    Kshiftld
+    Kshiftlq
+    Kshiftlw
+    Kshiftrb
+    Kshiftrd
+    Kshiftrq
+    Kshiftrw
+    Ktestb
+    Ktestd
+    Ktestq
+    Ktestw
+    Kunpckbw
+    Kunpckdq
+    Kunpckwd
+    Kxnor
+    Kxnorb
+    Kxnord
+    Kxnorq
+    Kxnorw
+    Kxor
+    Kxorb
+    Kxord
+    Kxorq
+    Kxorw
+    Lahf
+    Lar
+    Lddqu
+    Ldmxcsr
+    Lds
+    Ldtilecfg
+    Lea
+    Leave
+    Les
+    Lfence
+    Lfs
+    Lgdt
+    Lgs
+    Lidt
+    Lkgs
+    Lldt
+    Llwpcb
+    Lmsw
+    Loadall
+    Loadiwkey
+    Lodsb
+    Lodsd
+    Lodsq
+    Lodsw
+    Loop
+    Loope
+    Loopne
+    Lsl
+    Lss
+    Ltr
+    Lwpins
+    Lwpval
+    Lzcnt
+    Maskmovdqu
+    Maskmovq
+    Maxpd
+    Maxps
+    Maxsd
+    Maxss
+    Mcommit
+    Mfence
+    Minpd
+    Minps
+    Minsd
+    Minss
+    Monitor
+    Monitorx
+    Montmul
+    Mov
+    Movapd
+    Movaps
+    Movbe
+    Movd
+    Movddup
+    Movdir64b
+    Movdiri
+    Movdq2q
+    Movdqa
+    Movdqu
+    Movhlps
+    Movhpd
+    Movhps
+    Movlhps
+    Movlpd
+    Movlps
+    Movmskpd
+    Movmskps
+    Movntdq
+    Movntdqa
+    Movnti
+    Movntpd
+    Movntps
+    Movntq
+    Movntsd
+    Movntss
+    Movq
+    Movq2dq
+    Movsb
+    Movsd
+    Movshdup
+    Movsldup
+    Movsq
+    Movss
+    Movsw
+    Movsx
+    Movsxd
+    Movupd
+    Movups
+    Movzx
+    Mpsadbw
+    Mul
+    Mulpd
+    Mulps
+    Mulsd
+    Mulss
+    Mulx
+    Mwait
+    Mwaitx
+    Neg
+    Nop
+    Not
+    Or
+    Orpd
+    Orps
+    Out
+    Outsb
+    Outsd
+    Outsw
+    Pabsb
+    Pabsd
+    Pabsw
+    Packssdw
+    Packsswb
+    Packusdw
+    Packuswb
+    Paddb
+    Paddd
+    Paddq
+    Paddsb
+    Paddsiw
+    Paddsw
+    Paddusb
+    Paddusw
+    Paddw
+    Palignr
+    Pand
+    Pandn
+    Pause
+    Paveb
+    Pavgb
+    Pavgusb
+    Pavgw
+    Pblendvb
+    Pblendw
+    Pbndkb
+    Pclmulqdq
+    Pcmpeqb
+    Pcmpeqd
+    Pcmpeqq
+    Pcmpeqw
+    Pcmpestri
+    Pcmpestri64
+    Pcmpestrm
+    Pcmpestrm64
+    Pcmpgtb
+    Pcmpgtd
+    Pcmpgtq
+    Pcmpgtw
+    Pcmpistri
+    Pcmpistrm
+    Pcommit
+    Pconfig
+    Pdep
+    Pdistib
+    Pext
+    Pextrb
+    Pextrd
+    Pextrq
+    Pextrw
+    Pf2id
+    Pf2iw
+    Pfacc
+    Pfadd
+    Pfcmpeq
+    Pfcmpge
+    Pfcmpgt
+    Pfmax
+    Pfmin
+    Pfmul
+    Pfnacc
+    Pfpnacc
+    Pfrcp
+    Pfrcpit1
+    Pfrcpit2
+    Pfrcpv
+    Pfrsqit1
+    Pfrsqrt
+    Pfrsqrtv
+    Pfsub
+    Pfsubr
+    Phaddd
+    Phaddsw
+    Phaddw
+    Phminposuw
+    Phsubd
+    Phsubsw
+    Phsubw
+    Pi2fd
+    Pi2fw
+    Pinsrb
+    Pinsrd
+    Pinsrq
+    Pinsrw
+    Pmachriw
+    Pmaddubsw
+    Pmaddwd
+    Pmagw
+    Pmaxsb
+    Pmaxsd
+    Pmaxsw
+    Pmaxub
+    Pmaxud
+    Pmaxuw
+    Pminsb
+    Pminsd
+    Pminsw
+    Pminub
+    Pminud
+    Pminuw
+    Pmovmskb
+    Pmovsxbd
+    Pmovsxbq
+    Pmovsxbw
+    Pmovsxdq
+    Pmovsxwd
+    Pmovsxwq
+    Pmovzxbd
+    Pmovzxbq
+    Pmovzxbw
+    Pmovzxdq
+    Pmovzxwd
+    Pmovzxwq
+    Pmuldq
+    Pmulhriw
+    Pmulhrsw
+    Pmulhrw
+    Pmulhuw
+    Pmulhw
+    Pmulld
+    Pmullw
+    Pmuludq
+    Pmvgezb
+    Pmvlzb
+    Pmvnzb
+    Pmvzb
+    Pop
+    Popa
+    Popad
+    Popcnt
+    Popf
+    Popfd
+    Popfq
+    Por
+    Prefetch
+    Prefetchit0
+    Prefetchit1
+    Prefetchnta
+    Prefetcht0
+    Prefetcht1
+    Prefetcht2
+    Prefetchw
+    Prefetchwt1
+    Psadbw
+    Pshufb
+    Pshufd
+    Pshufhw
+    Pshuflw
+    Pshufw
+    Psignb
+    Psignd
+    Psignw
+    Pslld
+    Pslldq
+    Psllq
+    Psllw
+    Psmash
+    Psrad
+    Psraw
+    Psrld
+    Psrldq
+    Psrlq
+    Psrlw
+    Psubb
+    Psubd
+    Psubq
+    Psubsb
+    Psubsiw
+    Psubsw
+    Psubusb
+    Psubusw
+    Psubw
+    Pswapd
+    Ptest
+    Ptwrite
+    Punpckhbw
+    Punpckhdq
+    Punpckhqdq
+    Punpckhwd
+    Punpcklbw
+    Punpckldq
+    Punpcklqdq
+    Punpcklwd
+    Push
+    Pusha
+    Pushad
+    Pushf
+    Pushfd
+    Pushfq
+    Pvalidate
+    Pxor
+    Rcl
+    Rcpps
+    Rcpss
+    Rcr
+    Rdfsbase
+    Rdgsbase
+    Rdm
+    Rdmsr
+    Rdmsrlist
+    Rdpid
+    Rdpkru
+    Rdpmc
+    Rdpru
+    Rdrand
+    Rdseed
+    Rdshr
+    Rdsspd
+    Rdsspq
+    Rdtsc
+    Rdtscp
+    Rdudbg
+    Reservednop
+    Ret
+    Retf
+    Rmpadjust
+    Rmpquery
+    Rmpupdate
+    Rol
+    Ror
+    Rorx
+    Roundpd
+    Roundps
+    Roundsd
+    Roundss
+    Rsdc
+    Rsldt
+    Rsm
+    Rsqrtps
+    Rsqrtss
+    Rstorssp
+    Rsts
+    Sahf
+    Sal
+    Salc
+    Sar
+    Sarx
+    Saveprevssp
+    Sbb
+    Scasb
+    Scasd
+    Scasq
+    Scasw
+    Seamcall
+    Seamops
+    Seamret
+    Senduipi
+    Serialize
+    Seta
+    Setae
+    Setb
+    Setbe
+    Sete
+    Setg
+    Setge
+    Setl
+    Setle
+    Setne
+    Setno
+    Setnp
+    Setns
+    Seto
+    Setp
+    Sets
+    Setssbsy
+    Sfence
+    Sgdt
+    Sha1msg1
+    Sha1msg2
+    Sha1nexte
+    Sha1rnds4
+    Sha256msg1
+    Sha256msg2
+    Sha256rnds2
+    Shl
+    Shld
+    Shlx
+    Shr
+    Shrd
+    Shrx
+    Shufpd
+    Shufps
+    Sidt
+    Skinit
+    Sldt
+    Slwpcb
+    Smint
+    Smsw
+    Spflt
+    Sqrtpd
+    Sqrtps
+    Sqrtsd
+    Sqrtss
+    Stac
+    Stc
+    Std
+    Stgi
+    Sti
+    Stmxcsr
+    Storeall
+    Stosb
+    Stosd
+    Stosq
+    Stosw
+    Str
+    Sttilecfg
+    Stui
+    Sub
+    Subpd
+    Subps
+    Subsd
+    Subss
+    Svdc
+    Svldt
+    Svts
+    Swapgs
+    Syscall
+    Sysenter
+    Sysexit
+    Sysexitq
+    Sysret
+    Sysretq
+    T1mskc
+    Tcmmimfp16ps
+    Tcmmrlfp16ps
+    Tdcall
+    Tdpbf16ps
+    Tdpbssd
+    Tdpbsud
+    Tdpbusd
+    Tdpbuud
+    Tdpfp16ps
+    Test
+    Testui
+    Tileloadd
+    Tileloaddt1
+    Tilerelease
+    Tilestored
+    Tilezero
+    Tlbsync
+    Tpause
+    Tzcnt
+    Tzcnti
+    Tzmsk
+    Ucomisd
+    Ucomiss
+    Ud0
+    Ud1
+    Ud2
+    Uiret
+    Umonitor
+    Umov
+    Umwait
+    Undoc
+    Unpckhpd
+    Unpckhps
+    Unpcklpd
+    Unpcklps
+    V4fmaddps
+    V4fmaddss
+    V4fnmaddps
+    V4fnmaddss
+    Vaddnpd
+    Vaddnps
+    Vaddpd
+    Vaddph
+    Vaddps
+    Vaddsd
+    Vaddsetsps
+    Vaddsh
+    Vaddss
+    Vaddsubpd
+    Vaddsubps
+    Vaesdec
+    Vaesdeclast
+    Vaesenc
+    Vaesenclast
+    Vaesimc
+    Vaeskeygenassist
+    Valignd
+    Valignq
+    Vandnpd
+    Vandnps
+    Vandpd
+    Vandps
+    Vbcstnebf162ps
+    Vbcstnesh2ps
+    Vblendmpd
+    Vblendmps
+    Vblendpd
+    Vblendps
+    Vblendvpd
+    Vblendvps
+    Vbroadcastf128
+    Vbroadcastf32x2
+    Vbroadcastf32x4
+    Vbroadcastf32x8
+    Vbroadcastf64x2
+    Vbroadcastf64x4
+    Vbroadcasti128
+    Vbroadcasti32x2
+    Vbroadcasti32x4
+    Vbroadcasti32x8
+    Vbroadcasti64x2
+    Vbroadcasti64x4
+    Vbroadcastsd
+    Vbroadcastss
+    Vcmppd
+    Vcmpph
+    Vcmpps
+    Vcmpsd
+    Vcmpsh
+    Vcmpss
+    Vcomisd
+    Vcomish
+    Vcomiss
+    Vcompresspd
+    Vcompressps
+    Vcvtdq2pd
+    Vcvtdq2ph
+    Vcvtdq2ps
+    Vcvtfxpntdq2ps
+    Vcvtfxpntpd2dq
+    Vcvtfxpntpd2udq
+    Vcvtfxpntps2dq
+    Vcvtfxpntps2udq
+    Vcvtfxpntudq2ps
+    Vcvtne2ps2bf16
+    Vcvtneebf162ps
+    Vcvtneeph2ps
+    Vcvtneobf162ps
+    Vcvtneoph2ps
+    Vcvtneps2bf16
+    Vcvtpd2dq
+    Vcvtpd2ph
+    Vcvtpd2ps
+    Vcvtpd2qq
+    Vcvtpd2udq
+    Vcvtpd2uqq
+    Vcvtph2dq
+    Vcvtph2pd
+    Vcvtph2ps
+    Vcvtph2psx
+    Vcvtph2qq
+    Vcvtph2udq
+    Vcvtph2uqq
+    Vcvtph2uw
+    Vcvtph2w
+    Vcvtps2dq
+    Vcvtps2pd
+    Vcvtps2ph
+    Vcvtps2phx
+    Vcvtps2qq
+    Vcvtps2udq
+    Vcvtps2uqq
+    Vcvtqq2pd
+    Vcvtqq2ph
+    Vcvtqq2ps
+    Vcvtsd2sh
+    Vcvtsd2si
+    Vcvtsd2ss
+    Vcvtsd2usi
+    Vcvtsh2sd
+    Vcvtsh2si
+    Vcvtsh2ss
+    Vcvtsh2usi
+    Vcvtsi2sd
+    Vcvtsi2sh
+    Vcvtsi2ss
+    Vcvtss2sd
+    Vcvtss2sh
+    Vcvtss2si
+    Vcvtss2usi
+    Vcvttpd2dq
+    Vcvttpd2qq
+    Vcvttpd2udq
+    Vcvttpd2uqq
+    Vcvttph2dq
+    Vcvttph2qq
+    Vcvttph2udq
+    Vcvttph2uqq
+    Vcvttph2uw
+    Vcvttph2w
+    Vcvttps2dq
+    Vcvttps2qq
+    Vcvttps2udq
+    Vcvttps2uqq
+    Vcvttsd2si
+    Vcvttsd2usi
+    Vcvttsh2si
+    Vcvttsh2usi
+    Vcvttss2si
+    Vcvttss2usi
+    Vcvtudq2pd
+    Vcvtudq2ph
+    Vcvtudq2ps
+    Vcvtuqq2pd
+    Vcvtuqq2ph
+    Vcvtuqq2ps
+    Vcvtusi2sd
+    Vcvtusi2sh
+    Vcvtusi2ss
+    Vcvtuw2ph
+    Vcvtw2ph
+    Vdbpsadbw
+    Vdivpd
+    Vdivph
+    Vdivps
+    Vdivsd
+    Vdivsh
+    Vdivss
+    Vdpbf16ps
+    Vdppd
+    Vdpps
+    Verr
+    Verw
+    Vexp223ps
+    Vexp2pd
+    Vexp2ps
+    Vexpandpd
+    Vexpandps
+    Vextractf128
+    Vextractf32x4
+    Vextractf32x8
+    Vextractf64x2
+    Vextractf64x4
+    Vextracti128
+    Vextracti32x4
+    Vextracti32x8
+    Vextracti64x2
+    Vextracti64x4
+    Vextractps
+    Vfcmaddcph
+    Vfcmaddcsh
+    Vfcmulcph
+    Vfcmulcsh
+    Vfixupimmpd
+    Vfixupimmps
+    Vfixupimmsd
+    Vfixupimmss
+    Vfixupnanpd
+    Vfixupnanps
+    Vfmadd132pd
+    Vfmadd132ph
+    Vfmadd132ps
+    Vfmadd132sd
+    Vfmadd132sh
+    Vfmadd132ss
+    Vfmadd213pd
+    Vfmadd213ph
+    Vfmadd213ps
+    Vfmadd213sd
+    Vfmadd213sh
+    Vfmadd213ss
+    Vfmadd231pd
+    Vfmadd231ph
+    Vfmadd231ps
+    Vfmadd231sd
+    Vfmadd231sh
+    Vfmadd231ss
+    Vfmadd233ps
+    Vfmaddcph
+    Vfmaddcsh
+    Vfmaddpd
+    Vfmaddps
+    Vfmaddsd
+    Vfmaddss
+    Vfmaddsub132pd
+    Vfmaddsub132ph
+    Vfmaddsub132ps
+    Vfmaddsub213pd
+    Vfmaddsub213ph
+    Vfmaddsub213ps
+    Vfmaddsub231pd
+    Vfmaddsub231ph
+    Vfmaddsub231ps
+    Vfmaddsubpd
+    Vfmaddsubps
+    Vfmsub132pd
+    Vfmsub132ph
+    Vfmsub132ps
+    Vfmsub132sd
+    Vfmsub132sh
+    Vfmsub132ss
+    Vfmsub213pd
+    Vfmsub213ph
+    Vfmsub213ps
+    Vfmsub213sd
+    Vfmsub213sh
+    Vfmsub213ss
+    Vfmsub231pd
+    Vfmsub231ph
+    Vfmsub231ps
+    Vfmsub231sd
+    Vfmsub231sh
+    Vfmsub231ss
+    Vfmsubadd132pd
+    Vfmsubadd132ph
+    Vfmsubadd132ps
+    Vfmsubadd213pd
+    Vfmsubadd213ph
+    Vfmsubadd213ps
+    Vfmsubadd231pd
+    Vfmsubadd231ph
+    Vfmsubadd231ps
+    Vfmsubaddpd
+    Vfmsubaddps
+    Vfmsubpd
+    Vfmsubps
+    Vfmsubsd
+    Vfmsubss
+    Vfmulcph
+    Vfmulcsh
+    Vfnmadd132pd
+    Vfnmadd132ph
+    Vfnmadd132ps
+    Vfnmadd132sd
+    Vfnmadd132sh
+    Vfnmadd132ss
+    Vfnmadd213pd
+    Vfnmadd213ph
+    Vfnmadd213ps
+    Vfnmadd213sd
+    Vfnmadd213sh
+    Vfnmadd213ss
+    Vfnmadd231pd
+    Vfnmadd231ph
+    Vfnmadd231ps
+    Vfnmadd231sd
+    Vfnmadd231sh
+    Vfnmadd231ss
+    Vfnmaddpd
+    Vfnmaddps
+    Vfnmaddsd
+    Vfnmaddss
+    Vfnmsub132pd
+    Vfnmsub132ph
+    Vfnmsub132ps
+    Vfnmsub132sd
+    Vfnmsub132sh
+    Vfnmsub132ss
+    Vfnmsub213pd
+    Vfnmsub213ph
+    Vfnmsub213ps
+    Vfnmsub213sd
+    Vfnmsub213sh
+    Vfnmsub213ss
+    Vfnmsub231pd
+    Vfnmsub231ph
+    Vfnmsub231ps
+    Vfnmsub231sd
+    Vfnmsub231sh
+    Vfnmsub231ss
+    Vfnmsubpd
+    Vfnmsubps
+    Vfnmsubsd
+    Vfnmsubss
+    Vfpclasspd
+    Vfpclassph
+    Vfpclassps
+    Vfpclasssd
+    Vfpclasssh
+    Vfpclassss
+    Vfrczpd
+    Vfrczps
+    Vfrczsd
+    Vfrczss
+    Vgatherdpd
+    Vgatherdps
+    Vgatherpf0dpd
+    Vgatherpf0dps
+    Vgatherpf0hintdpd
+    Vgatherpf0hintdps
+    Vgatherpf0qpd
+    Vgatherpf0qps
+    Vgatherpf1dpd
+    Vgatherpf1dps
+    Vgatherpf1qpd
+    Vgatherpf1qps
+    Vgatherqpd
+    Vgatherqps
+    Vgetexppd
+    Vgetexpph
+    Vgetexpps
+    Vgetexpsd
+    Vgetexpsh
+    Vgetexpss
+    Vgetmantpd
+    Vgetmantph
+    Vgetmantps
+    Vgetmantsd
+    Vgetmantsh
+    Vgetmantss
+    Vgf2p8affineinvqb
+    Vgf2p8affineqb
+    Vgf2p8mulb
+    Vgmaxabsps
+    Vgmaxpd
+    Vgmaxps
+    Vgminpd
+    Vgminps
+    Vhaddpd
+    Vhaddps
+    Vhsubpd
+    Vhsubps
+    Vinsertf128
+    Vinsertf32x4
+    Vinsertf32x8
+    Vinsertf64x2
+    Vinsertf64x4
+    Vinserti128
+    Vinserti32x4
+    Vinserti32x8
+    Vinserti64x2
+    Vinserti64x4
+    Vinsertps
+    Vlddqu
+    Vldmxcsr
+    Vloadunpackhd
+    Vloadunpackhpd
+    Vloadunpackhps
+    Vloadunpackhq
+    Vloadunpackld
+    Vloadunpacklpd
+    Vloadunpacklps
+    Vloadunpacklq
+    Vlog2ps
+    Vmaskmovdqu
+    Vmaskmovpd
+    Vmaskmovps
+    Vmaxpd
+    Vmaxph
+    Vmaxps
+    Vmaxsd
+    Vmaxsh
+    Vmaxss
+    Vmcall
+    Vmclear
+    Vmfunc
+    Vmgexit
+    Vminpd
+    Vminph
+    Vminps
+    Vminsd
+    Vminsh
+    Vminss
+    Vmlaunch
+    Vmload
+    Vmmcall
+    Vmovapd
+    Vmovaps
+    Vmovd
+    Vmovddup
+    Vmovdqa
+    Vmovdqa32
+    Vmovdqa64
+    Vmovdqu
+    Vmovdqu16
+    Vmovdqu32
+    Vmovdqu64
+    Vmovdqu8
+    Vmovhlps
+    Vmovhpd
+    Vmovhps
+    Vmovlhps
+    Vmovlpd
+    Vmovlps
+    Vmovmskpd
+    Vmovmskps
+    Vmovnrapd
+    Vmovnraps
+    Vmovnrngoapd
+    Vmovnrngoaps
+    Vmovntdq
+    Vmovntdqa
+    Vmovntpd
+    Vmovntps
+    Vmovq
+    Vmovsd
+    Vmovsh
+    Vmovshdup
+    Vmovsldup
+    Vmovss
+    Vmovupd
+    Vmovups
+    Vmovw
+    Vmpsadbw
+    Vmptrld
+    Vmptrst
+    Vmread
+    Vmresume
+    Vmrun
+    Vmsave
+    Vmulpd
+    Vmulph
+    Vmulps
+    Vmulsd
+    Vmulsh
+    Vmulss
+    Vmwrite
+    Vmxoff
+    Vmxon
+    Vorpd
+    Vorps
+    Vp2intersectd
+    Vp2intersectq
+    Vp4dpwssd
+    Vp4dpwssds
+    Vpabsb
+    Vpabsd
+    Vpabsq
+    Vpabsw
+    Vpackssdw
+    Vpacksswb
+    Vpackstorehd
+    Vpackstorehpd
+    Vpackstorehps
+    Vpackstorehq
+    Vpackstoreld
+    Vpackstorelpd
+    Vpackstorelps
+    Vpackstorelq
+    Vpackusdw
+    Vpackuswb
+    Vpadcd
+    Vpaddb
+    Vpaddd
+    Vpaddq
+    Vpaddsb
+    Vpaddsetcd
+    Vpaddsetsd
+    Vpaddsw
+    Vpaddusb
+    Vpaddusw
+    Vpaddw
+    Vpalignr
+    Vpand
+    Vpandd
+    Vpandn
+    Vpandnd
+    Vpandnq
+    Vpandq
+    Vpavgb
+    Vpavgw
+    Vpblendd
+    Vpblendmb
+    Vpblendmd
+    Vpblendmq
+    Vpblendmw
+    Vpblendvb
+    Vpblendw
+    Vpbroadcastb
+    Vpbroadcastd
+    Vpbroadcastmb2q
+    Vpbroadcastmw2d
+    Vpbroadcastq
+    Vpbroadcastw
+    Vpclmulqdq
+    Vpcmov
+    Vpcmpb
+    Vpcmpd
+    Vpcmpeqb
+    Vpcmpeqd
+    Vpcmpeqq
+    Vpcmpeqw
+    Vpcmpestri
+    Vpcmpestri64
+    Vpcmpestrm
+    Vpcmpestrm64
+    Vpcmpgtb
+    Vpcmpgtd
+    Vpcmpgtq
+    Vpcmpgtw
+    Vpcmpistri
+    Vpcmpistrm
+    Vpcmpltd
+    Vpcmpq
+    Vpcmpub
+    Vpcmpud
+    Vpcmpuq
+    Vpcmpuw
+    Vpcmpw
+    Vpcomb
+    Vpcomd
+    Vpcompressb
+    Vpcompressd
+    Vpcompressq
+    Vpcompressw
+    Vpcomq
+    Vpcomub
+    Vpcomud
+    Vpcomuq
+    Vpcomuw
+    Vpcomw
+    Vpconflictd
+    Vpconflictq
+    Vpdpbssd
+    Vpdpbssds
+    Vpdpbsud
+    Vpdpbsuds
+    Vpdpbusd
+    Vpdpbusds
+    Vpdpbuud
+    Vpdpbuuds
+    Vpdpwssd
+    Vpdpwssds
+    Vpdpwsud
+    Vpdpwsuds
+    Vpdpwusd
+    Vpdpwusds
+    Vpdpwuud
+    Vpdpwuuds
+    Vperm2f128
+    Vperm2i128
+    Vpermb
+    Vpermd
+    Vpermf32x4
+    Vpermi2b
+    Vpermi2d
+    Vpermi2pd
+    Vpermi2ps
+    Vpermi2q
+    Vpermi2w
+    Vpermil2pd
+    Vpermil2ps
+    Vpermilpd
+    Vpermilps
+    Vpermpd
+    Vpermps
+    Vpermq
+    Vpermt2b
+    Vpermt2d
+    Vpermt2pd
+    Vpermt2ps
+    Vpermt2q
+    Vpermt2w
+    Vpermw
+    Vpexpandb
+    Vpexpandd
+    Vpexpandq
+    Vpexpandw
+    Vpextrb
+    Vpextrd
+    Vpextrq
+    Vpextrw
+    Vpgatherdd
+    Vpgatherdq
+    Vpgatherqd
+    Vpgatherqq
+    Vphaddbd
+    Vphaddbq
+    Vphaddbw
+    Vphaddd
+    Vphadddq
+    Vphaddsw
+    Vphaddubd
+    Vphaddubq
+    Vphaddubw
+    Vphaddudq
+    Vphadduwd
+    Vphadduwq
+    Vphaddw
+    Vphaddwd
+    Vphaddwq
+    Vphminposuw
+    Vphsubbw
+    Vphsubd
+    Vphsubdq
+    Vphsubsw
+    Vphsubw
+    Vphsubwd
+    Vpinsrb
+    Vpinsrd
+    Vpinsrq
+    Vpinsrw
+    Vplzcntd
+    Vplzcntq
+    Vpmacsdd
+    Vpmacsdqh
+    Vpmacsdql
+    Vpmacssdd
+    Vpmacssdqh
+    Vpmacssdql
+    Vpmacsswd
+    Vpmacssww
+    Vpmacswd
+    Vpmacsww
+    Vpmadcsswd
+    Vpmadcswd
+    Vpmadd231d
+    Vpmadd233d
+    Vpmadd52huq
+    Vpmadd52luq
+    Vpmaddubsw
+    Vpmaddwd
+    Vpmaskmovd
+    Vpmaskmovq
+    Vpmaxsb
+    Vpmaxsd
+    Vpmaxsq
+    Vpmaxsw
+    Vpmaxub
+    Vpmaxud
+    Vpmaxuq
+    Vpmaxuw
+    Vpminsb
+    Vpminsd
+    Vpminsq
+    Vpminsw
+    Vpminub
+    Vpminud
+    Vpminuq
+    Vpminuw
+    Vpmovb2m
+    Vpmovd2m
+    Vpmovdb
+    Vpmovdw
+    Vpmovm2b
+    Vpmovm2d
+    Vpmovm2q
+    Vpmovm2w
+    Vpmovmskb
+    Vpmovq2m
+    Vpmovqb
+    Vpmovqd
+    Vpmovqw
+    Vpmovsdb
+    Vpmovsdw
+    Vpmovsqb
+    Vpmovsqd
+    Vpmovsqw
+    Vpmovswb
+    Vpmovsxbd
+    Vpmovsxbq
+    Vpmovsxbw
+    Vpmovsxdq
+    Vpmovsxwd
+    Vpmovsxwq
+    Vpmovusdb
+    Vpmovusdw
+    Vpmovusqb
+    Vpmovusqd
+    Vpmovusqw
+    Vpmovuswb
+    Vpmovw2m
+    Vpmovwb
+    Vpmovzxbd
+    Vpmovzxbq
+    Vpmovzxbw
+    Vpmovzxdq
+    Vpmovzxwd
+    Vpmovzxwq
+    Vpmuldq
+    Vpmulhd
+    Vpmulhrsw
+    Vpmulhud
+    Vpmulhuw
+    Vpmulhw
+    Vpmulld
+    Vpmullq
+    Vpmullw
+    Vpmultishiftqb
+    Vpmuludq
+    Vpopcntb
+    Vpopcntd
+    Vpopcntq
+    Vpopcntw
+    Vpor
+    Vpord
+    Vporq
+    Vpperm
+    Vprefetch0
+    Vprefetch1
+    Vprefetch2
+    Vprefetche0
+    Vprefetche1
+    Vprefetche2
+    Vprefetchenta
+    Vprefetchnta
+    Vprold
+    Vprolq
+    Vprolvd
+    Vprolvq
+    Vprord
+    Vprorq
+    Vprorvd
+    Vprorvq
+    Vprotb
+    Vprotd
+    Vprotq
+    Vprotw
+    Vpsadbw
+    Vpsbbd
+    Vpsbbrd
+    Vpscatterdd
+    Vpscatterdq
+    Vpscatterqd
+    Vpscatterqq
+    Vpshab
+    Vpshad
+    Vpshaq
+    Vpshaw
+    Vpshlb
+    Vpshld
+    Vpshldd
+    Vpshldq
+    Vpshldvd
+    Vpshldvq
+    Vpshldvw
+    Vpshldw
+    Vpshlq
+    Vpshlw
+    Vpshrdd
+    Vpshrdq
+    Vpshrdvd
+    Vpshrdvq
+    Vpshrdvw
+    Vpshrdw
+    Vpshufb
+    Vpshufbitqmb
+    Vpshufd
+    Vpshufhw
+    Vpshuflw
+    Vpsignb
+    Vpsignd
+    Vpsignw
+    Vpslld
+    Vpslldq
+    Vpsllq
+    Vpsllvd
+    Vpsllvq
+    Vpsllvw
+    Vpsllw
+    Vpsrad
+    Vpsraq
+    Vpsravd
+    Vpsravq
+    Vpsravw
+    Vpsraw
+    Vpsrld
+    Vpsrldq
+    Vpsrlq
+    Vpsrlvd
+    Vpsrlvq
+    Vpsrlvw
+    Vpsrlw
+    Vpsubb
+    Vpsubd
+    Vpsubq
+    Vpsubrd
+    Vpsubrsetbd
+    Vpsubsb
+    Vpsubsetbd
+    Vpsubsw
+    Vpsubusb
+    Vpsubusw
+    Vpsubw
+    Vpternlogd
+    Vpternlogq
+    Vptest
+    Vptestmb
+    Vptestmd
+    Vptestmq
+    Vptestmw
+    Vptestnmb
+    Vptestnmd
+    Vptestnmq
+    Vptestnmw
+    Vpunpckhbw
+    Vpunpckhdq
+    Vpunpckhqdq
+    Vpunpckhwd
+    Vpunpcklbw
+    Vpunpckldq
+    Vpunpcklqdq
+    Vpunpcklwd
+    Vpxor
+    Vpxord
+    Vpxorq
+    Vrangepd
+    Vrangeps
+    Vrangesd
+    Vrangess
+    Vrcp14pd
+    Vrcp14ps
+    Vrcp14sd
+    Vrcp14ss
+    Vrcp23ps
+    Vrcp28pd
+    Vrcp28ps
+    Vrcp28sd
+    Vrcp28ss
+    Vrcpph
+    Vrcpps
+    Vrcpsh
+    Vrcpss
+    Vreducepd
+    Vreduceph
+    Vreduceps
+    Vreducesd
+    Vreducesh
+    Vreducess
+    Vrndfxpntpd
+    Vrndfxpntps
+    Vrndscalepd
+    Vrndscaleph
+    Vrndscaleps
+    Vrndscalesd
+    Vrndscalesh
+    Vrndscaless
+    Vroundpd
+    Vroundps
+    Vroundsd
+    Vroundss
+    Vrsqrt14pd
+    Vrsqrt14ps
+    Vrsqrt14sd
+    Vrsqrt14ss
+    Vrsqrt23ps
+    Vrsqrt28pd
+    Vrsqrt28ps
+    Vrsqrt28sd
+    Vrsqrt28ss
+    Vrsqrtph
+    Vrsqrtps
+    Vrsqrtsh
+    Vrsqrtss
+    Vscalefpd
+    Vscalefph
+    Vscalefps
+    Vscalefsd
+    Vscalefsh
+    Vscalefss
+    Vscaleps
+    Vscatterdpd
+    Vscatterdps
+    Vscatterpf0dpd
+    Vscatterpf0dps
+    Vscatterpf0hintdpd
+    Vscatterpf0hintdps
+    Vscatterpf0qpd
+    Vscatterpf0qps
+    Vscatterpf1dpd
+    Vscatterpf1dps
+    Vscatterpf1qpd
+    Vscatterpf1qps
+    Vscatterqpd
+    Vscatterqps
+    Vsha512msg1
+    Vsha512msg2
+    Vsha512rnds2
+    Vshuff32x4
+    Vshuff64x2
+    Vshufi32x4
+    Vshufi64x2
+    Vshufpd
+    Vshufps
+    Vsm3msg1
+    Vsm3msg2
+    Vsm3rnds2
+    Vsm4key4
+    Vsm4rnds4
+    Vsqrtpd
+    Vsqrtph
+    Vsqrtps
+    Vsqrtsd
+    Vsqrtsh
+    Vsqrtss
+    Vstmxcsr
+    Vsubpd
+    Vsubph
+    Vsubps
+    Vsubrpd
+    Vsubrps
+    Vsubsd
+    Vsubsh
+    Vsubss
+    Vtestpd
+    Vtestps
+    Vucomisd
+    Vucomish
+    Vucomiss
+    Vunpckhpd
+    Vunpckhps
+    Vunpcklpd
+    Vunpcklps
+    Vxorpd
+    Vxorps
+    Vzeroall
+    Vzeroupper
+    Wait
+    Wbinvd
+    Wbnoinvd
+    Wrfsbase
+    Wrgsbase
+    Wrmsr
+    Wrmsrlist
+    Wrmsrns
+    Wrpkru
+    Wrshr
+    Wrssd
+    Wrssq
+    Wrudbg
+    Wrussd
+    Wrussq
+    Xabort
+    Xadd
+    Xbegin
+    Xbts
+    Xchg
+    Xcryptcbc
+    Xcryptcfb
+    Xcryptctr
+    Xcryptecb
+    Xcryptofb
+    Xend
+    Xgetbv
+    Xlatb
+    Xor
+    Xorpd
+    Xorps
+    Xresldtrk
+    Xrstor
+    Xrstor64
+    Xrstors
+    Xrstors64
+    Xsave
+    Xsave64
+    Xsavec
+    Xsavec64
+    Xsaveopt
+    Xsaveopt64
+    Xsaves
+    Xsaves64
+    Xsetbv
+    Xsha1
+    Xsha256
+    Xsha512
+    Xsha512Alt
+    Xstore
+    XstoreAlt
+    Xsusldtrk
+    Xtest
+    ZeroBytes
+}
+
+/// Return `true` iff `m` is not `Mnemonic.Invalid`.
+pub fn Mnemonic.is_valid(m: Mnemonic) -> bool {
+    m != .Invalid
+}
+
+/// Convert `m` to its dense discriminator (`0 = Invalid`, `1..MNEMONIC_COUNT`).
+pub fn Mnemonic.to_u16(m: Mnemonic) -> u16 {
+    match m {
+        .Invalid => 0u16
+        .Aaa => 1u16
+        .Aad => 2u16
+        .Aadd => 3u16
+        .Aam => 4u16
+        .Aand => 5u16
+        .Aas => 6u16
+        .Adc => 7u16
+        .Adcx => 8u16
+        .Add => 9u16
+        .Addpd => 10u16
+        .Addps => 11u16
+        .Addsd => 12u16
+        .Addss => 13u16
+        .Addsubpd => 14u16
+        .Addsubps => 15u16
+        .Adox => 16u16
+        .Aesdec => 17u16
+        .Aesdec128kl => 18u16
+        .Aesdec256kl => 19u16
+        .Aesdeclast => 20u16
+        .Aesdecwide128kl => 21u16
+        .Aesdecwide256kl => 22u16
+        .Aesenc => 23u16
+        .Aesenc128kl => 24u16
+        .Aesenc256kl => 25u16
+        .Aesenclast => 26u16
+        .Aesencwide128kl => 27u16
+        .Aesencwide256kl => 28u16
+        .Aesimc => 29u16
+        .Aeskeygenassist => 30u16
+        .Altinst => 31u16
+        .And => 32u16
+        .Andn => 33u16
+        .Andnpd => 34u16
+        .Andnps => 35u16
+        .Andpd => 36u16
+        .Andps => 37u16
+        .Aor => 38u16
+        .Arpl => 39u16
+        .Axor => 40u16
+        .Bb0Reset => 41u16
+        .Bb1Reset => 42u16
+        .Bextr => 43u16
+        .Blcfill => 44u16
+        .Blci => 45u16
+        .Blcic => 46u16
+        .Blcmsk => 47u16
+        .Blcs => 48u16
+        .Blendpd => 49u16
+        .Blendps => 50u16
+        .Blendvpd => 51u16
+        .Blendvps => 52u16
+        .Blsfill => 53u16
+        .Blsi => 54u16
+        .Blsic => 55u16
+        .Blsmsk => 56u16
+        .Blsr => 57u16
+        .Bndcl => 58u16
+        .Bndcn => 59u16
+        .Bndcu => 60u16
+        .Bndldx => 61u16
+        .Bndmk => 62u16
+        .Bndmov => 63u16
+        .Bndstx => 64u16
+        .Bound => 65u16
+        .Bsf => 66u16
+        .Bsr => 67u16
+        .Bswap => 68u16
+        .Bt => 69u16
+        .Btc => 70u16
+        .Btr => 71u16
+        .Bts => 72u16
+        .Bzhi => 73u16
+        .Call => 74u16
+        .Cbw => 75u16
+        .CcsEncrypt => 76u16
+        .CcsHash => 77u16
+        .Cdq => 78u16
+        .Cdqe => 79u16
+        .Cl1invmb => 80u16
+        .Clac => 81u16
+        .Clc => 82u16
+        .Cld => 83u16
+        .Cldemote => 84u16
+        .Clevict0 => 85u16
+        .Clevict1 => 86u16
+        .Clflush => 87u16
+        .Clflushopt => 88u16
+        .Clgi => 89u16
+        .Cli => 90u16
+        .Clrssbsy => 91u16
+        .Clts => 92u16
+        .Clui => 93u16
+        .Clwb => 94u16
+        .Clzero => 95u16
+        .Cmc => 96u16
+        .Cmova => 97u16
+        .Cmovae => 98u16
+        .Cmovb => 99u16
+        .Cmovbe => 100u16
+        .Cmove => 101u16
+        .Cmovg => 102u16
+        .Cmovge => 103u16
+        .Cmovl => 104u16
+        .Cmovle => 105u16
+        .Cmovne => 106u16
+        .Cmovno => 107u16
+        .Cmovnp => 108u16
+        .Cmovns => 109u16
+        .Cmovo => 110u16
+        .Cmovp => 111u16
+        .Cmovs => 112u16
+        .Cmp => 113u16
+        .Cmpbexadd => 114u16
+        .Cmpbxadd => 115u16
+        .Cmplexadd => 116u16
+        .Cmplxadd => 117u16
+        .Cmpnbexadd => 118u16
+        .Cmpnbxadd => 119u16
+        .Cmpnlexadd => 120u16
+        .Cmpnlxadd => 121u16
+        .Cmpnoxadd => 122u16
+        .Cmpnpxadd => 123u16
+        .Cmpnsxadd => 124u16
+        .Cmpnzxadd => 125u16
+        .Cmpoxadd => 126u16
+        .Cmppd => 127u16
+        .Cmpps => 128u16
+        .Cmppxadd => 129u16
+        .Cmpsb => 130u16
+        .Cmpsd => 131u16
+        .Cmpsq => 132u16
+        .Cmpss => 133u16
+        .Cmpsw => 134u16
+        .Cmpsxadd => 135u16
+        .Cmpxchg => 136u16
+        .Cmpxchg16b => 137u16
+        .Cmpxchg8b => 138u16
+        .Cmpzxadd => 139u16
+        .Comisd => 140u16
+        .Comiss => 141u16
+        .CpuRead => 142u16
+        .CpuWrite => 143u16
+        .Cpuid => 144u16
+        .Cqo => 145u16
+        .Crc32 => 146u16
+        .Cvtdq2pd => 147u16
+        .Cvtdq2ps => 148u16
+        .Cvtpd2dq => 149u16
+        .Cvtpd2pi => 150u16
+        .Cvtpd2ps => 151u16
+        .Cvtpi2pd => 152u16
+        .Cvtpi2ps => 153u16
+        .Cvtps2dq => 154u16
+        .Cvtps2pd => 155u16
+        .Cvtps2pi => 156u16
+        .Cvtsd2si => 157u16
+        .Cvtsd2ss => 158u16
+        .Cvtsi2sd => 159u16
+        .Cvtsi2ss => 160u16
+        .Cvtss2sd => 161u16
+        .Cvtss2si => 162u16
+        .Cvttpd2dq => 163u16
+        .Cvttpd2pi => 164u16
+        .Cvttps2dq => 165u16
+        .Cvttps2pi => 166u16
+        .Cvttsd2si => 167u16
+        .Cvttss2si => 168u16
+        .Cwd => 169u16
+        .Cwde => 170u16
+        .Daa => 171u16
+        .Das => 172u16
+        .Db => 173u16
+        .Dd => 174u16
+        .Dec => 175u16
+        .Delay => 176u16
+        .Div => 177u16
+        .Divpd => 178u16
+        .Divps => 179u16
+        .Divsd => 180u16
+        .Divss => 181u16
+        .Dmint => 182u16
+        .Dppd => 183u16
+        .Dpps => 184u16
+        .Dq => 185u16
+        .Dw => 186u16
+        .Emms => 187u16
+        .Encls => 188u16
+        .Enclu => 189u16
+        .Enclv => 190u16
+        .Encodekey128 => 191u16
+        .Encodekey256 => 192u16
+        .Endbr32 => 193u16
+        .Endbr64 => 194u16
+        .Enqcmd => 195u16
+        .Enqcmds => 196u16
+        .Enter => 197u16
+        .Erets => 198u16
+        .Eretu => 199u16
+        .Extractps => 200u16
+        .Extrq => 201u16
+        .F2xm1 => 202u16
+        .Fabs => 203u16
+        .Fadd => 204u16
+        .Faddp => 205u16
+        .Fbld => 206u16
+        .Fbstp => 207u16
+        .Fchs => 208u16
+        .Fclex => 209u16
+        .Fcmovb => 210u16
+        .Fcmovbe => 211u16
+        .Fcmove => 212u16
+        .Fcmovnb => 213u16
+        .Fcmovnbe => 214u16
+        .Fcmovne => 215u16
+        .Fcmovnu => 216u16
+        .Fcmovu => 217u16
+        .Fcom => 218u16
+        .Fcomi => 219u16
+        .Fcomip => 220u16
+        .Fcomp => 221u16
+        .Fcompp => 222u16
+        .Fcos => 223u16
+        .Fdecstp => 224u16
+        .Fdisi => 225u16
+        .Fdiv => 226u16
+        .Fdivp => 227u16
+        .Fdivr => 228u16
+        .Fdivrp => 229u16
+        .Femms => 230u16
+        .Feni => 231u16
+        .Ffree => 232u16
+        .Ffreep => 233u16
+        .Fiadd => 234u16
+        .Ficom => 235u16
+        .Ficomp => 236u16
+        .Fidiv => 237u16
+        .Fidivr => 238u16
+        .Fild => 239u16
+        .Fimul => 240u16
+        .Fincstp => 241u16
+        .Finit => 242u16
+        .Fist => 243u16
+        .Fistp => 244u16
+        .Fisttp => 245u16
+        .Fisub => 246u16
+        .Fisubr => 247u16
+        .Fld => 248u16
+        .Fld1 => 249u16
+        .Fldcw => 250u16
+        .Fldenv => 251u16
+        .Fldl2e => 252u16
+        .Fldl2t => 253u16
+        .Fldlg2 => 254u16
+        .Fldln2 => 255u16
+        .Fldpi => 256u16
+        .Fldz => 257u16
+        .Fmul => 258u16
+        .Fmulp => 259u16
+        .Fnclex => 260u16
+        .Fndisi => 261u16
+        .Fneni => 262u16
+        .Fninit => 263u16
+        .Fnop => 264u16
+        .Fnsave => 265u16
+        .Fnsetpm => 266u16
+        .Fnstcw => 267u16
+        .Fnstdw => 268u16
+        .Fnstenv => 269u16
+        .Fnstsg => 270u16
+        .Fnstsw => 271u16
+        .Fpatan => 272u16
+        .Fprem => 273u16
+        .Fprem1 => 274u16
+        .Fptan => 275u16
+        .Frichop => 276u16
+        .Frinear => 277u16
+        .Frint2 => 278u16
+        .Frndint => 279u16
+        .Frstor => 280u16
+        .Frstpm => 281u16
+        .Fsave => 282u16
+        .Fscale => 283u16
+        .Fsetpm => 284u16
+        .Fsin => 285u16
+        .Fsincos => 286u16
+        .Fsqrt => 287u16
+        .Fst => 288u16
+        .Fstcw => 289u16
+        .Fstdw => 290u16
+        .Fstenv => 291u16
+        .Fstp => 292u16
+        .Fstpnce => 293u16
+        .Fstsg => 294u16
+        .Fstsw => 295u16
+        .Fsub => 296u16
+        .Fsubp => 297u16
+        .Fsubr => 298u16
+        .Fsubrp => 299u16
+        .Ftst => 300u16
+        .Ftstp => 301u16
+        .Fucom => 302u16
+        .Fucomi => 303u16
+        .Fucomip => 304u16
+        .Fucomp => 305u16
+        .Fucompp => 306u16
+        .Fxam => 307u16
+        .Fxch => 308u16
+        .Fxrstor => 309u16
+        .Fxrstor64 => 310u16
+        .Fxsave => 311u16
+        .Fxsave64 => 312u16
+        .Fxtract => 313u16
+        .Fyl2x => 314u16
+        .Fyl2xp1 => 315u16
+        .Getsec => 316u16
+        .Getsecq => 317u16
+        .Gf2p8affineinvqb => 318u16
+        .Gf2p8affineqb => 319u16
+        .Gf2p8mulb => 320u16
+        .Haddpd => 321u16
+        .Haddps => 322u16
+        .Hlt => 323u16
+        .Hreset => 324u16
+        .Hsubpd => 325u16
+        .Hsubps => 326u16
+        .Ibts => 327u16
+        .Idiv => 328u16
+        .Imul => 329u16
+        .In => 330u16
+        .Inc => 331u16
+        .Incsspd => 332u16
+        .Incsspq => 333u16
+        .Insb => 334u16
+        .Insd => 335u16
+        .Insertps => 336u16
+        .Insertq => 337u16
+        .Insw => 338u16
+        .Int => 339u16
+        .Int1 => 340u16
+        .Int3 => 341u16
+        .Into => 342u16
+        .Invd => 343u16
+        .Invept => 344u16
+        .Invlpg => 345u16
+        .Invlpga => 346u16
+        .Invlpgb => 347u16
+        .Invpcid => 348u16
+        .Invvpid => 349u16
+        .Iret => 350u16
+        .Iretd => 351u16
+        .Iretq => 352u16
+        .Ja => 353u16
+        .Jae => 354u16
+        .Jb => 355u16
+        .Jbe => 356u16
+        .Jcxz => 357u16
+        .Je => 358u16
+        .Jecxz => 359u16
+        .Jg => 360u16
+        .Jge => 361u16
+        .Jknzd => 362u16
+        .Jkzd => 363u16
+        .Jl => 364u16
+        .Jle => 365u16
+        .Jmp => 366u16
+        .Jmpe => 367u16
+        .Jne => 368u16
+        .Jno => 369u16
+        .Jnp => 370u16
+        .Jns => 371u16
+        .Jo => 372u16
+        .Jp => 373u16
+        .Jrcxz => 374u16
+        .Js => 375u16
+        .Kaddb => 376u16
+        .Kaddd => 377u16
+        .Kaddq => 378u16
+        .Kaddw => 379u16
+        .Kand => 380u16
+        .Kandb => 381u16
+        .Kandd => 382u16
+        .Kandn => 383u16
+        .Kandnb => 384u16
+        .Kandnd => 385u16
+        .Kandnq => 386u16
+        .Kandnr => 387u16
+        .Kandnw => 388u16
+        .Kandq => 389u16
+        .Kandw => 390u16
+        .Kconcath => 391u16
+        .Kconcatl => 392u16
+        .Kextract => 393u16
+        .Kmerge2l1h => 394u16
+        .Kmerge2l1l => 395u16
+        .Kmov => 396u16
+        .Kmovb => 397u16
+        .Kmovd => 398u16
+        .Kmovq => 399u16
+        .Kmovw => 400u16
+        .Knot => 401u16
+        .Knotb => 402u16
+        .Knotd => 403u16
+        .Knotq => 404u16
+        .Knotw => 405u16
+        .Kor => 406u16
+        .Korb => 407u16
+        .Kord => 408u16
+        .Korq => 409u16
+        .Kortest => 410u16
+        .Kortestb => 411u16
+        .Kortestd => 412u16
+        .Kortestq => 413u16
+        .Kortestw => 414u16
+        .Korw => 415u16
+        .Kshiftlb => 416u16
+        .Kshiftld => 417u16
+        .Kshiftlq => 418u16
+        .Kshiftlw => 419u16
+        .Kshiftrb => 420u16
+        .Kshiftrd => 421u16
+        .Kshiftrq => 422u16
+        .Kshiftrw => 423u16
+        .Ktestb => 424u16
+        .Ktestd => 425u16
+        .Ktestq => 426u16
+        .Ktestw => 427u16
+        .Kunpckbw => 428u16
+        .Kunpckdq => 429u16
+        .Kunpckwd => 430u16
+        .Kxnor => 431u16
+        .Kxnorb => 432u16
+        .Kxnord => 433u16
+        .Kxnorq => 434u16
+        .Kxnorw => 435u16
+        .Kxor => 436u16
+        .Kxorb => 437u16
+        .Kxord => 438u16
+        .Kxorq => 439u16
+        .Kxorw => 440u16
+        .Lahf => 441u16
+        .Lar => 442u16
+        .Lddqu => 443u16
+        .Ldmxcsr => 444u16
+        .Lds => 445u16
+        .Ldtilecfg => 446u16
+        .Lea => 447u16
+        .Leave => 448u16
+        .Les => 449u16
+        .Lfence => 450u16
+        .Lfs => 451u16
+        .Lgdt => 452u16
+        .Lgs => 453u16
+        .Lidt => 454u16
+        .Lkgs => 455u16
+        .Lldt => 456u16
+        .Llwpcb => 457u16
+        .Lmsw => 458u16
+        .Loadall => 459u16
+        .Loadiwkey => 460u16
+        .Lodsb => 461u16
+        .Lodsd => 462u16
+        .Lodsq => 463u16
+        .Lodsw => 464u16
+        .Loop => 465u16
+        .Loope => 466u16
+        .Loopne => 467u16
+        .Lsl => 468u16
+        .Lss => 469u16
+        .Ltr => 470u16
+        .Lwpins => 471u16
+        .Lwpval => 472u16
+        .Lzcnt => 473u16
+        .Maskmovdqu => 474u16
+        .Maskmovq => 475u16
+        .Maxpd => 476u16
+        .Maxps => 477u16
+        .Maxsd => 478u16
+        .Maxss => 479u16
+        .Mcommit => 480u16
+        .Mfence => 481u16
+        .Minpd => 482u16
+        .Minps => 483u16
+        .Minsd => 484u16
+        .Minss => 485u16
+        .Monitor => 486u16
+        .Monitorx => 487u16
+        .Montmul => 488u16
+        .Mov => 489u16
+        .Movapd => 490u16
+        .Movaps => 491u16
+        .Movbe => 492u16
+        .Movd => 493u16
+        .Movddup => 494u16
+        .Movdir64b => 495u16
+        .Movdiri => 496u16
+        .Movdq2q => 497u16
+        .Movdqa => 498u16
+        .Movdqu => 499u16
+        .Movhlps => 500u16
+        .Movhpd => 501u16
+        .Movhps => 502u16
+        .Movlhps => 503u16
+        .Movlpd => 504u16
+        .Movlps => 505u16
+        .Movmskpd => 506u16
+        .Movmskps => 507u16
+        .Movntdq => 508u16
+        .Movntdqa => 509u16
+        .Movnti => 510u16
+        .Movntpd => 511u16
+        .Movntps => 512u16
+        .Movntq => 513u16
+        .Movntsd => 514u16
+        .Movntss => 515u16
+        .Movq => 516u16
+        .Movq2dq => 517u16
+        .Movsb => 518u16
+        .Movsd => 519u16
+        .Movshdup => 520u16
+        .Movsldup => 521u16
+        .Movsq => 522u16
+        .Movss => 523u16
+        .Movsw => 524u16
+        .Movsx => 525u16
+        .Movsxd => 526u16
+        .Movupd => 527u16
+        .Movups => 528u16
+        .Movzx => 529u16
+        .Mpsadbw => 530u16
+        .Mul => 531u16
+        .Mulpd => 532u16
+        .Mulps => 533u16
+        .Mulsd => 534u16
+        .Mulss => 535u16
+        .Mulx => 536u16
+        .Mwait => 537u16
+        .Mwaitx => 538u16
+        .Neg => 539u16
+        .Nop => 540u16
+        .Not => 541u16
+        .Or => 542u16
+        .Orpd => 543u16
+        .Orps => 544u16
+        .Out => 545u16
+        .Outsb => 546u16
+        .Outsd => 547u16
+        .Outsw => 548u16
+        .Pabsb => 549u16
+        .Pabsd => 550u16
+        .Pabsw => 551u16
+        .Packssdw => 552u16
+        .Packsswb => 553u16
+        .Packusdw => 554u16
+        .Packuswb => 555u16
+        .Paddb => 556u16
+        .Paddd => 557u16
+        .Paddq => 558u16
+        .Paddsb => 559u16
+        .Paddsiw => 560u16
+        .Paddsw => 561u16
+        .Paddusb => 562u16
+        .Paddusw => 563u16
+        .Paddw => 564u16
+        .Palignr => 565u16
+        .Pand => 566u16
+        .Pandn => 567u16
+        .Pause => 568u16
+        .Paveb => 569u16
+        .Pavgb => 570u16
+        .Pavgusb => 571u16
+        .Pavgw => 572u16
+        .Pblendvb => 573u16
+        .Pblendw => 574u16
+        .Pbndkb => 575u16
+        .Pclmulqdq => 576u16
+        .Pcmpeqb => 577u16
+        .Pcmpeqd => 578u16
+        .Pcmpeqq => 579u16
+        .Pcmpeqw => 580u16
+        .Pcmpestri => 581u16
+        .Pcmpestri64 => 582u16
+        .Pcmpestrm => 583u16
+        .Pcmpestrm64 => 584u16
+        .Pcmpgtb => 585u16
+        .Pcmpgtd => 586u16
+        .Pcmpgtq => 587u16
+        .Pcmpgtw => 588u16
+        .Pcmpistri => 589u16
+        .Pcmpistrm => 590u16
+        .Pcommit => 591u16
+        .Pconfig => 592u16
+        .Pdep => 593u16
+        .Pdistib => 594u16
+        .Pext => 595u16
+        .Pextrb => 596u16
+        .Pextrd => 597u16
+        .Pextrq => 598u16
+        .Pextrw => 599u16
+        .Pf2id => 600u16
+        .Pf2iw => 601u16
+        .Pfacc => 602u16
+        .Pfadd => 603u16
+        .Pfcmpeq => 604u16
+        .Pfcmpge => 605u16
+        .Pfcmpgt => 606u16
+        .Pfmax => 607u16
+        .Pfmin => 608u16
+        .Pfmul => 609u16
+        .Pfnacc => 610u16
+        .Pfpnacc => 611u16
+        .Pfrcp => 612u16
+        .Pfrcpit1 => 613u16
+        .Pfrcpit2 => 614u16
+        .Pfrcpv => 615u16
+        .Pfrsqit1 => 616u16
+        .Pfrsqrt => 617u16
+        .Pfrsqrtv => 618u16
+        .Pfsub => 619u16
+        .Pfsubr => 620u16
+        .Phaddd => 621u16
+        .Phaddsw => 622u16
+        .Phaddw => 623u16
+        .Phminposuw => 624u16
+        .Phsubd => 625u16
+        .Phsubsw => 626u16
+        .Phsubw => 627u16
+        .Pi2fd => 628u16
+        .Pi2fw => 629u16
+        .Pinsrb => 630u16
+        .Pinsrd => 631u16
+        .Pinsrq => 632u16
+        .Pinsrw => 633u16
+        .Pmachriw => 634u16
+        .Pmaddubsw => 635u16
+        .Pmaddwd => 636u16
+        .Pmagw => 637u16
+        .Pmaxsb => 638u16
+        .Pmaxsd => 639u16
+        .Pmaxsw => 640u16
+        .Pmaxub => 641u16
+        .Pmaxud => 642u16
+        .Pmaxuw => 643u16
+        .Pminsb => 644u16
+        .Pminsd => 645u16
+        .Pminsw => 646u16
+        .Pminub => 647u16
+        .Pminud => 648u16
+        .Pminuw => 649u16
+        .Pmovmskb => 650u16
+        .Pmovsxbd => 651u16
+        .Pmovsxbq => 652u16
+        .Pmovsxbw => 653u16
+        .Pmovsxdq => 654u16
+        .Pmovsxwd => 655u16
+        .Pmovsxwq => 656u16
+        .Pmovzxbd => 657u16
+        .Pmovzxbq => 658u16
+        .Pmovzxbw => 659u16
+        .Pmovzxdq => 660u16
+        .Pmovzxwd => 661u16
+        .Pmovzxwq => 662u16
+        .Pmuldq => 663u16
+        .Pmulhriw => 664u16
+        .Pmulhrsw => 665u16
+        .Pmulhrw => 666u16
+        .Pmulhuw => 667u16
+        .Pmulhw => 668u16
+        .Pmulld => 669u16
+        .Pmullw => 670u16
+        .Pmuludq => 671u16
+        .Pmvgezb => 672u16
+        .Pmvlzb => 673u16
+        .Pmvnzb => 674u16
+        .Pmvzb => 675u16
+        .Pop => 676u16
+        .Popa => 677u16
+        .Popad => 678u16
+        .Popcnt => 679u16
+        .Popf => 680u16
+        .Popfd => 681u16
+        .Popfq => 682u16
+        .Por => 683u16
+        .Prefetch => 684u16
+        .Prefetchit0 => 685u16
+        .Prefetchit1 => 686u16
+        .Prefetchnta => 687u16
+        .Prefetcht0 => 688u16
+        .Prefetcht1 => 689u16
+        .Prefetcht2 => 690u16
+        .Prefetchw => 691u16
+        .Prefetchwt1 => 692u16
+        .Psadbw => 693u16
+        .Pshufb => 694u16
+        .Pshufd => 695u16
+        .Pshufhw => 696u16
+        .Pshuflw => 697u16
+        .Pshufw => 698u16
+        .Psignb => 699u16
+        .Psignd => 700u16
+        .Psignw => 701u16
+        .Pslld => 702u16
+        .Pslldq => 703u16
+        .Psllq => 704u16
+        .Psllw => 705u16
+        .Psmash => 706u16
+        .Psrad => 707u16
+        .Psraw => 708u16
+        .Psrld => 709u16
+        .Psrldq => 710u16
+        .Psrlq => 711u16
+        .Psrlw => 712u16
+        .Psubb => 713u16
+        .Psubd => 714u16
+        .Psubq => 715u16
+        .Psubsb => 716u16
+        .Psubsiw => 717u16
+        .Psubsw => 718u16
+        .Psubusb => 719u16
+        .Psubusw => 720u16
+        .Psubw => 721u16
+        .Pswapd => 722u16
+        .Ptest => 723u16
+        .Ptwrite => 724u16
+        .Punpckhbw => 725u16
+        .Punpckhdq => 726u16
+        .Punpckhqdq => 727u16
+        .Punpckhwd => 728u16
+        .Punpcklbw => 729u16
+        .Punpckldq => 730u16
+        .Punpcklqdq => 731u16
+        .Punpcklwd => 732u16
+        .Push => 733u16
+        .Pusha => 734u16
+        .Pushad => 735u16
+        .Pushf => 736u16
+        .Pushfd => 737u16
+        .Pushfq => 738u16
+        .Pvalidate => 739u16
+        .Pxor => 740u16
+        .Rcl => 741u16
+        .Rcpps => 742u16
+        .Rcpss => 743u16
+        .Rcr => 744u16
+        .Rdfsbase => 745u16
+        .Rdgsbase => 746u16
+        .Rdm => 747u16
+        .Rdmsr => 748u16
+        .Rdmsrlist => 749u16
+        .Rdpid => 750u16
+        .Rdpkru => 751u16
+        .Rdpmc => 752u16
+        .Rdpru => 753u16
+        .Rdrand => 754u16
+        .Rdseed => 755u16
+        .Rdshr => 756u16
+        .Rdsspd => 757u16
+        .Rdsspq => 758u16
+        .Rdtsc => 759u16
+        .Rdtscp => 760u16
+        .Rdudbg => 761u16
+        .Reservednop => 762u16
+        .Ret => 763u16
+        .Retf => 764u16
+        .Rmpadjust => 765u16
+        .Rmpquery => 766u16
+        .Rmpupdate => 767u16
+        .Rol => 768u16
+        .Ror => 769u16
+        .Rorx => 770u16
+        .Roundpd => 771u16
+        .Roundps => 772u16
+        .Roundsd => 773u16
+        .Roundss => 774u16
+        .Rsdc => 775u16
+        .Rsldt => 776u16
+        .Rsm => 777u16
+        .Rsqrtps => 778u16
+        .Rsqrtss => 779u16
+        .Rstorssp => 780u16
+        .Rsts => 781u16
+        .Sahf => 782u16
+        .Sal => 783u16
+        .Salc => 784u16
+        .Sar => 785u16
+        .Sarx => 786u16
+        .Saveprevssp => 787u16
+        .Sbb => 788u16
+        .Scasb => 789u16
+        .Scasd => 790u16
+        .Scasq => 791u16
+        .Scasw => 792u16
+        .Seamcall => 793u16
+        .Seamops => 794u16
+        .Seamret => 795u16
+        .Senduipi => 796u16
+        .Serialize => 797u16
+        .Seta => 798u16
+        .Setae => 799u16
+        .Setb => 800u16
+        .Setbe => 801u16
+        .Sete => 802u16
+        .Setg => 803u16
+        .Setge => 804u16
+        .Setl => 805u16
+        .Setle => 806u16
+        .Setne => 807u16
+        .Setno => 808u16
+        .Setnp => 809u16
+        .Setns => 810u16
+        .Seto => 811u16
+        .Setp => 812u16
+        .Sets => 813u16
+        .Setssbsy => 814u16
+        .Sfence => 815u16
+        .Sgdt => 816u16
+        .Sha1msg1 => 817u16
+        .Sha1msg2 => 818u16
+        .Sha1nexte => 819u16
+        .Sha1rnds4 => 820u16
+        .Sha256msg1 => 821u16
+        .Sha256msg2 => 822u16
+        .Sha256rnds2 => 823u16
+        .Shl => 824u16
+        .Shld => 825u16
+        .Shlx => 826u16
+        .Shr => 827u16
+        .Shrd => 828u16
+        .Shrx => 829u16
+        .Shufpd => 830u16
+        .Shufps => 831u16
+        .Sidt => 832u16
+        .Skinit => 833u16
+        .Sldt => 834u16
+        .Slwpcb => 835u16
+        .Smint => 836u16
+        .Smsw => 837u16
+        .Spflt => 838u16
+        .Sqrtpd => 839u16
+        .Sqrtps => 840u16
+        .Sqrtsd => 841u16
+        .Sqrtss => 842u16
+        .Stac => 843u16
+        .Stc => 844u16
+        .Std => 845u16
+        .Stgi => 846u16
+        .Sti => 847u16
+        .Stmxcsr => 848u16
+        .Storeall => 849u16
+        .Stosb => 850u16
+        .Stosd => 851u16
+        .Stosq => 852u16
+        .Stosw => 853u16
+        .Str => 854u16
+        .Sttilecfg => 855u16
+        .Stui => 856u16
+        .Sub => 857u16
+        .Subpd => 858u16
+        .Subps => 859u16
+        .Subsd => 860u16
+        .Subss => 861u16
+        .Svdc => 862u16
+        .Svldt => 863u16
+        .Svts => 864u16
+        .Swapgs => 865u16
+        .Syscall => 866u16
+        .Sysenter => 867u16
+        .Sysexit => 868u16
+        .Sysexitq => 869u16
+        .Sysret => 870u16
+        .Sysretq => 871u16
+        .T1mskc => 872u16
+        .Tcmmimfp16ps => 873u16
+        .Tcmmrlfp16ps => 874u16
+        .Tdcall => 875u16
+        .Tdpbf16ps => 876u16
+        .Tdpbssd => 877u16
+        .Tdpbsud => 878u16
+        .Tdpbusd => 879u16
+        .Tdpbuud => 880u16
+        .Tdpfp16ps => 881u16
+        .Test => 882u16
+        .Testui => 883u16
+        .Tileloadd => 884u16
+        .Tileloaddt1 => 885u16
+        .Tilerelease => 886u16
+        .Tilestored => 887u16
+        .Tilezero => 888u16
+        .Tlbsync => 889u16
+        .Tpause => 890u16
+        .Tzcnt => 891u16
+        .Tzcnti => 892u16
+        .Tzmsk => 893u16
+        .Ucomisd => 894u16
+        .Ucomiss => 895u16
+        .Ud0 => 896u16
+        .Ud1 => 897u16
+        .Ud2 => 898u16
+        .Uiret => 899u16
+        .Umonitor => 900u16
+        .Umov => 901u16
+        .Umwait => 902u16
+        .Undoc => 903u16
+        .Unpckhpd => 904u16
+        .Unpckhps => 905u16
+        .Unpcklpd => 906u16
+        .Unpcklps => 907u16
+        .V4fmaddps => 908u16
+        .V4fmaddss => 909u16
+        .V4fnmaddps => 910u16
+        .V4fnmaddss => 911u16
+        .Vaddnpd => 912u16
+        .Vaddnps => 913u16
+        .Vaddpd => 914u16
+        .Vaddph => 915u16
+        .Vaddps => 916u16
+        .Vaddsd => 917u16
+        .Vaddsetsps => 918u16
+        .Vaddsh => 919u16
+        .Vaddss => 920u16
+        .Vaddsubpd => 921u16
+        .Vaddsubps => 922u16
+        .Vaesdec => 923u16
+        .Vaesdeclast => 924u16
+        .Vaesenc => 925u16
+        .Vaesenclast => 926u16
+        .Vaesimc => 927u16
+        .Vaeskeygenassist => 928u16
+        .Valignd => 929u16
+        .Valignq => 930u16
+        .Vandnpd => 931u16
+        .Vandnps => 932u16
+        .Vandpd => 933u16
+        .Vandps => 934u16
+        .Vbcstnebf162ps => 935u16
+        .Vbcstnesh2ps => 936u16
+        .Vblendmpd => 937u16
+        .Vblendmps => 938u16
+        .Vblendpd => 939u16
+        .Vblendps => 940u16
+        .Vblendvpd => 941u16
+        .Vblendvps => 942u16
+        .Vbroadcastf128 => 943u16
+        .Vbroadcastf32x2 => 944u16
+        .Vbroadcastf32x4 => 945u16
+        .Vbroadcastf32x8 => 946u16
+        .Vbroadcastf64x2 => 947u16
+        .Vbroadcastf64x4 => 948u16
+        .Vbroadcasti128 => 949u16
+        .Vbroadcasti32x2 => 950u16
+        .Vbroadcasti32x4 => 951u16
+        .Vbroadcasti32x8 => 952u16
+        .Vbroadcasti64x2 => 953u16
+        .Vbroadcasti64x4 => 954u16
+        .Vbroadcastsd => 955u16
+        .Vbroadcastss => 956u16
+        .Vcmppd => 957u16
+        .Vcmpph => 958u16
+        .Vcmpps => 959u16
+        .Vcmpsd => 960u16
+        .Vcmpsh => 961u16
+        .Vcmpss => 962u16
+        .Vcomisd => 963u16
+        .Vcomish => 964u16
+        .Vcomiss => 965u16
+        .Vcompresspd => 966u16
+        .Vcompressps => 967u16
+        .Vcvtdq2pd => 968u16
+        .Vcvtdq2ph => 969u16
+        .Vcvtdq2ps => 970u16
+        .Vcvtfxpntdq2ps => 971u16
+        .Vcvtfxpntpd2dq => 972u16
+        .Vcvtfxpntpd2udq => 973u16
+        .Vcvtfxpntps2dq => 974u16
+        .Vcvtfxpntps2udq => 975u16
+        .Vcvtfxpntudq2ps => 976u16
+        .Vcvtne2ps2bf16 => 977u16
+        .Vcvtneebf162ps => 978u16
+        .Vcvtneeph2ps => 979u16
+        .Vcvtneobf162ps => 980u16
+        .Vcvtneoph2ps => 981u16
+        .Vcvtneps2bf16 => 982u16
+        .Vcvtpd2dq => 983u16
+        .Vcvtpd2ph => 984u16
+        .Vcvtpd2ps => 985u16
+        .Vcvtpd2qq => 986u16
+        .Vcvtpd2udq => 987u16
+        .Vcvtpd2uqq => 988u16
+        .Vcvtph2dq => 989u16
+        .Vcvtph2pd => 990u16
+        .Vcvtph2ps => 991u16
+        .Vcvtph2psx => 992u16
+        .Vcvtph2qq => 993u16
+        .Vcvtph2udq => 994u16
+        .Vcvtph2uqq => 995u16
+        .Vcvtph2uw => 996u16
+        .Vcvtph2w => 997u16
+        .Vcvtps2dq => 998u16
+        .Vcvtps2pd => 999u16
+        .Vcvtps2ph => 1000u16
+        .Vcvtps2phx => 1001u16
+        .Vcvtps2qq => 1002u16
+        .Vcvtps2udq => 1003u16
+        .Vcvtps2uqq => 1004u16
+        .Vcvtqq2pd => 1005u16
+        .Vcvtqq2ph => 1006u16
+        .Vcvtqq2ps => 1007u16
+        .Vcvtsd2sh => 1008u16
+        .Vcvtsd2si => 1009u16
+        .Vcvtsd2ss => 1010u16
+        .Vcvtsd2usi => 1011u16
+        .Vcvtsh2sd => 1012u16
+        .Vcvtsh2si => 1013u16
+        .Vcvtsh2ss => 1014u16
+        .Vcvtsh2usi => 1015u16
+        .Vcvtsi2sd => 1016u16
+        .Vcvtsi2sh => 1017u16
+        .Vcvtsi2ss => 1018u16
+        .Vcvtss2sd => 1019u16
+        .Vcvtss2sh => 1020u16
+        .Vcvtss2si => 1021u16
+        .Vcvtss2usi => 1022u16
+        .Vcvttpd2dq => 1023u16
+        .Vcvttpd2qq => 1024u16
+        .Vcvttpd2udq => 1025u16
+        .Vcvttpd2uqq => 1026u16
+        .Vcvttph2dq => 1027u16
+        .Vcvttph2qq => 1028u16
+        .Vcvttph2udq => 1029u16
+        .Vcvttph2uqq => 1030u16
+        .Vcvttph2uw => 1031u16
+        .Vcvttph2w => 1032u16
+        .Vcvttps2dq => 1033u16
+        .Vcvttps2qq => 1034u16
+        .Vcvttps2udq => 1035u16
+        .Vcvttps2uqq => 1036u16
+        .Vcvttsd2si => 1037u16
+        .Vcvttsd2usi => 1038u16
+        .Vcvttsh2si => 1039u16
+        .Vcvttsh2usi => 1040u16
+        .Vcvttss2si => 1041u16
+        .Vcvttss2usi => 1042u16
+        .Vcvtudq2pd => 1043u16
+        .Vcvtudq2ph => 1044u16
+        .Vcvtudq2ps => 1045u16
+        .Vcvtuqq2pd => 1046u16
+        .Vcvtuqq2ph => 1047u16
+        .Vcvtuqq2ps => 1048u16
+        .Vcvtusi2sd => 1049u16
+        .Vcvtusi2sh => 1050u16
+        .Vcvtusi2ss => 1051u16
+        .Vcvtuw2ph => 1052u16
+        .Vcvtw2ph => 1053u16
+        .Vdbpsadbw => 1054u16
+        .Vdivpd => 1055u16
+        .Vdivph => 1056u16
+        .Vdivps => 1057u16
+        .Vdivsd => 1058u16
+        .Vdivsh => 1059u16
+        .Vdivss => 1060u16
+        .Vdpbf16ps => 1061u16
+        .Vdppd => 1062u16
+        .Vdpps => 1063u16
+        .Verr => 1064u16
+        .Verw => 1065u16
+        .Vexp223ps => 1066u16
+        .Vexp2pd => 1067u16
+        .Vexp2ps => 1068u16
+        .Vexpandpd => 1069u16
+        .Vexpandps => 1070u16
+        .Vextractf128 => 1071u16
+        .Vextractf32x4 => 1072u16
+        .Vextractf32x8 => 1073u16
+        .Vextractf64x2 => 1074u16
+        .Vextractf64x4 => 1075u16
+        .Vextracti128 => 1076u16
+        .Vextracti32x4 => 1077u16
+        .Vextracti32x8 => 1078u16
+        .Vextracti64x2 => 1079u16
+        .Vextracti64x4 => 1080u16
+        .Vextractps => 1081u16
+        .Vfcmaddcph => 1082u16
+        .Vfcmaddcsh => 1083u16
+        .Vfcmulcph => 1084u16
+        .Vfcmulcsh => 1085u16
+        .Vfixupimmpd => 1086u16
+        .Vfixupimmps => 1087u16
+        .Vfixupimmsd => 1088u16
+        .Vfixupimmss => 1089u16
+        .Vfixupnanpd => 1090u16
+        .Vfixupnanps => 1091u16
+        .Vfmadd132pd => 1092u16
+        .Vfmadd132ph => 1093u16
+        .Vfmadd132ps => 1094u16
+        .Vfmadd132sd => 1095u16
+        .Vfmadd132sh => 1096u16
+        .Vfmadd132ss => 1097u16
+        .Vfmadd213pd => 1098u16
+        .Vfmadd213ph => 1099u16
+        .Vfmadd213ps => 1100u16
+        .Vfmadd213sd => 1101u16
+        .Vfmadd213sh => 1102u16
+        .Vfmadd213ss => 1103u16
+        .Vfmadd231pd => 1104u16
+        .Vfmadd231ph => 1105u16
+        .Vfmadd231ps => 1106u16
+        .Vfmadd231sd => 1107u16
+        .Vfmadd231sh => 1108u16
+        .Vfmadd231ss => 1109u16
+        .Vfmadd233ps => 1110u16
+        .Vfmaddcph => 1111u16
+        .Vfmaddcsh => 1112u16
+        .Vfmaddpd => 1113u16
+        .Vfmaddps => 1114u16
+        .Vfmaddsd => 1115u16
+        .Vfmaddss => 1116u16
+        .Vfmaddsub132pd => 1117u16
+        .Vfmaddsub132ph => 1118u16
+        .Vfmaddsub132ps => 1119u16
+        .Vfmaddsub213pd => 1120u16
+        .Vfmaddsub213ph => 1121u16
+        .Vfmaddsub213ps => 1122u16
+        .Vfmaddsub231pd => 1123u16
+        .Vfmaddsub231ph => 1124u16
+        .Vfmaddsub231ps => 1125u16
+        .Vfmaddsubpd => 1126u16
+        .Vfmaddsubps => 1127u16
+        .Vfmsub132pd => 1128u16
+        .Vfmsub132ph => 1129u16
+        .Vfmsub132ps => 1130u16
+        .Vfmsub132sd => 1131u16
+        .Vfmsub132sh => 1132u16
+        .Vfmsub132ss => 1133u16
+        .Vfmsub213pd => 1134u16
+        .Vfmsub213ph => 1135u16
+        .Vfmsub213ps => 1136u16
+        .Vfmsub213sd => 1137u16
+        .Vfmsub213sh => 1138u16
+        .Vfmsub213ss => 1139u16
+        .Vfmsub231pd => 1140u16
+        .Vfmsub231ph => 1141u16
+        .Vfmsub231ps => 1142u16
+        .Vfmsub231sd => 1143u16
+        .Vfmsub231sh => 1144u16
+        .Vfmsub231ss => 1145u16
+        .Vfmsubadd132pd => 1146u16
+        .Vfmsubadd132ph => 1147u16
+        .Vfmsubadd132ps => 1148u16
+        .Vfmsubadd213pd => 1149u16
+        .Vfmsubadd213ph => 1150u16
+        .Vfmsubadd213ps => 1151u16
+        .Vfmsubadd231pd => 1152u16
+        .Vfmsubadd231ph => 1153u16
+        .Vfmsubadd231ps => 1154u16
+        .Vfmsubaddpd => 1155u16
+        .Vfmsubaddps => 1156u16
+        .Vfmsubpd => 1157u16
+        .Vfmsubps => 1158u16
+        .Vfmsubsd => 1159u16
+        .Vfmsubss => 1160u16
+        .Vfmulcph => 1161u16
+        .Vfmulcsh => 1162u16
+        .Vfnmadd132pd => 1163u16
+        .Vfnmadd132ph => 1164u16
+        .Vfnmadd132ps => 1165u16
+        .Vfnmadd132sd => 1166u16
+        .Vfnmadd132sh => 1167u16
+        .Vfnmadd132ss => 1168u16
+        .Vfnmadd213pd => 1169u16
+        .Vfnmadd213ph => 1170u16
+        .Vfnmadd213ps => 1171u16
+        .Vfnmadd213sd => 1172u16
+        .Vfnmadd213sh => 1173u16
+        .Vfnmadd213ss => 1174u16
+        .Vfnmadd231pd => 1175u16
+        .Vfnmadd231ph => 1176u16
+        .Vfnmadd231ps => 1177u16
+        .Vfnmadd231sd => 1178u16
+        .Vfnmadd231sh => 1179u16
+        .Vfnmadd231ss => 1180u16
+        .Vfnmaddpd => 1181u16
+        .Vfnmaddps => 1182u16
+        .Vfnmaddsd => 1183u16
+        .Vfnmaddss => 1184u16
+        .Vfnmsub132pd => 1185u16
+        .Vfnmsub132ph => 1186u16
+        .Vfnmsub132ps => 1187u16
+        .Vfnmsub132sd => 1188u16
+        .Vfnmsub132sh => 1189u16
+        .Vfnmsub132ss => 1190u16
+        .Vfnmsub213pd => 1191u16
+        .Vfnmsub213ph => 1192u16
+        .Vfnmsub213ps => 1193u16
+        .Vfnmsub213sd => 1194u16
+        .Vfnmsub213sh => 1195u16
+        .Vfnmsub213ss => 1196u16
+        .Vfnmsub231pd => 1197u16
+        .Vfnmsub231ph => 1198u16
+        .Vfnmsub231ps => 1199u16
+        .Vfnmsub231sd => 1200u16
+        .Vfnmsub231sh => 1201u16
+        .Vfnmsub231ss => 1202u16
+        .Vfnmsubpd => 1203u16
+        .Vfnmsubps => 1204u16
+        .Vfnmsubsd => 1205u16
+        .Vfnmsubss => 1206u16
+        .Vfpclasspd => 1207u16
+        .Vfpclassph => 1208u16
+        .Vfpclassps => 1209u16
+        .Vfpclasssd => 1210u16
+        .Vfpclasssh => 1211u16
+        .Vfpclassss => 1212u16
+        .Vfrczpd => 1213u16
+        .Vfrczps => 1214u16
+        .Vfrczsd => 1215u16
+        .Vfrczss => 1216u16
+        .Vgatherdpd => 1217u16
+        .Vgatherdps => 1218u16
+        .Vgatherpf0dpd => 1219u16
+        .Vgatherpf0dps => 1220u16
+        .Vgatherpf0hintdpd => 1221u16
+        .Vgatherpf0hintdps => 1222u16
+        .Vgatherpf0qpd => 1223u16
+        .Vgatherpf0qps => 1224u16
+        .Vgatherpf1dpd => 1225u16
+        .Vgatherpf1dps => 1226u16
+        .Vgatherpf1qpd => 1227u16
+        .Vgatherpf1qps => 1228u16
+        .Vgatherqpd => 1229u16
+        .Vgatherqps => 1230u16
+        .Vgetexppd => 1231u16
+        .Vgetexpph => 1232u16
+        .Vgetexpps => 1233u16
+        .Vgetexpsd => 1234u16
+        .Vgetexpsh => 1235u16
+        .Vgetexpss => 1236u16
+        .Vgetmantpd => 1237u16
+        .Vgetmantph => 1238u16
+        .Vgetmantps => 1239u16
+        .Vgetmantsd => 1240u16
+        .Vgetmantsh => 1241u16
+        .Vgetmantss => 1242u16
+        .Vgf2p8affineinvqb => 1243u16
+        .Vgf2p8affineqb => 1244u16
+        .Vgf2p8mulb => 1245u16
+        .Vgmaxabsps => 1246u16
+        .Vgmaxpd => 1247u16
+        .Vgmaxps => 1248u16
+        .Vgminpd => 1249u16
+        .Vgminps => 1250u16
+        .Vhaddpd => 1251u16
+        .Vhaddps => 1252u16
+        .Vhsubpd => 1253u16
+        .Vhsubps => 1254u16
+        .Vinsertf128 => 1255u16
+        .Vinsertf32x4 => 1256u16
+        .Vinsertf32x8 => 1257u16
+        .Vinsertf64x2 => 1258u16
+        .Vinsertf64x4 => 1259u16
+        .Vinserti128 => 1260u16
+        .Vinserti32x4 => 1261u16
+        .Vinserti32x8 => 1262u16
+        .Vinserti64x2 => 1263u16
+        .Vinserti64x4 => 1264u16
+        .Vinsertps => 1265u16
+        .Vlddqu => 1266u16
+        .Vldmxcsr => 1267u16
+        .Vloadunpackhd => 1268u16
+        .Vloadunpackhpd => 1269u16
+        .Vloadunpackhps => 1270u16
+        .Vloadunpackhq => 1271u16
+        .Vloadunpackld => 1272u16
+        .Vloadunpacklpd => 1273u16
+        .Vloadunpacklps => 1274u16
+        .Vloadunpacklq => 1275u16
+        .Vlog2ps => 1276u16
+        .Vmaskmovdqu => 1277u16
+        .Vmaskmovpd => 1278u16
+        .Vmaskmovps => 1279u16
+        .Vmaxpd => 1280u16
+        .Vmaxph => 1281u16
+        .Vmaxps => 1282u16
+        .Vmaxsd => 1283u16
+        .Vmaxsh => 1284u16
+        .Vmaxss => 1285u16
+        .Vmcall => 1286u16
+        .Vmclear => 1287u16
+        .Vmfunc => 1288u16
+        .Vmgexit => 1289u16
+        .Vminpd => 1290u16
+        .Vminph => 1291u16
+        .Vminps => 1292u16
+        .Vminsd => 1293u16
+        .Vminsh => 1294u16
+        .Vminss => 1295u16
+        .Vmlaunch => 1296u16
+        .Vmload => 1297u16
+        .Vmmcall => 1298u16
+        .Vmovapd => 1299u16
+        .Vmovaps => 1300u16
+        .Vmovd => 1301u16
+        .Vmovddup => 1302u16
+        .Vmovdqa => 1303u16
+        .Vmovdqa32 => 1304u16
+        .Vmovdqa64 => 1305u16
+        .Vmovdqu => 1306u16
+        .Vmovdqu16 => 1307u16
+        .Vmovdqu32 => 1308u16
+        .Vmovdqu64 => 1309u16
+        .Vmovdqu8 => 1310u16
+        .Vmovhlps => 1311u16
+        .Vmovhpd => 1312u16
+        .Vmovhps => 1313u16
+        .Vmovlhps => 1314u16
+        .Vmovlpd => 1315u16
+        .Vmovlps => 1316u16
+        .Vmovmskpd => 1317u16
+        .Vmovmskps => 1318u16
+        .Vmovnrapd => 1319u16
+        .Vmovnraps => 1320u16
+        .Vmovnrngoapd => 1321u16
+        .Vmovnrngoaps => 1322u16
+        .Vmovntdq => 1323u16
+        .Vmovntdqa => 1324u16
+        .Vmovntpd => 1325u16
+        .Vmovntps => 1326u16
+        .Vmovq => 1327u16
+        .Vmovsd => 1328u16
+        .Vmovsh => 1329u16
+        .Vmovshdup => 1330u16
+        .Vmovsldup => 1331u16
+        .Vmovss => 1332u16
+        .Vmovupd => 1333u16
+        .Vmovups => 1334u16
+        .Vmovw => 1335u16
+        .Vmpsadbw => 1336u16
+        .Vmptrld => 1337u16
+        .Vmptrst => 1338u16
+        .Vmread => 1339u16
+        .Vmresume => 1340u16
+        .Vmrun => 1341u16
+        .Vmsave => 1342u16
+        .Vmulpd => 1343u16
+        .Vmulph => 1344u16
+        .Vmulps => 1345u16
+        .Vmulsd => 1346u16
+        .Vmulsh => 1347u16
+        .Vmulss => 1348u16
+        .Vmwrite => 1349u16
+        .Vmxoff => 1350u16
+        .Vmxon => 1351u16
+        .Vorpd => 1352u16
+        .Vorps => 1353u16
+        .Vp2intersectd => 1354u16
+        .Vp2intersectq => 1355u16
+        .Vp4dpwssd => 1356u16
+        .Vp4dpwssds => 1357u16
+        .Vpabsb => 1358u16
+        .Vpabsd => 1359u16
+        .Vpabsq => 1360u16
+        .Vpabsw => 1361u16
+        .Vpackssdw => 1362u16
+        .Vpacksswb => 1363u16
+        .Vpackstorehd => 1364u16
+        .Vpackstorehpd => 1365u16
+        .Vpackstorehps => 1366u16
+        .Vpackstorehq => 1367u16
+        .Vpackstoreld => 1368u16
+        .Vpackstorelpd => 1369u16
+        .Vpackstorelps => 1370u16
+        .Vpackstorelq => 1371u16
+        .Vpackusdw => 1372u16
+        .Vpackuswb => 1373u16
+        .Vpadcd => 1374u16
+        .Vpaddb => 1375u16
+        .Vpaddd => 1376u16
+        .Vpaddq => 1377u16
+        .Vpaddsb => 1378u16
+        .Vpaddsetcd => 1379u16
+        .Vpaddsetsd => 1380u16
+        .Vpaddsw => 1381u16
+        .Vpaddusb => 1382u16
+        .Vpaddusw => 1383u16
+        .Vpaddw => 1384u16
+        .Vpalignr => 1385u16
+        .Vpand => 1386u16
+        .Vpandd => 1387u16
+        .Vpandn => 1388u16
+        .Vpandnd => 1389u16
+        .Vpandnq => 1390u16
+        .Vpandq => 1391u16
+        .Vpavgb => 1392u16
+        .Vpavgw => 1393u16
+        .Vpblendd => 1394u16
+        .Vpblendmb => 1395u16
+        .Vpblendmd => 1396u16
+        .Vpblendmq => 1397u16
+        .Vpblendmw => 1398u16
+        .Vpblendvb => 1399u16
+        .Vpblendw => 1400u16
+        .Vpbroadcastb => 1401u16
+        .Vpbroadcastd => 1402u16
+        .Vpbroadcastmb2q => 1403u16
+        .Vpbroadcastmw2d => 1404u16
+        .Vpbroadcastq => 1405u16
+        .Vpbroadcastw => 1406u16
+        .Vpclmulqdq => 1407u16
+        .Vpcmov => 1408u16
+        .Vpcmpb => 1409u16
+        .Vpcmpd => 1410u16
+        .Vpcmpeqb => 1411u16
+        .Vpcmpeqd => 1412u16
+        .Vpcmpeqq => 1413u16
+        .Vpcmpeqw => 1414u16
+        .Vpcmpestri => 1415u16
+        .Vpcmpestri64 => 1416u16
+        .Vpcmpestrm => 1417u16
+        .Vpcmpestrm64 => 1418u16
+        .Vpcmpgtb => 1419u16
+        .Vpcmpgtd => 1420u16
+        .Vpcmpgtq => 1421u16
+        .Vpcmpgtw => 1422u16
+        .Vpcmpistri => 1423u16
+        .Vpcmpistrm => 1424u16
+        .Vpcmpltd => 1425u16
+        .Vpcmpq => 1426u16
+        .Vpcmpub => 1427u16
+        .Vpcmpud => 1428u16
+        .Vpcmpuq => 1429u16
+        .Vpcmpuw => 1430u16
+        .Vpcmpw => 1431u16
+        .Vpcomb => 1432u16
+        .Vpcomd => 1433u16
+        .Vpcompressb => 1434u16
+        .Vpcompressd => 1435u16
+        .Vpcompressq => 1436u16
+        .Vpcompressw => 1437u16
+        .Vpcomq => 1438u16
+        .Vpcomub => 1439u16
+        .Vpcomud => 1440u16
+        .Vpcomuq => 1441u16
+        .Vpcomuw => 1442u16
+        .Vpcomw => 1443u16
+        .Vpconflictd => 1444u16
+        .Vpconflictq => 1445u16
+        .Vpdpbssd => 1446u16
+        .Vpdpbssds => 1447u16
+        .Vpdpbsud => 1448u16
+        .Vpdpbsuds => 1449u16
+        .Vpdpbusd => 1450u16
+        .Vpdpbusds => 1451u16
+        .Vpdpbuud => 1452u16
+        .Vpdpbuuds => 1453u16
+        .Vpdpwssd => 1454u16
+        .Vpdpwssds => 1455u16
+        .Vpdpwsud => 1456u16
+        .Vpdpwsuds => 1457u16
+        .Vpdpwusd => 1458u16
+        .Vpdpwusds => 1459u16
+        .Vpdpwuud => 1460u16
+        .Vpdpwuuds => 1461u16
+        .Vperm2f128 => 1462u16
+        .Vperm2i128 => 1463u16
+        .Vpermb => 1464u16
+        .Vpermd => 1465u16
+        .Vpermf32x4 => 1466u16
+        .Vpermi2b => 1467u16
+        .Vpermi2d => 1468u16
+        .Vpermi2pd => 1469u16
+        .Vpermi2ps => 1470u16
+        .Vpermi2q => 1471u16
+        .Vpermi2w => 1472u16
+        .Vpermil2pd => 1473u16
+        .Vpermil2ps => 1474u16
+        .Vpermilpd => 1475u16
+        .Vpermilps => 1476u16
+        .Vpermpd => 1477u16
+        .Vpermps => 1478u16
+        .Vpermq => 1479u16
+        .Vpermt2b => 1480u16
+        .Vpermt2d => 1481u16
+        .Vpermt2pd => 1482u16
+        .Vpermt2ps => 1483u16
+        .Vpermt2q => 1484u16
+        .Vpermt2w => 1485u16
+        .Vpermw => 1486u16
+        .Vpexpandb => 1487u16
+        .Vpexpandd => 1488u16
+        .Vpexpandq => 1489u16
+        .Vpexpandw => 1490u16
+        .Vpextrb => 1491u16
+        .Vpextrd => 1492u16
+        .Vpextrq => 1493u16
+        .Vpextrw => 1494u16
+        .Vpgatherdd => 1495u16
+        .Vpgatherdq => 1496u16
+        .Vpgatherqd => 1497u16
+        .Vpgatherqq => 1498u16
+        .Vphaddbd => 1499u16
+        .Vphaddbq => 1500u16
+        .Vphaddbw => 1501u16
+        .Vphaddd => 1502u16
+        .Vphadddq => 1503u16
+        .Vphaddsw => 1504u16
+        .Vphaddubd => 1505u16
+        .Vphaddubq => 1506u16
+        .Vphaddubw => 1507u16
+        .Vphaddudq => 1508u16
+        .Vphadduwd => 1509u16
+        .Vphadduwq => 1510u16
+        .Vphaddw => 1511u16
+        .Vphaddwd => 1512u16
+        .Vphaddwq => 1513u16
+        .Vphminposuw => 1514u16
+        .Vphsubbw => 1515u16
+        .Vphsubd => 1516u16
+        .Vphsubdq => 1517u16
+        .Vphsubsw => 1518u16
+        .Vphsubw => 1519u16
+        .Vphsubwd => 1520u16
+        .Vpinsrb => 1521u16
+        .Vpinsrd => 1522u16
+        .Vpinsrq => 1523u16
+        .Vpinsrw => 1524u16
+        .Vplzcntd => 1525u16
+        .Vplzcntq => 1526u16
+        .Vpmacsdd => 1527u16
+        .Vpmacsdqh => 1528u16
+        .Vpmacsdql => 1529u16
+        .Vpmacssdd => 1530u16
+        .Vpmacssdqh => 1531u16
+        .Vpmacssdql => 1532u16
+        .Vpmacsswd => 1533u16
+        .Vpmacssww => 1534u16
+        .Vpmacswd => 1535u16
+        .Vpmacsww => 1536u16
+        .Vpmadcsswd => 1537u16
+        .Vpmadcswd => 1538u16
+        .Vpmadd231d => 1539u16
+        .Vpmadd233d => 1540u16
+        .Vpmadd52huq => 1541u16
+        .Vpmadd52luq => 1542u16
+        .Vpmaddubsw => 1543u16
+        .Vpmaddwd => 1544u16
+        .Vpmaskmovd => 1545u16
+        .Vpmaskmovq => 1546u16
+        .Vpmaxsb => 1547u16
+        .Vpmaxsd => 1548u16
+        .Vpmaxsq => 1549u16
+        .Vpmaxsw => 1550u16
+        .Vpmaxub => 1551u16
+        .Vpmaxud => 1552u16
+        .Vpmaxuq => 1553u16
+        .Vpmaxuw => 1554u16
+        .Vpminsb => 1555u16
+        .Vpminsd => 1556u16
+        .Vpminsq => 1557u16
+        .Vpminsw => 1558u16
+        .Vpminub => 1559u16
+        .Vpminud => 1560u16
+        .Vpminuq => 1561u16
+        .Vpminuw => 1562u16
+        .Vpmovb2m => 1563u16
+        .Vpmovd2m => 1564u16
+        .Vpmovdb => 1565u16
+        .Vpmovdw => 1566u16
+        .Vpmovm2b => 1567u16
+        .Vpmovm2d => 1568u16
+        .Vpmovm2q => 1569u16
+        .Vpmovm2w => 1570u16
+        .Vpmovmskb => 1571u16
+        .Vpmovq2m => 1572u16
+        .Vpmovqb => 1573u16
+        .Vpmovqd => 1574u16
+        .Vpmovqw => 1575u16
+        .Vpmovsdb => 1576u16
+        .Vpmovsdw => 1577u16
+        .Vpmovsqb => 1578u16
+        .Vpmovsqd => 1579u16
+        .Vpmovsqw => 1580u16
+        .Vpmovswb => 1581u16
+        .Vpmovsxbd => 1582u16
+        .Vpmovsxbq => 1583u16
+        .Vpmovsxbw => 1584u16
+        .Vpmovsxdq => 1585u16
+        .Vpmovsxwd => 1586u16
+        .Vpmovsxwq => 1587u16
+        .Vpmovusdb => 1588u16
+        .Vpmovusdw => 1589u16
+        .Vpmovusqb => 1590u16
+        .Vpmovusqd => 1591u16
+        .Vpmovusqw => 1592u16
+        .Vpmovuswb => 1593u16
+        .Vpmovw2m => 1594u16
+        .Vpmovwb => 1595u16
+        .Vpmovzxbd => 1596u16
+        .Vpmovzxbq => 1597u16
+        .Vpmovzxbw => 1598u16
+        .Vpmovzxdq => 1599u16
+        .Vpmovzxwd => 1600u16
+        .Vpmovzxwq => 1601u16
+        .Vpmuldq => 1602u16
+        .Vpmulhd => 1603u16
+        .Vpmulhrsw => 1604u16
+        .Vpmulhud => 1605u16
+        .Vpmulhuw => 1606u16
+        .Vpmulhw => 1607u16
+        .Vpmulld => 1608u16
+        .Vpmullq => 1609u16
+        .Vpmullw => 1610u16
+        .Vpmultishiftqb => 1611u16
+        .Vpmuludq => 1612u16
+        .Vpopcntb => 1613u16
+        .Vpopcntd => 1614u16
+        .Vpopcntq => 1615u16
+        .Vpopcntw => 1616u16
+        .Vpor => 1617u16
+        .Vpord => 1618u16
+        .Vporq => 1619u16
+        .Vpperm => 1620u16
+        .Vprefetch0 => 1621u16
+        .Vprefetch1 => 1622u16
+        .Vprefetch2 => 1623u16
+        .Vprefetche0 => 1624u16
+        .Vprefetche1 => 1625u16
+        .Vprefetche2 => 1626u16
+        .Vprefetchenta => 1627u16
+        .Vprefetchnta => 1628u16
+        .Vprold => 1629u16
+        .Vprolq => 1630u16
+        .Vprolvd => 1631u16
+        .Vprolvq => 1632u16
+        .Vprord => 1633u16
+        .Vprorq => 1634u16
+        .Vprorvd => 1635u16
+        .Vprorvq => 1636u16
+        .Vprotb => 1637u16
+        .Vprotd => 1638u16
+        .Vprotq => 1639u16
+        .Vprotw => 1640u16
+        .Vpsadbw => 1641u16
+        .Vpsbbd => 1642u16
+        .Vpsbbrd => 1643u16
+        .Vpscatterdd => 1644u16
+        .Vpscatterdq => 1645u16
+        .Vpscatterqd => 1646u16
+        .Vpscatterqq => 1647u16
+        .Vpshab => 1648u16
+        .Vpshad => 1649u16
+        .Vpshaq => 1650u16
+        .Vpshaw => 1651u16
+        .Vpshlb => 1652u16
+        .Vpshld => 1653u16
+        .Vpshldd => 1654u16
+        .Vpshldq => 1655u16
+        .Vpshldvd => 1656u16
+        .Vpshldvq => 1657u16
+        .Vpshldvw => 1658u16
+        .Vpshldw => 1659u16
+        .Vpshlq => 1660u16
+        .Vpshlw => 1661u16
+        .Vpshrdd => 1662u16
+        .Vpshrdq => 1663u16
+        .Vpshrdvd => 1664u16
+        .Vpshrdvq => 1665u16
+        .Vpshrdvw => 1666u16
+        .Vpshrdw => 1667u16
+        .Vpshufb => 1668u16
+        .Vpshufbitqmb => 1669u16
+        .Vpshufd => 1670u16
+        .Vpshufhw => 1671u16
+        .Vpshuflw => 1672u16
+        .Vpsignb => 1673u16
+        .Vpsignd => 1674u16
+        .Vpsignw => 1675u16
+        .Vpslld => 1676u16
+        .Vpslldq => 1677u16
+        .Vpsllq => 1678u16
+        .Vpsllvd => 1679u16
+        .Vpsllvq => 1680u16
+        .Vpsllvw => 1681u16
+        .Vpsllw => 1682u16
+        .Vpsrad => 1683u16
+        .Vpsraq => 1684u16
+        .Vpsravd => 1685u16
+        .Vpsravq => 1686u16
+        .Vpsravw => 1687u16
+        .Vpsraw => 1688u16
+        .Vpsrld => 1689u16
+        .Vpsrldq => 1690u16
+        .Vpsrlq => 1691u16
+        .Vpsrlvd => 1692u16
+        .Vpsrlvq => 1693u16
+        .Vpsrlvw => 1694u16
+        .Vpsrlw => 1695u16
+        .Vpsubb => 1696u16
+        .Vpsubd => 1697u16
+        .Vpsubq => 1698u16
+        .Vpsubrd => 1699u16
+        .Vpsubrsetbd => 1700u16
+        .Vpsubsb => 1701u16
+        .Vpsubsetbd => 1702u16
+        .Vpsubsw => 1703u16
+        .Vpsubusb => 1704u16
+        .Vpsubusw => 1705u16
+        .Vpsubw => 1706u16
+        .Vpternlogd => 1707u16
+        .Vpternlogq => 1708u16
+        .Vptest => 1709u16
+        .Vptestmb => 1710u16
+        .Vptestmd => 1711u16
+        .Vptestmq => 1712u16
+        .Vptestmw => 1713u16
+        .Vptestnmb => 1714u16
+        .Vptestnmd => 1715u16
+        .Vptestnmq => 1716u16
+        .Vptestnmw => 1717u16
+        .Vpunpckhbw => 1718u16
+        .Vpunpckhdq => 1719u16
+        .Vpunpckhqdq => 1720u16
+        .Vpunpckhwd => 1721u16
+        .Vpunpcklbw => 1722u16
+        .Vpunpckldq => 1723u16
+        .Vpunpcklqdq => 1724u16
+        .Vpunpcklwd => 1725u16
+        .Vpxor => 1726u16
+        .Vpxord => 1727u16
+        .Vpxorq => 1728u16
+        .Vrangepd => 1729u16
+        .Vrangeps => 1730u16
+        .Vrangesd => 1731u16
+        .Vrangess => 1732u16
+        .Vrcp14pd => 1733u16
+        .Vrcp14ps => 1734u16
+        .Vrcp14sd => 1735u16
+        .Vrcp14ss => 1736u16
+        .Vrcp23ps => 1737u16
+        .Vrcp28pd => 1738u16
+        .Vrcp28ps => 1739u16
+        .Vrcp28sd => 1740u16
+        .Vrcp28ss => 1741u16
+        .Vrcpph => 1742u16
+        .Vrcpps => 1743u16
+        .Vrcpsh => 1744u16
+        .Vrcpss => 1745u16
+        .Vreducepd => 1746u16
+        .Vreduceph => 1747u16
+        .Vreduceps => 1748u16
+        .Vreducesd => 1749u16
+        .Vreducesh => 1750u16
+        .Vreducess => 1751u16
+        .Vrndfxpntpd => 1752u16
+        .Vrndfxpntps => 1753u16
+        .Vrndscalepd => 1754u16
+        .Vrndscaleph => 1755u16
+        .Vrndscaleps => 1756u16
+        .Vrndscalesd => 1757u16
+        .Vrndscalesh => 1758u16
+        .Vrndscaless => 1759u16
+        .Vroundpd => 1760u16
+        .Vroundps => 1761u16
+        .Vroundsd => 1762u16
+        .Vroundss => 1763u16
+        .Vrsqrt14pd => 1764u16
+        .Vrsqrt14ps => 1765u16
+        .Vrsqrt14sd => 1766u16
+        .Vrsqrt14ss => 1767u16
+        .Vrsqrt23ps => 1768u16
+        .Vrsqrt28pd => 1769u16
+        .Vrsqrt28ps => 1770u16
+        .Vrsqrt28sd => 1771u16
+        .Vrsqrt28ss => 1772u16
+        .Vrsqrtph => 1773u16
+        .Vrsqrtps => 1774u16
+        .Vrsqrtsh => 1775u16
+        .Vrsqrtss => 1776u16
+        .Vscalefpd => 1777u16
+        .Vscalefph => 1778u16
+        .Vscalefps => 1779u16
+        .Vscalefsd => 1780u16
+        .Vscalefsh => 1781u16
+        .Vscalefss => 1782u16
+        .Vscaleps => 1783u16
+        .Vscatterdpd => 1784u16
+        .Vscatterdps => 1785u16
+        .Vscatterpf0dpd => 1786u16
+        .Vscatterpf0dps => 1787u16
+        .Vscatterpf0hintdpd => 1788u16
+        .Vscatterpf0hintdps => 1789u16
+        .Vscatterpf0qpd => 1790u16
+        .Vscatterpf0qps => 1791u16
+        .Vscatterpf1dpd => 1792u16
+        .Vscatterpf1dps => 1793u16
+        .Vscatterpf1qpd => 1794u16
+        .Vscatterpf1qps => 1795u16
+        .Vscatterqpd => 1796u16
+        .Vscatterqps => 1797u16
+        .Vsha512msg1 => 1798u16
+        .Vsha512msg2 => 1799u16
+        .Vsha512rnds2 => 1800u16
+        .Vshuff32x4 => 1801u16
+        .Vshuff64x2 => 1802u16
+        .Vshufi32x4 => 1803u16
+        .Vshufi64x2 => 1804u16
+        .Vshufpd => 1805u16
+        .Vshufps => 1806u16
+        .Vsm3msg1 => 1807u16
+        .Vsm3msg2 => 1808u16
+        .Vsm3rnds2 => 1809u16
+        .Vsm4key4 => 1810u16
+        .Vsm4rnds4 => 1811u16
+        .Vsqrtpd => 1812u16
+        .Vsqrtph => 1813u16
+        .Vsqrtps => 1814u16
+        .Vsqrtsd => 1815u16
+        .Vsqrtsh => 1816u16
+        .Vsqrtss => 1817u16
+        .Vstmxcsr => 1818u16
+        .Vsubpd => 1819u16
+        .Vsubph => 1820u16
+        .Vsubps => 1821u16
+        .Vsubrpd => 1822u16
+        .Vsubrps => 1823u16
+        .Vsubsd => 1824u16
+        .Vsubsh => 1825u16
+        .Vsubss => 1826u16
+        .Vtestpd => 1827u16
+        .Vtestps => 1828u16
+        .Vucomisd => 1829u16
+        .Vucomish => 1830u16
+        .Vucomiss => 1831u16
+        .Vunpckhpd => 1832u16
+        .Vunpckhps => 1833u16
+        .Vunpcklpd => 1834u16
+        .Vunpcklps => 1835u16
+        .Vxorpd => 1836u16
+        .Vxorps => 1837u16
+        .Vzeroall => 1838u16
+        .Vzeroupper => 1839u16
+        .Wait => 1840u16
+        .Wbinvd => 1841u16
+        .Wbnoinvd => 1842u16
+        .Wrfsbase => 1843u16
+        .Wrgsbase => 1844u16
+        .Wrmsr => 1845u16
+        .Wrmsrlist => 1846u16
+        .Wrmsrns => 1847u16
+        .Wrpkru => 1848u16
+        .Wrshr => 1849u16
+        .Wrssd => 1850u16
+        .Wrssq => 1851u16
+        .Wrudbg => 1852u16
+        .Wrussd => 1853u16
+        .Wrussq => 1854u16
+        .Xabort => 1855u16
+        .Xadd => 1856u16
+        .Xbegin => 1857u16
+        .Xbts => 1858u16
+        .Xchg => 1859u16
+        .Xcryptcbc => 1860u16
+        .Xcryptcfb => 1861u16
+        .Xcryptctr => 1862u16
+        .Xcryptecb => 1863u16
+        .Xcryptofb => 1864u16
+        .Xend => 1865u16
+        .Xgetbv => 1866u16
+        .Xlatb => 1867u16
+        .Xor => 1868u16
+        .Xorpd => 1869u16
+        .Xorps => 1870u16
+        .Xresldtrk => 1871u16
+        .Xrstor => 1872u16
+        .Xrstor64 => 1873u16
+        .Xrstors => 1874u16
+        .Xrstors64 => 1875u16
+        .Xsave => 1876u16
+        .Xsave64 => 1877u16
+        .Xsavec => 1878u16
+        .Xsavec64 => 1879u16
+        .Xsaveopt => 1880u16
+        .Xsaveopt64 => 1881u16
+        .Xsaves => 1882u16
+        .Xsaves64 => 1883u16
+        .Xsetbv => 1884u16
+        .Xsha1 => 1885u16
+        .Xsha256 => 1886u16
+        .Xsha512 => 1887u16
+        .Xsha512Alt => 1888u16
+        .Xstore => 1889u16
+        .XstoreAlt => 1890u16
+        .Xsusldtrk => 1891u16
+        .Xtest => 1892u16
+        .ZeroBytes => 1893u16
+    }
+}
+
+/// Convert a dense discriminator (`0..MNEMONIC_COUNT`) back to `Mnemonic`.
+pub fn Mnemonic.from_u16(id: u16) -> Option<Mnemonic> {
+    match id {
+        0u16 => .Some(.Invalid)
+        1u16 => .Some(.Aaa)
+        2u16 => .Some(.Aad)
+        3u16 => .Some(.Aadd)
+        4u16 => .Some(.Aam)
+        5u16 => .Some(.Aand)
+        6u16 => .Some(.Aas)
+        7u16 => .Some(.Adc)
+        8u16 => .Some(.Adcx)
+        9u16 => .Some(.Add)
+        10u16 => .Some(.Addpd)
+        11u16 => .Some(.Addps)
+        12u16 => .Some(.Addsd)
+        13u16 => .Some(.Addss)
+        14u16 => .Some(.Addsubpd)
+        15u16 => .Some(.Addsubps)
+        16u16 => .Some(.Adox)
+        17u16 => .Some(.Aesdec)
+        18u16 => .Some(.Aesdec128kl)
+        19u16 => .Some(.Aesdec256kl)
+        20u16 => .Some(.Aesdeclast)
+        21u16 => .Some(.Aesdecwide128kl)
+        22u16 => .Some(.Aesdecwide256kl)
+        23u16 => .Some(.Aesenc)
+        24u16 => .Some(.Aesenc128kl)
+        25u16 => .Some(.Aesenc256kl)
+        26u16 => .Some(.Aesenclast)
+        27u16 => .Some(.Aesencwide128kl)
+        28u16 => .Some(.Aesencwide256kl)
+        29u16 => .Some(.Aesimc)
+        30u16 => .Some(.Aeskeygenassist)
+        31u16 => .Some(.Altinst)
+        32u16 => .Some(.And)
+        33u16 => .Some(.Andn)
+        34u16 => .Some(.Andnpd)
+        35u16 => .Some(.Andnps)
+        36u16 => .Some(.Andpd)
+        37u16 => .Some(.Andps)
+        38u16 => .Some(.Aor)
+        39u16 => .Some(.Arpl)
+        40u16 => .Some(.Axor)
+        41u16 => .Some(.Bb0Reset)
+        42u16 => .Some(.Bb1Reset)
+        43u16 => .Some(.Bextr)
+        44u16 => .Some(.Blcfill)
+        45u16 => .Some(.Blci)
+        46u16 => .Some(.Blcic)
+        47u16 => .Some(.Blcmsk)
+        48u16 => .Some(.Blcs)
+        49u16 => .Some(.Blendpd)
+        50u16 => .Some(.Blendps)
+        51u16 => .Some(.Blendvpd)
+        52u16 => .Some(.Blendvps)
+        53u16 => .Some(.Blsfill)
+        54u16 => .Some(.Blsi)
+        55u16 => .Some(.Blsic)
+        56u16 => .Some(.Blsmsk)
+        57u16 => .Some(.Blsr)
+        58u16 => .Some(.Bndcl)
+        59u16 => .Some(.Bndcn)
+        60u16 => .Some(.Bndcu)
+        61u16 => .Some(.Bndldx)
+        62u16 => .Some(.Bndmk)
+        63u16 => .Some(.Bndmov)
+        64u16 => .Some(.Bndstx)
+        65u16 => .Some(.Bound)
+        66u16 => .Some(.Bsf)
+        67u16 => .Some(.Bsr)
+        68u16 => .Some(.Bswap)
+        69u16 => .Some(.Bt)
+        70u16 => .Some(.Btc)
+        71u16 => .Some(.Btr)
+        72u16 => .Some(.Bts)
+        73u16 => .Some(.Bzhi)
+        74u16 => .Some(.Call)
+        75u16 => .Some(.Cbw)
+        76u16 => .Some(.CcsEncrypt)
+        77u16 => .Some(.CcsHash)
+        78u16 => .Some(.Cdq)
+        79u16 => .Some(.Cdqe)
+        80u16 => .Some(.Cl1invmb)
+        81u16 => .Some(.Clac)
+        82u16 => .Some(.Clc)
+        83u16 => .Some(.Cld)
+        84u16 => .Some(.Cldemote)
+        85u16 => .Some(.Clevict0)
+        86u16 => .Some(.Clevict1)
+        87u16 => .Some(.Clflush)
+        88u16 => .Some(.Clflushopt)
+        89u16 => .Some(.Clgi)
+        90u16 => .Some(.Cli)
+        91u16 => .Some(.Clrssbsy)
+        92u16 => .Some(.Clts)
+        93u16 => .Some(.Clui)
+        94u16 => .Some(.Clwb)
+        95u16 => .Some(.Clzero)
+        96u16 => .Some(.Cmc)
+        97u16 => .Some(.Cmova)
+        98u16 => .Some(.Cmovae)
+        99u16 => .Some(.Cmovb)
+        100u16 => .Some(.Cmovbe)
+        101u16 => .Some(.Cmove)
+        102u16 => .Some(.Cmovg)
+        103u16 => .Some(.Cmovge)
+        104u16 => .Some(.Cmovl)
+        105u16 => .Some(.Cmovle)
+        106u16 => .Some(.Cmovne)
+        107u16 => .Some(.Cmovno)
+        108u16 => .Some(.Cmovnp)
+        109u16 => .Some(.Cmovns)
+        110u16 => .Some(.Cmovo)
+        111u16 => .Some(.Cmovp)
+        112u16 => .Some(.Cmovs)
+        113u16 => .Some(.Cmp)
+        114u16 => .Some(.Cmpbexadd)
+        115u16 => .Some(.Cmpbxadd)
+        116u16 => .Some(.Cmplexadd)
+        117u16 => .Some(.Cmplxadd)
+        118u16 => .Some(.Cmpnbexadd)
+        119u16 => .Some(.Cmpnbxadd)
+        120u16 => .Some(.Cmpnlexadd)
+        121u16 => .Some(.Cmpnlxadd)
+        122u16 => .Some(.Cmpnoxadd)
+        123u16 => .Some(.Cmpnpxadd)
+        124u16 => .Some(.Cmpnsxadd)
+        125u16 => .Some(.Cmpnzxadd)
+        126u16 => .Some(.Cmpoxadd)
+        127u16 => .Some(.Cmppd)
+        128u16 => .Some(.Cmpps)
+        129u16 => .Some(.Cmppxadd)
+        130u16 => .Some(.Cmpsb)
+        131u16 => .Some(.Cmpsd)
+        132u16 => .Some(.Cmpsq)
+        133u16 => .Some(.Cmpss)
+        134u16 => .Some(.Cmpsw)
+        135u16 => .Some(.Cmpsxadd)
+        136u16 => .Some(.Cmpxchg)
+        137u16 => .Some(.Cmpxchg16b)
+        138u16 => .Some(.Cmpxchg8b)
+        139u16 => .Some(.Cmpzxadd)
+        140u16 => .Some(.Comisd)
+        141u16 => .Some(.Comiss)
+        142u16 => .Some(.CpuRead)
+        143u16 => .Some(.CpuWrite)
+        144u16 => .Some(.Cpuid)
+        145u16 => .Some(.Cqo)
+        146u16 => .Some(.Crc32)
+        147u16 => .Some(.Cvtdq2pd)
+        148u16 => .Some(.Cvtdq2ps)
+        149u16 => .Some(.Cvtpd2dq)
+        150u16 => .Some(.Cvtpd2pi)
+        151u16 => .Some(.Cvtpd2ps)
+        152u16 => .Some(.Cvtpi2pd)
+        153u16 => .Some(.Cvtpi2ps)
+        154u16 => .Some(.Cvtps2dq)
+        155u16 => .Some(.Cvtps2pd)
+        156u16 => .Some(.Cvtps2pi)
+        157u16 => .Some(.Cvtsd2si)
+        158u16 => .Some(.Cvtsd2ss)
+        159u16 => .Some(.Cvtsi2sd)
+        160u16 => .Some(.Cvtsi2ss)
+        161u16 => .Some(.Cvtss2sd)
+        162u16 => .Some(.Cvtss2si)
+        163u16 => .Some(.Cvttpd2dq)
+        164u16 => .Some(.Cvttpd2pi)
+        165u16 => .Some(.Cvttps2dq)
+        166u16 => .Some(.Cvttps2pi)
+        167u16 => .Some(.Cvttsd2si)
+        168u16 => .Some(.Cvttss2si)
+        169u16 => .Some(.Cwd)
+        170u16 => .Some(.Cwde)
+        171u16 => .Some(.Daa)
+        172u16 => .Some(.Das)
+        173u16 => .Some(.Db)
+        174u16 => .Some(.Dd)
+        175u16 => .Some(.Dec)
+        176u16 => .Some(.Delay)
+        177u16 => .Some(.Div)
+        178u16 => .Some(.Divpd)
+        179u16 => .Some(.Divps)
+        180u16 => .Some(.Divsd)
+        181u16 => .Some(.Divss)
+        182u16 => .Some(.Dmint)
+        183u16 => .Some(.Dppd)
+        184u16 => .Some(.Dpps)
+        185u16 => .Some(.Dq)
+        186u16 => .Some(.Dw)
+        187u16 => .Some(.Emms)
+        188u16 => .Some(.Encls)
+        189u16 => .Some(.Enclu)
+        190u16 => .Some(.Enclv)
+        191u16 => .Some(.Encodekey128)
+        192u16 => .Some(.Encodekey256)
+        193u16 => .Some(.Endbr32)
+        194u16 => .Some(.Endbr64)
+        195u16 => .Some(.Enqcmd)
+        196u16 => .Some(.Enqcmds)
+        197u16 => .Some(.Enter)
+        198u16 => .Some(.Erets)
+        199u16 => .Some(.Eretu)
+        200u16 => .Some(.Extractps)
+        201u16 => .Some(.Extrq)
+        202u16 => .Some(.F2xm1)
+        203u16 => .Some(.Fabs)
+        204u16 => .Some(.Fadd)
+        205u16 => .Some(.Faddp)
+        206u16 => .Some(.Fbld)
+        207u16 => .Some(.Fbstp)
+        208u16 => .Some(.Fchs)
+        209u16 => .Some(.Fclex)
+        210u16 => .Some(.Fcmovb)
+        211u16 => .Some(.Fcmovbe)
+        212u16 => .Some(.Fcmove)
+        213u16 => .Some(.Fcmovnb)
+        214u16 => .Some(.Fcmovnbe)
+        215u16 => .Some(.Fcmovne)
+        216u16 => .Some(.Fcmovnu)
+        217u16 => .Some(.Fcmovu)
+        218u16 => .Some(.Fcom)
+        219u16 => .Some(.Fcomi)
+        220u16 => .Some(.Fcomip)
+        221u16 => .Some(.Fcomp)
+        222u16 => .Some(.Fcompp)
+        223u16 => .Some(.Fcos)
+        224u16 => .Some(.Fdecstp)
+        225u16 => .Some(.Fdisi)
+        226u16 => .Some(.Fdiv)
+        227u16 => .Some(.Fdivp)
+        228u16 => .Some(.Fdivr)
+        229u16 => .Some(.Fdivrp)
+        230u16 => .Some(.Femms)
+        231u16 => .Some(.Feni)
+        232u16 => .Some(.Ffree)
+        233u16 => .Some(.Ffreep)
+        234u16 => .Some(.Fiadd)
+        235u16 => .Some(.Ficom)
+        236u16 => .Some(.Ficomp)
+        237u16 => .Some(.Fidiv)
+        238u16 => .Some(.Fidivr)
+        239u16 => .Some(.Fild)
+        240u16 => .Some(.Fimul)
+        241u16 => .Some(.Fincstp)
+        242u16 => .Some(.Finit)
+        243u16 => .Some(.Fist)
+        244u16 => .Some(.Fistp)
+        245u16 => .Some(.Fisttp)
+        246u16 => .Some(.Fisub)
+        247u16 => .Some(.Fisubr)
+        248u16 => .Some(.Fld)
+        249u16 => .Some(.Fld1)
+        250u16 => .Some(.Fldcw)
+        251u16 => .Some(.Fldenv)
+        252u16 => .Some(.Fldl2e)
+        253u16 => .Some(.Fldl2t)
+        254u16 => .Some(.Fldlg2)
+        255u16 => .Some(.Fldln2)
+        256u16 => .Some(.Fldpi)
+        257u16 => .Some(.Fldz)
+        258u16 => .Some(.Fmul)
+        259u16 => .Some(.Fmulp)
+        260u16 => .Some(.Fnclex)
+        261u16 => .Some(.Fndisi)
+        262u16 => .Some(.Fneni)
+        263u16 => .Some(.Fninit)
+        264u16 => .Some(.Fnop)
+        265u16 => .Some(.Fnsave)
+        266u16 => .Some(.Fnsetpm)
+        267u16 => .Some(.Fnstcw)
+        268u16 => .Some(.Fnstdw)
+        269u16 => .Some(.Fnstenv)
+        270u16 => .Some(.Fnstsg)
+        271u16 => .Some(.Fnstsw)
+        272u16 => .Some(.Fpatan)
+        273u16 => .Some(.Fprem)
+        274u16 => .Some(.Fprem1)
+        275u16 => .Some(.Fptan)
+        276u16 => .Some(.Frichop)
+        277u16 => .Some(.Frinear)
+        278u16 => .Some(.Frint2)
+        279u16 => .Some(.Frndint)
+        280u16 => .Some(.Frstor)
+        281u16 => .Some(.Frstpm)
+        282u16 => .Some(.Fsave)
+        283u16 => .Some(.Fscale)
+        284u16 => .Some(.Fsetpm)
+        285u16 => .Some(.Fsin)
+        286u16 => .Some(.Fsincos)
+        287u16 => .Some(.Fsqrt)
+        288u16 => .Some(.Fst)
+        289u16 => .Some(.Fstcw)
+        290u16 => .Some(.Fstdw)
+        291u16 => .Some(.Fstenv)
+        292u16 => .Some(.Fstp)
+        293u16 => .Some(.Fstpnce)
+        294u16 => .Some(.Fstsg)
+        295u16 => .Some(.Fstsw)
+        296u16 => .Some(.Fsub)
+        297u16 => .Some(.Fsubp)
+        298u16 => .Some(.Fsubr)
+        299u16 => .Some(.Fsubrp)
+        300u16 => .Some(.Ftst)
+        301u16 => .Some(.Ftstp)
+        302u16 => .Some(.Fucom)
+        303u16 => .Some(.Fucomi)
+        304u16 => .Some(.Fucomip)
+        305u16 => .Some(.Fucomp)
+        306u16 => .Some(.Fucompp)
+        307u16 => .Some(.Fxam)
+        308u16 => .Some(.Fxch)
+        309u16 => .Some(.Fxrstor)
+        310u16 => .Some(.Fxrstor64)
+        311u16 => .Some(.Fxsave)
+        312u16 => .Some(.Fxsave64)
+        313u16 => .Some(.Fxtract)
+        314u16 => .Some(.Fyl2x)
+        315u16 => .Some(.Fyl2xp1)
+        316u16 => .Some(.Getsec)
+        317u16 => .Some(.Getsecq)
+        318u16 => .Some(.Gf2p8affineinvqb)
+        319u16 => .Some(.Gf2p8affineqb)
+        320u16 => .Some(.Gf2p8mulb)
+        321u16 => .Some(.Haddpd)
+        322u16 => .Some(.Haddps)
+        323u16 => .Some(.Hlt)
+        324u16 => .Some(.Hreset)
+        325u16 => .Some(.Hsubpd)
+        326u16 => .Some(.Hsubps)
+        327u16 => .Some(.Ibts)
+        328u16 => .Some(.Idiv)
+        329u16 => .Some(.Imul)
+        330u16 => .Some(.In)
+        331u16 => .Some(.Inc)
+        332u16 => .Some(.Incsspd)
+        333u16 => .Some(.Incsspq)
+        334u16 => .Some(.Insb)
+        335u16 => .Some(.Insd)
+        336u16 => .Some(.Insertps)
+        337u16 => .Some(.Insertq)
+        338u16 => .Some(.Insw)
+        339u16 => .Some(.Int)
+        340u16 => .Some(.Int1)
+        341u16 => .Some(.Int3)
+        342u16 => .Some(.Into)
+        343u16 => .Some(.Invd)
+        344u16 => .Some(.Invept)
+        345u16 => .Some(.Invlpg)
+        346u16 => .Some(.Invlpga)
+        347u16 => .Some(.Invlpgb)
+        348u16 => .Some(.Invpcid)
+        349u16 => .Some(.Invvpid)
+        350u16 => .Some(.Iret)
+        351u16 => .Some(.Iretd)
+        352u16 => .Some(.Iretq)
+        353u16 => .Some(.Ja)
+        354u16 => .Some(.Jae)
+        355u16 => .Some(.Jb)
+        356u16 => .Some(.Jbe)
+        357u16 => .Some(.Jcxz)
+        358u16 => .Some(.Je)
+        359u16 => .Some(.Jecxz)
+        360u16 => .Some(.Jg)
+        361u16 => .Some(.Jge)
+        362u16 => .Some(.Jknzd)
+        363u16 => .Some(.Jkzd)
+        364u16 => .Some(.Jl)
+        365u16 => .Some(.Jle)
+        366u16 => .Some(.Jmp)
+        367u16 => .Some(.Jmpe)
+        368u16 => .Some(.Jne)
+        369u16 => .Some(.Jno)
+        370u16 => .Some(.Jnp)
+        371u16 => .Some(.Jns)
+        372u16 => .Some(.Jo)
+        373u16 => .Some(.Jp)
+        374u16 => .Some(.Jrcxz)
+        375u16 => .Some(.Js)
+        376u16 => .Some(.Kaddb)
+        377u16 => .Some(.Kaddd)
+        378u16 => .Some(.Kaddq)
+        379u16 => .Some(.Kaddw)
+        380u16 => .Some(.Kand)
+        381u16 => .Some(.Kandb)
+        382u16 => .Some(.Kandd)
+        383u16 => .Some(.Kandn)
+        384u16 => .Some(.Kandnb)
+        385u16 => .Some(.Kandnd)
+        386u16 => .Some(.Kandnq)
+        387u16 => .Some(.Kandnr)
+        388u16 => .Some(.Kandnw)
+        389u16 => .Some(.Kandq)
+        390u16 => .Some(.Kandw)
+        391u16 => .Some(.Kconcath)
+        392u16 => .Some(.Kconcatl)
+        393u16 => .Some(.Kextract)
+        394u16 => .Some(.Kmerge2l1h)
+        395u16 => .Some(.Kmerge2l1l)
+        396u16 => .Some(.Kmov)
+        397u16 => .Some(.Kmovb)
+        398u16 => .Some(.Kmovd)
+        399u16 => .Some(.Kmovq)
+        400u16 => .Some(.Kmovw)
+        401u16 => .Some(.Knot)
+        402u16 => .Some(.Knotb)
+        403u16 => .Some(.Knotd)
+        404u16 => .Some(.Knotq)
+        405u16 => .Some(.Knotw)
+        406u16 => .Some(.Kor)
+        407u16 => .Some(.Korb)
+        408u16 => .Some(.Kord)
+        409u16 => .Some(.Korq)
+        410u16 => .Some(.Kortest)
+        411u16 => .Some(.Kortestb)
+        412u16 => .Some(.Kortestd)
+        413u16 => .Some(.Kortestq)
+        414u16 => .Some(.Kortestw)
+        415u16 => .Some(.Korw)
+        416u16 => .Some(.Kshiftlb)
+        417u16 => .Some(.Kshiftld)
+        418u16 => .Some(.Kshiftlq)
+        419u16 => .Some(.Kshiftlw)
+        420u16 => .Some(.Kshiftrb)
+        421u16 => .Some(.Kshiftrd)
+        422u16 => .Some(.Kshiftrq)
+        423u16 => .Some(.Kshiftrw)
+        424u16 => .Some(.Ktestb)
+        425u16 => .Some(.Ktestd)
+        426u16 => .Some(.Ktestq)
+        427u16 => .Some(.Ktestw)
+        428u16 => .Some(.Kunpckbw)
+        429u16 => .Some(.Kunpckdq)
+        430u16 => .Some(.Kunpckwd)
+        431u16 => .Some(.Kxnor)
+        432u16 => .Some(.Kxnorb)
+        433u16 => .Some(.Kxnord)
+        434u16 => .Some(.Kxnorq)
+        435u16 => .Some(.Kxnorw)
+        436u16 => .Some(.Kxor)
+        437u16 => .Some(.Kxorb)
+        438u16 => .Some(.Kxord)
+        439u16 => .Some(.Kxorq)
+        440u16 => .Some(.Kxorw)
+        441u16 => .Some(.Lahf)
+        442u16 => .Some(.Lar)
+        443u16 => .Some(.Lddqu)
+        444u16 => .Some(.Ldmxcsr)
+        445u16 => .Some(.Lds)
+        446u16 => .Some(.Ldtilecfg)
+        447u16 => .Some(.Lea)
+        448u16 => .Some(.Leave)
+        449u16 => .Some(.Les)
+        450u16 => .Some(.Lfence)
+        451u16 => .Some(.Lfs)
+        452u16 => .Some(.Lgdt)
+        453u16 => .Some(.Lgs)
+        454u16 => .Some(.Lidt)
+        455u16 => .Some(.Lkgs)
+        456u16 => .Some(.Lldt)
+        457u16 => .Some(.Llwpcb)
+        458u16 => .Some(.Lmsw)
+        459u16 => .Some(.Loadall)
+        460u16 => .Some(.Loadiwkey)
+        461u16 => .Some(.Lodsb)
+        462u16 => .Some(.Lodsd)
+        463u16 => .Some(.Lodsq)
+        464u16 => .Some(.Lodsw)
+        465u16 => .Some(.Loop)
+        466u16 => .Some(.Loope)
+        467u16 => .Some(.Loopne)
+        468u16 => .Some(.Lsl)
+        469u16 => .Some(.Lss)
+        470u16 => .Some(.Ltr)
+        471u16 => .Some(.Lwpins)
+        472u16 => .Some(.Lwpval)
+        473u16 => .Some(.Lzcnt)
+        474u16 => .Some(.Maskmovdqu)
+        475u16 => .Some(.Maskmovq)
+        476u16 => .Some(.Maxpd)
+        477u16 => .Some(.Maxps)
+        478u16 => .Some(.Maxsd)
+        479u16 => .Some(.Maxss)
+        480u16 => .Some(.Mcommit)
+        481u16 => .Some(.Mfence)
+        482u16 => .Some(.Minpd)
+        483u16 => .Some(.Minps)
+        484u16 => .Some(.Minsd)
+        485u16 => .Some(.Minss)
+        486u16 => .Some(.Monitor)
+        487u16 => .Some(.Monitorx)
+        488u16 => .Some(.Montmul)
+        489u16 => .Some(.Mov)
+        490u16 => .Some(.Movapd)
+        491u16 => .Some(.Movaps)
+        492u16 => .Some(.Movbe)
+        493u16 => .Some(.Movd)
+        494u16 => .Some(.Movddup)
+        495u16 => .Some(.Movdir64b)
+        496u16 => .Some(.Movdiri)
+        497u16 => .Some(.Movdq2q)
+        498u16 => .Some(.Movdqa)
+        499u16 => .Some(.Movdqu)
+        500u16 => .Some(.Movhlps)
+        501u16 => .Some(.Movhpd)
+        502u16 => .Some(.Movhps)
+        503u16 => .Some(.Movlhps)
+        504u16 => .Some(.Movlpd)
+        505u16 => .Some(.Movlps)
+        506u16 => .Some(.Movmskpd)
+        507u16 => .Some(.Movmskps)
+        508u16 => .Some(.Movntdq)
+        509u16 => .Some(.Movntdqa)
+        510u16 => .Some(.Movnti)
+        511u16 => .Some(.Movntpd)
+        512u16 => .Some(.Movntps)
+        513u16 => .Some(.Movntq)
+        514u16 => .Some(.Movntsd)
+        515u16 => .Some(.Movntss)
+        516u16 => .Some(.Movq)
+        517u16 => .Some(.Movq2dq)
+        518u16 => .Some(.Movsb)
+        519u16 => .Some(.Movsd)
+        520u16 => .Some(.Movshdup)
+        521u16 => .Some(.Movsldup)
+        522u16 => .Some(.Movsq)
+        523u16 => .Some(.Movss)
+        524u16 => .Some(.Movsw)
+        525u16 => .Some(.Movsx)
+        526u16 => .Some(.Movsxd)
+        527u16 => .Some(.Movupd)
+        528u16 => .Some(.Movups)
+        529u16 => .Some(.Movzx)
+        530u16 => .Some(.Mpsadbw)
+        531u16 => .Some(.Mul)
+        532u16 => .Some(.Mulpd)
+        533u16 => .Some(.Mulps)
+        534u16 => .Some(.Mulsd)
+        535u16 => .Some(.Mulss)
+        536u16 => .Some(.Mulx)
+        537u16 => .Some(.Mwait)
+        538u16 => .Some(.Mwaitx)
+        539u16 => .Some(.Neg)
+        540u16 => .Some(.Nop)
+        541u16 => .Some(.Not)
+        542u16 => .Some(.Or)
+        543u16 => .Some(.Orpd)
+        544u16 => .Some(.Orps)
+        545u16 => .Some(.Out)
+        546u16 => .Some(.Outsb)
+        547u16 => .Some(.Outsd)
+        548u16 => .Some(.Outsw)
+        549u16 => .Some(.Pabsb)
+        550u16 => .Some(.Pabsd)
+        551u16 => .Some(.Pabsw)
+        552u16 => .Some(.Packssdw)
+        553u16 => .Some(.Packsswb)
+        554u16 => .Some(.Packusdw)
+        555u16 => .Some(.Packuswb)
+        556u16 => .Some(.Paddb)
+        557u16 => .Some(.Paddd)
+        558u16 => .Some(.Paddq)
+        559u16 => .Some(.Paddsb)
+        560u16 => .Some(.Paddsiw)
+        561u16 => .Some(.Paddsw)
+        562u16 => .Some(.Paddusb)
+        563u16 => .Some(.Paddusw)
+        564u16 => .Some(.Paddw)
+        565u16 => .Some(.Palignr)
+        566u16 => .Some(.Pand)
+        567u16 => .Some(.Pandn)
+        568u16 => .Some(.Pause)
+        569u16 => .Some(.Paveb)
+        570u16 => .Some(.Pavgb)
+        571u16 => .Some(.Pavgusb)
+        572u16 => .Some(.Pavgw)
+        573u16 => .Some(.Pblendvb)
+        574u16 => .Some(.Pblendw)
+        575u16 => .Some(.Pbndkb)
+        576u16 => .Some(.Pclmulqdq)
+        577u16 => .Some(.Pcmpeqb)
+        578u16 => .Some(.Pcmpeqd)
+        579u16 => .Some(.Pcmpeqq)
+        580u16 => .Some(.Pcmpeqw)
+        581u16 => .Some(.Pcmpestri)
+        582u16 => .Some(.Pcmpestri64)
+        583u16 => .Some(.Pcmpestrm)
+        584u16 => .Some(.Pcmpestrm64)
+        585u16 => .Some(.Pcmpgtb)
+        586u16 => .Some(.Pcmpgtd)
+        587u16 => .Some(.Pcmpgtq)
+        588u16 => .Some(.Pcmpgtw)
+        589u16 => .Some(.Pcmpistri)
+        590u16 => .Some(.Pcmpistrm)
+        591u16 => .Some(.Pcommit)
+        592u16 => .Some(.Pconfig)
+        593u16 => .Some(.Pdep)
+        594u16 => .Some(.Pdistib)
+        595u16 => .Some(.Pext)
+        596u16 => .Some(.Pextrb)
+        597u16 => .Some(.Pextrd)
+        598u16 => .Some(.Pextrq)
+        599u16 => .Some(.Pextrw)
+        600u16 => .Some(.Pf2id)
+        601u16 => .Some(.Pf2iw)
+        602u16 => .Some(.Pfacc)
+        603u16 => .Some(.Pfadd)
+        604u16 => .Some(.Pfcmpeq)
+        605u16 => .Some(.Pfcmpge)
+        606u16 => .Some(.Pfcmpgt)
+        607u16 => .Some(.Pfmax)
+        608u16 => .Some(.Pfmin)
+        609u16 => .Some(.Pfmul)
+        610u16 => .Some(.Pfnacc)
+        611u16 => .Some(.Pfpnacc)
+        612u16 => .Some(.Pfrcp)
+        613u16 => .Some(.Pfrcpit1)
+        614u16 => .Some(.Pfrcpit2)
+        615u16 => .Some(.Pfrcpv)
+        616u16 => .Some(.Pfrsqit1)
+        617u16 => .Some(.Pfrsqrt)
+        618u16 => .Some(.Pfrsqrtv)
+        619u16 => .Some(.Pfsub)
+        620u16 => .Some(.Pfsubr)
+        621u16 => .Some(.Phaddd)
+        622u16 => .Some(.Phaddsw)
+        623u16 => .Some(.Phaddw)
+        624u16 => .Some(.Phminposuw)
+        625u16 => .Some(.Phsubd)
+        626u16 => .Some(.Phsubsw)
+        627u16 => .Some(.Phsubw)
+        628u16 => .Some(.Pi2fd)
+        629u16 => .Some(.Pi2fw)
+        630u16 => .Some(.Pinsrb)
+        631u16 => .Some(.Pinsrd)
+        632u16 => .Some(.Pinsrq)
+        633u16 => .Some(.Pinsrw)
+        634u16 => .Some(.Pmachriw)
+        635u16 => .Some(.Pmaddubsw)
+        636u16 => .Some(.Pmaddwd)
+        637u16 => .Some(.Pmagw)
+        638u16 => .Some(.Pmaxsb)
+        639u16 => .Some(.Pmaxsd)
+        640u16 => .Some(.Pmaxsw)
+        641u16 => .Some(.Pmaxub)
+        642u16 => .Some(.Pmaxud)
+        643u16 => .Some(.Pmaxuw)
+        644u16 => .Some(.Pminsb)
+        645u16 => .Some(.Pminsd)
+        646u16 => .Some(.Pminsw)
+        647u16 => .Some(.Pminub)
+        648u16 => .Some(.Pminud)
+        649u16 => .Some(.Pminuw)
+        650u16 => .Some(.Pmovmskb)
+        651u16 => .Some(.Pmovsxbd)
+        652u16 => .Some(.Pmovsxbq)
+        653u16 => .Some(.Pmovsxbw)
+        654u16 => .Some(.Pmovsxdq)
+        655u16 => .Some(.Pmovsxwd)
+        656u16 => .Some(.Pmovsxwq)
+        657u16 => .Some(.Pmovzxbd)
+        658u16 => .Some(.Pmovzxbq)
+        659u16 => .Some(.Pmovzxbw)
+        660u16 => .Some(.Pmovzxdq)
+        661u16 => .Some(.Pmovzxwd)
+        662u16 => .Some(.Pmovzxwq)
+        663u16 => .Some(.Pmuldq)
+        664u16 => .Some(.Pmulhriw)
+        665u16 => .Some(.Pmulhrsw)
+        666u16 => .Some(.Pmulhrw)
+        667u16 => .Some(.Pmulhuw)
+        668u16 => .Some(.Pmulhw)
+        669u16 => .Some(.Pmulld)
+        670u16 => .Some(.Pmullw)
+        671u16 => .Some(.Pmuludq)
+        672u16 => .Some(.Pmvgezb)
+        673u16 => .Some(.Pmvlzb)
+        674u16 => .Some(.Pmvnzb)
+        675u16 => .Some(.Pmvzb)
+        676u16 => .Some(.Pop)
+        677u16 => .Some(.Popa)
+        678u16 => .Some(.Popad)
+        679u16 => .Some(.Popcnt)
+        680u16 => .Some(.Popf)
+        681u16 => .Some(.Popfd)
+        682u16 => .Some(.Popfq)
+        683u16 => .Some(.Por)
+        684u16 => .Some(.Prefetch)
+        685u16 => .Some(.Prefetchit0)
+        686u16 => .Some(.Prefetchit1)
+        687u16 => .Some(.Prefetchnta)
+        688u16 => .Some(.Prefetcht0)
+        689u16 => .Some(.Prefetcht1)
+        690u16 => .Some(.Prefetcht2)
+        691u16 => .Some(.Prefetchw)
+        692u16 => .Some(.Prefetchwt1)
+        693u16 => .Some(.Psadbw)
+        694u16 => .Some(.Pshufb)
+        695u16 => .Some(.Pshufd)
+        696u16 => .Some(.Pshufhw)
+        697u16 => .Some(.Pshuflw)
+        698u16 => .Some(.Pshufw)
+        699u16 => .Some(.Psignb)
+        700u16 => .Some(.Psignd)
+        701u16 => .Some(.Psignw)
+        702u16 => .Some(.Pslld)
+        703u16 => .Some(.Pslldq)
+        704u16 => .Some(.Psllq)
+        705u16 => .Some(.Psllw)
+        706u16 => .Some(.Psmash)
+        707u16 => .Some(.Psrad)
+        708u16 => .Some(.Psraw)
+        709u16 => .Some(.Psrld)
+        710u16 => .Some(.Psrldq)
+        711u16 => .Some(.Psrlq)
+        712u16 => .Some(.Psrlw)
+        713u16 => .Some(.Psubb)
+        714u16 => .Some(.Psubd)
+        715u16 => .Some(.Psubq)
+        716u16 => .Some(.Psubsb)
+        717u16 => .Some(.Psubsiw)
+        718u16 => .Some(.Psubsw)
+        719u16 => .Some(.Psubusb)
+        720u16 => .Some(.Psubusw)
+        721u16 => .Some(.Psubw)
+        722u16 => .Some(.Pswapd)
+        723u16 => .Some(.Ptest)
+        724u16 => .Some(.Ptwrite)
+        725u16 => .Some(.Punpckhbw)
+        726u16 => .Some(.Punpckhdq)
+        727u16 => .Some(.Punpckhqdq)
+        728u16 => .Some(.Punpckhwd)
+        729u16 => .Some(.Punpcklbw)
+        730u16 => .Some(.Punpckldq)
+        731u16 => .Some(.Punpcklqdq)
+        732u16 => .Some(.Punpcklwd)
+        733u16 => .Some(.Push)
+        734u16 => .Some(.Pusha)
+        735u16 => .Some(.Pushad)
+        736u16 => .Some(.Pushf)
+        737u16 => .Some(.Pushfd)
+        738u16 => .Some(.Pushfq)
+        739u16 => .Some(.Pvalidate)
+        740u16 => .Some(.Pxor)
+        741u16 => .Some(.Rcl)
+        742u16 => .Some(.Rcpps)
+        743u16 => .Some(.Rcpss)
+        744u16 => .Some(.Rcr)
+        745u16 => .Some(.Rdfsbase)
+        746u16 => .Some(.Rdgsbase)
+        747u16 => .Some(.Rdm)
+        748u16 => .Some(.Rdmsr)
+        749u16 => .Some(.Rdmsrlist)
+        750u16 => .Some(.Rdpid)
+        751u16 => .Some(.Rdpkru)
+        752u16 => .Some(.Rdpmc)
+        753u16 => .Some(.Rdpru)
+        754u16 => .Some(.Rdrand)
+        755u16 => .Some(.Rdseed)
+        756u16 => .Some(.Rdshr)
+        757u16 => .Some(.Rdsspd)
+        758u16 => .Some(.Rdsspq)
+        759u16 => .Some(.Rdtsc)
+        760u16 => .Some(.Rdtscp)
+        761u16 => .Some(.Rdudbg)
+        762u16 => .Some(.Reservednop)
+        763u16 => .Some(.Ret)
+        764u16 => .Some(.Retf)
+        765u16 => .Some(.Rmpadjust)
+        766u16 => .Some(.Rmpquery)
+        767u16 => .Some(.Rmpupdate)
+        768u16 => .Some(.Rol)
+        769u16 => .Some(.Ror)
+        770u16 => .Some(.Rorx)
+        771u16 => .Some(.Roundpd)
+        772u16 => .Some(.Roundps)
+        773u16 => .Some(.Roundsd)
+        774u16 => .Some(.Roundss)
+        775u16 => .Some(.Rsdc)
+        776u16 => .Some(.Rsldt)
+        777u16 => .Some(.Rsm)
+        778u16 => .Some(.Rsqrtps)
+        779u16 => .Some(.Rsqrtss)
+        780u16 => .Some(.Rstorssp)
+        781u16 => .Some(.Rsts)
+        782u16 => .Some(.Sahf)
+        783u16 => .Some(.Sal)
+        784u16 => .Some(.Salc)
+        785u16 => .Some(.Sar)
+        786u16 => .Some(.Sarx)
+        787u16 => .Some(.Saveprevssp)
+        788u16 => .Some(.Sbb)
+        789u16 => .Some(.Scasb)
+        790u16 => .Some(.Scasd)
+        791u16 => .Some(.Scasq)
+        792u16 => .Some(.Scasw)
+        793u16 => .Some(.Seamcall)
+        794u16 => .Some(.Seamops)
+        795u16 => .Some(.Seamret)
+        796u16 => .Some(.Senduipi)
+        797u16 => .Some(.Serialize)
+        798u16 => .Some(.Seta)
+        799u16 => .Some(.Setae)
+        800u16 => .Some(.Setb)
+        801u16 => .Some(.Setbe)
+        802u16 => .Some(.Sete)
+        803u16 => .Some(.Setg)
+        804u16 => .Some(.Setge)
+        805u16 => .Some(.Setl)
+        806u16 => .Some(.Setle)
+        807u16 => .Some(.Setne)
+        808u16 => .Some(.Setno)
+        809u16 => .Some(.Setnp)
+        810u16 => .Some(.Setns)
+        811u16 => .Some(.Seto)
+        812u16 => .Some(.Setp)
+        813u16 => .Some(.Sets)
+        814u16 => .Some(.Setssbsy)
+        815u16 => .Some(.Sfence)
+        816u16 => .Some(.Sgdt)
+        817u16 => .Some(.Sha1msg1)
+        818u16 => .Some(.Sha1msg2)
+        819u16 => .Some(.Sha1nexte)
+        820u16 => .Some(.Sha1rnds4)
+        821u16 => .Some(.Sha256msg1)
+        822u16 => .Some(.Sha256msg2)
+        823u16 => .Some(.Sha256rnds2)
+        824u16 => .Some(.Shl)
+        825u16 => .Some(.Shld)
+        826u16 => .Some(.Shlx)
+        827u16 => .Some(.Shr)
+        828u16 => .Some(.Shrd)
+        829u16 => .Some(.Shrx)
+        830u16 => .Some(.Shufpd)
+        831u16 => .Some(.Shufps)
+        832u16 => .Some(.Sidt)
+        833u16 => .Some(.Skinit)
+        834u16 => .Some(.Sldt)
+        835u16 => .Some(.Slwpcb)
+        836u16 => .Some(.Smint)
+        837u16 => .Some(.Smsw)
+        838u16 => .Some(.Spflt)
+        839u16 => .Some(.Sqrtpd)
+        840u16 => .Some(.Sqrtps)
+        841u16 => .Some(.Sqrtsd)
+        842u16 => .Some(.Sqrtss)
+        843u16 => .Some(.Stac)
+        844u16 => .Some(.Stc)
+        845u16 => .Some(.Std)
+        846u16 => .Some(.Stgi)
+        847u16 => .Some(.Sti)
+        848u16 => .Some(.Stmxcsr)
+        849u16 => .Some(.Storeall)
+        850u16 => .Some(.Stosb)
+        851u16 => .Some(.Stosd)
+        852u16 => .Some(.Stosq)
+        853u16 => .Some(.Stosw)
+        854u16 => .Some(.Str)
+        855u16 => .Some(.Sttilecfg)
+        856u16 => .Some(.Stui)
+        857u16 => .Some(.Sub)
+        858u16 => .Some(.Subpd)
+        859u16 => .Some(.Subps)
+        860u16 => .Some(.Subsd)
+        861u16 => .Some(.Subss)
+        862u16 => .Some(.Svdc)
+        863u16 => .Some(.Svldt)
+        864u16 => .Some(.Svts)
+        865u16 => .Some(.Swapgs)
+        866u16 => .Some(.Syscall)
+        867u16 => .Some(.Sysenter)
+        868u16 => .Some(.Sysexit)
+        869u16 => .Some(.Sysexitq)
+        870u16 => .Some(.Sysret)
+        871u16 => .Some(.Sysretq)
+        872u16 => .Some(.T1mskc)
+        873u16 => .Some(.Tcmmimfp16ps)
+        874u16 => .Some(.Tcmmrlfp16ps)
+        875u16 => .Some(.Tdcall)
+        876u16 => .Some(.Tdpbf16ps)
+        877u16 => .Some(.Tdpbssd)
+        878u16 => .Some(.Tdpbsud)
+        879u16 => .Some(.Tdpbusd)
+        880u16 => .Some(.Tdpbuud)
+        881u16 => .Some(.Tdpfp16ps)
+        882u16 => .Some(.Test)
+        883u16 => .Some(.Testui)
+        884u16 => .Some(.Tileloadd)
+        885u16 => .Some(.Tileloaddt1)
+        886u16 => .Some(.Tilerelease)
+        887u16 => .Some(.Tilestored)
+        888u16 => .Some(.Tilezero)
+        889u16 => .Some(.Tlbsync)
+        890u16 => .Some(.Tpause)
+        891u16 => .Some(.Tzcnt)
+        892u16 => .Some(.Tzcnti)
+        893u16 => .Some(.Tzmsk)
+        894u16 => .Some(.Ucomisd)
+        895u16 => .Some(.Ucomiss)
+        896u16 => .Some(.Ud0)
+        897u16 => .Some(.Ud1)
+        898u16 => .Some(.Ud2)
+        899u16 => .Some(.Uiret)
+        900u16 => .Some(.Umonitor)
+        901u16 => .Some(.Umov)
+        902u16 => .Some(.Umwait)
+        903u16 => .Some(.Undoc)
+        904u16 => .Some(.Unpckhpd)
+        905u16 => .Some(.Unpckhps)
+        906u16 => .Some(.Unpcklpd)
+        907u16 => .Some(.Unpcklps)
+        908u16 => .Some(.V4fmaddps)
+        909u16 => .Some(.V4fmaddss)
+        910u16 => .Some(.V4fnmaddps)
+        911u16 => .Some(.V4fnmaddss)
+        912u16 => .Some(.Vaddnpd)
+        913u16 => .Some(.Vaddnps)
+        914u16 => .Some(.Vaddpd)
+        915u16 => .Some(.Vaddph)
+        916u16 => .Some(.Vaddps)
+        917u16 => .Some(.Vaddsd)
+        918u16 => .Some(.Vaddsetsps)
+        919u16 => .Some(.Vaddsh)
+        920u16 => .Some(.Vaddss)
+        921u16 => .Some(.Vaddsubpd)
+        922u16 => .Some(.Vaddsubps)
+        923u16 => .Some(.Vaesdec)
+        924u16 => .Some(.Vaesdeclast)
+        925u16 => .Some(.Vaesenc)
+        926u16 => .Some(.Vaesenclast)
+        927u16 => .Some(.Vaesimc)
+        928u16 => .Some(.Vaeskeygenassist)
+        929u16 => .Some(.Valignd)
+        930u16 => .Some(.Valignq)
+        931u16 => .Some(.Vandnpd)
+        932u16 => .Some(.Vandnps)
+        933u16 => .Some(.Vandpd)
+        934u16 => .Some(.Vandps)
+        935u16 => .Some(.Vbcstnebf162ps)
+        936u16 => .Some(.Vbcstnesh2ps)
+        937u16 => .Some(.Vblendmpd)
+        938u16 => .Some(.Vblendmps)
+        939u16 => .Some(.Vblendpd)
+        940u16 => .Some(.Vblendps)
+        941u16 => .Some(.Vblendvpd)
+        942u16 => .Some(.Vblendvps)
+        943u16 => .Some(.Vbroadcastf128)
+        944u16 => .Some(.Vbroadcastf32x2)
+        945u16 => .Some(.Vbroadcastf32x4)
+        946u16 => .Some(.Vbroadcastf32x8)
+        947u16 => .Some(.Vbroadcastf64x2)
+        948u16 => .Some(.Vbroadcastf64x4)
+        949u16 => .Some(.Vbroadcasti128)
+        950u16 => .Some(.Vbroadcasti32x2)
+        951u16 => .Some(.Vbroadcasti32x4)
+        952u16 => .Some(.Vbroadcasti32x8)
+        953u16 => .Some(.Vbroadcasti64x2)
+        954u16 => .Some(.Vbroadcasti64x4)
+        955u16 => .Some(.Vbroadcastsd)
+        956u16 => .Some(.Vbroadcastss)
+        957u16 => .Some(.Vcmppd)
+        958u16 => .Some(.Vcmpph)
+        959u16 => .Some(.Vcmpps)
+        960u16 => .Some(.Vcmpsd)
+        961u16 => .Some(.Vcmpsh)
+        962u16 => .Some(.Vcmpss)
+        963u16 => .Some(.Vcomisd)
+        964u16 => .Some(.Vcomish)
+        965u16 => .Some(.Vcomiss)
+        966u16 => .Some(.Vcompresspd)
+        967u16 => .Some(.Vcompressps)
+        968u16 => .Some(.Vcvtdq2pd)
+        969u16 => .Some(.Vcvtdq2ph)
+        970u16 => .Some(.Vcvtdq2ps)
+        971u16 => .Some(.Vcvtfxpntdq2ps)
+        972u16 => .Some(.Vcvtfxpntpd2dq)
+        973u16 => .Some(.Vcvtfxpntpd2udq)
+        974u16 => .Some(.Vcvtfxpntps2dq)
+        975u16 => .Some(.Vcvtfxpntps2udq)
+        976u16 => .Some(.Vcvtfxpntudq2ps)
+        977u16 => .Some(.Vcvtne2ps2bf16)
+        978u16 => .Some(.Vcvtneebf162ps)
+        979u16 => .Some(.Vcvtneeph2ps)
+        980u16 => .Some(.Vcvtneobf162ps)
+        981u16 => .Some(.Vcvtneoph2ps)
+        982u16 => .Some(.Vcvtneps2bf16)
+        983u16 => .Some(.Vcvtpd2dq)
+        984u16 => .Some(.Vcvtpd2ph)
+        985u16 => .Some(.Vcvtpd2ps)
+        986u16 => .Some(.Vcvtpd2qq)
+        987u16 => .Some(.Vcvtpd2udq)
+        988u16 => .Some(.Vcvtpd2uqq)
+        989u16 => .Some(.Vcvtph2dq)
+        990u16 => .Some(.Vcvtph2pd)
+        991u16 => .Some(.Vcvtph2ps)
+        992u16 => .Some(.Vcvtph2psx)
+        993u16 => .Some(.Vcvtph2qq)
+        994u16 => .Some(.Vcvtph2udq)
+        995u16 => .Some(.Vcvtph2uqq)
+        996u16 => .Some(.Vcvtph2uw)
+        997u16 => .Some(.Vcvtph2w)
+        998u16 => .Some(.Vcvtps2dq)
+        999u16 => .Some(.Vcvtps2pd)
+        1000u16 => .Some(.Vcvtps2ph)
+        1001u16 => .Some(.Vcvtps2phx)
+        1002u16 => .Some(.Vcvtps2qq)
+        1003u16 => .Some(.Vcvtps2udq)
+        1004u16 => .Some(.Vcvtps2uqq)
+        1005u16 => .Some(.Vcvtqq2pd)
+        1006u16 => .Some(.Vcvtqq2ph)
+        1007u16 => .Some(.Vcvtqq2ps)
+        1008u16 => .Some(.Vcvtsd2sh)
+        1009u16 => .Some(.Vcvtsd2si)
+        1010u16 => .Some(.Vcvtsd2ss)
+        1011u16 => .Some(.Vcvtsd2usi)
+        1012u16 => .Some(.Vcvtsh2sd)
+        1013u16 => .Some(.Vcvtsh2si)
+        1014u16 => .Some(.Vcvtsh2ss)
+        1015u16 => .Some(.Vcvtsh2usi)
+        1016u16 => .Some(.Vcvtsi2sd)
+        1017u16 => .Some(.Vcvtsi2sh)
+        1018u16 => .Some(.Vcvtsi2ss)
+        1019u16 => .Some(.Vcvtss2sd)
+        1020u16 => .Some(.Vcvtss2sh)
+        1021u16 => .Some(.Vcvtss2si)
+        1022u16 => .Some(.Vcvtss2usi)
+        1023u16 => .Some(.Vcvttpd2dq)
+        1024u16 => .Some(.Vcvttpd2qq)
+        1025u16 => .Some(.Vcvttpd2udq)
+        1026u16 => .Some(.Vcvttpd2uqq)
+        1027u16 => .Some(.Vcvttph2dq)
+        1028u16 => .Some(.Vcvttph2qq)
+        1029u16 => .Some(.Vcvttph2udq)
+        1030u16 => .Some(.Vcvttph2uqq)
+        1031u16 => .Some(.Vcvttph2uw)
+        1032u16 => .Some(.Vcvttph2w)
+        1033u16 => .Some(.Vcvttps2dq)
+        1034u16 => .Some(.Vcvttps2qq)
+        1035u16 => .Some(.Vcvttps2udq)
+        1036u16 => .Some(.Vcvttps2uqq)
+        1037u16 => .Some(.Vcvttsd2si)
+        1038u16 => .Some(.Vcvttsd2usi)
+        1039u16 => .Some(.Vcvttsh2si)
+        1040u16 => .Some(.Vcvttsh2usi)
+        1041u16 => .Some(.Vcvttss2si)
+        1042u16 => .Some(.Vcvttss2usi)
+        1043u16 => .Some(.Vcvtudq2pd)
+        1044u16 => .Some(.Vcvtudq2ph)
+        1045u16 => .Some(.Vcvtudq2ps)
+        1046u16 => .Some(.Vcvtuqq2pd)
+        1047u16 => .Some(.Vcvtuqq2ph)
+        1048u16 => .Some(.Vcvtuqq2ps)
+        1049u16 => .Some(.Vcvtusi2sd)
+        1050u16 => .Some(.Vcvtusi2sh)
+        1051u16 => .Some(.Vcvtusi2ss)
+        1052u16 => .Some(.Vcvtuw2ph)
+        1053u16 => .Some(.Vcvtw2ph)
+        1054u16 => .Some(.Vdbpsadbw)
+        1055u16 => .Some(.Vdivpd)
+        1056u16 => .Some(.Vdivph)
+        1057u16 => .Some(.Vdivps)
+        1058u16 => .Some(.Vdivsd)
+        1059u16 => .Some(.Vdivsh)
+        1060u16 => .Some(.Vdivss)
+        1061u16 => .Some(.Vdpbf16ps)
+        1062u16 => .Some(.Vdppd)
+        1063u16 => .Some(.Vdpps)
+        1064u16 => .Some(.Verr)
+        1065u16 => .Some(.Verw)
+        1066u16 => .Some(.Vexp223ps)
+        1067u16 => .Some(.Vexp2pd)
+        1068u16 => .Some(.Vexp2ps)
+        1069u16 => .Some(.Vexpandpd)
+        1070u16 => .Some(.Vexpandps)
+        1071u16 => .Some(.Vextractf128)
+        1072u16 => .Some(.Vextractf32x4)
+        1073u16 => .Some(.Vextractf32x8)
+        1074u16 => .Some(.Vextractf64x2)
+        1075u16 => .Some(.Vextractf64x4)
+        1076u16 => .Some(.Vextracti128)
+        1077u16 => .Some(.Vextracti32x4)
+        1078u16 => .Some(.Vextracti32x8)
+        1079u16 => .Some(.Vextracti64x2)
+        1080u16 => .Some(.Vextracti64x4)
+        1081u16 => .Some(.Vextractps)
+        1082u16 => .Some(.Vfcmaddcph)
+        1083u16 => .Some(.Vfcmaddcsh)
+        1084u16 => .Some(.Vfcmulcph)
+        1085u16 => .Some(.Vfcmulcsh)
+        1086u16 => .Some(.Vfixupimmpd)
+        1087u16 => .Some(.Vfixupimmps)
+        1088u16 => .Some(.Vfixupimmsd)
+        1089u16 => .Some(.Vfixupimmss)
+        1090u16 => .Some(.Vfixupnanpd)
+        1091u16 => .Some(.Vfixupnanps)
+        1092u16 => .Some(.Vfmadd132pd)
+        1093u16 => .Some(.Vfmadd132ph)
+        1094u16 => .Some(.Vfmadd132ps)
+        1095u16 => .Some(.Vfmadd132sd)
+        1096u16 => .Some(.Vfmadd132sh)
+        1097u16 => .Some(.Vfmadd132ss)
+        1098u16 => .Some(.Vfmadd213pd)
+        1099u16 => .Some(.Vfmadd213ph)
+        1100u16 => .Some(.Vfmadd213ps)
+        1101u16 => .Some(.Vfmadd213sd)
+        1102u16 => .Some(.Vfmadd213sh)
+        1103u16 => .Some(.Vfmadd213ss)
+        1104u16 => .Some(.Vfmadd231pd)
+        1105u16 => .Some(.Vfmadd231ph)
+        1106u16 => .Some(.Vfmadd231ps)
+        1107u16 => .Some(.Vfmadd231sd)
+        1108u16 => .Some(.Vfmadd231sh)
+        1109u16 => .Some(.Vfmadd231ss)
+        1110u16 => .Some(.Vfmadd233ps)
+        1111u16 => .Some(.Vfmaddcph)
+        1112u16 => .Some(.Vfmaddcsh)
+        1113u16 => .Some(.Vfmaddpd)
+        1114u16 => .Some(.Vfmaddps)
+        1115u16 => .Some(.Vfmaddsd)
+        1116u16 => .Some(.Vfmaddss)
+        1117u16 => .Some(.Vfmaddsub132pd)
+        1118u16 => .Some(.Vfmaddsub132ph)
+        1119u16 => .Some(.Vfmaddsub132ps)
+        1120u16 => .Some(.Vfmaddsub213pd)
+        1121u16 => .Some(.Vfmaddsub213ph)
+        1122u16 => .Some(.Vfmaddsub213ps)
+        1123u16 => .Some(.Vfmaddsub231pd)
+        1124u16 => .Some(.Vfmaddsub231ph)
+        1125u16 => .Some(.Vfmaddsub231ps)
+        1126u16 => .Some(.Vfmaddsubpd)
+        1127u16 => .Some(.Vfmaddsubps)
+        1128u16 => .Some(.Vfmsub132pd)
+        1129u16 => .Some(.Vfmsub132ph)
+        1130u16 => .Some(.Vfmsub132ps)
+        1131u16 => .Some(.Vfmsub132sd)
+        1132u16 => .Some(.Vfmsub132sh)
+        1133u16 => .Some(.Vfmsub132ss)
+        1134u16 => .Some(.Vfmsub213pd)
+        1135u16 => .Some(.Vfmsub213ph)
+        1136u16 => .Some(.Vfmsub213ps)
+        1137u16 => .Some(.Vfmsub213sd)
+        1138u16 => .Some(.Vfmsub213sh)
+        1139u16 => .Some(.Vfmsub213ss)
+        1140u16 => .Some(.Vfmsub231pd)
+        1141u16 => .Some(.Vfmsub231ph)
+        1142u16 => .Some(.Vfmsub231ps)
+        1143u16 => .Some(.Vfmsub231sd)
+        1144u16 => .Some(.Vfmsub231sh)
+        1145u16 => .Some(.Vfmsub231ss)
+        1146u16 => .Some(.Vfmsubadd132pd)
+        1147u16 => .Some(.Vfmsubadd132ph)
+        1148u16 => .Some(.Vfmsubadd132ps)
+        1149u16 => .Some(.Vfmsubadd213pd)
+        1150u16 => .Some(.Vfmsubadd213ph)
+        1151u16 => .Some(.Vfmsubadd213ps)
+        1152u16 => .Some(.Vfmsubadd231pd)
+        1153u16 => .Some(.Vfmsubadd231ph)
+        1154u16 => .Some(.Vfmsubadd231ps)
+        1155u16 => .Some(.Vfmsubaddpd)
+        1156u16 => .Some(.Vfmsubaddps)
+        1157u16 => .Some(.Vfmsubpd)
+        1158u16 => .Some(.Vfmsubps)
+        1159u16 => .Some(.Vfmsubsd)
+        1160u16 => .Some(.Vfmsubss)
+        1161u16 => .Some(.Vfmulcph)
+        1162u16 => .Some(.Vfmulcsh)
+        1163u16 => .Some(.Vfnmadd132pd)
+        1164u16 => .Some(.Vfnmadd132ph)
+        1165u16 => .Some(.Vfnmadd132ps)
+        1166u16 => .Some(.Vfnmadd132sd)
+        1167u16 => .Some(.Vfnmadd132sh)
+        1168u16 => .Some(.Vfnmadd132ss)
+        1169u16 => .Some(.Vfnmadd213pd)
+        1170u16 => .Some(.Vfnmadd213ph)
+        1171u16 => .Some(.Vfnmadd213ps)
+        1172u16 => .Some(.Vfnmadd213sd)
+        1173u16 => .Some(.Vfnmadd213sh)
+        1174u16 => .Some(.Vfnmadd213ss)
+        1175u16 => .Some(.Vfnmadd231pd)
+        1176u16 => .Some(.Vfnmadd231ph)
+        1177u16 => .Some(.Vfnmadd231ps)
+        1178u16 => .Some(.Vfnmadd231sd)
+        1179u16 => .Some(.Vfnmadd231sh)
+        1180u16 => .Some(.Vfnmadd231ss)
+        1181u16 => .Some(.Vfnmaddpd)
+        1182u16 => .Some(.Vfnmaddps)
+        1183u16 => .Some(.Vfnmaddsd)
+        1184u16 => .Some(.Vfnmaddss)
+        1185u16 => .Some(.Vfnmsub132pd)
+        1186u16 => .Some(.Vfnmsub132ph)
+        1187u16 => .Some(.Vfnmsub132ps)
+        1188u16 => .Some(.Vfnmsub132sd)
+        1189u16 => .Some(.Vfnmsub132sh)
+        1190u16 => .Some(.Vfnmsub132ss)
+        1191u16 => .Some(.Vfnmsub213pd)
+        1192u16 => .Some(.Vfnmsub213ph)
+        1193u16 => .Some(.Vfnmsub213ps)
+        1194u16 => .Some(.Vfnmsub213sd)
+        1195u16 => .Some(.Vfnmsub213sh)
+        1196u16 => .Some(.Vfnmsub213ss)
+        1197u16 => .Some(.Vfnmsub231pd)
+        1198u16 => .Some(.Vfnmsub231ph)
+        1199u16 => .Some(.Vfnmsub231ps)
+        1200u16 => .Some(.Vfnmsub231sd)
+        1201u16 => .Some(.Vfnmsub231sh)
+        1202u16 => .Some(.Vfnmsub231ss)
+        1203u16 => .Some(.Vfnmsubpd)
+        1204u16 => .Some(.Vfnmsubps)
+        1205u16 => .Some(.Vfnmsubsd)
+        1206u16 => .Some(.Vfnmsubss)
+        1207u16 => .Some(.Vfpclasspd)
+        1208u16 => .Some(.Vfpclassph)
+        1209u16 => .Some(.Vfpclassps)
+        1210u16 => .Some(.Vfpclasssd)
+        1211u16 => .Some(.Vfpclasssh)
+        1212u16 => .Some(.Vfpclassss)
+        1213u16 => .Some(.Vfrczpd)
+        1214u16 => .Some(.Vfrczps)
+        1215u16 => .Some(.Vfrczsd)
+        1216u16 => .Some(.Vfrczss)
+        1217u16 => .Some(.Vgatherdpd)
+        1218u16 => .Some(.Vgatherdps)
+        1219u16 => .Some(.Vgatherpf0dpd)
+        1220u16 => .Some(.Vgatherpf0dps)
+        1221u16 => .Some(.Vgatherpf0hintdpd)
+        1222u16 => .Some(.Vgatherpf0hintdps)
+        1223u16 => .Some(.Vgatherpf0qpd)
+        1224u16 => .Some(.Vgatherpf0qps)
+        1225u16 => .Some(.Vgatherpf1dpd)
+        1226u16 => .Some(.Vgatherpf1dps)
+        1227u16 => .Some(.Vgatherpf1qpd)
+        1228u16 => .Some(.Vgatherpf1qps)
+        1229u16 => .Some(.Vgatherqpd)
+        1230u16 => .Some(.Vgatherqps)
+        1231u16 => .Some(.Vgetexppd)
+        1232u16 => .Some(.Vgetexpph)
+        1233u16 => .Some(.Vgetexpps)
+        1234u16 => .Some(.Vgetexpsd)
+        1235u16 => .Some(.Vgetexpsh)
+        1236u16 => .Some(.Vgetexpss)
+        1237u16 => .Some(.Vgetmantpd)
+        1238u16 => .Some(.Vgetmantph)
+        1239u16 => .Some(.Vgetmantps)
+        1240u16 => .Some(.Vgetmantsd)
+        1241u16 => .Some(.Vgetmantsh)
+        1242u16 => .Some(.Vgetmantss)
+        1243u16 => .Some(.Vgf2p8affineinvqb)
+        1244u16 => .Some(.Vgf2p8affineqb)
+        1245u16 => .Some(.Vgf2p8mulb)
+        1246u16 => .Some(.Vgmaxabsps)
+        1247u16 => .Some(.Vgmaxpd)
+        1248u16 => .Some(.Vgmaxps)
+        1249u16 => .Some(.Vgminpd)
+        1250u16 => .Some(.Vgminps)
+        1251u16 => .Some(.Vhaddpd)
+        1252u16 => .Some(.Vhaddps)
+        1253u16 => .Some(.Vhsubpd)
+        1254u16 => .Some(.Vhsubps)
+        1255u16 => .Some(.Vinsertf128)
+        1256u16 => .Some(.Vinsertf32x4)
+        1257u16 => .Some(.Vinsertf32x8)
+        1258u16 => .Some(.Vinsertf64x2)
+        1259u16 => .Some(.Vinsertf64x4)
+        1260u16 => .Some(.Vinserti128)
+        1261u16 => .Some(.Vinserti32x4)
+        1262u16 => .Some(.Vinserti32x8)
+        1263u16 => .Some(.Vinserti64x2)
+        1264u16 => .Some(.Vinserti64x4)
+        1265u16 => .Some(.Vinsertps)
+        1266u16 => .Some(.Vlddqu)
+        1267u16 => .Some(.Vldmxcsr)
+        1268u16 => .Some(.Vloadunpackhd)
+        1269u16 => .Some(.Vloadunpackhpd)
+        1270u16 => .Some(.Vloadunpackhps)
+        1271u16 => .Some(.Vloadunpackhq)
+        1272u16 => .Some(.Vloadunpackld)
+        1273u16 => .Some(.Vloadunpacklpd)
+        1274u16 => .Some(.Vloadunpacklps)
+        1275u16 => .Some(.Vloadunpacklq)
+        1276u16 => .Some(.Vlog2ps)
+        1277u16 => .Some(.Vmaskmovdqu)
+        1278u16 => .Some(.Vmaskmovpd)
+        1279u16 => .Some(.Vmaskmovps)
+        1280u16 => .Some(.Vmaxpd)
+        1281u16 => .Some(.Vmaxph)
+        1282u16 => .Some(.Vmaxps)
+        1283u16 => .Some(.Vmaxsd)
+        1284u16 => .Some(.Vmaxsh)
+        1285u16 => .Some(.Vmaxss)
+        1286u16 => .Some(.Vmcall)
+        1287u16 => .Some(.Vmclear)
+        1288u16 => .Some(.Vmfunc)
+        1289u16 => .Some(.Vmgexit)
+        1290u16 => .Some(.Vminpd)
+        1291u16 => .Some(.Vminph)
+        1292u16 => .Some(.Vminps)
+        1293u16 => .Some(.Vminsd)
+        1294u16 => .Some(.Vminsh)
+        1295u16 => .Some(.Vminss)
+        1296u16 => .Some(.Vmlaunch)
+        1297u16 => .Some(.Vmload)
+        1298u16 => .Some(.Vmmcall)
+        1299u16 => .Some(.Vmovapd)
+        1300u16 => .Some(.Vmovaps)
+        1301u16 => .Some(.Vmovd)
+        1302u16 => .Some(.Vmovddup)
+        1303u16 => .Some(.Vmovdqa)
+        1304u16 => .Some(.Vmovdqa32)
+        1305u16 => .Some(.Vmovdqa64)
+        1306u16 => .Some(.Vmovdqu)
+        1307u16 => .Some(.Vmovdqu16)
+        1308u16 => .Some(.Vmovdqu32)
+        1309u16 => .Some(.Vmovdqu64)
+        1310u16 => .Some(.Vmovdqu8)
+        1311u16 => .Some(.Vmovhlps)
+        1312u16 => .Some(.Vmovhpd)
+        1313u16 => .Some(.Vmovhps)
+        1314u16 => .Some(.Vmovlhps)
+        1315u16 => .Some(.Vmovlpd)
+        1316u16 => .Some(.Vmovlps)
+        1317u16 => .Some(.Vmovmskpd)
+        1318u16 => .Some(.Vmovmskps)
+        1319u16 => .Some(.Vmovnrapd)
+        1320u16 => .Some(.Vmovnraps)
+        1321u16 => .Some(.Vmovnrngoapd)
+        1322u16 => .Some(.Vmovnrngoaps)
+        1323u16 => .Some(.Vmovntdq)
+        1324u16 => .Some(.Vmovntdqa)
+        1325u16 => .Some(.Vmovntpd)
+        1326u16 => .Some(.Vmovntps)
+        1327u16 => .Some(.Vmovq)
+        1328u16 => .Some(.Vmovsd)
+        1329u16 => .Some(.Vmovsh)
+        1330u16 => .Some(.Vmovshdup)
+        1331u16 => .Some(.Vmovsldup)
+        1332u16 => .Some(.Vmovss)
+        1333u16 => .Some(.Vmovupd)
+        1334u16 => .Some(.Vmovups)
+        1335u16 => .Some(.Vmovw)
+        1336u16 => .Some(.Vmpsadbw)
+        1337u16 => .Some(.Vmptrld)
+        1338u16 => .Some(.Vmptrst)
+        1339u16 => .Some(.Vmread)
+        1340u16 => .Some(.Vmresume)
+        1341u16 => .Some(.Vmrun)
+        1342u16 => .Some(.Vmsave)
+        1343u16 => .Some(.Vmulpd)
+        1344u16 => .Some(.Vmulph)
+        1345u16 => .Some(.Vmulps)
+        1346u16 => .Some(.Vmulsd)
+        1347u16 => .Some(.Vmulsh)
+        1348u16 => .Some(.Vmulss)
+        1349u16 => .Some(.Vmwrite)
+        1350u16 => .Some(.Vmxoff)
+        1351u16 => .Some(.Vmxon)
+        1352u16 => .Some(.Vorpd)
+        1353u16 => .Some(.Vorps)
+        1354u16 => .Some(.Vp2intersectd)
+        1355u16 => .Some(.Vp2intersectq)
+        1356u16 => .Some(.Vp4dpwssd)
+        1357u16 => .Some(.Vp4dpwssds)
+        1358u16 => .Some(.Vpabsb)
+        1359u16 => .Some(.Vpabsd)
+        1360u16 => .Some(.Vpabsq)
+        1361u16 => .Some(.Vpabsw)
+        1362u16 => .Some(.Vpackssdw)
+        1363u16 => .Some(.Vpacksswb)
+        1364u16 => .Some(.Vpackstorehd)
+        1365u16 => .Some(.Vpackstorehpd)
+        1366u16 => .Some(.Vpackstorehps)
+        1367u16 => .Some(.Vpackstorehq)
+        1368u16 => .Some(.Vpackstoreld)
+        1369u16 => .Some(.Vpackstorelpd)
+        1370u16 => .Some(.Vpackstorelps)
+        1371u16 => .Some(.Vpackstorelq)
+        1372u16 => .Some(.Vpackusdw)
+        1373u16 => .Some(.Vpackuswb)
+        1374u16 => .Some(.Vpadcd)
+        1375u16 => .Some(.Vpaddb)
+        1376u16 => .Some(.Vpaddd)
+        1377u16 => .Some(.Vpaddq)
+        1378u16 => .Some(.Vpaddsb)
+        1379u16 => .Some(.Vpaddsetcd)
+        1380u16 => .Some(.Vpaddsetsd)
+        1381u16 => .Some(.Vpaddsw)
+        1382u16 => .Some(.Vpaddusb)
+        1383u16 => .Some(.Vpaddusw)
+        1384u16 => .Some(.Vpaddw)
+        1385u16 => .Some(.Vpalignr)
+        1386u16 => .Some(.Vpand)
+        1387u16 => .Some(.Vpandd)
+        1388u16 => .Some(.Vpandn)
+        1389u16 => .Some(.Vpandnd)
+        1390u16 => .Some(.Vpandnq)
+        1391u16 => .Some(.Vpandq)
+        1392u16 => .Some(.Vpavgb)
+        1393u16 => .Some(.Vpavgw)
+        1394u16 => .Some(.Vpblendd)
+        1395u16 => .Some(.Vpblendmb)
+        1396u16 => .Some(.Vpblendmd)
+        1397u16 => .Some(.Vpblendmq)
+        1398u16 => .Some(.Vpblendmw)
+        1399u16 => .Some(.Vpblendvb)
+        1400u16 => .Some(.Vpblendw)
+        1401u16 => .Some(.Vpbroadcastb)
+        1402u16 => .Some(.Vpbroadcastd)
+        1403u16 => .Some(.Vpbroadcastmb2q)
+        1404u16 => .Some(.Vpbroadcastmw2d)
+        1405u16 => .Some(.Vpbroadcastq)
+        1406u16 => .Some(.Vpbroadcastw)
+        1407u16 => .Some(.Vpclmulqdq)
+        1408u16 => .Some(.Vpcmov)
+        1409u16 => .Some(.Vpcmpb)
+        1410u16 => .Some(.Vpcmpd)
+        1411u16 => .Some(.Vpcmpeqb)
+        1412u16 => .Some(.Vpcmpeqd)
+        1413u16 => .Some(.Vpcmpeqq)
+        1414u16 => .Some(.Vpcmpeqw)
+        1415u16 => .Some(.Vpcmpestri)
+        1416u16 => .Some(.Vpcmpestri64)
+        1417u16 => .Some(.Vpcmpestrm)
+        1418u16 => .Some(.Vpcmpestrm64)
+        1419u16 => .Some(.Vpcmpgtb)
+        1420u16 => .Some(.Vpcmpgtd)
+        1421u16 => .Some(.Vpcmpgtq)
+        1422u16 => .Some(.Vpcmpgtw)
+        1423u16 => .Some(.Vpcmpistri)
+        1424u16 => .Some(.Vpcmpistrm)
+        1425u16 => .Some(.Vpcmpltd)
+        1426u16 => .Some(.Vpcmpq)
+        1427u16 => .Some(.Vpcmpub)
+        1428u16 => .Some(.Vpcmpud)
+        1429u16 => .Some(.Vpcmpuq)
+        1430u16 => .Some(.Vpcmpuw)
+        1431u16 => .Some(.Vpcmpw)
+        1432u16 => .Some(.Vpcomb)
+        1433u16 => .Some(.Vpcomd)
+        1434u16 => .Some(.Vpcompressb)
+        1435u16 => .Some(.Vpcompressd)
+        1436u16 => .Some(.Vpcompressq)
+        1437u16 => .Some(.Vpcompressw)
+        1438u16 => .Some(.Vpcomq)
+        1439u16 => .Some(.Vpcomub)
+        1440u16 => .Some(.Vpcomud)
+        1441u16 => .Some(.Vpcomuq)
+        1442u16 => .Some(.Vpcomuw)
+        1443u16 => .Some(.Vpcomw)
+        1444u16 => .Some(.Vpconflictd)
+        1445u16 => .Some(.Vpconflictq)
+        1446u16 => .Some(.Vpdpbssd)
+        1447u16 => .Some(.Vpdpbssds)
+        1448u16 => .Some(.Vpdpbsud)
+        1449u16 => .Some(.Vpdpbsuds)
+        1450u16 => .Some(.Vpdpbusd)
+        1451u16 => .Some(.Vpdpbusds)
+        1452u16 => .Some(.Vpdpbuud)
+        1453u16 => .Some(.Vpdpbuuds)
+        1454u16 => .Some(.Vpdpwssd)
+        1455u16 => .Some(.Vpdpwssds)
+        1456u16 => .Some(.Vpdpwsud)
+        1457u16 => .Some(.Vpdpwsuds)
+        1458u16 => .Some(.Vpdpwusd)
+        1459u16 => .Some(.Vpdpwusds)
+        1460u16 => .Some(.Vpdpwuud)
+        1461u16 => .Some(.Vpdpwuuds)
+        1462u16 => .Some(.Vperm2f128)
+        1463u16 => .Some(.Vperm2i128)
+        1464u16 => .Some(.Vpermb)
+        1465u16 => .Some(.Vpermd)
+        1466u16 => .Some(.Vpermf32x4)
+        1467u16 => .Some(.Vpermi2b)
+        1468u16 => .Some(.Vpermi2d)
+        1469u16 => .Some(.Vpermi2pd)
+        1470u16 => .Some(.Vpermi2ps)
+        1471u16 => .Some(.Vpermi2q)
+        1472u16 => .Some(.Vpermi2w)
+        1473u16 => .Some(.Vpermil2pd)
+        1474u16 => .Some(.Vpermil2ps)
+        1475u16 => .Some(.Vpermilpd)
+        1476u16 => .Some(.Vpermilps)
+        1477u16 => .Some(.Vpermpd)
+        1478u16 => .Some(.Vpermps)
+        1479u16 => .Some(.Vpermq)
+        1480u16 => .Some(.Vpermt2b)
+        1481u16 => .Some(.Vpermt2d)
+        1482u16 => .Some(.Vpermt2pd)
+        1483u16 => .Some(.Vpermt2ps)
+        1484u16 => .Some(.Vpermt2q)
+        1485u16 => .Some(.Vpermt2w)
+        1486u16 => .Some(.Vpermw)
+        1487u16 => .Some(.Vpexpandb)
+        1488u16 => .Some(.Vpexpandd)
+        1489u16 => .Some(.Vpexpandq)
+        1490u16 => .Some(.Vpexpandw)
+        1491u16 => .Some(.Vpextrb)
+        1492u16 => .Some(.Vpextrd)
+        1493u16 => .Some(.Vpextrq)
+        1494u16 => .Some(.Vpextrw)
+        1495u16 => .Some(.Vpgatherdd)
+        1496u16 => .Some(.Vpgatherdq)
+        1497u16 => .Some(.Vpgatherqd)
+        1498u16 => .Some(.Vpgatherqq)
+        1499u16 => .Some(.Vphaddbd)
+        1500u16 => .Some(.Vphaddbq)
+        1501u16 => .Some(.Vphaddbw)
+        1502u16 => .Some(.Vphaddd)
+        1503u16 => .Some(.Vphadddq)
+        1504u16 => .Some(.Vphaddsw)
+        1505u16 => .Some(.Vphaddubd)
+        1506u16 => .Some(.Vphaddubq)
+        1507u16 => .Some(.Vphaddubw)
+        1508u16 => .Some(.Vphaddudq)
+        1509u16 => .Some(.Vphadduwd)
+        1510u16 => .Some(.Vphadduwq)
+        1511u16 => .Some(.Vphaddw)
+        1512u16 => .Some(.Vphaddwd)
+        1513u16 => .Some(.Vphaddwq)
+        1514u16 => .Some(.Vphminposuw)
+        1515u16 => .Some(.Vphsubbw)
+        1516u16 => .Some(.Vphsubd)
+        1517u16 => .Some(.Vphsubdq)
+        1518u16 => .Some(.Vphsubsw)
+        1519u16 => .Some(.Vphsubw)
+        1520u16 => .Some(.Vphsubwd)
+        1521u16 => .Some(.Vpinsrb)
+        1522u16 => .Some(.Vpinsrd)
+        1523u16 => .Some(.Vpinsrq)
+        1524u16 => .Some(.Vpinsrw)
+        1525u16 => .Some(.Vplzcntd)
+        1526u16 => .Some(.Vplzcntq)
+        1527u16 => .Some(.Vpmacsdd)
+        1528u16 => .Some(.Vpmacsdqh)
+        1529u16 => .Some(.Vpmacsdql)
+        1530u16 => .Some(.Vpmacssdd)
+        1531u16 => .Some(.Vpmacssdqh)
+        1532u16 => .Some(.Vpmacssdql)
+        1533u16 => .Some(.Vpmacsswd)
+        1534u16 => .Some(.Vpmacssww)
+        1535u16 => .Some(.Vpmacswd)
+        1536u16 => .Some(.Vpmacsww)
+        1537u16 => .Some(.Vpmadcsswd)
+        1538u16 => .Some(.Vpmadcswd)
+        1539u16 => .Some(.Vpmadd231d)
+        1540u16 => .Some(.Vpmadd233d)
+        1541u16 => .Some(.Vpmadd52huq)
+        1542u16 => .Some(.Vpmadd52luq)
+        1543u16 => .Some(.Vpmaddubsw)
+        1544u16 => .Some(.Vpmaddwd)
+        1545u16 => .Some(.Vpmaskmovd)
+        1546u16 => .Some(.Vpmaskmovq)
+        1547u16 => .Some(.Vpmaxsb)
+        1548u16 => .Some(.Vpmaxsd)
+        1549u16 => .Some(.Vpmaxsq)
+        1550u16 => .Some(.Vpmaxsw)
+        1551u16 => .Some(.Vpmaxub)
+        1552u16 => .Some(.Vpmaxud)
+        1553u16 => .Some(.Vpmaxuq)
+        1554u16 => .Some(.Vpmaxuw)
+        1555u16 => .Some(.Vpminsb)
+        1556u16 => .Some(.Vpminsd)
+        1557u16 => .Some(.Vpminsq)
+        1558u16 => .Some(.Vpminsw)
+        1559u16 => .Some(.Vpminub)
+        1560u16 => .Some(.Vpminud)
+        1561u16 => .Some(.Vpminuq)
+        1562u16 => .Some(.Vpminuw)
+        1563u16 => .Some(.Vpmovb2m)
+        1564u16 => .Some(.Vpmovd2m)
+        1565u16 => .Some(.Vpmovdb)
+        1566u16 => .Some(.Vpmovdw)
+        1567u16 => .Some(.Vpmovm2b)
+        1568u16 => .Some(.Vpmovm2d)
+        1569u16 => .Some(.Vpmovm2q)
+        1570u16 => .Some(.Vpmovm2w)
+        1571u16 => .Some(.Vpmovmskb)
+        1572u16 => .Some(.Vpmovq2m)
+        1573u16 => .Some(.Vpmovqb)
+        1574u16 => .Some(.Vpmovqd)
+        1575u16 => .Some(.Vpmovqw)
+        1576u16 => .Some(.Vpmovsdb)
+        1577u16 => .Some(.Vpmovsdw)
+        1578u16 => .Some(.Vpmovsqb)
+        1579u16 => .Some(.Vpmovsqd)
+        1580u16 => .Some(.Vpmovsqw)
+        1581u16 => .Some(.Vpmovswb)
+        1582u16 => .Some(.Vpmovsxbd)
+        1583u16 => .Some(.Vpmovsxbq)
+        1584u16 => .Some(.Vpmovsxbw)
+        1585u16 => .Some(.Vpmovsxdq)
+        1586u16 => .Some(.Vpmovsxwd)
+        1587u16 => .Some(.Vpmovsxwq)
+        1588u16 => .Some(.Vpmovusdb)
+        1589u16 => .Some(.Vpmovusdw)
+        1590u16 => .Some(.Vpmovusqb)
+        1591u16 => .Some(.Vpmovusqd)
+        1592u16 => .Some(.Vpmovusqw)
+        1593u16 => .Some(.Vpmovuswb)
+        1594u16 => .Some(.Vpmovw2m)
+        1595u16 => .Some(.Vpmovwb)
+        1596u16 => .Some(.Vpmovzxbd)
+        1597u16 => .Some(.Vpmovzxbq)
+        1598u16 => .Some(.Vpmovzxbw)
+        1599u16 => .Some(.Vpmovzxdq)
+        1600u16 => .Some(.Vpmovzxwd)
+        1601u16 => .Some(.Vpmovzxwq)
+        1602u16 => .Some(.Vpmuldq)
+        1603u16 => .Some(.Vpmulhd)
+        1604u16 => .Some(.Vpmulhrsw)
+        1605u16 => .Some(.Vpmulhud)
+        1606u16 => .Some(.Vpmulhuw)
+        1607u16 => .Some(.Vpmulhw)
+        1608u16 => .Some(.Vpmulld)
+        1609u16 => .Some(.Vpmullq)
+        1610u16 => .Some(.Vpmullw)
+        1611u16 => .Some(.Vpmultishiftqb)
+        1612u16 => .Some(.Vpmuludq)
+        1613u16 => .Some(.Vpopcntb)
+        1614u16 => .Some(.Vpopcntd)
+        1615u16 => .Some(.Vpopcntq)
+        1616u16 => .Some(.Vpopcntw)
+        1617u16 => .Some(.Vpor)
+        1618u16 => .Some(.Vpord)
+        1619u16 => .Some(.Vporq)
+        1620u16 => .Some(.Vpperm)
+        1621u16 => .Some(.Vprefetch0)
+        1622u16 => .Some(.Vprefetch1)
+        1623u16 => .Some(.Vprefetch2)
+        1624u16 => .Some(.Vprefetche0)
+        1625u16 => .Some(.Vprefetche1)
+        1626u16 => .Some(.Vprefetche2)
+        1627u16 => .Some(.Vprefetchenta)
+        1628u16 => .Some(.Vprefetchnta)
+        1629u16 => .Some(.Vprold)
+        1630u16 => .Some(.Vprolq)
+        1631u16 => .Some(.Vprolvd)
+        1632u16 => .Some(.Vprolvq)
+        1633u16 => .Some(.Vprord)
+        1634u16 => .Some(.Vprorq)
+        1635u16 => .Some(.Vprorvd)
+        1636u16 => .Some(.Vprorvq)
+        1637u16 => .Some(.Vprotb)
+        1638u16 => .Some(.Vprotd)
+        1639u16 => .Some(.Vprotq)
+        1640u16 => .Some(.Vprotw)
+        1641u16 => .Some(.Vpsadbw)
+        1642u16 => .Some(.Vpsbbd)
+        1643u16 => .Some(.Vpsbbrd)
+        1644u16 => .Some(.Vpscatterdd)
+        1645u16 => .Some(.Vpscatterdq)
+        1646u16 => .Some(.Vpscatterqd)
+        1647u16 => .Some(.Vpscatterqq)
+        1648u16 => .Some(.Vpshab)
+        1649u16 => .Some(.Vpshad)
+        1650u16 => .Some(.Vpshaq)
+        1651u16 => .Some(.Vpshaw)
+        1652u16 => .Some(.Vpshlb)
+        1653u16 => .Some(.Vpshld)
+        1654u16 => .Some(.Vpshldd)
+        1655u16 => .Some(.Vpshldq)
+        1656u16 => .Some(.Vpshldvd)
+        1657u16 => .Some(.Vpshldvq)
+        1658u16 => .Some(.Vpshldvw)
+        1659u16 => .Some(.Vpshldw)
+        1660u16 => .Some(.Vpshlq)
+        1661u16 => .Some(.Vpshlw)
+        1662u16 => .Some(.Vpshrdd)
+        1663u16 => .Some(.Vpshrdq)
+        1664u16 => .Some(.Vpshrdvd)
+        1665u16 => .Some(.Vpshrdvq)
+        1666u16 => .Some(.Vpshrdvw)
+        1667u16 => .Some(.Vpshrdw)
+        1668u16 => .Some(.Vpshufb)
+        1669u16 => .Some(.Vpshufbitqmb)
+        1670u16 => .Some(.Vpshufd)
+        1671u16 => .Some(.Vpshufhw)
+        1672u16 => .Some(.Vpshuflw)
+        1673u16 => .Some(.Vpsignb)
+        1674u16 => .Some(.Vpsignd)
+        1675u16 => .Some(.Vpsignw)
+        1676u16 => .Some(.Vpslld)
+        1677u16 => .Some(.Vpslldq)
+        1678u16 => .Some(.Vpsllq)
+        1679u16 => .Some(.Vpsllvd)
+        1680u16 => .Some(.Vpsllvq)
+        1681u16 => .Some(.Vpsllvw)
+        1682u16 => .Some(.Vpsllw)
+        1683u16 => .Some(.Vpsrad)
+        1684u16 => .Some(.Vpsraq)
+        1685u16 => .Some(.Vpsravd)
+        1686u16 => .Some(.Vpsravq)
+        1687u16 => .Some(.Vpsravw)
+        1688u16 => .Some(.Vpsraw)
+        1689u16 => .Some(.Vpsrld)
+        1690u16 => .Some(.Vpsrldq)
+        1691u16 => .Some(.Vpsrlq)
+        1692u16 => .Some(.Vpsrlvd)
+        1693u16 => .Some(.Vpsrlvq)
+        1694u16 => .Some(.Vpsrlvw)
+        1695u16 => .Some(.Vpsrlw)
+        1696u16 => .Some(.Vpsubb)
+        1697u16 => .Some(.Vpsubd)
+        1698u16 => .Some(.Vpsubq)
+        1699u16 => .Some(.Vpsubrd)
+        1700u16 => .Some(.Vpsubrsetbd)
+        1701u16 => .Some(.Vpsubsb)
+        1702u16 => .Some(.Vpsubsetbd)
+        1703u16 => .Some(.Vpsubsw)
+        1704u16 => .Some(.Vpsubusb)
+        1705u16 => .Some(.Vpsubusw)
+        1706u16 => .Some(.Vpsubw)
+        1707u16 => .Some(.Vpternlogd)
+        1708u16 => .Some(.Vpternlogq)
+        1709u16 => .Some(.Vptest)
+        1710u16 => .Some(.Vptestmb)
+        1711u16 => .Some(.Vptestmd)
+        1712u16 => .Some(.Vptestmq)
+        1713u16 => .Some(.Vptestmw)
+        1714u16 => .Some(.Vptestnmb)
+        1715u16 => .Some(.Vptestnmd)
+        1716u16 => .Some(.Vptestnmq)
+        1717u16 => .Some(.Vptestnmw)
+        1718u16 => .Some(.Vpunpckhbw)
+        1719u16 => .Some(.Vpunpckhdq)
+        1720u16 => .Some(.Vpunpckhqdq)
+        1721u16 => .Some(.Vpunpckhwd)
+        1722u16 => .Some(.Vpunpcklbw)
+        1723u16 => .Some(.Vpunpckldq)
+        1724u16 => .Some(.Vpunpcklqdq)
+        1725u16 => .Some(.Vpunpcklwd)
+        1726u16 => .Some(.Vpxor)
+        1727u16 => .Some(.Vpxord)
+        1728u16 => .Some(.Vpxorq)
+        1729u16 => .Some(.Vrangepd)
+        1730u16 => .Some(.Vrangeps)
+        1731u16 => .Some(.Vrangesd)
+        1732u16 => .Some(.Vrangess)
+        1733u16 => .Some(.Vrcp14pd)
+        1734u16 => .Some(.Vrcp14ps)
+        1735u16 => .Some(.Vrcp14sd)
+        1736u16 => .Some(.Vrcp14ss)
+        1737u16 => .Some(.Vrcp23ps)
+        1738u16 => .Some(.Vrcp28pd)
+        1739u16 => .Some(.Vrcp28ps)
+        1740u16 => .Some(.Vrcp28sd)
+        1741u16 => .Some(.Vrcp28ss)
+        1742u16 => .Some(.Vrcpph)
+        1743u16 => .Some(.Vrcpps)
+        1744u16 => .Some(.Vrcpsh)
+        1745u16 => .Some(.Vrcpss)
+        1746u16 => .Some(.Vreducepd)
+        1747u16 => .Some(.Vreduceph)
+        1748u16 => .Some(.Vreduceps)
+        1749u16 => .Some(.Vreducesd)
+        1750u16 => .Some(.Vreducesh)
+        1751u16 => .Some(.Vreducess)
+        1752u16 => .Some(.Vrndfxpntpd)
+        1753u16 => .Some(.Vrndfxpntps)
+        1754u16 => .Some(.Vrndscalepd)
+        1755u16 => .Some(.Vrndscaleph)
+        1756u16 => .Some(.Vrndscaleps)
+        1757u16 => .Some(.Vrndscalesd)
+        1758u16 => .Some(.Vrndscalesh)
+        1759u16 => .Some(.Vrndscaless)
+        1760u16 => .Some(.Vroundpd)
+        1761u16 => .Some(.Vroundps)
+        1762u16 => .Some(.Vroundsd)
+        1763u16 => .Some(.Vroundss)
+        1764u16 => .Some(.Vrsqrt14pd)
+        1765u16 => .Some(.Vrsqrt14ps)
+        1766u16 => .Some(.Vrsqrt14sd)
+        1767u16 => .Some(.Vrsqrt14ss)
+        1768u16 => .Some(.Vrsqrt23ps)
+        1769u16 => .Some(.Vrsqrt28pd)
+        1770u16 => .Some(.Vrsqrt28ps)
+        1771u16 => .Some(.Vrsqrt28sd)
+        1772u16 => .Some(.Vrsqrt28ss)
+        1773u16 => .Some(.Vrsqrtph)
+        1774u16 => .Some(.Vrsqrtps)
+        1775u16 => .Some(.Vrsqrtsh)
+        1776u16 => .Some(.Vrsqrtss)
+        1777u16 => .Some(.Vscalefpd)
+        1778u16 => .Some(.Vscalefph)
+        1779u16 => .Some(.Vscalefps)
+        1780u16 => .Some(.Vscalefsd)
+        1781u16 => .Some(.Vscalefsh)
+        1782u16 => .Some(.Vscalefss)
+        1783u16 => .Some(.Vscaleps)
+        1784u16 => .Some(.Vscatterdpd)
+        1785u16 => .Some(.Vscatterdps)
+        1786u16 => .Some(.Vscatterpf0dpd)
+        1787u16 => .Some(.Vscatterpf0dps)
+        1788u16 => .Some(.Vscatterpf0hintdpd)
+        1789u16 => .Some(.Vscatterpf0hintdps)
+        1790u16 => .Some(.Vscatterpf0qpd)
+        1791u16 => .Some(.Vscatterpf0qps)
+        1792u16 => .Some(.Vscatterpf1dpd)
+        1793u16 => .Some(.Vscatterpf1dps)
+        1794u16 => .Some(.Vscatterpf1qpd)
+        1795u16 => .Some(.Vscatterpf1qps)
+        1796u16 => .Some(.Vscatterqpd)
+        1797u16 => .Some(.Vscatterqps)
+        1798u16 => .Some(.Vsha512msg1)
+        1799u16 => .Some(.Vsha512msg2)
+        1800u16 => .Some(.Vsha512rnds2)
+        1801u16 => .Some(.Vshuff32x4)
+        1802u16 => .Some(.Vshuff64x2)
+        1803u16 => .Some(.Vshufi32x4)
+        1804u16 => .Some(.Vshufi64x2)
+        1805u16 => .Some(.Vshufpd)
+        1806u16 => .Some(.Vshufps)
+        1807u16 => .Some(.Vsm3msg1)
+        1808u16 => .Some(.Vsm3msg2)
+        1809u16 => .Some(.Vsm3rnds2)
+        1810u16 => .Some(.Vsm4key4)
+        1811u16 => .Some(.Vsm4rnds4)
+        1812u16 => .Some(.Vsqrtpd)
+        1813u16 => .Some(.Vsqrtph)
+        1814u16 => .Some(.Vsqrtps)
+        1815u16 => .Some(.Vsqrtsd)
+        1816u16 => .Some(.Vsqrtsh)
+        1817u16 => .Some(.Vsqrtss)
+        1818u16 => .Some(.Vstmxcsr)
+        1819u16 => .Some(.Vsubpd)
+        1820u16 => .Some(.Vsubph)
+        1821u16 => .Some(.Vsubps)
+        1822u16 => .Some(.Vsubrpd)
+        1823u16 => .Some(.Vsubrps)
+        1824u16 => .Some(.Vsubsd)
+        1825u16 => .Some(.Vsubsh)
+        1826u16 => .Some(.Vsubss)
+        1827u16 => .Some(.Vtestpd)
+        1828u16 => .Some(.Vtestps)
+        1829u16 => .Some(.Vucomisd)
+        1830u16 => .Some(.Vucomish)
+        1831u16 => .Some(.Vucomiss)
+        1832u16 => .Some(.Vunpckhpd)
+        1833u16 => .Some(.Vunpckhps)
+        1834u16 => .Some(.Vunpcklpd)
+        1835u16 => .Some(.Vunpcklps)
+        1836u16 => .Some(.Vxorpd)
+        1837u16 => .Some(.Vxorps)
+        1838u16 => .Some(.Vzeroall)
+        1839u16 => .Some(.Vzeroupper)
+        1840u16 => .Some(.Wait)
+        1841u16 => .Some(.Wbinvd)
+        1842u16 => .Some(.Wbnoinvd)
+        1843u16 => .Some(.Wrfsbase)
+        1844u16 => .Some(.Wrgsbase)
+        1845u16 => .Some(.Wrmsr)
+        1846u16 => .Some(.Wrmsrlist)
+        1847u16 => .Some(.Wrmsrns)
+        1848u16 => .Some(.Wrpkru)
+        1849u16 => .Some(.Wrshr)
+        1850u16 => .Some(.Wrssd)
+        1851u16 => .Some(.Wrssq)
+        1852u16 => .Some(.Wrudbg)
+        1853u16 => .Some(.Wrussd)
+        1854u16 => .Some(.Wrussq)
+        1855u16 => .Some(.Xabort)
+        1856u16 => .Some(.Xadd)
+        1857u16 => .Some(.Xbegin)
+        1858u16 => .Some(.Xbts)
+        1859u16 => .Some(.Xchg)
+        1860u16 => .Some(.Xcryptcbc)
+        1861u16 => .Some(.Xcryptcfb)
+        1862u16 => .Some(.Xcryptctr)
+        1863u16 => .Some(.Xcryptecb)
+        1864u16 => .Some(.Xcryptofb)
+        1865u16 => .Some(.Xend)
+        1866u16 => .Some(.Xgetbv)
+        1867u16 => .Some(.Xlatb)
+        1868u16 => .Some(.Xor)
+        1869u16 => .Some(.Xorpd)
+        1870u16 => .Some(.Xorps)
+        1871u16 => .Some(.Xresldtrk)
+        1872u16 => .Some(.Xrstor)
+        1873u16 => .Some(.Xrstor64)
+        1874u16 => .Some(.Xrstors)
+        1875u16 => .Some(.Xrstors64)
+        1876u16 => .Some(.Xsave)
+        1877u16 => .Some(.Xsave64)
+        1878u16 => .Some(.Xsavec)
+        1879u16 => .Some(.Xsavec64)
+        1880u16 => .Some(.Xsaveopt)
+        1881u16 => .Some(.Xsaveopt64)
+        1882u16 => .Some(.Xsaves)
+        1883u16 => .Some(.Xsaves64)
+        1884u16 => .Some(.Xsetbv)
+        1885u16 => .Some(.Xsha1)
+        1886u16 => .Some(.Xsha256)
+        1887u16 => .Some(.Xsha512)
+        1888u16 => .Some(.Xsha512Alt)
+        1889u16 => .Some(.Xstore)
+        1890u16 => .Some(.XstoreAlt)
+        1891u16 => .Some(.Xsusldtrk)
+        1892u16 => .Some(.Xtest)
+        1893u16 => .Some(.ZeroBytes)
+        _ => .None
+    }
+}
+
+// Compact space/newline-delimited canonical ASCII lowercase mnemonic names.
+// Entry `i` occupies `MNEMONIC_OFFSETS[i]..(MNEMONIC_OFFSETS[i + 1] - 1)`.
+priv const MNEMONIC_NAMES: str = """
+invalid aaa aad aadd aam aand aas adc adcx add addpd addps addsd addss addsubpd addsubps adox
+aesdec aesdec128kl aesdec256kl aesdeclast aesdecwide128kl aesdecwide256kl aesenc aesenc128kl
+aesenc256kl aesenclast aesencwide128kl aesencwide256kl aesimc aeskeygenassist altinst and andn
+andnpd andnps andpd andps aor arpl axor bb0_reset bb1_reset bextr blcfill blci blcic blcmsk blcs
+blendpd blendps blendvpd blendvps blsfill blsi blsic blsmsk blsr bndcl bndcn bndcu bndldx bndmk
+bndmov bndstx bound bsf bsr bswap bt btc btr bts bzhi call cbw ccs_encrypt ccs_hash cdq cdqe
+cl1invmb clac clc cld cldemote clevict0 clevict1 clflush clflushopt clgi cli clrssbsy clts clui
+clwb clzero cmc cmova cmovae cmovb cmovbe cmove cmovg cmovge cmovl cmovle cmovne cmovno cmovnp
+cmovns cmovo cmovp cmovs cmp cmpbexadd cmpbxadd cmplexadd cmplxadd cmpnbexadd cmpnbxadd
+cmpnlexadd cmpnlxadd cmpnoxadd cmpnpxadd cmpnsxadd cmpnzxadd cmpoxadd cmppd cmpps cmppxadd cmpsb
+cmpsd cmpsq cmpss cmpsw cmpsxadd cmpxchg cmpxchg16b cmpxchg8b cmpzxadd comisd comiss cpu_read
+cpu_write cpuid cqo crc32 cvtdq2pd cvtdq2ps cvtpd2dq cvtpd2pi cvtpd2ps cvtpi2pd cvtpi2ps
+cvtps2dq cvtps2pd cvtps2pi cvtsd2si cvtsd2ss cvtsi2sd cvtsi2ss cvtss2sd cvtss2si cvttpd2dq
+cvttpd2pi cvttps2dq cvttps2pi cvttsd2si cvttss2si cwd cwde daa das db dd dec delay div divpd
+divps divsd divss dmint dppd dpps dq dw emms encls enclu enclv encodekey128 encodekey256 endbr32
+endbr64 enqcmd enqcmds enter erets eretu extractps extrq f2xm1 fabs fadd faddp fbld fbstp fchs
+fclex fcmovb fcmovbe fcmove fcmovnb fcmovnbe fcmovne fcmovnu fcmovu fcom fcomi fcomip fcomp
+fcompp fcos fdecstp fdisi fdiv fdivp fdivr fdivrp femms feni ffree ffreep fiadd ficom ficomp
+fidiv fidivr fild fimul fincstp finit fist fistp fisttp fisub fisubr fld fld1 fldcw fldenv
+fldl2e fldl2t fldlg2 fldln2 fldpi fldz fmul fmulp fnclex fndisi fneni fninit fnop fnsave fnsetpm
+fnstcw fnstdw fnstenv fnstsg fnstsw fpatan fprem fprem1 fptan frichop frinear frint2 frndint
+frstor frstpm fsave fscale fsetpm fsin fsincos fsqrt fst fstcw fstdw fstenv fstp fstpnce fstsg
+fstsw fsub fsubp fsubr fsubrp ftst ftstp fucom fucomi fucomip fucomp fucompp fxam fxch fxrstor
+fxrstor64 fxsave fxsave64 fxtract fyl2x fyl2xp1 getsec getsecq gf2p8affineinvqb gf2p8affineqb
+gf2p8mulb haddpd haddps hlt hreset hsubpd hsubps ibts idiv imul in inc incsspd incsspq insb insd
+insertps insertq insw int int1 int3 into invd invept invlpg invlpga invlpgb invpcid invvpid iret
+iretd iretq ja jae jb jbe jcxz je jecxz jg jge jknzd jkzd jl jle jmp jmpe jne jno jnp jns jo jp
+jrcxz js kaddb kaddd kaddq kaddw kand kandb kandd kandn kandnb kandnd kandnq kandnr kandnw kandq
+kandw kconcath kconcatl kextract kmerge2l1h kmerge2l1l kmov kmovb kmovd kmovq kmovw knot knotb
+knotd knotq knotw kor korb kord korq kortest kortestb kortestd kortestq kortestw korw kshiftlb
+kshiftld kshiftlq kshiftlw kshiftrb kshiftrd kshiftrq kshiftrw ktestb ktestd ktestq ktestw
+kunpckbw kunpckdq kunpckwd kxnor kxnorb kxnord kxnorq kxnorw kxor kxorb kxord kxorq kxorw lahf
+lar lddqu ldmxcsr lds ldtilecfg lea leave les lfence lfs lgdt lgs lidt lkgs lldt llwpcb lmsw
+loadall loadiwkey lodsb lodsd lodsq lodsw loop loope loopne lsl lss ltr lwpins lwpval lzcnt
+maskmovdqu maskmovq maxpd maxps maxsd maxss mcommit mfence minpd minps minsd minss monitor
+monitorx montmul mov movapd movaps movbe movd movddup movdir64b movdiri movdq2q movdqa movdqu
+movhlps movhpd movhps movlhps movlpd movlps movmskpd movmskps movntdq movntdqa movnti movntpd
+movntps movntq movntsd movntss movq movq2dq movsb movsd movshdup movsldup movsq movss movsw
+movsx movsxd movupd movups movzx mpsadbw mul mulpd mulps mulsd mulss mulx mwait mwaitx neg nop
+not or orpd orps out outsb outsd outsw pabsb pabsd pabsw packssdw packsswb packusdw packuswb
+paddb paddd paddq paddsb paddsiw paddsw paddusb paddusw paddw palignr pand pandn pause paveb
+pavgb pavgusb pavgw pblendvb pblendw pbndkb pclmulqdq pcmpeqb pcmpeqd pcmpeqq pcmpeqw pcmpestri
+pcmpestri64 pcmpestrm pcmpestrm64 pcmpgtb pcmpgtd pcmpgtq pcmpgtw pcmpistri pcmpistrm pcommit
+pconfig pdep pdistib pext pextrb pextrd pextrq pextrw pf2id pf2iw pfacc pfadd pfcmpeq pfcmpge
+pfcmpgt pfmax pfmin pfmul pfnacc pfpnacc pfrcp pfrcpit1 pfrcpit2 pfrcpv pfrsqit1 pfrsqrt
+pfrsqrtv pfsub pfsubr phaddd phaddsw phaddw phminposuw phsubd phsubsw phsubw pi2fd pi2fw pinsrb
+pinsrd pinsrq pinsrw pmachriw pmaddubsw pmaddwd pmagw pmaxsb pmaxsd pmaxsw pmaxub pmaxud pmaxuw
+pminsb pminsd pminsw pminub pminud pminuw pmovmskb pmovsxbd pmovsxbq pmovsxbw pmovsxdq pmovsxwd
+pmovsxwq pmovzxbd pmovzxbq pmovzxbw pmovzxdq pmovzxwd pmovzxwq pmuldq pmulhriw pmulhrsw pmulhrw
+pmulhuw pmulhw pmulld pmullw pmuludq pmvgezb pmvlzb pmvnzb pmvzb pop popa popad popcnt popf
+popfd popfq por prefetch prefetchit0 prefetchit1 prefetchnta prefetcht0 prefetcht1 prefetcht2
+prefetchw prefetchwt1 psadbw pshufb pshufd pshufhw pshuflw pshufw psignb psignd psignw pslld
+pslldq psllq psllw psmash psrad psraw psrld psrldq psrlq psrlw psubb psubd psubq psubsb psubsiw
+psubsw psubusb psubusw psubw pswapd ptest ptwrite punpckhbw punpckhdq punpckhqdq punpckhwd
+punpcklbw punpckldq punpcklqdq punpcklwd push pusha pushad pushf pushfd pushfq pvalidate pxor
+rcl rcpps rcpss rcr rdfsbase rdgsbase rdm rdmsr rdmsrlist rdpid rdpkru rdpmc rdpru rdrand rdseed
+rdshr rdsspd rdsspq rdtsc rdtscp rdudbg reservednop ret retf rmpadjust rmpquery rmpupdate rol
+ror rorx roundpd roundps roundsd roundss rsdc rsldt rsm rsqrtps rsqrtss rstorssp rsts sahf sal
+salc sar sarx saveprevssp sbb scasb scasd scasq scasw seamcall seamops seamret senduipi
+serialize seta setae setb setbe sete setg setge setl setle setne setno setnp setns seto setp
+sets setssbsy sfence sgdt sha1msg1 sha1msg2 sha1nexte sha1rnds4 sha256msg1 sha256msg2
+sha256rnds2 shl shld shlx shr shrd shrx shufpd shufps sidt skinit sldt slwpcb smint smsw spflt
+sqrtpd sqrtps sqrtsd sqrtss stac stc std stgi sti stmxcsr storeall stosb stosd stosq stosw str
+sttilecfg stui sub subpd subps subsd subss svdc svldt svts swapgs syscall sysenter sysexit
+sysexitq sysret sysretq t1mskc tcmmimfp16ps tcmmrlfp16ps tdcall tdpbf16ps tdpbssd tdpbsud
+tdpbusd tdpbuud tdpfp16ps test testui tileloadd tileloaddt1 tilerelease tilestored tilezero
+tlbsync tpause tzcnt tzcnti tzmsk ucomisd ucomiss ud0 ud1 ud2 uiret umonitor umov umwait undoc
+unpckhpd unpckhps unpcklpd unpcklps v4fmaddps v4fmaddss v4fnmaddps v4fnmaddss vaddnpd vaddnps
+vaddpd vaddph vaddps vaddsd vaddsetsps vaddsh vaddss vaddsubpd vaddsubps vaesdec vaesdeclast
+vaesenc vaesenclast vaesimc vaeskeygenassist valignd valignq vandnpd vandnps vandpd vandps
+vbcstnebf162ps vbcstnesh2ps vblendmpd vblendmps vblendpd vblendps vblendvpd vblendvps
+vbroadcastf128 vbroadcastf32x2 vbroadcastf32x4 vbroadcastf32x8 vbroadcastf64x2 vbroadcastf64x4
+vbroadcasti128 vbroadcasti32x2 vbroadcasti32x4 vbroadcasti32x8 vbroadcasti64x2 vbroadcasti64x4
+vbroadcastsd vbroadcastss vcmppd vcmpph vcmpps vcmpsd vcmpsh vcmpss vcomisd vcomish vcomiss
+vcompresspd vcompressps vcvtdq2pd vcvtdq2ph vcvtdq2ps vcvtfxpntdq2ps vcvtfxpntpd2dq
+vcvtfxpntpd2udq vcvtfxpntps2dq vcvtfxpntps2udq vcvtfxpntudq2ps vcvtne2ps2bf16 vcvtneebf162ps
+vcvtneeph2ps vcvtneobf162ps vcvtneoph2ps vcvtneps2bf16 vcvtpd2dq vcvtpd2ph vcvtpd2ps vcvtpd2qq
+vcvtpd2udq vcvtpd2uqq vcvtph2dq vcvtph2pd vcvtph2ps vcvtph2psx vcvtph2qq vcvtph2udq vcvtph2uqq
+vcvtph2uw vcvtph2w vcvtps2dq vcvtps2pd vcvtps2ph vcvtps2phx vcvtps2qq vcvtps2udq vcvtps2uqq
+vcvtqq2pd vcvtqq2ph vcvtqq2ps vcvtsd2sh vcvtsd2si vcvtsd2ss vcvtsd2usi vcvtsh2sd vcvtsh2si
+vcvtsh2ss vcvtsh2usi vcvtsi2sd vcvtsi2sh vcvtsi2ss vcvtss2sd vcvtss2sh vcvtss2si vcvtss2usi
+vcvttpd2dq vcvttpd2qq vcvttpd2udq vcvttpd2uqq vcvttph2dq vcvttph2qq vcvttph2udq vcvttph2uqq
+vcvttph2uw vcvttph2w vcvttps2dq vcvttps2qq vcvttps2udq vcvttps2uqq vcvttsd2si vcvttsd2usi
+vcvttsh2si vcvttsh2usi vcvttss2si vcvttss2usi vcvtudq2pd vcvtudq2ph vcvtudq2ps vcvtuqq2pd
+vcvtuqq2ph vcvtuqq2ps vcvtusi2sd vcvtusi2sh vcvtusi2ss vcvtuw2ph vcvtw2ph vdbpsadbw vdivpd
+vdivph vdivps vdivsd vdivsh vdivss vdpbf16ps vdppd vdpps verr verw vexp223ps vexp2pd vexp2ps
+vexpandpd vexpandps vextractf128 vextractf32x4 vextractf32x8 vextractf64x2 vextractf64x4
+vextracti128 vextracti32x4 vextracti32x8 vextracti64x2 vextracti64x4 vextractps vfcmaddcph
+vfcmaddcsh vfcmulcph vfcmulcsh vfixupimmpd vfixupimmps vfixupimmsd vfixupimmss vfixupnanpd
+vfixupnanps vfmadd132pd vfmadd132ph vfmadd132ps vfmadd132sd vfmadd132sh vfmadd132ss vfmadd213pd
+vfmadd213ph vfmadd213ps vfmadd213sd vfmadd213sh vfmadd213ss vfmadd231pd vfmadd231ph vfmadd231ps
+vfmadd231sd vfmadd231sh vfmadd231ss vfmadd233ps vfmaddcph vfmaddcsh vfmaddpd vfmaddps vfmaddsd
+vfmaddss vfmaddsub132pd vfmaddsub132ph vfmaddsub132ps vfmaddsub213pd vfmaddsub213ph
+vfmaddsub213ps vfmaddsub231pd vfmaddsub231ph vfmaddsub231ps vfmaddsubpd vfmaddsubps vfmsub132pd
+vfmsub132ph vfmsub132ps vfmsub132sd vfmsub132sh vfmsub132ss vfmsub213pd vfmsub213ph vfmsub213ps
+vfmsub213sd vfmsub213sh vfmsub213ss vfmsub231pd vfmsub231ph vfmsub231ps vfmsub231sd vfmsub231sh
+vfmsub231ss vfmsubadd132pd vfmsubadd132ph vfmsubadd132ps vfmsubadd213pd vfmsubadd213ph
+vfmsubadd213ps vfmsubadd231pd vfmsubadd231ph vfmsubadd231ps vfmsubaddpd vfmsubaddps vfmsubpd
+vfmsubps vfmsubsd vfmsubss vfmulcph vfmulcsh vfnmadd132pd vfnmadd132ph vfnmadd132ps vfnmadd132sd
+vfnmadd132sh vfnmadd132ss vfnmadd213pd vfnmadd213ph vfnmadd213ps vfnmadd213sd vfnmadd213sh
+vfnmadd213ss vfnmadd231pd vfnmadd231ph vfnmadd231ps vfnmadd231sd vfnmadd231sh vfnmadd231ss
+vfnmaddpd vfnmaddps vfnmaddsd vfnmaddss vfnmsub132pd vfnmsub132ph vfnmsub132ps vfnmsub132sd
+vfnmsub132sh vfnmsub132ss vfnmsub213pd vfnmsub213ph vfnmsub213ps vfnmsub213sd vfnmsub213sh
+vfnmsub213ss vfnmsub231pd vfnmsub231ph vfnmsub231ps vfnmsub231sd vfnmsub231sh vfnmsub231ss
+vfnmsubpd vfnmsubps vfnmsubsd vfnmsubss vfpclasspd vfpclassph vfpclassps vfpclasssd vfpclasssh
+vfpclassss vfrczpd vfrczps vfrczsd vfrczss vgatherdpd vgatherdps vgatherpf0dpd vgatherpf0dps
+vgatherpf0hintdpd vgatherpf0hintdps vgatherpf0qpd vgatherpf0qps vgatherpf1dpd vgatherpf1dps
+vgatherpf1qpd vgatherpf1qps vgatherqpd vgatherqps vgetexppd vgetexpph vgetexpps vgetexpsd
+vgetexpsh vgetexpss vgetmantpd vgetmantph vgetmantps vgetmantsd vgetmantsh vgetmantss
+vgf2p8affineinvqb vgf2p8affineqb vgf2p8mulb vgmaxabsps vgmaxpd vgmaxps vgminpd vgminps vhaddpd
+vhaddps vhsubpd vhsubps vinsertf128 vinsertf32x4 vinsertf32x8 vinsertf64x2 vinsertf64x4
+vinserti128 vinserti32x4 vinserti32x8 vinserti64x2 vinserti64x4 vinsertps vlddqu vldmxcsr
+vloadunpackhd vloadunpackhpd vloadunpackhps vloadunpackhq vloadunpackld vloadunpacklpd
+vloadunpacklps vloadunpacklq vlog2ps vmaskmovdqu vmaskmovpd vmaskmovps vmaxpd vmaxph vmaxps
+vmaxsd vmaxsh vmaxss vmcall vmclear vmfunc vmgexit vminpd vminph vminps vminsd vminsh vminss
+vmlaunch vmload vmmcall vmovapd vmovaps vmovd vmovddup vmovdqa vmovdqa32 vmovdqa64 vmovdqu
+vmovdqu16 vmovdqu32 vmovdqu64 vmovdqu8 vmovhlps vmovhpd vmovhps vmovlhps vmovlpd vmovlps
+vmovmskpd vmovmskps vmovnrapd vmovnraps vmovnrngoapd vmovnrngoaps vmovntdq vmovntdqa vmovntpd
+vmovntps vmovq vmovsd vmovsh vmovshdup vmovsldup vmovss vmovupd vmovups vmovw vmpsadbw vmptrld
+vmptrst vmread vmresume vmrun vmsave vmulpd vmulph vmulps vmulsd vmulsh vmulss vmwrite vmxoff
+vmxon vorpd vorps vp2intersectd vp2intersectq vp4dpwssd vp4dpwssds vpabsb vpabsd vpabsq vpabsw
+vpackssdw vpacksswb vpackstorehd vpackstorehpd vpackstorehps vpackstorehq vpackstoreld
+vpackstorelpd vpackstorelps vpackstorelq vpackusdw vpackuswb vpadcd vpaddb vpaddd vpaddq vpaddsb
+vpaddsetcd vpaddsetsd vpaddsw vpaddusb vpaddusw vpaddw vpalignr vpand vpandd vpandn vpandnd
+vpandnq vpandq vpavgb vpavgw vpblendd vpblendmb vpblendmd vpblendmq vpblendmw vpblendvb vpblendw
+vpbroadcastb vpbroadcastd vpbroadcastmb2q vpbroadcastmw2d vpbroadcastq vpbroadcastw vpclmulqdq
+vpcmov vpcmpb vpcmpd vpcmpeqb vpcmpeqd vpcmpeqq vpcmpeqw vpcmpestri vpcmpestri64 vpcmpestrm
+vpcmpestrm64 vpcmpgtb vpcmpgtd vpcmpgtq vpcmpgtw vpcmpistri vpcmpistrm vpcmpltd vpcmpq vpcmpub
+vpcmpud vpcmpuq vpcmpuw vpcmpw vpcomb vpcomd vpcompressb vpcompressd vpcompressq vpcompressw
+vpcomq vpcomub vpcomud vpcomuq vpcomuw vpcomw vpconflictd vpconflictq vpdpbssd vpdpbssds
+vpdpbsud vpdpbsuds vpdpbusd vpdpbusds vpdpbuud vpdpbuuds vpdpwssd vpdpwssds vpdpwsud vpdpwsuds
+vpdpwusd vpdpwusds vpdpwuud vpdpwuuds vperm2f128 vperm2i128 vpermb vpermd vpermf32x4 vpermi2b
+vpermi2d vpermi2pd vpermi2ps vpermi2q vpermi2w vpermil2pd vpermil2ps vpermilpd vpermilps vpermpd
+vpermps vpermq vpermt2b vpermt2d vpermt2pd vpermt2ps vpermt2q vpermt2w vpermw vpexpandb
+vpexpandd vpexpandq vpexpandw vpextrb vpextrd vpextrq vpextrw vpgatherdd vpgatherdq vpgatherqd
+vpgatherqq vphaddbd vphaddbq vphaddbw vphaddd vphadddq vphaddsw vphaddubd vphaddubq vphaddubw
+vphaddudq vphadduwd vphadduwq vphaddw vphaddwd vphaddwq vphminposuw vphsubbw vphsubd vphsubdq
+vphsubsw vphsubw vphsubwd vpinsrb vpinsrd vpinsrq vpinsrw vplzcntd vplzcntq vpmacsdd vpmacsdqh
+vpmacsdql vpmacssdd vpmacssdqh vpmacssdql vpmacsswd vpmacssww vpmacswd vpmacsww vpmadcsswd
+vpmadcswd vpmadd231d vpmadd233d vpmadd52huq vpmadd52luq vpmaddubsw vpmaddwd vpmaskmovd
+vpmaskmovq vpmaxsb vpmaxsd vpmaxsq vpmaxsw vpmaxub vpmaxud vpmaxuq vpmaxuw vpminsb vpminsd
+vpminsq vpminsw vpminub vpminud vpminuq vpminuw vpmovb2m vpmovd2m vpmovdb vpmovdw vpmovm2b
+vpmovm2d vpmovm2q vpmovm2w vpmovmskb vpmovq2m vpmovqb vpmovqd vpmovqw vpmovsdb vpmovsdw vpmovsqb
+vpmovsqd vpmovsqw vpmovswb vpmovsxbd vpmovsxbq vpmovsxbw vpmovsxdq vpmovsxwd vpmovsxwq vpmovusdb
+vpmovusdw vpmovusqb vpmovusqd vpmovusqw vpmovuswb vpmovw2m vpmovwb vpmovzxbd vpmovzxbq vpmovzxbw
+vpmovzxdq vpmovzxwd vpmovzxwq vpmuldq vpmulhd vpmulhrsw vpmulhud vpmulhuw vpmulhw vpmulld
+vpmullq vpmullw vpmultishiftqb vpmuludq vpopcntb vpopcntd vpopcntq vpopcntw vpor vpord vporq
+vpperm vprefetch0 vprefetch1 vprefetch2 vprefetche0 vprefetche1 vprefetche2 vprefetchenta
+vprefetchnta vprold vprolq vprolvd vprolvq vprord vprorq vprorvd vprorvq vprotb vprotd vprotq
+vprotw vpsadbw vpsbbd vpsbbrd vpscatterdd vpscatterdq vpscatterqd vpscatterqq vpshab vpshad
+vpshaq vpshaw vpshlb vpshld vpshldd vpshldq vpshldvd vpshldvq vpshldvw vpshldw vpshlq vpshlw
+vpshrdd vpshrdq vpshrdvd vpshrdvq vpshrdvw vpshrdw vpshufb vpshufbitqmb vpshufd vpshufhw
+vpshuflw vpsignb vpsignd vpsignw vpslld vpslldq vpsllq vpsllvd vpsllvq vpsllvw vpsllw vpsrad
+vpsraq vpsravd vpsravq vpsravw vpsraw vpsrld vpsrldq vpsrlq vpsrlvd vpsrlvq vpsrlvw vpsrlw
+vpsubb vpsubd vpsubq vpsubrd vpsubrsetbd vpsubsb vpsubsetbd vpsubsw vpsubusb vpsubusw vpsubw
+vpternlogd vpternlogq vptest vptestmb vptestmd vptestmq vptestmw vptestnmb vptestnmd vptestnmq
+vptestnmw vpunpckhbw vpunpckhdq vpunpckhqdq vpunpckhwd vpunpcklbw vpunpckldq vpunpcklqdq
+vpunpcklwd vpxor vpxord vpxorq vrangepd vrangeps vrangesd vrangess vrcp14pd vrcp14ps vrcp14sd
+vrcp14ss vrcp23ps vrcp28pd vrcp28ps vrcp28sd vrcp28ss vrcpph vrcpps vrcpsh vrcpss vreducepd
+vreduceph vreduceps vreducesd vreducesh vreducess vrndfxpntpd vrndfxpntps vrndscalepd
+vrndscaleph vrndscaleps vrndscalesd vrndscalesh vrndscaless vroundpd vroundps vroundsd vroundss
+vrsqrt14pd vrsqrt14ps vrsqrt14sd vrsqrt14ss vrsqrt23ps vrsqrt28pd vrsqrt28ps vrsqrt28sd
+vrsqrt28ss vrsqrtph vrsqrtps vrsqrtsh vrsqrtss vscalefpd vscalefph vscalefps vscalefsd vscalefsh
+vscalefss vscaleps vscatterdpd vscatterdps vscatterpf0dpd vscatterpf0dps vscatterpf0hintdpd
+vscatterpf0hintdps vscatterpf0qpd vscatterpf0qps vscatterpf1dpd vscatterpf1dps vscatterpf1qpd
+vscatterpf1qps vscatterqpd vscatterqps vsha512msg1 vsha512msg2 vsha512rnds2 vshuff32x4
+vshuff64x2 vshufi32x4 vshufi64x2 vshufpd vshufps vsm3msg1 vsm3msg2 vsm3rnds2 vsm4key4 vsm4rnds4
+vsqrtpd vsqrtph vsqrtps vsqrtsd vsqrtsh vsqrtss vstmxcsr vsubpd vsubph vsubps vsubrpd vsubrps
+vsubsd vsubsh vsubss vtestpd vtestps vucomisd vucomish vucomiss vunpckhpd vunpckhps vunpcklpd
+vunpcklps vxorpd vxorps vzeroall vzeroupper wait wbinvd wbnoinvd wrfsbase wrgsbase wrmsr
+wrmsrlist wrmsrns wrpkru wrshr wrssd wrssq wrudbg wrussd wrussq xabort xadd xbegin xbts xchg
+xcryptcbc xcryptcfb xcryptctr xcryptecb xcryptofb xend xgetbv xlatb xor xorpd xorps xresldtrk
+xrstor xrstor64 xrstors xrstors64 xsave xsave64 xsavec xsavec64 xsaveopt xsaveopt64 xsaves
+xsaves64 xsetbv xsha1 xsha256 xsha512 xsha512_alt xstore xstore_alt xsusldtrk xtest zero_bytes
+"""
+
+priv const MNEMONIC_OFFSETS: [u16; 1895] = [
+    0u16, 8u16, 12u16, 16u16, 21u16, 25u16, 30u16, 34u16, 38u16, 43u16, 47u16, 53u16,
+    59u16, 65u16, 71u16, 80u16, 89u16, 94u16, 101u16, 113u16, 125u16, 136u16, 152u16, 168u16,
+    175u16, 187u16, 199u16, 210u16, 226u16, 242u16, 249u16, 265u16, 273u16, 277u16, 282u16, 289u16,
+    296u16, 302u16, 308u16, 312u16, 317u16, 322u16, 332u16, 342u16, 348u16, 356u16, 361u16, 367u16,
+    374u16, 379u16, 387u16, 395u16, 404u16, 413u16, 421u16, 426u16, 432u16, 439u16, 444u16, 450u16,
+    456u16, 462u16, 469u16, 475u16, 482u16, 489u16, 495u16, 499u16, 503u16, 509u16, 512u16, 516u16,
+    520u16, 524u16, 529u16, 534u16, 538u16, 550u16, 559u16, 563u16, 568u16, 577u16, 582u16, 586u16,
+    590u16, 599u16, 608u16, 617u16, 625u16, 636u16, 641u16, 645u16, 654u16, 659u16, 664u16, 669u16,
+    676u16, 680u16, 686u16, 693u16, 699u16, 706u16, 712u16, 718u16, 725u16, 731u16, 738u16, 745u16,
+    752u16, 759u16, 766u16, 772u16, 778u16, 784u16, 788u16, 798u16, 807u16, 817u16, 826u16, 837u16,
+    847u16, 858u16, 868u16, 878u16, 888u16, 898u16, 908u16, 917u16, 923u16, 929u16, 938u16, 944u16,
+    950u16, 956u16, 962u16, 968u16, 977u16, 985u16, 996u16, 1006u16, 1015u16, 1022u16, 1029u16, 1038u16,
+    1048u16, 1054u16, 1058u16, 1064u16, 1073u16, 1082u16, 1091u16, 1100u16, 1109u16, 1118u16, 1127u16, 1136u16,
+    1145u16, 1154u16, 1163u16, 1172u16, 1181u16, 1190u16, 1199u16, 1208u16, 1218u16, 1228u16, 1238u16, 1248u16,
+    1258u16, 1268u16, 1272u16, 1277u16, 1281u16, 1285u16, 1288u16, 1291u16, 1295u16, 1301u16, 1305u16, 1311u16,
+    1317u16, 1323u16, 1329u16, 1335u16, 1340u16, 1345u16, 1348u16, 1351u16, 1356u16, 1362u16, 1368u16, 1374u16,
+    1387u16, 1400u16, 1408u16, 1416u16, 1423u16, 1431u16, 1437u16, 1443u16, 1449u16, 1459u16, 1465u16, 1471u16,
+    1476u16, 1481u16, 1487u16, 1492u16, 1498u16, 1503u16, 1509u16, 1516u16, 1524u16, 1531u16, 1539u16, 1548u16,
+    1556u16, 1564u16, 1571u16, 1576u16, 1582u16, 1589u16, 1595u16, 1602u16, 1607u16, 1615u16, 1621u16, 1626u16,
+    1632u16, 1638u16, 1645u16, 1651u16, 1656u16, 1662u16, 1669u16, 1675u16, 1681u16, 1688u16, 1694u16, 1701u16,
+    1706u16, 1712u16, 1720u16, 1726u16, 1731u16, 1737u16, 1744u16, 1750u16, 1757u16, 1761u16, 1766u16, 1772u16,
+    1779u16, 1786u16, 1793u16, 1800u16, 1807u16, 1813u16, 1818u16, 1823u16, 1829u16, 1836u16, 1843u16, 1849u16,
+    1856u16, 1861u16, 1868u16, 1876u16, 1883u16, 1890u16, 1898u16, 1905u16, 1912u16, 1919u16, 1925u16, 1932u16,
+    1938u16, 1946u16, 1954u16, 1961u16, 1969u16, 1976u16, 1983u16, 1989u16, 1996u16, 2003u16, 2008u16, 2016u16,
+    2022u16, 2026u16, 2032u16, 2038u16, 2045u16, 2050u16, 2058u16, 2064u16, 2070u16, 2075u16, 2081u16, 2087u16,
+    2094u16, 2099u16, 2105u16, 2111u16, 2118u16, 2126u16, 2133u16, 2141u16, 2146u16, 2151u16, 2159u16, 2169u16,
+    2176u16, 2185u16, 2193u16, 2199u16, 2207u16, 2214u16, 2222u16, 2239u16, 2253u16, 2263u16, 2270u16, 2277u16,
+    2281u16, 2288u16, 2295u16, 2302u16, 2307u16, 2312u16, 2317u16, 2320u16, 2324u16, 2332u16, 2340u16, 2345u16,
+    2350u16, 2359u16, 2367u16, 2372u16, 2376u16, 2381u16, 2386u16, 2391u16, 2396u16, 2403u16, 2410u16, 2418u16,
+    2426u16, 2434u16, 2442u16, 2447u16, 2453u16, 2459u16, 2462u16, 2466u16, 2469u16, 2473u16, 2478u16, 2481u16,
+    2487u16, 2490u16, 2494u16, 2500u16, 2505u16, 2508u16, 2512u16, 2516u16, 2521u16, 2525u16, 2529u16, 2533u16,
+    2537u16, 2540u16, 2543u16, 2549u16, 2552u16, 2558u16, 2564u16, 2570u16, 2576u16, 2581u16, 2587u16, 2593u16,
+    2599u16, 2606u16, 2613u16, 2620u16, 2627u16, 2634u16, 2640u16, 2646u16, 2655u16, 2664u16, 2673u16, 2684u16,
+    2695u16, 2700u16, 2706u16, 2712u16, 2718u16, 2724u16, 2729u16, 2735u16, 2741u16, 2747u16, 2753u16, 2757u16,
+    2762u16, 2767u16, 2772u16, 2780u16, 2789u16, 2798u16, 2807u16, 2816u16, 2821u16, 2830u16, 2839u16, 2848u16,
+    2857u16, 2866u16, 2875u16, 2884u16, 2893u16, 2900u16, 2907u16, 2914u16, 2921u16, 2930u16, 2939u16, 2948u16,
+    2954u16, 2961u16, 2968u16, 2975u16, 2982u16, 2987u16, 2993u16, 2999u16, 3005u16, 3011u16, 3016u16, 3020u16,
+    3026u16, 3034u16, 3038u16, 3048u16, 3052u16, 3058u16, 3062u16, 3069u16, 3073u16, 3078u16, 3082u16, 3087u16,
+    3092u16, 3097u16, 3104u16, 3109u16, 3117u16, 3127u16, 3133u16, 3139u16, 3145u16, 3151u16, 3156u16, 3162u16,
+    3169u16, 3173u16, 3177u16, 3181u16, 3188u16, 3195u16, 3201u16, 3212u16, 3221u16, 3227u16, 3233u16, 3239u16,
+    3245u16, 3253u16, 3260u16, 3266u16, 3272u16, 3278u16, 3284u16, 3292u16, 3301u16, 3309u16, 3313u16, 3320u16,
+    3327u16, 3333u16, 3338u16, 3346u16, 3356u16, 3364u16, 3372u16, 3379u16, 3386u16, 3394u16, 3401u16, 3408u16,
+    3416u16, 3423u16, 3430u16, 3439u16, 3448u16, 3456u16, 3465u16, 3472u16, 3480u16, 3488u16, 3495u16, 3503u16,
+    3511u16, 3516u16, 3524u16, 3530u16, 3536u16, 3545u16, 3554u16, 3560u16, 3566u16, 3572u16, 3578u16, 3585u16,
+    3592u16, 3599u16, 3605u16, 3613u16, 3617u16, 3623u16, 3629u16, 3635u16, 3641u16, 3646u16, 3652u16, 3659u16,
+    3663u16, 3667u16, 3671u16, 3674u16, 3679u16, 3684u16, 3688u16, 3694u16, 3700u16, 3706u16, 3712u16, 3718u16,
+    3724u16, 3733u16, 3742u16, 3751u16, 3760u16, 3766u16, 3772u16, 3778u16, 3785u16, 3793u16, 3800u16, 3808u16,
+    3816u16, 3822u16, 3830u16, 3835u16, 3841u16, 3847u16, 3853u16, 3859u16, 3867u16, 3873u16, 3882u16, 3890u16,
+    3897u16, 3907u16, 3915u16, 3923u16, 3931u16, 3939u16, 3949u16, 3961u16, 3971u16, 3983u16, 3991u16, 3999u16,
+    4007u16, 4015u16, 4025u16, 4035u16, 4043u16, 4051u16, 4056u16, 4064u16, 4069u16, 4076u16, 4083u16, 4090u16,
+    4097u16, 4103u16, 4109u16, 4115u16, 4121u16, 4129u16, 4137u16, 4145u16, 4151u16, 4157u16, 4163u16, 4170u16,
+    4178u16, 4184u16, 4193u16, 4202u16, 4209u16, 4218u16, 4226u16, 4235u16, 4241u16, 4248u16, 4255u16, 4263u16,
+    4270u16, 4281u16, 4288u16, 4296u16, 4303u16, 4309u16, 4315u16, 4322u16, 4329u16, 4336u16, 4343u16, 4352u16,
+    4362u16, 4370u16, 4376u16, 4383u16, 4390u16, 4397u16, 4404u16, 4411u16, 4418u16, 4425u16, 4432u16, 4439u16,
+    4446u16, 4453u16, 4460u16, 4469u16, 4478u16, 4487u16, 4496u16, 4505u16, 4514u16, 4523u16, 4532u16, 4541u16,
+    4550u16, 4559u16, 4568u16, 4577u16, 4584u16, 4593u16, 4602u16, 4610u16, 4618u16, 4625u16, 4632u16, 4639u16,
+    4647u16, 4655u16, 4662u16, 4669u16, 4675u16, 4679u16, 4684u16, 4690u16, 4697u16, 4702u16, 4708u16, 4714u16,
+    4718u16, 4727u16, 4739u16, 4751u16, 4763u16, 4774u16, 4785u16, 4796u16, 4806u16, 4818u16, 4825u16, 4832u16,
+    4839u16, 4847u16, 4855u16, 4862u16, 4869u16, 4876u16, 4883u16, 4889u16, 4896u16, 4902u16, 4908u16, 4915u16,
+    4921u16, 4927u16, 4933u16, 4940u16, 4946u16, 4952u16, 4958u16, 4964u16, 4970u16, 4977u16, 4985u16, 4992u16,
+    5000u16, 5008u16, 5014u16, 5021u16, 5027u16, 5035u16, 5045u16, 5055u16, 5066u16, 5076u16, 5086u16, 5096u16,
+    5107u16, 5117u16, 5122u16, 5128u16, 5135u16, 5141u16, 5148u16, 5155u16, 5165u16, 5170u16, 5174u16, 5180u16,
+    5186u16, 5190u16, 5199u16, 5208u16, 5212u16, 5218u16, 5228u16, 5234u16, 5241u16, 5247u16, 5253u16, 5260u16,
+    5267u16, 5273u16, 5280u16, 5287u16, 5293u16, 5300u16, 5307u16, 5319u16, 5323u16, 5328u16, 5338u16, 5347u16,
+    5357u16, 5361u16, 5365u16, 5370u16, 5378u16, 5386u16, 5394u16, 5402u16, 5407u16, 5413u16, 5417u16, 5425u16,
+    5433u16, 5442u16, 5447u16, 5452u16, 5456u16, 5461u16, 5465u16, 5470u16, 5482u16, 5486u16, 5492u16, 5498u16,
+    5504u16, 5510u16, 5519u16, 5527u16, 5535u16, 5544u16, 5554u16, 5559u16, 5565u16, 5570u16, 5576u16, 5581u16,
+    5586u16, 5592u16, 5597u16, 5603u16, 5609u16, 5615u16, 5621u16, 5627u16, 5632u16, 5637u16, 5642u16, 5651u16,
+    5658u16, 5663u16, 5672u16, 5681u16, 5691u16, 5701u16, 5712u16, 5723u16, 5735u16, 5739u16, 5744u16, 5749u16,
+    5753u16, 5758u16, 5763u16, 5770u16, 5777u16, 5782u16, 5789u16, 5794u16, 5801u16, 5807u16, 5812u16, 5818u16,
+    5825u16, 5832u16, 5839u16, 5846u16, 5851u16, 5855u16, 5859u16, 5864u16, 5868u16, 5876u16, 5885u16, 5891u16,
+    5897u16, 5903u16, 5909u16, 5913u16, 5923u16, 5928u16, 5932u16, 5938u16, 5944u16, 5950u16, 5956u16, 5961u16,
+    5967u16, 5972u16, 5979u16, 5987u16, 5996u16, 6004u16, 6013u16, 6020u16, 6028u16, 6035u16, 6048u16, 6061u16,
+    6068u16, 6078u16, 6086u16, 6094u16, 6102u16, 6110u16, 6120u16, 6125u16, 6132u16, 6142u16, 6154u16, 6166u16,
+    6177u16, 6186u16, 6194u16, 6201u16, 6207u16, 6214u16, 6220u16, 6228u16, 6236u16, 6240u16, 6244u16, 6248u16,
+    6254u16, 6263u16, 6268u16, 6275u16, 6281u16, 6290u16, 6299u16, 6308u16, 6317u16, 6327u16, 6337u16, 6348u16,
+    6359u16, 6367u16, 6375u16, 6382u16, 6389u16, 6396u16, 6403u16, 6414u16, 6421u16, 6428u16, 6438u16, 6448u16,
+    6456u16, 6468u16, 6476u16, 6488u16, 6496u16, 6513u16, 6521u16, 6529u16, 6537u16, 6545u16, 6552u16, 6559u16,
+    6574u16, 6587u16, 6597u16, 6607u16, 6616u16, 6625u16, 6635u16, 6645u16, 6660u16, 6676u16, 6692u16, 6708u16,
+    6724u16, 6740u16, 6755u16, 6771u16, 6787u16, 6803u16, 6819u16, 6835u16, 6848u16, 6861u16, 6868u16, 6875u16,
+    6882u16, 6889u16, 6896u16, 6903u16, 6911u16, 6919u16, 6927u16, 6939u16, 6951u16, 6961u16, 6971u16, 6981u16,
+    6996u16, 7011u16, 7027u16, 7042u16, 7058u16, 7074u16, 7089u16, 7104u16, 7117u16, 7132u16, 7145u16, 7159u16,
+    7169u16, 7179u16, 7189u16, 7199u16, 7210u16, 7221u16, 7231u16, 7241u16, 7251u16, 7262u16, 7272u16, 7283u16,
+    7294u16, 7304u16, 7313u16, 7323u16, 7333u16, 7343u16, 7354u16, 7364u16, 7375u16, 7386u16, 7396u16, 7406u16,
+    7416u16, 7426u16, 7436u16, 7446u16, 7457u16, 7467u16, 7477u16, 7487u16, 7498u16, 7508u16, 7518u16, 7528u16,
+    7538u16, 7548u16, 7558u16, 7569u16, 7580u16, 7591u16, 7603u16, 7615u16, 7626u16, 7637u16, 7649u16, 7661u16,
+    7672u16, 7682u16, 7693u16, 7704u16, 7716u16, 7728u16, 7739u16, 7751u16, 7762u16, 7774u16, 7785u16, 7797u16,
+    7808u16, 7819u16, 7830u16, 7841u16, 7852u16, 7863u16, 7874u16, 7885u16, 7896u16, 7906u16, 7915u16, 7925u16,
+    7932u16, 7939u16, 7946u16, 7953u16, 7960u16, 7967u16, 7977u16, 7983u16, 7989u16, 7994u16, 7999u16, 8009u16,
+    8017u16, 8025u16, 8035u16, 8045u16, 8058u16, 8072u16, 8086u16, 8100u16, 8114u16, 8127u16, 8141u16, 8155u16,
+    8169u16, 8183u16, 8194u16, 8205u16, 8216u16, 8226u16, 8236u16, 8248u16, 8260u16, 8272u16, 8284u16, 8296u16,
+    8308u16, 8320u16, 8332u16, 8344u16, 8356u16, 8368u16, 8380u16, 8392u16, 8404u16, 8416u16, 8428u16, 8440u16,
+    8452u16, 8464u16, 8476u16, 8488u16, 8500u16, 8512u16, 8524u16, 8536u16, 8546u16, 8556u16, 8565u16, 8574u16,
+    8583u16, 8592u16, 8607u16, 8622u16, 8637u16, 8652u16, 8667u16, 8682u16, 8697u16, 8712u16, 8727u16, 8739u16,
+    8751u16, 8763u16, 8775u16, 8787u16, 8799u16, 8811u16, 8823u16, 8835u16, 8847u16, 8859u16, 8871u16, 8883u16,
+    8895u16, 8907u16, 8919u16, 8931u16, 8943u16, 8955u16, 8967u16, 8982u16, 8997u16, 9012u16, 9027u16, 9042u16,
+    9057u16, 9072u16, 9087u16, 9102u16, 9114u16, 9126u16, 9135u16, 9144u16, 9153u16, 9162u16, 9171u16, 9180u16,
+    9193u16, 9206u16, 9219u16, 9232u16, 9245u16, 9258u16, 9271u16, 9284u16, 9297u16, 9310u16, 9323u16, 9336u16,
+    9349u16, 9362u16, 9375u16, 9388u16, 9401u16, 9414u16, 9424u16, 9434u16, 9444u16, 9454u16, 9467u16, 9480u16,
+    9493u16, 9506u16, 9519u16, 9532u16, 9545u16, 9558u16, 9571u16, 9584u16, 9597u16, 9610u16, 9623u16, 9636u16,
+    9649u16, 9662u16, 9675u16, 9688u16, 9698u16, 9708u16, 9718u16, 9728u16, 9739u16, 9750u16, 9761u16, 9772u16,
+    9783u16, 9794u16, 9802u16, 9810u16, 9818u16, 9826u16, 9837u16, 9848u16, 9862u16, 9876u16, 9894u16, 9912u16,
+    9926u16, 9940u16, 9954u16, 9968u16, 9982u16, 9996u16, 10007u16, 10018u16, 10028u16, 10038u16, 10048u16, 10058u16,
+    10068u16, 10078u16, 10089u16, 10100u16, 10111u16, 10122u16, 10133u16, 10144u16, 10162u16, 10177u16, 10188u16, 10199u16,
+    10207u16, 10215u16, 10223u16, 10231u16, 10239u16, 10247u16, 10255u16, 10263u16, 10275u16, 10288u16, 10301u16, 10314u16,
+    10327u16, 10339u16, 10352u16, 10365u16, 10378u16, 10391u16, 10401u16, 10408u16, 10417u16, 10431u16, 10446u16, 10461u16,
+    10475u16, 10489u16, 10504u16, 10519u16, 10533u16, 10541u16, 10553u16, 10564u16, 10575u16, 10582u16, 10589u16, 10596u16,
+    10603u16, 10610u16, 10617u16, 10624u16, 10632u16, 10639u16, 10647u16, 10654u16, 10661u16, 10668u16, 10675u16, 10682u16,
+    10689u16, 10698u16, 10705u16, 10713u16, 10721u16, 10729u16, 10735u16, 10744u16, 10752u16, 10762u16, 10772u16, 10780u16,
+    10790u16, 10800u16, 10810u16, 10819u16, 10828u16, 10836u16, 10844u16, 10853u16, 10861u16, 10869u16, 10879u16, 10889u16,
+    10899u16, 10909u16, 10922u16, 10935u16, 10944u16, 10954u16, 10963u16, 10972u16, 10978u16, 10985u16, 10992u16, 11002u16,
+    11012u16, 11019u16, 11027u16, 11035u16, 11041u16, 11050u16, 11058u16, 11066u16, 11073u16, 11082u16, 11088u16, 11095u16,
+    11102u16, 11109u16, 11116u16, 11123u16, 11130u16, 11137u16, 11145u16, 11152u16, 11158u16, 11164u16, 11170u16, 11184u16,
+    11198u16, 11208u16, 11219u16, 11226u16, 11233u16, 11240u16, 11247u16, 11257u16, 11267u16, 11280u16, 11294u16, 11308u16,
+    11321u16, 11334u16, 11348u16, 11362u16, 11375u16, 11385u16, 11395u16, 11402u16, 11409u16, 11416u16, 11423u16, 11431u16,
+    11442u16, 11453u16, 11461u16, 11470u16, 11479u16, 11486u16, 11495u16, 11501u16, 11508u16, 11515u16, 11523u16, 11531u16,
+    11538u16, 11545u16, 11552u16, 11561u16, 11571u16, 11581u16, 11591u16, 11601u16, 11611u16, 11620u16, 11633u16, 11646u16,
+    11662u16, 11678u16, 11691u16, 11704u16, 11715u16, 11722u16, 11729u16, 11736u16, 11745u16, 11754u16, 11763u16, 11772u16,
+    11783u16, 11796u16, 11807u16, 11820u16, 11829u16, 11838u16, 11847u16, 11856u16, 11867u16, 11878u16, 11887u16, 11894u16,
+    11902u16, 11910u16, 11918u16, 11926u16, 11933u16, 11940u16, 11947u16, 11959u16, 11971u16, 11983u16, 11995u16, 12002u16,
+    12010u16, 12018u16, 12026u16, 12034u16, 12041u16, 12053u16, 12065u16, 12074u16, 12084u16, 12093u16, 12103u16, 12112u16,
+    12122u16, 12131u16, 12141u16, 12150u16, 12160u16, 12169u16, 12179u16, 12188u16, 12198u16, 12207u16, 12217u16, 12228u16,
+    12239u16, 12246u16, 12253u16, 12264u16, 12273u16, 12282u16, 12292u16, 12302u16, 12311u16, 12320u16, 12331u16, 12342u16,
+    12352u16, 12362u16, 12370u16, 12378u16, 12385u16, 12394u16, 12403u16, 12413u16, 12423u16, 12432u16, 12441u16, 12448u16,
+    12458u16, 12468u16, 12478u16, 12488u16, 12496u16, 12504u16, 12512u16, 12520u16, 12531u16, 12542u16, 12553u16, 12564u16,
+    12573u16, 12582u16, 12591u16, 12599u16, 12608u16, 12617u16, 12627u16, 12637u16, 12647u16, 12657u16, 12667u16, 12677u16,
+    12685u16, 12694u16, 12703u16, 12715u16, 12724u16, 12732u16, 12741u16, 12750u16, 12758u16, 12767u16, 12775u16, 12783u16,
+    12791u16, 12799u16, 12808u16, 12817u16, 12826u16, 12836u16, 12846u16, 12856u16, 12867u16, 12878u16, 12888u16, 12898u16,
+    12907u16, 12916u16, 12927u16, 12937u16, 12948u16, 12959u16, 12971u16, 12983u16, 12994u16, 13003u16, 13014u16, 13025u16,
+    13033u16, 13041u16, 13049u16, 13057u16, 13065u16, 13073u16, 13081u16, 13089u16, 13097u16, 13105u16, 13113u16, 13121u16,
+    13129u16, 13137u16, 13145u16, 13153u16, 13162u16, 13171u16, 13179u16, 13187u16, 13196u16, 13205u16, 13214u16, 13223u16,
+    13233u16, 13242u16, 13250u16, 13258u16, 13266u16, 13275u16, 13284u16, 13293u16, 13302u16, 13311u16, 13320u16, 13330u16,
+    13340u16, 13350u16, 13360u16, 13370u16, 13380u16, 13390u16, 13400u16, 13410u16, 13420u16, 13430u16, 13440u16, 13449u16,
+    13457u16, 13467u16, 13477u16, 13487u16, 13497u16, 13507u16, 13517u16, 13525u16, 13533u16, 13543u16, 13552u16, 13561u16,
+    13569u16, 13577u16, 13585u16, 13593u16, 13608u16, 13617u16, 13626u16, 13635u16, 13644u16, 13653u16, 13658u16, 13664u16,
+    13670u16, 13677u16, 13688u16, 13699u16, 13710u16, 13722u16, 13734u16, 13746u16, 13760u16, 13773u16, 13780u16, 13787u16,
+    13795u16, 13803u16, 13810u16, 13817u16, 13825u16, 13833u16, 13840u16, 13847u16, 13854u16, 13861u16, 13869u16, 13876u16,
+    13884u16, 13896u16, 13908u16, 13920u16, 13932u16, 13939u16, 13946u16, 13953u16, 13960u16, 13967u16, 13974u16, 13982u16,
+    13990u16, 13999u16, 14008u16, 14017u16, 14025u16, 14032u16, 14039u16, 14047u16, 14055u16, 14064u16, 14073u16, 14082u16,
+    14090u16, 14098u16, 14111u16, 14119u16, 14128u16, 14137u16, 14145u16, 14153u16, 14161u16, 14168u16, 14176u16, 14183u16,
+    14191u16, 14199u16, 14207u16, 14214u16, 14221u16, 14228u16, 14236u16, 14244u16, 14252u16, 14259u16, 14266u16, 14274u16,
+    14281u16, 14289u16, 14297u16, 14305u16, 14312u16, 14319u16, 14326u16, 14333u16, 14341u16, 14353u16, 14361u16, 14372u16,
+    14380u16, 14389u16, 14398u16, 14405u16, 14416u16, 14427u16, 14434u16, 14443u16, 14452u16, 14461u16, 14470u16, 14480u16,
+    14490u16, 14500u16, 14510u16, 14521u16, 14532u16, 14544u16, 14555u16, 14566u16, 14577u16, 14589u16, 14600u16, 14606u16,
+    14613u16, 14620u16, 14629u16, 14638u16, 14647u16, 14656u16, 14665u16, 14674u16, 14683u16, 14692u16, 14701u16, 14710u16,
+    14719u16, 14728u16, 14737u16, 14744u16, 14751u16, 14758u16, 14765u16, 14775u16, 14785u16, 14795u16, 14805u16, 14815u16,
+    14825u16, 14837u16, 14849u16, 14861u16, 14873u16, 14885u16, 14897u16, 14909u16, 14921u16, 14930u16, 14939u16, 14948u16,
+    14957u16, 14968u16, 14979u16, 14990u16, 15001u16, 15012u16, 15023u16, 15034u16, 15045u16, 15056u16, 15065u16, 15074u16,
+    15083u16, 15092u16, 15102u16, 15112u16, 15122u16, 15132u16, 15142u16, 15152u16, 15161u16, 15173u16, 15185u16, 15200u16,
+    15215u16, 15234u16, 15253u16, 15268u16, 15283u16, 15298u16, 15313u16, 15328u16, 15343u16, 15355u16, 15367u16, 15379u16,
+    15391u16, 15404u16, 15415u16, 15426u16, 15437u16, 15448u16, 15456u16, 15464u16, 15473u16, 15482u16, 15492u16, 15501u16,
+    15511u16, 15519u16, 15527u16, 15535u16, 15543u16, 15551u16, 15559u16, 15568u16, 15575u16, 15582u16, 15589u16, 15597u16,
+    15605u16, 15612u16, 15619u16, 15626u16, 15634u16, 15642u16, 15651u16, 15660u16, 15669u16, 15679u16, 15689u16, 15699u16,
+    15709u16, 15716u16, 15723u16, 15732u16, 15743u16, 15748u16, 15755u16, 15764u16, 15773u16, 15782u16, 15788u16, 15798u16,
+    15806u16, 15813u16, 15819u16, 15825u16, 15831u16, 15838u16, 15845u16, 15852u16, 15859u16, 15864u16, 15871u16, 15876u16,
+    15881u16, 15891u16, 15901u16, 15911u16, 15921u16, 15931u16, 15936u16, 15943u16, 15949u16, 15953u16, 15959u16, 15965u16,
+    15975u16, 15982u16, 15991u16, 15999u16, 16009u16, 16015u16, 16023u16, 16030u16, 16039u16, 16048u16, 16059u16, 16066u16,
+    16075u16, 16082u16, 16088u16, 16096u16, 16104u16, 16116u16, 16123u16, 16134u16, 16144u16, 16150u16, 16161u16,
+]
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// Compare ASCII-lowercased `query` against the canonical lowercase entry `idx`.
+/// Returns `< 0` if `query < entry`, `0` if equal, `> 0` if `query > entry`.
+priv fn cmp_entry(query: [u8], table: [u8], idx: u64) -> i32 {
+    let start = MNEMONIC_OFFSETS[idx].to_u64()
+    let end = MNEMONIC_OFFSETS[idx + 1].to_u64() - 1
+    let elen = end - start
+    let qlen = query.len()
+    let common = if qlen < elen { qlen } else { elen }
+    for i in 0u64..common {
+        let qb = ascii_lower(query[i])
+        let eb = table[start + i]
+        if qb < eb { return -1i32 }
+        if qb > eb { return 1i32 }
+    }
+    if qlen < elen { -1i32 } else if qlen > elen { 1i32 } else { 0i32 }
+}
+
+/// Return the canonical lowercase x86-64 mnemonic string (e.g. `"add"`, `"vfmadd213ps"`).
+/// Every canonical mnemonic is <= 18 bytes and fits inline in Blood's SSO `str`.
+pub fn Mnemonic.to_name(m: Mnemonic) -> str {
+    let idx = m.to_u16().to_u64()
+    let start = MNEMONIC_OFFSETS[idx].to_u64()
+    let end = MNEMONIC_OFFSETS[idx + 1].to_u64() - 1
+    let s: view str = MNEMONIC_NAMES[start..end]
+    s.to_owned()
+}
+
+/// Look up a mnemonic by ASCII name (case-insensitive). Returns `.Some(.Invalid)` for
+/// `"invalid"` (present in `db/isa_coverage.tsv`) and `.None` for unknown names.
+pub fn Mnemonic.from_name(name: str) -> Option<Mnemonic> {
+    let q: [u8] = name
+    if q.is_empty() || q.len() > 32 { return .None }
+    let table: [u8] = MNEMONIC_NAMES
+    if cmp_entry(q, table, 0) == 0i32 {
+        return .Some(.Invalid)
+    }
+    let lo: u64 = 1
+    let hi: u64 = MNEMONIC_COUNT
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let c = cmp_entry(q, table, mid)
+        if c == 0i32 {
+            return Mnemonic.from_u16(mid.to_u16())
+        } else if c < 0i32 {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    .None
+}
+
+/// Look up a mnemonic by ASCII name (case-insensitive), returning `Mnemonic.Invalid` when unknown.
+pub fn Mnemonic.from_name_or_invalid(name: str) -> Mnemonic {
+    Mnemonic.from_name(name) ?? .Invalid
+}
+
+impl std.Show for Mnemonic {
+    fn show(x: Mnemonic, mut s: str) {
+        s.push(x.to_name())
+    }
+}

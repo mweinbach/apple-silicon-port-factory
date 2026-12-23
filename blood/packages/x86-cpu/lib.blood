@@ -1,0 +1,581 @@
+namespace x86_cpu
+
+// Architectural GPR array indices matching `crates/x86-runtime/src/emu/cpu.rs`.
+pub const GPR_RAX: u64 = 0
+pub const GPR_RCX: u64 = 1
+pub const GPR_RDX: u64 = 2
+pub const GPR_RBX: u64 = 3
+pub const GPR_RSP: u64 = 4
+pub const GPR_RBP: u64 = 5
+pub const GPR_RSI: u64 = 6
+pub const GPR_RDI: u64 = 7
+pub const GPR_R8: u64 = 8
+pub const GPR_R9: u64 = 9
+pub const GPR_R10: u64 = 10
+pub const GPR_R11: u64 = 11
+pub const GPR_R12: u64 = 12
+pub const GPR_R13: u64 = 13
+pub const GPR_R14: u64 = 14
+pub const GPR_R15: u64 = 15
+
+/// Synthetic return sentinel placed on the guest stack by region entry stubs.
+pub const RET_SENTINEL: u64 = 0xDEAD_BEEF_CAFE_0000u64
+
+/// Fixed bits always set in synthesized `RFLAGS` (bit 1 reserved = 1, bit 9 IF = 1).
+pub const RFLAGS_FIXED_MASK: u32 = 0x202u32
+
+// `JitScratch.tsc_mode` raw encodings (matches `#[repr(u8)] enum TscMode` in `jit.rs`).
+pub const TSC_MODE_NATIVE_ECV: u8 = 0u8
+pub const TSC_MODE_NATIVE: u8 = 1u8
+pub const TSC_MODE_SCALED: u8 = 2u8
+pub const TSC_MODE_FROZEN: u8 = 3u8
+pub const TSC_MODE_FROM_24MHZ: u8 = 6u8
+pub const TSC_MODE_SCALED_ECV: u8 = 10u8
+pub const TSC_MODE_FROM_24MHZ_ECV: u8 = 14u8
+
+// Translated-block exit reason codes (matches `jit.rs`).
+pub const EXIT_RIP: u64 = 0u64
+pub const EXIT_CALL: u64 = 1u64
+pub const EXIT_JMP: u64 = 2u64
+pub const EXIT_JCC: u64 = 3u64
+pub const EXIT_SIDE: u64 = 4u64
+
+/// Scratch area embedded in `Cpu` and shared with translated ARM64 code.
+/// ABI-matched to `#[repr(C)] struct JitScratch` in `crates/x86-runtime/src/emu/jit.rs`
+/// on 64-bit targets (`usize` fields are represented as `u64`).
+@repr(C)
+@derive(Eq)
+pub struct JitScratch {
+    pub budget: i64
+    pub target: u64
+    pub table: u64
+    pub mul: u64
+    pub codegen: u64
+    pub atomic_locks: u64
+    pub x87_state: u64
+    pub teb: u64
+    pub ctx_sp: u64
+    pub ctx_blocks: u64
+    pub ctx_prof: u64
+    pub ctx_entry: u64
+    pub ctx_vagen: u64
+    pub ras: u64
+    pub ctx_ras_cell: u64
+    pub aot_dir: u64
+    pub aot_probe_hits: u64
+    pub tsc_mode: u8
+    pub lb_on: u8
+    pub pad_dirty: u16
+    pub mxcsr: u32
+    pub host_fpcr: u64
+    pub x87_helpers: u64
+    pub avx512_state: u64
+    pub avx512_helper: u64
+    pub entropy_fn: u64
+    pub sys_helpers: u64
+    pub x87_cw: u64
+    pub ic_table: u64
+    pub switch_yield_ctr: u32
+    pub plain_call_hits: u64
+    pub ymm_dirty: u16
+    pub zmm_hi_dirty: u16
+}
+
+/// Pure default `JitScratch` (`mxcsr = 0x1F80`, `tsc_mode = TSC_MODE_NATIVE`, `lb_on = 1`;
+/// host-pointer slots remain `0` until wired by the runtime layer).
+pub fn JitScratch.new() -> JitScratch {
+    JitScratch {
+        budget: 0i64
+        target: 0u64
+        table: 0u64
+        mul: 0u64
+        codegen: 0u64
+        atomic_locks: 0u64
+        x87_state: 0u64
+        teb: 0u64
+        ctx_sp: 0u64
+        ctx_blocks: 0u64
+        ctx_prof: 0u64
+        ctx_entry: 0u64
+        ctx_vagen: 0u64
+        ras: 0u64
+        ctx_ras_cell: 0u64
+        aot_dir: 0u64
+        aot_probe_hits: 0u64
+        tsc_mode: TSC_MODE_NATIVE
+        lb_on: 1u8
+        pad_dirty: 0u16
+        mxcsr: MXCSR_DEFAULT
+        host_fpcr: 0u64
+        x87_helpers: 0u64
+        avx512_state: 0u64
+        avx512_helper: 0u64
+        entropy_fn: 0u64
+        sys_helpers: 0u64
+        x87_cw: 0u64
+        ic_table: 0u64
+        switch_yield_ctr: 0u32
+        plain_call_hits: 0u64
+        ymm_dirty: 0u16
+        zmm_hi_dirty: 0u16
+    }
+}
+
+/// Guest x86-64 CPU state, byte-for-byte ABI-matched to `#[repr(C)] pub struct Cpu` in
+/// `crates/x86-runtime/src/emu/cpu.rs` on 64-bit little-endian ARM64/AAPCS64.
+///
+/// Because Blood `0.0.19` lacks `u128`, `xmm` and `ymm_hi` store 16 little-endian `(lo, hi)`
+/// `u64` pairs (`[u64; 32]` each) and `@align(16)` preserves Rust's 16-byte `u128` alignment
+/// (giving `size_of<Cpu>() == 0x390` = 912 bytes and `align_of<Cpu>() == 16`).
+/// Architectural x87/MMX state lives in the separate `X87State` referenced by `jx.x87_state`.
+@repr(C)
+@align(16)
+@derive(Eq)
+pub struct Cpu {
+    pub gpr: [u64; 16]
+    pub xmm: [u64; 32]
+    pub ymm_hi: [u64; 32]
+    pub rip: u64
+    pub cf: bool
+    pub zf: bool
+    pub sf: bool
+    pub of: bool
+    /// Parity-flag source byte: `PF` is set iff this byte has an even number of 1 bits.
+    pub pfv: u8
+    /// Direction flag (`STD`/`CLD`).
+    pub df: bool
+    /// Width of the last write per GPR (`8` or `16` for partial writes; `64` or `0` for full).
+    pub last_bits: [u8; 16]
+    pub jx: JitScratch
+}
+
+// Explicit C-ABI field offsets within `JitScratch` (Blood 0.0.19 lacks `offset_of`).
+pub const OFF_JX_BUDGET: u64 = 0x000u64
+pub const OFF_JX_TARGET: u64 = 0x008u64
+pub const OFF_JX_TABLE: u64 = 0x010u64
+pub const OFF_JX_MUL: u64 = 0x018u64
+pub const OFF_JX_CODEGEN: u64 = 0x020u64
+pub const OFF_JX_ATOMIC_LOCKS: u64 = 0x028u64
+pub const OFF_JX_X87_STATE: u64 = 0x030u64
+pub const OFF_JX_TEB: u64 = 0x038u64
+pub const OFF_JX_CTX_SP: u64 = 0x040u64
+pub const OFF_JX_CTX_BLOCKS: u64 = 0x048u64
+pub const OFF_JX_CTX_PROF: u64 = 0x050u64
+pub const OFF_JX_CTX_ENTRY: u64 = 0x058u64
+pub const OFF_JX_CTX_VAGEN: u64 = 0x060u64
+pub const OFF_JX_RAS: u64 = 0x068u64
+pub const OFF_JX_CTX_RAS_CELL: u64 = 0x070u64
+pub const OFF_JX_AOT_DIR: u64 = 0x078u64
+pub const OFF_JX_AOT_PROBE_HITS: u64 = 0x080u64
+pub const OFF_JX_TSC_MODE: u64 = 0x088u64
+pub const OFF_JX_LB_ON: u64 = 0x089u64
+pub const OFF_JX_PAD_DIRTY: u64 = 0x08Au64
+pub const OFF_JX_MXCSR: u64 = 0x08Cu64
+pub const OFF_JX_HOST_FPCR: u64 = 0x090u64
+pub const OFF_JX_X87_HELPERS: u64 = 0x098u64
+pub const OFF_JX_AVX512_STATE: u64 = 0x0A0u64
+pub const OFF_JX_AVX512_HELPER: u64 = 0x0A8u64
+pub const OFF_JX_ENTROPY_FN: u64 = 0x0B0u64
+pub const OFF_JX_SYS_HELPERS: u64 = 0x0B8u64
+pub const OFF_JX_X87_CW: u64 = 0x0C0u64
+pub const OFF_JX_IC_TABLE: u64 = 0x0C8u64
+pub const OFF_JX_SWITCH_YIELD_CTR: u64 = 0x0D0u64
+pub const OFF_JX_PLAIN_CALL_HITS: u64 = 0x0D8u64
+pub const OFF_JX_YMM_DIRTY: u64 = 0x0E0u64
+pub const OFF_JX_ZMM_HI_DIRTY: u64 = 0x0E2u64
+pub const JIT_SCRATCH_SIZE_BYTES: u64 = 0x0E8u64
+pub const JIT_SCRATCH_ALIGN_BYTES: u64 = 8u64
+
+// Explicit C-ABI field offsets within `Cpu`.
+pub const OFF_GPR: u64 = 0x000u64
+pub const OFF_XMM: u64 = 0x080u64
+pub const OFF_YMM_HI: u64 = 0x180u64
+pub const OFF_RIP: u64 = 0x280u64
+pub const OFF_CF: u64 = 0x288u64
+pub const OFF_ZF: u64 = 0x289u64
+pub const OFF_SF: u64 = 0x28Au64
+pub const OFF_OF: u64 = 0x28Bu64
+pub const OFF_PFV: u64 = 0x28Cu64
+pub const OFF_DF: u64 = 0x28Du64
+pub const OFF_LAST_BITS: u64 = 0x28Eu64
+pub const OFF_JX: u64 = 0x2A0u64
+
+// Convenience offsets from `&Cpu` into `Cpu.jx` (mirroring `jit.rs`).
+pub const OFF_BUDGET: u64 = OFF_JX + OFF_JX_BUDGET
+pub const OFF_TARGET: u64 = OFF_JX + OFF_JX_TARGET
+pub const OFF_TABLE: u64 = OFF_JX + OFF_JX_TABLE
+pub const OFF_MUL: u64 = OFF_JX + OFF_JX_MUL
+pub const OFF_CODEGEN: u64 = OFF_JX + OFF_JX_CODEGEN
+pub const OFF_ATOMIC_LOCKS: u64 = OFF_JX + OFF_JX_ATOMIC_LOCKS
+pub const OFF_X87_STATE: u64 = OFF_JX + OFF_JX_X87_STATE
+pub const OFF_TEB: u64 = OFF_JX + OFF_JX_TEB
+pub const OFF_CTX_SP: u64 = OFF_JX + OFF_JX_CTX_SP
+pub const OFF_CTX_BLOCKS: u64 = OFF_JX + OFF_JX_CTX_BLOCKS
+pub const OFF_CTX_PROF: u64 = OFF_JX + OFF_JX_CTX_PROF
+pub const OFF_CTX_ENTRY: u64 = OFF_JX + OFF_JX_CTX_ENTRY
+pub const OFF_CTX_VAGEN: u64 = OFF_JX + OFF_JX_CTX_VAGEN
+pub const OFF_RAS: u64 = OFF_JX + OFF_JX_RAS
+pub const OFF_CTX_RAS_CELL: u64 = OFF_JX + OFF_JX_CTX_RAS_CELL
+pub const OFF_AOT_DIR: u64 = OFF_JX + OFF_JX_AOT_DIR
+pub const OFF_AOT_PROBE_HITS: u64 = OFF_JX + OFF_JX_AOT_PROBE_HITS
+pub const OFF_TSC_MODE: u64 = OFF_JX + OFF_JX_TSC_MODE
+pub const OFF_LB_ON: u64 = OFF_JX + OFF_JX_LB_ON
+pub const OFF_MXCSR: u64 = OFF_JX + OFF_JX_MXCSR
+pub const OFF_HOST_FPCR: u64 = OFF_JX + OFF_JX_HOST_FPCR
+pub const OFF_X87_HELPERS: u64 = OFF_JX + OFF_JX_X87_HELPERS
+pub const OFF_AVX512_STATE: u64 = OFF_JX + OFF_JX_AVX512_STATE
+pub const OFF_AVX512_HELPER: u64 = OFF_JX + OFF_JX_AVX512_HELPER
+pub const OFF_ENTROPY_FN: u64 = OFF_JX + OFF_JX_ENTROPY_FN
+pub const OFF_SYS_HELPERS: u64 = OFF_JX + OFF_JX_SYS_HELPERS
+pub const OFF_X87_CW: u64 = OFF_JX + OFF_JX_X87_CW
+pub const OFF_IC_TABLE: u64 = OFF_JX + OFF_JX_IC_TABLE
+pub const OFF_SWITCH_YIELD_CTR: u64 = OFF_JX + OFF_JX_SWITCH_YIELD_CTR
+pub const OFF_PLAIN_CALL_HITS: u64 = OFF_JX + OFF_JX_PLAIN_CALL_HITS
+pub const OFF_YMM_DIRTY: u64 = OFF_JX + OFF_JX_YMM_DIRTY
+pub const OFF_ZMM_HI_DIRTY: u64 = OFF_JX + OFF_JX_ZMM_HI_DIRTY
+
+pub const CPU_SIZE_BYTES: u64 = 0x390u64
+pub const CPU_ALIGN_BYTES: u64 = 16u64
+
+/// Construct a zeroed `Cpu` (`pfv = 1` so `pf() == false`, `last_bits = [64; 16]`,
+/// `jx = JitScratch.new()` with `mxcsr = 0x1F80`).
+pub fn Cpu.new() -> Cpu {
+    Cpu {
+        gpr: [0u64; 16]
+        xmm: [0u64; 32]
+        ymm_hi: [0u64; 32]
+        rip: 0u64
+        cf: false
+        zf: false
+        sf: false
+        of: false
+        pfv: 1u8
+        df: false
+        last_bits: [64u8; 16]
+        jx: JitScratch.new()
+    }
+}
+
+/// Alias matching `Cpu::new_zeroed` in `cpu.rs` (with `jx.teb = 0` in this pure package).
+pub fn Cpu.new_zeroed() -> Cpu {
+    Cpu.new()
+}
+
+/// Reset `cpu` back to `Cpu.new()`.
+pub fn Cpu.reset(mut cpu: Cpu) {
+    cpu = Cpu.new()
+}
+
+/// Current guest `MXCSR` value.
+pub fn Cpu.mxcsr(cpu: Cpu) -> u32 {
+    cpu.jx.mxcsr
+}
+
+/// Update guest `MXCSR`, masking to the architectural low 16 bits.
+pub fn Cpu.set_mxcsr(mut cpu: Cpu, value: u32) {
+    cpu.jx.mxcsr = value & MXCSR_MASK
+}
+
+/// x86 `PF`: `true` iff the low result byte `pfv` has an even number of 1 bits.
+pub fn Cpu.pf(cpu: Cpu) -> bool {
+    (cpu.pfv.popcount() & 1u8) == 0u8
+}
+
+/// Set the lazy parity-flag source byte to represent `pf`.
+pub fn Cpu.set_pf(mut cpu: Cpu, pf: bool) {
+    cpu.pfv = if pf { 0u8 } else { 1u8 }
+}
+
+priv fn bit_u32(cond: bool, shift: u32) -> u32 {
+    if cond { 1u32 << shift } else { 0u32 }
+}
+
+/// Pack `Cpu` flags into architectural 32-bit `EFLAGS`/`RFLAGS` (with fixed bits `0x202`).
+pub fn Cpu.rflags(cpu: Cpu) -> u32 {
+    RFLAGS_FIXED_MASK
+        | bit_u32(cpu.cf, 0u32)
+        | bit_u32(cpu.pf(), 2u32)
+        | bit_u32(cpu.zf, 6u32)
+        | bit_u32(cpu.sf, 7u32)
+        | bit_u32(cpu.df, 10u32)
+        | bit_u32(cpu.of, 11u32)
+}
+
+/// Unpack architectural `RFLAGS` bits (`CF`, `PF`, `ZF`, `SF`, `DF`, `OF`) into `cpu`.
+pub fn Cpu.set_rflags(mut cpu: Cpu, flags: u32) {
+    cpu.cf = (flags & 1u32) != 0u32
+    cpu.set_pf(((flags >> 2) & 1u32) != 0u32)
+    cpu.zf = ((flags >> 6) & 1u32) != 0u32
+    cpu.sf = ((flags >> 7) & 1u32) != 0u32
+    cpu.df = ((flags >> 10) & 1u32) != 0u32
+    cpu.of = ((flags >> 11) & 1u32) != 0u32
+}
+
+/// Evaluate an x86-64 `CondCode` against the current flags (`CondCode.None` returns `false`).
+pub fn Cpu.eval_cond(cpu: Cpu, cc: x86_ir.CondCode) -> bool {
+    match cc {
+        .O => cpu.of
+        .NO => !cpu.of
+        .B => cpu.cf
+        .AE => !cpu.cf
+        .E => cpu.zf
+        .NE => !cpu.zf
+        .BE => cpu.cf || cpu.zf
+        .A => !cpu.cf && !cpu.zf
+        .S => cpu.sf
+        .NS => !cpu.sf
+        .P => cpu.pf()
+        .NP => !cpu.pf()
+        .L => cpu.sf != cpu.of
+        .GE => cpu.sf == cpu.of
+        .LE => cpu.zf || (cpu.sf != cpu.of)
+        .G => !cpu.zf && (cpu.sf == cpu.of)
+        .None => false
+    }
+}
+
+/// Read an 8/16/32/64-bit GPR (including `AH`/`CH`/`DH`/`BH`). Returns `0` for non-GPRs.
+pub fn Cpu.read_gpr(cpu: Cpu, r: x86_ir.Reg) -> u64 {
+    if !r.is_gpr() { return 0u64 }
+    let idx = r.index().to_u64()
+    let v = cpu.gpr[idx]
+    match r.bit_width() {
+        64u16 => v
+        32u16 => v & 0xFFFF_FFFFu64
+        16u16 => v & 0xFFFFu64
+        8u16 => if r.is_high8() { (v >> 8) & 0xFFu64 } else { v & 0xFFu64 }
+        _ => v
+    }
+}
+
+/// Write an 8/16/32/64-bit GPR (including `AH`/`CH`/`DH`/`BH`), zero-extending 32-bit
+/// writes to 64 bits, preserving untouched upper/lower bits on 8/16-bit writes, and
+/// updating `last_bits` identically to `cpu.rs::set_reg`. No-op for non-GPRs.
+pub fn Cpu.write_gpr(mut cpu: Cpu, r: x86_ir.Reg, val: u64) {
+    if !r.is_gpr() { return }
+    let idx = r.index().to_u64()
+    let bits = r.bit_width()
+    let hi8 = r.is_high8()
+    cpu.last_bits[idx] = if bits == 8u16 && !hi8 {
+        8u8
+    } else if bits == 16u16 {
+        16u8
+    } else {
+        64u8
+    }
+    match bits {
+        64u16 => cpu.gpr[idx] = val
+        32u16 => cpu.gpr[idx] = val & 0xFFFF_FFFFu64
+        16u16 => cpu.gpr[idx] = (cpu.gpr[idx] & (std.u64.MAX ^ 0xFFFFu64)) | (val & 0xFFFFu64)
+        8u16 => if hi8 {
+            cpu.gpr[idx] = (cpu.gpr[idx] & (std.u64.MAX ^ 0xFF00u64)) | ((val & 0xFFu64) << 8)
+        } else {
+            cpu.gpr[idx] = (cpu.gpr[idx] & (std.u64.MAX ^ 0xFFu64)) | (val & 0xFFu64)
+        }
+        _ => {}
+    }
+}
+
+/// Read GPR `idx & 15` masked to `last_bits[idx]` when the last write was partial (`8` or `16`).
+pub fn Cpu.abi_gpr(cpu: Cpu, idx: u8) -> u64 {
+    let i = (idx & 15u8).to_u64()
+    match cpu.last_bits[i] {
+        8u8 => cpu.gpr[i] & 0xFFu64
+        16u8 => cpu.gpr[i] & 0xFFFFu64
+        _ => cpu.gpr[i]
+    }
+}
+
+priv fn width_mask(bits: u32) -> u64 {
+    if bits == 0u32 {
+        0u64
+    } else if bits >= 64u32 {
+        std.u64.MAX
+    } else {
+        (1u64 << bits.to_u64()) - 1u64
+    }
+}
+
+priv fn width_sign_bit(bits: u32) -> u64 {
+    if bits == 0u32 {
+        0u64
+    } else if bits >= 64u32 {
+        1u64 << 63
+    } else {
+        1u64 << (bits - 1u32).to_u64()
+    }
+}
+
+/// Update flags for logical operations (`AND`/`OR`/`XOR`/`TEST`) at width `bits` (`8/16/32/64`).
+pub fn Cpu.update_flags_logic(mut cpu: Cpu, res: u64, bits: u32) {
+    let r = res & width_mask(bits)
+    let sign_bit = width_sign_bit(bits)
+    cpu.cf = false
+    cpu.of = false
+    cpu.zf = r == 0u64
+    cpu.sf = (r & sign_bit) != 0u64
+    cpu.pfv = (r & 0xFFu64).to_u8()
+}
+
+/// Compute wrapping `a + b` at width `bits`, update `CF`/`ZF`/`SF`/`OF`/`pfv`, and return the masked result.
+@overflow(wrap)
+pub fn Cpu.update_flags_add(mut cpu: Cpu, a: u64, b: u64, bits: u32) -> u64 {
+    let mask = width_mask(bits)
+    let ua = a & mask
+    let ub = b & mask
+    let sign_bit = width_sign_bit(bits)
+    let res = (ua + ub) & mask
+    cpu.cf = res < ua
+    cpu.zf = res == 0u64
+    cpu.sf = (res & sign_bit) != 0u64
+    cpu.of = ((ua ^ res) & (ub ^ res) & sign_bit) != 0u64
+    cpu.pfv = (res & 0xFFu64).to_u8()
+    res
+}
+
+/// Compute wrapping `a - b` at width `bits`, update `CF`/`ZF`/`SF`/`OF`/`pfv`, and return the masked result.
+@overflow(wrap)
+pub fn Cpu.update_flags_sub(mut cpu: Cpu, a: u64, b: u64, bits: u32) -> u64 {
+    let mask = width_mask(bits)
+    let ua = a & mask
+    let ub = b & mask
+    let sign_bit = width_sign_bit(bits)
+    let res = (ua - ub) & mask
+    cpu.cf = ua < ub
+    cpu.zf = res == 0u64
+    cpu.sf = (res & sign_bit) != 0u64
+    cpu.of = ((ua ^ ub) & (ua ^ res) & sign_bit) != 0u64
+    cpu.pfv = (res & 0xFFu64).to_u8()
+    res
+}
+
+/// Compute the pure effective virtual address of `mem` (handling `RIP`-relative addressing,
+/// 32-bit address-size override truncation, and `GS` + `cpu.jx.teb`).
+@overflow(wrap)
+pub fn Cpu.eff_addr(cpu: Cpu, mem: x86_ir.MemOp, next_ip: u64) -> u64 {
+    let addr: u64 = mem.disp.to_u64()
+    let is_a32 = false
+    if !mem.base.is_none() {
+        if mem.base == .RIP {
+            addr += next_ip
+        } else if mem.base == .EIP {
+            addr += next_ip & 0xFFFF_FFFFu64
+            is_a32 = true
+        } else {
+            if mem.base.is_gpr() && mem.base.bit_width() == 32u16 {
+                is_a32 = true
+            }
+            addr += cpu.read_gpr(mem.base)
+        }
+    }
+    if !mem.index.is_none() {
+        if mem.index.is_gpr() && mem.index.bit_width() == 32u16 {
+            is_a32 = true
+        }
+        let scale = if mem.scale == 0u8 { 1u64 } else { mem.scale.to_u64() }
+        addr += cpu.read_gpr(mem.index) * scale
+    }
+    if is_a32 {
+        addr &= 0xFFFF_FFFFu64
+    }
+    if mem.seg == .GS {
+        addr += cpu.jx.teb
+    }
+    addr
+}
+
+// -----------------------------------------------------------------------------
+// XMM0..15 and YMM0..15 accessors (little-endian `u64` pairs)
+// -----------------------------------------------------------------------------
+
+/// Read `XMM[idx]` (`idx < 16`) as `(lo, hi)` (returns `(0, 0)` when `idx >= 16`).
+pub fn Cpu.xmm_get(cpu: Cpu, idx: u8) -> (u64, u64) {
+    if idx >= 16u8 { return (0u64, 0u64) }
+    let base = idx.to_u64() * 2u64
+    (cpu.xmm[base], cpu.xmm[base + 1u64])
+}
+
+/// Write `XMM[idx]` (`idx < 16`) as `(lo, hi)` without modifying `ymm_hi` (legacy SSE semantics).
+pub fn Cpu.xmm_set(mut cpu: Cpu, idx: u8, lo: u64, hi: u64) {
+    if idx >= 16u8 { return }
+    let base = idx.to_u64() * 2u64
+    cpu.xmm[base] = lo
+    cpu.xmm[base + 1u64] = hi
+}
+
+/// Read the upper 128 bits (`[255:128]`) of `YMM[idx]` (`idx < 16`) as `(lo, hi)`.
+pub fn Cpu.ymm_hi_get(cpu: Cpu, idx: u8) -> (u64, u64) {
+    if idx >= 16u8 { return (0u64, 0u64) }
+    let base = idx.to_u64() * 2u64
+    (cpu.ymm_hi[base], cpu.ymm_hi[base + 1u64])
+}
+
+/// Write the upper 128 bits of `YMM[idx]` (`idx < 16`) and update `cpu.jx.ymm_dirty`.
+/// (Does not clear out-of-line `Avx512State::zmm_hi`, which lives outside this pure package.)
+pub fn Cpu.ymm_hi_set(mut cpu: Cpu, idx: u8, lo: u64, hi: u64) {
+    if idx >= 16u8 { return }
+    let base = idx.to_u64() * 2u64
+    cpu.ymm_hi[base] = lo
+    cpu.ymm_hi[base + 1u64] = hi
+    let bit = 1u16 << idx.to_u16()
+    if lo != 0u64 || hi != 0u64 {
+        cpu.jx.ymm_dirty |= bit
+    } else {
+        cpu.jx.ymm_dirty &= std.u16.MAX ^ bit
+    }
+}
+
+/// Zero the upper 128 bits of `YMM[idx]` (`idx < 16`) and clear its `ymm_dirty` bit.
+pub fn Cpu.ymm_hi_clear(mut cpu: Cpu, idx: u8) {
+    cpu.ymm_hi_set(idx, 0u64, 0u64)
+}
+
+/// Zero all 16 `ymm_hi` halves (`vzeroupper`) and clear `cpu.jx.ymm_dirty`.
+pub fn Cpu.ymm_hi_clear_all(mut cpu: Cpu) {
+    cpu.ymm_hi = [0u64; 32]
+    cpu.jx.ymm_dirty = 0u16
+}
+
+/// Read all 256 bits of `YMM[idx]` (`idx < 16`) as `(w0, w1, w2, w3)` in little-endian lane order.
+pub fn Cpu.ymm_get(cpu: Cpu, idx: u8) -> (u64, u64, u64, u64) {
+    let (w0, w1) = cpu.xmm_get(idx)
+    let (w2, w3) = cpu.ymm_hi_get(idx)
+    (w0, w1, w2, w3)
+}
+
+/// Write all 256 bits of `YMM[idx]` (`idx < 16`) and update `cpu.jx.ymm_dirty`.
+pub fn Cpu.ymm_set(mut cpu: Cpu, idx: u8, w0: u64, w1: u64, w2: u64, w3: u64) {
+    cpu.xmm_set(idx, w0, w1)
+    cpu.ymm_hi_set(idx, w2, w3)
+}
+
+/// Destination encoding semantics for `Cpu.write_vec`.
+@repr(u8)
+@derive(Copy, Eq, Hash, Show)
+pub enum VecWriteKind {
+    /// Legacy 128-bit SSE write: updates `xmm[idx]` and preserves `ymm_hi[idx]`.
+    LegacySse
+    /// VEX.128 write: updates `xmm[idx]` and zeroes `ymm_hi[idx]`.
+    Vex128
+    /// VEX.256 write: updates both `xmm[idx]` and `ymm_hi[idx]`.
+    Vex256
+}
+
+/// Write a vector result matching `cpu.rs::vdst` according to `kind`.
+pub fn Cpu.write_vec(
+    mut cpu: Cpu,
+    idx: u8,
+    kind: VecWriteKind,
+    lo: u64,
+    hi: u64,
+    ylo: u64,
+    yhi: u64,
+) {
+    if idx >= 16u8 { return }
+    cpu.xmm_set(idx, lo, hi)
+    match kind {
+        .LegacySse => {}
+        .Vex128 => cpu.ymm_hi_clear(idx)
+        .Vex256 => cpu.ymm_hi_set(idx, ylo, yhi)
+    }
+}

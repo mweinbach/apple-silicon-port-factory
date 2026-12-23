@@ -1,0 +1,196 @@
+namespace x86_cpu
+
+/// Guest `XCR0` value (x87, SSE, AVX upper halves; matches `crates/x86-runtime/src/emu/cpuid.rs`).
+pub const CPUID_XCR0: u32 = 7u32
+/// Byte offset of `YMM_Hi128` inside the standard `XSAVE` save area.
+pub const CPUID_YMM_OFFSET: u32 = 576u32
+/// Total `XSAVE` save-area size in bytes (`576 + 16 * 16`).
+pub const CPUID_XSAVE_SIZE: u32 = CPUID_YMM_OFFSET + 16u32 * 16u32
+
+// 47 ASCII bytes; byte 47 is the terminating NUL (`48` bytes across leaves 0x8000_0002..=0x8000_0004).
+priv const CPUID_BRAND_TEXT: str = "Apple Silicon x86-64 Translation Runtime       "
+
+/// Four 32-bit registers returned by `CPUID`.
+@derive(Copy, Eq, Hash)
+pub struct CpuidResult {
+    pub eax: u32
+    pub ebx: u32
+    pub ecx: u32
+    pub edx: u32
+}
+
+pub fn CpuidResult.zero() -> CpuidResult {
+    CpuidResult { eax: 0u32, ebx: 0u32, ecx: 0u32, edx: 0u32 }
+}
+
+priv fn flag_u32(cond: bool) -> u32 {
+    if cond { 1u32 } else { 0u32 }
+}
+
+/// Exact `n.next_power_of_two().ilog2()` for `n >= 1`.
+priv fn next_pow2_ilog2(n: u32) -> u32 {
+    if n <= 1u32 { return 0u32 }
+    32u32 - (n - 1u32).leading_zeros()
+}
+
+priv fn brand_byte(index: u64) -> u8 {
+    if index >= 47u64 { return 0u8 }
+    CPUID_BRAND_TEXT.byte(index)
+}
+
+priv fn brand_u32(offset: u64) -> u32 {
+    brand_byte(offset).to_u32()
+        | (brand_byte(offset + 1u64).to_u32() << 8)
+        | (brand_byte(offset + 2u64).to_u32() << 16)
+        | (brand_byte(offset + 3u64).to_u32() << 24)
+}
+
+/// Pure, deterministic port of `crates/x86-runtime/src/emu/cpuid.rs::query`.
+/// Caller supplies probed `features`, `topo`, and calling-thread `apic_id` (reduced modulo
+/// clamped `cores = clamp(topo.guest_logical, 1, 64)`).
+pub fn cpuid_leaf(
+    leaf: u32,
+    subleaf: u32,
+    features: HostFeatures,
+    topo: CpuTopology,
+    apic_id: u32,
+) -> CpuidResult {
+    let cores = std.num.clamp(topo.guest_logical, 1u32, 64u32)
+    let apic = apic_id % cores
+    if leaf == 0u32 {
+        // GenuineIntel
+        return CpuidResult {
+            eax: 0x1Fu32
+            ebx: 0x756E_6547u32
+            ecx: 0x6C65_746Eu32
+            edx: 0x4965_6E69u32
+        }
+    }
+    if leaf == 1u32 {
+        // Advertise only extensions whose instructions and XSAVE/YMM state are implemented.
+        let ecx = 1u32
+            | (flag_u32(features.has(HostFeatures.PMULL)) << 1)
+            | (1u32 << 9) | (1u32 << 12) | (1u32 << 13) | (1u32 << 19)
+            | (flag_u32(features.has(HostFeatures.CRC32)) << 20)
+            | (1u32 << 22) | (1u32 << 23)
+            | (flag_u32(features.has(HostFeatures.AES)) << 25)
+            | (1u32 << 26) | (1u32 << 27) | (1u32 << 28) | (1u32 << 29)
+            | (1u32 << 30)
+        let edx = (1u32 << 4) | (1u32 << 8) | (1u32 << 15)
+            | (1u32 << 23) | (1u32 << 24) | (1u32 << 25) | (1u32 << 26)
+            | (flag_u32(cores > 1u32) << 28)
+        return CpuidResult {
+            eax: 0x0009_06EAu32
+            ebx: (apic << 24) | (cores << 16)
+            ecx
+            edx
+        }
+    }
+    if leaf == 4u32 && subleaf <= 3u32 {
+        let line = std.num.max(topo.cache_line_bytes, 64u32)
+        let ways = 8u32
+        let (kind, level, size, sharing) = match subleaf {
+            0u32 => (1u32, 1u32, topo.l1d_bytes, 1u32)
+            1u32 => (2u32, 1u32, topo.l1i_bytes, 1u32)
+            2u32 => (3u32, 2u32, topo.l2_bytes, cores)
+            _ => (3u32, 3u32, topo.l3_bytes, cores)
+        }
+        let denom = ways.to_u64() * line.to_u64()
+        let sets = std.num.max((size.to_u64() / denom).to_u32(), 1u32)
+        let eax = kind | (level << 5) | (1u32 << 8) | ((sharing - 1u32) << 14) | ((cores - 1u32) << 26)
+        return CpuidResult {
+            eax
+            ebx: ((ways - 1u32) << 22) | (line - 1u32)
+            ecx: sets - 1u32
+            edx: 0u32
+        }
+    }
+    if leaf == 7u32 && subleaf == 0u32 {
+        let has_sha = features.has(HostFeatures.SHA1 | HostFeatures.SHA256)
+        let ebx = (1u32 << 3) | (1u32 << 5) | (1u32 << 8) | (1u32 << 9) | (1u32 << 13)
+            | (1u32 << 18) | (1u32 << 19)
+            | (flag_u32(has_sha) << 29)
+        let ecx = (1u32 << 8)
+            | (flag_u32(features.has(HostFeatures.AES)) << 9)
+            | (flag_u32(features.has(HostFeatures.PMULL)) << 10)
+        let edx = 1u32 << 14
+        return CpuidResult { eax: 1u32, ebx, ecx, edx }
+    }
+    if leaf == 7u32 && subleaf == 1u32 {
+        // AVX-VNNI (VEX 128/256)
+        return CpuidResult { eax: 1u32 << 4, ebx: 0u32, ecx: 0u32, edx: 0u32 }
+    }
+    if leaf == 0xBu32 || leaf == 0x1Fu32 {
+        return match subleaf {
+            0u32 => CpuidResult { eax: 0u32, ebx: 1u32, ecx: 1u32 << 8, edx: apic }
+            1u32 => CpuidResult {
+                eax: next_pow2_ilog2(cores)
+                ebx: cores
+                ecx: (2u32 << 8) | 1u32
+                edx: apic
+            }
+            _ => CpuidResult { eax: 0u32, ebx: 0u32, ecx: subleaf & 0xFFu32, edx: apic }
+        }
+    }
+    if leaf == 0xDu32 {
+        return match subleaf {
+            0u32 => CpuidResult { eax: CPUID_XCR0, ebx: CPUID_XSAVE_SIZE, ecx: CPUID_XSAVE_SIZE, edx: 0u32 }
+            1u32 => CpuidResult { eax: 3u32, ebx: CPUID_XSAVE_SIZE, ecx: 0u32, edx: 0u32 }
+            2u32 => CpuidResult { eax: 256u32, ebx: CPUID_YMM_OFFSET, ecx: 0u32, edx: 0u32 }
+            _ => CpuidResult.zero()
+        }
+    }
+    if leaf == 0x8000_0000u32 {
+        return CpuidResult { eax: 0x8000_0008u32, ebx: 0u32, ecx: 0u32, edx: 0u32 }
+    }
+    if leaf == 0x8000_0001u32 {
+        return CpuidResult {
+            eax: 0u32
+            ebx: 0u32
+            ecx: 0x121u32
+            edx: (1u32 << 11) | (1u32 << 20) | (1u32 << 27) | (1u32 << 29)
+        }
+    }
+    if leaf >= 0x8000_0002u32 && leaf <= 0x8000_0004u32 {
+        let start = (leaf - 0x8000_0002u32).to_u64() * 16u64
+        return CpuidResult {
+            eax: brand_u32(start)
+            ebx: brand_u32(start + 4u64)
+            ecx: brand_u32(start + 8u64)
+            edx: brand_u32(start + 12u64)
+        }
+    }
+    if leaf == 0x8000_0008u32 {
+        let apic_bits = std.num.min(next_pow2_ilog2(cores), 15u32)
+        let ecx = (apic_bits << 12) | ((cores - 1u32) & 0xFFu32)
+        return CpuidResult {
+            eax: (48u32 << 8) | 48u32
+            ebx: 0u32
+            ecx
+            edx: 0u32
+        }
+    }
+    CpuidResult.zero()
+}
+
+/// Convenience `cpuid_leaf` with conservative empty `HostFeatures`, default topology, and `apic_id = 0`.
+pub fn cpuid_leaf_default(leaf: u32, subleaf: u32) -> CpuidResult {
+    cpuid_leaf(leaf, subleaf, HostFeatures.empty(), CpuTopology.default(), 0u32)
+}
+
+/// Execute `CPUID` on `cpu` using `EAX` (`gpr[0]`) as leaf and `ECX` (`gpr[1]`) as subleaf.
+/// Writes zero-extended results into `RAX` (`gpr[0]`), `RCX` (`gpr[1]`), `RDX` (`gpr[2]`),
+/// and `RBX` (`gpr[3]`), and sets `last_bits[0..4] = 64`.
+pub fn Cpu.cpuid(mut cpu: Cpu, features: HostFeatures, topo: CpuTopology, apic_id: u32) {
+    let leaf = (cpu.gpr[GPR_RAX] & 0xFFFF_FFFFu64).to_u32()
+    let subleaf = (cpu.gpr[GPR_RCX] & 0xFFFF_FFFFu64).to_u32()
+    let res = cpuid_leaf(leaf, subleaf, features, topo, apic_id)
+    cpu.gpr[GPR_RAX] = res.eax.to_u64()
+    cpu.gpr[GPR_RCX] = res.ecx.to_u64()
+    cpu.gpr[GPR_RDX] = res.edx.to_u64()
+    cpu.gpr[GPR_RBX] = res.ebx.to_u64()
+    cpu.last_bits[GPR_RAX] = 64u8
+    cpu.last_bits[GPR_RCX] = 64u8
+    cpu.last_bits[GPR_RDX] = 64u8
+    cpu.last_bits[GPR_RBX] = 64u8
+}

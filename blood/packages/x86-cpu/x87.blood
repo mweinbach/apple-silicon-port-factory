@@ -1,0 +1,369 @@
+namespace x86_cpu
+
+// x87 Status Word bit masks (mirrors `crates/x86-runtime/src/emu/x87.rs`).
+pub const X87_SW_IE: u16 = 0x0001u16
+pub const X87_SW_DE: u16 = 0x0002u16
+pub const X87_SW_ZE: u16 = 0x0004u16
+pub const X87_SW_OE: u16 = 0x0008u16
+pub const X87_SW_UE: u16 = 0x0010u16
+pub const X87_SW_PE: u16 = 0x0020u16
+pub const X87_SW_SF: u16 = 0x0040u16
+pub const X87_SW_C0: u16 = 0x0100u16
+pub const X87_SW_C1: u16 = 0x0200u16
+pub const X87_SW_C2: u16 = 0x0400u16
+pub const X87_SW_C3: u16 = 0x4000u16
+pub const X87_SW_C_MASK: u16 = X87_SW_C0 | X87_SW_C1 | X87_SW_C2 | X87_SW_C3
+pub const X87_SW_TOP_MASK: u16 = 7u16 << 11
+
+// x87 Control Word constants.
+pub const X87_CW_DEFAULT: u16 = 0x037Fu16
+pub const X87_CW_WRITE_MASK: u16 = 0x1F3Fu16
+pub const X87_CW_RESERVED_ONE: u16 = 0x0040u16
+
+// x87 Rounding Control (`CW[11:10]`).
+pub const X87_RC_RN: u8 = 0u8
+pub const X87_RC_RM: u8 = 1u8
+pub const X87_RC_RP: u8 = 2u8
+pub const X87_RC_RZ: u8 = 3u8
+
+// Full 2-bit x87 tag word values (Intel SDM Vol. 1 §8.1.7).
+pub const X87_TAG_VALID: u16 = 0u16
+pub const X87_TAG_ZERO: u16 = 1u16
+pub const X87_TAG_SPECIAL: u16 = 2u16
+pub const X87_TAG_EMPTY: u16 = 3u16
+
+// Exact 80-bit x87 constant IDs (`fldz..fldln2`).
+pub const X87_CONST_ZERO: u8 = 0u8
+pub const X87_CONST_ONE: u8 = 1u8
+pub const X87_CONST_PI: u8 = 2u8
+pub const X87_CONST_L2E: u8 = 3u8
+pub const X87_CONST_L2T: u8 = 4u8
+pub const X87_CONST_LG2: u8 = 5u8
+pub const X87_CONST_LN2: u8 = 6u8
+
+/// Negative 80-bit real indefinite QNaN encoding (`m80fp`).
+pub const X87_QNAN_INDEF_BYTES: [u8; 10] = [0u8, 0, 0, 0, 0, 0, 0, 0xC0, 0xFF, 0xFF]
+
+/// Shared x87/MMX register-file state (`ST(0)..ST(7)` / `MM0..MM7`), kept separate from
+/// `Cpu` and addressed via `Cpu.jx.x87_state` — matching `crates/x86-runtime/src/emu/x87.rs`
+/// verbatim (`#[repr(C, align(16))]`, size `0xA0` = 160 bytes).
+@repr(C)
+@align(16)
+@derive(Eq)
+pub struct X87State {
+    /// Physical slots `R0..R7`, 16 bytes each (matching `FXSAVE`):
+    /// bytes `0..8` = 64-bit significand / MMX register, `8..10` = sign+exp (`0xFFFF` for MMX),
+    /// `10..16` = zero padding.
+    pub regs: [[u8; 16]; 8]
+    pub cw: u16
+    pub sw: u16
+    pub fop: u16
+    pub top: u8
+    /// 8-bit abridged tag word (bit `p` = 1 iff physical slot `p` is non-empty).
+    pub valid_mask: u8
+    pub fip: u64
+    pub fdp: u64
+}
+
+pub const X87_OFF_REGS: u64 = 0x00u64
+pub const X87_OFF_CW: u64 = 0x80u64
+pub const X87_OFF_SW: u64 = 0x82u64
+pub const X87_OFF_FOP: u64 = 0x84u64
+pub const X87_OFF_TOP: u64 = 0x86u64
+pub const X87_OFF_VALID_MASK: u64 = 0x87u64
+pub const X87_OFF_FIP: u64 = 0x88u64
+pub const X87_OFF_FDP: u64 = 0x90u64
+pub const X87_SIZE_BYTES: u64 = 0xA0u64
+pub const X87_ALIGN_BYTES: u64 = 16u64
+
+pub fn X87State.new() -> X87State {
+    X87State {
+        regs: [[0u8; 16]; 8]
+        cw: X87_CW_DEFAULT
+        sw: 0u16
+        fop: 0u16
+        top: 0u8
+        valid_mask: 0u8
+        fip: 0u64
+        fdp: 0u64
+    }
+}
+
+/// Reset all x87 registers and control/status fields to `X87State.new()`.
+pub fn X87State.reset(mut st: X87State) {
+    st = X87State.new()
+}
+
+/// Architectural `FNINIT`: reset environment and mark all 8 slots empty (preserving slot data).
+pub fn X87State.fninit(mut st: X87State) {
+    st.cw = X87_CW_DEFAULT
+    st.sw = 0u16
+    st.fop = 0u16
+    st.top = 0u8
+    st.valid_mask = 0u8
+    st.fip = 0u64
+    st.fdp = 0u64
+}
+
+/// Architectural `FNCLEX`: clear exception flags, `SF`, `ES`, and `B` bits in `SW`.
+pub fn X87State.fnclex(mut st: X87State) {
+    st.sw &= 0x7F00u16
+}
+
+/// Write control word (`FLDCW`), applying the architectural mask `(v & 0x1F3F) | 0x0040`.
+pub fn X87State.set_cw(mut st: X87State, value: u16) {
+    st.cw = (value & X87_CW_WRITE_MASK) | X87_CW_RESERVED_ONE
+}
+
+/// Precision control in significand bits (`24`, `53`, or `64`).
+pub fn X87State.prec_bits(st: X87State) -> u32 {
+    match (st.cw >> 8) & 3u16 {
+        0u16 => 24u32
+        2u16 => 53u32
+        _ => 64u32
+    }
+}
+
+/// Rounding control (`0 = RN, 1 = RM, 2 = RP, 3 = RZ`).
+pub fn X87State.rc(st: X87State) -> u8 {
+    ((st.cw >> 10) & 3u16).to_u8()
+}
+
+/// Map logical stack index `ST(i)` to physical slot `(top + i) & 7`.
+@overflow(wrap)
+pub fn X87State.phys(st: X87State, idx: u8) -> u64 {
+    ((st.top + idx) & 7u8).to_u64()
+}
+
+/// Read the raw 10-byte `m80fp` payload of physical slot `slot & 7`.
+pub fn X87State.slot_bytes(st: X87State, slot: u64) -> [u8; 10] {
+    let p = slot & 7u64
+    [
+        st.regs[p][0], st.regs[p][1], st.regs[p][2], st.regs[p][3], st.regs[p][4],
+        st.regs[p][5], st.regs[p][6], st.regs[p][7], st.regs[p][8], st.regs[p][9],
+    ]
+}
+
+/// Write the raw 10-byte `m80fp` payload of physical slot `slot & 7` and zero padding `10..16`.
+pub fn X87State.set_slot_bytes(mut st: X87State, slot: u64, val: [u8; 10]) {
+    let p = slot & 7u64
+    for i in 0u64..10u64 {
+        st.regs[p][i] = val[i]
+    }
+    for i in 10u64..16u64 {
+        st.regs[p][i] = 0u8
+    }
+}
+
+/// Return `true` iff physical slot `slot & 7` is marked non-empty in `valid_mask`.
+pub fn X87State.is_valid(st: X87State, slot: u64) -> bool {
+    let p = (slot & 7u64).to_u8()
+    (st.valid_mask & (1u8 << p)) != 0u8
+}
+
+/// Set or clear the abridged-tag valid bit for physical slot `slot & 7`.
+pub fn X87State.set_valid(mut st: X87State, slot: u64, valid: bool) {
+    let bit = 1u8 << (slot & 7u64).to_u8()
+    if valid {
+        st.valid_mask |= bit
+    } else {
+        st.valid_mask &= std.u8.MAX ^ bit
+    }
+}
+
+/// Return `true` iff physical slot `slot & 7` is valid and holds a raw denormal or pseudo-denormal.
+pub fn X87State.raw_denormal(st: X87State, slot: u64) -> bool {
+    let p = slot & 7u64
+    if !st.is_valid(p) { return false }
+    if st.regs[p][8] != 0u8 || (st.regs[p][9] & 0x7Fu8) != 0u8 { return false }
+    let sig = std.bytes.load_u64_le(st.regs[p], 0)
+    sig != 0u64
+}
+
+/// Synchronize `SW[13:11]` with `st.top`.
+pub fn X87State.sync_top(mut st: X87State) {
+    st.sw = (st.sw & (std.u16.MAX ^ X87_SW_TOP_MASK)) | ((st.top & 7u8).to_u16() << 11)
+}
+
+/// Return `SW` with `TOP` (`bits 13:11`) reflecting `st.top`.
+pub fn X87State.status_word(st: X87State) -> u16 {
+    (st.sw & (std.u16.MAX ^ X87_SW_TOP_MASK)) | ((st.top & 7u8).to_u16() << 11)
+}
+
+/// Compute the 2-bit x87 tag (`VALID`, `ZERO`, `SPECIAL`, `EMPTY`) for physical slot `slot & 7`.
+pub fn X87State.tag_of_phys(st: X87State, slot: u64) -> u16 {
+    let p = slot & 7u64
+    if !st.is_valid(p) { return X87_TAG_EMPTY }
+    let sig = std.bytes.load_u64_le(st.regs[p], 0)
+    let exp = std.bytes.load_u16_le(st.regs[p], 8) & 0x7FFFu16
+    if exp == 0u16 && sig == 0u64 {
+        X87_TAG_ZERO
+    } else if exp == 0x7FFFu16 || exp == 0u16 || (sig >> 63) == 0u64 {
+        X87_TAG_SPECIAL
+    } else {
+        X87_TAG_VALID
+    }
+}
+
+/// Compute the full 16-bit x87 tag word (2 bits per physical slot `R0..R7`).
+pub fn X87State.full_tag_word(st: X87State) -> u16 {
+    let tw: u16 = 0u16
+    for p in 0u64..8u64 {
+        tw |= st.tag_of_phys(p) << (p * 2u64).to_u16()
+    }
+    tw
+}
+
+/// Push raw 10-byte `m80fp` value onto the stack (detecting stack overflow -> `SF | IE | C1`
+/// and writing `X87_QNAN_INDEF_BYTES`).
+@overflow(wrap)
+pub fn X87State.push_bytes(mut st: X87State, val: [u8; 10], extra_sw: u16) {
+    let sw = (st.sw & (std.u16.MAX ^ X87_SW_C1)) | extra_sw
+    let new_top = (st.top - 1u8) & 7u8
+    let p = new_top.to_u64()
+    if st.is_valid(p) {
+        sw |= X87_SW_SF | X87_SW_IE | X87_SW_C1
+        st.set_slot_bytes(p, X87_QNAN_INDEF_BYTES)
+    } else {
+        st.set_slot_bytes(p, val)
+        st.set_valid(p, true)
+    }
+    st.top = new_top
+    st.sw = sw
+    st.sync_top()
+}
+
+/// Push an architectural x87 constant (`X87_CONST_*`), honoring `CW.RC` for irrationals.
+pub fn X87State.push_const(mut st: X87State, id: u8) {
+    let rc = st.rc()
+    let (se, sig) = match id {
+        0u8 => (0x0000u16, 0u64)
+        1u8 => (0x3FFFu16, 1u64 << 63)
+        2u8 => (
+            0x4000u16,
+            if rc == X87_RC_RM || rc == X87_RC_RZ { 0xC90F_DAA2_2168_C234u64 } else { 0xC90F_DAA2_2168_C235u64 }
+        )
+        3u8 => (
+            0x3FFFu16,
+            if rc == X87_RC_RM || rc == X87_RC_RZ { 0xB8AA_3B29_5C17_F0BBu64 } else { 0xB8AA_3B29_5C17_F0BCu64 }
+        )
+        4u8 => (
+            0x4000u16,
+            if rc == X87_RC_RP { 0xD49A_784B_CD1B_8AFFu64 } else { 0xD49A_784B_CD1B_8AFEu64 }
+        )
+        5u8 => (
+            0x3FFDu16,
+            if rc == X87_RC_RM || rc == X87_RC_RZ { 0x9A20_9A84_FBCF_F798u64 } else { 0x9A20_9A84_FBCF_F799u64 }
+        )
+        _ => (
+            0x3FFEu16,
+            if rc == X87_RC_RM || rc == X87_RC_RZ { 0xB172_17F7_D1CF_79ABu64 } else { 0xB172_17F7_D1CF_79ACu64 }
+        )
+    }
+    let bytes: [u8; 10] = [0u8; 10]
+    std.bytes.store_u64_le_slice(mut bytes, 0, sig)
+    std.bytes.store_u16_le_slice(mut bytes, 8, se)
+    st.push_bytes(bytes, 0u16)
+}
+
+/// `FLD ST(idx)`: copy `ST(idx)` and push onto the stack.
+pub fn X87State.fld_st(mut st: X87State, idx: u8) {
+    let pi = st.phys(idx & 7u8)
+    if !st.is_valid(pi) {
+        st.push_bytes(X87_QNAN_INDEF_BYTES, X87_SW_SF | X87_SW_IE)
+    } else {
+        let val = st.slot_bytes(pi)
+        st.push_bytes(val, 0u16)
+    }
+}
+
+/// `FST ST(idx)`: copy `ST(0)` into `ST(idx)` without popping.
+pub fn X87State.fst_st(mut st: X87State, idx: u8) {
+    let p0 = st.phys(0u8)
+    let pi = st.phys(idx & 7u8)
+    let v = st.slot_bytes(p0)
+    if !st.is_valid(p0) {
+        st.sw = (st.sw & (std.u16.MAX ^ X87_SW_C1)) | X87_SW_SF | X87_SW_IE
+        st.set_slot_bytes(pi, X87_QNAN_INDEF_BYTES)
+    } else {
+        st.set_slot_bytes(pi, v)
+        st.sw &= std.u16.MAX ^ X87_SW_C1
+    }
+    st.set_valid(pi, true)
+    st.sync_top()
+}
+
+/// `FSTP ST(idx)`: store `ST(0)` into `ST(idx)` (when `idx != 0`) and pop.
+@overflow(wrap)
+pub fn X87State.pop_to_st(mut st: X87State, idx: u8) {
+    let i = idx & 7u8
+    let p0 = st.phys(0u8)
+    let pi = st.phys(i)
+    let v = st.slot_bytes(p0)
+    if i != 0u8 {
+        if !st.is_valid(p0) {
+            st.sw |= X87_SW_SF | X87_SW_IE
+            st.set_slot_bytes(pi, X87_QNAN_INDEF_BYTES)
+        } else {
+            st.set_slot_bytes(pi, v)
+        }
+        st.set_valid(pi, true)
+    }
+    st.set_valid(p0, false)
+    st.top = (st.top + 1u8) & 7u8
+    st.sw &= std.u16.MAX ^ X87_SW_C1
+    st.sync_top()
+}
+
+/// Pop and discard `ST(0)`, marking its physical slot empty and incrementing `TOP`.
+@overflow(wrap)
+pub fn X87State.pop_discard(mut st: X87State) {
+    let p0 = st.phys(0u8)
+    st.set_valid(p0, false)
+    st.top = (st.top + 1u8) & 7u8
+    st.sw &= std.u16.MAX ^ X87_SW_C1
+    st.sync_top()
+}
+
+/// Pop `ST(0)` as raw 10-byte `m80fp` (sets `SF | IE` and returns `X87_QNAN_INDEF_BYTES` on underflow).
+@overflow(wrap)
+pub fn X87State.pop_bytes(mut st: X87State) -> [u8; 10] {
+    let p0 = st.phys(0u8)
+    let val = if !st.is_valid(p0) {
+        st.sw |= X87_SW_SF | X87_SW_IE
+        X87_QNAN_INDEF_BYTES
+    } else {
+        let v = st.slot_bytes(p0)
+        st.set_valid(p0, false)
+        v
+    }
+    st.top = (st.top + 1u8) & 7u8
+    st.sw &= std.u16.MAX ^ X87_SW_C1
+    st.sync_top()
+    val
+}
+
+/// Read 64-bit MMX register `MM(idx & 7)` from physical slot significand bytes `0..8`.
+pub fn X87State.read_mmx(st: X87State, idx: u8) -> u64 {
+    let p = (idx & 7u8).to_u64()
+    std.bytes.load_u64_le(st.regs[p], 0)
+}
+
+/// Write 64-bit MMX register `MM(idx & 7)`: sets bytes `8..10 = 0xFFFF`, clears `10..16`,
+/// sets `valid_mask = 0xFF`, and resets `top = 0` (matching `mmx.rs`).
+pub fn X87State.write_mmx(mut st: X87State, idx: u8, value: u64) {
+    let p = (idx & 7u8).to_u64()
+    let bytes: [u8; 10] = [0u8; 10]
+    std.bytes.store_u64_le_slice(mut bytes, 0, value)
+    bytes[8] = 0xFFu8
+    bytes[9] = 0xFFu8
+    st.set_slot_bytes(p, bytes)
+    st.valid_mask = 0xFFu8
+    st.top = 0u8
+    st.sync_top()
+}
+
+/// Architectural `EMMS` / `FEMMS`: mark all 8 physical x87/MMX slots empty.
+pub fn X87State.emms(mut st: X87State) {
+    st.valid_mask = 0u8
+}

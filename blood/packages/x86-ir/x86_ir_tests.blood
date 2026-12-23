@@ -1,0 +1,274 @@
+namespace x86_ir
+
+test "register discriminators widths indices and predicates" {
+    assert std.mem.size_of<Reg>() == 1u64
+    for raw in 0u16..256u16 {
+        let r_opt = Reg.from_u8(raw.to_u8())
+        if raw.to_u64() >= REG_COUNT {
+            assert r_opt.is_none()
+        } else {
+            let .Some(r) = r_opt else { assert false; return }
+            assert r.to_u8() == raw.to_u8()
+        }
+    }
+
+    assert Reg.None.is_none()
+    assert Reg.None.bit_width() == 0u16
+    assert Reg.None.index() == 0u8
+    assert !Reg.None.is_gpr()
+    assert Reg.None.gpr_bit_mask() == 0u16
+    assert Reg.None.gpr_index().is_none()
+    assert Reg.None.simd_index().is_none()
+
+    // 64/32/16/8-low GPRs (0..15)
+    for i in 0u8..16u8 {
+        let mask = 1u16 << i.to_u16()
+        let .Some(r64) = Reg.gpr64(i) else { assert false; return }
+        let .Some(r32) = Reg.gpr32(i) else { assert false; return }
+        let .Some(r16) = Reg.gpr16(i) else { assert false; return }
+        let .Some(r8l) = Reg.gpr8_lo(i) else { assert false; return }
+        assert r64.is_gpr() && !r64.is_high8() && r64.bit_width() == 64u16 && r64.index() == i && r64.gpr_bit_mask() == mask
+        assert r32.is_gpr() && !r32.is_high8() && r32.bit_width() == 32u16 && r32.index() == i && r32.gpr_bit_mask() == mask
+        assert r16.is_gpr() && !r16.is_high8() && r16.bit_width() == 16u16 && r16.index() == i && r16.gpr_bit_mask() == mask
+        assert r8l.is_gpr() && !r8l.is_high8() && r8l.bit_width() == 8u16 && r8l.index() == i && r8l.gpr_bit_mask() == mask
+        assert r64.gpr_index() == .Some(i)
+        assert r64.simd_index().is_none()
+        assert !r64.is_xmm() && !r64.is_ymm() && !r64.is_zmm() && !r64.is_mm() && !r64.is_st() && !r64.is_seg()
+    }
+    assert Reg.gpr64(16u8).is_none()
+    assert Reg.gpr32(16u8).is_none()
+    assert Reg.gpr16(16u8).is_none()
+    assert Reg.gpr8_lo(16u8).is_none()
+    assert Reg.gpr64(0u8) == .Some(.RAX)
+    assert Reg.gpr64(1u8) == .Some(.RCX)
+    assert Reg.gpr64(2u8) == .Some(.RDX)
+    assert Reg.gpr64(3u8) == .Some(.RBX)
+    assert Reg.gpr64(4u8) == .Some(.RSP)
+    assert Reg.gpr64(15u8) == .Some(.R15)
+    assert Reg.gpr8_lo(4u8) == .Some(.SPL)
+    assert Reg.gpr8_lo(15u8) == .Some(.R15L)
+
+    // High-8 legacy GPRs (AH/CH/DH/BH -> 0..3)
+    let hi8s: [Reg; 4] = [.AH, .CH, .DH, .BH]
+    for i in 0u8..4u8 {
+        let r = hi8s[i.to_u64()]
+        assert Reg.gpr8_hi(i) == .Some(r)
+        assert r.is_gpr() && r.is_high8() && r.bit_width() == 8u16
+        assert r.index() == i
+        assert r.gpr_bit_mask() == (1u16 << i.to_u16())
+        assert r.gpr_index() == .Some(i)
+    }
+    assert Reg.gpr8_hi(4u8).is_none()
+
+    // Vector registers XMM0..31, YMM0..31, ZMM0..31
+    for i in 0u8..32u8 {
+        let .Some(x) = Reg.xmm(i) else { assert false; return }
+        let .Some(y) = Reg.ymm(i) else { assert false; return }
+        let .Some(z) = Reg.zmm(i) else { assert false; return }
+        assert x.is_xmm() && !x.is_ymm() && !x.is_zmm() && !x.is_gpr() && x.bit_width() == 128u16 && x.index() == i && x.simd_index() == .Some(i) && x.gpr_bit_mask() == 0u16
+        assert y.is_ymm() && !y.is_xmm() && !y.is_zmm() && !y.is_gpr() && y.bit_width() == 256u16 && y.index() == i && y.simd_index() == .Some(i) && y.gpr_bit_mask() == 0u16
+        assert z.is_zmm() && !z.is_xmm() && !z.is_ymm() && !z.is_gpr() && z.bit_width() == 512u16 && z.index() == i && z.simd_index() == .Some(i) && z.gpr_bit_mask() == 0u16
+    }
+    assert Reg.xmm(32u8).is_none() && Reg.ymm(32u8).is_none() && Reg.zmm(32u8).is_none()
+}
+
+test "special x87 mmx opmask segment ip control and debug registers" {
+    let sts: [Reg; 8] = [.ST0, .ST1, .ST2, .ST3, .ST4, .ST5, .ST6, .ST7]
+    let mms: [Reg; 8] = [.MM0, .MM1, .MM2, .MM3, .MM4, .MM5, .MM6, .MM7]
+    let ks: [Reg; 8] = [.K0, .K1, .K2, .K3, .K4, .K5, .K6, .K7]
+    let drs: [Reg; 8] = [.DR0, .DR1, .DR2, .DR3, .DR4, .DR5, .DR6, .DR7]
+    for i in 0u8..8u8 {
+        let u = i.to_u64()
+        assert sts[u].is_st() && sts[u].bit_width() == 80u16 && sts[u].index() == i && !sts[u].is_mm()
+        assert mms[u].is_mm() && mms[u].bit_width() == 64u16 && mms[u].index() == i && !mms[u].is_st()
+        assert ks[u].is_k() && ks[u].bit_width() == 64u16 && ks[u].index() == i
+        assert drs[u].is_dr() && drs[u].bit_width() == 64u16 && drs[u].index() == i
+        assert sts[u].gpr_bit_mask() == 0u16 && mms[u].gpr_bit_mask() == 0u16
+    }
+    let segs: [Reg; 6] = [.ES, .CS, .SS, .DS, .FS, .GS]
+    for i in 0u8..6u8 {
+        let s = segs[i.to_u64()]
+        assert s.is_seg() && s.bit_width() == 16u16 && s.index() == i && !s.is_gpr()
+    }
+    assert Reg.RIP.is_ip() && Reg.RIP.bit_width() == 64u16 && Reg.RIP.index() == 0u8
+    assert Reg.EIP.is_ip() && Reg.EIP.bit_width() == 32u16 && Reg.EIP.index() == 0u8
+    assert Reg.IP.is_ip() && Reg.IP.bit_width() == 16u16 && Reg.IP.index() == 0u8
+    assert Reg.CR0.is_cr() && Reg.CR0.index() == 0u8 && Reg.CR0.bit_width() == 64u16
+    assert Reg.CR2.is_cr() && Reg.CR2.index() == 2u8
+    assert Reg.CR3.is_cr() && Reg.CR3.index() == 3u8
+    assert Reg.CR4.is_cr() && Reg.CR4.index() == 4u8
+    assert Reg.CR8.is_cr() && Reg.CR8.index() == 8u8
+}
+
+test "condition codes nibbles and inversion" {
+    assert CondCode.None.is_none()
+    assert CondCode.None.to_u8() == 0u8
+    assert CondCode.from_u8(0u8) == .Some(.None)
+    assert CondCode.None.to_x86_nibble().is_none()
+    assert CondCode.None.invert() == .None
+    assert CondCode.from_u8(17u8).is_none()
+    assert CondCode.from_x86_nibble(16u8).is_none()
+
+    for n in 0u8..16u8 {
+        let .Some(cc) = CondCode.from_x86_nibble(n) else { assert false; return }
+        assert !cc.is_none()
+        assert cc.to_x86_nibble() == .Some(n)
+        assert CondCode.from_u8(cc.to_u8()) == .Some(cc)
+        let inv = cc.invert()
+        assert inv != cc
+        assert inv.invert() == cc
+        assert inv.to_x86_nibble() == .Some(n ^ 1u8)
+    }
+    assert CondCode.from_x86_nibble(0x0u8) == .Some(.O)
+    assert CondCode.from_x86_nibble(0x4u8) == .Some(.E)
+    assert CondCode.from_x86_nibble(0xFu8) == .Some(.G)
+}
+
+test "operands flags decoded instruction and hashing" {
+    assert std.mem.size_of<Mnemonic>() == 2u64
+    assert std.mem.size_of<MemOp>() == 16u64
+    assert std.mem.size_of<Operand>() == 32u64
+    assert std.mem.size_of<DecodedInsn>() == 192u64
+    let ins = DecodedInsn.invalid(0x1000u64)
+    assert !ins.is_valid()
+    assert ins.mnemonic == .Invalid
+    assert ins.flow == .Exception
+    assert ins.cond == .None
+    assert ins.next_ip() == 0x1000u64
+    assert ins.op(0u8).kind == .None
+    assert ins.op(5u8).kind == .None
+
+    let mem = MemOp {
+        disp: -16i64
+        base: .RIP
+        index: .None
+        scale: 1u8
+        seg: .None
+        size_bytes: 8u8
+    }
+    assert mem.is_ip_rel()
+    let mop = Operand.mem(mem)
+    assert mop.kind == .Mem && mop.width_bits == 64u16 && mop.mem.disp == -16i64
+
+    let iop = Operand.imm(0xFFFF_FFFF_FFFF_FFFEu64, 64u16)
+    assert iop.kind == .Imm && iop.imm_i64() == -2i64
+    let nb = Operand.near_branch(0x2000u64, 64u16)
+    assert nb.kind == .NearBranch && nb.imm == 0x2000u64
+    let fb = Operand.far_branch(0x33u16, 0x4000u64, 64u16)
+    assert fb.kind == .FarBranch && fb.selector == 0x33u16 && fb.imm == 0x4000u64
+
+    ins.mnemonic = .Add
+    ins.len = 7u8
+    ins.op_count = 2u8
+    ins.set_op(0u8, Operand.reg(.RAX))
+    ins.set_op(1u8, mop)
+    ins.set_op(9u8, iop)
+    ins.flow = .Next
+    ins.flags = InsnFlags.LOCK | InsnFlags.BROADCAST | InsnFlags.ZEROING | InsnFlags.SUPPRESS_ALL_EXCEPTIONS | InsnFlags.EVEX
+    ins.gpr_read_mask = Reg.RAX.gpr_bit_mask()
+    ins.gpr_write_mask = Reg.RAX.gpr_bit_mask()
+    ins.flag_write_mask = FLAG_MASK_OSZAPC
+    assert ins.is_valid()
+    assert ins.next_ip() == 0x1007u64
+    assert ins.op(0u8).reg == .RAX && ins.op(0u8).width_bits == 64u16
+    assert ins.op(1u8).mem.size_bytes == 8u8
+    assert ins.is_lock() && !ins.is_rep() && !ins.is_repne()
+    assert ins.is_broadcast() && ins.is_zeroing() && ins.is_sae() && ins.is_evex() && !ins.is_vex()
+    assert InsnFlags.has(ins.flags, InsnFlags.LOCK | InsnFlags.EVEX)
+
+    let wrap = DecodedInsn.invalid(std.u64.MAX - 2u64)
+    wrap.len = 5u8
+    assert wrap.next_ip() == 2u64
+
+    // Verify Eq + Hash derives in Map
+    let mm: Map<Mnemonic, u64> = Map.new()
+    mm.insert(.Add, 1)
+    mm.insert(.Mov, 2)
+    mm.insert(.Vfmadd213ps, 3)
+    assert mm.get(.Add)? == 1 && mm.get(.Mov)? == 2 && mm.get(.Vfmadd213ps)? == 3
+    let rm: Map<Reg, u64> = Map.new()
+    rm.insert(.RAX, 10)
+    rm.insert(.AH, 11)
+    rm.insert(.XMM31, 12)
+    assert rm.get(.RAX)? == 10 && rm.get(.AH)? == 11 && rm.get(.XMM31)? == 12
+    assert std.text.show(Mnemonic.Add) == "add"
+}
+
+test "all isa coverage mnemonics round trip cleanly" {
+    assert Mnemonic.Invalid.to_u16() == 0u16
+    assert !Mnemonic.Invalid.is_valid()
+    assert Mnemonic.Invalid.to_name() == "invalid"
+    assert Mnemonic.from_name("invalid") == .Some(.Invalid)
+    assert Mnemonic.from_name("INVALID") == .Some(.Invalid)
+    assert Mnemonic.from_name("ADD") == .Some(.Add)
+    assert Mnemonic.from_name("VfmAdd213Ps") == .Some(.Vfmadd213ps)
+    assert Mnemonic.from_name("").is_none()
+    assert Mnemonic.from_name("not_a_real_x86_mnemonic").is_none()
+    assert Mnemonic.from_name("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_none()
+    assert Mnemonic.from_name_or_invalid("not_a_real_x86_mnemonic") == .Invalid
+    assert Mnemonic.from_u16(MNEMONIC_COUNT.to_u16()).is_none()
+
+    // Every discriminator 0..MNEMONIC_COUNT round-trips through to_u16/from_u16 and to_name/from_name.
+    for id in 0u64..MNEMONIC_COUNT {
+        let .Some(m) = Mnemonic.from_u16(id.to_u16()) else { assert false; return }
+        assert m.to_u16() == id.to_u16()
+        let name = m.to_name()
+        assert !name.is_empty() && name.len() <= 18u64
+        assert Mnemonic.from_name(name) == .Some(m)
+        if id > 0u64 {
+            assert m.is_valid()
+        }
+    }
+
+    // Read db/isa_coverage.tsv from the workspace root (`blood/` -> `../db/isa_coverage.tsv`).
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("../db/isa_coverage.tsv")?
+        let raw: [u8] = text
+        let seen: Set<str> = Set.new()
+        let pos: u64 = 0
+        let line_no: u64 = 0
+        let row_count: u64 = 0
+        while pos < raw.len() {
+            let nl = pos
+            while nl < raw.len() && raw[nl] != '\n' {
+                nl += 1
+            }
+            let end = nl
+            if end > pos && raw[end - 1] == '\r' {
+                end -= 1
+            }
+            if end > pos {
+                if line_no > 0u64 {
+                    // Column 2 (0-indexed): code \t variant \t mnemonic \t ...
+                    let col: u64 = 0
+                    let fstart = pos
+                    let i = pos
+                    while i <= end {
+                        if i == end || raw[i] == '\t' {
+                            if col == 2u64 {
+                                let slice: view str = text[fstart..i]
+                                let name = slice.to_owned()
+                                let .Some(m) = Mnemonic.from_name(name) else {
+                                    assert false
+                                    return
+                                }
+                                assert m.to_name() == name
+                                let _ = seen.insert(move name)
+                                break
+                            }
+                            col += 1
+                            fstart = i + 1
+                        }
+                        i += 1
+                    }
+                    row_count += 1
+                }
+                line_no += 1
+            }
+            pos = nl + 1
+        }
+        assert row_count == 7999u64
+        assert seen.len() == MNEMONIC_COUNT
+        assert seen.len() == 1894u64
+    }
+}

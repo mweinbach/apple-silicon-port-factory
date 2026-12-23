@@ -1,0 +1,204 @@
+namespace x86_cpu
+
+// x86-64 MXCSR architectural constants.
+pub const MXCSR_DEFAULT: u32 = 0x1F80u32
+pub const MXCSR_MASK: u32 = 0xFFFFu32
+pub const MXCSR_DAZ_BIT: u32 = 1u32 << 6
+pub const MXCSR_RC_SHIFT: u32 = 13u32
+pub const MXCSR_RC_MASK: u32 = 3u32 << 13
+pub const MXCSR_FTZ_BIT: u32 = 1u32 << 15
+pub const MXCSR_CTRL_MASK: u32 = MXCSR_FTZ_BIT | MXCSR_RC_MASK | MXCSR_DAZ_BIT
+
+/// x86-64 rounding control modes (`MXCSR.RC` bits `14:13`).
+pub const MXCSR_RC_RN: u8 = 0u8
+pub const MXCSR_RC_RM: u8 = 1u8
+pub const MXCSR_RC_RP: u8 = 2u8
+pub const MXCSR_RC_RZ: u8 = 3u8
+
+// ARM64 FPCR control bits relevant to guest SSE/AVX execution.
+pub const FPCR_FIZ_BIT: u64 = 1u64 << 0
+pub const FPCR_AH_BIT: u64 = 1u64 << 1
+pub const FPCR_RMODE_SHIFT: u64 = 22u64
+pub const FPCR_RMODE_MASK: u64 = 3u64 << 22
+pub const FPCR_FZ_BIT: u64 = 1u64 << 24
+pub const FPCR_GUEST_MASK: u64 = (7u64 << 22) | 3u64
+
+/// Extract the 2-bit rounding control (`0 = RN, 1 = RM, 2 = RP, 3 = RZ`) from `MXCSR`.
+pub fn mxcsr_rc(mxcsr: u32) -> u8 {
+    ((mxcsr >> MXCSR_RC_SHIFT) & 3u32).to_u8()
+}
+
+/// Return `true` iff `MXCSR.FTZ` and `MXCSR.DAZ` differ (independent flush mode).
+pub fn mxcsr_is_mixed_denorm(mxcsr: u32) -> bool {
+    let ftz = (mxcsr >> 15) & 1u32
+    let daz = (mxcsr >> 6) & 1u32
+    ftz != daz
+}
+
+/// Return `true` when mixed `FTZ`/`DAZ` requires software denormal emulation
+/// (i.e. `FTZ != DAZ` on a host without ARMv8.7 `FEAT_AFP`).
+pub fn mxcsr_software_denorm(mxcsr: u32, has_afp: bool) -> bool {
+    !has_afp && mxcsr_is_mixed_denorm(mxcsr)
+}
+
+/// Convert x86-64 `MXCSR` control bits (`FTZ`=15, `DAZ`=6, `RC`=14:13) to ARM64 `FPCR`
+/// (`FZ`=24, `RMode`=23:22, `AH`=1, `FIZ`=0), matching `crates/x86-runtime/src/emu/cpu.rs`.
+/// `RMode` swaps `RM`/`RP` relative to `MXCSR.RC`:
+/// `RC 00->00 (RN), 01->10 (RM), 10->01 (RP), 11->11 (RZ)`.
+/// When `FTZ != DAZ` and `has_afp` is `false`, flush bits are left `0` because mixed
+/// modes execute through the denormal-aware interpreter.
+pub fn mxcsr_to_fpcr(mxcsr: u32, has_afp: bool) -> u64 {
+    let rc_lo = ((mxcsr >> 13) & 1u32).to_u64()
+    let rc_hi = ((mxcsr >> 14) & 1u32).to_u64()
+    let ftz = ((mxcsr >> 15) & 1u32).to_u64()
+    let daz = ((mxcsr >> 6) & 1u32).to_u64()
+    let flush = if ftz == daz {
+        ftz << 24
+    } else if has_afp {
+        // With AH=1, FZ controls outputs only; FIZ flushes inputs independently with AH=0.
+        (ftz << 24) | (ftz << 1) | daz
+    } else {
+        0u64
+    }
+    flush | (rc_lo << 23) | (rc_hi << 22)
+}
+
+/// Convert ARM64 `FPCR` rounding and flush bits (`FZ`=24, `RMode`=23:22, `AH`=1, `FIZ`=0)
+/// back into x86-64 `MXCSR`, preserving exception masks and sticky flags from `base_mxcsr`.
+/// When `AH=0`, ARM64 `FZ=1` flushes both outputs and inputs (`FTZ=1, DAZ=1`); when `AH=1`,
+/// `FZ` controls `FTZ` and `FIZ` controls `DAZ` independently.
+pub fn fpcr_to_mxcsr_with_base(fpcr: u64, base_mxcsr: u32) -> u32 {
+    let rc_lo = ((fpcr >> 23) & 1u64).to_u32()
+    let rc_hi = ((fpcr >> 22) & 1u64).to_u32()
+    let fz = ((fpcr >> 24) & 1u64).to_u32()
+    let ah = ((fpcr >> 1) & 1u64).to_u32()
+    let fiz = (fpcr & 1u64).to_u32()
+    let ftz = fz
+    let daz = if ah != 0u32 { fiz } else { fz | fiz }
+    let preserved = base_mxcsr & MXCSR_MASK & (std.u32.MAX ^ MXCSR_CTRL_MASK)
+    preserved | (ftz << 15) | (rc_hi << 14) | (rc_lo << 13) | (daz << 6)
+}
+
+/// Convert ARM64 `FPCR` control bits into an x86-64 `MXCSR` value with default masked
+/// exceptions (`MXCSR_DEFAULT = 0x1F80`).
+pub fn fpcr_to_mxcsr(fpcr: u64) -> u32 {
+    fpcr_to_mxcsr_with_base(fpcr, MXCSR_DEFAULT)
+}
+
+// -----------------------------------------------------------------------------
+// Pure x86-64 SSE numeric semantics (from `crates/x86-runtime/src/emu/cpu.rs`)
+// -----------------------------------------------------------------------------
+
+/// x86 NaN propagation for 32-bit SSE arithmetic: quiet the first NaN source (first wins
+/// when both are NaN), or emit the negative real indefinite QNaN (`0xFFC0_0000`) when a
+/// NaN arises from non-NaN inputs.
+pub fn x86_nan32(a: f32, b: f32, r: f32) -> f32 {
+    if !r.is_nan() {
+        r
+    } else if a.is_nan() {
+        std.f32.from_bits(std.f32.to_bits(a) | 0x0040_0000u32)
+    } else if b.is_nan() {
+        std.f32.from_bits(std.f32.to_bits(b) | 0x0040_0000u32)
+    } else {
+        std.f32.from_bits(0xFFC0_0000u32)
+    }
+}
+
+/// 64-bit counterpart of `x86_nan32` (indefinite = `0xFFF8_0000_0000_0000`).
+pub fn x86_nan64(a: f64, b: f64, r: f64) -> f64 {
+    if !r.is_nan() {
+        r
+    } else if a.is_nan() {
+        std.f64.from_bits(std.f64.to_bits(a) | 0x0008_0000_0000_0000u64)
+    } else if b.is_nan() {
+        std.f64.from_bits(std.f64.to_bits(b) | 0x0008_0000_0000_0000u64)
+    } else {
+        std.f64.from_bits(0xFFF8_0000_0000_0000u64)
+    }
+}
+
+/// Scalar 32-bit SSE arithmetic (`0=add, 1=sub, 2=mul, 3=div, 4=min, 5=max`) using x86
+/// NaN-selection and `min`/`max` second-operand-wins semantics (excluding software FTZ/DAZ
+/// flushing, which belongs to the denormal emulation module).
+pub fn sse_arith32(op: u8, a: f32, b: f32) -> f32 {
+    match op {
+        0u8 => x86_nan32(a, b, a + b)
+        1u8 => x86_nan32(a, b, a - b)
+        2u8 => x86_nan32(a, b, a * b)
+        3u8 => x86_nan32(a, b, a / b)
+        _ => if (op == 4u8 && a < b) || (op == 5u8 && a > b) { a } else { b }
+    }
+}
+
+/// 64-bit counterpart of `sse_arith32`.
+pub fn sse_arith64(op: u8, a: f64, b: f64) -> f64 {
+    match op {
+        0u8 => x86_nan64(a, b, a + b)
+        1u8 => x86_nan64(a, b, a - b)
+        2u8 => x86_nan64(a, b, a * b)
+        3u8 => x86_nan64(a, b, a / b)
+        _ => if (op == 4u8 && a < b) || (op == 5u8 && a > b) { a } else { b }
+    }
+}
+
+pub fn sse_sqrt32(a: f32) -> f32 {
+    x86_nan32(a, a, std.f32.sqrt(a))
+}
+
+pub fn sse_sqrt64(a: f64) -> f64 {
+    x86_nan64(a, a, std.f64.sqrt(a))
+}
+
+/// Round `f` to an integral `f64` under explicit x86 rounding control `rc` (`0..=3`).
+pub fn sse_round_f64(f: f64, rc: u8) -> f64 {
+    match rc & 3u8 {
+        0u8 => std.f64.round_ties_even(f)
+        1u8 => std.f64.floor(f)
+        2u8 => std.f64.ceil(f)
+        _ => std.f64.trunc(f)
+    }
+}
+
+/// Pure `cvt(t)ss2si` / `cvt(t)sd2si` to 32-bit integer (returns `0x8000_0000` on NaN or
+/// out-of-range inputs). Pass `mxcsr_rc(cpu.mxcsr())` as `rc` for non-truncating forms.
+pub fn sse_cvt_i32_rc(f: f64, rc: u8, trunc: bool) -> u32 {
+    let r = if trunc { std.f64.trunc(f) } else { sse_round_f64(f, rc) }
+    if r.is_nan() || r >= 2147483648.0f64 || r < -2147483648.0f64 {
+        0x8000_0000u32
+    } else {
+        r.to_i32().to_u32()
+    }
+}
+
+/// Pure 64-bit counterpart of `sse_cvt_i32_rc` (indefinite = `0x8000_0000_0000_0000`).
+pub fn sse_cvt_i64_rc(f: f64, rc: u8, trunc: bool) -> u64 {
+    let r = if trunc { std.f64.trunc(f) } else { sse_round_f64(f, rc) }
+    if r.is_nan() || r >= 9223372036854775808.0f64 || r < -9223372036854775808.0f64 {
+        0x8000_0000_0000_0000u64
+    } else {
+        r.to_i64().to_u64()
+    }
+}
+
+/// `cmpps`/`cmpss`/`vcmpXX` predicate evaluation (`pred[3:0]`).
+pub fn sse_cmp_pred(fa: f64, fb: f64, pred: u8) -> bool {
+    let unord = fa.is_nan() || fb.is_nan()
+    match pred & 0x0Fu8 {
+        0x00u8 => !unord && fa == fb
+        0x01u8 => !unord && fa < fb
+        0x02u8 => !unord && fa <= fb
+        0x03u8 => unord
+        0x04u8 => unord || fa != fb
+        0x05u8 => unord || fa >= fb
+        0x06u8 => unord || fa > fb
+        0x07u8 => !unord
+        0x08u8 => unord || fa == fb
+        0x09u8 => unord || fa < fb
+        0x0Au8 => unord || fa <= fb
+        0x0Bu8 => false
+        0x0Cu8 => !unord && fa != fb
+        0x0Du8 => !unord && fa >= fb
+        0x0Eu8 => !unord && fa > fb
+        _ => true
+    }
+}

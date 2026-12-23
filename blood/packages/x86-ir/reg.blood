@@ -1,0 +1,862 @@
+namespace x86_ir
+
+/// Total number of variants in `Reg` (including `Reg.None`).
+pub const REG_COUNT: u64 = 211
+
+/// Decoder-agnostic x86-64 architectural register identifier.
+/// GPR variants follow hardware encoding order (`0 = RAX, 1 = RCX, 2 = RDX, 3 = RBX,
+/// 4 = RSP, 5 = RBP, 6 = RSI, 7 = RDI, 8..15 = R8..R15`).
+@repr(u8)
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum Reg {
+    None
+    RAX
+    RCX
+    RDX
+    RBX
+    RSP
+    RBP
+    RSI
+    RDI
+    R8
+    R9
+    R10
+    R11
+    R12
+    R13
+    R14
+    R15
+    EAX
+    ECX
+    EDX
+    EBX
+    ESP
+    EBP
+    ESI
+    EDI
+    R8D
+    R9D
+    R10D
+    R11D
+    R12D
+    R13D
+    R14D
+    R15D
+    AX
+    CX
+    DX
+    BX
+    SP
+    BP
+    SI
+    DI
+    R8W
+    R9W
+    R10W
+    R11W
+    R12W
+    R13W
+    R14W
+    R15W
+    AL
+    CL
+    DL
+    BL
+    SPL
+    BPL
+    SIL
+    DIL
+    R8L
+    R9L
+    R10L
+    R11L
+    R12L
+    R13L
+    R14L
+    R15L
+    AH
+    CH
+    DH
+    BH
+    XMM0
+    XMM1
+    XMM2
+    XMM3
+    XMM4
+    XMM5
+    XMM6
+    XMM7
+    XMM8
+    XMM9
+    XMM10
+    XMM11
+    XMM12
+    XMM13
+    XMM14
+    XMM15
+    XMM16
+    XMM17
+    XMM18
+    XMM19
+    XMM20
+    XMM21
+    XMM22
+    XMM23
+    XMM24
+    XMM25
+    XMM26
+    XMM27
+    XMM28
+    XMM29
+    XMM30
+    XMM31
+    YMM0
+    YMM1
+    YMM2
+    YMM3
+    YMM4
+    YMM5
+    YMM6
+    YMM7
+    YMM8
+    YMM9
+    YMM10
+    YMM11
+    YMM12
+    YMM13
+    YMM14
+    YMM15
+    YMM16
+    YMM17
+    YMM18
+    YMM19
+    YMM20
+    YMM21
+    YMM22
+    YMM23
+    YMM24
+    YMM25
+    YMM26
+    YMM27
+    YMM28
+    YMM29
+    YMM30
+    YMM31
+    ZMM0
+    ZMM1
+    ZMM2
+    ZMM3
+    ZMM4
+    ZMM5
+    ZMM6
+    ZMM7
+    ZMM8
+    ZMM9
+    ZMM10
+    ZMM11
+    ZMM12
+    ZMM13
+    ZMM14
+    ZMM15
+    ZMM16
+    ZMM17
+    ZMM18
+    ZMM19
+    ZMM20
+    ZMM21
+    ZMM22
+    ZMM23
+    ZMM24
+    ZMM25
+    ZMM26
+    ZMM27
+    ZMM28
+    ZMM29
+    ZMM30
+    ZMM31
+    ST0
+    ST1
+    ST2
+    ST3
+    ST4
+    ST5
+    ST6
+    ST7
+    MM0
+    MM1
+    MM2
+    MM3
+    MM4
+    MM5
+    MM6
+    MM7
+    K0
+    K1
+    K2
+    K3
+    K4
+    K5
+    K6
+    K7
+    ES
+    CS
+    SS
+    DS
+    FS
+    GS
+    RIP
+    EIP
+    IP
+    CR0
+    CR2
+    CR3
+    CR4
+    CR8
+    DR0
+    DR1
+    DR2
+    DR3
+    DR4
+    DR5
+    DR6
+    DR7
+}
+
+/// Convert `r` to its dense discriminator (`0..REG_COUNT`).
+pub fn Reg.to_u8(r: Reg) -> u8 {
+    match r {
+        .None => 0u8
+        .RAX => 1u8
+        .RCX => 2u8
+        .RDX => 3u8
+        .RBX => 4u8
+        .RSP => 5u8
+        .RBP => 6u8
+        .RSI => 7u8
+        .RDI => 8u8
+        .R8 => 9u8
+        .R9 => 10u8
+        .R10 => 11u8
+        .R11 => 12u8
+        .R12 => 13u8
+        .R13 => 14u8
+        .R14 => 15u8
+        .R15 => 16u8
+        .EAX => 17u8
+        .ECX => 18u8
+        .EDX => 19u8
+        .EBX => 20u8
+        .ESP => 21u8
+        .EBP => 22u8
+        .ESI => 23u8
+        .EDI => 24u8
+        .R8D => 25u8
+        .R9D => 26u8
+        .R10D => 27u8
+        .R11D => 28u8
+        .R12D => 29u8
+        .R13D => 30u8
+        .R14D => 31u8
+        .R15D => 32u8
+        .AX => 33u8
+        .CX => 34u8
+        .DX => 35u8
+        .BX => 36u8
+        .SP => 37u8
+        .BP => 38u8
+        .SI => 39u8
+        .DI => 40u8
+        .R8W => 41u8
+        .R9W => 42u8
+        .R10W => 43u8
+        .R11W => 44u8
+        .R12W => 45u8
+        .R13W => 46u8
+        .R14W => 47u8
+        .R15W => 48u8
+        .AL => 49u8
+        .CL => 50u8
+        .DL => 51u8
+        .BL => 52u8
+        .SPL => 53u8
+        .BPL => 54u8
+        .SIL => 55u8
+        .DIL => 56u8
+        .R8L => 57u8
+        .R9L => 58u8
+        .R10L => 59u8
+        .R11L => 60u8
+        .R12L => 61u8
+        .R13L => 62u8
+        .R14L => 63u8
+        .R15L => 64u8
+        .AH => 65u8
+        .CH => 66u8
+        .DH => 67u8
+        .BH => 68u8
+        .XMM0 => 69u8
+        .XMM1 => 70u8
+        .XMM2 => 71u8
+        .XMM3 => 72u8
+        .XMM4 => 73u8
+        .XMM5 => 74u8
+        .XMM6 => 75u8
+        .XMM7 => 76u8
+        .XMM8 => 77u8
+        .XMM9 => 78u8
+        .XMM10 => 79u8
+        .XMM11 => 80u8
+        .XMM12 => 81u8
+        .XMM13 => 82u8
+        .XMM14 => 83u8
+        .XMM15 => 84u8
+        .XMM16 => 85u8
+        .XMM17 => 86u8
+        .XMM18 => 87u8
+        .XMM19 => 88u8
+        .XMM20 => 89u8
+        .XMM21 => 90u8
+        .XMM22 => 91u8
+        .XMM23 => 92u8
+        .XMM24 => 93u8
+        .XMM25 => 94u8
+        .XMM26 => 95u8
+        .XMM27 => 96u8
+        .XMM28 => 97u8
+        .XMM29 => 98u8
+        .XMM30 => 99u8
+        .XMM31 => 100u8
+        .YMM0 => 101u8
+        .YMM1 => 102u8
+        .YMM2 => 103u8
+        .YMM3 => 104u8
+        .YMM4 => 105u8
+        .YMM5 => 106u8
+        .YMM6 => 107u8
+        .YMM7 => 108u8
+        .YMM8 => 109u8
+        .YMM9 => 110u8
+        .YMM10 => 111u8
+        .YMM11 => 112u8
+        .YMM12 => 113u8
+        .YMM13 => 114u8
+        .YMM14 => 115u8
+        .YMM15 => 116u8
+        .YMM16 => 117u8
+        .YMM17 => 118u8
+        .YMM18 => 119u8
+        .YMM19 => 120u8
+        .YMM20 => 121u8
+        .YMM21 => 122u8
+        .YMM22 => 123u8
+        .YMM23 => 124u8
+        .YMM24 => 125u8
+        .YMM25 => 126u8
+        .YMM26 => 127u8
+        .YMM27 => 128u8
+        .YMM28 => 129u8
+        .YMM29 => 130u8
+        .YMM30 => 131u8
+        .YMM31 => 132u8
+        .ZMM0 => 133u8
+        .ZMM1 => 134u8
+        .ZMM2 => 135u8
+        .ZMM3 => 136u8
+        .ZMM4 => 137u8
+        .ZMM5 => 138u8
+        .ZMM6 => 139u8
+        .ZMM7 => 140u8
+        .ZMM8 => 141u8
+        .ZMM9 => 142u8
+        .ZMM10 => 143u8
+        .ZMM11 => 144u8
+        .ZMM12 => 145u8
+        .ZMM13 => 146u8
+        .ZMM14 => 147u8
+        .ZMM15 => 148u8
+        .ZMM16 => 149u8
+        .ZMM17 => 150u8
+        .ZMM18 => 151u8
+        .ZMM19 => 152u8
+        .ZMM20 => 153u8
+        .ZMM21 => 154u8
+        .ZMM22 => 155u8
+        .ZMM23 => 156u8
+        .ZMM24 => 157u8
+        .ZMM25 => 158u8
+        .ZMM26 => 159u8
+        .ZMM27 => 160u8
+        .ZMM28 => 161u8
+        .ZMM29 => 162u8
+        .ZMM30 => 163u8
+        .ZMM31 => 164u8
+        .ST0 => 165u8
+        .ST1 => 166u8
+        .ST2 => 167u8
+        .ST3 => 168u8
+        .ST4 => 169u8
+        .ST5 => 170u8
+        .ST6 => 171u8
+        .ST7 => 172u8
+        .MM0 => 173u8
+        .MM1 => 174u8
+        .MM2 => 175u8
+        .MM3 => 176u8
+        .MM4 => 177u8
+        .MM5 => 178u8
+        .MM6 => 179u8
+        .MM7 => 180u8
+        .K0 => 181u8
+        .K1 => 182u8
+        .K2 => 183u8
+        .K3 => 184u8
+        .K4 => 185u8
+        .K5 => 186u8
+        .K6 => 187u8
+        .K7 => 188u8
+        .ES => 189u8
+        .CS => 190u8
+        .SS => 191u8
+        .DS => 192u8
+        .FS => 193u8
+        .GS => 194u8
+        .RIP => 195u8
+        .EIP => 196u8
+        .IP => 197u8
+        .CR0 => 198u8
+        .CR2 => 199u8
+        .CR3 => 200u8
+        .CR4 => 201u8
+        .CR8 => 202u8
+        .DR0 => 203u8
+        .DR1 => 204u8
+        .DR2 => 205u8
+        .DR3 => 206u8
+        .DR4 => 207u8
+        .DR5 => 208u8
+        .DR6 => 209u8
+        .DR7 => 210u8
+    }
+}
+
+/// Convert a dense discriminator (`0..REG_COUNT`) back to `Reg`.
+pub fn Reg.from_u8(raw: u8) -> Option<Reg> {
+    match raw {
+        0u8 => .Some(.None)
+        1u8 => .Some(.RAX)
+        2u8 => .Some(.RCX)
+        3u8 => .Some(.RDX)
+        4u8 => .Some(.RBX)
+        5u8 => .Some(.RSP)
+        6u8 => .Some(.RBP)
+        7u8 => .Some(.RSI)
+        8u8 => .Some(.RDI)
+        9u8 => .Some(.R8)
+        10u8 => .Some(.R9)
+        11u8 => .Some(.R10)
+        12u8 => .Some(.R11)
+        13u8 => .Some(.R12)
+        14u8 => .Some(.R13)
+        15u8 => .Some(.R14)
+        16u8 => .Some(.R15)
+        17u8 => .Some(.EAX)
+        18u8 => .Some(.ECX)
+        19u8 => .Some(.EDX)
+        20u8 => .Some(.EBX)
+        21u8 => .Some(.ESP)
+        22u8 => .Some(.EBP)
+        23u8 => .Some(.ESI)
+        24u8 => .Some(.EDI)
+        25u8 => .Some(.R8D)
+        26u8 => .Some(.R9D)
+        27u8 => .Some(.R10D)
+        28u8 => .Some(.R11D)
+        29u8 => .Some(.R12D)
+        30u8 => .Some(.R13D)
+        31u8 => .Some(.R14D)
+        32u8 => .Some(.R15D)
+        33u8 => .Some(.AX)
+        34u8 => .Some(.CX)
+        35u8 => .Some(.DX)
+        36u8 => .Some(.BX)
+        37u8 => .Some(.SP)
+        38u8 => .Some(.BP)
+        39u8 => .Some(.SI)
+        40u8 => .Some(.DI)
+        41u8 => .Some(.R8W)
+        42u8 => .Some(.R9W)
+        43u8 => .Some(.R10W)
+        44u8 => .Some(.R11W)
+        45u8 => .Some(.R12W)
+        46u8 => .Some(.R13W)
+        47u8 => .Some(.R14W)
+        48u8 => .Some(.R15W)
+        49u8 => .Some(.AL)
+        50u8 => .Some(.CL)
+        51u8 => .Some(.DL)
+        52u8 => .Some(.BL)
+        53u8 => .Some(.SPL)
+        54u8 => .Some(.BPL)
+        55u8 => .Some(.SIL)
+        56u8 => .Some(.DIL)
+        57u8 => .Some(.R8L)
+        58u8 => .Some(.R9L)
+        59u8 => .Some(.R10L)
+        60u8 => .Some(.R11L)
+        61u8 => .Some(.R12L)
+        62u8 => .Some(.R13L)
+        63u8 => .Some(.R14L)
+        64u8 => .Some(.R15L)
+        65u8 => .Some(.AH)
+        66u8 => .Some(.CH)
+        67u8 => .Some(.DH)
+        68u8 => .Some(.BH)
+        69u8 => .Some(.XMM0)
+        70u8 => .Some(.XMM1)
+        71u8 => .Some(.XMM2)
+        72u8 => .Some(.XMM3)
+        73u8 => .Some(.XMM4)
+        74u8 => .Some(.XMM5)
+        75u8 => .Some(.XMM6)
+        76u8 => .Some(.XMM7)
+        77u8 => .Some(.XMM8)
+        78u8 => .Some(.XMM9)
+        79u8 => .Some(.XMM10)
+        80u8 => .Some(.XMM11)
+        81u8 => .Some(.XMM12)
+        82u8 => .Some(.XMM13)
+        83u8 => .Some(.XMM14)
+        84u8 => .Some(.XMM15)
+        85u8 => .Some(.XMM16)
+        86u8 => .Some(.XMM17)
+        87u8 => .Some(.XMM18)
+        88u8 => .Some(.XMM19)
+        89u8 => .Some(.XMM20)
+        90u8 => .Some(.XMM21)
+        91u8 => .Some(.XMM22)
+        92u8 => .Some(.XMM23)
+        93u8 => .Some(.XMM24)
+        94u8 => .Some(.XMM25)
+        95u8 => .Some(.XMM26)
+        96u8 => .Some(.XMM27)
+        97u8 => .Some(.XMM28)
+        98u8 => .Some(.XMM29)
+        99u8 => .Some(.XMM30)
+        100u8 => .Some(.XMM31)
+        101u8 => .Some(.YMM0)
+        102u8 => .Some(.YMM1)
+        103u8 => .Some(.YMM2)
+        104u8 => .Some(.YMM3)
+        105u8 => .Some(.YMM4)
+        106u8 => .Some(.YMM5)
+        107u8 => .Some(.YMM6)
+        108u8 => .Some(.YMM7)
+        109u8 => .Some(.YMM8)
+        110u8 => .Some(.YMM9)
+        111u8 => .Some(.YMM10)
+        112u8 => .Some(.YMM11)
+        113u8 => .Some(.YMM12)
+        114u8 => .Some(.YMM13)
+        115u8 => .Some(.YMM14)
+        116u8 => .Some(.YMM15)
+        117u8 => .Some(.YMM16)
+        118u8 => .Some(.YMM17)
+        119u8 => .Some(.YMM18)
+        120u8 => .Some(.YMM19)
+        121u8 => .Some(.YMM20)
+        122u8 => .Some(.YMM21)
+        123u8 => .Some(.YMM22)
+        124u8 => .Some(.YMM23)
+        125u8 => .Some(.YMM24)
+        126u8 => .Some(.YMM25)
+        127u8 => .Some(.YMM26)
+        128u8 => .Some(.YMM27)
+        129u8 => .Some(.YMM28)
+        130u8 => .Some(.YMM29)
+        131u8 => .Some(.YMM30)
+        132u8 => .Some(.YMM31)
+        133u8 => .Some(.ZMM0)
+        134u8 => .Some(.ZMM1)
+        135u8 => .Some(.ZMM2)
+        136u8 => .Some(.ZMM3)
+        137u8 => .Some(.ZMM4)
+        138u8 => .Some(.ZMM5)
+        139u8 => .Some(.ZMM6)
+        140u8 => .Some(.ZMM7)
+        141u8 => .Some(.ZMM8)
+        142u8 => .Some(.ZMM9)
+        143u8 => .Some(.ZMM10)
+        144u8 => .Some(.ZMM11)
+        145u8 => .Some(.ZMM12)
+        146u8 => .Some(.ZMM13)
+        147u8 => .Some(.ZMM14)
+        148u8 => .Some(.ZMM15)
+        149u8 => .Some(.ZMM16)
+        150u8 => .Some(.ZMM17)
+        151u8 => .Some(.ZMM18)
+        152u8 => .Some(.ZMM19)
+        153u8 => .Some(.ZMM20)
+        154u8 => .Some(.ZMM21)
+        155u8 => .Some(.ZMM22)
+        156u8 => .Some(.ZMM23)
+        157u8 => .Some(.ZMM24)
+        158u8 => .Some(.ZMM25)
+        159u8 => .Some(.ZMM26)
+        160u8 => .Some(.ZMM27)
+        161u8 => .Some(.ZMM28)
+        162u8 => .Some(.ZMM29)
+        163u8 => .Some(.ZMM30)
+        164u8 => .Some(.ZMM31)
+        165u8 => .Some(.ST0)
+        166u8 => .Some(.ST1)
+        167u8 => .Some(.ST2)
+        168u8 => .Some(.ST3)
+        169u8 => .Some(.ST4)
+        170u8 => .Some(.ST5)
+        171u8 => .Some(.ST6)
+        172u8 => .Some(.ST7)
+        173u8 => .Some(.MM0)
+        174u8 => .Some(.MM1)
+        175u8 => .Some(.MM2)
+        176u8 => .Some(.MM3)
+        177u8 => .Some(.MM4)
+        178u8 => .Some(.MM5)
+        179u8 => .Some(.MM6)
+        180u8 => .Some(.MM7)
+        181u8 => .Some(.K0)
+        182u8 => .Some(.K1)
+        183u8 => .Some(.K2)
+        184u8 => .Some(.K3)
+        185u8 => .Some(.K4)
+        186u8 => .Some(.K5)
+        187u8 => .Some(.K6)
+        188u8 => .Some(.K7)
+        189u8 => .Some(.ES)
+        190u8 => .Some(.CS)
+        191u8 => .Some(.SS)
+        192u8 => .Some(.DS)
+        193u8 => .Some(.FS)
+        194u8 => .Some(.GS)
+        195u8 => .Some(.RIP)
+        196u8 => .Some(.EIP)
+        197u8 => .Some(.IP)
+        198u8 => .Some(.CR0)
+        199u8 => .Some(.CR2)
+        200u8 => .Some(.CR3)
+        201u8 => .Some(.CR4)
+        202u8 => .Some(.CR8)
+        203u8 => .Some(.DR0)
+        204u8 => .Some(.DR1)
+        205u8 => .Some(.DR2)
+        206u8 => .Some(.DR3)
+        207u8 => .Some(.DR4)
+        208u8 => .Some(.DR5)
+        209u8 => .Some(.DR6)
+        210u8 => .Some(.DR7)
+        _ => .None
+    }
+}
+
+// Inclusive range bounds matching the variant order above.
+priv const REG_GPR64_LO: u8 = 1u8
+priv const REG_GPR64_HI: u8 = 16u8
+priv const REG_GPR32_LO: u8 = 17u8
+priv const REG_GPR32_HI: u8 = 32u8
+priv const REG_GPR16_LO: u8 = 33u8
+priv const REG_GPR16_HI: u8 = 48u8
+priv const REG_GPR8L_LO: u8 = 49u8
+priv const REG_GPR8L_HI: u8 = 64u8
+priv const REG_GPR8H_LO: u8 = 65u8
+priv const REG_GPR8H_HI: u8 = 68u8
+priv const REG_XMM_LO: u8 = 69u8
+priv const REG_XMM_HI: u8 = 100u8
+priv const REG_YMM_LO: u8 = 101u8
+priv const REG_YMM_HI: u8 = 132u8
+priv const REG_ZMM_LO: u8 = 133u8
+priv const REG_ZMM_HI: u8 = 164u8
+priv const REG_ST_LO: u8 = 165u8
+priv const REG_ST_HI: u8 = 172u8
+priv const REG_MM_LO: u8 = 173u8
+priv const REG_MM_HI: u8 = 180u8
+priv const REG_K_LO: u8 = 181u8
+priv const REG_K_HI: u8 = 188u8
+priv const REG_SEG_LO: u8 = 189u8
+priv const REG_SEG_HI: u8 = 194u8
+priv const REG_RIP_ID: u8 = 195u8
+priv const REG_EIP_ID: u8 = 196u8
+priv const REG_IP_ID: u8 = 197u8
+priv const REG_CR_LO: u8 = 198u8
+priv const REG_CR_HI: u8 = 202u8
+priv const REG_DR_LO: u8 = 203u8
+priv const REG_DR_HI: u8 = 210u8
+
+pub fn Reg.is_none(r: Reg) -> bool {
+    r == .None
+}
+
+/// Return `true` for any general-purpose register (64/32/16/8-low, or high-8 `AH/CH/DH/BH`).
+pub fn Reg.is_gpr(r: Reg) -> bool {
+    let id = r.to_u8()
+    id >= REG_GPR64_LO && id <= REG_GPR8H_HI
+}
+
+/// Return `true` for legacy high-byte GPRs (`AH`, `CH`, `DH`, `BH`).
+pub fn Reg.is_high8(r: Reg) -> bool {
+    let id = r.to_u8()
+    id >= REG_GPR8H_LO && id <= REG_GPR8H_HI
+}
+
+pub fn Reg.is_xmm(r: Reg) -> bool {
+    let id = r.to_u8()
+    id >= REG_XMM_LO && id <= REG_XMM_HI
+}
+
+pub fn Reg.is_ymm(r: Reg) -> bool {
+    let id = r.to_u8()
+    id >= REG_YMM_LO && id <= REG_YMM_HI
+}
+
+pub fn Reg.is_zmm(r: Reg) -> bool {
+    let id = r.to_u8()
+    id >= REG_ZMM_LO && id <= REG_ZMM_HI
+}
+
+pub fn Reg.is_st(r: Reg) -> bool {
+    let id = r.to_u8()
+    id >= REG_ST_LO && id <= REG_ST_HI
+}
+
+pub fn Reg.is_mm(r: Reg) -> bool {
+    let id = r.to_u8()
+    id >= REG_MM_LO && id <= REG_MM_HI
+}
+
+pub fn Reg.is_k(r: Reg) -> bool {
+    let id = r.to_u8()
+    id >= REG_K_LO && id <= REG_K_HI
+}
+
+pub fn Reg.is_seg(r: Reg) -> bool {
+    let id = r.to_u8()
+    id >= REG_SEG_LO && id <= REG_SEG_HI
+}
+
+pub fn Reg.is_ip(r: Reg) -> bool {
+    let id = r.to_u8()
+    id >= REG_RIP_ID && id <= REG_IP_ID
+}
+
+pub fn Reg.is_cr(r: Reg) -> bool {
+    let id = r.to_u8()
+    id >= REG_CR_LO && id <= REG_CR_HI
+}
+
+pub fn Reg.is_dr(r: Reg) -> bool {
+    let id = r.to_u8()
+    id >= REG_DR_LO && id <= REG_DR_HI
+}
+
+/// Architectural register-file index (`0..15` for GPRs including `AH..BH -> 0..3`,
+/// `0..31` for `XMM`/`YMM`/`ZMM`, `0..7` for `ST`/`MM`/`K`/`DR`, `0..5` for `ES..GS`,
+/// `0/2/3/4/8` for `CR0/2/3/4/8`, `0` for `RIP`/`EIP`/`IP`/`None`).
+pub fn Reg.index(r: Reg) -> u8 {
+    let id = r.to_u8()
+    if id == 0u8 { return 0u8 }
+    if id <= REG_GPR64_HI { return id - REG_GPR64_LO }
+    if id <= REG_GPR32_HI { return id - REG_GPR32_LO }
+    if id <= REG_GPR16_HI { return id - REG_GPR16_LO }
+    if id <= REG_GPR8L_HI { return id - REG_GPR8L_LO }
+    if id <= REG_GPR8H_HI { return id - REG_GPR8H_LO }
+    if id <= REG_XMM_HI { return id - REG_XMM_LO }
+    if id <= REG_YMM_HI { return id - REG_YMM_LO }
+    if id <= REG_ZMM_HI { return id - REG_ZMM_LO }
+    if id <= REG_ST_HI { return id - REG_ST_LO }
+    if id <= REG_MM_HI { return id - REG_MM_LO }
+    if id <= REG_K_HI { return id - REG_K_LO }
+    if id <= REG_SEG_HI { return id - REG_SEG_LO }
+    if id <= REG_IP_ID { return 0u8 }
+    if id <= REG_CR_HI {
+        return match id {
+            198u8 => 0u8
+            199u8 => 2u8
+            200u8 => 3u8
+            201u8 => 4u8
+            _ => 8u8
+        }
+    }
+    id - REG_DR_LO
+}
+
+/// Architectural width of `r` in bits (`0` for `Reg.None`).
+pub fn Reg.bit_width(r: Reg) -> u16 {
+    let id = r.to_u8()
+    if id == 0u8 { return 0u16 }
+    if id <= REG_GPR64_HI { return 64u16 }
+    if id <= REG_GPR32_HI { return 32u16 }
+    if id <= REG_GPR16_HI { return 16u16 }
+    if id <= REG_GPR8H_HI { return 8u16 }
+    if id <= REG_XMM_HI { return 128u16 }
+    if id <= REG_YMM_HI { return 256u16 }
+    if id <= REG_ZMM_HI { return 512u16 }
+    if id <= REG_ST_HI { return 80u16 }
+    if id <= REG_K_HI { return 64u16 }
+    if id <= REG_SEG_HI { return 16u16 }
+    if id == REG_RIP_ID { return 64u16 }
+    if id == REG_EIP_ID { return 32u16 }
+    if id == REG_IP_ID { return 16u16 }
+    64u16
+}
+
+/// Single-bit GPR mask (`1 << index`) when `r.is_gpr()`, or `0` otherwise.
+pub fn Reg.gpr_bit_mask(r: Reg) -> u16 {
+    if !r.is_gpr() { return 0u16 }
+    1u16 << r.index().to_u16()
+}
+
+/// Return the underlying GPR index (`0..=15`) when `r.is_gpr()`, or `.None`.
+pub fn Reg.gpr_index(r: Reg) -> Option<u8> {
+    if !r.is_gpr() { return .None }
+    .Some(r.index())
+}
+
+/// Return the underlying vector index (`0..=31`) for `XMM`/`YMM`/`ZMM`, or `.None`.
+pub fn Reg.simd_index(r: Reg) -> Option<u8> {
+    let id = r.to_u8()
+    if id >= REG_XMM_LO && id <= REG_ZMM_HI {
+        .Some(r.index())
+    } else {
+        .None
+    }
+}
+
+pub fn Reg.gpr64(index: u8) -> Option<Reg> {
+    if index >= 16u8 { .None } else { Reg.from_u8(REG_GPR64_LO + index) }
+}
+
+pub fn Reg.gpr32(index: u8) -> Option<Reg> {
+    if index >= 16u8 { .None } else { Reg.from_u8(REG_GPR32_LO + index) }
+}
+
+pub fn Reg.gpr16(index: u8) -> Option<Reg> {
+    if index >= 16u8 { .None } else { Reg.from_u8(REG_GPR16_LO + index) }
+}
+
+pub fn Reg.gpr8_lo(index: u8) -> Option<Reg> {
+    if index >= 16u8 { .None } else { Reg.from_u8(REG_GPR8L_LO + index) }
+}
+
+pub fn Reg.gpr8_hi(index: u8) -> Option<Reg> {
+    if index >= 4u8 { .None } else { Reg.from_u8(REG_GPR8H_LO + index) }
+}
+
+pub fn Reg.xmm(index: u8) -> Option<Reg> {
+    if index >= 32u8 { .None } else { Reg.from_u8(REG_XMM_LO + index) }
+}
+
+pub fn Reg.ymm(index: u8) -> Option<Reg> {
+    if index >= 32u8 { .None } else { Reg.from_u8(REG_YMM_LO + index) }
+}
+
+pub fn Reg.zmm(index: u8) -> Option<Reg> {
+    if index >= 32u8 { .None } else { Reg.from_u8(REG_ZMM_LO + index) }
+}

@@ -1,0 +1,81 @@
+namespace x86_cpu
+
+/// Optional ARM64 host ISA features probed outside this pure package
+/// (bit assignments mirror `crates/x86-runtime/src/emu/features.rs`).
+@repr(transparent)
+@derive(Copy, Eq, Hash)
+pub struct HostFeatures {
+    pub bits: u8
+}
+
+pub const HostFeatures.NONE: u8 = 0u8
+pub const HostFeatures.AES: u8 = 1u8 << 0
+pub const HostFeatures.PMULL: u8 = 1u8 << 1
+pub const HostFeatures.SHA1: u8 = 1u8 << 2
+pub const HostFeatures.SHA256: u8 = 1u8 << 3
+pub const HostFeatures.CRC32: u8 = 1u8 << 4
+pub const HostFeatures.LSE2: u8 = 1u8 << 5
+pub const HostFeatures.LRCPC2: u8 = 1u8 << 6
+pub const HostFeatures.AFP: u8 = 1u8 << 7
+pub const HostFeatures.ALL: u8 = 0xFFu8
+
+pub fn HostFeatures.empty() -> HostFeatures {
+    HostFeatures { bits: 0u8 }
+}
+
+pub fn HostFeatures.from_bits(bits: u8) -> HostFeatures {
+    HostFeatures { bits }
+}
+
+/// Return `true` iff every feature bit in `mask` is set.
+pub fn HostFeatures.has(f: HostFeatures, mask: u8) -> bool {
+    (f.bits & mask) == mask
+}
+
+pub fn HostFeatures.with(f: HostFeatures, mask: u8) -> HostFeatures {
+    HostFeatures { bits: f.bits | mask }
+}
+
+pub fn HostFeatures.without(f: HostFeatures, mask: u8) -> HostFeatures {
+    HostFeatures { bits: f.bits & (std.u8.MAX ^ mask) }
+}
+
+/// Host/guest CPU core and cache topology snapshot passed into pure `CPUID` queries
+/// (mirrors `crates/win32-rt/src/process.rs`).
+@derive(Copy, Eq, Hash)
+pub struct CpuTopology {
+    pub host_logical: u32
+    pub host_p_cores: u32
+    pub host_e_cores: u32
+    pub guest_logical: u32
+    pub guest_p_cores: u32
+    pub guest_e_cores: u32
+    pub l1d_bytes: u32
+    pub l1i_bytes: u32
+    pub l2_bytes: u32
+    pub l3_bytes: u32
+    pub cache_line_bytes: u32
+}
+
+/// Conservative fallback topology matching `detect_cpu_topology` defaults in `win32-rt`.
+pub fn CpuTopology.default() -> CpuTopology {
+    CpuTopology.with_cores(4u32)
+}
+
+/// Construct a symmetric topology with `cores` clamped to `1..=64` and standard cache defaults.
+pub fn CpuTopology.with_cores(cores: u32) -> CpuTopology {
+    let clamped = std.num.clamp(cores, 1u32, 64u32)
+    CpuTopology {
+        host_logical: clamped
+        host_p_cores: clamped
+        host_e_cores: 0u32
+        guest_logical: clamped
+        guest_p_cores: clamped
+        guest_e_cores: 0u32
+        l1d_bytes: 64u32 * 1024u32
+        l1i_bytes: 128u32 * 1024u32
+        l2_bytes: 16u32 * 1024u32 * 1024u32
+        l3_bytes: 32u32 * 1024u32 * 1024u32
+        cache_line_bytes: 128u32
+    }
+}

@@ -1,0 +1,393 @@
+namespace x86_ir
+
+/// Operand discriminator for a decoded x86-64 instruction.
+@repr(u8)
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum OpKind {
+    None
+    Reg
+    Mem
+    Imm
+    NearBranch
+    FarBranch
+}
+
+/// Memory operand addressing components (`seg:[base + index * scale + disp]`).
+/// `size_bytes` stores the architectural access width in bytes (`0` when unsized or > 255).
+@derive(Copy, Eq, Hash)
+pub struct MemOp {
+    pub disp: i64
+    pub base: Reg
+    pub index: Reg
+    pub scale: u8
+    pub seg: Reg
+    pub size_bytes: u8
+}
+
+/// Empty (unused) memory operand.
+pub fn MemOp.none() -> MemOp {
+    MemOp {
+        disp: 0i64
+        base: .None
+        index: .None
+        scale: 0u8
+        seg: .None
+        size_bytes: 0u8
+    }
+}
+
+/// Return `true` if this memory operand is `RIP`/`EIP`/`IP`-relative.
+pub fn MemOp.is_ip_rel(m: MemOp) -> bool {
+    m.base.is_ip()
+}
+
+/// Compact fixed-size decoded instruction operand.
+@derive(Copy, Eq, Hash)
+pub struct Operand {
+    pub kind: OpKind
+    pub reg: Reg
+    pub width_bits: u16
+    pub selector: u16
+    pub imm: u64
+    pub mem: MemOp
+}
+
+/// Empty (unused) operand slot.
+pub fn Operand.none() -> Operand {
+    Operand {
+        kind: .None
+        reg: .None
+        width_bits: 0u16
+        selector: 0u16
+        imm: 0u64
+        mem: MemOp.none()
+    }
+}
+
+/// Register operand with `width_bits` inferred from `r.bit_width()`.
+pub fn Operand.reg(r: Reg) -> Operand {
+    Operand {
+        kind: .Reg
+        reg: r
+        width_bits: r.bit_width()
+        selector: 0u16
+        imm: 0u64
+        mem: MemOp.none()
+    }
+}
+
+/// Memory operand with `width_bits` inferred from `m.size_bytes * 8`.
+pub fn Operand.mem(m: MemOp) -> Operand {
+    Operand {
+        kind: .Mem
+        reg: .None
+        width_bits: m.size_bytes.to_u16() * 8u16
+        selector: 0u16
+        imm: 0u64
+        mem: m
+    }
+}
+
+/// Immediate operand carrying `value` and explicit operand width in bits.
+pub fn Operand.imm(value: u64, width_bits: u16) -> Operand {
+    Operand {
+        kind: .Imm
+        reg: .None
+        width_bits
+        selector: 0u16
+        imm: value
+        mem: MemOp.none()
+    }
+}
+
+/// Near branch target operand (resolved absolute target IP stored in `imm`).
+pub fn Operand.near_branch(target: u64, width_bits: u16) -> Operand {
+    Operand {
+        kind: .NearBranch
+        reg: .None
+        width_bits
+        selector: 0u16
+        imm: target
+        mem: MemOp.none()
+    }
+}
+
+/// Far branch target operand (`selector:offset`, offset stored in `imm`).
+pub fn Operand.far_branch(selector: u16, offset: u64, width_bits: u16) -> Operand {
+    Operand {
+        kind: .FarBranch
+        reg: .None
+        width_bits
+        selector
+        imm: offset
+        mem: MemOp.none()
+    }
+}
+
+/// Reinterpret `imm` as a signed two's-complement 64-bit integer.
+pub fn Operand.imm_i64(op: Operand) -> i64 {
+    op.imm.cast_signed()
+}
+
+/// Control-flow classification of a decoded x86-64 instruction.
+@repr(u8)
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum FlowControl {
+    Next
+    UnconditionalBranch
+    IndirectBranch
+    ConditionalBranch
+    Return
+    Call
+    IndirectCall
+    Interrupt
+    XbeginXabortXend
+    Exception
+}
+
+/// All 16 architectural x86-64 condition codes (`Jcc`/`CMOVcc`/`SETcc`) plus `None`.
+@repr(u8)
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum CondCode {
+    None
+    O
+    NO
+    B
+    AE
+    E
+    NE
+    BE
+    A
+    S
+    NS
+    P
+    NP
+    L
+    GE
+    LE
+    G
+}
+
+/// Return `true` when `cc` is `CondCode.None`.
+pub fn CondCode.is_none(cc: CondCode) -> bool {
+    cc == .None
+}
+
+/// Convert `cc` to its compact discriminator (`0` = `None`, `1..=16` = x86 cc nibble + 1).
+pub fn CondCode.to_u8(cc: CondCode) -> u8 {
+    match cc {
+        .None => 0u8
+        .O => 1u8
+        .NO => 2u8
+        .B => 3u8
+        .AE => 4u8
+        .E => 5u8
+        .NE => 6u8
+        .BE => 7u8
+        .A => 8u8
+        .S => 9u8
+        .NS => 10u8
+        .P => 11u8
+        .NP => 12u8
+        .L => 13u8
+        .GE => 14u8
+        .LE => 15u8
+        .G => 16u8
+    }
+}
+
+/// Decode a compact discriminator (`0..=16`) back to `CondCode`.
+pub fn CondCode.from_u8(v: u8) -> Option<CondCode> {
+    match v {
+        0u8 => .Some(.None)
+        1u8 => .Some(.O)
+        2u8 => .Some(.NO)
+        3u8 => .Some(.B)
+        4u8 => .Some(.AE)
+        5u8 => .Some(.E)
+        6u8 => .Some(.NE)
+        7u8 => .Some(.BE)
+        8u8 => .Some(.A)
+        9u8 => .Some(.S)
+        10u8 => .Some(.NS)
+        11u8 => .Some(.P)
+        12u8 => .Some(.NP)
+        13u8 => .Some(.L)
+        14u8 => .Some(.GE)
+        15u8 => .Some(.LE)
+        16u8 => .Some(.G)
+        _ => .None
+    }
+}
+
+/// Decode an x86-64 low opcode condition nibble (`0x0..=0xF`).
+pub fn CondCode.from_x86_nibble(nibble: u8) -> Option<CondCode> {
+    if nibble > 15u8 { return .None }
+    CondCode.from_u8(nibble + 1u8)
+}
+
+/// Return the architectural 4-bit x86 condition nibble (`0x0..=0xF`), or `.None` for `CondCode.None`.
+pub fn CondCode.to_x86_nibble(cc: CondCode) -> Option<u8> {
+    let raw = cc.to_u8()
+    if raw == 0u8 { .None } else { .Some(raw - 1u8) }
+}
+
+/// Return the logical inverse of `cc` (`None` stays `None`).
+pub fn CondCode.invert(cc: CondCode) -> CondCode {
+    let raw = cc.to_u8()
+    if raw == 0u8 { return .None }
+    let inv = ((raw - 1u8) ^ 1u8) + 1u8
+    CondCode.from_u8(inv) ?? .None
+}
+
+/// Bitmask namespace for `DecodedInsn.flags` (`u32`).
+@derive(Copy, Eq, Hash)
+pub struct InsnFlags {
+    pub bits: u32
+}
+
+pub const InsnFlags.NONE: u32 = 0u32
+pub const InsnFlags.LOCK: u32 = 1u32 << 0
+pub const InsnFlags.REP: u32 = 1u32 << 1
+pub const InsnFlags.REPE: u32 = 1u32 << 1
+pub const InsnFlags.REPNE: u32 = 1u32 << 2
+pub const InsnFlags.XACQUIRE: u32 = 1u32 << 3
+pub const InsnFlags.XRELEASE: u32 = 1u32 << 4
+pub const InsnFlags.BROADCAST: u32 = 1u32 << 5
+pub const InsnFlags.ZEROING: u32 = 1u32 << 6
+pub const InsnFlags.SUPPRESS_ALL_EXCEPTIONS: u32 = 1u32 << 7
+pub const InsnFlags.VEX: u32 = 1u32 << 8
+pub const InsnFlags.EVEX: u32 = 1u32 << 9
+pub const InsnFlags.XOP: u32 = 1u32 << 10
+pub const InsnFlags.REX: u32 = 1u32 << 11
+
+/// Return `true` iff every bit set in `mask` is also set in `flags`.
+pub fn InsnFlags.has(flags: u32, mask: u32) -> bool {
+    (flags & mask) == mask
+}
+
+/// Compact bitmask constants for `DecodedInsn.flag_read_mask` and `flag_write_mask` (`u8`).
+pub const FLAG_MASK_NONE: u8 = 0u8
+pub const FLAG_MASK_CF: u8 = 1u8 << 0
+pub const FLAG_MASK_PF: u8 = 1u8 << 1
+pub const FLAG_MASK_AF: u8 = 1u8 << 2
+pub const FLAG_MASK_ZF: u8 = 1u8 << 3
+pub const FLAG_MASK_SF: u8 = 1u8 << 4
+pub const FLAG_MASK_OF: u8 = 1u8 << 5
+pub const FLAG_MASK_DF: u8 = 1u8 << 6
+pub const FLAG_MASK_OSZAPC: u8 = 0x3Fu8
+
+/// EVEX static rounding-control encoding for `DecodedInsn.rounding_control`.
+pub const ROUNDING_NONE: u8 = 0u8
+pub const ROUNDING_RN: u8 = 1u8
+pub const ROUNDING_RM: u8 = 2u8
+pub const ROUNDING_RP: u8 = 3u8
+pub const ROUNDING_RZ: u8 = 4u8
+
+/// Maximum number of explicit operands stored inline in `DecodedInsn`.
+pub const MAX_OPERANDS: u64 = 5
+
+/// Decoder-agnostic representation of a single decoded x86-64 instruction (192 bytes;
+/// non-`Copy` so parameters borrow by default instead of copying implicitly).
+@derive(Eq, Hash)
+pub struct DecodedInsn {
+    pub ip: u64
+    pub len: u8
+    pub mnemonic: Mnemonic
+    pub op_count: u8
+    pub ops: [Operand; 5]
+    pub flow: FlowControl
+    pub cond: CondCode
+    pub flags: u32
+    pub op_size_bits: u16
+    pub addr_size_bits: u8
+    pub gpr_read_mask: u16
+    pub gpr_write_mask: u16
+    pub flag_read_mask: u8
+    pub flag_write_mask: u8
+    pub rounding_control: u8
+}
+
+/// Construct an invalid instruction placeholder at `ip`.
+pub fn DecodedInsn.invalid(ip: u64) -> DecodedInsn {
+    DecodedInsn {
+        ip
+        len: 0u8
+        mnemonic: .Invalid
+        op_count: 0u8
+        ops: [Operand.none(); 5]
+        flow: .Exception
+        cond: .None
+        flags: 0u32
+        op_size_bits: 0u16
+        addr_size_bits: 64u8
+        gpr_read_mask: 0u16
+        gpr_write_mask: 0u16
+        flag_read_mask: 0u8
+        flag_write_mask: 0u8
+        rounding_control: ROUNDING_NONE
+    }
+}
+
+/// Return `true` iff this instruction is valid (`mnemonic != .Invalid` and `len > 0`).
+pub fn DecodedInsn.is_valid(ins: DecodedInsn) -> bool {
+    ins.mnemonic.is_valid() && ins.len > 0u8
+}
+
+/// Return the wrapping address immediately following this instruction (`ip + len`).
+@overflow(wrap)
+pub fn DecodedInsn.next_ip(ins: DecodedInsn) -> u64 {
+    ins.ip + ins.len.to_u64()
+}
+
+/// Return `true` iff every flag bit in `mask` is present on `ins.flags`.
+pub fn DecodedInsn.has_flag(ins: DecodedInsn, mask: u32) -> bool {
+    (ins.flags & mask) == mask
+}
+
+/// Read operand `index`, returning `Operand.none()` when out of range.
+pub fn DecodedInsn.op(ins: DecodedInsn, index: u8) -> Operand {
+    let i = index.to_u64()
+    if i >= MAX_OPERANDS { return Operand.none() }
+    ins.ops[i]
+}
+
+/// Write operand `index` when `index < 5` (no-op otherwise).
+pub fn DecodedInsn.set_op(mut ins: DecodedInsn, index: u8, operand: Operand) {
+    let i = index.to_u64()
+    if i < MAX_OPERANDS {
+        ins.ops[i] = operand
+    }
+}
+
+pub fn DecodedInsn.is_lock(ins: DecodedInsn) -> bool {
+    ins.has_flag(InsnFlags.LOCK)
+}
+
+pub fn DecodedInsn.is_rep(ins: DecodedInsn) -> bool {
+    ins.has_flag(InsnFlags.REP)
+}
+
+pub fn DecodedInsn.is_repne(ins: DecodedInsn) -> bool {
+    ins.has_flag(InsnFlags.REPNE)
+}
+
+pub fn DecodedInsn.is_broadcast(ins: DecodedInsn) -> bool {
+    ins.has_flag(InsnFlags.BROADCAST)
+}
+
+pub fn DecodedInsn.is_zeroing(ins: DecodedInsn) -> bool {
+    ins.has_flag(InsnFlags.ZEROING)
+}
+
+pub fn DecodedInsn.is_sae(ins: DecodedInsn) -> bool {
+    ins.has_flag(InsnFlags.SUPPRESS_ALL_EXCEPTIONS)
+}
+
+pub fn DecodedInsn.is_vex(ins: DecodedInsn) -> bool {
+    ins.has_flag(InsnFlags.VEX)
+}
+
+pub fn DecodedInsn.is_evex(ins: DecodedInsn) -> bool {
+    ins.has_flag(InsnFlags.EVEX)
+}
