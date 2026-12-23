@@ -1,8 +1,11 @@
-//! Rust implementations of the Windows APIs used by `AlanWake2.exe` and its
-//! bundled third-party DLLs, for the hybrid (Rosetta 2) runtime.
+//! Universal Rust implementations of Windows OS, CRT, COM, and middleware APIs
+//! for Apple Silicon (`aarch64-apple-darwin`, `aarch64-apple-ios`) and the
+//! legacy Rosetta 2 (`x86_64-apple-darwin`) runtime.
 //!
-//! * Every exported function is `extern "win64"` with the exact Windows ABI
-//!   (`LONG`/`DWORD`/`BOOL` = 32 bit, `WCHAR` = UTF-16 `u16`, HANDLE = pointer).
+//! * Every exported function is written as `extern "win64"` with the exact
+//!   Windows ABI (`LONG`/`DWORD`/`BOOL` = 32 bit, `WCHAR` = UTF-16 `u16`,
+//!   HANDLE = pointer); on `aarch64`, [`win64_abi::win64_mods!`] lowers those
+//!   signatures to AAPCS64 `extern "C"`.
 //! * [`lookup`] resolves `dll!name` with API-set normalization
 //!   (`api-ms-win-crt-*` -> ucrtbase, `api-ms-win-core-*` -> kernel32, ...).
 //! * Things that are not (yet) implemented faithfully go through [`stub!`] so
@@ -10,8 +13,8 @@
 //! * The per-thread `TEB` lives at `gs:[0x30]` (see [`teb`]); last-error is
 //!   stored in the real TEB field `LastErrorValue` (+0x68).
 //!
-//! This crate only builds for x86_64 (the hybrid runtime target); on other
-//! architectures it is empty.
+//! Supports `aarch64-apple-darwin` (default), `aarch64-apple-ios` (host-surface
+//! backend), and legacy `x86_64-apple-darwin` builds.
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 #![allow(
     clippy::missing_safety_doc,

@@ -1,5 +1,5 @@
 //! Static stub inventory (`db/stub_inventory.tsv`), zero-new-stub regression guard,
-//! `docs/stub-backlog.md` generator (aggregating `docs/stub-backlog.d/*.md`), and
+//! `docs/stub-backlog.md` generator (indexing `docs/stub-backlog.d/*.md`), and
 //! runtime stub-snapshot diffing (`cargo opsdb -- stub-diff`).
 
 use anyhow::{bail, Context, Result};
@@ -906,7 +906,7 @@ pub fn render_stub_backlog_md(
     );
     let _ = writeln!(
         out,
-        "and aggregates every per-thread backlog file placed in [`docs/stub-backlog.d/`](stub-backlog.d/)."
+        "and indexes every per-thread backlog file placed in [`docs/stub-backlog.d/`](stub-backlog.d/)."
     );
     let _ = writeln!(out);
     let _ = writeln!(
@@ -915,7 +915,7 @@ pub fn render_stub_backlog_md(
     );
     let _ = writeln!(
         out,
-        "> Both `cargo opsdb -- doctor` and `.agents/skills/audit-repo-hygiene/scripts/audit_repo_hygiene.sh` fail when a new site appears."
+        "> Both `cargo opsdb -- doctor` and `scripts/audit_repo_hygiene.sh` fail when a new site appears."
     );
     let _ = writeln!(
         out,
@@ -985,15 +985,6 @@ pub fn render_stub_backlog_md(
             let _ = writeln!(out, "| [`{fname}`](stub-backlog.d/{fname}) | {heading} |");
         }
         let _ = writeln!(out);
-        for tf in &thread_files {
-            let fname = tf.file_name().unwrap().to_string_lossy();
-            let raw = fs::read_to_string(tf).unwrap_or_default();
-            let _ = writeln!(out, "### From `docs/stub-backlog.d/{fname}`");
-            let _ = writeln!(out);
-            out.push_str(raw.trim());
-            let _ = writeln!(out);
-            let _ = writeln!(out);
-        }
     }
 
     // Proprietary / non-reimplementable middleware section
@@ -1686,5 +1677,35 @@ win64_stubs!(usize = 0; SynthWin64Stub);
         let added2 = find_new_stubs(&base, &with_new);
         assert_eq!(added2.len(), 1);
         assert_eq!(added2[0].api, "NewStubApi");
+    }
+
+    #[test]
+    fn render_stub_backlog_md_links_notes_without_inlining() {
+        let tmp = TempDirGuard::create_unique("stub_backlog_render").expect("create temp ws");
+        let dir = tmp.path().join("docs/stub-backlog.d");
+        fs::create_dir_all(&dir).expect("create stub-backlog.d");
+        fs::write(dir.join("README.md"), "# Ignored README\n").expect("write README");
+        fs::write(
+            dir.join("topic.md"),
+            "# Topic Notes\n\nUNIQUE_BODY_SENTINEL_12345\n",
+        )
+        .expect("write topic");
+        let entries = vec![StubInventoryEntry {
+            dll: "steam_api64.dll".into(),
+            api: "DemoApi".into(),
+            kind: "stub".into(),
+            file: "crates/win32-rt/src/misc/steam_api64.rs".into(),
+            line: 42,
+            detail: "\"demo\"".into(),
+        }];
+        let md = render_stub_backlog_md(tmp.path(), &entries).expect("render");
+        assert!(md.contains("`scripts/audit_repo_hygiene.sh`"));
+        assert!(!md.contains(".agents/skills/audit-repo-hygiene/scripts/audit_repo_hygiene.sh"));
+        assert!(md.contains("| Total remaining stub sites | **1** |"));
+        assert!(md.contains("| [`topic.md`](stub-backlog.d/topic.md) | Topic Notes |"));
+        assert!(!md.contains("README.md"));
+        assert!(!md.contains("UNIQUE_BODY_SENTINEL_12345"));
+        assert!(!md.contains("### From "));
+        assert!(md.contains("`DemoApi`"));
     }
 }
