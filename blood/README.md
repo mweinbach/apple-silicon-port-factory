@@ -21,17 +21,17 @@ blood/
 ## 1. Snapshot & Scope
 
 Verified on `t3/swarm-blood-port-cleanup` (excluding gitignored `.blood/` stores;
-`1,066` tracked files under `blood/packages/`):
+`1,073` tracked files under `blood/packages/`):
 
 | Metric | Value |
 |---|---|
 | Packages (`blood/packages/*`) | **`120`** (`117` libraries + `3` standalone executables) |
-| `.blood` source files | **`1,042`** files (`708,695` LOC) |
-| Native companion files (`.c`/`.h`/`.m`/`.S`) | **`23`** files (`20,626` LOC) |
-| Grand total (`.blood` + native) | **`1,065`** files (`729,321` LOC) *(plus `blood/packages/wwise-vorbis/gen_codebooks.py`)* |
+| `.blood` source files | **`1,049`** files (`722,077` LOC) |
+| Native companion files (`.c`/`.h`/`.m`/`.S`) | **`23`** files (`20,977` LOC) |
+| Grand total (`.blood` + native) | **`1,072`** files (`743,054` LOC) *(plus `blood/packages/wwise-vorbis/gen_codebooks.py`)* |
 | `blood check --all-errors` | `ok: check` (`rc=0`) |
 | `blood lint` | `ok: 0 lint findings` (`rc=0`) |
-| `blood test` | **`1,554 / 1,554`** passed (`0` failed, `0` skipped, `0` refused; `843` executed, `711` cached) |
+| `blood test` | **`1,565 / 1,565`** passed (`0` failed, `0` skipped, `0` refused; `849` executed, `716` cached) |
 | `scripts/audit_repo_hygiene.sh` | **`[9/9]` `PASSED`** (`[7/9]` skipped without `--doctor`) |
 | Open audit findings | **`0 High / 0 Med / 0 Low`** |
 
@@ -84,9 +84,49 @@ All three emit `Mach-O 64-bit executable arm64` linking only Apple system librar
 
 | Binary (CLI banner) | Size | `otool -L` system libs / frameworks | Summary |
 |---|---:|---|---|
-| `port-runner 0.2.0 (blood)` | `12M` (`12,810,197` B) | `/usr/lib/libz.1.dylib`, `Security`, `CoreFoundation`, `CoreAudio`, `AudioToolbox`, `Foundation`, `Metal`, `MetalFX`, `QuartzCore`, `CoreGraphics`, `IOKit`, `AppKit`, `/usr/lib/libSystem.B.dylib`, `/usr/lib/libobjc.A.dylib` | Wires all **40** non-base `win32-*` packages (8 core + 25 extended + 6 Metal 4–backed GPU shims + opt-in `win32-window` via `--window` / `--headless` / `PORT_HEADLESS=0`, headless default making zero `WindowAppkitFfi` calls at runtime; `124` builtin DLLs incl. `fwpuclnt.dll`; `win32-crt` `430` symbols / `801` entries + VFS-backed `crt_fs.blood`, `win32-kernel32` `345` exports, `win32-ntdll` `92` exports, `win32-user-gdi-advapi` `128` exports [`97` `user32`, `9` `gdi32`, `22` `advapi32`], `win32-com-shell` `69` unique / `82` entries, `win32-gdiplus` `197` / `226`, `18` `ws2_extra.blood` `ws2_32` exports, `blood/data/versioned_forwards.tsv` [`7,916` rows], and `db/wine12_exports.tsv` [`4,585` rows]), concurrent `CreateThread` with per-thread `ImageMapper.attach_thread_tls` static TLS + `TEB.ClientId.UniqueThread` TID parity + `tls_callbacks`, async `TpWork`, shared `CrtHeap`, abortable `EnterCriticalSection`/`AcquireSRWLock*`, unlocked blocking `GetMessage{A,W}` and waits, thread-safe `LazySlot.Busy(owner_tid)` extended dispatch and `make_vfs_snapshot`, live-streaming `StdioOutputSink`, `XMM0..3` dispatch, `x86-jit-exec` (`--jit` / `--no-jit` / `PORT_JIT`, `InterpOnly` default) with `O(1)` reverse chaining index, `HookRegistry` VA bounds, `DecodeCache(65536)`, `hot_threshold = 32`, and 8,192-slot `FastBlockSlot` cache, SSE 4.2 advertised via `CPUID`/`IsProcessorFeaturePresent`, pure-Blood `x86-decode-ext` (zero Zydis), `X87State` + `Avx512State`, and `shareable` `port-zlib`. |
-| `port-factory 0.1.0 (blood)` | `8.7M` (`9,167,013` B) | `/usr/lib/libz.1.dylib`, `/usr/lib/libSystem.B.dylib` | **`49`** live canonical commands, **`39`** honest `rc=2` unimplemented commands; defaults static scans to `x86-decode-ext` packed fast-scan LUTs (`5.7×–9.3×` faster on full-game PE audits), embeds `vulkan-shader-hub` scanning in `app-audit`, and `doctor --repo ..` reports `10 ok, 0 failed/drifted, 1 skipped` (`rc=0`). |
-| `d3d12-replay 0.2.0` *(manifest `0.1.0`)* | `4.2M` (`4,388,405` B) | `/usr/lib/libz.1.dylib`, `Foundation`, `Metal`, `MetalFX`, `QuartzCore`, `CoreFoundation`, `CoreGraphics`, `IOKit`, `/usr/lib/libSystem.B.dylib`, `/usr/lib/libobjc.A.dylib` | Tier-2 live Metal 4 replay (**`60/82`** trace calls), `--shaders`, and `--golden` (Apple `CommonCrypto` `CC_SHA256` via `native/sha256_apple.c`, zero `std.crypto`). |
+| `port-runner 0.2.0 (blood)` | `13.4 MiB` (`14,038,261` B) | `/usr/lib/libz.1.dylib`, `Security`, `CoreFoundation`, `CoreAudio`, `AudioToolbox`, `Foundation`, `Metal`, `MetalFX`, `QuartzCore`, `CoreGraphics`, `IOKit`, `AppKit`, `/usr/lib/libSystem.B.dylib`, `/usr/lib/libobjc.A.dylib` | Wires all **40** non-base `win32-*` packages (8 core + 25 extended + 6 Metal 4–backed GPU shims incl. `D3D12` `Device1–9`, `CreateQueryHeap`, DXGI swapchain back-buffer sharing, shared `MTLLibrary` `StageCache` + Tier-2 `MTL4Archive` disk cache, and `win32-d3d12-com` synchronous PSO dedup + `win32-window` via `--window` / `--headless` / `PORT_HEADLESS=0`, headless default on CLI and windowed default inside `.app` bundles; `221` builtin DLLs with `blood/data/versioned_forwards.tsv` [`7,916` rows] and `db/wine12_exports.tsv` [`4,585` rows], incl. `msvcp140_codecvt_ids.dll`, `rpcrt4.dll` UUIDs, RSA-2048 `BCrypt`, `CLSID_MMDeviceEnumerator` / `CLSID_DirectInput8`, and WASAPI `IAudioClient{,2,3}` / `IAudioSessionManager{,2}` / `IAudioSessionControl{,2}` live CoreAudio), concurrent `CreateThread` with per-thread `ImageMapper.attach_thread_tls` static TLS (including late dynamic DLL TLS) + per-worker `x86-jit-exec` + deterministic relocated PE bases (`[0x90_0000_0000, 0xF0_0000_0000)` above XNU's reserved carveout), MSVC SEH/FH4 unwind dispatch, `hw_fpcr` `MXCSR` support (`FTZ == DAZ`), `GS:` TEB addressing, baseline 128/256-bit VEX/AVX JIT lowering (`lower_vex.blood`), leaf kernel32/CRT inline fast paths, `v8_jitless`, `65,536`-slot `FastBlockSlot` cache, **offline AOT** (`--prewarm-aot`, `--emit-static-o`, `--aot-only`, shared `AotCodeTable`, signed `Contents/Frameworks/libaot_*.dylib` static descriptor registry), and **`.app` bundle auto-discovery** via `_NSGetExecutablePath` with read-only bundle containment and container isolation under `$HOME/Library/Application Support/PortFactory/Containers/<bundle_id>/`. |
+| `port-factory 0.1.0 (blood)` | `8.9 MiB` (`9,349,077` B) | `/usr/lib/libz.1.dylib`, `/usr/lib/libSystem.B.dylib` | **`51`** live canonical commands, **`38`** honest `rc=2` unimplemented commands; includes real macOS `.app` packaging via `bundle-app` (and `steam-convert <src> --format app`) with APFS CoW cloning (`cp -cR`), embedded forward/export TSVs, offline AOT prewarming (or `--static-aot` linking `.aot.o` into signed `Contents/Frameworks/libaot_*.dylib` with zero `allow-jit`), zero-`*.mtl4a` enforcement, inside-out `codesign`, and `bundle-verify` (verifying paired static AOT symbols in both the main executable and `Frameworks/libaot_*.dylib`); defaults static scans to `x86-decode-ext` packed fast-scan LUTs, and `doctor --repo ..` reports `10 ok, 0 failed/drifted, 1 skipped` (`rc=0`). |
+| `d3d12-replay 0.2.0` *(manifest `0.1.0`)* | `4.2 MiB` (`4,454,873` B) | `/usr/lib/libz.1.dylib`, `Foundation`, `Metal`, `MetalFX`, `QuartzCore`, `CoreFoundation`, `CoreGraphics`, `IOKit`, `/usr/lib/libSystem.B.dylib`, `/usr/lib/libobjc.A.dylib` | Tier-2 live Metal 4 replay (**`60/82`** trace calls), `--shaders`, and `--golden` (Apple `CommonCrypto` `CC_SHA256` via `native/sha256_apple.c`, zero `std.crypto`). |
+
+### AOT caching, static `.aot.o` dylibs & macOS `.app` bundling
+
+Build a self-contained macOS `.app` bundle using `port-factory bundle-app` (or `steam-convert <src> --format app`):
+
+```sh
+# Hybrid disk .aot cache + JIT fallback (default; signs with com.apple.security.cs.allow-jit)
+/tmp/port-factory bundle-app /path/to/Game --out /tmp/MyGame.app \
+  --manifest games/<id>/game.toml --runner /tmp/port-runner \
+  --name "My Game" --aot-max-blocks 0
+
+# Zero-MAP_JIT static AOT (emits .aot.o -> signed Contents/Frameworks/libaot_*.dylib,
+# omits com.apple.security.cs.allow-jit, auto-defaults to --aot-only via PortStaticAOTModules)
+/tmp/port-factory bundle-app /path/to/Game --out /tmp/MyGameStatic.app \
+  --manifest games/<id>/game.toml --runner /tmp/port-runner \
+  --name "My Game" --static-aot --aot-max-blocks 0
+```
+
+- **Read-only bundle & container isolation:** `port-runner` detects `<App>.app/Contents` via
+  `_NSGetExecutablePath`, ignores Finder `-psn_*` args, loads bundled `Resources/game.toml`,
+  `Resources/Game`, `Resources/AotCache` (via `PORT_AOT_FALLBACK_DIR`), and embedded forward/export
+  TSVs, refuses any writable path (`--drive-c`, `PORT_AOT_DIR`, `--emit-static-o`,
+  `PORT_PSO_CACHE`) pointing inside `Contents/`, and routes mutable `drive_c`, `AotCache`, and
+  `ShaderCache` under `$HOME/Library/Application Support/PortFactory/Containers/<bundle_id>/`.
+  `bundle-app` rejects any host-specific `*.mtl4a` inside the bundle.
+- **Deterministic PE bases:** `port-mapper` hints each module's preferred base and, when occupied
+  (e.g. inside the dyld shared cache), probes a deterministic FNV-1a-seeded slot in
+  `[0x90_0000_0000, 0xF0_0000_0000)` so offline AOT keys match across every run.
+- **Static AOT packaging (`0.0.19` limitation):** `blood build port_runner.main --emit staticlib`
+  currently fails in Blood `0.0.19` because static archives cannot embed `-l`/`-framework` link
+  flags. On macOS, `--static-aot` links each `.aot.o` (with `chain_entry_offset = 16`) via
+  `xcrun clang -arch arm64 -dynamiclib -Wl,-U,_port_static_aot_register_desc` into signed
+  `Contents/Frameworks/libaot_<stem>.dylib`, which `port-runner` `dlopen`s so `__mod_init_func`
+  registers its `StaticAotModuleDesc` into `port-guest-mem` (zero `MAP_JIT`). Single-binary
+  static-linked iOS `libport_runner.a` awaits `blood` `staticlib` framework passthrough or an
+  external `clang` link pass.
+- **Offline prewarm scope:** `x86-aot-cache` prewarm currently invokes baseline
+  `x86_jit.compile_block_outcome` (with `hw_fpcr`, `gs_teb`, and `lower_vex.blood`). Blocks
+  requiring `x86_jit_ext` (packed SSE, atomics, bit-manip, inline caches) execute via `x86_interp`
+  in strict `--aot-only` mode, or compile lazily via `x86_jit_ext` when `--jit` is enabled.
 
 ### `port-runner` windowing, GPU smoke & `os_guests` status
 

@@ -116,58 +116,69 @@ An incremental Blood `0.0.19` rewrite workspace lives alongside `crates/` under
 separately from the Rust `crates/` catalog totals above (`games/`, `macos/ASPF`, and `ios/PortHost`
 remain outside Blood):
 
-- **Scale & checks:** **`120` packages** (`1,042` `.blood` files / `708,695` LOC + `23` native
-  `.c`/`.h`/`.m`/`.S` files / `20,626` LOC = **`729,321` LOC** total, plus
+- **Scale & checks:** **`120` packages** (`1,049` `.blood` files / `722,077` LOC + `23` native
+  `.c`/`.h`/`.m`/`.S` files / `20,977` LOC = **`743,054` LOC** total, plus
   `blood/packages/wwise-vorbis/gen_codebooks.py`); `blood check --all-errors` `ok: check`,
-  `blood lint` `ok: 0 lint findings`, **`1,554 / 1,554`** `blood test` passing (`0` failed/skipped/refused),
-  `scripts/audit_repo_hygiene.sh` **`[9/9]`** clean (`[7/9]` skipped without `--doctor`), and
-  **`0 High / 0 Med / 0 Low`** open audit findings.
-- **CPU / ISA & JIT:** Pure-Blood `x86-decode-ext` covers baseline x86-64, x87, SSE–SSE4.2, AVX/AVX2/
-  FMA3/F16C/BMI1/2, EVEX/AVX-512 (maps 1/2/3/5/6, `disp8*N`, broadcast, ER/SAE, VSIB), VEX opmask
-  (`k0..k7`), and AMD XOP `vprot{b,w,d,q}` with a zero-allocation packed fast-scan decoder and flat
-  `x86-audit` LUTs (zero vendored Zydis; `5.7×–9.3×` faster on full-game Alan Wake 2 PE scans and
-  audits vs `3f1440646` with bit-exact counts), and is the default backend in `x86-audit`,
-  `port-factory`, `port-runner`, and `x86-aot-cache`. `x86-interp` implements `XGETBV`, `x86-avx`
-  adds 39 VEX move/compare/SSSE3/MXCSR ops, and `x86-avx512` executes EVEX, VEX opmask, and XOP
-  against `Avx512State` (wired into `x86-interp`, `x86-exec`, and `port-runner`; `CPUID` advertises
-  SSE 4.2 where implemented end-to-end while `SHA1`/`SHA256`, 256-bit `VAES`/`VPCLMULQDQ`, and
-  AVX-512 remain unadvertised). `x86-jit` / `x86-exec` / `x86-jit-exec` add an `O(1)` reverse
-  chaining index (`incoming` map), `HookRegistry` VA bounds, `DecodeCache(65536)`, `hot_threshold = 32`,
-  and an 8,192-slot direct-mapped `FastBlockSlot` cache.
+  `blood lint` `ok: 0 lint findings`, **`1,565 / 1,565`** `blood test` passing (`0` failed/skipped/refused;
+  `849` executed, `716` cached), `scripts/audit_repo_hygiene.sh` **`[9/9]`** clean (`[7/9]` skipped
+  without `--doctor`), and **`0 High / 0 Med / 0 Low`** open audit findings.
+- **CPU / ISA, JIT & AOT:** Pure-Blood `x86-decode-ext` covers baseline x86-64, x87, SSE–SSE4.2,
+  AVX/AVX2/FMA3/F16C/BMI1/2 (all 351 VEX ops wired), EVEX/AVX-512, VEX opmask (`k0..k7`), and
+  AMD XOP `vprot{b,w,d,q}` with a zero-allocation packed fast-scan decoder (zero Zydis).
+  `x86-jit` / `x86-jit-ext` / `x86-jit-exec` add per-worker JIT, `hw_fpcr` `MXCSR` support (all 8
+  `FTZ == DAZ` modes without bailing out; mixed `FTZ != DAZ` still bails cleanly to `x86_interp`),
+  `GS:` TEB addressing, legacy SSE aliases (`movapd`/`movdqa`/`movupd`/`movdqu`/`comiss`/`comisd`),
+  baseline 128/256-bit VEX/AVX lowering (`lower_vex.blood`), a `65,536`-slot `FastBlockSlot` cache,
+  `x86-verify` Tier-2 curated corpus **`194 / 207`** passed / `13` skipped / `0` diverged, and a
+  shared `AotCodeTable` + `--aot-only` zero-`MAP_JIT` mode. `port-mapper` probes a deterministic
+  FNV-1a-seeded high-VA window (`[0x90_0000_0000, 0xF0_0000_0000)`, above XNU's reserved carveout)
+  when a module's preferred base is occupied so offline AOT keys match across runs; `x86-aot-cache`
+  leaves cross-bank `> ±128 MiB` direct links on their fallback exit stub when `strict_link_range`
+  is `false`. Offline prewarm uses baseline `x86_jit` (so `x86_jit_ext` packed-SSE/atomic/IC blocks
+  fall back to `x86_interp` under `--aot-only` or compile lazily under `--jit`).
 - **3 standalone ARM64 binaries** (`--release --opt 3 --lto thin`): `port-runner 0.2.0 (blood)`
-  (`12M` / `12,810,197` B; all **40** non-base `win32-*` packages wired incl. all 6 Metal 4–backed
-  GPU shims and opt-in `win32-window` via `--window` / `--headless` / `PORT_HEADLESS=0`, headless
-  default making zero AppKit calls at runtime; `124` builtin DLLs incl. `fwpuclnt.dll`; `win32-crt`
-  `430` symbols / `801` entries + VFS-backed `crt_fs.blood`, `win32-kernel32` `345` exports,
-  `win32-ntdll` `92` exports, `win32-user-gdi-advapi` `128` exports, `win32-com-shell` `69` unique /
-  `82` entries, `win32-gdiplus` `197` / `226`, `18` `ws2_extra.blood` `ws2_32` exports; concurrent
-  `CreateThread` with per-thread `ImageMapper.attach_thread_tls` static TLS, `TEB.ClientId.UniqueThread`
-  TID parity, and `tls_callbacks`, async `TpWork`, shared `CrtHeap`, abortable
-  `EnterCriticalSection`/`AcquireSRWLock*`, unlocked blocking `GetMessage{A,W}`, thread-safe
-  `LazySlot.Busy(owner_tid)` extended dispatch, and streaming stdout/stderr), `port-factory 0.1.0
-  (blood)` (`8.7M` / `9,167,013` B; `49` live / `39` honest `rc=2` commands; `doctor --repo .`
-  `10 ok, 0 failed/drifted, 1 skipped`), and `d3d12-replay 0.2.0` (`4.2M` / `4,388,405` B; Tier-2
-  Metal 4 replay `60/82` trace calls, `--shaders`, `--golden` via Apple `CommonCrypto` `CC_SHA256`).
-- **Guest, shader & Metal 4 status:** **`10 / 10`** unmodified
-  `crates/port-loader/tests/os_guests/*.c` passing in both `InterpOnly` and `--jit` with `0` static
-  unresolved imports and `0` diffs (`0.01s–0.07s`), plus a 29-check VFS-backed CRT file I/O guest
-  (`0.01s`) and a 6-API Windows x86-64 GPU smoke guest (`dxgi`, `d3d12`, `d3d11`, `vulkan-1`,
-  `d3d9`, `opengl32`) passing with `0` failures in both `InterpOnly` (`0.05s`) and `--jit`
-  (`0.06s`). On headless Alan Wake 2 boot (`--jit --max-steps 5000000000 --timeout-secs 30`, `56`
-  modules loaded, `141` unresolved imports down from `380`, `0` in `ucrtbase`/`msvcrt`/`ntdll`/
-  `gdi32`/`user32`/`advapi32`/`oleaut32`/`xinput1_4`), `port-runner` completes all 55 shipping DLLs,
-  VFS `OVERLAPPED` reads, SSE 4.2 CPU feature checks, `EOSSDK`, and `setupapi`, creates the `"Alan
-  Wake 2"` window (logged under `-v`), and initializes `DXGI`/`D3D12` on live Metal 4 (`1,101,952,511`
-  steps, `2,446,138` host calls, `17.56s`, `62.8M steps/s` avg) before stopping cleanly at
-  `EXCEPTION_ACCESS_VIOLATION addr=0x0` (`alanwake2.exe+0x2063d0e`, `rc=125`) when dereferencing the
-  unchecked null out-pointer from `ID3D12Device::CreateQueryHeap` (`win32-d3d12-com/device.blood`
-  returns honest `E_NOTIMPL`). `spirv-msl` supports `55` `GLSL.std.450` ops plus `OpImageGather`,
-  `OpImageDrefGather`, and `OpMemoryBarrier` (Alan Wake 2 `precompile-shaders --translate-only`:
-  `1,023` strict [`1.52s`] / `1,143` compat [`1.55s`, `64.7%`] `Ok` of `1,767`, `0` invalid/failed,
-  `224 / 225` SPIR-V `Ok`; CLT-only host without `xcrun metal`); `native-dxil` **`324 Ok / 68
-  Unsupported / 0 Invalid`** across `392` tracked fixtures; `port-metal4` v3 **`35 / 36`** inventory
-  selectors backed (`#13` `CounterHeap.pipeline_statistics` honestly unsupported; `#24`
-  `dispatch_rays` compute-dispatch-backed).
+  (`13.4 MiB` / `14,038,261` B; all **40** non-base `win32-*` packages wired incl. `D3D12`
+  `Device1–9`, `CreateQueryHeap`, DXGI swapchain back-buffer sharing, live CoreAudio WASAPI
+  `IAudioClient{,2,3}` / `IAudioSessionManager{,2}` / `IAudioSessionControl{,2}`, `win32-window`
+  AppKit/`CAMetalLayer` host, shared `MTLLibrary` `StageCache` + Tier-2 `MTL4Archive` disk cache,
+  MSVC SEH/FH4 unwind dispatch, offline `--prewarm-aot` / `--emit-static-o` / `--aot-only`, signed
+  `Contents/Frameworks/libaot_*.dylib` static descriptor loading via `_port_static_aot_register_desc`,
+  and `.app` bundle auto-discovery via `_NSGetExecutablePath` with read-only bundle containment and
+  per-app container isolation), `port-factory 0.1.0 (blood)` (`8.9 MiB` / `9,349,077` B; `51` live /
+  `38` honest `rc=2` commands; `bundle-app` and `steam-convert <src> --format app` for APFS CoW
+  macOS `.app` bundling, offline AOT or `--static-aot` dylib linking, zero-`*.mtl4a` check,
+  inside-out `codesign`, and `bundle-verify`; `doctor --repo .` `10 ok, 0 failed/drifted, 1 skipped`),
+  and `d3d12-replay 0.2.0` (`4.2 MiB` / `4,454,873` B; Tier-2 Metal 4 replay `60/82` trace calls,
+  `--shaders`, `--golden` via Apple `CommonCrypto` `CC_SHA256`). Note: `blood build --emit staticlib`
+  rejects packages with `-l`/`-framework` flags in `0.0.19`, so macOS static AOT uses signed
+  `Contents/Frameworks/libaot_*.dylib` rather than a single static-linked `libport_runner.a` (iOS
+  single-binary static linkage remains gated on `staticlib` framework passthrough).
+- **Guest, shader, `.app` bundle & Metal 4 status:** **`10 / 10`** unmodified
+  `crates/port-loader/tests/os_guests/*.c` passing in both `InterpOnly` and `--jit`, plus
+  `d3d12_sc.exe` passing under `MTL_DEBUG_LAYER=1` (`rgba=(64,128,192,255)`, `0` validation errors)
+  and `mt_jit.exe` passing under `--jit`. Clean-env standalone `.app` launches from `/` passed
+  `bundle-verify` and post-launch `codesign --verify --deep --strict` for both disk-`.aot`
+  (`D3D12Smoke.app`, `6,960` blocks, `97` `aot_hits`, `cached=0`) and `--static-aot`
+  (`D3D12Static.app`, zero `allow-jit`, `libaot_d3d12_sc_exe.dylib`, `static=1 disk=0`, `97`
+  `aot_hits`, `cached=0`). On **Alan Wake 2** (Apple M3 Ultra, macOS 27.3, `Metal.xctoolchain`
+  `metal` present):
+  - **Warm CLI `--jit` (75s, `PORT_AUDIO=1 PORT_TRACE_GPU=1`, warm `MTL4Archive`):**
+    `45.6B` steps (`608M steps/s`, `9.7×` over the `62.8M steps/s` baseline), first `DXGI Present #1`
+    at `9.04s`, live 44.1 kHz CoreAudio (`init`/`start` `hr=0x0`), `Present #6` at `22.17s`,
+    `645` presents (`3,237` `ExecuteCommandLists`, `1,089` PSOs, **`0` PSO errors**, `1,086/1,089`
+    archive hits), `99.28%` JIT on the main thread, steady state `#150..#630` at `11.0 FPS`, clean
+    `rc=124` timeout exit.
+  - **Standalone `Alan Wake 2.app` (disk `.aot` + JIT, all 23 mapped modules deterministically
+    relocated, `4,106,485` blocks / `1.5G` in `Resources/AotCache`, `0` `*.mtl4a`, launched from `/`
+    with clean env):** `612` DXGI presents in 60s (`real 61.74s`, `99.71%` AOT/JIT on the main
+    thread, `326.2M` `aot_hits`, `178/178` archive hits, `0` PSO errors, live CoreAudio, `rc=124`);
+    30s `--window` (`AppKit` + `CAMetalLayer` + CoreAudio) rendered `184` presents (`real 30.99s`,
+    `99.67%` AOT/JIT, `259.8M` `aot_hits`, `177/177` archive hits, `0` PSO errors, `rc=124`).
+  - **Standalone `Alan Wake 2 Static.app` (`--static-aot`, `23` `Contents/Frameworks/libaot_*.dylib`,
+    `4,106,485` blocks, zero `allow-jit` / zero `MAP_JIT`, `9/9` `bundle-verify --no-symlinks`
+    checks):** loaded `static=23 disk=0`, auto-enabled `--aot-only`, reached live CoreAudio and
+    `5` DXGI presents in 45s (`real 45.13s`, `243.1M` `aot_hits`, `cached=0`, `bailouts=0`,
+    `34/34` archive hits, `0` PSO errors, `rc=124`).
 
 See [`blood/README.md`](../blood/README.md) for the full 120-package index, build commands,
 slot/VA-band/handle-tag invariants, and FFI rules.
