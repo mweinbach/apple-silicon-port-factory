@@ -56,7 +56,7 @@ def _default_dest(store: str, app_id: str, title: str | None = None) -> Path:
     else:
         base = Path.home() / "Games" / "PortFactory" / store
     folder = sanitize_dirname(title) if title else sanitize_dirname(app_id)
-    return base / folder
+    return (base / folder).resolve()
 
 
 def _emit(payload: dict[str, Any], *, as_json: bool, human_lines: list[str]) -> None:
@@ -662,7 +662,11 @@ def _dispatch(args: argparse.Namespace) -> int:
                             other_managed_path = None
                     elif info_hint is not None and info_hint.install_path:
                         other_managed_path = Path(info_hint.install_path).expanduser().resolve()
-                    if args.no_register and other_managed_path is not None and other_managed_path == dest:
+                    if (
+                        args.no_register
+                        and other_managed_path is not None
+                        and other_managed_path.expanduser().resolve() == dest.expanduser().resolve()
+                    ):
                         dest = dest.with_name(f"{dest.name}-{args.platform}")
         else:
             dest = Path(args.dest).expanduser().resolve()

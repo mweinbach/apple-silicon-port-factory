@@ -2410,15 +2410,31 @@ class SteamBackendTests(unittest.TestCase):
         self.assertEqual(backend._load_installs()["1091500"]["platform"], "macos")
         self.assertEqual(len(self.log_path.read_text(encoding="utf-8")), log_len_before)
 
-        # 3. Unregistered `--no-register` Windows download without `--dest` uses a platform-qualified dir
+        # 3. Unregistered `--no-register` Windows download without `--dest` uses a platform-qualified dir,
+        #    even when `PORT_ACQUIRE_DEST` passes through a symlink (e.g. macOS `/var` -> `/private/var`).
         rc3, payload3 = run_cli(
             ["--store", "steam", "download", "1091500", "--platform", "windows", "--no-register", "--json"]
         )
-        self.assertEqual(rc3, 0)
+        self.assertEqual(rc3, 0, payload3)
         win_dir = Path(payload3["install_path"]).resolve()
         self.assertEqual(win_dir, (dest_root / "Sample Action RPG-windows").resolve())
         self.assertNotEqual(win_dir, macos_dir)
         self.assertEqual(backend._load_installs()["1091500"]["platform"], "macos")
+
+        symlink_root = self.root / "managed_dest_link"
+        symlink_root.symlink_to(dest_root.resolve())
+        out_link = io.StringIO()
+        with (
+            mock.patch("port_acquire.cli.get_backend", return_value=backend),
+            mock.patch.dict(os.environ, {"PORT_ACQUIRE_DEST": str(symlink_root)}, clear=False),
+            redirect_stdout(out_link),
+        ):
+            rc3_link = acquire_cli.main(
+                ["--store", "steam", "download", "1091500", "--platform", "windows", "--no-register", "--json"]
+            )
+        payload3_link = json.loads(out_link.getvalue())
+        self.assertEqual(rc3_link, 0, payload3_link)
+        self.assertEqual(Path(payload3_link["install_path"]).resolve(), win_dir)
 
         # 4. Explicit colliding `--dest` on `--no-register` with conflicting platform is also rejected
         with self.assertRaises(AcquireError) as ctx:
