@@ -483,6 +483,8 @@ priv fn lower_inst(
         || op == spirv_decode.Op.IMAGE_SAMPLE_EXPLICIT_LOD
         || op == spirv_decode.Op.IMAGE_SAMPLE_DREF_IMPLICIT_LOD
         || op == spirv_decode.Op.IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+        || op == spirv_decode.Op.IMAGE_GATHER
+        || op == spirv_decode.Op.IMAGE_DREF_GATHER
         || op == spirv_decode.Op.IMAGE_FETCH
         || op == spirv_decode.Op.IMAGE_READ
         || op == spirv_decode.Op.IMAGE_WRITE
@@ -501,28 +503,29 @@ priv fn lower_inst(
         if exec != spirv_decode.Scope.WORKGROUP {
             fail err_unsupported(op, "OpControlBarrier requires Workgroup execution scope (got $exec)")
         }
-        let flags: str = ""
-        if (sem & spirv_decode.MemorySemantics.WORKGROUP_MEMORY) != 0u32 {
-            flags.push("mem_flags::mem_threadgroup")
-        }
-        if (sem & spirv_decode.MemorySemantics.UNIFORM_MEMORY) != 0u32 {
-            if !flags.is_empty() { flags.push(" | ") }
-            flags.push("mem_flags::mem_device")
-        }
-        if (sem & spirv_decode.MemorySemantics.IMAGE_MEMORY) != 0u32 {
-            if !flags.is_empty() { flags.push(" | ") }
-            flags.push("mem_flags::mem_texture")
-        }
-        if flags.is_empty() {
-            flags = "mem_flags::mem_none"
-        }
+        let flags = format_spv_mem_flags(sem)
         fs.body.push("${indent}threadgroup_barrier($flags);\n")
         return
     }
 
     if op == spirv_decode.Op.MEMORY_BARRIER {
         req_exact(w, 3, op)?
-        fail err_unsupported(op, "unsupported OpMemoryBarrier")
+        let mem = const_u32_val(m, check_id(m.bound, w[1], op)?)?
+        let sem = const_u32_val(m, check_id(m.bound, w[2], op)?)?
+        let scope = if mem == spirv_decode.Scope.WORKGROUP {
+            "thread_scope_threadgroup"
+        } else if mem == spirv_decode.Scope.DEVICE || mem == spirv_decode.Scope.QUEUE_FAMILY {
+            "thread_scope_device"
+        } else if mem == spirv_decode.Scope.SUBGROUP {
+            "thread_scope_simdgroup"
+        } else if mem == spirv_decode.Scope.INVOCATION {
+            "thread_scope_thread"
+        } else {
+            fail err_unsupported(op, "OpMemoryBarrier unsupported memory scope $mem")
+        }
+        let flags = format_spv_mem_flags(sem)
+        fs.body.push("${indent}atomic_thread_fence($flags, memory_order_seq_cst, $scope);\n")
+        return
     }
 
     if is_atomic_op(op) {
@@ -843,6 +846,27 @@ priv fn lower_composite_construct(
     }
 }
 
+priv fn format_spv_mem_flags(sem: u32) -> str {
+    let flags: str = ""
+    if (sem & spirv_decode.MemorySemantics.WORKGROUP_MEMORY) != 0u32 {
+        flags.push("mem_flags::mem_threadgroup")
+    }
+    if (sem & spirv_decode.MemorySemantics.UNIFORM_MEMORY) != 0u32
+        || (sem & spirv_decode.MemorySemantics.ATOMIC_COUNTER_MEMORY) != 0u32
+    {
+        if !flags.is_empty() { flags.push(" | ") }
+        flags.push("mem_flags::mem_device")
+    }
+    if (sem & spirv_decode.MemorySemantics.IMAGE_MEMORY) != 0u32 {
+        if !flags.is_empty() { flags.push(" | ") }
+        flags.push("mem_flags::mem_texture")
+    }
+    if flags.is_empty() {
+        return "mem_flags::mem_none"
+    }
+    flags
+}
+
 priv fn image_type_is_depth(m: SpvModule, img_ty: u32) -> bool {
     if map_get_u64(m.type_idx, img_ty) is .Some(ti) {
         if m.types[ti].kind is .Image { depth: 1u32, .. } {
@@ -1029,6 +1053,86 @@ priv fn lower_image_op(
         }
         call.push(")")
         let expr = fit_texel_result(m, res_ty, call, is_dref || sref.is_depth)?
+        emit_def(m, ctx, mut fs, indent, res_id, res_ty, expr, false)?
+        return
+    }
+
+    if op == spirv_decode.Op.IMAGE_GATHER || op == spirv_decode.Op.IMAGE_DREF_GATHER {
+        let is_dref = op == spirv_decode.Op.IMAGE_DREF_GATHER
+        req_min(w, 6, op)?
+        let res_ty = w[1]
+        let res_id = w[2]
+        let si_id = check_id(m.bound, w[3], op)?
+        let .Some(sidx) = map_get_u64(fs.sampled_img_idx, si_id) else {
+            fail err_invalid("image gather operand %$si_id is not a SampledImage")
+        }
+        let sref = fs.sampled_imgs[sidx]
+        let iti = get_type_idx(m, sref.image_ty)?
+        let (dim, arrayed) = match m.types[iti].kind {
+            .Image { dim, arrayed, .. } => (dim, arrayed)
+            _ => fail err_invalid("SampledImage inner type is not OpTypeImage")
+        }
+        if dim != spirv_decode.Dim.DIM_2D && dim != spirv_decode.Dim.CUBE {
+            fail err_unsupported(op, "OpImageGather requires 2D or Cube image dimension (got $dim)")
+        }
+        let (coord_e, layer_opt) = split_coord(m, ctx, fs, w[4], dim, arrayed, false, op)?
+        let mask = if w.len() > 6 { w[6] } else { 0u32 }
+        let pos: u64 = 7
+        let off_opt: Option<str> = .None
+        let allowed = spirv_decode.ImageOperands.CONST_OFFSET
+        if (mask & ~allowed) != 0u32 {
+            fail err_unsupported(op, "unsupported ImageOperands mask $mask in op $op")
+        }
+        if (mask & spirv_decode.ImageOperands.CONST_OFFSET) != 0u32 {
+            req_min(w, pos + 1, op)?
+            off_opt = .Some(val_expr(m, ctx, fs, w[pos], op)?)
+            pos += 1
+        }
+        if w.len() > 6 && pos != w.len() {
+            fail err_invalid("unexpected trailing ImageOperands in op $op")
+        }
+        let call = if is_dref {
+            let dref_e = val_expr(m, ctx, fs, w[5], op)?
+            let c = "${sref.tex_expr}.gather_compare(${sref.smp_expr}, $coord_e"
+            if layer_opt is .Some(l) { c.push(", $l") }
+            c.push(", $dref_e")
+            if off_opt is .Some(o) {
+                if dim == spirv_decode.Dim.CUBE {
+                    fail err_unsupported(op, "gather_compare offset is not supported on cube textures in MSL")
+                }
+                c.push(", $o")
+            }
+            c.push(")")
+            c
+        } else {
+            let comp = const_u32_val(m, check_id(m.bound, w[5], op)?)?
+            let ch = match comp {
+                0u32 => "x"
+                1u32 => "y"
+                2u32 => "z"
+                3u32 => "w"
+                _ => fail err_invalid("OpImageGather component $comp out of range 0..=3")
+            }
+            if sref.is_depth && comp != 0u32 {
+                fail err_unsupported(op, "depth texture gather only supports component 0 in MSL")
+            }
+            let c = "${sref.tex_expr}.gather(${sref.smp_expr}, $coord_e"
+            if layer_opt is .Some(l) { c.push(", $l") }
+            if off_opt is .Some(o) {
+                if dim == spirv_decode.Dim.CUBE {
+                    fail err_unsupported(op, "gather offset is not supported on cube textures in MSL")
+                }
+                c.push(", $o")
+            } else if dim == spirv_decode.Dim.DIM_2D && !sref.is_depth && comp != 0u32 {
+                c.push(", int2(0)")
+            }
+            if !sref.is_depth && comp != 0u32 {
+                c.push(", component::$ch")
+            }
+            c.push(")")
+            c
+        }
+        let expr = fit_texel_result(m, res_ty, call, false)?
         emit_def(m, ctx, mut fs, indent, res_id, res_ty, expr, false)?
         return
     }
