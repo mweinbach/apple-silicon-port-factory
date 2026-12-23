@@ -1,0 +1,678 @@
+namespace port_guest_mem
+
+priv fn assert_err<T>(res: Result<T, MemError>, expected: MemError) needs { std.test.Asserts } {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Callbacks used by thread, TLS, anchor, call-frame, bridge, and signal tests
+// ---------------------------------------------------------------------------
+
+@c_fn("aspf_thr_test_tls_worker")
+priv fn test_tls_worker(out_addr: u64) needs { GuestMemSys } {
+    let before = GuestMemSys.tls_get(3)
+    GuestMemSys.tls_set(3, 0xCAFE_BABE_0000_0001)
+    let after = GuestMemSys.tls_get(3)
+    let tid = GuestMemSys.thr_self_id()
+    GuestMemSys.wr_u64(out_addr, before)
+    GuestMemSys.wr_u64(out_addr + 8, after)
+    GuestMemSys.wr_u64(out_addr + 16, tid)
+    GuestMemSys.atomic_store_u64(out_addr + 24, 1, 2)
+}
+
+@c_fn("aspf_thr_test_detached_worker")
+priv fn test_detached_worker(flag_addr: u64) needs { GuestMemSys } {
+    GuestMemSys.atomic_store_u64(flag_addr, 0xD04E, 2)
+}
+
+@c_fn("aspf_thr_test_misaligned_adder")
+priv fn test_misaligned_adder(addr: u64) needs { GuestMemSys } {
+    let i: u64 = 0
+    while i < 2000 {
+        let _old = GuestMemSys.atomic_rmw_u64(addr, 1, 1, 4)
+        i += 1
+    }
+}
+
+@c_fn("aspf_tls_test_dtor")
+priv fn test_tls_dtor(val_addr: u64) needs { GuestMemSys } {
+    if val_addr != 0 {
+        GuestMemSys.atomic_store_u64(val_addr, 0x7777, 2)
+    }
+}
+
+@c_fn("aspf_thr_test_tls_key_worker")
+priv fn test_tls_key_worker(buf_addr: u64) needs { GuestMemSys } {
+    let key = GuestMemSys.rd_u32(buf_addr)
+    let before = GuestMemSys.tls_key_get(key)
+    let _rc = GuestMemSys.tls_key_set(key, buf_addr + 16)
+    let after = GuestMemSys.tls_key_get(key)
+    GuestMemSys.wr_u64(buf_addr + 8, before)
+    GuestMemSys.wr_u64(buf_addr + 24, after)
+}
+
+@c_fn("aspf_asm_test_anchor_return")
+priv fn test_anchor_return(out_addr: u64) needs { GuestMemSys } {
+    GuestMemSys.wr_u64(out_addr, 0x1234)
+}
+
+@c_fn("aspf_asm_test_anchor_jump_fn")
+priv fn test_anchor_jump_fn(anchor_addr: u64) needs { GuestMemSys } {
+    GuestMemSys.anchor_jump(anchor_addr, 99)
+}
+
+@c_fn("aspf_asm_test_anchor_jump_zero")
+priv fn test_anchor_jump_zero(anchor_addr: u64) needs { GuestMemSys } {
+    GuestMemSys.anchor_jump(anchor_addr, 0)
+}
+
+@c_fn("aspf_asm_test_bridge_dispatch")
+priv fn test_bridge_dispatch(raw_pc: u64, frame: std.ffi.MutPtr<CallFrame>, caller_sp: u64) needs { GuestMemSys } {
+    let base = frame.raw()
+    let a0 = GuestMemSys.rd_u64(base)
+    let a1 = GuestMemSys.rd_u64(base + 8)
+    GuestMemSys.wr_u64(base, raw_pc + a0 + a1)
+    GuestMemSys.wr_u64(base + 0x40, caller_sp)
+    GuestMemSys.wr_u64(base + 0x48, 0xFEED_FACE)
+}
+
+@c_fn("aspf_sig_test_usr1", signal_safe: true)
+priv fn test_sig_usr1(
+    sig: i32,
+    _fault_addr: u64,
+    _esr: u32,
+    _ss_regs: std.ffi.MutPtr<u64>,
+    _ns_regs: std.ffi.MutPtr<u8>,
+    _uctx: std.ffi.MutPtr<u8>,
+) needs { GuestMemSys } {
+    let prev = GuestMemSys.global_load(60)
+    GuestMemSys.global_store(60, prev + 1)
+    GuestMemSys.global_store(61, sig.to_u64())
+}
+
+@c_fn("aspf_sig_test_probe", signal_safe: true)
+priv fn test_sig_probe(
+    sig: i32,
+    _fault_addr: u64,
+    _esr: u32,
+    ss_regs: std.ffi.MutPtr<u64>,
+    _ns_regs: std.ffi.MutPtr<u8>,
+    _uctx: std.ffi.MutPtr<u8>,
+) needs { GuestMemSys } {
+    if GuestMemSys.sig_probe_fixup(ss_regs) != 0 {
+        let prev = GuestMemSys.global_load(62)
+        GuestMemSys.global_store(62, prev + 1)
+        return
+    }
+    GuestMemSys.sig_restore_async(sig)
+}
+
+priv extern service TestCbSyms {
+    @c_symbol("aspf_thr_test_tls_worker") fn tls_worker() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_thr_test_detached_worker") fn detached_worker() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_thr_test_misaligned_adder") fn misaligned_adder() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_tls_test_dtor") fn tls_dtor() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_thr_test_tls_key_worker") fn tls_key_worker() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_asm_test_anchor_return") fn anchor_return() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_asm_test_anchor_jump_fn") fn anchor_jump_fn() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_asm_test_anchor_jump_zero") fn anchor_jump_zero() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_asm_test_bridge_dispatch") fn bridge_dispatch() -> std.ffi.CFn<fn(u64, std.ffi.MutPtr<CallFrame>, u64) -> ()>
+    @c_symbol("aspf_asm_anchor_enter") fn anchor_enter_sym() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("aspf_asm_anchor_jump") fn anchor_jump_sym() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("aspf_asm_call_fenced") fn call_fenced_sym() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("aspf_sig_test_usr1") fn sig_usr1() -> std.ffi.CFn<fn(i32, u64, u32, std.ffi.MutPtr<u64>, std.ffi.MutPtr<u8>, std.ffi.MutPtr<u8>) -> ()>
+    @c_symbol("aspf_sig_test_probe") fn sig_probe() -> std.ffi.CFn<fn(i32, u64, u32, std.ffi.MutPtr<u64>, std.ffi.MutPtr<u8>, std.ffi.MutPtr<u8>) -> ()>
+}
+
+// Emit an AAPCS64-clean ARM64 wrapper at `dst` (256 bytes):
+//   probe(x0=target, x1=a0, x2=a1, x3=a2, x4=out_u64x20) -> x0
+// Loads sentinels into x19..x27 (0x1913..0x191b), x28=out, d8..d15 (0x2808..0x280f),
+// saves fp at out[19], calls target(a0, a1, a2), and records post-call x19..x28,
+// d8..d15, and fp into out[0..18]. Caller must make `dst` writable before calling.
+priv fn emit_nv_probe(dst: u64) needs { GuestMemSys } fails { MemError } {
+    let words: [u32; 64] = [
+        0xA9B6_7BFD, 0x9100_03FD, 0xA901_53F3, 0xA902_5BF5, 0xA903_63F7, 0xA904_6BF9,
+        0xA905_73FB, 0x6D06_27E8, 0x6D07_2FEA, 0x6D08_37EC, 0x6D09_3FEE, 0xAA00_03F0,
+        0xAA01_03E0, 0xAA02_03E1, 0xAA03_03E2, 0xD283_2273, 0xD283_2294, 0xD283_22B5,
+        0xD283_22D6, 0xD283_22F7, 0xD283_2318, 0xD283_2339, 0xD283_235A, 0xD283_237B,
+        0xAA04_03FC, 0xD285_0109, 0x9E67_0128, 0xD285_0129, 0x9E67_0129, 0xD285_0149,
+        0x9E67_012A, 0xD285_0169, 0x9E67_012B, 0xD285_0189, 0x9E67_012C, 0xD285_01A9,
+        0x9E67_012D, 0xD285_01C9, 0x9E67_012E, 0xD285_01E9, 0x9E67_012F, 0xF900_4F9D,
+        0xD63F_0200, 0xA900_5393, 0xA901_5B95, 0xA902_6397, 0xA903_6B99, 0xA904_739B,
+        0x6D05_2788, 0x6D06_2F8A, 0x6D07_378C, 0x6D08_3F8E, 0xF900_4B9D, 0xA941_53F3,
+        0xA942_5BF5, 0xA943_63F7, 0xA944_6BF9, 0xA945_73FB, 0x6D46_27E8, 0x6D47_2FEA,
+        0x6D48_37EC, 0x6D49_3FEE, 0xA8CA_7BFD, 0xD65F_03C0,
+    ]
+    let i: u64 = 0
+    while i < 64 {
+        wr_u32(dst + (i * 4), words[i])?
+        i += 1
+    }
+}
+
+priv fn assert_nv_sentinels(out_addr: u64) needs { GuestMemSys, std.test.Asserts } fails { MemError } {
+    let i: u64 = 0
+    while i < 9 {
+        assert rd_u64(out_addr + (i * 8))? == 0x1913 + i
+        i += 1
+    }
+    assert rd_u64(out_addr + 72)? == out_addr
+    let j: u64 = 0
+    while j < 8 {
+        assert rd_u64(out_addr + 80 + (j * 8))? == 0x2808 + j
+        j += 1
+    }
+    assert rd_u64(out_addr + 144)? == rd_u64(out_addr + 152)?
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "unaligned odd-offset reads writes and bulk operations" {
+    provide { GuestMemSys } {
+        let ps = page_size()
+        assert ps >= 4096
+        let base = vm_alloc(0, ps, PROT_RW, false)?
+
+        fill(base, 0xAA, 128)?
+        assert rd_u8(base + 127)? == 0xAA
+        wr_u8(base + 0, 0x5A)?
+        wr_u16(base + 1, 0x1234)?
+        wr_u32(base + 3, 0xDEAD_BEEF)?
+        wr_u64(base + 7, 0x0123_4567_89AB_CDEF)?
+        wr_u128(base + 15, U128.new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888))?
+        wr_f32(base + 31, -3.25f32)?
+        wr_f64(base + 35, 123.5f64)?
+
+        assert rd_u8(base + 0)? == 0x5A
+        assert rd_u16(base + 1)? == 0x1234
+        assert rd_u8(base + 1)? == 0x34 && rd_u8(base + 2)? == 0x12
+        assert rd_u32(base + 3)? == 0xDEAD_BEEF
+        assert rd_u64(base + 7)? == 0x0123_4567_89AB_CDEF
+        let w = rd_u128(base + 15)?
+        assert w.lo == 0x1111_2222_3333_4444 && w.hi == 0x5555_6666_7777_8888
+        assert std.f32.to_bits(rd_f32(base + 31)?) == std.f32.to_bits(-3.25f32)
+        assert std.f64.to_bits(rd_f64(base + 35)?) == std.f64.to_bits(123.5f64)
+
+        // Bulk slice write_from / read_into
+        let src: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+        write_from(base + 61, src)?
+        let dst: [u8; 8] = [0; 8]
+        read_into(base + 61, mut dst)?
+        assert dst[0] == 1 && dst[7] == 8
+
+        // Overlapping forward copy/move (memmove-safe)
+        copy(base + 63, base + 61, 6)?
+        let ov: [u8; 6] = [0; 6]
+        read_into(base + 63, mut ov)?
+        assert ov[0] == 1 && ov[1] == 2 && ov[2] == 3 && ov[3] == 4 && ov[4] == 5 && ov[5] == 6
+
+        // Compare & zero
+        write_from(base + 100, src)?
+        write_from(base + 116, src)?
+        assert cmp(base + 100, base + 116, 8)? == 0
+        wr_u8(base + 119, 99)?
+        assert cmp(base + 100, base + 116, 8)? == -1
+        assert cmp(base + 116, base + 100, 8)? == 1
+
+        zero(base + 100, 8)?
+        assert rd_u64(base + 100)? == 0
+
+        // Zero-length ops allow null address; non-zero reject null
+        copy(0, 0, 0)?
+        zero(0, 0)?
+        assert cmp(0, 0, 0)? == 0
+        assert_err(try rd_u64(0), .NullAddress)
+        assert_err(try wr_u32(0, 1), .NullAddress)
+        assert_err(try zero(0, 4), .NullAddress)
+
+        vm_free(base, ps)?
+    }
+}
+
+test "aligned and misaligned atomics including xor signed min max and cas128" {
+    provide { GuestMemSys, TestCbSyms } {
+        let ps = page_size()
+        let base = vm_alloc(0, ps, PROT_RW, false)?
+
+        // Aligned u8 / u16 / u32 / u64
+        atomic_store_u8(base, 0x10, .SeqCst)?
+        assert atomic_load_u8(base, .SeqCst)? == 0x10
+        assert atomic_rmw_u8(base, .Add, 5, .SeqCst)? == 0x10
+        assert atomic_rmw_u8(base, .Xor, 0xFF, .SeqCst)? == 0x15
+        assert atomic_load_u8(base, .Acquire)? == 0xEA
+        let c8 = atomic_cas_u8(base, 0xEA, 0x42, .AcqRel, .Acquire)?
+        assert c8.exchanged && c8.previous == 0xEA
+        let c8f = atomic_cas_u8(base, 0x00, 0x99, .SeqCst, .Relaxed)?
+        assert !c8f.exchanged && c8f.previous == 0x42
+
+        atomic_store_u16(base + 16, 0xFFF0, .SeqCst)?
+        assert atomic_rmw_u16(base + 16, .UMax, 5, .SeqCst)? == 0xFFF0
+        assert atomic_load_u16(base + 16, .SeqCst)? == 0xFFF0
+        assert atomic_rmw_u16(base + 16, .SMax, 5, .SeqCst)? == 0xFFF0
+        assert atomic_load_u16(base + 16, .SeqCst)? == 5
+        assert atomic_rmw_u16(base + 16, .SMin, 0xFFFE, .SeqCst)? == 5
+        assert atomic_load_u16(base + 16, .SeqCst)? == 0xFFFE
+        assert atomic_rmw_u16(base + 16, .UMin, 10, .SeqCst)? == 0xFFFE
+        assert atomic_load_u16(base + 16, .SeqCst)? == 10
+
+        atomic_store_u32(base + 32, 0xF0F0_0001, .Release)?
+        assert atomic_xchg_u32(base + 32, 10, .SeqCst)? == 0xF0F0_0001
+        assert atomic_fetch_add_u32(base + 32, 5, .SeqCst)? == 10
+        assert atomic_fetch_sub_u32(base + 32, 3, .SeqCst)? == 15
+        assert atomic_fetch_or_u32(base + 32, 0xF0, .SeqCst)? == 12
+        assert atomic_fetch_and_u32(base + 32, 0x5F, .SeqCst)? == 0xFC
+        assert atomic_fetch_xor_u32(base + 32, 0x0F, .SeqCst)? == 0x5C
+        assert atomic_load_u32(base + 32, .SeqCst)? == 0x53
+        atomic_store_u32(base + 36, (-10i32).to_u32(), .SeqCst)?
+        assert atomic_fetch_smax_u32(base + 36, -3, .SeqCst)? == -10
+        assert atomic_fetch_smin_u32(base + 36, -20, .SeqCst)? == -3
+        assert atomic_fetch_umax_u32(base + 36, 5, .SeqCst)? == (-20i32).to_u32()
+        assert atomic_fetch_umin_u32(base + 36, 9, .SeqCst)? == (-20i32).to_u32()
+        assert atomic_load_u32(base + 36, .SeqCst)? == 9
+
+        let neg5 = (-5i64).to_u64()
+        let neg2 = (-2i64).to_u64()
+        atomic_store_u64(base + 64, neg5, .SeqCst)?
+        assert atomic_fetch_smax_u64(base + 64, -2, .SeqCst)? == -5
+        assert atomic_load_u64(base + 64, .SeqCst)? == neg2
+        assert atomic_fetch_smin_u64(base + 64, -9, .SeqCst)? == -2
+        assert atomic_load_u64(base + 64, .SeqCst)? == (-9i64).to_u64()
+        assert atomic_fetch_umax_u64(base + 64, 1, .SeqCst)? == (-9i64).to_u64()
+        assert atomic_fetch_umin_u64(base + 64, 7, .SeqCst)? == (-9i64).to_u64()
+        assert atomic_load_u64(base + 64, .SeqCst)? == 7
+        assert atomic_fetch_xor_u64(base + 64, 0xFF, .SeqCst)? == 7
+        assert atomic_load_u64(base + 64, .SeqCst)? == 0xF8
+
+        // Aligned 128-bit CAS (CASPAL) + direct caspal128
+        let a128 = base + 128
+        wr_u128(a128, U128.new(100, 200))?
+        let ok128 = atomic_cas_u128(a128, U128.new(100, 200), U128.new(300, 400))?
+        assert ok128.exchanged && ok128.previous == U128.new(100, 200)
+        assert rd_u128(a128)? == U128.new(300, 400)
+        let bad128 = atomic_cas_u128(a128, U128.new(100, 200), U128.new(500, 600))?
+        assert !bad128.exchanged && bad128.previous == U128.new(300, 400)
+        let prev = caspal128(a128, U128.new(300, 400), U128.new(700, 800))?
+        assert prev == U128.new(300, 400)
+        assert rd_u128(a128)? == U128.new(700, 800)
+        assert_err(try caspal128(a128 + 4, U128.zero(), U128.zero()), .InvalidArgument)
+
+        // Misaligned & cross-64B-cacheline atomics (striped mutex fallback)
+        let mis16 = base + 63
+        atomic_store_u16(mis16, 0x1234, .SeqCst)?
+        assert atomic_rmw_u16(mis16, .Xor, 0x0F0F, .SeqCst)? == 0x1234
+        assert atomic_load_u16(mis16, .SeqCst)? == 0x1D3B
+
+        let mis32 = base + 190
+        atomic_store_u32(mis32, 0x8000_0000, .SeqCst)?
+        assert atomic_rmw_u32(mis32, .SMax, 1, .SeqCst)? == 0x8000_0000
+        assert atomic_load_u32(mis32, .SeqCst)? == 1
+
+        let mis64 = base + 253
+        atomic_store_u64(mis64, 0, .SeqCst)?
+        let worker = TestCbSyms.misaligned_adder()
+        let t1 = thr_spawn(0, false, worker, mis64)?
+        let t2 = thr_spawn(0, false, worker, mis64)?
+        thr_join(t1)?
+        thr_join(t2)?
+        assert atomic_load_u64(mis64, .SeqCst)? == 4000
+
+        let mis128 = base + 313
+        wr_u128(mis128, U128.new(11, 22))?
+        let mok = atomic_cas_u128(mis128, U128.new(11, 22), U128.new(33, 44))?
+        assert mok.exchanged && rd_u128(mis128)? == U128.new(33, 44)
+        let mbad = atomic_cas_u128(mis128, U128.new(11, 22), U128.new(55, 66))?
+        assert !mbad.exchanged && mbad.previous == U128.new(33, 44)
+
+        fence(.SeqCst)
+        vm_free(base, ps)?
+    }
+}
+
+test "map jit write execute indirect fenced and plain calls" {
+    provide { GuestMemSys, TestCbSyms } {
+        assert jit_probe_writable()
+        let ps = page_size()
+        let code = jit_alloc(ps)?
+
+        // Emit ARM64:
+        //   +0x00: add x0, x0, #1 (0x91000400); ret (0xD65F03C0)
+        //   +0x10: add x0, x0, x1 (0x8B010000); ldr x2, [sp] (0xF94003E2); add x0, x0, x2 (0x8B020000); ret
+        jit_write_protect(false)
+        wr_u32(code, 0x9100_0400)?
+        wr_u32(code + 4, 0xD65F_03C0)?
+        wr_u32(code + 16, 0x8B01_0000)?
+        wr_u32(code + 20, 0xF940_03E2)?
+        wr_u32(code + 24, 0x8B02_0000)?
+        wr_u32(code + 28, 0xD65F_03C0)?
+        //   +0x30: movz x16, #0x1234 (0xD2824690); ldr x17, #8 (0x58000051); br x17 (0xD61F0220); .quad trampoline
+        let tramp = bridge_trampoline_addr()?
+        wr_u32(code + 48, 0xD282_4690)?
+        wr_u32(code + 52, 0x5800_0051)?
+        wr_u32(code + 56, 0xD61F_0220)?
+        wr_u64(code + 60, tramp)?
+        //   +0x50: clobber x19..x28, d8..d15, x29, return x0 + 7
+        //          movz x9, #0xdead (0xD29BD5A9); mov x19..x28, x9 (0xAA0903F3..0xAA0903FC);
+        //          mov x29, x9 (0xAA0903FD); fmov d8..d15, x9 (0x9E670128..0x9E67012F);
+        //          add x0, x0, #7 (0x91001C00); ret (0xD65F03C0)
+        wr_u32(code + 80, 0xD29B_D5A9)?
+        let r: u32 = 0
+        while r < 11 {
+            wr_u32(code + 84 + (r.to_u64() * 4), 0xAA09_03F3 + r)?
+            r += 1
+        }
+        let d: u32 = 0
+        while d < 8 {
+            wr_u32(code + 128 + (d.to_u64() * 4), 0x9E67_0128 + d)?
+            d += 1
+        }
+        wr_u32(code + 160, 0x9100_1C00)?
+        wr_u32(code + 164, 0xD65F_03C0)?
+        //   +0xB0: movz x0, #77 (0xD28009A0); ret (0xD65F03C0)
+        //   +0xC0: add x0, x0, x1 (0x8B010000); ret (0xD65F03C0)
+        wr_u32(code + 176, 0xD280_09A0)?
+        wr_u32(code + 180, 0xD65F_03C0)?
+        wr_u32(code + 192, 0x8B01_0000)?
+        wr_u32(code + 196, 0xD65F_03C0)?
+        //   +0x100: callee-saved sentinel probe harness
+        emit_nv_probe(code + 256)?
+        jit_write_protect(true)
+        jit_icache_invalidate(code, 512)
+        dsb_isb()
+
+        // Direct @indirect via nested provide { std.Unsafe }
+        let (r_ind0, r_ind1, r_ind2) = provide { std.Unsafe } {
+            provide { IndirectCallSys } {
+                (call_indirect0(code + 176)?, call_indirect1(code, 41)?, call_indirect2(code + 192, 19, 23)?)
+            }
+        }
+        assert r_ind0 == 77 && r_ind1 == 42 && r_ind2 == 42
+
+        // call_fenced & call_plain (without and with stack_args)
+        let f1 = CallFrame.zero()
+        f1.gpr[0] = 41
+        call_fenced(code, mut f1)?
+        assert f1.gpr[0] == 42
+
+        let f2 = CallFrame.zero()
+        f2.gpr[0] = 10
+        f2.gpr[1] = 20
+        f2.stack_args[0] = 12
+        call_fenced(code + 16, mut f2)?
+        assert f2.gpr[0] == 42
+
+        let f3 = CallFrame.zero()
+        f3.gpr[0] = 99
+        call_plain(code, mut f3, false)?
+        assert f3.gpr[0] == 100
+
+        let f4 = CallFrame.zero()
+        f4.gpr[0] = 100
+        f4.gpr[1] = 200
+        f4.stack_args[0] = 300
+        call_plain(code + 16, mut f4, true)?
+        assert f4.gpr[0] == 600
+
+        // Bridge trampoline dispatch + cleared (.None) dispatch returns 0
+        set_bridge_dispatch(.Some(TestCbSyms.bridge_dispatch()))
+        let fb = CallFrame.zero()
+        fb.gpr[0] = 0x10
+        fb.gpr[1] = 0x05
+        call_fenced(code + 48, mut fb)?
+        set_bridge_dispatch(.None)
+        assert fb.gpr[0] == 0x1249
+        assert fb.xmm[0] != 0
+        assert fb.xmm[1] == 0xFEED_FACE
+
+        let fb2 = CallFrame.zero()
+        fb2.gpr[0] = 0x99
+        call_fenced(code + 48, mut fb2)?
+        assert fb2.gpr[0] == 0 && fb2.xmm[0] == 0 && fb2.xmm[1] == 0
+
+        // Fenced call restores x19..x28, d8..d15, and fp bit-for-bit after aggressive clobber
+        let scratch = vm_alloc(0, ps, PROT_RW, false)?
+        wr_u64(scratch, 35)?
+        let out_addr = scratch + 256
+        let pf = CallFrame.zero()
+        pf.gpr[0] = TestCbSyms.call_fenced_sym().raw()
+        pf.gpr[1] = code + 80
+        pf.gpr[2] = scratch
+        pf.gpr[3] = 0
+        pf.gpr[4] = out_addr
+        call_plain(code + 256, mut pf, false)?
+        assert rd_u64(scratch)? == 42
+        assert_nv_sentinels(out_addr)?
+        vm_free(scratch, ps)?
+
+        jit_free(code, ps)?
+        assert_err(try jit_alloc(0), .InvalidLength)
+    }
+}
+
+test "vm reserve commit protect and free lifecycle" {
+    provide { GuestMemSys } {
+        let ps = page_size()
+        let addr = vm_reserve(0, ps * 2, false)?
+        vm_commit(addr, ps, PROT_RW)?
+        wr_u64(addr, 0xABCD_EF01_2345_6789)?
+        vm_protect(addr, ps, PROT_READ)?
+        assert rd_u64(addr)? == 0xABCD_EF01_2345_6789
+        vm_free(addr, ps * 2)?
+
+        assert_err(try vm_alloc(0, 0, PROT_RW, false), .InvalidLength)
+        assert_err(try vm_alloc(0, ps, 8, false), .InvalidProtection)
+        assert_err(try vm_alloc(0, ps, PROT_RW, true), .NullAddress)
+    }
+}
+
+test "tls isolation dynamic keys globals and detached threads" {
+    provide { GuestMemSys, TestCbSyms } {
+        let ps = page_size()
+        let buf = vm_alloc(0, ps, PROT_RW, false)?
+
+        // Fast TLS slot isolation across joinable pthread_create
+        tls_set(3, 0xAAAA_BBBB_CCCC_DDDD)?
+        assert tls_get(3)? == 0xAAAA_BBBB_CCCC_DDDD
+        let main_tid = thr_self_id()
+        assert main_tid != 0
+
+        let h = thr_spawn(0, false, TestCbSyms.tls_worker(), buf)?
+        thr_join(h)?
+        assert rd_u64(buf)? == 0
+        assert rd_u64(buf + 8)? == 0xCAFE_BABE_0000_0001
+        assert rd_u64(buf + 16)? != main_tid
+        assert atomic_load_u64(buf + 24, .Acquire)? == 1
+        assert tls_get(3)? == 0xAAAA_BBBB_CCCC_DDDD
+        tls_set(3, 0)?
+        assert_err(try tls_get(TLS_FAST_SLOTS), .InvalidSlot)
+        assert_err(try tls_set(TLS_FAST_SLOTS, 1), .InvalidSlot)
+
+        // Dynamic pthread_key + destructor on thread exit
+        let kbuf = buf + 64
+        let key = tls_key_create(.Some(TestCbSyms.tls_dtor()))?
+        tls_key_set(key, 0x5555)?
+        wr_u32(kbuf, key.raw())?
+        let kh = thr_spawn(0, false, TestCbSyms.tls_key_worker(), kbuf)?
+        thr_join(kh)?
+        assert rd_u64(kbuf + 8)? == 0
+        assert rd_u64(kbuf + 24)? == kbuf + 16
+        assert atomic_load_u64(kbuf + 16, .Acquire)? == 0x7777
+        assert tls_key_get(key) == 0x5555
+        tls_key_set(key, 0)?
+        tls_key_delete(key)?
+
+        // Dynamic pthread_key without destructor (.None)
+        let plain_key = tls_key_create(.None)?
+        tls_key_set(plain_key, 0x4242)?
+        assert tls_key_get(plain_key) == 0x4242
+        tls_key_delete(plain_key)?
+
+        // Detached thread + thr_detach on joinable handle
+        let dflag = buf + 128
+        let dh = thr_spawn(0, true, TestCbSyms.detached_worker(), dflag)?
+        assert dh.raw() == 0
+        while atomic_load_u64(dflag, .Acquire)? == 0 {}
+        assert atomic_load_u64(dflag, .Acquire)? == 0xD04E
+
+        let dflag2 = buf + 136
+        let jh = thr_spawn(0, false, TestCbSyms.detached_worker(), dflag2)?
+        assert jh.raw() != 0
+        thr_detach(jh)?
+        while atomic_load_u64(dflag2, .Acquire)? == 0 {}
+        assert atomic_load_u64(dflag2, .Acquire)? == 0xD04E
+
+        // Global atomic slots
+        global_store(5, 100)?
+        assert global_load(5)? == 100
+        let gc1 = global_cas(5, 100, 250)?
+        assert gc1.exchanged && gc1.previous == 100
+        let gc2 = global_cas(5, 100, 999)?
+        assert !gc2.exchanged && gc2.previous == 250
+        global_store(5, 0)?
+        assert_err(try global_load(GLOBAL_SLOTS), .InvalidSlot)
+
+        vm_free(buf, ps)?
+    }
+}
+
+test "arm64 counter fpcr frinti capture nv and anchor jump" {
+    provide { GuestMemSys, TestCbSyms } {
+        let freq = cntfrq()
+        assert freq > 0
+        let t0 = cntvct()
+        let t1 = cntvct_ordered()
+        assert t0 > 0
+        assert t1 >= t0
+
+        // FPCR rounding mode round-trip (RMode bits 23:22: 0=RN, 1=RP, 2=RM, 3=RZ)
+        let orig_fpcr = read_fpcr()
+        let mask: u64 = 3 << 22
+        let base_fpcr = orig_fpcr & (std.u64.MAX ^ mask)
+
+        write_fpcr(base_fpcr | (1 << 22))
+        assert (read_fpcr() & mask) == (1 << 22)
+        assert frinti_f64(1.25) == 2.0
+
+        write_fpcr(base_fpcr | (2 << 22))
+        assert (read_fpcr() & mask) == (2 << 22)
+        assert frinti_f64(1.75) == 1.0
+
+        write_fpcr(base_fpcr | (3 << 22))
+        assert (read_fpcr() & mask) == (3 << 22)
+        assert frinti_f64(-1.75) == -1.0
+
+        write_fpcr(orig_fpcr)
+        assert read_fpcr() == orig_fpcr
+
+        // capture_nv
+        let (_nv, fls) = capture_nv()
+        assert fls.fp != 0 && fls.lr != 0 && fls.sp != 0
+
+        // ABI struct layout assertions
+        assert std.mem.size_of<Anchor>() == 176
+        assert std.mem.align_of<Anchor>() == 16
+        assert std.mem.size_of<CallFrame>() == 192
+        assert std.mem.align_of<CallFrame>() == 16
+
+        // anchor_enter normal return, non-zero jump, and zero-normalized jump
+        let ps = page_size()
+        let mem = vm_alloc(0, ps, PROT_RW, false)?
+        let out_addr = mem + 256
+        let r0 = anchor_enter(mem, TestCbSyms.anchor_return(), out_addr)?
+        assert r0 == 0 && rd_u64(out_addr)? == 0x1234
+
+        let r1 = anchor_enter(mem, TestCbSyms.anchor_jump_fn(), mem)?
+        assert r1 == 99
+
+        let r2 = anchor_enter(mem, TestCbSyms.anchor_jump_zero(), mem)?
+        assert r2 == 1
+
+        // anchor_jump restores x19..x28, d8..d15, fp, sp even after callee clobbers all of them
+        let clobber = jit_alloc(ps)?
+        let jump_addr = TestCbSyms.anchor_jump_sym().raw()
+        jit_write_protect(false)
+        // movz x9, #0xdead; mov x19..x29, x9; fmov d8..d15, x9; movz x1, #55; ldr x17, #8; br x17; .quad jump_addr
+        wr_u32(clobber, 0xD29B_D5A9)?
+        let cr: u32 = 0
+        while cr < 11 {
+            wr_u32(clobber + 4 + (cr.to_u64() * 4), 0xAA09_03F3 + cr)?
+            cr += 1
+        }
+        let cd: u32 = 0
+        while cd < 8 {
+            wr_u32(clobber + 48 + (cd.to_u64() * 4), 0x9E67_0128 + cd)?
+            cd += 1
+        }
+        wr_u32(clobber + 80, 0xD280_06E1)? // movz x1, #55
+        wr_u32(clobber + 84, 0x5800_0051)? // ldr x17, #8 (clobber + 92)
+        wr_u32(clobber + 88, 0xD61F_0220)? // br x17
+        wr_u64(clobber + 92, jump_addr)?
+        emit_nv_probe(clobber + 256)?
+        jit_write_protect(true)
+        jit_icache_invalidate(clobber, 512)
+        let nv_out = mem + 512
+        let apf = CallFrame.zero()
+        apf.gpr[0] = TestCbSyms.anchor_enter_sym().raw()
+        apf.gpr[1] = mem
+        apf.gpr[2] = clobber
+        apf.gpr[3] = mem
+        apf.gpr[4] = nv_out
+        call_plain(clobber + 256, mut apf, false)?
+        assert apf.gpr[0] == 55
+        assert_nv_sentinels(nv_out)?
+        jit_free(clobber, ps)?
+        assert abi_version() == ABI_VERSION
+
+        assert_err(try anchor_enter(mem + 8, TestCbSyms.anchor_return(), 0), .InvalidArgument)
+        vm_free(mem, ps)?
+    }
+}
+
+test "guarded probes and signal safe sigaction delivery" {
+    provide { GuestMemSys, TestCbSyms } {
+        let bounds = probe_bounds()
+        assert bounds.begin != 0 && bounds.end > bounds.begin
+
+        let ps = page_size()
+        let mem = vm_alloc(0, ps, PROT_RW, false)?
+        wr_u64(mem + 8, 0x1122_3344_5566_7788)?
+        wr_u64(mem + 19, 0x0102_0304_0506_0708)?
+
+        assert probe_ld8(mem + 8)? == 0x88
+        assert probe_ld16(mem + 8)? == 0x7788
+        assert probe_ld32(mem + 8)? == 0x5566_7788
+        assert probe_ld64(mem + 8)? == 0x1122_3344_5566_7788
+        assert probe_ld16(mem + 19)? == 0x0708
+        assert probe_ld32(mem + 19)? == 0x0506_0708
+        assert probe_ld64(mem + 19)? == 0x0102_0304_0506_0708
+
+        // Altstack + SIGUSR1 delivery
+        thr_install_altstack(0)?
+        global_store(60, 0)?
+        global_store(61, 0)?
+        sig_install_one(SIG_USR1, .Some(TestCbSyms.sig_usr1()))?
+        sig_raise(SIG_USR1)?
+        sig_raise(SIG_USR1)?
+        sig_restore_one(SIG_USR1)?
+        assert global_load(60)? == 2
+        assert global_load(61)? == SIG_USR1.to_u64()
+
+        // Guarded probe fault recovery via sig_install (and restore via .None)
+        let none_page = vm_reserve(0, ps, false)?
+        global_store(62, 0)?
+        sig_install(.Some(TestCbSyms.sig_probe()))?
+        assert_err(try probe_ld8(none_page), .Fault)
+        assert_err(try probe_ld16(none_page + 1), .Fault)
+        assert_err(try probe_ld32(none_page + 3), .Fault)
+        assert_err(try probe_ld64(none_page + 5), .Fault)
+        sig_install(.None)?
+        assert global_load(62)? == 4
+
+        vm_free(none_page, ps)?
+        vm_free(mem, ps)?
+    }
+}

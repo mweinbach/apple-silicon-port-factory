@@ -1,0 +1,249 @@
+#ifndef ASPF_GUEST_MEM_H
+#define ASPF_GUEST_MEM_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+enum {
+    ASPF_ORD_RELAXED = 0,
+    ASPF_ORD_ACQUIRE = 1,
+    ASPF_ORD_RELEASE = 2,
+    ASPF_ORD_ACQ_REL = 3,
+    ASPF_ORD_SEQ_CST = 4
+};
+
+enum {
+    ASPF_RMW_XCHG = 0,
+    ASPF_RMW_ADD  = 1,
+    ASPF_RMW_SUB  = 2,
+    ASPF_RMW_AND  = 3,
+    ASPF_RMW_OR   = 4,
+    ASPF_RMW_XOR  = 5,
+    ASPF_RMW_UMAX = 6,
+    ASPF_RMW_UMIN = 7,
+    ASPF_RMW_SMAX = 8,
+    ASPF_RMW_SMIN = 9
+};
+
+enum {
+    ASPF_PROT_NONE  = 0,
+    ASPF_PROT_READ  = 1,
+    ASPF_PROT_WRITE = 2,
+    ASPF_PROT_EXEC  = 4
+};
+
+enum {
+    ASPF_TLS_FAST_SLOTS = 32,
+    ASPF_GLOBAL_SLOTS   = 64
+};
+
+// ---------------------------------------------------------------------------
+// 1. Unaligned (align 1) raw guest-address reads & writes via memcpy.
+//    Avoids Blood 0.0.19 Ptr.read/MutPtr.write natural-alignment LLVM UB.
+//    Caller guarantees [addr, addr + size) is mapped (or guarded by signals).
+// ---------------------------------------------------------------------------
+uint8_t  aspf_mem_rd_u8 (uint64_t addr);
+uint16_t aspf_mem_rd_u16(uint64_t addr);
+uint32_t aspf_mem_rd_u32(uint64_t addr);
+uint64_t aspf_mem_rd_u64(uint64_t addr);
+float    aspf_mem_rd_f32(uint64_t addr);
+double   aspf_mem_rd_f64(uint64_t addr);
+
+void aspf_mem_wr_u8 (uint64_t addr, uint8_t  v);
+void aspf_mem_wr_u16(uint64_t addr, uint16_t v);
+void aspf_mem_wr_u32(uint64_t addr, uint32_t v);
+void aspf_mem_wr_u64(uint64_t addr, uint64_t v);
+void aspf_mem_wr_f32(uint64_t addr, float    v);
+void aspf_mem_wr_f64(uint64_t addr, double   v);
+
+// 128-bit XMM unaligned load/store (avoids Blood's lack of u128).
+void aspf_mem_rd_u128(uint64_t addr, uint64_t *out_lo, uint64_t *out_hi);
+void aspf_mem_wr_u128(uint64_t addr, uint64_t lo, uint64_t hi);
+
+// Bulk operations (len == 0 is a no-op; copy uses memmove for overlap safety).
+void    aspf_mem_copy(uint64_t dst, uint64_t src, uint64_t len);
+void    aspf_mem_move(uint64_t dst, uint64_t src, uint64_t len);
+void    aspf_mem_zero(uint64_t dst, uint64_t len);
+void    aspf_mem_fill(uint64_t dst, uint8_t byte, uint64_t len);
+int32_t aspf_mem_cmp (uint64_t a, uint64_t b, uint64_t len);
+
+// Slice <-> raw guest pointer transfers (pair with Blood `@ptr` slices).
+void aspf_mem_read_into (uint64_t src_addr, uint8_t *dst, uint64_t len);
+void aspf_mem_write_from(uint64_t dst_addr, const uint8_t *src, uint64_t len);
+
+// Returns the calling thread's current C errno value.
+int32_t aspf_mem_last_errno(void);
+
+// ---------------------------------------------------------------------------
+// 2. Atomics on raw addresses (seq_cst by default; order: 0=relaxed,
+//    1=acquire, 2=release, 3=acq_rel, 4=seq_cst).
+//    op for rmw: 0=xchg, 1=add, 2=sub, 3=and, 4=or, 5=xor, 6=umax, 7=umin,
+//    8=smax, 9=smin.
+//    Naturally-aligned addresses use C11 atomics (or CASPAL for u128).
+//    Misaligned addresses fall back to a 64-way cacheline-striped mutex table
+//    (locking both stripes in index order if spanning a 64-byte line) to avoid
+//    C11 alignment UB while serializing concurrent misaligned guest LOCK ops.
+// ---------------------------------------------------------------------------
+uint8_t  aspf_mem_atomic_load_u8 (uint64_t addr, uint32_t order);
+uint16_t aspf_mem_atomic_load_u16(uint64_t addr, uint32_t order);
+uint32_t aspf_mem_atomic_load_u32(uint64_t addr, uint32_t order);
+uint64_t aspf_mem_atomic_load_u64(uint64_t addr, uint32_t order);
+
+void aspf_mem_atomic_store_u8 (uint64_t addr, uint8_t  v, uint32_t order);
+void aspf_mem_atomic_store_u16(uint64_t addr, uint16_t v, uint32_t order);
+void aspf_mem_atomic_store_u32(uint64_t addr, uint32_t v, uint32_t order);
+void aspf_mem_atomic_store_u64(uint64_t addr, uint64_t v, uint32_t order);
+
+uint8_t  aspf_mem_atomic_rmw_u8 (uint64_t addr, uint32_t op, uint8_t  v, uint32_t order);
+uint16_t aspf_mem_atomic_rmw_u16(uint64_t addr, uint32_t op, uint16_t v, uint32_t order);
+uint32_t aspf_mem_atomic_rmw_u32(uint64_t addr, uint32_t op, uint32_t v, uint32_t order);
+uint64_t aspf_mem_atomic_rmw_u64(uint64_t addr, uint32_t op, uint64_t v, uint32_t order);
+
+// Returns 1 on exchange (old == *expected), 0 on failure (*expected updated).
+int32_t aspf_mem_atomic_cas_u8 (uint64_t addr, uint8_t  *expected, uint8_t  desired, uint32_t ok_ord, uint32_t fail_ord);
+int32_t aspf_mem_atomic_cas_u16(uint64_t addr, uint16_t *expected, uint16_t desired, uint32_t ok_ord, uint32_t fail_ord);
+int32_t aspf_mem_atomic_cas_u32(uint64_t addr, uint32_t *expected, uint32_t desired, uint32_t ok_ord, uint32_t fail_ord);
+int32_t aspf_mem_atomic_cas_u64(uint64_t addr, uint64_t *expected, uint64_t desired, uint32_t ok_ord, uint32_t fail_ord);
+
+// 128-bit CAS for guest LOCK CMPXCHG16B (16-byte aligned -> CASPAL, else striped mutex).
+int32_t aspf_mem_atomic_cas_u128(
+    uint64_t addr, uint64_t *exp_lo, uint64_t *exp_hi,
+    uint64_t des_lo, uint64_t des_hi
+);
+void aspf_mem_fence(uint32_t order);
+
+// ---------------------------------------------------------------------------
+// 3. Executable memory (MAP_JIT / W^X / icache) & virtual memory helpers.
+//    On !TARGET_OS_OSX, MAP_JIT alloc returns 0 (errno = EPERM) and
+//    write_protect is a no-op.
+//    prot bitmask: 1=R, 2=W, 4=X. Returns 0 on alloc failure (check last_errno).
+// ---------------------------------------------------------------------------
+uint64_t aspf_jit_alloc(uint64_t len);
+int32_t  aspf_jit_free(uint64_t addr, uint64_t len);
+int32_t  aspf_jit_probe_writable(void);
+void     aspf_jit_write_protect(int32_t enable_exec);
+void     aspf_jit_icache_invalidate(uint64_t addr, uint64_t len);
+
+// Non-JIT VM mappings (for guest PE images, stacks, VirtualAlloc).
+uint64_t aspf_mem_vm_alloc(uint64_t hint, uint64_t len, uint32_t prot, int32_t fixed);
+int32_t  aspf_mem_vm_protect(uint64_t addr, uint64_t len, uint32_t prot);
+int32_t  aspf_mem_vm_free(uint64_t addr, uint64_t len);
+uint64_t aspf_mem_page_size(void);
+
+// ---------------------------------------------------------------------------
+// 4. Thread-local storage & mutable process-global slots.
+//    Fixed fast `_Thread_local` bank (32 slots) + dynamic pthread_key_* helpers
+//    + 64 atomic process-global slots.
+// ---------------------------------------------------------------------------
+uint64_t aspf_tls_get(uint32_t slot);
+void     aspf_tls_set(uint32_t slot, uint64_t val);
+int32_t  aspf_tls_key_create(uint32_t *out_key, void (*dtor)(uint64_t));
+int32_t  aspf_tls_key_delete(uint32_t key);
+uint64_t aspf_tls_key_get(uint32_t key);
+int32_t  aspf_tls_key_set(uint32_t key, uint64_t val);
+
+uint64_t aspf_mem_global_load(uint32_t slot);
+void     aspf_mem_global_store(uint32_t slot, uint64_t val);
+int32_t  aspf_mem_global_cas(uint32_t slot, uint64_t *expected, uint64_t desired);
+
+// ---------------------------------------------------------------------------
+// 5. Detached/joinable OS threads.
+// ---------------------------------------------------------------------------
+typedef void (*aspf_thr_entry_fn)(uint64_t arg);
+int32_t  aspf_thr_spawn(
+    uint64_t *out_handle,
+    uint64_t stack_size,
+    int32_t detached,
+    aspf_thr_entry_fn entry,
+    uint64_t arg
+);
+int32_t  aspf_thr_join(uint64_t handle);
+int32_t  aspf_thr_detach(uint64_t handle);
+uint64_t aspf_thr_self_id(void);
+
+// ---------------------------------------------------------------------------
+// 6. ARM64 assembly primitives (implemented in native/arm64_trampoline.S).
+// ---------------------------------------------------------------------------
+uint64_t aspf_asm_cntvct(void);
+uint64_t aspf_asm_cntvct_ordered(void);
+uint64_t aspf_asm_cntfrq(void);
+uint64_t aspf_asm_read_fpcr(void);
+void     aspf_asm_write_fpcr(uint64_t v);
+double   aspf_asm_frinti_f64(double x);
+void     aspf_asm_dsb_isb(void);
+
+// 16-byte aligned callee-saved host anchor (x19..x28, x29, x30, sp, d8..d15).
+// Non-"returns-twice": calls f(arg), returns 0 on normal return or `val` (!= 0)
+// on jump (0 passed to jump is normalized to 1).
+typedef struct __attribute__((aligned(16))) {
+    uint64_t regs[21];
+} aspf_anchor_t;
+
+uint64_t       aspf_asm_anchor_enter(aspf_anchor_t *a, void (*f)(uint64_t), uint64_t arg);
+_Noreturn void aspf_asm_anchor_jump(const aspf_anchor_t *a, uint64_t val);
+
+// Win64/guest <-> AAPCS64 call frame.
+// xmm stored as 4 x (lo, hi) pairs (no u128 in Blood 0.0.19).
+typedef struct __attribute__((aligned(16))) {
+    uint64_t gpr[8];        // x0..x7
+    uint64_t xmm[8];        // q0..q3 as (lo, hi) pairs
+    uint64_t stack_args[8]; // args 9..16
+} aspf_call_frame_t;
+
+// Fenced call into host_fn/JIT/stub: saves/restores x19..x28, d8..d15, x29/x30.
+// Writes return x0 into frame->gpr[0] and q0 into frame->xmm[0..1].
+void aspf_asm_call_fenced(uint64_t host_fn, aspf_call_frame_t *frame);
+
+// Fast leaf call (no callee-saved fence). Copies stack_args iff with_stack != 0.
+void aspf_asm_call_plain(uint64_t host_fn, aspf_call_frame_t *frame, int32_t with_stack);
+
+// Inbound trampoline target jumped to by JIT/signal dispatch with target VA in x16.
+typedef void (*aspf_bridge_dispatch_fn)(uint64_t raw_pc, aspf_call_frame_t *frame, uint64_t caller_sp);
+void     aspf_asm_set_bridge_dispatch(aspf_bridge_dispatch_fn fn);
+uint64_t aspf_asm_bridge_trampoline_addr(void);
+
+// Captures caller's x19..x28 into out_nv[10] and (fp, lr, sp) into out_fls[3].
+void aspf_asm_capture_nv(uint64_t out_nv[10], uint64_t out_fls[3]);
+
+// Signal-safe guarded probe loads (uses `.arch_extension rcpc` inside .S).
+// Signal handler checks pc in [begin, end) and sets x0 = 1, pc = lr on fault.
+// Returns 0 on success (value stored in *out_val), 1 on fault.
+void    aspf_asm_probe_bounds(uint64_t *out_begin, uint64_t *out_end);
+int32_t aspf_asm_probe_ld8 (uint64_t addr, uint64_t *out_val);
+int32_t aspf_asm_probe_ld16(uint64_t addr, uint64_t *out_val);
+int32_t aspf_asm_probe_ld32(uint64_t addr, uint64_t *out_val);
+int32_t aspf_asm_probe_ld64(uint64_t addr, uint64_t *out_val);
+
+// 128-bit CASPAL (requires 16-byte aligned addr; `.arch_extension lse`).
+void aspf_asm_caspal128(uint64_t addr, uint64_t *lo, uint64_t *hi, uint64_t rep_lo, uint64_t rep_hi);
+
+// ---------------------------------------------------------------------------
+// 7. Signal altstack & sigaction helpers (SA_SIGINFO | SA_ONSTACK | SA_NODEFER).
+//    Compatible with Blood `@c_fn("...", signal_safe: true)` handlers.
+//    ss_regs points to x0..x28, fp (29), lr (30), sp (31), pc (32) on Darwin arm64.
+// ---------------------------------------------------------------------------
+typedef void (*aspf_sig_handler_fn)(
+    int32_t sig, uint64_t fault_addr, uint32_t esr,
+    uint64_t *ss_regs, uint8_t *ns_regs, void *uctx
+);
+
+int32_t aspf_thr_install_altstack(uint64_t bytes); // 0 -> default 2 MiB
+int32_t aspf_sig_install(aspf_sig_handler_fn handler); // SIGSEGV/BUS/ILL/FPE/TRAP; NULL restores saved
+int32_t aspf_sig_install_one(int32_t sig, aspf_sig_handler_fn handler); // single signal; NULL restores saved
+int32_t aspf_sig_restore_one(int32_t sig);
+void    aspf_sig_restore_async(int32_t sig); // async-signal-safe restore for unhandled faults
+int32_t aspf_sig_probe_fixup(uint64_t *ss_regs); // async-signal-safe: returns 1 if pc was in probe range
+int32_t aspf_sig_raise(int32_t sig);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // ASPF_GUEST_MEM_H

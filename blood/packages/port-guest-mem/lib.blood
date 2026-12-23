@@ -1,0 +1,995 @@
+namespace port_guest_mem
+
+/// C-ABI / Blood wrapper contract version for `port_guest_mem`.
+pub const ABI_VERSION: u32 = 1
+
+/// Return `ABI_VERSION` (also roots `--emit staticlib` / `--emit cdylib` builds).
+@export("aspf_mem_abi_version")
+pub fn abi_version() -> u32 {
+    ABI_VERSION
+}
+
+/// Number of fast `_Thread_local` `u64` slots per OS thread.
+pub const TLS_FAST_SLOTS: u32 = 32
+
+/// Number of atomic process-global `u64` slots.
+pub const GLOBAL_SLOTS: u32 = 64
+
+/// VM protection flags (bitmask).
+pub const PROT_NONE: u32 = 0
+pub const PROT_READ: u32 = 1
+pub const PROT_WRITE: u32 = 2
+pub const PROT_EXEC: u32 = 4
+pub const PROT_RW: u32 = 3
+pub const PROT_RX: u32 = 5
+pub const PROT_RWX: u32 = 7
+
+/// Darwin POSIX signal numbers for use with `sig_install_one` / `sig_restore_one`.
+pub const SIG_ILL: i32 = 4
+pub const SIG_TRAP: i32 = 5
+pub const SIG_FPE: i32 = 8
+pub const SIG_BUS: i32 = 10
+pub const SIG_SEGV: i32 = 11
+pub const SIG_USR1: i32 = 30
+pub const SIG_USR2: i32 = 31
+
+/// Errors returned by safe `port_guest_mem` wrapper functions.
+@derive(Copy, Eq, Show)
+pub enum MemError {
+    NullAddress
+    InvalidLength
+    InvalidProtection
+    InvalidSlot
+    InvalidArgument
+    Unsupported
+    Fault
+    Os { code: i32 }
+}
+
+/// Little-endian 128-bit integer value (`lo` = bits 0..63, `hi` = bits 64..127).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct U128 {
+    pub lo: u64
+    pub hi: u64
+}
+
+/// Construct a `U128` from low and high 64-bit halves.
+pub fn U128.new(lo: u64, hi: u64) -> U128 {
+    U128 { lo: lo, hi: hi }
+}
+
+/// Return a zero `U128`.
+pub fn U128.zero() -> U128 {
+    U128 { lo: 0, hi: 0 }
+}
+
+/// Memory ordering for raw-VA atomics and fences.
+@derive(Copy, Eq, Show)
+pub enum Ordering {
+    Relaxed
+    Acquire
+    Release
+    AcqRel
+    SeqCst
+}
+
+/// Convert a memory ordering to the C ABI integer discriminant.
+pub fn Ordering.to_u32(o: Ordering) -> u32 {
+    match o {
+        .Relaxed => 0
+        .Acquire => 1
+        .Release => 2
+        .AcqRel => 3
+        .SeqCst => 4
+    }
+}
+
+/// Atomic read-modify-write operation selector.
+@derive(Copy, Eq, Show)
+pub enum RmwOp {
+    Xchg
+    Add
+    Sub
+    And
+    Or
+    Xor
+    UMax
+    UMin
+    SMax
+    SMin
+}
+
+/// Convert an `RmwOp` to the C ABI integer discriminant.
+pub fn RmwOp.to_u32(op: RmwOp) -> u32 {
+    match op {
+        .Xchg => 0
+        .Add => 1
+        .Sub => 2
+        .And => 3
+        .Or => 4
+        .Xor => 5
+        .UMax => 6
+        .UMin => 7
+        .SMax => 8
+        .SMin => 9
+    }
+}
+
+/// Result of a compare-and-swap operation.
+@derive(Copy, Eq, Show)
+pub struct CasResult<T> {
+    pub exchanged: bool
+    pub previous: T
+}
+
+/// Opaque dynamic `pthread_key_t` handle.
+@repr(transparent)
+@derive(Copy, Eq, Show)
+pub struct TlsKey {
+    priv id: u32
+}
+
+/// Return the raw numeric identifier of a `TlsKey`.
+pub fn TlsKey.raw(k: TlsKey) -> u32 {
+    k.id
+}
+
+/// Opaque handle to a joinable OS thread spawned via `thr_spawn`.
+@repr(transparent)
+@derive(Copy, Eq, Show)
+pub struct ThreadHandle {
+    priv id: u64
+}
+
+/// Return the raw handle value (`0` for a detached thread).
+pub fn ThreadHandle.raw(h: ThreadHandle) -> u64 {
+    h.id
+}
+
+/// 16-byte aligned callee-saved host anchor (`x19..x28`, `fp`, `lr`, `sp`, `d8..d15`).
+@repr(C)
+@align(16)
+pub struct Anchor {
+    pub regs: [u64; 21]
+}
+
+/// Return a zero-initialized `Anchor`.
+pub fn Anchor.zero() -> Anchor {
+    Anchor { regs: [0; 21] }
+}
+
+/// Win64/guest <-> AAPCS64 call frame (`xmm` holds `q0..q3` as 4 `(lo, hi)` pairs).
+@repr(C)
+@align(16)
+pub struct CallFrame {
+    pub gpr: [u64; 8]
+    pub xmm: [u64; 8]
+    pub stack_args: [u64; 8]
+}
+
+/// Return a zero-initialized `CallFrame`.
+pub fn CallFrame.zero() -> CallFrame {
+    CallFrame { gpr: [0; 8], xmm: [0; 8], stack_args: [0; 8] }
+}
+
+/// Captured caller callee-saved general-purpose registers (`x19..x28`).
+@repr(C)
+pub struct NvRegs {
+    pub regs: [u64; 10]
+}
+
+/// Return a zero-initialized `NvRegs`.
+pub fn NvRegs.zero() -> NvRegs {
+    NvRegs { regs: [0; 10] }
+}
+
+/// Captured caller frame pointer, link register, and stack pointer.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct FrameLinks {
+    pub fp: u64
+    pub lr: u64
+    pub sp: u64
+}
+
+/// Inclusive-exclusive instruction address range `[begin, end)` of guarded probes.
+@derive(Copy, Eq, Show)
+pub struct ProbeBounds {
+    pub begin: u64
+    pub end: u64
+}
+
+/// Return `true` iff `pc` falls inside `[bounds.begin, bounds.end)`.
+pub fn ProbeBounds.contains(b: ProbeBounds, pc: u64) -> bool {
+    let clean = pc & 0x0000_FFFF_FFFF_FFFF
+    clean >= b.begin && clean < b.end
+}
+
+/// Raw C-ABI service backing `port_guest_mem`.
+/// Intentionally free of `@indirect` so `@export` functions and `allow_ffi: true`
+/// consumers can depend on it directly without nesting `provide { std.Unsafe }`.
+///
+/// Callback types use `std.ffi.CFn<...>` directly (obtainable via `@c_symbol("...")`
+/// on an `extern service` op targeting a `@c_fn("...")` function; signal handlers
+/// MUST be marked `signal_safe: true`):
+/// - TLS destructor / thread entry / anchor entry: `std.ffi.CFn<fn(u64) -> ()>`
+/// - Bridge dispatcher: `std.ffi.CFn<fn(u64, std.ffi.MutPtr<CallFrame>, u64) -> ()>`
+/// - Signal handler: `std.ffi.CFn<fn(i32, u64, u32, std.ffi.MutPtr<u64>, std.ffi.MutPtr<u8>, std.ffi.MutPtr<u8>) -> ()>`
+pub shareable extern service GuestMemSys {
+    // 1. Unaligned reads/writes & bulk ops
+    fn rd_u8(addr: u64) -> u8 = "aspf_mem_rd_u8"
+    fn rd_u16(addr: u64) -> u16 = "aspf_mem_rd_u16"
+    fn rd_u32(addr: u64) -> u32 = "aspf_mem_rd_u32"
+    fn rd_u64(addr: u64) -> u64 = "aspf_mem_rd_u64"
+    fn rd_f32(addr: u64) -> f32 = "aspf_mem_rd_f32"
+    fn rd_f64(addr: u64) -> f64 = "aspf_mem_rd_f64"
+
+    fn wr_u8(addr: u64, v: u8) = "aspf_mem_wr_u8"
+    fn wr_u16(addr: u64, v: u16) = "aspf_mem_wr_u16"
+    fn wr_u32(addr: u64, v: u32) = "aspf_mem_wr_u32"
+    fn wr_u64(addr: u64, v: u64) = "aspf_mem_wr_u64"
+    fn wr_f32(addr: u64, v: f32) = "aspf_mem_wr_f32"
+    fn wr_f64(addr: u64, v: f64) = "aspf_mem_wr_f64"
+
+    fn rd_u128(addr: u64, mut out_lo: u64, mut out_hi: u64) = "aspf_mem_rd_u128"
+    fn wr_u128(addr: u64, lo: u64, hi: u64) = "aspf_mem_wr_u128"
+
+    fn copy(dst: u64, src: u64, len: u64) = "aspf_mem_copy"
+    fn move_bytes(dst: u64, src: u64, len: u64) = "aspf_mem_move"
+    fn zero(dst: u64, len: u64) = "aspf_mem_zero"
+    fn fill(dst: u64, byte: u8, len: u64) = "aspf_mem_fill"
+    fn cmp(a: u64, b: u64, len: u64) -> i32 = "aspf_mem_cmp"
+
+    fn read_into(src_addr: u64, @ptr mut dst: [u8], len: u64) = "aspf_mem_read_into"
+    fn write_from(dst_addr: u64, @ptr src: [u8], len: u64) = "aspf_mem_write_from"
+    fn last_errno() -> i32 = "aspf_mem_last_errno"
+
+    // 2. Atomics
+    fn atomic_load_u8(addr: u64, order: u32) -> u8 = "aspf_mem_atomic_load_u8"
+    fn atomic_load_u16(addr: u64, order: u32) -> u16 = "aspf_mem_atomic_load_u16"
+    fn atomic_load_u32(addr: u64, order: u32) -> u32 = "aspf_mem_atomic_load_u32"
+    fn atomic_load_u64(addr: u64, order: u32) -> u64 = "aspf_mem_atomic_load_u64"
+
+    fn atomic_store_u8(addr: u64, v: u8, order: u32) = "aspf_mem_atomic_store_u8"
+    fn atomic_store_u16(addr: u64, v: u16, order: u32) = "aspf_mem_atomic_store_u16"
+    fn atomic_store_u32(addr: u64, v: u32, order: u32) = "aspf_mem_atomic_store_u32"
+    fn atomic_store_u64(addr: u64, v: u64, order: u32) = "aspf_mem_atomic_store_u64"
+
+    fn atomic_rmw_u8(addr: u64, op: u32, v: u8, order: u32) -> u8 = "aspf_mem_atomic_rmw_u8"
+    fn atomic_rmw_u16(addr: u64, op: u32, v: u16, order: u32) -> u16 = "aspf_mem_atomic_rmw_u16"
+    fn atomic_rmw_u32(addr: u64, op: u32, v: u32, order: u32) -> u32 = "aspf_mem_atomic_rmw_u32"
+    fn atomic_rmw_u64(addr: u64, op: u32, v: u64, order: u32) -> u64 = "aspf_mem_atomic_rmw_u64"
+
+    fn atomic_cas_u8(addr: u64, mut expected: u8, desired: u8, ok_ord: u32, fail_ord: u32) -> i32 = "aspf_mem_atomic_cas_u8"
+    fn atomic_cas_u16(addr: u64, mut expected: u16, desired: u16, ok_ord: u32, fail_ord: u32) -> i32 = "aspf_mem_atomic_cas_u16"
+    fn atomic_cas_u32(addr: u64, mut expected: u32, desired: u32, ok_ord: u32, fail_ord: u32) -> i32 = "aspf_mem_atomic_cas_u32"
+    fn atomic_cas_u64(addr: u64, mut expected: u64, desired: u64, ok_ord: u32, fail_ord: u32) -> i32 = "aspf_mem_atomic_cas_u64"
+    fn atomic_cas_u128(addr: u64, mut exp_lo: u64, mut exp_hi: u64, des_lo: u64, des_hi: u64) -> i32 = "aspf_mem_atomic_cas_u128"
+    fn fence(order: u32) = "aspf_mem_fence"
+
+    // 3. JIT & VM
+    fn jit_alloc(len: u64) -> u64 = "aspf_jit_alloc"
+    fn jit_free(addr: u64, len: u64) -> i32 = "aspf_jit_free"
+    fn jit_probe_writable() -> i32 = "aspf_jit_probe_writable"
+    fn jit_write_protect(enable_exec: i32) = "aspf_jit_write_protect"
+    fn jit_icache_invalidate(addr: u64, len: u64) = "aspf_jit_icache_invalidate"
+
+    fn vm_alloc(hint: u64, len: u64, prot: u32, fixed: i32) -> u64 = "aspf_mem_vm_alloc"
+    fn vm_protect(addr: u64, len: u64, prot: u32) -> i32 = "aspf_mem_vm_protect"
+    fn vm_free(addr: u64, len: u64) -> i32 = "aspf_mem_vm_free"
+    fn page_size() -> u64 = "aspf_mem_page_size"
+
+    // 4. TLS & globals
+    fn tls_get(slot: u32) -> u64 = "aspf_tls_get"
+    fn tls_set(slot: u32, val: u64) = "aspf_tls_set"
+    fn tls_key_create(mut out_key: u32, dtor: Option<std.ffi.CFn<fn(u64) -> ()>>) -> i32 = "aspf_tls_key_create"
+    fn tls_key_delete(key: u32) -> i32 = "aspf_tls_key_delete"
+    fn tls_key_get(key: u32) -> u64 = "aspf_tls_key_get"
+    fn tls_key_set(key: u32, val: u64) -> i32 = "aspf_tls_key_set"
+
+    fn global_load(slot: u32) -> u64 = "aspf_mem_global_load"
+    fn global_store(slot: u32, val: u64) = "aspf_mem_global_store"
+    fn global_cas(slot: u32, mut expected: u64, desired: u64) -> i32 = "aspf_mem_global_cas"
+
+    // 5. Threads
+    fn thr_spawn(mut out_handle: u64, stack_size: u64, detached: i32, entry: std.ffi.CFn<fn(u64) -> ()>, arg: u64) -> i32 = "aspf_thr_spawn"
+    fn thr_join(handle: u64) -> i32 = "aspf_thr_join"
+    fn thr_detach(handle: u64) -> i32 = "aspf_thr_detach"
+    fn thr_self_id() -> u64 = "aspf_thr_self_id"
+
+    // 6. ARM64 assembly primitives
+    fn cntvct() -> u64 = "aspf_asm_cntvct"
+    fn cntvct_ordered() -> u64 = "aspf_asm_cntvct_ordered"
+    fn cntfrq() -> u64 = "aspf_asm_cntfrq"
+    fn read_fpcr() -> u64 = "aspf_asm_read_fpcr"
+    fn write_fpcr(v: u64) = "aspf_asm_write_fpcr"
+    fn frinti_f64(x: f64) -> f64 = "aspf_asm_frinti_f64"
+    fn dsb_isb() = "aspf_asm_dsb_isb"
+
+    fn anchor_enter(a: u64, f: std.ffi.CFn<fn(u64) -> ()>, arg: u64) -> u64 = "aspf_asm_anchor_enter"
+    fn anchor_jump(a: u64, val: u64) = "aspf_asm_anchor_jump"
+
+    fn call_fenced(host_fn: u64, mut frame: CallFrame) = "aspf_asm_call_fenced"
+    fn call_plain(host_fn: u64, mut frame: CallFrame, with_stack: i32) = "aspf_asm_call_plain"
+
+    fn set_bridge_dispatch(fn_ptr: Option<std.ffi.CFn<fn(u64, std.ffi.MutPtr<CallFrame>, u64) -> ()>>) = "aspf_asm_set_bridge_dispatch"
+    fn bridge_trampoline_addr() -> u64 = "aspf_asm_bridge_trampoline_addr"
+
+    fn capture_nv(mut out_nv: NvRegs, mut out_fls: FrameLinks) = "aspf_asm_capture_nv"
+
+    fn probe_bounds(mut out_begin: u64, mut out_end: u64) = "aspf_asm_probe_bounds"
+    fn probe_ld8(addr: u64, mut out_val: u64) -> i32 = "aspf_asm_probe_ld8"
+    fn probe_ld16(addr: u64, mut out_val: u64) -> i32 = "aspf_asm_probe_ld16"
+    fn probe_ld32(addr: u64, mut out_val: u64) -> i32 = "aspf_asm_probe_ld32"
+    fn probe_ld64(addr: u64, mut out_val: u64) -> i32 = "aspf_asm_probe_ld64"
+
+    fn caspal128(addr: u64, mut lo: u64, mut hi: u64, rep_lo: u64, rep_hi: u64) = "aspf_asm_caspal128"
+
+    // 7. Signals
+    fn thr_install_altstack(bytes: u64) -> i32 = "aspf_thr_install_altstack"
+    fn sig_install(handler: Option<std.ffi.CFn<fn(i32, u64, u32, std.ffi.MutPtr<u64>, std.ffi.MutPtr<u8>, std.ffi.MutPtr<u8>) -> ()>>) -> i32 = "aspf_sig_install"
+    fn sig_install_one(sig: i32, handler: Option<std.ffi.CFn<fn(i32, u64, u32, std.ffi.MutPtr<u64>, std.ffi.MutPtr<u8>, std.ffi.MutPtr<u8>) -> ()>>) -> i32 = "aspf_sig_install_one"
+    fn sig_restore_one(sig: i32) -> i32 = "aspf_sig_restore_one"
+    fn sig_restore_async(sig: i32) = "aspf_sig_restore_async"
+    fn sig_probe_fixup(ss_regs: std.ffi.MutPtr<u64>) -> i32 = "aspf_sig_probe_fixup"
+    fn sig_raise(sig: i32) -> i32 = "aspf_sig_raise"
+}
+
+/// Indirect raw function-pointer calls.
+/// Wiring this service directly requires an enclosing `provide { std.Unsafe }`.
+pub shareable extern service IndirectCallSys {
+    @indirect fn call0(fp: u64) -> u64
+    @indirect fn call1(fp: u64, a0: u64) -> u64
+    @indirect fn call2(fp: u64, a0: u64, a1: u64) -> u64
+    @indirect fn call3(fp: u64, a0: u64, a1: u64, a2: u64) -> u64
+    @indirect fn call4(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64
+}
+
+priv fn check_addr(addr: u64) fails { MemError } {
+    if addr == 0 { fail .NullAddress }
+}
+
+priv fn check_prot(prot: u32) fails { MemError } {
+    if (prot & (std.u32.MAX ^ 7)) != 0 { fail .InvalidProtection }
+}
+
+priv fn check_rc(rc: i32) fails { MemError } {
+    if rc == 0 { return }
+    let code = if rc < 0 { 0 - rc } else { rc }
+    fail .Os { code: code }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Unaligned raw-VA reads, writes, and bulk operations
+// ---------------------------------------------------------------------------
+
+pub fn rd_u8(addr: u64) -> u8 needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.rd_u8(addr)
+}
+
+pub fn rd_u16(addr: u64) -> u16 needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.rd_u16(addr)
+}
+
+pub fn rd_u32(addr: u64) -> u32 needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.rd_u32(addr)
+}
+
+pub fn rd_u64(addr: u64) -> u64 needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.rd_u64(addr)
+}
+
+pub fn rd_u128(addr: u64) -> U128 needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    let lo: u64 = 0
+    let hi: u64 = 0
+    GuestMemSys.rd_u128(addr, mut lo, mut hi)
+    U128 { lo: lo, hi: hi }
+}
+
+pub fn rd_f32(addr: u64) -> f32 needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.rd_f32(addr)
+}
+
+pub fn rd_f64(addr: u64) -> f64 needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.rd_f64(addr)
+}
+
+pub fn wr_u8(addr: u64, v: u8) needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.wr_u8(addr, v)
+}
+
+pub fn wr_u16(addr: u64, v: u16) needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.wr_u16(addr, v)
+}
+
+pub fn wr_u32(addr: u64, v: u32) needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.wr_u32(addr, v)
+}
+
+pub fn wr_u64(addr: u64, v: u64) needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.wr_u64(addr, v)
+}
+
+pub fn wr_u128(addr: u64, v: U128) needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.wr_u128(addr, v.lo, v.hi)
+}
+
+pub fn wr_f32(addr: u64, v: f32) needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.wr_f32(addr, v)
+}
+
+pub fn wr_f64(addr: u64, v: f64) needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.wr_f64(addr, v)
+}
+
+pub fn copy(dst: u64, src: u64, len: u64) needs { GuestMemSys } fails { MemError } {
+    if len == 0 { return }
+    check_addr(dst)?
+    check_addr(src)?
+    GuestMemSys.copy(dst, src, len)
+}
+
+pub fn move_bytes(dst: u64, src: u64, len: u64) needs { GuestMemSys } fails { MemError } {
+    if len == 0 { return }
+    check_addr(dst)?
+    check_addr(src)?
+    GuestMemSys.move_bytes(dst, src, len)
+}
+
+pub fn zero(dst: u64, len: u64) needs { GuestMemSys } fails { MemError } {
+    if len == 0 { return }
+    check_addr(dst)?
+    GuestMemSys.zero(dst, len)
+}
+
+pub fn fill(dst: u64, byte: u8, len: u64) needs { GuestMemSys } fails { MemError } {
+    if len == 0 { return }
+    check_addr(dst)?
+    GuestMemSys.fill(dst, byte, len)
+}
+
+pub fn cmp(a: u64, b: u64, len: u64) -> i32 needs { GuestMemSys } fails { MemError } {
+    if len == 0 { return 0 }
+    check_addr(a)?
+    check_addr(b)?
+    GuestMemSys.cmp(a, b, len)
+}
+
+pub fn read_into(src_addr: u64, mut dst: [u8]) needs { GuestMemSys } fails { MemError } {
+    let n = dst.len()
+    if n == 0 { return }
+    check_addr(src_addr)?
+    GuestMemSys.read_into(src_addr, mut dst, n)
+}
+
+pub fn write_from(dst_addr: u64, src: [u8]) needs { GuestMemSys } fails { MemError } {
+    let n = src.len()
+    if n == 0 { return }
+    check_addr(dst_addr)?
+    GuestMemSys.write_from(dst_addr, src, n)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Raw-VA atomics
+// ---------------------------------------------------------------------------
+
+pub fn atomic_load_u8(addr: u64, order: Ordering) -> u8 needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.atomic_load_u8(addr, order.to_u32())
+}
+
+pub fn atomic_load_u16(addr: u64, order: Ordering) -> u16 needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.atomic_load_u16(addr, order.to_u32())
+}
+
+pub fn atomic_load_u32(addr: u64, order: Ordering) -> u32 needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.atomic_load_u32(addr, order.to_u32())
+}
+
+pub fn atomic_load_u64(addr: u64, order: Ordering) -> u64 needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.atomic_load_u64(addr, order.to_u32())
+}
+
+pub fn atomic_store_u8(addr: u64, v: u8, order: Ordering) needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.atomic_store_u8(addr, v, order.to_u32())
+}
+
+pub fn atomic_store_u16(addr: u64, v: u16, order: Ordering) needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.atomic_store_u16(addr, v, order.to_u32())
+}
+
+pub fn atomic_store_u32(addr: u64, v: u32, order: Ordering) needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.atomic_store_u32(addr, v, order.to_u32())
+}
+
+pub fn atomic_store_u64(addr: u64, v: u64, order: Ordering) needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.atomic_store_u64(addr, v, order.to_u32())
+}
+
+pub fn atomic_rmw_u8(addr: u64, op: RmwOp, v: u8, order: Ordering) -> u8 needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.atomic_rmw_u8(addr, op.to_u32(), v, order.to_u32())
+}
+
+pub fn atomic_rmw_u16(addr: u64, op: RmwOp, v: u16, order: Ordering) -> u16 needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.atomic_rmw_u16(addr, op.to_u32(), v, order.to_u32())
+}
+
+pub fn atomic_rmw_u32(addr: u64, op: RmwOp, v: u32, order: Ordering) -> u32 needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.atomic_rmw_u32(addr, op.to_u32(), v, order.to_u32())
+}
+
+pub fn atomic_rmw_u64(addr: u64, op: RmwOp, v: u64, order: Ordering) -> u64 needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    GuestMemSys.atomic_rmw_u64(addr, op.to_u32(), v, order.to_u32())
+}
+
+pub fn atomic_xchg_u8(addr: u64, v: u8, order: Ordering) -> u8 needs { GuestMemSys } fails { MemError } {
+    atomic_rmw_u8(addr, .Xchg, v, order)?
+}
+
+pub fn atomic_xchg_u16(addr: u64, v: u16, order: Ordering) -> u16 needs { GuestMemSys } fails { MemError } {
+    atomic_rmw_u16(addr, .Xchg, v, order)?
+}
+
+pub fn atomic_xchg_u32(addr: u64, v: u32, order: Ordering) -> u32 needs { GuestMemSys } fails { MemError } {
+    atomic_rmw_u32(addr, .Xchg, v, order)?
+}
+
+pub fn atomic_xchg_u64(addr: u64, v: u64, order: Ordering) -> u64 needs { GuestMemSys } fails { MemError } {
+    atomic_rmw_u64(addr, .Xchg, v, order)?
+}
+
+pub fn atomic_fetch_add_u32(addr: u64, v: u32, order: Ordering) -> u32 needs { GuestMemSys } fails { MemError } {
+    atomic_rmw_u32(addr, .Add, v, order)?
+}
+
+pub fn atomic_fetch_add_u64(addr: u64, v: u64, order: Ordering) -> u64 needs { GuestMemSys } fails { MemError } {
+    atomic_rmw_u64(addr, .Add, v, order)?
+}
+
+pub fn atomic_fetch_sub_u32(addr: u64, v: u32, order: Ordering) -> u32 needs { GuestMemSys } fails { MemError } {
+    atomic_rmw_u32(addr, .Sub, v, order)?
+}
+
+pub fn atomic_fetch_sub_u64(addr: u64, v: u64, order: Ordering) -> u64 needs { GuestMemSys } fails { MemError } {
+    atomic_rmw_u64(addr, .Sub, v, order)?
+}
+
+pub fn atomic_fetch_and_u32(addr: u64, v: u32, order: Ordering) -> u32 needs { GuestMemSys } fails { MemError } {
+    atomic_rmw_u32(addr, .And, v, order)?
+}
+
+pub fn atomic_fetch_and_u64(addr: u64, v: u64, order: Ordering) -> u64 needs { GuestMemSys } fails { MemError } {
+    atomic_rmw_u64(addr, .And, v, order)?
+}
+
+pub fn atomic_fetch_or_u32(addr: u64, v: u32, order: Ordering) -> u32 needs { GuestMemSys } fails { MemError } {
+    atomic_rmw_u32(addr, .Or, v, order)?
+}
+
+pub fn atomic_fetch_or_u64(addr: u64, v: u64, order: Ordering) -> u64 needs { GuestMemSys } fails { MemError } {
+    atomic_rmw_u64(addr, .Or, v, order)?
+}
+
+pub fn atomic_fetch_xor_u32(addr: u64, v: u32, order: Ordering) -> u32 needs { GuestMemSys } fails { MemError } {
+    atomic_rmw_u32(addr, .Xor, v, order)?
+}
+
+pub fn atomic_fetch_xor_u64(addr: u64, v: u64, order: Ordering) -> u64 needs { GuestMemSys } fails { MemError } {
+    atomic_rmw_u64(addr, .Xor, v, order)?
+}
+
+pub fn atomic_fetch_umax_u32(addr: u64, v: u32, order: Ordering) -> u32 needs { GuestMemSys } fails { MemError } {
+    atomic_rmw_u32(addr, .UMax, v, order)?
+}
+
+pub fn atomic_fetch_umin_u32(addr: u64, v: u32, order: Ordering) -> u32 needs { GuestMemSys } fails { MemError } {
+    atomic_rmw_u32(addr, .UMin, v, order)?
+}
+
+pub fn atomic_fetch_smax_u32(addr: u64, v: i32, order: Ordering) -> i32 needs { GuestMemSys } fails { MemError } {
+    atomic_rmw_u32(addr, .SMax, v.to_u32(), order)?.to_i32()
+}
+
+pub fn atomic_fetch_smin_u32(addr: u64, v: i32, order: Ordering) -> i32 needs { GuestMemSys } fails { MemError } {
+    atomic_rmw_u32(addr, .SMin, v.to_u32(), order)?.to_i32()
+}
+
+pub fn atomic_fetch_umax_u64(addr: u64, v: u64, order: Ordering) -> u64 needs { GuestMemSys } fails { MemError } {
+    atomic_rmw_u64(addr, .UMax, v, order)?
+}
+
+pub fn atomic_fetch_umin_u64(addr: u64, v: u64, order: Ordering) -> u64 needs { GuestMemSys } fails { MemError } {
+    atomic_rmw_u64(addr, .UMin, v, order)?
+}
+
+pub fn atomic_fetch_smax_u64(addr: u64, v: i64, order: Ordering) -> i64 needs { GuestMemSys } fails { MemError } {
+    atomic_rmw_u64(addr, .SMax, v.to_u64(), order)?.to_i64()
+}
+
+pub fn atomic_fetch_smin_u64(addr: u64, v: i64, order: Ordering) -> i64 needs { GuestMemSys } fails { MemError } {
+    atomic_rmw_u64(addr, .SMin, v.to_u64(), order)?.to_i64()
+}
+
+pub fn atomic_cas_u8(addr: u64, expected: u8, desired: u8, ok_ord: Ordering, fail_ord: Ordering) -> CasResult<u8> needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    let exp = expected
+    let ok = GuestMemSys.atomic_cas_u8(addr, mut exp, desired, ok_ord.to_u32(), fail_ord.to_u32())
+    CasResult { exchanged: ok != 0, previous: exp }
+}
+
+pub fn atomic_cas_u16(addr: u64, expected: u16, desired: u16, ok_ord: Ordering, fail_ord: Ordering) -> CasResult<u16> needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    let exp = expected
+    let ok = GuestMemSys.atomic_cas_u16(addr, mut exp, desired, ok_ord.to_u32(), fail_ord.to_u32())
+    CasResult { exchanged: ok != 0, previous: exp }
+}
+
+pub fn atomic_cas_u32(addr: u64, expected: u32, desired: u32, ok_ord: Ordering, fail_ord: Ordering) -> CasResult<u32> needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    let exp = expected
+    let ok = GuestMemSys.atomic_cas_u32(addr, mut exp, desired, ok_ord.to_u32(), fail_ord.to_u32())
+    CasResult { exchanged: ok != 0, previous: exp }
+}
+
+pub fn atomic_cas_u64(addr: u64, expected: u64, desired: u64, ok_ord: Ordering, fail_ord: Ordering) -> CasResult<u64> needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    let exp = expected
+    let ok = GuestMemSys.atomic_cas_u64(addr, mut exp, desired, ok_ord.to_u32(), fail_ord.to_u32())
+    CasResult { exchanged: ok != 0, previous: exp }
+}
+
+pub fn atomic_cas_u128(addr: u64, expected: U128, desired: U128) -> CasResult<U128> needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    let lo = expected.lo
+    let hi = expected.hi
+    let ok = GuestMemSys.atomic_cas_u128(addr, mut lo, mut hi, desired.lo, desired.hi)
+    CasResult { exchanged: ok != 0, previous: U128 { lo: lo, hi: hi } }
+}
+
+pub fn fence(order: Ordering) needs { GuestMemSys } {
+    GuestMemSys.fence(order.to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// 3. JIT & VM helpers
+// ---------------------------------------------------------------------------
+
+pub fn jit_alloc(len: u64) -> u64 needs { GuestMemSys } fails { MemError } {
+    if len == 0 { fail .InvalidLength }
+    let p = GuestMemSys.jit_alloc(len)
+    if p == 0 {
+        fail .Os { code: GuestMemSys.last_errno() }
+    }
+    p
+}
+
+pub fn jit_free(addr: u64, len: u64) needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    if len == 0 { fail .InvalidLength }
+    check_rc(GuestMemSys.jit_free(addr, len))?
+}
+
+pub fn jit_probe_writable() -> bool needs { GuestMemSys } {
+    GuestMemSys.jit_probe_writable() != 0
+}
+
+/// Toggle per-thread W^X protection on `MAP_JIT` pages (`false` = writable, `true` = executable).
+pub fn jit_write_protect(enable_exec: bool) needs { GuestMemSys } {
+    GuestMemSys.jit_write_protect(if enable_exec { 1 } else { 0 })
+}
+
+pub fn jit_icache_invalidate(addr: u64, len: u64) needs { GuestMemSys } {
+    if addr == 0 || len == 0 { return }
+    GuestMemSys.jit_icache_invalidate(addr, len)
+}
+
+pub fn vm_alloc(hint: u64, len: u64, prot: u32, fixed: bool) -> u64 needs { GuestMemSys } fails { MemError } {
+    if len == 0 { fail .InvalidLength }
+    check_prot(prot)?
+    if fixed && hint == 0 { fail .NullAddress }
+    let p = GuestMemSys.vm_alloc(hint, len, prot, if fixed { 1 } else { 0 })
+    if p == 0 {
+        fail .Os { code: GuestMemSys.last_errno() }
+    }
+    p
+}
+
+/// Reserve an anonymous `PROT_NONE` virtual address range.
+pub fn vm_reserve(hint: u64, len: u64, fixed: bool) -> u64 needs { GuestMemSys } fails { MemError } {
+    vm_alloc(hint, len, PROT_NONE, fixed)?
+}
+
+/// Commit a reserved range by applying `prot`.
+pub fn vm_commit(addr: u64, len: u64, prot: u32) needs { GuestMemSys } fails { MemError } {
+    vm_protect(addr, len, prot)?
+}
+
+pub fn vm_protect(addr: u64, len: u64, prot: u32) needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    if len == 0 { fail .InvalidLength }
+    check_prot(prot)?
+    check_rc(GuestMemSys.vm_protect(addr, len, prot))?
+}
+
+pub fn vm_free(addr: u64, len: u64) needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    if len == 0 { fail .InvalidLength }
+    check_rc(GuestMemSys.vm_free(addr, len))?
+}
+
+pub fn page_size() -> u64 needs { GuestMemSys } {
+    GuestMemSys.page_size()
+}
+
+// ---------------------------------------------------------------------------
+// 4. TLS & global atomic slots
+// ---------------------------------------------------------------------------
+
+pub fn tls_get(slot: u32) -> u64 needs { GuestMemSys } fails { MemError } {
+    if slot >= TLS_FAST_SLOTS { fail .InvalidSlot }
+    GuestMemSys.tls_get(slot)
+}
+
+pub fn tls_set(slot: u32, val: u64) needs { GuestMemSys } fails { MemError } {
+    if slot >= TLS_FAST_SLOTS { fail .InvalidSlot }
+    GuestMemSys.tls_set(slot, val)
+}
+
+pub fn tls_key_create(dtor: Option<std.ffi.CFn<fn(u64) -> ()>>) -> TlsKey needs { GuestMemSys } fails { MemError } {
+    let key: u32 = 0
+    check_rc(GuestMemSys.tls_key_create(mut key, dtor))?
+    TlsKey { id: key }
+}
+
+pub fn tls_key_delete(key: TlsKey) needs { GuestMemSys } fails { MemError } {
+    check_rc(GuestMemSys.tls_key_delete(key.id))?
+}
+
+pub fn tls_key_get(key: TlsKey) -> u64 needs { GuestMemSys } {
+    GuestMemSys.tls_key_get(key.id)
+}
+
+pub fn tls_key_set(key: TlsKey, val: u64) needs { GuestMemSys } fails { MemError } {
+    check_rc(GuestMemSys.tls_key_set(key.id, val))?
+}
+
+pub fn global_load(slot: u32) -> u64 needs { GuestMemSys } fails { MemError } {
+    if slot >= GLOBAL_SLOTS { fail .InvalidSlot }
+    GuestMemSys.global_load(slot)
+}
+
+pub fn global_store(slot: u32, val: u64) needs { GuestMemSys } fails { MemError } {
+    if slot >= GLOBAL_SLOTS { fail .InvalidSlot }
+    GuestMemSys.global_store(slot, val)
+}
+
+pub fn global_cas(slot: u32, expected: u64, desired: u64) -> CasResult<u64> needs { GuestMemSys } fails { MemError } {
+    if slot >= GLOBAL_SLOTS { fail .InvalidSlot }
+    let exp = expected
+    let ok = GuestMemSys.global_cas(slot, mut exp, desired)
+    CasResult { exchanged: ok != 0, previous: exp }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Threads
+// ---------------------------------------------------------------------------
+
+pub fn thr_spawn(stack_size: u64, detached: bool, entry: std.ffi.CFn<fn(u64) -> ()>, arg: u64) -> ThreadHandle needs { GuestMemSys } fails { MemError } {
+    if entry.is_null() { fail .InvalidArgument }
+    let handle: u64 = 0
+    check_rc(GuestMemSys.thr_spawn(mut handle, stack_size, if detached { 1 } else { 0 }, entry, arg))?
+    ThreadHandle { id: handle }
+}
+
+pub fn thr_join(handle: ThreadHandle) needs { GuestMemSys } fails { MemError } {
+    if handle.id == 0 { fail .InvalidArgument }
+    check_rc(GuestMemSys.thr_join(handle.id))?
+}
+
+pub fn thr_detach(handle: ThreadHandle) needs { GuestMemSys } fails { MemError } {
+    if handle.id == 0 { fail .InvalidArgument }
+    check_rc(GuestMemSys.thr_detach(handle.id))?
+}
+
+pub fn thr_self_id() -> u64 needs { GuestMemSys } {
+    GuestMemSys.thr_self_id()
+}
+
+// ---------------------------------------------------------------------------
+// 6. ARM64 assembly primitives & indirect calls
+// ---------------------------------------------------------------------------
+
+pub fn cntvct() -> u64 needs { GuestMemSys } {
+    GuestMemSys.cntvct()
+}
+
+pub fn cntvct_ordered() -> u64 needs { GuestMemSys } {
+    GuestMemSys.cntvct_ordered()
+}
+
+pub fn cntfrq() -> u64 needs { GuestMemSys } {
+    GuestMemSys.cntfrq()
+}
+
+pub fn read_fpcr() -> u64 needs { GuestMemSys } {
+    GuestMemSys.read_fpcr()
+}
+
+pub fn write_fpcr(v: u64) needs { GuestMemSys } {
+    GuestMemSys.write_fpcr(v)
+}
+
+pub fn frinti_f64(x: f64) -> f64 needs { GuestMemSys } {
+    GuestMemSys.frinti_f64(x)
+}
+
+pub fn dsb_isb() needs { GuestMemSys } {
+    GuestMemSys.dsb_isb()
+}
+
+pub fn anchor_enter(anchor_addr: u64, f: std.ffi.CFn<fn(u64) -> ()>, arg: u64) -> u64 needs { GuestMemSys } fails { MemError } {
+    check_addr(anchor_addr)?
+    if (anchor_addr & 15) != 0 { fail .InvalidArgument }
+    if f.is_null() { fail .InvalidArgument }
+    GuestMemSys.anchor_enter(anchor_addr, f, arg)
+}
+
+/// Non-locally return from the live `anchor_enter` for `anchor_addr` with `val`
+/// (`0` becomes `1`). Does not return to the caller when `anchor_addr` is valid.
+pub fn anchor_jump(anchor_addr: u64, val: u64) needs { GuestMemSys } fails { MemError } {
+    check_addr(anchor_addr)?
+    if (anchor_addr & 15) != 0 { fail .InvalidArgument }
+    GuestMemSys.anchor_jump(anchor_addr, val)
+}
+
+pub fn call_fenced(host_fn: u64, mut frame: CallFrame) needs { GuestMemSys } fails { MemError } {
+    check_addr(host_fn)?
+    GuestMemSys.call_fenced(host_fn, mut frame)
+}
+
+pub fn call_plain(host_fn: u64, mut frame: CallFrame, with_stack: bool) needs { GuestMemSys } fails { MemError } {
+    check_addr(host_fn)?
+    GuestMemSys.call_plain(host_fn, mut frame, if with_stack { 1 } else { 0 })
+}
+
+/// Invoke a raw 0/1/2-argument function pointer via `@indirect`.
+/// External consumers without `std.Unsafe` can use `call_fenced` or `call_plain`
+/// (which run via `GuestMemSys` without needing `std.Unsafe`).
+pub fn call_indirect0(fp: u64) -> u64 needs { IndirectCallSys } fails { MemError } {
+    check_addr(fp)?
+    IndirectCallSys.call0(fp)
+}
+
+pub fn call_indirect1(fp: u64, a0: u64) -> u64 needs { IndirectCallSys } fails { MemError } {
+    check_addr(fp)?
+    IndirectCallSys.call1(fp, a0)
+}
+
+pub fn call_indirect2(fp: u64, a0: u64, a1: u64) -> u64 needs { IndirectCallSys } fails { MemError } {
+    check_addr(fp)?
+    IndirectCallSys.call2(fp, a0, a1)
+}
+
+pub fn set_bridge_dispatch(fn_ptr: Option<std.ffi.CFn<fn(u64, std.ffi.MutPtr<CallFrame>, u64) -> ()>>) needs { GuestMemSys } {
+    GuestMemSys.set_bridge_dispatch(fn_ptr)
+}
+
+pub fn bridge_trampoline_addr() -> u64 needs { GuestMemSys } fails { MemError } {
+    let addr = GuestMemSys.bridge_trampoline_addr()
+    if addr == 0 { fail .Unsupported }
+    addr
+}
+
+pub fn capture_nv() -> (NvRegs, FrameLinks) needs { GuestMemSys } {
+    let nv = NvRegs.zero()
+    let fls = FrameLinks { fp: 0, lr: 0, sp: 0 }
+    GuestMemSys.capture_nv(mut nv, mut fls)
+    (nv, fls)
+}
+
+pub fn probe_bounds() -> ProbeBounds needs { GuestMemSys } {
+    let begin: u64 = 0
+    let end: u64 = 0
+    GuestMemSys.probe_bounds(mut begin, mut end)
+    ProbeBounds { begin: begin, end: end }
+}
+
+pub fn probe_ld8(addr: u64) -> u8 needs { GuestMemSys } fails { MemError } {
+    let out: u64 = 0
+    if GuestMemSys.probe_ld8(addr, mut out) != 0 { fail .Fault }
+    (out & 0xFF).to_u8()
+}
+
+pub fn probe_ld16(addr: u64) -> u16 needs { GuestMemSys } fails { MemError } {
+    let out: u64 = 0
+    if GuestMemSys.probe_ld16(addr, mut out) != 0 { fail .Fault }
+    (out & 0xFFFF).to_u16()
+}
+
+pub fn probe_ld32(addr: u64) -> u32 needs { GuestMemSys } fails { MemError } {
+    let out: u64 = 0
+    if GuestMemSys.probe_ld32(addr, mut out) != 0 { fail .Fault }
+    (out & 0xFFFF_FFFF).to_u32()
+}
+
+pub fn probe_ld64(addr: u64) -> u64 needs { GuestMemSys } fails { MemError } {
+    let out: u64 = 0
+    if GuestMemSys.probe_ld64(addr, mut out) != 0 { fail .Fault }
+    out
+}
+
+pub fn caspal128(addr: u64, expected: U128, desired: U128) -> U128 needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    if (addr & 15) != 0 { fail .InvalidArgument }
+    let lo = expected.lo
+    let hi = expected.hi
+    GuestMemSys.caspal128(addr, mut lo, mut hi, desired.lo, desired.hi)
+    U128 { lo: lo, hi: hi }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Signal helpers
+// ---------------------------------------------------------------------------
+
+pub fn thr_install_altstack(bytes: u64) needs { GuestMemSys } fails { MemError } {
+    check_rc(GuestMemSys.thr_install_altstack(bytes))?
+}
+
+pub fn sig_install(
+    handler: Option<std.ffi.CFn<fn(i32, u64, u32, std.ffi.MutPtr<u64>, std.ffi.MutPtr<u8>, std.ffi.MutPtr<u8>) -> ()>>,
+) needs { GuestMemSys } fails { MemError } {
+    check_rc(GuestMemSys.sig_install(handler))?
+}
+
+pub fn sig_install_one(
+    sig: i32,
+    handler: Option<std.ffi.CFn<fn(i32, u64, u32, std.ffi.MutPtr<u64>, std.ffi.MutPtr<u8>, std.ffi.MutPtr<u8>) -> ()>>,
+) needs { GuestMemSys } fails { MemError } {
+    check_rc(GuestMemSys.sig_install_one(sig, handler))?
+}
+
+pub fn sig_restore_one(sig: i32) needs { GuestMemSys } fails { MemError } {
+    check_rc(GuestMemSys.sig_restore_one(sig))?
+}
+
+/// Async-signal-safe helper to restore the previous action for `sig`.
+pub fn sig_restore_async(sig: i32) needs { GuestMemSys } {
+    GuestMemSys.sig_restore_async(sig)
+}
+
+/// Async-signal-safe helper for guarded probe loads: returns `true` if `pc` was
+/// inside `probe_bounds()` and rewrote `x0 = 1, pc = lr`.
+pub fn sig_probe_fixup(ss_regs: std.ffi.MutPtr<u64>) -> bool needs { GuestMemSys } {
+    if ss_regs.is_null() { return false }
+    GuestMemSys.sig_probe_fixup(ss_regs) != 0
+}
+
+pub fn sig_raise(sig: i32) needs { GuestMemSys } fails { MemError } {
+    check_rc(GuestMemSys.sig_raise(sig))?
+}
