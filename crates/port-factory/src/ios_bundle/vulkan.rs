@@ -268,20 +268,13 @@ mod tests {
         ] {
             let lib = src.join(dir).join("libMoltenVK.dylib");
             fs::create_dir_all(lib.parent().unwrap())?;
-            checked(
-                Command::new("xcrun")
-                    .args([
-                        "-sdk",
-                        target.sdk_name(),
-                        "clang",
-                        "-target",
-                        &target.swift_triple("26.0"),
-                        "-dynamiclib",
-                        "-Wl,-headerpad_max_install_names",
-                    ])
-                    .arg(&c)
-                    .arg("-o")
-                    .arg(&lib),
+            crate::ios_bundle::tests::build_fixture_macho(
+                &c,
+                &lib,
+                target,
+                "26.0",
+                true,
+                &["-Wl,-headerpad_max_install_names"],
             )?;
             assert_eq!(slice(&src, target)?, lib);
             assert!(validate(&lib, target, "25.0", false).is_err());
@@ -304,19 +297,13 @@ mod tests {
             let host = app.join("host");
             let main = app.join("main.c");
             fs::write(&main, "int main(void){return 0;}")?;
-            checked(
-                Command::new("xcrun")
-                    .args([
-                        "-sdk",
-                        target.sdk_name(),
-                        "clang",
-                        "-target",
-                        &target.swift_triple("26.0"),
-                        "-Wl,-rpath,@executable_path/Frameworks",
-                    ])
-                    .arg(main)
-                    .arg("-o")
-                    .arg(&host),
+            crate::ios_bundle::tests::build_fixture_macho(
+                &main,
+                &host,
+                target,
+                "26.0",
+                false,
+                &["-Wl,-rpath,@executable_path/Frameworks"],
             )?;
             verify(&app, &host, target, "26.0")?;
             checked(Command::new("codesign").arg("--remove-signature").arg(&dst))?;

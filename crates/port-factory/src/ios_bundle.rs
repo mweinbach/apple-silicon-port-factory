@@ -1954,6 +1954,52 @@ args = "-lang=en -epicuserid=Default-Epic-User --secret=private-secret"
     }
 
     #[cfg(target_os = "macos")]
+    pub(super) fn build_fixture_macho(
+        src: &Path,
+        out: &Path,
+        target: IosTarget,
+        min: &str,
+        dylib: bool,
+        extra: &[&str],
+    ) -> Result<()> {
+        let sdk = target.sdk_name();
+        let has_sdk = Command::new("xcrun")
+            .args(["--sdk", sdk, "--show-sdk-path"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if has_sdk {
+            let mut cmd = Command::new("xcrun");
+            cmd.args(["--sdk", sdk, "clang", "-target", &target.swift_triple(min)]);
+            if dylib {
+                cmd.arg("-dynamiclib");
+            }
+            cmd.args(extra).arg(src).arg("-o").arg(out);
+            device::checked(&mut cmd)?;
+            return Ok(());
+        }
+        // Command Line Tools-only macOS hosts lack the iOS SDKs; emit a real arm64
+        // Mach-O and tag its LC_BUILD_VERSION for static Mach-O/codesign checks.
+        let mut cmd = Command::new("clang");
+        cmd.args(["-arch", "arm64"]);
+        if dylib {
+            cmd.arg("-dynamiclib");
+        }
+        cmd.args(extra).arg(src).arg("-o").arg(out);
+        device::checked(&mut cmd)?;
+        let platform = match target {
+            IosTarget::Device => "ios",
+            IosTarget::Simulator => "iossim",
+        };
+        device::checked(
+            Command::new("vtool")
+                .args(["-set-build-version", platform, min, min, "-replace", "-output"])
+                .arg(out)
+                .arg(out),
+        )?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn verify_loose_device_app_in_place() {
         use crate::win32_db::test_pe_fixture::build_synthetic_pe;
@@ -1962,21 +2008,8 @@ args = "-lang=en -epicuserid=Default-Epic-User --secret=private-secret"
         fs::create_dir_all(app.join("Game")).unwrap();
         let src = tmp.path().join("fixture.c");
         fs::write(&src, "int main(void) {return 0;}").unwrap();
-        device::checked(
-            Command::new("xcrun")
-                .args([
-                    "--sdk",
-                    "iphoneos",
-                    "clang",
-                    "-arch",
-                    "arm64",
-                    "-miphoneos-version-min=26.0",
-                ])
-                .arg(&src)
-                .arg("-o")
-                .arg(app.join("Fixture")),
-        )
-        .unwrap();
+        build_fixture_macho(&src, &app.join("Fixture"), IosTarget::Device, "26.0", false, &[])
+            .unwrap();
         let info = render_ios_info_plist(
             "Fixture",
             "Fixture",

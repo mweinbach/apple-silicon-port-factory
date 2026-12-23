@@ -1747,12 +1747,16 @@ fn in_conversion_fixture() -> bool {
     let lib = tmp.path().join("libmetalirconverter.dylib");
     assert!(Command::new("rustc")
         .arg("--crate-type=cdylib")
+        .arg("-C")
+        .arg("link-arg=-Wl,-headerpad_max_install_names")
         .arg(source)
         .arg("-o")
         .arg(&lib)
         .status()
         .unwrap()
         .success());
+    let dxilconv = tmp.path().join("libdxilconv.dylib");
+    fs::copy(&lib, &dxilconv).unwrap();
     let status = Command::new(std::env::current_exe().unwrap())
         .arg("--exact")
         .arg(std::thread::current().name().unwrap())
@@ -1760,7 +1764,8 @@ fn in_conversion_fixture() -> bool {
         .env("PORT_GAME_LAUNCHER", test_launcher())
         .env("CARGO_TARGET_DIR", tmp.path().join("alternate-target"))
         .env("PORT_SHADER_COMPILER", "msc")
-        .env("METAL_IRCONVERTER_DYLIB", lib)
+        .env("METAL_IRCONVERTER_DYLIB", &lib)
+        .env("AW2_DXILCONV", &dxilconv)
         .status()
         .unwrap();
     assert!(status.success());
