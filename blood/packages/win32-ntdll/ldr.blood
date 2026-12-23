@@ -390,6 +390,7 @@ pub fn notify_dll_event_with(
     let eff_ps = if ps == 0 { GUEST_PAGE_SIZE } else { ps }
     let .Some(map_len) = align_up64(total_need, eff_ps) else { return 0 }
     let .Some(buf_va) = guest_vm_alloc_rw(map_len) else { return 0 }
+    defer { let _ = guest_vm_free(buf_va, map_len) }
     let full_us_va = buf_va + off_full_us
     let base_us_va = buf_va + off_base_us
     let full_buf_va = buf_va + off_full_buf
@@ -407,9 +408,17 @@ pub fn notify_dll_event_with(
     let _ = write_unicode_string_hdr(full_us_va, full_len.to_u16(), full_max.to_u16(), full_buf_va)
     let _ = write_unicode_string_hdr(base_us_va, base_len.to_u16(), base_max.to_u16(), base_buf_va)
     if full_max > 0 {
+        if full_utf16.len() > 0xFFFE && full_max >= 2 {
+            full_utf16[full_len] = 0u8
+            full_utf16[full_len + 1] = 0u8
+        }
         let _ = guest_write_bytes(full_buf_va, full_utf16.view_of()[0..full_max])
     }
     if base_max > 0 {
+        if base_utf16.len() > 0xFFFE && base_max >= 2 {
+            base_utf16[base_len] = 0u8
+            base_utf16[base_len + 1] = 0u8
+        }
         let _ = guest_write_bytes(base_buf_va, base_utf16.view_of()[0..base_max])
     }
 
@@ -424,7 +433,6 @@ pub fn notify_dll_event_with(
         })
         dispatched += 1
     }
-    let _ = guest_vm_free(buf_va, map_len)
     dispatched
 }
 

@@ -957,20 +957,30 @@ test "v2 heap depth stencil view pool sampler render pass depth and compute blit
         rp.end()
         release(rp.handle())
 
-        // ComputeCommandEncoder blit / fill / copy / mipmap / optimize
+        // ComputeCommandEncoder blit / fill / copy / mipmap / optimize.
+        // Metal 4 performs no automatic intra-encoder hazard tracking, so insert
+        // explicit STAGE_BLIT -> STAGE_BLIT device barriers between dependent ops.
         let ce = cb.compute_encoder()?
         ce.fill_buffer(src_buf, 0, 64, 0x5Au8)?
         assert (try ce.fill_buffer(src_buf, 1, 4, 0x11u8)).is_err()
         assert (try ce.fill_buffer(src_buf, 0, 3, 0x11u8)).is_err()
+        encoder_barrier_after_encoder_stages(ce.handle(), STAGE_BLIT, STAGE_BLIT, VISIBILITY_DEVICE)
         ce.copy_buffer(src_buf, 0, dst_buf, 0, 64)?
         assert (try ce.copy_buffer(src_buf, 32, dst_buf, 0, 64)).is_err()
+        encoder_barrier_after_encoder_stages(ce.handle(), STAGE_BLIT, STAGE_BLIT, VISIBILITY_DEVICE)
         ce.copy_buffer_to_texture(src_buf, 0, 16, 64, 4, 4, 1, mip_tex, 0, 0, 0, 0, 0, BLIT_OPT_NONE)?
+        encoder_barrier_after_encoder_stages(ce.handle(), STAGE_BLIT, STAGE_BLIT, VISIBILITY_DEVICE)
         ce.generate_mipmaps(mip_tex)?
         assert (try ce.generate_mipmaps(color_tex)).is_err()
+        encoder_barrier_after_encoder_stages(ce.handle(), STAGE_BLIT, STAGE_BLIT, VISIBILITY_DEVICE)
         ce.copy_texture(mip_tex, 0, 0, 0, 0, 0, 4, 4, 1, copy_tex, 0, 0, 0, 0, 0)?
+        encoder_barrier_after_encoder_stages(ce.handle(), STAGE_BLIT, STAGE_BLIT, VISIBILITY_DEVICE)
         ce.copy_texture_whole(copy_tex, ptex)?
+        encoder_barrier_after_encoder_stages(ce.handle(), STAGE_BLIT, STAGE_BLIT, VISIBILITY_DEVICE)
         ce.copy_texture_slices(ptex, 0, 0, copy_tex, 0, 0, 1, 1)?
+        encoder_barrier_after_encoder_stages(ce.handle(), STAGE_BLIT, STAGE_BLIT, VISIBILITY_DEVICE)
         ce.copy_texture_to_buffer(copy_tex, 0, 0, 0, 0, 0, 4, 4, 1, dst_buf, 0, 16, 64, BLIT_OPT_NONE)?
+        encoder_barrier_after_encoder_stages(ce.handle(), STAGE_BLIT, STAGE_BLIT, VISIBILITY_DEVICE)
         ce.optimize_texture_gpu(copy_tex)?
         ce.end()
         release(ce.handle())
@@ -1017,6 +1027,106 @@ priv fn fork_metal4_worker(dev: Device) -> u64 needs { Metal4Ffi } {
             if rid != 0 { len } else { 0 }
         }
         .Err(_) => 0
+    }
+}
+
+test "compute blit rejects short buffer oob stride overflow and invalid depth stencil options" {
+    provide { Metal4Ffi } {
+        let pool = pool_push()
+        defer pool_pop(pool)
+
+        let dev = create_default_device()?
+        defer release(dev.handle())
+
+        let opts = RESOURCE_STORAGE_SHARED | RESOURCE_HAZARD_UNTRACKED
+        let short_buf = Buffer.new(dev, 60, opts, "short-60")?
+        defer release(short_buf.handle())
+        let exact_buf = Buffer.new(dev, 64, opts, "exact-64")?
+        defer release(exact_buf.handle())
+        let stencil_short = Buffer.new(dev, 12, opts, "stencil-12")?
+        defer release(stencil_short.handle())
+        let stencil_ok = Buffer.new(dev, 16, opts, "stencil-16")?
+        defer release(stencil_ok.handle())
+
+        let tex2d = Texture.new(dev, TextureDesc.shared_2d(PIXEL_FORMAT_RGBA8_UNORM, 4, 4, TEXTURE_USAGE_SHADER_READ | TEXTURE_USAGE_SHADER_WRITE), "t2d")?
+        defer release(tex2d.handle())
+        let td3 = TextureDesc {
+            texture_type: TEXTURE_TYPE_3D
+            pixel_format: PIXEL_FORMAT_RGBA8_UNORM
+            width: 2
+            height: 2
+            depth: 2
+            mipmap_level_count: 1
+            sample_count: 1
+            array_length: 1
+            storage_mode: STORAGE_MODE_SHARED
+            usage: TEXTURE_USAGE_SHADER_READ | TEXTURE_USAGE_SHADER_WRITE
+            hazard_tracking_mode: HAZARD_TRACKING_UNTRACKED
+            swizzle_rgba_packed: SWIZZLE_IDENTITY
+            has_swizzle: 0
+        }
+        let tex3d = Texture.new(dev, td3, "t3d")?
+        defer release(tex3d.handle())
+        let ds_desc = TextureDesc.shared_2d(PIXEL_FORMAT_DEPTH32_STENCIL8, 4, 4, TEXTURE_USAGE_RENDER_TARGET)
+        ds_desc.storage_mode = STORAGE_MODE_PRIVATE
+        let ds_tex = Texture.new(dev, ds_desc, "ds")?
+        defer release(ds_tex.handle())
+
+        let res = ResidencySet.new(dev, 8, "oob-res")?
+        defer release(res.handle())
+        res.add_batch([short_buf.handle(), exact_buf.handle(), stencil_short.handle(), stencil_ok.handle(), tex2d.handle(), tex3d.handle(), ds_tex.handle()])
+        res.commit()
+
+        let q = CommandQueue.new(dev)?
+        defer release(q.handle())
+        q.add_residency(res)
+        defer q.remove_residency(res)
+        let alloc = CommandAllocator.new(dev)?
+        defer release(alloc.handle())
+        let cb = CommandBuffer.new(dev)?
+        defer release(cb.handle())
+
+        cb.begin(alloc)
+        cb.use_residency(res)
+        let ce = cb.compute_encoder()?
+        // 4x4 RGBA8 requires 64 bytes (3*16 + 16).
+        assert (try ce.copy_buffer_to_texture(short_buf, 0, 16, 64, 4, 4, 1, tex2d, 0, 0, 0, 0, 0, BLIT_OPT_NONE)).is_err()
+        assert (try ce.copy_texture_to_buffer(tex2d, 0, 0, 0, 0, 0, 4, 4, 1, short_buf, 0, 16, 64, BLIT_OPT_NONE)).is_err()
+        // Offset pushes required range past end of exact 64-byte buffer.
+        assert (try ce.copy_buffer_to_texture(exact_buf, 4, 16, 64, 4, 4, 1, tex2d, 0, 0, 0, 0, 0, BLIT_OPT_NONE)).is_err()
+        assert (try ce.copy_texture_to_buffer(tex2d, 0, 0, 0, 0, 0, 4, 4, 1, exact_buf, 4, 16, 64, BLIT_OPT_NONE)).is_err()
+        // Offset / stride arithmetic overflow.
+        assert (try ce.copy_buffer_to_texture(exact_buf, std.u64.MAX - 8, 16, 64, 4, 4, 1, tex2d, 0, 0, 0, 0, 0, BLIT_OPT_NONE)).is_err()
+        assert (try ce.copy_texture_to_buffer(tex2d, 0, 0, 0, 0, 0, 4, 4, 1, exact_buf, 0, std.u64.MAX, 0, BLIT_OPT_NONE)).is_err()
+        // Undersized bytesPerRow / zero bytesPerRow with rows > 1.
+        assert (try ce.copy_buffer_to_texture(exact_buf, 0, 12, 0, 4, 4, 1, tex2d, 0, 0, 0, 0, 0, BLIT_OPT_NONE)).is_err()
+        assert (try ce.copy_buffer_to_texture(exact_buf, 0, 0, 0, 4, 4, 1, tex2d, 0, 0, 0, 0, 0, BLIT_OPT_NONE)).is_err()
+        // Padded row stride makes last row start at 3*20 = 60, needing 76 bytes (> 64).
+        assert (try ce.copy_buffer_to_texture(exact_buf, 0, 20, 0, 4, 4, 1, tex2d, 0, 0, 0, 0, 0, BLIT_OPT_NONE)).is_err()
+        // Invalid blit options on color format.
+        assert (try ce.copy_buffer_to_texture(exact_buf, 0, 16, 0, 4, 4, 1, tex2d, 0, 0, 0, 0, 0, BLIT_OPT_DEPTH_FROM_DEPTH_STENCIL)).is_err()
+        assert (try ce.copy_buffer_to_texture(exact_buf, 0, 16, 0, 4, 4, 1, tex2d, 0, 0, 0, 0, 0, BLIT_OPT_ROW_LINEAR_PVRTC)).is_err()
+        // 3D 2x2x2 RGBA8 requires bpr >= 8, bpi >= 16, total 32 bytes.
+        assert (try ce.copy_buffer_to_texture(exact_buf, 0, 8, 8, 2, 2, 2, tex3d, 0, 0, 0, 0, 0, BLIT_OPT_NONE)).is_err()
+        assert (try ce.copy_buffer_to_texture(exact_buf, 0, 8, std.u64.MAX, 2, 2, 2, tex3d, 0, 0, 0, 0, 0, BLIT_OPT_NONE)).is_err()
+        assert (try ce.copy_buffer_to_texture(exact_buf, 36, 8, 16, 2, 2, 2, tex3d, 0, 0, 0, 0, 0, BLIT_OPT_NONE)).is_err()
+        // Combined depth/stencil plane sizing: depth = 4 B/px (64 B), stencil = 1 B/px (16 B).
+        assert (try ce.copy_texture_to_buffer(ds_tex, 0, 0, 0, 0, 0, 4, 4, 1, exact_buf, 0, 32, 0, BLIT_OPT_NONE)).is_err()
+        assert (try ce.copy_texture_to_buffer(ds_tex, 0, 0, 0, 0, 0, 4, 4, 1, exact_buf, 0, 16, 0, BLIT_OPT_DEPTH_FROM_DEPTH_STENCIL | BLIT_OPT_STENCIL_FROM_DEPTH_STENCIL)).is_err()
+        assert (try ce.copy_texture_to_buffer(ds_tex, 0, 0, 0, 0, 0, 4, 4, 1, short_buf, 0, 16, 0, BLIT_OPT_DEPTH_FROM_DEPTH_STENCIL)).is_err()
+        assert (try ce.copy_texture_to_buffer(ds_tex, 0, 0, 0, 0, 0, 4, 4, 1, stencil_short, 0, 4, 0, BLIT_OPT_STENCIL_FROM_DEPTH_STENCIL)).is_err()
+        // Exact-fit valid copies succeed (serialized with intra-encoder blit barriers).
+        ce.copy_buffer_to_texture(exact_buf, 0, 16, 0, 4, 4, 1, tex2d, 0, 0, 0, 0, 0, BLIT_OPT_NONE)?
+        encoder_barrier_after_encoder_stages(ce.handle(), STAGE_BLIT, STAGE_BLIT, VISIBILITY_DEVICE)
+        ce.copy_buffer_to_texture(exact_buf, 32, 8, 16, 2, 2, 2, tex3d, 0, 0, 0, 0, 0, BLIT_OPT_NONE)?
+        encoder_barrier_after_encoder_stages(ce.handle(), STAGE_BLIT, STAGE_BLIT, VISIBILITY_DEVICE)
+        ce.copy_texture_to_buffer(ds_tex, 0, 0, 0, 0, 0, 4, 4, 1, exact_buf, 0, 16, 0, BLIT_OPT_DEPTH_FROM_DEPTH_STENCIL)?
+        encoder_barrier_after_encoder_stages(ce.handle(), STAGE_BLIT, STAGE_BLIT, VISIBILITY_DEVICE)
+        ce.copy_texture_to_buffer(ds_tex, 0, 0, 0, 0, 0, 4, 4, 1, stencil_ok, 0, 4, 0, BLIT_OPT_STENCIL_FROM_DEPTH_STENCIL)?
+        ce.end()
+        release(ce.handle())
+        cb.end()
+        q.commit_sync([cb])?
     }
 }
 

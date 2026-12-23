@@ -331,6 +331,14 @@ pub const SYSTEM_PERFORMANCE_INFORMATION_SIZE: u64 = 312
 pub const SYSTEM_TIME_OF_DAY_INFORMATION_SIZE: u64 = 48
 pub const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_SIZE: u64 = 32
 
+pub const PROCESS_TIMES_CLASS: u32 = 4
+pub const PROCESS_COMMAND_LINE_INFORMATION_CLASS: u32 = 60
+pub const THREAD_TIMES_CLASS: u32 = 1
+pub const THREAD_GROUP_INFORMATION_CLASS: u32 = 30
+
+pub const KERNEL_USER_TIMES_SIZE: u64 = 32
+pub const GROUP_AFFINITY_SIZE: u64 = 16
+
 pub const RTL_OSVERSIONINFOW_SIZE: u64 = 276
 pub const RTL_OSVERSIONINFOEXW_SIZE: u64 = 284
 
@@ -427,8 +435,8 @@ pub struct TimerObject {
     pub manual_reset: bool
     /// `true` when a deadline is armed and not yet fired/canceled.
     pub armed: bool
-    /// `true` when currently signaled (retained for manual-reset until `SetTimer`/`CancelTimer`,
-    /// cleared on the first successful wait for auto-reset).
+    /// `true` when currently signaled (retained for manual-reset until `SetTimer`,
+    /// cleared on the first successful wait for auto-reset; `NtCancelTimer` preserves it).
     pub signaled: bool
     /// Monotonic deadline in `cntvct` ticks (meaningful when `armed == true`).
     pub deadline_ticks: u64
@@ -469,6 +477,8 @@ pub struct NtdllConfig {
     pub physical_memory_bytes: u64
     /// Initial sync-state region slab size in bytes (default 64 KiB).
     pub initial_sync_bytes: u64
+    /// Process command line (UTF-8) reported by `NtQueryInformationProcess(ProcessCommandLineInformation)`.
+    pub command_line: str = ""
 }
 
 /// Default 16 GiB reported guest physical memory.
@@ -535,6 +545,7 @@ pub fn NtdllState.new(
         processor_count: procs
         physical_memory_bytes: phys
         initial_sync_bytes: sync_bytes
+        command_line: config.command_line.clone()
     }
     let vfs = try { win32_rt_base.Vfs.new(move config.vfs)? } catch { e => fail .Vfs(e) }
     let heaps = try { HeapTable.new()? } catch { e => fail .Heap(e) }

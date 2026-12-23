@@ -12,6 +12,7 @@
 namespace win32_ntdll
 
 priv const EH_SCRATCH_SLAB_BYTES: u64 = 16 * 1024
+priv const EH_MAX_UNWIND_DEPTH: u64 = 32
 
 @derive(Copy, Eq, Hash)
 priv struct StaticRfKey {
@@ -30,6 +31,7 @@ pub struct EhScratch {
     priv cursor: u64
     priv static_cache: Map<StaticRfKey, u64>
     priv unwind_buf: u64
+    priv unwind_depth: u64
 }
 
 pub fn EhScratch.new() -> EhScratch {
@@ -38,6 +40,7 @@ pub fn EhScratch.new() -> EhScratch {
         cursor: 0
         static_cache: Map.new()
         unwind_buf: 0
+        unwind_depth: 0
     }
 }
 
@@ -89,14 +92,31 @@ priv fn EhScratch.materialize_rf(
     va
 }
 
-priv fn EhScratch.ensure_unwind_buf(mut s: EhScratch) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    if s.unwind_buf != 0 {
-        return .Some(s.unwind_buf)
+priv fn unwind_slot_stride() -> u64 {
+    let raw = win32_abi_core.EXCEPTION_RECORD_SIZE + win32_abi_core.DISPATCHER_CONTEXT_SIZE
+    align_up64(raw, 16) ?? 256
+}
+
+priv fn eh_push_unwind_buf(mut s: EhScratch) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    if s.unwind_depth >= EH_MAX_UNWIND_DEPTH {
+        return .Err(win32_abi_core.STATUS_STACK_OVERFLOW)
     }
-    let need = win32_abi_core.EXCEPTION_RECORD_SIZE + win32_abi_core.DISPATCHER_CONTEXT_SIZE
-    let .Some(va) = s.alloc_bytes(need, 16) else { return .None }
-    s.unwind_buf = va
-    .Some(va)
+    let stride = unwind_slot_stride()
+    if s.unwind_buf == 0 {
+        let .Some(va) = s.alloc_bytes(stride * EH_MAX_UNWIND_DEPTH, 16) else {
+            return .Err(STATUS_NO_MEMORY)
+        }
+        s.unwind_buf = va
+    }
+    let va = s.unwind_buf + s.unwind_depth * stride
+    s.unwind_depth += 1
+    .Ok(va)
+}
+
+priv fn eh_pop_unwind_buf(mut s: EhScratch) {
+    if s.unwind_depth > 0 {
+        s.unwind_depth -= 1
+    }
 }
 
 /// Unmap all scratch slabs. Safe to call more than once.
@@ -108,6 +128,7 @@ pub fn EhScratch.destroy(mut s: EhScratch) needs { port_guest_mem.GuestMemSys } 
     s.static_cache.clear()
     s.cursor = 0
     s.unwind_buf = 0
+    s.unwind_depth = 0
 }
 
 /// `RtlCaptureContext(ContextRecord)`.
@@ -235,9 +256,11 @@ pub fn rtl_unwind_ex(
     let .Ok(ctx) = try x86_eh.read_context_raw(orig_ctx_va) else {
         return .Return(status_to_u32(STATUS_ACCESS_VIOLATION))
     }
-    let .Some(scratch_va) = state.eh_scratch.ensure_unwind_buf() else {
-        return .Return(status_to_u32(STATUS_NO_MEMORY))
+    let scratch_va = match eh_push_unwind_buf(mut state.eh_scratch) {
+        .Ok(va) => va
+        .Err(st) => return .Return(status_to_u32(st))
     }
+    defer eh_pop_unwind_buf(mut state.eh_scratch)
     let exc_scratch_va = scratch_va
     let disp_scratch_va = scratch_va + win32_abi_core.EXCEPTION_RECORD_SIZE
     let exc_va = if exc_rec_va_in != 0 { exc_rec_va_in } else { exc_scratch_va }

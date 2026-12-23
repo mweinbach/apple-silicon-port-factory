@@ -4529,6 +4529,75 @@ int32_t aspf_mtl4_compute_enc_fill_buf(
     return -1;
 }
 
+static BOOL aspf_validate_tex_buf_copy(
+    id<MTLTexture> tex, uint32_t slice, uint32_t level,
+    uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d,
+    uint64_t buf_len, uint64_t buf_off, uint64_t bpr, uint64_t bpi, uint32_t blit_options
+) {
+    if (tex == nil || w == 0u || h == 0u || d == 0u || blit_options > 7u || (blit_options & 3u) == 3u) {
+        return NO;
+    }
+    // PVRTC formats are absent from aspf_pixel_format_geom; reject row-linear PVRTC fail-closed.
+    if ((blit_options & 4u) != 0u) {
+        return NO;
+    }
+    if (tex.storageMode == MTLStorageModeMemoryless || tex.sampleCount > 1u) {
+        return NO;
+    }
+    if (!aspf_tex_region_in_bounds(tex, slice, level, x, y, z, w, h, d)) {
+        return NO;
+    }
+    uint32_t bw = 1u, bh = 1u, bpb = 0u;
+    if (!aspf_pixel_format_geom(tex.pixelFormat, &bw, &bh, &bpb)) {
+        return NO;
+    }
+    uint32_t fmt = (uint32_t)tex.pixelFormat;
+    uint32_t ds_opt = blit_options & 3u;
+    if (fmt == 255u || fmt == 260u) {
+        // Combined depth/stencil transfers require selecting exactly one plane (D=4 B, S=1 B).
+        if (ds_opt == 1u) {
+            bpb = 4u;
+        } else if (ds_opt == 2u) {
+            bpb = 1u;
+        } else {
+            return NO;
+        }
+    } else if (ds_opt != 0u) {
+        return NO;
+    }
+    if ((x % bw) != 0u || (y % bh) != 0u) {
+        return NO;
+    }
+    uint64_t cols = ((uint64_t)w + (uint64_t)(bw - 1u)) / (uint64_t)bw;
+    uint64_t rows = ((uint64_t)h + (uint64_t)(bh - 1u)) / (uint64_t)bh;
+    uint64_t row_bytes = 0u;
+    if (__builtin_mul_overflow(cols, (uint64_t)bpb, &row_bytes)) {
+        return NO;
+    }
+    if ((bpr != 0u && bpr < row_bytes) || ((rows > 1u || d > 1u) && bpr < row_bytes)) {
+        return NO;
+    }
+    if (d > 1u) {
+        uint64_t min_bpi = 0u;
+        if (__builtin_mul_overflow(rows, bpr, &min_bpi) || bpi < min_bpi) {
+            return NO;
+        }
+    }
+    uint64_t t_depth = 0u;
+    uint64_t t_rows = 0u;
+    uint64_t required = 0u;
+    uint64_t end = 0u;
+    if (__builtin_mul_overflow((uint64_t)(d - 1u), bpi, &t_depth) ||
+        __builtin_mul_overflow(rows - 1u, bpr, &t_rows) ||
+        __builtin_add_overflow(t_depth, t_rows, &required) ||
+        __builtin_add_overflow(required, row_bytes, &required) ||
+        __builtin_add_overflow(buf_off, required, &end) ||
+        end > buf_len) {
+        return NO;
+    }
+    return YES;
+}
+
 int32_t aspf_mtl4_compute_enc_copy_buf_to_tex(
     aspf_mtl_t enc_h, aspf_mtl_t src_h, uint64_t src_off, uint64_t src_bpr, uint64_t src_bpi,
     uint32_t w, uint32_t h, uint32_t d,
@@ -4539,11 +4608,12 @@ int32_t aspf_mtl4_compute_enc_copy_buf_to_tex(
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         id<MTLBuffer> src = (id<MTLBuffer>)aspf_unwrap(src_h);
         id<MTLTexture> dst = (id<MTLTexture>)aspf_unwrap(dst_h);
-        if (enc == nil || src == nil || dst == nil || w == 0 || h == 0 || d == 0 || blit_options > 7u) {
+        if (enc == nil || src == nil || dst == nil) {
             return -1;
         }
-        if (src_off > (uint64_t)[src length] ||
-            !aspf_tex_region_in_bounds(dst, dst_slice, dst_level, dst_x, dst_y, dst_z, w, h, d)) {
+        if (!aspf_validate_tex_buf_copy(
+                dst, dst_slice, dst_level, dst_x, dst_y, dst_z, w, h, d,
+                (uint64_t)[src length], src_off, src_bpr, src_bpi, blit_options)) {
             return -1;
         }
         MTLSize sz = MTLSizeMake((NSUInteger)w, (NSUInteger)h, (NSUInteger)d);
@@ -4590,11 +4660,12 @@ int32_t aspf_mtl4_compute_enc_copy_tex_to_buf(
         id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)aspf_unwrap(enc_h);
         id<MTLTexture> src = (id<MTLTexture>)aspf_unwrap(src_h);
         id<MTLBuffer> dst = (id<MTLBuffer>)aspf_unwrap(dst_h);
-        if (enc == nil || src == nil || dst == nil || w == 0 || h == 0 || d == 0 || blit_options > 7u) {
+        if (enc == nil || src == nil || dst == nil) {
             return -1;
         }
-        if (dst_off > (uint64_t)[dst length] ||
-            !aspf_tex_region_in_bounds(src, src_slice, src_level, src_x, src_y, src_z, w, h, d)) {
+        if (!aspf_validate_tex_buf_copy(
+                src, src_slice, src_level, src_x, src_y, src_z, w, h, d,
+                (uint64_t)[dst length], dst_off, dst_bpr, dst_bpi, blit_options)) {
             return -1;
         }
         MTLOrigin org = MTLOriginMake((NSUInteger)src_x, (NSUInteger)src_y, (NSUInteger)src_z);

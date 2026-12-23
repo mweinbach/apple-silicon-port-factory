@@ -169,6 +169,112 @@ pub fn nt_query_system_information(
     }
 }
 
+priv fn write_kernel_user_times(
+    state: NtdllState,
+    info_va: u64,
+    len64: u64,
+    ret_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    guest_write_opt_u32(ret_len_va, KERNEL_USER_TIMES_SIZE.to_u32())
+    if len64 < KERNEL_USER_TIMES_SIZE {
+        return STATUS_INFO_LENGTH_MISMATCH
+    }
+    if info_va == 0 { return STATUS_ACCESS_VIOLATION }
+    let now_ft = current_system_filetime()
+    let up = uptime_100ns(state.boot_cntvct)
+    let create_ft = if up >= now_ft { 0u64 } else { now_ft - up }
+    let buf: [u8; 32] = [0u8; 32]
+    std.bytes.store_u64_le_slice(mut buf, 0, create_ft)
+    if !guest_write_bytes(info_va, buf) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+/// `NtQueryInformationProcess(ProcessHandle, ProcessInformationClass, ProcessInformation, ProcessInformationLength, ReturnLength)`.
+/// Supports `ProcessTimes` (`4`) and `ProcessCommandLineInformation` (`60`) on
+/// `CURRENT_PROCESS_HANDLE`.
+pub fn nt_query_information_process(
+    state: NtdllState,
+    process_handle: u64,
+    info_class: u32,
+    info_va: u64,
+    length: u32,
+    ret_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    if process_handle != CURRENT_PROCESS_HANDLE {
+        return STATUS_INVALID_HANDLE
+    }
+    let len64 = length.to_u64()
+    match info_class {
+        PROCESS_TIMES_CLASS => write_kernel_user_times(state, info_va, len64, ret_len_va)
+        PROCESS_COMMAND_LINE_INFORMATION_CLASS => {
+            let raw_utf16 = win32_rt_base.utf8_to_utf16le_z(state.config.command_line)
+            let max_bytes = std.num.min(raw_utf16.len(), 0xFFFE)
+            let str_bytes = if max_bytes >= 2 { max_bytes - 2 } else { 0 }
+            let needed = win32_abi_core.UNICODE_STRING_SIZE + max_bytes
+            guest_write_opt_u32(ret_len_va, needed.to_u32())
+            if len64 < needed {
+                return STATUS_INFO_LENGTH_MISMATCH
+            }
+            if info_va == 0 { return STATUS_ACCESS_VIOLATION }
+            let .Some(payload_va) = checked_add64(info_va, win32_abi_core.UNICODE_STRING_SIZE) else {
+                return STATUS_ACCESS_VIOLATION
+            }
+            if checked_add64(payload_va, max_bytes).is_none() {
+                return STATUS_ACCESS_VIOLATION
+            }
+            if raw_utf16.len() > 0xFFFE && max_bytes >= 2 {
+                raw_utf16[str_bytes] = 0u8
+                raw_utf16[str_bytes + 1] = 0u8
+            }
+            if !write_unicode_string_hdr(info_va, str_bytes.to_u16(), max_bytes.to_u16(), payload_va) {
+                return STATUS_ACCESS_VIOLATION
+            }
+            if max_bytes > 0 && !guest_write_bytes(payload_va, raw_utf16.view_of()[0..max_bytes]) {
+                return STATUS_ACCESS_VIOLATION
+            }
+            STATUS_SUCCESS
+        }
+        _ => STATUS_INVALID_INFO_CLASS
+    }
+}
+
+/// `NtQueryInformationThread(ThreadHandle, ThreadInformationClass, ThreadInformation, ThreadInformationLength, ReturnLength)`.
+/// Supports `ThreadTimes` (`1`) and `ThreadGroupInformation` (`30`) on
+/// `CURRENT_THREAD_HANDLE`.
+pub fn nt_query_information_thread(
+    state: NtdllState,
+    thread_handle: u64,
+    info_class: u32,
+    info_va: u64,
+    length: u32,
+    ret_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    if thread_handle != CURRENT_THREAD_HANDLE {
+        return STATUS_INVALID_HANDLE
+    }
+    let len64 = length.to_u64()
+    match info_class {
+        THREAD_TIMES_CLASS => write_kernel_user_times(state, info_va, len64, ret_len_va)
+        THREAD_GROUP_INFORMATION_CLASS => {
+            guest_write_opt_u32(ret_len_va, GROUP_AFFINITY_SIZE.to_u32())
+            if len64 < GROUP_AFFINITY_SIZE {
+                return STATUS_INFO_LENGTH_MISMATCH
+            }
+            if info_va == 0 { return STATUS_ACCESS_VIOLATION }
+            let buf: [u8; 16] = [0u8; 16]
+            std.bytes.store_u64_le_slice(mut buf, 0, active_processor_mask(state.config.processor_count))
+            // Group (u16 at 8) and Reserved ([u16; 3] at 10..16) are 0.
+            if !guest_write_bytes(info_va, buf) {
+                return STATUS_ACCESS_VIOLATION
+            }
+            STATUS_SUCCESS
+        }
+        _ => STATUS_INVALID_INFO_CLASS
+    }
+}
+
 /// `NtQueryPerformanceCounter(PerformanceCounter, PerformanceFrequency)`.
 pub fn nt_query_performance_counter(
     counter_va: u64,

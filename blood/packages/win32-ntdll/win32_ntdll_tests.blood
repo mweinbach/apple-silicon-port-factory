@@ -634,7 +634,7 @@ test "register exports and dispatch round trip with host call stack args" {
         let stride: u64 = 16
         let n = register_exports_table(mut reg, base_thunk, stride)
         assert n == NTDLL_EXPORT_COUNT.to_u64()
-        assert n == 82
+        assert n == 84
 
         // Every export resolves to its exact thunk VA and round-trips through `export_id_by_name`.
         for i in 0u64..n {
@@ -891,6 +891,398 @@ test "extended coverage open file rootdir strings teb eh unwind and ldr" {
             assert ldr_get_procedure_address(0x7001_0000, 0, 3, out_va) == STATUS_SUCCESS
             assert (guest_read_u64(out_va) ?? 0) == 0x7001_5678
             assert ldr_unload_dll(0x7001_0000) == STATUS_SUCCESS
+        }
+    }
+}
+
+priv layer RecordUnwindDispatch(log_va: u64): x86_eh.GuestDispatch needs { port_guest_mem.GuestMemSys } {
+    fn call_guest4(_target_va: u64, rcx: u64, _rdx: u64, _r8: u64, r9: u64) -> u64 fails { x86_eh.EhError } {
+        let count = port_guest_mem.GuestMemSys.rd_u64(log_va)
+        port_guest_mem.GuestMemSys.wr_u64(log_va, count + 1)
+        port_guest_mem.GuestMemSys.wr_u64(log_va + 8, rcx)
+        port_guest_mem.GuestMemSys.wr_u64(log_va + 16, r9)
+        // Overwrite the inner call's DISPATCHER_CONTEXT scratch to verify outer isolation.
+        if r9 != 0 {
+            let _ = try port_guest_mem.fill(r9, 0xCCu8, win32_abi_core.DISPATCHER_CONTEXT_SIZE)
+        }
+        1u64
+    }
+
+    fn is_executable_guest(_addr: u64) -> bool {
+        true
+    }
+}
+
+test "sync timeout overflow cancel preserves signal rollback cas and waitall alias dedup" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Fixed(1_000_000, .Some(win32_abi_core.EPOCH_DIFF_100NS)),
+    } {
+        let tls = save_tls()
+        let state = try { NtdllState.with_drive_c("/tmp")? } catch { _ => { assert false; return } }
+        let scratch = alloc_scratch_page(4096)
+        assert scratch != 0
+        defer {
+            free_scratch_page(scratch, 4096)
+            state.destroy()
+            restore_tls(tls)
+        }
+
+        let to_va = scratch + 0
+        let zero_va = scratch + 8
+        let h0_va = scratch + 16
+        let h1_va = scratch + 24
+        let prev_va = scratch + 32
+        let arr_va = scratch + 64
+        let _ = guest_write_u64(zero_va, 0)
+
+        // Huge negative relative timeouts & huge positive absolute timeout decode to `.Infinite`.
+        let _ = guest_write_u64(to_va, std.i64.MIN.cast_unsigned())
+        assert parse_nt_timeout(to_va) == .Ok(.Infinite)
+        let _ = guest_write_u64(to_va, (-(1i64 << 62)).cast_unsigned())
+        assert parse_nt_timeout(to_va) == .Ok(.Infinite)
+        let _ = guest_write_u64(to_va, (-(1i64 << 62) - 1i64).cast_unsigned())
+        assert parse_nt_timeout(to_va) == .Ok(.Infinite)
+        let _ = guest_write_u64(to_va, std.i64.MAX.cast_unsigned())
+        assert parse_nt_timeout(to_va) == .Ok(.Infinite)
+        let _ = guest_write_u64(to_va, (-10_000i64).cast_unsigned())
+        assert parse_nt_timeout(to_va) is .Ok(.At { .. })
+
+        // NtSetTimer with i64.MIN and -(1<<62) does NOT fire immediately.
+        assert nt_create_timer(mut state, h0_va, SYNCHRONIZE, 0, TIMER_TYPE_NOTIFICATION) == STATUS_SUCCESS
+        let tmr = guest_read_u64(h0_va) ?? 0
+        let _ = guest_write_u64(to_va, std.i64.MIN.cast_unsigned())
+        assert nt_set_timer(mut state, tmr, to_va, 0, 0, 0, 0, prev_va) == STATUS_SUCCESS
+        assert nt_wait_for_single_object(mut state, tmr, 0, zero_va) == STATUS_TIMEOUT
+        let _ = guest_write_u64(to_va, (-(1i64 << 62)).cast_unsigned())
+        assert nt_set_timer(mut state, tmr, to_va, 0, 0, 0, 0, prev_va) == STATUS_SUCCESS
+        assert nt_wait_for_single_object(mut state, tmr, 0, zero_va) == STATUS_TIMEOUT
+        assert nt_cancel_timer(mut state, tmr, prev_va) == STATUS_SUCCESS
+        assert (guest_read_u8(prev_va) ?? 99u8) == 0u8
+
+        // NtCancelTimer preserves signaled state on both notification and synchronization timers.
+        assert nt_set_timer(mut state, tmr, zero_va, 0, 0, 0, 50, prev_va) == STATUS_SUCCESS
+        assert nt_cancel_timer(mut state, tmr, prev_va) == STATUS_SUCCESS
+        assert (guest_read_u8(prev_va) ?? 0u8) == 1u8
+        assert nt_wait_for_single_object(mut state, tmr, 0, zero_va) == STATUS_WAIT_0
+        assert nt_wait_for_single_object(mut state, tmr, 0, zero_va) == STATUS_WAIT_0
+
+        assert nt_create_timer(mut state, h1_va, SYNCHRONIZE, 0, TIMER_TYPE_SYNCHRONIZATION) == STATUS_SUCCESS
+        let tmr_sync = guest_read_u64(h1_va) ?? 0
+        assert nt_set_timer(mut state, tmr_sync, zero_va, 0, 0, 0, 0, prev_va) == STATUS_SUCCESS
+        assert nt_cancel_timer(mut state, tmr_sync, prev_va) == STATUS_SUCCESS
+        assert (guest_read_u8(prev_va) ?? 0u8) == 1u8
+        assert nt_wait_for_single_object(mut state, tmr_sync, 0, zero_va) == STATUS_WAIT_0
+        assert nt_wait_for_single_object(mut state, tmr_sync, 0, zero_va) == STATUS_TIMEOUT
+
+        // Abandoned mutant rollback restores abandoned state when uncontended and never
+        // clobbers a concurrent owner when another thread holds the mutant.
+        assert nt_create_mutant(mut state, h0_va, SYNCHRONIZE, 0, 0) == STATUS_SUCCESS
+        let mh = guest_read_u64(h0_va) ?? 0
+        let mtx_opt: Option<win32_rt_base.Mutex> = match state.handles.get(mh) {
+            .Some(.Mutant(m)) => .Some(m)
+            _ => .None
+        }
+        let .Some(mtx) = mtx_opt else { assert false; return }
+        assert mtx.try_acquire_as(0x101) == .Object0(0)
+        assert mtx.mark_abandoned(0x101)?
+        assert mtx.try_acquire_as(0x202) == .Abandoned(0)
+        rollback_acquired(mut state, [.Mutant { mtx, abandoned: true }], 0x202)
+        assert mtx.is_abandoned()?
+        assert mtx.try_acquire_as(0x303) == .Abandoned(0)
+        rollback_acquired(mut state, [.Mutant { mtx, abandoned: true }], 0x202)
+        assert (mtx.owner_tid()?) == 0x303
+        assert !(mtx.is_abandoned()?)
+        mtx.release_as(0x303)?
+
+        // WaitAll rejects duplicated aliases to the same underlying event or timer.
+        assert nt_create_event(mut state, h0_va, SYNCHRONIZE, 0, EVENT_TYPE_SYNCHRONIZATION, 1) == STATUS_SUCCESS
+        let ev = guest_read_u64(h0_va) ?? 0
+        assert nt_duplicate_object(mut state, CURRENT_PROCESS_HANDLE, ev, CURRENT_PROCESS_HANDLE, h1_va, 0, 0, DUPLICATE_SAME_ACCESS) == STATUS_SUCCESS
+        let ev_dup = guest_read_u64(h1_va) ?? 0
+        assert ev != ev_dup
+        let _ = guest_write_u64(arr_va, ev)
+        let _ = guest_write_u64(arr_va + 8, ev_dup)
+        assert nt_wait_for_multiple_objects(mut state, 2, arr_va, WAIT_ALL, 0, zero_va) == STATUS_INVALID_PARAMETER
+        // WaitAny still accepts duplicated aliases and succeeds immediately.
+        assert nt_wait_for_multiple_objects(mut state, 2, arr_va, WAIT_ANY, 0, zero_va) == STATUS_WAIT_0
+
+        assert nt_duplicate_object(mut state, CURRENT_PROCESS_HANDLE, tmr, CURRENT_PROCESS_HANDLE, h1_va, 0, 0, DUPLICATE_SAME_ACCESS) == STATUS_SUCCESS
+        let tmr_dup = guest_read_u64(h1_va) ?? 0
+        let _ = guest_write_u64(arr_va, tmr)
+        let _ = guest_write_u64(arr_va + 8, tmr_dup)
+        assert nt_wait_for_multiple_objects(mut state, 2, arr_va, WAIT_ALL, 0, zero_va) == STATUS_INVALID_PARAMETER
+
+        // Two distinct timers (both with refcount == 2) are NOT treated as aliases.
+        assert nt_create_timer(mut state, h0_va, SYNCHRONIZE, 0, TIMER_TYPE_NOTIFICATION) == STATUS_SUCCESS
+        let tmr2 = guest_read_u64(h0_va) ?? 0
+        assert nt_set_timer(mut state, tmr2, zero_va, 0, 0, 0, 0, 0) == STATUS_SUCCESS
+        assert nt_duplicate_object(mut state, CURRENT_PROCESS_HANDLE, tmr2, CURRENT_PROCESS_HANDLE, h1_va, 0, 0, DUPLICATE_SAME_ACCESS) == STATUS_SUCCESS
+        let tmr2_dup = guest_read_u64(h1_va) ?? 0
+        assert tmr2 != tmr2_dup
+        let _ = guest_write_u64(arr_va, tmr)
+        let _ = guest_write_u64(arr_va + 8, tmr2)
+        assert nt_wait_for_multiple_objects(mut state, 2, arr_va, WAIT_ALL, 0, zero_va) == STATUS_SUCCESS
+    }
+}
+
+test "eh nested unwind scratch isolation ldr truncation nul and dispatch overflow checks" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        x86_eh.GuestDispatch.Unavailable,
+    } {
+        let tls = save_tls()
+        let state = try { NtdllState.with_drive_c("/tmp")? } catch { _ => { assert false; return } }
+        let scratch = alloc_scratch_page(16384)
+        assert scratch != 0
+        defer {
+            free_scratch_page(scratch, 16384)
+            state.destroy()
+            restore_tls(tls)
+        }
+
+        // Direct push/pop slot isolation, nesting cap, and reuse.
+        let stride = unwind_slot_stride()
+        eh_pop_unwind_buf(mut state.eh_scratch)
+        let s0 = match eh_push_unwind_buf(mut state.eh_scratch) {
+            .Ok(va) => va
+            .Err(_) => { assert false; return }
+        }
+        let s1 = match eh_push_unwind_buf(mut state.eh_scratch) {
+            .Ok(va) => va
+            .Err(_) => { assert false; return }
+        }
+        assert s1 == s0 + stride
+        for _ in 2u64..EH_MAX_UNWIND_DEPTH {
+            assert eh_push_unwind_buf(mut state.eh_scratch).is_ok()
+        }
+        assert eh_push_unwind_buf(mut state.eh_scratch) == .Err(win32_abi_core.STATUS_STACK_OVERFLOW)
+        for _ in 0u64..EH_MAX_UNWIND_DEPTH {
+            eh_pop_unwind_buf(mut state.eh_scratch)
+        }
+
+        // Active outer unwind slot survives an inner `rtl_unwind_ex` whose handler overwrites its DC.
+        let outer_va = match eh_push_unwind_buf(mut state.eh_scratch) {
+            .Ok(va) => va
+            .Err(_) => { assert false; return }
+        }
+        assert outer_va == s0
+        let _ = try port_guest_mem.fill(outer_va, 0x5Au8, stride)
+
+        let img = scratch + 4096
+        let rf_va = img + 0x100
+        let uw_va = img + 0x200
+        let ctx_va = scratch + 8192
+        let stk_va = scratch + 10240
+        let log_va = scratch + 64
+        let _ = guest_write_u64(log_va, 0)
+        let _ = guest_write_u64(log_va + 8, 0)
+        let _ = guest_write_u64(log_va + 16, 0)
+        let _ = guest_write_u8(img + 0x020, 0x90u8)
+        let _ = guest_write_u32(rf_va + 0, 0x010)
+        let _ = guest_write_u32(rf_va + 4, 0x050)
+        let _ = guest_write_u32(rf_va + 8, 0x200)
+        // UNWIND_INFO v1, flags = UNW_FLAG_UHANDLER (2) -> 0x11, prolog = 4, count = 1, handler RVA = 0x300.
+        let _ = guest_write_u8(uw_va + 0, 0x11u8)
+        let _ = guest_write_u8(uw_va + 1, 0x04u8)
+        let _ = guest_write_u8(uw_va + 2, 0x01u8)
+        let _ = guest_write_u8(uw_va + 3, 0x00u8)
+        let _ = guest_write_u8(uw_va + 4, 0x04u8)
+        let _ = guest_write_u8(uw_va + 5, 0x42u8)
+        port_guest_mem.GuestMemSys.wr_u16(uw_va + 6, 0u16)
+        let _ = guest_write_u32(uw_va + 8, 0x300u32)
+        assert rtl_add_function_table(mut state, rf_va, 1, img) == 1
+        let _ = guest_write_u64(stk_va + 40, 0x0000_0001_4000_0000)
+        let _ = guest_write_u32(ctx_va + win32_abi_core.CTX_OFF_CONTEXT_FLAGS, win32_abi_core.CONTEXT_FULL)
+        let _ = guest_write_u64(ctx_va + win32_abi_core.CTX_OFF_RSP, stk_va)
+        let _ = guest_write_u64(ctx_va + win32_abi_core.CTX_OFF_RIP, img + 0x020)
+
+        provide { RecordUnwindDispatch(log_va) } {
+            let out = rtl_unwind_ex(mut state, stk_va, 0x0000_0001_4000_7777, 0, 0x42, ctx_va, 0)
+            assert out is .Unwind(_)
+        }
+        assert (guest_read_u64(log_va) ?? 0) == 1
+        let inner_exc_va = guest_read_u64(log_va + 8) ?? 0
+        let inner_dc_va = guest_read_u64(log_va + 16) ?? 0
+        assert inner_exc_va == s1
+        assert inner_dc_va == s1 + win32_abi_core.EXCEPTION_RECORD_SIZE
+        for i in 0u64..stride {
+            assert (guest_read_u8(outer_va + i) ?? 0u8) == 0x5Au8
+        }
+        // Depth returned to 1 after inner unwind (including on early access-violation exit).
+        assert rtl_unwind_ex(mut state, stk_va, 0, std.u64.MAX, 0, ctx_va, 0)
+            == .Return(status_to_u32(STATUS_ACCESS_VIOLATION))
+        for _ in 1u64..EH_MAX_UNWIND_DEPTH {
+            assert eh_push_unwind_buf(mut state.eh_scratch).is_ok()
+        }
+        assert rtl_unwind_ex(mut state, stk_va, 0, 0, 0, ctx_va, 0)
+            == .Return(status_to_u32(win32_abi_core.STATUS_STACK_OVERFLOW))
+        for _ in 0u64..EH_MAX_UNWIND_DEPTH {
+            eh_pop_unwind_buf(mut state.eh_scratch)
+        }
+        assert eh_push_unwind_buf(mut state.eh_scratch) == .Ok(s0)
+        eh_pop_unwind_buf(mut state.eh_scratch)
+
+        // LDR notification truncation at 0xFFFE writes trailing 0x0000 NUL for both strings.
+        let cookie_va = scratch + 128
+        assert ldr_register_dll_notification(mut state, 0, 0x4000, 0, cookie_va) == STATUS_SUCCESS
+        let long_full_bytes: Vec<u8> = Vec.with_capacity(40_000)
+        let long_base_bytes: Vec<u8> = Vec.with_capacity(40_000)
+        for _ in 0u64..40_000u64 {
+            long_full_bytes.push(0x41u8)
+            long_base_bytes.push(0x42u8)
+        }
+        let long_full = std.text.from_utf8(long_full_bytes)?
+        let long_base = std.text.from_utf8(long_base_bytes)?
+        let saw_trunc = false
+        let _ = notify_dll_loaded_with(state, long_full, long_base, 0x7000_0000, 0x1000) { call =>
+            let full_us_va = port_guest_mem.GuestMemSys.rd_u64(call.data_va + 8)
+            let base_us_va = port_guest_mem.GuestMemSys.rd_u64(call.data_va + 16)
+            assert port_guest_mem.GuestMemSys.rd_u16(full_us_va) == 0xFFFCu16
+            assert port_guest_mem.GuestMemSys.rd_u16(full_us_va + 2) == 0xFFFEu16
+            let full_buf = port_guest_mem.GuestMemSys.rd_u64(full_us_va + 8)
+            assert port_guest_mem.GuestMemSys.rd_u16(full_buf + 0xFFFA) == 0x0041u16
+            assert port_guest_mem.GuestMemSys.rd_u16(full_buf + 0xFFFC) == 0x0000u16
+            assert port_guest_mem.GuestMemSys.rd_u16(base_us_va) == 0xFFFCu16
+            assert port_guest_mem.GuestMemSys.rd_u16(base_us_va + 2) == 0xFFFEu16
+            let base_buf = port_guest_mem.GuestMemSys.rd_u64(base_us_va + 8)
+            assert port_guest_mem.GuestMemSys.rd_u16(base_buf + 0xFFFA) == 0x0042u16
+            assert port_guest_mem.GuestMemSys.rd_u16(base_buf + 0xFFFC) == 0x0000u16
+            saw_trunc = true
+        }
+        assert saw_trunc
+
+        // Win64Args overflow safety and register_exports_table atomic overflow rejection.
+        assert Win64Args.from_host_call(0, 0, 0, 0, std.u64.MAX - 0xF).stack_args_va == 0
+        assert Win64Args.from_callee_entry(0, 0, 0, 0, std.u64.MAX - 0x10).stack_args_va == 0
+        let bad_reg = win32_abi_core.DllRegistry.new()
+        assert register_exports_table(mut bad_reg, std.u64.MAX - 16, 16) == 0
+        assert (try bad_reg.resolve_name("ntdll.dll", "NtClose")).is_err()
+        assert register_exports_table(mut bad_reg, 0x1000, std.u64.MAX) == 0
+        assert (try bad_reg.resolve_name("ntdll.dll", "NtClose")).is_err()
+    }
+}
+
+test "query information process thread and logical processor classes" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Fixed(5_000_000, .Some(win32_abi_core.EPOCH_DIFF_100NS + 999_000)),
+        LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+    } {
+        let tls = save_tls()
+        let cfg = NtdllConfig {
+            vfs: win32_rt_base.VfsConfig.new("/tmp", "C:\\", .None)
+            processor_count: 4
+            physical_memory_bytes: DEFAULT_PHYSICAL_MEMORY_BYTES
+            initial_sync_bytes: DEFAULT_SYNC_REGION_BYTES
+            command_line: "\"C:\\app.exe\" --flag"
+        }
+        let state = try { NtdllState.new(move cfg)? } catch { _ => { assert false; return } }
+        let def_state = try { NtdllState.with_drive_c("/tmp")? } catch { _ => { assert false; return } }
+        let scratch = alloc_scratch_page(4096)
+        assert scratch != 0
+        defer {
+            free_scratch_page(scratch, 4096)
+            def_state.destroy()
+            state.destroy()
+            restore_tls(tls)
+        }
+
+        let ret_va = scratch + 0
+        let fake_rsp = scratch + 256
+        // Use an odd (+1) unaligned output buffer to prove unaligned-safe writes.
+        let out_va = scratch + 513
+
+        // Invalid handles & unknown classes.
+        assert nt_query_information_process(state, 0, PROCESS_TIMES_CLASS, out_va, 32, ret_va) == STATUS_INVALID_HANDLE
+        assert nt_query_information_process(state, CURRENT_THREAD_HANDLE, PROCESS_TIMES_CLASS, out_va, 32, ret_va) == STATUS_INVALID_HANDLE
+        assert nt_query_information_process(state, CURRENT_PROCESS_HANDLE, 999, out_va, 32, ret_va) == STATUS_INVALID_INFO_CLASS
+        assert nt_query_information_thread(state, 0, THREAD_TIMES_CLASS, out_va, 32, ret_va) == STATUS_INVALID_HANDLE
+        assert nt_query_information_thread(state, CURRENT_PROCESS_HANDLE, THREAD_TIMES_CLASS, out_va, 32, ret_va) == STATUS_INVALID_HANDLE
+        assert nt_query_information_thread(state, CURRENT_THREAD_HANDLE, 999, out_va, 32, ret_va) == STATUS_INVALID_INFO_CLASS
+
+        // ProcessTimes (4): short buffer + dispatched success (ReturnLength at [rsp + 0x20]).
+        assert nt_query_information_process(state, CURRENT_PROCESS_HANDLE, PROCESS_TIMES_CLASS, out_va, 31, ret_va) == STATUS_INFO_LENGTH_MISMATCH
+        assert (guest_read_u32(ret_va) ?? 0) == 32
+        let _ = guest_write_u64(fake_rsp + 0x20, ret_va)
+        assert dispatch_ntdll(
+            mut state,
+            "NtQueryInformationProcess",
+            Win64Args.from_host_call(CURRENT_PROCESS_HANDLE, 4, out_va, 32, fake_rsp),
+        ) == .Return(0)
+        assert (guest_read_u32(ret_va) ?? 0) == 32
+        let p_create_hi = guest_read_u32(out_va + 4) ?? 0
+        assert p_create_hi != 0
+        assert (guest_read_u64(out_va + 8) ?? 1) == 0
+
+        // ProcessCommandLineInformation (60): short buffer probe + full write + NULL ReturnLength.
+        let expected_cmd = "\"C:\\app.exe\" --flag"
+        let expected_u16 = win32_rt_base.utf8_to_utf16le_z(expected_cmd)
+        let expected_need = (16 + expected_u16.len()).to_u32()
+        assert dispatch_ntdll_by_id(
+            mut state,
+            EXP_NT_QUERY_INFO_PROCESS,
+            Win64Args.from_host_call(CURRENT_PROCESS_HANDLE, 60, 0, 0, fake_rsp),
+        ) == .Return(status_to_u32(STATUS_INFO_LENGTH_MISMATCH))
+        assert (guest_read_u32(ret_va) ?? 0) == expected_need
+        assert nt_query_information_process(state, CURRENT_PROCESS_HANDLE, 60, out_va, expected_need - 1, ret_va) == STATUS_INFO_LENGTH_MISMATCH
+        assert nt_query_information_process(state, CURRENT_PROCESS_HANDLE, 60, out_va, expected_need, 0) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u16(out_va) == (expected_u16.len() - 2).to_u16()
+        assert port_guest_mem.GuestMemSys.rd_u16(out_va + 2) == expected_u16.len().to_u16()
+        assert port_guest_mem.GuestMemSys.rd_u32(out_va + 4) == 0u32
+        assert (guest_read_u64(out_va + 8) ?? 0) == out_va + 16
+        assert win32_rt_base.read_unicode_string(out_va, 128)? == expected_cmd
+        assert port_guest_mem.GuestMemSys.rd_u16(out_va + 16 + expected_u16.len() - 2) == 0u16
+
+        // Default NtdllConfig omits `command_line` and reports empty NUL-terminated string (18 B).
+        assert nt_query_information_process(def_state, CURRENT_PROCESS_HANDLE, 60, 0, 0, ret_va) == STATUS_INFO_LENGTH_MISMATCH
+        assert (guest_read_u32(ret_va) ?? 0) == 18
+        assert nt_query_information_process(def_state, CURRENT_PROCESS_HANDLE, 60, out_va, 18, ret_va) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u16(out_va) == 0u16
+        assert port_guest_mem.GuestMemSys.rd_u16(out_va + 2) == 2u16
+        assert (guest_read_u64(out_va + 8) ?? 0) == out_va + 16
+        assert port_guest_mem.GuestMemSys.rd_u16(out_va + 16) == 0u16
+
+        // ThreadTimes (1): short buffer + dispatched success.
+        assert nt_query_information_thread(state, CURRENT_THREAD_HANDLE, THREAD_TIMES_CLASS, out_va, 31, ret_va) == STATUS_INFO_LENGTH_MISMATCH
+        assert (guest_read_u32(ret_va) ?? 0) == 32
+        assert dispatch_ntdll(
+            mut state,
+            "NtQueryInformationThread",
+            Win64Args.from_host_call(CURRENT_THREAD_HANDLE, 1, out_va, 32, fake_rsp),
+        ) == .Return(0)
+        assert (guest_read_u32(ret_va) ?? 0) == 32
+        assert (guest_read_u32(out_va + 4) ?? 0) != 0
+        assert (guest_read_u64(out_va + 8) ?? 1) == 0
+
+        // ThreadGroupInformation (30): short buffer + 16-byte GROUP_AFFINITY (4 CPUs -> mask 0xF).
+        assert nt_query_information_thread(state, CURRENT_THREAD_HANDLE, THREAD_GROUP_INFORMATION_CLASS, out_va, 15, ret_va) == STATUS_INFO_LENGTH_MISMATCH
+        assert (guest_read_u32(ret_va) ?? 0) == 16
+        assert dispatch_ntdll_by_id(
+            mut state,
+            EXP_NT_QUERY_INFO_THREAD,
+            Win64Args.from_host_call(CURRENT_THREAD_HANDLE, 30, out_va, 16, fake_rsp),
+        ) == .Return(0)
+        assert (guest_read_u32(ret_va) ?? 0) == 16
+        assert (guest_read_u64(out_va) ?? 0) == 0xFu64
+        assert (guest_read_u64(out_va + 8) ?? 1) == 0u64
+
+        // NtQuerySystemInformation class 73 (SystemLogicalProcessorInformation): 4 x 32 B = 128 B.
+        assert nt_query_system_information(state, 73, 0, 0, ret_va) == STATUS_INFO_LENGTH_MISMATCH
+        assert (guest_read_u32(ret_va) ?? 0) == 128
+        assert nt_query_system_information(state, 73, out_va, 127, ret_va) == STATUS_INFO_LENGTH_MISMATCH
+        assert nt_query_system_information(state, 73, out_va, 128, ret_va) == STATUS_SUCCESS
+        assert (guest_read_u32(ret_va) ?? 0) == 128
+        for i in 0u64..4u64 {
+            assert (guest_read_u64(out_va + i * 32) ?? 0) == (1u64 << i.to_u32())
+            assert (guest_read_u32(out_va + i * 32 + 8) ?? 99) == 0
         }
     }
 }

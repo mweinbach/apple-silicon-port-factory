@@ -33,28 +33,25 @@ pub struct Win64Args {
 }
 
 /// Construct `Win64Args` from an `x86_interp.InterpStop.HostCall` state
-/// (`5th arg = [rsp + 0x20]`).
-@overflow(wrap)
+/// (`5th arg = [rsp + 0x20]`). Sets `stack_args_va = 0` when `rsp == 0` or on `u64` overflow.
 pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
-    Win64Args {
-        rcx
-        rdx
-        r8
-        r9
-        stack_args_va: if rsp == 0 { 0 } else { rsp + WIN64_HOST_CALL_STACK_ARGS_OFFSET }
+    let stack_args_va = if rsp == 0 {
+        0u64
+    } else {
+        checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64
     }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
 }
 
 /// Construct `Win64Args` from a raw Win64 callee entry frame (`5th arg = [rsp + 0x28]`).
-@overflow(wrap)
+/// Sets `stack_args_va = 0` when `rsp == 0` or on `u64` overflow.
 pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
-    Win64Args {
-        rcx
-        rdx
-        r8
-        r9
-        stack_args_va: if rsp == 0 { 0 } else { rsp + WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET }
+    let stack_args_va = if rsp == 0 {
+        0u64
+    } else {
+        checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64
     }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
 }
 
 /// Construct `Win64Args` with an explicit base pointer to the 5th+ stack argument slots.
@@ -91,7 +88,7 @@ pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.Guest
 }
 
 // ---------------------------------------------------------------------------
-// Export IDs and name catalog (82 implemented `ntdll.dll` exports)
+// Export IDs and name catalog (84 implemented `ntdll.dll` exports)
 // ---------------------------------------------------------------------------
 
 pub const EXP_NT_ALLOCATE_VIRTUAL_MEMORY: u32 = 0
@@ -182,12 +179,14 @@ pub const EXP_LDR_GET_PROC_ADDR: u32 = 78
 pub const EXP_LDR_GET_PROC_ADDR_EX: u32 = 79
 pub const EXP_LDR_REGISTER_DLL_NOTIFY: u32 = 80
 pub const EXP_LDR_UNREGISTER_DLL_NOTIFY: u32 = 81
+pub const EXP_NT_QUERY_INFO_PROCESS: u32 = 82
+pub const EXP_NT_QUERY_INFO_THREAD: u32 = 83
 
 /// Total number of implemented `ntdll.dll` exports registered by `register_exports`.
-pub const NTDLL_EXPORT_COUNT: u32 = 82
+pub const NTDLL_EXPORT_COUNT: u32 = 84
 
 /// Canonical ordered export names indexed by export ID (`0..NTDLL_EXPORT_COUNT`).
-pub const NTDLL_EXPORT_NAMES: [str; 82] = [
+pub const NTDLL_EXPORT_NAMES: [str; 84] = [
     "NtAllocateVirtualMemory",
     "NtFreeVirtualMemory",
     "NtProtectVirtualMemory",
@@ -270,6 +269,8 @@ pub const NTDLL_EXPORT_NAMES: [str; 82] = [
     "LdrGetProcedureAddressEx",
     "LdrRegisterDllNotification",
     "LdrUnregisterDllNotification",
+    "NtQueryInformationProcess",
+    "NtQueryInformationThread",
 ]
 
 /// Look up the numeric export ID for an `ntdll.dll` symbol name.
@@ -306,12 +307,18 @@ pub fn register_exports(
 }
 
 /// Register every implemented `ntdll.dll` export at consecutive addresses
-/// `base_va + id * stride` (convenient for thunk-table runners).
+/// `base_va + id * stride` (convenient for thunk-table runners). Returns `0` without
+/// registering any export if `base_va + (NTDLL_EXPORT_COUNT - 1) * stride` overflows `u64`.
 pub fn register_exports_table(
     mut reg: win32_abi_core.DllRegistry,
     base_va: u64,
     stride: u64,
 ) -> u64 {
+    let last_id = (NTDLL_EXPORT_COUNT - 1).to_u64()
+    let .Ok(span) = try std.u64.checked_mul(last_id, stride) else { return 0 }
+    if checked_add64(base_va, span).is_none() {
+        return 0
+    }
     register_exports(mut reg) { id => base_va + id.to_u64() * stride }
 }
 
@@ -545,6 +552,12 @@ pub fn dispatch_ntdll_by_id(
         ))
         EXP_LDR_UNREGISTER_DLL_NOTIFY => ret_st(ldr_unregister_dll_notification(
             mut state, args.arg(0),
+        ))
+        EXP_NT_QUERY_INFO_PROCESS => ret_st(nt_query_information_process(
+            state, args.arg(0), args.u32(1), args.arg(2), args.u32(3), args.arg(4),
+        ))
+        EXP_NT_QUERY_INFO_THREAD => ret_st(nt_query_information_thread(
+            state, args.arg(0), args.u32(1), args.arg(2), args.u32(3), args.arg(4),
         ))
         _ => .Unimplemented
     }

@@ -530,13 +530,41 @@ pub fn FileTime.write_le(ft: FileTime, mut dst: [u8], offset: u64) fails { port_
     port_bytes.write_u32_le(mut dst, offset + 4, ft.high_date_time)?
 }
 
+/// Seconds between `1601-01-01T00:00:00Z` (Windows `FILETIME` epoch) and `1970-01-01T00:00:00Z`.
+priv const EPOCH_DIFF_SECS: i64 = 11_644_473_600
+/// 100-nanosecond ticks per second.
+priv const TICKS_PER_SEC_I64: i64 = 10_000_000
+priv const TICKS_PER_SEC_U64: u64 = 10_000_000
+
 /// Convert a Unix `(secs, nanos)` timestamp to 100-nanosecond Windows `FILETIME` ticks
-/// using exact two's-complement 64-bit wrapping arithmetic (matches the `i128` cast on Rust).
-@overflow(wrap)
+/// without wrapping or trapping for any `(i64, i64)` input. Dates strictly before
+/// `1601-01-01T00:00:00Z` clamp to `0`; dates exceeding `u64.MAX` ticks clamp to `u64.MAX`.
 pub fn unix_to_filetime(secs: i64, nanos: i64) -> u64 {
-    let sec_ticks: u64 = secs.to_u64() * 10_000_000
-    let sub_ticks: u64 = (nanos / 100).to_u64()
-    sec_ticks + sub_ticks + EPOCH_DIFF_100NS
+    let sub_ticks: i64 = nanos / 100
+    let extra_secs: i64 = sub_ticks / TICKS_PER_SEC_I64
+    let rem_ticks: i64 = sub_ticks % TICKS_PER_SEC_I64
+    // `|extra_secs| <= i64.MAX / 1e9 < 1e10` and `EPOCH_DIFF_SECS < 1.2e10`, so this cannot overflow.
+    let offset_secs: i64 = extra_secs + EPOCH_DIFF_SECS
+    let total_secs: i64 = match (try std.i64.checked_add(secs, offset_secs)) {
+        .Ok(v) => v
+        .Err(_) => return if secs < 0 { 0u64 } else { std.u64.MAX }
+    }
+    if rem_ticks < 0 {
+        if total_secs <= 0 {
+            return 0u64
+        }
+        total_secs -= 1
+        rem_ticks += TICKS_PER_SEC_I64
+    }
+    if total_secs < 0 {
+        return 0u64
+    }
+    let s_u64 = total_secs.cast_unsigned()
+    let max_secs = std.u64.MAX / TICKS_PER_SEC_U64
+    if s_u64 > max_secs {
+        return std.u64.MAX
+    }
+    std.u64.saturating_add(s_u64 * TICKS_PER_SEC_U64, rem_ticks.cast_unsigned())
 }
 
 /// Win64 `SYSTEMTIME` (16 bytes).

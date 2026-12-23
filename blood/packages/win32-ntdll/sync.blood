@@ -120,6 +120,9 @@ priv fn parse_nt_timeout(
     if val < 0 {
         let hns = neg_i64_magnitude(val)
         let delta = hns_to_cntvct_ticks(hns, freq)
+        if delta >= (1u64 << 63) {
+            return .Ok(.Infinite)
+        }
         return .Ok(.At { ticks: now + delta, freq })
     }
     let now_ft = current_system_filetime()
@@ -128,6 +131,9 @@ priv fn parse_nt_timeout(
         return .Ok(.Immediate)
     }
     let delta = hns_to_cntvct_ticks(target_ft - now_ft, freq)
+    if delta >= (1u64 << 63) {
+        return .Ok(.Infinite)
+    }
     .Ok(.At { ticks: now + delta, freq })
 }
 
@@ -551,8 +557,8 @@ pub fn nt_cancel_timer(
         if obj is .Timer(t) {
             let tm = t
             prev_sig = if refresh_timer(mut tm, now) { 1u8 } else { 0u8 }
+            // Per Windows NT semantics, NtCancelTimer disarms the timer without altering `signaled`.
             tm.armed = false
-            tm.signaled = false
             tm.deadline_ticks = 0
             tm.period_ticks = 0
             obj = .Timer(tm)
@@ -677,9 +683,14 @@ priv fn rollback_acquired(
             }
             .EventManual | .TimerManual => {}
             .Mutant { mtx, abandoned } => {
-                let _ = (try mtx.release_as(tid)).is_ok()
-                if abandoned {
-                    let _ = (try port_guest_mem.atomic_store_u64(mtx.addr, std.u64.MAX, .Release)).is_ok()
+                if (try mtx.release_as(tid)).is_ok() && abandoned {
+                    let _ = (try port_guest_mem.atomic_cas_u64(
+                        mtx.addr,
+                        0u64,
+                        std.u64.MAX,
+                        .Release,
+                        .Relaxed,
+                    )).is_ok()
                 }
             }
             .Semaphore(sem) => {
@@ -704,6 +715,74 @@ priv fn validate_waitable_handle(state: NtdllState, handle: u64) -> i32 {
         .Event | .Mutex | .Semaphore | .Timer => STATUS_SUCCESS
         _ => STATUS_OBJECT_TYPE_MISMATCH
     }
+}
+
+@derive(Copy, Eq)
+priv enum SyncObjKey {
+    Event(u64)
+    Mutant(u64)
+    Semaphore(u64)
+}
+
+/// Return `true` iff two validated live timer handles alias the same underlying `TimerObject`.
+/// Uses `refcount <= 1` as an O(1) disjoint fast path and temporarily flips `manual_reset`
+/// under the caller's exclusive `mut state` borrow to detect `HandleTable` object aliasing.
+priv fn same_timer_object(mut state: NtdllState, h1: u64, h2: u64) -> bool {
+    if h1 == h2 { return true }
+    if state.handles.refcount(h1) <= 1 || state.handles.refcount(h2) <= 1 {
+        return false
+    }
+    let before = match state.handles.get(h2) {
+        .Some(.Timer(t)) => t.manual_reset
+        _ => return false
+    }
+    let _ = state.handles.get_mut(h1) { mut obj =>
+        if obj is .Timer(t) {
+            let tm = t
+            tm.manual_reset = !tm.manual_reset
+            obj = .Timer(tm)
+        }
+    }
+    let after = match state.handles.get(h2) {
+        .Some(.Timer(t)) => t.manual_reset
+        _ => before
+    }
+    let _ = state.handles.get_mut(h1) { mut obj =>
+        if obj is .Timer(t) {
+            let tm = t
+            tm.manual_reset = !tm.manual_reset
+            obj = .Timer(tm)
+        }
+    }
+    before != after
+}
+
+priv fn record_or_detect_dup_wait_obj(
+    mut state: NtdllState,
+    handle: u64,
+    mut seen_keys: Vec<SyncObjKey>,
+    mut seen_timers: Vec<u64>,
+) -> bool {
+    let key_opt: Option<SyncObjKey> = match state.handles.get(handle) {
+        .Some(.Event(ev)) => .Some(.Event(ev.addr))
+        .Some(.Mutant(mtx)) => .Some(.Mutant(mtx.addr))
+        .Some(.Semaphore(sem)) => .Some(.Semaphore(sem.addr))
+        _ => .None
+    }
+    if key_opt is .Some(key) {
+        if seen_keys.contains(key) {
+            return true
+        }
+        seen_keys.push(key)
+        return false
+    }
+    for prev in seen_timers {
+        if same_timer_object(mut state, prev, handle) {
+            return true
+        }
+    }
+    seen_timers.push(handle)
+    false
 }
 
 /// `NtWaitForSingleObject(Handle, Alertable, Timeout)`.
@@ -765,6 +844,8 @@ pub fn nt_wait_for_multiple_objects(
     }
     let n = count.to_u64()
     let list: Vec<u64> = Vec.with_capacity(n)
+    let seen_keys: Vec<SyncObjKey> = if wait_type == WAIT_ALL { Vec.with_capacity(n) } else { Vec.new() }
+    let seen_timers: Vec<u64> = if wait_type == WAIT_ALL { Vec.with_capacity(n) } else { Vec.new() }
     for i in 0..n {
         let .Some(slot_va) = checked_add64(handles_va, i * 8) else { return STATUS_ACCESS_VIOLATION }
         let .Some(h) = guest_read_u64(slot_va) else { return STATUS_ACCESS_VIOLATION }
@@ -772,7 +853,7 @@ pub fn nt_wait_for_multiple_objects(
         if check != STATUS_SUCCESS {
             return check
         }
-        if wait_type == WAIT_ALL && list.contains(h) {
+        if wait_type == WAIT_ALL && (list.contains(h) || record_or_detect_dup_wait_obj(mut state, h, mut seen_keys, mut seen_timers)) {
             return STATUS_INVALID_PARAMETER
         }
         list.push(h)
