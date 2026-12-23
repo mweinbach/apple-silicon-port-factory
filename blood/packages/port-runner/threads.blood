@@ -1009,9 +1009,21 @@ priv fn run_worker_task(
         }
         return
     }
+    let os_tid = port_guest_mem.thr_self_id()
     let tls_ok = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
         if std.mem.take(mut slot) is .Some(m) {
             let ok = (try m.attach_thread_tls(teb_va)).is_ok()
+            if ok {
+                std.sync.Shared.with_mutex(h.meta) { mut meta =>
+                    meta.thread_frames.insert(os_tid, ThreadFrame {
+                        teb_va
+                        stack_limit
+                        stack_base
+                        active_rsp: stack_base
+                        is_worker: true
+                    })
+                }
+            }
             slot = .Some(move m)
             ok
         } else {
@@ -1033,16 +1045,6 @@ priv fn run_worker_task(
         }
         return
     }
-    let os_tid = port_guest_mem.thr_self_id()
-    std.sync.Shared.with_mutex(h.meta) { mut m =>
-        m.thread_frames.insert(os_tid, ThreadFrame {
-            teb_va
-            stack_limit
-            stack_base
-            active_rsp: stack_base
-            is_worker: true
-        })
-    }
     let prev_teb = win32_rt_base.tls_get_teb()
     let prev_err = win32_rt_base.tls_get_last_error()
     win32_rt_base.tls_set_teb(teb_va)
@@ -1051,6 +1053,9 @@ priv fn run_worker_task(
         win32_rt_base.tls_set_teb(prev_teb)
         win32_rt_base.tls_set_last_error(prev_err)
         std.sync.Shared.with_mutex(h.meta) { mut m => let _ = m.thread_frames.remove(os_tid) }
+        // Wait for any in-progress `attach_tls_to_all_live_threads` (which holds
+        // `h.mapper` while populating live TEBs) before unmapping `teb_va`.
+        std.sync.Shared.with_mutex(h.mapper) { _ => {} }
         let _ = (try port_guest_mem.vm_free(teb_va, teb_bytes)).is_ok()
         let _ = (try port_guest_mem.vm_free(stack_region, total_stack)).is_ok()
     }

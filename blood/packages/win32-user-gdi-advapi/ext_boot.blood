@@ -10,8 +10,8 @@
 namespace win32_user_gdi_advapi
 
 pub const BOOT_EXPORT_BASE: u32 = 28
-pub const BOOT_EXPORT_COUNT: u64 = 100
-pub const BOOT_USER32_COUNT: u64 = 82
+pub const BOOT_EXPORT_COUNT: u64 = 108
+pub const BOOT_USER32_COUNT: u64 = 90
 pub const BOOT_GDI32_COUNT: u64 = 4
 pub const BOOT_ADVAPI32_COUNT: u64 = 14
 
@@ -161,6 +161,15 @@ priv fn boot_export_spec(idx: u64) -> Option<(str, str)> {
         97u64 => .Some((DLL_ADVAPI32, "CredWriteW"))
         98u64 => .Some((DLL_ADVAPI32, "CredDeleteW"))
         99u64 => .Some((DLL_ADVAPI32, "CredFree"))
+        // Additional user32.dll rect helpers (100..108 -> IDs 128..136)
+        100u64 => .Some((DLL_USER32, "IntersectRect"))
+        101u64 => .Some((DLL_USER32, "UnionRect"))
+        102u64 => .Some((DLL_USER32, "EqualRect"))
+        103u64 => .Some((DLL_USER32, "CopyRect"))
+        104u64 => .Some((DLL_USER32, "SetRectEmpty"))
+        105u64 => .Some((DLL_USER32, "OffsetRect"))
+        106u64 => .Some((DLL_USER32, "InflateRect"))
+        107u64 => .Some((DLL_USER32, "PtInRect"))
         _ => .None
     }
 }
@@ -565,6 +574,87 @@ priv fn dispatch_boot_export(
         "IsRectEmpty" => {
             let .Some(r) = try_read_rect_guest(args.rcx) else { return .Some(1u64) }
             .Some(if r.right <= r.left || r.bottom <= r.top { 1u64 } else { 0u64 })
+        }
+        "IntersectRect" => {
+            let empty = Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+            let .Some(a) = try_read_rect_guest(args.rdx) else { return .Some(0u64) }
+            let .Some(b) = try_read_rect_guest(args.r8) else { return .Some(0u64) }
+            let l = std.num.max(a.left, b.left)
+            let t = std.num.max(a.top, b.top)
+            let r = std.num.min(a.right, b.right)
+            let bt = std.num.min(a.bottom, b.bottom)
+            if a.right <= a.left || a.bottom <= a.top || b.right <= b.left || b.bottom <= b.top || r <= l || bt <= t {
+                let _ = write_rect_guest(args.rcx, empty)
+                return .Some(0u64)
+            }
+            .Some(if write_rect_guest(args.rcx, Rect { left: l, top: t, right: r, bottom: bt }) { 1u64 } else { 0u64 })
+        }
+        "UnionRect" => {
+            let empty = Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+            let .Some(a) = try_read_rect_guest(args.rdx) else { return .Some(0u64) }
+            let .Some(b) = try_read_rect_guest(args.r8) else { return .Some(0u64) }
+            let ae = a.right <= a.left || a.bottom <= a.top
+            let be = b.right <= b.left || b.bottom <= b.top
+            if ae && be {
+                let _ = write_rect_guest(args.rcx, empty)
+                return .Some(0u64)
+            }
+            let out = if ae {
+                b
+            } else if be {
+                a
+            } else {
+                Rect {
+                    left: std.num.min(a.left, b.left)
+                    top: std.num.min(a.top, b.top)
+                    right: std.num.max(a.right, b.right)
+                    bottom: std.num.max(a.bottom, b.bottom)
+                }
+            }
+            .Some(if write_rect_guest(args.rcx, out) { 1u64 } else { 0u64 })
+        }
+        "EqualRect" => {
+            let .Some(a) = try_read_rect_guest(args.rcx) else { return .Some(0u64) }
+            let .Some(b) = try_read_rect_guest(args.rdx) else { return .Some(0u64) }
+            .Some(if a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom { 1u64 } else { 0u64 })
+        }
+        "CopyRect" => {
+            let .Some(src) = try_read_rect_guest(args.rdx) else { return .Some(0u64) }
+            .Some(if write_rect_guest(args.rcx, src) { 1u64 } else { 0u64 })
+        }
+        "SetRectEmpty" => {
+            let empty = Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+            .Some(if write_rect_guest(args.rcx, empty) { 1u64 } else { 0u64 })
+        }
+        "OffsetRect" => {
+            let .Some(r) = try_read_rect_guest(args.rcx) else { return .Some(0u64) }
+            let dx = args.arg_i32(1)
+            let dy = args.arg_i32(2)
+            let out = Rect {
+                left: std.i32.wrapping_add(r.left, dx)
+                top: std.i32.wrapping_add(r.top, dy)
+                right: std.i32.wrapping_add(r.right, dx)
+                bottom: std.i32.wrapping_add(r.bottom, dy)
+            }
+            .Some(if write_rect_guest(args.rcx, out) { 1u64 } else { 0u64 })
+        }
+        "InflateRect" => {
+            let .Some(r) = try_read_rect_guest(args.rcx) else { return .Some(0u64) }
+            let dx = args.arg_i32(1)
+            let dy = args.arg_i32(2)
+            let out = Rect {
+                left: std.i32.wrapping_sub(r.left, dx)
+                top: std.i32.wrapping_sub(r.top, dy)
+                right: std.i32.wrapping_add(r.right, dx)
+                bottom: std.i32.wrapping_add(r.bottom, dy)
+            }
+            .Some(if write_rect_guest(args.rcx, out) { 1u64 } else { 0u64 })
+        }
+        "PtInRect" => {
+            let .Some(r) = try_read_rect_guest(args.rcx) else { return .Some(0u64) }
+            let px = low_u32(args.rdx).cast_signed()
+            let py = low_u32(args.rdx >> 32u64).cast_signed()
+            .Some(if px >= r.left && px < r.right && py >= r.top && py < r.bottom { 1u64 } else { 0u64 })
         }
         "RegisterRawInputDevices" | "RegisterHotKey" | "UnregisterHotKey"
         | "UnregisterDeviceNotification" | "KillTimer" | "EndPaint" => .Some(1u64)

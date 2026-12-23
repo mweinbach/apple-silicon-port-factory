@@ -1459,30 +1459,64 @@ priv fn fire_dll_notifications(
 }
 
 /// Run any newly appended `ImageMapper.init_plan()` entries (TLS callbacks + `DllMain`).
+priv fn attach_tls_to_all_live_threads(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
+    // Hold `h.mapper` while snapshotting live TEBs so an exiting worker's
+    // `defer` barrier (`with_mutex(h.mapper)`) cannot `vm_free` its TEB while
+    // `attach_thread_tls` is populating newly loaded static TLS slots.
+    std.sync.Shared.with_mutex(h.mapper) { mut slot =>
+        let .Some(m) = std.mem.take(mut slot) else { return }
+        if !m.state.tls_modules.is_empty() {
+            let tebs: Vec<u64> = std.sync.Shared.with_mutex(h.meta) { mut meta =>
+                let out: Vec<u64> = []
+                if meta.teb_va != 0u64 {
+                    out.push(meta.teb_va)
+                }
+                for k in meta.thread_frames.keys_view() {
+                    if meta.thread_frames.get_cloned(k) is .Some(tf) {
+                        if tf.teb_va != 0u64 {
+                            out.push(tf.teb_va)
+                        }
+                    }
+                }
+                out
+            }
+            for teb in tebs {
+                let _ = (try m.attach_thread_tls(teb)).is_ok()
+            }
+        }
+        slot = .Some(move m)
+    }
+}
+
 priv fn run_pending_init_entries(
     h: RunnerHandle,
     mut cpu: x86_cpu.Cpu,
 ) -> Option<PendingStop> needs { RunnerHostServices, RunnerBaseLayers } {
     let entries: Vec<port_mapper.InitEntry> = []
-    let cursor = std.sync.Shared.with_mutex(h.meta) { mut m => m.init_cursor }
-    let next_cursor = cursor
     std.sync.Shared.with_mutex(h.mapper) { mut slot =>
         if slot is .Some(m) {
             let plan = m.init_plan()
+            let total = plan.len()
+            let cursor = std.sync.Shared.with_mutex(h.meta) { mut meta =>
+                let c = meta.init_cursor
+                if total > c {
+                    meta.init_cursor = total
+                }
+                c
+            }
             let i = cursor
-            while i < plan.len() {
+            while i < total {
                 entries.push(plan[i])
                 i += 1u64
             }
-            next_cursor = plan.len()
         }
-    }
-    if next_cursor != cursor {
-        std.sync.Shared.with_mutex(h.meta) { mut m => m.init_cursor = next_cursor }
     }
     for ent in entries {
         if ent.entry_va == 0u64 {
             continue
+        }
+        if meta_is_verbose(h) {
+            emit_stderr_line("init_entry: ${symbolize_addr(h, ent.entry_va)} base=${win32_abi_core.format_hex_u64(ent.base)}")
         }
         let args = x86_exec.GuestArgs.regs(ent.base, ent.reason.to_u64(), 0u64, 0u64)
         let stop = run_guest_call(h, mut cpu, ent.entry_va, move args)
@@ -1610,8 +1644,10 @@ priv layer RunnerLoaderHooks(
                 fail .DllNotFound
             }
         }
+        log_verbose(verbose, "load_dll($base_name) -> ${win32_abi_core.format_hex_u64(info.0)} (builtin=${info.4})")
         sync_mapper_artifacts(h)
         if !info.4 {
+            attach_tls_to_all_live_threads(h)
             // Run `DllMain(DLL_PROCESS_ATTACH)` for the newly loaded guest DLL after
             // verifying recursion depth and live `active_rsp` against stack bounds.
             let tf = get_thread_frame(h)
@@ -3400,10 +3436,14 @@ priv fn run_guest_call_jit(
                 emit_stderr_line("UNIMPL_OP $msg")
                 return .Stopped(.Fault { exit_code: EXIT_UNIMPL, reason: "UNIMPL_OP $msg" })
             }
-            .MemFault { rip, stats, .. } => {
+            .MemFault { rip, err, stats } => {
                 std.sync.Shared.with_mutex(h.meta) { mut m => m.limits.record_steps(stats.steps) }
                 let sym = symbolize_addr(h, rip)
-                emit_stderr_line("FAULT EXCEPTION_ACCESS_VIOLATION rip=$sym")
+                let rax_h = win32_abi_core.format_hex_u64(cpu.gpr[x86_cpu.GPR_RAX])
+                let rcx_h = win32_abi_core.format_hex_u64(cpu.gpr[x86_cpu.GPR_RCX])
+                let rdx_h = win32_abi_core.format_hex_u64(cpu.gpr[x86_cpu.GPR_RDX])
+                let rsp_h = win32_abi_core.format_hex_u64(cpu.gpr[x86_cpu.GPR_RSP])
+                emit_stderr_line("FAULT EXCEPTION_ACCESS_VIOLATION rip=$sym err=$err rax=$rax_h rcx=$rcx_h rdx=$rdx_h rsp=$rsp_h")
                 return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "EXCEPTION_ACCESS_VIOLATION at $sym" })
             }
             .Error { err, stats } => {
