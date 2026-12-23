@@ -1,0 +1,1572 @@
+/// SPIR-V 1.0-1.6 module parser, validation, decoration tracking, and call-graph analysis.
+namespace spirv_msl
+
+/// Fragment shader depth output execution mode.
+@derive(Copy, Eq)
+priv enum DepthMode {
+    Any
+    Greater
+    Less
+}
+
+/// Parsed `OpEntryPoint` plus attached `OpExecutionMode` metadata.
+priv struct EntryPointDef {
+    exec_model: u32
+    entry_id: u32
+    name: str
+    interface_ids: Vec<u32>
+    local_size: Option<[u32; 3]>
+    local_size_ids: Option<[u32; 3]>
+    has_origin_upper_left: bool
+    early_fragment_tests: bool
+    depth_replacing: bool
+    depth_mode: DepthMode
+}
+
+/// Parsed `OpDecorate` / `OpMemberDecorate` set for a single ID or `(struct, member)` pair.
+priv struct Decorations {
+    location: Option<u32>
+    component: Option<u32>
+    index: Option<u32>
+    binding: Option<u32>
+    descriptor_set: Option<u32>
+    built_in: Option<u32>
+    offset: Option<u32>
+    array_stride: Option<u32>
+    matrix_stride: Option<u32>
+    spec_id: Option<u32>
+    is_block: bool
+    is_buffer_block: bool
+    col_major: bool
+    row_major: bool
+    flat: bool
+    no_perspective: bool
+    centroid: bool
+    sample: bool
+    invariant: bool
+    non_writable: bool
+    non_readable: bool
+}
+
+priv fn Decorations.empty() -> Decorations {
+    Decorations {
+        location: .None
+        component: .None
+        index: .None
+        binding: .None
+        descriptor_set: .None
+        built_in: .None
+        offset: .None
+        array_stride: .None
+        matrix_stride: .None
+        spec_id: .None
+        is_block: false
+        is_buffer_block: false
+        col_major: false
+        row_major: false
+        flat: false
+        no_perspective: false
+        centroid: false
+        sample: false
+        invariant: false
+        non_writable: false
+        non_readable: false
+    }
+}
+
+priv struct RawDeco {
+    kind: u32
+    args: Vec<u32>
+}
+
+/// Parsed SPIR-V `OpType*` payload.
+priv enum TypeKind {
+    Void
+    Bool
+    Int { width: u32, signed: bool }
+    Float { width: u32 }
+    Vector { elem: u32, count: u32 }
+    Matrix { col_type: u32, cols: u32 }
+    Array { elem: u32, len_id: u32 }
+    RuntimeArray { elem: u32 }
+    Struct { members: Vec<u32> }
+    Pointer { storage_class: u32, pointee: u32 }
+    Function { ret: u32, params: Vec<u32> }
+    Image {
+        sampled_type: u32
+        dim: u32
+        depth: u32
+        arrayed: bool
+        ms: bool
+        sampled: u32
+        format: u32
+        access: Option<u32>
+    }
+    Sampler
+    SampledImage { image_type: u32 }
+}
+
+priv struct TypeDef {
+    id: u32
+    kind: TypeKind
+}
+
+/// Parsed SPIR-V constant or specialization constant value.
+priv enum ConstVal {
+    Bool(bool)
+    Scalar32(u32)
+    Scalar64 { lo: u32, hi: u32 }
+    Composite(Vec<u32>)
+    Null
+    Undef
+}
+
+priv struct ConstDef {
+    id: u32
+    ty: u32
+    val: ConstVal
+    is_spec: bool
+}
+
+/// Parsed `OpVariable` (module-global or function-local).
+@derive(Copy, Eq)
+priv struct VarDef {
+    id: u32
+    ptr_ty: u32
+    storage_class: u32
+    init: Option<u32>
+}
+
+/// Parsed `OpFunctionParameter`.
+@derive(Copy, Eq)
+priv struct ParamDef {
+    id: u32
+    ty: u32
+}
+
+/// Owned copy of one SPIR-V instruction inside a function basic block.
+priv struct RawInst {
+    op: u32
+    words: Vec<u32>
+}
+
+/// Parsed `OpPhi` instruction and its `(value_id, pred_block_label)` incoming pairs.
+priv struct PhiDef {
+    id: u32
+    ty: u32
+    values: Vec<u32>
+    blocks: Vec<u32>
+}
+
+/// Structured merge annotation immediately preceding a block terminator.
+@derive(Copy, Eq)
+priv enum MergeInfo {
+    Selection { merge: u32 }
+    Loop { merge: u32, continue_target: u32 }
+}
+
+/// Parsed basic block inside an `OpFunction`.
+priv struct BlockDef {
+    label: u32
+    phis: Vec<PhiDef>
+    insts: Vec<RawInst>
+    merge: Option<MergeInfo>
+    term: RawInst
+    has_term: bool
+}
+
+/// Parsed `OpFunction` (0 blocks indicates an external/forward declaration).
+priv struct FuncDef {
+    id: u32
+    ret_ty: u32
+    fn_ty: u32
+    params: Vec<ParamDef>
+    locals: Vec<VarDef>
+    blocks: Vec<BlockDef>
+    block_idx: Map<u32, u64>
+}
+
+/// Complete decoded and validated SPIR-V module.
+priv struct SpvModule {
+    version_major: u32
+    version_minor: u32
+    bound: u32
+    glsl_ext_ids: Set<u32>
+    non_semantic_ext_ids: Set<u32>
+    entry_points: Vec<EntryPointDef>
+    names: Map<u32, str>
+    member_names: Map<u64, str>
+    decos: Vec<Decorations>
+    deco_idx: Map<u32, u64>
+    member_decos: Vec<Decorations>
+    member_deco_idx: Map<u64, u64>
+    types: Vec<TypeDef>
+    type_idx: Map<u32, u64>
+    array_lens: Map<u32, u32>
+    consts: Vec<ConstDef>
+    const_idx: Map<u32, u64>
+    globals: Vec<VarDef>
+    global_idx: Map<u32, u64>
+    funcs: Vec<FuncDef>
+    func_idx: Map<u32, u64>
+    val_types: Map<u32, u32>
+    defined_ids: Set<u32>
+    workgroup_size_builtin: Option<[u32; 3]>
+}
+
+priv fn SpvModule.empty(ver_maj: u32, ver_min: u32, bound: u32) -> SpvModule {
+    SpvModule {
+        version_major: ver_maj
+        version_minor: ver_min
+        bound
+        glsl_ext_ids: Set.new()
+        non_semantic_ext_ids: Set.new()
+        entry_points: []
+        names: Map.new()
+        member_names: Map.new()
+        decos: []
+        deco_idx: Map.new()
+        member_decos: []
+        member_deco_idx: Map.new()
+        types: []
+        type_idx: Map.new()
+        array_lens: Map.new()
+        consts: []
+        const_idx: Map.new()
+        globals: []
+        global_idx: Map.new()
+        funcs: []
+        func_idx: Map.new()
+        val_types: Map.new()
+        defined_ids: Set.new()
+        workgroup_size_builtin: .None
+    }
+}
+
+priv fn check_id(bound: u32, id: u32, op: u32) -> u32 fails { SpirvMslError } {
+    if id == 0u32 || id >= bound {
+        fail err_invalid("out-of-bounds SPIR-V ID %$id (bound $bound) in op $op")
+    }
+    id
+}
+
+priv fn req_min(w: [u32], n: u64, op: u32) fails { SpirvMslError } {
+    if w.len() < n {
+        fail err_invalid("op $op requires at least $n words, got ${w.len()}")
+    }
+}
+
+priv fn req_exact(w: [u32], n: u64, op: u32) fails { SpirvMslError } {
+    if w.len() != n {
+        fail err_invalid("op $op requires $n words, got ${w.len()}")
+    }
+}
+
+priv fn define_id(mut m: SpvModule, id: u32, op: u32) -> u32 fails { SpirvMslError } {
+    let valid = check_id(m.bound, id, op)?
+    if !m.defined_ids.insert(valid) {
+        fail err_invalid("duplicate definition of SPIR-V ID %$valid in op $op")
+    }
+    valid
+}
+
+priv fn decode_spv_str(words: [u32], op: u32) -> (str, u64) fails { SpirvMslError } {
+    let end = try { spirv_decode.string_end(words)? } catch {
+        e => fail err_invalid("invalid string literal in op $op: ${std.text.show(e)}")
+    }
+    let s = try { spirv_decode.decode_string(words)? } catch {
+        e => fail err_invalid("invalid UTF-8 string in op $op: ${std.text.show(e)}")
+    }
+    (s, end)
+}
+
+priv fn copy_words(w: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(w.len())
+    for x in w {
+        out.push(x)
+    }
+    out
+}
+
+priv fn ensure_deco(mut m: SpvModule, id: u32) -> u64 {
+    if map_get_u64(m.deco_idx, id) is .Some(idx) {
+        return idx
+    }
+    let idx = m.decos.len()
+    m.decos.push(Decorations.empty())
+    m.deco_idx.insert(id, idx)
+    idx
+}
+
+priv fn ensure_member_deco(mut m: SpvModule, key: u64) -> u64 {
+    if map_get_u64_key_u64(m.member_deco_idx, key) is .Some(idx) {
+        return idx
+    }
+    let idx = m.member_decos.len()
+    m.member_decos.push(Decorations.empty())
+    m.member_deco_idx.insert(key, idx)
+    idx
+}
+
+priv fn apply_decoration(mut d: Decorations, kind: u32, args: [u32], op: u32) fails { SpirvMslError } {
+    if kind == spirv_decode.Decoration.LOCATION {
+        if args.len() != 1 { fail err_invalid("Location decoration requires 1 operand") }
+        d.location = .Some(args[0])
+    } else if kind == spirv_decode.Decoration.COMPONENT {
+        if args.len() != 1 { fail err_invalid("Component decoration requires 1 operand") }
+        if args[0] != 0u32 {
+            fail err_unsupported(op, "non-zero Component decoration ${args[0]}")
+        }
+        d.component = .Some(args[0])
+    } else if kind == spirv_decode.Decoration.INDEX {
+        if args.len() != 1 { fail err_invalid("Index decoration requires 1 operand") }
+        d.index = .Some(args[0])
+    } else if kind == spirv_decode.Decoration.BINDING {
+        if args.len() != 1 { fail err_invalid("Binding decoration requires 1 operand") }
+        d.binding = .Some(args[0])
+    } else if kind == spirv_decode.Decoration.DESCRIPTOR_SET {
+        if args.len() != 1 { fail err_invalid("DescriptorSet decoration requires 1 operand") }
+        d.descriptor_set = .Some(args[0])
+    } else if kind == spirv_decode.Decoration.BUILT_IN {
+        if args.len() != 1 { fail err_invalid("BuiltIn decoration requires 1 operand") }
+        d.built_in = .Some(args[0])
+    } else if kind == spirv_decode.Decoration.BLOCK {
+        d.is_block = true
+    } else if kind == spirv_decode.Decoration.BUFFER_BLOCK {
+        d.is_buffer_block = true
+    } else if kind == spirv_decode.Decoration.OFFSET {
+        if args.len() != 1 { fail err_invalid("Offset decoration requires 1 operand") }
+        d.offset = .Some(args[0])
+    } else if kind == spirv_decode.Decoration.ARRAY_STRIDE {
+        if args.len() != 1 { fail err_invalid("ArrayStride decoration requires 1 operand") }
+        d.array_stride = .Some(args[0])
+    } else if kind == spirv_decode.Decoration.MATRIX_STRIDE {
+        if args.len() != 1 { fail err_invalid("MatrixStride decoration requires 1 operand") }
+        d.matrix_stride = .Some(args[0])
+    } else if kind == spirv_decode.Decoration.COL_MAJOR {
+        d.col_major = true
+    } else if kind == spirv_decode.Decoration.ROW_MAJOR {
+        d.row_major = true
+    } else if kind == spirv_decode.Decoration.FLAT {
+        d.flat = true
+    } else if kind == spirv_decode.Decoration.NO_PERSPECTIVE {
+        d.no_perspective = true
+    } else if kind == spirv_decode.Decoration.CENTROID {
+        d.centroid = true
+    } else if kind == spirv_decode.Decoration.SAMPLE {
+        d.sample = true
+    } else if kind == spirv_decode.Decoration.INVARIANT {
+        d.invariant = true
+    } else if kind == spirv_decode.Decoration.NON_WRITABLE {
+        d.non_writable = true
+    } else if kind == spirv_decode.Decoration.NON_READABLE {
+        d.non_readable = true
+    } else if kind == spirv_decode.Decoration.SPEC_ID {
+        if args.len() != 1 { fail err_invalid("SpecId decoration requires 1 operand") }
+        d.spec_id = .Some(args[0])
+    } else if kind == spirv_decode.Decoration.RELAXED_PRECISION
+        || kind == spirv_decode.Decoration.RESTRICT
+        || kind == SpvDeco.ALIASED
+        || kind == spirv_decode.Decoration.COHERENT
+        || kind == spirv_decode.Decoration.NO_SIGNED_WRAP
+        || kind == spirv_decode.Decoration.NO_UNSIGNED_WRAP
+    {
+        // Advisory precision/aliasing/wrap decorations with no extra MSL contract.
+    } else {
+        fail err_unsupported(op, "unsupported SPIR-V decoration $kind")
+    }
+}
+
+priv fn is_terminator_op(op: u32) -> bool {
+    op == spirv_decode.Op.BRANCH
+        || op == SpvOp.BRANCH_CONDITIONAL
+        || op == SpvOp.SWITCH
+        || op == SpvOp.KILL
+        || op == spirv_decode.Op.RETURN
+        || op == SpvOp.RETURN_VALUE
+        || op == SpvOp.UNREACHABLE
+        || op == SpvOp.TERMINATE_INVOCATION
+}
+
+priv fn is_debug_only_op(op: u32) -> bool {
+    op == spirv_decode.Op.NOP
+        || op == SpvOp.SOURCE
+        || op == SpvOp.SOURCE_CONTINUED
+        || op == SpvOp.SOURCE_EXTENSION
+        || op == SpvOp.STRING
+        || op == SpvOp.LINE
+        || op == SpvOp.NO_LINE
+        || op == spirv_decode.Op.MODULE_PROCESSED
+}
+
+/// True iff `op` inside a basic block carries `(result_type, result_id)` in words `1..=2`.
+priv fn block_inst_has_result(op: u32) -> bool {
+    if op == spirv_decode.Op.STORE
+        || op == spirv_decode.Op.COPY_MEMORY
+        || op == spirv_decode.Op.IMAGE_WRITE
+        || op == spirv_decode.Op.CONTROL_BARRIER
+        || op == spirv_decode.Op.MEMORY_BARRIER
+        || op == spirv_decode.Op.ATOMIC_STORE
+        || op == SpvOp.DEMOTE_TO_HELPER_INVOCATION
+        || op == SpvOp.SELECTION_MERGE
+        || op == SpvOp.LOOP_MERGE
+        || is_terminator_op(op)
+        || is_debug_only_op(op)
+    {
+        return false
+    }
+    true
+}
+
+priv fn parse_type_inst(mut m: SpvModule, op: u32, w: [u32]) fails { SpirvMslError } {
+    req_min(w, 2, op)?
+    let id = define_id(mut m, w[1], op)?
+    let kind: TypeKind = if op == spirv_decode.Op.TYPE_VOID {
+        req_exact(w, 2, op)?
+        .Void
+    } else if op == spirv_decode.Op.TYPE_BOOL {
+        req_exact(w, 2, op)?
+        .Bool
+    } else if op == spirv_decode.Op.TYPE_INT {
+        req_exact(w, 4, op)?
+        let width = w[2]
+        let sign = w[3]
+        if width != 8u32 && width != 16u32 && width != 32u32 && width != 64u32 {
+            fail err_unsupported(op, "unsupported integer bit width $width")
+        }
+        if sign > 1u32 {
+            fail err_invalid("invalid OpTypeInt signedness $sign")
+        }
+        .Int { width, signed: sign == 1u32 }
+    } else if op == spirv_decode.Op.TYPE_FLOAT {
+        req_exact(w, 3, op)?
+        let width = w[2]
+        if width != 16u32 && width != 32u32 && width != 64u32 {
+            fail err_unsupported(op, "unsupported float bit width $width")
+        }
+        .Float { width }
+    } else if op == spirv_decode.Op.TYPE_VECTOR {
+        req_exact(w, 4, op)?
+        let elem = check_id(m.bound, w[2], op)?
+        let count = w[3]
+        if count < 2u32 || count > 4u32 {
+            fail err_unsupported(op, "unsupported vector component count $count")
+        }
+        .Vector { elem, count }
+    } else if op == spirv_decode.Op.TYPE_MATRIX {
+        req_exact(w, 4, op)?
+        let col_type = check_id(m.bound, w[2], op)?
+        let cols = w[3]
+        if cols < 2u32 || cols > 4u32 {
+            fail err_unsupported(op, "unsupported matrix column count $cols")
+        }
+        .Matrix { col_type, cols }
+    } else if op == spirv_decode.Op.TYPE_ARRAY {
+        req_exact(w, 4, op)?
+        .Array { elem: check_id(m.bound, w[2], op)?, len_id: check_id(m.bound, w[3], op)? }
+    } else if op == spirv_decode.Op.TYPE_RUNTIME_ARRAY {
+        req_exact(w, 3, op)?
+        .RuntimeArray { elem: check_id(m.bound, w[2], op)? }
+    } else if op == spirv_decode.Op.TYPE_STRUCT {
+        let members: Vec<u32> = Vec.with_capacity(w.len() - 2)
+        for i in 2u64..w.len() {
+            members.push(check_id(m.bound, w[i], op)?)
+        }
+        .Struct { members }
+    } else if op == spirv_decode.Op.TYPE_POINTER {
+        req_exact(w, 4, op)?
+        .Pointer { storage_class: w[2], pointee: check_id(m.bound, w[3], op)? }
+    } else if op == spirv_decode.Op.TYPE_FUNCTION {
+        req_min(w, 3, op)?
+        let ret = check_id(m.bound, w[2], op)?
+        let params: Vec<u32> = Vec.with_capacity(w.len() - 3)
+        for i in 3u64..w.len() {
+            params.push(check_id(m.bound, w[i], op)?)
+        }
+        .Function { ret, params }
+    } else if op == spirv_decode.Op.TYPE_IMAGE {
+        if w.len() != 9 && w.len() != 10 {
+            fail err_invalid("OpTypeImage requires 9 or 10 words, got ${w.len()}")
+        }
+        let sampled_type = check_id(m.bound, w[2], op)?
+        let dim = w[3]
+        let depth = w[4]
+        let arrayed = w[5]
+        let ms = w[6]
+        let sampled = w[7]
+        let format = w[8]
+        if depth > 2u32 || arrayed > 1u32 || ms > 1u32 || sampled > 2u32 {
+            fail err_invalid("invalid OpTypeImage operand flag")
+        }
+        let access: Option<u32> = if w.len() == 10 { .Some(w[9]) } else { .None }
+        .Image {
+            sampled_type
+            dim
+            depth
+            arrayed: arrayed == 1u32
+            ms: ms == 1u32
+            sampled
+            format
+            access
+        }
+    } else if op == spirv_decode.Op.TYPE_SAMPLER {
+        req_exact(w, 2, op)?
+        .Sampler
+    } else if op == spirv_decode.Op.TYPE_SAMPLED_IMAGE {
+        req_exact(w, 3, op)?
+        .SampledImage { image_type: check_id(m.bound, w[2], op)? }
+    } else {
+        fail err_unsupported(op, "unsupported type instruction op $op")
+    }
+    let idx = m.types.len()
+    m.types.push(TypeDef { id, kind })
+    m.type_idx.insert(id, idx)
+}
+
+priv fn parse_const_inst(mut m: SpvModule, op: u32, w: [u32]) fails { SpirvMslError } {
+    req_min(w, 3, op)?
+    let ty = check_id(m.bound, w[1], op)?
+    let id = define_id(mut m, w[2], op)?
+    let is_spec = op == spirv_decode.Op.SPEC_CONSTANT_TRUE
+        || op == spirv_decode.Op.SPEC_CONSTANT_FALSE
+        || op == spirv_decode.Op.SPEC_CONSTANT
+        || op == spirv_decode.Op.SPEC_CONSTANT_COMPOSITE
+    let val: ConstVal = if op == spirv_decode.Op.CONSTANT_TRUE
+        || op == spirv_decode.Op.SPEC_CONSTANT_TRUE
+    {
+        req_exact(w, 3, op)?
+        .Bool(true)
+    } else if op == spirv_decode.Op.CONSTANT_FALSE
+        || op == spirv_decode.Op.SPEC_CONSTANT_FALSE
+    {
+        req_exact(w, 3, op)?
+        .Bool(false)
+    } else if op == spirv_decode.Op.CONSTANT || op == spirv_decode.Op.SPEC_CONSTANT {
+        if w.len() == 4 {
+            .Scalar32(w[3])
+        } else if w.len() == 5 {
+            .Scalar64 { lo: w[3], hi: w[4] }
+        } else {
+            fail err_unsupported(op, "unsupported constant literal word width ${w.len() - 3}")
+        }
+    } else if op == spirv_decode.Op.CONSTANT_COMPOSITE
+        || op == spirv_decode.Op.SPEC_CONSTANT_COMPOSITE
+    {
+        let elems: Vec<u32> = Vec.with_capacity(w.len() - 3)
+        for i in 3u64..w.len() {
+            elems.push(check_id(m.bound, w[i], op)?)
+        }
+        .Composite(elems)
+    } else if op == spirv_decode.Op.CONSTANT_NULL {
+        req_exact(w, 3, op)?
+        .Null
+    } else if op == spirv_decode.Op.UNDEF {
+        req_exact(w, 3, op)?
+        .Undef
+    } else {
+        fail err_unsupported(op, "unsupported constant instruction op $op")
+    }
+    let idx = m.consts.len()
+    m.consts.push(ConstDef { id, ty, val, is_spec })
+    m.const_idx.insert(id, idx)
+    m.val_types.insert(id, ty)
+}
+
+priv fn parse_execution_mode(mut m: SpvModule, op: u32, w: [u32]) fails { SpirvMslError } {
+    req_min(w, 3, op)?
+    let target = check_id(m.bound, w[1], op)?
+    let mode = w[2]
+    let matched = false
+    for i in 0u64..m.entry_points.len() {
+        if m.entry_points[i].entry_id != target {
+            continue
+        }
+        matched = true
+        if op == spirv_decode.Op.EXECUTION_MODE_ID {
+            if mode == spirv_decode.ExecutionMode.LOCAL_SIZE_ID {
+                req_exact(w, 6, op)?
+                let sx = check_id(m.bound, w[3], op)?
+                let sy = check_id(m.bound, w[4], op)?
+                let sz = check_id(m.bound, w[5], op)?
+                m.entry_points[i].local_size_ids = .Some([sx, sy, sz])
+            } else {
+                fail err_unsupported(op, "unsupported OpExecutionModeId mode $mode")
+            }
+        } else if mode == spirv_decode.ExecutionMode.LOCAL_SIZE {
+            req_exact(w, 6, op)?
+            if w[3] == 0u32 || w[4] == 0u32 || w[5] == 0u32 {
+                fail err_invalid("LocalSize dimensions must be non-zero")
+            }
+            m.entry_points[i].local_size = .Some([w[3], w[4], w[5]])
+        } else if mode == SpvExecMode.ORIGIN_UPPER_LEFT {
+            req_exact(w, 3, op)?
+            m.entry_points[i].has_origin_upper_left = true
+        } else if mode == SpvExecMode.ORIGIN_LOWER_LEFT {
+            fail err_unsupported(op, "ExecutionMode OriginLowerLeft is not supported in MSL")
+        } else if mode == SpvExecMode.EARLY_FRAGMENT_TESTS {
+            req_exact(w, 3, op)?
+            m.entry_points[i].early_fragment_tests = true
+        } else if mode == SpvExecMode.DEPTH_REPLACING || mode == SpvExecMode.DEPTH_UNCHANGED {
+            req_exact(w, 3, op)?
+            m.entry_points[i].depth_replacing = true
+        } else if mode == SpvExecMode.DEPTH_GREATER {
+            req_exact(w, 3, op)?
+            m.entry_points[i].depth_replacing = true
+            m.entry_points[i].depth_mode = .Greater
+        } else if mode == SpvExecMode.DEPTH_LESS {
+            req_exact(w, 3, op)?
+            m.entry_points[i].depth_replacing = true
+            m.entry_points[i].depth_mode = .Less
+        } else {
+            fail err_unsupported(op, "unsupported ExecutionMode $mode")
+        }
+    }
+    if !matched {
+        fail err_invalid("OpExecutionMode targets unknown entry point %$target")
+    }
+}
+
+priv fn parse_module(stream: [u32]) -> SpvModule fails { SpirvMslError } {
+    let ver = stream[1]
+    let bound = stream[3]
+    let m = SpvModule.empty((ver >> 16) & 0xffu32, (ver >> 8) & 0xffu32, bound)
+    let saw_memory_model = false
+    let saw_shader_cap = false
+    let group_decos: Vec<Vec<RawDeco>> = []
+    let group_idx: Map<u32, u64> = Map.new()
+
+    let in_func = false
+    let cur_func_idx: u64 = 0
+    let in_block = false
+    let cur_block_idx: u64 = 0
+
+    let it = spirv_decode.instructions(stream)
+    while it.next() is .Some(inst) {
+        let op = inst.opcode
+        let w = inst.words
+        if is_debug_only_op(op) {
+            if op == spirv_decode.Op.NOP && w.len() != 1 {
+                fail err_invalid("OpNop must have word count 1")
+            }
+            if op == SpvOp.STRING {
+                req_min(w, 3, op)?
+                let _ = define_id(mut m, w[1], op)?
+            }
+            continue
+        }
+        if !in_func {
+            if op == spirv_decode.Op.CAPABILITY {
+                req_exact(w, 2, op)?
+                let cap = w[1]
+                if !is_supported_capability(cap) {
+                    let detail = if cap == SpvCap.FLOAT64 {
+                        "unsupported capability Float64 (10): MSL does not support double"
+                    } else {
+                        "unsupported capability ${capability_name(cap)} ($cap)"
+                    }
+                    fail err_unsupported(op, detail)
+                }
+                if cap == spirv_decode.Capability.SHADER {
+                    saw_shader_cap = true
+                }
+            } else if op == spirv_decode.Op.EXTENSION {
+                req_min(w, 2, op)?
+                let (ext, _) = decode_spv_str(w[1..], op)?
+                if !is_supported_extension(ext) {
+                    fail err_unsupported(op, "unsupported extension '$ext'")
+                }
+            } else if op == spirv_decode.Op.EXT_INST_IMPORT {
+                req_min(w, 3, op)?
+                let id = define_id(mut m, w[1], op)?
+                let (name, _) = decode_spv_str(w[2..], op)?
+                if name == "GLSL.std.450" {
+                    let _ = m.glsl_ext_ids.insert(id)
+                } else if name.starts_with("NonSemantic.") {
+                    let _ = m.non_semantic_ext_ids.insert(id)
+                } else {
+                    fail err_unsupported(op, "unsupported extended instruction set '$name'")
+                }
+            } else if op == spirv_decode.Op.MEMORY_MODEL {
+                req_exact(w, 3, op)?
+                if saw_memory_model {
+                    fail err_invalid("duplicate OpMemoryModel")
+                }
+                let addr = w[1]
+                let model = w[2]
+                if addr != spirv_decode.AddressingModel.LOGICAL {
+                    fail err_unsupported(op, "unsupported addressing model $addr")
+                }
+                if model != spirv_decode.MemoryModel.GLSL450
+                    && model != spirv_decode.MemoryModel.VULKAN
+                    && model != spirv_decode.MemoryModel.SIMPLE
+                {
+                    fail err_unsupported(op, "unsupported memory model $model")
+                }
+                saw_memory_model = true
+            } else if op == spirv_decode.Op.ENTRY_POINT {
+                req_min(w, 4, op)?
+                let exec_model = w[1]
+                let entry_id = check_id(bound, w[2], op)?
+                let (name, name_words) = decode_spv_str(w[3..], op)?
+                let iface_start = 3u64 + name_words
+                let interface_ids: Vec<u32> = []
+                for i in iface_start..w.len() {
+                    interface_ids.push(check_id(bound, w[i], op)?)
+                }
+                m.entry_points.push(EntryPointDef {
+                    exec_model
+                    entry_id
+                    name
+                    interface_ids
+                    local_size: .None
+                    local_size_ids: .None
+                    has_origin_upper_left: false
+                    early_fragment_tests: false
+                    depth_replacing: false
+                    depth_mode: .Any
+                })
+            } else if op == spirv_decode.Op.EXECUTION_MODE
+                || op == spirv_decode.Op.EXECUTION_MODE_ID
+            {
+                parse_execution_mode(mut m, op, w)?
+            } else if op == spirv_decode.Op.NAME {
+                req_min(w, 3, op)?
+                let target = check_id(bound, w[1], op)?
+                let (name, _) = decode_spv_str(w[2..], op)?
+                m.names.insert(target, name)
+            } else if op == spirv_decode.Op.MEMBER_NAME {
+                req_min(w, 4, op)?
+                let target = check_id(bound, w[1], op)?
+                let member = w[2]
+                let (name, _) = decode_spv_str(w[3..], op)?
+                m.member_names.insert(pack_pair(target, member), name)
+            } else if op == spirv_decode.Op.DECORATE {
+                req_min(w, 3, op)?
+                let target = check_id(bound, w[1], op)?
+                let kind = w[2]
+                if map_get_u64(group_idx, target) is .Some(gi) {
+                    group_decos[gi].push(RawDeco { kind, args: copy_words(w[3..]) })
+                } else {
+                    let di = ensure_deco(mut m, target)
+                    apply_decoration(mut m.decos[di], kind, w[3..], op)?
+                }
+            } else if op == spirv_decode.Op.MEMBER_DECORATE {
+                req_min(w, 4, op)?
+                let target = check_id(bound, w[1], op)?
+                let key = pack_pair(target, w[2])
+                let di = ensure_member_deco(mut m, key)
+                apply_decoration(mut m.member_decos[di], w[3], w[4..], op)?
+            } else if op == spirv_decode.Op.DECORATION_GROUP {
+                req_exact(w, 2, op)?
+                let gid = define_id(mut m, w[1], op)?
+                let gi = group_decos.len()
+                group_decos.push([])
+                group_idx.insert(gid, gi)
+            } else if op == spirv_decode.Op.GROUP_DECORATE {
+                req_min(w, 2, op)?
+                let gid = check_id(bound, w[1], op)?
+                let .Some(gi) = map_get_u64(group_idx, gid) else {
+                    fail err_invalid("OpGroupDecorate references unknown group %$gid")
+                }
+                for ti in 2u64..w.len() {
+                    let target = check_id(bound, w[ti], op)?
+                    let di = ensure_deco(mut m, target)
+                    for ri in 0u64..group_decos[gi].len() {
+                        apply_decoration(
+                            mut m.decos[di],
+                            group_decos[gi][ri].kind,
+                            group_decos[gi][ri].args,
+                            op,
+                        )?
+                    }
+                }
+            } else if op == spirv_decode.Op.GROUP_MEMBER_DECORATE {
+                req_min(w, 2, op)?
+                if ((w.len() - 2) & 1u64) != 0u64 {
+                    fail err_invalid("OpGroupMemberDecorate requires (struct, member) pairs")
+                }
+                let gid = check_id(bound, w[1], op)?
+                let .Some(gi) = map_get_u64(group_idx, gid) else {
+                    fail err_invalid("OpGroupMemberDecorate references unknown group %$gid")
+                }
+                let ti: u64 = 2
+                while ti < w.len() {
+                    let target = check_id(bound, w[ti], op)?
+                    let key = pack_pair(target, w[ti + 1])
+                    let di = ensure_member_deco(mut m, key)
+                    for ri in 0u64..group_decos[gi].len() {
+                        apply_decoration(
+                            mut m.member_decos[di],
+                            group_decos[gi][ri].kind,
+                            group_decos[gi][ri].args,
+                            op,
+                        )?
+                    }
+                    ti += 2
+                }
+            } else if op == spirv_decode.Op.DECORATE_STRING
+                || op == spirv_decode.Op.MEMBER_DECORATE_STRING
+            {
+                let kind_idx: u64 = if op == spirv_decode.Op.DECORATE_STRING { 2 } else { 3 }
+                req_min(w, kind_idx + 2, op)?
+                let kind = w[kind_idx]
+                if kind != SpvDeco.HLSL_SEMANTIC_GOOGLE && kind != SpvDeco.USER_TYPE_GOOGLE {
+                    fail err_unsupported(op, "unsupported string decoration $kind")
+                }
+            } else if spirv_decode.Op.is_type(op) {
+                parse_type_inst(mut m, op, w)?
+            } else if op == spirv_decode.Op.CONSTANT_TRUE
+                || op == spirv_decode.Op.CONSTANT_FALSE
+                || op == spirv_decode.Op.CONSTANT
+                || op == spirv_decode.Op.CONSTANT_COMPOSITE
+                || op == spirv_decode.Op.CONSTANT_NULL
+                || op == spirv_decode.Op.UNDEF
+                || op == spirv_decode.Op.SPEC_CONSTANT_TRUE
+                || op == spirv_decode.Op.SPEC_CONSTANT_FALSE
+                || op == spirv_decode.Op.SPEC_CONSTANT
+                || op == spirv_decode.Op.SPEC_CONSTANT_COMPOSITE
+            {
+                parse_const_inst(mut m, op, w)?
+            } else if op == spirv_decode.Op.SPEC_CONSTANT_OP {
+                fail err_unsupported(op, "OpSpecConstantOp is not supported")
+            } else if op == spirv_decode.Op.VARIABLE {
+                if w.len() != 4 && w.len() != 5 {
+                    fail err_invalid("OpVariable requires 4 or 5 words, got ${w.len()}")
+                }
+                let ptr_ty = check_id(bound, w[1], op)?
+                let id = define_id(mut m, w[2], op)?
+                let sc = w[3]
+                if sc == spirv_decode.StorageClass.FUNCTION {
+                    fail err_invalid("Function-storage OpVariable outside function body")
+                }
+                if sc != spirv_decode.StorageClass.UNIFORM
+                    && sc != spirv_decode.StorageClass.STORAGE_BUFFER
+                    && sc != spirv_decode.StorageClass.PUSH_CONSTANT
+                    && sc != spirv_decode.StorageClass.UNIFORM_CONSTANT
+                    && sc != spirv_decode.StorageClass.INPUT
+                    && sc != spirv_decode.StorageClass.OUTPUT
+                    && sc != spirv_decode.StorageClass.PRIVATE
+                    && sc != spirv_decode.StorageClass.WORKGROUP
+                {
+                    fail err_unsupported(op, "unsupported storage class $sc")
+                }
+                let init: Option<u32> = if w.len() == 5 {
+                    .Some(check_id(bound, w[4], op)?)
+                } else {
+                    .None
+                }
+                let gi = m.globals.len()
+                m.globals.push(VarDef { id, ptr_ty, storage_class: sc, init })
+                m.global_idx.insert(id, gi)
+                m.val_types.insert(id, ptr_ty)
+            } else if op == spirv_decode.Op.EXT_INST {
+                req_min(w, 5, op)?
+                let set_id = check_id(bound, w[3], op)?
+                if !m.non_semantic_ext_ids.contains(set_id) {
+                    fail err_unsupported(op, "module-scope OpExtInst requires NonSemantic.* set")
+                }
+                let _ = define_id(mut m, w[2], op)?
+            } else if op == spirv_decode.Op.FUNCTION {
+                req_exact(w, 5, op)?
+                let ret_ty = check_id(bound, w[1], op)?
+                let id = define_id(mut m, w[2], op)?
+                let fn_ty = check_id(bound, w[4], op)?
+                cur_func_idx = m.funcs.len()
+                m.funcs.push(FuncDef {
+                    id
+                    ret_ty
+                    fn_ty
+                    params: []
+                    locals: []
+                    blocks: []
+                    block_idx: Map.new()
+                })
+                m.func_idx.insert(id, cur_func_idx)
+                in_func = true
+                in_block = false
+            } else {
+                fail err_unsupported(op, "unsupported module-scope opcode $op")
+            }
+        } else {
+            if op == spirv_decode.Op.FUNCTION_END {
+                req_exact(w, 1, op)?
+                if in_block {
+                    fail err_invalid("OpFunctionEnd reached inside unterminated block")
+                }
+                in_func = false
+            } else if op == spirv_decode.Op.FUNCTION_PARAMETER {
+                req_exact(w, 3, op)?
+                if !m.funcs[cur_func_idx].blocks.is_empty() {
+                    fail err_invalid("OpFunctionParameter after first OpLabel")
+                }
+                let ty = check_id(bound, w[1], op)?
+                let id = define_id(mut m, w[2], op)?
+                m.funcs[cur_func_idx].params.push(ParamDef { id, ty })
+                m.val_types.insert(id, ty)
+            } else if op == spirv_decode.Op.LABEL {
+                req_exact(w, 2, op)?
+                if in_block {
+                    fail err_invalid("OpLabel before previous block terminator")
+                }
+                let label = define_id(mut m, w[1], op)?
+                cur_block_idx = m.funcs[cur_func_idx].blocks.len()
+                m.funcs[cur_func_idx].blocks.push(BlockDef {
+                    label
+                    phis: []
+                    insts: []
+                    merge: .None
+                    term: RawInst { op: 0u32, words: [] }
+                    has_term: false
+                })
+                m.funcs[cur_func_idx].block_idx.insert(label, cur_block_idx)
+                in_block = true
+            } else if !in_block {
+                fail err_invalid("instruction op $op inside function outside a basic block")
+            } else if op == spirv_decode.Op.VARIABLE {
+                if w.len() != 4 && w.len() != 5 {
+                    fail err_invalid("OpVariable requires 4 or 5 words, got ${w.len()}")
+                }
+                if cur_block_idx != 0 {
+                    fail err_invalid("Function-storage OpVariable must appear in entry block")
+                }
+                let ptr_ty = check_id(bound, w[1], op)?
+                let id = define_id(mut m, w[2], op)?
+                let sc = w[3]
+                if sc != spirv_decode.StorageClass.FUNCTION {
+                    fail err_invalid("non-Function OpVariable (storage class $sc) inside function")
+                }
+                let init: Option<u32> = if w.len() == 5 {
+                    .Some(check_id(bound, w[4], op)?)
+                } else {
+                    .None
+                }
+                m.funcs[cur_func_idx].locals.push(VarDef { id, ptr_ty, storage_class: sc, init })
+                m.val_types.insert(id, ptr_ty)
+            } else if op == spirv_decode.Op.PHI {
+                req_min(w, 3, op)?
+                if ((w.len() - 3) & 1u64) != 0u64 {
+                    fail err_invalid("OpPhi requires (value, block) pairs")
+                }
+                let ty = check_id(bound, w[1], op)?
+                let id = define_id(mut m, w[2], op)?
+                let vals: Vec<u32> = []
+                let blks: Vec<u32> = []
+                let pi: u64 = 3
+                while pi < w.len() {
+                    vals.push(check_id(bound, w[pi], op)?)
+                    blks.push(check_id(bound, w[pi + 1], op)?)
+                    pi += 2
+                }
+                m.funcs[cur_func_idx].blocks[cur_block_idx].phis.push(PhiDef {
+                    id
+                    ty
+                    values: vals
+                    blocks: blks
+                })
+                m.val_types.insert(id, ty)
+            } else if op == SpvOp.SELECTION_MERGE {
+                req_exact(w, 3, op)?
+                let merge = check_id(bound, w[1], op)?
+                if m.funcs[cur_func_idx].blocks[cur_block_idx].merge.is_some() {
+                    fail err_invalid("multiple merge instructions in one block")
+                }
+                m.funcs[cur_func_idx].blocks[cur_block_idx].merge = .Some(.Selection { merge })
+            } else if op == SpvOp.LOOP_MERGE {
+                req_min(w, 4, op)?
+                let merge = check_id(bound, w[1], op)?
+                let cont = check_id(bound, w[2], op)?
+                if m.funcs[cur_func_idx].blocks[cur_block_idx].merge.is_some() {
+                    fail err_invalid("multiple merge instructions in one block")
+                }
+                m.funcs[cur_func_idx].blocks[cur_block_idx].merge = .Some(.Loop {
+                    merge
+                    continue_target: cont
+                })
+            } else if is_terminator_op(op) {
+                if op == spirv_decode.Op.BRANCH {
+                    req_exact(w, 2, op)?
+                    let _ = check_id(bound, w[1], op)?
+                } else if op == SpvOp.BRANCH_CONDITIONAL {
+                    req_min(w, 4, op)?
+                    let _ = check_id(bound, w[1], op)?
+                    let _ = check_id(bound, w[2], op)?
+                    let _ = check_id(bound, w[3], op)?
+                } else if op == SpvOp.SWITCH {
+                    req_min(w, 3, op)?
+                    let _ = check_id(bound, w[1], op)?
+                    let _ = check_id(bound, w[2], op)?
+                } else if op == SpvOp.RETURN_VALUE {
+                    req_exact(w, 2, op)?
+                    let _ = check_id(bound, w[1], op)?
+                } else {
+                    req_exact(w, 1, op)?
+                }
+                m.funcs[cur_func_idx].blocks[cur_block_idx].term = RawInst {
+                    op
+                    words: copy_words(w)
+                }
+                m.funcs[cur_func_idx].blocks[cur_block_idx].has_term = true
+                in_block = false
+            } else if op == spirv_decode.Op.EXT_INST {
+                req_min(w, 5, op)?
+                let ty = check_id(bound, w[1], op)?
+                let id = define_id(mut m, w[2], op)?
+                let set_id = check_id(bound, w[3], op)?
+                if !m.non_semantic_ext_ids.contains(set_id) {
+                    m.val_types.insert(id, ty)
+                    m.funcs[cur_func_idx].blocks[cur_block_idx].insts.push(RawInst {
+                        op
+                        words: copy_words(w)
+                    })
+                }
+            } else if op == spirv_decode.Op.UNDEF {
+                parse_const_inst(mut m, op, w)?
+            } else {
+                if !spirv_decode.Op.is_known(op) {
+                    fail err_unsupported(op, "unknown SPIR-V opcode $op")
+                }
+                if m.funcs[cur_func_idx].blocks[cur_block_idx].merge.is_some() {
+                    fail err_invalid("merge instruction must immediately precede terminator")
+                }
+                if block_inst_has_result(op) {
+                    req_min(w, 3, op)?
+                    let ty = check_id(bound, w[1], op)?
+                    let id = define_id(mut m, w[2], op)?
+                    m.val_types.insert(id, ty)
+                }
+                m.funcs[cur_func_idx].blocks[cur_block_idx].insts.push(RawInst {
+                    op
+                    words: copy_words(w)
+                })
+            }
+        }
+    }
+
+    if in_func {
+        fail err_invalid("unterminated OpFunction (missing OpFunctionEnd)")
+    }
+    if !saw_memory_model {
+        fail err_invalid("missing required OpMemoryModel")
+    }
+    if !saw_shader_cap {
+        fail err_invalid("missing required OpCapability Shader")
+    }
+    validate_module(mut m)?
+    m
+}
+
+priv fn get_type_idx(m: SpvModule, id: u32) -> u64 fails { SpirvMslError } {
+    match map_get_u64(m.type_idx, id) {
+        .Some(i) => i
+        .None => fail err_invalid("unknown type ID %$id")
+    }
+}
+
+priv fn const_u32_val(m: SpvModule, id: u32) -> u32 fails { SpirvMslError } {
+    let .Some(ci) = map_get_u64(m.const_idx, id) else {
+        fail err_invalid("expected integer constant for ID %$id")
+    }
+    let ti = get_type_idx(m, m.consts[ci].ty)?
+    match m.types[ti].kind {
+        .Int { width, .. } => {
+            if width > 32u32 {
+                fail err_unsupported(0u32, "64-bit integer constant %$id where 32-bit is required")
+            }
+        }
+        _ => fail err_invalid("constant %$id is not an integer scalar")
+    }
+    match m.consts[ci].val {
+        .Scalar32(v) => v
+        .Null => 0u32
+        _ => fail err_invalid("constant %$id is not a scalar integer literal")
+    }
+}
+
+priv fn check_struct_acyclic(m: SpvModule, tid: u32, mut state: Map<u32, u32>) fails { SpirvMslError } {
+    if map_get_u32(state, tid) is .Some(st) {
+        if st == 1u32 {
+            fail err_invalid("cyclic aggregate type involving %$tid")
+        }
+        return
+    }
+    let ti = get_type_idx(m, tid)?
+    state.insert(tid, 1u32)
+    match m.types[ti].kind {
+        .Struct { members } => {
+            for mi in 0u64..members.len() {
+                check_struct_acyclic(m, members[mi], mut state)?
+            }
+        }
+        .Array { elem, .. } | .RuntimeArray { elem } => {
+            check_struct_acyclic(m, elem, mut state)?
+        }
+        _ => {}
+    }
+    state.insert(tid, 2u32)
+}
+
+priv fn validate_var_type(m: SpvModule, v: VarDef) fails { SpirvMslError } {
+    let ti = get_type_idx(m, v.ptr_ty)?
+    match m.types[ti].kind {
+        .Pointer { storage_class, pointee } => {
+            if storage_class != v.storage_class {
+                fail err_invalid("OpVariable %${v.id} storage class mismatch with pointer type")
+            }
+            let _ = get_type_idx(m, pointee)?
+        }
+        _ => fail err_invalid("OpVariable %${v.id} type is not OpTypePointer")
+    }
+    if v.init is .Some(init_id) {
+        if !m.const_idx.contains(init_id) {
+            fail err_invalid("OpVariable %${v.id} initializer %$init_id is not a constant")
+        }
+    }
+}
+
+priv fn validate_module(mut m: SpvModule) fails { SpirvMslError } {
+    // Validate types and resolve array lengths.
+    for i in 0u64..m.types.len() {
+        let tid = m.types[i].id
+        match m.types[i].kind {
+            .Vector { elem, .. } => {
+                let ei = get_type_idx(m, elem)?
+                if !(m.types[ei].kind is .Bool | .Int { .. } | .Float { .. }) {
+                    fail err_invalid("OpTypeVector %$tid element must be scalar")
+                }
+            }
+            .Matrix { col_type, .. } => {
+                let ci = get_type_idx(m, col_type)?
+                match m.types[ci].kind {
+                    .Vector { elem, .. } => {
+                        let ei = get_type_idx(m, elem)?
+                        if !(m.types[ei].kind is .Float { .. }) {
+                            fail err_invalid("OpTypeMatrix %$tid element must be float")
+                        }
+                    }
+                    _ => fail err_invalid("OpTypeMatrix %$tid column type must be OpTypeVector")
+                }
+            }
+            .Array { elem, len_id } => {
+                let _ = get_type_idx(m, elem)?
+                let len = const_u32_val(m, len_id)?
+                if len == 0u32 {
+                    fail err_invalid("OpTypeArray %$tid length must be positive")
+                }
+                m.array_lens.insert(tid, len)
+            }
+            .RuntimeArray { elem } => {
+                let _ = get_type_idx(m, elem)?
+            }
+            .Struct { members } => {
+                for mi in 0u64..members.len() {
+                    let _ = get_type_idx(m, members[mi])?
+                }
+            }
+            .Pointer { pointee, .. } => {
+                let _ = get_type_idx(m, pointee)?
+            }
+            .Function { ret, params } => {
+                let _ = get_type_idx(m, ret)?
+                for pi in 0u64..params.len() {
+                    let _ = get_type_idx(m, params[pi])?
+                }
+            }
+            .Image { sampled_type, .. } => {
+                let _ = get_type_idx(m, sampled_type)?
+            }
+            .SampledImage { image_type } => {
+                let ii = get_type_idx(m, image_type)?
+                if !(m.types[ii].kind is .Image { .. }) {
+                    fail err_invalid("OpTypeSampledImage %$tid must wrap OpTypeImage")
+                }
+            }
+            _ => {}
+        }
+    }
+    let visit: Map<u32, u32> = Map.new()
+    for i in 0u64..m.types.len() {
+        check_struct_acyclic(m, m.types[i].id, mut visit)?
+    }
+
+    // Validate constants and resolve optional BuiltIn WorkgroupSize constant.
+    for i in 0u64..m.consts.len() {
+        let _ = get_type_idx(m, m.consts[i].ty)?
+        let cid = m.consts[i].id
+        if map_get_u64(m.deco_idx, cid) is .Some(di) {
+            if m.decos[di].built_in == .Some(spirv_decode.BuiltIn.WORKGROUP_SIZE) {
+                match m.consts[i].val {
+                    .Composite(elems) if elems.len() == 3 => {
+                        let sx = const_u32_val(m, elems[0])?
+                        let sy = const_u32_val(m, elems[1])?
+                        let sz = const_u32_val(m, elems[2])?
+                        if sx == 0u32 || sy == 0u32 || sz == 0u32 {
+                            fail err_invalid("BuiltIn WorkgroupSize must be non-zero")
+                        }
+                        m.workgroup_size_builtin = .Some([sx, sy, sz])
+                    }
+                    _ => fail err_invalid("BuiltIn WorkgroupSize must be a 3-element integer composite")
+                }
+            }
+        }
+    }
+
+    // Resolve LocalSizeId execution modes.
+    for i in 0u64..m.entry_points.len() {
+        if m.entry_points[i].local_size_ids is .Some(ids) {
+            let sx = const_u32_val(m, ids[0])?
+            let sy = const_u32_val(m, ids[1])?
+            let sz = const_u32_val(m, ids[2])?
+            if sx == 0u32 || sy == 0u32 || sz == 0u32 {
+                fail err_invalid("LocalSizeId dimensions must be non-zero")
+            }
+            m.entry_points[i].local_size = .Some([sx, sy, sz])
+        }
+    }
+
+    for i in 0u64..m.globals.len() {
+        validate_var_type(m, m.globals[i])?
+    }
+
+    // Validate functions, block targets, and entry-point signatures.
+    for fi in 0u64..m.funcs.len() {
+        let fti = get_type_idx(m, m.funcs[fi].fn_ty)?
+        match m.types[fti].kind {
+            .Function { ret, params } => {
+                if ret != m.funcs[fi].ret_ty || params.len() != m.funcs[fi].params.len() {
+                    fail err_invalid("OpFunction %${m.funcs[fi].id} disagrees with OpTypeFunction")
+                }
+                for pi in 0u64..params.len() {
+                    if params[pi] != m.funcs[fi].params[pi].ty {
+                        fail err_invalid("OpFunctionParameter type mismatch in %${m.funcs[fi].id}")
+                    }
+                }
+            }
+            _ => fail err_invalid("OpFunction %${m.funcs[fi].id} does not use OpTypeFunction")
+        }
+        for li in 0u64..m.funcs[fi].locals.len() {
+            validate_var_type(m, m.funcs[fi].locals[li])?
+        }
+        for bi in 0u64..m.funcs[fi].blocks.len() {
+            let blk = m.funcs[fi].blocks[bi]
+            if !blk.has_term {
+                fail err_invalid("block %${blk.label} lacks a terminator")
+            }
+            if blk.merge is .Some(mg) {
+                match mg {
+                    .Selection { merge } => {
+                        if !m.funcs[fi].block_idx.contains(merge) {
+                            fail err_invalid("OpSelectionMerge target %$merge not in function")
+                        }
+                    }
+                    .Loop { merge, continue_target } => {
+                        if !m.funcs[fi].block_idx.contains(merge)
+                            || !m.funcs[fi].block_idx.contains(continue_target)
+                        {
+                            fail err_invalid("OpLoopMerge target not in function")
+                        }
+                    }
+                }
+            }
+            let top = blk.term.op
+            let tw = blk.term.words
+            if top == spirv_decode.Op.BRANCH {
+                if !m.funcs[fi].block_idx.contains(tw[1]) {
+                    fail err_invalid("OpBranch target %${tw[1]} not in function")
+                }
+            } else if top == SpvOp.BRANCH_CONDITIONAL {
+                if !m.funcs[fi].block_idx.contains(tw[2])
+                    || !m.funcs[fi].block_idx.contains(tw[3])
+                {
+                    fail err_invalid("OpBranchConditional target not in function")
+                }
+            } else if top == SpvOp.SWITCH {
+                if !m.funcs[fi].block_idx.contains(tw[2]) {
+                    fail err_invalid("OpSwitch default target %${tw[2]} not in function")
+                }
+                let sel_ty = map_get_u32(m.val_types, tw[1]) ?? 0u32
+                let lit_words = if sel_ty != 0u32 {
+                    let sti = get_type_idx(m, sel_ty)?
+                    match m.types[sti].kind {
+                        .Int { width: 64u32, .. } => 2u64
+                        _ => 1u64
+                    }
+                } else {
+                    1u64
+                }
+                let step = lit_words + 1u64
+                if ((tw.len() - 3) % step) != 0u64 {
+                    fail err_invalid("OpSwitch literal/target operand count mismatch")
+                }
+                let si: u64 = 3
+                while si < tw.len() {
+                    let tgt = check_id(m.bound, tw[si + lit_words], top)?
+                    if !m.funcs[fi].block_idx.contains(tgt) {
+                        fail err_invalid("OpSwitch case target %$tgt not in function")
+                    }
+                    si += step
+                }
+            }
+            for pi in 0u64..blk.phis.len() {
+                for ki in 0u64..blk.phis[pi].blocks.len() {
+                    let pb = blk.phis[pi].blocks[ki]
+                    if !m.funcs[fi].block_idx.contains(pb) {
+                        fail err_invalid("OpPhi incoming block %$pb not in function")
+                    }
+                }
+            }
+        }
+    }
+
+    for ei in 0u64..m.entry_points.len() {
+        let ep_id = m.entry_points[ei].entry_id
+        let .Some(fi) = map_get_u64(m.func_idx, ep_id) else {
+            fail err_invalid("OpEntryPoint references unknown function %$ep_id")
+        }
+        let rti = get_type_idx(m, m.funcs[fi].ret_ty)?
+        if !(m.types[rti].kind is .Void) || !m.funcs[fi].params.is_empty() {
+            fail err_invalid("entry-point function %$ep_id must have signature void()")
+        }
+        if m.funcs[fi].blocks.is_empty() {
+            fail err_invalid("entry-point function %$ep_id has no body")
+        }
+    }
+}
+
+/// Reachability & per-function transitive global-variable usage for the selected entry point.
+priv struct CallGraph {
+    /// Helper function indices in callee-before-caller topological order (excludes entry point).
+    helpers: Vec<u64>
+    /// Map from `func_id` to `used_globals_sets` index.
+    fn_globals_idx: Map<u32, u64>
+    used_globals_sets: Vec<Set<u32>>
+    /// Global `OpVariable` IDs of `Image` / `SampledImage` used with `OpImageSampleDref*`.
+    depth_compared_vars: Set<u32>
+    /// Global `OpVariable` IDs that are accessed via `OpAtomic*`.
+    atomic_vars: Set<u32>
+    /// Accessed `(var_id, member_idx)` packed keys for interface struct blocks (`gl_PerVertex`).
+    accessed_iface_members: Set<u64>
+}
+
+priv fn build_call_graph(m: SpvModule, ep_idx: u64) -> CallGraph fails { SpirvMslError } {
+    let ep_fn_id = m.entry_points[ep_idx].entry_id
+    let .Some(ep_fi) = map_get_u64(m.func_idx, ep_fn_id) else {
+        fail err_invalid("missing entry point function %$ep_fn_id")
+    }
+    let cg = CallGraph {
+        helpers: []
+        fn_globals_idx: Map.new()
+        used_globals_sets: []
+        depth_compared_vars: Set.new()
+        atomic_vars: Set.new()
+        accessed_iface_members: Set.new()
+    }
+    let state: Map<u32, u32> = Map.new()
+    let order: Vec<u64> = []
+    visit_call_dfs(m, ep_fi, mut state, mut order, mut cg)?
+    for i in 0u64..order.len() {
+        if order[i] != ep_fi {
+            cg.helpers.push(order[i])
+        }
+    }
+    cg
+}
+
+priv fn record_id_if_global(m: SpvModule, id: u32, mut set: Set<u32>) {
+    if m.global_idx.contains(id) {
+        let _ = set.insert(id)
+    }
+}
+
+priv fn visit_call_dfs(
+    m: SpvModule,
+    fi: u64,
+    mut state: Map<u32, u32>,
+    mut order: Vec<u64>,
+    mut cg: CallGraph,
+) fails { SpirvMslError } {
+    let fid = m.funcs[fi].id
+    if map_get_u32(state, fid) is .Some(st) {
+        if st == 1u32 {
+            fail err_unsupported(spirv_decode.Op.FUNCTION_CALL, "recursive function calls are not supported in MSL")
+        }
+        return
+    }
+    if m.funcs[fi].blocks.is_empty() {
+        fail err_unsupported(spirv_decode.Op.FUNCTION, "called function %$fid has no body")
+    }
+    state.insert(fid, 1u32)
+    let used: Set<u32> = Set.new()
+    let callees: Vec<u32> = []
+    // Track simple ID -> origin global var ID for depth-compare, atomic, and interface-member scans.
+    let origin_var: Map<u32, u32> = Map.new()
+    let sampled_origin: Map<u32, u32> = Map.new()
+
+    for bi in 0u64..m.funcs[fi].blocks.len() {
+        let blk = m.funcs[fi].blocks[bi]
+        for pi in 0u64..blk.phis.len() {
+            for ki in 0u64..blk.phis[pi].values.len() {
+                record_id_if_global(m, blk.phis[pi].values[ki], mut used)
+            }
+        }
+        for ii in 0u64..blk.insts.len() {
+            let inst = blk.insts[ii]
+            let op = inst.op
+            let w = inst.words
+            let start: u64 = if block_inst_has_result(op) { 3 } else { 1 }
+            // Skip literal operands of instructions that take raw integers/masks rather than IDs.
+            if op == spirv_decode.Op.FUNCTION_CALL {
+                req_min(w, 4, op)?
+                let callee = check_id(m.bound, w[3], op)?
+                callees.push(callee)
+                for ai in 4u64..w.len() {
+                    record_id_if_global(m, w[ai], mut used)
+                }
+            } else if op == spirv_decode.Op.ACCESS_CHAIN
+                || op == spirv_decode.Op.IN_BOUNDS_ACCESS_CHAIN
+            {
+                req_min(w, 4, op)?
+                let base = w[3]
+                record_id_if_global(m, base, mut used)
+                let root: Option<u32> = if m.global_idx.contains(base) {
+                    .Some(base)
+                } else {
+                    map_get_u32(origin_var, base)
+                }
+                if root is .Some(rv) {
+                    origin_var.insert(w[2], rv)
+                    if m.global_idx.contains(base) && w.len() >= 5 {
+                        if (try const_u32_val(m, w[4])).ok() is .Some(mi) {
+                            let _ = cg.accessed_iface_members.insert(pack_pair(rv, mi))
+                        }
+                    }
+                }
+                for ai in 4u64..w.len() {
+                    record_id_if_global(m, w[ai], mut used)
+                }
+            } else if op == spirv_decode.Op.LOAD {
+                req_min(w, 4, op)?
+                let ptr = w[3]
+                record_id_if_global(m, ptr, mut used)
+                if m.global_idx.contains(ptr) {
+                    origin_var.insert(w[2], ptr)
+                    sampled_origin.insert(w[2], ptr)
+                } else if map_get_u32(origin_var, ptr) is .Some(rv) {
+                    origin_var.insert(w[2], rv)
+                    sampled_origin.insert(w[2], rv)
+                }
+            } else if op == SpvOp.SAMPLED_IMAGE && w.len() == 5 {
+                if map_get_u32(origin_var, w[3]) is .Some(rv) {
+                    sampled_origin.insert(w[2], rv)
+                }
+            } else if op == SpvOp.IMAGE && w.len() == 4 {
+                if map_get_u32(sampled_origin, w[3]) is .Some(rv) {
+                    origin_var.insert(w[2], rv)
+                }
+            } else if (op == spirv_decode.Op.IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+                || op == spirv_decode.Op.IMAGE_SAMPLE_DREF_IMPLICIT_LOD)
+                && w.len() >= 4
+            {
+                if map_get_u32(sampled_origin, w[3]) is .Some(rv) {
+                    let _ = cg.depth_compared_vars.insert(rv)
+                }
+            } else if is_atomic_op(op) {
+                let ptr_idx: u64 = if op == spirv_decode.Op.ATOMIC_STORE { 1 } else { 3 }
+                if w.len() > ptr_idx {
+                    let ptr = w[ptr_idx]
+                    record_id_if_global(m, ptr, mut used)
+                    if m.global_idx.contains(ptr) {
+                        let _ = cg.atomic_vars.insert(ptr)
+                    } else if map_get_u32(origin_var, ptr) is .Some(rv) {
+                        let _ = cg.atomic_vars.insert(rv)
+                    }
+                }
+            } else if op == spirv_decode.Op.COPY_OBJECT && w.len() == 4 {
+                record_id_if_global(m, w[3], mut used)
+                if m.global_idx.contains(w[3]) {
+                    origin_var.insert(w[2], w[3])
+                } else if map_get_u32(origin_var, w[3]) is .Some(rv) {
+                    origin_var.insert(w[2], rv)
+                }
+                if map_get_u32(sampled_origin, w[3]) is .Some(rv) {
+                    sampled_origin.insert(w[2], rv)
+                }
+            } else if op == spirv_decode.Op.STORE && w.len() >= 3 {
+                record_id_if_global(m, w[1], mut used)
+                record_id_if_global(m, w[2], mut used)
+            } else if op == spirv_decode.Op.ARRAY_LENGTH && w.len() == 5 {
+                record_id_if_global(m, w[3], mut used)
+            } else if op == spirv_decode.Op.COMPOSITE_EXTRACT && w.len() >= 4 {
+                record_id_if_global(m, w[3], mut used)
+            } else if op == spirv_decode.Op.COMPOSITE_INSERT && w.len() >= 5 {
+                record_id_if_global(m, w[3], mut used)
+                record_id_if_global(m, w[4], mut used)
+            } else if op == SpvOp.VECTOR_SHUFFLE && w.len() >= 5 {
+                record_id_if_global(m, w[3], mut used)
+                record_id_if_global(m, w[4], mut used)
+            } else if op == spirv_decode.Op.EXT_INST && w.len() >= 5 {
+                for ai in 5u64..w.len() {
+                    record_id_if_global(m, w[ai], mut used)
+                }
+            } else {
+                for ai in start..w.len() {
+                    record_id_if_global(m, w[ai], mut used)
+                }
+            }
+        }
+        let tw = blk.term.words
+        if blk.term.op == SpvOp.RETURN_VALUE && tw.len() == 2 {
+            record_id_if_global(m, tw[1], mut used)
+        }
+    }
+
+    for ci in 0u64..callees.len() {
+        let callee_id = callees[ci]
+        let .Some(cfi) = map_get_u64(m.func_idx, callee_id) else {
+            fail err_invalid("OpFunctionCall references unknown function %$callee_id")
+        }
+        visit_call_dfs(m, cfi, mut state, mut order, mut cg)?
+        if map_get_u64(cg.fn_globals_idx, callee_id) is .Some(cgi) {
+            let items = cg.used_globals_sets[cgi].items_view()
+            for k in 0u64..items.len() {
+                let _ = used.insert(items[k])
+            }
+        }
+    }
+
+    let gi = cg.used_globals_sets.len()
+    cg.used_globals_sets.push(used)
+    cg.fn_globals_idx.insert(fid, gi)
+    state.insert(fid, 2u32)
+    order.push(fi)
+}
+
+priv fn is_atomic_op(op: u32) -> bool {
+    op == spirv_decode.Op.ATOMIC_LOAD
+        || op == spirv_decode.Op.ATOMIC_STORE
+        || op == spirv_decode.Op.ATOMIC_EXCHANGE
+        || op == spirv_decode.Op.ATOMIC_I_ADD
+        || op == spirv_decode.Op.ATOMIC_I_SUB
+        || op == spirv_decode.Op.ATOMIC_S_MIN
+        || op == spirv_decode.Op.ATOMIC_U_MIN
+        || op == spirv_decode.Op.ATOMIC_S_MAX
+        || op == spirv_decode.Op.ATOMIC_U_MAX
+        || op == spirv_decode.Op.ATOMIC_AND
+        || op == spirv_decode.Op.ATOMIC_OR
+        || op == spirv_decode.Op.ATOMIC_XOR
+}
+
+priv fn get_deco_opt(m: SpvModule, id: u32) -> Option<u64> {
+    map_get_u64(m.deco_idx, id)
+}
+
+priv fn get_member_deco_opt(m: SpvModule, struct_id: u32, member: u32) -> Option<u64> {
+    map_get_u64_key_u64(m.member_deco_idx, pack_pair(struct_id, member))
+}
+
+priv fn pointee_type_of(m: SpvModule, ptr_ty: u32) -> u32 fails { SpirvMslError } {
+    let ti = get_type_idx(m, ptr_ty)?
+    match m.types[ti].kind {
+        .Pointer { pointee, .. } => pointee
+        _ => fail err_invalid("expected pointer type for %$ptr_ty")
+    }
+}

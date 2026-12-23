@@ -1,0 +1,352 @@
+/// Public API, translation options, reflection structs, error mapping, and entry points
+/// for the pure-Blood SPIR-V 1.0-1.6 to MSL 3.2/4.0 translator.
+namespace spirv_msl
+
+/// Error returned when decoding, validating, or translating a SPIR-V module to MSL.
+@derive(Eq, Show)
+pub enum SpirvMslError {
+    Invalid { message: str }
+    Unsupported { op: u32, message: str }
+}
+
+/// True when `e` denotes an unsupported (rather than malformed) SPIR-V construct.
+pub fn SpirvMslError.is_unsupported(e: SpirvMslError) -> bool {
+    e is .Unsupported { .. }
+}
+
+/// Return a human-readable diagnostic message for `e`.
+pub fn SpirvMslError.message(e: SpirvMslError) -> str {
+    match e {
+        .Invalid { message } => "invalid SPIR-V: $message"
+        .Unsupported { op, message } => "unsupported SPIR-V (op $op): $message"
+    }
+}
+
+priv fn err_invalid(message: str) -> SpirvMslError {
+    .Invalid { message: message.clone() }
+}
+
+priv fn err_unsupported(op: u32, message: str) -> SpirvMslError {
+    .Unsupported { op, message: message.clone() }
+}
+
+/// Resource binding classification reported in `MslTranslation.bindings`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum BindingKind {
+    UniformBuffer
+    StorageBuffer
+    Texture
+    Sampler
+    StorageTexture
+}
+
+/// Optional explicit Vulkan `(set, binding)` to Metal resource-index override.
+@derive(Copy, Eq, Hash, Show)
+pub struct BindingMapEntry {
+    pub set: u32
+    pub binding: u32
+    pub msl_index: u32
+}
+
+/// Options controlling SPIR-V to MSL translation.
+/// `msl_version` uses Apple's packed `MTLLanguageVersion` encoding (e.g. `0x0003_0002`
+/// for MSL 3.2, `0x0004_0000` for MSL 4.0); `0` defaults to MSL 4.0.
+@derive(Eq, Show)
+pub struct TranslateOptions {
+    pub entry_point: Option<str> = .None
+    pub msl_version: u32 = 0x0004_0000u32
+    pub flip_vertex_y: bool = false
+    pub clamp_vertex_depth: bool = false
+    pub push_constant_buffer_index: u32 = 30u32
+    pub binding_map: Vec<BindingMapEntry> = []
+}
+
+/// Construct default translation options targeting MSL 4.0 with push constants at buffer 30.
+pub fn TranslateOptions.default() -> TranslateOptions {
+    TranslateOptions {}
+}
+
+/// Reflected descriptor-set binding mapped to its Metal `[[buffer/texture/sampler(i)]]` slot.
+@derive(Eq, Show)
+pub struct ReflectedBinding {
+    pub set: u32
+    pub binding: u32
+    pub kind: BindingKind
+    pub msl_index: u32
+    pub name: str
+}
+
+/// Reflected vertex shader `[[attribute(location)]]` input.
+@derive(Eq, Show)
+pub struct VertexInput {
+    pub location: u32
+    pub msl_type: str
+    pub name: str
+}
+
+/// Reflected fragment shader `[[color(location)]]` output.
+@derive(Eq, Show)
+pub struct FragmentOutput {
+    pub location: u32
+    pub msl_type: str
+    pub name: str
+}
+
+/// Result of translating one SPIR-V entry point to MSL source plus resource reflection.
+@derive(Eq, Show)
+pub struct MslTranslation {
+    pub stage: shader_types.ShaderStage
+    pub entry_point: str
+    pub msl: str
+    pub workgroup_size: (u32, u32, u32)
+    pub bindings: Vec<ReflectedBinding>
+    pub push_constant_size: u32
+    pub vertex_inputs: Vec<VertexInput>
+    pub fragment_outputs: Vec<FragmentOutput>
+}
+
+priv fn map_spirv_error(e: spirv_decode.SpirvError) -> SpirvMslError {
+    if e.is_unsupported() {
+        let op: u32 = match e {
+            .UnsupportedOpcode { opcode, .. } => opcode
+            .UnsupportedDecoration { .. } => spirv_decode.Op.DECORATE
+            .UnsupportedMemoryModel { .. } => spirv_decode.Op.MEMORY_MODEL
+            .UnsupportedImageOperands { opcode, .. } => opcode
+            .UnsupportedMemorySemantics { opcode, .. } => opcode
+            .UnsupportedAtomicCompareExchange { .. } => spirv_decode.Op.ATOMIC_COMPARE_EXCHANGE
+            .UnsupportedExecutionModeId { .. } => spirv_decode.Op.EXECUTION_MODE_ID
+            _ => 0u32
+        }
+        err_unsupported(op, std.text.show(e))
+    } else {
+        err_invalid(std.text.show(e))
+    }
+}
+
+/// Translate host-endian SPIR-V 1.0-1.6 words into MSL source and reflection metadata.
+pub fn translate(words: [u32], opts: TranslateOptions) -> MslTranslation fails { SpirvMslError } {
+    try { spirv_decode.check_framing(words)? } catch {
+        e => fail map_spirv_error(e)
+    }
+    let ver = words[1]
+    let ver_maj = (ver >> 16) & 0xffu32
+    let ver_min = (ver >> 8) & 0xffu32
+    if ver_maj != 1u32 || ver_min > 6u32 || (ver & 0xff00_00ffu32) != 0u32 {
+        fail err_invalid("unsupported SPIR-V version $ver_maj.$ver_min")
+    }
+    if words[4] != 0u32 {
+        fail err_invalid("non-zero SPIR-V header schema ${words[4]}")
+    }
+    let module = parse_module(words)?
+    let ep_idx = select_entry_point(module, opts.entry_point)?
+    emit_module(module, ep_idx, opts)?
+}
+
+/// Decode raw little- or big-endian SPIR-V bytes and translate them to MSL.
+pub fn translate_bytes(bytes: [u8], opts: TranslateOptions) -> MslTranslation fails { SpirvMslError } {
+    let stream = try { spirv_decode.words(bytes)? } catch {
+        e => fail map_spirv_error(e)
+    }
+    translate(stream, opts)?
+}
+
+priv fn select_entry_point(m: SpvModule, wanted: Option<str>) -> u64 fails { SpirvMslError } {
+    if m.entry_points.is_empty() {
+        fail err_invalid("module contains no OpEntryPoint")
+    }
+    let chosen: Option<u64> = match wanted {
+        .Some(name) => {
+            let found: Option<u64> = .None
+            for i in 0u64..m.entry_points.len() {
+                if m.entry_points[i].name == name {
+                    found = .Some(i)
+                    break
+                }
+            }
+            if found.is_none() {
+                fail err_invalid("entry point '$name' not found")
+            }
+            found
+        }
+        .None => {
+            if m.entry_points.len() > 1 {
+                fail err_invalid("module has multiple entry points; specify TranslateOptions.entry_point")
+            }
+            .Some(0u64)
+        }
+    }
+    let idx = chosen ?? 0u64
+    let model = m.entry_points[idx].exec_model
+    if model != spirv_decode.ExecutionModel.VERTEX
+        && model != spirv_decode.ExecutionModel.FRAGMENT
+        && model != spirv_decode.ExecutionModel.GL_COMPUTE
+    {
+        fail err_unsupported(
+            spirv_decode.Op.ENTRY_POINT,
+            "unsupported execution model ${exec_model_name(model)}",
+        )
+    }
+    idx
+}
+
+priv fn decode_msl_version(raw: u32) -> (u32, u32) fails { SpirvMslError } {
+    if raw == 0u32 {
+        return (4u32, 0u32)
+    }
+    let maj: u32 = if raw >= 0x0001_0000u32 {
+        (raw >> 16) & 0xffffu32
+    } else if raw >= 100u32 {
+        raw / 100u32
+    } else {
+        raw / 10u32
+    }
+    let min: u32 = if raw >= 0x0001_0000u32 {
+        raw & 0xffffu32
+    } else if raw >= 100u32 {
+        (raw % 100u32) / 10u32
+    } else {
+        raw % 10u32
+    }
+    if maj < 2u32 || maj > 5u32 {
+        fail err_unsupported(0u32, "unsupported MSL version $maj.$min")
+    }
+    (maj, min)
+}
+
+priv fn is_ascii_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ascii_ident_cont(b: u8) -> bool {
+    is_ascii_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_msl_reserved_ident(s: str) -> bool {
+    s == "vertex" || s == "fragment" || s == "kernel" || s == "mesh" || s == "object"
+        || s == "device" || s == "constant" || s == "thread" || s == "threadgroup"
+        || s == "metal" || s == "StageIn" || s == "StageOut"
+        || s == "void" || s == "bool" || s == "char" || s == "uchar" || s == "short"
+        || s == "ushort" || s == "int" || s == "uint" || s == "long" || s == "ulong"
+        || s == "half" || s == "float" || s == "double" || s == "struct" || s == "class"
+        || s == "enum" || s == "union" || s == "return" || s == "if" || s == "else"
+        || s == "for" || s == "while" || s == "do" || s == "switch" || s == "case"
+        || s == "default" || s == "break" || s == "continue" || s == "const"
+        || s == "static" || s == "inline" || s == "namespace" || s == "using"
+        || s == "true" || s == "false" || s == "sampler" || s == "array"
+        || s == "sample" || s == "read" || s == "write" || s == "select"
+        || s == "discard_fragment" || s == "as_type" || s == "template"
+        || s.starts_with("spv_") || s.starts_with("__")
+}
+
+/// Sanitize a SPIR-V entry-point name into a valid, collision-free MSL function identifier.
+/// Metal forbids entry points literally named `main`, so `main` maps to `main0`.
+pub fn sanitize_entry_point(raw: str) -> str {
+    if raw.is_empty() || raw == "main" {
+        return "main0"
+    }
+    let out: str = ""
+    let bytes: [u8] = raw
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b < 128u8 && is_ascii_ident_cont(b) {
+            std.text.push_byte(mut out, b)
+        } else {
+            out.push("_")
+        }
+    }
+    if out.is_empty() {
+        return "main0"
+    }
+    let first = out.byte(0)
+    if !is_ascii_ident_start(first) {
+        out = "ep_$out"
+    }
+    if out == "main" {
+        return "main0"
+    }
+    if is_msl_reserved_ident(out) {
+        out.push("_ep")
+    }
+    out
+}
+
+/// Sanitize an optional debug name for inclusion inside a single-line `//` MSL comment.
+priv fn sanitize_comment(raw: str) -> str {
+    let out: str = ""
+    let bytes: [u8] = raw
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b >= 0x20u8 && b < 0x7fu8 && b != '\\' {
+            std.text.push_byte(mut out, b)
+        } else {
+            out.push("_")
+        }
+    }
+    out
+}
+
+// --- Shared internal map & checked-math helpers ---
+
+priv fn pack_pair(a: u32, b: u32) -> u64 {
+    (a.to_u64() << 32) | b.to_u64()
+}
+
+priv fn map_get_u64(m: Map<u32, u64>, k: u32) -> Option<u64> {
+    match m.get_view(k) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+priv fn map_get_u64_key_u64(m: Map<u64, u64>, k: u64) -> Option<u64> {
+    match m.get_view(k) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+priv fn map_get_u32(m: Map<u32, u32>, k: u32) -> Option<u32> {
+    match m.get_view(k) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+priv fn map_get_str(m: Map<u32, str>, k: u32) -> Option<str> {
+    match m.get_view(k) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+priv fn map_get_u64_str(m: Map<u64, str>, k: u64) -> Option<str> {
+    match m.get_view(k) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+priv fn checked_add32(a: u32, b: u32, ctx: str) -> u32 fails { SpirvMslError } {
+    try { port_bytes.checked_add_u32(a, b)? } catch {
+        _ => fail err_invalid("u32 overflow while computing $ctx")
+    }
+}
+
+priv fn checked_mul32(a: u32, b: u32, ctx: str) -> u32 fails { SpirvMslError } {
+    try { port_bytes.checked_mul_u32(a, b)? } catch {
+        _ => fail err_invalid("u32 overflow while computing $ctx")
+    }
+}
+
+priv fn align_up32(v: u32, align: u32, ctx: str) -> u32 fails { SpirvMslError } {
+    if align <= 1u32 {
+        return v
+    }
+    try { port_bytes.align_up_u32(v, align)? } catch {
+        _ => fail err_invalid("invalid alignment or overflow while computing $ctx")
+    }
+}
+
+priv fn max_u32(a: u32, b: u32) -> u32 {
+    if a >= b { a } else { b }
+}

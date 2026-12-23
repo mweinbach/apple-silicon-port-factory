@@ -1,0 +1,1750 @@
+/// Instruction lowering (arithmetic, matrix/vector, bitwise, logical/compare, conversions,
+/// composites, memory, images, barriers, atomics, derivatives, function calls, and all 50
+/// `GLSL.std.450` extended instructions) into MSL expressions and statements.
+namespace spirv_msl
+
+priv fn lane_char(i: u32) -> str {
+    match i {
+        0u32 => "x"
+        1u32 => "y"
+        2u32 => "z"
+        _ => "w"
+    }
+}
+
+priv fn val_type_of(m: SpvModule, id: u32, op: u32) -> u32 fails { SpirvMslError } {
+    let valid = check_id(m.bound, id, op)?
+    match map_get_u32(m.val_types, valid) {
+        .Some(t) => t
+        .None => fail err_invalid("operand %$valid in op $op has no defined type")
+    }
+}
+
+priv fn val_expr(m: SpvModule, ctx: EmitCtx, fs: FuncEmitState, id: u32, op: u32) -> str fails { SpirvMslError } {
+    let valid = check_id(m.bound, id, op)?
+    if map_get_str(fs.aliases, valid) is .Some(a) {
+        return a
+    }
+    if map_get_str(fs.image_exprs, valid) is .Some(ie) {
+        return ie
+    }
+    if m.const_idx.contains(valid) {
+        let lit = format_const_id(m, ctx.regs, valid)?
+        if lit.starts_with("-") {
+            return "($lit)"
+        }
+        return lit
+    }
+    if !m.val_types.contains(valid) {
+        fail err_invalid("undefined SSA operand %$valid in op $op")
+    }
+    "v_$valid"
+}
+
+priv fn is_undef_id(m: SpvModule, id: u32) -> bool {
+    if map_get_u64(m.const_idx, id) is .Some(ci) {
+        return m.consts[ci].val is .Undef
+    }
+    false
+}
+
+priv fn int_shape(m: SpvModule, tid: u32) -> Option<(u32, bool, u32)> fails { SpirvMslError } {
+    let ti = get_type_idx(m, tid)?
+    match m.types[ti].kind {
+        .Int { width, signed } => .Some((width, signed, 1u32))
+        .Vector { elem, count } => {
+            let ei = get_type_idx(m, elem)?
+            match m.types[ei].kind {
+                .Int { width, signed } => .Some((width, signed, count))
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn vec_count_of(m: SpvModule, tid: u32) -> u32 fails { SpirvMslError } {
+    let ti = get_type_idx(m, tid)?
+    match m.types[ti].kind {
+        .Vector { count, .. } => count
+        _ => 1u32
+    }
+}
+
+priv fn format_int_shape(width: u32, signed: bool, count: u32) -> str {
+    let base = match (width, signed) {
+        (8u32, true) => "char"
+        (8u32, false) => "uchar"
+        (16u32, true) => "short"
+        (16u32, false) => "ushort"
+        (32u32, true) => "int"
+        (32u32, false) => "uint"
+        (64u32, true) => "long"
+        _ => "ulong"
+    }
+    if count == 1u32 { base } else { "${base}$count" }
+}
+
+priv fn coerce_int_sign(
+    m: SpvModule,
+    expr: str,
+    from_ty: u32,
+    want_width: u32,
+    want_signed: bool,
+) -> str fails { SpirvMslError } {
+    if int_shape(m, from_ty)? is .Some((w, s, cnt)) {
+        if w == want_width && s == want_signed {
+            return expr.clone()
+        }
+        let dst = format_int_shape(want_width, want_signed, cnt)
+        if w == want_width {
+            return "as_type<$dst>($expr)"
+        }
+        return "static_cast<$dst>($expr)"
+    }
+    expr.clone()
+}
+
+priv fn coerce_int_to_type(m: SpvModule, expr: str, from_ty: u32, to_ty: u32) -> str fails { SpirvMslError } {
+    if int_shape(m, to_ty)? is .Some((w, s, _)) {
+        return coerce_int_sign(m, expr, from_ty, w, s)?
+    }
+    expr.clone()
+}
+
+priv fn emit_def(
+    m: SpvModule,
+    ctx: EmitCtx,
+    mut fs: FuncEmitState,
+    indent: str,
+    id: u32,
+    ty: u32,
+    expr: str,
+    is_mut: bool,
+) fails { SpirvMslError } {
+    if fs.predeclared.contains(id) {
+        fs.body.push("${indent}v_$id = $expr;\n")
+    } else {
+        let msl_ty = format_msl_type(m, ctx.regs, ty)?
+        let kw = if is_mut { "" } else { "const " }
+        fs.body.push("${indent}${kw}${msl_ty} v_$id = $expr;\n")
+        if !fs.used_ids.contains(id) {
+            fs.body.push("${indent}(void)v_$id;\n")
+        }
+    }
+}
+
+priv fn get_ptr(fs: FuncEmitState, id: u32, op: u32) -> PtrExpr fails { SpirvMslError } {
+    match map_get_u64(fs.ptr_idx, id) {
+        .Some(pi) => clone_ptr(fs.ptrs[pi])
+        .None => fail err_invalid("operand %$id in op $op is not a known pointer")
+    }
+}
+
+priv fn clone_ptr(p: PtrExpr) -> PtrExpr {
+    PtrExpr {
+        expr: p.expr.clone()
+        storage_class: p.storage_class
+        pointee_ty: p.pointee_ty
+        is_packed: p.is_packed
+        is_row_major: p.is_row_major
+        rm_col: p.rm_col.clone()
+        read_only: p.read_only
+        builtin_cast: p.builtin_cast.clone()
+        root_var: p.root_var
+        sampled_image_smp: p.sampled_image_smp.clone()
+        is_depth_image: p.is_depth_image
+        is_stage_struct: p.is_stage_struct
+        is_helper_invocation: p.is_helper_invocation
+        last_struct_id: p.last_struct_id
+        last_member_idx: p.last_member_idx
+    }
+}
+
+priv fn set_ptr(mut fs: FuncEmitState, id: u32, move p: PtrExpr) {
+    let idx = fs.ptrs.len()
+    fs.ptrs.push(move p)
+    fs.ptr_idx.insert(id, idx)
+}
+
+priv fn validate_memory_access(w: [u32], start: u64, op: u32) fails { SpirvMslError } {
+    if w.len() <= start {
+        return
+    }
+    let mask = w[start]
+    let pos = start + 1u64
+    let allowed = spirv_decode.MemoryAccess.ALIGNED
+        | spirv_decode.MemoryAccess.NONTEMPORAL
+        | SpvMemAccess.MAKE_POINTER_AVAILABLE
+        | SpvMemAccess.MAKE_POINTER_VISIBLE
+        | SpvMemAccess.NON_PRIVATE_POINTER
+    if (mask & ~allowed) != 0u32 {
+        fail err_unsupported(op, "unsupported MemoryAccess mask $mask")
+    }
+    if (mask & spirv_decode.MemoryAccess.ALIGNED) != 0u32 {
+        if pos >= w.len() { fail err_invalid("missing Aligned operand in op $op") }
+        pos += 1
+    }
+    if (mask & SpvMemAccess.MAKE_POINTER_AVAILABLE) != 0u32 {
+        if pos >= w.len() { fail err_invalid("missing MakePointerAvailable scope in op $op") }
+        pos += 1
+    }
+    if (mask & SpvMemAccess.MAKE_POINTER_VISIBLE) != 0u32 {
+        if pos >= w.len() { fail err_invalid("missing MakePointerVisible scope in op $op") }
+        pos += 1
+    }
+    if pos != w.len() {
+        fail err_invalid("unexpected trailing MemoryAccess operands in op $op")
+    }
+}
+
+priv fn lower_inst(
+    m: SpvModule,
+    mut ctx: EmitCtx,
+    mut fs: FuncEmitState,
+    indent: str,
+    inst: RawInst,
+) fails { SpirvMslError } {
+    let op = inst.op
+    let w = inst.words
+
+    if op == SpvOp.DEMOTE_TO_HELPER_INVOCATION {
+        if ctx.stage != .Fragment {
+            fail err_unsupported(op, "OpDemoteToHelperInvocation is only valid in fragment shaders")
+        }
+        fs.body.push("${indent}discard_fragment();\n")
+        return
+    }
+
+    if op == spirv_decode.Op.LOAD {
+        req_min(w, 4, op)?
+        let res_ty = w[1]
+        let res_id = w[2]
+        let ptr_id = check_id(m.bound, w[3], op)?
+        validate_memory_access(w, 4, op)?
+        let p = get_ptr(fs, ptr_id, op)?
+        let pti = get_type_idx(m, res_ty)?
+        if p.is_helper_invocation {
+            emit_def(m, ctx, mut fs, indent, res_id, res_ty, "simd_is_helper_thread()", false)?
+            return
+        }
+        if m.types[pti].kind is .SampledImage { image_type } {
+            let .Some(smp) = p.sampled_image_smp else {
+                fail err_invalid("OpLoad %$res_id of SampledImage without companion sampler")
+            }
+            let si = fs.sampled_imgs.len()
+            fs.sampled_imgs.push(SampledImageRef {
+                tex_expr: p.expr
+                smp_expr: smp
+                image_ty: image_type
+                is_depth: p.is_depth_image
+            })
+            fs.sampled_img_idx.insert(res_id, si)
+            return
+        }
+        if m.types[pti].kind is .Image { .. } | .Sampler {
+            fs.image_exprs.insert(res_id, p.expr)
+            if p.is_depth_image {
+                let _ = fs.image_is_depth.insert(res_id)
+            }
+            return
+        }
+        if p.is_stage_struct {
+            fail err_unsupported(op, "whole-struct OpLoad of stage interface block %${p.root_var}")
+        }
+        let expr = if p.is_packed {
+            "${format_msl_type(m, ctx.regs, res_ty)?}(${p.expr})"
+        } else if p.is_row_major {
+            if p.rm_col is .Some(col_e) {
+                let rows = vec_count_of(m, res_ty)?
+                let s = "${format_msl_type(m, ctx.regs, res_ty)?}("
+                for r in 0u32..rows {
+                    if r > 0u32 { s.push(", ") }
+                    s.push("${p.expr}[$r][$col_e]")
+                }
+                s.push(")")
+                s
+            } else {
+                "transpose(${p.expr})"
+            }
+        } else if p.builtin_cast is .Some(cast_ty) {
+            "$cast_ty(${p.expr})"
+        } else {
+            p.expr
+        }
+        emit_def(m, ctx, mut fs, indent, res_id, res_ty, expr, false)?
+        return
+    }
+
+    if op == spirv_decode.Op.STORE {
+        req_min(w, 3, op)?
+        let ptr_id = check_id(m.bound, w[1], op)?
+        let val_id = check_id(m.bound, w[2], op)?
+        validate_memory_access(w, 3, op)?
+        let p = get_ptr(fs, ptr_id, op)?
+        if p.read_only {
+            fail err_invalid("OpStore to read-only pointer %$ptr_id")
+        }
+        if p.is_stage_struct {
+            fail err_unsupported(op, "whole-struct OpStore to stage interface block %${p.root_var}")
+        }
+        let v = val_expr(m, ctx, fs, val_id, op)?
+        if p.is_packed {
+            let pti = get_type_idx(m, p.pointee_ty)?
+            let pty = match m.types[pti].kind {
+                .Vector { elem, count } => vec_msl_name(m, elem, count, true)?
+                _ => format_msl_type(m, ctx.regs, p.pointee_ty)?
+            }
+            fs.body.push("${indent}${p.expr} = $pty($v);\n")
+        } else if p.is_row_major {
+            if p.rm_col is .Some(col_e) {
+                let rows = vec_count_of(m, p.pointee_ty)?
+                for r in 0u32..rows {
+                    fs.body.push("${indent}${p.expr}[$r][$col_e] = $v.${lane_char(r)};\n")
+                }
+            } else {
+                fs.body.push("${indent}${p.expr} = transpose($v);\n")
+            }
+        } else {
+            fs.body.push("${indent}${p.expr} = $v;\n")
+        }
+        return
+    }
+
+    if op == spirv_decode.Op.ACCESS_CHAIN || op == spirv_decode.Op.IN_BOUNDS_ACCESS_CHAIN {
+        req_min(w, 4, op)?
+        let res_id = w[2]
+        let base_id = check_id(m.bound, w[3], op)?
+        let cur = get_ptr(fs, base_id, op)?
+        let host_shared = is_host_shared_sc(cur.storage_class)
+        for ai in 4u64..w.len() {
+            let idx_id = check_id(m.bound, w[ai], op)?
+            let cti = get_type_idx(m, cur.pointee_ty)?
+            match m.types[cti].kind {
+                .Struct { members } => {
+                    let mi = const_u32_val(m, idx_id)?
+                    if mi.to_u64() >= members.len() {
+                        fail err_invalid("OpAccessChain struct member index $mi out of range")
+                    }
+                    let mty = members[mi.to_u64()]
+                    cur.last_struct_id = cur.pointee_ty
+                    cur.last_member_idx = mi
+                    if cur.is_stage_struct {
+                        let key = pack_pair(cur.root_var, mi)
+                        let .Some(sfi) = map_get_u64_key_u64(ctx.stage_member_idx, key) else {
+                            fail err_unsupported(op, "access to unsupported stage block member %${cur.root_var}.$mi")
+                        }
+                        let sf = ctx.stage_fields[sfi]
+                        cur.expr = if sf.in_struct {
+                            if sf.is_input { "spv_in.${sf.field_name}" } else { "spv_out.${sf.field_name}" }
+                        } else {
+                            sf.field_name.clone()
+                        }
+                        cur.pointee_ty = sf.spv_type
+                        cur.is_packed = false
+                        cur.is_row_major = false
+                        cur.is_stage_struct = false
+                        cur.read_only = sf.read_only
+                        cur.builtin_cast = sf.builtin_cast.clone()
+                    } else {
+                        let packed = false
+                        let rm = false
+                        if map_get_u64(ctx.regs.struct_layout_idx, cur.pointee_ty) is .Some(sli) {
+                            let sl = ctx.regs.struct_layouts[sli]
+                            let slot = sl.member_slot[mi.to_u64()]
+                            packed = sl.members_by_offset[slot].is_packed
+                            rm = sl.members_by_offset[slot].is_row_major
+                        }
+                        cur.expr.push(".m_$mi")
+                        cur.pointee_ty = mty
+                        cur.is_packed = packed
+                        cur.is_row_major = rm
+                        cur.rm_col = .None
+                    }
+                }
+                .Array { elem, .. } | .RuntimeArray { elem } => {
+                    let ie = val_expr(m, ctx, fs, idx_id, op)?
+                    let arr_ty = cur.pointee_ty
+                    cur.expr.push("[$ie]")
+                    let elem_packed = false
+                    if host_shared {
+                        if map_get_u64(ctx.regs.strided_array_idx, arr_ty) is .Some(sai) {
+                            let info = ctx.regs.strided_arrays[sai]
+                            if info.needs_wrapper {
+                                cur.expr.push(".val")
+                            }
+                            elem_packed = info.elem_packed
+                        }
+                    }
+                    cur.pointee_ty = elem
+                    cur.is_packed = elem_packed
+                    cur.is_row_major = false
+                    cur.rm_col = .None
+                }
+                .Matrix { col_type, .. } => {
+                    let ie = val_expr(m, ctx, fs, idx_id, op)?
+                    if cur.is_row_major {
+                        cur.rm_col = .Some(ie)
+                    } else {
+                        cur.expr.push("[$ie]")
+                    }
+                    cur.pointee_ty = col_type
+                    cur.is_packed = false
+                }
+                .Vector { elem, .. } => {
+                    let ie = val_expr(m, ctx, fs, idx_id, op)?
+                    if cur.is_row_major && cur.rm_col is .Some(col_e) {
+                        cur.expr.push("[$ie][$col_e]")
+                        cur.is_row_major = false
+                        cur.rm_col = .None
+                    } else if (try const_u32_val(m, idx_id)).ok() is .Some(ci) && ci < 4u32 {
+                        cur.expr.push(".${lane_char(ci)}")
+                    } else {
+                        cur.expr.push("[$ie]")
+                    }
+                    cur.pointee_ty = elem
+                    cur.is_packed = false
+                }
+                _ => fail err_invalid("OpAccessChain cannot index into type %${cur.pointee_ty}")
+            }
+        }
+        set_ptr(mut fs, res_id, move cur)
+        return
+    }
+
+    if op == spirv_decode.Op.ARRAY_LENGTH {
+        req_exact(w, 5, op)?
+        let res_ty = w[1]
+        let res_id = w[2]
+        let ptr_id = check_id(m.bound, w[3], op)?
+        let member_idx = w[4]
+        let p = get_ptr(fs, ptr_id, op)?
+        let .Some(ri) = map_get_u64(ctx.resource_idx, p.root_var) else {
+            fail err_unsupported(op, "OpArrayLength requires a direct storage buffer struct pointer")
+        }
+        let buf_idx = ctx.resources[ri].msl_index
+        let .Some(sli) = map_get_u64(ctx.regs.struct_layout_idx, p.pointee_ty) else {
+            fail err_invalid("OpArrayLength target is not a struct")
+        }
+        let sl = ctx.regs.struct_layouts[sli]
+        if member_idx.to_u64() >= sl.member_slot.len() {
+            fail err_invalid("OpArrayLength member index $member_idx out of range")
+        }
+        let ml = sl.members_by_offset[sl.member_slot[member_idx.to_u64()]]
+        let .Some(sai) = map_get_u64(ctx.regs.strided_array_idx, ml.member_ty) else {
+            fail err_invalid("OpArrayLength member $member_idx is not a RuntimeArray")
+        }
+        let stride = ctx.regs.strided_arrays[sai].stride
+        if stride == 0u32 {
+            fail err_invalid("OpArrayLength stride is zero")
+        }
+        ctx.uses_buffer_sizes = true
+        let raw = "((spv_buf_sizes[${buf_idx}u] > ${ml.offset}u) ? ((spv_buf_sizes[${buf_idx}u] - ${ml.offset}u) / ${stride}u) : 0u)"
+        let rti = get_type_idx(m, res_ty)?
+        let expr = match m.types[rti].kind {
+            .Int { signed: true, .. } => "int($raw)"
+            _ => raw
+        }
+        emit_def(m, ctx, mut fs, indent, res_id, res_ty, expr, false)?
+        return
+    }
+
+    if op == SpvOp.SAMPLED_IMAGE {
+        req_exact(w, 5, op)?
+        let res_id = w[2]
+        let img_id = check_id(m.bound, w[3], op)?
+        let smp_id = check_id(m.bound, w[4], op)?
+        let img_e = val_expr(m, ctx, fs, img_id, op)?
+        let smp_e = val_expr(m, ctx, fs, smp_id, op)?
+        let img_ty = val_type_of(m, img_id, op)?
+        let is_depth = fs.image_is_depth.contains(img_id) || image_type_is_depth(m, img_ty)
+        let si = fs.sampled_imgs.len()
+        fs.sampled_imgs.push(SampledImageRef { tex_expr: img_e, smp_expr: smp_e, image_ty: img_ty, is_depth })
+        fs.sampled_img_idx.insert(res_id, si)
+        return
+    }
+
+    if op == SpvOp.IMAGE {
+        req_exact(w, 4, op)?
+        let res_id = w[2]
+        let si_id = check_id(m.bound, w[3], op)?
+        let .Some(sidx) = map_get_u64(fs.sampled_img_idx, si_id) else {
+            fail err_invalid("OpImage operand %$si_id is not a SampledImage")
+        }
+        let sref = fs.sampled_imgs[sidx]
+        fs.image_exprs.insert(res_id, sref.tex_expr.clone())
+        if sref.is_depth {
+            let _ = fs.image_is_depth.insert(res_id)
+        }
+        return
+    }
+
+    if op == spirv_decode.Op.IMAGE_SAMPLE_IMPLICIT_LOD
+        || op == spirv_decode.Op.IMAGE_SAMPLE_EXPLICIT_LOD
+        || op == spirv_decode.Op.IMAGE_SAMPLE_DREF_IMPLICIT_LOD
+        || op == spirv_decode.Op.IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+        || op == spirv_decode.Op.IMAGE_FETCH
+        || op == spirv_decode.Op.IMAGE_READ
+        || op == spirv_decode.Op.IMAGE_WRITE
+        || op == SpvOp.IMAGE_QUERY_SIZE
+        || op == SpvOp.IMAGE_QUERY_SIZE_LOD
+    {
+        lower_image_op(m, ctx, mut fs, indent, op, w)?
+        return
+    }
+
+    if op == spirv_decode.Op.CONTROL_BARRIER {
+        req_exact(w, 4, op)?
+        let exec = const_u32_val(m, check_id(m.bound, w[1], op)?)?
+        let _mem = const_u32_val(m, check_id(m.bound, w[2], op)?)?
+        let sem = const_u32_val(m, check_id(m.bound, w[3], op)?)?
+        if exec != spirv_decode.Scope.WORKGROUP {
+            fail err_unsupported(op, "OpControlBarrier requires Workgroup execution scope (got $exec)")
+        }
+        let flags: str = ""
+        if (sem & spirv_decode.MemorySemantics.WORKGROUP_MEMORY) != 0u32 {
+            flags.push("mem_flags::mem_threadgroup")
+        }
+        if (sem & spirv_decode.MemorySemantics.UNIFORM_MEMORY) != 0u32 {
+            if !flags.is_empty() { flags.push(" | ") }
+            flags.push("mem_flags::mem_device")
+        }
+        if (sem & spirv_decode.MemorySemantics.IMAGE_MEMORY) != 0u32 {
+            if !flags.is_empty() { flags.push(" | ") }
+            flags.push("mem_flags::mem_texture")
+        }
+        if flags.is_empty() {
+            flags = "mem_flags::mem_none"
+        }
+        fs.body.push("${indent}threadgroup_barrier($flags);\n")
+        return
+    }
+
+    if is_atomic_op(op) {
+        lower_atomic_op(m, ctx, mut fs, indent, op, w)?
+        return
+    }
+
+    if op == spirv_decode.Op.FUNCTION_CALL {
+        req_min(w, 4, op)?
+        let res_ty = w[1]
+        let res_id = w[2]
+        let callee_id = check_id(m.bound, w[3], op)?
+        let call = "fn_$callee_id("
+        let first = true
+        for ai in 4u64..w.len() {
+            let aid = check_id(m.bound, w[ai], op)?
+            if !first { call.push(", ") }
+            if map_get_u64(fs.ptr_idx, aid) is .Some(pi) {
+                let p = fs.ptrs[pi]
+                if p.is_packed || p.is_row_major || p.is_stage_struct {
+                    fail err_unsupported(op, "passing packed/row-major/stage-block pointer %$aid to helper function")
+                }
+                call.push(p.expr)
+            } else {
+                call.push(val_expr(m, ctx, fs, aid, op)?)
+            }
+            first = false
+        }
+        // Forward transitive globals used by the callee.
+        if map_get_u64(ctx.fn_globals_idx, callee_id) is .Some(cgi) {
+            let gset = ctx.fn_globals_sets[cgi]
+            let sent_in = false
+            let sent_out = false
+            for gi in 0u64..ctx.used_globals_ordered.len() {
+                let gid = ctx.used_globals_ordered[gi]
+                if !gset.contains(gid) {
+                    continue
+                }
+                let fwd = global_forward_arg(m, ctx, gid, fs.is_entry)
+                if fwd.is_empty() { continue }
+                if fwd == "spv_in" {
+                    if sent_in { continue }
+                    sent_in = true
+                }
+                if fwd == "spv_out" {
+                    if sent_out { continue }
+                    sent_out = true
+                }
+                if !first { call.push(", ") }
+                call.push(fwd)
+                first = false
+            }
+        }
+        if ctx.uses_buffer_sizes {
+            if !first { call.push(", ") }
+            call.push("spv_buf_sizes")
+        }
+        call.push(")")
+        let rti = get_type_idx(m, res_ty)?
+        if m.types[rti].kind is .Void {
+            fs.body.push("${indent}$call;\n")
+        } else {
+            emit_def(m, ctx, mut fs, indent, res_id, res_ty, call, false)?
+        }
+        return
+    }
+
+    if op == spirv_decode.Op.COPY_OBJECT || op == spirv_decode.Op.COPY_LOGICAL {
+        req_exact(w, 4, op)?
+        let res_ty = w[1]
+        let res_id = w[2]
+        let src_id = check_id(m.bound, w[3], op)?
+        if map_get_u64(fs.ptr_idx, src_id) is .Some(pi) {
+            set_ptr(mut fs, res_id, clone_ptr(fs.ptrs[pi]))
+            return
+        }
+        if map_get_u64(fs.sampled_img_idx, src_id) is .Some(si) {
+            fs.sampled_img_idx.insert(res_id, si)
+            return
+        }
+        if map_get_str(fs.image_exprs, src_id) is .Some(ie) {
+            fs.image_exprs.insert(res_id, ie)
+            if fs.image_is_depth.contains(src_id) { let _ = fs.image_is_depth.insert(res_id) }
+            return
+        }
+        let e = val_expr(m, ctx, fs, src_id, op)?
+        emit_def(m, ctx, mut fs, indent, res_id, res_ty, e, false)?
+        return
+    }
+
+    if op == spirv_decode.Op.COMPOSITE_CONSTRUCT {
+        req_min(w, 3, op)?
+        lower_composite_construct(m, ctx, mut fs, indent, w)?
+        return
+    }
+
+    if op == spirv_decode.Op.COMPOSITE_EXTRACT {
+        req_min(w, 4, op)?
+        let res_ty = w[1]
+        let res_id = w[2]
+        let comp_id = check_id(m.bound, w[3], op)?
+        let expr = val_expr(m, ctx, fs, comp_id, op)?
+        let cur_ty = val_type_of(m, comp_id, op)?
+        let packed = false
+        for i in 4u64..w.len() {
+            let idx = w[i]
+            let cti = get_type_idx(m, cur_ty)?
+            packed = false
+            match m.types[cti].kind {
+                .Vector { elem, count } => {
+                    if idx >= count { fail err_invalid("OpCompositeExtract vector index $idx out of range") }
+                    expr.push(".${lane_char(idx)}")
+                    cur_ty = elem
+                }
+                .Matrix { col_type, cols } => {
+                    if idx >= cols { fail err_invalid("OpCompositeExtract matrix index $idx out of range") }
+                    expr.push("[$idx]")
+                    cur_ty = col_type
+                }
+                .Array { elem, .. } => {
+                    expr.push("[$idx]")
+                    cur_ty = elem
+                }
+                .Struct { members } => {
+                    if idx.to_u64() >= members.len() {
+                        fail err_invalid("OpCompositeExtract struct index $idx out of range")
+                    }
+                    if map_get_u64(ctx.regs.struct_layout_idx, cur_ty) is .Some(sli) {
+                        let sl = ctx.regs.struct_layouts[sli]
+                        packed = sl.members_by_offset[sl.member_slot[idx.to_u64()]].is_packed
+                    }
+                    expr.push(".m_$idx")
+                    cur_ty = members[idx.to_u64()]
+                }
+                _ => fail err_invalid("OpCompositeExtract on non-composite type %$cur_ty")
+            }
+        }
+        let final_expr = if packed {
+            "${format_msl_type(m, ctx.regs, res_ty)?}($expr)"
+        } else {
+            expr
+        }
+        emit_def(m, ctx, mut fs, indent, res_id, res_ty, final_expr, false)?
+        return
+    }
+
+    if op == spirv_decode.Op.COMPOSITE_INSERT {
+        req_min(w, 5, op)?
+        let res_ty = w[1]
+        let res_id = w[2]
+        let obj_id = check_id(m.bound, w[3], op)?
+        let comp_id = check_id(m.bound, w[4], op)?
+        let obj_e = val_expr(m, ctx, fs, obj_id, op)?
+        let comp_e = val_expr(m, ctx, fs, comp_id, op)?
+        emit_def(m, ctx, mut fs, indent, res_id, res_ty, comp_e, true)?
+        let path: str = ""
+        let cur_ty = res_ty
+        let packed = false
+        for i in 5u64..w.len() {
+            let idx = w[i]
+            let cti = get_type_idx(m, cur_ty)?
+            packed = false
+            match m.types[cti].kind {
+                .Vector { elem, count } => {
+                    if idx >= count { fail err_invalid("OpCompositeInsert vector index $idx out of range") }
+                    path.push(".${lane_char(idx)}")
+                    cur_ty = elem
+                }
+                .Matrix { col_type, cols } => {
+                    if idx >= cols { fail err_invalid("OpCompositeInsert matrix index $idx out of range") }
+                    path.push("[$idx]")
+                    cur_ty = col_type
+                }
+                .Array { elem, .. } => {
+                    path.push("[$idx]")
+                    cur_ty = elem
+                }
+                .Struct { members } => {
+                    if idx.to_u64() >= members.len() {
+                        fail err_invalid("OpCompositeInsert struct index $idx out of range")
+                    }
+                    if map_get_u64(ctx.regs.struct_layout_idx, cur_ty) is .Some(sli) {
+                        let sl = ctx.regs.struct_layouts[sli]
+                        packed = sl.members_by_offset[sl.member_slot[idx.to_u64()]].is_packed
+                    }
+                    path.push(".m_$idx")
+                    cur_ty = members[idx.to_u64()]
+                }
+                _ => fail err_invalid("OpCompositeInsert on non-composite type %$cur_ty")
+            }
+        }
+        if packed {
+            let cti = get_type_idx(m, cur_ty)?
+            let pty = match m.types[cti].kind {
+                .Vector { elem, count } => vec_msl_name(m, elem, count, true)?
+                _ => format_msl_type(m, ctx.regs, cur_ty)?
+            }
+            fs.body.push("${indent}v_$res_id$path = $pty($obj_e);\n")
+        } else {
+            fs.body.push("${indent}v_$res_id$path = $obj_e;\n")
+        }
+        return
+    }
+
+    if op == SpvOp.VECTOR_SHUFFLE {
+        req_min(w, 7, op)?
+        let res_ty = w[1]
+        let res_id = w[2]
+        let v1_id = check_id(m.bound, w[3], op)?
+        let v2_id = check_id(m.bound, w[4], op)?
+        let v1_e = val_expr(m, ctx, fs, v1_id, op)?
+        let v2_e = val_expr(m, ctx, fs, v2_id, op)?
+        let n1 = vec_count_of(m, val_type_of(m, v1_id, op)?)?
+        let n2 = vec_count_of(m, val_type_of(m, v2_id, op)?)?
+        let rti = get_type_idx(m, res_ty)?
+        let elem_ty = match m.types[rti].kind {
+            .Vector { elem, .. } => elem
+            _ => fail err_invalid("OpVectorShuffle result must be a vector")
+        }
+        let s = "${format_msl_type(m, ctx.regs, res_ty)?}("
+        for i in 5u64..w.len() {
+            if i > 5 { s.push(", ") }
+            let c = w[i]
+            if c == 0xffff_ffffu32 {
+                s.push(fmt_zero_value(m, ctx.regs, elem_ty)?)
+            } else if c < n1 {
+                s.push("$v1_e.${lane_char(c)}")
+            } else if c < n1 + n2 {
+                s.push("$v2_e.${lane_char(c - n1)}")
+            } else {
+                fail err_invalid("OpVectorShuffle component $c out of range ($n1 + $n2)")
+            }
+        }
+        s.push(")")
+        emit_def(m, ctx, mut fs, indent, res_id, res_ty, s, false)?
+        return
+    }
+
+    if op == spirv_decode.Op.EXT_INST {
+        req_min(w, 5, op)?
+        let set_id = check_id(m.bound, w[3], op)?
+        if m.non_semantic_ext_ids.contains(set_id) {
+            return
+        }
+        if !m.glsl_ext_ids.contains(set_id) {
+            fail err_unsupported(op, "unsupported OpExtInst set %$set_id")
+        }
+        let expr = lower_glsl_ext(m, mut ctx, fs, w)?
+        emit_def(m, ctx, mut fs, indent, w[2], w[1], expr, false)?
+        return
+    }
+
+    // Pure value-producing ALU, compare, conversion, and derivative instructions.
+    let expr = lower_value_op(m, mut ctx, fs, op, w)?
+    emit_def(m, ctx, mut fs, indent, w[2], w[1], expr, false)?
+}
+
+priv fn lower_composite_construct(
+    m: SpvModule,
+    ctx: EmitCtx,
+    mut fs: FuncEmitState,
+    indent: str,
+    w: [u32],
+) fails { SpirvMslError } {
+    let op = spirv_decode.Op.COMPOSITE_CONSTRUCT
+    let res_ty = w[1]
+    let res_id = w[2]
+    let rti = get_type_idx(m, res_ty)?
+    match m.types[rti].kind {
+        .Vector { .. } | .Matrix { .. } => {
+            let s = "${format_msl_type(m, ctx.regs, res_ty)?}("
+            for i in 3u64..w.len() {
+                if i > 3 { s.push(", ") }
+                s.push(val_expr(m, ctx, fs, w[i], op)?)
+            }
+            s.push(")")
+            emit_def(m, ctx, mut fs, indent, res_id, res_ty, s, false)?
+        }
+        .Array { .. } => {
+            let s = "${format_msl_type(m, ctx.regs, res_ty)?}{"
+            for i in 3u64..w.len() {
+                if i > 3 { s.push(", ") }
+                s.push(val_expr(m, ctx, fs, w[i], op)?)
+            }
+            s.push("}")
+            emit_def(m, ctx, mut fs, indent, res_id, res_ty, s, false)?
+        }
+        .Struct { members } => {
+            emit_def(m, ctx, mut fs, indent, res_id, res_ty, "s_$res_ty{}", true)?
+            if w.len() - 3 != members.len() {
+                fail err_invalid("OpCompositeConstruct struct constituent count mismatch")
+            }
+            for mi in 0u64..members.len() {
+                let ev = val_expr(m, ctx, fs, w[3 + mi], op)?
+                let packed = false
+                let rm = false
+                if map_get_u64(ctx.regs.struct_layout_idx, res_ty) is .Some(sli) {
+                    let sl = ctx.regs.struct_layouts[sli]
+                    let slot = sl.member_slot[mi]
+                    packed = sl.members_by_offset[slot].is_packed
+                    rm = sl.members_by_offset[slot].is_row_major
+                }
+                if packed {
+                    let mti = get_type_idx(m, members[mi])?
+                    let pty = match m.types[mti].kind {
+                        .Vector { elem, count } => vec_msl_name(m, elem, count, true)?
+                        _ => format_msl_type(m, ctx.regs, members[mi])?
+                    }
+                    fs.body.push("${indent}v_$res_id.m_$mi = $pty($ev);\n")
+                } else if rm {
+                    fs.body.push("${indent}v_$res_id.m_$mi = transpose($ev);\n")
+                } else {
+                    fs.body.push("${indent}v_$res_id.m_$mi = $ev;\n")
+                }
+            }
+        }
+        _ => fail err_invalid("OpCompositeConstruct result %$res_ty is not composite")
+    }
+}
+
+priv fn image_type_is_depth(m: SpvModule, img_ty: u32) -> bool {
+    if map_get_u64(m.type_idx, img_ty) is .Some(ti) {
+        if m.types[ti].kind is .Image { depth: 1u32, .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn coord_dim_count(dim: u32) -> u32 fails { SpirvMslError } {
+    if dim == spirv_decode.Dim.DIM_1D || dim == spirv_decode.Dim.BUFFER { return 1u32 }
+    if dim == spirv_decode.Dim.DIM_2D { return 2u32 }
+    if dim == spirv_decode.Dim.DIM_3D || dim == spirv_decode.Dim.CUBE { return 3u32 }
+    fail err_unsupported(spirv_decode.Op.TYPE_IMAGE, "unsupported image dimension $dim")
+}
+
+priv fn swizzle_prefix(n: u32) -> str {
+    match n {
+        1u32 => ".x"
+        2u32 => ".xy"
+        3u32 => ".xyz"
+        _ => ""
+    }
+}
+
+priv fn split_coord(
+    m: SpvModule,
+    ctx: EmitCtx,
+    fs: FuncEmitState,
+    coord_id: u32,
+    dim: u32,
+    arrayed: bool,
+    as_uint: bool,
+    op: u32,
+) -> (str, Option<str>) fails { SpirvMslError } {
+    let base_n = coord_dim_count(dim)?
+    let ce = val_expr(m, ctx, fs, coord_id, op)?
+    let cty = val_type_of(m, coord_id, op)?
+    let total_n = vec_count_of(m, cty)?
+    let raw_coord = if total_n == base_n { ce.clone() } else { "$ce${swizzle_prefix(base_n)}" }
+    let final_coord = if as_uint {
+        let uty = if base_n == 1u32 { "uint" } else { "uint$base_n" }
+        "$uty($raw_coord)"
+    } else {
+        raw_coord
+    }
+    let layer: Option<str> = if arrayed {
+        if total_n <= base_n {
+            fail err_invalid("arrayed image coordinate lacks layer component in op $op")
+        }
+        let lc = "$ce.${lane_char(base_n)}"
+        if as_uint {
+            .Some("uint($lc)")
+        } else {
+            .Some("uint(max(0.0f, rint($lc)))")
+        }
+    } else {
+        .None
+    }
+    (final_coord, layer)
+}
+
+priv fn fit_texel_result(m: SpvModule, res_ty: u32, expr: str, is_depth_scalar: bool) -> str fails { SpirvMslError } {
+    let n = vec_count_of(m, res_ty)?
+    if is_depth_scalar {
+        if n == 1u32 { return expr.clone() }
+        if n == 2u32 { return "float2($expr, 0.0f)" }
+        if n == 3u32 { return "float3($expr, 0.0f, 0.0f)" }
+        return "float4($expr, 0.0f, 0.0f, 1.0f)"
+    }
+    if n < 4u32 { "$expr${swizzle_prefix(n)}" } else { expr.clone() }
+}
+
+priv fn lower_image_op(
+    m: SpvModule,
+    ctx: EmitCtx,
+    mut fs: FuncEmitState,
+    indent: str,
+    op: u32,
+    w: [u32],
+) fails { SpirvMslError } {
+    if op == spirv_decode.Op.IMAGE_SAMPLE_IMPLICIT_LOD
+        || op == spirv_decode.Op.IMAGE_SAMPLE_EXPLICIT_LOD
+        || op == spirv_decode.Op.IMAGE_SAMPLE_DREF_IMPLICIT_LOD
+        || op == spirv_decode.Op.IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+    {
+        let is_dref = op == spirv_decode.Op.IMAGE_SAMPLE_DREF_IMPLICIT_LOD
+            || op == spirv_decode.Op.IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+        let is_explicit = op == spirv_decode.Op.IMAGE_SAMPLE_EXPLICIT_LOD
+            || op == spirv_decode.Op.IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+        let mask_idx: u64 = if is_dref { 6 } else { 5 }
+        req_min(w, mask_idx, op)?
+        let res_ty = w[1]
+        let res_id = w[2]
+        let si_id = check_id(m.bound, w[3], op)?
+        let .Some(sidx) = map_get_u64(fs.sampled_img_idx, si_id) else {
+            fail err_invalid("image sample operand %$si_id is not a SampledImage")
+        }
+        let sref = fs.sampled_imgs[sidx]
+        let iti = get_type_idx(m, sref.image_ty)?
+        let (dim, arrayed) = match m.types[iti].kind {
+            .Image { dim, arrayed, .. } => (dim, arrayed)
+            _ => fail err_invalid("SampledImage inner type is not OpTypeImage")
+        }
+        let (coord_e, layer_opt) = split_coord(m, ctx, fs, w[4], dim, arrayed, false, op)?
+        let mask = if w.len() > mask_idx { w[mask_idx] } else { 0u32 }
+        let pos = mask_idx + 1u64
+        let bias_opt: Option<str> = .None
+        let lod_opt: Option<str> = .None
+        let grad_opt: Option<(str, str)> = .None
+        let off_opt: Option<str> = .None
+        let allowed = if is_explicit {
+            spirv_decode.ImageOperands.LOD
+                | spirv_decode.ImageOperands.GRAD
+                | spirv_decode.ImageOperands.CONST_OFFSET
+        } else {
+            spirv_decode.ImageOperands.BIAS | spirv_decode.ImageOperands.CONST_OFFSET
+        }
+        if (mask & ~allowed) != 0u32 {
+            fail err_unsupported(op, "unsupported ImageOperands mask $mask")
+        }
+        if (mask & spirv_decode.ImageOperands.BIAS) != 0u32 {
+            req_min(w, pos + 1, op)?
+            bias_opt = .Some(val_expr(m, ctx, fs, w[pos], op)?)
+            pos += 1
+        }
+        if (mask & spirv_decode.ImageOperands.LOD) != 0u32 {
+            req_min(w, pos + 1, op)?
+            lod_opt = .Some(val_expr(m, ctx, fs, w[pos], op)?)
+            pos += 1
+        }
+        if (mask & spirv_decode.ImageOperands.GRAD) != 0u32 {
+            req_min(w, pos + 2, op)?
+            grad_opt = .Some((val_expr(m, ctx, fs, w[pos], op)?, val_expr(m, ctx, fs, w[pos + 1], op)?))
+            pos += 2
+        }
+        if (mask & spirv_decode.ImageOperands.CONST_OFFSET) != 0u32 {
+            req_min(w, pos + 1, op)?
+            off_opt = .Some(val_expr(m, ctx, fs, w[pos], op)?)
+            pos += 1
+        }
+        if w.len() > mask_idx && pos != w.len() {
+            fail err_invalid("unexpected trailing ImageOperands in op $op")
+        }
+        let method = if is_dref { "sample_compare" } else { "sample" }
+        let call = "${sref.tex_expr}.$method(${sref.smp_expr}, $coord_e"
+        if layer_opt is .Some(l) {
+            call.push(", $l")
+        }
+        if is_dref {
+            call.push(", ${val_expr(m, ctx, fs, w[5], op)?}")
+        }
+        if dim != spirv_decode.Dim.DIM_1D {
+            if bias_opt is .Some(b) {
+                call.push(", bias($b)")
+            }
+            if lod_opt is .Some(l) {
+                if is_dref {
+                    call.push(", level(uint($l))")
+                } else {
+                    call.push(", level($l)")
+                }
+            }
+            if grad_opt is .Some((dx, dy)) {
+                if is_dref {
+                    fail err_unsupported(op, "sample_compare with explicit Grad is not supported")
+                }
+                let gfn = if dim == spirv_decode.Dim.DIM_2D {
+                    "gradient2d"
+                } else if dim == spirv_decode.Dim.DIM_3D {
+                    "gradient3d"
+                } else if dim == spirv_decode.Dim.CUBE {
+                    "gradientcube"
+                } else {
+                    fail err_unsupported(op, "explicit Grad on image dimension $dim")
+                }
+                call.push(", $gfn($dx, $dy)")
+            }
+            if off_opt is .Some(o) {
+                call.push(", $o")
+            }
+        } else if grad_opt.is_some() || off_opt.is_some() || bias_opt.is_some() {
+            fail err_unsupported(op, "texture1d sample does not accept bias/grad/offset in MSL")
+        }
+        call.push(")")
+        let expr = fit_texel_result(m, res_ty, call, is_dref || sref.is_depth)?
+        emit_def(m, ctx, mut fs, indent, res_id, res_ty, expr, false)?
+        return
+    }
+
+    if op == spirv_decode.Op.IMAGE_FETCH || op == spirv_decode.Op.IMAGE_READ {
+        req_min(w, 5, op)?
+        let res_ty = w[1]
+        let res_id = w[2]
+        let img_id = check_id(m.bound, w[3], op)?
+        let img_e = val_expr(m, ctx, fs, img_id, op)?
+        let img_ty = val_type_of(m, img_id, op)?
+        let iti = get_type_idx(m, img_ty)?
+        let (dim, arrayed, is_depth) = match m.types[iti].kind {
+            .Image { dim, arrayed, depth, .. } => (dim, arrayed, depth == 1u32 || fs.image_is_depth.contains(img_id))
+            _ => fail err_invalid("image operand %$img_id is not OpTypeImage")
+        }
+        let (coord_e, layer_opt) = split_coord(m, ctx, fs, w[4], dim, arrayed, true, op)?
+        let mask = if w.len() > 5 { w[5] } else { 0u32 }
+        let pos: u64 = 6
+        let lod_opt: Option<str> = .None
+        let sample_opt: Option<str> = .None
+        let allowed = spirv_decode.ImageOperands.LOD | spirv_decode.ImageOperands.SAMPLE
+        if (mask & ~allowed) != 0u32 {
+            fail err_unsupported(op, "unsupported ImageOperands mask $mask in op $op")
+        }
+        if (mask & spirv_decode.ImageOperands.LOD) != 0u32 {
+            req_min(w, pos + 1, op)?
+            lod_opt = .Some(val_expr(m, ctx, fs, w[pos], op)?)
+            pos += 1
+        }
+        if (mask & spirv_decode.ImageOperands.SAMPLE) != 0u32 {
+            req_min(w, pos + 1, op)?
+            sample_opt = .Some(val_expr(m, ctx, fs, w[pos], op)?)
+            pos += 1
+        }
+        let call = "$img_e.read($coord_e"
+        if layer_opt is .Some(l) { call.push(", $l") }
+        if dim != spirv_decode.Dim.DIM_1D && dim != spirv_decode.Dim.BUFFER {
+            if lod_opt is .Some(l) { call.push(", uint($l)") }
+            if sample_opt is .Some(s) { call.push(", uint($s)") }
+        }
+        call.push(")")
+        let expr = fit_texel_result(m, res_ty, call, is_depth)?
+        emit_def(m, ctx, mut fs, indent, res_id, res_ty, expr, false)?
+        return
+    }
+
+    if op == spirv_decode.Op.IMAGE_WRITE {
+        req_min(w, 4, op)?
+        let img_id = check_id(m.bound, w[1], op)?
+        let img_e = val_expr(m, ctx, fs, img_id, op)?
+        let img_ty = val_type_of(m, img_id, op)?
+        let iti = get_type_idx(m, img_ty)?
+        let (sampled_type, dim, arrayed) = match m.types[iti].kind {
+            .Image { sampled_type, dim, arrayed, .. } => (sampled_type, dim, arrayed)
+            _ => fail err_invalid("OpImageWrite operand %$img_id is not OpTypeImage")
+        }
+        if w.len() > 4 && w[4] != 0u32 {
+            fail err_unsupported(op, "OpImageWrite with non-zero ImageOperands ${w[4]}")
+        }
+        let (coord_e, layer_opt) = split_coord(m, ctx, fs, w[2], dim, arrayed, true, op)?
+        let texel_id = check_id(m.bound, w[3], op)?
+        let texel_e = val_expr(m, ctx, fs, texel_id, op)?
+        let tn = vec_count_of(m, val_type_of(m, texel_id, op)?)?
+        let sti = get_type_idx(m, sampled_type)?
+        let sname = scalar_msl_name(m.types[sti].kind, op)?
+        let z = fmt_zero_value(m, ctx.regs, sampled_type)?
+        let texel4 = match tn {
+            4u32 => texel_e
+            3u32 => "${sname}4($texel_e, $z)"
+            2u32 => "${sname}4($texel_e, $z, $z)"
+            _ => "${sname}4($texel_e, $z, $z, $z)"
+        }
+        let call = "$img_e.write($texel4, $coord_e"
+        if layer_opt is .Some(l) { call.push(", $l") }
+        call.push(")")
+        fs.body.push("${indent}$call;\n")
+        return
+    }
+
+    // OpImageQuerySize / OpImageQuerySizeLod
+    let has_lod = op == SpvOp.IMAGE_QUERY_SIZE_LOD
+    req_exact(w, if has_lod { 5u64 } else { 4u64 }, op)?
+    let res_ty = w[1]
+    let res_id = w[2]
+    let img_id = check_id(m.bound, w[3], op)?
+    let img_e = val_expr(m, ctx, fs, img_id, op)?
+    let img_ty = val_type_of(m, img_id, op)?
+    let iti = get_type_idx(m, img_ty)?
+    let (dim, arrayed) = match m.types[iti].kind {
+        .Image { dim, arrayed, .. } => (dim, arrayed)
+        _ => fail err_invalid("OpImageQuerySize operand %$img_id is not OpTypeImage")
+    }
+    let lod_arg = if has_lod && dim != spirv_decode.Dim.DIM_1D && dim != spirv_decode.Dim.BUFFER {
+        "uint(${val_expr(m, ctx, fs, w[4], op)?})"
+    } else {
+        ""
+    }
+    let raw = if dim == spirv_decode.Dim.DIM_1D && !arrayed {
+        "$img_e.get_width()"
+    } else if dim == spirv_decode.Dim.BUFFER {
+        "$img_e.get_width()"
+    } else if dim == spirv_decode.Dim.DIM_1D && arrayed {
+        "uint2($img_e.get_width(), $img_e.get_array_size())"
+    } else if (dim == spirv_decode.Dim.DIM_2D || dim == spirv_decode.Dim.CUBE) && !arrayed {
+        "uint2($img_e.get_width($lod_arg), $img_e.get_height($lod_arg))"
+    } else if (dim == spirv_decode.Dim.DIM_2D || dim == spirv_decode.Dim.CUBE) && arrayed {
+        "uint3($img_e.get_width($lod_arg), $img_e.get_height($lod_arg), $img_e.get_array_size())"
+    } else if dim == spirv_decode.Dim.DIM_3D {
+        "uint3($img_e.get_width($lod_arg), $img_e.get_height($lod_arg), $img_e.get_depth($lod_arg))"
+    } else {
+        fail err_unsupported(op, "OpImageQuerySize on image dimension $dim")
+    }
+    let dst_ty = format_msl_type(m, ctx.regs, res_ty)?
+    let expr = if int_shape(m, res_ty)? is .Some((_, true, _)) { "$dst_ty($raw)" } else { raw }
+    emit_def(m, ctx, mut fs, indent, res_id, res_ty, expr, false)?
+}
+
+priv fn lower_atomic_op(
+    m: SpvModule,
+    ctx: EmitCtx,
+    mut fs: FuncEmitState,
+    indent: str,
+    op: u32,
+    w: [u32],
+) fails { SpirvMslError } {
+    let is_store = op == spirv_decode.Op.ATOMIC_STORE
+    let is_load = op == spirv_decode.Op.ATOMIC_LOAD
+    let ptr_idx: u64 = if is_store { 1 } else { 3 }
+    let need_len: u64 = if is_store { 5 } else if is_load { 6 } else { 7 }
+    req_exact(w, need_len, op)?
+    let ptr_id = check_id(m.bound, w[ptr_idx], op)?
+    let scope = const_u32_val(m, check_id(m.bound, w[ptr_idx + 1], op)?)?
+    let sem = const_u32_val(m, check_id(m.bound, w[ptr_idx + 2], op)?)?
+    if scope != spirv_decode.Scope.DEVICE
+        && scope != spirv_decode.Scope.WORKGROUP
+        && scope != spirv_decode.Scope.INVOCATION
+        && scope != spirv_decode.Scope.QUEUE_FAMILY
+    {
+        fail err_unsupported(op, "unsupported atomic memory scope $scope")
+    }
+    let ordering_mask = spirv_decode.MemorySemantics.ACQUIRE
+        | spirv_decode.MemorySemantics.RELEASE
+        | spirv_decode.MemorySemantics.ACQUIRE_RELEASE
+        | spirv_decode.MemorySemantics.SEQUENTIALLY_CONSISTENT
+    if (sem & ordering_mask) != 0u32 {
+        fail err_unsupported(op, "MSL atomics only support memory_order_relaxed (semantics $sem)")
+    }
+    let p = get_ptr(fs, ptr_id, op)?
+    if p.read_only && !is_load {
+        fail err_invalid("atomic write to read-only pointer %$ptr_id")
+    }
+    let addr_space = if p.storage_class == spirv_decode.StorageClass.WORKGROUP {
+        "threadgroup"
+    } else if p.storage_class == spirv_decode.StorageClass.STORAGE_BUFFER
+        || p.storage_class == spirv_decode.StorageClass.UNIFORM
+    {
+        "device"
+    } else {
+        fail err_unsupported(op, "atomic operations require StorageBuffer or Workgroup storage class")
+    }
+    let (width, orig_signed, cnt) = match int_shape(m, p.pointee_ty)? {
+        .Some(sh) => sh
+        .None => fail err_unsupported(op, "atomic operand must be 32-bit integer")
+    }
+    if width != 32u32 || cnt != 1u32 {
+        fail err_unsupported(op, "only 32-bit scalar integer atomics are supported")
+    }
+    let use_signed = if op == spirv_decode.Op.ATOMIC_S_MIN || op == spirv_decode.Op.ATOMIC_S_MAX {
+        true
+    } else if op == spirv_decode.Op.ATOMIC_U_MIN || op == spirv_decode.Op.ATOMIC_U_MAX {
+        false
+    } else {
+        orig_signed
+    }
+    let atomic_ty = if use_signed { "atomic_int" } else { "atomic_uint" }
+    let aptr = "reinterpret_cast<$addr_space $atomic_ty*>(&(${p.expr}))"
+    if is_store {
+        let val_e = coerce_int_sign(m, val_expr(m, ctx, fs, w[4], op)?, val_type_of(m, w[4], op)?, 32u32, use_signed)?
+        fs.body.push("${indent}atomic_store_explicit($aptr, $val_e, memory_order_relaxed);\n")
+        return
+    }
+    let res_ty = w[1]
+    let res_id = w[2]
+    let call = if is_load {
+        "atomic_load_explicit($aptr, memory_order_relaxed)"
+    } else {
+        let val_e = coerce_int_sign(m, val_expr(m, ctx, fs, w[6], op)?, val_type_of(m, w[6], op)?, 32u32, use_signed)?
+        let func_name = if op == spirv_decode.Op.ATOMIC_EXCHANGE {
+            "atomic_exchange_explicit"
+        } else if op == spirv_decode.Op.ATOMIC_I_ADD {
+            "atomic_fetch_add_explicit"
+        } else if op == spirv_decode.Op.ATOMIC_I_SUB {
+            "atomic_fetch_sub_explicit"
+        } else if op == spirv_decode.Op.ATOMIC_S_MIN || op == spirv_decode.Op.ATOMIC_U_MIN {
+            "atomic_fetch_min_explicit"
+        } else if op == spirv_decode.Op.ATOMIC_S_MAX || op == spirv_decode.Op.ATOMIC_U_MAX {
+            "atomic_fetch_max_explicit"
+        } else if op == spirv_decode.Op.ATOMIC_AND {
+            "atomic_fetch_and_explicit"
+        } else if op == spirv_decode.Op.ATOMIC_OR {
+            "atomic_fetch_or_explicit"
+        } else {
+            "atomic_fetch_xor_explicit"
+        }
+        "$func_name($aptr, $val_e, memory_order_relaxed)"
+    }
+    let out_expr = if int_shape(m, res_ty)? is .Some((_, rs, _)) && rs != use_signed {
+        "as_type<${if rs { "int" } else { "uint" }}>($call)"
+    } else {
+        call
+    }
+    emit_def(m, ctx, mut fs, indent, res_id, res_ty, out_expr, false)?
+}
+
+priv fn lower_value_op(
+    m: SpvModule,
+    mut ctx: EmitCtx,
+    fs: FuncEmitState,
+    op: u32,
+    w: [u32],
+) -> str fails { SpirvMslError } {
+    req_min(w, 4, op)?
+    let res_ty = w[1]
+
+    // Unary ops (4 words)
+    if op == SpvOp.S_NEGATE {
+        req_exact(w, 4, op)?
+        let a = val_expr(m, ctx, fs, w[3], op)?
+        let aty = val_type_of(m, w[3], op)?
+        if int_shape(m, res_ty)? is .Some((width, signed, cnt)) {
+            let ua = coerce_int_sign(m, a, aty, width, false)?
+            let uty = format_int_shape(width, false, cnt)
+            let neg = "($uty(0u) - $ua)"
+            return if signed { "as_type<${format_int_shape(width, true, cnt)}>($neg)" } else { neg }
+        }
+        return "(-$a)"
+    }
+    if op == spirv_decode.Op.F_NEGATE {
+        req_exact(w, 4, op)?
+        return "(-${val_expr(m, ctx, fs, w[3], op)?})"
+    }
+    if op == SpvOp.NOT {
+        req_exact(w, 4, op)?
+        let a = coerce_int_to_type(m, val_expr(m, ctx, fs, w[3], op)?, val_type_of(m, w[3], op)?, res_ty)?
+        return "(~$a)"
+    }
+    if op == SpvOp.LOGICAL_NOT {
+        req_exact(w, 4, op)?
+        return "(!${val_expr(m, ctx, fs, w[3], op)?})"
+    }
+    if op == SpvOp.ANY {
+        req_exact(w, 4, op)?
+        return "any(${val_expr(m, ctx, fs, w[3], op)?})"
+    }
+    if op == SpvOp.ALL {
+        req_exact(w, 4, op)?
+        return "all(${val_expr(m, ctx, fs, w[3], op)?})"
+    }
+    if op == SpvOp.IS_NAN {
+        req_exact(w, 4, op)?
+        return "isnan(${val_expr(m, ctx, fs, w[3], op)?})"
+    }
+    if op == SpvOp.IS_INF {
+        req_exact(w, 4, op)?
+        return "isinf(${val_expr(m, ctx, fs, w[3], op)?})"
+    }
+    if op == spirv_decode.Op.TRANSPOSE {
+        req_exact(w, 4, op)?
+        return "transpose(${val_expr(m, ctx, fs, w[3], op)?})"
+    }
+
+    // Derivatives (fragment stage only)
+    if op == SpvOp.D_PDX || op == SpvOp.D_PDX_FINE || op == SpvOp.D_PDX_COARSE {
+        req_exact(w, 4, op)?
+        if ctx.stage != .Fragment { fail err_unsupported(op, "derivatives require fragment stage") }
+        return "dfdx(${val_expr(m, ctx, fs, w[3], op)?})"
+    }
+    if op == SpvOp.D_PDY || op == SpvOp.D_PDY_FINE || op == SpvOp.D_PDY_COARSE {
+        req_exact(w, 4, op)?
+        if ctx.stage != .Fragment { fail err_unsupported(op, "derivatives require fragment stage") }
+        return "dfdy(${val_expr(m, ctx, fs, w[3], op)?})"
+    }
+    if op == SpvOp.FWIDTH || op == SpvOp.FWIDTH_FINE || op == SpvOp.FWIDTH_COARSE {
+        req_exact(w, 4, op)?
+        if ctx.stage != .Fragment { fail err_unsupported(op, "derivatives require fragment stage") }
+        return "fwidth(${val_expr(m, ctx, fs, w[3], op)?})"
+    }
+
+    // Conversions & bitcast
+    if op == SpvOp.CONVERT_F_TO_U || op == SpvOp.CONVERT_F_TO_S || op == SpvOp.F_CONVERT {
+        req_exact(w, 4, op)?
+        let dst = format_msl_type(m, ctx.regs, res_ty)?
+        return "static_cast<$dst>(${val_expr(m, ctx, fs, w[3], op)?})"
+    }
+    if op == SpvOp.CONVERT_S_TO_F || op == SpvOp.S_CONVERT {
+        req_exact(w, 4, op)?
+        let aty = val_type_of(m, w[3], op)?
+        let a = if int_shape(m, aty)? is .Some((aw, _, _)) {
+            coerce_int_sign(m, val_expr(m, ctx, fs, w[3], op)?, aty, aw, true)?
+        } else {
+            val_expr(m, ctx, fs, w[3], op)?
+        }
+        let dst = format_msl_type(m, ctx.regs, res_ty)?
+        return "static_cast<$dst>($a)"
+    }
+    if op == SpvOp.CONVERT_U_TO_F || op == spirv_decode.Op.U_CONVERT {
+        req_exact(w, 4, op)?
+        let aty = val_type_of(m, w[3], op)?
+        let a = if int_shape(m, aty)? is .Some((aw, _, _)) {
+            coerce_int_sign(m, val_expr(m, ctx, fs, w[3], op)?, aty, aw, false)?
+        } else {
+            val_expr(m, ctx, fs, w[3], op)?
+        }
+        let dst = format_msl_type(m, ctx.regs, res_ty)?
+        return "static_cast<$dst>($a)"
+    }
+    if op == spirv_decode.Op.BITCAST {
+        req_exact(w, 4, op)?
+        let src_ty = val_type_of(m, w[3], op)?
+        let sti = get_type_idx(m, src_ty)?
+        let rti = get_type_idx(m, res_ty)?
+        if (m.types[sti].kind is .Bool) || (m.types[rti].kind is .Bool) {
+            fail err_invalid("OpBitcast cannot convert to or from OpTypeBool")
+        }
+        let dst = format_msl_type(m, ctx.regs, res_ty)?
+        return "as_type<$dst>(${val_expr(m, ctx, fs, w[3], op)?})"
+    }
+
+    // Select (6 words)
+    if op == spirv_decode.Op.SELECT {
+        req_exact(w, 6, op)?
+        let cond_id = check_id(m.bound, w[3], op)?
+        let cond_e = val_expr(m, ctx, fs, cond_id, op)?
+        let t_e = val_expr(m, ctx, fs, w[4], op)?
+        let f_e = val_expr(m, ctx, fs, w[5], op)?
+        let cty = val_type_of(m, cond_id, op)?
+        let cti = get_type_idx(m, cty)?
+        if m.types[cti].kind is .Bool {
+            return "(($cond_e) ? ($t_e) : ($f_e))"
+        }
+        // MSL `select(a, b, c)` returns `b` when `c` is true (reversed from SPIR-V OpSelect).
+        return "select($f_e, $t_e, $cond_e)"
+    }
+
+    // Binary ops (5 words)
+    req_exact(w, 5, op)?
+    let a_raw = val_expr(m, ctx, fs, w[3], op)?
+    let b_raw = val_expr(m, ctx, fs, w[4], op)?
+    let aty = val_type_of(m, w[3], op)?
+    let bty = val_type_of(m, w[4], op)?
+
+    // Wrapping integer arithmetic (perform in unsigned if signed to avoid UB, bitcast back).
+    if op == spirv_decode.Op.I_ADD || op == spirv_decode.Op.I_SUB || op == spirv_decode.Op.I_MUL {
+        let sym = if op == spirv_decode.Op.I_ADD { "+" } else if op == spirv_decode.Op.I_SUB { "-" } else { "*" }
+        if int_shape(m, res_ty)? is .Some((width, signed, cnt)) {
+            let a = coerce_int_sign(m, a_raw, aty, width, false)?
+            let b = coerce_int_sign(m, b_raw, bty, width, false)?
+            let expr = "($a $sym $b)"
+            return if signed { "as_type<${format_int_shape(width, true, cnt)}>($expr)" } else { expr }
+        }
+        return "($a_raw $sym $b_raw)"
+    }
+    if op == SpvOp.U_DIV || op == SpvOp.U_MOD {
+        let sym = if op == SpvOp.U_DIV { "/" } else { "%" }
+        if int_shape(m, res_ty)? is .Some((width, signed, cnt)) {
+            let a = coerce_int_sign(m, a_raw, aty, width, false)?
+            let b = coerce_int_sign(m, b_raw, bty, width, false)?
+            let expr = "($a $sym $b)"
+            return if signed { "as_type<${format_int_shape(width, true, cnt)}>($expr)" } else { expr }
+        }
+        return "($a_raw $sym $b_raw)"
+    }
+    if op == SpvOp.S_DIV || op == spirv_decode.Op.S_REM || op == spirv_decode.Op.S_MOD {
+        let (width, signed, cnt) = match int_shape(m, res_ty)? {
+            .Some(sh) => sh
+            .None => fail err_invalid("signed integer op $op on non-integer type")
+        }
+        let a = coerce_int_sign(m, a_raw, aty, width, true)?
+        let b = coerce_int_sign(m, b_raw, bty, width, true)?
+        let expr = if op == SpvOp.S_DIV {
+            "($a / $b)"
+        } else if op == spirv_decode.Op.S_REM {
+            "($a % $b)"
+        } else {
+            ctx.helpers.need_smod = true
+            "spv_smod($a, $b)"
+        }
+        return if !signed { "as_type<${format_int_shape(width, false, cnt)}>($expr)" } else { expr }
+    }
+
+    // Float & matrix arithmetic
+    if op == spirv_decode.Op.F_ADD { return "($a_raw + $b_raw)" }
+    if op == SpvOp.F_SUB { return "($a_raw - $b_raw)" }
+    if op == spirv_decode.Op.F_MUL { return "($a_raw * $b_raw)" }
+    if op == spirv_decode.Op.F_DIV { return "($a_raw / $b_raw)" }
+    if op == SpvOp.F_REM { return "fmod($a_raw, $b_raw)" }
+    if op == SpvOp.F_MOD { return "($a_raw - $b_raw * floor($a_raw / $b_raw))" }
+    if op == SpvOp.VECTOR_TIMES_SCALAR
+        || op == SpvOp.MATRIX_TIMES_SCALAR
+        || op == SpvOp.VECTOR_TIMES_MATRIX
+        || op == SpvOp.MATRIX_TIMES_VECTOR
+        || op == SpvOp.MATRIX_TIMES_MATRIX
+    {
+        return "($a_raw * $b_raw)"
+    }
+    if op == SpvOp.DOT { return "dot($a_raw, $b_raw)" }
+
+    // Shifts & bitwise
+    if op == spirv_decode.Op.SHIFT_RIGHT_LOGICAL
+        || op == SpvOp.SHIFT_RIGHT_ARITHMETIC
+        || op == SpvOp.SHIFT_LEFT_LOGICAL
+    {
+        let (width, signed, cnt) = match int_shape(m, res_ty)? {
+            .Some(sh) => sh
+            .None => fail err_invalid("shift op $op on non-integer type")
+        }
+        let op_signed = op == SpvOp.SHIFT_RIGHT_ARITHMETIC
+        let sym = if op == SpvOp.SHIFT_LEFT_LOGICAL { "<<" } else { ">>" }
+        let a = coerce_int_sign(m, a_raw, aty, width, op_signed)?
+        let b = coerce_int_sign(m, b_raw, bty, width, false)?
+        let expr = "($a $sym $b)"
+        return if signed != op_signed {
+            "as_type<${format_int_shape(width, signed, cnt)}>($expr)"
+        } else {
+            expr
+        }
+    }
+    if op == SpvOp.BITWISE_OR || op == spirv_decode.Op.BITWISE_XOR || op == SpvOp.BITWISE_AND {
+        let sym = if op == SpvOp.BITWISE_OR { "|" } else if op == SpvOp.BITWISE_AND { "&" } else { "^" }
+        let a = coerce_int_to_type(m, a_raw, aty, res_ty)?
+        let b = coerce_int_to_type(m, b_raw, bty, res_ty)?
+        return "($a $sym $b)"
+    }
+
+    // Logical
+    if op == SpvOp.LOGICAL_EQUAL { return "($a_raw == $b_raw)" }
+    if op == SpvOp.LOGICAL_NOT_EQUAL { return "($a_raw != $b_raw)" }
+    if op == SpvOp.LOGICAL_OR { return "($a_raw || $b_raw)" }
+    if op == SpvOp.LOGICAL_AND { return "($a_raw && $b_raw)" }
+
+    // Integer comparisons
+    if op == spirv_decode.Op.I_EQUAL || op == spirv_decode.Op.I_NOT_EQUAL {
+        let sym = if op == spirv_decode.Op.I_EQUAL { "==" } else { "!=" }
+        if int_shape(m, aty)? is .Some((width, signed, _)) {
+            let b = coerce_int_sign(m, b_raw, bty, width, signed)?
+            return "($a_raw $sym $b)"
+        }
+        return "($a_raw $sym $b_raw)"
+    }
+    if op == SpvOp.U_GREATER_THAN || op == SpvOp.U_GREATER_THAN_EQUAL
+        || op == SpvOp.U_LESS_THAN || op == SpvOp.U_LESS_THAN_EQUAL
+        || op == SpvOp.S_GREATER_THAN || op == SpvOp.S_GREATER_THAN_EQUAL
+        || op == spirv_decode.Op.S_LESS_THAN || op == SpvOp.S_LESS_THAN_EQUAL
+    {
+        let want_s = op == SpvOp.S_GREATER_THAN || op == SpvOp.S_GREATER_THAN_EQUAL
+            || op == spirv_decode.Op.S_LESS_THAN || op == SpvOp.S_LESS_THAN_EQUAL
+        let sym = if op == SpvOp.U_GREATER_THAN || op == SpvOp.S_GREATER_THAN {
+            ">"
+        } else if op == SpvOp.U_GREATER_THAN_EQUAL || op == SpvOp.S_GREATER_THAN_EQUAL {
+            ">="
+        } else if op == SpvOp.U_LESS_THAN || op == spirv_decode.Op.S_LESS_THAN {
+            "<"
+        } else {
+            "<="
+        }
+        let width = match int_shape(m, aty)? {
+            .Some((bw, _, _)) => bw
+            .None => fail err_invalid("integer compare on non-integer type")
+        }
+        let a = coerce_int_sign(m, a_raw, aty, width, want_s)?
+        let b = coerce_int_sign(m, b_raw, bty, width, want_s)?
+        return "($a $sym $b)"
+    }
+
+    // Float ordered/unordered comparisons
+    if op == SpvOp.F_ORD_EQUAL { return "($a_raw == $b_raw)" }
+    if op == SpvOp.F_UNORD_EQUAL { return "(($a_raw == $b_raw) || isunordered($a_raw, $b_raw))" }
+    if op == SpvOp.F_ORD_NOT_EQUAL { return "(($a_raw != $b_raw) && !isunordered($a_raw, $b_raw))" }
+    if op == SpvOp.F_UNORD_NOT_EQUAL { return "($a_raw != $b_raw)" }
+    if op == SpvOp.F_ORD_LESS_THAN { return "($a_raw < $b_raw)" }
+    if op == SpvOp.F_UNORD_LESS_THAN { return "(!($a_raw >= $b_raw))" }
+    if op == SpvOp.F_ORD_GREATER_THAN { return "($a_raw > $b_raw)" }
+    if op == SpvOp.F_UNORD_GREATER_THAN { return "(!($a_raw <= $b_raw))" }
+    if op == SpvOp.F_ORD_LESS_THAN_EQUAL { return "($a_raw <= $b_raw)" }
+    if op == SpvOp.F_UNORD_LESS_THAN_EQUAL { return "(!($a_raw > $b_raw))" }
+    if op == SpvOp.F_ORD_GREATER_THAN_EQUAL { return "($a_raw >= $b_raw)" }
+    if op == SpvOp.F_UNORD_GREATER_THAN_EQUAL { return "(!($a_raw < $b_raw))" }
+
+    fail err_unsupported(op, "unsupported SPIR-V instruction opcode $op")
+}
+
+priv fn lower_glsl_ext(
+    m: SpvModule,
+    mut ctx: EmitCtx,
+    fs: FuncEmitState,
+    w: [u32],
+) -> str fails { SpirvMslError } {
+    let op = spirv_decode.Op.EXT_INST
+    let res_ty = w[1]
+    let eop = w[4]
+
+    // Unary GLSL.std.450
+    if eop == spirv_decode.GlslStd450Op.F_ABS { req_exact(w, 6, op)?; return "fabs(${val_expr(m, ctx, fs, w[5], op)?})" }
+    if eop == GlslOp.S_ABS {
+        req_exact(w, 6, op)?
+        let (width, signed, cnt) = match int_shape(m, res_ty)? {
+            .Some(sh) => sh
+            .None => fail err_invalid("SAbs requires integer type")
+        }
+        let a = coerce_int_sign(m, val_expr(m, ctx, fs, w[5], op)?, val_type_of(m, w[5], op)?, width, true)?
+        let expr = "abs($a)"
+        return if !signed { "as_type<${format_int_shape(width, false, cnt)}>($expr)" } else { expr }
+    }
+    if eop == GlslOp.F_SIGN { req_exact(w, 6, op)?; return "sign(${val_expr(m, ctx, fs, w[5], op)?})" }
+    if eop == GlslOp.S_SIGN {
+        req_exact(w, 6, op)?
+        ctx.helpers.need_ssign = true
+        let (width, signed, cnt) = match int_shape(m, res_ty)? {
+            .Some(sh) => sh
+            .None => fail err_invalid("SSign requires integer type")
+        }
+        let a = coerce_int_sign(m, val_expr(m, ctx, fs, w[5], op)?, val_type_of(m, w[5], op)?, width, true)?
+        let expr = "spv_ssign($a)"
+        return if !signed { "as_type<${format_int_shape(width, false, cnt)}>($expr)" } else { expr }
+    }
+    if eop == GlslOp.FLOOR { req_exact(w, 6, op)?; return "floor(${val_expr(m, ctx, fs, w[5], op)?})" }
+    if eop == GlslOp.CEIL { req_exact(w, 6, op)?; return "ceil(${val_expr(m, ctx, fs, w[5], op)?})" }
+    if eop == GlslOp.ROUND { req_exact(w, 6, op)?; return "round(${val_expr(m, ctx, fs, w[5], op)?})" }
+    if eop == GlslOp.ROUND_EVEN { req_exact(w, 6, op)?; return "rint(${val_expr(m, ctx, fs, w[5], op)?})" }
+    if eop == GlslOp.TRUNC { req_exact(w, 6, op)?; return "trunc(${val_expr(m, ctx, fs, w[5], op)?})" }
+    if eop == GlslOp.FRACT { req_exact(w, 6, op)?; return "fract(${val_expr(m, ctx, fs, w[5], op)?})" }
+    if eop == GlslOp.SIN { req_exact(w, 6, op)?; return "sin(${val_expr(m, ctx, fs, w[5], op)?})" }
+    if eop == GlslOp.COS { req_exact(w, 6, op)?; return "cos(${val_expr(m, ctx, fs, w[5], op)?})" }
+    if eop == GlslOp.TAN { req_exact(w, 6, op)?; return "tan(${val_expr(m, ctx, fs, w[5], op)?})" }
+    if eop == GlslOp.ASIN { req_exact(w, 6, op)?; return "asin(${val_expr(m, ctx, fs, w[5], op)?})" }
+    if eop == GlslOp.ACOS { req_exact(w, 6, op)?; return "acos(${val_expr(m, ctx, fs, w[5], op)?})" }
+    if eop == GlslOp.ATAN { req_exact(w, 6, op)?; return "atan(${val_expr(m, ctx, fs, w[5], op)?})" }
+    if eop == GlslOp.EXP { req_exact(w, 6, op)?; return "exp(${val_expr(m, ctx, fs, w[5], op)?})" }
+    if eop == GlslOp.LOG { req_exact(w, 6, op)?; return "log(${val_expr(m, ctx, fs, w[5], op)?})" }
+    if eop == GlslOp.EXP2 { req_exact(w, 6, op)?; return "exp2(${val_expr(m, ctx, fs, w[5], op)?})" }
+    if eop == GlslOp.LOG2 { req_exact(w, 6, op)?; return "log2(${val_expr(m, ctx, fs, w[5], op)?})" }
+    if eop == GlslOp.SQRT { req_exact(w, 6, op)?; return "sqrt(${val_expr(m, ctx, fs, w[5], op)?})" }
+    if eop == GlslOp.INVERSE_SQRT { req_exact(w, 6, op)?; return "rsqrt(${val_expr(m, ctx, fs, w[5], op)?})" }
+    if eop == GlslOp.LENGTH {
+        req_exact(w, 6, op)?
+        let a = val_expr(m, ctx, fs, w[5], op)?
+        let n = vec_count_of(m, val_type_of(m, w[5], op)?)?
+        return if n == 1u32 { "fabs($a)" } else { "length($a)" }
+    }
+    if eop == GlslOp.NORMALIZE {
+        req_exact(w, 6, op)?
+        let a = val_expr(m, ctx, fs, w[5], op)?
+        let n = vec_count_of(m, val_type_of(m, w[5], op)?)?
+        return if n == 1u32 { "sign($a)" } else { "normalize($a)" }
+    }
+    if eop == GlslOp.DETERMINANT {
+        req_exact(w, 6, op)?
+        return "determinant(${val_expr(m, ctx, fs, w[5], op)?})"
+    }
+    if eop == spirv_decode.GlslStd450Op.MATRIX_INVERSE {
+        req_exact(w, 6, op)?
+        let a = val_expr(m, ctx, fs, w[5], op)?
+        let (cols, rows, elem_ty) = matrix_dims(m, res_ty)?
+        if cols != rows {
+            fail err_invalid("MatrixInverse requires a square matrix")
+        }
+        let ei = get_type_idx(m, elem_ty)?
+        let is_f16 = m.types[ei].kind is .Float { width: 16u32 }
+        if cols == 2u32 {
+            if is_f16 { ctx.helpers.need_inv2_f16 = true; return "spv_inv2_f16($a)" }
+            ctx.helpers.need_inv2_f32 = true
+            return "spv_inv2_f32($a)"
+        } else if cols == 3u32 {
+            if is_f16 { ctx.helpers.need_inv3_f16 = true; return "spv_inv3_f16($a)" }
+            ctx.helpers.need_inv3_f32 = true
+            return "spv_inv3_f32($a)"
+        } else {
+            if is_f16 { ctx.helpers.need_inv4_f16 = true; return "spv_inv4_f16($a)" }
+            ctx.helpers.need_inv4_f32 = true
+            return "spv_inv4_f32($a)"
+        }
+    }
+    if eop == GlslOp.FIND_I_LSB || eop == GlslOp.FIND_U_MSB {
+        req_exact(w, 6, op)?
+        let (width, signed, cnt) = match int_shape(m, res_ty)? {
+            .Some(sh) => sh
+            .None => fail err_invalid("bit-find requires 32-bit integer type")
+        }
+        if width != 32u32 { fail err_unsupported(op, "bit-find requires 32-bit integers") }
+        let a = coerce_int_sign(m, val_expr(m, ctx, fs, w[5], op)?, val_type_of(m, w[5], op)?, 32u32, false)?
+        let fname = if eop == GlslOp.FIND_I_LSB {
+            ctx.helpers.need_find_ilsb = true
+            "spv_find_ilsb"
+        } else {
+            ctx.helpers.need_find_umsb = true
+            "spv_find_umsb"
+        }
+        let expr = "$fname($a)"
+        return if signed { "as_type<${format_int_shape(32u32, true, cnt)}>($expr)" } else { expr }
+    }
+    if eop == GlslOp.FIND_S_MSB {
+        req_exact(w, 6, op)?
+        let (width, signed, cnt) = match int_shape(m, res_ty)? {
+            .Some(sh) => sh
+            .None => fail err_invalid("FindSMsb requires 32-bit integer type")
+        }
+        if width != 32u32 { fail err_unsupported(op, "FindSMsb requires 32-bit integers") }
+        let lane_bit = 1u8 << (cnt - 1u32).to_u8()
+        ctx.helpers.need_find_smsb_mask = ctx.helpers.need_find_smsb_mask | lane_bit
+        let a = coerce_int_sign(m, val_expr(m, ctx, fs, w[5], op)?, val_type_of(m, w[5], op)?, 32u32, true)?
+        let expr = "spv_find_smsb($a)"
+        return if !signed { "as_type<${format_int_shape(32u32, false, cnt)}>($expr)" } else { expr }
+    }
+    if eop == GlslOp.PACK_HALF_2X16 {
+        req_exact(w, 6, op)?
+        let a = val_expr(m, ctx, fs, w[5], op)?
+        let packed = "as_type<uint>(half2($a))"
+        return if int_shape(m, res_ty)? is .Some((_, true, _)) { "as_type<int>($packed)" } else { packed }
+    }
+    if eop == GlslOp.UNPACK_HALF_2X16 {
+        req_exact(w, 6, op)?
+        let a = coerce_int_sign(m, val_expr(m, ctx, fs, w[5], op)?, val_type_of(m, w[5], op)?, 32u32, false)?
+        return "float2(as_type<half2>($a))"
+    }
+
+    // Binary GLSL.std.450
+    if eop == GlslOp.ATAN2 {
+        req_exact(w, 7, op)?
+        return "atan2(${val_expr(m, ctx, fs, w[5], op)?}, ${val_expr(m, ctx, fs, w[6], op)?})"
+    }
+    if eop == GlslOp.POW {
+        req_exact(w, 7, op)?
+        return "pow(${val_expr(m, ctx, fs, w[5], op)?}, ${val_expr(m, ctx, fs, w[6], op)?})"
+    }
+    if eop == GlslOp.F_MIN {
+        req_exact(w, 7, op)?
+        return "fmin(${val_expr(m, ctx, fs, w[5], op)?}, ${val_expr(m, ctx, fs, w[6], op)?})"
+    }
+    if eop == spirv_decode.GlslStd450Op.F_MAX {
+        req_exact(w, 7, op)?
+        return "fmax(${val_expr(m, ctx, fs, w[5], op)?}, ${val_expr(m, ctx, fs, w[6], op)?})"
+    }
+    if eop == GlslOp.U_MIN || eop == GlslOp.U_MAX || eop == GlslOp.S_MIN || eop == GlslOp.S_MAX {
+        req_exact(w, 7, op)?
+        let want_s = eop == GlslOp.S_MIN || eop == GlslOp.S_MAX
+        let fnm = if eop == GlslOp.U_MIN || eop == GlslOp.S_MIN { "min" } else { "max" }
+        let (width, signed, cnt) = match int_shape(m, res_ty)? {
+            .Some(sh) => sh
+            .None => fail err_invalid("integer min/max requires integer type")
+        }
+        let a = coerce_int_sign(m, val_expr(m, ctx, fs, w[5], op)?, val_type_of(m, w[5], op)?, width, want_s)?
+        let b = coerce_int_sign(m, val_expr(m, ctx, fs, w[6], op)?, val_type_of(m, w[6], op)?, width, want_s)?
+        let expr = "$fnm($a, $b)"
+        return if signed != want_s { "as_type<${format_int_shape(width, signed, cnt)}>($expr)" } else { expr }
+    }
+    if eop == GlslOp.STEP {
+        req_exact(w, 7, op)?
+        return "step(${val_expr(m, ctx, fs, w[5], op)?}, ${val_expr(m, ctx, fs, w[6], op)?})"
+    }
+    if eop == GlslOp.DISTANCE {
+        req_exact(w, 7, op)?
+        let a = val_expr(m, ctx, fs, w[5], op)?
+        let b = val_expr(m, ctx, fs, w[6], op)?
+        let n = vec_count_of(m, val_type_of(m, w[5], op)?)?
+        return if n == 1u32 { "fabs($a - $b)" } else { "distance($a, $b)" }
+    }
+    if eop == GlslOp.CROSS {
+        req_exact(w, 7, op)?
+        return "cross(${val_expr(m, ctx, fs, w[5], op)?}, ${val_expr(m, ctx, fs, w[6], op)?})"
+    }
+    if eop == GlslOp.REFLECT {
+        req_exact(w, 7, op)?
+        let i = val_expr(m, ctx, fs, w[5], op)?
+        let n = val_expr(m, ctx, fs, w[6], op)?
+        let cnt = vec_count_of(m, res_ty)?
+        return if cnt == 1u32 { "($i - 2.0f * $n * $i * $n)" } else { "reflect($i, $n)" }
+    }
+
+    // Ternary GLSL.std.450
+    if eop == GlslOp.F_CLAMP {
+        req_exact(w, 8, op)?
+        return "clamp(${val_expr(m, ctx, fs, w[5], op)?}, ${val_expr(m, ctx, fs, w[6], op)?}, ${val_expr(m, ctx, fs, w[7], op)?})"
+    }
+    if eop == GlslOp.U_CLAMP || eop == GlslOp.S_CLAMP {
+        req_exact(w, 8, op)?
+        let want_s = eop == GlslOp.S_CLAMP
+        let (width, signed, cnt) = match int_shape(m, res_ty)? {
+            .Some(sh) => sh
+            .None => fail err_invalid("integer clamp requires integer type")
+        }
+        let x = coerce_int_sign(m, val_expr(m, ctx, fs, w[5], op)?, val_type_of(m, w[5], op)?, width, want_s)?
+        let lo = coerce_int_sign(m, val_expr(m, ctx, fs, w[6], op)?, val_type_of(m, w[6], op)?, width, want_s)?
+        let hi = coerce_int_sign(m, val_expr(m, ctx, fs, w[7], op)?, val_type_of(m, w[7], op)?, width, want_s)?
+        let expr = "clamp($x, $lo, $hi)"
+        return if signed != want_s { "as_type<${format_int_shape(width, signed, cnt)}>($expr)" } else { expr }
+    }
+    if eop == GlslOp.F_MIX {
+        req_exact(w, 8, op)?
+        return "mix(${val_expr(m, ctx, fs, w[5], op)?}, ${val_expr(m, ctx, fs, w[6], op)?}, ${val_expr(m, ctx, fs, w[7], op)?})"
+    }
+    if eop == GlslOp.SMOOTH_STEP {
+        req_exact(w, 8, op)?
+        return "smoothstep(${val_expr(m, ctx, fs, w[5], op)?}, ${val_expr(m, ctx, fs, w[6], op)?}, ${val_expr(m, ctx, fs, w[7], op)?})"
+    }
+    if eop == GlslOp.FMA {
+        req_exact(w, 8, op)?
+        return "fma(${val_expr(m, ctx, fs, w[5], op)?}, ${val_expr(m, ctx, fs, w[6], op)?}, ${val_expr(m, ctx, fs, w[7], op)?})"
+    }
+    if eop == GlslOp.REFRACT {
+        req_exact(w, 8, op)?
+        let i = val_expr(m, ctx, fs, w[5], op)?
+        let n = val_expr(m, ctx, fs, w[6], op)?
+        let eta = val_expr(m, ctx, fs, w[7], op)?
+        let cnt = vec_count_of(m, res_ty)?
+        if cnt == 1u32 {
+            ctx.helpers.need_refract_scalar = true
+            return "spv_refract_s($i, $n, $eta)"
+        }
+        return "refract($i, $n, $eta)"
+    }
+
+    fail err_unsupported(op, "unsupported GLSL.std.450 instruction $eop")
+}

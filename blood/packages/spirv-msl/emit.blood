@@ -1,0 +1,2277 @@
+/// Shader-level MSL emission, resource binding allocation, stage I/O planning, helper
+/// function emission, `OpPhi` parallel copies, and structured CFG lowering (zero `goto`).
+namespace spirv_msl
+
+priv const MAX_CFG_DEPTH: u32 = 128u32
+
+/// Symbolic lvalue representation of a SPIR-V pointer SSA value.
+priv struct PtrExpr {
+    expr: str
+    storage_class: u32
+    pointee_ty: u32
+    is_packed: bool
+    is_row_major: bool
+    rm_col: Option<str>
+    read_only: bool
+    builtin_cast: Option<str>
+    root_var: u32
+    sampled_image_smp: Option<str>
+    is_depth_image: bool
+    is_stage_struct: bool
+    is_helper_invocation: bool
+    last_struct_id: u32
+    last_member_idx: u32
+}
+
+/// Paired texture + sampler expression representing an `OpTypeSampledImage` SSA value.
+priv struct SampledImageRef {
+    tex_expr: str
+    smp_expr: str
+    image_ty: u32
+    is_depth: bool
+}
+
+/// Resolved descriptor-set resource or push-constant block.
+priv struct ResourceInfo {
+    var_id: u32
+    set: u32
+    binding: u32
+    storage_class: u32
+    pointee_ty: u32
+    kind: BindingKind
+    msl_index: u32
+    sampler_index: Option<u32>
+    is_depth: bool
+    is_ssbo: bool
+    read_only: bool
+    non_readable: bool
+    is_push_constant: bool
+    debug_name: str
+}
+
+/// Resolved stage-interface field (either inside `StageIn`/`StageOut` or standalone param).
+priv struct StageField {
+    var_id: u32
+    member_idx: Option<u32>
+    field_name: str
+    msl_type: str
+    spv_type: u32
+    location: Option<u32>
+    built_in: Option<u32>
+    attr: str
+    is_input: bool
+    in_struct: bool
+    builtin_cast: Option<str>
+    read_only: bool
+    is_helper_invocation: bool
+    debug_name: str
+}
+
+/// Enclosing loop / switch target state for structured CFG lowering.
+@derive(Copy, Eq)
+priv struct LoopCtx {
+    has_loop: bool
+    header: u32
+    merge: u32
+    continue_target: u32
+    loop_id: u64
+    wrapped_do: bool
+    in_continue_block: bool
+    in_switch: bool
+    switch_merge: u32
+}
+
+priv fn LoopCtx.empty() -> LoopCtx {
+    LoopCtx {
+        has_loop: false
+        header: 0u32
+        merge: 0u32
+        continue_target: 0u32
+        loop_id: 0u64
+        wrapped_do: false
+        in_continue_block: false
+        in_switch: false
+        switch_merge: 0u32
+    }
+}
+
+/// Per-function emission state.
+priv struct FuncEmitState {
+    func_id: u32
+    is_entry: bool
+    predeclared: Set<u32>
+    used_ids: Set<u32>
+    ptrs: Vec<PtrExpr>
+    ptr_idx: Map<u32, u64>
+    sampled_imgs: Vec<SampledImageRef>
+    sampled_img_idx: Map<u32, u64>
+    image_exprs: Map<u32, str>
+    image_is_depth: Set<u32>
+    aliases: Map<u32, str>
+    emitted_blocks: Set<u32>
+    switch_set_brk: Set<u64>
+    switch_set_cont: Set<u64>
+    loop_uses_brk: Set<u64>
+    loop_uses_cont: Set<u64>
+    loop_uses_do: Set<u64>
+    tmp_counter: u64
+    body: str
+}
+
+/// Module-wide emission context for one selected entry point.
+priv struct EmitCtx {
+    stage: shader_types.ShaderStage
+    ep_idx: u64
+    ep_msl_name: str
+    has_stage_in: bool
+    has_stage_out: bool
+    has_pos_out: bool
+    flip_vertex_y: bool
+    clamp_vertex_depth: bool
+    depth_mode: DepthMode
+    regs: TypeRegistry
+    resources: Vec<ResourceInfo>
+    resource_idx: Map<u32, u64>
+    stage_fields: Vec<StageField>
+    stage_var_idx: Map<u32, u64>
+    stage_member_idx: Map<u64, u64>
+    used_globals_ordered: Vec<u32>
+    fn_globals_idx: Map<u32, u64>
+    fn_globals_sets: Vec<Set<u32>>
+    helpers: HelperFlags
+    uses_buffer_sizes: bool
+    buffer_sizes_slot: u32
+    push_constant_size: u32
+}
+
+priv fn make_indent(level: u32) -> str {
+    let s: str = ""
+    for _ in 0u32..level {
+        s.push("    ")
+    }
+    s
+}
+
+priv fn lookup_binding_map(entries: [BindingMapEntry], set: u32, binding: u32) -> Option<u32> {
+    for i in 0u64..entries.len() {
+        if entries[i].set == set && entries[i].binding == binding {
+            return .Some(entries[i].msl_index)
+        }
+    }
+    .None
+}
+
+priv fn alloc_slot(cursor: u32, used: Set<u32>) -> (u32, u32) {
+    let s = cursor
+    while used.contains(s) {
+        s += 1
+    }
+    (s, s + 1)
+}
+
+priv fn is_int_or_bool_type(m: SpvModule, tid: u32) -> bool {
+    if map_get_u64(m.type_idx, tid) is .Some(ti) {
+        match m.types[ti].kind {
+            .Bool | .Int { .. } => return true
+            .Vector { elem, .. } => {
+                if map_get_u64(m.type_idx, elem) is .Some(ei) {
+                    return m.types[ei].kind is .Bool | .Int { .. }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn interp_attrs_deco(m: SpvModule, tid: u32, d: Decorations) -> str {
+    let out: str = ""
+    if d.flat || is_int_or_bool_type(m, tid) {
+        out.push(" [[flat]]")
+    } else if d.no_perspective {
+        if d.centroid {
+            out.push(" [[centroid_no_perspective]]")
+        } else if d.sample {
+            out.push(" [[sample_no_perspective]]")
+        } else {
+            out.push(" [[center_no_perspective]]")
+        }
+    } else if d.centroid {
+        out.push(" [[centroid_perspective]]")
+    } else if d.sample {
+        out.push(" [[sample_perspective]]")
+    }
+    if d.invariant {
+        out.push(" [[invariant]]")
+    }
+    out
+}
+
+priv fn interp_attrs(m: SpvModule, tid: u32, deco_opt: Option<u64>) -> str {
+    match deco_opt {
+        .Some(di) => interp_attrs_deco(m, tid, m.decos[di])
+        .None => if is_int_or_bool_type(m, tid) { " [[flat]]" } else { "" }
+    }
+}
+
+priv fn interp_attrs_member(m: SpvModule, tid: u32, deco_opt: Option<u64>) -> str {
+    match deco_opt {
+        .Some(di) => interp_attrs_deco(m, tid, m.member_decos[di])
+        .None => if is_int_or_bool_type(m, tid) { " [[flat]]" } else { "" }
+    }
+}
+
+priv fn resolve_builtin_field(
+    m: SpvModule,
+    regs: TypeRegistry,
+    stage: shader_types.ShaderStage,
+    depth_mode: DepthMode,
+    var_id: u32,
+    member_idx: Option<u32>,
+    spv_type: u32,
+    bi: u32,
+    is_input: bool,
+    debug_name: str,
+) -> StageField fails { SpirvMslError } {
+    let spv_signed = int_shape(m, spv_type)? is .Some((_, true, _))
+    let (fname, msl_ty, attr, in_struct, cast_opt, is_helper): (str, str, str, bool, Option<str>, bool) = if stage == .Vertex && is_input {
+        if bi == SpvBuiltIn.VERTEX_INDEX || bi == SpvBuiltIn.VERTEX_ID {
+            ("spv_vid", "uint", "[[vertex_id]]", false, if spv_signed { .Some("int") } else { .None }, false)
+        } else if bi == SpvBuiltIn.INSTANCE_INDEX || bi == SpvBuiltIn.INSTANCE_ID {
+            ("spv_iid", "uint", "[[instance_id]]", false, if spv_signed { .Some("int") } else { .None }, false)
+        } else if bi == SpvBuiltIn.BASE_VERTEX {
+            ("spv_base_v", "uint", "[[base_vertex]]", false, if spv_signed { .Some("int") } else { .None }, false)
+        } else if bi == SpvBuiltIn.BASE_INSTANCE {
+            ("spv_base_i", "uint", "[[base_instance]]", false, if spv_signed { .Some("int") } else { .None }, false)
+        } else {
+            fail err_unsupported(spirv_decode.Op.DECORATE, "unsupported vertex input BuiltIn $bi")
+        }
+    } else if stage == .Vertex && !is_input {
+        if bi == SpvBuiltIn.POSITION {
+            ("pos", "float4", "[[position]]", true, .None, false)
+        } else if bi == SpvBuiltIn.POINT_SIZE {
+            ("psize", "float", "[[point_size]]", true, .None, false)
+        } else if bi == SpvBuiltIn.LAYER {
+            ("layer", "uint", "[[render_target_array_index]]", true, .None, false)
+        } else if bi == SpvBuiltIn.VIEWPORT_INDEX {
+            ("viewport", "uint", "[[viewport_array_index]]", true, .None, false)
+        } else if bi == SpvBuiltIn.CLIP_DISTANCE {
+            let mt = format_msl_type(m, regs, spv_type)?
+            ("clip_dist", mt, "[[clip_distance]]", true, .None, false)
+        } else {
+            fail err_unsupported(spirv_decode.Op.DECORATE, "unsupported vertex output BuiltIn $bi")
+        }
+    } else if stage == .Fragment && is_input {
+        if bi == SpvBuiltIn.FRAG_COORD {
+            ("spv_frag_coord", "float4", "[[position]]", false, .None, false)
+        } else if bi == SpvBuiltIn.FRONT_FACING {
+            ("spv_front_facing", "bool", "[[front_facing]]", false, .None, false)
+        } else if bi == SpvBuiltIn.POINT_COORD {
+            ("spv_point_coord", "float2", "[[point_coord]]", false, .None, false)
+        } else if bi == SpvBuiltIn.SAMPLE_ID {
+            ("spv_sample_id", "uint", "[[sample_id]]", false, if spv_signed { .Some("int") } else { .None }, false)
+        } else if bi == SpvBuiltIn.LAYER {
+            ("spv_layer", "uint", "[[render_target_array_index]]", false, if spv_signed { .Some("int") } else { .None }, false)
+        } else if bi == SpvBuiltIn.VIEWPORT_INDEX {
+            ("spv_viewport", "uint", "[[viewport_array_index]]", false, if spv_signed { .Some("int") } else { .None }, false)
+        } else if bi == SpvBuiltIn.HELPER_INVOCATION {
+            ("spv_helper", "bool", "", false, .None, true)
+        } else {
+            fail err_unsupported(spirv_decode.Op.DECORATE, "unsupported fragment input BuiltIn $bi")
+        }
+    } else if stage == .Fragment && !is_input {
+        if bi == SpvBuiltIn.FRAG_DEPTH {
+            let dattr = match depth_mode {
+                .Any => "[[depth(any)]]"
+                .Greater => "[[depth(greater)]]"
+                .Less => "[[depth(less)]]"
+            }
+            ("depth", "float", dattr, true, .None, false)
+        } else if bi == SpvBuiltIn.SAMPLE_MASK {
+            ("sample_mask", "uint", "[[sample_mask]]", true, .None, false)
+        } else {
+            fail err_unsupported(spirv_decode.Op.DECORATE, "unsupported fragment output BuiltIn $bi")
+        }
+    } else if stage == .Compute && is_input {
+        let cast3: Option<str> = if spv_signed { .Some("int3") } else { .None }
+        if bi == SpvBuiltIn.GLOBAL_INVOCATION_ID {
+            ("spv_gid", "uint3", "[[thread_position_in_grid]]", false, cast3, false)
+        } else if bi == SpvBuiltIn.WORKGROUP_ID {
+            ("spv_wgid", "uint3", "[[threadgroup_position_in_grid]]", false, cast3, false)
+        } else if bi == SpvBuiltIn.LOCAL_INVOCATION_ID {
+            ("spv_lid", "uint3", "[[thread_position_in_threadgroup]]", false, cast3, false)
+        } else if bi == SpvBuiltIn.LOCAL_INVOCATION_INDEX {
+            ("spv_lidx", "uint", "[[thread_index_in_threadgroup]]", false, if spv_signed { .Some("int") } else { .None }, false)
+        } else if bi == SpvBuiltIn.NUM_WORKGROUPS {
+            ("spv_nwg", "uint3", "[[threadgroups_per_grid]]", false, cast3, false)
+        } else if bi == spirv_decode.BuiltIn.WORKGROUP_SIZE {
+            ("spv_wgs", "uint3", "[[threads_per_threadgroup]]", false, cast3, false)
+        } else {
+            fail err_unsupported(spirv_decode.Op.DECORATE, "unsupported compute input BuiltIn $bi")
+        }
+    } else {
+        fail err_unsupported(spirv_decode.Op.DECORATE, "unsupported BuiltIn $bi for stage")
+    }
+    StageField {
+        var_id
+        member_idx
+        field_name: fname
+        msl_type: msl_ty
+        spv_type
+        location: .None
+        built_in: .Some(bi)
+        attr
+        is_input
+        in_struct
+        builtin_cast: cast_opt
+        read_only: is_input
+        is_helper_invocation: is_helper
+        debug_name: debug_name.clone()
+    }
+}
+
+priv fn plan_resources_and_io(
+    m: SpvModule,
+    cg: CallGraph,
+    ep_idx: u64,
+    opts: TranslateOptions,
+    mut ctx: EmitCtx,
+) -> (Vec<ReflectedBinding>, Vec<VertexInput>, Vec<FragmentOutput>) fails { SpirvMslError } {
+    let ep = m.entry_points[ep_idx]
+    let ep_fn_id = ep.entry_id
+    let ep_used_idx = map_get_u64(cg.fn_globals_idx, ep_fn_id) ?? 0u64
+    let active_globals: Set<u32> = Set.new()
+    let used_items = cg.used_globals_sets[ep_used_idx].items_view()
+    for i in 0u64..used_items.len() {
+        let _ = active_globals.insert(used_items[i])
+    }
+    for i in 0u64..ep.interface_ids.len() {
+        let iid = ep.interface_ids[i]
+        if map_get_u64(m.global_idx, iid) is .Some(gi) {
+            let sc = m.globals[gi].storage_class
+            if sc == spirv_decode.StorageClass.INPUT || sc == spirv_decode.StorageClass.OUTPUT {
+                let _ = active_globals.insert(iid)
+            }
+        }
+    }
+
+    // Collect candidate descriptor resources & sort by (set, binding, var_id).
+    let res_vars: Vec<u64> = []
+    let push_vars: Vec<u64> = []
+    let io_vars: Vec<u64> = []
+    let other_vars: Vec<u32> = []
+    for gi in 0u64..m.globals.len() {
+        let g = m.globals[gi]
+        if !active_globals.contains(g.id) {
+            continue
+        }
+        ctx.used_globals_ordered.push(g.id)
+        if g.storage_class == spirv_decode.StorageClass.PUSH_CONSTANT {
+            push_vars.push(gi)
+        } else if g.storage_class == spirv_decode.StorageClass.UNIFORM
+            || g.storage_class == spirv_decode.StorageClass.STORAGE_BUFFER
+            || g.storage_class == spirv_decode.StorageClass.UNIFORM_CONSTANT
+        {
+            res_vars.push(gi)
+        } else if g.storage_class == spirv_decode.StorageClass.INPUT
+            || g.storage_class == spirv_decode.StorageClass.OUTPUT
+        {
+            io_vars.push(gi)
+        } else {
+            other_vars.push(g.id)
+        }
+    }
+    let _ = other_vars
+
+    // Insertion-sort descriptor resources by (set, binding, var_id).
+    let ri_s: u64 = 1
+    while ri_s < res_vars.len() {
+        let cur_gi = res_vars[ri_s]
+        let (cs, cb, cid) = var_binding_key(m, m.globals[cur_gi].id)
+        let j = ri_s
+        while j > 0 {
+            let prev_gi = res_vars[j - 1]
+            let (ps, pb, pid) = var_binding_key(m, m.globals[prev_gi].id)
+            if ps > cs || (ps == cs && pb > cb) || (ps == cs && pb == cb && pid > cid) {
+                res_vars[j] = prev_gi
+                j -= 1
+            } else {
+                break
+            }
+        }
+        res_vars[j] = cur_gi
+        ri_s += 1
+    }
+
+    let used_buf_slots: Set<u32> = Set.new()
+    let used_tex_slots: Set<u32> = Set.new()
+    let used_smp_slots: Set<u32> = Set.new()
+    if !push_vars.is_empty() {
+        let _ = used_buf_slots.insert(opts.push_constant_buffer_index)
+    }
+    // Reserve buffer_sizes slot if OpArrayLength is used anywhere.
+    if ctx.uses_buffer_sizes {
+        let slot: u32 = if opts.push_constant_buffer_index == 29u32 { 28u32 } else { 29u32 }
+        ctx.buffer_sizes_slot = slot
+        let _ = used_buf_slots.insert(slot)
+    }
+    // Reserve explicit binding_map indices for matching resources.
+    for i in 0u64..res_vars.len() {
+        let g = m.globals[res_vars[i]]
+        let (set, binding, _) = var_binding_key(m, g.id)
+        if lookup_binding_map(opts.binding_map, set, binding) is .Some(slot) {
+            let pt = pointee_type_of(m, g.ptr_ty)?
+            let pti = get_type_idx(m, pt)?
+            match m.types[pti].kind {
+                .Image { .. } => { let _ = used_tex_slots.insert(slot) }
+                .Sampler => { let _ = used_smp_slots.insert(slot) }
+                .SampledImage { .. } => {
+                    let _ = used_tex_slots.insert(slot)
+                    let _ = used_smp_slots.insert(slot)
+                }
+                _ => { let _ = used_buf_slots.insert(slot) }
+            }
+        }
+    }
+
+    let next_buf: u32 = 0
+    let next_tex: u32 = 0
+    let next_smp: u32 = 0
+    let reflected: Vec<ReflectedBinding> = []
+
+    for i in 0u64..res_vars.len() {
+        let g = m.globals[res_vars[i]]
+        let (set, binding, _) = var_binding_key(m, g.id)
+        let pt = pointee_type_of(m, g.ptr_ty)?
+        let pti = get_type_idx(m, pt)?
+        let dname = map_get_str(m.names, g.id) ?? "v_${g.id}"
+        let non_writable = match get_deco_opt(m, g.id) {
+            .Some(di) => m.decos[di].non_writable
+            .None => false
+        }
+        let non_readable = match get_deco_opt(m, g.id) {
+            .Some(di) => m.decos[di].non_readable
+            .None => false
+        }
+        let mapped = lookup_binding_map(opts.binding_map, set, binding)
+        if g.storage_class == spirv_decode.StorageClass.UNIFORM_CONSTANT {
+            match m.types[pti].kind {
+                .Image { sampled, depth, .. } => {
+                    let (slot, nb) = match mapped {
+                        .Some(s) => (s, next_tex)
+                        .None => alloc_slot(next_tex, used_tex_slots)
+                    }
+                    next_tex = nb
+                    let _ = used_tex_slots.insert(slot)
+                    let kind = if sampled == 2u32 { BindingKind.StorageTexture } else { BindingKind.Texture }
+                    let is_depth = depth == 1u32 || cg.depth_compared_vars.contains(g.id)
+                    let idx = ctx.resources.len()
+                    ctx.resources.push(ResourceInfo {
+                        var_id: g.id
+                        set
+                        binding
+                        storage_class: g.storage_class
+                        pointee_ty: pt
+                        kind
+                        msl_index: slot
+                        sampler_index: .None
+                        is_depth
+                        is_ssbo: false
+                        read_only: true
+                        non_readable
+                        is_push_constant: false
+                        debug_name: dname.clone()
+                    })
+                    ctx.resource_idx.insert(g.id, idx)
+                    reflected.push(ReflectedBinding { set, binding, kind, msl_index: slot, name: dname })
+                }
+                .Sampler => {
+                    let (slot, ns) = match mapped {
+                        .Some(s) => (s, next_smp)
+                        .None => alloc_slot(next_smp, used_smp_slots)
+                    }
+                    next_smp = ns
+                    let _ = used_smp_slots.insert(slot)
+                    let idx = ctx.resources.len()
+                    ctx.resources.push(ResourceInfo {
+                        var_id: g.id
+                        set
+                        binding
+                        storage_class: g.storage_class
+                        pointee_ty: pt
+                        kind: .Sampler
+                        msl_index: slot
+                        sampler_index: .None
+                        is_depth: false
+                        is_ssbo: false
+                        read_only: true
+                        non_readable: false
+                        is_push_constant: false
+                        debug_name: dname.clone()
+                    })
+                    ctx.resource_idx.insert(g.id, idx)
+                    reflected.push(ReflectedBinding { set, binding, kind: .Sampler, msl_index: slot, name: dname })
+                }
+                .SampledImage { image_type } => {
+                    let (tslot, nt) = match mapped {
+                        .Some(s) => (s, next_tex)
+                        .None => alloc_slot(next_tex, used_tex_slots)
+                    }
+                    next_tex = nt
+                    let _ = used_tex_slots.insert(tslot)
+                    let (sslot, ns) = match mapped {
+                        .Some(s) => (s, next_smp)
+                        .None => alloc_slot(next_smp, used_smp_slots)
+                    }
+                    next_smp = ns
+                    let _ = used_smp_slots.insert(sslot)
+                    let is_depth = image_type_is_depth(m, image_type) || cg.depth_compared_vars.contains(g.id)
+                    let idx = ctx.resources.len()
+                    ctx.resources.push(ResourceInfo {
+                        var_id: g.id
+                        set
+                        binding
+                        storage_class: g.storage_class
+                        pointee_ty: pt
+                        kind: .Texture
+                        msl_index: tslot
+                        sampler_index: .Some(sslot)
+                        is_depth
+                        is_ssbo: false
+                        read_only: true
+                        non_readable: false
+                        is_push_constant: false
+                        debug_name: dname.clone()
+                    })
+                    ctx.resource_idx.insert(g.id, idx)
+                    reflected.push(ReflectedBinding { set, binding, kind: .Texture, msl_index: tslot, name: dname.clone() })
+                    reflected.push(ReflectedBinding { set, binding, kind: .Sampler, msl_index: sslot, name: "${dname}_sampler" })
+                }
+                _ => fail err_unsupported(spirv_decode.Op.VARIABLE, "unsupported UniformConstant variable type %$pt")
+            }
+        } else {
+            let is_ssbo = is_buffer_block_var(m, g)?
+            let (slot, nb) = match mapped {
+                .Some(s) => (s, next_buf)
+                .None => alloc_slot(next_buf, used_buf_slots)
+            }
+            next_buf = nb
+            let _ = used_buf_slots.insert(slot)
+            let kind = if is_ssbo { BindingKind.StorageBuffer } else { BindingKind.UniformBuffer }
+            let ro = !is_ssbo || (non_writable && !cg.atomic_vars.contains(g.id))
+            let idx = ctx.resources.len()
+            ctx.resources.push(ResourceInfo {
+                var_id: g.id
+                set
+                binding
+                storage_class: g.storage_class
+                pointee_ty: pt
+                kind
+                msl_index: slot
+                sampler_index: .None
+                is_depth: false
+                is_ssbo
+                read_only: ro
+                non_readable
+                is_push_constant: false
+                debug_name: dname.clone()
+            })
+            ctx.resource_idx.insert(g.id, idx)
+            reflected.push(ReflectedBinding { set, binding, kind, msl_index: slot, name: dname })
+        }
+    }
+
+    if push_vars.len() > 1 {
+        fail err_invalid("at most one PushConstant block may be active per entry point")
+    }
+    if push_vars.len() == 1 {
+        let g = m.globals[push_vars[0]]
+        let pt = pointee_type_of(m, g.ptr_ty)?
+        let dname = map_get_str(m.names, g.id) ?? "v_${g.id}"
+        let psize = if map_get_u64(ctx.regs.struct_layout_idx, pt) is .Some(sli) {
+            ctx.regs.struct_layouts[sli].size
+        } else {
+            let dummy: Set<u32> = Set.new()
+            let rcopy = build_type_registry(m)?
+            compute_type_layout(m, pt, false, false, true, mut rcopy, mut dummy)?.size
+        }
+        ctx.push_constant_size = psize
+        let idx = ctx.resources.len()
+        ctx.resources.push(ResourceInfo {
+            var_id: g.id
+            set: 0u32
+            binding: 0u32
+            storage_class: g.storage_class
+            pointee_ty: pt
+            kind: .UniformBuffer
+            msl_index: opts.push_constant_buffer_index
+            sampler_index: .None
+            is_depth: false
+            is_ssbo: false
+            read_only: true
+            non_readable: false
+            is_push_constant: true
+            debug_name: dname
+        })
+        ctx.resource_idx.insert(g.id, idx)
+    }
+
+    // Plan stage Input / Output fields.
+    let vertex_inputs: Vec<VertexInput> = []
+    let fragment_outputs: Vec<FragmentOutput> = []
+    let seen_in_locs: Set<u64> = Set.new()
+    let seen_out_locs: Set<u64> = Set.new()
+    for i in 0u64..io_vars.len() {
+        let g = m.globals[io_vars[i]]
+        let is_input = g.storage_class == spirv_decode.StorageClass.INPUT
+        let pt = pointee_type_of(m, g.ptr_ty)?
+        let pti = get_type_idx(m, pt)?
+        let dopt = get_deco_opt(m, g.id)
+        let dname = map_get_str(m.names, g.id) ?? "v_${g.id}"
+        match m.types[pti].kind {
+            .Struct { members } => {
+                let base_loc: Option<u32> = match dopt {
+                    .Some(di) => m.decos[di].location
+                    .None => .None
+                }
+                for mi in 0u64..members.len() {
+                    let mty = members[mi]
+                    let mdopt = get_member_deco_opt(m, pt, mi.to_u32())
+                    let m_bi: Option<u32> = match mdopt {
+                        .Some(di) => m.member_decos[di].built_in
+                        .None => .None
+                    }
+                    let m_loc: Option<u32> = match mdopt {
+                        .Some(di) => m.member_decos[di].location
+                        .None => match base_loc {
+                            .Some(bl) => .Some(bl + mi.to_u32())
+                            .None => .None
+                        }
+                    }
+                    let mname = map_get_u64_str(m.member_names, pack_pair(pt, mi.to_u32())) ?? "${dname}_$mi"
+                    if m_bi is .Some(bi) {
+                        // Skip unaccessed optional gl_PerVertex members (e.g. PointSize/ClipDistance).
+                        let key = pack_pair(g.id, mi.to_u32())
+                        if bi != SpvBuiltIn.POSITION && !cg.accessed_iface_members.contains(key) {
+                            continue
+                        }
+                        let sf = resolve_builtin_field(
+                            m,
+                            ctx.regs,
+                            ctx.stage,
+                            ctx.depth_mode,
+                            g.id,
+                            .Some(mi.to_u32()),
+                            mty,
+                            bi,
+                            is_input,
+                            mname,
+                        )?
+                        if sf.in_struct {
+                            if is_input { ctx.has_stage_in = true } else { ctx.has_stage_out = true }
+                            if !is_input && bi == SpvBuiltIn.POSITION { ctx.has_pos_out = true }
+                        }
+                        let sfi = ctx.stage_fields.len()
+                        ctx.stage_fields.push(sf)
+                        ctx.stage_member_idx.insert(key, sfi)
+                    } else if m_loc is .Some(loc) {
+                        let lkey = pack_pair(loc, 0u32)
+                        if is_input {
+                            if !seen_in_locs.insert(lkey) {
+                                fail err_invalid("duplicate stage input Location $loc")
+                            }
+                        } else if !seen_out_locs.insert(lkey) {
+                            fail err_invalid("duplicate stage output Location $loc")
+                        }
+                        let msl_ty = format_msl_type(m, ctx.regs, mty)?
+                        let interp = interp_attrs_member(m, mty, mdopt)
+                        let (fname, attr) = location_field_spec(ctx.stage, is_input, loc, interp, .None)
+                        let sf = StageField {
+                            var_id: g.id
+                            member_idx: .Some(mi.to_u32())
+                            field_name: fname
+                            msl_type: msl_ty.clone()
+                            spv_type: mty
+                            location: .Some(loc)
+                            built_in: .None
+                            attr
+                            is_input
+                            in_struct: true
+                            builtin_cast: .None
+                            read_only: is_input
+                            is_helper_invocation: false
+                            debug_name: mname.clone()
+                        }
+                        if is_input { ctx.has_stage_in = true } else { ctx.has_stage_out = true }
+                        let sfi = ctx.stage_fields.len()
+                        ctx.stage_fields.push(sf)
+                        ctx.stage_member_idx.insert(pack_pair(g.id, mi.to_u32()), sfi)
+                        if ctx.stage == .Vertex && is_input {
+                            vertex_inputs.push(VertexInput { location: loc, msl_type: msl_ty, name: mname })
+                        } else if ctx.stage == .Fragment && !is_input {
+                            fragment_outputs.push(FragmentOutput { location: loc, msl_type: msl_ty, name: mname })
+                        }
+                    } else {
+                        fail err_invalid("stage block %${g.id} member $mi lacks Location or BuiltIn")
+                    }
+                }
+            }
+            _ => {
+                let bi_opt: Option<u32> = match dopt {
+                    .Some(di) => m.decos[di].built_in
+                    .None => .None
+                }
+                let loc_opt: Option<u32> = match dopt {
+                    .Some(di) => m.decos[di].location
+                    .None => .None
+                }
+                let dual_idx: Option<u32> = match dopt {
+                    .Some(di) => m.decos[di].index
+                    .None => .None
+                }
+                if bi_opt is .Some(bi) {
+                    let sf = resolve_builtin_field(
+                        m,
+                        ctx.regs,
+                        ctx.stage,
+                        ctx.depth_mode,
+                        g.id,
+                        .None,
+                        pt,
+                        bi,
+                        is_input,
+                        dname,
+                    )?
+                    if sf.in_struct {
+                        if is_input { ctx.has_stage_in = true } else { ctx.has_stage_out = true }
+                        if !is_input && bi == SpvBuiltIn.POSITION { ctx.has_pos_out = true }
+                    }
+                    let sfi = ctx.stage_fields.len()
+                    ctx.stage_fields.push(sf)
+                    ctx.stage_var_idx.insert(g.id, sfi)
+                } else if loc_opt is .Some(loc) {
+                    let lkey = pack_pair(loc, dual_idx ?? 0u32)
+                    if is_input {
+                        if !seen_in_locs.insert(lkey) {
+                            fail err_invalid("duplicate stage input Location $loc")
+                        }
+                    } else if !seen_out_locs.insert(lkey) {
+                        fail err_invalid("duplicate stage output Location $loc")
+                    }
+                    let msl_ty = format_msl_type(m, ctx.regs, pt)?
+                    let interp = interp_attrs(m, pt, dopt)
+                    let (fname, attr) = location_field_spec(ctx.stage, is_input, loc, interp, dual_idx)
+                    let sf = StageField {
+                        var_id: g.id
+                        member_idx: .None
+                        field_name: fname
+                        msl_type: msl_ty.clone()
+                        spv_type: pt
+                        location: .Some(loc)
+                        built_in: .None
+                        attr
+                        is_input
+                        in_struct: true
+                        builtin_cast: .None
+                        read_only: is_input
+                        is_helper_invocation: false
+                        debug_name: dname.clone()
+                    }
+                    if is_input { ctx.has_stage_in = true } else { ctx.has_stage_out = true }
+                    let sfi = ctx.stage_fields.len()
+                    ctx.stage_fields.push(sf)
+                    ctx.stage_var_idx.insert(g.id, sfi)
+                    if ctx.stage == .Vertex && is_input {
+                        vertex_inputs.push(VertexInput { location: loc, msl_type: msl_ty, name: dname })
+                    } else if ctx.stage == .Fragment && !is_input {
+                        fragment_outputs.push(FragmentOutput { location: loc, msl_type: msl_ty, name: dname })
+                    }
+                } else {
+                    fail err_invalid("stage variable %${g.id} lacks Location or BuiltIn decoration")
+                }
+            }
+        }
+    }
+
+    // Sort stage_fields (in_struct: Position first, then Location ascending, then BuiltIn) and
+    // reflected vertex_inputs / fragment_outputs by location for deterministic output.
+    sort_vertex_inputs(mut vertex_inputs)
+    sort_fragment_outputs(mut fragment_outputs)
+    (reflected, vertex_inputs, fragment_outputs)
+}
+
+priv fn location_field_spec(
+    stage: shader_types.ShaderStage,
+    is_input: bool,
+    loc: u32,
+    interp: str,
+    dual_idx: Option<u32>,
+) -> (str, str) {
+    if stage == .Vertex && is_input {
+        ("in_$loc", "[[attribute($loc)]]")
+    } else if stage == .Vertex && !is_input {
+        ("out_$loc", "[[user(loc$loc)]]$interp")
+    } else if stage == .Fragment && is_input {
+        ("in_$loc", "[[user(loc$loc)]]$interp")
+    } else {
+        let extra = match dual_idx {
+            .Some(idx) if idx != 0u32 => " [[index($idx)]]"
+            _ => ""
+        }
+        let suffix = match dual_idx {
+            .Some(idx) if idx != 0u32 => "_i$idx"
+            _ => ""
+        }
+        ("out_$loc$suffix", "[[color($loc)]]$extra")
+    }
+}
+
+priv fn var_binding_key(m: SpvModule, var_id: u32) -> (u32, u32, u32) {
+    match get_deco_opt(m, var_id) {
+        .Some(di) => (m.decos[di].descriptor_set ?? 0u32, m.decos[di].binding ?? 0u32, var_id)
+        .None => (0u32, 0u32, var_id)
+    }
+}
+
+priv fn sort_vertex_inputs(mut xs: Vec<VertexInput>) {
+    let i: u64 = 1
+    while i < xs.len() {
+        let j = i
+        while j > 0 && xs[j - 1].location > xs[j].location {
+            let tmp = VertexInput {
+                location: xs[j].location
+                msl_type: xs[j].msl_type.clone()
+                name: xs[j].name.clone()
+            }
+            xs[j] = VertexInput {
+                location: xs[j - 1].location
+                msl_type: xs[j - 1].msl_type.clone()
+                name: xs[j - 1].name.clone()
+            }
+            xs[j - 1] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn sort_fragment_outputs(mut xs: Vec<FragmentOutput>) {
+    let i: u64 = 1
+    while i < xs.len() {
+        let j = i
+        while j > 0 && xs[j - 1].location > xs[j].location {
+            let tmp = FragmentOutput {
+                location: xs[j].location
+                msl_type: xs[j].msl_type.clone()
+                name: xs[j].name.clone()
+            }
+            xs[j] = FragmentOutput {
+                location: xs[j - 1].location
+                msl_type: xs[j - 1].msl_type.clone()
+                name: xs[j - 1].name.clone()
+            }
+            xs[j - 1] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn format_global_param(m: SpvModule, ctx: EmitCtx, gid: u32, with_attr: bool) -> str fails { SpirvMslError } {
+    let gi = map_get_u64(m.global_idx, gid) ?? 0u64
+    let g = m.globals[gi]
+    if map_get_u64(ctx.resource_idx, gid) is .Some(ri) {
+        let r = ctx.resources[ri]
+        let pti = get_type_idx(m, r.pointee_ty)?
+        if r.storage_class == spirv_decode.StorageClass.UNIFORM_CONSTANT {
+            let nw = match get_deco_opt(m, gid) {
+                .Some(di) => m.decos[di].non_writable
+                .None => false
+            }
+            match m.types[pti].kind {
+                .Image { .. } => {
+                    let it = format_image_type(m, r.pointee_ty, r.is_depth, nw, r.non_readable)?
+                    let attr = if with_attr { " [[texture(${r.msl_index})]]" } else { "" }
+                    return "$it v_$gid$attr"
+                }
+                .Sampler => {
+                    let attr = if with_attr { " [[sampler(${r.msl_index})]]" } else { "" }
+                    return "sampler v_$gid$attr"
+                }
+                .SampledImage { image_type } => {
+                    let it = format_image_type(m, image_type, r.is_depth, true, false)?
+                    let ta = if with_attr { " [[texture(${r.msl_index})]]" } else { "" }
+                    let si = r.sampler_index ?? 0u32
+                    let sa = if with_attr { " [[sampler($si)]]" } else { "" }
+                    return "$it v_$gid$ta, sampler v_${gid}_smp$sa"
+                }
+                _ => fail err_unsupported(0u32, "unsupported UniformConstant %$gid")
+            }
+        }
+        let aspace = msl_address_space(r.storage_class, r.is_ssbo, r.read_only)?
+        let ty_str = format_msl_type(m, ctx.regs, r.pointee_ty)?
+        let attr = if with_attr { " [[buffer(${r.msl_index})]]" } else { "" }
+        return "$aspace $ty_str& v_$gid$attr"
+    }
+    if g.storage_class == spirv_decode.StorageClass.PRIVATE {
+        let pt = pointee_type_of(m, g.ptr_ty)?
+        return "thread ${format_msl_type(m, ctx.regs, pt)?}& v_$gid"
+    }
+    if g.storage_class == spirv_decode.StorageClass.WORKGROUP {
+        let pt = pointee_type_of(m, g.ptr_ty)?
+        return "threadgroup ${format_msl_type(m, ctx.regs, pt)?}& v_$gid"
+    }
+    // Stage Input/Output passed into a helper function.
+    if map_get_u64(ctx.stage_var_idx, gid) is .Some(sfi) {
+        let sf = ctx.stage_fields[sfi]
+        if sf.is_helper_invocation {
+            return ""
+        }
+        let qual = if sf.read_only { "const thread" } else { "thread" }
+        return "$qual ${sf.msl_type}& v_$gid"
+    }
+    if !with_attr && (g.storage_class == spirv_decode.StorageClass.INPUT
+        || g.storage_class == spirv_decode.StorageClass.OUTPUT)
+    {
+        if g.storage_class == spirv_decode.StorageClass.INPUT {
+            return "const thread StageIn& spv_in"
+        }
+        return "thread StageOut& spv_out"
+    }
+    ""
+}
+
+priv fn global_forward_arg(m: SpvModule, ctx: EmitCtx, gid: u32, is_entry: bool) -> str {
+    if map_get_u64(ctx.resource_idx, gid) is .Some(ri) {
+        if ctx.resources[ri].sampler_index.is_some() {
+            return "v_$gid, v_${gid}_smp"
+        }
+        return "v_$gid"
+    }
+    if map_get_u64(ctx.stage_var_idx, gid) is .Some(sfi) {
+        let sf = ctx.stage_fields[sfi]
+        if sf.is_helper_invocation {
+            return ""
+        }
+        if !is_entry {
+            return "v_$gid"
+        }
+        if sf.in_struct {
+            return if sf.is_input { "spv_in.${sf.field_name}" } else { "spv_out.${sf.field_name}" }
+        }
+        return sf.field_name.clone()
+    }
+    let gi = map_get_u64(m.global_idx, gid) ?? 0u64
+    let g = m.globals[gi]
+    if g.storage_class == spirv_decode.StorageClass.INPUT { return "spv_in" }
+    if g.storage_class == spirv_decode.StorageClass.OUTPUT { return "spv_out" }
+    "v_$gid"
+}
+
+priv fn seed_function_ptrs(m: SpvModule, ctx: EmitCtx, fi: u64, is_entry: bool, mut fs: FuncEmitState) fails { SpirvMslError } {
+    // Global variables
+    for gi in 0u64..ctx.used_globals_ordered.len() {
+        let gid = ctx.used_globals_ordered[gi]
+        let gidx = map_get_u64(m.global_idx, gid) ?? 0u64
+        let g = m.globals[gidx]
+        let pt = pointee_type_of(m, g.ptr_ty)?
+        if map_get_u64(ctx.resource_idx, gid) is .Some(ri) {
+            let r = ctx.resources[ri]
+            let smp_opt: Option<str> = if r.sampler_index.is_some() {
+                .Some("v_${gid}_smp")
+            } else {
+                .None
+            }
+            set_ptr(mut fs, gid, PtrExpr {
+                expr: "v_$gid"
+                storage_class: g.storage_class
+                pointee_ty: pt
+                is_packed: false
+                is_row_major: false
+                rm_col: .None
+                read_only: r.read_only
+                builtin_cast: .None
+                root_var: gid
+                sampled_image_smp: smp_opt
+                is_depth_image: r.is_depth
+                is_stage_struct: false
+                is_helper_invocation: false
+                last_struct_id: 0u32
+                last_member_idx: 0u32
+            })
+        } else if g.storage_class == spirv_decode.StorageClass.PRIVATE
+            || g.storage_class == spirv_decode.StorageClass.WORKGROUP
+        {
+            set_ptr(mut fs, gid, PtrExpr {
+                expr: "v_$gid"
+                storage_class: g.storage_class
+                pointee_ty: pt
+                is_packed: false
+                is_row_major: false
+                rm_col: .None
+                read_only: false
+                builtin_cast: .None
+                root_var: gid
+                sampled_image_smp: .None
+                is_depth_image: false
+                is_stage_struct: false
+                is_helper_invocation: false
+                last_struct_id: 0u32
+                last_member_idx: 0u32
+            })
+        } else if map_get_u64(ctx.stage_var_idx, gid) is .Some(sfi) {
+            let sf = ctx.stage_fields[sfi]
+            let expr = if !is_entry && !sf.is_helper_invocation {
+                "v_$gid"
+            } else if sf.in_struct {
+                if sf.is_input { "spv_in.${sf.field_name}" } else { "spv_out.${sf.field_name}" }
+            } else {
+                sf.field_name.clone()
+            }
+            set_ptr(mut fs, gid, PtrExpr {
+                expr
+                storage_class: g.storage_class
+                pointee_ty: pt
+                is_packed: false
+                is_row_major: false
+                rm_col: .None
+                read_only: sf.read_only
+                builtin_cast: sf.builtin_cast.clone()
+                root_var: gid
+                sampled_image_smp: .None
+                is_depth_image: false
+                is_stage_struct: false
+                is_helper_invocation: sf.is_helper_invocation
+                last_struct_id: 0u32
+                last_member_idx: 0u32
+            })
+        } else if g.storage_class == spirv_decode.StorageClass.INPUT
+            || g.storage_class == spirv_decode.StorageClass.OUTPUT
+        {
+            set_ptr(mut fs, gid, PtrExpr {
+                expr: if g.storage_class == spirv_decode.StorageClass.INPUT { "spv_in" } else { "spv_out" }
+                storage_class: g.storage_class
+                pointee_ty: pt
+                is_packed: false
+                is_row_major: false
+                rm_col: .None
+                read_only: g.storage_class == spirv_decode.StorageClass.INPUT
+                builtin_cast: .None
+                root_var: gid
+                sampled_image_smp: .None
+                is_depth_image: false
+                is_stage_struct: true
+                is_helper_invocation: false
+                last_struct_id: 0u32
+                last_member_idx: 0u32
+            })
+        }
+    }
+    // Function parameters
+    for pi in 0u64..m.funcs[fi].params.len() {
+        let p = m.funcs[fi].params[pi]
+        let pti = get_type_idx(m, p.ty)?
+        match m.types[pti].kind {
+            .Pointer { storage_class, pointee } => {
+                set_ptr(mut fs, p.id, PtrExpr {
+                    expr: "v_${p.id}"
+                    storage_class
+                    pointee_ty: pointee
+                    is_packed: false
+                    is_row_major: false
+                    rm_col: .None
+                    read_only: storage_class == spirv_decode.StorageClass.UNIFORM
+                        || storage_class == spirv_decode.StorageClass.PUSH_CONSTANT
+                        || storage_class == spirv_decode.StorageClass.INPUT
+                    builtin_cast: .None
+                    root_var: 0u32
+                    sampled_image_smp: .None
+                    is_depth_image: false
+                    is_stage_struct: false
+                    is_helper_invocation: false
+                    last_struct_id: 0u32
+                    last_member_idx: 0u32
+                })
+            }
+            .Image { depth, .. } => {
+                fs.image_exprs.insert(p.id, "v_${p.id}")
+                if depth == 1u32 { let _ = fs.image_is_depth.insert(p.id) }
+            }
+            .Sampler => {
+                fs.image_exprs.insert(p.id, "v_${p.id}")
+            }
+            .SampledImage { image_type } => {
+                let si = fs.sampled_imgs.len()
+                fs.sampled_imgs.push(SampledImageRef {
+                    tex_expr: "v_${p.id}"
+                    smp_expr: "v_${p.id}_smp"
+                    image_ty: image_type
+                    is_depth: image_type_is_depth(m, image_type)
+                })
+                fs.sampled_img_idx.insert(p.id, si)
+            }
+            _ => {}
+        }
+    }
+    // Function locals
+    for li in 0u64..m.funcs[fi].locals.len() {
+        let lv = m.funcs[fi].locals[li]
+        let pt = pointee_type_of(m, lv.ptr_ty)?
+        set_ptr(mut fs, lv.id, PtrExpr {
+            expr: "v_${lv.id}"
+            storage_class: spirv_decode.StorageClass.FUNCTION
+            pointee_ty: pt
+            is_packed: false
+            is_row_major: false
+            rm_col: .None
+            read_only: false
+            builtin_cast: .None
+            root_var: lv.id
+            sampled_image_smp: .None
+            is_depth_image: false
+            is_stage_struct: false
+            is_helper_invocation: false
+            last_struct_id: 0u32
+            last_member_idx: 0u32
+        })
+    }
+}
+
+priv fn is_value_declarable_type(m: SpvModule, tid: u32) -> bool {
+    if map_get_u64(m.type_idx, tid) is .Some(ti) {
+        return !(m.types[ti].kind is .Void | .Pointer { .. } | .Image { .. } | .Sampler | .SampledImage { .. } | .RuntimeArray { .. } | .Function { .. })
+    }
+    false
+}
+
+/// Record operand IDs referenced by `inst` (skipping literal immediates) into `used_ids`
+/// and mark `def_block[id] != cur_block` values as `predeclared`.
+priv fn note_use(id: u32, cur_block: u32, def_block: Map<u32, u32>, mut used: Set<u32>, mut pre: Set<u32>) {
+    let _ = used.insert(id)
+    if map_get_u32(def_block, id) is .Some(db) && db != cur_block {
+        let _ = pre.insert(id)
+    }
+}
+
+priv fn analyze_func_uses(m: SpvModule, fi: u64) -> (Set<u32>, Set<u32>, Vec<(u32, u32)>) {
+    let def_block: Map<u32, u32> = Map.new()
+    let def_order: Vec<(u32, u32)> = []
+    let pre: Set<u32> = Set.new()
+    let used: Set<u32> = Set.new()
+    let f = m.funcs[fi]
+    for bi in 0u64..f.blocks.len() {
+        let blk = f.blocks[bi]
+        for pi in 0u64..blk.phis.len() {
+            let ph = blk.phis[pi]
+            def_block.insert(ph.id, blk.label)
+            def_order.push((ph.id, ph.ty))
+            let _ = pre.insert(ph.id)
+        }
+        for ii in 0u64..blk.insts.len() {
+            let inst = blk.insts[ii]
+            if block_inst_has_result(inst.op) && inst.words.len() >= 3 {
+                def_block.insert(inst.words[2], blk.label)
+                def_order.push((inst.words[2], inst.words[1]))
+            }
+        }
+    }
+    for bi in 0u64..f.blocks.len() {
+        let blk = f.blocks[bi]
+        let lbl = blk.label
+        for pi in 0u64..blk.phis.len() {
+            let ph = blk.phis[pi]
+            for ki in 0u64..ph.values.len() {
+                note_use(ph.values[ki], ph.blocks[ki], def_block, mut used, mut pre)
+            }
+        }
+        for ii in 0u64..blk.insts.len() {
+            let inst = blk.insts[ii]
+            let op = inst.op
+            let w = inst.words
+            let start: u64 = if block_inst_has_result(op) { 3 } else { 1 }
+            if op == spirv_decode.Op.COMPOSITE_EXTRACT && w.len() >= 4 {
+                note_use(w[3], lbl, def_block, mut used, mut pre)
+            } else if op == spirv_decode.Op.COMPOSITE_INSERT && w.len() >= 5 {
+                note_use(w[3], lbl, def_block, mut used, mut pre)
+                note_use(w[4], lbl, def_block, mut used, mut pre)
+            } else if op == SpvOp.VECTOR_SHUFFLE && w.len() >= 5 {
+                note_use(w[3], lbl, def_block, mut used, mut pre)
+                note_use(w[4], lbl, def_block, mut used, mut pre)
+            } else if op == spirv_decode.Op.ARRAY_LENGTH && w.len() == 5 {
+                note_use(w[3], lbl, def_block, mut used, mut pre)
+            } else if op == spirv_decode.Op.EXT_INST && w.len() >= 5 {
+                for ai in 5u64..w.len() {
+                    note_use(w[ai], lbl, def_block, mut used, mut pre)
+                }
+            } else if op == spirv_decode.Op.LOAD && w.len() >= 4 {
+                note_use(w[3], lbl, def_block, mut used, mut pre)
+            } else if op == spirv_decode.Op.STORE && w.len() >= 3 {
+                note_use(w[1], lbl, def_block, mut used, mut pre)
+                note_use(w[2], lbl, def_block, mut used, mut pre)
+            } else if (op == spirv_decode.Op.IMAGE_SAMPLE_IMPLICIT_LOD
+                || op == spirv_decode.Op.IMAGE_SAMPLE_EXPLICIT_LOD
+                || op == spirv_decode.Op.IMAGE_FETCH
+                || op == spirv_decode.Op.IMAGE_READ)
+                && w.len() >= 5
+            {
+                note_use(w[3], lbl, def_block, mut used, mut pre)
+                note_use(w[4], lbl, def_block, mut used, mut pre)
+                for ai in 6u64..w.len() { note_use(w[ai], lbl, def_block, mut used, mut pre) }
+            } else if (op == spirv_decode.Op.IMAGE_SAMPLE_DREF_IMPLICIT_LOD
+                || op == spirv_decode.Op.IMAGE_SAMPLE_DREF_EXPLICIT_LOD)
+                && w.len() >= 6
+            {
+                note_use(w[3], lbl, def_block, mut used, mut pre)
+                note_use(w[4], lbl, def_block, mut used, mut pre)
+                note_use(w[5], lbl, def_block, mut used, mut pre)
+                for ai in 7u64..w.len() { note_use(w[ai], lbl, def_block, mut used, mut pre) }
+            } else if op == spirv_decode.Op.IMAGE_WRITE && w.len() >= 4 {
+                note_use(w[1], lbl, def_block, mut used, mut pre)
+                note_use(w[2], lbl, def_block, mut used, mut pre)
+                note_use(w[3], lbl, def_block, mut used, mut pre)
+            } else {
+                for ai in start..w.len() {
+                    note_use(w[ai], lbl, def_block, mut used, mut pre)
+                }
+            }
+        }
+        let top = blk.term.op
+        let tw = blk.term.words
+        if top == SpvOp.BRANCH_CONDITIONAL && tw.len() >= 4 {
+            note_use(tw[1], lbl, def_block, mut used, mut pre)
+        } else if top == SpvOp.SWITCH && tw.len() >= 3 {
+            note_use(tw[1], lbl, def_block, mut used, mut pre)
+        } else if top == SpvOp.RETURN_VALUE && tw.len() == 2 {
+            note_use(tw[1], lbl, def_block, mut used, mut pre)
+        }
+    }
+    let pre_decls: Vec<(u32, u32)> = []
+    for i in 0u64..def_order.len() {
+        let (id, ty) = def_order[i]
+        if pre.contains(id) && is_value_declarable_type(m, ty) {
+            pre_decls.push((id, ty))
+        }
+    }
+    (pre, used, pre_decls)
+}
+
+priv fn count_phi_copies(m: SpvModule, fi: u64, from_lbl: u32, to_lbl: u32) -> u64 {
+    let .Some(bi) = map_get_u64(m.funcs[fi].block_idx, to_lbl) else { return 0 }
+    let phis = m.funcs[fi].blocks[bi].phis
+    let n: u64 = 0
+    for pi in 0u64..phis.len() {
+        let ph = phis[pi]
+        for ki in 0u64..ph.blocks.len() {
+            if ph.blocks[ki] == from_lbl && !is_undef_id(m, ph.values[ki]) {
+                n += 1
+            }
+        }
+    }
+    n
+}
+
+priv fn emit_phi_copies(
+    m: SpvModule,
+    ctx: EmitCtx,
+    mut fs: FuncEmitState,
+    fi: u64,
+    from_lbl: u32,
+    to_lbl: u32,
+    indent: str,
+) fails { SpirvMslError } {
+    let .Some(bi) = map_get_u64(m.funcs[fi].block_idx, to_lbl) else { return }
+    let phis = m.funcs[fi].blocks[bi].phis
+    let dst_ids: Vec<u32> = []
+    let dst_tys: Vec<u32> = []
+    let src_exprs: Vec<str> = []
+    for pi in 0u64..phis.len() {
+        let ph = phis[pi]
+        if !is_value_declarable_type(m, ph.ty) {
+            fail err_unsupported(spirv_decode.Op.PHI, "OpPhi %${ph.id} has non-value type %${ph.ty}")
+        }
+        for ki in 0u64..ph.blocks.len() {
+            if ph.blocks[ki] == from_lbl {
+                let vid = ph.values[ki]
+                if !is_undef_id(m, vid) {
+                    dst_ids.push(ph.id)
+                    dst_tys.push(ph.ty)
+                    src_exprs.push(val_expr(m, ctx, fs, vid, spirv_decode.Op.PHI)?)
+                }
+            }
+        }
+    }
+    if dst_ids.is_empty() {
+        return
+    }
+    if dst_ids.len() == 1 {
+        fs.body.push("${indent}v_${dst_ids[0]} = ${src_exprs[0]};\n")
+        return
+    }
+    // Parallel copy via fresh temporaries so swap cycles (a=b, b=a) never clobber.
+    let seq = fs.tmp_counter
+    fs.tmp_counter += 1
+    for i in 0u64..dst_ids.len() {
+        let mt = format_msl_type(m, ctx.regs, dst_tys[i])?
+        fs.body.push("${indent}const $mt spv_phi_${seq}_$i = ${src_exprs[i]};\n")
+    }
+    for i in 0u64..dst_ids.len() {
+        fs.body.push("${indent}v_${dst_ids[i]} = spv_phi_${seq}_$i;\n")
+    }
+}
+
+priv fn emit_entry_return(ctx: EmitCtx, mut fs: FuncEmitState, indent: str) {
+    if ctx.stage == .Vertex && ctx.has_pos_out {
+        if ctx.flip_vertex_y {
+            fs.body.push("${indent}spv_out.pos.y = -spv_out.pos.y;\n")
+        }
+        if ctx.clamp_vertex_depth {
+            fs.body.push("${indent}spv_out.pos.z = clamp(spv_out.pos.z, 0.0f, spv_out.pos.w);\n")
+        }
+    }
+    if ctx.has_stage_out {
+        fs.body.push("${indent}return spv_out;\n")
+    } else {
+        fs.body.push("${indent}return;\n")
+    }
+}
+
+/// Emit a transition from `from_lbl` to `to_lbl`. Returns `true` iff control falls through
+/// to `stop_label` (rather than jumping via `break`/`continue`/`return`/`discard`).
+priv fn emit_edge(
+    m: SpvModule,
+    mut ctx: EmitCtx,
+    mut fs: FuncEmitState,
+    fi: u64,
+    from_lbl: u32,
+    to_lbl: u32,
+    stop_lbl: u32,
+    lctx: LoopCtx,
+    level: u32,
+    depth: u32,
+) -> bool fails { SpirvMslError } {
+    let indent = make_indent(level)
+    emit_phi_copies(m, ctx, mut fs, fi, from_lbl, to_lbl, indent)?
+    if to_lbl == stop_lbl {
+        return true
+    }
+    if lctx.in_switch && to_lbl == lctx.switch_merge {
+        fs.body.push("${indent}break;\n")
+        return false
+    }
+    if lctx.has_loop && to_lbl == lctx.merge {
+        if lctx.in_switch || lctx.wrapped_do {
+            let _ = fs.loop_uses_brk.insert(lctx.loop_id)
+            if lctx.wrapped_do { let _ = fs.loop_uses_do.insert(lctx.loop_id) }
+            fs.body.push("${indent}spv_brk_${lctx.loop_id} = true;\n")
+            if lctx.in_switch {
+                let _ = fs.switch_set_brk.insert(lctx.loop_id)
+            }
+            fs.body.push("${indent}break;\n")
+        } else {
+            fs.body.push("${indent}break;\n")
+        }
+        return false
+    }
+    if lctx.has_loop && !lctx.in_continue_block && to_lbl == lctx.continue_target {
+        if lctx.in_switch && lctx.wrapped_do {
+            let _ = fs.loop_uses_cont.insert(lctx.loop_id)
+            let _ = fs.loop_uses_do.insert(lctx.loop_id)
+            fs.body.push("${indent}spv_cont_${lctx.loop_id} = true;\n")
+            let _ = fs.switch_set_cont.insert(lctx.loop_id)
+            fs.body.push("${indent}break;\n")
+        } else if lctx.wrapped_do {
+            let _ = fs.loop_uses_do.insert(lctx.loop_id)
+            fs.body.push("${indent}break;\n")
+        } else {
+            fs.body.push("${indent}continue;\n")
+        }
+        return false
+    }
+    if lctx.has_loop && lctx.in_continue_block && to_lbl == lctx.header {
+        fs.body.push("${indent}continue;\n")
+        return false
+    }
+    emit_region(m, mut ctx, mut fs, fi, to_lbl, stop_lbl, lctx, level, depth + 1u32)?
+}
+
+priv fn emit_jump_no_phi(mut fs: FuncEmitState, to_lbl: u32, lctx: LoopCtx, indent: str) {
+    if lctx.in_switch && to_lbl == lctx.switch_merge {
+        fs.body.push("${indent}break;\n")
+    } else if lctx.has_loop && to_lbl == lctx.merge {
+        if lctx.in_switch || lctx.wrapped_do {
+            let _ = fs.loop_uses_brk.insert(lctx.loop_id)
+            if lctx.wrapped_do { let _ = fs.loop_uses_do.insert(lctx.loop_id) }
+            fs.body.push("${indent}spv_brk_${lctx.loop_id} = true;\n")
+            if lctx.in_switch {
+                let _ = fs.switch_set_brk.insert(lctx.loop_id)
+            }
+        }
+        fs.body.push("${indent}break;\n")
+    } else if lctx.has_loop && !lctx.in_continue_block && to_lbl == lctx.continue_target {
+        if lctx.in_switch && lctx.wrapped_do {
+            let _ = fs.loop_uses_cont.insert(lctx.loop_id)
+            let _ = fs.loop_uses_do.insert(lctx.loop_id)
+            fs.body.push("${indent}spv_cont_${lctx.loop_id} = true;\n")
+            let _ = fs.switch_set_cont.insert(lctx.loop_id)
+            fs.body.push("${indent}break;\n")
+        } else if lctx.wrapped_do {
+            let _ = fs.loop_uses_do.insert(lctx.loop_id)
+            fs.body.push("${indent}break;\n")
+        } else {
+            fs.body.push("${indent}continue;\n")
+        }
+    }
+}
+
+priv fn emit_region(
+    m: SpvModule,
+    mut ctx: EmitCtx,
+    mut fs: FuncEmitState,
+    fi: u64,
+    start_lbl: u32,
+    stop_lbl: u32,
+    lctx: LoopCtx,
+    level: u32,
+    depth: u32,
+) -> bool fails { SpirvMslError } {
+    if depth > MAX_CFG_DEPTH {
+        fail err_unsupported(0u32, "control-flow nesting exceeds maximum depth $MAX_CFG_DEPTH")
+    }
+    let cur = start_lbl
+    let indent = make_indent(level)
+    while cur != stop_lbl {
+        if !fs.emitted_blocks.insert(cur) {
+            fail err_unsupported(spirv_decode.Op.BRANCH, "unstructured or cyclic CFG re-entering block %$cur")
+        }
+        let .Some(bi) = map_get_u64(m.funcs[fi].block_idx, cur) else {
+            fail err_invalid("unknown basic block %$cur")
+        }
+        let merge_opt = m.funcs[fi].blocks[bi].merge
+        // Loop header (`OpLoopMerge`): must emit header instructions inside `for (;;)`.
+        if merge_opt is .Some(.Loop { merge: lmerge, continue_target: lcont }) {
+            emit_loop(m, mut ctx, mut fs, fi, cur, bi, lmerge, lcont, level, depth)?
+            if lmerge == stop_lbl {
+                return true
+            }
+            if (lctx.in_switch && lmerge == lctx.switch_merge)
+                || (lctx.has_loop && (lmerge == lctx.merge || (!lctx.in_continue_block && lmerge == lctx.continue_target)))
+            {
+                emit_jump_no_phi(mut fs, lmerge, lctx, indent)
+                return false
+            }
+            cur = lmerge
+            continue
+        }
+        let inst_count = m.funcs[fi].blocks[bi].insts.len()
+        for ii in 0u64..inst_count {
+            lower_inst(m, mut ctx, mut fs, indent, m.funcs[fi].blocks[bi].insts[ii])?
+        }
+        let top = m.funcs[fi].blocks[bi].term.op
+        let tw = copy_words(m.funcs[fi].blocks[bi].term.words)
+
+        // Selection merge (`OpSelectionMerge`)
+        if merge_opt is .Some(.Selection { merge: smerge }) {
+            if top == SpvOp.BRANCH_CONDITIONAL {
+                let cond_e = val_expr(m, ctx, fs, tw[1], top)?
+                let t_lbl = tw[2]
+                let f_lbl = tw[3]
+                let ft = false
+                let ff = false
+                if t_lbl == smerge && f_lbl == smerge {
+                    let nt = count_phi_copies(m, fi, cur, smerge)
+                    if nt > 0 {
+                        fs.body.push("${indent}if ($cond_e) {\n")
+                        emit_phi_copies(m, ctx, mut fs, fi, cur, smerge, make_indent(level + 1u32))?
+                        fs.body.push("${indent}} else {\n")
+                        emit_phi_copies(m, ctx, mut fs, fi, cur, smerge, make_indent(level + 1u32))?
+                        fs.body.push("${indent}}\n")
+                    }
+                    ft = true
+                    ff = true
+                } else if f_lbl == smerge {
+                    fs.body.push("${indent}if ($cond_e) {\n")
+                    ft = emit_edge(m, mut ctx, mut fs, fi, cur, t_lbl, smerge, lctx, level + 1u32, depth + 1u32)?
+                    if count_phi_copies(m, fi, cur, smerge) > 0 {
+                        fs.body.push("${indent}} else {\n")
+                        emit_phi_copies(m, ctx, mut fs, fi, cur, smerge, make_indent(level + 1u32))?
+                        fs.body.push("${indent}}\n")
+                    } else {
+                        fs.body.push("${indent}}\n")
+                    }
+                    ff = true
+                } else if t_lbl == smerge {
+                    fs.body.push("${indent}if (!($cond_e)) {\n")
+                    ff = emit_edge(m, mut ctx, mut fs, fi, cur, f_lbl, smerge, lctx, level + 1u32, depth + 1u32)?
+                    if count_phi_copies(m, fi, cur, smerge) > 0 {
+                        fs.body.push("${indent}} else {\n")
+                        emit_phi_copies(m, ctx, mut fs, fi, cur, smerge, make_indent(level + 1u32))?
+                        fs.body.push("${indent}}\n")
+                    } else {
+                        fs.body.push("${indent}}\n")
+                    }
+                    ft = true
+                } else {
+                    fs.body.push("${indent}if ($cond_e) {\n")
+                    ft = emit_edge(m, mut ctx, mut fs, fi, cur, t_lbl, smerge, lctx, level + 1u32, depth + 1u32)?
+                    fs.body.push("${indent}} else {\n")
+                    ff = emit_edge(m, mut ctx, mut fs, fi, cur, f_lbl, smerge, lctx, level + 1u32, depth + 1u32)?
+                    fs.body.push("${indent}}\n")
+                }
+                if !ft && !ff {
+                    return false
+                }
+                if smerge == stop_lbl {
+                    return true
+                }
+                if (lctx.in_switch && smerge == lctx.switch_merge)
+                    || (lctx.has_loop && (smerge == lctx.merge || (!lctx.in_continue_block && smerge == lctx.continue_target)))
+                {
+                    emit_jump_no_phi(mut fs, smerge, lctx, indent)
+                    return false
+                }
+                cur = smerge
+                continue
+            } else if top == SpvOp.SWITCH {
+                let fell = emit_switch(m, mut ctx, mut fs, fi, cur, tw, smerge, lctx, level, depth)?
+                if !fell {
+                    return false
+                }
+                if smerge == stop_lbl {
+                    return true
+                }
+                cur = smerge
+                continue
+            } else {
+                fail err_invalid("OpSelectionMerge must precede OpBranchConditional or OpSwitch")
+            }
+        }
+
+        // Plain terminators (no merge annotation)
+        if top == spirv_decode.Op.BRANCH {
+            let tgt = tw[1]
+            return emit_edge(m, mut ctx, mut fs, fi, cur, tgt, stop_lbl, lctx, level, depth + 1u32)?
+        }
+        if top == SpvOp.BRANCH_CONDITIONAL {
+            let cond_e = val_expr(m, ctx, fs, tw[1], top)?
+            let t_lbl = tw[2]
+            let f_lbl = tw[3]
+            // Valid without OpSelectionMerge as a loop continue-block latch (`header` vs `merge`).
+            if lctx.has_loop
+                && ((t_lbl == lctx.header && f_lbl == lctx.merge)
+                    || (f_lbl == lctx.header && t_lbl == lctx.merge))
+            {
+                fs.body.push("${indent}if ($cond_e) {\n")
+                let _ = emit_edge(m, mut ctx, mut fs, fi, cur, t_lbl, stop_lbl, lctx, level + 1u32, depth + 1u32)?
+                fs.body.push("${indent}} else {\n")
+                let _ = emit_edge(m, mut ctx, mut fs, fi, cur, f_lbl, stop_lbl, lctx, level + 1u32, depth + 1u32)?
+                fs.body.push("${indent}}\n")
+                return false
+            }
+            fail err_unsupported(top, "unstructured OpBranchConditional without OpSelectionMerge in block %$cur")
+        }
+        if top == spirv_decode.Op.RETURN {
+            if fs.is_entry {
+                emit_entry_return(ctx, mut fs, indent)
+            } else {
+                fs.body.push("${indent}return;\n")
+            }
+            return false
+        }
+        if top == SpvOp.RETURN_VALUE {
+            let rv = val_expr(m, ctx, fs, tw[1], top)?
+            fs.body.push("${indent}return $rv;\n")
+            return false
+        }
+        if top == SpvOp.KILL || top == SpvOp.TERMINATE_INVOCATION {
+            if ctx.stage != .Fragment {
+                fail err_unsupported(top, "OpKill/OpTerminateInvocation is only valid in fragment shaders")
+            }
+            fs.body.push("${indent}discard_fragment();\n")
+            if fs.is_entry {
+                if ctx.has_stage_out {
+                    fs.body.push("${indent}return spv_out;\n")
+                } else {
+                    fs.body.push("${indent}return;\n")
+                }
+            } else {
+                let rti = get_type_idx(m, m.funcs[fi].ret_ty)?
+                if m.types[rti].kind is .Void {
+                    fs.body.push("${indent}return;\n")
+                } else {
+                    let z = fmt_zero_value(m, ctx.regs, m.funcs[fi].ret_ty)?
+                    fs.body.push("${indent}return $z;\n")
+                }
+            }
+            return false
+        }
+        if top == SpvOp.UNREACHABLE {
+            if !fs.is_entry {
+                let rti = get_type_idx(m, m.funcs[fi].ret_ty)?
+                if m.types[rti].kind is .Void {
+                    fs.body.push("${indent}return;\n")
+                } else {
+                    let z = fmt_zero_value(m, ctx.regs, m.funcs[fi].ret_ty)?
+                    fs.body.push("${indent}return $z;\n")
+                }
+            } else if ctx.has_stage_out {
+                fs.body.push("${indent}return spv_out;\n")
+            } else {
+                fs.body.push("${indent}return;\n")
+            }
+            return false
+        }
+        fail err_unsupported(top, "unsupported block terminator op $top")
+    }
+    true
+}
+
+priv fn emit_loop(
+    m: SpvModule,
+    mut ctx: EmitCtx,
+    mut fs: FuncEmitState,
+    fi: u64,
+    header_lbl: u32,
+    bi: u64,
+    lmerge: u32,
+    lcont: u32,
+    level: u32,
+    depth: u32,
+) fails { SpirvMslError } {
+    let lid = fs.tmp_counter
+    fs.tmp_counter += 1
+    let indent = make_indent(level)
+    let inner_lvl = level + 1u32
+    let inner_ind = make_indent(inner_lvl)
+    let top = m.funcs[fi].blocks[bi].term.op
+    let tw = copy_words(m.funcs[fi].blocks[bi].term.words)
+    let self_cont = lcont == header_lbl || lcont == lmerge
+
+    fs.body.push("${indent}for (;;) {\n")
+    // Emit header body instructions INSIDE the loop so conditions re-evaluate each iteration.
+    let inst_count = m.funcs[fi].blocks[bi].insts.len()
+    for ii in 0u64..inst_count {
+        lower_inst(m, mut ctx, mut fs, inner_ind, m.funcs[fi].blocks[bi].insts[ii])?
+    }
+
+    if self_cont {
+        let body_ctx = LoopCtx {
+            has_loop: true
+            header: header_lbl
+            merge: lmerge
+            continue_target: header_lbl
+            loop_id: lid
+            wrapped_do: false
+            in_continue_block: false
+            in_switch: false
+            switch_merge: 0u32
+        }
+        if top == spirv_decode.Op.BRANCH {
+            let _ = emit_edge(m, mut ctx, mut fs, fi, header_lbl, tw[1], header_lbl, body_ctx, inner_lvl, depth + 1u32)?
+        } else if top == SpvOp.BRANCH_CONDITIONAL {
+            let cond_e = val_expr(m, ctx, fs, tw[1], top)?
+            let t_lbl = tw[2]
+            let f_lbl = tw[3]
+            if f_lbl == lmerge {
+                fs.body.push("${inner_ind}if (!($cond_e)) {\n")
+                emit_phi_copies(m, ctx, mut fs, fi, header_lbl, lmerge, make_indent(inner_lvl + 1u32))?
+                fs.body.push("${make_indent(inner_lvl + 1u32)}break;\n")
+                fs.body.push("${inner_ind}}\n")
+                let _ = emit_edge(m, mut ctx, mut fs, fi, header_lbl, t_lbl, header_lbl, body_ctx, inner_lvl, depth + 1u32)?
+            } else if t_lbl == lmerge {
+                fs.body.push("${inner_ind}if ($cond_e) {\n")
+                emit_phi_copies(m, ctx, mut fs, fi, header_lbl, lmerge, make_indent(inner_lvl + 1u32))?
+                fs.body.push("${make_indent(inner_lvl + 1u32)}break;\n")
+                fs.body.push("${inner_ind}}\n")
+                let _ = emit_edge(m, mut ctx, mut fs, fi, header_lbl, f_lbl, header_lbl, body_ctx, inner_lvl, depth + 1u32)?
+            } else {
+                fs.body.push("${inner_ind}if ($cond_e) {\n")
+                let _ = emit_edge(m, mut ctx, mut fs, fi, header_lbl, t_lbl, header_lbl, body_ctx, inner_lvl + 1u32, depth + 1u32)?
+                fs.body.push("${inner_ind}} else {\n")
+                let _ = emit_edge(m, mut ctx, mut fs, fi, header_lbl, f_lbl, header_lbl, body_ctx, inner_lvl + 1u32, depth + 1u32)?
+                fs.body.push("${inner_ind}}\n")
+            }
+        } else {
+            fail err_unsupported(top, "unsupported OpLoopMerge terminator op $top")
+        }
+        fs.body.push("${indent}}\n")
+        return
+    }
+
+    // Separate continue block: wrap loop body in `do { ... } while (false);` with a break flag
+    // so early `continue` executes the continue block while `break` skips straight out of `for`.
+    let body_ctx = LoopCtx {
+        has_loop: true
+        header: header_lbl
+        merge: lmerge
+        continue_target: lcont
+        loop_id: lid
+        wrapped_do: true
+        in_continue_block: false
+        in_switch: false
+        switch_merge: 0u32
+    }
+    let body_start: Option<u32> = if top == spirv_decode.Op.BRANCH {
+        .Some(tw[1])
+    } else if top == SpvOp.BRANCH_CONDITIONAL {
+        let cond_e = val_expr(m, ctx, fs, tw[1], top)?
+        if tw[3] == lmerge {
+            fs.body.push("${inner_ind}if (!($cond_e)) {\n")
+            emit_phi_copies(m, ctx, mut fs, fi, header_lbl, lmerge, make_indent(inner_lvl + 1u32))?
+            fs.body.push("${make_indent(inner_lvl + 1u32)}break;\n")
+            fs.body.push("${inner_ind}}\n")
+            .Some(tw[2])
+        } else if tw[2] == lmerge {
+            fs.body.push("${inner_ind}if ($cond_e) {\n")
+            emit_phi_copies(m, ctx, mut fs, fi, header_lbl, lmerge, make_indent(inner_lvl + 1u32))?
+            fs.body.push("${make_indent(inner_lvl + 1u32)}break;\n")
+            fs.body.push("${inner_ind}}\n")
+            .Some(tw[3])
+        } else {
+            .None
+        }
+    } else {
+        fail err_unsupported(top, "unsupported OpLoopMerge terminator op $top")
+    }
+
+    // Emit body into a temporary buffer so we only declare `spv_brk_<lid>` / `spv_cont_<lid>`
+    // when referenced (avoiding `-Wunused-variable` warnings and nested-loop ID collisions).
+    let saved_body = std.mem.take(mut fs.body)
+    match body_start {
+        .Some(bs) => {
+            if bs == lcont {
+                emit_phi_copies(m, ctx, mut fs, fi, header_lbl, lcont, inner_ind)?
+            } else {
+                let _ = emit_edge(m, mut ctx, mut fs, fi, header_lbl, bs, lcont, body_ctx, inner_lvl, depth + 1u32)?
+            }
+        }
+        .None => {
+            let cond_e = val_expr(m, ctx, fs, tw[1], top)?
+            fs.body.push("${inner_ind}if ($cond_e) {\n")
+            let _ = emit_edge(m, mut ctx, mut fs, fi, header_lbl, tw[2], lcont, body_ctx, inner_lvl + 1u32, depth + 1u32)?
+            fs.body.push("${inner_ind}} else {\n")
+            let _ = emit_edge(m, mut ctx, mut fs, fi, header_lbl, tw[3], lcont, body_ctx, inner_lvl + 1u32, depth + 1u32)?
+            fs.body.push("${inner_ind}}\n")
+        }
+    }
+    let body_chunk = std.mem.replace(mut fs.body, move saved_body)
+    let uses_brk = fs.loop_uses_brk.contains(lid)
+    let uses_cont_flag = fs.loop_uses_cont.contains(lid)
+    let uses_do = fs.loop_uses_do.contains(lid)
+    if uses_brk {
+        fs.body.push("${inner_ind}bool spv_brk_$lid = false;\n")
+    }
+    if uses_cont_flag {
+        fs.body.push("${inner_ind}bool spv_cont_$lid = false;\n")
+    }
+    if body_start == .Some(lcont) || !uses_do {
+        fs.body.push(body_chunk)
+    } else {
+        fs.body.push("${inner_ind}do {\n")
+        push_indented_4(mut fs.body, body_chunk)
+        fs.body.push("${inner_ind}} while (false);\n")
+    }
+    if uses_brk {
+        fs.body.push("${inner_ind}if (spv_brk_$lid) {\n${make_indent(inner_lvl + 1u32)}break;\n${inner_ind}}\n")
+    }
+
+    // Emit the continue block stopping back at `header_lbl` (allowing exit to `lmerge` for do-while).
+    let cont_ctx = LoopCtx {
+        has_loop: true
+        header: header_lbl
+        merge: lmerge
+        continue_target: lcont
+        loop_id: lid
+        wrapped_do: false
+        in_continue_block: true
+        in_switch: false
+        switch_merge: 0u32
+    }
+    if !fs.emitted_blocks.contains(lcont) {
+        let _ = emit_region(m, mut ctx, mut fs, fi, lcont, header_lbl, cont_ctx, inner_lvl, depth + 1u32)?
+    }
+    fs.body.push("${indent}}\n")
+}
+
+priv fn push_indented_4(mut dst: str, src: str) {
+    let raw: [u8] = src
+    let n = raw.len()
+    let start: u64 = 0
+    while start < n {
+        let nl = start
+        while nl < n && raw[nl] != '\n' {
+            nl += 1
+        }
+        let line: view str = src[start..nl]
+        dst.push("    $line\n")
+        start = nl + 1
+    }
+}
+
+priv fn fmt_switch_literal(m: SpvModule, sel_ty: u32, words: [u32], at: u64, lit_words: u64) -> str fails { SpirvMslError } {
+    let sti = get_type_idx(m, sel_ty)?
+    if lit_words == 2u64 {
+        let u = words[at].to_u64() | (words[at + 1].to_u64() << 32)
+        match m.types[sti].kind {
+            .Int { signed: true, .. } => {
+                if u == 0x8000_0000_0000_0000u64 { "(-9223372036854775807l - 1l)" } else { "${u.to_i64()}l" }
+            }
+            _ => "${u}ul"
+        }
+    } else {
+        let w = words[at]
+        match m.types[sti].kind {
+            .Int { signed: true, .. } => {
+                if w == 0x8000_0000u32 { "(-2147483647 - 1)" } else { "${w.to_i32()}" }
+            }
+            _ => "${w}u"
+        }
+    }
+}
+
+priv fn emit_switch(
+    m: SpvModule,
+    mut ctx: EmitCtx,
+    mut fs: FuncEmitState,
+    fi: u64,
+    cur: u32,
+    tw: [u32],
+    smerge: u32,
+    lctx: LoopCtx,
+    level: u32,
+    depth: u32,
+) -> bool fails { SpirvMslError } {
+    let indent = make_indent(level)
+    let case_ind = make_indent(level + 1u32)
+    let body_lvl = level + 2u32
+    let sel_id = tw[1]
+    let def_lbl = tw[2]
+    let sel_ty = val_type_of(m, sel_id, SpvOp.SWITCH)?
+    let sel_e = val_expr(m, ctx, fs, sel_id, SpvOp.SWITCH)?
+    let lit_words: u64 = match int_shape(m, sel_ty)? {
+        .Some((64u32, _, _)) => 2u64
+        _ => 1u64
+    }
+    let step = lit_words + 1u64
+
+    // Group case literals by target label while preserving first-seen order.
+    let targets: Vec<u32> = []
+    let target_lits: Vec<Vec<str>> = []
+    let target_map: Map<u32, u64> = Map.new()
+    let si: u64 = 3
+    while si < tw.len() {
+        let lit = fmt_switch_literal(m, sel_ty, tw, si, lit_words)?
+        let tgt = tw[si + lit_words]
+        if map_get_u64(target_map, tgt) is .Some(idx) {
+            target_lits[idx].push(lit)
+        } else {
+            let idx = targets.len()
+            targets.push(tgt)
+            let ls: Vec<str> = [lit]
+            target_lits.push(ls)
+            target_map.insert(tgt, idx)
+        }
+        si += step
+    }
+
+    let sw_ctx = LoopCtx {
+        has_loop: lctx.has_loop
+        header: lctx.header
+        merge: lctx.merge
+        continue_target: lctx.continue_target
+        loop_id: lctx.loop_id
+        wrapped_do: lctx.wrapped_do
+        in_continue_block: lctx.in_continue_block
+        in_switch: true
+        switch_merge: smerge
+    }
+    let had_brk_before = lctx.has_loop && fs.switch_set_brk.contains(lctx.loop_id)
+    let had_cont_before = lctx.has_loop && fs.switch_set_cont.contains(lctx.loop_id)
+
+    fs.body.push("${indent}switch ($sel_e) {\n")
+    let any_fell = false
+    let def_handled = false
+    for ti in 0u64..targets.len() {
+        let tgt = targets[ti]
+        for li in 0u64..target_lits[ti].len() {
+            fs.body.push("${case_ind}case ${target_lits[ti][li]}:\n")
+        }
+        if tgt == def_lbl {
+            fs.body.push("${case_ind}default:\n")
+            def_handled = true
+        }
+        fs.body.push("${case_ind}{\n")
+        let fell = emit_edge(m, mut ctx, mut fs, fi, cur, tgt, smerge, sw_ctx, body_lvl, depth + 1u32)?
+        if fell {
+            any_fell = true
+            fs.body.push("${make_indent(body_lvl)}break;\n")
+        }
+        fs.body.push("${case_ind}}\n")
+    }
+    if !def_handled {
+        fs.body.push("${case_ind}default: {\n")
+        let fell = emit_edge(m, mut ctx, mut fs, fi, cur, def_lbl, smerge, sw_ctx, body_lvl, depth + 1u32)?
+        if fell {
+            any_fell = true
+            fs.body.push("${make_indent(body_lvl)}break;\n")
+        }
+        fs.body.push("${case_ind}}\n")
+    }
+    fs.body.push("${indent}}\n")
+
+    // Forward deferred break/continue from inside the switch out to the enclosing loop.
+    if lctx.has_loop && !lctx.in_switch {
+        if fs.switch_set_brk.contains(lctx.loop_id) && !had_brk_before {
+            fs.body.push("${indent}if (spv_brk_${lctx.loop_id}) {\n${case_ind}break;\n${indent}}\n")
+        }
+        if fs.switch_set_cont.contains(lctx.loop_id) && !had_cont_before {
+            fs.body.push("${indent}if (spv_cont_${lctx.loop_id}) {\n${case_ind}break;\n${indent}}\n")
+        }
+    }
+    any_fell
+}
+
+priv fn emit_function(
+    m: SpvModule,
+    mut ctx: EmitCtx,
+    fi: u64,
+    is_entry: bool,
+    mut out: str,
+) fails { SpirvMslError } {
+    let fid = m.funcs[fi].id
+    let (pre, used, pre_decls) = analyze_func_uses(m, fi)
+    let fs = FuncEmitState {
+        func_id: fid
+        is_entry
+        predeclared: pre
+        used_ids: used
+        ptrs: []
+        ptr_idx: Map.new()
+        sampled_imgs: []
+        sampled_img_idx: Map.new()
+        image_exprs: Map.new()
+        image_is_depth: Set.new()
+        aliases: Map.new()
+        emitted_blocks: Set.new()
+        switch_set_brk: Set.new()
+        switch_set_cont: Set.new()
+        loop_uses_brk: Set.new()
+        loop_uses_cont: Set.new()
+        loop_uses_do: Set.new()
+        tmp_counter: 0u64
+        body: ""
+    }
+    seed_function_ptrs(m, ctx, fi, is_entry, mut fs)?
+
+    if is_entry {
+        let ep = m.entry_points[ctx.ep_idx]
+        if ctx.stage == .Compute {
+            let wg = ep.local_size ?? m.workgroup_size_builtin ?? [1u32, 1u32, 1u32]
+            let prod = try {
+                let p0 = port_bytes.checked_mul_u64(wg[0].to_u64(), wg[1].to_u64())?
+                port_bytes.checked_mul_u64(p0, wg[2].to_u64())?
+            } catch {
+                _ => fail err_invalid("workgroup_size product overflow")
+            }
+            if prod >= 1u64 && prod <= 1024u64 {
+                out.push("[[max_total_threads_per_threadgroup($prod)]]\n")
+            }
+            out.push("kernel void ${ctx.ep_msl_name}(")
+        } else if ctx.stage == .Vertex {
+            let ret = if ctx.has_stage_out { "StageOut" } else { "void" }
+            out.push("vertex $ret ${ctx.ep_msl_name}(")
+        } else {
+            if ep.early_fragment_tests {
+                out.push("[[early_fragment_tests]]\n")
+            }
+            let ret = if ctx.has_stage_out { "StageOut" } else { "void" }
+            out.push("fragment $ret ${ctx.ep_msl_name}(")
+        }
+        let first = true
+        if ctx.has_stage_in {
+            out.push("StageIn spv_in [[stage_in]]")
+            first = false
+        }
+        // Standalone built-in parameters (e.g. vertex_id, position, front_facing, gid).
+        let emitted_builtins: Set<str> = Set.new()
+        for i in 0u64..ctx.stage_fields.len() {
+            let sf = ctx.stage_fields[i]
+            if sf.in_struct || sf.is_helper_invocation {
+                continue
+            }
+            if !emitted_builtins.insert(sf.field_name.clone()) {
+                continue
+            }
+            if !first { out.push(", ") }
+            out.push("${sf.msl_type} ${sf.field_name} ${sf.attr}")
+            first = false
+        }
+        // Descriptor-set resources and push constants.
+        for i in 0u64..ctx.resources.len() {
+            let gid = ctx.resources[i].var_id
+            let p = format_global_param(m, ctx, gid, true)?
+            if !first { out.push(", ") }
+            out.push(p)
+            first = false
+        }
+        if ctx.uses_buffer_sizes {
+            if !first { out.push(", ") }
+            out.push("constant uint* spv_buf_sizes [[buffer(${ctx.buffer_sizes_slot})]]")
+        }
+        out.push(") {\n")
+        if ctx.has_stage_out {
+            out.push("    StageOut spv_out{};\n")
+        }
+        // Declare reachable Private and Workgroup variables inside the entry point.
+        for gi in 0u64..ctx.used_globals_ordered.len() {
+            let gid = ctx.used_globals_ordered[gi]
+            let gidx = map_get_u64(m.global_idx, gid) ?? 0u64
+            let g = m.globals[gidx]
+            if g.storage_class == spirv_decode.StorageClass.PRIVATE {
+                let pt = pointee_type_of(m, g.ptr_ty)?
+                let mt = format_msl_type(m, ctx.regs, pt)?
+                match g.init {
+                    .Some(iid) => out.push("    thread $mt v_$gid = ${format_const_id(m, ctx.regs, iid)?};\n")
+                    .None => out.push("    thread $mt v_$gid{};\n")
+                }
+            } else if g.storage_class == spirv_decode.StorageClass.WORKGROUP {
+                if ctx.stage != .Compute {
+                    fail err_unsupported(spirv_decode.Op.VARIABLE, "Workgroup variables are only valid in compute shaders")
+                }
+                let pt = pointee_type_of(m, g.ptr_ty)?
+                let mt = format_msl_type(m, ctx.regs, pt)?
+                out.push("    threadgroup $mt v_$gid;\n")
+            }
+        }
+    } else {
+        let ret_ty = format_msl_type(m, ctx.regs, m.funcs[fi].ret_ty)?
+        out.push("static inline $ret_ty fn_$fid(")
+        let first = true
+        for pi in 0u64..m.funcs[fi].params.len() {
+            let p = m.funcs[fi].params[pi]
+            let pti = get_type_idx(m, p.ty)?
+            if !first { out.push(", ") }
+            match m.types[pti].kind {
+                .Pointer { storage_class, pointee } => {
+                    let is_ssbo = storage_class == spirv_decode.StorageClass.STORAGE_BUFFER
+                    let ro = storage_class == spirv_decode.StorageClass.UNIFORM
+                        || storage_class == spirv_decode.StorageClass.PUSH_CONSTANT
+                        || storage_class == spirv_decode.StorageClass.INPUT
+                    let aspace = msl_address_space(storage_class, is_ssbo, ro)?
+                    let pt = format_msl_type(m, ctx.regs, pointee)?
+                    out.push("$aspace $pt& v_${p.id}")
+                }
+                .SampledImage { image_type } => {
+                    let it = format_image_type(m, image_type, false, true, false)?
+                    out.push("$it v_${p.id}, sampler v_${p.id}_smp")
+                }
+                _ => out.push("${format_msl_type(m, ctx.regs, p.ty)?} v_${p.id}")
+            }
+            first = false
+        }
+        if map_get_u64(ctx.fn_globals_idx, fid) is .Some(cgi) {
+            let gset = ctx.fn_globals_sets[cgi]
+            let emitted_stage_in = false
+            let emitted_stage_out = false
+            for gi in 0u64..ctx.used_globals_ordered.len() {
+                let gid = ctx.used_globals_ordered[gi]
+                if !gset.contains(gid) { continue }
+                let gp = format_global_param(m, ctx, gid, false)?
+                if gp.is_empty() { continue }
+                if gp == "const thread StageIn& spv_in" {
+                    if emitted_stage_in { continue }
+                    emitted_stage_in = true
+                }
+                if gp == "thread StageOut& spv_out" {
+                    if emitted_stage_out { continue }
+                    emitted_stage_out = true
+                }
+                if !first { out.push(", ") }
+                out.push(gp)
+                first = false
+            }
+        }
+        if ctx.uses_buffer_sizes {
+            if !first { out.push(", ") }
+            out.push("constant uint* spv_buf_sizes")
+        }
+        out.push(") {\n")
+    }
+
+    // Function-local variables
+    for li in 0u64..m.funcs[fi].locals.len() {
+        let lv = m.funcs[fi].locals[li]
+        let pt = pointee_type_of(m, lv.ptr_ty)?
+        let mt = format_msl_type(m, ctx.regs, pt)?
+        match lv.init {
+            .Some(iid) => out.push("    $mt v_${lv.id} = ${format_const_id(m, ctx.regs, iid)?};\n")
+            .None => out.push("    $mt v_${lv.id}{};\n")
+        }
+        if !fs.used_ids.contains(lv.id) {
+            out.push("    (void)v_${lv.id};\n")
+        }
+    }
+
+    // Pre-declared OpPhi and cross-block SSA values
+    for i in 0u64..pre_decls.len() {
+        let (id, ty) = pre_decls[i]
+        let mt = format_msl_type(m, ctx.regs, ty)?
+        out.push("    $mt v_$id{};\n")
+        if !fs.used_ids.contains(id) {
+            out.push("    (void)v_$id;\n")
+        }
+    }
+
+    if !m.funcs[fi].blocks.is_empty() {
+        let entry_lbl = m.funcs[fi].blocks[0].label
+        let _ = emit_region(m, mut ctx, mut fs, fi, entry_lbl, 0u32, LoopCtx.empty(), 1u32, 0u32)?
+    }
+    out.push(fs.body)
+    out.push("}\n\n")
+}
+
+priv fn emit_stage_structs(m: SpvModule, ctx: EmitCtx, mut out: str) {
+    if ctx.has_stage_in {
+        out.push("struct StageIn {\n")
+        for i in 0u64..ctx.stage_fields.len() {
+            let sf = ctx.stage_fields[i]
+            if sf.is_input && sf.in_struct {
+                out.push("    ${sf.msl_type} ${sf.field_name} ${sf.attr};\n")
+            }
+        }
+        out.push("};\n\n")
+    }
+    if ctx.has_stage_out {
+        out.push("struct StageOut {\n")
+        for i in 0u64..ctx.stage_fields.len() {
+            let sf = ctx.stage_fields[i]
+            if !sf.is_input && sf.in_struct {
+                if sf.built_in == .Some(SpvBuiltIn.CLIP_DISTANCE) {
+                    let len = map_get_u32(m.array_lens, sf.spv_type) ?? 1u32
+                    out.push("    float ${sf.field_name}[$len] ${sf.attr};\n")
+                } else {
+                    out.push("    ${sf.msl_type} ${sf.field_name} ${sf.attr};\n")
+                }
+            }
+        }
+        out.push("};\n\n")
+    }
+}
+
+priv fn scan_uses_array_length(m: SpvModule, cg: CallGraph, ep_fi: u64) -> bool {
+    for bi in 0u64..m.funcs[ep_fi].blocks.len() {
+        for ii in 0u64..m.funcs[ep_fi].blocks[bi].insts.len() {
+            if m.funcs[ep_fi].blocks[bi].insts[ii].op == spirv_decode.Op.ARRAY_LENGTH {
+                return true
+            }
+        }
+    }
+    for hi in 0u64..cg.helpers.len() {
+        let fi = cg.helpers[hi]
+        for bi in 0u64..m.funcs[fi].blocks.len() {
+            for ii in 0u64..m.funcs[fi].blocks[bi].insts.len() {
+                if m.funcs[fi].blocks[bi].insts[ii].op == spirv_decode.Op.ARRAY_LENGTH {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn emit_module(
+    m: SpvModule,
+    ep_idx: u64,
+    opts: TranslateOptions,
+) -> MslTranslation fails { SpirvMslError } {
+    let (msl_maj, msl_min) = decode_msl_version(opts.msl_version)?
+    let ep = m.entry_points[ep_idx]
+    let stage: shader_types.ShaderStage = if ep.exec_model == spirv_decode.ExecutionModel.VERTEX {
+        .Vertex
+    } else if ep.exec_model == spirv_decode.ExecutionModel.FRAGMENT {
+        .Fragment
+    } else {
+        .Compute
+    }
+    let ep_fi = map_get_u64(m.func_idx, ep.entry_id) ?? 0u64
+    let ep_msl_name = sanitize_entry_point(ep.name)
+    let regs = build_type_registry(m)?
+    let cg = build_call_graph(m, ep_idx)?
+    let uses_arr_len = scan_uses_array_length(m, cg, ep_fi)
+
+    // Copy call-graph global sets into EmitCtx so emit_ops can forward arguments.
+    let fn_g_idx: Map<u32, u64> = Map.new()
+    let fn_g_sets: Vec<Set<u32>> = []
+    for k in cg.fn_globals_idx.keys_view() {
+        if map_get_u64(cg.fn_globals_idx, k) is .Some(si) {
+            let copy_set: Set<u32> = Set.new()
+            let items = cg.used_globals_sets[si].items_view()
+            for j in 0u64..items.len() {
+                let _ = copy_set.insert(items[j])
+            }
+            let ni = fn_g_sets.len()
+            fn_g_sets.push(copy_set)
+            fn_g_idx.insert(k, ni)
+        }
+    }
+
+    let ctx = EmitCtx {
+        stage
+        ep_idx
+        ep_msl_name: ep_msl_name.clone()
+        has_stage_in: false
+        has_stage_out: false
+        has_pos_out: false
+        flip_vertex_y: opts.flip_vertex_y
+        clamp_vertex_depth: opts.clamp_vertex_depth
+        depth_mode: ep.depth_mode
+        regs
+        resources: []
+        resource_idx: Map.new()
+        stage_fields: []
+        stage_var_idx: Map.new()
+        stage_member_idx: Map.new()
+        used_globals_ordered: []
+        fn_globals_idx: fn_g_idx
+        fn_globals_sets: fn_g_sets
+        helpers: empty_helper_flags()
+        uses_buffer_sizes: uses_arr_len
+        buffer_sizes_slot: 29u32
+        push_constant_size: 0u32
+    }
+
+    let (bindings, vertex_inputs, fragment_outputs) = plan_resources_and_io(m, cg, ep_idx, opts, mut ctx)?
+
+    // Emit functions first so `ctx.helpers` collects all referenced helper snippets.
+    let funcs_src: str = ""
+    for hi in 0u64..cg.helpers.len() {
+        emit_function(m, mut ctx, cg.helpers[hi], false, mut funcs_src)?
+    }
+    emit_function(m, mut ctx, ep_fi, true, mut funcs_src)?
+
+    let out: str = "// Generated by spirv_msl (SPIR-V ${m.version_major}.${m.version_minor} -> MSL $msl_maj.$msl_min)\n"
+    out.push("#include <metal_stdlib>\n")
+    out.push("using namespace metal;\n\n")
+    emit_type_declarations(m, ctx.regs, mut out)?
+    emit_spec_constants(m, ctx.regs, mut out)?
+    emit_helpers(ctx.helpers, mut out)
+    emit_stage_structs(m, ctx, mut out)
+    out.push(funcs_src)
+
+    let wg = if stage == .Compute {
+        let sz = ep.local_size ?? m.workgroup_size_builtin ?? [1u32, 1u32, 1u32]
+        (sz[0], sz[1], sz[2])
+    } else {
+        (0u32, 0u32, 0u32)
+    }
+
+    MslTranslation {
+        stage
+        entry_point: ep_msl_name
+        msl: out
+        workgroup_size: wg
+        bindings
+        push_constant_size: ctx.push_constant_size
+        vertex_inputs
+        fragment_outputs
+    }
+}

@@ -1,0 +1,1237 @@
+/// Deterministic MSL type emission, host-shared struct layout with `Offset` / `packed_*` /
+/// padding / stride checks, constant literal formatting, and on-demand MSL helper snippets.
+namespace spirv_msl
+
+/// Size and alignment of an MSL type in bytes.
+@derive(Copy, Eq)
+priv struct LayoutInfo {
+    size: u32
+    align: u32
+    has_runtime_array: bool
+}
+
+/// Computed layout for one member of a `StructLayout`.
+@derive(Copy, Eq)
+priv struct MemberLayout {
+    orig_idx: u32
+    member_ty: u32
+    offset: u32
+    size: u32
+    align: u32
+    is_packed: bool
+    is_row_major: bool
+    is_runtime_array: bool
+}
+
+/// Resolved MSL struct definition and memory layout metadata.
+priv struct StructLayout {
+    id: u32
+    is_host_shared: bool
+    size: u32
+    align: u32
+    has_runtime_array: bool
+    has_padding: bool
+    members_by_offset: Vec<MemberLayout>
+    member_slot: Vec<u64>
+}
+
+/// Array / runtime-array wrapper metadata for non-natural `ArrayStride` in host-shared buffers.
+@derive(Copy, Eq)
+priv struct StridedArrayInfo {
+    arr_ty: u32
+    elem_ty: u32
+    stride: u32
+    elem_size: u32
+    elem_align: u32
+    elem_packed: bool
+    needs_wrapper: bool
+}
+
+/// Registry of computed struct layouts, strided array wrappers, and emission order.
+priv struct TypeRegistry {
+    host_shared_structs: Set<u32>
+    iface_only_structs: Set<u32>
+    struct_layouts: Vec<StructLayout>
+    struct_layout_idx: Map<u32, u64>
+    struct_order: Vec<u32>
+    strided_arrays: Vec<StridedArrayInfo>
+    strided_array_idx: Map<u32, u64>
+}
+
+/// Tracks which optional `static inline` helper functions must be emitted into the MSL header.
+@derive(Copy, Eq)
+priv struct HelperFlags {
+    need_smod: bool
+    need_ssign: bool
+    need_inv2_f32: bool
+    need_inv3_f32: bool
+    need_inv4_f32: bool
+    need_inv2_f16: bool
+    need_inv3_f16: bool
+    need_inv4_f16: bool
+    need_find_ilsb: bool
+    need_find_umsb: bool
+    need_find_smsb_mask: u8
+    need_refract_scalar: bool
+}
+
+priv fn empty_helper_flags() -> HelperFlags {
+    HelperFlags {
+        need_smod: false
+        need_ssign: false
+        need_inv2_f32: false
+        need_inv3_f32: false
+        need_inv4_f32: false
+        need_inv2_f16: false
+        need_inv3_f16: false
+        need_inv4_f16: false
+        need_find_ilsb: false
+        need_find_umsb: false
+        need_find_smsb_mask: 0u8
+        need_refract_scalar: false
+    }
+}
+
+priv fn is_host_shared_sc(sc: u32) -> bool {
+    sc == spirv_decode.StorageClass.UNIFORM
+        || sc == spirv_decode.StorageClass.STORAGE_BUFFER
+        || sc == spirv_decode.StorageClass.PUSH_CONSTANT
+}
+
+priv fn is_buffer_block_var(m: SpvModule, v: VarDef) -> bool fails { SpirvMslError } {
+    if v.storage_class == spirv_decode.StorageClass.STORAGE_BUFFER {
+        return true
+    }
+    if v.storage_class == spirv_decode.StorageClass.UNIFORM {
+        let pt = pointee_type_of(m, v.ptr_ty)?
+        if get_deco_opt(m, pt) is .Some(di) {
+            if m.decos[di].is_buffer_block {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Map a SPIR-V `StorageClass` to its Metal address-space qualifier.
+priv fn msl_address_space(sc: u32, is_ssbo: bool, read_only: bool) -> str fails { SpirvMslError } {
+    if sc == spirv_decode.StorageClass.PUSH_CONSTANT {
+        return "constant"
+    }
+    if sc == spirv_decode.StorageClass.UNIFORM {
+        if is_ssbo {
+            return if read_only { "const device" } else { "device" }
+        }
+        return "constant"
+    }
+    if sc == spirv_decode.StorageClass.STORAGE_BUFFER {
+        return if read_only { "const device" } else { "device" }
+    }
+    if sc == spirv_decode.StorageClass.WORKGROUP {
+        return "threadgroup"
+    }
+    if sc == spirv_decode.StorageClass.FUNCTION
+        || sc == spirv_decode.StorageClass.PRIVATE
+    {
+        return "thread"
+    }
+    if sc == spirv_decode.StorageClass.INPUT {
+        return "const thread"
+    }
+    if sc == spirv_decode.StorageClass.OUTPUT {
+        return "thread"
+    }
+    fail err_unsupported(0u32, "no MSL address space for storage class $sc")
+}
+
+priv fn scalar_msl_name(kind: TypeKind, op: u32) -> str fails { SpirvMslError } {
+    match kind {
+        .Void => "void"
+        .Bool => "bool"
+        .Int { width: 8u32, signed: true } => "char"
+        .Int { width: 8u32, signed: false } => "uchar"
+        .Int { width: 16u32, signed: true } => "short"
+        .Int { width: 16u32, signed: false } => "ushort"
+        .Int { width: 32u32, signed: true } => "int"
+        .Int { width: 32u32, signed: false } => "uint"
+        .Int { width: 64u32, signed: true } => "long"
+        .Int { width: 64u32, signed: false } => "ulong"
+        .Float { width: 16u32 } => "half"
+        .Float { width: 32u32 } => "float"
+        .Float { width: 64u32 } => {
+            fail err_unsupported(op, "64-bit float (double) is not supported in MSL")
+        }
+        _ => fail err_invalid("expected scalar type")
+    }
+}
+
+priv fn scalar_size_bytes(kind: TypeKind, op: u32) -> u32 fails { SpirvMslError } {
+    match kind {
+        .Bool => 1u32
+        .Int { width, .. } => width / 8u32
+        .Float { width: 16u32 } => 2u32
+        .Float { width: 32u32 } => 4u32
+        .Float { width: 64u32 } => {
+            fail err_unsupported(op, "64-bit float (double) is not supported in MSL")
+        }
+        _ => fail err_invalid("expected scalar type for size")
+    }
+}
+
+priv fn vec_msl_name(m: SpvModule, elem_ty: u32, count: u32, packed: bool) -> str fails { SpirvMslError } {
+    let ei = get_type_idx(m, elem_ty)?
+    let base = scalar_msl_name(m.types[ei].kind, spirv_decode.Op.TYPE_VECTOR)?
+    if packed {
+        if m.types[ei].kind is .Bool {
+            fail err_unsupported(spirv_decode.Op.TYPE_VECTOR, "packed_bool vectors are not supported in MSL")
+        }
+        "packed_${base}$count"
+    } else {
+        "${base}$count"
+    }
+}
+
+priv fn vec_natural_layout(elem_size: u32, count: u32) -> (u32, u32) {
+    let lanes: u32 = if count == 3u32 { 4u32 } else { count }
+    let sz = elem_size * lanes
+    (sz, sz)
+}
+
+priv fn format_image_type(
+    m: SpvModule,
+    img_ty: u32,
+    force_depth: bool,
+    non_writable: bool,
+    non_readable: bool,
+) -> str fails { SpirvMslError } {
+    let ti = get_type_idx(m, img_ty)?
+    match m.types[ti].kind {
+        .Image { sampled_type, dim, depth, arrayed, ms, sampled, access, .. } => {
+            let sti = get_type_idx(m, sampled_type)?
+            let st_name = scalar_msl_name(m.types[sti].kind, spirv_decode.Op.TYPE_IMAGE)?
+            if sampled == 0u32 {
+                fail err_unsupported(spirv_decode.Op.TYPE_IMAGE, "runtime-sampled OpTypeImage (Sampled=0)")
+            }
+            if dim == spirv_decode.Dim.RECT || dim == spirv_decode.Dim.SUBPASS_DATA {
+                fail err_unsupported(spirv_decode.Op.TYPE_IMAGE, "unsupported image dimension $dim")
+            }
+            let is_depth = (depth == 1u32 || force_depth) && sampled == 1u32
+            let stem = if is_depth {
+                if ms && dim == spirv_decode.Dim.DIM_2D && !arrayed {
+                    "depth2d_ms"
+                } else if dim == spirv_decode.Dim.DIM_2D && !arrayed {
+                    "depth2d"
+                } else if dim == spirv_decode.Dim.DIM_2D && arrayed {
+                    "depth2d_array"
+                } else if dim == spirv_decode.Dim.CUBE && !arrayed {
+                    "depthcube"
+                } else if dim == spirv_decode.Dim.CUBE && arrayed {
+                    "depthcube_array"
+                } else {
+                    fail err_unsupported(spirv_decode.Op.TYPE_IMAGE, "unsupported depth image dimension $dim")
+                }
+            } else if ms {
+                if dim == spirv_decode.Dim.DIM_2D && !arrayed {
+                    "texture2d_ms"
+                } else if dim == spirv_decode.Dim.DIM_2D && arrayed {
+                    "texture2d_ms_array"
+                } else {
+                    fail err_unsupported(spirv_decode.Op.TYPE_IMAGE, "unsupported multisampled image dimension $dim")
+                }
+            } else if dim == spirv_decode.Dim.DIM_1D {
+                if arrayed { "texture1d_array" } else { "texture1d" }
+            } else if dim == spirv_decode.Dim.DIM_2D {
+                if arrayed { "texture2d_array" } else { "texture2d" }
+            } else if dim == spirv_decode.Dim.DIM_3D {
+                if arrayed {
+                    fail err_unsupported(spirv_decode.Op.TYPE_IMAGE, "arrayed 3D textures are not supported")
+                }
+                "texture3d"
+            } else if dim == spirv_decode.Dim.CUBE {
+                if arrayed { "texturecube_array" } else { "texturecube" }
+            } else if dim == spirv_decode.Dim.BUFFER {
+                "texture_buffer"
+            } else {
+                fail err_unsupported(spirv_decode.Op.TYPE_IMAGE, "unsupported image dimension $dim")
+            }
+            if sampled == 2u32 {
+                let acc = match access {
+                    .Some(a) if a == SpvAccessQual.READ_ONLY => "access::read"
+                    .Some(a) if a == SpvAccessQual.WRITE_ONLY => "access::write"
+                    .Some(a) if a == SpvAccessQual.READ_WRITE => "access::read_write"
+                    _ => {
+                        if non_writable {
+                            "access::read"
+                        } else if non_readable {
+                            "access::write"
+                        } else {
+                            "access::read_write"
+                        }
+                    }
+                }
+                "$stem<$st_name, $acc>"
+            } else {
+                "$stem<$st_name>"
+            }
+        }
+        _ => fail err_invalid("expected OpTypeImage for %$img_ty")
+    }
+}
+
+priv fn mark_host_shared_rec(m: SpvModule, tid: u32, mut set: Set<u32>) fails { SpirvMslError } {
+    let ti = get_type_idx(m, tid)?
+    match m.types[ti].kind {
+        .Struct { members } => {
+            if !set.insert(tid) {
+                return
+            }
+            for mi in 0u64..members.len() {
+                mark_host_shared_rec(m, members[mi], mut set)?
+            }
+        }
+        .Array { elem, .. } | .RuntimeArray { elem } => {
+            mark_host_shared_rec(m, elem, mut set)?
+        }
+        _ => {}
+    }
+}
+
+priv fn mark_used_structs_rec(m: SpvModule, tid: u32, mut set: Set<u32>) fails { SpirvMslError } {
+    let ti = get_type_idx(m, tid)?
+    match m.types[ti].kind {
+        .Struct { members } => {
+            if !set.insert(tid) {
+                return
+            }
+            for mi in 0u64..members.len() {
+                mark_used_structs_rec(m, members[mi], mut set)?
+            }
+        }
+        .Array { elem, .. } | .RuntimeArray { elem } => {
+            mark_used_structs_rec(m, elem, mut set)?
+        }
+        .Pointer { pointee, .. } => {
+            mark_used_structs_rec(m, pointee, mut set)?
+        }
+        _ => {}
+    }
+}
+
+priv fn build_type_registry(m: SpvModule) -> TypeRegistry fails { SpirvMslError } {
+    let regs = TypeRegistry {
+        host_shared_structs: Set.new()
+        iface_only_structs: Set.new()
+        struct_layouts: []
+        struct_layout_idx: Map.new()
+        struct_order: []
+        strided_arrays: []
+        strided_array_idx: Map.new()
+    }
+    let iface_structs: Set<u32> = Set.new()
+    let non_iface_structs: Set<u32> = Set.new()
+    for gi in 0u64..m.globals.len() {
+        let g = m.globals[gi]
+        let pt = pointee_type_of(m, g.ptr_ty)?
+        if is_host_shared_sc(g.storage_class) {
+            mark_host_shared_rec(m, pt, mut regs.host_shared_structs)?
+            mark_used_structs_rec(m, pt, mut non_iface_structs)?
+        } else if g.storage_class == spirv_decode.StorageClass.INPUT
+            || g.storage_class == spirv_decode.StorageClass.OUTPUT
+        {
+            let pti = get_type_idx(m, pt)?
+            if m.types[pti].kind is .Struct { .. } {
+                let _ = iface_structs.insert(pt)
+            }
+        } else {
+            mark_used_structs_rec(m, pt, mut non_iface_structs)?
+        }
+    }
+    for fi in 0u64..m.funcs.len() {
+        mark_used_structs_rec(m, m.funcs[fi].ret_ty, mut non_iface_structs)?
+        for pi in 0u64..m.funcs[fi].params.len() {
+            mark_used_structs_rec(m, m.funcs[fi].params[pi].ty, mut non_iface_structs)?
+        }
+        for li in 0u64..m.funcs[fi].locals.len() {
+            let pt = pointee_type_of(m, m.funcs[fi].locals[li].ptr_ty)?
+            mark_used_structs_rec(m, pt, mut non_iface_structs)?
+        }
+    }
+    let iface_items = iface_structs.items_view()
+    for i in 0u64..iface_items.len() {
+        let sid = iface_items[i]
+        if !non_iface_structs.contains(sid) {
+            let _ = regs.iface_only_structs.insert(sid)
+        }
+    }
+    let visited: Set<u32> = Set.new()
+    for ti in 0u64..m.types.len() {
+        if m.types[ti].kind is .Struct { .. } {
+            let sid = m.types[ti].id
+            if !regs.iface_only_structs.contains(sid) {
+                ensure_struct_layout(m, sid, mut regs, mut visited)?
+            }
+        }
+    }
+    regs
+}
+
+priv fn ensure_strided_array(
+    m: SpvModule,
+    arr_ty: u32,
+    mut regs: TypeRegistry,
+    mut visited: Set<u32>,
+) -> StridedArrayInfo fails { SpirvMslError } {
+    if map_get_u64(regs.strided_array_idx, arr_ty) is .Some(idx) {
+        return regs.strided_arrays[idx]
+    }
+    let ti = get_type_idx(m, arr_ty)?
+    let elem_ty = match m.types[ti].kind {
+        .Array { elem, .. } | .RuntimeArray { elem } => elem
+        _ => fail err_invalid("expected array type for %$arr_ty")
+    }
+    let nat = compute_type_layout(m, elem_ty, false, false, true, mut regs, mut visited)?
+    if nat.has_runtime_array {
+        fail err_invalid("nested RuntimeArray is not allowed in %$arr_ty")
+    }
+    let stride_opt: Option<u32> = match get_deco_opt(m, arr_ty) {
+        .Some(di) => m.decos[di].array_stride
+        .None => .None
+    }
+    let info = match stride_opt {
+        .None => StridedArrayInfo {
+            arr_ty
+            elem_ty
+            stride: nat.size
+            elem_size: nat.size
+            elem_align: nat.align
+            elem_packed: false
+            needs_wrapper: false
+        }
+        .Some(stride) => {
+            if stride == 0u32 {
+                fail err_invalid("ArrayStride 0 on %$arr_ty")
+            }
+            if stride == nat.size && (stride % max_u32(nat.align, 1u32)) == 0u32 {
+                StridedArrayInfo {
+                    arr_ty
+                    elem_ty
+                    stride
+                    elem_size: nat.size
+                    elem_align: nat.align
+                    elem_packed: false
+                    needs_wrapper: false
+                }
+            } else {
+                let packed_opt = packed_vec_layout(m, elem_ty)?
+                let resolved: Option<StridedArrayInfo> = match packed_opt {
+                    .Some((ps, pa)) if stride == ps && (stride % pa) == 0u32 => {
+                        .Some(StridedArrayInfo {
+                            arr_ty
+                            elem_ty
+                            stride
+                            elem_size: ps
+                            elem_align: pa
+                            elem_packed: true
+                            needs_wrapper: false
+                        })
+                    }
+                    _ => .None
+                }
+                match resolved {
+                    .Some(r) => r
+                    .None => {
+                        if stride > nat.size && (stride % max_u32(nat.align, 1u32)) == 0u32 {
+                            StridedArrayInfo {
+                                arr_ty
+                                elem_ty
+                                stride
+                                elem_size: nat.size
+                                elem_align: nat.align
+                                elem_packed: false
+                                needs_wrapper: true
+                            }
+                        } else if packed_opt is .Some((ps, pa))
+                            && stride > ps
+                            && (stride % pa) == 0u32
+                        {
+                            StridedArrayInfo {
+                                arr_ty
+                                elem_ty
+                                stride
+                                elem_size: ps
+                                elem_align: pa
+                                elem_packed: true
+                                needs_wrapper: true
+                            }
+                        } else {
+                            fail err_unsupported(
+                                spirv_decode.Op.DECORATE,
+                                "unsupported ArrayStride $stride on %$arr_ty (element size ${nat.size}, align ${nat.align})",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let idx = regs.strided_arrays.len()
+    regs.strided_arrays.push(info)
+    regs.strided_array_idx.insert(arr_ty, idx)
+    info
+}
+
+priv fn packed_vec_layout(m: SpvModule, tid: u32) -> Option<(u32, u32)> fails { SpirvMslError } {
+    let ti = get_type_idx(m, tid)?
+    match m.types[ti].kind {
+        .Vector { elem, count } => {
+            let ei = get_type_idx(m, elem)?
+            if m.types[ei].kind is .Bool {
+                return .None
+            }
+            let es = scalar_size_bytes(m.types[ei].kind, spirv_decode.Op.TYPE_VECTOR)?
+            .Some((es * count, es))
+        }
+        _ => .None
+    }
+}
+
+priv fn matrix_dims(m: SpvModule, tid: u32) -> (u32, u32, u32) fails { SpirvMslError } {
+    let ti = get_type_idx(m, tid)?
+    match m.types[ti].kind {
+        .Matrix { col_type, cols } => {
+            let ci = get_type_idx(m, col_type)?
+            match m.types[ci].kind {
+                .Vector { elem, count } => (cols, count, elem)
+                _ => fail err_invalid("matrix %$tid column is not a vector")
+            }
+        }
+        _ => fail err_invalid("expected matrix type for %$tid")
+    }
+}
+
+priv fn compute_type_layout(
+    m: SpvModule,
+    tid: u32,
+    packed: bool,
+    row_major: bool,
+    host_shared: bool,
+    mut regs: TypeRegistry,
+    mut visited: Set<u32>,
+) -> LayoutInfo fails { SpirvMslError } {
+    let ti = get_type_idx(m, tid)?
+    match m.types[ti].kind {
+        .Bool | .Int { .. } | .Float { .. } => {
+            let s = scalar_size_bytes(m.types[ti].kind, 0u32)?
+            LayoutInfo { size: s, align: s, has_runtime_array: false }
+        }
+        .Vector { elem, count } => {
+            let ei = get_type_idx(m, elem)?
+            let es = scalar_size_bytes(m.types[ei].kind, 0u32)?
+            if packed {
+                LayoutInfo { size: es * count, align: es, has_runtime_array: false }
+            } else {
+                let (sz, al) = vec_natural_layout(es, count)
+                LayoutInfo { size: sz, align: al, has_runtime_array: false }
+            }
+        }
+        .Matrix { col_type, cols } => {
+            let ci = get_type_idx(m, col_type)?
+            let (rows, elem_ty) = match m.types[ci].kind {
+                .Vector { elem, count } => (count, elem)
+                _ => fail err_invalid("matrix column must be vector")
+            }
+            let ei = get_type_idx(m, elem_ty)?
+            let es = scalar_size_bytes(m.types[ei].kind, 0u32)?
+            let stored_vecs = if row_major { rows } else { cols }
+            let vec_len = if row_major { cols } else { rows }
+            let (vs, va) = vec_natural_layout(es, vec_len)
+            let total = checked_mul32(vs, stored_vecs, "matrix size")?
+            LayoutInfo { size: total, align: va, has_runtime_array: false }
+        }
+        .Array { elem, .. } => {
+            let len = map_get_u32(m.array_lens, tid) ?? 1u32
+            if host_shared {
+                let info = ensure_strided_array(m, tid, mut regs, mut visited)?
+                let total = checked_mul32(info.stride, len, "array size")?
+                LayoutInfo { size: total, align: info.elem_align, has_runtime_array: false }
+            } else {
+                let el = compute_type_layout(m, elem, false, false, false, mut regs, mut visited)?
+                let stride = align_up32(el.size, el.align, "array stride")?
+                let total = checked_mul32(stride, len, "array size")?
+                LayoutInfo { size: total, align: el.align, has_runtime_array: false }
+            }
+        }
+        .RuntimeArray { elem } => {
+            if host_shared {
+                let info = ensure_strided_array(m, tid, mut regs, mut visited)?
+                LayoutInfo { size: 0u32, align: info.elem_align, has_runtime_array: true }
+            } else {
+                let el = compute_type_layout(m, elem, false, false, false, mut regs, mut visited)?
+                LayoutInfo { size: 0u32, align: el.align, has_runtime_array: true }
+            }
+        }
+        .Struct { .. } => {
+            ensure_struct_layout(m, tid, mut regs, mut visited)?
+            let si = map_get_u64(regs.struct_layout_idx, tid) ?? 0u64
+            let sl = regs.struct_layouts[si]
+            LayoutInfo { size: sl.size, align: sl.align, has_runtime_array: sl.has_runtime_array }
+        }
+        _ => fail err_unsupported(0u32, "opaque type %$tid cannot have a byte layout")
+    }
+}
+
+priv fn ensure_struct_layout(
+    m: SpvModule,
+    sid: u32,
+    mut regs: TypeRegistry,
+    mut visited: Set<u32>,
+) fails { SpirvMslError } {
+    if regs.struct_layout_idx.contains(sid) {
+        return
+    }
+    let _ = visited.insert(sid)
+    let ti = get_type_idx(m, sid)?
+    let member_ids = match m.types[ti].kind {
+        .Struct { members } => copy_words(members)
+        _ => fail err_invalid("expected struct type for %$sid")
+    }
+    let is_host = regs.host_shared_structs.contains(sid)
+    let count = member_ids.len()
+    let has_any_offset = false
+    for i in 0u64..count {
+        if get_member_deco_opt(m, sid, i.to_u32()) is .Some(di) {
+            if m.member_decos[di].offset.is_some() {
+                has_any_offset = true
+            }
+        }
+    }
+    // Order members by explicit Offset when provided (preserving original index on ties).
+    let order: Vec<u64> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        order.push(i)
+    }
+    if has_any_offset {
+        // Simple insertion sort keeps code tiny and deterministic.
+        let i: u64 = 1
+        while i < count {
+            let key_idx = order[i]
+            let key_off = match get_member_deco_opt(m, sid, key_idx.to_u32()) {
+                .Some(di) => m.member_decos[di].offset ?? std.u32.MAX
+                .None => std.u32.MAX
+            }
+            let j = i
+            while j > 0 {
+                let prev_idx = order[j - 1]
+                let prev_off = match get_member_deco_opt(m, sid, prev_idx.to_u32()) {
+                    .Some(di) => m.member_decos[di].offset ?? std.u32.MAX
+                    .None => std.u32.MAX
+                }
+                if prev_off > key_off {
+                    order[j] = prev_idx
+                    j -= 1
+                } else {
+                    break
+                }
+            }
+            order[j] = key_idx
+            i += 1
+        }
+    }
+
+    let members_by_offset: Vec<MemberLayout> = Vec.with_capacity(count)
+    let member_slot: Vec<u64> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        member_slot.push(0u64)
+    }
+
+    let cursor: u32 = 0
+    let max_align: u32 = 1
+    let has_runtime = false
+    let has_padding = false
+
+    for pos in 0u64..count {
+        let orig = order[pos]
+        let mty = member_ids[orig]
+        let mti = get_type_idx(m, mty)?
+        let deco_opt = get_member_deco_opt(m, sid, orig.to_u32())
+        let is_row_major = match deco_opt {
+            .Some(di) => m.member_decos[di].row_major
+            .None => false
+        }
+        let mat_stride_opt: Option<u32> = match deco_opt {
+            .Some(di) => m.member_decos[di].matrix_stride
+            .None => .None
+        }
+        let off_opt: Option<u32> = match deco_opt {
+            .Some(di) => m.member_decos[di].offset
+            .None => .None
+        }
+        if is_host && off_opt.is_none() {
+            // Host-shared blocks require explicit Offset decorations per Vulkan SPIR-V spec.
+            if get_deco_opt(m, sid) is .Some(sdi) {
+                if m.decos[sdi].is_block || m.decos[sdi].is_buffer_block {
+                    fail err_invalid("host-shared struct %$sid member $orig lacks Offset decoration")
+                }
+            }
+        }
+        // Validate explicit MatrixStride on host-shared matrices against natural MSL stride.
+        if is_host && (m.types[mti].kind is .Matrix { .. }) {
+            let (cols, rows, elem_ty) = matrix_dims(m, mty)?
+            let ei = get_type_idx(m, elem_ty)?
+            let es = scalar_size_bytes(m.types[ei].kind, spirv_decode.Op.TYPE_MATRIX)?
+            let vec_len = if is_row_major { cols } else { rows }
+            let (nat_stride, _) = vec_natural_layout(es, vec_len)
+            if mat_stride_opt is .Some(ms) && ms != nat_stride {
+                fail err_unsupported(
+                    spirv_decode.Op.MEMBER_DECORATE,
+                    "MatrixStride $ms on struct %$sid member $orig does not match MSL vector stride $nat_stride",
+                )
+            }
+        }
+        // Default vec3 in host-shared structs to packed_* so 12-byte tight layouts (and
+        // push-constant tail sizes) match Vulkan std140/std430/scalar without over-read.
+        let use_packed = false
+        if is_host {
+            if m.types[mti].kind is .Vector { elem, count: 3u32 } {
+                let ei = get_type_idx(m, elem)?
+                if !(m.types[ei].kind is .Bool) {
+                    use_packed = true
+                }
+            }
+        }
+        let lay = compute_type_layout(m, mty, use_packed, is_row_major, is_host, mut regs, mut visited)?
+        if lay.has_runtime_array {
+            if pos + 1 != count {
+                fail err_invalid("RuntimeArray must be the last member of struct %$sid")
+            }
+            has_runtime = true
+        }
+        let final_off = match off_opt {
+            .Some(want) => {
+                if want < cursor {
+                    fail err_invalid("overlapping Offset $want (cursor $cursor) in struct %$sid member $orig")
+                }
+                if (want % max_u32(lay.align, 1u32)) != 0u32 {
+                    // Try switching vector member to packed_* when explicit Offset is unaligned.
+                    if is_host && !use_packed {
+                        if packed_vec_layout(m, mty)? is .Some((ps, pa)) && (want % pa) == 0u32 {
+                            use_packed = true
+                            lay = LayoutInfo { size: ps, align: pa, has_runtime_array: false }
+                        } else {
+                            fail err_unsupported(
+                                spirv_decode.Op.MEMBER_DECORATE,
+                                "Offset $want in struct %$sid member $orig is not aligned to ${lay.align}",
+                            )
+                        }
+                    } else {
+                        fail err_unsupported(
+                            spirv_decode.Op.MEMBER_DECORATE,
+                            "Offset $want in struct %$sid member $orig is not aligned to ${lay.align}",
+                        )
+                    }
+                }
+                if want > cursor {
+                    has_padding = true
+                }
+                want
+            }
+            .None => align_up32(cursor, lay.align, "struct member offset")?
+        }
+        member_slot[orig] = members_by_offset.len()
+        members_by_offset.push(MemberLayout {
+            orig_idx: orig.to_u32()
+            member_ty: mty
+            offset: final_off
+            size: lay.size
+            align: lay.align
+            is_packed: use_packed
+            is_row_major
+            is_runtime_array: lay.has_runtime_array
+        })
+        max_align = max_u32(max_align, lay.align)
+        cursor = checked_add32(final_off, lay.size, "struct cursor")?
+    }
+
+    let total_size = if count == 0 {
+        1u32
+    } else if has_runtime {
+        cursor
+    } else {
+        align_up32(cursor, max_align, "struct size")?
+    }
+    let idx = regs.struct_layouts.len()
+    regs.struct_layouts.push(StructLayout {
+        id: sid
+        is_host_shared: is_host
+        size: total_size
+        align: max_align
+        has_runtime_array: has_runtime
+        has_padding
+        members_by_offset
+        member_slot
+    })
+    regs.struct_layout_idx.insert(sid, idx)
+    regs.struct_order.push(sid)
+}
+
+/// Format an unpacked (value-domain) MSL type name for `tid`.
+priv fn format_msl_type(m: SpvModule, regs: TypeRegistry, tid: u32) -> str fails { SpirvMslError } {
+    let ti = get_type_idx(m, tid)?
+    match m.types[ti].kind {
+        .Void | .Bool | .Int { .. } | .Float { .. } => scalar_msl_name(m.types[ti].kind, 0u32)?
+        .Vector { elem, count } => vec_msl_name(m, elem, count, false)?
+        .Matrix { col_type, cols } => {
+            let (mc, mr, elem) = matrix_dims(m, tid)?
+            let _ = col_type
+            let _ = cols
+            let ei = get_type_idx(m, elem)?
+            let base = scalar_msl_name(m.types[ei].kind, spirv_decode.Op.TYPE_MATRIX)?
+            "${base}${mc}x${mr}"
+        }
+        .Array { elem, .. } => {
+            let len = map_get_u32(m.array_lens, tid) ?? 1u32
+            let et = format_msl_type(m, regs, elem)?
+            "array<$et, $len>"
+        }
+        .Struct { .. } => "s_$tid"
+        .Sampler => "sampler"
+        .Image { .. } => format_image_type(m, tid, false, false, false)?
+        .RuntimeArray { .. } => {
+            fail err_unsupported(spirv_decode.Op.TYPE_RUNTIME_ARRAY, "RuntimeArray is only valid as a buffer struct tail member")
+        }
+        .Pointer { .. } => {
+            fail err_unsupported(spirv_decode.Op.TYPE_POINTER, "cannot format raw pointer type %$tid as a value")
+        }
+        _ => fail err_unsupported(0u32, "cannot format opaque type %$tid")
+    }
+}
+
+priv fn format_member_decl(
+    m: SpvModule,
+    regs: TypeRegistry,
+    ml: MemberLayout,
+    host_shared: bool,
+) -> str fails { SpirvMslError } {
+    let mti = get_type_idx(m, ml.member_ty)?
+    match m.types[mti].kind {
+        .Vector { elem, count } => "${vec_msl_name(m, elem, count, ml.is_packed)?} m_${ml.orig_idx}"
+        .Matrix { .. } => {
+            let (cols, rows, elem) = matrix_dims(m, ml.member_ty)?
+            let ei = get_type_idx(m, elem)?
+            let base = scalar_msl_name(m.types[ei].kind, spirv_decode.Op.TYPE_MATRIX)?
+            let ty_str = if ml.is_row_major { "${base}${rows}x${cols}" } else { "${base}${cols}x${rows}" }
+            "$ty_str m_${ml.orig_idx}"
+        }
+        .Array { elem, .. } => {
+            let len = map_get_u32(m.array_lens, ml.member_ty) ?? 1u32
+            let et = format_array_elem_type(m, regs, ml.member_ty, elem, host_shared)?
+            "array<$et, $len> m_${ml.orig_idx}"
+        }
+        .RuntimeArray { elem } => {
+            let et = format_array_elem_type(m, regs, ml.member_ty, elem, host_shared)?
+            "$et m_${ml.orig_idx}[1]"
+        }
+        _ => "${format_msl_type(m, regs, ml.member_ty)?} m_${ml.orig_idx}"
+    }
+}
+
+priv fn format_array_elem_type(
+    m: SpvModule,
+    regs: TypeRegistry,
+    arr_ty: u32,
+    elem_ty: u32,
+    host_shared: bool,
+) -> str fails { SpirvMslError } {
+    if host_shared {
+        if map_get_u64(regs.strided_array_idx, arr_ty) is .Some(si) {
+            let info = regs.strided_arrays[si]
+            if info.needs_wrapper {
+                return "spv_stride_$arr_ty"
+            }
+            if info.elem_packed {
+                let eti = get_type_idx(m, elem_ty)?
+                if m.types[eti].kind is .Vector { elem, count } {
+                    return vec_msl_name(m, elem, count, true)?
+                }
+            }
+        }
+    }
+    format_msl_type(m, regs, elem_ty)?
+}
+
+/// Emit strided-array wrapper structs and struct declarations in topological order.
+priv fn emit_type_declarations(m: SpvModule, regs: TypeRegistry, mut out: str) fails { SpirvMslError } {
+    let emitted_wrappers: Set<u32> = Set.new()
+    for oi in 0u64..regs.struct_order.len() {
+        let sid = regs.struct_order[oi]
+        let .Some(sli) = map_get_u64(regs.struct_layout_idx, sid) else { continue }
+        let sl = regs.struct_layouts[sli]
+        // Emit any strided-array wrappers referenced by this struct right before it.
+        if sl.is_host_shared {
+            for mi in 0u64..sl.members_by_offset.len() {
+                let mty = sl.members_by_offset[mi].member_ty
+                if map_get_u64(regs.strided_array_idx, mty) is .Some(ai) {
+                    let info = regs.strided_arrays[ai]
+                    if info.needs_wrapper && emitted_wrappers.insert(info.arr_ty) {
+                        let pad = info.stride - info.elem_size
+                        let inner_ty = if info.elem_packed {
+                            let eti = get_type_idx(m, info.elem_ty)?
+                            match m.types[eti].kind {
+                                .Vector { elem, count } => vec_msl_name(m, elem, count, true)?
+                                _ => format_msl_type(m, regs, info.elem_ty)?
+                            }
+                        } else {
+                            format_msl_type(m, regs, info.elem_ty)?
+                        }
+                        out.push("struct spv_stride_${info.arr_ty} {\n")
+                        out.push("    $inner_ty val;\n")
+                        out.push("    uchar spv_pad[$pad];\n")
+                        out.push("};\n\n")
+                    }
+                }
+            }
+        }
+        if map_get_str(m.names, sid) is .Some(nm) && !nm.is_empty() {
+            out.push("// ${sanitize_comment(nm)}\n")
+        }
+        out.push("struct s_$sid {\n")
+        if sl.members_by_offset.is_empty() {
+            out.push("    uchar spv_empty;\n")
+        } else {
+            let cursor: u32 = 0
+            let pad_n: u32 = 0
+            for mi in 0u64..sl.members_by_offset.len() {
+                let ml = sl.members_by_offset[mi]
+                if sl.is_host_shared && ml.offset > cursor {
+                    let gap = ml.offset - cursor
+                    out.push("    uchar spv_pad_$pad_n[$gap];\n")
+                    pad_n += 1
+                    cursor = ml.offset
+                }
+                let decl = format_member_decl(m, regs, ml, sl.is_host_shared)?
+                out.push("    $decl;")
+                if map_get_u64_str(m.member_names, pack_pair(sid, ml.orig_idx)) is .Some(mn)
+                    && !mn.is_empty()
+                {
+                    out.push(" // ${sanitize_comment(mn)}")
+                }
+                out.push("\n")
+                cursor = ml.offset + ml.size
+            }
+        }
+        out.push("};\n\n")
+    }
+}
+
+/// Emit MSL function-constant declarations for `OpSpecConstant*` with `SpecId`.
+priv fn emit_spec_constants(m: SpvModule, regs: TypeRegistry, mut out: str) fails { SpirvMslError } {
+    for ci in 0u64..m.consts.len() {
+        let c = m.consts[ci]
+        if !c.is_spec {
+            continue
+        }
+        let spec_id: Option<u32> = match get_deco_opt(m, c.id) {
+            .Some(di) => m.decos[di].spec_id
+            .None => .None
+        }
+        let .Some(sid) = spec_id else { continue }
+        let msl_ty = format_msl_type(m, regs, c.ty)?
+        let def_expr = format_const_literal(m, regs, c, true)?
+        out.push("constant $msl_ty spv_fc_${c.id}_raw [[function_constant($sid)]];\n")
+        out.push("constant bool spv_fc_${c.id}_def = is_function_constant_defined(spv_fc_${c.id}_raw);\n")
+        out.push("constant $msl_ty v_${c.id} = spv_fc_${c.id}_def ? spv_fc_${c.id}_raw : $def_expr;\n\n")
+    }
+}
+
+priv fn fmt_f32_bits(bits: u32) -> str {
+    let exp = (bits >> 23) & 0xffu32
+    if bits == 0u32 {
+        return "0.0f"
+    }
+    if exp != 0u32 && exp != 0xffu32 {
+        let s: str = ""
+        std.text.push_f32_shortest(mut s, std.f32.from_bits(bits))
+        let norm = s.replace("e+", "e")
+        if !norm.contains(".") && !norm.contains("e") && !norm.contains("E") {
+            norm.push(".0")
+        }
+        norm.push("f")
+        return norm
+    }
+    let h: str = "as_type<float>(0x"
+    std.text.push_hex_u64(mut h, bits.to_u64(), 8)
+    h.push("u)")
+    h
+}
+
+priv fn fmt_f16_bits(bits: u32) -> str {
+    let h: str = "as_type<half>(ushort(0x"
+    std.text.push_hex_u64(mut h, (bits & 0xffffu32).to_u64(), 4)
+    h.push("u))")
+    h
+}
+
+priv fn fmt_zero_value(m: SpvModule, regs: TypeRegistry, tid: u32) -> str fails { SpirvMslError } {
+    let ti = get_type_idx(m, tid)?
+    match m.types[ti].kind {
+        .Bool => "false"
+        .Int { width: 8u32, signed: true } => "char(0)"
+        .Int { width: 8u32, signed: false } => "uchar(0u)"
+        .Int { width: 16u32, signed: true } => "short(0)"
+        .Int { width: 16u32, signed: false } => "ushort(0u)"
+        .Int { width: 32u32, signed: true } => "0"
+        .Int { width: 32u32, signed: false } => "0u"
+        .Int { width: 64u32, signed: true } => "0l"
+        .Int { width: 64u32, signed: false } => "0ul"
+        .Float { width: 16u32 } => "half(0.0f)"
+        .Float { width: 32u32 } => "0.0f"
+        .Float { width: 64u32 } => {
+            fail err_unsupported(0u32, "64-bit float (double) is not supported in MSL")
+        }
+        _ => "${format_msl_type(m, regs, tid)?}{}"
+    }
+}
+
+priv fn format_const_id(m: SpvModule, regs: TypeRegistry, cid: u32) -> str fails { SpirvMslError } {
+    let .Some(ci) = map_get_u64(m.const_idx, cid) else {
+        fail err_invalid("unknown constant ID %$cid")
+    }
+    format_const_literal(m, regs, m.consts[ci], false)?
+}
+
+priv fn format_const_literal(
+    m: SpvModule,
+    regs: TypeRegistry,
+    c: ConstDef,
+    force_default: bool,
+) -> str fails { SpirvMslError } {
+    if c.is_spec && !force_default {
+        if get_deco_opt(m, c.id) is .Some(di) && m.decos[di].spec_id.is_some() {
+            return "v_${c.id}"
+        }
+    }
+    let ti = get_type_idx(m, c.ty)?
+    match c.val {
+        .Bool(b) => if b { "true" } else { "false" }
+        .Null | .Undef => fmt_zero_value(m, regs, c.ty)?
+        .Scalar32(bits) => {
+            match m.types[ti].kind {
+                .Int { width: 8u32, signed: true } => "char(${bits.to_i8()})"
+                .Int { width: 8u32, signed: false } => "uchar(${bits & 0xffu32}u)"
+                .Int { width: 16u32, signed: true } => "short(${bits.to_i16()})"
+                .Int { width: 16u32, signed: false } => "ushort(${bits & 0xffffu32}u)"
+                .Int { width: 32u32, signed: true } => {
+                    if bits == 0x8000_0000u32 {
+                        "(-2147483647 - 1)"
+                    } else {
+                        "${bits.to_i32()}"
+                    }
+                }
+                .Int { width: 32u32, signed: false } => "${bits}u"
+                .Float { width: 16u32 } => fmt_f16_bits(bits)
+                .Float { width: 32u32 } => fmt_f32_bits(bits)
+                .Float { width: 64u32 } => {
+                    fail err_unsupported(spirv_decode.Op.CONSTANT, "64-bit float constant is not supported in MSL")
+                }
+                _ => fail err_invalid("invalid scalar constant type for %${c.id}")
+            }
+        }
+        .Scalar64 { lo, hi } => {
+            let u = lo.to_u64() | (hi.to_u64() << 32)
+            match m.types[ti].kind {
+                .Int { width: 64u32, signed: false } => "${u}ul"
+                .Int { width: 64u32, signed: true } => {
+                    if u == 0x8000_0000_0000_0000u64 {
+                        "(-9223372036854775807l - 1l)"
+                    } else {
+                        "${u.to_i64()}l"
+                    }
+                }
+                .Float { width: 64u32 } => {
+                    fail err_unsupported(spirv_decode.Op.CONSTANT, "64-bit float constant is not supported in MSL")
+                }
+                _ => fail err_invalid("invalid 64-bit constant type for %${c.id}")
+            }
+        }
+        .Composite(elems) => {
+            match m.types[ti].kind {
+                .Vector { .. } | .Matrix { .. } => {
+                    let s = "${format_msl_type(m, regs, c.ty)?}("
+                    for i in 0u64..elems.len() {
+                        if i > 0 { s.push(", ") }
+                        s.push(format_const_id(m, regs, elems[i])?)
+                    }
+                    s.push(")")
+                    s
+                }
+                .Array { .. } => {
+                    let s = "${format_msl_type(m, regs, c.ty)?}{"
+                    for i in 0u64..elems.len() {
+                        if i > 0 { s.push(", ") }
+                        s.push(format_const_id(m, regs, elems[i])?)
+                    }
+                    s.push("}")
+                    s
+                }
+                .Struct { .. } => {
+                    let s = "s_${c.ty}{"
+                    if map_get_u64(regs.struct_layout_idx, c.ty) is .Some(sli) {
+                        let sl = regs.struct_layouts[sli]
+                        if sl.members_by_offset.is_empty() {
+                            s.push("0")
+                        } else {
+                            let cursor: u32 = 0
+                            let first = true
+                            for mi in 0u64..sl.members_by_offset.len() {
+                                let ml = sl.members_by_offset[mi]
+                                if sl.is_host_shared && ml.offset > cursor {
+                                    if !first { s.push(", ") }
+                                    s.push("{}")
+                                    first = false
+                                    cursor = ml.offset
+                                }
+                                if !first { s.push(", ") }
+                                let oi = ml.orig_idx.to_u64()
+                                if oi >= elems.len() {
+                                    fail err_invalid("OpConstantComposite %${c.id} missing member $oi")
+                                }
+                                let ev = format_const_id(m, regs, elems[oi])?
+                                if ml.is_packed {
+                                    let mti = get_type_idx(m, ml.member_ty)?
+                                    match m.types[mti].kind {
+                                        .Vector { elem, count } => {
+                                            s.push("${vec_msl_name(m, elem, count, true)?}($ev)")
+                                        }
+                                        _ => s.push(ev)
+                                    }
+                                } else if ml.is_row_major {
+                                    s.push("transpose($ev)")
+                                } else {
+                                    s.push(ev)
+                                }
+                                first = false
+                                cursor = ml.offset + ml.size
+                            }
+                        }
+                    } else {
+                        for i in 0u64..elems.len() {
+                            if i > 0 { s.push(", ") }
+                            s.push(format_const_id(m, regs, elems[i])?)
+                        }
+                    }
+                    s.push("}")
+                    s
+                }
+                _ => fail err_invalid("invalid OpConstantComposite type for %${c.id}")
+            }
+        }
+    }
+}
+
+priv fn emit_inv2_helper(scalar: str, suffix: str, mut out: str) {
+    out.push("static inline ${scalar}2x2 spv_inv2_$suffix(${scalar}2x2 m) {\n")
+    out.push("    ${scalar} inv_det = ${scalar}(1.0f) / (m[0][0] * m[1][1] - m[1][0] * m[0][1]);\n")
+    out.push("    return ${scalar}2x2(${scalar}2(m[1][1], -m[0][1]), ${scalar}2(-m[1][0], m[0][0])) * inv_det;\n")
+    out.push("}\n\n")
+}
+
+priv fn emit_inv3_helper(scalar: str, suffix: str, mut out: str) {
+    out.push("static inline ${scalar}3x3 spv_inv3_$suffix(${scalar}3x3 m) {\n")
+    out.push("    ${scalar} c00 = m[1][1] * m[2][2] - m[2][1] * m[1][2];\n")
+    out.push("    ${scalar} c10 = m[2][1] * m[0][2] - m[0][1] * m[2][2];\n")
+    out.push("    ${scalar} c20 = m[0][1] * m[1][2] - m[1][1] * m[0][2];\n")
+    out.push("    ${scalar} c01 = m[2][0] * m[1][2] - m[1][0] * m[2][2];\n")
+    out.push("    ${scalar} c11 = m[0][0] * m[2][2] - m[2][0] * m[0][2];\n")
+    out.push("    ${scalar} c21 = m[1][0] * m[0][2] - m[0][0] * m[1][2];\n")
+    out.push("    ${scalar} c02 = m[1][0] * m[2][1] - m[2][0] * m[1][1];\n")
+    out.push("    ${scalar} c12 = m[2][0] * m[0][1] - m[0][0] * m[2][1];\n")
+    out.push("    ${scalar} c22 = m[0][0] * m[1][1] - m[1][0] * m[0][1];\n")
+    out.push("    ${scalar} inv_det = ${scalar}(1.0f) / (m[0][0] * c00 + m[1][0] * c10 + m[2][0] * c20);\n")
+    out.push("    return ${scalar}3x3(${scalar}3(c00, c10, c20), ${scalar}3(c01, c11, c21), ${scalar}3(c02, c12, c22)) * inv_det;\n")
+    out.push("}\n\n")
+}
+
+priv fn emit_inv4_helper(scalar: str, suffix: str, mut out: str) {
+    out.push("static inline ${scalar}4x4 spv_inv4_$suffix(${scalar}4x4 m) {\n")
+    out.push("    ${scalar} a00 = m[0][0], a01 = m[0][1], a02 = m[0][2], a03 = m[0][3];\n")
+    out.push("    ${scalar} a10 = m[1][0], a11 = m[1][1], a12 = m[1][2], a13 = m[1][3];\n")
+    out.push("    ${scalar} a20 = m[2][0], a21 = m[2][1], a22 = m[2][2], a23 = m[2][3];\n")
+    out.push("    ${scalar} a30 = m[3][0], a31 = m[3][1], a32 = m[3][2], a33 = m[3][3];\n")
+    out.push("    ${scalar} b00 = a00 * a11 - a01 * a10;\n")
+    out.push("    ${scalar} b01 = a00 * a12 - a02 * a10;\n")
+    out.push("    ${scalar} b02 = a00 * a13 - a03 * a10;\n")
+    out.push("    ${scalar} b03 = a01 * a12 - a02 * a11;\n")
+    out.push("    ${scalar} b04 = a01 * a13 - a03 * a11;\n")
+    out.push("    ${scalar} b05 = a02 * a13 - a03 * a12;\n")
+    out.push("    ${scalar} b06 = a20 * a31 - a21 * a30;\n")
+    out.push("    ${scalar} b07 = a20 * a32 - a22 * a30;\n")
+    out.push("    ${scalar} b08 = a20 * a33 - a23 * a30;\n")
+    out.push("    ${scalar} b09 = a21 * a32 - a22 * a31;\n")
+    out.push("    ${scalar} b10 = a21 * a33 - a23 * a31;\n")
+    out.push("    ${scalar} b11 = a22 * a33 - a23 * a32;\n")
+    out.push("    ${scalar} inv_det = ${scalar}(1.0f) / (b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06);\n")
+    out.push("    return ${scalar}4x4(\n")
+    out.push("        ${scalar}4(a11 * b11 - a12 * b10 + a13 * b09, a02 * b10 - a01 * b11 - a03 * b09, a31 * b05 - a32 * b04 + a33 * b03, a22 * b04 - a21 * b05 - a23 * b03),\n")
+    out.push("        ${scalar}4(a12 * b08 - a10 * b11 - a13 * b07, a00 * b11 - a02 * b08 + a03 * b07, a32 * b02 - a30 * b05 - a33 * b01, a20 * b05 - a22 * b02 + a23 * b01),\n")
+    out.push("        ${scalar}4(a10 * b10 - a11 * b08 + a13 * b06, a01 * b08 - a00 * b10 - a03 * b06, a30 * b04 - a31 * b02 + a33 * b00, a21 * b02 - a20 * b04 - a23 * b00),\n")
+    out.push("        ${scalar}4(a11 * b07 - a10 * b09 - a12 * b06, a00 * b09 - a01 * b07 + a02 * b06, a31 * b01 - a30 * b03 - a32 * b00, a20 * b03 - a21 * b01 + a22 * b00)\n")
+    out.push("    ) * inv_det;\n")
+    out.push("}\n\n")
+}
+
+/// Emit only the `static inline` MSL helpers actually referenced by the translated shader.
+priv fn emit_helpers(h: HelperFlags, mut out: str) {
+    if h.need_smod {
+        out.push("template<typename T>\n")
+        out.push("static inline T spv_smod(T a, T b) {\n")
+        out.push("    T r = a % b;\n")
+        out.push("    return select(r, r + b, (r != T(0)) && ((r < T(0)) != (b < T(0))));\n")
+        out.push("}\n\n")
+    }
+    if h.need_ssign {
+        out.push("template<typename T>\n")
+        out.push("static inline T spv_ssign(T x) {\n")
+        out.push("    return select(select(T(0), T(1), x > T(0)), T(-1), x < T(0));\n")
+        out.push("}\n\n")
+    }
+    if h.need_inv2_f32 { emit_inv2_helper("float", "f32", mut out) }
+    if h.need_inv3_f32 { emit_inv3_helper("float", "f32", mut out) }
+    if h.need_inv4_f32 { emit_inv4_helper("float", "f32", mut out) }
+    if h.need_inv2_f16 { emit_inv2_helper("half", "f16", mut out) }
+    if h.need_inv3_f16 { emit_inv3_helper("half", "f16", mut out) }
+    if h.need_inv4_f16 { emit_inv4_helper("half", "f16", mut out) }
+    if h.need_find_ilsb {
+        out.push("template<typename T>\n")
+        out.push("static inline T spv_find_ilsb(T x) {\n")
+        out.push("    return select(T(ctz(x)), T(0xffffffffu), x == T(0u));\n")
+        out.push("}\n\n")
+    }
+    if h.need_find_umsb {
+        out.push("template<typename T>\n")
+        out.push("static inline T spv_find_umsb(T x) {\n")
+        out.push("    return select(T(31u) - T(clz(x)), T(0xffffffffu), x == T(0u));\n")
+        out.push("}\n\n")
+    }
+    if h.need_find_smsb_mask != 0u8 {
+        let lanes: [str; 4] = ["", "2", "3", "4"]
+        for i in 0u64..4 {
+            let bit = 1u8 << i.to_u8()
+            if (h.need_find_smsb_mask & bit) == 0u8 {
+                continue
+            }
+            let s = lanes[i]
+            out.push("static inline int$s spv_find_smsb(int$s x) {\n")
+            out.push("    uint$s m = select(as_type<uint$s>(x), ~as_type<uint$s>(x), x < int$s(0));\n")
+            out.push("    return select(int$s(uint$s(31u) - clz(m)), int$s(-1), m == uint$s(0u));\n")
+            out.push("}\n\n")
+        }
+    }
+    if h.need_refract_scalar {
+        out.push("template<typename T>\n")
+        out.push("static inline T spv_refract_s(T i, T n, T eta) {\n")
+        out.push("    T ndi = n * i;\n")
+        out.push("    T k = T(1.0f) - eta * eta * (T(1.0f) - ndi * ndi);\n")
+        out.push("    return (k < T(0.0f)) ? T(0.0f) : (eta * i - (eta * ndi + sqrt(k)) * n);\n")
+        out.push("}\n\n")
+    }
+}
