@@ -616,7 +616,39 @@ test "control flow branches calls and returns" {
 
     let jr = check_ok("e3 00", 0x1D7u64, .Jrcxz, 1u8)
     assert jr.flow == .ConditionalBranch && jr.cond == .None && jr.gpr_read_mask == rm(.RCX)
+    assert jr.gpr_write_mask == 0u16 && jr.flag_read_mask == 0u8
     let _ = check_ok("67 e3 fe", 0x1000u64, .Jecxz, 1u8)
+
+    // LOOPNE (0xE0), LOOPE (0xE1), LOOP (0xE2), with default RCX and 0x67 ECX counter.
+    let lne = check_ok("e0 f0", 0x1000u64, .Loopne, 1u8)
+    assert lne.flow == .ConditionalBranch && lne.cond == .None && lne.len == 2u8
+    assert lne.op(0u8).imm == 0x0FF2u64 && lne.op_size_bits == 64u16 && lne.addr_size_bits == 64u8
+    assert lne.gpr_read_mask == rm(.RCX) && lne.gpr_write_mask == rm(.RCX)
+    assert lne.flag_read_mask == x86_ir.FLAG_MASK_ZF && lne.flag_write_mask == 0u8
+
+    let le = check_ok("e1 0e", 0x1000u64, .Loope, 1u8)
+    assert le.flow == .ConditionalBranch && le.cond == .None && le.op(0u8).imm == 0x1010u64
+    assert le.gpr_read_mask == rm(.RCX) && le.gpr_write_mask == rm(.RCX)
+    assert le.flag_read_mask == x86_ir.FLAG_MASK_ZF && le.flag_write_mask == 0u8
+
+    let lp = check_ok("e2 fe", 0x2000u64, .Loop, 1u8)
+    assert lp.flow == .ConditionalBranch && lp.cond == .None && lp.op(0u8).imm == 0x2000u64
+    assert lp.gpr_read_mask == rm(.RCX) && lp.gpr_write_mask == rm(.RCX)
+    assert lp.flag_read_mask == 0u8 && lp.flag_write_mask == 0u8
+
+    let lp32 = check_ok("67 e2 05", 0x3000u64, .Loop, 1u8)
+    assert lp32.len == 3u8 && lp32.op_size_bits == 32u16 && lp32.addr_size_bits == 32u8
+    assert lp32.op(0u8).imm == 0x3008u64
+
+    let lne32 = check_ok("67 e0 fc", 0x3000u64, .Loopne, 1u8)
+    assert lne32.addr_size_bits == 32u8 && lne32.op(0u8).imm == 0x2FFFu64
+
+    let le32 = check_ok("67 e1 00", 0x3000u64, .Loope, 1u8)
+    assert le32.addr_size_bits == 32u8 && le32.op(0u8).imm == 0x3003u64
+
+    // `LOCK` prefix is invalid on `loop`/`loope`/`loopne`, and missing rel8 is truncated.
+    assert (try decode([0xF0u8, 0xE2u8, 0x00u8], 0x1000u64)) == .Err(.InvalidLock { rip: 0x1000u64 })
+    assert (try decode([0xE0u8], 0x1000u64)) == .Err(.Truncated { rip: 0x1000u64, need: 2u8, have: 1u8 })
 
     let je32 = check_ok("0f 84 21 fe ff ff", 0x1D9u64, .Je, 1u8)
     assert je32.flow == .ConditionalBranch && je32.cond == .E && je32.op(0u8).imm == 0u64

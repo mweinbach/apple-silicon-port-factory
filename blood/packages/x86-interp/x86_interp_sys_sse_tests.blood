@@ -125,16 +125,31 @@ test "lock cmpxchg cmpxchg8b cmpxchg16b hit miss and misaligned" {
         assert step(mut cpu, with_flag(mk1(.Cmpxchg16b, op_mb(.RDI, 16u8)), x86_ir.InsnFlags.LOCK), ctx)? == .Step
         assert !cpu.zf && cpu.read_gpr(.RAX) == 0x30u64 && cpu.read_gpr(.RDX) == 0x40u64
 
-        // CMPXCHG16B misaligned
-        let mis = base + 35u64
-        cpu.write_gpr(.RDI, mis)
-        port_guest_mem.wr_u128(mis, port_guest_mem.U128.new(0x30u64, 0x40u64))?
-        cpu.write_gpr(.RBX, 0x55u64)
-        cpu.write_gpr(.RCX, 0x66u64)
-        assert step(mut cpu, with_flag(mk1(.Cmpxchg16b, op_mb(.RDI, 16u8)), x86_ir.InsnFlags.LOCK), ctx)? == .Step
-        assert cpu.zf
-        let got_mis = port_guest_mem.rd_u128(mis)?
-        assert got_mis.lo == 0x55u64 && got_mis.hi == 0x66u64
+        // CMPXCHG16B misaligned raises `#GP(0)` (`GeneralProtection`) before touching memory.
+        for off in [1u64, 4u64, 8u64, 15u64, 35u64] {
+            let mis = base + off
+            cpu.write_gpr(.RDI, mis)
+            port_guest_mem.wr_u128(mis, port_guest_mem.U128.new(0x30u64, 0x40u64))?
+            cpu.write_gpr(.RAX, 0x30u64)
+            cpu.write_gpr(.RDX, 0x40u64)
+            cpu.write_gpr(.RBX, 0x55u64)
+            cpu.write_gpr(.RCX, 0x66u64)
+            cpu.zf = true
+            let ins_mis = with_flag(mk1(.Cmpxchg16b, op_mb(.RDI, 16u8)), x86_ir.InsnFlags.LOCK)
+            assert step_detail(mut cpu, ins_mis, ctx)? == .GeneralProtection { rip: TEST_BASE_IP }
+            assert cpu.rip == TEST_BASE_IP && cpu.zf
+            assert cpu.read_gpr(.RAX) == 0x30u64 && cpu.read_gpr(.RDX) == 0x40u64
+            let got_mis = port_guest_mem.rd_u128(mis)?
+            assert got_mis.lo == 0x30u64 && got_mis.hi == 0x40u64
+            assert (try step(mut cpu, ins_mis, ctx)) == .Err(.Fault)
+            assert (try exec_int(mut cpu, ins_mis, TEST_BASE_IP, TEST_BASE_IP + 2u64, ctx)) == .Err(.Fault)
+        }
+        // Unmapped misaligned address faults with `#GP` before dereferencing; aligned null returns `NullAddress`.
+        cpu.write_gpr(.RDI, 0x8u64)
+        assert step_detail(mut cpu, mk1(.Cmpxchg16b, op_mb(.RDI, 16u8)), ctx)?
+            == .GeneralProtection { rip: TEST_BASE_IP }
+        cpu.write_gpr(.RDI, 0u64)
+        assert (try step_detail(mut cpu, mk1(.Cmpxchg16b, op_mb(.RDI, 16u8)), ctx)) == .Err(.NullAddress)
 
         free_scratch(base, len)?
     }
@@ -554,6 +569,29 @@ test "control flow hostcall ret returned tail jmp traps and unimplemented" {
         assert bp.exception_status() == .Some(win32_abi_core.STATUS_BREAKPOINT) && bp.is_fault()
         assert step(mut cpu, mk1(.Int, op_i8(3u8)), ctx)? == .Breakpoint { rip: TEST_BASE_IP }
 
+        // INT 0x2e (Windows x64 direct NT syscall) dispatches as Syscall.
+        let int2e = mk_insn(0x4100u64, 2u8, .Int, 1u8, op_i8(0x2Eu8), x86_ir.Operand.none(), x86_ir.Operand.none())
+        let rf2e = cpu.rflags().to_u64()
+        assert step_detail(mut cpu, int2e, ctx)? == .Syscall { next_rip: 0x4102u64 }
+        assert cpu.read_gpr(.RCX) == 0x4102u64 && cpu.read_gpr(.R11) == rf2e && cpu.rip == 0x4102u64
+        assert step(mut cpu, int2e, ctx)? == .Syscall { next_rip: 0x4102u64 }
+
+        // INT 0x29 (__fastfail) keeps RIP and RCX fastfail code intact and refines to STATUS_STACK_BUFFER_OVERRUN.
+        let int29 = mk_insn(0x4200u64, 2u8, .Int, 1u8, op_i8(0x29u8), x86_ir.Operand.none(), x86_ir.Operand.none())
+        cpu.write_gpr(.RCX, 2u64)
+        let ff_detail = step_detail(mut cpu, int29, ctx)?
+        assert ff_detail == .Unimplemented { rip: 0x4200u64, mnemonic: .Int }
+        assert cpu.rip == 0x4200u64 && cpu.read_gpr(.RCX) == 2u64
+        assert int_vector(int29) == .Some(INT_VEC_FASTFAIL)
+        assert step_exception_status_for_insn(ff_detail, int29) == .Some(win32_abi_core.STATUS_STACK_BUFFER_OVERRUN)
+        let ff_legacy = step(mut cpu, int29, ctx)?
+        assert ff_legacy == .Unimplemented { rip: 0x4200u64, mnemonic: .Int }
+        assert exception_status_for_insn(ff_legacy, cpu, int29, ctx)? == .Some(win32_abi_core.STATUS_STACK_BUFFER_OVERRUN)
+        let int80 = mk1(.Int, op_i8(0x80u8))
+        let st80 = step_detail(mut cpu, int80, ctx)?
+        assert st80 == .Unimplemented { rip: TEST_BASE_IP, mnemonic: .Int }
+        assert step_exception_status_for_insn(st80, int80) == .Some(win32_abi_core.STATUS_ILLEGAL_INSTRUCTION)
+
         let ud = step(mut cpu, mk0(.Ud2), ctx)?
         assert ud == .Ud2 { rip: TEST_BASE_IP }
         assert ud.exception_status() == .Some(win32_abi_core.STATUS_ILLEGAL_INSTRUCTION)
@@ -670,5 +708,272 @@ test "run_burst executes multi-instruction factorial fibonacci and step limit" {
         assert cpu.read_gpr(.RAX) == 610u64
 
         free_scratch(base, len)?
+    }
+}
+
+test "accelerated string ops stos bulk movs doubling overlap scasb cmpsb and guard pages" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ps = port_guest_mem.page_size()
+        let base = port_guest_mem.vm_alloc(0u64, ps * 3u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = try port_guest_mem.vm_free(base, ps * 3u64) }
+        port_guest_mem.zero(base, ps * 3u64)?
+        let cpu = x86_cpu.Cpu.new()
+        let ctx = InterpCtx.default()
+
+        // 1. `rep stosq` uniform (fill) and non-uniform (chunked write_from) > 256 B, DF=0 and DF=1.
+        let s_dst = base + 0x100u64
+        port_guest_mem.fill(s_dst - 8u64, 0xEEu8, 616u64)?
+        cpu.df = false
+        cpu.write_gpr(.RAX, 0xA5A5_A5A5_A5A5_A5A5u64)
+        cpu.write_gpr(.RDI, s_dst)
+        cpu.write_gpr(.RCX, 75u64) // 600 bytes
+        assert step(mut cpu, with_flag(mk0(.Stosq), x86_ir.InsnFlags.REP), ctx)? == .Step
+        assert cpu.read_gpr(.RCX) == 0u64 && cpu.read_gpr(.RDI) == s_dst + 600u64
+        assert port_guest_mem.rd_u8(s_dst - 1u64)? == 0xEEu8 && port_guest_mem.rd_u8(s_dst + 600u64)? == 0xEEu8
+        for i in 0u64..75u64 {
+            assert port_guest_mem.rd_u64(s_dst + i * 8u64)? == 0xA5A5_A5A5_A5A5_A5A5u64
+        }
+
+        // Non-uniform `rep stosq` DF=1 (77 qwords = 616 bytes, not divisible by 256).
+        let s2 = base + 0x500u64
+        port_guest_mem.fill(s2 - 8u64, 0xDDu8, 632u64)?
+        let pat64 = 0x0123_4567_89AB_CDEFu64
+        cpu.df = true
+        cpu.write_gpr(.RAX, pat64)
+        cpu.write_gpr(.RDI, s2 + 76u64 * 8u64)
+        cpu.write_gpr(.RCX, 77u64)
+        assert step(mut cpu, with_flag(mk0(.Stosq), x86_ir.InsnFlags.REP), ctx)? == .Step
+        assert cpu.read_gpr(.RCX) == 0u64 && cpu.read_gpr(.RDI) == s2 - 8u64
+        assert port_guest_mem.rd_u8(s2 - 1u64)? == 0xDDu8 && port_guest_mem.rd_u8(s2 + 616u64)? == 0xDDu8
+        for i in 0u64..77u64 {
+            assert port_guest_mem.rd_u64(s2 + i * 8u64)? == pat64
+        }
+
+        // Non-uniform `rep stosw` (DF=0, 300 words = 600 B) and `rep stosd` (DF=1, 130 dwords = 520 B).
+        cpu.df = false
+        cpu.write_gpr(.RAX, 0xBEEFu64)
+        cpu.write_gpr(.RDI, s_dst)
+        cpu.write_gpr(.RCX, 300u64)
+        assert step(mut cpu, with_flag(mk0(.Stosw), x86_ir.InsnFlags.REP), ctx)? == .Step
+        assert port_guest_mem.rd_u16(s_dst)? == 0xBEEFu16 && port_guest_mem.rd_u16(s_dst + 598u64)? == 0xBEEFu16
+        cpu.df = true
+        cpu.write_gpr(.RAX, 0x1234_5678u64)
+        cpu.write_gpr(.RDI, s2 + 129u64 * 4u64)
+        cpu.write_gpr(.RCX, 130u64)
+        assert step(mut cpu, with_flag(mk0(.Stosd), x86_ir.InsnFlags.REP), ctx)? == .Step
+        assert port_guest_mem.rd_u32(s2)? == 0x1234_5678u32 && port_guest_mem.rd_u32(s2 + 516u64)? == 0x1234_5678u32
+        assert cpu.read_gpr(.RDI) == s2 - 4u64
+        cpu.df = false
+
+        // 2. Exponential-doubling forward overlap `rep movsb` (dist=3, total=700) and `rep movsd` (dist=6, count=100).
+        let ov1 = base + 0xA00u64
+        let seed3: [u8; 3] = [0x11u8, 0x22u8, 0x33u8]
+        port_guest_mem.write_from(ov1, seed3)?
+        cpu.write_gpr(.RSI, ov1)
+        cpu.write_gpr(.RDI, ov1 + 3u64)
+        cpu.write_gpr(.RCX, 700u64)
+        assert step(mut cpu, with_flag(mk0(.Movsb), x86_ir.InsnFlags.REP), ctx)? == .Step
+        assert cpu.read_gpr(.RSI) == ov1 + 700u64 && cpu.read_gpr(.RDI) == ov1 + 703u64 && cpu.read_gpr(.RCX) == 0u64
+        for i in 0u64..700u64 {
+            assert port_guest_mem.rd_u8(ov1 + 3u64 + i)? == seed3[i % 3u64]
+        }
+
+        let ov2 = base + 0xE00u64
+        let seed6: [u8; 6] = [0xA0u8, 0xA1u8, 0xA2u8, 0xA3u8, 0xA4u8, 0xA5u8]
+        port_guest_mem.write_from(ov2, seed6)?
+        cpu.write_gpr(.RSI, ov2)
+        cpu.write_gpr(.RDI, ov2 + 6u64)
+        cpu.write_gpr(.RCX, 100u64) // 400 bytes, dist=6 >= elem=4 (non-multiple!)
+        assert step(mut cpu, with_flag(mk0(.Movsd), x86_ir.InsnFlags.REP), ctx)? == .Step
+        assert cpu.read_gpr(.RSI) == ov2 + 400u64 && cpu.read_gpr(.RDI) == ov2 + 406u64
+        for i in 0u64..400u64 {
+            assert port_guest_mem.rd_u8(ov2 + 6u64 + i)? == seed6[i % 6u64]
+        }
+
+        // Sub-element overlap (`dist = 1 < elem = 4`) must stay exact element-wise (not periodic!).
+        let ov3 = base + 0x1100u64
+        let ref_buf: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 {
+            ref_buf[i] = (i + 1u64).to_u8()
+        }
+        port_guest_mem.write_from(ov3, ref_buf)?
+        for k in 0u64..6u64 {
+            let v = std.bytes.load_u32_le(ref_buf, k * 4u64)
+            std.bytes.store_u32_le_slice(mut ref_buf, k * 4u64 + 1u64, v)
+        }
+        cpu.write_gpr(.RSI, ov3)
+        cpu.write_gpr(.RDI, ov3 + 1u64)
+        cpu.write_gpr(.RCX, 6u64)
+        assert step(mut cpu, with_flag(mk0(.Movsd), x86_ir.InsnFlags.REP), ctx)? == .Step
+        let got_ov3: [u8; 32] = [0u8; 32]
+        port_guest_mem.read_into(ov3, mut got_ov3)?
+        assert got_ov3 == ref_buf
+
+        // Bulk `rep movsq` DF=1 non-overlapping (80 qwords = 640 B) and DF=1 replicating overlap (`dst = src - 1`).
+        let m_src = base + 0x1200u64
+        let m_dst = base + 0x1600u64
+        for i in 0u64..640u64 {
+            port_guest_mem.wr_u8(m_src + i, ((i * 37u64) & 0xFFu64).to_u8())?
+        }
+        cpu.df = true
+        cpu.write_gpr(.RSI, m_src + 632u64)
+        cpu.write_gpr(.RDI, m_dst + 632u64)
+        cpu.write_gpr(.RCX, 80u64)
+        assert step(mut cpu, with_flag(mk0(.Movsq), x86_ir.InsnFlags.REP), ctx)? == .Step
+        assert cpu.read_gpr(.RSI) == m_src - 8u64 && cpu.read_gpr(.RDI) == m_dst - 8u64 && cpu.read_gpr(.RCX) == 0u64
+        assert port_guest_mem.cmp(m_src, m_dst, 640u64)? == 0i32
+
+        let ov_b = base + 0x1900u64
+        port_guest_mem.wr_u8(ov_b + 10u64, 0x77u8)?
+        cpu.write_gpr(.RSI, ov_b + 10u64)
+        cpu.write_gpr(.RDI, ov_b + 9u64)
+        cpu.write_gpr(.RCX, 10u64)
+        assert step(mut cpu, with_flag(mk0(.Movsb), x86_ir.InsnFlags.REP), ctx)? == .Step
+        for i in 0u64..10u64 {
+            assert port_guest_mem.rd_u8(ov_b + i)? == 0x77u8
+        }
+        cpu.df = false
+
+        // Single unprefixed `movsb` (TSO on) and safe overlapping `rep movsd` (DF=0 dst<src, DF=1 dst>src).
+        let so = base + 0x1A00u64
+        for i in 0u64..16u64 {
+            port_guest_mem.wr_u8(so + i, (i + 10u64).to_u8())?
+        }
+        cpu.df = false
+        cpu.write_gpr(.RSI, so + 1u64)
+        cpu.write_gpr(.RDI, so)
+        cpu.write_gpr(.RCX, 2u64)
+        assert step(mut cpu, with_flag(mk0(.Movsd), x86_ir.InsnFlags.REP), ctx)? == .Step
+        for i in 0u64..8u64 {
+            assert port_guest_mem.rd_u8(so + i)? == (i + 11u64).to_u8()
+        }
+        cpu.df = true
+        cpu.write_gpr(.RSI, so + 4u64)
+        cpu.write_gpr(.RDI, so + 5u64)
+        cpu.write_gpr(.RCX, 2u64)
+        assert step(mut cpu, with_flag(mk0(.Movsd), x86_ir.InsnFlags.REP), ctx)? == .Step
+        for i in 0u64..8u64 {
+            assert port_guest_mem.rd_u8(so + 1u64 + i)? == (i + 11u64).to_u8()
+        }
+        cpu.df = false
+
+        port_guest_mem.wr_u8(ov_b + 0x20u64, 0x42u8)?
+        cpu.write_gpr(.RSI, ov_b + 0x20u64)
+        cpu.write_gpr(.RDI, ov_b + 0x21u64)
+        cpu.write_gpr(.RCX, 99u64)
+        assert step(mut cpu, mk0(.Movsb), ctx)? == .Step
+        assert port_guest_mem.rd_u8(ov_b + 0x21u64)? == 0x42u8 && cpu.read_gpr(.RCX) == 99u64
+
+        // 3. Chunked `repne scasb`, `repe scasb`, `repe cmpsb`, and `repne cmpsb` across > 256 B (DF=0 and DF=1).
+        let sc = base + 0x2000u64
+        let cm = base + 0x2400u64
+        port_guest_mem.fill(sc, 0x41u8, 600u64)?
+        port_guest_mem.fill(cm, 0x41u8, 600u64)?
+        for hit in [0u64, 255u64, 256u64, 512u64, 599u64] {
+            port_guest_mem.wr_u8(sc + hit, 0x00u8)?
+            cpu.df = false
+            cpu.write_gpr(.AL, 0u64)
+            cpu.write_gpr(.RDI, sc)
+            cpu.write_gpr(.RCX, 600u64)
+            assert step(mut cpu, with_flag(mk0(.Scasb), x86_ir.InsnFlags.REPNE), ctx)? == .Step
+            assert cpu.zf && cpu.read_gpr(.RDI) == sc + hit + 1u64 && cpu.read_gpr(.RCX) == 600u64 - (hit + 1u64)
+
+            cpu.write_gpr(.AL, 0x41u64)
+            cpu.write_gpr(.RDI, sc)
+            cpu.write_gpr(.RCX, 600u64)
+            assert step(mut cpu, with_flag(mk0(.Scasb), x86_ir.InsnFlags.REPE), ctx)? == .Step
+            assert !cpu.zf && !cpu.cf && cpu.read_gpr(.RDI) == sc + hit + 1u64 && cpu.read_gpr(.RCX) == 600u64 - (hit + 1u64)
+
+            cpu.write_gpr(.RSI, sc)
+            cpu.write_gpr(.RDI, cm)
+            cpu.write_gpr(.RCX, 600u64)
+            assert step(mut cpu, with_flag(mk0(.Cmpsb), x86_ir.InsnFlags.REPE), ctx)? == .Step
+            assert !cpu.zf && cpu.cf && cpu.read_gpr(.RSI) == sc + hit + 1u64 && cpu.read_gpr(.RCX) == 600u64 - (hit + 1u64)
+
+            // DF=1
+            cpu.df = true
+            let back_steps = 600u64 - hit
+            cpu.write_gpr(.AL, 0u64)
+            cpu.write_gpr(.RDI, sc + 599u64)
+            cpu.write_gpr(.RCX, 600u64)
+            assert step(mut cpu, with_flag(mk0(.Scasb), x86_ir.InsnFlags.REPNE), ctx)? == .Step
+            assert cpu.zf && cpu.read_gpr(.RDI) == sc + hit - 1u64 && cpu.read_gpr(.RCX) == 600u64 - back_steps
+
+            cpu.write_gpr(.RSI, sc + 599u64)
+            cpu.write_gpr(.RDI, cm + 599u64)
+            cpu.write_gpr(.RCX, 600u64)
+            assert step(mut cpu, with_flag(mk0(.Cmpsb), x86_ir.InsnFlags.REPE), ctx)? == .Step
+            assert !cpu.zf && cpu.cf && cpu.read_gpr(.RCX) == 600u64 - back_steps
+            port_guest_mem.wr_u8(sc + hit, 0x41u8)?
+        }
+        // `repne cmpsb` across > 256 B (DF=0 and DF=1).
+        port_guest_mem.fill(cm, 0x42u8, 600u64)?
+        port_guest_mem.wr_u8(cm + 300u64, 0x41u8)?
+        cpu.df = false
+        cpu.write_gpr(.RSI, sc)
+        cpu.write_gpr(.RDI, cm)
+        cpu.write_gpr(.RCX, 600u64)
+        assert step(mut cpu, with_flag(mk0(.Cmpsb), x86_ir.InsnFlags.REPNE), ctx)? == .Step
+        assert cpu.zf && cpu.read_gpr(.RSI) == sc + 301u64 && cpu.read_gpr(.RCX) == 299u64
+        cpu.df = true
+        cpu.write_gpr(.RSI, sc + 599u64)
+        cpu.write_gpr(.RDI, cm + 599u64)
+        cpu.write_gpr(.RCX, 600u64)
+        assert step(mut cpu, with_flag(mk0(.Cmpsb), x86_ir.InsnFlags.REPNE), ctx)? == .Step
+        assert cpu.zf && cpu.read_gpr(.RSI) == sc + 299u64 && cpu.read_gpr(.RCX) == 300u64
+
+        // Exhausting `repe cmpsb` (both DF=0 and DF=1) and `repne scasb` sets flags from the last byte.
+        port_guest_mem.fill(cm, 0x41u8, 600u64)?
+        cpu.df = false
+        cpu.write_gpr(.RSI, sc)
+        cpu.write_gpr(.RDI, cm)
+        cpu.write_gpr(.RCX, 600u64)
+        cpu.cf = true
+        assert step(mut cpu, with_flag(mk0(.Cmpsb), x86_ir.InsnFlags.REPE), ctx)? == .Step
+        assert cpu.zf && !cpu.cf && !cpu.of && cpu.pf() && cpu.read_gpr(.RCX) == 0u64
+        cpu.write_gpr(.AL, 0x40u64)
+        cpu.write_gpr(.RDI, sc)
+        cpu.write_gpr(.RCX, 600u64)
+        assert step(mut cpu, with_flag(mk0(.Scasb), x86_ir.InsnFlags.REPNE), ctx)? == .Step
+        assert !cpu.zf && cpu.cf && cpu.sf && cpu.read_gpr(.RCX) == 0u64
+
+        // 4. Guard-page safety: `scasb`/`cmpsb` must NOT read past the end (DF=0) or start (DF=1) of a page.
+        // Page layout: [page0 = PROT_NONE][page1 = PROT_RW][page2 = PROT_NONE].
+        let mid = base + ps
+        let tail = mid + ps - 8u64
+        port_guest_mem.fill(tail, 0x55u8, 8u64)?
+        port_guest_mem.wr_u8(tail + 5u64, 0u8)?
+        port_guest_mem.fill(mid, 0x55u8, 8u64)?
+        port_guest_mem.wr_u8(mid + 2u64, 0u8)?
+        let cmp_hi = mid + 0x100u64
+        port_guest_mem.fill(cmp_hi, 0x55u8, 16u64)?
+        port_guest_mem.vm_protect(base, ps, port_guest_mem.PROT_NONE)?
+        port_guest_mem.vm_protect(base + ps * 2u64, ps, port_guest_mem.PROT_NONE)?
+
+        cpu.df = false
+        cpu.write_gpr(.AL, 0u64)
+        cpu.write_gpr(.RDI, tail)
+        cpu.write_gpr(.RCX, 10000u64)
+        assert step(mut cpu, with_flag(mk0(.Scasb), x86_ir.InsnFlags.REPNE), ctx)? == .Step
+        assert cpu.zf && cpu.read_gpr(.RDI) == tail + 6u64 && cpu.read_gpr(.RCX) == 9994u64
+
+        cpu.write_gpr(.RSI, tail)
+        cpu.write_gpr(.RDI, cmp_hi)
+        cpu.write_gpr(.RCX, 10000u64)
+        assert step(mut cpu, with_flag(mk0(.Cmpsb), x86_ir.InsnFlags.REPE), ctx)? == .Step
+        assert !cpu.zf && cpu.read_gpr(.RSI) == tail + 6u64 && cpu.read_gpr(.RCX) == 9994u64
+
+        cpu.df = true
+        cpu.write_gpr(.AL, 0u64)
+        cpu.write_gpr(.RDI, mid + 7u64)
+        cpu.write_gpr(.RCX, 10000u64)
+        assert step(mut cpu, with_flag(mk0(.Scasb), x86_ir.InsnFlags.REPNE), ctx)? == .Step
+        assert cpu.zf && cpu.read_gpr(.RDI) == mid + 1u64 && cpu.read_gpr(.RCX) == 9994u64
+
+        cpu.write_gpr(.RSI, mid + 7u64)
+        cpu.write_gpr(.RDI, cmp_hi + 7u64)
+        cpu.write_gpr(.RCX, 10000u64)
+        assert step(mut cpu, with_flag(mk0(.Cmpsb), x86_ir.InsnFlags.REPE), ctx)? == .Step
+        assert !cpu.zf && cpu.read_gpr(.RSI) == mid + 1u64 && cpu.read_gpr(.RCX) == 9994u64
     }
 }

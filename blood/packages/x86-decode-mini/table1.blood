@@ -9,7 +9,7 @@ namespace x86_decode_mini
 // 27 = grp1a      28 = xchg r,a   29 = cbw/cwde/cdqe   30 = cwd/cdq/cqo 31..32 = pushf/popf
 // 33 = sahf       34 = lahf       35 = mov moffs       36 = string      37..38 = test ai8/z
 // 39..40 = mov ri8/v              41 = grp2            42..43 = ret i16/0
-// 44..45 = grp11 8/v              46 = leave           47..48 = int3/i8 49 = jrcxz
+// 44..45 = grp11 8/v              46 = leave           47..48 = int3/i8 49 = jrcxz/loop
 // 50 = call r32   51 = jmp r32    52 = jmp r8          53 = flag op     54..55 = grp3 8/v
 // 56 = grp4       57 = grp5
 priv const OP1_KIND: [u8; 256] = [
@@ -27,7 +27,7 @@ priv const OP1_KIND: [u8; 256] = [
     39u8, 39u8, 39u8, 39u8, 39u8, 39u8, 39u8, 39u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, 40u8, // 0xB_
     41u8, 41u8, 42u8, 43u8, 0u8, 0u8, 44u8, 45u8, 0u8, 46u8, 0u8, 0u8, 47u8, 48u8, 0u8, 0u8, // 0xC_
     41u8, 41u8, 41u8, 41u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, // 0xD_
-    0u8, 0u8, 0u8, 49u8, 0u8, 0u8, 0u8, 0u8, 50u8, 51u8, 0u8, 52u8, 0u8, 0u8, 0u8, 0u8, // 0xE_
+    49u8, 49u8, 49u8, 49u8, 0u8, 0u8, 0u8, 0u8, 50u8, 51u8, 0u8, 52u8, 0u8, 0u8, 0u8, 0u8, // 0xE_
     0u8, 0u8, 0u8, 0u8, 0u8, 53u8, 54u8, 55u8, 53u8, 53u8, 0u8, 0u8, 53u8, 53u8, 56u8, 57u8 // 0xF_
 ]
 
@@ -215,9 +215,22 @@ priv fn decode_one_byte(mut c: Cursor, pfx: Prefixes, op: u8) -> x86_ir.DecodedI
         }
         49u8 => {
             let rel = cur_i8(mut c)?
-            let d = draft_new(if pfx.has_67 { .Jecxz } else { .Jrcxz }, if pfx.has_67 { 32u16 } else { 64u16 })
+            let bits = if pfx.has_67 { 32u16 } else { 64u16 }
+            let mn: x86_ir.Mnemonic = match op {
+                0xE0u8 => .Loopne
+                0xE1u8 => .Loope
+                0xE2u8 => .Loop
+                _ => if pfx.has_67 { .Jecxz } else { .Jrcxz }
+            }
+            let d = draft_new(mn, bits)
             d.flow = .ConditionalBranch
             d.gpr_read = BIT_RCX
+            if op != 0xE3u8 {
+                d.gpr_write = BIT_RCX
+            }
+            if op == 0xE0u8 || op == 0xE1u8 {
+                d.flag_read = x86_ir.FLAG_MASK_ZF
+            }
             finish_rel(c, pfx, mut d, rel)?
         }
         50u8 => {

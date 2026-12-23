@@ -7,8 +7,8 @@
 /// memory operands (16-byte) and aligned VEX moves (`vmovaps`/`vmovapd`/`vmovdqa`,
 /// 16/32-byte), without mutating host `FPCR`. `exec_sse_detail` returns `.Unhandled`
 /// for VEX/EVEX and `YMM`/`ZMM`/`XMM16..31` so `step_core_detail` forwards supported
-/// AVX/BMI/SSE4.2/AES-NI/PCLMULQDQ ops to `exec_avx_detail` and reports `Unimplemented`
-/// for EVEX/`ZMM`/`XMM16..31` or unsupported encodings.
+/// AVX/BMI/SSE4.2/AES-NI/PCLMULQDQ ops to `exec_avx_detail` and outer step entry points
+/// dispatch EVEX/XOP/opmask ops to `x86_avx512` (reporting `Unimplemented` otherwise).
 namespace x86_interp
 
 priv const F32_QNAN_BIT: u32 = 0x0040_0000u32
@@ -61,27 +61,6 @@ priv fn read_xmm_or_mem_u64(
         .Mem => {
             let addr = op_addr(cpu, insn, index, next_ip, ctx)
             .Some(read_mem(addr, 64u32, ctx.tso)?)
-        }
-        _ => .None
-    }
-}
-
-priv fn read_xmm_or_mem_128(
-    cpu: x86_cpu.Cpu,
-    insn: x86_ir.DecodedInsn,
-    index: u8,
-    next_ip: u64,
-    ctx: InterpCtx,
-) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
-    let op = insn.op(index)
-    match op.kind {
-        .Reg => {
-            let .Some(s) = xmm16_index(op.reg) else { return .None }
-            .Some(cpu.xmm_get(s))
-        }
-        .Mem => {
-            let addr = op_addr(cpu, insn, index, next_ip, ctx)
-            .Some(read_mem128(addr, ctx.tso)?)
         }
         _ => .None
     }
@@ -316,32 +295,6 @@ priv fn exec_comi(
     true
 }
 
-priv fn exec_bitwise_128(
-    mut cpu: x86_cpu.Cpu,
-    insn: x86_ir.DecodedInsn,
-    kind: u8,
-    next_ip: u64,
-    ctx: InterpCtx,
-) -> bool needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
-    let op0 = insn.op(0)
-    if op0.kind != .Reg {
-        return false
-    }
-    let .Some(d) = xmm16_index(op0.reg) else { return false }
-    let (a_lo, a_hi) = cpu.xmm_get(d)
-    let .Some((b_lo, b_hi)) = read_xmm_or_mem_128(cpu, insn, 1, next_ip, ctx)? else {
-        return false
-    }
-    let (r_lo, r_hi) = match kind {
-        0u8 => (a_lo ^ b_lo, a_hi ^ b_hi)
-        1u8 => (a_lo & b_lo, a_hi & b_hi)
-        2u8 => (a_lo | b_lo, a_hi | b_hi)
-        _ => ((std.u64.MAX ^ a_lo) & b_lo, (std.u64.MAX ^ a_hi) & b_hi)
-    }
-    cpu.xmm_set(d, r_lo, r_hi)
-    true
-}
-
 priv fn exec_cvtsi2fp(
     mut cpu: x86_cpu.Cpu,
     insn: x86_ir.DecodedInsn,
@@ -365,11 +318,14 @@ priv fn exec_cvtsi2fp(
     } else {
         raw.to_i32().to_i64()
     }
+    let rc = x86_cpu.mxcsr_rc(cpu.mxcsr())
+    let fp = x86_x87_sse.Fp80.from_i64(iv)
+    let dummy: u16 = 0u16
     let (d_lo, d_hi) = cpu.xmm_get(d)
     if is_sd {
-        cpu.xmm_set(d, std.f64.to_bits(iv.to_f64()), d_hi)
+        cpu.xmm_set(d, fp.to_f64_bits(rc, mut dummy), d_hi)
     } else {
-        let bits32 = std.f32.to_bits(iv.to_f32()).to_u64()
+        let bits32 = fp.to_f32_bits(rc, mut dummy).to_u64()
         cpu.xmm_set(d, (d_lo & 0xFFFF_FFFF_0000_0000u64) | bits32, d_hi)
     }
     true
@@ -411,6 +367,24 @@ priv fn exec_cvtfp2si(
     true
 }
 
+priv fn cvt_f64_to_f32_mxcsr(b_raw: u64, mxcsr: u32) -> u32 {
+    let a_bits = x86_x87_sse.flush_daz64(b_raw, x86_x87_sse.mxcsr_daz(mxcsr))
+    let rc = x86_cpu.mxcsr_rc(mxcsr)
+    let ftz = x86_x87_sse.mxcsr_ftz(mxcsr)
+    if rc == x86_cpu.MXCSR_RC_RN && !ftz {
+        let fd = std.f64.from_bits(a_bits)
+        let out_bits = std.f32.to_bits(fd.to_f32())
+        return if fd.is_nan() { out_bits | F32_QNAN_BIT } else { out_bits }
+    }
+    let (v, _) = x86_x87_sse.Fp80.from_f64_bits_raw(a_bits)
+    // SSE detects tinyness before rounding when `MXCSR.FTZ` is enabled.
+    if v.kind == .Finite && v.exp < -126i32 && ftz {
+        return v.sign.to_u32() << 31
+    }
+    let dummy: u16 = 0u16
+    v.to_f32_bits(rc, mut dummy)
+}
+
 priv fn exec_cvtfp2fp(
     mut cpu: x86_cpu.Cpu,
     insn: x86_ir.DecodedInsn,
@@ -425,7 +399,6 @@ priv fn exec_cvtfp2fp(
     let .Some(d) = xmm16_index(op0.reg) else { return false }
     let mxcsr = cpu.mxcsr()
     let daz = (mxcsr & x86_cpu.MXCSR_DAZ_BIT) != 0u32
-    let ftz = (mxcsr & x86_cpu.MXCSR_FTZ_BIT) != 0u32
     let (d_lo, d_hi) = cpu.xmm_get(d)
     if to_sd {
         let .Some(b_raw) = read_xmm_or_mem_u32(cpu, insn, 1, next_ip, ctx)? else {
@@ -439,10 +412,8 @@ priv fn exec_cvtfp2fp(
         let .Some(b_raw) = read_xmm_or_mem_u64(cpu, insn, 1, next_ip, ctx)? else {
             return false
         }
-        let fd = std.f64.from_bits(x86_x87_sse.flush_daz64(b_raw, daz))
-        let out_bits = std.f32.to_bits(fd.to_f32())
-        let quiet = if fd.is_nan() { out_bits | F32_QNAN_BIT } else { x86_x87_sse.flush_ftz32(out_bits, ftz) }
-        cpu.xmm_set(d, (d_lo & 0xFFFF_FFFF_0000_0000u64) | quiet.to_u64(), d_hi)
+        let out_bits = cvt_f64_to_f32_mxcsr(b_raw, mxcsr)
+        cpu.xmm_set(d, (d_lo & 0xFFFF_FFFF_0000_0000u64) | out_bits.to_u64(), d_hi)
     }
     true
 }
@@ -494,12 +465,6 @@ priv fn exec_sse_detail(
         .Sqrtsd => return to_sse_step(exec_scalar_sqrt(mut cpu, insn, true, next_ip, ctx)?)
         .Ucomiss | .Comiss => return to_sse_step(exec_comi(mut cpu, insn, false, next_ip, ctx)?)
         .Ucomisd | .Comisd => return to_sse_step(exec_comi(mut cpu, insn, true, next_ip, ctx)?)
-        // NOTE: Keep the 7 bitwise ops lowered by `x86_jit/lower_sse.blood:lower_bitwise_128`
-        // handled natively until `x86_jit/lower_sse.blood` enforces 16-byte alignment and
-        // `x86_jit/x86_jit_tests.blood:1253` (`andpd xmm7, [rdi+0x18]`) is 16-byte aligned.
-        .Xorps | .Xorpd | .Pxor => return to_sse_step(exec_bitwise_128(mut cpu, insn, 0u8, next_ip, ctx)?)
-        .Andps | .Andpd => return to_sse_step(exec_bitwise_128(mut cpu, insn, 1u8, next_ip, ctx)?)
-        .Orps | .Orpd => return to_sse_step(exec_bitwise_128(mut cpu, insn, 2u8, next_ip, ctx)?)
         .Cvtsi2ss => return to_sse_step(exec_cvtsi2fp(mut cpu, insn, false, next_ip, ctx)?)
         .Cvtsi2sd => return to_sse_step(exec_cvtsi2fp(mut cpu, insn, true, next_ip, ctx)?)
         .Cvttss2si => return to_sse_step(exec_cvtfp2si(mut cpu, insn, false, true, next_ip, ctx)?)
@@ -538,8 +503,7 @@ priv fn exec_sse_detail(
 
 /// Delegate mnemonics supported by `x86_avx` (AVX/AVX2, FMA3, F16C, BMI1/2, `movbe`,
 /// SSE4.2, AES-NI, and PCLMULQDQ) after native integer, string, and legacy SSE dispatch
-/// (preserving existing `x86_interp` behavior for `tzcnt`/`lzcnt`/`popcnt` and the 7
-/// `x86_jit`-compatibility legacy bitwise ops).
+/// (preserving existing `x86_interp` behavior for `tzcnt`/`lzcnt`/`popcnt`).
 priv fn exec_avx_detail(
     mut cpu: x86_cpu.Cpu,
     insn: x86_ir.DecodedInsn,

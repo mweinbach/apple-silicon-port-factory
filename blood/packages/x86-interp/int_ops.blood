@@ -20,6 +20,20 @@ priv fn wrap_neg(a: u64) -> u64 {
     0u64 - a
 }
 
+/// Perform a non-atomic read-modify-write at precomputed `addr`, writing the updated
+/// value before returning the original value so callers commit flags strictly after
+/// the store succeeds (leaving flags untouched if the store faults).
+priv fn rmw_mem_plain(
+    addr: u64,
+    bits: u32,
+    tso: bool,
+    f: u64 -> u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let old = read_mem(addr, bits, tso)?
+    write_mem(addr, bits, f(old), tso)?
+    old
+}
+
 /// Exact signed 64x64 -> 128-bit product returned as `(lo, hi)` (two's complement).
 @overflow(wrap)
 priv fn mul_wide_signed(a: i64, b: i64) -> (u64, u64) {
@@ -429,7 +443,9 @@ priv fn exec_shift(
     ctx: InterpCtx,
 ) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
     let bits = op_bits(insn, 0)
-    let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+    let is_mem = insn.op(0).kind == .Mem
+    let addr = if is_mem { op_addr(cpu, insn, 0, next_ip, ctx) } else { 0u64 }
+    let a = if is_mem { read_mem(addr, bits, ctx.tso)? } else { read_op(cpu, insn, 0, bits, next_ip, ctx)? }
     let cnt_mask = if bits >= 64u32 { 63u32 } else { 31u32 }
     let cnt = read_op(cpu, insn, 1, 8u32, next_ip, ctx)?.to_u32() & cnt_mask
     if cnt == 0u32 {
@@ -460,8 +476,12 @@ priv fn exec_shift(
         cf = ((sa >> (sc - 1i64)) & 1i64) != 0i64
         of = false
     }
+    if is_mem {
+        write_mem(addr, bits, res, ctx.tso)?
+    } else {
+        write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
+    }
     set_flags_szp(mut cpu, res, bits, cf, of)
-    write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
 }
 
 @overflow(wrap)
@@ -473,7 +493,9 @@ priv fn exec_rotate(
     ctx: InterpCtx,
 ) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
     let bits = op_bits(insn, 0)
-    let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+    let is_mem = insn.op(0).kind == .Mem
+    let addr = if is_mem { op_addr(cpu, insn, 0, next_ip, ctx) } else { 0u64 }
+    let a = if is_mem { read_mem(addr, bits, ctx.tso)? } else { read_op(cpu, insn, 0, bits, next_ip, ctx)? }
     let cnt_mask = if bits >= 64u32 { 63u32 } else { 31u32 }
     let raw_cnt = read_op(cpu, insn, 1, 8u32, next_ip, ctx)?.to_u32() & cnt_mask
     if raw_cnt == 0u32 {
@@ -500,7 +522,11 @@ priv fn exec_rotate(
             _ => ua.rotate_left(eff.to_u64())
         }
     }
-    write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
+    if is_mem {
+        write_mem(addr, bits, res, ctx.tso)?
+    } else {
+        write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
+    }
     let top = (bits - 1u32).to_u64()
     if is_right {
         let cf = ((res >> top) & 1u64) != 0u64
@@ -522,7 +548,9 @@ priv fn exec_rotate_carry(
     ctx: InterpCtx,
 ) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
     let bits = op_bits(insn, 0)
-    let orig = read_op(cpu, insn, 0, bits, next_ip, ctx)?
+    let is_mem = insn.op(0).kind == .Mem
+    let addr = if is_mem { op_addr(cpu, insn, 0, next_ip, ctx) } else { 0u64 }
+    let orig = if is_mem { read_mem(addr, bits, ctx.tso)? } else { read_op(cpu, insn, 0, bits, next_ip, ctx)? }
     let cnt_mask = if bits >= 64u32 { 63u32 } else { 31u32 }
     let raw_cnt = read_op(cpu, insn, 1, 8u32, next_ip, ctx)?.to_u32() & cnt_mask
     if raw_cnt == 0u32 {
@@ -533,6 +561,10 @@ priv fn exec_rotate_carry(
         8u32 => raw_cnt % 9u32
         16u32 => raw_cnt % 17u32
         _ => raw_cnt
+    }
+    if cnt == 0u32 {
+        // Intel SDM: when an 8/16-bit count reduces mod 9/17 to 0, flags (including OF) are unchanged.
+        return
     }
     let vm = width_mask(bits)
     let top = (bits - 1u32).to_u64()
@@ -553,7 +585,11 @@ priv fn exec_rotate_carry(
         }
         i += 1u32
     }
-    write_op(mut cpu, insn, 0, bits, a, next_ip, ctx)?
+    if is_mem {
+        write_mem(addr, bits, a, ctx.tso)?
+    } else {
+        write_op(mut cpu, insn, 0, bits, a, next_ip, ctx)?
+    }
     cpu.cf = cf
     if is_right {
         cpu.of = (((a >> top) ^ (a >> (top - 1u64))) & 1u64) != 0u64
@@ -572,7 +608,9 @@ priv fn exec_double_shift(
 ) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
     let bits = op_bits(insn, 0)
     let vm = width_mask(bits)
-    let dst = read_op(cpu, insn, 0, bits, next_ip, ctx)? & vm
+    let is_mem = insn.op(0).kind == .Mem
+    let addr = if is_mem { op_addr(cpu, insn, 0, next_ip, ctx) } else { 0u64 }
+    let dst = (if is_mem { read_mem(addr, bits, ctx.tso)? } else { read_op(cpu, insn, 0, bits, next_ip, ctx)? }) & vm
     let src = read_op(cpu, insn, 1, bits, next_ip, ctx)? & vm
     let cnt_mask = if bits >= 64u32 { 63u32 } else { 31u32 }
     let cnt = read_op(cpu, insn, 2, 8u32, next_ip, ctx)?.to_u32() & cnt_mask
@@ -608,8 +646,12 @@ priv fn exec_double_shift(
         }
     }
     let of = ((dst ^ res) & width_sign_bit(bits)) != 0u64
+    if is_mem {
+        write_mem(addr, bits, res, ctx.tso)?
+    } else {
+        write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
+    }
     set_flags_szp(mut cpu, res, bits, cf, of)
-    write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
 }
 
 @overflow(wrap)
@@ -683,7 +725,9 @@ priv fn exec_bit_test(
 
 /// Dispatch core integer, atomic, flag, and miscellaneous instructions.
 /// Returns `.Some(stop)` if handled (including `.DivideError` with `cpu.rip` kept at `cur_ip`),
-/// or `.None` if `insn` should be tried by another group or reported `.Unimplemented`.
+/// fails `MemError.Fault` on `#GP(0)` stops (e.g. misaligned `CMPXCHG16B` or invalid `XGETBV`;
+/// prefer `step_detail` to observe `StepStop.GeneralProtection`), or returns `.None` if `insn`
+/// should be tried by another group or reported `.Unimplemented`.
 pub fn exec_int(
     mut cpu: x86_cpu.Cpu,
     insn: x86_ir.DecodedInsn,
@@ -694,7 +738,7 @@ pub fn exec_int(
     let .Some(stop) = exec_int_detail(mut cpu, insn, cur_ip, next_ip, ctx)? else {
         return .None
     }
-    stop.to_interp_stop()
+    .Some(step_stop_to_legacy(stop)?)
 }
 
 /// Internal integer dispatcher returning `StepStop` so `DIV`/`IDIV` distinguish
@@ -846,9 +890,13 @@ priv fn exec_int_detail(
         .Add => {
             let bits = op_bits(insn, 0)
             let b = read_op(cpu, insn, 1, bits, next_ip, ctx)?
-            if insn.is_lock() && insn.op(0).kind == .Mem {
+            if insn.op(0).kind == .Mem {
                 let addr = op_addr(cpu, insn, 0, next_ip, ctx)
-                let a = atomic_rmw(addr, bits, .Add, b)?
+                let a = if insn.is_lock() {
+                    atomic_rmw(addr, bits, .Add, b)?
+                } else {
+                    rmw_mem_plain(addr, bits, ctx.tso) { old => wrap_add3(old, b, 0u64) }?
+                }
                 let _ = cpu.update_flags_add(a, b, bits)
             } else {
                 let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
@@ -861,9 +909,14 @@ priv fn exec_int_detail(
             let b = read_op(cpu, insn, 1, bits, next_ip, ctx)?
             let cin = cpu.cf
             let cin_u = if cin { 1u64 } else { 0u64 }
-            if insn.is_lock() && insn.op(0).kind == .Mem {
+            if insn.op(0).kind == .Mem {
                 let addr = op_addr(cpu, insn, 0, next_ip, ctx)
-                let (a, _) = atomic_cas_loop(addr, bits) { old => wrap_add3(old, b, cin_u) }?
+                let a = if insn.is_lock() {
+                    let (old, _) = atomic_cas_loop(addr, bits) { old => wrap_add3(old, b, cin_u) }?
+                    old
+                } else {
+                    rmw_mem_plain(addr, bits, ctx.tso) { old => wrap_add3(old, b, cin_u) }?
+                }
                 let _ = update_flags_adc(mut cpu, a, b, cin, bits)
             } else {
                 let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
@@ -874,9 +927,13 @@ priv fn exec_int_detail(
         .Sub => {
             let bits = op_bits(insn, 0)
             let b = read_op(cpu, insn, 1, bits, next_ip, ctx)?
-            if insn.is_lock() && insn.op(0).kind == .Mem {
+            if insn.op(0).kind == .Mem {
                 let addr = op_addr(cpu, insn, 0, next_ip, ctx)
-                let a = atomic_rmw(addr, bits, .Sub, b)?
+                let a = if insn.is_lock() {
+                    atomic_rmw(addr, bits, .Sub, b)?
+                } else {
+                    rmw_mem_plain(addr, bits, ctx.tso) { old => wrap_sub3(old, b, 0u64) }?
+                }
                 let _ = cpu.update_flags_sub(a, b, bits)
             } else {
                 let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
@@ -889,9 +946,14 @@ priv fn exec_int_detail(
             let b = read_op(cpu, insn, 1, bits, next_ip, ctx)?
             let bin = cpu.cf
             let bin_u = if bin { 1u64 } else { 0u64 }
-            if insn.is_lock() && insn.op(0).kind == .Mem {
+            if insn.op(0).kind == .Mem {
                 let addr = op_addr(cpu, insn, 0, next_ip, ctx)
-                let (a, _) = atomic_cas_loop(addr, bits) { old => wrap_sub3(old, b, bin_u) }?
+                let a = if insn.is_lock() {
+                    let (old, _) = atomic_cas_loop(addr, bits) { old => wrap_sub3(old, b, bin_u) }?
+                    old
+                } else {
+                    rmw_mem_plain(addr, bits, ctx.tso) { old => wrap_sub3(old, b, bin_u) }?
+                }
                 let _ = update_flags_sbb(mut cpu, a, b, bin, bits)
             } else {
                 let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
@@ -902,9 +964,13 @@ priv fn exec_int_detail(
         .And => {
             let bits = op_bits(insn, 0)
             let b = read_op(cpu, insn, 1, bits, next_ip, ctx)?
-            if insn.is_lock() && insn.op(0).kind == .Mem {
+            if insn.op(0).kind == .Mem {
                 let addr = op_addr(cpu, insn, 0, next_ip, ctx)
-                let a = atomic_rmw(addr, bits, .And, b)?
+                let a = if insn.is_lock() {
+                    atomic_rmw(addr, bits, .And, b)?
+                } else {
+                    rmw_mem_plain(addr, bits, ctx.tso) { old => old & b }?
+                }
                 cpu.update_flags_logic(a & b, bits)
             } else {
                 let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
@@ -916,9 +982,13 @@ priv fn exec_int_detail(
         .Or => {
             let bits = op_bits(insn, 0)
             let b = read_op(cpu, insn, 1, bits, next_ip, ctx)?
-            if insn.is_lock() && insn.op(0).kind == .Mem {
+            if insn.op(0).kind == .Mem {
                 let addr = op_addr(cpu, insn, 0, next_ip, ctx)
-                let a = atomic_rmw(addr, bits, .Or, b)?
+                let a = if insn.is_lock() {
+                    atomic_rmw(addr, bits, .Or, b)?
+                } else {
+                    rmw_mem_plain(addr, bits, ctx.tso) { old => old | b }?
+                }
                 cpu.update_flags_logic(a | b, bits)
             } else {
                 let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
@@ -930,9 +1000,13 @@ priv fn exec_int_detail(
         .Xor => {
             let bits = op_bits(insn, 0)
             let b = read_op(cpu, insn, 1, bits, next_ip, ctx)?
-            if insn.is_lock() && insn.op(0).kind == .Mem {
+            if insn.op(0).kind == .Mem {
                 let addr = op_addr(cpu, insn, 0, next_ip, ctx)
-                let a = atomic_rmw(addr, bits, .Xor, b)?
+                let a = if insn.is_lock() {
+                    atomic_rmw(addr, bits, .Xor, b)?
+                } else {
+                    rmw_mem_plain(addr, bits, ctx.tso) { old => old ^ b }?
+                }
                 cpu.update_flags_logic(a ^ b, bits)
             } else {
                 let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
@@ -956,9 +1030,13 @@ priv fn exec_int_detail(
         .Inc => {
             let bits = op_bits(insn, 0)
             let saved_cf = cpu.cf
-            if insn.is_lock() && insn.op(0).kind == .Mem {
+            if insn.op(0).kind == .Mem {
                 let addr = op_addr(cpu, insn, 0, next_ip, ctx)
-                let a = atomic_rmw(addr, bits, .Add, 1u64)?
+                let a = if insn.is_lock() {
+                    atomic_rmw(addr, bits, .Add, 1u64)?
+                } else {
+                    rmw_mem_plain(addr, bits, ctx.tso) { old => wrap_add3(old, 1u64, 0u64) }?
+                }
                 let _ = cpu.update_flags_add(a, 1u64, bits)
             } else {
                 let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
@@ -970,9 +1048,13 @@ priv fn exec_int_detail(
         .Dec => {
             let bits = op_bits(insn, 0)
             let saved_cf = cpu.cf
-            if insn.is_lock() && insn.op(0).kind == .Mem {
+            if insn.op(0).kind == .Mem {
                 let addr = op_addr(cpu, insn, 0, next_ip, ctx)
-                let a = atomic_rmw(addr, bits, .Sub, 1u64)?
+                let a = if insn.is_lock() {
+                    atomic_rmw(addr, bits, .Sub, 1u64)?
+                } else {
+                    rmw_mem_plain(addr, bits, ctx.tso) { old => wrap_sub3(old, 1u64, 0u64) }?
+                }
                 let _ = cpu.update_flags_sub(a, 1u64, bits)
             } else {
                 let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
@@ -983,9 +1065,14 @@ priv fn exec_int_detail(
         }
         .Neg => {
             let bits = op_bits(insn, 0)
-            if insn.is_lock() && insn.op(0).kind == .Mem {
+            if insn.op(0).kind == .Mem {
                 let addr = op_addr(cpu, insn, 0, next_ip, ctx)
-                let (a, _) = atomic_cas_loop(addr, bits) { old => wrap_neg(old) }?
+                let a = if insn.is_lock() {
+                    let (old, _) = atomic_cas_loop(addr, bits) { old => wrap_neg(old) }?
+                    old
+                } else {
+                    rmw_mem_plain(addr, bits, ctx.tso) { old => wrap_neg(old) }?
+                }
                 let _ = cpu.update_flags_sub(0u64, a, bits)
             } else {
                 let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
@@ -995,9 +1082,13 @@ priv fn exec_int_detail(
         }
         .Not => {
             let bits = op_bits(insn, 0)
-            if insn.is_lock() && insn.op(0).kind == .Mem {
+            if insn.op(0).kind == .Mem {
                 let addr = op_addr(cpu, insn, 0, next_ip, ctx)
-                let _ = atomic_cas_loop(addr, bits) { old => std.u64.MAX ^ old }?
+                if insn.is_lock() {
+                    let _ = atomic_cas_loop(addr, bits) { old => std.u64.MAX ^ old }?
+                } else {
+                    let _ = rmw_mem_plain(addr, bits, ctx.tso) { old => std.u64.MAX ^ old }?
+                }
             } else {
                 let a = read_op(cpu, insn, 0, bits, next_ip, ctx)?
                 write_op(mut cpu, insn, 0, bits, std.u64.MAX ^ a, next_ip, ctx)?
@@ -1066,6 +1157,11 @@ priv fn exec_int_detail(
                 return .None
             }
             let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+            // Intel SDM: `CMPXCHG16B` requires 16-byte alignment (`#GP(0)` before touching memory).
+            if (addr & 15u64) != 0u64 {
+                cpu.rip = cur_ip
+                return .Some(.GeneralProtection { rip: cur_ip })
+            }
             let expected = port_guest_mem.U128.new(cpu.gpr[x86_cpu.GPR_RAX], cpu.gpr[x86_cpu.GPR_RDX])
             let desired = port_guest_mem.U128.new(cpu.gpr[x86_cpu.GPR_RBX], cpu.gpr[x86_cpu.GPR_RCX])
             let res = port_guest_mem.atomic_cas_u128(addr, expected, desired)?
@@ -1236,9 +1332,11 @@ priv fn exec_int_detail(
             let cmov_cc = cmov_cond(mn)
             if !cmov_cc.is_none() {
                 let bits = op_bits(insn, 0)
+                // Intel SDM: memory source operands are always loaded before testing `cc`,
+                // so `#PF` faults fire even when the move is untaken.
+                let src_val = read_op(cpu, insn, 1, bits, next_ip, ctx)?
                 if cpu.eval_cond(cmov_cc) {
-                    let v = read_op(cpu, insn, 1, bits, next_ip, ctx)?
-                    write_op(mut cpu, insn, 0, bits, v, next_ip, ctx)?
+                    write_op(mut cpu, insn, 0, bits, src_val, next_ip, ctx)?
                 } else if bits == 32u32 && insn.op(0).kind == .Reg {
                     // Hardware zeroes the upper 32 bits of a 32-bit GPR dest even when untaken.
                     let cur = read_op(cpu, insn, 0, 32u32, next_ip, ctx)?

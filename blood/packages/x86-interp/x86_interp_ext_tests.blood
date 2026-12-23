@@ -196,7 +196,8 @@ test "sse 16 byte aligned gp fault check versus unaligned movups" {
 
             for mn in [
                 x86_ir.Mnemonic.Movaps, .Movapd, .Movdqa, .Movntdqa,
-                .Addps, .Mulpd, .Pshufb, .Blendvps, .Pcmpeqb, .Andnps, .Pand,
+                .Addps, .Mulpd, .Pshufb, .Blendvps, .Pcmpeqb, .Andnps, .Andnpd,
+                .Pand, .Por, .Pandn, .Xorps, .Xorpd, .Pxor, .Andps, .Andpd, .Orps, .Orpd,
             ] {
                 let ins = mk2(mn, op_r(.XMM0), op_mbd(.RDI, off, 16u8))
                 let st = step_detail(mut cpu, ins, ctx)?
@@ -232,6 +233,24 @@ test "sse 16 byte aligned gp fault check versus unaligned movups" {
         assert step_detail(mut cpu, mk2(.Movdqa, op_r(.XMM4), op_segd(.FS, 0i64, 16u8)), fs_ctx)? == .Step
         assert cpu.xmm_get(4u8) == (0xDEAD_1111u64, 0xBEEF_2222u64)
         assert step_detail(mut cpu, mk2(.Movdqa, op_r(.XMM4), op_segd(.FS, 4i64, 16u8)), fs_ctx)?
+            == .GeneralProtection { rip: TEST_BASE_IP }
+
+        // Aligned legacy bitwise memory ops succeed, and unmapped misaligned 0x8 faults before load.
+        port_guest_mem.wr_u64(base + 0x40u64, 0x0F0F_0F0F_0F0F_0F0Fu64)?
+        port_guest_mem.wr_u64(base + 0x48u64, 0xF0F0_F0F0_F0F0_F0F0u64)?
+        cpu.write_gpr(.RDI, base + 0x40u64)
+        cpu.xmm_set(5u8, 0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64)
+        assert step_detail(mut cpu, mk2(.Xorps, op_r(.XMM5), op_mb(.RDI, 16u8)), ctx)? == .Step
+        assert cpu.xmm_get(5u8) == (0xF0F0_F0F0_F0F0_F0F0u64, 0x0F0F_0F0F_0F0F_0F0Fu64)
+        assert step_detail(mut cpu, mk2(.Pxor, op_r(.XMM5), op_mb(.RDI, 16u8)), ctx)? == .Step
+        assert cpu.xmm_get(5u8) == (0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64)
+        assert step_detail(mut cpu, mk2(.Andpd, op_r(.XMM5), op_mb(.RDI, 16u8)), ctx)? == .Step
+        assert cpu.xmm_get(5u8) == (0x0F0F_0F0F_0F0F_0F0Fu64, 0xF0F0_F0F0_F0F0_F0F0u64)
+        cpu.xmm_set(5u8, 0u64, 0u64)
+        assert step_detail(mut cpu, mk2(.Orpd, op_r(.XMM5), op_mb(.RDI, 16u8)), ctx)? == .Step
+        assert cpu.xmm_get(5u8) == (0x0F0F_0F0F_0F0F_0F0Fu64, 0xF0F0_F0F0_F0F0_F0F0u64)
+        cpu.write_gpr(.RDI, 0x8u64)
+        assert step_detail(mut cpu, mk2(.Andps, op_r(.XMM5), op_mb(.RDI, 16u8)), ctx)?
             == .GeneralProtection { rip: TEST_BASE_IP }
 
         // Null address on delegated SSE op returns `MemError.NullAddress`.
@@ -502,8 +521,191 @@ test "avx avx2 fma3 f16c bmi sse42 aes pclmul wiring and fault mapping" {
         assert (try step_detail(mut cpu, with_flag(mk2(.Vmovdqu, op_r(.YMM0), op_mb(.RDI, 32u8)), x86_ir.InsnFlags.VEX), ctx))
             == .Err(.NullAddress)
 
-        // EVEX-flagged AVX mnemonic still reports `Unimplemented` honestly.
+        // EVEX-flagged AVX mnemonic still reports `Unimplemented` honestly when avx512_state == 0.
         let evex_vadd = with_flag(mk3(.Vaddps, op_r(.YMM0), op_r(.YMM1), op_r(.YMM2)), x86_ir.InsnFlags.EVEX)
         assert step_detail(mut cpu, evex_vadd, ctx)? == .Unimplemented { rip: TEST_BASE_IP, mnemonic: .Vaddps }
+    }
+}
+
+priv fn mxcsr_with_rc(rc: u8) -> u32 {
+    x86_cpu.MXCSR_DEFAULT | (rc.to_u32() << x86_cpu.MXCSR_RC_SHIFT)
+}
+
+test "cvtsi2ss cvtsi2sd and cvtsd2ss honor all four mxcsr rounding modes and ftz daz" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cpu = x86_cpu.Cpu.new()
+        let ctx = InterpCtx.default()
+        let rcs: [u8; 4] = [
+            x86_cpu.MXCSR_RC_RN,
+            x86_cpu.MXCSR_RC_RM,
+            x86_cpu.MXCSR_RC_RP,
+            x86_cpu.MXCSR_RC_RZ,
+        ]
+
+        // `cvtsi2ss xmm0, eax`: exact ties 2^24 + 1, 2^24 + 3, -(2^24 + 1), preserving upper lanes.
+        let i32_cases: [(i32, [u32; 4]); 3] = [
+            (16777217i32, [0x4B80_0000u32, 0x4B80_0000u32, 0x4B80_0001u32, 0x4B80_0000u32]),
+            (16777219i32, [0x4B80_0002u32, 0x4B80_0001u32, 0x4B80_0002u32, 0x4B80_0001u32]),
+            (-16777217i32, [0xCB80_0000u32, 0xCB80_0001u32, 0xCB80_0000u32, 0xCB80_0000u32]),
+        ]
+        for (iv, want) in i32_cases {
+            for ri in 0u64..4u64 {
+                cpu.set_mxcsr(mxcsr_with_rc(rcs[ri]))
+                cpu.xmm_set(0u8, 0x1122_3344_0000_0000u64, 0x5566_7788_99AA_BBCCu64)
+                cpu.write_gpr(.EAX, iv.cast_unsigned().to_u64())
+                assert step(mut cpu, mk2(.Cvtsi2ss, op_r(.XMM0), op_r(.EAX)), ctx)? == .Step
+                let (lo, hi) = cpu.xmm_get(0u8)
+                assert lo == (0x1122_3344_0000_0000u64 | want[ri].to_u64())
+                assert hi == 0x5566_7788_99AA_BBCCu64
+            }
+        }
+
+        // `cvtsi2ss xmm0, rax`: single rounding (catches double rounding via f64) + i64 MIN/MAX.
+        let dr = (1i64 << 60) + (1i64 << 37) + (1i64 << 36) - 1i64
+        let i64_ss_cases: [(i64, [u32; 4]); 4] = [
+            (dr, [0x5D80_0001u32, 0x5D80_0001u32, 0x5D80_0002u32, 0x5D80_0001u32]),
+            (0i64 - dr, [0xDD80_0001u32, 0xDD80_0002u32, 0xDD80_0001u32, 0xDD80_0001u32]),
+            (std.i64.MAX, [0x5F00_0000u32, 0x5EFF_FFFFu32, 0x5F00_0000u32, 0x5EFF_FFFFu32]),
+            (std.i64.MIN, [0xDF00_0000u32, 0xDF00_0000u32, 0xDF00_0000u32, 0xDF00_0000u32]),
+        ]
+        for (iv, want) in i64_ss_cases {
+            for ri in 0u64..4u64 {
+                cpu.set_mxcsr(mxcsr_with_rc(rcs[ri]))
+                cpu.xmm_set(0u8, 0xAAAA_BBBB_0000_0000u64, 0xCCCC_DDDDu64)
+                cpu.write_gpr(.RAX, iv.cast_unsigned())
+                assert step(mut cpu, mk2(.Cvtsi2ss, op_r(.XMM0), op_r(.RAX)), ctx)? == .Step
+                let (lo, hi) = cpu.xmm_get(0u8)
+                assert lo == (0xAAAA_BBBB_0000_0000u64 | want[ri].to_u64()) && hi == 0xCCCC_DDDDu64
+            }
+        }
+
+        // `cvtsi2sd xmm0, rax`: ties 2^53 + 1, 2^53 + 3, -(2^53 + 1), ±i64::MAX, preserving hi qword.
+        let p53 = 1i64 << 53
+        let i64_sd_cases: [(i64, [u64; 4]); 5] = [
+            (p53 + 1i64, [0x4340_0000_0000_0000u64, 0x4340_0000_0000_0000u64, 0x4340_0000_0000_0001u64, 0x4340_0000_0000_0000u64]),
+            (p53 + 3i64, [0x4340_0000_0000_0002u64, 0x4340_0000_0000_0001u64, 0x4340_0000_0000_0002u64, 0x4340_0000_0000_0001u64]),
+            (0i64 - (p53 + 1i64), [0xC340_0000_0000_0000u64, 0xC340_0000_0000_0001u64, 0xC340_0000_0000_0000u64, 0xC340_0000_0000_0000u64]),
+            (std.i64.MAX, [0x43E0_0000_0000_0000u64, 0x43DF_FFFF_FFFF_FFFFu64, 0x43E0_0000_0000_0000u64, 0x43DF_FFFF_FFFF_FFFFu64]),
+            (0i64 - std.i64.MAX, [0xC3E0_0000_0000_0000u64, 0xC3E0_0000_0000_0000u64, 0xC3DF_FFFF_FFFF_FFFFu64, 0xC3DF_FFFF_FFFF_FFFFu64]),
+        ]
+        for (iv, want) in i64_sd_cases {
+            for ri in 0u64..4u64 {
+                cpu.set_mxcsr(mxcsr_with_rc(rcs[ri]))
+                cpu.xmm_set(0u8, 0u64, 0xFEED_FACE_CAFE_BABEu64)
+                cpu.write_gpr(.RAX, iv.cast_unsigned())
+                assert step(mut cpu, mk2(.Cvtsi2sd, op_r(.XMM0), op_r(.RAX)), ctx)? == .Step
+                assert cpu.xmm_get(0u8) == (want[ri], 0xFEED_FACE_CAFE_BABEu64)
+            }
+        }
+
+        // `cvtsd2ss xmm0, xmm1`: midpoint tie, above midpoint, negative tie, overflow, and subnormal boundary.
+        let sd_cases: [(u64, [u32; 4]); 6] = [
+            (0x3FF0_0000_1000_0000u64, [0x3F80_0000u32, 0x3F80_0000u32, 0x3F80_0001u32, 0x3F80_0000u32]),
+            (0x3FF0_0000_1000_0001u64, [0x3F80_0001u32, 0x3F80_0000u32, 0x3F80_0001u32, 0x3F80_0000u32]),
+            (0xBFF0_0000_1000_0000u64, [0xBF80_0000u32, 0xBF80_0001u32, 0xBF80_0000u32, 0xBF80_0000u32]),
+            (0x7000_0000_0000_0000u64, [0x7F80_0000u32, 0x7F7F_FFFFu32, 0x7F80_0000u32, 0x7F7F_FFFFu32]),
+            (0xF000_0000_0000_0000u64, [0xFF80_0000u32, 0xFF80_0000u32, 0xFF7F_FFFFu32, 0xFF7F_FFFFu32]),
+            (0x380F_FFFF_FFFF_FFFFu64, [0x0080_0000u32, 0x007F_FFFFu32, 0x0080_0000u32, 0x007F_FFFFu32]),
+        ]
+        for (in_bits, want) in sd_cases {
+            for ri in 0u64..4u64 {
+                cpu.set_mxcsr(mxcsr_with_rc(rcs[ri]))
+                cpu.xmm_set(0u8, 0x7777_8888_0000_0000u64, 0x9999_AAAAu64)
+                cpu.xmm_set(1u8, in_bits, 0u64)
+                assert step(mut cpu, mk2(.Cvtsd2ss, op_r(.XMM0), op_r(.XMM1)), ctx)? == .Step
+                let (lo, hi) = cpu.xmm_get(0u8)
+                assert lo == (0x7777_8888_0000_0000u64 | want[ri].to_u64()) && hi == 0x9999_AAAAu64
+            }
+        }
+
+        // Tinyness-before-rounding FTZ (`2^-126 - 2^-179` flushes to signed 0 even under RN/RP).
+        cpu.set_mxcsr(mxcsr_with_rc(x86_cpu.MXCSR_RC_RP) | x86_cpu.MXCSR_FTZ_BIT)
+        cpu.xmm_set(0u8, 0u64, 0u64)
+        cpu.xmm_set(1u8, 0x380F_FFFF_FFFF_FFFFu64, 0u64)
+        assert step(mut cpu, mk2(.Cvtsd2ss, op_r(.XMM0), op_r(.XMM1)), ctx)? == .Step
+        assert cpu.xmm_get(0u8).0 == 0u64
+        cpu.xmm_set(1u8, 0xB80F_FFFF_FFFF_FFFFu64, 0u64)
+        assert step(mut cpu, mk2(.Cvtsd2ss, op_r(.XMM0), op_r(.XMM1)), ctx)? == .Step
+        assert cpu.xmm_get(0u8).0 == 0x8000_0000u64
+
+        // Smallest f64 subnormal under RP with DAZ=0 vs DAZ=1.
+        cpu.xmm_set(1u8, 1u64, 0u64)
+        cpu.set_mxcsr(mxcsr_with_rc(x86_cpu.MXCSR_RC_RP))
+        assert step(mut cpu, mk2(.Cvtsd2ss, op_r(.XMM0), op_r(.XMM1)), ctx)? == .Step
+        assert cpu.xmm_get(0u8).0 == 1u64
+        cpu.set_mxcsr(mxcsr_with_rc(x86_cpu.MXCSR_RC_RP) | x86_cpu.MXCSR_DAZ_BIT)
+        assert step(mut cpu, mk2(.Cvtsd2ss, op_r(.XMM0), op_r(.XMM1)), ctx)? == .Step
+        assert cpu.xmm_get(0u8).0 == 0u64
+
+        // sNaN is quieted under non-RN rounding mode while preserving top payload bits.
+        cpu.set_mxcsr(mxcsr_with_rc(x86_cpu.MXCSR_RC_RM))
+        cpu.xmm_set(1u8, 0x7FF0_0000_2000_0000u64, 0u64)
+        assert step(mut cpu, mk2(.Cvtsd2ss, op_r(.XMM0), op_r(.XMM1)), ctx)? == .Step
+        assert cpu.xmm_get(0u8).0 == 0x7FC0_0001u64
+    }
+}
+
+test "step_detail_with_x87 dispatches avx512 and ext state stays lazy and in place" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_scratch()?
+        defer { let _ = try free_scratch(base, len) }
+        let ctx = InterpCtx.default()
+        let kmov_in = with_flag(mk2(.Kmovw, op_r(.K1), op_r(.EAX)), x86_ir.InsnFlags.VEX)
+        let kmov_out = with_flag(mk2(.Kmovw, op_r(.EBX), op_r(.K1)), x86_ir.InsnFlags.VEX)
+        let add_rr = mk2(.Add, op_r(.RAX), op_i8(1u8))
+
+        // `step_detail_with_x87` dispatches AVX-512/opmask via `cpu.jx.avx512_state` and ignores `cpu.jx.x87_state`.
+        let avx_buf = base + 0x100u64
+        x86_avx512.write_avx512_raw(avx_buf, x86_avx512.Avx512State.new())?
+        let cpu = x86_cpu.Cpu.new()
+        let x87 = x86_cpu.X87State.new()
+        cpu.jx.x87_state = std.u64.MAX
+        cpu.jx.avx512_state = 0u64
+        assert step_detail_with_x87(mut cpu, mut x87, kmov_in, ctx) { _ => false }?
+            == .Unimplemented { rip: TEST_BASE_IP, mnemonic: .Kmovw }
+
+        cpu.jx.avx512_state = avx_buf
+        cpu.write_gpr(.RAX, 0xA55Au64)
+        assert step_detail_with_x87(mut cpu, mut x87, kmov_in, ctx) { _ => false }? == .Step
+        assert step_detail_with_x87(mut cpu, mut x87, kmov_out, ctx) { _ => false }? == .Step
+        assert cpu.read_gpr(.RBX) == 0xA55Au64
+        assert x86_avx512.read_avx512_raw(avx_buf)?.k[1] == 0xA55Au64
+
+        // `step_detail_with` never touches `x87_state` on non-x87 or `avx512_state` on non-AVX-512.
+        cpu.jx.x87_state = std.u64.MAX
+        cpu.jx.avx512_state = std.u64.MAX
+        assert step_detail_with(mut cpu, add_rr, ctx) { _ => false }? == .Step
+        assert cpu.read_gpr(.RAX) == 0xA55Bu64
+        let x87_buf = base + 0x800u64
+        write_x87_raw(x87_buf, x86_cpu.X87State.new())?
+        cpu.jx.x87_state = x87_buf
+        assert step_detail_with(mut cpu, mk0(.Fld1), ctx) { _ => false }? == .Step
+        assert (try step_detail_with(mut cpu, kmov_in, ctx) { _ => false }) == .Err(.Fault)
+
+        cpu.jx.x87_state = std.u64.MAX
+        cpu.jx.avx512_state = avx_buf
+        assert step_detail_with(mut cpu, kmov_in, ctx) { _ => false }? == .Step
+        assert (try step_detail_with(mut cpu, mk0(.Fld1), ctx) { _ => false }) == .Err(.Fault)
+
+        // `step_detail_with_ext` operates strictly in-place on `mut x87` and `mut avx512` (never reads raw pointers).
+        let cpu2 = x86_cpu.Cpu.new()
+        let x87_2 = x86_cpu.X87State.new()
+        let avx_2 = x86_avx512.Avx512State.new()
+        cpu2.jx.x87_state = std.u64.MAX
+        cpu2.jx.avx512_state = std.u64.MAX
+        cpu2.write_gpr(.RAX, 0x3C3Cu64)
+        assert step_detail_with_ext(mut cpu2, mut x87_2, mut avx_2, add_rr, ctx) { _ => false }? == .Step
+        assert step_detail_with_ext(mut cpu2, mut x87_2, mut avx_2, kmov_in, ctx) { _ => false }? == .Step
+        assert avx_2.k[1] == 0x3C3Du64
+        assert step_detail_with_ext(mut cpu2, mut x87_2, mut avx_2, mk0(.Fld1), ctx) { _ => false }? == .Step
+        assert x87_2.valid_mask != 0u8
+        assert step_detail_with_ext(mut cpu2, mut x87_2, mut avx_2, kmov_out, ctx) { _ => false }? == .Step
+        assert cpu2.read_gpr(.RBX) == 0x3C3Du64
+        // `vzeroupper` with dirty `zmm_hi` clears `avx_2` in place without touching `cpu2.jx.avx512_state`.
+        let z0 = x86_avx512.Zmm { w: [1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64] }
+        x86_avx512.write_zmm_vl(mut cpu2, mut avx_2, 0u8, 64u64, z0)
+        assert cpu2.jx.zmm_hi_dirty == 1u16
+        assert step_detail_with_ext(mut cpu2, mut x87_2, mut avx_2, with_flag(mk0(.Vzeroupper), x86_ir.InsnFlags.VEX), ctx) { _ => false }? == .Step
+        assert cpu2.jx.zmm_hi_dirty == 0u16 && avx_2.zmm_hi[0][0] == 0u64
     }
 }

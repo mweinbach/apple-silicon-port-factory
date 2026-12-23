@@ -583,6 +583,40 @@ test "shifts and rotates count zero masking flags and double shifts" {
         assert step(mut cpu, mk2(.Rcl, op_r(.AL), op_i8(18u8)), ctx)? == .Step
         assert cpu.read_gpr(.AL) == 0x5Au64 && !cpu.cf
 
+        // RCL/RCR mod-0 counts (8-bit: 9/18/27, 16-bit: 17) must preserve ALL flags including OF.
+        for cnt8 in [9u8, 18u8, 27u8] {
+            for init_of in [false, true] {
+                for init_cf in [false, true] {
+                    for mn in [x86_ir.Mnemonic.Rcl, .Rcr] {
+                        cpu.write_gpr(.RAX, 0x1234_5678_9ABC_DE80u64)
+                        cpu.of = init_of
+                        cpu.cf = init_cf
+                        cpu.zf = !init_of
+                        cpu.sf = !init_cf
+                        let saved_rf = cpu.rflags()
+                        assert step(mut cpu, mk2(mn, op_r(.AL), op_i8(cnt8)), ctx)? == .Step
+                        assert cpu.read_gpr(.RAX) == 0x1234_5678_9ABC_DE80u64
+                        assert cpu.rflags() == saved_rf
+                    }
+                }
+            }
+        }
+        for init_of in [false, true] {
+            for init_cf in [false, true] {
+                for mn in [x86_ir.Mnemonic.Rcl, .Rcr] {
+                    cpu.write_gpr(.RAX, 0x1234_5678_9ABC_8001u64)
+                    cpu.of = init_of
+                    cpu.cf = init_cf
+                    cpu.zf = init_cf
+                    cpu.sf = init_of
+                    let saved_rf = cpu.rflags()
+                    assert step(mut cpu, mk2(mn, op_r(.AX), op_i8(17u8)), ctx)? == .Step
+                    assert cpu.read_gpr(.RAX) == 0x1234_5678_9ABC_8001u64
+                    assert cpu.rflags() == saved_rf
+                }
+            }
+        }
+
         // SHLD / SHRD 32-bit, 64-bit, count=0, and 16-bit count=16
         cpu.write_gpr(.EAX, 0x1234_5678u64)
         cpu.write_gpr(.EBX, 0xABCD_EF01u64)
@@ -834,6 +868,73 @@ test "cmovcc setcc jcc jrcxz loop and 32-bit untaken cmov zeroing" {
         assert cpu.read_gpr(.RCX) == 1u64 && cpu.rip == 0x8000u64
         assert step(mut cpu, mk1(.Loop, op_br(0x8000u64)), ctx)? == .Step
         assert cpu.read_gpr(.RCX) == 0u64 && cpu.rip == TEST_BASE_IP + 2u64
+
+        // LOOP / LOOPE / LOOPNE with 64-bit RCX and 0x67 32-bit ECX, preserving flags.
+        cpu.zf = true
+        cpu.cf = true
+        cpu.of = false
+        let loop_flags = cpu.rflags()
+        cpu.write_gpr(.RCX, 0x0000_0001_0000_0001u64)
+        assert step(mut cpu, mk1(.Loope, op_br(0x8100u64)), ctx)? == .Step
+        assert cpu.read_gpr(.RCX) == 0x0000_0001_0000_0000u64 && cpu.rip == 0x8100u64
+        assert step(mut cpu, mk1(.Loopne, op_br(0x8100u64)), ctx)? == .Step
+        assert cpu.read_gpr(.RCX) == 0x0000_0000_FFFF_FFFFu64 && cpu.rip == TEST_BASE_IP + 2u64
+        assert cpu.rflags() == loop_flags
+
+        cpu.zf = false
+        cpu.write_gpr(.RCX, 2u64)
+        assert step(mut cpu, mk1(.Loope, op_br(0x8200u64)), ctx)? == .Step
+        assert cpu.read_gpr(.RCX) == 1u64 && cpu.rip == TEST_BASE_IP + 2u64
+        cpu.write_gpr(.RCX, 2u64)
+        assert step(mut cpu, mk1(.Loopne, op_br(0x8200u64)), ctx)? == .Step
+        assert cpu.read_gpr(.RCX) == 1u64 && cpu.rip == 0x8200u64
+        // `0x67` address-size override uses ECX (zero-extending RCX on write).
+        let lp32 = mk1(.Loop, op_br(0x8300u64))
+        lp32.addr_size_bits = 32u8
+        cpu.write_gpr(.RCX, 0xDEAD_BEEF_0000_0001u64)
+        assert step(mut cpu, lp32, ctx)? == .Step
+        assert cpu.read_gpr(.RCX) == 0u64 && cpu.rip == TEST_BASE_IP + 2u64
+        let lne32 = mk1(.Loopne, op_br(0x8300u64))
+        lne32.addr_size_bits = 32u8
+        cpu.write_gpr(.RCX, 0xDEAD_BEEF_0000_0000u64)
+        assert step(mut cpu, lne32, ctx)? == .Step
+        assert cpu.read_gpr(.RCX) == 0x0000_0000_FFFF_FFFFu64 && cpu.rip == 0x8300u64
+        let le32 = mk1(.Loope, op_br(0x8300u64))
+        le32.addr_size_bits = 32u8
+        cpu.zf = true
+        cpu.write_gpr(.RCX, 0x0000_0005_0000_0002u64)
+        assert step(mut cpu, le32, ctx)? == .Step
+        assert cpu.read_gpr(.RCX) == 1u64 && cpu.rip == 0x8300u64
+
+        // Untaken CMOVcc r, [mem] must still read memory (faulting on null before altering dest/rip).
+        let (base, len) = alloc_scratch()?
+        defer { let _ = try free_scratch(base, len) }
+        port_guest_mem.wr_u64(base + 0x10u64, 0x1122_3344_5566_7788u64)?
+        cpu.zf = false
+        cpu.write_gpr(.RDI, 0u64)
+        cpu.write_gpr(.RAX, 0xAAAA_BBBB_0000_0007u64)
+        let bad_cmov32 = mk_insn(0x6000u64, 3u8, .Cmove, 2u8, op_r(.EAX), op_mb(.RDI, 4u8), x86_ir.Operand.none())
+        assert (try step(mut cpu, bad_cmov32, ctx)) == .Err(.NullAddress)
+        assert cpu.rip == 0x6000u64 && cpu.read_gpr(.RAX) == 0xAAAA_BBBB_0000_0007u64
+
+        cpu.write_gpr(.RAX, 0xAAAA_BBBB_0000_0007u64)
+        let bad_cmov64 = mk_insn(0x6010u64, 4u8, .Cmove, 2u8, op_r(.RAX), op_mb(.RDI, 8u8), x86_ir.Operand.none())
+        assert (try step(mut cpu, bad_cmov64, ctx)) == .Err(.NullAddress)
+        assert cpu.rip == 0x6010u64 && cpu.read_gpr(.RAX) == 0xAAAA_BBBB_0000_0007u64
+
+        // Valid memory: untaken 32-bit zeroes upper bits without loading src; untaken 64/16 preserves; taken loads.
+        cpu.write_gpr(.RDI, base + 0x10u64)
+        cpu.write_gpr(.RAX, 0xAAAA_BBBB_0000_0007u64)
+        assert step(mut cpu, mk2(.Cmove, op_r(.EAX), op_mb(.RDI, 4u8)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 7u64
+        cpu.write_gpr(.RAX, 0xAAAA_BBBB_CCCC_DDDDu64)
+        assert step(mut cpu, mk2(.Cmove, op_r(.RAX), op_mb(.RDI, 8u8)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0xAAAA_BBBB_CCCC_DDDDu64
+        assert step(mut cpu, mk2(.Cmove, op_r(.AX), op_mb(.RDI, 2u8)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0xAAAA_BBBB_CCCC_DDDDu64
+        cpu.write_gpr(.RAX, 0xAAAA_BBBB_CCCC_DDDDu64)
+        assert step(mut cpu, mk2(.Cmovne, op_r(.EAX), op_mb(.RDI, 4u8)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0x5566_7788u64
     }
 }
 
@@ -993,5 +1094,102 @@ test "step preserves faulting rip on mem error keeps rip relative next_ip and ha
         assert port_guest_mem.rd_u64(stk - 12u64)? == 0xFFFF_FFFF_FFFF_FFFEu64
 
         free_scratch(base, len)?
+    }
+}
+
+test "non-lock memory rmw ops preserve flags on fault and update memory once" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_scratch()?
+        defer { let _ = try free_scratch(base, len) }
+        let cpu = x86_cpu.Cpu.new()
+        let gs_ctx = InterpCtx.with_segments(base, 0u64)
+
+        // Exercise non-LOCK memory RMW paths through `rmw_mem_plain` and single-eff_addr shifts/rotates.
+        let slot = base + 0x33u64
+        port_guest_mem.wr_u64(slot, 10u64)?
+        cpu.write_gpr(.RBX, 5u64)
+        cpu.cf = true
+        assert step(mut cpu, mk2(.Add, op_segd(.GS, 0x33i64, 8u8), op_r(.RBX)), gs_ctx)? == .Step
+        assert port_guest_mem.rd_u64(slot)? == 15u64 && !cpu.cf && !cpu.zf
+        cpu.cf = true
+        assert step(mut cpu, mk2(.Adc, op_segd(.GS, 0x33i64, 8u8), op_r(.RBX)), gs_ctx)? == .Step
+        assert port_guest_mem.rd_u64(slot)? == 21u64 && !cpu.cf
+        assert step(mut cpu, mk2(.Sub, op_segd(.GS, 0x33i64, 8u8), op_r(.RBX)), gs_ctx)? == .Step
+        assert port_guest_mem.rd_u64(slot)? == 16u64 && !cpu.cf
+        cpu.cf = true
+        assert step(mut cpu, mk2(.Sbb, op_segd(.GS, 0x33i64, 8u8), op_r(.RBX)), gs_ctx)? == .Step
+        assert port_guest_mem.rd_u64(slot)? == 10u64 && !cpu.cf
+        cpu.cf = true
+        assert step(mut cpu, mk1(.Inc, op_segd(.GS, 0x33i64, 8u8)), gs_ctx)? == .Step
+        assert port_guest_mem.rd_u64(slot)? == 11u64 && cpu.cf
+        assert step(mut cpu, mk1(.Dec, op_segd(.GS, 0x33i64, 8u8)), gs_ctx)? == .Step
+        assert port_guest_mem.rd_u64(slot)? == 10u64 && cpu.cf
+        assert step(mut cpu, mk1(.Neg, op_segd(.GS, 0x33i64, 8u8)), gs_ctx)? == .Step
+        assert port_guest_mem.rd_u64(slot)? == (-10i64).cast_unsigned() && cpu.cf && cpu.sf
+        assert step(mut cpu, mk1(.Not, op_segd(.GS, 0x33i64, 8u8)), gs_ctx)? == .Step
+        assert port_guest_mem.rd_u64(slot)? == 9u64 && cpu.cf && cpu.sf
+        assert step(mut cpu, mk2(.Or, op_segd(.GS, 0x33i64, 8u8), op_i8(6u8)), gs_ctx)? == .Step
+        assert port_guest_mem.rd_u64(slot)? == 15u64
+        assert step(mut cpu, mk2(.And, op_segd(.GS, 0x33i64, 8u8), op_i8(0x0Cu8)), gs_ctx)? == .Step
+        assert port_guest_mem.rd_u64(slot)? == 12u64
+        assert step(mut cpu, mk2(.Xor, op_segd(.GS, 0x33i64, 8u8), op_i8(0x0Au8)), gs_ctx)? == .Step
+        assert port_guest_mem.rd_u64(slot)? == 6u64
+        assert step(mut cpu, mk2(.Shl, op_segd(.GS, 0x33i64, 8u8), op_i8(2u8)), gs_ctx)? == .Step
+        assert port_guest_mem.rd_u64(slot)? == 24u64
+        assert step(mut cpu, mk2(.Shr, op_segd(.GS, 0x33i64, 8u8), op_i8(1u8)), gs_ctx)? == .Step
+        assert port_guest_mem.rd_u64(slot)? == 12u64
+        assert step(mut cpu, mk2(.Sar, op_segd(.GS, 0x33i64, 8u8), op_i8(1u8)), gs_ctx)? == .Step
+        assert port_guest_mem.rd_u64(slot)? == 6u64
+        cpu.write_gpr(.RBX, 0x8000_0000_0000_0001u64)
+        assert step(mut cpu, mk3(.Shld, op_segd(.GS, 0x33i64, 8u8), op_r(.RBX), op_i8(1u8)), gs_ctx)? == .Step
+        assert port_guest_mem.rd_u64(slot)? == 13u64
+        assert step(mut cpu, mk3(.Shrd, op_segd(.GS, 0x33i64, 8u8), op_r(.RBX), op_i8(1u8)), gs_ctx)? == .Step
+        assert port_guest_mem.rd_u64(slot)? == 0x8000_0000_0000_0006u64 && cpu.cf
+
+        // Narrow-width (8-bit) wrapping memory RMW does not touch adjacent bytes, and RCL/RCR mod-0 on mem preserves flags.
+        let nslot = base + 0x50u64
+        port_guest_mem.wr_u32(nslot, 0xAA55_AAFFu32)?
+        assert step(mut cpu, mk2(.Add, op_segd(.GS, 0x50i64, 1u8), op_i8(1u8)), gs_ctx)? == .Step
+        assert port_guest_mem.rd_u32(nslot)? == 0xAA55_AA00u32 && cpu.cf && cpu.zf
+        assert step(mut cpu, mk1(.Dec, op_segd(.GS, 0x50i64, 1u8)), gs_ctx)? == .Step
+        assert port_guest_mem.rd_u32(nslot)? == 0xAA55_AAFFu32 && cpu.cf && cpu.sf
+        cpu.of = true
+        cpu.cf = false
+        let m_rf = cpu.rflags()
+        assert step(mut cpu, mk2(.Rcl, op_segd(.GS, 0x50i64, 1u8), op_i8(9u8)), gs_ctx)? == .Step
+        assert step(mut cpu, mk2(.Rcr, op_segd(.GS, 0x50i64, 2u8), op_i8(17u8)), gs_ctx)? == .Step
+        assert port_guest_mem.rd_u32(nslot)? == 0xAA55_AAFFu32 && cpu.rflags() == m_rf
+
+        // Faulting non-LOCK RMW on null address leaves flags + RIP intact.
+        assert (try rmw_mem_plain(0u64, 64u32, true) { v => v + 1u64 }) == .Err(.NullAddress)
+        let ctx = InterpCtx.default()
+        cpu.write_gpr(.RDI, 0u64)
+        cpu.write_gpr(.RBX, 0xFFFF_FFFF_FFFF_FFFFu64)
+        cpu.cf = true
+        cpu.of = true
+        cpu.zf = true
+        cpu.sf = false
+        cpu.set_pf(false)
+        let saved = cpu.rflags()
+        for mn in [x86_ir.Mnemonic.Add, .Adc, .Sub, .Sbb, .And, .Or, .Xor] {
+            let ins = mk_insn(0x7000u64, 3u8, mn, 2u8, op_mb(.RDI, 8u8), op_r(.RBX), x86_ir.Operand.none())
+            assert (try step(mut cpu, ins, ctx)) == .Err(.NullAddress)
+            assert cpu.rflags() == saved && cpu.rip == 0x7000u64
+        }
+        for mn in [x86_ir.Mnemonic.Inc, .Dec, .Neg, .Not] {
+            let ins = mk_insn(0x7010u64, 3u8, mn, 1u8, op_mb(.RDI, 8u8), x86_ir.Operand.none(), x86_ir.Operand.none())
+            assert (try step(mut cpu, ins, ctx)) == .Err(.NullAddress)
+            assert cpu.rflags() == saved && cpu.rip == 0x7010u64
+        }
+        for mn in [x86_ir.Mnemonic.Shl, .Shr, .Sar, .Rol, .Ror, .Rcl, .Rcr] {
+            let ins = mk_insn(0x7020u64, 3u8, mn, 2u8, op_mb(.RDI, 8u8), op_i8(1u8), x86_ir.Operand.none())
+            assert (try step(mut cpu, ins, ctx)) == .Err(.NullAddress)
+            assert cpu.rflags() == saved && cpu.rip == 0x7020u64
+        }
+        for mn in [x86_ir.Mnemonic.Shld, .Shrd] {
+            let ins = mk_insn(0x7030u64, 4u8, mn, 3u8, op_mb(.RDI, 8u8), op_r(.RBX), op_i8(1u8))
+            assert (try step(mut cpu, ins, ctx)) == .Err(.NullAddress)
+            assert cpu.rflags() == saved && cpu.rip == 0x7030u64
+        }
     }
 }

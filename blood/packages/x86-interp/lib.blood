@@ -1,16 +1,19 @@
 /// `x86_interp`: x86-64 interpreter covering scalar integer, atomics, strings,
 /// scalar SSE2, (via `x86_x87_sse`) architectural x87 FPU and packed 128-bit
-/// SSE/SSE2/SSE3/SSSE3/SSE4.1, and (via `x86_avx`) AVX/AVX2, FMA3, F16C, BMI1/2,
-/// SSE4.2, AES-NI, and PCLMULQDQ over `x86_ir`, `x86_cpu`, `win32_abi_core`, and
-/// `port_guest_mem`.
+/// SSE/SSE2/SSE3/SSSE3/SSE4.1, (via `x86_avx`) AVX/AVX2, FMA3, F16C, BMI1/2,
+/// SSE4.2, AES-NI, and PCLMULQDQ, and (via `x86_avx512`) AVX-512/EVEX, VEX opmask,
+/// and AMD XOP over `x86_ir`, `x86_cpu`, `win32_abi_core`, and `port_guest_mem`.
 ///
 /// All guest memory reads, writes, fences, and atomics go through `port_guest_mem`'s
 /// `align 1` `memcpy` and atomic helpers (zero `Ptr.read` / `MutPtr.write`).
-/// Deferred ISA families (AVX-512/EVEX, MMX, unsupported VEX/scalar forms) return
+/// Deferred ISA families (MMX and unsupported EVEX/VEX/scalar forms) return
 /// `Unimplemented` cleanly.
-/// x87 instructions run via `step_with_x87` / `step_detail_with_x87`, or via
-/// `cpu.jx.x87_state` when non-zero; when `cpu.jx.x87_state == 0`, `step` / `step_with`
-/// report `Unimplemented` rather than silently discarding x87 register updates.
+/// x87 instructions run via `step_with_x87` / `step_detail_with_x87` /
+/// `step_detail_with_ext`, or via `cpu.jx.x87_state` when non-zero; AVX-512/EVEX,
+/// VEX opmask, and XOP instructions run via `step_detail_with_ext`, or via
+/// `cpu.jx.avx512_state` when non-zero. When the corresponding state pointer is `0`
+/// and no explicit state is supplied, those instructions report `Unimplemented`
+/// rather than silently discarding register updates.
 namespace x86_interp
 
 /// Outcome returned by `step`, `step_with`, `run_burst`, and `run_burst_with`.
@@ -25,7 +28,8 @@ pub enum InterpStop {
     /// For a tail `jmp`/`jcc`, the caller's return address has been popped into `return_rip` and
     /// `cpu.rip == return_rip`.
     HostCall { target_va: u64, return_rip: u64 }
-    /// `syscall` executed with `RCX = next_rip`, `R11 = rflags()`, and `cpu.rip = next_rip`.
+    /// `syscall` (or Windows x64 `int 0x2e`) executed with `RCX = next_rip`,
+    /// `R11 = rflags()`, and `cpu.rip = next_rip`.
     Syscall { next_rip: u64 }
     /// `int3` (or `int 3`) trap at `rip` (`cpu.rip == rip`).
     Breakpoint { rip: u64 }
@@ -56,10 +60,26 @@ pub fn InterpStop.is_fault(stop: InterpStop) -> bool {
     stop.exception_status().is_some()
 }
 
+/// Canonical software-interrupt vector numbers recognized in `INT imm8` dispatch.
+pub const INT_VEC_BREAKPOINT: u8 = 3u8
+pub const INT_VEC_FASTFAIL: u8 = 0x29u8
+pub const INT_VEC_SYSCALL: u8 = 0x2Eu8
+
+/// Return the 8-bit vector immediate when `insn` is `INT imm8`, or `.None` otherwise.
+pub fn int_vector(insn: x86_ir.DecodedInsn) -> Option<u8> {
+    if insn.mnemonic == .Int && insn.op_count > 0u8 && insn.op(0u8).kind == .Imm {
+        .Some((insn.op(0u8).imm & 0xFFu64).to_u8())
+    } else {
+        .None
+    }
+}
+
 /// Like `InterpStop.exception_status`, refining `InterpStop.DivideError` into
 /// `STATUS_INTEGER_DIVIDE_BY_ZERO` (`0xC000_0094`) vs `STATUS_INTEGER_OVERFLOW`
 /// (`0xC000_0095`) by inspecting `insn`'s divisor operand (matching Windows x64
-/// `KiDivideErrorFault`). For zero-TOCTOU precision, prefer `step_detail` / `StepStop`.
+/// `KiDivideErrorFault`), and refining `int 0x29` (`__fastfail`) into
+/// `STATUS_STACK_BUFFER_OVERRUN` (`0xC000_0409`). For zero-TOCTOU precision on
+/// division faults, prefer `step_detail` / `StepStop`.
 pub fn exception_status_for_insn(
     stop: InterpStop,
     cpu: x86_cpu.Cpu,
@@ -68,6 +88,9 @@ pub fn exception_status_for_insn(
 ) -> Option<i32> needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
     if stop is .DivideError { .. } {
         return divide_exception_status(cpu, insn, ctx)?
+    }
+    if stop is .Unimplemented { mnemonic: .Int, .. } && int_vector(insn) == .Some(INT_VEC_FASTFAIL) {
+        return .Some(win32_abi_core.STATUS_STACK_BUFFER_OVERRUN)
     }
     stop.exception_status()
 }
@@ -92,9 +115,10 @@ pub enum StepStop {
     DivideByZero { rip: u64 }
     /// `div` or `idiv` quotient overflow (`STATUS_INTEGER_OVERFLOW`, `0xC000_0095`).
     DivideOverflow { rip: u64 }
-    /// Aligned SSE/SSE4.2/AES-NI/PCLMULQDQ (16-byte) or aligned AVX
-    /// (`vmovaps`/`vmovapd`/`vmovdqa`, 16/32-byte) memory operand misaligned (`#GP(0)` ->
-    /// `STATUS_ACCESS_VIOLATION`, `0xC000_0005` on Windows x64).
+    /// Aligned SSE/SSE4.2/AES-NI/PCLMULQDQ (16-byte), `CMPXCHG16B` (16-byte), or aligned
+    /// AVX (`vmovaps`/`vmovapd`/`vmovdqa`, 16/32-byte) memory operand misaligned, or
+    /// invalid `XGETBV` (`ECX != 0`) (`#GP(0)` -> `STATUS_ACCESS_VIOLATION`,
+    /// `0xC000_0005` on Windows x64).
     GeneralProtection { rip: u64 }
     StepLimit
     Unimplemented { rip: u64, mnemonic: x86_ir.Mnemonic }
@@ -117,6 +141,16 @@ pub fn StepStop.exception_status(stop: StepStop) -> Option<i32> {
 /// Return `true` iff `stop` is a trapping/faulting outcome carrying a Win64 exception status.
 pub fn StepStop.is_fault(stop: StepStop) -> bool {
     stop.exception_status().is_some()
+}
+
+/// Like `StepStop.exception_status`, refining `int 0x29` (`__fastfail`) stops into
+/// `STATUS_STACK_BUFFER_OVERRUN` (`0xC000_0409`) without altering `StepStop`'s 11-variant
+/// ABI.
+pub fn step_exception_status_for_insn(stop: StepStop, insn: x86_ir.DecodedInsn) -> Option<i32> {
+    if stop is .Unimplemented { mnemonic: .Int, .. } && int_vector(insn) == .Some(INT_VEC_FASTFAIL) {
+        return .Some(win32_abi_core.STATUS_STACK_BUFFER_OVERRUN)
+    }
+    stop.exception_status()
 }
 
 /// Convert `stop` into the legacy 9-variant `InterpStop` (folding `DivideByZero`
@@ -264,9 +298,27 @@ priv fn step_core_detail(
         }
         .Int => {
             let vec = read_op(cpu, insn, 0, 8u32, next_ip, ctx)?.to_u8()
-            if vec == 3u8 {
+            if vec == INT_VEC_BREAKPOINT {
                 cpu.rip = cur_ip
                 return .Some(.Breakpoint { rip: cur_ip })
+            }
+            if vec == INT_VEC_SYSCALL {
+                // Windows x64 `int 0x2e` direct NT syscall vector shares the `syscall`
+                // register convention (`RCX = next_rip`, `R11 = rflags`, `rip = next_rip`).
+                cpu.write_gpr(.RCX, next_ip)
+                cpu.write_gpr(.R11, cpu.rflags().to_u64())
+                cpu.rip = next_ip
+                return .Some(.Syscall { next_rip: next_ip })
+            }
+            if vec == INT_VEC_FASTFAIL {
+                // Windows x64 `__fastfail(rcx)` (`STATUS_STACK_BUFFER_OVERRUN`, `0xC000_0409`,
+                // noncontinuable). `InterpStop` (9 variants) and `StepStop` (11 variants) are
+                // matched exhaustively downstream (`x86-exec`, `port-runner`, `x86-verify`)
+                // and lack a dedicated `FastFail` variant; keep both enums intact, preserve
+                // `cpu.rip == cur_ip` and `RCX`, and report `STATUS_STACK_BUFFER_OVERRUN`
+                // through `exception_status_for_insn` / `step_exception_status_for_insn`.
+                cpu.rip = cur_ip
+                return .Some(.Unimplemented { rip: cur_ip, mnemonic: mn })
             }
             cpu.rip = cur_ip
             return .Some(.Unimplemented { rip: cur_ip, mnemonic: mn })
@@ -425,9 +477,29 @@ pub fn step_detail(
     step_detail_with(mut cpu, insn, ctx) { _ => false }?
 }
 
+priv fn exec_avx512_raw(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    cur_ip: u64,
+    ctx: InterpCtx,
+) -> Option<StepStop> needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let avx_addr = cpu.jx.avx512_state
+    if avx_addr != 0u64 && x86_avx512.is_avx512_or_xop(insn) {
+        let avx_st = x86_avx512.read_avx512_raw(avx_addr)?
+        if exec_avx512_on_state(mut cpu, mut avx_st, insn, cur_ip, ctx)? is .Some(stop) {
+            if stop == .Step {
+                x86_avx512.write_avx512_raw(avx_addr, avx_st)?
+            }
+            return .Some(stop)
+        }
+    }
+    .None
+}
+
 /// Execute a single decoded instruction with full fault precision and host-target
-/// interception. x87 instructions operate on `cpu.jx.x87_state` when non-zero (and
-/// return `Unimplemented` when `cpu.jx.x87_state == 0`).
+/// interception. Only touches `cpu.jx.avx512_state` on AVX-512/XOP/opmask ops (or VEX
+/// `zmm_hi` zeroing when `zmm_hi_dirty != 0`) and `cpu.jx.x87_state` on x87 ops,
+/// returning `Unimplemented` when the corresponding state pointer is `0`.
 pub fn step_detail_with(
     mut cpu: x86_cpu.Cpu,
     insn: x86_ir.DecodedInsn,
@@ -441,15 +513,8 @@ pub fn step_detail_with(
         return stop
     }
     let cur_ip = insn.ip
-    let avx_addr = cpu.jx.avx512_state
-    if avx_addr != 0u64 && x86_avx512.is_avx512_or_xop(insn) {
-        let avx_st = x86_avx512.read_avx512_raw(avx_addr)?
-        if exec_avx512_on_state(mut cpu, mut avx_st, insn, cur_ip, ctx)? is .Some(stop) {
-            if stop == .Step {
-                x86_avx512.write_avx512_raw(avx_addr, avx_st)?
-            }
-            return stop
-        }
+    if exec_avx512_raw(mut cpu, insn, cur_ip, ctx)? is .Some(stop) {
+        return stop
     }
     let x87_addr = cpu.jx.x87_state
     if x87_addr != 0u64 && !insn.is_vex() && !insn.is_evex() && is_x87_mnemonic(insn.mnemonic) {
@@ -471,8 +536,10 @@ pub fn step_detail_with(
     .Unimplemented { rip: cur_ip, mnemonic: insn.mnemonic }
 }
 
-/// Execute a single decoded instruction against explicit caller-owned `x87` and
-/// `avx512` register files with full fault precision and VEX/EVEX `zmm_hi` zeroing.
+/// Execute a single decoded instruction strictly in-place against explicit caller-owned
+/// `x87` and `avx512` register files with full fault precision and VEX/EVEX `zmm_hi`
+/// zeroing (never calls `read_*_raw` / `write_*_raw` or reads `cpu.jx.x87_state` /
+/// `cpu.jx.avx512_state`).
 pub fn step_detail_with_ext(
     mut cpu: x86_cpu.Cpu,
     mut x87: x86_cpu.X87State,
@@ -509,7 +576,9 @@ pub fn step_detail_with_ext(
 }
 
 /// Execute a single decoded instruction against an explicit caller-owned `x87`
-/// register file (ignoring `cpu.jx.x87_state`) with full fault precision.
+/// register file (ignoring `cpu.jx.x87_state`) with full fault precision; AVX-512/XOP/
+/// opmask instructions operate on `cpu.jx.avx512_state` when non-zero (matching
+/// `step_detail_with`).
 pub fn step_detail_with_x87(
     mut cpu: x86_cpu.Cpu,
     mut x87: x86_cpu.X87State,
@@ -524,6 +593,9 @@ pub fn step_detail_with_x87(
         return stop
     }
     let cur_ip = insn.ip
+    if exec_avx512_raw(mut cpu, insn, cur_ip, ctx)? is .Some(stop) {
+        return stop
+    }
     match exec_x87_on_state(mut cpu, mut x87, insn, ctx)? {
         .Handled => {
             cpu.rip = insn.next_ip()

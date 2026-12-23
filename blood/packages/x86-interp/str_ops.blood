@@ -19,6 +19,49 @@ priv fn advance_ptr(ptr: u64, delta: u64, is_a32: bool) -> u64 {
     if is_a32 { next & 0xFFFF_FFFFu64 } else { next }
 }
 
+priv const STR_CHUNK_BYTES: u64 = 256u64
+priv const STR_PAGE_BYTES: u64 = 4096u64
+priv const STR_PAGE_MASK: u64 = STR_PAGE_BYTES - 1u64
+priv const STR_HIGH_GUARD: u64 = std.u64.MAX - STR_PAGE_MASK
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn all_bytes_equal(val: u64, elem_bytes: u64) -> bool {
+    let rep = (val & 0xFFu64) * 0x0101_0101_0101_0101u64
+    match elem_bytes {
+        1u64 => true
+        2u64 => (val & 0xFFFFu64) == (rep & 0xFFFFu64)
+        4u64 => (val & 0xFFFF_FFFFu64) == (rep & 0xFFFF_FFFFu64)
+        _ => val == rep
+    }
+}
+
+priv fn store_elem_le(mut buf: [u8; 256], off: u64, elem_bytes: u64, val: u64) {
+    match elem_bytes {
+        1u64 => buf[off] = val.to_u8()
+        2u64 => std.bytes.store_u16_le_slice(mut buf, off, val.to_u16())
+        4u64 => std.bytes.store_u32_le_slice(mut buf, off, val.to_u32())
+        _ => std.bytes.store_u64_le_slice(mut buf, off, val)
+    }
+}
+
+priv fn read_str_chunk(
+    addr: u64,
+    mut buf: [u8; 256],
+    len: u64,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    if len == 0u64 {
+        return
+    }
+    if addr == 0u64 {
+        fail .NullAddress
+    }
+    assert len <= STR_CHUNK_BYTES
+    port_guest_mem.GuestMemSys.read_into(addr, mut buf, len)
+}
+
 @overflow(wrap)
 priv fn exec_movs(
     mut cpu: x86_cpu.Cpu,
@@ -36,40 +79,70 @@ priv fn exec_movs(
     let dst = read_str_reg(cpu, x86_cpu.GPR_RDI, is_a32)
     let bits = (elem_bytes * 8u64).to_u32()
     let step = if cpu.df { 0u64 - elem_bytes } else { elem_bytes }
+    if count == 1u64 {
+        // Single element uses Acquire load + Release store instead of bracketing both
+        // with full `dmb` fences (valid x86-TSO: store-load reordering is permitted).
+        let v = read_mem(src, bits, ctx.tso)?
+        write_mem(dst, bits, v, ctx.tso)?
+        write_str_reg(mut cpu, x86_cpu.GPR_RSI, advance_ptr(src, step, is_a32), is_a32)
+        write_str_reg(mut cpu, x86_cpu.GPR_RDI, advance_ptr(dst, step, is_a32), is_a32)
+        if rep {
+            write_str_reg(mut cpu, x86_cpu.GPR_RCX, 0u64, is_a32)
+        }
+        return
+    }
     let total_wide = std.u64.mul_wide(count, elem_bytes)
     let total = total_wide.lo
     if ctx.tso {
         port_guest_mem.fence(.Release)
     }
-    if !cpu.df && !is_a32 && total_wide.hi == 0u64 && src + total >= src && dst + total >= dst {
-        let dist = dst - src
-        if dist == 0u64 || dist >= total {
-            port_guest_mem.move_bytes(dst, src, total)?
-            src = advance_ptr(src, total, false)
-            dst = advance_ptr(dst, total, false)
-        } else if dist >= elem_bytes {
-            // Replicating overlap (`dst` inside `(src, src + total)`): chunked forward copy
-            // matches x86's element-by-element store-then-load semantics.
-            let off: u64 = 0u64
-            while off < total {
-                let rem = total - off
-                let chunk = if dist < rem { dist } else { rem }
-                port_guest_mem.copy(dst + off, src + off, chunk)?
-                off += chunk
+    let done = false
+    if !is_a32 && total_wide.hi == 0u64 {
+        if !cpu.df {
+            if (total - 1u64) <= std.u64.MAX - src && (total - 1u64) <= std.u64.MAX - dst {
+                if dst <= src || (dst - src) >= total {
+                    port_guest_mem.move_bytes(dst, src, total)?
+                    src = advance_ptr(src, total, false)
+                    dst = advance_ptr(dst, total, false)
+                    done = true
+                } else {
+                    let dist = dst - src
+                    if dist >= elem_bytes {
+                        // Replicating forward overlap (`src < dst < src + total`, `dist >= elem_bytes`):
+                        // seed `dist` bytes, then double the copied span each `move_bytes` call.
+                        // `dist < elem_bytes` stays on the element-wise loop for exact x86 semantics.
+                        port_guest_mem.move_bytes(dst, src, dist)?
+                        let copied = dist
+                        while copied < total {
+                            let chunk = min_u64(copied, total - copied)
+                            port_guest_mem.move_bytes(dst + copied, dst, chunk)?
+                            copied += chunk
+                        }
+                        src = advance_ptr(src, total, false)
+                        dst = advance_ptr(dst, total, false)
+                        done = true
+                    }
+                }
             }
-            src = advance_ptr(src, total, false)
-            dst = advance_ptr(dst, total, false)
         } else {
-            let i: u64 = 0u64
-            while i < count {
-                let v = read_mem_plain(src, bits)?
-                write_mem_plain(dst, bits, v)?
-                src = advance_ptr(src, step, false)
-                dst = advance_ptr(dst, step, false)
-                i += 1u64
+            let span = total - elem_bytes
+            if src >= span
+                && dst >= span
+                && (elem_bytes - 1u64) <= std.u64.MAX - src
+                && (elem_bytes - 1u64) <= std.u64.MAX - dst
+            {
+                let lo_src = src - span
+                let lo_dst = dst - span
+                if lo_dst >= lo_src || (lo_src - lo_dst) >= total {
+                    port_guest_mem.move_bytes(lo_dst, lo_src, total)?
+                    src = advance_ptr(src, 0u64 - total, false)
+                    dst = advance_ptr(dst, 0u64 - total, false)
+                    done = true
+                }
             }
         }
-    } else {
+    }
+    if !done {
         let i: u64 = 0u64
         while i < count {
             let v = read_mem_plain(src, bits)?
@@ -106,12 +179,63 @@ priv fn exec_stos(
     let val = cpu.gpr[x86_cpu.GPR_RAX]
     let bits = (elem_bytes * 8u64).to_u32()
     let step = if cpu.df { 0u64 - elem_bytes } else { elem_bytes }
+    if count == 1u64 {
+        write_mem(dst, bits, val, ctx.tso)?
+        write_str_reg(mut cpu, x86_cpu.GPR_RDI, advance_ptr(dst, step, is_a32), is_a32)
+        if rep {
+            write_str_reg(mut cpu, x86_cpu.GPR_RCX, 0u64, is_a32)
+        }
+        return
+    }
     if ctx.tso {
         port_guest_mem.fence(.Release)
     }
-    if !cpu.df && !is_a32 && elem_bytes == 1u64 && dst + count >= dst {
-        port_guest_mem.fill(dst, val.to_u8(), count)?
-        dst = advance_ptr(dst, count, false)
+    let total_wide = std.u64.mul_wide(count, elem_bytes)
+    let total = total_wide.lo
+    let bulk_ok = false
+    let lo_dst: u64 = 0u64
+    if !is_a32 && total_wide.hi == 0u64 {
+        if !cpu.df {
+            if (total - 1u64) <= std.u64.MAX - dst {
+                bulk_ok = true
+                lo_dst = dst
+            }
+        } else {
+            let span = total - elem_bytes
+            if dst >= span && (elem_bytes - 1u64) <= std.u64.MAX - dst {
+                bulk_ok = true
+                lo_dst = dst - span
+            }
+        }
+    }
+    if bulk_ok {
+        if all_bytes_equal(val, elem_bytes) {
+            port_guest_mem.fill(lo_dst, val.to_u8(), total)?
+        } else {
+            let pat: [u8; 256] = [0u8; 256]
+            let pat_len = min_u64(total, STR_CHUNK_BYTES)
+            let p: u64 = 0u64
+            while p < pat_len {
+                store_elem_le(mut pat, p, elem_bytes, val)
+                p += elem_bytes
+            }
+            if !cpu.df {
+                let off: u64 = 0u64
+                while off < total {
+                    let chunk = min_u64(total - off, STR_CHUNK_BYTES)
+                    port_guest_mem.write_from(lo_dst + off, pat[0u64..chunk])?
+                    off += chunk
+                }
+            } else {
+                let rem = total
+                while rem > 0u64 {
+                    let chunk = min_u64(rem, STR_CHUNK_BYTES)
+                    rem -= chunk
+                    port_guest_mem.write_from(lo_dst + rem, pat[0u64..chunk])?
+                }
+            }
+        }
+        dst = advance_ptr(dst, if cpu.df { 0u64 - total } else { total }, false)
     } else {
         let i: u64 = 0u64
         while i < count {
@@ -170,18 +294,120 @@ priv fn exec_cmps(
     let dst = read_str_reg(cpu, x86_cpu.GPR_RDI, is_a32)
     let bits = (elem_bytes * 8u64).to_u32()
     let step = if cpu.df { 0u64 - elem_bytes } else { elem_bytes }
-    loop {
-        let a = read_mem_plain(src, bits)?
-        let b = read_mem_plain(dst, bits)?
-        src = advance_ptr(src, step, is_a32)
-        dst = advance_ptr(dst, step, is_a32)
-        let _ = cpu.update_flags_sub(a, b, bits)
-        if !rep {
-            break
+    let done = false
+    if rep && elem_bytes == 1u64 && !is_a32 && rem > 1u64 {
+        let buf_a: [u8; 256] = [0u8; 256]
+        let buf_b: [u8; 256] = [0u8; 256]
+        let pure_repe = has_repe && !has_repne
+        while rem > 0u64 {
+            if !cpu.df {
+                if src >= STR_HIGH_GUARD || dst >= STR_HIGH_GUARD {
+                    break
+                }
+                let page_lim = min_u64(
+                    rem,
+                    min_u64(STR_PAGE_BYTES - (src & STR_PAGE_MASK), STR_PAGE_BYTES - (dst & STR_PAGE_MASK)),
+                )
+                if pure_repe && page_lim > 1u64 && port_guest_mem.cmp(src, dst, page_lim)? == 0i32 {
+                    src += page_lim
+                    dst += page_lim
+                    rem -= page_lim
+                    if rem == 0u64 {
+                        let _ = cpu.update_flags_sub(0u64, 0u64, 8u32)
+                        done = true
+                    }
+                    continue
+                }
+                let chunk = min_u64(page_lim, STR_CHUNK_BYTES)
+                read_str_chunk(src, mut buf_a, chunk)?
+                read_str_chunk(dst, mut buf_b, chunk)?
+                for i in 0u64..chunk {
+                    let a = buf_a[i]
+                    let b = buf_b[i]
+                    if (has_repe && a != b) || (has_repne && a == b) {
+                        let consumed = i + 1u64
+                        src += consumed
+                        dst += consumed
+                        rem -= consumed
+                        let _ = cpu.update_flags_sub(a.to_u64(), b.to_u64(), 8u32)
+                        done = true
+                        break
+                    }
+                }
+                if done {
+                    break
+                }
+                src += chunk
+                dst += chunk
+                rem -= chunk
+                if rem == 0u64 {
+                    let _ = cpu.update_flags_sub(buf_a[chunk - 1u64].to_u64(), buf_b[chunk - 1u64].to_u64(), 8u32)
+                    done = true
+                }
+            } else {
+                if src < STR_PAGE_BYTES || dst < STR_PAGE_BYTES {
+                    break
+                }
+                let page_lim = min_u64(
+                    rem,
+                    min_u64((src & STR_PAGE_MASK) + 1u64, (dst & STR_PAGE_MASK) + 1u64),
+                )
+                if pure_repe && page_lim > 1u64
+                    && port_guest_mem.cmp(src - (page_lim - 1u64), dst - (page_lim - 1u64), page_lim)? == 0i32
+                {
+                    src -= page_lim
+                    dst -= page_lim
+                    rem -= page_lim
+                    if rem == 0u64 {
+                        let _ = cpu.update_flags_sub(0u64, 0u64, 8u32)
+                        done = true
+                    }
+                    continue
+                }
+                let chunk = min_u64(page_lim, STR_CHUNK_BYTES)
+                read_str_chunk(src - (chunk - 1u64), mut buf_a, chunk)?
+                read_str_chunk(dst - (chunk - 1u64), mut buf_b, chunk)?
+                for i in 0u64..chunk {
+                    let idx = chunk - 1u64 - i
+                    let a = buf_a[idx]
+                    let b = buf_b[idx]
+                    if (has_repe && a != b) || (has_repne && a == b) {
+                        let consumed = i + 1u64
+                        src -= consumed
+                        dst -= consumed
+                        rem -= consumed
+                        let _ = cpu.update_flags_sub(a.to_u64(), b.to_u64(), 8u32)
+                        done = true
+                        break
+                    }
+                }
+                if done {
+                    break
+                }
+                src -= chunk
+                dst -= chunk
+                rem -= chunk
+                if rem == 0u64 {
+                    let _ = cpu.update_flags_sub(buf_a[0u64].to_u64(), buf_b[0u64].to_u64(), 8u32)
+                    done = true
+                }
+            }
         }
-        rem -= 1u64
-        if rem == 0u64 || (has_repe && !cpu.zf) || (has_repne && cpu.zf) {
-            break
+    }
+    if !done {
+        loop {
+            let a = read_mem_plain(src, bits)?
+            let b = read_mem_plain(dst, bits)?
+            src = advance_ptr(src, step, is_a32)
+            dst = advance_ptr(dst, step, is_a32)
+            let _ = cpu.update_flags_sub(a, b, bits)
+            if !rep {
+                break
+            }
+            rem -= 1u64
+            if rem == 0u64 || (has_repe && !cpu.zf) || (has_repne && cpu.zf) {
+                break
+            }
         }
     }
     if ctx.tso {
@@ -213,16 +439,83 @@ priv fn exec_scas(
     let bits = (elem_bytes * 8u64).to_u32()
     let acc = cpu.gpr[x86_cpu.GPR_RAX] & width_mask(bits)
     let step = if cpu.df { 0u64 - elem_bytes } else { elem_bytes }
-    loop {
-        let m = read_mem_plain(dst, bits)?
-        dst = advance_ptr(dst, step, is_a32)
+    if !rep {
+        let m = read_mem(dst, bits, ctx.tso)?
         let _ = cpu.update_flags_sub(acc, m, bits)
-        if !rep {
-            break
+        write_str_reg(mut cpu, x86_cpu.GPR_RDI, advance_ptr(dst, step, is_a32), is_a32)
+        return
+    }
+    let done = false
+    if elem_bytes == 1u64 && !is_a32 && rem > 1u64 {
+        let target = acc.to_u8()
+        let buf: [u8; 256] = [0u8; 256]
+        while rem > 0u64 {
+            if !cpu.df {
+                if dst >= STR_HIGH_GUARD {
+                    break
+                }
+                let page_lim = min_u64(rem, STR_PAGE_BYTES - (dst & STR_PAGE_MASK))
+                let chunk = min_u64(page_lim, STR_CHUNK_BYTES)
+                read_str_chunk(dst, mut buf, chunk)?
+                for i in 0u64..chunk {
+                    let m = buf[i]
+                    if (has_repe && m != target) || (has_repne && m == target) {
+                        let consumed = i + 1u64
+                        dst += consumed
+                        rem -= consumed
+                        let _ = cpu.update_flags_sub(acc, m.to_u64(), 8u32)
+                        done = true
+                        break
+                    }
+                }
+                if done {
+                    break
+                }
+                dst += chunk
+                rem -= chunk
+                if rem == 0u64 {
+                    let _ = cpu.update_flags_sub(acc, buf[chunk - 1u64].to_u64(), 8u32)
+                    done = true
+                }
+            } else {
+                if dst < STR_PAGE_BYTES {
+                    break
+                }
+                let page_lim = min_u64(rem, (dst & STR_PAGE_MASK) + 1u64)
+                let chunk = min_u64(page_lim, STR_CHUNK_BYTES)
+                read_str_chunk(dst - (chunk - 1u64), mut buf, chunk)?
+                for i in 0u64..chunk {
+                    let m = buf[chunk - 1u64 - i]
+                    if (has_repe && m != target) || (has_repne && m == target) {
+                        let consumed = i + 1u64
+                        dst -= consumed
+                        rem -= consumed
+                        let _ = cpu.update_flags_sub(acc, m.to_u64(), 8u32)
+                        done = true
+                        break
+                    }
+                }
+                if done {
+                    break
+                }
+                dst -= chunk
+                rem -= chunk
+                if rem == 0u64 {
+                    let _ = cpu.update_flags_sub(acc, buf[0u64].to_u64(), 8u32)
+                    done = true
+                }
+            }
         }
-        rem -= 1u64
-        if rem == 0u64 || (has_repe && !cpu.zf) || (has_repne && cpu.zf) {
-            break
+    }
+    if !done {
+        loop {
+            let m = read_mem_plain(dst, bits)?
+            dst = advance_ptr(dst, step, is_a32)
+            let _ = cpu.update_flags_sub(acc, m, bits)
+            rem -= 1u64
+            if rem == 0u64 || (has_repe && !cpu.zf) || (has_repne && cpu.zf) {
+                break
+            }
         }
     }
     if ctx.tso {

@@ -1597,4 +1597,16 @@ test "evex vex opmask and xop golden sweep" {
     assert check_err("62 f2 7d 58 6f 00", 0x2000u64) == .UnsupportedOpcode { rip: 0x2000u64, prefix: 0x66u8, opcode: 0x38u8, opcode2: 0x6Fu8, has_0f: true }
     assert check_err("62 f1 7d 58 6f 00", 0x2000u64) == .InvalidEvex { rip: 0x2000u64, reason: .InvalidBroadcast }
     assert check_err("62 f2 7d 49 90 4c 88 01", 0x2000u64) == .InvalidModRm { rip: 0x2000u64 }
+
+    // LOOPNE / LOOPE / LOOP (0xE0..0xE2) forwarded cleanly through decode and decode_ir.
+    let lne = check_ok("e0 f0", 0x4000u64, .Loopne, 1u8)
+    assert lne.operand(0u8).imm == 0x3FF2u64 && lne.addr_size_bits == 64u8
+    let le = check_ok("e1 04", 0x4000u64, .Loope, 1u8)
+    assert le.operand(0u8).imm == 0x4006u64 && le.flag_read == x86_ir.FLAG_MASK_ZF
+    let lp = check_ok("67 e2 fe", 0x4000u64, .Loop, 1u8)
+    assert lp.operand(0u8).imm == 0x4001u64 && lp.addr_size_bits == 32u8
+    assert decode_ir([0xE0u8, 0xF0u8], 0x4000u64).is_ok()
+    assert decode_ir([0x67u8, 0xE1u8, 0x04u8], 0x4000u64).is_ok()
+    assert decode_ir([0xE2u8, 0xFEu8], 0x4000u64).is_ok()
+    assert check_err("f0 e2 fe", 0x4000u64) == .InvalidLock { rip: 0x4000u64 }
 }
