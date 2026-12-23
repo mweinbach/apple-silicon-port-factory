@@ -336,6 +336,12 @@ fn search_dirs() -> Vec<String> {
             dirs.push(dir.join("../Frameworks").to_string_lossy().into_owned());
         }
     }
+    if let Some(home) = std::env::var_os("HOME") {
+        let trimmed = home.to_string_lossy();
+        if !trimmed.is_empty() {
+            dirs.push(format!("{trimmed}/.local/opt/ffmpeg-9.0.1/lib"));
+        }
+    }
     dirs.push("/opt/homebrew/opt/ffmpeg/lib".to_string());
     dirs.push("/opt/homebrew/lib".to_string());
     dirs.push("/usr/local/opt/ffmpeg/lib".to_string());
