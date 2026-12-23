@@ -1,0 +1,1218 @@
+namespace dxil_bind
+
+// Storage layout (AS0 constant tables, AS3 threadgroup shared memory, private
+// allocas), UAV ordering analysis, `CounterView`, barrier/atomic decode helpers,
+// precision and unsigned 64-bit checks, and compute dispatch / `numthreads`
+// validation (port of `memory{,/uav,/uav/ordering,/atomic,/barrier}.rs`,
+// `precision.rs`, `unsigned64.rs`, and `dispatch.rs` — analysis slice only).
+
+/// Maximum threadgroup shared memory in 32-bit words (32 KiB per D3D12/Metal).
+pub const MAX_SHARED_WORDS: u64 = 8192u64
+/// Maximum threadgroup shared memory in bytes (32 KiB).
+pub const MAX_SHARED_BYTES: u64 = 32768u64
+/// Maximum total private alloca expansion in 32-bit words (`1 << 18`).
+pub const MAX_PRIVATE_WORDS: u64 = 262144u64
+/// Metal threadgroup memory length alignment in bytes.
+pub const TGSM_ALIGNMENT: u64 = 16u64
+
+/// D3D12 compute shader `[numthreads(x, y, z)]` and `Dispatch` limits.
+pub const MAX_THREADGROUP_X: u32 = 1024u32
+pub const MAX_THREADGROUP_Y: u32 = 1024u32
+pub const MAX_THREADGROUP_Z: u32 = 64u32
+pub const MAX_THREADGROUP_THREADS: u32 = 1024u32
+pub const MAX_DISPATCH_GROUPS: u32 = 65535u32
+
+/// Precision & `i64` DXIL shader-flag and SFI0 feature-flag constants.
+pub const SHADER_FLAG_DOUBLES: u64 = 1u64 << 2
+pub const SHADER_FLAG_LOW_PRECISION: u64 = 1u64 << 5
+pub const SHADER_FLAG_NATIVE_16BIT: u64 = 1u64 << 23
+pub const SHADER_FLAG_INT64_OPS: u64 = 1u64 << 20
+pub const FEATURE_DOUBLES: u64 = 1u64
+pub const FEATURE_MIN_PRECISION: u64 = 1u64 << 4
+pub const FEATURE_INT64_OPS: u64 = 1u64 << 15
+
+/// One immutable AS0 constant table global.
+@derive(Copy, Eq, Hash, Show)
+pub struct ConstantTableEntry {
+    pub id: u64
+    pub words: u32
+    pub bytes: u64
+}
+
+/// One AS3 threadgroup shared memory (TGSM) allocation with its packed byte offset.
+@derive(Copy, Eq, Hash, Show)
+pub struct SharedAllocation {
+    pub id: u64
+    pub words: u32
+    pub bytes: u64
+    pub offset_bytes: u64
+    pub align_bytes: u32
+    pub atomic: bool
+}
+
+/// One AS0 entry-block private `alloca` allocation.
+@derive(Copy, Eq, Hash, Show)
+pub struct PrivateAlloca {
+    pub id: u64
+    pub words: u32
+    pub bytes: u64
+    pub offset_bytes: u64
+}
+
+/// Checked storage layout for a shader entry point (zero optimization caches).
+/// Non-`Copy`.
+@derive(Eq, Show)
+pub struct MemoryLayout {
+    /// Every executable pointer SSA value (or constant address) -> its single base allocation ID.
+    pub origins: Map<u64, u64>
+    /// Sorted AS0 immutable constant tables.
+    pub constants: Vec<ConstantTableEntry>
+    /// Sorted AS3 TGSM allocations.
+    pub shared: Vec<SharedAllocation>
+    /// Sorted AS0 entry-block private allocas.
+    pub locals: Vec<PrivateAlloca>
+    /// Private alloca base ID -> word count.
+    pub local_words: Map<u64, u32>
+    /// Borrowed caller storage argument ID -> word count.
+    pub borrowed: Map<u64, u32>
+    /// Allocations touched by at least one `Access.Atomic` instruction.
+    pub atomics: Set<u64>
+    pub constant_words: u64
+    pub constant_bytes: u64
+    pub shared_words: u64
+    /// Exact sum of TGSM bytes (`shared_words * 4`).
+    pub shared_bytes: u64
+    /// Total TGSM length rounded up to `TGSM_ALIGNMENT` (16 bytes), overflow-checked.
+    pub shared_aligned_bytes: u64
+    pub private_words: u64
+    pub private_bytes: u64
+    /// True iff the shader contains an execution-synchronizing threadgroup barrier.
+    pub group_sync: bool
+    /// True iff the shader contains a device-scope UAV fence/barrier.
+    pub has_device_fence: bool
+}
+
+/// Construct an empty `MemoryLayout`.
+pub fn MemoryLayout.empty() -> MemoryLayout {
+    MemoryLayout {
+        origins: Map.new()
+        constants: []
+        shared: []
+        locals: []
+        local_words: Map.new()
+        borrowed: Map.new()
+        atomics: Set.new()
+        constant_words: 0u64
+        constant_bytes: 0u64
+        shared_words: 0u64
+        shared_bytes: 0u64
+        shared_aligned_bytes: 0u64
+        private_words: 0u64
+        private_bytes: 0u64
+        group_sync: false
+        has_device_fence: false
+    }
+}
+
+/// Return the word count of base allocation `base`, or fail with `.Invalid`.
+pub fn MemoryLayout.words_of(
+    layout: MemoryLayout,
+    shader: dxil_parse.Shader,
+    base: u64,
+) -> u32 fails { BindError } {
+    if shader.globals.get_view(base) is .Some(g) {
+        return g.words
+    }
+    if layout.local_words.get_cloned(base) is .Some(w) {
+        return w
+    }
+    if layout.borrowed.get_cloned(base) is .Some(w) {
+        return w
+    }
+    fail .Invalid("missing allocation %$base")
+}
+
+/// Return `true` iff `base` requires atomic word storage.
+pub fn MemoryLayout.is_atomic(layout: MemoryLayout, base: u64) -> bool {
+    layout.atomics.contains(base)
+}
+
+/// Return the base allocation ID for pointer value `ptr`, if known.
+pub fn MemoryLayout.origin_of(layout: MemoryLayout, ptr: u64) -> Option<u64> {
+    layout.origins.get_cloned(ptr)
+}
+
+priv fn storage_ptr_info(ty: dxil_parse.Ty) -> (u32, Option<dxil_parse.Scalar>) fails { BindError } {
+    match ty {
+        .Pointer { space, scalar }
+            if space == dxil_parse.ADDR_SPACE_PRIVATE || space == dxil_parse.ADDR_SPACE_SHARED =>
+        {
+            (space, scalar)
+        }
+        .Pointer { space, scalar: _ } => fail .Unsupported("pointer address space $space")
+        other => fail .Invalid("expected storage pointer, got ${std.text.show(other)}")
+    }
+}
+
+/// Pack `(size_bytes, align_bytes)` TGSM regions sequentially with checked alignment
+/// and overflow protection, rounding the total length up to `TGSM_ALIGNMENT` (16 B)
+/// and checking it does not exceed `MAX_SHARED_BYTES` (32 KiB).
+pub fn pack_tgsm_bytes(items: [(u64, u64)]) -> (Vec<u64>, u64) fails { BindError } {
+    let offsets: Vec<u64> = Vec.with_capacity(items.len())
+    let cursor: u64 = 0u64
+    for item in items {
+        let size = item.0
+        let align = item.1
+        if align == 0u64 || (align & (align - 1u64)) != 0u64 {
+            fail .Invalid("TGSM alignment $align must be a power of two")
+        }
+        let aligned = try {
+            port_bytes.align_up_u64(cursor, align)?
+        } catch {
+            _ => fail .Invalid("threadgroup storage alignment overflow")
+        }
+        let end = try {
+            port_bytes.checked_add_u64(aligned, size)?
+        } catch {
+            _ => fail .Invalid("threadgroup storage size overflow")
+        }
+        offsets.push(aligned)
+        cursor = end
+    }
+    let total = if cursor == 0u64 {
+        0u64
+    } else {
+        try {
+            port_bytes.align_up_u64(cursor, TGSM_ALIGNMENT)?
+        } catch {
+            _ => fail .Invalid("threadgroup storage alignment overflow")
+        }
+    }
+    if total > MAX_SHARED_BYTES {
+        fail .Unsupported("$total bytes of threadgroup storage exceeds 32 KiB")
+    }
+    (offsets, total)
+}
+
+/// Compute the checked `MemoryLayout` for `shader` with no borrowed input arguments.
+pub fn compute_memory_layout(shader: dxil_parse.Shader) -> MemoryLayout fails { BindError } {
+    compute_memory_layout_with_inputs(shader, [])?
+}
+
+/// Compute the checked `MemoryLayout` for `shader`, allowing borrowed private input storage.
+pub fn compute_memory_layout_with_inputs(
+    shader: dxil_parse.Shader,
+    inputs: [(u64, u32)],
+) -> MemoryLayout fails { BindError } {
+    let l = MemoryLayout.empty()
+    for inp in inputs {
+        let id = inp.0
+        let words = inp.1
+        let ty = try { shader.ty(id)? } catch { e => fail BindError.from_parse(e) }
+        let val = try { shader.value(id)? } catch { e => fail BindError.from_parse(e) }
+        let is_self_addr = match val.data {
+            .Address { base, bytes } => base == id && bytes == 0u32
+            _ => false
+        }
+        if words == 0u32
+            || l.borrowed.contains(id)
+            || storage_ptr_info(ty)?.0 != dxil_parse.ADDR_SPACE_PRIVATE
+            || !is_self_addr
+            || shader.globals.contains(id)
+        {
+            fail .Invalid("invalid storage argument %$id")
+        }
+        l.borrowed.insert(id, words)
+    }
+
+    let gkeys: Vec<u64> = Vec.with_capacity(shader.globals.len())
+    for k in shader.globals.keys_view() {
+        gkeys.push(k)
+    }
+    gkeys.sort()
+
+    let shared_ids: Vec<(u64, u32, u64)> = []
+    let shared_cursor: u64 = 0u64
+    for base in gkeys {
+        let .Some(g) = shader.globals.get_view(base) else { continue }
+        let val = try { shader.value(base)? } catch { e => fail BindError.from_parse(e) }
+        let is_self_addr = match val.data {
+            .Address { base: b, bytes } => b == base && bytes == 0u32
+            _ => false
+        }
+        if g.words == 0u32 || !is_self_addr {
+            fail .Invalid("bad global allocation %$base")
+        }
+        let ty = try { shader.ty(base)? } catch { e => fail BindError.from_parse(e) }
+        let space = storage_ptr_info(ty)?.0
+        let words64 = g.words.to_u64()
+        let bytes64 = try {
+            port_bytes.checked_mul_u64(words64, 4u64)?
+        } catch {
+            _ => fail .Invalid("global %$base byte size overflow")
+        }
+        if space == dxil_parse.ADDR_SPACE_SHARED && g.initial.is_none() {
+            l.shared_words = try {
+                port_bytes.checked_add_u64(l.shared_words, words64)?
+            } catch {
+                _ => fail .Invalid("threadgroup storage word count overflow")
+            }
+            let aligned_off = try {
+                port_bytes.align_up_u64(shared_cursor, 4u64)?
+            } catch {
+                _ => fail .Invalid("threadgroup storage offset overflow")
+            }
+            shared_cursor = try {
+                port_bytes.checked_add_u64(aligned_off, bytes64)?
+            } catch {
+                _ => fail .Invalid("threadgroup storage size overflow")
+            }
+            shared_ids.push((base, g.words, aligned_off))
+        } else if space == dxil_parse.ADDR_SPACE_PRIVATE && g.initial is .Some(init_words) && init_words.len() == words64 {
+            l.constant_words = try {
+                port_bytes.checked_add_u64(l.constant_words, words64)?
+            } catch {
+                _ => fail .Invalid("constant table word count overflow")
+            }
+            l.constant_bytes = try {
+                port_bytes.checked_add_u64(l.constant_bytes, bytes64)?
+            } catch {
+                _ => fail .Invalid("constant table byte size overflow")
+            }
+            l.constants.push(ConstantTableEntry { id: base, words: g.words, bytes: bytes64 })
+        } else {
+            fail .Invalid("global %$base initializer or storage class")
+        }
+    }
+
+    l.shared_bytes = shared_cursor
+    if l.shared_words > MAX_SHARED_WORDS {
+        fail .Unsupported("${l.shared_bytes} bytes of threadgroup storage exceeds 32 KiB")
+    }
+    l.shared_aligned_bytes = if shared_cursor == 0u64 {
+        0u64
+    } else {
+        try {
+            port_bytes.align_up_u64(shared_cursor, TGSM_ALIGNMENT)?
+        } catch {
+            _ => fail .Invalid("threadgroup storage alignment overflow")
+        }
+    }
+    if l.shared_aligned_bytes > MAX_SHARED_BYTES {
+        fail .Unsupported("${l.shared_aligned_bytes} bytes of threadgroup storage exceeds 32 KiB")
+    }
+    let no_group = shader.threads[0] == 0u32 || shader.threads[1] == 0u32 || shader.threads[2] == 0u32
+    if l.shared_words != 0u64 && (no_group || shader.graphics.is_some()) {
+        fail .Unsupported("threadgroup storage requires a stage with group dimensions")
+    }
+
+    for id in 0u64..shader.values.len() {
+        let v = shader.values[id]
+        if v.data is .Address { base, bytes } {
+            let known = shader.globals.contains(base) || l.borrowed.contains(base)
+            if !known {
+                fail .Invalid("bad constant address %$id")
+            }
+            let base_ty = try { shader.ty(base)? } catch { e => fail BindError.from_parse(e) }
+            if storage_ptr_info(v.ty)?.0 != storage_ptr_info(base_ty)?.0 || (bytes % 4u32) != 0u32 {
+                fail .Invalid("bad constant address %$id")
+            }
+            l.origins.insert(id, base)
+        }
+    }
+
+    let aliases: Map<u64, Vec<u64>> = Map.new()
+    for b in 0u64..shader.blocks.len() {
+        for inst in shader.blocks[b].code {
+            let .Some(id) = inst.result else { continue }
+            let ty = try { shader.ty(id)? } catch { e => fail BindError.from_parse(e) }
+            if !(ty is .Pointer { .. }) {
+                continue
+            }
+            match inst.op {
+                .Memory(.Alloca { words }) => {
+                    if b != 0u64 || words == 0u32 {
+                        fail .Unsupported("empty or non-entry alloca")
+                    }
+                    let w64 = words.to_u64()
+                    l.private_words = try {
+                        port_bytes.checked_add_u64(l.private_words, w64)?
+                    } catch {
+                        _ => fail .Invalid("private storage word count overflow")
+                    }
+                    if l.private_words > MAX_PRIVATE_WORDS {
+                        fail .Unsupported("private storage expansion limit")
+                    }
+                    l.local_words.insert(id, words)
+                    l.origins.insert(id, id)
+                }
+                .Memory(.Offset { .. }) | .Memory(.Bitcast) => {
+                    if inst.args.is_empty() {
+                        fail .Invalid("missing pointer base operand")
+                    }
+                    let src = inst.args[0]
+                    let list = aliases.remove(src) ?? []
+                    list.push(id)
+                    aliases.insert(src, move list)
+                }
+                .Phi(_) => {
+                    for src in inst.args {
+                        let list = aliases.remove(src) ?? []
+                        list.push(id)
+                        aliases.insert(src, move list)
+                    }
+                }
+                .Select => {
+                    if inst.args.len() < 3u64 {
+                        fail .Invalid("missing select pointer operands")
+                    }
+                    for k in 1u64..inst.args.len() {
+                        let src = inst.args[k]
+                        let list = aliases.remove(src) ?? []
+                        list.push(id)
+                        aliases.insert(src, move list)
+                    }
+                }
+                _ => fail BindError.Unsupported("unknown pointer producer").at(inst.loc.to_string())
+            }
+        }
+    }
+
+    // Build sorted `locals` table with overflow-checked offsets.
+    let lkeys: Vec<u64> = Vec.with_capacity(l.local_words.len())
+    for k in l.local_words.keys_view() {
+        lkeys.push(k)
+    }
+    lkeys.sort()
+    let priv_cursor: u64 = 0u64
+    for id in lkeys {
+        let .Some(words) = l.local_words.get_cloned(id) else { continue }
+        let bytes = words.to_u64() * 4u64
+        l.locals.push(PrivateAlloca { id, words, bytes, offset_bytes: priv_cursor })
+        priv_cursor = try {
+            port_bytes.checked_add_u64(priv_cursor, bytes)?
+        } catch {
+            _ => fail .Invalid("private storage byte size overflow")
+        }
+    }
+    l.private_bytes = priv_cursor
+
+    // Propagate pointer origins iteratively.
+    let queue: Vec<u64> = Vec.with_capacity(l.origins.len())
+    for k in l.origins.keys_view() {
+        queue.push(k)
+    }
+    while !queue.is_empty() {
+        let .Ok(src) = try queue.pop() else { break }
+        let .Some(base) = l.origins.get_cloned(src) else { continue }
+        if aliases.get_cloned(src) is .Some(targets) {
+            for alias in targets {
+                match l.origins.get_cloned(alias) {
+                    .None => {
+                        l.origins.insert(alias, base)
+                        queue.push(alias)
+                    }
+                    .Some(old) if old != base => {
+                        fail .Unsupported("pointer %$alias merges distinct allocations")
+                    }
+                    .Some(_) => {}
+                }
+            }
+        }
+    }
+
+    for b in shader.blocks {
+        for inst in b.code {
+            for aid in inst.args {
+                let ty = try { shader.ty(aid)? } catch { e => fail BindError.from_parse(e) }
+                if ty is .Pointer { .. } && !l.origins.contains(aid) {
+                    fail BindError.Unsupported("pointer %$aid without a known allocation")
+                        .at(inst.loc.to_string())
+                }
+            }
+            if inst.op is .Memory(.Atomic(_)) && !inst.args.is_empty() {
+                if l.origins.get_cloned(inst.args[0]) is .Some(base) {
+                    let _ = l.atomics.insert(base)
+                }
+            } else if inst.op is .Memory(.Store) && !inst.args.is_empty() {
+                if l.origins.get_cloned(inst.args[0]) is .Some(base) {
+                    if shader.globals.get_view(base) is .Some(g) && g.initial.is_some() {
+                        fail BindError.Invalid("store through immutable global %$base")
+                            .at(inst.loc.to_string())
+                    }
+                }
+            } else if inst.op is .Dx { opcode, callee: _ } && opcode == 80u32 {
+                let binfo = decode_barrier(shader, inst, opcode)?
+                if binfo.sync {
+                    l.group_sync = true
+                }
+                if binfo.device && binfo.uav {
+                    l.has_device_fence = true
+                }
+            }
+        }
+    }
+
+    for entry in shared_ids {
+        let base = entry.0
+        let words = entry.1
+        let off = entry.2
+        l.shared.push(SharedAllocation {
+            id: base
+            words
+            bytes: words.to_u64() * 4u64
+            offset_bytes: off
+            align_bytes: 4u32
+            atomic: l.atomics.contains(base)
+        })
+    }
+    l
+}
+
+// --- UAV properties, `CounterView`, and `UavOrdering` ---
+
+/// Boolean capability flags attached to a DXIL UAV declaration or annotation.
+@derive(Copy, Eq, Hash, Show)
+pub struct UavFlags {
+    pub globally_coherent: bool
+    pub counter: bool
+}
+
+/// Validate DXIL UAV coherence and hidden-counter invariants.
+pub fn check_uav_properties(
+    class: dxbc_core.DescriptorRangeType,
+    kind: dxil_parse.ResourceKind,
+    flags: UavFlags,
+) fails { BindError } {
+    let coherent = flags.globally_coherent
+    let counter = flags.counter
+    if (coherent || counter) && class != .Uav {
+        fail .Invalid("UAV properties on a non-UAV")
+    }
+    if counter {
+        let .Structured { stride } = kind else {
+            fail .Invalid("a UAV counter requires a structured buffer")
+        }
+        // Reject ambiguous 256-byte structured counter buffers that may encode
+        // vendor extension command slots when DXIL strips symbol names.
+        if stride == 256u32 {
+            fail .Unsupported("256-byte counter UAV may encode vendor shader extensions")
+        }
+        if stride < 4u32 || stride > 2048u32 || (stride % 4u32) != 0u32 {
+            fail .Invalid("invalid counter structure stride")
+        }
+    }
+    if coherent {
+        let allowed = match kind {
+            .Raw | .Structured { .. } | .Texture2d { .. } | .Texture2dArray { .. } => true
+            _ => false
+        }
+        if counter || !allowed {
+            fail .Unsupported("device coherence for this UAV kind")
+        }
+    }
+}
+
+/// Non-owning creation facts for an atomic `R32Uint` `texture_buffer` backing a
+/// structured UAV's hidden counter word.
+@derive(Copy, Eq, Hash, Show)
+pub struct CounterView {
+    pub id: u64
+    pub base: u64
+    pub words: u64
+}
+
+/// Construct and validate a `CounterView` with non-zero, 4-byte-aligned backing
+/// and overflow-checked byte span.
+pub fn CounterView.new(id: u64, base: u64, words: u64) -> CounterView fails { BindError } {
+    if id == 0u64 || base == 0u64 || words == 0u64 || (base % 4u64) != 0u64 {
+        fail .Invalid("counter view requires non-zero id, 4-byte-aligned base, and words > 0")
+    }
+    let bytes = try {
+        port_bytes.checked_mul_u64(words, 4u64)?
+    } catch {
+        _ => fail .Invalid("counter address overflow")
+    }
+    let _ = try {
+        port_bytes.checked_add_u64(base, bytes)?
+    } catch {
+        _ => fail .Invalid("counter address overflow")
+    }
+    CounterView { id, base, words }
+}
+
+/// Possible source-level ordering gaps between globally coherent UAV accesses
+/// and interlocked operations on paths without a whole-UAV device fence.
+@derive(Copy, Eq, Hash, Show)
+pub struct UavOrdering {
+    pub may_signal_without_device_fence: bool
+    pub may_observe_without_device_fence: bool
+}
+
+/// Return an `UavOrdering` with both gap flags cleared.
+pub fn UavOrdering.none() -> UavOrdering {
+    UavOrdering {
+        may_signal_without_device_fence: false
+        may_observe_without_device_fence: false
+    }
+}
+
+@derive(Copy, Eq)
+priv struct OrderingPending {
+    pub store: bool
+    pub update: bool
+}
+
+/// Compute `UavOrdering` across all reachable paths in `shader`.
+pub fn analyze_uav_ordering(
+    shader: dxil_parse.Shader,
+    access: [ResourceAccess],
+    handles: Map<u64, u64>,
+) -> UavOrdering fails { BindError } {
+    let gaps = UavOrdering.none()
+    let has_coherent_atomic = for r in access {
+        if r.globally_coherent && r.atomic {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_coherent_atomic || shader.blocks.is_empty() {
+        return gaps
+    }
+    let n = shader.blocks.len()
+    let incoming: Vec<Option<OrderingPending>> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        incoming.push(.None)
+    }
+    incoming[0] = .Some(OrderingPending { store: false, update: false })
+    let work: Vec<u64> = [0u64]
+    while !work.is_empty() {
+        let .Ok(b) = try work.pop() else { break }
+        let .Some(pending) = incoming[b] else { continue }
+        for inst in shader.blocks[b].code {
+            let .Dx { opcode, callee: _ } = inst.op else { continue }
+            if (opcode == 80u32 || opcode == 244u32 || opcode == 245u32)
+                && barrier_covers_device_uavs(shader, inst, opcode)?
+            {
+                pending = OrderingPending { store: false, update: false }
+            } else if (opcode == 67u32 || opcode == 69u32 || opcode == 140u32) && !inst.args.is_empty() {
+                if handles.get_cloned(inst.args[0]) is .Some(row) && access[row].globally_coherent {
+                    pending.store = true
+                }
+            } else if opcode == 78u32 || opcode == 79u32 {
+                if pending.store {
+                    gaps.may_signal_without_device_fence = true
+                }
+                pending.update = true
+            } else if (opcode == 66u32 || opcode == 68u32 || opcode == 139u32) && !inst.args.is_empty() {
+                if handles.get_cloned(inst.args[0]) is .Some(row) && access[row].globally_coherent {
+                    if pending.update {
+                        gaps.may_observe_without_device_fence = true
+                    }
+                }
+            }
+        }
+        for next in shader.blocks[b].exit.targets() {
+            if next >= n {
+                fail .Invalid("branch to missing block $next")
+            }
+            let prev = incoming[next] ?? OrderingPending { store: false, update: false }
+            let merged = OrderingPending {
+                store: prev.store || pending.store
+                update: prev.update || pending.update
+            }
+            if incoming[next] != .Some(merged) {
+                incoming[next] = .Some(merged)
+                work.push(next)
+            }
+        }
+    }
+    gaps
+}
+
+// --- Barriers & interlocked atomics ---
+
+/// Decoded DXIL barrier semantics distinguishing execution sync from memory fences.
+@derive(Copy, Eq, Hash, Show)
+pub struct BarrierInfo {
+    pub sync: bool
+    pub shared: bool
+    pub uav: bool
+    pub device: bool
+    pub group: bool
+}
+
+/// Decode a DXIL `barrier` (80) or extended barrier (`244`/`245`) instruction.
+pub fn decode_barrier(
+    shader: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+    op: u32,
+) -> BarrierInfo fails { BindError } {
+    let a = inst.args
+    let no_group = shader.threads[0] == 0u32 || shader.threads[1] == 0u32 || shader.threads[2] == 0u32
+    let info: BarrierInfo = if op == 80u32 {
+        if a.is_empty() {
+            fail .Invalid("missing barrier mode operand")
+        }
+        let mode = try { shader.uint(a[0])? } catch { e => fail BindError.from_parse(e) }
+        if (mode & (~15u32)) != 0u32 || (mode & 14u32) == 0u32 || (mode & 6u32) == 6u32 {
+            fail .Invalid("invalid barrier mode ${fmt_hex_u32(mode)}")
+        }
+        BarrierInfo {
+            sync: (mode & 1u32) != 0u32
+            shared: (mode & 8u32) != 0u32
+            uav: (mode & 6u32) != 0u32
+            device: (mode & 2u32) != 0u32
+            group: (mode & 12u32) != 0u32
+        }
+    } else if op == 244u32 || op == 245u32 {
+        if a.len() < 2u64 {
+            fail .Invalid("missing extended barrier operands")
+        }
+        let memory: u32 = if op == 245u32 {
+            1u32
+        } else {
+            try { shader.uint(a[0])? } catch { e => fail BindError.from_parse(e) }
+        }
+        let semantics = try { shader.uint(a[1])? } catch { e => fail BindError.from_parse(e) }
+        if (memory & (~15u32)) != 0u32 || (semantics & (~7u32)) != 0u32 {
+            fail .Invalid("unknown barrier flags ${fmt_hex_u32(memory)}/${fmt_hex_u32(semantics)}")
+        }
+        if memory == 15u32 {
+            memory = if no_group { 1u32 } else { 3u32 }
+        } else if (memory & 12u32) != 0u32 {
+            fail .Unsupported("node memory barrier")
+        }
+        if ((semantics & 4u32) != 0u32 && (memory & 1u32) == 0u32)
+            || ((semantics & 2u32) != 0u32 && memory == 0u32)
+        {
+            fail .Invalid("barrier scope without corresponding memory")
+        }
+        BarrierInfo {
+            sync: (semantics & 1u32) != 0u32
+            shared: (memory & 2u32) != 0u32
+            uav: (memory & 1u32) != 0u32
+            device: (semantics & 4u32) != 0u32
+            group: (semantics & 2u32) != 0u32
+        }
+    } else {
+        fail .Unsupported("node record barrier")
+    }
+    if (info.sync || info.shared || info.group) && (no_group || shader.graphics.is_some()) {
+        fail .Unsupported("group barrier requires a stage with group dimensions")
+    }
+    info
+}
+
+/// Return `true` iff `inst` is a whole-UAV device fence (excluding handle-specific `245`).
+pub fn barrier_covers_device_uavs(
+    shader: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+    op: u32,
+) -> bool fails { BindError } {
+    let b = decode_barrier(shader, inst, op)?
+    op != 245u32 && b.device && b.uav
+}
+
+/// Return `true` iff `inst` does not fence UAV or device memory.
+pub fn barrier_is_shared_only_or_noop(shader: dxil_parse.Shader, inst: dxil_parse.Inst, op: u32) -> bool {
+    match (try decode_barrier(shader, inst, op)) {
+        .Ok(b) => !b.uav && !b.device
+        .Err(_) => false
+    }
+}
+
+/// Decoded operands of a DXIL `atomicBinOp` (78) or `atomicCompareExchange` (79).
+@derive(Copy, Eq, Show)
+pub struct InterlockedInfo {
+    pub op: dxil_parse.AtomicOp
+    pub coordinates: [u64; 3]
+    pub compare: Option<u64>
+    pub new_value: u64
+}
+
+/// Decode a DXIL interlocked instruction (`78` or `79`).
+pub fn decode_interlocked(
+    shader: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+    opcode: u32,
+) -> InterlockedInfo fails { BindError } {
+    let a = inst.args
+    if a.len() < 6u64 {
+        fail .Invalid("short interlocked instruction")
+    }
+    if opcode == 78u32 {
+        let code = try { shader.uint(a[1])? } catch { e => fail BindError.from_parse(e) }
+        let op = try { dxil_parse.AtomicOp.from_dxil(code)? } catch { e => fail BindError.from_parse(e) }
+        InterlockedInfo {
+            op
+            coordinates: [a[2], a[3], a[4]]
+            compare: .None
+            new_value: a[5]
+        }
+    } else if opcode == 79u32 {
+        InterlockedInfo {
+            op: .CompareExchange
+            coordinates: [a[1], a[2], a[3]]
+            compare: .Some(a[4])
+            new_value: a[5]
+        }
+    } else {
+        fail .Invalid("unexpected interlocked opcode $opcode")
+    }
+}
+
+priv fn is_atomic_word_buffer(kind: dxil_parse.ResourceKind) -> bool {
+    match kind {
+        .Raw | .Structured { .. } | .TypedBuffer { component: 4 } | .TypedBuffer { component: 5 } => true
+        _ => false
+    }
+}
+
+/// Return `true` iff `r` may alias a device atomic buffer access under strict rules.
+pub fn atomic_may_alias(stage: [ResourceAccess], r: ResourceAccess) -> bool {
+    atomic_may_alias_for(stage, r, false)
+}
+
+/// Return `true` iff `r` may alias a device atomic buffer access.
+pub fn atomic_may_alias_for(stage: [ResourceAccess], r: ResourceAccess, compat: bool) -> bool {
+    if !is_atomic_word_buffer(r.kind) {
+        return false
+    }
+    if r.globally_coherent {
+        return true
+    }
+    if compat {
+        return false
+    }
+    for a in stage {
+        if a.atomic && !a.globally_coherent && is_atomic_word_buffer(a.kind) {
+            return true
+        }
+    }
+    false
+}
+
+// --- Precision & unsigned 64-bit helpers ---
+
+/// Cross-check DXIL `Doubles` and `MinimumPrecision` shader flags against `sfi0_opt` and IR uses.
+pub fn check_precision_profile(
+    shader: dxil_parse.Shader,
+    sfi0_opt: Option<u64>,
+    flags: u64,
+) fails { BindError } {
+    if (flags & SHADER_FLAG_LOW_PRECISION) != 0u64 && (flags & SHADER_FLAG_NATIVE_16BIT) != 0u64 {
+        fail .Unsupported("native 16-bit operations require exact narrow types")
+    }
+    let used: u64 = 0u64
+    for b in shader.blocks {
+        for inst in b.code {
+            if inst.result is .Some(rid) {
+                let t = try { shader.ty(rid)? } catch { e => fail BindError.from_parse(e) }
+                if t == dxil_parse.DOUBLE { used |= SHADER_FLAG_DOUBLES }
+                else if t == dxil_parse.MIN_FLOAT { used |= SHADER_FLAG_LOW_PRECISION }
+            }
+            for aid in inst.args {
+                let t = try { shader.ty(aid)? } catch { e => fail BindError.from_parse(e) }
+                if t == dxil_parse.DOUBLE { used |= SHADER_FLAG_DOUBLES }
+                else if t == dxil_parse.MIN_FLOAT { used |= SHADER_FLAG_LOW_PRECISION }
+            }
+        }
+    }
+    let pairs: [(u64, u64, str); 2] = [
+        (SHADER_FLAG_DOUBLES, FEATURE_DOUBLES, "Doubles")
+        (SHADER_FLAG_LOW_PRECISION, FEATURE_MIN_PRECISION, "MinimumPrecision")
+    ]
+    for p in pairs {
+        let declared = (flags & p.0) != 0u64
+        if sfi0_opt is .Some(sfi0) && declared != ((sfi0 & p.1) != 0u64) {
+            fail .Invalid("${p.2} entry flag and SFI0 disagree")
+        }
+        let is_used = (used & p.0) != 0u64
+        if is_used && !declared {
+            fail .Invalid("entry omits ${p.2}")
+        }
+        if declared && !is_used {
+            fail .Unsupported("${p.2} without a supported scalar use")
+        }
+    }
+}
+
+/// Widen IEEE 754 binary16 bits to binary32 bits exactly (delegating to `dxil_parse.widen_f16`).
+pub fn widen_f16_bits(bits: u64) -> u32 fails { BindError } {
+    try {
+        dxil_parse.widen_f16(bits)?
+    } catch {
+        e => fail BindError.from_parse(e)
+    }
+}
+
+/// Cross-check DXIL `Int64Ops` shader flag against `sfi0_opt` and actual `i64` arithmetic uses.
+pub fn check_u64_profile(
+    shader: dxil_parse.Shader,
+    sfi0_opt: Option<u64>,
+    flags: u64,
+) fails { BindError } {
+    for b in shader.blocks {
+        for inst in b.code {
+            let is_arith = match inst.op {
+                .Binary { .. } | .Cast(_) | .Compare { .. } | .Select | .Phi(_) => true
+                _ => false
+            }
+            if !is_arith {
+                continue
+            }
+            let uses_u64 = false
+            if inst.result is .Some(rid) && (try shader.ty(rid)) == .Ok(dxil_parse.ULONG) {
+                uses_u64 = true
+            }
+            if !uses_u64 {
+                for aid in inst.args {
+                    if (try shader.ty(aid)) == .Ok(dxil_parse.ULONG) {
+                        uses_u64 = true
+                        break
+                    }
+                }
+            }
+            if uses_u64 {
+                if (flags & SHADER_FLAG_INT64_OPS) == 0u64 {
+                    fail BindError.Invalid("entry omits Int64Ops").at(inst.loc.to_string())
+                }
+                if sfi0_opt is .Some(sfi0) && (sfi0 & FEATURE_INT64_OPS) == 0u64 {
+                    fail BindError.Invalid("SFI0 omits Int64Ops").at(inst.loc.to_string())
+                }
+                return
+            }
+        }
+    }
+}
+
+/// Return `true` iff LLVM binary opcode `code` and `flags` match Metal `ulong` semantics.
+pub fn u64_binary_supported(code: u32, flags: u32) -> bool {
+    match code {
+        0 | 1 | 2 | 7 => (flags & (~3u32)) == 0u32
+        3 | 8 => (flags & (~1u32)) == 0u32
+        5 | 10 | 11 | 12 => flags == 0u32
+        _ => false
+    }
+}
+
+priv fn const_bits_u64(values: [dxil_parse.Value], id: u64) -> Option<u64> {
+    if id >= values.len() {
+        return .None
+    }
+    match values[id].data {
+        .Bits(x) => .Some(x)
+        .Zero => .Some(0u64)
+        _ => .None
+    }
+}
+
+/// Fold a constant `i64` cast, binary op (with `flags == 0`), or unsigned compare
+/// without fabricating poison results (zero divisor or shift `>= 64` returns `.None`).
+pub fn fold_u64_inst(values: [dxil_parse.Value], id: u64, inst: dxil_parse.Inst) -> Option<u64> {
+    if inst.args.is_empty() || id >= values.len() || inst.args[0] >= values.len() {
+        return .None
+    }
+    let src = values[inst.args[0]].ty
+    let dst = values[id].ty
+    if src != dxil_parse.ULONG && dst != dxil_parse.ULONG {
+        return .None
+    }
+    let .Some(x) = const_bits_u64(values, inst.args[0]) else { return .None }
+    match inst.op {
+        .Cast(0) if dst == dxil_parse.UINT => .Some(x & 0xFFFF_FFFFu64)
+        .Cast(0) if dst == dxil_parse.BOOL => .Some(x & 1u64)
+        .Cast(1) => .Some(x)
+        .Binary { code, flags: 0 } if inst.args.len() >= 2u64 => {
+            let .Some(y) = const_bits_u64(values, inst.args[1]) else { return .None }
+            match code {
+                0 => .Some(wrap_add_u64(x, y))
+                1 => .Some(wrap_sub_u64(x, y))
+                2 => .Some(wrap_mul_u64(x, y))
+                3 if y != 0u64 => .Some(x / y)
+                5 if y != 0u64 => .Some(x % y)
+                7 if y < 64u64 => .Some(x << y)
+                8 if y < 64u64 => .Some(x >> y)
+                10 => .Some(x & y)
+                11 => .Some(x | y)
+                12 => .Some(x ^ y)
+                _ => .None
+            }
+        }
+        .Compare { predicate, flags: 0 } if inst.args.len() >= 2u64 => {
+            let .Some(y) = const_bits_u64(values, inst.args[1]) else { return .None }
+            let cond: bool = match predicate {
+                32 => x == y
+                33 => x != y
+                34 => x > y
+                35 => x >= y
+                36 => x < y
+                37 => x <= y
+                _ => return .None
+            }
+            .Some(if cond { 1u64 } else { 0u64 })
+        }
+        _ => .None
+    }
+}
+
+// --- Compute `numthreads` validation & `DispatchUses` lower bounds ---
+
+/// Validate D3D12 compute `[numthreads(x, y, z)]` (`x, y in 1..=1024`, `z in 1..=64`,
+/// `x * y * z <= 1024`) and return the total thread count per group.
+pub fn validate_numthreads(threads: [u32; 3]) -> u32 fails { BindError } {
+    let x = threads[0]
+    let y = threads[1]
+    let z = threads[2]
+    if x == 0u32
+        || y == 0u32
+        || z == 0u32
+        || x > MAX_THREADGROUP_X
+        || y > MAX_THREADGROUP_Y
+        || z > MAX_THREADGROUP_Z
+    {
+        fail .Invalid("invalid compute group dimensions [$x, $y, $z]")
+    }
+    let .Some(xy) = checked_mul_u32_opt(x, y) else {
+        fail .Invalid("invalid compute group dimensions [$x, $y, $z]")
+    }
+    let .Some(xyz) = checked_mul_u32_opt(xy, z) else {
+        fail .Invalid("invalid compute group dimensions [$x, $y, $z]")
+    }
+    if xyz > MAX_THREADGROUP_THREADS {
+        fail .Invalid("compute group thread count $xyz exceeds $MAX_THREADGROUP_THREADS")
+    }
+    xyz
+}
+
+/// Validate `threads` and construct `shader_types.StageInfo.Compute`.
+pub fn compute_stage_info(threads: [u32; 3]) -> shader_types.StageInfo fails { BindError } {
+    let _ = validate_numthreads(threads)?
+    .Compute { threadgroup_size: threads }
+}
+
+/// Per-row proved lower bound on `SV_DispatchThreadID` at every consuming instruction.
+@derive(Copy, Eq, Hash, Show)
+pub struct DispatchLowerBound {
+    pub row: u64
+    pub min_thread_id: [u32; 3]
+}
+
+/// Sound lower bounds on `SV_DispatchThreadID` for exclusive singleton table slots.
+/// Non-`Copy`.
+@derive(Eq, Show)
+pub struct DispatchUses {
+    pub threads: [u32; 3]
+    pub lower: Vec<DispatchLowerBound>
+}
+
+priv fn first_missing_u32(cases: [dxil_parse.SwitchCase]) -> Option<u32> {
+    if cases.is_empty() {
+        return .Some(0u32)
+    }
+    let vals: Vec<u32> = Vec.with_capacity(cases.len())
+    for c in cases {
+        vals.push(c.value)
+    }
+    vals.sort()
+    let expected: u32 = 0u32
+    for v in vals {
+        if v < expected {
+            continue
+        }
+        if v > expected {
+            return .Some(expected)
+        }
+        if expected == std.u32.MAX {
+            return .None
+        }
+        expected += 1u32
+    }
+    .Some(expected)
+}
+
+/// Compute the minimum over all entry-to-block paths of the maximum `SV_DispatchThreadID[axis]`
+/// lower bound forced by switch edges along the path.
+pub fn dispatch_axis_minimum(
+    blocks: [dxil_parse.Block],
+    selectors: Map<u64, u64>,
+    axis: u64,
+) -> Vec<Option<u32>> {
+    let n = blocks.len()
+    let best: Vec<Option<u32>> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        best.push(.None)
+    }
+    if n == 0u64 {
+        return best
+    }
+    best[0] = .Some(0u32)
+    let work: Vec<u64> = [0u64]
+    while !work.is_empty() {
+        // Extract minimum-bound node in `work` for Dijkstra convergence.
+        let pick: u64 = 0u64
+        let pick_val = best[work[0]] ?? std.u32.MAX
+        for i in 1u64..work.len() {
+            let v = best[work[i]] ?? std.u32.MAX
+            if v < pick_val {
+                pick = i
+                pick_val = v
+            }
+        }
+        let .Some(b) = work.try_remove(pick) else { break }
+        let .Some(low) = best[b] else { continue }
+        match blocks[b].exit {
+            .Switch { selector, default_target, cases } if selectors.get_cloned(selector) == .Some(axis) => {
+                for c in cases {
+                    if c.target < n {
+                        let cand = std.num.max(low, c.value)
+                        let better = match best[c.target] {
+                            .Some(cur) => cand < cur
+                            .None => true
+                        }
+                        if better {
+                            best[c.target] = .Some(cand)
+                            work.push(c.target)
+                        }
+                    }
+                }
+                if first_missing_u32(cases) is .Some(gap) && default_target < n {
+                    let cand = std.num.max(low, gap)
+                    let better = match best[default_target] {
+                        .Some(cur) => cand < cur
+                        .None => true
+                    }
+                    if better {
+                        best[default_target] = .Some(cand)
+                        work.push(default_target)
+                    }
+                }
+            }
+            exit => {
+                for to in exit.targets() {
+                    if to < n {
+                        let better = match best[to] {
+                            .Some(cur) => low < cur
+                            .None => true
+                        }
+                        if better {
+                            best[to] = .Some(low)
+                            work.push(to)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn is_exclusive_table_singleton(row: u64, rows: [ResourceAccess]) -> bool {
+    let a = rows[row]
+    let .Table { offset, index } = a.binding else { return false }
+    if !a.is_singleton() {
+        return false
+    }
+    for n in 0u64..rows.len() {
+        if n == row {
+            continue
+        }
+        let b = rows[n]
+        let .Table { offset: other, index: start } = b.binding else { continue }
+        if offset == other && index >= start {
+            let overlaps = match b.count {
+                .Some(cnt) => (index - start) < cnt
+                .None => true
+            }
+            if overlaps {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Analyze `SV_DispatchThreadID` lower bounds for exclusive singleton table accesses in `shader`.
+pub fn analyze_dispatch_uses(
+    shader: dxil_parse.Shader,
+    access: [ResourceAccess],
+    handles: Map<u64, u64>,
+) -> DispatchUses fails { BindError } {
+    let selectors: Map<u64, u64> = Map.new()
+    for b in shader.blocks {
+        for inst in b.code {
+            if inst.op is .Dx { opcode: 93, callee: _ } && inst.result is .Some(rid) && !inst.args.is_empty() {
+                let axis = try { shader.uint(inst.args[0])? } catch { e => fail BindError.from_parse(e) }
+                selectors.insert(rid, axis.to_u64())
+            }
+        }
+    }
+    let bounds: Vec<Option<[u32; 3]>> = Vec.with_capacity(access.len())
+    for _ in 0u64..access.len() {
+        bounds.push(.None)
+    }
+    for axis in 0u64..3u64 {
+        let mins = dispatch_axis_minimum(shader.blocks, selectors, axis)
+        for b in 0u64..shader.blocks.len() {
+            let .Some(low) = mins[b] else { continue }
+            for inst in shader.blocks[b].code {
+                if inst.result is .Some(rid) && rid < shader.values.len() && shader.values[rid].ty == .Handle {
+                    continue
+                }
+                for aid in inst.args {
+                    if handles.get_cloned(aid) is .Some(row) && row < bounds.len() {
+                        let cur = bounds[row] ?? [std.u32.MAX, std.u32.MAX, std.u32.MAX]
+                        if low < cur[axis] {
+                            cur[axis] = low
+                        }
+                        bounds[row] = .Some(cur)
+                    }
+                }
+            }
+        }
+    }
+    let lower: Vec<DispatchLowerBound> = []
+    for row in 0u64..bounds.len() {
+        if bounds[row] is .Some(lim) {
+            if (lim[0] != 0u32 || lim[1] != 0u32 || lim[2] != 0u32)
+                && is_exclusive_table_singleton(row, access)
+            {
+                lower.push(DispatchLowerBound { row, min_thread_id: lim })
+            }
+        }
+    }
+    DispatchUses { threads: shader.threads, lower }
+}
+
+/// Return row indices proved unreachable for a direct `Dispatch(groups)` with `threads`.
+pub fn DispatchUses.unused_rows(
+    d: DispatchUses,
+    threads: [u32; 3],
+    groups: [u32; 3],
+) -> Vec<u64> {
+    if d.threads[0] != threads[0] || d.threads[1] != threads[1] || d.threads[2] != threads[2] {
+        return []
+    }
+    let extents: [u32; 3] = [0u32; 3]
+    for i in 0u64..3u64 {
+        if groups[i] == 0u32 || groups[i] > MAX_DISPATCH_GROUPS {
+            return []
+        }
+        let .Some(prod) = checked_mul_u32_opt(groups[i], threads[i]) else {
+            return []
+        }
+        extents[i] = prod
+    }
+    let out: Vec<u64> = []
+    for entry in d.lower {
+        if entry.min_thread_id[0] >= extents[0]
+            || entry.min_thread_id[1] >= extents[1]
+            || entry.min_thread_id[2] >= extents[2]
+        {
+            out.push(entry.row)
+        }
+    }
+    out
+}

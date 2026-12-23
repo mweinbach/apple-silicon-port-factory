@@ -1,0 +1,1288 @@
+namespace dxil_bind
+
+// Lean resource binding plan, root-signature resolution, typed-buffer/descriptor
+// slot validation, and `shader_types.ShaderReflection` location extraction
+// (core port of `native_dxil/bindings.rs` and `typed_buffer.rs` descriptor checks).
+//
+// Intentionally omits all off-by-default pass caches, guarded-index ABI fields,
+// packed-filter image metadata, and raster-order layouts.
+
+/// Physical location of a logical DXIL register.
+/// All `offset` values are byte offsets in the top-level argument buffer (`buffer(2)`).
+/// All `index` values count 24-byte `dxbc_core.DescriptorTableEntry` slots.
+@derive(Copy, Eq, Hash, Show)
+pub enum Binding {
+    Root {
+        offset: u32
+    }
+    Constants {
+        offset: u32
+        words: u32
+    }
+    Table {
+        offset: u32
+        index: u32
+    }
+    StaticSampler {
+        offset: u32
+        index: u32
+    }
+    /// Absolute slot index in `ResourceDescriptorHeap` (`buffer(0)`) or
+    /// `SamplerDescriptorHeap` (`buffer(1)`).
+    Heap {
+        index: u32
+    }
+}
+
+/// Strongest LOD contract observed on a sampler selection.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SamplerLod {
+    Unknown
+    Explicit
+    Implicit
+    InstructionBias
+    Gradient
+    ImplicitGradient
+    BiasedGradient
+    DimensionAware
+}
+
+/// Return `true` iff `s` requires a derivative footprint implementation.
+pub fn SamplerLod.has_footprint(s: SamplerLod) -> bool {
+    s is .Gradient | .ImplicitGradient | .BiasedGradient | .DimensionAware
+}
+
+/// Return the stronger of two `SamplerLod` contracts.
+pub fn SamplerLod.join(a: SamplerLod, b: SamplerLod) -> SamplerLod {
+    if a >= b { a } else { b }
+}
+
+/// Resolved access contract for one static or dynamic resource selection.
+/// Direct-heap selections carry `space == u32.MAX` and `register == u32.MAX`.
+/// Non-`Copy` (exceeds 64 bytes).
+@derive(Eq, Show)
+pub struct ResourceAccess {
+    pub class: dxbc_core.DescriptorRangeType
+    pub space: u32
+    pub register: u32
+    pub kind: dxil_parse.ResourceKind
+    pub binding: Binding
+    /// Candidate interval length, or `.None` when no finite bound was proved.
+    pub count: Option<u32>
+    /// SSA value number of a dynamic selector (for diagnostics and `RootIndex` tracing).
+    pub index_value: Option<u32>
+    /// Optional exact selector proof from an immutable inline root constant word.
+    pub root_index: Option<RootIndex>
+    pub nonuniform: bool
+    /// D3D12 descriptor-range or root-descriptor flags (v1.0 defaults expanded).
+    pub flags: u32
+    pub read: bool
+    pub write: bool
+    pub atomic: bool
+    pub globally_coherent: bool
+    pub counter: bool
+    pub sampled: bool
+    pub texel_load: bool
+    pub comparison: bool
+    pub zero_bias: bool
+    pub sampler_lod: SamplerLod
+    /// `Some(true)` if any sample via this sampler passes a defined instruction `MinLOD`;
+    /// `Some(false)` if proved absent; `None` for non-samplers.
+    pub instruction_clamp: Option<bool>
+}
+
+/// Initialize a `ResourceAccess` from a declared `dxil_parse.Resource` and resolved `binding`.
+pub fn ResourceAccess.declared(
+    r: dxil_parse.Resource,
+    binding: Binding,
+    flags: u32,
+    count: Option<u32>,
+) -> ResourceAccess {
+    let is_sampler = r.kind == .Sampler
+    ResourceAccess {
+        class: r.class
+        space: r.space
+        register: r.register
+        kind: r.kind
+        binding
+        count
+        index_value: .None
+        root_index: .None
+        nonuniform: false
+        flags
+        read: false
+        write: false
+        atomic: false
+        globally_coherent: r.globally_coherent
+        counter: r.counter
+        sampled: false
+        texel_load: false
+        comparison: r.comparison_sampler
+        zero_bias: false
+        sampler_lod: if is_sampler { .Explicit } else { .Unknown }
+        instruction_clamp: if is_sampler { .Some(false) } else { .None }
+    }
+}
+
+/// Return `true` iff `a` addresses exactly one statically known, non-coherent slot.
+pub fn ResourceAccess.is_singleton(a: ResourceAccess) -> bool {
+    a.count == .Some(1u32) && a.index_value.is_none() && !a.globally_coherent
+}
+
+/// Return `true` iff `a` samples a 1D, 1D-array, or 3D texture (requiring isotropic LOD per D3D11.3).
+pub fn ResourceAccess.samples_line_or_volume(a: ResourceAccess) -> bool {
+    a.sampled && match a.kind {
+        .Texture1d { .. } | .Texture1dArray { .. } | .Texture3d { .. } => true
+        _ => false
+    }
+}
+
+/// Return `true` iff `a` requires `access::read_write` under strict aliasing rules.
+pub fn ResourceAccess.needs_texture_read_write(a: ResourceAccess, stage: [ResourceAccess]) -> bool {
+    a.needs_texture_read_write_for(stage, false)
+}
+
+/// Return `true` iff `a` requires `access::read_write`. Under `compat`, distinct
+/// singleton non-coherent UAV registers are assumed disjoint.
+pub fn ResourceAccess.needs_texture_read_write_for(
+    a: ResourceAccess,
+    stage: [ResourceAccess],
+    compat: bool,
+) -> bool {
+    if a.class != .Uav {
+        return false
+    }
+    if a.globally_coherent && a.kind.texture_component().is_some() {
+        return true
+    }
+    let a_sing = a.count == .Some(1u32) && !a.globally_coherent
+    if a.kind is .TypedBuffer { .. } {
+        if a.atomic {
+            return false
+        }
+        for other in stage {
+            let b_sing = other.count == .Some(1u32) && !other.globally_coherent
+            let may_alias = !compat
+                || !(a_sing && b_sing && (a.space != other.space || a.register != other.register))
+            if other.class == .Uav
+                && !other.atomic
+                && other.kind is .TypedBuffer { .. }
+                && may_alias
+                && ((a.write && other.texel_load) || (a.texel_load && other.write))
+            {
+                return true
+            }
+        }
+        return false
+    }
+    if a.kind.texture_component().is_none() {
+        return false
+    }
+    if a.atomic {
+        return true
+    }
+    for other in stage {
+        let b_sing = other.count == .Some(1u32) && !other.globally_coherent
+        let may_alias = !compat
+            || !(a_sing && b_sing && (a.space != other.space || a.register != other.register))
+        if other.class == .Uav
+            && other.kind.texture_component().is_some()
+            && may_alias
+            && ((a.write && (other.texel_load || other.atomic)) || (a.texel_load && other.write))
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Return `true` iff `a` uses device atomic 32-bit word accesses given the full `stage` plan.
+pub fn ResourceAccess.uses_atomic_buffer_words(
+    a: ResourceAccess,
+    stage: [ResourceAccess],
+    slot: Option<dxbc_core.DescriptorTableEntry>,
+) -> bool {
+    if !atomic_may_alias(stage, a) {
+        return false
+    }
+    match a.kind {
+        .Raw | .Structured { .. } => true
+        .TypedBuffer { component } if a.class == .Uav => {
+            if slot is .Some(s) {
+                typed_buffer_word_slot(component, s)
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Resolve the half-open candidate descriptor slot span `(first, end)` within a
+/// table/heap of length `slots`. Rejects root bindings and unbounded selections.
+pub fn ResourceAccess.descriptor_range(a: ResourceAccess, slots: u32) -> (u32, u32) fails { BindError } {
+    let first: u32 = match a.binding {
+        .Table { offset: _, index } | .StaticSampler { offset: _, index } | .Heap { index } => index
+        _ => fail .Invalid("root argument has no descriptor slot")
+    }
+    let .Some(cnt) = a.count else {
+        fail .Unsupported("unbounded descriptor selection has no proved extent")
+    }
+    if cnt == 0u32 {
+        fail .Invalid("empty descriptor selection")
+    }
+    let end = first.to_u64() + cnt.to_u64()
+    if end > slots.to_u64() {
+        fail .Unsupported("descriptor span $first..$end exceeds $slots slots")
+    }
+    (first, end.to_u32())
+}
+
+/// Specialize `a` to a single slot using a proved inline root constant `word` at `offset`.
+pub fn ResourceAccess.select_root_word(
+    a: ResourceAccess,
+    offset: u32,
+    word: u32,
+) -> ResourceAccess fails { BindError } {
+    let .Some(p) = a.root_index else {
+        fail .Invalid("missing root index proof")
+    }
+    if !p.valid() || p.offset != offset || a.index_value.is_none() {
+        fail .Invalid("inconsistent root index proof")
+    }
+    let selected = p.evaluate(word)
+    let first: u32 = match a.binding {
+        .Heap { index } => index
+        .Table { .. } => a.register
+        _ => fail .Invalid("root index requires table or heap access")
+    }
+    let .Some(delta) = checked_sub_u32(selected, first) else {
+        fail .Unsupported("root word selects $selected outside the descriptor span")
+    }
+    if a.count is .Some(n) && delta >= n {
+        fail .Unsupported("root word selects $selected outside the descriptor span")
+    }
+    let next = a.clone()
+    match a.binding {
+        .Table { offset: toff, index } => {
+            let .Some(new_idx) = checked_add_u32_opt(index, delta) else {
+                fail .Unsupported("selected table slot overflow")
+            }
+            next.register = selected
+            next.binding = .Table { offset: toff, index: new_idx }
+        }
+        _ => {
+            next.binding = .Heap { index: selected }
+        }
+    }
+    next.count = .Some(1u32)
+    next.root_index = .None
+    next
+}
+
+/// Validate UAV-specific coherence, counter, and binding invariants on `a`.
+pub fn ResourceAccess.check_uav_requirements(a: ResourceAccess) fails { BindError } {
+    check_uav_properties(
+        a.class,
+        a.kind,
+        UavFlags { globally_coherent: a.globally_coherent, counter: a.counter },
+    )?
+    if a.counter && !(a.binding is .Table { .. } || a.binding is .Heap { .. }) {
+        fail .Invalid("a UAV counter needs a descriptor slot")
+    }
+    if a.globally_coherent
+        && !(a.binding is .Root { .. } || a.binding is .Table { .. } || a.binding is .Heap { .. })
+    {
+        fail .Invalid("device-coherent UAV needs a writable binding")
+    }
+    if a.globally_coherent && a.kind.texture_component().is_some() {
+        if a.binding is .Root { .. } {
+            fail .Invalid("device-coherent texture requires a descriptor slot")
+        }
+        if a.atomic {
+            let comp = a.kind.texture_component()
+            let int_comp = comp == .Some(4u32) || comp == .Some(5u32)
+            if !int_comp || !a.read || !a.write || a.sampled {
+                fail .Invalid("device-coherent texture atomic needs a read/write integer UAV")
+            }
+        }
+    }
+}
+
+/// Validate a 24-byte runtime `DescriptorTableEntry` against `a`.
+/// Counter UAVs must be validated via `check_counter_descriptor`.
+pub fn ResourceAccess.check_descriptor(
+    a: ResourceAccess,
+    slot: dxbc_core.DescriptorTableEntry,
+) fails { BindError } {
+    if a.counter {
+        fail .Unsupported("structured UAV counter requires a live atomic counter view")
+    }
+    let null_entry = dxbc_core.DescriptorTableEntry.null()
+    if a.atomic && a.kind.texture_component().is_some() && slot != null_entry {
+        fail .Unsupported("atomic texture requires a live view, format and ShaderAtomic usage check")
+    }
+    if a.instruction_clamp == .Some(true) && (slot.metadata >> 32u64) == 0u64 {
+        fail .Unsupported("instruction MinLOD needs verified sampler limits")
+    }
+    check_descriptor_slot(a, slot)?
+}
+
+/// Validate a shared sampler slot whose high metadata word is clear, using
+/// externally authenticated `limits`.
+pub fn ResourceAccess.check_shared_sampler(
+    a: ResourceAccess,
+    slot: dxbc_core.DescriptorTableEntry,
+    limits: Option<u32>,
+) fails { BindError } {
+    if a.kind != .Sampler
+        || a.instruction_clamp != .Some(true)
+        || (slot.metadata >> 32u64) != 0u64
+        || a.counter
+        || a.atomic
+    {
+        fail .Invalid("expected a shared sampler slot")
+    }
+    let bias = std.f32.from_bits((slot.metadata & 0xFFFF_FFFFu64).to_u32())
+    if !sampler_full_linear(limits) || bias != 0.0f32 {
+        fail .Unsupported("instruction MinLOD needs verified full-range linear sampler limits")
+    }
+    check_descriptor_slot(a, slot)?
+}
+
+/// Validate a structured UAV counter descriptor against `view` and return the
+/// GPU virtual address of its counter word.
+pub fn ResourceAccess.check_counter_descriptor(
+    a: ResourceAccess,
+    slot: dxbc_core.DescriptorTableEntry,
+    view: CounterView,
+) -> u64 fails { BindError } {
+    a.check_uav_requirements()?
+    let .Structured { stride } = a.kind else {
+        fail .Invalid("expected structured counter UAV")
+    }
+    let bytes = slot.metadata & dxbc_core.BUF_SIZE_MASK
+    let index = (slot.metadata >> dxbc_core.TEX_VIEW_OFFSET) & dxbc_core.TEX_VIEW_MASK
+    let expected_meta = dxbc_core.buffer_metadata(bytes, index.to_u32(), false)
+    if !a.counter
+        || slot.metadata != expected_meta
+        || bytes == 0u64
+        || stride == 0u32
+        || (bytes % stride.to_u64()) != 0u64
+        || slot.gpu_va == 0u64
+        || (slot.gpu_va % 4u64) != 0u64
+        || checked_add_u64_opt(slot.gpu_va, bytes).is_none()
+        || view.id == 0u64
+        || slot.texture_view_id != view.id
+        || index >= view.words
+        || view.base == 0u64
+        || (view.base % 4u64) != 0u64
+    {
+        fail .Unsupported("missing or incompatible structured UAV counter descriptor")
+    }
+    let .Some(delta) = checked_mul_u64_opt(index, 4u64) else {
+        fail .Invalid("counter address overflow")
+    }
+    let .Some(addr) = checked_add_u64_opt(view.base, delta) else {
+        fail .Invalid("counter address overflow")
+    }
+    addr
+}
+
+priv fn check_descriptor_slot(
+    a: ResourceAccess,
+    slot: dxbc_core.DescriptorTableEntry,
+) fails { BindError } {
+    if !(a.binding is .Table { .. } || a.binding is .StaticSampler { .. } || a.binding is .Heap { .. }) {
+        fail .Invalid("root argument has no descriptor slot")
+    }
+    let low = (slot.metadata & 0xFFFF_FFFFu64).to_u32()
+    let high = slot.metadata >> 32u64
+    let null_entry = dxbc_core.DescriptorTableEntry.null()
+    match a.kind {
+        .TypedBuffer { component } => {
+            if !(a.binding is .Table { .. } || a.binding is .Heap { .. })
+                || a.sampled
+                || a.comparison
+                || a.zero_bias
+                || (a.write && a.class != .Uav)
+                || (a.texel_load && !a.read)
+            {
+                fail .Invalid("inconsistent typed buffer access")
+            }
+            if a.atomic {
+                check_typed_buffer_atomic_descriptor(a, component, slot)?
+            } else {
+                check_typed_buffer_descriptor(a.class, component, slot)?
+            }
+        }
+        .AccelerationStructure => {
+            fail .Unsupported("excluded feature: raytracing / ray_query (acceleration structure)")
+        }
+        .Sampler => {
+            let bias = std.f32.from_bits(low)
+            if a.zero_bias && bias != 0.0f32 {
+                fail .Unsupported("nonzero sampler bias with explicit gradients")
+            }
+            if a.sampler_lod.has_footprint() && high == 0u64 && bias != 0.0f32 {
+                fail .Unsupported("MipLODBias requires representable native sampler limits")
+            }
+            if slot.gpu_va == 0u64
+                || !sampler_slot_valid(slot.texture_view_id, high.to_u32(), a.comparison)
+                || !std.f32.is_finite(bias)
+            {
+                fail .Unsupported("descriptor encoding for Sampler")
+            }
+        }
+        .Texture1d { .. }
+        | .Texture1dArray { .. }
+        | .Texture2d { .. }
+        | .Texture2dArray { .. }
+        | .Texture3d { .. }
+        | .TextureCube { .. }
+        | .TextureCubeArray { .. } => {
+            if slot == null_entry {
+                return
+            }
+            if std.f32.from_bits(low) != 0.0f32 {
+                fail .Unsupported("nonzero texture ResourceMinLODClamp")
+            }
+            if high != 0u64 {
+                fail .Unsupported("excluded feature: packed_filter texture metadata")
+            }
+            if slot.gpu_va != 0u64 || slot.texture_view_id == 0u64 {
+                fail .Unsupported("descriptor encoding for ${std.text.show(a.kind)}")
+            }
+        }
+        .Structured { stride } => {
+            if slot == null_entry {
+                return
+            }
+            if slot.gpu_va == 0u64
+                || (slot.gpu_va % 4u64) != 0u64
+                || slot.texture_view_id != 0u64
+                || high != 0u64
+                || stride == 0u32
+                || (low % stride) != 0u32
+            {
+                fail .Unsupported("descriptor encoding for Structured buffer")
+            }
+        }
+        .Raw | .ConstantBuffer { .. } => {
+            if slot == null_entry {
+                return
+            }
+            if slot.gpu_va == 0u64
+                || (slot.gpu_va % 4u64) != 0u64
+                || slot.texture_view_id != 0u64
+                || high != 0u64
+                || (low % 4u32) != 0u32
+            {
+                fail .Unsupported("descriptor encoding for ${std.text.show(a.kind)}")
+            }
+        }
+    }
+}
+
+// --- Typed buffer descriptor validation (reusing `dxbc_core.SwTypedFormat`) ---
+
+@derive(Copy, Eq)
+priv enum TypedChannel {
+    Sint
+    Uint
+    Float
+    Snorm
+    Unorm
+}
+
+priv fn typed_channel_from_dxil(component: u32) -> TypedChannel fails { BindError } {
+    match component {
+        4 => .Sint
+        5 => .Uint
+        9 => .Float
+        13 => .Snorm
+        14 => .Unorm
+        _ => fail .Unsupported("typed buffer component $component")
+    }
+}
+
+priv fn sw_format_channel(fmt: dxbc_core.SwTypedFormat) -> Option<TypedChannel> {
+    match fmt {
+        .R32Sint | .R32G32Sint | .R32G32B32Sint | .R32G32B32A32Sint
+            | .R16Sint | .R16G16Sint | .R16G16B16A16Sint
+            | .R8Sint | .R8G8Sint | .R8G8B8A8Sint => .Some(.Sint)
+        .R32Uint | .R32G32Uint | .R32G32B32Uint | .R32G32B32A32Uint
+            | .R16Uint | .R16G16Uint | .R16G16B16A16Uint
+            | .R8Uint | .R8G8Uint | .R8G8B8A8Uint | .R10G10B10A2Uint => .Some(.Uint)
+        .R32Float | .R32G32Float | .R32G32B32Float | .R32G32B32A32Float
+            | .R16Float | .R16G16Float | .R16G16B16A16Float | .R11G11B10Float => .Some(.Float)
+        .R8Snorm | .R8G8Snorm | .R8G8B8A8Snorm
+            | .R16Snorm | .R16G16Snorm | .R16G16B16A16Snorm => .Some(.Snorm)
+        .R8Unorm | .R8G8Unorm | .R8G8B8A8Unorm
+            | .R16Unorm | .R16G16Unorm | .R16G16B16A16Unorm
+            | .R10G10B10A2Unorm | .B8G8R8A8Unorm | .B8G8R8X8Unorm => .Some(.Unorm)
+        _ => .None
+    }
+}
+
+priv fn typed_channel_is_float(c: TypedChannel) -> bool {
+    c is .Float | .Snorm | .Unorm
+}
+
+/// Return `true` iff `slot` encodes a valid R32_SINT/R32_UINT writable word UAV range.
+pub fn typed_buffer_word_slot(component: u32, slot: dxbc_core.DescriptorTableEntry) -> bool {
+    let signed = if component == 4u32 {
+        true
+    } else if component == 5u32 {
+        false
+    } else {
+        return false
+    }
+    let fmt = if signed { dxbc_core.SwTypedFormat.R32Sint } else { dxbc_core.SwTypedFormat.R32Uint }
+    let native_tag = dxbc_core.buffer_metadata_word_uav(0u64, signed)
+    let sw_tag = dxbc_core.buffer_metadata_sw(0u64, fmt, dxbc_core.DEFAULT_SWIZZLE)
+    let bytes = slot.metadata & dxbc_core.BUF_SIZE_MASK
+    let tag = if slot.texture_view_id == 0u64 {
+        sw_tag
+    } else {
+        native_tag | (slot.metadata & (dxbc_core.TEX_VIEW_MASK << dxbc_core.TEX_VIEW_OFFSET))
+    }
+    slot.metadata == (tag | bytes)
+        && bytes != 0u64
+        && (bytes % 4u64) == 0u64
+        && slot.gpu_va != 0u64
+        && (slot.gpu_va % 4u64) == 0u64
+        && checked_add_u64_opt(slot.gpu_va, bytes).is_some()
+}
+
+priv fn check_typed_buffer_atomic_descriptor(
+    a: ResourceAccess,
+    component: u32,
+    slot: dxbc_core.DescriptorTableEntry,
+) fails { BindError } {
+    if a.class != .Uav || !a.read || !a.write || (component != 4u32 && component != 5u32) {
+        fail .Unsupported("typed interlocked requires an integer read/write UAV")
+    }
+    if slot != dxbc_core.DescriptorTableEntry.null() && !typed_buffer_word_slot(component, slot) {
+        fail .Unsupported("typed interlocked requires an exact matching R32_UINT/SINT UAV word range")
+    }
+}
+
+/// Validate a 24-byte typed-buffer `DescriptorTableEntry` against DXIL `class` and `component`.
+pub fn check_typed_buffer_descriptor(
+    class: dxbc_core.DescriptorRangeType,
+    component: u32,
+    slot: dxbc_core.DescriptorTableEntry,
+) fails { BindError } {
+    let channels = typed_channel_from_dxil(component)?
+    if class != .Srv && class != .Uav {
+        fail .Invalid("typed buffer must be an SRV or UAV")
+    }
+    if slot == dxbc_core.DescriptorTableEntry.null() {
+        return
+    }
+    if class == .Uav && typed_buffer_word_slot(component, slot) {
+        return
+    }
+    let meta = slot.metadata
+    let size = meta & dxbc_core.BUF_SIZE_MASK
+    let tag = (meta >> dxbc_core.SW_FORMAT_OFFSET) & dxbc_core.SW_FORMAT_MASK
+    if slot.gpu_va == 0u64 || size == 0u64 {
+        fail .Unsupported("empty non-null typed buffer descriptor")
+    }
+    if checked_add_u64_opt(slot.gpu_va, size).is_none() {
+        fail .Unsupported("typed buffer address overflow")
+    }
+    let mapping = ((meta >> dxbc_core.SWIZZLE_OFFSET) & dxbc_core.SWIZZLE_MASK).to_u32()
+    if tag == 0u64 && mapping == 0u32 {
+        let prefix = ((meta >> dxbc_core.TEX_VIEW_OFFSET) & dxbc_core.TEX_VIEW_MASK).to_u32()
+        if slot.texture_view_id == 0u64 || meta != dxbc_core.buffer_metadata(size, prefix, true) {
+            fail .Unsupported("native typed buffer descriptor encoding")
+        }
+        return
+    }
+    let code = if tag == 0u64 { mapping.to_u64() } else { tag }
+    if code > 255u64 {
+        fail .Unsupported("unsupported typed buffer format tag $code")
+    }
+    let .Some(fmt) = dxbc_core.SwTypedFormat.from_raw(code.to_u8()) else {
+        fail .Unsupported("unsupported typed buffer format tag $code")
+    }
+    let .Some(storage) = sw_format_channel(fmt) else {
+        fail .Unsupported("unsupported typed buffer format tag $code")
+    }
+    if storage != channels && !(channels == .Float && typed_channel_is_float(storage)) {
+        fail .Unsupported("typed buffer component $component with ${std.text.show(fmt)}")
+    }
+    let bpe = fmt.bpe()
+    let align = std.num.min(bpe, 4u64)
+    if tag == 0u64 {
+        let prefix = ((meta >> dxbc_core.TEX_VIEW_OFFSET) & dxbc_core.TEX_VIEW_MASK).to_u32()
+        if class != .Srv
+            || slot.texture_view_id == 0u64
+            || meta != dxbc_core.buffer_metadata_mapped_with_prefix(size, fmt, prefix)
+            || (slot.gpu_va % align) != 0u64
+            || (size != dxbc_core.BUF_SIZE_MASK && (size % bpe) != 0u64)
+        {
+            fail .Unsupported("mapped native typed buffer descriptor encoding")
+        }
+        return
+    }
+    let ro_uav_fmt = fmt is .R32G32B32Float | .R32G32B32Sint | .R32G32B32Uint | .B8G8R8X8Unorm
+    if class == .Uav && (mapping != dxbc_core.DEFAULT_SWIZZLE || ro_uav_fmt) {
+        fail .Unsupported("swizzled or read-only typed buffer UAV")
+    }
+    if size == dxbc_core.BUF_SIZE_MASK && bpe > 1u64 {
+        fail .Unsupported("ambiguous saturated software typed buffer size")
+    }
+    let bad_swizzle = for i in 0u32..4u32 {
+        if ((mapping >> (3u32 * i)) & 7u32) > 5u32 {
+            break true
+        }
+    } else {
+        false
+    }
+    if slot.texture_view_id != 0u64
+        || meta != dxbc_core.buffer_metadata_sw(size, fmt, mapping)
+        || bad_swizzle
+        || (size % bpe) != 0u64
+        || (slot.gpu_va % align) != 0u64
+    {
+        fail .Unsupported("software typed buffer descriptor encoding")
+    }
+}
+
+// --- Root argument buffer layout & `BindingPlan` ---
+
+/// Inline 32-bit root constant parameter in the top-level argument buffer.
+@derive(Copy, Eq, Hash, Show)
+pub struct RootConstantRange {
+    pub param_index: u32
+    pub offset: u32
+    pub visibility: u32
+    pub shader_register: u32
+    pub register_space: u32
+    pub num_32bit_values: u32
+}
+
+/// Inline root CBV/SRV/UAV descriptor parameter in the top-level argument buffer.
+@derive(Copy, Eq, Hash, Show)
+pub struct RootDescriptorSlot {
+    pub param_index: u32
+    pub offset: u32
+    pub visibility: u32
+    pub kind: dxbc_core.RootDescriptorKind
+    pub shader_register: u32
+    pub register_space: u32
+    /// Expanded v1.1+ root-descriptor flags.
+    pub flags: u32
+}
+
+/// Descriptor-table root parameter summary in the top-level argument buffer.
+/// Non-`Copy` (carries `Vec<dxbc_core.TableRangeLayout>`).
+@derive(Eq, Show)
+pub struct RootTableSummary {
+    pub param_index: u32
+    pub offset: u32
+    pub visibility: u32
+    pub sampler: bool
+    pub ranges: Vec<dxbc_core.TableRangeLayout>
+}
+
+/// Top-level Metal argument buffer layout anchored at `dxbc_core.ARGUMENT_BUFFER_BIND_POINT` (`2`),
+/// together with SM 6.6 direct-heap bind points (`0` and `1`) and resolved static samplers.
+/// Non-`Copy`.
+@derive(Eq, Show)
+pub struct RootArgumentLayout {
+    pub bind_point: u64
+    pub resource_heap_bind_point: u64
+    pub sampler_heap_bind_point: u64
+    pub size: u32
+    pub flags: u32
+    pub has_resource_heap: bool
+    pub has_sampler_heap: bool
+    pub uses_resource_heap: bool
+    pub uses_sampler_heap: bool
+    pub layout: Option<dxbc_core.RootSignatureLayout>
+    pub constants: Vec<RootConstantRange>
+    pub descriptors: Vec<RootDescriptorSlot>
+    pub tables: Vec<RootTableSummary>
+    pub static_samplers: Vec<ResolvedStaticSampler>
+}
+
+/// Construct an empty `RootArgumentLayout` (no explicit root signature supplied).
+pub fn RootArgumentLayout.empty() -> RootArgumentLayout {
+    RootArgumentLayout {
+        bind_point: dxbc_core.ARGUMENT_BUFFER_BIND_POINT
+        resource_heap_bind_point: dxbc_core.DESCRIPTOR_HEAP_BIND_POINT
+        sampler_heap_bind_point: dxbc_core.SAMPLER_HEAP_BIND_POINT
+        size: 0u32
+        flags: 0u32
+        has_resource_heap: false
+        has_sampler_heap: false
+        uses_resource_heap: false
+        uses_sampler_heap: false
+        layout: .None
+        constants: []
+        descriptors: []
+        tables: []
+        static_samplers: []
+    }
+}
+
+/// Complete, lean binding and memory plan consumed by `dxil-opt` and `dxil-emit`.
+/// Non-`Copy`.
+@derive(Eq, Show)
+pub struct BindingPlan {
+    pub stage: shader_types.ShaderStage
+    pub visibility: u32
+    pub root: RootArgumentLayout
+    pub access: Vec<ResourceAccess>
+    /// SSA handle value ID -> index into `access`.
+    pub handles: Map<u64, u64>
+    /// SSA handle value IDs authorized to execute `bufferUpdateCounter`.
+    pub counter_handles: Set<u64>
+    pub arrays: Vec<ArrayLayout>
+    /// Verified load lane masks from `dxil_parse.VerifyPlan`.
+    pub load_lanes: Map<u64, u32>
+    /// Block visit order (RPO followed by unreachable blocks) from `dxil_parse.VerifyPlan`.
+    pub order: Vec<u64>
+    /// Unproved `undef` PHI incoming edges from `dxil_parse.VerifyPlan`.
+    pub undef_phi_edges: Vec<dxil_parse.UndefPhiEdge>
+    pub memory: MemoryLayout
+    pub uav_ordering: UavOrdering
+    pub pixel_outputs: Option<PixelOutputPlan>
+    pub config: StageEmitConfig
+    pub reflection: shader_types.ShaderReflection
+    /// Top-level argument buffer locations sorted by `top_level_offset`.
+    pub locations: Vec<shader_types.ResourceLocation>
+    /// Optimization side-table (starts as `OptHints.empty()`).
+    pub hints: OptHints
+}
+
+/// Return the `(is_sampler, bind_point)` pairs for SM 6.6 direct heaps actually used by `plan`.
+pub fn BindingPlan.used_heaps(plan: BindingPlan) -> Vec<(bool, u64)> {
+    let out: Vec<(bool, u64)> = []
+    if plan.root.uses_resource_heap {
+        out.push((false, dxbc_core.DESCRIPTOR_HEAP_BIND_POINT))
+    }
+    if plan.root.uses_sampler_heap {
+        out.push((true, dxbc_core.SAMPLER_HEAP_BIND_POINT))
+    }
+    out
+}
+
+/// Return `true` iff `plan` requires the top-level argument buffer at `buffer(2)`.
+pub fn BindingPlan.needs_root_buffer(plan: BindingPlan) -> bool {
+    !plan.locations.is_empty()
+}
+
+/// Return `true` iff `plan` actually indexes either SM 6.6 direct heap.
+pub fn BindingPlan.is_heap_directly_indexed(plan: BindingPlan) -> bool {
+    plan.root.uses_resource_heap || plan.root.uses_sampler_heap
+}
+
+/// Fail with `.Unsupported` if `plan` carries any unproved `undef` PHI edge.
+pub fn BindingPlan.require_no_undef_phi(plan: BindingPlan) fails { BindError } {
+    if !plan.undef_phi_edges.is_empty() {
+        let first = plan.undef_phi_edges[0]
+        fail BindError.Unsupported("unproved undef PHI operand %${first.value}")
+            .at(first.loc.to_string())
+    }
+}
+
+/// Return a clone of the top-level reflection `ResourceLocation` entries sorted by offset.
+pub fn BindingPlan.stage_locations(plan: BindingPlan) -> Vec<shader_types.ResourceLocation> {
+    plan.locations.clone()
+}
+
+priv struct BuiltBindings {
+    pub root: RootArgumentLayout
+    pub access: Vec<ResourceAccess>
+    pub handles: Map<u64, u64>
+    pub counter_handles: Set<u64>
+    pub arrays: Vec<ArrayLayout>
+    pub load_lanes: Map<u64, u32>
+    pub order: Vec<u64>
+    pub undef_phi_edges: Vec<dxil_parse.UndefPhiEdge>
+    pub locations: Vec<shader_types.ResourceLocation>
+}
+
+priv fn build_root_layout(
+    rs: dxbc_core.RootSignatureDesc,
+) -> (dxbc_core.RootSignatureLayout, RootArgumentLayout) fails { BindError } {
+    if (rs.flags & dxbc_core.RS_LOCAL_ROOT_SIGNATURE) != 0u32 {
+        fail .Invalid("local signature as global root")
+    }
+    for p in rs.parameters {
+        if p.kind is .DescriptorTable(ranges) {
+            check_descriptor_table(ranges)?
+        }
+    }
+    let layout = try {
+        dxbc_core.RootSignatureLayout.compute(rs)?
+    } catch {
+        e => fail BindError.from_dxbc(e)
+    }
+    let v10 = rs.version == .V1_0
+    let constants: Vec<RootConstantRange> = []
+    let descriptors: Vec<RootDescriptorSlot> = []
+    let tables: Vec<RootTableSummary> = []
+    for i in 0u64..layout.parameters.len() {
+        let lp = layout.parameters[i]
+        let dp = rs.parameters[i]
+        match lp.kind {
+            .Constants { shader_register, register_space, num_32bit_values } => {
+                constants.push(RootConstantRange {
+                    param_index: i.to_u32()
+                    offset: lp.offset
+                    visibility: lp.visibility
+                    shader_register
+                    register_space
+                    num_32bit_values
+                })
+            }
+            .Descriptor { kind, shader_register, register_space } => {
+                let raw_flags = if dp.kind is .Descriptor(_, d) { d.flags } else { 0u32 }
+                let eff_flags = if v10 {
+                    dxbc_core.ROOT_DESCRIPTOR_V1_0_DEFAULT
+                } else {
+                    raw_flags
+                }
+                descriptors.push(RootDescriptorSlot {
+                    param_index: i.to_u32()
+                    offset: lp.offset
+                    visibility: lp.visibility
+                    kind
+                    shader_register
+                    register_space
+                    flags: eff_flags
+                })
+            }
+            .DescriptorTable { sampler, ranges } => {
+                tables.push(RootTableSummary {
+                    param_index: i.to_u32()
+                    offset: lp.offset
+                    visibility: lp.visibility
+                    sampler
+                    ranges: ranges.clone()
+                })
+            }
+        }
+    }
+    let static_samplers = resolve_static_samplers(rs, layout)?
+    let arg_layout = RootArgumentLayout {
+        bind_point: dxbc_core.ARGUMENT_BUFFER_BIND_POINT
+        resource_heap_bind_point: dxbc_core.DESCRIPTOR_HEAP_BIND_POINT
+        sampler_heap_bind_point: dxbc_core.SAMPLER_HEAP_BIND_POINT
+        size: layout.size
+        flags: rs.flags
+        has_resource_heap: (rs.flags & dxbc_core.RS_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) != 0u32
+        has_sampler_heap: (rs.flags & dxbc_core.RS_SAMPLER_HEAP_DIRECTLY_INDEXED) != 0u32
+        uses_resource_heap: false
+        uses_sampler_heap: false
+        layout: .Some(layout.clone())
+        constants
+        descriptors
+        tables
+        static_samplers
+    }
+    (layout, arg_layout)
+}
+
+priv fn check_singleton_resource(r: dxil_parse.Resource) fails { BindError } {
+    if r.upper != .Some(r.register) {
+        fail .Unsupported(
+            "descriptor array requires a table range, not root arguments or static samplers",
+        )
+    }
+}
+
+priv fn range_contains_reg(r: dxil_parse.Resource, reg: u32) -> bool {
+    reg >= r.register && reg <= (r.upper ?? std.u32.MAX)
+}
+
+priv fn root_descriptor_class(kind: dxbc_core.RootDescriptorKind) -> dxbc_core.DescriptorRangeType {
+    match kind {
+        .Cbv => .Cbv
+        .Srv => .Srv
+        .Uav => .Uav
+    }
+}
+
+/// Find all visible root-signature candidates matching declared resource `r`.
+pub fn resolve_resource_candidates(
+    r: dxil_parse.Resource,
+    desc: dxbc_core.RootSignatureDesc,
+    layout: dxbc_core.RootSignatureLayout,
+    visibility: u32,
+) -> Vec<(Binding, u32, Option<u32>)> fails { BindError } {
+    let deny: u32 = if visibility == 0u32 {
+        0u32
+    } else if visibility >= 1u32 && visibility <= 5u32 {
+        1u32 << visibility
+    } else if visibility == 6u32 || visibility == 7u32 {
+        1u32 << (visibility + 2u32)
+    } else {
+        fail .Invalid("unknown stage visibility $visibility")
+    }
+    if (desc.flags & deny) != 0u32 {
+        fail .Invalid("root denies stage visibility $visibility")
+    }
+    let found: Vec<(Binding, u32, Option<u32>)> = []
+    let v10 = desc.version == .V1_0
+    if layout.parameters.len() != desc.parameters.len() {
+        fail .Invalid("root signature layout parameter count mismatch")
+    }
+    for i in 0u64..layout.parameters.len() {
+        let lp = layout.parameters[i]
+        let dp = desc.parameters[i]
+        if lp.visibility != 0u32 && lp.visibility != visibility {
+            continue
+        }
+        let offset = lp.offset
+        match lp.kind {
+            .Constants { shader_register, register_space, num_32bit_values } => {
+                if r.class == .Cbv && range_contains_reg(r, shader_register) && register_space == r.space {
+                    check_singleton_resource(r)?
+                    found.push((.Constants { offset, words: num_32bit_values }, 0u32, .Some(1u32)))
+                }
+            }
+            .Descriptor { kind, shader_register, register_space } => {
+                if root_descriptor_class(kind) == r.class
+                    && range_contains_reg(r, shader_register)
+                    && register_space == r.space
+                {
+                    check_singleton_resource(r)?
+                    if r.counter {
+                        fail .Invalid("a UAV counter cannot use a root address")
+                    }
+                    if r.kind.texture_component().is_some() {
+                        fail .Invalid("texture requires a table")
+                    }
+                    if r.kind is .TypedBuffer { .. } {
+                        fail .Invalid("typed buffer requires a descriptor table")
+                    }
+                    let .Descriptor(_, d) = dp.kind else {
+                        fail .Invalid("root descriptor layout mismatch")
+                    }
+                    let flags = if v10 {
+                        dxbc_core.ROOT_DESCRIPTOR_V1_0_DEFAULT
+                    } else {
+                        validate_descriptor_flags(d.flags, .None)?
+                    }
+                    found.push((.Root { offset }, flags, .Some(1u32)))
+                }
+            }
+            .DescriptorTable { sampler: _, ranges } => {
+                let .DescriptorTable(declared) = dp.kind else {
+                    fail .Invalid("descriptor table layout mismatch")
+                }
+                if ranges.len() != declared.len() {
+                    fail .Invalid("descriptor table layout mismatch")
+                }
+                for j in 0u64..ranges.len() {
+                    let .Some((index, count)) = table_span(r, ranges[j])? else {
+                        continue
+                    }
+                    let flags = if !v10 {
+                        validate_descriptor_flags(declared[j].flags, .Some(r.class))?
+                    } else if r.class == .Sampler {
+                        dxbc_core.DESCRIPTOR_RANGE_V1_0_DEFAULT_SAMPLER
+                    } else {
+                        dxbc_core.DESCRIPTOR_RANGE_V1_0_DEFAULT_CBV_SRV_UAV
+                    }
+                    found.push((.Table { offset, index }, flags, count))
+                }
+            }
+        }
+    }
+    if r.class == .Sampler {
+        for i in 0u64..desc.static_samplers.len() {
+            let s = desc.static_samplers[i]
+            if (s.visibility == 0u32 || s.visibility == visibility)
+                && s.register_space == r.space
+                && range_contains_reg(r, s.shader_register)
+            {
+                check_singleton_resource(r)?
+                if s.flags != 0u32 {
+                    fail .Unsupported("static sampler flags ${fmt_hex_u32(s.flags)}")
+                }
+                let .Some(table) = layout.static_samplers else {
+                    fail .Invalid("missing static sampler table")
+                }
+                found.push((.StaticSampler { offset: table.offset, index: i.to_u32() }, 0u32, .Some(1u32)))
+            }
+        }
+    }
+    found
+}
+
+/// Resolve a single unique visible binding for declared resource `r`.
+pub fn resolve_resource(
+    r: dxil_parse.Resource,
+    desc: dxbc_core.RootSignatureDesc,
+    layout: dxbc_core.RootSignatureLayout,
+    visibility: u32,
+) -> (Binding, u32, Option<u32>) fails { BindError } {
+    if (desc.flags & dxbc_core.RS_LOCAL_ROOT_SIGNATURE) != 0u32 {
+        fail .Invalid("local signature as global root")
+    }
+    let found = resolve_resource_candidates(r, desc, layout, visibility)?
+    if found.len() != 1u64 {
+        fail .Invalid(
+            "${found.len()} visible bindings for ${std.text.show(r.class)} register ${r.register} space ${r.space}",
+        )
+    }
+    found[0]
+}
+
+priv fn require_resolved_handle(handles: Map<u64, u64>, id: u64) -> u64 fails { BindError } {
+    let .Some(idx) = handles.get_cloned(id) else {
+        fail .Invalid("unresolved handle %$id")
+    }
+    idx
+}
+
+priv fn record_sampler_clamp(
+    mut access: Vec<ResourceAccess>,
+    smp_idx: u64,
+    has_clamp: bool,
+) {
+    if has_clamp {
+        access[smp_idx].instruction_clamp = .Some(true)
+    } else if access[smp_idx].instruction_clamp.is_none() {
+        access[smp_idx].instruction_clamp = .Some(false)
+    }
+}
+
+priv fn accumulate_usage(
+    shader: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+    op: u32,
+    handles: Map<u64, u64>,
+    counter_handles: Set<u64>,
+    mut access: Vec<ResourceAccess>,
+) fails { BindError } {
+    let a = inst.args
+    if op == 59u32 {
+        let n = require_resolved_handle(handles, a[0])?
+        access[n].read = true
+    } else if op == 68u32 || op == 139u32 {
+        let n = require_resolved_handle(handles, a[0])?
+        access[n].read = true
+        if access[n].kind is .TypedBuffer { .. } {
+            access[n].texel_load = true
+        }
+    } else if op == 69u32 || op == 140u32 {
+        let n = require_resolved_handle(handles, a[0])?
+        access[n].write = true
+    } else if op == 70u32 {
+        let n = require_resolved_handle(handles, a[0])?
+        if !access[n].counter || !counter_handles.contains(a[0]) {
+            fail .Invalid("bufferUpdateCounter requires a structured UAV with a counter")
+        }
+        access[n].read = true
+        access[n].write = true
+    } else if op == 78u32 || op == 79u32 {
+        let n = require_resolved_handle(handles, a[0])?
+        access[n].read = true
+        access[n].write = true
+        access[n].atomic = true
+    } else if op == 60u32 || op == 61u32 || op == 62u32 {
+        let tex = require_resolved_handle(handles, a[0])?
+        let smp = require_resolved_handle(handles, a[1])?
+        access[tex].read = true
+        access[tex].sampled = true
+        access[smp].read = true
+        let lod: SamplerLod = if op == 60u32 {
+            .Implicit
+        } else if op == 61u32 {
+            .InstructionBias
+        } else {
+            .Explicit
+        }
+        access[smp].sampler_lod = access[smp].sampler_lod.join(lod)
+        if op == 60u32 && a.len() >= 10u64 {
+            record_sampler_clamp(mut access, smp, !shader.undef(a[9]))
+        } else if op == 61u32 && a.len() >= 11u64 {
+            record_sampler_clamp(mut access, smp, !shader.undef(a[10]))
+        }
+    } else if op == 63u32 {
+        let tex = require_resolved_handle(handles, a[0])?
+        let smp = require_resolved_handle(handles, a[1])?
+        access[tex].read = true
+        access[tex].sampled = true
+        access[smp].read = true
+        access[smp].sampler_lod = access[smp].sampler_lod.join(.Gradient)
+        if a.len() >= 16u64 {
+            record_sampler_clamp(mut access, smp, !shader.undef(a[15]))
+        }
+    } else if op == 64u32 || op == 65u32 {
+        let tex = require_resolved_handle(handles, a[0])?
+        let smp = require_resolved_handle(handles, a[1])?
+        access[tex].read = true
+        access[tex].sampled = true
+        access[tex].comparison = true
+        access[smp].read = true
+        let lod: SamplerLod = if op == 64u32 { .Implicit } else { .Explicit }
+        access[smp].sampler_lod = access[smp].sampler_lod.join(lod)
+    } else if op == 66u32 {
+        let tex = require_resolved_handle(handles, a[0])?
+        access[tex].read = true
+        access[tex].texel_load = true
+    } else if op == 67u32 {
+        let tex = require_resolved_handle(handles, a[0])?
+        access[tex].write = true
+    } else if op == 72u32 {
+        let n = require_resolved_handle(handles, a[0])?
+        access[n].read = true
+    } else if op == 73u32 {
+        let tex = require_resolved_handle(handles, a[0])?
+        let smp = require_resolved_handle(handles, a[1])?
+        access[tex].read = true
+        access[tex].sampled = true
+        access[smp].read = true
+        access[smp].sampler_lod = access[smp].sampler_lod.join(.Explicit)
+    }
+}
+
+priv fn build_bindings(
+    shader: dxil_parse.Shader,
+    move verify_plan: dxil_parse.VerifyPlan,
+    root_sig_opt: Option<dxbc_core.RootSignatureDesc>,
+    visibility: u32,
+) -> BuiltBindings fails { BindError } {
+    let root_layout_opt: Option<dxbc_core.RootSignatureLayout> = .None
+    let root = RootArgumentLayout.empty()
+    if root_sig_opt is .Some(rs) {
+        let (rl, al) = build_root_layout(rs)?
+        root_layout_opt = .Some(move rl)
+        root = move al
+    }
+    let access: Vec<ResourceAccess> = Vec.with_capacity(shader.resources.len())
+    let loc_map: Map<u32, shader_types.ResourceLocation> = Map.new()
+    for r in shader.resources {
+        let .Some(rs) = root_sig_opt else {
+            fail .Unsupported(
+                "resources require an explicit root signature (linear layout unavailable)",
+            )
+        }
+        let .Some(rl) = root_layout_opt else {
+            fail .Invalid("missing root signature layout")
+        }
+        let (binding, flags, count) = resolve_resource(r, rs, rl, visibility)?
+        let (offset, size_bytes, res_type): (u32, u64, shader_types.ResourceType) = match binding {
+            .Constants { offset, words } => (offset, words.to_u64() * 4u64, .Constant)
+            .Root { offset } => {
+                let rt: shader_types.ResourceType = match r.class {
+                    .Cbv => .Cbv
+                    .Srv => .Srv
+                    .Uav => .Uav
+                    .Sampler => fail .Invalid("root sampler")
+                }
+                (offset, 8u64, rt)
+            }
+            .Table { offset, index: _ } | .StaticSampler { offset, index: _ } => (offset, 8u64, .Table)
+            .Heap { .. } => fail .Invalid("direct heap in root layout")
+        }
+        if !loc_map.contains(offset) {
+            let is_table = res_type == .Table
+            loc_map.insert(
+                offset,
+                shader_types.ResourceLocation {
+                    resource_type: res_type
+                    space: if is_table { std.u32.MAX } else { r.space }
+                    slot: if is_table { std.u32.MAX } else { r.register }
+                    top_level_offset: offset
+                    size_bytes
+                    name: if is_table { "" } else { r.name.clone() }
+                },
+            )
+        }
+        access.push(ResourceAccess.declared(r, binding, flags, count))
+    }
+
+    let sel = HandleSelections.new(verify_plan.root_flags)
+    let handles: Map<u64, u64> = Map.new()
+    for b in verify_plan.order {
+        for inst in shader.blocks[b].code {
+            let .Dx { opcode, callee: _ } = inst.op else { continue }
+            if opcode == 57u32 || (opcode >= 216u32 && opcode <= 218u32) {
+                try {
+                    resolve_handle_inst(shader, inst, opcode, mut sel, mut access, mut handles)?
+                } catch {
+                    e => fail e.at(inst.loc.to_string())
+                }
+            }
+        }
+    }
+    for b in verify_plan.order {
+        for inst in shader.blocks[b].code {
+            let .Dx { opcode, callee: _ } = inst.op else { continue }
+            try {
+                accumulate_usage(shader, inst, opcode, handles, sel.counter_handles, mut access)?
+            } catch {
+                e => fail e.at(inst.loc.to_string())
+            }
+        }
+    }
+
+    let has_coherent = false
+    let has_counter_or_coherent = false
+    for r in access {
+        r.check_uav_requirements()?
+        if r.globally_coherent {
+            has_coherent = true
+            has_counter_or_coherent = true
+        }
+        if r.counter {
+            has_counter_or_coherent = true
+        }
+        if r.binding is .Heap { .. } {
+            if r.class == .Sampler {
+                root.uses_sampler_heap = true
+            } else {
+                root.uses_resource_heap = true
+            }
+        }
+    }
+    let no_group = shader.threads[0] == 0u32 || shader.threads[1] == 0u32 || shader.threads[2] == 0u32
+    if has_counter_or_coherent && (no_group || shader.graphics.is_some()) {
+        fail .Unsupported("native UAV counters and device coherence require compute")
+    }
+    if has_coherent {
+        for r in access {
+            if (r.atomic || r.counter) && !r.globally_coherent {
+                fail .Unsupported("unproved mixed coherent UAV and noncoherent interlocked access")
+            }
+        }
+    }
+
+    derive_root_indices(shader, mut access, handles)
+    let arrays = extract_array_layouts(access)
+
+    let offsets: Vec<u32> = Vec.with_capacity(loc_map.len())
+    for off in loc_map.keys_view() {
+        offsets.push(off)
+    }
+    offsets.sort()
+    let locations: Vec<shader_types.ResourceLocation> = Vec.with_capacity(offsets.len())
+    for off in offsets {
+        if loc_map.remove(off) is .Some(loc) {
+            locations.push(move loc)
+        }
+    }
+
+    BuiltBindings {
+        root
+        access
+        handles
+        counter_handles: sel.counter_handles
+        arrays
+        load_lanes: verify_plan.load_lanes
+        order: verify_plan.order
+        undef_phi_edges: verify_plan.undef_phi_edges
+        locations
+    }
+}

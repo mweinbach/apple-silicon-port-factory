@@ -1,0 +1,965 @@
+namespace dxil_bind
+
+// Descriptor-range layout checks, D3D12 v1.1 flag validation, sound unsigned
+// index bounds, inline root-constant selector proofs (`RootIndex`), and SM 6.0-6.6
+// handle selection/resolution (port of `native_dxil/arrays{,/index,/layout,/root}.rs`).
+//
+// Reuses `dxil_parse.range_upper`, `dxil_parse.properties_check`,
+// `dxil_parse.properties_direct`, and `dxbc_core` root-signature/runtime constants.
+
+priv const PROP_UAV_BIT: u32 = 1u32 << 12
+priv const PROP_GLOBALLY_COHERENT_BIT: u32 = 1u32 << 14
+priv const PROP_COUNTER_OR_CMP_BIT: u32 = 1u32 << 15
+
+/// Sound inclusive unsigned 32-bit interval `[lo, hi]` for a descriptor selector.
+/// Unknowns or potentially wrapping results widen to `[0, u32.MAX]`.
+@derive(Copy, Eq, Hash, Show)
+pub struct IndexBounds {
+    pub lo: u32
+    pub hi: u32
+}
+
+/// Full unrestricted unsigned 32-bit interval `[0, u32.MAX]`.
+pub const INDEX_BOUNDS_ANY: IndexBounds = IndexBounds { lo: 0u32, hi: std.u32.MAX }
+
+/// Construct a singleton interval `[x, x]`.
+pub fn IndexBounds.exact(x: u32) -> IndexBounds {
+    IndexBounds { lo: x, hi: x }
+}
+
+/// Return the smallest interval enclosing both `a` and `b`.
+pub fn IndexBounds.union(a: IndexBounds, b: IndexBounds) -> IndexBounds {
+    IndexBounds {
+        lo: std.num.min(a.lo, b.lo)
+        hi: std.num.max(a.hi, b.hi)
+    }
+}
+
+/// Return the representable element count `hi - lo + 1`, or `.None` for the full domain `0..=u32.MAX`.
+pub fn IndexBounds.count(b: IndexBounds) -> Option<u32> {
+    if b.hi < b.lo {
+        return .Some(0u32)
+    }
+    checked_add_u32_opt(b.hi - b.lo, 1u32)
+}
+
+/// Sound unsigned interval transfer for LLVM integer binary opcodes
+/// (`0` add, `1` sub, `2` mul, `5` urem, `8` lshr, `10` and, `11` or).
+/// Returns `.None` (widen to `INDEX_BOUNDS_ANY`) whenever wrapping or UB is possible.
+pub fn IndexBounds.binary(a: IndexBounds, code: u32, b: IndexBounds) -> Option<IndexBounds> {
+    match code {
+        0 => {
+            let .Some(lo) = checked_add_u32_opt(a.lo, b.lo) else { return .None }
+            let .Some(hi) = checked_add_u32_opt(a.hi, b.hi) else { return .None }
+            .Some(IndexBounds { lo, hi })
+        }
+        1 => {
+            let .Some(lo) = checked_sub_u32(a.lo, b.hi) else { return .None }
+            let .Some(hi) = checked_sub_u32(a.hi, b.lo) else { return .None }
+            .Some(IndexBounds { lo, hi })
+        }
+        2 => {
+            let .Some(lo) = checked_mul_u32_opt(a.lo, b.lo) else { return .None }
+            let .Some(hi) = checked_mul_u32_opt(a.hi, b.hi) else { return .None }
+            .Some(IndexBounds { lo, hi })
+        }
+        5 if b.lo != 0u32 => {
+            .Some(IndexBounds { lo: 0u32, hi: std.num.min(a.hi, b.hi - 1u32) })
+        }
+        8 if b.hi < 32u32 => {
+            .Some(IndexBounds { lo: a.lo >> b.hi, hi: a.hi >> b.lo })
+        }
+        10 => {
+            .Some(IndexBounds { lo: 0u32, hi: std.num.min(a.hi, b.hi) })
+        }
+        11 => {
+            .Some(IndexBounds {
+                lo: std.num.max(a.lo, b.lo)
+                hi: std.u32.saturating_add(a.hi, b.hi)
+            })
+        }
+        _ => .None
+    }
+}
+
+/// One conservative forward pass computing `IndexBounds` for every `i32` SSA value.
+/// Visits reachable blocks in RPO order so forward definitions precede uses even when
+/// blocks are unordered; back edges still observe `INDEX_BOUNDS_ANY` conservatively.
+pub fn analyze_index_bounds(shader: dxil_parse.Shader) -> Vec<IndexBounds> {
+    let values: Vec<IndexBounds> = Vec.with_capacity(shader.values.len())
+    for v in shader.values {
+        if v.ty == dxil_parse.UINT {
+            match v.data {
+                .Zero => values.push(IndexBounds.exact(0u32))
+                .Bits(n) if n <= std.u32.MAX.to_u64() => values.push(IndexBounds.exact(n.to_u32()))
+                _ => values.push(INDEX_BOUNDS_ANY)
+            }
+        } else {
+            values.push(INDEX_BOUNDS_ANY)
+        }
+    }
+    let visit: Vec<u64> = if shader.blocks.is_empty() {
+        []
+    } else {
+        match (try dxil_parse.cfg_order(shader.blocks)) {
+            .Ok(rpo) => {
+                let seen: Vec<bool> = Vec.with_capacity(shader.blocks.len())
+                for _ in 0u64..shader.blocks.len() {
+                    seen.push(false)
+                }
+                let out: Vec<u64> = Vec.with_capacity(shader.blocks.len())
+                for b in rpo {
+                    if b < shader.blocks.len() && !seen[b] {
+                        seen[b] = true
+                        out.push(b)
+                    }
+                }
+                for b in 0u64..shader.blocks.len() {
+                    if !seen[b] {
+                        out.push(b)
+                    }
+                }
+                move out
+            }
+            .Err(_) => {
+                let out: Vec<u64> = Vec.with_capacity(shader.blocks.len())
+                for b in 0u64..shader.blocks.len() {
+                    out.push(b)
+                }
+                move out
+            }
+        }
+    }
+    for b in visit {
+        for inst in shader.blocks[b].code {
+            let .Some(id) = inst.result else { continue }
+            if id >= shader.values.len() || shader.values[id].ty != dxil_parse.UINT {
+                continue
+            }
+            let next: Option<IndexBounds> = match inst.op {
+                .Binary { code, flags: _ } if inst.args.len() == 2u64 => {
+                    let a0 = inst.args[0]
+                    let a1 = inst.args[1]
+                    if a0 < values.len() && a1 < values.len() {
+                        values[a0].binary(code, values[a1])
+                    } else {
+                        .None
+                    }
+                }
+                .Select if inst.args.len() == 3u64 => {
+                    let a1 = inst.args[1]
+                    let a2 = inst.args[2]
+                    if a1 < values.len() && a2 < values.len() {
+                        .Some(values[a1].union(values[a2]))
+                    } else {
+                        .None
+                    }
+                }
+                .Phi(_) if !inst.args.is_empty() => {
+                    let first = inst.args[0]
+                    if first >= values.len() {
+                        .None
+                    } else {
+                        let acc = values[first]
+                        let ok = for k in 1u64..inst.args.len() {
+                            let ak = inst.args[k]
+                            if ak >= values.len() {
+                                break false
+                            }
+                            acc = acc.union(values[ak])
+                        } else {
+                            true
+                        }
+                        if ok { .Some(acc) } else { .None }
+                    }
+                }
+                _ => .None
+            }
+            values[id] = next ?? INDEX_BOUNDS_ANY
+        }
+    }
+    values
+}
+
+/// Optional proof linking a dynamic descriptor selector to one immutable inline
+/// root constant word: `((word >> shift) & mask).wrapping_add(add)`.
+@derive(Copy, Eq, Hash, Show)
+pub struct RootIndex {
+    /// Absolute byte offset of the 32-bit word inside the top-level argument buffer.
+    pub offset: u32
+    pub shift: u8
+    pub mask: u32
+    pub add: u32
+}
+
+/// Return `true` iff `r` obeys alignment, shift-width, and mask invariants.
+pub fn RootIndex.valid(r: RootIndex) -> bool {
+    (r.offset % 4u32) == 0u32 && r.shift < 32u8 && r.mask <= (std.u32.MAX >> r.shift.to_u32())
+}
+
+/// Evaluate `((word >> shift) & mask)` plus `add` with wrapping 32-bit unsigned arithmetic.
+/// Precondition: `r.valid()` (shifts `>= 32` yield `add`).
+pub fn RootIndex.evaluate(r: RootIndex, word: u32) -> u32 {
+    if r.shift >= 32u8 {
+        return r.add
+    }
+    wrap_add_u32((word >> r.shift.to_u32()) & r.mask, r.add)
+}
+
+/// Return `true` iff `stage` reads an inline CBV covering `r.offset`.
+pub fn RootIndex.has_source(r: RootIndex, stage: [ResourceAccess]) -> bool {
+    if !r.valid() {
+        return false
+    }
+    for a in stage {
+        let .Constants { offset, words } = a.binding else { continue }
+        let .ConstantBuffer { bytes } = a.kind else { continue }
+        if a.class == .Cbv && a.read && (offset % 4u32) == 0u32 && r.offset >= offset {
+            let delta = (r.offset - offset) / 4u32
+            if delta < words && delta < (bytes / 4u32) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Resolved descriptor-array / table-range layout for one table-backed resource selection.
+@derive(Copy, Eq, Hash, Show)
+pub struct ArrayLayout {
+    pub class: dxbc_core.DescriptorRangeType
+    pub space: u32
+    pub base_register: u32
+    /// Inclusive upper register, or `.None` when unbounded.
+    pub upper_register: Option<u32>
+    /// Byte offset of the descriptor-table pointer in the top-level argument buffer.
+    pub table_offset: u32
+    /// First slot index in 24-byte `DescriptorTableEntry` units.
+    pub descriptor_offset: u32
+    /// Finite descriptor count, or `.None` when unbounded.
+    pub count: Option<u32>
+    /// Expanded D3D12 descriptor-range flags.
+    pub flags: u32
+    pub is_dynamic: bool
+}
+
+/// Return the byte offset of the first entry relative to the descriptor table base.
+pub fn ArrayLayout.byte_offset(a: ArrayLayout) -> u64 {
+    a.descriptor_offset.to_u64() * dxbc_core.DESCRIPTOR_TABLE_ENTRY_SIZE
+}
+
+/// Return `true` iff logical register `reg` lies inside `a`.
+pub fn ArrayLayout.contains_register(a: ArrayLayout, reg: u32) -> bool {
+    if reg < a.base_register {
+        return false
+    }
+    match a.upper_register {
+        .Some(hi) => reg <= hi
+        .None => true
+    }
+}
+
+/// Compute the inclusive upper register of `[first, first + count)` (delegating to `dxil_parse.range_upper`).
+pub fn range_upper(first: u32, count: u32) -> Option<u32> fails { BindError } {
+    try {
+        dxil_parse.range_upper(first, count)?
+    } catch {
+        e => fail BindError.from_parse(e)
+    }
+}
+
+/// Validate D3D12 v1.1+ descriptor-range or root-descriptor flags without strengthening them.
+/// Pass `.None` for a root descriptor (data flags only); sampler ranges forbid data flags.
+pub fn validate_descriptor_flags(
+    bits: u32,
+    range: Option<dxbc_core.DescriptorRangeType>,
+) -> u32 fails { BindError } {
+    let data_mask: u32 = 2u32 | 4u32 | 8u32
+    let static_data: u32 = 8u32
+    let keep_bounds: u32 = 0x10000u32
+    let desc_volatile = dxbc_core.DESCRIPTOR_RANGE_DESCRIPTORS_VOLATILE
+    let allowed: u32 = match range {
+        .None => data_mask
+        .Some(.Sampler) => desc_volatile | keep_bounds
+        .Some(_) => data_mask | desc_volatile | keep_bounds
+    }
+    if (bits & (~allowed)) != 0u32
+        || std.u32.popcount(bits & data_mask) > 1u32
+        || ((bits & desc_volatile) != 0u32 && (bits & (static_data | keep_bounds)) != 0u32)
+    {
+        fail .Invalid("invalid descriptor flags ${fmt_hex_u32(bits)} for range ${std.text.show(range)}")
+    }
+    bits
+}
+
+/// Validate a D3D12 descriptor table's ranges: homogeneous heap kind (all samplers or
+/// no samplers), valid register bounds, no `APPEND` after unbounded/overflow, and
+/// no table-span overflow. Explicit overlapping physical offsets are legal.
+pub fn check_descriptor_table(ranges: [dxbc_core.DescriptorRange]) fails { BindError } {
+    let next: Option<u32> = .Some(0u32)
+    let is_sampler_table: Option<bool> = .None
+    for r in ranges {
+        let is_sampler = r.range_type == .Sampler
+        if is_sampler_table is .Some(prev) {
+            if prev != is_sampler {
+                fail .Invalid("sampler and resource descriptors in one table")
+            }
+        }
+        is_sampler_table = .Some(is_sampler)
+        let _ = range_upper(r.base_shader_register, r.num_descriptors)?
+        let start: u32 = if r.offset_in_descriptors_from_table_start == dxbc_core.DESCRIPTOR_RANGE_OFFSET_APPEND {
+            let .Some(n) = next else {
+                fail .Invalid("APPEND after unbounded or overflowing descriptor range")
+            }
+            n
+        } else {
+            r.offset_in_descriptors_from_table_start
+        }
+        if r.num_descriptors == dxbc_core.DESCRIPTOR_RANGE_UNBOUNDED {
+            next = .None
+        } else {
+            let .Some(end) = checked_add_u32_opt(start, r.num_descriptors - 1u32) else {
+                fail .Invalid("descriptor table span overflow")
+            }
+            next = checked_add_u32_opt(end, 1u32)
+        }
+    }
+}
+
+/// Return `(first_descriptor_index, effective_count)` if `range` overlaps `r` and
+/// covers it in a single contiguous table range, or `.None` if disjoint.
+pub fn table_span(
+    r: dxil_parse.Resource,
+    range: dxbc_core.TableRangeLayout,
+) -> Option<(u32, Option<u32>)> fails { BindError } {
+    if range.range_type != r.class || range.register_space != r.space {
+        return .None
+    }
+    let base = range.base_shader_register
+    let end = range_upper(base, range.num_descriptors ?? dxbc_core.DESCRIPTOR_RANGE_UNBOUNDED)? ?? std.u32.MAX
+    let last = r.upper ?? std.u32.MAX
+    if last < base || end < r.register {
+        return .None
+    }
+    if r.register < base || (r.upper.is_some() && last > end) {
+        fail .Unsupported(
+            "${std.text.show(r.class)} registers ${r.register}..=$last space ${r.space} require one covering table range, found $base..=$end",
+        )
+    }
+    let .Some(index) = checked_add_u32_opt(range.descriptor_offset, r.register - base) else {
+        fail .Invalid("descriptor index overflow")
+    }
+    let bounded = r.upper.is_some() || range.num_descriptors.is_some()
+    let eff_last = std.num.min(last, end)
+    let count: Option<u32> = if bounded {
+        checked_add_u32_opt(eff_last - r.register, 1u32)
+    } else {
+        .None
+    }
+    if count is .Some(n) && n > 0u32 {
+        if checked_add_u32_opt(index, n - 1u32).is_none() {
+            fail .Invalid("descriptor span overflow")
+        }
+    }
+    .Some((index, count))
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct SelectionKey {
+    pub first: u32
+    pub last: u32
+    pub has_value: bool
+    pub value: u32
+    pub nonuniform: bool
+}
+
+priv fn selection_count(s: SelectionKey) -> Option<u32> {
+    if s.last < s.first {
+        return .Some(0u32)
+    }
+    checked_add_u32_opt(s.last - s.first, 1u32)
+}
+
+@derive(Copy, Eq, Show)
+priv enum PendingOrigin {
+    Declared(u64)
+    Heap {
+        sampler: bool
+        selection: SelectionKey
+    }
+}
+
+priv struct DeclarationSelections {
+    pub base: ResourceAccess
+    pub selections: Map<SelectionKey, u64>
+}
+
+/// Tracks distinct handle selections (including constant-rebased sub-slots and
+/// SM 6.6 direct-heap selections) while replaying handle intrinsics.
+/// Non-`Copy`.
+pub struct HandleSelections {
+    pub counter_handles: Set<u64>
+    priv root_flags: Option<u32>
+    priv pending: Map<u64, PendingOrigin>
+    priv declared: Map<u64, DeclarationSelections>
+    priv bounds: Option<Vec<IndexBounds>>
+}
+
+/// Initialize empty `HandleSelections` with optional global root-signature flags.
+pub fn HandleSelections.new(root_flags: Option<u32>) -> HandleSelections {
+    HandleSelections {
+        counter_handles: Set.new()
+        root_flags
+        pending: Map.new()
+        declared: Map.new()
+        bounds: .None
+    }
+}
+
+/// Return the highest logical register required when relocating `declaration`,
+/// matching `arrays::Selections::relocation_last`.
+pub fn HandleSelections.relocation_last(sel: HandleSelections, declaration: u64) -> u32 fails { BindError } {
+    let .Some(entry) = sel.declared.get_view(declaration) else {
+        fail .Unsupported("no selection for unbounded declaration")
+    }
+    if entry.base.count is .Some(cnt) {
+        if cnt == 0u32 {
+            fail .Invalid("invalid descriptor table extent")
+        }
+        let .Some(last) = checked_add_u32_opt(entry.base.register, cnt - 1u32) else {
+            fail .Invalid("invalid descriptor table extent")
+        }
+        return last
+    }
+    let last_opt: Option<u32> = .None
+    for s in entry.selections.keys_view() {
+        if s.has_value {
+            let .Some(bvec) = sel.bounds else {
+                fail .Invalid("missing descriptor selector bounds")
+            }
+            let vid = s.value.to_u64()
+            if vid >= bvec.len() {
+                fail .Invalid("missing descriptor selector bounds")
+            }
+            let b = bvec[vid]
+            if b.lo != s.first || b.hi != s.last {
+                fail .Unsupported("descriptor selection depends on a clipped range")
+            }
+        }
+        last_opt = match last_opt {
+            .Some(prev) => .Some(std.num.max(prev, s.last))
+            .None => .Some(s.last)
+        }
+    }
+    match last_opt {
+        .Some(n) if n != std.u32.MAX => n
+        _ => fail .Unsupported("no finite descriptor selection proof")
+    }
+}
+
+priv fn read_const_bool(shader: dxil_parse.Shader, id: u64, name: str) -> bool fails { BindError } {
+    let ty = try { shader.ty(id)? } catch { e => fail BindError.from_parse(e) }
+    let .Ok(n) = try shader.uint(id) else {
+        fail .Invalid("$name must be a constant i1")
+    }
+    if ty != dxil_parse.BOOL || n > 1u32 {
+        fail .Invalid("$name must be a constant i1")
+    }
+    n != 0u32
+}
+
+priv fn read_aggregate_2(
+    shader: dxil_parse.Shader,
+    id: u64,
+    t0: dxil_parse.Ty,
+    t1: dxil_parse.Ty,
+) -> [u32; 2] fails { BindError } {
+    let v = try { shader.value(id)? } catch { e => fail BindError.from_parse(e) }
+    match v.data {
+        .Zero => [0u32, 0u32]
+        .Aggregate(fs) if fs.len() == 2u64 => {
+            let ft0 = try { shader.ty(fs[0])? } catch { e => fail BindError.from_parse(e) }
+            let ft1 = try { shader.ty(fs[1])? } catch { e => fail BindError.from_parse(e) }
+            if ft0 != t0 || ft1 != t1 {
+                fail .Invalid("binding constant field type")
+            }
+            let u0 = try { shader.uint(fs[0])? } catch { e => fail BindError.from_parse(e) }
+            let u1 = try { shader.uint(fs[1])? } catch { e => fail BindError.from_parse(e) }
+            [u0, u1]
+        }
+        _ => fail .Invalid("expected constant binding aggregate")
+    }
+}
+
+priv fn read_aggregate_4(
+    shader: dxil_parse.Shader,
+    id: u64,
+    t0: dxil_parse.Ty,
+    t1: dxil_parse.Ty,
+    t2: dxil_parse.Ty,
+    t3: dxil_parse.Ty,
+) -> [u32; 4] fails { BindError } {
+    let v = try { shader.value(id)? } catch { e => fail BindError.from_parse(e) }
+    match v.data {
+        .Zero => [0u32, 0u32, 0u32, 0u32]
+        .Aggregate(fs) if fs.len() == 4u64 => {
+            let ft0 = try { shader.ty(fs[0])? } catch { e => fail BindError.from_parse(e) }
+            let ft1 = try { shader.ty(fs[1])? } catch { e => fail BindError.from_parse(e) }
+            let ft2 = try { shader.ty(fs[2])? } catch { e => fail BindError.from_parse(e) }
+            let ft3 = try { shader.ty(fs[3])? } catch { e => fail BindError.from_parse(e) }
+            if ft0 != t0 || ft1 != t1 || ft2 != t2 || ft3 != t3 {
+                fail .Invalid("binding constant field type")
+            }
+            let u0 = try { shader.uint(fs[0])? } catch { e => fail BindError.from_parse(e) }
+            let u1 = try { shader.uint(fs[1])? } catch { e => fail BindError.from_parse(e) }
+            let u2 = try { shader.uint(fs[2])? } catch { e => fail BindError.from_parse(e) }
+            let u3 = try { shader.uint(fs[3])? } catch { e => fail BindError.from_parse(e) }
+            [u0, u1, u2, u3]
+        }
+        _ => fail .Invalid("expected constant binding aggregate")
+    }
+}
+
+priv fn make_selection(
+    mut sel: HandleSelections,
+    shader: dxil_parse.Shader,
+    index_id: u64,
+    nonuniform_id: u64,
+) -> SelectionKey fails { BindError } {
+    let nonuniform = read_const_bool(shader, nonuniform_id, "nonUniformIndex")?
+    try { shader.defined(index_id)? } catch { e => fail BindError.from_parse(e) }
+    let v = try { shader.value(index_id)? } catch { e => fail BindError.from_parse(e) }
+    if v.data is .Result {
+        if index_id > std.u32.MAX.to_u64() {
+            fail .Invalid("index value number overflow")
+        }
+        if sel.bounds.is_none() {
+            sel.bounds = .Some(analyze_index_bounds(shader))
+        }
+        let b = match sel.bounds {
+            .Some(bvec) if index_id < bvec.len() => bvec[index_id]
+            _ => INDEX_BOUNDS_ANY
+        }
+        SelectionKey {
+            first: b.lo
+            last: b.hi
+            has_value: true
+            value: index_id.to_u32()
+            nonuniform
+        }
+    } else {
+        let c = try { shader.uint(index_id)? } catch { e => fail BindError.from_parse(e) }
+        SelectionKey {
+            first: c
+            last: c
+            has_value: false
+            value: 0u32
+            nonuniform
+        }
+    }
+}
+
+priv fn select_declared(
+    mut sel: HandleSelections,
+    mut access: Vec<ResourceAccess>,
+    decl_idx: u64,
+    raw_key: SelectionKey,
+) -> u64 fails { BindError } {
+    let key = raw_key
+    let base: ResourceAccess = match sel.declared.get_view(decl_idx) {
+        .Some(d) => d.base.clone()
+        .None => access[decl_idx].clone()
+    }
+    let upper: u32 = match base.count {
+        .Some(n) if n > 0u32 => base.register + (n - 1u32)
+        .Some(_) => fail .Invalid("empty descriptor selection")
+        .None => std.u32.MAX
+    }
+    let bounded = base.count.is_some() || selection_count(key).is_some()
+    key.first = std.num.max(key.first, base.register)
+    key.last = std.num.min(key.last, upper)
+    if key.first > key.last {
+        fail .Invalid(
+            "descriptor index outside ${std.text.show(base.class)} range ${base.register}..=$upper space ${base.space}",
+        )
+    }
+    if sel.declared.get_view(decl_idx) is .Some(d) {
+        if d.selections.get_cloned(key) is .Some(existing) {
+            return existing
+        }
+    }
+    // A nonzero lower bound (e.g. `base | 4`) with `last == u32.MAX` does not
+    // upper-bound a dynamic selection into an unbounded descriptor range.
+    let upper_bounded = base.count.is_some() || !key.has_value || key.last != std.u32.MAX
+    let count: Option<u32> = if bounded && upper_bounded { selection_count(key) } else { .None }
+    let r = base.clone()
+    match r.binding {
+        .Table { offset, index } => {
+            let .Some(rebased) = checked_add_u32_opt(index, key.first - base.register) else {
+                fail .Invalid("descriptor selection offset overflow")
+            }
+            if count is .Some(n) && n > 0u32 && checked_add_u32_opt(rebased, n - 1u32).is_none() {
+                if base.count.is_none() && key.has_value {
+                    count = .None
+                } else {
+                    fail .Invalid("descriptor selection span overflow")
+                }
+            }
+            r.binding = .Table { offset, index: rebased }
+        }
+        _ if key.has_value => fail .Unsupported("dynamic indexing requires a descriptor table")
+        _ => {}
+    }
+    r.register = key.first
+    r.count = count
+    r.index_value = if key.has_value { .Some(key.value) } else { .None }
+    r.nonuniform = key.nonuniform
+
+    let entry = sel.declared.remove(decl_idx) ?? DeclarationSelections {
+        base
+        selections: Map.new()
+    }
+    let slot_idx: u64 = if entry.selections.is_empty() {
+        access[decl_idx] = move r
+        decl_idx
+    } else {
+        let next = access.len()
+        access.push(move r)
+        next
+    }
+    entry.selections.insert(key, slot_idx)
+    sel.declared.insert(decl_idx, move entry)
+    slot_idx
+}
+
+priv fn usage_of(r: ResourceAccess) -> dxil_parse.ResourceUsage {
+    dxil_parse.ResourceUsage {
+        class: r.class
+        kind: r.kind
+        is_heap: r.binding is .Heap { .. }
+        nonuniform: r.nonuniform
+        read: r.read
+        write: r.write
+        atomic: r.atomic
+        sampled: r.sampled
+        texel_load: r.texel_load
+        raster_ordered: false
+        globally_coherent: r.globally_coherent
+        counter: r.counter
+        comparison: r.comparison
+    }
+}
+
+/// Replay a verified handle-producing DXIL intrinsic (`57`, `216`, `217`, or `218`)
+/// to populate `access`, `handles`, and `sel.counter_handles`.
+pub fn resolve_handle_inst(
+    shader: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+    op: u32,
+    mut sel: HandleSelections,
+    mut access: Vec<ResourceAccess>,
+    mut handles: Map<u64, u64>,
+) fails { BindError } {
+    let .Some(id) = inst.result else {
+        fail .Invalid("missing handle result")
+    }
+    let a = inst.args
+    if op == 57u32 {
+        let raw_class = try { shader.uint(a[0])? } catch { e => fail BindError.from_parse(e) }
+        let .Some(class) = dxbc_core.DescriptorRangeType.from_raw(raw_class) else {
+            fail .Invalid("resource class")
+        }
+        let range = try { shader.uint(a[1])? } catch { e => fail BindError.from_parse(e) }
+        let found: Option<u64> = .None
+        for k in 0u64..shader.resources.len() {
+            if shader.resources[k].class == class && shader.resources[k].id == range {
+                found = .Some(k)
+                break
+            }
+        }
+        let .Some(decl_idx) = found else {
+            fail .Invalid("unknown ${std.text.show(class)} range $range")
+        }
+        let key = make_selection(mut sel, shader, a[2], a[3])?
+        let slot = select_declared(mut sel, mut access, decl_idx, key)?
+        if access[slot].counter {
+            let _ = sel.counter_handles.insert(id)
+        }
+        handles.insert(id, slot)
+    } else if op == 217u32 {
+        let fs = read_aggregate_4(
+            shader,
+            a[0],
+            dxil_parse.UINT,
+            dxil_parse.UINT,
+            dxil_parse.UINT,
+            dxil_parse.BYTE,
+        )?
+        let lo = fs[0]
+        let hi = fs[1]
+        let space = fs[2]
+        let .Some(class) = dxbc_core.DescriptorRangeType.from_raw(fs[3]) else {
+            fail .Invalid("resource class")
+        }
+        let found: Option<u64> = .None
+        for k in 0u64..shader.resources.len() {
+            let r = shader.resources[k]
+            if r.class == class && r.space == space && r.register == lo && (r.upper ?? std.u32.MAX) == hi {
+                found = .Some(k)
+                break
+            }
+        }
+        let .Some(decl_idx) = found else {
+            fail .Invalid("unknown binding ${std.text.show(class)} $lo..=$hi space $space")
+        }
+        let key = make_selection(mut sel, shader, a[1], a[2])?
+        let slot = select_declared(mut sel, mut access, decl_idx, key)?
+        sel.pending.insert(id, .Declared(slot))
+    } else if op == 218u32 {
+        let sampler = read_const_bool(shader, a[1], "samplerHeap")?
+        let required: u32 = if sampler {
+            dxbc_core.RS_SAMPLER_HEAP_DIRECTLY_INDEXED
+        } else {
+            dxbc_core.RS_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+        }
+        let .Some(rflags) = sel.root_flags else {
+            fail .Unsupported("direct heap requires an explicit global root signature")
+        }
+        if (rflags & dxbc_core.RS_LOCAL_ROOT_SIGNATURE) != 0u32 || (rflags & required) == 0u32 {
+            fail .Invalid("direct heap requires global root flag ${fmt_hex_u32(required)}")
+        }
+        let key = make_selection(mut sel, shader, a[0], a[2])?
+        sel.pending.insert(id, .Heap { sampler, selection: key })
+    } else if op == 216u32 {
+        let .Some(origin) = sel.pending.get_cloned(a[0]) else {
+            fail .Invalid("annotation without a binding or heap handle")
+        }
+        let fs = read_aggregate_2(shader, a[1], dxil_parse.UINT, dxil_parse.UINT)?
+        let basic = fs[0]
+        let detail = fs[1]
+        let slot: u64 = match origin {
+            .Declared(idx) => {
+                try {
+                    dxil_parse.properties_check(usage_of(access[idx]), basic, detail)?
+                } catch {
+                    e => fail BindError.from_parse(e)
+                }
+                idx
+            }
+            .Heap { sampler, selection } => {
+                let (class, kind) = try {
+                    dxil_parse.properties_direct(basic, detail)?
+                } catch {
+                    e => fail BindError.from_parse(e)
+                }
+                if sampler != (class == .Sampler) {
+                    fail .Invalid("annotation disagrees with selected heap")
+                }
+                if (basic & RESOURCE_PROP_RASTER_ORDER) != 0u32 {
+                    fail .Unsupported("excluded feature: raster_order (ROV)")
+                }
+                if kind == .AccelerationStructure {
+                    fail .Unsupported("excluded feature: raytracing / ray_query (acceleration structure)")
+                }
+                let heap_flags: u32 = if sampler {
+                    dxbc_core.DESCRIPTOR_RANGE_V1_0_DEFAULT_SAMPLER
+                } else {
+                    dxbc_core.DESCRIPTOR_RANGE_V1_0_DEFAULT_CBV_SRV_UAV
+                }
+                let idx = access.len()
+                access.push(ResourceAccess {
+                    class
+                    space: std.u32.MAX
+                    register: std.u32.MAX
+                    kind
+                    binding: .Heap { index: selection.first }
+                    count: selection_count(selection)
+                    index_value: if selection.has_value { .Some(selection.value) } else { .None }
+                    root_index: .None
+                    nonuniform: selection.nonuniform
+                    flags: heap_flags
+                    read: false
+                    write: false
+                    atomic: false
+                    globally_coherent: (basic & PROP_GLOBALLY_COHERENT_BIT) != 0u32
+                    counter: class == .Uav && (basic & PROP_COUNTER_OR_CMP_BIT) != 0u32 && (basic & PROP_UAV_BIT) != 0u32
+                    sampled: false
+                    texel_load: false
+                    comparison: sampler && (basic & PROP_COUNTER_OR_CMP_BIT) != 0u32
+                    zero_bias: false
+                    sampler_lod: if sampler { .Explicit } else { .Unknown }
+                    instruction_clamp: if sampler { .Some(false) } else { .None }
+                })
+                idx
+            }
+        }
+        if access[slot].counter && (basic & PROP_COUNTER_OR_CMP_BIT) != 0u32 {
+            let _ = sel.counter_handles.insert(id)
+        }
+        handles.insert(id, slot)
+    } else {
+        fail .Invalid("unknown handle opcode $op")
+    }
+}
+
+priv fn trace_root_index(
+    shader: dxil_parse.Shader,
+    access: [ResourceAccess],
+    handles: Map<u64, u64>,
+    defs: [Option<(u64, u64)>],
+    start_id: u64,
+) -> Option<RootIndex> {
+    let id = start_id
+    let shift: u32 = 0u32
+    let mask: u32 = std.u32.MAX
+    let add: u32 = 0u32
+    for _ in 0u64..defs.len() {
+        if id >= defs.len() || id >= shader.values.len() {
+            return .None
+        }
+        let .Some((b, n)) = defs[id] else { return .None }
+        if shader.values[id].ty != dxil_parse.UINT {
+            return .None
+        }
+        let inst = shader.blocks[b].code[n]
+        match inst.op {
+            .Binary { code, flags: _ } if inst.args.len() == 2u64 => {
+                let (next, constant): (u64, u32) = match (try shader.uint(inst.args[1])) {
+                    .Ok(c) => (inst.args[0], c)
+                    .Err(_) => {
+                        if code == 0u32 || code == 10u32 {
+                            let .Ok(c0) = try shader.uint(inst.args[0]) else { return .None }
+                            (inst.args[1], c0)
+                        } else {
+                            return .None
+                        }
+                    }
+                }
+                if code == 0u32 && shift == 0u32 && mask == std.u32.MAX {
+                    add = wrap_add_u32(add, constant)
+                } else if code == 1u32 && shift == 0u32 && mask == std.u32.MAX {
+                    add = wrap_sub_u32(add, constant)
+                } else if code == 8u32 {
+                    let .Some(next_shift) = checked_add_u32_opt(shift, constant) else { return .None }
+                    if next_shift >= 32u32 {
+                        return .None
+                    }
+                    shift = next_shift
+                    mask &= std.u32.MAX >> shift
+                } else if code == 10u32 {
+                    if shift >= 32u32 {
+                        return .None
+                    }
+                    mask &= constant >> shift
+                } else {
+                    return .None
+                }
+                id = next
+            }
+            .Extract(lane) if lane <= 3u32 && inst.args.len() == 1u64 => {
+                let src_id = inst.args[0]
+                if src_id >= defs.len() {
+                    return .None
+                }
+                let .Some((lb, ln)) = defs[src_id] else { return .None }
+                let load = shader.blocks[lb].code[ln]
+                if !(load.op is .Dx { opcode: 59, callee: _ }) || load.args.len() < 2u64 {
+                    return .None
+                }
+                let .Some(row) = handles.get_cloned(load.args[0]) else { return .None }
+                let source = access[row]
+                let .Constants { offset, words } = source.binding else { return .None }
+                let .ConstantBuffer { bytes } = source.kind else { return .None }
+                let .Ok(row_idx) = try shader.uint(load.args[1]) else { return .None }
+                let .Some(base_word) = checked_mul_u32_opt(row_idx, 4u32) else { return .None }
+                let .Some(word) = checked_add_u32_opt(base_word, lane) else { return .None }
+                if word >= words || word >= (bytes / 4u32) {
+                    return .None
+                }
+                let .Some(word_bytes) = checked_mul_u32_opt(word, 4u32) else { return .None }
+                let .Some(abs_offset) = checked_add_u32_opt(offset, word_bytes) else { return .None }
+                return .Some(RootIndex {
+                    offset: abs_offset
+                    shift: shift.to_u8()
+                    mask
+                    add
+                })
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// Populate `ResourceAccess.root_index` for every dynamic selection driven strictly
+/// by an immutable inline root constant word.
+pub fn derive_root_indices(
+    shader: dxil_parse.Shader,
+    mut access: Vec<ResourceAccess>,
+    handles: Map<u64, u64>,
+) {
+    let has_dyn = false
+    let has_const = false
+    for r in access {
+        if r.index_value.is_some() {
+            has_dyn = true
+        }
+        if r.binding is .Constants { .. } {
+            has_const = true
+        }
+    }
+    if !has_dyn || !has_const {
+        return
+    }
+    let defs: Vec<Option<(u64, u64)>> = Vec.with_capacity(shader.values.len())
+    for _ in 0u64..shader.values.len() {
+        defs.push(.None)
+    }
+    for b in 0u64..shader.blocks.len() {
+        let code = shader.blocks[b].code
+        for n in 0u64..code.len() {
+            if code[n].result is .Some(rid) && rid < defs.len() {
+                defs[rid] = .Some((b, n))
+            }
+        }
+    }
+    for i in 0u64..access.len() {
+        if access[i].index_value is .Some(vid) {
+            access[i].root_index = trace_root_index(shader, access, handles, defs, vid.to_u64())
+        }
+    }
+}
+
+/// Extract `ArrayLayout` summaries for all descriptor-table-backed entries in `access`.
+pub fn extract_array_layouts(access: [ResourceAccess]) -> Vec<ArrayLayout> {
+    let out: Vec<ArrayLayout> = []
+    for r in access {
+        let .Table { offset, index } = r.binding else { continue }
+        let upper: Option<u32> = match r.count {
+            .Some(n) if n > 0u32 => checked_add_u32_opt(r.register, n - 1u32)
+            _ => .None
+        }
+        out.push(ArrayLayout {
+            class: r.class
+            space: r.space
+            base_register: r.register
+            upper_register: upper
+            table_offset: offset
+            descriptor_offset: index
+            count: r.count
+            flags: r.flags
+            is_dynamic: r.index_value.is_some()
+        })
+    }
+    out
+}
+
+/// Return the Metal buffer bind point (`0` for resources, `1` for samplers) and
+/// canonical MSL parameter name for a SM 6.6 direct heap.
+pub fn heap_bind_info(sampler: bool) -> (str, u64) {
+    if sampler {
+        ("pf_samplers", dxbc_core.SAMPLER_HEAP_BIND_POINT)
+    } else {
+        ("pf_resources", dxbc_core.DESCRIPTOR_HEAP_BIND_POINT)
+    }
+}

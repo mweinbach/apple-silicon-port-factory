@@ -1,0 +1,961 @@
+namespace dxil_bind
+
+// Top-level facade, typed errors, deferred stage/feature gates, and decoupling
+// side-structs (`StageEmitConfig`, `PhiRefinement`, `OptHints`) for `dxil_bind`.
+//
+// Scope: minimal SM 6.0-6.6 Compute, Vertex, and Pixel (Fragment) stages.
+// Excluded stages (Hull, Domain, Geometry, Mesh, Amplification, Library, Node,
+// raytracing stages) and excluded features (raytracing/ray_query, wave/quad,
+// raster_order, 64-bit UAV/shared atomics, indexed/packed_filter metadata) are
+// rejected honestly with `BindError.Unsupported`.
+//
+// Pure `caps: []`, zero FFI, 100% game-agnostic.
+
+/// Typed, recoverable error returned by `dxil_bind` matching the `Invalid` vs
+/// `Unsupported` distinction of `dxil_parse.DxilParseError`.
+/// Only `.Unsupported` denotes a genuinely deferred stage or capability.
+@derive(Eq)
+pub enum BindError {
+    Invalid(str)
+    Unsupported(str)
+}
+
+/// Return `true` iff `e` is `BindError.Unsupported`.
+pub fn BindError.is_unsupported(e: BindError) -> bool {
+    e is .Unsupported(_)
+}
+
+/// Return `true` iff `e` is `BindError.Invalid`.
+pub fn BindError.is_invalid(e: BindError) -> bool {
+    e is .Invalid(_)
+}
+
+/// Return the inner diagnostic message of `e`.
+pub fn BindError.message(e: BindError) -> str {
+    match e {
+        .Invalid(s) => s.clone()
+        .Unsupported(s) => s.clone()
+    }
+}
+
+/// Prefix `e`'s diagnostic message with `where_label`, preserving its variant.
+pub fn BindError.at(e: BindError, where_label: str) -> BindError {
+    match e {
+        .Invalid(s) => .Invalid("$where_label: $s")
+        .Unsupported(s) => .Unsupported("$where_label: $s")
+    }
+}
+
+/// Format `e` for human-readable diagnostics.
+pub fn BindError.to_string(e: BindError) -> str {
+    match e {
+        .Invalid(s) => "invalid DXIL binding request: $s"
+        .Unsupported(s) => "unsupported DXIL binding: $s"
+    }
+}
+
+impl std.Show for BindError {
+    fn show(x: BindError, mut s: str) {
+        s.push(x.to_string())
+    }
+}
+
+/// Lift a `dxil_parse.DxilParseError` into `BindError`, preserving its kind.
+pub fn BindError.from_parse(e: dxil_parse.DxilParseError) -> BindError {
+    match e {
+        .Invalid(s) => .Invalid(s.clone())
+        .Unsupported(s) => .Unsupported(s.clone())
+    }
+}
+
+/// Lift a `dxbc_core.DxbcError` into `BindError.Invalid`.
+pub fn BindError.from_dxbc(e: dxbc_core.DxbcError) -> BindError {
+    .Invalid(e.message())
+}
+
+/// Lift a `shader_types.ShaderError` into `BindError`.
+pub fn BindError.from_shader(e: shader_types.ShaderError) -> BindError {
+    match e {
+        .Unsupported { message } => .Unsupported(message.clone())
+        other => .Invalid(other.message())
+    }
+}
+
+priv fn fmt_hex(value: u64) -> str {
+    if value == 0u64 {
+        return "0x0"
+    }
+    let full: str = ""
+    std.text.push_hex_u64(mut full, value, 16)
+    let raw: [u8] = full
+    let start: u64 = 0u64
+    while start < 15u64 && raw[start] == '0' {
+        start += 1u64
+    }
+    let out: str = "0x"
+    out.push(full[start..16])
+    out
+}
+
+priv fn fmt_hex_u32(value: u32) -> str {
+    fmt_hex(value.to_u64())
+}
+
+@overflow(wrap)
+priv fn wrap_add_u32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn wrap_sub_u32(a: u32, b: u32) -> u32 {
+    a - b
+}
+
+@overflow(wrap)
+priv fn wrap_add_u64(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn wrap_sub_u64(a: u64, b: u64) -> u64 {
+    a - b
+}
+
+@overflow(wrap)
+priv fn wrap_mul_u64(a: u64, b: u64) -> u64 {
+    a * b
+}
+
+priv fn checked_sub_u32(a: u32, b: u32) -> Option<u32> {
+    if a < b { .None } else { .Some(a - b) }
+}
+
+priv fn checked_add_u32_opt(a: u32, b: u32) -> Option<u32> {
+    (try port_bytes.checked_add_u32(a, b)).ok()
+}
+
+priv fn checked_mul_u32_opt(a: u32, b: u32) -> Option<u32> {
+    (try port_bytes.checked_mul_u32(a, b)).ok()
+}
+
+priv fn checked_add_u64_opt(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+priv fn checked_mul_u64_opt(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+// --- DXIL shader-flag & SFI0 bit constants ---
+
+/// DXIL `ShaderFlags::ROVs` (bit 18).
+pub const SHADER_FLAG_RASTER_ORDER: u64 = 1u64 << 18
+/// DXIL `ShaderFlags::WaveOps` (bit 19).
+pub const SHADER_FLAG_WAVE_OPS: u64 = 1u64 << 19
+/// DXIL `ShaderFlags::RaytracingTier1_1` (bit 25).
+pub const SHADER_FLAG_RAYTRACING_TIER_1_1: u64 = 1u64 << 25
+/// DXIL `ShaderFlags::AtomicInt64OnTypedResource` (bit 27).
+pub const SHADER_FLAG_ATOMIC_INT64_TYPED: u64 = 1u64 << 27
+/// DXIL `ShaderFlags::AtomicInt64OnGroupShared` (bit 28).
+pub const SHADER_FLAG_ATOMIC_INT64_SHARED: u64 = 1u64 << 28
+/// DXIL `ShaderFlags::AtomicInt64OnDescriptorHeapResource` (bit 29).
+pub const SHADER_FLAG_ATOMIC_INT64_HEAP: u64 = 1u64 << 29
+/// DXIL `ShaderFlags::ResourceDescriptorHeapIndexing` (bit 30).
+pub const SHADER_FLAG_RESOURCE_DESCRIPTOR_HEAP: u64 = 1u64 << 30
+/// DXIL `ShaderFlags::SamplerDescriptorHeapIndexing` (bit 31).
+pub const SHADER_FLAG_SAMPLER_DESCRIPTOR_HEAP: u64 = 1u64 << 31
+/// DXIL `ResourceProperties.Basic` raster-order bit (bit 13).
+pub const RESOURCE_PROP_RASTER_ORDER: u32 = 1u32 << 13
+
+/// Allowed `shader_types.CompileOptions.compatibility_flags` bits for minimal SM 6.0-6.6.
+pub const ALLOWED_COMPAT_FLAGS: u32 = dxbc_core.COMPAT_BOUNDS_CHECK
+    | dxbc_core.COMPAT_VERTEX_POSITION_INF_TO_NAN
+    | dxbc_core.COMPAT_DISABLE_NAN_INF_OPTIMIZATION
+    | dxbc_core.COMPAT_SAMPLER_LOD_BIAS
+
+// --- Decoupling side-structs for `dxil-opt` and `dxil-emit` ---
+
+/// Per-stage emission configuration carried alongside `dxil_parse.Shader` so
+/// `dxil-emit` never requires mutating or extending `dxil_parse.GraphicsInterface`.
+/// Non-`Copy` (exceeds 64 bytes).
+@derive(Eq, Show)
+pub struct StageEmitConfig {
+    /// Static pixel-shader sample mask (`None` when omitted or `u32.MAX`).
+    pub sample_mask: Option<u32>
+    /// Target Apple platform, minimum OS version, and MSL standard.
+    pub target: shader_types.MetalTarget
+    /// Lowering profile (`Strict`, `Compat`, or `DebugFaults`).
+    pub profile: shader_types.Profile
+    /// Validated `IRCompatibilityFlags` bitmask.
+    pub compatibility_flags: u32
+    /// Explicit global root-signature flags, if a root signature was supplied.
+    pub root_flags: Option<u32>
+    /// Validated Metal host-visible entry point name.
+    pub function_name: str
+    /// `IRCompilerSetIntRTMask` bitmask for standalone float-to-uint color transport.
+    pub int_rt_mask: u8
+    /// True when fast-math is permitted by both profile and DXIL/request flags.
+    pub fast_math: bool
+    /// True when compute native 16-bit min-float lowering is permitted.
+    pub native_min_float: bool
+    /// True when round-toward-zero half packing is requested.
+    pub rtz_half_pack: bool
+    /// True when fault-free fragment early-Z is enabled (`Compat` profile on PS).
+    pub no_fragment_faults: bool
+    /// True when the root signature enables `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`.
+    pub direct_resource_heap: bool
+    /// True when the root signature enables `SAMPLER_HEAP_DIRECTLY_INDEXED`.
+    pub direct_sampler_heap: bool
+}
+
+/// Return the default Metal entry point name for `stage`.
+pub fn default_entry_name(stage: shader_types.ShaderStage) -> str {
+    match stage {
+        .Compute => "port_compute"
+        .Vertex => "port_vertex"
+        .Fragment => "port_fragment"
+        _ => "port_shader"
+    }
+}
+
+priv fn is_valid_msl_identifier(name: str) -> bool {
+    let raw: [u8] = name
+    if raw.is_empty() {
+        return false
+    }
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        let ok = b == '_'
+            || (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (i > 0u64 && b >= '0' && b <= '9')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Build and validate a `StageEmitConfig` from compile options, target, profile,
+/// and optional root-signature flags.
+pub fn StageEmitConfig.from_options(
+    shader: dxil_parse.Shader,
+    stage: shader_types.ShaderStage,
+    opts: shader_types.CompileOptions,
+    root_flags: Option<u32>,
+    profile: shader_types.Profile,
+    target: shader_types.MetalTarget,
+    rtz_half_pack: bool,
+) -> StageEmitConfig fails { BindError } {
+    validate_compile_options(stage, opts)?
+    let function_name: str = match opts.metal_function_name {
+        .Some(n) => n.clone()
+        .None => default_entry_name(stage)
+    }
+    if function_name == shader_types.STANDALONE_ORDERED_FRAGMENT_ENTRY {
+        fail .Invalid("reserved standalone ordered pixel entry")
+    }
+    if !is_valid_msl_identifier(function_name) {
+        fail .Unsupported("Metal entry name \"$function_name\"")
+    }
+    let sample_mask: Option<u32> = if stage == .Fragment {
+        match opts.sample_mask {
+            .Some(m) if m != std.u32.MAX => .Some(m)
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    let compat = profile.is_compat()
+    let fast_math = compat
+        && !shader.disable_optimizations
+        && !shader.disable_math_refactoring
+        && (opts.compatibility_flags & dxbc_core.COMPAT_DISABLE_NAN_INF_OPTIMIZATION) == 0u32
+    let rflags = root_flags ?? 0u32
+    let is_local = (rflags & dxbc_core.RS_LOCAL_ROOT_SIGNATURE) != 0u32
+    StageEmitConfig {
+        sample_mask
+        target: target.clone()
+        profile
+        compatibility_flags: opts.compatibility_flags
+        root_flags
+        function_name
+        int_rt_mask: opts.int_rt_mask
+        fast_math
+        native_min_float: fast_math && stage == .Compute
+        rtz_half_pack
+        no_fragment_faults: profile == .Compat && stage == .Fragment
+        direct_resource_heap: !is_local
+            && (rflags & dxbc_core.RS_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) != 0u32
+        direct_sampler_heap: !is_local
+            && (rflags & dxbc_core.RS_SAMPLER_HEAP_DIRECTLY_INDEXED) != 0u32
+    }
+}
+
+/// Return `true` iff `cfg.profile` enables compatibility lowering.
+pub fn StageEmitConfig.is_compat(cfg: StageEmitConfig) -> bool {
+    cfg.profile.is_compat()
+}
+
+/// One explicit LLVM `undef` PHI incoming operand assigned deterministic bits
+/// when non-observation could not be proved.
+/// Non-`Copy` (carries owned diagnostic strings).
+@derive(Eq, Show)
+pub struct PhiRefinement {
+    pub entry: str
+    pub block: u64
+    pub instruction: u64
+    /// SSA value ID of the refined PHI node in the imported scalar IR.
+    pub phi: u64
+    /// Predecessor block index supplying the `undef` operand.
+    pub predecessor: u64
+    /// Scalar IR type of the PHI value (`MinFloat` denotes legacy minimum precision `half`).
+    pub scalar: dxil_parse.Scalar
+    /// Exact bit pattern chosen when control enters from `predecessor`.
+    pub bits: u64
+    /// Human-readable conservative observation reason.
+    pub reason: str
+}
+
+/// Return the LLVM scalar spelling for `r.scalar`.
+pub fn PhiRefinement.ty_name(r: PhiRefinement) -> str {
+    match r.scalar {
+        .Bool => "i1"
+        .U8 => "i8"
+        .U32 => "i32"
+        .U64 => "i64"
+        .F32 => "float"
+        .F64 => "double"
+        .MinFloat => "half"
+    }
+}
+
+/// Side-table produced by `dxil-opt` and consumed by `dxil-emit` so both crates
+/// stay decoupled without modifying `dxil_parse.Shader`.
+/// Use `OptHints.empty()` for `translate_unoptimized`.
+/// Non-`Copy`.
+@derive(Eq, Show)
+pub struct OptHints {
+    /// Narrowed component read masks for load instructions, keyed by SSA result ID.
+    pub load_lanes: Map<u64, u32>
+    /// Locations of writes proved terminal (e.g. texture/buffer UAV writes needing no trailing fence).
+    pub terminal_writes: Set<dxil_parse.Location>
+    /// Refined `undef` PHI choices keyed by PHI SSA value ID.
+    pub refined: Map<u64, PhiRefinement>
+    /// Ordered list of all refined `undef` PHI edges (supports multiple edges on one PHI).
+    pub refined_edges: Vec<PhiRefinement>
+    /// SSA value IDs eliminated or promoted away by `dxil-opt`.
+    pub omitted_values: Set<u64>
+    /// Atomic instruction result IDs with no live consumer (side effect still emitted).
+    pub discarded_atomics: Set<u64>
+    /// Small private allocas promoted to scalar registers, mapping alloca ID to word count.
+    pub scalar_locals: Map<u64, u32>
+}
+
+/// Construct an empty `OptHints` (for unoptimized emission).
+pub fn OptHints.empty() -> OptHints {
+    OptHints {
+        load_lanes: Map.new()
+        terminal_writes: Set.new()
+        refined: Map.new()
+        refined_edges: []
+        omitted_values: Set.new()
+        discarded_atomics: Set.new()
+        scalar_locals: Map.new()
+    }
+}
+
+/// Return `true` iff no optimization hint has been recorded.
+pub fn OptHints.is_empty(h: OptHints) -> bool {
+    h.load_lanes.is_empty()
+        && h.terminal_writes.is_empty()
+        && h.refined.is_empty()
+        && h.refined_edges.is_empty()
+        && h.omitted_values.is_empty()
+        && h.discarded_atomics.is_empty()
+        && h.scalar_locals.is_empty()
+}
+
+/// Record a narrowed 4-bit component read mask (`1..=15`, or `0` for dead) for SSA load `id`.
+pub fn OptHints.narrow_load_lanes(mut h: OptHints, id: u64, mask: u32) {
+    let clamped = mask & 15u32
+    let next = match h.load_lanes.get_cloned(id) {
+        .Some(prev) => prev & clamped
+        .None => clamped
+    }
+    h.load_lanes.insert(id, next)
+}
+
+/// Return the effective read mask for load `id`, intersecting `h.load_lanes` with `plan.load_lanes`.
+pub fn OptHints.effective_load_lanes(h: OptHints, plan: BindingPlan, id: u64) -> u32 {
+    let base = plan.load_lanes.get_cloned(id) ?? 15u32
+    match h.load_lanes.get_cloned(id) {
+        .Some(narrow) => base & narrow
+        .None => base
+    }
+}
+
+/// Mark instruction location `loc` as a terminal write.
+pub fn OptHints.mark_terminal_write(mut h: OptHints, loc: dxil_parse.Location) {
+    let _ = h.terminal_writes.insert(loc)
+}
+
+/// Return `true` iff `loc` is marked as a terminal write.
+pub fn OptHints.is_terminal_write(h: OptHints, loc: dxil_parse.Location) -> bool {
+    h.terminal_writes.contains(loc)
+}
+
+/// Record a `PhiRefinement` in both `refined` (keyed by `r.phi`) and `refined_edges`.
+/// Duplicate `(phi, predecessor)` entries are updated in place.
+pub fn OptHints.record_refinement(mut h: OptHints, move r: PhiRefinement) {
+    let phi = r.phi
+    let pred = r.predecessor
+    h.refined.insert(phi, r.clone())
+    for i in 0u64..h.refined_edges.len() {
+        if h.refined_edges[i].phi == phi && h.refined_edges[i].predecessor == pred {
+            h.refined_edges[i] = move r
+            return
+        }
+    }
+    h.refined_edges.push(move r)
+}
+
+/// Look up the recorded `PhiRefinement` for PHI SSA value `phi`.
+pub fn OptHints.refinement_for(h: OptHints, phi: u64) -> Option<view PhiRefinement> from { h } {
+    h.refined.get_view(phi)
+}
+
+/// Look up the recorded `PhiRefinement` for a specific `(phi, predecessor)` edge.
+pub fn OptHints.refinement_for_edge(
+    h: OptHints,
+    phi: u64,
+    predecessor: u64,
+) -> Option<view PhiRefinement> from { h } {
+    for i in 0u64..h.refined_edges.len() {
+        if h.refined_edges[i].phi == phi && h.refined_edges[i].predecessor == predecessor {
+            return .Some(h.refined_edges[i])
+        }
+    }
+    if h.refined.get_view(phi) is .Some(r) && r.predecessor == predecessor {
+        return .Some(r)
+    }
+    .None
+}
+
+// --- Stage, shader-model, option, and feature admission ---
+
+/// Validate that a `dxbc_core.ProgramKind` is in the supported CS/VS/PS subset.
+pub fn check_program_kind(kind: dxbc_core.ProgramKind) -> shader_types.ShaderStage fails { BindError } {
+    match kind {
+        .Compute => .Compute
+        .Vertex => .Vertex
+        .Pixel => .Fragment
+        .Hull => fail .Unsupported("excluded stage: hull shader")
+        .Domain => fail .Unsupported("excluded stage: domain shader")
+        .Geometry => fail .Unsupported("excluded stage: geometry shader")
+        .Mesh => fail .Unsupported("excluded stage: mesh shader")
+        .Amplification => fail .Unsupported("excluded stage: amplification shader")
+        .Library => fail .Unsupported("excluded stage: library shader")
+        .Node => fail .Unsupported("excluded stage: node (work graph) shader")
+        .RayGeneration | .Intersection | .AnyHit | .ClosestHit | .Miss | .Callable => {
+            fail .Unsupported("excluded stage: raytracing (${kind.short_name()})")
+        }
+        .Unknown(raw) => fail .Unsupported("excluded stage: unknown program kind $raw")
+    }
+}
+
+/// Validate that a `shader_types.ShaderStage` is in the supported CS/VS/PS subset.
+pub fn check_supported_stage(stage: shader_types.ShaderStage) fails { BindError } {
+    match stage {
+        .Compute | .Vertex | .Fragment => {}
+        .Hull | .Domain | .Geometry | .Mesh | .Amplification => {
+            fail .Unsupported("excluded stage: ${stage.as_str()}")
+        }
+        s if s.is_ray_tracing() => fail .Unsupported("excluded stage: raytracing (${s.as_str()})")
+        other => fail .Unsupported("excluded stage: ${other.as_str()}")
+    }
+}
+
+/// Return the `D3D12_SHADER_VISIBILITY` integer for a supported stage
+/// (`0` = ALL for compute, `1` = VERTEX, `5` = PIXEL).
+pub fn stage_visibility(stage: shader_types.ShaderStage) -> u32 fails { BindError } {
+    match stage {
+        .Compute => 0u32
+        .Vertex => 1u32
+        .Fragment => 5u32
+        other => fail .Unsupported("excluded stage: ${other.as_str()}")
+    }
+}
+
+/// Determine and validate the stage and SM 6.0-6.6 version of a decoded `Shader`.
+pub fn detect_shader_stage(shader: dxil_parse.Shader) -> shader_types.ShaderStage fails { BindError } {
+    if shader.geometry.is_some() {
+        fail .Unsupported("excluded stage: geometry shader")
+    }
+    let stage: shader_types.ShaderStage = if shader.wave.profile is .Some(prof) {
+        let st = check_program_kind(prof.kind)?
+        if prof.major != 6u8 || prof.minor > 6u8 {
+            fail .Unsupported("shader model ${prof.profile()} (supported: SM 6.0-6.6)")
+        }
+        st
+    } else if shader.graphics is .Some(g) {
+        if g.vertex { .Vertex } else { .Fragment }
+    } else {
+        .Compute
+    }
+    match stage {
+        .Compute => {
+            if shader.graphics.is_some() {
+                fail .Invalid("compute shader carries a graphics interface")
+            }
+        }
+        .Vertex => {
+            let .Some(g) = shader.graphics else {
+                fail .Invalid("vertex shader missing graphics interface")
+            }
+            if !g.vertex {
+                fail .Invalid("vertex shader carries a pixel graphics interface")
+            }
+        }
+        .Fragment => {
+            let .Some(g) = shader.graphics else {
+                fail .Invalid("pixel shader missing graphics interface")
+            }
+            if g.vertex {
+                fail .Invalid("pixel shader carries a vertex graphics interface")
+            }
+        }
+        _ => {}
+    }
+    stage
+}
+
+/// Validate `shader_types.CompileOptions` against the supported SM 6.0-6.6 scope.
+pub fn validate_compile_options(
+    stage: shader_types.ShaderStage,
+    opts: shader_types.CompileOptions,
+) fails { BindError } {
+    check_supported_stage(stage)?
+    if opts.ray_tracing.is_some() || opts.hit_group_type.is_some() {
+        fail .Unsupported("excluded feature: raytracing compile options")
+    }
+    if opts.native_ordered_routing {
+        fail .Unsupported("excluded feature: raster_order ordered routing")
+    }
+    if opts.function_constant_space.is_some()
+        || opts.framebuffer_fetch_space.is_some()
+        || (opts.compatibility_flags & (~ALLOWED_COMPAT_FLAGS)) != 0u32
+        || opts.validation_flags != 0u32
+        || !opts.ignore_debug_info
+    {
+        fail .Unsupported(
+            "unsupported compile options (compat=${fmt_hex_u32(opts.compatibility_flags)}, validation=${fmt_hex_u32(opts.validation_flags)})",
+        )
+    }
+    if opts.native_fragment.is_some() && stage != .Fragment {
+        fail .Invalid("fragment targets on a non-pixel stage")
+    }
+    if stage != .Fragment && opts.sample_mask.is_some() {
+        fail .Unsupported("sample_mask is only supported on pixel shaders")
+    }
+    if stage != .Compute {
+        if opts.geometry_tessellation_emulation
+            || opts.input_topology.is_some()
+            || opts.stage_in_mode != .MetalVertexFetch
+            || opts.dual_source_blending == .ForceEnabled
+            || opts.depth_feedback == .ForceEnabled
+        {
+            fail .Unsupported("unsupported graphics compile options")
+        }
+    }
+}
+
+priv fn is_wave_opcode(op: u32) -> bool {
+    (op >= 110u32 && op <= 123u32)
+        || op == 135u32
+        || op == 136u32
+        || (op >= 165u32 && op <= 167u32)
+        || op == 221u32
+        || op == 222u32
+}
+
+priv fn is_ray_query_opcode(op: u32) -> bool {
+    (op >= 178u32 && op <= 212u32) || op == 214u32 || op == 215u32
+}
+
+priv fn is_raytracing_opcode(op: u32) -> bool {
+    op == 145u32
+        || op == 146u32
+        || op == 147u32
+        || op == 155u32
+        || op == 156u32
+        || op == 157u32
+        || (op >= 158u32 && op <= 164u32)
+}
+
+priv fn is_mesh_opcode(op: u32) -> bool {
+    (op >= 168u32 && op <= 173u32) || op == 226u32 || op == 227u32
+}
+
+priv fn is_node_opcode(op: u32) -> bool {
+    op == 246u32 || (op >= 238u32 && op <= 255u32 && op != 244u32 && op != 245u32)
+}
+
+priv fn callee_name_opt(shader: dxil_parse.Shader, callee: u64) -> Option<str> {
+    if callee >= shader.values.len() {
+        return .None
+    }
+    match shader.values[callee].data {
+        .Function(n) => .Some(n.clone())
+        _ => .None
+    }
+}
+
+priv fn property_basic_word(shader: dxil_parse.Shader, id: u64) -> Option<u32> {
+    if id >= shader.values.len() || shader.values[id].ty != .Properties {
+        return .None
+    }
+    match shader.values[id].data {
+        .Zero => .Some(0u32)
+        .Aggregate(fs) if fs.len() == 2u64 => (try shader.uint(fs[0])).ok()
+        _ => .None
+    }
+}
+
+/// Reject deferred DXIL features (`raytracing`/`ray_query`, `wave`, `raster_order`,
+/// 64-bit UAV/shared atomics, mesh/node intrinsics) honestly with `.Unsupported`.
+pub fn check_excluded_features(shader: dxil_parse.Shader) fails { BindError } {
+    let flags = shader.shader_flags
+    if (flags & SHADER_FLAG_RAYTRACING_TIER_1_1) != 0u64 {
+        fail .Unsupported("excluded feature: raytracing / ray_query")
+    }
+    if (flags & SHADER_FLAG_RASTER_ORDER) != 0u64 {
+        fail .Unsupported("excluded feature: raster_order (ROV)")
+    }
+    if (flags & SHADER_FLAG_WAVE_OPS) != 0u64 || shader.wave.declared || shader.wave.size.is_some() {
+        fail .Unsupported("excluded feature: wave operations")
+    }
+    let atomic64_mask = SHADER_FLAG_ATOMIC_INT64_TYPED
+        | SHADER_FLAG_ATOMIC_INT64_SHARED
+        | SHADER_FLAG_ATOMIC_INT64_HEAP
+    if (flags & atomic64_mask) != 0u64 {
+        fail .Unsupported("excluded feature: 64-bit UAV/shared atomics")
+    }
+    for r in shader.resources {
+        if r.kind == .AccelerationStructure {
+            fail .Unsupported("excluded feature: raytracing / ray_query (acceleration structure)")
+        }
+        if r.raster_ordered {
+            fail .Unsupported("excluded feature: raster_order (ROV)")
+        }
+    }
+    for id in 0u64..shader.values.len() {
+        if property_basic_word(shader, id) is .Some(basic) {
+            if (basic & 255u32) == 16u32 {
+                fail .Unsupported("excluded feature: raytracing / ray_query (acceleration structure)")
+            }
+            if (basic & RESOURCE_PROP_RASTER_ORDER) != 0u32 {
+                fail .Unsupported("excluded feature: raster_order (ROV)")
+            }
+        }
+    }
+    for b in shader.blocks {
+        for inst in b.code {
+            let .Dx { opcode, callee } = inst.op else {
+                continue
+            }
+            if is_ray_query_opcode(opcode) || is_raytracing_opcode(opcode) {
+                fail .Unsupported("excluded feature: raytracing / ray_query")
+            }
+            if is_wave_opcode(opcode) {
+                fail .Unsupported("excluded feature: wave operations")
+            }
+            if is_mesh_opcode(opcode) {
+                fail .Unsupported("excluded stage: mesh/amplification instruction")
+            }
+            if is_node_opcode(opcode) {
+                fail .Unsupported("excluded stage: node (work graph) instruction")
+            }
+            if opcode == 78u32 || opcode == 79u32 {
+                if inst.result is .Some(rid) && rid < shader.values.len() && shader.values[rid].ty == dxil_parse.ULONG {
+                    fail .Unsupported("excluded feature: 64-bit UAV/shared atomics")
+                }
+            }
+            if opcode == 244u32 || opcode == 245u32 {
+                fail .Unsupported("excluded feature: SM 6.8 extended barrier (opcode $opcode)")
+            }
+            if callee_name_opt(shader, callee) is .Some(name) {
+                if name.starts_with("dx.op.rayQuery_")
+                    || name.starts_with("dx.op.allocateRayQuery")
+                    || name.starts_with("dx.op.traceRay")
+                {
+                    fail .Unsupported("excluded feature: raytracing / ray_query")
+                }
+                if name == "dx.op.atomicBinOp.i64" || name == "dx.op.atomicCompareExchange.i64" {
+                    fail .Unsupported("excluded feature: 64-bit UAV/shared atomics")
+                }
+            }
+        }
+    }
+}
+
+/// Build a covering v1.1 `dxbc_core.RootSignatureDesc` for all declared resources
+/// in `shader`, applying `flags` (such as `RS_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT`
+/// or the SM 6.6 direct-heap flags).
+pub fn covering_root_signature(
+    shader: dxil_parse.Shader,
+    flags: u32,
+) -> dxbc_core.RootSignatureDesc fails { BindError } {
+    if (flags & dxbc_core.RS_LOCAL_ROOT_SIGNATURE) != 0u32 {
+        fail .Invalid("local signature as global root")
+    }
+    let bindings: Vec<dxbc_core.CoveringBinding> = Vec.with_capacity(shader.resources.len())
+    for r in shader.resources {
+        let count: u32 = match r.upper {
+            .None => dxbc_core.DESCRIPTOR_RANGE_UNBOUNDED
+            .Some(hi) => {
+                if hi < r.register {
+                    fail .Invalid("inverted descriptor range ${r.register}..=$hi")
+                }
+                let span = hi - r.register
+                match checked_add_u32_opt(span, 1u32) {
+                    .Some(n) if n != dxbc_core.DESCRIPTOR_RANGE_UNBOUNDED => n
+                    .Some(_) => dxbc_core.DESCRIPTOR_RANGE_UNBOUNDED
+                    .None => dxbc_core.DESCRIPTOR_RANGE_UNBOUNDED
+                }
+            }
+        }
+        bindings.push(dxbc_core.CoveringBinding {
+            range_type: r.class
+            space: r.space
+            base_register: r.register
+            count
+        })
+    }
+    let desc = dxbc_core.RootSignatureDesc.covering_bindings(bindings)
+    desc.flags |= flags
+    desc
+}
+
+// --- Top-level facade ---
+
+/// Plan resource bindings, descriptor-array selections, memory layout, UAV ordering,
+/// and stage reflection for a decoded `dxil_parse.Shader` using default `Strict`
+/// profile and `MetalTarget.macos(27, 0)`.
+pub fn plan_shader(
+    shader: dxil_parse.Shader,
+    root_sig_opt: Option<dxbc_core.RootSignatureDesc>,
+    opts: shader_types.CompileOptions,
+) -> BindingPlan fails { BindError } {
+    plan_shader_with_profile(
+        shader,
+        root_sig_opt,
+        opts,
+        .Strict,
+        shader_types.MetalTarget.macos(27u16, 0u16),
+        false,
+    )?
+}
+
+/// Plan resource bindings, memory layout, UAV ordering, and reflection for a
+/// decoded `dxil_parse.Shader` with explicit lowering `profile` and `target`.
+pub fn plan_shader_with_profile(
+    shader: dxil_parse.Shader,
+    root_sig_opt: Option<dxbc_core.RootSignatureDesc>,
+    opts: shader_types.CompileOptions,
+    profile: shader_types.Profile,
+    target: shader_types.MetalTarget,
+    rtz_half_pack: bool,
+) -> BindingPlan fails { BindError } {
+    // Reject excluded stages/features before SM-version or verifier errors so
+    // callers get accurate root-cause `.Unsupported` diagnostics.
+    if shader.geometry.is_some() {
+        fail .Unsupported("excluded stage: geometry shader")
+    }
+    if shader.wave.profile is .Some(prof) {
+        let _ = check_program_kind(prof.kind)?
+    }
+    check_excluded_features(shader)?
+    let stage = detect_shader_stage(shader)?
+    let visibility = stage_visibility(stage)?
+    let root_flags: Option<u32> = if root_sig_opt is .Some(rs) {
+        if (rs.flags & dxbc_core.RS_LOCAL_ROOT_SIGNATURE) != 0u32 {
+            fail .Invalid("local signature as global root")
+        }
+        .Some(rs.flags)
+    } else {
+        .None
+    }
+    let config = StageEmitConfig.from_options(
+        shader,
+        stage,
+        opts,
+        root_flags,
+        profile,
+        target,
+        rtz_half_pack,
+    )?
+    if stage == .Compute {
+        let _ = validate_numthreads(shader.threads)?
+    } else if shader.graphics is .Some(g) {
+        validate_graphics_interface(g)?
+    }
+
+    // Prepare pixel output projection/standalone plan before final verification.
+    let pixel_outputs: Option<PixelOutputPlan> = if stage == .Fragment {
+        let .Some(g) = shader.graphics else {
+            fail .Invalid("pixel shader missing graphics interface")
+        }
+        match opts.native_fragment {
+            .Some(targets) => .Some(project_outputs(g, targets, opts.int_rt_mask, config.sample_mask)?)
+            .None => .Some(standalone_outputs(g, opts.int_rt_mask, config.sample_mask)?)
+        }
+    } else {
+        .None
+    }
+
+    // Reuse `dxil_parse.verify_ordinary` for CFG, SSA dominance, opcode, and handle checks.
+    // Unproved `undef` PHI edges are preserved in `BindingPlan.undef_phi_edges` so
+    // `dxil-opt` can populate `OptHints.refined` or strict callers can call `require_no_undef_phi`.
+    let verify_plan = match (try dxil_parse.verify_ordinary(shader, root_flags)) {
+        .Ok(vp) => move vp
+        .Err(e) => fail BindError.from_parse(e)
+    }
+
+    // Validate root signature, resolve declared resources, replay handle selections,
+    // accumulate usage, validate UAV/counter rules, and derive `RootIndex` proofs.
+    let built = build_bindings(shader, move verify_plan, root_sig_opt, visibility)?
+
+    // Compute AS0 constant tables, AS3 TGSM, private allocas, and pointer origins.
+    let memory = compute_memory_layout(shader)?
+    let uav_ordering = analyze_uav_ordering(shader, built.access, built.handles)?
+
+    // Complete pixel write dataflow tracking and build `shader_types.StageInfo`.
+    let final_pixel = pixel_outputs
+    let info: shader_types.StageInfo = match stage {
+        .Compute => compute_stage_info(shader.threads)?
+        .Vertex => {
+            let .Some(g) = shader.graphics else {
+                fail .Invalid("vertex shader missing graphics interface")
+            }
+            let _ = check_graphics_writes(g, shader, .None, [0u8; 8])?
+            graphics_stage_info(g, shader, .None, opts)?
+        }
+        .Fragment => {
+            let .Some(g) = shader.graphics else {
+                fail .Invalid("pixel shader missing graphics interface")
+            }
+            let .Some(pp) = final_pixel else {
+                fail .Invalid("missing pixel output plan")
+            }
+            let writes = check_graphics_writes(g, shader, .Some(pp.clone()), [15u8; 8])?
+            if pp.linked is .Some(linked) {
+                writes.project(mut linked)?
+                pp.linked = .Some(linked)
+            } else if pp.standalone is .Some(standalone) {
+                standalone.possibly_unwritten = writes.missing
+                pp.standalone = .Some(standalone)
+            }
+            pp.writes = writes
+            let st_info = graphics_stage_info(g, shader, .Some(pp.clone()), opts)?
+            final_pixel = .Some(pp)
+            st_info
+        }
+        _ => fail .Unsupported("excluded stage: ${stage.as_str()}")
+    }
+
+    let reflection = shader_types.ShaderReflection {
+        stage
+        function_name: config.function_name.clone()
+        resources: built.locations.clone()
+        needs_function_constants: false
+        function_constants: []
+        info
+        json: ""
+    }
+
+    BindingPlan {
+        stage
+        visibility
+        root: built.root
+        access: built.access
+        handles: built.handles
+        counter_handles: built.counter_handles
+        arrays: built.arrays
+        load_lanes: built.load_lanes
+        order: built.order
+        undef_phi_edges: built.undef_phi_edges
+        memory
+        uav_ordering
+        pixel_outputs: final_pixel
+        config
+        reflection
+        locations: built.locations
+        hints: OptHints.empty()
+    }
+}
+
+/// Convenience wrapper parsing a DXBC container with `dxil_parse` and running `plan_shader`.
+pub fn plan_container(
+    dxil_bytes: [u8],
+    root_sig_opt: Option<dxbc_core.RootSignatureDesc>,
+    opts: shader_types.CompileOptions,
+) -> BindingPlan fails { BindError } {
+    plan_container_with_profile(
+        dxil_bytes,
+        root_sig_opt,
+        opts,
+        .Strict,
+        shader_types.MetalTarget.macos(27u16, 0u16),
+        false,
+    )?
+}
+
+/// Convenience wrapper parsing a DXBC container with `dxil_parse` and running
+/// `plan_shader_with_profile`.
+pub fn plan_container_with_profile(
+    dxil_bytes: [u8],
+    root_sig_opt: Option<dxbc_core.RootSignatureDesc>,
+    opts: shader_types.CompileOptions,
+    profile: shader_types.Profile,
+    target: shader_types.MetalTarget,
+    rtz_half_pack: bool,
+) -> BindingPlan fails { BindError } {
+    let container = try {
+        dxbc_core.Container.parse(dxil_bytes)?
+    } catch {
+        e => fail BindError.from_dxbc(e)
+    }
+    let cm = try {
+        dxil_parse.checked_module(dxil_bytes, .None)?
+    } catch {
+        e => fail BindError.from_parse(e)
+    }
+    let _ = check_program_kind(cm.profile.kind)?
+    let shader = try {
+        dxil_parse.import_shader(cm.module, container, cm.profile)?
+    } catch {
+        e => fail BindError.from_parse(e)
+    }
+    let effective_rs: Option<dxbc_core.RootSignatureDesc> = match root_sig_opt {
+        .Some(rs) => .Some(rs.clone())
+        .None => {
+            if !opts.ignore_embedded_root_signature {
+                match container.rts0() {
+                    .Some(rts0) => {
+                        let parsed = try {
+                            dxbc_core.RootSignatureDesc.from_rts0(rts0)?
+                        } catch {
+                            e => fail BindError.from_dxbc(e)
+                        }
+                        .Some(parsed)
+                    }
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+        }
+    }
+    plan_shader_with_profile(shader, effective_rs, opts, profile, target, rtz_half_pack)?
+}

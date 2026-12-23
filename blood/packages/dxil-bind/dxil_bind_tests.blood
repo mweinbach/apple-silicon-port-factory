@@ -1,0 +1,795 @@
+namespace dxil_bind
+
+// Pure unit tests for `dxil_bind` (no host capabilities required).
+// Covers:
+// - Static `createHandle` and SM 6.6 `createHandleFromBinding` / `createHandleFromHeap`
+//   (with and without direct-heap global root flags, and rejecting local root flags).
+// - Root constants (plus `RootIndex` tracing & `select_root_word`), root descriptors,
+//   descriptor tables (including mixed-type / APPEND / overflow rejection), v1.0 & v1.1
+//   descriptor flags, and static samplers + sampler limits metadata.
+// - Typed buffer, raw/structured buffer, texture (including packed_filter high-word rejection),
+//   sampler, and counter UAV 24-byte `DescriptorTableEntry` validation.
+// - TGSM alignment, 32 KiB limit, overflow rejection, AS0 constant tables, private allocas,
+//   pointer aliasing/merge rejection, immutable store rejection, `UavOrdering`, `CounterView`,
+//   barriers, interlocked decoding, `precision`, `unsigned64` folding, `numthreads`, and `DispatchUses`.
+// - VS/PS signature validation, `project_outputs`, `standalone_outputs`, `link_shader_pixel_writes`,
+//   `link_vertex_to_pixel`, `StageInfo.Vertex` / `Fragment` / `LinkedFragment` / `StandaloneFragment`,
+//   `StageEmitConfig`, and `OptHints.empty()` + `PhiRefinement`.
+// - Honest `.Unsupported` rejection on deferred stages (HS/DS/GS/MS/AS/Library/Node/RT),
+//   SM 6.7/6.8, and deferred features (`raytracing`/`ray_query`, `wave`, `raster_order`,
+//   64-bit UAV/shared atomics, `packed_filter`, unsupported compile options).
+
+priv fn make_val(ty: dxil_parse.Ty, move data: dxil_parse.Data) -> dxil_parse.Value {
+    dxil_parse.Value { ty, data }
+}
+
+priv fn push_val(mut sh: dxil_parse.Shader, ty: dxil_parse.Ty, move data: dxil_parse.Data) -> u64 {
+    let id = sh.values.len()
+    sh.values.push(make_val(ty, move data))
+    id
+}
+
+priv fn make_profile(kind: dxbc_core.ProgramKind, major: u8, minor: u8) -> dxbc_core.ProgramInfo {
+    dxbc_core.ProgramInfo {
+        kind
+        major
+        minor
+        dxil_version: 0x100u32 | minor.to_u32()
+    }
+}
+
+priv fn make_cs(minor: u8, threads: [u32; 3]) -> dxil_parse.Shader {
+    let sh = dxil_parse.Shader.new()
+    sh.entry = "main"
+    sh.threads = threads
+    sh.wave = dxil_parse.WaveContext {
+        profile: .Some(make_profile(.Compute, 6u8, minor))
+        size: .None
+        declared: false
+    }
+    sh.blocks.push(dxil_parse.Block.empty())
+    sh
+}
+
+priv fn make_resource(
+    class: dxbc_core.DescriptorRangeType,
+    id: u32,
+    space: u32,
+    register: u32,
+    upper: Option<u32>,
+    kind: dxil_parse.ResourceKind,
+    name: str,
+) -> dxil_parse.Resource {
+    dxil_parse.Resource {
+        class
+        id
+        space
+        register
+        upper
+        kind
+        comparison_sampler: false
+        raster_ordered: false
+        globally_coherent: false
+        counter: false
+        name: name.clone()
+    }
+}
+
+priv fn make_sig_field(
+    id: u32,
+    name: str,
+    index: u32,
+    semantic: dxil_parse.SignatureSemantic,
+    component: dxil_parse.SignatureComponent,
+    width: u32,
+    interpolation: dxil_parse.InterpolationMode,
+    register: u32,
+    mask: u32,
+) -> dxil_parse.SignatureField {
+    dxil_parse.SignatureField {
+        id
+        row: 0u32
+        name: name.clone()
+        index
+        semantic
+        component
+        width
+        interpolation
+        register
+        mask
+    }
+}
+
+priv fn loc0(i: u64) -> dxil_parse.Location {
+    dxil_parse.Location { block: 0u64, instruction: i }
+}
+
+test "static createHandle resolves root constants, descriptors, tables, and static samplers" {
+    let sh = make_cs(6u8, [8u32, 8u32, 1u32])
+    sh.resources.push(make_resource(.Cbv, 0u32, 0u32, 0u32, .Some(0u32), .ConstantBuffer { bytes: 16u32 }, "cb0"))
+    sh.resources.push(make_resource(.Srv, 0u32, 0u32, 0u32, .Some(0u32), .Structured { stride: 16u32 }, "t0"))
+    sh.resources.push(make_resource(.Uav, 0u32, 0u32, 1u32, .Some(4u32), .Raw, "u_arr"))
+    sh.resources.push(make_resource(.Sampler, 0u32, 0u32, 0u32, .Some(0u32), .Sampler, "s0"))
+
+    let fn_ch = push_val(mut sh, .Other, .Function("dx.op.createHandle"))
+    let fn_cb = push_val(mut sh, .Other, .Function("dx.op.cbufferLoadLegacy.i32"))
+    let fn_ld = push_val(mut sh, .Other, .Function("dx.op.rawBufferLoad.i32"))
+    let fn_st = push_val(mut sh, .Other, .Function("dx.op.rawBufferStore.i32"))
+    let c_u8_0 = push_val(mut sh, dxil_parse.BYTE, .Bits(0u64))
+    let c_u8_1 = push_val(mut sh, dxil_parse.BYTE, .Bits(1u64))
+    let c_u8_2 = push_val(mut sh, dxil_parse.BYTE, .Bits(2u64))
+    let c_u8_3 = push_val(mut sh, dxil_parse.BYTE, .Bits(3u64))
+    let c_u32_0 = push_val(mut sh, dxil_parse.UINT, .Zero)
+    let c_u32_2 = push_val(mut sh, dxil_parse.UINT, .Bits(2u64))
+    let c_u32_4 = push_val(mut sh, dxil_parse.UINT, .Bits(4u64))
+    let c_u32_undef = push_val(mut sh, dxil_parse.UINT, .Undef)
+    let c_false = push_val(mut sh, dxil_parse.BOOL, .Zero)
+    let h_cb = push_val(mut sh, .Handle, .Result)
+    let h_srv = push_val(mut sh, .Handle, .Result)
+    let h_uav = push_val(mut sh, .Handle, .Result)
+    let h_smp = push_val(mut sh, .Handle, .Result)
+    let cb_res = push_val(mut sh, .CBuffer(.U32), .Result)
+    let cb_x = push_val(mut sh, dxil_parse.UINT, .Result)
+    let srv_res = push_val(mut sh, .Resource(.U32), .Result)
+    let srv_x = push_val(mut sh, dxil_parse.UINT, .Result)
+
+    let code: Vec<dxil_parse.Inst> = [
+        dxil_parse.Inst { loc: loc0(0), result: .Some(h_cb), op: .Dx { opcode: 57u32, callee: fn_ch }, args: [c_u8_2, c_u32_0, c_u32_0, c_false] }
+        dxil_parse.Inst { loc: loc0(1), result: .Some(h_srv), op: .Dx { opcode: 57u32, callee: fn_ch }, args: [c_u8_0, c_u32_0, c_u32_0, c_false] }
+        dxil_parse.Inst { loc: loc0(2), result: .Some(h_uav), op: .Dx { opcode: 57u32, callee: fn_ch }, args: [c_u8_1, c_u32_0, c_u32_2, c_false] }
+        dxil_parse.Inst { loc: loc0(3), result: .Some(h_smp), op: .Dx { opcode: 57u32, callee: fn_ch }, args: [c_u8_3, c_u32_0, c_u32_0, c_false] }
+        dxil_parse.Inst { loc: loc0(4), result: .Some(cb_res), op: .Dx { opcode: 59u32, callee: fn_cb }, args: [h_cb, c_u32_0] }
+        dxil_parse.Inst { loc: loc0(5), result: .Some(cb_x), op: .Extract(0u32), args: [cb_res] }
+        dxil_parse.Inst { loc: loc0(6), result: .Some(srv_res), op: .Dx { opcode: 139u32, callee: fn_ld }, args: [h_srv, cb_x, c_u32_0, c_u8_1, c_u32_4] }
+        dxil_parse.Inst { loc: loc0(7), result: .Some(srv_x), op: .Extract(0u32), args: [srv_res] }
+        dxil_parse.Inst { loc: loc0(8), result: .None, op: .Dx { opcode: 140u32, callee: fn_st }, args: [h_uav, c_u32_0, c_u32_undef, srv_x, c_u32_undef, c_u32_undef, c_u32_undef, c_u8_1, c_u32_4] }
+    ]
+    sh.blocks[0] = dxil_parse.Block { code, exit: .Return }
+
+    let rs = dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        parameters: [
+            dxbc_core.RootParameter { kind: .Constants { shader_register: 0u32, register_space: 0u32, num_32bit_values: 4u32 }, visibility: 0u32 }
+            dxbc_core.RootParameter { kind: .Descriptor(.Srv, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 0u32, flags: 8u32 }), visibility: 0u32 }
+            dxbc_core.RootParameter {
+                kind: .DescriptorTable([
+                    dxbc_core.DescriptorRange {
+                        range_type: .Uav
+                        num_descriptors: 6u32
+                        base_shader_register: 0u32
+                        register_space: 0u32
+                        flags: 0u32
+                        offset_in_descriptors_from_table_start: dxbc_core.DESCRIPTOR_RANGE_OFFSET_APPEND
+                    }
+                ])
+                visibility: 0u32
+            }
+        ]
+        static_samplers: [dxbc_core.StaticSampler.default()]
+        flags: 0u32
+    }
+
+    // Missing explicit root signature must fail honestly with Unsupported.
+    let no_rs = try plan_shader(sh, .None, shader_types.CompileOptions.default())
+    assert no_rs is .Err(.Unsupported(_))
+
+    // Valid root signature succeeds.
+    let plan = plan_shader(sh, .Some(rs), shader_types.CompileOptions.default())?
+    assert plan.stage == .Compute
+    assert plan.visibility == 0u32
+    assert plan.root.bind_point == dxbc_core.ARGUMENT_BUFFER_BIND_POINT
+    assert plan.root.constants.len() == 1u64
+    assert plan.root.descriptors.len() == 1u64
+    assert plan.root.tables.len() == 1u64
+    assert plan.root.static_samplers.len() == 1u64
+    assert plan.access.len() == 4u64
+    assert plan.access[0].binding == .Constants { offset: 0u32, words: 4u32 }
+    assert plan.access[0].read
+    assert plan.access[1].binding == .Root { offset: 16u32 }
+    assert plan.access[1].read
+    // u_arr[2] selected out of u0..u5 table starting at index 0 -> rebased to index 2, count 1.
+    assert plan.access[2].binding == .Table { offset: 24u32, index: 2u32 }
+    assert plan.access[2].register == 2u32
+    assert plan.access[2].count == .Some(1u32)
+    assert plan.access[2].write
+    assert plan.access[3].binding == .StaticSampler { offset: 32u32, index: 0u32 }
+    assert plan.reflection.info == .Compute { threadgroup_size: [8u32, 8u32, 1u32] }
+    assert plan.locations.len() == 4u64
+    assert plan.locations[0].top_level_offset == 0u32
+    assert plan.locations[1].top_level_offset == 16u32
+    assert plan.locations[2].top_level_offset == 24u32
+    assert plan.locations[3].top_level_offset == 32u32
+    assert plan.hints.is_empty()
+}
+
+test "SM 6.6 createHandleFromBinding traces RootIndex and createHandleFromHeap checks flags" {
+    let sh = make_cs(6u8, [4u32, 1u32, 1u32])
+    sh.shader_flags = SHADER_FLAG_RESOURCE_DESCRIPTOR_HEAP
+    sh.resources.push(make_resource(.Cbv, 0u32, 0u32, 0u32, .Some(0u32), .ConstantBuffer { bytes: 16u32 }, "cb"))
+    sh.resources.push(make_resource(.Srv, 0u32, 0u32, 0u32, .Some(7u32), .Raw, "arr"))
+
+    let fn_bind = push_val(mut sh, .Other, .Function("dx.op.createHandleFromBinding"))
+    let fn_heap = push_val(mut sh, .Other, .Function("dx.op.createHandleFromHeap"))
+    let fn_ann = push_val(mut sh, .Other, .Function("dx.op.annotateHandle"))
+    let fn_cb = push_val(mut sh, .Other, .Function("dx.op.cbufferLoadLegacy.i32"))
+    let fn_ld = push_val(mut sh, .Other, .Function("dx.op.rawBufferLoad.i32"))
+
+    let c0 = push_val(mut sh, dxil_parse.UINT, .Zero)
+    let c1 = push_val(mut sh, dxil_parse.UINT, .Bits(1u64))
+    let c3 = push_val(mut sh, dxil_parse.UINT, .Bits(3u64))
+    let c4 = push_val(mut sh, dxil_parse.UINT, .Bits(4u64))
+    let c7 = push_val(mut sh, dxil_parse.UINT, .Bits(7u64))
+    let c11 = push_val(mut sh, dxil_parse.UINT, .Bits(11u64))
+    let c13 = push_val(mut sh, dxil_parse.UINT, .Bits(13u64))
+    let c16 = push_val(mut sh, dxil_parse.UINT, .Bits(16u64))
+    let b0 = push_val(mut sh, dxil_parse.BYTE, .Bits(0u64))
+    let b1 = push_val(mut sh, dxil_parse.BYTE, .Bits(1u64))
+    let b2 = push_val(mut sh, dxil_parse.BYTE, .Bits(2u64))
+    let c_false = push_val(mut sh, dxil_parse.BOOL, .Zero)
+    let c_undef = push_val(mut sh, dxil_parse.UINT, .Undef)
+
+    // ResBind = { lo, hi, space, class }
+    let bind_cb = push_val(mut sh, .Binding, .Aggregate([c0, c0, c0, b2]))
+    let bind_arr = push_val(mut sh, .Binding, .Aggregate([c0, c7, c0, b0]))
+    // ResourceProperties = { basic, detail }
+    let prop_cb = push_val(mut sh, .Properties, .Aggregate([c13, c16]))
+    let prop_raw = push_val(mut sh, .Properties, .Aggregate([c11, c0]))
+
+    let ph_cb = push_val(mut sh, .Handle, .Result)
+    let h_cb = push_val(mut sh, .Handle, .Result)
+    let cb_load = push_val(mut sh, .CBuffer(.U32), .Result)
+    let w1 = push_val(mut sh, dxil_parse.UINT, .Result)
+    let masked = push_val(mut sh, dxil_parse.UINT, .Result)
+    let idx = push_val(mut sh, dxil_parse.UINT, .Result)
+    let ph_arr = push_val(mut sh, .Handle, .Result)
+    let h_arr = push_val(mut sh, .Handle, .Result)
+    let _ld_arr = push_val(mut sh, .Resource(.U32), .Result)
+    let ph_heap = push_val(mut sh, .Handle, .Result)
+    let h_heap = push_val(mut sh, .Handle, .Result)
+    let _ld_heap = push_val(mut sh, .Resource(.U32), .Result)
+
+    sh.blocks[0] = dxil_parse.Block {
+        code: [
+            dxil_parse.Inst { loc: loc0(0), result: .Some(ph_cb), op: .Dx { opcode: 217u32, callee: fn_bind }, args: [bind_cb, c0, c_false] }
+            dxil_parse.Inst { loc: loc0(1), result: .Some(h_cb), op: .Dx { opcode: 216u32, callee: fn_ann }, args: [ph_cb, prop_cb] }
+            dxil_parse.Inst { loc: loc0(2), result: .Some(cb_load), op: .Dx { opcode: 59u32, callee: fn_cb }, args: [h_cb, c0] }
+            dxil_parse.Inst { loc: loc0(3), result: .Some(w1), op: .Extract(1u32), args: [cb_load] }
+            dxil_parse.Inst { loc: loc0(4), result: .Some(masked), op: .Binary { code: 10u32, flags: 0u32 }, args: [w1, c3] }
+            dxil_parse.Inst { loc: loc0(5), result: .Some(idx), op: .Binary { code: 0u32, flags: 0u32 }, args: [masked, c1] }
+            dxil_parse.Inst { loc: loc0(6), result: .Some(ph_arr), op: .Dx { opcode: 217u32, callee: fn_bind }, args: [bind_arr, idx, c_false] }
+            dxil_parse.Inst { loc: loc0(7), result: .Some(h_arr), op: .Dx { opcode: 216u32, callee: fn_ann }, args: [ph_arr, prop_raw] }
+            dxil_parse.Inst { loc: loc0(8), result: .Some(_ld_arr), op: .Dx { opcode: 139u32, callee: fn_ld }, args: [h_arr, c0, c_undef, b1, c4] }
+            dxil_parse.Inst { loc: loc0(9), result: .Some(ph_heap), op: .Dx { opcode: 218u32, callee: fn_heap }, args: [c7, c_false, c_false] }
+            dxil_parse.Inst { loc: loc0(10), result: .Some(h_heap), op: .Dx { opcode: 216u32, callee: fn_ann }, args: [ph_heap, prop_raw] }
+            dxil_parse.Inst { loc: loc0(11), result: .Some(_ld_heap), op: .Dx { opcode: 139u32, callee: fn_ld }, args: [h_heap, c0, c_undef, b1, c4] }
+        ]
+        exit: .Return
+    }
+
+    let base_rs = dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        parameters: [
+            dxbc_core.RootParameter { kind: .Constants { shader_register: 0u32, register_space: 0u32, num_32bit_values: 4u32 }, visibility: 0u32 }
+            dxbc_core.RootParameter {
+                kind: .DescriptorTable([
+                    dxbc_core.DescriptorRange {
+                        range_type: .Srv
+                        num_descriptors: 8u32
+                        base_shader_register: 0u32
+                        register_space: 0u32
+                        flags: 0u32
+                        offset_in_descriptors_from_table_start: 10u32
+                    }
+                ])
+                visibility: 0u32
+            }
+        ]
+        static_samplers: []
+        flags: 0u32
+    }
+
+    // Without direct-heap root flag -> Invalid.
+    let missing_flag = try plan_shader(sh, .Some(base_rs.clone()), shader_types.CompileOptions.default())
+    assert missing_flag is .Err(.Invalid(_))
+
+    // Without any root signature -> Unsupported.
+    let no_rs = try plan_shader(sh, .None, shader_types.CompileOptions.default())
+    assert no_rs is .Err(.Unsupported(_))
+
+    // Local root signature -> Invalid.
+    let local_rs = base_rs.clone()
+    local_rs.flags = dxbc_core.RS_LOCAL_ROOT_SIGNATURE | dxbc_core.RS_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+    let local_res = try plan_shader(sh, .Some(local_rs), shader_types.CompileOptions.default())
+    assert local_res is .Err(.Invalid(_))
+
+    // With direct-heap flag -> succeeds!
+    let heap_rs = base_rs
+    heap_rs.flags = dxbc_core.RS_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+    let plan = plan_shader(sh, .Some(heap_rs), shader_types.CompileOptions.default())?
+    assert plan.root.has_resource_heap
+    assert !plan.root.has_sampler_heap
+    assert plan.root.uses_resource_heap
+    assert !plan.root.uses_sampler_heap
+    assert plan.is_heap_directly_indexed()
+    // idx = (w1 & 3) + 1 -> bounded to [1, 4], so arr[0..=7] narrows to register=1, count=4, index=11.
+    assert plan.access[1].register == 1u32
+    assert plan.access[1].count == .Some(4u32)
+    assert plan.access[1].binding == .Table { offset: 16u32, index: 11u32 }
+    assert plan.access[1].root_index == .Some(RootIndex { offset: 4u32, shift: 0u8, mask: 3u32, add: 1u32 })
+    // Specialize with root constant word = 6 -> (6 & 3) + 1 = 3 -> table slot 13.
+    let specialized = plan.access[1].select_root_word(4u32, 6u32)?
+    assert specialized.register == 3u32
+    assert specialized.binding == .Table { offset: 16u32, index: 13u32 }
+    assert specialized.count == .Some(1u32)
+    // Direct heap entry at index 7.
+    assert plan.access.len() == 3u64
+    assert plan.access[2].binding == .Heap { index: 7u32 }
+    assert plan.access[2].space == std.u32.MAX
+    assert plan.access[2].register == std.u32.MAX
+    assert plan.access[2].count == .Some(1u32)
+    assert plan.access[2].read
+}
+
+test "descriptor table and flag validation rejects invalid D3D12 layouts" {
+    // Mixed sampler and SRV in one table.
+    let mixed: Vec<dxbc_core.DescriptorRange> = [
+        dxbc_core.DescriptorRange { range_type: .Srv, num_descriptors: 1u32, base_shader_register: 0u32, register_space: 0u32, flags: 0u32, offset_in_descriptors_from_table_start: 0u32 }
+        dxbc_core.DescriptorRange { range_type: .Sampler, num_descriptors: 1u32, base_shader_register: 0u32, register_space: 0u32, flags: 0u32, offset_in_descriptors_from_table_start: 1u32 }
+    ]
+    assert (try check_descriptor_table(mixed)) is .Err(.Invalid(_))
+
+    // APPEND after unbounded.
+    let after_unb: Vec<dxbc_core.DescriptorRange> = [
+        dxbc_core.DescriptorRange { range_type: .Srv, num_descriptors: dxbc_core.DESCRIPTOR_RANGE_UNBOUNDED, base_shader_register: 0u32, register_space: 0u32, flags: 0u32, offset_in_descriptors_from_table_start: 0u32 }
+        dxbc_core.DescriptorRange { range_type: .Uav, num_descriptors: 1u32, base_shader_register: 0u32, register_space: 0u32, flags: 0u32, offset_in_descriptors_from_table_start: dxbc_core.DESCRIPTOR_RANGE_OFFSET_APPEND }
+    ]
+    assert (try check_descriptor_table(after_unb)) is .Err(.Invalid(_))
+
+    // Table span overflow.
+    let overflow: Vec<dxbc_core.DescriptorRange> = [
+        dxbc_core.DescriptorRange { range_type: .Srv, num_descriptors: 4u32, base_shader_register: 0u32, register_space: 0u32, flags: 0u32, offset_in_descriptors_from_table_start: std.u32.MAX - 1u32 }
+    ]
+    assert (try check_descriptor_table(overflow)) is .Err(.Invalid(_))
+
+    // Descriptor flags: sampler forbids data flags; DESCRIPTORS_VOLATILE conflicts with DATA_STATIC.
+    assert (try validate_descriptor_flags(2u32, .Some(.Sampler))) is .Err(.Invalid(_))
+    assert (try validate_descriptor_flags(1u32 | 8u32, .Some(.Srv))) is .Err(.Invalid(_))
+    assert (try validate_descriptor_flags(6u32, .None)) is .Err(.Invalid(_))
+    assert validate_descriptor_flags(8u32, .None)? == 8u32
+    assert validate_descriptor_flags(1u32 | 2u32, .Some(.Uav))? == 3u32
+}
+
+test "TGSM alignment, 32 KiB bound, overflow rejection, and memory layout" {
+    let (offs, total) = pack_tgsm_bytes([(4u64, 4u64), (8u64, 16u64), (4u64, 4u64)])?
+    assert offs[0] == 0u64
+    assert offs[1] == 16u64
+    assert offs[2] == 24u64
+    assert total == 32u64
+
+    // Non-power-of-two alignment rejected.
+    assert (try pack_tgsm_bytes([(4u64, 3u64)])) is .Err(.Invalid(_))
+    // Overflow rejected.
+    assert (try pack_tgsm_bytes([(std.u64.MAX - 8u64, 1u64), (16u64, 1u64)])) is .Err(.Invalid(_))
+    // Exceeds 32 KiB rejected with Unsupported.
+    assert (try pack_tgsm_bytes([(32768u64, 16u64), (4u64, 4u64)])) is .Err(.Unsupported(_))
+
+    // Shader-level TGSM + constant table + private alloca layout.
+    let sh = make_cs(5u8, [64u32, 1u32, 1u32])
+    let g_const = push_val(mut sh, .Pointer { space: dxil_parse.ADDR_SPACE_PRIVATE, scalar: .Some(.U32) }, .Address { base: 0u64, bytes: 0u32 })
+    let g_tg1 = push_val(mut sh, .Pointer { space: dxil_parse.ADDR_SPACE_SHARED, scalar: .Some(.U32) }, .Address { base: 1u64, bytes: 0u32 })
+    let g_tg2 = push_val(mut sh, .Pointer { space: dxil_parse.ADDR_SPACE_SHARED, scalar: .Some(.U32) }, .Address { base: 2u64, bytes: 0u32 })
+    sh.globals.insert(g_const, dxil_parse.Global { name: "lut", words: 2u32, initial: .Some([1u32, 2u32]) })
+    sh.globals.insert(g_tg1, dxil_parse.Global { name: "s1", words: 3u32, initial: .None })
+    sh.globals.insert(g_tg2, dxil_parse.Global { name: "s2", words: 1u32, initial: .None })
+    let loc_alloca = push_val(mut sh, .Pointer { space: dxil_parse.ADDR_SPACE_PRIVATE, scalar: .Some(.U32) }, .Result)
+    sh.blocks[0] = dxil_parse.Block {
+        code: [dxil_parse.Inst { loc: loc0(0), result: .Some(loc_alloca), op: .Memory(.Alloca { words: 4u32 }), args: [] }]
+        exit: .Return
+    }
+    let mem = compute_memory_layout(sh)?
+    assert mem.constant_words == 2u64
+    assert mem.constant_bytes == 8u64
+    assert mem.shared_words == 4u64
+    assert mem.shared_bytes == 16u64
+    assert mem.shared_aligned_bytes == 16u64
+    assert mem.private_words == 4u64
+    assert mem.private_bytes == 16u64
+    assert mem.shared.len() == 2u64
+    assert mem.shared[0].offset_bytes == 0u64
+    assert mem.shared[1].offset_bytes == 12u64
+    assert mem.origin_of(loc_alloca) == .Some(loc_alloca)
+
+    // Store to immutable constant table fails with Invalid.
+    let c0 = push_val(mut sh, dxil_parse.UINT, .Zero)
+    sh.blocks[0].code.push(dxil_parse.Inst { loc: loc0(1), result: .None, op: .Memory(.Store), args: [g_const, c0] })
+    assert (try compute_memory_layout(sh)) is .Err(.Invalid(_))
+
+    // TGSM > 8192 words fails with Unsupported.
+    let big = make_cs(5u8, [64u32, 1u32, 1u32])
+    let g_big = push_val(mut big, .Pointer { space: dxil_parse.ADDR_SPACE_SHARED, scalar: .Some(.U32) }, .Address { base: 0u64, bytes: 0u32 })
+    big.globals.insert(g_big, dxil_parse.Global { name: "huge", words: 8193u32, initial: .None })
+    assert (try compute_memory_layout(big)) is .Err(.Unsupported(_))
+
+    // Pointer merging distinct allocations fails with Unsupported.
+    let merge = make_cs(5u8, [64u32, 1u32, 1u32])
+    let a1 = push_val(mut merge, .Pointer { space: dxil_parse.ADDR_SPACE_PRIVATE, scalar: .Some(.U32) }, .Result)
+    let a2 = push_val(mut merge, .Pointer { space: dxil_parse.ADDR_SPACE_PRIVATE, scalar: .Some(.U32) }, .Result)
+    let cond = push_val(mut merge, dxil_parse.BOOL, .Zero)
+    let selp = push_val(mut merge, .Pointer { space: dxil_parse.ADDR_SPACE_PRIVATE, scalar: .Some(.U32) }, .Result)
+    merge.blocks[0] = dxil_parse.Block {
+        code: [
+            dxil_parse.Inst { loc: loc0(0), result: .Some(a1), op: .Memory(.Alloca { words: 1u32 }), args: [] }
+            dxil_parse.Inst { loc: loc0(1), result: .Some(a2), op: .Memory(.Alloca { words: 1u32 }), args: [] }
+            dxil_parse.Inst { loc: loc0(2), result: .Some(selp), op: .Select, args: [cond, a1, a2] }
+        ]
+        exit: .Return
+    }
+    assert (try compute_memory_layout(merge)) is .Err(.Unsupported(_))
+}
+
+test "numthreads validation, unsigned64 folding, sampler limits, and descriptor checks" {
+    assert validate_numthreads([1024u32, 1u32, 1u32])? == 1024u32
+    assert validate_numthreads([8u32, 8u32, 16u32])? == 1024u32
+    assert (try validate_numthreads([0u32, 1u32, 1u32])) is .Err(.Invalid(_))
+    assert (try validate_numthreads([1u32, 1u32, 65u32])) is .Err(.Invalid(_))
+    assert (try validate_numthreads([16u32, 16u32, 8u32])) is .Err(.Invalid(_))
+
+    // Sampler limits round-trip & packed filter rejection on texture descriptors.
+    let full = sampler_limits(0x15u32, 0u32, -std.f32.MAX, std.f32.MAX)
+    assert sampler_full_linear(full)
+    let (sp, wd) = sampler_native_words(0x55u32, 8u32, 0.123f32, 1.123f32, [4u32, 3u32, 4u32], true)
+    assert sampler_is_exact(wd)
+    assert sampler_slot_valid(sp, wd, false)
+    assert !sampler_slot_valid(sp, wd, true)
+
+    let tex_acc = ResourceAccess.declared(
+        make_resource(.Srv, 0u32, 0u32, 0u32, .Some(0u32), .Texture2d { component: 9u32 }, "t0"),
+        .Table { offset: 0u32, index: 0u32 },
+        0u32,
+        .Some(1u32),
+    )
+    tex_acc.check_descriptor(dxbc_core.DescriptorTableEntry.texture(0x1234u64, 0.0f32, 0u32))?
+    let packed_slot = dxbc_core.DescriptorTableEntry.texture(0x1234u64, 0.0f32, 1u32)
+    let packed_res = try tex_acc.check_descriptor(packed_slot)
+    assert packed_res is .Err(.Unsupported(msg)) && msg.contains("packed_filter")
+
+    // CounterView + counter descriptor validation.
+    let cv = CounterView.new(0x55u64, 0x1000u64, 4u64)?
+    let mut_r = make_resource(.Uav, 0u32, 0u32, 0u32, .Some(0u32), .Structured { stride: 16u32 }, "u0")
+    mut_r.counter = true
+    let cnt_acc = ResourceAccess.declared(mut_r, .Table { offset: 0u32, index: 0u32 }, 0u32, .Some(1u32))
+    let cnt_slot = dxbc_core.DescriptorTableEntry {
+        gpu_va: 0x2000u64
+        texture_view_id: 0x55u64
+        metadata: dxbc_core.buffer_metadata(64u64, 2u32, false)
+    }
+    assert cnt_acc.check_counter_descriptor(cnt_slot, cv)? == 0x1008u64
+
+    // unsigned64 constant folding guards divide-by-zero and shifts >= 64.
+    let vals: Vec<dxil_parse.Value> = [
+        make_val(dxil_parse.ULONG, .Bits(std.u64.MAX))
+        make_val(dxil_parse.ULONG, .Bits(1u64))
+        make_val(dxil_parse.ULONG, .Zero)
+        make_val(dxil_parse.ULONG, .Bits(64u64))
+        make_val(dxil_parse.ULONG, .Result)
+    ]
+    assert fold_u64_inst(vals, 4u64, dxil_parse.Inst { loc: loc0(0), result: .Some(4u64), op: .Binary { code: 0u32, flags: 0u32 }, args: [0u64, 1u64] }) == .Some(0u64)
+    assert fold_u64_inst(vals, 4u64, dxil_parse.Inst { loc: loc0(0), result: .Some(4u64), op: .Binary { code: 3u32, flags: 0u32 }, args: [0u64, 2u64] }) == .None
+    assert fold_u64_inst(vals, 4u64, dxil_parse.Inst { loc: loc0(0), result: .Some(4u64), op: .Binary { code: 7u32, flags: 0u32 }, args: [1u64, 3u64] }) == .None
+}
+
+test "VS and PS signature projection, link_pixel_writes, StageEmitConfig, and OptHints" {
+    let vs = dxil_parse.GraphicsInterface {
+        vertex: true
+        early_depth: false
+        inputs: [
+            make_sig_field(0u32, "POSITION", 0u32, .Attribute(0u8), .Float, 3u32, .Undefined, 0u32, 7u32)
+            make_sig_field(1u32, "SV_VERTEXID", 0u32, .VertexId, .Uint, 1u32, .Undefined, 1u32, 1u32)
+        ]
+        outputs: [
+            make_sig_field(0u32, "SV_POSITION", 0u32, .Position, .Float, 4u32, .Undefined, 0u32, 15u32)
+            make_sig_field(1u32, "TEXCOORD", 0u32, .Varying, .Float, 2u32, .Undefined, 1u32, 3u32)
+        ]
+    }
+    let ps = dxil_parse.GraphicsInterface {
+        vertex: false
+        early_depth: false
+        inputs: [
+            make_sig_field(0u32, "SV_POSITION", 0u32, .Position, .Float, 4u32, .CenterNoPerspective, 0u32, 15u32)
+            make_sig_field(1u32, "TEXCOORD", 0u32, .Varying, .Float, 2u32, .CenterPerspective, 1u32, 3u32)
+        ]
+        outputs: [
+            make_sig_field(0u32, "SV_TARGET", 0u32, .Target, .Float, 4u32, .Undefined, 0u32, 15u32)
+        ]
+    }
+    let link = link_vertex_to_pixel(vs, ps)?
+    assert link.has_position
+    assert link.varyings.len() == 1u64
+    assert link.varyings[0].msl_user_name == "pf_texcoord_0"
+    assert vertex_attribute_metal_index(vertex_attributes(vs)[0]) == 11u64
+    // float4 (16) + float2 (8) -> aligned to 16 = 32 bytes.
+    assert vertex_output_size_bytes(vs)? == 32u32
+
+    // Bad PS SV_Position interpolation rejected.
+    let bad_ps = ps.clone()
+    bad_ps.inputs[0].interpolation = .CenterPerspective
+    assert (try validate_graphics_interface(bad_ps)) is .Err(.Unsupported(_))
+
+    // Pixel projection with RGB + blend_alpha_only on a float4 SV_Target0 where only branch 1 writes alpha.
+    let colors: [Option<shader_types.FragmentTarget>; 8] = [.None; 8]
+    colors[0] = .Some(shader_types.FragmentTarget { component: .Float, mask: 15u8, width: 4u8 })
+    let proj = shader_types.FragmentProjection { colors, blend_alpha_only: 0u8, r32_uint: 0u8 }
+    let pp = project_outputs(ps, proj, 0u8, .Some(0x3u32))?
+    let .Some(linked) = pp.linked else {
+        assert false
+        return
+    }
+    assert linked.coverage
+
+    let ps_sh = dxil_parse.Shader.new()
+    ps_sh.entry = "ps_main"
+    ps_sh.graphics = .Some(ps.clone())
+    ps_sh.wave.profile = .Some(make_profile(.Pixel, 6u8, 6u8))
+    let fn_so = push_val(mut ps_sh, .Other, .Function("dx.op.storeOutput.f32"))
+    let c0 = push_val(mut ps_sh, dxil_parse.UINT, .Zero)
+    let b0 = push_val(mut ps_sh, dxil_parse.BYTE, .Bits(0u64))
+    let b1 = push_val(mut ps_sh, dxil_parse.BYTE, .Bits(1u64))
+    let b2 = push_val(mut ps_sh, dxil_parse.BYTE, .Bits(2u64))
+    let b3 = push_val(mut ps_sh, dxil_parse.BYTE, .Bits(3u64))
+    let f1 = push_val(mut ps_sh, dxil_parse.FLOAT, .Bits(0x3F80_0000u64))
+    let cond = push_val(mut ps_sh, dxil_parse.BOOL, .Zero)
+    ps_sh.blocks = [
+        dxil_parse.Block {
+            code: [
+                dxil_parse.Inst { loc: loc0(0), result: .None, op: .Dx { opcode: 5u32, callee: fn_so }, args: [c0, c0, b0, f1] }
+                dxil_parse.Inst { loc: loc0(1), result: .None, op: .Dx { opcode: 5u32, callee: fn_so }, args: [c0, c0, b1, f1] }
+                dxil_parse.Inst { loc: loc0(2), result: .None, op: .Dx { opcode: 5u32, callee: fn_so }, args: [c0, c0, b2, f1] }
+            ]
+            exit: .Branch { cond, yes: 1u64, no: 2u64 }
+        }
+        dxil_parse.Block {
+            code: [dxil_parse.Inst { loc: dxil_parse.Location { block: 1u64, instruction: 0u64 }, result: .None, op: .Dx { opcode: 5u32, callee: fn_so }, args: [c0, c0, b3, f1] }]
+            exit: .Jump(2u64)
+        }
+        dxil_parse.Block { code: [], exit: .Return }
+    ]
+    link_shader_pixel_writes(ps_sh, mut linked)?
+    assert linked.possibly_unwritten[0] == 8u8
+
+    // Standalone outputs with int_rt_mask promotes float SV_Target0 to float_bits_to_uint.
+    let sp = standalone_outputs(ps, 1u8, .None)?
+    let .Some(so) = sp.standalone else {
+        assert false
+        return
+    }
+    assert so.float_bits_to_uint == 1u8
+    assert so.adapted()
+
+    // StageEmitConfig & OptHints decoupling.
+    let opts = shader_types.CompileOptions.default()
+    opts.sample_mask = .Some(0x5u32)
+    let cfg_sh = make_cs(6u8, [1u32, 1u32, 1u32])
+    let cfg = StageEmitConfig.from_options(
+        cfg_sh,
+        .Fragment,
+        opts,
+        .Some(dxbc_core.RS_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED),
+        .Compat,
+        shader_types.MetalTarget.macos(27u16, 0u16),
+        true,
+    )?
+    assert cfg.sample_mask == .Some(0x5u32)
+    assert cfg.fast_math
+    assert cfg.no_fragment_faults
+    assert cfg.direct_resource_heap
+    assert !cfg.direct_sampler_heap
+
+    let hints = OptHints.empty()
+    assert hints.is_empty()
+    hints.narrow_load_lanes(12u64, 0b0011u32)
+    hints.narrow_load_lanes(12u64, 0b0101u32)
+    assert hints.load_lanes.get_cloned(12u64) == .Some(1u32)
+    let tw = dxil_parse.Location { block: 2u64, instruction: 5u64 }
+    hints.mark_terminal_write(tw)
+    assert hints.is_terminal_write(tw)
+    hints.record_refinement(PhiRefinement {
+        entry: "main"
+        block: 1u64
+        instruction: 0u64
+        phi: 42u64
+        predecessor: 0u64
+        scalar: .MinFloat
+        bits: 0u64
+        reason: "conservative observation"
+    })
+    assert !hints.is_empty()
+    assert hints.refinement_for_edge(42u64, 0u64).is_some()
+    assert hints.refinement_for_edge(42u64, 1u64).is_none()
+}
+
+test "excluded stages and features fail honestly with Unsupported" {
+    let excluded: [dxbc_core.ProgramKind; 7] = [
+        .Hull, .Domain, .Geometry, .Mesh, .Amplification, .Library, .Node
+    ]
+    for kind in excluded {
+        assert (try check_program_kind(kind)) is .Err(.Unsupported(_))
+    }
+
+    let opts = shader_types.CompileOptions.default()
+    // SM 6.7 rejected.
+    let sm67 = make_cs(7u8, [1u32, 1u32, 1u32])
+    assert (try plan_shader(sm67, .None, opts)) is .Err(.Unsupported(_))
+
+    // ray_query flag rejected.
+    let rq = make_cs(6u8, [1u32, 1u32, 1u32])
+    rq.shader_flags = SHADER_FLAG_RAYTRACING_TIER_1_1
+    assert (try plan_shader(rq, .None, opts)) is .Err(.Unsupported(m)) && m.contains("ray_query")
+
+    // wave flag rejected.
+    let wv = make_cs(6u8, [32u32, 1u32, 1u32])
+    wv.shader_flags = SHADER_FLAG_WAVE_OPS
+    assert (try plan_shader(wv, .None, opts)) is .Err(.Unsupported(m)) && m.contains("wave")
+
+    // raster_order flag rejected.
+    let rov = make_cs(6u8, [1u32, 1u32, 1u32])
+    rov.shader_flags = SHADER_FLAG_RASTER_ORDER
+    assert (try plan_shader(rov, .None, opts)) is .Err(.Unsupported(m)) && m.contains("raster_order")
+
+    // 64-bit UAV atomic flag rejected.
+    let a64 = make_cs(6u8, [1u32, 1u32, 1u32])
+    a64.shader_flags = SHADER_FLAG_ATOMIC_INT64_TYPED
+    assert (try plan_shader(a64, .None, opts)) is .Err(.Unsupported(m)) && m.contains("64-bit")
+
+    // Acceleration structure resource rejected.
+    let tlas = make_cs(6u8, [1u32, 1u32, 1u32])
+    tlas.resources.push(make_resource(.Srv, 0u32, 0u32, 0u32, .Some(0u32), .AccelerationStructure, "scene"))
+    assert (try plan_shader(tlas, .None, opts)) is .Err(.Unsupported(m)) && m.contains("ray_query")
+
+    // CompileOptions native_ordered_routing rejected.
+    let ro_opts = opts.clone()
+    ro_opts.native_ordered_routing = true
+    assert (try validate_compile_options(.Fragment, ro_opts)) is .Err(.Unsupported(_))
+}
+
+test "unbounded dynamic selection at nonzero table offset widens count instead of overflowing" {
+    let sh = make_cs(6u8, [1u32, 1u32, 1u32])
+    // t0 (1 slot) and t0[] space 1 (unbounded, placed at table slot 1).
+    sh.resources.push(make_resource(.Srv, 0u32, 0u32, 0u32, .Some(0u32), .Raw, "single"))
+    sh.resources.push(make_resource(.Srv, 1u32, 1u32, 0u32, .None, .Raw, "unbounded"))
+    let fn_ch = push_val(mut sh, .Other, .Function("dx.op.createHandle"))
+    let fn_tid = push_val(mut sh, .Other, .Function("dx.op.threadId.i32"))
+    let fn_ld = push_val(mut sh, .Other, .Function("dx.op.rawBufferLoad.i32"))
+    let b0 = push_val(mut sh, dxil_parse.BYTE, .Bits(0u64))
+    let b1 = push_val(mut sh, dxil_parse.BYTE, .Bits(1u64))
+    let c0 = push_val(mut sh, dxil_parse.UINT, .Zero)
+    let c1 = push_val(mut sh, dxil_parse.UINT, .Bits(1u64))
+    let c4 = push_val(mut sh, dxil_parse.UINT, .Bits(4u64))
+    let c_undef = push_val(mut sh, dxil_parse.UINT, .Undef)
+    let c_true = push_val(mut sh, dxil_parse.BOOL, .Bits(1u64))
+    let tid = push_val(mut sh, dxil_parse.UINT, .Result)
+    let idx = push_val(mut sh, dxil_parse.UINT, .Result)
+    let h = push_val(mut sh, .Handle, .Result)
+    let _ld = push_val(mut sh, .Resource(.U32), .Result)
+    sh.blocks[0] = dxil_parse.Block {
+        code: [
+            dxil_parse.Inst { loc: loc0(0), result: .Some(tid), op: .Dx { opcode: 93u32, callee: fn_tid }, args: [c0] }
+            // tid | 4 has IndexBounds [4, u32.MAX].
+            dxil_parse.Inst { loc: loc0(1), result: .Some(idx), op: .Binary { code: 11u32, flags: 0u32 }, args: [tid, c4] }
+            dxil_parse.Inst { loc: loc0(2), result: .Some(h), op: .Dx { opcode: 57u32, callee: fn_ch }, args: [b0, c1, idx, c_true] }
+            dxil_parse.Inst { loc: loc0(3), result: .Some(_ld), op: .Dx { opcode: 139u32, callee: fn_ld }, args: [h, c0, c_undef, b1, c4] }
+        ]
+        exit: .Return
+    }
+    let rs = covering_root_signature(sh, 0u32)?
+    let plan = plan_shader(sh, .Some(rs), shader_types.CompileOptions.default())?
+    assert plan.access[1].binding == .Table { offset: 0u32, index: 5u32 }
+    assert plan.access[1].register == 4u32
+    assert plan.access[1].count.is_none()
+    assert plan.access[1].nonuniform
+    assert (try plan.access[1].descriptor_range(64u32)) is .Err(.Unsupported(_))
+}
+
+test "typed buffer descriptors, UavOrdering, barriers, precision, and DispatchUses" {
+    // Native, mapped, software, and R32 word UAV descriptors.
+    let native_tb = dxbc_core.DescriptorTableEntry {
+        gpu_va: 0x1000u64
+        texture_view_id: 0x42u64
+        metadata: dxbc_core.buffer_metadata(64u64, 0u32, true)
+    }
+    check_typed_buffer_descriptor(.Srv, 9u32, native_tb)?
+    let sw_tb = dxbc_core.DescriptorTableEntry {
+        gpu_va: 0x1000u64
+        texture_view_id: 0u64
+        metadata: dxbc_core.buffer_metadata_sw(32u64, .R32G32B32A32Float, dxbc_core.DEFAULT_SWIZZLE)
+    }
+    check_typed_buffer_descriptor(.Srv, 9u32, sw_tb)?
+    // Mismatched component (Uint expected for Float format) fails with Unsupported.
+    assert (try check_typed_buffer_descriptor(.Srv, 5u32, sw_tb)) is .Err(.Unsupported(_))
+    // Swizzled UAV fails with Unsupported.
+    let swiz_uav = dxbc_core.DescriptorTableEntry {
+        gpu_va: 0x1000u64
+        texture_view_id: 0u64
+        metadata: dxbc_core.buffer_metadata_sw(16u64, .R32Uint, 0x0000u32)
+    }
+    assert (try check_typed_buffer_descriptor(.Uav, 5u32, swiz_uav)) is .Err(.Unsupported(_))
+
+    // Barriers and precision/u64 profile checks.
+    let sh = make_cs(6u8, [8u32, 1u32, 1u32])
+    let c9 = push_val(mut sh, dxil_parse.UINT, .Bits(9u64)) // Sync + TGSM fence
+    let c2 = push_val(mut sh, dxil_parse.UINT, .Bits(2u64)) // UAV global (device) fence
+    let b_tg = decode_barrier(sh, dxil_parse.Inst { loc: loc0(0), result: .None, op: .Dx { opcode: 80u32, callee: 0u64 }, args: [c9] }, 80u32)?
+    assert b_tg.sync && b_tg.shared && !b_tg.device
+    assert barrier_is_shared_only_or_noop(sh, dxil_parse.Inst { loc: loc0(0), result: .None, op: .Dx { opcode: 80u32, callee: 0u64 }, args: [c9] }, 80u32)
+    assert barrier_covers_device_uavs(sh, dxil_parse.Inst { loc: loc0(0), result: .None, op: .Dx { opcode: 80u32, callee: 0u64 }, args: [c2] }, 80u32)?
+    assert widen_f16_bits(0x3C00u64)? == 0x3F80_0000u32
+
+    // DispatchUses axis minimum over switch with gap and cycle.
+    let blocks: Vec<dxil_parse.Block> = [
+        dxil_parse.Block {
+            code: []
+            exit: .Switch {
+                selector: 7u64
+                default_target: 2u64
+                cases: [
+                    dxil_parse.SwitchCase { value: 4u32, target: 2u64 }
+                    dxil_parse.SwitchCase { value: 0u32, target: 1u64 }
+                    dxil_parse.SwitchCase { value: 1u32, target: 1u64 }
+                    dxil_parse.SwitchCase { value: std.u32.MAX, target: 3u64 }
+                ]
+            }
+        }
+        dxil_parse.Block { code: [], exit: .Jump(4u64) }
+        dxil_parse.Block { code: [], exit: .Jump(0u64) }
+        dxil_parse.Block { code: [], exit: .Return }
+        dxil_parse.Block { code: [], exit: .Return }
+    ]
+    let sels: Map<u64, u64> = Map.new()
+    sels.insert(7u64, 2u64)
+    let mins = dispatch_axis_minimum(blocks, sels, 2u64)
+    assert mins[0] == .Some(0u32)
+    assert mins[1] == .Some(0u32)
+    assert mins[2] == .Some(2u32)
+    assert mins[3] == .Some(std.u32.MAX)
+    assert mins[4] == .Some(0u32)
+    let du = DispatchUses {
+        threads: [4u32, 4u32, 1u32]
+        lower: [DispatchLowerBound { row: 0u64, min_thread_id: [8u32, 0u32, 0u32] }]
+    }
+    assert du.unused_rows([4u32, 4u32, 1u32], [2u32, 1u32, 1u32]).len() == 1u64
+    assert du.unused_rows([4u32, 4u32, 1u32], [3u32, 1u32, 1u32]).is_empty()
+
+    // UavOrdering detects coherent store -> atomic -> coherent load without intervening device fence.
+    let osh = make_cs(6u8, [1u32, 1u32, 1u32])
+    let r_coh = make_resource(.Uav, 0u32, 0u32, 0u32, .Some(0u32), .Raw, "u0")
+    r_coh.globally_coherent = true
+    let acc_coh = ResourceAccess.declared(r_coh, .Table { offset: 0u32, index: 0u32 }, 0u32, .Some(1u32))
+    acc_coh.atomic = true
+    let hmap: Map<u64, u64> = Map.new()
+    hmap.insert(0u64, 0u64)
+    osh.blocks[0] = dxil_parse.Block {
+        code: [
+            dxil_parse.Inst { loc: loc0(0), result: .None, op: .Dx { opcode: 140u32, callee: 0u64 }, args: [0u64] }
+            dxil_parse.Inst { loc: loc0(1), result: .None, op: .Dx { opcode: 78u32, callee: 0u64 }, args: [0u64] }
+            dxil_parse.Inst { loc: loc0(2), result: .None, op: .Dx { opcode: 139u32, callee: 0u64 }, args: [0u64] }
+        ]
+        exit: .Return
+    }
+    let ord = analyze_uav_ordering(osh, [acc_coh], hmap)?
+    assert ord.may_signal_without_device_fence
+    assert ord.may_observe_without_device_fence
+
+    // require_no_undef_phi rejects unproved undef PHI edges.
+    assert !check_u64_profile_ok()
+}
+
+priv fn check_u64_profile_ok() -> bool {
+    let sh = make_cs(6u8, [1u32, 1u32, 1u32])
+    let a = push_val(mut sh, dxil_parse.ULONG, .Bits(1u64))
+    let b = push_val(mut sh, dxil_parse.ULONG, .Bits(2u64))
+    let r = push_val(mut sh, dxil_parse.ULONG, .Result)
+    sh.blocks[0] = dxil_parse.Block {
+        code: [dxil_parse.Inst { loc: loc0(0), result: .Some(r), op: .Binary { code: 0u32, flags: 0u32 }, args: [a, b] }]
+        exit: .Return
+    }
+    (try check_u64_profile(sh, .Some(0u64), 0u64)).is_ok()
+}

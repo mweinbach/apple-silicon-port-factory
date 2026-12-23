@@ -1,0 +1,928 @@
+namespace dxil_bind
+
+// VS/PS signature validation, pixel output projection, standalone outputs,
+// write-lane dataflow (`link_pixel_writes`), VS->PS linking, and `StageInfo`
+// reflection (layout slice of `native_dxil/graphics/{mod,signature,outputs,stage,intrinsic}.rs`).
+//
+// Reuses `dxil_parse.{GraphicsInterface, SignatureField, SignatureSemantic,
+// SignatureComponent, InterpolationMode, DepthMode}`, `dxbc_core.{validate_fragment,
+// FragmentProjection, read_signature, STAGE_IN_ATTRIBUTE_START_INDEX}`, and
+// `shader_types.{FragmentProjection, FragmentOutputs, StandaloneOutputs,
+// FragmentTarget, FragmentComponent, FragmentDepth, VertexAttribute, StageInfo}`.
+
+/// Maximum vertex stage-in attributes (`31 - STAGE_IN_ATTRIBUTE_START_INDEX`).
+pub const MAX_VERTEX_ATTRIBUTES: u8 = 20u8
+
+/// Per-`SV_Target` lane-write summary computed from surviving pixel-shader paths.
+@derive(Copy, Eq, Hash, Show)
+pub struct ColorWrites {
+    /// RGBA lanes written on at least one reachable surviving instruction.
+    pub stored: [u8; 8]
+    /// RGBA lanes required by the output contract that at least one surviving return omits.
+    pub missing: [u8; 8]
+}
+
+/// Construct an empty `ColorWrites`.
+pub fn ColorWrites.empty() -> ColorWrites {
+    ColorWrites { stored: [0u8; 8], missing: [0u8; 8] }
+}
+
+/// Project `w` onto a linked `shader_types.FragmentOutputs`, recording `possibly_unwritten`
+/// and rejecting any required lane that has zero source stores anywhere in the shader.
+pub fn ColorWrites.project(
+    w: ColorWrites,
+    mut outputs: shader_types.FragmentOutputs,
+) fails { BindError } {
+    for slot in 0u64..8u64 {
+        let missing = w.missing[slot] & outputs.source_mask(slot)
+        let unstored = missing & (~w.stored[slot])
+        if unstored != 0u8 {
+            fail .Unsupported(
+                "SV_Target$slot has no source store for required lanes ${fmt_hex(unstored.to_u64())}",
+            )
+        }
+        outputs.possibly_unwritten[slot] = missing
+    }
+}
+
+/// Side-struct holding projected or standalone pixel output contracts (since
+/// `dxil_parse.GraphicsInterface` stores only the raw declared DXIL signature).
+/// Non-`Copy` (exceeds 64 bytes).
+@derive(Eq, Show)
+pub struct PixelOutputPlan {
+    pub sample_mask: Option<u32>
+    pub linked: Option<shader_types.FragmentOutputs>
+    pub standalone: Option<shader_types.StandaloneOutputs>
+    pub writes: ColorWrites
+}
+
+/// Return the active 4-bit source lane mask for pixel output field `f`.
+pub fn PixelOutputPlan.output_mask(p: PixelOutputPlan, f: dxil_parse.SignatureField) -> u8 {
+    if f.semantic == .Target {
+        if p.linked is .Some(linked) {
+            return linked.source_mask(f.index.to_u64())
+        }
+    }
+    if f.width == 0u32 || f.width > 4u32 {
+        return 0u8
+    }
+    ((1u32 << f.width) - 1u32).to_u8()
+}
+
+/// Return the emitted vector width (`0..=4`) for pixel output field `f`.
+pub fn PixelOutputPlan.output_width(p: PixelOutputPlan, f: dxil_parse.SignatureField) -> u32 {
+    if f.semantic == .Target {
+        if p.linked is .Some(linked) {
+            let slot = f.index.to_u64()
+            if slot < 8u64 {
+                return match linked.colors[slot] {
+                    .Some(t) => t.width.to_u32()
+                    .None => 0u32
+                }
+            }
+        }
+    }
+    f.width
+}
+
+/// Return `true` iff `f` exports raw IEEE-754 float32 register bits as `uint`.
+pub fn PixelOutputPlan.exports_float_bits(p: PixelOutputPlan, f: dxil_parse.SignatureField) -> bool {
+    if f.semantic != .Target || f.index >= 8u32 {
+        return false
+    }
+    let linked_bits = match p.linked {
+        .Some(o) => o.float_bits_to_uint
+        .None => 0u8
+    }
+    let stand_bits = match p.standalone {
+        .Some(o) => o.float_bits_to_uint
+        .None => 0u8
+    }
+    let bit = 1u8 << f.index.to_u8()
+    ((linked_bits | stand_bits) & bit) != 0u8
+}
+
+/// Return `true` iff the pixel shader emits at least one live output or synthetic `sample_mask`.
+pub fn PixelOutputPlan.has_any_output(p: PixelOutputPlan, g: dxil_parse.GraphicsInterface) -> bool {
+    if !g.vertex && p.sample_mask.is_some() {
+        return true
+    }
+    for f in g.outputs {
+        if p.output_mask(f) != 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// One matched varying linking a vertex shader output to a pixel shader input.
+@derive(Eq, Show)
+pub struct VaryingLink {
+    pub name: str
+    pub index: u32
+    pub msl_user_name: str
+    pub vs_output_index: u64
+    pub ps_input_index: u64
+    pub component: dxil_parse.SignatureComponent
+    pub vs_width: u32
+    pub ps_width: u32
+    pub interpolation: dxil_parse.InterpolationMode
+}
+
+/// Result of linking a vertex shader's outputs against a pixel shader's inputs.
+/// Non-`Copy`.
+@derive(Eq, Show)
+pub struct StageLink {
+    pub varyings: Vec<VaryingLink>
+    pub has_position: bool
+    pub has_layer: bool
+    pub has_viewport: bool
+}
+
+// --- Conversions to reuse `dxbc_core.fragment` validation directly ---
+
+priv fn to_dxbc_component(c: dxil_parse.SignatureComponent) -> dxbc_core.FragmentComponent {
+    match c {
+        .Float => .Float
+        .Int => .Sint
+        .Uint => .Uint
+    }
+}
+
+priv fn to_dxbc_target_from_st(t: shader_types.FragmentTarget) -> dxbc_core.FragmentTarget {
+    let comp: dxbc_core.FragmentComponent = match t.component {
+        .Float => .Float
+        .Uint => .Uint
+        .Sint => .Sint
+    }
+    dxbc_core.FragmentTarget { component: comp, mask: t.mask, width: t.width }
+}
+
+priv fn to_dxbc_projection(p: shader_types.FragmentProjection) -> dxbc_core.FragmentProjection {
+    let colors = dxbc_core.empty_fragment_targets()
+    for i in 0u64..8u64 {
+        if p.colors[i] is .Some(t) {
+            colors[i] = .Some(to_dxbc_target_from_st(t))
+        }
+    }
+    dxbc_core.FragmentProjection {
+        colors
+        blend_alpha_only: p.blend_alpha_only
+        r32_uint: p.r32_uint
+    }
+}
+
+priv fn from_dxbc_outputs(o: dxbc_core.FragmentOutputs) -> shader_types.FragmentOutputs {
+    let colors: [Option<shader_types.FragmentTarget>; 8] = [.None; 8]
+    for i in 0u64..8u64 {
+        if o.colors[i] is .Some(t) {
+            let comp: shader_types.FragmentComponent = match t.component {
+                .Float => .Float
+                .Uint => .Uint
+                .Sint => .Sint
+            }
+            colors[i] = .Some(shader_types.FragmentTarget {
+                component: comp
+                mask: t.mask
+                width: t.width
+            })
+        }
+    }
+    let depth: shader_types.FragmentDepth = match o.depth {
+        .None => .None
+        .Any => .Any
+        .LessEqual => .LessEqual
+        .GreaterEqual => .GreaterEqual
+    }
+    shader_types.FragmentOutputs {
+        colors
+        depth
+        coverage: o.coverage
+        unspecified_alpha: o.unspecified_alpha
+        float_bits_to_uint: o.float_bits_to_uint
+        possibly_unwritten: o.possibly_unwritten
+    }
+}
+
+// --- Signature validation & naming ---
+
+/// Format a Metal `[[user(...)]]` identifier for a varying semantic (`pf_<lower>_<index>`).
+pub fn varying_user_name(name: str, index: u32) -> str fails { BindError } {
+    let raw: [u8] = name
+    if raw.is_empty() {
+        fail .Unsupported("empty semantic spelling")
+    }
+    for b in raw {
+        let ok = b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !ok {
+            fail .Unsupported("semantic spelling \"$name\"")
+        }
+    }
+    let lower = std.text.ascii_lower_str(name)
+    "pf_${lower}_$index"
+}
+
+/// Return the canonical MSL struct member name `s<id>_<row>` for `f`.
+pub fn field_member_name(f: dxil_parse.SignatureField) -> str {
+    "s${f.id}_${f.row}"
+}
+
+/// Return the MSL interpolation attribute qualifier for `mode` (empty for `Undefined`).
+pub fn interpolation_msl_qualifier(mode: dxil_parse.InterpolationMode) -> str {
+    match mode {
+        .Undefined => ""
+        .Flat => "flat"
+        .CenterPerspective => "center_perspective"
+        .CentroidPerspective => "centroid_perspective"
+        .CenterNoPerspective => "center_no_perspective"
+        .CentroidNoPerspective => "centroid_no_perspective"
+        .SamplePerspective => "sample_perspective"
+        .SampleNoPerspective => "sample_no_perspective"
+    }
+}
+
+/// Return `D3D12_SHADER_VISIBILITY` for `g` (`1` = VERTEX, `5` = PIXEL).
+pub fn graphics_visibility(g: dxil_parse.GraphicsInterface) -> u32 {
+    if g.vertex { 1u32 } else { 5u32 }
+}
+
+priv fn validate_signature_list(
+    fields: [dxil_parse.SignatureField],
+    vertex: bool,
+    is_input: bool,
+) fails { BindError } {
+    let names: Set<str> = Set.new()
+    let ids: Set<(u32, u32)> = Set.new()
+    let attrs: Set<u8> = Set.new()
+    let occupied: [u32; 32] = [0u32; 32]
+    for f in fields {
+        let upper = std.text.ascii_upper_str(f.name)
+        if f.width < 1u32 || f.width > 4u32 {
+            fail .Invalid("${f.name}${f.index} signature width ${f.width} outside 1..=4")
+        }
+        if !ids.insert((f.id, f.row)) {
+            fail .Invalid("duplicate signature element (${f.id}, ${f.row})")
+        }
+        if !names.insert("$upper${f.index}") {
+            fail .Invalid("duplicate semantic $upper${f.index}")
+        }
+        let stage_ok: bool = match f.semantic {
+            .Attribute(idx) => {
+                if !vertex || !is_input {
+                    false
+                } else if idx >= MAX_VERTEX_ATTRIBUTES || !attrs.insert(idx) {
+                    fail .Invalid("invalid or duplicate vertex attribute index $idx")
+                } else {
+                    true
+                }
+            }
+            .Varying => (vertex && !is_input) || (!vertex && is_input)
+            .VertexId | .InstanceId => vertex && is_input
+            .Position | .Layer | .Viewport => vertex != is_input
+            .PrimitiveId | .SampleIndex | .FrontFace => !vertex && is_input
+            .Coverage | .Depth(_) => !vertex && !is_input
+            .Target => !vertex && !is_input && f.index < 8u32
+        }
+        if !stage_ok {
+            fail .Invalid("semantic $upper${f.index} invalid for this stage direction")
+        }
+        let is_indexed = f.semantic is .Attribute(_) || f.semantic == .Varying || f.semantic == .Target
+        let shape_ok: bool = match f.semantic {
+            .Attribute(_) | .Varying | .Target => true
+            .Position => f.width == 4u32 && f.component == .Float
+            .Depth(_) => f.width == 1u32 && f.component == .Float
+            _ => f.width == 1u32 && f.component == .Uint
+        }
+        if !shape_ok || (!is_indexed && f.index != 0u32) {
+            fail .Unsupported("$upper${f.index} signature type or index")
+        }
+        if !vertex && is_input {
+            if f.semantic == .Position && f.interpolation != .CenterNoPerspective {
+                fail .Unsupported("SV_Position requires center_no_perspective interpolation")
+            }
+            if f.semantic == .Varying {
+                if f.interpolation == .Undefined || (f.component != .Float && f.interpolation != .Flat) {
+                    fail .Invalid("$upper fragment interpolation ${std.text.show(f.interpolation)}")
+                }
+            }
+        }
+        let is_special = f.semantic is .Depth(_) || f.semantic == .Coverage || f.semantic == .SampleIndex
+        if is_special {
+            if f.register != std.u32.MAX || f.mask != 1u32 {
+                fail .Invalid("allocated special semantic $upper")
+            }
+        } else {
+            if f.register >= 32u32 || f.mask == 0u32 || f.mask > 15u32 {
+                fail .Invalid("$upper register or mask out of range")
+            }
+            let reg = f.register.to_u64()
+            if (occupied[reg] & f.mask) != 0u32 {
+                fail .Invalid("overlapping semantic $upper${f.index}")
+            }
+            let low_mask = (1u32 << f.width) - 1u32
+            if f.semantic == .Target && (f.register != f.index || f.mask != low_mask) {
+                fail .Invalid("misplaced $upper${f.index}")
+            }
+            occupied[reg] |= f.mask
+        }
+    }
+}
+
+/// Validate a VS or PS `dxil_parse.GraphicsInterface` (semantics, shapes, interpolation,
+/// non-overlapping registers, and depth/early-depth conflicts).
+pub fn validate_graphics_interface(g: dxil_parse.GraphicsInterface) fails { BindError } {
+    validate_signature_list(g.inputs, g.vertex, true)?
+    validate_signature_list(g.outputs, g.vertex, false)?
+    let depth_count: u64 = 0u64
+    for f in g.outputs {
+        if f.semantic is .Depth(_) {
+            depth_count += 1u64
+        }
+    }
+    if depth_count > 1u64 || (g.early_depth && depth_count != 0u64) {
+        fail .Invalid("conflicting depth outputs or early depth tests")
+    }
+}
+
+/// Cross-check packed `ISGN`/`OSGN` container chunks against `g`, reusing `dxbc_core.read_signature`.
+pub fn validate_packed_signatures(
+    container: dxbc_core.Container,
+    g: dxil_parse.GraphicsInterface,
+) fails { BindError } {
+    validate_packed_direction(container, g.inputs, .Input)?
+    validate_packed_direction(container, g.outputs, .Output)?
+}
+
+priv fn validate_packed_direction(
+    container: dxbc_core.Container,
+    fields: [dxil_parse.SignatureField],
+    kind: dxbc_core.SignatureKind,
+) fails { BindError } {
+    let table = try {
+        dxbc_core.read_signature(container, kind)?
+    } catch {
+        e => fail BindError.from_dxbc(e)
+    }
+    if table.len() != fields.len() {
+        fail .Invalid("packed signature size disagrees with DXIL")
+    }
+    let seen: Set<(u32, u32)> = Set.new()
+    for param in table {
+        if param.stream != 0u32 || param.min_precision != 0u32 {
+            fail .Unsupported("signature stream or minimum precision")
+        }
+        let found: Option<u64> = .None
+        for i in 0u64..fields.len() {
+            if param.matches(fields[i].name, fields[i].index) {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found else {
+            fail .Invalid("packed semantic disagrees with DXIL")
+        }
+        let f = fields[idx]
+        let comp: u32 = match f.component {
+            .Uint => 1u32
+            .Int => 2u32
+            .Float => 3u32
+        }
+        let sys: u32 = match f.semantic {
+            .Attribute(_) | .Varying => 0u32
+            .Position => 1u32
+            .Layer => 4u32
+            .Viewport => 5u32
+            .VertexId => 6u32
+            .PrimitiveId => 7u32
+            .InstanceId => 8u32
+            .FrontFace => 9u32
+            .SampleIndex => 10u32
+            .Target => 64u32
+            .Depth(.Any) => 65u32
+            .Coverage => 66u32
+            .Depth(.Greater) => 67u32
+            .Depth(.Less) => 68u32
+        }
+        if !seen.insert((f.id, f.row))
+            || param.system_value_type != sys
+            || param.component_type != comp
+            || param.register != f.register
+            || param.mask.to_u32() != f.mask
+        {
+            fail .Invalid("packed signature disagrees with DXIL for ${f.name}${f.index}")
+        }
+    }
+}
+
+/// Extract `shader_types.VertexAttribute` descriptors for a vertex shader's inputs.
+pub fn vertex_attributes(g: dxil_parse.GraphicsInterface) -> Vec<shader_types.VertexAttribute> {
+    let out: Vec<shader_types.VertexAttribute> = []
+    for f in g.inputs {
+        if f.semantic is .Attribute(attribute_index) {
+            out.push(shader_types.VertexAttribute {
+                name: "${f.name}${f.index}"
+                attribute_index
+            })
+        }
+    }
+    out
+}
+
+/// Return the Metal `[[attribute(N)]]` index for `attr` (`STAGE_IN_ATTRIBUTE_START_INDEX + index`).
+pub fn vertex_attribute_metal_index(attr: shader_types.VertexAttribute) -> u64 {
+    dxbc_core.STAGE_IN_ATTRIBUTE_START_INDEX + attr.attribute_index.to_u64()
+}
+
+/// Compute the byte size of the emitted MSL vertex output struct with overflow checks.
+/// Metal aligns and pads 3-component 32-bit vectors to 16 bytes.
+pub fn vertex_output_size_bytes(g: dxil_parse.GraphicsInterface) -> u32 fails { BindError } {
+    let size: u32 = 0u32
+    let align: u32 = 1u32
+    for f in g.outputs {
+        let pow2: u32 = if f.width <= 1u32 {
+            1u32
+        } else if f.width == 2u32 {
+            2u32
+        } else {
+            4u32
+        }
+        let bytes = 4u32 * pow2
+        if bytes > align {
+            align = bytes
+        }
+        let aligned = try {
+            port_bytes.align_up_u32(size, bytes)?
+        } catch {
+            _ => fail .Invalid("vertex output struct size overflow")
+        }
+        size = try {
+            port_bytes.checked_add_u32(aligned, bytes)?
+        } catch {
+            _ => fail .Invalid("vertex output struct size overflow")
+        }
+    }
+    try {
+        port_bytes.align_up_u32(size, align)?
+    } catch {
+        _ => fail .Invalid("vertex output struct size overflow")
+    }
+}
+
+// --- Pixel output projection & write-lane dataflow ---
+
+/// Validate `targets` against `int_rt_mask` (reusing `dxbc_core.validate_fragment` and
+/// `dxbc_core.FragmentProjection.link_color`) and project pixel shader `g`'s outputs.
+pub fn project_outputs(
+    g: dxil_parse.GraphicsInterface,
+    targets: shader_types.FragmentProjection,
+    int_rt_mask: u8,
+    sample_mask: Option<u32>,
+) -> PixelOutputPlan fails { BindError } {
+    if g.vertex {
+        fail .Invalid("cannot project fragment outputs on a vertex shader")
+    }
+    let dxbc_proj = to_dxbc_projection(targets)
+    try {
+        dxbc_core.validate_fragment(dxbc_proj, int_rt_mask)?
+    } catch {
+        e => fail BindError.from_dxbc(e)
+    }
+    let outputs = dxbc_core.FragmentOutputs.empty()
+    for f in g.outputs {
+        match f.semantic {
+            .Target => {
+                let declared = (f.mask & 15u32).to_u8()
+                try {
+                    dxbc_proj.link_color(
+                        mut outputs,
+                        f.index.to_u64(),
+                        to_dxbc_component(f.component),
+                        declared,
+                        declared,
+                    )?
+                } catch {
+                    e => fail .Unsupported(e.message())
+                }
+            }
+            .Depth(.Any) => outputs.depth = .Any
+            .Depth(.Less) => outputs.depth = .LessEqual
+            .Depth(.Greater) => outputs.depth = .GreaterEqual
+            .Coverage => outputs.coverage = true
+            other => fail .Unsupported("pixel output ${std.text.show(other)}")
+        }
+    }
+    if sample_mask.is_some() {
+        outputs.coverage = true
+    }
+    PixelOutputPlan {
+        sample_mask
+        linked: .Some(from_dxbc_outputs(outputs))
+        standalone: .None
+        writes: ColorWrites.empty()
+    }
+}
+
+/// Build an unlinked `StandaloneOutputs` contract exposing every declared pixel output channel.
+pub fn standalone_outputs(
+    g: dxil_parse.GraphicsInterface,
+    int_rt_mask: u8,
+    sample_mask: Option<u32>,
+) -> PixelOutputPlan fails { BindError } {
+    if g.vertex {
+        fail .Invalid("cannot build standalone fragment outputs on a vertex shader")
+    }
+    let outputs = shader_types.StandaloneOutputs.empty()
+    for f in g.outputs {
+        match f.semantic {
+            .Target => {
+                if f.index >= 8u32 {
+                    fail .Invalid("invalid SV_Target${f.index}")
+                }
+                let slot = f.index.to_u64()
+                let bit = 1u8 << f.index.to_u8()
+                let comp: shader_types.FragmentComponent = match f.component {
+                    .Float => .Float
+                    .Int => .Sint
+                    .Uint => .Uint
+                }
+                if comp == .Float && (int_rt_mask & bit) != 0u8 {
+                    outputs.float_bits_to_uint |= bit
+                    comp = .Uint
+                }
+                outputs.colors[slot] = .Some(shader_types.FragmentTarget {
+                    component: comp
+                    mask: (f.mask & 15u32).to_u8()
+                    width: f.width.to_u8()
+                })
+            }
+            .Depth(.Any) => outputs.depth = .Any
+            .Depth(.Less) => outputs.depth = .LessEqual
+            .Depth(.Greater) => outputs.depth = .GreaterEqual
+            .Coverage => outputs.coverage = true
+            other => fail .Unsupported("pixel output ${std.text.show(other)}")
+        }
+    }
+    if sample_mask.is_some() {
+        outputs.coverage = true
+    }
+    PixelOutputPlan {
+        sample_mask
+        linked: .None
+        standalone: .Some(outputs)
+        writes: ColorWrites.empty()
+    }
+}
+
+priv fn find_signature_field(
+    g: dxil_parse.GraphicsInterface,
+    shader: dxil_parse.Shader,
+    args: [u64],
+    is_load: bool,
+) -> (u64, u32) fails { BindError } {
+    if args.len() != 4u64 {
+        fail .Invalid("expected signature id, row, column and value or vertex axis")
+    }
+    let id = try { shader.uint(args[0])? } catch { e => fail BindError.from_parse(e) }
+    let row_val = try { shader.value(args[1])? } catch { e => fail BindError.from_parse(e) }
+    if row_val.data is .Result {
+        fail .Unsupported("dynamic row of signature element $id")
+    }
+    let row = try { shader.uint(args[1])? } catch { e => fail BindError.from_parse(e) }
+    let col = try { shader.uint(args[2])? } catch { e => fail BindError.from_parse(e) }
+    let fields: [dxil_parse.SignatureField] = if is_load { g.inputs } else { g.outputs }
+    let found: Option<u64> = .None
+    for k in 0u64..fields.len() {
+        if fields[k].id == id && fields[k].row == row {
+            found = .Some(k)
+            break
+        }
+    }
+    let .Some(n) = found else {
+        fail .Invalid("unknown signature element $id row $row")
+    }
+    if col >= fields[n].width {
+        fail .Invalid("column $col outside ${fields[n].name}${fields[n].index}")
+    }
+    (n, col)
+}
+
+/// Intersect definitely-written output lanes across all surviving paths in `shader`.
+/// Records any permitted missing `SV_Target*` lanes in `ColorWrites.missing`.
+pub fn check_graphics_writes(
+    g: dxil_parse.GraphicsInterface,
+    shader: dxil_parse.Shader,
+    output_plan: Option<PixelOutputPlan>,
+    allowed: [u8; 8],
+) -> ColorWrites fails { BindError } {
+    let writes = ColorWrites.empty()
+    if g.outputs.is_empty() {
+        return writes
+    }
+    if shader.blocks.is_empty() {
+        fail .Invalid("missing entry block")
+    }
+    let nblocks = shader.blocks.len()
+    let incoming: Vec<Option<Vec<u8>>> = Vec.with_capacity(nblocks)
+    for _ in 0u64..nblocks {
+        incoming.push(.None)
+    }
+    let init: Vec<u8> = Vec.with_capacity(g.outputs.len())
+    for _ in 0u64..g.outputs.len() {
+        init.push(0u8)
+    }
+    incoming[0] = .Some(move init)
+    let todo: Vec<u64> = [0u64]
+    let head: u64 = 0u64
+    while head < todo.len() {
+        let b = todo[head]
+        head += 1u64
+        let .Some(cur) = incoming[b].clone() else { continue }
+        let killed = for inst in shader.blocks[b].code {
+            if inst.op is .Dx { opcode: 82, callee: _ } {
+                if inst.args.len() != 1u64 {
+                    fail .Invalid("invalid discard operands")
+                }
+                if (try shader.bits(inst.args[0])) == .Ok(1u64) {
+                    break true
+                }
+            }
+            if inst.op is .Dx { opcode: 5, callee: _ } {
+                let (idx, col) = find_signature_field(g, shader, inst.args, false)?
+                let bit = (1u32 << col).to_u8()
+                cur[idx] |= bit
+                let f = g.outputs[idx]
+                if f.semantic == .Target && f.index < 8u32 {
+                    writes.stored[f.index.to_u64()] |= bit
+                }
+            }
+        } else {
+            false
+        }
+        if killed {
+            continue
+        }
+        if shader.blocks[b].exit is .Return {
+            for k in 0u64..g.outputs.len() {
+                let f = g.outputs[k]
+                let required: u8 = match output_plan {
+                    .Some(pp) => pp.output_mask(f)
+                    .None => ((1u32 << f.width) - 1u32).to_u8()
+                }
+                let mask = cur[k]
+                if (mask & required) != required {
+                    let missing = required & (~mask)
+                    if f.semantic == .Target && f.index < 8u32 && (missing & (~allowed[f.index.to_u64()])) == 0u8 {
+                        writes.missing[f.index.to_u64()] |= missing
+                    } else {
+                        fail .Unsupported(
+                            "block $b may return incomplete ${f.name}${f.index} (mask ${fmt_hex(mask.to_u64())}, need ${fmt_hex(required.to_u64())})",
+                        )
+                    }
+                }
+            }
+        }
+        for next in shader.blocks[b].exit.targets() {
+            if next >= nblocks {
+                fail .Invalid("missing successor block $next")
+            }
+            match incoming[next] {
+                .Some(prev) => {
+                    let changed = false
+                    let merged = prev.clone()
+                    for k in 0u64..merged.len() {
+                        let after = merged[k] & cur[k]
+                        if after != merged[k] {
+                            merged[k] = after
+                            changed = true
+                        }
+                    }
+                    if changed {
+                        incoming[next] = .Some(move merged)
+                        todo.push(next)
+                    }
+                }
+                .None => {
+                    incoming[next] = .Some(cur.clone())
+                    todo.push(next)
+                }
+            }
+        }
+    }
+    writes
+}
+
+/// Complete a linked `shader_types.FragmentOutputs` with exact `possibly_unwritten`
+/// source-lane information from a decoded pixel `Shader`.
+pub fn link_shader_pixel_writes(
+    shader: dxil_parse.Shader,
+    mut outputs: shader_types.FragmentOutputs,
+) fails { BindError } {
+    if shader.geometry.is_some() {
+        fail .Invalid("expected a pixel shader")
+    }
+    let .Some(ps) = shader.graphics else {
+        fail .Invalid("missing pixel interface")
+    }
+    if ps.vertex {
+        fail .Invalid("expected a pixel shader")
+    }
+    validate_graphics_interface(ps)?
+    let plan = PixelOutputPlan {
+        sample_mask: .None
+        linked: .Some(outputs)
+        standalone: .None
+        writes: ColorWrites.empty()
+    }
+    let writes = check_graphics_writes(ps, shader, .Some(plan), [15u8; 8])?
+    writes.project(mut outputs)?
+}
+
+/// Pure equivalent of `native_dxil::link_pixel_writes`: parse a pixel shader DXBC
+/// container and populate `outputs.possibly_unwritten` (no root signature required).
+pub fn link_pixel_writes(
+    dxil_bytes: [u8],
+    mut outputs: shader_types.FragmentOutputs,
+) fails { BindError } {
+    let cm = try {
+        dxil_parse.checked_module(dxil_bytes, .Some(.Fragment))?
+    } catch {
+        e => fail BindError.from_parse(e)
+    }
+    if cm.profile.kind != .Pixel {
+        fail .Invalid("expected a pixel shader")
+    }
+    let shader = try {
+        dxil_parse.parse_container(dxil_bytes)?
+    } catch {
+        e => fail BindError.from_parse(e)
+    }
+    link_shader_pixel_writes(shader, mut outputs)?
+}
+
+// --- VS -> PS linking & `StageInfo` reflection ---
+
+/// Link a vertex shader's outputs against a pixel shader's inputs by `(semantic_name, index)`
+/// (ASCII case-insensitive), component class, and vector width.
+pub fn link_vertex_to_pixel(
+    vs: dxil_parse.GraphicsInterface,
+    ps: dxil_parse.GraphicsInterface,
+) -> StageLink fails { BindError } {
+    if !vs.vertex {
+        fail .Invalid("first stage must be a vertex shader")
+    }
+    if ps.vertex {
+        fail .Invalid("second stage must be a pixel shader")
+    }
+    validate_graphics_interface(vs)?
+    validate_graphics_interface(ps)?
+    let has_pos = false
+    let vs_has_layer = false
+    let vs_has_viewport = false
+    for f in vs.outputs {
+        if f.semantic == .Position { has_pos = true }
+        else if f.semantic == .Layer { vs_has_layer = true }
+        else if f.semantic == .Viewport { vs_has_viewport = true }
+    }
+    if !has_pos {
+        fail .Unsupported("raster vertex entry needs SV_Position")
+    }
+    let varyings: Vec<VaryingLink> = []
+    for pi in 0u64..ps.inputs.len() {
+        let pin = ps.inputs[pi]
+        if pin.semantic != .Varying {
+            continue
+        }
+        let found: Option<u64> = .None
+        for vi in 0u64..vs.outputs.len() {
+            let vout = vs.outputs[vi]
+            if vout.semantic == .Varying
+                && vout.index == pin.index
+                && std.text.eq_ignore_ascii_case(vout.name, pin.name)
+            {
+                found = .Some(vi)
+                break
+            }
+        }
+        let .Some(vi) = found else {
+            fail .Invalid("pixel input ${pin.name}${pin.index} missing from vertex outputs")
+        }
+        let vout = vs.outputs[vi]
+        if vout.component != pin.component {
+            fail .Invalid(
+                "varying ${pin.name}${pin.index} component mismatch (VS ${std.text.show(vout.component)}, PS ${std.text.show(pin.component)})",
+            )
+        }
+        if vout.width < pin.width {
+            fail .Invalid(
+                "varying ${pin.name}${pin.index} width mismatch (VS ${vout.width} < PS ${pin.width})",
+            )
+        }
+        let msl_user_name = varying_user_name(pin.name, pin.index)?
+        varyings.push(VaryingLink {
+            name: std.text.ascii_upper_str(pin.name)
+            index: pin.index
+            msl_user_name
+            vs_output_index: vi
+            ps_input_index: pi
+            component: pin.component
+            vs_width: vout.width
+            ps_width: pin.width
+            interpolation: pin.interpolation
+        })
+    }
+    StageLink {
+        varyings
+        has_position: has_pos
+        has_layer: vs_has_layer
+        has_viewport: vs_has_viewport
+    }
+}
+
+/// Return `true` iff any instruction in `shader` calls `dx.op` with `opcode`.
+pub fn shader_uses_opcode(shader: dxil_parse.Shader, opcode: u32) -> bool {
+    for b in shader.blocks {
+        for inst in b.code {
+            if inst.op is .Dx { opcode: op, callee: _ } && op == opcode {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Return `true` iff `shader` is a graphics shader executing implicit-derivative ops.
+pub fn shader_uses_derivatives(shader: dxil_parse.Shader) -> bool {
+    if shader.graphics.is_none() {
+        return false
+    }
+    for b in shader.blocks {
+        for inst in b.code {
+            if inst.op is .Dx { opcode, callee: _ } {
+                if opcode == 60u32 || opcode == 61u32 || opcode == 64u32 || (opcode >= 83u32 && opcode <= 86u32) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Build `shader_types.StageInfo` (`Vertex`, `Fragment`, `LinkedFragment`, or
+/// `StandaloneFragment`) for `g`, reusing `shader_types.reflection`.
+pub fn graphics_stage_info(
+    g: dxil_parse.GraphicsInterface,
+    shader: dxil_parse.Shader,
+    pixel_plan: Option<PixelOutputPlan>,
+    opts: shader_types.CompileOptions,
+) -> shader_types.StageInfo fails { BindError } {
+    if opts.geometry_tessellation_emulation
+        || opts.input_topology.is_some()
+        || opts.stage_in_mode != .MetalVertexFetch
+        || opts.dual_source_blending == .ForceEnabled
+        || opts.depth_feedback == .ForceEnabled
+        || (g.vertex && opts.sample_mask.is_some())
+    {
+        fail .Unsupported("unsupported graphics compile options")
+    }
+    if g.vertex {
+        let has_pos = for f in g.outputs {
+            if f.semantic == .Position {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_pos {
+            fail .Unsupported("raster vertex entry needs SV_Position")
+        }
+        let inputs = vertex_attributes(g)
+        let out_bytes = vertex_output_size_bytes(g)?
+        return .Vertex {
+            instance_id_index: -1i32
+            vertex_id_index: -1i32
+            vertex_output_size_in_bytes: out_bytes
+            needs_draw_params: false
+            inputs
+        }
+    }
+    let discards = shader_uses_opcode(shader, 82u32)
+    if pixel_plan is .Some(pp) {
+        if pp.linked is .Some(outputs) {
+            return .LinkedFragment { outputs, discards }
+        }
+        if pp.standalone is .Some(outputs) && outputs.adapted() {
+            return .StandaloneFragment { outputs, discards }
+        }
+    }
+    let num_render_targets: i32 = 0i32
+    let rt_index_int: u8 = 0u8
+    for f in g.outputs {
+        if f.semantic == .Target && f.index < 8u32 {
+            num_render_targets += 1i32
+            if f.component != .Float {
+                rt_index_int |= 1u8 << f.index.to_u8()
+            }
+        }
+    }
+    .Fragment { num_render_targets, rt_index_int, discards }
+}

@@ -1,0 +1,321 @@
+namespace dxil_bind
+
+// Native sampler limits metadata encoding and static sampler slot resolution
+// (port of `native_dxil/sampler.rs`).
+//
+// In a 24-byte `dxbc_core.DescriptorTableEntry` for a sampler:
+// - `gpu_va` holds the Metal sampler resource ID.
+// - `texture_view_id` holds the optional packed spatial/addressing/border word
+//   (or extended exact LOD bits when `SAMPLER_LIMITS_EXACT` is set).
+// - `metadata` low 32 bits hold the bit-exact D3D `MipLODBias` `f32`.
+// - `metadata` high 32 bits hold the optional sampler limits/mode word (`0` when absent).
+
+/// Sampler limits tag for unrestricted/fractional linear mip filtering.
+pub const SAMPLER_LIMITS_LINEAR: u32 = 0xA1u32
+/// Base sampler limits tag for anisotropic filtering (`base + ratio`, ratio in `{2, 4, 8, 16}`).
+pub const SAMPLER_LIMITS_ANISOTROPIC_BASE: u32 = 0xB0u32
+/// Sampler limits tag for nearest (integral-endpoint) mip filtering.
+pub const SAMPLER_LIMITS_NEAREST: u32 = 0xA3u32
+/// Maximum 1/64-grid mip endpoint (`31 * 64`).
+pub const SAMPLER_LIMITS_LAST: u32 = 31u32 * 64u32
+/// High-byte marker indicating exact unrounded `f32` LOD bounds split across `texture_view_id` and `metadata >> 32`.
+pub const SAMPLER_LIMITS_EXACT: u32 = 0x4E00_0000u32
+
+priv const D3D_FILTER_COMPARISON_BIT: u32 = 0x80u32
+priv const D3D_ADDRESS_BORDER: u32 = 4u32
+
+priv fn sampler_endpoint(lod: f32) -> Option<u32> {
+    let clamped = if lod < 0.0f32 {
+        0.0f32
+    } else if lod > 31.0f32 {
+        31.0f32
+    } else {
+        lod
+    }
+    let scaled = clamped * 64.0f32
+    let as_u = scaled.to_u32()
+    if scaled == as_u.to_f32() {
+        .Some(as_u)
+    } else {
+        .None
+    }
+}
+
+priv fn is_valid_aniso_ratio(ratio: u32) -> bool {
+    ratio == 2u32 || ratio == 4u32 || ratio == 8u32 || ratio == 16u32
+}
+
+/// Encode D3D12 sampler filter and LOD limits into the 32-bit native limits word
+/// when hardware-representable on the 1/64 mip grid without rounding.
+pub fn sampler_limits(filter: u32, anisotropy: u32, min_lod: f32, max_lod: f32) -> Option<u32> {
+    if !std.f32.is_finite(min_lod) || !std.f32.is_finite(max_lod) || min_lod > max_lod || max_lod < 0.0f32 {
+        return .None
+    }
+    let .Some(lo) = sampler_endpoint(min_lod) else { return .None }
+    let .Some(hi) = sampler_endpoint(max_lod) else { return .None }
+    let integral = (lo % 64u32) == 0u32 && (hi % 64u32) == 0u32
+    if (filter & D3D_FILTER_COMPARISON_BIT) != 0u32 && !integral {
+        return .None
+    }
+    let base = filter & (~D3D_FILTER_COMPARISON_BIT)
+    let mode: u32 = if (base == 0u32 || base == 0x14u32) && integral {
+        SAMPLER_LIMITS_NEAREST
+    } else if base == 1u32 || base == 0x15u32 {
+        SAMPLER_LIMITS_LINEAR
+    } else if base == 0x55u32 && anisotropy == 1u32 {
+        SAMPLER_LIMITS_LINEAR
+    } else if base == 0x55u32 && is_valid_aniso_ratio(anisotropy) {
+        SAMPLER_LIMITS_ANISOTROPIC_BASE + anisotropy
+    } else {
+        return .None
+    }
+    .Some((mode << 24) | (hi << 12) | lo)
+}
+
+/// Return `true` iff `word` is a well-formed 1/64-grid native sampler limits word.
+pub fn sampler_limits_valid(word: u32) -> bool {
+    let lo = word & 4095u32
+    let hi = (word >> 12) & 4095u32
+    if lo > hi || hi > SAMPLER_LIMITS_LAST {
+        return false
+    }
+    let mode = word >> 24
+    if mode == SAMPLER_LIMITS_LINEAR {
+        true
+    } else if mode == SAMPLER_LIMITS_NEAREST {
+        (lo % 64u32) == 0u32 && (hi % 64u32) == 0u32
+    } else if mode > SAMPLER_LIMITS_ANISOTROPIC_BASE {
+        is_valid_aniso_ratio(mode - SAMPLER_LIMITS_ANISOTROPIC_BASE)
+    } else {
+        false
+    }
+}
+
+/// Encode `(texture_view_id, metadata_high)` for a sampler with uniform black or white border.
+pub fn sampler_native_words(
+    filter: u32,
+    anisotropy: u32,
+    min_lod: f32,
+    max_lod: f32,
+    address: [u32; 3],
+    white: bool,
+) -> (u64, u32) {
+    let c = if white { 1.0f32 } else { 0.0f32 }
+    sampler_native_border_words(filter, anisotropy, min_lod, max_lod, address, [c, c, c, c])
+}
+
+priv fn has_border_address(address: [u32; 3]) -> bool {
+    address[0] == D3D_ADDRESS_BORDER
+        || address[1] == D3D_ADDRESS_BORDER
+        || address[2] == D3D_ADDRESS_BORDER
+}
+
+/// Encode `(texture_view_id, metadata_high)` for a sampler with an RGBA border color.
+/// Falls back to exact split `f32` LOD bounds when the hardware 1/64 grid cannot represent `[min_lod, max_lod]`.
+pub fn sampler_native_border_words(
+    filter: u32,
+    anisotropy: u32,
+    min_lod: f32,
+    max_lod: f32,
+    address: [u32; 3],
+    border: [f32; 4],
+) -> (u64, u32) {
+    let lim = sampler_limits(filter, anisotropy, min_lod, max_lod)
+    if (filter & D3D_FILTER_COMPARISON_BIT) != 0u32 {
+        return (0u64, lim ?? 0u32)
+    }
+    let mode: u32 = if filter == 0u32 || filter == 4u32 || filter == 0x10u32 || filter == 0x14u32 {
+        SAMPLER_LIMITS_NEAREST
+    } else if filter == 1u32 || filter == 5u32 || filter == 0x11u32 || filter == 0x15u32 {
+        SAMPLER_LIMITS_LINEAR
+    } else if filter == 0x55u32 && anisotropy == 1u32 {
+        SAMPLER_LIMITS_LINEAR
+    } else if filter == 0x55u32 && is_valid_aniso_ratio(anisotropy) {
+        SAMPLER_LIMITS_ANISOTROPIC_BASE + anisotropy
+    } else {
+        return (0u64, 0u32)
+    }
+    if !std.f32.is_finite(min_lod) || !std.f32.is_finite(max_lod) || min_lod > max_lod {
+        return (0u64, 0u32)
+    }
+    for i in 0u64..3u64 {
+        if address[i] < 1u32 || address[i] > 5u32 {
+            return (0u64, 0u32)
+        }
+    }
+    let spatial: u64 = match filter & 0x14u32 {
+        0 => 0u64
+        0x14 => 1u64
+        4 => 2u64
+        _ => 3u64
+    }
+    for i in 0u64..3u64 {
+        let encoded = (address[i] ^ 3u32).to_u64()
+        spatial |= encoded << (2u64 + 3u64 * i)
+    }
+    if has_border_address(address) {
+        let signs: u64 = 0u64
+        for i in 0u64..4u64 {
+            if (std.f32.to_bits(border[i]) & 0x8000_0000u32) != 0u32 {
+                signs |= 1u64 << i
+            }
+        }
+        let is_white = border[0] == 1.0f32 && border[1] == 1.0f32 && border[2] == 1.0f32 && border[3] == 1.0f32
+        let is_opaque_black = border[0] == 0.0f32 && border[1] == 0.0f32 && border[2] == 0.0f32 && border[3] == 1.0f32
+        let code: u64 = if is_white {
+            1u64
+        } else if is_opaque_black {
+            2u64 * (signs + 1u64)
+        } else if signs != 0u64 {
+            2u64 * signs + 1u64
+        } else {
+            0u64
+        }
+        spatial |= code << 11u64
+    }
+    if lim is .Some(word) {
+        return (spatial, word)
+    }
+    let min_bits = std.f32.to_bits(min_lod)
+    let max_bits = std.f32.to_bits(max_lod)
+    let bounds = (min_bits.to_u64() << 16u64) | (max_bits.to_u64() << 48u64)
+    (spatial | bounds, SAMPLER_LIMITS_EXACT | (mode << 16u32) | (max_bits >> 16u32))
+}
+
+/// Return `true` iff `word` carries the exact split-bounds tag.
+pub fn sampler_is_exact(word: u32) -> bool {
+    (word & 0xFF00_0000u32) == SAMPLER_LIMITS_EXACT
+}
+
+/// Validate `(texture_view_id, metadata_high)` of a sampler descriptor slot.
+pub fn sampler_slot_valid(spatial: u64, word: u32, comparison: bool) -> bool {
+    if word == 0u32 || comparison {
+        return spatial == 0u64 && (word == 0u32 || sampler_limits_valid(word))
+    }
+    let border = (spatial >> 11u64) & 31u64
+    if (border & 1u64) == 0u64 && border > 16u64 {
+        return false
+    }
+    let address: [u32; 3] = [0u32; 3]
+    for i in 0u64..3u64 {
+        let a = (((spatial >> (2u64 + i * 3u64)) & 7u64).to_u32()) ^ 3u32
+        if a < 1u32 || a > 5u32 {
+            return false
+        }
+        address[i] = a
+    }
+    if border != 0u64 && !has_border_address(address) {
+        return false
+    }
+    if !sampler_is_exact(word) {
+        return spatial < 65536u64 && (spatial & 3u64) <= 1u64 && sampler_limits_valid(word)
+    }
+    let min_bits = ((spatial >> 16u64) & 0xFFFF_FFFFu64).to_u32()
+    let max_bits = (word << 16u32) | ((spatial >> 48u64) & 0xFFFFu64).to_u32()
+    let min_lod = std.f32.from_bits(min_bits)
+    let max_lod = std.f32.from_bits(max_bits)
+    let mode = (word >> 16u32) & 255u32
+    let base_filter: u32 = match spatial & 3u64 {
+        0 => 0u32
+        1 => 0x14u32
+        2 => 4u32
+        _ => 0x10u32
+    }
+    let (filter, ratio): (u32, u32) = if mode == SAMPLER_LIMITS_NEAREST {
+        (base_filter, 1u32)
+    } else if mode == SAMPLER_LIMITS_LINEAR {
+        (base_filter | 1u32, 1u32)
+    } else if base_filter == 0x14u32 && mode > SAMPLER_LIMITS_ANISOTROPIC_BASE {
+        (0x55u32, mode - SAMPLER_LIMITS_ANISOTROPIC_BASE)
+    } else {
+        return false
+    }
+    let (want_spatial, want_word) = sampler_native_words(filter, ratio, min_lod, max_lod, address, false)
+    want_spatial == (spatial & (~(31u64 << 11u64))) && want_word == word
+}
+
+/// Return `true` iff `word` proves the exact isotropic, unrestricted linear-mip case.
+pub fn sampler_full_linear(word: Option<u32>) -> bool {
+    word == .Some((SAMPLER_LIMITS_LINEAR << 24u32) | (SAMPLER_LIMITS_LAST << 12u32))
+}
+
+/// Convert a D3D12 `D3D12_STATIC_BORDER_COLOR` enum value to RGBA floats.
+pub fn static_sampler_border_rgba(border_color: u32) -> [f32; 4] {
+    match border_color {
+        1 => [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        2 => [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+        _ => [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+/// Return `true` iff `filter` sets the D3D12 comparison-filter bit (`0x80`).
+pub fn filter_is_comparison(filter: u32) -> bool {
+    (filter & D3D_FILTER_COMPARISON_BIT) != 0u32
+}
+
+/// Compute the native `(spatial_word, limits_word)` pair for a `dxbc_core.StaticSampler`.
+pub fn static_sampler_native_words(s: dxbc_core.StaticSampler) -> (u64, u32) {
+    sampler_native_border_words(
+        s.filter,
+        s.max_anisotropy,
+        s.min_lod,
+        s.max_lod,
+        [s.address_u, s.address_v, s.address_w],
+        static_sampler_border_rgba(s.border_color),
+    )
+}
+
+/// One resolved static sampler assigned to the trailing static-sampler table.
+/// Non-`Copy` (carries the 56-byte `dxbc_core.StaticSampler` plus slot metadata).
+@derive(Eq, Show)
+pub struct ResolvedStaticSampler {
+    /// Zero-based slot index (in 24-byte `DescriptorTableEntry` units).
+    pub index: u32
+    /// Byte offset of the static-sampler table pointer in the top-level argument buffer.
+    pub table_offset: u32
+    pub desc: dxbc_core.StaticSampler
+    pub spatial_word: u64
+    pub limits_word: u32
+    pub comparison: bool
+}
+
+/// Resolve every static sampler in `desc` against `layout`'s static-sampler table.
+pub fn resolve_static_samplers(
+    desc: dxbc_core.RootSignatureDesc,
+    layout: dxbc_core.RootSignatureLayout,
+) -> Vec<ResolvedStaticSampler> fails { BindError } {
+    if desc.static_samplers.is_empty() {
+        return []
+    }
+    let .Some(table) = layout.static_samplers else {
+        fail .Invalid("missing static sampler table")
+    }
+    let out: Vec<ResolvedStaticSampler> = Vec.with_capacity(desc.static_samplers.len())
+    for i in 0u64..desc.static_samplers.len() {
+        let s = desc.static_samplers[i]
+        let (spatial_word, limits_word) = static_sampler_native_words(s)
+        out.push(ResolvedStaticSampler {
+            index: i.to_u32()
+            table_offset: table.offset
+            desc: s
+            spatial_word
+            limits_word
+            comparison: filter_is_comparison(s.filter)
+        })
+    }
+    out
+}
+
+/// Pack a resolved static sampler and its Metal resource ID into a 24-byte
+/// `dxbc_core.DescriptorTableEntry`.
+pub fn sampler_entry_from_static(
+    resolved: ResolvedStaticSampler,
+    sampler_resource_id: u64,
+) -> dxbc_core.DescriptorTableEntry {
+    let base = dxbc_core.DescriptorTableEntry.sampler(sampler_resource_id, resolved.desc.mip_lod_bias)
+    dxbc_core.DescriptorTableEntry {
+        gpu_va: base.gpu_va
+        texture_view_id: resolved.spatial_word
+        metadata: (base.metadata & 0xFFFF_FFFFu64) | (resolved.limits_word.to_u64() << 32u64)
+    }
+}

@@ -1,0 +1,241 @@
+namespace dxil_bind
+
+// Read-only integration test walking all 392 tracked `.dxil` fixtures under
+// `../crates/dxil-metal/tests/fixtures/` (85) and `../crates/dxil-metal/src/` (307)
+// (same traversal as `dxil-parse/fixtures_tests.blood`).
+//
+// Verifies:
+// - 0 traps across all 392 fixtures.
+// - 0 `Invalid` errors across all 392 fixtures (both `dxil-parse` and `dxil-bind`).
+// - All 34 non-CS/VS/PS fixtures (GS/HS/DS/MS/Library) are rejected honestly with
+//   `BindError.Unsupported` by `plan_container`.
+// - Every `Unsupported` result on decoded CS/VS/PS fixtures matches an exact,
+//   genuinely deferred feature or stage contract (locked to deterministic counts).
+
+priv fn collect_dxil_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    for entry in entries {
+        let path = std.path.join(dir, entry.name)
+        if entry.kind == .Dir {
+            collect_dxil_files(path, mut out)?
+        } else if entry.name.ends_with(".dxil") {
+            out.push(move path)
+        }
+    }
+}
+
+priv struct FixtureReport {
+    pub total: u64
+    pub non_csvsps_stage: u64
+    pub non_csvsps_unsup: u64
+    pub parse_unsupported: u64
+    pub parse_invalid: u64
+    pub decoded_csvsps: u64
+    pub plan_ok: u64
+    pub undef_phi_shaders: u64
+    pub plan_unsupported: u64
+    pub plan_invalid: u64
+    pub unsup_wave: u64
+    pub unsup_no_position_vs: u64
+    pub unsup_sm68_barrier: u64
+    pub unsup_sm_gt_66: u64
+    pub unsup_raster_order: u64
+    pub unsup_f64_binary: u64
+    pub unsup_incomplete_target: u64
+    pub unsup_cmp_gather: u64
+    pub unsup_unclassified: u64
+    pub rts0_embedded_ok: u64
+    pub rts0_embedded_unsup: u64
+    pub rts0_embedded_inv: u64
+}
+
+priv fn scan_fixtures(root: str) -> FixtureReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = []
+    collect_dxil_files(root, mut files)?
+    files.sort()
+    let rep = FixtureReport {
+        total: files.len()
+        non_csvsps_stage: 0u64
+        non_csvsps_unsup: 0u64
+        parse_unsupported: 0u64
+        parse_invalid: 0u64
+        decoded_csvsps: 0u64
+        plan_ok: 0u64
+        undef_phi_shaders: 0u64
+        plan_unsupported: 0u64
+        plan_invalid: 0u64
+        unsup_wave: 0u64
+        unsup_no_position_vs: 0u64
+        unsup_sm68_barrier: 0u64
+        unsup_sm_gt_66: 0u64
+        unsup_raster_order: 0u64
+        unsup_f64_binary: 0u64
+        unsup_incomplete_target: 0u64
+        unsup_cmp_gather: 0u64
+        unsup_unclassified: 0u64
+        rts0_embedded_ok: 0u64
+        rts0_embedded_unsup: 0u64
+        rts0_embedded_inv: 0u64
+    }
+    let opts = shader_types.CompileOptions.default()
+    let emb_opts = shader_types.CompileOptions.default()
+    emb_opts.ignore_embedded_root_signature = false
+    let heap_flags = dxbc_core.RS_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+        | dxbc_core.RS_SAMPLER_HEAP_DIRECTLY_INDEXED
+    for path in files {
+        let data = std.sys.Fs.read(path)?
+        if (try dxbc_core.Container.parse(data)) is .Ok(c) {
+            if c.program() is .Some(prof) {
+                if prof.kind != .Compute && prof.kind != .Vertex && prof.kind != .Pixel {
+                    rep.non_csvsps_stage += 1u64
+                    if (try plan_container(data, .None, opts)) is .Err(.Unsupported(_)) {
+                        rep.non_csvsps_unsup += 1u64
+                    }
+                    continue
+                }
+            }
+            if c.rts0().is_some() {
+                match (try plan_container(data, .None, emb_opts)) {
+                    .Ok(_) => rep.rts0_embedded_ok += 1u64
+                    .Err(.Unsupported(_)) => rep.rts0_embedded_unsup += 1u64
+                    .Err(.Invalid(_)) => rep.rts0_embedded_inv += 1u64
+                }
+            }
+        }
+        match (try dxil_parse.parse_container(data)) {
+            .Ok(shader) => {
+                rep.decoded_csvsps += 1u64
+                let rs_opt: Option<dxbc_core.RootSignatureDesc> = match (try covering_root_signature(shader, heap_flags)) {
+                    .Ok(rs) => .Some(rs)
+                    .Err(_) => .None
+                }
+                match (try plan_shader(shader, rs_opt, opts)) {
+                    .Ok(plan) => {
+                        rep.plan_ok += 1u64
+                        if !plan.undef_phi_edges.is_empty() {
+                            rep.undef_phi_shaders += 1u64
+                            assert (try plan.require_no_undef_phi()) is .Err(.Unsupported(_))
+                        }
+                    }
+                    .Err(.Unsupported(msg)) => {
+                        rep.plan_unsupported += 1u64
+                        if msg.contains("excluded feature: wave") {
+                            rep.unsup_wave += 1u64
+                        } else if msg == "raster vertex entry needs SV_Position" {
+                            rep.unsup_no_position_vs += 1u64
+                        } else if msg.contains("SM 6.8 extended barrier") {
+                            rep.unsup_sm68_barrier += 1u64
+                        } else if msg.contains("supported: SM 6.0-6.6") {
+                            rep.unsup_sm_gt_66 += 1u64
+                        } else if msg.contains("excluded feature: raster_order") {
+                            rep.unsup_raster_order += 1u64
+                        } else if msg.contains("on Scalar(F64)") {
+                            rep.unsup_f64_binary += 1u64
+                        } else if msg.contains("incomplete SV_TARGET") {
+                            rep.unsup_incomplete_target += 1u64
+                        } else if msg.contains("comparison gather") {
+                            rep.unsup_cmp_gather += 1u64
+                        } else {
+                            rep.unsup_unclassified += 1u64
+                        }
+                    }
+                    .Err(.Invalid(_)) => rep.plan_invalid += 1u64
+                }
+            }
+            .Err(.Unsupported(_)) => rep.parse_unsupported += 1u64
+            .Err(.Invalid(_)) => rep.parse_invalid += 1u64
+        }
+    }
+    rep
+}
+
+test "plans all 392 tracked dxil fixtures with zero traps and exact counts" {
+    provide { std.sys.SystemFs } {
+        let t = scan_fixtures("../crates/dxil-metal/tests/fixtures")?
+        assert t.total == 85u64
+        assert t.non_csvsps_stage == 30u64
+        assert t.non_csvsps_unsup == 30u64
+        assert t.parse_unsupported == 0u64
+        assert t.parse_invalid == 0u64
+        assert t.decoded_csvsps == 55u64
+        assert t.plan_ok == 44u64
+        assert t.undef_phi_shaders == 2u64
+        assert t.plan_unsupported == 11u64
+        assert t.plan_invalid == 0u64
+        assert t.unsup_no_position_vs == 7u64
+        assert t.unsup_raster_order == 1u64
+        assert t.unsup_sm_gt_66 == 1u64
+        assert t.unsup_f64_binary == 1u64
+        assert t.unsup_incomplete_target == 1u64
+        assert t.unsup_unclassified == 0u64
+        assert t.rts0_embedded_ok == 5u64
+        assert t.rts0_embedded_unsup == 3u64
+        assert t.rts0_embedded_inv == 0u64
+
+        let s = scan_fixtures("../crates/dxil-metal/src")?
+        assert s.total == 307u64
+        assert s.non_csvsps_stage == 4u64
+        assert s.non_csvsps_unsup == 4u64
+        assert s.parse_unsupported == 6u64
+        assert s.parse_invalid == 0u64
+        assert s.decoded_csvsps == 297u64
+        assert s.plan_ok == 263u64
+        assert s.undef_phi_shaders == 10u64
+        assert s.plan_unsupported == 34u64
+        assert s.plan_invalid == 0u64
+        assert s.unsup_wave == 29u64
+        assert s.unsup_sm68_barrier == 4u64
+        assert s.unsup_cmp_gather == 1u64
+        assert s.unsup_unclassified == 0u64
+        assert s.rts0_embedded_ok == 0u64
+        assert s.rts0_embedded_unsup == 0u64
+        assert s.rts0_embedded_inv == 0u64
+
+        // Combined totals across all 392 tracked `.dxil` fixtures (352 decoded CS/VS/PS).
+        assert t.total + s.total == 392u64
+        assert t.decoded_csvsps + s.decoded_csvsps == 352u64
+        assert t.plan_ok + s.plan_ok == 307u64
+        assert t.plan_unsupported + s.plan_unsupported == 45u64
+        assert t.plan_invalid + s.plan_invalid == 0u64
+
+        // Smoke-check `plan_container` and `analyze_dispatch_uses` on `dispatch_axis.cs.dxil`.
+        let dispatch_bytes = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/dispatch_axis.cs.dxil")?
+        let dispatch_sh = dxil_parse.parse_container(dispatch_bytes)?
+        let dispatch_rs = covering_root_signature(dispatch_sh, 0u32)?
+        let dispatch_plan = plan_container(
+            dispatch_bytes,
+            .Some(dispatch_rs),
+            shader_types.CompileOptions.default(),
+        )?
+        assert dispatch_plan.stage == .Compute
+        let _ = analyze_dispatch_uses(dispatch_sh, dispatch_plan.access, dispatch_plan.handles)?
+
+        // Verify `link_pixel_writes` and `standalone_outputs` directly on `standalone_outputs.ps.dxil`
+        // (SV_Target2 writes lanes .xz unconditionally and .yw conditionally -> possibly_unwritten 0xA).
+        let ps_bytes = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/standalone_outputs.ps.dxil")?
+        let ps_sh = dxil_parse.parse_container(ps_bytes)?
+        let .Some(ps_iface) = ps_sh.graphics else {
+            assert false
+            return
+        }
+        let colors: [Option<shader_types.FragmentTarget>; 8] = [.None; 8]
+        colors[0] = .Some(shader_types.FragmentTarget { component: .Float, mask: 15u8, width: 4u8 })
+        colors[1] = .Some(shader_types.FragmentTarget { component: .Float, mask: 15u8, width: 4u8 })
+        colors[2] = .Some(shader_types.FragmentTarget { component: .Float, mask: 15u8, width: 4u8 })
+        let pp = project_outputs(ps_iface, shader_types.FragmentProjection.from_colors(colors), 0u8, .None)?
+        let .Some(linked) = pp.linked else {
+            assert false
+            return
+        }
+        link_pixel_writes(ps_bytes, mut linked)?
+        assert linked.possibly_unwritten[0] == 0u8
+        assert linked.possibly_unwritten[1] == 0u8
+        assert linked.possibly_unwritten[2] == 0xAu8
+        let sp = standalone_outputs(ps_iface, 2u8, .None)?
+        let .Some(so) = sp.standalone else {
+            assert false
+            return
+        }
+        assert so.float_bits_to_uint == 2u8
+    }
+}
