@@ -75,7 +75,7 @@ dispatch and readback.
   and alignment. Read RGBA, BGRA, RGB or BGR bytes, or RGBA floats.
 * For compute declare a fixed local size. Dispatch at most 65,535 groups per
   dimension within device limits. Use `glGetBufferSubData` for the result.
-  The [renderer](../crates/d3d12-metal/src/metal/opengl/mod.rs) snapshots
+  The [renderer](../crates/opengl-metal/src/lib.rs) snapshots
   resources, submits Metal work, waits for commit feedback and copies back
   results before returning. This also satisfies the supported memory
   barriers. The synchronous path favors correctness and interoperability

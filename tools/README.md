@@ -23,7 +23,7 @@ Generated databases, Ghidra projects, and logs live in gitignored directories (`
 | `tools/lldb.sh` | Safe LLDB wrapper that **attaches by PID** after `port-loader` maps guest images (`AW2_WAIT_DEBUGGER`), installs `-b <va\|rva\|name>` breakpoints, and resumes. Includes a timeout watchdog and exit cleanup trap. |
 | `tools/debug/lldb_aw2.py` | LLDB helper commands: `aw2sym <addr>`, `aw2b <va\|rva\|name>`, `aw2bt`, `aw2report [all]`, `aw2info`, `aw2attach`, `aw2go`. |
 | `tools/rosetta_run.sh` | Cargo runner for legacy `x86_64-apple-darwin` Rosetta differential tests (`cargo hybrid-test`). |
-| `tools/jobprof*.py` | Offline analyzers for `x86-runtime` job/frame/GPU/pass profiler traces. |
+| `tools/jobprof.py`, `tools/jobprof_sys.py`, `tools/jobprof_frame.py`, `tools/jobprof_gpu.py`, `tools/jobprof_passes.py` | Offline analyzers for `x86-runtime` (`crates/x86-runtime/src/jobprof.rs`) `jobprof-<pid>.bin` traces: overall summary (`jobprof.py`), per-system inside view (`jobprof_sys.py`), Present-to-Present frame critical path (`jobprof_frame.py`), CPU+GPU occupancy/latency (`jobprof_gpu.py`), and render-pass wait analysis (`jobprof_passes.py`). |
 
 ### Register loop verification
 
@@ -78,7 +78,7 @@ with `AW2_EXE=/path/to/AlanWake2.exe`).
 | `tools/ghidra_analyze.sh` | Builds/updates the headless Ghidra project in `re/ghidra/AW2` (`brew install ghidra`). |
 | `tools/ghidra_decompile.sh` | Prints cached Ghidra pseudo-C for a VA/RVA/name (`--server-start` keeps Ghidra open for concurrent requests). |
 | `tools/debug/export_symbols.py` | Exports `db/functions.sqlite` → `out/symbols/AlanWake2.exe.syms` so crash reports and logs print full function names (`PORT_SYMBOLS` / `AW2_SYMBOLS`). |
-| `tools/audio_harness.sh`, `tools/audio_oracle.sh`, `tools/audio_dc_*.py` | Wwise realtime/offline capture & A/B oracle drivers (see [docs/AUDIO.md](../docs/AUDIO.md)). |
+| `tools/audio_harness.sh`, `tools/audio_oracle.sh`, `tools/audio_dc_bank.py`, `tools/audio_dc_analyze.py` | Wwise realtime/offline capture & A/B oracle drivers (`audio_dc_bank.py` rewrites HIRC Sound entries in a Wwise 2022 `.bnk` to constant DC PCM `.wem` payloads; `audio_dc_analyze.py` inspects onset/plateau/ramp on the resulting float WAV capture; see [docs/AUDIO.md](../docs/AUDIO.md)). |
 | `tools/decomp_scale/` | Python lifter scripts for `games/alan-wake-2/crates/aw2-game` shards. |
 
 ### Daily `fndb` & Ghidra commands

@@ -3,6 +3,10 @@
 //! - `db/win32_apis.tsv`
 //! - `db/shader_formats.tsv`
 //! - `db/game_profiles.tsv`
+//! - `db/stub_inventory.tsv`
+//! - `db/isa_coverage.tsv` (`aarch64` macOS only)
+//!
+//! Also validates `db/compatibility.tsv` and checks `docs/STATUS.md`'s published catalog counts.
 //!
 //! By default (`fix = false`), [`check_or_fix_db_tsvs`] is strictly read-only: it compares each
 //! committed `db/*.tsv` against the freshly generated canonical output and reports a concise diff
