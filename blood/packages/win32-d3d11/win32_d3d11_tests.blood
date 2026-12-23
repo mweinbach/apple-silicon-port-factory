@@ -1,0 +1,1084 @@
+/// Contract and live GPU integration tests for `win32_d3d11` (`d3d11.dll`).
+namespace win32_d3d11
+
+priv const FMT_R32G32B32A32_FLOAT: u32 = 2
+priv const FMT_R8G8B8A8_UNORM: u32 = 28
+priv const FMT_D32_FLOAT: u32 = 40
+priv const FMT_R32_UINT: u32 = 42
+
+// ---------------------------------------------------------------------------
+// Guest scratch, Win64 call, and SM 5.0 DXBC test helpers
+// ---------------------------------------------------------------------------
+
+priv fn alloc_scratch(pages: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = std.num.max(port_guest_mem.page_size(), 4096u64)
+    let len = ps * pages
+    let base = port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)?
+    port_guest_mem.GuestMemSys.zero(base, len)
+    (base, len)
+}
+
+priv fn free_scratch(base: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    match (try port_guest_mem.vm_free(base, len)) {
+        .Ok(_) => {}
+        .Err(e) => { let _ = e }
+    }
+}
+
+priv fn read_vtbl_slot(obj_va: u64, slot: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj_va)
+    port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+}
+
+priv fn write_stack_args(rsp: u64, vals: [u64]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..vals.len() {
+        port_guest_mem.GuestMemSys.wr_u64(rsp + WIN64_STACK_ARG_OFFSET + i * 8u64, vals[i])
+    }
+}
+
+priv fn write_cstr(dst_va: u64, bytes: [u8]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..bytes.len() {
+        port_guest_mem.GuestMemSys.wr_u8(dst_va + i, bytes[i])
+    }
+    port_guest_mem.GuestMemSys.wr_u8(dst_va + bytes.len(), 0u8)
+}
+
+priv fn call_export(
+    mut st: D3d11State,
+    idx: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let args = Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    dispatch_va(mut st, export_va(idx), args) ?? 0xDEAD_BEEFu64
+}
+
+priv fn call_com(
+    mut st: D3d11State,
+    obj_va: u64,
+    slot: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let thunk = read_vtbl_slot(obj_va, slot)
+    let args = Win64Args.from_host_call(obj_va, rdx, r8, r9, rsp)
+    dispatch_va(mut st, thunk, args) ?? 0xDEAD_BEEFu64
+}
+
+priv fn call_dxgi(
+    mut st: D3d11State,
+    obj_va: u64,
+    slot: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let thunk = read_vtbl_slot(obj_va, slot)
+    let args = Win64Args.from_host_call(obj_va, rdx, r8, r9, rsp)
+    dispatch_dxgi_va(mut st, thunk, args) ?? 0xDEAD_BEEFu64
+}
+
+priv fn create_default_dev_ctx(
+    mut st: D3d11State,
+    flags: u32,
+    scratch: u64,
+    rsp: u64,
+) -> (u64, u64, u32) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let out_dev = scratch
+    let out_fl = scratch + 8u64
+    let out_ctx = scratch + 16u64
+    write_stack_args(rsp, [0u64, 0u64, D3D11_SDK_VERSION.to_u64(), out_dev, out_fl, out_ctx])
+    let hr = call_export(mut st, 0u64, 0u64, D3D_DRIVER_TYPE_HARDWARE.to_u64(), 0u64, flags.to_u64(), rsp)
+    assert hr == S_OK.to_u64()
+    (
+        port_guest_mem.GuestMemSys.rd_u64(out_dev),
+        port_guest_mem.GuestMemSys.rd_u64(out_ctx),
+        port_guest_mem.GuestMemSys.rd_u32(out_fl),
+    )
+}
+
+priv struct TestDxbcSigRow {
+    name: str
+    idx: u32
+    sys: u32
+    ty: u32
+    reg: u32
+    mask: u8
+    rw: u8
+}
+
+priv fn build_test_dxbc(
+    profile: u32,
+    inputs: [TestDxbcSigRow],
+    outputs: [TestDxbcSigRow],
+    body: [u32],
+) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let code = std.bytes.Bytes.with_capacity((body.len() + 2u64) * 4u64)
+    code.push_u32_le(profile)
+    code.push_u32_le(body.len().to_u32() + 2u32)
+    for i in 0u64..body.len() { code.push_u32_le(body[i]) }
+
+    let isgn = build_test_sig(inputs)
+    let osgn = build_test_sig(outputs)
+    let b = dxbc_core.ContainerBuilder.new()
+    b.push(dxbc_core.FOURCC_ISGN, isgn)?
+    b.push(dxbc_core.FOURCC_OSGN, osgn)?
+    b.push(dxbc_core.FOURCC_SHEX, std.bytes.Bytes.into_vec(move code))?
+    b.finish()?
+}
+
+priv fn build_test_sig(rows: [TestDxbcSigRow]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(rows.len().to_u32())
+    out.push_u32_le(8u32)
+    let names = std.bytes.Bytes.new()
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        let off = 8u64 + 24u64 * rows.len() + names.len()
+        out.push_u32_le(off.to_u32())
+        out.push_u32_le(r.idx)
+        out.push_u32_le(r.sys)
+        out.push_u32_le(r.ty)
+        out.push_u32_le(r.reg)
+        out.push_u32_le(r.mask.to_u32() | (r.rw.to_u32() << 8))
+        names.push_str(r.name)
+        names.push_byte(0u8)
+    }
+    out.push_bytes(names.view_of())
+    while (out.len() % 4u64) != 0u64 { out.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn sm5_vs_passthru() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let pos = TestDxbcSigRow { name: "POSITION", idx: 0u32, sys: 0u32, ty: 3u32, reg: 0u32, mask: 15u8, rw: 15u8 }
+    let clip = TestDxbcSigRow { name: "SV_Position", idx: 0u32, sys: 1u32, ty: 3u32, reg: 0u32, mask: 15u8, rw: 0u8 }
+    build_test_dxbc(
+        0x10050u32,
+        [pos],
+        [clip],
+        [
+            0x0300005fu32, 0x1010f2u32, 0u32,
+            0x04000067u32, 0x1020f2u32, 0u32, 1u32,
+            0x05000036u32, 0x1020f2u32, 0u32, 0x101e46u32, 0u32,
+            0x0100003eu32,
+        ],
+    )?
+}
+
+priv fn sm5_ps_cb0() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let color = TestDxbcSigRow { name: "SV_Target", idx: 0u32, sys: 0u32, ty: 3u32, reg: 0u32, mask: 15u8, rw: 0u8 }
+    build_test_dxbc(
+        0x50u32,
+        [],
+        [color],
+        [
+            0x0100086au32, 0x04000059u32, 0x208e46u32, 0u32, 1u32,
+            0x03000065u32, 0x1020f2u32, 0u32,
+            0x06000036u32, 0x1020f2u32, 0u32, 0x208e46u32, 0u32, 0u32,
+            0x0100003eu32,
+        ],
+    )?
+}
+
+priv fn sm5_cs_fill_uav() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    build_test_dxbc(
+        0x50050u32,
+        [],
+        [],
+        [
+            0x0100086au32, 0x04000059u32, 0x208e46u32, 0u32, 1u32,
+            0x0400089cu32, 0x11e000u32, 0u32, 0x5555u32,
+            0x0200005fu32, 0x20012u32, 0x0400009bu32, 64u32, 1u32, 1u32,
+            0x070000a4u32, 0x11e0f2u32, 0u32, 0x20006u32, 0x208e46u32, 0u32, 0u32,
+            0x0100003eu32,
+        ],
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// 1. Pure ABI contracts: IIDs, struct sizes, Copy bounds, vtables, registry
+// ---------------------------------------------------------------------------
+
+test "d3d11 iids abi sizes copy bounds and vtable counts" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4431_3100_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert DISPATCH_END == DISPATCH_BASE + TOTAL_METHOD_COUNT * DISPATCH_STRIDE
+
+    // Canonical Microsoft SDK d3d11.h / d3d11_1.h / dxgi.h IIDs.
+    assert iid_id3d11_device().to_string() == "db6f6ddb-ac77-4e88-8253-819df9bbf140"
+    assert iid_id3d11_device1().to_string() == "a04bfb29-08ef-43d6-a49c-a9bdbdcbe686"
+    assert iid_id3d11_device_child().to_string() == "1841e5c8-16b0-489b-bcc8-44cfb0d5deae"
+    assert iid_id3d11_device_context().to_string() == "c0bfa96c-e089-44fb-8eaf-26f8796190da"
+    assert iid_id3d11_resource().to_string() == "dc8e63f3-d12b-4952-b47b-5e45026a862d"
+    assert iid_id3d11_buffer().to_string() == "48570b85-d1ee-4fcd-a250-eb350722b037"
+    assert iid_id3d11_texture1d().to_string() == "f8fb5c27-c6b3-4f75-a4c8-439af2ef564c"
+    assert iid_id3d11_texture2d().to_string() == "6f15aaf2-d208-4e89-9ab4-489535d34f9c"
+    assert iid_id3d11_texture3d().to_string() == "037e866e-f56d-4357-a8af-9dabbe6e250e"
+    assert iid_id3d11_view().to_string() == "839d1216-bb2e-412b-b7f4-a9dbebe08ed1"
+    assert iid_id3d11_srv().to_string() == "b0e06fe0-8192-4e1a-b1ca-36d7414710b2"
+    assert iid_id3d11_uav().to_string() == "28acf509-7f5c-48f6-8611-f316010a6380"
+    assert iid_id3d11_rtv().to_string() == "dfdba067-0b8d-4865-875b-d7b4516cc164"
+    assert iid_id3d11_dsv().to_string() == "9fdac92a-1876-48c3-afad-25b94f84a9b6"
+    assert iid_id3d11_vertex_shader().to_string() == "3b301d64-d678-4289-8897-22f8928b72f3"
+    assert iid_id3d11_pixel_shader().to_string() == "ea82e40d-51dc-4f33-93d4-db7c9125ae8c"
+    assert iid_id3d11_compute_shader().to_string() == "4f5b196e-c2bd-495e-bd01-1fded38e4969"
+    assert iid_id3d11_input_layout().to_string() == "e4819ddc-4cf0-4025-bd26-5de82a3e07b7"
+    assert iid_id3d11_blend_state().to_string() == "75b68faa-347d-4159-8f45-a0640f01cd9a"
+    assert iid_id3d11_rasterizer_state().to_string() == "9bb4ab81-ab1a-4d8f-b506-fc04200b6ee7"
+    assert iid_id3d11_depth_stencil_state().to_string() == "03823efb-8d8f-4e1c-9aa2-f64bb2cbfdf1"
+    assert iid_id3d11_sampler_state().to_string() == "da6fea51-564c-4487-9810-f0d0f9b4e3a5"
+
+    // Exact Win64 guest struct sizes.
+    assert D3D11_BUFFER_DESC_SIZE == 24u64
+    assert D3D11_TEXTURE1D_DESC_SIZE == 32u64
+    assert D3D11_TEXTURE2D_DESC_SIZE == 44u64
+    assert D3D11_TEXTURE3D_DESC_SIZE == 36u64
+    assert D3D11_SUBRESOURCE_DATA_SIZE == 16u64
+    assert D3D11_MAPPED_SUBRESOURCE_SIZE == 16u64
+    assert D3D11_INPUT_ELEMENT_DESC_SIZE == 32u64
+    assert D3D11_BOX_SIZE == 24u64
+    assert D3D11_VIEWPORT_SIZE == 24u64
+    assert D3D11_RECT_SIZE == 16u64
+    assert D3D11_SRV_DESC_SIZE == 24u64
+    assert D3D11_UAV_DESC_SIZE == 20u64
+    assert D3D11_RTV_DESC_SIZE == 20u64
+    assert D3D11_DSV_DESC_SIZE == 24u64
+    assert D3D11_BLEND_DESC_SIZE == 264u64
+    assert D3D11_RASTERIZER_DESC_SIZE == 40u64
+    assert D3D11_DEPTH_STENCIL_DESC_SIZE == 52u64
+    assert D3D11_SAMPLER_DESC_SIZE == 52u64
+
+    // Every `@derive(Copy)` type stays <= 64 bytes.
+    assert std.mem.size_of<ComHandle>() == 8u64
+    assert std.mem.size_of<Win64Args>() <= 64u64
+    assert std.mem.size_of<BufferDesc>() <= 64u64
+    assert std.mem.size_of<Texture1dDesc>() <= 64u64
+    assert std.mem.size_of<Texture2dDesc>() <= 64u64
+    assert std.mem.size_of<Texture3dDesc>() <= 64u64
+    assert std.mem.size_of<SubresourceData>() <= 64u64
+    assert std.mem.size_of<MappedSubresource>() <= 64u64
+    assert std.mem.size_of<InputElementDescRaw>() <= 64u64
+    assert std.mem.size_of<SrvDesc11>() <= 64u64
+    assert std.mem.size_of<UavDesc11>() <= 64u64
+    assert std.mem.size_of<RtvDesc11>() <= 64u64
+    assert std.mem.size_of<DsvDesc11>() <= 64u64
+    assert std.mem.size_of<RtBlendDesc11>() <= 64u64
+    assert std.mem.size_of<RasterizerDesc11>() <= 64u64
+    assert std.mem.size_of<StageCounts>() <= 64u64
+    assert std.mem.size_of<CachedGfxPso>() <= 64u64
+    assert std.mem.size_of<CachedCsPso>() <= 64u64
+    assert std.mem.size_of<RetiredResource>() <= 64u64
+    assert std.mem.size_of<ResourceKindData>() <= 64u64
+    assert std.mem.size_of<BlendDesc11>() > 64u64
+
+    // Exact Win64 COM vtable slot counts.
+    assert IUNKNOWN_VTABLE_LEN == 3u64
+    assert DEVICE_CHILD_VTABLE_LEN == 7u64
+    assert DEVICE_VTABLE_LEN == 43u64
+    assert CONTEXT_VTABLE_LEN == 115u64
+    assert RESOURCE_BASE_VTABLE_LEN == 10u64
+    assert RESOURCE_VTABLE_LEN == 11u64
+    assert VIEW_BASE_VTABLE_LEN == 8u64
+    assert VIEW_VTABLE_LEN == 9u64
+    assert SHADER_VTABLE_LEN == 7u64
+    assert INPUT_LAYOUT_VTABLE_LEN == 7u64
+    assert STATE_VTABLE_LEN == 8u64
+    assert DXGI_DEVICE_VTABLE_LEN == 12u64
+
+    assert DEV_CREATE_BUFFER == 3u64
+    assert DEV_CREATE_VERTEX_SHADER == 12u64
+    assert DEV_CREATE_GEOMETRY_SHADER == 13u64
+    assert DEV_CREATE_DEFERRED_CONTEXT == 27u64
+    assert DEV_CHECK_FEATURE_SUPPORT == 33u64
+    assert DEV_GET_FEATURE_LEVEL == 37u64
+    assert DEV_GET_IMMEDIATE_CONTEXT == 40u64
+    assert DEV_GET_EXCEPTION_MODE == 42u64
+
+    assert CTX_VS_SET_CONSTANT_BUFFERS == 7u64
+    assert CTX_DRAW_INDEXED == 12u64
+    assert CTX_DRAW == 13u64
+    assert CTX_MAP == 14u64
+    assert CTX_UNMAP == 15u64
+    assert CTX_OM_SET_RENDER_TARGETS == 33u64
+    assert CTX_DISPATCH == 41u64
+    assert CTX_COPY_SUBRESOURCE_REGION == 46u64
+    assert CTX_COPY_RESOURCE == 47u64
+    assert CTX_UPDATE_SUBRESOURCE == 48u64
+    assert CTX_CLEAR_RTV == 50u64
+    assert CTX_CLEAR_UAV_UINT == 51u64
+    assert CTX_CLEAR_UAV_FLOAT == 52u64
+    assert CTX_CLEAR_DSV == 53u64
+    assert CTX_CLEAR_STATE == 110u64
+    assert CTX_FLUSH == 111u64
+    assert CTX_GET_TYPE == 112u64
+    assert CTX_FINISH_COMMAND_LIST == 114u64
+
+    // Dispatch VA bounds, alignment, and DllRegistry registration.
+    assert !is_d3d11_va(0u64)
+    assert !is_d3d11_va(DISPATCH_BASE - DISPATCH_STRIDE)
+    assert is_d3d11_va(DISPATCH_BASE)
+    assert !is_d3d11_va(DISPATCH_BASE + 1u64)
+    assert is_d3d11_va(DISPATCH_END - DISPATCH_STRIDE)
+    assert !is_d3d11_va(DISPATCH_END)
+    assert !win32_dxgi.is_dxgi_va(DISPATCH_BASE)
+
+    let reg = win32_abi_core.DllRegistry.new()
+    register_exports(mut reg)
+    assert reg.resolve_name("D3D11.DLL", "D3D11CreateDevice")? == .FnPtr(export_va(0u64))
+    assert reg.resolve_name("d3d11.dll", "D3D11CreateDeviceAndSwapChain")? == .FnPtr(export_va(1u64))
+
+    let bad_reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut bad_reg, 0u64, 16u64)).is_err()
+    assert (try register_exports_at(mut bad_reg, 0x1000u64, 0u64)).is_err()
+    assert (try register_exports_at(mut bad_reg, std.u64.MAX, 16u64)).is_err()
+}
+
+test "unaligned guest struct read write roundtrips" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (mem, mem_len) = alloc_scratch(1u64)?
+        defer free_scratch(mem, mem_len)
+        // Intentionally 1-byte-aligned odd address (`+ 3`).
+        let p = mem + 3u64
+        let bd = BufferDesc {
+            byte_width: 256u32, usage: D3D11_USAGE_DEFAULT, bind_flags: D3D11_BIND_VERTEX_BUFFER,
+            cpu_access_flags: 0u32, misc_flags: 0u32, structure_byte_stride: 16u32,
+        }
+        assert bd.write_guest(p)
+        assert BufferDesc.read_guest(p) == .Some(bd)
+
+        let t2 = Texture2dDesc {
+            width: 128u32, height: 64u32, mip_levels: 3u32, array_size: 2u32,
+            format: FMT_R8G8B8A8_UNORM, sample_count: 1u32, sample_quality: 0u32,
+            usage: D3D11_USAGE_DEFAULT, bind_flags: D3D11_BIND_SHADER_RESOURCE,
+            cpu_access_flags: 0u32, misc_flags: 0u32,
+        }
+        assert t2.write_guest(p + 64u64)
+        assert Texture2dDesc.read_guest(p + 64u64) == .Some(t2)
+
+        let sr = SubresourceData { sys_mem: 0x1234_5678_9ABC_DEF0u64, sys_mem_pitch: 512u32, sys_mem_slice_pitch: 4096u32 }
+        assert sr.write_guest(p + 128u64)
+        assert SubresourceData.read_guest(p + 128u64) == .Some(sr)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Live GPU: Device queries, Buffer init/copy/flush/map, DYNAMIC, private data
+// ---------------------------------------------------------------------------
+
+test "live gpu device queries and buffer roundtrip" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let st = D3d11State.new()?
+        defer st.destroy()
+        assert st.vtbl_sealed
+
+        let (mem, mem_len) = alloc_scratch(2u64)?
+        defer free_scratch(mem, mem_len)
+        let rsp = mem + 0x1000u64
+
+        let (dev, ctx, fl) = create_default_dev_ctx(mut st, D3D11_CREATE_DEVICE_BGRA_SUPPORT, mem, rsp)
+        assert dev != 0u64 && ctx != 0u64
+        assert fl == D3D_FEATURE_LEVEL_11_1
+        assert call_com(mut st, dev, DEV_GET_FEATURE_LEVEL, 0u64, 0u64, 0u64, rsp) == D3D_FEATURE_LEVEL_11_1.to_u64()
+        assert call_com(mut st, dev, DEV_GET_CREATION_FLAGS, 0u64, 0u64, 0u64, rsp) == D3D11_CREATE_DEVICE_BGRA_SUPPORT.to_u64()
+        assert call_com(mut st, dev, DEV_GET_DEVICE_REMOVED_REASON, 0u64, 0u64, 0u64, rsp) == S_OK.to_u64()
+        assert call_com(mut st, dev, DEV_SET_EXCEPTION_MODE, 0x3u64, 0u64, 0u64, rsp) == S_OK.to_u64()
+        assert call_com(mut st, dev, DEV_GET_EXCEPTION_MODE, 0u64, 0u64, 0u64, rsp) == 0x3u64
+        assert call_com(mut st, ctx, CTX_GET_TYPE, 0u64, 0u64, 0u64, rsp) == D3D11_DEVICE_CONTEXT_IMMEDIATE.to_u64()
+
+        // GetImmediateContext returns the same immediate context with incremented refcount.
+        let ctx2_out = mem + 0x40u64
+        let _ = call_com(mut st, dev, DEV_GET_IMMEDIATE_CONTEXT, ctx2_out, 0u64, 0u64, rsp)
+        assert port_guest_mem.GuestMemSys.rd_u64(ctx2_out) == ctx
+        assert st.ref_count(ctx) == 2u64
+        assert call_com(mut st, ctx, 2u64, 0u64, 0u64, 0u64, rsp) == 1u64
+
+        // CheckFeatureSupport, CheckFormatSupport, CheckMultisampleQualityLevels.
+        let feat_va = mem + 0x80u64
+        assert call_com(mut st, dev, DEV_CHECK_FEATURE_SUPPORT, D3D11_FEATURE_THREADING.to_u64(), feat_va, 8u64, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u32(feat_va + 4u64) == 0u32
+        assert call_com(mut st, dev, DEV_CHECK_FEATURE_SUPPORT, D3D11_FEATURE_THREADING.to_u64(), feat_va, 4u64, rsp) == E_INVALIDARG.to_u64()
+        assert call_com(mut st, dev, DEV_CHECK_FEATURE_SUPPORT, D3D11_FEATURE_DOUBLES.to_u64(), feat_va, 4u64, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u32(feat_va) == 0u32
+        assert call_com(mut st, dev, DEV_CHECK_FEATURE_SUPPORT, D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS.to_u64(), feat_va, 4u64, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u32(feat_va) == 1u32
+        assert call_com(mut st, dev, DEV_CHECK_FEATURE_SUPPORT, D3D11_FEATURE_ARCHITECTURE_INFO.to_u64(), feat_va, 4u64, rsp) == S_OK.to_u64()
+        assert call_com(mut st, dev, DEV_CHECK_FEATURE_SUPPORT, D3D11_FEATURE_D3D11_OPTIONS2.to_u64(), feat_va, 32u64, rsp) == S_OK.to_u64()
+        port_guest_mem.GuestMemSys.wr_u32(feat_va, FMT_R8G8B8A8_UNORM)
+        assert call_com(mut st, dev, DEV_CHECK_FEATURE_SUPPORT, D3D11_FEATURE_FORMAT_SUPPORT.to_u64(), feat_va, 8u64, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u32(feat_va + 4u64) != 0u32
+        assert call_com(mut st, dev, DEV_CHECK_FORMAT_SUPPORT, FMT_R8G8B8A8_UNORM.to_u64(), feat_va, 0u64, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u32(feat_va) != 0u32
+        assert call_com(mut st, dev, DEV_CHECK_MULTISAMPLE_QUALITY_LEVELS, FMT_R8G8B8A8_UNORM.to_u64(), 1u64, feat_va, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u32(feat_va) >= 1u32
+
+        // Create DEFAULT buffer (64 B) with pInitialData and STAGING buffer (CPU_ACCESS_READ).
+        let init_bytes = mem + 0x100u64
+        for i in 0u64..64u64 {
+            port_guest_mem.GuestMemSys.wr_u8(init_bytes + i, ((i * 7u64 + 13u64) & 0xFFu64).to_u8())
+        }
+        let desc_va = mem + 0x200u64
+        let init_va = mem + 0x240u64
+        let out_va = mem + 0x280u64
+        let def_desc = BufferDesc {
+            byte_width: 64u32, usage: D3D11_USAGE_DEFAULT, bind_flags: D3D11_BIND_VERTEX_BUFFER,
+            cpu_access_flags: 0u32, misc_flags: 0u32, structure_byte_stride: 0u32,
+        }
+        assert def_desc.write_guest(desc_va)
+        assert (SubresourceData { sys_mem: init_bytes, sys_mem_pitch: 0u32, sys_mem_slice_pitch: 0u32 }).write_guest(init_va)
+        assert call_com(mut st, dev, DEV_CREATE_BUFFER, desc_va, init_va, out_va, rsp) == S_OK.to_u64()
+        let def_buf = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert def_buf != 0u64
+
+        // ID3D11Buffer::GetDesc & ID3D11Resource::GetType.
+        let rd_desc_va = mem + 0x2C0u64
+        let _ = call_com(mut st, def_buf, 10u64, rd_desc_va, 0u64, 0u64, rsp)
+        assert BufferDesc.read_guest(rd_desc_va) == .Some(def_desc)
+        let _ = call_com(mut st, def_buf, 7u64, feat_va, 0u64, 0u64, rsp)
+        assert port_guest_mem.GuestMemSys.rd_u32(feat_va) == D3D11_RESOURCE_DIMENSION_BUFFER
+
+        // ID3D11DeviceChild::GetDevice & SetPrivateData/GetPrivateData.
+        let _ = call_com(mut st, def_buf, 3u64, out_va, 0u64, 0u64, rsp)
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == dev
+        let _ = call_com(mut st, dev, 2u64, 0u64, 0u64, 0u64, rsp)
+        let guid_va = mem + 0x300u64
+        let _ = iid_id3d11_buffer().write_guest(guid_va)
+        assert call_com(mut st, def_buf, 5u64, guid_va, 4u64, init_bytes, rsp) == S_OK.to_u64()
+        let sz_va = mem + 0x320u64
+        let pd_out = mem + 0x330u64
+        port_guest_mem.GuestMemSys.wr_u32(sz_va, 4u32)
+        assert call_com(mut st, def_buf, 4u64, guid_va, sz_va, pd_out, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u8(pd_out) == 13u8
+        assert port_guest_mem.GuestMemSys.rd_u8(pd_out + 1u64) == 20u8
+
+        let stg_desc = BufferDesc {
+            byte_width: 64u32, usage: D3D11_USAGE_STAGING, bind_flags: 0u32,
+            cpu_access_flags: D3D11_CPU_ACCESS_READ, misc_flags: 0u32, structure_byte_stride: 0u32,
+        }
+        assert stg_desc.write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_BUFFER, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let stg_buf = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert stg_buf != 0u64
+
+        // CopyResource(stg, def) -> Flush -> Map(READ) -> exact bytes.
+        let _ = call_com(mut st, ctx, CTX_COPY_RESOURCE, stg_buf, def_buf, 0u64, rsp)
+        let _ = call_com(mut st, ctx, CTX_FLUSH, 0u64, 0u64, 0u64, rsp)
+        let mapped_va = mem + 0x380u64
+        write_stack_args(rsp, [0u64, mapped_va])
+        assert call_com(mut st, ctx, CTX_MAP, stg_buf, 0u64, D3D11_MAP_READ.to_u64(), rsp) == S_OK.to_u64()
+        let .Some(m) = MappedSubresource.read_guest(mapped_va) else { assert false; return }
+        assert m.data != 0u64 && m.row_pitch == 64u32
+        for i in 0u64..64u64 {
+            assert port_guest_mem.GuestMemSys.rd_u8(m.data + i) == ((i * 7u64 + 13u64) & 0xFFu64).to_u8()
+        }
+        let _ = call_com(mut st, ctx, CTX_UNMAP, stg_buf, 0u64, 0u64, rsp)
+
+        // DYNAMIC buffer Map(WRITE_DISCARD) -> Unmap -> CopyResource -> Map(READ).
+        let dyn_desc = BufferDesc {
+            byte_width: 64u32, usage: D3D11_USAGE_DYNAMIC, bind_flags: D3D11_BIND_CONSTANT_BUFFER,
+            cpu_access_flags: D3D11_CPU_ACCESS_WRITE, misc_flags: 0u32, structure_byte_stride: 0u32,
+        }
+        assert dyn_desc.write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_BUFFER, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let dyn_buf = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        write_stack_args(rsp, [0u64, mapped_va])
+        assert call_com(mut st, ctx, CTX_MAP, dyn_buf, 0u64, D3D11_MAP_WRITE_DISCARD.to_u64(), rsp) == S_OK.to_u64()
+        let .Some(dm) = MappedSubresource.read_guest(mapped_va) else { assert false; return }
+        port_guest_mem.GuestMemSys.wr_u32(dm.data, 0xCAFE_BABEu32)
+        let _ = call_com(mut st, ctx, CTX_UNMAP, dyn_buf, 0u64, 0u64, rsp)
+        let _ = call_com(mut st, ctx, CTX_COPY_RESOURCE, stg_buf, dyn_buf, 0u64, rsp)
+        let _ = call_com(mut st, ctx, CTX_FLUSH, 0u64, 0u64, 0u64, rsp)
+        write_stack_args(rsp, [0u64, mapped_va])
+        assert call_com(mut st, ctx, CTX_MAP, stg_buf, 0u64, D3D11_MAP_READ.to_u64(), rsp) == S_OK.to_u64()
+        let .Some(m2) = MappedSubresource.read_guest(mapped_va) else { assert false; return }
+        assert port_guest_mem.GuestMemSys.rd_u32(m2.data) == 0xCAFE_BABEu32
+        let _ = call_com(mut st, ctx, CTX_UNMAP, stg_buf, 0u64, 0u64, rsp)
+
+        let _ = call_com(mut st, dyn_buf, 2u64, 0u64, 0u64, 0u64, rsp)
+        let _ = call_com(mut st, stg_buf, 2u64, 0u64, 0u64, 0u64, rsp)
+        let _ = call_com(mut st, def_buf, 2u64, 0u64, 0u64, 0u64, rsp)
+        let _ = call_com(mut st, ctx, 2u64, 0u64, 0u64, 0u64, rsp)
+        let _ = call_com(mut st, dev, 2u64, 0u64, 0u64, 0u64, rsp)
+        assert st.live_objects == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Live GPU: Texture2D RTV clear (0.25, 0.5, 1.0, 1.0) -> (64, 128, 255, 255)
+// ---------------------------------------------------------------------------
+
+test "live gpu texture2d rtv clear views and states" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let st = D3d11State.new()?
+        defer st.destroy()
+
+        let (mem, mem_len) = alloc_scratch(2u64)?
+        defer free_scratch(mem, mem_len)
+        let rsp = mem + 0x1000u64
+        let (dev, ctx, _) = create_default_dev_ctx(mut st, 0u32, mem, rsp)
+
+        let desc_va = mem + 0x100u64
+        let out_va = mem + 0x200u64
+        let rt_desc = Texture2dDesc {
+            width: 4u32, height: 4u32, mip_levels: 1u32, array_size: 1u32,
+            format: FMT_R8G8B8A8_UNORM, sample_count: 1u32, sample_quality: 0u32,
+            usage: D3D11_USAGE_DEFAULT,
+            bind_flags: D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+            cpu_access_flags: 0u32, misc_flags: 0u32,
+        }
+        assert rt_desc.write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_TEXTURE2D, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let rt_tex = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        assert call_com(mut st, dev, DEV_CREATE_RTV, rt_tex, 0u64, out_va, rsp) == S_OK.to_u64()
+        let rtv = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert call_com(mut st, dev, DEV_CREATE_SRV, rt_tex, 0u64, out_va, rsp) == S_OK.to_u64()
+        let srv = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        // ID3D11View::GetResource roundtrip + refcount.
+        let _ = call_com(mut st, rtv, 7u64, out_va, 0u64, 0u64, rsp)
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == rt_tex
+        let _ = call_com(mut st, rt_tex, 2u64, 0u64, 0u64, 0u64, rsp)
+
+        let color_va = mem + 0x240u64
+        port_guest_mem.GuestMemSys.wr_f32(color_va, 0.25f32)
+        port_guest_mem.GuestMemSys.wr_f32(color_va + 4u64, 0.5f32)
+        port_guest_mem.GuestMemSys.wr_f32(color_va + 8u64, 1.0f32)
+        port_guest_mem.GuestMemSys.wr_f32(color_va + 12u64, 1.0f32)
+        let _ = call_com(mut st, ctx, CTX_CLEAR_RTV, rtv, color_va, 0u64, rsp)
+
+        let stg_desc = Texture2dDesc {
+            width: 4u32, height: 4u32, mip_levels: 1u32, array_size: 1u32,
+            format: FMT_R8G8B8A8_UNORM, sample_count: 1u32, sample_quality: 0u32,
+            usage: D3D11_USAGE_STAGING, bind_flags: 0u32,
+            cpu_access_flags: D3D11_CPU_ACCESS_READ, misc_flags: 0u32,
+        }
+        assert stg_desc.write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_TEXTURE2D, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let stg_tex = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        let _ = call_com(mut st, ctx, CTX_COPY_RESOURCE, stg_tex, rt_tex, 0u64, rsp)
+        let _ = call_com(mut st, ctx, CTX_FLUSH, 0u64, 0u64, 0u64, rsp)
+
+        let mapped_va = mem + 0x280u64
+        write_stack_args(rsp, [0u64, mapped_va])
+        assert call_com(mut st, ctx, CTX_MAP, stg_tex, 0u64, D3D11_MAP_READ.to_u64(), rsp) == S_OK.to_u64()
+        let .Some(m) = MappedSubresource.read_guest(mapped_va) else { assert false; return }
+        assert m.data != 0u64 && m.row_pitch >= 16u32
+        let rp = m.row_pitch.to_u64()
+        for y in 0u64..4u64 {
+            for x in 0u64..4u64 {
+                let px = m.data + y * rp + x * 4u64
+                assert port_guest_mem.GuestMemSys.rd_u8(px) == 64u8
+                assert port_guest_mem.GuestMemSys.rd_u8(px + 1u64) == 128u8
+                assert port_guest_mem.GuestMemSys.rd_u8(px + 2u64) == 255u8
+                assert port_guest_mem.GuestMemSys.rd_u8(px + 3u64) == 255u8
+            }
+        }
+        let _ = call_com(mut st, ctx, CTX_UNMAP, stg_tex, 0u64, 0u64, rsp)
+
+        // Texture1D, Texture3D, and Texture2D with pInitialData.
+        let t1d = Texture1dDesc {
+            width: 8u32, mip_levels: 1u32, array_size: 1u32, format: FMT_R8G8B8A8_UNORM,
+            usage: D3D11_USAGE_DEFAULT, bind_flags: D3D11_BIND_SHADER_RESOURCE,
+            cpu_access_flags: 0u32, misc_flags: 0u32,
+        }
+        assert t1d.write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_TEXTURE1D, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let tex1d = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        let t3d = Texture3dDesc {
+            width: 4u32, height: 4u32, depth: 2u32, mip_levels: 1u32, format: FMT_R8G8B8A8_UNORM,
+            usage: D3D11_USAGE_DEFAULT, bind_flags: D3D11_BIND_SHADER_RESOURCE,
+            cpu_access_flags: 0u32, misc_flags: 0u32,
+        }
+        assert t3d.write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_TEXTURE3D, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let tex3d = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        // UAV buffer + ClearUnorderedAccessViewUint + state objects.
+        let uav_bd = BufferDesc {
+            byte_width: 64u32, usage: D3D11_USAGE_DEFAULT, bind_flags: D3D11_BIND_UNORDERED_ACCESS,
+            cpu_access_flags: 0u32, misc_flags: 0u32, structure_byte_stride: 0u32,
+        }
+        assert uav_bd.write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_BUFFER, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let uav_buf = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let uav_desc = UavDesc11 { format: FMT_R32_UINT, view_dimension: D3D11_UAV_DIMENSION_BUFFER, u: [0u32, 16u32, 0u32] }
+        assert uav_desc.write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_UAV, uav_buf, desc_va, out_va, rsp) == S_OK.to_u64()
+        let uav = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let clr_u = mem + 0x300u64
+        port_guest_mem.GuestMemSys.wr_u32(clr_u, 0x1234_5678u32)
+        let _ = call_com(mut st, ctx, CTX_CLEAR_UAV_UINT, uav, clr_u, 0u64, rsp)
+
+        let st_buf_desc = BufferDesc {
+            byte_width: 64u32, usage: D3D11_USAGE_STAGING, bind_flags: 0u32,
+            cpu_access_flags: D3D11_CPU_ACCESS_READ, misc_flags: 0u32, structure_byte_stride: 0u32,
+        }
+        assert st_buf_desc.write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_BUFFER, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let uav_stg = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let _ = call_com(mut st, ctx, CTX_COPY_RESOURCE, uav_stg, uav_buf, 0u64, rsp)
+        let _ = call_com(mut st, ctx, CTX_FLUSH, 0u64, 0u64, 0u64, rsp)
+        write_stack_args(rsp, [0u64, mapped_va])
+        assert call_com(mut st, ctx, CTX_MAP, uav_stg, 0u64, D3D11_MAP_READ.to_u64(), rsp) == S_OK.to_u64()
+        let .Some(um) = MappedSubresource.read_guest(mapped_va) else { assert false; return }
+        assert port_guest_mem.GuestMemSys.rd_u32(um.data) == 0x1234_5678u32
+        assert port_guest_mem.GuestMemSys.rd_u32(um.data + 60u64) == 0x1234_5678u32
+        let _ = call_com(mut st, ctx, CTX_UNMAP, uav_stg, 0u64, 0u64, rsp)
+
+        // Blend, DepthStencil, Rasterizer, Sampler states.
+        let bd11 = BlendDesc11.default()
+        assert bd11.write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_BLEND_STATE, desc_va, out_va, 0u64, rsp) == S_OK.to_u64()
+        let bs = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let dss_d = d3d12_pipeline.D3dDepthStencilDesc {}
+        assert write_guest_depth_stencil_desc(dss_d, desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_DEPTH_STENCIL_STATE, desc_va, out_va, 0u64, rsp) == S_OK.to_u64()
+        let dss = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let rd11 = RasterizerDesc11.default()
+        assert rd11.write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_RASTERIZER_STATE, desc_va, out_va, 0u64, rsp) == S_OK.to_u64()
+        let rs = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let smp_d = d3d12_resources.SamplerDesc {}
+        assert write_guest_sampler_desc(smp_d, desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_SAMPLER_STATE, desc_va, out_va, 0u64, rsp) == S_OK.to_u64()
+        let smp = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert bs != 0u64 && dss != 0u64 && rs != 0u64 && smp != 0u64 && tex1d != 0u64 && tex3d != 0u64 && srv != 0u64
+        assert st.last_error == S_OK
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Live GPU: UpdateSubresource, CopySubresourceRegion, DSV clear
+// ---------------------------------------------------------------------------
+
+test "live gpu update subresource copy region and dsv clear" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let st = D3d11State.new()?
+        defer st.destroy()
+
+        let (mem, mem_len) = alloc_scratch(2u64)?
+        defer free_scratch(mem, mem_len)
+        let rsp = mem + 0x1000u64
+        let (dev, ctx, _) = create_default_dev_ctx(mut st, 0u32, mem, rsp)
+
+        let desc_va = mem + 0x100u64
+        let out_va = mem + 0x200u64
+        let box_va = mem + 0x240u64
+        let mapped_va = mem + 0x280u64
+
+        // 4a. UpdateSubresource on DEFAULT buffer (partial box [8, 24)).
+        let def_bd = BufferDesc {
+            byte_width: 64u32, usage: D3D11_USAGE_DEFAULT, bind_flags: D3D11_BIND_VERTEX_BUFFER,
+            cpu_access_flags: 0u32, misc_flags: 0u32, structure_byte_stride: 0u32,
+        }
+        assert def_bd.write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_BUFFER, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let buf = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let src_data = mem + 0x300u64
+        for i in 0u64..16u64 { port_guest_mem.GuestMemSys.wr_u8(src_data + i, (0xA0u64 + i).to_u8()) }
+        let pbox = d3d12_resources.SubresourceBox { left: 8u32, top: 0u32, front: 0u32, right: 24u32, bottom: 1u32, back: 1u32 }
+        assert write_guest_box(pbox, box_va)
+        write_stack_args(rsp, [src_data, 16u64, 16u64])
+        let _ = call_com(mut st, ctx, CTX_UPDATE_SUBRESOURCE, buf, 0u64, box_va, rsp)
+
+        let stg_bd = BufferDesc {
+            byte_width: 64u32, usage: D3D11_USAGE_STAGING, bind_flags: 0u32,
+            cpu_access_flags: D3D11_CPU_ACCESS_READ, misc_flags: 0u32, structure_byte_stride: 0u32,
+        }
+        assert stg_bd.write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_BUFFER, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let stg_buf = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let _ = call_com(mut st, ctx, CTX_COPY_RESOURCE, stg_buf, buf, 0u64, rsp)
+        let _ = call_com(mut st, ctx, CTX_FLUSH, 0u64, 0u64, 0u64, rsp)
+        write_stack_args(rsp, [0u64, mapped_va])
+        assert call_com(mut st, ctx, CTX_MAP, stg_buf, 0u64, D3D11_MAP_READ.to_u64(), rsp) == S_OK.to_u64()
+        let .Some(bm) = MappedSubresource.read_guest(mapped_va) else { assert false; return }
+        for i in 0u64..16u64 {
+            assert port_guest_mem.GuestMemSys.rd_u8(bm.data + 8u64 + i) == (0xA0u64 + i).to_u8()
+        }
+        let _ = call_com(mut st, ctx, CTX_UNMAP, stg_buf, 0u64, 0u64, rsp)
+
+        // 4b. UpdateSubresource (2x2 into 4x4 tex at (1, 1)) + CopySubresourceRegion to dst & staging.
+        let t_desc = Texture2dDesc {
+            width: 4u32, height: 4u32, mip_levels: 1u32, array_size: 1u32,
+            format: FMT_R8G8B8A8_UNORM, sample_count: 1u32, sample_quality: 0u32,
+            usage: D3D11_USAGE_DEFAULT, bind_flags: D3D11_BIND_RENDER_TARGET,
+            cpu_access_flags: 0u32, misc_flags: 0u32,
+        }
+        assert t_desc.write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_TEXTURE2D, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let tex_a = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert call_com(mut st, dev, DEV_CREATE_TEXTURE2D, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let tex_b = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let st_desc = Texture2dDesc {
+            width: 4u32, height: 4u32, mip_levels: 1u32, array_size: 1u32,
+            format: FMT_R8G8B8A8_UNORM, sample_count: 1u32, sample_quality: 0u32,
+            usage: D3D11_USAGE_STAGING, bind_flags: 0u32,
+            cpu_access_flags: D3D11_CPU_ACCESS_READ, misc_flags: 0u32,
+        }
+        assert st_desc.write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_TEXTURE2D, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let stg_tex = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        // 2x2 RGBA8 patch with row pitch = 16 (padded beyond 8 bytes).
+        let patch = mem + 0x400u64
+        port_guest_mem.GuestMemSys.wr_u32(patch, 0x1122_3344u32)
+        port_guest_mem.GuestMemSys.wr_u32(patch + 4u64, 0x5566_7788u32)
+        port_guest_mem.GuestMemSys.wr_u32(patch + 16u64, 0x99AA_BBCCu32)
+        port_guest_mem.GuestMemSys.wr_u32(patch + 20u64, 0xDDEE_FF00u32)
+        let tbox = d3d12_resources.SubresourceBox { left: 1u32, top: 1u32, front: 0u32, right: 3u32, bottom: 3u32, back: 1u32 }
+        assert write_guest_box(tbox, box_va)
+        write_stack_args(rsp, [patch, 16u64, 32u64])
+        let _ = call_com(mut st, ctx, CTX_UPDATE_SUBRESOURCE, tex_a, 0u64, box_va, rsp)
+
+        // Copy tex_a[1..3, 1..3] -> tex_b at (2, 0), then CopyResource -> stg_tex.
+        write_stack_args(rsp, [0u64, 0u64, tex_a, 0u64, box_va])
+        let _ = call_com(mut st, ctx, CTX_COPY_SUBRESOURCE_REGION, tex_b, 0u64, 2u64, rsp)
+        let _ = call_com(mut st, ctx, CTX_COPY_RESOURCE, stg_tex, tex_b, 0u64, rsp)
+        let _ = call_com(mut st, ctx, CTX_FLUSH, 0u64, 0u64, 0u64, rsp)
+
+        write_stack_args(rsp, [0u64, mapped_va])
+        assert call_com(mut st, ctx, CTX_MAP, stg_tex, 0u64, D3D11_MAP_READ.to_u64(), rsp) == S_OK.to_u64()
+        let .Some(tm) = MappedSubresource.read_guest(mapped_va) else { assert false; return }
+        let rp = tm.row_pitch.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u32(tm.data + 0u64 * rp + 2u64 * 4u64) == 0x1122_3344u32
+        assert port_guest_mem.GuestMemSys.rd_u32(tm.data + 0u64 * rp + 3u64 * 4u64) == 0x5566_7788u32
+        assert port_guest_mem.GuestMemSys.rd_u32(tm.data + 1u64 * rp + 2u64 * 4u64) == 0x99AA_BBCCu32
+        assert port_guest_mem.GuestMemSys.rd_u32(tm.data + 1u64 * rp + 3u64 * 4u64) == 0xDDEE_FF00u32
+        let _ = call_com(mut st, ctx, CTX_UNMAP, stg_tex, 0u64, 0u64, rsp)
+
+        // 4c. CreateDepthStencilView + ClearDepthStencilView (depth = 0.25f32 in xmm3).
+        let ds_desc = Texture2dDesc {
+            width: 4u32, height: 4u32, mip_levels: 1u32, array_size: 1u32,
+            format: FMT_D32_FLOAT, sample_count: 1u32, sample_quality: 0u32,
+            usage: D3D11_USAGE_DEFAULT, bind_flags: D3D11_BIND_DEPTH_STENCIL,
+            cpu_access_flags: 0u32, misc_flags: 0u32,
+        }
+        assert ds_desc.write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_TEXTURE2D, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let ds_tex = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert call_com(mut st, dev, DEV_CREATE_DSV, ds_tex, 0u64, out_va, rsp) == S_OK.to_u64()
+        let dsv = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        write_stack_args(rsp, [0u64])
+        let dsv_args = Win64Args {
+            rcx: ctx, rdx: dsv, r8: D3D11_CLEAR_DEPTH.to_u64(), r9: 0u64, rsp,
+            xmm0: 0u32, xmm1: 0u32, xmm2: 0u32, xmm3: std.f32.to_bits(0.25f32),
+        }
+        assert dispatch_va(mut st, read_vtbl_slot(ctx, CTX_CLEAR_DSV), dsv_args) == .Some(0u64)
+
+        let ds_stg_desc = Texture2dDesc {
+            width: 4u32, height: 4u32, mip_levels: 1u32, array_size: 1u32,
+            format: FMT_D32_FLOAT, sample_count: 1u32, sample_quality: 0u32,
+            usage: D3D11_USAGE_STAGING, bind_flags: 0u32,
+            cpu_access_flags: D3D11_CPU_ACCESS_READ, misc_flags: 0u32,
+        }
+        assert ds_stg_desc.write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_TEXTURE2D, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let ds_stg = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let _ = call_com(mut st, ctx, CTX_COPY_RESOURCE, ds_stg, ds_tex, 0u64, rsp)
+        let _ = call_com(mut st, ctx, CTX_FLUSH, 0u64, 0u64, 0u64, rsp)
+        write_stack_args(rsp, [0u64, mapped_va])
+        assert call_com(mut st, ctx, CTX_MAP, ds_stg, 0u64, D3D11_MAP_READ.to_u64(), rsp) == S_OK.to_u64()
+        let .Some(dm) = MappedSubresource.read_guest(mapped_va) else { assert false; return }
+        assert port_guest_mem.GuestMemSys.rd_f32(dm.data) == 0.25f32
+        assert port_guest_mem.GuestMemSys.rd_f32(dm.data + 3u64 * dm.row_pitch.to_u64() + 12u64) == 0.25f32
+        let _ = call_com(mut st, ctx, CTX_UNMAP, ds_stg, 0u64, 0u64, rsp)
+        assert st.last_error == S_OK
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Live GPU: SM 5.0 DXBC shaders, InputLayout, Draw, Dispatch, ClearState
+// ---------------------------------------------------------------------------
+
+test "live gpu dxbc shaders compute dispatch and graphics draw" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let st = D3d11State.new()?
+        defer st.destroy()
+
+        let (mem, mem_len) = alloc_scratch(4u64)?
+        defer free_scratch(mem, mem_len)
+        let rsp = mem + 0x2000u64
+        let (dev, ctx, _) = create_default_dev_ctx(mut st, 0u32, mem, rsp)
+
+        let out_va = mem + 0x100u64
+        let bc_va = mem + 0x400u64
+        let vs_bc = sm5_vs_passthru()?
+        let ps_bc = sm5_ps_cb0()?
+        let cs_bc = sm5_cs_fill_uav()?
+
+        // Invalid bytecode -> E_INVALIDARG; wrong stage -> E_INVALIDARG.
+        port_guest_mem.GuestMemSys.wr_u32(bc_va, 0xDEAD_BEEFu32)
+        write_stack_args(rsp, [out_va])
+        assert call_com(mut st, dev, DEV_CREATE_VERTEX_SHADER, bc_va, 16u64, 0u64, rsp) == E_INVALIDARG.to_u64()
+        port_guest_mem.write_from(bc_va, ps_bc.view_of())?
+        write_stack_args(rsp, [out_va])
+        assert call_com(mut st, dev, DEV_CREATE_VERTEX_SHADER, bc_va, ps_bc.len(), 0u64, rsp) == E_INVALIDARG.to_u64()
+
+        // Create PS, VS, CS, and InputLayout.
+        write_stack_args(rsp, [out_va])
+        assert call_com(mut st, dev, DEV_CREATE_PIXEL_SHADER, bc_va, ps_bc.len(), 0u64, rsp) == S_OK.to_u64()
+        let ps = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        port_guest_mem.write_from(bc_va, vs_bc.view_of())?
+        write_stack_args(rsp, [out_va])
+        assert call_com(mut st, dev, DEV_CREATE_VERTEX_SHADER, bc_va, vs_bc.len(), 0u64, rsp) == S_OK.to_u64()
+        let vs = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        let sem_va = mem + 0x180u64
+        // "POSITION\0"
+        write_cstr(sem_va, [80u8, 79u8, 83u8, 73u8, 84u8, 73u8, 79u8, 78u8])
+        let ie_va = mem + 0x1A0u64
+        let ie = InputElementDescRaw {
+            semantic_name_va: sem_va, semantic_index: 0u32, format: FMT_R32G32B32A32_FLOAT,
+            input_slot: 0u32, aligned_byte_offset: 0u32, input_slot_class: 0u32, instance_data_step_rate: 0u32,
+        }
+        assert ie.write_guest(ie_va)
+        write_stack_args(rsp, [vs_bc.len(), out_va])
+        assert call_com(mut st, dev, DEV_CREATE_INPUT_LAYOUT, ie_va, 1u64, bc_va, rsp) == S_OK.to_u64()
+        let il = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        port_guest_mem.write_from(bc_va, cs_bc.view_of())?
+        write_stack_args(rsp, [out_va])
+        assert call_com(mut st, dev, DEV_CREATE_COMPUTE_SHADER, bc_va, cs_bc.len(), 0u64, rsp) == S_OK.to_u64()
+        let cs = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        // Constant buffer with color (0.5, 0.25, 0.75, 1.0).
+        let cb_init = mem + 0x200u64
+        port_guest_mem.GuestMemSys.wr_f32(cb_init, 0.5f32)
+        port_guest_mem.GuestMemSys.wr_f32(cb_init + 4u64, 0.25f32)
+        port_guest_mem.GuestMemSys.wr_f32(cb_init + 8u64, 0.75f32)
+        port_guest_mem.GuestMemSys.wr_f32(cb_init + 12u64, 1.0f32)
+        let desc_va = mem + 0x240u64
+        let init_va = mem + 0x280u64
+        assert (BufferDesc { byte_width: 16u32, usage: D3D11_USAGE_DEFAULT, bind_flags: D3D11_BIND_CONSTANT_BUFFER }).write_guest(desc_va)
+        assert (SubresourceData { sys_mem: cb_init }).write_guest(init_va)
+        assert call_com(mut st, dev, DEV_CREATE_BUFFER, desc_va, init_va, out_va, rsp) == S_OK.to_u64()
+        let cb = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        // 5a. Compute Dispatch(1, 1, 1) writing cb0[0] into typed UAV buffer u0[0..64].
+        assert (BufferDesc { byte_width: 1024u32, usage: D3D11_USAGE_DEFAULT, bind_flags: D3D11_BIND_UNORDERED_ACCESS }).write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_BUFFER, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let uav_buf = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert (UavDesc11 { format: FMT_R32G32B32A32_FLOAT, view_dimension: D3D11_UAV_DIMENSION_BUFFER, u: [0u32, 64u32, 0u32] }).write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_UAV, uav_buf, desc_va, out_va, rsp) == S_OK.to_u64()
+        let uav = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert (BufferDesc { byte_width: 1024u32, usage: D3D11_USAGE_STAGING, cpu_access_flags: D3D11_CPU_ACCESS_READ }).write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_BUFFER, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let cs_stg = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        let arr_va = mem + 0x2C0u64
+        let _ = call_com(mut st, ctx, CTX_CS_SET_SHADER, cs, 0u64, 0u64, rsp)
+        port_guest_mem.GuestMemSys.wr_u64(arr_va, cb)
+        let _ = call_com(mut st, ctx, CTX_CS_SET_CONSTANT_BUFFERS, 0u64, 1u64, arr_va, rsp)
+        port_guest_mem.GuestMemSys.wr_u64(arr_va, uav)
+        let _ = call_com(mut st, ctx, CTX_CS_SET_UAVS, 0u64, 1u64, arr_va, rsp)
+        let _ = call_com(mut st, ctx, CTX_DISPATCH, 1u64, 1u64, 1u64, rsp)
+        assert st.cs_pso_cache.len() == 1u64
+        // Second dispatch hits cached compute PSO.
+        let _ = call_com(mut st, ctx, CTX_DISPATCH, 1u64, 1u64, 1u64, rsp)
+        assert st.cs_pso_cache.len() == 1u64
+
+        let _ = call_com(mut st, ctx, CTX_COPY_RESOURCE, cs_stg, uav_buf, 0u64, rsp)
+        let _ = call_com(mut st, ctx, CTX_FLUSH, 0u64, 0u64, 0u64, rsp)
+        let mapped_va = mem + 0x300u64
+        write_stack_args(rsp, [0u64, mapped_va])
+        assert call_com(mut st, ctx, CTX_MAP, cs_stg, 0u64, D3D11_MAP_READ.to_u64(), rsp) == S_OK.to_u64()
+        let .Some(cm) = MappedSubresource.read_guest(mapped_va) else { assert false; return }
+        assert port_guest_mem.GuestMemSys.rd_f32(cm.data) == 0.5f32
+        assert port_guest_mem.GuestMemSys.rd_f32(cm.data + 4u64) == 0.25f32
+        assert port_guest_mem.GuestMemSys.rd_f32(cm.data + 8u64) == 0.75f32
+        assert port_guest_mem.GuestMemSys.rd_f32(cm.data + 12u64) == 1.0f32
+        assert port_guest_mem.GuestMemSys.rd_f32(cm.data + 63u64 * 16u64) == 0.5f32
+        let _ = call_com(mut st, ctx, CTX_UNMAP, cs_stg, 0u64, 0u64, rsp)
+
+        // 5b. ClearState + fullscreen triangle Draw(3, 0) into 4x4 RGBA8 RTV.
+        let _ = call_com(mut st, ctx, CTX_CLEAR_STATE, 0u64, 0u64, 0u64, rsp)
+        let _ = call_com(mut st, ctx, 107u64, out_va, 0u64, 0u64, rsp)
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
+
+        let verts = mem + 0x1000u64
+        let vdata: [f32; 12] = [-1.0f32, -1.0f32, 0.0f32, 1.0f32, -1.0f32, 3.0f32, 0.0f32, 1.0f32, 3.0f32, -1.0f32, 0.0f32, 1.0f32]
+        for i in 0u64..12u64 { port_guest_mem.GuestMemSys.wr_f32(verts + i * 4u64, vdata[i]) }
+        assert (BufferDesc { byte_width: 48u32, usage: D3D11_USAGE_DEFAULT, bind_flags: D3D11_BIND_VERTEX_BUFFER }).write_guest(desc_va)
+        assert (SubresourceData { sys_mem: verts }).write_guest(init_va)
+        assert call_com(mut st, dev, DEV_CREATE_BUFFER, desc_va, init_va, out_va, rsp) == S_OK.to_u64()
+        let vb = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        assert (Texture2dDesc { width: 4u32, height: 4u32, mip_levels: 1u32, array_size: 1u32, format: FMT_R8G8B8A8_UNORM, usage: D3D11_USAGE_DEFAULT, bind_flags: D3D11_BIND_RENDER_TARGET }).write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_TEXTURE2D, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let rt = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert call_com(mut st, dev, DEV_CREATE_RTV, rt, 0u64, out_va, rsp) == S_OK.to_u64()
+        let rtv = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert (Texture2dDesc { width: 4u32, height: 4u32, mip_levels: 1u32, array_size: 1u32, format: FMT_R8G8B8A8_UNORM, usage: D3D11_USAGE_STAGING, cpu_access_flags: D3D11_CPU_ACCESS_READ }).write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_TEXTURE2D, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let rt_stg = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        let rdesc = RasterizerDesc11.default()
+        rdesc.cull_mode = 1u32
+        assert rdesc.write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_RASTERIZER_STATE, desc_va, out_va, 0u64, rsp) == S_OK.to_u64()
+        let rs = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        let _ = call_com(mut st, ctx, CTX_IA_SET_INPUT_LAYOUT, il, 0u64, 0u64, rsp)
+        let _ = call_com(mut st, ctx, CTX_IA_SET_PRIMITIVE_TOPOLOGY, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST.to_u64(), 0u64, 0u64, rsp)
+        let stride_va = mem + 0x2D0u64
+        let off_va = mem + 0x2D4u64
+        port_guest_mem.GuestMemSys.wr_u64(arr_va, vb)
+        port_guest_mem.GuestMemSys.wr_u32(stride_va, 16u32)
+        port_guest_mem.GuestMemSys.wr_u32(off_va, 0u32)
+        write_stack_args(rsp, [stride_va, off_va])
+        let _ = call_com(mut st, ctx, CTX_IA_SET_VERTEX_BUFFERS, 0u64, 1u64, arr_va, rsp)
+        let _ = call_com(mut st, ctx, CTX_VS_SET_SHADER, vs, 0u64, 0u64, rsp)
+        let _ = call_com(mut st, ctx, CTX_PS_SET_SHADER, ps, 0u64, 0u64, rsp)
+        port_guest_mem.GuestMemSys.wr_u64(arr_va, cb)
+        let _ = call_com(mut st, ctx, CTX_PS_SET_CONSTANT_BUFFERS, 0u64, 1u64, arr_va, rsp)
+        let _ = call_com(mut st, ctx, CTX_RS_SET_STATE, rs, 0u64, 0u64, rsp)
+        let vp_va = mem + 0x340u64
+        assert write_guest_viewport(d3d12_types.Viewport { x: 0.0f32, y: 0.0f32, w: 4.0f32, h: 4.0f32, min_depth: 0.0f32, max_depth: 1.0f32 }, vp_va)
+        let _ = call_com(mut st, ctx, CTX_RS_SET_VIEWPORTS, 1u64, vp_va, 0u64, rsp)
+        port_guest_mem.GuestMemSys.wr_u64(arr_va, rtv)
+        let _ = call_com(mut st, ctx, CTX_OM_SET_RENDER_TARGETS, 1u64, arr_va, 0u64, rsp)
+        let _ = call_com(mut st, ctx, CTX_DRAW, 3u64, 0u64, 0u64, rsp)
+        assert st.gfx_pso_cache.len() == 1u64
+
+        let _ = call_com(mut st, ctx, CTX_COPY_RESOURCE, rt_stg, rt, 0u64, rsp)
+        let _ = call_com(mut st, ctx, CTX_FLUSH, 0u64, 0u64, 0u64, rsp)
+        write_stack_args(rsp, [0u64, mapped_va])
+        assert call_com(mut st, ctx, CTX_MAP, rt_stg, 0u64, D3D11_MAP_READ.to_u64(), rsp) == S_OK.to_u64()
+        let .Some(gm) = MappedSubresource.read_guest(mapped_va) else { assert false; return }
+        let px = gm.data + 1u64 * gm.row_pitch.to_u64() + 1u64 * 4u64
+        assert port_guest_mem.GuestMemSys.rd_u8(px) == 128u8
+        assert port_guest_mem.GuestMemSys.rd_u8(px + 1u64) == 64u8
+        assert port_guest_mem.GuestMemSys.rd_u8(px + 2u64) == 191u8
+        assert port_guest_mem.GuestMemSys.rd_u8(px + 3u64) == 255u8
+        let _ = call_com(mut st, ctx, CTX_UNMAP, rt_stg, 0u64, 0u64, rsp)
+        assert st.last_error == S_OK
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Live GPU: SwapChain, QI, E_NOTIMPL, Release quarantine, idempotent destroy
+// ---------------------------------------------------------------------------
+
+test "live gpu swapchain qi not impl release lifecycle and destroy" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let st = D3d11State.new()?
+        defer st.destroy()
+
+        let (mem, mem_len) = alloc_scratch(2u64)?
+        defer free_scratch(mem, mem_len)
+        let rsp = mem + 0x1000u64
+
+        let sc_desc_va = mem + 0x100u64
+        let sc_desc = win32_dxgi.SwapChainDesc {
+            buffer_desc: win32_dxgi.ModeDesc { width: 64u32, height: 64u32, refresh_num: 60u32, refresh_den: 1u32, format: FMT_R8G8B8A8_UNORM },
+            sample_count: 1u32, sample_quality: 0u32,
+            buffer_usage: 0x20u32, buffer_count: 2u32,
+            output_window: 0u64, windowed: 1u32, swap_effect: 0u32, flags: 0u32,
+        }
+        assert sc_desc.write_guest(sc_desc_va)
+
+        let out_sc = mem + 0x180u64
+        let out_dev = mem + 0x188u64
+        let out_fl = mem + 0x190u64
+        let out_ctx = mem + 0x198u64
+        write_stack_args(rsp, [0u64, 0u64, D3D11_SDK_VERSION.to_u64(), sc_desc_va, out_sc, out_dev, out_fl, out_ctx])
+        let hr = call_export(mut st, 1u64, 0u64, D3D_DRIVER_TYPE_HARDWARE.to_u64(), 0u64, 0u64, rsp)
+        assert hr == S_OK.to_u64()
+        let sc = port_guest_mem.GuestMemSys.rd_u64(out_sc)
+        let dev = port_guest_mem.GuestMemSys.rd_u64(out_dev)
+        let ctx = port_guest_mem.GuestMemSys.rd_u64(out_ctx)
+        assert sc != 0u64 && dev != 0u64 && ctx != 0u64
+        assert port_guest_mem.GuestMemSys.rd_u32(out_fl) == D3D_FEATURE_LEVEL_11_1
+        assert st.dxgi.is_dxgi_va(read_vtbl_slot(sc, win32_dxgi.SC_PRESENT))
+
+        // Forward IDXGISwapChain::GetDesc & Present & Release via dispatch_dxgi_va.
+        let rd_sc_va = mem + 0x200u64
+        assert call_dxgi(mut st, sc, win32_dxgi.SC_GET_DESC, rd_sc_va, 0u64, 0u64, rsp) == S_OK.to_u64()
+        let .Some(got_sc) = win32_dxgi.SwapChainDesc.read_guest(rd_sc_va) else { assert false; return }
+        assert got_sc.buffer_desc.width == 64u32 && got_sc.buffer_desc.height == 64u32 && got_sc.buffer_count == 2u32
+        assert call_dxgi(mut st, sc, win32_dxgi.SC_PRESENT, 0u64, 0u64, 0u64, rsp) == S_OK.to_u64()
+        assert call_dxgi(mut st, sc, win32_dxgi.SC_RELEASE, 0u64, 0u64, 0u64, rsp) == 0u64
+
+        // QueryInterface: ID3D11Device (same), IDXGIDevice (tear-off), ID3D11Device1 (E_NOINTERFACE).
+        let iid_va = mem + 0x280u64
+        let out_va = mem + 0x2A0u64
+        let _ = iid_id3d11_device().write_guest(iid_va)
+        assert call_com(mut st, dev, 0u64, iid_va, out_va, 0u64, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == dev
+        let _ = call_com(mut st, dev, 2u64, 0u64, 0u64, 0u64, rsp)
+
+        let _ = iid_id3d11_device1().write_guest(iid_va)
+        assert call_com(mut st, dev, 0u64, iid_va, out_va, 0u64, rsp) == E_NOINTERFACE.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
+
+        let _ = iid_idxgi_device().write_guest(iid_va)
+        assert call_com(mut st, dev, 0u64, iid_va, out_va, 0u64, rsp) == S_OK.to_u64()
+        let dxgi_dev = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert dxgi_dev != 0u64 && dxgi_dev != dev
+        // IDXGIDevice::GetParent rejects unrelated IID and accepts IDXGIAdapter.
+        let _ = iid_id3d11_buffer().write_guest(iid_va)
+        assert call_com(mut st, dxgi_dev, 6u64, iid_va, out_va, 0u64, rsp) == E_NOINTERFACE.to_u64()
+        let _ = win32_dxgi.iid_idxgi_adapter1().write_guest(iid_va)
+        assert call_com(mut st, dxgi_dev, 6u64, iid_va, out_va, 0u64, rsp) == S_OK.to_u64()
+        let adp = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert adp != 0u64
+        let _ = call_dxgi(mut st, adp, 2u64, 0u64, 0u64, 0u64, rsp)
+        assert call_com(mut st, dxgi_dev, 2u64, 0u64, 0u64, 0u64, rsp) == 0u64
+
+        // Deferred device & context methods return honest E_NOTIMPL and zero out-pointers.
+        port_guest_mem.GuestMemSys.wr_u64(out_va, 0x1111u64)
+        write_stack_args(rsp, [out_va])
+        assert call_com(mut st, dev, DEV_CREATE_GEOMETRY_SHADER, 0u64, 0u64, 0u64, rsp) == E_NOTIMPL.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
+
+        write_stack_args(rsp, [out_va])
+        assert call_com(mut st, dev, DEV_CREATE_HULL_SHADER, 0u64, 0u64, 0u64, rsp) == E_NOTIMPL.to_u64()
+        write_stack_args(rsp, [out_va])
+        assert call_com(mut st, dev, DEV_CREATE_DOMAIN_SHADER, 0u64, 0u64, 0u64, rsp) == E_NOTIMPL.to_u64()
+        assert call_com(mut st, dev, DEV_CREATE_CLASS_LINKAGE, out_va, 0u64, 0u64, rsp) == E_NOTIMPL.to_u64()
+        assert call_com(mut st, dev, DEV_CREATE_QUERY, 0u64, out_va, 0u64, rsp) == E_NOTIMPL.to_u64()
+        assert call_com(mut st, dev, DEV_CREATE_PREDICATE, 0u64, out_va, 0u64, rsp) == E_NOTIMPL.to_u64()
+        assert call_com(mut st, dev, DEV_CREATE_COUNTER, 0u64, out_va, 0u64, rsp) == E_NOTIMPL.to_u64()
+        port_guest_mem.GuestMemSys.wr_u64(out_va, 0x2222u64)
+        assert call_com(mut st, dev, DEV_CREATE_DEFERRED_CONTEXT, 0u64, out_va, 0u64, rsp) == E_NOTIMPL.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
+
+        assert call_com(mut st, ctx, CTX_GET_DATA, 0u64, 0u64, 0u64, rsp) == E_NOTIMPL.to_u64()
+        port_guest_mem.GuestMemSys.wr_u64(out_va, 0x3333u64)
+        assert call_com(mut st, ctx, CTX_FINISH_COMMAND_LIST, 0u64, out_va, 0u64, rsp) == E_NOTIMPL.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
+
+        // Release lifecycle: header zeroed & stale VA rejected.
+        let _ = call_com(mut st, dev, 1u64, 0u64, 0u64, 0u64, rsp)
+        assert call_com(mut st, dev, 2u64, 0u64, 0u64, 0u64, rsp) == 1u64
+        let dev_vtbl_fl = read_vtbl_slot(dev, DEV_GET_FEATURE_LEVEL)
+        assert call_com(mut st, dev, 2u64, 0u64, 0u64, 0u64, rsp) == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(dev) == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(dev + 8u64) == 0u64
+        assert st.resolve_handle(dev).is_none()
+        assert dispatch_va(mut st, dev_vtbl_fl, Win64Args.from_host_call(dev, 0u64, 0u64, 0u64, rsp)) == .Some(0u64)
+
+        // Retired VA is quarantined (new object gets a strictly distinct VA).
+        let (dev2, _, _) = create_default_dev_ctx(mut st, 0u32, mem, rsp)
+        assert dev2 != dev
+        assert st.live_objects > 0u64
+
+        // Idempotent destroy().
+        st.destroy()
+        assert st.destroyed && st.live_objects == 0u64 && !st.vtbl_sealed
+        st.destroy()
+        assert st.destroyed && st.live_objects == 0u64
+    }
+}

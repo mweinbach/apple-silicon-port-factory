@@ -1,0 +1,819 @@
+/// Public API root for `win32_d3d11`: contract version, `D3d11Error`, internal
+/// descriptor-heap allocators, cached PSO entries, immediate-context pipeline
+/// bindings, and the instance-owned `D3d11State` runtime container.
+///
+/// Zero process-global or TLS slots are claimed from `port_guest_mem`.
+namespace win32_d3d11
+
+/// Package contract version for `win32_d3d11`.
+pub const ABI_VERSION: u32 = 1
+
+/// Default high non-user dispatch band (ASCII `"D11"`), disjoint from `win32_dxgi`.
+pub const DISPATCH_BASE: u64 = 0xFFFF_4431_3100_0000
+
+/// Byte stride between adjacent synthetic dispatch thunk VAs.
+pub const DISPATCH_STRIDE: u64 = 16
+
+priv const CPU_SRV_UAV_CAPACITY: u32 = 2048
+priv const CPU_SAMPLER_CAPACITY: u32 = 1024
+priv const GPU_SRV_UAV_CAPACITY: u32 = 4096
+priv const GPU_SAMPLER_CAPACITY: u32 = 2048
+priv const RTV_HEAP_CAPACITY: u32 = 1024
+priv const DSV_HEAP_CAPACITY: u32 = 1024
+priv const ALLOCATOR_RING_LEN: u64 = 2
+
+// ---------------------------------------------------------------------------
+// Error type
+// ---------------------------------------------------------------------------
+
+/// Typed initialization/runtime error for `win32_d3d11`.
+@derive(Eq, Show)
+pub enum D3d11Error {
+    InvalidArgument { message: str }
+    Memory { message: str }
+    Device { hresult: u32, message: str }
+    Pipeline { hresult: u32, message: str }
+    Command { hresult: u32, message: str }
+}
+
+pub fn D3d11Error.to_hresult(e: D3d11Error) -> u32 {
+    match e {
+        .InvalidArgument { .. } => E_INVALIDARG
+        .Memory { .. } => E_OUTOFMEMORY
+        .Device { hresult, .. } => hresult
+        .Pipeline { hresult, .. } => hresult
+        .Command { hresult, .. } => hresult
+    }
+}
+
+priv fn err_mem(e: port_guest_mem.MemError) -> D3d11Error {
+    .Memory { message: std.text.show(e) }
+}
+
+priv fn err_res(e: d3d12_resources.D3d12Error) -> D3d11Error {
+    .Device { hresult: e.to_hresult(), message: e.message() }
+}
+
+priv fn err_pipe(e: d3d12_pipeline.PipelineError) -> D3d11Error {
+    .Pipeline { hresult: e.to_hresult(), message: e.message() }
+}
+
+priv fn err_cmd(e: d3d12_cmdlist.CmdError) -> D3d11Error {
+    .Command { hresult: e.to_hresult(), message: e.message() }
+}
+
+// ---------------------------------------------------------------------------
+// Descriptor-heap free-list allocator & deferred resource retirement
+// ---------------------------------------------------------------------------
+
+pub struct SlotPool {
+    pub capacity: u32
+    pub next: u32
+    pub free: Vec<u32>
+}
+
+pub fn SlotPool.new(capacity: u32) -> SlotPool {
+    SlotPool { capacity, next: 0u32, free: [] }
+}
+
+pub fn SlotPool.alloc(mut p: SlotPool) -> Option<u32> {
+    if (try p.free.pop()) is .Ok(idx) {
+        return .Some(idx)
+    }
+    if p.next >= p.capacity {
+        return .None
+    }
+    let idx = p.next
+    p.next += 1u32
+    .Some(idx)
+}
+
+pub fn SlotPool.release(mut p: SlotPool, idx: u32) {
+    if idx < p.next {
+        p.free.push(idx)
+    }
+}
+
+@derive(Copy, Eq)
+pub struct RetiredResource {
+    pub id: d3d12_resources.ResourceId
+    pub fence_value: u64
+}
+
+// ---------------------------------------------------------------------------
+// Cached PSO entries (<= 64 B each, `Copy`)
+// ---------------------------------------------------------------------------
+
+pub const ROOT_PARAM_NONE: u32 = 0xFFFF_FFFF
+
+@derive(Copy, Default, Eq, Show)
+pub struct StageCounts {
+    pub cb: u32 = 0
+    pub srv: u32 = 0
+    pub uav: u32 = 0
+    pub smp: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct CachedGfxPso {
+    pub pso: d3d12_pipeline.GraphicsPsoId
+    pub root_sig: d3d12_pipeline.RootSigId
+    pub vs_counts: StageCounts
+    pub ps_counts: StageCounts
+    pub vs_res_param: u32
+    pub vs_smp_param: u32
+    pub ps_res_param: u32
+    pub ps_smp_param: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct CachedCsPso {
+    pub pso: d3d12_pipeline.ComputePsoId
+    pub root_sig: d3d12_pipeline.RootSigId
+    pub cs_counts: StageCounts
+    pub cs_res_param: u32
+    pub cs_smp_param: u32
+}
+
+// ---------------------------------------------------------------------------
+// Immediate-context binding state (non-`Copy`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct BoundVertexBuffer {
+    pub buffer_va: u64 = 0
+    pub stride: u32 = 0
+    pub offset: u32 = 0
+}
+
+pub struct StageBindings {
+    pub shader_va: u64
+    pub cbs: Vec<u64>
+    pub srvs: Vec<u64>
+    pub samplers: Vec<u64>
+}
+
+pub fn StageBindings.new() -> StageBindings {
+    let cbs: Vec<u64> = Vec.with_capacity(D3D11_CB_SLOT_COUNT)
+    for _ in 0u64..D3D11_CB_SLOT_COUNT { cbs.push(0u64) }
+    let srvs: Vec<u64> = Vec.with_capacity(D3D11_SRV_SLOT_COUNT)
+    for _ in 0u64..D3D11_SRV_SLOT_COUNT { srvs.push(0u64) }
+    let samplers: Vec<u64> = Vec.with_capacity(D3D11_SAMPLER_SLOT_COUNT)
+    for _ in 0u64..D3D11_SAMPLER_SLOT_COUNT { samplers.push(0u64) }
+    StageBindings { shader_va: 0u64, cbs, srvs, samplers }
+}
+
+pub struct ContextBindings {
+    pub vs: StageBindings
+    pub ps: StageBindings
+    pub cs: StageBindings
+    pub cs_uavs: Vec<u64>
+    pub input_layout_va: u64
+    pub vertex_buffers: Vec<BoundVertexBuffer>
+    pub index_buffer_va: u64
+    pub index_format: u32
+    pub index_offset: u32
+    pub topology: u32
+    pub rasterizer_va: u64
+    pub viewports: Vec<d3d12_types.Viewport>
+    pub scissors: Vec<d3d12_types.Rect>
+    pub rtvs: Vec<u64>
+    pub dsv_va: u64
+    pub blend_va: u64
+    pub blend_factor: [f32; 4]
+    pub sample_mask: u32
+    pub depth_stencil_va: u64
+    pub stencil_ref: u32
+}
+
+pub fn ContextBindings.new() -> ContextBindings {
+    let cs_uavs: Vec<u64> = Vec.with_capacity(D3D11_UAV_SLOT_COUNT)
+    for _ in 0u64..D3D11_UAV_SLOT_COUNT { cs_uavs.push(0u64) }
+    let vbs: Vec<BoundVertexBuffer> = Vec.with_capacity(D3D11_IA_VB_SLOT_COUNT)
+    for _ in 0u64..D3D11_IA_VB_SLOT_COUNT { vbs.push(BoundVertexBuffer {}) }
+    let rtvs: Vec<u64> = Vec.with_capacity(D3D11_RTV_SLOT_COUNT)
+    for _ in 0u64..D3D11_RTV_SLOT_COUNT { rtvs.push(0u64) }
+    ContextBindings {
+        vs: StageBindings.new()
+        ps: StageBindings.new()
+        cs: StageBindings.new()
+        cs_uavs
+        input_layout_va: 0u64
+        vertex_buffers: vbs
+        index_buffer_va: 0u64
+        index_format: 0u32
+        index_offset: 0u32
+        topology: D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED
+        rasterizer_va: 0u64
+        viewports: []
+        scissors: []
+        rtvs
+        dsv_va: 0u64
+        blend_va: 0u64
+        blend_factor: [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+        sample_mask: 0xFFFF_FFFFu32
+        depth_stencil_va: 0u64
+        stencil_ref: 0u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// D3d11State
+// ---------------------------------------------------------------------------
+
+/// Instance-owned Direct3D 11 core runtime backed strictly by `d3d12_resources`,
+/// `d3d12_pipeline`, `d3d12_cmdlist`, `win32_dxgi`, `dxbc_core`, `native_dxbc`,
+/// and `port_guest_mem`. Call `destroy()` when done (idempotent).
+pub struct D3d11State {
+    pub dispatch_base: u64
+    pub vtables: VtableAddresses
+    pub vtbl_sealed: bool
+    pub destroyed: bool
+    pub dev: d3d12_resources.D3d12Device
+    pub psos: d3d12_pipeline.PipelineStore
+    pub rt: d3d12_cmdlist.CmdRuntime
+    pub dxgi: win32_dxgi.DxgiState
+    pub queue_id: d3d12_cmdlist.QueueId
+    pub allocators: Vec<d3d12_cmdlist.AllocatorId>
+    pub active_alloc: u64
+    pub cmdlist_id: d3d12_cmdlist.CmdListId
+    pub cmd_open: bool
+    pub has_pending_cmds: bool
+    pub heaps_bound: bool
+    pub fence_id: d3d12_resources.FenceId
+    pub fence_value: u64
+    pub cpu_srv_uav_heap: d3d12_resources.DescHeapId
+    pub cpu_sampler_heap: d3d12_resources.DescHeapId
+    pub gpu_srv_uav_heap: d3d12_resources.DescHeapId
+    pub gpu_sampler_heap: d3d12_resources.DescHeapId
+    pub rtv_heap: d3d12_resources.DescHeapId
+    pub dsv_heap: d3d12_resources.DescHeapId
+    pub cpu_srv_uav_pool: SlotPool
+    pub cpu_sampler_pool: SlotPool
+    pub rtv_pool: SlotPool
+    pub dsv_pool: SlotPool
+    pub gpu_srv_uav_cursor: u32
+    pub gpu_sampler_cursor: u32
+    pub pending_staging: Vec<d3d12_resources.ResourceId>
+    pub retired_resources: Vec<RetiredResource>
+    pub gfx_pso_cache: Map<shader_types.Hash128, CachedGfxPso>
+    pub cs_pso_cache: Map<u64, CachedCsPso>
+    pub next_object_id: u64
+    pub feature_level: u32
+    pub creation_flags: u32
+    pub exception_mode: u32
+    pub gpu_thread_priority: i32
+    pub last_error: u32
+    pub not_impl_count: u64
+    pub primary_device_va: u64
+    pub immediate_ctx_va: u64
+    pub live_objects: u64
+    pub ctx: ContextBindings
+    pub vtbl_page: Option<ArenaChunk>
+    pub scratch_page: Option<ArenaChunk>
+    pub object_arenas: Vec<ArenaChunk>
+    pub slots: Vec<ComSlot>
+    pub free_slots: Vec<u32>
+    pub va_to_slot: Map<u64, u32>
+}
+
+/// Open a live `D3d11State` at the default `DISPATCH_BASE`.
+pub fn D3d11State.new() -> D3d11State needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d11Error } {
+    D3d11State.new_at(DISPATCH_BASE)?
+}
+
+/// Open a live `D3d11State` at a caller-supplied `dispatch_base`.
+pub fn D3d11State.new_at(
+    dispatch_base: u64,
+) -> D3d11State needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d11Error } {
+    if dispatch_base == 0u64 {
+        fail .InvalidArgument { message: "dispatch_base must be non-zero" }
+    }
+    let span = TOTAL_METHOD_COUNT * DISPATCH_STRIDE
+    let _ = try { port_bytes.checked_add_u64(dispatch_base, span)? } catch {
+        _ => fail .InvalidArgument { message: "dispatch_base range overflow" }
+    }
+    let (vtbl_chunk, vtables, vtbl_sealed) = try { alloc_vtable_page(dispatch_base)? } catch {
+        e => fail err_mem(e)
+    }
+    let page_sz = std.num.max(port_guest_mem.page_size(), 4096u64)
+    let scratch_base = match (try port_guest_mem.vm_alloc(0u64, page_sz, port_guest_mem.PROT_RW, false)) {
+        .Ok(p) => p
+        .Err(e) => {
+            free_arena_chunk(vtbl_chunk)
+            fail err_mem(e)
+        }
+    }
+    port_guest_mem.GuestMemSys.zero(scratch_base, page_sz)
+    let scratch_chunk = ArenaChunk { base: scratch_base, len: page_sz, used: 0u64 }
+
+    let dev = match (try d3d12_resources.D3d12Device.open()) {
+        .Ok(d) => d
+        .Err(e) => {
+            free_arena_chunk(scratch_chunk)
+            free_arena_chunk(vtbl_chunk)
+            fail err_res(e)
+        }
+    }
+    let psos_res: Result<d3d12_pipeline.PipelineStore, D3d11Error> = try {
+        let mtl = try { dev.mtl_device()? } catch { e => fail err_res(e) }
+        try { d3d12_pipeline.PipelineStore.new(mtl)? } catch { e => fail err_pipe(e) }
+    }
+    let psos = match psos_res {
+        .Ok(p) => p
+        .Err(e) => {
+            dev.destroy()
+            free_arena_chunk(scratch_chunk)
+            free_arena_chunk(vtbl_chunk)
+            fail e
+        }
+    }
+    let adapter_res = try win32_dxgi.AdapterInfo.from_device(dev)
+    let adapter = match adapter_res {
+        .Ok(a) => a
+        .Err(e) => {
+            psos.destroy()
+            dev.destroy()
+            free_arena_chunk(scratch_chunk)
+            free_arena_chunk(vtbl_chunk)
+            fail err_res(e)
+        }
+    }
+    let dxgi = match (try win32_dxgi.DxgiState.new(move adapter)) {
+        .Ok(dx) => dx
+        .Err(e) => {
+            psos.destroy()
+            dev.destroy()
+            free_arena_chunk(scratch_chunk)
+            free_arena_chunk(vtbl_chunk)
+            fail err_mem(e)
+        }
+    }
+    let rt = d3d12_cmdlist.CmdRuntime.new()
+    let q_desc = d3d12_types.CommandQueueDesc { list_type: d3d12_cmdlist.CMD_LIST_TYPE_DIRECT }
+    let init_res = try {
+        let qid = try { rt.create_command_queue(dev, q_desc, "d3d11-immediate-queue")? } catch { e => fail err_cmd(e) }
+        let a0 = try { rt.create_command_allocator(dev, .Direct)? } catch { e => fail err_cmd(e) }
+        let a1 = try { rt.create_command_allocator(dev, .Direct)? } catch { e => fail err_cmd(e) }
+        let cid = try { rt.create_command_list(dev, .Direct, a0, .None)? } catch { e => fail err_cmd(e) }
+        let fid = try { dev.create_fence(0u64, d3d12_resources.FENCE_FLAG_NONE)? } catch { e => fail err_res(e) }
+        let cpu_res_h = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+                heap_type: d3d12_resources.DESC_HEAP_TYPE_CBV_SRV_UAV
+                num_descriptors: CPU_SRV_UAV_CAPACITY
+                flags: d3d12_resources.DESC_HEAP_FLAG_NONE
+                node_mask: 0u32
+            }, "d3d11-cpu-srv-uav")?
+        } catch { e => fail err_res(e) }
+        let cpu_smp_h = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+                heap_type: d3d12_resources.DESC_HEAP_TYPE_SAMPLER
+                num_descriptors: CPU_SAMPLER_CAPACITY
+                flags: d3d12_resources.DESC_HEAP_FLAG_NONE
+                node_mask: 0u32
+            }, "d3d11-cpu-sampler")?
+        } catch { e => fail err_res(e) }
+        let gpu_res_h = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+                heap_type: d3d12_resources.DESC_HEAP_TYPE_CBV_SRV_UAV
+                num_descriptors: GPU_SRV_UAV_CAPACITY
+                flags: d3d12_resources.DESC_HEAP_FLAG_SHADER_VISIBLE
+                node_mask: 0u32
+            }, "d3d11-gpu-srv-uav")?
+        } catch { e => fail err_res(e) }
+        let gpu_smp_h = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+                heap_type: d3d12_resources.DESC_HEAP_TYPE_SAMPLER
+                num_descriptors: GPU_SAMPLER_CAPACITY
+                flags: d3d12_resources.DESC_HEAP_FLAG_SHADER_VISIBLE
+                node_mask: 0u32
+            }, "d3d11-gpu-sampler")?
+        } catch { e => fail err_res(e) }
+        let rtv_h = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+                heap_type: d3d12_resources.DESC_HEAP_TYPE_RTV
+                num_descriptors: RTV_HEAP_CAPACITY
+                flags: d3d12_resources.DESC_HEAP_FLAG_NONE
+                node_mask: 0u32
+            }, "d3d11-rtv-heap")?
+        } catch { e => fail err_res(e) }
+        let dsv_h = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+                heap_type: d3d12_resources.DESC_HEAP_TYPE_DSV
+                num_descriptors: DSV_HEAP_CAPACITY
+                flags: d3d12_resources.DESC_HEAP_FLAG_NONE
+                node_mask: 0u32
+            }, "d3d11-dsv-heap")?
+        } catch { e => fail err_res(e) }
+        (qid, a0, a1, cid, fid, cpu_res_h, cpu_smp_h, gpu_res_h, gpu_smp_h, rtv_h, dsv_h)
+    }
+    let (qid, a0, a1, cid, fid, cpu_res_h, cpu_smp_h, gpu_res_h, gpu_smp_h, rtv_h, dsv_h) = match init_res {
+        .Ok(v) => v
+        .Err(e) => {
+            rt.destroy()
+            dxgi.destroy_with_device(mut dev)
+            psos.destroy()
+            dev.destroy()
+            free_arena_chunk(scratch_chunk)
+            free_arena_chunk(vtbl_chunk)
+            fail e
+        }
+    }
+
+    D3d11State {
+        dispatch_base
+        vtables: move vtables
+        vtbl_sealed
+        destroyed: false
+        dev: move dev
+        psos: move psos
+        rt: move rt
+        dxgi: move dxgi
+        queue_id: qid
+        allocators: [a0, a1]
+        active_alloc: 0u64
+        cmdlist_id: cid
+        cmd_open: true
+        has_pending_cmds: false
+        heaps_bound: false
+        fence_id: fid
+        fence_value: 0u64
+        cpu_srv_uav_heap: cpu_res_h
+        cpu_sampler_heap: cpu_smp_h
+        gpu_srv_uav_heap: gpu_res_h
+        gpu_sampler_heap: gpu_smp_h
+        rtv_heap: rtv_h
+        dsv_heap: dsv_h
+        cpu_srv_uav_pool: SlotPool.new(CPU_SRV_UAV_CAPACITY)
+        cpu_sampler_pool: SlotPool.new(CPU_SAMPLER_CAPACITY)
+        rtv_pool: SlotPool.new(RTV_HEAP_CAPACITY)
+        dsv_pool: SlotPool.new(DSV_HEAP_CAPACITY)
+        gpu_srv_uav_cursor: 0u32
+        gpu_sampler_cursor: 0u32
+        pending_staging: []
+        retired_resources: []
+        gfx_pso_cache: Map.new()
+        cs_pso_cache: Map.new()
+        next_object_id: 1u64
+        feature_level: D3D_FEATURE_LEVEL_11_1
+        creation_flags: 0u32
+        exception_mode: 0u32
+        gpu_thread_priority: 0
+        last_error: S_OK
+        not_impl_count: 0u64
+        primary_device_va: 0u64
+        immediate_ctx_va: 0u64
+        live_objects: 0u64
+        ctx: ContextBindings.new()
+        vtbl_page: .Some(vtbl_chunk)
+        scratch_page: .Some(scratch_chunk)
+        object_arenas: []
+        slots: []
+        free_slots: []
+        va_to_slot: Map.new()
+    }
+}
+
+pub fn D3d11State.active_allocator(st: D3d11State) -> d3d12_cmdlist.AllocatorId {
+    if st.allocators.is_empty() {
+        return d3d12_cmdlist.AllocatorId.null()
+    }
+    st.allocators[st.active_alloc % st.allocators.len()]
+}
+
+pub fn D3d11State.record_error(mut st: D3d11State, hr: u32) {
+    if hr != S_OK {
+        st.last_error = hr
+        if hr == E_NOTIMPL {
+            st.not_impl_count += 1u64
+        }
+    }
+}
+
+pub fn D3d11State.ref_count(st: D3d11State, this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(this_va) else { return 0u64 }
+    match st.slots[h.index().to_u64()].entry {
+        .Some(e) => e.ref_count
+        .None => 0u64
+    }
+}
+
+priv fn next_uid(mut st: D3d11State) -> u64 {
+    let id = st.next_object_id
+    st.next_object_id += 1u64
+    id
+}
+
+// ---------------------------------------------------------------------------
+// Immediate-context command submission, fence sync & resource retirement
+// ---------------------------------------------------------------------------
+
+pub fn D3d11State.destroy_res_quiet(
+    mut st: D3d11State,
+    id: d3d12_resources.ResourceId,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if id.is_null() || st.dev.is_destroyed() { return }
+    match (try st.dev.destroy_resource(id)) {
+        .Ok(_) => {}
+        .Err(e) => { let _ = e }
+    }
+}
+
+pub fn D3d11State.unmap_res_quiet(
+    mut st: D3d11State,
+    id: d3d12_resources.ResourceId,
+) needs { port_metal4.Metal4Ffi } {
+    if id.is_null() || st.dev.is_destroyed() { return }
+    match (try st.dev.unmap_resource(id, 0u32)) {
+        .Ok(_) => {}
+        .Err(e) => { let _ = e }
+    }
+}
+
+priv fn D3d11State.reap_retired_up_to(
+    mut st: D3d11State,
+    completed: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if st.retired_resources.is_empty() || st.dev.is_destroyed() {
+        return
+    }
+    let taken = std.mem.replace(mut st.retired_resources, [])
+    let keep: Vec<RetiredResource> = []
+    for i in 0u64..taken.len() {
+        let item = taken[i]
+        if item.fence_value <= completed {
+            st.destroy_res_quiet(item.id)
+        } else {
+            keep.push(item)
+        }
+    }
+    st.retired_resources = move keep
+}
+
+pub fn D3d11State.retire_resource(
+    mut st: D3d11State,
+    id: d3d12_resources.ResourceId,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if id.is_null() || st.dev.is_destroyed() {
+        return
+    }
+    let completed = match (try st.dev.fence_completed_value(st.fence_id)) {
+        .Ok(v) => v
+        .Err(_) => 0u64
+    }
+    if !st.has_pending_cmds && completed >= st.fence_value {
+        st.destroy_res_quiet(id)
+        return
+    }
+    let tag = if st.has_pending_cmds { st.fence_value + 1u64 } else { st.fence_value }
+    st.retired_resources.push(RetiredResource { id, fence_value: tag })
+}
+
+pub fn D3d11State.wait_gpu_idle(
+    mut st: D3d11State,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if st.destroyed || st.dev.is_destroyed() || st.rt.is_destroyed() {
+        return
+    }
+    if st.fence_value > 0u64 {
+        match (try st.dev.fence_wait_forever(st.fence_id, st.fence_value)) {
+            .Ok(_) => {}
+            .Err(e) => { st.record_error(e.to_hresult()) }
+        }
+    }
+    match (try st.rt.queue_wait_idle(st.dev, st.queue_id)) {
+        .Ok(_) => {}
+        .Err(e) => { st.record_error(e.to_hresult()) }
+    }
+    let _ = st.rt.reap_completed()
+    st.reap_retired_up_to(std.u64.MAX)
+    if !st.has_pending_cmds {
+        st.gpu_srv_uav_cursor = 0u32
+        st.gpu_sampler_cursor = 0u32
+    }
+}
+
+/// Close and submit pending immediate-context commands, signal `fence_id`,
+/// optionally wait for GPU completion, and reset the command list onto an idle
+/// allocator from the ring.
+pub fn D3d11State.flush_cmds(
+    mut st: D3d11State,
+    wait_idle: bool,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if st.destroyed || st.dev.is_destroyed() || st.rt.is_destroyed() {
+        return
+    }
+    if !st.has_pending_cmds && st.cmd_open {
+        let _ = st.rt.reap_completed()
+        if wait_idle {
+            st.wait_gpu_idle()
+        } else {
+            let done = match (try st.dev.fence_completed_value(st.fence_id)) {
+                .Ok(v) => v
+                .Err(_) => 0u64
+            }
+            st.reap_retired_up_to(done)
+        }
+        return
+    }
+
+    let staging = std.mem.replace(mut st.pending_staging, [])
+    let submitted_ok = false
+    if st.cmd_open {
+        let close_res = try st.rt.close_command_list(st.dev, st.cmdlist_id)
+        st.cmd_open = false
+        match close_res {
+            .Ok(_) => {
+                if st.has_pending_cmds {
+                    match (try st.rt.execute_command_lists(mut st.dev, st.queue_id, [st.cmdlist_id])) {
+                        .Ok(_) => {
+                            st.fence_value += 1u64
+                            let sig_res = try st.rt.queue_signal(st.dev, st.queue_id, st.fence_id, st.fence_value)
+                            if sig_res is .Err(e) {
+                                st.record_error(e.to_hresult())
+                            }
+                            submitted_ok = true
+                        }
+                        .Err(e) => {
+                            st.record_error(e.to_hresult())
+                        }
+                    }
+                }
+            }
+            .Err(e) => {
+                st.record_error(e.to_hresult())
+            }
+        }
+    }
+    let stage_tag = if submitted_ok { st.fence_value } else { 0u64 }
+    for i in 0u64..staging.len() {
+        st.retired_resources.push(RetiredResource { id: staging[i], fence_value: stage_tag })
+    }
+    st.has_pending_cmds = false
+    st.heaps_bound = false
+
+    let _ = st.rt.reap_completed()
+    if wait_idle {
+        st.wait_gpu_idle()
+    } else {
+        let done = match (try st.dev.fence_completed_value(st.fence_id)) {
+            .Ok(v) => v
+            .Err(_) => 0u64
+        }
+        st.reap_retired_up_to(done)
+        if done >= st.fence_value {
+            st.gpu_srv_uav_cursor = 0u32
+            st.gpu_sampler_cursor = 0u32
+        }
+    }
+
+    let next_idx = (st.active_alloc + 1u64) % ALLOCATOR_RING_LEN
+    let next_alloc = st.allocators[next_idx]
+    let busy = match (try st.rt.allocator_info(next_alloc)) {
+        .Ok(info) => info.in_flight_count > 0u64
+        .Err(_) => true
+    }
+    if busy {
+        st.wait_gpu_idle()
+    }
+    if (try st.rt.reset_command_allocator(st.dev, next_alloc)) is .Err(e) {
+        st.record_error(e.to_hresult())
+        return
+    }
+    if (try st.rt.reset_command_list(st.dev, st.cmdlist_id, next_alloc, .None)) is .Err(e) {
+        st.record_error(e.to_hresult())
+        return
+    }
+    st.active_alloc = next_idx
+    st.cmd_open = true
+}
+
+/// Transition all subresources of `rid` (if on a `DEFAULT` heap) to `desired`.
+pub fn D3d11State.transition_all_to(
+    mut st: D3d11State,
+    rid: d3d12_resources.ResourceId,
+    is_default_heap: bool,
+    desired: u32,
+) needs { port_metal4.Metal4Ffi } {
+    if !is_default_heap || rid.is_null() || !st.cmd_open {
+        return
+    }
+    let count = match (try st.dev.get_resource(rid)) {
+        .Ok(r) => r.subresource_count()
+        .Err(_) => return
+    }
+    for s in 0u32..count {
+        let cur = match (try st.dev.resource_state(rid, s)) {
+            .Ok(v) => v
+            .Err(_) => return
+        }
+        if cur != desired {
+            let b = d3d12_cmdlist.ResourceBarrier.transition(rid, s, cur, desired)
+            if (try st.rt.resource_barrier(mut st.dev, st.cmdlist_id, [b])) is .Err(e) {
+                st.record_error(e.to_hresult())
+                return
+            }
+            st.has_pending_cmds = true
+        }
+    }
+}
+
+pub fn D3d11State.ensure_shader_visible_heaps_bound(
+    mut st: D3d11State,
+) -> bool {
+    if st.heaps_bound {
+        return true
+    }
+    match (try st.rt.set_descriptor_heaps(st.dev, st.cmdlist_id, [st.gpu_srv_uav_heap, st.gpu_sampler_heap])) {
+        .Ok(_) => {
+            st.heaps_bound = true
+            true
+        }
+        .Err(e) => {
+            st.record_error(e.to_hresult())
+            false
+        }
+    }
+}
+
+pub fn D3d11State.alloc_gpu_srv_uav_range(
+    mut st: D3d11State,
+    count: u32,
+) -> Option<u32> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if count == 0u32 { return .Some(st.gpu_srv_uav_cursor) }
+    if count > GPU_SRV_UAV_CAPACITY { return .None }
+    if st.gpu_srv_uav_cursor.to_u64() + count.to_u64() > GPU_SRV_UAV_CAPACITY.to_u64() {
+        st.flush_cmds(true)
+        st.gpu_srv_uav_cursor = 0u32
+    }
+    let start = st.gpu_srv_uav_cursor
+    st.gpu_srv_uav_cursor = start + count
+    .Some(start)
+}
+
+pub fn D3d11State.alloc_gpu_sampler_range(
+    mut st: D3d11State,
+    count: u32,
+) -> Option<u32> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if count == 0u32 { return .Some(st.gpu_sampler_cursor) }
+    if count > GPU_SAMPLER_CAPACITY { return .None }
+    if st.gpu_sampler_cursor.to_u64() + count.to_u64() > GPU_SAMPLER_CAPACITY.to_u64() {
+        st.flush_cmds(true)
+        st.gpu_sampler_cursor = 0u32
+    }
+    let start = st.gpu_sampler_cursor
+    st.gpu_sampler_cursor = start + count
+    .Some(start)
+}
+
+/// Tear down the command runtime, embedded DXGI state, pipeline store, D3D12
+/// device, COM slot tables, and all non-executable vtable/header/scratch pages.
+/// Safe to call more than once.
+pub fn D3d11State.destroy(
+    mut st: D3d11State,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return
+    }
+    st.destroyed = true
+
+    // 1. Drain GPU submissions and release command-list/queue objects first.
+    st.rt.destroy()
+    st.cmd_open = false
+    st.has_pending_cmds = false
+
+    // 2. Destroy any live DXGI swapchains/COM objects on `st.dev`.
+    st.dxgi.destroy_with_device(mut st.dev)
+
+    // 3. Destroy cached D3D12 PSOs & root signatures, then the D3D12 device.
+    st.gfx_pso_cache = Map.new()
+    st.cs_pso_cache = Map.new()
+    st.psos.destroy()
+    st.pending_staging = []
+    st.retired_resources = []
+    st.dev.destroy()
+
+    // 4. Clear COM tables and immediate-context bindings.
+    st.ctx = ContextBindings.new()
+    st.slots = []
+    st.free_slots = []
+    st.va_to_slot = Map.new()
+    st.allocators = []
+    st.primary_device_va = 0u64
+    st.immediate_ctx_va = 0u64
+    st.live_objects = 0u64
+
+    // 5. Free all guest-visible non-executable pages.
+    let arenas = std.mem.replace(mut st.object_arenas, [])
+    for i in 0u64..arenas.len() {
+        free_arena_chunk(arenas[i])
+    }
+    if std.mem.replace(mut st.scratch_page, .None) is .Some(sp) {
+        free_arena_chunk(sp)
+    }
+    if std.mem.replace(mut st.vtbl_page, .None) is .Some(vp) {
+        free_arena_chunk(vp)
+    }
+    st.vtables = VtableAddresses {}
+    st.vtbl_sealed = false
+}

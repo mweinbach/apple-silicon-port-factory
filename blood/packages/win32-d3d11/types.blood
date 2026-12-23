@@ -1,0 +1,1150 @@
+/// Core Direct3D 11 status codes, IIDs, enumeration constants, and unaligned
+/// Win64 guest-memory struct readers/writers (MSVC x64 ABI, `d3d11.h`).
+///
+/// Verified Win64 byte sizes:
+/// - `D3D11_BUFFER_DESC`: 24 B
+/// - `D3D11_TEXTURE1D_DESC`: 32 B
+/// - `D3D11_TEXTURE2D_DESC`: 44 B
+/// - `D3D11_TEXTURE3D_DESC`: 36 B
+/// - `D3D11_SUBRESOURCE_DATA`: 16 B
+/// - `D3D11_MAPPED_SUBRESOURCE`: 16 B
+/// - `D3D11_INPUT_ELEMENT_DESC`: 32 B
+/// - `D3D11_BOX`: 24 B
+/// - `D3D11_VIEWPORT`: 24 B
+/// - `D3D11_RECT`: 16 B
+/// - `D3D11_SHADER_RESOURCE_VIEW_DESC`: 24 B
+/// - `D3D11_UNORDERED_ACCESS_VIEW_DESC`: 20 B
+/// - `D3D11_RENDER_TARGET_VIEW_DESC`: 20 B
+/// - `D3D11_DEPTH_STENCIL_VIEW_DESC`: 24 B
+/// - `D3D11_RENDER_TARGET_BLEND_DESC`: 32 B
+/// - `D3D11_BLEND_DESC`: 264 B (omits `Copy`)
+/// - `D3D11_RASTERIZER_DESC`: 40 B
+/// - `D3D11_DEPTH_STENCIL_DESC`: 52 B
+/// - `D3D11_SAMPLER_DESC`: 52 B
+/// - `D3D11_COUNTER_INFO`: 12 B
+namespace win32_d3d11
+
+// ---------------------------------------------------------------------------
+// Standard COM / Win32 / DXGI / D3D11 HRESULT codes
+// ---------------------------------------------------------------------------
+
+pub const S_OK: u32 = 0x0000_0000
+pub const S_FALSE: u32 = 0x0000_0001
+pub const E_NOTIMPL: u32 = 0x8000_4001
+pub const E_NOINTERFACE: u32 = 0x8000_4002
+pub const E_POINTER: u32 = 0x8000_4003
+pub const E_FAIL: u32 = 0x8000_4005
+pub const E_OUTOFMEMORY: u32 = 0x8007_000E
+pub const E_INVALIDARG: u32 = 0x8007_0057
+
+pub const DXGI_ERROR_INVALID_CALL: u32 = 0x887A_0001
+pub const DXGI_ERROR_NOT_FOUND: u32 = 0x887A_0002
+pub const DXGI_ERROR_MORE_DATA: u32 = 0x887A_0003
+pub const DXGI_ERROR_UNSUPPORTED: u32 = 0x887A_0004
+pub const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005
+pub const DXGI_ERROR_WAS_STILL_DRAWING: u32 = 0x887A_000A
+
+pub const D3D11_ERROR_TOO_MANY_UNIQUE_STATE_OBJECTS: u32 = 0x887C_0001
+pub const D3D11_ERROR_FILE_NOT_FOUND: u32 = 0x887C_0002
+pub const D3D11_ERROR_TOO_MANY_UNIQUE_VIEW_OBJECTS: u32 = 0x887C_0003
+pub const D3D11_ERROR_DEFERRED_CONTEXT_MAP_WITHOUT_INITIAL_DISCARD: u32 = 0x887C_0004
+
+// ---------------------------------------------------------------------------
+// Feature levels, driver types, SDK version, creation flags
+// ---------------------------------------------------------------------------
+
+pub const D3D_FEATURE_LEVEL_9_1: u32 = 0x9100
+pub const D3D_FEATURE_LEVEL_9_2: u32 = 0x9200
+pub const D3D_FEATURE_LEVEL_9_3: u32 = 0x9300
+pub const D3D_FEATURE_LEVEL_10_0: u32 = 0xA000
+pub const D3D_FEATURE_LEVEL_10_1: u32 = 0xA100
+pub const D3D_FEATURE_LEVEL_11_0: u32 = 0xB000
+pub const D3D_FEATURE_LEVEL_11_1: u32 = 0xB100
+pub const D3D_FEATURE_LEVEL_12_0: u32 = 0xC000
+pub const D3D_FEATURE_LEVEL_12_1: u32 = 0xC100
+
+pub const D3D11_SDK_VERSION: u32 = 7
+
+pub const D3D_DRIVER_TYPE_UNKNOWN: u32 = 0
+pub const D3D_DRIVER_TYPE_HARDWARE: u32 = 1
+pub const D3D_DRIVER_TYPE_REFERENCE: u32 = 2
+pub const D3D_DRIVER_TYPE_NULL: u32 = 3
+pub const D3D_DRIVER_TYPE_SOFTWARE: u32 = 4
+pub const D3D_DRIVER_TYPE_WARP: u32 = 5
+
+pub const D3D11_CREATE_DEVICE_SINGLETHREADED: u32 = 0x1
+pub const D3D11_CREATE_DEVICE_DEBUG: u32 = 0x2
+pub const D3D11_CREATE_DEVICE_SWITCH_TO_REF: u32 = 0x4
+pub const D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS: u32 = 0x8
+pub const D3D11_CREATE_DEVICE_BGRA_SUPPORT: u32 = 0x20
+pub const D3D11_CREATE_DEVICE_DEBUGGABLE: u32 = 0x40
+pub const D3D11_CREATE_DEVICE_PREVENT_ALTERING_LAYER_SETTINGS_FROM_REGISTRY: u32 = 0x80
+pub const D3D11_CREATE_DEVICE_DISABLE_GPU_TIMEOUT: u32 = 0x100
+pub const D3D11_CREATE_DEVICE_VIDEO_SUPPORT: u32 = 0x800
+
+// ---------------------------------------------------------------------------
+// D3D11 pipeline slot limits
+// ---------------------------------------------------------------------------
+
+pub const D3D11_CB_SLOT_COUNT: u64 = 14
+pub const D3D11_SRV_SLOT_COUNT: u64 = 128
+pub const D3D11_SAMPLER_SLOT_COUNT: u64 = 16
+pub const D3D11_UAV_SLOT_COUNT: u64 = 8
+pub const D3D11_RTV_SLOT_COUNT: u64 = 8
+pub const D3D11_IA_VB_SLOT_COUNT: u64 = 16
+pub const D3D11_IA_MAX_INPUT_ELEMENTS: u64 = 32
+pub const D3D11_VIEWPORT_AND_SCISSOR_COUNT: u64 = 16
+pub const D3D11_UAV_COUNTER_KEEP: u32 = 0xFFFF_FFFF
+pub const D3D11_APPEND_ALIGNED_ELEMENT: u32 = 0xFFFF_FFFF
+
+// ---------------------------------------------------------------------------
+// Usage, bind, CPU access, misc, map, clear, dimension, context, feature enums
+// ---------------------------------------------------------------------------
+
+pub const D3D11_USAGE_DEFAULT: u32 = 0
+pub const D3D11_USAGE_IMMUTABLE: u32 = 1
+pub const D3D11_USAGE_DYNAMIC: u32 = 2
+pub const D3D11_USAGE_STAGING: u32 = 3
+
+pub const D3D11_BIND_VERTEX_BUFFER: u32 = 0x1
+pub const D3D11_BIND_INDEX_BUFFER: u32 = 0x2
+pub const D3D11_BIND_CONSTANT_BUFFER: u32 = 0x4
+pub const D3D11_BIND_SHADER_RESOURCE: u32 = 0x8
+pub const D3D11_BIND_STREAM_OUTPUT: u32 = 0x10
+pub const D3D11_BIND_RENDER_TARGET: u32 = 0x20
+pub const D3D11_BIND_DEPTH_STENCIL: u32 = 0x40
+pub const D3D11_BIND_UNORDERED_ACCESS: u32 = 0x80
+
+pub const D3D11_CPU_ACCESS_WRITE: u32 = 0x1_0000
+pub const D3D11_CPU_ACCESS_READ: u32 = 0x2_0000
+
+pub const D3D11_RESOURCE_MISC_GENERATE_MIPS: u32 = 0x1
+pub const D3D11_RESOURCE_MISC_SHARED: u32 = 0x2
+pub const D3D11_RESOURCE_MISC_TEXTURECUBE: u32 = 0x4
+pub const D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS: u32 = 0x10
+pub const D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS: u32 = 0x20
+pub const D3D11_RESOURCE_MISC_BUFFER_STRUCTURED: u32 = 0x40
+pub const D3D11_RESOURCE_MISC_RESOURCE_CLAMP: u32 = 0x80
+pub const D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX: u32 = 0x100
+pub const D3D11_RESOURCE_MISC_GDI_COMPATIBLE: u32 = 0x200
+pub const D3D11_RESOURCE_MISC_SHARED_NTHANDLE: u32 = 0x800
+
+pub const D3D11_MAP_READ: u32 = 1
+pub const D3D11_MAP_WRITE: u32 = 2
+pub const D3D11_MAP_READ_WRITE: u32 = 3
+pub const D3D11_MAP_WRITE_DISCARD: u32 = 4
+pub const D3D11_MAP_WRITE_NO_OVERWRITE: u32 = 5
+
+pub const D3D11_MAP_FLAG_DO_NOT_WAIT: u32 = 0x10_0000
+
+pub const D3D11_CLEAR_DEPTH: u32 = 0x1
+pub const D3D11_CLEAR_STENCIL: u32 = 0x2
+
+pub const D3D11_RESOURCE_DIMENSION_UNKNOWN: u32 = 0
+pub const D3D11_RESOURCE_DIMENSION_BUFFER: u32 = 1
+pub const D3D11_RESOURCE_DIMENSION_TEXTURE1D: u32 = 2
+pub const D3D11_RESOURCE_DIMENSION_TEXTURE2D: u32 = 3
+pub const D3D11_RESOURCE_DIMENSION_TEXTURE3D: u32 = 4
+
+pub const D3D11_DEVICE_CONTEXT_IMMEDIATE: u32 = 0
+pub const D3D11_DEVICE_CONTEXT_DEFERRED: u32 = 1
+
+pub const D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED: u32 = 0
+pub const D3D11_PRIMITIVE_TOPOLOGY_POINTLIST: u32 = 1
+pub const D3D11_PRIMITIVE_TOPOLOGY_LINELIST: u32 = 2
+pub const D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP: u32 = 3
+pub const D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST: u32 = 4
+pub const D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP: u32 = 5
+pub const D3D11_PRIMITIVE_TOPOLOGY_TRIANGLEFAN: u32 = 6
+pub const D3D11_PRIMITIVE_TOPOLOGY_LINELIST_ADJ: u32 = 10
+pub const D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ: u32 = 11
+pub const D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ: u32 = 12
+pub const D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ: u32 = 13
+
+pub const D3D11_SRV_DIMENSION_UNKNOWN: u32 = 0
+pub const D3D11_SRV_DIMENSION_BUFFER: u32 = 1
+pub const D3D11_SRV_DIMENSION_TEXTURE1D: u32 = 2
+pub const D3D11_SRV_DIMENSION_TEXTURE1DARRAY: u32 = 3
+pub const D3D11_SRV_DIMENSION_TEXTURE2D: u32 = 4
+pub const D3D11_SRV_DIMENSION_TEXTURE2DARRAY: u32 = 5
+pub const D3D11_SRV_DIMENSION_TEXTURE2DMS: u32 = 6
+pub const D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY: u32 = 7
+pub const D3D11_SRV_DIMENSION_TEXTURE3D: u32 = 8
+pub const D3D11_SRV_DIMENSION_TEXTURECUBE: u32 = 9
+pub const D3D11_SRV_DIMENSION_TEXTURECUBEARRAY: u32 = 10
+pub const D3D11_SRV_DIMENSION_BUFFEREX: u32 = 11
+
+pub const D3D11_BUFFEREX_SRV_FLAG_RAW: u32 = 0x1
+
+pub const D3D11_UAV_DIMENSION_UNKNOWN: u32 = 0
+pub const D3D11_UAV_DIMENSION_BUFFER: u32 = 1
+pub const D3D11_UAV_DIMENSION_TEXTURE1D: u32 = 2
+pub const D3D11_UAV_DIMENSION_TEXTURE1DARRAY: u32 = 3
+pub const D3D11_UAV_DIMENSION_TEXTURE2D: u32 = 4
+pub const D3D11_UAV_DIMENSION_TEXTURE2DARRAY: u32 = 5
+pub const D3D11_UAV_DIMENSION_TEXTURE3D: u32 = 8
+
+pub const D3D11_BUFFER_UAV_FLAG_RAW: u32 = 0x1
+pub const D3D11_BUFFER_UAV_FLAG_APPEND: u32 = 0x2
+pub const D3D11_BUFFER_UAV_FLAG_COUNTER: u32 = 0x4
+
+pub const D3D11_RTV_DIMENSION_UNKNOWN: u32 = 0
+pub const D3D11_RTV_DIMENSION_BUFFER: u32 = 1
+pub const D3D11_RTV_DIMENSION_TEXTURE1D: u32 = 2
+pub const D3D11_RTV_DIMENSION_TEXTURE1DARRAY: u32 = 3
+pub const D3D11_RTV_DIMENSION_TEXTURE2D: u32 = 4
+pub const D3D11_RTV_DIMENSION_TEXTURE2DARRAY: u32 = 5
+pub const D3D11_RTV_DIMENSION_TEXTURE2DMS: u32 = 6
+pub const D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY: u32 = 7
+pub const D3D11_RTV_DIMENSION_TEXTURE3D: u32 = 8
+
+pub const D3D11_DSV_DIMENSION_UNKNOWN: u32 = 0
+pub const D3D11_DSV_DIMENSION_TEXTURE1D: u32 = 1
+pub const D3D11_DSV_DIMENSION_TEXTURE1DARRAY: u32 = 2
+pub const D3D11_DSV_DIMENSION_TEXTURE2D: u32 = 3
+pub const D3D11_DSV_DIMENSION_TEXTURE2DARRAY: u32 = 4
+pub const D3D11_DSV_DIMENSION_TEXTURE2DMS: u32 = 5
+pub const D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY: u32 = 6
+
+pub const D3D11_FEATURE_THREADING: u32 = 0
+pub const D3D11_FEATURE_DOUBLES: u32 = 1
+pub const D3D11_FEATURE_FORMAT_SUPPORT: u32 = 2
+pub const D3D11_FEATURE_FORMAT_SUPPORT2: u32 = 3
+pub const D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS: u32 = 4
+pub const D3D11_FEATURE_D3D11_OPTIONS: u32 = 5
+pub const D3D11_FEATURE_ARCHITECTURE_INFO: u32 = 6
+pub const D3D11_FEATURE_D3D9_OPTIONS: u32 = 7
+pub const D3D11_FEATURE_SHADER_MIN_PRECISION_SUPPORT: u32 = 8
+pub const D3D11_FEATURE_D3D9_SHADOW_SUPPORT: u32 = 9
+pub const D3D11_FEATURE_D3D11_OPTIONS1: u32 = 10
+pub const D3D11_FEATURE_D3D9_SIMPLE_INSTANCING_SUPPORT: u32 = 11
+pub const D3D11_FEATURE_MARKER_SUPPORT: u32 = 12
+pub const D3D11_FEATURE_D3D9_OPTIONS1: u32 = 13
+pub const D3D11_FEATURE_D3D11_OPTIONS2: u32 = 14
+pub const D3D11_FEATURE_D3D11_OPTIONS3: u32 = 15
+pub const D3D11_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT: u32 = 16
+pub const D3D11_FEATURE_D3D11_OPTIONS4: u32 = 17
+pub const D3D11_FEATURE_SHADER_CACHE: u32 = 18
+pub const D3D11_FEATURE_D3D11_OPTIONS5: u32 = 19
+
+/// `D3D11_FORMAT_SUPPORT_CPU_LOCKABLE` (bit 17; absent from D3D12 `SUPPORT1`).
+pub const D3D11_FORMAT_SUPPORT_CPU_LOCKABLE: u32 = 0x2_0000
+
+// ---------------------------------------------------------------------------
+// Exact Win64 struct byte sizes
+// ---------------------------------------------------------------------------
+
+pub const D3D11_BUFFER_DESC_SIZE: u64 = 24
+pub const D3D11_TEXTURE1D_DESC_SIZE: u64 = 32
+pub const D3D11_TEXTURE2D_DESC_SIZE: u64 = 44
+pub const D3D11_TEXTURE3D_DESC_SIZE: u64 = 36
+pub const D3D11_SUBRESOURCE_DATA_SIZE: u64 = 16
+pub const D3D11_MAPPED_SUBRESOURCE_SIZE: u64 = 16
+pub const D3D11_INPUT_ELEMENT_DESC_SIZE: u64 = 32
+pub const D3D11_BOX_SIZE: u64 = 24
+pub const D3D11_VIEWPORT_SIZE: u64 = 24
+pub const D3D11_RECT_SIZE: u64 = 16
+pub const D3D11_SRV_DESC_SIZE: u64 = 24
+pub const D3D11_UAV_DESC_SIZE: u64 = 20
+pub const D3D11_RTV_DESC_SIZE: u64 = 20
+pub const D3D11_DSV_DESC_SIZE: u64 = 24
+pub const D3D11_RT_BLEND_DESC_SIZE: u64 = 32
+pub const D3D11_BLEND_DESC_SIZE: u64 = 264
+pub const D3D11_RASTERIZER_DESC_SIZE: u64 = 40
+pub const D3D11_DEPTH_STENCIL_DESC_SIZE: u64 = 52
+pub const D3D11_SAMPLER_DESC_SIZE: u64 = 52
+pub const D3D11_COUNTER_INFO_SIZE: u64 = 12
+
+// ---------------------------------------------------------------------------
+// Standard COM / D3D11 / DXGI IIDs (Microsoft SDK `d3d11.h`, `d3d11_1.h`)
+// ---------------------------------------------------------------------------
+
+pub fn iid_iunknown() -> win32_dxgi.Guid { win32_dxgi.iid_iunknown() }
+pub fn iid_idxgi_object() -> win32_dxgi.Guid { win32_dxgi.iid_idxgi_object() }
+pub fn iid_idxgi_device() -> win32_dxgi.Guid { win32_dxgi.iid_idxgi_device() }
+
+pub fn iid_id3d11_device() -> win32_dxgi.Guid {
+    win32_dxgi.Guid.from_parts(0xDB6F_6DDB, 0xAC77, 0x4E88, [0x82, 0x53, 0x81, 0x9D, 0xF9, 0xBB, 0xF1, 0x40])
+}
+pub fn iid_id3d11_device1() -> win32_dxgi.Guid {
+    win32_dxgi.Guid.from_parts(0xA04B_FB29, 0x08EF, 0x43D6, [0xA4, 0x9C, 0xA9, 0xBD, 0xBD, 0xCB, 0xE6, 0x86])
+}
+pub fn iid_id3d11_device_child() -> win32_dxgi.Guid {
+    win32_dxgi.Guid.from_parts(0x1841_E5C8, 0x16B0, 0x489B, [0xBC, 0xC8, 0x44, 0xCF, 0xB0, 0xD5, 0xDE, 0xAE])
+}
+pub fn iid_id3d11_device_context() -> win32_dxgi.Guid {
+    win32_dxgi.Guid.from_parts(0xC0BF_A96C, 0xE089, 0x44FB, [0x8E, 0xAF, 0x26, 0xF8, 0x79, 0x61, 0x90, 0xDA])
+}
+pub fn iid_id3d11_resource() -> win32_dxgi.Guid {
+    win32_dxgi.Guid.from_parts(0xDC8E_63F3, 0xD12B, 0x4952, [0xB4, 0x7B, 0x5E, 0x45, 0x02, 0x6A, 0x86, 0x2D])
+}
+pub fn iid_id3d11_buffer() -> win32_dxgi.Guid {
+    win32_dxgi.Guid.from_parts(0x4857_0B85, 0xD1EE, 0x4FCD, [0xA2, 0x50, 0xEB, 0x35, 0x07, 0x22, 0xB0, 0x37])
+}
+pub fn iid_id3d11_texture1d() -> win32_dxgi.Guid {
+    win32_dxgi.Guid.from_parts(0xF8FB_5C27, 0xC6B3, 0x4F75, [0xA4, 0xC8, 0x43, 0x9A, 0xF2, 0xEF, 0x56, 0x4C])
+}
+pub fn iid_id3d11_texture2d() -> win32_dxgi.Guid {
+    win32_dxgi.Guid.from_parts(0x6F15_AAF2, 0xD208, 0x4E89, [0x9A, 0xB4, 0x48, 0x95, 0x35, 0xD3, 0x4F, 0x9C])
+}
+pub fn iid_id3d11_texture3d() -> win32_dxgi.Guid {
+    win32_dxgi.Guid.from_parts(0x037E_866E, 0xF56D, 0x4357, [0xA8, 0xAF, 0x9D, 0xAB, 0xBE, 0x6E, 0x25, 0x0E])
+}
+pub fn iid_id3d11_view() -> win32_dxgi.Guid {
+    win32_dxgi.Guid.from_parts(0x839D_1216, 0xBB2E, 0x412B, [0xB7, 0xF4, 0xA9, 0xDB, 0xEB, 0xE0, 0x8E, 0xD1])
+}
+pub fn iid_id3d11_srv() -> win32_dxgi.Guid {
+    win32_dxgi.Guid.from_parts(0xB0E0_6FE0, 0x8192, 0x4E1A, [0xB1, 0xCA, 0x36, 0xD7, 0x41, 0x47, 0x10, 0xB2])
+}
+pub fn iid_id3d11_uav() -> win32_dxgi.Guid {
+    win32_dxgi.Guid.from_parts(0x28AC_F509, 0x7F5C, 0x48F6, [0x86, 0x11, 0xF3, 0x16, 0x01, 0x0A, 0x63, 0x80])
+}
+pub fn iid_id3d11_rtv() -> win32_dxgi.Guid {
+    win32_dxgi.Guid.from_parts(0xDFDB_A067, 0x0B8D, 0x4865, [0x87, 0x5B, 0xD7, 0xB4, 0x51, 0x6C, 0xC1, 0x64])
+}
+pub fn iid_id3d11_dsv() -> win32_dxgi.Guid {
+    win32_dxgi.Guid.from_parts(0x9FDA_C92A, 0x1876, 0x48C3, [0xAF, 0xAD, 0x25, 0xB9, 0x4F, 0x84, 0xA9, 0xB6])
+}
+pub fn iid_id3d11_vertex_shader() -> win32_dxgi.Guid {
+    win32_dxgi.Guid.from_parts(0x3B30_1D64, 0xD678, 0x4289, [0x88, 0x97, 0x22, 0xF8, 0x92, 0x8B, 0x72, 0xF3])
+}
+pub fn iid_id3d11_pixel_shader() -> win32_dxgi.Guid {
+    win32_dxgi.Guid.from_parts(0xEA82_E40D, 0x51DC, 0x4F33, [0x93, 0xD4, 0xDB, 0x7C, 0x91, 0x25, 0xAE, 0x8C])
+}
+pub fn iid_id3d11_compute_shader() -> win32_dxgi.Guid {
+    win32_dxgi.Guid.from_parts(0x4F5B_196E, 0xC2BD, 0x495E, [0xBD, 0x01, 0x1F, 0xDE, 0xD3, 0x8E, 0x49, 0x69])
+}
+pub fn iid_id3d11_input_layout() -> win32_dxgi.Guid {
+    win32_dxgi.Guid.from_parts(0xE481_9DDC, 0x4CF0, 0x4025, [0xBD, 0x26, 0x5D, 0xE8, 0x2A, 0x3E, 0x07, 0xB7])
+}
+pub fn iid_id3d11_blend_state() -> win32_dxgi.Guid {
+    win32_dxgi.Guid.from_parts(0x75B6_8FAA, 0x347D, 0x4159, [0x8F, 0x45, 0xA0, 0x64, 0x0F, 0x01, 0xCD, 0x9A])
+}
+pub fn iid_id3d11_rasterizer_state() -> win32_dxgi.Guid {
+    win32_dxgi.Guid.from_parts(0x9BB4_AB81, 0xAB1A, 0x4D8F, [0xB5, 0x06, 0xFC, 0x04, 0x20, 0x0B, 0x6E, 0xE7])
+}
+pub fn iid_id3d11_depth_stencil_state() -> win32_dxgi.Guid {
+    win32_dxgi.Guid.from_parts(0x0382_3EFB, 0x8D8F, 0x4E1C, [0x9A, 0xA2, 0xF6, 0x4B, 0xB2, 0xCB, 0xFD, 0xF1])
+}
+pub fn iid_id3d11_sampler_state() -> win32_dxgi.Guid {
+    win32_dxgi.Guid.from_parts(0xDA6F_EA51, 0x564C, 0x4487, [0x98, 0x10, 0xF0, 0xD0, 0xF9, 0xB4, 0xE3, 0xA5])
+}
+
+// ---------------------------------------------------------------------------
+// Guest range & unaligned scalar helpers (`align 1` via `port_guest_mem`)
+// ---------------------------------------------------------------------------
+
+pub fn guest_range_ok(addr: u64, len: u64) -> bool {
+    win32_dxgi.guest_range_ok(addr, len)
+}
+
+pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, 4u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+pub fn guest_rd_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, 4u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_f32(addr))
+}
+
+pub fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+    true
+}
+
+pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, 4u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    true
+}
+
+pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, 8u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    true
+}
+
+pub fn guest_wr_f32(addr: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, 4u64) { return false }
+    port_guest_mem.GuestMemSys.wr_f32(addr, v)
+    true
+}
+
+pub fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if addr == 0 || !guest_range_ok(addr, len) { return false }
+    port_guest_mem.GuestMemSys.zero(addr, len)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Resource & subresource descriptors (all <= 64 B)
+// ---------------------------------------------------------------------------
+
+/// `D3D11_BUFFER_DESC` (24 B).
+@repr(C)
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct BufferDesc {
+    pub byte_width: u32 = 0
+    pub usage: u32 = 0
+    pub bind_flags: u32 = 0
+    pub cpu_access_flags: u32 = 0
+    pub misc_flags: u32 = 0
+    pub structure_byte_stride: u32 = 0
+}
+
+pub fn BufferDesc.read_guest(addr: u64) -> Option<BufferDesc> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_BUFFER_DESC_SIZE) { return .None }
+    .Some(BufferDesc {
+        byte_width: port_guest_mem.GuestMemSys.rd_u32(addr)
+        usage: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64)
+        bind_flags: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64)
+        cpu_access_flags: port_guest_mem.GuestMemSys.rd_u32(addr + 12u64)
+        misc_flags: port_guest_mem.GuestMemSys.rd_u32(addr + 16u64)
+        structure_byte_stride: port_guest_mem.GuestMemSys.rd_u32(addr + 20u64)
+    })
+}
+
+pub fn BufferDesc.write_guest(d: BufferDesc, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_BUFFER_DESC_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, d.byte_width)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, d.usage)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8u64, d.bind_flags)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12u64, d.cpu_access_flags)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 16u64, d.misc_flags)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 20u64, d.structure_byte_stride)
+    true
+}
+
+/// `D3D11_TEXTURE1D_DESC` (32 B).
+@repr(C)
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct Texture1dDesc {
+    pub width: u32 = 0
+    pub mip_levels: u32 = 0
+    pub array_size: u32 = 0
+    pub format: u32 = 0
+    pub usage: u32 = 0
+    pub bind_flags: u32 = 0
+    pub cpu_access_flags: u32 = 0
+    pub misc_flags: u32 = 0
+}
+
+pub fn Texture1dDesc.read_guest(addr: u64) -> Option<Texture1dDesc> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_TEXTURE1D_DESC_SIZE) { return .None }
+    .Some(Texture1dDesc {
+        width: port_guest_mem.GuestMemSys.rd_u32(addr)
+        mip_levels: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64)
+        array_size: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64)
+        format: port_guest_mem.GuestMemSys.rd_u32(addr + 12u64)
+        usage: port_guest_mem.GuestMemSys.rd_u32(addr + 16u64)
+        bind_flags: port_guest_mem.GuestMemSys.rd_u32(addr + 20u64)
+        cpu_access_flags: port_guest_mem.GuestMemSys.rd_u32(addr + 24u64)
+        misc_flags: port_guest_mem.GuestMemSys.rd_u32(addr + 28u64)
+    })
+}
+
+pub fn Texture1dDesc.write_guest(d: Texture1dDesc, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_TEXTURE1D_DESC_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, d.width)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, d.mip_levels)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8u64, d.array_size)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12u64, d.format)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 16u64, d.usage)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 20u64, d.bind_flags)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 24u64, d.cpu_access_flags)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 28u64, d.misc_flags)
+    true
+}
+
+/// `D3D11_TEXTURE2D_DESC` (44 B).
+@repr(C)
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct Texture2dDesc {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub mip_levels: u32 = 0
+    pub array_size: u32 = 0
+    pub format: u32 = 0
+    pub sample_count: u32 = 1
+    pub sample_quality: u32 = 0
+    pub usage: u32 = 0
+    pub bind_flags: u32 = 0
+    pub cpu_access_flags: u32 = 0
+    pub misc_flags: u32 = 0
+}
+
+pub fn Texture2dDesc.read_guest(addr: u64) -> Option<Texture2dDesc> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_TEXTURE2D_DESC_SIZE) { return .None }
+    .Some(Texture2dDesc {
+        width: port_guest_mem.GuestMemSys.rd_u32(addr)
+        height: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64)
+        mip_levels: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64)
+        array_size: port_guest_mem.GuestMemSys.rd_u32(addr + 12u64)
+        format: port_guest_mem.GuestMemSys.rd_u32(addr + 16u64)
+        sample_count: port_guest_mem.GuestMemSys.rd_u32(addr + 20u64)
+        sample_quality: port_guest_mem.GuestMemSys.rd_u32(addr + 24u64)
+        usage: port_guest_mem.GuestMemSys.rd_u32(addr + 28u64)
+        bind_flags: port_guest_mem.GuestMemSys.rd_u32(addr + 32u64)
+        cpu_access_flags: port_guest_mem.GuestMemSys.rd_u32(addr + 36u64)
+        misc_flags: port_guest_mem.GuestMemSys.rd_u32(addr + 40u64)
+    })
+}
+
+pub fn Texture2dDesc.write_guest(d: Texture2dDesc, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_TEXTURE2D_DESC_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, d.width)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, d.height)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8u64, d.mip_levels)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12u64, d.array_size)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 16u64, d.format)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 20u64, d.sample_count)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 24u64, d.sample_quality)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 28u64, d.usage)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 32u64, d.bind_flags)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 36u64, d.cpu_access_flags)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 40u64, d.misc_flags)
+    true
+}
+
+/// `D3D11_TEXTURE3D_DESC` (36 B).
+@repr(C)
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct Texture3dDesc {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub depth: u32 = 0
+    pub mip_levels: u32 = 0
+    pub format: u32 = 0
+    pub usage: u32 = 0
+    pub bind_flags: u32 = 0
+    pub cpu_access_flags: u32 = 0
+    pub misc_flags: u32 = 0
+}
+
+pub fn Texture3dDesc.read_guest(addr: u64) -> Option<Texture3dDesc> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_TEXTURE3D_DESC_SIZE) { return .None }
+    .Some(Texture3dDesc {
+        width: port_guest_mem.GuestMemSys.rd_u32(addr)
+        height: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64)
+        depth: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64)
+        mip_levels: port_guest_mem.GuestMemSys.rd_u32(addr + 12u64)
+        format: port_guest_mem.GuestMemSys.rd_u32(addr + 16u64)
+        usage: port_guest_mem.GuestMemSys.rd_u32(addr + 20u64)
+        bind_flags: port_guest_mem.GuestMemSys.rd_u32(addr + 24u64)
+        cpu_access_flags: port_guest_mem.GuestMemSys.rd_u32(addr + 28u64)
+        misc_flags: port_guest_mem.GuestMemSys.rd_u32(addr + 32u64)
+    })
+}
+
+pub fn Texture3dDesc.write_guest(d: Texture3dDesc, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_TEXTURE3D_DESC_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, d.width)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, d.height)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8u64, d.depth)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12u64, d.mip_levels)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 16u64, d.format)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 20u64, d.usage)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 24u64, d.bind_flags)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 28u64, d.cpu_access_flags)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 32u64, d.misc_flags)
+    true
+}
+
+/// `D3D11_SUBRESOURCE_DATA` (16 B).
+@repr(C)
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct SubresourceData {
+    pub sys_mem: u64 = 0
+    pub sys_mem_pitch: u32 = 0
+    pub sys_mem_slice_pitch: u32 = 0
+}
+
+pub fn SubresourceData.read_guest(addr: u64) -> Option<SubresourceData> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_SUBRESOURCE_DATA_SIZE) { return .None }
+    .Some(SubresourceData {
+        sys_mem: port_guest_mem.GuestMemSys.rd_u64(addr)
+        sys_mem_pitch: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64)
+        sys_mem_slice_pitch: port_guest_mem.GuestMemSys.rd_u32(addr + 12u64)
+    })
+}
+
+pub fn SubresourceData.write_guest(d: SubresourceData, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_SUBRESOURCE_DATA_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, d.sys_mem)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8u64, d.sys_mem_pitch)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12u64, d.sys_mem_slice_pitch)
+    true
+}
+
+/// `D3D11_MAPPED_SUBRESOURCE` (16 B).
+@repr(C)
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct MappedSubresource {
+    pub data: u64 = 0
+    pub row_pitch: u32 = 0
+    pub depth_pitch: u32 = 0
+}
+
+pub fn MappedSubresource.read_guest(addr: u64) -> Option<MappedSubresource> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_MAPPED_SUBRESOURCE_SIZE) { return .None }
+    .Some(MappedSubresource {
+        data: port_guest_mem.GuestMemSys.rd_u64(addr)
+        row_pitch: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64)
+        depth_pitch: port_guest_mem.GuestMemSys.rd_u32(addr + 12u64)
+    })
+}
+
+pub fn MappedSubresource.write_guest(d: MappedSubresource, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_MAPPED_SUBRESOURCE_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, d.data)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8u64, d.row_pitch)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12u64, d.depth_pitch)
+    true
+}
+
+/// `D3D11_INPUT_ELEMENT_DESC` (32 B).
+@repr(C)
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct InputElementDescRaw {
+    pub semantic_name_va: u64 = 0
+    pub semantic_index: u32 = 0
+    pub format: u32 = 0
+    pub input_slot: u32 = 0
+    pub aligned_byte_offset: u32 = 0
+    pub input_slot_class: u32 = 0
+    pub instance_data_step_rate: u32 = 0
+}
+
+pub fn InputElementDescRaw.read_guest(addr: u64) -> Option<InputElementDescRaw> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_INPUT_ELEMENT_DESC_SIZE) { return .None }
+    .Some(InputElementDescRaw {
+        semantic_name_va: port_guest_mem.GuestMemSys.rd_u64(addr)
+        semantic_index: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64)
+        format: port_guest_mem.GuestMemSys.rd_u32(addr + 12u64)
+        input_slot: port_guest_mem.GuestMemSys.rd_u32(addr + 16u64)
+        aligned_byte_offset: port_guest_mem.GuestMemSys.rd_u32(addr + 20u64)
+        input_slot_class: port_guest_mem.GuestMemSys.rd_u32(addr + 24u64)
+        instance_data_step_rate: port_guest_mem.GuestMemSys.rd_u32(addr + 28u64)
+    })
+}
+
+pub fn InputElementDescRaw.write_guest(d: InputElementDescRaw, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_INPUT_ELEMENT_DESC_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, d.semantic_name_va)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8u64, d.semantic_index)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12u64, d.format)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 16u64, d.input_slot)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 20u64, d.aligned_byte_offset)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 24u64, d.input_slot_class)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 28u64, d.instance_data_step_rate)
+    true
+}
+
+/// Read `D3D11_BOX` (24 B) into `d3d12_resources.SubresourceBox`.
+pub fn read_guest_box(addr: u64) -> Option<d3d12_resources.SubresourceBox> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_BOX_SIZE) { return .None }
+    .Some(d3d12_resources.SubresourceBox {
+        left: port_guest_mem.GuestMemSys.rd_u32(addr)
+        top: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64)
+        front: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64)
+        right: port_guest_mem.GuestMemSys.rd_u32(addr + 12u64)
+        bottom: port_guest_mem.GuestMemSys.rd_u32(addr + 16u64)
+        back: port_guest_mem.GuestMemSys.rd_u32(addr + 20u64)
+    })
+}
+
+/// Write `d3d12_resources.SubresourceBox` as `D3D11_BOX` (24 B).
+pub fn write_guest_box(b: d3d12_resources.SubresourceBox, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_BOX_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, b.left)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, b.top)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8u64, b.front)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12u64, b.right)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 16u64, b.bottom)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 20u64, b.back)
+    true
+}
+
+/// Read `D3D11_VIEWPORT` (24 B) into `d3d12_types.Viewport`.
+pub fn read_guest_viewport(addr: u64) -> Option<d3d12_types.Viewport> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_VIEWPORT_SIZE) { return .None }
+    .Some(d3d12_types.Viewport {
+        x: port_guest_mem.GuestMemSys.rd_f32(addr)
+        y: port_guest_mem.GuestMemSys.rd_f32(addr + 4u64)
+        w: port_guest_mem.GuestMemSys.rd_f32(addr + 8u64)
+        h: port_guest_mem.GuestMemSys.rd_f32(addr + 12u64)
+        min_depth: port_guest_mem.GuestMemSys.rd_f32(addr + 16u64)
+        max_depth: port_guest_mem.GuestMemSys.rd_f32(addr + 20u64)
+    })
+}
+
+/// Write `d3d12_types.Viewport` as `D3D11_VIEWPORT` (24 B).
+pub fn write_guest_viewport(v: d3d12_types.Viewport, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_VIEWPORT_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_f32(addr, v.x)
+    port_guest_mem.GuestMemSys.wr_f32(addr + 4u64, v.y)
+    port_guest_mem.GuestMemSys.wr_f32(addr + 8u64, v.w)
+    port_guest_mem.GuestMemSys.wr_f32(addr + 12u64, v.h)
+    port_guest_mem.GuestMemSys.wr_f32(addr + 16u64, v.min_depth)
+    port_guest_mem.GuestMemSys.wr_f32(addr + 20u64, v.max_depth)
+    true
+}
+
+/// Read `D3D11_RECT` (16 B) into `d3d12_types.Rect`.
+pub fn read_guest_rect(addr: u64) -> Option<d3d12_types.Rect> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_RECT_SIZE) { return .None }
+    .Some(d3d12_types.Rect {
+        left: port_guest_mem.GuestMemSys.rd_u32(addr).to_i32()
+        top: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64).to_i32()
+        right: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64).to_i32()
+        bottom: port_guest_mem.GuestMemSys.rd_u32(addr + 12u64).to_i32()
+    })
+}
+
+/// Write `d3d12_types.Rect` as `D3D11_RECT` (16 B).
+pub fn write_guest_rect(r: d3d12_types.Rect, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_RECT_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, r.left.to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, r.top.to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8u64, r.right.to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12u64, r.bottom.to_u32())
+    true
+}
+
+// ---------------------------------------------------------------------------
+// View descriptors (exact `d3d11.h` layouts, <= 64 B)
+// ---------------------------------------------------------------------------
+
+/// `D3D11_SHADER_RESOURCE_VIEW_DESC` (24 B).
+@repr(C)
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct SrvDesc11 {
+    pub format: u32 = 0
+    pub view_dimension: u32 = 0
+    pub u: [u32; 4] = [0; 4]
+}
+
+pub fn SrvDesc11.read_guest(addr: u64) -> Option<SrvDesc11> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_SRV_DESC_SIZE) { return .None }
+    .Some(SrvDesc11 {
+        format: port_guest_mem.GuestMemSys.rd_u32(addr)
+        view_dimension: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64)
+        u: [
+            port_guest_mem.GuestMemSys.rd_u32(addr + 8u64),
+            port_guest_mem.GuestMemSys.rd_u32(addr + 12u64),
+            port_guest_mem.GuestMemSys.rd_u32(addr + 16u64),
+            port_guest_mem.GuestMemSys.rd_u32(addr + 20u64),
+        ]
+    })
+}
+
+pub fn SrvDesc11.write_guest(d: SrvDesc11, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_SRV_DESC_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, d.format)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, d.view_dimension)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8u64, d.u[0])
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12u64, d.u[1])
+    port_guest_mem.GuestMemSys.wr_u32(addr + 16u64, d.u[2])
+    port_guest_mem.GuestMemSys.wr_u32(addr + 20u64, d.u[3])
+    true
+}
+
+/// `D3D11_UNORDERED_ACCESS_VIEW_DESC` (20 B).
+@repr(C)
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct UavDesc11 {
+    pub format: u32 = 0
+    pub view_dimension: u32 = 0
+    pub u: [u32; 3] = [0; 3]
+}
+
+pub fn UavDesc11.read_guest(addr: u64) -> Option<UavDesc11> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_UAV_DESC_SIZE) { return .None }
+    .Some(UavDesc11 {
+        format: port_guest_mem.GuestMemSys.rd_u32(addr)
+        view_dimension: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64)
+        u: [
+            port_guest_mem.GuestMemSys.rd_u32(addr + 8u64),
+            port_guest_mem.GuestMemSys.rd_u32(addr + 12u64),
+            port_guest_mem.GuestMemSys.rd_u32(addr + 16u64),
+        ]
+    })
+}
+
+pub fn UavDesc11.write_guest(d: UavDesc11, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_UAV_DESC_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, d.format)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, d.view_dimension)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8u64, d.u[0])
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12u64, d.u[1])
+    port_guest_mem.GuestMemSys.wr_u32(addr + 16u64, d.u[2])
+    true
+}
+
+/// `D3D11_RENDER_TARGET_VIEW_DESC` (20 B).
+@repr(C)
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct RtvDesc11 {
+    pub format: u32 = 0
+    pub view_dimension: u32 = 0
+    pub u: [u32; 3] = [0; 3]
+}
+
+pub fn RtvDesc11.read_guest(addr: u64) -> Option<RtvDesc11> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_RTV_DESC_SIZE) { return .None }
+    .Some(RtvDesc11 {
+        format: port_guest_mem.GuestMemSys.rd_u32(addr)
+        view_dimension: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64)
+        u: [
+            port_guest_mem.GuestMemSys.rd_u32(addr + 8u64),
+            port_guest_mem.GuestMemSys.rd_u32(addr + 12u64),
+            port_guest_mem.GuestMemSys.rd_u32(addr + 16u64),
+        ]
+    })
+}
+
+pub fn RtvDesc11.write_guest(d: RtvDesc11, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_RTV_DESC_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, d.format)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, d.view_dimension)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8u64, d.u[0])
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12u64, d.u[1])
+    port_guest_mem.GuestMemSys.wr_u32(addr + 16u64, d.u[2])
+    true
+}
+
+/// `D3D11_DEPTH_STENCIL_VIEW_DESC` (24 B).
+@repr(C)
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct DsvDesc11 {
+    pub format: u32 = 0
+    pub view_dimension: u32 = 0
+    pub flags: u32 = 0
+    pub u: [u32; 3] = [0; 3]
+}
+
+pub fn DsvDesc11.read_guest(addr: u64) -> Option<DsvDesc11> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_DSV_DESC_SIZE) { return .None }
+    .Some(DsvDesc11 {
+        format: port_guest_mem.GuestMemSys.rd_u32(addr)
+        view_dimension: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64)
+        flags: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64)
+        u: [
+            port_guest_mem.GuestMemSys.rd_u32(addr + 12u64),
+            port_guest_mem.GuestMemSys.rd_u32(addr + 16u64),
+            port_guest_mem.GuestMemSys.rd_u32(addr + 20u64),
+        ]
+    })
+}
+
+pub fn DsvDesc11.write_guest(d: DsvDesc11, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_DSV_DESC_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, d.format)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, d.view_dimension)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8u64, d.flags)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12u64, d.u[0])
+    port_guest_mem.GuestMemSys.wr_u32(addr + 16u64, d.u[1])
+    port_guest_mem.GuestMemSys.wr_u32(addr + 20u64, d.u[2])
+    true
+}
+
+// ---------------------------------------------------------------------------
+// State descriptors (`D3D11_BLEND_DESC`, `RASTERIZER`, `DEPTH_STENCIL`, `SAMPLER`)
+// ---------------------------------------------------------------------------
+
+/// `D3D11_RENDER_TARGET_BLEND_DESC` (32 B).
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct RtBlendDesc11 {
+    pub blend_enable: i32 = 0
+    pub src_blend: u32 = d3d12_pipeline.BLEND_ONE
+    pub dest_blend: u32 = d3d12_pipeline.BLEND_ZERO
+    pub blend_op: u32 = d3d12_pipeline.BLEND_OP_ADD
+    pub src_blend_alpha: u32 = d3d12_pipeline.BLEND_ONE
+    pub dest_blend_alpha: u32 = d3d12_pipeline.BLEND_ZERO
+    pub blend_op_alpha: u32 = d3d12_pipeline.BLEND_OP_ADD
+    pub render_target_write_mask: u8 = d3d12_pipeline.COLOR_WRITE_ENABLE_ALL
+}
+
+pub fn RtBlendDesc11.default() -> RtBlendDesc11 { RtBlendDesc11 {} }
+
+/// `D3D11_BLEND_DESC` (264 B; intentionally omits `Copy`).
+@repr(C)
+@derive(Eq, Hash, Show)
+pub struct BlendDesc11 {
+    pub alpha_to_coverage_enable: i32 = 0
+    pub independent_blend_enable: i32 = 0
+    pub render_target: [RtBlendDesc11; 8] = [RtBlendDesc11 {}; 8]
+}
+
+pub fn BlendDesc11.default() -> BlendDesc11 { BlendDesc11 {} }
+
+pub fn BlendDesc11.read_guest(addr: u64) -> Option<BlendDesc11> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_BLEND_DESC_SIZE) { return .None }
+    let out = BlendDesc11 {
+        alpha_to_coverage_enable: port_guest_mem.GuestMemSys.rd_u32(addr).to_i32()
+        independent_blend_enable: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64).to_i32()
+        render_target: [RtBlendDesc11 {}; 8]
+    }
+    for i in 0u64..8u64 {
+        let base = addr + 8u64 + i * D3D11_RT_BLEND_DESC_SIZE
+        out.render_target[i] = RtBlendDesc11 {
+            blend_enable: port_guest_mem.GuestMemSys.rd_u32(base).to_i32()
+            src_blend: port_guest_mem.GuestMemSys.rd_u32(base + 4u64)
+            dest_blend: port_guest_mem.GuestMemSys.rd_u32(base + 8u64)
+            blend_op: port_guest_mem.GuestMemSys.rd_u32(base + 12u64)
+            src_blend_alpha: port_guest_mem.GuestMemSys.rd_u32(base + 16u64)
+            dest_blend_alpha: port_guest_mem.GuestMemSys.rd_u32(base + 20u64)
+            blend_op_alpha: port_guest_mem.GuestMemSys.rd_u32(base + 24u64)
+            render_target_write_mask: port_guest_mem.GuestMemSys.rd_u8(base + 28u64)
+        }
+    }
+    .Some(out)
+}
+
+pub fn BlendDesc11.write_guest(d: BlendDesc11, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_BLEND_DESC_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, d.alpha_to_coverage_enable.to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, d.independent_blend_enable.to_u32())
+    for i in 0u64..8u64 {
+        let base = addr + 8u64 + i * D3D11_RT_BLEND_DESC_SIZE
+        let r = d.render_target[i]
+        port_guest_mem.GuestMemSys.wr_u32(base, r.blend_enable.to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(base + 4u64, r.src_blend)
+        port_guest_mem.GuestMemSys.wr_u32(base + 8u64, r.dest_blend)
+        port_guest_mem.GuestMemSys.wr_u32(base + 12u64, r.blend_op)
+        port_guest_mem.GuestMemSys.wr_u32(base + 16u64, r.src_blend_alpha)
+        port_guest_mem.GuestMemSys.wr_u32(base + 20u64, r.dest_blend_alpha)
+        port_guest_mem.GuestMemSys.wr_u32(base + 24u64, r.blend_op_alpha)
+        port_guest_mem.GuestMemSys.wr_u8(base + 28u64, r.render_target_write_mask)
+        port_guest_mem.GuestMemSys.wr_u8(base + 29u64, 0u8)
+        port_guest_mem.GuestMemSys.wr_u8(base + 30u64, 0u8)
+        port_guest_mem.GuestMemSys.wr_u8(base + 31u64, 0u8)
+    }
+    true
+}
+
+pub fn BlendDesc11.to_d3d12(d: BlendDesc11) -> d3d12_pipeline.BlendDesc {
+    let out = d3d12_pipeline.BlendDesc {
+        alpha_to_coverage_enable: d.alpha_to_coverage_enable
+        independent_blend_enable: d.independent_blend_enable
+        render_target: [d3d12_pipeline.RenderTargetBlendDesc {}; 8]
+    }
+    for i in 0u64..8u64 {
+        let r = d.render_target[i]
+        out.render_target[i] = d3d12_pipeline.RenderTargetBlendDesc {
+            blend_enable: r.blend_enable
+            logic_op_enable: 0
+            src_blend: r.src_blend
+            dest_blend: r.dest_blend
+            blend_op: r.blend_op
+            src_blend_alpha: r.src_blend_alpha
+            dest_blend_alpha: r.dest_blend_alpha
+            blend_op_alpha: r.blend_op_alpha
+            logic_op: d3d12_pipeline.LOGIC_OP_NOOP
+            render_target_write_mask: r.render_target_write_mask
+        }
+    }
+    out
+}
+
+/// `D3D11_RASTERIZER_DESC` (40 B).
+@repr(C)
+@derive(Copy, Show)
+pub struct RasterizerDesc11 {
+    pub fill_mode: u32 = d3d12_pipeline.FILL_MODE_SOLID
+    pub cull_mode: u32 = d3d12_pipeline.CULL_MODE_BACK
+    pub front_counter_clockwise: i32 = 0
+    pub depth_bias: i32 = 0
+    pub depth_bias_clamp: f32 = 0.0f32
+    pub slope_scaled_depth_bias: f32 = 0.0f32
+    pub depth_clip_enable: i32 = 1
+    pub scissor_enable: i32 = 0
+    pub multisample_enable: i32 = 0
+    pub antialiased_line_enable: i32 = 0
+}
+
+pub fn RasterizerDesc11.default() -> RasterizerDesc11 { RasterizerDesc11 {} }
+
+pub fn RasterizerDesc11.read_guest(addr: u64) -> Option<RasterizerDesc11> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_RASTERIZER_DESC_SIZE) { return .None }
+    .Some(RasterizerDesc11 {
+        fill_mode: port_guest_mem.GuestMemSys.rd_u32(addr)
+        cull_mode: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64)
+        front_counter_clockwise: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64).to_i32()
+        depth_bias: port_guest_mem.GuestMemSys.rd_u32(addr + 12u64).to_i32()
+        depth_bias_clamp: port_guest_mem.GuestMemSys.rd_f32(addr + 16u64)
+        slope_scaled_depth_bias: port_guest_mem.GuestMemSys.rd_f32(addr + 20u64)
+        depth_clip_enable: port_guest_mem.GuestMemSys.rd_u32(addr + 24u64).to_i32()
+        scissor_enable: port_guest_mem.GuestMemSys.rd_u32(addr + 28u64).to_i32()
+        multisample_enable: port_guest_mem.GuestMemSys.rd_u32(addr + 32u64).to_i32()
+        antialiased_line_enable: port_guest_mem.GuestMemSys.rd_u32(addr + 36u64).to_i32()
+    })
+}
+
+pub fn RasterizerDesc11.write_guest(d: RasterizerDesc11, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_RASTERIZER_DESC_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, d.fill_mode)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, d.cull_mode)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8u64, d.front_counter_clockwise.to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12u64, d.depth_bias.to_u32())
+    port_guest_mem.GuestMemSys.wr_f32(addr + 16u64, d.depth_bias_clamp)
+    port_guest_mem.GuestMemSys.wr_f32(addr + 20u64, d.slope_scaled_depth_bias)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 24u64, d.depth_clip_enable.to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 28u64, d.scissor_enable.to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 32u64, d.multisample_enable.to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 36u64, d.antialiased_line_enable.to_u32())
+    true
+}
+
+pub fn RasterizerDesc11.to_d3d12(d: RasterizerDesc11) -> d3d12_pipeline.RasterizerDesc {
+    d3d12_pipeline.RasterizerDesc {
+        fill_mode: d.fill_mode
+        cull_mode: d.cull_mode
+        front_counter_clockwise: d.front_counter_clockwise
+        depth_bias: d.depth_bias
+        depth_bias_clamp: d.depth_bias_clamp
+        slope_scaled_depth_bias: d.slope_scaled_depth_bias
+        depth_clip_enable: d.depth_clip_enable
+        multisample_enable: d.multisample_enable
+        antialiased_line_enable: d.antialiased_line_enable
+        forced_sample_count: 0u32
+        conservative_raster: d3d12_pipeline.CONSERVATIVE_RASTER_OFF
+    }
+}
+
+/// Read `D3D11_DEPTH_STENCIL_DESC` (52 B) into `d3d12_pipeline.D3dDepthStencilDesc`.
+pub fn read_guest_depth_stencil_desc(addr: u64) -> Option<d3d12_pipeline.D3dDepthStencilDesc> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_DEPTH_STENCIL_DESC_SIZE) { return .None }
+    .Some(d3d12_pipeline.D3dDepthStencilDesc {
+        depth_enable: port_guest_mem.GuestMemSys.rd_u32(addr).to_i32()
+        depth_write_mask: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64)
+        depth_func: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64)
+        stencil_enable: port_guest_mem.GuestMemSys.rd_u32(addr + 12u64).to_i32()
+        stencil_read_mask: port_guest_mem.GuestMemSys.rd_u8(addr + 16u64)
+        stencil_write_mask: port_guest_mem.GuestMemSys.rd_u8(addr + 17u64)
+        front_face: d3d12_pipeline.DepthStencilOpDesc {
+            stencil_fail_op: port_guest_mem.GuestMemSys.rd_u32(addr + 20u64)
+            stencil_depth_fail_op: port_guest_mem.GuestMemSys.rd_u32(addr + 24u64)
+            stencil_pass_op: port_guest_mem.GuestMemSys.rd_u32(addr + 28u64)
+            stencil_func: port_guest_mem.GuestMemSys.rd_u32(addr + 32u64)
+        }
+        back_face: d3d12_pipeline.DepthStencilOpDesc {
+            stencil_fail_op: port_guest_mem.GuestMemSys.rd_u32(addr + 36u64)
+            stencil_depth_fail_op: port_guest_mem.GuestMemSys.rd_u32(addr + 40u64)
+            stencil_pass_op: port_guest_mem.GuestMemSys.rd_u32(addr + 44u64)
+            stencil_func: port_guest_mem.GuestMemSys.rd_u32(addr + 48u64)
+        }
+    })
+}
+
+/// Write `d3d12_pipeline.D3dDepthStencilDesc` as `D3D11_DEPTH_STENCIL_DESC` (52 B).
+pub fn write_guest_depth_stencil_desc(d: d3d12_pipeline.D3dDepthStencilDesc, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_DEPTH_STENCIL_DESC_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, d.depth_enable.to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, d.depth_write_mask)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8u64, d.depth_func)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12u64, d.stencil_enable.to_u32())
+    port_guest_mem.GuestMemSys.wr_u8(addr + 16u64, d.stencil_read_mask)
+    port_guest_mem.GuestMemSys.wr_u8(addr + 17u64, d.stencil_write_mask)
+    port_guest_mem.GuestMemSys.wr_u8(addr + 18u64, 0u8)
+    port_guest_mem.GuestMemSys.wr_u8(addr + 19u64, 0u8)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 20u64, d.front_face.stencil_fail_op)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 24u64, d.front_face.stencil_depth_fail_op)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 28u64, d.front_face.stencil_pass_op)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 32u64, d.front_face.stencil_func)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 36u64, d.back_face.stencil_fail_op)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 40u64, d.back_face.stencil_depth_fail_op)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 44u64, d.back_face.stencil_pass_op)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 48u64, d.back_face.stencil_func)
+    true
+}
+
+/// Read `D3D11_SAMPLER_DESC` (52 B) into `d3d12_resources.SamplerDesc`.
+pub fn read_guest_sampler_desc(addr: u64) -> Option<d3d12_resources.SamplerDesc> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_SAMPLER_DESC_SIZE) { return .None }
+    .Some(d3d12_resources.SamplerDesc {
+        filter: port_guest_mem.GuestMemSys.rd_u32(addr)
+        address_u: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64)
+        address_v: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64)
+        address_w: port_guest_mem.GuestMemSys.rd_u32(addr + 12u64)
+        mip_lod_bias: port_guest_mem.GuestMemSys.rd_f32(addr + 16u64)
+        max_anisotropy: port_guest_mem.GuestMemSys.rd_u32(addr + 20u64)
+        comparison_func: port_guest_mem.GuestMemSys.rd_u32(addr + 24u64)
+        border_color: [
+            port_guest_mem.GuestMemSys.rd_f32(addr + 28u64),
+            port_guest_mem.GuestMemSys.rd_f32(addr + 32u64),
+            port_guest_mem.GuestMemSys.rd_f32(addr + 36u64),
+            port_guest_mem.GuestMemSys.rd_f32(addr + 40u64),
+        ]
+        min_lod: port_guest_mem.GuestMemSys.rd_f32(addr + 44u64)
+        max_lod: port_guest_mem.GuestMemSys.rd_f32(addr + 48u64)
+    })
+}
+
+/// Write `d3d12_resources.SamplerDesc` as `D3D11_SAMPLER_DESC` (52 B).
+pub fn write_guest_sampler_desc(d: d3d12_resources.SamplerDesc, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !guest_range_ok(addr, D3D11_SAMPLER_DESC_SIZE) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, d.filter)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, d.address_u)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8u64, d.address_v)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12u64, d.address_w)
+    port_guest_mem.GuestMemSys.wr_f32(addr + 16u64, d.mip_lod_bias)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 20u64, d.max_anisotropy)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 24u64, d.comparison_func)
+    port_guest_mem.GuestMemSys.wr_f32(addr + 28u64, d.border_color[0])
+    port_guest_mem.GuestMemSys.wr_f32(addr + 32u64, d.border_color[1])
+    port_guest_mem.GuestMemSys.wr_f32(addr + 36u64, d.border_color[2])
+    port_guest_mem.GuestMemSys.wr_f32(addr + 40u64, d.border_color[3])
+    port_guest_mem.GuestMemSys.wr_f32(addr + 44u64, d.min_lod)
+    port_guest_mem.GuestMemSys.wr_f32(addr + 48u64, d.max_lod)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Feature-level & topology helpers
+// ---------------------------------------------------------------------------
+
+pub fn is_supported_feature_level(fl: u32) -> bool {
+    fl is D3D_FEATURE_LEVEL_11_1
+        | D3D_FEATURE_LEVEL_11_0
+        | D3D_FEATURE_LEVEL_10_1
+        | D3D_FEATURE_LEVEL_10_0
+        | D3D_FEATURE_LEVEL_9_3
+        | D3D_FEATURE_LEVEL_9_2
+        | D3D_FEATURE_LEVEL_9_1
+}
+
+/// Map `D3D_PRIMITIVE_TOPOLOGY` to `D3D12_PRIMITIVE_TOPOLOGY_TYPE` for PSO synthesis.
+pub fn topology_to_type(topo: u32) -> u32 {
+    match topo {
+        D3D11_PRIMITIVE_TOPOLOGY_POINTLIST => d3d12_types.TOPO_TYPE_POINT
+        D3D11_PRIMITIVE_TOPOLOGY_LINELIST
+        | D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP
+        | D3D11_PRIMITIVE_TOPOLOGY_LINELIST_ADJ
+        | D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ => d3d12_types.TOPO_TYPE_LINE
+        D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
+        | D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP
+        | D3D11_PRIMITIVE_TOPOLOGY_TRIANGLEFAN
+        | D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ
+        | D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ => d3d12_types.TOPO_TYPE_TRIANGLE
+        _ => if topo >= d3d12_types.TOPO_PATCHLIST_1 && topo <= d3d12_types.TOPO_PATCHLIST_32 {
+            d3d12_types.TOPO_TYPE_PATCH
+        } else {
+            d3d12_types.TOPO_TYPE_UNDEFINED
+        }
+    }
+}

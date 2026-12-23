@@ -1,0 +1,1676 @@
+/// `d3d11.dll` creation entry points (`D3D11CreateDevice`,
+/// `D3D11CreateDeviceAndSwapChain`) and `ID3D11Device` COM methods (exact
+/// Windows x64 vtable: 43 slots, `0..=42`, verified against `d3d11.h`).
+namespace win32_d3d11
+
+// ---------------------------------------------------------------------------
+// ID3D11Device vtable slot indices (0..=42)
+// ---------------------------------------------------------------------------
+
+pub const DEV_QUERY_INTERFACE: u64 = 0
+pub const DEV_ADD_REF: u64 = 1
+pub const DEV_RELEASE: u64 = 2
+pub const DEV_CREATE_BUFFER: u64 = 3
+pub const DEV_CREATE_TEXTURE1D: u64 = 4
+pub const DEV_CREATE_TEXTURE2D: u64 = 5
+pub const DEV_CREATE_TEXTURE3D: u64 = 6
+pub const DEV_CREATE_SRV: u64 = 7
+pub const DEV_CREATE_UAV: u64 = 8
+pub const DEV_CREATE_RTV: u64 = 9
+pub const DEV_CREATE_DSV: u64 = 10
+pub const DEV_CREATE_INPUT_LAYOUT: u64 = 11
+pub const DEV_CREATE_VERTEX_SHADER: u64 = 12
+pub const DEV_CREATE_GEOMETRY_SHADER: u64 = 13
+pub const DEV_CREATE_GEOMETRY_SHADER_SO: u64 = 14
+pub const DEV_CREATE_PIXEL_SHADER: u64 = 15
+pub const DEV_CREATE_HULL_SHADER: u64 = 16
+pub const DEV_CREATE_DOMAIN_SHADER: u64 = 17
+pub const DEV_CREATE_COMPUTE_SHADER: u64 = 18
+pub const DEV_CREATE_CLASS_LINKAGE: u64 = 19
+pub const DEV_CREATE_BLEND_STATE: u64 = 20
+pub const DEV_CREATE_DEPTH_STENCIL_STATE: u64 = 21
+pub const DEV_CREATE_RASTERIZER_STATE: u64 = 22
+pub const DEV_CREATE_SAMPLER_STATE: u64 = 23
+pub const DEV_CREATE_QUERY: u64 = 24
+pub const DEV_CREATE_PREDICATE: u64 = 25
+pub const DEV_CREATE_COUNTER: u64 = 26
+pub const DEV_CREATE_DEFERRED_CONTEXT: u64 = 27
+pub const DEV_OPEN_SHARED_RESOURCE: u64 = 28
+pub const DEV_CHECK_FORMAT_SUPPORT: u64 = 29
+pub const DEV_CHECK_MULTISAMPLE_QUALITY_LEVELS: u64 = 30
+pub const DEV_CHECK_COUNTER_INFO: u64 = 31
+pub const DEV_CHECK_COUNTER: u64 = 32
+pub const DEV_CHECK_FEATURE_SUPPORT: u64 = 33
+pub const DEV_GET_PRIVATE_DATA: u64 = 34
+pub const DEV_SET_PRIVATE_DATA: u64 = 35
+pub const DEV_SET_PRIVATE_DATA_INTERFACE: u64 = 36
+pub const DEV_GET_FEATURE_LEVEL: u64 = 37
+pub const DEV_GET_CREATION_FLAGS: u64 = 38
+pub const DEV_GET_DEVICE_REMOVED_REASON: u64 = 39
+pub const DEV_GET_IMMEDIATE_CONTEXT: u64 = 40
+pub const DEV_SET_EXCEPTION_MODE: u64 = 41
+pub const DEV_GET_EXCEPTION_MODE: u64 = 42
+
+// ---------------------------------------------------------------------------
+// Helpers: feature level negotiation, staging uploads, descriptor conversion
+// ---------------------------------------------------------------------------
+
+priv fn negotiate_feature_level(
+    levels_va: u64,
+    n_levels: u32,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if levels_va == 0u64 {
+        return if n_levels == 0u32 { .Some(D3D_FEATURE_LEVEL_11_1) } else { .None }
+    }
+    if n_levels == 0u32 {
+        return .Some(D3D_FEATURE_LEVEL_11_1)
+    }
+    if n_levels > 64u32 {
+        return .None
+    }
+    let bytes = n_levels.to_u64() * 4u64
+    if !guest_range_ok(levels_va, bytes) {
+        return .None
+    }
+    for i in 0u64..n_levels.to_u64() {
+        let fl = port_guest_mem.GuestMemSys.rd_u32(levels_va + i * 4u64)
+        if is_supported_feature_level(fl) {
+            return .Some(fl)
+        }
+    }
+    .None
+}
+
+priv fn validate_usage_flags(
+    usage: u32,
+    bind_flags: u32,
+    cpu_access: u32,
+    has_init: bool,
+) -> u32 {
+    if usage > D3D11_USAGE_STAGING {
+        return E_INVALIDARG
+    }
+    if (cpu_access & (std.u32.MAX ^ (D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE))) != 0u32 {
+        return E_INVALIDARG
+    }
+    match usage {
+        D3D11_USAGE_DEFAULT => {
+            if cpu_access != 0u32 { return E_INVALIDARG }
+        }
+        D3D11_USAGE_IMMUTABLE => {
+            if !has_init || cpu_access != 0u32 { return E_INVALIDARG }
+            let forbidden = D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL
+                | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_STREAM_OUTPUT
+            if (bind_flags & forbidden) != 0u32 { return E_INVALIDARG }
+        }
+        D3D11_USAGE_DYNAMIC => {
+            if (cpu_access & D3D11_CPU_ACCESS_WRITE) == 0u32 || (cpu_access & D3D11_CPU_ACCESS_READ) != 0u32 {
+                return E_INVALIDARG
+            }
+            if (bind_flags & D3D11_BIND_UNORDERED_ACCESS) != 0u32 {
+                return E_INVALIDARG
+            }
+        }
+        D3D11_USAGE_STAGING => {
+            if bind_flags != 0u32 || cpu_access == 0u32 { return E_INVALIDARG }
+        }
+        _ => return E_INVALIDARG
+    }
+    S_OK
+}
+
+priv fn bind_flags_to_d12_tex_flags(bind_flags: u32) -> u32 {
+    let f: u32 = d3d12_types.RESOURCE_FLAG_NONE
+    if (bind_flags & D3D11_BIND_RENDER_TARGET) != 0u32 {
+        f |= d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET
+    }
+    if (bind_flags & D3D11_BIND_DEPTH_STENCIL) != 0u32 {
+        f |= d3d12_types.RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+        if (bind_flags & D3D11_BIND_SHADER_RESOURCE) == 0u32 {
+            f |= d3d12_types.RESOURCE_FLAG_DENY_SHADER_RESOURCE
+        }
+    }
+    if (bind_flags & D3D11_BIND_UNORDERED_ACCESS) != 0u32 {
+        f |= d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+    }
+    f
+}
+
+priv fn create_upload_buffer(
+    mut st: D3d11State,
+    size: u64,
+    label: str,
+) -> Result<d3d12_resources.ResourceId, u32> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let desc = d3d12_resources.buffer_desc(std.num.max(size, 1u64), d3d12_types.RESOURCE_FLAG_NONE)
+    match (try st.dev.create_committed_resource(
+        d3d12_resources.heap_props_upload(),
+        d3d12_resources.HEAP_FLAG_NONE,
+        desc,
+        d3d12_resources.STATE_GENERIC_READ,
+        .None,
+        label,
+    )) {
+        .Ok(id) => .Ok(id)
+        .Err(e) => .Err(e.to_hresult())
+    }
+}
+
+priv fn create_readback_buffer(
+    mut st: D3d11State,
+    size: u64,
+    label: str,
+) -> Result<d3d12_resources.ResourceId, u32> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let desc = d3d12_resources.buffer_desc(std.num.max(size, 1u64), d3d12_types.RESOURCE_FLAG_NONE)
+    match (try st.dev.create_committed_resource(
+        d3d12_resources.heap_props_readback(),
+        d3d12_resources.HEAP_FLAG_NONE,
+        desc,
+        d3d12_resources.STATE_COPY_DEST,
+        .None,
+        label,
+    )) {
+        .Ok(id) => .Ok(id)
+        .Err(e) => .Err(e.to_hresult())
+    }
+}
+
+priv fn copy_guest_to_linear_buffer(
+    st: D3d11State,
+    buf_id: d3d12_resources.ResourceId,
+    dst_offset: u64,
+    src_va: u64,
+    len: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return S_OK }
+    if src_va == 0u64 || !guest_range_ok(src_va, len) { return E_INVALIDARG }
+    let tmp = Vec.zeroed_u8(len)
+    if (try port_guest_mem.read_into(src_va, mut tmp.view_of_mut())) is .Err(_) {
+        return E_INVALIDARG
+    }
+    match (try st.dev.write_buffer(buf_id, dst_offset, tmp.view_of())) {
+        .Ok(_) => S_OK
+        .Err(e) => e.to_hresult()
+    }
+}
+
+priv fn populate_linear_subresources_from_init(
+    st: D3d11State,
+    buf_id: d3d12_resources.ResourceId,
+    layouts: [d3d12_types.SubresourceLayout],
+    init_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let n = layouts.len()
+    let arr_bytes = n * D3D11_SUBRESOURCE_DATA_SIZE
+    if init_va == 0u64 || !guest_range_ok(init_va, arr_bytes) {
+        return E_INVALIDARG
+    }
+    for s in 0u64..n {
+        let .Some(sd) = SubresourceData.read_guest(init_va + s * D3D11_SUBRESOURCE_DATA_SIZE) else {
+            return E_INVALIDARG
+        }
+        if sd.sys_mem == 0u64 { return E_INVALIDARG }
+        let lay = layouts[s]
+        let fp = lay.footprint
+        let row_bytes = lay.row_size
+        let rows = lay.num_rows.to_u64()
+        let depth = fp.depth.to_u64()
+        let dst_pitch = fp.row_pitch.to_u64()
+        let dst_slice_pitch = dst_pitch * rows
+        let src_pitch = if sd.sys_mem_pitch == 0u32 { row_bytes } else { sd.sys_mem_pitch.to_u64() }
+        if (rows > 1u64 || depth > 1u64) && src_pitch < row_bytes {
+            return E_INVALIDARG
+        }
+        let src_slice_pitch = if sd.sys_mem_slice_pitch == 0u32 {
+            src_pitch * rows
+        } else {
+            sd.sys_mem_slice_pitch.to_u64()
+        }
+        if depth > 1u64 && src_slice_pitch < src_pitch * rows {
+            return E_INVALIDARG
+        }
+        let row_buf = Vec.zeroed_u8(row_bytes)
+        for z in 0u64..depth {
+            let .Ok(z_src) = (try port_bytes.checked_mul_u64(z, src_slice_pitch)) else { return E_INVALIDARG }
+            let .Ok(z_dst) = (try port_bytes.checked_mul_u64(z, dst_slice_pitch)) else { return E_INVALIDARG }
+            for y in 0u64..rows {
+                let .Ok(y_src) = (try port_bytes.checked_mul_u64(y, src_pitch)) else { return E_INVALIDARG }
+                let .Ok(y_dst) = (try port_bytes.checked_mul_u64(y, dst_pitch)) else { return E_INVALIDARG }
+                let .Ok(rel_src) = (try port_bytes.checked_add_u64(z_src, y_src)) else { return E_INVALIDARG }
+                let .Ok(src_row_va) = (try port_bytes.checked_add_u64(sd.sys_mem, rel_src)) else { return E_INVALIDARG }
+                if !guest_range_ok(src_row_va, row_bytes) { return E_INVALIDARG }
+                if (try port_guest_mem.read_into(src_row_va, mut row_buf.view_of_mut())) is .Err(_) {
+                    return E_INVALIDARG
+                }
+                let dst_off = fp.offset + z_dst + y_dst
+                if (try st.dev.write_buffer(buf_id, dst_off, row_buf.view_of())) is .Err(e) {
+                    return e.to_hresult()
+                }
+            }
+        }
+    }
+    S_OK
+}
+
+priv fn resolve_mips(requested: u32, w: u32, h: u32, d: u32) -> u32 {
+    if requested != 0u32 { return requested }
+    let m = std.num.max(std.num.max(w, h), d).to_u64()
+    if m == 0u64 { return 1u32 }
+    (64u64 - std.u64.leading_zeros(m)).to_u32()
+}
+
+priv fn d3d11_create_texture_common(
+    mut st: D3d11State,
+    kind_data: ResourceKindData,
+    d12_desc: d3d12_types.ResourceDesc,
+    usage: u32,
+    bind_flags: u32,
+    cpu_access: u32,
+    num_subs: u32,
+    init_va: u64,
+    pp_out_va: u64,
+    com_kind: ComKind,
+    label: str,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let v_hr = validate_usage_flags(usage, bind_flags, cpu_access, init_va != 0u64)
+    if v_hr != S_OK { return v_hr }
+    let (layouts, total_bytes) = match (try d3d12_resources.get_copyable_footprints(d12_desc, 0u32, num_subs, 0u64)) {
+        .Ok(v) => v
+        .Err(e) => return e.to_hresult()
+    }
+    if pp_out_va == 0u64 {
+        return S_FALSE
+    }
+    if usage == D3D11_USAGE_STAGING {
+        let rb_id = match create_readback_buffer(mut st, total_bytes, label) {
+            .Ok(id) => id
+            .Err(hr) => return hr
+        }
+        if init_va != 0u64 {
+            let phr = populate_linear_subresources_from_init(st, rb_id, layouts.view_of(), init_va)
+            if phr != S_OK {
+                st.destroy_res_quiet(rb_id)
+                return phr
+            }
+        }
+        let rdata = ResourceData {
+            res_id: rb_id
+            staging_id: .None
+            is_linear_staging_tex: true
+            is_default_heap: false
+            physical_bytes: total_bytes
+            eviction_priority: 0x7800_0000u32
+            kind: kind_data
+            d12_desc
+            footprints: move layouts
+            mapped: []
+        }
+        let payload = match com_kind {
+            .Texture1D => ComPayload.Texture1D(move rdata)
+            .Texture2D => ComPayload.Texture2D(move rdata)
+            _ => ComPayload.Texture3D(move rdata)
+        }
+        let .Some((_, va)) = com_alloc_object(mut st, move payload) else {
+            st.destroy_res_quiet(rb_id)
+            return E_OUTOFMEMORY
+        }
+        let _ = guest_wr_u64(pp_out_va, va)
+        return S_OK
+    }
+
+    let init_state = if init_va != 0u64 {
+        d3d12_resources.STATE_COPY_DEST
+    } else if (bind_flags & D3D11_BIND_RENDER_TARGET) != 0u32 {
+        d3d12_resources.STATE_RENDER_TARGET
+    } else if (bind_flags & D3D11_BIND_DEPTH_STENCIL) != 0u32 {
+        d3d12_resources.STATE_DEPTH_WRITE
+    } else if (bind_flags & D3D11_BIND_UNORDERED_ACCESS) != 0u32 {
+        d3d12_resources.STATE_UNORDERED_ACCESS
+    } else {
+        d3d12_resources.STATE_COMMON
+    }
+    let tex_id = match (try st.dev.create_committed_resource(
+        d3d12_resources.heap_props_default(),
+        d3d12_resources.HEAP_FLAG_NONE,
+        d12_desc,
+        init_state,
+        .None,
+        label,
+    )) {
+        .Ok(id) => id
+        .Err(e) => return e.to_hresult()
+    }
+    if init_va != 0u64 {
+        let up_id = match create_upload_buffer(mut st, total_bytes, "d3d11-tex-init-upload") {
+            .Ok(id) => id
+            .Err(hr) => {
+                st.retire_resource(tex_id)
+                return hr
+            }
+        }
+        let phr = populate_linear_subresources_from_init(st, up_id, layouts.view_of(), init_va)
+        if phr != S_OK {
+            st.retire_resource(up_id)
+            st.retire_resource(tex_id)
+            return phr
+        }
+        for s in 0u32..num_subs {
+            let dst_loc = d3d12_cmdlist.TextureCopyLocation.subresource(tex_id, s)
+            let src_loc = d3d12_cmdlist.TextureCopyLocation.footprint(up_id, layouts[s.to_u64()].footprint)
+            if (try st.rt.copy_texture_region(st.dev, st.cmdlist_id, dst_loc, 0u32, 0u32, 0u32, src_loc, .None)) is .Err(e) {
+                st.retire_resource(up_id)
+                st.retire_resource(tex_id)
+                return e.to_hresult()
+            }
+        }
+        st.has_pending_cmds = true
+        st.pending_staging.push(up_id)
+    }
+    let staging_opt: Option<d3d12_resources.ResourceId> = if usage == D3D11_USAGE_DYNAMIC {
+        match create_upload_buffer(mut st, total_bytes, "d3d11-tex-dynamic-staging") {
+            .Ok(sid) => .Some(sid)
+            .Err(hr) => {
+                st.retire_resource(tex_id)
+                return hr
+            }
+        }
+    } else {
+        .None
+    }
+    let rdata = ResourceData {
+        res_id: tex_id
+        staging_id: staging_opt
+        is_linear_staging_tex: false
+        is_default_heap: true
+        physical_bytes: total_bytes
+        eviction_priority: 0x7800_0000u32
+        kind: kind_data
+        d12_desc
+        footprints: move layouts
+        mapped: []
+    }
+    let payload = match com_kind {
+        .Texture1D => ComPayload.Texture1D(move rdata)
+        .Texture2D => ComPayload.Texture2D(move rdata)
+        _ => ComPayload.Texture3D(move rdata)
+    }
+    let .Some((_, va)) = com_alloc_object(mut st, move payload) else {
+        if staging_opt is .Some(sid) { st.retire_resource(sid) }
+        st.retire_resource(tex_id)
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(pp_out_va, va)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// DLL Exports: D3D11CreateDevice & D3D11CreateDeviceAndSwapChain
+// ---------------------------------------------------------------------------
+
+/// `D3D11CreateDevice`.
+pub fn d3d11_create_device(
+    mut st: D3d11State,
+    adapter_va: u64,
+    driver_type: u32,
+    _software: u64,
+    flags: u32,
+    levels_va: u64,
+    n_levels: u32,
+    _sdk_version: u32,
+    pp_device_va: u64,
+    p_feature_level_va: u64,
+    pp_ctx_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if pp_device_va != 0u64 { let _ = guest_wr_u64(pp_device_va, 0u64) }
+    if pp_ctx_va != 0u64 { let _ = guest_wr_u64(pp_ctx_va, 0u64) }
+    if p_feature_level_va != 0u64 { let _ = guest_wr_u32(p_feature_level_va, 0u32) }
+    if st.destroyed { return DXGI_ERROR_DEVICE_REMOVED }
+    if driver_type > D3D_DRIVER_TYPE_WARP { return E_INVALIDARG }
+    if adapter_va == 0u64 && driver_type == D3D_DRIVER_TYPE_UNKNOWN { return E_INVALIDARG }
+    let .Some(chosen) = negotiate_feature_level(levels_va, n_levels) else { return E_INVALIDARG }
+    if p_feature_level_va != 0u64 { let _ = guest_wr_u32(p_feature_level_va, chosen) }
+    if pp_device_va == 0u64 && pp_ctx_va == 0u64 {
+        return S_FALSE
+    }
+    st.feature_level = chosen
+    st.creation_flags = flags
+    let dev_va: u64 = if pp_device_va != 0u64 {
+        let .Some((_, va)) = com_alloc_object(mut st, .Device) else { return E_OUTOFMEMORY }
+        st.primary_device_va = va
+        let _ = guest_wr_u64(pp_device_va, va)
+        va
+    } else {
+        0u64
+    }
+    if pp_ctx_va != 0u64 {
+        let .Some((_, cva)) = com_alloc_object(mut st, .Context) else {
+            if dev_va != 0u64 {
+                let _ = com_release(mut st, dev_va)
+                let _ = guest_wr_u64(pp_device_va, 0u64)
+            }
+            return E_OUTOFMEMORY
+        }
+        st.immediate_ctx_va = cva
+        let _ = guest_wr_u64(pp_ctx_va, cva)
+    }
+    S_OK
+}
+
+/// `D3D11CreateDeviceAndSwapChain` (creates a headless swapchain via `win32_dxgi`).
+pub fn d3d11_create_device_and_swap_chain(
+    mut st: D3d11State,
+    adapter_va: u64,
+    driver_type: u32,
+    software: u64,
+    flags: u32,
+    levels_va: u64,
+    n_levels: u32,
+    sdk_version: u32,
+    p_sc_desc_va: u64,
+    pp_sc_va: u64,
+    pp_device_va: u64,
+    p_feature_level_va: u64,
+    pp_ctx_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if pp_sc_va != 0u64 { let _ = guest_wr_u64(pp_sc_va, 0u64) }
+    if pp_device_va != 0u64 { let _ = guest_wr_u64(pp_device_va, 0u64) }
+    if pp_ctx_va != 0u64 { let _ = guest_wr_u64(pp_ctx_va, 0u64) }
+    if p_feature_level_va != 0u64 { let _ = guest_wr_u32(p_feature_level_va, 0u32) }
+    let want_sc = p_sc_desc_va != 0u64 && pp_sc_va != 0u64
+    if !want_sc {
+        return d3d11_create_device(
+            mut st, adapter_va, driver_type, software, flags,
+            levels_va, n_levels, sdk_version, pp_device_va, p_feature_level_va, pp_ctx_va,
+        )
+    }
+    let .Some(sp) = st.scratch_page else { return E_OUTOFMEMORY }
+    let tmp_dev_out = sp.base + 32u64
+    let _ = guest_wr_u64(tmp_dev_out, 0u64)
+    let hr_dev = d3d11_create_device(
+        mut st, adapter_va, driver_type, software, flags,
+        levels_va, n_levels, sdk_version, tmp_dev_out, p_feature_level_va, pp_ctx_va,
+    )
+    if hr_dev != S_OK {
+        return hr_dev
+    }
+    let dev_va = guest_rd_u64(tmp_dev_out) ?? 0u64
+    let iid_va = sp.base
+    let fac_out_va = sp.base + 16u64
+    let _ = win32_dxgi.iid_idxgi_factory1().write_guest(iid_va)
+    let _ = guest_wr_u64(fac_out_va, 0u64)
+    let hr_fac = win32_dxgi.create_dxgi_factory1(mut st.dxgi, iid_va, fac_out_va)
+    let hr_sc: u32 = if hr_fac != S_OK {
+        hr_fac
+    } else {
+        let fac_va = guest_rd_u64(fac_out_va) ?? 0u64
+        let created_hr = provide { win32_dxgi.DxgiSurfaceHook.Headless, win32_dxgi.DxgiResourceHook.Standalone } {
+            win32_dxgi.swapchain_create_legacy(mut st.dxgi, mut st.dev, fac_va, dev_va, p_sc_desc_va, pp_sc_va)
+        }
+        let _ = win32_dxgi.com_release(mut st.dxgi, mut st.dev, fac_va)
+        created_hr
+    }
+    if hr_sc != S_OK {
+        if pp_ctx_va != 0u64 {
+            let cva = guest_rd_u64(pp_ctx_va) ?? 0u64
+            if cva != 0u64 { let _ = com_release(mut st, cva) }
+            let _ = guest_wr_u64(pp_ctx_va, 0u64)
+        }
+        if dev_va != 0u64 { let _ = com_release(mut st, dev_va) }
+        if p_feature_level_va != 0u64 { let _ = guest_wr_u32(p_feature_level_va, 0u32) }
+        return hr_sc
+    }
+    if pp_device_va != 0u64 {
+        let _ = guest_wr_u64(pp_device_va, dev_va)
+    } else if dev_va != 0u64 {
+        let _ = com_release(mut st, dev_va)
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// ID3D11Device resource creators (slots 3..=6)
+// ---------------------------------------------------------------------------
+
+pub fn device_create_buffer(
+    mut st: D3d11State,
+    this_va: u64,
+    p_desc_va: u64,
+    p_init_va: u64,
+    pp_buf_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if pp_buf_va != 0u64 { let _ = guest_wr_u64(pp_buf_va, 0u64) }
+    if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
+    let .Some(desc) = BufferDesc.read_guest(p_desc_va) else { return E_INVALIDARG }
+    if desc.byte_width == 0u32 { return E_INVALIDARG }
+    let v_hr = validate_usage_flags(desc.usage, desc.bind_flags, desc.cpu_access_flags, p_init_va != 0u64)
+    if v_hr != S_OK { return v_hr }
+    if (desc.misc_flags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) != 0u32 {
+        if desc.structure_byte_stride == 0u32 || (desc.byte_width % desc.structure_byte_stride) != 0u32 {
+            return E_INVALIDARG
+        }
+    }
+    if (desc.bind_flags & D3D11_BIND_CONSTANT_BUFFER) != 0u32 {
+        if (desc.byte_width % 16u32) != 0u32 { return E_INVALIDARG }
+    }
+    let init_src_va: u64 = if p_init_va != 0u64 {
+        let .Some(sd) = SubresourceData.read_guest(p_init_va) else { return E_INVALIDARG }
+        if sd.sys_mem == 0u64 || !guest_range_ok(sd.sys_mem, desc.byte_width.to_u64()) { return E_INVALIDARG }
+        sd.sys_mem
+    } else {
+        0u64
+    }
+    if pp_buf_va == 0u64 { return S_FALSE }
+
+    let logical = desc.byte_width.to_u64()
+    let physical = if (desc.bind_flags & D3D11_BIND_CONSTANT_BUFFER) != 0u32 {
+        match (try port_bytes.align_up_u64(logical, 256u64)) {
+            .Ok(v) => v
+            .Err(_) => return E_INVALIDARG
+        }
+    } else {
+        logical
+    }
+    let d12_flags = if (desc.bind_flags & D3D11_BIND_UNORDERED_ACCESS) != 0u32 {
+        d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+    } else {
+        d3d12_types.RESOURCE_FLAG_NONE
+    }
+    let d12_desc = d3d12_resources.buffer_desc(physical, d12_flags)
+    let (heap_props, init_state, is_default) = match desc.usage {
+        D3D11_USAGE_STAGING => (d3d12_resources.heap_props_readback(), d3d12_resources.STATE_COPY_DEST, false)
+        D3D11_USAGE_DYNAMIC => (d3d12_resources.heap_props_upload(), d3d12_resources.STATE_GENERIC_READ, false)
+        _ => (
+            d3d12_resources.heap_props_default(),
+            if p_init_va != 0u64 { d3d12_resources.STATE_COPY_DEST } else { d3d12_resources.STATE_COMMON },
+            true,
+        )
+    }
+    let rid = match (try st.dev.create_committed_resource(
+        heap_props, d3d12_resources.HEAP_FLAG_NONE, d12_desc, init_state, .None, "d3d11-buffer",
+    )) {
+        .Ok(id) => id
+        .Err(e) => return e.to_hresult()
+    }
+    if p_init_va != 0u64 {
+        if !is_default {
+            let phr = copy_guest_to_linear_buffer(st, rid, 0u64, init_src_va, logical)
+            if phr != S_OK {
+                st.destroy_res_quiet(rid)
+                return phr
+            }
+        } else {
+            let up_id = match create_upload_buffer(mut st, logical, "d3d11-buf-init-upload") {
+                .Ok(id) => id
+                .Err(hr) => {
+                    st.destroy_res_quiet(rid)
+                    return hr
+                }
+            }
+            let phr = copy_guest_to_linear_buffer(st, up_id, 0u64, init_src_va, logical)
+            if phr != S_OK {
+                st.retire_resource(up_id)
+                st.destroy_res_quiet(rid)
+                return phr
+            }
+            if (try st.rt.copy_buffer_region(st.dev, st.cmdlist_id, rid, 0u64, up_id, 0u64, logical)) is .Err(e) {
+                st.retire_resource(up_id)
+                st.destroy_res_quiet(rid)
+                return e.to_hresult()
+            }
+            st.has_pending_cmds = true
+            st.pending_staging.push(up_id)
+        }
+    }
+    let rdata = ResourceData {
+        res_id: rid
+        staging_id: .None
+        is_linear_staging_tex: false
+        is_default_heap: is_default
+        physical_bytes: physical
+        eviction_priority: 0x7800_0000u32
+        kind: .Buffer(desc)
+        d12_desc
+        footprints: []
+        mapped: []
+    }
+    let .Some((_, va)) = com_alloc_object(mut st, .Buffer(move rdata)) else {
+        st.retire_resource(rid)
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(pp_buf_va, va)
+    S_OK
+}
+
+pub fn device_create_texture1d(
+    mut st: D3d11State,
+    this_va: u64,
+    p_desc_va: u64,
+    p_init_va: u64,
+    pp_tex_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if pp_tex_va != 0u64 { let _ = guest_wr_u64(pp_tex_va, 0u64) }
+    if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
+    let .Some(raw) = Texture1dDesc.read_guest(p_desc_va) else { return E_INVALIDARG }
+    if raw.width == 0u32 || raw.array_size == 0u32 || raw.array_size > std.u16.MAX.to_u32() { return E_INVALIDARG }
+    let mips = resolve_mips(raw.mip_levels, raw.width, 1u32, 1u32)
+    if mips > std.u16.MAX.to_u32() { return E_INVALIDARG }
+    let norm = raw
+    norm.mip_levels = mips
+    let d12_desc = d3d12_resources.texture_1d_desc(
+        norm.format, norm.width, mips.to_u16(), norm.array_size.to_u16(),
+        bind_flags_to_d12_tex_flags(norm.bind_flags),
+    )
+    let .Ok(num_subs) = (try port_bytes.checked_mul_u32(mips, norm.array_size)) else { return E_INVALIDARG }
+    d3d11_create_texture_common(
+        mut st, .Texture1D(norm), d12_desc, norm.usage, norm.bind_flags,
+        norm.cpu_access_flags, num_subs, p_init_va, pp_tex_va, .Texture1D, "d3d11-tex1d",
+    )
+}
+
+pub fn device_create_texture2d(
+    mut st: D3d11State,
+    this_va: u64,
+    p_desc_va: u64,
+    p_init_va: u64,
+    pp_tex_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if pp_tex_va != 0u64 { let _ = guest_wr_u64(pp_tex_va, 0u64) }
+    if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
+    let .Some(raw) = Texture2dDesc.read_guest(p_desc_va) else { return E_INVALIDARG }
+    if raw.width == 0u32 || raw.height == 0u32 || raw.array_size == 0u32 || raw.array_size > std.u16.MAX.to_u32() {
+        return E_INVALIDARG
+    }
+    if raw.sample_count == 0u32 { return E_INVALIDARG }
+    let mips = resolve_mips(raw.mip_levels, raw.width, raw.height, 1u32)
+    if mips > std.u16.MAX.to_u32() { return E_INVALIDARG }
+    let norm = raw
+    norm.mip_levels = mips
+    let d12_desc = d3d12_resources.texture_2d_desc(
+        norm.format, norm.width, norm.height, mips.to_u16(), norm.array_size.to_u16(),
+        norm.sample_count, bind_flags_to_d12_tex_flags(norm.bind_flags),
+    )
+    let .Ok(num_subs) = (try port_bytes.checked_mul_u32(mips, norm.array_size)) else { return E_INVALIDARG }
+    d3d11_create_texture_common(
+        mut st, .Texture2D(norm), d12_desc, norm.usage, norm.bind_flags,
+        norm.cpu_access_flags, num_subs, p_init_va, pp_tex_va, .Texture2D, "d3d11-tex2d",
+    )
+}
+
+pub fn device_create_texture3d(
+    mut st: D3d11State,
+    this_va: u64,
+    p_desc_va: u64,
+    p_init_va: u64,
+    pp_tex_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if pp_tex_va != 0u64 { let _ = guest_wr_u64(pp_tex_va, 0u64) }
+    if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
+    let .Some(raw) = Texture3dDesc.read_guest(p_desc_va) else { return E_INVALIDARG }
+    if raw.width == 0u32 || raw.height == 0u32 || raw.depth == 0u32 || raw.depth > std.u16.MAX.to_u32() {
+        return E_INVALIDARG
+    }
+    let mips = resolve_mips(raw.mip_levels, raw.width, raw.height, raw.depth)
+    if mips > std.u16.MAX.to_u32() { return E_INVALIDARG }
+    let norm = raw
+    norm.mip_levels = mips
+    let d12_desc = d3d12_resources.texture_3d_desc(
+        norm.format, norm.width, norm.height, norm.depth.to_u16(), mips.to_u16(),
+        bind_flags_to_d12_tex_flags(norm.bind_flags),
+    )
+    d3d11_create_texture_common(
+        mut st, .Texture3D(norm), d12_desc, norm.usage, norm.bind_flags,
+        norm.cpu_access_flags, mips, p_init_va, pp_tex_va, .Texture3D, "d3d11-tex3d",
+    )
+}
+
+// ---------------------------------------------------------------------------
+// ID3D11Device view creators (slots 7..=10)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct ResViewInfo {
+    res_id: d3d12_resources.ResourceId
+    is_default_heap: bool
+    is_staging_tex: bool
+    dim: u32
+    bind_flags: u32
+    format: u32
+    sample_count: u32
+    mip_levels: u32
+    array_size: u32
+    byte_width: u32
+    misc_flags: u32
+    struct_stride: u32
+}
+
+priv fn read_res_view_info(st: D3d11State, res_va: u64) -> Option<ResViewInfo> needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(res_va) else { return .None }
+    match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .Buffer(r) | .Texture1D(r) | .Texture2D(r) | .Texture3D(r) => {
+                let (bw, mf, ss, ml, arr): (u32, u32, u32, u32, u32) = match r.kind {
+                    .Buffer(d) => (d.byte_width, d.misc_flags, d.structure_byte_stride, 1u32, 1u32)
+                    .Texture1D(d) => (0u32, d.misc_flags, 0u32, d.mip_levels, d.array_size)
+                    .Texture2D(d) => (0u32, d.misc_flags, 0u32, d.mip_levels, d.array_size)
+                    .Texture3D(d) => (0u32, d.misc_flags, 0u32, d.mip_levels, d.depth)
+                }
+                .Some(ResViewInfo {
+                    res_id: r.res_id
+                    is_default_heap: r.is_default_heap
+                    is_staging_tex: r.is_linear_staging_tex
+                    dim: r.kind.dimension()
+                    bind_flags: r.kind.bind_flags()
+                    format: r.kind.format()
+                    sample_count: r.kind.sample_count()
+                    mip_levels: ml
+                    array_size: arr
+                    byte_width: bw
+                    misc_flags: mf
+                    struct_stride: ss
+                })
+            }
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn translate_srv_desc(
+    info: ResViewInfo,
+    d_opt: Option<SrvDesc11>,
+) -> Result<(SrvDesc11, Option<d3d12_resources.SrvDesc>), u32> {
+    let .Some(d) = d_opt else {
+        if info.dim == D3D11_RESOURCE_DIMENSION_BUFFER {
+            let is_struct = (info.misc_flags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) != 0u32
+            if !is_struct || info.struct_stride == 0u32 { return .Err(E_INVALIDARG) }
+            let count = info.byte_width / info.struct_stride
+            let stored = SrvDesc11 { format: 0u32, view_dimension: D3D11_SRV_DIMENSION_BUFFER, u: [0u32, count, 0u32, 0u32] }
+            let d12 = d3d12_resources.SrvDesc {
+                format: 0u32
+                view_dimension: d3d12_resources.SRV_DIM_BUFFER
+                first_element: 0u64
+                num_elements: count
+                structure_byte_stride: info.struct_stride
+            }
+            return .Ok((stored, .Some(d12)))
+        }
+        let stored = match info.dim {
+            D3D11_RESOURCE_DIMENSION_TEXTURE1D =>
+                if info.array_size > 1u32 {
+                    SrvDesc11 { format: info.format, view_dimension: D3D11_SRV_DIMENSION_TEXTURE1DARRAY, u: [0u32, info.mip_levels, 0u32, info.array_size] }
+                } else {
+                    SrvDesc11 { format: info.format, view_dimension: D3D11_SRV_DIMENSION_TEXTURE1D, u: [0u32, info.mip_levels, 0u32, 0u32] }
+                }
+            D3D11_RESOURCE_DIMENSION_TEXTURE2D =>
+                if info.sample_count > 1u32 {
+                    if info.array_size > 1u32 {
+                        SrvDesc11 { format: info.format, view_dimension: D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY, u: [0u32, info.array_size, 0u32, 0u32] }
+                    } else {
+                        SrvDesc11 { format: info.format, view_dimension: D3D11_SRV_DIMENSION_TEXTURE2DMS, u: [0u32; 4] }
+                    }
+                } else if info.array_size > 1u32 {
+                    SrvDesc11 { format: info.format, view_dimension: D3D11_SRV_DIMENSION_TEXTURE2DARRAY, u: [0u32, info.mip_levels, 0u32, info.array_size] }
+                } else {
+                    SrvDesc11 { format: info.format, view_dimension: D3D11_SRV_DIMENSION_TEXTURE2D, u: [0u32, info.mip_levels, 0u32, 0u32] }
+                }
+            _ => SrvDesc11 { format: info.format, view_dimension: D3D11_SRV_DIMENSION_TEXTURE3D, u: [0u32, info.mip_levels, 0u32, 0u32] }
+        }
+        return .Ok((stored, .None))
+    }
+    let is_struct = info.dim == D3D11_RESOURCE_DIMENSION_BUFFER && (info.misc_flags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) != 0u32
+    let fmt = if d.format == 0u32 && !is_struct { info.format } else { d.format }
+    let d12 = d3d12_resources.SrvDesc { format: fmt }
+    match d.view_dimension {
+        D3D11_SRV_DIMENSION_BUFFER => {
+            d12.view_dimension = d3d12_resources.SRV_DIM_BUFFER
+            d12.first_element = d.u[0].to_u64()
+            d12.num_elements = d.u[1]
+            d12.structure_byte_stride = if is_struct { info.struct_stride } else { 0u32 }
+        }
+        D3D11_SRV_DIMENSION_BUFFEREX => {
+            d12.view_dimension = d3d12_resources.SRV_DIM_BUFFER
+            d12.first_element = d.u[0].to_u64()
+            d12.num_elements = d.u[1]
+            d12.flags = d.u[2]
+            if (d.u[2] & D3D11_BUFFEREX_SRV_FLAG_RAW) == 0u32 && is_struct {
+                d12.structure_byte_stride = info.struct_stride
+            }
+        }
+        D3D11_SRV_DIMENSION_TEXTURE1D | D3D11_SRV_DIMENSION_TEXTURE2D
+        | D3D11_SRV_DIMENSION_TEXTURE3D | D3D11_SRV_DIMENSION_TEXTURECUBE => {
+            d12.view_dimension = d.view_dimension
+            d12.most_detailed_mip = d.u[0]
+            d12.mip_levels = d.u[1]
+        }
+        D3D11_SRV_DIMENSION_TEXTURE1DARRAY | D3D11_SRV_DIMENSION_TEXTURE2DARRAY
+        | D3D11_SRV_DIMENSION_TEXTURECUBEARRAY => {
+            d12.view_dimension = d.view_dimension
+            d12.most_detailed_mip = d.u[0]
+            d12.mip_levels = d.u[1]
+            d12.first_array_slice = d.u[2]
+            d12.array_size = d.u[3]
+        }
+        D3D11_SRV_DIMENSION_TEXTURE2DMS => {
+            d12.view_dimension = d3d12_resources.SRV_DIM_TEXTURE2DMS
+        }
+        D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY => {
+            d12.view_dimension = d3d12_resources.SRV_DIM_TEXTURE2DMSARRAY
+            d12.first_array_slice = d.u[0]
+            d12.array_size = d.u[1]
+        }
+        _ => return .Err(E_INVALIDARG)
+    }
+    let stored = d
+    stored.format = fmt
+    .Ok((stored, .Some(d12)))
+}
+
+priv fn translate_uav_desc(
+    info: ResViewInfo,
+    d_opt: Option<UavDesc11>,
+) -> Result<(UavDesc11, Option<d3d12_resources.UavDesc>), u32> {
+    let .Some(d) = d_opt else {
+        if info.dim == D3D11_RESOURCE_DIMENSION_BUFFER {
+            let is_struct = (info.misc_flags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) != 0u32
+            if !is_struct || info.struct_stride == 0u32 { return .Err(E_INVALIDARG) }
+            let count = info.byte_width / info.struct_stride
+            let stored = UavDesc11 { format: 0u32, view_dimension: D3D11_UAV_DIMENSION_BUFFER, u: [0u32, count, 0u32] }
+            let d12 = d3d12_resources.UavDesc {
+                format: 0u32
+                view_dimension: d3d12_resources.UAV_DIM_BUFFER
+                first_element: 0u64
+                num_elements: count
+                structure_byte_stride: info.struct_stride
+            }
+            return .Ok((stored, .Some(d12)))
+        }
+        let stored = match info.dim {
+            D3D11_RESOURCE_DIMENSION_TEXTURE1D =>
+                if info.array_size > 1u32 {
+                    UavDesc11 { format: info.format, view_dimension: D3D11_UAV_DIMENSION_TEXTURE1DARRAY, u: [0u32, 0u32, info.array_size] }
+                } else {
+                    UavDesc11 { format: info.format, view_dimension: D3D11_UAV_DIMENSION_TEXTURE1D, u: [0u32; 3] }
+                }
+            D3D11_RESOURCE_DIMENSION_TEXTURE2D =>
+                if info.array_size > 1u32 {
+                    UavDesc11 { format: info.format, view_dimension: D3D11_UAV_DIMENSION_TEXTURE2DARRAY, u: [0u32, 0u32, info.array_size] }
+                } else {
+                    UavDesc11 { format: info.format, view_dimension: D3D11_UAV_DIMENSION_TEXTURE2D, u: [0u32; 3] }
+                }
+            _ => UavDesc11 { format: info.format, view_dimension: D3D11_UAV_DIMENSION_TEXTURE3D, u: [0u32, 0u32, info.array_size] }
+        }
+        return .Ok((stored, .None))
+    }
+    let is_struct = info.dim == D3D11_RESOURCE_DIMENSION_BUFFER && (info.misc_flags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) != 0u32
+    let fmt = if d.format == 0u32 && !is_struct { info.format } else { d.format }
+    let d12 = d3d12_resources.UavDesc { format: fmt }
+    match d.view_dimension {
+        D3D11_UAV_DIMENSION_BUFFER => {
+            if (d.u[2] & (D3D11_BUFFER_UAV_FLAG_APPEND | D3D11_BUFFER_UAV_FLAG_COUNTER)) != 0u32 {
+                return .Err(E_NOTIMPL)
+            }
+            d12.view_dimension = d3d12_resources.UAV_DIM_BUFFER
+            d12.first_element = d.u[0].to_u64()
+            d12.num_elements = d.u[1]
+            d12.flags = d.u[2] & D3D11_BUFFER_UAV_FLAG_RAW
+            if d12.flags == 0u32 && is_struct {
+                d12.structure_byte_stride = info.struct_stride
+            }
+        }
+        D3D11_UAV_DIMENSION_TEXTURE1D | D3D11_UAV_DIMENSION_TEXTURE2D => {
+            d12.view_dimension = d.view_dimension
+            d12.mip_slice = d.u[0]
+        }
+        D3D11_UAV_DIMENSION_TEXTURE1DARRAY | D3D11_UAV_DIMENSION_TEXTURE2DARRAY
+        | D3D11_UAV_DIMENSION_TEXTURE3D => {
+            d12.view_dimension = d.view_dimension
+            d12.mip_slice = d.u[0]
+            d12.first_array_slice = d.u[1]
+            d12.array_size = d.u[2]
+        }
+        _ => return .Err(E_INVALIDARG)
+    }
+    let stored = d
+    stored.format = fmt
+    .Ok((stored, .Some(d12)))
+}
+
+priv fn translate_rtv_desc(
+    info: ResViewInfo,
+    d_opt: Option<RtvDesc11>,
+) -> Result<(RtvDesc11, Option<d3d12_resources.RtvDesc>, u32), u32> {
+    let .Some(d) = d_opt else {
+        if info.dim == D3D11_RESOURCE_DIMENSION_BUFFER { return .Err(E_INVALIDARG) }
+        let stored = match info.dim {
+            D3D11_RESOURCE_DIMENSION_TEXTURE1D =>
+                if info.array_size > 1u32 {
+                    RtvDesc11 { format: info.format, view_dimension: D3D11_RTV_DIMENSION_TEXTURE1DARRAY, u: [0u32, 0u32, info.array_size] }
+                } else {
+                    RtvDesc11 { format: info.format, view_dimension: D3D11_RTV_DIMENSION_TEXTURE1D, u: [0u32; 3] }
+                }
+            D3D11_RESOURCE_DIMENSION_TEXTURE2D =>
+                if info.sample_count > 1u32 {
+                    if info.array_size > 1u32 {
+                        RtvDesc11 { format: info.format, view_dimension: D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY, u: [0u32, info.array_size, 0u32] }
+                    } else {
+                        RtvDesc11 { format: info.format, view_dimension: D3D11_RTV_DIMENSION_TEXTURE2DMS, u: [0u32; 3] }
+                    }
+                } else if info.array_size > 1u32 {
+                    RtvDesc11 { format: info.format, view_dimension: D3D11_RTV_DIMENSION_TEXTURE2DARRAY, u: [0u32, 0u32, info.array_size] }
+                } else {
+                    RtvDesc11 { format: info.format, view_dimension: D3D11_RTV_DIMENSION_TEXTURE2D, u: [0u32; 3] }
+                }
+            _ => RtvDesc11 { format: info.format, view_dimension: D3D11_RTV_DIMENSION_TEXTURE3D, u: [0u32, 0u32, info.array_size] }
+        }
+        return .Ok((stored, .None, info.format))
+    }
+    let fmt = if d.format == 0u32 { info.format } else { d.format }
+    let d12 = d3d12_resources.RtvDesc { format: fmt, view_dimension: d.view_dimension }
+    match d.view_dimension {
+        D3D11_RTV_DIMENSION_TEXTURE1D | D3D11_RTV_DIMENSION_TEXTURE2D => {
+            d12.mip_slice = d.u[0]
+        }
+        D3D11_RTV_DIMENSION_TEXTURE1DARRAY | D3D11_RTV_DIMENSION_TEXTURE2DARRAY
+        | D3D11_RTV_DIMENSION_TEXTURE3D => {
+            d12.mip_slice = d.u[0]
+            d12.first_slice = d.u[1]
+            d12.slice_count = d.u[2]
+        }
+        D3D11_RTV_DIMENSION_TEXTURE2DMS => {}
+        D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY => {
+            d12.first_slice = d.u[0]
+            d12.slice_count = d.u[1]
+        }
+        D3D11_RTV_DIMENSION_BUFFER => return .Err(DXGI_ERROR_UNSUPPORTED)
+        _ => return .Err(E_INVALIDARG)
+    }
+    let stored = d
+    stored.format = fmt
+    .Ok((stored, .Some(d12), fmt))
+}
+
+priv fn translate_dsv_desc(
+    info: ResViewInfo,
+    d_opt: Option<DsvDesc11>,
+) -> Result<(DsvDesc11, Option<d3d12_resources.DsvDesc>, u32), u32> {
+    let .Some(d) = d_opt else {
+        if info.dim == D3D11_RESOURCE_DIMENSION_BUFFER || info.dim == D3D11_RESOURCE_DIMENSION_TEXTURE3D {
+            return .Err(E_INVALIDARG)
+        }
+        let stored = match info.dim {
+            D3D11_RESOURCE_DIMENSION_TEXTURE1D =>
+                if info.array_size > 1u32 {
+                    DsvDesc11 { format: info.format, view_dimension: D3D11_DSV_DIMENSION_TEXTURE1DARRAY, flags: 0u32, u: [0u32, 0u32, info.array_size] }
+                } else {
+                    DsvDesc11 { format: info.format, view_dimension: D3D11_DSV_DIMENSION_TEXTURE1D, flags: 0u32, u: [0u32; 3] }
+                }
+            _ =>
+                if info.sample_count > 1u32 {
+                    if info.array_size > 1u32 {
+                        DsvDesc11 { format: info.format, view_dimension: D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY, flags: 0u32, u: [0u32, info.array_size, 0u32] }
+                    } else {
+                        DsvDesc11 { format: info.format, view_dimension: D3D11_DSV_DIMENSION_TEXTURE2DMS, flags: 0u32, u: [0u32; 3] }
+                    }
+                } else if info.array_size > 1u32 {
+                    DsvDesc11 { format: info.format, view_dimension: D3D11_DSV_DIMENSION_TEXTURE2DARRAY, flags: 0u32, u: [0u32, 0u32, info.array_size] }
+                } else {
+                    DsvDesc11 { format: info.format, view_dimension: D3D11_DSV_DIMENSION_TEXTURE2D, flags: 0u32, u: [0u32; 3] }
+                }
+        }
+        return .Ok((stored, .None, info.format))
+    }
+    let fmt = if d.format == 0u32 { info.format } else { d.format }
+    let d12 = d3d12_resources.DsvDesc { format: fmt, view_dimension: d.view_dimension, flags: d.flags }
+    match d.view_dimension {
+        D3D11_DSV_DIMENSION_TEXTURE1D | D3D11_DSV_DIMENSION_TEXTURE2D => {
+            d12.mip_slice = d.u[0]
+        }
+        D3D11_DSV_DIMENSION_TEXTURE1DARRAY | D3D11_DSV_DIMENSION_TEXTURE2DARRAY => {
+            d12.mip_slice = d.u[0]
+            d12.first_slice = d.u[1]
+            d12.slice_count = d.u[2]
+        }
+        D3D11_DSV_DIMENSION_TEXTURE2DMS => {}
+        D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY => {
+            d12.first_slice = d.u[0]
+            d12.slice_count = d.u[1]
+        }
+        _ => return .Err(E_INVALIDARG)
+    }
+    let stored = d
+    stored.format = fmt
+    .Ok((stored, .Some(d12), fmt))
+}
+
+pub fn device_create_srv(
+    mut st: D3d11State,
+    this_va: u64,
+    res_va: u64,
+    p_desc_va: u64,
+    pp_view_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if pp_view_va != 0u64 { let _ = guest_wr_u64(pp_view_va, 0u64) }
+    if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
+    let .Some(info) = read_res_view_info(st, res_va) else { return E_INVALIDARG }
+    if info.is_staging_tex || (info.bind_flags & D3D11_BIND_SHADER_RESOURCE) == 0u32 { return E_INVALIDARG }
+    let d_opt: Option<SrvDesc11> = if p_desc_va == 0u64 {
+        .None
+    } else {
+        let .Some(d) = SrvDesc11.read_guest(p_desc_va) else { return E_INVALIDARG }
+        .Some(d)
+    }
+    let (stored, d12_opt) = match translate_srv_desc(info, d_opt) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let .Some(slot) = st.cpu_srv_uav_pool.alloc() else { return D3D11_ERROR_TOO_MANY_UNIQUE_VIEW_OBJECTS }
+    let cpu_h = match (try { st.dev.get_desc_heap(st.cpu_srv_uav_heap)?.cpu_handle(slot)? }) {
+        .Ok(h) => h
+        .Err(e) => { st.cpu_srv_uav_pool.release(slot); return e.to_hresult() }
+    }
+    if (try st.dev.create_srv(.Some(info.res_id), d12_opt, cpu_h)) is .Err(e) {
+        st.cpu_srv_uav_pool.release(slot)
+        return e.to_hresult()
+    }
+    if pp_view_va == 0u64 {
+        st.cpu_srv_uav_pool.release(slot)
+        return S_FALSE
+    }
+    let data = SrvData {
+        resource_va: res_va
+        d12_res: info.res_id
+        is_default_heap: info.is_default_heap
+        heap_slot: slot
+        desc: stored
+    }
+    let .Some((_, va)) = com_alloc_object(mut st, .Srv(data)) else {
+        st.cpu_srv_uav_pool.release(slot)
+        return E_OUTOFMEMORY
+    }
+    let _ = com_add_ref(mut st, res_va)
+    let _ = guest_wr_u64(pp_view_va, va)
+    S_OK
+}
+
+pub fn device_create_uav(
+    mut st: D3d11State,
+    this_va: u64,
+    res_va: u64,
+    p_desc_va: u64,
+    pp_view_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if pp_view_va != 0u64 { let _ = guest_wr_u64(pp_view_va, 0u64) }
+    if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
+    let .Some(info) = read_res_view_info(st, res_va) else { return E_INVALIDARG }
+    if info.is_staging_tex || (info.bind_flags & D3D11_BIND_UNORDERED_ACCESS) == 0u32 { return E_INVALIDARG }
+    let d_opt: Option<UavDesc11> = if p_desc_va == 0u64 {
+        .None
+    } else {
+        let .Some(d) = UavDesc11.read_guest(p_desc_va) else { return E_INVALIDARG }
+        .Some(d)
+    }
+    let (stored, d12_opt) = match translate_uav_desc(info, d_opt) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let .Some(slot) = st.cpu_srv_uav_pool.alloc() else { return D3D11_ERROR_TOO_MANY_UNIQUE_VIEW_OBJECTS }
+    let cpu_h = match (try { st.dev.get_desc_heap(st.cpu_srv_uav_heap)?.cpu_handle(slot)? }) {
+        .Ok(h) => h
+        .Err(e) => { st.cpu_srv_uav_pool.release(slot); return e.to_hresult() }
+    }
+    if (try st.dev.create_uav(.Some(info.res_id), .None, d12_opt, cpu_h)) is .Err(e) {
+        st.cpu_srv_uav_pool.release(slot)
+        return e.to_hresult()
+    }
+    if pp_view_va == 0u64 {
+        st.cpu_srv_uav_pool.release(slot)
+        return S_FALSE
+    }
+    let data = UavData {
+        resource_va: res_va
+        d12_res: info.res_id
+        is_default_heap: info.is_default_heap
+        heap_slot: slot
+        desc: stored
+    }
+    let .Some((_, va)) = com_alloc_object(mut st, .Uav(data)) else {
+        st.cpu_srv_uav_pool.release(slot)
+        return E_OUTOFMEMORY
+    }
+    let _ = com_add_ref(mut st, res_va)
+    let _ = guest_wr_u64(pp_view_va, va)
+    S_OK
+}
+
+pub fn device_create_rtv(
+    mut st: D3d11State,
+    this_va: u64,
+    res_va: u64,
+    p_desc_va: u64,
+    pp_view_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_view_va != 0u64 { let _ = guest_wr_u64(pp_view_va, 0u64) }
+    if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
+    let .Some(info) = read_res_view_info(st, res_va) else { return E_INVALIDARG }
+    if info.is_staging_tex || (info.bind_flags & D3D11_BIND_RENDER_TARGET) == 0u32 { return E_INVALIDARG }
+    let d_opt: Option<RtvDesc11> = if p_desc_va == 0u64 {
+        .None
+    } else {
+        let .Some(d) = RtvDesc11.read_guest(p_desc_va) else { return E_INVALIDARG }
+        .Some(d)
+    }
+    let (stored, d12_opt, fmt) = match translate_rtv_desc(info, d_opt) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let .Some(slot) = st.rtv_pool.alloc() else { return D3D11_ERROR_TOO_MANY_UNIQUE_VIEW_OBJECTS }
+    let cpu_h = match (try { st.dev.get_desc_heap(st.rtv_heap)?.cpu_handle(slot)? }) {
+        .Ok(h) => h
+        .Err(e) => { st.rtv_pool.release(slot); return e.to_hresult() }
+    }
+    if (try st.dev.create_rtv(.Some(info.res_id), d12_opt, cpu_h)) is .Err(e) {
+        st.rtv_pool.release(slot)
+        return e.to_hresult()
+    }
+    if pp_view_va == 0u64 {
+        st.rtv_pool.release(slot)
+        return S_FALSE
+    }
+    let data = RtvData {
+        resource_va: res_va
+        d12_res: info.res_id
+        is_default_heap: info.is_default_heap
+        heap_slot: slot
+        format: fmt
+        sample_count: info.sample_count
+        desc: stored
+    }
+    let .Some((_, va)) = com_alloc_object(mut st, .Rtv(data)) else {
+        st.rtv_pool.release(slot)
+        return E_OUTOFMEMORY
+    }
+    let _ = com_add_ref(mut st, res_va)
+    let _ = guest_wr_u64(pp_view_va, va)
+    S_OK
+}
+
+pub fn device_create_dsv(
+    mut st: D3d11State,
+    this_va: u64,
+    res_va: u64,
+    p_desc_va: u64,
+    pp_view_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_view_va != 0u64 { let _ = guest_wr_u64(pp_view_va, 0u64) }
+    if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
+    let .Some(info) = read_res_view_info(st, res_va) else { return E_INVALIDARG }
+    if info.is_staging_tex || (info.bind_flags & D3D11_BIND_DEPTH_STENCIL) == 0u32 { return E_INVALIDARG }
+    let d_opt: Option<DsvDesc11> = if p_desc_va == 0u64 {
+        .None
+    } else {
+        let .Some(d) = DsvDesc11.read_guest(p_desc_va) else { return E_INVALIDARG }
+        .Some(d)
+    }
+    let (stored, d12_opt, fmt) = match translate_dsv_desc(info, d_opt) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let .Some(slot) = st.dsv_pool.alloc() else { return D3D11_ERROR_TOO_MANY_UNIQUE_VIEW_OBJECTS }
+    let cpu_h = match (try { st.dev.get_desc_heap(st.dsv_heap)?.cpu_handle(slot)? }) {
+        .Ok(h) => h
+        .Err(e) => { st.dsv_pool.release(slot); return e.to_hresult() }
+    }
+    if (try st.dev.create_dsv(.Some(info.res_id), d12_opt, cpu_h)) is .Err(e) {
+        st.dsv_pool.release(slot)
+        return e.to_hresult()
+    }
+    if pp_view_va == 0u64 {
+        st.dsv_pool.release(slot)
+        return S_FALSE
+    }
+    let data = DsvData {
+        resource_va: res_va
+        d12_res: info.res_id
+        is_default_heap: info.is_default_heap
+        heap_slot: slot
+        format: fmt
+        sample_count: info.sample_count
+        desc: stored
+    }
+    let .Some((_, va)) = com_alloc_object(mut st, .Dsv(data)) else {
+        st.dsv_pool.release(slot)
+        return E_OUTOFMEMORY
+    }
+    let _ = com_add_ref(mut st, res_va)
+    let _ = guest_wr_u64(pp_view_va, va)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Input layout & shaders (slots 11, 12, 15, 18)
+// ---------------------------------------------------------------------------
+
+pub fn device_create_input_layout(
+    mut st: D3d11State,
+    this_va: u64,
+    p_elems_va: u64,
+    num_elems: u32,
+    p_bytecode_va: u64,
+    bytecode_len: u64,
+    pp_il_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_il_va != 0u64 { let _ = guest_wr_u64(pp_il_va, 0u64) }
+    if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
+    if p_elems_va == 0u64 || num_elems == 0u32 || num_elems.to_u64() > D3D11_IA_MAX_INPUT_ELEMENTS {
+        return E_INVALIDARG
+    }
+    if p_bytecode_va == 0u64 || bytecode_len < 32u64 || bytecode_len > MAX_SHADER_BYTECODE_SIZE {
+        return E_INVALIDARG
+    }
+    if !guest_range_ok(p_bytecode_va, bytecode_len) { return E_INVALIDARG }
+    let bc = Vec.zeroed_u8(bytecode_len)
+    if (try port_guest_mem.read_into(p_bytecode_va, mut bc.view_of_mut())) is .Err(_) {
+        return E_INVALIDARG
+    }
+    if (try dxbc_core.Container.parse(bc.view_of())) is .Err(_) {
+        return E_INVALIDARG
+    }
+    let arr_bytes = num_elems.to_u64() * D3D11_INPUT_ELEMENT_DESC_SIZE
+    if !guest_range_ok(p_elems_va, arr_bytes) { return E_INVALIDARG }
+    let elems: Vec<shader_types.InputElement> = Vec.with_capacity(num_elems.to_u64())
+    for i in 0u64..num_elems.to_u64() {
+        let .Some(raw) = InputElementDescRaw.read_guest(p_elems_va + i * D3D11_INPUT_ELEMENT_DESC_SIZE) else {
+            return E_INVALIDARG
+        }
+        if raw.semantic_name_va == 0u64 { return E_INVALIDARG }
+        let name = match (try win32_rt_base.read_cstr_u8(raw.semantic_name_va, 256u64)) {
+            .Ok(s) => s
+            .Err(_) => return E_INVALIDARG
+        }
+        elems.push(shader_types.InputElement {
+            semantic_name: name
+            semantic_index: raw.semantic_index
+            format: raw.format
+            input_slot: raw.input_slot
+            aligned_byte_offset: raw.aligned_byte_offset
+            input_slot_class: raw.input_slot_class
+            instance_data_step_rate: raw.instance_data_step_rate
+        })
+    }
+    if pp_il_va == 0u64 { return S_FALSE }
+    let uid = next_uid(mut st)
+    let .Some((_, va)) = com_alloc_object(mut st, .InputLayout(InputLayoutData { uid, elements: move elems })) else {
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(pp_il_va, va)
+    S_OK
+}
+
+priv fn counts_from_bindings(bindings: [native_dxbc.Binding]) -> StageCounts {
+    let c = StageCounts {}
+    for i in 0u64..bindings.len() {
+        let b = bindings[i]
+        let need = b.register + 1u32
+        match b.class {
+            .Cbv => if need > c.cb { c.cb = need }
+            .Srv => if need > c.srv { c.srv = need }
+            .Uav => if need > c.uav { c.uav = need }
+            .Sampler => if need > c.smp { c.smp = need }
+        }
+    }
+    c
+}
+
+priv fn device_create_shader_common(
+    mut st: D3d11State,
+    this_va: u64,
+    p_bytecode_va: u64,
+    bytecode_len: u64,
+    class_linkage_va: u64,
+    pp_shader_va: u64,
+    expected_stage: shader_types.ShaderStage,
+    expected_kind: dxbc_core.ProgramKind,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_shader_va != 0u64 { let _ = guest_wr_u64(pp_shader_va, 0u64) }
+    if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
+    if class_linkage_va != 0u64 { return E_NOTIMPL }
+    if p_bytecode_va == 0u64 || bytecode_len < 32u64 || bytecode_len > MAX_SHADER_BYTECODE_SIZE {
+        return E_INVALIDARG
+    }
+    if !guest_range_ok(p_bytecode_va, bytecode_len) { return E_INVALIDARG }
+    let bc = Vec.zeroed_u8(bytecode_len)
+    if (try port_guest_mem.read_into(p_bytecode_va, mut bc.view_of_mut())) is .Err(_) {
+        return E_INVALIDARG
+    }
+    let container = match (try dxbc_core.Container.parse(bc.view_of())) {
+        .Ok(c) => c
+        .Err(_) => return E_INVALIDARG
+    }
+    if container.shdr().is_none() && container.shex().is_none() {
+        return if container.dxil().is_some() { DXGI_ERROR_UNSUPPORTED } else { E_INVALIDARG }
+    }
+    let .Some(prog) = container.program() else { return E_INVALIDARG }
+    if prog.kind != expected_kind { return E_INVALIDARG }
+
+    let req = native_dxbc.CompileRequest {
+        dxil: bc.view_of()
+        entry_point: .None
+        expected_stage: .Some(expected_stage)
+        root_signature: .None
+        local_root_signature: .None
+        options: shader_types.CompileOptions.default()
+    }
+    let trans = match (try native_dxbc.translate_with_profile(req, .Strict, false)) {
+        .Ok(t) => t
+        .Err(e) => return if e.is_unsupported() { DXGI_ERROR_UNSUPPORTED } else { E_INVALIDARG }
+    }
+    let counts = counts_from_bindings(trans.bindings.view_of())
+    if pp_shader_va == 0u64 { return S_FALSE }
+
+    let uid = next_uid(mut st)
+    let sdata = ShaderData { uid, stage: expected_stage, bytecode: move bc, counts }
+    let payload = match expected_stage {
+        .Vertex => ComPayload.VertexShader(move sdata)
+        .Fragment => ComPayload.PixelShader(move sdata)
+        _ => ComPayload.ComputeShader(move sdata)
+    }
+    let .Some((_, va)) = com_alloc_object(mut st, move payload) else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(pp_shader_va, va)
+    S_OK
+}
+
+pub fn device_create_vertex_shader(
+    mut st: D3d11State, this_va: u64, bc_va: u64, bc_len: u64, linkage_va: u64, pp_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    device_create_shader_common(mut st, this_va, bc_va, bc_len, linkage_va, pp_va, .Vertex, .Vertex)
+}
+
+pub fn device_create_pixel_shader(
+    mut st: D3d11State, this_va: u64, bc_va: u64, bc_len: u64, linkage_va: u64, pp_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    device_create_shader_common(mut st, this_va, bc_va, bc_len, linkage_va, pp_va, .Fragment, .Pixel)
+}
+
+pub fn device_create_compute_shader(
+    mut st: D3d11State, this_va: u64, bc_va: u64, bc_len: u64, linkage_va: u64, pp_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    device_create_shader_common(mut st, this_va, bc_va, bc_len, linkage_va, pp_va, .Compute, .Compute)
+}
+
+// ---------------------------------------------------------------------------
+// State object creators (slots 20..=23)
+// ---------------------------------------------------------------------------
+
+pub fn device_create_blend_state(
+    mut st: D3d11State, this_va: u64, p_desc_va: u64, pp_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_va != 0u64 { let _ = guest_wr_u64(pp_va, 0u64) }
+    if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
+    let .Some(desc) = BlendDesc11.read_guest(p_desc_va) else { return E_INVALIDARG }
+    if (try d3d12_pipeline.translate_blend_state(desc.to_d3d12())) is .Err(e) {
+        return e.to_hresult()
+    }
+    if pp_va == 0u64 { return S_FALSE }
+    let uid = next_uid(mut st)
+    let .Some((_, va)) = com_alloc_object(mut st, .BlendState(BlendStateData { uid, desc: move desc })) else {
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(pp_va, va)
+    S_OK
+}
+
+pub fn device_create_depth_stencil_state(
+    mut st: D3d11State, this_va: u64, p_desc_va: u64, pp_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_va != 0u64 { let _ = guest_wr_u64(pp_va, 0u64) }
+    if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
+    let .Some(desc) = read_guest_depth_stencil_desc(p_desc_va) else { return E_INVALIDARG }
+    if (try d3d12_pipeline.translate_depth_stencil(desc)) is .Err(e) {
+        return e.to_hresult()
+    }
+    if pp_va == 0u64 { return S_FALSE }
+    let uid = next_uid(mut st)
+    let .Some((_, va)) = com_alloc_object(mut st, .DepthStencilState(DepthStencilStateData { uid, desc })) else {
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(pp_va, va)
+    S_OK
+}
+
+pub fn device_create_rasterizer_state(
+    mut st: D3d11State, this_va: u64, p_desc_va: u64, pp_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_va != 0u64 { let _ = guest_wr_u64(pp_va, 0u64) }
+    if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
+    let .Some(desc) = RasterizerDesc11.read_guest(p_desc_va) else { return E_INVALIDARG }
+    if (try d3d12_pipeline.translate_raster_state(desc.to_d3d12(), false)) is .Err(e) {
+        return e.to_hresult()
+    }
+    if pp_va == 0u64 { return S_FALSE }
+    let uid = next_uid(mut st)
+    let .Some((_, va)) = com_alloc_object(mut st, .RasterizerState(RasterizerStateData { uid, desc })) else {
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(pp_va, va)
+    S_OK
+}
+
+pub fn device_create_sampler_state(
+    mut st: D3d11State, this_va: u64, p_desc_va: u64, pp_va: u64,
+) -> u32 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if pp_va != 0u64 { let _ = guest_wr_u64(pp_va, 0u64) }
+    if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
+    let .Some(desc) = read_guest_sampler_desc(p_desc_va) else { return E_INVALIDARG }
+    let .Some(slot) = st.cpu_sampler_pool.alloc() else { return D3D11_ERROR_TOO_MANY_UNIQUE_STATE_OBJECTS }
+    let cpu_h = match (try { st.dev.get_desc_heap(st.cpu_sampler_heap)?.cpu_handle(slot)? }) {
+        .Ok(h) => h
+        .Err(e) => { st.cpu_sampler_pool.release(slot); return e.to_hresult() }
+    }
+    if (try st.dev.create_sampler(desc, cpu_h)) is .Err(e) {
+        st.cpu_sampler_pool.release(slot)
+        return e.to_hresult()
+    }
+    if pp_va == 0u64 {
+        st.cpu_sampler_pool.release(slot)
+        return S_FALSE
+    }
+    let uid = next_uid(mut st)
+    let .Some((_, va)) = com_alloc_object(mut st, .SamplerState(SamplerStateData { uid, heap_slot: slot, desc })) else {
+        st.cpu_sampler_pool.release(slot)
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(pp_va, va)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Capability queries & misc device methods (slots 29..=42)
+// ---------------------------------------------------------------------------
+
+pub fn device_not_impl_out(
+    mut st: D3d11State, this_va: u64, pp_out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pp_out_va != 0u64 { let _ = guest_wr_u64(pp_out_va, 0u64) }
+    if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
+    st.record_error(E_NOTIMPL)
+    E_NOTIMPL
+}
+
+pub fn device_check_format_support(
+    st: D3d11State, this_va: u64, format: u32, p_out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !st.is_live_kind(this_va, .Device) || p_out_va == 0u64 { return E_INVALIDARG }
+    let (s1, _) = d3d12_types.format_support(format)
+    let val = if s1 != 0u32 { s1 | D3D11_FORMAT_SUPPORT_CPU_LOCKABLE } else { 0u32 }
+    if !guest_wr_u32(p_out_va, val) { return E_INVALIDARG }
+    if s1 == 0u32 { E_FAIL } else { S_OK }
+}
+
+pub fn device_check_multisample_quality_levels(
+    st: D3d11State, this_va: u64, format: u32, sample_count: u32, p_out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !st.is_live_kind(this_va, .Device) || p_out_va == 0u64 { return E_INVALIDARG }
+    let levels = d3d12_types.msaa_quality_levels(format, sample_count)
+    if guest_wr_u32(p_out_va, levels) { S_OK } else { E_INVALIDARG }
+}
+
+pub fn device_check_counter_info(
+    st: D3d11State, this_va: u64, p_info_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if !st.is_live_kind(this_va, .Device) || p_info_va == 0u64 { return }
+    let _ = guest_zero(p_info_va, D3D11_COUNTER_INFO_SIZE)
+}
+
+pub fn device_check_counter(
+    st: D3d11State, this_va: u64, p_desc_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !st.is_live_kind(this_va, .Device) || p_desc_va == 0u64 { return E_INVALIDARG }
+    DXGI_ERROR_UNSUPPORTED
+}
+
+priv fn write_u32_words(addr: u64, words: [u32]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let bytes = words.len() * 4u64
+    if addr == 0u64 || !guest_range_ok(addr, bytes) { return false }
+    for i in 0u64..words.len() {
+        port_guest_mem.GuestMemSys.wr_u32(addr + i * 4u64, words[i])
+    }
+    true
+}
+
+/// `ID3D11Device::CheckFeatureSupport` (slot 33).
+/// Reports only genuinely supported capabilities (e.g. `DriverCommandLists = 0`
+/// because deferred contexts return `E_NOTIMPL`).
+pub fn device_check_feature_support(
+    st: D3d11State, this_va: u64, feature: u32, data_va: u64, size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !st.is_live_kind(this_va, .Device) || data_va == 0u64 { return E_INVALIDARG }
+    match feature {
+        D3D11_FEATURE_THREADING => {
+            if size != 8u32 { return E_INVALIDARG }
+            if write_u32_words(data_va, [0u32, 0u32]) { S_OK } else { E_INVALIDARG }
+        }
+        D3D11_FEATURE_DOUBLES => {
+            if size != 4u32 { return E_INVALIDARG }
+            if write_u32_words(data_va, [0u32]) { S_OK } else { E_INVALIDARG }
+        }
+        D3D11_FEATURE_FORMAT_SUPPORT => {
+            if size != 8u32 { return E_INVALIDARG }
+            let .Some(fmt) = guest_rd_u32(data_va) else { return E_INVALIDARG }
+            let (s1, _) = d3d12_types.format_support(fmt)
+            let val = if s1 != 0u32 { s1 | D3D11_FORMAT_SUPPORT_CPU_LOCKABLE } else { 0u32 }
+            if guest_wr_u32(data_va + 4u64, val) { S_OK } else { E_INVALIDARG }
+        }
+        D3D11_FEATURE_FORMAT_SUPPORT2 => {
+            if size != 8u32 { return E_INVALIDARG }
+            let .Some(fmt) = guest_rd_u32(data_va) else { return E_INVALIDARG }
+            let (_, s2) = d3d12_types.format_support(fmt)
+            if guest_wr_u32(data_va + 4u64, s2) { S_OK } else { E_INVALIDARG }
+        }
+        D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS => {
+            if size != 4u32 { return E_INVALIDARG }
+            if write_u32_words(data_va, [1u32]) { S_OK } else { E_INVALIDARG }
+        }
+        D3D11_FEATURE_D3D11_OPTIONS => {
+            if size != 56u32 { return E_INVALIDARG }
+            // ConstantBufferPartialUpdate=1, MapNoOverwriteDynamicCB=1, MapNoOverwriteDynamicSRV=1;
+            // DiscardAPIs/FlagsForUpdateCopy/ClearView/CopyWithOverlap/LogicOp=0 (not implemented).
+            let ok = write_u32_words(data_va, [
+                0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 1u32, 0u32,
+                1u32, 1u32, 0u32, 0u32, 0u32, 0u32,
+            ])
+            if ok { S_OK } else { E_INVALIDARG }
+        }
+        D3D11_FEATURE_ARCHITECTURE_INFO => {
+            if size != 4u32 { return E_INVALIDARG }
+            if write_u32_words(data_va, [1u32]) { S_OK } else { E_INVALIDARG }
+        }
+        D3D11_FEATURE_D3D9_OPTIONS | D3D11_FEATURE_D3D9_SHADOW_SUPPORT
+        | D3D11_FEATURE_D3D9_SIMPLE_INSTANCING_SUPPORT => {
+            if size != 4u32 { return E_INVALIDARG }
+            if write_u32_words(data_va, [1u32]) { S_OK } else { E_INVALIDARG }
+        }
+        D3D11_FEATURE_SHADER_MIN_PRECISION_SUPPORT => {
+            if size != 8u32 { return E_INVALIDARG }
+            if write_u32_words(data_va, [2u32, 2u32]) { S_OK } else { E_INVALIDARG }
+        }
+        D3D11_FEATURE_D3D11_OPTIONS1 => {
+            if size != 16u32 { return E_INVALIDARG }
+            let minmax: u32 = match (try st.dev.apple_gpu_family()) {
+                .Ok(fam) => if fam >= 10u32 { 1u32 } else { 0u32 }
+                .Err(_) => 0u32
+            }
+            if write_u32_words(data_va, [0u32, minmax, 0u32, 0u32]) { S_OK } else { E_INVALIDARG }
+        }
+        D3D11_FEATURE_MARKER_SUPPORT | D3D11_FEATURE_D3D11_OPTIONS4
+        | D3D11_FEATURE_SHADER_CACHE | D3D11_FEATURE_D3D11_OPTIONS5 => {
+            if size != 4u32 { return E_INVALIDARG }
+            if write_u32_words(data_va, [0u32]) { S_OK } else { E_INVALIDARG }
+        }
+        D3D11_FEATURE_D3D9_OPTIONS1 => {
+            if size != 16u32 { return E_INVALIDARG }
+            if write_u32_words(data_va, [1u32, 1u32, 1u32, 1u32]) { S_OK } else { E_INVALIDARG }
+        }
+        D3D11_FEATURE_D3D11_OPTIONS2 => {
+            if size != 32u32 { return E_INVALIDARG }
+            let uma: u32 = match (try st.dev.unified_memory()) {
+                .Ok(u) => if u { 1u32 } else { 0u32 }
+                .Err(_) => 0u32
+            }
+            let ok = write_u32_words(data_va, [0u32, 1u32, 0u32, 0u32, 0u32, 0u32, 0u32, uma])
+            if ok { S_OK } else { E_INVALIDARG }
+        }
+        D3D11_FEATURE_D3D11_OPTIONS3 => {
+            if size != 4u32 { return E_INVALIDARG }
+            if write_u32_words(data_va, [1u32]) { S_OK } else { E_INVALIDARG }
+        }
+        D3D11_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT => {
+            if size != 8u32 { return E_INVALIDARG }
+            if write_u32_words(data_va, [40u32, 40u32]) { S_OK } else { E_INVALIDARG }
+        }
+        _ => E_INVALIDARG
+    }
+}
+
+pub fn device_get_feature_level(st: D3d11State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !st.is_live_kind(this_va, .Device) { return 0u32 }
+    st.feature_level
+}
+
+pub fn device_get_creation_flags(st: D3d11State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !st.is_live_kind(this_va, .Device) { return 0u32 }
+    st.creation_flags
+}
+
+pub fn device_get_device_removed_reason(st: D3d11State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
+    if st.destroyed { return DXGI_ERROR_DEVICE_REMOVED }
+    st.dev.device_removed_reason()
+}
+
+pub fn device_get_immediate_context(
+    mut st: D3d11State, this_va: u64, pp_ctx_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if pp_ctx_va == 0u64 || !guest_wr_u64(pp_ctx_va, 0u64) { return }
+    if !st.is_live_kind(this_va, .Device) { return }
+    if st.immediate_ctx_va != 0u64 && st.is_live_kind(st.immediate_ctx_va, .Context) {
+        let _ = com_add_ref(mut st, st.immediate_ctx_va)
+        let _ = guest_wr_u64(pp_ctx_va, st.immediate_ctx_va)
+        return
+    }
+    if com_alloc_object(mut st, .Context) is .Some((_, cva)) {
+        st.immediate_ctx_va = cva
+        let _ = guest_wr_u64(pp_ctx_va, cva)
+    }
+}
+
+pub fn device_set_exception_mode(
+    mut st: D3d11State, this_va: u64, flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
+    st.exception_mode = flags
+    S_OK
+}
+
+pub fn device_get_exception_mode(st: D3d11State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !st.is_live_kind(this_va, .Device) { return 0u32 }
+    st.exception_mode
+}
