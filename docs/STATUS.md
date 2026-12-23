@@ -116,31 +116,48 @@ An incremental Blood `0.0.19` rewrite workspace lives alongside `crates/` under
 separately from the Rust `crates/` catalog totals above (`games/`, `macos/ASPF`, and `ios/PortHost`
 remain outside Blood):
 
-- **Scale & checks:** **`120` packages** (`1,030` `.blood` files / `692,835` LOC + `23` native
-  `.c`/`.h`/`.m`/`.S` files / `20,489` LOC = **`713,324` LOC** total, plus
+- **Scale & checks:** **`120` packages** (`1,036` `.blood` files / `702,240` LOC + `23` native
+  `.c`/`.h`/`.m`/`.S` files / `20,626` LOC = **`722,866` LOC** total, plus
   `blood/packages/wwise-vorbis/gen_codebooks.py`); `blood check --all-errors` `ok: check`,
-  `blood lint` `ok: 0 lint findings`, **`1,550 / 1,550`** `blood test` passing (`0` failed/skipped/refused),
+  `blood lint` `ok: 0 lint findings`, **`1,552 / 1,552`** `blood test` passing (`0` failed/skipped/refused),
   `scripts/audit_repo_hygiene.sh` **`[9/9]`** clean (`[7/9]` skipped without `--doctor`), and
   **`0 High / 0 Med / 0 Low`** open audit findings.
 - **CPU / ISA:** Pure-Blood `x86-decode-ext` covers baseline x86-64, x87, SSE–SSE4.2, AVX/AVX2/
   FMA3/F16C/BMI1/2, EVEX/AVX-512 (maps 1/2/3/5/6, `disp8*N`, broadcast, ER/SAE, VSIB), VEX opmask
-  (`k0..k7`), and AMD XOP `vprot{b,w,d,q}` with zero vendored Zydis, and is the default backend in
-  `x86-audit`, `port-factory`, `port-runner`, and `x86-aot-cache`. `x86-avx512` executes EVEX,
-  VEX opmask, and XOP against `Avx512State` (wired into `x86-interp`, `x86-exec`, and `port-runner`;
-  `CPUID` AVX-512 bits remain unadvertised).
-- **3 standalone ARM64 binaries:** `port-runner 0.2.0 (blood)` (`6.2M` / `6,533,157` B; 33 wired
-  `win32-*` packages, 7 omitted), `port-factory 0.1.0 (blood)` (`8.6M` / `8,967,637` B; `49` live /
-  `39` honest `rc=2` commands; `doctor --repo ..` `10 ok, 0 failed/drifted, 1 skipped`), and
-  `d3d12-replay 0.2.0` (`4.5M` / `4,695,989` B; Tier-2 Metal 4 replay `60/82` trace calls,
-  `--shaders`, `--golden` via Apple `CommonCrypto` `CC_SHA256`).
-- **Guest, shader & Metal 4 status:** **`5 / 10`** unmodified
+  (`k0..k7`), and AMD XOP `vprot{b,w,d,q}` with a zero-allocation packed fast-scan decoder and flat
+  `x86-audit` LUTs (zero vendored Zydis; `5.7×–9.3×` faster on full-game Alan Wake 2 PE scans and
+  audits vs `3f1440646` with bit-exact counts), and is the default backend in `x86-audit`,
+  `port-factory`, `port-runner`, and `x86-aot-cache`. `x86-interp` implements `XGETBV`, `x86-avx`
+  adds 39 VEX move/compare/SSSE3/MXCSR ops, and `x86-avx512` executes EVEX, VEX opmask, and XOP
+  against `Avx512State` (wired into `x86-interp`, `x86-exec`, and `port-runner`; `CPUID` AVX-512
+  bits remain unadvertised).
+- **3 standalone ARM64 binaries** (`--release --opt 3 --lto thin`): `port-runner 0.2.0 (blood)`
+  (`12M` / `12,476,677` B; **39** wired `win32-*` packages including all 6 Metal 4–backed GPU shims,
+  only `win32-window` omitted; `win32-crt` `381` symbols / `711` entries, `win32-kernel32` `344`
+  exports incl. shared file mappings, moveable `Global*`/`Local*`, and synchronous `OVERLAPPED`
+  `ReadFile`/`WriteFile` + `GetOverlappedResult{,Ex}` + `CancelIo{,Ex}`; concurrent `CreateThread`,
+  async `TpWork`, shared `CrtHeap`, unlocked waits with bounded timeout slices, and streaming
+  stdout/stderr), `port-factory 0.1.0 (blood)` (`8.7M` / `9,150,469` B; `49` live / `39` honest
+  `rc=2` commands; `doctor --repo ..` `10 ok, 0 failed/drifted, 1 skipped`), and `d3d12-replay 0.2.0`
+  (`4.2M` / `4,388,409` B; Tier-2 Metal 4 replay `60/82` trace calls, `--shaders`, `--golden` via
+  Apple `CommonCrypto` `CC_SHA256`).
+- **Guest, shader & Metal 4 status:** **`8 / 10`** unmodified
   `crates/port-loader/tests/os_guests/*.c` passing in both `InterpOnly` and `--jit` (`process_crt`,
-  `system_time`, `messages_security`, `winsock_msg`, `sync_timer`; remaining 5 blocked on
-  `CreateFileMappingW`/`MapViewOfFile`/`UnmapViewOfFile`, concurrent `CreateThread`/worker threads,
-  `VarI8FromI1`, and `GetProcessUIContextInformation` + 9 `Global*`/`Local*`); `native-dxil`
-  **`324 Ok / 68 Unsupported / 0 Invalid`** across `392` tracked fixtures; `port-metal4` v3
-  **`35 / 36`** inventory selectors backed (`#13` `CounterHeap.pipeline_statistics` honestly
-  unsupported; `#24` `dispatch_rays` compute-dispatch-backed).
+  `system_time`, `messages_security`, `winsock_msg`, `sync_timer`, `memory_file`, `threadpool`,
+  `module`; remaining 2 blocked on `VarI8FromI1` and `GetProcessUIContextInformation`, with all 9
+  `Global*`/`Local*` exports now resolved), plus a 6-API Windows x86-64 GPU smoke guest
+  (`dxgi`, `d3d12`, `d3d11`, `vulkan-1`, `d3d9`, `opengl32`) passing with `0` failures in both
+  `InterpOnly` and `--jit`. On headless Alan Wake 2 boot (`--timeout-secs 15`, `56` modules loaded,
+  `0` unresolved GPU/CRT-runtime imports), `InterpOnly` completes all shipping DLL `DllMain`s and
+  `OVERLAPPED` reads (`131.4M` steps, `171,457` host calls, `12.36s`) before stopping honestly at
+  `UNIMPLEMENTED ucrtbase.dll!_wfsopen` (`sl.interposer.dll`, `rc=126`); `--jit` hits a clean
+  `timeout in SleepConditionVariableSRW` (`66.2M` steps, `37,142` host calls, `15.12s`, `rc=124`).
+  `spirv-msl` supports `55` `GLSL.std.450` ops (Alan Wake 2 `precompile-shaders --translate-only`:
+  `995` strict / `1,115` compat `Ok` of `1,767`, `0` invalid/failed; CLT-only host without
+  `xcrun metal`); `native-dxil` **`324 Ok / 68 Unsupported / 0 Invalid`** across `392` tracked
+  fixtures; `port-metal4` v3 **`35 / 36`** inventory selectors backed (`#13`
+  `CounterHeap.pipeline_statistics` honestly unsupported; `#24` `dispatch_rays`
+  compute-dispatch-backed).
 
 See [`blood/README.md`](../blood/README.md) for the full 120-package index, build commands,
 slot/VA-band/handle-tag invariants, and FFI rules.
