@@ -1,0 +1,690 @@
+namespace shader_types
+
+/// `IRGPUFamily`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum GpuFamily {
+    Apple6
+    Apple7
+    Apple8
+    Apple9
+    Apple10
+    Metal3
+}
+
+pub fn GpuFamily.to_raw(f: GpuFamily) -> u32 {
+    match f {
+        .Apple6 => 1006
+        .Apple7 => 1007
+        .Apple8 => 1008
+        .Apple9 => 1009
+        .Apple10 => 1010
+        .Metal3 => 5001
+    }
+}
+
+pub fn GpuFamily.from_raw(v: u32) -> Option<GpuFamily> {
+    match v {
+        1006 => .Some(.Apple6)
+        1007 => .Some(.Apple7)
+        1008 => .Some(.Apple8)
+        1009 => .Some(.Apple9)
+        1010 => .Some(.Apple10)
+        5001 => .Some(.Metal3)
+        _ => .None
+    }
+}
+
+pub fn GpuFamily.apple_target(id: u32) -> Option<GpuFamily> {
+    match id {
+        1007 => .Some(.Apple7)
+        1008 => .Some(.Apple8)
+        1009 => .Some(.Apple9)
+        _ => .None
+    }
+}
+
+/// `IRStageInCodeGenerationMode`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum StageInMode {
+    MetalVertexFetch
+    SeparateFunction
+}
+
+pub fn StageInMode.to_raw(m: StageInMode) -> u32 {
+    match m {
+        .MetalVertexFetch => 0
+        .SeparateFunction => 1
+    }
+}
+
+pub fn StageInMode.from_raw(v: u32) -> StageInMode {
+    if v == 1 { .SeparateFunction } else { .MetalVertexFetch }
+}
+
+/// `IRInputTopology`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum InputTopology {
+    Undefined
+    Point
+    Line
+    Triangle
+    Patch
+}
+
+pub fn InputTopology.to_raw(t: InputTopology) -> u32 {
+    match t {
+        .Undefined => 0
+        .Point => 1
+        .Line => 2
+        .Triangle => 3
+        .Patch => 4
+    }
+}
+
+pub fn InputTopology.from_raw(v: u32) -> InputTopology {
+    match v {
+        1 => .Point
+        2 => .Line
+        3 => .Triangle
+        4 => .Patch
+        _ => .Undefined
+    }
+}
+
+/// `IRDualSourceBlendingConfiguration` / `IRDepthFeedbackConfiguration`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Tristate {
+    DecideAtRuntime
+    ForceEnabled
+    ForceDisabled
+}
+
+pub fn Tristate.to_raw(t: Tristate) -> u32 {
+    match t {
+        .DecideAtRuntime => 0
+        .ForceEnabled => 1
+        .ForceDisabled => 2
+    }
+}
+
+pub fn Tristate.from_raw(v: u32) -> Tristate {
+    match v {
+        1 => .ForceEnabled
+        2 => .ForceDisabled
+        _ => .DecideAtRuntime
+    }
+}
+
+// `IRCompatibilityFlags`
+pub const COMPAT_BOUNDS_CHECK: u32 = 1u32 << 0
+pub const COMPAT_VERTEX_POSITION_INF_TO_NAN: u32 = 1u32 << 1
+pub const COMPAT_TEXTURE_MIN_LOD_CLAMP: u32 = 1u32 << 2
+pub const COMPAT_SAMPLER_LOD_BIAS: u32 = 1u32 << 3
+pub const COMPAT_POSITION_INVARIANCE: u32 = 1u32 << 4
+pub const COMPAT_SAMPLE_NAN_TO_ZERO: u32 = 1u32 << 5
+pub const COMPAT_TEX_WRITE_ROUNDING_RTZ: u32 = 1u32 << 6
+pub const COMPAT_SUPPRESS_2D_COMPUTE_DERIVATIVE_ERRORS: u32 = 1u32 << 7
+pub const COMPAT_FORCE_TEXTURE_ARRAY: u32 = 1u32 << 8
+pub const COMPAT_DISABLE_NAN_INF_OPTIMIZATION: u32 = 1u32 << 9
+
+// `IRCompilerValidationFlags`
+pub const VALIDATION_NONE: u32 = 0
+pub const VALIDATION_RAW_ROOT_RESOURCES: u32 = 1u32 << 0
+pub const VALIDATION_ALL_RESOURCES_BOUND: u32 = 1u32 << 1
+pub const VALIDATION_DXIL: u32 = 1u32 << 2
+
+/// `IRRayTracingPipelineConfiguration` fields.
+@derive(Copy, Eq, Hash, Show)
+pub struct RayTracingConfig {
+    pub max_attribute_size_in_bytes: u32
+    pub pipeline_flags: u32
+    pub closest_hit_intrinsics: u64
+    pub miss_intrinsics: u64
+    pub any_hit_intrinsics: u64
+    pub callable_intrinsics: u64
+    pub max_recursive_depth: i32
+    pub ray_generation_mode: u32
+    pub intersection_function_mode: u32
+    pub intersection_function_groups: bool
+    pub direct_state_access: bool
+}
+
+pub fn RayTracingConfig.default() -> RayTracingConfig {
+    RayTracingConfig {
+        max_attribute_size_in_bytes: 32,
+        pipeline_flags: 0,
+        closest_hit_intrinsics: 0x7FFF_FFFFu64,
+        miss_intrinsics: 0x7FFFu64,
+        any_hit_intrinsics: std.u64.MAX,
+        callable_intrinsics: 0x703Fu64,
+        max_recursive_depth: -1i32,
+        ray_generation_mode: 0,
+        intersection_function_mode: 0,
+        intersection_function_groups: false,
+        direct_state_access: false,
+    }
+}
+
+/// Sentinel offset for `D3D12_APPEND_ALIGNED_ELEMENT`.
+pub const APPEND_ALIGNED_ELEMENT: u32 = 0xFFFF_FFFFu32
+
+/// One `D3D12_INPUT_ELEMENT_DESC`.
+@derive(Eq, Hash, Show)
+pub struct InputElement {
+    pub semantic_name: str
+    pub semantic_index: u32
+    pub format: u32
+    pub input_slot: u32
+    pub aligned_byte_offset: u32
+    pub input_slot_class: u32
+    pub instance_data_step_rate: u32
+}
+
+/// Resolve `D3D12_APPEND_ALIGNED_ELEMENT` offsets per input slot using `format_size`.
+pub fn resolve_append_aligned(mut elements: Vec<InputElement>, format_size: (u32) -> u32 from { format_size }) fails { ShaderError } {
+    let next: Map<u32, u32> = Map.new()
+    for i in 0u64..elements.len() {
+        let slot = elements[i].input_slot
+        let cur: u32 = next.lookup(slot) ?? 0u32
+        let off = elements[i].aligned_byte_offset
+        if off == APPEND_ALIGNED_ELEMENT {
+            off = try { port_bytes.align_up_u32(cur, 4u32)? } catch {
+                _ => fail invalid_input("input element offset overflow")
+            }
+            elements[i].aligned_byte_offset = off
+        }
+        let sz = format_size(elements[i].format)
+        let end = try { port_bytes.checked_add_u32(off, sz)? } catch {
+            _ => fail invalid_input("input element offset overflow")
+        }
+        next.insert(slot, end)
+    }
+}
+
+// ---- Fragment projection / outputs (mirrors `dxil_metal::fragment`) ----
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FragmentComponent {
+    Float
+    Uint
+    Sint
+}
+
+pub fn FragmentComponent.to_raw(c: FragmentComponent) -> u8 {
+    match c {
+        .Float => 1
+        .Uint => 2
+        .Sint => 3
+    }
+}
+
+pub fn FragmentComponent.from_raw(v: u8) -> Option<FragmentComponent> {
+    match v {
+        1 => .Some(.Float)
+        2 => .Some(.Uint)
+        3 => .Some(.Sint)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct FragmentTarget {
+    pub component: FragmentComponent
+    pub mask: u8
+    pub width: u8
+}
+
+pub fn FragmentTarget.is_valid(t: FragmentTarget) -> bool {
+    t.width >= 1u8 && t.width <= 4u8 && (t.mask >> t.width) == 0u8
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct FragmentProjection {
+    pub colors: [Option<FragmentTarget>; 8]
+    pub blend_alpha_only: u8
+    pub r32_uint: u8
+}
+
+pub fn FragmentProjection.empty() -> FragmentProjection {
+    FragmentProjection {
+        colors: [.None; 8],
+        blend_alpha_only: 0,
+        r32_uint: 0,
+    }
+}
+
+pub fn FragmentProjection.from_colors(colors: [Option<FragmentTarget>; 8]) -> FragmentProjection {
+    FragmentProjection { colors, blend_alpha_only: 0, r32_uint: 0 }
+}
+
+pub fn FragmentProjection.accepts(p: FragmentProjection, slot: u64, component: FragmentComponent) -> bool {
+    if slot >= 8 { return false }
+    let .Some(t) = p.colors[slot] else { return false }
+    let bit: u8 = 1u8 << slot.to_u8()
+    t.component == component
+        || (component == .Float && t.component == .Uint && t.width == 1u8 && (p.r32_uint & bit) != 0u8)
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FragmentDepth {
+    None
+    Any
+    LessEqual
+    GreaterEqual
+}
+
+pub fn FragmentDepth.to_raw(d: FragmentDepth) -> u8 {
+    match d {
+        .None => 0
+        .Any => 1
+        .LessEqual => 2
+        .GreaterEqual => 3
+    }
+}
+
+pub fn FragmentDepth.from_raw(v: u8) -> Option<FragmentDepth> {
+    match v {
+        0 => .Some(.None)
+        1 => .Some(.Any)
+        2 => .Some(.LessEqual)
+        3 => .Some(.GreaterEqual)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct StandaloneOutputs {
+    pub colors: [Option<FragmentTarget>; 8]
+    pub depth: FragmentDepth
+    pub coverage: bool
+    pub possibly_unwritten: [u8; 8]
+    pub float_bits_to_uint: u8
+}
+
+pub fn StandaloneOutputs.empty() -> StandaloneOutputs {
+    StandaloneOutputs {
+        colors: [.None; 8],
+        depth: .None,
+        coverage: false,
+        possibly_unwritten: [0u8; 8],
+        float_bits_to_uint: 0,
+    }
+}
+
+pub fn StandaloneOutputs.adapted(o: StandaloneOutputs) -> bool {
+    if o.float_bits_to_uint != 0u8 { return true }
+    for i in 0u64..8u64 {
+        if o.possibly_unwritten[i] != 0u8 { return true }
+    }
+    false
+}
+
+pub fn StandaloneOutputs.valid_fields(o: StandaloneOutputs) -> bool {
+    for i in 0u64..8u64 {
+        let bit: u8 = 1u8 << i.to_u8()
+        let cast = (o.float_bits_to_uint & bit) != 0u8
+        let missing = o.possibly_unwritten[i]
+        match o.colors[i] {
+            .None => {
+                if cast || missing != 0u8 { return false }
+            }
+            .Some(t) => {
+                if !t.is_valid() { return false }
+                let full_mask: u8 = (1u8 << t.width) - 1u8
+                if t.mask != full_mask { return false }
+                if (missing & (t.mask ^ 0xFFu8)) != 0u8 { return false }
+                if cast && t.component != .Uint { return false }
+            }
+        }
+    }
+    true
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct OrderedFragmentInputs {
+    pub layer: bool
+    pub viewport: bool
+    pub primitive_base: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct FragmentOutputs {
+    pub colors: [Option<FragmentTarget>; 8]
+    pub depth: FragmentDepth
+    pub coverage: bool
+    pub unspecified_alpha: u8
+    pub float_bits_to_uint: u8
+    pub possibly_unwritten: [u8; 8]
+}
+
+pub fn FragmentOutputs.empty() -> FragmentOutputs {
+    FragmentOutputs {
+        colors: [.None; 8],
+        depth: .None,
+        coverage: false,
+        unspecified_alpha: 0,
+        float_bits_to_uint: 0,
+        possibly_unwritten: [0u8; 8],
+    }
+}
+
+pub fn fragment_source_mask(mask: u8, unspecified_alpha: bool) -> u8 {
+    if unspecified_alpha { mask & (8u8 ^ 0xFFu8) } else { mask }
+}
+
+pub fn FragmentOutputs.source_mask(o: FragmentOutputs, slot: u64) -> u8 {
+    if slot >= 8 { return 0 }
+    let mask = if o.colors[slot] is .Some(t) { t.mask } else { 0u8 }
+    let bit: u8 = 1u8 << slot.to_u8()
+    fragment_source_mask(mask, (o.unspecified_alpha & bit) != 0u8)
+}
+
+pub fn fragment_integer_mask(targets: [Option<FragmentTarget>; 8]) -> u8 {
+    let mask: u8 = 0
+    for i in 0u64..8u64 {
+        if targets[i] is .Some(t) && t.component != .Float {
+            mask |= 1u8 << i.to_u8()
+        }
+    }
+    mask
+}
+
+pub fn validate_fragment_slot(
+    i: u64,
+    color: Option<FragmentTarget>,
+    blend_alpha_only: u8,
+    r32_uint: u8,
+) fails { ShaderError } {
+    if color is .Some(t) && !t.is_valid() {
+        fail invalid_input("invalid native fragment lane mask or width")
+    }
+    let bit: u8 = 1u8 << i.to_u8()
+    if (blend_alpha_only & bit) != 0u8 {
+        let ok = if color is .Some(t) {
+            t.component == .Float && (t.mask & 8u8) != 0u8 && (t.mask & 7u8) != 0u8
+        } else {
+            false
+        }
+        if !ok { fail invalid_input("invalid blend alpha input for SV_Target$i") }
+    }
+    if (r32_uint & bit) != 0u8 {
+        let ok = if color is .Some(t) {
+            t.component == .Uint && t.width == 1u8
+        } else {
+            false
+        }
+        if !ok { fail invalid_input("invalid R32_UINT export for SV_Target$i") }
+    }
+}
+
+pub fn validate_fragment_fields(
+    colors: [Option<FragmentTarget>; 8],
+    blend_alpha_only: u8,
+    r32_uint: u8,
+) fails { ShaderError } {
+    for i in 0u64..8u64 {
+        validate_fragment_slot(i, colors[i], blend_alpha_only, r32_uint)?
+    }
+}
+
+pub fn validate_fragment_projection(p: FragmentProjection, int_rt_mask: u8) fails { ShaderError } {
+    validate_fragment_fields(p.colors, p.blend_alpha_only, p.r32_uint)?
+    if fragment_integer_mask(p.colors) != int_rt_mask {
+        fail invalid_input("native fragment targets disagree with int_rt_mask")
+    }
+}
+
+/// Fixed 24-byte encoding shared by request hashes, manifests, workers, and cache entries.
+pub fn encode_fragment_targets(targets: [Option<FragmentTarget>; 8]) -> [u8; 24] {
+    let out: [u8; 24] = [0u8; 24]
+    for i in 0u64..8u64 {
+        if targets[i] is .Some(t) {
+            out[i * 3] = t.component.to_raw()
+            out[i * 3 + 1] = t.mask
+            out[i * 3 + 2] = t.width
+        }
+    }
+    out
+}
+
+pub fn FragmentProjection.link_color(
+    p: FragmentProjection,
+    mut outputs: FragmentOutputs,
+    slot: u64,
+    component: FragmentComponent,
+    declared: u8,
+    available: u8,
+) fails { ShaderError } {
+    if slot >= 8 { fail invalid_input("invalid SV_Target$slot") }
+    let color = p.colors[slot]
+    validate_fragment_slot(slot, color, p.blend_alpha_only, p.r32_uint)?
+    let .Some(target) = color else { return }
+    let valid_decl = declared == 1u8 || declared == 3u8 || declared == 7u8 || declared == 15u8
+    if !valid_decl || (available & (declared ^ 0xFFu8)) != 0u8 {
+        fail invalid_input("invalid SV_Target$slot source masks")
+    }
+    if outputs.colors[slot].is_some() {
+        fail invalid_input("duplicate SV_Target$slot")
+    }
+    if !p.accepts(slot, component) {
+        fail invalid_input("SV_Target$slot component mismatch")
+    }
+    if target.mask == 0u8 { return }
+    let bit: u8 = 1u8 << slot.to_u8()
+    let missing_alpha = (p.blend_alpha_only & bit) != 0u8 && (declared & 8u8) == 0u8
+    let required = fragment_source_mask(target.mask, missing_alpha)
+    if (required & (available ^ 0xFFu8)) != 0u8 {
+        fail invalid_input("SV_Target$slot missing required write/blend lanes")
+    }
+    outputs.colors[slot] = .Some(target)
+    if missing_alpha {
+        outputs.unspecified_alpha |= bit
+    }
+    if component != target.component {
+        outputs.float_bits_to_uint |= bit
+    }
+}
+
+// ---- CompileOptions & cache key (mirrors `dxil_metal::compiler`) ----
+
+@derive(Eq, Hash, Show)
+pub struct CompileOptions {
+    pub min_gpu_family: GpuFamily
+    pub min_macos: Option<str>
+    pub compatibility_flags: u32
+    pub validation_flags: u32
+    pub stage_in_mode: StageInMode
+    pub input_topology: Option<InputTopology>
+    pub geometry_tessellation_emulation: bool
+    pub dual_source_blending: Tristate
+    pub depth_feedback: Tristate
+    pub int_rt_mask: u8
+    pub native_fragment: Option<FragmentProjection>
+    pub native_ordered_routing: bool
+    pub sample_mask: Option<u32>
+    pub metal_function_name: Option<str>
+    pub ray_tracing: Option<RayTracingConfig>
+    pub hit_group_type: Option<u32>
+    pub ignore_debug_info: bool
+    pub ignore_embedded_root_signature: bool
+    pub function_constant_space: Option<u32>
+    pub framebuffer_fetch_space: Option<u32>
+}
+
+pub fn CompileOptions.for_family(min_gpu_family: GpuFamily) -> CompileOptions {
+    CompileOptions {
+        min_gpu_family,
+        min_macos: .Some(DEFAULT_MIN_MACOS),
+        compatibility_flags: 0,
+        validation_flags: VALIDATION_NONE,
+        stage_in_mode: .MetalVertexFetch,
+        input_topology: .None,
+        geometry_tessellation_emulation: false,
+        dual_source_blending: .DecideAtRuntime,
+        depth_feedback: .DecideAtRuntime,
+        int_rt_mask: 0,
+        native_fragment: .None,
+        native_ordered_routing: false,
+        sample_mask: .None,
+        metal_function_name: .None,
+        ray_tracing: .None,
+        hit_group_type: .None,
+        ignore_debug_info: true,
+        ignore_embedded_root_signature: true,
+        function_constant_space: .None,
+        framebuffer_fetch_space: .None,
+    }
+}
+
+pub fn CompileOptions.default() -> CompileOptions {
+    CompileOptions.for_family(.Apple9)
+}
+
+/// Strip linked native extensions for historical MSC capture and reuse.
+pub fn CompileOptions.reference_options(o: CompileOptions) -> Option<CompileOptions> {
+    if o.native_fragment.is_none() && !o.native_ordered_routing {
+        return .None
+    }
+    let copy = o.clone()
+    copy.native_fragment = .None
+    copy.native_ordered_routing = false
+    .Some(copy)
+}
+
+priv fn bool_u32(v: bool) -> u32 {
+    if v { 1 } else { 0 }
+}
+
+pub fn CompileOptions.hash_into(o: CompileOptions, mut k: KeyHasher) {
+    k.u32(o.min_gpu_family.to_raw())
+    let min_mac = if o.min_macos is .Some(s) { s } else { "" }
+    k.str(min_mac)
+    k.u32(o.compatibility_flags)
+    k.u32(o.validation_flags)
+    k.u32(o.stage_in_mode.to_raw())
+    let topo = if o.input_topology is .Some(t) { t.to_raw() } else { std.u32.MAX }
+    k.u32(topo)
+    k.u32(bool_u32(o.geometry_tessellation_emulation))
+    k.u32(o.dual_source_blending.to_raw())
+    k.u32(o.depth_feedback.to_raw())
+    k.u32(o.int_rt_mask.to_u32())
+    let sm = if o.sample_mask is .Some(m) { m.to_u64() } else { std.u64.MAX }
+    k.u64(sm)
+    let mfn = if o.metal_function_name is .Some(s) { s } else { "" }
+    k.str(mfn)
+    match o.ray_tracing {
+        .None => k.u32(0)
+        .Some(rt) => {
+            k.u32(1)
+            k.u32(rt.max_attribute_size_in_bytes)
+            k.u32(rt.pipeline_flags)
+            k.u64(rt.closest_hit_intrinsics)
+            k.u64(rt.miss_intrinsics)
+            k.u64(rt.any_hit_intrinsics)
+            k.u64(rt.callable_intrinsics)
+            k.u32(rt.max_recursive_depth.to_u32())
+            k.u32(rt.ray_generation_mode)
+            k.u32(rt.intersection_function_mode)
+            k.u32(bool_u32(rt.intersection_function_groups))
+            k.u32(bool_u32(rt.direct_state_access))
+        }
+    }
+    k.u32(o.hit_group_type ?? std.u32.MAX)
+    k.u32(bool_u32(o.ignore_debug_info))
+    k.u32(bool_u32(o.ignore_embedded_root_signature))
+    k.u32(o.function_constant_space ?? std.u32.MAX)
+    k.u32(o.framebuffer_fetch_space ?? std.u32.MAX)
+}
+
+priv fn compile_key_prefix(
+    dxil_hash: Hash128,
+    root_sig_hash: Hash128,
+    local_root_sig_hash: Hash128,
+    canonical_entry: str,
+    options: CompileOptions,
+    fp64_lower: bool,
+    converter_fingerprint: str,
+) -> KeyHasher {
+    let k = KeyHasher.new("dxil-metal/compile/v1")
+    k.u128(dxil_hash)
+    k.u128(root_sig_hash)
+    k.u128(local_root_sig_hash)
+    k.str(canonical_entry)
+    options.hash_into(mut k)
+    let is_pf2 = converter_fingerprint.is_empty() || CompilerPolicy.from_namespace(converter_fingerprint).is_some()
+    if (options.native_fragment.is_some() || options.native_ordered_routing) && is_pf2 {
+        if options.native_ordered_routing {
+            k.str("native-ordered-routing/v1")
+        }
+        if options.native_fragment is .Some(targets) {
+            k.str("native-fragment/v1")
+            let enc = encode_fragment_targets(targets.colors)
+            k.bytes(enc)
+            if targets.blend_alpha_only != 0u8 || targets.r32_uint != 0u8 {
+                k.str("native-fragment/inputs/v1")
+                let flags: [u8; 2] = [targets.blend_alpha_only, targets.r32_uint]
+                k.bytes(flags)
+            }
+        }
+    }
+    k.str(converter_fingerprint)
+    if fp64_lower {
+        k.str("fp64-lower/v1")
+    }
+    k
+}
+
+/// Pure equivalent of `CompileRequest::cache_key_with_dxil_hash`.
+/// For `pf2-*` namespaces on non-library DXBC containers, callers canonicalize an explicit
+/// default entry point matching the module's entry name (or `"main"`) to `""`.
+pub fn compile_cache_key(
+    dxil_hash: Hash128,
+    root_sig_hash: Hash128,
+    local_root_sig_hash: Hash128,
+    canonical_entry: str,
+    options: CompileOptions,
+    fp64_lower: bool,
+    converter_fingerprint: str,
+) -> Hash128 {
+    let k = compile_key_prefix(
+        dxil_hash,
+        root_sig_hash,
+        local_root_sig_hash,
+        canonical_entry,
+        options,
+        fp64_lower,
+        converter_fingerprint,
+    )
+    k.str(TYPED_BUFFER_REVISION)
+    k.finish()
+}
+
+/// Identify which historical typed-buffer salt produced a converter-independent manifest key.
+pub fn manifest_key_version(
+    dxil_hash: Hash128,
+    root_sig_hash: Hash128,
+    local_root_sig_hash: Hash128,
+    entry: str,
+    options: CompileOptions,
+    fp64_lower: bool,
+    recorded: Hash128,
+) -> Option<str> {
+    let prefix = compile_key_prefix(dxil_hash, root_sig_hash, local_root_sig_hash, entry, options, fp64_lower, "")
+    let cur = prefix.clone()
+    cur.str(TYPED_BUFFER_REVISION)
+    if cur.finish() == recorded { return .Some(TYPED_BUFFER_REVISION) }
+    if options.native_fragment.is_some() || options.native_ordered_routing {
+        return .None
+    }
+    if prefix.finish() == recorded { return .Some("original") }
+    let salts: [str; 7] = [
+        "air-tbuf/v1", "air-tbuf/v2", "air-tbuf/v3", "air-tbuf/v4",
+        "air-tbuf/v5", "air-tbuf/v6", "air-tbuf/v7",
+    ]
+    for i in 0u64..7u64 {
+        let probe = prefix.clone()
+        probe.str(salts[i])
+        if probe.finish() == recorded { return .Some(salts[i].clone()) }
+    }
+    .None
+}

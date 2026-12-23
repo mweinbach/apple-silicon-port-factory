@@ -1,0 +1,375 @@
+namespace pso_manifest
+
+// ---- Tier-1 shader manifest (`records.aw2m`) codec & inventory framing ----
+// Mirrors pure parts of `dxil_metal::manifest`, `manifest/portable.rs`, `manifest/inventory.rs`.
+
+pub const SHADER_MANIFEST_RECORDS_FILE: str = "records.aw2m"
+pub const SHADER_MANIFEST_VERSION_V1: u8 = 1
+pub const SHADER_MANIFEST_VERSION_V2: u8 = 2
+priv const PORTABLE_KIND_SM13: u8 = 13
+priv const PORTABLE_KIND_OPENGL: u8 = 14
+priv const PORTABLE_KIND_VULKAN: u8 = 15
+
+/// Request kind stored inside `records.aw2m` (mirrors `manifest::ManifestKind`).
+@derive(Eq, Hash, Show)
+pub enum ShaderManifestKind {
+    Direct3D
+    Sm13 { optimize: bool }
+    OpenGl { optimize: bool }
+    Vulkan {
+        entry: str
+        specialization: Vec<shader_types.VulkanSpecEntry>
+        optimize: bool
+        flip_y: bool
+        point_size: bool
+    }
+}
+
+/// One recorded Tier-1 shader compile request (mirrors `manifest::ManifestEntry`).
+@derive(Eq, Hash, Show)
+pub struct ShaderManifestEntry {
+    pub kind: ShaderManifestKind
+    pub key: shader_types.Hash128
+    pub dxil_hash: shader_types.Hash128
+    pub root_signature: Option<shader_types.Hash128>
+    pub local_root_signature: Option<shader_types.Hash128>
+    pub entry_point: Option<str>
+    pub expected_stage: Option<shader_types.ShaderStage>
+    pub options: shader_types.CompileOptions
+}
+
+pub fn dxil_rel_path(hash: shader_types.Hash128) -> str {
+    "dxil/${hash.shard_prefix()}/${hash.to_hex()}.dxil"
+}
+
+pub fn rs_rel_path(hash: shader_types.Hash128) -> str {
+    "rs/${hash.to_hex()}.rts0"
+}
+
+pub fn ShaderManifestEntry.input_path(e: ShaderManifestEntry) -> str {
+    if e.kind is .Direct3D {
+        return dxil_rel_path(e.dxil_hash)
+    }
+    "inputs/${e.dxil_hash.shard_prefix()}/${e.dxil_hash.to_hex()}.bin"
+}
+
+/// Construct a validated portable v2 `ShaderManifestEntry` with its deterministic key.
+pub fn ShaderManifestEntry.portable(
+    kind: ShaderManifestKind,
+    input_hash: shader_types.Hash128,
+    stage: shader_types.ShaderStage,
+) -> ShaderManifestEntry fails { ManifestError } {
+    match kind {
+        .Direct3D => fail val_err("use Direct3D encoding for DXBC/DXIL requests")
+        .Sm13 { .. } => {
+            if !(stage is .Vertex | .Fragment) {
+                fail val_err("expected an SM1-3 vertex or pixel stage")
+            }
+        }
+        .OpenGl { .. } => {
+            if !(stage is .Vertex | .Fragment | .Compute) {
+                fail val_err("expected OpenGL vertex, fragment or compute")
+            }
+        }
+        .Vulkan { entry, specialization, optimize, flip_y, point_size } => {
+            if !(stage is .Vertex | .Fragment | .Compute | .Amplification | .Mesh) {
+                fail val_err("expected Vulkan vertex, fragment, compute, task or mesh")
+            }
+            let opts = shader_types.VulkanStageOptions {
+                entry: entry.clone(),
+                specialization: specialization.clone(),
+                optimize,
+                flip_y,
+                point_size,
+            }
+            try { opts.validate()? } catch { e => fail val_err(e.message()) }
+        }
+    }
+    let entry = ShaderManifestEntry {
+        key: shader_types.Hash128.zero(),
+        kind: kind.clone(),
+        dxil_hash: input_hash,
+        root_signature: .None,
+        local_root_signature: .None,
+        entry_point: .None,
+        expected_stage: .Some(stage),
+        options: shader_types.CompileOptions.for_family(.Apple9),
+    }
+    let encoded = encode_shader_manifest_entry(entry)
+    entry.key = shader_types.hash128(encoded)
+    entry
+}
+
+/// Encode one `ShaderManifestEntry` (v1 for Direct3D, v2 for portable stages).
+pub fn encode_shader_manifest_entry(e: ShaderManifestEntry) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    match e.kind {
+        .Direct3D => {
+            w.push_byte(SHADER_MANIFEST_VERSION_V1)
+            e.key.append_le(mut w)
+            e.dxil_hash.append_le(mut w)
+            bw_opt_u128(mut w, e.root_signature)
+            bw_opt_u128(mut w, e.local_root_signature)
+            match e.entry_point {
+                .Some(s) => {
+                    let raw: [u8] = s
+                    w.push_byte(1u8)
+                    port_bytes.append_u64_le(mut w, raw.len())
+                    w.push_bytes(raw)
+                }
+                .None => w.push_byte(0u8)
+            }
+            match e.expected_stage {
+                .Some(st) => {
+                    w.push_byte(1u8)
+                    port_bytes.append_u32_le(mut w, st.to_raw())
+                }
+                .None => w.push_byte(0u8)
+            }
+            shader_types.put_compile_options(mut w, e.options)
+        }
+        .Sm13 { optimize } => {
+            w.push_byte(SHADER_MANIFEST_VERSION_V2)
+            e.dxil_hash.append_le(mut w)
+            let st_raw = if e.expected_stage is .Some(st) { st.to_raw() } else { 0u32 }
+            port_bytes.append_u32_le(mut w, st_raw)
+            w.push_byte(PORTABLE_KIND_SM13)
+            bw_bool(mut w, optimize)
+        }
+        .OpenGl { optimize } => {
+            w.push_byte(SHADER_MANIFEST_VERSION_V2)
+            e.dxil_hash.append_le(mut w)
+            let st_raw = if e.expected_stage is .Some(st) { st.to_raw() } else { 0u32 }
+            port_bytes.append_u32_le(mut w, st_raw)
+            w.push_byte(PORTABLE_KIND_OPENGL)
+            bw_bool(mut w, optimize)
+        }
+        .Vulkan { entry, specialization, optimize, flip_y, point_size } => {
+            w.push_byte(SHADER_MANIFEST_VERSION_V2)
+            e.dxil_hash.append_le(mut w)
+            let st_raw = if e.expected_stage is .Some(st) { st.to_raw() } else { 0u32 }
+            port_bytes.append_u32_le(mut w, st_raw)
+            w.push_byte(PORTABLE_KIND_VULKAN)
+            let opts = shader_types.VulkanStageOptions {
+                entry: entry.clone(),
+                specialization: specialization.clone(),
+                optimize,
+                flip_y,
+                point_size,
+            }
+            shader_types.put_vulkan_stage_options(mut w, opts)
+        }
+    }
+    std.bytes.Bytes.into_vec(move w)
+}
+
+/// Decode one unframed `records.aw2m` payload (v1 or v2).
+pub fn decode_shader_manifest_entry(bytes: [u8]) -> ShaderManifestEntry fails { ManifestError } {
+    let r = port_bytes.Reader.new(bytes)
+    let ver = br_u8(mut r)?
+    if ver == SHADER_MANIFEST_VERSION_V2 {
+        let hash = br_u128(mut r)?
+        let stage = shader_types.ShaderStage.from_raw(br_u32(mut r)?)
+        let tag = br_u8(mut r)?
+        let kind: ShaderManifestKind = if tag == PORTABLE_KIND_SM13 {
+            .Sm13 { optimize: br_bool(mut r)? }
+        } else if tag == PORTABLE_KIND_OPENGL {
+            .OpenGl { optimize: br_bool(mut r)? }
+        } else if tag == PORTABLE_KIND_VULKAN {
+            let opts = try { shader_types.get_vulkan_stage_options(mut r)? } catch {
+                e => fail fmt_err(e.message())
+            }
+            .Vulkan {
+                entry: opts.entry,
+                specialization: opts.specialization,
+                optimize: opts.optimize,
+                flip_y: opts.flip_y,
+                point_size: opts.point_size,
+            }
+        } else {
+            fail fmt_err("unknown portable stage kind $tag")
+        }
+        if !r.is_empty() { fail fmt_err("trailing portable stage data") }
+        return ShaderManifestEntry.portable(kind, hash, stage)?
+    }
+    if ver != SHADER_MANIFEST_VERSION_V1 {
+        fail ver_err("manifest record: unknown version")
+    }
+    let key = br_u128(mut r)?
+    let dxil_hash = br_u128(mut r)?
+    let root_signature: Option<shader_types.Hash128> = if br_u8(mut r)? != 0u8 { .Some(br_u128(mut r)?) } else { .None }
+    let local_root_signature: Option<shader_types.Hash128> = if br_u8(mut r)? != 0u8 { .Some(br_u128(mut r)?) } else { .None }
+    let entry_point: Option<str> = if br_u8(mut r)? != 0u8 {
+        let n = try { r.u64_le()? } catch { _ => fail fmt_err("truncated") }
+        let slice = try { r.take(n)? } catch { _ => fail fmt_err("truncated") }
+        let s = try { std.text.from_utf8_slice(slice)? } catch { std.Malformed { .. } => fail fmt_err("utf-8") }
+        .Some(s)
+    } else {
+        .None
+    }
+    let expected_stage: Option<shader_types.ShaderStage> = if br_u8(mut r)? != 0u8 {
+        .Some(shader_types.ShaderStage.from_raw(br_u32(mut r)?))
+    } else {
+        .None
+    }
+    let options = try { shader_types.get_compile_options(mut r)? } catch {
+        e => fail fmt_err(e.message())
+    }
+    ShaderManifestEntry {
+        kind: .Direct3D,
+        key,
+        dxil_hash,
+        root_signature,
+        local_root_signature,
+        entry_point,
+        expected_stage,
+        options,
+    }
+}
+
+/// Frame one `ShaderManifestEntry` as `u32 len | payload | u64 xxh64(payload, 0)`.
+pub fn encode_framed_shader_entry(e: ShaderManifestEntry) -> Vec<u8> {
+    let payload = encode_shader_manifest_entry(e)
+    encode_framed_payload(payload)
+}
+
+@derive(Eq, Show)
+pub struct ParsedShaderRecords {
+    pub entries: Vec<ShaderManifestEntry>
+    pub clean_tail: bool
+}
+
+/// Parse framed `records.aw2m` bytes, stopping at the first torn/corrupt record.
+pub fn parse_shader_records(bytes: [u8]) -> ParsedShaderRecords {
+    let out: Vec<ShaderManifestEntry> = []
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        if bytes.len() - pos < 4 {
+            return ParsedShaderRecords { entries: out, clean_tail: false }
+        }
+        let len = std.bytes.load_u32_le(bytes, pos).to_u64()
+        let frame_len = len + 12
+        if frame_len > bytes.len() - pos {
+            return ParsedShaderRecords { entries: out, clean_tail: false }
+        }
+        let payload = bytes[pos + 4..pos + 4 + len]
+        let sum = std.bytes.load_u64_le(bytes, pos + 4 + len)
+        if shader_types.xxh64(payload, 0) != sum {
+            return ParsedShaderRecords { entries: out, clean_tail: false }
+        }
+        match (try decode_shader_manifest_entry(payload)) {
+            .Ok(e) => out.push(e)
+            .Err(_) => return ParsedShaderRecords { entries: out, clean_tail: false }
+        }
+        pos += frame_len
+    }
+    ParsedShaderRecords { entries: out, clean_tail: true }
+}
+
+/// Strict parse of `records.aw2m` rejecting any torn or corrupt tail.
+pub fn parse_shader_records_strict(bytes: [u8]) -> Vec<ShaderManifestEntry> fails { ManifestError } {
+    let parsed = parse_shader_records(bytes)
+    if !parsed.clean_tail {
+        fail fmt_err("torn or corrupt shader manifest")
+    }
+    parsed.entries
+}
+
+/// Per-frame audit row produced by `scan_shader_frames` (mirrors `manifest::ManifestFrame`).
+@derive(Eq, Show)
+pub struct ShaderManifestFrame {
+    pub offset: u64
+    pub bytes: u64
+    pub hash: shader_types.Hash128
+    pub entry_index: Option<u64>
+    pub error: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct ShaderManifestScan {
+    pub entries: Vec<ShaderManifestEntry>
+    pub frames: Vec<ShaderManifestFrame>
+}
+
+/// Scan every frame of `records.aw2m`, resuming past checksum/decode/noncanonical errors
+/// and recording explicit frame losses (mirrors `Manifest::inventory`).
+pub fn scan_shader_frames(bytes: [u8]) -> ShaderManifestScan {
+    let entries: Vec<ShaderManifestEntry> = []
+    let frames: Vec<ShaderManifestFrame> = []
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let rem = bytes.len() - pos
+        if rem < 4 {
+            let tail = bytes[pos..bytes.len()]
+            frames.push(ShaderManifestFrame {
+                offset: pos,
+                bytes: rem,
+                hash: shader_types.hash128(tail),
+                entry_index: .None,
+                error: .Some("truncated manifest frame"),
+            })
+            break
+        }
+        let len = std.bytes.load_u32_le(bytes, pos).to_u64()
+        let frame_len = len + 12
+        if frame_len > rem {
+            let tail = bytes[pos..bytes.len()]
+            frames.push(ShaderManifestFrame {
+                offset: pos,
+                bytes: rem,
+                hash: shader_types.hash128(tail),
+                entry_index: .None,
+                error: .Some("truncated manifest frame"),
+            })
+            break
+        }
+        let frame = bytes[pos..pos + frame_len]
+        let payload = bytes[pos + 4..pos + 4 + len]
+        let sum = std.bytes.load_u64_le(bytes, pos + 4 + len)
+        if shader_types.xxh64(payload, 0) != sum {
+            frames.push(ShaderManifestFrame {
+                offset: pos,
+                bytes: frame_len,
+                hash: shader_types.hash128(frame),
+                entry_index: .None,
+                error: .Some("manifest frame checksum mismatch"),
+            })
+        } else {
+            match (try decode_shader_manifest_entry(payload)) {
+                .Ok(e) => {
+                    let re = encode_shader_manifest_entry(e)
+                    if !shader_types.slice_eq(re, payload) {
+                        frames.push(ShaderManifestFrame {
+                            offset: pos,
+                            bytes: frame_len,
+                            hash: shader_types.hash128(frame),
+                            entry_index: .None,
+                            error: .Some("noncanonical manifest record"),
+                        })
+                    } else {
+                        let idx = entries.len()
+                        entries.push(e)
+                        frames.push(ShaderManifestFrame {
+                            offset: pos,
+                            bytes: frame_len,
+                            hash: shader_types.hash128(frame),
+                            entry_index: .Some(idx),
+                            error: .None,
+                        })
+                    }
+                }
+                .Err(err) => {
+                    frames.push(ShaderManifestFrame {
+                        offset: pos,
+                        bytes: frame_len,
+                        hash: shader_types.hash128(frame),
+                        entry_index: .None,
+                        error: .Some(err.message()),
+                    })
+                }
+            }
+        }
+        pos += frame_len
+    }
+    ShaderManifestScan { entries, frames }
+}

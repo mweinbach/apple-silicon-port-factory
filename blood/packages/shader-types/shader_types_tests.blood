@@ -1,0 +1,523 @@
+namespace shader_types
+
+priv fn seq_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push((i & 0xFFu64).to_u8())
+    }
+    out
+}
+
+priv fn lcg_bytes_100() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(100)
+    for i in 0u64..100u64 {
+        out.push(((i * 37 + 13) & 0xFFu64).to_u8())
+    }
+    out
+}
+
+priv fn lcg_bytes_600() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(600)
+    for i in 0u64..600u64 {
+        out.push(((i * 131 + 17) & 0xFFu64).to_u8())
+    }
+    out
+}
+
+priv fn check_hash_vec(data: [u8], x0: u64, xs: u64, h_hex: str) needs { std.test.Asserts } {
+    assert xxh64(data, 0) == x0
+    assert xxh64(data, 0x0123_4567_89AB_CDEFu64) == xs
+    assert hash128(data).to_hex() == h_hex
+}
+
+priv fn check_dxbc_vec(data: [u8], expected_hex: str) needs { std.test.Asserts } {
+    let digest = dxbc_checksum(data)
+    assert std.enc.hex_str(digest) == expected_hex
+}
+
+/// Build a minimal valid `MTLB` container with one or more exported `(name, kind)` records.
+priv fn make_test_mtlb(platform: ApplePlatform, major: u16, minor: u16, fn_name: str, fn_kind: u8) -> Vec<u8> {
+    let name_bytes: [u8] = fn_name
+    // Record body: NAME + u16(len+1) + name + NUL + TYPE + u16(1) + kind + ENDT
+    let rec_body = std.bytes.Bytes.new()
+    rec_body.push_bytes(b"NAME")
+    port_bytes.append_u16_le(mut rec_body, (name_bytes.len() + 1).to_u16())
+    rec_body.push_bytes(name_bytes)
+    rec_body.push_byte(0u8)
+    rec_body.push_bytes(b"TYPE")
+    port_bytes.append_u16_le(mut rec_body, 1u16)
+    rec_body.push_byte(fn_kind)
+    rec_body.push_bytes(b"ENDT")
+    let rec_size = (rec_body.len() + 4).to_u32()
+
+    let fn_list = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut fn_list, 1u32) // count
+    port_bytes.append_u32_le(mut fn_list, rec_size)
+    fn_list.push_bytes(rec_body.view_of())
+    // Note: section 0 length excludes the leading 4-byte count.
+    let sec0_off: u64 = 88
+    let sec0_size: u64 = fn_list.len() - 4
+    let sec1_off: u64 = sec0_off + fn_list.len()
+    let sec1_size: u64 = 0
+    let sec2_off: u64 = sec1_off
+    let sec2_size: u64 = 0
+    let sec3_off: u64 = sec2_off
+    let sec3_size: u64 = 4
+    let total_size: u64 = sec3_off + sec3_size
+
+    let out = std.bytes.Bytes.with_capacity(total_size)
+    out.push_bytes(b"MTLB")
+    out.push_bytes([0u8, 0u8, 4u8, 0u8, 0u8, 0u8]) // bytes 4..10
+    out.push_byte(0u8) // byte 10 = 0 (executable)
+    out.push_byte(platform.mtlb_tag())
+    port_bytes.append_u16_le(mut out, major)
+    port_bytes.append_u16_le(mut out, minor)
+    port_bytes.append_u64_le(mut out, total_size)
+    port_bytes.append_u64_le(mut out, sec0_off)
+    port_bytes.append_u64_le(mut out, sec0_size)
+    port_bytes.append_u64_le(mut out, sec1_off)
+    port_bytes.append_u64_le(mut out, sec1_size)
+    port_bytes.append_u64_le(mut out, sec2_off)
+    port_bytes.append_u64_le(mut out, sec2_size)
+    port_bytes.append_u64_le(mut out, sec3_off)
+    port_bytes.append_u64_le(mut out, sec3_size)
+    out.push_bytes(fn_list.view_of())
+    out.push_bytes([0x42u8, 0x43u8, 0xC0u8, 0xDEu8]) // dummy bitcode bytes
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "xxh64 and hash128 match rust oracle on all lengths" {
+    check_hash_vec([], 0xef46db3751d8e999u64, 0x51e24c0e9077a48cu64, "e40aa4217ddd944eabbf2314437637e3")
+    check_hash_vec(b"a", 0xd24ec4f1a98c6e5bu64, 0x63a379f532ba23d4u64, "62ed57f2fae8b90fdf8db4d781da81c5")
+    check_hash_vec(b"abc", 0x44bc2cf5ad770999u64, 0x1fc03ef74cebaa7du64, "c213cea30d6e90e53ea27b96573f58f4")
+    check_hash_vec(b"DXBC", 0x48cb57aa5fd8c310u64, 0x32c8b759acbab615u64, "d6ad26c6d6c5425545bdaaa7bed84408")
+    check_hash_vec(b"1234567", 0xd3a46e9108289359u64, 0x7946d35448f606e1u64, "ae10f56f3c5b9620f33d097f34d1b95b")
+    check_hash_vec(b"12345678", 0xd2d02f08cf7cfd4au64, 0xbae8e160c2197101u64, "35a8752635e4ff31da6b8364afe8a0fa")
+    check_hash_vec(b"0123456789abcde", 0x4bb51a30968e6a4du64, 0x38fd36e5a1cfd719u64, "45cb843eea01bb4de545760fcb39586f")
+    check_hash_vec(seq_bytes(31), 0xc346d2b59b4d8ee1u64, 0xa11a2cdfd57310b1u64, "f00629aa04f13f2187e183af8f04b36a")
+    check_hash_vec(seq_bytes(32), 0xcbf59c5116ff32b4u64, 0xc0477f7fc098e14bu64, "710850bbd83dcd8905ed7139e0091a19")
+    check_hash_vec(seq_bytes(33), 0x0c535d1acafb8eadu64, 0x9e878be7464b55b0u64, "854ddeca3529b1714eebe946e9f65806")
+    check_hash_vec(seq_bytes(55), 0x511cd496994ea839u64, 0x2c87fe5b89c5355au64, "c879bebfd706e1b8c6f581b5cf8a4553")
+    check_hash_vec(seq_bytes(56), 0x0cd869f80ff2b918u64, 0x36ed1539bbab8c8du64, "648755e40ac2789d47c410298095a119")
+    check_hash_vec(seq_bytes(63), 0xe26aa9e2a95f8e4fu64, 0x46b19e7af6c2ca1bu64, "4f480159d8aa118cc05e5d1df421dccb")
+    check_hash_vec(seq_bytes(64), 0xf7c67301db6713f0u64, 0xa0a4e3e697d61870u64, "2d6df8eb37ff60b83973138f792ba399")
+    check_hash_vec(seq_bytes(65), 0xc31eb63b2ae4465bu64, 0xc5790c6bb9e648e9u64, "6aef057042e6be6367801754e8fbab6d")
+    check_hash_vec(lcg_bytes_100(), 0x7d536bf19f02adacu64, 0xf6e6218d4f55216au64, "783c6b72afc6a7217d890c4314c0e751")
+    check_hash_vec(lcg_bytes_600(), 0x2b000fd76b9e964du64, 0xef28f997c1a1a30cu64, "7be7f3ad2ce778914801f80800ccdb34")
+    check_hash_vec(b"Nobody inspects the spammish repetition", 0xfbcea83c8a378bf1u64, 0xe341c9d9ad9f3c0au64, "f9ecca33cd871f798e4ee658cb038ba7")
+
+    // Unaligned subslice starting at offset 1 and 3 must match identically.
+    let padded: Vec<u8> = [0xAAu8, 0xBBu8, 0xCCu8]
+    padded.append_copy(lcg_bytes_100())
+    let pv = padded.view_of()
+    check_hash_vec(pv[3..103], 0x7d536bf19f02adacu64, 0xf6e6218d4f55216au64, "783c6b72afc6a7217d890c4314c0e751")
+    check_hash_vec(pv[1..1], 0xef46db3751d8e999u64, 0x51e24c0e9077a48cu64, "e40aa4217ddd944eabbf2314437637e3")
+}
+
+test "dxbc checksum matches rust oracle across block boundaries" {
+    check_dxbc_vec([], "140d60f6b775e2ba4e4abed401b2e9a1")
+    check_dxbc_vec(b"a", "2573beb967297530ed1d40d7fb4865f9")
+    check_dxbc_vec(b"abc", "fbf0ffb01d1f9d12864dff8830d1b4a3")
+    check_dxbc_vec(b"DXBC", "a1fb3f5a6a35d76f18cf3701f2538201")
+    check_dxbc_vec(seq_bytes(55), "842e55534ba93daa93e94bd5af9b0c03")
+    check_dxbc_vec(seq_bytes(56), "00f9cc964ff2ec81959d4a3f092ce63f")
+    check_dxbc_vec(seq_bytes(63), "4400d428a41d0e75dc98b936693f7bfb")
+    check_dxbc_vec(seq_bytes(64), "f42eb06ca921c878e435e3b8d4f92b13")
+    check_dxbc_vec(seq_bytes(65), "9ce1a374e3f259448f5777113a2edb57")
+    check_dxbc_vec(lcg_bytes_100(), "780bd1495ce188c3fa6087ea160a5fc5")
+    check_dxbc_vec(lcg_bytes_600(), "f2d60d458cb3870598b383b55a14d96c")
+}
+
+test "key hasher inline and large payload match rust oracle" {
+    let k1 = KeyHasher.new("test-domain/v1")
+    k1.str("hello")
+    k1.u32(0xDEAD_BEEFu32)
+    k1.u64(0x0123_4567_89AB_CDEFu64)
+    k1.u128(Hash128.from_parts(0x0102_0304_0506_0708u64, 0x090a_0b0c_0d0e_0f10u64))
+    assert k1.finish().to_hex() == "765c79c464bae3deb52001d069447741"
+
+    let big: Vec<u8> = Vec.with_capacity(600)
+    for i in 0u64..600u64 {
+        big.push(((i * 7 + 3) & 0xFFu64).to_u8())
+    }
+    let k2 = KeyHasher.new("spill/v1")
+    k2.bytes(big)
+    assert k2.finish().to_hex() == "a06af559c53316db1b83989359d7a9af"
+}
+
+test "hash128 endianness hex parsing and ordering" {
+    assert Hash128.zero().is_zero()
+    let h = Hash128.from_parts(0x0123_4567_89AB_CDEFu64, 0xFEDC_BA98_7654_3210u64)
+    assert !h.is_zero()
+    assert h.to_hex() == "0123456789abcdeffedcba9876543210"
+    assert h.shard_prefix() == "01"
+    assert Hash128.from_hex_lower("0123456789abcdeffedcba9876543210")? == h
+    assert Hash128.from_hex("123456789ABCDEFFEDCBA9876543210")? == h
+    assert Hash128.from_hex("0")? == Hash128.zero()
+    assert (try Hash128.from_hex_lower("0123456789ABCDEFFEDCBA9876543210")).is_err()
+    assert (try Hash128.from_hex_lower("1234")).is_err()
+    assert (try Hash128.from_hex("")).is_err()
+    assert (try Hash128.from_hex("00123456789abcdeffedcba9876543210")).is_err()
+
+    let le = h.to_le_bytes()
+    assert le[0] == 0x10u8 && le[7] == 0xFEu8 && le[8] == 0xEFu8 && le[15] == 0x01u8
+    assert Hash128.from_le_bytes(le) == h
+    assert Hash128.from_le_slice(le)? == h
+    assert (try Hash128.from_le_slice([0u8; 15])).is_err()
+
+    let small = Hash128.from_parts(0, std.u64.MAX)
+    let big = Hash128.from_parts(1, 0)
+    assert small < big
+    assert Hash128.from_u64(1) < Hash128.from_u64(2)
+}
+
+test "profile policy producer backend and selection rules" {
+    assert Profile.default() == .Strict
+    assert Profile.parse("")? == .Strict
+    assert Profile.parse("  STRICT ")? == .Strict
+    assert !Profile.Strict.is_compat()
+    assert Profile.parse("compat")? == .Compat
+    assert Profile.parse("AUTO")? == .Compat
+    assert Profile.Compat.is_compat()
+    assert Profile.parse("debug-faults")? == .DebugFaults
+    assert Profile.parse("Debug_Faults")? == .DebugFaults
+    assert Profile.DebugFaults.is_compat()
+    assert Profile.DebugFaults.as_str() == "debug-faults"
+    assert Profile.from_env_value(.None)? == .Strict
+    assert Profile.from_env_value(.Some("compat"))? == .Compat
+    assert (try Profile.parse("fast")).is_err()
+
+    assert CompilerPolicy.default() == .Native
+    assert CompilerPolicy.parse("msc")? == .Msc
+    assert CompilerPolicy.parse("native")? == .Native
+    assert CompilerPolicy.parse("prefer-native")? == .PreferNative
+    assert (try CompilerPolicy.parse("auto")).is_err()
+    let ns_native = "pf2-native-${Hash128.from_u64(42).to_hex()}"
+    let ns_mixed = "pf2-mixed-${Hash128.from_u64(42).to_hex()}"
+    assert CompilerPolicy.from_namespace(ns_native) == .Some(.Native)
+    assert CompilerPolicy.from_namespace(ns_mixed) == .Some(.PreferNative)
+    assert CompilerPolicy.from_namespace("pf2-native-").is_none()
+    assert CompilerPolicy.from_namespace("ir4.0.1-test").is_none()
+    assert CompilerPolicy.from_namespace("pf2-mixed-xyz").is_none()
+    assert CompilerPolicy.from_namespace("${ns_native}0").is_none()
+    assert CompilerPolicy.from_namespace(std.text.ascii_upper_str(ns_native)).is_none()
+
+    assert CompilerPolicy.Msc.accepts(.Unrecorded)
+    assert CompilerPolicy.Native.accepts(.NativeDxbc)
+    assert !CompilerPolicy.Native.accepts(.Msc)
+    assert CompilerPolicy.PreferNative.accepts(.Msc)
+    assert !CompilerPolicy.PreferNative.accepts(.Unrecorded)
+    assert !CompilerPolicy.PreferNative.accepts(.Naga)
+    assert (try ShaderProducer.from_tag(255u8)).is_err()
+    for t in 0u8..8u8 {
+        assert ShaderProducer.from_tag(t)?.to_tag() == t
+    }
+
+    assert BackendKind.parse("inprocess") == .Some(.InProcess)
+    assert BackendKind.parse("helper") == .Some(.Helper)
+    assert BackendKind.parse("cache-only") == .Some(.CacheOnly)
+    assert BackendKind.parse("auto").is_none()
+
+    let header = "$SHADER_SELECTION_HEADER\ncompiler pf2-mixed-${Hash128.from_u64(1).to_hex()}\n"
+    let a = "native ${Hash128.from_u64(21).to_hex()}\n"
+    let b = "native ${Hash128.from_u64(22).to_hex()}\n"
+    let list = ShaderSelection.parse("$header$b$a")?
+    assert list.encode() == "$header$a$b"
+    assert ShaderSelection.parse(list.encode())? == list
+    assert list.contains(Hash128.from_u64(21))
+    assert !list.contains(Hash128.from_u64(23))
+    let empty_sel = ShaderSelection.parse(header)?
+    assert list.fingerprint() != empty_sel.fingerprint()
+    assert list.fingerprint() != list.compiler
+    assert (try ShaderSelection.parse("$header$a$a")).is_err()
+    assert (try ShaderSelection.parse("${header}native 15\n")).is_err()
+    assert (try ShaderSelection.parse("")).is_err()
+}
+
+test "targets recorded namespaces and mtlb header inspection" {
+    assert recorded_native_namespace_for("abc123", Hash128.from_u64(99), .Strict)
+        == "pf2-native-3abbd180207c148cb6aea9b5b4663b29"
+    assert recorded_native_namespace_for("abc123", Hash128.from_u64(99), .Compat)
+        == "pf2-native-aae0aa8e5d24948b8d5ccc0d73870228"
+
+    let t27 = parse_target("macos-27.0", .None)?
+    assert t27.platform == .MacOS && t27.min_os_major == 27u16 && t27.msl.std_version == "metal4.1"
+    let t27_pin = parse_target("macos-27.0", .Some(false))?
+    assert t27_pin.msl.std_version == "metal4.0"
+    let t_ios = parse_target("ios-simulator-26.1", .None)?
+    assert t_ios.platform == .IosSimulator && t_ios.min_os_major == 26u16 && t_ios.min_os_minor == 1u16
+    assert t_ios.msl.std_version == "metal4.0"
+    assert t_ios.os_string("") == "ios26.1-simulator"
+    assert (try parse_target("linux-1.0", .None)).is_err()
+    assert (try parse_target("macos-0.0", .None)).is_err()
+    assert (try parse_target("macos-27.0.1", .None)).is_err()
+
+    let v3 = parse_os_version("27.0.1")?
+    assert v3[0] == 27u16 && v3[1] == 0u16 && v3[2] == 1u16
+    assert (try parse_os_version("0.1")).is_err()
+
+    let mtlb = make_test_mtlb(.MacOS, 26, 0, "main_vs", 0)
+    let lt = library_target(mtlb)
+    assert lt == .Some(LibraryTarget { platform: .MacOS, min_os_major: 26, min_os_minor: 0 })
+    validate_mtlb_header(mtlb, .MacOS, [27u16, 0u16, 0u16])?
+    assert (try validate_mtlb_header(mtlb, .Ios, [27u16, 0u16, 0u16])).is_err()
+    assert (try validate_mtlb_header(mtlb, .MacOS, [25u16, 0u16, 0u16])).is_err()
+    let entries = metal_entries(mtlb)?
+    assert entries.len() == 1 && entries[0].name == "main_vs" && entries[0].stage() == .Some(.Vertex)
+    MetalTarget.macos(26, 0).check_deployment(mtlb)?
+    assert (try MetalTarget.macos(27, 0).check_deployment(mtlb)).is_err()
+}
+
+test "compile cache key matches pinned rust history vectors" {
+    let opts = CompileOptions.for_family(.Apple9)
+    opts.min_macos = .Some("27.0.0")
+    let dxil_hash = hash128(b"original")
+    let zero = Hash128.zero()
+    let k_v2 = Hash128.from_hex_lower("df3e1353bf8aebee8714f65b3d082a03")?
+    let k_v6 = Hash128.from_hex_lower("8f697827e70c7490c78a2fc58af58e84")?
+    let k_v8 = Hash128.from_hex_lower("5eeb6b1a29f4f1aebda15a1bccbc8860")?
+    assert manifest_key_version(dxil_hash, zero, zero, "", opts, false, k_v2) == .Some("air-tbuf/v2")
+    assert manifest_key_version(dxil_hash, zero, zero, "", opts, false, k_v6) == .Some("air-tbuf/v6")
+    let cur = compile_cache_key(dxil_hash, zero, zero, "", opts, false, "")
+    assert cur == k_v8
+    assert manifest_key_version(dxil_hash, zero, zero, "", opts, false, cur) == .Some("air-tbuf/v8")
+    let other_ns = compile_cache_key(dxil_hash, zero, zero, "", opts, false, "other")
+    assert manifest_key_version(dxil_hash, zero, zero, "", opts, false, other_ns).is_none()
+    assert manifest_key_version(dxil_hash, zero, zero, "different", opts, false, cur).is_none()
+}
+
+test "stage request keys match rust oracle for opengl sm13 and vulkan" {
+    let ns = "pf2-native-${Hash128.from_u64(0x2a).to_hex()}"
+    assert opengl_request_key(ns, Hash128.from_u64(7), .Vertex, true).to_hex()
+        == "79d5d7fce8bec0b495f0294bb30f4cde"
+    assert sm13_request_key(ns, Hash128.from_u64(10), .Fragment, false).to_hex()
+        == "b9fd58b24fe04cdb4c625168f9c1df3a"
+    let vk_opts = VulkanStageOptions.from_parts(
+        "main_cs",
+        [VulkanSpecEntry { spec_id: 3, bits: 0x3f800000u32 }],
+        VulkanStageFlags { optimize: true, flip_y: false, point_size: false },
+    )?
+    assert vulkan_request_key(ns, Hash128.from_u64(0x11), .Compute, vk_opts).to_hex()
+        == "3f4a18205be36dacbefdd8376b4b68e0"
+}
+
+test "fragment options reflection and aw2s wire roundtrip" {
+    let opts = CompileOptions.default()
+    let colors: [Option<FragmentTarget>; 8] = [.None; 8]
+    colors[1] = .Some(FragmentTarget { component: .Float, mask: 9, width: 4 })
+    colors[4] = .Some(FragmentTarget { component: .Uint, mask: 1, width: 1 })
+    opts.int_rt_mask = 16
+    opts.native_fragment = .Some(FragmentProjection { colors, blend_alpha_only: 2, r32_uint: 16 })
+    opts.native_ordered_routing = true
+    opts.input_topology = .Some(.Triangle)
+    opts.ray_tracing = .Some(RayTracingConfig.default())
+    let buf = std.bytes.Bytes.new()
+    put_compile_options(mut buf, opts)
+    let r = port_bytes.Reader.new(buf.view_of())
+    let decoded = get_compile_options(mut r)?
+    assert decoded == opts && r.is_empty()
+
+    // SM1-3 constants packing and header detection.
+    let ps11: [u8; 4] = [0x01u8, 0x01u8, 0xFFu8, 0xFFu8]
+    assert sm13_detect(ps11) == .Some(Sm13Version { stage: .Fragment, major: 1, minor: 1 })
+    let binds = Sm13Bindings { floats: [0u16], ints: [], bools: [1u16], relative_floats: false, samplers: [] }
+    assert binds.constant_bytes() == 32
+    let packed = binds.pack_constants([[1.0f32, 2.0f32, 3.0f32, 4.0f32]], [], [0i32, 1i32])?
+    assert packed.len() == 32 && port_bytes.read_u32_le(packed, 20)? == 1u32
+
+    // .aw2s v3 roundtrip + corruption/key rejection + producer preservation.
+    let mtlb = make_test_mtlb(.MacOS, 26, 0, "cs_main", 2)
+    let key = Hash128.from_parts(0x1111, 0x2222)
+    let refl = ShaderReflection {
+        stage: .Compute,
+        function_name: "cs_main",
+        resources: [ResourceLocation {
+            resource_type: .Cbv,
+            space: 0,
+            slot: 1,
+            top_level_offset: 8,
+            size_bytes: 64,
+            name: "cb0",
+        }],
+        needs_function_constants: false,
+        function_constants: [],
+        info: .Compute { threadgroup_size: [8u32, 8u32, 1u32] },
+        json: "{}",
+    }
+    let shader = CompiledShader {
+        producer: .NativeDxil,
+        native_bindings: .None,
+        metallib: mtlb,
+        function_name: "cs_main",
+        stage: .Compute,
+        reflection: refl,
+        key,
+    }
+    let encoded = encode_aw2s(shader)
+    assert entry_version(encoded) == .Some(3)
+    let rt = decode_aw2s(encoded)?
+    assert rt == shader && rt.producer == .NativeDxil
+    assert rt.reflection.threadgroup_size() == .Some([8u32, 8u32, 1u32])
+    assert (try decode_shader_entry(encoded, Hash128.from_u64(999))).is_err()
+    let corrupted = encoded.clone()
+    corrupted[10] = corrupted[10] ^ 1u8
+    assert (try decode_aw2s(corrupted)).is_err()
+
+    // .aw2s v4 with raw DXIL native bindings preserves tag and payload verbatim.
+    let raw_bindings: Vec<u8> = [0x01u8, 0x02u8, 0x03u8]
+    shader.native_bindings = .Some(.Raw { tag: 7u8, payload: raw_bindings })
+    let enc4 = encode_aw2s(shader)
+    assert entry_version(enc4) == .Some(4)
+    let rt4 = decode_aw2s(enc4)?
+    assert rt4 == shader
+    let (info, exports) = inspect_aw2s(enc4)?
+    assert info.version == 4u8 && info.producer == .NativeDxil && exports.len() == 1
+
+    // .aw2s v4 with typed OpenGL metadata validates namespace, key, digest, and deployment.
+    let tools_h = Hash128.from_u64(0x77)
+    let gl_ns = recorded_native_namespace("build-1", tools_h)
+    let gl_mtlb = make_test_mtlb(.MacOS, 26, 0, "main0", 2)
+    let gl_src_h = hash128(b"void main(){}")
+    let gl_key = opengl_request_key(gl_ns, gl_src_h, .Compute, true)
+    let gl_meta = OpenGlStageMetadata {
+        build: .Some(OpenGlBuild {
+            ns: gl_ns,
+            compiler: "build-1",
+            tools_hash: tools_h,
+            target: "macos-26.0",
+            library_hash: hash128(gl_mtlb),
+        }),
+        original_hash: gl_src_h,
+        optimize: true,
+        inputs: [],
+        outputs: [],
+        uniforms: [],
+        blocks: [],
+        sizes_words: 0,
+        threadgroup: [],
+    }
+    let gl_shader = CompiledShader {
+        producer: .Naga,
+        native_bindings: .Some(.OpenGl(Box.new(gl_meta))),
+        metallib: gl_mtlb,
+        function_name: "main0",
+        stage: .Compute,
+        reflection: ShaderReflection {
+            stage: .Compute,
+            function_name: "main0",
+            resources: [],
+            needs_function_constants: false,
+            function_constants: [],
+            info: .Compute { threadgroup_size: [1u32, 1u32, 1u32] },
+            json: "{}",
+        },
+        key: gl_key,
+    }
+    let gl_enc = encode_aw2s(gl_shader)
+    let gl_rt = decode_aw2s(gl_enc)?
+    assert gl_rt == gl_shader
+    let _ = gl_rt.validate_opengl_artifact()?
+
+    // .aw2s v4 with typed SM1-3 metadata roundtrip and full validation.
+    let sm_bytes = [0x00u8, 0x03u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x00u8, 0x00u8]
+    let sm_ver = sm13_detect(sm_bytes)
+    assert sm_ver == .Some(Sm13Version { stage: .Fragment, major: 3u8, minor: 0u8 })
+    let sm_target = parse_target("macos-26.0", .None)?
+    let sm_tc = "metal-offline/v1 sdk=macosx target=air64-apple-macosx26.0 compiler=metal-1 flags=-mtargetos=macosx26.0 -std=${sm_target.msl.std_version}"
+    let sm_tc_bytes: [u8] = sm_tc
+    let sm_ns = recorded_native_namespace("build-1", hash128(sm_tc_bytes))
+    let sm_mtlb = make_test_mtlb(.MacOS, 26, 0, "sm13_pixel", 1)
+    let sm_tr = Sm13Translation {
+        version: Sm13Version { stage: .Fragment, major: 3u8, minor: 0u8 },
+        entry_point: "sm13_pixel",
+        msl: "fragment float4 sm13_pixel() { return float4(1.0); }",
+        inputs: [],
+        outputs: [Sm13Io {
+            register: .Target(0),
+            semantic: .Some(Sm13Semantic.color(0)),
+            mask: 15u8,
+        }],
+        bindings: Sm13Bindings.empty(),
+        discards: false,
+        uses_derivatives: false,
+        instructions: 1,
+        eliminated: [],
+    }
+    let sm_orig = hash128(sm_bytes)
+    let sm_key = sm13_request_key(sm_ns, sm_orig, .Fragment, true)
+    let sm_stage_key = sm_tr.stage_key(sm_bytes)
+    let sm_meta = Sm13StageMetadata {
+        original_hash: sm_orig,
+        optimize: true,
+        stage_key: sm_stage_key,
+        translation: sm_tr,
+        build: .Some(Sm13Build {
+            ns: sm_ns.clone(),
+            compiler: "build-1",
+            toolchain: sm_tc,
+            target: sm_target,
+            library_hash: hash128(sm_mtlb),
+        }),
+    }
+    let sm_refl = sm_meta.reflection()
+    let sm_shader = CompiledShader {
+        producer: .NativeSm13,
+        native_bindings: .Some(.Sm13(Box.new(sm_meta))),
+        metallib: sm_mtlb,
+        function_name: "sm13_pixel",
+        stage: .Fragment,
+        reflection: sm_refl,
+        key: sm_key,
+    }
+    let sm_enc = encode_aw2s(sm_shader)
+    let sm_rt = decode_aw2s(sm_enc)?
+    assert sm_rt.sm13_metadata()?.translation.msl.is_empty()
+    assert sm_rt.key == sm_key && sm_rt.reflection == sm_shader.reflection
+    sm_rt.validate_sm13()?
+    sm_rt.check_sm13_request(sm_ns, sm_bytes, .Fragment, true, sm_key)?
+
+    // .aw2e failure entry roundtrip.
+    let err_in = ShaderError.Convert { code: .UnsupportedInstruction, message: "nope" }
+    let ferr = encode_failure_entry(key, err_in)
+    assert decode_failure_entry(ferr, key)? == err_in
+}
+
+test "cache config stats snapshots and source compilation policy" {
+    let env: Map<str, str> = Map.new()
+    env.insert("HOME", "/tmp/fakehome")
+    env.insert(ENV_SHADER_CACHE_MEM_MB.clone(), "128")
+    let cfg = CacheConfig.from_env_map(env, false)
+    assert cfg.disk_dir == .Some("/tmp/fakehome/Translator/ShaderCache")
+    assert cfg.memory_limit_bytes == (128u64 << 20)
+
+    let cfg_ios = CacheConfig.from_env_map(env, true)
+    assert cfg_ios.disk_dir == .Some("/tmp/fakehome/Library/Caches/port-factory/ShaderCache")
+
+    env.insert(ENV_SHADER_CACHE.clone(), "off")
+    assert CacheConfig.from_env_map(env, false).disk_dir.is_none()
+
+    let t1 = ShaderPipelineStats {
+        memory_hits: 10,
+        disk_hits: 20,
+        compiles: 3,
+        compile_failures: 1,
+        compile_nanos: 45_900_000,
+    }
+    let t2 = PipelineCacheStats {
+        memory_hits: 4,
+        archive_hits: 5,
+        compiles: 2,
+        failures: 0,
+        compile_nanos: 12_000_000,
+    }
+    let rep = ShaderReportStats.from_snapshots(.Some(t1), .Some(t2))
+    assert rep.tier1_initialized && rep.tier1_compile_ms == 45 && rep.tier1_failures == 1
+    assert rep.pso_initialized && rep.pso_compile_ms == 12 && rep.pso_archive_hits == 5
+
+    assert !source_compilation_disabled(CompilePolicyState {})
+    assert source_compilation_disabled(CompilePolicyState { is_ios: true })
+    assert source_compilation_disabled(CompilePolicyState { archive_only_scope: true })
+    assert source_compilation_disabled(CompilePolicyState { initialized_backend: .Some(.CacheOnly) })
+    assert shader_validation_env_requested(.Some("1"))
+    assert !shader_validation_env_requested(.Some("0"))
+}

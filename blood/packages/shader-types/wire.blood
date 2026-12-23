@@ -1,0 +1,1493 @@
+namespace shader_types
+
+priv const ORDERED_ROUTING_V1: u32 = 0x3130_524Fu32 // b"OR01" LE
+priv const FRAG_OPTIONS_V1: u32 = 0x3130_5350u32    // b"PS01" LE
+priv const FRAG_OPTIONS_V2: u32 = 0x3230_5350u32    // b"PS02" LE
+
+pub const BINDING_TAG_SM13_V1: u8 = 13
+pub const BINDING_TAG_OPENGL_V1: u8 = 14
+pub const BINDING_TAG_VULKAN_V1: u8 = 16
+pub const BINDING_TAG_VULKAN_V2: u8 = 17
+pub const BINDING_TAG_VULKAN_PROGRAM_V1: u8 = 18
+
+priv fn wire_bad(what: str) -> ShaderError {
+    io_err("malformed encoding: $what")
+}
+
+priv fn wire_u8(mut r: port_bytes.Reader) -> u8 fails { ShaderError } {
+    try { r.u8()? } catch { _ => fail wire_bad("truncated") }
+}
+
+priv fn wire_bool(mut r: port_bytes.Reader) -> bool fails { ShaderError } {
+    wire_u8(mut r)? != 0u8
+}
+
+priv fn wire_flag(mut r: port_bytes.Reader, what: str) -> bool fails { ShaderError } {
+    match wire_u8(mut r)? {
+        0 => false
+        1 => true
+        _ => fail wire_bad(what)
+    }
+}
+
+priv fn wire_u32(mut r: port_bytes.Reader) -> u32 fails { ShaderError } {
+    try { r.u32_le()? } catch { _ => fail wire_bad("truncated") }
+}
+
+priv fn wire_i32(mut r: port_bytes.Reader) -> i32 fails { ShaderError } {
+    wire_u32(mut r)?.to_i32()
+}
+
+priv fn wire_u64(mut r: port_bytes.Reader) -> u64 fails { ShaderError } {
+    try { r.u64_le()? } catch { _ => fail wire_bad("truncated") }
+}
+
+priv fn wire_u128(mut r: port_bytes.Reader) -> Hash128 fails { ShaderError } {
+    try { read_hash128_le(mut r)? } catch { _ => fail wire_bad("truncated") }
+}
+
+priv fn wire_bytes_vec(mut r: port_bytes.Reader) -> Vec<u8> fails { ShaderError } {
+    let n = wire_u64(mut r)?
+    let slice = try { r.take(n)? } catch { _ => fail wire_bad("truncated") }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..slice.len() {
+        out.push(slice[i])
+    }
+    out
+}
+
+priv fn wire_string(mut r: port_bytes.Reader) -> str fails { ShaderError } {
+    let n = wire_u64(mut r)?
+    let slice = try { r.take(n)? } catch { _ => fail wire_bad("truncated") }
+    try { std.text.from_utf8_slice(slice)? } catch { std.Malformed { .. } => fail wire_bad("utf-8") }
+}
+
+priv fn wire_opt_u32(mut r: port_bytes.Reader) -> Option<u32> fails { ShaderError } {
+    if wire_bool(mut r)? { .Some(wire_u32(mut r)?) } else { .None }
+}
+
+priv fn wire_opt_string(mut r: port_bytes.Reader) -> Option<str> fails { ShaderError } {
+    if wire_bool(mut r)? { .Some(wire_string(mut r)?) } else { .None }
+}
+
+priv fn wire_u32x3(mut r: port_bytes.Reader) -> [u32; 3] fails { ShaderError } {
+    [wire_u32(mut r)?, wire_u32(mut r)?, wire_u32(mut r)?]
+}
+
+priv fn put_bool(mut w: std.bytes.Bytes, v: bool) {
+    w.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+priv fn put_bytes(mut w: std.bytes.Bytes, b: [u8]) {
+    port_bytes.append_u64_le(mut w, b.len())
+    w.push_bytes(b)
+}
+
+priv fn put_str(mut w: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    put_bytes(mut w, raw)
+}
+
+priv fn put_opt_u32(mut w: std.bytes.Bytes, v: Option<u32>) {
+    match v {
+        .Some(x) => {
+            w.push_byte(1u8)
+            port_bytes.append_u32_le(mut w, x)
+        }
+        .None => w.push_byte(0u8)
+    }
+}
+
+priv fn put_opt_str(mut w: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .Some(s) => {
+            w.push_byte(1u8)
+            put_str(mut w, s)
+        }
+        .None => w.push_byte(0u8)
+    }
+}
+
+// ---- Fragment wire helpers ----
+
+priv fn put_fragment_projection(mut w: std.bytes.Bytes, p: FragmentProjection) {
+    if p.blend_alpha_only != 0u8 || p.r32_uint != 0u8 {
+        port_bytes.append_u32_le(mut w, FRAG_OPTIONS_V2)
+        w.push_byte(p.blend_alpha_only)
+        w.push_byte(p.r32_uint)
+    } else {
+        port_bytes.append_u32_le(mut w, FRAG_OPTIONS_V1)
+    }
+    w.push_bytes(encode_fragment_targets(p.colors))
+}
+
+priv fn get_fragment_targets(mut r: port_bytes.Reader) -> [Option<FragmentTarget>; 8] fails { ShaderError } {
+    let slots: [Option<FragmentTarget>; 8] = [.None; 8]
+    for i in 0u64..8u64 {
+        let kind = wire_u8(mut r)?
+        let mask = wire_u8(mut r)?
+        let width = wire_u8(mut r)?
+        if kind == 0u8 && mask == 0u8 && width == 0u8 {
+            continue
+        }
+        let .Some(component) = FragmentComponent.from_raw(kind) else {
+            fail wire_bad("fragment component")
+        }
+        let t = FragmentTarget { component, mask, width }
+        if !t.is_valid() {
+            fail wire_bad("fragment mask or width")
+        }
+        slots[i] = .Some(t)
+    }
+    slots
+}
+
+priv fn get_fragment_projection(mut r: port_bytes.Reader, first: u32) -> (Option<FragmentProjection>, u32) fails { ShaderError } {
+    let blend_alpha_only: u8 = 0
+    let r32_uint: u8 = 0
+    if first == FRAG_OPTIONS_V1 {
+        // default zeros
+    } else if first == FRAG_OPTIONS_V2 {
+        blend_alpha_only = wire_u8(mut r)?
+        r32_uint = wire_u8(mut r)?
+    } else {
+        return (.None, first)
+    }
+    let colors = get_fragment_targets(mut r)?
+    let family = wire_u32(mut r)?
+    (.Some(FragmentProjection { colors, blend_alpha_only, r32_uint }), family)
+}
+
+priv fn get_fragment_flags(mut r: port_bytes.Reader) -> (FragmentDepth, bool, bool) fails { ShaderError } {
+    let .Some(depth) = FragmentDepth.from_raw(wire_u8(mut r)?) else {
+        fail wire_bad("fragment depth mode")
+    }
+    let coverage = wire_flag(mut r, "fragment flag")?
+    let discards = wire_flag(mut r, "fragment flag")?
+    (depth, coverage, discards)
+}
+
+priv fn get_linked_fragment(mut r: port_bytes.Reader, tag: u8) -> StageInfo fails { ShaderError } {
+    let unspecified_alpha: u8 = 0
+    let float_bits_to_uint: u8 = 0
+    if tag != 10u8 {
+        unspecified_alpha = wire_u8(mut r)?
+        float_bits_to_uint = wire_u8(mut r)?
+    }
+    let possibly_unwritten: [u8; 8] = [0u8; 8]
+    if tag == 13u8 {
+        let any_nz = false
+        for i in 0u64..8u64 {
+            let m = wire_u8(mut r)?
+            possibly_unwritten[i] = m
+            if m != 0u8 { any_nz = true }
+        }
+        if !any_nz { fail wire_bad("empty conditional color masks") }
+    }
+    let colors = get_fragment_targets(mut r)?
+    try { validate_fragment_fields(colors, unspecified_alpha, float_bits_to_uint)? } catch {
+        _ => fail wire_bad("invalid linked fragment fields")
+    }
+    for i in 0u64..8u64 {
+        if colors[i] is .Some(t) && t.mask == 0u8 {
+            fail wire_bad("empty emitted fragment target")
+        }
+    }
+    let (depth, coverage, discards) = get_fragment_flags(mut r)?
+    let outputs = FragmentOutputs {
+        colors,
+        depth,
+        coverage,
+        unspecified_alpha,
+        float_bits_to_uint,
+        possibly_unwritten,
+    }
+    for i in 0u64..8u64 {
+        let m = possibly_unwritten[i]
+        let sm = outputs.source_mask(i)
+        if (m & (sm ^ 0xFFu8)) != 0u8 {
+            fail wire_bad("conditional color outside linked source lanes")
+        }
+    }
+    .LinkedFragment { outputs, discards }
+}
+
+priv fn put_standalone_outputs(mut w: std.bytes.Bytes, outputs: StandaloneOutputs, discards: bool) {
+    w.push_byte(outputs.float_bits_to_uint)
+    w.push_bytes(outputs.possibly_unwritten)
+    w.push_bytes(encode_fragment_targets(outputs.colors))
+    w.push_byte(outputs.depth.to_raw())
+    put_bool(mut w, outputs.coverage)
+    put_bool(mut w, discards)
+}
+
+priv fn get_full_standalone_outputs(mut r: port_bytes.Reader) -> (StandaloneOutputs, bool) fails { ShaderError } {
+    let float_bits_to_uint = wire_u8(mut r)?
+    let possibly_unwritten: [u8; 8] = [0u8; 8]
+    for i in 0u64..8u64 {
+        possibly_unwritten[i] = wire_u8(mut r)?
+    }
+    let colors = get_fragment_targets(mut r)?
+    let (depth, coverage, discards) = get_fragment_flags(mut r)?
+    let outputs = StandaloneOutputs {
+        colors,
+        depth,
+        coverage,
+        possibly_unwritten,
+        float_bits_to_uint,
+    }
+    if !outputs.valid_fields() {
+        fail wire_bad("invalid standalone fragment adaptations")
+    }
+    (outputs, discards)
+}
+
+// ---- Reflection wire codec ----
+
+priv fn put_attrs(mut w: std.bytes.Bytes, attrs: [VertexAttribute]) {
+    port_bytes.append_u32_le(mut w, attrs.len().to_u32())
+    for i in 0u64..attrs.len() {
+        put_str(mut w, attrs[i].name)
+        w.push_byte(attrs[i].attribute_index)
+    }
+}
+
+priv fn get_attrs(mut r: port_bytes.Reader) -> Vec<VertexAttribute> fails { ShaderError } {
+    let n = wire_u32(mut r)?.to_u64()
+    if n > r.remaining() { fail wire_bad("truncated") }
+    let out: Vec<VertexAttribute> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        let name = wire_string(mut r)?
+        let attribute_index = wire_u8(mut r)?
+        out.push(VertexAttribute { name, attribute_index })
+    }
+    out
+}
+
+priv fn put_u32x3(mut w: std.bytes.Bytes, v: [u32; 3]) {
+    port_bytes.append_u32_le(mut w, v[0])
+    port_bytes.append_u32_le(mut w, v[1])
+    port_bytes.append_u32_le(mut w, v[2])
+}
+
+pub fn put_reflection(mut w: std.bytes.Bytes, s: ShaderReflection) {
+    port_bytes.append_u32_le(mut w, s.stage.to_raw())
+    put_str(mut w, s.function_name)
+    port_bytes.append_u32_le(mut w, s.resources.len().to_u32())
+    for i in 0u64..s.resources.len() {
+        let l = s.resources[i]
+        port_bytes.append_u32_le(mut w, l.resource_type.to_raw())
+        port_bytes.append_u32_le(mut w, l.space)
+        port_bytes.append_u32_le(mut w, l.slot)
+        port_bytes.append_u32_le(mut w, l.top_level_offset)
+        port_bytes.append_u64_le(mut w, l.size_bytes)
+        put_str(mut w, l.name)
+    }
+    put_bool(mut w, s.needs_function_constants)
+    port_bytes.append_u32_le(mut w, s.function_constants.len().to_u32())
+    for i in 0u64..s.function_constants.len() {
+        let f = s.function_constants[i]
+        put_str(mut w, f.name)
+        port_bytes.append_u32_le(mut w, f.ty)
+    }
+    match s.info {
+        .None => w.push_byte(0u8)
+        .Compute { threadgroup_size } => {
+            w.push_byte(1u8)
+            put_u32x3(mut w, threadgroup_size)
+        }
+        .Vertex { instance_id_index, vertex_id_index, vertex_output_size_in_bytes, needs_draw_params, inputs } => {
+            w.push_byte(2u8)
+            port_bytes.append_u32_le(mut w, instance_id_index.to_u32())
+            port_bytes.append_u32_le(mut w, vertex_id_index.to_u32())
+            port_bytes.append_u32_le(mut w, vertex_output_size_in_bytes)
+            put_bool(mut w, needs_draw_params)
+            put_attrs(mut w, inputs)
+        }
+        .Fragment { num_render_targets, rt_index_int, discards } => {
+            w.push_byte(3u8)
+            port_bytes.append_u32_le(mut w, num_render_targets.to_u32())
+            w.push_byte(rt_index_int)
+            put_bool(mut w, discards)
+        }
+        .LinkedFragment { outputs, discards } => {
+            let any_unwritten = false
+            for i in 0u64..8u64 {
+                if outputs.possibly_unwritten[i] != 0u8 { any_unwritten = true }
+            }
+            if any_unwritten {
+                w.push_byte(13u8)
+                w.push_byte(outputs.unspecified_alpha)
+                w.push_byte(outputs.float_bits_to_uint)
+                w.push_bytes(outputs.possibly_unwritten)
+            } else if outputs.unspecified_alpha != 0u8 || outputs.float_bits_to_uint != 0u8 {
+                w.push_byte(11u8)
+                w.push_byte(outputs.unspecified_alpha)
+                w.push_byte(outputs.float_bits_to_uint)
+            } else {
+                w.push_byte(10u8)
+            }
+            w.push_bytes(encode_fragment_targets(outputs.colors))
+            w.push_byte(outputs.depth.to_raw())
+            put_bool(mut w, outputs.coverage)
+            put_bool(mut w, discards)
+        }
+        .StandaloneFragment { outputs, discards } => {
+            w.push_byte(12u8)
+            put_standalone_outputs(mut w, outputs, discards)
+        }
+        .OrderedStandaloneFragment { inputs, outputs, discards } => {
+            w.push_byte(14u8)
+            put_bool(mut w, inputs.layer)
+            put_bool(mut w, inputs.viewport)
+            put_bool(mut w, inputs.primitive_base)
+            put_standalone_outputs(mut w, outputs, discards)
+        }
+        .Geometry {
+            outputs,
+            is_passthrough,
+            rt_array_index_record_id,
+            viewport_array_index_record_id,
+            input_primitive,
+            max_input_primitives_per_mesh_threadgroup,
+            max_payload_size_in_bytes,
+            instance_count,
+        } => {
+            w.push_byte(4u8)
+            put_attrs(mut w, outputs)
+            put_bool(mut w, is_passthrough)
+            port_bytes.append_u32_le(mut w, rt_array_index_record_id.to_u32())
+            port_bytes.append_u32_le(mut w, viewport_array_index_record_id.to_u32())
+            port_bytes.append_u32_le(mut w, input_primitive)
+            port_bytes.append_u32_le(mut w, max_input_primitives_per_mesh_threadgroup)
+            port_bytes.append_u32_le(mut w, max_payload_size_in_bytes)
+            port_bytes.append_u32_le(mut w, instance_count)
+        }
+        .Hull {
+            max_patches_per_object_threadgroup,
+            max_object_threads_per_patch,
+            patch_constants_size,
+            patch_constant_function,
+            static_payload_size,
+            payload_size_per_patch,
+            input_control_point_count,
+            output_control_point_count,
+            output_control_point_size,
+            tessellator_domain,
+            tessellator_partitioning,
+            tessellator_output_primitive,
+            tessellation_type_half,
+            max_tessellation_factor_bits,
+        } => {
+            w.push_byte(5u8)
+            port_bytes.append_u32_le(mut w, max_patches_per_object_threadgroup)
+            port_bytes.append_u32_le(mut w, max_object_threads_per_patch)
+            port_bytes.append_u32_le(mut w, patch_constants_size)
+            put_str(mut w, patch_constant_function)
+            port_bytes.append_u32_le(mut w, static_payload_size)
+            port_bytes.append_u32_le(mut w, payload_size_per_patch)
+            port_bytes.append_u32_le(mut w, input_control_point_count)
+            port_bytes.append_u32_le(mut w, output_control_point_count)
+            port_bytes.append_u32_le(mut w, output_control_point_size)
+            port_bytes.append_u32_le(mut w, tessellator_domain)
+            port_bytes.append_u32_le(mut w, tessellator_partitioning)
+            port_bytes.append_u32_le(mut w, tessellator_output_primitive)
+            put_bool(mut w, tessellation_type_half)
+            port_bytes.append_u32_le(mut w, max_tessellation_factor_bits)
+        }
+        .Domain {
+            tessellator_domain,
+            max_input_prims_per_mesh_threadgroup,
+            input_control_point_count,
+            input_control_point_size,
+            patch_constants_size,
+            tessellation_type_half,
+        } => {
+            w.push_byte(6u8)
+            port_bytes.append_u32_le(mut w, tessellator_domain)
+            port_bytes.append_u32_le(mut w, max_input_prims_per_mesh_threadgroup)
+            port_bytes.append_u32_le(mut w, input_control_point_count)
+            port_bytes.append_u32_le(mut w, input_control_point_size)
+            port_bytes.append_u32_le(mut w, patch_constants_size)
+            put_bool(mut w, tessellation_type_half)
+        }
+        .Mesh {
+            max_vertex_output_count,
+            max_primitive_output_count,
+            primitive_topology,
+            max_payload_size_in_bytes,
+            threadgroup_size,
+        } => {
+            w.push_byte(7u8)
+            port_bytes.append_u32_le(mut w, max_vertex_output_count)
+            port_bytes.append_u32_le(mut w, max_primitive_output_count)
+            port_bytes.append_u32_le(mut w, primitive_topology)
+            port_bytes.append_u32_le(mut w, max_payload_size_in_bytes)
+            put_u32x3(mut w, threadgroup_size)
+        }
+        .Amplification { threadgroup_size, max_payload_size_in_bytes } => {
+            w.push_byte(8u8)
+            put_u32x3(mut w, threadgroup_size)
+            port_bytes.append_u32_le(mut w, max_payload_size_in_bytes)
+        }
+        .RayTracing { is_indirect_intersection_function } => {
+            w.push_byte(9u8)
+            put_bool(mut w, is_indirect_intersection_function)
+        }
+    }
+    put_str(mut w, s.json)
+}
+
+pub fn get_reflection(mut r: port_bytes.Reader) -> ShaderReflection fails { ShaderError } {
+    let stage = ShaderStage.from_raw(wire_u32(mut r)?)
+    let function_name = wire_string(mut r)?
+    let rn = wire_u32(mut r)?.to_u64()
+    if rn > r.remaining() { fail wire_bad("truncated") }
+    let resources: Vec<ResourceLocation> = Vec.with_capacity(rn)
+    for _ in 0u64..rn {
+        resources.push(ResourceLocation {
+            resource_type: ResourceType.from_raw(wire_u32(mut r)?),
+            space: wire_u32(mut r)?,
+            slot: wire_u32(mut r)?,
+            top_level_offset: wire_u32(mut r)?,
+            size_bytes: wire_u64(mut r)?,
+            name: wire_string(mut r)?,
+        })
+    }
+    let needs_function_constants = wire_bool(mut r)?
+    let fn_n = wire_u32(mut r)?.to_u64()
+    if fn_n > r.remaining() { fail wire_bad("truncated") }
+    let function_constants: Vec<FunctionConstant> = Vec.with_capacity(fn_n)
+    for _ in 0u64..fn_n {
+        function_constants.push(FunctionConstant {
+            name: wire_string(mut r)?,
+            ty: wire_u32(mut r)?,
+        })
+    }
+    let tag = wire_u8(mut r)?
+    let info: StageInfo = match tag {
+        0 => .None
+        1 => .Compute { threadgroup_size: wire_u32x3(mut r)? }
+        2 => .Vertex {
+            instance_id_index: wire_i32(mut r)?,
+            vertex_id_index: wire_i32(mut r)?,
+            vertex_output_size_in_bytes: wire_u32(mut r)?,
+            needs_draw_params: wire_bool(mut r)?,
+            inputs: get_attrs(mut r)?,
+        }
+        3 => .Fragment {
+            num_render_targets: wire_i32(mut r)?,
+            rt_index_int: wire_u8(mut r)?,
+            discards: wire_bool(mut r)?,
+        }
+        4 => .Geometry {
+            outputs: get_attrs(mut r)?,
+            is_passthrough: wire_bool(mut r)?,
+            rt_array_index_record_id: wire_i32(mut r)?,
+            viewport_array_index_record_id: wire_i32(mut r)?,
+            input_primitive: wire_u32(mut r)?,
+            max_input_primitives_per_mesh_threadgroup: wire_u32(mut r)?,
+            max_payload_size_in_bytes: wire_u32(mut r)?,
+            instance_count: wire_u32(mut r)?,
+        }
+        5 => .Hull {
+            max_patches_per_object_threadgroup: wire_u32(mut r)?,
+            max_object_threads_per_patch: wire_u32(mut r)?,
+            patch_constants_size: wire_u32(mut r)?,
+            patch_constant_function: wire_string(mut r)?,
+            static_payload_size: wire_u32(mut r)?,
+            payload_size_per_patch: wire_u32(mut r)?,
+            input_control_point_count: wire_u32(mut r)?,
+            output_control_point_count: wire_u32(mut r)?,
+            output_control_point_size: wire_u32(mut r)?,
+            tessellator_domain: wire_u32(mut r)?,
+            tessellator_partitioning: wire_u32(mut r)?,
+            tessellator_output_primitive: wire_u32(mut r)?,
+            tessellation_type_half: wire_bool(mut r)?,
+            max_tessellation_factor_bits: wire_u32(mut r)?,
+        }
+        6 => .Domain {
+            tessellator_domain: wire_u32(mut r)?,
+            max_input_prims_per_mesh_threadgroup: wire_u32(mut r)?,
+            input_control_point_count: wire_u32(mut r)?,
+            input_control_point_size: wire_u32(mut r)?,
+            patch_constants_size: wire_u32(mut r)?,
+            tessellation_type_half: wire_bool(mut r)?,
+        }
+        7 => .Mesh {
+            max_vertex_output_count: wire_u32(mut r)?,
+            max_primitive_output_count: wire_u32(mut r)?,
+            primitive_topology: wire_u32(mut r)?,
+            max_payload_size_in_bytes: wire_u32(mut r)?,
+            threadgroup_size: wire_u32x3(mut r)?,
+        }
+        8 => .Amplification {
+            threadgroup_size: wire_u32x3(mut r)?,
+            max_payload_size_in_bytes: wire_u32(mut r)?,
+        }
+        9 => .RayTracing { is_indirect_intersection_function: wire_bool(mut r)? }
+        10 | 11 | 13 => {
+            if stage != .Fragment { fail wire_bad("stage info tag") }
+            get_linked_fragment(mut r, tag)?
+        }
+        12 => {
+            if stage != .Fragment { fail wire_bad("stage info tag") }
+            let (outputs, discards) = get_full_standalone_outputs(mut r)?
+            if !outputs.adapted() { fail wire_bad("missing standalone fragment adaptations") }
+            .StandaloneFragment { outputs, discards }
+        }
+        14 => {
+            if stage != .Fragment || function_name != STANDALONE_ORDERED_FRAGMENT_ENTRY {
+                fail wire_bad("stage info tag")
+            }
+            let inputs = OrderedFragmentInputs {
+                layer: wire_flag(mut r, "fragment flag")?,
+                viewport: wire_flag(mut r, "fragment flag")?,
+                primitive_base: wire_flag(mut r, "fragment flag")?,
+            }
+            let (outputs, discards) = get_full_standalone_outputs(mut r)?
+            if !(inputs.layer || inputs.viewport)
+                || outputs.coverage
+                || !(outputs.depth is .None | .Any)
+            {
+                fail wire_bad("invalid standalone ordered fragment interface")
+            }
+            .OrderedStandaloneFragment { inputs, outputs, discards }
+        }
+        _ => fail wire_bad("stage info tag")
+    }
+    let json = wire_string(mut r)?
+    ShaderReflection { stage, function_name, resources, needs_function_constants, function_constants, info, json }
+}
+
+// ---- CompileOptions, VulkanStageOptions & ShaderError wire codecs ----
+
+pub fn put_compile_options(mut w: std.bytes.Bytes, o: CompileOptions) {
+    if o.native_ordered_routing {
+        port_bytes.append_u32_le(mut w, ORDERED_ROUTING_V1)
+    }
+    if o.native_fragment is .Some(targets) {
+        put_fragment_projection(mut w, targets)
+    }
+    port_bytes.append_u32_le(mut w, o.min_gpu_family.to_raw())
+    put_opt_str(mut w, o.min_macos)
+    port_bytes.append_u32_le(mut w, o.compatibility_flags)
+    port_bytes.append_u32_le(mut w, o.validation_flags)
+    port_bytes.append_u32_le(mut w, o.stage_in_mode.to_raw())
+    let topo: Option<u32> = if o.input_topology is .Some(t) { .Some(t.to_raw()) } else { .None }
+    put_opt_u32(mut w, topo)
+    put_bool(mut w, o.geometry_tessellation_emulation)
+    port_bytes.append_u32_le(mut w, o.dual_source_blending.to_raw())
+    port_bytes.append_u32_le(mut w, o.depth_feedback.to_raw())
+    w.push_byte(o.int_rt_mask)
+    put_opt_u32(mut w, o.sample_mask)
+    put_opt_str(mut w, o.metal_function_name)
+    match o.ray_tracing {
+        .None => w.push_byte(0u8)
+        .Some(rt) => {
+            w.push_byte(1u8)
+            port_bytes.append_u32_le(mut w, rt.max_attribute_size_in_bytes)
+            port_bytes.append_u32_le(mut w, rt.pipeline_flags)
+            port_bytes.append_u64_le(mut w, rt.closest_hit_intrinsics)
+            port_bytes.append_u64_le(mut w, rt.miss_intrinsics)
+            port_bytes.append_u64_le(mut w, rt.any_hit_intrinsics)
+            port_bytes.append_u64_le(mut w, rt.callable_intrinsics)
+            port_bytes.append_u32_le(mut w, rt.max_recursive_depth.to_u32())
+            port_bytes.append_u32_le(mut w, rt.ray_generation_mode)
+            port_bytes.append_u32_le(mut w, rt.intersection_function_mode)
+            put_bool(mut w, rt.intersection_function_groups)
+            put_bool(mut w, rt.direct_state_access)
+        }
+    }
+    put_opt_u32(mut w, o.hit_group_type)
+    put_bool(mut w, o.ignore_debug_info)
+    put_bool(mut w, o.ignore_embedded_root_signature)
+    put_opt_u32(mut w, o.function_constant_space)
+    put_opt_u32(mut w, o.framebuffer_fetch_space)
+}
+
+pub fn get_compile_options(mut r: port_bytes.Reader) -> CompileOptions fails { ShaderError } {
+    let first = wire_u32(mut r)?
+    let native_ordered_routing = first == ORDERED_ROUTING_V1
+    if native_ordered_routing {
+        first = wire_u32(mut r)?
+    }
+    let (native_fragment, family_raw) = get_fragment_projection(mut r, first)?
+    let .Some(min_gpu_family) = GpuFamily.from_raw(family_raw) else {
+        fail wire_bad("gpu family")
+    }
+    let min_macos = wire_opt_string(mut r)?
+    let compatibility_flags = wire_u32(mut r)?
+    let validation_flags = wire_u32(mut r)?
+    let stage_in_mode = StageInMode.from_raw(wire_u32(mut r)?)
+    let input_topology: Option<InputTopology> = match wire_opt_u32(mut r)? {
+        .Some(v) => .Some(InputTopology.from_raw(v))
+        .None => .None
+    }
+    let geometry_tessellation_emulation = wire_bool(mut r)?
+    let dual_source_blending = Tristate.from_raw(wire_u32(mut r)?)
+    let depth_feedback = Tristate.from_raw(wire_u32(mut r)?)
+    let int_rt_mask = wire_u8(mut r)?
+    let sample_mask = wire_opt_u32(mut r)?
+    let metal_function_name = wire_opt_string(mut r)?
+    let ray_tracing: Option<RayTracingConfig> = if wire_bool(mut r)? {
+        .Some(RayTracingConfig {
+            max_attribute_size_in_bytes: wire_u32(mut r)?,
+            pipeline_flags: wire_u32(mut r)?,
+            closest_hit_intrinsics: wire_u64(mut r)?,
+            miss_intrinsics: wire_u64(mut r)?,
+            any_hit_intrinsics: wire_u64(mut r)?,
+            callable_intrinsics: wire_u64(mut r)?,
+            max_recursive_depth: wire_i32(mut r)?,
+            ray_generation_mode: wire_u32(mut r)?,
+            intersection_function_mode: wire_u32(mut r)?,
+            intersection_function_groups: wire_bool(mut r)?,
+            direct_state_access: wire_bool(mut r)?,
+        })
+    } else {
+        .None
+    }
+    let hit_group_type = wire_opt_u32(mut r)?
+    let ignore_debug_info = wire_bool(mut r)?
+    let ignore_embedded_root_signature = wire_bool(mut r)?
+    let function_constant_space = wire_opt_u32(mut r)?
+    let framebuffer_fetch_space = wire_opt_u32(mut r)?
+    if native_fragment is .Some(targets) {
+        try { validate_fragment_projection(targets, int_rt_mask)? } catch {
+            _ => fail wire_bad("native fragment targets disagree with int_rt_mask")
+        }
+    }
+    CompileOptions {
+        min_gpu_family,
+        min_macos,
+        compatibility_flags,
+        validation_flags,
+        stage_in_mode,
+        input_topology,
+        geometry_tessellation_emulation,
+        dual_source_blending,
+        depth_feedback,
+        int_rt_mask,
+        native_fragment,
+        native_ordered_routing,
+        sample_mask,
+        metal_function_name,
+        ray_tracing,
+        hit_group_type,
+        ignore_debug_info,
+        ignore_embedded_root_signature,
+        function_constant_space,
+        framebuffer_fetch_space,
+    }
+}
+
+pub fn put_vulkan_stage_options(mut w: std.bytes.Bytes, opts: VulkanStageOptions) {
+    put_str(mut w, opts.entry)
+    w.push_byte(opts.flags())
+    port_bytes.append_u32_le(mut w, opts.specialization.len().to_u32())
+    for i in 0u64..opts.specialization.len() {
+        port_bytes.append_u32_le(mut w, opts.specialization[i].spec_id)
+        port_bytes.append_u32_le(mut w, opts.specialization[i].bits)
+    }
+}
+
+pub fn get_vulkan_stage_options(mut r: port_bytes.Reader) -> VulkanStageOptions fails { ShaderError } {
+    let entry = wire_string(mut r)?
+    let flags = wire_u8(mut r)?
+    let allowed: u8 = VULKAN_FLAG_OPTIMIZE | VULKAN_FLAG_FLIP_Y | VULKAN_FLAG_POINT_SIZE
+    if (flags & (allowed ^ 0xFFu8)) != 0u8 {
+        fail invalid_input("Vulkan SPIR-V: unknown Vulkan stage flags $flags")
+    }
+    let count = wire_u32(mut r)?.to_u64()
+    if count > VULKAN_MAX_SPEC_CONSTANTS {
+        fail invalid_input("Vulkan SPIR-V: specialization count exceeds limit")
+    }
+    let specialization: Vec<VulkanSpecEntry> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        specialization.push(VulkanSpecEntry {
+            spec_id: wire_u32(mut r)?,
+            bits: wire_u32(mut r)?,
+        })
+    }
+    let opts = VulkanStageOptions {
+        entry,
+        specialization,
+        optimize: (flags & VULKAN_FLAG_OPTIMIZE) != 0u8,
+        flip_y: (flags & VULKAN_FLAG_FLIP_Y) != 0u8,
+        point_size: (flags & VULKAN_FLAG_POINT_SIZE) != 0u8,
+    }
+    opts.validate()?
+    opts
+}
+
+pub fn put_shader_error(mut w: std.bytes.Bytes, e: ShaderError) {
+    match e {
+        .Load { message } => {
+            w.push_byte(0u8)
+            put_str(mut w, message)
+        }
+        .InvalidInput { message } => {
+            w.push_byte(1u8)
+            put_str(mut w, message)
+        }
+        .Convert { code, message } => {
+            w.push_byte(2u8)
+            port_bytes.append_u32_le(mut w, code.to_raw())
+            put_str(mut w, message)
+        }
+        .StageMismatch { expected, actual } => {
+            w.push_byte(3u8)
+            port_bytes.append_u32_le(mut w, expected.to_raw())
+            port_bytes.append_u32_le(mut w, actual.to_raw())
+        }
+        .Io { message } => {
+            w.push_byte(4u8)
+            put_str(mut w, message)
+        }
+        .Helper { message } => {
+            w.push_byte(5u8)
+            put_str(mut w, message)
+        }
+        .Metal { message } => {
+            w.push_byte(6u8)
+            put_str(mut w, message)
+        }
+        .Unsupported { message } => {
+            w.push_byte(7u8)
+            put_str(mut w, message)
+        }
+    }
+}
+
+pub fn get_shader_error(mut r: port_bytes.Reader) -> ShaderError fails { ShaderError } {
+    match wire_u8(mut r)? {
+        0 => .Load { message: wire_string(mut r)? }
+        1 => .InvalidInput { message: wire_string(mut r)? }
+        2 => .Convert { code: ErrorCode.from_raw(wire_u32(mut r)?), message: wire_string(mut r)? }
+        3 => .StageMismatch {
+            expected: ShaderStage.from_raw(wire_u32(mut r)?),
+            actual: ShaderStage.from_raw(wire_u32(mut r)?),
+        }
+        4 => .Io { message: wire_string(mut r)? }
+        5 => .Helper { message: wire_string(mut r)? }
+        6 => .Metal { message: wire_string(mut r)? }
+        7 => .Unsupported { message: wire_string(mut r)? }
+        _ => fail wire_bad("error tag")
+    }
+}
+
+// ---- OpenGL & SM1-3 metadata wire codecs ----
+
+priv fn put_gl_vars(mut w: std.bytes.Bytes, vars: [OpenGlVariable]) {
+    port_bytes.append_u32_le(mut w, vars.len().to_u32())
+    for i in 0u64..vars.len() {
+        let v = vars[i]
+        put_str(mut w, v.name)
+        port_bytes.append_u32_le(mut w, v.location)
+        put_bool(mut w, v.explicit)
+        w.push_byte(v.lanes)
+        put_bool(mut w, v.noperspective)
+    }
+}
+
+priv fn get_gl_flag(mut r: port_bytes.Reader) -> bool fails { ShaderError } {
+    match wire_u8(mut r)? {
+        0 => false
+        1 => true
+        _ => fail invalid_input("OpenGL GLSL: bad metadata flag")
+    }
+}
+
+priv fn get_gl_opt_u32(mut r: port_bytes.Reader) -> Option<u32> fails { ShaderError } {
+    if get_gl_flag(mut r)? { .Some(wire_u32(mut r)?) } else { .None }
+}
+
+priv fn get_gl_vars(mut r: port_bytes.Reader) -> Vec<OpenGlVariable> fails { ShaderError } {
+    let n = wire_u32(mut r)?
+    if n > OPENGL_MAX_ATTRIBUTES { fail invalid_input("OpenGL GLSL: metadata count exceeds limit") }
+    let out: Vec<OpenGlVariable> = Vec.with_capacity(n.to_u64())
+    for _ in 0u32..n {
+        out.push(OpenGlVariable {
+            name: wire_string(mut r)?,
+            location: wire_u32(mut r)?,
+            explicit: get_gl_flag(mut r)?,
+            lanes: wire_u8(mut r)?,
+            noperspective: get_gl_flag(mut r)?,
+        })
+    }
+    out
+}
+
+pub fn put_opengl_metadata(mut w: std.bytes.Bytes, m: OpenGlStageMetadata) {
+    put_bool(mut w, m.build.is_some())
+    if m.build is .Some(b) {
+        put_str(mut w, b.ns)
+        put_str(mut w, b.compiler)
+        b.tools_hash.append_le(mut w)
+        put_str(mut w, b.target)
+        b.library_hash.append_le(mut w)
+    }
+    m.original_hash.append_le(mut w)
+    put_bool(mut w, m.optimize)
+    put_gl_vars(mut w, m.inputs)
+    put_gl_vars(mut w, m.outputs)
+    port_bytes.append_u32_le(mut w, m.uniforms.len().to_u32())
+    for i in 0u64..m.uniforms.len() {
+        let u = m.uniforms[i]
+        let v = u.uniform
+        put_str(mut w, v.name)
+        w.push_byte(v.ty.to_raw())
+        put_opt_u32(mut w, v.location)
+        port_bytes.append_u32_le(mut w, v.unit)
+        w.push_byte(u.slot)
+        let smp: Option<u32> = if u.sampler is .Some(s) { .Some(s.to_u32()) } else { .None }
+        put_opt_u32(mut w, smp)
+    }
+    port_bytes.append_u32_le(mut w, m.blocks.len().to_u32())
+    for i in 0u64..m.blocks.len() {
+        let b = m.blocks[i]
+        put_str(mut w, b.name)
+        b.layout_hash.append_le(mut w)
+        put_bool(mut w, b.storage)
+        port_bytes.append_u32_le(mut w, b.binding)
+        w.push_byte(b.slot)
+        port_bytes.append_u32_le(mut w, b.min_bytes)
+        put_bool(mut w, b.writable)
+        put_opt_u32(mut w, b.size_index)
+    }
+    port_bytes.append_u32_le(mut w, m.sizes_words)
+    port_bytes.append_u32_le(mut w, m.threadgroup.len().to_u32())
+    for i in 0u64..m.threadgroup.len() {
+        w.push_byte(m.threadgroup[i].index)
+        port_bytes.append_u32_le(mut w, m.threadgroup[i].length)
+    }
+}
+
+pub fn get_opengl_metadata(mut r: port_bytes.Reader) -> OpenGlStageMetadata fails { ShaderError } {
+    let build: Option<OpenGlBuild> = if get_gl_flag(mut r)? {
+        .Some(OpenGlBuild {
+            ns: wire_string(mut r)?,
+            compiler: wire_string(mut r)?,
+            tools_hash: wire_u128(mut r)?,
+            target: wire_string(mut r)?,
+            library_hash: wire_u128(mut r)?,
+        })
+    } else {
+        .None
+    }
+    let original_hash = wire_u128(mut r)?
+    let optimize = get_gl_flag(mut r)?
+    let inputs = get_gl_vars(mut r)?
+    let outputs = get_gl_vars(mut r)?
+    let un = wire_u32(mut r)?
+    if un > 29u32 + OPENGL_MAX_TEXTURE_UNITS {
+        fail invalid_input("OpenGL GLSL: metadata count exceeds limit")
+    }
+    let uniforms: Vec<OpenGlUniformBinding> = Vec.with_capacity(un.to_u64())
+    for _ in 0u32..un {
+        let name = wire_string(mut r)?
+        let .Some(ty) = OpenGlUniformType.from_raw(wire_u8(mut r)?) else {
+            fail invalid_input("OpenGL GLSL: unknown uniform type")
+        }
+        let location = get_gl_opt_u32(mut r)?
+        let unit = wire_u32(mut r)?
+        let slot = wire_u8(mut r)?
+        let sampler: Option<u8> = match get_gl_opt_u32(mut r)? {
+            .Some(sv) => {
+                if sv > 255u32 { fail invalid_input("OpenGL GLSL: sampler index") }
+                .Some(sv.to_u8())
+            }
+            .None => .None
+        }
+        uniforms.push(OpenGlUniformBinding {
+            uniform: OpenGlUniform { name, ty, location, unit },
+            slot,
+            sampler,
+        })
+    }
+    let bn = wire_u32(mut r)?
+    if bn > 29u32 { fail invalid_input("OpenGL GLSL: metadata count exceeds limit") }
+    let blocks: Vec<OpenGlBlock> = Vec.with_capacity(bn.to_u64())
+    for _ in 0u32..bn {
+        blocks.push(OpenGlBlock {
+            name: wire_string(mut r)?,
+            layout_hash: wire_u128(mut r)?,
+            storage: get_gl_flag(mut r)?,
+            binding: wire_u32(mut r)?,
+            slot: wire_u8(mut r)?,
+            min_bytes: wire_u32(mut r)?,
+            writable: get_gl_flag(mut r)?,
+            size_index: get_gl_opt_u32(mut r)?,
+        })
+    }
+    let sizes_words = wire_u32(mut r)?
+    let tn = wire_u32(mut r)?
+    if tn > 31u32 { fail invalid_input("OpenGL GLSL: metadata count exceeds limit") }
+    let threadgroup: Vec<ThreadgroupBinding> = Vec.with_capacity(tn.to_u64())
+    for _ in 0u32..tn {
+        threadgroup.push(ThreadgroupBinding {
+            index: wire_u8(mut r)?,
+            length: wire_u32(mut r)?,
+        })
+    }
+    OpenGlStageMetadata {
+        build,
+        original_hash,
+        optimize,
+        inputs,
+        outputs,
+        uniforms,
+        blocks,
+        sizes_words,
+        threadgroup,
+    }
+}
+
+priv fn sm_bad(field: str) -> ShaderError {
+    io_err("invalid SM1-3 $field")
+}
+
+priv fn sm_flag(mut r: port_bytes.Reader) -> bool fails { ShaderError } {
+    match wire_u8(mut r)? {
+        0 => false
+        1 => true
+        _ => fail sm_bad("flag")
+    }
+}
+
+priv fn sm_count(mut r: port_bytes.Reader, max: u64) -> u64 fails { ShaderError } {
+    let n = wire_u32(mut r)?.to_u64()
+    if n > max { fail sm_bad("count") }
+    n
+}
+
+priv fn put_sm13_io(mut w: std.bytes.Bytes, items: [Sm13Io]) {
+    port_bytes.append_u32_le(mut w, items.len().to_u32())
+    for i in 0u64..items.len() {
+        let item = items[i]
+        let (tag, n): (u8, u16) = match item.register {
+            .Temp(x) => (0u8, x)
+            .Input(x) => (1u8, x)
+            .Texture(x) => (2u8, x)
+            .Coord(x) => (3u8, x)
+            .Position => (4u8, 0u16)
+            .Color(x) => (5u8, x)
+            .Output(x) => (6u8, x)
+            .Target(x) => (7u8, x)
+            .Depth => (8u8, 0u16)
+            .VPos => (9u8, 0u16)
+            .VFace => (10u8, 0u16)
+            _ => (255u8, 0u16)
+        }
+        w.push_byte(tag)
+        port_bytes.append_u32_le(mut w, n.to_u32())
+        w.push_byte(item.mask)
+        put_bool(mut w, item.semantic.is_some())
+        if item.semantic is .Some(s) {
+            w.push_byte(s.usage)
+            w.push_byte(s.index)
+        }
+    }
+}
+
+priv fn get_sm13_io(mut r: port_bytes.Reader, v: Sm13Version, is_output: bool) -> Vec<Sm13Io> fails { ShaderError } {
+    let items: Vec<Sm13Io> = []
+    let count = sm_count(mut r, 16)?
+    for _ in 0u64..count {
+        let tag = wire_u8(mut r)?
+        let n = sm_count(mut r, 15)?.to_u16()
+        let out_limit: u16 = if v.major == 3u8 { 12 } else { 8 }
+        let ps_in_limit: u16 = if v.major == 3u8 { 10 } else { 2 }
+        let reg: Sm13Register = match (v.is_vertex(), is_output, tag) {
+            (true, false, 1) => .Input(n)
+            (true, true, 4) if v.major < 3u8 && n == 0u16 => .Position
+            (true, true, 5) if v.major < 3u8 && n < 2u16 => .Color(n)
+            (true, true, 6) if n < out_limit => .Output(n)
+            (false, false, 1) if n < ps_in_limit => .Input(n)
+            (false, false, 2) if (v.major == 2u8 && n < 8u16) || (v.major == 1u8 && !v.is_early_pixel() && n < 6u16) => .Texture(n)
+            (false, false, 3) if v.is_early_pixel() && n < 4u16 => .Coord(n)
+            (false, false, 9) if v.major == 3u8 && n == 0u16 => .VPos
+            (false, false, 10) if v.major == 3u8 && n == 0u16 => .VFace
+            (false, true, 0) if v.major == 1u8 && n == 0u16 => .Temp(0)
+            (false, true, 7) if v.major >= 2u8 && n < 4u16 => .Target(n)
+            (false, true, 8) if v.major >= 2u8 && n == 0u16 => .Depth
+            _ => fail sm_bad("I/O register")
+        }
+        let mask = wire_u8(mut r)?
+        let semantic: Option<Sm13Semantic> = if sm_flag(mut r)? {
+            let s = Sm13Semantic { usage: wire_u8(mut r)?, index: wire_u8(mut r)? }
+            if s.usage > 13u8 || s.index > 15u8 { fail sm_bad("semantic") }
+            .Some(s)
+        } else {
+            .None
+        }
+        let valid = match reg {
+            .Input(_) if v.is_vertex() => v.major == 1u8 || semantic.is_some()
+            .Input(_) if v.major == 3u8 => semantic.is_some() && semantic != .Some(Sm13Semantic.position())
+            .Input(k) | .Color(k) | .Target(k) | .Temp(k) => semantic == .Some(Sm13Semantic.color(k.to_u8()))
+            .Output(_) if v.major == 3u8 => {
+                if semantic is .Some(s) {
+                    s.usage != 4u8 && s.usage != 9u8 && s.usage != 11u8 && s.usage != 12u8 && s.usage != 13u8
+                } else {
+                    false
+                }
+            }
+            .Coord(k) | .Texture(k) | .Output(k) => semantic == .Some(Sm13Semantic.texcoord(k.to_u8()))
+            .Position => semantic == .Some(Sm13Semantic.position())
+            .Depth => mask == 1u8 && semantic == .Some(Sm13Semantic { usage: 12, index: 0 })
+            .VPos => semantic.is_none() && (mask & (3u8 ^ 0xFFu8)) == 0u8
+            .VFace => semantic.is_none()
+            _ => false
+        }
+        let dup_sem = false
+        if semantic.is_some() {
+            for j in 0u64..items.len() {
+                if items[j].semantic == semantic { dup_sem = true }
+            }
+        }
+        let bad_order = if items.is_empty() { false } else { items[items.len() - 1].register >= reg }
+        if !valid
+            || mask < 1u8
+            || mask > 15u8
+            || (is_output && !v.is_vertex() && reg != .Depth && mask != 15u8)
+            || dup_sem
+            || bad_order
+        {
+            fail sm_bad("I/O mask, semantic or order")
+        }
+        items.push(Sm13Io { register: reg, semantic, mask })
+    }
+    if is_output {
+        let has_req = false
+        for i in 0u64..items.len() {
+            let it = items[i]
+            if v.is_vertex() {
+                if it.semantic == .Some(Sm13Semantic.position()) && it.mask == 15u8 { has_req = true }
+            } else if it.semantic == .Some(Sm13Semantic.color(0)) {
+                has_req = true
+            }
+        }
+        if !has_req { fail sm_bad("required stage output") }
+    }
+    items
+}
+
+priv fn get_sm13_slots(mut r: port_bytes.Reader, limit: u64) -> Vec<u16> fails { ShaderError } {
+    let out: Vec<u16> = []
+    let n = sm_count(mut r, limit)?
+    for _ in 0u64..n {
+        let reg = sm_count(mut r, limit - 1)?.to_u16()
+        if !out.is_empty() && out[out.len() - 1] >= reg {
+            fail sm_bad("constant register order")
+        }
+        out.push(reg)
+    }
+    out
+}
+
+pub fn put_sm13_metadata(mut w: std.bytes.Bytes, m: Sm13StageMetadata) {
+    let t = m.translation
+    let b = t.bindings
+    w.push_byte(1u8)
+    port_bytes.append_u32_le(mut w, SM13_ABI_VERSION)
+    m.original_hash.append_le(mut w)
+    put_bool(mut w, m.optimize)
+    m.stage_key.append_le(mut w)
+    port_bytes.append_u32_le(mut w, t.version.stage.to_raw())
+    w.push_byte(t.version.major)
+    w.push_byte(t.version.minor)
+    put_sm13_io(mut w, t.inputs)
+    put_sm13_io(mut w, t.outputs)
+    put_bool(mut w, b.relative_floats)
+    port_bytes.append_u32_le(mut w, b.floats.len().to_u32())
+    for i in 0u64..b.floats.len() { port_bytes.append_u32_le(mut w, b.floats[i].to_u32()) }
+    port_bytes.append_u32_le(mut w, b.ints.len().to_u32())
+    for i in 0u64..b.ints.len() { port_bytes.append_u32_le(mut w, b.ints[i].to_u32()) }
+    port_bytes.append_u32_le(mut w, b.bools.len().to_u32())
+    for i in 0u64..b.bools.len() { port_bytes.append_u32_le(mut w, b.bools[i].to_u32()) }
+    port_bytes.append_u32_le(mut w, b.samplers.len().to_u32())
+    for i in 0u64..b.samplers.len() {
+        port_bytes.append_u32_le(mut w, b.samplers[i].register.to_u32())
+        let dim: u8 = match b.samplers[i].dimension {
+            .D2 => 2
+            .Cube => 3
+            .Volume => 4
+        }
+        w.push_byte(dim)
+    }
+    put_bool(mut w, t.discards)
+    put_bool(mut w, t.uses_derivatives)
+    port_bytes.append_u32_le(mut w, t.instructions.to_u32())
+    port_bytes.append_u32_le(mut w, t.eliminated.len().to_u32())
+    for i in 0u64..t.eliminated.len() {
+        port_bytes.append_u32_le(mut w, t.eliminated[i].to_u32())
+    }
+    put_bool(mut w, m.build.is_some())
+    if m.build is .Some(bd) {
+        let plat: u8 = match bd.target.platform {
+            .MacOS => 1
+            .Ios => 2
+            .IosSimulator => 3
+        }
+        put_str(mut w, bd.ns)
+        put_str(mut w, bd.compiler)
+        put_str(mut w, bd.toolchain)
+        w.push_byte(plat)
+        port_bytes.append_u32_le(mut w, bd.target.min_os_major.to_u32())
+        port_bytes.append_u32_le(mut w, bd.target.min_os_minor.to_u32())
+        bd.library_hash.append_le(mut w)
+    }
+}
+
+pub fn get_sm13_metadata(mut r: port_bytes.Reader) -> Sm13StageMetadata fails { ShaderError } {
+    if wire_u8(mut r)? != 1u8 || wire_u32(mut r)? != SM13_ABI_VERSION {
+        fail sm_bad("metadata version or ABI")
+    }
+    let original_hash = wire_u128(mut r)?
+    let optimize = sm_flag(mut r)?
+    let stage_key = wire_u128(mut r)?
+    let prefix: u32 = match ShaderStage.from_raw(wire_u32(mut r)?) {
+        .Vertex => 0xFFFE_0000u32
+        .Fragment => 0xFFFF_0000u32
+        _ => fail sm_bad("stage")
+    }
+    let maj = wire_u8(mut r)?.to_u32()
+    let min = wire_u8(mut r)?.to_u32()
+    let version = try { Sm13Version.parse(prefix | (maj << 8) | min)? } catch {
+        _ => fail sm_bad("profile")
+    }
+    let inputs = get_sm13_io(mut r, version, false)?
+    let outputs = get_sm13_io(mut r, version, true)?
+    let relative_floats = sm_flag(mut r)?
+    let ib_limit: u64 = if version.major >= 2u8 { 16 } else { 0 }
+    let floats = get_sm13_slots(mut r, version.float_limit().to_u64())?
+    let ints = get_sm13_slots(mut r, ib_limit)?
+    let bools = get_sm13_slots(mut r, ib_limit)?
+    if relative_floats && !version.is_vertex() {
+        fail sm_bad("relative pixel constants")
+    }
+    let smp_limit: u64 = if version.is_vertex() {
+        if version.major == 3u8 { 4 } else { 0 }
+    } else if version.is_early_pixel() {
+        4
+    } else if version.major == 1u8 {
+        6
+    } else {
+        16
+    }
+    let samplers: Vec<Sm13SamplerBinding> = []
+    let sn = sm_count(mut r, smp_limit)?
+    for _ in 0u64..sn {
+        let register = sm_count(mut r, smp_limit - 1)?.to_u16()
+        let dim: Sm13Dimension = match wire_u8(mut r)? {
+            2 => .D2
+            3 if version.major >= 2u8 => .Cube
+            4 if version.major >= 2u8 => .Volume
+            _ => fail sm_bad("sampler dimension")
+        }
+        if !samplers.is_empty() && samplers[samplers.len() - 1].register >= register {
+            fail sm_bad("sampler order")
+        }
+        samplers.push(Sm13SamplerBinding { register, dimension: dim })
+    }
+    let discards = sm_flag(mut r)?
+    let uses_derivatives = sm_flag(mut r)?
+    let instructions = sm_count(mut r, SM13_MAX_WORDS)?
+    let elim_limit = if optimize { instructions } else { 0 }
+    let eliminated: Vec<u64> = []
+    let en = sm_count(mut r, elim_limit)?
+    for _ in 0u64..en {
+        let at = sm_count(mut r, SM13_MAX_WORDS - 1)?
+        if at == 0 || (!eliminated.is_empty() && eliminated[eliminated.len() - 1] >= at) {
+            fail sm_bad("eliminated word")
+        }
+        eliminated.push(at)
+    }
+    let build: Option<Sm13Build> = if sm_flag(mut r)? {
+        let namespace_str = wire_string(mut r)?
+        let compiler = wire_string(mut r)?
+        let toolchain = wire_string(mut r)?
+        let plat = wire_u8(mut r)?
+        let major = sm_count(mut r, std.u16.MAX.to_u64())?.to_u16()
+        let minor = sm_count(mut r, std.u16.MAX.to_u64())?.to_u16()
+        let target: MetalTarget = match plat {
+            1 => MetalTarget.macos(major, minor)
+            2 => MetalTarget.ios(major, minor)
+            3 => MetalTarget.ios_simulator(major, minor)
+            _ => fail sm_bad("deployment platform")
+        }
+        .Some(Sm13Build {
+            ns: namespace_str,
+            compiler,
+            toolchain,
+            target,
+            library_hash: wire_u128(mut r)?,
+        })
+    } else {
+        .None
+    }
+    if !r.is_empty() { fail sm_bad("trailing metadata") }
+    let translation = Sm13Translation {
+        version,
+        entry_point: version.entry_point(),
+        msl: "",
+        inputs,
+        outputs,
+        bindings: Sm13Bindings { floats, ints, bools, relative_floats, samplers },
+        discards,
+        uses_derivatives,
+        instructions,
+        eliminated,
+    }
+    Sm13StageMetadata { original_hash, optimize, stage_key, translation, build }
+}
+
+// ---- `.aw2s` (v2/v3/v4) and `.aw2e` (v3) cache entry codecs ----
+
+priv fn raw_tag_allowed_for_producer(tag: u8, producer: ShaderProducer) -> bool {
+    match producer {
+        .NativeDxil => (tag >= 1u8 && tag <= 12u8 && tag != 2u8) || (tag >= 15u8 && tag <= 20u8)
+        .NativeDxbc => tag == 2u8
+        .Naga => tag == BINDING_TAG_VULKAN_V1 || tag == BINDING_TAG_VULKAN_V2 || tag == BINDING_TAG_VULKAN_PROGRAM_V1
+        _ => false
+    }
+}
+
+priv fn put_native_bindings(mut w: std.bytes.Bytes, b: NativeBindings) {
+    match b {
+        .Sm13(meta) => {
+            w.push_byte(BINDING_TAG_SM13_V1)
+            put_sm13_metadata(mut w, meta.view())
+        }
+        .OpenGl(meta) => {
+            w.push_byte(BINDING_TAG_OPENGL_V1)
+            put_opengl_metadata(mut w, meta.view())
+        }
+        .Raw { tag, payload } => {
+            w.push_byte(tag)
+            w.push_bytes(payload)
+        }
+    }
+}
+
+priv fn get_native_bindings(mut r: port_bytes.Reader, producer: ShaderProducer) -> NativeBindings fails { ShaderError } {
+    let tag = wire_u8(mut r)?
+    if tag == BINDING_TAG_SM13_V1 && producer == .NativeSm13 {
+        return .Sm13(Box.new(get_sm13_metadata(mut r)?))
+    }
+    if tag == BINDING_TAG_OPENGL_V1 && producer == .Naga {
+        return .OpenGl(Box.new(get_opengl_metadata(mut r)?))
+    }
+    if !raw_tag_allowed_for_producer(tag, producer) {
+        fail wire_bad("binding producer")
+    }
+    let rem = r.remaining()
+    let slice = try { r.take(rem)? } catch { _ => fail wire_bad("truncated") }
+    let payload: Vec<u8> = Vec.with_capacity(rem)
+    for i in 0u64..slice.len() {
+        payload.push(slice[i])
+    }
+    .Raw { tag, payload }
+}
+
+/// Encode a `CompiledShader` as a `.aw2s` v3 or v4 cache entry (with trailing `hash128`).
+pub fn encode_shader_entry(s: CompiledShader) -> Vec<u8> {
+    let cap = s.metallib.len() + s.reflection.json.len() + 512
+    let w = std.bytes.Bytes.with_capacity(cap)
+    if s.native_bindings.is_some() {
+        w.push_bytes(AW2_ENTRY_MAGIC_V4)
+    } else {
+        w.push_bytes(AW2_ENTRY_MAGIC_V3)
+    }
+    s.key.append_le(mut w)
+    w.push_byte(s.producer.to_tag())
+    port_bytes.append_u32_le(mut w, s.stage.to_raw())
+    put_str(mut w, s.function_name)
+    put_reflection(mut w, s.reflection)
+    put_bytes(mut w, s.metallib)
+    if s.native_bindings is .Some(b) {
+        put_native_bindings(mut w, b)
+    }
+    let digest = hash128(w.view_of())
+    digest.append_le(mut w)
+    std.bytes.Bytes.into_vec(move w)
+}
+
+/// Decode and verify a `.aw2s` (v2/v3/v4) cache entry against its expected `key` and checksum.
+pub fn decode_shader_entry(bytes: [u8], key: Hash128) -> CompiledShader fails { ShaderError } {
+    let .Some(version) = entry_version(bytes) else {
+        fail io_err("cache entry: bad magic")
+    }
+    if bytes.len() < 8 + 16 + 16 {
+        fail io_err("cache entry: truncated header")
+    }
+    let body_len = bytes.len() - 16
+    let body = bytes[0..body_len]
+    let tail = bytes[body_len..bytes.len()]
+    let expected_sum = hash128(body).to_le_bytes()
+    if !slice_eq(expected_sum, tail) {
+        fail io_err("cache entry: checksum mismatch")
+    }
+    let r = port_bytes.Reader.new(body[8..body_len])
+    let stored_key = wire_u128(mut r)?
+    if stored_key != key {
+        fail io_err("cache entry: key mismatch")
+    }
+    let producer: ShaderProducer = if version == 2u8 {
+        .Unrecorded
+    } else {
+        ShaderProducer.from_tag(wire_u8(mut r)?)?
+    }
+    let stage = ShaderStage.from_raw(wire_u32(mut r)?)
+    let function_name = wire_string(mut r)?
+    let reflection = get_reflection(mut r)?
+    let metallib = wire_bytes_vec(mut r)?
+    let native_bindings: Option<NativeBindings> = if version != 2u8 && !r.is_empty() {
+        .Some(get_native_bindings(mut r, producer)?)
+    } else {
+        .None
+    }
+    if (version == 4u8) != native_bindings.is_some() {
+        fail io_err("cache entry: native binding version mismatch")
+    }
+    if !r.is_empty() {
+        fail io_err("cache entry: trailing bytes")
+    }
+    if version != 2u8 && (reflection.info is .StandaloneFragment { .. })
+        && (producer != .NativeDxil || stage != .Fragment)
+    {
+        fail wire_bad("standalone fragment adaptations require a native DXIL pixel shader")
+    }
+    if version != 2u8 {
+        let partner = reflection.info.standalone_ordered_inputs().is_some()
+        let names_entry = producer == .NativeDxil
+            && (function_name == STANDALONE_ORDERED_FRAGMENT_ENTRY
+                || reflection.function_name == STANDALONE_ORDERED_FRAGMENT_ENTRY)
+        if partner != names_entry || (partner && function_name != STANDALONE_ORDERED_FRAGMENT_ENTRY) {
+            fail wire_bad("standalone ordered entry requires its exact ABI")
+        }
+    }
+    let shader = CompiledShader { producer, native_bindings, metallib, function_name, stage, reflection, key }
+    if version != 2u8 && producer == .NativeSm13 {
+        shader.validate_sm13()?
+    }
+    if version != 2u8 && (shader.native_bindings is .Some(.OpenGl(_))) {
+        let _ = shader.validate_opengl_artifact()?
+    }
+    shader
+}
+
+/// Encode a negative-cache failure entry (`.aw2e` v3).
+pub fn encode_failure_entry(key: Hash128, e: ShaderError) -> Vec<u8> {
+    let w = std.bytes.Bytes.with_capacity(64)
+    w.push_bytes(AW2_FAILURE_MAGIC_V3)
+    key.append_le(mut w)
+    put_shader_error(mut w, e)
+    let digest = hash128(w.view_of())
+    digest.append_le(mut w)
+    std.bytes.Bytes.into_vec(move w)
+}
+
+/// Decode and verify a negative-cache failure entry (`.aw2e` v3).
+pub fn decode_failure_entry(bytes: [u8], key: Hash128) -> ShaderError fails { ShaderError } {
+    if bytes.len() >= 8 && slice_eq(bytes[0..6], AW2_FAILURE_MAGIC_V3[0..6]) && !slice_eq(bytes[0..8], AW2_FAILURE_MAGIC_V3) {
+        fail io_err("cache failure entry: stale (recorded by an older front end); retrying")
+    }
+    if bytes.len() < 8 + 16 + 16 || !slice_eq(bytes[0..8], AW2_FAILURE_MAGIC_V3) {
+        fail io_err("cache failure entry: bad magic")
+    }
+    let body_len = bytes.len() - 16
+    let body = bytes[0..body_len]
+    let tail = bytes[body_len..bytes.len()]
+    if !slice_eq(hash128(body).to_le_bytes(), tail) {
+        fail io_err("cache failure entry: checksum mismatch")
+    }
+    let r = port_bytes.Reader.new(body[8..body_len])
+    if wire_u128(mut r)? != key {
+        fail io_err("cache failure entry: key mismatch")
+    }
+    get_shader_error(mut r)?
+}
+
+/// Verify that `shader`'s recorded stage, entry point, and `MTLB` export table agree.
+pub fn verify_shader_library(shader: CompiledShader) -> Vec<MetalEntry> fails { ShaderError } {
+    if shader.stage != shader.reflection.stage
+        || shader.function_name != shader.reflection.function_name
+    {
+        fail invalid_input("shader stage or entry disagrees with its reflection")
+    }
+    let entries = metal_entries(shader.metallib)?
+    let found_idx: Option<u64> = .None
+    for i in 0u64..entries.len() {
+        if entries[i].name == shader.function_name {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        fail invalid_input("library has no public function named \"${shader.function_name}\"")
+    }
+    if shader.producer is .Naga | .Msl | .NativeSm13 {
+        let entry = entries[idx]
+        if entry.stage() != .Some(shader.stage) {
+            fail invalid_input("library export \"${entry.name}\" has type ${entry.description()}, recorded stage is ${shader.stage.as_str()}")
+        }
+    }
+    entries
+}
+
+/// Decode a standalone `.aw2s` file, reading its embedded key and verifying the `MTLB` export table.
+pub fn decode_aw2s(bytes: [u8]) -> CompiledShader fails { ShaderError } {
+    if bytes.len() < 24 {
+        fail invalid_input("truncated .aw2s header")
+    }
+    let key = try { Hash128.from_le_slice(bytes[8..24])? } catch {
+        _ => fail invalid_input("truncated .aw2s header")
+    }
+    let shader = decode_shader_entry(bytes, key)?
+    let _ = verify_shader_library(shader)?
+    shader
+}
+
+/// Encode a `CompiledShader` using the current `.aw2s` v3/v4 codec.
+pub fn encode_aw2s(shader: CompiledShader) -> Vec<u8> {
+    encode_shader_entry(shader)
+}
+
+/// Metadata summary returned by inspecting a standalone `.aw2s` file without retaining the metallib.
+@derive(Eq, Show)
+pub struct CachedShaderInfo {
+    pub version: u8
+    pub key: Hash128
+    pub producer: ShaderProducer
+    pub reflection: ShaderReflection
+    pub native_bindings: Option<NativeBindings>
+    pub metallib_len: u64
+    pub metallib_hash: Hash128
+    pub target: Option<LibraryTarget>
+}
+
+pub fn inspect_aw2s(bytes: [u8]) -> (CachedShaderInfo, Vec<MetalEntry>) fails { ShaderError } {
+    if bytes.len() < 24 {
+        fail invalid_input("truncated .aw2s header")
+    }
+    let key = try { Hash128.from_le_slice(bytes[8..24])? } catch {
+        _ => fail invalid_input("truncated .aw2s header")
+    }
+    let shader = decode_shader_entry(bytes, key)?
+    let entries = verify_shader_library(shader)?
+    let .Some(version) = entry_version(bytes) else {
+        fail invalid_input("missing .aw2s version")
+    }
+    let info = CachedShaderInfo {
+        version,
+        key: shader.key,
+        producer: shader.producer,
+        reflection: shader.reflection,
+        native_bindings: shader.native_bindings,
+        metallib_len: shader.metallib.len(),
+        metallib_hash: hash128(shader.metallib),
+        target: library_target(shader.metallib),
+    }
+    (info, entries)
+}

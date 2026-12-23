@@ -1,0 +1,879 @@
+namespace pso_manifest
+
+pub const VULKAN_SHADER_UNUSED: u32 = std.u32.MAX
+pub const VULKAN_EM_VERTEX: u32 = 0
+pub const VULKAN_EM_TESS_CONTROL: u32 = 1
+pub const VULKAN_EM_TESS_EVAL: u32 = 2
+pub const VULKAN_EM_GEOMETRY: u32 = 3
+pub const VULKAN_EM_FRAGMENT: u32 = 4
+pub const VULKAN_EM_MESH: u32 = 5365
+pub const VULKAN_EM_RAYGEN: u32 = 5313
+pub const VULKAN_EM_INTERSECTION: u32 = 5314
+pub const VULKAN_EM_ANY_HIT: u32 = 5315
+pub const VULKAN_EM_CLOSEST_HIT: u32 = 5316
+pub const VULKAN_EM_MISS: u32 = 5317
+pub const VULKAN_EM_CALLABLE: u32 = 5318
+
+@derive(Eq, Hash, Show)
+pub struct VulkanStageRef {
+    pub spirv_hash: shader_types.Hash128
+    pub entry: str
+    pub specialization: Vec<shader_types.VulkanSpecEntry>
+    pub optimize: bool
+    pub flip_y: bool
+    pub point_size: bool
+}
+
+pub fn VulkanStageRef.options(s: VulkanStageRef) -> shader_types.VulkanStageOptions fails { ManifestError } {
+    try {
+        shader_types.VulkanStageOptions.from_parts(
+            s.entry,
+            s.specialization.clone(),
+            shader_types.VulkanStageFlags {
+                optimize: s.optimize,
+                flip_y: s.flip_y,
+                point_size: s.point_size,
+            },
+        )?
+    } catch {
+        e => fail val_err(e.message())
+    }
+}
+
+pub fn VulkanStageRef.entry(s: VulkanStageRef, stage: shader_types.ShaderStage) -> ShaderManifestEntry fails { ManifestError } {
+    ShaderManifestEntry.portable(
+        .Vulkan {
+            entry: s.entry.clone(),
+            specialization: s.specialization.clone(),
+            optimize: s.optimize,
+            flip_y: s.flip_y,
+            point_size: s.point_size,
+        },
+        s.spirv_hash,
+        stage,
+    )?
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct VulkanVertexBinding {
+    pub binding: u32
+    pub stride: u32
+    pub per_instance: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct VulkanVertexAttr {
+    pub location: u32
+    pub binding: u32
+    pub format: u32
+    pub offset: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct VulkanBlendAttachment {
+    pub enable: bool
+    pub src_color: u32
+    pub dst_color: u32
+    pub color_op: u32
+    pub src_alpha: u32
+    pub dst_alpha: u32
+    pub alpha_op: u32
+    pub write_mask: u8
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct VulkanRayGroup {
+    /// `0` = GENERAL, `1` = TRIANGLES_HIT_GROUP, `2` = PROCEDURAL_HIT_GROUP.
+    pub ty: u32
+    pub general: u32
+    pub closest_hit: u32
+    pub any_hit: u32
+    pub intersection: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct VulkanRayHitGroup {
+    pub closest: Option<u64>
+    pub any: Option<u64>
+    pub intersection: Option<u64>
+}
+
+@derive(Eq, Hash, Show)
+pub struct VulkanRayGroups {
+    pub miss: Vec<u64>
+    pub hit: Vec<VulkanRayHitGroup>
+    pub callable: Vec<u64>
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct VulkanRayRecordSlot {
+    pub region_kind: u8
+    pub slot_in_region: u32
+}
+
+@derive(Eq, Hash, Show)
+pub struct VulkanRayPassPlan {
+    pub raygen_group: u32
+    pub stage_indices: Vec<u64>
+    pub groups: VulkanRayGroups
+    pub record_slots: Vec<VulkanRayRecordSlot>
+}
+
+@derive(Eq, Hash, Show)
+pub struct VulkanRayStageEntry {
+    pub execution_model: u32
+    pub stage: VulkanStageRef
+}
+
+@derive(Eq, Hash, Show)
+pub struct VulkanStageRefWithStage {
+    pub stage: shader_types.ShaderStage
+    pub stage_ref: VulkanStageRef
+}
+
+/// Shared color/depth/blend state used by Vulkan graphics, mesh, geometry, and tessellation recipes.
+@derive(Eq, Hash, Show)
+pub struct VulkanAttachmentState {
+    pub sample_count: u8
+    pub color_formats: Vec<u32>
+    pub blend: Vec<VulkanBlendAttachment>
+    pub depth_format: u32
+    pub stencil_format: u32
+    pub alpha_to_coverage: bool
+    pub rasterizer_discard: bool
+}
+
+/// Shared vertex-input state for Vulkan graphics/geometry/tessellation recipes.
+@derive(Eq, Hash, Show)
+pub struct VulkanVertexInputState {
+    pub vertex_bindings: Vec<VulkanVertexBinding>
+    pub vertex_attrs: Vec<VulkanVertexAttr>
+}
+
+/// Portable PSO recipe for native `vulkan-metal` pipelines (`KIND_VULKAN`).
+@derive(Eq, Hash, Show)
+pub enum VulkanRecipe {
+    Compute {
+        compute: VulkanStageRef
+    }
+    Graphics {
+        vertex: VulkanStageRef
+        fragment: Option<VulkanStageRef>
+        topology_class: u8
+        attachments: VulkanAttachmentState
+        vertex_input: VulkanVertexInputState
+    }
+    Mesh {
+        task: Option<VulkanStageRef>
+        mesh: VulkanStageRef
+        fragment: Option<VulkanStageRef>
+        attachments: VulkanAttachmentState
+    }
+    Geometry {
+        vertex: VulkanStageRef
+        geometry: VulkanStageRef
+        fragment: Option<VulkanStageRef>
+        topology_class: u8
+        attachments: VulkanAttachmentState
+        vertex_input: VulkanVertexInputState
+    }
+    Tessellation {
+        vertex: VulkanStageRef
+        control: VulkanStageRef
+        evaluation: VulkanStageRef
+        fragment: Option<VulkanStageRef>
+        patch_control_points: u32
+        attachments: VulkanAttachmentState
+        vertex_input: VulkanVertexInputState
+    }
+    TessellationGeometry {
+        vertex: VulkanStageRef
+        control: VulkanStageRef
+        evaluation: VulkanStageRef
+        geometry: VulkanStageRef
+        fragment: Option<VulkanStageRef>
+        patch_control_points: u32
+        attachments: VulkanAttachmentState
+        vertex_input: VulkanVertexInputState
+    }
+    RayTracing {
+        stages: Vec<VulkanRayStageEntry>
+        groups: Vec<VulkanRayGroup>
+        max_recursion_depth: u32
+    }
+}
+
+priv fn vk_model_to_stage(model: u32) -> shader_types.ShaderStage {
+    match model {
+        0 => .Vertex
+        1 => .Hull
+        2 => .Domain
+        3 => .Geometry
+        4 => .Fragment
+        5313 => .RayGeneration
+        5314 => .Intersection
+        5315 => .AnyHit
+        5316 => .ClosestHit
+        5317 => .Miss
+        5318 => .Callable
+        _ => .Invalid
+    }
+}
+
+pub fn VulkanRecipe.is_compute(r: VulkanRecipe) -> bool {
+    r is .Compute { .. } | .RayTracing { .. }
+}
+
+pub fn VulkanRecipe.is_linked_program(r: VulkanRecipe) -> bool {
+    r is .Geometry { .. } | .Tessellation { .. } | .TessellationGeometry { .. } | .RayTracing { .. }
+}
+
+pub fn VulkanRecipe.stage_refs(r: VulkanRecipe) -> Vec<VulkanStageRefWithStage> {
+    let out: Vec<VulkanStageRefWithStage> = []
+    match r {
+        .Compute { compute } => out.push(VulkanStageRefWithStage { stage: .Compute, stage_ref: compute.clone() })
+        .Graphics { vertex, fragment, .. } => {
+            out.push(VulkanStageRefWithStage { stage: .Vertex, stage_ref: vertex.clone() })
+            if fragment is .Some(f) {
+                out.push(VulkanStageRefWithStage { stage: .Fragment, stage_ref: f.clone() })
+            }
+        }
+        .Mesh { task, mesh, fragment, .. } => {
+            if task is .Some(t) {
+                out.push(VulkanStageRefWithStage { stage: .Amplification, stage_ref: t.clone() })
+            }
+            out.push(VulkanStageRefWithStage { stage: .Mesh, stage_ref: mesh.clone() })
+            if fragment is .Some(f) {
+                out.push(VulkanStageRefWithStage { stage: .Fragment, stage_ref: f.clone() })
+            }
+        }
+        .Geometry { vertex, geometry, fragment, .. } => {
+            out.push(VulkanStageRefWithStage { stage: .Vertex, stage_ref: vertex.clone() })
+            out.push(VulkanStageRefWithStage { stage: .Geometry, stage_ref: geometry.clone() })
+            if fragment is .Some(f) {
+                out.push(VulkanStageRefWithStage { stage: .Fragment, stage_ref: f.clone() })
+            }
+        }
+        .Tessellation { vertex, control, evaluation, fragment, .. } => {
+            out.push(VulkanStageRefWithStage { stage: .Vertex, stage_ref: vertex.clone() })
+            out.push(VulkanStageRefWithStage { stage: .Hull, stage_ref: control.clone() })
+            out.push(VulkanStageRefWithStage { stage: .Domain, stage_ref: evaluation.clone() })
+            if fragment is .Some(f) {
+                out.push(VulkanStageRefWithStage { stage: .Fragment, stage_ref: f.clone() })
+            }
+        }
+        .TessellationGeometry { vertex, control, evaluation, geometry, fragment, .. } => {
+            out.push(VulkanStageRefWithStage { stage: .Vertex, stage_ref: vertex.clone() })
+            out.push(VulkanStageRefWithStage { stage: .Hull, stage_ref: control.clone() })
+            out.push(VulkanStageRefWithStage { stage: .Domain, stage_ref: evaluation.clone() })
+            out.push(VulkanStageRefWithStage { stage: .Geometry, stage_ref: geometry.clone() })
+            if fragment is .Some(f) {
+                out.push(VulkanStageRefWithStage { stage: .Fragment, stage_ref: f.clone() })
+            }
+        }
+        .RayTracing { stages, .. } => {
+            for i in 0u64..stages.len() {
+                out.push(VulkanStageRefWithStage {
+                    stage: vk_model_to_stage(stages[i].execution_model),
+                    stage_ref: stages[i].stage.clone(),
+                })
+            }
+        }
+    }
+    out
+}
+
+pub fn VulkanRecipe.collect_blob_hashes(r: VulkanRecipe, mut out: Vec<shader_types.Hash128>) {
+    let refs = r.stage_refs()
+    for i in 0u64..refs.len() {
+        out.push(refs[i].stage_ref.spirv_hash)
+    }
+}
+
+pub fn VulkanRecipe.entries(r: VulkanRecipe) -> Vec<ShaderManifestEntry> {
+    let out: Vec<ShaderManifestEntry> = []
+    match r {
+        .Compute { .. } | .Graphics { .. } | .Mesh { .. } => {
+            let refs = r.stage_refs()
+            for i in 0u64..refs.len() {
+                if (try refs[i].stage_ref.entry(refs[i].stage)) is .Ok(e) {
+                    out.push(e)
+                }
+            }
+        }
+        .Tessellation { fragment, .. } => {
+            if fragment is .Some(f) {
+                if (try f.entry(.Fragment)) is .Ok(e) {
+                    out.push(e)
+                }
+            }
+        }
+        .Geometry { .. } | .TessellationGeometry { .. } | .RayTracing { .. } => {}
+    }
+    out
+}
+
+priv fn vk_intern_stage(
+    si: u64,
+    stage_count: u64,
+    mut remap: Map<u64, u64>,
+    mut compact: Vec<u64>,
+) -> u64 fails { ManifestError } {
+    if si >= stage_count {
+        fail val_err("ray stage index $si out of bounds")
+    }
+    if remap.lookup(si) is .Some(ni) {
+        return ni
+    }
+    let ni = compact.len()
+    compact.push(si)
+    remap.insert(si, ni)
+    ni
+}
+
+pub fn VulkanRecipe.ray_passes(r: VulkanRecipe) -> Vec<VulkanRayPassPlan> fails { ManifestError } {
+    match r {
+        .RayTracing { stages, groups, .. } => {
+            let rgen_groups: Vec<(u32, u64)> = []
+            let miss_groups: Vec<(u32, u64)> = []
+            let call_groups: Vec<(u32, u64)> = []
+            let hit_groups: Vec<(u32, VulkanRayGroup)> = []
+            for gi in 0u64..groups.len() {
+                let g = groups[gi]
+                if g.ty == 0u32 {
+                    let si = g.general.to_u64()
+                    if si >= stages.len() {
+                        fail val_err("ray group $gi general stage out of bounds")
+                    }
+                    let model = stages[si].execution_model
+                    if model == VULKAN_EM_RAYGEN {
+                        rgen_groups.push((gi.to_u32(), si))
+                    } else if model == VULKAN_EM_MISS {
+                        miss_groups.push((miss_groups.len().to_u32(), si))
+                    } else if model == VULKAN_EM_CALLABLE {
+                        call_groups.push((call_groups.len().to_u32(), si))
+                    } else {
+                        fail val_err("ray group $gi unexpected general model $model")
+                    }
+                } else if g.ty == 1u32 || g.ty == 2u32 {
+                    hit_groups.push((hit_groups.len().to_u32(), g))
+                } else {
+                    fail val_err("unknown ray group type ${g.ty}")
+                }
+            }
+            if rgen_groups.is_empty() {
+                fail val_err("ray tracing pipeline has no ray generation group")
+            }
+            let plans: Vec<VulkanRayPassPlan> = Vec.with_capacity(rgen_groups.len())
+            for ri in 0u64..rgen_groups.len() {
+                let (rg_idx, rg_stage) = rgen_groups[ri]
+                let remap: Map<u64, u64> = Map.new()
+                let compact: Vec<u64> = [rg_stage]
+                remap.insert(rg_stage, 0u64)
+                let miss_out: Vec<u64> = []
+                let hit_out: Vec<VulkanRayHitGroup> = []
+                let call_out: Vec<u64> = []
+                let record_slots: Vec<VulkanRayRecordSlot> = [VulkanRayRecordSlot { region_kind: 0, slot_in_region: 0 }]
+                for mi in 0u64..miss_groups.len() {
+                    let (slot, si) = miss_groups[mi]
+                    miss_out.push(vk_intern_stage(si, stages.len(), mut remap, mut compact)?)
+                    record_slots.push(VulkanRayRecordSlot { region_kind: 1, slot_in_region: slot })
+                }
+                for hi in 0u64..hit_groups.len() {
+                    let (slot, g) = hit_groups[hi]
+                    let closest: Option<u64> = if g.closest_hit != VULKAN_SHADER_UNUSED {
+                        .Some(vk_intern_stage(g.closest_hit.to_u64(), stages.len(), mut remap, mut compact)?)
+                    } else { .None }
+                    let any: Option<u64> = if g.any_hit != VULKAN_SHADER_UNUSED {
+                        .Some(vk_intern_stage(g.any_hit.to_u64(), stages.len(), mut remap, mut compact)?)
+                    } else { .None }
+                    let intersection: Option<u64> = if g.intersection != VULKAN_SHADER_UNUSED {
+                        .Some(vk_intern_stage(g.intersection.to_u64(), stages.len(), mut remap, mut compact)?)
+                    } else { .None }
+                    hit_out.push(VulkanRayHitGroup { closest, any, intersection })
+                    record_slots.push(VulkanRayRecordSlot { region_kind: 2, slot_in_region: slot })
+                }
+                for ci in 0u64..call_groups.len() {
+                    let (slot, si) = call_groups[ci]
+                    call_out.push(vk_intern_stage(si, stages.len(), mut remap, mut compact)?)
+                    record_slots.push(VulkanRayRecordSlot { region_kind: 3, slot_in_region: slot })
+                }
+                plans.push(VulkanRayPassPlan {
+                    raygen_group: rg_idx,
+                    stage_indices: compact,
+                    groups: VulkanRayGroups { miss: miss_out, hit: hit_out, callable: call_out },
+                    record_slots,
+                })
+            }
+            plans
+        }
+        _ => fail val_err("not a RayTracing VulkanRecipe")
+    }
+}
+
+priv fn vk_hash_stage_ref(mut h: shader_types.KeyHasher, model: u32, s: VulkanStageRef) {
+    h.u32(model)
+    h.u128(s.spirv_hash)
+    h.str(s.entry)
+    h.u32(s.specialization.len().to_u32())
+    for i in 0u64..s.specialization.len() {
+        h.u32(s.specialization[i].spec_id)
+        h.u32(s.specialization[i].bits)
+    }
+}
+
+pub fn vulkan_geom_request_hash(
+    vertex: VulkanStageRef,
+    geometry: VulkanStageRef,
+    fragment: Option<VulkanStageRef>,
+) -> shader_types.Hash128 {
+    let h = shader_types.KeyHasher.new("port-factory/vk-geom/v1")
+    vk_hash_stage_ref(mut h, VULKAN_EM_VERTEX, vertex)
+    vk_hash_stage_ref(mut h, VULKAN_EM_GEOMETRY, geometry)
+    match fragment {
+        .Some(f) => {
+            h.u32(1)
+            vk_hash_stage_ref(mut h, VULKAN_EM_FRAGMENT, f)
+        }
+        .None => h.u32(0)
+    }
+    h.finish()
+}
+
+pub fn vulkan_tess_vs_request_hash(vertex: VulkanStageRef) -> shader_types.Hash128 {
+    let h = shader_types.KeyHasher.new("port-factory/vk-tess-vs/v2")
+    vk_hash_stage_ref(mut h, VULKAN_EM_VERTEX, vertex)
+    h.finish()
+}
+
+pub fn vulkan_tess_pair_request_hash(
+    control: VulkanStageRef,
+    evaluation: VulkanStageRef,
+) -> shader_types.Hash128 {
+    let h = shader_types.KeyHasher.new("port-factory/vk-tess/v1")
+    vk_hash_stage_ref(mut h, VULKAN_EM_TESS_CONTROL, control)
+    vk_hash_stage_ref(mut h, VULKAN_EM_TESS_EVAL, evaluation)
+    h.finish()
+}
+
+pub fn vulkan_tess_eval_cs_request_hash(
+    vertex: Option<VulkanStageRef>,
+    control: VulkanStageRef,
+    evaluation: VulkanStageRef,
+) -> shader_types.Hash128 {
+    let h = shader_types.KeyHasher.new("port-factory/vk-tess-eval-cs/v3")
+    match vertex {
+        .Some(v) => {
+            h.u32(1)
+            vk_hash_stage_ref(mut h, VULKAN_EM_VERTEX, v)
+        }
+        .None => h.u32(0)
+    }
+    vk_hash_stage_ref(mut h, VULKAN_EM_TESS_CONTROL, control)
+    vk_hash_stage_ref(mut h, VULKAN_EM_TESS_EVAL, evaluation)
+    h.finish()
+}
+
+pub fn vulkan_geom_only_request_hash(
+    geometry: VulkanStageRef,
+    fragment: Option<VulkanStageRef>,
+) -> shader_types.Hash128 {
+    let h = shader_types.KeyHasher.new("port-factory/vk-geom-only/v1")
+    vk_hash_stage_ref(mut h, VULKAN_EM_GEOMETRY, geometry)
+    match fragment {
+        .Some(f) => {
+            h.u32(1)
+            vk_hash_stage_ref(mut h, VULKAN_EM_FRAGMENT, f)
+        }
+        .None => h.u32(0)
+    }
+    h.finish()
+}
+
+pub fn vulkan_ray_pass_request_hash(
+    stages: [VulkanRayStageEntry],
+    pass: VulkanRayPassPlan,
+    max_depth: u32,
+) -> shader_types.Hash128 {
+    let h = shader_types.KeyHasher.new("port-factory/vk-ray/v2")
+    h.u32(pass.stage_indices.len().to_u32())
+    for i in 0u64..pass.stage_indices.len() {
+        let entry = stages[pass.stage_indices[i]]
+        vk_hash_stage_ref(mut h, entry.execution_model, entry.stage)
+    }
+    h.u32(pass.groups.miss.len().to_u32())
+    for i in 0u64..pass.groups.miss.len() {
+        h.u32(pass.groups.miss[i].to_u32())
+    }
+    h.u32(pass.groups.hit.len().to_u32())
+    for i in 0u64..pass.groups.hit.len() {
+        let g = pass.groups.hit[i]
+        h.u32(if g.closest is .Some(v) { v.to_u32() } else { VULKAN_SHADER_UNUSED })
+        h.u32(if g.any is .Some(v) { v.to_u32() } else { VULKAN_SHADER_UNUSED })
+        h.u32(if g.intersection is .Some(v) { v.to_u32() } else { VULKAN_SHADER_UNUSED })
+    }
+    h.u32(pass.groups.callable.len().to_u32())
+    for i in 0u64..pass.groups.callable.len() {
+        h.u32(pass.groups.callable[i].to_u32())
+    }
+    h.u32(max_depth)
+    h.finish()
+}
+
+pub fn VulkanRecipe.artifact_keys(r: VulkanRecipe, namespace_str: str) -> Vec<shader_types.Hash128> fails { ManifestError } {
+    let out: Vec<shader_types.Hash128> = []
+    match r {
+        .Compute { .. } | .Graphics { .. } | .Mesh { .. } => {
+            let refs = r.stage_refs()
+            for i in 0u64..refs.len() {
+                let opts = refs[i].stage_ref.options()?
+                out.push(shader_types.vulkan_request_key(namespace_str, refs[i].stage_ref.spirv_hash, refs[i].stage, opts))
+            }
+        }
+        .Geometry { vertex, geometry, fragment, .. } => {
+            out.push(shader_types.vulkan_program_key(namespace_str, .Geometry, vulkan_geom_request_hash(vertex, geometry, fragment)))
+        }
+        .Tessellation { vertex, control, evaluation, fragment, .. } => {
+            out.push(shader_types.vulkan_program_key(namespace_str, .TessVertex, vulkan_tess_vs_request_hash(vertex)))
+            out.push(shader_types.vulkan_program_key(namespace_str, .Tessellation, vulkan_tess_pair_request_hash(control, evaluation)))
+            out.push(shader_types.vulkan_program_key(namespace_str, .TessEvalCompute, vulkan_tess_eval_cs_request_hash(.Some(vertex.clone()), control, evaluation)))
+            if fragment is .Some(f) {
+                let opts = f.options()?
+                out.push(shader_types.vulkan_request_key(namespace_str, f.spirv_hash, .Fragment, opts))
+            }
+        }
+        .TessellationGeometry { vertex, control, evaluation, geometry, fragment, .. } => {
+            out.push(shader_types.vulkan_program_key(namespace_str, .TessVertex, vulkan_tess_vs_request_hash(vertex)))
+            out.push(shader_types.vulkan_program_key(namespace_str, .Tessellation, vulkan_tess_pair_request_hash(control, evaluation)))
+            out.push(shader_types.vulkan_program_key(namespace_str, .TessEvalCompute, vulkan_tess_eval_cs_request_hash(.None, control, evaluation)))
+            out.push(shader_types.vulkan_program_key(namespace_str, .Geometry, vulkan_geom_only_request_hash(geometry, fragment)))
+        }
+        .RayTracing { stages, max_recursion_depth, .. } => {
+            let passes = r.ray_passes()?
+            for i in 0u64..passes.len() {
+                out.push(shader_types.vulkan_program_key(
+                    namespace_str,
+                    .RayTracing,
+                    vulkan_ray_pass_request_hash(stages, passes[i], max_recursion_depth),
+                ))
+            }
+        }
+    }
+    out
+}
+
+// ---- Wire encode/decode for `KIND_VULKAN` (ABI version 1) ----
+
+priv fn bw_vk_stage(mut w: std.bytes.Bytes, s: VulkanStageRef) {
+    bw_u128(mut w, s.spirv_hash)
+    bw_str(mut w, s.entry)
+    bw_bool(mut w, s.optimize)
+    bw_bool(mut w, s.flip_y)
+    bw_bool(mut w, s.point_size)
+    bw_u32(mut w, s.specialization.len().to_u32())
+    for i in 0u64..s.specialization.len() {
+        bw_u32(mut w, s.specialization[i].spec_id)
+        bw_u32(mut w, s.specialization[i].bits)
+    }
+}
+
+priv fn br_vk_stage(mut r: port_bytes.Reader) -> VulkanStageRef fails { ManifestError } {
+    let spirv_hash = br_u128(mut r)?
+    let entry = br_string(mut r)?
+    let optimize = br_bool(mut r)?
+    let flip_y = br_bool(mut r)?
+    let point_size = br_bool(mut r)?
+    let count = br_u32(mut r)?.to_u64()
+    if count > shader_types.VULKAN_MAX_SPEC_CONSTANTS {
+        fail fmt_err("pso manifest: too many Vulkan specialization constants")
+    }
+    if count * 8 > r.remaining() { fail fmt_err("pso manifest: truncated record") }
+    let specialization: Vec<shader_types.VulkanSpecEntry> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        specialization.push(shader_types.VulkanSpecEntry {
+            spec_id: br_u32(mut r)?,
+            bits: br_u32(mut r)?,
+        })
+    }
+    let s = VulkanStageRef { spirv_hash, entry, specialization, optimize, flip_y, point_size }
+    let _ = s.options()?
+    s
+}
+
+priv fn bw_vk_opt_stage(mut w: std.bytes.Bytes, s: Option<VulkanStageRef>) {
+    match s {
+        .Some(v) => {
+            w.push_byte(1u8)
+            bw_vk_stage(mut w, v)
+        }
+        .None => w.push_byte(0u8)
+    }
+}
+
+priv fn br_vk_opt_stage(mut r: port_bytes.Reader) -> Option<VulkanStageRef> fails { ManifestError } {
+    if br_bool(mut r)? { .Some(br_vk_stage(mut r)?) } else { .None }
+}
+
+priv fn bw_vk_attachments_head(mut w: std.bytes.Bytes, a: VulkanAttachmentState) {
+    w.push_byte(a.sample_count)
+    bw_u32_slice(mut w, a.color_formats)
+    bw_u32(mut w, a.blend.len().to_u32())
+    for i in 0u64..a.blend.len() {
+        let b = a.blend[i]
+        bw_bool(mut w, b.enable)
+        bw_u32(mut w, b.src_color)
+        bw_u32(mut w, b.dst_color)
+        bw_u32(mut w, b.color_op)
+        bw_u32(mut w, b.src_alpha)
+        bw_u32(mut w, b.dst_alpha)
+        bw_u32(mut w, b.alpha_op)
+        w.push_byte(b.write_mask)
+    }
+    bw_u32(mut w, a.depth_format)
+    bw_u32(mut w, a.stencil_format)
+}
+
+priv fn bw_vk_vertex_input(mut w: std.bytes.Bytes, v: VulkanVertexInputState) {
+    bw_u32(mut w, v.vertex_bindings.len().to_u32())
+    for i in 0u64..v.vertex_bindings.len() {
+        let vb = v.vertex_bindings[i]
+        bw_u32(mut w, vb.binding)
+        bw_u32(mut w, vb.stride)
+        bw_bool(mut w, vb.per_instance)
+    }
+    bw_u32(mut w, v.vertex_attrs.len().to_u32())
+    for i in 0u64..v.vertex_attrs.len() {
+        let va = v.vertex_attrs[i]
+        bw_u32(mut w, va.location)
+        bw_u32(mut w, va.binding)
+        bw_u32(mut w, va.format)
+        bw_u32(mut w, va.offset)
+    }
+}
+
+priv fn br_vk_attachments_head(mut r: port_bytes.Reader) -> VulkanAttachmentState fails { ManifestError } {
+    let sample_count = br_u8(mut r)?
+    let color_formats = br_u32_vec(mut r, 8)?
+    let blend_len = br_u32(mut r)?.to_u64()
+    if blend_len > 8 { fail fmt_err("pso manifest: too many Vulkan blend attachments") }
+    let blend: Vec<VulkanBlendAttachment> = Vec.with_capacity(blend_len)
+    for _ in 0u64..blend_len {
+        blend.push(VulkanBlendAttachment {
+            enable: br_bool(mut r)?,
+            src_color: br_u32(mut r)?,
+            dst_color: br_u32(mut r)?,
+            color_op: br_u32(mut r)?,
+            src_alpha: br_u32(mut r)?,
+            dst_alpha: br_u32(mut r)?,
+            alpha_op: br_u32(mut r)?,
+            write_mask: br_u8(mut r)?,
+        })
+    }
+    let depth_format = br_u32(mut r)?
+    let stencil_format = br_u32(mut r)?
+    VulkanAttachmentState {
+        sample_count,
+        color_formats,
+        blend,
+        depth_format,
+        stencil_format,
+        alpha_to_coverage: false,
+        rasterizer_discard: false,
+    }
+}
+
+priv fn br_vk_vertex_input(mut r: port_bytes.Reader) -> VulkanVertexInputState fails { ManifestError } {
+    let vb_len = br_u32(mut r)?.to_u64()
+    if vb_len > 32 { fail fmt_err("pso manifest: too many Vulkan vertex bindings") }
+    let vertex_bindings: Vec<VulkanVertexBinding> = Vec.with_capacity(vb_len)
+    for _ in 0u64..vb_len {
+        vertex_bindings.push(VulkanVertexBinding {
+            binding: br_u32(mut r)?,
+            stride: br_u32(mut r)?,
+            per_instance: br_bool(mut r)?,
+        })
+    }
+    let va_len = br_u32(mut r)?.to_u64()
+    if va_len > 32 { fail fmt_err("pso manifest: too many Vulkan vertex attributes") }
+    let vertex_attrs: Vec<VulkanVertexAttr> = Vec.with_capacity(va_len)
+    for _ in 0u64..va_len {
+        vertex_attrs.push(VulkanVertexAttr {
+            location: br_u32(mut r)?,
+            binding: br_u32(mut r)?,
+            format: br_u32(mut r)?,
+            offset: br_u32(mut r)?,
+        })
+    }
+    VulkanVertexInputState { vertex_bindings, vertex_attrs }
+}
+
+priv fn br_vk_raster_pair(mut r: port_bytes.Reader) -> (VulkanAttachmentState, VulkanVertexInputState) fails { ManifestError } {
+    let att = br_vk_attachments_head(mut r)?
+    let vi = br_vk_vertex_input(mut r)?
+    att.alpha_to_coverage = br_bool(mut r)?
+    att.rasterizer_discard = br_bool(mut r)?
+    (att, vi)
+}
+
+priv fn encode_vulkan_recipe(r: VulkanRecipe, mut w: std.bytes.Bytes) {
+    w.push_byte(1u8) // recipe ABI version
+    match r {
+        .Compute { compute } => {
+            w.push_byte(1u8)
+            bw_vk_stage(mut w, compute)
+        }
+        .Graphics { vertex, fragment, topology_class, attachments, vertex_input } => {
+            w.push_byte(2u8)
+            bw_vk_stage(mut w, vertex)
+            bw_vk_opt_stage(mut w, fragment)
+            w.push_byte(topology_class)
+            bw_vk_attachments_head(mut w, attachments)
+            bw_vk_vertex_input(mut w, vertex_input)
+            bw_bool(mut w, attachments.alpha_to_coverage)
+            bw_bool(mut w, attachments.rasterizer_discard)
+        }
+        .Mesh { task, mesh, fragment, attachments } => {
+            w.push_byte(3u8)
+            bw_vk_opt_stage(mut w, task)
+            bw_vk_stage(mut w, mesh)
+            bw_vk_opt_stage(mut w, fragment)
+            bw_vk_attachments_head(mut w, attachments)
+            bw_bool(mut w, attachments.alpha_to_coverage)
+            bw_bool(mut w, attachments.rasterizer_discard)
+        }
+        .Geometry { vertex, geometry, fragment, topology_class, attachments, vertex_input } => {
+            w.push_byte(4u8)
+            bw_vk_stage(mut w, vertex)
+            bw_vk_stage(mut w, geometry)
+            bw_vk_opt_stage(mut w, fragment)
+            w.push_byte(topology_class)
+            bw_vk_attachments_head(mut w, attachments)
+            bw_vk_vertex_input(mut w, vertex_input)
+            bw_bool(mut w, attachments.alpha_to_coverage)
+            bw_bool(mut w, attachments.rasterizer_discard)
+        }
+        .Tessellation { vertex, control, evaluation, fragment, patch_control_points, attachments, vertex_input } => {
+            w.push_byte(5u8)
+            bw_vk_stage(mut w, vertex)
+            bw_vk_stage(mut w, control)
+            bw_vk_stage(mut w, evaluation)
+            bw_vk_opt_stage(mut w, fragment)
+            bw_u32(mut w, patch_control_points)
+            bw_vk_attachments_head(mut w, attachments)
+            bw_vk_vertex_input(mut w, vertex_input)
+            bw_bool(mut w, attachments.alpha_to_coverage)
+            bw_bool(mut w, attachments.rasterizer_discard)
+        }
+        .RayTracing { stages, groups, max_recursion_depth } => {
+            w.push_byte(6u8)
+            bw_u32(mut w, stages.len().to_u32())
+            for i in 0u64..stages.len() {
+                bw_u32(mut w, stages[i].execution_model)
+                bw_vk_stage(mut w, stages[i].stage)
+            }
+            bw_u32(mut w, groups.len().to_u32())
+            for i in 0u64..groups.len() {
+                let g = groups[i]
+                bw_u32(mut w, g.ty)
+                bw_u32(mut w, g.general)
+                bw_u32(mut w, g.closest_hit)
+                bw_u32(mut w, g.any_hit)
+                bw_u32(mut w, g.intersection)
+            }
+            bw_u32(mut w, max_recursion_depth)
+        }
+        .TessellationGeometry { vertex, control, evaluation, geometry, fragment, patch_control_points, attachments, vertex_input } => {
+            w.push_byte(7u8)
+            bw_vk_stage(mut w, vertex)
+            bw_vk_stage(mut w, control)
+            bw_vk_stage(mut w, evaluation)
+            bw_vk_stage(mut w, geometry)
+            bw_vk_opt_stage(mut w, fragment)
+            bw_u32(mut w, patch_control_points)
+            bw_vk_attachments_head(mut w, attachments)
+            bw_vk_vertex_input(mut w, vertex_input)
+            bw_bool(mut w, attachments.alpha_to_coverage)
+            bw_bool(mut w, attachments.rasterizer_discard)
+        }
+    }
+}
+
+priv fn decode_vulkan_recipe(mut r: port_bytes.Reader) -> VulkanRecipe fails { ManifestError } {
+    let ver = br_u8(mut r)?
+    if ver != 1u8 { fail ver_err("pso manifest: unsupported Vulkan recipe version $ver") }
+    match br_u8(mut r)? {
+        1 => .Compute { compute: br_vk_stage(mut r)? }
+        2 => {
+            let vertex = br_vk_stage(mut r)?
+            let fragment = br_vk_opt_stage(mut r)?
+            let topology_class = br_u8(mut r)?
+            let (attachments, vertex_input) = br_vk_raster_pair(mut r)?
+            .Graphics { vertex, fragment, topology_class, attachments, vertex_input }
+        }
+        3 => {
+            let task = br_vk_opt_stage(mut r)?
+            let mesh = br_vk_stage(mut r)?
+            let fragment = br_vk_opt_stage(mut r)?
+            let attachments = br_vk_attachments_head(mut r)?
+            attachments.alpha_to_coverage = br_bool(mut r)?
+            attachments.rasterizer_discard = br_bool(mut r)?
+            .Mesh { task, mesh, fragment, attachments }
+        }
+        4 => {
+            let vertex = br_vk_stage(mut r)?
+            let geometry = br_vk_stage(mut r)?
+            let fragment = br_vk_opt_stage(mut r)?
+            let topology_class = br_u8(mut r)?
+            let (attachments, vertex_input) = br_vk_raster_pair(mut r)?
+            .Geometry { vertex, geometry, fragment, topology_class, attachments, vertex_input }
+        }
+        5 => {
+            let vertex = br_vk_stage(mut r)?
+            let control = br_vk_stage(mut r)?
+            let evaluation = br_vk_stage(mut r)?
+            let fragment = br_vk_opt_stage(mut r)?
+            let patch_control_points = br_u32(mut r)?
+            let (attachments, vertex_input) = br_vk_raster_pair(mut r)?
+            .Tessellation { vertex, control, evaluation, fragment, patch_control_points, attachments, vertex_input }
+        }
+        6 => {
+            let st_len = br_u32(mut r)?.to_u64()
+            if st_len > 64 { fail fmt_err("pso manifest: too many Vulkan ray tracing stages") }
+            let stages: Vec<VulkanRayStageEntry> = Vec.with_capacity(st_len)
+            for _ in 0u64..st_len {
+                let execution_model = br_u32(mut r)?
+                let stage = br_vk_stage(mut r)?
+                stages.push(VulkanRayStageEntry { execution_model, stage })
+            }
+            let gr_len = br_u32(mut r)?.to_u64()
+            if gr_len > 256 { fail fmt_err("pso manifest: too many Vulkan ray tracing groups") }
+            if gr_len * 20 > r.remaining() { fail fmt_err("pso manifest: truncated record") }
+            let groups: Vec<VulkanRayGroup> = Vec.with_capacity(gr_len)
+            for _ in 0u64..gr_len {
+                groups.push(VulkanRayGroup {
+                    ty: br_u32(mut r)?,
+                    general: br_u32(mut r)?,
+                    closest_hit: br_u32(mut r)?,
+                    any_hit: br_u32(mut r)?,
+                    intersection: br_u32(mut r)?,
+                })
+            }
+            let max_recursion_depth = br_u32(mut r)?
+            .RayTracing { stages, groups, max_recursion_depth }
+        }
+        7 => {
+            let vertex = br_vk_stage(mut r)?
+            let control = br_vk_stage(mut r)?
+            let evaluation = br_vk_stage(mut r)?
+            let geometry = br_vk_stage(mut r)?
+            let fragment = br_vk_opt_stage(mut r)?
+            let patch_control_points = br_u32(mut r)?
+            let (attachments, vertex_input) = br_vk_raster_pair(mut r)?
+            .TessellationGeometry {
+                vertex, control, evaluation, geometry, fragment,
+                patch_control_points, attachments, vertex_input,
+            }
+        }
+        tag => fail fmt_err("pso manifest: unknown Vulkan recipe kind $tag")
+    }
+}

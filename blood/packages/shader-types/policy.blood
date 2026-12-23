@@ -1,0 +1,319 @@
+namespace shader_types
+
+/// Native DXIL lowering profile (mirrors `dxil_metal::native_dxil::Profile`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Profile {
+    Strict
+    Compat
+    DebugFaults
+}
+
+pub fn Profile.default() -> Profile {
+    .Strict
+}
+
+/// Parse a `PORT_SHADER_PROFILE` string (`""` / `"strict"`, `"compat"` / `"auto"`,
+/// `"debug-faults"` / `"debug_faults"`, ASCII case-insensitive).
+pub fn Profile.parse(raw: str) -> Profile fails { ShaderError } {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower.is_empty() || lower == "strict" {
+        return .Strict
+    }
+    if lower == "compat" || lower == "auto" {
+        return .Compat
+    }
+    if lower == "debug-faults" || lower == "debug_faults" {
+        return .DebugFaults
+    }
+    fail invalid_input("unknown PORT_SHADER_PROFILE \"$raw\", expected strict, compat, auto, or debug-faults")
+}
+
+/// Parse an optional `PORT_SHADER_PROFILE` env value (`.None` -> `Profile.Strict`).
+pub fn Profile.from_env_value(raw: Option<str>) -> Profile fails { ShaderError } {
+    let .Some(v) = raw else { return Profile.default() }
+    Profile.parse(v)?
+}
+
+/// Parse `PORT_SHADER_PROFILE` from a caller-supplied environment map.
+pub fn Profile.from_env_map(env: Map<str, str>) -> Profile fails { ShaderError } {
+    Profile.from_env_value(env.lookup(ENV_SHADER_PROFILE))?
+}
+
+pub fn Profile.as_str(p: Profile) -> str {
+    match p {
+        .Strict => "strict"
+        .Compat => "compat"
+        .DebugFaults => "debug-faults"
+    }
+}
+
+/// True for `Profile.Compat` and `Profile.DebugFaults`.
+pub fn Profile.is_compat(p: Profile) -> bool {
+    p is .Compat | .DebugFaults
+}
+
+/// Persisted shader producer tag in `.aw2s` entries and worker replies. Never reuse a tag.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ShaderProducer {
+    Unrecorded
+    Msc
+    NativeDxil
+    NativeDxbc
+    Naga
+    Msl
+    Metallib
+    NativeSm13
+}
+
+pub fn ShaderProducer.from_tag(tag: u8) -> ShaderProducer fails { ShaderError } {
+    match tag {
+        0 => .Unrecorded
+        1 => .Msc
+        2 => .NativeDxil
+        3 => .NativeDxbc
+        4 => .Naga
+        5 => .Msl
+        6 => .Metallib
+        7 => .NativeSm13
+        _ => fail io_err("unknown shader producer $tag")
+    }
+}
+
+pub fn ShaderProducer.to_tag(p: ShaderProducer) -> u8 {
+    match p {
+        .Unrecorded => 0
+        .Msc => 1
+        .NativeDxil => 2
+        .NativeDxbc => 3
+        .Naga => 4
+        .Msl => 5
+        .Metallib => 6
+        .NativeSm13 => 7
+    }
+}
+
+pub fn ShaderProducer.as_str(p: ShaderProducer) -> str {
+    match p {
+        .Unrecorded => "unrecorded"
+        .Msc => "msc"
+        .NativeDxil => "native-dxil"
+        .NativeDxbc => "native-dxbc"
+        .Naga => "naga"
+        .Msl => "msl"
+        .Metallib => "metallib"
+        .NativeSm13 => "native-sm1-3"
+    }
+}
+
+pub fn ShaderProducer.is_native(p: ShaderProducer) -> bool {
+    p is .NativeDxil | .NativeDxbc | .NativeSm13
+}
+
+/// Direct3D shader translation policy (mirrors `dxil_metal::CompilerPolicy`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum CompilerPolicy {
+    Msc
+    Native
+    PreferNative
+}
+
+pub fn CompilerPolicy.default() -> CompilerPolicy {
+    .Native
+}
+
+pub fn CompilerPolicy.as_str(p: CompilerPolicy) -> str {
+    match p {
+        .Msc => "msc"
+        .Native => "native"
+        .PreferNative => "prefer-native"
+    }
+}
+
+pub fn CompilerPolicy.parse(raw: str) -> CompilerPolicy fails { ShaderError } {
+    let t = raw.trim()
+    if t == "msc" { return .Msc }
+    if t == "native" { return .Native }
+    if t == "prefer-native" { return .PreferNative }
+    fail invalid_input("unknown PORT_SHADER_COMPILER \"$raw\", expected msc, native or prefer-native")
+}
+
+pub fn CompilerPolicy.from_env_value(raw: Option<str>) -> CompilerPolicy fails { ShaderError } {
+    let .Some(v) = raw else { return CompilerPolicy.default() }
+    CompilerPolicy.parse(v)?
+}
+
+pub fn CompilerPolicy.from_env_map(env: Map<str, str>) -> CompilerPolicy fails { ShaderError } {
+    CompilerPolicy.from_env_value(env.lookup(ENV_SHADER_COMPILER))?
+}
+
+/// Recognize complete, versioned Port Factory namespaces (`pf2-native-<32 hex>` or
+/// `pf2-mixed-<32 hex>`, strictly lowercase hex).
+pub fn CompilerPolicy.from_namespace(ns: str) -> Option<CompilerPolicy> {
+    let policy: CompilerPolicy = .Native
+    let digest: str = ""
+    if ns.starts_with("pf2-native-") {
+        policy = .Native
+        digest = ns[11..]
+    } else if ns.starts_with("pf2-mixed-") {
+        policy = .PreferNative
+        digest = ns[10..]
+    } else {
+        return .None
+    }
+    let raw: [u8] = digest
+    if raw.len() != 32 { return .None }
+    for i in 0u64..32u64 {
+        if !std.enc.is_lower_hex_byte(raw[i]) { return .None }
+    }
+    .Some(policy)
+}
+
+/// True when `policy` accepts `producer` for original Direct3D stage requests.
+pub fn CompilerPolicy.accepts(policy: CompilerPolicy, producer: ShaderProducer) -> bool {
+    match policy {
+        .Msc => producer is .Msc | .Unrecorded
+        .Native => producer.is_native()
+        .PreferNative => producer.is_native() || producer == .Msc
+    }
+}
+
+/// Where shader conversions execute (mirrors `dxil_metal::BackendKind`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum BackendKind {
+    InProcess
+    Helper
+    CacheOnly
+}
+
+pub fn BackendKind.as_str(b: BackendKind) -> str {
+    match b {
+        .InProcess => "inprocess"
+        .Helper => "helper"
+        .CacheOnly => "cache-only"
+    }
+}
+
+pub fn BackendKind.parse(raw: str) -> Option<BackendKind> {
+    if raw == "inprocess" || raw == "in-process" || raw == "local" {
+        return .Some(.InProcess)
+    }
+    if raw == "helper" || raw == "remote" {
+        return .Some(.Helper)
+    }
+    if raw == "cache-only" || raw == "cacheonly" || raw == "cache" || raw == "precompiled" {
+        return .Some(.CacheOnly)
+    }
+    .None
+}
+
+pub fn BackendKind.from_env_values(primary: Option<str>, legacy: Option<str>) -> Option<BackendKind> {
+    if primary is .Some(v) { return BackendKind.parse(v) }
+    if legacy is .Some(v) { return BackendKind.parse(v) }
+    .None
+}
+
+pub fn BackendKind.from_env_map(env: Map<str, str>) -> Option<BackendKind> {
+    BackendKind.from_env_values(env.lookup(ENV_SHADER_BACKEND), env.lookup(ENV_SHADER_BACKEND_LEGACY))
+}
+
+/// Per-request route inside a mixed namespace (mirrors `dxil_metal::selection::Route`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum CompilerRoute {
+    Default
+    Native
+    Reference
+}
+
+pub fn CompilerRoute.from_tag(v: u8) -> CompilerRoute fails { ShaderError } {
+    match v {
+        0 => .Default
+        1 => .Native
+        2 => .Reference
+        _ => fail .Helper { message: "invalid compiler route $v" }
+    }
+}
+
+pub fn CompilerRoute.to_tag(r: CompilerRoute) -> u8 {
+    match r {
+        .Default => 0
+        .Native => 1
+        .Reference => 2
+    }
+}
+
+/// Header line for `port-shader-selection-v1` files.
+pub const SHADER_SELECTION_HEADER: str = "port-shader-selection-v1"
+
+/// Immutable build-time approvals for whole portable pipeline recipes
+/// (mirrors `dxil_metal::selection::Selection`).
+@derive(Eq, Show)
+pub struct ShaderSelection {
+    pub compiler: str
+    /// Sorted, deduplicated recipe keys approved for native compilation.
+    pub recipes: Vec<Hash128>
+}
+
+pub fn ShaderSelection.parse(input: str) -> ShaderSelection fails { ShaderError } {
+    let lines = input.lines()
+    // Match Rust `str::lines()` which omits a single trailing empty element after `\n`.
+    let count = lines.len()
+    if count > 0 && lines[count - 1].is_empty() && input.ends_with("\n") {
+        count -= 1
+    }
+    if count < 1 || lines[0] != SHADER_SELECTION_HEADER {
+        fail invalid_input("invalid shader selection version")
+    }
+    if count < 2 || !lines[1].starts_with("compiler ") {
+        fail invalid_input("missing exact mixed compiler identity in shader selection")
+    }
+    let compiler: str = lines[1][9..].clone()
+    let is_mixed = match CompilerPolicy.from_namespace(compiler) {
+        .Some(p) => p == .PreferNative
+        .None => false
+    }
+    if !is_mixed {
+        fail invalid_input("missing exact mixed compiler identity in shader selection")
+    }
+    let seen: Set<Hash128> = Set.new()
+    let recipes: Vec<Hash128> = []
+    for i in 2u64..count {
+        let line = lines[i]
+        if !line.starts_with("native ") {
+            fail invalid_input("invalid or duplicate shader selection on line ${i + 1}")
+        }
+        let raw: str = line[7..]
+        let id = try { Hash128.from_hex_lower(raw)? } catch {
+            _ => fail invalid_input("invalid or duplicate shader selection on line ${i + 1}")
+        }
+        if !seen.insert(id) {
+            fail invalid_input("invalid or duplicate shader selection on line ${i + 1}")
+        }
+        recipes.push(id)
+    }
+    recipes.sort_unstable()
+    ShaderSelection { compiler, recipes }
+}
+
+pub fn ShaderSelection.encode(sel: ShaderSelection) -> str {
+    let out = "$SHADER_SELECTION_HEADER\ncompiler ${sel.compiler}\n"
+    let sorted = sel.recipes.clone()
+    sorted.sort_unstable()
+    sorted.dedup()
+    for i in 0u64..sorted.len() {
+        out.push("native ${sorted[i].to_hex()}\n")
+    }
+    out
+}
+
+pub fn ShaderSelection.fingerprint(sel: ShaderSelection) -> str {
+    let key = KeyHasher.new("port-factory/selected-compiler/v1")
+    key.str(sel.encode())
+    "pf2-mixed-${key.finish().to_hex()}"
+}
+
+pub fn ShaderSelection.contains(sel: ShaderSelection, recipe: Hash128) -> bool {
+    for i in 0u64..sel.recipes.len() {
+        if sel.recipes[i] == recipe { return true }
+    }
+    false
+}

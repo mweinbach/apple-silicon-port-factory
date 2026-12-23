@@ -1,0 +1,297 @@
+namespace shader_types
+
+/// High-lane XXH64 seed matching `crates/dxil-metal/src/hash.rs`.
+priv const HASH128_SEED_HI: u64 = 0x4157_3253_4841_4452u64
+
+/// Low-lane XXH64 seed matching `crates/dxil-metal/src/hash.rs`.
+priv const HASH128_SEED_LO: u64 = 0x6177_3273_6861_6472u64
+
+/// 128-bit unsigned digest equivalent to Rust's `u128` (`(hi << 64) | lo`).
+/// Ordering compares `hi` first and then `lo`, matching unsigned 128-bit integer order.
+/// Little-endian serialization emits `lo` first (bytes `0..8`) and `hi` second (bytes `8..16`).
+@derive(Copy, Eq, Ord, Hash, Default)
+pub struct Hash128 {
+    pub hi: u64 = 0
+    pub lo: u64 = 0
+}
+
+pub fn Hash128.zero() -> Hash128 {
+    Hash128 { hi: 0, lo: 0 }
+}
+
+pub fn Hash128.from_u64(lo: u64) -> Hash128 {
+    Hash128 { hi: 0, lo }
+}
+
+pub fn Hash128.from_parts(hi: u64, lo: u64) -> Hash128 {
+    Hash128 { hi, lo }
+}
+
+pub fn Hash128.is_zero(h: Hash128) -> bool {
+    h.hi == 0 && h.lo == 0
+}
+
+pub fn Hash128.from_le_bytes(b: [u8; 16]) -> Hash128 {
+    Hash128 {
+        hi: std.bytes.load_u64_le(b, 8),
+        lo: std.bytes.load_u64_le(b, 0),
+    }
+}
+
+pub fn Hash128.from_le_slice(b: [u8]) -> Hash128 fails { port_bytes.BytesError } {
+    if b.len() < 16 { fail .UnexpectedEof }
+    if b.len() > 16 { fail .OutOfBounds }
+    Hash128 {
+        hi: port_bytes.read_u64_le(b, 8)?,
+        lo: port_bytes.read_u64_le(b, 0)?,
+    }
+}
+
+pub fn Hash128.to_le_bytes(h: Hash128) -> [u8; 16] {
+    [
+        (h.lo & 0xFFu64).to_u8(),
+        ((h.lo >> 8) & 0xFFu64).to_u8(),
+        ((h.lo >> 16) & 0xFFu64).to_u8(),
+        ((h.lo >> 24) & 0xFFu64).to_u8(),
+        ((h.lo >> 32) & 0xFFu64).to_u8(),
+        ((h.lo >> 40) & 0xFFu64).to_u8(),
+        ((h.lo >> 48) & 0xFFu64).to_u8(),
+        ((h.lo >> 56) & 0xFFu64).to_u8(),
+        (h.hi & 0xFFu64).to_u8(),
+        ((h.hi >> 8) & 0xFFu64).to_u8(),
+        ((h.hi >> 16) & 0xFFu64).to_u8(),
+        ((h.hi >> 24) & 0xFFu64).to_u8(),
+        ((h.hi >> 32) & 0xFFu64).to_u8(),
+        ((h.hi >> 40) & 0xFFu64).to_u8(),
+        ((h.hi >> 48) & 0xFFu64).to_u8(),
+        ((h.hi >> 56) & 0xFFu64).to_u8(),
+    ]
+}
+
+pub fn Hash128.append_le(h: Hash128, mut out: std.bytes.Bytes) {
+    port_bytes.append_u64_le(mut out, h.lo)
+    port_bytes.append_u64_le(mut out, h.hi)
+}
+
+pub fn read_hash128_le(mut r: port_bytes.Reader) -> Hash128 fails { port_bytes.BytesError } {
+    if r.remaining() < 16 { fail .UnexpectedEof }
+    let lo = r.u64_le()?
+    let hi = r.u64_le()?
+    Hash128 { hi, lo }
+}
+
+/// Format as canonical 32-character lowercase hexadecimal (`format!("{h:032x}")`).
+pub fn Hash128.to_hex(h: Hash128) -> str {
+    let s: str = ""
+    std.text.push_hex_u64(mut s, h.hi, 16)
+    std.text.push_hex_u64(mut s, h.lo, 16)
+    s
+}
+
+/// Return the 2-character lowercase hex shard prefix (first byte of big-endian hex).
+pub fn Hash128.shard_prefix(h: Hash128) -> str {
+    let s: str = ""
+    std.text.push_hex_u64(mut s, h.hi >> 56, 2)
+    s
+}
+
+impl std.Show for Hash128 {
+    fn show(x: Hash128, mut s: str) {
+        s.push(x.to_hex())
+    }
+}
+
+/// Parse a 1..=32 ASCII hex string (case-insensitive) into a `Hash128`.
+/// Matches Rust `u128::from_str_radix(s, 16)`.
+pub fn Hash128.from_hex(text: str) -> Hash128 fails { ShaderError } {
+    let raw: [u8] = text
+    if raw.is_empty() || raw.len() > 32 {
+        fail invalid_input("invalid 128-bit hex digest length")
+    }
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0u64..raw.len() {
+        let .Some(nib) = std.enc.hex_nibble(raw[i]) else {
+            fail invalid_input("invalid hex digit in 128-bit digest")
+        }
+        hi = (hi << 4) | (lo >> 60)
+        lo = (lo << 4) | nib.to_u64()
+    }
+    Hash128 { hi, lo }
+}
+
+/// Parse a strict canonical 32-character lowercase hexadecimal `Hash128`.
+pub fn Hash128.from_hex_lower(text: str) -> Hash128 fails { ShaderError } {
+    let raw: [u8] = text
+    if raw.len() != 32 {
+        fail invalid_input("expected 32 lowercase hex characters")
+    }
+    for i in 0u64..32u64 {
+        if !std.enc.is_lower_hex_byte(raw[i]) {
+            fail invalid_input("expected lowercase hex characters")
+        }
+    }
+    Hash128.from_hex(text)?
+}
+
+/// XXH64 of `data` with `seed` (delegates to `std.hash.xxh64`, verified bit-exact).
+pub fn xxh64(data: [u8], seed: u64) -> u64 {
+    std.hash.xxh64(data, seed)
+}
+
+/// 128-bit content hash (two seeded XXH64 lanes), bit-exact with `dxil_metal::hash::hash128`.
+pub fn hash128(data: [u8]) -> Hash128 {
+    Hash128 {
+        hi: std.hash.xxh64(data, HASH128_SEED_HI),
+        lo: std.hash.xxh64(data, HASH128_SEED_LO),
+    }
+}
+
+/// Incremental key builder feeding length-prefixed byte fields and little-endian scalars,
+/// bit-exact with `dxil_metal::hash::KeyHasher`.
+pub struct KeyHasher {
+    priv buf: std.bytes.Bytes
+}
+
+pub fn KeyHasher.empty() -> KeyHasher {
+    KeyHasher { buf: std.bytes.Bytes.with_capacity(128) }
+}
+
+pub fn KeyHasher.new(domain: str) -> KeyHasher {
+    let k = KeyHasher.empty()
+    k.str(domain)
+    k
+}
+
+pub fn KeyHasher.bytes(mut k: KeyHasher, b: [u8]) {
+    port_bytes.append_u64_le(mut k.buf, b.len())
+    k.buf.push_bytes(b)
+}
+
+pub fn KeyHasher.str(mut k: KeyHasher, s: str) {
+    let raw: [u8] = s
+    k.bytes(raw)
+}
+
+pub fn KeyHasher.u32(mut k: KeyHasher, v: u32) {
+    port_bytes.append_u32_le(mut k.buf, v)
+}
+
+pub fn KeyHasher.u64(mut k: KeyHasher, v: u64) {
+    port_bytes.append_u64_le(mut k.buf, v)
+}
+
+pub fn KeyHasher.u128(mut k: KeyHasher, v: Hash128) {
+    v.append_le(mut k.buf)
+}
+
+pub fn KeyHasher.hash128(mut k: KeyHasher, v: Hash128) {
+    v.append_le(mut k.buf)
+}
+
+pub fn KeyHasher.finish(k: KeyHasher) -> Hash128 {
+    hash128(k.buf.view_of())
+}
+
+// ---- DXBC container checksum (modified MD5, `ComputeHashRetail` in DXC) ----
+
+priv const MD5_K: [u32; 64] = [
+    0xD76AA478u32, 0xE8C7B756u32, 0x242070DBu32, 0xC1BDCEEEu32, 0xF57C0FAFu32, 0x4787C62Au32, 0xA8304613u32, 0xFD469501u32,
+    0x698098D8u32, 0x8B44F7AFu32, 0xFFFF5BB1u32, 0x895CD7BEu32, 0x6B901122u32, 0xFD987193u32, 0xA679438Eu32, 0x49B40821u32,
+    0xF61E2562u32, 0xC040B340u32, 0x265E5A51u32, 0xE9B6C7AAu32, 0xD62F105Du32, 0x02441453u32, 0xD8A1E681u32, 0xE7D3FBC8u32,
+    0x21E1CDE6u32, 0xC33707D6u32, 0xF4D50D87u32, 0x455A14EDu32, 0xA9E3E905u32, 0xFCEFA3F8u32, 0x676F02D9u32, 0x8D2A4C8Au32,
+    0xFFFA3942u32, 0x8771F681u32, 0x6D9D6122u32, 0xFDE5380Cu32, 0xA4BEEA44u32, 0x4BDECFA9u32, 0xF6BB4B60u32, 0xBEBFBC70u32,
+    0x289B7EC6u32, 0xEAA127FAu32, 0xD4EF3085u32, 0x04881D05u32, 0xD9D4D039u32, 0xE6DB99E5u32, 0x1FA27CF8u32, 0xC4AC5665u32,
+    0xF4292244u32, 0x432AFF97u32, 0xAB9423A7u32, 0xFC93A039u32, 0x655B59C3u32, 0x8F0CCC92u32, 0xFFEFF47Du32, 0x85845DD1u32,
+    0x6FA87E4Fu32, 0xFE2CE6E0u32, 0xA3014314u32, 0x4E0811A1u32, 0xF7537E82u32, 0xBD3AF235u32, 0x2AD7D2BBu32, 0xEB86D391u32,
+]
+
+priv const MD5_S: [u32; 16] = [
+    7u32, 12u32, 17u32, 22u32,
+    5u32, 9u32, 14u32, 20u32,
+    4u32, 11u32, 16u32, 23u32,
+    6u32, 10u32, 15u32, 21u32,
+]
+
+@overflow(wrap)
+priv fn md5_transform(mut state: [u32; 4], block: [u8]) {
+    let x: [u32; 16] = [0u32; 16]
+    for i in 0u64..16u64 {
+        x[i] = std.bytes.load_u32_le(block, i * 4)
+    }
+    let a = state[0]
+    let b = state[1]
+    let c = state[2]
+    let d = state[3]
+    for i in 0u64..64u64 {
+        let round = i / 16
+        let f: u32 = 0
+        let g: u64 = 0
+        if round == 0 {
+            f = (b & c) | ((b ^ 0xFFFF_FFFFu32) & d)
+            g = i
+        } else if round == 1 {
+            f = (d & b) | ((d ^ 0xFFFF_FFFFu32) & c)
+            g = (5 * i + 1) % 16
+        } else if round == 2 {
+            f = b ^ c ^ d
+            g = (3 * i + 5) % 16
+        } else {
+            f = c ^ (b | (d ^ 0xFFFF_FFFFu32))
+            g = (7 * i) % 16
+        }
+        let s = MD5_S[round * 4 + (i % 4)]
+        let t = d
+        d = c
+        c = b
+        b = b + std.u32.rotate_left(a + f + MD5_K[i] + x[g], s)
+        a = t
+    }
+    state[0] = state[0] + a
+    state[1] = state[1] + b
+    state[2] = state[2] + c
+    state[3] = state[3] + d
+}
+
+/// DXBC container checksum over `data` (the bytes after the 20-byte magic + digest).
+/// Bit-exact with `dxil_metal::hash::dxbc_checksum` (`ComputeHashRetail`).
+@overflow(wrap)
+pub fn dxbc_checksum(data: [u8]) -> [u8; 16] {
+    let n = data.len()
+    let state: [u32; 4] = [0x6745_2301u32, 0xEFCD_AB89u32, 0x98BA_DCFEu32, 0x1032_5476u32]
+    let full = n / 64
+    for blk in 0u64..full {
+        let off = blk * 64
+        md5_transform(mut state, data[off..off + 64])
+    }
+    let rem_off = full * 64
+    let rem_len = n - rem_off
+    let n32 = n.to_u32()
+    let bits = n32 << 3
+    let tail = 1u32 | (n32 << 1)
+    let last: [u8; 64] = [0u8; 64]
+    if rem_len < 56 {
+        std.bytes.store_u32_le_slice(mut last, 0, bits)
+        for i in 0u64..rem_len {
+            last[4 + i] = data[rem_off + i]
+        }
+        last[4 + rem_len] = 0x80u8
+        std.bytes.store_u32_le_slice(mut last, 60, tail)
+        md5_transform(mut state, last)
+    } else {
+        let row: [u8; 64] = [0u8; 64]
+        for i in 0u64..rem_len {
+            row[i] = data[rem_off + i]
+        }
+        row[rem_len] = 0x80u8
+        md5_transform(mut state, row)
+        std.bytes.store_u32_le_slice(mut last, 0, bits)
+        std.bytes.store_u32_le_slice(mut last, 60, tail)
+        md5_transform(mut state, last)
+    }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..4u64 {
+        std.bytes.store_u32_le_slice(mut out, i * 4, state[i])
+    }
+    out
+}

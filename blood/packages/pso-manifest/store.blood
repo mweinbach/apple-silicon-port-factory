@@ -1,0 +1,373 @@
+namespace pso_manifest
+
+/// Integrity and composition report for a portable PSO manifest
+/// (mirrors `dxil_metal::pso_manifest::PsoManifestSummary`).
+@derive(Eq, Show)
+pub struct PsoManifestSummary {
+    pub dir: str
+    pub total_records: u64
+    pub unique_recipes: u64
+    pub compute: u64
+    pub graphics: u64
+    pub graphics_icb: u64
+    pub mesh: u64
+    pub mesh_icb: u64
+    pub geometry: u64
+    pub tessellation: u64
+    pub raytracing: u64
+    pub sm13: u64
+    pub opengl: u64
+    pub vulkan: u64
+    pub unique_blobs: u64
+    pub present_blobs: u64
+    pub missing_blobs: u64
+    pub corrupt_blobs: u64
+    pub total_blob_bytes: u64
+    pub records_file_bytes: u64
+    pub clean_tail: bool
+    pub content_digest: shader_types.Hash128
+}
+
+pub fn PsoManifestSummary.empty(dir: str) -> PsoManifestSummary {
+    PsoManifestSummary {
+        dir: dir.clone(),
+        total_records: 0,
+        unique_recipes: 0,
+        compute: 0,
+        graphics: 0,
+        graphics_icb: 0,
+        mesh: 0,
+        mesh_icb: 0,
+        geometry: 0,
+        tessellation: 0,
+        raytracing: 0,
+        sm13: 0,
+        opengl: 0,
+        vulkan: 0,
+        unique_blobs: 0,
+        present_blobs: 0,
+        missing_blobs: 0,
+        corrupt_blobs: 0,
+        total_blob_bytes: 0,
+        records_file_bytes: 0,
+        clean_tail: true,
+        content_digest: shader_types.Hash128.zero(),
+    }
+}
+
+/// Result of exporting/deduplicating portable PSO manifests.
+@derive(Copy, Eq, Show)
+pub struct ExportPsoManifestReport {
+    pub recipes_written: u64
+    pub recipes_skipped_missing_blobs: u64
+    pub blobs_copied: u64
+    pub bytes_copied: u64
+    pub content_digest: shader_types.Hash128
+}
+
+pub fn ExportPsoManifestReport.empty() -> ExportPsoManifestReport {
+    ExportPsoManifestReport {
+        recipes_written: 0,
+        recipes_skipped_missing_blobs: 0,
+        blobs_copied: 0,
+        bytes_copied: 0,
+        content_digest: shader_types.Hash128.zero(),
+    }
+}
+
+/// Outcome of probing a single blob hash during manifest inspection.
+@derive(Copy, Eq, Show)
+pub enum BlobStatus {
+    Present { len: u64 }
+    Missing
+    Corrupt
+}
+
+/// Pure, byte-backed portable PSO manifest (`records.p2m`).
+/// Disk reads (`std.sys.Fs.read_regular_bounded_nofollow`) stay in callers so this package
+/// keeps `caps: []` and zero FFI.
+@derive(Eq, Show)
+pub struct PortablePsoManifest {
+    pub dir: str
+    pub entries: Vec<PsoManifestEntry>
+    pub clean_tail: bool
+    pub records_file_bytes: u64
+}
+
+pub fn PortablePsoManifest.from_bytes(dir: str, bytes: [u8]) -> PortablePsoManifest {
+    let parsed = parse_records(bytes)
+    PortablePsoManifest {
+        dir: dir.clone(),
+        entries: parsed.entries,
+        clean_tail: parsed.clean_tail,
+        records_file_bytes: bytes.len(),
+    }
+}
+
+pub fn PortablePsoManifest.content_digest(m: PortablePsoManifest) -> shader_types.Hash128 {
+    compute_entries_digest(m.entries)
+}
+
+pub fn PortablePsoManifest.contains(m: PortablePsoManifest, key: shader_types.Hash128) -> bool {
+    for i in 0u64..m.entries.len() {
+        if m.entries[i].key == key { return true }
+    }
+    false
+}
+
+pub fn PortablePsoManifest.lookup(m: PortablePsoManifest, key: shader_types.Hash128) -> Option<PsoManifestEntry> {
+    for i in 0u64..m.entries.len() {
+        if m.entries[i].key == key { return .Some(m.entries[i].clone()) }
+    }
+    .None
+}
+
+/// Inspect recipe breakdown and blob integrity using a caller-supplied blob probe.
+pub fn PortablePsoManifest.inspect(
+    m: PortablePsoManifest,
+    probe: (shader_types.Hash128) -> BlobStatus from { probe },
+) -> PsoManifestSummary {
+    let s = PsoManifestSummary.empty(m.dir)
+    s.total_records = m.entries.len()
+    s.records_file_bytes = m.records_file_bytes
+    s.clean_tail = m.clean_tail
+    let seen_keys: Set<shader_types.Hash128> = Set.new()
+    let unique_blobs: Set<shader_types.Hash128> = Set.new()
+    let blob_list: Vec<shader_types.Hash128> = []
+    for i in 0u64..m.entries.len() {
+        let e = m.entries[i]
+        if !seen_keys.insert(e.key) { continue }
+        s.unique_recipes += 1
+        match e.recipe {
+            .Compute { .. } => s.compute += 1
+            .Graphics { with_icb, .. } => if with_icb { s.graphics_icb += 1 } else { s.graphics += 1 }
+            .Mesh { with_icb, .. } => if with_icb { s.mesh_icb += 1 } else { s.mesh += 1 }
+            .Geometry { .. } => s.geometry += 1
+            .Tessellation { .. } => s.tessellation += 1
+            .Raytracing { .. } => s.raytracing += 1
+            .Sm13 { .. } => s.sm13 += 1
+            .OpenGl { .. } => s.opengl += 1
+            .Vulkan { .. } => s.vulkan += 1
+        }
+        let hashes = e.recipe.blob_hashes()
+        for hi in 0u64..hashes.len() {
+            if unique_blobs.insert(hashes[hi]) {
+                blob_list.push(hashes[hi])
+            }
+        }
+    }
+    s.unique_blobs = blob_list.len()
+    for i in 0u64..blob_list.len() {
+        match probe(blob_list[i]) {
+            .Present { len } => {
+                s.present_blobs += 1
+                s.total_blob_bytes += len
+            }
+            .Missing => s.missing_blobs += 1
+            .Corrupt => s.corrupt_blobs += 1
+        }
+    }
+    s.content_digest = m.content_digest()
+    s
+}
+
+/// Inspect a manifest against an in-memory blob map, optionally verifying `hash128`.
+pub fn PortablePsoManifest.inspect_map(
+    m: PortablePsoManifest,
+    blobs: Map<shader_types.Hash128, Vec<u8>>,
+    verify_blob_hashes: bool,
+) -> PsoManifestSummary {
+    m.inspect { h =>
+        match blobs.get_view(h) {
+            .None => .Missing
+            .Some(data) => {
+                if verify_blob_hashes && shader_types.hash128(data.view_of()) != h {
+                    .Corrupt
+                } else {
+                    .Present { len: data.len() }
+                }
+            }
+        }
+    }
+}
+
+/// Deduplicating, insertion-ordered in-memory index of `PsoManifestEntry` values.
+pub struct ManifestIndex {
+    priv entries: Vec<PsoManifestEntry>
+    priv by_key: Map<shader_types.Hash128, u64>
+}
+
+pub fn ManifestIndex.new() -> ManifestIndex {
+    ManifestIndex { entries: [], by_key: Map.new() }
+}
+
+pub fn ManifestIndex.from_manifest(m: PortablePsoManifest) -> ManifestIndex {
+    let idx = ManifestIndex.new()
+    for i in 0u64..m.entries.len() {
+        let _ = idx.insert_entry(m.entries[i].clone())
+    }
+    idx
+}
+
+pub fn ManifestIndex.len(idx: ManifestIndex) -> u64 {
+    idx.entries.len()
+}
+
+pub fn ManifestIndex.is_empty(idx: ManifestIndex) -> bool {
+    idx.entries.is_empty()
+}
+
+pub fn ManifestIndex.contains(idx: ManifestIndex, key: shader_types.Hash128) -> bool {
+    idx.by_key.contains(key)
+}
+
+pub fn ManifestIndex.get(idx: ManifestIndex, key: shader_types.Hash128) -> Option<PsoManifestEntry> {
+    let .Some(pos) = idx.by_key.lookup(key) else { return .None }
+    .Some(idx.entries[pos].clone())
+}
+
+pub fn ManifestIndex.entries_view(idx: ManifestIndex) -> [PsoManifestEntry] from { idx } {
+    idx.entries.view_of()
+}
+
+/// Insert `entry` if `entry.key` has not yet been seen. Returns `true` iff newly inserted.
+pub fn ManifestIndex.insert_entry(mut idx: ManifestIndex, move entry: PsoManifestEntry) -> bool {
+    let key = entry.key
+    if idx.by_key.contains(key) { return false }
+    let pos = idx.entries.len()
+    idx.entries.push(move entry)
+    idx.by_key.insert(key, pos)
+    true
+}
+
+/// Encode `recipe`, compute its `hash128` key, and insert if absent.
+/// Returns `Some(framed_bytes)` when newly added, or `None` if already present.
+pub fn ManifestIndex.insert_recipe(mut idx: ManifestIndex, move recipe: PsoRecipe) -> Option<Vec<u8>> {
+    let payload = encode_recipe(recipe)
+    let key = shader_types.hash128(payload)
+    if idx.by_key.contains(key) { return .None }
+    let framed = encode_framed_payload(payload)
+    let pos = idx.entries.len()
+    idx.entries.push(PsoManifestEntry { key, recipe })
+    idx.by_key.insert(key, pos)
+    .Some(framed)
+}
+
+/// Encode every unique entry as a concatenated `records.p2m` stream.
+pub fn ManifestIndex.encode_records(idx: ManifestIndex) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..idx.entries.len() {
+        let payload = encode_recipe(idx.entries[i].recipe)
+        let framed = encode_framed_payload(payload)
+        out.push_bytes(framed)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn ManifestIndex.content_digest(idx: ManifestIndex) -> shader_types.Hash128 {
+    compute_entries_digest(idx.entries)
+}
+
+/// Pure in-memory manifest + content-addressed blob map used for deduplicating merges/exports.
+pub struct MemManifest {
+    pub manifest: PortablePsoManifest
+    pub blobs: Map<shader_types.Hash128, Vec<u8>>
+}
+
+pub fn MemManifest.read_verified_blob(m: MemManifest, hash: shader_types.Hash128) -> Option<Vec<u8>> {
+    let .Some(data) = m.blobs.get_view(hash) else { return .None }
+    if shader_types.hash128(data.view_of()) != hash { return .None }
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0u64..data.len() {
+        out.push(data[i])
+    }
+    .Some(out)
+}
+
+/// Output of `export_portable_manifests`.
+pub struct ExportedManifest {
+    pub records_bytes: Vec<u8>
+    pub blobs: Map<shader_types.Hash128, Vec<u8>>
+    pub report: ExportPsoManifestReport
+}
+
+/// Pure equivalent of `pso_manifest::export_portable_manifests`:
+/// merges and deduplicates `sources`, recovers valid blobs across manifests when an earlier
+/// source has a missing or corrupt copy, omits unreferenced blobs and incomplete recipes,
+/// and returns a clean `records.p2m` buffer plus the verified destination blob map.
+pub fn export_portable_manifests(sources: [MemManifest]) -> ExportedManifest {
+    let exported_recipes: Set<shader_types.Hash128> = Set.new()
+    let skipped_recipes: Set<shader_types.Hash128> = Set.new()
+    let dst_blobs: Map<shader_types.Hash128, Vec<u8>> = Map.new()
+    let written_keys: Vec<shader_types.Hash128> = []
+    let records_buf = std.bytes.Bytes.new()
+    let report = ExportPsoManifestReport.empty()
+
+    for si in 0u64..sources.len() {
+        let src = sources[si]
+        for ei in 0u64..src.manifest.entries.len() {
+            let entry = src.manifest.entries[ei]
+            if exported_recipes.contains(entry.key) || skipped_recipes.contains(entry.key) {
+                continue
+            }
+            let hashes = entry.recipe.blob_hashes()
+            let pending_keys: Vec<shader_types.Hash128> = []
+            let pending_data: Vec<Vec<u8>> = []
+            let all_ok = for hi in 0u64..hashes.len() {
+                let h = hashes[hi]
+                if dst_blobs.contains(h) { continue }
+                let in_pending = for pi in 0u64..pending_keys.len() {
+                    if pending_keys[pi] == h { break true }
+                } else {
+                    false
+                }
+                if in_pending { continue }
+                let resolved = src.read_verified_blob(h)
+                if resolved.is_none() {
+                    for oi in 0u64..sources.len() {
+                        if oi == si { continue }
+                        let found = sources[oi].read_verified_blob(h)
+                        if found.is_some() {
+                            resolved = found
+                            break
+                        }
+                    }
+                }
+                match resolved {
+                    .Some(bytes) => {
+                        pending_keys.push(h)
+                        pending_data.push(bytes)
+                    }
+                    .None => break false
+                }
+            } else {
+                true
+            }
+            if !all_ok {
+                let _ = skipped_recipes.insert(entry.key)
+                continue
+            }
+            for pi in 0u64..pending_keys.len() {
+                let h = pending_keys[pi]
+                let data = pending_data[pi].clone()
+                let n = data.len()
+                dst_blobs.insert(h, move data)
+                report.blobs_copied += 1
+                report.bytes_copied += n
+            }
+            let payload = encode_recipe(entry.recipe)
+            let framed = encode_framed_payload(payload)
+            records_buf.push_bytes(framed)
+            written_keys.push(entry.key)
+            let _ = exported_recipes.insert(entry.key)
+            report.recipes_written += 1
+        }
+    }
+    report.recipes_skipped_missing_blobs = skipped_recipes.len()
+    report.content_digest = compute_keys_digest(written_keys)
+    ExportedManifest {
+        records_bytes: std.bytes.Bytes.into_vec(move records_buf),
+        blobs: dst_blobs,
+        report,
+    }
+}

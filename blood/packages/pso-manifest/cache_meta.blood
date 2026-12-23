@@ -1,0 +1,521 @@
+namespace pso_manifest
+
+// ---- Tier-2 PSO archive & sidecar metadata (mirrors pure parts of `dxil_metal::pso_cache`) ----
+// Objective-C `MTL4Compiler`, `MTL4Archive`, `MTL4PipelineDataSetSerializer`, and `flock`/fsync
+// stay deferred to `metal-core` in Wave 2.
+
+pub const DEFAULT_MAX_ARCHIVES_MACOS: u64 = 64
+pub const DEFAULT_MAX_ARCHIVES_IOS: u64 = 256
+pub const ARCHIVE_EXT: str = "mtl4a"
+pub const IDX_EXT: str = "idx"
+pub const TMP_PREFIX: str = "tmp-"
+pub const IDX_MAGIC: [u8; 4] = b"M4IX"
+pub const IDX_VERSION: u32 = 2
+pub const ARCHIVE_KIND_COMPUTE: u8 = 1
+pub const ARCHIVE_KIND_RENDER: u8 = 2
+pub const PREWARMED_MANIFESTS_FILE: str = "prewarmed_manifests.txt"
+pub const COMPACTION_STATE_FILE: str = "compaction_state.txt"
+pub const DIR_LOCK_FILE: str = ".pso_cache.lock"
+
+pub const ENV_PSO_CACHE: str = "PORT_PSO_CACHE"
+pub const ENV_PSO_CACHE_LEGACY: str = "AW2_PSO_CACHE"
+pub const ENV_PSO_MAX_ARCHIVES: str = "PORT_PSO_MAX_ARCHIVES"
+pub const ENV_PSO_MAX_ARCHIVES_LEGACY: str = "AW2_PSO_MAX_ARCHIVES"
+pub const ENV_PSO_MANIFEST: str = "PORT_PSO_MANIFEST"
+pub const ENV_PSO_MANIFEST_LEGACY: str = "AW2_PSO_MANIFEST"
+pub const ENV_PSO_MANIFEST_FALLBACK: str = "PORT_PSO_MANIFEST_FALLBACK"
+pub const ENV_SHADER_MANIFEST: str = "PORT_SHADER_MANIFEST"
+pub const ENV_SHADER_MANIFEST_LEGACY: str = "AW2_SHADER_MANIFEST"
+pub const ENV_SHADER_CACHE_FALLBACK: str = "PORT_SHADER_CACHE_FALLBACK"
+
+// ---- Precompiled bundle constants & metadata (mirrors pure parts of `dxil_metal::precompiled`) ----
+
+pub const PRECOMPILED_INDEX: str = "precompiled.tsv"
+pub const PRECOMPILED_RECIPES: str = "pso/pso_manifest"
+pub const PRECOMPILED_NATIVE_ARCHIVE: str = "pipelines.metallib"
+pub const PRECOMPILED_V1: str = "port-precompiled-v1"
+pub const PRECOMPILED_V2: str = "port-precompiled-v2"
+
+/// Configuration for the Tier-2 Metal 4 PSO cache (mirrors `pso_cache::PipelineCacheConfig`).
+@derive(Eq, Show)
+pub struct PipelineCacheConfig {
+    pub dir: Option<str>
+    pub max_archives: u64
+    pub flush_on_drop: bool
+}
+
+/// Resolve `PipelineCacheConfig` from explicit env values (pure, no `std.sys.Env` capability).
+pub fn PipelineCacheConfig.resolve_env(
+    pso_cache: Option<str>,
+    legacy_pso_cache: Option<str>,
+    shader_cache_dir: Option<str>,
+    max_archives_raw: Option<str>,
+    legacy_max_archives_raw: Option<str>,
+    is_ios: bool,
+) -> PipelineCacheConfig {
+    let chosen = if pso_cache is .Some(_) { pso_cache.clone() } else { legacy_pso_cache.clone() }
+    let dir: Option<str> = match chosen {
+        .Some(v) => {
+            if v.is_empty() || v == "0" || v == "off" {
+                .None
+            } else {
+                .Some(v.clone())
+            }
+        }
+        .None => {
+            match shader_cache_dir {
+                .Some(d) => .Some(shader_types.join_path(d, "pso"))
+                .None => .None
+            }
+        }
+    }
+    let default_max = if is_ios { DEFAULT_MAX_ARCHIVES_IOS } else { DEFAULT_MAX_ARCHIVES_MACOS }
+    let raw_max = if max_archives_raw is .Some(_) { max_archives_raw.clone() } else { legacy_max_archives_raw.clone() }
+    let max_archives: u64 = match raw_max {
+        .Some(s) => {
+            try { std.num.parse_u64(s)? } catch {
+                std.Malformed { .. } => default_max
+                std.Overflow { .. } => default_max
+            }
+        }
+        .None => default_max
+    }
+    PipelineCacheConfig { dir, max_archives, flush_on_drop: true }
+}
+
+/// Resolve `PipelineCacheConfig` from a caller-supplied environment map.
+pub fn PipelineCacheConfig.from_env_map(env: Map<str, str>, is_ios: bool) -> PipelineCacheConfig {
+    let shader_cfg = shader_types.CacheConfig.from_env_map(env, is_ios)
+    PipelineCacheConfig.resolve_env(
+        env.lookup(ENV_PSO_CACHE),
+        env.lookup(ENV_PSO_CACHE_LEGACY),
+        shader_cfg.disk_dir,
+        env.lookup(ENV_PSO_MAX_ARCHIVES),
+        env.lookup(ENV_PSO_MAX_ARCHIVES_LEGACY),
+        is_ios,
+    )
+}
+
+/// Key namespace and value for one expected device pipeline (`metal-core::recipes::ExpectedCacheKey`).
+/// Ordering matches Rust's `(kind: u8, key: u128)` tuple in `M4IX` sidecar indexes.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ExpectedCacheKey {
+    Compute { key: shader_types.Hash128 }
+    Render { key: shader_types.Hash128 }
+}
+
+pub fn ExpectedCacheKey.kind_byte(k: ExpectedCacheKey) -> u8 {
+    match k {
+        .Compute { .. } => ARCHIVE_KIND_COMPUTE
+        .Render { .. } => ARCHIVE_KIND_RENDER
+    }
+}
+
+pub fn ExpectedCacheKey.hash(k: ExpectedCacheKey) -> shader_types.Hash128 {
+    match k {
+        .Compute { key } => key
+        .Render { key } => key
+    }
+}
+
+pub fn ExpectedCacheKey.from_parts(kind: u8, key: shader_types.Hash128) -> Option<ExpectedCacheKey> {
+    if kind == ARCHIVE_KIND_COMPUTE {
+        .Some(.Compute { key })
+    } else if kind == ARCHIVE_KIND_RENDER {
+        .Some(.Render { key })
+    } else {
+        .None
+    }
+}
+
+/// Decoded `.idx` (`M4IX`) sidecar index for one `.mtl4a` archive.
+@derive(Eq, Show)
+pub struct ArchiveIndex {
+    /// Strictly ascending, deduplicated `(kind, key)` entries.
+    pub keys: Vec<ExpectedCacheKey>
+    /// `.None` for v1 indexes (which never recorded this bit).
+    pub has_unkeyed: Option<bool>
+}
+
+/// Return the key list only when this index proves the archive is complete and non-empty
+/// (`has_unkeyed == .Some(false)` and `!keys.is_empty()`).
+pub fn ArchiveIndex.complete_keys(idx: ArchiveIndex) -> Option<Vec<ExpectedCacheKey>> {
+    if idx.has_unkeyed == .Some(false) && !idx.keys.is_empty() {
+        .Some(idx.keys.clone())
+    } else {
+        .None
+    }
+}
+
+pub fn ArchiveIndex.contains(idx: ArchiveIndex, needle: ExpectedCacheKey) -> bool {
+    let lo: u64 = 0
+    let hi = idx.keys.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let cur = idx.keys[mid]
+        if cur == needle { return true }
+        if cur < needle {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+/// Encode a canonical `M4IX` v2 sidecar index matching `pso_cache::encode_archive_index`.
+pub fn encode_archive_index(
+    archive_len: u64,
+    keys: [ExpectedCacheKey],
+    has_unkeyed: bool,
+) -> Vec<u8> {
+    let sorted: Vec<ExpectedCacheKey> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        sorted.push(keys[i])
+    }
+    sorted.sort_unstable()
+    sorted.dedup()
+    let buf = std.bytes.Bytes.with_capacity(32 + sorted.len() * 17)
+    buf.push_bytes(IDX_MAGIC)
+    port_bytes.append_u32_le(mut buf, IDX_VERSION)
+    port_bytes.append_u64_le(mut buf, archive_len)
+    port_bytes.append_u32_le(mut buf, sorted.len().to_u32())
+    port_bytes.append_u32_le(mut buf, if has_unkeyed { 1u32 } else { 0u32 })
+    for i in 0u64..sorted.len() {
+        buf.push_byte(sorted[i].kind_byte())
+        sorted[i].hash().append_le(mut buf)
+    }
+    let sum = shader_types.xxh64(buf.view_of(), 0)
+    port_bytes.append_u64_le(mut buf, sum)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decode and strictly verify an `M4IX` v1 or v2 sidecar index against `archive_len`.
+/// Matches `pso_cache::decode_archive_index`.
+pub fn decode_archive_index(bytes: [u8], archive_len: u64) -> ArchiveIndex fails { ManifestError } {
+    if bytes.len() < 20 {
+        fail fmt_err("archive index: truncated header")
+    }
+    if !shader_types.slice_eq(bytes[0..4], IDX_MAGIC) {
+        fail fmt_err("archive index: bad magic")
+    }
+    let version = std.bytes.load_u32_le(bytes, 4)
+    if std.bytes.load_u64_le(bytes, 8) != archive_len {
+        fail val_err("archive index: archive length mismatch")
+    }
+    let count = std.bytes.load_u32_le(bytes, 16).to_u64()
+    let hdr_len: u64 = 20
+    let has_unkeyed: Option<bool> = .None
+    if version == 1u32 {
+        has_unkeyed = .None
+    } else if version == IDX_VERSION {
+        if bytes.len() < 24 { fail fmt_err("archive index: truncated v2 header") }
+        hdr_len = 24
+        let flag = std.bytes.load_u32_le(bytes, 20)
+        if flag == 0u32 {
+            has_unkeyed = .Some(false)
+        } else if flag == 1u32 {
+            has_unkeyed = .Some(true)
+        } else {
+            fail fmt_err("archive index: invalid unkeyed flag $flag")
+        }
+    } else {
+        fail ver_err("archive index: unsupported version $version")
+    }
+    let body_bytes = try { port_bytes.checked_mul_u64(count, 17)? } catch {
+        _ => fail fmt_err("archive index: overflow")
+    }
+    let end = try { port_bytes.checked_add_u64(hdr_len, body_bytes)? } catch {
+        _ => fail fmt_err("archive index: overflow")
+    }
+    let total = try { port_bytes.checked_add_u64(end, 8)? } catch {
+        _ => fail fmt_err("archive index: overflow")
+    }
+    if bytes.len() != total {
+        fail fmt_err("archive index: unexpected file size")
+    }
+    let expected_sum = std.bytes.load_u64_le(bytes, end)
+    if shader_types.xxh64(bytes[0..end], 0) != expected_sum {
+        fail .ChecksumMismatch { message: "archive index: checksum mismatch" }
+    }
+    let keys: Vec<ExpectedCacheKey> = Vec.with_capacity(count)
+    let r = port_bytes.Reader.new(bytes[hdr_len..end])
+    for _ in 0u64..count {
+        let kind = br_u8(mut r)?
+        let h = br_u128(mut r)?
+        let .Some(entry) = ExpectedCacheKey.from_parts(kind, h) else {
+            fail fmt_err("archive index: unknown pipeline kind $kind")
+        }
+        if !keys.is_empty() && keys[keys.len() - 1] >= entry {
+            fail fmt_err("archive index: noncanonical key order")
+        }
+        keys.push(entry)
+    }
+    ArchiveIndex { keys, has_unkeyed }
+}
+
+/// Offline inspection summary of a device's Tier-2 `MTL4Archive` directory.
+@derive(Eq, Show)
+pub struct DeviceCacheSummary {
+    pub device_identity: str
+    pub device_dir: str
+    pub archive_files: u64
+    pub index_files: u64
+    pub indexed_keys: u64
+    pub total_archive_bytes: u64
+    pub prewarmed_manifest_digests: Vec<shader_types.Hash128>
+}
+
+pub fn DeviceCacheSummary.empty(device_identity: str, device_dir: str) -> DeviceCacheSummary {
+    DeviceCacheSummary {
+        device_identity: device_identity.clone(),
+        device_dir: device_dir.clone(),
+        archive_files: 0,
+        index_files: 0,
+        indexed_keys: 0,
+        total_archive_bytes: 0,
+        prewarmed_manifest_digests: [],
+    }
+}
+
+/// Parse `prewarmed_manifests.txt` into a sorted, deduplicated list of non-zero digests.
+pub fn parse_prewarmed_manifests(text: str) -> Vec<shader_types.Hash128> {
+    let lines = text.lines()
+    let out: Vec<shader_types.Hash128> = []
+    for i in 0u64..lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.is_empty() { continue }
+        let raw: [u8] = trimmed
+        let end: u64 = 0
+        while end < raw.len() && !std.text.is_ascii_space(raw[end]) {
+            end += 1
+        }
+        let tok: str = trimmed[0..end]
+        if (try shader_types.Hash128.from_hex(tok)) is .Ok(v) && !v.is_zero() {
+            out.push(v)
+        }
+    }
+    out.sort_unstable()
+    out.dedup()
+    out
+}
+
+/// Encode `digests` as canonical sorted 32-hex lines for `prewarmed_manifests.txt`.
+pub fn encode_prewarmed_manifests(digests: [shader_types.Hash128]) -> str {
+    let sorted: Vec<shader_types.Hash128> = []
+    for i in 0u64..digests.len() {
+        if !digests[i].is_zero() {
+            sorted.push(digests[i])
+        }
+    }
+    sorted.sort_unstable()
+    sorted.dedup()
+    let out: str = ""
+    for i in 0u64..sorted.len() {
+        out.push("${sorted[i].to_hex()}\n")
+    }
+    out
+}
+
+/// Namespace-scoped prewarmed ledger key (`crates/metal-core/src/recipes.rs::ledger_key`).
+/// Returns `digest` unchanged when `digest == 0` or `namespace_str` is not a `pf2-*` namespace.
+pub fn ledger_key(digest: shader_types.Hash128, namespace_str: str) -> shader_types.Hash128 {
+    if digest.is_zero() || shader_types.CompilerPolicy.from_namespace(namespace_str).is_none() {
+        return digest
+    }
+    let h = shader_types.KeyHasher.new("port-factory/prewarmed/v2")
+    h.str(namespace_str)
+    h.u128(digest)
+    h.finish()
+}
+
+/// Parse `compaction_state.txt` into a sorted, deduplicated list of `.mtl4a` filenames.
+pub fn parse_compaction_state(text: str) -> Vec<str> {
+    let lines = text.lines()
+    let out: Vec<str> = []
+    for i in 0u64..lines.len() {
+        let name = lines[i].trim()
+        if !name.is_empty()
+            && !name.contains("/")
+            && !name.contains("\\")
+            && name.ends_with(".mtl4a")
+            && name.len() > 6
+        {
+            out.push(name)
+        }
+    }
+    out.sort_by { a, b => std.text.cmp(a, b) }
+    out.dedup()
+    out
+}
+
+/// Encode `compaction_state.txt` (sorted, unique `.mtl4a` filenames, one per line).
+pub fn encode_compaction_state(names: [str]) -> str {
+    let sorted: Vec<str> = []
+    for i in 0u64..names.len() {
+        sorted.push(names[i].clone())
+    }
+    sorted.sort_by { a, b => std.text.cmp(a, b) }
+    sorted.dedup()
+    let out: str = ""
+    for i in 0u64..sorted.len() {
+        out.push("${sorted[i]}\n")
+    }
+    out
+}
+
+/// Format device identity string matching `pso_cache::device_identity`.
+pub fn device_identity(device_name: str, os_version_str: str) -> str {
+    "$device_name | $os_version_str"
+}
+
+/// Format `<sanitized-gpu>-<16-hex-xxh64>` directory name matching `pso_cache::device_dir_name`.
+pub fn device_dir_name(device_name: str, os_version_str: str) -> str {
+    let id = device_identity(device_name, os_version_str)
+    let raw_name = std.bytes.Bytes.with_capacity(device_name.len())
+    for cp in device_name.chars() {
+        if cp < 128u32 && std.text.is_ascii_alnum(cp.to_u8()) {
+            raw_name.push_byte(std.text.ascii_lower(cp.to_u8()))
+        } else {
+            raw_name.push_byte('-')
+        }
+    }
+    let s = std.text.from_utf8_lossy(raw_name.view_of())
+    let trimmed = std.text.trim_matches(s, "-")
+    let id_bytes: [u8] = id
+    let suffix = std.text.fmt_hex_u64(shader_types.xxh64(id_bytes, 0), 16)
+    "$trimmed-$suffix"
+}
+
+/// Compute the sidecar `.idx` path for a `.mtl4a` archive path.
+pub fn idx_path(archive_path: str) -> str {
+    let slash_pos = try { std.text.rfind(archive_path, "/")? } catch { NotFound => 0 }
+    let has_slash = archive_path.contains("/")
+    let dot_pos = try { std.text.rfind(archive_path, ".")? } catch { NotFound => return "$archive_path.$IDX_EXT" }
+    let base_start = if has_slash { slash_pos + 1 } else { 0 }
+    if dot_pos <= base_start {
+        return "$archive_path.$IDX_EXT"
+    }
+    let stem: str = archive_path[0..dot_pos]
+    "$stem.$IDX_EXT"
+}
+
+/// Parse the owning PID from a staged `tmp-p<pid>-<seq>-<base>` filename.
+pub fn parse_tmp_pid(file_name: str) -> Option<u32> {
+    if !file_name.starts_with("tmp-p") { return .None }
+    let rest: str = file_name[5..]
+    let dash = try { rest.find("-")? } catch { NotFound => return .None }
+    let pid_str: str = rest[0..dash]
+    let v = try { std.num.parse_u64(pid_str)? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if v > std.u32.MAX.to_u64() { return .None }
+    .Some(v.to_u32())
+}
+
+// ---- Precompiled bundle helpers ----
+
+/// Descriptor for an activated sealed shader bundle (mirrors `precompiled::Bundle`).
+@derive(Eq, Show)
+pub struct PrecompiledBundle {
+    pub root: str
+    pub ns: str
+    pub gpu_family: u32
+    pub moltenvk: bool
+    pub requests: u64
+    pub recipes: u64
+}
+
+pub fn PrecompiledBundle.policy(b: PrecompiledBundle) -> shader_types.CompilerPolicy {
+    shader_types.CompilerPolicy.from_namespace(b.ns) ?? .Msc
+}
+
+pub fn PrecompiledBundle.standalone_manifest(b: PrecompiledBundle) -> Option<str> {
+    if b.requests != 0 && b.policy() != .Msc {
+        .Some(shader_types.join_path(b.root, "manifest"))
+    } else {
+        .None
+    }
+}
+
+pub fn PrecompiledBundle.recipes_dir(b: PrecompiledBundle) -> Option<str> {
+    if b.recipes != 0 {
+        .Some(shader_types.join_path(b.root, PRECOMPILED_RECIPES))
+    } else {
+        .None
+    }
+}
+
+priv fn pad4_decimal(n: u64) -> str {
+    let s = "$n"
+    if s.len() >= 4 { return s }
+    let pad = 4 - s.len()
+    let out: str = ""
+    for _ in 0u64..pad { out.push("0") }
+    out.push(s)
+    out
+}
+
+pub fn precompiled_archive_name(part: u64) -> str {
+    if part == 0 {
+        PRECOMPILED_NATIVE_ARCHIVE
+    } else {
+        "pipelines-${pad4_decimal(part)}.metallib"
+    }
+}
+
+pub fn precompiled_utility_library(rtz: bool) -> str {
+    if rtz { "utilities-rtz.metallib" } else { "utilities.metallib" }
+}
+
+/// Accept filename-safe legacy `ir*` MSC names and complete `pf2-*` namespaces.
+pub fn namespace_policy(namespace_str: str) -> Option<shader_types.CompilerPolicy> {
+    if namespace_str.starts_with("ir") {
+        let raw: [u8] = namespace_str
+        let ok = for i in 0u64..raw.len() {
+            let b = raw[i]
+            if !std.text.is_ascii_alnum(b) && b != '.' && b != '-' && b != '_' {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok { return .Some(.Msc) }
+        return .None
+    }
+    shader_types.CompilerPolicy.from_namespace(namespace_str)
+}
+
+/// Only Direct3D container recipes can require DXBC/DXILConv reflection sidecars.
+pub fn uses_dxbc_inputs(recipe: PsoRecipe) -> bool {
+    !(recipe is .Sm13 { .. } | .OpenGl { .. } | .Vulkan { .. })
+}
+
+/// Validate the big-endian universal Metal archive header (`0xcbfebabe`) and slice table
+/// before handing a file to Metal (`precompiled::check_archive_file`).
+pub fn validate_mtlb_archive_header(header_bytes: [u8], total_file_len: u64) fails { ManifestError } {
+    if header_bytes.len() < 8 {
+        fail fmt_err("not an MTL4 archive (header)")
+    }
+    let magic = std.bytes.load_u32_be(header_bytes, 0)
+    if magic != 0xCBFE_BABEu32 {
+        fail fmt_err("not an MTL4 archive (magic)")
+    }
+    let n = std.bytes.load_u32_be(header_bytes, 4).to_u64()
+    if n < 1 || n > 64 {
+        fail fmt_err("not an MTL4 archive (arch count)")
+    }
+    let table_end = 8 + 20 * n
+    if header_bytes.len() < table_end {
+        fail fmt_err("not an MTL4 archive (arch table)")
+    }
+    for i in 0u64..n {
+        let base = 8 + i * 20
+        let off = std.bytes.load_u32_be(header_bytes, base + 8).to_u64()
+        let size = std.bytes.load_u32_be(header_bytes, base + 12).to_u64()
+        if off < table_end || size == 0 || off + size > total_file_len {
+            fail fmt_err("not an MTL4 archive (truncated or invalid slice)")
+        }
+    }
+}

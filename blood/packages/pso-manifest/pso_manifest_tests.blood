@@ -1,0 +1,596 @@
+namespace pso_manifest
+
+priv fn h(v: u64) -> shader_types.Hash128 {
+    shader_types.Hash128.from_u64(v)
+}
+
+priv fn sample_input_layout() -> Vec<shader_types.InputElement> {
+    [shader_types.InputElement {
+        semantic_name: "POSITION",
+        semantic_index: 0,
+        format: 6,
+        input_slot: 0,
+        aligned_byte_offset: 0,
+        input_slot_class: 0,
+        instance_data_step_rate: 0,
+    }]
+}
+
+priv fn sample_d3d_recipes() -> Vec<PsoRecipe> {
+    let layout = sample_input_layout()
+    let blend = PortableBlendDesc.default()
+    [
+        .Compute { rs_hash: h(1), cs_hash: h(2), pin_tg: true, immut_opt: false },
+        .Graphics {
+            rs_hash: h(1), vs_hash: h(3), ps_hash: .Some(h(4)), blend: blend.clone(),
+            sample_mask: std.u32.MAX, input_layout: layout.clone(),
+            strip_cut: 0, topology_type: 3, rtv_formats: [28u32, 10u32],
+            dsv_format: 40, sample_count: 1,
+            lazy_icb: true, with_icb: false, immut_opt: true, pso_opt_v2: false,
+        },
+        .Graphics {
+            rs_hash: h(1), vs_hash: h(3), ps_hash: .Some(h(4)), blend: blend.clone(),
+            sample_mask: std.u32.MAX, input_layout: layout.clone(),
+            strip_cut: 0, topology_type: 3, rtv_formats: [28u32, 10u32],
+            dsv_format: 40, sample_count: 1,
+            lazy_icb: true, with_icb: true, immut_opt: true, pso_opt_v2: false,
+        },
+        .Mesh {
+            rs_hash: h(1), as_hash: .Some(h(5)), ms_hash: h(6), ps_hash: .Some(h(4)), blend: blend.clone(),
+            sample_mask: std.u32.MAX, rtv_formats: [28u32], dsv_format: 40, sample_count: 1,
+            with_icb: true, immut_opt: true, pso_opt_v2: true,
+        },
+        .Geometry {
+            rs_hash: h(1), vs_hash: h(3), gs_hash: h(7), ps_hash: .None, blend: blend.clone(),
+            sample_mask: std.u32.MAX, input_layout: layout.clone(),
+            strip_cut: 0, topology_type: 3, rtv_formats: [28u32],
+            dsv_format: 40, sample_count: 1, immut_opt: true, pso_opt_v2: false,
+        },
+        .Tessellation {
+            rs_hash: h(1), vs_hash: h(3), hs_hash: h(8), ds_hash: h(9),
+            gs_hash: .Some(h(7)), ps_hash: .Some(h(4)), blend,
+            sample_mask: std.u32.MAX, input_layout: layout,
+            strip_cut: 0, topology_type: 4, rtv_formats: [28u32],
+            dsv_format: 40, sample_count: 1, immut_opt: false, pso_opt_v2: true,
+        },
+    ]
+}
+
+priv fn sample_sm13_pair() -> Sm13Recipe {
+    Sm13Recipe {
+        vs: Sm13StageRequest { hash: h(10), optimize: false },
+        ps: Sm13StageRequest { hash: h(20), optimize: true },
+        attributes: [Sm13VertexFetch { register: 2, stream: 5, offset: 4, format: 3, stride: 24 }],
+        target_format: 22,
+        write_mask: 15,
+        blend: .Some(Sm13Blend { rgb: [5u32, 6u32, 1u32], alpha: [2u32, 1u32, 1u32] }),
+    }
+}
+
+priv fn sample_ray_state() -> RayStateRecipe {
+    let r = RayStateRecipe.empty()
+    r.ty = 3
+    r.flags = 4
+    r.node_mask = 1
+    r.shader_config = .Some(RayShaderConfig { max_payload_size_in_bytes: 16, max_attribute_size_in_bytes: 8 })
+    r.pipeline_config = .Some(RayPipelineConfig { max_trace_recursion_depth: 2, flags: 0 })
+    r.global_rs = .Some(h(1))
+    r.default_local_rs = .Some(h(2))
+    r.export_local_rs = [RayLocalRsEntry { name: "group", hash: h(3) }]
+    r.exports = [
+        RayExportEntry { name: "rg", export: RayExport { target_name: "original_rg", kind: .RayGeneration, dxil_hash: h(4) } },
+        RayExportEntry { name: "miss", export: RayExport { target_name: "original_miss", kind: .Miss, dxil_hash: h(4) } },
+        RayExportEntry { name: "call", export: RayExport { target_name: "original_call", kind: .Callable, dxil_hash: h(4) } },
+        RayExportEntry { name: "closest", export: RayExport { target_name: "original_closest", kind: .ClosestHit, dxil_hash: h(5) } },
+        RayExportEntry { name: "any", export: RayExport { target_name: "original_any", kind: .AnyHit, dxil_hash: h(5) } },
+        RayExportEntry { name: "other", export: RayExport { target_name: "original_other", kind: .AnyHit, dxil_hash: h(5) } },
+        RayExportEntry { name: "isect", export: RayExport { target_name: "original_isect", kind: .Intersection, dxil_hash: h(5) } },
+    ]
+    r.hit_groups = [RayHitGroupEntry {
+        name: "group",
+        group: RayHitGroupDesc {
+            export: "group",
+            hit_group_type: 1,
+            any_hit: .Some("any"),
+            closest_hit: .Some("closest"),
+            intersection: .Some("isect"),
+        },
+    }]
+    r
+}
+
+priv fn vec_of(xs: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() { out.push(xs[i]) }
+    out
+}
+
+priv fn mk_vk(id: u64, name: str) -> VulkanStageRef {
+    VulkanStageRef { spirv_hash: h(id), entry: name.clone(), specialization: [], optimize: true, flip_y: false, point_size: false }
+}
+
+test "compute key digest ledger and device dir match rust oracle" {
+    let old = std.bytes.Bytes.new()
+    old.push_bytes([1u8, 1u8])
+    h(7).append_le(mut old)
+    h(8).append_le(mut old)
+    old.push_bytes([1u8, 0u8])
+    let old_v = old.view_of()
+    let entry = decode_recipe(old_v)?
+    assert entry.key.to_hex() == "30e5f05d55ef714133dd6c451618cb77"
+    assert shader_types.xxh64(old_v, 0) == 0x84efe2c3e9b94a12u64
+    let re = encode_recipe(entry.recipe)
+    assert shader_types.slice_eq(re, old_v)
+
+    let hi1 = shader_types.Hash128.from_parts(1, 0)
+    let kd = compute_keys_digest([hi1, h(2), h(1), h(2)])
+    assert kd.to_hex() == "a35f61eca917daa1bf662cf5702016b7"
+    assert compute_keys_digest([]).is_zero()
+
+    let ns = "pf2-native-${h(0x2a).to_hex()}"
+    let dig = shader_types.Hash128.from_parts(0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888u64)
+    assert ledger_key(dig, ns).to_hex() == "addc49e08ed5a00134b1300bfe4ebd09"
+    assert ledger_key(dig, "ir4.0.1-legacy") == dig
+    assert ledger_key(shader_types.Hash128.zero(), ns).is_zero()
+
+    assert device_dir_name("Apple M4 Max", "Version 27.0 (Build 27A1)")
+        == "apple-m4-max-a74206e90facdec5"
+}
+
+test "d3d recipe codec roundtrip renderer key and torn tail" {
+    let recipes = sample_d3d_recipes()
+    let stream = std.bytes.Bytes.new()
+    for i in 0u64..recipes.len() {
+        let payload = encode_recipe(recipes[i])
+        let framed = encode_framed_payload(payload)
+        stream.push_bytes(framed)
+    }
+    let sv = stream.view_of()
+    let parsed = parse_records(sv)
+    assert parsed.clean_tail
+    assert parsed.entries.len() == recipes.len()
+    for i in 0u64..recipes.len() {
+        assert parsed.entries[i].recipe == recipes[i]
+    }
+    // Torn tail recovery.
+    let torn = std.bytes.Bytes.new()
+    torn.push_bytes(sv)
+    torn.push_bytes([0x20u8, 0x00u8, 0x00u8, 0x00u8, 0xAAu8, 0xBBu8])
+    let pt = parse_records(torn.view_of())
+    assert !pt.clean_tail && pt.entries == parsed.entries
+
+    // Digest is invariant to order and duplicates.
+    let rev = parsed.entries.clone()
+    rev.reverse()
+    rev.push(parsed.entries[0].clone())
+    assert compute_entries_digest(parsed.entries) == compute_entries_digest(rev)
+
+    // Graphics lazy_icb=true primary (with_icb=false) and alternate (with_icb=true) share renderer_key.
+    let g_primary = recipes[1]
+    let g_icb = recipes[2]
+    assert g_primary.renderer_key() == g_icb.renderer_key()
+    assert g_primary.renderer_key() == parsed.entries[1].key
+    assert parsed.entries[1].key != parsed.entries[2].key
+
+    // Mesh with_icb=true groups under with_icb=false.
+    let m_icb = recipes[3]
+    let m_primary = PsoRecipe.Mesh {
+        rs_hash: h(1), as_hash: .Some(h(5)), ms_hash: h(6), ps_hash: .Some(h(4)),
+        blend: PortableBlendDesc.default(), sample_mask: std.u32.MAX,
+        rtv_formats: [28u32], dsv_format: 40, sample_count: 1,
+        with_icb: false, immut_opt: true, pso_opt_v2: true,
+    }
+    assert m_icb.renderer_key() == m_primary.renderer_key()
+    assert m_icb.renderer_key() != parsed.entries[3].key
+}
+
+test "sm13 recipe identity validation and truncation rejection" {
+    let s = sample_sm13_pair()
+    let recipe = PsoRecipe.Sm13 { state: Box.new(s.clone()) }
+    let bytes = encode_recipe(recipe)
+    assert bytes[0] == RECORD_VERSION && bytes[1] == KIND_SM13 && bytes[2] == 1u8
+    let e = decode_recipe(bytes)?
+    assert e.recipe.root_sig_hash().is_zero()
+    let blobs = e.recipe.blob_hashes()
+    assert blobs.len() == 2 && blobs[0] == h(10) && blobs[1] == h(20)
+    assert shader_types.slice_eq(encode_recipe(e.recipe), bytes)
+    assert s.effective_mask()? == 7u8
+
+    for n in 0u64..bytes.len() {
+        let bv = bytes.view_of()
+        assert (try decode_recipe(bv[0..n])).is_err()
+    }
+    let bad_ver = bytes.clone()
+    bad_ver[2] = 0u8
+    assert (try decode_recipe(bad_ver)).is_err()
+
+    let bad_bool = bytes.clone()
+    bad_bool[19] = 2u8
+    assert (try decode_recipe(bad_bool)).is_err()
+
+    let bad_fmt = sample_sm13_pair()
+    bad_fmt.target_format = 0
+    assert (try decode_recipe(encode_recipe(.Sm13 { state: Box.new(bad_fmt) }))).is_err()
+
+    let bad_mask = sample_sm13_pair()
+    bad_mask.write_mask = 16
+    assert (try decode_recipe(encode_recipe(.Sm13 { state: Box.new(bad_mask) }))).is_err()
+
+    let bad_blend = sample_sm13_pair()
+    bad_blend.blend = .Some(Sm13Blend { rgb: [0u32, 6u32, 1u32], alpha: [2u32, 1u32, 1u32] })
+    assert (try decode_recipe(encode_recipe(.Sm13 { state: Box.new(bad_blend) }))).is_err()
+
+    let bad_off = sample_sm13_pair()
+    bad_off.attributes[0].offset = std.u32.MAX - 3u32
+    assert (try decode_recipe(encode_recipe(.Sm13 { state: Box.new(bad_off) }))).is_err()
+
+    assert sm13_attribute_size(0u8)? == 4u32
+    assert sm13_attribute_size(3u8)? == 16u32
+    assert (try sm13_attribute_size(13u8)).is_err()
+}
+
+test "opengl recipe roundtrip blobs and truncation rejection" {
+    let a = OpenGlStage { source_hash: h(7), optimize: true }
+    let b = OpenGlStage { source_hash: h(8), optimize: false }
+    let cases: [OpenGlRecipe; 2] = [
+        .Graphics { vertex: a, fragment: b },
+        .Compute { compute: b },
+    ]
+    for ci in 0u64..2u64 {
+        let recipe = PsoRecipe.OpenGl { state: Box.new(cases[ci]) }
+        let bytes = encode_recipe(recipe)
+        assert bytes[1] == KIND_OPENGL
+        let decoded = decode_recipe(bytes)?
+        assert decoded.recipe == recipe
+        for i in 0u64..bytes.len() {
+            let bv = bytes.view_of()
+            assert (try decode_recipe(bv[0..i])).is_err()
+        }
+        let bad = bytes.clone()
+        bad[2] = 2u8
+        assert (try decode_recipe(bad)).is_err()
+    }
+    let g = OpenGlRecipe.Graphics { vertex: a, fragment: b }
+    let entries = g.entries()?
+    assert entries.len() == 2 && entries[0].expected_stage == .Some(.Vertex) && entries[1].expected_stage == .Some(.Fragment)
+}
+
+test "raytracing recipe canonical ordering validation and rejection" {
+    let st = sample_ray_state()
+    let bytes = encode_recipe(.Raytracing { state: Box.new(st) })
+    let decoded = decode_recipe(bytes)?
+    let re = encode_recipe(decoded.recipe)
+    assert shader_types.slice_eq(re, bytes)
+    // Reversing exports yields the exact same key because encoder sorts canonically.
+    let rev = sample_ray_state()
+    rev.exports.reverse()
+    let rev_key = decode_recipe(encode_recipe(.Raytracing { state: Box.new(rev) }))?.key
+    assert rev_key == decoded.key
+
+    for n in 0u64..bytes.len() {
+        let bv = bytes.view_of()
+        assert (try decode_recipe(bv[0..n])).is_err()
+    }
+    let bad_ty = sample_ray_state()
+    bad_ty.ty = 0
+    assert (try bad_ty.validate()).is_err()
+
+    let bad_depth = sample_ray_state()
+    bad_depth.pipeline_config = .Some(RayPipelineConfig { max_trace_recursion_depth: std.u32.MAX, flags: 0 })
+    assert (try bad_depth.validate()).is_err()
+
+    let bad_attr = sample_ray_state()
+    bad_attr.shader_config = .Some(RayShaderConfig { max_payload_size_in_bytes: 16, max_attribute_size_in_bytes: 33 })
+    assert (try bad_attr.validate()).is_err()
+
+    let bad_flags = sample_ray_state()
+    bad_flags.pipeline_config = .Some(RayPipelineConfig { max_trace_recursion_depth: 1, flags: 0x800u32 })
+    assert (try bad_flags.validate()).is_err()
+
+    let bad_proc = sample_ray_state()
+    bad_proc.hit_groups[0].group.intersection = .None
+    assert (try bad_proc.validate()).is_err()
+
+    let bad_local = sample_ray_state()
+    bad_local.export_local_rs.push(RayLocalRsEntry { name: "missing", hash: h(3) })
+    assert (try bad_local.validate()).is_err()
+}
+
+test "vulkan recipes roundtrip all 7 variants and ray passes" {
+    let cs = VulkanStageRef {
+        spirv_hash: h(0x11), entry: "main_cs",
+        specialization: [
+            shader_types.VulkanSpecEntry { spec_id: 0, bits: 7 },
+            shader_types.VulkanSpecEntry { spec_id: 3, bits: 0x3f800000u32 },
+        ],
+        optimize: true, flip_y: false, point_size: false,
+    }
+    let empty_vi = VulkanVertexInputState { vertex_bindings: [], vertex_attrs: [] }
+    let att = VulkanAttachmentState {
+        sample_count: 1,
+        color_formats: [44u32],
+        blend: [VulkanBlendAttachment {
+            enable: true, src_color: 6, dst_color: 7, color_op: 0,
+            src_alpha: 1, dst_alpha: 0, alpha_op: 0, write_mask: 0xFu8,
+        }],
+        depth_format: 126, stencil_format: 0, alpha_to_coverage: false, rasterizer_discard: false,
+    }
+    let vi = VulkanVertexInputState {
+        vertex_bindings: [VulkanVertexBinding { binding: 0, stride: 16, per_instance: false }],
+        vertex_attrs: [VulkanVertexAttr { location: 0, binding: 0, format: 109, offset: 0 }],
+    }
+    let recipes: Vec<VulkanRecipe> = [
+        .Compute { compute: cs },
+        .Graphics { vertex: mk_vk(0x22, "vs"), fragment: .Some(mk_vk(0x33, "fs")), topology_class: 3, attachments: att.clone(), vertex_input: vi.clone() },
+        .Mesh { task: .Some(mk_vk(0x44, "ts")), mesh: mk_vk(0x55, "ms"), fragment: .Some(mk_vk(0x66, "fs")), attachments: att.clone() },
+        .Geometry { vertex: mk_vk(0x71, "vs"), geometry: mk_vk(0x72, "gs"), fragment: .Some(mk_vk(0x73, "fs")), topology_class: 3, attachments: att.clone(), vertex_input: vi },
+        .Tessellation { vertex: mk_vk(0x81, "vs"), control: mk_vk(0x82, "tcs"), evaluation: mk_vk(0x83, "tes"), fragment: .Some(mk_vk(0x84, "fs")), patch_control_points: 3, attachments: att.clone(), vertex_input: empty_vi.clone() },
+        .TessellationGeometry { vertex: mk_vk(0xa1, "vs"), control: mk_vk(0xa2, "tcs"), evaluation: mk_vk(0xa3, "tes"), geometry: mk_vk(0xa4, "gs"), fragment: .Some(mk_vk(0xa5, "fs")), patch_control_points: 4, attachments: att, vertex_input: empty_vi },
+        .RayTracing {
+            stages: [
+                VulkanRayStageEntry { execution_model: VULKAN_EM_RAYGEN, stage: mk_vk(0x91, "rgen") },
+                VulkanRayStageEntry { execution_model: VULKAN_EM_MISS, stage: mk_vk(0x92, "miss") },
+                VulkanRayStageEntry { execution_model: VULKAN_EM_CLOSEST_HIT, stage: mk_vk(0x93, "chit") },
+            ],
+            groups: [
+                VulkanRayGroup { ty: 0, general: 0, closest_hit: VULKAN_SHADER_UNUSED, any_hit: VULKAN_SHADER_UNUSED, intersection: VULKAN_SHADER_UNUSED },
+                VulkanRayGroup { ty: 0, general: 1, closest_hit: VULKAN_SHADER_UNUSED, any_hit: VULKAN_SHADER_UNUSED, intersection: VULKAN_SHADER_UNUSED },
+                VulkanRayGroup { ty: 1, general: VULKAN_SHADER_UNUSED, closest_hit: 2, any_hit: VULKAN_SHADER_UNUSED, intersection: VULKAN_SHADER_UNUSED },
+            ],
+            max_recursion_depth: 1,
+        },
+    ]
+    for i in 0u64..recipes.len() {
+        let wrapped = PsoRecipe.Vulkan { state: Box.new(recipes[i].clone()) }
+        let bytes = encode_recipe(wrapped)
+        assert bytes[1] == KIND_VULKAN
+        let dec = decode_recipe(bytes)?
+        assert dec.recipe == wrapped
+        for n in 0u64..bytes.len() {
+            let bv = bytes.view_of()
+            assert (try decode_recipe(bv[0..n])).is_err()
+        }
+    }
+    let passes = recipes[6].ray_passes()?
+    assert passes.len() == 1 && passes[0].stage_indices.len() == 3 && passes[0].record_slots.len() == 3
+    let ns = "pf2-native-${h(1).to_hex()}"
+    assert recipes[4].artifact_keys(ns)?.len() == 4
+    assert recipes[5].artifact_keys(ns)?.len() == 4
+    assert recipes[6].artifact_keys(ns)?.len() == 1
+}
+
+test "archive index m4ix v1 and v2 roundtrip and validation" {
+    let k1 = ExpectedCacheKey.Compute { key: h(10) }
+    let k2 = ExpectedCacheKey.Compute { key: h(20) }
+    let k3 = ExpectedCacheKey.Render { key: h(10) }
+    let raw = encode_archive_index(4096, [k3, k1, k2, k1], false)
+    let idx = decode_archive_index(raw, 4096)?
+    assert idx.has_unkeyed == .Some(false)
+    assert idx.keys.len() == 3 && idx.keys[0] == k1 && idx.keys[1] == k2 && idx.keys[2] == k3
+    assert idx.contains(k1) && idx.contains(k3) && !idx.contains(.Render { key: h(99) })
+    assert idx.complete_keys().is_some()
+    // Wrong archive length and flipped checksum must fail.
+    assert (try decode_archive_index(raw, 4095)).is_err()
+    let bad = raw.clone()
+    bad[bad.len() - 1] = bad[bad.len() - 1] ^ 1u8
+    assert (try decode_archive_index(bad, 4096)).is_err()
+    // Unkeyed=true produces incomplete index.
+    let unkeyed = decode_archive_index(encode_archive_index(4096, [k1], true), 4096)?
+    assert unkeyed.has_unkeyed == .Some(true) && unkeyed.complete_keys().is_none()
+    // Hand-encoded v1 index (no unkeyed flag word -> has_unkeyed = .None).
+    let v1 = std.bytes.Bytes.new()
+    v1.push_bytes(IDX_MAGIC)
+    port_bytes.append_u32_le(mut v1, 1u32)
+    port_bytes.append_u64_le(mut v1, 128u64)
+    port_bytes.append_u32_le(mut v1, 1u32)
+    v1.push_byte(ARCHIVE_KIND_RENDER)
+    h(5).append_le(mut v1)
+    let sum = shader_types.xxh64(v1.view_of(), 0)
+    port_bytes.append_u64_le(mut v1, sum)
+    let dec_v1 = decode_archive_index(v1.view_of(), 128)?
+    assert dec_v1.has_unkeyed.is_none() && dec_v1.complete_keys().is_none() && dec_v1.keys.len() == 1
+}
+
+test "manifest index dedup inspect and cross manifest export" {
+    let b_rs = b"RTS0_MERGE_RS"
+    let b_cs1 = b"DXBC_MERGE_CS1"
+    let b_cs2 = b"DXBC_MERGE_CS2"
+    let h_rs = shader_types.hash128(b_rs)
+    let h_cs1 = shader_types.hash128(b_cs1)
+    let h_cs2 = shader_types.hash128(b_cs2)
+    let h_missing = shader_types.hash128(b"NEVER_PRESENT")
+    let h_junk = shader_types.hash128(b"UNUSED_BLOB")
+
+    let r1 = PsoRecipe.Compute { rs_hash: h_rs, cs_hash: h_cs1, pin_tg: true, immut_opt: true }
+    let r2 = PsoRecipe.Compute { rs_hash: h_rs, cs_hash: h_cs2, pin_tg: false, immut_opt: true }
+    let r_miss = PsoRecipe.Compute { rs_hash: h_rs, cs_hash: h_missing, pin_tg: false, immut_opt: false }
+
+    let rec1 = std.bytes.Bytes.new()
+    rec1.push_bytes(encode_framed_payload(encode_recipe(r1)))
+    rec1.push_bytes(encode_framed_payload(encode_recipe(r1)))
+    rec1.push_bytes(encode_framed_payload(encode_recipe(r2)))
+    rec1.push_bytes(encode_framed_payload(encode_recipe(r_miss)))
+    rec1.push_bytes(encode_framed_payload(encode_recipe(r_miss)))
+    let m1 = PortablePsoManifest.from_bytes("src1", rec1.view_of())
+    let blobs1: Map<shader_types.Hash128, Vec<u8>> = Map.new()
+    blobs1.insert(h_rs, vec_of(b_rs))
+    blobs1.insert(h_cs1, vec_of(b"CORRUPT_BYTES"))
+    blobs1.insert(h_junk, vec_of(b"UNUSED_BLOB"))
+
+    let sum1 = m1.inspect_map(blobs1, true)
+    assert sum1.total_records == 5 && sum1.unique_recipes == 3 && sum1.compute == 3
+    assert sum1.present_blobs == 1 && sum1.corrupt_blobs == 1 && sum1.missing_blobs == 2
+
+    let rec2 = encode_framed_payload(encode_recipe(r1))
+    let m2 = PortablePsoManifest.from_bytes("src2", rec2)
+    let blobs2: Map<shader_types.Hash128, Vec<u8>> = Map.new()
+    blobs2.insert(h_rs, vec_of(b_rs))
+    blobs2.insert(h_cs1, vec_of(b_cs1))
+    blobs2.insert(h_cs2, vec_of(b_cs2))
+
+    let exp = export_portable_manifests([
+        MemManifest { manifest: m1, blobs: blobs1 },
+        MemManifest { manifest: m2, blobs: blobs2 },
+    ])
+    assert exp.report.recipes_written == 2
+    assert exp.report.recipes_skipped_missing_blobs == 1
+    assert exp.report.blobs_copied == 3
+    assert !exp.blobs.contains(h_junk)
+
+    let out_m = PortablePsoManifest.from_bytes("dst", exp.records_bytes)
+    let out_sum = out_m.inspect_map(exp.blobs, true)
+    assert out_sum.unique_recipes == 2 && out_sum.present_blobs == 3
+    assert out_sum.missing_blobs == 0 && out_sum.corrupt_blobs == 0
+    assert out_sum.content_digest == exp.report.content_digest
+
+    // ManifestIndex deduplication.
+    let idx = ManifestIndex.new()
+    assert idx.insert_recipe(r1.clone()).is_some()
+    assert idx.insert_recipe(r1).is_none()
+    assert idx.len() == 1
+}
+
+test "shader manifest v1 v2 ledger compaction paths and archive header" {
+    let opts = shader_types.CompileOptions.for_family(.Apple9)
+    let d3d = ShaderManifestEntry {
+        kind: .Direct3D,
+        key: h(0x123),
+        dxil_hash: h(0x456),
+        root_signature: .Some(h(0x789)),
+        local_root_signature: .None,
+        entry_point: .Some("main"),
+        expected_stage: .Some(.Compute),
+        options: opts,
+    }
+    let sm = ShaderManifestEntry.portable(.Sm13 { optimize: true }, h(0x11), .Fragment)?
+    let gl = ShaderManifestEntry.portable(.OpenGl { optimize: false }, h(0x22), .Vertex)?
+    let vk = ShaderManifestEntry.portable(
+        .Vulkan {
+            entry: "main",
+            specialization: [shader_types.VulkanSpecEntry { spec_id: 1, bits: 42 }],
+            optimize: true, flip_y: true, point_size: false,
+        },
+        h(0x33),
+        .Vertex,
+    )?
+    assert d3d.input_path().starts_with("dxil/")
+    assert sm.input_path().starts_with("inputs/")
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(encode_framed_shader_entry(d3d))
+    buf.push_bytes(encode_framed_shader_entry(sm))
+    buf.push_bytes(encode_framed_shader_entry(gl))
+    buf.push_bytes(encode_framed_shader_entry(vk))
+    let strict = parse_shader_records_strict(buf.view_of())?
+    assert strict.len() == 4
+    assert strict[0] == d3d && strict[1] == sm && strict[2] == gl && strict[3] == vk
+
+    buf.push_byte(0x42u8)
+    assert !parse_shader_records(buf.view_of()).clean_tail
+    assert (try parse_shader_records_strict(buf.view_of())).is_err()
+    let scan = scan_shader_frames(buf.view_of())
+    assert scan.entries.len() == 4 && scan.frames.len() == 5 && scan.frames[4].error.is_some()
+
+    let text = encode_prewarmed_manifests([h(9), shader_types.Hash128.zero(), h(2), h(9)])
+    let parsed_pw = parse_prewarmed_manifests(text)
+    assert parsed_pw.len() == 2 && parsed_pw[0] == h(2) && parsed_pw[1] == h(9)
+
+    let cs_text = "b.mtl4a\n../evil.mtl4a\na.mtl4a\nnot_archive.txt\na.mtl4a\n"
+    let parsed_cs = parse_compaction_state(cs_text)
+    assert parsed_cs.len() == 2 && parsed_cs[0] == "a.mtl4a" && parsed_cs[1] == "b.mtl4a"
+    assert encode_compaction_state(parsed_cs) == "a.mtl4a\nb.mtl4a\n"
+
+    assert sanitize_app_id("sample-app-2") == "sample-app-2"
+    assert sanitize_app_id("Sample's App 2") == "sample-s-app-2"
+    assert sanitize_app_id("../escape/me") == "escape-me"
+    assert sanitize_app_id("   ") == "default"
+    assert per_game_manifest_dir("/cache/pso", "My App") == "/cache/pso/pso_manifests/my-app"
+    assert per_game_shader_manifest_dir("/cache", "My App") == "/cache/manifests/my-app"
+    assert idx_path("/tmp/a.mtl4a") == "/tmp/a.idx"
+    assert parse_tmp_pid("tmp-p1234-0-foo.mtl4a") == .Some(1234u32)
+    assert parse_tmp_pid("foo.mtl4a").is_none()
+    assert precompiled_archive_name(0) == "pipelines.metallib"
+    assert precompiled_archive_name(3) == "pipelines-0003.metallib"
+    assert precompiled_utility_library(true) == "utilities-rtz.metallib"
+    assert namespace_policy("ir4.0.1-uuid-abc") == .Some(.Msc)
+    assert namespace_policy("ir4.0.1/bad").is_none()
+
+    validate_relative_path("blobs/00/abc.bin")?
+    assert (try validate_relative_path("/etc/passwd")).is_err()
+    assert (try validate_relative_path("a/../b")).is_err()
+    assert (try validate_relative_path("")).is_err()
+
+    // Valid fat MTL4 archive header (0xcbfebabe, 1 slice starting at 28, len 16, total 44).
+    let fat = std.bytes.Bytes.new()
+    port_bytes.append_u32_be(mut fat, 0xCBFE_BABEu32)
+    port_bytes.append_u32_be(mut fat, 1u32)
+    port_bytes.append_u32_be(mut fat, 0u32)
+    port_bytes.append_u32_be(mut fat, 0u32)
+    port_bytes.append_u32_be(mut fat, 28u32)
+    port_bytes.append_u32_be(mut fat, 16u32)
+    port_bytes.append_u32_be(mut fat, 0u32)
+    validate_mtlb_archive_header(fat.view_of(), 44)?
+    assert (try validate_mtlb_archive_header(fat.view_of(), 43)).is_err()
+}
+
+test "json roundtrip for recipes manifest summary device summary and export report" {
+    let recipes = sample_d3d_recipes()
+    recipes.push(.Sm13 { state: Box.new(sample_sm13_pair()) })
+    recipes.push(.OpenGl {
+        state: Box.new(.Graphics {
+            vertex: OpenGlStage { source_hash: h(7), optimize: true },
+            fragment: OpenGlStage { source_hash: h(8), optimize: false },
+        }),
+    })
+    recipes.push(.Raytracing { state: Box.new(sample_ray_state()) })
+    recipes.push(.Vulkan {
+        state: Box.new(.Compute {
+            compute: VulkanStageRef {
+                spirv_hash: h(0x11),
+                entry: "main",
+                specialization: [shader_types.VulkanSpecEntry { spec_id: 2, bits: 9 }],
+                optimize: true,
+                flip_y: false,
+                point_size: false,
+            },
+        }),
+    })
+
+    let stream = std.bytes.Bytes.new()
+    for i in 0u64..recipes.len() {
+        let p = encode_recipe(recipes[i])
+        let entry = decode_recipe(p)?
+        let ej = encode_entry_json(entry)
+        assert decode_entry_json(ej)? == entry
+        stream.push_bytes(encode_framed_payload(p))
+    }
+    let m = PortablePsoManifest.from_bytes("mem", stream.view_of())
+    let mj = encode_manifest_json(m)
+    assert decode_manifest_json(mj)? == m
+    assert (try decode_manifest_json("{\"version\":99}")).is_err()
+    assert (try decode_manifest_json("not json")).is_err()
+
+    let empty_blobs: Map<shader_types.Hash128, Vec<u8>> = Map.new()
+    let sum = m.inspect_map(empty_blobs, false)
+    assert decode_summary_json(encode_summary_json(sum))? == sum
+
+    let dev = DeviceCacheSummary {
+        device_identity: "Apple GPU | OS 27.0",
+        device_dir: "/tmp/pso/apple-gpu",
+        archive_files: 3,
+        index_files: 3,
+        indexed_keys: 42,
+        total_archive_bytes: 123456,
+        prewarmed_manifest_digests: [h(1), h(2)],
+    }
+    assert decode_device_summary_json(encode_device_summary_json(dev))? == dev
+
+    let rep = ExportPsoManifestReport {
+        recipes_written: 10,
+        recipes_skipped_missing_blobs: 1,
+        blobs_copied: 15,
+        bytes_copied: 9999,
+        content_digest: h(77),
+    }
+    assert decode_export_report_json(encode_export_report_json(rep))? == rep
+}

@@ -1,0 +1,835 @@
+namespace pso_manifest
+
+/// Filename of the framed append-only PSO recipe log inside a manifest directory.
+pub const RECORDS_FILE: str = "records.p2m"
+pub const RECORD_VERSION: u8 = 1
+pub const KIND_COMPUTE: u8 = 1
+pub const KIND_GRAPHICS: u8 = 2
+pub const KIND_MESH: u8 = 3
+pub const KIND_GRAPHICS_ICB: u8 = 4
+pub const KIND_MESH_ICB: u8 = 5
+pub const KIND_GEOMETRY: u8 = 6
+pub const KIND_TESSELLATION: u8 = 7
+pub const KIND_RAYTRACING: u8 = 8
+pub const KIND_SM13: u8 = 9
+pub const KIND_OPENGL: u8 = 10
+pub const KIND_VULKAN: u8 = 11
+
+/// Typed error returned by pure manifest, archive-index, and JSON codecs.
+@derive(Eq, Show)
+pub enum ManifestError {
+    InvalidFormat { message: str }
+    InvalidJson { message: str }
+    UnsupportedVersion { message: str }
+    Validation { message: str }
+    ChecksumMismatch { message: str }
+    InvalidPath { message: str }
+}
+
+pub fn ManifestError.message(e: ManifestError) -> str {
+    match e {
+        .InvalidFormat { message } => message.clone()
+        .InvalidJson { message } => message.clone()
+        .UnsupportedVersion { message } => message.clone()
+        .Validation { message } => message.clone()
+        .ChecksumMismatch { message } => message.clone()
+        .InvalidPath { message } => message.clone()
+    }
+}
+
+priv fn fmt_err(message: str) -> ManifestError {
+    .InvalidFormat { message: message.clone() }
+}
+
+priv fn val_err(message: str) -> ManifestError {
+    .Validation { message: message.clone() }
+}
+
+priv fn ver_err(message: str) -> ManifestError {
+    .UnsupportedVersion { message: message.clone() }
+}
+
+priv fn json_err(message: str) -> ManifestError {
+    .InvalidJson { message: message.clone() }
+}
+
+// ---- Shared `records.p2m` binary codec helpers (u32-length strings) ----
+
+priv fn bw_bool(mut w: std.bytes.Bytes, v: bool) {
+    w.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+priv fn bw_i32(mut w: std.bytes.Bytes, v: i32) {
+    port_bytes.append_u32_le(mut w, v.to_u32())
+}
+
+priv fn bw_u32(mut w: std.bytes.Bytes, v: u32) {
+    port_bytes.append_u32_le(mut w, v)
+}
+
+priv fn bw_u128(mut w: std.bytes.Bytes, v: shader_types.Hash128) {
+    v.append_le(mut w)
+}
+
+priv fn bw_opt_u128(mut w: std.bytes.Bytes, v: Option<shader_types.Hash128>) {
+    match v {
+        .Some(x) => {
+            w.push_byte(1u8)
+            x.append_le(mut w)
+        }
+        .None => w.push_byte(0u8)
+    }
+}
+
+priv fn bw_str(mut w: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    bw_u32(mut w, raw.len().to_u32())
+    w.push_bytes(raw)
+}
+
+priv fn bw_u32_slice(mut w: std.bytes.Bytes, xs: [u32]) {
+    bw_u32(mut w, xs.len().to_u32())
+    for i in 0u64..xs.len() {
+        bw_u32(mut w, xs[i])
+    }
+}
+
+priv fn br_u8(mut r: port_bytes.Reader) -> u8 fails { ManifestError } {
+    try { r.u8()? } catch { _ => fail fmt_err("pso manifest: truncated record") }
+}
+
+priv fn br_bool(mut r: port_bytes.Reader) -> bool fails { ManifestError } {
+    match br_u8(mut r)? {
+        0 => false
+        1 => true
+        v => fail fmt_err("pso manifest: invalid bool $v")
+    }
+}
+
+priv fn br_i32(mut r: port_bytes.Reader) -> i32 fails { ManifestError } {
+    try { r.i32_le()? } catch { _ => fail fmt_err("pso manifest: truncated record") }
+}
+
+priv fn br_u32(mut r: port_bytes.Reader) -> u32 fails { ManifestError } {
+    try { r.u32_le()? } catch { _ => fail fmt_err("pso manifest: truncated record") }
+}
+
+priv fn br_u128(mut r: port_bytes.Reader) -> shader_types.Hash128 fails { ManifestError } {
+    try { shader_types.read_hash128_le(mut r)? } catch {
+        _ => fail fmt_err("pso manifest: truncated record")
+    }
+}
+
+priv fn br_opt_u128(mut r: port_bytes.Reader) -> Option<shader_types.Hash128> fails { ManifestError } {
+    if br_bool(mut r)? { .Some(br_u128(mut r)?) } else { .None }
+}
+
+priv fn br_string(mut r: port_bytes.Reader) -> str fails { ManifestError } {
+    let len = br_u32(mut r)?.to_u64()
+    if len > 4096 { fail fmt_err("pso manifest: string too long") }
+    let slice = try { r.take(len)? } catch {
+        _ => fail fmt_err("pso manifest: truncated record")
+    }
+    try { std.text.from_utf8_slice(slice)? } catch {
+        std.Malformed { .. } => fail fmt_err("pso manifest: invalid utf8")
+    }
+}
+
+priv fn br_u32_vec(mut r: port_bytes.Reader, max_len: u64) -> Vec<u32> fails { ManifestError } {
+    let len = br_u32(mut r)?.to_u64()
+    if len > max_len { fail fmt_err("pso manifest: vector too large") }
+    if len * 4 > r.remaining() { fail fmt_err("pso manifest: truncated record") }
+    let out: Vec<u32> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        out.push(br_u32(mut r)?)
+    }
+    out
+}
+
+/// Portable mirror of `D3D12_RENDER_TARGET_BLEND_DESC`.
+@derive(Copy, Eq, Hash, Show, Default)
+pub struct PortableRtBlendDesc {
+    pub blend_enable: i32 = 0
+    pub logic_op_enable: i32 = 0
+    pub src_blend: u32 = 0
+    pub dest_blend: u32 = 0
+    pub blend_op: u32 = 0
+    pub src_blend_alpha: u32 = 0
+    pub dest_blend_alpha: u32 = 0
+    pub blend_op_alpha: u32 = 0
+    pub logic_op: u32 = 0
+    pub render_target_write_mask: u8 = 0
+}
+
+/// Portable mirror of `D3D12_BLEND_DESC`.
+@derive(Eq, Hash, Show)
+pub struct PortableBlendDesc {
+    pub alpha_to_coverage_enable: i32
+    pub independent_blend_enable: i32
+    pub render_target: [PortableRtBlendDesc; 8]
+}
+
+pub fn PortableBlendDesc.default() -> PortableBlendDesc {
+    PortableBlendDesc {
+        alpha_to_coverage_enable: 0,
+        independent_blend_enable: 0,
+        render_target: [PortableRtBlendDesc {}; 8],
+    }
+}
+
+priv fn bw_blend(mut w: std.bytes.Bytes, b: PortableBlendDesc) {
+    bw_i32(mut w, b.alpha_to_coverage_enable)
+    bw_i32(mut w, b.independent_blend_enable)
+    for i in 0u64..8u64 {
+        let rt = b.render_target[i]
+        bw_i32(mut w, rt.blend_enable)
+        bw_i32(mut w, rt.logic_op_enable)
+        bw_u32(mut w, rt.src_blend)
+        bw_u32(mut w, rt.dest_blend)
+        bw_u32(mut w, rt.blend_op)
+        bw_u32(mut w, rt.src_blend_alpha)
+        bw_u32(mut w, rt.dest_blend_alpha)
+        bw_u32(mut w, rt.blend_op_alpha)
+        bw_u32(mut w, rt.logic_op)
+        w.push_byte(rt.render_target_write_mask)
+    }
+}
+
+priv fn br_blend(mut r: port_bytes.Reader) -> PortableBlendDesc fails { ManifestError } {
+    let alpha_to_coverage_enable = br_i32(mut r)?
+    let independent_blend_enable = br_i32(mut r)?
+    let render_target: [PortableRtBlendDesc; 8] = [PortableRtBlendDesc {}; 8]
+    for i in 0u64..8u64 {
+        render_target[i] = PortableRtBlendDesc {
+            blend_enable: br_i32(mut r)?,
+            logic_op_enable: br_i32(mut r)?,
+            src_blend: br_u32(mut r)?,
+            dest_blend: br_u32(mut r)?,
+            blend_op: br_u32(mut r)?,
+            src_blend_alpha: br_u32(mut r)?,
+            dest_blend_alpha: br_u32(mut r)?,
+            blend_op_alpha: br_u32(mut r)?,
+            logic_op: br_u32(mut r)?,
+            render_target_write_mask: br_u8(mut r)?,
+        }
+    }
+    PortableBlendDesc { alpha_to_coverage_enable, independent_blend_enable, render_target }
+}
+
+priv fn bw_input_layout(mut w: std.bytes.Bytes, layout: [shader_types.InputElement]) {
+    bw_u32(mut w, layout.len().to_u32())
+    for i in 0u64..layout.len() {
+        let e = layout[i]
+        bw_str(mut w, e.semantic_name)
+        bw_u32(mut w, e.semantic_index)
+        bw_u32(mut w, e.format)
+        bw_u32(mut w, e.input_slot)
+        bw_u32(mut w, e.aligned_byte_offset)
+        bw_u32(mut w, e.input_slot_class)
+        bw_u32(mut w, e.instance_data_step_rate)
+    }
+}
+
+priv fn br_input_layout(mut r: port_bytes.Reader) -> Vec<shader_types.InputElement> fails { ManifestError } {
+    let len = br_u32(mut r)?.to_u64()
+    if len > 256 { fail fmt_err("pso manifest: input layout too large") }
+    let out: Vec<shader_types.InputElement> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        out.push(shader_types.InputElement {
+            semantic_name: br_string(mut r)?,
+            semantic_index: br_u32(mut r)?,
+            format: br_u32(mut r)?,
+            input_slot: br_u32(mut r)?,
+            aligned_byte_offset: br_u32(mut r)?,
+            input_slot_class: br_u32(mut r)?,
+            instance_data_step_rate: br_u32(mut r)?,
+        })
+    }
+    out
+}
+
+/// One portable, GPU- and OS-independent pipeline state recipe
+/// (mirrors `dxil_metal::pso_manifest::PsoRecipe`).
+@derive(Eq, Show)
+pub enum PsoRecipe {
+    Sm13 {
+        state: Box<Sm13Recipe>
+    }
+    OpenGl {
+        state: Box<OpenGlRecipe>
+    }
+    Vulkan {
+        state: Box<VulkanRecipe>
+    }
+    Raytracing {
+        state: Box<RayStateRecipe>
+    }
+    Compute {
+        rs_hash: shader_types.Hash128
+        cs_hash: shader_types.Hash128
+        pin_tg: bool
+        immut_opt: bool
+    }
+    Graphics {
+        rs_hash: shader_types.Hash128
+        vs_hash: shader_types.Hash128
+        ps_hash: Option<shader_types.Hash128>
+        blend: PortableBlendDesc
+        sample_mask: u32
+        input_layout: Vec<shader_types.InputElement>
+        strip_cut: u32
+        topology_type: u32
+        rtv_formats: Vec<u32>
+        dsv_format: u32
+        sample_count: u32
+        lazy_icb: bool
+        with_icb: bool
+        immut_opt: bool
+        pso_opt_v2: bool
+    }
+    Mesh {
+        rs_hash: shader_types.Hash128
+        as_hash: Option<shader_types.Hash128>
+        ms_hash: shader_types.Hash128
+        ps_hash: Option<shader_types.Hash128>
+        blend: PortableBlendDesc
+        sample_mask: u32
+        rtv_formats: Vec<u32>
+        dsv_format: u32
+        sample_count: u32
+        with_icb: bool
+        immut_opt: bool
+        pso_opt_v2: bool
+    }
+    Geometry {
+        rs_hash: shader_types.Hash128
+        vs_hash: shader_types.Hash128
+        gs_hash: shader_types.Hash128
+        ps_hash: Option<shader_types.Hash128>
+        blend: PortableBlendDesc
+        sample_mask: u32
+        input_layout: Vec<shader_types.InputElement>
+        strip_cut: u32
+        topology_type: u32
+        rtv_formats: Vec<u32>
+        dsv_format: u32
+        sample_count: u32
+        immut_opt: bool
+        pso_opt_v2: bool
+    }
+    Tessellation {
+        rs_hash: shader_types.Hash128
+        vs_hash: shader_types.Hash128
+        hs_hash: shader_types.Hash128
+        ds_hash: shader_types.Hash128
+        gs_hash: Option<shader_types.Hash128>
+        ps_hash: Option<shader_types.Hash128>
+        blend: PortableBlendDesc
+        sample_mask: u32
+        input_layout: Vec<shader_types.InputElement>
+        strip_cut: u32
+        topology_type: u32
+        rtv_formats: Vec<u32>
+        dsv_format: u32
+        sample_count: u32
+        immut_opt: bool
+        pso_opt_v2: bool
+    }
+}
+
+/// One decoded record from `records.p2m` along with its deterministic portable key.
+@derive(Eq, Show)
+pub struct PsoManifestEntry {
+    pub key: shader_types.Hash128
+    pub recipe: PsoRecipe
+}
+
+/// Result of parsing a framed `records.p2m` byte buffer.
+@derive(Eq, Show)
+pub struct ParsedRecords {
+    pub entries: Vec<PsoManifestEntry>
+    pub clean_tail: bool
+}
+
+/// Human-readable pipeline kind tag.
+pub fn PsoRecipe.kind_name(r: PsoRecipe) -> str {
+    match r {
+        .Compute { .. } => "compute"
+        .Graphics { with_icb, .. } => if with_icb { "graphics_icb" } else { "graphics" }
+        .Mesh { with_icb, .. } => if with_icb { "mesh_icb" } else { "mesh" }
+        .Geometry { .. } => "geometry"
+        .Tessellation { .. } => "tessellation"
+        .Raytracing { .. } => "raytracing"
+        .OpenGl { .. } => "opengl"
+        .Vulkan { .. } => "vulkan"
+        .Sm13 { .. } => "sm13"
+    }
+}
+
+/// Global RTS0 blob hash, or zero for recipes without a global signature.
+pub fn PsoRecipe.root_sig_hash(r: PsoRecipe) -> shader_types.Hash128 {
+    match r {
+        .Raytracing { state } => state.view().global_rs ?? shader_types.Hash128.zero()
+        .Sm13 { .. } | .OpenGl { .. } | .Vulkan { .. } => shader_types.Hash128.zero()
+        .Compute { rs_hash, .. }
+        | .Graphics { rs_hash, .. }
+        | .Mesh { rs_hash, .. }
+        | .Geometry { rs_hash, .. }
+        | .Tessellation { rs_hash, .. } => rs_hash
+    }
+}
+
+/// All content-addressed blob hashes referenced by this recipe (in canonical traversal order).
+pub fn PsoRecipe.blob_hashes(r: PsoRecipe) -> Vec<shader_types.Hash128> {
+    let out: Vec<shader_types.Hash128> = Vec.with_capacity(6)
+    match r {
+        .Raytracing { state } => state.view().collect_blob_hashes(mut out)
+        .Sm13 { state } => {
+            let s = state.view()
+            out.push(s.vs.hash)
+            out.push(s.ps.hash)
+        }
+        .OpenGl { state } => state.view().collect_blob_hashes(mut out)
+        .Vulkan { state } => state.view().collect_blob_hashes(mut out)
+        .Compute { rs_hash, cs_hash, .. } => {
+            out.push(rs_hash)
+            out.push(cs_hash)
+        }
+        .Graphics { rs_hash, vs_hash, ps_hash, .. } => {
+            out.push(rs_hash)
+            out.push(vs_hash)
+            if ps_hash is .Some(h) { out.push(h) }
+        }
+        .Mesh { rs_hash, as_hash, ms_hash, ps_hash, .. } => {
+            out.push(rs_hash)
+            if as_hash is .Some(h) { out.push(h) }
+            out.push(ms_hash)
+            if ps_hash is .Some(h) { out.push(h) }
+        }
+        .Geometry { rs_hash, vs_hash, gs_hash, ps_hash, .. } => {
+            out.push(rs_hash)
+            out.push(vs_hash)
+            out.push(gs_hash)
+            if ps_hash is .Some(h) { out.push(h) }
+        }
+        .Tessellation { rs_hash, vs_hash, hs_hash, ds_hash, gs_hash, ps_hash, .. } => {
+            out.push(rs_hash)
+            out.push(vs_hash)
+            out.push(hs_hash)
+            out.push(ds_hash)
+            if gs_hash is .Some(h) { out.push(h) }
+            if ps_hash is .Some(h) { out.push(h) }
+        }
+    }
+    out
+}
+
+/// Primary pipeline key used for compiler selection and renderer attribution
+/// (groups lazy ICB variants with their primary counterpart).
+pub fn PsoRecipe.renderer_key(r: PsoRecipe) -> shader_types.Hash128 {
+    match r {
+        .Graphics {
+            rs_hash, vs_hash, ps_hash, blend, sample_mask, input_layout,
+            strip_cut, topology_type, rtv_formats, dsv_format, sample_count,
+            lazy_icb, immut_opt, pso_opt_v2, ..
+        } => {
+            let primary = PsoRecipe.Graphics {
+                rs_hash,
+                vs_hash,
+                ps_hash,
+                blend: blend.clone(),
+                sample_mask,
+                input_layout: input_layout.clone(),
+                strip_cut,
+                topology_type,
+                rtv_formats: rtv_formats.clone(),
+                dsv_format,
+                sample_count,
+                lazy_icb,
+                with_icb: !lazy_icb,
+                immut_opt,
+                pso_opt_v2,
+            }
+            let payload = encode_recipe(primary)
+            shader_types.hash128(payload)
+        }
+        .Mesh {
+            rs_hash, as_hash, ms_hash, ps_hash, blend, sample_mask,
+            rtv_formats, dsv_format, sample_count, immut_opt, pso_opt_v2, ..
+        } => {
+            let primary = PsoRecipe.Mesh {
+                rs_hash,
+                as_hash,
+                ms_hash,
+                ps_hash,
+                blend: blend.clone(),
+                sample_mask,
+                rtv_formats: rtv_formats.clone(),
+                dsv_format,
+                sample_count,
+                with_icb: false,
+                immut_opt,
+                pso_opt_v2,
+            }
+            let payload = encode_recipe(primary)
+            shader_types.hash128(payload)
+        }
+        _ => {
+            let payload = encode_recipe(r)
+            shader_types.hash128(payload)
+        }
+    }
+}
+
+/// Encode one `PsoRecipe` into its deterministic `records.p2m` v1 payload bytes.
+pub fn encode_recipe(recipe: PsoRecipe) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_byte(RECORD_VERSION)
+    match recipe {
+        .Sm13 { state } => return state.view().payload()
+        .OpenGl { state } => {
+            w.push_byte(KIND_OPENGL)
+            encode_opengl_recipe(state.view(), mut w)
+        }
+        .Vulkan { state } => {
+            w.push_byte(KIND_VULKAN)
+            encode_vulkan_recipe(state.view(), mut w)
+        }
+        .Raytracing { state } => {
+            w.push_byte(KIND_RAYTRACING)
+            encode_ray_recipe(state.view(), mut w)
+        }
+        .Compute { rs_hash, cs_hash, pin_tg, immut_opt } => {
+            w.push_byte(KIND_COMPUTE)
+            bw_u128(mut w, rs_hash)
+            bw_u128(mut w, cs_hash)
+            bw_bool(mut w, pin_tg)
+            bw_bool(mut w, immut_opt)
+        }
+        .Graphics {
+            rs_hash, vs_hash, ps_hash, blend, sample_mask, input_layout,
+            strip_cut, topology_type, rtv_formats, dsv_format, sample_count,
+            lazy_icb, with_icb, immut_opt, pso_opt_v2,
+        } => {
+            w.push_byte(if with_icb { KIND_GRAPHICS_ICB } else { KIND_GRAPHICS })
+            bw_u128(mut w, rs_hash)
+            bw_u128(mut w, vs_hash)
+            bw_opt_u128(mut w, ps_hash)
+            bw_blend(mut w, blend)
+            bw_u32(mut w, sample_mask)
+            bw_input_layout(mut w, input_layout)
+            bw_u32(mut w, strip_cut)
+            bw_u32(mut w, topology_type)
+            bw_u32_slice(mut w, rtv_formats)
+            bw_u32(mut w, dsv_format)
+            bw_u32(mut w, sample_count)
+            bw_bool(mut w, lazy_icb)
+            bw_bool(mut w, immut_opt)
+            bw_bool(mut w, pso_opt_v2)
+        }
+        .Mesh {
+            rs_hash, as_hash, ms_hash, ps_hash, blend, sample_mask,
+            rtv_formats, dsv_format, sample_count, with_icb, immut_opt, pso_opt_v2,
+        } => {
+            w.push_byte(if with_icb { KIND_MESH_ICB } else { KIND_MESH })
+            bw_u128(mut w, rs_hash)
+            bw_opt_u128(mut w, as_hash)
+            bw_u128(mut w, ms_hash)
+            bw_opt_u128(mut w, ps_hash)
+            bw_blend(mut w, blend)
+            bw_u32(mut w, sample_mask)
+            bw_u32_slice(mut w, rtv_formats)
+            bw_u32(mut w, dsv_format)
+            bw_u32(mut w, sample_count)
+            bw_bool(mut w, immut_opt)
+            bw_bool(mut w, pso_opt_v2)
+        }
+        .Geometry {
+            rs_hash, vs_hash, gs_hash, ps_hash, blend, sample_mask, input_layout,
+            strip_cut, topology_type, rtv_formats, dsv_format, sample_count,
+            immut_opt, pso_opt_v2,
+        } => {
+            w.push_byte(KIND_GEOMETRY)
+            bw_u128(mut w, rs_hash)
+            bw_u128(mut w, vs_hash)
+            bw_u128(mut w, gs_hash)
+            bw_opt_u128(mut w, ps_hash)
+            bw_blend(mut w, blend)
+            bw_u32(mut w, sample_mask)
+            bw_input_layout(mut w, input_layout)
+            bw_u32(mut w, strip_cut)
+            bw_u32(mut w, topology_type)
+            bw_u32_slice(mut w, rtv_formats)
+            bw_u32(mut w, dsv_format)
+            bw_u32(mut w, sample_count)
+            bw_bool(mut w, immut_opt)
+            bw_bool(mut w, pso_opt_v2)
+        }
+        .Tessellation {
+            rs_hash, vs_hash, hs_hash, ds_hash, gs_hash, ps_hash, blend, sample_mask,
+            input_layout, strip_cut, topology_type, rtv_formats, dsv_format,
+            sample_count, immut_opt, pso_opt_v2,
+        } => {
+            w.push_byte(KIND_TESSELLATION)
+            bw_u128(mut w, rs_hash)
+            bw_u128(mut w, vs_hash)
+            bw_u128(mut w, hs_hash)
+            bw_u128(mut w, ds_hash)
+            bw_opt_u128(mut w, gs_hash)
+            bw_opt_u128(mut w, ps_hash)
+            bw_blend(mut w, blend)
+            bw_u32(mut w, sample_mask)
+            bw_input_layout(mut w, input_layout)
+            bw_u32(mut w, strip_cut)
+            bw_u32(mut w, topology_type)
+            bw_u32_slice(mut w, rtv_formats)
+            bw_u32(mut w, dsv_format)
+            bw_u32(mut w, sample_count)
+            bw_bool(mut w, immut_opt)
+            bw_bool(mut w, pso_opt_v2)
+        }
+    }
+    std.bytes.Bytes.into_vec(move w)
+}
+
+/// Frame an encoded recipe payload as `u32 len | payload | u64 xxh64(payload, 0)`.
+pub fn encode_framed_payload(payload: [u8]) -> Vec<u8> {
+    let rec = std.bytes.Bytes.with_capacity(payload.len() + 12)
+    port_bytes.append_u32_le(mut rec, payload.len().to_u32())
+    rec.push_bytes(payload)
+    port_bytes.append_u64_le(mut rec, shader_types.xxh64(payload, 0))
+    std.bytes.Bytes.into_vec(move rec)
+}
+
+/// Decode one unframed recipe payload into a `PsoManifestEntry`.
+pub fn decode_recipe(payload: [u8]) -> PsoManifestEntry fails { ManifestError } {
+    let key = shader_types.hash128(payload)
+    let r = port_bytes.Reader.new(payload)
+    if br_u8(mut r)? != RECORD_VERSION {
+        fail ver_err("pso manifest: unsupported version")
+    }
+    let kind = br_u8(mut r)?
+    let recipe: PsoRecipe = if kind == KIND_OPENGL {
+        .OpenGl { state: Box.new(decode_opengl_recipe(mut r)?) }
+    } else if kind == KIND_VULKAN {
+        .Vulkan { state: Box.new(decode_vulkan_recipe(mut r)?) }
+    } else if kind == KIND_RAYTRACING {
+        .Raytracing { state: Box.new(decode_ray_recipe(mut r)?) }
+    } else if kind == KIND_SM13 {
+        .Sm13 { state: Box.new(decode_sm13_recipe(mut r)?) }
+    } else if kind == KIND_COMPUTE {
+        .Compute {
+            rs_hash: br_u128(mut r)?,
+            cs_hash: br_u128(mut r)?,
+            pin_tg: br_bool(mut r)?,
+            immut_opt: br_bool(mut r)?,
+        }
+    } else if kind == KIND_GRAPHICS || kind == KIND_GRAPHICS_ICB {
+        let rs_hash = br_u128(mut r)?
+        let vs_hash = br_u128(mut r)?
+        let ps_hash = br_opt_u128(mut r)?
+        let blend = br_blend(mut r)?
+        let sample_mask = br_u32(mut r)?
+        let input_layout = br_input_layout(mut r)?
+        let strip_cut = br_u32(mut r)?
+        let topology_type = br_u32(mut r)?
+        let rtv_formats = br_u32_vec(mut r, 16)?
+        let dsv_format = br_u32(mut r)?
+        let sample_count = br_u32(mut r)?
+        let lazy_icb = br_bool(mut r)?
+        let immut_opt = br_bool(mut r)?
+        let pso_opt_v2 = br_bool(mut r)?
+        .Graphics {
+            rs_hash, vs_hash, ps_hash, blend, sample_mask, input_layout,
+            strip_cut, topology_type, rtv_formats, dsv_format, sample_count,
+            lazy_icb,
+            with_icb: kind == KIND_GRAPHICS_ICB || !lazy_icb,
+            immut_opt, pso_opt_v2,
+        }
+    } else if kind == KIND_MESH || kind == KIND_MESH_ICB {
+        .Mesh {
+            rs_hash: br_u128(mut r)?,
+            as_hash: br_opt_u128(mut r)?,
+            ms_hash: br_u128(mut r)?,
+            ps_hash: br_opt_u128(mut r)?,
+            blend: br_blend(mut r)?,
+            sample_mask: br_u32(mut r)?,
+            rtv_formats: br_u32_vec(mut r, 16)?,
+            dsv_format: br_u32(mut r)?,
+            sample_count: br_u32(mut r)?,
+            with_icb: kind == KIND_MESH_ICB,
+            immut_opt: br_bool(mut r)?,
+            pso_opt_v2: br_bool(mut r)?,
+        }
+    } else if kind == KIND_GEOMETRY {
+        .Geometry {
+            rs_hash: br_u128(mut r)?,
+            vs_hash: br_u128(mut r)?,
+            gs_hash: br_u128(mut r)?,
+            ps_hash: br_opt_u128(mut r)?,
+            blend: br_blend(mut r)?,
+            sample_mask: br_u32(mut r)?,
+            input_layout: br_input_layout(mut r)?,
+            strip_cut: br_u32(mut r)?,
+            topology_type: br_u32(mut r)?,
+            rtv_formats: br_u32_vec(mut r, 16)?,
+            dsv_format: br_u32(mut r)?,
+            sample_count: br_u32(mut r)?,
+            immut_opt: br_bool(mut r)?,
+            pso_opt_v2: br_bool(mut r)?,
+        }
+    } else if kind == KIND_TESSELLATION {
+        .Tessellation {
+            rs_hash: br_u128(mut r)?,
+            vs_hash: br_u128(mut r)?,
+            hs_hash: br_u128(mut r)?,
+            ds_hash: br_u128(mut r)?,
+            gs_hash: br_opt_u128(mut r)?,
+            ps_hash: br_opt_u128(mut r)?,
+            blend: br_blend(mut r)?,
+            sample_mask: br_u32(mut r)?,
+            input_layout: br_input_layout(mut r)?,
+            strip_cut: br_u32(mut r)?,
+            topology_type: br_u32(mut r)?,
+            rtv_formats: br_u32_vec(mut r, 16)?,
+            dsv_format: br_u32(mut r)?,
+            sample_count: br_u32(mut r)?,
+            immut_opt: br_bool(mut r)?,
+            pso_opt_v2: br_bool(mut r)?,
+        }
+    } else {
+        fail fmt_err("pso manifest: unknown kind $kind")
+    }
+    if !r.is_empty() {
+        fail fmt_err("pso manifest: trailing bytes")
+    }
+    PsoManifestEntry { key, recipe }
+}
+
+/// Parse framed `records.p2m` bytes; stops cleanly at the first torn or corrupt tail record.
+pub fn parse_records(bytes: [u8]) -> ParsedRecords {
+    let out: Vec<PsoManifestEntry> = []
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        if bytes.len() - pos < 4 {
+            return ParsedRecords { entries: out, clean_tail: false }
+        }
+        let len = std.bytes.load_u32_le(bytes, pos).to_u64()
+        let frame_tail = len + 12
+        if frame_tail > bytes.len() - pos {
+            return ParsedRecords { entries: out, clean_tail: false }
+        }
+        let payload = bytes[pos + 4..pos + 4 + len]
+        let sum = std.bytes.load_u64_le(bytes, pos + 4 + len)
+        if shader_types.xxh64(payload, 0) != sum {
+            return ParsedRecords { entries: out, clean_tail: false }
+        }
+        let decoded = try decode_recipe(payload)
+        match decoded {
+            .Ok(entry) => out.push(entry)
+            .Err(_) => return ParsedRecords { entries: out, clean_tail: false }
+        }
+        pos += frame_tail
+    }
+    ParsedRecords { entries: out, clean_tail: true }
+}
+
+/// Deterministic content digest over the sorted set of unique recipe keys.
+/// Invariant to record order, duplicates, and torn tails; returns zero for an empty set.
+pub fn compute_keys_digest(keys: [shader_types.Hash128]) -> shader_types.Hash128 {
+    if keys.is_empty() {
+        return shader_types.Hash128.zero()
+    }
+    let sorted: Vec<shader_types.Hash128> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        sorted.push(keys[i])
+    }
+    sorted.sort_unstable()
+    sorted.dedup()
+    let k = shader_types.KeyHasher.new("dxil-metal/pso-manifest-digest/v1")
+    k.u64(sorted.len())
+    for i in 0u64..sorted.len() {
+        k.u128(sorted[i])
+    }
+    k.finish()
+}
+
+/// Deterministic content digest over the unique recipe keys in `entries`.
+pub fn compute_entries_digest(entries: [PsoManifestEntry]) -> shader_types.Hash128 {
+    let keys: Vec<shader_types.Hash128> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        keys.push(entries[i].key)
+    }
+    compute_keys_digest(keys)
+}
+
+/// Content-addressed blob relative path (`blobs/<xx>/<hash128>.bin`).
+pub fn blob_rel_path(hash: shader_types.Hash128) -> str {
+    let hex = hash.to_hex()
+    let shard = hash.shard_prefix()
+    "blobs/$shard/$hex.bin"
+}
+
+/// Content-addressed blob path inside a manifest directory.
+pub fn blob_path(dir: str, hash: shader_types.Hash128) -> str {
+    shader_types.join_path(dir, blob_rel_path(hash))
+}
+
+/// Sanitize an application id for use as a per-game manifest subdirectory.
+pub fn sanitize_app_id(id: str) -> str {
+    let trimmed = id.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for cp in trimmed.chars() {
+        if cp < 128u32 {
+            let b = cp.to_u8()
+            if std.text.is_ascii_alnum(b) || b == '-' || b == '_' {
+                out.push_byte(std.text.ascii_lower(b))
+            } else if out.is_empty() || out.byte(out.len() - 1) != '-' {
+                out.push_byte('-')
+            }
+        } else if out.is_empty() || out.byte(out.len() - 1) != '-' {
+            out.push_byte('-')
+        }
+    }
+    let s = std.text.from_utf8_lossy(out.view_of())
+    let cleaned = std.text.trim_matches(s, "-")
+    if cleaned.is_empty() { "default" } else { cleaned }
+}
+
+/// Canonical per-game PSO manifest directory under a Tier-2 PSO cache root.
+pub fn per_game_manifest_dir(pso_cache_root: str, app_id: str) -> str {
+    shader_types.join_path(shader_types.join_path(pso_cache_root, "pso_manifests"), sanitize_app_id(app_id))
+}
+
+/// Canonical per-game Tier-1 shader manifest directory under a Tier-1 shader cache root.
+pub fn per_game_shader_manifest_dir(shader_cache_root: str, app_id: str) -> str {
+    shader_types.join_path(shader_types.join_path(shader_cache_root, "manifests"), sanitize_app_id(app_id))
+}
+
+/// Validate that `rel` is a non-empty, strictly relative POSIX path with no `..`, NUL,
+/// or leading `/` segments (matching `open_regular_file_nofollow`'s path check).
+/// Callers performing actual disk IO must additionally enforce `O_NOFOLLOW` / `lstat`
+/// (e.g. via `std.sys.Fs.read_regular_bounded_nofollow`).
+pub fn validate_relative_path(rel: str) fails { ManifestError } {
+    if rel.is_empty() {
+        fail .InvalidPath { message: "empty relative path" }
+    }
+    if rel.starts_with("/") || shader_types.has_nul_byte(rel) {
+        fail .InvalidPath { message: "path leaves the manifest root" }
+    }
+    let parts = rel.split("/")
+    let saw_normal = false
+    for i in 0u64..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            fail .InvalidPath { message: "path leaves the manifest root" }
+        }
+        saw_normal = true
+    }
+    if !saw_normal {
+        fail .InvalidPath { message: "empty relative path" }
+    }
+}

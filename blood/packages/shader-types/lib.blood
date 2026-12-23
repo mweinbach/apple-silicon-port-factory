@@ -1,0 +1,658 @@
+namespace shader_types
+
+/// `MTLLanguageVersion4_0` (`4 << 16`).
+pub const MTL_LANGUAGE_VERSION_4_0: u64 = 0x0004_0000
+
+/// `MTLLanguageVersion4_1` (`(4 << 16) + 1`, macOS 27 / iOS 27).
+pub const MTL_LANGUAGE_VERSION_4_1: u64 = 0x0004_0001
+
+/// Default minimum macOS deployment target emitted for Metal libraries.
+pub const DEFAULT_MIN_MACOS: str = "27.0.0"
+
+/// Current typed-buffer cache-key revision salt.
+pub const TYPED_BUFFER_REVISION: str = "air-tbuf/v8"
+
+/// Entry point name emitted by stage-in synthesis.
+pub const STAGE_IN_FUNCTION_NAME: str = "irconverter_stage_in_shader"
+
+/// Reserved Metal entry point name for standalone ordered fragment shaders.
+pub const STANDALONE_ORDERED_FRAGMENT_ENTRY: str = "pf_standalone_ordered_fragment_v1"
+
+/// Legacy `.aw2s` v2 cache-entry magic (no recorded producer tag).
+pub const AW2_ENTRY_MAGIC_V2: [u8; 8] = b"AW2SHC02"
+
+/// `.aw2s` v3 cache-entry magic (includes producer tag).
+pub const AW2_ENTRY_MAGIC_V3: [u8; 8] = b"AW2SHC03"
+
+/// `.aw2s` v4 cache-entry magic (includes producer tag and typed native bindings).
+pub const AW2_ENTRY_MAGIC_V4: [u8; 8] = b"AW2SHC04"
+
+/// `.aw2e` v3 negative-cache (failure) entry magic.
+pub const AW2_FAILURE_MAGIC_V3: [u8; 8] = b"AW2SHE03"
+
+/// Environment variable names used by pure config/policy parsers.
+pub const ENV_SHADER_PROFILE: str = "PORT_SHADER_PROFILE"
+pub const ENV_SHADER_COMPILER: str = "PORT_SHADER_COMPILER"
+pub const ENV_SHADER_BACKEND: str = "PORT_SHADER_BACKEND"
+pub const ENV_SHADER_BACKEND_LEGACY: str = "AW2_SHADER_BACKEND"
+pub const ENV_SHADER_CACHE: str = "PORT_SHADER_CACHE"
+pub const ENV_SHADER_CACHE_LEGACY: str = "AW2_SHADER_CACHE"
+pub const ENV_SHADER_CACHE_MEM_MB: str = "PORT_SHADER_CACHE_MEM_MB"
+pub const ENV_TRANSLATOR_HOME: str = "TRANSLATOR_HOME"
+pub const ENV_DRIVE_C_LEGACY: str = "AW2_DRIVE_C"
+pub const ENV_SHADER_TARGET: str = "PORT_SHADER_TARGET"
+pub const ENV_SHADER_FINGERPRINT: str = "PORT_SHADER_FINGERPRINT"
+pub const ENV_SHADER_FINGERPRINT_LEGACY: str = "AW2_SHADER_FINGERPRINT"
+pub const ENV_METAL41: str = "PORT_METAL41"
+pub const ENV_METAL41_SPIRV: str = "PORT_METAL41_SPIRV"
+pub const ENV_METAL41_RTZ_FP: str = "PORT_METAL41_RTZ_FP"
+pub const ENV_MTL_SHADER_VALIDATION: str = "MTL_SHADER_VALIDATION"
+
+/// `IRErrorCode` values carried by `ShaderError.Convert`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ErrorCode {
+    NoError
+    ShaderRequiresRootSignature
+    UnrecognizedRootSignatureDescriptor
+    UnrecognizedParameterTypeInRootSignature
+    ResourceNotReferencedByRootSignature
+    ShaderIncompatibleWithDualSourceBlending
+    UnsupportedWaveSize
+    UnsupportedInstruction
+    CompilationError
+    FailedToSynthesizeStageInFunction
+    FailedToSynthesizeStreamOutFunction
+    FailedToSynthesizeIndirectIntersectionFunction
+    UnableToVerifyModule
+    UnableToLinkModule
+    UnrecognizedDXILHeader
+    InvalidRaytracingAttribute
+    NullHullShaderInputOutputMismatch
+    InvalidRaytracingUserAttributeSize
+    IncorrectHitgroupType
+    FP64Usage
+    Unknown
+}
+
+pub fn ErrorCode.from_raw(v: u32) -> ErrorCode {
+    match v {
+        0 => .NoError
+        1 => .ShaderRequiresRootSignature
+        2 => .UnrecognizedRootSignatureDescriptor
+        3 => .UnrecognizedParameterTypeInRootSignature
+        4 => .ResourceNotReferencedByRootSignature
+        5 => .ShaderIncompatibleWithDualSourceBlending
+        6 => .UnsupportedWaveSize
+        7 => .UnsupportedInstruction
+        8 => .CompilationError
+        9 => .FailedToSynthesizeStageInFunction
+        10 => .FailedToSynthesizeStreamOutFunction
+        11 => .FailedToSynthesizeIndirectIntersectionFunction
+        12 => .UnableToVerifyModule
+        13 => .UnableToLinkModule
+        14 => .UnrecognizedDXILHeader
+        15 => .InvalidRaytracingAttribute
+        16 => .NullHullShaderInputOutputMismatch
+        17 => .InvalidRaytracingUserAttributeSize
+        18 => .IncorrectHitgroupType
+        19 => .FP64Usage
+        _ => .Unknown
+    }
+}
+
+pub fn ErrorCode.to_raw(c: ErrorCode) -> u32 {
+    match c {
+        .NoError => 0
+        .ShaderRequiresRootSignature => 1
+        .UnrecognizedRootSignatureDescriptor => 2
+        .UnrecognizedParameterTypeInRootSignature => 3
+        .ResourceNotReferencedByRootSignature => 4
+        .ShaderIncompatibleWithDualSourceBlending => 5
+        .UnsupportedWaveSize => 6
+        .UnsupportedInstruction => 7
+        .CompilationError => 8
+        .FailedToSynthesizeStageInFunction => 9
+        .FailedToSynthesizeStreamOutFunction => 10
+        .FailedToSynthesizeIndirectIntersectionFunction => 11
+        .UnableToVerifyModule => 12
+        .UnableToLinkModule => 13
+        .UnrecognizedDXILHeader => 14
+        .InvalidRaytracingAttribute => 15
+        .NullHullShaderInputOutputMismatch => 16
+        .InvalidRaytracingUserAttributeSize => 17
+        .IncorrectHitgroupType => 18
+        .FP64Usage => 19
+        .Unknown => 20
+    }
+}
+
+/// `IRShaderStage`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ShaderStage {
+    Invalid
+    Vertex
+    Fragment
+    Hull
+    Domain
+    Mesh
+    Amplification
+    Geometry
+    Compute
+    ClosestHit
+    Intersection
+    AnyHit
+    Miss
+    RayGeneration
+    Callable
+    StreamOut
+    StageIn
+}
+
+pub fn ShaderStage.from_raw(v: u32) -> ShaderStage {
+    match v {
+        1 => .Vertex
+        2 => .Fragment
+        3 => .Hull
+        4 => .Domain
+        5 => .Mesh
+        6 => .Amplification
+        7 => .Geometry
+        8 => .Compute
+        9 => .ClosestHit
+        10 => .Intersection
+        11 => .AnyHit
+        12 => .Miss
+        13 => .RayGeneration
+        14 => .Callable
+        15 => .StreamOut
+        16 => .StageIn
+        _ => .Invalid
+    }
+}
+
+pub fn ShaderStage.to_raw(s: ShaderStage) -> u32 {
+    match s {
+        .Invalid => 0
+        .Vertex => 1
+        .Fragment => 2
+        .Hull => 3
+        .Domain => 4
+        .Mesh => 5
+        .Amplification => 6
+        .Geometry => 7
+        .Compute => 8
+        .ClosestHit => 9
+        .Intersection => 10
+        .AnyHit => 11
+        .Miss => 12
+        .RayGeneration => 13
+        .Callable => 14
+        .StreamOut => 15
+        .StageIn => 16
+    }
+}
+
+pub fn ShaderStage.is_ray_tracing(s: ShaderStage) -> bool {
+    s is .ClosestHit | .Intersection | .AnyHit | .Miss | .RayGeneration | .Callable
+}
+
+pub fn ShaderStage.as_str(s: ShaderStage) -> str {
+    match s {
+        .Invalid => "Invalid"
+        .Vertex => "Vertex"
+        .Fragment => "Fragment"
+        .Hull => "Hull"
+        .Domain => "Domain"
+        .Mesh => "Mesh"
+        .Amplification => "Amplification"
+        .Geometry => "Geometry"
+        .Compute => "Compute"
+        .ClosestHit => "ClosestHit"
+        .Intersection => "Intersection"
+        .AnyHit => "AnyHit"
+        .Miss => "Miss"
+        .RayGeneration => "RayGeneration"
+        .Callable => "Callable"
+        .StreamOut => "StreamOut"
+        .StageIn => "StageIn"
+    }
+}
+
+/// DXIL shader kind (`DXIL::ShaderKind`, high 16 bits of the program version).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ProgramKind {
+    Pixel
+    Vertex
+    Geometry
+    Hull
+    Domain
+    Compute
+    Library
+    RayGeneration
+    Intersection
+    AnyHit
+    ClosestHit
+    Miss
+    Callable
+    Mesh
+    Amplification
+    Node
+    Unknown { raw: u16 }
+}
+
+pub fn ProgramKind.from_raw(v: u16) -> ProgramKind {
+    match v {
+        0 => .Pixel
+        1 => .Vertex
+        2 => .Geometry
+        3 => .Hull
+        4 => .Domain
+        5 => .Compute
+        6 => .Library
+        7 => .RayGeneration
+        8 => .Intersection
+        9 => .AnyHit
+        10 => .ClosestHit
+        11 => .Miss
+        12 => .Callable
+        13 => .Mesh
+        14 => .Amplification
+        15 => .Node
+        _ => .Unknown { raw: v }
+    }
+}
+
+pub fn ProgramKind.to_raw(k: ProgramKind) -> u16 {
+    match k {
+        .Pixel => 0
+        .Vertex => 1
+        .Geometry => 2
+        .Hull => 3
+        .Domain => 4
+        .Compute => 5
+        .Library => 6
+        .RayGeneration => 7
+        .Intersection => 8
+        .AnyHit => 9
+        .ClosestHit => 10
+        .Miss => 11
+        .Callable => 12
+        .Mesh => 13
+        .Amplification => 14
+        .Node => 15
+        .Unknown { raw } => raw
+    }
+}
+
+pub fn ProgramKind.short_name(k: ProgramKind) -> str {
+    match k {
+        .Pixel => "ps"
+        .Vertex => "vs"
+        .Geometry => "gs"
+        .Hull => "hs"
+        .Domain => "ds"
+        .Compute => "cs"
+        .Library => "lib"
+        .RayGeneration => "raygen"
+        .Intersection => "intersection"
+        .AnyHit => "anyhit"
+        .ClosestHit => "closesthit"
+        .Miss => "miss"
+        .Callable => "callable"
+        .Mesh => "ms"
+        .Amplification => "as"
+        .Node => "node"
+        .Unknown { .. } => "unknown"
+    }
+}
+
+/// Errors shared across shader contract validation, cache codecs, and policies.
+/// Mirrors `dxil_metal::Error`.
+@derive(Eq, Show)
+pub enum ShaderError {
+    Load { message: str }
+    InvalidInput { message: str }
+    Unsupported { message: str }
+    Convert { code: ErrorCode, message: str }
+    StageMismatch { expected: ShaderStage, actual: ShaderStage }
+    Io { message: str }
+    Helper { message: str }
+    Metal { message: str }
+}
+
+pub fn ShaderError.message(e: ShaderError) -> str {
+    match e {
+        .Load { message } => "shader load failed: $message"
+        .InvalidInput { message } => "invalid input: $message"
+        .Unsupported { message } => "unsupported shader: $message"
+        .Convert { message, .. } => "conversion failed: $message"
+        .StageMismatch { expected, actual } => "expected ${expected.as_str()} shader, got ${actual.as_str()}"
+        .Io { message } => message.clone()
+        .Helper { message } => "shader helper: $message"
+        .Metal { message } => "metal: $message"
+    }
+}
+
+pub fn invalid_input(message: str) -> ShaderError {
+    .InvalidInput { message: message.clone() }
+}
+
+pub fn unsupported_err(message: str) -> ShaderError {
+    .Unsupported { message: message.clone() }
+}
+
+pub fn io_err(message: str) -> ShaderError {
+    .Io { message: message.clone() }
+}
+
+/// Canonical identifier for shader file/container formats recognized by the translator.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ShaderFormatId {
+    DxbcDxilSm6
+    DxilRawBitcode
+    DxbcFxcSm4_5
+    D3dTokensSm1_3
+    DxbcRootSignature
+    VulkanSpirvBinary
+    BinrfxBundle
+    WgslSource
+    HlslSource
+    GlslSource
+    MetalMslSource
+    MetalAirBitcode
+    MetalMetallib
+    TranslatorAw2sCache
+    PeEmbeddedContainer
+    Unknown
+}
+
+pub fn ShaderFormatId.code(id: ShaderFormatId) -> str {
+    match id {
+        .DxbcDxilSm6 => "DXBC_DXIL_SM6"
+        .DxilRawBitcode => "DXIL_RAW_BITCODE"
+        .DxbcFxcSm4_5 => "DXBC_FXC_SM4_5"
+        .D3dTokensSm1_3 => "D3D_TOKENS_SM1_3"
+        .DxbcRootSignature => "DXBC_ROOT_SIGNATURE"
+        .VulkanSpirvBinary => "VULKAN_SPIRV_BINARY"
+        .BinrfxBundle => "BINRFX_BUNDLE"
+        .WgslSource => "WGSL_SOURCE"
+        .HlslSource => "HLSL_SOURCE"
+        .GlslSource => "GLSL_SOURCE"
+        .MetalMslSource => "METAL_MSL_SOURCE"
+        .MetalAirBitcode => "METAL_AIR_BITCODE"
+        .MetalMetallib => "METAL_METALLIB"
+        .TranslatorAw2sCache => "TRANSLATOR_AW2S_CACHE"
+        .PeEmbeddedContainer => "PE_EMBEDDED_CONTAINER"
+        .Unknown => "UNKNOWN"
+    }
+}
+
+/// Return the `.aw2s` cache entry format version (`2`, `3`, or `4`), or `.None`.
+pub fn entry_version(bytes: [u8]) -> Option<u8> {
+    if bytes.len() < 8 { return .None }
+    if slice_eq(bytes[0..8], AW2_ENTRY_MAGIC_V2) { return .Some(2) }
+    if slice_eq(bytes[0..8], AW2_ENTRY_MAGIC_V3) { return .Some(3) }
+    if slice_eq(bytes[0..8], AW2_ENTRY_MAGIC_V4) { return .Some(4) }
+    .None
+}
+
+/// Constant-style byte slice equality helper.
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Parse an optional boolean environment knob (`"0"`, `"false"`, `"no"`, `"off"` -> `false`;
+/// any other non-empty trimmed value -> `true`; unset/empty -> `.None`).
+pub fn parse_bool_knob_opt(raw: Option<str>) -> Option<bool> {
+    let .Some(v) = raw else { return .None }
+    let t = v.trim()
+    if t.is_empty() { return .None }
+    if t == "0"
+        || std.text.eq_ignore_ascii_case(t, "false")
+        || std.text.eq_ignore_ascii_case(t, "no")
+        || std.text.eq_ignore_ascii_case(t, "off")
+    {
+        return .Some(false)
+    }
+    .Some(true)
+}
+
+/// True when `MTL_SHADER_VALIDATION` is explicitly `"1"`.
+/// Objective-C debug-wrapper probing on `MTLDevice`/`MTLCommandBuffer` stays in `metal-core`.
+pub fn shader_validation_env_requested(val: Option<str>) -> bool {
+    let .Some(v) = val else { return false }
+    v == "1"
+}
+
+/// Runtime policy inputs for `build_disabled` and `source_compilation_disabled`.
+@derive(Copy, Eq, Show)
+pub struct CompilePolicyState {
+    pub is_ios: bool = false
+    pub cache_only_scope: bool = false
+    pub archive_only_scope: bool = false
+    pub env_backend: Option<BackendKind> = .None
+    pub sealed: bool = false
+    pub initialized_backend: Option<BackendKind> = .None
+}
+
+/// Pure equivalent of `dxil_metal::cache::build_disabled`.
+pub fn build_disabled(state: CompilePolicyState) -> bool {
+    let env_cache_only = if state.env_backend is .Some(b) { b == .CacheOnly } else { false }
+    state.is_ios || state.cache_only_scope || env_cache_only || state.sealed
+}
+
+/// Pure equivalent of `dxil_metal::cache::source_compilation_disabled`.
+/// Callers pass current thread-local scope flags and initialized pipeline backend.
+pub fn source_compilation_disabled(state: CompilePolicyState) -> bool {
+    if state.archive_only_scope { return true }
+    let init_cache_only = if state.initialized_backend is .Some(b) { b == .CacheOnly } else { false }
+    build_disabled(state) || init_cache_only
+}
+
+/// True when a fallback-cache env var explicitly disables fallback discovery (`0`/`off`/`none`).
+pub fn is_fallback_disabled(raw: str) -> bool {
+    let t = raw.trim()
+    t == "0"
+        || std.text.eq_ignore_ascii_case(t, "off")
+        || std.text.eq_ignore_ascii_case(t, "none")
+}
+
+/// Pure path join using POSIX `/` without collapsing semantic prefix beyond a single trailing `/`.
+pub fn join_path(base: str, child: str) -> str {
+    if base.is_empty() { return child.clone() }
+    if child.is_empty() { return base.clone() }
+    if base.ends_with("/") {
+        "$base$child"
+    } else {
+        "$base/$child"
+    }
+}
+
+/// Configuration for the Tier-1 shader cache (mirrors `dxil_metal::CacheConfig`).
+@derive(Eq, Show)
+pub struct CacheConfig {
+    pub disk_dir: Option<str>
+    pub memory_limit_bytes: u64
+}
+
+pub fn CacheConfig.memory_only() -> CacheConfig {
+    CacheConfig { disk_dir: .None, memory_limit_bytes: 512u64 << 20 }
+}
+
+/// Resolve `CacheConfig` from explicit environment values (pure, no `std.sys.Env` capability).
+pub fn CacheConfig.resolve_env(
+    shader_cache: Option<str>,
+    legacy_shader_cache: Option<str>,
+    translator_home: Option<str>,
+    legacy_drive_c: Option<str>,
+    home: Option<str>,
+    mem_mb_raw: Option<str>,
+    is_ios: bool,
+) -> CacheConfig {
+    let chosen = if shader_cache is .Some(_) { shader_cache.clone() } else { legacy_shader_cache.clone() }
+    let disk_dir: Option<str> = match chosen {
+        .Some(v) => {
+            if v.is_empty() || v == "0" || v == "off" {
+                .None
+            } else {
+                .Some(v.clone())
+            }
+        }
+        .None => {
+            let root = if translator_home is .Some(_) { translator_home.clone() } else { legacy_drive_c.clone() }
+            match root {
+                .Some(p) => .Some(join_path(p, "ShaderCache"))
+                .None => {
+                    match home {
+                        .Some(h) => {
+                            if is_ios {
+                                .Some(join_path(h, "Library/Caches/port-factory/ShaderCache"))
+                            } else {
+                                .Some(join_path(h, "Translator/ShaderCache"))
+                            }
+                        }
+                        .None => .None
+                    }
+                }
+            }
+        }
+    }
+    let default_mb: u64 = if is_ios { 32 } else { 512 }
+    let mem_mb: u64 = match mem_mb_raw {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            try { std.num.parse_u64(trimmed)? } catch {
+                std.Malformed { .. } => default_mb
+                std.Overflow { .. } => default_mb
+            }
+        }
+        .None => default_mb
+    }
+    let capped_mb = if mem_mb > (std.u64.MAX >> 20) { std.u64.MAX >> 20 } else { mem_mb }
+    CacheConfig { disk_dir, memory_limit_bytes: capped_mb << 20 }
+}
+
+/// Resolve `CacheConfig` from a caller-supplied environment map.
+pub fn CacheConfig.from_env_map(env: Map<str, str>, is_ios: bool) -> CacheConfig {
+    CacheConfig.resolve_env(
+        env.lookup(ENV_SHADER_CACHE),
+        env.lookup(ENV_SHADER_CACHE_LEGACY),
+        env.lookup(ENV_TRANSLATOR_HOME),
+        env.lookup(ENV_DRIVE_C_LEGACY),
+        env.lookup("HOME"),
+        env.lookup(ENV_SHADER_CACHE_MEM_MB),
+        is_ios,
+    )
+}
+
+/// Snapshot of Tier-1 shader pipeline counters (mirrors `dxil_metal::CacheStats`).
+@derive(Eq, Show, Default)
+pub struct ShaderPipelineStats {
+    pub memory_hits: u64 = 0
+    pub disk_hits: u64 = 0
+    pub compiles: u64 = 0
+    pub compile_failures: u64 = 0
+    pub stage_reuses: u64 = 0
+    pub native_probes: u64 = 0
+    pub native_probe_hits: u64 = 0
+    pub negative_hits: u64 = 0
+    pub dedup_waits: u64 = 0
+    pub disk_bytes_read: u64 = 0
+    pub disk_bytes_written: u64 = 0
+    pub disk_errors: u64 = 0
+    pub compile_nanos: u64 = 0
+}
+
+pub fn ShaderPipelineStats.zero() -> ShaderPipelineStats {
+    ShaderPipelineStats {}
+}
+
+/// Snapshot of Tier-2 Metal 4 PSO cache counters (mirrors `dxil_metal::pso_cache::PipelineCacheStats`).
+@derive(Eq, Show, Default)
+pub struct PipelineCacheStats {
+    pub memory_hits: u64 = 0
+    pub archive_hits: u64 = 0
+    pub compiles: u64 = 0
+    pub failures: u64 = 0
+    pub archives_loaded: u64 = 0
+    pub archives_written: u64 = 0
+    pub archives_rejected: u64 = 0
+    pub lookup_nanos: u64 = 0
+    pub compile_nanos: u64 = 0
+}
+
+pub fn PipelineCacheStats.zero() -> PipelineCacheStats {
+    PipelineCacheStats {}
+}
+
+/// Combined Tier-1 + Tier-2 shader report counters for `metal-core` boot reports.
+@derive(Eq, Show, Default)
+pub struct ShaderReportStats {
+    pub tier1_initialized: bool = false
+    pub tier1_memory_hits: u64 = 0
+    pub tier1_disk_hits: u64 = 0
+    pub tier1_compiles: u64 = 0
+    pub tier1_failures: u64 = 0
+    pub tier1_compile_ms: u64 = 0
+    pub pso_initialized: bool = false
+    pub pso_memory_hits: u64 = 0
+    pub pso_archive_hits: u64 = 0
+    pub pso_compiles: u64 = 0
+    pub pso_failures: u64 = 0
+    pub pso_compile_ms: u64 = 0
+}
+
+pub fn ShaderReportStats.from_snapshots(
+    tier1: Option<ShaderPipelineStats>,
+    tier2: Option<PipelineCacheStats>,
+) -> ShaderReportStats {
+    let s = ShaderReportStats {}
+    if tier1 is .Some(t1) {
+        s.tier1_initialized = true
+        s.tier1_memory_hits = t1.memory_hits
+        s.tier1_disk_hits = t1.disk_hits
+        s.tier1_compiles = t1.compiles
+        s.tier1_failures = t1.compile_failures
+        s.tier1_compile_ms = t1.compile_nanos / 1_000_000
+    }
+    if tier2 is .Some(t2) {
+        s.pso_initialized = true
+        s.pso_memory_hits = t2.memory_hits
+        s.pso_archive_hits = t2.archive_hits
+        s.pso_compiles = t2.compiles
+        s.pso_failures = t2.failures
+        s.pso_compile_ms = t2.compile_nanos / 1_000_000
+    }
+    s
+}
+
+/// Resolution outcome for a single Tier-2 `PipelineCache` lookup or compilation.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum CacheOutcomeKind {
+    MemoryHit
+    InFlightWaitHit
+    ArchiveHit
+    Compiled
+}
+
+pub fn CacheOutcomeKind.as_str(k: CacheOutcomeKind) -> str {
+    match k {
+        .MemoryHit => "memory_hit"
+        .InFlightWaitHit => "in_flight_wait_hit"
+        .ArchiveHit => "archive_hit"
+        .Compiled => "compiled"
+    }
+}
+
+/// Per-call timing and cache-outcome metadata for a pipeline lookup.
+@derive(Copy, Eq, Show)
+pub struct CacheBuildMeta {
+    pub outcome: CacheOutcomeKind
+    pub lookup_ns: u64
+    pub wait_ns: u64
+    pub compile_ns: u64
+}

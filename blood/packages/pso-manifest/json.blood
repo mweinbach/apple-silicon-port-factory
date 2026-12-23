@@ -1,0 +1,1422 @@
+namespace pso_manifest
+
+// ---- Pure `std.json` encode/decode helpers (zero FFI, `caps: []`) ----
+
+pub const JSON_SCHEMA_VERSION: u64 = 1
+
+priv fn jb(e: std.json.Bad) -> ManifestError {
+    json_err(e.format())
+}
+
+priv fn jc_field(c: std.json.Cursor, key: str) -> std.json.Cursor fails { ManifestError } {
+    try { c.field(key)? } catch { e => fail jb(e) }
+}
+
+priv fn jc_str(c: std.json.Cursor) -> str fails { ManifestError } {
+    try { c.as_str()? } catch { e => fail jb(e) }
+}
+
+priv fn jc_bool(c: std.json.Cursor) -> bool fails { ManifestError } {
+    try { c.as_bool()? } catch { e => fail jb(e) }
+}
+
+priv fn jc_u64(c: std.json.Cursor) -> u64 fails { ManifestError } {
+    try { c.as_u64()? } catch { e => fail jb(e) }
+}
+
+priv fn jc_i64(c: std.json.Cursor) -> i64 fails { ManifestError } {
+    try { c.as_i64()? } catch { e => fail jb(e) }
+}
+
+priv fn jc_u32(c: std.json.Cursor) -> u32 fails { ManifestError } {
+    let v = jc_u64(c)?
+    if v > std.u32.MAX.to_u64() { fail json_err("u32 out of range") }
+    v.to_u32()
+}
+
+priv fn jc_u16(c: std.json.Cursor) -> u16 fails { ManifestError } {
+    let v = jc_u64(c)?
+    if v > std.u16.MAX.to_u64() { fail json_err("u16 out of range") }
+    v.to_u16()
+}
+
+priv fn jc_u8(c: std.json.Cursor) -> u8 fails { ManifestError } {
+    let v = jc_u64(c)?
+    if v > 255 { fail json_err("u8 out of range") }
+    v.to_u8()
+}
+
+priv fn jc_i32(c: std.json.Cursor) -> i32 fails { ManifestError } {
+    let v = jc_i64(c)?
+    if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() {
+        fail json_err("i32 out of range")
+    }
+    v.to_i32()
+}
+
+priv fn jc_is_null(c: std.json.Cursor) -> bool fails { ManifestError } {
+    let kind = try { c.kind()? } catch { e => fail jb(e) }
+    kind is .Null
+}
+
+priv fn jc_opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { ManifestError } {
+    let got = try { c.get_field(key)? } catch { e => fail jb(e) }
+    let .Some(sub) = got else { return .None }
+    if jc_is_null(sub)? { return .None }
+    .Some(sub)
+}
+
+priv fn jc_hash(c: std.json.Cursor) -> shader_types.Hash128 fails { ManifestError } {
+    let s = jc_str(c)?
+    try { shader_types.Hash128.from_hex_lower(s)? } catch {
+        e => fail json_err(e.message())
+    }
+}
+
+priv fn jc_opt_hash(c: std.json.Cursor, key: str) -> Option<shader_types.Hash128> fails { ManifestError } {
+    let .Some(sub) = jc_opt_field(c, key)? else { return .None }
+    .Some(jc_hash(sub)?)
+}
+
+priv fn jc_opt_str(c: std.json.Cursor, key: str) -> Option<str> fails { ManifestError } {
+    let .Some(sub) = jc_opt_field(c, key)? else { return .None }
+    .Some(jc_str(sub)?)
+}
+
+priv fn jc_u32_list(mut c: std.json.Cursor, max_len: u64) -> Vec<u32> fails { ManifestError } {
+    let out: Vec<u32> = []
+    loop {
+        let next = try { c.next_elem()? } catch { e => fail jb(e) }
+        let .Some(el) = next else { break }
+        if out.len() >= max_len { fail json_err("array exceeds limit") }
+        out.push(jc_u32(el)?)
+    }
+    out
+}
+
+priv fn jw_hash(mut w: std.json.Writer, key: str, h: shader_types.Hash128) {
+    w.key(key)
+    w.str(h.to_hex())
+}
+
+priv fn jw_opt_hash(mut w: std.json.Writer, key: str, h: Option<shader_types.Hash128>) {
+    w.key(key)
+    match h {
+        .Some(v) => w.str(v.to_hex())
+        .None => w.null()
+    }
+}
+
+priv fn jw_opt_str(mut w: std.json.Writer, key: str, s: Option<str>) {
+    w.key(key)
+    match s {
+        .Some(v) => w.str(v)
+        .None => w.null()
+    }
+}
+
+priv fn jw_u32_list(mut w: std.json.Writer, key: str, xs: [u32]) {
+    w.key(key)
+    w.begin_array()
+    for i in 0u64..xs.len() { w.u64(xs[i].to_u64()) }
+    w.end_array()
+}
+
+priv fn jw_blend(mut w: std.json.Writer, b: PortableBlendDesc) {
+    w.begin_object()
+    w.key("alpha_to_coverage_enable")
+    w.i64(b.alpha_to_coverage_enable.to_i64())
+    w.key("independent_blend_enable")
+    w.i64(b.independent_blend_enable.to_i64())
+    w.key("render_target")
+    w.begin_array()
+    for i in 0u64..8u64 {
+        let rt = b.render_target[i]
+        w.begin_object()
+        w.key("blend_enable")
+        w.i64(rt.blend_enable.to_i64())
+        w.key("logic_op_enable")
+        w.i64(rt.logic_op_enable.to_i64())
+        w.key("src_blend")
+        w.u64(rt.src_blend.to_u64())
+        w.key("dest_blend")
+        w.u64(rt.dest_blend.to_u64())
+        w.key("blend_op")
+        w.u64(rt.blend_op.to_u64())
+        w.key("src_blend_alpha")
+        w.u64(rt.src_blend_alpha.to_u64())
+        w.key("dest_blend_alpha")
+        w.u64(rt.dest_blend_alpha.to_u64())
+        w.key("blend_op_alpha")
+        w.u64(rt.blend_op_alpha.to_u64())
+        w.key("logic_op")
+        w.u64(rt.logic_op.to_u64())
+        w.key("render_target_write_mask")
+        w.u64(rt.render_target_write_mask.to_u64())
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn jc_blend(c: std.json.Cursor) -> PortableBlendDesc fails { ManifestError } {
+    let a2c = jc_i32(jc_field(c, "alpha_to_coverage_enable")?)?
+    let ind = jc_i32(jc_field(c, "independent_blend_enable")?)?
+    let arr = jc_field(c, "render_target")?
+    let rts: [PortableRtBlendDesc; 8] = [PortableRtBlendDesc {}; 8]
+    for i in 0u64..8u64 {
+        let next = try { arr.next_elem()? } catch { e => fail jb(e) }
+        let .Some(el) = next else { fail json_err("render_target requires 8 elements") }
+        rts[i] = PortableRtBlendDesc {
+            blend_enable: jc_i32(jc_field(el, "blend_enable")?)?,
+            logic_op_enable: jc_i32(jc_field(el, "logic_op_enable")?)?,
+            src_blend: jc_u32(jc_field(el, "src_blend")?)?,
+            dest_blend: jc_u32(jc_field(el, "dest_blend")?)?,
+            blend_op: jc_u32(jc_field(el, "blend_op")?)?,
+            src_blend_alpha: jc_u32(jc_field(el, "src_blend_alpha")?)?,
+            dest_blend_alpha: jc_u32(jc_field(el, "dest_blend_alpha")?)?,
+            blend_op_alpha: jc_u32(jc_field(el, "blend_op_alpha")?)?,
+            logic_op: jc_u32(jc_field(el, "logic_op")?)?,
+            render_target_write_mask: jc_u8(jc_field(el, "render_target_write_mask")?)?,
+        }
+    }
+    let extra = try { arr.next_elem()? } catch { e => fail jb(e) }
+    if extra.is_some() { fail json_err("render_target requires exactly 8 elements") }
+    PortableBlendDesc { alpha_to_coverage_enable: a2c, independent_blend_enable: ind, render_target: rts }
+}
+
+priv fn jw_input_layout(mut w: std.json.Writer, layout: [shader_types.InputElement]) {
+    w.begin_array()
+    for i in 0u64..layout.len() {
+        let e = layout[i]
+        w.begin_object()
+        w.key("semantic_name")
+        w.str(e.semantic_name)
+        w.key("semantic_index")
+        w.u64(e.semantic_index.to_u64())
+        w.key("format")
+        w.u64(e.format.to_u64())
+        w.key("input_slot")
+        w.u64(e.input_slot.to_u64())
+        w.key("aligned_byte_offset")
+        w.u64(e.aligned_byte_offset.to_u64())
+        w.key("input_slot_class")
+        w.u64(e.input_slot_class.to_u64())
+        w.key("instance_data_step_rate")
+        w.u64(e.instance_data_step_rate.to_u64())
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn jc_input_layout(mut c: std.json.Cursor) -> Vec<shader_types.InputElement> fails { ManifestError } {
+    let out: Vec<shader_types.InputElement> = []
+    loop {
+        let next = try { c.next_elem()? } catch { e => fail jb(e) }
+        let .Some(el) = next else { break }
+        if out.len() >= 256 { fail json_err("input_layout exceeds 256 elements") }
+        out.push(shader_types.InputElement {
+            semantic_name: jc_str(jc_field(el, "semantic_name")?)?,
+            semantic_index: jc_u32(jc_field(el, "semantic_index")?)?,
+            format: jc_u32(jc_field(el, "format")?)?,
+            input_slot: jc_u32(jc_field(el, "input_slot")?)?,
+            aligned_byte_offset: jc_u32(jc_field(el, "aligned_byte_offset")?)?,
+            input_slot_class: jc_u32(jc_field(el, "input_slot_class")?)?,
+            instance_data_step_rate: jc_u32(jc_field(el, "instance_data_step_rate")?)?,
+        })
+    }
+    out
+}
+
+priv fn jw_vk_stage(mut w: std.json.Writer, s: VulkanStageRef) {
+    w.begin_object()
+    jw_hash(mut w, "spirv_hash", s.spirv_hash)
+    w.key("entry")
+    w.str(s.entry)
+    w.key("specialization")
+    w.begin_array()
+    for i in 0u64..s.specialization.len() {
+        w.begin_array()
+        w.u64(s.specialization[i].spec_id.to_u64())
+        w.u64(s.specialization[i].bits.to_u64())
+        w.end_array()
+    }
+    w.end_array()
+    w.key("optimize")
+    w.bool(s.optimize)
+    w.key("flip_y")
+    w.bool(s.flip_y)
+    w.key("point_size")
+    w.bool(s.point_size)
+    w.end_object()
+}
+
+priv fn jc_vk_stage(c: std.json.Cursor) -> VulkanStageRef fails { ManifestError } {
+    let spirv_hash = jc_hash(jc_field(c, "spirv_hash")?)?
+    let entry = jc_str(jc_field(c, "entry")?)?
+    let sp = jc_field(c, "specialization")?
+    let specialization: Vec<shader_types.VulkanSpecEntry> = []
+    loop {
+        let next = try { sp.next_elem()? } catch { e => fail jb(e) }
+        let .Some(pair) = next else { break }
+        if specialization.len() >= shader_types.VULKAN_MAX_SPEC_CONSTANTS {
+            fail json_err("too many specialization constants")
+        }
+        let .Some(c0) = (try { pair.next_elem()? } catch { e => fail jb(e) }) else {
+            fail json_err("specialization pair needs 2 items")
+        }
+        let spec_id = jc_u32(c0)?
+        let .Some(c1) = (try { pair.next_elem()? } catch { e => fail jb(e) }) else {
+            fail json_err("specialization pair needs 2 items")
+        }
+        let bits = jc_u32(c1)?
+        specialization.push(shader_types.VulkanSpecEntry {
+            spec_id,
+            bits,
+        })
+    }
+    let s = VulkanStageRef {
+        spirv_hash,
+        entry,
+        specialization,
+        optimize: jc_bool(jc_field(c, "optimize")?)?,
+        flip_y: jc_bool(jc_field(c, "flip_y")?)?,
+        point_size: jc_bool(jc_field(c, "point_size")?)?,
+    }
+    let _ = s.options()?
+    s
+}
+
+priv fn jw_vk_attachments(mut w: std.json.Writer, a: VulkanAttachmentState) {
+    w.key("sample_count")
+    w.u64(a.sample_count.to_u64())
+    jw_u32_list(mut w, "color_formats", a.color_formats)
+    w.key("blend")
+    w.begin_array()
+    for i in 0u64..a.blend.len() {
+        let b = a.blend[i]
+        w.begin_object()
+        w.key("enable")
+        w.bool(b.enable)
+        w.key("src_color")
+        w.u64(b.src_color.to_u64())
+        w.key("dst_color")
+        w.u64(b.dst_color.to_u64())
+        w.key("color_op")
+        w.u64(b.color_op.to_u64())
+        w.key("src_alpha")
+        w.u64(b.src_alpha.to_u64())
+        w.key("dst_alpha")
+        w.u64(b.dst_alpha.to_u64())
+        w.key("alpha_op")
+        w.u64(b.alpha_op.to_u64())
+        w.key("write_mask")
+        w.u64(b.write_mask.to_u64())
+        w.end_object()
+    }
+    w.end_array()
+    w.key("depth_format")
+    w.u64(a.depth_format.to_u64())
+    w.key("stencil_format")
+    w.u64(a.stencil_format.to_u64())
+    w.key("alpha_to_coverage")
+    w.bool(a.alpha_to_coverage)
+    w.key("rasterizer_discard")
+    w.bool(a.rasterizer_discard)
+}
+
+priv fn jc_vk_attachments(c: std.json.Cursor) -> VulkanAttachmentState fails { ManifestError } {
+    let sample_count = jc_u8(jc_field(c, "sample_count")?)?
+    let cf_cur = jc_field(c, "color_formats")?
+    let color_formats = jc_u32_list(mut cf_cur, 8)?
+    let b_cur = jc_field(c, "blend")?
+    let blend: Vec<VulkanBlendAttachment> = []
+    loop {
+        let next = try { b_cur.next_elem()? } catch { e => fail jb(e) }
+        let .Some(el) = next else { break }
+        if blend.len() >= 8 { fail json_err("too many blend attachments") }
+        blend.push(VulkanBlendAttachment {
+            enable: jc_bool(jc_field(el, "enable")?)?,
+            src_color: jc_u32(jc_field(el, "src_color")?)?,
+            dst_color: jc_u32(jc_field(el, "dst_color")?)?,
+            color_op: jc_u32(jc_field(el, "color_op")?)?,
+            src_alpha: jc_u32(jc_field(el, "src_alpha")?)?,
+            dst_alpha: jc_u32(jc_field(el, "dst_alpha")?)?,
+            alpha_op: jc_u32(jc_field(el, "alpha_op")?)?,
+            write_mask: jc_u8(jc_field(el, "write_mask")?)?,
+        })
+    }
+    VulkanAttachmentState {
+        sample_count,
+        color_formats,
+        blend,
+        depth_format: jc_u32(jc_field(c, "depth_format")?)?,
+        stencil_format: jc_u32(jc_field(c, "stencil_format")?)?,
+        alpha_to_coverage: jc_bool(jc_field(c, "alpha_to_coverage")?)?,
+        rasterizer_discard: jc_bool(jc_field(c, "rasterizer_discard")?)?,
+    }
+}
+
+priv fn jw_vk_vertex_input(mut w: std.json.Writer, v: VulkanVertexInputState) {
+    w.key("vertex_bindings")
+    w.begin_array()
+    for i in 0u64..v.vertex_bindings.len() {
+        let vb = v.vertex_bindings[i]
+        w.begin_object()
+        w.key("binding")
+        w.u64(vb.binding.to_u64())
+        w.key("stride")
+        w.u64(vb.stride.to_u64())
+        w.key("per_instance")
+        w.bool(vb.per_instance)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("vertex_attrs")
+    w.begin_array()
+    for i in 0u64..v.vertex_attrs.len() {
+        let va = v.vertex_attrs[i]
+        w.begin_object()
+        w.key("location")
+        w.u64(va.location.to_u64())
+        w.key("binding")
+        w.u64(va.binding.to_u64())
+        w.key("format")
+        w.u64(va.format.to_u64())
+        w.key("offset")
+        w.u64(va.offset.to_u64())
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn jc_vk_vertex_input(c: std.json.Cursor) -> VulkanVertexInputState fails { ManifestError } {
+    let vb_cur = jc_field(c, "vertex_bindings")?
+    let vertex_bindings: Vec<VulkanVertexBinding> = []
+    loop {
+        let next = try { vb_cur.next_elem()? } catch { e => fail jb(e) }
+        let .Some(el) = next else { break }
+        if vertex_bindings.len() >= 32 { fail json_err("too many vertex bindings") }
+        vertex_bindings.push(VulkanVertexBinding {
+            binding: jc_u32(jc_field(el, "binding")?)?,
+            stride: jc_u32(jc_field(el, "stride")?)?,
+            per_instance: jc_bool(jc_field(el, "per_instance")?)?,
+        })
+    }
+    let va_cur = jc_field(c, "vertex_attrs")?
+    let vertex_attrs: Vec<VulkanVertexAttr> = []
+    loop {
+        let next = try { va_cur.next_elem()? } catch { e => fail jb(e) }
+        let .Some(el) = next else { break }
+        if vertex_attrs.len() >= 32 { fail json_err("too many vertex attrs") }
+        vertex_attrs.push(VulkanVertexAttr {
+            location: jc_u32(jc_field(el, "location")?)?,
+            binding: jc_u32(jc_field(el, "binding")?)?,
+            format: jc_u32(jc_field(el, "format")?)?,
+            offset: jc_u32(jc_field(el, "offset")?)?,
+        })
+    }
+    VulkanVertexInputState { vertex_bindings, vertex_attrs }
+}
+
+priv fn jw_vk_opt_stage(mut w: std.json.Writer, key: str, s: Option<VulkanStageRef>) {
+    w.key(key)
+    match s {
+        .Some(v) => jw_vk_stage(mut w, v)
+        .None => w.null()
+    }
+}
+
+priv fn jc_vk_opt_stage(c: std.json.Cursor, key: str) -> Option<VulkanStageRef> fails { ManifestError } {
+    let .Some(sub) = jc_opt_field(c, key)? else { return .None }
+    .Some(jc_vk_stage(sub)?)
+}
+
+priv fn jw_vulkan_recipe(mut w: std.json.Writer, r: VulkanRecipe) {
+    w.begin_object()
+    match r {
+        .Compute { compute } => {
+            w.key("variant")
+            w.str("compute")
+            w.key("compute")
+            jw_vk_stage(mut w, compute)
+        }
+        .Graphics { vertex, fragment, topology_class, attachments, vertex_input } => {
+            w.key("variant")
+            w.str("graphics")
+            w.key("vertex")
+            jw_vk_stage(mut w, vertex)
+            jw_vk_opt_stage(mut w, "fragment", fragment)
+            w.key("topology_class")
+            w.u64(topology_class.to_u64())
+            jw_vk_attachments(mut w, attachments)
+            jw_vk_vertex_input(mut w, vertex_input)
+        }
+        .Mesh { task, mesh, fragment, attachments } => {
+            w.key("variant")
+            w.str("mesh")
+            jw_vk_opt_stage(mut w, "task", task)
+            w.key("mesh")
+            jw_vk_stage(mut w, mesh)
+            jw_vk_opt_stage(mut w, "fragment", fragment)
+            jw_vk_attachments(mut w, attachments)
+        }
+        .Geometry { vertex, geometry, fragment, topology_class, attachments, vertex_input } => {
+            w.key("variant")
+            w.str("geometry")
+            w.key("vertex")
+            jw_vk_stage(mut w, vertex)
+            w.key("geometry")
+            jw_vk_stage(mut w, geometry)
+            jw_vk_opt_stage(mut w, "fragment", fragment)
+            w.key("topology_class")
+            w.u64(topology_class.to_u64())
+            jw_vk_attachments(mut w, attachments)
+            jw_vk_vertex_input(mut w, vertex_input)
+        }
+        .Tessellation { vertex, control, evaluation, fragment, patch_control_points, attachments, vertex_input } => {
+            w.key("variant")
+            w.str("tessellation")
+            w.key("vertex")
+            jw_vk_stage(mut w, vertex)
+            w.key("control")
+            jw_vk_stage(mut w, control)
+            w.key("evaluation")
+            jw_vk_stage(mut w, evaluation)
+            jw_vk_opt_stage(mut w, "fragment", fragment)
+            w.key("patch_control_points")
+            w.u64(patch_control_points.to_u64())
+            jw_vk_attachments(mut w, attachments)
+            jw_vk_vertex_input(mut w, vertex_input)
+        }
+        .TessellationGeometry { vertex, control, evaluation, geometry, fragment, patch_control_points, attachments, vertex_input } => {
+            w.key("variant")
+            w.str("tessellation_geometry")
+            w.key("vertex")
+            jw_vk_stage(mut w, vertex)
+            w.key("control")
+            jw_vk_stage(mut w, control)
+            w.key("evaluation")
+            jw_vk_stage(mut w, evaluation)
+            w.key("geometry")
+            jw_vk_stage(mut w, geometry)
+            jw_vk_opt_stage(mut w, "fragment", fragment)
+            w.key("patch_control_points")
+            w.u64(patch_control_points.to_u64())
+            jw_vk_attachments(mut w, attachments)
+            jw_vk_vertex_input(mut w, vertex_input)
+        }
+        .RayTracing { stages, groups, max_recursion_depth } => {
+            w.key("variant")
+            w.str("ray_tracing")
+            w.key("stages")
+            w.begin_array()
+            for i in 0u64..stages.len() {
+                w.begin_object()
+                w.key("execution_model")
+                w.u64(stages[i].execution_model.to_u64())
+                w.key("stage")
+                jw_vk_stage(mut w, stages[i].stage)
+                w.end_object()
+            }
+            w.end_array()
+            w.key("groups")
+            w.begin_array()
+            for i in 0u64..groups.len() {
+                let g = groups[i]
+                w.begin_object()
+                w.key("ty")
+                w.u64(g.ty.to_u64())
+                w.key("general")
+                w.u64(g.general.to_u64())
+                w.key("closest_hit")
+                w.u64(g.closest_hit.to_u64())
+                w.key("any_hit")
+                w.u64(g.any_hit.to_u64())
+                w.key("intersection")
+                w.u64(g.intersection.to_u64())
+                w.end_object()
+            }
+            w.end_array()
+            w.key("max_recursion_depth")
+            w.u64(max_recursion_depth.to_u64())
+        }
+    }
+    w.end_object()
+}
+
+priv fn jc_vulkan_recipe(c: std.json.Cursor) -> VulkanRecipe fails { ManifestError } {
+    let variant = jc_str(jc_field(c, "variant")?)?
+    if variant == "compute" {
+        return .Compute { compute: jc_vk_stage(jc_field(c, "compute")?)? }
+    }
+    if variant == "graphics" {
+        return .Graphics {
+            vertex: jc_vk_stage(jc_field(c, "vertex")?)?,
+            fragment: jc_vk_opt_stage(c, "fragment")?,
+            topology_class: jc_u8(jc_field(c, "topology_class")?)?,
+            attachments: jc_vk_attachments(c)?,
+            vertex_input: jc_vk_vertex_input(c)?,
+        }
+    }
+    if variant == "mesh" {
+        return .Mesh {
+            task: jc_vk_opt_stage(c, "task")?,
+            mesh: jc_vk_stage(jc_field(c, "mesh")?)?,
+            fragment: jc_vk_opt_stage(c, "fragment")?,
+            attachments: jc_vk_attachments(c)?,
+        }
+    }
+    if variant == "geometry" {
+        return .Geometry {
+            vertex: jc_vk_stage(jc_field(c, "vertex")?)?,
+            geometry: jc_vk_stage(jc_field(c, "geometry")?)?,
+            fragment: jc_vk_opt_stage(c, "fragment")?,
+            topology_class: jc_u8(jc_field(c, "topology_class")?)?,
+            attachments: jc_vk_attachments(c)?,
+            vertex_input: jc_vk_vertex_input(c)?,
+        }
+    }
+    if variant == "tessellation" {
+        return .Tessellation {
+            vertex: jc_vk_stage(jc_field(c, "vertex")?)?,
+            control: jc_vk_stage(jc_field(c, "control")?)?,
+            evaluation: jc_vk_stage(jc_field(c, "evaluation")?)?,
+            fragment: jc_vk_opt_stage(c, "fragment")?,
+            patch_control_points: jc_u32(jc_field(c, "patch_control_points")?)?,
+            attachments: jc_vk_attachments(c)?,
+            vertex_input: jc_vk_vertex_input(c)?,
+        }
+    }
+    if variant == "tessellation_geometry" {
+        return .TessellationGeometry {
+            vertex: jc_vk_stage(jc_field(c, "vertex")?)?,
+            control: jc_vk_stage(jc_field(c, "control")?)?,
+            evaluation: jc_vk_stage(jc_field(c, "evaluation")?)?,
+            geometry: jc_vk_stage(jc_field(c, "geometry")?)?,
+            fragment: jc_vk_opt_stage(c, "fragment")?,
+            patch_control_points: jc_u32(jc_field(c, "patch_control_points")?)?,
+            attachments: jc_vk_attachments(c)?,
+            vertex_input: jc_vk_vertex_input(c)?,
+        }
+    }
+    if variant == "ray_tracing" {
+        let sc = jc_field(c, "stages")?
+        let stages: Vec<VulkanRayStageEntry> = []
+        loop {
+            let next = try { sc.next_elem()? } catch { e => fail jb(e) }
+            let .Some(el) = next else { break }
+            if stages.len() >= 64 { fail json_err("too many ray stages") }
+            stages.push(VulkanRayStageEntry {
+                execution_model: jc_u32(jc_field(el, "execution_model")?)?,
+                stage: jc_vk_stage(jc_field(el, "stage")?)?,
+            })
+        }
+        let gc = jc_field(c, "groups")?
+        let groups: Vec<VulkanRayGroup> = []
+        loop {
+            let next = try { gc.next_elem()? } catch { e => fail jb(e) }
+            let .Some(el) = next else { break }
+            if groups.len() >= 256 { fail json_err("too many ray groups") }
+            groups.push(VulkanRayGroup {
+                ty: jc_u32(jc_field(el, "ty")?)?,
+                general: jc_u32(jc_field(el, "general")?)?,
+                closest_hit: jc_u32(jc_field(el, "closest_hit")?)?,
+                any_hit: jc_u32(jc_field(el, "any_hit")?)?,
+                intersection: jc_u32(jc_field(el, "intersection")?)?,
+            })
+        }
+        return .RayTracing {
+            stages,
+            groups,
+            max_recursion_depth: jc_u32(jc_field(c, "max_recursion_depth")?)?,
+        }
+    }
+    fail json_err("unknown Vulkan recipe variant \"$variant\"")
+}
+
+priv fn jw_recipe(mut w: std.json.Writer, r: PsoRecipe) {
+    w.begin_object()
+    w.key("kind")
+    w.str(r.kind_name())
+    match r {
+        .Compute { rs_hash, cs_hash, pin_tg, immut_opt } => {
+            jw_hash(mut w, "rs_hash", rs_hash)
+            jw_hash(mut w, "cs_hash", cs_hash)
+            w.key("pin_tg")
+            w.bool(pin_tg)
+            w.key("immut_opt")
+            w.bool(immut_opt)
+        }
+        .Graphics {
+            rs_hash, vs_hash, ps_hash, blend, sample_mask, input_layout,
+            strip_cut, topology_type, rtv_formats, dsv_format, sample_count,
+            lazy_icb, with_icb, immut_opt, pso_opt_v2,
+        } => {
+            jw_hash(mut w, "rs_hash", rs_hash)
+            jw_hash(mut w, "vs_hash", vs_hash)
+            jw_opt_hash(mut w, "ps_hash", ps_hash)
+            w.key("blend")
+            jw_blend(mut w, blend)
+            w.key("sample_mask")
+            w.u64(sample_mask.to_u64())
+            w.key("input_layout")
+            jw_input_layout(mut w, input_layout)
+            w.key("strip_cut")
+            w.u64(strip_cut.to_u64())
+            w.key("topology_type")
+            w.u64(topology_type.to_u64())
+            jw_u32_list(mut w, "rtv_formats", rtv_formats)
+            w.key("dsv_format")
+            w.u64(dsv_format.to_u64())
+            w.key("sample_count")
+            w.u64(sample_count.to_u64())
+            w.key("lazy_icb")
+            w.bool(lazy_icb)
+            w.key("with_icb")
+            w.bool(with_icb)
+            w.key("immut_opt")
+            w.bool(immut_opt)
+            w.key("pso_opt_v2")
+            w.bool(pso_opt_v2)
+        }
+        .Mesh {
+            rs_hash, as_hash, ms_hash, ps_hash, blend, sample_mask,
+            rtv_formats, dsv_format, sample_count, with_icb, immut_opt, pso_opt_v2,
+        } => {
+            jw_hash(mut w, "rs_hash", rs_hash)
+            jw_opt_hash(mut w, "as_hash", as_hash)
+            jw_hash(mut w, "ms_hash", ms_hash)
+            jw_opt_hash(mut w, "ps_hash", ps_hash)
+            w.key("blend")
+            jw_blend(mut w, blend)
+            w.key("sample_mask")
+            w.u64(sample_mask.to_u64())
+            jw_u32_list(mut w, "rtv_formats", rtv_formats)
+            w.key("dsv_format")
+            w.u64(dsv_format.to_u64())
+            w.key("sample_count")
+            w.u64(sample_count.to_u64())
+            w.key("with_icb")
+            w.bool(with_icb)
+            w.key("immut_opt")
+            w.bool(immut_opt)
+            w.key("pso_opt_v2")
+            w.bool(pso_opt_v2)
+        }
+        .Geometry {
+            rs_hash, vs_hash, gs_hash, ps_hash, blend, sample_mask, input_layout,
+            strip_cut, topology_type, rtv_formats, dsv_format, sample_count,
+            immut_opt, pso_opt_v2,
+        } => {
+            jw_hash(mut w, "rs_hash", rs_hash)
+            jw_hash(mut w, "vs_hash", vs_hash)
+            jw_hash(mut w, "gs_hash", gs_hash)
+            jw_opt_hash(mut w, "ps_hash", ps_hash)
+            w.key("blend")
+            jw_blend(mut w, blend)
+            w.key("sample_mask")
+            w.u64(sample_mask.to_u64())
+            w.key("input_layout")
+            jw_input_layout(mut w, input_layout)
+            w.key("strip_cut")
+            w.u64(strip_cut.to_u64())
+            w.key("topology_type")
+            w.u64(topology_type.to_u64())
+            jw_u32_list(mut w, "rtv_formats", rtv_formats)
+            w.key("dsv_format")
+            w.u64(dsv_format.to_u64())
+            w.key("sample_count")
+            w.u64(sample_count.to_u64())
+            w.key("immut_opt")
+            w.bool(immut_opt)
+            w.key("pso_opt_v2")
+            w.bool(pso_opt_v2)
+        }
+        .Tessellation {
+            rs_hash, vs_hash, hs_hash, ds_hash, gs_hash, ps_hash, blend, sample_mask,
+            input_layout, strip_cut, topology_type, rtv_formats, dsv_format,
+            sample_count, immut_opt, pso_opt_v2,
+        } => {
+            jw_hash(mut w, "rs_hash", rs_hash)
+            jw_hash(mut w, "vs_hash", vs_hash)
+            jw_hash(mut w, "hs_hash", hs_hash)
+            jw_hash(mut w, "ds_hash", ds_hash)
+            jw_opt_hash(mut w, "gs_hash", gs_hash)
+            jw_opt_hash(mut w, "ps_hash", ps_hash)
+            w.key("blend")
+            jw_blend(mut w, blend)
+            w.key("sample_mask")
+            w.u64(sample_mask.to_u64())
+            w.key("input_layout")
+            jw_input_layout(mut w, input_layout)
+            w.key("strip_cut")
+            w.u64(strip_cut.to_u64())
+            w.key("topology_type")
+            w.u64(topology_type.to_u64())
+            jw_u32_list(mut w, "rtv_formats", rtv_formats)
+            w.key("dsv_format")
+            w.u64(dsv_format.to_u64())
+            w.key("sample_count")
+            w.u64(sample_count.to_u64())
+            w.key("immut_opt")
+            w.bool(immut_opt)
+            w.key("pso_opt_v2")
+            w.bool(pso_opt_v2)
+        }
+        .Sm13 { state } => {
+            let s = state.view()
+            w.key("vs")
+            w.begin_object()
+            jw_hash(mut w, "hash", s.vs.hash)
+            w.key("optimize")
+            w.bool(s.vs.optimize)
+            w.end_object()
+            w.key("ps")
+            w.begin_object()
+            jw_hash(mut w, "hash", s.ps.hash)
+            w.key("optimize")
+            w.bool(s.ps.optimize)
+            w.end_object()
+            w.key("attributes")
+            w.begin_array()
+            for i in 0u64..s.attributes.len() {
+                let a = s.attributes[i]
+                w.begin_object()
+                w.key("register")
+                w.u64(a.register.to_u64())
+                w.key("stream")
+                w.u64(a.stream.to_u64())
+                w.key("offset")
+                w.u64(a.offset.to_u64())
+                w.key("format")
+                w.u64(a.format.to_u64())
+                w.key("stride")
+                w.u64(a.stride.to_u64())
+                w.end_object()
+            }
+            w.end_array()
+            w.key("target_format")
+            w.u64(s.target_format.to_u64())
+            w.key("write_mask")
+            w.u64(s.write_mask.to_u64())
+            w.key("blend")
+            match s.blend {
+                .None => w.null()
+                .Some(b) => {
+                    w.begin_object()
+                    jw_u32_list(mut w, "rgb", b.rgb)
+                    jw_u32_list(mut w, "alpha", b.alpha)
+                    w.end_object()
+                }
+            }
+        }
+        .OpenGl { state } => {
+            match state.view() {
+                .Compute { compute } => {
+                    w.key("is_compute")
+                    w.bool(true)
+                    w.key("compute")
+                    w.begin_object()
+                    jw_hash(mut w, "source_hash", compute.source_hash)
+                    w.key("optimize")
+                    w.bool(compute.optimize)
+                    w.end_object()
+                }
+                .Graphics { vertex, fragment } => {
+                    w.key("is_compute")
+                    w.bool(false)
+                    w.key("vertex")
+                    w.begin_object()
+                    jw_hash(mut w, "source_hash", vertex.source_hash)
+                    w.key("optimize")
+                    w.bool(vertex.optimize)
+                    w.end_object()
+                    w.key("fragment")
+                    w.begin_object()
+                    jw_hash(mut w, "source_hash", fragment.source_hash)
+                    w.key("optimize")
+                    w.bool(fragment.optimize)
+                    w.end_object()
+                }
+            }
+        }
+        .Vulkan { state } => {
+            w.key("state")
+            jw_vulkan_recipe(mut w, state.view())
+        }
+        .Raytracing { state } => {
+            let s = state.view()
+            w.key("ty")
+            w.u64(s.ty.to_u64())
+            w.key("flags")
+            w.u64(s.flags.to_u64())
+            w.key("node_mask")
+            w.u64(s.node_mask.to_u64())
+            w.key("shader_config")
+            match s.shader_config {
+                .None => w.null()
+                .Some(sc) => {
+                    w.begin_object()
+                    w.key("max_payload_size_in_bytes")
+                    w.u64(sc.max_payload_size_in_bytes.to_u64())
+                    w.key("max_attribute_size_in_bytes")
+                    w.u64(sc.max_attribute_size_in_bytes.to_u64())
+                    w.end_object()
+                }
+            }
+            w.key("pipeline_config")
+            match s.pipeline_config {
+                .None => w.null()
+                .Some(pc) => {
+                    w.begin_object()
+                    w.key("max_trace_recursion_depth")
+                    w.u64(pc.max_trace_recursion_depth.to_u64())
+                    w.key("flags")
+                    w.u64(pc.flags.to_u64())
+                    w.end_object()
+                }
+            }
+            jw_opt_hash(mut w, "global_rs", s.global_rs)
+            jw_opt_hash(mut w, "default_local_rs", s.default_local_rs)
+            w.key("export_local_rs")
+            w.begin_array()
+            let locals = s.export_local_rs.clone()
+            locals.sort_by { a, b => std.text.cmp(a.name, b.name) }
+            for i in 0u64..locals.len() {
+                w.begin_object()
+                w.key("name")
+                w.str(locals[i].name)
+                jw_hash(mut w, "hash", locals[i].hash)
+                w.end_object()
+            }
+            w.end_array()
+            w.key("exports")
+            w.begin_array()
+            let exps = s.exports.clone()
+            exps.sort_by { a, b => std.text.cmp(a.name, b.name) }
+            for i in 0u64..exps.len() {
+                w.begin_object()
+                w.key("name")
+                w.str(exps[i].name)
+                w.key("target_name")
+                w.str(exps[i].export.target_name)
+                w.key("kind")
+                w.u64(exps[i].export.kind.to_raw().to_u64())
+                jw_hash(mut w, "dxil_hash", exps[i].export.dxil_hash)
+                w.end_object()
+            }
+            w.end_array()
+            w.key("hit_groups")
+            w.begin_array()
+            let groups = s.hit_groups.clone()
+            groups.sort_by { a, b => std.text.cmp(a.name, b.name) }
+            for i in 0u64..groups.len() {
+                let g = groups[i].group
+                w.begin_object()
+                w.key("name")
+                w.str(groups[i].name)
+                w.key("hit_group_type")
+                w.u64(g.hit_group_type.to_u64())
+                jw_opt_str(mut w, "any_hit", g.any_hit)
+                jw_opt_str(mut w, "closest_hit", g.closest_hit)
+                jw_opt_str(mut w, "intersection", g.intersection)
+                w.end_object()
+            }
+            w.end_array()
+        }
+    }
+    w.end_object()
+}
+
+priv fn jc_recipe(c: std.json.Cursor) -> PsoRecipe fails { ManifestError } {
+    let kind = jc_str(jc_field(c, "kind")?)?
+    if kind == "compute" {
+        return .Compute {
+            rs_hash: jc_hash(jc_field(c, "rs_hash")?)?,
+            cs_hash: jc_hash(jc_field(c, "cs_hash")?)?,
+            pin_tg: jc_bool(jc_field(c, "pin_tg")?)?,
+            immut_opt: jc_bool(jc_field(c, "immut_opt")?)?,
+        }
+    }
+    if kind == "graphics" || kind == "graphics_icb" {
+        let il = jc_field(c, "input_layout")?
+        let rtv = jc_field(c, "rtv_formats")?
+        let lazy_icb = jc_bool(jc_field(c, "lazy_icb")?)?
+        let with_icb = jc_bool(jc_field(c, "with_icb")?)?
+        return .Graphics {
+            rs_hash: jc_hash(jc_field(c, "rs_hash")?)?,
+            vs_hash: jc_hash(jc_field(c, "vs_hash")?)?,
+            ps_hash: jc_opt_hash(c, "ps_hash")?,
+            blend: jc_blend(jc_field(c, "blend")?)?,
+            sample_mask: jc_u32(jc_field(c, "sample_mask")?)?,
+            input_layout: jc_input_layout(mut il)?,
+            strip_cut: jc_u32(jc_field(c, "strip_cut")?)?,
+            topology_type: jc_u32(jc_field(c, "topology_type")?)?,
+            rtv_formats: jc_u32_list(mut rtv, 16)?,
+            dsv_format: jc_u32(jc_field(c, "dsv_format")?)?,
+            sample_count: jc_u32(jc_field(c, "sample_count")?)?,
+            lazy_icb,
+            with_icb,
+            immut_opt: jc_bool(jc_field(c, "immut_opt")?)?,
+            pso_opt_v2: jc_bool(jc_field(c, "pso_opt_v2")?)?,
+        }
+    }
+    if kind == "mesh" || kind == "mesh_icb" {
+        let rtv = jc_field(c, "rtv_formats")?
+        return .Mesh {
+            rs_hash: jc_hash(jc_field(c, "rs_hash")?)?,
+            as_hash: jc_opt_hash(c, "as_hash")?,
+            ms_hash: jc_hash(jc_field(c, "ms_hash")?)?,
+            ps_hash: jc_opt_hash(c, "ps_hash")?,
+            blend: jc_blend(jc_field(c, "blend")?)?,
+            sample_mask: jc_u32(jc_field(c, "sample_mask")?)?,
+            rtv_formats: jc_u32_list(mut rtv, 16)?,
+            dsv_format: jc_u32(jc_field(c, "dsv_format")?)?,
+            sample_count: jc_u32(jc_field(c, "sample_count")?)?,
+            with_icb: jc_bool(jc_field(c, "with_icb")?)?,
+            immut_opt: jc_bool(jc_field(c, "immut_opt")?)?,
+            pso_opt_v2: jc_bool(jc_field(c, "pso_opt_v2")?)?,
+        }
+    }
+    if kind == "geometry" {
+        let il = jc_field(c, "input_layout")?
+        let rtv = jc_field(c, "rtv_formats")?
+        return .Geometry {
+            rs_hash: jc_hash(jc_field(c, "rs_hash")?)?,
+            vs_hash: jc_hash(jc_field(c, "vs_hash")?)?,
+            gs_hash: jc_hash(jc_field(c, "gs_hash")?)?,
+            ps_hash: jc_opt_hash(c, "ps_hash")?,
+            blend: jc_blend(jc_field(c, "blend")?)?,
+            sample_mask: jc_u32(jc_field(c, "sample_mask")?)?,
+            input_layout: jc_input_layout(mut il)?,
+            strip_cut: jc_u32(jc_field(c, "strip_cut")?)?,
+            topology_type: jc_u32(jc_field(c, "topology_type")?)?,
+            rtv_formats: jc_u32_list(mut rtv, 16)?,
+            dsv_format: jc_u32(jc_field(c, "dsv_format")?)?,
+            sample_count: jc_u32(jc_field(c, "sample_count")?)?,
+            immut_opt: jc_bool(jc_field(c, "immut_opt")?)?,
+            pso_opt_v2: jc_bool(jc_field(c, "pso_opt_v2")?)?,
+        }
+    }
+    if kind == "tessellation" {
+        let il = jc_field(c, "input_layout")?
+        let rtv = jc_field(c, "rtv_formats")?
+        return .Tessellation {
+            rs_hash: jc_hash(jc_field(c, "rs_hash")?)?,
+            vs_hash: jc_hash(jc_field(c, "vs_hash")?)?,
+            hs_hash: jc_hash(jc_field(c, "hs_hash")?)?,
+            ds_hash: jc_hash(jc_field(c, "ds_hash")?)?,
+            gs_hash: jc_opt_hash(c, "gs_hash")?,
+            ps_hash: jc_opt_hash(c, "ps_hash")?,
+            blend: jc_blend(jc_field(c, "blend")?)?,
+            sample_mask: jc_u32(jc_field(c, "sample_mask")?)?,
+            input_layout: jc_input_layout(mut il)?,
+            strip_cut: jc_u32(jc_field(c, "strip_cut")?)?,
+            topology_type: jc_u32(jc_field(c, "topology_type")?)?,
+            rtv_formats: jc_u32_list(mut rtv, 16)?,
+            dsv_format: jc_u32(jc_field(c, "dsv_format")?)?,
+            sample_count: jc_u32(jc_field(c, "sample_count")?)?,
+            immut_opt: jc_bool(jc_field(c, "immut_opt")?)?,
+            pso_opt_v2: jc_bool(jc_field(c, "pso_opt_v2")?)?,
+        }
+    }
+    if kind == "sm13" {
+        let vsc = jc_field(c, "vs")?
+        let psc = jc_field(c, "ps")?
+        let ac = jc_field(c, "attributes")?
+        let attrs: Vec<Sm13VertexFetch> = []
+        loop {
+            let next = try { ac.next_elem()? } catch { e => fail jb(e) }
+            let .Some(el) = next else { break }
+            if attrs.len() >= 16 { fail json_err("too many SM1-3 attributes") }
+            attrs.push(Sm13VertexFetch {
+                register: jc_u16(jc_field(el, "register")?)?,
+                stream: jc_u16(jc_field(el, "stream")?)?,
+                offset: jc_u32(jc_field(el, "offset")?)?,
+                format: jc_u8(jc_field(el, "format")?)?,
+                stride: jc_u32(jc_field(el, "stride")?)?,
+            })
+        }
+        let blend: Option<Sm13Blend> = match jc_opt_field(c, "blend")? {
+            .None => .None
+            .Some(bc) => {
+                let rc = jc_field(bc, "rgb")?
+                let rv = jc_u32_list(mut rc, 3)?
+                let alc = jc_field(bc, "alpha")?
+                let av = jc_u32_list(mut alc, 3)?
+                if rv.len() != 3 || av.len() != 3 { fail json_err("SM1-3 blend needs 3-element arrays") }
+                .Some(Sm13Blend { rgb: [rv[0], rv[1], rv[2]], alpha: [av[0], av[1], av[2]] })
+            }
+        }
+        let state = Sm13Recipe {
+            vs: Sm13StageRequest { hash: jc_hash(jc_field(vsc, "hash")?)?, optimize: jc_bool(jc_field(vsc, "optimize")?)? },
+            ps: Sm13StageRequest { hash: jc_hash(jc_field(psc, "hash")?)?, optimize: jc_bool(jc_field(psc, "optimize")?)? },
+            attributes: attrs,
+            target_format: jc_u32(jc_field(c, "target_format")?)?,
+            write_mask: jc_u8(jc_field(c, "write_mask")?)?,
+            blend,
+        }
+        state.check_state()?
+        return .Sm13 { state: Box.new(state) }
+    }
+    if kind == "opengl" {
+        let is_compute = jc_bool(jc_field(c, "is_compute")?)?
+        if is_compute {
+            let cc = jc_field(c, "compute")?
+            return .OpenGl {
+                state: Box.new(.Compute {
+                    compute: OpenGlStage {
+                        source_hash: jc_hash(jc_field(cc, "source_hash")?)?,
+                        optimize: jc_bool(jc_field(cc, "optimize")?)?,
+                    },
+                }),
+            }
+        }
+        let vc = jc_field(c, "vertex")?
+        let fc = jc_field(c, "fragment")?
+        return .OpenGl {
+            state: Box.new(.Graphics {
+                vertex: OpenGlStage {
+                    source_hash: jc_hash(jc_field(vc, "source_hash")?)?,
+                    optimize: jc_bool(jc_field(vc, "optimize")?)?,
+                },
+                fragment: OpenGlStage {
+                    source_hash: jc_hash(jc_field(fc, "source_hash")?)?,
+                    optimize: jc_bool(jc_field(fc, "optimize")?)?,
+                },
+            }),
+        }
+    }
+    if kind == "vulkan" {
+        return .Vulkan { state: Box.new(jc_vulkan_recipe(jc_field(c, "state")?)?) }
+    }
+    if kind == "raytracing" {
+        let shader_config: Option<RayShaderConfig> = match jc_opt_field(c, "shader_config")? {
+            .None => .None
+            .Some(sc) => .Some(RayShaderConfig {
+                max_payload_size_in_bytes: jc_u32(jc_field(sc, "max_payload_size_in_bytes")?)?,
+                max_attribute_size_in_bytes: jc_u32(jc_field(sc, "max_attribute_size_in_bytes")?)?,
+            })
+        }
+        let pipeline_config: Option<RayPipelineConfig> = match jc_opt_field(c, "pipeline_config")? {
+            .None => .None
+            .Some(pc) => .Some(RayPipelineConfig {
+                max_trace_recursion_depth: jc_u32(jc_field(pc, "max_trace_recursion_depth")?)?,
+                flags: jc_u32(jc_field(pc, "flags")?)?,
+            })
+        }
+        let lc = jc_field(c, "export_local_rs")?
+        let export_local_rs: Vec<RayLocalRsEntry> = []
+        loop {
+            let next = try { lc.next_elem()? } catch { e => fail jb(e) }
+            let .Some(el) = next else { break }
+            export_local_rs.push(RayLocalRsEntry {
+                name: jc_str(jc_field(el, "name")?)?,
+                hash: jc_hash(jc_field(el, "hash")?)?,
+            })
+        }
+        let ec = jc_field(c, "exports")?
+        let exports: Vec<RayExportEntry> = []
+        loop {
+            let next = try { ec.next_elem()? } catch { e => fail jb(e) }
+            let .Some(el) = next else { break }
+            exports.push(RayExportEntry {
+                name: jc_str(jc_field(el, "name")?)?,
+                export: RayExport {
+                    target_name: jc_str(jc_field(el, "target_name")?)?,
+                    kind: shader_types.ProgramKind.from_raw(jc_u16(jc_field(el, "kind")?)?),
+                    dxil_hash: jc_hash(jc_field(el, "dxil_hash")?)?,
+                },
+            })
+        }
+        let hc = jc_field(c, "hit_groups")?
+        let hit_groups: Vec<RayHitGroupEntry> = []
+        loop {
+            let next = try { hc.next_elem()? } catch { e => fail jb(e) }
+            let .Some(el) = next else { break }
+            let name = jc_str(jc_field(el, "name")?)?
+            hit_groups.push(RayHitGroupEntry {
+                name: name.clone(),
+                group: RayHitGroupDesc {
+                    export: name,
+                    hit_group_type: jc_u32(jc_field(el, "hit_group_type")?)?,
+                    any_hit: jc_opt_str(el, "any_hit")?,
+                    closest_hit: jc_opt_str(el, "closest_hit")?,
+                    intersection: jc_opt_str(el, "intersection")?,
+                },
+            })
+        }
+        let state = RayStateRecipe {
+            ty: jc_u32(jc_field(c, "ty")?)?,
+            flags: jc_u32(jc_field(c, "flags")?)?,
+            node_mask: jc_u32(jc_field(c, "node_mask")?)?,
+            shader_config,
+            pipeline_config,
+            global_rs: jc_opt_hash(c, "global_rs")?,
+            default_local_rs: jc_opt_hash(c, "default_local_rs")?,
+            export_local_rs,
+            exports,
+            hit_groups,
+        }
+        state.validate()?
+        return .Raytracing { state: Box.new(state) }
+    }
+    fail json_err("unknown PSO recipe kind \"$kind\"")
+}
+
+priv fn parse_root(text: str) -> std.json.Cursor fails { ManifestError } {
+    let raw: [u8] = text
+    let c = std.json.Cursor.new(raw)
+    // Touch kind to ensure valid JSON root exists.
+    let _ = try { c.kind()? } catch { e => fail jb(e) }
+    c
+}
+
+/// Encode a `PsoRecipe` to canonical compact JSON.
+pub fn encode_recipe_json(recipe: PsoRecipe) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    jw_recipe(mut w, recipe)
+    w.finish()
+}
+
+/// Decode a `PsoRecipe` from JSON.
+pub fn decode_recipe_json(text: str) -> PsoRecipe fails { ManifestError } {
+    let c = parse_root(text)?
+    jc_recipe(c)?
+}
+
+/// Encode a `PsoManifestEntry` (`{ key, recipe }`) to JSON.
+pub fn encode_entry_json(entry: PsoManifestEntry) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    jw_hash(mut w, "key", entry.key)
+    w.key("recipe")
+    jw_recipe(mut w, entry.recipe)
+    w.end_object()
+    w.finish()
+}
+
+/// Decode a `PsoManifestEntry` from JSON and verify that `key` matches `hash128(encode_recipe(recipe))`.
+pub fn decode_entry_json(text: str) -> PsoManifestEntry fails { ManifestError } {
+    let c = parse_root(text)?
+    let key = jc_hash(jc_field(c, "key")?)?
+    let recipe = jc_recipe(jc_field(c, "recipe")?)?
+    let computed = shader_types.hash128(encode_recipe(recipe))
+    if computed != key {
+        fail .ChecksumMismatch { message: "entry JSON key does not match recipe digest" }
+    }
+    PsoManifestEntry { key, recipe }
+}
+
+/// Encode a `PortablePsoManifest` to versioned JSON.
+pub fn encode_manifest_json(m: PortablePsoManifest) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.key("version")
+    w.u64(JSON_SCHEMA_VERSION)
+    w.key("dir")
+    w.str(m.dir)
+    w.key("clean_tail")
+    w.bool(m.clean_tail)
+    w.key("records_file_bytes")
+    w.u64(m.records_file_bytes)
+    jw_hash(mut w, "content_digest", m.content_digest())
+    w.key("entries")
+    w.begin_array()
+    for i in 0u64..m.entries.len() {
+        w.begin_object()
+        jw_hash(mut w, "key", m.entries[i].key)
+        w.key("recipe")
+        jw_recipe(mut w, m.entries[i].recipe)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Decode a `PortablePsoManifest` from versioned JSON and verify every entry key and `content_digest`.
+pub fn decode_manifest_json(text: str) -> PortablePsoManifest fails { ManifestError } {
+    let c = parse_root(text)?
+    let version = jc_u64(jc_field(c, "version")?)?
+    if version != JSON_SCHEMA_VERSION {
+        fail ver_err("unsupported manifest JSON version $version")
+    }
+    let dir = jc_str(jc_field(c, "dir")?)?
+    let clean_tail = jc_bool(jc_field(c, "clean_tail")?)?
+    let records_file_bytes = jc_u64(jc_field(c, "records_file_bytes")?)?
+    let digest = jc_hash(jc_field(c, "content_digest")?)?
+    let ec = jc_field(c, "entries")?
+    let entries: Vec<PsoManifestEntry> = []
+    loop {
+        let next = try { ec.next_elem()? } catch { e => fail jb(e) }
+        let .Some(el) = next else { break }
+        let key = jc_hash(jc_field(el, "key")?)?
+        let recipe = jc_recipe(jc_field(el, "recipe")?)?
+        if shader_types.hash128(encode_recipe(recipe)) != key {
+            fail .ChecksumMismatch { message: "manifest JSON entry key mismatch" }
+        }
+        entries.push(PsoManifestEntry { key, recipe })
+    }
+    if compute_entries_digest(entries) != digest {
+        fail .ChecksumMismatch { message: "manifest JSON content_digest mismatch" }
+    }
+    PortablePsoManifest { dir, entries, clean_tail, records_file_bytes }
+}
+
+/// Encode a `PsoManifestSummary` to JSON.
+pub fn encode_summary_json(s: PsoManifestSummary) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.key("dir")
+    w.str(s.dir)
+    w.key("total_records")
+    w.u64(s.total_records)
+    w.key("unique_recipes")
+    w.u64(s.unique_recipes)
+    w.key("compute")
+    w.u64(s.compute)
+    w.key("graphics")
+    w.u64(s.graphics)
+    w.key("graphics_icb")
+    w.u64(s.graphics_icb)
+    w.key("mesh")
+    w.u64(s.mesh)
+    w.key("mesh_icb")
+    w.u64(s.mesh_icb)
+    w.key("geometry")
+    w.u64(s.geometry)
+    w.key("tessellation")
+    w.u64(s.tessellation)
+    w.key("raytracing")
+    w.u64(s.raytracing)
+    w.key("sm13")
+    w.u64(s.sm13)
+    w.key("opengl")
+    w.u64(s.opengl)
+    w.key("vulkan")
+    w.u64(s.vulkan)
+    w.key("unique_blobs")
+    w.u64(s.unique_blobs)
+    w.key("present_blobs")
+    w.u64(s.present_blobs)
+    w.key("missing_blobs")
+    w.u64(s.missing_blobs)
+    w.key("corrupt_blobs")
+    w.u64(s.corrupt_blobs)
+    w.key("total_blob_bytes")
+    w.u64(s.total_blob_bytes)
+    w.key("records_file_bytes")
+    w.u64(s.records_file_bytes)
+    w.key("clean_tail")
+    w.bool(s.clean_tail)
+    jw_hash(mut w, "content_digest", s.content_digest)
+    w.end_object()
+    w.finish()
+}
+
+/// Decode a `PsoManifestSummary` from JSON.
+pub fn decode_summary_json(text: str) -> PsoManifestSummary fails { ManifestError } {
+    let c = parse_root(text)?
+    PsoManifestSummary {
+        dir: jc_str(jc_field(c, "dir")?)?,
+        total_records: jc_u64(jc_field(c, "total_records")?)?,
+        unique_recipes: jc_u64(jc_field(c, "unique_recipes")?)?,
+        compute: jc_u64(jc_field(c, "compute")?)?,
+        graphics: jc_u64(jc_field(c, "graphics")?)?,
+        graphics_icb: jc_u64(jc_field(c, "graphics_icb")?)?,
+        mesh: jc_u64(jc_field(c, "mesh")?)?,
+        mesh_icb: jc_u64(jc_field(c, "mesh_icb")?)?,
+        geometry: jc_u64(jc_field(c, "geometry")?)?,
+        tessellation: jc_u64(jc_field(c, "tessellation")?)?,
+        raytracing: jc_u64(jc_field(c, "raytracing")?)?,
+        sm13: jc_u64(jc_field(c, "sm13")?)?,
+        opengl: jc_u64(jc_field(c, "opengl")?)?,
+        vulkan: jc_u64(jc_field(c, "vulkan")?)?,
+        unique_blobs: jc_u64(jc_field(c, "unique_blobs")?)?,
+        present_blobs: jc_u64(jc_field(c, "present_blobs")?)?,
+        missing_blobs: jc_u64(jc_field(c, "missing_blobs")?)?,
+        corrupt_blobs: jc_u64(jc_field(c, "corrupt_blobs")?)?,
+        total_blob_bytes: jc_u64(jc_field(c, "total_blob_bytes")?)?,
+        records_file_bytes: jc_u64(jc_field(c, "records_file_bytes")?)?,
+        clean_tail: jc_bool(jc_field(c, "clean_tail")?)?,
+        content_digest: jc_hash(jc_field(c, "content_digest")?)?,
+    }
+}
+
+/// Encode a `DeviceCacheSummary` to JSON.
+pub fn encode_device_summary_json(s: DeviceCacheSummary) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.key("device_identity")
+    w.str(s.device_identity)
+    w.key("device_dir")
+    w.str(s.device_dir)
+    w.key("archive_files")
+    w.u64(s.archive_files)
+    w.key("index_files")
+    w.u64(s.index_files)
+    w.key("indexed_keys")
+    w.u64(s.indexed_keys)
+    w.key("total_archive_bytes")
+    w.u64(s.total_archive_bytes)
+    w.key("prewarmed_manifest_digests")
+    w.begin_array()
+    for i in 0u64..s.prewarmed_manifest_digests.len() {
+        w.str(s.prewarmed_manifest_digests[i].to_hex())
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Decode a `DeviceCacheSummary` from JSON.
+pub fn decode_device_summary_json(text: str) -> DeviceCacheSummary fails { ManifestError } {
+    let c = parse_root(text)?
+    let dc = jc_field(c, "prewarmed_manifest_digests")?
+    let digests: Vec<shader_types.Hash128> = []
+    loop {
+        let next = try { dc.next_elem()? } catch { e => fail jb(e) }
+        let .Some(el) = next else { break }
+        digests.push(jc_hash(el)?)
+    }
+    DeviceCacheSummary {
+        device_identity: jc_str(jc_field(c, "device_identity")?)?,
+        device_dir: jc_str(jc_field(c, "device_dir")?)?,
+        archive_files: jc_u64(jc_field(c, "archive_files")?)?,
+        index_files: jc_u64(jc_field(c, "index_files")?)?,
+        indexed_keys: jc_u64(jc_field(c, "indexed_keys")?)?,
+        total_archive_bytes: jc_u64(jc_field(c, "total_archive_bytes")?)?,
+        prewarmed_manifest_digests: digests,
+    }
+}
+
+/// Encode an `ExportPsoManifestReport` to JSON.
+pub fn encode_export_report_json(r: ExportPsoManifestReport) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.key("recipes_written")
+    w.u64(r.recipes_written)
+    w.key("recipes_skipped_missing_blobs")
+    w.u64(r.recipes_skipped_missing_blobs)
+    w.key("blobs_copied")
+    w.u64(r.blobs_copied)
+    w.key("bytes_copied")
+    w.u64(r.bytes_copied)
+    jw_hash(mut w, "content_digest", r.content_digest)
+    w.end_object()
+    w.finish()
+}
+
+/// Decode an `ExportPsoManifestReport` from JSON.
+pub fn decode_export_report_json(text: str) -> ExportPsoManifestReport fails { ManifestError } {
+    let c = parse_root(text)?
+    ExportPsoManifestReport {
+        recipes_written: jc_u64(jc_field(c, "recipes_written")?)?,
+        recipes_skipped_missing_blobs: jc_u64(jc_field(c, "recipes_skipped_missing_blobs")?)?,
+        blobs_copied: jc_u64(jc_field(c, "blobs_copied")?)?,
+        bytes_copied: jc_u64(jc_field(c, "bytes_copied")?)?,
+        content_digest: jc_hash(jc_field(c, "content_digest")?)?,
+    }
+}

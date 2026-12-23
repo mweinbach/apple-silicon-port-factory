@@ -1,0 +1,162 @@
+namespace pso_manifest
+
+/// Reference to one desktop OpenGL GLSL stage input and optimization flag.
+@derive(Copy, Eq, Hash, Show)
+pub struct OpenGlStage {
+    pub source_hash: shader_types.Hash128
+    pub optimize: bool
+}
+
+/// Portable desktop OpenGL program recipe (`KIND_OPENGL`, ABI 1).
+@derive(Copy, Eq, Hash, Show)
+pub enum OpenGlRecipe {
+    Graphics {
+        vertex: OpenGlStage
+        fragment: OpenGlStage
+    }
+    Compute {
+        compute: OpenGlStage
+    }
+}
+
+/// `(recipe, layout)` returned by `OpenGlRecipe.from_metadata`.
+@derive(Eq, Show)
+pub struct LinkedOpenGlRecipe {
+    pub recipe: OpenGlRecipe
+    pub layout: shader_types.OpenGlProgramLayout
+}
+
+pub fn OpenGlRecipe.is_compute(r: OpenGlRecipe) -> bool {
+    r is .Compute { .. }
+}
+
+pub fn OpenGlRecipe.collect_blob_hashes(r: OpenGlRecipe, mut out: Vec<shader_types.Hash128>) {
+    match r {
+        .Graphics { vertex, fragment } => {
+            out.push(vertex.source_hash)
+            out.push(fragment.source_hash)
+        }
+        .Compute { compute } => out.push(compute.source_hash)
+    }
+}
+
+pub fn OpenGlRecipe.entries(r: OpenGlRecipe) -> Vec<ShaderManifestEntry> fails { ManifestError } {
+    let out: Vec<ShaderManifestEntry> = []
+    match r {
+        .Graphics { vertex, fragment } => {
+            out.push(ShaderManifestEntry.portable(.OpenGl { optimize: vertex.optimize }, vertex.source_hash, .Vertex)?)
+            out.push(ShaderManifestEntry.portable(.OpenGl { optimize: fragment.optimize }, fragment.source_hash, .Fragment)?)
+        }
+        .Compute { compute } => {
+            out.push(ShaderManifestEntry.portable(.OpenGl { optimize: compute.optimize }, compute.source_hash, .Compute)?)
+        }
+    }
+    out
+}
+
+pub fn OpenGlRecipe.from_metadata(stages: [shader_types.OpenGlStageInput]) -> LinkedOpenGlRecipe fails { ManifestError } {
+    let layout = try { shader_types.opengl_link_metadata(stages)? } catch {
+        e => fail val_err(e.message())
+    }
+    let recipe: OpenGlRecipe = if stages.len() == 2 {
+        .Graphics {
+            vertex: OpenGlStage {
+                source_hash: stages[0].metadata.original_hash,
+                optimize: stages[0].metadata.optimize,
+            },
+            fragment: OpenGlStage {
+                source_hash: stages[1].metadata.original_hash,
+                optimize: stages[1].metadata.optimize,
+            },
+        }
+    } else if stages.len() == 1 {
+        .Compute {
+            compute: OpenGlStage {
+                source_hash: stages[0].metadata.original_hash,
+                optimize: stages[0].metadata.optimize,
+            },
+        }
+    } else {
+        fail val_err("invalid OpenGL link group")
+    }
+    LinkedOpenGlRecipe { recipe, layout }
+}
+
+pub fn OpenGlRecipe.preflight(
+    r: OpenGlRecipe,
+    stages: [shader_types.OpenGlStageInput],
+) -> shader_types.OpenGlProgramLayout fails { ManifestError } {
+    let linked = OpenGlRecipe.from_metadata(stages)?
+    if r != linked.recipe {
+        fail val_err("OpenGL recipe does not match the original stages or optimization")
+    }
+    linked.layout
+}
+
+pub fn OpenGlRecipe.validate_prepared(
+    r: OpenGlRecipe,
+    stages: [shader_types.CompiledShader],
+) -> shader_types.OpenGlProgramLayout fails { ManifestError } {
+    let interfaces: Vec<shader_types.OpenGlStageInput> = Vec.with_capacity(stages.len())
+    for i in 0u64..stages.len() {
+        let meta = try { stages[i].validate_opengl_artifact()? } catch {
+            e => fail val_err(e.message())
+        }
+        interfaces.push(shader_types.OpenGlStageInput { stage: stages[i].stage, metadata: meta })
+    }
+    r.preflight(interfaces)?
+}
+
+/// Deterministic Tier-2 Metal 4 pipeline key for `opengl-metal` (`crates/opengl-metal/src/lib.rs`).
+pub fn opengl_pipeline_key(stages: [shader_types.CompiledShader]) -> shader_types.Hash128 {
+    let key = shader_types.KeyHasher.new("opengl-rgba8-triangles-packed-float4/v2")
+    for i in 0u64..stages.len() {
+        let s = stages[i]
+        key.u32(s.stage.to_raw())
+        key.u128(s.key)
+        key.u128(shader_types.hash128(s.metallib))
+        key.str(s.function_name)
+    }
+    key.finish()
+}
+
+priv fn encode_opengl_recipe(r: OpenGlRecipe, mut w: std.bytes.Bytes) {
+    w.push_byte(1u8) // fixed draw ABI
+    bw_bool(mut w, r.is_compute())
+    match r {
+        .Graphics { vertex, fragment } => {
+            bw_u128(mut w, vertex.source_hash)
+            bw_bool(mut w, vertex.optimize)
+            bw_u128(mut w, fragment.source_hash)
+            bw_bool(mut w, fragment.optimize)
+        }
+        .Compute { compute } => {
+            bw_u128(mut w, compute.source_hash)
+            bw_bool(mut w, compute.optimize)
+        }
+    }
+}
+
+priv fn decode_opengl_recipe(mut r: port_bytes.Reader) -> OpenGlRecipe fails { ManifestError } {
+    if br_u8(mut r)? != 1u8 {
+        fail ver_err("unsupported OpenGL recipe ABI")
+    }
+    if br_bool(mut r)? {
+        .Compute {
+            compute: OpenGlStage {
+                source_hash: br_u128(mut r)?,
+                optimize: br_bool(mut r)?,
+            },
+        }
+    } else {
+        let vertex = OpenGlStage {
+            source_hash: br_u128(mut r)?,
+            optimize: br_bool(mut r)?,
+        }
+        let fragment = OpenGlStage {
+            source_hash: br_u128(mut r)?,
+            optimize: br_bool(mut r)?,
+        }
+        .Graphics { vertex, fragment }
+    }
+}

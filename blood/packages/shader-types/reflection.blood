@@ -1,0 +1,218 @@
+namespace shader_types
+
+/// `IRResourceType`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ResourceType {
+    Table
+    Constant
+    Cbv
+    Srv
+    Uav
+    Sampler
+    Invalid
+}
+
+pub fn ResourceType.from_raw(v: u32) -> ResourceType {
+    match v {
+        0 => .Table
+        1 => .Constant
+        2 => .Cbv
+        3 => .Srv
+        4 => .Uav
+        5 => .Sampler
+        _ => .Invalid
+    }
+}
+
+pub fn ResourceType.to_raw(r: ResourceType) -> u32 {
+    match r {
+        .Table => 0
+        .Constant => 1
+        .Cbv => 2
+        .Srv => 3
+        .Uav => 4
+        .Sampler => 5
+        .Invalid => 6
+    }
+}
+
+/// Converter resource location (`IRResourceLocation`).
+@derive(Eq, Hash, Show)
+pub struct ResourceLocation {
+    pub resource_type: ResourceType
+    pub space: u32
+    pub slot: u32
+    pub top_level_offset: u32
+    pub size_bytes: u64
+    pub name: str
+}
+
+/// Vertex stage input attribute or geometry stage output attribute.
+@derive(Eq, Hash, Show)
+pub struct VertexAttribute {
+    pub name: str
+    pub attribute_index: u8
+}
+
+/// `IRFunctionConstant` metadata (`Bool 53`, `Int 29`, `Int4 32`, `Float 3`).
+@derive(Eq, Hash, Show)
+pub struct FunctionConstant {
+    pub name: str
+    pub ty: u32
+}
+
+/// Per-stage reflection details (mirrors `dxil_metal::StageInfo`).
+/// `max_tessellation_factor_bits` stores raw IEEE-754 `f32` bits for exact wire round-trip
+/// and deterministic structural equality (`f32` conversion helpers provided below).
+@derive(Eq, Show)
+pub enum StageInfo {
+    None
+    Compute {
+        threadgroup_size: [u32; 3]
+    }
+    Vertex {
+        instance_id_index: i32
+        vertex_id_index: i32
+        vertex_output_size_in_bytes: u32
+        needs_draw_params: bool
+        inputs: Vec<VertexAttribute>
+    }
+    Fragment {
+        num_render_targets: i32
+        rt_index_int: u8
+        discards: bool
+    }
+    LinkedFragment {
+        outputs: FragmentOutputs
+        discards: bool
+    }
+    StandaloneFragment {
+        outputs: StandaloneOutputs
+        discards: bool
+    }
+    OrderedStandaloneFragment {
+        inputs: OrderedFragmentInputs
+        outputs: StandaloneOutputs
+        discards: bool
+    }
+    Geometry {
+        outputs: Vec<VertexAttribute>
+        is_passthrough: bool
+        rt_array_index_record_id: i32
+        viewport_array_index_record_id: i32
+        input_primitive: u32
+        max_input_primitives_per_mesh_threadgroup: u32
+        max_payload_size_in_bytes: u32
+        instance_count: u32
+    }
+    Hull {
+        max_patches_per_object_threadgroup: u32
+        max_object_threads_per_patch: u32
+        patch_constants_size: u32
+        patch_constant_function: str
+        static_payload_size: u32
+        payload_size_per_patch: u32
+        input_control_point_count: u32
+        output_control_point_count: u32
+        output_control_point_size: u32
+        tessellator_domain: u32
+        tessellator_partitioning: u32
+        tessellator_output_primitive: u32
+        tessellation_type_half: bool
+        max_tessellation_factor_bits: u32
+    }
+    Domain {
+        tessellator_domain: u32
+        max_input_prims_per_mesh_threadgroup: u32
+        input_control_point_count: u32
+        input_control_point_size: u32
+        patch_constants_size: u32
+        tessellation_type_half: bool
+    }
+    Mesh {
+        max_vertex_output_count: u32
+        max_primitive_output_count: u32
+        primitive_topology: u32
+        max_payload_size_in_bytes: u32
+        threadgroup_size: [u32; 3]
+    }
+    Amplification {
+        threadgroup_size: [u32; 3]
+        max_payload_size_in_bytes: u32
+    }
+    RayTracing {
+        is_indirect_intersection_function: bool
+    }
+}
+
+/// Summary of fragment outputs `(num_render_targets, rt_index_int, discards)`.
+@derive(Copy, Eq, Hash, Show)
+pub struct FragmentSummary {
+    pub num_render_targets: i32
+    pub rt_index_int: u8
+    pub discards: bool
+}
+
+priv fn count_present_targets(colors: [Option<FragmentTarget>; 8]) -> i32 {
+    let n: i32 = 0
+    for i in 0u64..8u64 {
+        if colors[i].is_some() { n += 1 }
+    }
+    n
+}
+
+pub fn StageInfo.standalone_ordered_inputs(info: StageInfo) -> Option<OrderedFragmentInputs> {
+    if info is .OrderedStandaloneFragment { inputs, .. } { .Some(inputs) } else { .None }
+}
+
+pub fn StageInfo.fragment_summary(info: StageInfo) -> Option<FragmentSummary> {
+    match info {
+        .Fragment { num_render_targets, rt_index_int, discards } => {
+            .Some(FragmentSummary { num_render_targets, rt_index_int, discards })
+        }
+        .LinkedFragment { outputs, discards } => {
+            .Some(FragmentSummary {
+                num_render_targets: count_present_targets(outputs.colors),
+                rt_index_int: fragment_integer_mask(outputs.colors),
+                discards,
+            })
+        }
+        .StandaloneFragment { outputs, discards } => {
+            .Some(FragmentSummary {
+                num_render_targets: count_present_targets(outputs.colors),
+                rt_index_int: fragment_integer_mask(outputs.colors),
+                discards,
+            })
+        }
+        .OrderedStandaloneFragment { outputs, discards, .. } => {
+            .Some(FragmentSummary {
+                num_render_targets: count_present_targets(outputs.colors),
+                rt_index_int: fragment_integer_mask(outputs.colors),
+                discards,
+            })
+        }
+        _ => .None
+    }
+}
+
+/// Plain shader reflection data (mirrors `dxil_metal::ShaderReflection`).
+@derive(Eq, Show)
+pub struct ShaderReflection {
+    pub stage: ShaderStage
+    pub function_name: str
+    pub resources: Vec<ResourceLocation>
+    pub needs_function_constants: bool
+    pub function_constants: Vec<FunctionConstant>
+    pub info: StageInfo
+    pub json: str
+}
+
+/// Threadgroup size for compute, mesh, or amplification stages.
+pub fn ShaderReflection.threadgroup_size(r: ShaderReflection) -> Option<[u32; 3]> {
+    match r.info {
+        .Compute { threadgroup_size } => .Some(threadgroup_size)
+        .Mesh { threadgroup_size, .. } => .Some(threadgroup_size)
+        .Amplification { threadgroup_size, .. } => .Some(threadgroup_size)
+        _ => .None
+    }
+}

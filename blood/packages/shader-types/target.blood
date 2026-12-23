@@ -1,0 +1,502 @@
+namespace shader_types
+
+/// Apple Metal deployment platform (mirrors `dxil_metal::spirv_metal::ApplePlatform`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ApplePlatform {
+    MacOS
+    Ios
+    IosSimulator
+}
+
+pub fn ApplePlatform.sdk(p: ApplePlatform) -> str {
+    match p {
+        .MacOS => "macosx"
+        .Ios => "iphoneos"
+        .IosSimulator => "iphonesimulator"
+    }
+}
+
+pub fn ApplePlatform.as_str(p: ApplePlatform) -> str {
+    match p {
+        .MacOS => "macos"
+        .Ios => "ios"
+        .IosSimulator => "ios-simulator"
+    }
+}
+
+pub fn ApplePlatform.mtlb_tag(p: ApplePlatform) -> u8 {
+    match p {
+        .MacOS => 0x81u8
+        .Ios => 0x82u8
+        .IosSimulator => 0x87u8
+    }
+}
+
+pub fn ApplePlatform.from_mtlb_tag(tag: u8) -> Option<ApplePlatform> {
+    match tag {
+        0x81u8 => .Some(.MacOS)
+        0x82u8 => .Some(.Ios)
+        0x87u8 => .Some(.IosSimulator)
+        _ => .None
+    }
+}
+
+/// MSL language standard and math options (mirrors `dxil_metal::spirv_metal::MslCompileOptions`).
+@derive(Eq, Hash, Show)
+pub struct MslCompileOptions {
+    pub naga_lang_major: u8
+    pub naga_lang_minor: u8
+    pub std_version: str
+    pub rtz_fp_conversion: bool
+    pub fast_math: bool
+}
+
+pub fn MslCompileOptions.legacy_msl31() -> MslCompileOptions {
+    MslCompileOptions {
+        naga_lang_major: 3,
+        naga_lang_minor: 1,
+        std_version: "metal3.1",
+        rtz_fp_conversion: false,
+        fast_math: false,
+    }
+}
+
+pub fn MslCompileOptions.metal41(rtz_fp_conversion: bool) -> MslCompileOptions {
+    MslCompileOptions {
+        naga_lang_major: 4,
+        naga_lang_minor: 0,
+        std_version: "metal4.1",
+        rtz_fp_conversion,
+        fast_math: false,
+    }
+}
+
+pub fn MslCompileOptions.resolve_env(
+    master_raw: Option<str>,
+    spirv_raw: Option<str>,
+    rtz_raw: Option<str>,
+) -> MslCompileOptions {
+    let master = parse_bool_knob_opt(master_raw) ?? false
+    let spirv_m41 = parse_bool_knob_opt(spirv_raw) ?? master
+    let rtz = parse_bool_knob_opt(rtz_raw) ?? master
+    if spirv_m41 || rtz {
+        MslCompileOptions.metal41(rtz)
+    } else {
+        MslCompileOptions.legacy_msl31()
+    }
+}
+
+/// Explicit offline Metal deployment target (mirrors `dxil_metal::spirv_metal::MetalTarget`).
+@derive(Eq, Hash, Show)
+pub struct MetalTarget {
+    pub platform: ApplePlatform
+    pub min_os_major: u16
+    pub min_os_minor: u16
+    pub msl: MslCompileOptions
+}
+
+pub fn MetalTarget.macos(major: u16, minor: u16) -> MetalTarget {
+    let std_ver = if major >= 27u16 { "metal4.1" } else { "metal4.0" }
+    MetalTarget {
+        platform: .MacOS,
+        min_os_major: major,
+        min_os_minor: minor,
+        msl: MslCompileOptions {
+            naga_lang_major: 4,
+            naga_lang_minor: 0,
+            std_version: std_ver,
+            rtz_fp_conversion: false,
+            fast_math: false,
+        },
+    }
+}
+
+pub fn MetalTarget.ios(major: u16, minor: u16) -> MetalTarget {
+    let t = MetalTarget.macos(major, minor)
+    MetalTarget {
+        platform: .Ios,
+        min_os_major: t.min_os_major,
+        min_os_minor: t.min_os_minor,
+        msl: t.msl,
+    }
+}
+
+pub fn MetalTarget.ios_simulator(major: u16, minor: u16) -> MetalTarget {
+    let t = MetalTarget.macos(major, minor)
+    MetalTarget {
+        platform: .IosSimulator,
+        min_os_major: t.min_os_major,
+        min_os_minor: t.min_os_minor,
+        msl: t.msl,
+    }
+}
+
+/// Pin the baseline MSL 4.0 standard (`PORT_METAL41_SPIRV=0`).
+pub fn MetalTarget.with_msl40(t: MetalTarget) -> MetalTarget {
+    MetalTarget {
+        platform: t.platform,
+        min_os_major: t.min_os_major,
+        min_os_minor: t.min_os_minor,
+        msl: MslCompileOptions {
+            naga_lang_major: t.msl.naga_lang_major,
+            naga_lang_minor: t.msl.naga_lang_minor,
+            std_version: "metal4.0",
+            rtz_fp_conversion: false,
+            fast_math: t.msl.fast_math,
+        },
+    }
+}
+
+/// True for the plain math profile shared by portable Vulkan and SM1-3 artifacts.
+pub fn MetalTarget.has_portable_profile(t: MetalTarget) -> bool {
+    let base = MetalTarget.macos(26, 0).msl
+    t.with_msl40().msl == base && (t.msl.std_version == "metal4.0" || t.msl.std_version == "metal4.1")
+}
+
+pub fn MetalTarget.os_string(t: MetalTarget, patch: str) -> str {
+    match t.platform {
+        .MacOS => "macosx${t.min_os_major}.${t.min_os_minor}$patch"
+        .Ios => "ios${t.min_os_major}.${t.min_os_minor}$patch"
+        .IosSimulator => "ios${t.min_os_major}.${t.min_os_minor}$patch-simulator"
+    }
+}
+
+priv fn has_whitespace_token(haystack: str, needle: str) -> bool {
+    let raw: [u8] = haystack
+    let nraw: [u8] = needle
+    let i: u64 = 0
+    while i < raw.len() {
+        while i < raw.len() && std.text.is_ascii_space(raw[i]) {
+            i += 1
+        }
+        let start = i
+        while i < raw.len() && !std.text.is_ascii_space(raw[i]) {
+            i += 1
+        }
+        if i - start == nraw.len() && slice_eq(raw[start..i], nraw) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn matches_exact_identity(t: MetalTarget, identity: str) -> bool {
+    let flags_pos = try { std.text.rfind(identity, " flags=")? } catch { NotFound => return false }
+    let description: view str = identity[0..flags_pos]
+    let flags: str = identity[flags_pos + 7..]
+    let prefix = "metal-offline/v1 sdk=${t.platform.sdk()} "
+    if !std.text.starts_with(description, prefix) { return false }
+    let desc_owned: str = identity[0..flags_pos]
+    let target_pos = try { desc_owned.find(" target=")? } catch { NotFound => return false }
+    let tail: str = desc_owned[target_pos + 8..]
+    let comp_pos = try { tail.find(" compiler=")? } catch { NotFound => return false }
+    let triple: str = tail[0..comp_pos]
+    let apple_pos = try { triple.find("-apple-")? } catch { NotFound => return false }
+    let os: str = triple[apple_pos + 7..]
+    let os_plain = t.os_string("")
+    let os_patch = t.os_string(".0")
+    if os != os_patch && os != os_plain { return false }
+    let target_flag = "-mtargetos=$os_plain"
+    let std_flag = "-std=${t.msl.std_version}"
+    has_whitespace_token(flags, target_flag) && has_whitespace_token(flags, std_flag)
+}
+
+/// Check the path-independent `metal-offline/v1` toolchain identity against `t`
+/// (or `t.with_msl40()`).
+pub fn MetalTarget.matches_offline_identity(t: MetalTarget, identity: str) -> bool {
+    matches_exact_identity(t, identity) || matches_exact_identity(t.with_msl40(), identity)
+}
+
+/// Verify a `MTLB` library header's total length, platform tag, and minimum OS version.
+pub fn MetalTarget.check_deployment(t: MetalTarget, header: [u8]) fails { ShaderError } {
+    if header.len() < 24 || !slice_eq(header[0..4], b"MTLB") {
+        fail .Convert { code: .UnableToVerifyModule, message: "missing or inconsistent metallib header" }
+    }
+    let total = std.bytes.load_u64_le(header, 16)
+    if total != header.len() {
+        fail .Convert { code: .UnableToVerifyModule, message: "missing or inconsistent metallib header" }
+    }
+    let want_tag = t.platform.mtlb_tag()
+    let got_tag = header[11]
+    let got_major = std.bytes.load_u16_le(header, 12)
+    let got_minor = std.bytes.load_u16_le(header, 14)
+    if got_tag != want_tag || got_major != t.min_os_major || got_minor != t.min_os_minor {
+        fail .Convert {
+            code: .UnableToVerifyModule,
+            message: "metallib deployment tag $got_tag ($got_major.$got_minor) does not identify ${t.os_string("")}",
+        }
+    }
+}
+
+priv fn parse_u16_digits(s: str) -> u16 fails { ShaderError } {
+    let raw: [u8] = s
+    if raw.is_empty() { fail invalid_input("empty version component") }
+    for i in 0u64..raw.len() {
+        if !std.text.is_ascii_digit(raw[i]) { fail invalid_input("non-digit version component") }
+    }
+    let v = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => fail invalid_input("invalid version component")
+        std.Overflow { .. } => fail invalid_input("version component overflow")
+    }
+    if v > std.u16.MAX.to_u64() { fail invalid_input("version component overflow") }
+    v.to_u16()
+}
+
+/// Parse `major.minor` or `major.minor.0` with `major > 0`.
+pub fn parse_os_version_2(s: str) -> (u16, u16) fails { ShaderError } {
+    let parts = s.split(".")
+    if parts.is_empty() || parts.len() > 3 {
+        fail invalid_input("expected a deployment version such as 27.0, got \"$s\"")
+    }
+    let major = try { parse_u16_digits(parts[0])? } catch {
+        _ => fail invalid_input("expected a deployment version such as 27.0, got \"$s\"")
+    }
+    if major == 0u16 {
+        fail invalid_input("expected a deployment version such as 27.0, got \"$s\"")
+    }
+    let minor: u16 = 0u16
+    if parts.len() >= 2 {
+        minor = try { parse_u16_digits(parts[1])? } catch {
+            _ => fail invalid_input("expected a deployment version such as 27.0, got \"$s\"")
+        }
+    }
+    if parts.len() == 3 && parts[2] != "0" {
+        fail invalid_input("expected a deployment version such as 27.0, got \"$s\"")
+    }
+    (major, minor)
+}
+
+/// Parse `major`, `major.minor`, or `major.minor.patch` with `major > 0`
+/// (mirrors `dxil_metal::precompiled::os_version`).
+pub fn parse_os_version(value: str) -> [u16; 3] fails { ShaderError } {
+    let parts = value.split(".")
+    if parts.is_empty() || parts.len() > 3 {
+        fail invalid_input("invalid precompiled deployment target")
+    }
+    let out: [u16; 3] = [0u16; 3]
+    for i in 0u64..parts.len() {
+        out[i] = try { parse_u16_digits(parts[i])? } catch {
+            _ => fail invalid_input("invalid deployment version")
+        }
+    }
+    if out[0] == 0u16 {
+        fail invalid_input("invalid deployment version")
+    }
+    out
+}
+
+/// Parse a `PORT_SHADER_TARGET` string (`macos-27.0`, `ios-26.0`, `ios-simulator-26.0`).
+/// Pass `msl41_override = .Some(false)` to pin OS 27+ targets to MSL 4.0.
+pub fn parse_target(raw: str, msl41_override: Option<bool>) -> MetalTarget fails { ShaderError } {
+    let dash = try { std.text.rfind(raw, "-")? } catch {
+        NotFound => fail invalid_input("unknown PORT_SHADER_TARGET \"$raw\", expected macos-27.0, ios-26.0 or ios-simulator-26.0")
+    }
+    let platform_str: str = raw[0..dash]
+    let ver_str: str = raw[dash + 1..]
+    let (major, minor) = parse_os_version_2(ver_str)?
+    let target = if platform_str == "macos" {
+        MetalTarget.macos(major, minor)
+    } else if platform_str == "ios" {
+        MetalTarget.ios(major, minor)
+    } else if platform_str == "ios-simulator" {
+        MetalTarget.ios_simulator(major, minor)
+    } else {
+        fail invalid_input("unknown PORT_SHADER_TARGET \"$raw\", expected macos-27.0, ios-26.0 or ios-simulator-26.0")
+    }
+    let pin40 = if msl41_override is .Some(v) { !v } else { false }
+    if pin40 { target.with_msl40() } else { target }
+}
+
+/// Pure equivalent of `dxil_metal::native::native_target`.
+pub fn resolve_target(
+    env_target: Option<str>,
+    env_metal41_spirv: Option<str>,
+    env_metal41: Option<str>,
+) -> MetalTarget fails { ShaderError } {
+    let ov_spirv = parse_bool_knob_opt(env_metal41_spirv)
+    let ov = if ov_spirv is .Some(_) { ov_spirv } else { parse_bool_knob_opt(env_metal41) }
+    match env_target {
+        .Some(raw) => parse_target(raw, ov)?
+        .None => parse_target("macos-$DEFAULT_MIN_MACOS", ov)?
+    }
+}
+
+/// Compute the deterministic `pf2-native-<32 hex>` namespace for `(build, tools, profile)`.
+pub fn recorded_native_namespace_for(build: str, tools: Hash128, profile: Profile) -> str {
+    let k = KeyHasher.new("port-factory/direct-compiler/v2")
+    k.str(build)
+    k.str(CompilerPolicy.Native.as_str())
+    k.u128(tools)
+    if profile != .Strict {
+        k.str("profile=")
+        k.str(profile.as_str())
+    }
+    "pf2-native-${k.finish().to_hex()}"
+}
+
+/// Compute the deterministic `pf2-native-<32 hex>` namespace for `Profile.Strict`.
+pub fn recorded_native_namespace(build: str, tools: Hash128) -> str {
+    recorded_native_namespace_for(build, tools, .Strict)
+}
+
+/// Platform and deployment version decoded from the public `MTLB` header.
+@derive(Copy, Eq, Hash, Show)
+pub struct LibraryTarget {
+    pub platform: ApplePlatform
+    pub min_os_major: u16
+    pub min_os_minor: u16
+}
+
+pub fn library_target(bytes: [u8]) -> Option<LibraryTarget> {
+    if bytes.len() < 88 || !slice_eq(bytes[0..4], b"MTLB") {
+        return .None
+    }
+    let .Some(platform) = ApplePlatform.from_mtlb_tag(bytes[11]) else { return .None }
+    .Some(LibraryTarget {
+        platform,
+        min_os_major: std.bytes.load_u16_le(bytes, 12),
+        min_os_minor: std.bytes.load_u16_le(bytes, 14),
+    })
+}
+
+/// Compare two `[major, minor, patch]` OS versions.
+pub fn os_version_gt(a: [u16; 3], b: [u16; 3]) -> bool {
+    if a[0] != b[0] { return a[0] > b[0] }
+    if a[1] != b[1] { return a[1] > b[1] }
+    a[2] > b[2]
+}
+
+/// Validate a 64-bit executable `MTLB` header against `(platform, minimum_os)`
+/// (mirrors `dxil_metal::precompiled::Platform::check_library`).
+pub fn validate_mtlb_header(
+    bytes: [u8],
+    platform: ApplePlatform,
+    minimum: [u16; 3],
+) fails { ShaderError } {
+    if bytes.len() < 88
+        || !slice_eq(bytes[0..4], b"MTLB")
+        || bytes[10] != 0u8
+        || bytes[11] != platform.mtlb_tag()
+        || std.bytes.load_u64_le(bytes, 16) != bytes.len()
+    {
+        fail invalid_input("expected a complete ${platform.as_str()} Metal library")
+    }
+    for i in 0u64..4u64 {
+        let base = 24 + i * 16
+        let off = std.bytes.load_u64_le(bytes, base)
+        let size = std.bytes.load_u64_le(bytes, base + 8)
+        if (i == 0 || i == 3) && size == 0 {
+            fail invalid_input("missing or invalid Metal library section $i")
+        }
+        if size > 0 && off < 88 {
+            fail invalid_input("missing or invalid Metal library section $i")
+        }
+        let end = try { port_bytes.checked_add_u64(off, size)? } catch {
+            _ => fail invalid_input("missing or invalid Metal library section $i")
+        }
+        if end > bytes.len() {
+            fail invalid_input("missing or invalid Metal library section $i")
+        }
+    }
+    let req: [u16; 3] = [
+        std.bytes.load_u16_le(bytes, 12),
+        std.bytes.load_u16_le(bytes, 14),
+        0u16,
+    ]
+    if req[0] == 0u16 || os_version_gt(req, minimum) {
+        fail invalid_input("Metal library OS requirement ${req[0]}.${req[1]}.${req[2]} is incompatible with ${minimum[0]}.${minimum[1]}.${minimum[2]}")
+    }
+}
+
+/// Public exported function entry parsed from an `MTLB` function table.
+@derive(Eq, Hash, Show)
+pub struct MetalEntry {
+    pub name: str
+    pub kind: u8
+}
+
+pub fn MetalEntry.stage(e: MetalEntry) -> Option<ShaderStage> {
+    match e.kind {
+        0 => .Some(.Vertex)
+        1 => .Some(.Fragment)
+        2 => .Some(.Compute)
+        7 => .Some(.Mesh)
+        8 => .Some(.Amplification)
+        _ => .None
+    }
+}
+
+pub fn MetalEntry.description(e: MetalEntry) -> str {
+    match e.stage() {
+        .Some(s) => s.as_str()
+        .None => "Metal type ${e.kind}"
+    }
+}
+
+priv fn malformed_mtlb() -> ShaderError {
+    invalid_input("malformed or truncated MTLB library")
+}
+
+/// Read public function names and types from an `MTLB` container without validating AIR.
+pub fn metal_entries(bytes: [u8]) -> Vec<MetalEntry> fails { ShaderError } {
+    if bytes.len() < 88 || !slice_eq(bytes[0..4], b"MTLB") {
+        fail malformed_mtlb()
+    }
+    let hdr = port_bytes.Reader.new(bytes[16..88])
+    let total = try { hdr.u64_le()? } catch { _ => fail malformed_mtlb() }
+    if total != bytes.len() { fail malformed_mtlb() }
+    let end: u64 = 88
+    let fn_start: u64 = 0
+    let fn_end: u64 = 0
+    for section in 0u64..4u64 {
+        let start = try { hdr.u64_le()? } catch { _ => fail malformed_mtlb() }
+        let size = try { hdr.u64_le()? } catch { _ => fail malformed_mtlb() }
+        if start < end || (section == 3 && size == 0) { fail malformed_mtlb() }
+        end = try { port_bytes.checked_add_u64(start, size)? } catch { _ => fail malformed_mtlb() }
+        if section == 0 {
+            end = try { port_bytes.checked_add_u64(end, 4)? } catch { _ => fail malformed_mtlb() }
+        }
+        if end > bytes.len() { fail malformed_mtlb() }
+        if section == 0 {
+            fn_start = start
+            fn_end = end
+        }
+    }
+    let records = port_bytes.Reader.new(bytes[fn_start..fn_end])
+    let count = try { records.u32_le()?.to_u64() } catch { _ => fail malformed_mtlb() }
+    let entries: Vec<MetalEntry> = []
+    for _ in 0u64..count {
+        let raw_size = try { records.u32_le()?.to_u64() } catch { _ => fail malformed_mtlb() }
+        if raw_size < 4 { fail malformed_mtlb() }
+        let rec_slice = try { records.take(raw_size - 4)? } catch { _ => fail malformed_mtlb() }
+        let rec = port_bytes.Reader.new(rec_slice)
+        let name: Option<str> = .None
+        let kind: Option<u8> = .None
+        loop {
+            let tag = try { rec.take(4)? } catch { _ => fail malformed_mtlb() }
+            if slice_eq(tag, b"ENDT") {
+                break
+            }
+            let is_name = slice_eq(tag, b"NAME")
+            let is_type = slice_eq(tag, b"TYPE")
+            let vlen = try { rec.u16_le()?.to_u64() } catch { _ => fail malformed_mtlb() }
+            let val = try { rec.take(vlen)? } catch { _ => fail malformed_mtlb() }
+            if is_name && name.is_none() {
+                if vlen == 0 || val[vlen - 1] != 0u8 { fail malformed_mtlb() }
+                let s = try { port_bytes.read_cstr(val, 0)? } catch { _ => fail malformed_mtlb() }
+                if s.len() + 1 != vlen || s.is_empty() { fail malformed_mtlb() }
+                name = .Some(s)
+            } else if is_type && kind.is_none() && vlen == 1 {
+                kind = .Some(val[0])
+            } else if is_name || is_type {
+                fail malformed_mtlb()
+            }
+        }
+        if !rec.is_empty() { fail malformed_mtlb() }
+        let .Some(n) = name else { fail malformed_mtlb() }
+        let .Some(k) = kind else { fail malformed_mtlb() }
+        entries.push(MetalEntry { name: n, kind: k })
+    }
+    if !records.is_empty() { fail malformed_mtlb() }
+    entries
+}

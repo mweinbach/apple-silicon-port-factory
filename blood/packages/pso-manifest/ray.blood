@@ -1,0 +1,394 @@
+namespace pso_manifest
+
+priv const RAY_RECIPE_VERSION: u8 = 1
+priv const RAY_FULL_TBUF_ZERO_OTHERS: u8 = 1
+
+/// Specialization masks used by the indirect ray link (`(u64::MAX, u64::MAX)`).
+pub const RAY_TBUF_MASK_SRV: u64 = std.u64.MAX
+pub const RAY_TBUF_MASK_UAV: u64 = std.u64.MAX
+
+/// `D3D12_RAYTRACING_SHADER_CONFIG`.
+@derive(Copy, Eq, Hash, Show, Default)
+pub struct RayShaderConfig {
+    pub max_payload_size_in_bytes: u32 = 0
+    pub max_attribute_size_in_bytes: u32 = 0
+}
+
+/// `D3D12_RAYTRACING_PIPELINE_CONFIG1`.
+@derive(Copy, Eq, Hash, Show, Default)
+pub struct RayPipelineConfig {
+    pub max_trace_recursion_depth: u32 = 0
+    pub flags: u32 = 0
+}
+
+/// One resolved `D3D12_HIT_GROUP_DESC`.
+@derive(Eq, Hash, Show)
+pub struct RayHitGroupDesc {
+    pub export: str
+    pub hit_group_type: u32
+    pub any_hit: Option<str>
+    pub closest_hit: Option<str>
+    pub intersection: Option<str>
+}
+
+/// Target library entry behind one public DXR export alias.
+@derive(Eq, Hash, Show)
+pub struct RayExport {
+    pub target_name: str
+    pub kind: shader_types.ProgramKind
+    pub dxil_hash: shader_types.Hash128
+}
+
+/// Canonical key-value entry mirroring `BTreeMap<String, u128>`.
+@derive(Eq, Hash, Show)
+pub struct RayLocalRsEntry {
+    pub name: str
+    pub hash: shader_types.Hash128
+}
+
+/// Canonical key-value entry mirroring `BTreeMap<String, RayExport>`.
+@derive(Eq, Hash, Show)
+pub struct RayExportEntry {
+    pub name: str
+    pub export: RayExport
+}
+
+/// Canonical key-value entry mirroring `BTreeMap<String, RayHitGroupDesc>`.
+@derive(Eq, Hash, Show)
+pub struct RayHitGroupEntry {
+    pub name: str
+    pub group: RayHitGroupDesc
+}
+
+/// Resolved DXR state object recipe (`KIND_RAYTRACING`).
+@derive(Eq, Hash, Show)
+pub struct RayStateRecipe {
+    pub ty: u32
+    pub flags: u32
+    pub node_mask: u32
+    pub shader_config: Option<RayShaderConfig>
+    pub pipeline_config: Option<RayPipelineConfig>
+    pub global_rs: Option<shader_types.Hash128>
+    pub default_local_rs: Option<shader_types.Hash128>
+    pub export_local_rs: Vec<RayLocalRsEntry>
+    pub exports: Vec<RayExportEntry>
+    pub hit_groups: Vec<RayHitGroupEntry>
+}
+
+pub fn RayStateRecipe.empty() -> RayStateRecipe {
+    RayStateRecipe {
+        ty: 0,
+        flags: 0,
+        node_mask: 0,
+        shader_config: .None,
+        pipeline_config: .None,
+        global_rs: .None,
+        default_local_rs: .None,
+        export_local_rs: [],
+        exports: [],
+        hit_groups: [],
+    }
+}
+
+priv fn ray_stage_index(kind: shader_types.ProgramKind) -> u8 {
+    match kind {
+        .RayGeneration => 0
+        .Intersection => 1
+        .AnyHit => 2
+        .ClosestHit => 3
+        .Miss => 4
+        .Callable => 5
+        _ => 255
+    }
+}
+
+priv fn ray_stage_from_index(idx: u8) -> Option<shader_types.ProgramKind> {
+    match idx {
+        0 => .Some(.RayGeneration)
+        1 => .Some(.Intersection)
+        2 => .Some(.AnyHit)
+        3 => .Some(.ClosestHit)
+        4 => .Some(.Miss)
+        5 => .Some(.Callable)
+        _ => .None
+    }
+}
+
+priv fn check_ray_name(name: str) fails { ManifestError } {
+    if name.is_empty() || name.len() > 4096 || shader_types.has_nul_byte(name) {
+        fail val_err("DXR recipe has an empty, oversized or NUL-containing name")
+    }
+}
+
+priv fn find_ray_export_kind(exports: [RayExportEntry], name: str) -> Option<shader_types.ProgramKind> {
+    for i in 0u64..exports.len() {
+        if exports[i].name == name { return .Some(exports[i].export.kind) }
+    }
+    .None
+}
+
+priv fn has_ray_hit_group(groups: [RayHitGroupEntry], name: str) -> bool {
+    for i in 0u64..groups.len() {
+        if groups[i].name == name { return true }
+    }
+    false
+}
+
+priv fn find_ray_local_rs(entries: [RayLocalRsEntry], name: str) -> Option<shader_types.Hash128> {
+    for i in 0u64..entries.len() {
+        if entries[i].name == name { return .Some(entries[i].hash) }
+    }
+    .None
+}
+
+pub fn RayStateRecipe.collect_blob_hashes(r: RayStateRecipe, mut out: Vec<shader_types.Hash128>) {
+    if r.global_rs is .Some(h) { out.push(h) }
+    if r.default_local_rs is .Some(h) { out.push(h) }
+    let locals = r.export_local_rs.clone()
+    locals.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for i in 0u64..locals.len() { out.push(locals[i].hash) }
+    let exps = r.exports.clone()
+    exps.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for i in 0u64..exps.len() { out.push(exps[i].export.dxil_hash) }
+}
+
+priv fn check_hit_import(
+    group_name: str,
+    imp: Option<str>,
+    expected_kind: shader_types.ProgramKind,
+    exports: [RayExportEntry],
+    local_rs: [RayLocalRsEntry],
+    mut local: Option<shader_types.Hash128>,
+) fails { ManifestError } {
+    let .Some(n) = imp else { return }
+    if find_ray_export_kind(exports, n) != .Some(expected_kind) {
+        fail val_err("DXR hit group '$group_name' has missing or wrong ${expected_kind.short_name()} import '$n'")
+    }
+    if find_ray_local_rs(local_rs, n) is .Some(rs) {
+        if local is .Some(other) && other != rs {
+            fail val_err("DXR hit group '$group_name' has conflicting local roots at '$n'")
+        }
+        local = .Some(rs)
+    }
+}
+
+/// Validate the resolved DXR link graph (mirrors `RayStateRecipe::validate`).
+pub fn RayStateRecipe.validate(r: RayStateRecipe) fails { ManifestError } {
+    if r.ty != 3u32 && r.ty != 4u32 {
+        fail val_err("DXR recipe requires an executable state, got type ${r.ty}")
+    }
+    if r.ty == 4u32 && r.exports.is_empty() && r.hit_groups.is_empty() {
+        fail val_err("executable state has no DXR exports or groups")
+    }
+    if r.shader_config is .Some(c) && c.max_attribute_size_in_bytes > 32u32 {
+        fail val_err("DXR hit attributes exceed 32 bytes")
+    }
+    if r.pipeline_config is .Some(c) {
+        if c.max_trace_recursion_depth > 31u32 {
+            fail val_err("DXR trace recursion depth exceeds 31")
+        }
+        if (c.flags & (0x300u32 ^ std.u32.MAX)) != 0u32 {
+            fail val_err("unsupported DXR pipeline flags")
+        }
+    }
+    let seen_local: Set<str> = Set.new()
+    for i in 0u64..r.export_local_rs.len() {
+        let name = r.export_local_rs[i].name
+        check_ray_name(name)?
+        if !seen_local.insert(name.clone()) {
+            fail val_err("duplicate DXR local root for '$name'")
+        }
+        if find_ray_export_kind(r.exports, name).is_none() && !has_ray_hit_group(r.hit_groups, name) {
+            fail val_err("DXR local root refers to unknown export '$name'")
+        }
+    }
+    let seen_exp: Set<str> = Set.new()
+    for i in 0u64..r.exports.len() {
+        let name = r.exports[i].name
+        let e = r.exports[i].export
+        check_ray_name(name)?
+        check_ray_name(e.target_name)?
+        if !seen_exp.insert(name.clone()) {
+            fail val_err("duplicate DXR export '$name'")
+        }
+        if ray_stage_index(e.kind) == 255u8 {
+            fail val_err("DXR export '$name' has unsupported kind ${e.kind.short_name()}")
+        }
+    }
+    let seen_hg: Set<str> = Set.new()
+    for i in 0u64..r.hit_groups.len() {
+        let name = r.hit_groups[i].name
+        let g = r.hit_groups[i].group
+        check_ray_name(name)?
+        if !seen_hg.insert(name.clone()) || name != g.export || seen_exp.contains(name) {
+            fail val_err("DXR hit group '$name' has a conflicting export name")
+        }
+        if g.hit_group_type > 1u32 || (g.hit_group_type == 1u32) != g.intersection.is_some() {
+            fail val_err("DXR hit group '$name' needs an intersection shader exactly for procedural geometry")
+        }
+        let local = find_ray_local_rs(r.export_local_rs, name)
+        check_hit_import(name, g.closest_hit, .ClosestHit, r.exports, r.export_local_rs, mut local)?
+        check_hit_import(name, g.any_hit, .AnyHit, r.exports, r.export_local_rs, mut local)?
+        check_hit_import(name, g.intersection, .Intersection, r.exports, r.export_local_rs, mut local)?
+    }
+}
+
+priv fn bw_opt_str(mut w: std.bytes.Bytes, s: Option<str>) {
+    match s {
+        .Some(v) => {
+            w.push_byte(1u8)
+            bw_str(mut w, v)
+        }
+        .None => w.push_byte(0u8)
+    }
+}
+
+priv fn br_opt_str(mut r: port_bytes.Reader) -> Option<str> fails { ManifestError } {
+    if br_bool(mut r)? { .Some(br_string(mut r)?) } else { .None }
+}
+
+priv fn encode_ray_recipe(r: RayStateRecipe, mut w: std.bytes.Bytes) {
+    w.push_byte(RAY_RECIPE_VERSION)
+    w.push_byte(RAY_FULL_TBUF_ZERO_OTHERS)
+    bw_u32(mut w, r.ty)
+    bw_u32(mut w, r.flags)
+    bw_u32(mut w, r.node_mask)
+    bw_bool(mut w, r.shader_config.is_some())
+    if r.shader_config is .Some(c) {
+        bw_u32(mut w, c.max_payload_size_in_bytes)
+        bw_u32(mut w, c.max_attribute_size_in_bytes)
+    }
+    bw_bool(mut w, r.pipeline_config.is_some())
+    if r.pipeline_config is .Some(c) {
+        bw_u32(mut w, c.max_trace_recursion_depth)
+        bw_u32(mut w, c.flags)
+    }
+    bw_opt_u128(mut w, r.global_rs)
+    bw_opt_u128(mut w, r.default_local_rs)
+
+    let locals = r.export_local_rs.clone()
+    locals.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    bw_u32(mut w, locals.len().to_u32())
+    for i in 0u64..locals.len() {
+        bw_str(mut w, locals[i].name)
+        bw_u128(mut w, locals[i].hash)
+    }
+
+    let exps = r.exports.clone()
+    exps.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    bw_u32(mut w, exps.len().to_u32())
+    for i in 0u64..exps.len() {
+        bw_str(mut w, exps[i].name)
+        bw_str(mut w, exps[i].export.target_name)
+        w.push_byte(ray_stage_index(exps[i].export.kind))
+        bw_u128(mut w, exps[i].export.dxil_hash)
+    }
+
+    let groups = r.hit_groups.clone()
+    groups.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    bw_u32(mut w, groups.len().to_u32())
+    for i in 0u64..groups.len() {
+        let g = groups[i].group
+        bw_str(mut w, groups[i].name)
+        bw_u32(mut w, g.hit_group_type)
+        bw_opt_str(mut w, g.any_hit)
+        bw_opt_str(mut w, g.closest_hit)
+        bw_opt_str(mut w, g.intersection)
+    }
+}
+
+priv fn br_ordered_name(mut r: port_bytes.Reader, prev: Option<str>) -> str fails { ManifestError } {
+    let n = br_string(mut r)?
+    if prev is .Some(p) {
+        if !(std.text.cmp(p, n) is .Less) {
+            fail fmt_err("noncanonical DXR name order")
+        }
+    }
+    n
+}
+
+priv fn decode_ray_recipe(mut r: port_bytes.Reader) -> RayStateRecipe fails { ManifestError } {
+    if br_u8(mut r)? != RAY_RECIPE_VERSION {
+        fail ver_err("unsupported DXR recipe version")
+    }
+    if br_u8(mut r)? != RAY_FULL_TBUF_ZERO_OTHERS {
+        fail ver_err("unsupported DXR specialization")
+    }
+    let ty = br_u32(mut r)?
+    let flags = br_u32(mut r)?
+    let node_mask = br_u32(mut r)?
+    let shader_config: Option<RayShaderConfig> = if br_bool(mut r)? {
+        .Some(RayShaderConfig {
+            max_payload_size_in_bytes: br_u32(mut r)?,
+            max_attribute_size_in_bytes: br_u32(mut r)?,
+        })
+    } else {
+        .None
+    }
+    let pipeline_config: Option<RayPipelineConfig> = if br_bool(mut r)? {
+        .Some(RayPipelineConfig {
+            max_trace_recursion_depth: br_u32(mut r)?,
+            flags: br_u32(mut r)?,
+        })
+    } else {
+        .None
+    }
+    let global_rs = br_opt_u128(mut r)?
+    let default_local_rs = br_opt_u128(mut r)?
+
+    let export_local_rs: Vec<RayLocalRsEntry> = []
+    let ln = br_u32(mut r)?.to_u64()
+    if ln * 20 > r.remaining() { fail fmt_err("pso manifest: truncated record") }
+    let prev_local: Option<str> = .None
+    for _ in 0u64..ln {
+        let n = br_ordered_name(mut r, prev_local)?
+        prev_local = .Some(n.clone())
+        export_local_rs.push(RayLocalRsEntry { name: n, hash: br_u128(mut r)? })
+    }
+
+    let exports: Vec<RayExportEntry> = []
+    let en = br_u32(mut r)?.to_u64()
+    if en * 25 > r.remaining() { fail fmt_err("pso manifest: truncated record") }
+    let prev_exp: Option<str> = .None
+    for _ in 0u64..en {
+        let n = br_ordered_name(mut r, prev_exp)?
+        prev_exp = .Some(n.clone())
+        let target_name = br_string(mut r)?
+        let .Some(kind) = ray_stage_from_index(br_u8(mut r)?) else {
+            fail fmt_err("unknown DXR stage")
+        }
+        exports.push(RayExportEntry {
+            name: n,
+            export: RayExport { target_name, kind, dxil_hash: br_u128(mut r)? },
+        })
+    }
+
+    let hit_groups: Vec<RayHitGroupEntry> = []
+    let hn = br_u32(mut r)?.to_u64()
+    if hn * 11 > r.remaining() { fail fmt_err("pso manifest: truncated record") }
+    let prev_hg: Option<str> = .None
+    for _ in 0u64..hn {
+        let n = br_ordered_name(mut r, prev_hg)?
+        prev_hg = .Some(n.clone())
+        let hit_group_type = br_u32(mut r)?
+        let any_hit = br_opt_str(mut r)?
+        let closest_hit = br_opt_str(mut r)?
+        let intersection = br_opt_str(mut r)?
+        hit_groups.push(RayHitGroupEntry {
+            name: n.clone(),
+            group: RayHitGroupDesc {
+                export: n,
+                hit_group_type,
+                any_hit,
+                closest_hit,
+                intersection,
+            },
+        })
+    }
+    let state = RayStateRecipe {
+        ty, flags, node_mask, shader_config, pipeline_config,
+        global_rs, default_local_rs, export_local_rs, exports, hit_groups,
+    }
+    state.validate()?
+    state
+}

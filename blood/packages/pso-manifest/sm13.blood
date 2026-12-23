@@ -1,0 +1,235 @@
+namespace pso_manifest
+
+/// Reference to one SM1-3 shader stage input and optimization flag.
+@derive(Copy, Eq, Hash, Show)
+pub struct Sm13StageRequest {
+    pub hash: shader_types.Hash128
+    pub optimize: bool
+}
+
+/// One SM1-3 vertex attribute fetch descriptor.
+@derive(Copy, Eq, Hash, Show)
+pub struct Sm13VertexFetch {
+    pub register: u16
+    pub stream: u16
+    pub offset: u32
+    pub format: u8
+    pub stride: u32
+}
+
+/// Number of input bytes consumed by the supported `D3DDECLTYPE` values.
+pub fn sm13_attribute_size(format: u8) -> u32 fails { ManifestError } {
+    match format {
+        0 | 4 | 5 | 6 | 8 | 9 | 11 | 15 => 4
+        1 | 7 | 10 | 12 | 16 => 8
+        2 => 12
+        3 => 16
+        f => fail val_err("unsupported vertex declaration type $f")
+    }
+}
+
+/// Each triple is `(D3DBLEND source, destination, D3DBLENDOP)`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Sm13Blend {
+    pub rgb: [u32; 3]
+    pub alpha: [u32; 3]
+}
+
+/// Portable D3D8/9 programmable vertex + pixel pipeline recipe (`KIND_SM13`).
+@derive(Eq, Hash, Show)
+pub struct Sm13Recipe {
+    pub vs: Sm13StageRequest
+    pub ps: Sm13StageRequest
+    pub attributes: Vec<Sm13VertexFetch>
+    /// `D3DFMT_A8R8G8B8` (21) or `D3DFMT_X8R8G8B8` (22).
+    pub target_format: u32
+    pub write_mask: u8
+    pub blend: Option<Sm13Blend>
+}
+
+/// `X8` must preserve opaque destination alpha throughout a draw.
+pub fn Sm13Recipe.effective_mask(r: Sm13Recipe) -> u8 fails { ManifestError } {
+    if r.write_mask > 15u8 {
+        fail val_err("invalid D3DCOLORWRITEENABLE mask")
+    }
+    match r.target_format {
+        21 => r.write_mask
+        22 => r.write_mask & 7u8
+        f => fail val_err("unsupported render target D3DFORMAT $f")
+    }
+}
+
+pub fn Sm13Recipe.check_state(r: Sm13Recipe) fails { ManifestError } {
+    let _ = r.effective_mask()?
+    if r.blend is .Some(b) {
+        let channels: [[u32; 3]; 2] = [b.rgb, b.alpha]
+        for i in 0u64..2u64 {
+            let src = channels[i][0]
+            let dst = channels[i][1]
+            let op = channels[i][2]
+            if src < 1u32 || src > 11u32 || dst < 1u32 || dst > 11u32 || op < 1u32 || op > 5u32 {
+                fail val_err("unsupported SM1-3 blend factors or operation ($src, $dst, $op)")
+            }
+        }
+    }
+    let strides: [Option<u32>; 16] = [.None; 16]
+    let prev: Option<u16> = .None
+    for i in 0u64..r.attributes.len() {
+        let a = r.attributes[i]
+        let bad_order = if prev is .Some(p) { p >= a.register } else { false }
+        if a.register >= 16u16 || bad_order {
+            fail val_err("unordered, duplicate or invalid SM1-3 attribute register")
+        }
+        prev = .Some(a.register)
+        if a.stream >= 16u16 {
+            fail val_err("stream index exceeds 15")
+        }
+        let width = sm13_attribute_size(a.format)?
+        let slot = a.stream.to_u64()
+        let stride_mismatch = if strides[slot] is .Some(s) { s != a.stride } else { false }
+        strides[slot] = .Some(a.stride)
+        let end_ok = a.offset.to_u64() + width.to_u64() <= a.stride.to_u64()
+        if stride_mismatch
+            || a.stride < 4u32
+            || a.stride > 2048u32
+            || (a.stride % 4u32) != 0u32
+            || (a.offset % 4u32) != 0u32
+            || !end_ok
+        {
+            fail val_err("v${a.register} out of range or invalid stride in stream ${a.stream}")
+        }
+    }
+}
+
+/// Validate state, cross-stage linkage, output target, attribute mapping, and 2D samplers.
+pub fn Sm13Recipe.validate(
+    r: Sm13Recipe,
+    vs: shader_types.Sm13Translation,
+    ps: shader_types.Sm13Translation,
+) fails { ManifestError } {
+    r.check_state()?
+    try { shader_types.sm13_validate_link(vs, ps)? } catch {
+        e => fail val_err(e.message())
+    }
+    if ps.outputs.len() != 1 || ps.outputs[0].semantic != .Some(shader_types.Sm13Semantic.color(0)) {
+        fail val_err("native draw requires one color output and no shader depth")
+    }
+    if r.attributes.len() != vs.inputs.len() {
+        fail val_err("vertex layout does not match the SM1-3 shader inputs")
+    }
+    for i in 0u64..r.attributes.len() {
+        if shader_types.Sm13Register.Input(r.attributes[i].register) != vs.inputs[i].register {
+            fail val_err("vertex layout does not match the SM1-3 shader inputs")
+        }
+    }
+    for i in 0u64..vs.bindings.samplers.len() {
+        let s = vs.bindings.samplers[i]
+        if s.dimension != .D2 {
+            fail val_err("${vs.version.to_string()} s${s.register} requires ${s.dimension.debug_str()}, native draw supports 2D textures")
+        }
+    }
+    for i in 0u64..ps.bindings.samplers.len() {
+        let s = ps.bindings.samplers[i]
+        if s.dimension != .D2 {
+            fail val_err("${ps.version.to_string()} s${s.register} requires ${s.dimension.debug_str()}, native draw supports 2D textures")
+        }
+    }
+}
+
+/// Encode `r` into its exact unframed `records.p2m` v1 payload bytes.
+pub fn Sm13Recipe.payload(r: Sm13Recipe) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_byte(RECORD_VERSION)
+    w.push_byte(KIND_SM13)
+    w.push_byte(1u8)
+    bw_u128(mut w, r.vs.hash)
+    bw_bool(mut w, r.vs.optimize)
+    bw_u128(mut w, r.ps.hash)
+    bw_bool(mut w, r.ps.optimize)
+    bw_u32(mut w, r.attributes.len().to_u32())
+    for i in 0u64..r.attributes.len() {
+        let a = r.attributes[i]
+        bw_u32(mut w, a.register.to_u32())
+        bw_u32(mut w, a.stream.to_u32())
+        bw_u32(mut w, a.offset)
+        w.push_byte(a.format)
+        bw_u32(mut w, a.stride)
+    }
+    bw_u32(mut w, r.target_format)
+    w.push_byte(r.write_mask)
+    bw_bool(mut w, r.blend.is_some())
+    if r.blend is .Some(b) {
+        for i in 0u64..3u64 { bw_u32(mut w, b.rgb[i]) }
+        for i in 0u64..3u64 { bw_u32(mut w, b.alpha[i]) }
+    }
+    std.bytes.Bytes.into_vec(move w)
+}
+
+priv fn decode_sm13_recipe(mut r: port_bytes.Reader) -> Sm13Recipe fails { ManifestError } {
+    if br_u8(mut r)? != 1u8 {
+        fail ver_err("unsupported SM1-3 recipe version")
+    }
+    let vs = Sm13StageRequest { hash: br_u128(mut r)?, optimize: br_bool(mut r)? }
+    let ps = Sm13StageRequest { hash: br_u128(mut r)?, optimize: br_bool(mut r)? }
+    let n = br_u32(mut r)?
+    if n > 16u32 { fail fmt_err("too many SM1-3 attributes") }
+    let attributes: Vec<Sm13VertexFetch> = Vec.with_capacity(n.to_u64())
+    for _ in 0u32..n {
+        let reg = br_u32(mut r)?
+        if reg > std.u16.MAX.to_u32() { fail fmt_err("invalid attribute register") }
+        let stream = br_u32(mut r)?
+        if stream > std.u16.MAX.to_u32() { fail fmt_err("invalid stream index") }
+        attributes.push(Sm13VertexFetch {
+            register: reg.to_u16(),
+            stream: stream.to_u16(),
+            offset: br_u32(mut r)?,
+            format: br_u8(mut r)?,
+            stride: br_u32(mut r)?,
+        })
+    }
+    let target_format = br_u32(mut r)?
+    let write_mask = br_u8(mut r)?
+    let blend: Option<Sm13Blend> = if br_bool(mut r)? {
+        let rgb: [u32; 3] = [br_u32(mut r)?, br_u32(mut r)?, br_u32(mut r)?]
+        let alpha: [u32; 3] = [br_u32(mut r)?, br_u32(mut r)?, br_u32(mut r)?]
+        .Some(Sm13Blend { rgb, alpha })
+    } else {
+        .None
+    }
+    let state = Sm13Recipe { vs, ps, attributes, target_format, write_mask, blend }
+    state.check_state()?
+    state
+}
+
+/// Live-compiled SM1-3 stage library key (`crates/sm13-metal/src/lib.rs`).
+pub fn sm13_live_stage_key(stage_key: shader_types.Hash128) -> shader_types.Hash128 {
+    let k = shader_types.KeyHasher.new("port-factory/sm13-live/v1")
+    k.u128(stage_key)
+    k.finish()
+}
+
+/// Portable SM1-3 library identity key (`crates/sm13-metal/src/portable.rs`).
+pub fn sm13_library_key(
+    shader_key: shader_types.Hash128,
+    stage_key: shader_types.Hash128,
+    library_hash: shader_types.Hash128,
+) -> shader_types.Hash128 {
+    let k = shader_types.KeyHasher.new("port-factory/sm13-library/v1")
+    k.u128(shader_key)
+    k.u128(stage_key)
+    k.u128(library_hash)
+    k.finish()
+}
+
+/// Tier-2 Metal 4 render pipeline key for SM1-3 (`crates/sm13-metal/src/portable.rs`).
+pub fn sm13_render_key(
+    recipe_key: shader_types.Hash128,
+    vs_key: shader_types.Hash128,
+    ps_key: shader_types.Hash128,
+) -> shader_types.Hash128 {
+    let k = shader_types.KeyHasher.new("port-factory/sm13-render/v1")
+    k.u128(recipe_key)
+    k.u128(vs_key)
+    k.u128(ps_key)
+    k.finish()
+}

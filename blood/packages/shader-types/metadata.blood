@@ -1,0 +1,1230 @@
+namespace shader_types
+
+// ---- OpenGL pure stage contract metadata (mirrors `dxil_metal::spirv_metal::opengl`) ----
+
+pub const OPENGL_MAX_ATTRIBUTES: u32 = 16
+pub const OPENGL_MAX_TEXTURE_UNITS: u32 = 8
+pub const OPENGL_MAX_BLOCK_BINDINGS: u32 = 16
+pub const OPENGL_MAX_SOURCE_BYTES: u64 = 4u64 << 20
+pub const OPENGL_VERTEX_BUFFER: u8 = 30
+pub const OPENGL_SIZES_BUFFER: u8 = 29
+
+@derive(Eq, Hash, Show)
+pub struct OpenGlVariable {
+    pub name: str
+    pub location: u32
+    pub explicit: bool
+    pub lanes: u8
+    pub noperspective: bool
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OpenGlUniformType {
+    Float
+    Vec2
+    Vec3
+    Vec4
+    Int
+    Uint
+    Mat4
+    Sampler2D
+}
+
+pub fn OpenGlUniformType.to_raw(t: OpenGlUniformType) -> u8 {
+    match t {
+        .Float => 1
+        .Vec2 => 2
+        .Vec3 => 3
+        .Vec4 => 4
+        .Int => 5
+        .Uint => 6
+        .Mat4 => 7
+        .Sampler2D => 8
+    }
+}
+
+pub fn OpenGlUniformType.from_raw(v: u8) -> Option<OpenGlUniformType> {
+    match v {
+        1 => .Some(.Float)
+        2 => .Some(.Vec2)
+        3 => .Some(.Vec3)
+        4 => .Some(.Vec4)
+        5 => .Some(.Int)
+        6 => .Some(.Uint)
+        7 => .Some(.Mat4)
+        8 => .Some(.Sampler2D)
+        _ => .None
+    }
+}
+
+pub fn OpenGlUniformType.words(t: OpenGlUniformType) -> u64 {
+    match t {
+        .Float | .Int | .Uint | .Sampler2D => 1
+        .Vec2 => 2
+        .Vec3 => 3
+        .Vec4 => 4
+        .Mat4 => 16
+    }
+}
+
+@derive(Eq, Hash, Show)
+pub struct OpenGlUniform {
+    pub name: str
+    pub ty: OpenGlUniformType
+    pub location: Option<u32>
+    pub unit: u32
+}
+
+@derive(Eq, Hash, Show)
+pub struct OpenGlUniformBinding {
+    pub uniform: OpenGlUniform
+    pub slot: u8
+    pub sampler: Option<u8>
+}
+
+@derive(Eq, Hash, Show)
+pub struct OpenGlBlock {
+    pub name: str
+    pub layout_hash: Hash128
+    pub storage: bool
+    pub binding: u32
+    pub slot: u8
+    pub min_bytes: u32
+    pub writable: bool
+    pub size_index: Option<u32>
+}
+
+@derive(Eq, Hash, Show)
+pub struct OpenGlBuild {
+    pub ns: str
+    pub compiler: str
+    pub tools_hash: Hash128
+    pub target: str
+    pub library_hash: Hash128
+}
+
+@derive(Eq, Show)
+pub struct OpenGlStageMetadata {
+    pub build: Option<OpenGlBuild>
+    pub original_hash: Hash128
+    pub optimize: bool
+    pub inputs: Vec<OpenGlVariable>
+    pub outputs: Vec<OpenGlVariable>
+    pub uniforms: Vec<OpenGlUniformBinding>
+    pub blocks: Vec<OpenGlBlock>
+    pub sizes_words: u32
+    pub threadgroup: Vec<ThreadgroupBinding>
+}
+
+/// `(Metal threadgroup index, byte length)` pair.
+@derive(Copy, Eq, Hash, Show)
+pub struct ThreadgroupBinding {
+    pub index: u8
+    pub length: u32
+}
+
+/// Assigned `(location, uniform)` entry in a linked `OpenGlProgramLayout`.
+@derive(Eq, Hash, Show)
+pub struct OpenGlUniformEntry {
+    pub location: u32
+    pub uniform: OpenGlUniform
+}
+
+/// Linked OpenGL program interface (mirrors `dxil_metal::spirv_metal::opengl::ProgramLayout`).
+@derive(Eq, Show)
+pub struct OpenGlProgramLayout {
+    pub attributes: Vec<OpenGlVariable>
+    /// Sorted by ascending `location`.
+    pub uniforms: Vec<OpenGlUniformEntry>
+}
+
+/// `(stage, metadata)` pair passed to `opengl_link_metadata`.
+@derive(Eq, Show)
+pub struct OpenGlStageInput {
+    pub stage: ShaderStage
+    pub metadata: OpenGlStageMetadata
+}
+
+priv fn gl_invalid(msg: str) -> ShaderError {
+    invalid_input("OpenGL GLSL: $msg")
+}
+
+priv fn gl_decline(msg: str) -> ShaderError {
+    unsupported_err("OpenGL GLSL: $msg")
+}
+
+priv fn validate_gl_vars(vars: Vec<OpenGlVariable>, mut names: Set<str>) fails { ShaderError } {
+    let locations: Set<u32> = Set.new()
+    for i in 0u64..vars.len() {
+        let v = vars[i]
+        if v.location >= OPENGL_MAX_ATTRIBUTES
+            || v.lanes < 1u8
+            || v.lanes > 4u8
+            || !locations.insert(v.location)
+            || v.name.is_empty()
+            || !names.insert(v.name.clone())
+        {
+            fail gl_invalid("invalid or duplicate interface variable ${v.name}")
+        }
+    }
+}
+
+pub fn OpenGlStageMetadata.validate(m: OpenGlStageMetadata, stage: ShaderStage) fails { ShaderError } {
+    let names: Set<str> = Set.new()
+    validate_gl_vars(m.inputs, mut names)?
+    validate_gl_vars(m.outputs, mut names)?
+    match stage {
+        .Vertex => {
+            if !m.threadgroup.is_empty() {
+                fail gl_decline("expected vertex, single vec4 color at location 0, or compute")
+            }
+        }
+        .Fragment => {
+            if !m.threadgroup.is_empty()
+                || m.outputs.len() != 1
+                || m.outputs[0].location != 0u32
+                || m.outputs[0].lanes != 4u8
+            {
+                fail gl_decline("expected vertex, single vec4 color at location 0, or compute")
+            }
+        }
+        .Compute => {
+            if !m.inputs.is_empty() || !m.outputs.is_empty() {
+                fail gl_decline("expected vertex, single vec4 color at location 0, or compute")
+            }
+        }
+        _ => fail gl_decline("expected vertex, single vec4 color at location 0, or compute")
+    }
+    let buffers: Set<u8> = Set.new()
+    let textures: Set<u8> = Set.new()
+    let samplers: Set<u8> = Set.new()
+    for i in 0u64..m.uniforms.len() {
+        let u = m.uniforms[i]
+        let v = u.uniform
+        let bad_loc = if v.location is .Some(n) { n >= 1024u32 } else { false }
+        if v.name.is_empty() || !names.insert(v.name.clone()) || bad_loc {
+            fail gl_invalid("invalid uniform or Metal slot for ${v.name}")
+        }
+        match (v.ty, u.sampler) {
+            (.Sampler2D, .Some(si)) => {
+                if v.unit >= OPENGL_MAX_TEXTURE_UNITS
+                    || u.slot >= 8u8
+                    || si >= 8u8
+                    || !textures.insert(u.slot)
+                    || !samplers.insert(si)
+                {
+                    fail gl_invalid("invalid uniform or Metal slot for ${v.name}")
+                }
+            }
+            (.Sampler2D, .None) => fail gl_invalid("invalid uniform or Metal slot for ${v.name}")
+            (_, .Some(_)) => fail gl_invalid("invalid uniform or Metal slot for ${v.name}")
+            (_, .None) => {
+                if v.unit != 0u32 || u.slot >= OPENGL_SIZES_BUFFER || !buffers.insert(u.slot) {
+                    fail gl_invalid("invalid uniform or Metal slot for ${v.name}")
+                }
+            }
+        }
+    }
+    let sizes: Set<u32> = Set.new()
+    let blocks: Set<u64> = Set.new()
+    for i in 0u64..m.blocks.len() {
+        let b = m.blocks[i]
+        let bkey = (if b.storage { 1u64 << 32 } else { 0u64 }) | b.binding.to_u64()
+        let bad_size = match b.size_index {
+            .Some(si) => !b.storage || si >= m.sizes_words || !sizes.insert(si)
+            .None => false
+        }
+        if b.name.is_empty()
+            || b.binding >= OPENGL_MAX_BLOCK_BINDINGS
+            || b.slot >= OPENGL_SIZES_BUFFER
+            || !buffers.insert(b.slot)
+            || !blocks.insert(bkey)
+            || b.min_bytes == 0u32
+            || (b.writable && (!b.storage || stage != .Compute))
+            || bad_size
+        {
+            fail gl_invalid("invalid block or Metal slot for ${b.name}")
+        }
+    }
+    if m.sizes_words.to_u64() != sizes.len() {
+        fail gl_invalid("invalid runtime array size table")
+    }
+    let memory: Set<u8> = Set.new()
+    let total_bytes: u64 = 0
+    for i in 0u64..m.threadgroup.len() {
+        let tg = m.threadgroup[i]
+        total_bytes += tg.length.to_u64()
+        if tg.index >= 31u8
+            || !memory.insert(tg.index)
+            || tg.length == 0u32
+            || (tg.length % 16u32) != 0u32
+            || total_bytes > 32768u64
+        {
+            fail gl_invalid("invalid threadgroup memory layout")
+        }
+    }
+}
+
+pub fn opengl_request_key(
+    namespace_str: str,
+    original_hash: Hash128,
+    stage: ShaderStage,
+    optimize: bool,
+) -> Hash128 {
+    let k = KeyHasher.new("port-factory/opengl-stage/v1")
+    k.str(namespace_str)
+    k.u32(stage.to_raw())
+    k.u32(if optimize { 1 } else { 0 })
+    k.u128(original_hash)
+    k.finish()
+}
+
+pub fn opengl_stage_key(
+    namespace_str: str,
+    source: str,
+    stage: ShaderStage,
+    optimize: bool,
+) -> Hash128 {
+    let raw: [u8] = source
+    opengl_request_key(namespace_str, hash128(raw), stage, optimize)
+}
+
+@derive(Copy, Eq, Hash)
+priv struct GlBlockSpec {
+    layout_hash: Hash128
+    binding: u32
+}
+
+/// Validate a complete OpenGL stage group and compute its linked `OpenGlProgramLayout`.
+pub fn opengl_link_metadata(stages: [OpenGlStageInput]) -> OpenGlProgramLayout fails { ShaderError } {
+    for i in 0u64..stages.len() {
+        stages[i].metadata.validate(stages[i].stage)?
+    }
+    let attributes: Vec<OpenGlVariable> = []
+    if stages.len() == 1 && stages[0].stage == .Compute {
+        // empty attributes
+    } else if stages.len() == 2 && stages[0].stage == .Vertex && stages[1].stage == .Fragment {
+        let v = stages[0].metadata
+        let f = stages[1].metadata
+        let builds_ok = match (v.build, f.build) {
+            (.None, .None) => true
+            (.Some(a), .Some(b)) => a.ns == b.ns && a.target == b.target
+            _ => false
+        }
+        if !builds_ok {
+            fail gl_invalid("stages have different compiler namespaces or targets")
+        }
+        for fi in 0u64..f.inputs.len() {
+            let inp = f.inputs[fi]
+            let matched = for vi in 0u64..v.outputs.len() {
+                let out = v.outputs[vi]
+                if out.location == inp.location
+                    && out.lanes == inp.lanes
+                    && out.noperspective == inp.noperspective
+                    && ((inp.explicit && out.explicit) || inp.name == out.name)
+                {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !matched {
+                fail gl_invalid("unmatched fragment input ${inp.name} at location ${inp.location}")
+            }
+        }
+        attributes = v.inputs.clone()
+    } else {
+        fail gl_decline("link requires one vertex and one fragment shader, or one compute shader")
+    }
+    let named: Map<str, OpenGlUniform> = Map.new()
+    let blocks: Map<str, GlBlockSpec> = Map.new()
+    for si in 0u64..stages.len() {
+        let m = stages[si].metadata
+        for bi in 0u64..m.blocks.len() {
+            let b = m.blocks[bi]
+            let prefix = if b.storage { "S:" } else { "U:" }
+            let bk = "$prefix${b.name}"
+            let spec = GlBlockSpec { layout_hash: b.layout_hash, binding: b.binding }
+            if blocks.lookup(bk) is .Some(old) && old != spec {
+                fail gl_invalid("incompatible block ${b.name}")
+            }
+            blocks.insert(bk, spec)
+        }
+        for ui in 0u64..m.uniforms.len() {
+            let u = m.uniforms[ui].uniform
+            if named.lookup(u.name) is .Some(old) && old != u {
+                fail gl_invalid("incompatible uniform ${u.name}")
+            }
+            named.insert(u.name.clone(), u.clone())
+        }
+    }
+    // Sort names lexicographically to match Rust `BTreeMap` deterministic location assignment.
+    let sorted_names: Vec<str> = []
+    let kv = named.keys_view()
+    for i in 0u64..kv.len() {
+        sorted_names.push(kv[i].clone())
+    }
+    sorted_names.sort_by { a, b => std.text.cmp(a, b) }
+
+    let assigned: Map<u32, OpenGlUniform> = Map.new()
+    for i in 0u64..sorted_names.len() {
+        let .Some(u) = named.lookup(sorted_names[i]) else { continue }
+        if u.location is .Some(n) {
+            if assigned.contains(n) {
+                fail gl_invalid("duplicate uniform location $n")
+            }
+            assigned.insert(n, u)
+        }
+    }
+    let next_loc: u32 = 0
+    for i in 0u64..sorted_names.len() {
+        let .Some(u) = named.lookup(sorted_names[i]) else { continue }
+        if u.location.is_none() {
+            while assigned.contains(next_loc) {
+                next_loc += 1
+            }
+            assigned.insert(next_loc, u)
+        }
+    }
+    let uniforms: Vec<OpenGlUniformEntry> = []
+    let ak = assigned.keys_view()
+    let locs: Vec<u32> = []
+    for i in 0u64..ak.len() {
+        locs.push(ak[i])
+    }
+    locs.sort_unstable()
+    for i in 0u64..locs.len() {
+        let loc = locs[i]
+        let .Some(u) = assigned.lookup(loc) else { continue }
+        uniforms.push(OpenGlUniformEntry { location: loc, uniform: u })
+    }
+    OpenGlProgramLayout { attributes, uniforms }
+}
+
+// ---- SM1-3 pure stage contract metadata (mirrors `dxil_metal::native_sm13`) ----
+
+pub const SM13_ABI_VERSION: u32 = 1
+pub const SM13_CONSTANT_BUFFER: u64 = 0
+pub const SM13_FIRST_VERTEX_BUFFER: u64 = 1
+pub const SM13_MAX_WORDS: u64 = 65536
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Sm13Version {
+    pub stage: ShaderStage
+    pub major: u8
+    pub minor: u8
+}
+
+pub fn Sm13Version.is_vertex(v: Sm13Version) -> bool {
+    v.stage == .Vertex
+}
+
+pub fn Sm13Version.is_early_pixel(v: Sm13Version) -> bool {
+    !v.is_vertex() && v.major == 1u8 && v.minor < 4u8
+}
+
+pub fn Sm13Version.entry_point(v: Sm13Version) -> str {
+    if v.is_vertex() { "sm13_vertex" } else { "sm13_pixel" }
+}
+
+pub fn Sm13Version.float_limit(v: Sm13Version) -> u16 {
+    if v.is_vertex() {
+        256
+    } else if v.major == 1u8 {
+        8
+    } else if v.major == 2u8 {
+        32
+    } else {
+        224
+    }
+}
+
+pub fn Sm13Version.to_string(v: Sm13Version) -> str {
+    let kind = if v.is_vertex() { "vs" } else { "ps" }
+    "${kind}_${v.major}_${v.minor}"
+}
+
+priv fn sm13_version_supported(v: Sm13Version) -> bool {
+    (v.major == 1u8 && v.minor <= 1u8)
+        || (v.major == 2u8 && v.minor <= 1u8)
+        || (v.major == 3u8 && v.minor == 0u8)
+        || (!v.is_vertex() && v.major == 1u8 && v.minor >= 2u8 && v.minor <= 4u8)
+}
+
+pub fn Sm13Version.parse(token: u32) -> Sm13Version fails { ShaderError } {
+    let hi = token >> 16
+    let stage: ShaderStage = if hi == 0xFFFEu32 {
+        .Vertex
+    } else if hi == 0xFFFFu32 {
+        .Fragment
+    } else {
+        fail invalid_input("expected a VS/PS version token")
+    }
+    let v = Sm13Version {
+        stage,
+        major: ((token >> 8) & 0xFFu32).to_u8(),
+        minor: (token & 0xFFu32).to_u8(),
+    }
+    if !sm13_version_supported(v) {
+        fail unsupported_err("shader profile ${v.to_string()}")
+    }
+    v
+}
+
+/// Header recognition only (mirrors `native_sm13::detect`).
+pub fn sm13_detect(bytes: [u8]) -> Option<Sm13Version> {
+    if bytes.len() < 4 { return .None }
+    let tok = std.bytes.load_u32_le(bytes, 0)
+    let hi = tok >> 16
+    let stage: ShaderStage = if hi == 0xFFFEu32 {
+        .Vertex
+    } else if hi == 0xFFFFu32 {
+        .Fragment
+    } else {
+        return .None
+    }
+    let v = Sm13Version {
+        stage,
+        major: ((tok >> 8) & 0xFFu32).to_u8(),
+        minor: (tok & 0xFFu32).to_u8(),
+    }
+    if sm13_version_supported(v) { .Some(v) } else { .None }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Sm13Semantic {
+    pub usage: u8
+    pub index: u8
+}
+
+pub fn Sm13Semantic.position() -> Sm13Semantic {
+    Sm13Semantic { usage: 0, index: 0 }
+}
+
+pub fn Sm13Semantic.texcoord(index: u8) -> Sm13Semantic {
+    Sm13Semantic { usage: 5, index }
+}
+
+pub fn Sm13Semantic.color(index: u8) -> Sm13Semantic {
+    Sm13Semantic { usage: 10, index }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Sm13Register {
+    Temp(u16)
+    Input(u16)
+    Float(u16)
+    Address
+    Texture(u16)
+    Coord(u16)
+    Position
+    Color(u16)
+    Output(u16)
+    Int(u16)
+    Target(u16)
+    Depth
+    Sampler(u16)
+    Bool(u16)
+    VPos
+    VFace
+}
+
+pub fn Sm13Register.debug_str(r: Sm13Register) -> str {
+    match r {
+        .Temp(n) => "Temp($n)"
+        .Input(n) => "Input($n)"
+        .Float(n) => "Float($n)"
+        .Address => "Address"
+        .Texture(n) => "Texture($n)"
+        .Coord(n) => "Coord($n)"
+        .Position => "Position"
+        .Color(n) => "Color($n)"
+        .Output(n) => "Output($n)"
+        .Int(n) => "Int($n)"
+        .Target(n) => "Target($n)"
+        .Depth => "Depth"
+        .Sampler(n) => "Sampler($n)"
+        .Bool(n) => "Bool($n)"
+        .VPos => "VPos"
+        .VFace => "VFace"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Sm13Io {
+    pub register: Sm13Register
+    pub semantic: Option<Sm13Semantic>
+    pub mask: u8
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Sm13Dimension {
+    D2
+    Cube
+    Volume
+}
+
+pub fn Sm13Dimension.debug_str(d: Sm13Dimension) -> str {
+    match d {
+        .D2 => "D2"
+        .Cube => "Cube"
+        .Volume => "Volume"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Sm13SamplerBinding {
+    pub register: u16
+    pub dimension: Sm13Dimension
+}
+
+@derive(Eq, Hash, Show)
+pub struct Sm13Bindings {
+    pub floats: Vec<u16>
+    pub ints: Vec<u16>
+    pub bools: Vec<u16>
+    pub relative_floats: bool
+    pub samplers: Vec<Sm13SamplerBinding>
+}
+
+pub fn Sm13Bindings.empty() -> Sm13Bindings {
+    Sm13Bindings { floats: [], ints: [], bools: [], relative_floats: false, samplers: [] }
+}
+
+priv fn max_reg_count(v: [u16]) -> u64 {
+    let max_plus_one: u64 = 0
+    for i in 0u64..v.len() {
+        let c = v[i].to_u64() + 1
+        if c > max_plus_one { max_plus_one = c }
+    }
+    max_plus_one
+}
+
+pub fn Sm13Bindings.counts(b: Sm13Bindings) -> (u64, u64, u64) {
+    let fc = if b.relative_floats { 256 } else { max_reg_count(b.floats) }
+    (fc, max_reg_count(b.ints), max_reg_count(b.bools))
+}
+
+pub fn Sm13Bindings.constant_bytes(b: Sm13Bindings) -> u64 {
+    let (f, i, bo) = b.counts()
+    let raw = 16 * (f + i) + 4 * bo
+    (raw + 15) & (std.u64.MAX ^ 15)
+}
+
+/// Pack float4, int4, and 32-bit BOOL shader constants into a 16-byte-aligned image.
+pub fn Sm13Bindings.pack_constants(
+    b: Sm13Bindings,
+    floats: [[f32; 4]],
+    ints: [[i32; 4]],
+    bools: [i32],
+) -> Vec<u8> fails { ShaderError } {
+    let (f, i, bo) = b.counts()
+    if floats.len() < f || ints.len() < i || bools.len() < bo {
+        fail invalid_input("need $f float4, $i int4 and $bo BOOL shader constants")
+    }
+    let total = b.constant_bytes()
+    let out = std.bytes.Bytes.with_capacity(total)
+    for fi in 0u64..f {
+        for c in 0u64..4u64 {
+            port_bytes.append_f32_le(mut out, floats[fi][c])
+        }
+    }
+    for ii in 0u64..i {
+        for c in 0u64..4u64 {
+            port_bytes.append_u32_le(mut out, ints[ii][c].to_u32())
+        }
+    }
+    for bi in 0u64..bo {
+        port_bytes.append_u32_le(mut out, bools[bi].to_u32())
+    }
+    out.resize(total, 0u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Eq, Hash, Show)
+pub struct Sm13Translation {
+    pub version: Sm13Version
+    pub entry_point: str
+    pub msl: str
+    pub inputs: Vec<Sm13Io>
+    pub outputs: Vec<Sm13Io>
+    pub bindings: Sm13Bindings
+    pub discards: bool
+    pub uses_derivatives: bool
+    pub instructions: u64
+    pub eliminated: Vec<u64>
+}
+
+pub fn Sm13Translation.stage_key(t: Sm13Translation, original_bytes: [u8]) -> Hash128 {
+    let k = KeyHasher.new("native-sm13-msl4-safe-precise")
+    k.u32(SM13_ABI_VERSION)
+    k.bytes(original_bytes)
+    k.str(t.msl)
+    k.finish()
+}
+
+/// Check semantic linkage between a vertex and pixel SM1-3 translation.
+pub fn sm13_validate_link(vs: Sm13Translation, ps: Sm13Translation) fails { ShaderError } {
+    if !vs.version.is_vertex() || ps.version.stage != .Fragment {
+        fail invalid_input("expected a vertex shader followed by a pixel shader")
+    }
+    if (vs.version.major == 3u8) != (ps.version.major == 3u8) {
+        fail invalid_input("cannot mix SM3 and earlier stages (${vs.version.to_string()} + ${ps.version.to_string()})")
+    }
+    for pi in 0u64..ps.inputs.len() {
+        let inp = ps.inputs[pi]
+        let .Some(sem) = inp.semantic else { continue }
+        let matched = for vi in 0u64..vs.outputs.len() {
+            let out = vs.outputs[vi]
+            if out.semantic == .Some(sem) && (out.mask & inp.mask) == inp.mask {
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched {
+            fail invalid_input("${ps.version.to_string()} needs semantic (${sem.usage},${sem.index}) mask ${inp.mask} for ${inp.register.debug_str()}, missing from ${vs.version.to_string()}")
+        }
+    }
+}
+
+@derive(Eq, Hash, Show)
+pub struct Sm13Build {
+    pub ns: str
+    pub compiler: str
+    pub toolchain: str
+    pub target: MetalTarget
+    pub library_hash: Hash128
+}
+
+pub fn Sm13Build.profile_key(b: Sm13Build) -> Hash128 {
+    let k = KeyHasher.new("port-factory/sm13-build/v1")
+    k.str(b.ns)
+    k.str(b.compiler)
+    k.str(b.toolchain)
+    k.finish()
+}
+
+@derive(Eq, Hash, Show)
+pub struct Sm13StageMetadata {
+    pub original_hash: Hash128
+    pub optimize: bool
+    pub stage_key: Hash128
+    pub translation: Sm13Translation
+    pub build: Option<Sm13Build>
+}
+
+pub fn sm13_request_key(
+    namespace_str: str,
+    original_hash: Hash128,
+    expected: ShaderStage,
+    optimize: bool,
+) -> Hash128 {
+    let k = KeyHasher.new("port-factory/sm13-stage/v1")
+    k.u32(SM13_ABI_VERSION)
+    k.str(namespace_str)
+    k.u128(original_hash)
+    k.u32(expected.to_raw())
+    k.u32(if optimize { 1 } else { 0 })
+    k.finish()
+}
+
+pub fn sm13_artifact_key(
+    namespace_str: str,
+    bytes: [u8],
+    expected: ShaderStage,
+    optimize: bool,
+) -> Hash128 {
+    sm13_request_key(namespace_str, hash128(bytes), expected, optimize)
+}
+
+pub fn sm13_artifact_rel_path(namespace_str: str, key: Hash128) -> str {
+    let hex = key.to_hex()
+    let shard = key.shard_prefix()
+    "$namespace_str/$shard/$hex.aw2s"
+}
+
+priv fn push_u16_debug_list(mut s: str, xs: [u16]) {
+    s.push("[")
+    for i in 0u64..xs.len() {
+        if i > 0 { s.push(", ") }
+        std.text.push_u64(mut s, xs[i].to_u64())
+    }
+    s.push("]")
+}
+
+priv fn push_u64_debug_list(mut s: str, xs: [u64]) {
+    s.push("[")
+    for i in 0u64..xs.len() {
+        if i > 0 { s.push(", ") }
+        std.text.push_u64(mut s, xs[i])
+    }
+    s.push("]")
+}
+
+priv fn push_sm13_io_json(mut s: str, items: [Sm13Io]) {
+    for i in 0u64..items.len() {
+        if i > 0 { s.push(",") }
+        let item = items[i]
+        s.push("{\"register\":\"")
+        s.push(item.register.debug_str())
+        s.push("\",\"mask\":")
+        std.text.push_u64(mut s, item.mask.to_u64())
+        s.push(",\"semantic\":")
+        match item.semantic {
+            .None => s.push("null")
+            .Some(sem) => {
+                s.push("{\"usage\":")
+                std.text.push_u64(mut s, sem.usage.to_u64())
+                s.push(",\"index\":")
+                std.text.push_u64(mut s, sem.index.to_u64())
+                s.push("}")
+            }
+        }
+        s.push("}")
+    }
+}
+
+/// Produce the exact deterministic `ShaderReflection` matching `native_sm13/artifact/reflection.rs`.
+pub fn Sm13StageMetadata.reflection(m: Sm13StageMetadata) -> ShaderReflection {
+    let t = m.translation
+    let b = t.bindings
+    let resources: Vec<ResourceLocation> = []
+    let cb = b.constant_bytes()
+    if cb != 0 {
+        resources.push(ResourceLocation {
+            resource_type: .Cbv,
+            space: 0,
+            slot: SM13_CONSTANT_BUFFER.to_u32(),
+            top_level_offset: std.u32.MAX,
+            size_bytes: cb,
+            name: "constants",
+        })
+    }
+    let samplers_json: str = ""
+    for i in 0u64..b.samplers.len() {
+        let smp = b.samplers[i]
+        let n = smp.register.to_u32()
+        resources.push(ResourceLocation {
+            resource_type: .Srv,
+            space: 0,
+            slot: n,
+            top_level_offset: std.u32.MAX,
+            size_bytes: 0,
+            name: "texture$n",
+        })
+        resources.push(ResourceLocation {
+            resource_type: .Sampler,
+            space: 0,
+            slot: n,
+            top_level_offset: std.u32.MAX,
+            size_bytes: 0,
+            name: "sampler$n",
+        })
+        if i > 0 { samplers_json.push(",") }
+        samplers_json.push("{\"register\":$n,\"texture\":$n,\"sampler\":$n,\"dimension\":\"${smp.dimension.debug_str()}\"}")
+    }
+    let json = "{\"binding_abi\":\"sm13-v$SM13_ABI_VERSION\",\"stage_key\":\"${m.stage_key.to_hex()}\",\"profile\":\"${t.version.to_string()}\",\"constant_buffer\":$SM13_CONSTANT_BUFFER,\"constant_bytes\":$cb,\"first_vertex_buffer\":$SM13_FIRST_VERTEX_BUFFER,\"floats\":"
+    push_u16_debug_list(mut json, b.floats)
+    json.push(",\"ints\":")
+    push_u16_debug_list(mut json, b.ints)
+    json.push(",\"bools\":")
+    push_u16_debug_list(mut json, b.bools)
+    json.push(",\"relative_floats\":")
+    std.text.push_bool(mut json, b.relative_floats)
+    json.push(",\"samplers\":[")
+    json.push(samplers_json)
+    json.push("],\"inputs\":[")
+    push_sm13_io_json(mut json, t.inputs)
+    json.push("],\"outputs\":[")
+    push_sm13_io_json(mut json, t.outputs)
+    json.push("],\"discards\":")
+    std.text.push_bool(mut json, t.discards)
+    json.push(",\"uses_derivatives\":")
+    std.text.push_bool(mut json, t.uses_derivatives)
+    json.push(",\"optimize\":")
+    std.text.push_bool(mut json, m.optimize)
+    json.push(",\"instructions\":")
+    std.text.push_u64(mut json, t.instructions)
+    json.push(",\"eliminated_words\":")
+    push_u64_debug_list(mut json, t.eliminated)
+    json.push("}")
+    ShaderReflection {
+        stage: t.version.stage,
+        function_name: t.entry_point.clone(),
+        resources,
+        needs_function_constants: false,
+        function_constants: [],
+        info: .None,
+        json,
+    }
+}
+
+// ---- Vulkan pure stage/program metadata (mirrors `spirv_metal::vulkan` key/option contracts) ----
+
+pub const VULKAN_PUSH_CONSTANT_BUFFER: u8 = 30
+pub const VULKAN_SIZES_BUFFER: u8 = 29
+pub const VULKAN_MAX_GENERAL_BUFFERS: u8 = 29
+pub const VULKAN_MAX_TEXTURES: u8 = 128
+pub const VULKAN_MAX_SAMPLERS: u8 = 16
+pub const VULKAN_MAX_SPIRV_BYTES: u64 = 64u64 << 20
+pub const VULKAN_MAX_ENTRY_LEN: u64 = 512
+pub const VULKAN_MAX_SPEC_CONSTANTS: u64 = 256
+pub const VULKAN_MAX_VERTEX_LOCATIONS: u32 = 32
+pub const VULKAN_STATS_BUFFER: u8 = 28
+pub const VULKAN_TESS_VS_VERTEX_INDEX_LOC: u32 = std.u32.MAX
+
+pub const VULKAN_FLAG_OPTIMIZE: u8 = 1u8 << 0
+pub const VULKAN_FLAG_FLIP_Y: u8 = 1u8 << 1
+pub const VULKAN_FLAG_POINT_SIZE: u8 = 1u8 << 2
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct VulkanSpecEntry {
+    pub spec_id: u32
+    pub bits: u32
+}
+
+@derive(Eq, Hash, Show)
+pub struct VulkanStageOptions {
+    pub entry: str
+    /// Sorted, deduplicated `(spec_id, bits)` entries.
+    pub specialization: Vec<VulkanSpecEntry>
+    pub optimize: bool
+    pub flip_y: bool
+    pub point_size: bool
+}
+
+pub fn VulkanStageOptions.flags(o: VulkanStageOptions) -> u8 {
+    let f: u8 = 0
+    if o.optimize { f |= VULKAN_FLAG_OPTIMIZE }
+    if o.flip_y { f |= VULKAN_FLAG_FLIP_Y }
+    if o.point_size { f |= VULKAN_FLAG_POINT_SIZE }
+    f
+}
+
+pub fn has_nul_byte(s: str) -> bool {
+    let raw: [u8] = s
+    std.bytes.find_byte(raw, 0, raw.len(), 0u8) != raw.len()
+}
+
+/// Boolean stage compilation flags for `VulkanStageOptions.from_parts`.
+@derive(Copy, Eq, Ord, Hash, Show, Default)
+pub struct VulkanStageFlags {
+    pub optimize: bool = false
+    pub flip_y: bool = false
+    pub point_size: bool = false
+}
+
+pub fn VulkanStageOptions.from_parts(
+    entry: str,
+    move specialization: Vec<VulkanSpecEntry>,
+    flags: VulkanStageFlags,
+) -> VulkanStageOptions fails { ShaderError } {
+    let raw: [u8] = entry
+    if raw.is_empty() || raw.len() > VULKAN_MAX_ENTRY_LEN || has_nul_byte(entry) {
+        fail invalid_input("Vulkan SPIR-V: invalid entry point name")
+    }
+    if specialization.len() > VULKAN_MAX_SPEC_CONSTANTS {
+        fail unsupported_err("Vulkan SPIR-V: too many specialization constants")
+    }
+    specialization.sort_by_key { e => e.spec_id }
+    for i in 1u64..specialization.len() {
+        if specialization[i - 1].spec_id == specialization[i].spec_id {
+            fail invalid_input("Vulkan SPIR-V: duplicate specialization SpecId")
+        }
+    }
+    VulkanStageOptions {
+        entry: entry.clone(),
+        specialization,
+        optimize: flags.optimize,
+        flip_y: flags.flip_y,
+        point_size: flags.point_size,
+    }
+}
+
+pub fn VulkanStageOptions.validate(o: VulkanStageOptions) fails { ShaderError } {
+    let raw: [u8] = o.entry
+    if raw.is_empty() || raw.len() > VULKAN_MAX_ENTRY_LEN || has_nul_byte(o.entry) {
+        fail invalid_input("Vulkan SPIR-V: invalid entry point name")
+    }
+    if o.specialization.len() > VULKAN_MAX_SPEC_CONSTANTS {
+        fail unsupported_err("Vulkan SPIR-V: too many specialization constants")
+    }
+    for i in 1u64..o.specialization.len() {
+        if o.specialization[i - 1].spec_id >= o.specialization[i].spec_id {
+            fail invalid_input("Vulkan SPIR-V: specialization constants must be sorted and unique")
+        }
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum VulkanProgramKind {
+    Geometry
+    Tessellation
+    RayTracing
+    TessVertex
+    TessEvalCompute
+    FragmentStats
+    GeometryStats
+    MeshStats
+}
+
+pub fn VulkanProgramKind.from_u8(v: u8) -> VulkanProgramKind fails { ShaderError } {
+    match v {
+        1 => .Geometry
+        2 => .Tessellation
+        3 => .RayTracing
+        4 => .TessVertex
+        5 => .TessEvalCompute
+        6 => .FragmentStats
+        7 => .GeometryStats
+        8 => .MeshStats
+        _ => fail invalid_input("Vulkan SPIR-V: unknown Vulkan program kind $v")
+    }
+}
+
+pub fn VulkanProgramKind.to_u8(k: VulkanProgramKind) -> u8 {
+    match k {
+        .Geometry => 1
+        .Tessellation => 2
+        .RayTracing => 3
+        .TessVertex => 4
+        .TessEvalCompute => 5
+        .FragmentStats => 6
+        .GeometryStats => 7
+        .MeshStats => 8
+    }
+}
+
+pub fn VulkanProgramKind.as_str(k: VulkanProgramKind) -> str {
+    match k {
+        .Geometry => "geometry"
+        .Tessellation => "tessellation"
+        .RayTracing => "ray_tracing"
+        .TessVertex => "tess_vertex"
+        .TessEvalCompute => "tess_eval_compute"
+        .FragmentStats => "fragment_stats"
+        .GeometryStats => "geometry_stats"
+        .MeshStats => "mesh_stats"
+    }
+}
+
+pub fn VulkanProgramKind.artifact_stage(k: VulkanProgramKind) -> ShaderStage {
+    match k {
+        .Geometry | .GeometryStats | .RayTracing | .TessVertex | .TessEvalCompute => .Compute
+        .Tessellation => .Vertex
+        .FragmentStats => .Fragment
+        .MeshStats => .Mesh
+    }
+}
+
+@derive(Eq, Hash, Show)
+pub struct VulkanBuild {
+    pub ns: str
+    pub compiler: str
+    pub tools_hash: Hash128
+    pub target: str
+    pub library_hash: Hash128
+}
+
+pub fn vulkan_request_key(
+    namespace_str: str,
+    original_hash: Hash128,
+    stage: ShaderStage,
+    opts: VulkanStageOptions,
+) -> Hash128 {
+    let h = KeyHasher.new("port-factory/vulkan-stage/v1")
+    h.str(namespace_str)
+    h.u32(stage.to_raw())
+    h.u128(original_hash)
+    h.str(opts.entry)
+    h.u32(opts.flags().to_u32())
+    h.u32(opts.specialization.len().to_u32())
+    for i in 0u64..opts.specialization.len() {
+        h.u32(opts.specialization[i].spec_id)
+        h.u32(opts.specialization[i].bits)
+    }
+    h.finish()
+}
+
+pub fn vulkan_stage_key(
+    namespace_str: str,
+    spirv: [u8],
+    stage: ShaderStage,
+    opts: VulkanStageOptions,
+) -> Hash128 {
+    vulkan_request_key(namespace_str, hash128(spirv), stage, opts)
+}
+
+pub fn vulkan_program_key(
+    namespace_str: str,
+    kind: VulkanProgramKind,
+    request_hash: Hash128,
+) -> Hash128 {
+    let h = KeyHasher.new("port-factory/vulkan-program/v1")
+    h.str(namespace_str)
+    h.u32(kind.to_u8().to_u32())
+    h.u128(request_hash)
+    h.finish()
+}
+
+// ---- NativeBindings & CompiledShader ----
+
+/// Typed native binding tail carried by `.aw2s` v4 entries.
+/// `Sm13` (tag 13) and `OpenGl` (tag 14) are parsed directly; DXIL/DXBC/Vulkan binding
+/// payloads are preserved verbatim (with their leading wire `tag` separated out) so
+/// sealed caches never drop provenance or binding bytes.
+@derive(Eq, Show)
+pub enum NativeBindings {
+    Sm13(Box<Sm13StageMetadata>)
+    OpenGl(Box<OpenGlStageMetadata>)
+    Raw { tag: u8, payload: Vec<u8> }
+}
+
+/// Cache key used by `metal-core` to cache loaded `MTLLibrary` handles without aliasing.
+@derive(Copy, Eq, Hash, Show)
+pub struct ExactLibraryKey {
+    pub shader_key: Hash128
+    pub metallib_hash: Hash128
+    pub device_registry_id: u64
+}
+
+/// A compiled shader payload and its persisted provenance (mirrors `dxil_metal::CompiledShader`).
+@derive(Eq, Show)
+pub struct CompiledShader {
+    pub producer: ShaderProducer
+    pub native_bindings: Option<NativeBindings>
+    pub metallib: Vec<u8>
+    pub function_name: str
+    pub stage: ShaderStage
+    pub reflection: ShaderReflection
+    pub key: Hash128
+}
+
+pub fn CompiledShader.metallib_hash(s: CompiledShader) -> Hash128 {
+    hash128(s.metallib)
+}
+
+pub fn CompiledShader.exact_library_key(s: CompiledShader, device_registry_id: u64) -> ExactLibraryKey {
+    ExactLibraryKey {
+        shader_key: s.key,
+        metallib_hash: hash128(s.metallib),
+        device_registry_id,
+    }
+}
+
+/// Extract and validate OpenGL stage metadata from `s` (mirrors `opengl::metadata`).
+pub fn CompiledShader.opengl_metadata(s: CompiledShader) -> OpenGlStageMetadata fails { ShaderError } {
+    let meta = match s.native_bindings {
+        .Some(.OpenGl(boxed)) => boxed.get()
+        _ => fail gl_invalid("missing OpenGL stage metadata")
+    }
+    if s.producer != .Naga
+        || s.stage != s.reflection.stage
+        || s.function_name.is_empty()
+        || s.function_name != s.reflection.function_name
+    {
+        fail gl_invalid("incompatible OpenGL stage artifact")
+    }
+    meta.validate(s.stage)?
+    meta
+}
+
+/// Validate OpenGL stage provenance, key, namespace, digest, and deployment target
+/// (mirrors `opengl::validate_artifact`).
+pub fn CompiledShader.validate_opengl_artifact(s: CompiledShader) -> OpenGlStageMetadata fails { ShaderError } {
+    let meta = s.opengl_metadata()?
+    let .Some(b) = meta.build else {
+        fail gl_invalid("missing build identity")
+    }
+    let .Some(policy) = CompilerPolicy.from_namespace(b.ns) else {
+        fail gl_invalid("unknown OpenGL namespace")
+    }
+    let ns_mismatch = policy == .Native
+        && b.ns != recorded_native_namespace(b.compiler, b.tools_hash)
+    if ns_mismatch
+        || s.key != opengl_request_key(b.ns, meta.original_hash, s.stage, meta.optimize)
+        || hash128(s.metallib) != b.library_hash
+    {
+        fail gl_invalid("inconsistent library, build identity or request key")
+    }
+    let target = parse_target(b.target, .None)?
+    target.check_deployment(s.metallib)?
+    meta
+}
+
+/// Extract typed SM1-3 metadata from `s` (mirrors `CompiledShader::sm13_metadata`).
+pub fn CompiledShader.sm13_metadata(s: CompiledShader) -> Sm13StageMetadata fails { ShaderError } {
+    match (s.native_bindings, s.producer) {
+        (.Some(.Sm13(boxed)), .NativeSm13) => boxed.get()
+        _ => fail io_err("shader ${s.key.to_hex()} has no SM1-3 metadata")
+    }
+}
+
+pub fn CompiledShader.sm13_build(s: CompiledShader) -> Sm13Build fails { ShaderError } {
+    let meta = s.sm13_metadata()?
+    let .Some(b) = meta.build else {
+        fail io_err("SM1-3 shader ${s.key.to_hex()} has no build evidence")
+    }
+    b
+}
+
+pub fn CompiledShader.check_sm13_request(
+    s: CompiledShader,
+    namespace_str: str,
+    bytes: [u8],
+    expected: ShaderStage,
+    optimize: bool,
+    key: Hash128,
+) fails { ShaderError } {
+    let meta = s.sm13_metadata()?
+    let bad_ns = match meta.build {
+        .Some(b) => b.ns != namespace_str
+        .None => true
+    }
+    let bad_elim = if meta.translation.eliminated.is_empty() {
+        false
+    } else {
+        let last = meta.translation.eliminated[meta.translation.eliminated.len() - 1]
+        last >= (bytes.len() / 4)
+    }
+    if s.key != key
+        || s.stage != expected
+        || meta.original_hash != hash128(bytes)
+        || meta.optimize != optimize
+        || sm13_detect(bytes) != .Some(meta.translation.version)
+        || bad_ns
+        || bad_elim
+    {
+        fail io_err("SM1-3 request and artifact ${key.to_hex()} disagree")
+    }
+}
+
+/// Validate a self-contained SM1-3 `CompiledShader` record (mirrors `CompiledShader::validate_sm13`).
+pub fn CompiledShader.validate_sm13(s: CompiledShader) fails { ShaderError } {
+    let meta = s.sm13_metadata()?
+    let build = s.sm13_build()?
+    if !build.target.matches_offline_identity(build.toolchain) {
+        fail io_err("SM1-3 shader ${s.key.to_hex()}: inconsistent toolchain deployment")
+    }
+    let .Some(policy) = CompilerPolicy.from_namespace(build.ns) else {
+        fail io_err("SM1-3 shader ${s.key.to_hex()}: inconsistent namespace")
+    }
+    let tc_bytes: [u8] = build.toolchain
+    if policy == .Native && build.ns != recorded_native_namespace(build.compiler, hash128(tc_bytes)) {
+        fail io_err("SM1-3 shader ${s.key.to_hex()}: inconsistent native compiler fingerprint")
+    }
+    if s.key != sm13_request_key(build.ns, meta.original_hash, s.stage, meta.optimize) {
+        fail io_err("SM1-3 shader ${s.key.to_hex()}: inconsistent request key")
+    }
+    if s.stage != meta.translation.version.stage
+        || s.function_name != meta.translation.entry_point
+        || s.reflection != meta.reflection()
+    {
+        fail io_err("SM1-3 shader ${s.key.to_hex()}: inconsistent stage, entry or reflection")
+    }
+    build.target.check_deployment(s.metallib)?
+    if hash128(s.metallib) != build.library_hash {
+        fail io_err("SM1-3 shader ${s.key.to_hex()}: inconsistent library digest")
+    }
+}
