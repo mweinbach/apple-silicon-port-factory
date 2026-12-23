@@ -323,6 +323,7 @@ priv fn runner_burst_trampoline(pkt: u64) needs { port_guest_mem.GuestMemSys } {
     let page_sz = if raw_ps >= 4096u64 { raw_ps } else { 4096u64 }
 
     let ictx = x86_interp.InterpCtx.with_segments(gs_base, 0u64).with_return_sentinel(sentinel)
+    ictx.features = runner_cpuid_features()
     ictx.tso = tso
 
     let steps: u64 = 0u64
@@ -1961,8 +1962,7 @@ priv fn dispatch_kernel32_call(
         return .Continue { rax: win32_kernel32.get_current_thread_id().to_u64() }
     }
     if id == win32_kernel32.EXP_ENTER_CRITSEC {
-        win32_kernel32.enter_critical_section(args.arg(0u64))
-        return .Continue { rax: 0u64 }
+        return acquire_guest_lock_unlocked(h, 0u8, args.arg(0u64), "EnterCriticalSection")
     }
     if id == win32_kernel32.EXP_TRY_ENTER_CRITSEC {
         return .Continue { rax: win32_kernel32.try_enter_critical_section(args.arg(0u64)).to_u64() }
@@ -2011,12 +2011,10 @@ priv fn dispatch_kernel32_call(
         return .Continue { rax: 1u64 }
     }
     if id == win32_kernel32.EXP_ACQUIRE_SRW_EXCL {
-        win32_kernel32.acquire_srw_lock_exclusive(args.arg(0u64))
-        return .Continue { rax: 0u64 }
+        return acquire_guest_lock_unlocked(h, 1u8, args.arg(0u64), "AcquireSRWLockExclusive")
     }
     if id == win32_kernel32.EXP_ACQUIRE_SRW_SHARED {
-        win32_kernel32.acquire_srw_lock_shared(args.arg(0u64))
-        return .Continue { rax: 0u64 }
+        return acquire_guest_lock_unlocked(h, 2u8, args.arg(0u64), "AcquireSRWLockShared")
     }
     if id == win32_kernel32.EXP_TRY_ACQUIRE_SRW_EXCL {
         return .Continue { rax: win32_kernel32.try_acquire_srw_lock_exclusive(args.arg(0u64)).to_u64() }
@@ -2299,6 +2297,10 @@ priv fn dispatch_kernel32_call(
         }
         .SpawnThread(req) => .Continue { rax: spawn_guest_thread(h, req) }
         .RaiseException(req) => {
+            if req.code == win32_abi_core.MS_VC_EXCEPTION_SET_THREAD_NAME && req.flags == 0u32 {
+                // Continuable MSVC SetThreadName debugger notification; safe no-op without a debugger.
+                return .Continue { rax: 0u64 }
+            }
             let code_hex = win32_abi_core.format_hex_u64(req.code.to_u64())
             let rip_sym = symbolize_addr(h, cpu.rip)
             emit_stderr_line("UNHANDLED_EXCEPTION code=$code_hex flags=${req.flags} rip=$rip_sym")
@@ -2308,6 +2310,38 @@ priv fn dispatch_kernel32_call(
             let name = win32_kernel32.export_name_by_id(id) ?? "#$id"
             log_unimpl_once(h, "kernel32.dll!$name", "")
             .Stop(.Fault { exit_code: EXIT_UNIMPL, reason: "unimplemented kernel32.dll!$name" })
+        }
+    }
+}
+
+priv fn acquire_guest_lock_unlocked(
+    h: RunnerHandle,
+    kind: u8,
+    va: u64,
+    label: str,
+) -> DispatchAction needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+    if va == 0u64 { return .Continue { rax: 0u64 } }
+    let spins: u32 = 0u32
+    loop {
+        let got = match kind {
+            0u8 => win32_kernel32.try_enter_critical_section(va) != 0u32
+            1u8 => win32_kernel32.try_acquire_srw_lock_exclusive(va) != 0u32
+            _ => win32_kernel32.try_acquire_srw_lock_shared(va) != 0u32
+        }
+        if got { return .Continue { rax: 0u64 } }
+        let abort = check_wait_abort(h)
+        if !(abort is .None) {
+            return match wait_abort_result(abort) {
+                .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in $label" })
+                .Exiting => .Stop(.ThreadExit { code: 0u32 })
+                .Done(_) => .Continue { rax: 0u64 }
+            }
+        }
+        if spins < 32u32 {
+            port_guest_mem.fence(.SeqCst)
+            spins += 1u32
+        } else {
+            sleep_brief_ns(100_000u64)
         }
     }
 }
@@ -2657,6 +2691,50 @@ priv fn dispatch_uga_call(
         emit_stderr_line("[MessageBoxW] $cap: $text")
         return .Continue { rax: 1u64 }
     }
+    if id == win32_user_gdi_advapi.EXPORT_GET_MESSAGE_W || id == win32_user_gdi_advapi.EXPORT_GET_MESSAGE_A {
+        if rcx == 0u64 {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+            return .Continue { rax: std.u64.MAX }
+        }
+        let f_min = (r8 & 0xFFFF_FFFFu64).to_u32()
+        let f_max = (r9 & 0xFFFF_FFFFu64).to_u32()
+        loop {
+            let .Some(uga) = take_slot_mt(h, SLOT_UGA, h.uga) else {
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant GetMessage" })
+            }
+            maybe_pump_host_events(h, mut uga)
+            let got = win32_user_gdi_advapi.peek_message_w(
+                mut uga.user32,
+                rcx,
+                rdx,
+                f_min,
+                f_max,
+                win32_user_gdi_advapi.PM_REMOVE,
+            )
+            let bad_hwnd = got == 0i32 && rdx != 0u64 && uga.user32.get_window(rdx).is_none()
+            put_slot_mt(h, SLOT_UGA, h.uga, move uga)
+            if got != 0i32 {
+                let msg_id = (try port_guest_mem.rd_u32(rcx + win32_user_gdi_advapi.MSG_OFF_MESSAGE)).ok() ?? 0u32
+                return .Continue { rax: if msg_id == win32_user_gdi_advapi.WM_QUIT { 0u64 } else { 1u64 } }
+            }
+            if bad_hwnd {
+                win32_rt_base.tls_set_last_error(1400u32)
+                return .Continue { rax: std.u64.MAX }
+            }
+            if is_process_exiting(h) {
+                return .Continue { rax: 0u64 }
+            }
+            let abort = check_wait_abort(h)
+            if !(abort is .None) {
+                return match wait_abort_result(abort) {
+                    .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in GetMessage" })
+                    .Exiting => .Continue { rax: 0u64 }
+                    .Done(v) => .Continue { rax: v.to_u64() }
+                }
+            }
+            sleep_brief_ns(200_000u64)
+        }
+    }
     if id == win32_user_gdi_advapi.EXPORT_MSG_WAIT_FOR_MULTIPLE_OBJECTS_EX {
         let count = (rcx & 0xFFFF_FFFFu64).to_u32()
         let timeout = (r8 & 0xFFFF_FFFFu64).to_u32()
@@ -2682,6 +2760,11 @@ priv fn dispatch_uga_call(
     }
     if id == win32_user_gdi_advapi.EXPORT_PEEK_MESSAGE_W {
         maybe_pump_host_events(h, mut uga)
+    }
+    if id == win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_W && meta_is_verbose(h) {
+        let cls_s = if rdx > 0xFFFFu64 { (try win32_rt_base.read_wstr_u16_lossy(rdx, 128u64)).ok() ?? "" } else { "#$rdx" }
+        let ttl_s = if r8 != 0u64 { (try win32_rt_base.read_wstr_u16_lossy(r8, 512u64)).ok() ?? "" } else { "" }
+        emit_stderr_line("[CreateWindowExW] class=\"$cls_s\" title=\"$ttl_s\"")
     }
     let res = win32_user_gdi_advapi.dispatch_by_id(mut uga, id, uga_args)
     put_slot_mt(h, SLOT_UGA, h.uga, move uga)
@@ -3015,6 +3098,13 @@ priv fn handle_host_call_result(
 /// Note: because `JitRunnerLive` uses heap-backed `Map` caches, bursts are not
 /// `siglongjmp`-wrapped under `port_signals.with_fault_trap` (default `InterpOnly`
 /// retains per-step `Cpu` flush and full hardware `SIGSEGV`/`SIGBUS` trapping).
+/// Host CPUID feature bits honestly supported end-to-end by `x86-decode-ext`
+/// and `x86-avx` (`CRC32` -> SSE 4.2 leaf 1 ECX bit 20). `SHA1`/`SHA256` and
+/// 256-bit VEX `VAES`/`VPCLMULQDQ` remain unadvertised until implemented.
+priv fn runner_cpuid_features() -> x86_cpu.HostFeatures {
+    x86_cpu.HostFeatures.from_bits(x86_cpu.HostFeatures.CRC32)
+}
+
 priv fn run_guest_call_jit(
     h: RunnerHandle,
     mut cpu: x86_cpu.Cpu,
@@ -3154,6 +3244,7 @@ priv fn run_guest_call_jit(
 
         let ictx = x86_interp.InterpCtx.with_segments(teb, 0u64).with_return_sentinel(sentinel)
         ictx.tso = true
+        ictx.features = runner_cpuid_features()
         let attached_x87 = cpu.jx.x87_state == 0u64
         if attached_x87 {
             let x87_copy = eng.x87_state()
@@ -4137,8 +4228,10 @@ pub fn run_config(
                         match (try x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)) {
                             .Ok(eng) => {
                                 eng.cache = x86_exec.DecodeCache.with_capacity(65536u64)
-                                eng.set_teb(teb_va)
-                                eng.set_tso(true)
+                                let eng_ictx = x86_interp.InterpCtx.with_segments(teb_va, 0u64)
+                                eng_ictx.tso = true
+                                eng_ictx.features = runner_cpuid_features()
+                                eng.set_interp_ctx(move eng_ictx)
                                 for va in all_dispatch_vas() {
                                     let _ = (try eng.hooks.register(va, "builtin", "dispatch", x86_exec.HOOK_FLAG_NONE)).is_ok()
                                 }

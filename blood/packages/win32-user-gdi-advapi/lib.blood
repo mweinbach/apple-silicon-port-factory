@@ -225,9 +225,17 @@ pub fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
     win32_rt_base.tls_get_last_error()
 }
 
-/// Return the calling thread's non-zero identifier (`port_guest_mem.thr_self_id`,
-/// normalizing `0` to `1` to match `win32_rt_base`).
+/// Return the calling thread's non-zero Win32 TID (`TEB.ClientId.UniqueThread`
+/// when active and populated, matching `GetCurrentThreadId` and `PostThreadMessage`,
+/// falling back to `port_guest_mem.thr_self_id` normalized to `1`).
 pub fn current_tid() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0 && teb_va <= std.u64.MAX - win32_abi_core.TEB_CLIENT_ID_THREAD {
+        if guest_read_u64(teb_va + win32_abi_core.TEB_CLIENT_ID_THREAD) is .Some(teb_tid) && teb_tid != 0 {
+            let low = teb_tid & 0xFFFF_FFFFu64
+            return if low != 0 { low } else { teb_tid }
+        }
+    }
     let tid = port_guest_mem.thr_self_id()
     if tid == 0 { 1 } else { tid }
 }

@@ -51,9 +51,11 @@ pub fn get_current_thread() -> u64 {
     CURRENT_THREAD_HANDLE
 }
 
-/// `GetCurrentThreadId()`. Truncates/maps `port_guest_mem.thr_self_id()` to a non-zero `u32`.
+/// `GetCurrentThreadId()`. Returns the calling thread's `TEB.ClientId.UniqueThread`
+/// when active (matching `gs:[0x48]`, `CreateThread`, and `OpenThread`), else maps
+/// `port_guest_mem.thr_self_id()` to a non-zero `u32`.
 pub fn get_current_thread_id() -> u32 needs { port_guest_mem.GuestMemSys } {
-    let raw = port_guest_mem.thr_self_id()
+    let raw = current_tid_u64()
     let low = (raw & 0xFFFF_FFFF).to_u32()
     if low != 0 {
         return low

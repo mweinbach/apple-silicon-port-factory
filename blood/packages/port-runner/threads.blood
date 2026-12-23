@@ -217,14 +217,13 @@ priv fn alloc_guest_thread_env(
     let _ = (try port_guest_mem.zero(teb_va, teb_bytes)).is_ok()
     let peb_va = port_guest_mem.GuestMemSys.rd_u64(main_teb + win32_abi_core.TEB_PEB)
     let pid = port_guest_mem.GuestMemSys.rd_u64(main_teb + win32_abi_core.TEB_CLIENT_ID_PROCESS)
-    let tls_ptr = port_guest_mem.GuestMemSys.rd_u64(main_teb + win32_abi_core.TEB_TLS_POINTER)
     port_guest_mem.GuestMemSys.wr_u64(teb_va + win32_abi_core.TEB_EXCEPTION_LIST, std.u64.MAX)
     port_guest_mem.GuestMemSys.wr_u64(teb_va + win32_abi_core.TEB_STACK_BASE, stack_base)
     port_guest_mem.GuestMemSys.wr_u64(teb_va + win32_abi_core.TEB_STACK_LIMIT, stack_limit)
     port_guest_mem.GuestMemSys.wr_u64(teb_va + win32_abi_core.TEB_SELF, teb_va)
     port_guest_mem.GuestMemSys.wr_u64(teb_va + win32_abi_core.TEB_CLIENT_ID_PROCESS, pid)
     port_guest_mem.GuestMemSys.wr_u64(teb_va + win32_abi_core.TEB_CLIENT_ID_THREAD, tid.to_u64())
-    port_guest_mem.GuestMemSys.wr_u64(teb_va + win32_abi_core.TEB_TLS_POINTER, tls_ptr)
+    port_guest_mem.GuestMemSys.wr_u64(teb_va + win32_abi_core.TEB_TLS_POINTER, 0u64)
     port_guest_mem.GuestMemSys.wr_u64(teb_va + win32_abi_core.TEB_PEB, peb_va)
     port_guest_mem.GuestMemSys.wr_u64(teb_va + win32_abi_core.TEB_DEALLOCATION_STACK, stack_region)
     .Some((stack_region, total_stack, stack_limit, stack_base, teb_va, teb_bytes))
@@ -237,6 +236,13 @@ priv fn collect_dll_thread_entries(h: RunnerHandle, reverse: bool) -> Vec<(u64, 
         if slot is .Some(m) {
             let mods = m.modules()
             for i in 0u64..mods.len() {
+                if !mods[i].is_builtin {
+                    for cb in mods[i].tls_callbacks {
+                        if cb != 0u64 {
+                            out.push((mods[i].base, cb))
+                        }
+                    }
+                }
                 if mods[i].is_dll && !mods[i].is_builtin && mods[i].entry_rva != 0u32 && !disabled.contains(mods[i].base) {
                     out.push((mods[i].base, std.u64.wrapping_add(mods[i].base, mods[i].entry_rva.to_u64())))
                 }
@@ -967,6 +973,29 @@ priv fn run_worker_task(
     }
     let env_opt = alloc_guest_thread_env(main_teb, tid, req_stack)
     let .Some((stack_region, total_stack, stack_limit, stack_base, teb_va, teb_bytes)) = env_opt else {
+        match msg {
+            .Thread { handle, done_event, .. } => finish_guest_thread(h, handle, done_event, 1u32)
+            .TpWork { pwk, group, .. } => {
+                std.sync.Shared.with_mutex(h.meta) { mut m =>
+                    dec_inflight(mut m.tp_work_inflight, pwk)
+                    dec_inflight(mut m.tp_group_inflight, group)
+                }
+            }
+        }
+        return
+    }
+    let tls_ok = std.sync.Shared.with_mutex(h.mapper) { mut slot =>
+        if std.mem.take(mut slot) is .Some(m) {
+            let ok = (try m.attach_thread_tls(teb_va)).is_ok()
+            slot = .Some(move m)
+            ok
+        } else {
+            false
+        }
+    }
+    if !tls_ok {
+        let _ = (try port_guest_mem.vm_free(teb_va, teb_bytes)).is_ok()
+        let _ = (try port_guest_mem.vm_free(stack_region, total_stack)).is_ok()
         match msg {
             .Thread { handle, done_event, .. } => finish_guest_thread(h, handle, done_event, 1u32)
             .TpWork { pwk, group, .. } => {

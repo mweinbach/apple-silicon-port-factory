@@ -6,7 +6,7 @@ namespace port_runner
 @derive(Copy)
 priv enum LazySlot<T> {
     Uninit
-    Busy
+    Busy(u64)
     Ready(T)
 }
 
@@ -17,14 +17,45 @@ priv enum TakeLazy<T> {
     Ready(T)
 }
 
+priv fn take_lazy_once<T: std.Portable + std.Storable>(
+    cell: view std.sync.Shared<std.sync.Mutex<LazySlot<T>>>,
+) -> Option<TakeLazy<T>> needs { port_guest_mem.GuestMemSys } {
+    std.sync.Shared.with_mutex(cell) { mut slot =>
+        let raw_tid = port_guest_mem.thr_self_id()
+        let self_tid = if raw_tid == 0u64 { 1u64 } else { raw_tid }
+        match std.mem.replace(mut slot, .Uninit) {
+            .Uninit => {
+                slot = .Busy(self_tid)
+                .Some(.Init)
+            }
+            .Busy(owner) => {
+                slot = .Busy(owner)
+                if owner == self_tid { .Some(.Busy) } else { .None }
+            }
+            .Ready(v) => {
+                slot = .Busy(self_tid)
+                .Some(.Ready(move v))
+            }
+        }
+    }
+}
+
 priv fn take_lazy<T: std.Portable + std.Storable>(
     cell: view std.sync.Shared<std.sync.Mutex<LazySlot<T>>>,
-) -> TakeLazy<T> {
-    std.sync.Shared.with_mutex(cell) { mut slot =>
-        match std.mem.replace(mut slot, .Busy) {
-            .Uninit => .Init
-            .Busy => .Busy
-            .Ready(v) => .Ready(move v)
+) -> TakeLazy<T> needs { port_guest_mem.GuestMemSys } {
+    let spins: u32 = 0u32
+    loop {
+        if take_lazy_once(cell) is .Some(res) {
+            return move res
+        }
+        if spins < 32u32 {
+            port_guest_mem.fence(.SeqCst)
+            spins += 1u32
+        } else if spins < 64u32 {
+            let _ = win32_ntdll.nt_yield_execution()
+            spins += 1u32
+        } else {
+            sleep_brief_ns(50_000u64)
         }
     }
 }
@@ -264,25 +295,21 @@ priv fn destroy_ext_states(
 
 /// Build an isolated `win32_rt_base.Vfs` mirroring `nt.vfs`'s current config,
 /// mounts, and working directory without holding `h.nt` across extended calls.
-priv fn make_vfs_snapshot(h: RunnerHandle) -> Option<win32_rt_base.Vfs> {
-    let snap: Option<(win32_rt_base.VfsConfig, Vec<(str, str)>, str)> =
-        std.sync.Shared.with_mutex(h.nt) { mut slot =>
-            let .Some(nt) = slot else { return .None }
-            let c = nt.vfs.config()
-            let gd: Option<str> = if c.game_dir is .Some(g) { .Some(g.clone()) } else { .None }
-            let cfg = win32_rt_base.VfsConfig {
-                drive_c: c.drive_c.clone()
-                cwd_win: c.cwd_win.clone()
-                game_dir: move gd
-            }
-            let mounts: Vec<(str, str)> = []
-            for m in nt.vfs.mounts() {
-                mounts.push((m.win_prefix.clone(), m.host_root.clone()))
-            }
-            let cwd = nt.vfs.cwd().to_owned()
-            .Some((move cfg, move mounts, move cwd))
-        }
-    let .Some((cfg, mounts, cwd)) = move snap else { return .None }
+priv fn make_vfs_snapshot(h: RunnerHandle) -> Option<win32_rt_base.Vfs> needs { port_guest_mem.GuestMemSys } {
+    let .Some(nt) = take_slot_mt(h, SLOT_NT, h.nt) else { return .None }
+    let c = nt.vfs.config()
+    let gd: Option<str> = if c.game_dir is .Some(g) { .Some(g.clone()) } else { .None }
+    let cfg = win32_rt_base.VfsConfig {
+        drive_c: c.drive_c.clone()
+        cwd_win: c.cwd_win.clone()
+        game_dir: move gd
+    }
+    let mounts: Vec<(str, str)> = []
+    for m in nt.vfs.mounts() {
+        mounts.push((m.win_prefix.clone(), m.host_root.clone()))
+    }
+    let cwd = nt.vfs.cwd().to_owned()
+    put_slot_mt(h, SLOT_NT, h.nt, move nt)
     let .Ok(vfs) = try win32_rt_base.Vfs.new(move cfg) else { return .None }
     for pair in mounts {
         let _ = (try vfs.add_mount(pair.0, pair.1)).is_ok()
@@ -529,7 +556,7 @@ priv fn finish_xmm_result(
 
 priv fn take_shell_misc_mt(
     h: RunnerHandle,
-) -> Option<win32_shell_misc.ShellMiscState> {
+) -> Option<win32_shell_misc.ShellMiscState> needs { port_guest_mem.GuestMemSys } {
     let spins: u32 = 0u32
     loop {
         match take_lazy(h.ext.shell_misc) {

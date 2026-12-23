@@ -952,6 +952,15 @@ test "unaligned plus one buffers and win64 dispatch with registry" {
             assert dispatch_gdi32(mut st.gdi32, st.display, "NoSuchExport", Win64Args.default()).is_none()
             assert dispatch_advapi32(mut st.advapi32, "NoSuchExport", Win64Args.default()).is_none()
             assert dispatch_export(mut st, "kernel32.dll", "CloseHandle", Win64Args.default()).is_none()
+            assert dispatch_export(mut st, "gdi32.dll", "PostThreadMessageW", Win64Args.default()).is_none()
+            assert dispatch_export(mut st, "user32.dll", "PostThreadMessageW", Win64Args.from_regs(0, 0x0401, 0, 0, 0)) == .Some(0)
+            assert dispatch_export(mut st, "user32.dll", "PostThreadMessageW", Win64Args.from_regs(7, 0x0401, 0x11, 0x22, 0)) == .Some(1)
+            assert dispatch_export(mut st, "user32.dll", "GetDisplayConfigBufferSizes", Win64Args.from_regs(0, kind_va, len_va, 0, 0)) == .Some(50)
+            assert dispatch_export(mut st, "advapi32.dll", "CredReadW", Win64Args.default()) == .Some(0)
+            assert dispatch_export(mut st, "user32.dll", "DialogBoxParamW", Win64Args.default()) == .Some(std.u64.MAX)
+            let gui_va = page + 0x400u64
+            let _ = guest_write_u32(gui_va, 72u32)
+            assert dispatch_export(mut st, "user32.dll", "GetGUIThreadInfo", Win64Args.from_regs(0, gui_va, 0, 0, 0)) == .Some(1)
             assert dispatch_by_id(mut st, 999u32, Win64Args.default()).is_none()
         }
 

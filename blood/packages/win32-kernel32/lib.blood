@@ -990,8 +990,18 @@ priv fn write_unicode_string(
     guest_write_bytes(us_va, buf)
 }
 
-/// Read the calling thread's OS thread ID normalized to a non-zero `u64`.
+/// Read the calling thread's Win32 TID from `TEB.ClientId.UniqueThread` when a
+/// TEB is active and populated (matching `gs:[0x48]` and `CreateThread`),
+/// falling back to `port_guest_mem.thr_self_id()` normalized to a non-zero `u64`.
 priv fn current_tid_u64() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0 {
+        if checked_add64(teb_va, win32_abi_core.TEB_CLIENT_ID_THREAD) is .Some(tid_va) {
+            if guest_read_u64(tid_va) is .Some(teb_tid) && teb_tid != 0 {
+                return teb_tid
+            }
+        }
+    }
     let tid = port_guest_mem.thr_self_id()
     if tid == 0 { 1 } else { tid }
 }
