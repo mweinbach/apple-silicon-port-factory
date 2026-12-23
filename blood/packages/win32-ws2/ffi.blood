@@ -1,0 +1,157 @@
+/// Raw C-ABI declarations and canonical shim constants bound to `native/ws2_posix.c`.
+///
+/// Consumers in other workspace packages must set `allow_ffi: true` on their
+/// `win32_ws2` dependency and wire `provide { Ws2Sys } { ... }` (alongside
+/// `port_guest_mem.GuestMemSys`).
+namespace win32_ws2
+
+// Canonical address families, socket types, and protocols (mirror `ws2_posix.h`).
+pub const SHIM_AF_INET: i32 = 1
+pub const SHIM_AF_INET6: i32 = 2
+pub const SHIM_SOCK_STREAM: i32 = 1
+pub const SHIM_SOCK_DGRAM: i32 = 2
+pub const SHIM_PROTO_DEFAULT: i32 = 0
+pub const SHIM_PROTO_TCP: i32 = 6
+pub const SHIM_PROTO_UDP: i32 = 17
+
+// Canonical socket-option levels and identifiers (mirror `ws2_posix.h`).
+pub const SHIM_LVL_SOCKET: i32 = 1
+pub const SHIM_LVL_IP: i32 = 2
+pub const SHIM_LVL_IPV6: i32 = 3
+pub const SHIM_LVL_TCP: i32 = 4
+
+pub const SHIM_SO_KEEPALIVE: i32 = 1
+pub const SHIM_SO_REUSEADDR: i32 = 2
+pub const SHIM_SO_RCVBUF: i32 = 3
+pub const SHIM_SO_SNDBUF: i32 = 4
+pub const SHIM_SO_BROADCAST: i32 = 5
+pub const SHIM_SO_ERROR: i32 = 6
+pub const SHIM_SO_TYPE: i32 = 7
+pub const SHIM_IP_PKTINFO: i32 = 8
+pub const SHIM_IP_TTL: i32 = 9
+pub const SHIM_IPV6_V6ONLY: i32 = 10
+pub const SHIM_IPV6_PKTINFO: i32 = 11
+pub const SHIM_TCP_NODELAY: i32 = 12
+pub const SHIM_TCP_KEEPALIVE: i32 = 13
+pub const SHIM_TCP_KEEPINTVL: i32 = 14
+
+// Canonical message flags (mirror `ws2_posix.h`).
+pub const SHIM_FLAG_CTRUNC: u32 = 1
+pub const SHIM_FLAG_TRUNC: u32 = 2
+pub const SHIM_FLAG_OOB: u32 = 4
+pub const SHIM_FLAG_PEEK: u32 = 8
+pub const SHIM_FLAG_DONTROUTE: u32 = 16
+
+// Flat control-message record kinds: `[u32 kind][u32 len][payload...]`.
+pub const SHIM_CMSG_IP_PKTINFO: u32 = 1
+pub const SHIM_CMSG_IPV6_PKTINFO: u32 = 2
+
+// Maximum staging capacities enforced by `ws2_posix.c`.
+pub const SHIM_MAX_DATA_CAP: u32 = 262_144
+pub const SHIM_MAX_CTRL_CAP: u32 = 1024
+pub const SHIM_MAX_NAME_CAP: u32 = 28
+
+/// Flat C-ABI service wrapping `native/ws2_posix.c`.
+/// Intentionally contains no `@indirect` calls and invokes zero Blood callbacks.
+pub shareable extern service Ws2Sys {
+    fn socket(af: i32, kind: i32, proto: i32, mut out_errno: i32) -> u64 = "aspf_ws2_socket"
+    fn close(sock: u64, mut out_errno: i32) -> i32 = "aspf_ws2_close"
+
+    fn bind(sock: u64, @ptr addr: [u8], addr_len: u32, mut out_errno: i32) -> i32 = "aspf_ws2_bind"
+    fn getsockname(
+        sock: u64,
+        @ptr mut out_addr: [u8],
+        mut inout_len: u32,
+        mut out_errno: i32,
+    ) -> i32 = "aspf_ws2_getsockname"
+
+    fn getsockopt(
+        sock: u64,
+        level: i32,
+        opt: i32,
+        @ptr mut out_val: [u8],
+        mut inout_len: u32,
+        mut out_errno: i32,
+    ) -> i32 = "aspf_ws2_getsockopt"
+
+    fn setsockopt(
+        sock: u64,
+        level: i32,
+        opt: i32,
+        @ptr val: [u8],
+        val_len: u32,
+        mut out_errno: i32,
+    ) -> i32 = "aspf_ws2_setsockopt"
+
+    fn set_keepalive(
+        sock: u64,
+        onoff: u32,
+        time_ms: u32,
+        interval_ms: u32,
+        mut out_errno: i32,
+    ) -> i32 = "aspf_ws2_set_keepalive"
+
+    fn sendmsg(
+        sock: u64,
+        @ptr addr: [u8],
+        addr_len: u32,
+        @ptr data: [u8],
+        data_len: u32,
+        @ptr ctrl: [u8],
+        ctrl_len: u32,
+        flags: u32,
+        blocking: i32,
+        mut out_sent: u32,
+        mut out_errno: i32,
+    ) -> i32 = "aspf_ws2_sendmsg"
+
+    fn recvmsg(
+        sock: u64,
+        @ptr mut out_data: [u8],
+        data_cap: u32,
+        mut out_data_len: u32,
+        @ptr mut out_name: [u8],
+        name_cap: u32,
+        mut out_name_len: u32,
+        @ptr mut out_ctrl: [u8],
+        ctrl_cap: u32,
+        mut out_ctrl_len: u32,
+        flags: u32,
+        want_ctrl: i32,
+        blocking: i32,
+        mut out_flags: u32,
+        mut out_errno: i32,
+    ) -> i32 = "aspf_ws2_recvmsg"
+
+    fn async_recvmsg_start(
+        sock: u64,
+        flags: u32,
+        data_cap: u32,
+        name_cap: u32,
+        want_ctrl: i32,
+        signal_slot_va: u64,
+        mut out_errno: i32,
+    ) -> u64 = "aspf_ws2_async_recvmsg_start"
+
+    fn async_wait(
+        op_handle: u64,
+        timeout_ms: i32,
+        @ptr mut out_data: [u8],
+        data_cap: u32,
+        mut out_data_len: u32,
+        @ptr mut out_name: [u8],
+        name_cap: u32,
+        mut out_name_len: u32,
+        @ptr mut out_ctrl: [u8],
+        ctrl_cap: u32,
+        mut out_ctrl_len: u32,
+        mut out_flags: u32,
+        mut out_errno: i32,
+    ) -> i32 = "aspf_ws2_async_wait"
+
+    fn async_cancel_and_free(op_handle: u64, suppress_signal: i32) -> i32 = "aspf_ws2_async_cancel_and_free"
+
+    fn errno_to_wsa(err: i32) -> u32 = "aspf_ws2_errno_to_wsa"
+    fn errno_is_wouldblock(err: i32) -> i32 = "aspf_ws2_errno_is_wouldblock"
+    fn errno_is_canceled(err: i32) -> i32 = "aspf_ws2_errno_is_canceled"
+}

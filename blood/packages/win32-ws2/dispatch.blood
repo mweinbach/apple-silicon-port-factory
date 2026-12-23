@@ -1,0 +1,255 @@
+/// Export registry wiring (`register_exports`) and positional Win64 dispatcher
+/// (`dispatch_ws2`) for `ws2_32.dll` (17 direct exports + 6 `WSAID_*` extensions).
+namespace win32_ws2
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const DLL_NAME: str = "ws2_32.dll"
+/// Number of direct `ws2_32.dll` exports registered by `register_exports`.
+pub const DIRECT_EXPORT_COUNT: u64 = 17
+/// Number of `WSAID_*` extension functions exposed via `SIO_GET_EXTENSION_FUNCTION_POINTER`.
+pub const EXTENSION_EXPORT_COUNT: u64 = 6
+
+/// All dispatchable `win32_ws2` entry points (17 direct exports + 5 extension-only
+/// entry points; `WsaSendMsg` is exposed both directly and via `WSAID_WSASENDMSG`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Ws2Export {
+    WsaStartup
+    WsaCleanup
+    WsaGetLastError
+    WsaSetLastError
+    Socket
+    CloseSocket
+    Bind
+    GetSockName
+    GetSockOpt
+    SetSockOpt
+    Htonl
+    Htons
+    Ntohl
+    Ntohs
+    WsaIoctl
+    WsaSendMsg
+    WsaGetOverlappedResult
+    // Extension-only targets (resolved via `SIO_GET_EXTENSION_FUNCTION_POINTER`).
+    WsaRecvMsg
+    AcceptEx
+    ConnectEx
+    GetAcceptExSockaddrs
+    TransmitFile
+}
+
+/// Exact Windows export/extension symbol name for `e`.
+pub fn Ws2Export.name(e: Ws2Export) -> str {
+    match e {
+        .WsaStartup => "WSAStartup"
+        .WsaCleanup => "WSACleanup"
+        .WsaGetLastError => "WSAGetLastError"
+        .WsaSetLastError => "WSASetLastError"
+        .Socket => "socket"
+        .CloseSocket => "closesocket"
+        .Bind => "bind"
+        .GetSockName => "getsockname"
+        .GetSockOpt => "getsockopt"
+        .SetSockOpt => "setsockopt"
+        .Htonl => "htonl"
+        .Htons => "htons"
+        .Ntohl => "ntohl"
+        .Ntohs => "ntohs"
+        .WsaIoctl => "WSAIoctl"
+        .WsaSendMsg => "WSASendMsg"
+        .WsaGetOverlappedResult => "WSAGetOverlappedResult"
+        .WsaRecvMsg => "WSARecvMsg"
+        .AcceptEx => "AcceptEx"
+        .ConnectEx => "ConnectEx"
+        .GetAcceptExSockaddrs => "GetAcceptExSockaddrs"
+        .TransmitFile => "TransmitFile"
+    }
+}
+
+/// Parse an exact Win32 export/extension name into a `Ws2Export`.
+pub fn Ws2Export.from_name(name: str) -> Option<Ws2Export> {
+    if name == "WSAStartup" { return .Some(.WsaStartup) }
+    if name == "WSACleanup" { return .Some(.WsaCleanup) }
+    if name == "WSAGetLastError" { return .Some(.WsaGetLastError) }
+    if name == "WSASetLastError" { return .Some(.WsaSetLastError) }
+    if name == "socket" { return .Some(.Socket) }
+    if name == "closesocket" { return .Some(.CloseSocket) }
+    if name == "bind" { return .Some(.Bind) }
+    if name == "getsockname" { return .Some(.GetSockName) }
+    if name == "getsockopt" { return .Some(.GetSockOpt) }
+    if name == "setsockopt" { return .Some(.SetSockOpt) }
+    if name == "htonl" { return .Some(.Htonl) }
+    if name == "htons" { return .Some(.Htons) }
+    if name == "ntohl" { return .Some(.Ntohl) }
+    if name == "ntohs" { return .Some(.Ntohs) }
+    if name == "WSAIoctl" { return .Some(.WsaIoctl) }
+    if name == "WSASendMsg" { return .Some(.WsaSendMsg) }
+    if name == "WSAGetOverlappedResult" { return .Some(.WsaGetOverlappedResult) }
+    if name == "WSARecvMsg" { return .Some(.WsaRecvMsg) }
+    if name == "AcceptEx" { return .Some(.AcceptEx) }
+    if name == "ConnectEx" { return .Some(.ConnectEx) }
+    if name == "GetAcceptExSockaddrs" { return .Some(.GetAcceptExSockaddrs) }
+    if name == "TransmitFile" { return .Some(.TransmitFile) }
+    .None
+}
+
+/// Return the 17 direct `ws2_32.dll` exports in canonical registration order.
+pub fn direct_exports() -> Vec<Ws2Export> {
+    [
+        .WsaStartup,
+        .WsaCleanup,
+        .WsaGetLastError,
+        .WsaSetLastError,
+        .Socket,
+        .CloseSocket,
+        .Bind,
+        .GetSockName,
+        .GetSockOpt,
+        .SetSockOpt,
+        .Htonl,
+        .Htons,
+        .Ntohl,
+        .Ntohs,
+        .WsaIoctl,
+        .WsaSendMsg,
+        .WsaGetOverlappedResult,
+    ]
+}
+
+/// Return the 6 extension functions exposed via `SIO_GET_EXTENSION_FUNCTION_POINTER`.
+pub fn extension_exports() -> Vec<Ws2Export> {
+    [
+        .WsaRecvMsg,
+        .WsaSendMsg,
+        .AcceptEx,
+        .ConnectEx,
+        .GetAcceptExSockaddrs,
+        .TransmitFile,
+    ]
+}
+
+/// Register all 17 direct `ws2_32.dll` exports in `reg` using `resolve_va` to obtain
+/// each export's guest-callable thunk VA, and return the populated `ExtensionThunks`
+/// table for all 6 `WSAID_*` extensions.
+pub fn register_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    resolve_va: (Ws2Export) -> u64,
+) -> ExtensionThunks {
+    let direct = direct_exports()
+    let send_msg_va: u64 = 0
+    for exp in direct {
+        let va = resolve_va(exp)
+        if exp is .WsaSendMsg {
+            send_msg_va = va
+        }
+        if va != 0 {
+            reg.register_export(DLL_NAME, .Name(exp.name().clone()), .FnPtr(va))
+        }
+    }
+    ExtensionThunks {
+        wsa_recv_msg: resolve_va(.WsaRecvMsg)
+        wsa_send_msg: send_msg_va
+        accept_ex: resolve_va(.AcceptEx)
+        connect_ex: resolve_va(.ConnectEx)
+        get_accept_ex_sockaddrs: resolve_va(.GetAcceptExSockaddrs)
+        transmit_file: resolve_va(.TransmitFile)
+    }
+}
+
+priv fn arg_u64(args: [u64], idx: u64) -> u64 {
+    if idx < args.len() { args[idx] } else { 0 }
+}
+
+priv fn arg_u32(args: [u64], idx: u64) -> u32 {
+    (arg_u64(args, idx) & 0xFFFF_FFFF).to_u32()
+}
+
+priv fn arg_i32(args: [u64], idx: u64) -> i32 {
+    arg_u32(args, idx).cast_signed()
+}
+
+priv fn ret_i32(v: i32) -> u64 {
+    v.to_i64().cast_unsigned()
+}
+
+/// Dispatch one `Ws2Export` with positional Win64 arguments (`RCX, RDX, R8, R9, stack...`).
+/// Returns the Win64 `RAX` value (`i32` sign-extended, `u16`/`u32` zero-extended, `SOCKET` full 64-bit).
+pub fn dispatch_ws2(
+    mut st: Ws2State,
+    export: Ws2Export,
+    args: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler } {
+    match export {
+        .WsaStartup => ret_i32(st.wsa_startup((arg_u64(args, 0) & 0xFFFF).to_u16(), arg_u64(args, 1)))
+        .WsaCleanup => ret_i32(st.wsa_cleanup())
+        .WsaGetLastError => wsa_get_last_error().to_u64()
+        .WsaSetLastError => {
+            wsa_set_last_error(arg_u32(args, 0))
+            0
+        }
+        .Socket => st.socket(arg_i32(args, 0), arg_i32(args, 1), arg_i32(args, 2))
+        .CloseSocket => ret_i32(st.closesocket(arg_u64(args, 0)))
+        .Bind => ret_i32(st.bind(arg_u64(args, 0), arg_u64(args, 1), arg_i32(args, 2)))
+        .GetSockName => ret_i32(st.getsockname(arg_u64(args, 0), arg_u64(args, 1), arg_u64(args, 2)))
+        .GetSockOpt => ret_i32(st.getsockopt(
+            arg_u64(args, 0), arg_i32(args, 1), arg_i32(args, 2), arg_u64(args, 3), arg_u64(args, 4),
+        ))
+        .SetSockOpt => ret_i32(st.setsockopt(
+            arg_u64(args, 0), arg_i32(args, 1), arg_i32(args, 2), arg_u64(args, 3), arg_i32(args, 4),
+        ))
+        .Htonl => htonl(arg_u32(args, 0)).to_u64()
+        .Htons => htons((arg_u64(args, 0) & 0xFFFF).to_u16()).to_u64()
+        .Ntohl => ntohl(arg_u32(args, 0)).to_u64()
+        .Ntohs => ntohs((arg_u64(args, 0) & 0xFFFF).to_u16()).to_u64()
+        .WsaIoctl => ret_i32(st.wsa_ioctl(
+            arg_u64(args, 0),
+            arg_u32(args, 1),
+            arg_u64(args, 2),
+            arg_u32(args, 3),
+            arg_u64(args, 4),
+            arg_u32(args, 5),
+            arg_u64(args, 6),
+            arg_u64(args, 7),
+            arg_u64(args, 8),
+        ))
+        .WsaSendMsg => ret_i32(st.wsa_send_msg(
+            arg_u64(args, 0),
+            arg_u64(args, 1),
+            arg_u32(args, 2),
+            arg_u64(args, 3),
+            arg_u64(args, 4),
+            arg_u64(args, 5),
+        ))
+        .WsaGetOverlappedResult => ret_i32(st.wsa_get_overlapped_result(
+            arg_u64(args, 0),
+            arg_u64(args, 1),
+            arg_u64(args, 2),
+            arg_u32(args, 3) != 0u32,
+            arg_u64(args, 4),
+        ))
+        .WsaRecvMsg => ret_i32(st.wsa_recv_msg(
+            arg_u64(args, 0),
+            arg_u64(args, 1),
+            arg_u64(args, 2),
+            arg_u64(args, 3),
+            arg_u64(args, 4),
+        ))
+        .AcceptEx => ret_i32(st.accept_ex())
+        .ConnectEx => ret_i32(st.connect_ex())
+        .GetAcceptExSockaddrs => {
+            st.get_accept_ex_sockaddrs()
+            0
+        }
+        .TransmitFile => ret_i32(st.transmit_file())
+    }
+}
+
+/// Dispatch by exact Win32 export name, returning `.None` if unknown.
+pub fn dispatch_ws2_by_name(
+    mut st: Ws2State,
+    name: str,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler } {
+    let .Some(exp) = Ws2Export.from_name(name) else { return .None }
+    .Some(dispatch_ws2(mut st, exp, args))
+}

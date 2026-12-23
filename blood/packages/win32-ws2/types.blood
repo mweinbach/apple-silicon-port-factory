@@ -1,0 +1,486 @@
+/// Clean-room Win64 Winsock2 constants, `WSAID_*` extension GUIDs, unaligned
+/// guest struct codecs (via `port_guest_mem`), and Darwin sockaddr/option maps.
+namespace win32_ws2
+
+// ---------------------------------------------------------------------------
+// Core Winsock2 constants (Microsoft Learn / Win64 SDK ABI)
+// ---------------------------------------------------------------------------
+
+pub const SOCKET_ERROR: i32 = -1
+pub const INVALID_SOCKET: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+pub const AF_UNSPEC: u16 = 0
+pub const AF_INET: u16 = 2
+pub const AF_INET6: u16 = 23
+pub const DARWIN_AF_INET: u8 = 2
+pub const DARWIN_AF_INET6: u8 = 30
+
+pub const SOCK_STREAM: i32 = 1
+pub const SOCK_DGRAM: i32 = 2
+
+pub const IPPROTO_IP: i32 = 0
+pub const IPPROTO_TCP: i32 = 6
+pub const IPPROTO_UDP: i32 = 17
+pub const IPPROTO_IPV6: i32 = 41
+
+pub const SOL_SOCKET: i32 = 0xFFFF
+pub const SO_REUSEADDR: i32 = 0x0004
+pub const SO_KEEPALIVE: i32 = 0x0008
+pub const SO_BROADCAST: i32 = 0x0020
+pub const SO_SNDBUF: i32 = 0x1001
+pub const SO_RCVBUF: i32 = 0x1002
+pub const SO_ERROR: i32 = 0x1007
+pub const SO_TYPE: i32 = 0x1008
+
+pub const WIN_IP_TTL: i32 = 4
+pub const WIN_IP_PKTINFO: i32 = 19
+pub const WIN_IPV6_PKTINFO: i32 = 19
+pub const WIN_IPV6_V6ONLY: i32 = 27
+pub const WIN_TCP_NODELAY: i32 = 1
+pub const WIN_TCP_KEEPALIVE: i32 = 3
+pub const WIN_TCP_KEEPINTVL: i32 = 17
+
+pub const WIN_MSG_OOB: u32 = 0x0001
+pub const WIN_MSG_PEEK: u32 = 0x0002
+pub const WIN_MSG_DONTROUTE: u32 = 0x0004
+pub const WIN_MSG_TRUNC: u32 = 0x0100
+pub const WIN_MSG_CTRUNC: u32 = 0x0200
+
+pub const WSA_FLAG_OVERLAPPED: u32 = 1
+
+pub const SIO_KEEPALIVE_VALS: u32 = 0x9800_0004
+pub const SIO_GET_EXTENSION_FUNCTION_POINTER: u32 = 0xC800_0006
+
+// Winsock2 error codes (`winerror.h`).
+pub const WSA_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const WSA_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const WSA_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const WSA_OPERATION_ABORTED: u32 = win32_abi_core.ERROR_OPERATION_ABORTED
+pub const WSA_IO_INCOMPLETE: u32 = win32_abi_core.ERROR_IO_INCOMPLETE
+pub const WSA_IO_PENDING: u32 = win32_abi_core.ERROR_IO_PENDING
+pub const WSAEINTR: u32 = 10004
+pub const WSAEBADF: u32 = 10009
+pub const WSAEACCES: u32 = 10013
+pub const WSAEFAULT: u32 = 10014
+pub const WSAEINVAL: u32 = 10022
+pub const WSAEMFILE: u32 = 10024
+pub const WSAEWOULDBLOCK: u32 = 10035
+pub const WSAENOTSOCK: u32 = 10038
+pub const WSAEMSGSIZE: u32 = 10040
+pub const WSAEPROTOTYPE: u32 = 10041
+pub const WSAENOPROTOOPT: u32 = 10042
+pub const WSAEPROTONOSUPPORT: u32 = 10043
+pub const WSAESOCKTNOSUPPORT: u32 = 10044
+pub const WSAEOPNOTSUPP: u32 = 10045
+pub const WSAEAFNOSUPPORT: u32 = 10047
+pub const WSAEADDRINUSE: u32 = 10048
+pub const WSAEADDRNOTAVAIL: u32 = 10049
+pub const WSAENOBUFS: u32 = 10055
+pub const WSAVERNOTSUPPORTED: u32 = 10092
+pub const WSANOTINITIALISED: u32 = 10093
+
+// NTSTATUS values written to `OVERLAPPED.Internal`.
+pub const OV_STATUS_SUCCESS: u64 = 0
+pub const OV_STATUS_PENDING: u64 = 0x0000_0103
+pub const OV_STATUS_BUFFER_OVERFLOW: u64 = 0x8000_0005
+pub const OV_STATUS_UNSUCCESSFUL: u64 = 0xC000_0001
+pub const OV_STATUS_CANCELLED: u64 = 0xC000_0120
+
+// Win64 struct byte sizes and key offsets.
+pub const WSADATA_SIZE: u64 = 408
+pub const WSADATA_OFF_VERSION: u64 = 0
+pub const WSADATA_OFF_HIGH_VERSION: u64 = 2
+pub const WSADATA_OFF_MAX_SOCKETS: u64 = 4
+pub const WSADATA_OFF_MAX_UDP_DG: u64 = 6
+pub const WSADATA_OFF_VENDOR_INFO: u64 = 8
+pub const WSADATA_OFF_DESCRIPTION: u64 = 16
+pub const WSADATA_OFF_SYSTEM_STATUS: u64 = 273
+
+pub const WSABUF_SIZE: u64 = 16
+pub const WSAMSG_SIZE: u64 = 56
+pub const WSAMSG_OFF_NAME: u64 = 0
+pub const WSAMSG_OFF_NAMELEN: u64 = 8
+pub const WSAMSG_OFF_BUFFERS: u64 = 16
+pub const WSAMSG_OFF_BUFFER_COUNT: u64 = 24
+pub const WSAMSG_OFF_CONTROL: u64 = 32
+pub const WSAMSG_OFF_FLAGS: u64 = 48
+
+pub const WSACMSGHDR_SIZE: u64 = 16
+pub const WSACMSG_ALIGN: u64 = 8
+pub const IN_PKTINFO_SIZE: u64 = 8
+pub const IN6_PKTINFO_SIZE: u64 = 20
+
+pub const OVERLAPPED_SIZE: u64 = 32
+pub const OVERLAPPED_OFF_INTERNAL: u64 = 0
+pub const OVERLAPPED_OFF_INTERNAL_HIGH: u64 = 8
+pub const OVERLAPPED_OFF_OFFSET: u64 = 16
+pub const OVERLAPPED_OFF_OFFSET_HIGH: u64 = 20
+pub const OVERLAPPED_OFF_EVENT: u64 = 24
+
+pub const SOCKADDR_IN_SIZE: u64 = 16
+pub const SOCKADDR_IN6_SIZE: u64 = 28
+pub const TCP_KEEPALIVE_SIZE: u64 = 12
+pub const GUID_SIZE: u64 = 16
+
+pub const WINSOCK_VERSION_2_2: u16 = 0x0202
+
+// ---------------------------------------------------------------------------
+// Standard `WSAID_*` extension function GUIDs (`mswsock.h`)
+// ---------------------------------------------------------------------------
+
+/// `WSAID_TRANSMITFILE` (`{B5367DF0-CBAC-11CF-95CA-00805F48A192}`).
+pub fn wsaid_transmitfile() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xB536_7DF0
+        data2: 0xCBAC
+        data3: 0x11CF
+        data4: [0x95, 0xCA, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92]
+    }
+}
+
+/// `WSAID_ACCEPTEX` (`{B5367DF1-CBAC-11CF-95CA-00805F48A192}`).
+pub fn wsaid_acceptex() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xB536_7DF1
+        data2: 0xCBAC
+        data3: 0x11CF
+        data4: [0x95, 0xCA, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92]
+    }
+}
+
+/// `WSAID_GETACCEPTEXSOCKADDRS` (`{B5367DF2-CBAC-11CF-95CA-00805F48A192}`).
+pub fn wsaid_getacceptexsockaddrs() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xB536_7DF2
+        data2: 0xCBAC
+        data3: 0x11CF
+        data4: [0x95, 0xCA, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92]
+    }
+}
+
+/// `WSAID_CONNECTEX` (`{25A207B9-DDF3-4660-8EE9-76E58C74063E}`).
+pub fn wsaid_connectex() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x25A2_07B9
+        data2: 0xDDF3
+        data3: 0x4660
+        data4: [0x8E, 0xE9, 0x76, 0xE5, 0x8C, 0x74, 0x06, 0x3E]
+    }
+}
+
+/// `WSAID_WSARECVMSG` (`{F689D7C8-6F1F-436B-8A53-E54FE351C322}`).
+pub fn wsaid_wsarecvmsg() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xF689_D7C8
+        data2: 0x6F1F
+        data3: 0x436B
+        data4: [0x8A, 0x53, 0xE5, 0x4F, 0xE3, 0x51, 0xC3, 0x22]
+    }
+}
+
+/// `WSAID_WSASENDMSG` (`{A441E712-754F-43CA-84A7-0DEE44CF606D}`).
+pub fn wsaid_wsasendmsg() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0xA441_E712
+        data2: 0x754F
+        data3: 0x43CA
+        data4: [0x84, 0xA7, 0x0D, 0xEE, 0x44, 0xCF, 0x60, 0x6D]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Win64 CMSG alignment helpers (`WSA_CMSG_LEN` / `WSA_CMSG_SPACE`)
+// ---------------------------------------------------------------------------
+
+/// `WSA_CMSG_LEN(data_len)` on Win64 (`16 + data_len`).
+pub fn wsa_cmsg_len(data_len: u64) -> Option<u64> {
+    if data_len > std.u64.MAX - WSACMSGHDR_SIZE { return .None }
+    .Some(WSACMSGHDR_SIZE + data_len)
+}
+
+/// `WSA_CMSG_SPACE(data_len)` on Win64 (`align_up(16 + data_len, 8)`).
+pub fn wsa_cmsg_space(data_len: u64) -> Option<u64> {
+    let .Some(total) = wsa_cmsg_len(data_len) else { return .None }
+    wsa_cmsg_align(total)
+}
+
+/// Round `len` up to 8-byte Win64 `WSACMSGHDR` alignment.
+pub fn wsa_cmsg_align(len: u64) -> Option<u64> {
+    let mask = WSACMSG_ALIGN - 1
+    if len > std.u64.MAX - mask { return .None }
+    .Some((len + mask) & (std.u64.MAX ^ mask))
+}
+
+// ---------------------------------------------------------------------------
+// Byte-order helpers (both x86-64 Win64 and arm64 Darwin are little-endian)
+// ---------------------------------------------------------------------------
+
+pub fn bswap16(v: u16) -> u16 {
+    ((v & 0x00FFu16) << 8) | ((v >> 8) & 0x00FFu16)
+}
+
+pub fn bswap32(v: u32) -> u32 {
+    ((v & 0x0000_00FFu32) << 24)
+        | ((v & 0x0000_FF00u32) << 8)
+        | ((v >> 8) & 0x0000_FF00u32)
+        | ((v >> 24) & 0x0000_00FFu32)
+}
+
+/// Encode `MAKEWORD(low, high)` (`low` = major version, `high` = minor version).
+pub fn make_word(low: u8, high: u8) -> u16 {
+    low.to_u16() | (high.to_u16() << 8)
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned Win64 guest struct records
+// ---------------------------------------------------------------------------
+
+/// Win64 `WSABUF` (16 bytes: `u32 len`, 4-byte pad, `u64 buf`).
+@derive(Copy, Default, Eq, Show)
+pub struct WsaBuf {
+    pub len: u32 = 0
+    pub buf: u64 = 0
+}
+
+pub fn WsaBuf.read_guest(va: u64) -> WsaBuf needs { port_guest_mem.GuestMemSys } {
+    WsaBuf {
+        len: port_guest_mem.GuestMemSys.rd_u32(va)
+        buf: port_guest_mem.GuestMemSys.rd_u64(va + 8)
+    }
+}
+
+pub fn WsaBuf.write_guest(b: WsaBuf, va: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(va, b.len)
+    port_guest_mem.GuestMemSys.wr_u32(va + 4, 0)
+    port_guest_mem.GuestMemSys.wr_u64(va + 8, b.buf)
+}
+
+/// Win64 `WSAMSG` (56 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct WsaMsg {
+    pub name: u64 = 0
+    pub namelen: i32 = 0
+    pub buffers: u64 = 0
+    pub buffer_count: u32 = 0
+    pub control: WsaBuf = WsaBuf {}
+    pub flags: u32 = 0
+}
+
+pub fn WsaMsg.read_guest(va: u64) -> WsaMsg needs { port_guest_mem.GuestMemSys } {
+    WsaMsg {
+        name: port_guest_mem.GuestMemSys.rd_u64(va + WSAMSG_OFF_NAME)
+        namelen: port_guest_mem.GuestMemSys.rd_u32(va + WSAMSG_OFF_NAMELEN).cast_signed()
+        buffers: port_guest_mem.GuestMemSys.rd_u64(va + WSAMSG_OFF_BUFFERS)
+        buffer_count: port_guest_mem.GuestMemSys.rd_u32(va + WSAMSG_OFF_BUFFER_COUNT)
+        control: WsaBuf.read_guest(va + WSAMSG_OFF_CONTROL)
+        flags: port_guest_mem.GuestMemSys.rd_u32(va + WSAMSG_OFF_FLAGS)
+    }
+}
+
+pub fn WsaMsg.write_guest(m: WsaMsg, va: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(va + WSAMSG_OFF_NAME, m.name)
+    port_guest_mem.GuestMemSys.wr_u32(va + WSAMSG_OFF_NAMELEN, m.namelen.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(va + 12, 0)
+    port_guest_mem.GuestMemSys.wr_u64(va + WSAMSG_OFF_BUFFERS, m.buffers)
+    port_guest_mem.GuestMemSys.wr_u32(va + WSAMSG_OFF_BUFFER_COUNT, m.buffer_count)
+    port_guest_mem.GuestMemSys.wr_u32(va + 28, 0)
+    m.control.write_guest(va + WSAMSG_OFF_CONTROL)
+    port_guest_mem.GuestMemSys.wr_u32(va + WSAMSG_OFF_FLAGS, m.flags)
+    port_guest_mem.GuestMemSys.wr_u32(va + 52, 0)
+}
+
+/// Win64 `WSACMSGHDR` (16-byte header, 8-byte aligned).
+@derive(Copy, Default, Eq, Show)
+pub struct WsaCmsgHdr {
+    pub cmsg_len: u64 = 0
+    pub cmsg_level: i32 = 0
+    pub cmsg_type: i32 = 0
+}
+
+pub fn WsaCmsgHdr.read_guest(va: u64) -> WsaCmsgHdr needs { port_guest_mem.GuestMemSys } {
+    WsaCmsgHdr {
+        cmsg_len: port_guest_mem.GuestMemSys.rd_u64(va)
+        cmsg_level: port_guest_mem.GuestMemSys.rd_u32(va + 8).cast_signed()
+        cmsg_type: port_guest_mem.GuestMemSys.rd_u32(va + 12).cast_signed()
+    }
+}
+
+pub fn WsaCmsgHdr.write_guest(h: WsaCmsgHdr, va: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(va, h.cmsg_len)
+    port_guest_mem.GuestMemSys.wr_u32(va + 8, h.cmsg_level.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(va + 12, h.cmsg_type.cast_unsigned())
+}
+
+/// Win64 `OVERLAPPED` (32 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct Overlapped {
+    pub internal: u64 = 0
+    pub internal_high: u64 = 0
+    pub offset: u32 = 0
+    pub offset_high: u32 = 0
+    pub h_event: u64 = 0
+}
+
+pub fn Overlapped.read_guest(va: u64) -> Overlapped needs { port_guest_mem.GuestMemSys } {
+    Overlapped {
+        internal: port_guest_mem.GuestMemSys.rd_u64(va + OVERLAPPED_OFF_INTERNAL)
+        internal_high: port_guest_mem.GuestMemSys.rd_u64(va + OVERLAPPED_OFF_INTERNAL_HIGH)
+        offset: port_guest_mem.GuestMemSys.rd_u32(va + OVERLAPPED_OFF_OFFSET)
+        offset_high: port_guest_mem.GuestMemSys.rd_u32(va + OVERLAPPED_OFF_OFFSET_HIGH)
+        h_event: port_guest_mem.GuestMemSys.rd_u64(va + OVERLAPPED_OFF_EVENT)
+    }
+}
+
+pub fn write_overlapped_status(va: u64, internal: u64, internal_high: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(va + OVERLAPPED_OFF_INTERNAL, internal)
+    port_guest_mem.GuestMemSys.wr_u64(va + OVERLAPPED_OFF_INTERNAL_HIGH, internal_high)
+}
+
+/// Win64 `tcp_keepalive` (12 bytes, `mstcpip.h`).
+@derive(Copy, Default, Eq, Show)
+pub struct TcpKeepalive {
+    pub onoff: u32 = 0
+    pub keepalive_time: u32 = 0
+    pub keepalive_interval: u32 = 0
+}
+
+pub fn TcpKeepalive.read_guest(va: u64) -> TcpKeepalive needs { port_guest_mem.GuestMemSys } {
+    TcpKeepalive {
+        onoff: port_guest_mem.GuestMemSys.rd_u32(va)
+        keepalive_time: port_guest_mem.GuestMemSys.rd_u32(va + 4)
+        keepalive_interval: port_guest_mem.GuestMemSys.rd_u32(va + 8)
+    }
+}
+
+/// Populate a 408-byte Win64 `WSADATA` structure at `va` (unaligned-safe).
+pub fn write_wsa_data_guest(va: u64, version: u16, high_version: u16) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.zero(va, WSADATA_SIZE)
+    port_guest_mem.GuestMemSys.wr_u16(va + WSADATA_OFF_VERSION, version)
+    port_guest_mem.GuestMemSys.wr_u16(va + WSADATA_OFF_HIGH_VERSION, high_version)
+    port_guest_mem.GuestMemSys.wr_u16(va + WSADATA_OFF_MAX_SOCKETS, 0)
+    port_guest_mem.GuestMemSys.wr_u16(va + WSADATA_OFF_MAX_UDP_DG, 0)
+    port_guest_mem.GuestMemSys.wr_u64(va + WSADATA_OFF_VENDOR_INFO, 0)
+    let desc: [u8; 11] = ['W', 'i', 'n', 'S', 'o', 'c', 'k', ' ', '2', '.', '0']
+    let status: [u8; 7] = ['R', 'u', 'n', 'n', 'i', 'n', 'g']
+    port_guest_mem.GuestMemSys.write_from(va + WSADATA_OFF_DESCRIPTION, desc, 11)
+    port_guest_mem.GuestMemSys.write_from(va + WSADATA_OFF_SYSTEM_STATUS, status, 7)
+}
+
+/// Read a 16-byte Windows mixed-endian `GUID` from `va` (unaligned-safe).
+pub fn read_guid_guest(va: u64) -> port_bytes.Guid needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8; 16] = [0; 16]
+    port_guest_mem.GuestMemSys.read_into(va, mut raw, 16)
+    port_bytes.Guid.from_le_bytes(raw)
+}
+
+// ---------------------------------------------------------------------------
+// Sockaddr translation: Win64 <-> Darwin (`AF_INET6` `23 <-> 30`, `sa_len`)
+// ---------------------------------------------------------------------------
+
+/// Translate a Win64 `SOCKADDR_IN` (16 B) or `SOCKADDR_IN6` (28 B) into a
+/// Darwin `sockaddr_in` / `sockaddr_in6` with `sa_len` and `sa_family` set
+/// (`AF_INET6` `23 -> 30`). Returns `(buf, darwin_len)` or `.None` on invalid family/length.
+pub fn win_sockaddr_to_darwin(win_bytes: [u8]) -> Option<([u8; 28], u32)> {
+    let n = win_bytes.len()
+    if n < 2 { return .None }
+    let fam = std.bytes.load_u16_le(win_bytes, 0)
+    let out: [u8; 28] = [0; 28]
+    if fam == AF_INET {
+        if n < SOCKADDR_IN_SIZE { return .None }
+        out[0] = 16u8
+        out[1] = DARWIN_AF_INET
+        for i in 2u64..16u64 {
+            out[i] = win_bytes[i]
+        }
+        return .Some((out, 16u32))
+    }
+    if fam == AF_INET6 {
+        if n < SOCKADDR_IN6_SIZE { return .None }
+        out[0] = 28u8
+        out[1] = DARWIN_AF_INET6
+        for i in 2u64..28u64 {
+            out[i] = win_bytes[i]
+        }
+        return .Some((out, 28u32))
+    }
+    .None
+}
+
+/// Translate a Darwin `sockaddr_in` (16 B) or `sockaddr_in6` (28 B) into a
+/// Win64 `SOCKADDR_IN` / `SOCKADDR_IN6` with 16-bit LE `sa_family`
+/// (`AF_INET6` `30 -> 23`). Returns `(buf, win_len)` or `.None` on unknown family/length.
+pub fn darwin_sockaddr_to_win(darwin_bytes: [u8]) -> Option<([u8; 28], u32)> {
+    let n = darwin_bytes.len()
+    if n < 2 { return .None }
+    let fam = darwin_bytes[1]
+    let out: [u8; 28] = [0; 28]
+    if fam == DARWIN_AF_INET {
+        if n < SOCKADDR_IN_SIZE { return .None }
+        std.bytes.store_u16_le_slice(mut out, 0, AF_INET)
+        for i in 2u64..16u64 {
+            out[i] = darwin_bytes[i]
+        }
+        return .Some((out, 16u32))
+    }
+    if fam == DARWIN_AF_INET6 {
+        if n < SOCKADDR_IN6_SIZE { return .None }
+        std.bytes.store_u16_le_slice(mut out, 0, AF_INET6)
+        for i in 2u64..28u64 {
+            out[i] = darwin_bytes[i]
+        }
+        return .Some((out, 28u32))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Socket-option translation: Win32 (level, optname) -> canonical shim IDs
+// ---------------------------------------------------------------------------
+
+/// Map a Win32 `(level, optname)` pair to canonical `(SHIM_LVL_*, SHIM_*)` IDs.
+pub fn translate_sockopt(win_level: i32, win_opt: i32) -> Option<(i32, i32)> {
+    if win_level == SOL_SOCKET {
+        if win_opt == SO_KEEPALIVE { return .Some((SHIM_LVL_SOCKET, SHIM_SO_KEEPALIVE)) }
+        if win_opt == SO_REUSEADDR { return .Some((SHIM_LVL_SOCKET, SHIM_SO_REUSEADDR)) }
+        if win_opt == SO_RCVBUF { return .Some((SHIM_LVL_SOCKET, SHIM_SO_RCVBUF)) }
+        if win_opt == SO_SNDBUF { return .Some((SHIM_LVL_SOCKET, SHIM_SO_SNDBUF)) }
+        if win_opt == SO_BROADCAST { return .Some((SHIM_LVL_SOCKET, SHIM_SO_BROADCAST)) }
+        if win_opt == SO_ERROR { return .Some((SHIM_LVL_SOCKET, SHIM_SO_ERROR)) }
+        if win_opt == SO_TYPE { return .Some((SHIM_LVL_SOCKET, SHIM_SO_TYPE)) }
+        return .None
+    }
+    if win_level == IPPROTO_IP {
+        if win_opt == WIN_IP_PKTINFO { return .Some((SHIM_LVL_IP, SHIM_IP_PKTINFO)) }
+        if win_opt == WIN_IP_TTL { return .Some((SHIM_LVL_IP, SHIM_IP_TTL)) }
+        return .None
+    }
+    if win_level == IPPROTO_IPV6 {
+        if win_opt == WIN_IPV6_V6ONLY { return .Some((SHIM_LVL_IPV6, SHIM_IPV6_V6ONLY)) }
+        if win_opt == WIN_IPV6_PKTINFO { return .Some((SHIM_LVL_IPV6, SHIM_IPV6_PKTINFO)) }
+        return .None
+    }
+    if win_level == IPPROTO_TCP {
+        if win_opt == WIN_TCP_NODELAY { return .Some((SHIM_LVL_TCP, SHIM_TCP_NODELAY)) }
+        if win_opt == WIN_TCP_KEEPALIVE { return .Some((SHIM_LVL_TCP, SHIM_TCP_KEEPALIVE)) }
+        if win_opt == WIN_TCP_KEEPINTVL { return .Some((SHIM_LVL_TCP, SHIM_TCP_KEEPINTVL)) }
+        return .None
+    }
+    .None
+}
+
+/// True iff `(win_level, win_opt)` accepts a 1-byte `BOOLEAN` in Win32 `setsockopt`.
+pub fn is_bool_sockopt(win_level: i32, win_opt: i32) -> bool {
+    if win_level == SOL_SOCKET {
+        return win_opt == SO_KEEPALIVE || win_opt == SO_REUSEADDR || win_opt == SO_BROADCAST
+    }
+    if win_level == IPPROTO_IP {
+        return win_opt == WIN_IP_PKTINFO
+    }
+    if win_level == IPPROTO_IPV6 {
+        return win_opt == WIN_IPV6_V6ONLY || win_opt == WIN_IPV6_PKTINFO
+    }
+    if win_level == IPPROTO_TCP {
+        return win_opt == WIN_TCP_NODELAY
+    }
+    false
+}
