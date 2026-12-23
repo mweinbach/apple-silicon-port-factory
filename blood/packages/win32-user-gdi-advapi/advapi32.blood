@@ -1,0 +1,855 @@
+/// Clean-room MIT/Apache-2.0 headless Win32 `advapi32.dll` security token core
+/// (4 exports): `OpenProcessToken`, `DuplicateToken`, `GetTokenInformation`,
+/// and `CheckTokenMembership`, plus `is_token_handle` and `close_token` hooks
+/// for integration with `kernel32!CloseHandle`.
+///
+/// Tokens are stored in `win32_rt_base.HandleTable` with `HandleKind.Other` and
+/// tagged with `TOKEN_HANDLE_TAG` (`0x54 << 56`) so they remain completely
+/// disjoint from untagged kernel handles, `HWND`, `HDC`, and pseudo-handles
+/// (`CURRENT_PROCESS = -1`, `CURRENT_THREAD = -2`).
+///
+/// All binary SIDs, `TOKEN_USER`, and `TOKEN_GROUPS` layouts match the Win64
+/// ABI (`winnt.h`) and are read/written unaligned-safely via `port_guest_mem`
+/// and `port_bytes`.
+namespace win32_user_gdi_advapi
+
+// ---------------------------------------------------------------------------
+// Token, impersonation, SID, and group-attribute constants (`winnt.h`)
+// ---------------------------------------------------------------------------
+
+/// `TOKEN_TYPE` discriminants.
+pub const TOKEN_PRIMARY: u32 = 1
+pub const TOKEN_IMPERSONATION: u32 = 2
+
+/// `SECURITY_IMPERSONATION_LEVEL` discriminants.
+pub const SECURITY_ANONYMOUS: u32 = 0
+pub const SECURITY_IDENTIFICATION: u32 = 1
+pub const SECURITY_IMPERSONATION: u32 = 2
+pub const SECURITY_DELEGATION: u32 = 3
+
+/// `TOKEN_INFORMATION_CLASS` discriminants.
+pub const TOKEN_INFO_USER: u32 = 1
+pub const TOKEN_INFO_GROUPS: u32 = 2
+pub const TOKEN_INFO_TYPE: u32 = 8
+pub const TOKEN_INFO_IMPERSONATION_LEVEL: u32 = 9
+
+/// `SE_GROUP_*` attributes in `SID_AND_ATTRIBUTES.Attributes`.
+pub const SE_GROUP_MANDATORY: u32 = 0x0000_0001
+pub const SE_GROUP_ENABLED_BY_DEFAULT: u32 = 0x0000_0002
+pub const SE_GROUP_ENABLED: u32 = 0x0000_0004
+pub const SE_GROUP_OWNER: u32 = 0x0000_0008
+pub const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x0000_0010
+/// Default attributes applied to enabled process-token groups (`0x7`).
+pub const SE_GROUP_DEFAULT_ENABLED: u32 =
+    SE_GROUP_MANDATORY | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_ENABLED
+
+/// Common `TOKEN_*` access-mask bits.
+pub const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001
+pub const TOKEN_DUPLICATE: u32 = 0x0002
+pub const TOKEN_IMPERSONATE: u32 = 0x0004
+pub const TOKEN_QUERY: u32 = 0x0008
+pub const TOKEN_QUERY_SOURCE: u32 = 0x0010
+pub const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020
+pub const TOKEN_ADJUST_GROUPS: u32 = 0x0040
+pub const TOKEN_ADJUST_DEFAULT: u32 = 0x0080
+pub const TOKEN_ADJUST_SESSIONID: u32 = 0x0100
+pub const TOKEN_ALL_ACCESS: u32 = 0x000F_01FF
+
+/// Windows binary `SID` constants.
+pub const SID_REVISION: u8 = 1u8
+pub const SID_MAX_SUB_AUTHORITIES: u8 = 15u8
+pub const SID_HEADER_SIZE: u64 = 8
+pub const SID_INLINE_ALIGN: u64 = 8
+
+/// Win64 `SID_AND_ATTRIBUTES` size (`u64 Sid` + `u32 Attributes` + 4B pad).
+pub const SID_AND_ATTRIBUTES_SIZE: u64 = 16
+/// Win64 `TOKEN_GROUPS` header size (`u32 GroupCount` + 4B pad).
+pub const TOKEN_GROUPS_HEADER_SIZE: u64 = 8
+
+/// Well-known Windows `SID_IDENTIFIER_AUTHORITY` values (6-byte big-endian).
+pub const SECURITY_WORLD_AUTHORITY: [u8; 6] = [0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+pub const SECURITY_NT_AUTHORITY: [u8; 6] = [0u8, 0u8, 0u8, 0u8, 0u8, 5u8]
+
+/// Well-known relative identifiers (RIDs).
+pub const SECURITY_WORLD_RID: u32 = 0
+pub const SECURITY_AUTHENTICATED_USER_RID: u32 = 11
+pub const SECURITY_NT_NON_UNIQUE: u32 = 21
+pub const SECURITY_BUILTIN_DOMAIN_RID: u32 = 32
+pub const DOMAIN_ALIAS_RID_USERS: u32 = 545
+pub const DOMAIN_USER_RID_DEFAULT: u32 = 1000
+
+// ---------------------------------------------------------------------------
+// Token types and binary SID representation
+// ---------------------------------------------------------------------------
+
+/// Win32 `TOKEN_TYPE` (`Primary = 1`, `Impersonation = 2`).
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    Primary
+    Impersonation
+}
+
+/// Convert `TokenKind` to its Win32 `TOKEN_TYPE` integer discriminant.
+pub fn TokenKind.to_u32(kind: TokenKind) -> u32 {
+    match kind {
+        .Primary => TOKEN_PRIMARY
+        .Impersonation => TOKEN_IMPERSONATION
+    }
+}
+
+/// Parse a Win32 `TOKEN_TYPE` integer discriminant.
+pub fn TokenKind.from_u32(raw: u32) -> Option<TokenKind> {
+    match raw {
+        TOKEN_PRIMARY => .Some(.Primary)
+        TOKEN_IMPERSONATION => .Some(.Impersonation)
+        _ => .None
+    }
+}
+
+/// Win32 `SECURITY_IMPERSONATION_LEVEL` (`0..=3`).
+@derive(Copy, Eq, Show)
+pub enum ImpersonationLevel {
+    Anonymous
+    Identification
+    Impersonation
+    Delegation
+}
+
+/// Convert `ImpersonationLevel` to its Win32 integer discriminant.
+pub fn ImpersonationLevel.to_u32(level: ImpersonationLevel) -> u32 {
+    match level {
+        .Anonymous => SECURITY_ANONYMOUS
+        .Identification => SECURITY_IDENTIFICATION
+        .Impersonation => SECURITY_IMPERSONATION
+        .Delegation => SECURITY_DELEGATION
+    }
+}
+
+/// Parse a Win32 `SECURITY_IMPERSONATION_LEVEL` (`0..=3`).
+pub fn ImpersonationLevel.from_u32(raw: u32) -> Option<ImpersonationLevel> {
+    match raw {
+        SECURITY_ANONYMOUS => .Some(.Anonymous)
+        SECURITY_IDENTIFICATION => .Some(.Identification)
+        SECURITY_IMPERSONATION => .Some(.Impersonation)
+        SECURITY_DELEGATION => .Some(.Delegation)
+        _ => .None
+    }
+}
+
+/// Windows binary security identifier (`SID`).
+///
+/// Wire layout:
+/// - byte `0`: `revision` (`1`)
+/// - byte `1`: `sub_authority_count` (`0..=15`)
+/// - bytes `2..8`: 6-byte big-endian `identifier_authority`
+/// - bytes `8..8 + 4 * count`: `sub_authority_count` little-endian `u32` values
+///
+/// Unused trailing entries in `sub_authorities` are always kept zeroed.
+@derive(Eq, Show)
+pub struct Sid {
+    pub revision: u8
+    pub sub_authority_count: u8
+    pub identifier_authority: [u8; 6]
+    pub sub_authorities: [u32; 15]
+}
+
+/// Construct a validated `Sid` (`revision == 1`, `subs.len() <= 15`).
+pub fn Sid.new(authority: [u8; 6], subs: [u32]) -> Option<Sid> {
+    if subs.len() > SID_MAX_SUB_AUTHORITIES.to_u64() {
+        return .None
+    }
+    let arr: [u32; 15] = [0u32; 15]
+    for i in 0..subs.len() {
+        arr[i] = subs[i]
+    }
+    .Some(Sid {
+        revision: SID_REVISION
+        sub_authority_count: (subs.len() & 0xFF).to_u8()
+        identifier_authority: authority
+        sub_authorities: arr
+    })
+}
+
+/// Well-known `S-1-1-0` (Everyone / World) SID.
+pub fn Sid.everyone() -> Sid {
+    Sid {
+        revision: SID_REVISION
+        sub_authority_count: 1u8
+        identifier_authority: SECURITY_WORLD_AUTHORITY
+        sub_authorities: [SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+}
+
+/// Well-known `S-1-5-11` (Authenticated Users) SID.
+pub fn Sid.authenticated_users() -> Sid {
+    Sid {
+        revision: SID_REVISION
+        sub_authority_count: 1u8
+        identifier_authority: SECURITY_NT_AUTHORITY
+        sub_authorities: [SECURITY_AUTHENTICATED_USER_RID, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+}
+
+/// Well-known `S-1-5-32-545` (BUILTIN\Users) SID.
+pub fn Sid.builtin_users() -> Sid {
+    Sid {
+        revision: SID_REVISION
+        sub_authority_count: 2u8
+        identifier_authority: SECURITY_NT_AUTHORITY
+        sub_authorities: [SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_USERS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+}
+
+/// Deterministic synthetic local user SID (`S-1-5-21-100-200-300-1000`).
+pub fn Sid.default_user() -> Sid {
+    Sid {
+        revision: SID_REVISION
+        sub_authority_count: 5u8
+        identifier_authority: SECURITY_NT_AUTHORITY
+        sub_authorities: [SECURITY_NT_NON_UNIQUE, 100, 200, 300, DOMAIN_USER_RID_DEFAULT, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+}
+
+/// Return `true` iff `s` satisfies Windows SID validity (`revision == 1`, `count <= 15`).
+pub fn Sid.is_valid(s: Sid) -> bool {
+    s.revision == SID_REVISION && s.sub_authority_count <= SID_MAX_SUB_AUTHORITIES
+}
+
+/// Return the exact binary wire length of `s` in bytes (`8 + 4 * sub_authority_count`).
+pub fn Sid.byte_len(s: Sid) -> u64 {
+    SID_HEADER_SIZE + (s.sub_authority_count.to_u64() * 4)
+}
+
+/// Return `s.byte_len()` rounded up to 8 bytes for inline Win64 token buffers.
+pub fn Sid.aligned_byte_len(s: Sid) -> u64 {
+    let raw = s.byte_len()
+    match (try port_bytes.align_up_u64(raw, SID_INLINE_ALIGN)) {
+        .Ok(aligned) => aligned
+        .Err(_) => raw
+    }
+}
+
+/// Exact binary SID equality (ignores any uninitialized trailing array slots).
+pub fn Sid.equals(a: Sid, b: Sid) -> bool {
+    if a.revision != b.revision || a.sub_authority_count != b.sub_authority_count {
+        return false
+    }
+    if a.sub_authority_count > SID_MAX_SUB_AUTHORITIES {
+        return false
+    }
+    for i in 0..6 {
+        if a.identifier_authority[i] != b.identifier_authority[i] {
+            return false
+        }
+    }
+    let count = a.sub_authority_count.to_u64()
+    for i in 0..count {
+        if a.sub_authorities[i] != b.sub_authorities[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Write `s` in Windows binary SID format to `dst[offset..offset + s.byte_len()]`.
+pub fn Sid.write_into(s: Sid, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    if !s.is_valid() {
+        fail .OutOfBounds
+    }
+    let len = s.byte_len()
+    let _ = port_bytes.checked_range(offset, len, dst.len())?
+    dst[offset] = s.revision
+    dst[offset + 1] = s.sub_authority_count
+    for i in 0..6 {
+        dst[offset + 2 + i] = s.identifier_authority[i]
+    }
+    let count = s.sub_authority_count.to_u64()
+    for i in 0..count {
+        port_bytes.write_u32_le(mut dst, offset + SID_HEADER_SIZE + (i * 4), s.sub_authorities[i])?
+    }
+}
+
+/// Encode `s` into a freshly allocated Windows binary SID byte vector.
+pub fn Sid.encode(s: Sid) -> Vec<u8> fails { port_bytes.BytesError } {
+    let out = Vec.zeroed_u8(s.byte_len())
+    s.write_into(mut out.view_of_mut(), 0)?
+    out
+}
+
+/// Decode and validate a Windows binary SID from the prefix of `bytes`.
+pub fn Sid.decode(bytes: [u8]) -> Option<Sid> {
+    if bytes.len() < SID_HEADER_SIZE {
+        return .None
+    }
+    let revision = bytes[0]
+    let count_u8 = bytes[1]
+    if revision != SID_REVISION || count_u8 > SID_MAX_SUB_AUTHORITIES {
+        return .None
+    }
+    let count = count_u8.to_u64()
+    let total = SID_HEADER_SIZE + (count * 4)
+    if bytes.len() < total {
+        return .None
+    }
+    let auth: [u8; 6] = [
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+    ]
+    let subs: [u32; 15] = [0u32; 15]
+    for i in 0..count {
+        let .Ok(sub) = (try port_bytes.read_u32_le(bytes, SID_HEADER_SIZE + (i * 4))) else {
+            return .None
+        }
+        subs[i] = sub
+    }
+    .Some(Sid {
+        revision
+        sub_authority_count: count_u8
+        identifier_authority: auth
+        sub_authorities: subs
+    })
+}
+
+/// Read and validate a binary SID from unaligned raw guest address `sid_va`.
+/// Reads the 8-byte header first so no bytes are read past the SID's actual length.
+pub fn Sid.read_from_guest(sid_va: u64) -> Option<Sid> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(sid_va, SID_HEADER_SIZE) {
+        return .None
+    }
+    let hdr: [u8; 8] = [0u8; 8]
+    if !guest_read_exact(sid_va, mut hdr) {
+        return .None
+    }
+    let revision = hdr[0]
+    let count_u8 = hdr[1]
+    if revision != SID_REVISION || count_u8 > SID_MAX_SUB_AUTHORITIES {
+        return .None
+    }
+    let count = count_u8.to_u64()
+    let total = SID_HEADER_SIZE + (count * 4)
+    if !checked_va_span(sid_va, total) {
+        return .None
+    }
+    let auth: [u8; 6] = [hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7]]
+    let subs: [u32; 15] = [0u32; 15]
+    if count > 0 {
+        let sub_bytes = Vec.zeroed_u8(count * 4)
+        if !guest_read_exact(sid_va + SID_HEADER_SIZE, mut sub_bytes.view_of_mut()) {
+            return .None
+        }
+        for i in 0..count {
+            let .Ok(sub) = (try port_bytes.read_u32_le(sub_bytes.view_of(), i * 4)) else {
+                return .None
+            }
+            subs[i] = sub
+        }
+    }
+    .Some(Sid {
+        revision
+        sub_authority_count: count_u8
+        identifier_authority: auth
+        sub_authorities: subs
+    })
+}
+
+/// Group SID paired with its `SE_GROUP_*` attribute mask.
+@derive(Eq, Show)
+pub struct TokenGroup {
+    pub sid: Sid
+    pub attributes: u32
+}
+
+/// Construct a `TokenGroup`.
+pub fn TokenGroup.new(sid: Sid, attributes: u32) -> TokenGroup {
+    TokenGroup { sid: sid.clone(), attributes }
+}
+
+/// Owned Win32 access token stored in `Advapi32State`.
+@derive(Eq, Show)
+pub struct AccessToken {
+    pub kind: TokenKind
+    pub impersonation_level: ImpersonationLevel
+    pub desired_access: u32
+    pub user: Sid
+    pub groups: Vec<TokenGroup>
+}
+
+/// Clone `groups` into a fresh `Vec<TokenGroup>`.
+priv fn clone_groups(groups: [TokenGroup]) -> Vec<TokenGroup> {
+    let out: Vec<TokenGroup> = Vec.with_capacity(groups.len())
+    for i in 0..groups.len() {
+        out.push(groups[i].clone())
+    }
+    out
+}
+
+/// Return the default group list attached to newly opened process tokens:
+/// `S-1-1-0` (Everyone), `S-1-5-32-545` (Users), and `S-1-5-11` (Authenticated Users).
+pub fn default_token_groups() -> Vec<TokenGroup> {
+    let groups: Vec<TokenGroup> = Vec.with_capacity(3)
+    groups.push(TokenGroup.new(Sid.everyone(), SE_GROUP_DEFAULT_ENABLED))
+    groups.push(TokenGroup.new(Sid.builtin_users(), SE_GROUP_DEFAULT_ENABLED))
+    groups.push(TokenGroup.new(Sid.authenticated_users(), SE_GROUP_DEFAULT_ENABLED))
+    groups
+}
+
+// ---------------------------------------------------------------------------
+// Owned `advapi32` token table and `CloseHandle` hooks
+// ---------------------------------------------------------------------------
+
+/// Owned `advapi32` state storing live access tokens and default process identity.
+pub struct Advapi32State {
+    priv tokens: win32_rt_base.HandleTable<AccessToken>
+    pub default_user: Sid
+    pub default_groups: Vec<TokenGroup>
+}
+
+/// Create an `Advapi32State` with synthetic local user and default enabled groups.
+pub fn Advapi32State.new() -> Advapi32State {
+    Advapi32State {
+        tokens: win32_rt_base.HandleTable.new()
+        default_user: Sid.default_user()
+        default_groups: default_token_groups()
+    }
+}
+
+/// Create an `Advapi32State` with host-supplied default user SID and token groups.
+pub fn Advapi32State.with_identity(user: Sid, move groups: Vec<TokenGroup>) -> Advapi32State {
+    Advapi32State {
+        tokens: win32_rt_base.HandleTable.new()
+        default_user: user.clone()
+        default_groups: move groups
+    }
+}
+
+/// Insert an already-constructed `AccessToken` and return its tagged handle (or `0` if full).
+pub fn Advapi32State.insert_token(mut state: Advapi32State, move token: AccessToken) -> u64 {
+    let raw = match (try state.tokens.insert(.Other, move token)) {
+        .Ok(r) => r
+        .Err(_) => return 0
+    }
+    tag_handle(TOKEN_HANDLE_TAG, raw)
+}
+
+/// Return `true` iff `h` carries the `TOKEN_HANDLE_TAG` and valid syntactic
+/// `win32_rt_base.HandleTable` bits (used by `port-runner`'s `CloseHandle` to
+/// route token handles to `close_token` without colliding with kernel handles
+/// or pseudo-handles).
+pub fn is_token_handle(h: u64) -> bool {
+    has_handle_tag(h, TOKEN_HANDLE_TAG)
+}
+
+/// Close a token handle allocated by `Advapi32State`, returning `true` if `h`
+/// was a live token handle and `false` if invalid, untagged, or already closed.
+pub fn close_token(mut state: Advapi32State, h: u64) -> bool {
+    let .Some(raw) = untag_handle(h, TOKEN_HANDLE_TAG) else { return false }
+    match (try state.tokens.close(raw)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// Return `true` iff `h` refers to a currently live token in `state`.
+pub fn Advapi32State.is_live_token(state: Advapi32State, h: u64) -> bool {
+    let .Some(raw) = untag_handle(h, TOKEN_HANDLE_TAG) else { return false }
+    state.tokens.is_live(raw)
+}
+
+/// Return the number of currently open token handles in `state`.
+pub fn Advapi32State.live_count(state: Advapi32State) -> u64 {
+    state.tokens.handle_count()
+}
+
+// ---------------------------------------------------------------------------
+// Internal token encoding and membership helpers
+// ---------------------------------------------------------------------------
+
+/// Compute exact Win64 `TOKEN_GROUPS` byte size:
+/// `8 + count * 16 + sum(align8(sid.byte_len()))`.
+pub fn token_groups_byte_size(groups: [TokenGroup]) -> Option<u32> {
+    let count = groups.len()
+    let .Ok(table_bytes) = (try port_bytes.checked_mul_u64(count, SID_AND_ATTRIBUTES_SIZE)) else {
+        return .None
+    }
+    let .Ok(total) = (try port_bytes.checked_add_u64(TOKEN_GROUPS_HEADER_SIZE, table_bytes)) else {
+        return .None
+    }
+    for i in 0..count {
+        if !groups[i].sid.is_valid() {
+            return .None
+        }
+        let .Ok(next_total) = (try port_bytes.checked_add_u64(total, groups[i].sid.aligned_byte_len())) else {
+            return .None
+        }
+        total = next_total
+    }
+    if total > std.u32.MAX.to_u64() {
+        return .None
+    }
+    .Some(low_u32(total))
+}
+
+/// Compute exact Win64 `TOKEN_USER` byte size (`16 + align8(user.byte_len())`).
+pub fn token_user_byte_size(user: Sid) -> Option<u32> {
+    if !user.is_valid() {
+        return .None
+    }
+    let .Ok(total) = (try port_bytes.checked_add_u64(SID_AND_ATTRIBUTES_SIZE, user.aligned_byte_len())) else {
+        return .None
+    }
+    if total > std.u32.MAX.to_u64() {
+        return .None
+    }
+    .Some(low_u32(total))
+}
+
+priv fn write_token_u32_info(
+    value: u32,
+    out_buf_va: u64,
+    buf_len: u32,
+    out_ret_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let needed: u32 = 4
+    if !guest_write_u32(out_ret_len_va, needed) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if out_buf_va == 0 || buf_len < needed {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    if !guest_write_u32(out_buf_va, value) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+priv fn write_token_user(
+    user: Sid,
+    out_buf_va: u64,
+    buf_len: u32,
+    out_ret_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(needed) = token_user_byte_size(user) else {
+        set_last_error(ERROR_INVALID_SID)
+        return WIN32_FALSE
+    }
+    if !guest_write_u32(out_ret_len_va, needed) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let needed_u64 = needed.to_u64()
+    if out_buf_va == 0 || buf_len.to_u64() < needed_u64 {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    if !checked_va_span(out_buf_va, needed_u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let buf = Vec.zeroed_u8(needed_u64)
+    let sid_va = out_buf_va + SID_AND_ATTRIBUTES_SIZE
+    let encoded_res: Result<(), port_bytes.BytesError> = try {
+        port_bytes.write_u64_le(mut buf.view_of_mut(), 0, sid_va)?
+        port_bytes.write_u32_le(mut buf.view_of_mut(), 8, 0u32)?
+        user.write_into(mut buf.view_of_mut(), SID_AND_ATTRIBUTES_SIZE)?
+    }
+    if encoded_res is .Err(_) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !guest_write_exact(out_buf_va, buf.view_of()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+priv fn write_token_groups(
+    groups: [TokenGroup],
+    out_buf_va: u64,
+    buf_len: u32,
+    out_ret_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(needed) = token_groups_byte_size(groups) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    if !guest_write_u32(out_ret_len_va, needed) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let needed_u64 = needed.to_u64()
+    if out_buf_va == 0 || buf_len.to_u64() < needed_u64 {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    if !checked_va_span(out_buf_va, needed_u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let count = groups.len()
+    let buf = Vec.zeroed_u8(needed_u64)
+    let sid_cursor = TOKEN_GROUPS_HEADER_SIZE + (count * SID_AND_ATTRIBUTES_SIZE)
+    let encoded_res: Result<(), port_bytes.BytesError> = try {
+        port_bytes.write_u32_le(mut buf.view_of_mut(), 0, low_u32(count))?
+        for i in 0..count {
+            let entry_off = TOKEN_GROUPS_HEADER_SIZE + (i * SID_AND_ATTRIBUTES_SIZE)
+            let sid_va = out_buf_va + sid_cursor
+            port_bytes.write_u64_le(mut buf.view_of_mut(), entry_off, sid_va)?
+            port_bytes.write_u32_le(mut buf.view_of_mut(), entry_off + 8, groups[i].attributes)?
+            groups[i].sid.write_into(mut buf.view_of_mut(), sid_cursor)?
+            sid_cursor += groups[i].sid.aligned_byte_len()
+        }
+    }
+    if encoded_res is .Err(_) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !guest_write_exact(out_buf_va, buf.view_of()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+priv fn groups_contain_enabled_sid(groups: [TokenGroup], target: Sid) -> bool {
+    let enabled = false
+    for i in 0..groups.len() {
+        if groups[i].sid.equals(target) {
+            if (groups[i].attributes & SE_GROUP_USE_FOR_DENY_ONLY) != 0u32 {
+                return false
+            }
+            if (groups[i].attributes & SE_GROUP_ENABLED) != 0u32 {
+                enabled = true
+            }
+        }
+    }
+    enabled
+}
+
+priv fn rollback_raw_token(mut state: Advapi32State, raw: u64) {
+    match (try state.tokens.close(raw)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported Win32 `advapi32.dll` operations
+// ---------------------------------------------------------------------------
+
+/// Win32 `OpenProcessToken(ProcessHandle, DesiredAccess, TokenHandle)`.
+///
+/// Accepts `CURRENT_PROCESS_HANDLE` (`0xFFFF_FFFF_FFFF_FFFF`), allocates a
+/// `Primary` token handle carrying the state's default user and groups, and
+/// writes the handle unaligned to `out_token_va`. Rejects unknown process
+/// handles with `ERROR_INVALID_HANDLE` (6).
+pub fn open_process_token(
+    mut state: Advapi32State,
+    process_handle: u64,
+    desired_access: u32,
+    out_token_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if process_handle != win32_abi_core.CURRENT_PROCESS_HANDLE {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if !checked_va_span(out_token_va, 8) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let token = AccessToken {
+        kind: .Primary
+        impersonation_level: .Anonymous
+        desired_access
+        user: state.default_user.clone()
+        groups: clone_groups(state.default_groups.view_of())
+    }
+    let raw = match (try state.tokens.insert(.Other, move token)) {
+        .Ok(r) => r
+        .Err(err) => {
+            set_last_error(err.win32_code())
+            return WIN32_FALSE
+        }
+    }
+    let handle = tag_handle(TOKEN_HANDLE_TAG, raw)
+    if !guest_write_u64(out_token_va, handle) {
+        rollback_raw_token(mut state, raw)
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// Win32 `DuplicateToken(ExistingTokenHandle, ImpersonationLevel, DuplicateTokenHandle)`.
+///
+/// Validates `existing_token` (`ERROR_INVALID_HANDLE = 6`), validates
+/// `impersonation_level <= 3` (`ERROR_INVALID_PARAMETER = 87`), creates an
+/// `Impersonation` token cloning the user SID and groups, and stores the handle
+/// at `out_dup_va`.
+pub fn duplicate_token(
+    mut state: Advapi32State,
+    existing_token: u64,
+    impersonation_level: u32,
+    out_dup_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(existing_raw) = untag_handle(existing_token, TOKEN_HANDLE_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let cloned: Option<(Sid, Vec<TokenGroup>)> = match state.tokens.get(existing_raw) {
+        .Some(tok) => .Some((tok.user.clone(), clone_groups(tok.groups.view_of())))
+        .None => .None
+    }
+    let .Some((user, groups)) = cloned else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(level) = ImpersonationLevel.from_u32(impersonation_level) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !checked_va_span(out_dup_va, 8) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let dup = AccessToken {
+        kind: .Impersonation
+        impersonation_level: level
+        desired_access: TOKEN_IMPERSONATE | TOKEN_QUERY
+        user: move user
+        groups: move groups
+    }
+    let raw = match (try state.tokens.insert(.Other, move dup)) {
+        .Ok(r) => r
+        .Err(err) => {
+            set_last_error(err.win32_code())
+            return WIN32_FALSE
+        }
+    }
+    let handle = tag_handle(TOKEN_HANDLE_TAG, raw)
+    if !guest_write_u64(out_dup_va, handle) {
+        rollback_raw_token(mut state, raw)
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// Win32 `GetTokenInformation(TokenHandle, TokenInformationClass, TokenInformation, TokenInformationLength, ReturnLength)`.
+///
+/// Supports:
+/// - `TokenUser (1)`: 16-byte `SID_AND_ATTRIBUTES` + inline aligned user SID.
+/// - `TokenGroups (2)`: 8-byte header + `count * 16` entries + inline aligned SIDs.
+/// - `TokenType (8)`: 4-byte `TOKEN_TYPE` (`1` = Primary, `2` = Impersonation).
+/// - `TokenImpersonationLevel (9)`: 4-byte `SECURITY_IMPERSONATION_LEVEL`
+///   (rejects `Primary` tokens with `ERROR_INVALID_PARAMETER = 87` per Microsoft Learn).
+///
+/// Unsupported information classes return `0` with `ERROR_INVALID_PARAMETER` (87).
+/// Short or null output buffers write the required byte length to `*out_ret_len_va`
+/// and return `0` with `ERROR_INSUFFICIENT_BUFFER` (122).
+pub fn get_token_information(
+    state: Advapi32State,
+    token_handle: u64,
+    info_class: u32,
+    out_buf_va: u64,
+    buf_len: u32,
+    out_ret_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = untag_handle(token_handle, TOKEN_HANDLE_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(tok) = state.tokens.get(raw) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if !checked_va_span(out_ret_len_va, 4) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    match info_class {
+        TOKEN_INFO_USER => write_token_user(tok.user, out_buf_va, buf_len, out_ret_len_va)
+        TOKEN_INFO_GROUPS => write_token_groups(tok.groups.view_of(), out_buf_va, buf_len, out_ret_len_va)
+        TOKEN_INFO_TYPE => write_token_u32_info(tok.kind.to_u32(), out_buf_va, buf_len, out_ret_len_va)
+        TOKEN_INFO_IMPERSONATION_LEVEL => {
+            if tok.kind == .Primary {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return WIN32_FALSE
+            }
+            write_token_u32_info(
+                tok.impersonation_level.to_u32(),
+                out_buf_va,
+                buf_len,
+                out_ret_len_va,
+            )
+        }
+        _ => {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            WIN32_FALSE
+        }
+    }
+}
+
+/// Win32 `CheckTokenMembership(TokenHandle, SidToCheck, IsMember)`.
+///
+/// Per Microsoft Learn:
+/// - A `Primary` token handle is rejected with `ERROR_NO_IMPERSONATION_TOKEN` (1309).
+/// - A `NULL` (`0`) `TokenHandle` checks against an effective impersonation view
+///   of the default process token (`state.default_groups`).
+/// - An `Impersonation` token checks exact binary SID equality against groups
+///   with `SE_GROUP_ENABLED` (`0x4`) set and `SE_GROUP_USE_FOR_DENY_ONLY` (`0x10`)
+///   clear (deny-only takes precedence if duplicated).
+/// - Malformed SIDs (`revision != 1` or `sub_authority_count > 15`) fail with
+///   `ERROR_INVALID_SID` (1337).
+pub fn check_token_membership(
+    state: Advapi32State,
+    token_handle: u64,
+    sid_va: u64,
+    out_is_member_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(out_is_member_va, 4) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if sid_va == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let is_member = if token_handle == 0 {
+        let .Some(target) = Sid.read_from_guest(sid_va) else {
+            set_last_error(ERROR_INVALID_SID)
+            return WIN32_FALSE
+        }
+        groups_contain_enabled_sid(state.default_groups.view_of(), target)
+    } else {
+        let .Some(raw) = untag_handle(token_handle, TOKEN_HANDLE_TAG) else {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return WIN32_FALSE
+        }
+        let .Some(tok) = state.tokens.get(raw) else {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return WIN32_FALSE
+        }
+        if tok.kind == .Primary {
+            set_last_error(ERROR_NO_IMPERSONATION_TOKEN)
+            return WIN32_FALSE
+        }
+        let .Some(target) = Sid.read_from_guest(sid_va) else {
+            set_last_error(ERROR_INVALID_SID)
+            return WIN32_FALSE
+        }
+        groups_contain_enabled_sid(tok.groups.view_of(), target)
+    }
+    if !guest_write_u32(out_is_member_va, if is_member { 1u32 } else { 0u32 }) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}

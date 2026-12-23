@@ -1,0 +1,951 @@
+/// Unit and integration tests for `win32_user_gdi_advapi`.
+///
+/// Mirrors every assertion in `crates/port-loader/tests/os_guests/messages_security.c`
+/// plus edge cases for class registration, filtering, unaligned `+1` guest buffers,
+/// `GuestWndProc` dispatch, token security rules, stale generational handles, and
+/// Win64 ABI dispatch. Every test frees all `vm_alloc` buffers and restores TLS
+/// slot `3` (`TLS_SLOT_LAST_ERROR`).
+namespace win32_user_gdi_advapi
+
+priv const TEST_WNDPROC_VA: u64 = 0x1_4000_1234
+priv const TEST_ALT_WNDPROC_VA: u64 = 0x1_4000_5678
+priv const TEST_PAGE_SIZE: u64 = 4096
+
+priv layer TestAddWndProc: GuestWndProc {
+    fn call(wndproc_va: u64, hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> u64 {
+        if wndproc_va == TEST_WNDPROC_VA && msg == WM_APP + 1u32 {
+            return wparam + lparam
+        }
+        if wndproc_va == TEST_ALT_WNDPROC_VA {
+            return (wparam * 10) + lparam
+        }
+        def_window_proc_w(hwnd, msg, wparam, lparam)
+    }
+}
+
+priv fn write_wndclass_guest(va: u64, cls: WndClassW) needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 72] = [0u8; 72]
+    assert (try cls.write_le(mut buf, 0)) is .Ok(_)
+    assert guest_write_exact(va, buf)
+}
+
+priv fn write_msg_guest(va: u64, msg: Msg) needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 48] = [0u8; 48]
+    assert (try msg.write_le(mut buf, 0)) is .Ok(_)
+    assert guest_write_exact(va, buf)
+}
+
+priv fn read_msg_guest(va: u64) -> Msg needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 48] = [0u8; 48]
+    assert guest_read_exact(va, mut buf)
+    match (try Msg.read_le(buf, 0)) {
+        .Ok(m) => m
+        .Err(_) => {
+            assert false
+            Msg {}
+        }
+    }
+}
+
+priv fn read_rect_guest(va: u64) -> Rect needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 16] = [0u8; 16]
+    assert guest_read_exact(va, mut buf)
+    match (try Rect.read_le(buf, 0)) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            Rect {}
+        }
+    }
+}
+
+priv fn write_sid_guest(va: u64, sid: Sid) needs { port_guest_mem.GuestMemSys } {
+    let bytes: Vec<u8> = match (try sid.encode()) {
+        .Ok(b) => move b
+        .Err(_) => {
+            assert false
+            Vec.new()
+        }
+    }
+    assert guest_write_exact(va, bytes.view_of())
+}
+
+test "display metrics defaults rounding override and saturation" {
+    assert ABI_VERSION == 1
+    let d = DisplayMetrics.default_metrics()
+    assert d.width == 1920u32
+    assert d.height == 1080u32
+    assert d.dpi == 96u32
+    assert d.refresh_hz == 60u32
+    assert d.bpp == 32u32
+    assert d.planes == 1u32
+    assert d.horz_size_mm() == 508u32
+    assert d.vert_size_mm() == 286u32
+
+    let qhd = DisplayMetrics.new(2560, 1440, 96, 144, 32, 1)
+    assert qhd.horz_size_mm() == 677u32
+    assert qhd.vert_size_mm() == 381u32
+
+    let hidpi = DisplayMetrics.new(3840, 2160, 192, 120, 32, 1)
+    assert hidpi.horz_size_mm() == 508u32
+    assert hidpi.vert_size_mm() == 286u32
+
+    // Zero DPI and zero dimension return 0 safely without dividing by zero.
+    assert pixels_to_mm(1920, 0) == 0u32
+    assert pixels_to_mm(0, 96) == 0u32
+    // Extreme overflow saturates cleanly instead of wrapping negative/small.
+    assert pixels_to_mm(std.u32.MAX, 1) == std.u32.MAX
+    assert clamp_u32_to_i32(std.u32.MAX) == std.i32.MAX
+
+    let st = UserGdiAdvapiState.new()
+    let dc = create_compatible_dc(mut st.gdi32, 0)
+    assert dc != 0
+    assert get_device_caps(st.gdi32, st.display, dc, HORZRES) == get_system_metrics(st.display, SM_CXSCREEN)
+    assert get_device_caps(st.gdi32, st.display, dc, VERTRES) == get_system_metrics(st.display, SM_CYSCREEN)
+    st.set_display(qhd)
+    assert get_device_caps(st.gdi32, st.display, dc, HORZRES) == 2560
+    assert get_device_caps(st.gdi32, st.display, dc, HORZRES) == get_system_metrics(st.display, SM_CXSCREEN)
+    assert get_device_caps(st.gdi32, st.display, dc, VERTRES) == 1440
+    assert get_device_caps(st.gdi32, st.display, dc, VERTRES) == get_system_metrics(st.display, SM_CYSCREEN)
+    assert get_device_caps(st.gdi32, st.display, dc, VREFRESH) == 144
+    assert delete_dc(mut st.gdi32, dc) == WIN32_TRUE
+}
+
+test "messages security guest contract end to end" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved_err = get_last_error()
+        set_last_error(0)
+        let page = port_guest_mem.vm_alloc(0, TEST_PAGE_SIZE, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(page, TEST_PAGE_SIZE)?
+
+        provide { TestAddWndProc } {
+            let st = UserGdiAdvapiState.new()
+            let hinst: u64 = 0x1_4000_0000
+            let cls_name_va = page + 0x000
+            let empty_title_va = page + 0x080
+            let wndclass_va = page + 0x100
+            let msg_va = page + 0x200
+            let border_va = page + 0x280
+            let hover_va = page + 0x288
+            let tok_va = page + 0x300
+            let dup_va = page + 0x308
+            let ret_len_va = page + 0x310
+            let kind_va = page + 0x318
+            let level_va = page + 0x320
+            let member_va = page + 0x328
+            let groups_va = page + 0x400
+
+            let _ = win32_rt_base.write_wstr_u16(cls_name_va, 32, "CorpusMsg")?
+            let _ = win32_rt_base.write_wstr_u16(empty_title_va, 8, "")?
+            write_wndclass_guest(wndclass_va, WndClassW {
+                lpfn_wnd_proc: TEST_WNDPROC_VA
+                h_instance: hinst
+                lpsz_class_name: cls_name_va
+            })
+
+            let atom = register_class_w(mut st.user32, wndclass_va)
+            assert atom >= ATOM_BASE
+
+            let win = create_window_ex_w(mut st.user32, CreateWindowExArgs {
+                class_name: cls_name_va
+                window_name: empty_title_va
+                parent: HWND_MESSAGE
+                instance: hinst
+            })
+            assert win != 0 && is_hwnd_handle(win)
+            assert post_message_w(mut st.user32, win, WM_APP + 1u32, 7, 13) == WIN32_TRUE
+
+            assert peek_message_w(mut st.user32, msg_va, win, WM_APP + 1u32, WM_APP + 1u32, PM_REMOVE) == WIN32_TRUE
+            assert dispatch_message_w(st.user32, msg_va) == 20
+            assert destroy_window(mut st.user32, win) == WIN32_TRUE
+            assert unregister_class_w(mut st.user32, cls_name_va, hinst) == WIN32_TRUE
+
+            assert system_parameters_info_w(st.display, SPI_GETFOCUSBORDERWIDTH, 0, border_va, 0) == WIN32_TRUE
+            let border = guest_read_u32(border_va)
+            assert border == .Some(get_system_metrics(st.display, SM_CXFOCUSBORDER).cast_unsigned())
+            assert border == .Some(1u32)
+
+            assert system_parameters_info_a(st.display, SPI_GETMOUSEHOVERWIDTH, 0, hover_va, 0) == WIN32_TRUE
+            let hover = guest_read_u32(hover_va)
+            assert hover is .Some(hv) && hv > 0u32
+
+            assert get_system_metrics(st.display, SM_CXEDGE) >= get_system_metrics(st.display, SM_CXBORDER)
+            assert get_system_metrics(st.display, SM_CYVSCROLL) > 0
+
+            let dc = create_compatible_dc(mut st.gdi32, 0)
+            assert dc != 0 && is_hdc_handle(dc)
+            assert get_device_caps(st.gdi32, st.display, dc, TECHNOLOGY) == DT_RASDISPLAY
+            assert (get_device_caps(st.gdi32, st.display, dc, RASTERCAPS) & RC_BITBLT) != 0
+            assert get_device_caps(st.gdi32, st.display, dc, HORZRES) == get_system_metrics(st.display, SM_CXSCREEN)
+            assert get_device_caps(st.gdi32, st.display, dc, HORZSIZE) > 0
+            assert get_device_caps(st.gdi32, st.display, dc, VREFRESH) > 0
+            assert delete_dc(mut st.gdi32, dc) == WIN32_TRUE
+
+            assert open_process_token(
+                mut st.advapi32,
+                win32_abi_core.CURRENT_PROCESS_HANDLE,
+                TOKEN_QUERY | TOKEN_DUPLICATE,
+                tok_va,
+            ) == WIN32_TRUE
+            let token = match guest_read_u64(tok_va) { .Some(v) => v, .None => 0 }
+            assert token != 0 && is_token_handle(token)
+
+            assert get_token_information(st.advapi32, token, TOKEN_INFO_TYPE, kind_va, 4, ret_len_va) == WIN32_TRUE
+            assert guest_read_u32(kind_va) == .Some(TOKEN_PRIMARY)
+            assert guest_read_u32(ret_len_va) == .Some(4u32)
+
+            assert get_token_information(st.advapi32, token, TOKEN_INFO_GROUPS, 0, 0, ret_len_va) == WIN32_FALSE
+            assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+            let needed = match guest_read_u32(ret_len_va) { .Some(v) => v, .None => 0u32 }
+            assert needed > 0u32 && needed.to_u64() <= TEST_PAGE_SIZE - 0x400
+
+            assert get_token_information(st.advapi32, token, TOKEN_INFO_GROUPS, groups_va, needed, ret_len_va) == WIN32_TRUE
+            let group_count = match guest_read_u32(groups_va) { .Some(v) => v, .None => 0u32 }
+            assert group_count >= 2u32
+
+            assert duplicate_token(mut st.advapi32, token, SECURITY_IMPERSONATION, dup_va) == WIN32_TRUE
+            let dup = match guest_read_u64(dup_va) { .Some(v) => v, .None => 0 }
+            assert dup != 0 && dup != token && is_token_handle(dup)
+
+            assert get_token_information(st.advapi32, dup, TOKEN_INFO_TYPE, kind_va, 4, ret_len_va) == WIN32_TRUE
+            assert guest_read_u32(kind_va) == .Some(TOKEN_IMPERSONATION)
+
+            assert get_token_information(st.advapi32, dup, TOKEN_INFO_IMPERSONATION_LEVEL, level_va, 4, ret_len_va) == WIN32_TRUE
+            assert guest_read_u32(level_va) == .Some(SECURITY_IMPERSONATION)
+
+            let saw_member = false
+            for i in 0u64..group_count.to_u64() {
+                let entry_va = groups_va + TOKEN_GROUPS_HEADER_SIZE + (i * SID_AND_ATTRIBUTES_SIZE)
+                let sid_ptr = match guest_read_u64(entry_va) { .Some(v) => v, .None => 0 }
+                let attrs = match guest_read_u32(entry_va + 8) { .Some(v) => v, .None => 0u32 }
+                assert sid_ptr >= groups_va && sid_ptr < groups_va + needed.to_u64()
+                if (attrs & SE_GROUP_ENABLED) != 0u32 {
+                    assert check_token_membership(st.advapi32, dup, sid_ptr, member_va) == WIN32_TRUE
+                    assert guest_read_u32(member_va) == .Some(1u32)
+                    saw_member = true
+                }
+            }
+            assert saw_member
+
+            assert close_token(mut st.advapi32, dup)
+            assert close_token(mut st.advapi32, token)
+            assert st.advapi32.live_count() == 0
+        }
+
+        port_guest_mem.vm_free(page, TEST_PAGE_SIZE)?
+        set_last_error(saved_err)
+    }
+}
+
+test "user32 class registration duplicates atoms and active window guard" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved_err = get_last_error()
+        set_last_error(0)
+        let page = port_guest_mem.vm_alloc(0, TEST_PAGE_SIZE, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(page, TEST_PAGE_SIZE)?
+
+        let u = User32State.new()
+        // Null and overflow WNDCLASSW rejected.
+        assert register_class_w(mut u, 0) == 0u16
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert register_class_w(mut u, std.u64.MAX - 10) == 0u16
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        let wc_va = page + 0x000
+        let name1_va = page + 0x100
+        let name1_upper_va = page + 0x180
+        let name2_va = page + 0x200
+        let empty_va = page + 0x280
+        let long_va = page + 0x400
+
+        let _ = win32_rt_base.write_wstr_u16(name1_va, 32, "MyWindowClass")?
+        let _ = win32_rt_base.write_wstr_u16(name1_upper_va, 32, "MYWINDOWCLASS")?
+        let _ = win32_rt_base.write_wstr_u16(name2_va, 32, "SecondClass")?
+        let _ = win32_rt_base.write_wstr_u16(empty_va, 4, "")?
+        // 257 'A' units exceeds Win32 256-unit class name limit.
+        for i in 0u64..257 {
+            port_guest_mem.wr_u16(long_va + (i * 2), 0x0041u16)?
+        }
+        port_guest_mem.wr_u16(long_va + (257 * 2), 0u16)?
+
+        // Reject low-page integer atom, empty name, >256-char name, negative extras.
+        write_wndclass_guest(wc_va, WndClassW { lpsz_class_name: 0x0042 })
+        assert register_class_w(mut u, wc_va) == 0u16
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        write_wndclass_guest(wc_va, WndClassW { lpsz_class_name: empty_va })
+        assert register_class_w(mut u, wc_va) == 0u16
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        write_wndclass_guest(wc_va, WndClassW { lpsz_class_name: long_va })
+        assert register_class_w(mut u, wc_va) == 0u16
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        write_wndclass_guest(wc_va, WndClassW { cb_cls_extra: -4, lpsz_class_name: name1_va })
+        assert register_class_w(mut u, wc_va) == 0u16
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        write_wndclass_guest(wc_va, WndClassW { cb_wnd_extra: -1, lpsz_class_name: name1_va })
+        assert register_class_w(mut u, wc_va) == 0u16
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        // Valid registration returns unique atom >= 0xC000.
+        write_wndclass_guest(wc_va, WndClassW {
+            lpfn_wnd_proc: TEST_WNDPROC_VA
+            lpsz_class_name: name1_va
+        })
+        let a1 = register_class_w(mut u, wc_va)
+        assert a1 >= ATOM_BASE
+
+        // Exact and ASCII case-insensitive duplicate rejected with 1410.
+        assert register_class_w(mut u, wc_va) == 0u16
+        assert get_last_error() == ERROR_CLASS_ALREADY_EXISTS
+
+        write_wndclass_guest(wc_va, WndClassW {
+            lpfn_wnd_proc: TEST_ALT_WNDPROC_VA
+            lpsz_class_name: name1_upper_va
+        })
+        assert register_class_w(mut u, wc_va) == 0u16
+        assert get_last_error() == ERROR_CLASS_ALREADY_EXISTS
+
+        // Second class receives distinct atom.
+        write_wndclass_guest(wc_va, WndClassW {
+            lpfn_wnd_proc: 0
+            lpsz_class_name: name2_va
+        })
+        let a2 = register_class_w(mut u, wc_va)
+        assert a2 >= ATOM_BASE && a2 != a1
+        assert u.class_count() == 2
+
+        // Missing class on CreateWindowExW -> 1407; missing on UnregisterClassW -> 1411.
+        assert create_window_ex_w(mut u, CreateWindowExArgs { class_name: 0 }) == 0
+        assert get_last_error() == ERROR_CANNOT_FIND_WND_CLASS
+        assert create_window_ex_w(mut u, CreateWindowExArgs { class_name: 0xC999 }) == 0
+        assert get_last_error() == ERROR_CANNOT_FIND_WND_CLASS
+        assert unregister_class_w(mut u, 0xC999, 0) == WIN32_FALSE
+        assert get_last_error() == ERROR_CLASS_DOES_NOT_EXIST
+        assert unregister_class_w(mut u, 0, 0) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        // Create parent by atom, child by uppercased name; unregister blocked while live.
+        let parent = create_window_ex_w(mut u, CreateWindowExArgs {
+            class_name: a1.to_u64()
+            parent: HWND_MESSAGE
+        })
+        assert parent != 0
+        let child = create_window_ex_w(mut u, CreateWindowExArgs {
+            class_name: name1_upper_va
+            parent: parent
+        })
+        assert child != 0 && child != parent
+
+        // Invalid parent rejected with 1400.
+        assert create_window_ex_w(mut u, CreateWindowExArgs {
+            class_name: a1.to_u64()
+            parent: 0x1234
+        }) == 0
+        assert get_last_error() == ERROR_INVALID_WINDOW_HANDLE
+
+        assert unregister_class_w(mut u, a1.to_u64(), 0) == WIN32_FALSE
+        assert get_last_error() == ERROR_CLASS_HAS_WINDOWS
+        assert unregister_class_w(mut u, name1_va, 0) == WIN32_FALSE
+        assert get_last_error() == ERROR_CLASS_HAS_WINDOWS
+
+        // Destroying parent cascades to child and decrements class window_count to 0.
+        assert destroy_window(mut u, parent) == WIN32_TRUE
+        assert !u.is_live_window(parent) && !u.is_live_window(child)
+        assert u.window_count() == 0
+        assert destroy_window(mut u, parent) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_WINDOW_HANDLE
+        assert destroy_window(mut u, child) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_WINDOW_HANDLE
+
+        // Unregister a1 by atom, a2 by uppercased/exact string, then re-register a1.
+        assert unregister_class_w(mut u, a1.to_u64(), 0) == WIN32_TRUE
+        assert unregister_class_w(mut u, name2_va, 0) == WIN32_TRUE
+        assert u.class_count() == 0
+
+        write_wndclass_guest(wc_va, WndClassW {
+            lpfn_wnd_proc: TEST_WNDPROC_VA
+            lpsz_class_name: name1_va
+        })
+        let a1_again = register_class_w(mut u, wc_va)
+        assert a1_again >= ATOM_BASE
+        assert unregister_class_w(mut u, name1_upper_va, 0) == WIN32_TRUE
+
+        port_guest_mem.vm_free(page, TEST_PAGE_SIZE)?
+        set_last_error(saved_err)
+    }
+}
+
+test "user32 message queues filtering peek noremove cross thread and purge" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved_err = get_last_error()
+        set_last_error(0)
+        let page = port_guest_mem.vm_alloc(0, TEST_PAGE_SIZE, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(page, TEST_PAGE_SIZE)?
+
+        let u = User32State.new()
+        let name_va = page + 0x000
+        let nullproc_name_va = page + 0x040
+        let wc_va = page + 0x080
+        let msg_va = page + 0x100
+        let _ = win32_rt_base.write_wstr_u16(name_va, 16, "QueueCls")?
+        let _ = win32_rt_base.write_wstr_u16(nullproc_name_va, 16, "NullProcCls")?
+
+        write_wndclass_guest(wc_va, WndClassW { lpfn_wnd_proc: TEST_WNDPROC_VA, lpsz_class_name: name_va })
+        let a = register_class_w(mut u, wc_va)
+        write_wndclass_guest(wc_va, WndClassW { lpfn_wnd_proc: 0, lpsz_class_name: nullproc_name_va })
+        let a_null = register_class_w(mut u, wc_va)
+
+        let tid1: u64 = 101
+        let tid2: u64 = 202
+        let w1 = create_window_ex_w_for_tid(mut u, tid1, CreateWindowExArgs { class_name: a.to_u64() })
+        let w2 = create_window_ex_w_for_tid(mut u, tid2, CreateWindowExArgs { class_name: a_null.to_u64() })
+        assert w1 != 0 && w2 != 0
+
+        // Invalid HWND on PostMessageW rejected with 1400.
+        assert post_message_w_for_tid(mut u, tid1, 0x9999, WM_APP, 0, 0) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_WINDOW_HANDLE
+
+        // Posting to w2 from tid1 routes to tid2's queue.
+        assert post_message_w_for_tid(mut u, tid1, w2, WM_APP + 5u32, 1, 2) == WIN32_TRUE
+        assert u.queue_len(tid1) == 0 && u.queue_len(tid2) == 1
+
+        // Thread message (hwnd == 0) routes to caller tid1.
+        assert post_message_w_for_tid(mut u, tid1, 0, WM_QUIT, 42, 0) == WIN32_TRUE
+        // Window messages on tid1 with distinct IDs.
+        assert post_message_w_for_tid(mut u, tid1, w1, WM_APP + 1u32, 7, 13) == WIN32_TRUE
+        assert post_message_w_for_tid(mut u, tid1, w1, WM_APP + 2u32, 3, 4) == WIN32_TRUE
+        assert post_message_w_for_tid(mut u, tid1, w1, WM_APP + 10u32, 9, 8) == WIN32_TRUE
+        assert u.queue_len(tid1) == 4
+
+        // Peek from tid1 targeting tid2's window fails with 1400; null out_msg fails with 87.
+        assert peek_message_w_for_tid(mut u, tid1, msg_va, w2, 0, 0, PM_NOREMOVE) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_WINDOW_HANDLE
+        assert peek_message_w_for_tid(mut u, tid1, 0, 0, 0, 0, PM_NOREMOVE) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        // Inverted [min, max] returns 0.
+        assert peek_message_w_for_tid(mut u, tid1, msg_va, 0, WM_APP + 5u32, WM_APP + 1u32, PM_NOREMOVE) == WIN32_FALSE
+
+        // PM_NOREMOVE with inclusive [WM_APP+2, WM_APP+10] sees WM_APP+2 and leaves queue intact.
+        // Pre-fill msg_va with 0xCC to confirm padding bytes are zeroed.
+        port_guest_mem.fill(msg_va, 0xCCu8, MSG_SIZE)?
+        assert peek_message_w_for_tid(mut u, tid1, msg_va, w1, WM_APP + 2u32, WM_APP + 10u32, PM_NOREMOVE) == WIN32_TRUE
+        let m_peek = read_msg_guest(msg_va)
+        assert m_peek.hwnd == w1 && m_peek.message == WM_APP + 2u32 && m_peek.wparam == 3 && m_peek.lparam == 4
+        assert port_guest_mem.rd_u32(msg_va + 0x0C)? == 0u32
+        assert port_guest_mem.rd_u32(msg_va + 0x2C)? == 0u32
+        assert u.queue_len(tid1) == 4
+
+        // PM_REMOVE | PM_NOYIELD pops WM_APP+2.
+        assert peek_message_w_for_tid(mut u, tid1, msg_va, w1, WM_APP + 2u32, WM_APP + 2u32, PM_REMOVE | PM_NOYIELD) == WIN32_TRUE
+        assert u.queue_len(tid1) == 3
+
+        // Default GuestWndProc.Zero returns 0, and null msg_va returns 0 with 87.
+        provide { GuestWndProc.Zero } {
+            assert dispatch_message_w(u, msg_va) == 0
+            assert dispatch_message_w(u, 0) == 0
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+        }
+        assert peek_message_w_for_tid(mut u, tid1, msg_va, HWND_THREAD_MESSAGES, 0, 0, PM_REMOVE) == WIN32_TRUE
+        let m_thr = read_msg_guest(msg_va)
+        assert m_thr.hwnd == 0 && m_thr.message == WM_QUIT && m_thr.wparam == 42
+        provide { TestAddWndProc } {
+            assert dispatch_message_w(u, msg_va) == 0
+        }
+        assert peek_message_w_for_tid(mut u, tid2, msg_va, 0, 0, 0, PM_REMOVE) == WIN32_TRUE
+        provide { TestAddWndProc } {
+            assert dispatch_message_w(u, msg_va) == 0
+        }
+        assert u.queue_len(tid2) == 0
+
+        // Re-post a thread message on tid1, then destroy w1: w1's 2 messages purged, thread message kept.
+        assert post_message_w_for_tid(mut u, tid1, 0, WM_USER + 1u32, 5, 6) == WIN32_TRUE
+        assert u.queue_len(tid1) == 3
+        assert destroy_window(mut u, w1) == WIN32_TRUE
+        assert u.queue_len(tid1) == 1
+        assert peek_message_w_for_tid(mut u, tid1, msg_va, 0, 0, 0, PM_REMOVE) == WIN32_TRUE
+        assert read_msg_guest(msg_va).message == WM_USER + 1u32
+        assert u.queue_len(tid1) == 0
+
+        // DispatchMessageW on stale w1 returns 0 without calling wndproc.
+        write_msg_guest(msg_va, Msg { hwnd: w1, message: WM_APP + 1u32, wparam: 7, lparam: 13 })
+        provide { TestAddWndProc } {
+            assert dispatch_message_w(u, msg_va) == 0
+        }
+
+        // Generational check: creating a new window yields a distinct HWND from stale w1.
+        let w1_new = create_window_ex_w_for_tid(mut u, tid1, CreateWindowExArgs { class_name: a.to_u64() })
+        assert w1_new != 0 && w1_new != w1
+        assert destroy_window(mut u, w1_new) == WIN32_TRUE
+        assert destroy_window(mut u, w2) == WIN32_TRUE
+
+        // DefWindowProcW contract.
+        assert def_window_proc_w(w1_new, WM_NCCREATE, 0, 0) == 1
+        assert def_window_proc_w(w1_new, WM_CREATE, 0, 0) == 0
+        assert def_window_proc_w(w1_new, WM_DESTROY, 0, 0) == 0
+        assert def_window_proc_w(w1_new, WM_NCDESTROY, 0, 0) == 0
+        assert def_window_proc_w(w1_new, WM_APP, 1, 2) == 0
+
+        port_guest_mem.vm_free(page, TEST_PAGE_SIZE)?
+        set_last_error(saved_err)
+    }
+}
+
+test "user32 spi and metrics plus gdi32 caps and stale handles" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved_err = get_last_error()
+        set_last_error(0)
+        let page = port_guest_mem.vm_alloc(0, TEST_PAGE_SIZE, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(page, TEST_PAGE_SIZE)?
+
+        let d = DisplayMetrics.new(1280, 720, 120, 75, 24, 1)
+        assert get_system_metrics(d, SM_CXSCREEN) == 1280
+        assert get_system_metrics(d, SM_CYSCREEN) == 720
+        assert get_system_metrics(d, SM_CXBORDER) == 1
+        assert get_system_metrics(d, SM_CYBORDER) == 1
+        assert get_system_metrics(d, SM_CXEDGE) == 2
+        assert get_system_metrics(d, SM_CYEDGE) == 2
+        assert get_system_metrics(d, SM_CXVSCROLL) == 17
+        assert get_system_metrics(d, SM_CYVSCROLL) == 17
+        assert get_system_metrics(d, SM_CXFOCUSBORDER) == 1
+        assert get_system_metrics(d, SM_CYFOCUSBORDER) == 1
+        assert get_system_metrics(d, 9999) == 0
+
+        let out_u32 = page + 0x01
+        let out_rect = page + 0x11
+        assert system_parameters_info_w(d, SPI_GETFOCUSBORDERHEIGHT, 0, out_u32, 0) == WIN32_TRUE
+        assert guest_read_u32(out_u32) == .Some(1u32)
+        assert system_parameters_info_a(d, SPI_GETFOCUSBORDERWIDTH, 0, out_u32, 0) == WIN32_TRUE
+        assert guest_read_u32(out_u32) == .Some(1u32)
+        assert system_parameters_info_w(d, SPI_GETMOUSEHOVERWIDTH, 0, out_u32, 0) == WIN32_TRUE
+        assert guest_read_u32(out_u32) == .Some(4u32)
+        assert system_parameters_info_w(d, SPI_GETWORKAREA, 0, out_rect, 0) == WIN32_TRUE
+        let r = read_rect_guest(out_rect)
+        assert r == Rect { left: 0, top: 0, right: 1280, bottom: 720 }
+
+        // Reject null pvParam and unsupported uiAction honestly.
+        assert system_parameters_info_w(d, SPI_GETWORKAREA, 0, 0, 0) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert system_parameters_info_a(d, SPI_GETMOUSEHOVERWIDTH, 0, 0, 0) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert system_parameters_info_w(d, 0x9999u32, 0, out_u32, 0) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert system_parameters_info_a(d, 0x9999u32, 0, out_u32, 0) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        // gdi32 caps, nested CreateCompatibleDC, and stale generational handles.
+        let g = Gdi32State.new()
+        let dc1 = create_compatible_dc(mut g, 0)
+        let dc2 = create_compatible_dc(mut g, dc1)
+        assert dc1 != 0 && dc2 != 0 && dc1 != dc2
+        assert g.live_count() == 2
+        assert get_device_caps(g, d, dc2, TECHNOLOGY) == DT_RASDISPLAY
+        assert get_device_caps(g, d, dc2, HORZSIZE) == d.horz_size_mm().cast_signed()
+        assert get_device_caps(g, d, dc2, VERTSIZE) == d.vert_size_mm().cast_signed()
+        assert get_device_caps(g, d, dc2, HORZRES) == 1280
+        assert get_device_caps(g, d, dc2, VERTRES) == 720
+        assert get_device_caps(g, d, dc2, BITSPIXEL) == 24
+        assert get_device_caps(g, d, dc2, PLANES) == 1
+        assert get_device_caps(g, d, dc2, RASTERCAPS) == RC_BITBLT
+        assert get_device_caps(g, d, dc2, LOGPIXELSX) == 120
+        assert get_device_caps(g, d, dc2, LOGPIXELSY) == 120
+        assert get_device_caps(g, d, dc2, VREFRESH) == 75
+        assert get_device_caps(g, d, dc2, 12345) == 0
+
+        assert delete_dc(mut g, dc1) == WIN32_TRUE
+        assert delete_dc(mut g, dc1) == WIN32_FALSE
+        assert delete_dc(mut g, 0) == WIN32_FALSE
+        assert delete_dc(mut g, win32_abi_core.CURRENT_PROCESS_HANDLE) == WIN32_FALSE
+        assert get_device_caps(g, d, dc1, HORZRES) == 0
+        assert get_device_caps(g, d, 0, HORZRES) == 0
+        assert create_compatible_dc(mut g, dc1) == 0
+        assert create_compatible_dc(mut g, 0x100) == 0
+
+        // Re-allocated slot has bumped generation, distinct from stale dc1.
+        let dc3 = create_compatible_dc(mut g, 0)
+        assert dc3 != 0 && dc3 != dc1 && dc3 != dc2
+        assert delete_dc(mut g, dc2) == WIN32_TRUE
+        assert delete_dc(mut g, dc3) == WIN32_TRUE
+        assert g.live_count() == 0
+
+        port_guest_mem.vm_free(page, TEST_PAGE_SIZE)?
+        set_last_error(saved_err)
+    }
+}
+
+test "advapi32 token edge cases deny only primary rejection and stale handles" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved_err = get_last_error()
+        set_last_error(0)
+        let page = port_guest_mem.vm_alloc(0, TEST_PAGE_SIZE, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(page, TEST_PAGE_SIZE)?
+
+        let adv = Advapi32State.new()
+        let out_h = page + 0x01
+        let out_dup = page + 0x11
+        let out_len = page + 0x21
+        let out_u32 = page + 0x31
+        let out_buf = page + 0x101
+        let sid_va = page + 0x301
+
+        // Unknown process handles rejected with ERROR_INVALID_HANDLE (6).
+        for bad_proc in [0u64, 0x100, win32_abi_core.CURRENT_THREAD_HANDLE, HWND_MESSAGE] {
+            assert open_process_token(mut adv, bad_proc, TOKEN_QUERY, out_h) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_HANDLE
+        }
+        assert open_process_token(mut adv, win32_abi_core.CURRENT_PROCESS_HANDLE, TOKEN_QUERY, 0) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        assert open_process_token(mut adv, win32_abi_core.CURRENT_PROCESS_HANDLE, TOKEN_ALL_ACCESS, out_h) == WIN32_TRUE
+        let primary = match guest_read_u64(out_h) { .Some(v) => v, .None => 0 }
+        assert is_token_handle(primary)
+
+        // Disjointness from untagged kernel handles, pseudo-handles, HWND, HDC, null, unaligned.
+        assert !is_token_handle(0)
+        assert !is_token_handle(0x100)
+        assert !is_token_handle(win32_abi_core.CURRENT_PROCESS_HANDLE)
+        assert !is_token_handle(win32_abi_core.CURRENT_THREAD_HANDLE)
+        assert !is_token_handle(HWND_MESSAGE)
+        assert !is_token_handle(HWND_HANDLE_TAG | 0x100)
+        assert !is_token_handle(HDC_HANDLE_TAG | 0x100)
+        assert !is_token_handle(TOKEN_HANDLE_TAG | 0x101)
+        assert !is_token_handle(TOKEN_HANDLE_TAG)
+
+        // TokenImpersonationLevel rejects Primary token with 87.
+        assert get_token_information(adv, primary, TOKEN_INFO_IMPERSONATION_LEVEL, out_u32, 4, out_len) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        // Unsupported info class rejected with 87; null ret_len rejected with 87.
+        assert get_token_information(adv, primary, 99u32, out_buf, 64, out_len) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert get_token_information(adv, primary, TOKEN_INFO_TYPE, out_u32, 4, 0) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        // TokenType short buffer returns 122 and writes 4.
+        assert get_token_information(adv, primary, TOKEN_INFO_TYPE, out_u32, 3, out_len) == WIN32_FALSE
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        assert guest_read_u32(out_len) == .Some(4u32)
+
+        // TokenUser exact layout & unaligned +1 decode.
+        // default_user = S-1-5-21-100-200-300-1000 -> 8 + 20 = 28 bytes -> align8 = 32 -> total = 48.
+        assert get_token_information(adv, primary, TOKEN_INFO_USER, out_buf, 47, out_len) == WIN32_FALSE
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        assert guest_read_u32(out_len) == .Some(48u32)
+        assert get_token_information(adv, primary, TOKEN_INFO_USER, out_buf, 48, out_len) == WIN32_TRUE
+        let user_sid_ptr = match guest_read_u64(out_buf) { .Some(v) => v, .None => 0 }
+        assert user_sid_ptr == out_buf + 16
+        assert guest_read_u32(out_buf + 8) == .Some(0u32)
+        assert Sid.read_from_guest(user_sid_ptr) == .Some(Sid.default_user())
+
+        // TokenGroups short buffer (needed - 1) returns 122; exact formula:
+        // 8 + 3*16 + align8(12) + align8(16) + align8(12) = 8 + 48 + 16 + 16 + 16 = 104.
+        assert get_token_information(adv, primary, TOKEN_INFO_GROUPS, out_buf, 103, out_len) == WIN32_FALSE
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        assert guest_read_u32(out_len) == .Some(104u32)
+        assert get_token_information(adv, primary, TOKEN_INFO_GROUPS, out_buf, 104, out_len) == WIN32_TRUE
+        assert guest_read_u32(out_buf) == .Some(3u32)
+
+        // CheckTokenMembership rejects Primary token with ERROR_NO_IMPERSONATION_TOKEN (1309).
+        write_sid_guest(sid_va, Sid.everyone())
+        assert check_token_membership(adv, primary, sid_va, out_u32) == WIN32_FALSE
+        assert get_last_error() == ERROR_NO_IMPERSONATION_TOKEN
+
+        // NULL token checks default process groups per Microsoft Learn.
+        assert check_token_membership(adv, 0, sid_va, out_u32) == WIN32_TRUE
+        assert guest_read_u32(out_u32) == .Some(1u32)
+
+        // DuplicateToken validates impersonation_level <= 3.
+        assert duplicate_token(mut adv, primary, 4u32, out_dup) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert duplicate_token(mut adv, primary, SECURITY_DELEGATION, 0) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        for lvl in 0u32..4u32 {
+            assert duplicate_token(mut adv, primary, lvl, out_dup) == WIN32_TRUE
+            let dh = match guest_read_u64(out_dup) { .Some(v) => v, .None => 0 }
+            assert get_token_information(adv, dh, TOKEN_INFO_IMPERSONATION_LEVEL, out_u32, 4, out_len) == WIN32_TRUE
+            assert guest_read_u32(out_u32) == .Some(lvl)
+            assert close_token(mut adv, dh)
+        }
+
+        // Deny-only, enabled+deny-only, duplicate enabled+deny-only, disabled, absent, and malformed SIDs.
+        let admins_sid = match Sid.new(SECURITY_NT_AUTHORITY, [32u32, 544u32]) {
+            .Some(s) => s
+            .None => Sid.everyone()
+        }
+        let disabled_sid = match Sid.new(SECURITY_NT_AUTHORITY, [32u32, 546u32]) {
+            .Some(s) => s
+            .None => Sid.everyone()
+        }
+        let mixed_sid = match Sid.new(SECURITY_NT_AUTHORITY, [32u32, 547u32]) {
+            .Some(s) => s
+            .None => Sid.everyone()
+        }
+        let absent_sid = match Sid.new(SECURITY_NT_AUTHORITY, [32u32, 999u32]) {
+            .Some(s) => s
+            .None => Sid.everyone()
+        }
+        let custom_groups: Vec<TokenGroup> = Vec.new()
+        custom_groups.push(TokenGroup.new(Sid.everyone(), SE_GROUP_ENABLED))
+        custom_groups.push(TokenGroup.new(admins_sid, SE_GROUP_ENABLED | SE_GROUP_USE_FOR_DENY_ONLY))
+        custom_groups.push(TokenGroup.new(disabled_sid, SE_GROUP_MANDATORY))
+        custom_groups.push(TokenGroup.new(mixed_sid, SE_GROUP_ENABLED))
+        custom_groups.push(TokenGroup.new(mixed_sid, SE_GROUP_USE_FOR_DENY_ONLY))
+        let custom_tok = adv.insert_token(AccessToken {
+            kind: .Impersonation
+            impersonation_level: .Impersonation
+            desired_access: TOKEN_QUERY
+            user: Sid.default_user()
+            groups: move custom_groups
+        })
+        assert custom_tok != 0
+
+        write_sid_guest(sid_va, Sid.everyone())
+        assert check_token_membership(adv, custom_tok, sid_va, out_u32) == WIN32_TRUE
+        assert guest_read_u32(out_u32) == .Some(1u32)
+
+        for non_member in [admins_sid, disabled_sid, mixed_sid, absent_sid] {
+            write_sid_guest(sid_va, non_member)
+            assert check_token_membership(adv, custom_tok, sid_va, out_u32) == WIN32_TRUE
+            assert guest_read_u32(out_u32) == .Some(0u32)
+        }
+
+        // Malformed SID: revision != 1, and sub_authority_count > 15 -> ERROR_INVALID_SID (1337).
+        port_guest_mem.zero(sid_va, 16)?
+        port_guest_mem.wr_u8(sid_va, 2u8)?
+        port_guest_mem.wr_u8(sid_va + 1, 1u8)?
+        assert check_token_membership(adv, custom_tok, sid_va, out_u32) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_SID
+
+        port_guest_mem.wr_u8(sid_va, 1u8)?
+        port_guest_mem.wr_u8(sid_va + 1, 16u8)?
+        assert check_token_membership(adv, custom_tok, sid_va, out_u32) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_SID
+
+        assert check_token_membership(adv, custom_tok, 0, out_u32) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert check_token_membership(adv, custom_tok, sid_va, 0) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        // Empty group list TokenGroups size is exactly 8 bytes.
+        let empty_tok = adv.insert_token(AccessToken {
+            kind: .Primary
+            impersonation_level: .Anonymous
+            desired_access: TOKEN_QUERY
+            user: Sid.default_user()
+            groups: Vec.new()
+        })
+        assert get_token_information(adv, empty_tok, TOKEN_INFO_GROUPS, out_buf, 8, out_len) == WIN32_TRUE
+        assert guest_read_u32(out_len) == .Some(8u32)
+        assert guest_read_u32(out_buf) == .Some(0u32)
+
+        // Close and verify stale-handle rejection (including after slot reuse).
+        assert close_token(mut adv, primary)
+        assert !close_token(mut adv, primary)
+        assert !close_token(mut adv, 0x100)
+        assert !close_token(mut adv, win32_abi_core.CURRENT_PROCESS_HANDLE)
+        assert duplicate_token(mut adv, primary, 99u32, out_dup) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        assert get_token_information(adv, primary, TOKEN_INFO_TYPE, out_u32, 4, out_len) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        write_sid_guest(sid_va, Sid.everyone())
+        assert check_token_membership(adv, primary, sid_va, out_u32) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+
+        assert open_process_token(mut adv, win32_abi_core.CURRENT_PROCESS_HANDLE, TOKEN_QUERY, out_h) == WIN32_TRUE
+        let primary2 = match guest_read_u64(out_h) { .Some(v) => v, .None => 0 }
+        assert primary2 != primary && is_token_handle(primary2)
+
+        assert close_token(mut adv, primary2)
+        assert close_token(mut adv, custom_tok)
+        assert close_token(mut adv, empty_tok)
+        assert adv.live_count() == 0
+
+        port_guest_mem.vm_free(page, TEST_PAGE_SIZE)?
+        set_last_error(saved_err)
+    }
+}
+
+test "unaligned plus one buffers and win64 dispatch with registry" {
+    let reg = win32_abi_core.DllRegistry.new()
+    assert register_exports(mut reg) == EXPORT_COUNT
+    assert reg.builtin_count() == EXPORT_COUNT
+    assert reg.dll_count() == 3
+
+    for i in 0..EXPORT_COUNT {
+        let id = low_u32(i)
+        let .Some(entry) = export_entry(id) else {
+            assert false
+            break
+        }
+        let target = reg.resolve_name(entry.dll, entry.symbol)?
+        let expected_va = EXPORT_BASE_DEFAULT + i
+        assert target == .FnPtr(expected_va)
+        assert export_id_from_va(EXPORT_BASE_DEFAULT, 1, expected_va) == .Some(id)
+    }
+    assert reg.resolve_name("USER32", "RegisterClassW")? == .FnPtr(EXPORT_BASE_DEFAULT)
+    assert reg.resolve_name("GDI32", "GetDeviceCaps")? == .FnPtr(EXPORT_BASE_DEFAULT + 13)
+    assert reg.resolve_name("ADVAPI32", "CheckTokenMembership")? == .FnPtr(EXPORT_BASE_DEFAULT + 17)
+    assert export_id_from_va(EXPORT_BASE_DEFAULT, 8, EXPORT_BASE_DEFAULT + 3) == .None
+    assert export_id_from_va(EXPORT_BASE_DEFAULT, 1, EXPORT_BASE_DEFAULT + EXPORT_COUNT) == .None
+    assert export_id_from_va(0, 1, 0) == .None
+
+    let reg2 = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg2, 0, 8)) == .Err(.InvalidAlignment)
+    assert (try register_exports_at(mut reg2, 0x1000, 0)) == .Err(.InvalidAlignment)
+    assert (try register_exports_at(mut reg2, std.u64.MAX - 4, 8)) == .Err(.Overflow)
+
+    provide { port_guest_mem.GuestMemSys } {
+        let saved_err = get_last_error()
+        set_last_error(0)
+        let page = port_guest_mem.vm_alloc(0, TEST_PAGE_SIZE, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(page, TEST_PAGE_SIZE)?
+
+        provide { TestAddWndProc } {
+            let st = UserGdiAdvapiState.new()
+            // Deliberately odd +1 unaligned buffers and rsp!
+            let rsp = page + 0x001
+            let name_va = page + 0x101
+            let title_va = page + 0x141
+            let wc_va = page + 0x201
+            let msg_va = page + 0x301
+            let tok_va = page + 0x401
+            let len_va = page + 0x411
+            let kind_va = page + 0x421
+
+            let _ = win32_rt_base.write_wstr_u16(name_va, 32, "OddCls")?
+            let _ = win32_rt_base.write_wstr_u16(title_va, 32, "OddTitle")?
+            write_wndclass_guest(wc_va, WndClassW {
+                lpfn_wnd_proc: TEST_WNDPROC_VA
+                h_instance: 0x2000
+                lpsz_class_name: name_va
+            })
+
+            let atom_rax = dispatch_user32(
+                mut st.user32,
+                st.display,
+                "RegisterClassW",
+                Win64Args.from_regs(wc_va, 0, 0, 0, rsp),
+            )
+            assert atom_rax is .Some(av) && av >= ATOM_BASE.to_u64()
+
+            // CreateWindowExW with 8 unaligned stack args at rsp + 0x28..0x68.
+            assert write_win64_stack_arg(rsp, 0, 10)
+            assert write_win64_stack_arg(rsp, 1, 20)
+            assert write_win64_stack_arg(rsp, 2, 320)
+            assert write_win64_stack_arg(rsp, 3, 240)
+            assert write_win64_stack_arg(rsp, 4, HWND_MESSAGE)
+            assert write_win64_stack_arg(rsp, 5, 0)
+            assert write_win64_stack_arg(rsp, 6, 0x2000)
+            assert write_win64_stack_arg(rsp, 7, 0xDEAD)
+
+            let ctx = win32_abi_core.Context.zeroed()
+            ctx.gpr[win32_abi_core.RCX] = 0
+            ctx.gpr[win32_abi_core.RDX] = name_va
+            ctx.gpr[win32_abi_core.R8] = title_va
+            ctx.gpr[win32_abi_core.R9] = 0
+            ctx.gpr[win32_abi_core.RSP] = rsp
+
+            let hwnd = match dispatch_va(
+                mut st,
+                EXPORT_BASE_DEFAULT,
+                1,
+                EXPORT_BASE_DEFAULT + EXPORT_CREATE_WINDOW_EX_W.to_u64(),
+                Win64Args.from_context(ctx),
+            ) {
+                .Some(h) => h
+                .None => 0
+            }
+            assert hwnd != 0
+            assert st.user32.get_window(hwnd) is .Some(w) && w.is_message_only && w.width == 320 && w.title == "OddTitle"
+
+            assert dispatch_export(
+                mut st,
+                "USER32",
+                "PostMessageW",
+                Win64Args.from_regs(hwnd, (WM_APP + 1u32).to_u64(), 7, 13, rsp),
+            ) == .Some(1)
+
+            assert write_win64_stack_arg(rsp, 0, PM_REMOVE.to_u64())
+            assert dispatch_user32(
+                mut st.user32,
+                st.display,
+                "PeekMessageW",
+                Win64Args.from_regs(msg_va, hwnd, (WM_APP + 1u32).to_u64(), (WM_APP + 1u32).to_u64(), rsp),
+            ) == .Some(1)
+
+            assert dispatch_user32(
+                mut st.user32,
+                st.display,
+                "DispatchMessageW",
+                Win64Args.from_regs(msg_va, 0, 0, 0, rsp),
+            ) == .Some(20)
+
+            assert dispatch_user32(
+                mut st.user32,
+                st.display,
+                "DestroyWindow",
+                Win64Args.from_regs(hwnd, 0, 0, 0, rsp),
+            ) == .Some(1)
+            assert dispatch_user32(
+                mut st.user32,
+                st.display,
+                "UnregisterClassW",
+                Win64Args.from_regs(name_va, 0x2000, 0, 0, rsp),
+            ) == .Some(1)
+
+            // Null rsp on 5+ arg calls returns .Some(0) with ERROR_INVALID_PARAMETER.
+            assert dispatch_user32(mut st.user32, st.display, "CreateWindowExW", Win64Args.from_regs(0, name_va, 0, 0, 0)) == .Some(0)
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert dispatch_user32(mut st.user32, st.display, "PeekMessageW", Win64Args.from_regs(msg_va, 0, 0, 0, 0)) == .Some(0)
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+
+            // gdi32 dispatch.
+            let dc = match dispatch_gdi32(mut st.gdi32, st.display, "CreateCompatibleDC", Win64Args.default()) {
+                .Some(h) => h
+                .None => 0
+            }
+            assert dc != 0
+            assert dispatch_gdi32(mut st.gdi32, st.display, "GetDeviceCaps", Win64Args.from_regs(dc, HORZRES.cast_unsigned().to_u64(), 0, 0, 0)) == .Some(1920)
+            assert dispatch_gdi32(mut st.gdi32, st.display, "DeleteDC", Win64Args.from_regs(dc, 0, 0, 0, 0)) == .Some(1)
+
+            // advapi32 dispatch with 5th stack arg on odd rsp.
+            assert dispatch_advapi32(
+                mut st.advapi32,
+                "OpenProcessToken",
+                Win64Args.from_regs(win32_abi_core.CURRENT_PROCESS_HANDLE, TOKEN_QUERY.to_u64(), tok_va, 0, rsp),
+            ) == .Some(1)
+            let tok = match guest_read_u64(tok_va) { .Some(v) => v, .None => 0 }
+            assert tok != 0
+
+            assert dispatch_advapi32(
+                mut st.advapi32,
+                "GetTokenInformation",
+                Win64Args.from_regs(tok, TOKEN_INFO_TYPE.to_u64(), kind_va, 4, 0),
+            ) == .Some(0)
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+
+            assert write_win64_stack_arg(rsp, 0, len_va)
+            assert dispatch_advapi32(
+                mut st.advapi32,
+                "GetTokenInformation",
+                Win64Args.from_regs(tok, TOKEN_INFO_TYPE.to_u64(), kind_va, 4, rsp),
+            ) == .Some(1)
+            assert guest_read_u32(kind_va) == .Some(TOKEN_PRIMARY)
+            assert close_token(mut st.advapi32, tok)
+
+            // Unknown symbols / DLLs return .None.
+            assert dispatch_user32(mut st.user32, st.display, "NoSuchExport", Win64Args.default()).is_none()
+            assert dispatch_gdi32(mut st.gdi32, st.display, "NoSuchExport", Win64Args.default()).is_none()
+            assert dispatch_advapi32(mut st.advapi32, "NoSuchExport", Win64Args.default()).is_none()
+            assert dispatch_export(mut st, "kernel32.dll", "CloseHandle", Win64Args.default()).is_none()
+            assert dispatch_by_id(mut st, 999u32, Win64Args.default()).is_none()
+        }
+
+        port_guest_mem.vm_free(page, TEST_PAGE_SIZE)?
+        set_last_error(saved_err)
+    }
+}

@@ -1,0 +1,1031 @@
+/// Clean-room MIT/Apache-2.0 headless Win32 `user32.dll` core (11 exports):
+/// `RegisterClassW`, `UnregisterClassW`, `CreateWindowExW`, `DestroyWindow`,
+/// `PostMessageW`, `PeekMessageW`, `DispatchMessageW`, `DefWindowProcW`,
+/// `SystemParametersInfoA`, `SystemParametersInfoW`, and `GetSystemMetrics`.
+///
+/// Guest window procedure dispatch is decoupled from `x86_exec` behind the
+/// `GuestWndProc` service (defaulting to `GuestWndProc.Zero`, returning `0`).
+/// All guest struct and string reads/writes are unaligned-safe through
+/// `port_guest_mem`, `port_bytes`, and `win32_rt_base.read_wstr_u16*`.
+///
+/// Zero AppKit, CoreGraphics, or `objc2-metal` dependencies.
+namespace win32_user_gdi_advapi
+
+// ---------------------------------------------------------------------------
+// Special window handles, message, peek, metric, and SPI constants (`winuser.h`)
+// ---------------------------------------------------------------------------
+
+/// Parent handle identifying a message-only window (`(HWND)-3`).
+pub const HWND_MESSAGE: u64 = 0xFFFF_FFFF_FFFF_FFFD
+/// Sentinel passed to `PeekMessageW` to retrieve only thread messages (`(HWND)-1`).
+pub const HWND_THREAD_MESSAGES: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// `PeekMessageW`: leave the retrieved message in the queue.
+pub const PM_NOREMOVE: u32 = 0
+/// `PeekMessageW`: remove the retrieved message from the queue.
+pub const PM_REMOVE: u32 = 1
+/// `PeekMessageW`: do not yield execution to other waiting threads.
+pub const PM_NOYIELD: u32 = 2
+
+/// Standard Win32 window message identifiers.
+pub const WM_NULL: u32 = 0x0000
+pub const WM_CREATE: u32 = 0x0001
+pub const WM_DESTROY: u32 = 0x0002
+pub const WM_QUIT: u32 = 0x0012
+pub const WM_NCCREATE: u32 = 0x0081
+pub const WM_NCDESTROY: u32 = 0x0082
+pub const WM_USER: u32 = 0x0400
+pub const WM_APP: u32 = 0x8000
+
+/// `GetSystemMetrics` indices.
+pub const SM_CXSCREEN: i32 = 0
+pub const SM_CYSCREEN: i32 = 1
+pub const SM_CXVSCROLL: i32 = 2
+pub const SM_CXBORDER: i32 = 5
+pub const SM_CYBORDER: i32 = 6
+pub const SM_CYVSCROLL: i32 = 20
+pub const SM_CXEDGE: i32 = 45
+pub const SM_CYEDGE: i32 = 46
+pub const SM_CXFOCUSBORDER: i32 = 83
+pub const SM_CYFOCUSBORDER: i32 = 84
+
+/// `SystemParametersInfoA` / `SystemParametersInfoW` action codes.
+pub const SPI_GETWORKAREA: u32 = 0x0030
+pub const SPI_GETMOUSEHOVERWIDTH: u32 = 0x0062
+pub const SPI_GETFOCUSBORDERWIDTH: u32 = 0x200E
+pub const SPI_GETFOCUSBORDERHEIGHT: u32 = 0x200F
+
+/// Default Windows 96-DPI UI metric values (matching Microsoft Learn defaults).
+pub const DEFAULT_BORDER_PX: i32 = 1
+pub const DEFAULT_EDGE_PX: i32 = 2
+pub const DEFAULT_SCROLL_PX: i32 = 17
+pub const DEFAULT_FOCUS_BORDER_PX: i32 = 1
+pub const DEFAULT_MOUSE_HOVER_WIDTH_PX: u32 = 4
+
+/// First string/class atom allocated by `RegisterClassW` (`MAXINTATOM`).
+pub const ATOM_BASE: u16 = 0xC000
+/// Number of distinct `u16` string/class atoms in `0xC000..=0xFFFF`.
+pub const ATOM_CAPACITY: u32 = 0x4000
+/// Maximum Win32 `WNDCLASSW.lpszClassName` length in UTF-16 code units (excluding NUL).
+pub const MAX_CLASS_NAME_LEN: u64 = 256
+/// Maximum window title UTF-16 code units read by `CreateWindowExW` (excluding NUL).
+pub const MAX_WINDOW_TITLE_LEN: u64 = 4096
+/// Default Win32 per-thread posted message queue cap (`USERPostMessageLimit`).
+pub const MAX_POSTED_MESSAGES: u64 = 10_000
+
+// ---------------------------------------------------------------------------
+// Win64 ABI struct sizes and offsets
+// ---------------------------------------------------------------------------
+
+/// Byte size of Win64 `WNDCLASSW` (`0x48`).
+pub const WNDCLASSW_SIZE: u64 = 72
+pub const WNDCLASSW_OFF_STYLE: u64 = 0x00
+pub const WNDCLASSW_OFF_WNDPROC: u64 = 0x08
+pub const WNDCLASSW_OFF_CLS_EXTRA: u64 = 0x10
+pub const WNDCLASSW_OFF_WND_EXTRA: u64 = 0x14
+pub const WNDCLASSW_OFF_INSTANCE: u64 = 0x18
+pub const WNDCLASSW_OFF_ICON: u64 = 0x20
+pub const WNDCLASSW_OFF_CURSOR: u64 = 0x28
+pub const WNDCLASSW_OFF_BACKGROUND: u64 = 0x30
+pub const WNDCLASSW_OFF_MENU_NAME: u64 = 0x38
+pub const WNDCLASSW_OFF_CLASS_NAME: u64 = 0x40
+
+/// Byte size of Win64 `MSG` (`0x30`, including `lPrivate`/padding tail).
+pub const MSG_SIZE: u64 = 48
+pub const MSG_OFF_HWND: u64 = 0x00
+pub const MSG_OFF_MESSAGE: u64 = 0x08
+pub const MSG_OFF_WPARAM: u64 = 0x10
+pub const MSG_OFF_LPARAM: u64 = 0x18
+pub const MSG_OFF_TIME: u64 = 0x20
+pub const MSG_OFF_PT_X: u64 = 0x24
+pub const MSG_OFF_PT_Y: u64 = 0x28
+
+/// Byte size of Win64 `RECT` (`4 * LONG`).
+pub const RECT_SIZE: u64 = 16
+
+// ---------------------------------------------------------------------------
+// Guest window-procedure dispatch service
+// ---------------------------------------------------------------------------
+
+/// Callback hook used by `dispatch_message_w` to invoke a guest x86-64
+/// `WNDPROC` without taking a direct dependency on `x86_exec`.
+///
+/// `port-runner` binds a concrete layer executing `wndproc_va` under Win64
+/// ABI `(rcx=hwnd, rdx=msg, r8=wparam, r9=lparam)`.
+pub service GuestWndProc default GuestWndProc.Zero {
+    fn call(wndproc_va: u64, hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> u64
+}
+
+/// Default pure/stub `GuestWndProc` layer returning `0` for standalone tests.
+pub layer GuestWndProc.Zero: GuestWndProc {
+    fn call(_wndproc_va: u64, _hwnd: u64, _msg: u32, _wparam: u64, _lparam: u64) -> u64 {
+        0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Win64 ABI data records (`WNDCLASSW`, `MSG`, `RECT`)
+// ---------------------------------------------------------------------------
+
+/// Decoded Win64 `WNDCLASSW` (72 bytes).
+@derive(Default, Eq, Show)
+pub struct WndClassW {
+    pub style: u32 = 0
+    pub lpfn_wnd_proc: u64 = 0
+    pub cb_cls_extra: i32 = 0
+    pub cb_wnd_extra: i32 = 0
+    pub h_instance: u64 = 0
+    pub h_icon: u64 = 0
+    pub h_cursor: u64 = 0
+    pub hbr_background: u64 = 0
+    pub lpsz_menu_name: u64 = 0
+    pub lpsz_class_name: u64 = 0
+}
+
+/// Decode a Win64 `WNDCLASSW` from `data[offset..offset + 72]`.
+pub fn WndClassW.read_le(data: [u8], offset: u64) -> WndClassW fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, WNDCLASSW_SIZE, data.len())?
+    WndClassW {
+        style: port_bytes.read_u32_le(data, offset + WNDCLASSW_OFF_STYLE)?
+        lpfn_wnd_proc: port_bytes.read_u64_le(data, offset + WNDCLASSW_OFF_WNDPROC)?
+        cb_cls_extra: port_bytes.read_i32_le(data, offset + WNDCLASSW_OFF_CLS_EXTRA)?
+        cb_wnd_extra: port_bytes.read_i32_le(data, offset + WNDCLASSW_OFF_WND_EXTRA)?
+        h_instance: port_bytes.read_u64_le(data, offset + WNDCLASSW_OFF_INSTANCE)?
+        h_icon: port_bytes.read_u64_le(data, offset + WNDCLASSW_OFF_ICON)?
+        h_cursor: port_bytes.read_u64_le(data, offset + WNDCLASSW_OFF_CURSOR)?
+        hbr_background: port_bytes.read_u64_le(data, offset + WNDCLASSW_OFF_BACKGROUND)?
+        lpsz_menu_name: port_bytes.read_u64_le(data, offset + WNDCLASSW_OFF_MENU_NAME)?
+        lpsz_class_name: port_bytes.read_u64_le(data, offset + WNDCLASSW_OFF_CLASS_NAME)?
+    }
+}
+
+/// Encode `cls` as a zero-padded 72-byte Win64 `WNDCLASSW` into `dst[offset..offset + 72]`.
+pub fn WndClassW.write_le(cls: WndClassW, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let (start, end) = port_bytes.checked_range(offset, WNDCLASSW_SIZE, dst.len())?
+    for i in start..end {
+        dst[i] = 0u8
+    }
+    port_bytes.write_u32_le(mut dst, offset + WNDCLASSW_OFF_STYLE, cls.style)?
+    port_bytes.write_u64_le(mut dst, offset + WNDCLASSW_OFF_WNDPROC, cls.lpfn_wnd_proc)?
+    port_bytes.write_u32_le(mut dst, offset + WNDCLASSW_OFF_CLS_EXTRA, cls.cb_cls_extra.cast_unsigned())?
+    port_bytes.write_u32_le(mut dst, offset + WNDCLASSW_OFF_WND_EXTRA, cls.cb_wnd_extra.cast_unsigned())?
+    port_bytes.write_u64_le(mut dst, offset + WNDCLASSW_OFF_INSTANCE, cls.h_instance)?
+    port_bytes.write_u64_le(mut dst, offset + WNDCLASSW_OFF_ICON, cls.h_icon)?
+    port_bytes.write_u64_le(mut dst, offset + WNDCLASSW_OFF_CURSOR, cls.h_cursor)?
+    port_bytes.write_u64_le(mut dst, offset + WNDCLASSW_OFF_BACKGROUND, cls.hbr_background)?
+    port_bytes.write_u64_le(mut dst, offset + WNDCLASSW_OFF_MENU_NAME, cls.lpsz_menu_name)?
+    port_bytes.write_u64_le(mut dst, offset + WNDCLASSW_OFF_CLASS_NAME, cls.lpsz_class_name)?
+}
+
+/// Win64 `MSG` payload (48 bytes on the wire).
+@derive(Copy, Default, Eq, Show)
+pub struct Msg {
+    pub hwnd: u64 = 0
+    pub message: u32 = 0
+    pub wparam: u64 = 0
+    pub lparam: u64 = 0
+    pub time: u32 = 0
+    pub pt_x: i32 = 0
+    pub pt_y: i32 = 0
+}
+
+/// Decode a Win64 `MSG` from `data[offset..offset + 48]`.
+pub fn Msg.read_le(data: [u8], offset: u64) -> Msg fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, MSG_SIZE, data.len())?
+    Msg {
+        hwnd: port_bytes.read_u64_le(data, offset + MSG_OFF_HWND)?
+        message: port_bytes.read_u32_le(data, offset + MSG_OFF_MESSAGE)?
+        wparam: port_bytes.read_u64_le(data, offset + MSG_OFF_WPARAM)?
+        lparam: port_bytes.read_u64_le(data, offset + MSG_OFF_LPARAM)?
+        time: port_bytes.read_u32_le(data, offset + MSG_OFF_TIME)?
+        pt_x: port_bytes.read_i32_le(data, offset + MSG_OFF_PT_X)?
+        pt_y: port_bytes.read_i32_le(data, offset + MSG_OFF_PT_Y)?
+    }
+}
+
+/// Encode `m` into `dst[offset..offset + 48]`, zeroing all padding and `lPrivate`.
+pub fn Msg.write_le(m: Msg, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let (start, end) = port_bytes.checked_range(offset, MSG_SIZE, dst.len())?
+    for i in start..end {
+        dst[i] = 0u8
+    }
+    port_bytes.write_u64_le(mut dst, offset + MSG_OFF_HWND, m.hwnd)?
+    port_bytes.write_u32_le(mut dst, offset + MSG_OFF_MESSAGE, m.message)?
+    port_bytes.write_u64_le(mut dst, offset + MSG_OFF_WPARAM, m.wparam)?
+    port_bytes.write_u64_le(mut dst, offset + MSG_OFF_LPARAM, m.lparam)?
+    port_bytes.write_u32_le(mut dst, offset + MSG_OFF_TIME, m.time)?
+    port_bytes.write_u32_le(mut dst, offset + MSG_OFF_PT_X, m.pt_x.cast_unsigned())?
+    port_bytes.write_u32_le(mut dst, offset + MSG_OFF_PT_Y, m.pt_y.cast_unsigned())?
+}
+
+/// Win32 `RECT` (16 bytes, four 32-bit signed `LONG` coordinates).
+@derive(Copy, Default, Eq, Show)
+pub struct Rect {
+    pub left: i32 = 0
+    pub top: i32 = 0
+    pub right: i32 = 0
+    pub bottom: i32 = 0
+}
+
+/// Encode `r` into `dst[offset..offset + 16]`.
+pub fn Rect.write_le(r: Rect, mut dst: [u8], offset: u64) fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, RECT_SIZE, dst.len())?
+    port_bytes.write_u32_le(mut dst, offset, r.left.cast_unsigned())?
+    port_bytes.write_u32_le(mut dst, offset + 4, r.top.cast_unsigned())?
+    port_bytes.write_u32_le(mut dst, offset + 8, r.right.cast_unsigned())?
+    port_bytes.write_u32_le(mut dst, offset + 12, r.bottom.cast_unsigned())?
+}
+
+/// Decode `RECT` from `data[offset..offset + 16]`.
+pub fn Rect.read_le(data: [u8], offset: u64) -> Rect fails { port_bytes.BytesError } {
+    let _ = port_bytes.checked_range(offset, RECT_SIZE, data.len())?
+    Rect {
+        left: port_bytes.read_i32_le(data, offset)?
+        top: port_bytes.read_i32_le(data, offset + 4)?
+        right: port_bytes.read_i32_le(data, offset + 8)?
+        bottom: port_bytes.read_i32_le(data, offset + 12)?
+    }
+}
+
+/// Arguments unpacked for `CreateWindowExW`.
+@derive(Default, Eq, Show)
+pub struct CreateWindowExArgs {
+    pub ex_style: u32 = 0
+    pub class_name: u64 = 0
+    pub window_name: u64 = 0
+    pub style: u32 = 0
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub width: i32 = 0
+    pub height: i32 = 0
+    pub parent: u64 = 0
+    pub menu: u64 = 0
+    pub instance: u64 = 0
+    pub param: u64 = 0
+}
+
+// ---------------------------------------------------------------------------
+// Owned `user32` class, window, and per-thread message queue state
+// ---------------------------------------------------------------------------
+
+/// Metadata for one registered Win32 window class.
+@derive(Eq, Show)
+pub struct WindowClassRecord {
+    pub atom: u16
+    pub name: str
+    pub lower_name: str
+    pub style: u32
+    pub wndproc_va: u64
+    pub cb_cls_extra: u32
+    pub cb_wnd_extra: u32
+    pub h_instance: u64
+    pub h_icon: u64
+    pub h_cursor: u64
+    pub hbr_background: u64
+    pub window_count: u64
+}
+
+/// Metadata for one live headless Win32 window.
+@derive(Eq, Show)
+pub struct WindowRecord {
+    pub class_atom: u16
+    pub wndproc_va: u64
+    pub owner_tid: u64
+    pub parent: u64
+    pub is_message_only: bool
+    pub ex_style: u32
+    pub style: u32
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+    pub menu: u64
+    pub instance: u64
+    pub title: str
+    pub children: Vec<u64>
+}
+
+/// Owned `user32` state: registered window classes, generational `HWND` table,
+/// and per-thread FIFO posted-message queues keyed by thread ID.
+pub struct User32State {
+    priv next_atom_offset: u32
+    priv classes_by_atom: Map<u16, WindowClassRecord>
+    priv atoms_by_lower_name: Map<str, u16>
+    priv windows: win32_rt_base.HandleTable<WindowRecord>
+    priv queues: Map<u64, Vec<Msg>>
+}
+
+/// Create an empty `User32State`.
+pub fn User32State.new() -> User32State {
+    User32State {
+        next_atom_offset: 0u32
+        classes_by_atom: Map.new()
+        atoms_by_lower_name: Map.new()
+        windows: win32_rt_base.HandleTable.new()
+        queues: Map.new()
+    }
+}
+
+/// Return `true` iff `h` carries the syntactic `HWND_HANDLE_TAG` bit pattern.
+pub fn is_hwnd_handle(h: u64) -> bool {
+    has_handle_tag(h, HWND_HANDLE_TAG)
+}
+
+/// Return `true` iff `hwnd` refers to a currently live window in `state`.
+pub fn User32State.is_live_window(state: User32State, hwnd: u64) -> bool {
+    let .Some(raw) = untag_handle(hwnd, HWND_HANDLE_TAG) else { return false }
+    state.windows.is_live(raw)
+}
+
+/// Borrow metadata for a live window, or `.None` if `hwnd` is invalid/stale.
+pub fn User32State.get_window(state: User32State, hwnd: u64) -> Option<view WindowRecord> from { state } {
+    let .Some(raw) = untag_handle(hwnd, HWND_HANDLE_TAG) else { return .None }
+    state.windows.get(raw)
+}
+
+/// Borrow metadata for a registered window class by atom, or `.None`.
+pub fn User32State.get_class(state: User32State, atom: u16) -> Option<view WindowClassRecord> from { state } {
+    state.classes_by_atom.get_view(atom)
+}
+
+/// Return the number of currently registered window classes.
+pub fn User32State.class_count(state: User32State) -> u64 {
+    state.classes_by_atom.len()
+}
+
+/// Return the number of currently live windows.
+pub fn User32State.window_count(state: User32State) -> u64 {
+    state.windows.handle_count()
+}
+
+/// Return the number of queued messages waiting on thread `tid`.
+pub fn User32State.queue_len(state: User32State, tid: u64) -> u64 {
+    match state.queues.get_view(tid) {
+        .Some(q) => q.len()
+        .None => 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum ClassLookup {
+    Found(u16)
+    NotFound
+    Invalid(u32)
+}
+
+priv fn alloc_class_atom(mut state: User32State) -> Option<u16> {
+    let start = state.next_atom_offset % ATOM_CAPACITY
+    for step in 0u32..ATOM_CAPACITY {
+        let off = (start + step) % ATOM_CAPACITY
+        let candidate = ATOM_BASE + (off & 0xFFFFu32).to_u16()
+        if !state.classes_by_atom.contains(candidate) {
+            state.next_atom_offset = (off + 1u32) % ATOM_CAPACITY
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+priv fn resolve_class_atom(
+    state: User32State,
+    name_or_atom: u64,
+) -> ClassLookup needs { port_guest_mem.GuestMemSys } {
+    if name_or_atom == 0 {
+        return .Invalid(ERROR_INVALID_PARAMETER)
+    }
+    if name_or_atom <= 0xFFFF {
+        let atom = low_u16(name_or_atom)
+        if state.classes_by_atom.contains(atom) {
+            return .Found(atom)
+        }
+        return .NotFound
+    }
+    let name = try {
+        win32_rt_base.read_wstr_u16(name_or_atom, MAX_CLASS_NAME_LEN + 1)?
+    } catch {
+        win32_rt_base.StringError.Unterminated => return .NotFound
+        e => return .Invalid(e.win32_code())
+    }
+    if name.is_empty() {
+        return .NotFound
+    }
+    let key = ascii_lower(name)
+    match state.atoms_by_lower_name.get_cloned_str(key) {
+        .Some(atom) => .Found(atom)
+        .None => .NotFound
+    }
+}
+
+priv fn adjust_class_window_count(mut state: User32State, atom: u16, add: bool) {
+    let .Some(rec) = state.classes_by_atom.remove(atom) else { return }
+    if add {
+        rec.window_count += 1
+    } else if rec.window_count > 0 {
+        rec.window_count -= 1
+    }
+    state.classes_by_atom.insert(atom, move rec)
+}
+
+priv fn purge_messages_for_hwnd(mut state: User32State, hwnd: u64) {
+    let tids = state.queues.keys()
+    for tid in tids {
+        let .Some(q) = state.queues.remove(tid) else { continue }
+        q.retain { (m: Msg) -> bool => m.hwnd != hwnd }
+        if !q.is_empty() {
+            state.queues.insert(tid, move q)
+        }
+    }
+}
+
+priv fn msg_matches_filter(
+    m: Msg,
+    hwnd: u64,
+    msg_filter_min: u32,
+    msg_filter_max: u32,
+) -> bool {
+    if hwnd == HWND_THREAD_MESSAGES {
+        if m.hwnd != 0 {
+            return false
+        }
+    } else if hwnd != 0 && m.hwnd != hwnd {
+        return false
+    }
+    if msg_filter_min == 0u32 && msg_filter_max == 0u32 {
+        return true
+    }
+    if msg_filter_min > msg_filter_max {
+        return false
+    }
+    m.message >= msg_filter_min && m.message <= msg_filter_max
+}
+
+priv fn write_rect_guest(va: u64, r: Rect) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, RECT_SIZE) {
+        return false
+    }
+    let buf: [u8; 16] = [0u8; 16]
+    if (try r.write_le(mut buf, 0)) is .Err(_) {
+        return false
+    }
+    guest_write_exact(va, buf)
+}
+
+priv fn system_parameters_info_impl(
+    display: DisplayMetrics,
+    action: u32,
+    _ui_param: u32,
+    pv_param: u64,
+    _win_ini: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match action {
+        SPI_GETFOCUSBORDERWIDTH => {
+            if !guest_write_u32(pv_param, DEFAULT_FOCUS_BORDER_PX.cast_unsigned()) {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return WIN32_FALSE
+            }
+            WIN32_TRUE
+        }
+        SPI_GETFOCUSBORDERHEIGHT => {
+            if !guest_write_u32(pv_param, DEFAULT_FOCUS_BORDER_PX.cast_unsigned()) {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return WIN32_FALSE
+            }
+            WIN32_TRUE
+        }
+        SPI_GETMOUSEHOVERWIDTH => {
+            if !guest_write_u32(pv_param, DEFAULT_MOUSE_HOVER_WIDTH_PX) {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return WIN32_FALSE
+            }
+            WIN32_TRUE
+        }
+        SPI_GETWORKAREA => {
+            let area = Rect {
+                left: 0
+                top: 0
+                right: clamp_u32_to_i32(display.width)
+                bottom: clamp_u32_to_i32(display.height)
+            }
+            if !write_rect_guest(pv_param, area) {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return WIN32_FALSE
+            }
+            WIN32_TRUE
+        }
+        _ => {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            WIN32_FALSE
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported Win32 `user32.dll` operations
+// ---------------------------------------------------------------------------
+
+/// Win32 `RegisterClassW(lpWndClass)`.
+///
+/// Reads a 72-byte Win64 `WNDCLASSW` unaligned from `wnd_class_va`, validates
+/// non-negative extra byte counts and a non-empty class name (`<= 256` UTF-16
+/// code units, rejecting low-page integer atoms `<= 0xFFFF`), enforces
+/// case-insensitive ASCII uniqueness (`ERROR_CLASS_ALREADY_EXISTS = 1410`),
+/// and returns a unique `u16` atom `>= 0xC000` (or `0` on failure).
+pub fn register_class_w(
+    mut state: User32State,
+    wnd_class_va: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(wnd_class_va, WNDCLASSW_SIZE) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u16
+    }
+    let raw: [u8; 72] = [0u8; 72]
+    if !guest_read_exact(wnd_class_va, mut raw) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u16
+    }
+    let cls = match (try WndClassW.read_le(raw, 0)) {
+        .Ok(c) => move c
+        .Err(_) => {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u16
+        }
+    }
+    if cls.cb_cls_extra < 0 || cls.cb_wnd_extra < 0 || cls.lpsz_class_name <= 0xFFFF {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u16
+    }
+    let name = try {
+        win32_rt_base.read_wstr_u16(cls.lpsz_class_name, MAX_CLASS_NAME_LEN + 1)?
+    } catch {
+        win32_rt_base.StringError.Unterminated => {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u16
+        }
+        e => {
+            set_last_error(e.win32_code())
+            return 0u16
+        }
+    }
+    if name.is_empty() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u16
+    }
+    let lower_name = ascii_lower(name)
+    if state.atoms_by_lower_name.contains_str(lower_name) {
+        set_last_error(ERROR_CLASS_ALREADY_EXISTS)
+        return 0u16
+    }
+    let .Some(atom) = alloc_class_atom(mut state) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u16
+    }
+    let record = WindowClassRecord {
+        atom
+        name: move name
+        lower_name: lower_name.clone()
+        style: cls.style
+        wndproc_va: cls.lpfn_wnd_proc
+        cb_cls_extra: cls.cb_cls_extra.cast_unsigned()
+        cb_wnd_extra: cls.cb_wnd_extra.cast_unsigned()
+        h_instance: cls.h_instance
+        h_icon: cls.h_icon
+        h_cursor: cls.h_cursor
+        hbr_background: cls.hbr_background
+        window_count: 0
+    }
+    state.atoms_by_lower_name.insert(move lower_name, atom)
+    state.classes_by_atom.insert(atom, move record)
+    atom
+}
+
+/// Win32 `UnregisterClassW(lpClassName, hInstance)`.
+///
+/// Accepts either a NUL-terminated UTF-16LE class name (case-insensitive ASCII)
+/// or a class atom `<= 0xFFFF`. Fails with `ERROR_CLASS_DOES_NOT_EXIST` (1411)
+/// when missing or `ERROR_CLASS_HAS_WINDOWS` (1412) while any window of that
+/// class remains live.
+pub fn unregister_class_w(
+    mut state: User32State,
+    class_name_or_atom: u64,
+    _h_instance: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let atom = match resolve_class_atom(state, class_name_or_atom) {
+        .Found(a) => a
+        .NotFound => {
+            set_last_error(ERROR_CLASS_DOES_NOT_EXIST)
+            return WIN32_FALSE
+        }
+        .Invalid(code) => {
+            set_last_error(code)
+            return WIN32_FALSE
+        }
+    }
+    let has_windows = match state.classes_by_atom.get_view(atom) {
+        .Some(rec) => rec.window_count > 0
+        .None => {
+            set_last_error(ERROR_CLASS_DOES_NOT_EXIST)
+            return WIN32_FALSE
+        }
+    }
+    if has_windows {
+        set_last_error(ERROR_CLASS_HAS_WINDOWS)
+        return WIN32_FALSE
+    }
+    if state.classes_by_atom.remove(atom) is .Some(removed) {
+        let _ = state.atoms_by_lower_name.remove(removed.lower_name)
+    }
+    WIN32_TRUE
+}
+
+/// Explicit-`tid` implementation of Win32 `CreateWindowExW`.
+pub fn create_window_ex_w_for_tid(
+    mut state: User32State,
+    owner_tid: u64,
+    args: CreateWindowExArgs,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let atom = match resolve_class_atom(state, args.class_name) {
+        .Found(a) => a
+        .NotFound => {
+            set_last_error(ERROR_CANNOT_FIND_WND_CLASS)
+            return 0
+        }
+        .Invalid(code) => {
+            if args.class_name == 0 {
+                set_last_error(ERROR_CANNOT_FIND_WND_CLASS)
+            } else {
+                set_last_error(code)
+            }
+            return 0
+        }
+    }
+    let .Some(cls_wndproc) = (match state.classes_by_atom.get_view(atom) {
+        .Some(rec) => .Some(rec.wndproc_va)
+        .None => .None
+    }) else {
+        set_last_error(ERROR_CANNOT_FIND_WND_CLASS)
+        return 0
+    }
+    let is_message_only = args.parent == HWND_MESSAGE
+    let parent_raw: Option<u64> = if args.parent == 0 || is_message_only {
+        .None
+    } else {
+        let .Some(p_raw) = untag_handle(args.parent, HWND_HANDLE_TAG) else {
+            set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+            return 0
+        }
+        if !state.windows.is_live(p_raw) {
+            set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+            return 0
+        }
+        .Some(p_raw)
+    }
+    let title: str = if args.window_name == 0 {
+        ""
+    } else if args.window_name <= 0xFFFF {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    } else {
+        try {
+            win32_rt_base.read_wstr_u16_lossy(args.window_name, MAX_WINDOW_TITLE_LEN + 1)?
+        } catch {
+            win32_rt_base.StringError.Unterminated => {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return 0
+            }
+            e => {
+                set_last_error(e.win32_code())
+                return 0
+            }
+        }
+    }
+    let eff_tid = if owner_tid == 0 { 1 } else { owner_tid }
+    let record = WindowRecord {
+        class_atom: atom
+        wndproc_va: cls_wndproc
+        owner_tid: eff_tid
+        parent: args.parent
+        is_message_only
+        ex_style: args.ex_style
+        style: args.style
+        x: args.x
+        y: args.y
+        width: args.width
+        height: args.height
+        menu: args.menu
+        instance: args.instance
+        title: move title
+        children: Vec.new()
+    }
+    let raw = match (try state.windows.insert(.Other, move record)) {
+        .Ok(r) => r
+        .Err(err) => {
+            set_last_error(err.win32_code())
+            return 0
+        }
+    }
+    let hwnd = tag_handle(HWND_HANDLE_TAG, raw)
+    if parent_raw is .Some(p_raw) {
+        let _ = state.windows.get_mut(p_raw) { (mut p: WindowRecord) -> () =>
+            p.children.push(hwnd)
+        }
+    }
+    adjust_class_window_count(mut state, atom, true)
+    hwnd
+}
+
+/// Win32 `CreateWindowExW(...)` owned by the calling thread (`current_tid()`).
+///
+/// Supports `HWND_MESSAGE`, desktop (`0`), or a live parent `HWND`, accepts a
+/// class name or registered atom `<= 0xFFFF`, sets `ERROR_CANNOT_FIND_WND_CLASS`
+/// (1407) when missing, and returns a unique non-zero `HWND` (or `0` on failure).
+pub fn create_window_ex_w(
+    mut state: User32State,
+    args: CreateWindowExArgs,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    create_window_ex_w_for_tid(mut state, current_tid(), args)
+}
+
+/// Win32 `DestroyWindow(hWnd)`.
+///
+/// Rejects invalid or stale handles with `ERROR_INVALID_WINDOW_HANDLE` (1400).
+/// Closes `hwnd` (and any still-live descendant child windows), decrements the
+/// corresponding class window counts, and purges queued messages for every
+/// destroyed `HWND`.
+pub fn destroy_window(
+    mut state: User32State,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !state.is_live_window(hwnd) {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return WIN32_FALSE
+    }
+    let stack: Vec<u64> = Vec.new()
+    stack.push(hwnd)
+    while stack.try_pop() is .Some(cur) {
+        let .Some(raw) = untag_handle(cur, HWND_HANDLE_TAG) else { continue }
+        let outcome = match (try state.windows.close(raw)) {
+            .Ok(o) => move o
+            .Err(_) => continue
+        }
+        if outcome is .Destroyed { value, .. } {
+            for child in value.children {
+                stack.push(child)
+            }
+            adjust_class_window_count(mut state, value.class_atom, false)
+            purge_messages_for_hwnd(mut state, cur)
+        }
+    }
+    WIN32_TRUE
+}
+
+/// Explicit-`tid` implementation of Win32 `PostMessageW`.
+pub fn post_message_w_for_tid(
+    mut state: User32State,
+    caller_tid: u64,
+    hwnd: u64,
+    message: u32,
+    wparam: u64,
+    lparam: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let target_tid = if hwnd == 0 {
+        if caller_tid == 0 { 1 } else { caller_tid }
+    } else {
+        match state.get_window(hwnd) {
+            .Some(win) => win.owner_tid
+            .None => {
+                set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+                return WIN32_FALSE
+            }
+        }
+    }
+    let queue = match state.queues.remove(target_tid) {
+        .Some(existing) => move existing
+        .None => Vec.new()
+    }
+    if queue.len() >= MAX_POSTED_MESSAGES {
+        state.queues.insert(target_tid, move queue)
+        set_last_error(ERROR_NOT_ENOUGH_QUOTA)
+        return WIN32_FALSE
+    }
+    let msg = Msg {
+        hwnd
+        message
+        wparam
+        lparam
+        time: monotonic_time_ms()
+        pt_x: 0
+        pt_y: 0
+    }
+    queue.push(msg)
+    state.queues.insert(target_tid, move queue)
+    WIN32_TRUE
+}
+
+/// Win32 `PostMessageW(hWnd, Msg, wParam, lParam)`.
+///
+/// Enqueues `Msg` on the target window's owner-thread queue, or the calling
+/// thread's queue when `hwnd == 0`. Rejects invalid/stale `hwnd` with
+/// `ERROR_INVALID_WINDOW_HANDLE` (1400).
+pub fn post_message_w(
+    mut state: User32State,
+    hwnd: u64,
+    message: u32,
+    wparam: u64,
+    lparam: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    post_message_w_for_tid(mut state, current_tid(), hwnd, message, wparam, lparam)
+}
+
+/// Explicit-`tid` implementation of Win32 `PeekMessageW`.
+pub fn peek_message_w_for_tid(
+    mut state: User32State,
+    caller_tid: u64,
+    out_msg_va: u64,
+    hwnd: u64,
+    msg_filter_min: u32,
+    msg_filter_max: u32,
+    remove_msg: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(out_msg_va, MSG_SIZE) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let eff_tid = if caller_tid == 0 { 1 } else { caller_tid }
+    if hwnd != 0 && hwnd != HWND_THREAD_MESSAGES {
+        let .Some(win_tid) = (match state.get_window(hwnd) {
+            .Some(win) => .Some(win.owner_tid)
+            .None => .None
+        }) else {
+            set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+            return WIN32_FALSE
+        }
+        if win_tid != eff_tid {
+            set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+            return WIN32_FALSE
+        }
+    }
+    let .Some(queue) = state.queues.remove(eff_tid) else {
+        return WIN32_FALSE
+    }
+    let found_idx: Option<u64> = .None
+    let matched = Msg {}
+    for i in 0..queue.len() {
+        let candidate = queue[i]
+        if msg_matches_filter(candidate, hwnd, msg_filter_min, msg_filter_max) {
+            found_idx = .Some(i)
+            matched = candidate
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        state.queues.insert(eff_tid, move queue)
+        return WIN32_FALSE
+    }
+    let encoded: [u8; 48] = [0u8; 48]
+    if (try matched.write_le(mut encoded, 0)) is .Err(_) {
+        state.queues.insert(eff_tid, move queue)
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !guest_write_exact(out_msg_va, encoded) {
+        state.queues.insert(eff_tid, move queue)
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if (remove_msg & PM_REMOVE) != 0u32 {
+        let _ = queue.try_remove(idx)
+    }
+    if !queue.is_empty() {
+        state.queues.insert(eff_tid, move queue)
+    }
+    WIN32_TRUE
+}
+
+/// Win32 `PeekMessageW(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg)`.
+///
+/// Filters by `hwnd` (`0` = any message on the current thread, `-1` = thread
+/// messages only, otherwise messages for that live window) and inclusive
+/// `[msg_filter_min, msg_filter_max]` (both `0` = all messages). Writes the
+/// 48-byte Win64 `MSG` unaligned via `port_guest_mem` and removes it iff
+/// `PM_REMOVE` (`1`) is set.
+pub fn peek_message_w(
+    mut state: User32State,
+    out_msg_va: u64,
+    hwnd: u64,
+    msg_filter_min: u32,
+    msg_filter_max: u32,
+    remove_msg: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    peek_message_w_for_tid(
+        mut state,
+        current_tid(),
+        out_msg_va,
+        hwnd,
+        msg_filter_min,
+        msg_filter_max,
+        remove_msg,
+    )
+}
+
+/// Win32 `DispatchMessageW(lpMsg)`.
+///
+/// Reads a 48-byte Win64 `MSG` unaligned from `msg_va`, resolves the target
+/// window's `lpfnWndProc`, and invokes `GuestWndProc.call`. Returns `0` for
+/// null/invalid `msg_va`, thread messages (`hwnd == 0`), stale `hwnd`, or a
+/// null `wndproc_va`.
+pub fn dispatch_message_w(
+    state: User32State,
+    msg_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, GuestWndProc } {
+    if !checked_va_span(msg_va, MSG_SIZE) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let raw: [u8; 48] = [0u8; 48]
+    if !guest_read_exact(msg_va, mut raw) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let msg = match (try Msg.read_le(raw, 0)) {
+        .Ok(m) => m
+        .Err(_) => {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0
+        }
+    }
+    if msg.hwnd == 0 {
+        return 0
+    }
+    let .Some(wndproc_va) = (match state.get_window(msg.hwnd) {
+        .Some(win) => .Some(win.wndproc_va)
+        .None => .None
+    }) else {
+        return 0
+    }
+    if wndproc_va == 0 {
+        return 0
+    }
+    GuestWndProc.call(wndproc_va, msg.hwnd, msg.message, msg.wparam, msg.lparam)
+}
+
+/// Win32 `DefWindowProcW(hWnd, Msg, wParam, lParam)`.
+///
+/// Returns `1` for `WM_NCCREATE` and `0` for all other messages.
+pub fn def_window_proc_w(_hwnd: u64, message: u32, _wparam: u64, _lparam: u64) -> u64 {
+    if message == WM_NCCREATE { 1 } else { 0 }
+}
+
+/// Win32 `SystemParametersInfoA(uiAction, uiParam, pvParam, fWinIni)`.
+///
+/// Supports `SPI_GETFOCUSBORDERWIDTH`, `SPI_GETFOCUSBORDERHEIGHT`,
+/// `SPI_GETMOUSEHOVERWIDTH`, and `SPI_GETWORKAREA`. Rejects null `pv_param` or
+/// unsupported `action` honestly with `ERROR_INVALID_PARAMETER` (87) returning `0`.
+pub fn system_parameters_info_a(
+    display: DisplayMetrics,
+    action: u32,
+    ui_param: u32,
+    pv_param: u64,
+    win_ini: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    system_parameters_info_impl(display, action, ui_param, pv_param, win_ini)
+}
+
+/// Win32 `SystemParametersInfoW(uiAction, uiParam, pvParam, fWinIni)`.
+///
+/// Supports `SPI_GETFOCUSBORDERWIDTH`, `SPI_GETFOCUSBORDERHEIGHT`,
+/// `SPI_GETMOUSEHOVERWIDTH`, and `SPI_GETWORKAREA`. Rejects null `pv_param` or
+/// unsupported `action` honestly with `ERROR_INVALID_PARAMETER` (87) returning `0`.
+pub fn system_parameters_info_w(
+    display: DisplayMetrics,
+    action: u32,
+    ui_param: u32,
+    pv_param: u64,
+    win_ini: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    system_parameters_info_impl(display, action, ui_param, pv_param, win_ini)
+}
+
+/// Win32 `GetSystemMetrics(nIndex)`.
+///
+/// Reads `SM_CXSCREEN` and `SM_CYSCREEN` from the shared `DisplayMetrics`,
+/// returns standard Windows 96-DPI dimensions for borders/edges/scrollbars/focus
+/// borders, and returns `0` for unknown indices.
+pub fn get_system_metrics(display: DisplayMetrics, index: i32) -> i32 {
+    match index {
+        SM_CXSCREEN => clamp_u32_to_i32(display.width)
+        SM_CYSCREEN => clamp_u32_to_i32(display.height)
+        SM_CXVSCROLL => DEFAULT_SCROLL_PX
+        SM_CXBORDER => DEFAULT_BORDER_PX
+        SM_CYBORDER => DEFAULT_BORDER_PX
+        SM_CYVSCROLL => DEFAULT_SCROLL_PX
+        SM_CXEDGE => DEFAULT_EDGE_PX
+        SM_CYEDGE => DEFAULT_EDGE_PX
+        SM_CXFOCUSBORDER => DEFAULT_FOCUS_BORDER_PX
+        SM_CYFOCUSBORDER => DEFAULT_FOCUS_BORDER_PX
+        _ => 0
+    }
+}

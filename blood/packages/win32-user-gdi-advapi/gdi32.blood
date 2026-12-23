@@ -1,0 +1,142 @@
+/// Clean-room MIT/Apache-2.0 headless Win32 `gdi32.dll` core (3 exports):
+/// `CreateCompatibleDC`, `DeleteDC`, and `GetDeviceCaps`.
+///
+/// Memory device contexts are backed by `win32_rt_base.HandleTable` with
+/// `HandleKind.Other` and tagged with `HDC_HANDLE_TAG` (`0x44 << 56`) so stale
+/// handles are rejected generationally and `HDC` values never collide with
+/// `HWND`, token `HANDLE`, kernel handles, or pseudo-handles.
+///
+/// Zero AppKit, CoreGraphics, or `objc2-metal` dependencies.
+namespace win32_user_gdi_advapi
+
+// ---------------------------------------------------------------------------
+// `GetDeviceCaps` index and capability constants (`wingdi.h`)
+// ---------------------------------------------------------------------------
+
+/// Device technology (`DT_RASDISPLAY` for raster displays).
+pub const TECHNOLOGY: i32 = 2
+/// Width of the physical screen in millimeters.
+pub const HORZSIZE: i32 = 4
+/// Height of the physical screen in millimeters.
+pub const VERTSIZE: i32 = 6
+/// Width of the screen in pixels.
+pub const HORZRES: i32 = 8
+/// Height of the screen in raster lines (pixels).
+pub const VERTRES: i32 = 10
+/// Number of adjacent color bits for each pixel.
+pub const BITSPIXEL: i32 = 12
+/// Number of color planes.
+pub const PLANES: i32 = 14
+/// Bitmask indicating raster capabilities of the device.
+pub const RASTERCAPS: i32 = 38
+/// Number of pixels per logical inch along the screen width.
+pub const LOGPIXELSX: i32 = 88
+/// Number of pixels per logical inch along the screen height.
+pub const LOGPIXELSY: i32 = 90
+/// Current vertical refresh rate of the device in Hz.
+pub const VREFRESH: i32 = 116
+
+/// Raster display device technology (`TECHNOLOGY` return value).
+pub const DT_RASDISPLAY: i32 = 1
+/// Device supports transferring bitmaps (`RASTERCAPS` flag).
+pub const RC_BITBLT: i32 = 1
+
+// ---------------------------------------------------------------------------
+// Owned GDI memory DC table
+// ---------------------------------------------------------------------------
+
+/// Headless memory device context record stored inside `Gdi32State`.
+@derive(Copy, Eq, Show)
+pub struct MemoryDc {
+    /// Source `HDC` passed to `CreateCompatibleDC` (`0` for the primary screen).
+    pub source_hdc: u64
+}
+
+/// Owned `gdi32` state tracking live compatible memory device contexts.
+pub struct Gdi32State {
+    priv dcs: win32_rt_base.HandleTable<MemoryDc>
+}
+
+/// Create an empty `Gdi32State`.
+pub fn Gdi32State.new() -> Gdi32State {
+    Gdi32State {
+        dcs: win32_rt_base.HandleTable.new()
+    }
+}
+
+/// Return `true` iff `h` carries the syntactic `HDC_HANDLE_TAG` bit pattern.
+pub fn is_hdc_handle(h: u64) -> bool {
+    has_handle_tag(h, HDC_HANDLE_TAG)
+}
+
+/// Return `true` iff `hdc` refers to a currently live memory DC in `state`.
+pub fn Gdi32State.is_live_dc(state: Gdi32State, hdc: u64) -> bool {
+    let .Some(raw) = untag_handle(hdc, HDC_HANDLE_TAG) else { return false }
+    state.dcs.is_live(raw)
+}
+
+/// Return the number of currently live memory DCs in `state`.
+pub fn Gdi32State.live_count(state: Gdi32State) -> u64 {
+    state.dcs.handle_count()
+}
+
+// ---------------------------------------------------------------------------
+// Exported Win32 `gdi32.dll` operations
+// ---------------------------------------------------------------------------
+
+/// Win32 `CreateCompatibleDC(hdc)`.
+///
+/// - When `hdc == 0`, creates a memory DC compatible with the primary screen.
+/// - When `hdc != 0`, validates that `hdc` is a live DC created in `state` and
+///   returns a distinct compatible memory DC; invalid or stale `hdc` returns `0`.
+/// - Returns a unique non-zero generational `HDC`, or `0` on failure.
+pub fn create_compatible_dc(mut state: Gdi32State, hdc: u64) -> u64 {
+    if hdc != 0 {
+        let .Some(src_raw) = untag_handle(hdc, HDC_HANDLE_TAG) else { return 0 }
+        if !state.dcs.is_live(src_raw) {
+            return 0
+        }
+    }
+    let raw = match (try state.dcs.insert(.Other, MemoryDc { source_hdc: hdc })) {
+        .Ok(r) => r
+        .Err(_) => return 0
+    }
+    tag_handle(HDC_HANDLE_TAG, raw)
+}
+
+/// Win32 `DeleteDC(hdc)`.
+///
+/// Returns `1` on a valid live `HDC` (bumping its slot generation so subsequent
+/// uses are rejected as stale), or `0` on an invalid, null, or stale `HDC`.
+pub fn delete_dc(mut state: Gdi32State, hdc: u64) -> i32 {
+    let .Some(raw) = untag_handle(hdc, HDC_HANDLE_TAG) else { return WIN32_FALSE }
+    match (try state.dcs.close(raw)) {
+        .Ok(_) => WIN32_TRUE
+        .Err(_) => WIN32_FALSE
+    }
+}
+
+/// Win32 `GetDeviceCaps(hdc, index)`.
+///
+/// Reads geometry, DPI, color format, and refresh rate from the shared
+/// `DisplayMetrics` so `HORZRES`/`VERTRES` always match `GetSystemMetrics`.
+/// Returns `0` for an invalid/stale `hdc` or an unsupported capability `index`.
+pub fn get_device_caps(state: Gdi32State, display: DisplayMetrics, hdc: u64, index: i32) -> i32 {
+    if !state.is_live_dc(hdc) {
+        return 0
+    }
+    match index {
+        TECHNOLOGY => DT_RASDISPLAY
+        HORZSIZE => clamp_u32_to_i32(display.horz_size_mm())
+        VERTSIZE => clamp_u32_to_i32(display.vert_size_mm())
+        HORZRES => clamp_u32_to_i32(display.width)
+        VERTRES => clamp_u32_to_i32(display.height)
+        BITSPIXEL => clamp_u32_to_i32(display.bpp)
+        PLANES => clamp_u32_to_i32(display.planes)
+        RASTERCAPS => RC_BITBLT
+        LOGPIXELSX => clamp_u32_to_i32(display.dpi)
+        LOGPIXELSY => clamp_u32_to_i32(display.dpi)
+        VREFRESH => clamp_u32_to_i32(display.refresh_hz)
+        _ => 0
+    }
+}

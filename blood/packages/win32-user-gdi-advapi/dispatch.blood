@@ -1,0 +1,447 @@
+/// `DllRegistry` export registration and unaligned-safe Win64 ABI dispatch for
+/// `user32.dll` (11 exports), `gdi32.dll` (3 exports), and `advapi32.dll` (4 exports).
+///
+/// Under the Microsoft x64 calling convention, arguments `0..=3` arrive in
+/// `rcx`, `rdx`, `r8`, and `r9`, while argument `4 + k` (`k >= 0`) resides at
+/// `[rsp + 0x28 + k * 8]` (past the 8-byte return address and 32-byte shadow
+/// home area). All stack-argument reads use `port_guest_mem` (`align 1`) and
+/// overflow-checked address arithmetic so misaligned guest `rsp` values never
+/// trigger aligned-load UB or 64-bit wrap-around.
+namespace win32_user_gdi_advapi
+
+// ---------------------------------------------------------------------------
+// Canonical DLL names and export table metadata
+// ---------------------------------------------------------------------------
+
+pub const DLL_USER32: str = "user32.dll"
+pub const DLL_GDI32: str = "gdi32.dll"
+pub const DLL_ADVAPI32: str = "advapi32.dll"
+
+/// Byte offset from Win64 entry `rsp` to the first stack argument (5th parameter):
+/// 8-byte return address + 32-byte shadow home space.
+pub const WIN64_STACK_ARG_BASE: u64 = 0x28
+
+/// Default synthetic dispatch base address used by `register_exports`.
+pub const EXPORT_BASE_DEFAULT: u64 = 0x5735_0200_0000_0000
+
+/// Export counts per DLL and across the entire package.
+pub const USER32_EXPORT_COUNT: u64 = 11
+pub const GDI32_EXPORT_COUNT: u64 = 3
+pub const ADVAPI32_EXPORT_COUNT: u64 = 4
+pub const EXPORT_COUNT: u64 = 18
+
+/// Dense zero-based export IDs (`0..18`).
+pub const EXPORT_REGISTER_CLASS_W: u32 = 0
+pub const EXPORT_UNREGISTER_CLASS_W: u32 = 1
+pub const EXPORT_CREATE_WINDOW_EX_W: u32 = 2
+pub const EXPORT_DESTROY_WINDOW: u32 = 3
+pub const EXPORT_POST_MESSAGE_W: u32 = 4
+pub const EXPORT_PEEK_MESSAGE_W: u32 = 5
+pub const EXPORT_DISPATCH_MESSAGE_W: u32 = 6
+pub const EXPORT_DEF_WINDOW_PROC_W: u32 = 7
+pub const EXPORT_SYSTEM_PARAMETERS_INFO_A: u32 = 8
+pub const EXPORT_SYSTEM_PARAMETERS_INFO_W: u32 = 9
+pub const EXPORT_GET_SYSTEM_METRICS: u32 = 10
+
+pub const EXPORT_CREATE_COMPATIBLE_DC: u32 = 11
+pub const EXPORT_DELETE_DC: u32 = 12
+pub const EXPORT_GET_DEVICE_CAPS: u32 = 13
+
+pub const EXPORT_OPEN_PROCESS_TOKEN: u32 = 14
+pub const EXPORT_DUPLICATE_TOKEN: u32 = 15
+pub const EXPORT_GET_TOKEN_INFORMATION: u32 = 16
+pub const EXPORT_CHECK_TOKEN_MEMBERSHIP: u32 = 17
+
+/// Descriptor for one registered Win32 export.
+@derive(Eq, Show)
+pub struct ExportEntry {
+    pub id: u32
+    pub dll: str
+    pub symbol: str
+}
+
+/// Return the `(id, dll, symbol)` entry for a dense export ID `0..EXPORT_COUNT`.
+pub fn export_entry(id: u32) -> Option<ExportEntry> {
+    match id {
+        EXPORT_REGISTER_CLASS_W => .Some(ExportEntry { id, dll: DLL_USER32, symbol: "RegisterClassW" })
+        EXPORT_UNREGISTER_CLASS_W => .Some(ExportEntry { id, dll: DLL_USER32, symbol: "UnregisterClassW" })
+        EXPORT_CREATE_WINDOW_EX_W => .Some(ExportEntry { id, dll: DLL_USER32, symbol: "CreateWindowExW" })
+        EXPORT_DESTROY_WINDOW => .Some(ExportEntry { id, dll: DLL_USER32, symbol: "DestroyWindow" })
+        EXPORT_POST_MESSAGE_W => .Some(ExportEntry { id, dll: DLL_USER32, symbol: "PostMessageW" })
+        EXPORT_PEEK_MESSAGE_W => .Some(ExportEntry { id, dll: DLL_USER32, symbol: "PeekMessageW" })
+        EXPORT_DISPATCH_MESSAGE_W => .Some(ExportEntry { id, dll: DLL_USER32, symbol: "DispatchMessageW" })
+        EXPORT_DEF_WINDOW_PROC_W => .Some(ExportEntry { id, dll: DLL_USER32, symbol: "DefWindowProcW" })
+        EXPORT_SYSTEM_PARAMETERS_INFO_A => .Some(ExportEntry { id, dll: DLL_USER32, symbol: "SystemParametersInfoA" })
+        EXPORT_SYSTEM_PARAMETERS_INFO_W => .Some(ExportEntry { id, dll: DLL_USER32, symbol: "SystemParametersInfoW" })
+        EXPORT_GET_SYSTEM_METRICS => .Some(ExportEntry { id, dll: DLL_USER32, symbol: "GetSystemMetrics" })
+        EXPORT_CREATE_COMPATIBLE_DC => .Some(ExportEntry { id, dll: DLL_GDI32, symbol: "CreateCompatibleDC" })
+        EXPORT_DELETE_DC => .Some(ExportEntry { id, dll: DLL_GDI32, symbol: "DeleteDC" })
+        EXPORT_GET_DEVICE_CAPS => .Some(ExportEntry { id, dll: DLL_GDI32, symbol: "GetDeviceCaps" })
+        EXPORT_OPEN_PROCESS_TOKEN => .Some(ExportEntry { id, dll: DLL_ADVAPI32, symbol: "OpenProcessToken" })
+        EXPORT_DUPLICATE_TOKEN => .Some(ExportEntry { id, dll: DLL_ADVAPI32, symbol: "DuplicateToken" })
+        EXPORT_GET_TOKEN_INFORMATION => .Some(ExportEntry { id, dll: DLL_ADVAPI32, symbol: "GetTokenInformation" })
+        EXPORT_CHECK_TOKEN_MEMBERSHIP => .Some(ExportEntry { id, dll: DLL_ADVAPI32, symbol: "CheckTokenMembership" })
+        _ => .None
+    }
+}
+
+/// Register all 18 exports into `reg` at `base_va + id * stride` (fails with
+/// `BytesError.InvalidAlignment` if `base_va == 0 || stride == 0`, or `Overflow`
+/// if any target address wraps `u64`). Returns `EXPORT_COUNT` on success.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base_va: u64,
+    stride: u64,
+) -> u64 fails { port_bytes.BytesError } {
+    if base_va == 0 || stride == 0 {
+        fail .InvalidAlignment
+    }
+    let last_off = port_bytes.checked_mul_u64(EXPORT_COUNT - 1, stride)?
+    let _ = port_bytes.checked_add_u64(base_va, last_off)?
+    for i in 0..EXPORT_COUNT {
+        let id = low_u32(i)
+        if export_entry(id) is .Some(entry) {
+            let fn_va = base_va + (i * stride)
+            reg.register_export(entry.dll, .Name(entry.symbol), .FnPtr(fn_va))
+        }
+    }
+    EXPORT_COUNT
+}
+
+/// Register all 18 exports for `user32.dll`, `gdi32.dll`, and `advapi32.dll`
+/// into `reg` using `EXPORT_BASE_DEFAULT` and stride `1`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    match (try register_exports_at(mut reg, EXPORT_BASE_DEFAULT, 1)) {
+        .Ok(count) => count
+        .Err(_) => 0
+    }
+}
+
+/// Map a thunk/sentinel address registered with `(base_va, stride)` back to its
+/// dense export ID (`0..EXPORT_COUNT`).
+pub fn export_id_from_va(base_va: u64, stride: u64, va: u64) -> Option<u32> {
+    if base_va == 0 || stride == 0 || va < base_va {
+        return .None
+    }
+    let delta = va - base_va
+    if (delta % stride) != 0 {
+        return .None
+    }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT {
+        return .None
+    }
+    .Some(low_u32(idx))
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe Win64 ABI argument helpers
+// ---------------------------------------------------------------------------
+
+/// Snapshot of Win64 integer entry registers (`rcx`, `rdx`, `r8`, `r9`) and `rsp`.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub rsp: u64 = 0
+}
+
+/// Construct `Win64Args` directly from entry register values.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Construct `Win64Args` from a Win64 `win32_abi_core.Context`.
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+    }
+}
+
+/// Compute the guest VA of Win64 stack argument `stack_index` (`rsp + 0x28 + stack_index * 8`).
+/// Returns `.None` if `rsp == 0` or the calculation overflows `u64`.
+pub fn win64_stack_arg_va(rsp: u64, stack_index: u64) -> Option<u64> {
+    if rsp == 0 {
+        return .None
+    }
+    let .Ok(slot_off) = (try port_bytes.checked_mul_u64(stack_index, 8)) else { return .None }
+    let .Ok(total_off) = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_BASE, slot_off)) else { return .None }
+    let .Ok(addr) = (try port_bytes.checked_add_u64(rsp, total_off)) else { return .None }
+    if !checked_va_span(addr, 8) {
+        return .None
+    }
+    .Some(addr)
+}
+
+/// Read Win64 stack argument `stack_index` (`[rsp + 0x28 + stack_index * 8]`)
+/// unaligned-safely via `port_guest_mem`.
+pub fn read_win64_stack_arg(rsp: u64, stack_index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(addr) = win64_stack_arg_va(rsp, stack_index) else { return .None }
+    guest_read_u64(addr)
+}
+
+/// Write Win64 stack argument `stack_index` (`[rsp + 0x28 + stack_index * 8]`)
+/// unaligned-safely via `port_guest_mem`.
+pub fn write_win64_stack_arg(rsp: u64, stack_index: u64, value: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(addr) = win64_stack_arg_va(rsp, stack_index) else { return false }
+    guest_write_u64(addr, value)
+}
+
+/// Read zero-based Win64 argument `index` (`0..=3` from registers, `4+` from
+/// `[rsp + 0x28 + (index - 4) * 8]`). Returns `.None` if a stack argument has
+/// a null or overflowing address.
+pub fn Win64Args.try_arg_u64(args: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0 => .Some(args.rcx)
+        1 => .Some(args.rdx)
+        2 => .Some(args.r8)
+        3 => .Some(args.r9)
+        _ => read_win64_stack_arg(args.rsp, index - 4)
+    }
+}
+
+/// Read zero-based Win64 argument `index`, defaulting to `0` if a stack slot
+/// cannot be addressed.
+pub fn Win64Args.arg_u64(args: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match args.try_arg_u64(index) {
+        .Some(v) => v
+        .None => 0
+    }
+}
+
+/// Read zero-based Win64 argument `index` truncated to `u32`.
+pub fn Win64Args.arg_u32(args: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(args.arg_u64(index))
+}
+
+/// Read zero-based Win64 argument `index` truncated to `i32`.
+pub fn Win64Args.arg_i32(args: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(args.arg_u64(index)).cast_signed()
+}
+
+/// Read zero-based Win64 argument `index` truncated to `u16`.
+pub fn Win64Args.arg_u16(args: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(args.arg_u64(index))
+}
+
+priv fn read_create_window_args(
+    args: Win64Args,
+) -> Option<CreateWindowExArgs> needs { port_guest_mem.GuestMemSys } {
+    let .Some(x_raw) = args.try_arg_u64(4) else { return .None }
+    let .Some(y_raw) = args.try_arg_u64(5) else { return .None }
+    let .Some(w_raw) = args.try_arg_u64(6) else { return .None }
+    let .Some(h_raw) = args.try_arg_u64(7) else { return .None }
+    let .Some(parent) = args.try_arg_u64(8) else { return .None }
+    let .Some(menu) = args.try_arg_u64(9) else { return .None }
+    let .Some(instance) = args.try_arg_u64(10) else { return .None }
+    let .Some(param) = args.try_arg_u64(11) else { return .None }
+    .Some(CreateWindowExArgs {
+        ex_style: low_u32(args.rcx)
+        class_name: args.rdx
+        window_name: args.r8
+        style: low_u32(args.r9)
+        x: low_u32(x_raw).cast_signed()
+        y: low_u32(y_raw).cast_signed()
+        width: low_u32(w_raw).cast_signed()
+        height: low_u32(h_raw).cast_signed()
+        parent
+        menu
+        instance
+        param
+    })
+}
+
+priv fn fail_bad_stack_arg() -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERROR_INVALID_PARAMETER)
+    .Some(0)
+}
+
+// ---------------------------------------------------------------------------
+// Per-DLL and unified Win64 dispatchers
+// ---------------------------------------------------------------------------
+
+/// Dispatch a `user32.dll` export by exact PE32+ symbol name.
+/// Returns `.Some(rax)` when handled, or `.None` for unknown symbols.
+pub fn dispatch_user32(
+    mut state: User32State,
+    display: DisplayMetrics,
+    symbol: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, GuestWndProc } {
+    match symbol {
+        "RegisterClassW" => {
+            .Some(register_class_w(mut state, args.rcx).to_u64())
+        }
+        "UnregisterClassW" => {
+            .Some(i32_to_rax(unregister_class_w(mut state, args.rcx, args.rdx)))
+        }
+        "CreateWindowExW" => {
+            let .Some(cw) = read_create_window_args(args) else { return fail_bad_stack_arg() }
+            .Some(create_window_ex_w(mut state, cw))
+        }
+        "DestroyWindow" => {
+            .Some(i32_to_rax(destroy_window(mut state, args.rcx)))
+        }
+        "PostMessageW" => {
+            .Some(i32_to_rax(post_message_w(mut state, args.rcx, low_u32(args.rdx), args.r8, args.r9)))
+        }
+        "PeekMessageW" => {
+            let .Some(remove_raw) = args.try_arg_u64(4) else { return fail_bad_stack_arg() }
+            let res = peek_message_w(
+                mut state,
+                args.rcx,
+                args.rdx,
+                low_u32(args.r8),
+                low_u32(args.r9),
+                low_u32(remove_raw),
+            )
+            .Some(i32_to_rax(res))
+        }
+        "DispatchMessageW" => {
+            .Some(dispatch_message_w(state, args.rcx))
+        }
+        "DefWindowProcW" => {
+            .Some(def_window_proc_w(args.rcx, low_u32(args.rdx), args.r8, args.r9))
+        }
+        "SystemParametersInfoA" => {
+            let res = system_parameters_info_a(
+                display,
+                low_u32(args.rcx),
+                low_u32(args.rdx),
+                args.r8,
+                low_u32(args.r9),
+            )
+            .Some(i32_to_rax(res))
+        }
+        "SystemParametersInfoW" => {
+            let res = system_parameters_info_w(
+                display,
+                low_u32(args.rcx),
+                low_u32(args.rdx),
+                args.r8,
+                low_u32(args.r9),
+            )
+            .Some(i32_to_rax(res))
+        }
+        "GetSystemMetrics" => {
+            .Some(i32_to_rax(get_system_metrics(display, low_u32(args.rcx).cast_signed())))
+        }
+        _ => .None
+    }
+}
+
+/// Dispatch a `gdi32.dll` export by exact PE32+ symbol name.
+/// Returns `.Some(rax)` when handled, or `.None` for unknown symbols.
+pub fn dispatch_gdi32(
+    mut state: Gdi32State,
+    display: DisplayMetrics,
+    symbol: str,
+    args: Win64Args,
+) -> Option<u64> {
+    match symbol {
+        "CreateCompatibleDC" => {
+            .Some(create_compatible_dc(mut state, args.rcx))
+        }
+        "DeleteDC" => {
+            .Some(i32_to_rax(delete_dc(mut state, args.rcx)))
+        }
+        "GetDeviceCaps" => {
+            .Some(i32_to_rax(get_device_caps(state, display, args.rcx, low_u32(args.rdx).cast_signed())))
+        }
+        _ => .None
+    }
+}
+
+/// Dispatch an `advapi32.dll` export by exact PE32+ symbol name.
+/// Returns `.Some(rax)` when handled, or `.None` for unknown symbols.
+pub fn dispatch_advapi32(
+    mut state: Advapi32State,
+    symbol: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match symbol {
+        "OpenProcessToken" => {
+            let res = open_process_token(mut state, args.rcx, low_u32(args.rdx), args.r8)
+            .Some(i32_to_rax(res))
+        }
+        "DuplicateToken" => {
+            let res = duplicate_token(mut state, args.rcx, low_u32(args.rdx), args.r8)
+            .Some(i32_to_rax(res))
+        }
+        "GetTokenInformation" => {
+            let .Some(ret_len_va) = args.try_arg_u64(4) else { return fail_bad_stack_arg() }
+            let res = get_token_information(
+                state,
+                args.rcx,
+                low_u32(args.rdx),
+                args.r8,
+                low_u32(args.r9),
+                ret_len_va,
+            )
+            .Some(i32_to_rax(res))
+        }
+        "CheckTokenMembership" => {
+            let res = check_token_membership(state, args.rcx, args.rdx, args.r8)
+            .Some(i32_to_rax(res))
+        }
+        _ => .None
+    }
+}
+
+/// Dispatch an export by dense ID (`0..EXPORT_COUNT`) against `UserGdiAdvapiState`.
+pub fn dispatch_by_id(
+    mut state: UserGdiAdvapiState,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, GuestWndProc } {
+    let .Some(entry) = export_entry(id) else { return .None }
+    if entry.dll == DLL_USER32 {
+        return dispatch_user32(mut state.user32, state.display, entry.symbol, args)
+    }
+    if entry.dll == DLL_GDI32 {
+        return dispatch_gdi32(mut state.gdi32, state.display, entry.symbol, args)
+    }
+    if entry.dll == DLL_ADVAPI32 {
+        return dispatch_advapi32(mut state.advapi32, entry.symbol, args)
+    }
+    .None
+}
+
+/// Dispatch an export by `(dll, symbol)` against `UserGdiAdvapiState`.
+/// Accepts DLL names case-insensitively with or without a `.dll` suffix.
+pub fn dispatch_export(
+    mut state: UserGdiAdvapiState,
+    dll: str,
+    symbol: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, GuestWndProc } {
+    let norm = ascii_lower(dll)
+    if norm == "user32" || norm == DLL_USER32 {
+        return dispatch_user32(mut state.user32, state.display, symbol, args)
+    }
+    if norm == "gdi32" || norm == DLL_GDI32 {
+        return dispatch_gdi32(mut state.gdi32, state.display, symbol, args)
+    }
+    if norm == "advapi32" || norm == DLL_ADVAPI32 {
+        return dispatch_advapi32(mut state.advapi32, symbol, args)
+    }
+    .None
+}
+
+/// Dispatch an export by registered address `va` relative to `(base_va, stride)`.
+pub fn dispatch_va(
+    mut state: UserGdiAdvapiState,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, GuestWndProc } {
+    let .Some(id) = export_id_from_va(base_va, stride, va) else { return .None }
+    dispatch_by_id(mut state, id, args)
+}
