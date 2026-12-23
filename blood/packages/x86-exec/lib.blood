@@ -1,0 +1,483 @@
+/// Interpreter-first x86-64 execution driver, unaligned guest memory helpers,
+/// bounded instruction decode cache, strict W^X `JitArena`, `HookRegistry`,
+/// `CallCtx` TLS tracking, and `x86_eh` anchor-guarded host callouts.
+///
+/// # Reserved `port_guest_mem` Fast TLS Slots (`0..31`)
+///
+/// - Shared convention slots `0..3` (coordinated with `win32_rt_base`):
+///   - `0` (`TLS_SLOT_TEB`): current thread's Win64 TEB VA (`0` = unset; read-only here).
+///   - `1` (`TLS_SLOT_CUR_CPU`): 16-byte-aligned raw `x86_cpu.Cpu` VA (`0x390` bytes)
+///     for the innermost active guest invocation (`0` = none; saved/restored per call).
+///   - `2` (`TLS_SLOT_CALL_CTX`): 16-byte-aligned raw `CallCtx` record VA for the
+///     innermost active guest invocation (`0` = none; saved/restored per call).
+///   - `3` (`TLS_SLOT_LAST_ERROR`): Win32 `GetLastError` value (owned by `win32_rt_base`;
+///     exported for coordination only and never written by `x86_exec`).
+/// - Owned by `x86_exec` (`4..7`):
+///   - `4` (`TLS_SLOT_CALL_DEPTH`): active `call_guest*` nesting depth (`0` = idle;
+///     saved/restored on normal return, error, and non-local `anchor_jump`).
+///   - `5` (`TLS_SLOT_CALL_ARENA`): base VA of the active thread's `CallSlot` scratch
+///     arena (`0` = none; borrowed by nested calls so non-local unwinds never leak
+///     inner `vm_alloc` allocations; saved/restored per call).
+///   - `6` (`TLS_SLOT_CALL_ARENA_CAP`): slot count capacity of `TLS_SLOT_CALL_ARENA`
+///     (`0` = none; saved/restored per call).
+///   - `7` (`TLS_SLOT_RESERVED_7`): reserved for Wave 5 (`x86_exec` JIT/lstack state;
+///     currently untouched).
+/// - Never touched by `x86_exec`: `8..10` (`x86_eh`, accessed solely through `x86_eh`
+///   public APIs), `12..13` (`port_signals`), `16` (`metal_core`).
+///
+/// # Reserved `port_guest_mem` Global Atomic Slots (`0..63`)
+///
+/// - Owned by `x86_exec` (`8..11`):
+///   - `8` (`GLOBAL_SLOT_VA_GEN`): monotonic dispatch/hook invalidation generation.
+///   - `9` (`GLOBAL_SLOT_CODE_GEN`): monotonic code-patch invalidation generation.
+///   - `10` (`GLOBAL_SLOT_EXEC_MODE_OVERRIDE`): optional mode override (`0` = unset,
+///     `1` = `InterpOnly`, `2` = `JitWithFallback`, `3` = `AotOnly`).
+///   - `11` (`GLOBAL_SLOT_RESERVED_11`): reserved for Wave 5 JIT/AOT directory handle
+///     (currently untouched).
+/// - Never touched by `x86_exec`: `12..13` (`port_signals`), `16..=31` (`metal_core`).
+///
+/// # `x86_interp` `HostCall` `RSP` / `return_rip` Convention
+///
+/// Verified against `x86_interp/lib.blood` (`step_with` and `handle_tail_target`):
+/// - For `call` to a host target, `RSP` is unchanged (no return address was pushed)
+///   and `return_rip` equals `insn.next_ip()`.
+/// - For a tail `jmp` or taken `jcc` to a host target, the caller's return address
+///   has already been popped into `return_rip` and `RSP` has already been incremented
+///   by `8`.
+/// In both cases, at `HostCall` time `RSP` points directly at the base of the 32-byte
+/// Win64 shadow space (`RSP % 16 == 0` for ABI-compliant callers), stack argument `4 + i`
+/// sits at `[RSP + 0x20 + 8 * i]`, and returning from a host handler resumes at
+/// `return_rip` without popping `RSP` again.
+namespace x86_exec
+
+/// ABI contract version for `x86_exec`.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Return `ABI_VERSION` (also roots `--emit staticlib` / `--emit cdylib` builds).
+@export("aspf_exec_abi_version")
+pub fn abi_version() -> u32 {
+    ABI_VERSION
+}
+
+// ---------------------------------------------------------------------------
+// Reserved `port_guest_mem` fast TLS and global atomic slots
+// ---------------------------------------------------------------------------
+
+pub const TLS_SLOT_TEB: u32 = 0u32
+pub const TLS_SLOT_CUR_CPU: u32 = 1u32
+pub const TLS_SLOT_CALL_CTX: u32 = 2u32
+pub const TLS_SLOT_LAST_ERROR: u32 = 3u32
+
+pub const TLS_SLOT_CALL_DEPTH: u32 = 4u32
+pub const TLS_SLOT_CALL_ARENA: u32 = 5u32
+pub const TLS_SLOT_CALL_ARENA_CAP: u32 = 6u32
+pub const TLS_SLOT_RESERVED_7: u32 = 7u32
+
+pub const GLOBAL_SLOT_VA_GEN: u32 = 8u32
+pub const GLOBAL_SLOT_CODE_GEN: u32 = 9u32
+pub const GLOBAL_SLOT_EXEC_MODE_OVERRIDE: u32 = 10u32
+pub const GLOBAL_SLOT_RESERVED_11: u32 = 11u32
+
+// ---------------------------------------------------------------------------
+// Architectural & Win64 ABI constants
+// ---------------------------------------------------------------------------
+
+/// Default return-address sentinel pushed by `ExecEngine.call_guest*`.
+/// Placed at the top page of the 64-bit address space so a guest `ret` never
+/// collides with any valid Win64 or Darwin ARM64 user-mode virtual address.
+pub const DEFAULT_RETURN_SENTINEL: u64 = 0xFFFF_FFFF_FFFF_F000u64
+
+/// Win64 `EXCEPTION_INT_DIVIDE_BY_ZERO` (`STATUS_INTEGER_DIVIDE_BY_ZERO` unsigned).
+pub const EXCEPTION_INT_DIVIDE_BY_ZERO: u32 = 0xC000_0094u32
+
+/// Win64 `EXCEPTION_ILLEGAL_INSTRUCTION` (`STATUS_ILLEGAL_INSTRUCTION` unsigned).
+pub const EXCEPTION_ILLEGAL_INSTRUCTION: u32 = 0xC000_001Du32
+
+/// Standard `DllMain` `fdwReason` constants.
+pub const DLL_PROCESS_DETACH: u32 = 0u32
+pub const DLL_PROCESS_ATTACH: u32 = 1u32
+pub const DLL_THREAD_ATTACH: u32 = 2u32
+pub const DLL_THREAD_DETACH: u32 = 3u32
+
+/// Hard upper bound on outgoing stack arguments supplied via `GuestArgs`.
+pub const MAX_STACK_ARGS: u64 = 256u64
+
+// ---------------------------------------------------------------------------
+// Execution mode and error types
+// ---------------------------------------------------------------------------
+
+/// Execution backend mode for `ExecEngine`.
+///
+/// In M1 only `InterpOnly` is implemented; selecting `JitWithFallback` or
+/// `AotOnly` honestly fails with `ExecError.UnsupportedMode` rather than
+/// silently executing via the interpreter.
+@derive(Copy, Eq, Hash, Show)
+pub enum ExecMode {
+    InterpOnly
+    JitWithFallback
+    AotOnly
+}
+
+pub fn ExecMode.default() -> ExecMode {
+    .InterpOnly
+}
+
+impl std.Default for ExecMode {
+    fn default() -> ExecMode {
+        .InterpOnly
+    }
+}
+
+/// Parse a canonical mode string (`"interp"`, `"jit"`, `"aot"`, etc.).
+pub fn ExecMode.parse(raw: str) -> Option<ExecMode> {
+    match raw.trim() {
+        "interp" | "interp-only" | "interpreter" => .Some(.InterpOnly)
+        "jit" | "jit-with-fallback" | "auto" => .Some(.JitWithFallback)
+        "aot" | "aot-only" | "static-aot" => .Some(.AotOnly)
+        _ => .None
+    }
+}
+
+/// Return the canonical kebab-case name of `mode`.
+pub fn ExecMode.as_str(mode: ExecMode) -> str {
+    match mode {
+        .InterpOnly => "interp-only"
+        .JitWithFallback => "jit-with-fallback"
+        .AotOnly => "aot-only"
+    }
+}
+
+/// Return `true` iff `mode` is supported by the M1 execution engine.
+pub fn ExecMode.is_supported(mode: ExecMode) -> bool {
+    mode == .InterpOnly
+}
+
+/// Typed failure returned by `x86_exec` APIs.
+@derive(Copy, Eq, Show)
+pub enum ExecError {
+    UnsupportedMode { mode: ExecMode }
+    JitUnavailable
+    AssemblerOverflow
+    EmptyCode
+    ArenaClosed
+    NullAddress
+    NullStack
+    NullEntry
+    InvalidSentinel
+    InvalidAlignment
+    InvalidArgument
+    StackUnderflow
+    Overflow
+    TooManyArgs { count: u64, max: u64 }
+    CallDepthExceeded { max: u64 }
+    DuplicateHook { va: u64 }
+    InvalidHookId
+    UnterminatedString { max: u64 }
+    InvalidUtf8
+    InvalidUtf16
+    InvalidHostOutcome { tag: u32 }
+    NestedAnchoredCall
+    NoCallbackRegistered { va: u64 }
+    Mem(port_guest_mem.MemError)
+    Eh(x86_eh.EhError)
+    Decode(x86_decode_mini.DecodeError)
+}
+
+/// Render `err` as a concise human-readable string.
+pub fn ExecError.to_string(err: ExecError) -> str {
+    std.text.show(err)
+}
+
+// ---------------------------------------------------------------------------
+// Host callbacks, guest arguments, and execution stop reasons
+// ---------------------------------------------------------------------------
+
+/// Metadata describing an intercepted guest-to-host `call`, tail `jmp`, or taken `jcc`.
+///
+/// At callback time, `cpu.gpr[GPR_RSP]` points at the base of the 32-byte Win64
+/// shadow space (return address already popped for tail jumps, never pushed for
+/// `call`). Read Win64 arguments via `read_win64_arg(cpu, idx)`.
+@derive(Copy, Eq, Show)
+pub struct HostCall {
+    pub target_va: u64
+    pub return_rip: u64
+    pub call_rip: u64
+    pub hook_id: HookId
+}
+
+/// Action returned by a host callback handler when `x86_interp` stops on `HostCall`.
+///
+/// Normal `Return` / `ReturnXmm` / `ReturnCpu` resume at `return_rip` without
+/// adjusting `RSP` (matching `x86_interp`'s convention). Returning `CallAnchored`
+/// from a Blood closure handler invokes `callback(pkt_addr)` inside a live
+/// `x86_eh.anchor_enter_chained` frame so a non-local `anchor_jump` or
+/// `RtlUnwindEx` returns `ExecStop.Unwound` cleanly.
+@derive(Copy)
+pub enum HostCallOutcome {
+    Return { rax: u64 }
+    ReturnXmm { rax: u64, xmm0_lo: u64, xmm0_hi: u64 }
+    ReturnCpu
+    /// Jump directly to `new_rip` without modifying `RSP` (when redirecting a
+    /// `HostCall` into a normal Win64 callee that ends in `ret`, call
+    /// `push_u64(mut cpu, call.return_rip)` first).
+    Redirect { new_rip: u64 }
+    CallAnchored { callback: std.ffi.CFn<fn(u64) -> ()>, user_ctx: u64 }
+    Exit { code: u32 }
+    Fault { status: u32, addr: u64 }
+    Unwind { code: u64 }
+}
+
+/// Convenience constructor for `HostCallOutcome.Unwind { code: 1 }`.
+pub fn HostCallOutcome.unwind() -> HostCallOutcome {
+    .Unwind { code: 1u64 }
+}
+
+/// Convenience constructor for `HostCallOutcome.Unwind` with an explicit code (`0` -> `1`).
+pub fn HostCallOutcome.unwind_with(code: u64) -> HostCallOutcome {
+    .Unwind { code: if code == 0u64 { 1u64 } else { code } }
+}
+
+impl std.Eq for HostCallOutcome {
+    fn eq(a: HostCallOutcome, b: HostCallOutcome) -> bool {
+        match a {
+            .Return { rax } => b is .Return { rax: r2 } && rax == r2
+            .ReturnXmm { rax, xmm0_lo, xmm0_hi } => {
+                b is .ReturnXmm { rax: r2, xmm0_lo: lo2, xmm0_hi: hi2 }
+                    && rax == r2 && xmm0_lo == lo2 && xmm0_hi == hi2
+            }
+            .ReturnCpu => b is .ReturnCpu
+            .Redirect { new_rip } => b is .Redirect { new_rip: r2 } && new_rip == r2
+            .CallAnchored { callback, user_ctx } => {
+                b is .CallAnchored { callback: cb2, user_ctx: u2 }
+                    && callback.raw() == cb2.raw() && user_ctx == u2
+            }
+            .Exit { code } => b is .Exit { code: c2 } && code == c2
+            .Fault { status, addr } => b is .Fault { status: s2, addr: a2 } && status == s2 && addr == a2
+            .Unwind { code } => b is .Unwind { code: c2 } && code == c2
+        }
+    }
+}
+
+impl std.Show for HostCallOutcome {
+    fn show(x: HostCallOutcome, mut s: str) {
+        match x {
+            .Return { rax } => {
+                s.push("Return { rax: ")
+                s.push(win32_abi_core.format_hex_u64(rax))
+                s.push(" }")
+            }
+            .ReturnXmm { rax, xmm0_lo, xmm0_hi } => {
+                s.push("ReturnXmm { rax: ")
+                s.push(win32_abi_core.format_hex_u64(rax))
+                s.push(", xmm0: (")
+                s.push(win32_abi_core.format_hex_u64(xmm0_lo))
+                s.push(", ")
+                s.push(win32_abi_core.format_hex_u64(xmm0_hi))
+                s.push(") }")
+            }
+            .ReturnCpu => s.push("ReturnCpu")
+            .Redirect { new_rip } => {
+                s.push("Redirect { new_rip: ")
+                s.push(win32_abi_core.format_hex_u64(new_rip))
+                s.push(" }")
+            }
+            .CallAnchored { callback, user_ctx } => {
+                s.push("CallAnchored { callback: ")
+                s.push(win32_abi_core.format_hex_u64(callback.raw()))
+                s.push(", user_ctx: ")
+                s.push(win32_abi_core.format_hex_u64(user_ctx))
+                s.push(" }")
+            }
+            .Exit { code } => {
+                s.push("Exit { code: ")
+                std.text.push_u64(mut s, code.to_u64())
+                s.push(" }")
+            }
+            .Fault { status, addr } => {
+                s.push("Fault { status: ")
+                s.push(win32_abi_core.format_hex_u64(status.to_u64()))
+                s.push(", addr: ")
+                s.push(win32_abi_core.format_hex_u64(addr))
+                s.push(" }")
+            }
+            .Unwind { code } => {
+                s.push("Unwind { code: ")
+                std.text.push_u64(mut s, code)
+                s.push(" }")
+            }
+        }
+    }
+}
+
+/// Win64 argument payload passed to `ExecEngine.call_guest*`.
+///
+/// `xmm_mask` bits `0..3` select which `xmm[i]` lanes are written into guest
+/// `XMM0..XMM3` before entry; untouched lanes remain as left in `cpu`.
+@derive(Eq, Show)
+pub struct GuestArgs {
+    pub rcx: u64
+    pub rdx: u64
+    pub r8: u64
+    pub r9: u64
+    pub xmm: [port_guest_mem.U128; 4]
+    pub xmm_mask: u8
+    pub stack_args: Vec<u64>
+}
+
+/// Construct zero-initialized `GuestArgs` with no stack arguments or XMM writes.
+pub fn GuestArgs.empty() -> GuestArgs {
+    GuestArgs {
+        rcx: 0u64
+        rdx: 0u64
+        r8: 0u64
+        r9: 0u64
+        xmm: [port_guest_mem.U128.zero(); 4]
+        xmm_mask: 0u8
+        stack_args: []
+    }
+}
+
+/// Construct `GuestArgs` with the four Win64 integer argument registers.
+pub fn GuestArgs.regs(rcx: u64, rdx: u64, r8: u64, r9: u64) -> GuestArgs {
+    GuestArgs {
+        rcx
+        rdx
+        r8
+        r9
+        xmm: [port_guest_mem.U128.zero(); 4]
+        xmm_mask: 0u8
+        stack_args: []
+    }
+}
+
+/// Construct `GuestArgs` with four GPRs and outgoing stack arguments (`[RSP + 0x20 + 8*i]`
+/// before `CALL`, `[RSP + 0x28 + 8*i]` on callee entry).
+pub fn GuestArgs.with_stack(rcx: u64, rdx: u64, r8: u64, r9: u64, extra: [u64]) -> GuestArgs {
+    let args: Vec<u64> = Vec.with_capacity(extra.len())
+    for v in extra {
+        args.push(v)
+    }
+    GuestArgs {
+        rcx
+        rdx
+        r8
+        r9
+        xmm: [port_guest_mem.U128.zero(); 4]
+        xmm_mask: 0u8
+        stack_args: move args
+    }
+}
+
+/// Return `args` with `XMM[idx]` (`idx < 4`) populated with `(lo, hi)`.
+pub fn GuestArgs.with_xmm(move args: GuestArgs, idx: u8, lo: u64, hi: u64) -> GuestArgs {
+    if idx < 4u8 {
+        args.xmm[idx.to_u64()] = port_guest_mem.U128 { lo, hi }
+        args.xmm_mask |= 1u8 << idx
+    }
+    args
+}
+
+/// Append one outgoing 64-bit stack argument (`idx >= 4`).
+pub fn GuestArgs.push_stack_arg(mut args: GuestArgs, val: u64) {
+    args.stack_args.push(val)
+}
+
+/// Terminal stop reason returned by `ExecEngine.call_guest*`.
+@derive(Copy, Eq, Show)
+pub enum ExecStop {
+    Returned { rax: u64, xmm0_lo: u64, xmm0_hi: u64, steps: u64 }
+    Exited { code: u32, steps: u64 }
+    Syscall { num: u64, rip: u64, next_rip: u64, steps: u64 }
+    Breakpoint { rip: u64, steps: u64 }
+    Ud2 { rip: u64, steps: u64 }
+    Fault { status: u32, addr: u64, rip: u64, steps: u64 }
+    DecodeError { rip: u64, err: x86_decode_mini.DecodeError, steps: u64 }
+    Unimplemented { rip: u64, mnemonic: x86_ir.Mnemonic, steps: u64 }
+    StepLimit { rip: u64, steps: u64 }
+    Unwound { code: u64, steps: u64 }
+}
+
+/// Return the number of guest instructions executed before `stop`.
+pub fn ExecStop.steps(stop: ExecStop) -> u64 {
+    match stop {
+        .Returned { steps, .. } => steps
+        .Exited { steps, .. } => steps
+        .Syscall { steps, .. } => steps
+        .Breakpoint { steps, .. } => steps
+        .Ud2 { steps, .. } => steps
+        .Fault { steps, .. } => steps
+        .DecodeError { steps, .. } => steps
+        .Unimplemented { steps, .. } => steps
+        .StepLimit { steps, .. } => steps
+        .Unwound { steps, .. } => steps
+    }
+}
+
+/// Return `true` iff `stop` is `ExecStop.Returned`.
+pub fn ExecStop.is_returned(stop: ExecStop) -> bool {
+    stop is .Returned { .. }
+}
+
+// ---------------------------------------------------------------------------
+// Internal arithmetic & range validation helpers (shared across sibling files)
+// ---------------------------------------------------------------------------
+
+priv fn add_u64(a: u64, b: u64) -> u64 fails { ExecError } {
+    try { std.u64.checked_add(a, b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+priv fn sub_u64(a: u64, b: u64) -> u64 fails { ExecError } {
+    try { std.u64.checked_sub(a, b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+priv fn mul_u64(a: u64, b: u64) -> u64 fails { ExecError } {
+    try { std.u64.checked_mul(a, b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+priv fn check_guest_range(addr: u64, len: u64) fails { ExecError } {
+    if len == 0u64 {
+        return
+    }
+    if addr == 0u64 {
+        fail .NullAddress
+    }
+    let _ = add_u64(addr, len)?
+}
+
+priv fn check_aligned_range(addr: u64, len: u64, align: u64) fails { ExecError } {
+    if addr == 0u64 {
+        fail .NullAddress
+    }
+    if !port_bytes.is_aligned_u64(addr, align) {
+        fail .InvalidAlignment
+    }
+    let _ = add_u64(addr, len)?
+}
+
+priv fn align_up(value: u64, align: u64) -> u64 fails { ExecError } {
+    try {
+        port_bytes.align_up_u64(value, align)?
+    } catch {
+        port_bytes.BytesError.InvalidAlignment => fail .InvalidAlignment
+        _ => fail .Overflow
+    }
+}
+
+priv fn map_mem_err(err: port_guest_mem.MemError) -> ExecError {
+    match err {
+        .NullAddress => .NullAddress
+        .InvalidArgument => .InvalidArgument
+        .InvalidLength => .InvalidArgument
+        _ => .Mem(err)
+    }
+}
+
+priv fn map_eh_err(err: x86_eh.EhError) -> ExecError {
+    match err {
+        .NullAddress => .NullAddress
+        .InvalidAlignment => .InvalidAlignment
+        .InvalidArgument => .InvalidArgument
+        .Overflow => .Overflow
+        _ => .Eh(err)
+    }
+}

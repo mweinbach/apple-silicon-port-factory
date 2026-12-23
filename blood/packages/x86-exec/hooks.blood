@@ -1,0 +1,375 @@
+/// Guest stub/thunk `HookRegistry`, process-wide generation counters in `x86_exec`'s
+/// reserved global atomic slots (`8..11`), and typed wrappers around `port_guest_mem`'s
+/// ARM64 call and inbound bridge trampolines.
+namespace x86_exec
+
+/// Opaque non-zero identifier assigned to a registered guest-to-host hook (`0` = none).
+@repr(transparent)
+@derive(Copy, Default, Eq, Ord, Hash, Show)
+pub struct HookId {
+    pub raw: u64 = 0u64
+}
+
+pub fn HookId.none() -> HookId {
+    HookId { raw: 0u64 }
+}
+
+pub fn HookId.is_none(id: HookId) -> bool {
+    id.raw == 0u64
+}
+
+pub fn HookId.is_valid(id: HookId) -> bool {
+    id.raw != 0u64
+}
+
+// `HookMeta.flags` bitmask constants.
+pub const HOOK_FLAG_NONE: u32 = 0u32
+/// Target returns a floating-point or vector value in `XMM0`.
+pub const HOOK_FLAG_FLOAT_RET: u32 = 1u32 << 0
+/// Leaf host callable that does not require a callee-saved register fence.
+pub const HOOK_FLAG_PLAIN: u32 = 1u32 << 1
+/// Target does not normally return to the guest caller (e.g. exit or raise).
+pub const HOOK_FLAG_NORETURN: u32 = 1u32 << 2
+/// Non-standard ABI helper (e.g. stack probe) that should not use generic Win64 dispatch.
+pub const HOOK_FLAG_SPECIAL_ABI: u32 = 1u32 << 3
+/// Entry carries an anchored C-ABI callback invoked via `x86_eh.anchor_enter_chained`.
+pub const HOOK_FLAG_ANCHORED_CB: u32 = 1u32 << 4
+
+/// Pure metadata describing one hooked guest stub/thunk virtual address.
+@derive(Eq, Show)
+pub struct HookMeta {
+    pub id: HookId
+    pub va: u64
+    pub module: str
+    pub name: str
+    pub ordinal: u16
+    pub host_fn: u64
+    pub user_ctx: u64
+    pub flags: u32
+}
+
+/// Entry stored inside `HookRegistry`, pairing `HookMeta` with an optional typed
+/// C-ABI callback (used by `ExecEngine.call_guest_registered`).
+pub struct HookEntry {
+    pub meta: HookMeta
+    pub callback: Option<std.ffi.CFn<fn(u64) -> ()>>
+}
+
+/// Registry mapping guest stub/thunk VAs to `HookId`s, metadata, and optional
+/// anchored C-ABI callbacks.
+pub struct HookRegistry {
+    priv entries: Map<u64, HookEntry>
+    priv next_id: u64
+    priv gen: u64
+}
+
+/// Create an empty `HookRegistry` (`next_id` starts at `1`).
+pub fn HookRegistry.new() -> HookRegistry {
+    HookRegistry {
+        entries: Map.new()
+        next_id: 1u64
+        gen: 1u64
+    }
+}
+
+priv fn bump_local_gen(mut reg: HookRegistry) {
+    let next = std.u64.wrapping_add(reg.gen, 1u64)
+    reg.gen = if next == 0u64 { 1u64 } else { next }
+}
+
+/// Register `va` with `(module, name, flags)`, assigning a fresh monotonic `HookId`.
+/// Fails with `NullAddress` if `va == 0` or `DuplicateHook` if `va` is already registered.
+pub fn HookRegistry.register(
+    mut reg: HookRegistry,
+    va: u64,
+    module: str,
+    name: str,
+    flags: u32,
+) -> HookId fails { ExecError } {
+    if va == 0u64 {
+        fail .NullAddress
+    }
+    if reg.entries.contains(va) {
+        fail .DuplicateHook { va }
+    }
+    if reg.next_id == 0u64 {
+        fail .Overflow
+    }
+    let id = HookId { raw: reg.next_id }
+    reg.next_id = if reg.next_id == std.u64.MAX { 0u64 } else { reg.next_id + 1u64 }
+    let meta = HookMeta {
+        id
+        va
+        module: module.clone()
+        name: name.clone()
+        ordinal: 0u16
+        host_fn: 0u64
+        user_ctx: 0u64
+        flags
+    }
+    reg.entries.insert(va, HookEntry { meta: move meta, callback: .None })
+    bump_local_gen(mut reg)
+    id
+}
+
+/// Register `va` with an explicit non-zero `HookId` and complete `HookMeta`.
+/// Fails with `NullAddress` (`meta.va == 0`), `InvalidHookId` (`meta.id.raw == 0`),
+/// or `DuplicateHook` if `meta.va` is already registered.
+pub fn HookRegistry.register_meta(
+    mut reg: HookRegistry,
+    move meta: HookMeta,
+) -> HookId fails { ExecError } {
+    let va = meta.va
+    let id = meta.id
+    if va == 0u64 {
+        fail .NullAddress
+    }
+    if id.raw == 0u64 {
+        fail .InvalidHookId
+    }
+    if reg.entries.contains(va) {
+        fail .DuplicateHook { va }
+    }
+    if id.raw >= reg.next_id && reg.next_id != 0u64 {
+        reg.next_id = if id.raw == std.u64.MAX { 0u64 } else { id.raw + 1u64 }
+    }
+    reg.entries.insert(va, HookEntry { meta: move meta, callback: .None })
+    bump_local_gen(mut reg)
+    id
+}
+
+/// Register `va` backed by an anchored C-ABI `callback(pkt_addr)` and opaque `user_ctx`.
+/// Automatically sets `HOOK_FLAG_ANCHORED_CB` and records `callback.raw()` in `host_fn`.
+pub fn HookRegistry.register_callback(
+    mut reg: HookRegistry,
+    va: u64,
+    module: str,
+    name: str,
+    flags: u32,
+    callback: std.ffi.CFn<fn(u64) -> ()>,
+    user_ctx: u64,
+) -> HookId fails { ExecError } {
+    if va == 0u64 {
+        fail .NullAddress
+    }
+    if callback.is_null() {
+        fail .InvalidArgument
+    }
+    if reg.entries.contains(va) {
+        fail .DuplicateHook { va }
+    }
+    if reg.next_id == 0u64 {
+        fail .Overflow
+    }
+    let id = HookId { raw: reg.next_id }
+    reg.next_id = if reg.next_id == std.u64.MAX { 0u64 } else { reg.next_id + 1u64 }
+    let meta = HookMeta {
+        id
+        va
+        module: module.clone()
+        name: name.clone()
+        ordinal: 0u16
+        host_fn: callback.raw()
+        user_ctx
+        flags: flags | HOOK_FLAG_ANCHORED_CB
+    }
+    reg.entries.insert(va, HookEntry { meta: move meta, callback: .Some(callback) })
+    bump_local_gen(mut reg)
+    id
+}
+
+/// Remove the hook registered at `va`. Returns `true` if an entry was removed.
+pub fn HookRegistry.unregister(mut reg: HookRegistry, va: u64) -> bool {
+    let removed = reg.entries.remove(va).is_some()
+    if removed {
+        bump_local_gen(mut reg)
+    }
+    removed
+}
+
+/// Remove all registered hooks and bump the registry generation if non-empty.
+pub fn HookRegistry.clear(mut reg: HookRegistry) {
+    if !reg.entries.is_empty() {
+        reg.entries = Map.new()
+        bump_local_gen(mut reg)
+    }
+}
+
+/// Return `true` iff `va` is a registered host hook target (matches `x86_interp`'s
+/// `is_host_target: u64 -> bool` predicate signature).
+pub fn HookRegistry.is_host_target(reg: HookRegistry, va: u64) -> bool {
+    if va == 0u64 || reg.entries.is_empty() {
+        return false
+    }
+    reg.entries.contains(va)
+}
+
+/// Borrow the full `HookEntry` for `va`, if registered.
+pub fn HookRegistry.lookup(reg: HookRegistry, va: u64) -> Option<view HookEntry> from { reg } {
+    if va == 0u64 {
+        return .None
+    }
+    reg.entries.get_view(va)
+}
+
+/// Return the `HookId` assigned to `va`, if registered.
+pub fn HookRegistry.lookup_id(reg: HookRegistry, va: u64) -> Option<HookId> {
+    if reg.lookup(va) is .Some(entry) {
+        .Some(entry.meta.id)
+    } else {
+        .None
+    }
+}
+
+/// Borrow the `HookMeta` for `va`, if registered.
+pub fn HookRegistry.lookup_meta(reg: HookRegistry, va: u64) -> Option<view HookMeta> from { reg } {
+    if reg.entries.get_view(va) is .Some(entry) {
+        .Some(entry.meta)
+    } else {
+        .None
+    }
+}
+
+/// Return the registered `(callback, user_ctx)` for `va`, if present.
+pub fn HookRegistry.lookup_callback(
+    reg: HookRegistry,
+    va: u64,
+) -> Option<(std.ffi.CFn<fn(u64) -> ()>, u64)> {
+    if reg.entries.get_view(va) is .Some(entry) {
+        if entry.callback is .Some(cb) {
+            return .Some((cb, entry.meta.user_ctx))
+        }
+    }
+    .None
+}
+
+pub fn HookRegistry.len(reg: HookRegistry) -> u64 {
+    reg.entries.len()
+}
+
+pub fn HookRegistry.is_empty(reg: HookRegistry) -> bool {
+    reg.entries.is_empty()
+}
+
+/// Return the registry's local monotonic generation (starts at `1`, never `0`).
+pub fn HookRegistry.generation(reg: HookRegistry) -> u64 {
+    reg.gen
+}
+
+// ---------------------------------------------------------------------------
+// Process-wide generation counters & mode override (`GLOBAL_SLOT_*`, 8..10)
+// ---------------------------------------------------------------------------
+
+priv fn atomic_bump_slot(slot: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cur = port_guest_mem.GuestMemSys.global_load(slot)
+    loop {
+        let next = std.u64.wrapping_add(cur, 1u64)
+        let desired = if next == 0u64 { 1u64 } else { next }
+        let exp = cur
+        if port_guest_mem.GuestMemSys.global_cas(slot, mut exp, desired) != 0i32 {
+            return desired
+        }
+        cur = exp
+    }
+}
+
+/// Read the process-wide dispatch/hook generation (`GLOBAL_SLOT_VA_GEN = 8`).
+pub fn va_gen() -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_VA_GEN)
+}
+
+/// Atomically advance `GLOBAL_SLOT_VA_GEN` (skipping `0` on wrap) and return the new value.
+pub fn bump_va_gen() -> u64 needs { port_guest_mem.GuestMemSys } {
+    atomic_bump_slot(GLOBAL_SLOT_VA_GEN)
+}
+
+/// Read the process-wide code-patch generation (`GLOBAL_SLOT_CODE_GEN = 9`).
+pub fn code_gen() -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_CODE_GEN)
+}
+
+/// Atomically advance `GLOBAL_SLOT_CODE_GEN` (skipping `0` on wrap) and return the new value.
+pub fn bump_code_gen() -> u64 needs { port_guest_mem.GuestMemSys } {
+    atomic_bump_slot(GLOBAL_SLOT_CODE_GEN)
+}
+
+/// Read the optional process-wide `ExecMode` override (`GLOBAL_SLOT_EXEC_MODE_OVERRIDE = 10`).
+pub fn exec_mode_override() -> Option<ExecMode> needs { port_guest_mem.GuestMemSys } {
+    match port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_EXEC_MODE_OVERRIDE) {
+        1u64 => .Some(.InterpOnly)
+        2u64 => .Some(.JitWithFallback)
+        3u64 => .Some(.AotOnly)
+        _ => .None
+    }
+}
+
+/// Set or clear (`Option.None`) the process-wide `ExecMode` override slot.
+pub fn set_exec_mode_override(mode: Option<ExecMode>) needs { port_guest_mem.GuestMemSys } {
+    let raw = match mode {
+        .None => 0u64
+        .Some(.InterpOnly) => 1u64
+        .Some(.JitWithFallback) => 2u64
+        .Some(.AotOnly) => 3u64
+    }
+    port_guest_mem.GuestMemSys.global_store(GLOBAL_SLOT_EXEC_MODE_OVERRIDE, raw)
+}
+
+// ---------------------------------------------------------------------------
+// Typed wrappers over `port_guest_mem` ARM64 call & inbound bridge trampolines
+// ---------------------------------------------------------------------------
+
+/// Invoke native ARM64 `host_fn` with `frame` behind a full callee-saved register
+/// fence (`x19..x28`, `d8..d15`). Updates `frame.gpr[0]` and `frame.xmm[0..2]` on return.
+pub fn call_fenced(
+    host_fn: u64,
+    mut frame: port_guest_mem.CallFrame,
+) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    if host_fn == 0u64 {
+        fail .NullAddress
+    }
+    try {
+        port_guest_mem.call_fenced(host_fn, mut frame)?
+    } catch {
+        e => fail map_mem_err(e)
+    }
+}
+
+/// Invoke native ARM64 `host_fn` with `frame` without the callee-saved fence.
+/// Set `with_stack = true` to also forward `frame.stack_args[0..8]` on the stack.
+pub fn call_plain(
+    host_fn: u64,
+    mut frame: port_guest_mem.CallFrame,
+    with_stack: bool,
+) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    if host_fn == 0u64 {
+        fail .NullAddress
+    }
+    try {
+        port_guest_mem.call_plain(host_fn, mut frame, with_stack)?
+    } catch {
+        e => fail map_mem_err(e)
+    }
+}
+
+/// Install (or clear with `.None`) the process-wide inbound bridge dispatcher called
+/// by `bridge_trampoline_addr()` with `(target_va, frame_ptr, caller_sp)`.
+pub fn set_bridge_dispatch(
+    fn_ptr: Option<std.ffi.CFn<fn(u64, std.ffi.MutPtr<port_guest_mem.CallFrame>, u64) -> ()>>,
+) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.set_bridge_dispatch(fn_ptr)
+}
+
+/// Clear the process-wide inbound bridge dispatcher.
+pub fn clear_bridge_dispatch() needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.set_bridge_dispatch(.None)
+}
+
+/// Return the native ARM64 entry address of the inbound bridge trampoline (expects
+/// the guest target VA in `x16`).
+pub fn bridge_trampoline_addr() -> u64 needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    try {
+        port_guest_mem.bridge_trampoline_addr()?
+    } catch {
+        e => fail map_mem_err(e)
+    }
+}

@@ -1,0 +1,380 @@
+/// Strict W^X executable slab allocator (`JitArena`) over `port_guest_mem`.
+///
+/// Pages allocated via `MAP_JIT` are kept in execute mode (`jit_write_protect(true)`)
+/// except inside a scoped `with_writable` closure, whose `defer` unconditionally
+/// restores `enable_exec = true`, invalidates the instruction cache over the modified
+/// range, and issues `dsb_isb()` on every exit path (including `fail` / `?`).
+/// Mutable data is never placed on executable slabs.
+namespace x86_exec
+
+/// Default per-slab allocation size in bytes (`1 MiB`, rounded up to host page size).
+pub const DEFAULT_JIT_SLAB_SIZE: u64 = 1024u64 * 1024u64
+
+/// Return `true` iff this process can allocate writable+executable `MAP_JIT` pages.
+pub fn jit_available() -> bool needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.jit_probe_writable()
+}
+
+/// Temporarily switch the calling thread's `MAP_JIT` W^X aperture to writable
+/// (`enable_exec = false`), invoke `f()`, and unconditionally restore execute mode
+/// (`enable_exec = true`) and invalidate the icache for `[addr, addr + len)` on
+/// every structured exit path (normal return or failure).
+pub fn with_writable<T>(
+    addr: u64,
+    len: u64,
+    f: () -> T fails E,
+) -> T needs { port_guest_mem.GuestMemSys } fails { E } {
+    port_guest_mem.jit_write_protect(false)
+    defer {
+        port_guest_mem.jit_write_protect(true)
+        if addr != 0u64 && len != 0u64 {
+            port_guest_mem.jit_icache_invalidate(addr, len)
+            port_guest_mem.dsb_isb()
+        }
+    }
+    f()?
+}
+
+/// Copy `bytes` into an already-allocated executable `MAP_JIT` range starting at
+/// `dst_addr`, enforcing strict W^X and icache invalidation.
+pub fn write_exec_bytes(
+    dst_addr: u64,
+    bytes: [u8],
+) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    let n = bytes.len()
+    if n == 0u64 {
+        return
+    }
+    check_guest_range(dst_addr, n)?
+    with_writable(dst_addr, n) { =>
+        try {
+            port_guest_mem.write_from(dst_addr, bytes)?
+        } catch {
+            e => fail map_mem_err(e)
+        }
+    }?
+}
+
+/// One contiguous `MAP_JIT` slab owned by a `JitArena`.
+@derive(Copy, Eq, Show)
+pub struct JitSlab {
+    pub base: u64
+    pub len: u64
+    pub used: u64
+}
+
+/// Bump-allocated executable slab arena backed by `port_guest_mem.jit_alloc`.
+///
+/// Call `close()` (or `destroy()`) before dropping a `JitArena` that has allocated
+/// slabs so the underlying `MAP_JIT` mappings are returned to the OS.
+@derive(Eq, Show)
+pub struct JitArena {
+    priv slabs: Vec<JitSlab>
+    priv slab_size: u64
+    priv total_capacity: u64
+    priv total_used: u64
+    priv closed: bool
+}
+
+/// Construct a lazy `JitArena` with zero initial mappings (allocates on first
+/// `alloc_aligned` / `emit_a64` after probing `jit_probe_writable()`).
+pub fn JitArena.empty() -> JitArena {
+    JitArena {
+        slabs: []
+        slab_size: DEFAULT_JIT_SLAB_SIZE
+        total_capacity: 0u64
+        total_used: 0u64
+        closed: false
+    }
+}
+
+/// Construct a `JitArena` with an initial slab of at least `slab_size` bytes
+/// (rounded up to host page size). Fails with `ExecError.JitUnavailable` when
+/// `MAP_JIT` is unavailable in this process.
+pub fn JitArena.new(
+    slab_size: u64,
+) -> JitArena needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    if slab_size == 0u64 {
+        fail .InvalidArgument
+    }
+    if !port_guest_mem.jit_probe_writable() {
+        fail .JitUnavailable
+    }
+    let ps = host_page_size()
+    let rounded = align_up(slab_size, ps)?
+    let base = alloc_jit_slab(rounded)?
+    let slabs: Vec<JitSlab> = [JitSlab { base, len: rounded, used: 0u64 }]
+    JitArena {
+        slabs: move slabs
+        slab_size: rounded
+        total_capacity: rounded
+        total_used: 0u64
+        closed: false
+    }
+}
+
+/// Construct a `JitArena` using `DEFAULT_JIT_SLAB_SIZE` (`1 MiB`).
+pub fn JitArena.with_default_size() -> JitArena needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    JitArena.new(DEFAULT_JIT_SLAB_SIZE)?
+}
+
+priv fn host_page_size() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    if ps == 0u64 { 4096u64 } else { ps }
+}
+
+priv fn alloc_jit_slab(len: u64) -> u64 needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    let base = try {
+        port_guest_mem.jit_alloc(len)?
+    } catch {
+        port_guest_mem.MemError.InvalidLength => fail .InvalidArgument
+        port_guest_mem.MemError.Unsupported => fail .JitUnavailable
+        e => fail .Mem(e)
+    }
+    // Keep the newly mapped slab strictly RX until a scoped `with_writable` call.
+    port_guest_mem.jit_write_protect(true)
+    base
+}
+
+priv fn ensure_slab_space(
+    mut arena: JitArena,
+    len: u64,
+    align: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    if arena.closed {
+        fail .ArenaClosed
+    }
+    if !port_bytes.is_aligned_u64(align, align) || align == 0u64 {
+        fail .InvalidAlignment
+    }
+    let count = arena.slabs.len()
+    if count > 0u64 {
+        let idx = count - 1u64
+        let slab = arena.slabs[idx]
+        if (try align_up(slab.used, align)) is .Ok(aligned_used) {
+            if (try add_u64(aligned_used, len)) is .Ok(end) {
+                if end <= slab.len {
+                    return idx
+                }
+            }
+        }
+    } else if !port_guest_mem.jit_probe_writable() {
+        fail .JitUnavailable
+    }
+    let ps = host_page_size()
+    if align > ps {
+        fail .InvalidAlignment
+    }
+    let min_slab = if arena.slab_size == 0u64 { DEFAULT_JIT_SLAB_SIZE } else { arena.slab_size }
+    let need = if len > min_slab { len } else { min_slab }
+    let rounded = align_up(need, ps)?
+    let base = alloc_jit_slab(rounded)?
+    if !port_bytes.is_aligned_u64(base, align) {
+        try {
+            port_guest_mem.jit_free(base, rounded)?
+        } catch {
+            e => fail map_mem_err(e)
+        }
+        fail .InvalidAlignment
+    }
+    arena.slabs.push(JitSlab { base, len: rounded, used: 0u64 })
+    arena.total_capacity = add_u64(arena.total_capacity, rounded)?
+    arena.slabs.len() - 1u64
+}
+
+/// Reserve `len` executable bytes aligned to power-of-two `align` bytes.
+/// The returned range starts in strict RX mode; populate it via `with_writable`.
+pub fn JitArena.alloc_aligned(
+    mut arena: JitArena,
+    len: u64,
+    align: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    if len == 0u64 {
+        fail .EmptyCode
+    }
+    let idx = ensure_slab_space(mut arena, len, align)?
+    let slab = arena.slabs[idx]
+    let start_off = align_up(slab.used, align)?
+    let new_used = add_u64(start_off, len)?
+    let addr = add_u64(slab.base, start_off)?
+    let pad = start_off - slab.used
+    arena.slabs[idx].used = new_used
+    arena.total_used += pad + len
+    addr
+}
+
+/// Allocate `bytes.len()` bytes aligned to `align`, copy `bytes` under strict W^X,
+/// invalidate icache, and return the executable start address.
+pub fn JitArena.emit_bytes(
+    mut arena: JitArena,
+    bytes: [u8],
+    align: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    let n = bytes.len()
+    if n == 0u64 {
+        fail .EmptyCode
+    }
+    let idx = ensure_slab_space(mut arena, n, align)?
+    let slab = arena.slabs[idx]
+    let start_off = align_up(slab.used, align)?
+    let new_used = add_u64(start_off, n)?
+    let addr = add_u64(slab.base, start_off)?
+    write_exec_bytes(addr, bytes)?
+    arena.slabs[idx].used = new_used
+    arena.total_used += (start_off - slab.used) + n
+    addr
+}
+
+/// Emit already-assembled ARM64 words from `asm` at a 4-byte-aligned address inside
+/// `arena`, under strict W^X + icache invalidation.
+///
+/// Rejects `asm.overflow()` with `ExecError.AssemblerOverflow` and empty buffers
+/// with `ExecError.EmptyCode` without advancing the slab cursor.
+pub fn JitArena.emit_a64(
+    mut arena: JitArena,
+    asm: a64_encode.Asm,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    if arena.closed {
+        fail .ArenaClosed
+    }
+    if asm.overflow() {
+        fail .AssemblerOverflow
+    }
+    let word_count = asm.pos()
+    if word_count == 0u64 {
+        fail .EmptyCode
+    }
+    let byte_len = mul_u64(word_count, 4u64)?
+    let idx = ensure_slab_space(mut arena, byte_len, 4u64)?
+    let slab = arena.slabs[idx]
+    let start_off = align_up(slab.used, 4u64)?
+    let new_used = add_u64(start_off, byte_len)?
+    let addr = add_u64(slab.base, start_off)?
+    let words = asm.words()
+    with_writable(addr, byte_len) { =>
+        let i: u64 = 0u64
+        while i < word_count {
+            let dst = addr + i * 4u64
+            try {
+                port_guest_mem.wr_u32(dst, words[i])?
+            } catch {
+                e => fail map_mem_err(e)
+            }
+            i += 1u64
+        }
+    }?
+    arena.slabs[idx].used = new_used
+    arena.total_used += (start_off - slab.used) + byte_len
+    addr
+}
+
+/// Reserve room for up to `max_words` ARM64 instructions at a known 4-byte-aligned
+/// address `vbase`, invoke `build(mut asm)` so PC-relative `b_to`/`bl_to` encode
+/// against the exact execution address, and commit only the emitted `asm.pos() * 4`
+/// bytes under strict W^X.
+///
+/// Rejects `asm.overflow()` and empty emissions without advancing the slab cursor.
+pub fn JitArena.build_a64(
+    mut arena: JitArena,
+    max_words: u64,
+    build: (mut a64_encode.Asm) -> () fails E,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { ExecError, E } {
+    if max_words == 0u64 {
+        fail .EmptyCode
+    }
+    let reserve_bytes = mul_u64(max_words, 4u64)?
+    let idx = ensure_slab_space(mut arena, reserve_bytes, 4u64)?
+    let slab = arena.slabs[idx]
+    let start_off = align_up(slab.used, 4u64)?
+    let addr = add_u64(slab.base, start_off)?
+    let asm = a64_encode.Asm.new(addr, max_words)
+    build(mut asm)?
+    if asm.overflow() {
+        fail .AssemblerOverflow
+    }
+    let word_count = asm.pos()
+    if word_count == 0u64 {
+        fail .EmptyCode
+    }
+    let byte_len = word_count * 4u64
+    let new_used = add_u64(start_off, byte_len)?
+    let words = asm.words()
+    with_writable(addr, byte_len) { =>
+        let i: u64 = 0u64
+        while i < word_count {
+            try {
+                port_guest_mem.wr_u32(addr + i * 4u64, words[i])?
+            } catch {
+                e => fail map_mem_err(e)
+            }
+            i += 1u64
+        }
+    }?
+    arena.slabs[idx].used = new_used
+    arena.total_used += (start_off - slab.used) + byte_len
+    addr
+}
+
+/// Return `true` iff `addr` falls within an allocated (committed) code range of `arena`.
+pub fn JitArena.contains(arena: JitArena, addr: u64) -> bool {
+    if addr == 0u64 || arena.closed {
+        return false
+    }
+    for s in arena.slabs {
+        if addr >= s.base && addr - s.base < s.used {
+            return true
+        }
+    }
+    false
+}
+
+/// Total bytes consumed (including alignment padding) across all live slabs.
+pub fn JitArena.used_bytes(arena: JitArena) -> u64 {
+    arena.total_used
+}
+
+/// Total mapped `MAP_JIT` bytes across all live slabs.
+pub fn JitArena.capacity_bytes(arena: JitArena) -> u64 {
+    arena.total_capacity
+}
+
+/// Number of live `MAP_JIT` slabs owned by `arena`.
+pub fn JitArena.slab_count(arena: JitArena) -> u64 {
+    arena.slabs.len()
+}
+
+/// Return `true` after `close()` or `destroy()` has been called.
+pub fn JitArena.is_closed(arena: JitArena) -> bool {
+    arena.closed
+}
+
+/// Unmap all `MAP_JIT` slabs owned by `arena` (idempotent).
+/// Attempts to free every slab even if an earlier `jit_free` fails, returning the first error.
+pub fn JitArena.close(mut arena: JitArena) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    arena.closed = true
+    let first_err: Option<ExecError> = .None
+    let n = arena.slabs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let s = arena.slabs[i]
+        if s.base != 0u64 && s.len != 0u64 {
+            if (try port_guest_mem.jit_free(s.base, s.len)) is .Err(e) {
+                if first_err.is_none() {
+                    first_err = .Some(map_mem_err(e))
+                }
+            }
+        }
+        i += 1u64
+    }
+    arena.slabs.clear()
+    arena.total_capacity = 0u64
+    arena.total_used = 0u64
+    if first_err is .Some(err) {
+        fail err
+    }
+}
+
+/// Alias for `JitArena.close`.
+pub fn JitArena.destroy(mut arena: JitArena) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    arena.close()?
+}

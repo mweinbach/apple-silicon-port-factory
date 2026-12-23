@@ -1,0 +1,602 @@
+/// Safe unaligned guest memory helpers, guest stack operations, Win64 argument
+/// readers, and raw `x86_cpu.Cpu` serialization over `port_guest_mem`.
+///
+/// Every raw guest virtual-address read and write routes through `port_guest_mem`'s
+/// `align 1` `memcpy` C helpers (`rd_*`, `wr_*`, `read_into`, `write_from`) —
+/// never `std.ffi.Ptr.read<T>` or `MutPtr.write<T>`.
+namespace x86_exec
+
+/// Size of the Win64 caller-allocated home (shadow) register space in bytes.
+pub const WIN64_SHADOW_SPACE: u64 = 0x20u64
+
+/// Byte offset of stack argument 4 (5th arg) relative to `RSP` at `x86_interp`'s
+/// `InterpStop.HostCall` boundary (no return address on stack; `RSP % 16 == 0`).
+pub const WIN64_STACK_ARG_OFFSET_HOST_CALL: u64 = 0x20u64
+
+/// Byte offset of stack argument 4 (5th arg) relative to `RSP` at guest function
+/// entry immediately after `CALL` (return address at `[RSP]`; `RSP % 16 == 8`).
+pub const WIN64_STACK_ARG_OFFSET_WITH_RET: u64 = 0x28u64
+
+// ---------------------------------------------------------------------------
+// Scalar unaligned reads and writes
+// ---------------------------------------------------------------------------
+
+pub fn rd_u8(addr: u64) -> u8 needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    check_guest_range(addr, 1u64)?
+    try { port_guest_mem.rd_u8(addr)? } catch { e => fail map_mem_err(e) }
+}
+
+pub fn rd_u16(addr: u64) -> u16 needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    check_guest_range(addr, 2u64)?
+    try { port_guest_mem.rd_u16(addr)? } catch { e => fail map_mem_err(e) }
+}
+
+pub fn rd_u32(addr: u64) -> u32 needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    check_guest_range(addr, 4u64)?
+    try { port_guest_mem.rd_u32(addr)? } catch { e => fail map_mem_err(e) }
+}
+
+pub fn rd_u64(addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    check_guest_range(addr, 8u64)?
+    try { port_guest_mem.rd_u64(addr)? } catch { e => fail map_mem_err(e) }
+}
+
+pub fn rd_i8(addr: u64) -> i8 needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    rd_u8(addr)?.to_i8()
+}
+
+pub fn rd_i16(addr: u64) -> i16 needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    rd_u16(addr)?.to_i16()
+}
+
+pub fn rd_i32(addr: u64) -> i32 needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    rd_u32(addr)?.cast_signed()
+}
+
+pub fn rd_i64(addr: u64) -> i64 needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    rd_u64(addr)?.cast_signed()
+}
+
+pub fn rd_f32(addr: u64) -> f32 needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    check_guest_range(addr, 4u64)?
+    try { port_guest_mem.rd_f32(addr)? } catch { e => fail map_mem_err(e) }
+}
+
+pub fn rd_f64(addr: u64) -> f64 needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    check_guest_range(addr, 8u64)?
+    try { port_guest_mem.rd_f64(addr)? } catch { e => fail map_mem_err(e) }
+}
+
+pub fn wr_u8(addr: u64, val: u8) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    check_guest_range(addr, 1u64)?
+    try { port_guest_mem.wr_u8(addr, val)? } catch { e => fail map_mem_err(e) }
+}
+
+pub fn wr_u16(addr: u64, val: u16) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    check_guest_range(addr, 2u64)?
+    try { port_guest_mem.wr_u16(addr, val)? } catch { e => fail map_mem_err(e) }
+}
+
+pub fn wr_u32(addr: u64, val: u32) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    check_guest_range(addr, 4u64)?
+    try { port_guest_mem.wr_u32(addr, val)? } catch { e => fail map_mem_err(e) }
+}
+
+pub fn wr_u64(addr: u64, val: u64) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    check_guest_range(addr, 8u64)?
+    try { port_guest_mem.wr_u64(addr, val)? } catch { e => fail map_mem_err(e) }
+}
+
+pub fn wr_i8(addr: u64, val: i8) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    wr_u8(addr, val.to_u8())?
+}
+
+pub fn wr_i16(addr: u64, val: i16) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    wr_u16(addr, val.to_u16())?
+}
+
+pub fn wr_i32(addr: u64, val: i32) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    wr_u32(addr, val.cast_unsigned())?
+}
+
+pub fn wr_i64(addr: u64, val: i64) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    wr_u64(addr, val.cast_unsigned())?
+}
+
+pub fn wr_f32(addr: u64, val: f32) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    check_guest_range(addr, 4u64)?
+    try { port_guest_mem.wr_f32(addr, val)? } catch { e => fail map_mem_err(e) }
+}
+
+pub fn wr_f64(addr: u64, val: f64) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    check_guest_range(addr, 8u64)?
+    try { port_guest_mem.wr_f64(addr, val)? } catch { e => fail map_mem_err(e) }
+}
+
+// ---------------------------------------------------------------------------
+// Bulk byte transfers and bounded string reads
+// ---------------------------------------------------------------------------
+
+/// Copy `dst.len()` bytes from `addr` into `dst` (no-op when `dst` is empty).
+pub fn rd_bytes_into(addr: u64, mut dst: [u8]) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    let n = dst.len()
+    if n == 0u64 {
+        return
+    }
+    check_guest_range(addr, n)?
+    try { port_guest_mem.read_into(addr, mut dst)? } catch { e => fail map_mem_err(e) }
+}
+
+/// Read `len` bytes starting at `addr` into a freshly allocated `Vec<u8>`.
+pub fn rd_bytes(addr: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    if len == 0u64 {
+        return []
+    }
+    check_guest_range(addr, len)?
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        out.push(0u8)
+    }
+    let slice = out.slice_mut(0u64, len)
+    try { port_guest_mem.read_into(addr, mut slice)? } catch { e => fail map_mem_err(e) }
+    out
+}
+
+/// Copy `src` bytes into guest memory starting at `addr` (no-op when `src` is empty).
+pub fn wr_bytes(addr: u64, src: [u8]) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    let n = src.len()
+    if n == 0u64 {
+        return
+    }
+    check_guest_range(addr, n)?
+    try { port_guest_mem.write_from(addr, src)? } catch { e => fail map_mem_err(e) }
+}
+
+/// Read bytes of a NUL-terminated string starting at `addr`, inspecting at most
+/// `max_bytes` bytes (including the NUL terminator) so scanning never reads past
+/// the terminator into an adjacent unmapped page. Excludes the trailing NUL.
+pub fn rd_cstr_bytes_bounded(
+    addr: u64,
+    max_bytes: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    if addr == 0u64 {
+        fail .NullAddress
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < max_bytes {
+        let p = add_u64(addr, i)?
+        let b = try { port_guest_mem.rd_u8(p)? } catch { e => fail map_mem_err(e) }
+        if b == 0u8 {
+            return out
+        }
+        out.push(b)
+        i += 1u64
+    }
+    fail .UnterminatedString { max: max_bytes }
+}
+
+/// Read a NUL-terminated UTF-8 string bounded to `max_bytes` (including NUL).
+/// Fails with `InvalidUtf8` on malformed byte sequences.
+pub fn rd_cstr_bounded(
+    addr: u64,
+    max_bytes: u64,
+) -> str needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    let raw = rd_cstr_bytes_bounded(addr, max_bytes)?
+    try { std.text.from_utf8(raw)? } catch { std.Malformed { .. } => fail .InvalidUtf8 }
+}
+
+/// Read a NUL-terminated string bounded to `max_bytes` (including NUL),
+/// replacing invalid UTF-8 sequences with U+FFFD.
+pub fn rd_cstr_lossy_bounded(
+    addr: u64,
+    max_bytes: u64,
+) -> str needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    let raw = rd_cstr_bytes_bounded(addr, max_bytes)?
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+/// Read UTF-16LE code units of a NUL-terminated string starting at `addr`,
+/// inspecting at most `max_units` `u16` code units (including the `0x0000`
+/// terminator) so scanning never reads past the terminator into an unmapped page.
+pub fn rd_utf16_le_units_bounded(
+    addr: u64,
+    max_units: u64,
+) -> Vec<u16> needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    if addr == 0u64 {
+        fail .NullAddress
+    }
+    let out: Vec<u16> = []
+    let i: u64 = 0u64
+    while i < max_units {
+        let off = mul_u64(i, 2u64)?
+        let p = add_u64(addr, off)?
+        let _ = add_u64(p, 2u64)?
+        let unit = try { port_guest_mem.rd_u16(p)? } catch { e => fail map_mem_err(e) }
+        if unit == 0u16 {
+            return out
+        }
+        out.push(unit)
+        i += 1u64
+    }
+    fail .UnterminatedString { max: max_units }
+}
+
+priv fn units_to_le_bytes(units: [u16]) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for u in units {
+        buf.push_u16_le(u)
+    }
+    buf
+}
+
+/// Read a NUL-terminated UTF-16LE string bounded to `max_units` code units
+/// (including NUL). Fails with `InvalidUtf16` on unpaired surrogates.
+pub fn rd_utf16_le_bounded(
+    addr: u64,
+    max_units: u64,
+) -> str needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    let units = rd_utf16_le_units_bounded(addr, max_units)?
+    let raw = units_to_le_bytes(units.view_of())
+    try {
+        port_bytes.decode_utf16_le(raw.view_of())?
+    } catch {
+        port_bytes.BytesError.InvalidUtf16 | port_bytes.BytesError.UnexpectedEof => fail .InvalidUtf16
+        _ => fail .InvalidUtf8
+    }
+}
+
+/// Read a NUL-terminated UTF-16LE string bounded to `max_units` code units
+/// (including NUL), replacing unpaired surrogates with U+FFFD.
+pub fn rd_utf16_le_lossy_bounded(
+    addr: u64,
+    max_units: u64,
+) -> str needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    let units = rd_utf16_le_units_bounded(addr, max_units)?
+    let raw = units_to_le_bytes(units.view_of())
+    try {
+        port_bytes.decode_utf16_le_lossy(raw.view_of())?
+    } catch {
+        _ => fail .InvalidUtf16
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guest stack helpers and Win64 argument readers
+// ---------------------------------------------------------------------------
+
+/// Push `val` onto `cpu`'s guest stack (`RSP -= 8; [RSP] = val`), returning the
+/// new `RSP`. Rejects null or underflowing stacks without mutating `cpu`.
+pub fn push_u64(
+    mut cpu: x86_cpu.Cpu,
+    val: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+    if rsp == 0u64 {
+        fail .NullStack
+    }
+    if rsp <= 8u64 {
+        fail .StackUnderflow
+    }
+    let new_rsp = rsp - 8u64
+    wr_u64(new_rsp, val)?
+    cpu.write_gpr(.RSP, new_rsp)
+    new_rsp
+}
+
+/// Pop a 64-bit value from `cpu`'s guest stack (`val = [RSP]; RSP += 8`).
+/// Rejects null or overflowing stacks without mutating `cpu`.
+pub fn pop_u64(
+    mut cpu: x86_cpu.Cpu,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+    if rsp == 0u64 {
+        fail .NullStack
+    }
+    let next_rsp = add_u64(rsp, 8u64)?
+    let val = rd_u64(rsp)?
+    cpu.write_gpr(.RSP, next_rsp)
+    val
+}
+
+/// Read Win64 integer/pointer argument `idx` (`0..=N`), selecting `[RSP + 0x28 + (idx-4)*8]`
+/// when `has_ret_addr` is `true` (guest function entry after `CALL`) or `[RSP + 0x20 + (idx-4)*8]`
+/// when `false` (`x86_interp`'s `InterpStop.HostCall` convention).
+pub fn read_win64_arg_at(
+    cpu: x86_cpu.Cpu,
+    idx: u64,
+    has_ret_addr: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    match idx {
+        0u64 => cpu.gpr[x86_cpu.GPR_RCX]
+        1u64 => cpu.gpr[x86_cpu.GPR_RDX]
+        2u64 => cpu.gpr[x86_cpu.GPR_R8]
+        3u64 => cpu.gpr[x86_cpu.GPR_R9]
+        _ => {
+            let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+            if rsp == 0u64 {
+                fail .NullStack
+            }
+            let base_off = if has_ret_addr {
+                WIN64_STACK_ARG_OFFSET_WITH_RET
+            } else {
+                WIN64_STACK_ARG_OFFSET_HOST_CALL
+            }
+            let slot_off = mul_u64(idx - 4u64, 8u64)?
+            let off = add_u64(base_off, slot_off)?
+            let addr = add_u64(rsp, off)?
+            rd_u64(addr)?
+        }
+    }
+}
+
+/// Read Win64 integer/pointer argument `idx` (`0..=N`) inside a host callback
+/// matching `x86_interp.InterpStop.HostCall`:
+/// - `0` -> `RCX`, `1` -> `RDX`, `2` -> `R8`, `3` -> `R9`
+/// - `idx >= 4` -> `[RSP + 0x20 + (idx - 4) * 8]` (no return address on stack;
+///   both direct `call` and tail `jmp`/`jcc` leave `RSP` pointing at shadow space).
+pub fn read_win64_arg(
+    cpu: x86_cpu.Cpu,
+    idx: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    read_win64_arg_at(cpu, idx, false)?
+}
+
+/// Read Win64 integer/pointer argument `idx` (`0..=N`) at a guest function's
+/// entry point where the return address is currently pushed at `[RSP]`
+/// (`idx >= 4` -> `[RSP + 0x28 + (idx - 4) * 8]`).
+pub fn read_win64_arg_with_ret(
+    cpu: x86_cpu.Cpu,
+    idx: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    read_win64_arg_at(cpu, idx, true)?
+}
+
+/// Read Win64 integer/pointer argument `idx` (`0..=N`) directly from a raw
+/// `x86_cpu.Cpu` buffer (for anchored `@c_fn` host callbacks holding `cpu_addr`),
+/// using `x86_interp`'s `HostCall` convention (`[RSP + 0x20 + (idx - 4) * 8]`).
+pub fn read_win64_arg_raw(
+    cpu_addr: u64,
+    idx: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    check_guest_range(cpu_addr, x86_cpu.CPU_SIZE_BYTES)?
+    match idx {
+        0u64 => rd_u64(cpu_addr + x86_cpu.GPR_RCX * 8u64)?
+        1u64 => rd_u64(cpu_addr + x86_cpu.GPR_RDX * 8u64)?
+        2u64 => rd_u64(cpu_addr + x86_cpu.GPR_R8 * 8u64)?
+        3u64 => rd_u64(cpu_addr + x86_cpu.GPR_R9 * 8u64)?
+        _ => {
+            let rsp = rd_u64(cpu_addr + x86_cpu.GPR_RSP * 8u64)?
+            if rsp == 0u64 {
+                fail .NullStack
+            }
+            let slot_off = mul_u64(idx - 4u64, 8u64)?
+            let off = add_u64(WIN64_STACK_ARG_OFFSET_HOST_CALL, slot_off)?
+            let addr = add_u64(rsp, off)?
+            rd_u64(addr)?
+        }
+    }
+}
+
+/// Read Win64 floating-point/vector argument register `XMM[idx]` (`idx < 4`) as `(lo, hi)`.
+pub fn read_win64_xmm_arg(cpu: x86_cpu.Cpu, idx: u8) -> Option<(u64, u64)> {
+    if idx < 4u8 {
+        .Some(cpu.xmm_get(idx))
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Raw `x86_cpu.Cpu` serialization and explicit value copies
+// ---------------------------------------------------------------------------
+
+priv fn bool_to_u8(v: bool) -> u8 {
+    if v { 1u8 } else { 0u8 }
+}
+
+/// Zero-allocation field-by-field copy of a `x86_cpu.Cpu`.
+pub fn clone_cpu(c: x86_cpu.Cpu) -> x86_cpu.Cpu {
+    let jx = x86_cpu.JitScratch {
+        budget: c.jx.budget
+        target: c.jx.target
+        table: c.jx.table
+        mul: c.jx.mul
+        codegen: c.jx.codegen
+        atomic_locks: c.jx.atomic_locks
+        x87_state: c.jx.x87_state
+        teb: c.jx.teb
+        ctx_sp: c.jx.ctx_sp
+        ctx_blocks: c.jx.ctx_blocks
+        ctx_prof: c.jx.ctx_prof
+        ctx_entry: c.jx.ctx_entry
+        ctx_vagen: c.jx.ctx_vagen
+        ras: c.jx.ras
+        ctx_ras_cell: c.jx.ctx_ras_cell
+        aot_dir: c.jx.aot_dir
+        aot_probe_hits: c.jx.aot_probe_hits
+        tsc_mode: c.jx.tsc_mode
+        lb_on: c.jx.lb_on
+        pad_dirty: c.jx.pad_dirty
+        mxcsr: c.jx.mxcsr
+        host_fpcr: c.jx.host_fpcr
+        x87_helpers: c.jx.x87_helpers
+        avx512_state: c.jx.avx512_state
+        avx512_helper: c.jx.avx512_helper
+        entropy_fn: c.jx.entropy_fn
+        sys_helpers: c.jx.sys_helpers
+        x87_cw: c.jx.x87_cw
+        ic_table: c.jx.ic_table
+        switch_yield_ctr: c.jx.switch_yield_ctr
+        plain_call_hits: c.jx.plain_call_hits
+        ymm_dirty: c.jx.ymm_dirty
+        zmm_hi_dirty: c.jx.zmm_hi_dirty
+    }
+    x86_cpu.Cpu {
+        gpr: c.gpr
+        xmm: c.xmm
+        ymm_hi: c.ymm_hi
+        rip: c.rip
+        cf: c.cf
+        zf: c.zf
+        sf: c.sf
+        of: c.of
+        pfv: c.pfv
+        df: c.df
+        last_bits: c.last_bits
+        jx: move jx
+    }
+}
+
+/// Zero-allocation field-by-field copy of an `x86_ir.DecodedInsn`.
+pub fn clone_decoded_insn(ins: x86_ir.DecodedInsn) -> x86_ir.DecodedInsn {
+    x86_ir.DecodedInsn {
+        ip: ins.ip
+        len: ins.len
+        mnemonic: ins.mnemonic
+        op_count: ins.op_count
+        ops: ins.ops
+        flow: ins.flow
+        cond: ins.cond
+        flags: ins.flags
+        op_size_bits: ins.op_size_bits
+        addr_size_bits: ins.addr_size_bits
+        gpr_read_mask: ins.gpr_read_mask
+        gpr_write_mask: ins.gpr_write_mask
+        flag_read_mask: ins.flag_read_mask
+        flag_write_mask: ins.flag_write_mask
+        rounding_control: ins.rounding_control
+    }
+}
+
+/// Serialize `cpu` byte-for-byte into raw memory at `addr` matching `x86_cpu.OFF_*`
+/// (`CPU_SIZE_BYTES = 0x390` bytes, unaligned-safe single bulk copy).
+pub fn write_cpu_raw(
+    addr: u64,
+    cpu: x86_cpu.Cpu,
+) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    check_guest_range(addr, x86_cpu.CPU_SIZE_BYTES)?
+    let buf: [u8; 0x390] = [0u8; 0x390]
+    for i in 0u64..16u64 {
+        std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_GPR + i * 8u64, cpu.gpr[i])
+    }
+    for i in 0u64..32u64 {
+        std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_XMM + i * 8u64, cpu.xmm[i])
+        std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_YMM_HI + i * 8u64, cpu.ymm_hi[i])
+    }
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_RIP, cpu.rip)
+    buf[x86_cpu.OFF_CF] = bool_to_u8(cpu.cf)
+    buf[x86_cpu.OFF_ZF] = bool_to_u8(cpu.zf)
+    buf[x86_cpu.OFF_SF] = bool_to_u8(cpu.sf)
+    buf[x86_cpu.OFF_OF] = bool_to_u8(cpu.of)
+    buf[x86_cpu.OFF_PFV] = cpu.pfv
+    buf[x86_cpu.OFF_DF] = bool_to_u8(cpu.df)
+    for i in 0u64..16u64 {
+        buf[x86_cpu.OFF_LAST_BITS + i] = cpu.last_bits[i]
+    }
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_BUDGET, cpu.jx.budget.cast_unsigned())
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_TARGET, cpu.jx.target)
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_TABLE, cpu.jx.table)
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_MUL, cpu.jx.mul)
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_CODEGEN, cpu.jx.codegen)
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_ATOMIC_LOCKS, cpu.jx.atomic_locks)
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_X87_STATE, cpu.jx.x87_state)
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_TEB, cpu.jx.teb)
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_CTX_SP, cpu.jx.ctx_sp)
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_CTX_BLOCKS, cpu.jx.ctx_blocks)
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_CTX_PROF, cpu.jx.ctx_prof)
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_CTX_ENTRY, cpu.jx.ctx_entry)
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_CTX_VAGEN, cpu.jx.ctx_vagen)
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_RAS, cpu.jx.ras)
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_CTX_RAS_CELL, cpu.jx.ctx_ras_cell)
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_AOT_DIR, cpu.jx.aot_dir)
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_AOT_PROBE_HITS, cpu.jx.aot_probe_hits)
+    buf[x86_cpu.OFF_TSC_MODE] = cpu.jx.tsc_mode
+    buf[x86_cpu.OFF_LB_ON] = cpu.jx.lb_on
+    std.bytes.store_u16_le_slice(mut buf, x86_cpu.OFF_JX + x86_cpu.OFF_JX_PAD_DIRTY, cpu.jx.pad_dirty)
+    std.bytes.store_u32_le_slice(mut buf, x86_cpu.OFF_MXCSR, cpu.jx.mxcsr)
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_HOST_FPCR, cpu.jx.host_fpcr)
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_X87_HELPERS, cpu.jx.x87_helpers)
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_AVX512_STATE, cpu.jx.avx512_state)
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_AVX512_HELPER, cpu.jx.avx512_helper)
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_ENTROPY_FN, cpu.jx.entropy_fn)
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_SYS_HELPERS, cpu.jx.sys_helpers)
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_X87_CW, cpu.jx.x87_cw)
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_IC_TABLE, cpu.jx.ic_table)
+    std.bytes.store_u32_le_slice(mut buf, x86_cpu.OFF_SWITCH_YIELD_CTR, cpu.jx.switch_yield_ctr)
+    std.bytes.store_u64_le_slice(mut buf, x86_cpu.OFF_PLAIN_CALL_HITS, cpu.jx.plain_call_hits)
+    std.bytes.store_u16_le_slice(mut buf, x86_cpu.OFF_YMM_DIRTY, cpu.jx.ymm_dirty)
+    std.bytes.store_u16_le_slice(mut buf, x86_cpu.OFF_ZMM_HI_DIRTY, cpu.jx.zmm_hi_dirty)
+    port_guest_mem.GuestMemSys.write_from(addr, buf, x86_cpu.CPU_SIZE_BYTES)
+}
+
+/// Deserialize a raw `x86_cpu.Cpu` (`CPU_SIZE_BYTES = 0x390` bytes, unaligned-safe).
+pub fn read_cpu_raw(addr: u64) -> x86_cpu.Cpu needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    check_guest_range(addr, x86_cpu.CPU_SIZE_BYTES)?
+    let buf: [u8; 0x390] = [0u8; 0x390]
+    port_guest_mem.GuestMemSys.read_into(addr, mut buf, x86_cpu.CPU_SIZE_BYTES)
+    let out = x86_cpu.Cpu.new()
+    for i in 0u64..16u64 {
+        out.gpr[i] = std.bytes.load_u64_le(buf, x86_cpu.OFF_GPR + i * 8u64)
+    }
+    for i in 0u64..32u64 {
+        out.xmm[i] = std.bytes.load_u64_le(buf, x86_cpu.OFF_XMM + i * 8u64)
+        out.ymm_hi[i] = std.bytes.load_u64_le(buf, x86_cpu.OFF_YMM_HI + i * 8u64)
+    }
+    out.rip = std.bytes.load_u64_le(buf, x86_cpu.OFF_RIP)
+    out.cf = buf[x86_cpu.OFF_CF] != 0u8
+    out.zf = buf[x86_cpu.OFF_ZF] != 0u8
+    out.sf = buf[x86_cpu.OFF_SF] != 0u8
+    out.of = buf[x86_cpu.OFF_OF] != 0u8
+    out.pfv = buf[x86_cpu.OFF_PFV]
+    out.df = buf[x86_cpu.OFF_DF] != 0u8
+    for i in 0u64..16u64 {
+        out.last_bits[i] = buf[x86_cpu.OFF_LAST_BITS + i]
+    }
+    out.jx.budget = std.bytes.load_u64_le(buf, x86_cpu.OFF_BUDGET).cast_signed()
+    out.jx.target = std.bytes.load_u64_le(buf, x86_cpu.OFF_TARGET)
+    out.jx.table = std.bytes.load_u64_le(buf, x86_cpu.OFF_TABLE)
+    out.jx.mul = std.bytes.load_u64_le(buf, x86_cpu.OFF_MUL)
+    out.jx.codegen = std.bytes.load_u64_le(buf, x86_cpu.OFF_CODEGEN)
+    out.jx.atomic_locks = std.bytes.load_u64_le(buf, x86_cpu.OFF_ATOMIC_LOCKS)
+    out.jx.x87_state = std.bytes.load_u64_le(buf, x86_cpu.OFF_X87_STATE)
+    out.jx.teb = std.bytes.load_u64_le(buf, x86_cpu.OFF_TEB)
+    out.jx.ctx_sp = std.bytes.load_u64_le(buf, x86_cpu.OFF_CTX_SP)
+    out.jx.ctx_blocks = std.bytes.load_u64_le(buf, x86_cpu.OFF_CTX_BLOCKS)
+    out.jx.ctx_prof = std.bytes.load_u64_le(buf, x86_cpu.OFF_CTX_PROF)
+    out.jx.ctx_entry = std.bytes.load_u64_le(buf, x86_cpu.OFF_CTX_ENTRY)
+    out.jx.ctx_vagen = std.bytes.load_u64_le(buf, x86_cpu.OFF_CTX_VAGEN)
+    out.jx.ras = std.bytes.load_u64_le(buf, x86_cpu.OFF_RAS)
+    out.jx.ctx_ras_cell = std.bytes.load_u64_le(buf, x86_cpu.OFF_CTX_RAS_CELL)
+    out.jx.aot_dir = std.bytes.load_u64_le(buf, x86_cpu.OFF_AOT_DIR)
+    out.jx.aot_probe_hits = std.bytes.load_u64_le(buf, x86_cpu.OFF_AOT_PROBE_HITS)
+    out.jx.tsc_mode = buf[x86_cpu.OFF_TSC_MODE]
+    out.jx.lb_on = buf[x86_cpu.OFF_LB_ON]
+    out.jx.pad_dirty = std.bytes.load_u16_le(buf, x86_cpu.OFF_JX + x86_cpu.OFF_JX_PAD_DIRTY)
+    out.jx.mxcsr = std.bytes.load_u32_le(buf, x86_cpu.OFF_MXCSR)
+    out.jx.host_fpcr = std.bytes.load_u64_le(buf, x86_cpu.OFF_HOST_FPCR)
+    out.jx.x87_helpers = std.bytes.load_u64_le(buf, x86_cpu.OFF_X87_HELPERS)
+    out.jx.avx512_state = std.bytes.load_u64_le(buf, x86_cpu.OFF_AVX512_STATE)
+    out.jx.avx512_helper = std.bytes.load_u64_le(buf, x86_cpu.OFF_AVX512_HELPER)
+    out.jx.entropy_fn = std.bytes.load_u64_le(buf, x86_cpu.OFF_ENTROPY_FN)
+    out.jx.sys_helpers = std.bytes.load_u64_le(buf, x86_cpu.OFF_SYS_HELPERS)
+    out.jx.x87_cw = std.bytes.load_u64_le(buf, x86_cpu.OFF_X87_CW)
+    out.jx.ic_table = std.bytes.load_u64_le(buf, x86_cpu.OFF_IC_TABLE)
+    out.jx.switch_yield_ctr = std.bytes.load_u32_le(buf, x86_cpu.OFF_SWITCH_YIELD_CTR)
+    out.jx.plain_call_hits = std.bytes.load_u64_le(buf, x86_cpu.OFF_PLAIN_CALL_HITS)
+    out.jx.ymm_dirty = std.bytes.load_u16_le(buf, x86_cpu.OFF_YMM_DIRTY)
+    out.jx.zmm_hi_dirty = std.bytes.load_u16_le(buf, x86_cpu.OFF_ZMM_HI_DIRTY)
+    out
+}
+
+/// Convert `cpu` into a Win64 `CONTEXT_FULL` structure via `x86_eh.build_callout_context`.
+pub fn cpu_to_context(cpu: x86_cpu.Cpu) -> win32_abi_core.Context {
+    let xmm: [win32_abi_core.M128A; 16] = [win32_abi_core.M128A.zero(); 16]
+    for i in 0u64..16u64 {
+        xmm[i] = win32_abi_core.M128A {
+            low: cpu.xmm[i * 2u64]
+            high: cpu.xmm[i * 2u64 + 1u64]
+        }
+    }
+    x86_eh.build_callout_context(cpu.gpr, xmm, cpu.rip, cpu.rflags(), cpu.mxcsr())
+}

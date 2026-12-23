@@ -1,0 +1,350 @@
+/// Per-thread `CallCtx` tracking, nested `CUR_CPU`/`CALL_CTX` TLS save/restore,
+/// raw `CallSlot` layout (embedding `CallCtx`, `HostCallPacket`, `x86_eh.AnchorNode`,
+/// and `x86_cpu.Cpu`), and C-ABI `HostCallPacket` accessors for anchored callbacks.
+namespace x86_exec
+
+// ---------------------------------------------------------------------------
+// Raw `CallSlot` layout (2048 bytes per nesting level, 16-byte aligned)
+// ---------------------------------------------------------------------------
+
+/// Byte size of one serialized `CallCtx` record (`8 * u64 = 0x40`).
+pub const CALL_CTX_SIZE: u64 = 0x40u64
+
+pub const CALL_CTX_OFF_DEPTH: u64 = 0x00u64
+pub const CALL_CTX_OFF_TEB: u64 = 0x08u64
+pub const CALL_CTX_OFF_SENTINEL: u64 = 0x10u64
+pub const CALL_CTX_OFF_BUDGET: u64 = 0x18u64
+pub const CALL_CTX_OFF_STEPS: u64 = 0x20u64
+pub const CALL_CTX_OFF_ENTRY_RIP: u64 = 0x28u64
+pub const CALL_CTX_OFF_PREV_CTX: u64 = 0x30u64
+pub const CALL_CTX_OFF_PREV_CPU: u64 = 0x38u64
+
+/// Byte offset of `HostCallPacket` within a `CallSlot` (16-byte aligned).
+pub const CALL_SLOT_OFF_PACKET: u64 = 0x40u64
+
+/// Byte size of `HostCallPacket` (`0x70` = 112 bytes).
+pub const HOST_CALL_PKT_SIZE: u64 = 0x70u64
+
+/// Byte offset of the embedded `x86_eh.AnchorNode` (`0xD0` bytes, 16-byte aligned).
+pub const CALL_SLOT_OFF_ANCHOR: u64 = 0x100u64
+
+/// Byte offset of the embedded `x86_cpu.Cpu` (`0x390` bytes, 16-byte aligned).
+pub const CALL_SLOT_OFF_CPU: u64 = 0x200u64
+
+/// Total stride of one `CallSlot` inside a thread's call-slot arena (`2048` bytes).
+pub const CALL_SLOT_STRIDE: u64 = 0x800u64
+
+/// Default number of nested `CallSlot`s allocated per top-level arena (`128 KiB`).
+pub const DEFAULT_CALL_ARENA_SLOTS: u64 = 64u64
+
+// `HostCallPacket` field offsets.
+pub const PKT_OFF_TARGET_VA: u64 = 0x00u64
+pub const PKT_OFF_RETURN_RIP: u64 = 0x08u64
+pub const PKT_OFF_CALL_RIP: u64 = 0x10u64
+pub const PKT_OFF_HOOK_ID: u64 = 0x18u64
+pub const PKT_OFF_CPU_ADDR: u64 = 0x20u64
+pub const PKT_OFF_CALL_CTX_ADDR: u64 = 0x28u64
+pub const PKT_OFF_USER_CTX: u64 = 0x30u64
+pub const PKT_OFF_ANCHOR_ADDR: u64 = 0x38u64
+pub const PKT_OFF_OUTCOME_TAG: u64 = 0x40u64
+pub const PKT_OFF_OUTCOME_U32: u64 = 0x44u64
+pub const PKT_OFF_OUTCOME_U64_0: u64 = 0x48u64
+pub const PKT_OFF_OUTCOME_U64_1: u64 = 0x50u64
+pub const PKT_OFF_OUTCOME_U64_2: u64 = 0x58u64
+
+/// `HostCallPacket.outcome_tag` encodings.
+pub const OUTCOME_TAG_UNSET: u32 = 0u32
+pub const OUTCOME_TAG_RETURN: u32 = 1u32
+pub const OUTCOME_TAG_RETURN_XMM: u32 = 2u32
+pub const OUTCOME_TAG_RETURN_CPU: u32 = 3u32
+pub const OUTCOME_TAG_REDIRECT: u32 = 4u32
+pub const OUTCOME_TAG_EXIT: u32 = 5u32
+pub const OUTCOME_TAG_FAULT: u32 = 6u32
+pub const OUTCOME_TAG_UNWIND: u32 = 7u32
+
+// ---------------------------------------------------------------------------
+// `CallCtx` & `SavedTls`
+// ---------------------------------------------------------------------------
+
+/// Metadata for one active `ExecEngine.call_guest*` invocation on the current thread.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct CallCtx {
+    pub depth: u64 = 0u64
+    pub teb: u64 = 0u64
+    pub return_sentinel: u64 = 0u64
+    pub step_budget: u64 = 0u64
+    pub steps_executed: u64 = 0u64
+    pub entry_rip: u64 = 0u64
+    pub prev_call_ctx: u64 = 0u64
+    pub prev_cur_cpu: u64 = 0u64
+}
+
+/// Construct a zeroed `CallCtx`.
+pub fn CallCtx.zeroed() -> CallCtx {
+    CallCtx {
+        depth: 0u64
+        teb: 0u64
+        return_sentinel: 0u64
+        step_budget: 0u64
+        steps_executed: 0u64
+        entry_rip: 0u64
+        prev_call_ctx: 0u64
+        prev_cur_cpu: 0u64
+    }
+}
+
+/// Construct a `CallCtx` for a new invocation using `teb`, `return_sentinel`,
+/// `step_budget`, and `entry_rip` (with `depth = 0`, filled by `enter_tls`).
+pub fn CallCtx.new(teb: u64, return_sentinel: u64, step_budget: u64, entry_rip: u64) -> CallCtx {
+    CallCtx {
+        depth: 0u64
+        teb
+        return_sentinel
+        step_budget
+        steps_executed: 0u64
+        entry_rip
+        prev_call_ctx: 0u64
+        prev_cur_cpu: 0u64
+    }
+}
+
+/// Serialize `ctx` into `CALL_CTX_SIZE` bytes at `addr` (unaligned-safe).
+pub fn CallCtx.write_raw(
+    ctx: CallCtx,
+    addr: u64,
+) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    check_guest_range(addr, CALL_CTX_SIZE)?
+    let buf: [u8; 0x40] = [0u8; 0x40]
+    std.bytes.store_u64_le_slice(mut buf, CALL_CTX_OFF_DEPTH, ctx.depth)
+    std.bytes.store_u64_le_slice(mut buf, CALL_CTX_OFF_TEB, ctx.teb)
+    std.bytes.store_u64_le_slice(mut buf, CALL_CTX_OFF_SENTINEL, ctx.return_sentinel)
+    std.bytes.store_u64_le_slice(mut buf, CALL_CTX_OFF_BUDGET, ctx.step_budget)
+    std.bytes.store_u64_le_slice(mut buf, CALL_CTX_OFF_STEPS, ctx.steps_executed)
+    std.bytes.store_u64_le_slice(mut buf, CALL_CTX_OFF_ENTRY_RIP, ctx.entry_rip)
+    std.bytes.store_u64_le_slice(mut buf, CALL_CTX_OFF_PREV_CTX, ctx.prev_call_ctx)
+    std.bytes.store_u64_le_slice(mut buf, CALL_CTX_OFF_PREV_CPU, ctx.prev_cur_cpu)
+    port_guest_mem.GuestMemSys.write_from(addr, buf, CALL_CTX_SIZE)
+}
+
+/// Deserialize a `CallCtx` from `CALL_CTX_SIZE` bytes at `addr` (unaligned-safe).
+pub fn CallCtx.read_raw(addr: u64) -> CallCtx needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    check_guest_range(addr, CALL_CTX_SIZE)?
+    let buf: [u8; 0x40] = [0u8; 0x40]
+    port_guest_mem.GuestMemSys.read_into(addr, mut buf, CALL_CTX_SIZE)
+    CallCtx {
+        depth: std.bytes.load_u64_le(buf, CALL_CTX_OFF_DEPTH)
+        teb: std.bytes.load_u64_le(buf, CALL_CTX_OFF_TEB)
+        return_sentinel: std.bytes.load_u64_le(buf, CALL_CTX_OFF_SENTINEL)
+        step_budget: std.bytes.load_u64_le(buf, CALL_CTX_OFF_BUDGET)
+        steps_executed: std.bytes.load_u64_le(buf, CALL_CTX_OFF_STEPS)
+        entry_rip: std.bytes.load_u64_le(buf, CALL_CTX_OFF_ENTRY_RIP)
+        prev_call_ctx: std.bytes.load_u64_le(buf, CALL_CTX_OFF_PREV_CTX)
+        prev_cur_cpu: std.bytes.load_u64_le(buf, CALL_CTX_OFF_PREV_CPU)
+    }
+}
+
+/// Snapshot of the `port_guest_mem` fast TLS slots modified while a `CallCtx` is active.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct SavedTls {
+    pub cur_cpu: u64 = 0u64
+    pub call_ctx: u64 = 0u64
+    pub depth: u64 = 0u64
+    pub arena: u64 = 0u64
+    pub arena_cap: u64 = 0u64
+}
+
+/// Capture the current thread's `x86_exec`-managed TLS slots (`1`, `2`, `4`, `5`, `6`).
+pub fn SavedTls.capture() -> SavedTls needs { port_guest_mem.GuestMemSys } {
+    SavedTls {
+        cur_cpu: port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CUR_CPU)
+        call_ctx: port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CALL_CTX)
+        depth: port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CALL_DEPTH)
+        arena: port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CALL_ARENA)
+        arena_cap: port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CALL_ARENA_CAP)
+    }
+}
+
+/// Restore the thread's `x86_exec`-managed TLS slots to `saved`.
+pub fn SavedTls.restore(saved: SavedTls) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CUR_CPU, saved.cur_cpu)
+    port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_CTX, saved.call_ctx)
+    port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_DEPTH, saved.depth)
+    port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_ARENA, saved.arena)
+    port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_ARENA_CAP, saved.arena_cap)
+}
+
+/// Publish `(cpu_addr, ctx_addr)` into TLS, updating `ctx.depth`, `ctx.prev_call_ctx`,
+/// and `ctx.prev_cur_cpu`, writing `ctx` to `ctx_addr`, and returning the prior `SavedTls`.
+pub fn CallCtx.enter_tls(
+    mut ctx: CallCtx,
+    ctx_addr: u64,
+    cpu_addr: u64,
+) -> SavedTls needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    check_aligned_range(ctx_addr, CALL_CTX_SIZE, 16u64)?
+    check_aligned_range(cpu_addr, x86_cpu.CPU_SIZE_BYTES, 16u64)?
+    let saved = SavedTls.capture()
+    let next_depth = add_u64(saved.depth, 1u64)?
+    ctx.depth = next_depth
+    ctx.prev_call_ctx = saved.call_ctx
+    ctx.prev_cur_cpu = saved.cur_cpu
+    ctx.write_raw(ctx_addr)?
+    port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CUR_CPU, cpu_addr)
+    port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_CTX, ctx_addr)
+    port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_DEPTH, next_depth)
+    saved
+}
+
+/// Return the calling thread's current TEB VA (`TLS_SLOT_TEB = 0`, read-only).
+pub fn current_teb() -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_TEB)
+}
+
+/// Return the calling thread's innermost active raw `Cpu` VA (`0` = none).
+pub fn current_cpu_addr() -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CUR_CPU)
+}
+
+/// Return the calling thread's innermost active raw `CallCtx` VA (`0` = none).
+pub fn current_call_ctx_addr() -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CALL_CTX)
+}
+
+/// Return the calling thread's active `call_guest*` nesting depth (`0` = idle).
+pub fn current_call_depth() -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CALL_DEPTH)
+}
+
+/// Read the calling thread's innermost active `CallCtx`, or `.None` when idle.
+pub fn current_call_ctx() -> Option<CallCtx> needs { port_guest_mem.GuestMemSys } {
+    let addr = current_call_ctx_addr()
+    if addr == 0u64 {
+        return .None
+    }
+    (try CallCtx.read_raw(addr)).ok()
+}
+
+// ---------------------------------------------------------------------------
+// `HostCallPacket` raw readers and outcome writers (for anchored `@c_fn`s)
+// ---------------------------------------------------------------------------
+
+priv fn init_host_call_packet(
+    pkt_addr: u64,
+    call: HostCall,
+    cpu_addr: u64,
+    ctx_addr: u64,
+    user_ctx: u64,
+    anchor_addr: u64,
+) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    check_aligned_range(pkt_addr, HOST_CALL_PKT_SIZE, 16u64)?
+    let buf: [u8; 0x70] = [0u8; 0x70]
+    std.bytes.store_u64_le_slice(mut buf, PKT_OFF_TARGET_VA, call.target_va)
+    std.bytes.store_u64_le_slice(mut buf, PKT_OFF_RETURN_RIP, call.return_rip)
+    std.bytes.store_u64_le_slice(mut buf, PKT_OFF_CALL_RIP, call.call_rip)
+    std.bytes.store_u64_le_slice(mut buf, PKT_OFF_HOOK_ID, call.hook_id.raw)
+    std.bytes.store_u64_le_slice(mut buf, PKT_OFF_CPU_ADDR, cpu_addr)
+    std.bytes.store_u64_le_slice(mut buf, PKT_OFF_CALL_CTX_ADDR, ctx_addr)
+    std.bytes.store_u64_le_slice(mut buf, PKT_OFF_USER_CTX, user_ctx)
+    std.bytes.store_u64_le_slice(mut buf, PKT_OFF_ANCHOR_ADDR, anchor_addr)
+    std.bytes.store_u32_le_slice(mut buf, PKT_OFF_OUTCOME_TAG, OUTCOME_TAG_UNSET)
+    port_guest_mem.GuestMemSys.write_from(pkt_addr, buf, HOST_CALL_PKT_SIZE)
+}
+
+pub fn pkt_target_va(pkt_addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OFF_TARGET_VA)
+}
+
+pub fn pkt_return_rip(pkt_addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OFF_RETURN_RIP)
+}
+
+pub fn pkt_call_rip(pkt_addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OFF_CALL_RIP)
+}
+
+pub fn pkt_hook_id(pkt_addr: u64) -> HookId needs { port_guest_mem.GuestMemSys } {
+    HookId { raw: port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OFF_HOOK_ID) }
+}
+
+pub fn pkt_cpu_addr(pkt_addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OFF_CPU_ADDR)
+}
+
+pub fn pkt_call_ctx_addr(pkt_addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OFF_CALL_CTX_ADDR)
+}
+
+pub fn pkt_user_ctx(pkt_addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OFF_USER_CTX)
+}
+
+pub fn pkt_anchor_addr(pkt_addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OFF_ANCHOR_ADDR)
+}
+
+pub fn pkt_return_rax(pkt_addr: u64, rax: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_OFF_OUTCOME_U64_0, rax)
+    port_guest_mem.GuestMemSys.wr_u32(pkt_addr + PKT_OFF_OUTCOME_TAG, OUTCOME_TAG_RETURN)
+}
+
+pub fn pkt_return_xmm(
+    pkt_addr: u64,
+    rax: u64,
+    xmm0_lo: u64,
+    xmm0_hi: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_OFF_OUTCOME_U64_0, rax)
+    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_OFF_OUTCOME_U64_1, xmm0_lo)
+    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_OFF_OUTCOME_U64_2, xmm0_hi)
+    port_guest_mem.GuestMemSys.wr_u32(pkt_addr + PKT_OFF_OUTCOME_TAG, OUTCOME_TAG_RETURN_XMM)
+}
+
+pub fn pkt_return_cpu(pkt_addr: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(pkt_addr + PKT_OFF_OUTCOME_TAG, OUTCOME_TAG_RETURN_CPU)
+}
+
+pub fn pkt_redirect(pkt_addr: u64, new_rip: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_OFF_OUTCOME_U64_0, new_rip)
+    port_guest_mem.GuestMemSys.wr_u32(pkt_addr + PKT_OFF_OUTCOME_TAG, OUTCOME_TAG_REDIRECT)
+}
+
+pub fn pkt_exit(pkt_addr: u64, code: u32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(pkt_addr + PKT_OFF_OUTCOME_U32, code)
+    port_guest_mem.GuestMemSys.wr_u32(pkt_addr + PKT_OFF_OUTCOME_TAG, OUTCOME_TAG_EXIT)
+}
+
+pub fn pkt_fault(pkt_addr: u64, status: u32, addr: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(pkt_addr + PKT_OFF_OUTCOME_U32, status)
+    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_OFF_OUTCOME_U64_0, addr)
+    port_guest_mem.GuestMemSys.wr_u32(pkt_addr + PKT_OFF_OUTCOME_TAG, OUTCOME_TAG_FAULT)
+}
+
+pub fn pkt_unwind(pkt_addr: u64, code: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_OFF_OUTCOME_U64_0, code)
+    port_guest_mem.GuestMemSys.wr_u32(pkt_addr + PKT_OFF_OUTCOME_TAG, OUTCOME_TAG_UNWIND)
+}
+
+/// Read the `HostCallOutcome` written by an anchored callback into `pkt_addr`.
+/// Fails with `InvalidHostOutcome` when `outcome_tag` was left `0` (`UNSET`) or unknown.
+pub fn pkt_read_outcome(
+    pkt_addr: u64,
+) -> HostCallOutcome needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    check_guest_range(pkt_addr, HOST_CALL_PKT_SIZE)?
+    let tag = port_guest_mem.GuestMemSys.rd_u32(pkt_addr + PKT_OFF_OUTCOME_TAG)
+    match tag {
+        1u32 => .Return { rax: port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OFF_OUTCOME_U64_0) }
+        2u32 => .ReturnXmm {
+            rax: port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OFF_OUTCOME_U64_0)
+            xmm0_lo: port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OFF_OUTCOME_U64_1)
+            xmm0_hi: port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OFF_OUTCOME_U64_2)
+        }
+        3u32 => .ReturnCpu
+        4u32 => .Redirect { new_rip: port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OFF_OUTCOME_U64_0) }
+        5u32 => .Exit { code: port_guest_mem.GuestMemSys.rd_u32(pkt_addr + PKT_OFF_OUTCOME_U32) }
+        6u32 => .Fault {
+            status: port_guest_mem.GuestMemSys.rd_u32(pkt_addr + PKT_OFF_OUTCOME_U32)
+            addr: port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OFF_OUTCOME_U64_0)
+        }
+        7u32 => .Unwind { code: port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OFF_OUTCOME_U64_0) }
+        _ => fail .InvalidHostOutcome { tag }
+    }
+}

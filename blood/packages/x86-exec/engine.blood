@@ -1,0 +1,689 @@
+/// `ExecEngine`: Win64 call-frame construction, interpreter execution loop over
+/// `DecodeCache` + `x86_decode_mini` + `x86_interp`, `CallCtx` TLS save/restore,
+/// re-entrant invocation, and `x86_eh.anchor_enter_chained` host callouts.
+///
+/// # Note on Blood `0.0.19` Closures and `x86_eh.anchor_enter_chained`
+///
+/// `x86_eh.anchor_enter_chained` accepts a C-ABI `std.ffi.CFn<fn(u64) -> ()>` entry
+/// point, and Blood `0.0.19` closures are strictly second-class (cannot be stored or
+/// converted to `CFn`). Because `x86_interp` itself never performs non-local jumps,
+/// non-local unwinds (`anchor_jump` / `RtlUnwindEx`) can only originate inside a host
+/// callback. `ExecEngine` therefore supports both:
+/// - `call_guest_anchored` / `call_guest_registered` (and `HostCallOutcome.CallAnchored`
+///   returned from `call_guest`), which run every `@c_fn` host callback directly inside
+///   a live `x86_eh.anchor_enter_chained` frame and convert any non-local `anchor_jump`
+///   into `ExecStop.Unwound { code, steps }` while restoring all TLS slots; and
+/// - `call_guest`, which accepts an ergonomic Blood closure handler (returning
+///   `HostCallOutcome.Unwind { code }` for cooperative unwinds, or
+///   `HostCallOutcome.CallAnchored` to enter an anchored C-ABI callback).
+namespace x86_exec
+
+/// Default maximum nested `call_guest*` depth on a single thread.
+pub const DEFAULT_MAX_CALL_DEPTH: u64 = DEFAULT_CALL_ARENA_SLOTS
+
+/// Interpreter-first x86-64 execution engine owning a `HookRegistry`, `DecodeCache`,
+/// lazy `JitArena`, and lazy reusable `CallSlot` scratch arena.
+///
+/// Call `close()` (or `destroy()`) before dropping `ExecEngine` to release both the
+/// internal `CallSlot` VM arena and any `JitArena` `MAP_JIT` slabs.
+pub struct ExecEngine {
+    priv exec_mode: ExecMode
+    priv sentinel: u64
+    priv guest_teb: u64
+    priv max_depth: u64
+    priv interp: x86_interp.InterpCtx
+    pub hooks: HookRegistry
+    pub cache: DecodeCache
+    pub jit: JitArena
+    priv call_arena_base: u64
+    priv call_arena_bytes: u64
+    priv call_arena_slots: u64
+}
+
+/// Construct an `ExecEngine` in `ExecMode.InterpOnly` with zero eager VM allocations.
+pub fn ExecEngine.new() -> ExecEngine {
+    ExecEngine.with_cache_capacity(DEFAULT_DECODE_CACHE_CAP)
+}
+
+/// Construct an `ExecEngine` in `ExecMode.InterpOnly` with a custom `DecodeCache` capacity.
+pub fn ExecEngine.with_cache_capacity(cache_cap: u64) -> ExecEngine {
+    ExecEngine {
+        exec_mode: .InterpOnly
+        sentinel: DEFAULT_RETURN_SENTINEL
+        guest_teb: 0u64
+        max_depth: DEFAULT_MAX_CALL_DEPTH
+        interp: x86_interp.InterpCtx.default().with_return_sentinel(DEFAULT_RETURN_SENTINEL)
+        hooks: HookRegistry.new()
+        cache: DecodeCache.with_capacity(cache_cap)
+        jit: JitArena.empty()
+        call_arena_base: 0u64
+        call_arena_bytes: 0u64
+        call_arena_slots: 0u64
+    }
+}
+
+/// Construct an `ExecEngine` in `mode`.
+/// Fails honestly with `ExecError.UnsupportedMode` for `JitWithFallback` / `AotOnly`
+/// until a JIT/AOT compiler is registered.
+pub fn ExecEngine.with_mode(mode: ExecMode) -> ExecEngine fails { ExecError } {
+    if !mode.is_supported() {
+        fail .UnsupportedMode { mode }
+    }
+    ExecEngine.new()
+}
+
+pub fn ExecEngine.mode(engine: ExecEngine) -> ExecMode {
+    engine.exec_mode
+}
+
+/// Switch `engine`'s execution mode (fails with `UnsupportedMode` if unsupported in M1).
+pub fn ExecEngine.set_mode(mut engine: ExecEngine, mode: ExecMode) fails { ExecError } {
+    if !mode.is_supported() {
+        fail .UnsupportedMode { mode }
+    }
+    engine.exec_mode = mode
+}
+
+pub fn ExecEngine.return_sentinel(engine: ExecEngine) -> u64 {
+    engine.sentinel
+}
+
+/// Override the return-address sentinel pushed onto the guest stack (must be non-zero).
+pub fn ExecEngine.set_return_sentinel(mut engine: ExecEngine, sentinel: u64) fails { ExecError } {
+    if sentinel == 0u64 {
+        fail .InvalidSentinel
+    }
+    engine.sentinel = sentinel
+    engine.interp.return_sentinel = sentinel
+}
+
+pub fn ExecEngine.teb(engine: ExecEngine) -> u64 {
+    engine.guest_teb
+}
+
+/// Set the default guest TEB (`GS` base) used when `cpu.jx.teb == 0`.
+pub fn ExecEngine.set_teb(mut engine: ExecEngine, teb: u64) {
+    engine.guest_teb = teb
+}
+
+pub fn ExecEngine.max_call_depth(engine: ExecEngine) -> u64 {
+    engine.max_depth
+}
+
+pub fn ExecEngine.set_max_call_depth(mut engine: ExecEngine, max_depth: u64) fails { ExecError } {
+    if max_depth == 0u64 || max_depth > DEFAULT_CALL_ARENA_SLOTS {
+        fail .InvalidArgument
+    }
+    engine.max_depth = max_depth
+}
+
+pub fn ExecEngine.interp_ctx(engine: ExecEngine) -> view x86_interp.InterpCtx from { engine } {
+    engine.interp
+}
+
+/// Replace the interpreter context (preserving `engine`'s configured `return_sentinel`).
+pub fn ExecEngine.set_interp_ctx(mut engine: ExecEngine, move ctx: x86_interp.InterpCtx) {
+    ctx.return_sentinel = engine.sentinel
+    engine.interp = move ctx
+}
+
+/// Enable or disable x86-TSO acquire/release ordering on guest loads and stores.
+pub fn ExecEngine.set_tso(mut engine: ExecEngine, tso: bool) {
+    engine.interp.tso = tso
+}
+
+/// Freeze `RDTSC`/`RDTSCP` to a deterministic timestamp value.
+pub fn ExecEngine.set_frozen_tsc(mut engine: ExecEngine, tsc_value: u64) {
+    engine.interp.tsc_frozen = true
+    engine.interp.tsc_value = tsc_value
+}
+
+/// Invalidate all cached decoded instructions overlapping `[start, start + len)`
+/// and bump the process-wide `GLOBAL_SLOT_CODE_GEN` generation counter.
+pub fn ExecEngine.invalidate_code_range(
+    mut engine: ExecEngine,
+    start: u64,
+    len: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let removed = engine.cache.invalidate_range(start, len)
+    let _ = bump_code_gen()
+    removed
+}
+
+/// Release `engine`'s `JitArena` `MAP_JIT` slabs and internal `CallSlot` VM arena
+/// (idempotent; attempts both releases even if the first fails).
+pub fn ExecEngine.close(mut engine: ExecEngine) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    let first_err: Option<ExecError> = .None
+    if !engine.jit.is_closed() {
+        if (try engine.jit.close()) is .Err(e) {
+            first_err = .Some(e)
+        }
+    }
+    if engine.call_arena_base != 0u64 && engine.call_arena_bytes != 0u64 {
+        let base = engine.call_arena_base
+        let bytes = engine.call_arena_bytes
+        engine.call_arena_base = 0u64
+        engine.call_arena_bytes = 0u64
+        engine.call_arena_slots = 0u64
+        if (try port_guest_mem.vm_free(base, bytes)) is .Err(e) {
+            if first_err.is_none() {
+                first_err = .Some(map_mem_err(e))
+            }
+        }
+    }
+    if first_err is .Some(err) {
+        fail err
+    }
+}
+
+/// Alias for `ExecEngine.close`.
+pub fn ExecEngine.destroy(mut engine: ExecEngine) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    engine.close()?
+}
+
+// ---------------------------------------------------------------------------
+// Win64 call-frame builder
+// ---------------------------------------------------------------------------
+
+/// Build a canonical Win64 call frame on `cpu.gpr[GPR_RSP]`:
+/// 1. Reserves 32-byte shadow space plus `args.stack_args.len() * 8` bytes.
+/// 2. Rounds the resulting pre-`CALL` `RSP` down to a 16-byte boundary (`call_rsp % 16 == 0`).
+/// 3. Zeroes the 32-byte shadow space `[call_rsp + 0x00 .. call_rsp + 0x20)`.
+/// 4. Writes `args.stack_args[i]` to `[call_rsp + 0x20 + 8 * i]`.
+/// 5. Pushes `sentinel` at `entry_rsp = call_rsp - 8` so `entry_rsp % 16 == 8` and
+///    `args.stack_args[i]` sits at `[entry_rsp + 0x28 + 8 * i]` on function entry.
+/// 6. Loads `RCX`, `RDX`, `R8`, `R9`, selected `XMM0..XMM3`, `RSP = entry_rsp`, and
+///    `RIP = entry_rip`.
+///
+/// Returns the caller's original `RSP` so `call_guest*` can reclaim the outgoing
+/// argument area on clean `ExecStop.Returned` (preventing stack drift across calls).
+pub fn setup_win64_frame(
+    mut cpu: x86_cpu.Cpu,
+    entry_rip: u64,
+    args: GuestArgs,
+    sentinel: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    if entry_rip == 0u64 {
+        fail .NullEntry
+    }
+    if sentinel == 0u64 {
+        fail .InvalidSentinel
+    }
+    let orig_rsp = cpu.gpr[x86_cpu.GPR_RSP]
+    if orig_rsp == 0u64 {
+        fail .NullStack
+    }
+    let n_stack = args.stack_args.len()
+    if n_stack > MAX_STACK_ARGS {
+        fail .TooManyArgs { count: n_stack, max: MAX_STACK_ARGS }
+    }
+    let extra_bytes = mul_u64(n_stack, 8u64)?
+    let frame_bytes = add_u64(WIN64_SHADOW_SPACE, extra_bytes)?
+    let raw_call_rsp = try {
+        sub_u64(orig_rsp, frame_bytes)?
+    } catch {
+        _ => fail .StackUnderflow
+    }
+    let call_rsp = raw_call_rsp & (std.u64.MAX ^ 15u64)
+    if call_rsp <= 8u64 {
+        fail .StackUnderflow
+    }
+    let entry_rsp = call_rsp - 8u64
+
+    // Zero the 32-byte home/shadow space deterministically.
+    wr_u64(call_rsp + 0x00u64, 0u64)?
+    wr_u64(call_rsp + 0x08u64, 0u64)?
+    wr_u64(call_rsp + 0x10u64, 0u64)?
+    wr_u64(call_rsp + 0x18u64, 0u64)?
+
+    // Place outgoing stack arguments above shadow space.
+    let i: u64 = 0u64
+    while i < n_stack {
+        wr_u64(call_rsp + WIN64_SHADOW_SPACE + i * 8u64, args.stack_args[i])?
+        i += 1u64
+    }
+
+    // Push return sentinel (entry_rsp % 16 == 8).
+    wr_u64(entry_rsp, sentinel)?
+
+    cpu.write_gpr(.RCX, args.rcx)
+    cpu.write_gpr(.RDX, args.rdx)
+    cpu.write_gpr(.R8, args.r8)
+    cpu.write_gpr(.R9, args.r9)
+    let x: u8 = 0u8
+    while x < 4u8 {
+        if (args.xmm_mask & (1u8 << x)) != 0u8 {
+            let v = args.xmm[x.to_u64()]
+            cpu.xmm_set(x, v.lo, v.hi)
+        }
+        x += 1u8
+    }
+    cpu.write_gpr(.RSP, entry_rsp)
+    cpu.rip = entry_rip
+    orig_rsp
+}
+
+// ---------------------------------------------------------------------------
+// Internal call-slot allocation & anchored callout dispatch
+// ---------------------------------------------------------------------------
+
+priv fn acquire_call_slot(
+    mut engine: ExecEngine,
+    depth: u64,
+    page_sz: u64,
+) -> (u64, u64, u64) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    if depth >= engine.max_depth {
+        fail .CallDepthExceeded { max: engine.max_depth }
+    }
+    // Reuse the enclosing thread's active arena when nested so an inner engine
+    // allocates zero `vm_alloc` pages and leaks nothing on a non-local unwind.
+    let tls_base = port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CALL_ARENA)
+    let tls_cap = port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CALL_ARENA_CAP)
+    if tls_base != 0u64 && depth < tls_cap {
+        let slot = tls_base + depth * CALL_SLOT_STRIDE
+        return (slot, tls_base, tls_cap)
+    }
+    if tls_base != 0u64 && depth >= tls_cap {
+        fail .CallDepthExceeded { max: tls_cap }
+    }
+    if engine.call_arena_base == 0u64 {
+        let raw_bytes = mul_u64(DEFAULT_CALL_ARENA_SLOTS, CALL_SLOT_STRIDE)?
+        let bytes = align_up(raw_bytes, page_sz)?
+        let base = try {
+            port_guest_mem.vm_alloc(0u64, bytes, port_guest_mem.PROT_RW, false)?
+        } catch {
+            e => fail map_mem_err(e)
+        }
+        engine.call_arena_base = base
+        engine.call_arena_bytes = bytes
+        engine.call_arena_slots = DEFAULT_CALL_ARENA_SLOTS
+    }
+    if depth >= engine.call_arena_slots {
+        fail .CallDepthExceeded { max: engine.call_arena_slots }
+    }
+    let slot = engine.call_arena_base + depth * CALL_SLOT_STRIDE
+    (slot, engine.call_arena_base, engine.call_arena_slots)
+}
+
+priv fn build_interp_ctx(
+    engine: ExecEngine,
+    cpu: x86_cpu.Cpu,
+    teb: u64,
+) -> x86_interp.InterpCtx {
+    let gs = if cpu.jx.teb != 0u64 {
+        cpu.jx.teb
+    } else if teb != 0u64 {
+        teb
+    } else {
+        engine.interp.gs_base
+    }
+    x86_interp.InterpCtx {
+        gs_base: gs
+        fs_base: engine.interp.fs_base
+        return_sentinel: engine.sentinel
+        features: engine.interp.features
+        topo: engine.interp.topo
+        apic_id: engine.interp.apic_id
+        tsc_frozen: engine.interp.tsc_frozen
+        tsc_value: engine.interp.tsc_value
+        tsc_aux: engine.interp.tsc_aux
+        tso: engine.interp.tso
+    }
+}
+
+priv fn make_returned_stop(
+    mut cpu: x86_cpu.Cpu,
+    orig_rsp: u64,
+    steps: u64,
+) -> ExecStop {
+    let rax = cpu.gpr[x86_cpu.GPR_RAX]
+    let (xmm0_lo, xmm0_hi) = cpu.xmm_get(0u8)
+    // Caller owns the outgoing shadow space and stack args; restore `orig_rsp` on clean return.
+    cpu.write_gpr(.RSP, orig_rsp)
+    .Returned { rax, xmm0_lo, xmm0_hi, steps }
+}
+
+priv fn run_anchored_callback(
+    slot: u64,
+    call: HostCall,
+    callback: std.ffi.CFn<fn(u64) -> ()>,
+    user_ctx: u64,
+    mut cpu: x86_cpu.Cpu,
+    steps: u64,
+) -> (Option<HostCallOutcome>, Option<ExecStop>) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    if callback.is_null() {
+        fail .InvalidArgument
+    }
+    let ctx_addr = slot
+    let pkt_addr = slot + CALL_SLOT_OFF_PACKET
+    let anchor_addr = slot + CALL_SLOT_OFF_ANCHOR
+    let cpu_addr = slot + CALL_SLOT_OFF_CPU
+
+    write_cpu_raw(cpu_addr, cpu)?
+    port_guest_mem.GuestMemSys.wr_u64(ctx_addr + CALL_CTX_OFF_STEPS, steps)
+    init_host_call_packet(pkt_addr, call, cpu_addr, ctx_addr, user_ctx, anchor_addr)?
+
+    let landed = try {
+        x86_eh.anchor_enter_chained(anchor_addr, callback, pkt_addr)?
+    } catch {
+        e => fail map_eh_err(e)
+    }
+
+    // Sync any register mutations written by the callback before returning or unwinding.
+    cpu = read_cpu_raw(cpu_addr)?
+    if landed != 0u64 {
+        return (.None, .Some(.Unwound { code: landed, steps }))
+    }
+    let outcome = pkt_read_outcome(pkt_addr)?
+    (.Some(outcome), .None)
+}
+
+priv fn apply_outcome(
+    outcome: HostCallOutcome,
+    call: HostCall,
+    slot: u64,
+    mut cpu: x86_cpu.Cpu,
+    sentinel: u64,
+    orig_rsp: u64,
+    steps: u64,
+    allow_anchored: bool,
+) -> Option<ExecStop> needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    match outcome {
+        .Return { rax } => {
+            cpu.write_gpr(.RAX, rax)
+            cpu.rip = call.return_rip
+            // Note: do NOT adjust `RSP`; `x86_interp` leaves `RSP` at shadow-space base
+            // for both `call` and tail `jmp`/`jcc`.
+            if call.return_rip == sentinel {
+                return .Some(make_returned_stop(mut cpu, orig_rsp, steps))
+            }
+            .None
+        }
+        .ReturnXmm { rax, xmm0_lo, xmm0_hi } => {
+            cpu.write_gpr(.RAX, rax)
+            cpu.xmm_set(0u8, xmm0_lo, xmm0_hi)
+            cpu.rip = call.return_rip
+            if call.return_rip == sentinel {
+                return .Some(make_returned_stop(mut cpu, orig_rsp, steps))
+            }
+            .None
+        }
+        .ReturnCpu => {
+            cpu.rip = call.return_rip
+            if call.return_rip == sentinel {
+                return .Some(make_returned_stop(mut cpu, orig_rsp, steps))
+            }
+            .None
+        }
+        .Redirect { new_rip } => {
+            if new_rip == 0u64 {
+                cpu.rip = 0u64
+                return .Some(.Fault {
+                    status: win32_abi_core.EXCEPTION_ACCESS_VIOLATION
+                    addr: 0u64
+                    rip: call.call_rip
+                    steps
+                })
+            }
+            cpu.rip = new_rip
+            if new_rip == sentinel {
+                return .Some(make_returned_stop(mut cpu, orig_rsp, steps))
+            }
+            .None
+        }
+        .CallAnchored { callback, user_ctx } => {
+            if !allow_anchored {
+                fail .NestedAnchoredCall
+            }
+            let (opt_out, opt_stop) = run_anchored_callback(slot, call, callback, user_ctx, mut cpu, steps)?
+            if opt_stop is .Some(stop) {
+                return .Some(stop)
+            }
+            if opt_out is .Some(inner) {
+                return apply_outcome(inner, call, slot, mut cpu, sentinel, orig_rsp, steps, false)?
+            }
+            fail .InvalidHostOutcome { tag: OUTCOME_TAG_UNSET }
+        }
+        .Exit { code } => .Some(.Exited { code, steps })
+        .Fault { status, addr } => .Some(.Fault { status, addr, rip: call.call_rip, steps })
+        .Unwind { code } => {
+            let norm = if code == 0u64 { 1u64 } else { code }
+            .Some(.Unwound { code: norm, steps })
+        }
+    }
+}
+
+priv fn exec_loop(
+    mut engine: ExecEngine,
+    mut cpu: x86_cpu.Cpu,
+    entry_rip: u64,
+    args: GuestArgs,
+    max_steps: u64,
+    use_registered: bool,
+    handler: (HostCall, mut x86_cpu.Cpu) -> HostCallOutcome,
+) -> ExecStop needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    if !engine.exec_mode.is_supported() {
+        fail .UnsupportedMode { mode: engine.exec_mode }
+    }
+    let sentinel = engine.sentinel
+    let page_sz = host_page_size()
+    let saved = SavedTls.capture()
+    let (slot, arena_base, arena_cap) = acquire_call_slot(mut engine, saved.depth, page_sz)?
+    let orig_rsp = setup_win64_frame(mut cpu, entry_rip, args, sentinel)?
+
+    let teb = if cpu.jx.teb != 0u64 {
+        cpu.jx.teb
+    } else if engine.guest_teb != 0u64 {
+        engine.guest_teb
+    } else {
+        current_teb()
+    }
+    let ctx_addr = slot
+    let cpu_addr = slot + CALL_SLOT_OFF_CPU
+    write_cpu_raw(cpu_addr, cpu)?
+    let call_ctx = CallCtx.new(teb, sentinel, max_steps, entry_rip)
+    let _ = call_ctx.enter_tls(ctx_addr, cpu_addr)?
+    if saved.arena == 0u64 {
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_ARENA, arena_base)
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_ARENA_CAP, arena_cap)
+    }
+    defer {
+        saved.restore()
+    }
+
+    let ictx = build_interp_ctx(engine, cpu, teb)
+    let steps: u64 = 0u64
+    loop {
+        let cur_rip = cpu.rip
+        if cur_rip == sentinel {
+            return make_returned_stop(mut cpu, orig_rsp, steps)
+        }
+        if steps >= max_steps {
+            return .StepLimit { rip: cur_rip, steps }
+        }
+        let prepared = prepare_cached_insn(mut engine.cache, cur_rip, page_sz)
+        let stepped = step_prepared_insn(engine.cache, prepared, mut cpu, ictx) { target =>
+            engine.hooks.is_host_target(target)
+        }
+        match stepped {
+            .NullRip => {
+                cpu.rip = 0u64
+                return .Fault {
+                    status: win32_abi_core.EXCEPTION_ACCESS_VIOLATION
+                    addr: 0u64
+                    rip: cur_rip
+                    steps
+                }
+            }
+            .DecodeErr(err) => {
+                cpu.rip = cur_rip
+                return .DecodeError { rip: cur_rip, err, steps }
+            }
+            .MemFault(_) => {
+                // Restore precise faulting instruction pointer (`step_with` advances `rip` early).
+                cpu.rip = cur_rip
+                return .Fault {
+                    status: win32_abi_core.EXCEPTION_ACCESS_VIOLATION
+                    addr: 0u64
+                    rip: cur_rip
+                    steps
+                }
+            }
+            .Stopped(stop) => {
+                steps += 1u64
+                match stop {
+                    .Step => {}
+                    .Returned => return make_returned_stop(mut cpu, orig_rsp, steps)
+                    .StepLimit => return .StepLimit { rip: cpu.rip, steps }
+                    .Breakpoint { rip } => return .Breakpoint { rip, steps }
+                    .Ud2 { rip } => return .Ud2 { rip, steps }
+                    .DivideError { rip } => return .Fault {
+                        status: EXCEPTION_INT_DIVIDE_BY_ZERO
+                        addr: rip
+                        rip
+                        steps
+                    }
+                    .Syscall { next_rip } => return .Syscall {
+                        num: cpu.gpr[x86_cpu.GPR_RAX]
+                        rip: cur_rip
+                        next_rip
+                        steps
+                    }
+                    .Unimplemented { rip, mnemonic } => return .Unimplemented { rip, mnemonic, steps }
+                    .HostCall { target_va, return_rip } => {
+                        let hook_id = engine.hooks.lookup_id(target_va) ?? HookId.none()
+                        let call = HostCall {
+                            target_va
+                            return_rip
+                            call_rip: cur_rip
+                            hook_id
+                        }
+                        // Publish live `Cpu` snapshot and step count for `x86_eh` / inspection.
+                        write_cpu_raw(cpu_addr, cpu)?
+                        port_guest_mem.GuestMemSys.wr_u64(ctx_addr + CALL_CTX_OFF_STEPS, steps)
+                        let outcome = if use_registered {
+                            let .Some((cb, user_ctx)) = engine.hooks.lookup_callback(target_va) else {
+                                fail .NoCallbackRegistered { va: target_va }
+                            }
+                            HostCallOutcome.CallAnchored { callback: cb, user_ctx }
+                        } else {
+                            handler(call, mut cpu)
+                        }
+                        if apply_outcome(outcome, call, slot, mut cpu, sentinel, orig_rsp, steps, true)? is .Some(term) {
+                            return term
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Invoke guest x86-64 code at `entry_rip` with a proper Win64 call frame, invoking
+/// `handler(call, mut cpu)` on each intercepted `HostCall`.
+///
+/// Closure handlers mutate `mut cpu` directly (`TLS_SLOT_CUR_CPU` holds a synced
+/// snapshot for inspection). To execute a host callback that may trigger a non-local
+/// `x86_eh.anchor_jump`, return `HostCallOutcome.CallAnchored { callback, user_ctx }`
+/// or call `call_guest_anchored` / `call_guest_registered`.
+///
+/// On clean `ExecStop.Returned`, `cpu.gpr[GPR_RSP]` is restored to its pre-call value
+/// (caller cleans up Win64 shadow space and outgoing stack args).
+pub fn ExecEngine.call_guest(
+    mut engine: ExecEngine,
+    mut cpu: x86_cpu.Cpu,
+    entry_rip: u64,
+    args: GuestArgs,
+    max_steps: u64,
+    handler: (HostCall, mut x86_cpu.Cpu) -> HostCallOutcome,
+) -> ExecStop needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    exec_loop(mut engine, mut cpu, entry_rip, args, max_steps, false, handler)?
+}
+
+/// Invoke guest x86-64 code at `entry_rip`, running `handler(pkt_addr)` inside a
+/// live `x86_eh.anchor_enter_chained` frame on every intercepted `HostCall`.
+///
+/// Inside `handler`, read call metadata via `pkt_*` helpers and inspect/mutate the
+/// live raw `Cpu` at `pkt_cpu_addr(pkt_addr)`. Write the return action via
+/// `pkt_return_*` / `pkt_redirect` / `pkt_exit` / `pkt_fault` / `pkt_unwind`, or
+/// perform a non-local unwind via `x86_eh.anchor_jump_current(code)` (which returns
+/// `ExecStop.Unwound { code, steps }` and restores all `x86_eh` and `x86_exec` TLS slots).
+pub fn ExecEngine.call_guest_anchored(
+    mut engine: ExecEngine,
+    mut cpu: x86_cpu.Cpu,
+    entry_rip: u64,
+    args: GuestArgs,
+    max_steps: u64,
+    handler: std.ffi.CFn<fn(u64) -> ()>,
+    user_ctx: u64,
+) -> ExecStop needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    if handler.is_null() {
+        fail .InvalidArgument
+    }
+    exec_loop(mut engine, mut cpu, entry_rip, args, max_steps, false) { _call, mut _cpu =>
+        .CallAnchored { callback: handler, user_ctx }
+    }?
+}
+
+/// Invoke guest x86-64 code at `entry_rip`, dispatching each intercepted `HostCall`
+/// to the C-ABI callback registered for `target_va` in `engine.hooks` inside a live
+/// `x86_eh.anchor_enter_chained` frame. Fails with `NoCallbackRegistered` if a hooked
+/// VA has no callback attached.
+pub fn ExecEngine.call_guest_registered(
+    mut engine: ExecEngine,
+    mut cpu: x86_cpu.Cpu,
+    entry_rip: u64,
+    args: GuestArgs,
+    max_steps: u64,
+) -> ExecStop needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    exec_loop(mut engine, mut cpu, entry_rip, args, max_steps, true) { _call, mut _cpu =>
+        .Return { rax: 0u64 }
+    }?
+}
+
+/// Convenience wrapper for calling guest code when no host callbacks are expected
+/// (any unexpected `HostCall` stops with `Fault(EXCEPTION_ILLEGAL_INSTRUCTION)`).
+pub fn ExecEngine.call_guest_no_hooks(
+    mut engine: ExecEngine,
+    mut cpu: x86_cpu.Cpu,
+    entry_rip: u64,
+    args: GuestArgs,
+    max_steps: u64,
+) -> ExecStop needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    exec_loop(mut engine, mut cpu, entry_rip, args, max_steps, false) { call, mut _cpu =>
+        .Fault { status: EXCEPTION_ILLEGAL_INSTRUCTION, addr: call.target_va }
+    }?
+}
+
+/// Convenience wrapper invoking a Win64 `DllMain(hmodule, reason, reserved)` entry
+/// point (`RCX = hmodule`, `RDX = reason`, `R8 = reserved`, `R9 = 0`).
+pub fn ExecEngine.call_dll_main(
+    mut engine: ExecEngine,
+    mut cpu: x86_cpu.Cpu,
+    entry_rip: u64,
+    hmodule: u64,
+    reason: u32,
+    reserved: u64,
+    max_steps: u64,
+    handler: (HostCall, mut x86_cpu.Cpu) -> HostCallOutcome,
+) -> ExecStop needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    let args = GuestArgs.regs(hmodule, reason.to_u64(), reserved, 0u64)
+    exec_loop(mut engine, mut cpu, entry_rip, args, max_steps, false, handler)?
+}
+
+/// Convenience wrapper invoking a Win64 `DllMain(hmodule, reason, reserved)` entry
+/// point with an anchored C-ABI host callback handler.
+pub fn ExecEngine.call_dll_main_anchored(
+    mut engine: ExecEngine,
+    mut cpu: x86_cpu.Cpu,
+    entry_rip: u64,
+    hmodule: u64,
+    reason: u32,
+    reserved: u64,
+    max_steps: u64,
+    handler: std.ffi.CFn<fn(u64) -> ()>,
+    user_ctx: u64,
+) -> ExecStop needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    let args = GuestArgs.regs(hmodule, reason.to_u64(), reserved, 0u64)
+    engine.call_guest_anchored(mut cpu, entry_rip, args, max_steps, handler, user_ctx)?
+}

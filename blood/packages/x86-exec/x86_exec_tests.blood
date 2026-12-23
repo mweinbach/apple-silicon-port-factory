@@ -1,0 +1,1033 @@
+/// Unit and integration tests for `x86_exec`.
+///
+/// Executes real x86-64 machine code in `port_guest_mem.vm_alloc` guest code and
+/// stack pages, frees every allocation, and verifies that every `port_guest_mem`
+/// fast TLS slot (`0..11`) and modified global slot returns to its pre-test value.
+namespace x86_exec
+
+// ---------------------------------------------------------------------------
+// Shared test helpers & TLS/global snapshot assertions
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+priv struct TlsSnap {
+    slots: [u64; 12]
+}
+
+priv fn snap_tls() -> TlsSnap needs { port_guest_mem.GuestMemSys } {
+    let s: [u64; 12] = [0u64; 12]
+    let i: u32 = 0u32
+    while i < 12u32 {
+        s[i.to_u64()] = port_guest_mem.GuestMemSys.tls_get(i)
+        i += 1u32
+    }
+    TlsSnap { slots: s }
+}
+
+priv fn assert_tls_eq(before: TlsSnap) needs { port_guest_mem.GuestMemSys } {
+    let after = snap_tls()
+    let i: u64 = 0u64
+    while i < 12u64 {
+        assert after.slots[i] == before.slots[i]
+        i += 1u64
+    }
+}
+
+priv fn assert_exec_err<T>(res: Result<T, ExecError>, expected: ExecError) {
+    match res {
+        .Ok(_) => assert false
+        .Err(actual) => assert actual == expected
+    }
+}
+
+priv fn alloc_rw_page() -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let base = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+    (base, ps)
+}
+
+priv fn write_u64_imm(addr: u64, val: u64) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    wr_u64(addr, val)?
+}
+
+priv fn emit_caller_6args(
+    code_addr: u64,
+    target_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    // sub rsp, 0x38
+    // mov qword [rsp+0x20], 50; mov qword [rsp+0x28], 60
+    // mov ecx, 10; mov edx, 20; mov r8d, 30; mov r9d, 40
+    // mov rax, <target_va>; call rax
+    // add rax, 1; add rsp, 0x38; ret
+    let bytes: [u8; 65] = [
+        0x48u8, 0x83u8, 0xECu8, 0x38u8,
+        0x48u8, 0xC7u8, 0x44u8, 0x24u8, 0x20u8, 0x32u8, 0x00u8, 0x00u8, 0x00u8,
+        0x48u8, 0xC7u8, 0x44u8, 0x24u8, 0x28u8, 0x3Cu8, 0x00u8, 0x00u8, 0x00u8,
+        0xB9u8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8,
+        0xBAu8, 0x14u8, 0x00u8, 0x00u8, 0x00u8,
+        0x41u8, 0xB8u8, 0x1Eu8, 0x00u8, 0x00u8, 0x00u8,
+        0x41u8, 0xB9u8, 0x28u8, 0x00u8, 0x00u8, 0x00u8,
+        0x48u8, 0xB8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0xFFu8, 0xD0u8,
+        0x48u8, 0x83u8, 0xC0u8, 0x01u8,
+        0x48u8, 0x83u8, 0xC4u8, 0x38u8,
+        0xC3u8,
+    ]
+    wr_bytes(code_addr, bytes)?
+    write_u64_imm(code_addr + 46u64, target_va)?
+    code_addr + 56u64 // return_rip immediately after `call rax`
+}
+
+priv fn emit_tail_jmp_thunk(
+    thunk_addr: u64,
+    target_va: u64,
+) needs { port_guest_mem.GuestMemSys } fails { ExecError } {
+    // mov rax, <target_va>; jmp rax
+    let bytes: [u8; 12] = [
+        0x48u8, 0xB8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0xFFu8, 0xE0u8,
+    ]
+    wr_bytes(thunk_addr, bytes)?
+    write_u64_imm(thunk_addr + 2u64, target_va)?
+}
+
+// ---------------------------------------------------------------------------
+// `@c_fn` callbacks for anchored callout and `x86_eh` unwind tests
+// ---------------------------------------------------------------------------
+
+// `user_ctx` points to scratch buffer:
+//   [+0x00] observed depth
+//   [+0x08] observed anchor_head == pkt_anchor_addr (1 or 0)
+//   [+0x10] observed cur_cpu == pkt_cpu_addr (1 or 0)
+//   [+0x18] observed call_ctx == pkt_call_ctx_addr (1 or 0)
+//   [+0x20] jump code (0 => return sum of 2 Win64 args; non-zero => anchor_jump_current(code))
+@c_fn("aspf_exec_test_cb_sum_or_unwind")
+priv fn test_cb_sum_or_unwind(pkt: u64) needs { port_guest_mem.GuestMemSys } {
+    let scratch = pkt_user_ctx(pkt)
+    let depth = current_call_depth()
+    let anchor_ok = if x86_eh.anchor_head() == pkt_anchor_addr(pkt) && x86_eh.anchor_head() != 0u64 { 1u64 } else { 0u64 }
+    let cpu_ok = if current_cpu_addr() == pkt_cpu_addr(pkt) && current_cpu_addr() != 0u64 { 1u64 } else { 0u64 }
+    let ctx_ok = if current_call_ctx_addr() == pkt_call_ctx_addr(pkt) && current_call_ctx_addr() != 0u64 { 1u64 } else { 0u64 }
+    port_guest_mem.GuestMemSys.wr_u64(scratch + 0x00u64, depth)
+    port_guest_mem.GuestMemSys.wr_u64(scratch + 0x08u64, anchor_ok)
+    port_guest_mem.GuestMemSys.wr_u64(scratch + 0x10u64, cpu_ok)
+    port_guest_mem.GuestMemSys.wr_u64(scratch + 0x18u64, ctx_ok)
+    let code = port_guest_mem.GuestMemSys.rd_u64(scratch + 0x20u64)
+    if code != 0u64 {
+        // Mutate raw RAX before jumping so caller can observe synced state.
+        port_guest_mem.GuestMemSys.wr_u64(pkt_cpu_addr(pkt), 0xCAFE_BABEu64)
+        let .Ok(_) = try x86_eh.anchor_jump_current(code) else { return }
+        return
+    }
+    let a0 = read_win64_arg_raw(pkt_cpu_addr(pkt), 0u64) ?? 0u64
+    let a1 = read_win64_arg_raw(pkt_cpu_addr(pkt), 1u64) ?? 0u64
+    pkt_return_rax(pkt, a0 + a1 + 1000u64)
+}
+
+priv fn deep_unwind_helper(levels: u32, target_anchor: u64, code: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if levels == 0u32 {
+        let _ = try x86_eh.anchor_jump(target_anchor, code)
+        return 0u64
+    }
+    let sub = deep_unwind_helper(levels - 1u32, target_anchor, code)
+    std.u64.black_box(sub) + 1u64
+}
+
+// Nested unwind test layout at `scratch`:
+//   [+0x00] outer anchor VA (written by outer callback)
+//   [+0x08] inner entry RIP
+//   [+0x10] inner hook VA
+//   [+0x18] inner stack top
+//   [+0x20] inner depth observed
+//   [+0x28] dummy EhLink addr (16-byte aligned)
+//   [+0x30] outer depth observed
+//   [+0x38] sentinel flag (must remain 0 because inner unwind skips outer's post-call code)
+@c_fn("aspf_exec_test_cb_nested_inner")
+priv fn test_cb_nested_inner(pkt: u64) needs { port_guest_mem.GuestMemSys } {
+    let scratch = pkt_user_ctx(pkt)
+    let outer_anchor = port_guest_mem.GuestMemSys.rd_u64(scratch + 0x00u64)
+    let eh_link = port_guest_mem.GuestMemSys.rd_u64(scratch + 0x28u64)
+    port_guest_mem.GuestMemSys.wr_u64(scratch + 0x20u64, current_call_depth())
+    // Push a dummy EH link that `anchor_enter_chained` must unwind away on landing.
+    let _ = try x86_eh.eh_write_link(
+        eh_link,
+        win32_abi_core.EhLink { next: 0u64, kind: win32_abi_core.EH_BARRIER, flags: 0u32 },
+    )
+    let _ = try x86_eh.eh_push(eh_link)
+    let _ = deep_unwind_helper(12u32, outer_anchor, 0x777u64)
+}
+
+@c_fn("aspf_exec_test_cb_nested_outer")
+priv fn test_cb_nested_outer(pkt: u64) needs { port_guest_mem.GuestMemSys, TestExecSyms } {
+    let scratch = pkt_user_ctx(pkt)
+    port_guest_mem.GuestMemSys.wr_u64(scratch + 0x00u64, pkt_anchor_addr(pkt))
+    port_guest_mem.GuestMemSys.wr_u64(scratch + 0x30u64, current_call_depth())
+    let inner_entry = port_guest_mem.GuestMemSys.rd_u64(scratch + 0x08u64)
+    let inner_hook = port_guest_mem.GuestMemSys.rd_u64(scratch + 0x10u64)
+    let inner_rsp = port_guest_mem.GuestMemSys.rd_u64(scratch + 0x18u64)
+    // `with_cache_capacity(0)` avoids heap allocation; borrows outer's `TLS_SLOT_CALL_ARENA`.
+    let inner = ExecEngine.with_cache_capacity(0u64)
+    let _ = try inner.hooks.register(inner_hook, "test.dll", "inner_unwind", HOOK_FLAG_NONE)
+    let icpu = x86_cpu.Cpu.new()
+    icpu.write_gpr(.RSP, inner_rsp)
+    let args = GuestArgs.empty()
+    let _ = try inner.call_guest_anchored(mut icpu, inner_entry, args, 100u64, TestExecSyms.nested_inner(), scratch)
+    // Unreachable when inner jumps straight to `outer_anchor`.
+    port_guest_mem.GuestMemSys.wr_u64(scratch + 0x38u64, 0xDEADu64)
+    pkt_return_rax(pkt, 0u64)
+}
+
+priv shareable extern service TestExecSyms {
+    @c_symbol("aspf_exec_test_cb_sum_or_unwind") fn sum_or_unwind() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_exec_test_cb_nested_outer") fn nested_outer() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("aspf_exec_test_cb_nested_inner") fn nested_inner() -> std.ffi.CFn<fn(u64) -> ()>
+}
+
+// ---------------------------------------------------------------------------
+// 1. Leaf arithmetic, Win64 4-reg & 6-arg stack args, alignment, and DllMain
+// ---------------------------------------------------------------------------
+
+test "leaf arithmetic win64 4-reg and 6-arg stack frame with alignment" {
+    provide { port_guest_mem.GuestMemSys } {
+        let before = snap_tls()
+        let (code, code_len) = alloc_rw_page()?
+        let (stack, stack_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code, code_len)
+            let _ = try port_guest_mem.vm_free(stack, stack_len)
+            assert_tls_eq(before)
+        }
+
+        // Leaf: (rcx + rdx) * r8 - r9
+        let leaf: [u8; 15] = [
+            0x48u8, 0x89u8, 0xC8u8,
+            0x48u8, 0x01u8, 0xD0u8,
+            0x49u8, 0x0Fu8, 0xAFu8, 0xC0u8,
+            0x4Cu8, 0x29u8, 0xC8u8,
+            0xC3u8,
+            0x90u8,
+        ]
+        wr_bytes(code, leaf)?
+
+        // 6-arg + RSP % 16 == 8 check: returns sum or 0xBAD if misaligned.
+        let sum6: [u8; 42] = [
+            0x48u8, 0x89u8, 0xE0u8,                         // mov rax, rsp
+            0x48u8, 0x83u8, 0xE0u8, 0x0Fu8,                 // and rax, 0x0f
+            0x48u8, 0x83u8, 0xF8u8, 0x08u8,                 // cmp rax, 8
+            0x74u8, 0x06u8,                                 // je +6
+            0xB8u8, 0xADu8, 0x0Bu8, 0x00u8, 0x00u8,         // mov eax, 0xbad
+            0xC3u8,                                         // ret
+            0x48u8, 0x89u8, 0xC8u8,                         // mov rax, rcx
+            0x48u8, 0x01u8, 0xD0u8,                         // add rax, rdx
+            0x4Cu8, 0x01u8, 0xC0u8,                         // add rax, r8
+            0x4Cu8, 0x01u8, 0xC8u8,                         // add rax, r9
+            0x48u8, 0x03u8, 0x44u8, 0x24u8, 0x28u8,         // add rax, [rsp+0x28]
+            0x48u8, 0x03u8, 0x44u8, 0x24u8, 0x30u8,         // add rax, [rsp+0x30]
+            0xC3u8,                                         // ret
+        ]
+        let sum6_addr = code + 0x40u64
+        wr_bytes(sum6_addr, sum6)?
+
+        // 5-arg (odd stack arg count) + RSP % 16 == 8 check.
+        let sum5_addr = code + 0x80u64
+        wr_bytes(sum5_addr, sum6[0u64..36u64])?
+        wr_u8(sum5_addr + 36u64, 0xC3u8)?
+
+        let engine = ExecEngine.new()
+        defer {
+            let _ = try engine.close()
+        }
+
+        let cpu = x86_cpu.Cpu.new()
+        let top = stack + stack_len - 0x40u64
+        cpu.write_gpr(.RSP, top)
+
+        let r1 = engine.call_guest_no_hooks(mut cpu, code, GuestArgs.regs(10u64, 5u64, 4u64, 7u64), 100u64)?
+        assert r1 == .Returned { rax: 53u64, xmm0_lo: 0u64, xmm0_hi: 0u64, steps: 5u64 }
+        // Clean return restores caller's `orig_rsp` (no stack drift).
+        assert cpu.gpr[x86_cpu.GPR_RSP] == top
+
+        // Start from a deliberately misaligned `RSP` (`top - 5`) and pass 6 args.
+        cpu.write_gpr(.RSP, top - 5u64)
+        let extra6: [u64; 2] = [50u64, 60u64]
+        let r2 = engine.call_guest_no_hooks(
+            mut cpu,
+            sum6_addr,
+            GuestArgs.with_stack(1u64, 2u64, 3u64, 4u64, extra6),
+            100u64,
+        )?
+        assert r2 is .Returned { rax: 120u64, .. }
+        assert cpu.gpr[x86_cpu.GPR_RSP] == top - 5u64
+
+        // Odd stack-arg count (5 args) from `top - 8` still satisfies `RSP % 16 == 8` on entry.
+        cpu.write_gpr(.RSP, top - 8u64)
+        let extra5: [u64; 1] = [50u64]
+        let r3 = engine.call_guest_no_hooks(
+            mut cpu,
+            sum5_addr,
+            GuestArgs.with_stack(1u64, 2u64, 3u64, 4u64, extra5),
+            100u64,
+        )?
+        assert r3 is .Returned { rax: 60u64, .. }
+
+        // `call_dll_main` passes (hmodule, reason, reserved, 0) -> (0x100 + 1) * 3 - 0 = 771.
+        let r4 = engine.call_dll_main(mut cpu, code, 0x100u64, DLL_PROCESS_ATTACH, 3u64, 100u64) { _c, mut _cpu =>
+            .Return { rax: 0u64 }
+        }?
+        assert r4 is .Returned { rax: 771u64, .. }
+
+        // Validation checks.
+        assert_exec_err(try engine.call_guest_no_hooks(mut cpu, 0u64, GuestArgs.empty(), 10u64), .NullEntry)
+        cpu.write_gpr(.RSP, 0u64)
+        assert_exec_err(try engine.call_guest_no_hooks(mut cpu, code, GuestArgs.empty(), 10u64), .NullStack)
+        cpu.write_gpr(.RSP, 16u64)
+        assert_exec_err(try engine.call_guest_no_hooks(mut cpu, code, GuestArgs.empty(), 10u64), .StackUnderflow)
+        assert_exec_err(try engine.set_return_sentinel(0u64), .InvalidSentinel)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Recursive factorial (`fact(6) == 720`)
+// ---------------------------------------------------------------------------
+
+test "recursive factorial exercises call ret push pop and flags" {
+    provide { port_guest_mem.GuestMemSys } {
+        let before = snap_tls()
+        let (code, code_len) = alloc_rw_page()?
+        let (stack, stack_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code, code_len)
+            let _ = try port_guest_mem.vm_free(stack, stack_len)
+            assert_tls_eq(before)
+        }
+
+        let fact: [u8; 31] = [
+            0x48u8, 0x83u8, 0xF9u8, 0x01u8,         // cmp rcx, 1
+            0x77u8, 0x06u8,                         // ja +6
+            0xB8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, // mov eax, 1
+            0xC3u8,                                 // ret
+            0x53u8,                                 // push rbx
+            0x48u8, 0x89u8, 0xCBu8,                 // mov rbx, rcx
+            0x48u8, 0x83u8, 0xE9u8, 0x01u8,         // sub rcx, 1
+            0xE8u8, 0xE7u8, 0xFFu8, 0xFFu8, 0xFFu8, // call fact (-25)
+            0x48u8, 0x0Fu8, 0xAFu8, 0xC3u8,         // imul rax, rbx
+            0x5Bu8,                                 // pop rbx
+            0xC3u8,                                 // ret
+        ]
+        wr_bytes(code, fact)?
+
+        let engine = ExecEngine.new()
+        defer { let _ = try engine.close() }
+        let cpu = x86_cpu.Cpu.new()
+        let top = stack + stack_len - 0x40u64
+        cpu.write_gpr(.RSP, top)
+        cpu.write_gpr(.RBX, 0x1122_3344_5566_7788u64)
+
+        let r0 = engine.call_guest_no_hooks(mut cpu, code, GuestArgs.regs(0u64, 0u64, 0u64, 0u64), 100u64)?
+        assert r0 is .Returned { rax: 1u64, .. }
+        let r6 = engine.call_guest_no_hooks(mut cpu, code, GuestArgs.regs(6u64, 0u64, 0u64, 0u64), 500u64)?
+        assert r6 is .Returned { rax: 720u64, .. }
+        assert cpu.gpr[x86_cpu.GPR_RBX] == 0x1122_3344_5566_7788u64
+        assert cpu.gpr[x86_cpu.GPR_RSP] == top
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Host callback via direct `call` and tail-call `jmp`
+// ---------------------------------------------------------------------------
+
+test "host callback via direct call and tail call jmp with 6 args" {
+    provide { port_guest_mem.GuestMemSys } {
+        let before = snap_tls()
+        let (code, code_len) = alloc_rw_page()?
+        let (stack, stack_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code, code_len)
+            let _ = try port_guest_mem.vm_free(stack, stack_len)
+            assert_tls_eq(before)
+        }
+
+        let hook_va: u64 = 0x7FFE_0000_1000u64
+        let direct_ret_rip = emit_caller_6args(code, hook_va)?
+        let thunk_addr = code + 0x80u64
+        emit_tail_jmp_thunk(thunk_addr, hook_va)?
+        let tail_caller = code + 0x100u64
+        let tail_ret_rip = emit_caller_6args(tail_caller, thunk_addr)?
+
+        let engine = ExecEngine.new()
+        defer { let _ = try engine.close() }
+        let hook_id = engine.hooks.register(hook_va, "kernel32.dll", "Sum6", HOOK_FLAG_NONE)?
+        assert engine.hooks.is_host_target(hook_va)
+
+        let cpu = x86_cpu.Cpu.new()
+        let top = stack + stack_len - 0x40u64
+        cpu.write_gpr(.RSP, top)
+
+        // (a) Direct `call rax` to hook_va.
+        let seen_ret: u64 = 0u64
+        let seen_rsp_mod: u64 = 99u64
+        let seen_id: u64 = 0u64
+        let r_dir = engine.call_guest(mut cpu, code, GuestArgs.empty(), 100u64) { call, mut c =>
+            seen_ret = call.return_rip
+            seen_rsp_mod = c.gpr[x86_cpu.GPR_RSP] & 15u64
+            seen_id = call.hook_id.raw
+            let s = (read_win64_arg(c, 0u64) ?? 0u64)
+                + (read_win64_arg(c, 1u64) ?? 0u64)
+                + (read_win64_arg(c, 2u64) ?? 0u64)
+                + (read_win64_arg(c, 3u64) ?? 0u64)
+                + (read_win64_arg(c, 4u64) ?? 0u64)
+                + (read_win64_arg(c, 5u64) ?? 0u64)
+            .Return { rax: s }
+        }?
+        assert seen_id == hook_id.raw
+        assert seen_ret == direct_ret_rip
+        assert seen_rsp_mod == 0u64
+        assert r_dir is .Returned { rax: 211u64, .. }
+
+        // (b) Tail-call `jmp rax` from nested thunk back to `tail_caller`.
+        let seen_tail_ret: u64 = 0u64
+        let seen_tail_rsp_mod: u64 = 99u64
+        let r_tail = engine.call_guest(mut cpu, tail_caller, GuestArgs.empty(), 100u64) { call, mut c =>
+            seen_tail_ret = call.return_rip
+            seen_tail_rsp_mod = c.gpr[x86_cpu.GPR_RSP] & 15u64
+            let s = (read_win64_arg(c, 0u64) ?? 0u64)
+                + (read_win64_arg(c, 1u64) ?? 0u64)
+                + (read_win64_arg(c, 2u64) ?? 0u64)
+                + (read_win64_arg(c, 3u64) ?? 0u64)
+                + (read_win64_arg(c, 4u64) ?? 0u64)
+                + (read_win64_arg(c, 5u64) ?? 0u64)
+            .Return { rax: s }
+        }?
+        assert seen_tail_ret == tail_ret_rip
+        assert seen_tail_rsp_mod == 0u64
+        assert r_tail is .Returned { rax: 211u64, .. }
+
+        // (c) Top-level tail-call `jmp rax` returning straight to `DEFAULT_RETURN_SENTINEL`
+        //     with exact `max_steps = 2` (must return `Returned`, not `StepLimit`).
+        let extra: [u64; 2] = [50u64, 60u64]
+        let seen_top_ret: u64 = 0u64
+        let r_top = engine.call_guest(
+            mut cpu,
+            thunk_addr,
+            GuestArgs.with_stack(10u64, 20u64, 30u64, 40u64, extra),
+            2u64,
+        ) { call, mut c =>
+            seen_top_ret = call.return_rip
+            let s = (read_win64_arg(c, 0u64) ?? 0u64)
+                + (read_win64_arg(c, 4u64) ?? 0u64)
+                + (read_win64_arg(c, 5u64) ?? 0u64)
+            .ReturnXmm { rax: s, xmm0_lo: 0xAAu64, xmm0_hi: 0xBBu64 }
+        }?
+        assert seen_top_ret == DEFAULT_RETURN_SENTINEL
+        assert r_top == .Returned { rax: 120u64, xmm0_lo: 0xAAu64, xmm0_hi: 0xBBu64, steps: 2u64 }
+
+        // (d) `Redirect`, `ReturnCpu`, `Exit`, `Fault`, and `Unwind` outcomes.
+        let alt_target = code + 0x180u64
+        let ret_99: [u8; 6] = [0xB8u8, 0x63u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]
+        wr_bytes(alt_target, ret_99)?
+        let r_redir = engine.call_guest(mut cpu, code, GuestArgs.empty(), 100u64) { call, mut c =>
+            // `x86_interp` did not push `return_rip` for `HostCall`; push it before redirecting
+            // into a normal Win64 guest callee that ends in `ret`.
+            let _ = try push_u64(mut c, call.return_rip)
+            .Redirect { new_rip: alt_target }
+        }?
+        // `alt_target` returns 99 to `code`, which adds 1 and returns 100.
+        assert r_redir is .Returned { rax: 100u64, .. }
+
+        let r_rcpu = engine.call_guest(mut cpu, thunk_addr, GuestArgs.empty(), 100u64) { _c, mut c =>
+            c.write_gpr(.RAX, 0x321u64)
+            c.xmm_set(0u8, 0x11u64, 0x22u64)
+            .ReturnCpu
+        }?
+        assert r_rcpu is .Returned { rax: 0x321u64, xmm0_lo: 0x11u64, xmm0_hi: 0x22u64, .. }
+
+        let r_exit = engine.call_guest(mut cpu, thunk_addr, GuestArgs.empty(), 100u64) { _c, mut _cpu =>
+            .Exit { code: 7u32 }
+        }?
+        assert r_exit is .Exited { code: 7u32, .. }
+
+        let r_fault = engine.call_guest(mut cpu, thunk_addr, GuestArgs.empty(), 100u64) { _c, mut _cpu =>
+            .Fault { status: 0xC000_0005u32, addr: 0x1234u64 }
+        }?
+        assert r_fault is .Fault { status: 0xC000_0005u32, addr: 0x1234u64, .. }
+
+        let r_unw = engine.call_guest(mut cpu, thunk_addr, GuestArgs.empty(), 100u64) { _c, mut _cpu =>
+            HostCallOutcome.unwind_with(0u64)
+        }?
+        assert r_unw is .Unwound { code: 1u64, .. }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Re-entrant host -> guest -> host -> guest preserving outer `Cpu` and TLS
+// ---------------------------------------------------------------------------
+
+test "reentrant host guest host guest preserves outer cpu and callctx chain" {
+    provide { port_guest_mem.GuestMemSys } {
+        let before = snap_tls()
+        let (code, code_len) = alloc_rw_page()?
+        let (stack, stack_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code, code_len)
+            let _ = try port_guest_mem.vm_free(stack, stack_len)
+            assert_tls_eq(before)
+        }
+
+        let outer_hook: u64 = 0x7FFE_0000_2000u64
+        let inner_hook: u64 = 0x7FFE_0000_2008u64
+        let outer_entry = code
+        let inner_entry = code + 0x80u64
+        // outer: sub rsp, 0x28; mov rax, outer_hook; call rax; add rax, rbx; add rsp, 0x28; ret
+        let outer_code: [u8; 24] = [
+            0x48u8, 0x83u8, 0xECu8, 0x28u8,
+            0x48u8, 0xB8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0xFFu8, 0xD0u8,
+            0x48u8, 0x01u8, 0xD8u8,         // add rax, rbx
+            0x48u8, 0x83u8, 0xC4u8, 0x28u8,
+            0xC3u8,
+        ]
+        wr_bytes(outer_entry, outer_code)?
+        write_u64_imm(outer_entry + 6u64, outer_hook)?
+        emit_tail_jmp_thunk(inner_entry, inner_hook)?
+
+        let outer_eng = ExecEngine.new()
+        let inner_eng = ExecEngine.new()
+        defer {
+            let _ = try inner_eng.close()
+            let _ = try outer_eng.close()
+        }
+        let _ = outer_eng.hooks.register(outer_hook, "a.dll", "outer", HOOK_FLAG_NONE)?
+        let _ = inner_eng.hooks.register(inner_hook, "a.dll", "inner", HOOK_FLAG_NONE)?
+
+        let outer_cpu = x86_cpu.Cpu.new()
+        let outer_top = stack + (stack_len / 2u64) - 0x20u64
+        let inner_top = stack + stack_len - 0x20u64
+        outer_cpu.write_gpr(.RSP, outer_top)
+        outer_cpu.write_gpr(.RBX, 1000u64)
+        outer_cpu.write_gpr(.R12, 0xDEAD_BEEF_0001u64)
+        outer_cpu.xmm_set(6u8, 0x1111u64, 0x2222u64)
+
+        let outer_depth: u64 = 0u64
+        let inner_depth: u64 = 0u64
+        let chain_ok = false
+        let restored_ok = false
+
+        let res = outer_eng.call_guest(mut outer_cpu, outer_entry, GuestArgs.regs(7u64, 0u64, 0u64, 0u64), 100u64) { _c, mut oc =>
+            outer_depth = current_call_depth()
+            let o_cpu_va = current_cpu_addr()
+            let o_ctx_va = current_call_ctx_addr()
+            let arg = read_win64_arg(oc, 0u64) ?? 0u64
+
+            let inner_cpu = x86_cpu.Cpu.new()
+            inner_cpu.write_gpr(.RSP, inner_top)
+            inner_cpu.write_gpr(.RBX, 9999u64)
+            inner_cpu.write_gpr(.R12, 0xBAD0u64)
+            let ir = try inner_eng.call_guest(mut inner_cpu, inner_entry, GuestArgs.regs(arg * 3u64, 0u64, 0u64, 0u64), 100u64) { _ic, mut ic =>
+                inner_depth = current_call_depth()
+                if current_call_ctx() is .Some(ictx) {
+                    chain_ok = ictx.depth == 2u64
+                        && ictx.prev_cur_cpu == o_cpu_va
+                        && ictx.prev_call_ctx == o_ctx_va
+                        && current_cpu_addr() != o_cpu_va
+                }
+                .Return { rax: (read_win64_arg(ic, 0u64) ?? 0u64) + 5u64 }
+            }
+            restored_ok = current_call_depth() == 1u64
+                && current_cpu_addr() == o_cpu_va
+                && current_call_ctx_addr() == o_ctx_va
+            match ir {
+                .Ok(.Returned { rax, .. }) => .Return { rax }
+                _ => .Exit { code: 99u32 }
+            }
+        }?
+        // inner: 7 * 3 + 5 = 26; outer: 26 + rbx(1000) = 1026.
+        assert res is .Returned { rax: 1026u64, .. }
+        assert outer_depth == 1u64 && inner_depth == 2u64
+        assert chain_ok && restored_ok
+        assert outer_cpu.gpr[x86_cpu.GPR_RBX] == 1000u64
+        assert outer_cpu.gpr[x86_cpu.GPR_R12] == 0xDEAD_BEEF_0001u64
+        let (x6_lo, x6_hi) = outer_cpu.xmm_get(6u8)
+        assert x6_lo == 0x1111u64 && x6_hi == 0x2222u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. `DecodeCache` hit/miss, mid-instruction `invalidate_range`, and patching
+// ---------------------------------------------------------------------------
+
+test "decode cache hit miss and invalidate range after code patch" {
+    provide { port_guest_mem.GuestMemSys } {
+        let before = snap_tls()
+        let before_cg = code_gen()
+        let (code, code_len) = alloc_rw_page()?
+        let (stack, stack_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code, code_len)
+            let _ = try port_guest_mem.vm_free(stack, stack_len)
+            port_guest_mem.GuestMemSys.global_store(GLOBAL_SLOT_CODE_GEN, before_cg)
+            assert_tls_eq(before)
+        }
+
+        // mov eax, 7 (5 bytes: [0..5)); ret (1 byte: [5..6))
+        let prog: [u8; 6] = [0xB8u8, 0x07u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]
+        wr_bytes(code, prog)?
+
+        let engine = ExecEngine.new()
+        defer { let _ = try engine.close() }
+        let cpu = x86_cpu.Cpu.new()
+        cpu.write_gpr(.RSP, stack + stack_len - 0x40u64)
+
+        let r1 = engine.call_guest_no_hooks(mut cpu, code, GuestArgs.empty(), 10u64)?
+        assert r1 is .Returned { rax: 7u64, steps: 2u64, .. }
+        let s1 = engine.cache.stats()
+        assert s1.misses == 2u64 && s1.hits == 0u64 && s1.entries == 2u64
+
+        let r2 = engine.call_guest_no_hooks(mut cpu, code, GuestArgs.empty(), 10u64)?
+        assert r2 is .Returned { rax: 7u64, steps: 2u64, .. }
+        let s2 = engine.cache.stats()
+        assert s2.misses == 2u64 && s2.hits == 2u64
+
+        // Empty range and non-overlapping adjacent byte remove nothing.
+        assert engine.cache.invalidate_range(code, 0u64) == 0u64
+        assert engine.cache.invalidate_range(code + 6u64, 4u64) == 0u64
+
+        // Patch middle byte of `mov eax, 7` -> `mov eax, 99` and invalidate 1 byte.
+        wr_u8(code + 1u64, 99u8)?
+        assert engine.invalidate_code_range(code + 1u64, 1u64) == 1u64
+        assert code_gen() != before_cg
+        assert engine.cache.len() == 1u64 // `ret` remains cached
+
+        let r3 = engine.call_guest_no_hooks(mut cpu, code, GuestArgs.empty(), 10u64)?
+        assert r3 is .Returned { rax: 99u64, steps: 2u64, .. }
+        let s3 = engine.cache.stats()
+        assert s3.misses == 3u64 && s3.hits == 3u64 && s3.entries == 2u64
+
+        // `clear()` resets occupancy to 0 in O(1).
+        engine.cache.clear()
+        assert engine.cache.is_empty()
+        assert engine.cache.peek(code).is_none()
+
+        // `decode_block` stops at terminator (`ret`).
+        let blk = engine.cache.decode_block(code, 16u64)?
+        assert blk.len() == 2u64
+        assert blk[1u64].mnemonic == .Ret
+
+        // Page-boundary-safe fetch: place `ret` at the last byte before a `PROT_NONE` guard page.
+        let ps = port_guest_mem.page_size()
+        let guarded = port_guest_mem.vm_alloc(0u64, ps * 2u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = try port_guest_mem.vm_free(guarded, ps * 2u64) }
+        port_guest_mem.vm_protect(guarded + ps, ps, port_guest_mem.PROT_NONE)?
+        let last_byte = guarded + ps - 1u64
+        wr_u8(last_byte, 0xC3u8)?
+        let r_end = engine.call_guest_no_hooks(mut cpu, last_byte, GuestArgs.empty(), 10u64)?
+        assert r_end is .Returned { steps: 1u64, .. }
+
+        // Bounded eviction with capacity = 1 and wrap-safe `invalidate_range`.
+        let tiny = DecodeCache.with_capacity(1u64)
+        let _ = tiny.decode_guest(code)?
+        let _ = tiny.decode_guest(code + 5u64)?
+        assert tiny.stats().evictions == 1u64
+        assert tiny.invalidate_range(std.u64.MAX - 2u64, 4u64) == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. `StepLimit`, `DecodeError`, `Breakpoint`, `Ud2`, `Syscall`, `Fault`
+// ---------------------------------------------------------------------------
+
+test "step limit decode error breakpoint ud2 syscall and faults" {
+    provide { port_guest_mem.GuestMemSys } {
+        let before = snap_tls()
+        let (code, code_len) = alloc_rw_page()?
+        let (stack, stack_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code, code_len)
+            let _ = try port_guest_mem.vm_free(stack, stack_len)
+            assert_tls_eq(before)
+        }
+
+        let engine = ExecEngine.new()
+        defer { let _ = try engine.close() }
+        let cpu = x86_cpu.Cpu.new()
+        let top = stack + stack_len - 0x40u64
+
+        // `EB FE`: infinite loop -> StepLimit.
+        let p_loop = code
+        wr_bytes(p_loop, [0xEBu8, 0xFEu8])?
+        cpu.write_gpr(.RSP, top)
+        assert engine.call_guest_no_hooks(mut cpu, p_loop, GuestArgs.empty(), 25u64)?
+            == .StepLimit { rip: p_loop, steps: 25u64 }
+
+        // `0xC4` (VEX) -> DecodeError.
+        let p_vex = code + 0x10u64
+        wr_bytes(p_vex, [0xC4u8, 0xE2u8, 0x79u8, 0x00u8, 0xC0u8])?
+        cpu.write_gpr(.RSP, top)
+        let r_vex = engine.call_guest_no_hooks(mut cpu, p_vex, GuestArgs.empty(), 10u64)?
+        assert r_vex is .DecodeError { rip, steps: 0u64, .. } && rip == p_vex
+
+        // `0xCC` (`int3`) -> Breakpoint.
+        let p_bp = code + 0x20u64
+        wr_u8(p_bp, 0xCCu8)?
+        cpu.write_gpr(.RSP, top)
+        assert engine.call_guest_no_hooks(mut cpu, p_bp, GuestArgs.empty(), 10u64)?
+            == .Breakpoint { rip: p_bp, steps: 1u64 }
+
+        // `0x0F 0x0B` (`ud2`) -> Ud2.
+        let p_ud2 = code + 0x30u64
+        wr_bytes(p_ud2, [0x0Fu8, 0x0Bu8])?
+        cpu.write_gpr(.RSP, top)
+        assert engine.call_guest_no_hooks(mut cpu, p_ud2, GuestArgs.empty(), 10u64)?
+            == .Ud2 { rip: p_ud2, steps: 1u64 }
+
+        // `xor rdx, rdx; mov eax, 10; xor ecx, ecx; idiv rcx` -> Fault(EXCEPTION_INT_DIVIDE_BY_ZERO).
+        let p_div = code + 0x40u64
+        let div_code: [u8; 13] = [
+            0x48u8, 0x31u8, 0xD2u8,                 // xor rdx, rdx
+            0xB8u8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8, // mov eax, 10
+            0x31u8, 0xC9u8,                         // xor ecx, ecx
+            0x48u8, 0xF7u8, 0xF9u8,                 // idiv rcx
+        ]
+        wr_bytes(p_div, div_code)?
+        cpu.write_gpr(.RSP, top)
+        assert engine.call_guest_no_hooks(mut cpu, p_div, GuestArgs.empty(), 10u64)?
+            == .Fault { status: EXCEPTION_INT_DIVIDE_BY_ZERO, addr: p_div + 10u64, rip: p_div + 10u64, steps: 4u64 }
+
+        // `mov eax, 42; syscall` -> Syscall { num: 42, rip, next_rip, steps: 2 }.
+        let p_sys = code + 0x60u64
+        wr_bytes(p_sys, [0xB8u8, 0x2Au8, 0x00u8, 0x00u8, 0x00u8, 0x0Fu8, 0x05u8])?
+        cpu.write_gpr(.RSP, top)
+        assert engine.call_guest_no_hooks(mut cpu, p_sys, GuestArgs.empty(), 10u64)?
+            == .Syscall { num: 42u64, rip: p_sys + 5u64, next_rip: p_sys + 7u64, steps: 2u64 }
+
+        // `xor rax, rax; mov rax, [rax]; ret` -> Fault(EXCEPTION_ACCESS_VIOLATION) with precise RIP.
+        let p_null = code + 0x80u64
+        wr_bytes(p_null, [0x48u8, 0x31u8, 0xC0u8, 0x48u8, 0x8Bu8, 0x00u8, 0xC3u8])?
+        cpu.write_gpr(.RSP, top)
+        assert engine.call_guest_no_hooks(mut cpu, p_null, GuestArgs.empty(), 10u64)?
+            == .Fault { status: win32_abi_core.EXCEPTION_ACCESS_VIOLATION, addr: 0u64, rip: p_null + 3u64, steps: 1u64 }
+        assert cpu.rip == p_null + 3u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. `x86_eh` anchor unwind (single-level & nested cross-frame) + TLS restore
+// ---------------------------------------------------------------------------
+
+test "x86 eh anchor unwind returns unwound and restores tls slots" {
+    provide { port_guest_mem.GuestMemSys, TestExecSyms } {
+        let before = snap_tls()
+        let (code, code_len) = alloc_rw_page()?
+        let (stack, stack_len) = alloc_rw_page()?
+        let (scratch, scratch_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code, code_len)
+            let _ = try port_guest_mem.vm_free(stack, stack_len)
+            let _ = try port_guest_mem.vm_free(scratch, scratch_len)
+            // Restore exact initial TLS values.
+            port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CUR_CPU, before.slots[1u64])
+            port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_CTX, before.slots[2u64])
+            port_guest_mem.GuestMemSys.tls_set(x86_eh.TLS_SLOT_EH_CHAIN, before.slots[8u64])
+            port_guest_mem.GuestMemSys.tls_set(x86_eh.TLS_SLOT_ANCHOR_HEAD, before.slots[9u64])
+            assert_tls_eq(before)
+        }
+
+        // Seed distinct pre-existing values in CUR_CPU / CALL_CTX to prove restoration (not zeroing).
+        let sentinel_cpu: u64 = 0x1000_2000u64
+        let sentinel_ctx: u64 = 0x3000_4000u64
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CUR_CPU, sentinel_cpu)
+        port_guest_mem.GuestMemSys.tls_set(TLS_SLOT_CALL_CTX, sentinel_ctx)
+
+        let hook_va: u64 = 0x7FFE_0000_3000u64
+        emit_tail_jmp_thunk(code, hook_va)?
+
+        let engine = ExecEngine.new()
+        defer { let _ = try engine.close() }
+        let _ = engine.hooks.register_callback(
+            hook_va,
+            "test.dll",
+            "sum_or_unwind",
+            HOOK_FLAG_NONE,
+            TestExecSyms.sum_or_unwind(),
+            scratch,
+        )?
+
+        let cpu = x86_cpu.Cpu.new()
+        let top = stack + stack_len - 0x40u64
+        cpu.write_gpr(.RSP, top)
+
+        // (a) Normal anchored return via `call_guest_registered`.
+        wr_u64(scratch + 0x20u64, 0u64)?
+        let r_ok = engine.call_guest_registered(mut cpu, code, GuestArgs.regs(20u64, 22u64, 0u64, 0u64), 50u64)?
+        assert r_ok is .Returned { rax: 1042u64, .. }
+        assert rd_u64(scratch + 0x00u64)? == 1u64
+        assert rd_u64(scratch + 0x08u64)? == 1u64
+        assert rd_u64(scratch + 0x10u64)? == 1u64
+        assert rd_u64(scratch + 0x18u64)? == 1u64
+        assert current_cpu_addr() == sentinel_cpu
+        assert current_call_ctx_addr() == sentinel_ctx
+        assert x86_eh.anchor_head() == before.slots[9u64]
+
+        // (b) Non-local `anchor_jump_current(0x555)` inside `call_guest_anchored`.
+        wr_u64(scratch + 0x20u64, 0x555u64)?
+        let r_unw = engine.call_guest_anchored(
+            mut cpu,
+            code,
+            GuestArgs.empty(),
+            50u64,
+            TestExecSyms.sum_or_unwind(),
+            scratch,
+        )?
+        assert r_unw == .Unwound { code: 0x555u64, steps: 2u64 }
+        assert cpu.gpr[x86_cpu.GPR_RAX] == 0xCAFE_BABEu64
+        assert current_cpu_addr() == sentinel_cpu
+        assert current_call_ctx_addr() == sentinel_ctx
+        assert current_call_depth() == 0u64
+        assert x86_eh.anchor_head() == before.slots[9u64]
+
+        // (c) Nested 2-level unwind: inner `@c_fn` pushes an `EhLink` and jumps straight
+        //     across 12 native frames to outer's anchor; outer restores all TLS slots.
+        let nested_hook: u64 = 0x7FFE_0000_3010u64
+        let inner_hook: u64 = 0x7FFE_0000_3020u64
+        let outer_entry = code + 0x40u64
+        let inner_entry = code + 0x80u64
+        emit_tail_jmp_thunk(outer_entry, nested_hook)?
+        emit_tail_jmp_thunk(inner_entry, inner_hook)?
+        let _ = engine.hooks.register(nested_hook, "test.dll", "nested_outer", HOOK_FLAG_NONE)?
+
+        wr_u64(scratch + 0x08u64, inner_entry)?
+        wr_u64(scratch + 0x10u64, inner_hook)?
+        wr_u64(scratch + 0x18u64, stack + (stack_len / 2u64) - 0x20u64)?
+        wr_u64(scratch + 0x28u64, scratch + 0x100u64)?
+        wr_u64(scratch + 0x38u64, 0u64)?
+
+        cpu.write_gpr(.RSP, top)
+        let r_nest = engine.call_guest(mut cpu, outer_entry, GuestArgs.empty(), 50u64) { _c, mut _cpu =>
+            .CallAnchored { callback: TestExecSyms.nested_outer(), user_ctx: scratch }
+        }?
+        assert r_nest == .Unwound { code: 0x777u64, steps: 2u64 }
+        assert rd_u64(scratch + 0x30u64)? == 1u64
+        assert rd_u64(scratch + 0x20u64)? == 2u64
+        assert rd_u64(scratch + 0x38u64)? == 0u64
+        assert current_cpu_addr() == sentinel_cpu
+        assert current_call_ctx_addr() == sentinel_ctx
+        assert current_call_depth() == 0u64
+        assert port_guest_mem.GuestMemSys.tls_get(TLS_SLOT_CALL_ARENA) == 0u64
+        assert x86_eh.anchor_head() == before.slots[9u64]
+        assert x86_eh.eh_head() == before.slots[8u64]
+
+        // `call_guest_registered` rejects a hook with no callback attached (preserving TLS).
+        let no_cb_hook: u64 = 0x7FFE_0000_3099u64
+        let no_cb_entry = code + 0xC0u64
+        emit_tail_jmp_thunk(no_cb_entry, no_cb_hook)?
+        let _ = engine.hooks.register(no_cb_hook, "test.dll", "missing_cb", HOOK_FLAG_NONE)?
+        cpu.write_gpr(.RSP, top)
+        assert_exec_err(
+            try engine.call_guest_registered(mut cpu, no_cb_entry, GuestArgs.empty(), 50u64),
+            .NoCallbackRegistered { va: no_cb_hook },
+        )
+        assert current_cpu_addr() == sentinel_cpu
+        assert current_call_depth() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. `JitArena` + `a64_encode` + `call_fenced` + `ExecMode` errors
+// ---------------------------------------------------------------------------
+
+test "jit arena emit a64 call fenced overflow and exec mode errors" {
+    provide { port_guest_mem.GuestMemSys } {
+        let before = snap_tls()
+        defer { assert_tls_eq(before) }
+
+        // Unsupported M1 modes fail honestly.
+        assert ExecMode.default() == .InterpOnly
+        assert ExecMode.parse("interp") == .Some(.InterpOnly)
+        assert ExecMode.parse("jit") == .Some(.JitWithFallback)
+        assert ExecMode.parse("aot") == .Some(.AotOnly)
+        assert ExecMode.parse("bogus").is_none()
+        assert_exec_err(try ExecEngine.with_mode(.JitWithFallback), .UnsupportedMode { mode: .JitWithFallback })
+        assert_exec_err(try ExecEngine.with_mode(.AotOnly), .UnsupportedMode { mode: .AotOnly })
+        let eng = ExecEngine.new()
+        assert_exec_err(try eng.set_mode(.JitWithFallback), .UnsupportedMode { mode: .JitWithFallback })
+        assert_exec_err(try eng.set_mode(.AotOnly), .UnsupportedMode { mode: .AotOnly })
+        eng.close()?
+
+        // `asm.overflow()` rejected before touching `MAP_JIT`.
+        let lazy = JitArena.empty()
+        let over = a64_encode.Asm.new(0u64, 1u64)
+        over.add_imm(true, 0u32, 0u32, 1i64)
+        over.ret()
+        assert over.overflow()
+        assert_exec_err(try lazy.emit_a64(over), .AssemblerOverflow)
+        let empty_asm = a64_encode.Asm.new(0u64, 4u64)
+        assert_exec_err(try lazy.emit_a64(empty_asm), .EmptyCode)
+        lazy.close()?
+        assert_exec_err(try lazy.alloc_aligned(16u64, 4u64), .ArenaClosed)
+        lazy.destroy()? // idempotent
+
+        // Executable `MAP_JIT` path (gated on `jit_available()`).
+        if !jit_available() {
+            assert_exec_err(try JitArena.new(4096u64), .JitUnavailable)
+            return
+        }
+
+        let arena = JitArena.new(4096u64)?
+        defer { let _ = try arena.close() }
+        assert arena.slab_count() == 1u64
+        assert arena.capacity_bytes() >= port_guest_mem.page_size()
+
+        // Emit `add x0, x0, #1; ret`.
+        let asm = a64_encode.Asm.new(0u64, 4u64)
+        asm.add_imm(true, 0u32, 0u32, 1i64)
+        asm.ret()
+        assert !asm.overflow()
+        let fn_addr = arena.emit_a64(asm)?
+        assert (fn_addr & 3u64) == 0u64
+        assert arena.contains(fn_addr)
+        assert arena.used_bytes() == 8u64
+
+        let frame = port_guest_mem.CallFrame.zero()
+        frame.gpr[0u64] = 41u64
+        call_fenced(fn_addr, mut frame)?
+        assert frame.gpr[0u64] == 42u64
+
+        // `with_writable` error path still restores `enable_exec = 1` + icache.
+        let fail_res: Result<(), ExecError> = try {
+            with_writable(fn_addr, 8u64) { =>
+                fail ExecError.InvalidArgument
+            }?
+        }
+        assert_exec_err(fail_res, .InvalidArgument)
+        frame.gpr[0u64] = 99u64
+        call_fenced(fn_addr, mut frame)?
+        assert frame.gpr[0u64] == 100u64
+
+        // `build_a64` with exact `vbase` + `call_plain` (`add x0, x0, x1; ret`).
+        let seen_vbase: u64 = 0u64
+        let add_addr = arena.build_a64(8u64) { mut a =>
+            seen_vbase = a.vbase()
+            a.addsub_rr(true, false, false, 0u32, 0u32, 1u32, 0u32)
+            a.ret()
+        }?
+        assert seen_vbase == add_addr
+        frame.gpr[0u64] = 17u64
+        frame.gpr[1u64] = 25u64
+        call_plain(add_addr, mut frame, false)?
+        assert frame.gpr[0u64] == 42u64
+
+        assert bridge_trampoline_addr()? != 0u64
+        assert_exec_err(try call_fenced(0u64, mut frame), .NullAddress)
+        assert_exec_err(try call_plain(0u64, mut frame, false), .NullAddress)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. `exe` helpers, bounded strings, `Cpu` raw round-trip, and `HookRegistry`
+// ---------------------------------------------------------------------------
+
+test "exe unaligned helpers bounded strings stack cpu roundtrip and hooks" {
+    provide { port_guest_mem.GuestMemSys } {
+        let before = snap_tls()
+        let before_vg = va_gen()
+        let before_mode = exec_mode_override()
+        let (mem, mem_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(mem, mem_len)
+            port_guest_mem.GuestMemSys.global_store(GLOBAL_SLOT_VA_GEN, before_vg)
+            set_exec_mode_override(before_mode)
+            assert_tls_eq(before)
+        }
+
+        // Unaligned scalar read/write at odd offset +3.
+        let p = mem + 3u64
+        wr_u8(p, 0xABu8)?
+        assert rd_u8(p)? == 0xABu8
+        assert rd_i8(p)? == -85i8
+        wr_u16(p, 0x8001u16)?
+        assert rd_u16(p)? == 0x8001u16
+        assert rd_i16(p)? == -32767i16
+        wr_u32(p, 0xDEAD_BEEFu32)?
+        assert rd_u32(p)? == 0xDEAD_BEEFu32
+        assert rd_i32(p)?.cast_unsigned() == 0xDEAD_BEEFu32
+        wr_u64(p, 0x0123_4567_89AB_CDEFu64)?
+        assert rd_u64(p)? == 0x0123_4567_89AB_CDEFu64
+        assert rd_i64(p)? == 0x0123_4567_89AB_CDEFu64.cast_signed()
+
+        // Bulk bytes + null/overflow rejection.
+        let raw = rd_bytes(p, 4u64)?
+        assert raw.len() == 4u64 && raw[0u64] == 0xEFu8 && raw[3u64] == 0x89u8
+        assert rd_bytes(0u64, 0u64)?.is_empty()
+        assert_exec_err(try rd_u64(0u64), .NullAddress)
+        assert_exec_err(try rd_u64(std.u64.MAX - 3u64), .Overflow)
+
+        // Bounded C string (does not require reading past NUL).
+        let sp = mem + 0x40u64
+        wr_bytes(sp, [0x48u8, 0x69u8, 0x21u8, 0x00u8, 0xFFu8])?
+        assert rd_cstr_bounded(sp, 16u64)? == "Hi!"
+        assert_exec_err(try rd_cstr_bounded(sp, 3u64), .UnterminatedString { max: 3u64 })
+        assert_exec_err(try rd_cstr_bounded(sp, 0u64), .UnterminatedString { max: 0u64 })
+        assert_exec_err(try rd_cstr_bounded(0u64, 8u64), .NullAddress)
+
+        // Bounded UTF-16LE string at unaligned offset +1, including surrogate pair (U+1F600) and lone surrogate.
+        let wp = mem + 0x81u64
+        wr_u16(wp + 0u64, 0x0041u16)? // 'A'
+        wr_u16(wp + 2u64, 0xD83Du16)? // high surrogate
+        wr_u16(wp + 4u64, 0xDE00u16)? // low surrogate
+        wr_u16(wp + 6u64, 0x0000u16)?
+        assert rd_utf16_le_bounded(wp, 8u64)? == "A\u{1F600}"
+        assert_exec_err(try rd_utf16_le_bounded(wp, 3u64), .UnterminatedString { max: 3u64 })
+        wr_u16(wp + 4u64, 0x0000u16)? // break surrogate pair -> lone high surrogate
+        assert_exec_err(try rd_utf16_le_bounded(wp, 4u64), .InvalidUtf16)
+
+        // `push_u64` / `pop_u64` and `read_win64_arg` vs `read_win64_arg_with_ret`.
+        let cpu = x86_cpu.Cpu.new()
+        let top = mem + 0x400u64
+        cpu.write_gpr(.RSP, top)
+        assert push_u64(mut cpu, 0x4242u64)? == top - 8u64
+        assert pop_u64(mut cpu)? == 0x4242u64
+        assert cpu.gpr[x86_cpu.GPR_RSP] == top
+        let extra: [u64; 1] = [0x5555u64]
+        let _ = setup_win64_frame(mut cpu, 0x1000u64, GuestArgs.with_stack(1u64, 2u64, 3u64, 4u64, extra), DEFAULT_RETURN_SENTINEL)?
+        assert read_win64_arg_with_ret(cpu, 4u64)? == 0x5555u64
+        // Pop sentinel -> now matches `HostCall` convention (`[RSP + 0x20]`).
+        assert pop_u64(mut cpu)? == DEFAULT_RETURN_SENTINEL
+        assert read_win64_arg(cpu, 4u64)? == 0x5555u64
+
+        // `Cpu` raw round-trip & layout checks.
+        assert std.mem.size_of<x86_cpu.Cpu>() == x86_cpu.CPU_SIZE_BYTES
+        cpu.rip = 0x1234_5678u64
+        cpu.cf = true
+        cpu.zf = true
+        cpu.df = true
+        cpu.pfv = 0u8
+        cpu.xmm_set(15u8, 0xAAAu64, 0xBBBu64)
+        cpu.ymm_hi_set(3u8, 0xCCCu64, 0xDDDu64)
+        cpu.jx.budget = -123i64
+        cpu.jx.teb = 0x7777u64
+        cpu.jx.mxcsr = 0x1F80u32
+        cpu.jx.switch_yield_ctr = 9u32
+        let raw_cpu = mem + 0x500u64
+        write_cpu_raw(raw_cpu, cpu)?
+        let cpu2 = read_cpu_raw(raw_cpu)?
+        assert cpu2 == cpu
+        let ctx = cpu_to_context(cpu2)
+        assert ctx.rip == 0x1234_5678u64 && ctx.gpr[x86_cpu.GPR_RCX] == 1u64
+
+        // `HookRegistry` + global slots 8 & 10.
+        let reg = HookRegistry.new()
+        let g0 = reg.generation()
+        assert_exec_err(try reg.register(0u64, "m.dll", "f", 0u32), .NullAddress)
+        let id1 = reg.register(0x5000u64, "m.dll", "Foo", HOOK_FLAG_PLAIN)?
+        assert id1.is_valid() && reg.len() == 1u64 && reg.generation() != g0
+        assert_exec_err(try reg.register(0x5000u64, "m.dll", "Foo", 0u32), .DuplicateHook { va: 0x5000u64 })
+        assert reg.lookup_id(0x5000u64) == .Some(id1)
+        assert reg.unregister(0x5000u64)
+        assert !reg.unregister(0x5000u64)
+        assert reg.is_empty()
+        assert abi_version() == ABI_VERSION
+        let _ = bump_va_gen()
+        assert va_gen() != before_vg
+        set_exec_mode_override(.Some(.AotOnly))
+        assert exec_mode_override() == .Some(.AotOnly)
+    }
+}
